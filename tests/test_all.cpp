@@ -1481,11 +1481,14 @@ static uint32_t kt_count_objects(VM& vm) {
 // ① 无根跨重入：out / 迭代器产出 / 调用返回值都只存在于 C 局部；每轮调一次 storm
 //（脚本里开 gc.stress——每个安全点全量回收）
 static Value kt_win_iter(VM& vm, Value gen, Value storm) {
+  // LocalPin 只跟踪地址：必须在**任何重入点之前**构造。pyl_getiter 跑用户 __iter__（可 GC 搬走
+  // storm），放到它后面注册就等于把陈旧值挂上链。
+  LocalPin lpstorm(vm, storm);
   Rooted<List*> out(vm, pyl_new_list(vm));  // ABI v7：跨 pyl_call 重入必须显式挂根
   Value it = pyl_getiter(vm, gen);
   PinGuard pit(vm, it);                     // 迭代器跨 __next__ 重入
   Value v;
-  while (pyl_iternext(vm, it, &v)) {
+  while (pyl_iternext(vm, pit.get(), &v)) {  // 迭代器本体每轮从根槽重取
     list_push(vm, out, v);
     Value args[1] = {v};
     Value r = pyl_call(vm, storm, args, 1);
@@ -1495,16 +1498,17 @@ static Value kt_win_iter(VM& vm, Value gen, Value storm) {
 }
 // ② 返回值收养：mk() 交回的新对象别处不存，跨 storm 的重入与全量回收后还要能读
 static Value kt_win_adopt(VM& vm, Value mk, Value storm) {
+  LocalPin lpmk(vm, mk), lpstorm(vm, storm);  // 两个回调都可搬
   Value r = pyl_call(vm, mk, nullptr, 0);
   PinGuard pr(vm, r);  // ABI v7：返回值不自动入根，跨下一次重入须显式钉住
   Value sargs[1] = {VAL_NONE};
   Value s = pyl_call(vm, storm, sargs, 1);
   (void)s;
-  if (!v_is_ptr(r) || v_ptr(r)->tt != T_INSTANCE) return pyl_int(vm, -1);
-  Instance* in = (Instance*)v_ptr(r);
+  if (!v_is_ptr(pr.get()) || v_ptr(pr.get())->tt != T_INSTANCE) return pyl_int(vm, -1);
+  Instance* in = (Instance*)v_ptr(pr.get());
   Value n;
   (void)in;
-  if (!pyl_inst_attr_get(vm, r, pyl_str_c(vm, "n"), &n)) return pyl_int(vm, -2);
+  if (!pyl_inst_attr_get(vm, pr.get(), pyl_str_c(vm, "n"), &n)) return pyl_int(vm, -2);
   return n;
 }
 // ③ RootScope：作用域内建 100 个 List 并逐个挂根；作用域结束水位回到入口，随后的全量回收
@@ -1621,6 +1625,7 @@ static void test_keep_table() {
     CHECK(v_as_int64(evm, a, &av) && av == 42);
     // ① 无根跨重入：迭代 300 轮，每轮一次 stress 风暴
     Value g = eng.call<Value>("gen", pyl_int(evm, 300));
+    storm = eng.global("storm");  // ② 的 storm() 已 stress 全量回收并搬走上面的本地副本
     Value gargs[2] = {g, storm}, r = VAL_NONE;
     CHECK(pyl_pcall(evm, f_iter, gargs, 2, &r) == 0);
     bool ok = v_is_ptr(r) && v_ptr(r)->tt == T_LIST && ((List*)v_ptr(r))->size == 600;

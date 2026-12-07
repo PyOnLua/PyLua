@@ -1514,6 +1514,8 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
   Proto* p = fn->p;
   const uint32_t fb = func_idx + 1;
   uint32_t params = p->numparams;
+  // 函数对象可搬：默认值 thunk（pyl_call）是 GC 点，此后 fn 必须从被调槽重取
+  auto FN = [&]() -> Function* { return (Function*)v_ptr(co->stack[func_idx]); };
 
   if (nargs > params && !p->is_vararg)
     pyl_error(vm, EXC_TYPE, "%s() takes %u positional argument%s but %u %s given",
@@ -1628,22 +1630,23 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
     for (uint32_t i = np; i < params; i++) {  // nogc: 每轮至多一个缺省值（形参个数为界），求出的值随即写入栈槽
       if (co->stack[fb + i] != VAL_UNDEF) continue;
       if (i >= params - ndef) {
-        Value dv = fn->defaults->items[i - (params - ndef)];
+        Value dv = FN()->defaults->items[i - (params - ndef)];  // thunk 搬迁后重取
         if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)
           dv = pyl_call(vm, dv, co->stack + fb, i);  // 别名实参：pyl_call_kw delta 校正承接
         co->stack[fb + i] = dv;  // B 轨：下标写，thunk 重入免疫
       }
     }
   }
-  if (nkw > 0 && fn->kw_defaults && fn->kw_defaults->size > 0) {
+  Function* fnkw = FN();  // 位置默认 thunk 之后重取（函数对象可搬）
+  if (nkw > 0 && fnkw->kw_defaults && fnkw->kw_defaults->size > 0) {
     uint32_t kwmask = 0;
     int64_t m;
-    if (v_as_int64(vm, fn->kw_defaults->items[0], &m)) kwmask = (uint32_t)m;
+    if (v_as_int64(vm, fnkw->kw_defaults->items[0], &m)) kwmask = (uint32_t)m;
     uint32_t dpos = 1;
     for (uint32_t j = 0; j < nkw; j++) {  // nogc: 每轮至多一个缺省值（形参个数为界），求出的值随即写入栈槽
       if (j < 32 && ((kwmask >> j) & 1u)) {
         if (co->stack[fb + firstfree + j] == VAL_UNDEF) {
-          Value dv = dpos < fn->kw_defaults->size ? fn->kw_defaults->items[dpos] : VAL_NONE;
+          Value dv = dpos < FN()->kw_defaults->size ? FN()->kw_defaults->items[dpos] : VAL_NONE;
           if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)
             dv = pyl_call(vm, dv, co->stack + fb, params);  // 前缀 = 全部位置形参（已绑定）
           co->stack[fb + firstfree + j] = dv;  // B 轨：下标写
@@ -4556,6 +4559,9 @@ enter_loop:;
 // 精确根：pyl_call_kw 的返回值在返回后【不再被 VM 保活】。调用方若要在下一个 safepoint
 // 之后继续使用，必须写入扫描区或 HandleScope。native call 边界由 precall 的 RootFrame 收口。
 Value pyl_call(VM& vm, Value f, Value* args, uint32_t nargs) {
+#ifdef PYLUA_APICHECK
+  gc_apicheck_note_caller(__builtin_return_address(0));  // 诊断：pyl_call 的调用点
+#endif
   PYL_APICHECK_VALUE(vm, f, "pyl_call.f");
   return pyl_call_kw(vm, f, args, nargs, nullptr);
 }

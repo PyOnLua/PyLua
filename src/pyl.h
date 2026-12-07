@@ -897,6 +897,8 @@ void  gc_minor(VM& vm);
 // APICHECK：值地址有效性（死 semispace / poison / tt 越界）。release 编译为空。
 #ifdef PYLUA_APICHECK
 void gc_apicheck_value(VM& vm, Value v, const char* where, const void* slot = nullptr);
+void gc_apicheck_note_caller(const void* p);  // 诊断：记录 API 入口的调用点返回地址（abort 时回显）
+const void* gc_apicheck_last_caller();
 #define PYL_APICHECK_VALUE(vm_, v_, where_) gc_apicheck_value((vm_), (v_), (where_))
 #else
 #define PYL_APICHECK_VALUE(vm_, v_, where_) ((void)0)

@@ -1696,6 +1696,7 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   LocalPin lpre(vm, rev);
   Regex* re = (Regex*)v_ptr(rev);
   Value repl = ARG(1);
+  LocalPin lprepl(vm, repl);  // 回调可搬（T_FUNCTION/T_BOUND）：每轮 pyl_call 用更新后的局部
   bool fn_repl = !((v_is_ptr(repl) && v_ptr(repl)->tt == T_STR) || v_is_byteslike(repl));
   subj_check_mix(vm, re, ARG(2));
   if (!fn_repl) subj_check_mix(vm, re, repl);  // 字面 repl 须与 pattern 同型
