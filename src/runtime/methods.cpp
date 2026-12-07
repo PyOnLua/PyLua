@@ -1491,9 +1491,12 @@ static Value m_dict_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value m_dict_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
-  Dict* d = as_dict(vm, MSELF, "copy");
+  Value sv = MSELF;
+  as_dict(vm, sv, "copy");  // 类型校验
+  LocalPin lps(vm, sv);     // 源字典跨键 __hash__ 重入：每轮重取
   Rooted<Dict*> out(vm, pyl_new_dict(vm));  // L3：构造窗挂根（实例键 __hash__/__eq__ 重入）
-  for (uint32_t i = 0; i < d->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
+  for (uint32_t i = 0; i < ((Dict*)v_ptr(sv))->esize; i++) {
+    Dict* d = (Dict*)v_ptr(sv);
     if (d->entries[i].k == VAL_UNDEF) continue;
     // 键、值先按位拷出并钉住：dict_set 跑键的 __hash__ / __eq__ 期间，源字典里的这个条目可能被用户代码删掉（同 m_dict_update）
     Value k = d->entries[i].k, v = d->entries[i].v;
@@ -1501,7 +1504,7 @@ static Value m_dict_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
     PinGuard pv(vm, v);
     dict_set(vm, out, k, v);
   }
-  return v_ptrv(out);
+  return v_ptrv(out.get());
 }
 
 // ---- mappingproxy 的方法（typing 轮 3d-2）：self 是只读视图，把栈上的 self 槽临时换成它包的 ----
@@ -2104,172 +2107,165 @@ static Value m_set_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {
   dict_clear(vm, s->items);
   return VAL_NONE;
 }
-static Set* set_copy_of(VM& vm, Set* s);  // 定义在"产新集合族"段
+static Set* set_copy_of(VM& vm, Value sv);  // 定义在"产新集合族"段
 static Value m_set_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
-  return v_ptrv(set_copy_of(vm, as_set(vm, MSELF, "copy")));
+  Value sv = MSELF;
+  return v_ptrv(set_copy_of(vm, sv));
 }
 // update 族：合并 ARG(1..n) 全部 iterable（frozen 结果走 dict_set 绕过写保护）
-static void set_absorb(VM& vm, Set* s, Value itv) {
-  // 目标集合可能是 C 局部新建（coerce/union）：Rooted 跨迭代挂根
+static void set_absorb(VM& vm, Value sv, Value itv) {
+  // 目标集合可能是 C 局部新建（coerce/union）：Value 用 LocalPin 跨迭代挂根并随搬迁更新
   MoveFreeze mf(vm);
-  CxxGuard<MoveFreeze> gmf(vm, &mf);  // 迭代 __next__ 里可 GC：本段只收集不搬迁
-  Rooted<Set*> rs(vm, s);
+  CxxGuard<MoveFreeze> gmf(vm, &mf);  // 迭代 __next__ 里可 GC
+  LocalPin lps(vm, sv);
   IterGuard ig(vm, itv);
   Value out;
   while (true) {
     if (!ig.next(&out)) break;
-    dict_set(vm, s->items, out, VAL_NONE);
+    dict_set(vm, ((Set*)v_ptr(sv))->items, out, VAL_NONE);  // 目标可能被上一轮搬迁：每轮重取
   }
 }
 // 非 set 参数物化为临时集合（交集/差集/比较族接受任意可迭代，CPython 语义）。
 static Value coerce_setarg(VM& vm, Value v) {
   if (v_is_ptr(v) && v_ptr(v)->tt == T_SET) return v;
   Rooted<Set*> t(vm, pyl_new_set(vm, false));  // 先挂根再 absorb（absorb 分配点不悬窗）
-  set_absorb(vm, t, v);
-  return v_ptrv(t);
+  set_absorb(vm, v_ptrv(t.get()), v);
+  return v_ptrv(t.get());
 }
 static Value m_set_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MoveFreeze mf(vm);
   CxxGuard<MoveFreeze> gmf(vm, &mf);
-  Set* s = as_set(vm, MSELF, "update");
-  set_check_mutable(vm, s, "update");
-  for (int i = 1; i < nargs; i++) set_absorb(vm, s, ARG(i));  // nogc: 每轮一个实参；释放点在 set_absorb 的循环里
+  Value sv = MSELF;
+  LocalPin lps(vm, sv);
+  set_check_mutable(vm, (Set*)v_ptr(sv), "update");
+  for (int i = 1; i < nargs; i++) set_absorb(vm, sv, ARG(i));
   return VAL_NONE;
 }
 // update 族的"按谓词删元素"公共体：drop_if_in_o=true 差集（在 o 中→删）、false 交集补（不在 o 中→删）。
-static void set_drop_update(VM& vm, Set* s, Value arg, bool drop_if_in_o) {
+static void set_drop_update(VM& vm, Value sv, Value arg, bool drop_if_in_o) {
   MoveFreeze mf(vm);
   CxxGuard<MoveFreeze> gmf(vm, &mf);
-  RootScope scope(vm);  // 本轮 o/drop 批量挂根，循环体末统一回收
+  LocalPin lps(vm, sv);
   Value ov = coerce_setarg(vm, arg);
-  scope.pin(ov);  // 纯生命期根：只保活不重读，scope 水位统一回收（比 LocalPin 轻）
-  Set* o = (Set*)v_ptr(ov);
-  List* drop = pyl_new_list(vm);
-  scope.pin(v_ptrv(drop));
+  LocalPin lpo(vm, ov);
+  Rooted<List*> drop(vm, pyl_new_list(vm));
   Value vo;
-  for (uint32_t i = 0; i < s->items->esize; i++) {
+  for (uint32_t i = 0; i < ((Set*)v_ptr(sv))->items->esize; i++) {
+    Set* s = (Set*)v_ptr(sv);  // 每轮重取：dict_get 可跑键 __hash__ 重入
     Value k = s->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
     // 钉住 k 再查 o：dict_get 跑键的 __hash__ / __eq__，用户代码期间 s 可能被清空，之后 list_push 进 drop 的就是已释放的键
     PinGuard pk(vm, k);
-    if (dict_get(vm, o->items, k, &vo) == drop_if_in_o) list_push(vm, drop, k);
+    if (dict_get(vm, ((Set*)v_ptr(ov))->items, k, &vo) == drop_if_in_o)
+      list_push(vm, drop, pk.get());
   }
-  for (uint32_t i = 0; i < drop->size; i++) {
-    dict_del(vm, s->items, drop->items[i]);
-  }
+  for (uint32_t i = 0; i < drop->size; i++)
+    dict_del(vm, ((Set*)v_ptr(sv))->items, drop->items[i]);
 }
 static Value m_set_intersection_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MoveFreeze mf(vm);
   CxxGuard<MoveFreeze> gmf(vm, &mf);
-  Set* s = as_set(vm, MSELF, "intersection_update");
-  set_check_mutable(vm, s, "intersection_update");
-  // nogc: 释放点在 set_drop_update 入口（本轮 o/drop 取值之前）
-  for (int a = 1; a < nargs; a++) set_drop_update(vm, s, ARG(a), false);
+  Value sv = MSELF;
+  LocalPin lps(vm, sv);
+  set_check_mutable(vm, (Set*)v_ptr(sv), "intersection_update");
+  for (int a = 1; a < nargs; a++) set_drop_update(vm, sv, ARG(a), false);
   return VAL_NONE;
 }
 static Value m_set_difference_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MoveFreeze mf(vm);
   CxxGuard<MoveFreeze> gmf(vm, &mf);
-  Set* s = as_set(vm, MSELF, "difference_update");
-  set_check_mutable(vm, s, "difference_update");
-  // nogc: 释放点在 set_drop_update 入口（本轮 o/drop 取值之前）
-  for (int a = 1; a < nargs; a++) set_drop_update(vm, s, ARG(a), true);
+  Value sv = MSELF;
+  LocalPin lps(vm, sv);
+  set_check_mutable(vm, (Set*)v_ptr(sv), "difference_update");
+  for (int a = 1; a < nargs; a++) set_drop_update(vm, sv, ARG(a), true);
   return VAL_NONE;
 }
 static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "symdiff_update");
   MoveFreeze mf(vm);
   CxxGuard<MoveFreeze> gmf(vm, &mf);
-  Set* s = as_set(vm, MSELF, "symmetric_difference_update");
-  set_check_mutable(vm, s, "symmetric_difference_update");
-  RootScope scope(vm);  // o/drop/add 批量挂根，函数末统一回收
+  Value sv = MSELF;
+  LocalPin lps(vm, sv);
+  set_check_mutable(vm, (Set*)v_ptr(sv), "symmetric_difference_update");
   Value ov = coerce_setarg(vm, MARG(1));
-  scope.pin(ov);  // 纯生命期根：只保活不重读，scope 水位统一回收（比 LocalPin 轻）
-  Set* o = (Set*)v_ptr(ov);
+  LocalPin lpo(vm, ov);
   // s Δ o = (s−o) ∪ (o−s)：两份名单都按"原始 s"判定后再执行，否则先删共享元素会导致 o 侧把它们当作"不在 s"而加回
-  List* drop = pyl_new_list(vm);   // s 中与 o 共享 → 删
-  scope.pin(v_ptrv(drop));
-  List* add = pyl_new_list(vm);    // o 中不在 s → 加
-  scope.pin(v_ptrv(add));
+  Rooted<List*> drop(vm, pyl_new_list(vm));  // s 中与 o 共享 → 删
+  Rooted<List*> add(vm, pyl_new_list(vm));   // o 中不在 s → 加
   Value vo;
-  for (uint32_t i = 0; i < s->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
+  for (uint32_t i = 0; i < ((Set*)v_ptr(sv))->items->esize; i++) {
+    Set* s = (Set*)v_ptr(sv);  // 源集合可能被上一轮 __hash__ 搬迁：每轮重取
     Value k = s->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
     PinGuard pk(vm, k);  // 钉住 k 再查 o（同 intersection_update）
-    if (dict_get(vm, o->items, k, &vo)) list_push(vm, drop, k);
+    if (dict_get(vm, ((Set*)v_ptr(ov))->items, k, &vo)) list_push(vm, drop, pk.get());
   }
-  for (uint32_t i = 0; i < o->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
+  for (uint32_t i = 0; i < ((Set*)v_ptr(ov))->items->esize; i++) {
+    Set* o = (Set*)v_ptr(ov);
     Value k = o->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
     PinGuard pk(vm, k);
-    if (!dict_get(vm, s->items, k, &vo)) list_push(vm, add, k);
+    if (!dict_get(vm, ((Set*)v_ptr(sv))->items, k, &vo)) list_push(vm, add, pk.get());
   }
-  for (uint32_t i = 0; i < drop->size; i++) {
-    dict_del(vm, s->items, drop->items[i]);
-  }
-  for (uint32_t i = 0; i < add->size; i++) {
-    dict_set(vm, s->items, add->items[i], VAL_NONE);
-  }
+  for (uint32_t i = 0; i < drop->size; i++)
+    dict_del(vm, ((Set*)v_ptr(sv))->items, drop->items[i]);
+  for (uint32_t i = 0; i < add->size; i++)
+    dict_set(vm, ((Set*)v_ptr(sv))->items, add->items[i], VAL_NONE);
   return VAL_NONE;
 }
 // 产新集合族（frozen 随 receiver）
-static Set* set_copy_of(VM& vm, Set* s) {
+static Set* set_copy_of(VM& vm, Value sv) {
   MoveFreeze mf(vm);
   CxxGuard<MoveFreeze> gmf(vm, &mf);
-  Rooted<Set*> out(vm, pyl_new_set(vm, s->frozen != 0));  // L3：构造窗挂根
-  for (uint32_t i = 0; i < s->items->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
+  LocalPin lps(vm, sv);
+  Rooted<Set*> out(vm, pyl_new_set(vm, ((Set*)v_ptr(sv))->frozen != 0));  // L3：构造窗挂根
+  for (uint32_t i = 0; i < ((Set*)v_ptr(sv))->items->esize; i++) {
+    Set* s = (Set*)v_ptr(sv);  // 源集合跨键 __hash__ 重入：每轮重取
     Value k = s->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
-    PinGuard pk(vm, k);  // 同 m_set_copy
+    PinGuard pk(vm, k);
     dict_set(vm, out->items, k, VAL_NONE);
   }
   return out;
 }
 static Value m_set_union(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  MoveFreeze mf(vm);
-  CxxGuard<MoveFreeze> gmf(vm, &mf);
-  Set* s = as_set(vm, MSELF, "union");
-  Set* acc = set_copy_of(vm, s);
-  for (int a = 1; a < nargs; a++) set_absorb(vm, acc, ARG(a));  // nogc: 每轮一个实参；释放点在 set_absorb 的循环里
-  return v_ptrv(acc);
+  Value sv = MSELF;
+  LocalPin lps(vm, sv);
+  Rooted<Set*> acc(vm, set_copy_of(vm, sv));
+  for (int a = 1; a < nargs; a++) set_absorb(vm, v_ptrv(acc.get()), ARG(a));
+  return v_ptrv(acc.get());
 }
 static Value m_set_intersection(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  MoveFreeze mf(vm);
-  CxxGuard<MoveFreeze> gmf(vm, &mf);
-  Set* s = as_set(vm, MSELF, "intersection");
-  Set* acc = set_copy_of(vm, s);
-  Rooted<Set*> racc(vm, acc);  // L3：acc 跨轮持续挂根（rebind 换持旧值交 GC）
-  for (int a = 1; a < nargs; a++) {  // nogc: 每轮一个实参（个数为界）；释放点在 set_absorb 的循环里
-    RootScope scope(vm);  // 本轮 o/na 挂根，循环体末统一回收
+  Value sv = MSELF;
+  LocalPin lps(vm, sv);
+  Rooted<Set*> racc(vm, set_copy_of(vm, sv));  // L3：acc 跨轮持续挂根（rebind 换持旧值交 GC）
+  for (int a = 1; a < nargs; a++) {
     Value ov = coerce_setarg(vm, ARG(a));
-    scope.pin(ov);  // 纯生命期根：只保活不重读，scope 水位统一回收（比 LocalPin 轻）
-    Set* o = (Set*)v_ptr(ov);
-    Set* na = pyl_new_set(vm, s->frozen != 0);
-    scope.pin(v_ptrv(na));
+    LocalPin lpo(vm, ov);
+    Rooted<Set*> rna(vm, pyl_new_set(vm, ((Set*)v_ptr(sv))->frozen != 0));
     Value vo;
-    for (uint32_t i = 0; i < acc->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
-      Value k = acc->items->entries[i].k;
+    for (uint32_t i = 0; i < racc->items->esize; i++) {
+      Set* accp = racc.get();  // acc/o/na 都可能被上一轮 __hash__ 搬迁：每轮重取
+      Value k = accp->items->entries[i].k;
       if (k == VAL_UNDEF) continue;
       PinGuard pk(vm, k);  // 钉住 k 跨 dict_get + dict_set（两者的 __hash__ / __eq__ 都可能改 acc）
-      if (dict_get(vm, o->items, k, &vo)) dict_set(vm, na->items, k, VAL_NONE);
+      if (dict_get(vm, ((Set*)v_ptr(ov))->items, k, &vo))
+        dict_set(vm, rna->items, pk.get(), VAL_NONE);
     }
-    racc.rebind(na);  // 换持后 na 由 racc 护（旧 acc 交 GC），再退本轮水位
-    acc = na;
+    racc.rebind(rna.get());  // 换持后 na 由 racc 护（旧 acc 交 GC）
   }
-  return v_ptrv(acc);
+  return v_ptrv(racc.get());
 }
 static Value m_set_difference(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  MoveFreeze mf(vm);
-  CxxGuard<MoveFreeze> gmf(vm, &mf);
-  Set* s = as_set(vm, MSELF, "difference");
+  Value sv = MSELF;
+  LocalPin lps(vm, sv);
   Rooted<Set*> drops(vm, pyl_new_set(vm, false));  // L3：构造窗挂根
-  for (int a = 1; a < nargs; a++) {  // nogc: 每轮一个实参（个数为界）；释放点在 set_absorb 的循环里
-    RootScope scope(vm);  // 本轮 o 挂根，循环体末统一回收
+  for (int a = 1; a < nargs; a++) {
     Value ov = coerce_setarg(vm, ARG(a));
-    scope.pin(ov);  // 纯生命期根：只保活不重读，scope 水位统一回收（比 LocalPin 轻）
-    Set* o = (Set*)v_ptr(ov);
-    for (uint32_t i = 0; i < o->items->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
+    LocalPin lpo(vm, ov);
+    for (uint32_t i = 0; i < ((Set*)v_ptr(ov))->items->esize; i++) {
+      Set* o = (Set*)v_ptr(ov);  // 每轮重取
       Value k = o->items->entries[i].k;
       if (k == VAL_UNDEF) continue;
       PinGuard pk(vm, k);  // 同 m_set_copy
@@ -2277,33 +2273,36 @@ static Value m_set_difference(VM& vm, uint32_t args_base, int nargs, Dict*) {
     }
   }
   Value vo;
-  Rooted<Set*> out(vm, pyl_new_set(vm, s->frozen != 0));  // L3：构造窗挂根
-  for (uint32_t i = 0; i < s->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
+  Rooted<Set*> out(vm, pyl_new_set(vm, ((Set*)v_ptr(sv))->frozen != 0));  // L3：构造窗挂根
+  for (uint32_t i = 0; i < ((Set*)v_ptr(sv))->items->esize; i++) {
+    Set* s = (Set*)v_ptr(sv);  // 每轮重取
     Value k = s->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
     PinGuard pk(vm, k);  // 钉住 k 跨 dict_get + dict_set
-    if (!dict_get(vm, drops->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
+    if (!dict_get(vm, drops->items, k, &vo)) dict_set(vm, out->items, pk.get(), VAL_NONE);
   }
-  return v_ptrv(out);
+  return v_ptrv(out.get());
 }
 static Value m_set_symdiff(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "symdiff");
   (void)nargs;
-  Set* s = as_set(vm, MSELF, "symmetric_difference");
-  RootScope scope(vm);
-  Value ov = coerce_setarg(vm, MARG(1));  // 挂根：pyl_arith 集合环有重入
-  scope.pin(ov);  // 纯生命期根：只保活不重读，scope 水位统一回收（比 LocalPin 轻）
-  Set* o = (Set*)v_ptr(ov);
-  return pyl_arith(vm, OP_BXOR, v_ptrv(s), v_ptrv(o));
+  Value sv = MSELF;
+  LocalPin lps(vm, sv);
+  Value ov = coerce_setarg(vm, MARG(1));  // coerce 可重入：sv/ov 都由 LocalPin 更新
+  LocalPin lpo(vm, ov);
+  return pyl_arith(vm, OP_BXOR, sv, ov);
 }
 // 谓词公共体：遍历 a 的元素查 b——want_in=true 要求全部在（子集/超集）、false要求全部不在（不相交）
-static bool set_all_in(VM& vm, Set* a, Set* b, bool want_in) {
+static bool set_all_in(VM& vm, Value av, Value bv, bool want_in) {
   MoveFreeze mf(vm);
   CxxGuard<MoveFreeze> gmf(vm, &mf);
+  LocalPin lpa(vm, av), lpb(vm, bv);
   RootScope scope(vm);
   RootScope::Slot pk = scope.slot(VAL_NONE);
   Value vo;
-  for (uint32_t i = 0; i < a->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
+  for (uint32_t i = 0; i < ((Set*)v_ptr(av))->items->esize; i++) {
+    Set* a = (Set*)v_ptr(av);  // 每轮重取
+    Set* b = (Set*)v_ptr(bv);
     if (!a->items->entries) break;
     Value k = a->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
@@ -2315,38 +2314,29 @@ static bool set_all_in(VM& vm, Set* a, Set* b, bool want_in) {
 static Value m_set_issubset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "issubset");
   (void)nargs;
-  MoveFreeze mf(vm);
-  CxxGuard<MoveFreeze> gmf(vm, &mf);
-  Set* s = as_set(vm, MSELF, "issubset");
-  RootScope scope(vm);
+  Value sv = MSELF;
+  LocalPin lps(vm, sv);
   Value ov = coerce_setarg(vm, MARG(1));
-  scope.pin(ov);  // 纯生命期根：只保活不重读，scope 水位统一回收（比 LocalPin 轻）
-  Set* o = (Set*)v_ptr(ov);
-  return set_all_in(vm, s, o, true) ? VAL_TRUE : VAL_FALSE;
+  LocalPin lpo(vm, ov);
+  return set_all_in(vm, sv, ov, true) ? VAL_TRUE : VAL_FALSE;
 }
 static Value m_set_issuperset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "issuperset");
   (void)nargs;
-  MoveFreeze mf(vm);
-  CxxGuard<MoveFreeze> gmf(vm, &mf);
-  Set* s = as_set(vm, MSELF, "issuperset");
-  RootScope scope(vm);
+  Value sv = MSELF;
+  LocalPin lps(vm, sv);
   Value ov = coerce_setarg(vm, MARG(1));
-  scope.pin(ov);  // 纯生命期根：只保活不重读，scope 水位统一回收（比 LocalPin 轻）
-  Set* o = (Set*)v_ptr(ov);
-  return set_all_in(vm, o, s, true) ? VAL_TRUE : VAL_FALSE;
+  LocalPin lpo(vm, ov);
+  return set_all_in(vm, ov, sv, true) ? VAL_TRUE : VAL_FALSE;
 }
 static Value m_set_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "isdisjoint");
   (void)nargs;
-  MoveFreeze mf(vm);
-  CxxGuard<MoveFreeze> gmf(vm, &mf);
-  Set* s = as_set(vm, MSELF, "isdisjoint");
-  RootScope scope(vm);
+  Value sv = MSELF;
+  LocalPin lps(vm, sv);
   Value ov = coerce_setarg(vm, MARG(1));
-  scope.pin(ov);  // 纯生命期根：只保活不重读，scope 水位统一回收（比 LocalPin 轻）
-  Set* o = (Set*)v_ptr(ov);
-  return set_all_in(vm, s, o, false) ? VAL_TRUE : VAL_FALSE;
+  LocalPin lpo(vm, ov);
+  return set_all_in(vm, sv, ov, false) ? VAL_TRUE : VAL_FALSE;
 }
 
 // ---------------- file ----
