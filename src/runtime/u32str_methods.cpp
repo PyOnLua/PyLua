@@ -33,7 +33,7 @@ struct TArg : RootScope {  // 临时 u32str 的根由本对象的作用域持有
         p = sbuf;
       } else {
         tmp = pyl_u32str_from_str(vm, s);
-        keep(v_ptrv(tmp));
+        pin(v_ptrv(tmp));
         p = tmp->data;
       }
     } else {

@@ -176,7 +176,7 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
   static const char* kNames[8] = {"delimiter", "doublequote", "escapechar", "lineterminator",
                                   "quotechar", "quoting", "skipinitialspace", "strict"};
   bool from_kw[8] = {false, false, false, false, false, false, false, false};
-  auto keep = [&](int i) { if (v_is_ptr(v[i])) scope.keep(v[i]); };  // 立即量/None/未给不占槽
+  auto keep = [&](int i) { if (v_is_ptr(v[i])) scope.pin(v[i]); };  // 立即量/None/未给不占槽
   for (int i = 0; i < 8; i++) {  // nogc: 至多 8 轮（参数个数，表增长以 8 为界）；取到的值已由 scope.keep 显式挂根，轮末无需清表
     if (csv_kw_get(vm, kw, kNames[i], &v[i]) && v[i] != VAL_UNDEF) from_kw[i] = true;
     if (!from_kw[i] && base != VAL_UNDEF) {
@@ -502,8 +502,10 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
     uint32_t volatile entry_top = vm.co->stack_top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+    uint32_t volatile localpin_n0 = vm.local_pin_n;
     if (setjmp(jb)) {
-      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0);
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                       localpin_n0);
       if (exc_is(vm, vm.err, EXC_TYPE)) {
         // 清挂起态再转换：csv_throw 经 pyl_call 跑脚本 __init__ 建类实例——旧 err_pending 若残留会泄漏进嵌套执行（旧错误顶替新异常上抛）
         vm.err = VAL_NONE;

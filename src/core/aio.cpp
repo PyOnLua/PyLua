@@ -978,10 +978,11 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile save_floor = vm.ext_roots_floor;
   uint32_t volatile pause_d0 = vm.pause_n;
+  uint32_t volatile localpin_n0 = vm.local_pin_n;
   vm.recover = &jb;
   if (setjmp(jb)) {
     pyl_gc_pause_land(vm, pause_d0);  // 落点第一句：作废被抛弃帧里的 GcPause 登记
-    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0);
+    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
     vm.ext_roots_floor = save_floor;
     vm.ext_self = save_self;
     vm.ext_args_base = save_base;

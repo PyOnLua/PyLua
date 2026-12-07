@@ -1192,7 +1192,7 @@ static Value n_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // 逐个入作用域：getiter 可跑用户 __iter__——后位迭代器创建窗会收走前位 fresh 迭代器
   for (int i = 0; i < nits; i++) {  // nogc: 每轮一个迭代器（个数为界），已由 s.keep 显式挂根
     iters[i] = pyl_getiter(vm, ARG(i + 1));
-    s.keep(iters[i]);
+    s.pin(iters[i]);
   }
   Value r = nat_make(vm, 1, 0, ARG(0), VAL_NONE, nits, iters);
   isc.release(vm);
@@ -1205,7 +1205,7 @@ static Value n_filter(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value pred = ARG(0);  // None = 完整真值过滤（推进逻辑见 natiter_next）
   RootScope s(vm);
   Value it = pyl_getiter(vm, ARG(1));
-  s.keep(it);  // getiter 可跑用户 __iter__——建 NatIter 前先挂根
+  s.pin(it);  // getiter 可跑用户 __iter__——建 NatIter 前先挂根
   return nat_make(vm, 2, 0, pred, VAL_NONE, 1, &it);
 }
 
@@ -1347,17 +1347,21 @@ static Value nat_make(VM& vm, uint8_t kind, uint8_t strict, Value fn, Value sent
 
 // 单步推进。self 由调用方（pyl_iternext）PinGuard 钉住
 bool natiter_next(VM& vm, Value self, Value* out) {
-  NatIter* it = (NatIter*)v_ptr(self);
-  Value* its = ni_its(it);
+  // 搬迁：self 本体可搬。it/its 是 C++ 裸指针，pyl_iternext/pyl_pcall/pyl_truthy/pyl_eq
+  // 都是 GC 点——每轮回根槽重取（its 是变长内联数组，偏移随对象地址走，必须 ni_its(活体)）。
   RootScope s(vm);
-  switch (it->kind) {
+  auto pit = s.slot(self);
+  auto IT = [&]() -> NatIter* { return (NatIter*)v_ptr(s.get(pit)); };
+  auto ITS = [&]() -> Value* { return ni_its(IT()); };
+  switch (IT()->kind) {
     case 1: {  // map
-      if (it->n == 1) {
+      int32_t n = IT()->n;  // 构造后不变
+      if (n == 1) {
         Value a;
-        if (!pyl_iternext(vm, its[0], &a)) return false;
-        s.keep(a);
+        if (!pyl_iternext(vm, ITS()[0], &a)) return false;
+        s.pin(a);
         Value r;
-        int rc = pyl_pcall(vm, it->fn, &a, 1, &r);
+        int rc = pyl_pcall(vm, IT()->fn, &a, 1, &r);
         if (rc) {
           if (exc_is(vm, r, EXC_STOPITER)) return false;  // 函数抛 StopIteration = 耗尽
           pyl_throw(vm, r);
@@ -1366,15 +1370,15 @@ bool natiter_next(VM& vm, Value self, Value* out) {
         return true;
       }
       ScratchMem sc;
-      Value* args = (Value*)sc.get(vm, (size_t)it->n * sizeof(Value));
+      Value* args = (Value*)sc.get(vm, (size_t)n * sizeof(Value));
       uint32_t rbase = s.co->roots_n;  // s.keep 的顺序即 args 下标
-      for (int32_t i = 0; i < it->n; i++) {  // nogc: 取出值逐个 s.keep 挂根（RootScope s 本函数级回收）
-        if (!pyl_iternext(vm, its[i], &args[i])) { sc.release(vm); return false; }
-        s.keep(args[i]);  // 先保活再拉下一个（拉取可跑用户 __next__）
+      for (int32_t i = 0; i < n; i++) {  // nogc: 取出值逐个 s.keep 挂根（RootScope s 本函数级回收）
+        if (!pyl_iternext(vm, ITS()[i], &args[i])) { sc.release(vm); return false; }
+        s.pin(args[i]);  // 先保活再拉下一个（拉取可跑用户 __next__）
       }
-      for (int32_t i = 0; i < it->n; i++) args[i] = s.co->roots[rbase + (uint32_t)i];  // 后续拉取可能搬迁前面的值
+      for (int32_t i = 0; i < n; i++) args[i] = s.co->roots[rbase + (uint32_t)i];  // 后续拉取可能搬迁前面的值
       Value r;
-      int rc = pyl_pcall(vm, it->fn, args, (uint32_t)it->n, &r);
+      int rc = pyl_pcall(vm, IT()->fn, args, (uint32_t)n, &r);
       sc.release(vm);
       if (rc) {
         if (exc_is(vm, r, EXC_STOPITER)) return false;
@@ -1388,15 +1392,16 @@ bool natiter_next(VM& vm, Value self, Value* out) {
       auto sr = s.slot(VAL_NONE);
       while (true) {
         Value a;
-        if (!pyl_iternext(vm, its[0], &a)) return false;
+        if (!pyl_iternext(vm, ITS()[0], &a)) return false;
         s.set(sa, a);
+        Value fn = IT()->fn;  // 拉取是 GC 点：重取
         bool keep;
-        if (it->fn == VAL_NONE) {
+        if (fn == VAL_NONE) {
           keep = pyl_truthy(vm, s.get(sa));  // None = 完整真值过滤（CPython 同）
         } else {
           Value av = s.get(sa);
           Value r;
-          int rc = pyl_pcall(vm, it->fn, &av, 1, &r);
+          int rc = pyl_pcall(vm, fn, &av, 1, &r);
           if (rc) {
             if (exc_is(vm, r, EXC_STOPITER)) return false;
             pyl_throw(vm, r);
@@ -1408,30 +1413,31 @@ bool natiter_next(VM& vm, Value self, Value* out) {
       }
     }
     case 3: {  // zip
-      if (it->n == 0) return false;  // zip：零源恒空迭代器（CPython 同）
+      int32_t n = IT()->n;  // 构造后不变
+      if (n == 0) return false;  // zip：零源恒空迭代器（CPython 同）
       ScratchMem sc;
-      Value d0 = VAL_NONE;  // n==0（zip）的占位——空元组构造不读内容
-      Value* args = it->n ? (Value*)sc.get(vm, (size_t)it->n * sizeof(Value)) : &d0;
+      Value* args = (Value*)sc.get(vm, (size_t)n * sizeof(Value));
       uint32_t rbase = s.co->roots_n;  // s.keep 的顺序即 args 下标
       int32_t failed = -1;
-      for (int32_t i = 0; i < it->n; i++) {  // nogc: 取出值逐个 s.keep 挂根（RootScope s 本函数级回收）
-        if (!pyl_iternext(vm, its[i], &args[i])) { failed = i; break; }
-        s.keep(args[i]);
+      for (int32_t i = 0; i < n; i++) {  // nogc: 取出值逐个 s.keep 挂根（RootScope s 本函数级回收）
+        if (!pyl_iternext(vm, ITS()[i], &args[i])) { failed = i; break; }
+        s.pin(args[i]);
       }
       if (failed < 0)  // 后续拉取可能搬迁前面的值：建元组前从根槽刷新
-        for (int32_t i = 0; i < it->n; i++) args[i] = s.co->roots[rbase + (uint32_t)i];
+        for (int32_t i = 0; i < n; i++) args[i] = s.co->roots[rbase + (uint32_t)i];
       if (failed >= 0) {
         sc.release(vm);
-        if (!it->strict) return false;
+        bool strict = IT()->strict != 0;  // 重取（上面的拉取是 GC 点）
+        if (!strict) return false;
         if (failed > 0) {  // 短侧：CPython 立即报错、不扫其余（3.12 bltinmodule.c 同型）
           if (failed == 1)
             pyl_error(vm, EXC_VALUE, "zip() argument %d is shorter than argument %d", failed + 1, failed);
           pyl_error(vm, EXC_VALUE, "zip() argument %d is shorter than arguments 1-%d", failed + 1, failed);
         }
-        for (int32_t j = 1; j < it->n; j++) {  // 长侧：按序扫，首个仍产出者即报
+        for (int32_t j = 1; j < n; j++) {  // 长侧：按序扫，首个仍产出者即报
           Value extra;
           // nogc: extra 只判"是否仍有产出"即弃（布尔用途，产出值不入任何容器）
-          if (pyl_iternext(vm, its[j], &extra)) {
+          if (pyl_iternext(vm, ITS()[j], &extra)) {
             if (j == 1)
               pyl_error(vm, EXC_VALUE, "zip() argument %d is longer than argument %d", j + 1, j);
             pyl_error(vm, EXC_VALUE, "zip() argument %d is longer than arguments 1-%d", j + 1, j);
@@ -1439,28 +1445,28 @@ bool natiter_next(VM& vm, Value self, Value* out) {
         }
         return false;  // 其余全耗尽 → 正常结束（CPython 同）
       }
-      *out = v_ptrv(pyl_new_tuple(vm, args, (uint32_t)it->n));
+      *out = v_ptrv(pyl_new_tuple(vm, args, (uint32_t)n));
       sc.release(vm);
       return true;
     }
     case 5: {
       Value a;
-      if (!pyl_iternext(vm, its[0], &a)) return false;
-      s.keep(a);
-      int64_t idx = it->aux;
+      if (!pyl_iternext(vm, ITS()[0], &a)) return false;
+      s.pin(a);
+      int64_t idx = IT()->aux;  // 拉取是 GC 点：重取计数
       if (idx == INT64_MAX)  // CPython：序号越过 int64 报错
         pyl_error(vm, EXC_OVERFLOW, "enumerate counter overflow");
-      it->aux = idx + 1;
+      IT()->aux = idx + 1;
       Value kv[2] = {pyl_int(vm, idx), a};
-      s.keep(kv[0]);  // pyl_int 超 int48 会分配——建 tuple 前挂根
+      s.pin(kv[0]);  // pyl_int 超 int48 会分配——建 tuple 前挂根
       *out = v_ptrv(pyl_new_tuple(vm, kv, 2));
       return true;
     }
     case 6: {
-      int64_t idx = it->aux;
+      int64_t idx = IT()->aux;
       if (idx < 0) return false;
-      it->aux = idx - 1;
-      Value seq = its[0];
+      IT()->aux = idx - 1;
+      Value seq = ITS()[0];
       GCObject* o = v_ptr(seq);
       // 每次取都按当前长度校验（CPython list_reverseiterator 同）
       switch (o->tt) {
@@ -1474,14 +1480,14 @@ bool natiter_next(VM& vm, Value self, Value* out) {
     default: {  // callable iterator：fn == sentinel 即停（== 走 pyl_eq 全语义）
       Value d0 = VAL_NONE;
       Value r;
-      int rc = pyl_pcall(vm, it->fn, &d0, 0, &r);
+      int rc = pyl_pcall(vm, IT()->fn, &d0, 0, &r);
       if (rc) {
         if (exc_is(vm, r, EXC_STOPITER)) return false;
         pyl_throw(vm, r);
       }
-      s.keep(r);
-      if (pyl_eq(vm, r, it->sentinel)) return false;
-      *out = r;
+      auto sr = s.slot(r);  // pyl_eq 可跑 __eq__：r 也要按槽重取
+      if (pyl_eq(vm, s.get(sr), IT()->sentinel)) return false;
+      *out = s.get(sr);
       return true;
     }
   }
@@ -2107,7 +2113,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
         Value me = base_mro_entries(vm, bases->items[i]);
         if (me == VAL_UNDEF) continue;
         Value r = pyl_call(vm, me, &bv, 1);
-        scope.keep(r);
+        scope.pin(r);
         if (!(v_is_ptr(r) && v_ptr(r)->tt == T_TUPLE))
           pyl_error(vm, EXC_TYPE, "type() doesn't support MRO entry resolution; use types.new_class()");
         reps[i] = r;
@@ -2127,7 +2133,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
         }
       }
       Tuple* eff = pyl_new_tuple(vm, items, n);
-      scope.keep(v_ptrv(eff));
+      scope.pin(v_ptrv(eff));
       bases = eff;
       orig_bases = (Tuple*)v_ptr(bv);
     }
@@ -2216,7 +2222,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     hook_kwds = kwds0;
     if (has_meta_kw) {
       Dict* copy = pyl_new_dict(vm);
-      scope.keep(v_ptrv(copy));
+      scope.pin(v_ptrv(copy));
       for (uint32_t i = 0; i < kwds0->esize; i++) {  // nogc: 类关键字参数有界；元素直写已挂根的 copy
         // 经 __create_class__ 第 5 参传入的字典可带自定义键
         if (!kwds0->entries) break;
@@ -2279,7 +2285,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       // 实参 (meta, name, bases, ns) 压在 VM 栈上——跨钩子调用期间栈槽即根
       Value cargs[4] = {v_ptrv(meta), v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
       Value cls = pyl_call_kw(vm, newf, cargs, 4, hook_kwds);
-      scope.keep(cls);  // __init__ 调用期间保活
+      scope.pin(cls);  // __init__ 调用期间保活
       if (initf != VAL_UNDEF) {
         Value iargs[4] = {cls, v_ptrv(name), v_ptrv(bases), v_ptrv(dict)};
         pyl_call_kw(vm, initf, iargs, 4, hook_kwds);
@@ -2287,7 +2293,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       return cls;
     }
     // 只覆盖 __init__：🔴不得重入 pyl_create_class_call
-    scope.keep(initf);
+    scope.pin(initf);
     pending_initf = initf;
   }
   uint32_t nmros = bases->len;
@@ -2369,7 +2375,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       break;
     }
   }
-  scope.keep(v_ptrv(t));  // 新类挂根——下方可能跑用户脚本（__init_subclass__、元类钩子）
+  scope.pin(v_ptrv(t));  // 新类挂根——下方可能跑用户脚本（__init_subclass__、元类钩子）
   {  // 类体带 __annotate__（PEP 649）：所属对象 = 这个类
     Value af;
     if (dict_get_str(vm, dict, pyl_str_c(vm, "__annotate__"), &af) && v_is_ptr(af) &&
@@ -2450,7 +2456,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       Value mk;
       if (dict_get_str(vm, kwds, pyl_str_c(vm, "metaclass"), &mk)) {
         Dict* copy = pyl_new_dict(vm);
-        scope.keep(v_ptrv(copy));
+        scope.pin(v_ptrv(copy));
         for (uint32_t i = 0; i < kwds->esize; i++) {  // nogc: 类关键字参数有界；元素直写已挂根的 copy，不产生临时根
           // 同 hook_kwds 拷贝：自定义键的 __hash__/__eq__ 可清空/改写源字典——复查 + 钉住
           if (!kwds->entries) break;
@@ -2588,8 +2594,9 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "__import_star__ expects module name");
   RootScope scope(vm);
   // 相对名新建产物无根——跨 pyl_import_module 的脚本执行保活
-  Str* rname = (Str*)v_ptr(scope.keep(v_ptrv(pyl_resolve_import(vm, (Str*)v_ptr(ARG(0))))));
-  Module* m = pyl_import_module(vm, rname);
+  Value rnamev = v_ptrv(pyl_resolve_import(vm, (Str*)v_ptr(ARG(0))));
+  LocalPin lp_rname(vm, rnamev);
+  Module* m = pyl_import_module(vm, (Str*)v_ptr(rnamev));
   CallInfo* ci = vm.co->ci;
   if (!ci || !ci->func || !v_is_ptr(*ci->func) || v_ptr(*ci->func)->tt != T_FUNCTION)
     return VAL_NONE;
@@ -2599,7 +2606,7 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(envv) && v_ptr(envv)->tt == T_DICT)) return VAL_NONE;
   Dict* env = (Dict*)v_ptr(envv);
   Dict* src = m->globals;
-  scope.keep(v_ptrv(m));
+  scope.pin(v_ptrv(m));
   Value allv;
   if (dict_get_str(vm, src, pyl_str_c(vm, "__all__"), &allv)) {
     IterGuard ig(vm, allv);
@@ -2719,7 +2726,7 @@ Value n_count_elements(VM& vm, uint32_t args_base, int nargs, Dict*) {  // 非 s
         if (ei >= 0) {
           pm->entries[ei].v = pyl_int(vm, v_int(cur) + 1);
           pm->version++;  // 内容变更：IC 失效
-          gc_barrier(vm, (GCObject*)pm.obj, pm->entries[ei].v);
+          gc_barrier(vm, (GCObject*)pm.get(), pm->entries[ei].v);
           continue;
         }
       }
@@ -2749,7 +2756,7 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (len >= 0) {
     RootScope s(vm);  // keepin: nat_make 内的 gc_alloc 可触发 GC（分配补救/周期性），
                       // 分类器视 gc_alloc 为不重入故判"无 GC 点"，但 src 是栈上实参之外唯一的活引用——保住才能跨分配
-    s.keep(src);  // 序列跨 gc_alloc 挂根
+    s.pin(src);  // 序列跨 gc_alloc 挂根
     return nat_make(vm, 6, 0, VAL_NONE, VAL_NONE, 1, &src, len - 1);
   }
   Rooted<List*> l(vm, pyl_new_list(vm));  // 迭代源可为生成器：跨 resume 挂根
@@ -2777,7 +2784,7 @@ static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Dict*) {
               pyl_type_name(vm, ARG(1)));
   RootScope s(vm);
   Value it = pyl_getiter(vm, ARG(0));
-  s.keep(it);  // getiter 可跑用户 __iter__——建 NatIter 前先挂根
+  s.pin(it);  // getiter 可跑用户 __iter__——建 NatIter 前先挂根
   return nat_make(vm, 5, 0, VAL_NONE, VAL_NONE, 1, &it, start);
 }
 // min/max 共体：补 key=（按键比较、返回原值）与 default=（仅单可迭代形参——空序列返回之；多参形参给了报 TypeError）。
@@ -2794,7 +2801,7 @@ static Value minmax_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool i
   }
   bool has_key = keyf != VAL_NONE;
   RootScope scope(vm);
-  scope.keep(keyf);
+  LocalPin lpkeyf(vm, keyf);  // key 回调/迭代搬迁后自动更新
   RootScope::Slot pin_best = scope.slot(VAL_NONE);  // 当前最优槽：换值不换槽
   RootScope::Slot pin_kbest = scope.slot(VAL_NONE); // 最优的键（无 key 时即 best）
   RootScope::Slot pin_v = scope.slot(VAL_NONE);     // 当前元素槽：跨 pyl_cmp / key 调用重入保活
@@ -2802,7 +2809,7 @@ static Value minmax_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool i
   Value best, v, kv;
   if (nargs == 1) {  // 单可迭代参数
     Value it = pyl_getiter(vm, ARG(0));
-    scope.keep(it);
+    LocalPin lpit(vm, it);  // 迭代器跨 __lt__/key 重入自动更新
     if (!pyl_iternext(vm, it, &best)) {
       if (has_def) return defv;
       pyl_error(vm, EXC_VALUE, "%s() arg is an empty sequence", fname);
@@ -2854,7 +2861,7 @@ static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value acc = nargs >= 2 ? ARG(1) : pyl_int(vm, 0);
   RootScope scope(vm);
   Value it = pyl_getiter(vm, ARG(0)), v;
-  scope.keep(it);
+  LocalPin lpit(vm, it);  // 迭代器跨元素运算重入自动更新
   RootScope::Slot pin_acc = scope.slot(acc);  // 累加器槽：换值不换槽
   int mode = v_is_int(acc) ? 1 : (v_is_double(acc) ? 2 : 0);
   __int128 is = mode == 1 ? v_int(acc) : 0;
@@ -2910,7 +2917,7 @@ static Value n_any(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   RootScope scope(vm);
   Value it = pyl_getiter(vm, ARG(0)), v;
-  scope.keep(it);
+  LocalPin lpit(vm, it);
   while (true) {
     if (!pyl_iternext(vm, it, &v)) break;
     if (pyl_truthy(vm, v)) return VAL_TRUE;
@@ -2921,7 +2928,7 @@ static Value n_all(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
   RootScope scope(vm);
   Value it = pyl_getiter(vm, ARG(0)), v;
-  scope.keep(it);
+  LocalPin lpit(vm, it);
   while (true) {
     if (!pyl_iternext(vm, it, &v)) break;
     if (!pyl_truthy(vm, v)) return VAL_FALSE;
@@ -2949,7 +2956,7 @@ static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   RootScope s(vm);
   for (int i = 0; i < nargs; i++) {  // nogc: 每轮一个迭代器（个数为界），已由 s.keep 显式挂根
     iters[i] = pyl_getiter(vm, ARG(i));
-    s.keep(iters[i]);
+    s.pin(iters[i]);
   }
   Value r = nat_make(vm, 3, strict ? 1 : 0, VAL_NONE, VAL_NONE, nargs, iters);
   isc.release(vm);
@@ -3263,9 +3270,9 @@ static Value n_eval(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!p) raise_syntax(vm, "<string>");
   RootScope scope(vm);
   // p 跨 eval_env（实参映射的拷贝可重入）；env 跨下面的脚本调用
-  scope.keep(v_ptrv(p));
+  scope.pin(v_ptrv(p));
   Dict* env = eval_env(vm, nargs >= 2 ? ARG(1) : VAL_NONE);
-  scope.keep(v_ptrv(env));
+  scope.pin(v_ptrv(env));
   Value r = pyl_call(vm, pyl_make_module_fn(vm, p, env), nullptr, 0);
   return r;
 }
@@ -3278,9 +3285,9 @@ static Value n_exec(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!p) raise_syntax(vm, "<string>");
   RootScope scope(vm);
   // p 跨 eval_env（实参映射的拷贝可重入）；env 跨下面的脚本调用
-  scope.keep(v_ptrv(p));
+  scope.pin(v_ptrv(p));
   Dict* env = eval_env(vm, nargs >= 2 ? ARG(1) : VAL_NONE);
-  scope.keep(v_ptrv(env));
+  scope.pin(v_ptrv(env));
   pyl_call(vm, pyl_make_module_fn(vm, p, env), nullptr, 0);
   return VAL_NONE;
 }
@@ -3722,6 +3729,8 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->gc.guard = (guard && guard[0] == '1') ? 1 : 0;
   const char* poison = getenv("PYLUA_GC_POISON");
   vm->gc.poison = (poison && poison[0] == '1') ? 1 : 0;
+  const char* move_check = getenv("PYLUA_GC_MOVE_CHECK");
+  vm->gc.move_check = (move_check && move_check[0] == '1') ? 1 : 0;  // APICHECK 陈旧指针诊断（opt-in）
   vm->gc.minor_frac_pct = 25;
   vm->gc.stepmul_pct = 50;
 #ifdef PYL_GC_STRESS_DEFAULT

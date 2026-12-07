@@ -127,20 +127,20 @@ namespace pyl {
 template <class F>
 static bool forensic_each_ref(GCObject* h, F&& f) {
   switch (h->tt) {
-    case T_LIST: { List* l = (List*)h; for (uint32_t i = 0; i < l->size; i++) if (v_is_ptr(l->items[i]) && f("items", v_ptr(l->items[i]))) return true; break; }
+    case T_LIST: { List* l = (List*)h; if (l->items) for (uint32_t i = 0; i < l->size; i++) if (v_is_ptr(l->items[i]) && f("items", v_ptr(l->items[i]))) return true; break; }
     case T_TUPLE: { Tuple* t = (Tuple*)h; for (uint32_t i = 0; i < t->len; i++) if (v_is_ptr(t->items[i]) && f("items", v_ptr(t->items[i]))) return true; break; }
-    case T_DICT: { Dict* d = (Dict*)h; for (uint32_t i = 0; i < d->esize; i++) { if (d->entries[i].k == VAL_UNDEF) continue; if (v_is_ptr(d->entries[i].k) && f("entry.k", v_ptr(d->entries[i].k))) return true; if (v_is_ptr(d->entries[i].v) && f("entry.v", v_ptr(d->entries[i].v))) return true; } break; }
+    case T_DICT: { Dict* d = (Dict*)h; if (d->entries) for (uint32_t i = 0; i < d->esize; i++) { if (d->entries[i].k == VAL_UNDEF) continue; if (v_is_ptr(d->entries[i].k) && f("entry.k", v_ptr(d->entries[i].k))) return true; if (v_is_ptr(d->entries[i].v) && f("entry.v", v_ptr(d->entries[i].v))) return true; } break; }
     case T_SET: if (f("items", (GCObject*)((Set*)h)->items)) return true; break;
     case T_INSTANCE: { Instance* in = (Instance*)h; if (f("type", (GCObject*)in->type)) return true; if (f("attrs", (GCObject*)in->attrs)) return true; if (v_is_ptr(in->payload) && f("payload", v_ptr(in->payload))) return true; break; }
     case T_MODULE: { Module* m = (Module*)h; if (f("globals", (GCObject*)m->globals)) return true; if (f("name", (GCObject*)m->name)) return true; break; }
     case T_TYPE: { Type* t = (Type*)h; if (f("dict", (GCObject*)t->dict)) return true; if (f("name", (GCObject*)t->name)) return true; if (t->meta && f("meta", (GCObject*)t->meta)) return true; if (t->qualname && f("qualname", (GCObject*)t->qualname)) return true; for (uint32_t i = 0; i < t->nmro; i++) if (f("mro", (GCObject*)t->mro[i])) return true; if (t->bases) for (uint32_t i = 0; i < t->nbases; i++) if (f("bases", (GCObject*)t->bases[i])) return true; break; }
-    case T_FUNCTION: { Function* fn = (Function*)h; if (f("p", (GCObject*)fn->p)) return true; if (fn->defaults && f("defaults", (GCObject*)fn->defaults)) return true; if (fn->kw_defaults && f("kw_defaults", (GCObject*)fn->kw_defaults)) return true; if (fn->attrs && f("attrs", (GCObject*)fn->attrs)) return true; if (fn->slots && f("slots", (GCObject*)fn->slots)) return true; for (uint32_t i = 0; i < fn->nupvals; i++) if (f("upvals", (GCObject*)fn->upvals[i])) return true; break; }
-    case T_PROTO: { Proto* p2 = (Proto*)h; if (f("name", (GCObject*)p2->name)) return true; if (f("source", (GCObject*)p2->source)) return true; if (f("module_name", (GCObject*)p2->module_name)) return true; if (p2->annot && f("annot", (GCObject*)p2->annot)) return true; if (p2->doc && f("doc", (GCObject*)p2->doc)) return true; if (p2->qualname && f("qualname", (GCObject*)p2->qualname)) return true; for (uint32_t i = 0; i < p2->nk; i++) if (v_is_ptr(p2->k[i]) && f("k", v_ptr(p2->k[i]))) return true; if (p2->ics) for (uint32_t i = 0; i < p2->ncode; i++) if (p2->ics[i].valid && v_is_ptr(p2->ics[i].val) && f("ic.val", v_ptr(p2->ics[i].val))) return true; for (uint32_t i = 0; i < p2->nprotos; i++) if (f("protos", (GCObject*)p2->protos[i])) return true; if (p2->param_names) for (uint32_t i = 0; i < p2->nparam_names; i++) if (f("param_names", (GCObject*)p2->param_names[i])) return true; if (p2->kwonly_names) for (uint32_t i = 0; i < p2->nkwonly; i++) if (f("kwonly_names", (GCObject*)p2->kwonly_names[i])) return true; if (p2->varnames) for (uint32_t i = 0; i < p2->nvarnames; i++) if (f("varnames", (GCObject*)p2->varnames[i])) return true; break; }
+    case T_FUNCTION: { Function* fn = (Function*)h; if (f("p", (GCObject*)fn->p)) return true; if (fn->defaults && f("defaults", (GCObject*)fn->defaults)) return true; if (fn->kw_defaults && f("kw_defaults", (GCObject*)fn->kw_defaults)) return true; if (fn->attrs && f("attrs", (GCObject*)fn->attrs)) return true; if (fn->slots && f("slots", (GCObject*)fn->slots)) return true; if (fn->upvals) for (uint32_t i = 0; i < fn->nupvals; i++) if (f("upvals", (GCObject*)fn->upvals[i])) return true; break; }
+    case T_PROTO: { Proto* p2 = (Proto*)h; if (f("name", (GCObject*)p2->name)) return true; if (f("source", (GCObject*)p2->source)) return true; if (f("module_name", (GCObject*)p2->module_name)) return true; if (p2->annot && f("annot", (GCObject*)p2->annot)) return true; if (p2->doc && f("doc", (GCObject*)p2->doc)) return true; if (p2->qualname && f("qualname", (GCObject*)p2->qualname)) return true; if (p2->k) for (uint32_t i = 0; i < p2->nk; i++) if (v_is_ptr(p2->k[i]) && f("k", v_ptr(p2->k[i]))) return true; if (p2->ics) for (uint32_t i = 0; i < p2->ncode; i++) if (p2->ics[i].valid && v_is_ptr(p2->ics[i].val) && f("ic.val", v_ptr(p2->ics[i].val))) return true; if (p2->protos) for (uint32_t i = 0; i < p2->nprotos; i++) if (f("protos", (GCObject*)p2->protos[i])) return true; if (p2->param_names) for (uint32_t i = 0; i < p2->nparam_names; i++) if (f("param_names", (GCObject*)p2->param_names[i])) return true; if (p2->kwonly_names) for (uint32_t i = 0; i < p2->nkwonly; i++) if (f("kwonly_names", (GCObject*)p2->kwonly_names[i])) return true; if (p2->varnames) for (uint32_t i = 0; i < p2->nvarnames; i++) if (f("varnames", (GCObject*)p2->varnames[i])) return true; break; }
     case T_BOUND: { Bound* b = (Bound*)h; if (v_is_ptr(b->self) && f("self", v_ptr(b->self))) return true; if (v_is_ptr(b->func) && f("func", v_ptr(b->func))) return true; break; }
     case T_WRAPPER: { Wrapper* w = (Wrapper*)h; if (v_is_ptr(w->a) && f("a", v_ptr(w->a))) return true; if (v_is_ptr(w->b) && f("b", v_ptr(w->b))) return true; if (v_is_ptr(w->c) && f("c", v_ptr(w->c))) return true; if (v_is_ptr(w->d) && f("d", v_ptr(w->d))) return true; break; }
     case T_SLICE: { Slice* s = (Slice*)h; if (v_is_ptr(s->start) && f("start", v_ptr(s->start))) return true; if (v_is_ptr(s->stop) && f("stop", v_ptr(s->stop))) return true; if (v_is_ptr(s->step) && f("step", v_ptr(s->step))) return true; break; }
     case T_UPVAL: { Upvalue* u = (Upvalue*)h; if (v_is_ptr(u->closed) && f("closed", v_ptr(u->closed))) return true; if (u->slot && v_is_ptr(*u->slot) && f("slot*", v_ptr(*u->slot))) return true; break; }
-    case T_COROUTINE: { Coroutine* c = (Coroutine*)h; for (uint32_t i = 0; i < c->stack_top && i < c->stacksize; i++) if (v_is_ptr(c->stack[i]) && f("costack", v_ptr(c->stack[i]))) return true; break; }
+    case T_COROUTINE: { Coroutine* c = (Coroutine*)h; if (c->stack) for (uint32_t i = 0; i < c->stack_top && i < c->stacksize; i++) if (v_is_ptr(c->stack[i]) && f("costack", v_ptr(c->stack[i]))) return true; break; }
     case T_ITER: { Iter* it = (Iter*)h; if (v_is_ptr(it->src) && f("src", v_ptr(it->src))) return true; break; }
     case T_NATITER: { NatIter* ni = (NatIter*)h; if (v_is_ptr(ni->fn) && f("fn", v_ptr(ni->fn))) return true; if (v_is_ptr(ni->sentinel) && f("sentinel", v_ptr(ni->sentinel))) return true; { Value* its = ni_its(ni); for (int32_t i = 0; i < ni->n; i++) if (v_is_ptr(its[i]) && f("its", v_ptr(its[i]))) return true; } break; }
     case T_DICTVIEW: if (f("d", (GCObject*)((DictView*)h)->d)) return true; break;
@@ -172,6 +172,55 @@ void report_still_referenced(VM& vm, GCObject* victim) {
           (unsigned)(o->marked & 3), via);
       if (tn > 0) _write(2, tb, (unsigned)tn);
     }
+  }
+}
+
+// APICHECK 分代不变式①（propagate 之后、from-space 回收之前调用）：活对象不得再指向
+// from-space 对象——活对象都被遍历过，被搬走的子对象应已就地写回新地址；仍指 from-space
+// 说明 holder 没被遍历（漏登记/出列过早），from-space 收口后即悬垂。
+void gc_apicheck_no_fromspace_refs(VM& vm, const char* where) {
+  GC& g = vm.gc;
+  if (!g.nrs[0] || !g.copy_allowed || !g.nrs_used[g.nrs_active]) return;
+  uint8_t* fb = g.nrs[g.nrs_active];
+  uint8_t* fe = fb + g.nrs_used[g.nrs_active];
+  uint8_t* tb2 = g.nrs[g.nrs_active ^ 1];
+  uint8_t* te2 = tb2 + g.nrs_used[g.nrs_active ^ 1];
+  auto in_from = [&](GCObject* o) {
+    uint8_t* p = (uint8_t*)o;
+    return p >= fb && p < fe;
+  };
+  char buf[256];
+  int hits = 0;
+  auto chk = [&](GCObject* o) {
+    if (o->tt == T_MEMVIEW) return;  // owner 由 gc_detach_dead_memviews 单独修正
+    forensic_each_ref(o, [&](const char* fld, GCObject* ref) {
+      if (!in_from(ref)) return false;
+      if (fld[0] == 'i' && fld[1] == 'c') return false;  // IC 槽：搬迁后由 ic_epoch 统一失效
+      hits++;
+      int tn = snprintf(buf, sizeof(buf),
+          "[apicheck] %s: 活对象 tt=%u o=%p 仍指 from-space %p (tt=%u fwd=%d) via %s\n",
+          where, (unsigned)o->tt, (void*)o, (void*)ref, (unsigned)ref->tt,
+          (ref->marked & GC_FORWARDED) ? 1 : 0, fld);
+      if (tn > 0) _write(2, buf, (unsigned)tn);
+      return false;
+    });
+  };
+  // 活对象：objects 链上的老年代 + 已黑幼年，以及 to-space 幸存者
+  for (GCObject* o = g.objects; o; o = o->next) {
+    if (!gc_is_old(o) && (o->marked & 0x3) != GC_BLACK) continue;
+    chk(o);
+  }
+  for (uint8_t* p = tb2; p < te2;) {
+    GCObject* o = (GCObject*)p;
+    uint32_t sz = o->size;
+    if (sz < sizeof(GCObject)) break;
+    p += ((size_t)sz + 15u) & ~(size_t)15u;
+    chk(o);
+  }
+  if (hits) {
+    int tn = snprintf(buf, sizeof(buf), "[apicheck] %s: %d 条 from-space 悬垂引用\n", where, hits);
+    if (tn > 0) _write(2, buf, (unsigned)tn);
+    abort();
   }
 }
 
@@ -228,6 +277,42 @@ void gc_debug_validate(VM& vm) {
     return false;
   };
   char tb[160];
+  // APICHECK 分代不变式②（O2Y 登记）：老年代 holder 持**幼年**子对象 ⇒ 必须仍在记忆集
+  // （t1/t2 之一，或 REM_T1 置位）。违反即写屏障登记丢失或出列过早——下一轮复制式 minor
+  // 不会遍历该 holder，子对象被 sweep，entry 悬垂（016ee22 前 495 的 __cause__ 即此）。
+  // 先于悬垂检查执行：本项是根因，悬垂只是后果。
+  // 排除项：IC 槽（epoch 统一失效）、upvalue 的 slot*、协程栈（两者本身即根）。
+  {
+    auto in_rem = [&](GCObject* o) {
+      for (uint32_t i = 0; i < g.rem_n; i++) if (g.remembered[i] == o) return true;
+      for (uint32_t i = 0; i < g.rem2_n; i++) if (g.remembered2[i] == o) return true;
+      return false;
+    };
+    const char* young_fld = nullptr;
+    GCObject* guilty = nullptr;
+    for (GCObject* o = g.objects; o && !guilty; o = o->next) {
+      if (!gc_is_old(o)) continue;
+      if (o->marked & GC_REM_T1) continue;
+      if (in_rem(o)) continue;
+      forensic_each_ref(o, [&](const char* fld, GCObject* ref) {
+        if (fld[0] == 'i' && fld[1] == 'c') return false;              // IC 槽
+        if (fld[0] == 's' && fld[1] == 'l' && fld[4] == '*') return false;  // upvalue slot*
+        if (fld[0] == 'c' && fld[1] == 'o') return false;              // coroutine costack
+        if (!ref || !in_list(ref)) return false;  // 悬垂另有专项检查，且此处不得解引用野指针
+        if (!gc_is_old(ref)) { young_fld = fld; guilty = o; return true; }
+        return false;
+      });
+    }
+    if (guilty) {
+      int tn = snprintf(tb, sizeof(tb),
+          "[apicheck] O2Y 登记丢失: holder tt=%u o=%p age=%u marked=%#x 幼年子对象 via %s\n",
+          (unsigned)guilty->tt, (void*)guilty,
+          (unsigned)((guilty->marked & GC_AGE_MASK) >> 2), (unsigned)guilty->marked,
+          young_fld ? young_fld : "?");
+      if (tn > 0) _write(2, tb, (unsigned)tn);
+      abort();
+    }
+  }
   for (GCObject* o = vm.gc.objects; o; o = o->next) {
     bool bad = false;
     const char* why = "";
@@ -410,6 +495,7 @@ void gc_debug_validate(VM& vm) {
     }
   }
   // 精确根：keep 表已删除；根槽由 Coroutine::stack/roots 扫描，法证检查只保留堆链快照校验。
+  //
   vm.alloc_fn(vm.alloc_ud, (void*)snap, 0, 0);
 }
 

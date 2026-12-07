@@ -96,20 +96,22 @@ Value dm_finish(VM& vm, DecCtx* c, mpd_t* r, uint32_t status) {
 }
 
 struct OpSlots {
-  Value v[3];
+  RootScope::Slot vs[3];  // 操作数槽：十进制值可搬，后续一律 scope.get(vs[i]) 重取
   mpd_t* m[3];
   int n = 0;
 };
 OpSlots dm_ops(VM& vm, RootScope& scope, uint32_t ab, int na, int count, bool allow_float) {
   OpSlots s{};
-  for (int i = 0; i < count; i++) {  // nogc: 至多 3 轮（操作数个数），结果已由 scope.keep 显式挂根
+  for (int i = 0; i < count; i++) {  // nogc: 至多 3 轮（操作数个数），结果已由 scope.slot 显式挂根
     if (na <= i + 1) break;
     Value ov = dm_operand(vm, ab, na, i + 1, allow_float);
     if (ov == VAL_UNDEF) break;
-    s.v[i] = scope.keep(dec_operand_or_null(vm, ov));
-    if (s.v[i] == VAL_UNDEF)
+    Value dv = dec_operand_or_null(vm, ov);
+    s.vs[i] = scope.slot(dv);
+    dv = scope.get(s.vs[i]);
+    if (dv == VAL_UNDEF)
       pyl_error(vm, EXC_TYPE, "cannot convert operand to decimal");
-    s.m[i] = dec_ptr(s.v[i]);
+    s.m[i] = dec_ptr(dv);
     s.n++;
   }
   return s;
@@ -771,10 +773,10 @@ static Value cm_divmod(VM& vm, uint32_t ab, int na, Dict*) {
   mpd_qdivmod(q, r, s.m[0], s.m[1], &mc, &st);  // IBM spec 截断语义（同 dec_arith 注）
   hq.p = nullptr;  // 所有权交 dec_wrap
   Value qv = dec_wrap(vm, q);
-  scope.keep(qv);
   hr.p = nullptr;
   Value rv = dec_wrap(vm, r);
-  scope.keep(rv);
+  LocalPin lpq(vm, qv);
+  LocalPin lpr(vm, rv);
   dec_signal_check(vm, c, st);
   Value iv2[2] = {qv, rv};
   Tuple* t = pyl_new_tuple(vm, iv2, 2);

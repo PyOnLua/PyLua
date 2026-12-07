@@ -415,8 +415,10 @@ Value dec_arith(VM& vm, Op op, Value a, Value b) {
               dec_arith_name(op), pyl_type_name(vm, other));
 
   RootScope scope(vm);  // 操作数的根进作用域（原值 / int·float 精确转的新建 Decimal）
-  Value va = scope.keep(dec_operand_or_null(vm, a));  // a 侧（Decimal 原值或 int 精确转）
-  Value vb = scope.keep(dec_operand_or_null(vm, b));
+  Value va = dec_operand_or_null(vm, a);  // a 侧（Decimal 原值或 int 精确转）
+  Value vb = dec_operand_or_null(vm, b);
+  LocalPin lpva(vm, va);
+  LocalPin lpvb(vm, vb);
   const mpd_t* A = v_is_decimal(va) ? dec_ptr(va) : dec_ptr(vb);  // 见下（A=a 序）
   const mpd_t* B = v_is_decimal(vb) ? dec_ptr(vb) : dec_ptr(va);
   // 保持原左右序（非交换运算）；两侧非 Decimal 情形已在上文排除
@@ -460,7 +462,7 @@ Value dec_arith(VM& vm, Op op, Value a, Value b) {
     hold.p1 = nullptr;
   }
   Value rv = dec_wrap(vm, r);
-  scope.keep(rv);  // 产物过信号检查（dict_set/raise 可重入 GC）
+  LocalPin lprv(vm, rv);  // 产物过信号检查（dict_set/raise 可重入 GC）
   dec_signal_check(vm, c, status);
   return rv;
 }
@@ -472,8 +474,10 @@ Value dec_divmod(VM& vm, Value a, Value b) {
     pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for divmod: '%s' and '%s'",
               pyl_type_name(vm, a), pyl_type_name(vm, b));
   RootScope scope(vm);  // 操作数的根进作用域（原值 / int·float 精确转的新建 Decimal）
-  Value va = scope.keep(dec_operand_or_null(vm, a));
-  Value vb = scope.keep(dec_operand_or_null(vm, b));
+  Value va = dec_operand_or_null(vm, a);
+  Value vb = dec_operand_or_null(vm, b);
+  LocalPin lpva(vm, va);
+  LocalPin lpvb(vm, vb);
   if (va == VAL_UNDEF || vb == VAL_UNDEF) {
     pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for divmod: '%s' and '%s'",
               pyl_type_name(vm, a), pyl_type_name(vm, b));
@@ -495,10 +499,10 @@ Value dec_divmod(VM& vm, Value a, Value b) {
   mpd_qdivmod(hold.q, hold.r, L, R, &mc, &status);  // IBM spec 截断语义（勿做 Python floor 修正）
   mpd_t* q = hold.q; hold.q = nullptr;
   Value qv = dec_wrap(vm, q);
-  scope.keep(qv);
   mpd_t* r = hold.r; hold.r = nullptr;
   Value rv = dec_wrap(vm, r);
-  scope.keep(rv);
+  LocalPin lpq(vm, qv);
+  LocalPin lpr(vm, rv);
   dec_signal_check(vm, c, status);
   Value items[2] = {qv, rv};
   Tuple* t = pyl_new_tuple(vm, items, 2);
@@ -508,8 +512,10 @@ Value dec_divmod(VM& vm, Value a, Value b) {
 // ---------------- 比较 ----
 bool dec_eq_values(VM& vm, Value a, Value b) {
   RootScope scope(vm);  // 操作数的根进作用域（原值 / int·float 精确转的新建 Decimal）
-  Value va = scope.keep(dec_operand_or_null(vm, a));
-  Value vb = scope.keep(dec_operand_or_null(vm, b));
+  Value va = dec_operand_or_null(vm, a);
+  Value vb = dec_operand_or_null(vm, b);
+  LocalPin lpva(vm, va);
+  LocalPin lpvb(vm, vb);
   if (va == VAL_UNDEF || vb == VAL_UNDEF) {
     return false;  // 非数值对（调用方已门控——防御）
   }
@@ -535,8 +541,10 @@ bool dec_eq_values(VM& vm, Value a, Value b) {
 
 int dec_cmp_values(VM& vm, Value a, Value b) {
   RootScope scope(vm);  // 操作数的根进作用域（原值 / int·float 精确转的新建 Decimal）
-  Value va = scope.keep(dec_operand_or_null(vm, a));
-  Value vb = scope.keep(dec_operand_or_null(vm, b));
+  Value va = dec_operand_or_null(vm, a);
+  Value vb = dec_operand_or_null(vm, b);
+  LocalPin lpva(vm, va);
+  LocalPin lpvb(vm, vb);
   if (va == VAL_UNDEF || vb == VAL_UNDEF) {
     return 3;  // 非数值对——调用方落 TypeError 路径
   }

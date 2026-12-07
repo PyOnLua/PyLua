@@ -94,14 +94,14 @@ struct Conv<std::vector<T>> {
       pyl_error(vm, EXC_TYPE, "expected list");
     List* l = (List*)v_ptr(v);
     RootScope scope(vm);
-    std::vector<Value> vals;
-    CxxGuard<std::vector<Value>> gvals(vm, &vals);  // 元素转换可 pyl_error（longjmp 跳过析构）：局部容器经清理链释放
-    vals.reserve(l->size);
-    for (uint32_t i = 0; i < l->size; i++) vals.push_back(scope.keep(l->items[i]));
+    std::vector<RootScope::Slot> slots;
+    CxxGuard<std::vector<RootScope::Slot>> gslots(vm, &slots);
+    slots.reserve(l->size);
+    for (uint32_t i = 0; i < l->size; i++) slots.push_back(scope.slot(l->items[i]));
     std::vector<T> out;
     CxxGuard<std::vector<T>> gout(vm, &out);
-    out.reserve(vals.size());
-    for (Value e : vals) out.push_back(Conv<T>::from(vm, e));
+    out.reserve(slots.size());
+    for (RootScope::Slot s : slots) out.push_back(Conv<T>::from(vm, scope.get(s)));
     return out;
   }
 };
@@ -126,14 +126,14 @@ static M map_conv_from(VM& vm, Value v) {
   Dict* d = (Dict*)v_ptr(v);
   // 键值先成对拷进局部数组并挂根，再转换（同 Conv<vector>::from）：键的转换可重入脚本，其间原字典可能被改写或回收——之后不再读 d 的内部结构
   RootScope scope(vm);
-  std::vector<Value> kvs;
-  CxxGuard<std::vector<Value>> gkvs(vm, &kvs);  // 键值转换可 pyl_error（longjmp 跳过析构）：经清理链释放
+  std::vector<RootScope::Slot> kvs;
+  CxxGuard<std::vector<RootScope::Slot>> gkvs(vm, &kvs);
   kvs.reserve((size_t)d->elive * 2);
   for (uint32_t i = 0; i < d->esize; i++) {
     Value k = d->entries[i].k;
     if (k == VAL_UNDEF) continue;  // 空槽/已删死槽
-    kvs.push_back(scope.keep(k));
-    kvs.push_back(scope.keep(d->entries[i].v));
+    kvs.push_back(scope.slot(k));
+    kvs.push_back(scope.slot(d->entries[i].v));
   }
   M out;
   CxxGuard<M> gout(vm, &out);
@@ -141,9 +141,9 @@ static M map_conv_from(VM& vm, Value v) {
   using V = typename M::mapped_type;
   for (size_t i = 0; i + 1 < kvs.size(); i += 2) {
     // 键值顺序转换、各自成句：先转好的键挂 CxxGuard——值转换失败（longjmp 跳过析构）时不泄漏
-    std::remove_cv_t<std::remove_reference_t<K>> k = Conv<K>::from(vm, kvs[i]);
+    std::remove_cv_t<std::remove_reference_t<K>> k = Conv<K>::from(vm, scope.get(kvs[i]));
     CxxGuard<std::remove_cv_t<std::remove_reference_t<K>>> gk(vm, &k);
-    std::remove_cv_t<std::remove_reference_t<V>> v = Conv<V>::from(vm, kvs[i + 1]);
+    std::remove_cv_t<std::remove_reference_t<V>> v = Conv<V>::from(vm, scope.get(kvs[i + 1]));
     out.emplace(std::move(k), std::move(v));
   }
   return out;
@@ -262,9 +262,22 @@ template <typename... Args>
 struct PinnedCallArgs {
   static constexpr size_t N = sizeof...(Args);
   RootScope scope;  // 声明在最前：先构造（vals 的转换在它的保护之下）
+  RootScope::Slot slots[N ? N : 1]{};
   Value vals[N + 1];
+  struct Tag {};
+  template <size_t... I>
+  PinnedCallArgs(VM& vm, Tag, std::index_sequence<I...>, Args... args) : scope(vm) {
+    // 逐个转换并开槽：转换之间可重入脚本/GC，槽里的值随搬迁就地更新。
+    ((slots[I] = scope.slot(Conv<Args>::to(vm, args))), ...);
+    refresh();
+  }
   explicit PinnedCallArgs(VM& vm, Args... args)
-      : scope(vm), vals{scope.keep(Conv<Args>::to(vm, args))..., VAL_NONE} {}
+      : PinnedCallArgs(vm, Tag{}, std::index_sequence_for<Args...>{}, args...) {}
+  void refresh() {
+    for (size_t i = 0; i < N; i++) vals[i] = scope.get(slots[i]);
+    vals[N] = VAL_NONE;
+  }
+  Value* data() { refresh(); return vals; }  // 调用前重取：转换期间值可能已搬迁
   PinnedCallArgs(const PinnedCallArgs&) = delete;
   PinnedCallArgs& operator=(const PinnedCallArgs&) = delete;
 };
@@ -716,7 +729,7 @@ class Engine {
     if (f == VAL_NONE) pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
     PinGuard fpin(*vm_, f);  // 实参封送会分配；可重入脚本不得让 callable 从根区脱落
     PinnedCallArgs<Args...> pa(*vm_, args...);
-    Value r = pyl_call(*vm_, f, pa.vals, (uint32_t)sizeof...(Args));
+    Value r = pyl_call(*vm_, f, pa.data(), (uint32_t)sizeof...(Args));
     // 转换期间钉住返回值：pyl_call 返回后不再自动保活
     PinGuard rpin(*vm_, r);
     return Conv<Ret>::from(*vm_, r);
@@ -751,9 +764,11 @@ class Engine {
     uint32_t volatile entry_top = vm.co->stack_top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t pause_d0 = vm.pause_n;
+    uint32_t volatile localpin_n0 = vm.local_pin_n;
     if (setjmp(jb)) {
       pyl_gc_pause_land(vm, pause_d0);  // 落点第一句：先恢复禁 GC 计数
-      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0);
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                       localpin_n0);
       Value errv = vm.err;
       PinGuard perr(vm, errv);
       vm.err_pending = 0;
@@ -771,7 +786,7 @@ class Engine {
       PinGuard fpin(*vm_, f);
       PinnedCallArgs<Args...> pa(*vm_, args...);
       Value r;
-      if (pyl_pcall(*vm_, f, pa.vals, (uint32_t)sizeof...(Args), &r) != 0) {
+      if (pyl_pcall(*vm_, f, pa.data(), (uint32_t)sizeof...(Args), &r) != 0) {
         last_error_ = exc_text(*vm_, r);
         break;
       }
@@ -800,7 +815,7 @@ class Engine {
       pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
     PinGuard fpin(*vm_, f);  // 同 call_of：封送/绑定期间保活 callable
     PinnedCallArgs<Args...> pa(*vm_, args...);
-    Value coro = pyl_call(*vm_, f, pa.vals, (uint32_t)sizeof...(Args));
+    Value coro = pyl_call(*vm_, f, pa.data(), (uint32_t)sizeof...(Args));
     if (!v_is_ptr(coro) || v_ptr(coro)->tt != T_COROUTINE)
       pyl_error(*vm_, EXC_TYPE, "'%s.%s' is not an async function", module, fn);
     Value r = pyl_call(*vm_, runf, &coro, 1);  // 传不钉：coro 入口压栈成根
@@ -823,9 +838,11 @@ class Engine {
     uint32_t volatile entry_top = vm.co->stack_top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t pause_d0 = vm.pause_n;
+    uint32_t volatile localpin_n0 = vm.local_pin_n;
     if (setjmp(jb)) {
       pyl_gc_pause_land(vm, pause_d0);  // 落点第一句：先恢复禁 GC 计数
-      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0);
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                       localpin_n0);
       Value errv = vm.err;
       PinGuard perr(vm, errv);
       vm.err_pending = 0;
@@ -849,7 +866,7 @@ class Engine {
       PinGuard fpin(*vm_, f);
       PinnedCallArgs<Args...> pa(*vm_, args...);
       Value coro;
-      if (pyl_pcall(*vm_, f, pa.vals, (uint32_t)sizeof...(Args), &coro) != 0) {
+      if (pyl_pcall(*vm_, f, pa.data(), (uint32_t)sizeof...(Args), &coro) != 0) {
         last_error_ = exc_text(*vm_, coro);
         break;
       }
@@ -1074,9 +1091,11 @@ class Engine {
     CallInfo* volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->stack_top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;  // 先取水位：不含下方 rpin
+    uint32_t volatile localpin_n0 = vm.local_pin_n;
     PinGuard rpin(vm, r);  // 转换期间钉住返回值 / 异常对象（__str__ 重入可触发 GC）
     if (setjmp(jb)) {
-      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0);
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                       localpin_n0);
       rpin.dismiss();  // 落点已把 rpin 槽随水位作废：析构不得再 unpin 陈旧槽（APICHECK 会 abort）
       vm.err_pending = 0;  // 须先清再取消息：pyl_strvalue=str 会重入 execute
       // 预置 OOM 单例：字面量直取——pyl_strvalue 会执行异常类 __str__（脚本，需分配），硬 OOM 下再抛即无 recover 可落

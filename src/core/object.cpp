@@ -1470,6 +1470,7 @@ static inline CmpDepthGuard cmp_depth_enter(VM& vm) {
 
 // 备注键的哈希（实例 / 元组 / frozenset / decimal——可能跑用户代码）
 uint64_t pyl_hash(VM& vm, Value v) {
+  PYL_APICHECK_VALUE(vm, v, "pyl_hash");
   if (!v_is_ptr(v)) return hash_plain(vm, v);
   GCObject* o = v_ptr(v);
   switch (o->tt) {
@@ -1614,14 +1615,15 @@ Set* pyl_dictview_as_set(VM& vm, DictView* v) {
 
 // __ne__ 优先（CPython 语义：!= 先查 __ne__，未定义回落 !__eq__；左实例先、右实例反射）
 bool pyl_ne(VM& vm, Value a, Value b) {
-  Value pair[2][2] = {{a, b}, {b, a}};
+  PYL_APICHECK_VALUE(vm, a, "pyl_ne.a");
+  PYL_APICHECK_VALUE(vm, b, "pyl_ne.b");
+  LocalPin pa(vm, a), pb(vm, b);
   for (int i = 0; i < 2; i++) {  // nogc: 至多 2 轮（两侧操作数），只取布尔结果
-    Value lhs = pair[i][0];
+    Value lhs = i ? b : a;
     if (v_is_ptr(lhs) && v_ptr(lhs)->tt == T_INSTANCE) {
       Value f = type_find_attr(vm, ((Instance*)v_ptr(lhs))->type, pyl_rstr(vm, RID_NE));
       if (f != VAL_UNDEF) {
-        Value args[2] = {lhs, pair[i][1]};
-        // a/b 跨这次调用后仍供对侧/回落比较使用：由调用方栈根保活（本函数不再自动入根）
+        Value args[2] = {lhs, i ? a : b};
         Value r = pyl_call(vm, f, args, 2);
         // NotImplemented：本侧未实现——试对侧 __ne__，再回落 !__eq__（CPython 同）
         if (!v_is_notimpl(vm, r)) return v_truthy_raw(r);
@@ -1656,6 +1658,8 @@ static int bi_cmp_double_nothrow(BigInt* x, double d) {
 }
 
 bool pyl_eq(VM& vm, Value a, Value b) {
+  PYL_APICHECK_VALUE(vm, a, "pyl_eq.a");
+  PYL_APICHECK_VALUE(vm, b, "pyl_eq.b");
   // decimal 数值相等：置于 a==b 捷径之前（NaN 自等亦 False——CPython 语义）
   if (v_is_decimal(a) || v_is_decimal(b)) {
     Value o = v_is_decimal(a) ? b : a;
@@ -1802,9 +1806,14 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       CmpDepthGuard dg = cmp_depth_enter(vm);
       CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       Slice* x = (Slice*)oa, * y = (Slice*)ob;
-      PinGuard pa(vm, a), pb(vm, b);
-      return pyl_eq(vm, x->start, y->start) && pyl_eq(vm, x->stop, y->stop) &&
-             pyl_eq(vm, x->step, y->step);
+      LocalPin pa(vm, a), pb(vm, b);
+      auto SX = [&]() -> Slice* { return (Slice*)v_ptr(pa.get()); };
+      auto SY = [&]() -> Slice* { return (Slice*)v_ptr(pb.get()); };
+      if (!pyl_eq(vm, x->start, y->start)) return false;
+      x = SX(); y = SY();  // 分量 __eq__ 可重入 GC：重取两侧 slice
+      if (!pyl_eq(vm, x->stop, y->stop)) return false;
+      x = SX(); y = SY();
+      return pyl_eq(vm, x->step, y->step);
     }
     case T_ARRAY: {
       if (ob->tt != T_ARRAY) return false;  // array == 非 array 恒 False（CPython 同）
@@ -1871,7 +1880,7 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       return ((Dict*)v_ptr(pa.get()))->elive == ((Dict*)v_ptr(pb.get()))->elive;
     }
     case T_INSTANCE: {
-      PinGuard pa(vm, a), pb(vm, b);  // try_eq_inst(a,b) 返回假时仍需给 try_eq_inst(b,a) 使用
+      LocalPin pa(vm, a), pb(vm, b);  // 搬迁后 a/b 自动更新，反射调用不再用旧局部
       auto try_eq_inst = [&](Value lhs, Value rhs) -> bool {
         Instance* in = (Instance*)v_ptr(lhs);
         Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_EQ));
@@ -3442,7 +3451,7 @@ Value pyl_code_from_proto(VM& vm, Proto* p) {
     if (p->has_kwargs) names.push_back(v_ptrv(pyl_str_c(vm, "kwargs")));
   }
   Value vtuple = v_ptrv(pyl_new_tuple(vm, names.data(), (uint32_t)names.size()));
-  scope.keep(vtuple);
+  scope.pin(vtuple);
   // co_lines()：按行号变化压缩成 (start, end, line) 三元组序列
   if (p->lines) {
     for (uint32_t i = 0; i < p->ncode;) {
@@ -3450,13 +3459,13 @@ Value pyl_code_from_proto(VM& vm, Proto* p) {
       while (j < p->ncode && p->lines[j] == ln) j++;
       Value t3[3] = {pyl_int(vm, (int64_t)i), pyl_int(vm, (int64_t)j), pyl_int(vm, (int64_t)ln)};
       Value tv = v_ptrv(pyl_new_tuple(vm, t3, 3));
-      scope.keep(tv);
+      scope.pin(tv);
       runs.push_back(tv);
       i = j;
     }
   }
   Value ltuple = v_ptrv(pyl_new_tuple(vm, runs.data(), (uint32_t)runs.size()));
-  scope.keep(ltuple);
+  scope.pin(ltuple);
   Value cargs[11];
   cargs[0] = p->name ? v_ptrv(p->name) : VAL_NONE;
   cargs[1] = p->qualname ? v_ptrv(p->qualname) : cargs[0];
@@ -3482,6 +3491,7 @@ Value pyl_code_from_proto(VM& vm, Proto* p) {
 }
 
 Value pyl_getattr(VM& vm, Value obj, Str* name) {
+  PYL_APICHECK_VALUE(vm, obj, "pyl_getattr.obj");
   // super 代理
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_SUPER)
     return super_getattr(vm, (Super*)v_ptr(obj), name);
@@ -4070,6 +4080,8 @@ static Value bind_setattro_hook(VM& vm, Value obj, Instance* in, Value hook) {
 }
 
 void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
+  PYL_APICHECK_VALUE(vm, obj, "pyl_setattr.obj");
+  PYL_APICHECK_VALUE(vm, v, "pyl_setattr.v");
   if (v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
     if (o->tt == T_FRAME) {
@@ -4633,6 +4645,8 @@ static void bytearray_del_slice(VM& vm, ByteArray* b, Slice* sl) {
 
 // ---------------- 下标协议 ----
 Value pyl_getitem(VM& vm, Value obj, Value key) {
+  PYL_APICHECK_VALUE(vm, obj, "pyl_getitem.obj");
+  PYL_APICHECK_VALUE(vm, key, "pyl_getitem.key");
   int64_t idx;
   if (v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
@@ -4989,6 +5003,9 @@ static void arr_del_slice_impl(VM& vm, Array* a, Slice* sl) {
 }
 
 void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
+  PYL_APICHECK_VALUE(vm, obj, "pyl_setitem.obj");
+  PYL_APICHECK_VALUE(vm, key, "pyl_setitem.key");
+  PYL_APICHECK_VALUE(vm, v, "pyl_setitem.v");
   if (v_is_mappingproxy(obj))
     pyl_error(vm, EXC_TYPE, "%s", MAPPINGPROXY_RO_MSG);  // 只读视图：不解包（解包即变成可写）
   if (v_is_ptr(obj)) {
@@ -5399,6 +5416,8 @@ uint64_t pyl_len(VM& vm, Value v) {
 }
 
 bool pyl_contains(VM& vm, Value item, Value container) {
+  PYL_APICHECK_VALUE(vm, item, "pyl_contains.item");
+  PYL_APICHECK_VALUE(vm, container, "pyl_contains.container");
   if (v_is_ptr(container)) {
     GCObject* o = v_ptr(container);
     switch (o->tt) {
@@ -5575,6 +5594,7 @@ bool pyl_contains(VM& vm, Value item, Value container) {
 
 // ---------------- 迭代协议 ----
 Value pyl_getiter(VM& vm, Value v) {
+  PYL_APICHECK_VALUE(vm, v, "pyl_getiter");
   // mappingproxy 迭代 = 迭代底层字典的键：迭代器直接持字典（src 是 GC 标记的根，迭代期间字典存活；gen 取字典的，增删失效语义与 dict 一致）
   if (v_is_mappingproxy(v)) v = mp_unwrap(v);
   if (v_is_ptr(v)) {
@@ -5779,6 +5799,7 @@ static bool iter_builtin_next(VM& vm, Iter* it, Value* out) {
 }
 
 bool pyl_iternext(VM& vm, Value iter, Value* out) {
+  PYL_APICHECK_VALUE(vm, iter, "pyl_iternext.iter");
   if (!v_is_ptr(iter)) pyl_error(vm, EXC_TYPE, "'%s' object is not an iterator", pyl_type_name(vm, iter));
   GCObject* o = v_ptr(iter);
   if (o->tt == T_ITER) return iter_builtin_next(vm, (Iter*)o, out);

@@ -414,7 +414,7 @@ static Value mm_fsum(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA1();
   RootScope scope(vm);
   Value it = pyl_getiter(vm, ARG(0));
-  scope.keep(it);
+  LocalPin lpit(vm, it);
   double sum = 0.0, c = 0.0;
   bool pos_inf = false, neg_inf = false, has_nan = false;
   Value v;
@@ -1540,7 +1540,7 @@ struct JCtx {
   bool has_default = false;
   bool sort_keys = false;
   bool allow_nan = true;              // CPython：默认输出 NaN/Infinity；False 则 ValueError
-  std::unordered_set<GCObject*> active;  // 递归在栈容器（循环检测）
+  std::unordered_set<uint64_t> active;  // 递归在栈容器 uid（循环检测；地址跨搬不稳定）
 };
 static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int depth, JCtx& ctx) {
   if (depth > 1024) pyl_error(vm, EXC_VALUE, "json: too deeply nested");
@@ -1568,9 +1568,9 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
   }
   if (!v_is_ptr(v)) return yyjson_mut_null(doc);
   // dict / list / tuple 子类实例：按载荷编码（CPython：json 把它们当作裸容器）。
-  PinGuard pins(vm, v);
+  PinGuard pins(vm, v);  // pinlocal: 原 owner 由 pins 保活；下方 v 改为 payload 并由 LocalPin 更新
   v = pyl_payload(vm, v, 0xFF);
-  PinGuard pin(vm, v);  // v 跨下方各分支的重入（__json__/default/__str__ 钩子、递归）保活
+  LocalPin pin(vm, v);  // v 跨下方各分支的重入（__json__/default/__str__ 钩子、递归）自动更新
   GCObject* o = v_ptr(v);
   yyjson_mut_val* out = nullptr;
   switch (o->tt) {
@@ -1580,57 +1580,77 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
       break;
     }
     case T_LIST: case T_TUPLE: {
-      if (ctx.active.count(o))
+      if (ctx.active.count(o->uid))
         pyl_error(vm, EXC_VALUE, "Circular reference detected");
-      if (o->tt == T_LIST) ctx.active.insert(o);
+      if (o->tt == T_LIST) ctx.active.insert(o->uid);
       out = yyjson_mut_arr(doc);
-      // UAF 修复：list 的 items/size 不得缓存跨轮
-      if (o->tt == T_LIST) {
-        for (uint32_t k = 0; k < ((List*)o)->size; k++) {
-          Value e = ((List*)o)->items[k];
-          yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, e, depth + 1, ctx));
+      // list/tuple 本体会随递归搬迁：每轮从 pin 槽重取 v/o，items/size 不缓存跨轮。
+      for (uint32_t k = 0;; k++) {
+        GCObject* o2 = v_ptr(v);
+        if (!o2) break;
+        Value e;
+        if (o2->tt == T_LIST) {
+          List* l = (List*)o2;
+          if (k >= l->size) break;
+          e = l->items[k];
+        } else if (o2->tt == T_TUPLE) {
+          Tuple* tp = (Tuple*)o2;
+          if (k >= tp->len) break;
+          e = tp->items[k];
+        } else {
+          break;
         }
-      } else {
-        Tuple* tp = (Tuple*)o;
-        for (uint32_t k = 0; k < tp->len; k++) {
-          yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, tp->items[k], depth + 1, ctx));
-        }
+        yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, e, depth + 1, ctx));
       }
-      if (o->tt == T_LIST) ctx.active.erase(o);
+      { GCObject* o2 = v_ptr(v); if (o2 && o2->tt == T_LIST) ctx.active.erase(o2->uid); }
       break;
     }
     case T_DICT: {
-      Dict* d = (Dict*)o;
-      if (ctx.active.count(o))  // ② 循环引用（同 list）
+      GCObject* od = v_ptr(v);
+      if (!od || od->tt != T_DICT) break;
+      if (ctx.active.count(od->uid))  // ② 循环引用（同 list）
         pyl_error(vm, EXC_VALUE, "Circular reference detected");
-      ctx.active.insert(o);
+      ctx.active.insert(od->uid);
       out = yyjson_mut_obj(doc);
       if (!ctx.sort_keys) {
-        for (uint32_t k = 0; k < d->esize; k++) {
+        for (uint32_t k = 0;; k++) {
+          GCObject* oc = v_ptr(v);
+          if (!oc || oc->tt != T_DICT) break;
+          Dict* d = (Dict*)oc;
+          if (k >= d->esize) break;
           Value kv0 = d->entries[k].k;  // 位级先拷贝：strvalue 重入（用户 __str__）可
           if (kv0 == VAL_UNDEF) continue;  // rehash/增删——重入后 entries 下标 k 不可信
-          PinGuard kpin(vm, kv0);
+          LocalPin kpin(vm, kv0);  // 键随搬迁自动更新
           Str* ks = pyl_strvalue(vm, kv0);  // 键 str 化（可重入脚本）
           yyjson_mut_val* kv = yyjson_mut_strncpy(doc, ks->data, ks->len);
           // 值经 dict_get 重取（键对象位级不变=同键，取现值位；键被重入删除 → 跳过——dict_get 重验+restart 同型，CPython 迭代中增删的宽松近似）
           Value cur;
-          bool live = dict_get(vm, d, kv0, &cur);
+          GCObject* oc2 = v_ptr(v);
+          if (!oc2 || oc2->tt != T_DICT) break;
+          bool live = dict_get(vm, (Dict*)oc2, kv0, &cur);
           yyjson_mut_val* vv = live ? json_to_yy(vm, doc, cur, depth + 1, ctx) : nullptr;
           if (vv) yyjson_mut_obj_add(out, kv, vv);
         }
       } else {  // ③ sort_keys：键 str 化后按字典序。
         RootScope scope(vm);
-        struct KV { Str* k; Value key; };
+        struct KV { Str* k; RootScope::Slot key; };
         std::vector<KV> kvs;
         CxxGuard<std::vector<KV>> gkvs(vm, &kvs);  // 值递归/strvalue 重入可 longjmp
-        kvs.reserve(d->elive);
-        for (uint32_t k = 0; k < d->esize; k++) {
-          Value kv0 = d->entries[k].k;  // 位级先拷贝（同上：重入后下标失效）
+        {
+          GCObject* oc = v_ptr(v);
+          kvs.reserve(oc && oc->tt == T_DICT ? ((Dict*)oc)->elive : 0);
+        }
+        for (uint32_t k = 0;; k++) {
+          GCObject* oc = v_ptr(v);
+          if (!oc || oc->tt != T_DICT) break;
+          Dict* dcur = (Dict*)oc;
+          if (k >= dcur->esize) break;
+          Value kv0 = dcur->entries[k].k;  // 位级先拷贝（同上：重入后下标失效）
           if (kv0 == VAL_UNDEF) continue;
-          if (v_is_ptr(kv0)) scope.keep(kv0);  // 原键先钉（重入可删键+GC）
+          RootScope::Slot ks0 = scope.slot(kv0);  // 原键先钉（重入可删键+GC）
           Str* ks = pyl_strvalue(vm, kv0);
-          scope.keep(v_ptrv(ks));
-          kvs.push_back({ks, kv0});
+          scope.pin(v_ptrv(ks));
+          kvs.push_back({ks, ks0});
         }
         std::sort(kvs.begin(), kvs.end(), [](const KV& a, const KV& b) {
           uint32_t n = a.k->len < b.k->len ? a.k->len : b.k->len;
@@ -1638,14 +1658,16 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
           return c != 0 ? c < 0 : a.k->len < b.k->len;
         });
         for (auto& e2 : kvs) {
+          GCObject* oc = v_ptr(v);
+          if (!oc || oc->tt != T_DICT) break;
           Value cur;
-          if (!dict_get(vm, d, e2.key, &cur)) continue;  // 键被重入删除 → 跳过
+          if (!dict_get(vm, (Dict*)oc, scope.get(e2.key), &cur)) continue;  // 键被重入删除 → 跳过
           yyjson_mut_val* key = yyjson_mut_strncpy(doc, e2.k->data, e2.k->len);
           yyjson_mut_val* vv = json_to_yy(vm, doc, cur, depth + 1, ctx);
           yyjson_mut_obj_add(out, key, vv);
         }
       }
-      ctx.active.erase(o);
+      { GCObject* oc = v_ptr(v); if (oc && oc->tt == T_DICT) ctx.active.erase(oc->uid); }
       break;
     }
     default: {
@@ -1658,14 +1680,14 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
           if (r == v)
             pyl_error(vm, EXC_VALUE, "__json__() returned self (infinite recursion)");
           // 回调产物跨递归继续使用——真正需要根的就是这一种
-          scope.keep(r);
+          scope.pin(r);
           out = json_to_yy(vm, doc, r, depth + 1, ctx);
           break;
         }
       }
       if (ctx.has_default) {
         Value dv = pyl_call(vm, ctx.deflt, &v, 1);
-        scope.keep(dv);
+        scope.pin(dv);
         // 钩子产物不再过钩子（CPython 语义——防自返回死循环）；仍不可序列化则 TypeError
         ctx.has_default = false;
         out = json_to_yy(vm, doc, dv, depth + 1, ctx);
@@ -1762,13 +1784,15 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t volatile dp_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+  uint32_t volatile localpin_n0 = vm.local_pin_n;
   yyjson_mut_doc* volatile dp_doc = doc;
   char* volatile dp_txt = nullptr;
   if (setjmp(dp_jb)) {
-    pyl_land_recover(vm, &dp_jb, dp_saved, dp_co, dp_ci, dp_top, entry_roots_n, pause_d0);
+    pyl_land_recover(vm, &dp_jb, dp_saved, dp_co, dp_ci, dp_top, entry_roots_n, pause_d0,
+                     localpin_n0);
     if (dp_doc) yyjson_mut_doc_free(dp_doc);
     if (dp_txt) alc.free(alc.ctx, dp_txt);
-    std::unordered_set<GCObject*>().swap(ctx.active);
+    std::unordered_set<uint64_t>().swap(ctx.active);
     pyl_throw(vm, vm.err);
   }
   vm.recover = &dp_jb;
@@ -1864,8 +1888,10 @@ static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t volatile ld_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+  uint32_t volatile localpin_n0 = vm.local_pin_n;
   if (setjmp(ld_jb)) {
-    pyl_land_recover(vm, &ld_jb, ld_saved, ld_co, ld_ci, ld_top, entry_roots_n, pause_d0);
+    pyl_land_recover(vm, &ld_jb, ld_saved, ld_co, ld_ci, ld_top, entry_roots_n, pause_d0,
+                     localpin_n0);
     yyjson_doc_free(doc);
     pyl_throw(vm, vm.err);
   }

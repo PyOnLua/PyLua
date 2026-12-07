@@ -164,9 +164,9 @@ void rt_run_prelude(VM& vm) {
   }
   // 环境直接绑定 builtins：类定义落入内建命名空间。
   RootScope scope(vm);
-  scope.keep(v_ptrv(p));
+  scope.pin(v_ptrv(p));
   Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
-  scope.keep(v_ptrv(fn));
+  scope.pin(v_ptrv(fn));
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));  // 数组指针先定（后经它预清）
   fn->p = nullptr;
   fn->nupvals = 0;       // 计数字段先行归零（垃圾上界=trav 越界读；upvals[0] 预空配 trav 判空）
@@ -267,14 +267,14 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
                                bool is_pkg = false) {
   // 装载器挂根（作用域统一回收，import.cpp exec_module_proto 同型）：p 裸传参
   RootScope scope(vm);
-  scope.keep(v_ptrv(p));
+  scope.pin(v_ptrv(p));
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
-  scope.keep(v_ptrv(m));
+  scope.pin(v_ptrv(m));
   m->name = nullptr;
   m->globals = nullptr;
   auto setg = [&](const char* kn, Value vv) {  // 临时键进作用域
     Str* k = pyl_str_c(vm, kn);
-    scope.keep(v_ptrv(k));
+    scope.pin(v_ptrv(k));
     dict_set_str(vm, m->globals, k, vv);
   };
   m->name = pyl_str_c(vm, name);
@@ -291,7 +291,7 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
     CxxGuard<std::string> gpdir(vm, &pdir);
     Str* pd = pyl_str_c(vm, pdir.c_str());
     if (pd) {
-      scope.keep(v_ptrv(pd));
+      scope.pin(v_ptrv(pd));
       setg("__path__", v_ptrv(pd));
     }
   }
@@ -318,7 +318,7 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
           v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE) {
         Str* ps = pyl_str_c(vm, seg.c_str());
         if (ps) {
-          scope.keep(v_ptrv(ps));
+          scope.pin(v_ptrv(ps));
           pyl_setattr(vm, pv, ps, v_ptrv(m));
         }
       }
@@ -327,12 +327,12 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
   if (file) {  // __file__：仅文件形态（内嵌构建无磁盘文件 → 不设，CPython 冻结模块同型）
     Str* f = pyl_str_abs_path(vm, file);
     if (f) {
-      scope.keep(v_ptrv(f));
+      scope.pin(v_ptrv(f));
       setg("__file__", v_ptrv(f));
     }
   }
   Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
-  scope.keep(v_ptrv(fn));
+  scope.pin(v_ptrv(fn));
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));  // 数组指针先定（后经它预清）
   fn->p = nullptr;
   fn->nupvals = 0;       // 计数字段先行归零（垃圾上界=trav 越界读；upvals[0] 预空配 trav 判空）
