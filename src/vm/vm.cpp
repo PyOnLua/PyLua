@@ -4429,7 +4429,7 @@ enter_loop:;
           Value cause = R(i_b(inst));
           chk_def(vm, cause);  // 缺省/垃圾槽不得进 exc_link
           PinGuard pcause(vm, cause);  // keepin: exc_link 可经用户 __setattr__ 重入，cause 须跨该窗
-          if (!v_is_none(cause)) exc_link(vm, v, "__cause__", cause);
+          if (!v_is_none(pcause.get())) exc_link(vm, v, "__cause__", pcause.get());
           exc_link(vm, v, "__suppress_context__", VAL_TRUE);
         }
         pyl_throw(vm, v);  // 隐式 __context__ 在 pyl_throw 单咽喉挂接
@@ -4444,7 +4444,10 @@ enter_loop:;
               exc_is(vm, exc_inst, EXC_BASE)))
           pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
         if (i_k(inst)) {
-          if (!v_is_none(cause)) exc_link(vm, exc_inst, "__cause__", cause);
+          // 🔴pyl_call 里的用户 __init__ 是 GC 点：cause 本地早成 from-space 旧值，
+          // 只有 pin 槽是真身（495：__cause__ 悬垂即此——实例搬迁后旧地址写进 attrs）。
+          Value cause_now = pcause.get();
+          if (!v_is_none(cause_now)) exc_link(vm, exc_inst, "__cause__", cause_now);
           exc_link(vm, exc_inst, "__suppress_context__", VAL_TRUE);
         }
         pyl_throw(vm, exc_inst);
