@@ -381,12 +381,13 @@ static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
   if (idx < 0) return VAL_UNDEF;
   // 重入窗口：下列 pyl_call 会执行脚本 __add__/__radd__…，闭包可改写捕获的局部（也就是
   // 调用方持有 a/b 的栈槽）并触发 GC。a/b 只作为 C 局部继续使用，必须在整个回落链上钉住。
-  PinGuard pa(vm, a), pb(vm, b);
+  LocalPin pa(vm, a), pb(vm, b);
   Value args[2] = {a, b};
   // NotImplemented 回落：dunder 返回 NotImplemented = 本侧未实现——继续试对侧反射，而非把单例当结果。
   if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {
     Value f = type_find_attr(vm, ((Instance*)v_ptr(a))->type, pyl_rstr(vm, lrids[idx]));
     if (f != VAL_UNDEF) {
+      args[0] = a; args[1] = b;  // LocalPin 已把 a/b 更新到本轮地址
       Value r = pyl_call(vm, f, args, 2);
       if (!v_is_notimpl(vm, r)) return r;
     }
@@ -406,6 +407,7 @@ static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
     return v_is_notimpl(vm, r) ? VAL_UNDEF : r;
   };
   if (v_is_ptr(a) && v_ptr(a)->tt == T_TYPE) {
+    args[0] = a; args[1] = b;
     Value r = meta_op(a, lrids[idx], args);
     if (r != VAL_UNDEF) return r;
   }
@@ -417,6 +419,7 @@ static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
   if (v_is_ptr(a) && v_ptr(a)->tt == T_TYPE) {
     Value f = type_find_attr(vm, (Type*)v_ptr(a), pyl_rstr(vm, lrids[idx]));
     if (f != VAL_UNDEF) {
+      args[0] = a; args[1] = b;
       Value r = pyl_call(vm, f, args, 2);
       if (!v_is_notimpl(vm, r)) return r;
     }
@@ -850,11 +853,12 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     PinGuard pb(vm, b);
     Set* sa = pyl_dictview_as_set(vm, va);
     pa.rebind(v_ptrv(sa));
+    Value bv = pb.get();  // 物化 va 期间可触发搬迁：取 b 的当前地址
     Set* sb = nullptr;
-    if (v_is_ptr(b) && v_ptr(b)->tt == T_SET) {
-      sb = (Set*)v_ptr(b);
-    } else if (v_is_ptr(b) && v_ptr(b)->tt == T_DICTVIEW) {
-      DictView* vb = (DictView*)v_ptr(b);
+    if (v_is_ptr(bv) && v_ptr(bv)->tt == T_SET) {
+      sb = (Set*)v_ptr(bv);
+    } else if (v_is_ptr(bv) && v_ptr(bv)->tt == T_DICTVIEW) {
+      DictView* vb = (DictView*)v_ptr(bv);
       if (vb->kind == 1)
         pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for %s: 'dict_values'",
                   op == OP_BOR ? "|" : op == OP_BAND ? "&" : op == OP_SUB ? "-" : "^");
@@ -863,11 +867,11 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     }
     Value r;
     if (sb) {
-      r = pyl_arith(vm, op, v_ptrv(sa), v_ptrv(sb));
+      r = pyl_arith(vm, op, pa.get(), pb.get());  // 物化过程中 sa/sb 可能搬迁：从根槽重取
     } else {
       pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for %s: 'dict_keys' and '%s'",
                 op == OP_BOR ? "|" : op == OP_BAND ? "&" : op == OP_SUB ? "-" : "^",
-                pyl_type_name(vm, b));
+                pyl_type_name(vm, bv));
       r = VAL_NONE;
     }
     return r;
@@ -947,54 +951,62 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
   if (v_is_ptr(a) && v_is_ptr(b) && v_ptr(a)->tt == T_SET && v_ptr(b)->tt == T_SET &&
       (op == OP_BOR || op == OP_BAND || op == OP_SUB || op == OP_BXOR)) {
     Set* x = (Set*)v_ptr(a), * y = (Set*)v_ptr(b);
-    // 构造窗：dict_set 实例键的 __hash__/__eq__ 重入可触发 GC。键已逐轮 pin，但两个源集合
-    // 本身也可能只被调用方的临时槽持有（闭包可改写该槽）——x/y 在整段循环里持续解引用，须钉住。
+    // 构造窗：dict_set/dict_get 的实例键 __hash__/__eq__ 可重入并搬迁。xa/ya 只作生命期根，
+    // 每轮从根槽重取最新地址——源集合的裸指针不得跨重入调用沿用。
     PinGuard pa(vm, a), pb(vm, b);
+    auto X = [&]() -> Set* { return (Set*)v_ptr(pa.get()); };
+    auto Y = [&]() -> Set* { return (Set*)v_ptr(pb.get()); };
     Rooted<Set*> out(vm, pyl_new_set(vm, x->frozen != 0));
     Value vo;
     switch (op) {
       case OP_BOR:
-        for (uint32_t i = 0; i < x->items->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
-          Value k = x->items->entries[i].k;
+        for (uint32_t i = 0; i < X()->items->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
+          Set* xs = X();
+          Value k = xs->items->entries[i].k;
           if (k == VAL_UNDEF) continue;
           PinGuard pk(vm, k);
           dict_set(vm, out->items, k, VAL_NONE);
         }
-        for (uint32_t i = 0; i < y->items->esize; i++) {  // nogc: 同上
-          Value k = y->items->entries[i].k;
+        for (uint32_t i = 0; i < Y()->items->esize; i++) {  // nogc: 同上
+          Set* ys = Y();
+          Value k = ys->items->entries[i].k;
           if (k == VAL_UNDEF) continue;
           PinGuard pk(vm, k);
           dict_set(vm, out->items, k, VAL_NONE);
         }
         break;
       case OP_BAND:
-        for (uint32_t i = 0; i < x->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
-          Value k = x->items->entries[i].k;
+        for (uint32_t i = 0; i < X()->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
+          Set* xs = X();
+          Value k = xs->items->entries[i].k;
           if (k == VAL_UNDEF) continue;
           PinGuard pk(vm, k);
-          if (dict_get(vm, y->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
+          if (dict_get(vm, Y()->items, k, &vo)) dict_set(vm, out->items, pk.get(), VAL_NONE);
         }
         break;
       case OP_SUB:
-        for (uint32_t i = 0; i < x->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
-          Value k = x->items->entries[i].k;
+        for (uint32_t i = 0; i < X()->items->esize; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
+          Set* xs = X();
+          Value k = xs->items->entries[i].k;
           if (k == VAL_UNDEF) continue;
           PinGuard pk(vm, k);
-          if (!dict_get(vm, y->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
+          if (!dict_get(vm, Y()->items, k, &vo)) dict_set(vm, out->items, pk.get(), VAL_NONE);
         }
         break;
       case OP_BXOR:
-        for (uint32_t i = 0; i < x->items->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
-          Value k = x->items->entries[i].k;
+        for (uint32_t i = 0; i < X()->items->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
+          Set* xs = X();
+          Value k = xs->items->entries[i].k;
           if (k == VAL_UNDEF) continue;
           PinGuard pk(vm, k);
-          if (!dict_get(vm, y->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
+          if (!dict_get(vm, Y()->items, k, &vo)) dict_set(vm, out->items, pk.get(), VAL_NONE);
         }
-        for (uint32_t i = 0; i < y->items->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
-          Value k = y->items->entries[i].k;
+        for (uint32_t i = 0; i < Y()->items->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
+          Set* ys = Y();
+          Value k = ys->items->entries[i].k;
           if (k == VAL_UNDEF) continue;
           PinGuard pk(vm, k);
-          if (!dict_get(vm, x->items, k, &vo)) dict_set(vm, out->items, k, VAL_NONE);
+          if (!dict_get(vm, X()->items, k, &vo)) dict_set(vm, out->items, pk.get(), VAL_NONE);
         }
         break;
       default: break;
@@ -1007,17 +1019,21 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     Dict* x = (Dict*)v_ptr(a), * y = (Dict*)v_ptr(b);
     PinGuard pa(vm, a);
     PinGuard pb(vm, b);
+    auto X = [&]() -> Dict* { return (Dict*)v_ptr(pa.get()); };
+    auto Y = [&]() -> Dict* { return (Dict*)v_ptr(pb.get()); };
     Rooted<Dict*> out(vm, pyl_new_dict(vm));
-    for (uint32_t i = 0; i < x->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
-      if (x->entries[i].k == VAL_UNDEF) continue;
-      Value k = x->entries[i].k, v = x->entries[i].v;  // 键、值钉住再进 dict_set（同上）
+    for (uint32_t i = 0; i < X()->esize; i++) {  // 源字典可被键 __hash__ 重入搬迁：每轮重取
+      Dict* xs = X();
+      if (xs->entries[i].k == VAL_UNDEF) continue;
+      Value k = xs->entries[i].k, v = xs->entries[i].v;  // 键、值钉住再进 dict_set（同上）
       PinGuard pk(vm, k);
       PinGuard pv(vm, v);
       dict_set(vm, out, k, v);
     }
-    for (uint32_t i = 0; i < y->esize; i++) {  // nogc: 同上
-      if (y->entries[i].k == VAL_UNDEF) continue;
-      Value k = y->entries[i].k, v = y->entries[i].v;
+    for (uint32_t i = 0; i < Y()->esize; i++) {  // 同上
+      Dict* ys = Y();
+      if (ys->entries[i].k == VAL_UNDEF) continue;
+      Value k = ys->entries[i].k, v = ys->entries[i].v;
       PinGuard pk(vm, k);
       PinGuard pv(vm, v);
       dict_set(vm, out, k, v);
@@ -2026,9 +2042,9 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_MAPPINGPROXY) a0 = v_ptrv(((MappingProxy*)v_ptr(a0))->d);
         a0 = pyl_payload(vm, a0, PK_DICT);  // dict 子类实例：按载荷（实例留在实参槽上保活）
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_DICT) {
-          Dict* src = (Dict*)v_ptr(a0);
-          PinGuard ps(vm, a0);  // 键可能是实例：dict_set 跑 __hash__ / __eq__，期间源字典须保活
-          for (uint32_t i = 0; i < src->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
+          LocalPin ps(vm, a0);  // 键可能是实例：dict_set 跑 __hash__ / __eq__，期间源字典保活并随搬迁更新
+          for (uint32_t i = 0; i < ((Dict*)v_ptr(a0))->esize; i++) {  // 每轮重取：源字典可能在上一轮 __hash__ 中被搬迁
+            Dict* src = (Dict*)v_ptr(a0);
             if (src->entries[i].k == VAL_UNDEF) continue;
             // 键、值先按位拷出并钉住（dict_set 可重入：用户 __hash__ 可能改写源字典）
             Value k = src->entries[i].k, v = src->entries[i].v;
@@ -4936,11 +4952,11 @@ static void print_exc_guarded(VM& vm, void* ud) {
   print_exc_chain(vm, a->exc, a->frames, 0);
 }
 static void print_exc_safe(VM& vm, Value exc, const char* frames) {
-  PinGuard pe(vm, exc);
+  PinGuard pe(vm, exc);  // 只作 pcall 窗存活根；回退文本从槽重取
   PrintExcArgs pa{exc, frames};
   Value inner_err = VAL_NONE;
   if (pyl_pcall_native(vm, print_exc_guarded, &pa, &inner_err) != 0)
-    fprintf(vm.errout, "%s: <exception str() failed>\n", pyl_type_name(vm, exc));
+    fprintf(vm.errout, "%s: <exception str() failed>\n", pyl_type_name(vm, pe.get()));
 }
 
 struct ExitCodeArgs { Value code; };

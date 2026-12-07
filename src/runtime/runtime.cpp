@@ -732,17 +732,21 @@ static Value mn_match_rest(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(dv) && v_ptr(dv)->tt == T_DICT) ||
       !(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_LIST))
     pyl_error(vm, EXC_TYPE, "__match_rest expects (dict, list)");
-  Dict* d = (Dict*)v_ptr(dv);
-  List* ex = (List*)v_ptr(ARG(1));
+  Value exv = ARG(1);
+  LocalPin lpd(vm, dv);   // 源 dict/排除表跨 pyl_eq 重入：每轮从更新后的局部重取
+  LocalPin lpe(vm, exv);
   Rooted<Dict*> out(vm, pyl_new_dict(vm));  // 构造窗：pyl_eq 实例键重入
-  for (uint32_t i = 0; i < d->esize; i++) {  // nogc: 逐元素比较，只取布尔结果
+  for (uint32_t i = 0; i < ((Dict*)v_ptr(dv))->esize; i++) {  // nogc: 逐元素比较，只取布尔结果
+    Dict* d = (Dict*)v_ptr(dv);
     if (d->entries[i].k == VAL_UNDEF) continue;
     Value k = d->entries[i].k, v = d->entries[i].v;
-    PinGuard pk(vm, k);
-    PinGuard pv(vm, v);
+    LocalPin pk(vm, k);
+    LocalPin pv(vm, v);
     bool skip = false;
-    for (uint32_t j = 0; j < ex->size; j++)  // nogc: 逐元素比较，只取布尔结果
+    for (uint32_t j = 0; j < ((List*)v_ptr(exv))->size; j++) {  // nogc: 逐元素比较，只取布尔结果
+      List* ex = (List*)v_ptr(exv);
       if (pyl_eq(vm, k, ex->items[j])) { skip = true; break; }
+    }
     if (!skip) dict_set(vm, out, k, v);
   }
   return v_ptrv(out);

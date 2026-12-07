@@ -120,7 +120,7 @@ struct SerEnc {
     if (!v_is_ptr(v)) { depth--; fail_type(pyl_type_name(vm, v)); }
     GCObject* o = v_ptr(v);
     // L3 守卫化（余量迁移轮③）：逐层析构保 O(depth) 槽位——勿改入口水位式：宽结构（长列表逐元素 pin）会把槽位放大到 O(值数)，可撞 PYL_MAX_STACK
-    [[maybe_unused]] PinGuard op(vm, v);  // 递归编子元素期间保活（回调/分配可触发 GC）
+    // dumps 入口已 gc.freeze：窗口内不回收也不搬迁，v/子元素只需 C 局部存活。
     auto memoed = [&]() {
       auto it = memo.find(o);
       if (it != memo.end()) { emit_memo_get(it->second); return true; }
@@ -434,9 +434,8 @@ struct SerDec {
   }
   // 'K'：无参构造 → 入 refs → 解 state → __setstate__ → 收 'e'
   Value make_instance(Dict* classes, Value cls) {
-    PinGuard cp(vm, cls);
+    // loads 入口已 gc.freeze：cls（T_TYPE，非移动）与 ctor 产物 obj 在解码窗内都不会被回收/搬迁。
     Value obj = pyl_call(vm, cls, nullptr, 0);
-    cp.rebind(obj);
     refs.push_back(obj);            // 先入 refs 后 setstate（循环引用）
     Value state = dec(classes);
     if (!v_is_ptr(obj) || v_ptr(obj)->tt != T_INSTANCE) fail("ctor not a class");

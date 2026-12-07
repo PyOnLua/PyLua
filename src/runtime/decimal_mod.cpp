@@ -601,7 +601,9 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
     }
   }
   Value cv = dec_ctx_new_value(vm);  // 默认 preset + 全键 flags/traps
-  PinGuard pc(vm, cv);
+  // T_DECCTX 结构非移动：挂根保活即可，返回值不须按搬迁槽重取。
+  RootScope scope(vm);
+  scope.pin(cv);
   DecCtx* c = dec_as_ctx(cv);
   // 标量六字段（kNames[0..5]：prec/rounding/Emin/Emax/capitals/clamp）——校验+赋值与 setattr 同口径单一实身
   for (int i = 0; i < 6; i++) {  // nogc: 每轮只做校验赋值，本轮不产出对象
@@ -806,7 +808,8 @@ static Value cm_copy(VM& vm, uint32_t ab, int, Dict*) {
   DecCtx* src = dec_as_ctx(cm_self(vm, ab));
   Value cv = dec_ctx_new_value(vm);
   DecCtx* c = dec_as_ctx(cv);
-  PinGuard pc(vm, cv);
+  RootScope scope(vm);  // T_DECCTX 非移动：挂根保活，返回 cv 不须槽重取
+  scope.pin(cv);
   c->prec = src->prec; c->emax = src->emax; c->emin = src->emin;
   c->round = src->round; c->clamp = src->clamp; c->capitals = src->capitals;
   // flags/traps 拷入（键序保持）
@@ -979,7 +982,8 @@ static Value mf_copy_context(VM& vm, uint32_t ab, int na, Dict*) {
   DecCtx* src = dec_as_ctx(dm_arg(vm, ab, 0));
   Value cv = dec_ctx_new_value(vm);
   DecCtx* c = dec_as_ctx(cv);
-  PinGuard pc(vm, cv);
+  RootScope scope(vm);  // T_DECCTX 非移动：挂根保活，返回 cv 不须槽重取
+  scope.pin(cv);
   c->prec = src->prec; c->emax = src->emax; c->emin = src->emin;
   c->round = src->round; c->clamp = src->clamp; c->capitals = src->capitals;
   for (int fi = 0; fi < 2; fi++) {  // nogc: 每轮只调 dict_set，本轮不产出对象

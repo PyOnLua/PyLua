@@ -199,10 +199,9 @@ static Value mm_factorial(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (v < 0) pyl_error(vm, EXC_VALUE, "factorial() not defined for negative values");
   if (v > 20) {  // 超 i64 界走 bigint 累乘；周期性安全点回收中间大整数（旧版全链常驻 → O(v² log v) 峰值）
     Value b = v_ptrv(bi_from_i64(vm, 1));
-    PinGuard pb(vm, b);
+    LocalPin pb(vm, b);  // 累乘器跨周期性 pyl_gc_poll 自动更新
     for (int64_t i = 2; i <= v; i++) {
       Value nb = big_arith(vm, OP_MUL, bi_of_value(vm, b), bi_from_i64(vm, i));
-      pb.rebind(nb);
       b = nb;
       if ((i & 127) == 0) pyl_gc_poll(vm);
     }
