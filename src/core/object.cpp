@@ -119,11 +119,11 @@ static void list_grow(VM& vm, List* l, uint32_t nc) {
   size_t old_b = list_items_inline(l) ? 0 : (size_t)l->cap * sizeof(Value);
   Value* nb = nullptr;
   if (list_items_inline(l)) {
-    nb = (Value*)pyl_realloc_checked(vm, nullptr, 0, (size_t)nc * sizeof(Value));
+    nb = (Value*)gc_block_alloc_checked(vm, (size_t)nc * sizeof(Value));
     if (l->size) memcpy(nb, l->inline_items, (size_t)l->size * sizeof(Value));
   } else {
-    nb = (Value*)pyl_realloc_checked(vm, l->items, (size_t)l->cap * sizeof(Value),
-                                     (size_t)nc * sizeof(Value));
+    nb = (Value*)gc_block_grow_checked(vm, l->items, (size_t)l->cap * sizeof(Value),
+                                       (size_t)nc * sizeof(Value));
   }
   l->items = nb;
   l->cap = nc;
@@ -880,7 +880,7 @@ void bytearray_reserve(VM& vm, ByteArray* b, uint32_t need) {
   if (need > 0x7FFFFFFFu) pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
   uint32_t nc = b->cap ? b->cap : 8;
   while (nc < need) nc *= 2;
-  b->data = (uint8_t*)pyl_realloc_checked(vm, b->data, b->cap, nc);
+  b->data = (uint8_t*)gc_block_grow_checked(vm, b->data, b->cap, nc);
   gc_payload_add(vm, (size_t)nc - b->cap);
   b->cap = nc;
 }
@@ -997,13 +997,13 @@ static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
   while (nicap < new_ecap * 2) nicap <<= 1;
   size_t ne_bytes = dict_entries_bytes(new_ecap, d->generic != 0);
   size_t ni_bytes = (size_t)nicap * sizeof(uint32_t);
-  Entry* ne = (Entry*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, ne_bytes);
-  uint32_t* ni = (uint32_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, ni_bytes);
+  Entry* ne = (Entry*)gc_block_alloc(vm, ne_bytes);
+  uint32_t* ni = (uint32_t*)gc_block_alloc(vm, ni_bytes);
   if (!ne || !ni) {
-    vm.alloc_fn(vm.alloc_ud, ne, ne ? ne_bytes : 0, 0);
-    vm.alloc_fn(vm.alloc_ud, ni, ni ? ni_bytes : 0, 0);
+    gc_block_free(vm, ne, ne_bytes);
+    gc_block_free(vm, ni, ni_bytes);
     ne = nullptr;  // R12：规范 §8 释放后置空
-    ni = nullptr;  // R12：规范 §8 释放后置空
+    ni = nullptr;  // R12
     vm.gc.oom_pending = 1;  // 下一个安全点补一次全量回收（同 pyl_realloc_checked）
     pyl_throw_oom(vm, ne_bytes);
   }
@@ -1025,10 +1025,10 @@ static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
   }
   size_t old_b = dict_entries_bytes(d->ecap, d->generic != 0) +
                  (size_t)d->icap * sizeof(uint32_t);
-  if (oe) vm.alloc_fn(vm.alloc_ud, oe, dict_entries_bytes(d->ecap, d->generic != 0), 0);
+  if (oe) gc_block_free(vm, oe, dict_entries_bytes(d->ecap, d->generic != 0));
   oe = nullptr;  // R12：释放后置空（om 是同一块里的备注区，一并作废）
   om = nullptr;
-  if (d->index) vm.alloc_fn(vm.alloc_ud, d->index, d->icap * sizeof(uint32_t), 0);
+  if (d->index) gc_block_free(vm, d->index, (size_t)d->icap * sizeof(uint32_t));
   d->entries = ne; d->ecap = new_ecap; d->esize = n; d->elive = n;
   d->index = ni; d->icap = nicap; d->dead = 0;
   d->head = 0;    // 条目已压实：[0, esize) 全存活
@@ -1051,9 +1051,9 @@ void dict_reserve(VM& vm, Dict* d, uint32_t n) {
 void dict_clear(VM& vm, Dict* d) {
   gc_payload_sub(vm, dict_entries_bytes(d->ecap, d->generic != 0) +
                         (size_t)d->icap * sizeof(uint32_t));
-  if (d->entries) vm.alloc_fn(vm.alloc_ud, d->entries, dict_entries_bytes(d->ecap, d->generic != 0), 0);
+  if (d->entries) gc_block_free(vm, d->entries, dict_entries_bytes(d->ecap, d->generic != 0));
   d->entries = nullptr;  // R12：释放后置空
-  if (d->index) vm.alloc_fn(vm.alloc_ud, d->index, d->icap * sizeof(uint32_t), 0);
+  if (d->index) gc_block_free(vm, d->index, (size_t)d->icap * sizeof(uint32_t));
   d->index = nullptr;
   d->ecap = d->esize = d->elive = d->icap = d->dead = 0;
   d->head = 0;
@@ -1118,9 +1118,11 @@ void dict_del_at(VM& vm, Dict* d, uint32_t ei) {
 
 // 条目块转成带备注区的布局（既有序量都不是备注键——它们的备注位留 0 不读）。只在分配成功后才改动 d：失败抛错时字典原样
 static void dict_make_generic(VM& vm, Dict* d) {
-  Entry* ne = (Entry*)pyl_realloc_checked(vm, nullptr, 0, dict_entries_bytes(d->ecap, true));
+  size_t ne_bytes = dict_entries_bytes(d->ecap, true);
+  size_t oe_bytes = dict_entries_bytes(d->ecap, false);
+  Entry* ne = (Entry*)gc_block_alloc_checked(vm, ne_bytes);
   memcpy(ne, d->entries, (size_t)d->esize * sizeof(Entry));
-  vm.alloc_fn(vm.alloc_ud, d->entries, dict_entries_bytes(d->ecap, false), 0);
+  gc_block_free(vm, d->entries, oe_bytes);
   d->entries = ne;
   d->generic = 1;
   gc_payload_add(vm, (size_t)d->ecap * sizeof(uint64_t));  // 备注区新增字节
@@ -4201,7 +4203,7 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
     // shape 快速模式：丢弃槽布局，整体换成给定字典（CPython：旧字典独立存活）
     if (in->slots) {
       gc_payload_sub(vm, (size_t)in->slot_cap * sizeof(Value));
-      vm.alloc_fn(vm.alloc_ud, in->slots, (size_t)in->slot_cap * sizeof(Value), 0);
+      gc_block_free(vm, in->slots, (size_t)in->slot_cap * sizeof(Value));
     }
     in->slots = nullptr;
     in->slot_cap = 0;
@@ -4228,7 +4230,7 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
           uint32_t ncap = in->slot_cap ? in->slot_cap * 2 : 4;
           while (ncap < child->nslots) ncap *= 2;
           uint32_t old_cap = in->slot_cap;
-          Value* ns = (Value*)pyl_realloc_checked(vm, in->slots,
+          Value* ns = (Value*)gc_block_grow_checked(vm, in->slots,
               (size_t)in->slot_cap * sizeof(Value), (size_t)ncap * sizeof(Value));
           for (uint32_t i = in->slot_cap; i < ncap; i++) ns[i] = VAL_UNDEF;
           in->slots = ns;
@@ -4414,7 +4416,7 @@ void pyl_inst_delattr_generic(VM& vm, Value obj, Str* name) {
   if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {
     if (in->slots) {
       gc_payload_sub(vm, (size_t)in->slot_cap * sizeof(Value));
-      vm.alloc_fn(vm.alloc_ud, in->slots, (size_t)in->slot_cap * sizeof(Value), 0);
+      gc_block_free(vm, in->slots, (size_t)in->slot_cap * sizeof(Value));
     }
     in->slots = nullptr;
     in->slot_cap = 0;

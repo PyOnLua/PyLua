@@ -49,7 +49,7 @@ Shape* shape_child(VM& vm, Shape* base, Str* key, uint32_t* slot_out) {
   if (ne >= SHAPE_MAX_EDGES) return nullptr;
   // 先建 GC 对象，再分配边节点（分配不触发 GC；中途 OOM 时未挂边的 shape 可被回收）
   Shape* c = shape_alloc(vm, base, key, base->nslots, base->nslots + 1);
-  ShapeEdge* e = (ShapeEdge*)pyl_realloc_checked(vm, nullptr, 0, sizeof(ShapeEdge));
+  ShapeEdge* e = (ShapeEdge*)gc_block_alloc_checked(vm, sizeof(ShapeEdge));
   gc_payload_add(vm, sizeof(ShapeEdge));
   e->key = key;
   e->child = c;
@@ -85,7 +85,7 @@ void pyl_inst_materialize(VM& vm, Value obj) {
   }
   if (in->slots) {
     gc_payload_sub(vm, (size_t)in->slot_cap * sizeof(Value));
-    vm.alloc_fn(vm.alloc_ud, in->slots, (size_t)in->slot_cap * sizeof(Value), 0);
+    gc_block_free(vm, in->slots, (size_t)in->slot_cap * sizeof(Value));
   }
   in->slots = nullptr;
   in->slot_cap = 0;

@@ -62,7 +62,8 @@ void arr_reserve(VM& vm, Array* a, uint32_t need_elems) {
   uint32_t nc = a->cap ? a->cap : 8;
   while (nc < need_elems) nc *= 2;
   size_t isz = k_tcs[a->tc].isz;
-  a->data = (uint8_t*)pyl_realloc_checked(vm, a->data, (size_t)a->cap * isz, (size_t)nc * isz);
+  a->data = (uint8_t*)gc_block_grow_checked(vm, a->data, (size_t)a->cap * isz,
+                                            (size_t)nc * isz);
   gc_payload_add(vm, (size_t)(nc - a->cap) * isz);
   a->cap = nc;
 }

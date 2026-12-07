@@ -1,0 +1,20 @@
+# 677_payload_pool — P1-5：容器 payload 走 size-class 池后语义不变，回收后统计回落
+import gc
+import array
+
+gc.collect()
+d = {}
+for i in range(5000):
+    d[i % 1000] = i
+print(len(d), d[999])
+a = [i for i in range(20000)]
+print(len(a), a[19999])
+b = bytearray(100000)
+b[99999] = 7
+print(len(b), b[99999])
+ar = array.array('i', [1, 2, 3] * 1000)
+print(len(ar), ar[2999])
+del d, a, b, ar
+gc.collect()
+print(gc.stats()["payload_bytes"] < 300000)
+print(gc.stats()["pool_outstanding"] >= 0)
