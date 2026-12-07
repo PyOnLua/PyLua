@@ -1649,7 +1649,9 @@ static void gc_nursery_destroy(VM& vm) {
 
 static void gc_minor_impl(VM& vm, bool full);
 
-// 搬迁后失效地址键缓存：IC 槽 valid 存代际；attr_cache 走 type_dict_epoch。
+// 搬迁后失效地址键缓存：IC 槽 valid 存代际（P1-2 后 type_dict_epoch 不再随搬迁变——
+// attr_cache/mro_stamp/hook_epoch 只在类字典变更时失效；缓存里的 GC 引用由
+// gc_trav_type 在 minor 遍历 Type 时就地写回，OLD Type 由写屏障/晋升窗口登记进记忆集兜底）。
 static void gc_clear_all_ics(VM& vm) {
   for (GCObject* o = vm.gc.objects; o; o = o->next)
     if (o->tt == T_PROTO) {
@@ -1665,9 +1667,6 @@ static void gc_bump_move_epoch(VM& vm) {
     ne = 1;
   }
   vm.ic_epoch = ne;
-  uint32_t te = vm.type_dict_epoch + 1;
-  if (!te) te = 1;
-  vm.type_dict_epoch = te;
 }
 
 // ---------------- 可配置 GC（请求值；运行时安全判定优先） ----------------
@@ -1931,6 +1930,27 @@ static void gc_nursery_auto_step(VM& vm) {
 
 // 分代 minor（STW）：复制式 nursery + 非移动幼年 mark-sweep。
 // full=true：gc_full 的整程前置收集——允许 user_pause、忽略 rem_overflow、全部可达 nursery 晋升。
+// APICHECK：搬迁后 Type.attr_cache 里的 GC 引用不得仍指向死 nursery 区（P1-2 就地更新不变式）。
+#ifdef PYLUA_APICHECK
+static void gc_apicheck_type_attr_caches(VM& vm) {
+  uint32_t ep = vm.type_dict_epoch;
+  for (GCObject* o = vm.gc.objects; o; o = o->next) {
+    if (o->tt != T_TYPE) continue;
+    Type* t = (Type*)o;
+    for (int i = 0; i < TYPE_ATTR_CACHE_SLOTS; i++) {
+      TypeAttrCacheEntry& ce = t->attr_cache[i];
+      if (!ce.name || ce.epoch != ep || !v_is_ptr(ce.value)) continue;
+      GCObject* v = v_ptr(ce.value);
+      if (gc_in_nursery_dead(vm, v)) {
+        fprintf(stderr, "[apicheck] type attr cache stale: type=%s slot=%d value=%p\n",
+                t->name ? t->name->data : "?", i, (void*)v);
+        abort();
+      }
+    }
+  }
+}
+#endif
+
 static void gc_minor_impl(VM& vm, bool full) {
   GC& g = vm.gc;
   if (g.freeze) return;                    // 冻结：编译期不回收
@@ -2062,6 +2082,9 @@ static void gc_minor_impl(VM& vm, bool full) {
 #if defined(PYL_VM_TRACE) || defined(PYLUA_APICHECK)
     // 冻结/禁搬轮 nursery 原址保留：此刻仍有 OLD→幼年边，登记不变式必须在这里也执法
     gc_debug_validate(vm, true);
+#ifdef PYLUA_APICHECK
+    gc_apicheck_type_attr_caches(vm);
+#endif
 #endif
     gc_update_thresholds(vm);
     return;
@@ -2099,6 +2122,9 @@ static void gc_minor_impl(VM& vm, bool full) {
     gc_disable_nursery_now(vm);
   // 又发生一次 minor：重新武装软上限（每个 minor 最多触发一次，避免逐安全点抖动）。
   if (g.old_limit_bytes) g.old_limit_armed = 1;
+#ifdef PYLUA_APICHECK
+  gc_apicheck_type_attr_caches(vm);  // P1-2 不变式：缓存引用已就地写回、不指死半区
+#endif
   g.nrs_from = nullptr;
   g.nrs_from_used = 0;
   g.nrs_to = nullptr;
