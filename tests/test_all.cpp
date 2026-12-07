@@ -3088,6 +3088,41 @@ static void test_safepoint_gate() {
   mark("[sp-gate] done\n");
 }
 
+// dict/set 字面量预分配（P0-4）：dict_reserve 一次到位，后续插入不扩容
+static void test_dict_reserve() {
+  mark("[dict-reserve] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  Dict* d = pyl_new_dict(m);
+  m.main_co.stack[0] = v_ptrv(d);
+  m.main_co.stack_top = 1;
+  dict_reserve(m, d, 20);
+  CHECK(d->ecap >= 20);
+  CHECK(d->icap >= d->ecap * 2);
+  uint32_t e0 = d->ecap, i0 = d->icap;
+  for (int i = 0; i < 20; i++) dict_set(m, d, pyl_int(m, i), pyl_int(m, i * 2));
+  CHECK(d->ecap == e0 && d->icap == i0);  // 预留容量内不再 rehash
+  CHECK(d->esize == 20 && d->elive == 20);
+  Value out;
+  CHECK(dict_get(m, d, pyl_int(m, 19), &out) && v_int(out) == 38);
+  dict_reserve(m, d, 4);  // 已有容量更大：不缩容
+  CHECK(d->ecap == e0);
+  // set 内层 dict 同样预留
+  Set* s = pyl_new_set(m, false);
+  m.main_co.stack[1] = v_ptrv(s);
+  m.main_co.stack_top = 2;
+  dict_reserve(m, s->items, 20);
+  CHECK(s->items->ecap >= 20);
+  uint32_t se0 = s->items->ecap;
+  for (int i = 0; i < 20; i++) set_add(m, s, pyl_int(m, i));
+  CHECK(s->items->ecap == se0);
+  CHECK(set_has(m, s, pyl_int(m, 7)));
+  CHECK(s->items->elive == 20);
+  m.main_co.stack_top = 0;
+  vm_destroy(vm);
+  mark("[dict-reserve] done\n");
+}
+
 // memoryview（本次轮）GC 不变式：①视图死亡归还 bytearray 导出计数（GC 收走未 release 的
 // 视图后 bytearray 恢复可变长）；②trav 挂根 owner——bytearray 仅经视图可达时不被收、
 // 内容完好；③导出期 bytearray 变长被门禁拦住（BufferError）
@@ -4789,6 +4824,7 @@ int main(int argc, char** argv) {
     {"gc_tuning_major_policy", test_gc_tuning_major_policy},
     {"gc_tuning_auto", test_gc_tuning_auto},
     {"safepoint_gate", test_safepoint_gate},
+    {"dict_reserve", test_dict_reserve},
     {"str_fastsearch", test_str_fastsearch},
     {"str_slice_bounds", test_str_slice_bounds},
     {"regress_memory", test_regress_memory},
