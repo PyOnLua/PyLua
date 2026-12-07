@@ -598,6 +598,14 @@ inline bool gc_is_old(GCObject* o) { return (o->marked & GC_AGE_MASK) >= AGE_OLD
 
 enum GCPhase : uint8_t { GCS_PAUSE = 0, GCS_PROPAGATE, GCS_ATOMIC, GCS_SWEEP };
 
+// GC 配置：请求值 / 生效值。运行时安全判定优先，生效值可以落后于请求值。
+enum GcResizeStatus : uint8_t {
+  GCRS_IDLE = 0, GCRS_PENDING, GCRS_APPLIED, GCRS_DEFERRED, GCRS_REJECTED, GCRS_OOM
+};
+enum GcResizeReason : uint8_t {
+  GCRR_NONE = 0, GCRR_MANUAL, GCRR_GROW, GCRR_SHRINK, GCRR_OFF, GCRR_DEFERRED, GCRR_OOM
+};
+
 struct GC {
   GCObject* objects;             // 全部对象链：幼年前缀 + 老年代后缀
   GCObject* young_last;          // 幼年前缀的最后一个对象；无幼年 = nullptr
@@ -656,6 +664,35 @@ struct GC {
   Value* finals; uint32_t finals_n, finals_cap;
   Str* del_str;                   // "__del__" 预解析缓存（gc_mark_roots 显式挂根）
   size_t old_bytes;
+  // ---- 可配置 GC（请求值；运行时安全判定可让生效值落后） ----
+  size_t nrs_requested;          // 请求的每侧容量（0=请求关闭）
+  size_t nrs_peak;               // 历史峰值（单侧 used 最大）
+  uint8_t* nrs_pending[2];       // 预分配的待切换 pair（软应用；空=无）
+  size_t nrs_pending_cap;
+  uint8_t nrs_pending_disable;   // 1=请求关闭，等待 nursery 清空
+  uint8_t nrs_resize_status;     // GcResizeStatus
+  uint8_t nrs_resize_reason;     // GcResizeReason（最近一次请求/应用原因）
+  uint32_t resize_count;         // 成功安装 pending 的次数
+  size_t nrs_survivor_bytes;     // 本轮复制到 to-space 的字节（不含直接晋升）
+  // 本轮 minor 的 from/to 视图（to 可指向 pending）
+  uint8_t* nrs_from;
+  size_t nrs_from_used;
+  uint8_t* nrs_to;
+  size_t nrs_to_cap;
+  size_t nrs_to_used;
+  uint8_t nrs_to_is_pending;
+  // 老年代软上限与触发比例
+  size_t old_limit_bytes;        // 0=不限
+  uint32_t old_limit_hits;
+  uint8_t old_limit_armed;
+  uint32_t nursery_fill_pct;     // 默认 90
+  uint32_t major_growth_pct;     // 默认 200
+  uint32_t major_min_minors;     // 默认 16
+  size_t major_min_bytes;        // 默认 1 MiB
+  size_t large_obj_max;          // 单对象进 nursery 上限；随尺寸重算
+  uint8_t nursery_auto;          // 1=按存活率自动扩缩
+  uint32_t auto_low_streak;
+  uint32_t auto_last_resize_minor;
   const GCObject** guard_snap;   // 护栏周期快照
   uint32_t guard_snap_n, guard_snap_cap;  // 非平凡析构成员；回收入口重建，二分查
   uint32_t minor_count;          // 累计 GC 次数（诊断/trace 用）
@@ -894,6 +931,21 @@ void  gc_safepoint(VM& vm);
 void  pyl_gc_poll(VM& vm);
 void  gc_full(VM& vm);                         // 完整 STW 回收（显式 gc.collect 仍可直接调用）
 void  gc_minor(VM& vm);
+// ---- GC 配置（软设置：请求值；生效值由运行时安全判定决定） ----
+bool     pyl_gc_set_nursery(VM& vm, size_t bytes);   // false=硬禁用或预分配失败
+size_t   pyl_gc_get_nursery(const VM& vm);
+void     pyl_gc_set_nursery_fill(VM& vm, uint32_t pct);
+uint32_t pyl_gc_get_nursery_fill(const VM& vm);
+void     pyl_gc_set_minor_pct(VM& vm, uint32_t pct);
+uint32_t pyl_gc_get_minor_pct(const VM& vm);
+void     pyl_gc_set_stepmul_pct(VM& vm, uint32_t pct);
+uint32_t pyl_gc_get_stepmul_pct(const VM& vm);
+void     pyl_gc_set_old_limit(VM& vm, size_t bytes);
+size_t   pyl_gc_get_old_limit(const VM& vm);
+void     pyl_gc_set_major_policy(VM& vm, uint32_t growth_pct, uint32_t min_minors, size_t min_bytes);
+void     pyl_gc_get_major_policy(const VM& vm, uint32_t* growth_pct, uint32_t* min_minors, size_t* min_bytes);
+void     pyl_gc_set_nursery_auto(VM& vm, bool on);
+bool     pyl_gc_get_nursery_auto(const VM& vm);
 // APICHECK：值地址有效性（死 semispace / poison / tt 越界）。release 编译为空。
 #ifdef PYLUA_APICHECK
 void gc_apicheck_value(VM& vm, Value v, const char* where, const void* slot = nullptr);

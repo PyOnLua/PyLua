@@ -73,16 +73,19 @@ static void* gc_pool_alloc(VM& vm, size_t size);  // 定义见「分配」段
 
 static inline bool gc_in_nursery_from(VM& vm, GCObject* o) {
   GC& g = vm.gc;
-  if (!g.nrs[0]) return false;
   uint8_t* p = (uint8_t*)o;
+  // 收集期用 nrs_from/to 视图：to 可能指向 pending 块，不能假设 active^1。
+  if (g.nrs_from) return p >= g.nrs_from && p < g.nrs_from + g.nrs_from_used;
+  if (!g.nrs[0]) return false;
   uint8_t* b = g.nrs[g.nrs_active];
   return p >= b && p < b + g.nrs_used[g.nrs_active];
 }
 static inline bool gc_in_nursery_to(VM& vm, GCObject* o) {
   GC& g = vm.gc;
+  uint8_t* p = (uint8_t*)o;
+  if (g.nrs_to) return p >= g.nrs_to && p < g.nrs_to + g.nrs_to_used;
   if (!g.nrs[0]) return false;
   uint8_t t = g.nrs_active ^ 1;
-  uint8_t* p = (uint8_t*)o;
   return p >= g.nrs[t] && p < g.nrs[t] + g.nrs_used[t];
 }
 #ifdef PYLUA_APICHECK
@@ -227,8 +230,7 @@ static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
   }
   if (!nw) {
     size_t need = ((size_t)o->size + 15u) & ~(size_t)15u;
-    uint8_t to = g.nrs_active ^ 1;
-    if (!g.nrs[to] || g.nrs_used[to] + need > g.nrs_cap) {
+    if (!g.nrs_to || g.nrs_to_used + need > g.nrs_to_cap) {
       promote = true;  // to-space 放不下：退回晋升（不丢对象）
       nw = gc_alloc_old_nothrow(vm, (TypeTag)o->tt, o->size);
       if (!nw) {
@@ -236,9 +238,9 @@ static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
         abort();
       }
     } else {
-      nw = (GCObject*)(g.nrs[to] + g.nrs_used[to]);
-      g.nrs_used[to] += need;
-      if (g.nrs_used[to] > g.nrs_hwm[to]) g.nrs_hwm[to] = g.nrs_used[to];
+      nw = (GCObject*)(g.nrs_to + g.nrs_to_used);
+      g.nrs_to_used += need;
+      g.nrs_survivor_bytes += o->size;
     }
   }
   memcpy(nw, o, o->size);
@@ -1323,6 +1325,8 @@ static void major_finish(VM& vm) {
   g.minor_count++;
   g.minor_since_major = 0;  // 阈值只数"上次 major 之后的 minor"：旧版用累计数 → ≥16 后每轮 minor 立即触发 major
   g.live_bytes_last_major = g.total_bytes;
+  if (g.old_limit_bytes)
+    g.old_limit_armed = g.old_bytes <= g.old_limit_bytes - g.old_limit_bytes / 8;
 }
 
 static void major_step(VM& vm, size_t budget) {
@@ -1377,14 +1381,91 @@ static void gc_fix_weakref_referents(VM& vm) {
   }
 }
 
+// 大对象阈值随 semispace 尺寸联动：clamp(cap/16, 4 KiB, 16 KiB)。
+static void gc_update_large_obj_max(GC& g) {
+  size_t cap = g.nrs_cap ? g.nrs_cap : (g.nrs_target ? g.nrs_target : (256 * 1024));
+  size_t v = cap / 16;
+  if (v < 4 * 1024) v = 4 * 1024;
+  if (v > 16 * 1024) v = 16 * 1024;
+  g.large_obj_max = v;
+}
+
+static void gc_free_pending_pair(VM& vm) {
+  GC& g = vm.gc;
+  if (g.nrs_pending[0]) vm.alloc_fn(vm.alloc_ud, g.nrs_pending[0], g.nrs_pending_cap, 0);
+  if (g.nrs_pending[1]) vm.alloc_fn(vm.alloc_ud, g.nrs_pending[1], g.nrs_pending_cap, 0);
+  g.nrs_pending[0] = g.nrs_pending[1] = nullptr;
+  g.nrs_pending_cap = 0;
+}
+
+// 安装预分配 pair：旧 pair 在复制完成后释放；used0 为 to-space 已复制字节。
+static void gc_install_pending_pair(VM& vm, size_t used0) {
+  GC& g = vm.gc;
+  uint8_t* old0 = g.nrs[0];
+  uint8_t* old1 = g.nrs[1];
+  size_t oldcap = g.nrs_cap;
+  g.nrs[0] = g.nrs_pending[0];
+  g.nrs[1] = g.nrs_pending[1];
+  g.nrs_cap = g.nrs_pending_cap;
+  g.nrs_active = 0;
+  g.nrs_used[0] = used0;
+  g.nrs_used[1] = 0;
+  g.nrs_hwm[0] = used0;
+  g.nrs_hwm[1] = 0;
+  g.nrs_pending[0] = g.nrs_pending[1] = nullptr;
+  g.nrs_pending_cap = 0;
+  g.nrs_pending_disable = 0;
+  g.nrs_resize_status = GCRS_APPLIED;
+  g.resize_count++;
+  if (old0) vm.alloc_fn(vm.alloc_ud, old0, oldcap, 0);
+  if (old1) vm.alloc_fn(vm.alloc_ud, old1, oldcap, 0);
+  old0 = nullptr;
+  old1 = nullptr;
+  if (g.nrs_used[0] > g.nrs_peak) g.nrs_peak = g.nrs_used[0];
+  gc_update_large_obj_max(g);
+}
+
+// 关闭 nursery：仅在 active 片为空时调用。
+static void gc_disable_nursery_now(VM& vm) {
+  GC& g = vm.gc;
+  if (g.nrs[0]) {
+    if (g.nrs[0]) vm.alloc_fn(vm.alloc_ud, g.nrs[0], g.nrs_cap, 0);
+    if (g.nrs[1]) vm.alloc_fn(vm.alloc_ud, g.nrs[1], g.nrs_cap, 0);
+    g.nrs[0] = g.nrs[1] = nullptr;
+  }
+  g.nrs_cap = 0;
+  g.nrs_active = 0;
+  g.nrs_used[0] = g.nrs_used[1] = 0;
+  g.nrs_hwm[0] = g.nrs_hwm[1] = 0;
+  g.nrs_bytes = 0;
+  g.nrs_off = 1;
+  g.nrs_pending_disable = 0;
+  g.nrs_resize_status = GCRS_APPLIED;
+  g.nrs_resize_reason = GCRR_OFF;
+  g.resize_count++;
+}
+
 // from-space 收尾：释放未转发对象的 payload，交换 semispace，重置 to-space 幸存者头。
+// nrs_to_is_pending 时 to 指向预分配的新 pair：复制完成后安装新 pair 并释放旧 pair。
 static void gc_nursery_finish(VM& vm) {
   GC& g = vm.gc;
-  if (!g.nrs[0]) { g.nrs_bytes = 0; return; }
-  uint8_t from = g.nrs_active, to = from ^ 1;
+  if (!g.nrs[0] && !g.nrs_to_is_pending) { g.nrs_bytes = 0; return; }
+  uint8_t* from = g.nrs_from;
+  size_t from_used = g.nrs_from_used;
+  uint8_t* to = g.nrs_to;
+  size_t to_used = g.nrs_to_used;
+  bool install_pending = g.nrs_to_is_pending != 0;
+  if (!from) {
+    from = g.nrs[g.nrs_active];
+    from_used = g.nrs_used[g.nrs_active];
+  }
+  if (!to) {
+    to = g.nrs[g.nrs_active ^ 1];
+    to_used = 0;
+  }
   size_t have = 0;
-  uint8_t* p = g.nrs[from];
-  uint8_t* end = p + g.nrs_used[from];
+  uint8_t* p = from;
+  uint8_t* end = p + from_used;
   while (p < end) {
     GCObject* o = (GCObject*)p;
     uint32_t sz = o->size;
@@ -1392,8 +1473,8 @@ static void gc_nursery_finish(VM& vm) {
     p += ((size_t)sz + 15u) & ~(size_t)15u;
     if (!(o->marked & GC_FORWARDED)) gc_free_payload(vm, o);  // 已转发：payload 归副本
   }
-  p = g.nrs[to];
-  end = p + g.nrs_used[to];
+  p = to;
+  end = p + to_used;
   while (p < end) {
     GCObject* o = (GCObject*)p;
     uint32_t sz = o->size;
@@ -1404,10 +1485,26 @@ static void gc_nursery_finish(VM& vm) {
         ~(uint16_t)(0x3u | GC_AGE_MASK | GC_REM_T1 | GC_COPY_PROMOTE | GC_FORWARDED)) |
         AGE_SURVIVAL | g_white(vm));
   }
-  g.nrs_active = to;
-  if (g.nrs_used[from] > g.nrs_hwm[from]) g.nrs_hwm[from] = g.nrs_used[from];
-  g.nrs_used[from] = 0;
-  g.nrs_bytes = have;
+  if (install_pending) {
+    gc_install_pending_pair(vm, to_used);
+    g.nrs_bytes = have;
+  } else {
+    uint8_t fi = g.nrs_active, ti = fi ^ 1;
+    g.nrs_active = ti;
+    if (g.nrs_used[fi] > g.nrs_hwm[fi]) g.nrs_hwm[fi] = g.nrs_used[fi];
+    g.nrs_used[fi] = 0;
+    g.nrs_used[ti] = to_used;
+    if (to_used > g.nrs_hwm[ti]) g.nrs_hwm[ti] = to_used;
+    g.nrs_bytes = have;
+  }
+  if (g.nrs_used[g.nrs_active] > g.nrs_peak) g.nrs_peak = g.nrs_used[g.nrs_active];
+  gc_update_large_obj_max(g);
+  g.nrs_from = nullptr;
+  g.nrs_from_used = 0;
+  g.nrs_to = nullptr;
+  g.nrs_to_cap = 0;
+  g.nrs_to_used = 0;
+  g.nrs_to_is_pending = 0;
 }
 
 // 非搬迁周期：nursery 原址保留，只把标记色复位供下轮使用（死亡对象留在原地）。
@@ -1424,11 +1521,30 @@ static void gc_nursery_reset_colors(VM& vm) {
     o->marked = (uint16_t)((o->marked &
         ~(uint16_t)(0x3u | GC_COPY_PROMOTE | GC_REM_T1 | GC_FORWARDED)) | g_white(vm));
   }
+  g.nrs_from = nullptr;
+  g.nrs_from_used = 0;
+  g.nrs_to = nullptr;
+  g.nrs_to_cap = 0;
+  g.nrs_to_used = 0;
+  g.nrs_to_is_pending = 0;
 }
 
 // vm_destroy 全清：先断开所有 MemView.owner（避免跨片释放顺序），再释放 payload 与两片内存。
 static void gc_nursery_destroy(VM& vm) {
   GC& g = vm.gc;
+  if (g.nrs_pending[0]) {
+    if (g.nrs_pending[0]) vm.alloc_fn(vm.alloc_ud, g.nrs_pending[0], g.nrs_pending_cap, 0);
+    if (g.nrs_pending[1]) vm.alloc_fn(vm.alloc_ud, g.nrs_pending[1], g.nrs_pending_cap, 0);
+    g.nrs_pending[0] = g.nrs_pending[1] = nullptr;
+  }
+  g.nrs_pending_cap = 0;
+  g.nrs_pending_disable = 0;
+  g.nrs_from = nullptr;
+  g.nrs_from_used = 0;
+  g.nrs_to = nullptr;
+  g.nrs_to_cap = 0;
+  g.nrs_to_used = 0;
+  g.nrs_to_is_pending = 0;
   if (!g.nrs[0]) return;
   // objects 链上的 view 也可能以 nursery 对象为 owner：全清前统一断开，避免释放顺序 UAF。
   for (GCObject* o = g.objects; o; o = o->next)
@@ -1488,6 +1604,163 @@ static void gc_bump_move_epoch(VM& vm) {
   vm.type_dict_epoch = te;
 }
 
+// ---------------- 可配置 GC（请求值；运行时安全判定优先） ----------------
+static size_t gc_nursery_clamp(size_t bytes) {
+  if (!bytes) return 0;
+  if (bytes < 64 * 1024) bytes = 64 * 1024;
+  if (bytes > 64ull * 1024 * 1024) bytes = 64ull * 1024 * 1024;
+  return (bytes + 65535u) & ~(size_t)65535u;
+}
+
+// 记录一次 semispace 尺寸请求；真正切换在下个 minor（软应用）。
+static bool gc_request_nursery(VM& vm, size_t bytes, uint8_t reason) {
+  GC& g = vm.gc;
+  if (g.no_move || g.pool_off) {
+    g.nrs_resize_status = GCRS_REJECTED;
+    g.nrs_resize_reason = reason;
+    return false;
+  }
+  size_t cap = gc_nursery_clamp(bytes);
+  g.nrs_requested = cap;
+  g.nrs_resize_reason = reason;
+  if (!cap) {
+    g.nrs_pending_disable = 1;
+    gc_free_pending_pair(vm);
+    if (!g.nrs[0] || g.nrs_used[g.nrs_active] == 0) {
+      gc_disable_nursery_now(vm);
+    } else {
+      g.nrs_resize_status = GCRS_PENDING;
+    }
+    return true;
+  }
+  if (!g.nrs[0]) {  // 尚未分配：直接作为下次 ensure 的目标
+    g.nrs_target = cap;
+    g.nrs_off = 0;
+    g.nrs_pending_disable = 0;
+    gc_free_pending_pair(vm);
+    g.nrs_resize_status = GCRS_IDLE;
+    gc_update_large_obj_max(g);
+    return true;
+  }
+  if (cap == g.nrs_cap) {
+    g.nrs_pending_disable = 0;
+    gc_free_pending_pair(vm);
+    g.nrs_resize_status = GCRS_IDLE;
+    return true;
+  }
+  if (g.nrs_pending[0] && g.nrs_pending_cap == cap) {
+    g.nrs_pending_disable = 0;
+    g.nrs_resize_status = GCRS_PENDING;
+    return true;
+  }
+  gc_free_pending_pair(vm);
+  uint8_t* a = (uint8_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, cap);
+  uint8_t* b = a ? (uint8_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, cap) : nullptr;
+  if (!a || !b) {
+    if (a) vm.alloc_fn(vm.alloc_ud, a, cap, 0);
+    if (b) vm.alloc_fn(vm.alloc_ud, b, cap, 0);
+    g.nrs_resize_status = GCRS_OOM;
+    g.nrs_resize_reason = GCRR_OOM;
+    return false;
+  }
+  g.nrs_pending[0] = a;
+  g.nrs_pending[1] = b;
+  g.nrs_pending_cap = cap;
+  g.nrs_pending_disable = 0;
+  g.nrs_resize_status = GCRS_PENDING;
+  return true;
+}
+
+// nursery 为空时立即应用 pending（换 pair 或关闭）；非空则留给下一次 minor。
+static void gc_apply_pending_if_empty(VM& vm) {
+  GC& g = vm.gc;
+  if (g.nrs_pending_disable) {
+    if (!g.nrs[0] || g.nrs_used[g.nrs_active] == 0) gc_disable_nursery_now(vm);
+    return;
+  }
+  if (!g.nrs_pending[0]) return;
+  if (!g.nrs[0] || g.nrs_used[g.nrs_active] == 0) gc_install_pending_pair(vm, 0);
+}
+
+bool pyl_gc_set_nursery(VM& vm, size_t bytes) {
+  bool ok = gc_request_nursery(vm, bytes, bytes ? GCRR_MANUAL : GCRR_OFF);
+  if (ok && bytes) {
+    vm.gc.auto_low_streak = 0;
+    vm.gc.auto_last_resize_minor = vm.gc.minor_count;
+  }
+  return ok;
+}
+size_t pyl_gc_get_nursery(const VM& vm) { return vm.gc.nrs_cap; }
+
+void pyl_gc_set_nursery_fill(VM& vm, uint32_t pct) {
+  if (pct < 1) pct = 1;
+  if (pct > 100) pct = 100;
+  vm.gc.nursery_fill_pct = pct;
+}
+uint32_t pyl_gc_get_nursery_fill(const VM& vm) { return vm.gc.nursery_fill_pct; }
+void pyl_gc_set_minor_pct(VM& vm, uint32_t pct) {
+  if (pct < 1) pct = 1;
+  if (pct > 10000) pct = 10000;
+  vm.gc.minor_frac_pct = pct;
+}
+uint32_t pyl_gc_get_minor_pct(const VM& vm) { return vm.gc.minor_frac_pct; }
+void pyl_gc_set_stepmul_pct(VM& vm, uint32_t pct) {
+  if (pct < 1) pct = 1;
+  if (pct > 100000) pct = 100000;
+  vm.gc.stepmul_pct = pct;
+}
+uint32_t pyl_gc_get_stepmul_pct(const VM& vm) { return vm.gc.stepmul_pct; }
+void pyl_gc_set_old_limit(VM& vm, size_t bytes) {
+  vm.gc.old_limit_bytes = bytes;
+  vm.gc.old_limit_armed = 1;
+}
+size_t pyl_gc_get_old_limit(const VM& vm) { return vm.gc.old_limit_bytes; }
+void pyl_gc_set_major_policy(VM& vm, uint32_t growth_pct, uint32_t min_minors,
+                             size_t min_bytes) {
+  if (growth_pct < 1) growth_pct = 1;
+  if (growth_pct > 100000) growth_pct = 100000;
+  if (min_minors < 1) min_minors = 1;
+  if (min_minors > 1000000) min_minors = 1000000;
+  vm.gc.major_growth_pct = growth_pct;
+  vm.gc.major_min_minors = min_minors;
+  vm.gc.major_min_bytes = min_bytes;
+}
+void pyl_gc_get_major_policy(const VM& vm, uint32_t* growth_pct, uint32_t* min_minors,
+                             size_t* min_bytes) {
+  if (growth_pct) *growth_pct = vm.gc.major_growth_pct;
+  if (min_minors) *min_minors = vm.gc.major_min_minors;
+  if (min_bytes) *min_bytes = vm.gc.major_min_bytes;
+}
+void pyl_gc_set_nursery_auto(VM& vm, bool on) {
+  vm.gc.nursery_auto = on ? 1 : 0;
+  vm.gc.auto_low_streak = 0;
+  vm.gc.auto_last_resize_minor = vm.gc.minor_count;
+}
+bool pyl_gc_get_nursery_auto(const VM& vm) { return vm.gc.nursery_auto != 0; }
+
+static bool gc_minor_due(VM& vm) {
+  GC& g = vm.gc;
+  uint32_t pct = g.minor_frac_pct ? g.minor_frac_pct : 25;
+  size_t th = g.total_bytes * pct / 100;
+  if (th < 256 * 1024) th = 256 * 1024;
+  if (g.young_bytes > th) return true;
+  if (g.nursery_fill_pct && g.nrs[0] && g.nrs_cap) {
+    size_t fill = g.nrs_cap * g.nursery_fill_pct / 100;
+    if (g.nrs_used[g.nrs_active] >= fill) return true;
+  }
+  return false;
+}
+
+static bool gc_major_due(VM& vm) {
+  GC& g = vm.gc;
+  uint32_t gp = g.major_growth_pct ? g.major_growth_pct : 200;
+  bool grows = (__int128)g.total_bytes * 100 >
+               (__int128)g.live_bytes_last_major * gp;
+  uint32_t mm = g.major_min_minors ? g.major_min_minors : 16;
+  size_t mb = g.major_min_bytes ? g.major_min_bytes : (1024 * 1024);
+  return grows || (g.minor_since_major >= mm && g.total_bytes > mb);
+}
+
 // 完整 major 周期（一步到位）：stress / gc.collect 语义
 void gc_full(VM& vm) {
   GC& g = vm.gc;
@@ -1511,12 +1784,16 @@ void gc_full(VM& vm) {
     propagate_all(vm, false);
     major_atomic(vm);
   }
+  // nursery 为空时 pending 可直接安装/关闭；非空交给下面的 full minor。
+  gc_apply_pending_if_empty(vm);
   // 整程前清空 nursery：所有可达年轻对象晋升，避免 major 清扫只认 objects 链而漏掉 nursery 垃圾。
   if (g.nrs[0] && g.nrs_used[g.nrs_active]) {
     g.force_move++;
     gc_minor_impl(vm, true);
     g.force_move--;
   }
+  // full minor 可能因 pending 容量小于 used 而只晋升、不安装；此时 nursery 已空，补安装。
+  gc_apply_pending_if_empty(vm);
   major_start(vm);  // epoch 递增，旧 BLACK/GRAY 自动失效
   propagate_all(vm, false);
   major_atomic(vm);  // 根重扫 + 掏灰 + 整程清扫 + 收尾（一步到位）
@@ -1528,6 +1805,48 @@ void gc_full(VM& vm) {
 #if defined(PYL_VM_TRACE) || defined(PYLUA_APICHECK)
   gc_debug_validate(vm);  // full 尾同挂（法证定位：区分回收发生在 minor 还是 full）
 #endif
+}
+
+// 自动调节：按上一轮复制到 to-space 的存活字节决定扩/缩；默认关闭。
+static void gc_nursery_auto_step(VM& vm) {
+  GC& g = vm.gc;
+  if (!g.nursery_auto || g.no_move || !g.nrs[0] || g.nrs_pending[0] ||
+      g.nrs_pending_disable || g.phase != GCS_PAUSE || g.freeze || g.user_pause)
+    return;
+  size_t cap = g.nrs_cap;
+  if (!cap) return;
+  const size_t MIN = 64 * 1024;
+  const size_t MAX = 64ull * 1024 * 1024;
+  size_t surv = g.nrs_survivor_bytes;
+  bool low = false;
+  if (surv > cap / 2) {
+    g.auto_low_streak = 0;
+    if (cap < MAX && g.minor_count - g.auto_last_resize_minor >= 4) {
+      size_t t = cap * 2;
+      if (t > MAX) t = MAX;
+      if (t != cap) {
+        gc_request_nursery(vm, t, GCRR_GROW);
+        g.auto_last_resize_minor = g.minor_count;
+      }
+    }
+    return;
+  }
+  if (surv < cap / 8) {
+    low = true;
+    if (g.auto_low_streak != 0xFFFFFFFFu) g.auto_low_streak++;
+  } else {
+    g.auto_low_streak = 0;
+  }
+  if (low && g.auto_low_streak >= 8 && cap > MIN &&
+      g.minor_count - g.auto_last_resize_minor >= 4) {
+    size_t t = cap / 2;
+    if (t < MIN) t = MIN;
+    if (t != cap) {
+      gc_request_nursery(vm, t, GCRR_SHRINK);
+      g.auto_last_resize_minor = g.minor_count;
+      g.auto_low_streak = 0;
+    }
+  }
 }
 
 // 分代 minor（STW）：复制式 nursery + 非移动幼年 mark-sweep。
@@ -1550,6 +1869,35 @@ static void gc_minor_impl(VM& vm, bool full) {
   }
   // 灰栈拿不到最小容量：本次跳过（young_bytes 不清 → 阈值仍超 → 下个安全点重试）
   if (!gc_gray_ready(vm)) return;
+  // 软应用 semispace 请求：只有 pending 容得下当前已分配对象（含死对象的上界）才复制到新空间；
+  // 否则本轮继续用旧 pair（deferred），下次 minor 在更小的 used 上再试。
+  g.nrs_survivor_bytes = 0;
+  bool use_pending = false;
+  if (g.nrs_pending_disable) {
+    if (!g.nrs[0] || g.nrs_used[g.nrs_active] == 0) gc_disable_nursery_now(vm);
+  } else if (g.nrs_pending[0]) {
+    if (!g.nrs[0] || g.nrs_used[g.nrs_active] <= g.nrs_pending_cap) {
+      use_pending = true;
+      g.nrs_resize_status = GCRS_PENDING;
+    } else {
+      g.nrs_resize_status = GCRS_DEFERRED;
+      g.nrs_resize_reason = GCRR_DEFERRED;
+    }
+  }
+  g.nrs_from = g.nrs[0] ? g.nrs[g.nrs_active] : nullptr;
+  g.nrs_from_used = g.nrs[0] ? g.nrs_used[g.nrs_active] : 0;
+  g.nrs_to = nullptr;
+  g.nrs_to_cap = 0;
+  g.nrs_to_used = 0;
+  g.nrs_to_is_pending = 0;
+  if (use_pending) {
+    g.nrs_to = g.nrs_pending[0];
+    g.nrs_to_cap = g.nrs_pending_cap;
+    g.nrs_to_is_pending = 1;
+  } else if (g.nrs[0]) {
+    g.nrs_to = g.nrs[g.nrs_active ^ 1];
+    g.nrs_to_cap = g.nrs_cap;
+  }
   uint32_t moved0 = g.nrs_moved + g.nrs_promoted;
   g.in_minor = 1;
   g.gray_n = 0;
@@ -1621,6 +1969,14 @@ static void gc_minor_impl(VM& vm, bool full) {
     g.nrs_promote_all = 0;
     g.copy_promote = 0;
     g.copy_need_rem = 0;
+    if (g.nrs_pending_disable && (!g.nrs[0] || g.nrs_used[g.nrs_active] == 0))
+      gc_disable_nursery_now(vm);
+    g.nrs_from = nullptr;
+    g.nrs_from_used = 0;
+    g.nrs_to = nullptr;
+    g.nrs_to_cap = 0;
+    g.nrs_to_used = 0;
+    g.nrs_to_is_pending = 0;
 #if defined(PYL_VM_TRACE) || defined(PYLUA_APICHECK)
     // 冻结/禁搬轮 nursery 原址保留：此刻仍有 OLD→幼年边，登记不变式必须在这里也执法
     gc_debug_validate(vm, true);
@@ -1654,7 +2010,18 @@ static void gc_minor_impl(VM& vm, bool full) {
   if (!full) {
     g.minor_count++;
     g.minor_since_major++;
+    gc_nursery_auto_step(vm);
   }
+  if (g.nrs_pending_disable && (!g.nrs[0] || g.nrs_used[g.nrs_active] == 0))
+    gc_disable_nursery_now(vm);
+  // 又发生一次 minor：重新武装软上限（每个 minor 最多触发一次，避免逐安全点抖动）。
+  if (g.old_limit_bytes) g.old_limit_armed = 1;
+  g.nrs_from = nullptr;
+  g.nrs_from_used = 0;
+  g.nrs_to = nullptr;
+  g.nrs_to_cap = 0;
+  g.nrs_to_used = 0;
+  g.nrs_to_is_pending = 0;
   gc_drain_finalizers(vm);
   gc_drain_weak_callbacks(vm);
 }
@@ -1678,6 +2045,18 @@ void gc_check(VM& vm) {
   gc_drain_finalizers(vm);
   gc_drain_weak_callbacks(vm);
   prof_sample(vm);
+  // 空 nursery 上的 pending 可以直接安装/关闭；非空留给下一次 minor。
+  gc_apply_pending_if_empty(vm);
+  // 老年代软上限：只在安全点启动增量 major，回收后仍超也不阻断分配。
+  if (g.old_limit_bytes) {
+    size_t rearm = g.old_limit_bytes - g.old_limit_bytes / 8;
+    if (!g.old_limit_armed && g.old_bytes <= rearm) g.old_limit_armed = 1;
+    if (g.old_limit_armed && g.phase == GCS_PAUSE && g.old_bytes >= g.old_limit_bytes) {
+      g.old_limit_hits++;
+      g.old_limit_armed = 0;
+      if (major_start(vm)) return;
+    }
+  }
   // 旧只读 mark 插件触发 no_move：先清空已有 nursery（此时插件尚未保存值），之后不再分配。
   if (g.no_move && g.phase == GCS_PAUSE && g.nrs[0] && g.nrs_used[g.nrs_active]) {
     g.force_move++;
@@ -1692,25 +2071,19 @@ void gc_check(VM& vm) {
     // 周期进行中：按分配债步进（债 = 自上次步进的分配字节 + 基线；预算 = 债×stepmul%（P3 参数化，默认 50 即债/2）——分配越快步进越多，周期长度自限）
     g.step_debt += (g.young_bytes - g.young_seen) + 1024;
     g.young_seen = g.young_bytes;
-    size_t budget = g.step_debt * g.stepmul_pct / 100 + 16;
+    uint32_t sm = g.stepmul_pct ? g.stepmul_pct : 50;
+    size_t budget = g.step_debt * sm / 100 + 16;
     g.step_debt = 0;
     major_step(vm, budget);
     if (g.phase == GCS_PAUSE) {  // 周期刚完成：补跑被推迟的 minor（若有）
-      size_t th = g.total_bytes * g.minor_frac_pct / 100;
-      if (th < 256 * 1024) th = 256 * 1024;
-      if (g.young_bytes > th) gc_minor(vm);
+      if (gc_minor_due(vm)) gc_minor(vm);
     }
     return;
   }
-  size_t young_threshold = g.total_bytes * g.minor_frac_pct / 100;
-  if (young_threshold < 256 * 1024) young_threshold = 256 * 1024;
-  if (g.young_bytes > young_threshold) {
+  if (gc_minor_due(vm)) {
     gc_minor(vm);
-    // major 触发：存活量翻倍或 minor 累计达阈值 → 启动增量周期（非整程 STW）
-    if (g.total_bytes > g.live_bytes_last_major * 2 ||
-        (g.minor_since_major >= 16 && g.total_bytes > 1024 * 1024)) {
-      major_start(vm);
-    }
+    // major 触发：存活量增长超比例或 minor 累计达阈值 → 启动增量周期（非整程 STW）
+    if (gc_major_due(vm)) major_start(vm);
   }
 }
 
@@ -1849,6 +2222,8 @@ static void gc_ensure_nursery(VM& vm) {
     if (a) vm.alloc_fn(vm.alloc_ud, a, cap, 0);
     if (b) vm.alloc_fn(vm.alloc_ud, b, cap, 0);
     g.nrs_off = 1;  // 分配失败：保持非移动路径，不再重试
+    g.nrs_resize_status = GCRS_OOM;
+    g.nrs_resize_reason = GCRR_OOM;
     return;
   }
   g.nrs[0] = a;
@@ -1860,6 +2235,8 @@ static void gc_ensure_nursery(VM& vm) {
   g.nrs_hwm[0] = 0;
   g.nrs_hwm[1] = 0;
   g.nrs_bytes = 0;
+  if (!g.nrs_requested) g.nrs_requested = cap;
+  gc_update_large_obj_max(g);
 }
 
 void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
@@ -1867,14 +2244,14 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
   // gc_safepoint / pyl_gc_poll 在显式安全点执行。
   gc_ensure_registry();
   GC& g = vm.gc;
+  size_t lomax = g.large_obj_max ? g.large_obj_max : GC_NRS_OBJ_MAX;
   // 增量 major 期间禁止新建 nursery 对象：否则 atomic sweep_full 会把幼年 holder 提为 OLD，
   // 留下未登记的 OLD→nursery 边。可搬类型直接在老年代出生。
-  if (g.phase != GCS_PAUSE && g_gc_movable[tt] && !g.no_move &&
-      size <= GC_NRS_OBJ_MAX) {
+  if (g.phase != GCS_PAUSE && g_gc_movable[tt] && !g.no_move && size <= lomax) {
     return gc_alloc_old(vm, tt, size);
   }
   // 搬迁白名单 + 小对象：semispace bump 分配（不链入 objects；minor 时复制/晋升）
-  if (g_gc_movable[tt] && !g.no_move && !g.nrs_off && size <= GC_NRS_OBJ_MAX) {
+  if (g_gc_movable[tt] && !g.no_move && !g.nrs_off && size <= lomax) {
     gc_ensure_nursery(vm);
     if (g.nrs[0]) {
       size_t need = (size + 15u) & ~(size_t)15u;
@@ -1883,6 +2260,7 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
         GCObject* o = (GCObject*)(g.nrs[a] + g.nrs_used[a]);
         g.nrs_used[a] += need;
         if (g.nrs_used[a] > g.nrs_hwm[a]) g.nrs_hwm[a] = g.nrs_used[a];
+        if (g.nrs_used[a] > g.nrs_peak) g.nrs_peak = g.nrs_used[a];
         memset(o, 0, size);
         if ((uintptr_t)o >= (1ull << 48)) {
           fprintf(stderr, "pylua: nursery address >48-bit, NaN-Boxing invariant broken\n");

@@ -1,0 +1,42 @@
+262144
+90
+(25, 50)
+0
+(200, 16, 1048576)
+False
+(10, 20)
+80
+4096
+(150, 5, 2048)
+True
+False
+nursery_size True
+nursery_used True
+nursery_requested True
+nursery_pending_size True
+nursery_peak True
+nursery_auto True
+resize_status True
+resize_count True
+last_resize_reason True
+survivor_bytes True
+old_bytes True
+old_limit True
+old_limit_hits True
+minor_frac_pct True
+stepmul_pct True
+nursery_fill_pct True
+young_threshold True
+major_growth_pct True
+major_min_minors True
+major_min_bytes True
+minor_since_major True
+live_bytes_last_major True
+large_obj_max True
+131072
+131072
+applied manual
+error
+error
+error
+error
