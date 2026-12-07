@@ -1,0 +1,103 @@
+# 667_function_move — 函数 / 绑定方法 / 描述符包装进入搬迁白名单。
+# 每个回调里都做两次完整回收：Function（带 upvals 内联表）、Bound、Wrapper 都可能换地址，
+# 取值/调用点必须每轮从根槽重取；upvals 是自相对指针，复制时必须按对象新址重算。
+import functools
+import gc
+
+
+def churn():
+    gc.collect()
+    gc.collect()
+
+
+class C:
+    def __init__(self, v):
+        self.v = v
+
+    def m(self, x=0):
+        return self.v + x
+
+    @classmethod
+    def cm(cls, x):
+        return (cls.__name__, x)
+
+    @staticmethod
+    def sm(x):
+        return x * 2
+
+    @property
+    def prop(self):
+        churn()  # 属性 getter 里回收：包装与函数都被搬走
+        return self.v
+
+
+def make_counter(start):
+    n = [start]
+
+    def nxt():
+        churn()  # 闭包（带 upvalue）里回收
+        n[0] += 1
+        return n[0]
+
+    return nxt
+
+
+# 1) 闭包：Function 的 upvals 内联表随对象搬迁按偏移重算
+c = make_counter(10)
+print(c(), c(), c())
+
+# 2) 绑定方法跨回收仍可调（Bound.self/func 都是 GC 引用）
+o = C(7)
+bm = o.m
+print(bm(), bm(3))
+gc.collect()
+print(bm(1), o.m(5))
+
+# 3) classmethod / staticmethod / property（Wrapper 四槽）
+print(C.cm(1), o.cm(2), C.sm(3), C.sm(4))
+print(o.prop)
+
+# 4) 全局函数反复回收后仍可调
+def plain(x):
+    return x + 1
+
+
+for _ in range(3):
+    churn()
+    print(plain(1))
+
+# 5) sort(key=...) 的 key 每次调用都回收
+xs = [C(3), C(1), C(2)]
+xs.sort(key=lambda t: (churn(), t.v)[1])
+print([t.v for t in xs])
+
+# 6) map(绑定方法)：NatIter 持 Bound，回调里回收
+print(list(map(C(5).m, [0, 1])))
+
+# 7) 默认参数 thunk：默认值求值过程中回收（bind_args 的 fn 重取）
+def g():
+    churn()
+    return 100
+
+
+def with_def(a, b=g()):
+    return (a, b)
+
+
+print(with_def(1))
+
+
+# 8) 元类 __getattr__ 兜底路径（回调期间元类字典查找已换过地址）
+class Meta(type):
+    def __getattr__(cls, name):
+        churn()
+        return "fb:" + name
+
+
+class T(metaclass=Meta):
+    pass
+
+
+print(T.anything)
+
+print("function_move_ok")

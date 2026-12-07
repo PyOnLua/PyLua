@@ -2379,6 +2379,9 @@ static Value type_find_attr_cached(VM& vm, Type* t, Str* name, Type** owner_out)
   uint32_t ep = vm.type_dict_epoch;
   TypeAttrCacheEntry* ce = type_attr_slot(t, name);
   if (ep && ce->name == name && ce->epoch == ep) {  // 命中（含负缓存 value==VAL_UNDEF）
+#ifdef PYLUA_APICHECK
+    gc_apicheck_value(vm, ce->value, "type_find_attr.cache", &ce->value);
+#endif
     if (owner_out) *owner_out = ce->owner;
     return ce->value;
   }
@@ -2389,6 +2392,9 @@ static Value type_find_attr_cached(VM& vm, Type* t, Str* name, Type** owner_out)
     if (!d) continue;
     if (dict_get_str(vm, d, name, &out)) { owner = t->mro[i]; break; }
   }
+#ifdef PYLUA_APICHECK
+  gc_apicheck_value(vm, out, "type_find_attr.dict", &out);
+#endif
   if (ep) {  // epoch 0 = 启动窗（类型字典还在直写）：不落缓存，防无 bump 的陈旧项
     ce->name = name;
     ce->value = out;
@@ -3680,15 +3686,15 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
         // 元类覆盖了 __getattr__：默认查找未命中（AttributeError）时才调它——同实例的 __getattr__。
         Value hf = type_find_attr(vm, mt, pyl_rstr(vm, RID_GETATTR));
         if (v_is_ptr(hf) && v_ptr(hf)->tt == T_FUNCTION) {
-          // Function 结构非移动：keep_nonmoving 只负责存活（查找期间元类可能改写自身字典）。
+          // T_FUNCTION 已可搬：默认查找（可跑描述符 __get__）之后从根槽重取
           RootScope scope(vm);
-          Function* hf_fn = scope.keep_nonmoving((Function*)v_ptr(hf));
+          RootScope::Slot pin_hf = scope.slot(hf);
           int rc;
           Value dv = type_getattr_default_protected(vm, obj, name, &rc);
           if (rc == 0) return dv;
           if (!exc_is(vm, dv, EXC_ATTRIBUTE)) pyl_throw(vm, dv);
           Value hargs[2] = {obj, v_ptrv(name)};
-          return pyl_call(vm, v_ptrv(hf_fn), hargs, 2);
+          return pyl_call(vm, scope.get(pin_hf), hargs, 2);
         }
       }
       return type_getattr_default(vm, obj, name);  // 默认实现（未命中抛 AttributeError）

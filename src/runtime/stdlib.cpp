@@ -1704,6 +1704,9 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
 static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NA1();
   JCtx ctx;
+  // default 回调存在 JCtx 结构里：pdef 只保活、不更新这份副本。T_FUNCTION/T_BOUND 可搬，
+  // 钩子调用后 ctx.deflt 会陈旧——用 LocalPin 挂地址，GC 就地写回（同 pyl.h LocalPin 口径）。
+  LocalPin lp_deflt(vm, ctx.deflt);
   PinGuard pdef(vm, VAL_NONE);  // default 回调跨 setjmp 窗保活；槽在 entry_top 之下，落点必重抛时析构跳过即无残留（自愈）
   PinGuard psep_item(vm, VAL_NONE), psep_key(vm, VAL_NONE);
   yyjson_write_flag wflg = 0;

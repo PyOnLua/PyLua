@@ -101,6 +101,9 @@ static inline bool gc_in_nursery_dead(VM& vm, GCObject* o) {
   }
   return false;
 }
+static thread_local const void* g_apicheck_caller = nullptr;
+void gc_apicheck_note_caller(const void* p) { g_apicheck_caller = p; }
+const void* gc_apicheck_last_caller() { return g_apicheck_caller; }
 void gc_apicheck_value(VM& vm, Value v, const char* where, const void* slot) {
   if (!vm.gc.move_check) return;
   if (!v_is_ptr(v)) return;
@@ -170,6 +173,8 @@ void gc_apicheck_value(VM& vm, Value v, const char* where, const void* slot) {
                     (pr && pr->lines && off < pr->ncode) ? pr->lines[off] : 0u,
                     (unsigned)off);
           }
+          fprintf(stderr, "[apicheck]   caller=%p anchor=%p (静态锚见 nm: gc_apicheck_value)\n",
+                  g_apicheck_caller, (void*)&gc_apicheck_value);
           abort();
         }
         break;
@@ -256,6 +261,11 @@ static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
     List* l = (List*)nw;
     if (l->items == (Value*)((char*)o + offsetof(List, inline_items)))
       l->items = (Value*)((char*)nw + offsetof(List, inline_items));
+  }
+  if (o->tt == T_FUNCTION) {  // upvals 表内联在 Function 尾部（自相对指针）：随对象搬迁按偏移重算
+    Function* fn = (Function*)nw;
+    if (fn->upvals == (Upvalue**)((char*)o + sizeof(Function)))
+      fn->upvals = (Upvalue**)((char*)nw + sizeof(Function));
   }
   o->marked = (uint16_t)(o->marked | GC_FORWARDED);
   o->next = nw;
@@ -2457,6 +2467,9 @@ static void gc_register_builtins() {
   gc_set_movable(T_BYTEARRAY, true);
   gc_set_movable(T_ARRAY, true);
   gc_set_movable(T_MEMVIEW, true);
+  gc_set_movable(T_FUNCTION, true);
+  gc_set_movable(T_BOUND, true);
+  gc_set_movable(T_WRAPPER, true);
 }
 
 static void gc_ensure_registry() {
