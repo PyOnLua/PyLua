@@ -118,6 +118,13 @@ void gc_apicheck_value(VM& vm, Value v, const char* where, const void* slot) {
   GC& g = vm.gc;
   if (g.nrs[0]) {
     uint8_t* p = (uint8_t*)o;
+    // 收集期活动视图：from/to 两段 used 内的地址本轮恒合法（from 对象会被转发或复制，
+    // to-space 对象是本轮已复制产物；raw nrs_used[] 要到收口才提交）。不豁免会对
+    // “已复制到 to-space 的槽”误报（MOVE_CHECK 在 minor 中的假阳性）。
+    if (g.nrs_from || g.nrs_to) {
+      if (g.nrs_from && p >= g.nrs_from && p < g.nrs_from + g.nrs_from_used) return;
+      if (g.nrs_to && p >= g.nrs_to && p < g.nrs_to + g.nrs_to_used) return;
+    }
     for (int s = 0; s < 2; s++) {
       uint8_t* b = g.nrs[s];
       if (!b) continue;
