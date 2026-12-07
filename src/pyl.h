@@ -824,6 +824,7 @@ struct VM {
   char scratch[2][96];           // 类型名等临时缓冲
   uint8_t scratch_i;
   Str* small_int_strs[8208];
+  uint32_t small_int_strs_hi;  // 已用槽上界（-16..8191 缓存；GC 根扫描只扫 [0,hi)）
   Str* reserved[RID_COUNT];
   uint32_t type_dict_epoch;
   uint8_t ic_epoch;              // 内联缓存代际：发生对象搬迁时递增；ICSlot.valid 存代际值

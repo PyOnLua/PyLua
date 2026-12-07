@@ -1977,14 +1977,21 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
   dict_set_str(vm, d, pyl_str_c(vm, "old_limit"), pyl_int(vm, (int64_t)vm.gc.old_limit_bytes));
   dict_set_str(vm, d, pyl_str_c(vm, "old_limit_hits"), pyl_int(vm, vm.gc.old_limit_hits));
   uint32_t mp = vm.gc.minor_frac_pct ? vm.gc.minor_frac_pct : 25;
-  size_t yth = vm.gc.total_bytes * mp / 100;
-  if (yth < 256 * 1024) yth = 256 * 1024;
   dict_set_str(vm, d, pyl_str_c(vm, "minor_frac_pct"), pyl_int(vm, mp));
+  dict_set_str(vm, d, pyl_str_c(vm, "minor_count"), pyl_int(vm, vm.gc.minor_count));
+  dict_set_str(vm, d, pyl_str_c(vm, "moved"), pyl_int(vm, vm.gc.nrs_moved));
+  dict_set_str(vm, d, pyl_str_c(vm, "promoted"), pyl_int(vm, vm.gc.nrs_promoted));
+  dict_set_str(vm, d, pyl_str_c(vm, "remembered"), pyl_int(vm, vm.gc.rem_n + vm.gc.rem2_n));
+  dict_set_str(vm, d, pyl_str_c(vm, "minor_threshold"),
+               pyl_int(vm, (int64_t)vm.gc.minor_threshold));
+  dict_set_str(vm, d, pyl_str_c(vm, "nursery_trigger"),
+               pyl_int(vm, (int64_t)vm.gc.nursery_trigger));
   dict_set_str(vm, d, pyl_str_c(vm, "stepmul_pct"),
                pyl_int(vm, vm.gc.stepmul_pct ? vm.gc.stepmul_pct : 50));
   dict_set_str(vm, d, pyl_str_c(vm, "nursery_fill_pct"),
                pyl_int(vm, vm.gc.nursery_fill_pct ? vm.gc.nursery_fill_pct : 90));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_threshold"), pyl_int(vm, (int64_t)yth));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_threshold"),
+               pyl_int(vm, (int64_t)vm.gc.minor_threshold));  // 与 safepoint 门同源
   dict_set_str(vm, d, pyl_str_c(vm, "major_growth_pct"),
                pyl_int(vm, vm.gc.major_growth_pct ? vm.gc.major_growth_pct : 200));
   dict_set_str(vm, d, pyl_str_c(vm, "major_min_minors"),

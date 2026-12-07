@@ -763,7 +763,7 @@ static void gc_mark_roots(VM& vm, bool minor) {
   // 驻留串可回收：strtab 不再全量挂根
   gc_mark_obj(vm, &vm.gc.del_str);  // "__del__" 预解析缓存（B1 预扫零分配契约——悬垂即 UAF）
   gc_mark_obj(vm, &vm.diag_cache_path);  // 诊断回显路径缓存（借自 Proto.source；str_eq 读悬垂即 UAF）
-  for (int i = 0; i < 8208; i++)  // str(i) 整数缓存（-16..8191；槽稀疏 null 跳过，幂等早退出）
+  for (uint32_t i = 0; i < vm.small_int_strs_hi; i++)  // 整数缓存已用上界（避免每轮固定扫 8208 槽）
     gc_mark_obj(vm, &vm.small_int_strs[i]);
   for (int i = 0; i < RID_COUNT; i++)
     gc_mark_obj(vm, &vm.reserved[i]);
@@ -2156,8 +2156,9 @@ static inline uint32_t gc_pool_class_of(size_t size) {
   return n ? n - 1 : 0;  // size==0 防御（正常对象恒 >= sizeof(GCObject)）
 }
 static void* gc_pool_alloc(VM& vm, size_t size) {
-  GcPoolClass& pc = vm.gc.pool[gc_pool_class_of(size)];
-  uint32_t need = (gc_pool_class_of(size) + 1) * GC_POOL_ALIGN;
+  uint32_t cls = gc_pool_class_of(size);
+  GcPoolClass& pc = vm.gc.pool[cls];
+  uint32_t need = (cls + 1) * GC_POOL_ALIGN;
   void* p = pc.free_head;
   if (p) { pc.free_head = *(void**)p; return p; }
   if (pc.bump && (size_t)(pc.bump_end - pc.bump) >= need) {

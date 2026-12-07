@@ -33,6 +33,7 @@ Str* int_to_str(VM& vm, int64_t i) {
     int n = snprintf(buf, sizeof(buf), "%lld", (long long)i);
     s = pyl_str_new(vm, buf, (uint32_t)n, true);
     vm.small_int_strs[idx] = s;
+    if (idx + 1 > vm.small_int_strs_hi) vm.small_int_strs_hi = idx + 1;
     return s;
   }
   char buf[24];
