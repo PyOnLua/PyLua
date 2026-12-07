@@ -195,19 +195,23 @@ static void gc_mark_value(VM& vm, Value* slot) {
   if (vm.gc.in_minor) {
     if (gc_in_nursery_from(vm, o)) {
       if (!vm.gc.copy_allowed) {  // 禁搬周期：只标记，原址保留
+        vm.gc.young_child = 1;
         mark_obj_gray(vm, o);
         return;
       }
       GCObject* nw = gc_copy_nursery(vm, o);
       *slot = v_ptrv(nw);
       if (vm.gc.copy_promote && !gc_is_old(nw)) vm.gc.copy_need_rem = 1;
+      if (!gc_is_old(nw)) vm.gc.young_child = 1;
       return;
     }
     if (gc_in_nursery_to(vm, o)) {
       if (vm.gc.copy_promote) vm.gc.copy_need_rem = 1;
+      vm.gc.young_child = 1;
       return;
     }
     if (gc_is_old(o)) return;
+    vm.gc.young_child = 1;
     mark_obj_gray(vm, o);
     if (vm.gc.copy_promote) vm.gc.copy_need_rem = 1;  // 老→幼（不可搬幼年）
     return;
@@ -223,19 +227,23 @@ static inline void gc_mark_obj(VM& vm, T** slot) {
   if (vm.gc.in_minor) {
     if (gc_in_nursery_from(vm, o)) {
       if (!vm.gc.copy_allowed) {
+        vm.gc.young_child = 1;
         mark_obj_gray(vm, o);
         return;
       }
       GCObject* nw = gc_copy_nursery(vm, o);
       *slot = (T*)nw;
       if (vm.gc.copy_promote && !gc_is_old(nw)) vm.gc.copy_need_rem = 1;
+      if (!gc_is_old(nw)) vm.gc.young_child = 1;
       return;
     }
     if (gc_in_nursery_to(vm, o)) {
       if (vm.gc.copy_promote) vm.gc.copy_need_rem = 1;
+      vm.gc.young_child = 1;
       return;
     }
     if (gc_is_old(o)) return;
+    vm.gc.young_child = 1;
     mark_obj_gray(vm, o);
     if (vm.gc.copy_promote) vm.gc.copy_need_rem = 1;
     return;
@@ -1420,11 +1428,21 @@ static void gc_minor_impl(VM& vm, bool full) {
   for (Upvalue* u = vm.open_upvals; u; u = u->next_open)
     traverse_obj(vm, (GCObject*)u, false);
   // TOUCHED 双缓冲：t1=本轮新触碰、t2=上轮触碰。
-  for (uint32_t i = 0; i < g.rem2_n; i++) {  // t2：第二轮重扫 → 回归 OLD
+  // 出列判据不是“第二轮到了”，而是“本轮遍历后不再持幼年子对象”：MoveFreeze/禁搬轮（copy_allowed=0）
+  // 不复制幼年对象，禁搬轮里跑掉的第二圈会让 holder 带着 SURVIVAL 子对象离开记忆集，下一轮搬迁
+  // 无人遍历 → 子对象被 sweep，entry 悬垂（495：OLD 异常 attrs 的 __cause__ 即此形态）。
+  for (uint32_t i = 0; i < g.rem2_n; i++) {  // t2：第二轮重扫
     GCObject* h = g.remembered2[i];
+    g.young_child = 0;
     traverse_obj(vm, h, false);
-    if ((h->marked & GC_AGE_MASK) == AGE_TOUCHED)
+    if (g.young_child) {  // 仍持幼年：留在第一轮（本轮 t1 循环会再扫一遍并转回 t2）
+      if (!(h->marked & GC_REM_T1) &&
+          rem_push(vm, &g.remembered, &g.rem_n, &g.rem_cap, h))
+        h->marked |= GC_REM_T1;
+      h->marked = (h->marked & ~GC_AGE_MASK) | AGE_TOUCHED;  // 在列龄不变
+    } else if ((h->marked & GC_AGE_MASK) == AGE_TOUCHED) {
       h->marked = (h->marked & ~GC_AGE_MASK) | AGE_OLD;
+    }
   }
   g.rem2_n = 0;  // t2 已消费——承接本轮 t1
   bool t2_open = true;  // t2 登记通道：扩容失败即关
@@ -2286,9 +2304,7 @@ static void gc_register_builtins() {
   gc_set_movable(T_TUPLE, true);
   gc_set_movable(T_LIST, true);
   gc_set_movable(T_SET, true);
-  // T_INSTANCE 暂缓：495_p0_regress 在高堆压下出现异常 attrs 的 __cause__ 指向已回收实例
-  // （OLD 异常图 → 幼年 cause 的边偶发丢失）。先保持非移动，待定位后再开。
-  // gc_set_movable(T_INSTANCE, true);
+  gc_set_movable(T_INSTANCE, true);
   gc_set_movable(T_RANGE, true);
   gc_set_movable(T_SLICE, true);
 }

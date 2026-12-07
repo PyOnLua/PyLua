@@ -1,0 +1,36 @@
+# OP_RAISE 的 cause 必须从 pin 槽重取：`raise E from cause` 先求值 cause，再调 E()
+# 构造异常实例；用户 __init__ 里的 gc.collect() 是搬迁 GC 点，cause 本地从此是
+# from-space 旧值（实例已晋升/复制）。旧实现把旧地址写进异常 attrs 的 __cause__，
+# 下一轮 minor 无人修正 → 悬垂（495 高堆压下约 3/4 概率崩）。
+import gc
+
+
+class _E(Exception):
+    def __init__(self):
+        Exception.__init__(self, "e")
+        gc.collect()
+
+
+class _Cause(Exception):
+    def __init__(self, tag):
+        Exception.__init__(self, "c")
+        self.tag = tag
+
+
+for i in range(40):
+    try:
+        raise _E from _Cause(i)
+    except _E as e:
+        assert type(e.__cause__).__name__ == "_Cause"
+        assert e.__cause__.tag == i, "cause 内容跨搬迁丢失"
+        # 再收一轮：__cause__ 必须仍指真身，且可安全读写
+        gc.collect()
+        assert e.__cause__.tag == i
+        e.__cause__.tag = i + 1
+        assert e.__cause__.tag == i + 1
+    # 堆搅动：让 from-space 立刻被后续分配复用，旧地址若被写进 attrs 必然暴露
+    junk = [[j, str(j)] for j in range(20)]
+    del junk
+    gc.collect()
+
+print("raise_from_move_ok")

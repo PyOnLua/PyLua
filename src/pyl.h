@@ -613,6 +613,7 @@ struct GC {
   uint8_t nrs_promote_all;       // 本轮 young 收集：所有可达对象直接晋升
   uint8_t copy_promote;          // 正在扫描晋升对象：子对象跟随晋升
   uint8_t copy_need_rem;         // 晋升对象仍持幼年子引用：需登记记忆集
+  uint8_t young_child;           // 当前 traverse 的 holder 留下了幼年子对象（记忆集出列判据）
   uint8_t copy_allowed;          // 本次 minor 允许搬迁（exec_depth<=1 且无 native 帧）
   uint16_t exec_depth;           // pylV_execute 嵌套深度（顶层脚本=1；用户回调=2）
   uint16_t native_block;         // 正在执行 native 函数/插件回调：禁止搬迁
