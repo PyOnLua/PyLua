@@ -1,0 +1,30 @@
+# 679_coroutine_stack — P1-4：挂起协程栈收缩 + 无幼年引用的挂起协程跳扫
+import gc
+
+def rec(n):
+    if n == 0:
+        return 0
+    return rec(n - 1) + 1
+
+def gen():
+    yield rec(3000)
+
+g = gen()
+print(next(g) == 3000)
+before = gc.stats()["co_stack_bytes"]
+gc.collect()
+after = gc.stats()["co_stack_bytes"]
+print(after < before)
+try:
+    next(g)
+    print(False)
+except StopIteration:
+    print(True)
+
+gens = [(i for i in range(3)) for _ in range(200)]
+for _ in range(4):
+    gc.collect()
+s1 = gc.stats()["co_skipped"]
+gc.collect()
+s2 = gc.stats()["co_skipped"]
+print(s2 > s1)

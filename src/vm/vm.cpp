@@ -4732,6 +4732,7 @@ Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, List* args) {
   co->yield_value = VAL_NONE;
   co->pending_exc = VAL_NONE;
   co->err_flag = 0;
+  co->may_young = 1;  // 新建：字段/栈可能持有幼年引用，先按"需要扫描"处理
   gc_track_coroutine(vm, (GCObject*)co);
   return co;
 }
@@ -4797,6 +4798,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     *errored = true;
     return pyl_make_exc(vm, EXC_STOPITER, "");
   }
+  co->may_young = 1;  // 即将运行：挂起期跳扫标记作废
   // 【2026-11-22 结构化退役】gc_resume_touch 删除
   ResumeFrame rf;
   rf.prev = vm.resume_top;
