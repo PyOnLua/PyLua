@@ -101,7 +101,9 @@ def check_file(path: Path, fails):
                     break
             if first_reentry is None:
                 continue
-            for j in range(first_reentry, end + 1):
+            # 首个重入调用本行的实参在调用前求值，pin 已生效——从下一行起才算“之后”。
+            # 同一行多个重入调用（dict_get(...) && dict_set(...)）由人工复核，不在 grep 级硬判。
+            for j in range(first_reentry + 1, end + 1):
                 code = strip_line_comment(lines[j])
                 if "// pinlocal:" in lines[j] or "// nonmoving:" in lines[j]:
                     continue

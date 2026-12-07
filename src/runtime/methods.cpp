@@ -964,18 +964,16 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Dict*
         }
       }
         // 转换符先于说明串应用（CPython：format(repr(v), spec)——!r 后接对齐说明串作用于repr 串）。
-        PinGuard pv(vm, v);  // v 可能是 repr/str 产物，跨 format_value(__format__ 可重入)
+        LocalPin pv(vm, v);  // v 可能是 repr/str 产物，跨 format_value(__format__ 可重入) 自动更新
         if (conv) {
           if (conv == 'r') {
             v = v_ptrv(pyl_repr(vm, v));
-            pv.rebind(v);
           } else {
             Value cfn;
             if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, conv == 's' ? "str" : "ascii"), &cfn))
               pyl_error(vm, EXC_NAME, "name '%s' is not defined", conv == 's' ? "str" : "ascii");
             Value cargs[1] = {v};
             v = pyl_call(vm, cfn, cargs, 1);
-            pv.rebind(v);
           }
         }
         // 说明串与格式化产物都要跨 format_value（可经 __format__ 钩子跑用户代码——GC点）保活
@@ -1393,7 +1391,9 @@ static Value m_dict_setdefault(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return def;
 }
 static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
-  Dict* d = as_dict(vm, MSELF, "update");
+  as_dict(vm, MSELF, "update");       // 类型校验
+  PinGuard pd(vm, MSELF);             // 目标 dict 跨键 __hash__ 重入：每轮从槽重取
+  auto D = [&]() -> Dict* { return (Dict*)v_ptr(pd.get()); };
   if (MNARG(1)) {  // 位置实参（映射/键值对序列）在前，关键字实参后应用（CPython dict.update 同序）
   Value src_v = MARG(1);
   // mappingproxy（类 __dict__ 视图）是映射：按底层字典（视图留在实参槽上保活）
@@ -1401,13 +1401,14 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     src_v = v_ptrv(((MappingProxy*)v_ptr(src_v))->d);
   src_v = pyl_payload(vm, src_v, PK_DICT);  // dict 子类实例：按载荷（实例留在实参槽上保活）
   if (v_is_ptr(src_v) && v_ptr(src_v)->tt == T_DICT) {
-    Dict* src = (Dict*)v_ptr(src_v);
-    for (uint32_t i = 0; i < src->esize; i++) {
+    LocalPin lps(vm, src_v);  // 源字典跨键 __hash__ 重入：每轮重取
+    for (uint32_t i = 0; i < ((Dict*)v_ptr(src_v))->esize; i++) {
+      Dict* src = (Dict*)v_ptr(src_v);
       if (src->entries[i].k == VAL_UNDEF) continue;
       Value k = src->entries[i].k, v = src->entries[i].v;
-      PinGuard pk(vm, k);
+      PinGuard pk(vm, k);  // 只作 dict_set 调用窗的存活根：同行实参，调用后不再读
       PinGuard pv(vm, v);
-      dict_set(vm, d, k, v);
+      dict_set(vm, D(), k, v);
     }
   } else {
     IterGuard ig(vm, MARG(1));  // L3：fresh T_ITER/当前对跨 dict_set 重入双根
@@ -1416,14 +1417,14 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       if (!ig.next(&kv)) break;
       if (v_is_ptr(kv) && v_ptr(kv)->tt == T_TUPLE && ((Tuple*)v_ptr(kv))->len == 2) {
         Tuple* t = (Tuple*)v_ptr(kv);
-        Value k = t->items[0], v = t->items[1];
-        PinGuard pk(vm, k), pv(vm, v);
-        dict_set(vm, d, k, v);
+        Value kt = t->items[0], vt = t->items[1];
+        PinGuard pkt(vm, kt), pvt(vm, vt);
+        dict_set(vm, D(), pkt.get(), pvt.get());
       } else if (v_is_ptr(kv) && v_ptr(kv)->tt == T_LIST && ((List*)v_ptr(kv))->size == 2) {
         List* lst = (List*)v_ptr(kv);
-        Value k = lst->items[0], v = lst->items[1];
-        PinGuard pk(vm, k), pv(vm, v);
-        dict_set(vm, d, k, v);
+        Value kl = lst->items[0], vl = lst->items[1];
+        PinGuard pkl(vm, kl), pvl(vm, vl);
+        dict_set(vm, D(), pkl.get(), pvl.get());
       } else {
         IterGuard ig2(vm, kv);
         Value k = VAL_UNDEF, v = VAL_UNDEF, extra;
@@ -1435,19 +1436,22 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         PinGuard pv(vm, v);
         if (ig2.next(&extra))
           pyl_error(vm, EXC_VALUE, "dictionary update sequence element has length > 2; 2 is required");
-        dict_set(vm, d, k, v);
+        dict_set(vm, D(), pk.get(), pv.get());  // 取 v/extra 的迭代重入后从槽重取
       }
     }
   }
   }  // MNARG(1) 位置实参分支收口
   // 关键字实参：与上面映射分支同款防重入（dict_set 跑键 __hash__/__eq__ 期间用户代码可改写 kw——逐条按位拷出钉住；遍历一律 esize）
   if (kw) {
-    for (uint32_t i = 0; i < kw->esize; i++) {
-      if (kw->entries[i].k == VAL_UNDEF) continue;
-      Value k = kw->entries[i].k, v = kw->entries[i].v;
+    Value kwv = v_ptrv(kw);
+    LocalPin lpk(vm, kwv);  // 关键字字典本身跨键 __hash__ 重入：每轮重取
+    for (uint32_t i = 0; i < ((Dict*)v_ptr(kwv))->esize; i++) {
+      Dict* kwc = (Dict*)v_ptr(kwv);
+      if (kwc->entries[i].k == VAL_UNDEF) continue;
+      Value k = kwc->entries[i].k, v = kwc->entries[i].v;
       PinGuard pk(vm, k);
       PinGuard pv(vm, v);
-      dict_set(vm, d, k, v);
+      dict_set(vm, D(), k, v);
     }
   }
   return VAL_NONE;
@@ -2139,7 +2143,7 @@ static void set_drop_update(VM& vm, Set* s, Value arg, bool drop_if_in_o) {
   CxxGuard<MoveFreeze> gmf(vm, &mf);
   RootScope scope(vm);  // 本轮 o/drop 批量挂根，循环体末统一回收
   Value ov = coerce_setarg(vm, arg);
-  LocalPin lpo(vm, ov);
+  scope.pin(ov);  // 纯生命期根：只保活不重读，scope 水位统一回收（比 LocalPin 轻）
   Set* o = (Set*)v_ptr(ov);
   List* drop = pyl_new_list(vm);
   scope.pin(v_ptrv(drop));
@@ -2181,7 +2185,7 @@ static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) 
   set_check_mutable(vm, s, "symmetric_difference_update");
   RootScope scope(vm);  // o/drop/add 批量挂根，函数末统一回收
   Value ov = coerce_setarg(vm, MARG(1));
-  LocalPin lpo(vm, ov);
+  scope.pin(ov);  // 纯生命期根：只保活不重读，scope 水位统一回收（比 LocalPin 轻）
   Set* o = (Set*)v_ptr(ov);
   // s Δ o = (s−o) ∪ (o−s)：两份名单都按"原始 s"判定后再执行，否则先删共享元素会导致 o 侧把它们当作"不在 s"而加回
   List* drop = pyl_new_list(vm);   // s 中与 o 共享 → 删
@@ -2239,7 +2243,7 @@ static Value m_set_intersection(VM& vm, uint32_t args_base, int nargs, Dict*) {
   for (int a = 1; a < nargs; a++) {  // nogc: 每轮一个实参（个数为界）；释放点在 set_absorb 的循环里
     RootScope scope(vm);  // 本轮 o/na 挂根，循环体末统一回收
     Value ov = coerce_setarg(vm, ARG(a));
-    LocalPin lpo(vm, ov);
+    scope.pin(ov);  // 纯生命期根：只保活不重读，scope 水位统一回收（比 LocalPin 轻）
     Set* o = (Set*)v_ptr(ov);
     Set* na = pyl_new_set(vm, s->frozen != 0);
     scope.pin(v_ptrv(na));
@@ -2263,7 +2267,7 @@ static Value m_set_difference(VM& vm, uint32_t args_base, int nargs, Dict*) {
   for (int a = 1; a < nargs; a++) {  // nogc: 每轮一个实参（个数为界）；释放点在 set_absorb 的循环里
     RootScope scope(vm);  // 本轮 o 挂根，循环体末统一回收
     Value ov = coerce_setarg(vm, ARG(a));
-    LocalPin lpo(vm, ov);
+    scope.pin(ov);  // 纯生命期根：只保活不重读，scope 水位统一回收（比 LocalPin 轻）
     Set* o = (Set*)v_ptr(ov);
     for (uint32_t i = 0; i < o->items->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
       Value k = o->items->entries[i].k;
@@ -2288,7 +2292,7 @@ static Value m_set_symdiff(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "symmetric_difference");
   RootScope scope(vm);
   Value ov = coerce_setarg(vm, MARG(1));  // 挂根：pyl_arith 集合环有重入
-  LocalPin lpo(vm, ov);
+  scope.pin(ov);  // 纯生命期根：只保活不重读，scope 水位统一回收（比 LocalPin 轻）
   Set* o = (Set*)v_ptr(ov);
   return pyl_arith(vm, OP_BXOR, v_ptrv(s), v_ptrv(o));
 }
@@ -2316,7 +2320,7 @@ static Value m_set_issubset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "issubset");
   RootScope scope(vm);
   Value ov = coerce_setarg(vm, MARG(1));
-  LocalPin lpo(vm, ov);
+  scope.pin(ov);  // 纯生命期根：只保活不重读，scope 水位统一回收（比 LocalPin 轻）
   Set* o = (Set*)v_ptr(ov);
   return set_all_in(vm, s, o, true) ? VAL_TRUE : VAL_FALSE;
 }
@@ -2328,7 +2332,7 @@ static Value m_set_issuperset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "issuperset");
   RootScope scope(vm);
   Value ov = coerce_setarg(vm, MARG(1));
-  LocalPin lpo(vm, ov);
+  scope.pin(ov);  // 纯生命期根：只保活不重读，scope 水位统一回收（比 LocalPin 轻）
   Set* o = (Set*)v_ptr(ov);
   return set_all_in(vm, o, s, true) ? VAL_TRUE : VAL_FALSE;
 }
@@ -2340,7 +2344,7 @@ static Value m_set_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Set* s = as_set(vm, MSELF, "isdisjoint");
   RootScope scope(vm);
   Value ov = coerce_setarg(vm, MARG(1));
-  LocalPin lpo(vm, ov);
+  scope.pin(ov);  // 纯生命期根：只保活不重读，scope 水位统一回收（比 LocalPin 轻）
   Set* o = (Set*)v_ptr(ov);
   return set_all_in(vm, s, o, false) ? VAL_TRUE : VAL_FALSE;
 }
@@ -3357,28 +3361,30 @@ static Value payload_init_fill(VM& vm, const SlotDesc* sd, uint32_t args_base, i
   Value p = payload_self(vm, ARG(0), sd->kind, "__init__");
   if (nargs == 1 && !kw) return VAL_NONE;
   PinGuard pp(vm, p);
-  PinGuard pt(vm, VAL_NONE);
   Value tmp = pyl_call_kw(vm, v_ptrv(vm.prim_types[sd->kind]), vm.co->stack + args_base + 1,
                           (uint32_t)(nargs - 1), kw);
-  pt.rebind(tmp);
+  PinGuard pt(vm, tmp);  // 构造器产物：跨下方原地填装/重入保活（调用后才产生，无需 rebind）
   if (sd->kind == PK_DICT) {
-    Dict* d = (Dict*)v_ptr(p), * src = (Dict*)v_ptr(tmp);
-    for (uint32_t i = 0; i < src->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
+    for (uint32_t i = 0; i < ((Dict*)v_ptr(pt.get()))->esize; i++) {  // 源/目标跨键 __hash__ 重入：每轮重取
+      Dict* src = (Dict*)v_ptr(pt.get());
       if (src->entries[i].k == VAL_UNDEF) continue;
       Value k = src->entries[i].k, v = src->entries[i].v;
-      PinGuard pk(vm, k);
+      PinGuard pk(vm, k);  // 只作 dict_set 调用窗的存活根：同行实参，调用后不再读
       PinGuard pv(vm, v);
-      dict_set(vm, d, k, v);
+      dict_set(vm, (Dict*)v_ptr(pp.get()), k, v);
     }
   } else if (sd->kind == PK_LIST) {
-    List* l = (List*)v_ptr(p), * src = (List*)v_ptr(tmp);
-    for (uint32_t i = 0; i < src->size; i++) list_push(vm, l, src->items[i]);  // 不重入：无需逐个钉
+    for (uint32_t i = 0; i < ((List*)v_ptr(pt.get()))->size; i++) {  // list_push 不重入；每轮重取仅防缓冲扩容期外部搬迁
+      List* src = (List*)v_ptr(pt.get());
+      list_push(vm, (List*)v_ptr(pp.get()), src->items[i]);
+    }
   } else {
-    Set* s = (Set*)v_ptr(p), * src = (Set*)v_ptr(tmp);
-    for (uint32_t i = 0; i < src->items->esize; i++) {  // nogc: 每轮只调 set_add，本轮不产出对象
+    for (uint32_t i = 0; i < ((Set*)v_ptr(pt.get()))->items->esize; i++) {  // set_add 可跑键 __hash__：每轮重取源/目标
+      Set* src = (Set*)v_ptr(pt.get());
       if (src->items->entries[i].k == VAL_UNDEF) continue;
-      PinGuard pk(vm, src->items->entries[i].k);
-      set_add(vm, s, src->items->entries[i].k);
+      Value k = src->items->entries[i].k;
+      PinGuard pk(vm, k);
+      set_add(vm, (Set*)v_ptr(pp.get()), k);
     }
   }
   return VAL_NONE;
@@ -3507,14 +3513,14 @@ static Value m_dict_fromkeys(VM& vm, uint32_t args_base, int nargs, Dict*) {
   PinGuard pf(vm, fill);
   bool is_base = v_is_ptr(ARG(0)) && v_ptr(ARG(0)) == (GCObject*)vm.prim_types[PK_DICT];
   Value obj = is_base ? v_ptrv(pyl_new_dict(vm)) : pyl_call(vm, ARG(0), nullptr, 0);
-  PinGuard po(vm, obj);
+  LocalPin po(vm, obj);  // obj 跨 ig.next/迭代重入需随搬迁更新
   IterGuard ig(vm, ARG(1));
   Value k;
   while (true) {
     if (!ig.next(&k)) break;
     PinGuard pk(vm, k);
-    if (is_base) dict_set(vm, (Dict*)v_ptr(obj), k, fill);
-    else pyl_setitem(vm, obj, k, fill);
+    if (is_base) dict_set(vm, (Dict*)v_ptr(obj), pk.get(), pf.get());
+    else pyl_setitem(vm, obj, pk.get(), pf.get());
   }
   return obj;
 }

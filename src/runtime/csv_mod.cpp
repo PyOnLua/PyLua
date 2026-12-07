@@ -574,9 +574,10 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
 static Value csv_reader_fn(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "reader() expects an iterable");
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "reader() takes at most 2 arguments");
-  Value dial = csv_resolve_dialect(vm, args_base, nargs, 1, kw, nargs > 1, true);
-  // 🔴构造窗（stress 实证）
-  PinGuard dpin(vm, dial);
+  Value dialv = csv_resolve_dialect(vm, args_base, nargs, 1, kw, nargs > 1, true);
+  // 🔴构造窗（stress 实证）：T_CSVDIALECT 结构非移动，keep_nonmoving 只保活到 reader 字段接管。
+  RootScope scope(vm);
+  CsvDialect* dial = scope.keep_nonmoving(v_is_ptr(dialv) ? (CsvDialect*)v_ptr(dialv) : nullptr);
   Value it = pyl_getiter(vm, ARG(0));  // 非可迭代 → TypeError（CPython 同）
   CsvReader* r = (CsvReader*)gc_alloc(vm, T_CSVREADER, sizeof(CsvReader));
   r->input_iter = VAL_NONE;  // 先清：R11 半建窗
@@ -592,8 +593,8 @@ static Value csv_reader_fn(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   r->iter_seq = 0;
   r->input_iter = it;
   gc_barrier(vm, (GCObject*)r, it);
-  r->dialect = dial;
-  gc_barrier(vm, (GCObject*)r, dial);
+  r->dialect = dial ? v_ptrv(dial) : VAL_NONE;
+  gc_barrier(vm, (GCObject*)r, r->dialect);
   r->fields = v_ptrv(pyl_new_list(vm));
   gc_barrier(vm, (GCObject*)r, r->fields);
   return v_ptrv(r);
@@ -618,9 +619,10 @@ static bool csv_is_callable(VM& vm, Value v) {
 static Value csv_writer_fn(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "writer() expects a file-like object");
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "writer() takes at most 2 arguments");
-  Value dial = csv_resolve_dialect(vm, args_base, nargs, 1, kw, nargs > 1, true);
-  // 🔴构造窗（同 csv_reader_fn）：fresh dial/wv 跨下方 gc_alloc 分配点钉住
-  PinGuard dpin(vm, dial);
+  Value dialv = csv_resolve_dialect(vm, args_base, nargs, 1, kw, nargs > 1, true);
+  // 🔴构造窗（同 csv_reader_fn）：T_CSVDIALECT 非移动，keep_nonmoving 只保活。
+  RootScope scope(vm);
+  CsvDialect* dial = scope.keep_nonmoving(v_is_ptr(dialv) ? (CsvDialect*)v_ptr(dialv) : nullptr);
   Value wv = VAL_NONE;
   if (!pyl_trygetattr(vm, ARG(0), pyl_str_c(vm, "write"), &wv) ||
       !csv_is_callable(vm, wv))
@@ -630,8 +632,8 @@ static Value csv_writer_fn(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   w->dialect = VAL_NONE;
   w->write = wv;
   gc_barrier(vm, (GCObject*)w, wv);
-  w->dialect = dial;
-  gc_barrier(vm, (GCObject*)w, dial);
+  w->dialect = dial ? v_ptrv(dial) : VAL_NONE;
+  gc_barrier(vm, (GCObject*)w, w->dialect);
   return v_ptrv(w);
 }
 
@@ -652,8 +654,10 @@ static Value csv_register_dialect_fn(VM& vm, uint32_t args_base, int nargs, Dict
   Value dv = csv_make_dialect(vm, base, kw);
   Dict* reg = csv_registry(vm);
   if (!reg) pyl_error(vm, EXC_RUNTIME, "_csv module not registered");
-  PinGuard dpin(vm, dv);  // 自定义构造产物跨入表窗（csv_reader_fn/csv_writer_fn 同型）
-  dict_set(vm, reg, ARG(0), dv);
+  // 自定义构造产物是 T_CSVDIALECT（非移动）：挂根保活即可，入表不须槽重取。
+  RootScope scope(vm);
+  CsvDialect* dial = scope.keep_nonmoving(v_is_ptr(dv) ? (CsvDialect*)v_ptr(dv) : nullptr);
+  dict_set(vm, reg, ARG(0), dial ? v_ptrv(dial) : VAL_NONE);
   return VAL_NONE;
 }
 

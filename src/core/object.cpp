@@ -3556,7 +3556,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       }
 #endif
       pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'",
-                pyl_type_name(vm, obj), name->data);
+                pyl_type_name(vm, po.get()), name->data);
     }
     if (o->tt == T_FUNCTION) {
       Function* f = (Function*)o;
@@ -3680,13 +3680,15 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
         // 元类覆盖了 __getattr__：默认查找未命中（AttributeError）时才调它——同实例的 __getattr__。
         Value hf = type_find_attr(vm, mt, pyl_rstr(vm, RID_GETATTR));
         if (v_is_ptr(hf) && v_ptr(hf)->tt == T_FUNCTION) {
-          PinGuard phf(vm, hf);
+          // Function 结构非移动：keep_nonmoving 只负责存活（查找期间元类可能改写自身字典）。
+          RootScope scope(vm);
+          Function* hf_fn = scope.keep_nonmoving((Function*)v_ptr(hf));
           int rc;
           Value dv = type_getattr_default_protected(vm, obj, name, &rc);
           if (rc == 0) return dv;
           if (!exc_is(vm, dv, EXC_ATTRIBUTE)) pyl_throw(vm, dv);
           Value hargs[2] = {obj, v_ptrv(name)};
-          return pyl_call(vm, hf, hargs, 2);
+          return pyl_call(vm, v_ptrv(hf_fn), hargs, 2);
         }
       }
       return type_getattr_default(vm, obj, name);  // 默认实现（未命中抛 AttributeError）
@@ -3999,7 +4001,9 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
       uint32_t nslot = 0;
       Shape* child = shape_child(vm, base, name, &nslot);
       if (!child) {
-        pyl_inst_materialize(vm, obj);  // 超限：物化（幂等），随后走字典路径
+        Value ov = pobj.get();
+        pyl_inst_materialize(vm, ov);  // 超限：物化（幂等），随后走字典路径
+        in = (Instance*)v_ptr(ov);
       } else {
         if (child->nslots > in->slot_cap) {
           uint32_t ncap = in->slot_cap ? in->slot_cap * 2 : 4;
@@ -5456,7 +5460,7 @@ bool pyl_contains(VM& vm, Value item, Value container) {
         Tuple* t = (Tuple*)v_ptr(item);
         Value out;
         if (!dict_get(vm, v->d, t->items[0], &out)) return false;
-        PinGuard po(vm, out);  // pyl_eq 可跑用户 __eq__/GC：取出的值须保活
+        PinGuard po(vm, out);  // pyl_eq 可跑用户 __eq__/GC：取出的值在调用窗内保活（实参同行）
         return pyl_eq(vm, out, t->items[1]);
       }
       case T_LIST: {

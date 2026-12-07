@@ -80,7 +80,7 @@ void dec_signal_check(VM& vm, DecCtx* c, uint32_t status) {
     if (cls == VAL_UNDEF) continue;  // 未注册（bootstrap 期/私有 _decimal 边界）
     if (!c) { c = dec_ctx_current(vm); pc.rebind(v_ptrv(c)); }
     if (c->flags) {
-      PinGuard p(vm, cls);  // dict_set 可重入 GC
+      // cls 是 Type：结构非移动，且 vm.dec_exc[] 每轮都被 GC 扫描——无需临时根。
       dict_set(vm, c->flags, cls, VAL_TRUE);
     }
     Value tv;
@@ -113,7 +113,7 @@ void dec_ctx_build_sets(VM& vm, DecCtx* c) {
   for (int i = 0; i < 9; i++) {  // nogc: 至多 9 轮（信号个数），每轮只调 dict_set
     Value cls = dec_exc_cls(vm, kSigDictOrder[i]);
     if (cls == VAL_UNDEF) continue;  // 未注册（bootstrap 期）——_use_exceptions 补
-    PinGuard p(vm, cls);
+    // cls 是 Type（非移动，vm.dec_exc 恒根）：跨 dict_set 无需 pin。
     dict_set(vm, c->flags, cls, VAL_FALSE);
     dict_set(vm, c->traps, cls, VAL_FALSE);
   }
@@ -124,7 +124,7 @@ void dec_ctx_default_traps(VM& vm, DecCtx* c) {
   for (int i = 0; i < 3; i++) {  // nogc: 至多 3 轮，每轮只调 dict_set
     Value cls = dec_exc_cls(vm, kDef[i]);
     if (cls == VAL_UNDEF || !c->traps) continue;
-    PinGuard p(vm, cls);
+    // cls 是 Type（非移动，vm.dec_exc 恒根）：无需 pin。
     dict_set(vm, c->traps, cls, VAL_TRUE);
   }
 }
