@@ -1,0 +1,18 @@
+# 674_payload_accounting — P0-2：容器 payload 计入统计与 major 触发；回收后回落
+import gc
+
+gc.collect()
+base = gc.stats()["payload_bytes"]
+d = {}
+for i in range(20000):
+    d[i] = i
+print(gc.stats()["payload_bytes"] > base + 200000)
+del d
+gc.collect()
+print(gc.stats()["payload_bytes"] <= base + 8192)
+
+a = [0] * 100000
+print(gc.stats()["payload_bytes"] > base + 700000)
+del a
+gc.collect()
+print(gc.stats()["payload_bytes"] <= base + 8192)

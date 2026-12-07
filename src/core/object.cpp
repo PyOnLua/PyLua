@@ -116,6 +116,7 @@ static inline bool list_items_inline(const List* l) {
 // 扩容统一入口：内联缓冲不能 realloc——新块 + 拷贝；否则常规 realloc。
 static void list_grow(VM& vm, List* l, uint32_t nc) {
   if (nc <= l->cap) return;
+  size_t old_b = list_items_inline(l) ? 0 : (size_t)l->cap * sizeof(Value);
   Value* nb = nullptr;
   if (list_items_inline(l)) {
     nb = (Value*)pyl_realloc_checked(vm, nullptr, 0, (size_t)nc * sizeof(Value));
@@ -126,6 +127,7 @@ static void list_grow(VM& vm, List* l, uint32_t nc) {
   }
   l->items = nb;
   l->cap = nc;
+  gc_payload_add(vm, (size_t)nc * sizeof(Value) - old_b);
 }
 List* pyl_new_list_tmp(VM& vm) {
   List* l = (List*)gc_alloc_tmp(vm, T_LIST, sizeof(List));
@@ -879,6 +881,7 @@ void bytearray_reserve(VM& vm, ByteArray* b, uint32_t need) {
   uint32_t nc = b->cap ? b->cap : 8;
   while (nc < need) nc *= 2;
   b->data = (uint8_t*)pyl_realloc_checked(vm, b->data, b->cap, nc);
+  gc_payload_add(vm, (size_t)nc - b->cap);
   b->cap = nc;
 }
 
@@ -1020,6 +1023,8 @@ static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
     ni[j] = n + 1;
     n++;
   }
+  size_t old_b = dict_entries_bytes(d->ecap, d->generic != 0) +
+                 (size_t)d->icap * sizeof(uint32_t);
   if (oe) vm.alloc_fn(vm.alloc_ud, oe, dict_entries_bytes(d->ecap, d->generic != 0), 0);
   oe = nullptr;  // R12：释放后置空（om 是同一块里的备注区，一并作废）
   om = nullptr;
@@ -1029,6 +1034,8 @@ static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
   d->head = 0;    // 条目已压实：[0, esize) 全存活
   d->key_bloom = kb;
   d->gen++;
+  gc_payload_sub(vm, old_b);
+  gc_payload_add(vm, ne_bytes + ni_bytes);
 }
 
 // 预置容量（P0-4：dict/set 字面量已知元素数）：一次分配 entries+index，后续插入不再触发 rehash。
@@ -1042,6 +1049,8 @@ void dict_reserve(VM& vm, Dict* d, uint32_t n) {
 }
 
 void dict_clear(VM& vm, Dict* d) {
+  gc_payload_sub(vm, dict_entries_bytes(d->ecap, d->generic != 0) +
+                        (size_t)d->icap * sizeof(uint32_t));
   if (d->entries) vm.alloc_fn(vm.alloc_ud, d->entries, dict_entries_bytes(d->ecap, d->generic != 0), 0);
   d->entries = nullptr;  // R12：释放后置空
   if (d->index) vm.alloc_fn(vm.alloc_ud, d->index, d->icap * sizeof(uint32_t), 0);
@@ -1114,6 +1123,7 @@ static void dict_make_generic(VM& vm, Dict* d) {
   vm.alloc_fn(vm.alloc_ud, d->entries, dict_entries_bytes(d->ecap, false), 0);
   d->entries = ne;
   d->generic = 1;
+  gc_payload_add(vm, (size_t)d->ecap * sizeof(uint64_t));  // 备注区新增字节
 }
 
 // 【审计 P1 2026-11-22·重入防御】pyl_eq 可跑用户 __eq__
@@ -3999,7 +4009,10 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_DICT))
       pyl_error(vm, EXC_TYPE, "__dict__ must be set to a dictionary, not a '%s'", pyl_type_name(vm, v));
     // shape 快速模式：丢弃槽布局，整体换成给定字典（CPython：旧字典独立存活）
-    if (in->slots) vm.alloc_fn(vm.alloc_ud, in->slots, (size_t)in->slot_cap * sizeof(Value), 0);
+    if (in->slots) {
+      gc_payload_sub(vm, (size_t)in->slot_cap * sizeof(Value));
+      vm.alloc_fn(vm.alloc_ud, in->slots, (size_t)in->slot_cap * sizeof(Value), 0);
+    }
     in->slots = nullptr;
     in->slot_cap = 0;
     in->shape = nullptr;
@@ -4024,11 +4037,13 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
         if (child->nslots > in->slot_cap) {
           uint32_t ncap = in->slot_cap ? in->slot_cap * 2 : 4;
           while (ncap < child->nslots) ncap *= 2;
+          uint32_t old_cap = in->slot_cap;
           Value* ns = (Value*)pyl_realloc_checked(vm, in->slots,
               (size_t)in->slot_cap * sizeof(Value), (size_t)ncap * sizeof(Value));
           for (uint32_t i = in->slot_cap; i < ncap; i++) ns[i] = VAL_UNDEF;
           in->slots = ns;
           in->slot_cap = ncap;
+          gc_payload_add(vm, (size_t)(ncap - old_cap) * sizeof(Value));
         }
         in->shape = child;  // 扩容成功后才提交布局（OOM 时实例保持原状）
         gc_barrier(vm, (GCObject*)in, v_ptrv(child));  // 🔴 OLD 实例 → 幼年 shape：minor 记忆集
@@ -4207,7 +4222,10 @@ void pyl_inst_delattr_generic(VM& vm, Value obj, Str* name) {
               name->data, in->type->name ? in->type->name->data : "?");
   // __dict__：换新空属性字典（旧字典独立存活——CPython 同）
   if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {
-    if (in->slots) vm.alloc_fn(vm.alloc_ud, in->slots, (size_t)in->slot_cap * sizeof(Value), 0);
+    if (in->slots) {
+      gc_payload_sub(vm, (size_t)in->slot_cap * sizeof(Value));
+      vm.alloc_fn(vm.alloc_ud, in->slots, (size_t)in->slot_cap * sizeof(Value), 0);
+    }
     in->slots = nullptr;
     in->slot_cap = 0;
     in->shape = nullptr;
