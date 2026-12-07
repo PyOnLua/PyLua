@@ -1,0 +1,10 @@
+# 672_gc_stats_counters — P2：gc.stats 暴露 safepoint 门阈值与搬迁/记忆集计数器
+import gc
+
+gc.collect()
+st = gc.stats()
+print('minor_count' in st and st['minor_count'] >= 1)
+print('minor_threshold' in st and st['minor_threshold'] >= 262144)
+print('nursery_trigger' in st and 0 <= st['nursery_trigger'] <= st['nursery_size'])
+print('moved' in st and 'promoted' in st and 'remembered' in st)
+print(st['minor_threshold'] == st['young_threshold'])

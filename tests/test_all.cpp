@@ -3123,6 +3123,25 @@ static void test_dict_reserve() {
   mark("[dict-reserve] done\n");
 }
 
+// P2 微项：small_int_strs 根扫描上界（GC 只扫已用区间）
+static void test_gc_micro() {
+  mark("[gc-micro] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  CHECK(m.small_int_strs_hi == 0);
+  Str* s = int_to_str(m, 5);
+  CHECK(m.small_int_strs_hi == 22);
+  CHECK(m.small_int_strs[21] == s);
+  Str* t = int_to_str(m, 7000);
+  CHECK(m.small_int_strs_hi == 7017);
+  CHECK(m.small_int_strs[7016] == t);
+  gc_minor(m);  // 根扫描必须只走上界区间且不丢缓存串
+  CHECK(int_to_str(m, 7000) == t);
+  CHECK(int_to_str(m, 5) == s);
+  vm_destroy(vm);
+  mark("[gc-micro] done\n");
+}
+
 // memoryview（本次轮）GC 不变式：①视图死亡归还 bytearray 导出计数（GC 收走未 release 的
 // 视图后 bytearray 恢复可变长）；②trav 挂根 owner——bytearray 仅经视图可达时不被收、
 // 内容完好；③导出期 bytearray 变长被门禁拦住（BufferError）
@@ -4825,6 +4844,7 @@ int main(int argc, char** argv) {
     {"gc_tuning_auto", test_gc_tuning_auto},
     {"safepoint_gate", test_safepoint_gate},
     {"dict_reserve", test_dict_reserve},
+    {"gc_micro", test_gc_micro},
     {"str_fastsearch", test_str_fastsearch},
     {"str_slice_bounds", test_str_slice_bounds},
     {"regress_memory", test_regress_memory},
