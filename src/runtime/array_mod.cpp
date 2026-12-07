@@ -175,10 +175,11 @@ namespace {
 
 static Value m_arr_append(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "append");
-  Array* a = (Array*)v_ptr(MSELF);
-  arr_reserve(vm, a, a->size + 1);
-  arr_set_elem(vm, a, a->size, MARG(1));
-  a->size += 1;
+  PinGuard pa(vm, MSELF);  // array 可搬：arr_encode 走 v_as_int64/v_as_double（__index__ 是 GC 点）
+  auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
+  arr_reserve(vm, A(), A()->size + 1);
+  arr_set_elem(vm, A(), A()->size, MARG(1));
+  A()->size += 1;
   return VAL_NONE;
 }
 
@@ -192,26 +193,28 @@ static void arr_reserve_add(VM& vm, Array* a, uint32_t add) {
 
 static Value m_arr_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "extend");
-  Array* a = (Array*)v_ptr(MSELF);
+  PinGuard pa(vm, MSELF);  // array 可搬：迭代/编码回调里会跑 GC
+  auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   Value src = MARG(1);
   if (v_is_ptr(src) && v_ptr(src)->tt == T_ARRAY) {
     Array* o = (Array*)v_ptr(src);
-    if (o->tc != a->tc)
+    if (o->tc != A()->tc)
       pyl_error(vm, EXC_TYPE, "can only extend with array of same kind");
     uint32_t n = o->size;  // a.extend(a)：arr_reserve 可能搬移 a->data，o->data 随之悬垂——先记尺寸
-    arr_reserve_add(vm, a, n);
-    const uint8_t* s = (o == a) ? a->data : o->data;  // 自扩展：源取搬移后的新指针
-    memcpy(a->data + (size_t)a->size * arr_itemsize(a), s, (size_t)n * arr_itemsize(o));
-    a->size += n;
+    arr_reserve_add(vm, A(), n);
+    const uint8_t* s = (o == A()) ? A()->data : o->data;  // 自扩展：源取搬移后的新指针
+    memcpy(A()->data + (size_t)A()->size * arr_itemsize(A()), s,
+           (size_t)n * arr_itemsize(o));
+    A()->size += n;
     return VAL_NONE;
   }
   IterGuard ig(vm, src);  // 任意可迭代：逐元素 append（__iter__ 可重入——守卫化）
   Value out;
   while (true) {
     if (!ig.next(&out)) break;
-    arr_reserve(vm, a, a->size + 1);
-    arr_set_elem(vm, a, a->size, out);
-    a->size += 1;
+    arr_reserve(vm, A(), A()->size + 1);
+    arr_set_elem(vm, A(), A()->size, out);
+    A()->size += 1;
   }
   return VAL_NONE;
 }
@@ -225,31 +228,33 @@ static Value m_arr_tobytes(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 static Value m_arr_frombytes(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "frombytes");
-  Array* a = (Array*)v_ptr(MSELF);
+  PinGuard pa(vm, MSELF);  // array 可搬：pyl_buffer_view 可跑用户代码
+  auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   const uint8_t* d = nullptr;  // R12：创建即 nullptr（pyl_buffer_view 出参填充）
   uint32_t n = 0;
   if (!pyl_buffer_view(vm, MARG(1), &d, &n))
     pyl_error(vm, EXC_TYPE, "a bytes-like object is required, not '%s'", pyl_type_name(vm, MARG(1)));
-  uint8_t isz = arr_itemsize(a);
+  uint8_t isz = arr_itemsize(A());
   if (n % isz != 0)
     pyl_error(vm, EXC_VALUE, "bytes length not a multiple of item size");
-  arr_reserve_add(vm, a, n / isz);
-  if (v_is_ptr(MARG(1)) && v_ptr(MARG(1)) == (GCObject*)a) d = a->data;  // 自扩展 realloc 后刷新指针
-  if (n) memcpy(a->data + (size_t)a->size * isz, d, n);
-  a->size += n / isz;
+  arr_reserve_add(vm, A(), n / isz);
+  if (v_is_ptr(MARG(1)) && v_ptr(MARG(1)) == (GCObject*)A()) d = A()->data;  // 自扩展 realloc 后刷新指针
+  if (n) memcpy(A()->data + (size_t)A()->size * isz, d, n);
+  A()->size += n / isz;
   return VAL_NONE;
 }
 
 static Value m_arr_fromlist(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "fromlist");
-  Array* a = (Array*)v_ptr(MSELF);
+  PinGuard pa(vm, MSELF);  // array 可搬：迭代/编码回调里会跑 GC
+  auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   IterGuard ig(vm, MARG(1));
   Value out;
   while (true) {
     if (!ig.next(&out)) break;
-    arr_reserve(vm, a, a->size + 1);
-    arr_set_elem(vm, a, a->size, out);
-    a->size += 1;
+    arr_reserve(vm, A(), A()->size + 1);
+    arr_set_elem(vm, A(), A()->size, out);
+    A()->size += 1;
   }
   return VAL_NONE;
 }
@@ -265,35 +270,37 @@ static Value m_arr_tolist(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 static Value m_arr_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "count");
-  Array* a = (Array*)v_ptr(MSELF);
+  PinGuard pa(vm, MSELF);  // array 可搬：arr_elem_eq → pyl_eq 可跑用户 __eq__
+  auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   uint32_t c = 0;
-  for (uint32_t i = 0; i < a->size; i++) {
-    if (arr_elem_eq(vm, a, i, MARG(1))) c++;
+  for (uint32_t i = 0; i < A()->size; i++) {
+    if (arr_elem_eq(vm, A(), i, MARG(1))) c++;
   }
   return pyl_int(vm, (int64_t)c);
 }
 
 static Value m_arr_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "index");
-  Array* a = (Array*)v_ptr(MSELF);
-  int64_t st = 0, en = (int64_t)a->size;
+  PinGuard pa(vm, MSELF);  // array 可搬：v_as_int64 / __eq__ 都是 GC 点
+  auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
+  int64_t st = 0, en = (int64_t)A()->size;
   if (MNARG(2)) {
     if (!v_as_int64(vm, MARG(2), &st))
       pyl_error(vm, EXC_TYPE, "slice indices must be integers or have an __index__ method");
-    if (st < 0) st += a->size;
+    if (st < 0) st += A()->size;
     if (st < 0) st = 0;
-    if (st > (int64_t)a->size) st = a->size;
+    if (st > (int64_t)A()->size) st = A()->size;
   }
   if (MNARG(3)) {
     if (!v_as_int64(vm, MARG(3), &en))
       pyl_error(vm, EXC_TYPE, "slice indices must be integers or have an __index__ method");
-    if (en < 0) en += a->size;
+    if (en < 0) en += A()->size;
     if (en < 0) en = 0;
-    if (en > (int64_t)a->size) en = a->size;
+    if (en > (int64_t)A()->size) en = A()->size;
   }
   for (int64_t i = st; i < en; i++) {
-    if (i < 0 || (uint32_t)i >= a->size) break;  // __eq__ 重入缩容：边界已失效
-    if (arr_elem_eq(vm, a, (uint32_t)i, MARG(1))) return pyl_int(vm, i);
+    if (i < 0 || (uint32_t)i >= A()->size) break;  // __eq__ 重入缩容：边界已失效
+    if (arr_elem_eq(vm, A(), (uint32_t)i, MARG(1))) return pyl_int(vm, i);
   }
   pyl_error(vm, EXC_VALUE, "array.index(x): x not in array");
   return VAL_NONE;
@@ -301,56 +308,60 @@ static Value m_arr_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 static Value m_arr_insert(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(2, "insert");
-  Array* a = (Array*)v_ptr(MSELF);
+  PinGuard pa(vm, MSELF);  // array 可搬：__index__ / arr_encode_elem 都是 GC 点
+  auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   int64_t i;
   if (!v_as_int64(vm, MARG(1), &i))
     pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, MARG(1)));
-  if (i < 0) i += a->size;
+  if (i < 0) i += A()->size;
   if (i < 0) i = 0;
-  if (i > (int64_t)a->size) i = a->size;
-  uint8_t isz = arr_itemsize(a);
+  if (i > (int64_t)A()->size) i = A()->size;
+  uint8_t isz = arr_itemsize(A());
   uint8_t tmp[8];
-  arr_encode_elem(vm, a->tc, tmp, MARG(2));  // 先校验并编码：防抛错时破坏原数组长度/元素
-  arr_reserve(vm, a, a->size + 1);
-  memmove(a->data + (size_t)(i + 1) * isz, a->data + (size_t)i * isz, (size_t)(a->size - (uint32_t)i) * isz);
-  a->size += 1;
-  memcpy(a->data + (size_t)i * isz, tmp, isz);
+  arr_encode_elem(vm, A()->tc, tmp, MARG(2));  // 先校验并编码：防抛错时破坏原数组长度/元素
+  arr_reserve(vm, A(), A()->size + 1);
+  memmove(A()->data + (size_t)(i + 1) * isz, A()->data + (size_t)i * isz,
+          (size_t)(A()->size - (uint32_t)i) * isz);
+  A()->size += 1;
+  memcpy(A()->data + (size_t)i * isz, tmp, isz);
   return VAL_NONE;
 }
 
 static Value m_arr_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  Array* a = (Array*)v_ptr(MSELF);
-  if (a->exports) pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
-  if (a->size == 0) pyl_error(vm, EXC_INDEX, "pop from empty array");
-  int64_t i = (int64_t)a->size - 1;
+  PinGuard pa(vm, MSELF);  // array 可搬：v_as_int64 可跑 __index__
+  auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
+  if (A()->exports) pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
+  if (A()->size == 0) pyl_error(vm, EXC_INDEX, "pop from empty array");
+  int64_t i = (int64_t)A()->size - 1;
   if (MNARG(1)) {
     if (!v_as_int64(vm, MARG(1), &i))
       pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, MARG(1)));
-    if (i < 0) i += a->size;
-    if (i < 0 || i >= (int64_t)a->size)
+    if (i < 0) i += A()->size;
+    if (i < 0 || i >= (int64_t)A()->size)
       pyl_error(vm, EXC_INDEX, "pop index out of range");
   }
-  uint8_t isz = arr_itemsize(a);
-  Value out = arr_get_elem(vm, a, (uint32_t)i);
-  memmove(a->data + (size_t)i * isz, a->data + (size_t)(i + 1) * isz,
-          (size_t)(a->size - (uint32_t)i - 1) * isz);
-  a->size -= 1;
+  uint8_t isz = arr_itemsize(A());
+  Value out = arr_get_elem(vm, A(), (uint32_t)i);
+  memmove(A()->data + (size_t)i * isz, A()->data + (size_t)(i + 1) * isz,
+          (size_t)(A()->size - (uint32_t)i - 1) * isz);
+  A()->size -= 1;
   return out;
 }
 
 static Value m_arr_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "remove");
-  Array* a = (Array*)v_ptr(MSELF);
-  if (a->exports) pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
-  for (uint32_t i = 0; i < a->size; i++) {
-    if (arr_elem_eq(vm, a, i, MARG(1))) {
-      if (i >= a->size) break;  // __eq__ 重入缩容：目标元素已被移走
+  PinGuard pa(vm, MSELF);  // array 可搬：arr_elem_eq → pyl_eq 可跑用户 __eq__
+  auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
+  if (A()->exports) pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
+  for (uint32_t i = 0; i < A()->size; i++) {
+    if (arr_elem_eq(vm, A(), i, MARG(1))) {
+      if (i >= A()->size) break;  // __eq__ 重入缩容：目标元素已被移走
       // __eq__ 可重入建 memoryview(a) 导出缓冲：缩容前复核（与入口检查同律）
-      if (a->exports) pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
-      uint8_t isz = arr_itemsize(a);
-      memmove(a->data + (size_t)i * isz, a->data + (size_t)(i + 1) * isz,
-              (size_t)(a->size - i - 1) * isz);
-      a->size -= 1;
+      if (A()->exports) pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
+      uint8_t isz = arr_itemsize(A());
+      memmove(A()->data + (size_t)i * isz, A()->data + (size_t)(i + 1) * isz,
+              (size_t)(A()->size - i - 1) * isz);
+      A()->size -= 1;
       return VAL_NONE;
     }
   }

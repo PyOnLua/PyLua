@@ -1,0 +1,121 @@
+# 666_bytearray_array_move — bytearray / array / memoryview 进入搬迁白名单后的回调窗口。
+# 取值回调（__next__/__eq__/__index__）里做完整回收 + 复制式 minor：目标容器、视图、owner
+# 都可能换地址，native 路径必须每轮回根槽重取；视图持有的 data 指针指向 owner 的独立数据块，
+# 对象搬迁不影响它，但导出计数必须仍准确（存活视图存在时禁止变长）。
+import array
+import gc
+
+
+class EvilIter:
+    """每次取值前先做两次完整回收（含复制式 minor）。"""
+
+    def __init__(self, src):
+        self.src = src
+        self.i = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        gc.collect()
+        gc.collect()
+        if self.i >= len(self.src):
+            raise StopIteration
+        v = self.src[self.i]
+        self.i += 1
+        return v
+
+
+class EvilBytes:
+    """可迭代的字节源：__iter__ 返回上面的 EvilIter。"""
+
+    def __init__(self, data):
+        self.data = data
+
+    def __iter__(self):
+        return EvilIter(self.data)
+
+    def __len__(self):
+        return len(self.data)
+
+
+# 1) bytearray.extend / bytearray(iterable)：目标容器在回调里被搬迁
+ba = bytearray()
+ba.extend(EvilBytes([1, 2, 3, 4]))
+print(ba == bytearray([1, 2, 3, 4]))
+ba2 = bytearray(EvilBytes([9, 8]))
+print(bytes(ba2) == b"\x09\x08")
+
+# 2) array.array(typecode, iterable)：同上
+ar = array.array("i", EvilIter([7, 8, 9]))
+print(list(ar) == [7, 8, 9])
+ar.append(10)
+print(list(ar) == [7, 8, 9, 10])
+
+# 3) memoryview：切片/比较/转 bytes 都要跨搬迁成立
+mv = memoryview(bytearray(b"abcdef"))
+gc.collect()
+gc.collect()
+print(bytes(mv[1:4]) == b"bcd")
+print(mv == memoryview(bytearray(b"abcdef")))
+print(bytes(mv.tobytes()) == b"abcdef")
+
+# 4) 导出计数：存活视图期间禁止变长（BufferError），释放后恢复
+mv2 = memoryview(ba)
+try:
+    ba.extend(b"x")
+except BufferError:
+    print("buffererror")
+del mv2
+gc.collect()
+ba.extend(b"x")
+print(bytes(ba) == b"\x01\x02\x03\x04x")
+
+# 5) 视图 owner 是 array：视图跨 owner 搬迁仍可读
+aa = array.array("i", [1, 2, 3])
+av = memoryview(aa)
+gc.collect()
+gc.collect()
+print(list(av) == [1, 2, 3])
+print(av.obj is aa)
+
+# 6) 切片赋值/删除：右值经回调物化，接收者跨回调搬迁
+ba4 = bytearray(b"012345")
+ba4[1:3] = EvilBytes([65, 66])
+print(bytes(ba4))
+del ba4[::2]
+print(bytes(ba4))
+
+class EvilEq:
+    """__eq__ 里做两次完整回收：逐元素比较期间接收者会被搬走。"""
+
+    def __init__(self, v):
+        self.v = v
+
+    def __eq__(self, other):
+        gc.collect()
+        gc.collect()
+        return self.v == other
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+    def __hash__(self):
+        return 0
+
+
+# 7) array 逐元素比较（count/index/remove）：__eq__ 是重入点
+ar2 = array.array("i", [1, 7, 8, 3])
+print(ar2.count(EvilEq(7)) == 1)
+print(ar2.index(EvilEq(8)) == 2)
+ar2.remove(EvilEq(1))
+print(list(ar2))
+
+# 8) array 切片赋值 / insert / pop
+ar2[1:2] = array.array("i", EvilIter([7, 8]))
+print(list(ar2))
+ar2.insert(0, 5)
+print(list(ar2))
+print(ar2.pop() == 3, list(ar2))
+
+print("bytearray_array_move_ok")
