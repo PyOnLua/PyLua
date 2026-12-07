@@ -4257,7 +4257,8 @@ enter_loop:;
         mon_ran = true;
       }
       pc += off;
-      if (off < 0 && __builtin_expect(vm.gc.oom_pending || vm.gc.stress || vm.gc.young_bytes > 256 * 1024, 0)) {
+      if (off < 0 && __builtin_expect(vm.gc.oom_pending || vm.gc.stress ||
+                                       vm.gc.young_bytes > vm.gc.minor_threshold, 0)) {
         gc_safepoint_blocked(vm);
         VM_BREAK();
       }
@@ -4395,7 +4396,8 @@ enter_loop:;
             mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
                              (uint32_t)(pc + 1 - proto->code), false);
           pc += 1;  // 有值：跳过随后的 JMP（exit）
-          if (__builtin_expect(vm.gc.oom_pending || vm.gc.stress || vm.gc.young_bytes > 256 * 1024, 0))
+          if (__builtin_expect(vm.gc.oom_pending || vm.gc.stress ||
+                               vm.gc.young_bytes > vm.gc.minor_threshold, 0))
             gc_safepoint_blocked(vm);
           VM_BREAK();
         }

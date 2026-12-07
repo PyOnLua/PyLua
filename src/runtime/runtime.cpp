@@ -3833,6 +3833,8 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   }
   if (!vm->gc.nrs_requested && !vm->gc.nrs_off)
     vm->gc.nrs_requested = vm->gc.nrs_target ? vm->gc.nrs_target : (256 * 1024);
+  // safepoint 门阈值初值（nursery 尚未分配：nursery_trigger=0，首次 ensure 后重算）
+  gc_update_thresholds(*vm);
 #ifdef PYL_GC_STRESS_DEFAULT
   vm->gc.stress = 1;
 #endif

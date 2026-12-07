@@ -1,0 +1,64 @@
+# 670_safepoint_gate — P0-1：safepoint 到期门控（gc_due）后，自动 minor、终结器、弱引用回调
+# 仍按 young 阈值/nursery 填充触发；显式 gc.collect 与阈值配置不变。
+
+import gc
+import weakref
+
+# ---- 1) 自动回收：无显式 collect，跨过阈值后对象数不随分配线性增长 ----
+def build_garbage(n):
+    acc = 0
+    for i in range(n):
+        d = {"k": i, "l": [i, i + 1], "s": {i}}
+        acc += len(d) + len(d["l"])
+    return acc
+
+build_garbage(30000)
+build_garbage(30000)  # 函数调用点就是 safepoint：门控到期后下一次调用前会回收
+st = gc.stats()
+print(st["nursery_used"] < st["nursery_size"])
+print(st["objects"] < 150000)
+
+# ---- 2) __del__ 不经 gc.collect 自动兑现 ----
+seen = []
+
+class D:
+    def __init__(self):
+        self.buf = [1, 2, 3]
+    def __del__(self):
+        seen.append(len(self.buf))
+
+def drop_finalizer():
+    d = D()
+    d.buf = [1, 2, 3, 4]
+    return None
+
+drop_finalizer()
+build_garbage(30000)
+print(len(seen) >= 1 and seen[-1] == 4)
+
+# ---- 3) 弱引用回调不经 gc.collect 自动兑现 ----
+log = []
+
+class C:
+    pass
+
+def mk_weak():
+    o = C()
+    w = weakref.ref(o, lambda r: log.append(1))
+    return w
+
+w = mk_weak()
+build_garbage(30000)
+print(w() is None)
+print(log)
+
+# ---- 4) 显式 collect 与阈值设置仍生效 ----
+gc.collect()
+print(gc.stats()["gray"] == 0)
+
+gc.set_threshold(10000)
+build_garbage(30000)
+print(gc.stats()["objects"] < 150000)
+gc.set_threshold(25)
+gc.collect()
+print(gc.stats()["phase"] == 0)

@@ -2036,6 +2036,7 @@ static Value gc_set_threshold(VM& vm, uint32_t args_base, int nargs, Dict*) {
     if (a < 1) a = 1;
     if (a > 10000) a = 10000;
     vm.gc.minor_frac_pct = (uint32_t)a;
+    gc_update_thresholds(vm);  // safepoint 门用缓存阈值：setter 必须刷新
   }
   if (nargs >= 2) {
     int64_t b = 0;
