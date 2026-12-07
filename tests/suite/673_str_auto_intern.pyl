@@ -1,0 +1,12 @@
+# 673_str_auto_intern — P0-3：非标识符形短串不再自动驻留；内容语义（==/哈希/字典键/集合）不变
+a = "hello world"
+b = "hello world"
+print(a == b)
+print(len({"hello world": 1, "hello world": 2}))
+s = "x" * 50
+print(s == "x" * 50, len(s))
+d = {a: 1, "a b": 2, "abc": 3}
+print(d["hello world"], d["a b"], d["abc"])
+st = {"hello world", "a b", "abc"}
+print(len(st), "hello world" in st, "abc" in st)
+print(hash("hello world") == hash("".join(["hello", " ", "world"])))
