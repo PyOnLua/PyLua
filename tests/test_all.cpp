@@ -3142,6 +3142,28 @@ static void test_gc_micro() {
   mark("[gc-micro] done\n");
 }
 
+// P0-3：自动驻留只覆盖标识符形短串；显式 intern 与回退开关保持旧口径
+static void test_str_intern_rule() {
+  mark("[str-intern] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  CHECK(!m.str_intern_all);
+  Str* a = pyl_str_new(m, "a b", 3, false);
+  Str* b = pyl_str_new(m, "a b", 3, false);
+  CHECK(a != b);  // 非标识符形：不自动驻留
+  Str* c = pyl_str_new(m, "abc_9", 5, false);
+  Str* d = pyl_str_new(m, "abc_9", 5, false);
+  CHECK(c == d);  // 标识符形：驻留去重
+  Str* e = pyl_str_new(m, "__name__", 8, false);
+  CHECK(e == pyl_str_new(m, "__name__", 8, false));
+  CHECK(pyl_str_new(m, "x y", 3, true) == pyl_str_new(m, "x y", 3, true));  // 显式 intern 不受影响
+  CHECK(pyl_str_new(m, "", 0, false) == pyl_str_new(m, "", 0, false));      // 空串恒驻留
+  m.str_intern_all = 1;  // 回退开关：≤40B 一律驻留
+  CHECK(pyl_str_new(m, "p q", 3, false) == pyl_str_new(m, "p q", 3, false));
+  vm_destroy(vm);
+  mark("[str-intern] done\n");
+}
+
 // memoryview（本次轮）GC 不变式：①视图死亡归还 bytearray 导出计数（GC 收走未 release 的
 // 视图后 bytearray 恢复可变长）；②trav 挂根 owner——bytearray 仅经视图可达时不被收、
 // 内容完好；③导出期 bytearray 变长被门禁拦住（BufferError）
@@ -4845,6 +4867,7 @@ int main(int argc, char** argv) {
     {"safepoint_gate", test_safepoint_gate},
     {"dict_reserve", test_dict_reserve},
     {"gc_micro", test_gc_micro},
+    {"str_intern_rule", test_str_intern_rule},
     {"str_fastsearch", test_str_fastsearch},
     {"str_slice_bounds", test_str_slice_bounds},
     {"regress_memory", test_regress_memory},

@@ -81,9 +81,27 @@ const char* pyl_rid_name(Rid rid) {
   return N[rid];
 }
 
+// 自动驻留判据（P0-3）：只有"标识符形"短串值得进驻留池（编译期名字/常量），
+// 运行时产物（str(i)、repr 片段、split 结果）不再按长度一律驻留——它们几乎都是唯一串，
+// 驻留只带来一次探测+插入和 sweep 时的一次删除。str_eq/dict_probe_str 都按内容比较，不依赖驻留。
+static bool str_ident_like(const char* p, uint32_t n) {
+  if (!n) return true;  // 空串恒驻留（多处依赖其廉价去重）
+  if (n > 64) return false;
+  for (uint32_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)p[i];
+    bool c_ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '_';
+    if (!c_ok) return false;
+    if (i == 0 && c >= '0' && c <= '9') return false;
+  }
+  return true;
+}
+
 Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
   uint32_t hash = str_hash(p, n);
-  if (intern || n <= 40) {
+  bool do_intern = intern ||
+                   (vm.str_intern_all ? n <= 40 : str_ident_like(p, n));
+  if (do_intern) {
     if (Str* s = strtab_find(vm, hash, p, n)) return s;
     if (vm.strtab_cap == 0 || (uint64_t)vm.strtab_used * 4 >= (uint64_t)vm.strtab_cap * 3) strtab_grow(vm);
     Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);

@@ -887,6 +887,8 @@ struct VM {
   // 变量的生命周期。LocalPin 必须声明在受保护调用之前、并在其返回后仍存活。
   LocalPin* local_pins;
   uint32_t local_pin_n;
+  // P0-3 回退开关：1 = 恢复旧口径（≤40B 一律自动驻留）；0 = 只驻留标识符形短串。
+  uint8_t str_intern_all;
 };
 
 // ---- 核心 API（对象构造 / 值语义） ----

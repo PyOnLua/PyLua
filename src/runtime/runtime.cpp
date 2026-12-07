@@ -3768,6 +3768,8 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->gc.old_limit_bytes = 0;
   vm->gc.old_limit_armed = 1;
   vm->gc.shape_off = getenv("PYLUA_NO_SHAPE") ? 1 : 0;  // 回退开关：实例属性全走字典
+  // P0-3：自动驻留口径回退（1=旧口径 ≤40B 全驻留；默认只驻留标识符形短串）
+  vm->str_intern_all = getenv("PYLUA_STR_INTERN_ALL") ? 1 : 0;
   {
     // NTH 注入 per-VM 初始化（先于本函数首次 alloc_fn 调用——初栈分配）
     const char* hard = getenv("PYLUA_ALLOC_FAIL_HARD");
