@@ -188,12 +188,12 @@ static void z_raw_deflate_f(VM& vm, const uint8_t* d, uint32_t dn, mz_uint flags
 static Value zn_compress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs < 1)
     pyl_error(vm, EXC_TYPE, "zlib.compress(data, level=-1, wbits=15)");
-  const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
-  uint32_t dn;
-  z_arg_bytes(vm, ARG(0), &d, &dn, "zlib.compress");
   int64_t level = -1, wbits = 15;
   z_opt_int(vm, kw, &level, nargs, 1, args_base, "level", -1);
   z_opt_int(vm, kw, &wbits, nargs, 2, args_base, "wbits", 15);
+  const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
+  uint32_t dn;
+  z_arg_bytes(vm, ARG(0), &d, &dn, "zlib.compress");
   if (level < -1 || level > 9)
     pyl_error(vm, EXC_VALUE, "zlib: level must be -1..9");
   // wbits 语义对齐 CPython：9..15 zlib（窗口尺寸）、-15..-9 raw、25..31 gzip
@@ -248,11 +248,11 @@ static Value zn_compress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value zn_decompress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs < 1)
     pyl_error(vm, EXC_TYPE, "zlib.decompress(data, wbits=15)");
+  int64_t wbits = 15;
+  z_opt_int(vm, kw, &wbits, nargs, 1, args_base, "wbits", 15);
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
   uint32_t dn;
   z_arg_bytes(vm, ARG(0), &d, &dn, "zlib.decompress");
-  int64_t wbits = 15;
-  z_opt_int(vm, kw, &wbits, nargs, 1, args_base, "wbits", 15);
   if (wbits >= 41 && wbits <= 47) {  // auto：仅辨 gzip/zlib（CPython 语义——raw 不在自动集）
     if (dn == 0) zthrow(vm, "empty input");
     wbits = d[0] == 0x1f ? 31 : 15;
@@ -275,21 +275,21 @@ static Value zn_decompress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 // crc32(data, value=0) / adler32(data, value=1)——数值与 CPython 恒等
 static Value zn_crc32(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "zlib.crc32(data, value=0)");
+  int64_t v = 0;
+  z_opt_int(vm, kw, &v, nargs, 1, args_base, "value", 0);
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
   uint32_t dn;
   z_arg_bytes(vm, ARG(0), &d, &dn, "zlib.crc32");
-  int64_t v = 0;
-  z_opt_int(vm, kw, &v, nargs, 1, args_base, "value", 0);
   return pyl_int(vm, (int64_t)(uint32_t)mz_crc32((mz_ulong)(uint32_t)v, d, dn));
 }
 
 static Value zn_adler32(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "zlib.adler32(data, value=1)");
+  int64_t v = 1;
+  z_opt_int(vm, kw, &v, nargs, 1, args_base, "value", 1);
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
   uint32_t dn;
   z_arg_bytes(vm, ARG(0), &d, &dn, "zlib.adler32");
-  int64_t v = 1;
-  z_opt_int(vm, kw, &v, nargs, 1, args_base, "value", 1);
   return pyl_int(vm, (int64_t)(uint32_t)mz_adler32((mz_ulong)(uint32_t)v, d, dn));
 }
 

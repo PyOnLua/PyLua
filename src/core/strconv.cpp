@@ -601,16 +601,14 @@ static void pct_put_int(VM& vm, StrBuf& sb, const char* digits, uint32_t ndig, b
 Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
   // 参数展开：tuple → 多参；其余 → 单参
   rhs = pyl_payload(vm, rhs, PK_TUPLE);  // tuple 子类实例：按载荷（实例在调用方操作数槽上保活）
-  const Value* argv = nullptr;  // R12：规范 §8 创建即 nullptr
+  bool is_tuple = false;
   uint32_t argc;
   Value single[1];
   if (v_is_ptr(rhs) && v_ptr(rhs)->tt == T_TUPLE) {
-    Tuple* t = (Tuple*)v_ptr(rhs);
-    argv = t->items;
-    argc = t->len;
+    is_tuple = true;
+    argc = ((Tuple*)v_ptr(rhs))->len;
   } else {
     single[0] = rhs;
-    argv = single;
     argc = 1;
   }
   StrBuf sb;
@@ -620,7 +618,7 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
   PinGuard pin(vm, rhs);  // 参数源跨 pyl_strvalue/repr（可能执行脚本）挂根
   auto next_arg = [&](Value* out) -> bool {
     if (ai >= argc) return false;
-    *out = argv[ai++];
+    *out = is_tuple ? ((Tuple*)v_ptr(pin.get()))->items[ai++] : single[ai++];
     return true;
   };
   for (uint32_t i = 0; i < fmt->len; i++) {

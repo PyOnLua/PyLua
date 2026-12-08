@@ -403,14 +403,15 @@ static bool is_union_value(VM& vm, Value v) {
 static bool cls_check_rec(VM& vm, Value x, Value cls, bool sub_mode, int depth) {
   if (depth > 20)  // CPython 深层嵌套元组走 RecursionError；20 层远超真实用法
     pyl_error(vm, EXC_RUNTIME, "maximum recursion depth exceeded");
+  LocalPin lpx(vm, x);
   if (v_is_ptr(cls) && v_ptr(cls)->tt == T_TUPLE) {
     PinGuard pg(vm, cls);
-    Tuple* tp = (Tuple*)v_ptr(cls);
-    for (uint32_t i = 0; i < tp->len; i++)
-      // nogc: 实参间接成根——x 源自 n_isinstance/n_issubclass 的实参槽（恒在 [0,top)），
-      // 元素项经被钉容器遍历标记；成员项钩子在更深层的 pyl_call 里自管
-      if (cls_check_rec(vm, x, tp->items[i], sub_mode, depth + 1))  // nogc: x 在调用帧实参槽（[0,top) 恒根）、元素项经被钉容器遍历标记
+    for (uint32_t i = 0; ; i++) {
+      Tuple* tp = (Tuple*)v_ptr(pg.get());
+      if (i >= tp->len) break;
+      if (cls_check_rec(vm, x, tp->items[i], sub_mode, depth + 1))
         return true;
+    }
     return false;
   }
   if (is_union_value(vm, cls)) {
@@ -419,10 +420,12 @@ static bool cls_check_rec(VM& vm, Value x, Value cls, bool sub_mode, int depth) 
     if (pyl_trygetattr(vm, cls, pyl_str_c(vm, "__args__"), &av) && v_is_ptr(av) &&
         v_ptr(av)->tt == T_TUPLE) {
       PinGuard pa(vm, av);
-      Tuple* tp = (Tuple*)v_ptr(av);
-      for (uint32_t i = 0; i < tp->len; i++)
-        if (cls_check_rec(vm, x, tp->items[i], sub_mode, depth + 1))  // nogc: x 在调用帧实参槽（[0,top) 恒根）、元素项经被钉容器遍历标记
+      for (uint32_t i = 0; ; i++) {
+        Tuple* tp = (Tuple*)v_ptr(pa.get());
+        if (i >= tp->len) break;
+        if (cls_check_rec(vm, x, tp->items[i], sub_mode, depth + 1))
           return true;
+      }
     }
     return false;
   }
@@ -2550,11 +2553,13 @@ static Value n_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
     return VAL_NONE;
   }
   // it/out 仅 C 局部持有，跨 pyl_iternext 重入（__next__ 内的 gc_check）——IterGuard双根（next 刷新元素槽）。
+  Value lv = ARG(0);
+  LocalPin lpl(vm, lv);
   IterGuard ig(vm, ARG(1));
   Value out;
   while (true) {
     if (!ig.next(&out)) break;
-    list_push(vm, l, out);
+    list_push(vm, (List*)v_ptr(lv), out);
   }
   return VAL_NONE;
 }

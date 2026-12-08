@@ -34,7 +34,8 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   ExtFn* e = (ExtFn*)n->user;
   uint32_t volatile save_base = vm.ext_args_base;
   int32_t  volatile save_n = vm.ext_nargs;
-  Dict*    volatile save_kw = vm.ext_kw;
+  Value save_kw_v = vm.ext_kw ? v_ptrv(vm.ext_kw) : VAL_NONE;
+  LocalPin lp_skw(vm, save_kw_v);
   PluginObj* volatile save_self = vm.ext_self;
   vm.ext_args_base = args_base;
   vm.ext_nargs = nargs;
@@ -62,7 +63,7 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     vm.ext_self = save_self;
     vm.ext_args_base = save_base;
     vm.ext_nargs = save_n;
-    vm.ext_kw = save_kw;
+    vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
     pyl_throw(vm, vm.err);
   }
   vm.recover = &jb;
@@ -80,7 +81,7 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   vm.ext_self = save_self;
   vm.ext_args_base = save_base;
   vm.ext_nargs = save_n;
-  vm.ext_kw = save_kw;
+  vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
   return r;
 }
 
@@ -327,26 +328,24 @@ static pyl_value x_new_tuple(pyl_vm* v, const pyl_value* items, uint32_t n) {
   VM& vm = as_vm(v);
   if (n && !items) pyl_error(vm, EXC_VALUE, "new_tuple: null items");
   std::vector<Value> vals(n ? n : 1);
+  CxxGuard<std::vector<Value>> gvals(vm, &vals);
   for (uint32_t i = 0; i < n; i++) vals[i] = hval(vm, items[i]);
   return api_ret(vm, v_ptrv(pyl_new_tuple(vm, n ? vals.data() : nullptr, n)));
 }
 static pyl_value x_new_set(pyl_vm* v, const pyl_value* items, uint32_t n, int frozen) {
   VM& vm = as_vm(v);
   if (n && !items) pyl_error(vm, EXC_VALUE, "new_set: null items");
-  Set* s = pyl_new_set(vm, frozen != 0);
-  RootScope rs(vm);
-  rs.pin(v_ptrv(s));  // 元素入表可跑 __hash__/__eq__（重入分配 + GC）
+  Value sv = v_ptrv(pyl_new_set(vm, frozen != 0));
+  LocalPin lps(vm, sv);  // 元素入表可跑 __hash__/__eq__（重入分配 + GC）
   if (n) {
-    // staging list：元素入表可跑 __hash__/__eq__，元素只存插件 C 局部——
-    // 先全部收进已挂根的 list，再逐条入键表保活（契约见计划 §3.1）
-    List* stage = pyl_new_list(vm);
-    PinGuard pstage(vm, v_ptrv(stage));
-    for (uint32_t i = 0; i < n; i++) list_push(vm, stage, hval(vm, items[i]));
-    for (uint32_t i = 0; i < stage->size; i++) {
-      dict_set(vm, s->items, stage->items[i], VAL_NONE);
+    Value stv = v_ptrv(pyl_new_list(vm));
+    LocalPin lpst(vm, stv);
+    for (uint32_t i = 0; i < n; i++) list_push(vm, (List*)v_ptr(stv), hval(vm, items[i]));
+    for (uint32_t i = 0; i < ((List*)v_ptr(stv))->size; i++) {
+      dict_set(vm, ((Set*)v_ptr(sv))->items, ((List*)v_ptr(stv))->items[i], VAL_NONE);
     }
   }
-  return v_ptrv(s);
+  return api_ret(vm, sv);
 }
 // 按 模块/类名 查异常类：module 为 NULL/""/"builtins" 走内建，否则 sys.modules[module]
 static bool ext_lookup_exc(VM& vm, const char* module, const char* cls, Value* out) {
@@ -493,6 +492,7 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
     kw = (Dict*)v_ptr(kwv);
   }
   std::vector<Value> av((size_t)(n > 0 ? n : 0));
+  CxxGuard<std::vector<Value>> gav(vm, &av);
   for (int i = 0; i < n; i++) av[(size_t)i] = hval(vm, args[i]);
   Value fnv = hval(vm, fn);
   jmp_buf jb;
@@ -511,6 +511,7 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
     if (err) *err = 1;
     return api_ret(vm, e);
   }
+  kw = v_is_ptr(pkw.get()) ? (Dict*)v_ptr(pkw.get()) : nullptr;
   Value out = pyl_call_kw(vm, fnv, n ? av.data() : nullptr, (uint32_t)n, kw);
   vm.recover = saved;
   return api_ret(vm, out);
@@ -528,6 +529,7 @@ static pyl_value x_kwargs(pyl_vm* v) {
   while (pyl_iternext(vm, it, &k)) {
     LocalPin lpk(vm, k);
     Value val = pyl_getitem(vm, dictv, k);
+    LocalPin lpval(vm, val);
     dict_set(vm, (Dict*)v_ptr(outv), k, val);
   }
   return api_ret(vm, outv);
@@ -755,6 +757,7 @@ static pyl_value x_pcall(pyl_vm* v, pyl_value fn, const pyl_value* args, int n,
   if (n < 0 || n > 4096) { if (err) *err = 1; return PYL_NONE; }
   if (n && !args) { if (err) *err = 1; return PYL_NONE; }
   std::vector<Value> av((size_t)n);
+  CxxGuard<std::vector<Value>> gav(vm, &av);
   for (int i = 0; i < n; i++) av[(size_t)i] = hval(vm, args[i]);
   Value f = hval(vm, fn);
   Value out;
@@ -864,7 +867,8 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   const pyl_obj_hooks* hk = po->hooks;
   uint32_t volatile save_base = vm.ext_args_base;
   int32_t  volatile save_n = vm.ext_nargs;
-  Dict*    volatile save_kw = vm.ext_kw;
+  Value save_kw_v = vm.ext_kw ? v_ptrv(vm.ext_kw) : VAL_NONE;
+  LocalPin lp_skw(vm, save_kw_v);
   PluginObj* volatile save_self = vm.ext_self;
   vm.ext_args_base = args_base;
   vm.ext_nargs = nargs;
@@ -891,7 +895,7 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
     vm.ext_self = save_self;
     vm.ext_args_base = save_base;
     vm.ext_nargs = save_n;
-    vm.ext_kw = save_kw;
+    vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
     pyl_throw(vm, vm.err);
   }
   vm.recover = &jb;
@@ -909,7 +913,7 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   vm.ext_roots_floor = save_floor;
   vm.ext_args_base = save_base;
   vm.ext_nargs = save_n;
-  vm.ext_kw = save_kw;
+  vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
   return r;
 }
 
@@ -920,16 +924,32 @@ struct HookFrame {
   PluginObj* save_self;
   uint32_t base;
   uint32_t save_floor;
+  bool active;
+  JmpCleanup jc;
+  static void on_jmp(void* p, VM&) { static_cast<HookFrame*>(p)->finish(); }
   HookFrame(VM& v, PluginObj* po)
-      : vm(v), save_self(v.ext_self), base(abi_frame_mark(v)), save_floor(v.abi_temp_floor) {
+      : vm(v), save_self(v.ext_self), base(abi_frame_mark(v)), save_floor(v.abi_temp_floor), active(true) {
     v.ext_self = po;
     v.abi_temp_floor = base;
+    jc.fn = &on_jmp;
+    jc.p = this;
+    jc.owner = nullptr;
+    jc.next = nullptr;
+    pyl_cxx_register(v, &jc);
   }
-  ~HookFrame() {
+  void finish() {
+    if (!active) return;
+    active = false;
     abi_frame_release(vm, base);
     vm.abi_temp_floor = save_floor;
     vm.ext_self = save_self;
   }
+  ~HookFrame() {
+    pyl_cxx_unregister(vm, &jc);
+    finish();
+  }
+  HookFrame(const HookFrame&) = delete;
+  HookFrame& operator=(const HookFrame&) = delete;
 };
 }  // namespace
 

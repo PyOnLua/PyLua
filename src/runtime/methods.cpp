@@ -959,7 +959,8 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Dict*
             pyl_error(vm, EXC_INDEX, "Replacement index out of range");
           v = ARG((uint32_t)idx + 1);
         } else {
-          if (!kw || !dict_get_str(vm, kw, pyl_str_new(vm, key.data(), (uint32_t)key.size(), true), &v))
+          Dict* kwd = v_is_ptr(pkw.get()) ? (Dict*)v_ptr(pkw.get()) : nullptr;
+          if (!kwd || !dict_get_str(vm, kwd, pyl_str_new(vm, key.data(), (uint32_t)key.size(), true), &v))
             pyl_error(vm, EXC_KEY, "'%s'", key.c_str());
         }
       }
@@ -980,7 +981,8 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Dict*
         Rooted<Str*> spec_s(vm, pyl_str_new(vm, spec.data(), (uint32_t)spec.size(), false));
         if (spec.find('{') != std::string::npos) {
           // 嵌套规格：先把 spec 自身按同一组实参/自动编号展开，再拿结果格式化主值
-          spec_s.rebind(str_format_core(vm, spec_s, args_base, nargs, kw, auto_idx, depth + 1));
+          Dict* kwd = v_is_ptr(pkw.get()) ? (Dict*)v_ptr(pkw.get()) : nullptr;
+          spec_s.rebind(str_format_core(vm, spec_s, args_base, nargs, kwd, auto_idx, depth + 1));
         }
         Str* sv = format_value(vm, v, spec_s);
         sb.put(vm, sv->data, sv->len);
@@ -3181,10 +3183,10 @@ static Value m_int_from_bytes(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   PinGuard pg(vm, pinv);
   bool neg = false;
   std::vector<uint8_t> comp;
+  CxxGuard<std::vector<uint8_t>> gcv(vm, &comp);
   if (signed_ && n > 0 && (p[little ? n - 1 : 0] & 0x80)) {  // 最高位为 1：二补码负数
     neg = true;
     comp.assign(p, p + n);
-    CxxGuard<std::vector<uint8_t>> gcv(vm, &comp);
     for (uint32_t i = 0; i < n; i++) comp[i] = (uint8_t)~comp[i];
     int carry = 1;
     if (little) {  // 小端：LSB 在下标 0
@@ -3441,7 +3443,7 @@ static Value slot_forward(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         pyl_error(vm, EXC_TYPE, "'%s' not supported between instances of '%s' and '%s'",
                   sd->fw == FW_LT ? "<" : sd->fw == FW_LE ? "<=" : sd->fw == FW_GT ? ">" : ">=",
                   pyl_type_name(vm, self), pyl_type_name(vm, o));
-      PinGuard po(vm, o);
+      LocalPin lpp(vm, p), lpo(vm, o);
       bool sub = pyl_set_subset(vm, p, o), sup = pyl_set_subset(vm, o, p);
       bool r = sd->fw == FW_LT ? sub && !sup : sd->fw == FW_LE ? sub : sd->fw == FW_GT ? sup && !sub : sup;
       return r ? VAL_TRUE : VAL_FALSE;

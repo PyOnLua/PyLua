@@ -43,6 +43,7 @@ static void h_oom(VM& vm) {
 }
 
 static void grow_temp(VM& vm) {
+  if (vm.abi_temp_cap >= 0x40000000u) h_oom(vm);
   uint32_t ncap = vm.abi_temp_cap ? vm.abi_temp_cap * 2 : 64;
   size_t oldb = (size_t)vm.abi_temp_cap * sizeof(AbiHandle);
   size_t newb = (size_t)ncap * sizeof(AbiHandle);
@@ -55,6 +56,7 @@ static void grow_temp(VM& vm) {
 }
 
 static void grow_perm(VM& vm) {
+  if (vm.abi_perm_cap >= 0x40000000u) h_oom(vm);
   uint32_t ncap = vm.abi_perm_cap ? vm.abi_perm_cap * 2 : 64;
   size_t oldb = (size_t)vm.abi_perm_cap * sizeof(AbiHandle);
   size_t newb = (size_t)ncap * sizeof(AbiHandle);
@@ -109,8 +111,9 @@ pyl_value abi_handle_perm(VM& vm, Value v) {
 
 pyl_value abi_handle_retain(VM& vm, pyl_value h) {
   if (!is_handle(h)) return h;
+  Value v = abi_handle_get(vm, h);
   if (handle_perm(h)) return h;
-  return abi_handle_perm(vm, abi_handle_get(vm, h));
+  return abi_handle_perm(vm, v);
 }
 
 Value abi_handle_get(VM& vm, pyl_value h) {
@@ -154,7 +157,7 @@ int abi_handle_same(VM& vm, pyl_value a, pyl_value b) {
 
 uint64_t abi_handle_identity(VM& vm, pyl_value h) {
   Value v = abi_handle_get(vm, h);
-  if (v_is_ptr(v)) return (uint64_t)(uintptr_t)v_ptr(v);
+  if (v_is_ptr(v)) return v_ptr(v)->uid;
   return (uint64_t)v;
 }
 

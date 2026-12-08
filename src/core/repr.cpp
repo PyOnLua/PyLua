@@ -191,15 +191,16 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       return sb.finish(vm, false);
     }
     case T_DICT: {
-      Dict* d = (Dict*)o;
       PinGuard pself(vm, v);  // 嵌套字典：元素 __repr__ 可能清空外层容器并触发 GC
       StrBuf sb;
       sb.init();
       SbGuard sbg(vm, sb);
       sb.putc1(vm, '{');
       bool first = true;
-      for (uint32_t i = 0; i < d->esize; i++) {
-        if (!d->entries || d->entries[i].k == VAL_UNDEF) continue;
+      for (uint32_t i = 0; ; i++) {
+        Dict* d = (Dict*)v_ptr(pself.get());
+        if (!d->entries || i >= d->esize) break;
+        if (d->entries[i].k == VAL_UNDEF) continue;
         if (!first) sb.put(vm, ", ", 2);
         first = false;
         Value kv = d->entries[i].k, vv = d->entries[i].v;
@@ -208,7 +209,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
         PinGuard rks(vm, v_ptrv(k));  // k 跨下方第二个 repr_impl 递归（可跑用户 __repr__）保活
         sb.put(vm, k->data, k->len);
         sb.put(vm, ": ", 2);
-        Str* val = repr_impl(vm, vv, depth + 1);
+        Str* val = repr_impl(vm, rv.get(), depth + 1);
         sb.put(vm, val->data, val->len);
       }
       // 不因迭代期间字典被改而报错：CPython 的 dict_repr 在这种情况下照常完成（对拍）
@@ -237,7 +238,6 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     }
     case T_DICTVIEW: {
       DictView* dv = (DictView*)o;
-      Dict* d = dv->d;
       PinGuard pself(vm, v);  // 保活视图及底层 d，防元素 __repr__ 清外层容器并 GC
       PinGuard pe(vm, VAL_NONE);
       const char* head = dv->kind == 0 ? "dict_keys([" : dv->kind == 1 ? "dict_values([" : "dict_items([";
@@ -246,8 +246,11 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       SbGuard sbg(vm, sb);
       sb.put(vm, head, (uint32_t)strlen(head));
       bool first = true;
-      for (uint32_t i = 0; i < d->esize; i++) {
-        if (!d->entries || d->entries[i].k == VAL_UNDEF) continue;
+      for (uint32_t i = 0; ; i++) {
+        dv = (DictView*)v_ptr(pself.get());
+        Dict* d = dv->d;
+        if (!d->entries || i >= d->esize) break;
+        if (d->entries[i].k == VAL_UNDEF) continue;
         if (!first) sb.put(vm, ", ", 2);
         first = false;
         Str* es = nullptr;  // R12：规范 §8 创建即 nullptr
@@ -278,16 +281,16 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     }
     case T_SLICE: {
       // 槽位原样存（3.12+ 不收窄）：印各分量的 repr——None 槽印 None，slice(2) → slice(None, 2, None)
-      Slice* s = (Slice*)o;
       StrBuf sb;
       sb.init();
       SbGuard sbg(vm, sb);  // 分量 repr 可跑用户 __repr__（可长跳）
       PinGuard ps(vm, v);   // 用户 __repr__ 期间 slice 自身保活
       sb.put(vm, "slice(", 6);
-      Value cs[3] = {s->start, s->stop, s->step};
       for (int i = 0; i < 3; i++) {  // nogc: slice 已 pin（三分量可达）；每轮 repr_impl 产物直接入 sb，无 fresh 悬挂
         if (i) sb.put(vm, ", ", 2);
-        Str* part = repr_impl(vm, cs[i], depth + 1);
+        Slice* s = (Slice*)v_ptr(ps.get());
+        Value c = i == 0 ? s->start : (i == 1 ? s->stop : s->step);
+        Str* part = repr_impl(vm, c, depth + 1);
         sb.put(vm, part->data, part->len);
       }
       sb.putc1(vm, ')');

@@ -525,14 +525,17 @@ void mv_pack_one(VM& vm, uint8_t* p, uint8_t fmt, uint32_t itemsize, Value v) {
 }
 
 // memoryview 下标写收口
-static void mv_setitem_pack(VM& vm, MemView* m, uint8_t* p, Value v) {
+static void mv_setitem_pack(VM& vm, Value mv_val, ptrdiff_t off, Value v) {
+  MemView* m = (MemView*)v_ptr(mv_val);
   if (m->fmt == '?') {
+    LocalPin lpm(vm, mv_val);
     bool b = pyl_truthy(vm, v);
+    m = (MemView*)v_ptr(mv_val);
     mv_check_live(vm, m);
-    *p = b ? 1 : 0;
+    *((uint8_t*)m->data + off) = b ? 1 : 0;
     return;
   }
-  mv_pack_one(vm, p, m->fmt, m->itemsize, v);
+  mv_pack_one(vm, (uint8_t*)m->data + off, m->fmt, m->itemsize, v);
 }
 
 // 消费端统一解包：bytes|bytearray|memoryview → 数据指针 + 字节数。
@@ -1151,15 +1154,18 @@ restart:
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
-      if (ek != VAL_UNDEF && pyl_eq(vm, ek, K())) {
-        d = D();
-        // 先校验 d->gen == gen0（与 d->index 非空）：__eq__ 调 d.clear 返回 True 时 index 已置空
-        if (d->gen == gen0 && d->index && j < d->icap &&
-            d->index[j] == ei + 1 && d->entries[ei].k == ek) {
-          *out = d->entries[ei].v;
-          return true;
+      if (ek != VAL_UNDEF) {
+        LocalPin lpek(vm, ek);
+        if (pyl_eq(vm, ek, K())) {
+          d = D();
+          // 先校验 d->gen == gen0（与 d->index 非空）：__eq__ 调 d.clear 返回 True 时 index 已置空
+          if (d->gen == gen0 && d->index && j < d->icap &&
+              d->index[j] == ei + 1 && d->entries[ei].k == ek) {
+            *out = d->entries[ei].v;
+            return true;
+          }
+          goto restart;  // __eq__ 再入改了结构——按现态重探
         }
-        goto restart;  // __eq__ 再入改了结构——按现态重探
       }
     }
     // pyl_eq 返回 false 也可能改了结构（rehash 换了 index 数组 / 容量变了）
@@ -1198,12 +1204,15 @@ restart:
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
-      if (ek != VAL_UNDEF && pyl_eq(vm, ek, K())) {
-        d = D();
-        if (d->gen == gen0 && d->index && j < d->icap &&
-            d->index[j] == ei + 1 && d->entries[ei].k == ek)
-          return false;  // 已存在（值不动）
-        goto restart;    // __eq__ 再入改了结构——按现态重探
+      if (ek != VAL_UNDEF) {
+        LocalPin lpek(vm, ek);
+        if (pyl_eq(vm, ek, K())) {
+          d = D();
+          if (d->gen == gen0 && d->index && j < d->icap &&
+              d->index[j] == ei + 1 && d->entries[ei].k == ek)
+            return false;  // 已存在（值不动）
+          goto restart;    // __eq__ 再入改了结构——按现态重探
+        }
       }
     }
     d = D();
@@ -1261,18 +1270,21 @@ restart:
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
-      if (ek != VAL_UNDEF && pyl_eq(vm, ek, K())) {
-        d = D();
-        k = K();
-        v = V();
-        if (d->gen == gen0 && d->index && j < d->icap &&
-            d->index[j] == ei + 1 && d->entries[ei].k == ek) {
-          d->entries[ei].v = v;
-          d->version++;  // 内容变更：IC 失效
-          gc_barrier(vm, (GCObject*)d, v);
-          return;
+      if (ek != VAL_UNDEF) {
+        LocalPin lpek(vm, ek);
+        if (pyl_eq(vm, ek, K())) {
+          d = D();
+          k = K();
+          v = V();
+          if (d->gen == gen0 && d->index && j < d->icap &&
+              d->index[j] == ei + 1 && d->entries[ei].k == ek) {
+            d->entries[ei].v = v;
+            d->version++;  // 内容变更：IC 失效
+            gc_barrier(vm, (GCObject*)d, v);
+            return;
+          }
+          goto restart;  // __eq__ 再入改了结构——重探（未命中则走下方插入，语义正确）
         }
-        goto restart;  // __eq__ 再入改了结构——重探（未命中则走下方插入，语义正确）
       }
     }
     // pyl_eq 返回 false 也可能改了结构（rehash 换了 index 数组 / 容量变了）
@@ -1325,11 +1337,14 @@ restart:
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
-      if (ek != VAL_UNDEF && pyl_eq(vm, ek, K())) {
-        d = D();
-        if (d->gen == gen0 && d->index && j < d->icap &&
-            d->index[j] == ei + 1 && d->entries[ei].k == ek) return (int32_t)ei;
-        goto restart;
+      if (ek != VAL_UNDEF) {
+        LocalPin lpek(vm, ek);
+        if (pyl_eq(vm, ek, K())) {
+          d = D();
+          if (d->gen == gen0 && d->index && j < d->icap &&
+              d->index[j] == ei + 1 && d->entries[ei].k == ek) return (int32_t)ei;
+          goto restart;
+        }
       }
     }
     d = D();
@@ -1362,17 +1377,20 @@ restart:
     if (d->index[j] != DICT_TOMB) {
       uint32_t ei = d->index[j] - 1;
       Value ek = d->entries[ei].k;
-      if (ek != VAL_UNDEF && pyl_eq(vm, ek, K())) {
-        d = D();
-        if (!(d->gen == gen0 && d->index && j < d->icap &&
-              d->index[j] == ei + 1 && d->entries[ei].k == ek)) goto restart;
-        d->entries[ei].k = VAL_UNDEF;  // 死槽（迭代时跳过；rehash 时压缩）
-        d->index[j] = DICT_TOMB;
-        d->elive--; d->dead++;
-        d->gen++;
-        d->version++;
-        dict_after_delete(vm, d, ei);
-        return true;
+      if (ek != VAL_UNDEF) {
+        LocalPin lpek(vm, ek);
+        if (pyl_eq(vm, ek, K())) {
+          d = D();
+          if (!(d->gen == gen0 && d->index && j < d->icap &&
+                d->index[j] == ei + 1 && d->entries[ei].k == ek)) goto restart;
+          d->entries[ei].k = VAL_UNDEF;  // 死槽（迭代时跳过；rehash 时压缩）
+          d->index[j] = DICT_TOMB;
+          d->elive--; d->dead++;
+          d->gen++;
+          d->version++;
+          dict_after_delete(vm, d, ei);
+          return true;
+        }
       }
     }
     d = D();
@@ -1759,14 +1777,14 @@ uint64_t pyl_hash(VM& vm, Value v) {
       return m->hash;
     }
     case T_SLICE: {  // 三分量哈希（CPython 3.12+ 可哈希；槽位任意值——分量可能跑用户 __hash__）
-      Slice* s = (Slice*)o;
       CmpDepthGuard dg = cmp_depth_enter(vm);
       CxxGuard<CmpDepthGuard> gdg(vm, &dg);
-      PinGuard ps(vm, v);  // 分量 __hash__ 可能清空持有容器并 GC
+      LocalPin ps(vm, v);  // 分量 __hash__ 可能清空持有容器并 GC
       uint64_t h = 1469598103934665603ull;
-      Value cs[3] = {s->start, s->stop, s->step};
       for (int i = 0; i < 3; i++) {  // nogc: 逐分量递归求哈希，只产出整数（tuple 同型 FNV）
-        h ^= pyl_hash(vm, cs[i]);
+        Slice* s = (Slice*)v_ptr(v);
+        Value c = i == 0 ? s->start : (i == 1 ? s->stop : s->step);
+        h ^= pyl_hash(vm, c);
         h *= 1099511628211ull;
       }
       return (uint32_t)(h ^ (h >> 32));
@@ -1789,14 +1807,17 @@ static int cmp_i64_dbl(int64_t i, double d) {
 // 视图物化为临时 set（keys/items 的集合运算与相等比较用；挂根由调用方负责）L3 守卫化（余量迁移轮②）
 Set* pyl_dictview_as_set(VM& vm, DictView* v) {
   Rooted<Set*> s(vm, pyl_new_set(vm, false));
+  Rooted<DictView*> rv(vm, v);
   PinGuard eg(vm, VAL_NONE);  // 元组建中临时根（items 路径）
-  for (uint32_t i = 0; i < v->d->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
-    if (v->d->entries[i].k == VAL_UNDEF) continue;
+  for (uint32_t i = 0; ; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
+    DictView* dv = rv.get();
+    if (!dv->d->entries || i >= dv->d->esize) break;
+    if (dv->d->entries[i].k == VAL_UNDEF) continue;
     Value elem;
-    if (v->kind == 0) {
-      elem = v->d->entries[i].k;
+    if (dv->kind == 0) {
+      elem = dv->d->entries[i].k;
     } else {
-      Value kv[2] = {v->d->entries[i].k, v->d->entries[i].v};
+      Value kv[2] = {dv->d->entries[i].k, dv->d->entries[i].v};
       elem = v_ptrv(pyl_new_tuple(vm, kv, 2));
     }
     // keys 分支的 elem 是源 dict 的借用引用：__hash__ 重入删键并 GC 后可能失根。
@@ -1937,7 +1958,10 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       }
       return false;
     };
+    LocalPin lpa(vm, a), lpb(vm, b);
     if (try_eq_one(a, b)) return true;
+    oa = v_ptr(a);
+    ob = v_ptr(b);
     // bytes/bytearray 跨类型按内容相等（CPython：b'a' == bytearray(b'a') 为 True）
     if (v_is_byteslike(a) && v_is_byteslike(b)) return bytes_content_eq(a, b);
     // u32str ↔ str 文本等价：同文本即相等（零分配，hash 同值）
@@ -1949,18 +1973,15 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     // dict keys/items 视图与 set/frozenset 跨类型相等（集合语义）
     if (oa->tt == T_DICTVIEW && ((DictView*)oa)->kind != 1 &&
         v_is_ptr(b) && v_ptr(b)->tt == T_SET) {
-      // 视图 → 物化 set：槽位换持产物（rebind 换值不换槽）——物化 set 跨递归 pyl_eq 保活
-      PinGuard pa(vm, a);
       Set* sa = pyl_dictview_as_set(vm, (DictView*)oa);
-      pa.rebind(v_ptrv(sa));
-      return pyl_eq(vm, v_ptrv(sa), b);
+      a = v_ptrv(sa);
+      return pyl_eq(vm, a, b);
     }
     if (ob->tt == T_DICTVIEW && ((DictView*)ob)->kind != 1 &&
         v_is_ptr(a) && v_ptr(a)->tt == T_SET) {
-      PinGuard pb(vm, b);
       Set* sb = pyl_dictview_as_set(vm, (DictView*)ob);
-      pb.rebind(v_ptrv(sb));
-      return pyl_eq(vm, a, v_ptrv(sb));
+      b = v_ptrv(sb);
+      return pyl_eq(vm, a, b);
     }
       // memoryview ↔ bytes 族 / 视图 ↔ 视图（跨标签时另一侧必为 bytes 族）
       if (oa->tt == T_MEMVIEW || ob->tt == T_MEMVIEW) {
@@ -2112,16 +2133,14 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       if (va->kind == 1) return a == b;  // CPython：dict_values 不定义 __eq__ → 恒等
       if (!(v_is_ptr(b) && (v_ptr(b)->tt == T_SET || v_ptr(b)->tt == T_DICTVIEW)))
         return false;
-      // 双槽换持物化 set（rebind 换值不换槽）——跨递归 pyl_eq 保活
-      PinGuard pa(vm, a);
-      PinGuard pb(vm, b);
+      LocalPin pa(vm, a), pb(vm, b);
       Set* sa = pyl_dictview_as_set(vm, va);
-      pa.rebind(v_ptrv(sa));
+      a = v_ptrv(sa);
       Set* sb = nullptr;  // R12：规范 §8 创建即 nullptr
-      if (v_ptr(b)->tt == T_SET) sb = (Set*)ob;
-      else sb = pyl_dictview_as_set(vm, (DictView*)ob);
-      pb.rebind(v_ptrv(sb));
-      return pyl_eq(vm, v_ptrv(sa), v_ptrv(sb));
+      if (v_ptr(b)->tt == T_SET) sb = (Set*)v_ptr(b);
+      else sb = pyl_dictview_as_set(vm, (DictView*)v_ptr(b));
+      b = v_ptrv(sb);
+      return pyl_eq(vm, a, b);
     }
     default: return false;  // 其余按 identity（a==b 已处理）
   }
@@ -2376,14 +2395,13 @@ int pyl_cmp(VM& vm, Value a, Value b, uint8_t cmpop) {
                        // 分量可跑用户 __eq__/比较 dunder——先拷出钉住）
         CmpDepthGuard dg = cmp_depth_enter(vm);
         CxxGuard<CmpDepthGuard> gdg(vm, &dg);
-        Slice* sa = (Slice*)v_ptr(a), * sb = (Slice*)v_ptr(b);
-        PinGuard pa(vm, a), pb(vm, b);
-        PinGuard pea(vm, VAL_NONE), peb(vm, VAL_NONE);
-        Value ca1[3] = {sa->start, sa->stop, sa->step}, cb1[3] = {sb->start, sb->stop, sb->step};
+        LocalPin pa(vm, a), pb(vm, b);
         for (int i = 0; i < 3; i++) {  // nogc: 逐分量比较，只取结果
-          pea.rebind(ca1[i]);
-          peb.rebind(cb1[i]);
-          if (!pyl_eq(vm, ca1[i], cb1[i])) return pyl_cmp(vm, ca1[i], cb1[i]);
+          Slice* sa = (Slice*)v_ptr(a), * sb = (Slice*)v_ptr(b);
+          Value ca = i == 0 ? sa->start : (i == 1 ? sa->stop : sa->step);
+          Value cb = i == 0 ? sb->start : (i == 1 ? sb->stop : sb->step);
+          LocalPin lca(vm, ca), lcb(vm, cb);
+          if (!pyl_eq(vm, ca, cb)) return pyl_cmp(vm, ca, cb);
         }
         return 0;
       }
@@ -2595,7 +2613,9 @@ static Value type_find_attr_cached(VM& vm, Type* t, Str* name, Type** owner_out)
     ce->value = out;
     ce->owner = owner;
     ce->epoch = ep;
+    gc_barrier(vm, (GCObject*)t, v_ptrv(name));
     gc_barrier(vm, (GCObject*)t, out);  // 缓存持有 GC 引用（值本已在类字典里可达，纯防御）
+    if (owner) gc_barrier(vm, (GCObject*)t, v_ptrv(owner));
   }
   if (owner_out) *owner_out = owner;
   return out;
@@ -3355,9 +3375,10 @@ static Value func_annotations(VM& vm, GCObject* o, Function* f, bool create) {
   Value d = func_slot_value(vm, f, "__annotations__", VAL_UNDEF);
   if (d != VAL_UNDEF || !create) return d;
   d = call_annotate(vm, func_slot_value(vm, f, "__annotate__", VAL_NONE));
+  f = (Function*)v_ptr(po.get());
   if (!f->slots) {  // 槽位表先建后写：新字典到手即进已挂根的容器；首建边屏障（同 B2）
     f->slots = pyl_new_dict(vm);
-    gc_barrier(vm, o, v_ptrv(f->slots));
+    gc_barrier(vm, (GCObject*)f, v_ptrv(f->slots));
   }
   dict_set_str(vm, f->slots, pyl_str_c(vm, "__annotations__"), d);
   return d;
@@ -3794,14 +3815,15 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       if (dunder_name(name, 7) && str_eq(name, pyl_str_c(vm, "__code__"))) {
         PinGuard pf(vm, v_ptrv(f));  // 构造 code 对象的 pyl_call 可重入 → f->slots 重取前须保活
         PinGuard pname(vm, v_ptrv(name));  // code 构造可跑 prelude 脚本/GC：名字跨调用
-        if (!f->slots) {
-          f->slots = pyl_new_dict(vm);
-          gc_barrier(vm, o, v_ptrv(f->slots));  // 首建边屏障（同实例 attrs 的 B2）
-        }
         Value code = pyl_code_from_proto(vm, f->p);
         if (!v_is_ptr(code))
           pyl_error(vm, EXC_ATTRIBUTE, "'function' object has no attribute '__code__'");
-        dict_set_str(vm, f->slots, name, code);
+        f = (Function*)v_ptr(pf.get());
+        if (!f->slots) {
+          f->slots = pyl_new_dict(vm);
+          gc_barrier(vm, (GCObject*)f, v_ptrv(f->slots));  // 首建边屏障（同实例 attrs 的 B2）
+        }
+        dict_set_str(vm, f->slots, (Str*)v_ptr(pname.get()), code);
         return code;
       }
       if (f->attrs && dict_get_str(vm, f->attrs, name, &fav)) return fav;
@@ -4253,6 +4275,7 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
   // attrs 是裸 Dict*：dict_find_index_str 在 generic 字典上会跑用户 __eq__，期间脚本可
   // 把 __dict__ 整体替换。旧实现拿旧下标直接写 in->attrs，新字典可能 entries==nullptr。
   // 这里 pin 住探测时的字典，探测后复核仍是同一字典/同一条目；变化则重试或走原子 set。
+  LocalPin lpv(vm, v);
   for (uint32_t tries = 0; tries < 64; tries++) {
     in = IN();
     if (!in->attrs) {
@@ -4275,6 +4298,7 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
     }
     dict_set_str(vm, dnow, name, v);
     in = IN();
+    dnow = (Dict*)v_ptr(pd.get());
     if (in->attrs == dnow) {
       in->attrs_version++;  // 形状变化（新键插入）：IC/迭代器失效
       return;
@@ -4331,8 +4355,10 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
         Type* owner = nullptr;
         Value hook = type_find_attr_owner(vm, in->type, pyl_str_c(vm, "__setattr__"), &owner);
         if (owner && owner != vm.object_type) {
+          LocalPin lpv(vm, v);
+          Value bound_hook = bind_setattro_hook(vm, obj, in, hook);
           Value args[2] = {v_ptrv(name), v};
-          pyl_call(vm, bind_setattro_hook(vm, obj, in, hook), args, 2);  // 返回值忽略；pyl_call 入口即挂根，nopin
+          pyl_call(vm, bound_hook, args, 2);  // 返回值忽略；pyl_call 入口即挂根，nopin
           return;
         }
       }
@@ -4444,12 +4470,16 @@ void pyl_inst_delattr_generic(VM& vm, Value obj, Str* name) {
   }
   // 同 setattr：generic attrs 的 __eq__ 可替换 __dict__；pin 住探测字典并复核。
   // shape 快速模式的删除一律先物化（删除是冷路径；复用字典删除的完整语义）。
+  LocalPin lpobj(vm, obj);
   if (!in->attrs && in->shape) pyl_inst_materialize(vm, obj);
   for (uint32_t tries = 0; tries < 64; tries++) {
+    in = (Instance*)v_ptr(obj);
     if (!in->attrs) break;
     Dict* d0 = in->attrs;
     PinGuard pd(vm, v_ptrv(d0));
     bool deleted = dict_del_str(vm, d0, name);
+    in = (Instance*)v_ptr(obj);
+    d0 = (Dict*)v_ptr(pd.get());
     if (in->attrs != d0) continue;
     if (deleted) {
       in->attrs_version++;  // 形状变化（删除）：IC/迭代器失效
@@ -4787,6 +4817,7 @@ static void list_del_slice(VM& vm, List* l, Slice* sl) {
 // 赋值源：bytes 族整段快路径 / int 迭代（元素 0..255；跨迭代挂根）
 static void bytearray_assign_slice(VM& vm, Value selfv, Slice* sl, Value val) {
   PinGuard pb(vm, selfv);  // bytearray 可搬：迭代/取值回调里会跑 GC
+  Rooted<Slice*> rsl(vm, sl);
   auto B = [&]() -> ByteArray* { return (ByteArray*)v_ptr(pb.get()); };
   uint32_t vlen;
   ByteArray* tmp = nullptr;  // 迭代物化（bytes 族路径为 null，直读源）
@@ -4814,7 +4845,7 @@ static void bytearray_assign_slice(VM& vm, Value selfv, Slice* sl, Value val) {
   }
   // 区间在右值物化之后按目标当前长度计算（同 list_assign_slice）：生成器回调里改了目标，不能再按陈旧的 lo/hi 写回
   int64_t lo, hi, st;
-  slice_bounds(vm, (int64_t)B()->size, sl, &lo, &hi, &st);
+  slice_bounds(vm, (int64_t)B()->size, rsl.get(), &lo, &hi, &st);
   if (st == 1 && hi < lo) hi = lo;  // 同 list_assign_slice：空正向区间按插入处理
   if (st == 1) {  // 连续区间替换：长度可变
     uint32_t n = B()->size;
@@ -4913,12 +4944,14 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
         pyl_error(vm, EXC_TYPE, "tuple indices must be integers or slices, not %s", pyl_type_name(vm, key));
       }
       case T_DICT: {
+        LocalPin lpk(vm, key);
         Value out;
         if (dict_get(vm, (Dict*)o, key, &out)) return out;
         Str* r = pyl_repr(vm, key);
         pyl_error(vm, EXC_KEY, "%s", r->data);
       }
       case T_MAPPINGPROXY: {  // 只读视图：下标读转发底层字典（语义同 T_DICT）
+        LocalPin lpk(vm, key);
         Value out;
         if (dict_get(vm, ((MappingProxy*)o)->d, key, &out)) return out;
         Str* r = pyl_repr(vm, key);
@@ -5079,6 +5112,7 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
         const pyl_obj_hooks* hk = po->hooks;
         if (!hk || !PYL_OBJ_HAS(hk, getitem) || !hk->getitem)
           pyl_error(vm, EXC_TYPE, "'%s' object is not subscriptable", pyl_type_name(vm, obj));
+        LocalPin lpk(vm, key);
         int err = 0;
         Value r = pyl_ext_hook_getitem(vm, po, key, &err);
         if (err) {
@@ -5129,6 +5163,7 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
 
 static void arr_assign_slice_impl(VM& vm, Value selfv, Slice* sl, Value val) {
   PinGuard pa(vm, selfv);  // array 可搬：迭代/编码回调里会跑 GC，裸指针每轮重取
+  Rooted<Slice*> rsl(vm, sl);
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   uint8_t isz = arr_itemsize(A());
   if (!(v_is_ptr(val) && v_ptr(val)->tt == T_ARRAY && ((Array*)v_ptr(val))->tc == A()->tc)) {
@@ -5142,7 +5177,7 @@ static void arr_assign_slice_impl(VM& vm, Value selfv, Slice* sl, Value val) {
       list_push(vm, src, out);
     }
     int64_t lo, hi, st;
-    slice_bounds(vm, (int64_t)A()->size, sl, &lo, &hi, &st);
+    slice_bounds(vm, (int64_t)A()->size, rsl.get(), &lo, &hi, &st);
     if (st == 1 && hi < lo) hi = lo;  // 同 list_assign_slice：空正向区间按插入处理
     if (st == 1) {
       int64_t n_old = hi - lo;
@@ -5315,7 +5350,7 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
       if (m->ndim == 0) {  // 0 维：... 或 → 写单元素
         if (mv_is_ellipsis(vm, key) ||
             (v_is_ptr(key) && v_ptr(key)->tt == T_TUPLE && ((Tuple*)v_ptr(key))->len == 0)) {
-          mv_setitem_pack(vm, m, (uint8_t*)m->data, v);
+          mv_setitem_pack(vm, obj, 0, v);
           return;
         }
         pyl_error(vm, EXC_TYPE, "invalid indexing of 0-dim memory");
@@ -5340,14 +5375,15 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
           if (tk->len > m->ndim)
             pyl_error(vm, EXC_TYPE, "cannot index %d-dimension view with %u-element tuple",
                       (int)m->ndim, tk->len);
-          uint8_t* p = (uint8_t*)m->data;
-          for (uint32_t i = 0; i < tk->len; i++) {
+          LocalPin lpm(vm, obj), lpk(vm, key);
+          ptrdiff_t off = 0;
+          for (uint32_t i = 0; i < ((Tuple*)v_ptr(key))->len; i++) {
             int64_t di;
-            if (!v_as_int64(vm, tk->items[i], &di))
+            if (!v_as_int64(vm, ((Tuple*)v_ptr(key))->items[i], &di))
               pyl_error(vm, EXC_TYPE, "memoryview: invalid slice key");
-            p += mv_dim_offset(vm, m, di, (int)i);
+            off += mv_dim_offset(vm, (MemView*)v_ptr(obj), di, (int)i);
           }
-          mv_setitem_pack(vm, m, p, v);
+          mv_setitem_pack(vm, obj, off, v);
           return;
         }
         pyl_error(vm, EXC_TYPE, "memoryview: invalid slice key");
@@ -5356,7 +5392,7 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
         if (m->ndim != 1)
           pyl_error(vm, EXC_NOT_IMPL, "sub-views are not implemented");
         uint8_t* p = (uint8_t*)mv_elem_ptr(vm, m, idx, 0);
-        mv_setitem_pack(vm, m, p, v);
+        mv_setitem_pack(vm, obj, p - m->data, v);
         return;
       }
       if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE && m->ndim == 1) {
@@ -5508,6 +5544,7 @@ void pyl_delitem(VM& vm, Value obj, Value key) {
     if (o->tt == T_MEMVIEW)  // 视图不可删元素（CPython memory_ass_sub 同款文案）
       pyl_error(vm, EXC_TYPE, "cannot delete memory");
     if (o->tt == T_DICT) {
+      LocalPin lpk(vm, key);
       if (dict_del(vm, (Dict*)o, key)) return;
       Str* r = pyl_repr(vm, key);
       pyl_error(vm, EXC_KEY, "%s", r->data);
@@ -5662,6 +5699,7 @@ uint64_t pyl_len(VM& vm, Value v) {
 bool pyl_contains(VM& vm, Value item, Value container) {
   PYL_APICHECK_VALUE(vm, item, "pyl_contains.item");
   PYL_APICHECK_VALUE(vm, container, "pyl_contains.container");
+  LocalPin lp_item(vm, item), lp_cont(vm, container);
   if (v_is_ptr(container)) {
     GCObject* o = v_ptr(container);
     switch (o->tt) {
@@ -5683,10 +5721,10 @@ bool pyl_contains(VM& vm, Value item, Value container) {
           return dict_get(vm, v->d, item, &out);
         }
         if (v->kind == 1) {
-          // pyl_eq 可跑用户 __eq__（可能 del 该键并触发 GC）：条目值先拷出钉住再比较——
-          // 否则元素失去全部引用被回收，pyl_eq 的实例反射路径随后解引用陈旧 Value
           PinGuard pe(vm, VAL_NONE);
-          for (uint32_t i = 0; i < v->d->esize; i++) {  // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
+          for (uint32_t i = 0; ; i++) {
+            v = (DictView*)v_ptr(container);
+            if (!v->d->entries || i >= v->d->esize) break;
             if (v->d->entries[i].k == VAL_UNDEF) continue;
             Value ev = v->d->entries[i].v;
             pe.rebind(ev);
@@ -5700,8 +5738,9 @@ bool pyl_contains(VM& vm, Value item, Value container) {
         Tuple* t = (Tuple*)v_ptr(item);
         Value out;
         if (!dict_get(vm, v->d, t->items[0], &out)) return false;
-        PinGuard po(vm, out);  // pyl_eq 可跑用户 __eq__/GC：取出的值在调用窗内保活（实参同行）
-        return pyl_eq(vm, out, t->items[1]);
+        PinGuard po(vm, out);
+        t = (Tuple*)v_ptr(item);
+        return pyl_eq(vm, po.get(), t->items[1]);
       }
       case T_LIST: {
         List* l = (List*)o;
@@ -5781,8 +5820,9 @@ bool pyl_contains(VM& vm, Value item, Value container) {
         return ((__int128)r->start - (__int128)i) % (-(__int128)r->step) == 0;
       }
       case T_ARRAY: {
-        Array* a = (Array*)o;
-        for (uint32_t i = 0; i < a->size; i++) {
+        for (uint32_t i = 0; ; i++) {
+          Array* a = (Array*)v_ptr(container);
+          if (i >= a->size) break;
           if (arr_elem_eq(vm, a, i, item)) return true;
         }
         return false;
@@ -6136,6 +6176,7 @@ int pyl_cmp(VM& vm, Value a, Value b, uint32_t dst, uint8_t cmpop) {
   {
     Value x = payload_for_order(vm, a, true), y = payload_for_order(vm, b, true);
     if (v_is_ptr(x) && v_is_ptr(y) && v_ptr(x)->tt == T_SET && v_ptr(y)->tt == T_SET) {
+      LocalPin lpx(vm, x), lpy(vm, y);
       bool sub = pyl_set_subset(vm, x, y), sup = pyl_set_subset(vm, y, x);
       bool t = cmpop == 0 ? sub && !sup : cmpop == 1 ? sub : cmpop == 2 ? sup && !sub : sup;
       PYL_WB(vm, dst, t ? VAL_TRUE : VAL_FALSE);

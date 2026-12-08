@@ -13,6 +13,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #endif
 
 // 可选 ABI 版本探测符号（v2 表编译；宿主门放行 plugin ≤ host）
@@ -591,7 +592,7 @@ static pyl_value f_setfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     if ((i & 1023) == 0) api->gc_poll(vm);
     pyl_value v = api->getitem(vm, vals, api->new_int(vm, i), &err);
     if (err) api->raise(vm, "setfields_many: values read failed at %lld", (long long)i);
-    unsigned char* p = base + i * stride;
+    unsigned char* p = base + (size_t)i * (size_t)stride;
     if (kind == K_F32) {
       int ok = 0;
       double d = api->as_float(vm, v, &ok);
@@ -626,7 +627,7 @@ static pyl_value f_getfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->roots_push(vm, out);  // 批量读跨 gc_poll
   for (int64_t i = 0; i < n; i++) {
     if ((i & 1023) == 0) api->gc_poll(vm);
-    unsigned char* p = base + i * stride;
+    unsigned char* p = base + (size_t)i * (size_t)stride;
     switch (kind) {
       case K_I8: api->list_push(vm, out, api->new_int(vm, *(int8_t*)p)); break;
       case K_U8: api->list_push(vm, out, api->new_int(vm, *(uint8_t*)p)); break;
@@ -723,7 +724,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   void* av[65];
   int64_t ks[64];
   pyl_value argvs[64];
-  unsigned char scratch[64][16];        // 每参编组暂存（16B 足容纳最大标量）
+  _Alignas(16) unsigned char scratch[64][16];  // 每参编组暂存（16B 足容纳最大标量）
   unsigned char* cp_copies[64];         // char_p 实参的 C 拷贝（调用后释放）
   int ncp = 0;
 #define CT_CALL_UNPIN() do { api->roots_release(vm, rf); } while (0)
@@ -869,7 +870,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     return out;
   }
 
-  unsigned char rscratch[16];  // 8B 纪律（+余量）
+  _Alignas(16) unsigned char rscratch[16];  // 8B 纪律（+余量）
   memset(rscratch, 0, sizeof rscratch);
   ffi_call(&cif, (void (*)(void))(uintptr_t)faddr, rscratch, av);
   for (int j = 0; j < ncp; j++) free(cp_copies[j]);
@@ -890,7 +891,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
       size_t un = 0;
       char* u = ct_wchar_to_utf8(w, ct_wstrlen(w, 1 << 20), &un);
       if (!u) api->raise(vm, "call_function: out of memory");
-      pyl_value out = api->new_str(vm, u, un);
+      pyl_value out = ct_new_str_protected(api, vm, u, un, free, u);
       free(u);
       return out;
     }
@@ -961,7 +962,11 @@ typedef struct {
   pyl_value wrapper;    // 脚本侧分派器（fn(callable, raw_list) → raw_ret）
   pyl_value box;        // 本盒自身的值（f_make_closure 建盒后立即写入；回调期间按它钉住）
   int32_t root_slot;
+#ifdef _WIN32
   uint32_t owner_tid;
+#else
+  pthread_t owner_tid;
+#endif
   int32_t nfixed_specs;
   int64_t rspec;
   int64_t aspecs[64];
@@ -973,7 +978,6 @@ static void ct_clo_free(void* self) {
   if (c->api) {
     c->api->handle_release(c->vm, c->callable);
     c->api->handle_release(c->vm, c->wrapper);
-    c->api->handle_release(c->vm, c->box);
   }
   if (c->root_slot >= 0) ct_clo_free_push(c->st, (uint32_t)c->root_slot);
   if (c->clo) ffi_closure_free(c->clo);
@@ -1021,7 +1025,6 @@ static int ct_clo_run_protected(pyl_vm* vm, void* ud) {
   CtCloRunCtx* x = (CtCloRunCtx*)ud;
   const pyl_ApiV1* api = x->c->api;
   uint32_t rf = api->roots_mark(vm);
-  api->roots_push(vm, x->c->box);       // 本盒在回调期间不可回收
   api->roots_push(vm, x->c->callable);
   api->roots_push(vm, x->c->wrapper);
   ct_clo_run(x->c, x->ret, x->args);
@@ -1040,7 +1043,11 @@ static void ct_clo_bind(ffi_cif* cif, void* ret, void** args, void* ud) {
     return;
   }
 #else
-  // POSIX：pthread_self 比对需存 pthread_t；v1 以"插件限本 VM 线程"契约近似（文档明示）
+  if (!pthread_equal(pthread_self(), c->owner_tid)) {
+    fprintf(stderr, "ctypes: callback invoked from foreign thread (unsupported) "
+                    "— returning zero\n");
+    return;
+  }
 #endif
   pyl_vm* vm = c->vm;
   CtCloRunCtx cx = {c, ret, args};
@@ -1188,7 +1195,7 @@ static void ct_clo_run(CtClo* c, void* ret, void** args) {
       break;
     }
     case K_U64: { uint64_t u = api->as_int_u64(vm, out, &ok2); if (ok2) *(uint64_t*)ret = u; break; }
-    case K_PTR: { uint64_t u = api->as_int_u64(vm, out, &ok2); if (ok2) *(uintptr_t*)ret = (uintptr_t)u; break; }
+    case K_PTR: case K_CP: case K_WCP: { uint64_t u = api->as_int_u64(vm, out, &ok2); if (ok2) *(uintptr_t*)ret = (uintptr_t)u; break; }
     default: {
       int64_t x = api->as_int(vm, out, &ok2);
       if (ok2) *(ffi_sarg*)ret = (ffi_sarg)x;
@@ -1288,8 +1295,12 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   memcpy(c->aspecs, aspecs, (size_t)n * sizeof(int64_t));
 #ifdef _WIN32
   c->owner_tid = GetCurrentThreadId();
+#else
+  c->owner_tid = pthread_self();
 #endif
   if (ffi_prep_cif(&c->cif, FFI_DEFAULT_ABI, n, rt, c->at_owns) != FFI_OK) {
+    api->handle_release(vm, c->callable);
+    api->handle_release(vm, c->wrapper);
     free(c);
     api->raise(vm, "make_closure: ffi_prep_cif failed");
   }
@@ -1298,12 +1309,16 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   c->clo = ffi_closure_alloc(sizeof(ffi_closure), &code);
   if (!c->clo || !code) {
     if (c->clo) ffi_closure_free(c->clo);
+    api->handle_release(vm, c->callable);
+    api->handle_release(vm, c->wrapper);
     free(c);
     api->raise(vm, "make_closure: ffi_closure_alloc failed");
   }
   c->code = code;
   if (ffi_prep_closure_loc(c->clo, &c->cif, ct_clo_bind, c, code) != FFI_OK) {
     ffi_closure_free(c->clo);
+    api->handle_release(vm, c->callable);
+    api->handle_release(vm, c->wrapper);
     free(c);
     api->raise(vm, "make_closure: ffi_prep_closure_loc failed");
   }
@@ -1319,8 +1334,7 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     }
   }
   pyl_value box = ct_new_obj_protected(api, vm, &g_clo_hooks, c, ct_clo_free, c);
-  c->box = box;  // 建盒之后、任何回调之前写入（此间无 GC 点可触发回调）
-  api->handle_retain_slot(vm, &c->box);
+  c->box = PYL_NONE;
   // box → new_list → list_push 之间只有分配、无 GC 安全点
   pyl_value out = api->new_list(vm);
   api->list_push(vm, out, box);

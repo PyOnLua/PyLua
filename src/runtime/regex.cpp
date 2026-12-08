@@ -1503,6 +1503,7 @@ static Value make_match(VM& vm, Regex* re, Value subject, const int32_t* caps,
 static Value re_do_match(VM& vm, Regex* re, Value subj, int mode, uint32_t pos, uint32_t endpos) {
   const RegexProg* prog = (const RegexProg*)re->prog;
   SubjV sv = subj_view(vm, subj, "subject");
+  if (endpos > sv.n) endpos = sv.n;
   if (pos > endpos || pos > sv.n) return VAL_NONE;
   SubjV view{sv.p, endpos, sv.is_b};
   std::vector<int32_t> caps(2 * (prog->ngroups + 1));
@@ -1701,6 +1702,8 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   subj_check_mix(vm, re, ARG(2));
   if (!fn_repl) subj_check_mix(vm, re, repl);  // 字面 repl 须与 pattern 同型
   Value subj = ARG(2);
+  LocalPin lpsubj(vm, subj);
+  int64_t count = opt_int(vm, args_base, nargs, kw, 3, "count");
   SubjV sv = subj_view(vm, subj, "subject");
   // 主题是 bytearray 且替换是回调
   if (fn_repl && v_is_ptr(subj) && v_ptr(subj)->tt == T_BYTEARRAY) {
@@ -1710,12 +1713,10 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   SubjV rv = fn_repl ? SubjV{nullptr, 0, sv.is_b} : subj_view(vm, repl, "repl");
   // count 在位置 3 或关键字；flags 在位置 4（模块级 pattern, repl, string, count, flags）
-  int64_t count = opt_int(vm, args_base, nargs, kw, 3, "count");
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);  // put 的 OOM/用户异常窗——longjmp 出口兜底；多路径出口自动摘登记
   uint32_t last = 0, done = 0;
-  s.pin(subj);
   RootScope::Slot pin_m = s.slot(VAL_NONE);
   re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t ng) -> bool {
     // 0 = 不限；负数 = 零次（同 rn_split）。已达上限：余下主串由循环后的 tail 拼回——停止扫描
@@ -1745,7 +1746,7 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
           while (j < rv.n && rv.p[j] != '>') {
             char d = rv.p[j];
             if (d < '0' || d > '9') { digits = false; break; }
-            g = g * 10 + (uint32_t)(d - '0');
+            if (g <= 1000000u) g = g * 10 + (uint32_t)(d - '0');
             anyd = true;
             j++;
           }
@@ -1820,8 +1821,9 @@ static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Regex* re = (Regex*)v_ptr(rev);
   subj_check_mix(vm, re, ARG(1));
   Value subj = ARG(1);
-  SubjV sv = subj_view(vm, subj, "subject");
+  LocalPin lpsubj(vm, subj);
   int64_t maxsplit = opt_int(vm, args_base, nargs, kw, 2, "maxsplit");
+  SubjV sv = subj_view(vm, subj, "subject");
   List* out = pyl_new_list(vm);
   s.pin(v_ptrv(out));
   RootScope::Slot pin_it = s.slot(VAL_NONE);

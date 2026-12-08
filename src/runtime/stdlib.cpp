@@ -1755,11 +1755,14 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       ctx.has_default = true;
       pdef.rebind(v);
     }
+    Value kwv = v_ptrv(kw);
+    LocalPin lp_kw(vm, kwv);
     if (dict_get_str(vm, kw, pyl_str_c(vm, "indent"), &v) && !v_is_none(v)) {
       int64_t n;
       if (!v_as_int64(vm, v, &n) || (n != 2 && n != 4))
         pyl_error(vm, EXC_VALUE, "indent must be None, 2 or 4 (yyjson flag form)");
       wflg |= n == 2 ? YYJSON_WRITE_PRETTY_TWO_SPACES : YYJSON_WRITE_PRETTY;
+      kw = (Dict*)v_ptr(kwv);
     }
     if (dict_get_str(vm, kw, pyl_str_c(vm, "ensure_ascii"), &v)) {
       // CPython 收 bool；此处宽松收 truthy——False/None 即关转义
@@ -2578,8 +2581,10 @@ static Value os_open_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
 #ifdef _WIN32
   int fl = (int)flags;
   if (!(fl & (_O_BINARY | _O_TEXT))) fl |= _O_BINARY;  // CPython Windows 缺省二进制
-  std::wstring wp = path_wide(path);
-  fd = _wopen(wp.c_str(), fl, (int)mode);
+  {
+    std::wstring wp = path_wide(path);
+    fd = _wopen(wp.c_str(), fl, (int)mode);
+  }
 #else
   fd = ::open(path->data, (int)flags, (mode_t)mode);
 #endif
@@ -2671,7 +2676,12 @@ static Value os_fdopen_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
 #endif
     pyl_os_error(vm, errno, nullptr);
   }
-  return v_ptrv(pyl_new_file(vm, fp, writable, binary, nullptr, nullptr, nullptr, mode_s));
+  struct FileHold { FILE* fp = nullptr; ~FileHold() { if (fp) fclose(fp); } };
+  FileHold fh{fp};
+  CxxGuard<FileHold> gfh(vm, &fh);
+  Value fv = v_ptrv(pyl_new_file(vm, fp, writable, binary, nullptr, nullptr, nullptr, mode_s));
+  fh.fp = nullptr;
+  return fv;
 }
 // os.path（Module 子对象）
 static fs::path osp_path(Str* p) {

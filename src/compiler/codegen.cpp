@@ -1622,7 +1622,9 @@ struct Codegen {
           fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("format"))));
           fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
           fs->emit(mk_iABx(OP_LOADK, f + 2, fs->kstr(fs->intern_c(""))));
-          fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+          if (f + 3 > fs->nregs.peak) fs->nregs.peak = f + 3;
+          if (f + 3 > fs->nregs.session) fs->nregs.session = f + 3;
+          fs->emit(mk_iABC(OP_CALL, f, 3, 0));
           v = f;
           fs->nregs = f + 1;
         }
@@ -1779,7 +1781,7 @@ struct Codegen {
       Op op = (Op)i_op(code[(size_t)i]);
       int32_t off;
       if (op == OP_JMP) off = i_sj(code[(size_t)i]);
-      else if (op == OP_JMPF || op == OP_JMPT || op == OP_FORPREP || op == OP_FORLOOP)
+      else if (op == OP_JMPF || op == OP_JMPT || op == OP_FORPREP)
         off = i_sbx(code[(size_t)i]);
       else continue;
       int64_t orig = i + 1 + off;
@@ -1798,7 +1800,7 @@ struct Codegen {
         if (noff < -(1ll << 24) || noff >= (1ll << 24)) continue;
         code[(size_t)i] = mk_iJ(OP_JMP, (int32_t)noff);
       } else {
-        if (noff < -(1ll << 16) || noff >= (1ll << 16)) continue;
+        if (noff < -SBX_BIAS || noff > SBX_BIAS + 1) continue;
         code[(size_t)i] = mk_iAsBx(op, (int)i_a(code[(size_t)i]), (int32_t)noff);
       }
     }
@@ -4218,6 +4220,7 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
   Node* mod = ps.parse_module();
   // 吞错族根治——子解析失败但语句节点非空返回（如 return *）时 err 已置位
   if (!mod || ps.err.msg.size()) {
+    vm.compile_roots_n = 0;
     vm.gc.freeze--;
     vm.recover = dz_saved;
     // 列取失败点 token（错误路径即时返回，ps.p 即停在该 token）
@@ -4231,11 +4234,13 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
   CxxGuard<Codegen> gcg(vm, &cg);
   Proto* p = cg.compile_toplevel(mod, modname ? modname : "__main__");
   if (!p || cg.err.msg.size()) {
+    vm.compile_roots_n = 0;
     vm.gc.freeze--;
     vm.recover = dz_saved;
     syn_diag(vm, src, len, chunk, cg.err.line, 0, cg.err.msg);  // codegen 错误仅行号
     return nullptr;
   }
+  vm.compile_roots_n = 0;
   vm.gc.freeze--;
   vm.recover = dz_saved;
   return p;

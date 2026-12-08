@@ -97,6 +97,8 @@ struct LruSlotRollback {
 // precall 的 T_LRU 分派目标：func_idx 槽 = wrapper（栈根），实参自 func_idx+1
 Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
   LruCache* c = (LruCache*)v_ptr(vm.co->stack[func_idx]);
+  Value kwv = kw ? v_ptrv(kw) : VAL_NONE;
+  LocalPin lpkw(vm, kwv);
   Value key = lru_make_key(vm, func_idx + 1, nargs, kw, c->typed != 0);
   LocalPin lpkey(vm, key);        // 键元组跨 map 插入/用户 __hash__ 重入自动更新
   Value out;
@@ -111,6 +113,7 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
     }
   }
   c->misses++;
+  kw = v_is_ptr(kwv) ? (Dict*)v_ptr(kwv) : nullptr;
   if (c->maxsize == 0)  // maxsize=0：CPython 不缓存任何结果（旧版总会留下 1 项）
     return pyl_call_kw(vm, c->fn, vm.co->stack + func_idx + 1, (uint32_t)nargs, kw);
   Value r = pyl_call_kw(vm, c->fn, vm.co->stack + func_idx + 1, (uint32_t)nargs, kw);
@@ -133,7 +136,7 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
     if (c->free_head >= 0) c->slots[c->free_head].prev = victim;
     c->free_head = victim;
     c->count--;
-    dict_del(vm, c->map, vkey);
+    dict_del(vm, c->map, pvkey.get());
     Value exist;
     if (dict_get(vm, c->map, key, &exist)) return r;
   }
@@ -149,7 +152,7 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
   c->slots[slot].next = -1;
   c->slots[slot].key = key;
   c->slots[slot].val = r;
-  LruSlotRollback rb{c, slot, key};
+  LruSlotRollback rb{c, slot, VAL_UNDEF};
   CxxGuard<LruSlotRollback> grb(vm, &rb);
   // 槽位数组不被 GC 遍历持有者单独登记：老年代缓存写幼年键/值须补写屏障（否则下轮 minor 误收）
   gc_barrier(vm, (GCObject*)c, key);
