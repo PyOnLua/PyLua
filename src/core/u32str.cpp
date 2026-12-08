@@ -50,10 +50,65 @@ U32Str* pyl_new_u32str(VM& vm, const uint32_t* cps, uint32_t n) {
 }
 
 U32Str* pyl_u32str_from_str(VM& vm, Str* s) {
+  // ASCII：码点数==字节数，hash 与 str 的 UTF-8 字节 hash 同口径——免解码、免重编码
+  if (s->h.marked & GC_ASCII) {
+    U32Str* u = pyl_u32str_alloc(vm, s->len);
+    const uint8_t* p = (const uint8_t*)s->data;
+    for (uint32_t i = 0; i < s->len; i++) u->data[i] = p[i];
+    u->len = s->len;
+    u->hash = str_hash_lazy(s);
+    return u;
+  }
+  // 非 ASCII：精确容量仍需一次 cplen 预扫（用 s->len 当上界会 4× 浪费对象内存）；
+  // 解码与 hash 合并在一趟里：输入是规范 UTF-8 时直接对原始字节做 FNV（与 finalize 同值），
+  // 出现非规范/非法序列（会被解码成 U+FFFD）才回退 finalize 按码点重编码。
   uint32_t n = pyl_str_cplen(s);
   U32Str* u = pyl_u32str_alloc(vm, n);
-  pyl_u32str_finalize(u, u32_decode_str(s, u->data, n));  // 容量取 n（非 u->len——alloc 已清零）
+  const uint8_t* p = (const uint8_t*)s->data;
+  uint32_t len = s->len, i = 0, w = 0;
+  uint64_t h = 1469598103934665603ull;
+  bool canonical = true;
+  while (i < len && w < n) {
+    uint32_t adv;
+    uint32_t cp = pyl_utf8_get(p + i, len - i, &adv);
+    uint32_t cl = cp < 0x80 ? 1u : cp < 0x800 ? 2u : cp < 0x10000 ? 3u : 4u;
+    if (cl != adv) canonical = false;
+    if (canonical)
+      for (uint32_t k = 0; k < adv; k++) { h ^= p[i + k]; h *= 1099511628211ull; }
+    u->data[w++] = cp;
+    i += adv;
+  }
+  u->len = w;
+  if (canonical) {
+    u->hash = (uint32_t)(h ^ (h >> 32));
+  } else {
+    u->hash = 0;
+    pyl_u32str_finalize(u, w);
+  }
   return u;
+}
+
+// 单码点 u32str：0..127 走 VM 缓存（迭代/下标热路径不再每次分配）
+U32Str* pyl_u32str_char(VM& vm, uint32_t cp) {
+  if (cp < 128) {
+    U32Str*& slot = vm.small_cp_strs[cp];
+    if (!slot) {
+      slot = pyl_new_u32str(vm, &cp, 1);
+      if (vm.small_cp_strs_hi < cp + 1) vm.small_cp_strs_hi = cp + 1;
+    }
+    return slot;
+  }
+  return pyl_new_u32str(vm, &cp, 1);
+}
+
+// UTF-8 字节数（现算；用于 _byte_len 与 encode 直写）
+uint32_t u32str_utf8_byte_len(U32Str* u) {
+  uint32_t bytes = 0;
+  for (uint32_t i = 0; i < u->len; i++) {
+    uint32_t cp = u->data[i];
+    bytes += cp < 0x80 ? 1u : cp < 0x800 ? 2u : cp < 0x10000 ? 3u : 4u;
+  }
+  return bytes;
 }
 
 Str* pyl_u32str_to_str(VM& vm, U32Str* u) {
@@ -70,6 +125,11 @@ Str* pyl_u32str_to_str(VM& vm, U32Str* u) {
   s->hash = u->hash;
   s->h.marked |= GC_HASH_OK;
   if (ascii) s->h.marked |= GC_ASCII;
+  if (ascii) {  // 全 ASCII：字节数==码点数，窄化直写，免每字符 utf8_enc
+    for (uint32_t i = 0; i < u->len; i++) s->data[i] = (char)u->data[i];
+    s->data[bytes] = 0;
+    return s;
+  }
   uint32_t w = 0;
   for (uint32_t i = 0; i < u->len; i++)
     w += pyl_utf8_enc(s->data + w, u->data[i]);
@@ -131,6 +191,11 @@ U32Str* pyl_u32str_slice(VM& vm, U32Str* u, int64_t lo, int64_t hi, int64_t st) 
     }
   }
   U32Str* out = pyl_u32str_alloc(vm, cnt);
+  if (st == 1 && cnt && lo >= 0 && (uint64_t)lo + cnt <= (uint64_t)u->len) {
+    memcpy(out->data, u->data + lo, (size_t)cnt * 4);  // 步长 1（常见）：整块拷贝
+    pyl_u32str_finalize(out, cnt);
+    return out;
+  }
   uint32_t w = 0;
   for (uint32_t k = 0; k < cnt; k++) {
     int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
@@ -148,6 +213,10 @@ int u32str_cmp(U32Str* a, U32Str* b) {
 }
 
 bool u32str_eq_str(U32Str* u, Str* s) {
+  // hash 先判：u32str 的 hash 与同文本 str 的 UTF-8 字节 hash 同口径，异 hash 必不等，
+  // 省掉"首字符就不同"时的整串 cplen 扫描。（非法 UTF-8 上"容错解码后相等"与 hash 本就不一致，
+  // 此处以 hash 为准——与 dict/set 跨型键的实际行为一致。）
+  if (u->hash != str_hash_lazy(s)) return false;
   if (u->len != pyl_str_cplen(s)) return false;
   const uint8_t* p = (const uint8_t*)s->data;
   uint32_t i = 0;

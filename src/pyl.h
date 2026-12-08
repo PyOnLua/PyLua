@@ -843,6 +843,8 @@ struct VM {
   uint8_t scratch_i;
   Str* small_int_strs[8208];
   uint32_t small_int_strs_hi;  // 已用槽上界（-16..8191 缓存；GC 根扫描只扫 [0,hi)）
+  U32Str* small_cp_strs[128];  // 0..127 单码点 u32str 缓存（迭代/下标免分配；GC 根扫描只扫 [0,hi)）
+  uint32_t small_cp_strs_hi;
   Str* reserved[RID_COUNT];
   uint32_t type_dict_epoch;
   uint8_t ic_epoch;              // IC 填充代际（0=空；仅 255 回绕时整体清空，搬迁不再变）
@@ -1063,6 +1065,9 @@ U32Str* pyl_u32str_alloc(VM& vm, uint64_t n);                          // 分配
 void    pyl_u32str_finalize(U32Str* u, uint32_t n);                    // 收尾：len=n + hash（UTF-8 字节 FNV）
 U32Str* pyl_u32str_from_str(VM& vm, Str* s);                            // str → u32str（容错解码，同 len(s)/s[i] 口径）
 Str*    pyl_u32str_to_str(VM& vm, U32Str* u);                           // u32str → str（新建非驻留 Str；hash 同值）
+U32Str* pyl_u32str_char(VM& vm, uint32_t cp);                           // 单码点 u32str（0..127 走 VM 缓存）
+uint32_t u32str_utf8_byte_len(U32Str* u);                               // UTF-8 字节数（现算，不缓存）
+bool    pyl_codec_is_utf8(const Str* enc);                              // codec：编码名归一后是否 UTF-8
 U32Str* pyl_u32str_concat(VM& vm, U32Str* a, U32Str* b);                // u + u
 U32Str* pyl_u32str_concat_mix(VM& vm, Value a, Value b);                // u + s / s + u（提升）
 U32Str* pyl_u32str_repeat(VM& vm, U32Str* u, int64_t n);                // u * n（n ≤ 0 → 空）
