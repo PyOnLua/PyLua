@@ -774,7 +774,6 @@ struct PcallNativeCtx {
 };
 static void x_pcall_native_adapter(VM& vm, void* ud) {
   PcallNativeCtx* c = (PcallNativeCtx*)ud;
-  GcNativeBlock nb(vm);  // 插件原生回调执行期禁止搬迁
   c->fn((pyl_vm*)(void*)&vm, c->ud);
 }
 }  // namespace

@@ -2210,7 +2210,6 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
       // 返回值先写入扫描栈槽（co->stack[func_idx]）再收口，因此不会悬空。
       uint32_t roots0 = co->roots_n;
       Value r;
-      GcNativeBlock nb(vm);  // native 执行期禁止搬迁
       if (__builtin_expect(vm.mon != nullptr && vm.mon->profile_c_active != 0, 0)) {
         Proto* cp = vm.co->ci->proto;
         uint32_t coff = 0;
@@ -2846,14 +2845,18 @@ enter_loop:;
         }
         R(i_a(inst)) = out;
       } else if (dict_get_str(vm, vm.builtins, name, &out)) {
-        ic->key1 = ic_uid_key((GCObject*)env);
-        ic->key2 = (uintptr_t)name;
-        ic->ver1 = env->version;
-        ic->ver2 = vm.builtins->version;
-        ic->val = out;
-        ic->kind = 3;
-        ic_fill(vm, ic);
-        gc_barrier(vm, (GCObject*)proto, out);
+        // env 可为空（upvals[0] 未绑定字典）：上方查找已按空处理，回填 IC 也必须跳过，
+        // 否则 ic_uid_key/env->version 直接解引用空指针。
+        if (env) {
+          ic->key1 = ic_uid_key((GCObject*)env);
+          ic->key2 = (uintptr_t)name;
+          ic->ver1 = env->version;
+          ic->ver2 = vm.builtins->version;
+          ic->val = out;
+          ic->kind = 3;
+          ic_fill(vm, ic);
+          gc_barrier(vm, (GCObject*)proto, out);
+        }
         R(i_a(inst)) = out;
       } else {
         pyl_error(vm, EXC_NAME, "name '%s' is not defined", name->data);
@@ -3632,8 +3635,7 @@ enter_loop:;
           if (vm.co->stack_top < fi + nargs + 2)
             stack_raise_top(vm.co, fi + nargs + 2, fi + 1 + nargs);
           uint32_t roots0 = vm.co->roots_n;
-          GcNativeBlock nb(vm);  // native 执行期禁止搬迁
-          Value r = ((Native*)co_)->fn(vm, fi + 1, (int)nargs, nullptr);
+              Value r = ((Native*)co_)->fn(vm, fi + 1, (int)nargs, nullptr);
           vm.co->roots_n = roots0;
           vm.co->stack[fi] = r;
           gc_safepoint_blocked(vm);
@@ -3669,8 +3671,7 @@ enter_loop:;
               // 被调槽换成被调的原生函数（与上面脚本函数分支同序）
               vm.co->stack[fi] = b->func;
               uint32_t roots0 = vm.co->roots_n;
-              GcNativeBlock nb(vm);  // native 执行期禁止搬迁
-              Value r = ((Native*)f2)->fn(vm, fi + 1, (int)nargs + 1, nullptr);
+                      Value r = ((Native*)f2)->fn(vm, fi + 1, (int)nargs + 1, nullptr);
               vm.co->roots_n = roots0;
               vm.co->stack[fi] = r;
               gc_safepoint_blocked(vm);
@@ -3814,8 +3815,7 @@ enter_loop:;
         stack_grow(vm, co, fi + nargs + 2 + 64);
         stack_raise_top(co, fi + nargs + 2, fi + 1 + nargs);  // +2 暂存槽清残留（同 precall）
         uint32_t roots0 = co->roots_n;
-        GcNativeBlock nb(vm);  // native 执行期禁止搬迁
-        Value nr;
+          Value nr;
         if (__builtin_expect(vm.mon != nullptr && vm.mon->profile_c_active != 0, 0)) {
           uint32_t coff = 0;
           if (proto && proto->code && pc > proto->code) coff = (uint32_t)(pc - proto->code) - 1;
@@ -4766,10 +4766,7 @@ int pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out) {
                       localpin_n0);
   }
   vm.recover = &jb;
-  {
-    GcNativeBlock nb(vm);  // native 执行期禁止搬迁
-    fn(vm, ud);  // 精确根：fn 内的临时根由调用方 native 帧 / 宿主 HandleScope 收口
-  }
+  fn(vm, ud);  // 精确根：fn 内的临时根由调用方 native 帧 / 宿主 HandleScope 收口
   vm.recover = saved;
   vm.err_pending = 0;
   pyl_gc_pause_exit_check(vm, pause_depth0, "pyl_pcall_native");

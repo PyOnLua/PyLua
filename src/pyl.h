@@ -635,7 +635,6 @@ struct GC {
   uint8_t young_child;           // 当前 traverse 的 holder 留下了幼年子对象（记忆集出列判据）
   uint8_t copy_allowed;          // 本次 minor 允许搬迁（exec_depth<=1 且无 native 帧）
   uint16_t exec_depth;           // pylV_execute 嵌套深度（顶层脚本=1；用户回调=2）
-  uint16_t native_block;         // 正在执行 native 函数/插件回调：禁止搬迁
   uint16_t move_freeze;          // C++ 引导/宿主临界段：只收集不搬迁
   uint8_t force_move;            // full GC 显式强制搬迁（STW；调用方须遵守精确根契约）
   uint32_t nrs_moved;            // 累计复制到 to-space 次数
@@ -913,13 +912,6 @@ struct VM {
 
 // ---- 核心 API（对象构造 / 值语义） ----
 // native 函数/插件回调执行期禁止搬迁（长跳转跳过析构时计数泄漏只会更保守，安全）。
-struct GcNativeBlock {
-  GC* g;
-  explicit GcNativeBlock(VM& vm) : g(&vm.gc) { g->native_block++; }
-  ~GcNativeBlock() { if (g->native_block) g->native_block--; }
-  GcNativeBlock(const GcNativeBlock&) = delete;
-  GcNativeBlock& operator=(const GcNativeBlock&) = delete;
-};
 VM*   vm_create(void* (*alloc_fn)(void*, void*, size_t, size_t) = nullptr, void* alloc_ud = nullptr);
 void  vm_destroy(VM* vm);
 // NotImplemented 判定：dunder 返回值是否为 NotImplemented 单例（prelude 未跑恒假）

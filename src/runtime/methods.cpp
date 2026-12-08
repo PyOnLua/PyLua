@@ -2913,11 +2913,14 @@ static Value m_bl_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
     uint32_t next = i + 1;
     if (c == '\r' && next < len && d[next] == '\n') next++;
     if (keep) {
-      std::vector<uint8_t> buf;
-      buf.resize((size_t)(end - start) + (size_t)(next - i));
-      memcpy(buf.data(), d + start, end - start);
-      memcpy(buf.data() + (end - start), d + i, next - i);
-      list_push(vm, out, bl_ret(vm, self, buf.data(), (uint32_t)buf.size()));
+      // keepends：两段拼一行。用 GC 登记的 StrBuf（SbGuard 兜 longjmp），避免 vector 在
+      // list_push/bl_ret 的 OOM 长跳路径上泄漏。
+      StrBuf sb;
+      sb.init();
+      SbGuard sbg(vm, sb);
+      sb.put(vm, (const char*)d + start, end - start);
+      sb.put(vm, (const char*)d + i, next - i);  // 原行终止符（CRLF 两字节）
+      list_push(vm, out, bl_ret(vm, self, (const uint8_t*)sb.p, sb.len));
     } else {
       list_push(vm, out, bl_ret(vm, self, d + start, end - start));
     }
@@ -3479,7 +3482,6 @@ static Value method_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) 
     pyl_error(vm, EXC_TYPE, "descriptor '%s' of '%s' object is not bound", nm, payload_owner(vm, kind));
   PinGuard pi(vm, self);
   vm.co->stack[args_base] = p;
-  GcNativeBlock nb(vm);  // native 执行期禁止搬迁
   return ((Native*)v_ptr(mv))->fn(vm, args_base, nargs, kw);
 }
 
