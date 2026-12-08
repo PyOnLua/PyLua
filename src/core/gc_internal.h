@@ -6,6 +6,9 @@
 
 namespace pyl {
 
+// GC::arr_flags 位（gc.cpp / gc_forensic.cpp 共用）
+enum : uint8_t { GC_F_GRAY_OVERFLOW = 1, GC_F_REM_OVERFLOW = 2 };
+
 // gc.cpp 定义：类型注册表名表（gc_register_type 填写；法证输出读取）
 extern const char* g_gc_names[T_COUNT];
 

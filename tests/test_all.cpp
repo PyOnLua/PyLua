@@ -553,6 +553,20 @@ static void test_host_native_owner_init() {
   CHECK(bad == 0);
 }
 
+// ClassBinder 不得缓存 Type::dict（可搬 T_DICT）：def_class 与后续 .def 之间发生 full GC
+// （force_move 复制幼年类型字典）后仍必须把成员注册进当前字典。
+static void test_classbinder_dict_gc() {
+  struct Probe2 {
+    int v;
+    int get() const { return v; }
+  };
+  pylua::Engine eng;
+  auto binder = eng.def_class<Probe2>("HostBinderGcProbe");
+  gc_full(eng.raw());  // 类字典此时可能被复制到老年代
+  binder.ctor<int>().def("get", &Probe2::get);
+  CHECK(eng.run_source("x = HostBinderGcProbe(7)\nassert x.get() == 7\n") == 0);
+}
+
 // pyl_add_path（v0.14）：宿主注入库路径——追加 sys.path 尾 + 字面查重 + import 命中
 static void test_add_path() {
   pylua::Engine eng;
@@ -4856,6 +4870,82 @@ static void test_plugin_type_vm_cycle() {
   mark("[ptcycle] done\n");
 }
 
+// new_object 失败窗口（2026-12-09 审核 P1）：宿主在“self/hooks 已挂、句柄尚未交付”
+// 的窗口 OOM 后必须清空 hooks/self，GC 不得再跑插件 free——否则与插件 on_fail 二次释放。
+// 真实 OOM 的 type 懒建/句柄表增长窗不可控，用宿主测试接缝精确注入一次失败。
+namespace pyl {
+void pyl_test_new_object_fail_next(const char* type_name);
+}
+
+namespace {
+struct NewObjProbe {
+  int frees;
+};
+static int g_probe_frees = 0;
+static void probe_free(void* self) {
+  NewObjProbe* p = (NewObjProbe*)self;
+  if (!p) return;
+  g_probe_frees++;
+  p->frees++;
+  free(p);
+}
+static const pyl_obj_hooks g_probe_hooks = {
+    sizeof(pyl_obj_hooks), "TestNewObjFail", nullptr, nullptr, probe_free,
+    0, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+struct NewObjCreateCtx {
+  const pyl_obj_hooks* hooks;
+  void* self;
+  pyl_value box;
+};
+static void newobj_create_cb(VM& vm, void* ud) {
+  NewObjCreateCtx* x = (NewObjCreateCtx*)ud;
+  x->box = pyl_ext_api_v1.new_object((pyl_vm*)(void*)&vm, x->hooks, x->self);
+}
+}  // namespace
+
+static void test_new_object_fail_cleanup() {
+  mark("[nofail] enter\n");
+  VM* vm = vm_create();
+  // 先成功建一个：Type 缓存就绪，并核对正常 free 路径（1 次）。
+  NewObjProbe* warm = (NewObjProbe*)calloc(1, sizeof *warm);
+  NewObjCreateCtx wctx{&g_probe_hooks, warm, PYL_NONE};
+  uint32_t wm = abi_frame_mark(*vm);
+  Value wout = VAL_NONE;
+  CHECK(pyl_pcall_native(*vm, newobj_create_cb, &wctx, &wout) == 0);
+  CHECK(g_probe_frees == 0);
+  abi_frame_release(*vm, wm);  // 模拟插件帧返回：临时句柄不再是根
+  gc_full(*vm);
+  gc_full(*vm);
+  CHECK(g_probe_frees == 1);
+
+  // 注入失败：宿主不得替插件释放（frees 仍 0），插件 on_fail 释放 1 次后，后续 GC
+  // 不得再回调 free（否则 g_probe_frees 变 2 或堆损坏）。
+  g_probe_frees = 0;
+  NewObjProbe* bad = (NewObjProbe*)calloc(1, sizeof *bad);
+  pyl_test_new_object_fail_next("TestNewObjFail");
+  NewObjCreateCtx bctx{&g_probe_hooks, bad, PYL_NONE};
+  Value err = VAL_NONE;
+  CHECK(pyl_pcall_native(*vm, newobj_create_cb, &bctx, &err) == 1);
+  CHECK(g_probe_frees == 0);
+  probe_free(bad);  // 插件侧 on_fail（与 ext 模块同款：先释放再重抛）
+  CHECK(g_probe_frees == 1);
+  gc_full(*vm);
+  gc_full(*vm);
+  CHECK(g_probe_frees == 1);
+
+  // 接缝已自动复位：正常建盒仍可用，且 free 只跑一次。
+  NewObjProbe* again = (NewObjProbe*)calloc(1, sizeof *again);
+  NewObjCreateCtx actx{&g_probe_hooks, again, PYL_NONE};
+  uint32_t am = abi_frame_mark(*vm);
+  Value aout = VAL_NONE;
+  CHECK(pyl_pcall_native(*vm, newobj_create_cb, &actx, &aout) == 0);
+  abi_frame_release(*vm, am);
+  gc_full(*vm);
+  CHECK(g_probe_frees == 2);
+  vm_destroy(vm);
+  mark("[nofail] done\n");
+}
+
 // fatal anchor：线程级单槽 + set 返回旧锚（同线程多 VM 可保存/恢复）
 static void test_fatal_anchor_stack() {
   mark("[fanchor] enter\n");
@@ -5097,6 +5187,7 @@ int main(int argc, char** argv) {
     {"u32str", test_u32str},
     {"embed_roots", test_embed_roots},
     {"host_native_owner_init", test_host_native_owner_init},
+    {"classbinder_dict_gc", test_classbinder_dict_gc},
     {"add_path", test_add_path},
     {"oom_singleton", test_oom_singleton},
     {"oom_caught", test_oom_caught},
@@ -5185,6 +5276,7 @@ int main(int argc, char** argv) {
     {"ctypes_vm_state", test_ctypes_vm_state},
     {"loadlib_vm_cycle", test_loadlib_vm_cycle},
     {"plugin_type_vm_cycle", test_plugin_type_vm_cycle},
+    {"new_object_fail_cleanup", test_new_object_fail_cleanup},
     {"fatal_anchor_stack", test_fatal_anchor_stack},
     {"sys_exit", test_sys_exit},
   };

@@ -1,0 +1,200 @@
+# 687 — 问题修复-07 回归：GC 析构/弱引用顺序、可搬迁悬垂指针、payload 触发线、
+# ctypes/socket 边界。全部断言依赖确定性输出（gc.collect 由用户回调主动触发）。
+import gc
+import functools
+import math
+import weakref
+import csv
+import select
+import ctypes
+import _collections
+import _ctypes
+
+print("== 1. MoveFreeze 窗口内为 nursery 垂死 __del__ 实例入队 ==")
+
+class D:
+    def __init__(self):
+        self.a = 1
+    def __del__(self):
+        print("del", self.a)
+
+def sort_key(x):
+    global d
+    d = None
+    gc.collect()  # m_list_sort 的 move_freeze 窗口内：只收集不搬迁
+    return x
+
+d = D()
+[3, 1, 2].sort(key=sort_key)
+print("after-sort")
+
+print("== 2. full minor：弱引用清空先于析构复活 ==")
+
+fired = []
+
+class W:
+    def __del__(self):
+        pass
+
+w = W()
+wr = weakref.ref(w, lambda r: fired.append(1))
+del w
+gc.collect()
+print("weakref-fired", fired == [1])
+
+print("== 3. list 切片赋值：用户迭代器 GC 后 Slice* 仍有效 ==")
+
+class ValIt:
+    def __init__(self, vals):
+        self.vals = vals
+        self.i = 0
+    def __iter__(self):
+        return self
+    def __next__(self):
+        if self.i >= len(self.vals):
+            raise StopIteration
+        v = self.vals[self.i]
+        self.i += 1
+        gc.collect()
+        return v
+
+lst = [0, 0, 0, 0]
+s = slice(1, 3)
+lst[s] = ValIt([7, 8])
+print("slice-assign", lst)
+
+print("== 4. 可搬迁类型跨重入（hash/eq/iter/bool 里 gc.collect）==")
+
+class GCKey:
+    def __init__(self, v):
+        self.v = v
+    def __hash__(self):
+        gc.collect()
+        return hash(self.v)
+    def __eq__(self, other):
+        gc.collect()
+        return isinstance(other, GCKey) and self.v == other.v
+
+dd = {}
+dd.update({GCKey(1): "a"})
+dd.update([(GCKey(2), "b")])
+dd[GCKey(3)] = "c"
+print("dict-update", len(dd), sorted(dd.values()))
+
+class It:
+    def __init__(self, n):
+        self.n = n
+        self.i = 0
+    def __iter__(self):
+        gc.collect()
+        return self
+    def __next__(self):
+        if self.i >= self.n:
+            raise StopIteration
+        self.i += 1
+        gc.collect()
+        return self.i
+
+class Truthy:
+    def __bool__(self):
+        gc.collect()
+        return True
+
+def kfn(x):
+    gc.collect()
+    return x
+
+print("sorted-kw", sorted(It(3), key=kfn, reverse=Truthy()))
+sl = [5, 3, 4, 1, 2]
+sl.sort(key=kfn, reverse=Truthy())
+print("list-sort", sl)
+print("filter", list(filter(kfn, It(3))))
+print("reduce", functools.reduce(lambda a, b: a + b, It(3), 10 ** 50))
+print("sum", sum(It(4), 10 ** 50))
+print("prod", math.prod(It(3), start=10 ** 50))
+print("zip", list(zip(It(2), It(2), strict=Truthy())))
+
+ce = {}
+res = _collections._count_elements(ce, [GCKey(4), GCKey(5), GCKey(4)])
+print("count-elements", len(res), len(ce))
+
+class Eq:
+    def __init__(self, v):
+        self.v = v
+    def __eq__(self, other):
+        gc.collect()
+        return other == self.v
+
+mv = memoryview(bytearray([1, 2, 3, 1, 2]))
+print("mv", mv.count(Eq(1)), mv.index(Eq(3)))
+tp = (4, 5, 4)
+print("tuple", tp.count(Eq(4)), tp.index(Eq(5)))
+
+def parts():
+    for _ in range(3):
+        gc.collect()
+        yield b"x"
+print("join", b"-".join(parts()))
+
+dv = {"a": 1, "b": 2}.keys()
+print("isdisjoint", dv.isdisjoint(It(3)))
+
+class Dial:
+    @property
+    def delimiter(self):
+        gc.collect()
+        return ";"
+    @property
+    def lineterminator(self):
+        gc.collect()
+        return "\n"
+print("csv", list(csv.reader(["a;b"], dialect=Dial())))
+
+class Elem:
+    def __repr__(self):
+        gc.collect()
+        return "E"
+    def __hash__(self):
+        return 1
+
+class RS(set):
+    pass
+
+print("repr-named", repr(RS([Elem()])))  # set 子类 FW_REPR_NAMED：元素 __repr__ 重入
+
+print("== 5. payload 触发线：大载荷短命容器也会触发回收 ==")
+
+st0 = gc.stats()["minor_count"]
+for _ in range(300):
+    b = bytearray(1024 * 1024)
+    b = None
+st1 = gc.stats()
+print("payload-minors", st1["minor_count"] > st0)
+print("payload-bounded", st1["payload_bytes"] < 8 * 1024 * 1024)
+
+print("== 6. ctypes/socket 边界 ==")
+
+for what, fn in (
+    ("getfield", lambda: _ctypes.getfield(0, 0, 0)),
+    ("setfield", lambda: _ctypes.setfield(0, 0, 0, 0)),
+    ("read_cstr", lambda: _ctypes.read_cstr(0)),
+    ("read_wstr", lambda: _ctypes.read_wstr(0)),
+    ("string_at", lambda: ctypes.string_at(0)),
+    ("wstring_at", lambda: ctypes.wstring_at(0)),
+):
+    try:
+        fn()
+        print(what, "no-error")
+    except Exception as e:
+        print(what, type(e).__name__)
+
+p = ctypes.c_void_p(2 ** 63 + 5)  # > INT64_MAX：指针域的 u64 读回
+print("ptr64", hex(p.value))
+print("clo-roots-hidden", not hasattr(_ctypes, "_clo_roots"))
+
+try:
+    select.select([], [], [], 1e30)  # LP64 (long)sec 溢出 UB / Win32 Sleep(INFINITE)
+    print("select-big no-error")
+except Exception as e:
+    print("select-big", type(e).__name__)
+print("select-small", select.select([], [], [], 0.01))

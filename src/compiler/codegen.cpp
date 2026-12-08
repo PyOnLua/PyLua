@@ -661,6 +661,7 @@ struct Codegen {
         // 右嵌套 a+(b+c) 不展平（回退/异常语义随结合方向变化）。≥3 个操作数才有收益。
         if (e->op == P_PLUS && fs->nregs < 250) {
           std::vector<Node*> rev;
+          CxxGuard<std::vector<Node*>> grev(vm, &rev);
           Node* cur = e;
           while (cur->kind == NK_BinOp && cur->op == P_PLUS && cur->a && cur->b) {
             rev.push_back(cur->b);
@@ -668,12 +669,15 @@ struct Codegen {
           }
           rev.push_back(cur);
           int n = (int)rev.size();
-          if (n >= 3 && n <= 32 && fs->nregs + n <= 250) {
+          // 段 [base, base+n) 之外必须至少留 1 个临时槽：否则 nregs == 250 时首操作数的
+          // 常量/子表达式求值直接报 too many registers（应回退普通二元路径）。
+          if (n >= 3 && n <= 32 && fs->nregs + n < 250) {
             int base = fs->reg();
             fs->nregs = base + n;  // 预留 [base, base+n)：exp_to 的求值临时从段上方分配
             for (int i = 0; i < n; i++) {
               exp_to(fs, rev[(size_t)(n - 1 - i)], base + i);
               if (err.msg.size()) return 0;
+              fs->nregs = base + n;  // 复位：上一操作数的临时槽已死，不随操作数个数单调泄漏
             }
             fs->emit(mk_iABCk(OP_CONCAT, base, base, base + n - 1));  // k=1：+ 链语义
             fs->nregs = base + 1;
@@ -855,7 +859,11 @@ struct Codegen {
       }
       case NK_DictE: {
         int dst = fs->reg();
+        if (err.msg.size()) return 0;
         if (e->kids.size() > 127) { *fs->err = {e->line, "dict literal too long"}; return 0; }
+        // dst+1/dst+2 直写：reg() 在 nregs==249 时仍返回 249，直接 +2 会越 250 上限
+        //（空字面量只用 dst，不放这条限制）
+        if (!e->kids.empty() && dst + 3 > 250) { *fs->err = {e->line, "dict literal too long"}; return 0; }
         // C=非星号对子数：VM 一次性预置 entries/index，避免逐条插入触发 log N 次 rehash
         uint32_t plain = 0;
         for (Node* pr : e->kids) if (!pr->star) plain++;
@@ -863,6 +871,8 @@ struct Codegen {
         for (Node* pr : e->kids) {
           if (pr->star) {
             int f = fs->reg();
+            if (err.msg.size()) return 0;
+            if (f + 3 > 250) { *fs->err = {e->line, "dict literal too long"}; return 0; }
             fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__merge"))));
             fs->emit(mk_iABC(OP_MOVE, f + 1, dst, 0));
             fs->nregs = f + 3;  // exp_to 前抬高（同 gen_call 快路径纪律）
@@ -883,6 +893,9 @@ struct Codegen {
       }
       case NK_SetE: {
         int dst = fs->reg();
+        if (err.msg.size()) return 0;
+        // dst+1 直写：reg() 在 nregs==249 时仍返回 249，+1 即越 250 上限（空字面量只用 dst）
+        if (!e->kids.empty() && dst + 2 > 250) { *fs->err = {e->line, "set literal too long"}; return 0; }
         bool has_star = false;
         for (Node* el : e->kids)
           if (el->unpack) { has_star = true; break; }
@@ -893,6 +906,8 @@ struct Codegen {
           for (Node* k : e->kids) {
             if (k->unpack) {
               int f = fs->reg();
+              if (err.msg.size()) return 0;
+              if (f + 3 > 250) { *fs->err = {e->line, "set literal too long"}; return 0; }
               fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__extend"))));
               fs->emit(mk_iABC(OP_MOVE, f + 1, dst, 0));
               fs->nregs = f + 3;  // exp_to 前抬高（同 gen_call 快路径纪律）
@@ -1539,13 +1554,18 @@ struct Codegen {
     if (fspec_depth >= 32) { *fs->err = {line, "too many nested format specs"}; return 0; }
     int dst = fs->reg();
     int start = dst + 1;
-    if (start > 250) { *fs->err = {line, "format spec too complex"}; return 0; }
+    // 直写 f+1/f+2 的临时窗：寄存器下标上限 249（reg() 在 249 仍合法，但 f+2 会越界）
+    auto tmp_need = [&](int f, int span) -> bool {
+      if (f + span > 250) { *fs->err = {line, "format spec too complex"}; return false; }
+      if (f + span > fs->nregs) fs->nregs = f + span;  // 抬水位/峰值，maxstack 不靠事后反推
+      return true;
+    };
     int cnt = 0;
     std::string lit;
     CxxGuard<std::string> glit(vm, &lit);
     auto flush = [&]() {
       if (lit.empty()) return;
-      if (start + cnt > 250) { *fs->err = {line, "format spec too complex"}; lit.clear(); return; }
+      if (start + cnt >= 250) { *fs->err = {line, "format spec too complex"}; lit.clear(); return; }
       fs->emit(mk_iABx(OP_LOADK, start + cnt,
                        fs->kstr(pyl_str_new(vm, lit.data(), (uint32_t)lit.size(), false))));
       fs->nregs = start + cnt + 1;
@@ -1634,6 +1654,7 @@ struct Codegen {
         } else if (conv == 's' || conv == 'a') {
           const char* nm = conv == 's' ? "str" : "ascii";
           int f = fs->reg();
+          if (!tmp_need(f, 2)) return 0;
           fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c(nm))));
           fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
           fs->emit(mk_iABC(OP_CALL, f, 2, 0));
@@ -1642,11 +1663,10 @@ struct Codegen {
         } else if (!has_colon) {
           // 无转换、无规格：CPython 用 format(v, "")
           int f = fs->reg();
+          if (!tmp_need(f, 3)) return 0;
           fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("format"))));
           fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
           fs->emit(mk_iABx(OP_LOADK, f + 2, fs->kstr(fs->intern_c(""))));
-          if (f + 3 > fs->nregs.peak) fs->nregs.peak = f + 3;
-          if (f + 3 > fs->nregs.session) fs->nregs.session = f + 3;
           fs->emit(mk_iABC(OP_CALL, f, 3, 0));
           v = f;
           fs->nregs = f + 1;
@@ -1655,16 +1675,15 @@ struct Codegen {
           int sp = gen_fspec(fs, nested, line, fspec_depth + 1);
           if (err.msg.size()) return 0;
           int f = fs->reg();
+          if (!tmp_need(f, 3)) return 0;
           fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("format"))));
           fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
           fs->emit(mk_iABC(OP_MOVE, f + 2, sp, 0));
-          if (f + 3 > fs->nregs.peak) fs->nregs.peak = f + 3;
-          if (f + 3 > fs->nregs.session) fs->nregs.session = f + 3;
           fs->emit(mk_iABC(OP_CALL, f, 3, 0));
           v = f;
           fs->nregs = f + 1;
         }
-        if (start + cnt > 250) { *fs->err = {line, "format spec too complex"}; return 0; }
+        if (start + cnt >= 250) { *fs->err = {line, "format spec too complex"}; return 0; }
         fs->emit(mk_iABC(OP_MOVE, start + cnt, v, 0));
         cnt++;
         fs->nregs = start + cnt;
@@ -1694,14 +1713,28 @@ struct Codegen {
   int gen_fstr(FnState* fs, Node* e) {
     int dst = fs->reg();
     int start = dst + 1;
+    if (err.msg.size()) return 0;
     int cnt = 0;
+    // 结果槽（start+cnt）与 f+1/f+2 临时窗的边界必须在发射前判：写到 250 只能靠
+    // finish_proto 的 code_hi 事后报"frame too large"，文案错且已经产出非法指令。
+    auto slot_need = [&]() -> bool {
+      if (start + cnt >= 250) { *fs->err = {e->line, "f-string too long"}; return false; }
+      return true;
+    };
+    auto tmp_need = [&](int f, int span) -> bool {
+      if (f + span > 250) { *fs->err = {e->line, "f-string too long"}; return false; }
+      if (f + span > fs->nregs) fs->nregs = f + span;  // 抬水位/峰值，maxstack 不靠事后反推
+      return true;
+    };
     for (FStrPart& part : e->fparts) {
       if (part.lit && part.lit->len) {
+        if (!slot_need()) return 0;
         fs->emit(mk_iABx(OP_LOADK, start + cnt, fs->kstr(part.lit)));
         fs->nregs = start + cnt + 1;  // 占位后推进水位，防表达式求值覆盖
         cnt++;
       }
       if (part.eq.size()) {
+        if (!slot_need()) return 0;
         fs->emit(mk_iABx(OP_LOADK, start + cnt,
                          fs->kstr(pyl_str_new(vm, part.eq.data(), (uint32_t)part.eq.size(), false))));
         fs->nregs = start + cnt + 1;
@@ -1714,6 +1747,7 @@ struct Codegen {
         if (err.msg.size()) return 0;
         if (part.conv == 'r') {
           int f = fs->reg();
+          if (err.msg.size()) return 0;
           fs->emit(mk_iABC(OP_TOREPR, f, v, 0));
           v = f;
           fs->nregs = f + 1;
@@ -1722,6 +1756,8 @@ struct Codegen {
           // 无转换且无规格 → str；!a → ascii()（非 ASCII 转义，不能走 OP_TOSTR）
           if (part.conv == 'a') {
             int f = fs->reg();
+            if (err.msg.size()) return 0;
+            if (!tmp_need(f, 2)) return 0;
             fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("ascii"))));
             fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
             fs->emit(mk_iABC(OP_CALL, f, 2, 0));
@@ -1729,11 +1765,13 @@ struct Codegen {
             fs->nregs = f + 1;
           } else if (part.conv == 0 && part.eq.size()) {
             int f = fs->reg();
+            if (err.msg.size()) return 0;
             fs->emit(mk_iABC(OP_TOREPR, f, v, 0));  // {y=} 自文档：repr
             v = f;
             fs->nregs = f + 1;
           } else {
             int f = fs->reg();
+            if (err.msg.size()) return 0;
             fs->emit(mk_iABC(OP_TOSTR, f, v, 0));  // str
             v = f;
             fs->nregs = f + 1;
@@ -1744,6 +1782,8 @@ struct Codegen {
             int sp = gen_fspec(fs, part.spec, e->line);
             if (err.msg.size()) return 0;
             int f = fs->reg();
+            if (err.msg.size()) return 0;
+            if (!tmp_need(f, 3)) return 0;
             fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("format"))));
             fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
             fs->emit(mk_iABC(OP_MOVE, f + 2, sp, 0));
@@ -1752,6 +1792,8 @@ struct Codegen {
             fs->nregs = f + 1;
           } else {
             int f = fs->reg();
+            if (err.msg.size()) return 0;
+            if (!tmp_need(f, 3)) return 0;
             fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("format"))));
             fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
             fs->emit(mk_iABx(OP_LOADK, f + 2, fs->kstr(pyl_str_new(vm, part.spec.data(), (uint32_t)part.spec.size(), false))));
@@ -1760,11 +1802,11 @@ struct Codegen {
             fs->nregs = f + 1;
           }
         }
+        if (!slot_need()) return 0;
         fs->emit(mk_iABC(OP_MOVE, start + cnt, v, 0));
         cnt++;
         fs->nregs = start + cnt;
       }
-      if (start + cnt > 250) { *fs->err = {e->line, "f-string too long"}; return 0; }  // 含基址
     }
     if (cnt == 0) {
       fs->emit(mk_iABx(OP_LOADK, dst, fs->kstr(fs->intern_c(""))));
@@ -3207,6 +3249,7 @@ struct Codegen {
             if (err.msg.size()) return;
             c = fused_reg;  // 已发出 FCMP+JMPF（占位），按同一 sbx 协议回填
           } else {
+            if (err.msg.size()) return;  // 融合内部已报错（如 too many registers）：不得再编译一次
             c = exp(fs, cur->a);
             if (err.msg.size()) return;
             jf = fs->emit(mk_iAsBx(OP_JMPF, c, 0));

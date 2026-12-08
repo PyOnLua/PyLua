@@ -1,0 +1,37 @@
+== 1. MoveFreeze 窗口内为 nursery 垂死 __del__ 实例入队 ==
+del 1
+after-sort
+== 2. full minor：弱引用清空先于析构复活 ==
+weakref-fired True
+== 3. list 切片赋值：用户迭代器 GC 后 Slice* 仍有效 ==
+slice-assign [0, 7, 8, 0]
+== 4. 可搬迁类型跨重入（hash/eq/iter/bool 里 gc.collect）==
+dict-update 3 ['a', 'b', 'c']
+sorted-kw [3, 2, 1]
+list-sort [5, 4, 3, 2, 1]
+filter [1, 2, 3]
+reduce 100000000000000000000000000000000000000000000000006
+sum 100000000000000000000000000000000000000000000000010
+prod 600000000000000000000000000000000000000000000000000
+zip [(1, 1), (2, 2)]
+count-elements 2 2
+mv 2 2
+tuple 2 1
+join b'x-x-x'
+isdisjoint True
+csv [['a', 'b']]
+repr-named RS({E})
+== 5. payload 触发线：大载荷短命容器也会触发回收 ==
+payload-minors True
+payload-bounded True
+== 6. ctypes/socket 边界 ==
+getfield RuntimeError
+setfield RuntimeError
+read_cstr RuntimeError
+read_wstr RuntimeError
+string_at RuntimeError
+wstring_at RuntimeError
+ptr64 0x8000000000000005
+clo-roots-hidden True
+select-big RuntimeError
+select-small ([], [], [])

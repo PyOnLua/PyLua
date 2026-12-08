@@ -19,12 +19,18 @@ Lexer::Lexer(VM& v, const char* s, uint32_t n, const char* name)
     if (s[i] == '\n') line_starts.push_back(i + 1);
 }
 
-// 当前列号（1 基）：二分定位行首（O(log 行数)）
+// 当前列号（1 基）：行首表增量前进（token 顺序 lex 时 pos 单调；缩进回看不出时退回二分）
 uint16_t Lexer::tok_col() {
   if (line_starts.empty() || pos < line_starts[0]) return 1;
-  auto it = std::upper_bound(line_starts.begin(), line_starts.end(), pos);
-  uint32_t start = *(it - 1);
-  uint32_t c = pos - start + 1;
+  uint32_t li = col_line;
+  if (li >= line_starts.size() || line_starts[li] > pos) {
+    auto it = std::upper_bound(line_starts.begin(), line_starts.end(), pos);
+    li = (uint32_t)(it - line_starts.begin()) - 1;
+  } else {
+    while (li + 1 < line_starts.size() && line_starts[li + 1] <= pos) li++;
+  }
+  col_line = li;
+  uint32_t c = pos - line_starts[li] + 1;
   return (uint16_t)(c > 0xFFFF ? 0xFFFF : c);
 }
 
@@ -224,32 +230,77 @@ std::vector<Token> Lexer::run() {
   }
 }
 
+// 关键字识别：长度分桶 + 定长 memcmp（旧版构造 std::string 后对 35 项线性扫描）
+static bool kw_lookup(const char* s, uint32_t n, Pkw* out) {
+  switch (n) {
+    case 2:
+      if (!memcmp(s, "as", 2)) { *out = KW_AS; return true; }
+      if (!memcmp(s, "if", 2)) { *out = KW_IF; return true; }
+      if (!memcmp(s, "in", 2)) { *out = KW_IN; return true; }
+      if (!memcmp(s, "is", 2)) { *out = KW_IS; return true; }
+      if (!memcmp(s, "or", 2)) { *out = KW_OR; return true; }
+      return false;
+    case 3:
+      if (!memcmp(s, "and", 3)) { *out = KW_AND; return true; }
+      if (!memcmp(s, "def", 3)) { *out = KW_DEF; return true; }
+      if (!memcmp(s, "del", 3)) { *out = KW_DEL; return true; }
+      if (!memcmp(s, "for", 3)) { *out = KW_FOR; return true; }
+      if (!memcmp(s, "not", 3)) { *out = KW_NOT; return true; }
+      if (!memcmp(s, "try", 3)) { *out = KW_TRY; return true; }
+      return false;
+    case 4:
+      if (!memcmp(s, "None", 4)) { *out = KW_NONE; return true; }
+      if (!memcmp(s, "True", 4)) { *out = KW_TRUE; return true; }
+      if (!memcmp(s, "elif", 4)) { *out = KW_ELIF; return true; }
+      if (!memcmp(s, "else", 4)) { *out = KW_ELSE; return true; }
+      if (!memcmp(s, "from", 4)) { *out = KW_FROM; return true; }
+      if (!memcmp(s, "pass", 4)) { *out = KW_PASS; return true; }
+      if (!memcmp(s, "with", 4)) { *out = KW_WITH; return true; }
+      return false;
+    case 5:
+      if (!memcmp(s, "False", 5)) { *out = KW_FALSE; return true; }
+      if (!memcmp(s, "async", 5)) { *out = KW_ASYNC; return true; }
+      if (!memcmp(s, "await", 5)) { *out = KW_AWAIT; return true; }
+      if (!memcmp(s, "break", 5)) { *out = KW_BREAK; return true; }
+      if (!memcmp(s, "class", 5)) { *out = KW_CLASS; return true; }
+      if (!memcmp(s, "raise", 5)) { *out = KW_RAISE; return true; }
+      if (!memcmp(s, "while", 5)) { *out = KW_WHILE; return true; }
+      if (!memcmp(s, "yield", 5)) { *out = KW_YIELD; return true; }
+      return false;
+    case 6:
+      if (!memcmp(s, "assert", 6)) { *out = KW_ASSERT; return true; }
+      if (!memcmp(s, "except", 6)) { *out = KW_EXCEPT; return true; }
+      if (!memcmp(s, "global", 6)) { *out = KW_GLOBAL; return true; }
+      if (!memcmp(s, "import", 6)) { *out = KW_IMPORT; return true; }
+      if (!memcmp(s, "lambda", 6)) { *out = KW_LAMBDA; return true; }
+      if (!memcmp(s, "return", 6)) { *out = KW_RETURN; return true; }
+      return false;
+    case 7:
+      if (!memcmp(s, "finally", 7)) { *out = KW_FINALLY; return true; }
+      return false;
+    case 8:
+      if (!memcmp(s, "continue", 8)) { *out = KW_CONTINUE; return true; }
+      if (!memcmp(s, "nonlocal", 8)) { *out = KW_NONLOCAL; return true; }
+      return false;
+    default:
+      return false;
+  }
+}
+
 bool Lexer::lex_name(Token& t) {
   uint32_t start = pos;
   while (is_name_char(peekc())) pos++;
-  std::string s(src + start, pos - start);
-  // 关键字表
-  static const struct { const char* name; Pkw kw; } KW_TABLE[] = {
-    {"False", KW_FALSE}, {"None", KW_NONE}, {"True", KW_TRUE}, {"and", KW_AND},
-    {"as", KW_AS}, {"assert", KW_ASSERT}, {"async", KW_ASYNC}, {"await", KW_AWAIT},
-    {"break", KW_BREAK}, {"class", KW_CLASS}, {"continue", KW_CONTINUE}, {"def", KW_DEF},
-    {"del", KW_DEL}, {"elif", KW_ELIF}, {"else", KW_ELSE}, {"except", KW_EXCEPT},
-    {"finally", KW_FINALLY}, {"for", KW_FOR}, {"from", KW_FROM}, {"global", KW_GLOBAL},
-    {"if", KW_IF}, {"import", KW_IMPORT}, {"in", KW_IN}, {"is", KW_IS},
-    {"lambda", KW_LAMBDA}, {"nonlocal", KW_NONLOCAL}, {"not", KW_NOT}, {"or", KW_OR},
-    {"pass", KW_PASS}, {"raise", KW_RAISE}, {"return", KW_RETURN}, {"try", KW_TRY},
-    {"while", KW_WHILE}, {"with", KW_WITH}, {"yield", KW_YIELD},
-  };
-  for (auto& e : KW_TABLE) {
-    if (s == e.name) {
-      t.kind = TK_KEYWORD;
-      t.kw = (uint8_t)e.kw;
-      t.str = pyl_str_c(vm, e.name);
-      return true;
-    }
+  const char* s = src + start;
+  uint32_t n = pos - start;
+  Pkw kw;
+  if (kw_lookup(s, n, &kw)) {
+    t.kind = TK_KEYWORD;
+    t.kw = (uint8_t)kw;
+    t.str = pyl_str_new(vm, s, n, true);
+    return true;
   }
   t.kind = TK_NAME;
-  t.str = pyl_str_new(vm, s.data(), (uint32_t)s.size(), true);
+  t.str = pyl_str_new(vm, s, n, true);
   return true;
 }
 
@@ -687,32 +738,89 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
 }
 
 bool Lexer::lex_op(Token& t) {
-  struct OpEntry { const char* s; Pop p; };
-  static const OpEntry OPS[] = {
-    {"...", P_DOT3}, {"->", P_ARROW},
-    {"\?\?=", P_AUG_QQ},  // 须先于 "??"（线性首匹配）
-    {"??.", P_QQDOT},  // 须先于 "??"（线性首匹配）
-    {"?.", P_OPTDOT}, {"??", P_QQ},
-    {"**=", P_AUG_POW}, {"//=", P_AUG_DSLASH}, {"<<=", P_AUG_SHL}, {">>=", P_AUG_SHR},
-    {"**", P_DSTAR}, {"//", P_DSLASH}, {"<<", P_SHL}, {">>", P_SHR},
-    {"<=", P_LE}, {">=", P_GE}, {"==", P_EQ}, {"!=", P_NE},
-    {"+=", P_AUG_PLUS}, {"-=", P_AUG_MINUS}, {"*=", P_AUG_STAR}, {"/=", P_AUG_DIV},
-    {"%=", P_AUG_MOD}, {"&=", P_AUG_AND}, {"|=", P_AUG_OR}, {"^=", P_AUG_XOR},
-    {"@=", P_AUG_AT}, {"@", P_AT},
-    {"(", P_LP}, {")", P_RP}, {"[", P_LB}, {"]", P_RB}, {"{", P_LC}, {"}", P_RC},
-    {",", P_COMMA}, {":", P_COLON}, {";", P_SEMI}, {".", P_DOT},
-    {"+", P_PLUS}, {"-", P_MINUS}, {"*", P_STAR}, {"/", P_SLASH}, {"%", P_MOD},
-    {"<", P_LT}, {">", P_GT}, {"=", P_ASSIGN},
-    {"&", P_BAND}, {"|>", P_PIPE}, {"|", P_BOR}, {"^", P_BXOR}, {"~", P_BNOT},
-  };
-  for (auto& e : OPS) {
-    size_t n = strlen(e.s);
-    if (pos + n <= len && memcmp(src + pos, e.s, n) == 0) {
-      pos += (uint32_t)n;
-      t.kind = TK_OP;
-      t.op = (uint8_t)e.p;
-      return true;
-    }
+  // 首字符分派（旧版 52 项线性 strlen/memcmp）；同前缀组内仍按最长优先。
+  uint32_t p = pos;
+  auto at = [&](uint32_t off) -> int { return p + off < len ? (unsigned char)src[p + off] : -1; };
+  int c0 = at(0);
+  t.kind = TK_OP;
+  switch (c0) {
+    case '.':
+      if (at(1) == '.' && at(2) == '.') { pos += 3; t.op = P_DOT3; return true; }
+      pos += 1; t.op = P_DOT; return true;
+    case '-':
+      if (at(1) == '>') { pos += 2; t.op = P_ARROW; return true; }
+      if (at(1) == '=') { pos += 2; t.op = P_AUG_MINUS; return true; }
+      pos += 1; t.op = P_MINUS; return true;
+    case '?':
+      if (at(1) == '?' && at(2) == '=') { pos += 3; t.op = P_AUG_QQ; return true; }
+      if (at(1) == '?' && at(2) == '.') { pos += 3; t.op = P_QQDOT; return true; }
+      if (at(1) == '.') { pos += 2; t.op = P_OPTDOT; return true; }
+      if (at(1) == '?') { pos += 2; t.op = P_QQ; return true; }
+      break;
+    case '*':
+      if (at(1) == '*') {
+        if (at(2) == '=') { pos += 3; t.op = P_AUG_POW; return true; }
+        pos += 2; t.op = P_DSTAR; return true;
+      }
+      if (at(1) == '=') { pos += 2; t.op = P_AUG_STAR; return true; }
+      pos += 1; t.op = P_STAR; return true;
+    case '/':
+      if (at(1) == '/') {
+        if (at(2) == '=') { pos += 3; t.op = P_AUG_DSLASH; return true; }
+        pos += 2; t.op = P_DSLASH; return true;
+      }
+      if (at(1) == '=') { pos += 2; t.op = P_AUG_DIV; return true; }
+      pos += 1; t.op = P_SLASH; return true;
+    case '<':
+      if (at(1) == '<') {
+        if (at(2) == '=') { pos += 3; t.op = P_AUG_SHL; return true; }
+        pos += 2; t.op = P_SHL; return true;
+      }
+      if (at(1) == '=') { pos += 2; t.op = P_LE; return true; }
+      pos += 1; t.op = P_LT; return true;
+    case '>':
+      if (at(1) == '>') {
+        if (at(2) == '=') { pos += 3; t.op = P_AUG_SHR; return true; }
+        pos += 2; t.op = P_SHR; return true;
+      }
+      if (at(1) == '=') { pos += 2; t.op = P_GE; return true; }
+      pos += 1; t.op = P_GT; return true;
+    case '=':
+      if (at(1) == '=') { pos += 2; t.op = P_EQ; return true; }
+      pos += 1; t.op = P_ASSIGN; return true;
+    case '!':
+      if (at(1) == '=') { pos += 2; t.op = P_NE; return true; }
+      break;
+    case '+':
+      if (at(1) == '=') { pos += 2; t.op = P_AUG_PLUS; return true; }
+      pos += 1; t.op = P_PLUS; return true;
+    case '%':
+      if (at(1) == '=') { pos += 2; t.op = P_AUG_MOD; return true; }
+      pos += 1; t.op = P_MOD; return true;
+    case '&':
+      if (at(1) == '=') { pos += 2; t.op = P_AUG_AND; return true; }
+      pos += 1; t.op = P_BAND; return true;
+    case '|':
+      if (at(1) == '=') { pos += 2; t.op = P_AUG_OR; return true; }
+      if (at(1) == '>') { pos += 2; t.op = P_PIPE; return true; }
+      pos += 1; t.op = P_BOR; return true;
+    case '^':
+      if (at(1) == '=') { pos += 2; t.op = P_AUG_XOR; return true; }
+      pos += 1; t.op = P_BXOR; return true;
+    case '@':
+      if (at(1) == '=') { pos += 2; t.op = P_AUG_AT; return true; }
+      pos += 1; t.op = P_AT; return true;
+    case '(': pos += 1; t.op = P_LP; return true;
+    case ')': pos += 1; t.op = P_RP; return true;
+    case '[': pos += 1; t.op = P_LB; return true;
+    case ']': pos += 1; t.op = P_RB; return true;
+    case '{': pos += 1; t.op = P_LC; return true;
+    case '}': pos += 1; t.op = P_RC; return true;
+    case ',': pos += 1; t.op = P_COMMA; return true;
+    case ':': pos += 1; t.op = P_COLON; return true;
+    case ';': pos += 1; t.op = P_SEMI; return true;
+    case '~': pos += 1; t.op = P_BNOT; return true;
+    default: break;
   }
   err = {line, "unexpected character"};
   return false;

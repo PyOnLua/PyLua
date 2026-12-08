@@ -1928,9 +1928,8 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     v_as_int64(vm, a, &ia); v_as_int64(vm, b, &ib);
     return ia == ib;
   }
-  // 内建载荷：类 MRO 上没有脚本定义的 __eq__时按载荷内容比较——换成载荷后走下面同标签的容器比较
-  a = payload_for_eq(vm, a);
-  b = payload_for_eq(vm, b);
+  // 内建载荷：类 MRO 上没有脚本定义的 __eq__ 时按载荷内容比较——上面的
+  // payload_for_eq 已换好载荷，这里直接走同标签容器比较（勿重复调用：MRO 查找有成本）。
   if (!v_is_ptr(a) || !v_is_ptr(b)) {
     // 实例与其他：调用 __eq__（左侧优先，右侧反射兜底）
     auto try_eq = [&](Value lhs, Value rhs) -> bool {
@@ -4762,6 +4761,9 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
   // 跨迭代/切片转换的裸指针窗口：本段只收集不搬迁（值物化与 __index__ 都可能 GC）
   MoveFreeze mf(vm);
   CxxGuard<MoveFreeze> gmf(vm, &mf);
+  // sl 可能只被宿主的临时 Value 持有：迭代器回调里 gc.collect() 仍可回收（MoveFreeze 只禁
+  // 搬迁不禁回收），故挂根；同族 bytearray_assign_slice / arr_assign_slice_impl 同款。
+  Rooted<Slice*> rsl(vm, sl);
   // 值物化为列表（可迭代；跨迭代挂根）
   Rooted<List*> vals(vm, pyl_new_list(vm));
   {
@@ -4773,7 +4775,7 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
     }
   }
   int64_t lo, hi, st;
-  slice_bounds(vm, (int64_t)l->size, sl, &lo, &hi, &st);
+  slice_bounds(vm, (int64_t)l->size, rsl.get(), &lo, &hi, &st);
   if (st == 1 && hi < lo) hi = lo;  // CPython：ihigh < ilow 归一为 ilow（空正向区间=在 lo 处插入）
   uint32_t n = l->size;
   if (st == 1) {  // 连续区间替换：长度可变
@@ -5007,7 +5009,7 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
           if (idx < 0) idx += u->len;
           if (idx < 0 || idx >= (int64_t)u->len)
             pyl_error(vm, EXC_INDEX, "string index out of range");
-          return v_ptrv(pyl_new_u32str(vm, u->data + idx, 1));
+          return v_ptrv(pyl_u32str_char(vm, u->data[idx]));  // 0..127 走缓存（同迭代路径）
         }
         if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE)
           return slice_container(vm, obj, (Slice*)v_ptr(key));

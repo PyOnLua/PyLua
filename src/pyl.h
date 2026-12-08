@@ -655,6 +655,11 @@ struct GC {
   // 总字节在两个 GC 之间只会增长，故阈值滞后只会让回收略微提前（安全侧）。
   size_t minor_threshold;
   size_t nursery_trigger;
+  // payload 触发线（gc_update_thresholds 维护）：外置载荷块（bytearray/array/list/dict 数据）
+  // 只计入 payload_bytes，不会抬 young_bytes/total_bytes；大载荷短命容器循环若没有这条触发线，
+  // 对象头远不足阈值 → 永不回收直至 OOM。取"上次回收后 payload 记账 * (1+minor_frac_pct%)"，
+  // 下限 1MiB；payload 在两次 GC 间只增不减，阈值滞后只让回收略提前（安全侧）。
+  size_t payload_trigger;
   // payload 记账（P0-2）：容器外置块（list items / dict entries+index / bytearray·array data /
   // instance slots / shape edges / lru slots）的活字节估算。GC 触发用 total+payload 联合判断；
   // 由分配/释放点成对维护，major_finish 用存活对象重算兜底漂移。
@@ -949,6 +954,7 @@ inline void gc_barrier(VM& vm, GCObject* holder, Value v) {        // 容器写�
   if (!v_is_ptr(v)) return;
   if (vm.gc.phase == GCS_PROPAGATE) { gc_barrier_slow(vm, holder, v_ptr(v)); return; }
   if (!gc_is_old(holder)) return;
+  if (gc_is_old(v_ptr(v))) return;         // 老→老边无需登记（慢路径同判，内联短路省一次跨 TU）
   if (holder->marked & GC_REM_T1) return;  // 已在记忆集：慢路径此处也是早退，内联短路
   gc_barrier_slow(vm, holder, v_ptr(v));
 }
@@ -974,6 +980,7 @@ inline bool gc_due(VM& vm) {
   if (g.young_bytes > g.minor_threshold) return true;
   if (g.nursery_trigger && g.nrs[0] &&
       g.nrs_used[g.nrs_active] >= g.nursery_trigger) return true;
+  if (g.payload_bytes > g.payload_trigger) return true;
   if (g.phase != GCS_PAUSE || g.stress || g.oom_pending) return true;
   if (g.finals_n || vm.weak_pending_n || vm.prof) return true;
   // pending 安装/关闭只在空 nursery 上能完成；非空时由下一次 minor 承接，

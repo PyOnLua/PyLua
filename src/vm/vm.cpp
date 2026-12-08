@@ -4043,10 +4043,10 @@ enter_loop:;
       Value iv = v_int48(i_sbx(inst));
       if (v_is_int(bv)) {
         __int128 rr = (__int128)v_int(bv) + i_sbx(inst);
-        if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr);  VM_BREAK(); }
+        if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr);  continue; }  // 纯寄存器，无重入
       } else if (v_is_double(bv)) {
         R(_a) = v_dblv(v_dbl(bv) + (double)i_sbx(inst));
-         VM_BREAK();
+         continue;
       }
       pyl_arith_inplace(vm, OP_ADD, bv, iv, _a);
 
@@ -4058,10 +4058,10 @@ enter_loop:;
       Value iv = v_int48(i_sbx(inst));
       if (v_is_int(bv)) {
         __int128 rr = (__int128)v_int(bv) - i_sbx(inst);
-        if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr);  VM_BREAK(); }
+        if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr);  continue; }  // 纯寄存器，无重入
       } else if (v_is_double(bv)) {
         R(_a) = v_dblv(v_dbl(bv) - (double)i_sbx(inst));
-         VM_BREAK();
+         continue;
       }
       pyl_arith_inplace(vm, OP_SUB, bv, iv, _a);
 
@@ -4078,11 +4078,11 @@ enter_loop:;
         unsigned __int128 ui = imm < 0 ? (unsigned __int128)(-imm) : (unsigned __int128)imm;
         if (x == 0 || imm == 0 || ux * ui <= (1ull << 62)) {
           __int128 rr = (__int128)x * imm;
-          if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr);  VM_BREAK(); }
+          if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr);  continue; }  // 纯寄存器，无重入
         }
       } else if (v_is_double(bv)) {
         R(_a) = v_dblv(v_dbl(bv) * (double)i_sbx(inst));
-         VM_BREAK();
+         continue;
       }
       pyl_arith_inplace(vm, OP_MUL, bv, iv, _a);
 

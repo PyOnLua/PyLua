@@ -619,17 +619,19 @@ static bool mon_dispatch(VM& vm, MonEvent ev, Proto* p, CallInfo* ci,
 bool mon_instruction_head(VM& vm, Proto* p, CallInfo* ci, uint32_t off) {
   MonitorState* m = vm.mon;
   if (!m || !m->active) return false;
+  uint32_t active = m->active;  // 事件位并集（全局 ∪ 所有 Proto 局部）：具体事件未启用时整段跳过
   bool ran = false;
   // PY_START：帧的首条指令（惰性——未启用监控的调用路径零写入）
   if (!ci_started(ci)) {
     ci_set_started(ci, true);
     ci->last_line = 0;
-    mon_py_start(vm, ci, false);
-    ran = true;
+    if (active & (mon_bit(MEV_PY_START) | mon_bit(MEV_PY_RESUME))) {
+      mon_py_start(vm, ci, false);
+      ran = true;
+    }
   }
   // LINE：行号变化才发（CallInfo.last_line 记录已分发行）
-  if (p->lines && (m->events[3] & mon_bit(MEV_LINE)) != 0) {}  // 仅用于保持可读性；实际按 tool 循环
-  if (p->lines) {
+  if (p->lines && (active & mon_bit(MEV_LINE))) {
     uint32_t line = off < p->ncode ? p->lines[off] : 0;
     if (line != ci->last_line) {
       ci->last_line = line;
@@ -638,7 +640,7 @@ bool mon_instruction_head(VM& vm, Proto* p, CallInfo* ci, uint32_t off) {
     }
   }
   // INSTRUCTION
-  {
+  if (active & mon_bit(MEV_INSTRUCTION)) {
     Value second = pyl_int(vm, (int64_t)off);
     ran |= mon_dispatch(vm, MEV_INSTRUCTION, p, ci, second, nullptr, 0, off, true);
   }
@@ -811,21 +813,19 @@ static MonitorState* mon_used(VM& vm, int t) {
   return m;
 }
 
-// 重算 active：全局掩码 ∪ 任一 Proto 的局部掩码（局部事件不写全局 events，必须扫一遍）
+// 重算 active：全局掩码 ∪ 任一 Proto 的局部掩码。保留具体事件位（旧版对局部事件直接置 1，
+// 让"启用了任意事件"看起来所有事件都启用，mon_instruction_head 每条指令都完整 dispatch）。
 static void mon_recompute_active(VM& vm, MonitorState* m) {
-  m->active = 0;
-  for (int q = 0; q < MON_TOOL_COUNT; q++) m->active |= m->events[q];
-  if (!m->active) {
-    for (GCObject* o = vm.gc.objects; o; o = o->next) {
-      if (o->tt != T_PROTO) continue;
-      ProtoMon* pm = (ProtoMon*)((Proto*)o)->mon_data;
-      if (!pm) continue;
-      for (int q = 0; q < MON_TOOL_COUNT; q++)
-        if (pm->local[q]) { m->active = 1; break; }
-      if (m->active) break;
-    }
+  uint32_t mask = 0;
+  for (int q = 0; q < MON_TOOL_COUNT; q++) mask |= m->events[q];
+  for (GCObject* o = vm.gc.objects; o; o = o->next) {
+    if (o->tt != T_PROTO) continue;
+    ProtoMon* pm = (ProtoMon*)((Proto*)o)->mon_data;
+    if (!pm) continue;
+    for (int q = 0; q < MON_TOOL_COUNT; q++) mask |= pm->local[q];
   }
-  vm.mon_active = m->active ? 1 : 0;
+  m->active = mask;
+  vm.mon_active = mask ? 1 : 0;
   vm.mon_any = (vm.mon_active || vm.mon_frames) ? 1 : 0;
 }
 

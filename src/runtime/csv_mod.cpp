@@ -175,52 +175,55 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
   auto KWD = [&]() -> Dict* { return v_is_ptr(kwv) ? (Dict*)v_ptr(kwv) : nullptr; };
 
   // 取值序：kw 覆盖 > base 属性（trygetattr）> 内置默认（CPython DIALECT_GETATTR 同序）
-  Value v[8] = {VAL_UNDEF, VAL_UNDEF, VAL_UNDEF, VAL_UNDEF,
-                VAL_UNDEF, VAL_UNDEF, VAL_UNDEF, VAL_UNDEF};
+  // 只用槽保存，不留裸 Value 数组：后面的属性读取/真值判定可跑用户代码并搬迁前面取到的值，
+  // 裸元素不会随 GC 更新（旧版靠 scope.pin 保活，但读回时仍是 from-space 旧地址）。
   RootScope scope(vm);
   static const char* kNames[8] = {"delimiter", "doublequote", "escapechar", "lineterminator",
                                   "quotechar", "quoting", "skipinitialspace", "strict"};
   bool from_kw[8] = {false, false, false, false, false, false, false, false};
-  auto keep = [&](int i) { if (v_is_ptr(v[i])) scope.pin(v[i]); };  // 立即量/None/未给不占槽
-  for (int i = 0; i < 8; i++) {  // nogc: 至多 8 轮（参数个数，表增长以 8 为界）；取到的值已由 scope.keep 显式挂根，轮末无需清表
-    if (csv_kw_get(vm, KWD(), kNames[i], &v[i]) && v[i] != VAL_UNDEF) from_kw[i] = true;
+  RootScope::Slot vs[8];
+  for (int i = 0; i < 8; i++) vs[i] = scope.slot(VAL_UNDEF);
+  auto V = [&](int i) -> Value { return scope.get(vs[i]); };
+  for (int i = 0; i < 8; i++) {  // nogc: 至多 8 轮（参数个数，表增长以 8 为界）；取到的值立即进槽
+    Value got = VAL_UNDEF;
+    if (csv_kw_get(vm, KWD(), kNames[i], &got) && got != VAL_UNDEF) from_kw[i] = true;
     if (!from_kw[i] && base != VAL_UNDEF) {
       Value tmp = VAL_NONE;
-      v[i] = VAL_UNDEF;
+      got = VAL_UNDEF;
       // native Dialect base 走拦截函数直读（pyl_trygetattr 只认 INSTANCE/TYPE/ MODULE+方法表——native 数据属性梯不在其内，误信即全默认）
       if (v_is_ptr(base) && v_ptr(base)->tt == T_CSVDIALECT) {
         if (csv_dialect_getattr(vm, (CsvDialect*)v_ptr(base),
                                 pyl_str_c(vm, kNames[i]), &tmp))
-          v[i] = tmp;
+          got = tmp;
       } else if (pyl_trygetattr(vm, base, pyl_str_c(vm, kNames[i]), &tmp)) {
-        v[i] = tmp;
+        got = tmp;
       }
     }
-    // 取值即钉：native base 的字符属性经 csv_dialect_getattr 现造fresh 串
-    keep(i);
+    scope.set(vs[i], got);  // 取值即钉；槽是唯一真相
   }
   // 内置默认（显式 None 不替换——交由 csv_set_char 按各字段规则报错）
-  if (v[0] == VAL_UNDEF) { v[0] = v_ptrv(pyl_str_c(vm, ",")); keep(0); }      // delimiter
-  if (v[4] == VAL_UNDEF) { v[4] = v_ptrv(pyl_str_c(vm, "\"")); keep(4); }     // quotechar
-  if (v[3] == VAL_UNDEF) { v[3] = v_ptrv(pyl_str_c(vm, "\r\n")); keep(3); }   // lineterminator
+  if (V(0) == VAL_UNDEF) scope.set(vs[0], v_ptrv(pyl_str_c(vm, ",")));      // delimiter
+  if (V(4) == VAL_UNDEF) scope.set(vs[4], v_ptrv(pyl_str_c(vm, "\"")));     // quotechar
+  if (V(3) == VAL_UNDEF) scope.set(vs[3], v_ptrv(pyl_str_c(vm, "\r\n")));   // lineterminator
 
-  // 校验与提取（全部在 alloc 前完成——构造窗内只余纯存储）
-  uint32_t delim = csv_set_char(vm, v[0], "delimiter", false);
-  bool dbl = csv_set_bool(vm, v[1], true);
-  uint32_t esc = csv_set_char(vm, v[2], "escapechar", true);
-  uint32_t quote = csv_set_char(vm, v[4], "quotechar", true);
-  bool skip = csv_set_bool(vm, v[6], false);
-  bool strict = csv_set_bool(vm, v[7], false);
-  if (!(v_is_ptr(v[3]) && v_ptr(v[3])->tt == T_STR))
+  // 校验与提取（全部在 alloc 前完成——构造窗内只余纯存储）。每次读都从槽重取：
+  // csv_set_bool / v_as_int64 可跑 __bool__/__index__，期间早先取到的值可能已被搬迁。
+  uint32_t delim = csv_set_char(vm, V(0), "delimiter", false);
+  bool dbl = csv_set_bool(vm, V(1), true);
+  uint32_t esc = csv_set_char(vm, V(2), "escapechar", true);
+  uint32_t quote = csv_set_char(vm, V(4), "quotechar", true);
+  bool skip = csv_set_bool(vm, V(6), false);
+  bool strict = csv_set_bool(vm, V(7), false);
+  if (!(v_is_ptr(V(3)) && v_ptr(V(3))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "lineterminator must be set");
   int64_t q = kQMin;
-  if (v[5] != VAL_UNDEF) {
-    if (!v_as_int64(vm, v[5], &q))
+  if (V(5) != VAL_UNDEF) {
+    if (!v_as_int64(vm, V(5), &q))
       pyl_error(vm, EXC_TYPE, "\"quoting\" must be an integer");
     if (q < kQMin || q > kQNotNull) pyl_error(vm, EXC_TYPE, "bad \"quoting\" value");
   }
   // quotechar=None 且 quoting 未显式给 → QUOTE_NONE（CPython py2.3 兼容特例）
-  if (quote == kCsvNotSet && v[5] == VAL_UNDEF) q = kQNone;
+  if (quote == kCsvNotSet && V(5) == VAL_UNDEF) q = kQNone;
   if (q != kQNone && quote == kCsvNotSet)
     pyl_error(vm, EXC_TYPE, "quotechar must be set if quoting enabled");
   if (delim == kCsvNotSet)
@@ -235,8 +238,8 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
   d->skipinitialspace = skip ? 1 : 0;
   d->strict = strict ? 1 : 0;
   d->quoting = (int32_t)q;
-  d->lineterminator = (Str*)v_ptr(v[3]);
-  gc_barrier(vm, (GCObject*)d, v[3]);  // d 新建（屏为 no-op）——与字段写纪律同型保留
+  d->lineterminator = (Str*)v_ptr(V(3));
+  gc_barrier(vm, (GCObject*)d, V(3));  // d 新建（屏为 no-op）——与字段写纪律同型保留
   return v_ptrv(d);  // 取值窗由作用域回收（d 由 rd 钉至返回）
 }
 
