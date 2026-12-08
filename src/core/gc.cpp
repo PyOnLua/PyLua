@@ -454,12 +454,10 @@ static void gc_trav_proto(VM& vm, GCObject* o) {
   if (p->varnames)
     for (uint32_t i = 0; i < p->nvarnames; i++)
       gc_mark_obj(vm, &p->varnames[i]);
-  if (p->ics)  // 内联缓存槽的 val 是 GC 引用（按槽活/键代际过滤；过期地址键槽不是根）
+  if (p->ics)  // 内联缓存槽的 val 是 GC 引用（活槽即根；所有 kind 已 uid/稳定键化，不再看 addr）
     for (uint32_t i = 0; i < p->ncode; i++) {
       ICSlot& ic = p->ics[i];
       if (ic.valid != vm.ic_epoch) continue;
-      if ((ic.kind == 3 || ic.kind == 5 || ic.kind == 8) &&
-          ic.addr != vm.ic_addr_epoch) continue;
       gc_mark_value(vm, &ic.val);
     }
 }
@@ -1697,9 +1695,9 @@ static void gc_nursery_destroy(VM& vm) {
 
 static void gc_minor_impl(VM& vm, bool full);
 
-// 搬迁后失效地址键缓存（B1）：kind4 的实例键已改 uid（跨搬迁稳定），值缓存槽
-// （kind1/2/7）由 gc_trav_proto 就地写回；仍在用原始地址作键的只有 GLOBAL kind3/5
-// 的 env Dict* 与 CALL kind8 的被调者指针——用独立的 ic_addr_epoch 只失效这些槽。
+// 搬迁后失效地址键缓存：当前所有 IC kind 都已改成 uid/稳定键（kind4/2 实例、GLOBAL env、
+// CALL 被调者均用 GCObject.uid|bit63；kind6/7 用不可搬的 Shape*）。ic_addr_epoch 暂无消费者，
+// 保留为防御位：将来新增任何以可搬对象地址作 key1 的 kind，必须同时检查 addr==ic_addr_epoch。
 static void gc_clear_all_ics(VM& vm) {
   for (GCObject* o = vm.gc.objects; o; o = o->next)
     if (o->tt == T_PROTO) {
@@ -2003,7 +2001,7 @@ static void gc_apicheck_type_attr_caches(VM& vm) {
   }
 }
 // APICHECK：IC 值槽（kind1/2/3/7 的 val 是 GC 引用）搬迁后不得仍指死 nursery 区。
-// 地址键槽按 ic_addr_epoch 过滤（过期槽不是根，也允许持有陈旧 val）。
+// 所有 kind 已 uid/稳定键化，活槽即根；死 Proto 尚未 sweep，其槽允许悬垂。
 static void gc_apicheck_ic_values(VM& vm) {
   for (GCObject* o = vm.gc.objects; o; o = o->next) {
     if (o->tt != T_PROTO) continue;
@@ -2013,8 +2011,6 @@ static void gc_apicheck_ic_values(VM& vm) {
     for (uint32_t i = 0; i < p->ncode; i++) {
       ICSlot& ic = p->ics[i];
       if (ic.valid != vm.ic_epoch) continue;
-      if ((ic.kind == 3 || ic.kind == 5 || ic.kind == 8) &&
-          ic.addr != vm.ic_addr_epoch) continue;
       if (!v_is_ptr(ic.val)) continue;
       GCObject* v = v_ptr(ic.val);
       if (gc_in_nursery_dead(vm, v)) {

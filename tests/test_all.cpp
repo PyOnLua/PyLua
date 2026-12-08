@@ -3367,8 +3367,8 @@ static void test_ic_epoch_split() {
   call_loop();
   call_loop();  // 填充循环体内各 kind 的 IC
 
-  auto scan = [&](int* n_value, int* n_addr, int* n_addr_live, int* n_k4) {
-    *n_value = *n_addr = *n_addr_live = *n_k4 = 0;
+  auto scan = [&](int* n_value, int* n_global, int* n_k4) {
+    *n_value = *n_global = *n_k4 = 0;
     for (GCObject* o = m.gc.objects; o; o = o->next) {
       if (o->tt != T_PROTO) continue;
       Proto* p = (Proto*)o;
@@ -3377,8 +3377,7 @@ static void test_ic_epoch_split() {
         ICSlot& ic = p->ics[i];
         if (ic.valid != m.ic_epoch) continue;
         if (ic.kind == 3 || ic.kind == 5 || ic.kind == 8) {
-          (*n_addr)++;
-          if (ic.addr == m.ic_addr_epoch) (*n_addr_live)++;
+          (*n_global)++;
         } else {
           (*n_value)++;
           if (ic.kind == 4) (*n_k4)++;
@@ -3386,10 +3385,10 @@ static void test_ic_epoch_split() {
       }
     }
   };
-  int nv, na, nal, nk4;
-  scan(&nv, &na, &nal, &nk4);
+  int nv, ng, nk4;
+  scan(&nv, &ng, &nk4);
   CHECK(nv > 0);  // kind1/2/4/6/7
-  CHECK(na > 0);  // kind3/5/8
+  CHECK(ng > 0);  // kind3/5/8（GLOBAL/CALL，uid 键）
   CHECK(nk4 > 0); // 属性 dict 模式确实落 kind4
   uint8_t ie0 = m.ic_epoch, ae0 = m.ic_addr_epoch;
 
@@ -3400,17 +3399,17 @@ static void test_ic_epoch_split() {
   for (int i = 0; i < 3000; i++) list_push(m, keep, v_ptrv(bi_from_i64(m, 0x100000000ll + i)));
   gc_minor(m);
   CHECK(m.ic_epoch == ie0);          // 填充代际不随搬迁变
-  CHECK(m.ic_addr_epoch != ae0);     // 地址键代际递增
-  scan(&nv, &na, &nal, &nk4);
+  CHECK(m.ic_addr_epoch != ae0);     // 地址键代际递增（当前无消费者，防御位）
+  scan(&nv, &ng, &nk4);
   CHECK(nv > 0);                     // uid/值缓存槽仍有效（未被整体清掉）
-  CHECK(nal == 0);                   // 地址键槽全部被新代际挡住（搬迁后尚未重执行 loop）
+  CHECK(ng > 0);                     // GLOBAL/CALL 槽也已 uid 键化：搬迁后仍有效
   CHECK(nk4 > 0);
 
-  // 搬迁后重执行：地址键 IC miss → 慢路径回填新代际；kind4 走 uid 键
+  // 搬迁后重执行：所有 IC 键都跨搬迁稳定；GV 递增计数验证 GLOBAL/CALL 路径正确
   call_loop();
-  scan(&nv, &na, &nal, &nk4);
+  scan(&nv, &ng, &nk4);
   CHECK(nv > 0);
-  CHECK(nal > 0);                    // 地址键槽已按当前代际回填
+  CHECK(ng > 0);
   Value gv;
   CHECK(dict_get_str(m, ENV(), pyl_str_c(m, "GV"), &gv) && v_int(gv) == 600);
 

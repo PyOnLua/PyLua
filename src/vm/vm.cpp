@@ -83,8 +83,8 @@ static ICSlot* ics_alloc(VM& vm, Proto* p) {
   return t;
 }
 // 热路径保持精简（每条带 IC 的指令都取槽），冷路径拆出不内联。
-// 填充标记：valid=填充代际（回绕才清），addr=地址键代际（GLOBAL kind3/5、CALL kind8 用；
-// 其余 kind 含 kind4 的实例 uid 键不依赖地址，跨搬迁保持有效）。
+// 填充标记：valid=填充代际（回绕才清），addr=地址键代际（当前所有 kind 已 uid/稳定键化，
+// 无消费者；保留给未来新增"以可搬对象地址作 key1"的 kind 作防御检查）。
 static inline void ic_fill(VM& vm, ICSlot* ic) {
   ic->valid = vm.ic_epoch;
   ic->addr = vm.ic_addr_epoch;
@@ -2784,8 +2784,8 @@ enter_loop:;
       Str* name = kname(vm, proto, i_bx(inst));
       ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
       if (env && ic->valid == vm.ic_epoch && ic->kind == 5 &&
-          ic->addr == vm.ic_addr_epoch && ic->ver1 == env->gen &&
-          ic->key1 == (uintptr_t)env && ic->key2 == (uintptr_t)name) {
+          ic->ver1 == env->gen && ic->key1 == ic_uid_key((GCObject*)env) &&
+          ic->key2 == (uintptr_t)name) {
         uint32_t ei = ic->aux;
         if (ei < env->esize && env->entries[ei].k == v_ptrv(name)) {
           R(i_a(inst)) = env->entries[ei].v;
@@ -2794,7 +2794,7 @@ enter_loop:;
       }
       // IC：env+name+双版本 命中直取（kind3 值缓存——builtins 回退命中的驻留形态）
       if (env && ic->valid == vm.ic_epoch && ic->kind == 3 &&
-          ic->addr == vm.ic_addr_epoch && ic->key1 == (uintptr_t)env &&
+          ic->key1 == ic_uid_key((GCObject*)env) &&
           ic->key2 == (uintptr_t)name && ic->ver1 == env->version &&
           ic->ver2 == vm.builtins->version) {
         R(i_a(inst)) = ic->val;
@@ -2804,8 +2804,8 @@ enter_loop:;
       int32_t ei = env ? dict_find_index_str(vm, env, name) : -1;
       if (ei >= 0) {
         out = env->entries[ei].v;
-        if (env->esize <= 0xFFFF) {  // 槽位化回填（key1=env 指针 + aux=下标；不持 GC 引用免 barrier）
-          ic->key1 = (uintptr_t)env;
+        if (env->esize <= 0xFFFF) {  // 槽位化回填（key1=env uid + aux=下标；不持 GC 引用免 barrier）
+          ic->key1 = ic_uid_key((GCObject*)env);
           ic->aux = (uint32_t)ei;
           ic->key2 = (uintptr_t)name;
           ic->ver1 = env->gen;
@@ -2813,7 +2813,7 @@ enter_loop:;
           ic->kind = 5;
           ic_fill(vm, ic);
         } else {
-          ic->key1 = (uintptr_t)env;
+          ic->key1 = ic_uid_key((GCObject*)env);
           ic->key2 = (uintptr_t)name;
           ic->ver1 = env->version;
           ic->ver2 = vm.builtins->version;
@@ -2824,7 +2824,7 @@ enter_loop:;
         }
         R(i_a(inst)) = out;
       } else if (dict_get_str(vm, vm.builtins, name, &out)) {
-        ic->key1 = (uintptr_t)env;
+        ic->key1 = ic_uid_key((GCObject*)env);
         ic->key2 = (uintptr_t)name;
         ic->ver1 = env->version;
         ic->ver2 = vm.builtins->version;
@@ -3578,14 +3578,15 @@ enter_loop:;
       }
       Value callee = vm.co->stack[fi];
       chk_def(vm, callee);
-      // CALL 点单态 IC（kind=8，地址键）：key1=被调者（BOUND 记内层函数）指针，key2=形状。
-      // 被调者是 Function/Native/Bound 内层函数——Function 可搬，故必须叠加 ic_addr_epoch；
-      // 与属性 kind4（实例 uid 键）区分开，避免同一 kind 编号两套键语义。
+      // CALL 点单态 IC（kind=8）：key1=被调者（BOUND 记内层函数）的 uid|bit63，key2=形状。
+      // uid 跨复制/晋升稳定，Call IC 不再需要地址代际；与属性 kind4（实例 uid 键）共用同一套
+      // "GC 对象身份键"语义（kind 编号只用于区分键槽布局）。
       ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
-      if (ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 8 &&
+      if (ic->valid == vm.ic_epoch && ic->kind == 8 &&
           v_is_ptr(callee) && !mon_c_events_active(vm)) {
         GCObject* co_ = v_ptr(callee);
-        if (ic->key2 == 1 && co_->tt == T_FUNCTION) {
+        if (ic->key2 == 1 && co_->tt == T_FUNCTION &&
+            ic->key1 == ic_uid_key(co_)) {
           Function* fn = (Function*)co_;
           if (!(fn->p->flags & PF_GENERATOR)) {
             if (push_pyframe(vm, fi, fn, nargs, nullptr) == PRE_PY_FRAME) {
@@ -3596,7 +3597,8 @@ enter_loop:;
             gc_safepoint_blocked(vm);
             VM_BREAK();
           }
-        } else if (ic->key2 == 2 && co_->tt == T_NATIVE) {
+        } else if (ic->key2 == 2 && co_->tt == T_NATIVE &&
+                   ic->key1 == ic_uid_key(co_)) {
           stack_grow(vm, vm.co, fi + nargs + 2 + 64);
           if (vm.co->stack_top < fi + nargs + 2)
             stack_raise_top(vm.co, fi + nargs + 2, fi + 1 + nargs);
@@ -3607,10 +3609,12 @@ enter_loop:;
           VM_BREAK();
         } else if (co_->tt == T_BOUND) {
           Bound* b = (Bound*)co_;
-          if (v_is_ptr(b->func) && (uintptr_t)v_ptr(b->func) == ic->key1) {
+          if (v_is_ptr(b->func)) {
             GCObject* f2 = v_ptr(b->func);
-            if (ic->key2 == 3 && f2->tt == T_FUNCTION &&
-                !(((Function*)f2)->p->flags & PF_GENERATOR)) {
+            if (ic->key1 != ic_uid_key(f2)) {
+              // 内层函数已换：继续走慢路径
+            } else if (ic->key2 == 3 && f2->tt == T_FUNCTION &&
+                       !(((Function*)f2)->p->flags & PF_GENERATOR)) {
               stack_grow(vm, vm.co, fi + nargs + 3 + 64);
               // 先抬升再写实参区：原先 memmove 先于抬升
               if (vm.co->stack_top < fi + nargs + 3)
@@ -3625,8 +3629,7 @@ enter_loop:;
               }
               gc_safepoint_blocked(vm);
               VM_BREAK();
-            }
-            if (ic->key2 == 4 && f2->tt == T_NATIVE) {
+            } else if (ic->key2 == 4 && f2->tt == T_NATIVE) {
               stack_grow(vm, vm.co, fi + nargs + 3 + 64);
               if (vm.co->stack_top < fi + nargs + 3)
                 stack_raise_top(vm.co, fi + nargs + 3, fi + nargs + 2);
@@ -3650,15 +3653,15 @@ enter_loop:;
       if (v_is_ptr(callee)) {
         GCObject* co_ = v_ptr(callee);
         if (co_->tt == T_FUNCTION && !(((Function*)co_)->p->flags & PF_GENERATOR)) {
-          ic_key1 = (uintptr_t)co_; ic_key2 = 1; ic_valid = 1;
+          ic_key1 = ic_uid_key(co_); ic_key2 = 1; ic_valid = 1;
         } else if (co_->tt == T_NATIVE) {
-          ic_key1 = (uintptr_t)co_; ic_key2 = 2; ic_valid = 1;
+          ic_key1 = ic_uid_key(co_); ic_key2 = 2; ic_valid = 1;
         } else if (co_->tt == T_BOUND && v_is_ptr(((Bound*)co_)->func)) {
           GCObject* f2 = v_ptr(((Bound*)co_)->func);
           if (f2->tt == T_FUNCTION && !(((Function*)f2)->p->flags & PF_GENERATOR)) {
-            ic_key1 = (uintptr_t)f2; ic_key2 = 3; ic_valid = 1;
+            ic_key1 = ic_uid_key(f2); ic_key2 = 3; ic_valid = 1;
           } else if (f2->tt == T_NATIVE) {
-            ic_key1 = (uintptr_t)f2; ic_key2 = 4; ic_valid = 1;
+            ic_key1 = ic_uid_key(f2); ic_key2 = 4; ic_valid = 1;
           }
         }
       }

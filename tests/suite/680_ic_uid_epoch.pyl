@@ -1,6 +1,6 @@
-# 680_ic_uid_epoch — B1：kind4 实例键改 uid、IC 代际拆分后，搬迁频繁仍命中正确
+# 680_ic_uid_epoch — B1：所有 IC kind 改身份键（kind4/2 实例、GLOBAL env、CALL 被调者均 uid）
 # 覆盖 kind4（attrs 下标）、kind2（类值）、kind1（方法）、kind6（shape 槽）、
-# kind5（GLOBAL 地址键）、kind8（CALL 地址键）；每一次 minor 都会搬走实例/函数。
+# kind5（GLOBAL）、kind8（CALL）；每一次 minor 都会搬走实例/函数，命中仍须正确。
 import gc
 
 class C:
