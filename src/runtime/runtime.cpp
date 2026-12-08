@@ -1194,13 +1194,19 @@ static Value n_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int nits = nargs - 1;
   if (nits > SCRATCH_MAX_N) pyl_error(vm, EXC_TYPE, "map() too many iterables");
   ScratchMem isc;
-  Value* iters = (Value*)isc.get(vm, (size_t)nits * sizeof(Value));
+  // 迭代器数组 + 对应根槽并存：后位 __iter__ 可能搬迁已建迭代器（T_ITER 可搬），
+  // 裸 Value 数组不会被 GC 写回，必须在 nat_make 前按根槽重取。
+  const size_t nit = (size_t)nits;
+  void* mem = isc.get(vm, nit * sizeof(Value) + nit * sizeof(uint32_t));
+  Value* iters = (Value*)mem;
+  uint32_t* slots = (uint32_t*)((char*)mem + nit * sizeof(Value));
   RootScope s(vm);  // 迭代器（变长）由作用域回收；构造 NatIter 前最后一个分配是 gc_alloc
   // 逐个入作用域：getiter 可跑用户 __iter__——后位迭代器创建窗会收走前位 fresh 迭代器
-  for (int i = 0; i < nits; i++) {  // nogc: 每轮一个迭代器（个数为界），已由 s.keep 显式挂根
+  for (int i = 0; i < nits; i++) {
     iters[i] = pyl_getiter(vm, ARG(i + 1));
-    s.pin(iters[i]);
+    slots[i] = s.slot(iters[i]).idx;
   }
+  for (int i = 0; i < nits; i++) iters[i] = s.get(RootScope::Slot{slots[i]});  // 重取搬迁后地址
   Value r = nat_make(vm, 1, 0, ARG(0), VAL_NONE, nits, iters);
   isc.release(vm);
   return r;
@@ -3002,12 +3008,16 @@ static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   if (nargs > SCRATCH_MAX_N) pyl_error(vm, EXC_TYPE, "zip() too many iterables");
   ScratchMem isc;
-  Value* iters = nargs ? (Value*)isc.get(vm, (size_t)nargs * sizeof(Value)) : nullptr;
+  const size_t nit = (size_t)nargs;
+  void* zmem = nit ? isc.get(vm, nit * sizeof(Value) + nit * sizeof(uint32_t)) : nullptr;
+  Value* iters = (Value*)zmem;
+  uint32_t* zslots = (uint32_t*)((char*)zmem + nit * sizeof(Value));
   RootScope s(vm);
-  for (int i = 0; i < nargs; i++) {  // nogc: 每轮一个迭代器（个数为界），已由 s.keep 显式挂根
+  for (int i = 0; i < nargs; i++) {  // 后位 __iter__ 可搬迁先建迭代器：根槽存真相
     iters[i] = pyl_getiter(vm, ARG(i));
-    s.pin(iters[i]);
+    zslots[i] = s.slot(iters[i]).idx;
   }
+  for (int i = 0; i < nargs; i++) iters[i] = s.get(RootScope::Slot{zslots[i]});  // 重取
   Value r = nat_make(vm, 3, strict ? 1 : 0, VAL_NONE, VAL_NONE, nargs, iters);
   isc.release(vm);
   return r;

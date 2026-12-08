@@ -549,10 +549,10 @@ static void inplace_set_binop(VM& vm, Value a, Value b, int mode) {  // 0=& 1=- 
     for (uint32_t i = 0; ; i++) {
       List* sn = SN();
       if (i >= sn->size) break;
-      Value k = sn->items[i];
-      bool in = set_has(vm, O(), k);  // hash/eq 可能搬迁 s/o
+      PinGuard pk(vm, sn->items[i]);  // k 可为 tuple 等可搬对象：hash/eq 重入后须从槽重取
+      bool in = set_has(vm, O(), pk.get());  // hash/eq 可能搬迁 s/o
       bool del = (mode == 0 && !in) || (mode == 1 && in);
-      if (del) dict_del(vm, S()->items, k);
+      if (del) dict_del(vm, S()->items, pk.get());
     }
     return;
   }

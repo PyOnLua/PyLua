@@ -169,6 +169,10 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
     return base;
   base = csv_base_resolve(vm, base);
   LocalPin lp_base(vm, base);
+  // kw 本身可变：取值循环里 pyl_str_c/属性读取可触发 GC，按 Value 根自动更新
+  Value kwv = kw ? v_ptrv(kw) : VAL_NONE;
+  LocalPin lp_kw(vm, kwv);
+  auto KWD = [&]() -> Dict* { return v_is_ptr(kwv) ? (Dict*)v_ptr(kwv) : nullptr; };
 
   // 取值序：kw 覆盖 > base 属性（trygetattr）> 内置默认（CPython DIALECT_GETATTR 同序）
   Value v[8] = {VAL_UNDEF, VAL_UNDEF, VAL_UNDEF, VAL_UNDEF,
@@ -179,7 +183,7 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
   bool from_kw[8] = {false, false, false, false, false, false, false, false};
   auto keep = [&](int i) { if (v_is_ptr(v[i])) scope.pin(v[i]); };  // 立即量/None/未给不占槽
   for (int i = 0; i < 8; i++) {  // nogc: 至多 8 轮（参数个数，表增长以 8 为界）；取到的值已由 scope.keep 显式挂根，轮末无需清表
-    if (csv_kw_get(vm, kw, kNames[i], &v[i]) && v[i] != VAL_UNDEF) from_kw[i] = true;
+    if (csv_kw_get(vm, KWD(), kNames[i], &v[i]) && v[i] != VAL_UNDEF) from_kw[i] = true;
     if (!from_kw[i] && base != VAL_UNDEF) {
       Value tmp = VAL_NONE;
       v[i] = VAL_UNDEF;

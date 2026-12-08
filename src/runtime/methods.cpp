@@ -1385,12 +1385,15 @@ static Value m_dict_items(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value m_dict_setdefault(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "setdefault");
-  Dict* d = as_dict(vm, MSELF, "setdefault");
+  as_dict(vm, MSELF, "setdefault");  // 类型校验
+  PinGuard pd(vm, MSELF);            // 键 __hash__/__eq__ 重入：dict 与键/默认值都可能搬迁
+  PinGuard pk(vm, MARG(1));
   Value out;
-  if (dict_get(vm, d, MARG(1), &out)) return out;
+  if (dict_get(vm, (Dict*)v_ptr(pd.get()), pk.get(), &out)) return out;
   Value def = MNARG(2) ? MARG(2) : VAL_NONE;
-  dict_set(vm, d, MARG(1), def);
-  return def;
+  PinGuard pv(vm, def);
+  dict_set(vm, (Dict*)v_ptr(pd.get()), pk.get(), pv.get());
+  return pv.get();
 }
 static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   as_dict(vm, MSELF, "update");       // 类型校验
