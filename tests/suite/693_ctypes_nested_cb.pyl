@@ -1,0 +1,37 @@
+# 693_ctypes_nested_cb — 审核-08：外层 ffi_call 的 CFUNCTYPE 回调里再进 f_call_function
+# （不同签名）时，cif 缓存条目不得被原地覆写；嵌套调用与外层返回值都必须正确。
+# Windows 专用（msvcrt 的 qsort/strlen/abs）；依赖 build/Lib/_ctypes.pil。
+from ctypes import CDLL, CFUNCTYPE, c_char_p, c_int, c_size_t, c_void_p
+from ctypes import _ctypes as _ct
+
+MSVCRT = CDLL('msvcrt')
+strlen = MSVCRT.strlen
+strlen.argtypes = [c_char_p]
+strlen.restype = c_size_t
+iabs = MSVCRT.abs
+iabs.argtypes = [c_int]
+iabs.restype = c_int
+
+CMP = CFUNCTYPE(c_int, c_void_p, c_void_p)
+seen = [0]
+
+
+def cmp(pa, pb):
+    a = _ct.getfield(pa, 0, 5)
+    b = _ct.getfield(pb, 0, 5)
+    # 外层 ffi_call（qsort）进行中：两次不同签名的嵌套调用
+    n = strlen(b'probe')
+    m = iabs(-7)
+    if n == 5 and m == 7:
+        seen[0] += 1
+    return a - b
+
+
+qs = MSVCRT.qsort
+qs.argtypes = [c_void_p, c_size_t, c_size_t, CMP]
+qs.restype = None
+arr = (c_int * 5)(5, 2, 9, 1, 7)
+qs(arr._addr, 5, 4, CMP(cmp))
+print('nested', [v for v in arr])
+print('calls', seen[0] > 0)
+print('DONE')

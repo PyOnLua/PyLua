@@ -1,0 +1,23 @@
+# 694_ssl_audit08 — 审核-08 ssl 回归：
+#   1) 超长主机名不得静默跳过 SNI/主机名校验（旧实现 text_arg 失败置空 host 后继续）；
+#   2) check_hostname=True 但没有主机名 → 明确报错；
+#   3) 空 ALPN 输入（bytearray()）必须被接受（旧实现把 NULL 缓冲当类型错误）。
+import _ssl
+
+if not _ssl.available():
+    raise SystemExit('694 需要 OpenSSL: ' + _ssl.error())
+
+ctx = _ssl.ctx_new(0)
+
+try:
+    ctx.wrap_socket(-1, 0, 'a' * 300, 1)
+except Exception as e:
+    print('toolong', type(e).__name__, e)
+
+try:
+    ctx.wrap_socket(-1, 0, '', 1)
+except Exception as e:
+    print('nohost', type(e).__name__, e)
+
+print('alpn-empty', ctx.set_alpn_protocols(bytearray()))
+print('DONE')

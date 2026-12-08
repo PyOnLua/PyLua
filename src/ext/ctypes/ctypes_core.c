@@ -925,24 +925,30 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 
   // ffi_cif：全标量签名走 per-VM 签名缓存（直接映射 8 槽）；含 struct/array 的签名不缓存
   //（其 ffi_type 属于 GC 盒，缓存裸指针会悬垂）。缓存条目内的 at[] 是 cif 的宿主且不搬。
+  // 🔴CFUNCTYPE 回调可重入 f_call_function：外层 ffi_call 期间（c_call_depth>0）命中同槽会
+  // 原地覆写 e->cif/e->at[]，外层返回即写错返回 ABI——重入期一律绕过缓存走栈 cif。
   ffi_cif stack_cif;
   ffi_cif* cifp = &stack_cif;
-  int cacheable = rspec < CT_TYPE_ADDR_MIN;
+  int32_t nf = -1;  // 先归一化再哈希/比较：64→32 位截断会让不同 nfixed 共用条目
+  if (nfixed >= 0) {
+    if (nfixed > (int64_t)n) CT_CALL_FAIL("call_function: nfixed > nargs");
+    nf = (int32_t)nfixed;
+  }
+  int cacheable = rspec < CT_TYPE_ADDR_MIN && !(stt && stt->c_call_depth > 0);
   for (uint32_t i = 0; cacheable && i < n; i++)
     if (ks[i] >= CT_TYPE_ADDR_MIN) cacheable = false;
   CtCifEnt* cif_cache = cacheable ? ct_cif_cache(stt) : NULL;
   if (cif_cache) {
-    uint64_t h = ct_cif_hash(ks, n, rspec, (int32_t)nfixed);
+    uint64_t h = ct_cif_hash(ks, n, rspec, nf);
     CtCifEnt* e = &cif_cache[(uint32_t)(h % CT_CIF_CACHE_N)];
-    if (e->hash != h || e->n != n || e->nfixed != (int32_t)nfixed ||
+    if (e->hash != h || e->n != n || e->nfixed != nf ||
         e->rspec != rspec || memcmp(e->kinds, ks, (size_t)n * sizeof(int64_t)) != 0) {
       e->hash = 0;  // 先失效：prep 失败不留半成品条目
       for (uint32_t i = 0; i < n; i++) e->at[i] = at[i];
       e->at[n] = NULL;
       ffi_status st;
-      if (nfixed >= 0) {
-        if (nfixed > (int64_t)n) CT_CALL_FAIL("call_function: nfixed > nargs");
-        st = ffi_prep_cif_var(&e->cif, FFI_DEFAULT_ABI, (unsigned)nfixed, n, rt, e->at);
+      if (nf >= 0) {
+        st = ffi_prep_cif_var(&e->cif, FFI_DEFAULT_ABI, (unsigned)nf, n, rt, e->at);
         if (st != FFI_OK)
           CT_CALL_FAIL("call_function: variadic calls not supported on this platform (libffi %d)", (int)st);
       } else {
@@ -950,7 +956,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
         if (st != FFI_OK) CT_CALL_FAIL("call_function: ffi_prep_cif failed (%d)", (int)st);
       }
       e->n = n;
-      e->nfixed = (int32_t)nfixed;
+      e->nfixed = nf;
       e->rspec = rspec;
       memcpy(e->kinds, ks, (size_t)n * sizeof(int64_t));
       e->hash = h;
@@ -958,9 +964,8 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     cifp = &e->cif;
   } else {
     ffi_status st;
-    if (nfixed >= 0) {
-      if (nfixed > (int64_t)n) CT_CALL_FAIL("call_function: nfixed > nargs");
-      st = ffi_prep_cif_var(&stack_cif, FFI_DEFAULT_ABI, (unsigned)nfixed, n, rt, at);
+    if (nf >= 0) {
+      st = ffi_prep_cif_var(&stack_cif, FFI_DEFAULT_ABI, (unsigned)nf, n, rt, at);
       if (st != FFI_OK)
         CT_CALL_FAIL("call_function: variadic calls not supported on this platform (libffi %d)", (int)st);
     } else {
