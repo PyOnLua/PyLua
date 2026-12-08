@@ -1,0 +1,5 @@
+# helper_690_hostile — 690 的 from-import-* 夹具（无同名 .out = 辅助模块）
+xa = 11
+xb = 22
+xc = 33
+__all__ = ['xa', 'xb', 'xc']

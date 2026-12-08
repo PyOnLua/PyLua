@@ -1,0 +1,129 @@
+# 690_audit08_core_move — 审核-08 FATAL 回归：搬迁 GC 窗口下的属性查找与 import *。
+#   1) attrs 变 generic 后，探测键的 __eq__ 能在 GETFIELD / SELF 的查找中途强制执行全量
+#      回收：Bound.self（方法绑定）与类属性值必须是搬迁后的现地址。
+#   2) property(fget) 构造里的 "__doc__" 读取可跑 __getattr__：Wrapper 盒必须随搬迁重取。
+#   3) from m import * 的 __all__ 迭代可重入回收：调用方 env 字典必须随搬迁重取。
+import gc
+
+fails = []
+
+
+def check(name, cond):
+    if not cond:
+        fails.append(name)
+
+
+# 敌对键：哈希与目标属性名对齐（同一探测链），触发 __eq__ 时强制全量回收。
+class K:
+    def __init__(self, owner, target):
+        self.owner = owner
+        self.target = target
+        self.h = 0
+        self.armed = False
+
+    def __hash__(self):
+        return self.h
+
+    def __eq__(self, other):
+        if self.armed and isinstance(other, str) and other == self.target:
+            self.armed = False
+            gc.collect()  # 查找中途搬迁（obj/cv/Bound 的地址全部失效）
+            return False
+        return False
+
+
+class C:
+    def m(self):
+        return self
+
+
+def add_key(obj, target, mask, arm_now):
+    t = hash(target) & mask
+    k = None
+    for i in range(4000):
+        kk = K(obj, target)
+        kk.h = i
+        if (hash(kk) & mask) == t:
+            k = kk
+            break
+    assert k is not None
+    obj.__dict__[k] = 1
+    k.armed = arm_now
+    return k
+
+
+# ---- 1) GETFIELD：a.m 在查找期回收，Bound.self 必须是现地址 ----
+def probe_field():
+    a = C()
+    add_key(a, 'm', 7, True)
+    fn = a.m  # GETFIELD
+    return fn() is a
+
+
+check('field-self', probe_field())
+
+
+# ---- 1b) SELF：a.m() 直接调用形态 ----
+def probe_self():
+    a = C()
+    add_key(a, 'm', 7, True)
+    return a.m() is a
+
+
+check('self-binding', probe_self())
+
+
+# ---- 1c) 实例值：探测链先撞键再命中值，读回值必须完好 ----
+def probe_value():
+    a = C()
+    k = add_key(a, 'val', 7, False)
+    a.val = 5
+    k.armed = True  # 先就位再武装：回收发生在 a.val 的查找里，而不是 setattr 里
+    return a.val
+
+
+check('field-value', probe_value() == 5)
+
+
+# ---- 2) descr_fill：property(fget) 读 __doc__ 时重入回收 ----
+class F:
+    def __getattr__(self, name):
+        if name == '__doc__':
+            gc.collect()
+            return 'DOC'
+        raise AttributeError(name)
+
+
+f = F()
+p = property(f)
+check('prop-doc', p.__doc__ == 'DOC')
+check('prop-fget', p.fget is f)  # 旧实现返回 from-space 盒：fget 指向搬迁前地址
+
+
+# ---- 3) import *：__all__ 迭代中途回收，exec 的新 env 字典必须随搬迁重取 ----
+class HostileAll:
+    def __init__(self, names):
+        self.names = names
+        self.i = -1
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.i += 1
+        if self.i >= len(self.names):
+            raise StopIteration
+        if self.i == 0:
+            gc.collect()  # exec 的 env 字典此刻还在新生代：搬迁
+        return self.names[self.i]
+
+
+import helper_690_hostile
+
+helper_690_hostile.__all__ = HostileAll(['xa', 'xb', 'xc'])
+env = {}
+exec('from helper_690_hostile import *', env)
+check('import-star', env.get('xa') == 11 and env.get('xb') == 22 and env.get('xc') == 33)
+
+print('fails:', len(fails), ','.join(fails) if fails else '-')
+print('DONE')

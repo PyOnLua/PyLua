@@ -2784,16 +2784,22 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
   if (v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
     if (o->tt == T_INSTANCE) {
+      // 实例字典/类字典查找可重入键 __eq__（generic 表）与分配：obj 只在本分支内钉根
+      LocalPin lpobj(vm, obj);
       Instance* in = (Instance*)o;
       if (dunder_name(name, 8) &&
           (str_eq(name, pyl_rstr(vm, RID_CLASS)) || str_eq(name, pyl_rstr(vm, RID_DICT))))
         return 3;  // __class__ / __dict__ 与 pyl_getattr 同序，不走 attrs 遮蔽
+      in = (Instance*)v_ptr(obj);  // pyl_rstr 首用可分配搬迁
       // 描述符三类型实例（真类型化轮）：getset 字段直读在 pyl_getattr——类字典原生一律慢路径
       if (in->type->payload_kind == PK_PROPERTY || in->type->payload_kind == PK_CLASSMETHOD ||
           in->type->payload_kind == PK_STATICMETHOD)
         return 3;
       Value cv = type_find_attr(vm, in->type, name);
+      // 类字典 MRO 遍历可重入键 __eq__：实例可能已搬迁，后续 inst_attr_get 必须用现地址
+      in = (Instance*)v_ptr(obj);
       if (cv != VAL_UNDEF) {
+        LocalPin lpcv(vm, cv);  // inst_attr_get 可重入搬迁：cv 随槽更新，未命中回填时不悬垂
         if (pyl_is_descr_obj(vm, cv)) return 3;  // property/class/static（含三类型子类实例）：慢路径
                                                  // 分派——kind2 值缓存按 tt<<8 键会跨实例串值
         Value out;
@@ -2821,6 +2827,8 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
                                        // 全走 pyl_getattr 慢路径——类型字典原生不得在此按方法绑
     if (o->tt == T_LRU) return 3;      // 含 __wrapped__ 等实例异质属性，走慢路径
     if (o->tt == T_ARRAY) {
+      // 名字比较要 intern（可分配搬迁）：本分支内钉住 array，prim_kind 再取现态
+      LocalPin lpobj(vm, obj);
       if (str_eq(name, pyl_str_c(vm, "typecode")) || str_eq(name, pyl_str_c(vm, "itemsize")))
         return 3;  // 同上：各 array 实例 typecode/itemsize 不同，不能按 tt<<8 缓存
     }

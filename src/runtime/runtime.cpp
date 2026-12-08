@@ -1553,8 +1553,12 @@ static uint8_t wkind_of_pk(uint8_t pk) {
   return pk == PK_PROPERTY ? (uint8_t)W_PROPERTY
          : pk == PK_CLASSMETHOD ? (uint8_t)W_CLASSMETHOD : (uint8_t)W_STATICMETHOD;
 }
-// 载荷填充（构造与子类 __init__ 共用）：gc_alloc 不清零——四槽逐一写全
-static void descr_fill(VM& vm, Wrapper* w, uint32_t args_base, int nargs, Dict* kw, uint8_t pk) {
+// 载荷填充（构造与子类 __init__ 共用）：gc_alloc 不清零——四槽逐一写全。
+// wv 是 Wrapper 的 Value 槽：LocalPin 跟随搬迁，裸 Wrapper* w 在重入点（pyl_str_c 可分配、
+// pyl_trygetattr 跑描述符/用户代码）之后一律是 from-space 旧地址，必须从 wv 重取。
+static void descr_fill(VM& vm, Value& wv, uint32_t args_base, int nargs, Dict* kw, uint8_t pk) {
+  LocalPin pw(vm, wv);
+  Wrapper* w = (Wrapper*)v_ptr(wv);
   w->a = VAL_NONE; w->b = VAL_NONE; w->c = VAL_NONE; w->d = VAL_NONE;
   if (pk == PK_PROPERTY) {
     if (nargs > 4) pyl_error(vm, EXC_TYPE, "property expected at most 4 arguments, got %d", nargs);
@@ -1563,12 +1567,16 @@ static void descr_fill(VM& vm, Wrapper* w, uint32_t args_base, int nargs, Dict* 
     if (nargs >= 3) w->c = ARG(2);
     if (nargs >= 4) w->d = ARG(3);
     if (kw && kw->elive) {
-      // 🔴不得 static：KS 的 slot 指针按本次 w 初始化（static 会在首调捕获陈旧地址）
-      const struct { const char* name; Value* slot; int pos; } KS[] = {
-          {"fget", &w->a, 0}, {"fset", &w->b, 1}, {"fdel", &w->c, 2}, {"doc", &w->d, 3}};
-      for (uint32_t i = 0; i < kw->esize; i++) {  // nogc: 只写本地 Wrapper 槽，本轮不产出对象
+      // 🔴不得 static：KS 只留名/位置，槽指针按当前 w 现算（GC 搬迁后旧 &w->a 全部失效）
+      const struct { const char* name; int pos; } KS[] = {
+          {"fget", 0}, {"fset", 1}, {"fdel", 2}, {"doc", 3}};
+      Value kwv = v_ptrv(kw);  // pyl_str_c 可分配搬迁：kwargs 字典同样要钉
+      LocalPin lpw(vm, kwv);
+      for (uint32_t i = 0;; i++) {  // 每轮按现态取（上一轮 pyl_str_c 可能已搬迁）
+        kw = (Dict*)v_ptr(kwv);
+        if (i >= kw->esize) break;
         if (kw->entries[i].k == VAL_UNDEF) continue;
-        Value k = kw->entries[i].k, v = kw->entries[i].v;
+        Value k = kw->entries[i].k;
         if (!(v_is_ptr(k) && v_ptr(k)->tt == T_STR))
           pyl_error(vm, EXC_TYPE, "keywords must be strings");
         bool hit = false;
@@ -1576,7 +1584,11 @@ static void descr_fill(VM& vm, Wrapper* w, uint32_t args_base, int nargs, Dict* 
           if (!str_eq((Str*)v_ptr(k), pyl_str_c(vm, e.name))) continue;
           if (e.pos < nargs)  // 位置+关键字同槽：CPython multiple-values 同型
             pyl_error(vm, EXC_TYPE, "property() got multiple values for argument '%s'", e.name);
-          *e.slot = v;
+          kw = (Dict*)v_ptr(kwv);
+          Value v = kw->entries[i].v;  // pyl_str_c 之后取现态（旧拷贝可能指向 from-space）
+          w = (Wrapper*)v_ptr(wv);
+          Value* slot = e.pos == 0 ? &w->a : e.pos == 1 ? &w->b : e.pos == 2 ? &w->c : &w->d;
+          *slot = v;
           hit = true;
           break;
         }
@@ -1585,11 +1597,18 @@ static void descr_fill(VM& vm, Wrapper* w, uint32_t args_base, int nargs, Dict* 
                     ((Str*)v_ptr(k))->data);
       }
     }
+    w = (Wrapper*)v_ptr(wv);
     if (w->d == VAL_NONE && w->a != VAL_NONE) {
-      PinGuard pw(vm, v_ptrv(w));
+      Str* doc_name = pyl_str_c(vm, "__doc__");  // 可分配：取名后再从 wv 重取 w/fget
+      w = (Wrapper*)v_ptr(wv);
+      Value fget = w->a;
       Value docv;
-      if (pyl_trygetattr(vm, w->a, pyl_str_c(vm, "__doc__"), &docv)) w->d = docv;
+      if (pyl_trygetattr(vm, fget, doc_name, &docv)) {
+        w = (Wrapper*)v_ptr(wv);
+        w->d = docv;
+      }
     }
+    w = (Wrapper*)v_ptr(wv);
     gc_barrier(vm, (GCObject*)w, w->a);
     gc_barrier(vm, (GCObject*)w, w->b);
     gc_barrier(vm, (GCObject*)w, w->c);
@@ -1600,14 +1619,15 @@ static void descr_fill(VM& vm, Wrapper* w, uint32_t args_base, int nargs, Dict* 
   if (nargs == 0) pyl_error(vm, EXC_TYPE, "%s expected 1 argument, got 0", nm);
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "%s expected 1 argument, got %d", nm, nargs);
   if (kw && kw->elive) pyl_error(vm, EXC_TYPE, "%s() takes no keyword arguments", nm);
+  w = (Wrapper*)v_ptr(wv);
   w->a = ARG(0);
   gc_barrier(vm, (GCObject*)w, w->a);
 }
 Value pyl_descr_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw, uint8_t pk) {
-  Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
-  w->kind = wkind_of_pk(pk);
-  descr_fill(vm, w, args_base, nargs, kw, pk);
-  return v_ptrv(w);
+  Value wv = v_ptrv(gc_alloc(vm, T_WRAPPER, sizeof(Wrapper)));
+  ((Wrapper*)v_ptr(wv))->kind = wkind_of_pk(pk);
+  descr_fill(vm, wv, args_base, nargs, kw, pk);
+  return wv;
 }
 // 描述符三类型方法面的 self 归一：子类实例 → 载荷 Wrapper；裸 Wrapper → 原值；其余报错
 static Value descr_self(VM& vm, Value self, uint8_t pk, const char* mname) {
@@ -1783,18 +1803,20 @@ static Value n_descr_new(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     pyl_error(vm, EXC_TYPE, "%s.__new__(%s): %s is not a subtype of %s", tn,
               cls && cls->name ? cls->name->data : "?",
               cls && cls->name ? cls->name->data : "?", tn);
-  Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
+  Value wv = v_ptrv(gc_alloc(vm, T_WRAPPER, sizeof(Wrapper)));
+  Wrapper* w = (Wrapper*)v_ptr(wv);
   w->kind = wkind_of_pk(pk);
   if (cls == vm.prim_types[pk]) {  // 裸内建形态直调：就地填、返回裸 Wrapper（实参本应给 __init__ 的在此消费）
-    descr_fill(vm, w, args_base + 1, nargs - 1, kw, pk);
-    return v_ptrv(w);
+    descr_fill(vm, wv, args_base + 1, nargs - 1, kw, pk);
+    return wv;
   }
   Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
   in->type = cls;
   in->attrs_version = 0;  // gc_alloc 不清零：字段逐一初始化
   in->attrs = nullptr;
+  w = (Wrapper*)v_ptr(wv);  // gc_alloc 可回收（搬迁）：Wrapper 槽是真相
   w->a = VAL_NONE; w->b = VAL_NONE; w->c = VAL_NONE; w->d = VAL_NONE;
-  in->payload = v_ptrv(w);  // 其间只有分配——不是 GC 点
+  in->payload = wv;  // 其间只有分配——不是 GC 点
   in->host = nullptr;
   in->host_type = nullptr;
   return v_ptrv(in);
@@ -1809,7 +1831,7 @@ static Value n_descr_init(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     pyl_error(vm, EXC_TYPE, "descriptor '__init__' for 'property' objects doesn't apply to a '%s' object",
               pyl_type_name(vm, ARG(0)));
   Value self = descr_self(vm, ARG(0), pk, "__init__");
-  descr_fill(vm, (Wrapper*)v_ptr(self), args_base + 1, nargs - 1, kw, pk);
+  descr_fill(vm, self, args_base + 1, nargs - 1, kw, pk);
   return VAL_NONE;
 }
 // object.__new__(cls)：建 cls 的空实例（attrs 惰性、无内建载荷）——用户 __new__ 里super.__new__(cls) 的落点。
@@ -2658,11 +2680,14 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (fn->nupvals < 1) return VAL_NONE;
   Value envv = *fn->upvals[0]->slot;
   if (!(v_is_ptr(envv) && v_ptr(envv)->tt == T_DICT)) return VAL_NONE;
-  Dict* env = (Dict*)v_ptr(envv);
+  LocalPin lpenv(vm, envv);  // __all__ 迭代/pyl_getattr/dict_set 可重入搬迁：env 随槽更新
   Dict* src = m->globals;
   scope.pin(v_ptrv(m));
   Value allv;
-  if (dict_get_str(vm, src, pyl_str_c(vm, "__all__"), &allv)) {
+  // pyl_str_c 可分配搬迁：字典指针在取名之后再取（Module 非移动，m->globals 恒为现态）
+  Str* all_name = pyl_str_c(vm, "__all__");
+  src = m->globals;
+  if (dict_get_str(vm, src, all_name, &allv)) {
     IterGuard ig(vm, allv);
     Value item;
     while (true) {
@@ -2673,11 +2698,13 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
       Str* k = (Str*)v_ptr(item);
       PinGuard pk(vm, item);
       Value vv = pyl_getattr(vm, v_ptrv(m), k);
-      dict_set_str(vm, env, k, vv);
+      dict_set_str(vm, (Dict*)v_ptr(envv), k, vv);  // 迭代/getattr 后 env 必须重取
     }
     return VAL_NONE;
   }
-  for (uint32_t i = 0; i < src->esize; i++) {  // nogc: 每轮只调 dict_set（键恒为 str，不跑用户代码），本轮不产出对象
+  for (uint32_t i = 0;; i++) {  // nogc: 每轮只调 dict_set（键恒为 str，不跑用户代码），本轮不产出对象
+    src = m->globals;  // 上轮 dict_set_str（generic env 的键 __eq__）可重入搬迁：每轮重取
+    if (i >= src->esize) break;
     Value kv = src->entries[i].k, vv = src->entries[i].v;  // 先按位拷出，再判型
     if (kv == VAL_UNDEF) continue;
     // 键必须是字符串：模块字典可被 vars(m)[1] = 2 改出非 str 键，此前直接强转 Str* 再读 k->len——把 int 1 的位型当指针解引用，段错误。
@@ -2686,7 +2713,7 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
                 m->name ? m->name->data : "module", pyl_type_name(vm, kv));
     Str* k = (Str*)v_ptr(kv);
     if (k->len == 0 || k->data[0] == '_') continue;
-    dict_set_str(vm, env, k, vv);
+    dict_set_str(vm, (Dict*)v_ptr(envv), k, vv);
   }
   return VAL_NONE;
 }
