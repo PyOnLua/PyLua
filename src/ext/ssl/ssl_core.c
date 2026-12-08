@@ -152,7 +152,8 @@ static lib_t load_lib(const char* const* names, int n) {
       if (slash) {
         slash[1] = 0;
         for (int i = 0; i < n; i++) {
-          wchar_t full[1200];
+          // wpath 最长 1023 + 文件名 255 + NUL：1300 才够（1200 可被长路径写穿）
+          wchar_t full[1300];
           wchar_t wn[256];
           int k = 0;
           const char* s = names[i];
