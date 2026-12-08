@@ -226,12 +226,35 @@ static void XMLCALL cb_xml_decl(void* ud, const XML_Char* version, const XML_Cha
   call_handler(c, "XmlDecl", a, 3);
 }
 
+// ElementDecl：model 归回调所有（expat 契约：必须 XML_FreeContentModel）——无条件泄漏
+// 会随 DTD 元素声明数线性增长。内容模型构造含多次分配（new_str/new_list/list_push 可
+// OOM longjmp），故经 pcall_native 收回错误后再释放，避免 longjmp 越过 expat C 帧。
+typedef struct {
+  ParseCtx* c;
+  const XML_Char* name;
+  XML_Content* model;
+} ElemDeclReq;
+static int elem_decl_cb(pyl_vm* vm, void* ud) {
+  ElemDeclReq* r = (ElemDeclReq*)ud;
+  pyl_value a[2];
+  (void)vm;
+  a[0] = str_or_none(r->c, r->name);
+  a[1] = content_value(r->c, r->model, 0);
+  call_handler(r->c, "ElementDecl", a, 2);
+  return 0;
+}
 static void XMLCALL cb_element_decl(void* ud, const XML_Char* name, XML_Content* model) {
   ParseCtx* c = ctx_of(ud);
-  pyl_value a[2];
-  a[0] = str_or_none(c, name);
-  a[1] = content_value(c, model, 0);
-  call_handler(c, "ElementDecl", a, 2);
+  ElemDeclReq r;
+  pyl_value e = PYL_NONE;
+  r.c = c;
+  r.name = name;
+  r.model = model;
+  if (!c->failed && c->api->pcall_native(c->vm, elem_decl_cb, &r, &e)) {
+    c->failed = 1;
+    XML_StopParser(c->parser, XML_FALSE);
+  }
+  XML_FreeContentModel(c->parser, model);
 }
 
 static void XMLCALL cb_attlist_decl(void* ud, const XML_Char* elname, const XML_Char* attname,

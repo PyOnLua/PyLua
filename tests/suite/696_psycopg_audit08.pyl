@@ -1,0 +1,36 @@
+# 696_psycopg_audit08 — 审核-08 psycopg 回归（离线，不需服务器）：
+#   1) finish() 必须释放 notice_handler/notify_handler 的持久句柄（处理器↔连接 根循环）；
+#   2) 参数填充/转义路径在无连接下的错误路径保持干净（不崩溃、类名稳定）。
+import _psycopg
+from db import dbapi
+
+if not _psycopg.available():
+    raise SystemExit('696 需要 libpq: ' + _psycopg.load_error())
+
+handler_calls = [0]
+
+
+def handler(n):
+    handler_calls[0] += 1
+
+
+c = _psycopg.connect_start(b'host=nonexistent.invalid')
+c.notice_handler = handler
+c.notify_handler = handler
+print('set', c.notice_handler is not None, c.notify_handler is not None)
+c.finish()
+print('after-finish', c.notice_handler, c.notify_handler)
+
+
+def etype(fn, *args):
+    try:
+        fn(*args)
+    except Exception as e:
+        return type(e).__name__
+    return 'no-error'
+
+
+c2 = _psycopg.connect_start(b'host=nonexistent.invalid')
+print('params', etype(c2.exec_params, b'select $1, $2', (b'a', None), [0, 0], [0, 0]))
+print('escape', etype(c2.escape_string, b"a'b"))
+print('DONE')

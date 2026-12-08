@@ -15,6 +15,7 @@
 #include "psycopg_internal.h"
 
 #include <stdarg.h>
+#include <stdint.h>  // SIZE_MAX
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -140,12 +141,17 @@ int pg_api_init(void) {
       "libpq.so.5", "libpq.so",
 #endif
   };
+  static int g_pg_failed;  // 符号缺失属永久失败：缓存避免并发重试反复加载/覆盖句柄
   const char* missing = NULL;
   size_t i;
   LK();
   if (g_pg_ok) {
     UL();
     return 1;
+  }
+  if (g_pg_failed) {
+    UL();
+    return 0;
   }
   for (i = 0; i < sizeof names / sizeof names[0]; i++) {
     g_lib = load_one(names[i]);
@@ -280,6 +286,7 @@ int pg_api_init(void) {
   SYMOPT(ssl_in_use, "PQsslInUse");                         /* ≥ 9.5；缺失视为未加密 */
   if (missing) {
     snprintf(g_pg_err, sizeof g_pg_err, "libpq symbol missing: %s", missing);
+    g_pg_failed = 1;
     UL();
     return 0;
   }
@@ -512,6 +519,14 @@ void pg_params_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value values_v, pyl_va
     if (err || n < 0 || n > 65535)  // libpq 的 PQ_QUERY_PARAM_MAX_LIMIT
       pg_raise_builtin(api, vm, "ValueError", "invalid number of parameters");
   }
+  // 数组先于两遍扫描分配：第一遍把各参数长度存进 p->lengths（int 域，防截断）
+  p->n = (int)n;
+  p->values = (char**)calloc((size_t)n + 1, sizeof(char*));
+  p->lengths = (int*)calloc((size_t)n + 1, sizeof(int));
+  p->formats = (int*)calloc((size_t)n + 1, sizeof(int));
+  p->types = (lpq_oid*)calloc((size_t)n + 1, sizeof(lpq_oid));
+  if (!p->values || !p->lengths || !p->formats || !p->types)
+    pg_raise_builtin(api, vm, "MemoryError", "out of memory");
   // 第一遍：元素类型与总长（元素指针到下次 api 调用即失效，只取长度）
   for (i = 0; i < n; i++) {
     pyl_value v;
@@ -524,23 +539,24 @@ void pg_params_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value values_v, pyl_va
     if (api->type(vm, v) == PYL_T_NONE) continue;
     snprintf(nm, sizeof nm, "param_values[%lld]", (long long)i);
     pg_buffer_ptr(api, vm, v, nm, &ln);
-    total += ln;
+    if (ln > (size_t)INT_MAX)  // libpq 的 length 是 int：超出即截断成负数
+      pg_raise_builtin(api, vm, "ValueError", "%s is too large", nm);
+    if (ln + 1 > SIZE_MAX - total)  // 总长溢出（32 位 size_t 尤须）
+      pg_raise_builtin(api, vm, "MemoryError", "parameters too large");
+    total += ln + 1;
+    p->lengths[i] = (int)ln;
   }
-  p->n = (int)n;
-  p->arena = malloc(total + (size_t)n + 1);
-  p->values = (char**)calloc((size_t)n + 1, sizeof(char*));
-  p->lengths = (int*)calloc((size_t)n + 1, sizeof(int));
-  p->formats = (int*)calloc((size_t)n + 1, sizeof(int));
-  p->types = (lpq_oid*)calloc((size_t)n + 1, sizeof(lpq_oid));
-  if (!p->arena || !p->values || !p->lengths || !p->formats || !p->types)
-    pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+  if (total) {
+    p->arena = malloc(total);
+    if (!p->arena) pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+  }
   // 第二遍：拷进 arena（每段带结尾 NUL；长度另给，内嵌 NUL 不丢）
   w = (char*)p->arena;
   for (i = 0; i < n; i++) {
     pyl_value v;
     char nm[40];
     const void* src;
-    size_t ln = 0;
+    size_t ln = 0, lim = (size_t)p->lengths[i];  // 第一遍预留的槽容量（ln+1）
     if ((i & 1023) == 0) api->gc_poll(vm);  // values_v 在实参区有根
     v = api->getitem(vm, values_v, api->new_int(vm, i), &err);
     if (err || v == PYL_UNDEF)
@@ -548,11 +564,13 @@ void pg_params_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value values_v, pyl_va
     if (api->type(vm, v) == PYL_T_NONE) continue;
     snprintf(nm, sizeof nm, "param_values[%lld]", (long long)i);
     src = pg_buffer_ptr(api, vm, v, nm, &ln);
+    // 两遍之间 finalizer/gc_poll 可改缓冲区长度：超过预留槽即拒绝（否则写穿 arena）
+    if (ln > lim) pg_raise_builtin(api, vm, "ValueError", "%s changed size during query", nm);
     if (ln) memcpy(w, src, ln);
     w[ln] = 0;
     p->values[i] = w;
     p->lengths[i] = (int)ln;
-    w += ln + 1;
+    w += lim + 1;
   }
   if (!pg_is_absent(types_v)) {
     int64_t tn;
@@ -758,6 +776,10 @@ pyl_value pg_escape_string(const pyl_ApiV1* api, pyl_vm* vm, lpq_conn* conn, pyl
   int err = 0;
   pg_ensure_lib(api, vm);
   from = pg_bytes_dup(api, vm, data, "data", &n);
+  if (n > (SIZE_MAX - 1) / 2) {  // 2*n+1 溢出（32 位 size_t）
+    free(from);
+    pg_raise_builtin(api, vm, "ValueError", "data too large to escape");
+  }
   to = (char*)malloc(2 * n + 1);  // 每个字节最坏转义成两字节
   if (!to) {
     free(from);

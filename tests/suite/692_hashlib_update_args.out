@@ -1,0 +1,5 @@
+noarg RuntimeError
+str RuntimeError
+int RuntimeError
+digest True
+DONE

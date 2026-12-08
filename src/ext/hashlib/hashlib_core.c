@@ -99,12 +99,18 @@ static size_t hash_final(HashObj* h, unsigned char* out) {
 static pyl_value f_update(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                           int nargs, pyl_kw* kw, void* user) {
   (void)ab;
-  (void)nargs;
   (void)kw;
   HashObj* h = (HashObj*)user;
   size_t n = 0;
-  const void* p = api->bytes_data(vm, api->arg(vm, 0), &n);
-  hash_update(h, p, n);
+  const void* p;
+  // 参数个数/类型必须显式校验：缺参或 str/int 会被 bytes_data 报成 (NULL,0)，
+  // 静默无操作产出错误摘要（且 memcpy(dst,NULL,0) 是 UB）。
+  if (nargs < 1) api->raise(vm, "update() takes exactly one argument");
+  if (api->type(vm, api->arg(vm, 0)) != PYL_T_BYTES)
+    api->raise(vm, "update() argument must be bytes-like");
+  p = api->bytes_data(vm, api->arg(vm, 0), &n);
+  if (!p && n) api->raise(vm, "update(): buffer unavailable");
+  if (n) hash_update(h, p, n);  // 空更新不触碰缓冲
   return PYL_NONE;
 }
 

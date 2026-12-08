@@ -226,6 +226,8 @@ static pyl_value res_set_attributes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t a
     }
   }
   pg_guard(api, vm, setattrs_fill_cb, &x, setattrs_cleanup);
+  // 填充期 gc_poll 可跑 finalizer：重入 clear() 会把 r->res 置空
+  if (!r->res || r->notice) pg_raise_db(api, vm, "ProgrammingError", PG_CLEARED_MSG);
   rc = g_pg.set_result_attrs(r->res, x.n, x.atts);
   setattrs_cleanup(&x);
   if (rc == 0) pg_raise_db(api, vm, "OperationalError", "PQsetResultAttrs failed");
