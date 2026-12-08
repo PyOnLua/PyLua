@@ -845,10 +845,14 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
           snprintf(ebuf, sizeof ebuf, "connect(): '%s' must be a string", nbuf);
           break;
         }
-        if (nsopts < (int)(sizeof sopts / sizeof sopts[0]))
-          sopts[nsopts++] = s;
-        else
+        if (nsopts >= (int)(sizeof sopts / sizeof sopts[0])) {
+          // 超限必须在这里收口：s 释放后不能再交给 optionsv（库会拷贝→读已释放内存）
           free(s);
+          snprintf(ebuf, sizeof ebuf, "connect(): too many string options (max %d)",
+                   (int)(sizeof sopts / sizeof sopts[0]));
+          break;
+        }
+        sopts[nsopts++] = s;
         if (!strcmp(nbuf, "charset"))
           charset_given = 1;
         else if (!strcmp(nbuf, "plugin_dir"))
