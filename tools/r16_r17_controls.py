@@ -127,8 +127,8 @@ finally:
     rm.ROOT = old_root
 expect("假树里新出现的裸 pin 被报出", any("不在例外清单内" in o and "bad.cpp:2" in o for o in out16), True)
 expect("pyl.h 锚点之后的定义不报", any("pyl.h" in o for o in out16), False)
-expect("清单里的函数在假树里都不存在 → 四条 fail-closed 提醒",
-       sum("已不含裸 pin" in o for o in out16), 4)
+expect("清单里的函数在假树里都不存在 → 逐条 fail-closed 提醒",
+       sum("已不含裸 pin" in o for o in out16), len(rm.RAW_PIN_ALLOW))
 
 # ---------------- R18：调用入口前序（「传不钉」契约的静态面） ----------------
 print("R18 调用入口前序")
@@ -149,43 +149,11 @@ bad_resume = ("Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored)
 expect("pyl_resume 成根前多一个 gc_full（须报）",
        len(tc.check_call_entry_prologue([("x/vm/vm.cpp", bad_resume)])), 1)
 
-# ---------------- 2026-11-25 保活表轮：R19 新规则 + R5/R9/R11 改口径后的对照 ----------------
+# ---------------- 2026-11-25 保活表轮：R5/R9/R11 改口径后的对照（R19 已退役） ----------------
 # 「创建即入表」之后，R5 / R9 的判定对象从"一切 fresh 值"收窄为"不入表的 _tmp 产物"，
 # R11 把 gc_alloc_tmp 一并受检，R10 的 GC 点口径不能被 R9 的改动带走。
-print("R19 循环内重入须有释放点（判定主体 keep_loop_hits）")
-
-
-def kr(code_text, haz, raw_text=None):
-    code = code_text.split("\n")
-    raw = (raw_text or code_text).split("\n")
-    return [(h, a, first) for h, a, _b, first, _nm in rm.keep_loop_hits(code, raw, set(haz))]
-
-
-COND = ("Value f(VM& vm) {\n  while (true) {\n    if (!pyl_iternext(vm, it, &v)) break;\n"
-        "    list_push(vm, out, v);\n  }\n  return v;\n}\n").split("\n")
-expect("条件里取值、无释放点（须报）", rm.keep_loop_hits(COND, COND, {2})[:1],
-       [(1, 1, 4, 2, "")])
-FOR = ("Value g(VM& vm) {\n  for (uint32_t i = 0; i < n; i++) {\n    dict_set(vm, d, k, v);\n  }\n"
-       "  return v;\n}\n").split("\n")
-expect("for (;;) 头的分号不当体结束（须报）", kr("\n".join(FOR), {2}), [(1, 1, 2)])
-ONE = ("Value h(VM& vm) {\n  for (int a = 1; a < nargs; a++)\n    set_absorb(vm, s, ARG(a));\n"
-       "  return VAL_NONE;\n}\n").split("\n")
-expect("无花括号、体在下一行（须报）", kr("\n".join(ONE), {2}), [(1, 2, 2)])
-NEST = ("Value n(VM& vm) {\n  for (int a = 1; a < nargs; a++) {\n    for (uint32_t i = 0; i < m; i++) {\n"
-        "      dict_set(vm, d, k, v);\n    }\n  }\n}\n").split("\n")
-expect("嵌套循环都无释放点（两条都须报）", kr("\n".join(NEST), {3}), [(1, 1, 3), (2, 2, 3)])
-expect("有 KeepRelease（不得报）", kr("\n".join(COND[:2] + ["    KeepRelease kr(vm);"] + COND[2:]), {3}), [])
-expect("裸的 gc_keep_release（不得报）",
-       kr("\n".join(COND[:4] + ["    gc_keep_release(vm, km);"] + COND[4:]), {2}), [])
-expect("循环头行内 nokeep（不得报）",
-       kr("\n".join(FOR[:1] + [FOR[1] + "  // nokeep: 只调 dict_set"] + FOR[2:]), {2}), [])
-expect("循环头上方注释行的 nokeep（不得报）", kr("\n".join(FOR), {2},
-                                                 "\n".join(FOR[:1] + ["  // nokeep: 理由"] + FOR[1:])), [])
-expect("重入调用不在循环体内（不得报）", kr("\n".join(COND), {6}), [])
-DOWHILE = ("Value w(VM& vm) {\n  do {\n    dict_set(vm, d, k, v);\n  } while (n--);\n  return v;\n}\n").split("\n")
-expect("do-while 的尾部 } while 不当循环头（不得报）", kr("\n".join(DOWHILE), {2}), [])
-expect("直接递归也算重入点（判定主体按调用点行传入即报）", kr("\n".join(FOR).replace("dict_set(vm, d, k, v)", "node(k)"), {2}),
-       [(1, 1, 2)])
+# R19 对照已退役（2026-12-08）：保活表（KeepRelease/gc_keep_release）随精确根轮删除，
+# 规则与判定主体 keep_loop_hits/check_keep_loops 一并移除；编号不前移。
 
 print("R5 只查不入表的 _tmp 产物")
 TMP_WIN = ("Value f(VM& vm) {\n  List* l = pyl_new_list_tmp(vm);\n"
@@ -221,58 +189,8 @@ expect("摘根后跨 iternext 仍解引用（须报）",
 expect("摘根后只跨纯分配（不得报）",
        tc.check_unpin_use([("x/x.cpp", UNPIN.replace("pyl_call(vm, g, nullptr, 0)", "list_push(vm, b, r)"))]), [])
 
-# ---------------- R20：调度循环指令体须截断保活表（2026-11-25 保活表轮，性能比对抓到的回退） ----------------
-# 只靠 17 个安全点截断不够：循环体里没有安全点指令的脚本循环会让保活表线性增长。规则要求每个
-# 指令体有 keep_trim / gc_check_tail，或在"不重入也不分配"的例外清单里。
-print("R20 调度循环指令体须截断保活表")
-STALE = "已不是调度循环的指令"
-
-
-def r20_loop(add_body, move_body="R(1) = R(2); VM_BREAK();", extra="", defs="&&L_MOVE, &&L_ADD, &&L_CALL"):
-    return ("static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {\n"
-            f"  static void* disp[OP_COUNT] = {{ {defs} }};\n"
-            "#define VM_CASE(name) L_##name:\n"
-            "  for (;;) {\n"
-            f"    VM_CASE(MOVE) {move_body}\n"
-            f"    VM_CASE(ADD) {add_body}\n"
-            "    VM_CASE(CALL) { precall(vm, 1, 0, nullptr); gc_check_tail(vm); VM_BREAK(); }\n"
-            f"{extra}"
-            "  }\n"
-            "#undef R\n}\n").split("\n")
-
-
-def r20_real(path_text):
-    """真实问题（指令体缺截断 / 结构对不上）；例外清单的失效提醒单独判。"""
-    return [h for h in tc.check_vm_keep_trim([("x/vm/vm.cpp", "\n".join(path_text))])
-            if STALE not in h]
-
-
-expect("合规循环（不得报；宏定义行里的 name 不是指令）",
-       r20_real(r20_loop("{ f(vm); keep_trim(vm); } VM_BREAK();")), [])
-expect("合规循环：例外清单的失效提醒照发（fail-closed）",
-       sum(STALE in h for h in tc.check_vm_keep_trim([("x/vm/vm.cpp", "\n".join(
-           r20_loop("{ f(vm); keep_trim(vm); } VM_BREAK();")))])), len(tc.R20_ALLOW) - 1)
-expect("指令体缺截断（须报）", len(r20_real(r20_loop("{ f(vm); } VM_BREAK();"))), 1)
-expect("只在注释里提到 keep_trim（须报）",
-       len(r20_real(r20_loop("{ f(vm); } // keep_trim(vm);\n VM_BREAK();"))), 1)
-expect("gc_check_tail 也算截断（不得报）",
-       r20_real(r20_loop("{ gc_check_tail(vm); } VM_BREAK();")), [])
-expect("分发表里有、却没有对应指令体（须报）",
-       any("找不到对应的 VM_CASE" in h for h in r20_real(r20_loop(
-           "{ f(vm); keep_trim(vm); } VM_BREAK();", defs="&&L_MOVE, &&L_ADD, &&L_CALL, &&L_MISSING"))), True)
-expect("新增指令不在例外清单里（须报）",
-       any("`LEN`" in h for h in r20_real(r20_loop(
-           "{ f(vm); keep_trim(vm); } VM_BREAK();", defs="&&L_MOVE, &&L_ADD, &&L_CALL, &&L_LEN",
-           extra="    VM_CASE(LEN) { f(vm); VM_BREAK(); }\n"))), True)
-expect("新增指令进了例外清单（不得报）——清单须与代码同步，由失效提醒兜底",
-       r20_real(r20_loop("{ f(vm); keep_trim(vm); } VM_BREAK();", defs="&&L_MOVE, &&L_ADD, &&L_CALL, &&L_JMP",
-                         extra="    VM_CASE(JMP) pc += 1; VM_BREAK();\n")), [])
-expect("找不到调度循环（须报——fail-closed）",
-       any("找不到调度循环" in h for h in tc.check_vm_keep_trim([("x/vm/vm.cpp", "int x;\n")])), True)
-expect("真实源码零命中（不得报）",
-       [h for h in tc.check_vm_keep_trim(
-           [("src/vm/vm.cpp", (rm.ROOT / "src" / "vm" / "vm.cpp").read_text(encoding="utf-8"))])
-        if STALE not in h], [])
+# R20 对照已退役（2026-12-08）：keep_trim/gc_check_tail 随保活表删除，check_vm_keep_trim
+# 与 R20_ALLOW 一并移除；编号不前移。
 
 # ---------------- R21：每个 setjmp 落点都恢复 GcPause 登记（2026-11-25 禁 GC 守卫轮） ----------------
 # 禁 GC 计数漏恢复一次，那个 VM 的自动回收就永久停用；而 native 的错误走 longjmp，恰好跳过守卫的
