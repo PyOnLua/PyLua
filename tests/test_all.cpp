@@ -3320,6 +3320,105 @@ static void test_epoch_attr_cache() {
   mark("[epoch-cache] done\n");
 }
 
+// B1：IC 代际拆分——kind4 实例键改 uid；搬迁只失效地址键槽（kind3/5/8），
+// 值/uid 键槽（kind1/2/4/6/7）保持有效；地址键槽在下一次执行时按新代际回填。
+static void test_ic_epoch_split() {
+  mark("[ic-split] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  Dict* env = pyl_new_dict(m);  // 持久环境：保住 loop 的 Proto/IC
+  m.main_co.stack[0] = v_ptrv(env);
+  stack_raise_top(&m.main_co, 1, 1);
+  const char* src =
+      "GV = 0\n"
+      "class C:\n"
+      "    K = 5\n"
+      "    def m(self):\n"
+      "        return 7\n"
+      "c = C()\n"
+      "d = c.__dict__\n"
+      "e = C()\n"
+      "e.y = 1\n"
+      "q = e.y\n"
+      "def loop(c, e):\n"
+      "    global GV\n"
+      "    for i in range(200):\n"
+      "        c.x = i\n"
+      "        s = c.x\n"
+      "        t = c.K\n"
+      "        c.m()\n"
+      "        e.y = i\n"
+      "        q = e.y\n"
+      "        GV = GV + 1\n";
+  CHECK(pyl_run_source_env(m, src, (uint32_t)strlen(src), "<ic-split>", env) == 0);
+  // env 是可搬 Dict：跨 run_source/pyl_pcall 后必须从根槽重取裸指针
+  auto ENV = [&]() -> Dict* { return (Dict*)v_ptr(m.main_co.stack[0]); };
+  Value f = VAL_NONE, cv = VAL_NONE, ev = VAL_NONE;
+  CHECK(dict_get_str(m, ENV(), pyl_str_c(m, "loop"), &f));
+  CHECK(dict_get_str(m, ENV(), pyl_str_c(m, "c"), &cv));
+  CHECK(dict_get_str(m, ENV(), pyl_str_c(m, "e"), &ev));
+  auto call_loop = [&]() {
+    Dict* e = ENV();
+    Value args[2] = {dict_or_none(m, e, v_ptrv(pyl_str_c(m, "c"))),
+                     dict_or_none(m, e, v_ptrv(pyl_str_c(m, "e")))};
+    Value out = VAL_NONE;
+    CHECK(pyl_pcall(m, dict_or_none(m, e, v_ptrv(pyl_str_c(m, "loop"))), args, 2, &out) == 0);
+  };
+  call_loop();
+  call_loop();  // 填充循环体内各 kind 的 IC
+
+  auto scan = [&](int* n_value, int* n_addr, int* n_addr_live, int* n_k4) {
+    *n_value = *n_addr = *n_addr_live = *n_k4 = 0;
+    for (GCObject* o = m.gc.objects; o; o = o->next) {
+      if (o->tt != T_PROTO) continue;
+      Proto* p = (Proto*)o;
+      if (!p->ics) continue;
+      for (uint32_t i = 0; i < p->ncode; i++) {
+        ICSlot& ic = p->ics[i];
+        if (ic.valid != m.ic_epoch) continue;
+        if (ic.kind == 3 || ic.kind == 5 || ic.kind == 8) {
+          (*n_addr)++;
+          if (ic.addr == m.ic_addr_epoch) (*n_addr_live)++;
+        } else {
+          (*n_value)++;
+          if (ic.kind == 4) (*n_k4)++;
+        }
+      }
+    }
+  };
+  int nv, na, nal, nk4;
+  scan(&nv, &na, &nal, &nk4);
+  CHECK(nv > 0);  // kind1/2/4/6/7
+  CHECK(na > 0);  // kind3/5/8
+  CHECK(nk4 > 0); // 属性 dict 模式确实落 kind4
+  uint8_t ie0 = m.ic_epoch, ae0 = m.ic_addr_epoch;
+
+  // 强制一次有搬迁的 minor
+  List* keep = pyl_new_list(m);
+  m.main_co.stack[1] = v_ptrv(keep);
+  stack_raise_top(&m.main_co, 2, 2);
+  for (int i = 0; i < 3000; i++) list_push(m, keep, v_ptrv(bi_from_i64(m, 0x100000000ll + i)));
+  gc_minor(m);
+  CHECK(m.ic_epoch == ie0);          // 填充代际不随搬迁变
+  CHECK(m.ic_addr_epoch != ae0);     // 地址键代际递增
+  scan(&nv, &na, &nal, &nk4);
+  CHECK(nv > 0);                     // uid/值缓存槽仍有效（未被整体清掉）
+  CHECK(nal == 0);                   // 地址键槽全部被新代际挡住（搬迁后尚未重执行 loop）
+  CHECK(nk4 > 0);
+
+  // 搬迁后重执行：地址键 IC miss → 慢路径回填新代际；kind4 走 uid 键
+  call_loop();
+  scan(&nv, &na, &nal, &nk4);
+  CHECK(nv > 0);
+  CHECK(nal > 0);                    // 地址键槽已按当前代际回填
+  Value gv;
+  CHECK(dict_get_str(m, ENV(), pyl_str_c(m, "GV"), &gv) && v_int(gv) == 600);
+
+  stack_shrink_top(&m.main_co, 0);
+  vm_destroy(vm);
+  mark("[ic-split] done\n");
+}
+
 // memoryview（本次轮）GC 不变式：①视图死亡归还 bytearray 导出计数（GC 收走未 release 的
 // 视图后 bytearray 恢复可变长）；②trav 挂根 owner——bytearray 仅经视图可达时不被收、
 // 内容完好；③导出期 bytearray 变长被门禁拦住（BufferError）
@@ -5028,6 +5127,7 @@ int main(int argc, char** argv) {
     {"dict_fast_path", test_dict_fast_path},
     {"pool_payload", test_pool_payload},
     {"epoch_attr_cache", test_epoch_attr_cache},
+    {"ic_epoch_split", test_ic_epoch_split},
     {"str_fastsearch", test_str_fastsearch},
     {"str_slice_bounds", test_str_slice_bounds},
     {"regress_memory", test_regress_memory},

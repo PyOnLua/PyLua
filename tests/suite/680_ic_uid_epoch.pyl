@@ -1,0 +1,40 @@
+# 680_ic_uid_epoch — B1：kind4 实例键改 uid、IC 代际拆分后，搬迁频繁仍命中正确
+# 覆盖 kind4（attrs 下标）、kind2（类值）、kind1（方法）、kind6（shape 槽）、
+# kind5（GLOBAL 地址键）、kind8（CALL 地址键）；每一次 minor 都会搬走实例/函数。
+import gc
+
+class C:
+    K = 5
+    def m(self):
+        return 7
+
+c = C()
+d = c.__dict__   # 物化 attrs 字典模式 → kind4
+c.x = 0
+
+class S:
+    pass
+
+s = S()
+s.y = 0          # shape 快速模式 → kind6
+
+GV = 0
+ok = True
+for i in range(20000):
+    c.x = i
+    if c.x != i:
+        ok = False
+    if c.K != 5:
+        ok = False
+    if c.m() != 7:
+        ok = False
+    s.y = i
+    if s.y != i:
+        ok = False
+    GV = GV + 1
+    if i % 50 == 0:
+        junk = [str(j) for j in range(20)]
+
+print(ok)
+print(GV == 20000)
+print(c.x == 19999, s.y == 19999)
