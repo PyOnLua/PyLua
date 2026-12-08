@@ -221,7 +221,9 @@ struct ICSlot {
   Value val;
   uint64_t ver1, ver2;
   uint8_t kind;
-  uint8_t valid;
+  uint8_t valid;   // == vm.ic_epoch：槽已填充（回绕时清 0）
+  uint8_t addr;    // == vm.ic_addr_epoch：仅地址键槽（GLOBAL kind3/5、CALL kind8）需要
+  uint32_t aux;    // kind4/5 的 entry 下标（uid 键化后不再挤在 key1 高 16 位）
 };
 
 struct Proto {
@@ -842,7 +844,8 @@ struct VM {
   uint32_t small_int_strs_hi;  // 已用槽上界（-16..8191 缓存；GC 根扫描只扫 [0,hi)）
   Str* reserved[RID_COUNT];
   uint32_t type_dict_epoch;
-  uint8_t ic_epoch;              // 内联缓存代际：发生对象搬迁时递增；ICSlot.valid 存代际值
+  uint8_t ic_epoch;              // IC 填充代际（0=空；仅 255 回绕时整体清空，搬迁不再变）
+  uint8_t ic_addr_epoch;         // IC 地址键代际：每次有搬迁的 minor 递增；只作用于仍用地址键的 kind
   StrBuf tb;                     // traceback 收集缓冲
   StrBuf* active_sbs;         // P1-2：活动 StrBuf 登记链头（异常出口确定性清理）
   JmpCleanup* cxx_cleanups;   // H14：C++ 容器/句柄 longjmp 确定性清理链

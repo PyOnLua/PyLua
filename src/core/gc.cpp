@@ -454,9 +454,14 @@ static void gc_trav_proto(VM& vm, GCObject* o) {
   if (p->varnames)
     for (uint32_t i = 0; i < p->nvarnames; i++)
       gc_mark_obj(vm, &p->varnames[i]);
-  if (p->ics)  // 内联缓存槽的 val 是 GC 引用（仅当前代际；过期槽不再当根）
-    for (uint32_t i = 0; i < p->ncode; i++)
-      if (p->ics[i].valid == vm.ic_epoch) gc_mark_value(vm, &p->ics[i].val);
+  if (p->ics)  // 内联缓存槽的 val 是 GC 引用（按槽活/键代际过滤；过期地址键槽不是根）
+    for (uint32_t i = 0; i < p->ncode; i++) {
+      ICSlot& ic = p->ics[i];
+      if (ic.valid != vm.ic_epoch) continue;
+      if ((ic.kind == 3 || ic.kind == 5 || ic.kind == 8) &&
+          ic.addr != vm.ic_addr_epoch) continue;
+      gc_mark_value(vm, &ic.val);
+    }
 }
 // 帧对象：func/code/globals/trace 是脚本引用；ci/co/proto 为裸指针（生命周期由 cache 失效规则保证）
 static void gc_trav_frame(VM& vm, GCObject* o) {
@@ -1692,24 +1697,27 @@ static void gc_nursery_destroy(VM& vm) {
 
 static void gc_minor_impl(VM& vm, bool full);
 
-// 搬迁后失效地址键缓存：IC 槽 valid 存代际（P1-2 后 type_dict_epoch 不再随搬迁变——
-// attr_cache/mro_stamp/hook_epoch 只在类字典变更时失效；缓存里的 GC 引用由
-// gc_trav_type 在 minor 遍历 Type 时就地写回，OLD Type 由写屏障/晋升窗口登记进记忆集兜底）。
+// 搬迁后失效地址键缓存（B1）：kind4 的实例键已改 uid（跨搬迁稳定），值缓存槽
+// （kind1/2/7）由 gc_trav_proto 就地写回；仍在用原始地址作键的只有 GLOBAL kind3/5
+// 的 env Dict* 与 CALL kind8 的被调者指针——用独立的 ic_addr_epoch 只失效这些槽。
 static void gc_clear_all_ics(VM& vm) {
   for (GCObject* o = vm.gc.objects; o; o = o->next)
     if (o->tt == T_PROTO) {
       Proto* p = (Proto*)o;
       if (p->ics)
-        for (uint32_t i = 0; i < p->ncode; i++) p->ics[i].valid = 0;
+        for (uint32_t i = 0; i < p->ncode; i++) {
+          p->ics[i].valid = 0;
+          p->ics[i].addr = 0;
+        }
     }
 }
 static void gc_bump_move_epoch(VM& vm) {
-  uint8_t ne = (uint8_t)(vm.ic_epoch + 1);
-  if (!ne) {  // 255 回绕：清空全部 IC 槽，避免旧代际假命中
+  uint8_t ne = (uint8_t)(vm.ic_addr_epoch + 1);
+  if (!ne) {  // 255 回绕：清空全部 IC 槽，避免旧代际假命中（含 uid 键槽的陈旧 val）
     gc_clear_all_ics(vm);
     ne = 1;
   }
-  vm.ic_epoch = ne;
+  vm.ic_addr_epoch = ne;
 }
 
 // ---------------- 可配置 GC（请求值；运行时安全判定优先） ----------------
@@ -1980,6 +1988,7 @@ static void gc_apicheck_type_attr_caches(VM& vm) {
   uint32_t ep = vm.type_dict_epoch;
   for (GCObject* o = vm.gc.objects; o; o = o->next) {
     if (o->tt != T_TYPE) continue;
+    if (gc_is_dying(vm, o, true)) continue;  // 死类型尚未 sweep：其缓存不是根，允许悬垂
     Type* t = (Type*)o;
     for (int i = 0; i < TYPE_ATTR_CACHE_SLOTS; i++) {
       TypeAttrCacheEntry& ce = t->attr_cache[i];
@@ -1988,6 +1997,33 @@ static void gc_apicheck_type_attr_caches(VM& vm) {
       if (gc_in_nursery_dead(vm, v)) {
         fprintf(stderr, "[apicheck] type attr cache stale: type=%s slot=%d value=%p\n",
                 t->name ? t->name->data : "?", i, (void*)v);
+        abort();
+      }
+    }
+  }
+}
+// APICHECK：IC 值槽（kind1/2/3/7 的 val 是 GC 引用）搬迁后不得仍指死 nursery 区。
+// 地址键槽按 ic_addr_epoch 过滤（过期槽不是根，也允许持有陈旧 val）。
+static void gc_apicheck_ic_values(VM& vm) {
+  for (GCObject* o = vm.gc.objects; o; o = o->next) {
+    if (o->tt != T_PROTO) continue;
+    if (gc_is_dying(vm, o, true)) continue;  // 死 Proto 尚未 sweep：IC 槽不是根，允许悬垂
+    Proto* p = (Proto*)o;
+    if (!p->ics) continue;
+    for (uint32_t i = 0; i < p->ncode; i++) {
+      ICSlot& ic = p->ics[i];
+      if (ic.valid != vm.ic_epoch) continue;
+      if ((ic.kind == 3 || ic.kind == 5 || ic.kind == 8) &&
+          ic.addr != vm.ic_addr_epoch) continue;
+      if (!v_is_ptr(ic.val)) continue;
+      GCObject* v = v_ptr(ic.val);
+      if (gc_in_nursery_dead(vm, v)) {
+        uint32_t ln = (p->lines && i < p->ncode) ? p->lines[i] : 0;
+        fprintf(stderr,
+                "[apicheck] IC stale: proto=%s src=%s pc=%u line=%u kind=%u val=%p\n",
+                p->name ? p->name->data : "?",
+                p->source ? p->source->data : "?",
+                i, ln, (unsigned)ic.kind, (void*)v);
         abort();
       }
     }
@@ -2128,6 +2164,7 @@ static void gc_minor_impl(VM& vm, bool full) {
     gc_debug_validate(vm, true);
 #ifdef PYLUA_APICHECK
     gc_apicheck_type_attr_caches(vm);
+    gc_apicheck_ic_values(vm);
 #endif
 #endif
     gc_shrink_suspended_stacks(vm);
@@ -2169,6 +2206,7 @@ static void gc_minor_impl(VM& vm, bool full) {
   if (g.old_limit_bytes) g.old_limit_armed = 1;
 #ifdef PYLUA_APICHECK
   gc_apicheck_type_attr_caches(vm);  // P1-2 不变式：缓存引用已就地写回、不指死半区
+  gc_apicheck_ic_values(vm);         // B1：IC 值槽同样就地写回
 #endif
   g.nrs_from = nullptr;
   g.nrs_from_used = 0;
