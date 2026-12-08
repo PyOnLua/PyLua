@@ -394,7 +394,7 @@ static pyl_value f_send(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
   int64_t fd;
   const char* p;
   size_t n = 0;
-  int sent;
+  int64_t sent;
   (void)ab; (void)kw; (void)user;
   if (nargs < 2) api->raise(vm, "_socket.send expects (fd, data)");
   fd = req_int(api, vm, 0);
@@ -403,7 +403,7 @@ static pyl_value f_send(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
 #ifdef _WIN32
   sent = send(as_sock(fd), p, n > (size_t)INT_MAX ? INT_MAX : (int)n, 0);
 #else
-  sent = (int)send(as_sock(fd), p, n, MSG_NOSIGNAL);
+  sent = send(as_sock(fd), p, n, MSG_NOSIGNAL);
 #endif
   if (sent < 0) return pair2(api, vm, PYL_NONE, last_err());
   return pair2(api, vm, api->new_int(vm, sent), 0);
@@ -442,7 +442,7 @@ static pyl_value f_sendto(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
   char host[256], port[32];
   struct sockaddr_storage ss;
   socklen_t sl = 0;
-  int sent;
+  int64_t sent;
   (void)ab; (void)kw; (void)user;
   if (nargs < 4) api->raise(vm, "_socket.sendto expects (fd, data, host, port)");
   fd = req_int(api, vm, 0);
@@ -456,7 +456,7 @@ static pyl_value f_sendto(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
 #ifdef _WIN32
   sent = sendto(as_sock(fd), p, n > (size_t)INT_MAX ? INT_MAX : (int)n, 0, (struct sockaddr*)&ss, sl);
 #else
-  sent = (int)sendto(as_sock(fd), p, n, MSG_NOSIGNAL, (struct sockaddr*)&ss, sl);
+  sent = sendto(as_sock(fd), p, n, MSG_NOSIGNAL, (struct sockaddr*)&ss, sl);
 #endif
   if (sent < 0) return pair2(api, vm, PYL_NONE, last_err());
   return pair2(api, vm, api->new_int(vm, sent), 0);
@@ -890,13 +890,15 @@ static pyl_value f_select(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
   }
 #ifdef _WIN32
   if (nr == 0 && nw == 0 && nx == 0) {
+    // Winsock 的 select 对全空 fd_set 直接 WSAEINVAL（即使 timeout=NULL）；CPython 同款
+    // 语义：有超时按毫秒睡，无超时（None）永久阻塞。
     if (tp) {
       DWORD ms = sec > (double)(UINT_MAX / 1000u) ? UINT_MAX : (DWORD)(sec * 1000.0);
       Sleep(ms);
-      rc = 0;
     } else {
-      rc = select(0, &rs, &ws, &xs, tp);
+      Sleep(INFINITE);
     }
+    rc = 0;
   } else {
     rc = select(0, &rs, &ws, &xs, tp);  // Windows 忽略 nfds（fd_set 自带句柄数组）
   }

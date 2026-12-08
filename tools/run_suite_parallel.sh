@@ -7,8 +7,8 @@ cd "$(dirname "$0")/.." || exit 1
 # 并行 shard 共享 build/Lib：关闭邻位 .plc 缓存写，避免多进程同时编译/写同一缓存文件。
 # 读缓存不受影响——下面的单进程预编译先把“被 import 的模块”的 .plc 全部落好，shard 只读。
 export PYLUA_NO_PLC_CACHE=1
-# 300_plccache 本身测缓存写入，分片时跳过，末尾以缓存开启串行单跑。
-export PYLUA_SUITE_SKIP=300_plccache
+# 300_plccache 与 316_py_ext 依赖邻位 .plc 写入，分片时跳过，末尾以缓存开启串行单跑。
+export PYLUA_SUITE_SKIP=300_plccache,316_py_ext
 SUITE="${1:-tests/suite}"
 JOBS="${JOBS:-4}"
 if [ -x ./build/pylua.exe ]; then BIN=./build/pylua.exe; else BIN=./build/pylua; fi
@@ -47,10 +47,12 @@ done
 unset PYLUA_NO_PLC_CACHE
 unset PYLUA_SUITE_SKIP
 PYLUA_SUITE_ONLY=300_plccache "$BIN" --test-suite "$SUITE" > "$LOG_DIR/plccache.log" 2>&1 || rc=1
+# 316 同样要求缓存写（.py → 邻位 .plc 断言），缓存开启后串行单跑。
+PYLUA_SUITE_ONLY=316_py_ext "$BIN" --test-suite "$SUITE" > "$LOG_DIR/py_ext.log" 2>&1 || rc=1
 echo "== shard summaries =="
-grep -h '^== suite' "$LOG_DIR"/shard_*.log "$LOG_DIR/plccache.log" || echo "(missing summary — a shard may have crashed)"
+grep -h '^== suite' "$LOG_DIR"/shard_*.log "$LOG_DIR/plccache.log" "$LOG_DIR/py_ext.log" || echo "(missing summary — a shard may have crashed)"
 echo "== failures =="
-grep -h '^FAIL' "$LOG_DIR"/shard_*.log "$LOG_DIR/plccache.log" || echo "(none)"
+grep -h '^FAIL' "$LOG_DIR"/shard_*.log "$LOG_DIR/plccache.log" "$LOG_DIR/py_ext.log" || echo "(none)"
 awk -v jobs="$JOBS" '$1 == "==" && $2 ~ /^suite/ { p += $3; f += $5; h += $7 } END { printf "== parallel suite: %d passed, %d failed, %d helpers (jobs=%d) ==\n", p, f, h, jobs }' \
-  "$LOG_DIR"/shard_*.log "$LOG_DIR/plccache.log"
+  "$LOG_DIR"/shard_*.log "$LOG_DIR/plccache.log" "$LOG_DIR/py_ext.log"
 exit "$rc"
