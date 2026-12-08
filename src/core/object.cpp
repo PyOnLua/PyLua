@@ -1665,10 +1665,11 @@ bool dict_del_str(VM& vm, Dict* d, Str* k) {
 bool set_add_str(VM& vm, Set* s, Str* k) {
   if (s->frozen)
     pyl_error(vm, EXC_ATTRIBUTE, "'frozenset' object has no attribute 'add'");
-  Value out;
-  if (dict_get_str(vm, s->items, k, &out)) return false;
-  dict_set_str(vm, s->items, k, VAL_NONE);
-  return true;
+  // 一条 dict_add_if_absent：查找与插入共用一次哈希/探测。泛型表的 __eq__ 可搬迁 Set，
+  // 之前的 dict_get_str + dict_set_str 会在两次调用之间用陈旧 s 读 items。
+  PinGuard ps(vm, v_ptrv(s));
+  Set* cur = (Set*)v_ptr(ps.get());
+  return dict_add_if_absent(vm, cur->items, v_ptrv(k), VAL_NONE);
 }
 bool set_has_str(VM& vm, Set* s, Str* k) {
   Value out;
@@ -4399,6 +4400,7 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
       PluginObj* po = (PluginObj*)o;
       const pyl_obj_hooks* hk = po->hooks;
       PinGuard pname(vm, v_ptrv(name));  // setattr 钩子可经 api 分配/GC；名字跨钩子
+      PinGuard pval(vm, v);              // 值可搬：钩子返回后回落到属性字典时须取搬迁后地址
       const char* tn = hk && hk->type_name ? hk->type_name
                         : (po->type && po->type->name ? po->type->name->data : "plugin");
       bool attrs_ok = plugin_allows_attrs(hk);
@@ -4416,7 +4418,7 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
         po->attrs = pyl_new_dict(vm);
         gc_barrier(vm, o, v_ptrv(po->attrs));  // 首建边屏障
       }
-      dict_set_str(vm, po->attrs, name, v);
+      dict_set_str(vm, po->attrs, name, pval.get());
       return;
     }
     if (o->tt == T_TYPE) {
@@ -4524,9 +4526,13 @@ void pyl_delattr(VM& vm, Value obj, Str* name) {
       return;
     }
     if (o->tt == T_FUNCTION) {  // 函数属性字典（无该属性报错，CPython 同）
-      Function* fn = (Function*)o;
-      if (!((fn->attrs && dict_del_str(vm, fn->attrs, name)) ||
-            (fn->slots && dict_del_str(vm, fn->slots, name))))
+      // T_FUNCTION 可搬：generic 属性字典的 __eq__ 可重入 GC，两次删除之间须从根槽重取 fn
+      PinGuard pf(vm, obj);
+      Function* fn = (Function*)v_ptr(pf.get());
+      bool deleted = fn->attrs && dict_del_str(vm, fn->attrs, name);
+      fn = (Function*)v_ptr(pf.get());
+      if (!deleted && fn->slots) deleted = dict_del_str(vm, fn->slots, name);
+      if (!deleted)
         pyl_error(vm, EXC_ATTRIBUTE, "function has no attribute '%s'", name->data);
       return;
     }

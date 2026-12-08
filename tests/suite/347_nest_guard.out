@@ -13,11 +13,7 @@ power SyntaxError: invalid syntax (<t>)
     ^
     SyntaxError: expression or statement nested too deeply
 add SyntaxError: invalid syntax (<t>)
-  File "<t>", line 4001
-        pass
-    ^
-    SyntaxError: expression or statement nested too deeply
-elif SyntaxError: invalid syntax (<t>)
+elif compiled
 ctl target depth: 40
 ctl power: True
 ctl elif ok

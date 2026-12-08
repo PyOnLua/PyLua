@@ -1005,7 +1005,6 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
   vm.abi_temp_floor = abi_base;
   vm.abi_roots_floor = vm.abi_roots_n;
   {
-    GcNativeBlock nb(vm);  // 插件回调执行期禁止搬迁
     fn(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, ab, 1, nullptr, user);
   }
   abi_frame_release(vm, abi_base);

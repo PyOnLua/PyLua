@@ -159,7 +159,7 @@ static Value frame_globals(VM& vm, CallInfo* ci) {
   return VAL_NONE;
 }
 
-static void frame_sync(VM& vm, FrameObj* f) {
+static void frame_sync_raw(VM& vm, FrameObj* f) {
   CallInfo* ci = f->ci;
   if (!ci || !f->proto || !f->proto->code) return;
   uint32_t i = 0;
@@ -168,6 +168,12 @@ static void frame_sync(VM& vm, FrameObj* f) {
   f->lasti = i;
   f->lineno = f->proto->lines ? f->proto->lines[i] : 0;
 }
+static bool mon_co_alive(VM& vm, uintptr_t p);
+static bool frame_still_live(VM& vm, FrameObj* f);
+static void frame_sync(VM& vm, FrameObj* f) {
+  if (frame_still_live(vm, f)) frame_sync_raw(vm, f);
+}
+
 
 static void frame_init(VM& vm, FrameObj* f, Coroutine* owner, CallInfo* ci) {
   memset((char*)f + sizeof(GCObject), 0, sizeof(FrameObj) - sizeof(GCObject));
@@ -188,6 +194,23 @@ static bool mon_co_alive(VM& vm, uintptr_t p) {
   if (p == (uintptr_t)&vm.main_co) return true;
   for (uint32_t i = 0; i < vm.gc.co_roots_n; i++)
     if ((uintptr_t)vm.gc.co_roots[i] == p) return true;
+  return false;
+}
+
+// 帧对象存活复核：协程被回收后 FrameObj::ci 即悬垂（协程销毁不逐帧 mon_frame_pop）。
+// 已不在 co_roots → 只能失效（ci 可能已释放，不得再 sync）；仍在但 CO_DEAD → 先快照再失效。
+static bool frame_still_live(VM& vm, FrameObj* f) {
+  if (!f || f->dead) return false;
+  if (!f->co) return true;
+  if (mon_co_alive(vm, f->co)) {
+    Coroutine* co = (Coroutine*)f->co;
+    if (co->status != CO_DEAD) return true;
+    frame_sync_raw(vm, f);
+  }
+  f->dead = 1;
+  f->ci = nullptr;
+  f->proto = nullptr;
+  f->co = 0;
   return false;
 }
 
@@ -297,7 +320,7 @@ void mon_frame_pop(VM& vm, CallInfo* ci) {
 
 // f_locals：按当前指令偏移从局部变量调试信息重建快照字典（同一名字取覆盖当前偏移的最后一条）
 static Value frame_locals(VM& vm, FrameObj* f) {
-  if (f->dead || !f->ci || !f->proto) return v_ptrv(pyl_new_dict(vm));
+  if (!frame_still_live(vm, f) || !f->ci || !f->proto) return v_ptrv(pyl_new_dict(vm));
   Proto* p = f->proto;
   // 模块帧：CPython 的 f_locals 就是 globals 字典
   if (p->name && str_is(p->name, "<module>") && v_is_ptr(f->globals) &&
@@ -327,13 +350,15 @@ static Value frame_locals(VM& vm, FrameObj* f) {
 
 bool mon_frame_lines(VM& vm, FrameObj* f, uint32_t* line, uint32_t* lasti) {
   if (!f) return false;
-  if (!f->dead) frame_sync(vm, f);
+  frame_sync(vm, f);  // 内含存活复核（协程已回收则只留最后快照）
   if (line) *line = f->lineno;
   if (lasti) *lasti = f->lasti;
   return true;
 }
 
 bool mon_frame_getattr(VM& vm, FrameObj* f, Str* name, Value* out) {
+  if (!f) return false;
+  frame_still_live(vm, f);  // 协程已回收：清 ci/proto，后续分支按 dead 处理
   if (str_is(name, "f_lineno")) {
     if (!f->dead) frame_sync(vm, f);
     *out = pyl_int(vm, (int64_t)f->lineno);
@@ -384,6 +409,8 @@ bool mon_frame_setattr(VM& vm, FrameObj* f, Str* name, Value v) {
 }
 
 Str* mon_frame_repr(VM& vm, FrameObj* f) {
+  if (!f) return pyl_str_new(vm, "?", 1, false);
+  frame_still_live(vm, f);
   uint32_t line = f->lineno;
   if (!f->dead) frame_sync(vm, f), line = f->lineno;
   const char* file = "?";
@@ -395,7 +422,9 @@ Str* mon_frame_repr(VM& vm, FrameObj* f) {
   char buf[320];
   int n = snprintf(buf, sizeof(buf), "<frame at 0x%llx, file '%s', line %u, code %s>",
                    (unsigned long long)(uintptr_t)f, file, line, code);
-  return pyl_str_new(vm, buf, (uint32_t)(n > 0 ? n : 0), false);
+  // snprintf 返回"期望长度"：路径 + 名字超 320 时 n 会大于缓冲，直接当长度会越界读
+  uint32_t len = n <= 0 ? 0u : ((size_t)n < sizeof(buf) ? (uint32_t)n : (uint32_t)sizeof(buf) - 1);
+  return pyl_str_new(vm, buf, len, false);
 }
 
 // ---------------- 事件分发 ----------------
@@ -705,9 +734,13 @@ void mon_exception_handled(VM& vm, CallInfo* ci, uint32_t off) {
   MonitorState* m = vm.mon;
   if (!m || !m->active || !ci || !ci->proto) return;
   Proto* p = ci->proto;
-  Value extra[1] = {vm.err};
+  // 回调里抛出的异常（prop=false 被吞）会覆盖 vm.err——当前正在"处理"的原异常须原样保留
+  Value saved_err = vm.err;
+  PinGuard pe(vm, saved_err);
+  Value extra[1] = {saved_err};
   Value second = pyl_int(vm, (int64_t)off);
   mon_dispatch(vm, MEV_EXCEPTION_HANDLED, p, ci, second, extra, 1, off, false);
+  vm.err = pe.get();
 }
 
 void mon_stop_iteration(VM& vm, Proto* p, uint32_t off, Value value) {
@@ -737,7 +770,6 @@ struct MonNativeCall {
 };
 static void mon_native_shim(VM& vm, void* ud) {
   MonNativeCall* c = (MonNativeCall*)ud;
-  GcNativeBlock nb(vm);  // native 执行期禁止搬迁
   c->result = c->fn(vm, c->args_base, c->nargs, c->kw);
 }
 Value mon_native_call(VM& vm, NativeFn fn, uint32_t args_base, int nargs, Dict* kw,

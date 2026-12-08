@@ -1759,6 +1759,17 @@ struct Codegen {
     if (!gg.ok) return;
     if (n->kind == NK_Def || n->kind == NK_Class || n->kind == NK_Lambda) return;
     if (n->kind == NK_Yield && !(ignore_await && n->op == 2)) { found = true; return; }
+    if (n->kind == NK_If) {
+      // elif 链按迭代展开：2000 级 elif 不应按递归深度计（否则误触 GEN_MAX_DEPTH）
+      Node* cur = n;
+      while (cur && cur->kind == NK_If && !found) {
+        scan_yield(cur->a, found, ignore_await);
+        for (Node* k : cur->kids) scan_yield(k, found, ignore_await);
+        cur = cur->c;
+      }
+      if (cur && !found) scan_yield(cur, found, ignore_await);  // else 块/单语句
+      return;
+    }
     scan_yield(n->a, found, ignore_await);
     scan_yield(n->b, found, ignore_await);
     scan_yield(n->c, found, ignore_await);
@@ -2094,6 +2105,10 @@ struct Codegen {
       if (gdecl.count(s) || nldecl.count(s)) continue;
       w.locals.push_back({s, (uint8_t)w.locals.size(), false});
     }
+    if (w.locals.size() > 250) {  // uint8 寄存器号截断防线（与 def/comprehension 同型）
+      *w.err = {e->line, "too many local variables"};
+      return false;
+    }
     w.nregs = (int)w.locals.size();
     std::vector<Str*> none;
     for (Node* tp : e->tparams) {
@@ -2403,6 +2418,10 @@ struct Codegen {
       // global/nonlocal 声明名不得成为局部寄存器
       if (gdecl.count(s) || nldecl.count(s)) continue;
       child.locals.push_back({s, (uint8_t)child.locals.size(), false});
+    }
+    if (child.locals.size() > 250) {  // uint8 寄存器号截断防线
+      err = {e->line, "too many local variables"};
+      return 0;
     }
     child.nregs = (int)child.locals.size() + 1;
     if (e->c) {
@@ -3154,29 +3173,48 @@ struct Codegen {
         return;
       }
       case NK_If: {
-        int c = exp(fs, n->a);
-        if (err.msg.size()) return;
-        uint32_t jf = fs->emit(mk_iAsBx(OP_JMPF, c, 0));
-        for (Node* s : n->kids) {
-          stmt(fs, s);
+        // elif 链迭代展开：原实现递归 stmt(n->c)，~2000 级 elif 会误触 GEN_MAX_DEPTH。
+        std::vector<uint32_t> jends;
+        Node* cur = n;
+        while (true) {
+          int c = exp(fs, cur->a);
           if (err.msg.size()) return;
-          fs->nregs = base_nregs;
-        }
-        uint32_t jend = fs->emit(mk_iJ(OP_JMP, 0));
-        fs->set_sbx(jf, OP_JMPF, c, (int32_t)(fs->here() - jf - 1));
-        if (n->c) {
-          if (n->c->kind == NK_Block) {
-            for (Node* s : n->c->kids) {
+          uint32_t jf = fs->emit(mk_iAsBx(OP_JMPF, c, 0));
+          for (Node* s : cur->kids) {
+            stmt(fs, s);
+            if (err.msg.size()) return;
+            fs->nregs = base_nregs;
+          }
+          Node* els = cur->c;
+          if (els && els->kind == NK_If) {  // 下一级 elif：先跨过本轮 jend JMP
+            jends.push_back(fs->emit(mk_iJ(OP_JMP, 0)));
+            fs->set_sbx(jf, OP_JMPF, c, (int32_t)(fs->here() - jf - 1));
+            cur = els;
+            fs->nregs = base_nregs;
+            continue;
+          }
+          if (els && els->kind == NK_Block) {  // else 块
+            jends.push_back(fs->emit(mk_iJ(OP_JMP, 0)));
+            fs->set_sbx(jf, OP_JMPF, c, (int32_t)(fs->here() - jf - 1));
+            for (Node* s : els->kids) {
               stmt(fs, s);
               if (err.msg.size()) return;
               fs->nregs = base_nregs;
             }
-          } else {
-            stmt(fs, n->c);  // elif 链
-            if (err.msg.size()) return;
+            break;
           }
+          if (els) {  // else 单语句
+            jends.push_back(fs->emit(mk_iJ(OP_JMP, 0)));
+            fs->set_sbx(jf, OP_JMPF, c, (int32_t)(fs->here() - jf - 1));
+            stmt(fs, els);
+            if (err.msg.size()) return;
+            break;
+          }
+          // 无 else：JMPF 直接落到链尾
+          fs->set_sbx(jf, OP_JMPF, c, (int32_t)(fs->here() - jf - 1));
+          break;
         }
-        fs->code[jend] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jend - 1));
+        for (uint32_t j : jends) fs->code[j] = mk_iJ(OP_JMP, (int32_t)(fs->here() - j - 1));
         fs->nregs = base_nregs;
         return;
       }

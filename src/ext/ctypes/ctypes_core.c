@@ -609,6 +609,8 @@ static pyl_value f_setfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   int64_t n = api->len(vm, vals, &err);
   if (err || n < 0) api->raise(vm, "setfields_many: values must be a sequence");
   if (n > (1 << 20)) api->raise(vm, "setfields_many: too many values");
+  if (n > 0 && (addr == 0 || (uint64_t)stride > (uint64_t)INT64_MAX / (uint64_t)n))
+    api->raise(vm, "setfields_many: null address or stride*count overflow");
   unsigned char* base = (unsigned char*)(uintptr_t)addr;
   for (int64_t i = 0; i < n; i++) {
     if ((i & 1023) == 0) api->gc_poll(vm);
@@ -643,6 +645,8 @@ static pyl_value f_getfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   int64_t n = ct_arg_int(api, vm, 3, "getfields_many");
   if (stride <= 0) api->raise(vm, "getfields_many: bad stride");
   if (n < 0 || n > (1 << 20)) api->raise(vm, "getfields_many: bad n");
+  if (n > 0 && (addr == 0 || (uint64_t)stride > (uint64_t)INT64_MAX / (uint64_t)n))
+    api->raise(vm, "getfields_many: null address or stride*count overflow");
   unsigned char* base = (unsigned char*)(uintptr_t)addr;
   uint32_t rf = api->roots_mark(vm);
   pyl_value out = api->new_list(vm);
@@ -681,6 +685,7 @@ static pyl_value f_read_bytes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   int64_t off = ct_arg_int(api, vm, 1, "read_bytes");
   int64_t n = ct_arg_int(api, vm, 2, "read_bytes");
   if (n < 0 || n > (1 << 28)) api->raise(vm, "read_bytes: bad n");
+  if (n > 0 && addr == 0) api->raise(vm, "read_bytes: null address");
   return api->new_bytes(vm, (unsigned char*)(uintptr_t)addr + off, (size_t)n);
 }
 
@@ -693,6 +698,7 @@ static pyl_value f_write_bytes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   size_t n = 0;
   const void* p = api->bytes_data(vm, api->arg(vm, 2), &n);
   if (!p) api->raise(vm, "write_bytes: expected bytes");
+  if (n > 0 && addr == 0) api->raise(vm, "write_bytes: null address");
   memcpy((unsigned char*)(uintptr_t)addr + off, p, n);
   return PYL_NONE;
 }
@@ -707,6 +713,7 @@ static pyl_value f_memset_addr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   int64_t n = ct_arg_int(api, vm, 2, "memset_addr");
   int64_t by = ct_arg_int(api, vm, 3, "memset_addr");
   if (n < 0 || by < 0 || by > 255) api->raise(vm, "memset_addr: bad args");
+  if (n > 0 && addr == 0) api->raise(vm, "memset_addr: null address");
   memset((unsigned char*)(uintptr_t)addr + off, (int)by, (size_t)n);
   return PYL_NONE;
 }
@@ -719,6 +726,7 @@ static pyl_value f_memmove_addr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   int64_t src = ct_arg_int(api, vm, 1, "memmove_addr");
   int64_t n = ct_arg_int(api, vm, 2, "memmove_addr");
   if (n < 0 || n > (1 << 30)) api->raise(vm, "memmove_addr: bad n");
+  if (n > 0 && (dst == 0 || src == 0)) api->raise(vm, "memmove_addr: null address");
   memmove((void*)(uintptr_t)dst, (void*)(uintptr_t)src, (size_t)n);
   return PYL_NONE;
 }
@@ -730,6 +738,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   CtState* stt = ct_state(api, vm);
   if (nargs < 4 || nargs > 5) api->raise(vm, "call_function expects (addr, argtypes, restype, args[, nfixed])");
   int64_t faddr = ct_arg_int(api, vm, 0, "call_function");
+  if (faddr == 0) api->raise(vm, "call_function: null function address");
   pyl_value at_list = api->arg(vm, 1);
   int64_t rspec = ct_arg_int(api, vm, 2, "call_function");
   pyl_value args_list = api->arg(vm, 3);
@@ -1565,20 +1574,26 @@ pyl_value pyl_module__ctypes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw; (void)user;
   pyl_value m = api->new_module(vm, "_ctypes");
-  pyl_value clo_roots = api->new_list(vm);
-  // per-VM 状态：首次导入创建并登记析构；重复导入复用同一状态（旧模块的闭包根表被新表替换）
+  // per-VM 状态：首次导入创建并登记析构；重复导入必须沿用同一根表——旧闭包的 root_slot
+  // 是旧表下标，换表会让它们指向新表的无关槽（或越界），free 链也会串槽。
   CtState* st = ct_state(api, vm);
-  if (!st) {
-    st = (CtState*)calloc(1, sizeof(CtState));
-    if (!st) api->raise(vm, "_ctypes: out of memory");
-    if (api->vm_state_set(vm, &ct_state_key, st, ct_state_free) != 0) {
-      free(st);
-      api->raise(vm, "_ctypes: cannot register VM state");
+  pyl_value clo_roots;
+  if (st && st->clo_roots != PYL_NONE && st->clo_roots != 0) {
+    clo_roots = st->clo_roots;
+  } else {
+    clo_roots = api->new_list(vm);
+    if (!st) {
+      st = (CtState*)calloc(1, sizeof(CtState));
+      if (!st) api->raise(vm, "_ctypes: out of memory");
+      if (api->vm_state_set(vm, &ct_state_key, st, ct_state_free) != 0) {
+        free(st);
+        api->raise(vm, "_ctypes: cannot register VM state");
+      }
+      st->clo_roots = PYL_NONE;  // 未初始化变量不得被当成句柄
     }
+    st->clo_roots = clo_roots;
+    api->handle_retain_slot(vm, &st->clo_roots);
   }
-  if (st->clo_roots != clo_roots) api->handle_release(vm, st->clo_roots);
-  st->clo_roots = clo_roots;
-  api->handle_retain_slot(vm, &st->clo_roots);
   st->clo_free_n = 0;
   api->module_set(vm, m, "_clo_roots", clo_roots);
   api->module_set(vm, m, "ffi_version", api->new_function(vm, f_ffi_version, NULL));
