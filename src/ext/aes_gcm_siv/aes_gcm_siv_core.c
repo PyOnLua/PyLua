@@ -198,6 +198,31 @@ static void h_free(void* self) {
 static const pyl_obj_hooks HOOKS = {sizeof(pyl_obj_hooks), "aes_gcm_siv",
                                     h_getattr, NULL, h_free};
 
+// new_object 受保护：建盒本身走 gc_alloc / 类型懒建，OOM 会 longjmp；失败先释放
+// 刚建的 ctx/对象再重抛（宿主在失败窗口清空 hooks/self，GC 不会再替我们释放）。
+typedef struct {
+  const pyl_ApiV1* api;
+  const pyl_obj_hooks* hooks;
+  void* self;
+  pyl_value box;
+} NewObjReq;
+static int new_obj_cb(pyl_vm* vm, void* ud) {
+  NewObjReq* r = (NewObjReq*)ud;
+  r->box = r->api->new_object(vm, r->hooks, r->self);
+  return 0;
+}
+static pyl_value new_object_protected(const pyl_ApiV1* api, pyl_vm* vm,
+                                      const pyl_obj_hooks* hooks, void* self,
+                                      void (*on_fail)(void*)) {
+  NewObjReq r = {api, hooks, self, PYL_NONE};
+  pyl_value e = PYL_NONE;
+  if (api->pcall_native(vm, new_obj_cb, &r, &e)) {
+    if (on_fail) on_fail(self);
+    api->raise_value(vm, e);
+  }
+  return r.box;
+}
+
 static pyl_value f_new(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                        int nargs, pyl_kw* kw, void* user) {
   (void)ab;
@@ -223,7 +248,7 @@ static pyl_value f_new(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     free(o);
     fail_status(api, vm, st);
   }
-  return api->new_object(vm, &HOOKS, o);
+  return new_object_protected(api, vm, &HOOKS, o, h_free);
 }
 
 int pyl_abi_version(void) { return PYL_ABI_VERSION; }

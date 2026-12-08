@@ -29,6 +29,31 @@ static const char* const ALG_NAMES[] = {"md5", "sha1", "sha224",
 static const int ALG_DIGEST_SIZE[] = {16, 20, 28, 32, 48, 64};
 static const int ALG_BLOCK_SIZE[] = {64, 64, 64, 64, 128, 128};
 
+// new_object 受保护：建盒本身走 gc_alloc / 类型懒建，OOM 会 longjmp；失败先释放
+// 刚建的 HashObj 再重抛（宿主在失败窗口清空 hooks/self，GC 不会再替我们释放）。
+typedef struct {
+  const pyl_ApiV1* api;
+  const pyl_obj_hooks* hooks;
+  void* self;
+  pyl_value box;
+} NewObjReq;
+static int new_obj_cb(pyl_vm* vm, void* ud) {
+  NewObjReq* r = (NewObjReq*)ud;
+  r->box = r->api->new_object(vm, r->hooks, r->self);
+  return 0;
+}
+static pyl_value new_object_protected(const pyl_ApiV1* api, pyl_vm* vm,
+                                      const pyl_obj_hooks* hooks, void* self,
+                                      void (*on_fail)(void*)) {
+  NewObjReq r = {api, hooks, self, PYL_NONE};
+  pyl_value e = PYL_NONE;
+  if (api->pcall_native(vm, new_obj_cb, &r, &e)) {
+    if (on_fail) on_fail(self);
+    api->raise_value(vm, e);
+  }
+  return r.box;
+}
+
 static int alg_from_name(const char* s) {
   int i;
   for (i = 0; i < 6; i++)
@@ -114,6 +139,7 @@ static pyl_value f_hexdigest(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 }
 
 static const pyl_obj_hooks* hooks_for(int alg);
+static void h_free(void* self);
 
 static pyl_value f_copy(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                         int nargs, pyl_kw* kw, void* user) {
@@ -124,7 +150,7 @@ static pyl_value f_copy(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   HashObj* dst = (HashObj*)malloc(sizeof(HashObj));
   if (!dst) api->raise(vm, "_hashlib: out of memory");
   *dst = *src;
-  return api->new_object(vm, hooks_for(dst->alg), dst);
+  return new_object_protected(api, vm, hooks_for(dst->alg), dst, h_free);
 }
 
 static pyl_value h_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self,
@@ -176,7 +202,7 @@ static pyl_value f_new(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   h = (HashObj*)malloc(sizeof(HashObj));
   if (!h) api->raise(vm, "_hashlib: out of memory");
   hash_init(h, alg);
-  return api->new_object(vm, hooks_for(alg), h);
+  return new_object_protected(api, vm, hooks_for(alg), h, h_free);
 }
 
 static pyl_value f_algorithms(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
