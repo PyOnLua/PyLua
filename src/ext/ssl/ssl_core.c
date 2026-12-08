@@ -8,6 +8,7 @@
 
 #include "host/pylua_ext.h"
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +48,7 @@ typedef struct ssl_cipher_st SSL_CIPHER;
 #define SSL_VERIFY_PEER 1
 
 #define SSL_CTRL_SET_TLSEXT_HOSTNAME 55
+#define TLSEXT_NAMETYPE_host_name 0
 #define SSL_CTRL_SET_MIN_PROTO_VERSION 123
 #define SSL_CTRL_SET_MAX_PROTO_VERSION 124
 
@@ -203,6 +205,23 @@ static void api_init(void) {
   g.lssl = load_lib(ssl_names, (int)(sizeof ssl_names / sizeof ssl_names[0]));
   if (!g.lcrypto || !g.lssl) {
     snprintf(g.err, sizeof g.err, "OpenSSL 3 not found (libssl/libcrypto)");
+    // 半成功（只加载到一个库）：必须卸载并清槽，否则下次重试会覆盖 g.lcrypto 泄漏句柄
+    if (g.lcrypto) {
+#ifdef _WIN32
+      FreeLibrary(g.lcrypto);
+#else
+      dlclose(g.lcrypto);
+#endif
+      g.lcrypto = NULL;
+    }
+    if (g.lssl) {
+#ifdef _WIN32
+      FreeLibrary(g.lssl);
+#else
+      dlclose(g.lssl);
+#endif
+      g.lssl = NULL;
+    }
     UL();
     return;
   }
@@ -340,11 +359,11 @@ static pyl_value new_object_protected(const pyl_ApiV1* api, pyl_vm* vm,
 static pyl_value io_result(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, int status, int err) {
   pyl_value l = api->new_list(vm);
   char msg[256];
-  unsigned long e;
-  g.ERR_clear_error();
-  e = g.ERR_get_error();
+  // 先取再做错误字符串：ERR_clear_error 在前会把本次操作的错误队列清零（全部丢失）。
+  unsigned long e = g.ERR_get_error();
   if (e) g.ERR_error_string_n(e, msg, sizeof msg);
   else msg[0] = 0;
+  g.ERR_clear_error();  // 清掉余下队列（已取一条），避免跨操作累积
   api->list_push(vm, l, v);
   api->list_push(vm, l, api->new_int(vm, status));
   api->list_push(vm, l, api->new_int(vm, err));
@@ -416,8 +435,12 @@ static pyl_value ssl_write(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   int rc;
   (void)ab; (void)kw;
   if (nargs < 1) api->raise(vm, "_ssl: write(data)");
+  if (api->type(vm, api->arg(vm, 0)) != PYL_T_BYTES)
+    api->raise(vm, "_ssl: write expects bytes");
   p = api->bytes_data(vm, api->arg(vm, 0), &n);
-  if (!p) api->raise(vm, "_ssl: write expects bytes");
+  if (!p && n) api->raise(vm, "_ssl: write expects bytes");
+  if (n > (size_t)INT_MAX) api->raise(vm, "_ssl: write() data too large");  // int 截断
+  if (n == 0) return io_result(api, vm, api->new_int(vm, 0), 0, 0);  // 空写不调库
   g.ERR_clear_error();
   rc = g.SSL_write(so->ssl, p, (int)n);
   if (rc > 0) return io_result(api, vm, api->new_int(vm, rc), 0, 0);
@@ -735,12 +758,16 @@ static pyl_value ctx_set_alpn(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   const void* p;
   (void)ab; (void)kw;
   if (nargs < 1) api->raise(vm, "_ssl: set_alpn_protocols(bytes)");
+  if (api->type(vm, api->arg(vm, 0)) != PYL_T_BYTES)
+    api->raise(vm, "_ssl: set_alpn_protocols expects bytes");
   p = api->bytes_data(vm, api->arg(vm, 0), &n);
-  if (!p) api->raise(vm, "_ssl: set_alpn_protocols expects bytes");
+  if (!p && n) api->raise(vm, "_ssl: set_alpn_protocols expects bytes");
+  if (n > 0xFFFFFFFFull) api->raise(vm, "_ssl: ALPN data too large");  // unsigned 截断
   if (!g.ok) return pair_msg(api, vm, 0);
   g.ERR_clear_error();
   return pair_msg(api, vm, g.SSL_CTX_set_alpn_protos(((CtxObj*)user)->ctx,
-                                                     (const unsigned char*)p, (unsigned)n) == 0);
+                                                     (const unsigned char*)(p ? p : ""),
+                                                     (unsigned)n) == 0);
 }
 
 static pyl_value ctx_check_key(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
@@ -770,13 +797,18 @@ static pyl_value ctx_wrap_socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   if (!int_arg(api, vm, 0, &fd) || !int_arg(api, vm, 1, &server_side))
     api->raise(vm, "_ssl: wrap_socket fd/server_side must be int");
   host[0] = 0;
-  if (api->type(vm, api->arg(vm, 2)) == PYL_T_STR)
-    text_arg(api, vm, 2, host, sizeof host);
+  if (api->type(vm, api->arg(vm, 2)) == PYL_T_STR) {
+    // 长主机名不得静默置空 host（否则跳过 SNI/证书主机名校验）
+    if (!text_arg(api, vm, 2, host, sizeof host))
+      api->raise(vm, "_ssl: hostname too long");
+  }
   {
     int64_t chk = 0;
     int_arg(api, vm, 3, &chk);
     check_host = (int)chk;
   }
+  if (!server_side && check_host && !host[0])
+    api->raise(vm, "_ssl: check_hostname requires a server hostname");  // CPython 同
   g.ERR_clear_error();
   ssl = g.SSL_new(co->ctx);
   if (!ssl) {
@@ -786,10 +818,20 @@ static pyl_value ctx_wrap_socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     api->list_push(vm, l, api->new_str(vm, "SSL_new failed", 14));
     return l;
   }
-  g.SSL_set_fd(ssl, (int)fd);
+  if (g.SSL_set_fd(ssl, (int)fd) != 1) {
+    g.SSL_free(ssl);
+    api->raise(vm, "_ssl: SSL_set_fd failed");
+  }
   if (!server_side && host[0]) {
-    g.SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, host);
-    if (check_host) g.SSL_set1_host(ssl, host);
+    if (g.SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name,
+                   (void*)host) != 1) {
+      g.SSL_free(ssl);
+      api->raise(vm, "_ssl: cannot set SNI hostname");
+    }
+    if (check_host && g.SSL_set1_host(ssl, host) != 1) {
+      g.SSL_free(ssl);
+      api->raise(vm, "_ssl: cannot set hostname for verification");
+    }
   }
   so = (SslObj*)calloc(1, sizeof *so);
   if (!so) {
@@ -800,10 +842,16 @@ static pyl_value ctx_wrap_socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   so->fd = (int)fd;
   so->server_side = server_side ? 1 : 0;
   {
+    // 先建盒（失败时 new_object_protected 走 s_free，不泄漏 SSL）；盒建出后先入根，
+    // 再建返回列表——new_list 的 OOM 会 longjmp，此前不得留下未挂根的盒。
+    uint32_t rk = api->roots_mark(vm);
+    pyl_value obj = new_object_protected(api, vm, &SSL_HOOKS, so, s_free);
+    api->roots_push(vm, obj);
     pyl_value l = api->new_list(vm);
-    api->list_push(vm, l, new_object_protected(api, vm, &SSL_HOOKS, so, s_free));
+    api->list_push(vm, l, obj);
     api->list_push(vm, l, api->new_int(vm, 0));
     api->list_push(vm, l, api->new_str(vm, "", 0));
+    api->roots_release(vm, rk);
     return l;
   }
 }
@@ -873,17 +921,21 @@ static pyl_value f_rand_bytes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   if (nargs < 1 || !int_arg(api, vm, 0, &n) || n < 0 || n > 1024 * 1024)
     api->raise(vm, "_ssl: rand_bytes(n)");
   if (!g.ok) api->raise(vm, "_ssl: OpenSSL not available");
-  buf = (unsigned char*)malloc((size_t)n);
+  buf = (unsigned char*)malloc(n ? (size_t)n : 1);  // malloc(0) 可能返回 NULL：空产出不误报 OOM
   if (!buf) api->raise(vm, "_ssl: out of memory");
   if (g.RAND_bytes(buf, (int)n) != 1) {
     free(buf);
     api->raise(vm, "_ssl: RAND_bytes failed");
   }
-  l = api->new_list(vm);
   {
+    // 先造 bytes（失败落点 free）；成功后入根再建列表，new_list 的 OOM 不泄漏也不悬垂
+    uint32_t rk = api->roots_mark(vm);
     pyl_value b = new_bytes_protected(api, vm, buf, (size_t)n, free, buf);
     free(buf);
+    api->roots_push(vm, b);
+    l = api->new_list(vm);
     api->list_push(vm, l, b);
+    api->roots_release(vm, rk);
   }
   api->list_push(vm, l, api->new_int(vm, 1));
   return l;
