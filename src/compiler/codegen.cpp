@@ -22,13 +22,18 @@ int pyl_inst_reg_hi(Instruction inst) {
   switch ((Op)i_op(inst)) {
     case OP_JMP: case OP_EXTEND: case OP_SAFEPOINT:  // 无寄存器操作数
       return 0;
-    case OP_LOADK: case OP_LOADI: case OP_LOADNIL: case OP_LOADTRUE: case OP_LOADFALSE:
+    case OP_LOADK: case OP_LOADI: case OP_LOADTRUE: case OP_LOADFALSE:
     case OP_GETGLOBAL: case OP_SETGLOBAL: case OP_GETUPVAL: case OP_SETUPVAL:
     case OP_CLOSURE: case OP_RETURN: case OP_CLOSE: case OP_JMPF: case OP_JMPT:
     case OP_RERAISE: case OP_YIELD: case OP_RESUMEVAL: case OP_NEWSET:
     case OP_ADDI: case OP_SUBI: case OP_MULI:
     case OP_IADDI: case OP_ISUBI: case OP_IMULI:
       return a + 1;
+    case OP_LOADNIL: {
+      // 区间清零：B=count（0=旧字节码的单寄存器形态）
+      int cnt = b ? b : 1;
+      return a + cnt;
+    }
     case OP_FORPREP:
       return a + 3;
     case OP_FORLOOP:
@@ -3179,8 +3184,16 @@ struct Codegen {
     fs->nregs.session = base;
     stmt_core(fs, n);
     int top = fs->nregs.session;
-    if (top > base && err.msg.empty()) {
-      for (int r = base; r < top; r++) fs->emit(mk_iABC(OP_LOADNIL, r, 0, 0));
+    // 尾部清零可省的两类：
+    //  - return/break/continue/raise：其后的指令不可达；
+    //  - Block：每个子语句自己的 stmt() 已清过 [base, child_top)，块级再清纯属重复
+    //    （continue 跳过块尾、return 离帧的既有口径不变）。
+    bool no_tail_clear = n->kind == NK_Block || n->kind == NK_Return ||
+                         n->kind == NK_Break || n->kind == NK_Continue ||
+                         n->kind == NK_Raise;
+    if (!no_tail_clear && top > base && err.msg.empty()) {
+      // 一条区间清零替代逐寄存器 N 条 LOADNIL（B=count；单语句临时窗 ≤ 250，u8 足够）
+      fs->emit(mk_iABC(OP_LOADNIL, base, top - base, 0));
     }
     fs->nregs.v = base;
     fs->nregs.session = saved_session;

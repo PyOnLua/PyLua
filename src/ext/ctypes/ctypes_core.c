@@ -91,6 +91,21 @@ static ffi_type* ct_spec_ffi(int64_t spec) {
 // 存活契约：import .pil 必注册 vm.modules → 模块值恒有根（del sys.modules['_ctypes'] 边缘形态不支持）。
 // 状态只由所属 VM 线程访问，无需锁；状态析构在 VM 的 GC 对象全清之后（free 钩子仍可用本状态）。
 #define CT_MAX_LIBS 256
+
+// ffi_cif 签名缓存（f_call_function 热路径）：只缓存全标量签名（struct/array 的 ffi_type 属于
+// GC 盒，缓存裸指针会悬垂）。ffi_cif 内含指向 at[] 的指针，故 at/kinds 与 cif 同放定长条目，
+// 条目数组固定不搬；直接映射 8 槽，冲突即重建（调用方签名交替的极端场景退化为旧行为）。
+#define CT_CIF_CACHE_N 8
+typedef struct CtCifEnt {
+  uint64_t hash;      // 0 = 空
+  uint32_t n;
+  int32_t nfixed;
+  int64_t rspec;
+  int64_t kinds[64];
+  ffi_type* at[65];
+  ffi_cif cif;
+} CtCifEnt;
+
 typedef struct {
   pyl_value clo_roots;
   uint32_t* clo_free;
@@ -100,7 +115,23 @@ typedef struct {
   int c_call_depth;          // f_call_function 的 ffi_call 嵌套深度
   void* libs[CT_MAX_LIBS];  // 本 VM 的目标库句柄表（按句柄去重；库永不 dlclose）
   int nlibs;
+  CtCifEnt* cif_cache;       // 懒分配（calloc），ct_state_free 释放
 } CtState;
+
+static CtCifEnt* ct_cif_cache(CtState* st) {
+  if (!st) return NULL;
+  if (!st->cif_cache)
+    st->cif_cache = (CtCifEnt*)calloc(CT_CIF_CACHE_N, sizeof(CtCifEnt));
+  return st->cif_cache;
+}
+static uint64_t ct_cif_hash(const int64_t* ks, uint32_t n, int64_t rspec, int32_t nfixed) {
+  uint64_t h = 1469598103934665603ull;
+  h = (h ^ (uint64_t)n) * 1099511628211ull;
+  h = (h ^ (uint64_t)(uint32_t)nfixed) * 1099511628211ull;
+  h = (h ^ (uint64_t)rspec) * 1099511628211ull;
+  for (uint32_t i = 0; i < n; i++) h = (h ^ (uint64_t)ks[i]) * 1099511628211ull;
+  return h ? h : 1;
+}
 
 static const char ct_state_key;  // 状态槽 key（地址身份）
 
@@ -115,6 +146,7 @@ static void ct_state_free(void* p) {
   // ffi_call 窗内延迟释放的闭包：VM 析构时 c_call_depth 必为 0，先排空再释放状态，
   // 否则这些 CtClo + ffi_closure 永久泄漏（它们已不在 GC 盒里，没人再调 free 钩子）。
   ct_clo_drain_dead(st);
+  free(st->cif_cache);
   free(st->clo_free);
   free(st);
 }
@@ -771,6 +803,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   pyl_value argvs[64];
   _Alignas(16) unsigned char scratch[64][16];  // 每参编组暂存（16B 足容纳最大标量）
   unsigned char* cp_copies[64];         // char_p 实参的 C 拷贝（调用后释放）
+  _Alignas(16) unsigned char cp_short[64][32];  // ≤31B 的 NUL 拷贝走栈，免 malloc/free
   int ncp = 0;
 #define CT_CALL_UNPIN() do { api->roots_release(vm, rf); } while (0)
 #define CT_CALL_FAIL(...) do { CT_CALL_UNPIN(); for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
@@ -858,11 +891,16 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
         size_t bn = 0;
         const void* bp = api->bytes_data(vm, a, &bn);
         if (bp) {
-          unsigned char* c = (unsigned char*)malloc(bn + 1);
-          if (!c) CT_CALL_FAIL("call_function: out of memory");
+          unsigned char* c;
+          if (bn + 1 <= sizeof(cp_short[0])) {
+            c = cp_short[i];  // 短字节串：栈缓冲（按实参下标独占，无需登记释放）
+          } else {
+            c = (unsigned char*)malloc(bn + 1);
+            if (!c) CT_CALL_FAIL("call_function: out of memory");
+            cp_copies[ncp++] = c;
+          }
           memcpy(c, bp, bn);
           c[bn] = 0;
-          cp_copies[ncp++] = c;
           *(uintptr_t*)scratch[i] = (uintptr_t)c;
           av[i] = scratch[i];
         } else {
@@ -885,16 +923,50 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   ffi_type* rt = (rspec == K_VOID) ? &ffi_type_void : ct_spec_ffi(rspec);
   if (!rt) CT_CALL_FAIL("call_function: bad restype");
 
-  ffi_cif cif;
-  ffi_status st;
-  if (nfixed >= 0) {
-    if (nfixed > (int64_t)n) CT_CALL_FAIL("call_function: nfixed > nargs");
-    st = ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, (unsigned)nfixed, n, rt, at);
-    if (st != FFI_OK)
-      CT_CALL_FAIL("call_function: variadic calls not supported on this platform (libffi %d)", (int)st);
+  // ffi_cif：全标量签名走 per-VM 签名缓存（直接映射 8 槽）；含 struct/array 的签名不缓存
+  //（其 ffi_type 属于 GC 盒，缓存裸指针会悬垂）。缓存条目内的 at[] 是 cif 的宿主且不搬。
+  ffi_cif stack_cif;
+  ffi_cif* cifp = &stack_cif;
+  int cacheable = rspec < CT_TYPE_ADDR_MIN;
+  for (uint32_t i = 0; cacheable && i < n; i++)
+    if (ks[i] >= CT_TYPE_ADDR_MIN) cacheable = false;
+  CtCifEnt* cif_cache = cacheable ? ct_cif_cache(stt) : NULL;
+  if (cif_cache) {
+    uint64_t h = ct_cif_hash(ks, n, rspec, (int32_t)nfixed);
+    CtCifEnt* e = &cif_cache[(uint32_t)(h % CT_CIF_CACHE_N)];
+    if (e->hash != h || e->n != n || e->nfixed != (int32_t)nfixed ||
+        e->rspec != rspec || memcmp(e->kinds, ks, (size_t)n * sizeof(int64_t)) != 0) {
+      e->hash = 0;  // 先失效：prep 失败不留半成品条目
+      for (uint32_t i = 0; i < n; i++) e->at[i] = at[i];
+      e->at[n] = NULL;
+      ffi_status st;
+      if (nfixed >= 0) {
+        if (nfixed > (int64_t)n) CT_CALL_FAIL("call_function: nfixed > nargs");
+        st = ffi_prep_cif_var(&e->cif, FFI_DEFAULT_ABI, (unsigned)nfixed, n, rt, e->at);
+        if (st != FFI_OK)
+          CT_CALL_FAIL("call_function: variadic calls not supported on this platform (libffi %d)", (int)st);
+      } else {
+        st = ffi_prep_cif(&e->cif, FFI_DEFAULT_ABI, n, rt, e->at);
+        if (st != FFI_OK) CT_CALL_FAIL("call_function: ffi_prep_cif failed (%d)", (int)st);
+      }
+      e->n = n;
+      e->nfixed = (int32_t)nfixed;
+      e->rspec = rspec;
+      memcpy(e->kinds, ks, (size_t)n * sizeof(int64_t));
+      e->hash = h;
+    }
+    cifp = &e->cif;
   } else {
-    st = ffi_prep_cif(&cif, FFI_DEFAULT_ABI, n, rt, at);
-    if (st != FFI_OK) CT_CALL_FAIL("call_function: ffi_prep_cif failed (%d)", (int)st);
+    ffi_status st;
+    if (nfixed >= 0) {
+      if (nfixed > (int64_t)n) CT_CALL_FAIL("call_function: nfixed > nargs");
+      st = ffi_prep_cif_var(&stack_cif, FFI_DEFAULT_ABI, (unsigned)nfixed, n, rt, at);
+      if (st != FFI_OK)
+        CT_CALL_FAIL("call_function: variadic calls not supported on this platform (libffi %d)", (int)st);
+    } else {
+      st = ffi_prep_cif(&stack_cif, FFI_DEFAULT_ABI, n, rt, at);
+      if (st != FFI_OK) CT_CALL_FAIL("call_function: ffi_prep_cif failed (%d)", (int)st);
+    }
   }
 
   // rvalue：🔴 小返回类型 8 字节暂存纪律；struct 返回 = max(size,8) 缓冲盒
@@ -908,7 +980,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     if (!b->data) { free(b); CT_CALL_FAIL("call_function: out of memory"); }
     b->size = (uint32_t)t->ft.size;
     if (stt) stt->c_call_depth++;
-    ffi_call(&cif, (void (*)(void))(uintptr_t)faddr, b->data, av);
+    ffi_call(cifp, (void (*)(void))(uintptr_t)faddr, b->data, av);
     if (stt && --stt->c_call_depth == 0) ct_clo_drain_dead(stt);
     for (int j = 0; j < ncp; j++) free(cp_copies[j]);
     pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
@@ -922,7 +994,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   _Alignas(16) unsigned char rscratch[16];  // 8B 纪律（+余量）
   memset(rscratch, 0, sizeof rscratch);
   if (stt) stt->c_call_depth++;
-  ffi_call(&cif, (void (*)(void))(uintptr_t)faddr, rscratch, av);
+  ffi_call(cifp, (void (*)(void))(uintptr_t)faddr, rscratch, av);
   if (stt && --stt->c_call_depth == 0) ct_clo_drain_dead(stt);
   for (int j = 0; j < ncp; j++) free(cp_copies[j]);
 
