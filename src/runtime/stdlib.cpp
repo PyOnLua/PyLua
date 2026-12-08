@@ -1448,7 +1448,12 @@ static Value os_utime(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // ---------------- json ----
 // 桥职责：PyLua 值 ↔ yyjson 树互转
+// yyjson.h 的 inline 实现里有 alc.free(...) 成员调用：mimalloc-override.h 的 free(p)
+// 宏会把两参调用误判成宏参数。这里只在本头解析期临时撤掉 free 宏。
+#pragma push_macro("free")
+#undef free
 #include "yyjson.h"  // third_party/yyjson（两文件直接检入；build.sh -Ithird_party/yyjson）
+#pragma pop_macro("free")
 
 // VM 统一分配器 ↔ yyjson 自定义分配器（json 内存进 VM 记账；宿主自定义分配器同样生效）
 static void* yy_alc_malloc(void* ctx, size_t size) {
@@ -1796,7 +1801,7 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     pyl_land_recover(vm, &dp_jb, dp_saved, dp_co, dp_ci, dp_top, entry_roots_n, pause_d0,
                      localpin_n0);
     if (dp_doc) yyjson_mut_doc_free(dp_doc);
-    if (dp_txt) alc.free(alc.ctx, dp_txt);
+    if (dp_txt) (alc.free)(alc.ctx, dp_txt);
     std::unordered_set<uint64_t>().swap(ctx.active);
     pyl_throw(vm, vm.err);
   }
@@ -1843,13 +1848,13 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     Str* so = pyl_str_new(vm, out.data(), (uint32_t)out.size(), false);
     vm.recover = dp_saved;
     dp_txt = nullptr;
-    alc.free(alc.ctx, txt);
+    (alc.free)(alc.ctx, txt);
     return v_ptrv(so);
   }
   Str* out = pyl_str_raw(vm, txt, (uint32_t)len);
   vm.recover = dp_saved;
   dp_txt = nullptr;
-  alc.free(alc.ctx, txt);
+  (alc.free)(alc.ctx, txt);
   return v_ptrv(out);
 }
 

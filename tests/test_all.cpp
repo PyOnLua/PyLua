@@ -4651,9 +4651,9 @@ static void test_str_to_double_nul() {
 static void test_allocator_backend() {
   mark("[alloc] enter\n");
 #ifdef PYL_USE_MIMALLOC
-  void* p = std::malloc(64);
+  void* p = malloc(64);  // 宏覆盖形态下不写 std:: 限定（mimalloc-override.h 只改裸标识符）
   CHECK(p != nullptr && mi_is_in_heap_region(p));
-  std::free(p);
+  free(p);
 
   int* q = new int[16];                    // operator new
   CHECK(q != nullptr && mi_is_in_heap_region(q));
@@ -4666,12 +4666,15 @@ static void test_allocator_backend() {
 
   char* d = strdup("mimalloc");            // 覆盖 strdup（zip.cpp 依赖同源释放）
   CHECK(d != nullptr && mi_is_in_heap_region(d));
-  std::free(d);
+  free(d);
 
   VM* vm = vm_create();                    // 初栈即经 VM::alloc_fn 缺省分配器
   CHECK(vm != nullptr);
   if (vm) {
-    CHECK(vm->main_co.stack != nullptr && mi_is_in_heap_region(vm->main_co.stack));
+    // Windows/POSIX 的初栈走 VirtualAlloc/mmap（stack_os=1），不属于 mimalloc heap；
+    // 回退分配路径（stack_os=0）才应落在 mimalloc。
+    CHECK(vm->main_co.stack != nullptr &&
+          (vm->main_co.stack_os || mi_is_in_heap_region(vm->main_co.stack)));
     vm_destroy(vm);
   }
 
