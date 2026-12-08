@@ -1,0 +1,26 @@
+# 686_concat_chain — 左脊 N 元 + 链融合（OP_CONCAT k=1）
+class Addr:
+    def __init__(self, s):
+        self.s = s
+
+    def __add__(self, other):
+        return Addr(self.s + "+" + str(other))
+
+    def __str__(self):
+        return self.s
+
+
+a, b, c = "A", "B", "C"
+print(a + b + c)                       # 动态 str 链
+print("p" + a + b + "s")               # 混合字面量
+print(1 + 2 + 3)                       # 纯 int 快路径
+print(2**62 + 2**62 + 1)               # int64 溢出 → 回退 bigint
+print(10**20 + 1 + 2)                  # bigint 参与 → 回退
+print(0.1 + 0.2 + 0.3)                 # float：保持左结合舍入
+print(str(Addr("x") + "y" + "z"))      # 对象 __add__：回退左结合
+print(f"{a}{b}" + c)                   # f-string 参与
+print(len("ab" * 2 + "cd" + "ef"))     # 重复+拼接混合
+try:
+    a + 1 + b
+except TypeError:
+    print("TE")

@@ -4249,6 +4249,61 @@ enter_loop:;
     VM_CASE(LEN) { pyl_len(vm, base[i_b(inst)], i_a(inst));  } VM_BREAK();  // B 轨 dst（重载内物化 int）
 
     VM_CASE(CONCAT) {
+      // k=1：codegen 展平的左结合 + 链（a+b+c）。k=0 保留 f-string 的 str() 拼接语义。
+      if (i_k(inst)) {
+        uint32_t b0 = i_b(inst), c0 = i_c(inst);
+        bool all_str = true, all_int = true;
+        uint64_t total = 0;
+        for (uint32_t r = b0; r <= c0; r++) {
+          Value v = vm.co->ci->base[r];
+          chk_def(vm, v);
+          if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) total += ((Str*)v_ptr(v))->len;
+          else all_str = false;
+          if (!v_is_int(v)) all_int = false;
+        }
+        if (all_str) {  // 一次分配结果串，省掉每个中间串
+          if (total > 0x7FFFFFFFu) pyl_error(vm, EXC_MEMORY, "string too large");
+          Str* out = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + (size_t)total + 1);
+          out->hash = 0;
+          out->len = (uint32_t)total;
+          bool ascii = true;
+          uint32_t off = 0;
+          for (uint32_t r = b0; r <= c0; r++) {
+            Str* s = (Str*)v_ptr(vm.co->ci->base[r]);
+            if (!(s->h.marked & GC_ASCII)) ascii = false;
+            if (s->len) memcpy(out->data + off, s->data, s->len);
+            off += s->len;
+          }
+          out->data[(uint32_t)total] = 0;
+          if (ascii) out->h.marked |= GC_ASCII;
+          vm.co->ci->base[i_a(inst)] = v_ptrv(out);
+          gc_safepoint_blocked(vm);
+          VM_BREAK();
+        }
+        if (all_int) {  // 纯整数链：单趟累加（溢出退回两两 pyl_arith 走 bigint）
+          int64_t acc = 0;
+          bool ovf = false;
+          for (uint32_t r = b0; r <= c0; r++)
+            if (__builtin_add_overflow(acc, v_int(vm.co->ci->base[r]), &acc)) {
+              ovf = true;
+              break;
+            }
+          if (!ovf) {
+            vm.co->ci->base[i_a(inst)] = pyl_int(vm, acc);
+            gc_safepoint_blocked(vm);
+            VM_BREAK();
+          }
+        }
+        // 混合/对象类型：按左结合两两 + 回退（错误顺序与结果类型同原实现）；
+        // 中间结果写回目标寄存器，保持为 GC 根。
+        Value rv = vm.co->ci->base[b0];
+        for (uint32_t r = b0 + 1; r <= c0; r++) {
+          rv = pyl_arith(vm, OP_ADD, rv, vm.co->ci->base[r]);
+          vm.co->ci->base[i_a(inst)] = rv;
+        }
+        gc_safepoint_blocked(vm);
+        VM_BREAK();
+      }
       StrBuf sb;
       sb.init();
       pyl_sb_register(vm, &sb);  // P1-2：迭代中 pyl_strvalue 经 __str__ 可抛

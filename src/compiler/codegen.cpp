@@ -657,6 +657,29 @@ struct Codegen {
             return a;
           }
         }
+        // N 元拼接：只沿左脊展平 ((a+b)+c) → [a,b,c]，一次分配结果串、省掉中途串。
+        // 右嵌套 a+(b+c) 不展平（回退/异常语义随结合方向变化）。≥3 个操作数才有收益。
+        if (e->op == P_PLUS && fs->nregs < 250) {
+          std::vector<Node*> rev;
+          Node* cur = e;
+          while (cur->kind == NK_BinOp && cur->op == P_PLUS && cur->a && cur->b) {
+            rev.push_back(cur->b);
+            cur = cur->a;
+          }
+          rev.push_back(cur);
+          int n = (int)rev.size();
+          if (n >= 3 && n <= 32 && fs->nregs + n <= 250) {
+            int base = fs->reg();
+            fs->nregs = base + n;  // 预留 [base, base+n)：exp_to 的求值临时从段上方分配
+            for (int i = 0; i < n; i++) {
+              exp_to(fs, rev[(size_t)(n - 1 - i)], base + i);
+              if (err.msg.size()) return 0;
+            }
+            fs->emit(mk_iABCk(OP_CONCAT, base, base, base + n - 1));  // k=1：+ 链语义
+            fs->nregs = base + 1;
+            return base;
+          }
+        }
         int a = exp(fs, e->a);
         if (err.msg.size()) return 0;
         int b = exp(fs, e->b);
