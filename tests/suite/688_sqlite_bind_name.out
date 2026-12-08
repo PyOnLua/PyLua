@@ -1,0 +1,7 @@
+-- missing named parameter --
+missing first -> ProgrammingError: You did not supply a value for binding parameter :alpha.
+missing second -> ProgrammingError: You did not supply a value for binding parameter :beta.
+missing long -> ProgrammingError: You did not supply a value for binding parameter :a_rather_long_parameter_name.
+rows 0
+inserted (7, 'ok')
+DONE

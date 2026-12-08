@@ -554,9 +554,12 @@ static void bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value para
     val = api->getitem(vm, params, kv, &err);
     api->roots_release(vm, rk);
     if (err) {
+      // pname 指向 stmt 内部内存，finalize 后即失效：先格式化进栈缓冲再收语句。
+      char m2[512];
+      snprintf(m2, sizeof m2,
+               "You did not supply a value for binding parameter %s.", pname);
       bind_abort(cu);
-      raise_fmt(api, vm, "ProgrammingError",
-                "You did not supply a value for binding parameter %s.", pname);
+      raise_cls(api, vm, "ProgrammingError", m2);
     }
     bind_value(api, vm, cu, i, val);
   }
@@ -658,7 +661,9 @@ static int kw_at(const char* s, const char* kw) {
   return !is_alnum_((unsigned char)s[i]);
 }
 
-// 设计 §5.4：按 CPython 首关键字 INSERT/UPDATE/DELETE/REPLACE 判定 DML
+// 设计 §5.4：按 CPython 3.15.2 同款判定（Modules/_sqlite/statement.c 的 lstrip_sql +
+// 首关键字 INSERT/UPDATE/DELETE/REPLACE）。注意基线不用 stmt_readonly：WITH…INSERT
+// 在 CPython 里也是 rowcount=-1 且不开隐式事务（3.15.2 实测）。
 static int sql_is_dml(const char* s) {
   while (s && *s) {
     unsigned char c = (unsigned char)*s;
