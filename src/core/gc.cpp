@@ -2961,7 +2961,7 @@ static void gc_free_plugin(VM& vm, GCObject* o) {
   PluginObj* po = (PluginObj*)o;
   // v6：先摘除该对象的 asyncio 登记/排队回调，再跑插件 free（free 内禁用 VM/api）
   pyl_aio_release_owner(vm, po->self);
-  if (po->hooks && po->hooks->free) po->hooks->free(po->self);
+  if (po->hooks && po->hooks->free) (po->hooks->free)(po->self);
 }
 
 // T_NATIVE：user 默认是借用载荷（宿主盒/静态表/小整数），仅当 user_free 非空时才拥有并释放

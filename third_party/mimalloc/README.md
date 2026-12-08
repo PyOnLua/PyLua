@@ -28,26 +28,29 @@ C++ `operator new/delete`（含 aligned / nothrow / sized 版本）全部走 mim
 上游文件未做任何修改（与 yyjson/miniz/libffi 同纪律）。构建适配只存在于
 `src/ext/mimalloc_override.cpp`（仓内文件），本目录仅作只读源集。
 
-## 构建形态（为什么不用上游 MI_MALLOC_OVERRIDE）
+## 构建形态（上游 override 头 + 必要符号适配）
 
+    # 上游单 TU 实现
     gcc -O2 -std=c11 -Ithird_party/mimalloc/include -c third_party/mimalloc/src/static.c -o build/mimalloc_impl.o
+    # 符号适配 TU（静态 libstdc++/第三方静态库的 malloc/free/new/delete）
     g++ -O2 -std=c++20 -Ithird_party/mimalloc/include -c src/ext/mimalloc_override.cpp -o build/mimalloc_override.o
     ar rcs build/libmimalloc.a build/mimalloc_impl.o build/mimalloc_override.o
+    # 仓内可重编译源码：强制 include 上游 mimalloc-override.h（先标准头、后宏）
+    g++ ... -include src/ext/mimalloc_force_include.h ...
 
-上游静态覆盖以 `#if defined(MI_MALLOC_OVERRIDE) && !defined(_DLL)` 门控，而 MinGW 的
-`_mingw.h` 恒定义 `_DLL`（其 CRT 即 msvcrt.dll），静态覆盖在 MinGW 上不可用。更关键的是
-Windows CRT 是 DLL：`_getcwd(NULL)` / `_fullpath(NULL)` 等 CRT 内部函数返回 CRT 私有堆内存，
-调用方却经全局 `free` 释放（如 libstdc++ 的 `fs::current_path`）；把外来指针交给 `mi_free`
-会踩页表断言/崩溃。
+上游 `alloc-override.c` 的静态符号覆盖以 `#if defined(MI_MALLOC_OVERRIDE) && !defined(_DLL)`
+门控，MinGW 恒定义 `_DLL`，因此不能作为静态符号覆盖使用。当前形态：
 
-因此由适配 TU 自持导出面：
-
-- **分配**：`malloc/calloc/realloc/strdup/operator new/delete` 一律走 `mi_*`。
-- **释放**：`free/realloc` 先按 `mi_is_in_heap_region` 判定归属；**外来指针回落到 CRT**
-  的 `free/realloc`（`GetProcAddress` 取函数实址，绕过本 TU 同名导出防递归）。
-
-这样仓内与静态 libstdc++ 的分配全部走 mimalloc；只有 CRT 自己产出的内存仍由 CRT 回收。
-该库**不并入** `libpylua.a`：是否引入由链接方决定，`libpylua.a` 本身对 mimalloc 零依赖。
+- **仓内核心源码/可执行/示例**：编译期 `-include src/ext/mimalloc_force_include.h`，引入上游
+  `mimalloc-override.h` 处理 `_aligned_*/_msize/reallocarray` 等扩展名；标准五个标识符
+  （`malloc/calloc/realloc/free/strdup`）保留给适配 TU——仓内代码可能释放 CRT 私有堆
+  指针，且第三方头/结构体存在同名成员（yyjson 的 `alc.malloc` 等），不能盲目宏改写。
+- **内置 C 库 yyjson/miniz/libmpdec**：与可执行同链，编译期 `-include
+  src/ext/mimalloc_force_include_c.h`；标准五个标识符同样交给适配 TU，分配仍走 mimalloc。
+- **静态 libstdc++/第三方静态库**：未重编译，仍调用全局 `malloc/free/...`；适配 TU 用 `mi_*`
+  提供这些符号，外来 CRT 指针回落到 CRT 的 `free/realloc`（`GetProcAddress` 取实址防递归）。
+- **插件 `.pil`**：不链接 mimalloc、不加强制 include，继续使用自身 CRT。
+- 该库**不并入** `libpylua.a`：是否引入由链接方决定。
 
 ## 启用方式
 

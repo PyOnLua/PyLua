@@ -1,19 +1,18 @@
-// mimalloc_override.cpp — 可选全进程分配器覆盖（mimalloc 3.7.2）的链接期适配 TU。
+// mimalloc_override.cpp — MIMALLOC=1 时的链接期适配 TU（mimalloc 3.7.2）。
 //
-// 仅在 MIMALLOC=1 构建时编入 build/libmimalloc.a；不并入 libpylua.a，也不编入插件。
-// 链接该库的模块内 malloc/calloc/realloc/free/strdup 与 C++ operator new/delete
-// （含 aligned / nothrow / sized 版本）全部转到 mimalloc。
+// 覆盖分两层：
+// 1) 仓内可控源码/内置 C 库：MIMALLOC=1 构建用 -include
+//    src/ext/mimalloc_force_include.h（及 _c 变体）引入上游 mimalloc-override.h，
+//    处理 _aligned_*/_msize/reallocarray 等扩展名；标准 malloc/calloc/realloc/free/
+//    strdup 因可能与结构体成员/CRT 私有堆指针冲突，保留给本 TU 的符号层。
+// 2) 静态 libstdc++/第三方静态库等未重编译代码：仍需要全局 malloc/free/calloc/realloc/
+//    strdup 符号，本 TU 用 mi_* 提供；free/realloc 遇非 mimalloc 指针时回落 CRT 的
+//    free/realloc（GetProcAddress 取实址，绕过本 TU 同名导出防递归）。
 //
-// 为什么不用上游 MI_MALLOC_OVERRIDE：
-// 1) 上游静态覆盖以 `#if defined(MI_MALLOC_OVERRIDE) && !defined(_DLL)` 门控，而 MinGW 的
-//    _mingw.h 恒定义 _DLL（其 CRT 就是 msvcrt.dll）——静态覆盖在 MinGW 上不可用。
-// 2) Windows 的 CRT 是 DLL：`_getcwd(NULL)`/`_fullpath(NULL)` 等 CRT 内部函数返回 CRT
-//    私有堆内存，调用方却经全局 free 释放（如 libstdc++ 的 fs::current_path）；外来指针
-//    直接交给 mi_free 会踩页表断言/崩溃。
-// 因此本 TU 自持导出面：分配一律 mi_*；释放先按 mi_is_in_heap_region 判定归属，外来指针
-// 回落到 CRT 的 free/realloc（GetProcAddress 取函数实址，绕过本 TU 同名导出防递归）。
-// 这是"全进程覆盖"在 Windows/mingw 上可持续的形态：仓内与静态 libstdc++ 的分配全走
-// mimalloc，只有 CRT 自己产出的内存仍由 CRT 回收。
+// 上游 MI_MALLOC_OVERRIDE 的 alloc-override.c 在 MinGW 上被 `!defined(_DLL)` 门控挡住，
+// 不能作为静态符号覆盖；因此符号层只保留这一层必要的适配，CRT 扩展函数交给上游
+// mimalloc-override.h 的宏，不再手写 _aligned_malloc/_msize/_strdup 等导出，
+// 避免 dllimport 警告与跨 TU 覆盖不一致。
 //
 // 生效边界：静态链接的模块（可执行/静态库/libstdc++）；系统 DLL 内部自洽；插件 .pil
 // 独立编译不继承覆盖。POSIX 下 glibc 的 malloc 可被符号插入，回落路径正常不触发。
@@ -88,22 +87,8 @@ void free(void* p) {
 
 char* strdup(const char* s) { return mi_strdup(s); }
 
-#if defined(_WIN32)
-char* _strdup(const char* s) { return mi_strdup(s); }
-std::size_t _msize(void* p) {
-  if (!p) return 0;
-  if (mi_is_in_heap_region(p)) return mi_usable_size(p);
-  return 0;
-}
-void* _aligned_malloc(std::size_t sz, std::size_t align) { return mi_malloc_aligned(sz, align); }
-void _aligned_free(void* p) { free(p); }
-#else
-void* aligned_alloc(std::size_t align, std::size_t sz) { return mi_aligned_alloc(align, sz); }
-int posix_memalign(void** p, std::size_t align, std::size_t sz) { return mi_posix_memalign(p, align, sz); }
-void* memalign(std::size_t align, std::size_t sz) { return mi_memalign(align, sz); }
-char* strndup(const char* s, std::size_t n) { return mi_strndup(s, n); }
-void* reallocarray(void* p, std::size_t n, std::size_t sz) { return mi_reallocn(p, n, sz); }
-std::size_t malloc_usable_size(void* p) { return p && mi_is_in_heap_region(p) ? mi_usable_size(p) : 0; }
-#endif
+// CRT 扩展函数（_strdup/_msize/_aligned_*/aligned_alloc/...）已由 mimalloc-override.h
+// 在编译期宏改写；这里不再导出，避免 MinGW dllimport 冲突与“本 TU 覆盖、其它 TU 仍走
+// CRT”的不一致。
 
 }  // extern "C"

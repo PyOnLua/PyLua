@@ -72,6 +72,13 @@ CXXFLAGS="-std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-paramet
 # 🔴 勿把 third_party/libmpdec 加进 INC：其内部头 io.h 与 CRT <io.h> 同名互撞
 #（gc.cpp 的 _write 曾被遮蔽）——decimal 侧经相对路径引 mpdecimal.h（decimal_internal.h）
 INC="-Isrc -Ithird_party/yyjson -Ithird_party/miniz"
+# 内置 C 库（yyjson/miniz/libmpdec）与核心同链 mimalloc：它们有名为 malloc/free/realloc
+# 的结构体成员，不能用上游函数宏；用 C 适配头保留 _aligned_*/_msize 改写，标准五个标识符
+# 交给链接期适配 TU（仍走 mimalloc，并保留外来 CRT 指针回落）。
+MIM_C_FLAGS=""
+if [ "$MIMALLOC" = "1" ]; then
+  MIM_C_FLAGS="-Ithird_party/mimalloc/include -include src/ext/mimalloc_force_include_c.h"
+fi
 
 # ---- 内嵌标准库（须显式第二参；2026-11-23 裁定：.inc 文件存在性不再生效）----
 # embed = 自动跑 tools/embed_stdlib.py gen 产新鲜 src/runtime/prelude_src.inc + 定义
@@ -114,7 +121,7 @@ if [ "$(sha256sum "$YY_C" | cut -d' ' -f1)" != "$YY_SHA_C" ] \
    || [ "$(sha256sum "$YY_H" | cut -d' ' -f1)" != "$YY_SHA_H" ]; then
   echo "FATAL: yyjson source checksum mismatch ($YY_C / $YY_H)"; exit 1
 fi
-"$CC_" $OPT -fPIC -c "$YY_C" -o build/yyjson.o
+"$CC_" $OPT -fPIC $MIM_C_FLAGS -c "$YY_C" -o build/yyjson.o
 
 # ---- miniz 3.1.2（C 库；vendored 两文件直接检入 → SHA256 锁定 → C 编译器编为 .o）----
 # zlib/gzip/zipfile 模块底座 + .plz（zip 归档）import 通道（third_party/miniz/README.md）
@@ -126,7 +133,7 @@ if [ "$(sha256sum "$MZ_C" | cut -d' ' -f1)" != "$MZ_SHA_C" ] \
    || [ "$(sha256sum "$MZ_H" | cut -d' ' -f1)" != "$MZ_SHA_H" ]; then
   echo "FATAL: miniz source checksum mismatch ($MZ_C / $MZ_H)"; exit 1
 fi
-"$CC_" $OPT -fPIC -Ithird_party/miniz -c "$MZ_C" -o build/miniz.o
+"$CC_" $OPT -fPIC -Ithird_party/miniz $MIM_C_FLAGS -c "$MZ_C" -o build/miniz.o
 
 # ---- libmpdec 2.5.1（C 库；vendored 剪枝集 → MANIFEST.sha256 锁定 → 编为 .a）----
 # decimal/_decimal 模块底座（CPython _decimal 同源；third_party/libmpdec/README.md）。
@@ -145,7 +152,7 @@ mkdir -p build/obj_mpdec
 MPD_OBJS=""
 for s in "$MPD"/*.c; do
   o="build/obj_mpdec/$(basename "$s" .c).o"
-  "$CC_" $OPT -fPIC -std=c99 $MPD_DEFS -DNDEBUG -I"$MPD" -c "$s" -o "$o"
+  "$CC_" $OPT -fPIC -std=c99 $MPD_DEFS -DNDEBUG -I"$MPD" $MIM_C_FLAGS -c "$s" -o "$o"
   MPD_OBJS="$MPD_OBJS $o"
 done
 
@@ -167,6 +174,12 @@ if [ "$MIMALLOC" = "1" ]; then
   CXXFLAGS="$CXXFLAGS -DPYL_USE_MIMALLOC=1"
   INC="$INC -I$MIM/include"
 fi
+# 仓内可重编译源码统一用上游 mimalloc-override.h 宏改写（先标准头、后宏，见适配头注释）；
+# 插件 .pil 不链接 mimalloc，仍用 CXXFLAGS（不加强制 include）。
+CORE_CXXFLAGS="$CXXFLAGS"
+if [ "$MIMALLOC" = "1" ]; then
+  CORE_CXXFLAGS="$CORE_CXXFLAGS -include src/ext/mimalloc_force_include.h"
+fi
 
 MIM_DESC=""
 if [ "$MIMALLOC" = "1" ]; then MIM_DESC=", mimalloc 3.7.2"; fi
@@ -182,7 +195,7 @@ if [ "$MIMALLOC" = "1" ] && [ "$MINGW" = 0 ]; then NET_LIBS="$NET_LIBS -lpthread
 # ---- 内核对象化编译（一次；-fPIC 兼顾静态/动态库两形态）----
 for f in $SRC; do
   obj="build/obj/$(echo "$f" | tr '/' '_').o"
-  $CXX $CXXFLAGS -fPIC $INC -c "$f" -o "$obj"
+  $CXX $CORE_CXXFLAGS -fPIC $INC -c "$f" -o "$obj"
 done
 OBJS=$(find build/obj -name '*.o' | sort)
 
@@ -193,9 +206,9 @@ OBJS=$(find build/obj -name '*.o' | sort)
   -o build/Lib/_socket.pil
 
 # ---- 三可执行（链接同一组对象；mimalloc 仅按需追加，不进 libpylua.a）----
-$CXX $CXXFLAGS $INC -o build/pylua  cli/pylua_main.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS
-$CXX $CXXFLAGS $INC -o build/pyluac cli/pyluac_main.cpp $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS
-$CXX $CXXFLAGS $INC -o build/tests  tests/test_all.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS
+$CXX $CORE_CXXFLAGS $INC -o build/pylua  cli/pylua_main.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS
+$CXX $CORE_CXXFLAGS $INC -o build/pyluac cli/pyluac_main.cpp $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS
+$CXX $CORE_CXXFLAGS $INC -o build/tests  tests/test_all.cpp  $OBJS build/yyjson.o build/miniz.o $MPD_OBJS $MIM_LIB $NET_LIBS
 
 # ---- ctypes 二进制底座插件 _ctypes.pil（2026-11-23 轮）：libffi 3.4.8 vendored ----
 # 剪枝集见 third_party/libffi/README.md：Win x64 = ffiw64.c+win64.S（ffi64.c 在 win
@@ -460,7 +473,7 @@ EOF
 DEMO_STATIC=""
 if [ "$MINGW" = 1 ]; then DEMO_STATIC="-static-libgcc -static-libstdc++"; fi
 for demo in embed_demo stlconv_demo trycall_demo asyncio_embed_demo asyncio_host_demo vmcycle_demo apiguard_demo; do
-  $CXX $CXXFLAGS $INC -o "build/$demo" "examples/$demo.cpp" \
+  $CXX $CORE_CXXFLAGS $INC -o "build/$demo" "examples/$demo.cpp" \
       build/libpylua.a $MIM_LIB $NET_LIBS $DEMO_STATIC
   "./build/$demo" | grep -q "OK" && echo "example $demo: OK"
 done

@@ -64,6 +64,13 @@ if(PYL_USE_MIMALLOC)
     target_compile_options(mimalloc_override PRIVATE -w)
   endif()
 endif()
+# 仓内可重编译源码经上游 mimalloc-override.h 宏改写；插件 MODULE 目标不加强制 include。
+function(pyl_mimalloc_force_include tgt)
+  if(PYL_USE_MIMALLOC AND NOT MSVC)
+    target_compile_options(${tgt} PRIVATE
+      -include ${CMAKE_SOURCE_DIR}/src/ext/mimalloc_force_include.h)
+  endif()
+endfunction()
 
 # ---- libmpdec 2.5.1（vendored 剪枝集：MANIFEST.sha256 锁定；decimal 模块底座）----
 # CONFIG_64/ASM 与 build.sh 同口径（ASM=x64 gcc 内联汇编；MSVC 不带——本仓 MSVC 存量不兼容）
@@ -79,9 +86,21 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   target_compile_definitions(libmpdec PRIVATE ASM)
 endif()
 
+# 内置 C 库与核心同链 mimalloc：yyjson/miniz/libmpdec 有名为 malloc/free/realloc 的
+# 结构体成员，不能用标准五个标识符的宏；用 C 适配头保留 _aligned_*/_msize 改写，
+# 标准分配符号交给链接期适配 TU（仍走 mimalloc，并保留外来 CRT 指针回落）。
+if(PYL_USE_MIMALLOC AND NOT MSVC)
+  foreach(tgt yyjson miniz libmpdec)
+    target_compile_options(${tgt} PRIVATE
+      -I${MIM_DIR}/include
+      -include ${CMAKE_SOURCE_DIR}/src/ext/mimalloc_force_include_c.h)
+  endforeach()
+endif()
+
 # Core is exception/RTTI-free by design (see docs/编码规范.md)
 #（静态库名 pylua_core：与同名可执行 pylua 冲突——CMake 目标名须唯一）
 add_library(pylua_core STATIC ${PYL_SRC})
+pyl_mimalloc_force_include(pylua_core)
 target_include_directories(pylua_core PUBLIC src)
 target_link_libraries(pylua_core PUBLIC yyjson miniz libmpdec)
 set_target_properties(pylua_core PROPERTIES OUTPUT_NAME pylua)  # 与 build.sh 的 libpylua.a 对齐
@@ -100,6 +119,7 @@ add_executable(pylua cli/pylua_main.cpp)
 add_executable(pyluac cli/pyluac_main.cpp)
 add_executable(pyltests tests/test_all.cpp)
 foreach(tgt pylua pyluac pyltests)
+  pyl_mimalloc_force_include(${tgt})
   target_link_libraries(${tgt} PRIVATE pylua_core)
   if(PYL_USE_MIMALLOC)
     target_link_libraries(${tgt} PRIVATE mimalloc_override)
@@ -109,6 +129,7 @@ add_dependencies(pylua pyluac pyltests stdlib_lib)  # 运行前确保 Lib/ 就�
 
 # 嵌入分发双形态（v0.13，build.sh 同产物权威）：静态 libpylua.a + 动态库
 add_library(pylua_shared SHARED ${PYL_SRC})
+pyl_mimalloc_force_include(pylua_shared)
 target_include_directories(pylua_shared PUBLIC src)
 target_link_libraries(pylua_shared PRIVATE yyjson miniz libmpdec)
 if(PYL_USE_MIMALLOC)
@@ -129,6 +150,7 @@ endif()
 # 嵌入示例（v0.13 门禁；build.sh 亦编译运行）
 foreach(demo embed_demo stlconv_demo trycall_demo asyncio_embed_demo asyncio_host_demo vmcycle_demo apiguard_demo)
   add_executable(${demo} examples/${demo}.cpp)
+  pyl_mimalloc_force_include(${demo})
   target_link_libraries(${demo} PRIVATE pylua_core)
   if(PYL_USE_MIMALLOC)
     target_link_libraries(${demo} PRIVATE mimalloc_override)
