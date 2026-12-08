@@ -284,6 +284,7 @@ static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
 
 static void gc_mark_value(VM& vm, Value* slot);
 static void gc_minor_impl(VM& vm, bool full);
+static void gc_nursery_reset_colors(VM& vm);
 static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old);
 static void gc_guard_snapshot(VM& vm);
 static void gc_detach_dead_memviews(VM& vm, bool minor);
@@ -981,9 +982,17 @@ static void gc_rescan_coroutines(VM& vm, bool atomic) {
     // 翻白已下移到 atomic 尾部：此处 current_white 仍是本轮旧白，gc_is_dying 会把"未标记的
     // 旧白"（本轮垃圾）误判为活。存活判据改为"已黑/已灰"——mark_roots 之后未着色者即本轮死候选。
     GCObject* oc = (GCObject*)co;
-    if (atomic && (oc->marked & 0x3) != GC_BLACK && (oc->marked & 0x3) != GC_GRAY) continue;
+    uint16_t ep = (uint16_t)((g.mark_epoch & 3u) << GC_EPOCH_SHIFT);
+    if (atomic) {
+      // 只扫本轮（mark_epoch）确实标到的协程：上一轮的 BLACK/GRAY 位在增量窗口里不会复位，
+      // 仅凭颜色会把已不可达的挂起协程重新标灰，使其栈把死对象拖成全量回收的活口。
+      if ((oc->marked & 0x3) != GC_BLACK && (oc->marked & 0x3) != GC_GRAY) continue;
+      if ((oc->marked & GC_EPOCH_MASK) != ep) continue;
+    }
     bool parked = co->status == CO_SUSPENDED || co->status == CO_NEW;
-    if (parked && !co->may_young) { g.co_skipped++; continue; }
+    // may_young 只描述"幼年引用"。全量收缩点（atomic）还承担补扫增量窗口内被写入的旧白对象，
+    // 那些对象不是幼年、不会抬 may_young，跳扫会让它们逃过本轮 sweep_full（悬垂）。
+    if (!atomic && parked && !co->may_young) { g.co_skipped++; continue; }
     bool young = gc_co_has_young(vm, co);
     if (atomic) mark_obj_gray(vm, oc);  // 幂等早退=已安全
     traverse_obj(vm, oc, false);  // 栈内容：直接重扫（龄/色无关）
@@ -1464,6 +1473,10 @@ static void major_finish(VM& vm) {
   gc_pool_sweep(vm);       // 整类空闲的 size-class slab 归还（峰值后内存回落）
   if (g.old_limit_bytes)
     g.old_limit_armed = g.old_bytes <= g.old_limit_bytes - g.old_limit_bytes / 8;
+  // MoveFreeze/no_move 下整程保留 nursery（无法晋升）：major 标记把存活对象染成 GC_BLACK，
+  // 而 sweep_survive_major 只复位 objects 链；不复位 nursery 颜色，下一轮禁搬 minor 的
+  // mark_obj_gray 会因黑色早退，漏标其间新增的子对象，sweep_young 将其回收后留下悬垂。
+  if (g.nrs[0] && g.nrs_used[g.nrs_active]) gc_nursery_reset_colors(vm);
   gc_update_thresholds(vm);
 }
 
@@ -2092,8 +2105,10 @@ static void gc_minor_impl(VM& vm, bool full) {
 #ifdef PYLUA_APICHECK
   vm.reentry_seq++;                      // 传不钉契约：回收入口即重入点（APICHECK 断言用）
 #endif
-  // 记忆集登记失败遗留过 OLD→幼年边（full 由后续整程标记覆盖）
-  if (!full && (g.arr_flags & GC_F_REM_OVERFLOW)) {
+  // 记忆集登记失败遗留过 OLD→幼年边。非 full 转整程；full（gc_full/major_start 的前置收口）
+  // 不能指望"后续整程标记"——本函数随后就会释放未被转发的 nursery payload，悬垂已发生在标记之前。
+  bool rem_overflow = (g.arr_flags & GC_F_REM_OVERFLOW) != 0;
+  if (rem_overflow && !full) {
     gc_full(vm);
     return;
   }
@@ -2175,6 +2190,13 @@ static void gc_minor_impl(VM& vm, bool full) {
     if (t2_open) t2_open = rem_push(vm, &g.remembered2, &g.rem2_n, &g.rem2_cap, h);
   }
   g.rem_n = 0;
+  // full 收口时记忆集可能不完整：把全部老年代 holder 当潜在来源扫一遍，补齐未登记的
+  // OLD→幼年边。否则仅由这些边持有的 nursery 对象不会被转发，gc_nursery_finish 释放其
+  // payload 后，紧接着的 major 全量标记会沿老年代里的悬垂指针遍历（UAF）。
+  if (rem_overflow && g.nrs[0] && g.nrs_used[g.nrs_active]) {
+    for (GCObject* h = g.old_head; h; h = h->next)
+      if (g_gc_trav[h->tt] != gc_trav_none) traverse_obj(vm, h, false);
+  }
   propagate_all(vm, false);  // 灰集里可能含 promoted old / to-space 新对象：不按 old 跳过
 #ifdef PYLUA_APICHECK
   gc_apicheck_no_fromspace_refs(vm, full ? "minor-full" : "minor");
@@ -2303,10 +2325,12 @@ void gc_check(VM& vm) {
     }
   }
   // 旧只读 mark 插件触发 no_move：先清空已有 nursery（此时插件尚未保存值），之后不再分配。
+  // 必须走 gc_full（而非只做 gc_minor_impl(true)）：full minor 的收口分支不 sweep 幼年，也不复位
+  // g.objects 里不可搬迁年轻容器（T_TYPE/T_SHAPE/...）的 GC_BLACK；下一轮 minor 的 mark_obj_gray
+  // 会因黑色早退，漏标其间新增的子对象并被 sweep_young 回收。gc_full 的整程清扫负责复位颜色。
   if (g.no_move && g.phase == GCS_PAUSE && g.nrs[0] && g.nrs_used[g.nrs_active]) {
-    g.force_move++;
-    gc_minor_impl(vm, true);
-    g.force_move--;
+    gc_full(vm);
+    return;
   }
   if (g.stress) {
     gc_full(vm);  // 压测：安全点做完整回收

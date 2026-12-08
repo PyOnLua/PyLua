@@ -95,6 +95,13 @@ constexpr uintptr_t IC_UID_BIT = (uintptr_t)1 << 63;
 static inline uintptr_t ic_uid_key(const GCObject* o) {
   return (uintptr_t)o->uid | IC_UID_BIT;
 }
+// shape 布局键：T_SHAPE 可回收（gc_pool LIFO 复用地址），裸指针会让新 shape 命中旧 shape 的
+// 槽下标缓存（读写错属性）；无 shape（未加过属性的实例）改绑实例类型 uid，避免所有此类实例
+// 共享 key1==0 而互相串味。
+static inline uintptr_t ic_shape_key(const Instance* in) {
+  return in->shape ? ic_uid_key((const GCObject*)in->shape)
+                   : ic_uid_key((const GCObject*)in->type);
+}
 static __attribute__((always_inline)) inline ICSlot* ics_at(VM& vm, Proto* p, uint32_t pcidx) {
   ICSlot* t = p->ics ? p->ics : ics_alloc(vm, p);
   if (!t) {
@@ -2534,8 +2541,10 @@ static inline uint32_t type_mro_stamp(VM& vm, Type* t) {
     uint32_t h = 2166136261u;
     for (uint32_t i = 0; i < t->nmro; i++) {
       Type* c = t->mro[i];
-      uint32_t ptr_mix = (uint32_t)((uintptr_t)c ^ ((uintptr_t)c >> 32));
-      h = (h ^ ptr_mix) * 16777619u;
+      // 稳定身份：类型对象可回收并复用地址，裸指针会让两个"同形但不同"的类得到同一 MRO 指纹，
+      // 使 kind1/6/7 的 ver1 校验在地址复用后仍然通过（uid 单调唯一）。
+      uint64_t id = c ? c->h.uid : 0;
+      h = (h ^ (uint32_t)(id ^ (id >> 32))) * 16777619u;
       h = (h ^ (c && c->dict ? c->dict->version : 0)) * 16777619u;
     }
     t->mro_stamp = h;
@@ -2577,6 +2586,10 @@ static inline bool inl_resume_begin(VM& vm, Coroutine* g, Instruction* pc_at, ui
   if (g->status != CO_SUSPENDED || !g->pc || g->pending_exc != VAL_NONE) return false;
   if (vm.inl_n >= (uint32_t)(sizeof(vm.inl_pool) / sizeof(vm.inl_pool[0]))) return false;
   if (g->gen_func != VAL_NONE) return false;  // 首帧（懒启动未消费）留原嵌套路径
+  // 与 pyl_resume 同一条不变式：即将运行 ⇒ 挂起期"无需扫描"的标记作废。内联 resume 绕过
+  // pyl_resume，若不在此复位，生成器先前被扫描成 may_young=0 后，内联期间新写入栈/根的幼年
+  // 引用会在下次 minor 被 gc_rescan_coroutines 跳扫，nursery 清空后留下悬垂 Value。
+  g->may_young = 1;
   InlineResume* ir = &vm.inl_pool[vm.inl_n++];
   ir->prev = vm.inl_top;
   ir->gen = g;
@@ -2893,7 +2906,7 @@ enter_loop:;
         if (o->tt == T_INSTANCE) {
           Instance* in = (Instance*)o;
           Type* t = in->type;
-          fp_m = (uintptr_t)t;
+          fp_m = ic_uid_key((const GCObject*)t);  // 类型地址可复用：kind1 键用稳定 uid
           fp_v = ic_uid_key((GCObject*)in);  // B1：实例键用稳定 uid，跨搬迁不失效
           ver_type = type_mro_stamp(vm, t);
           ver_attrs = ((uint64_t)in->attrs_version << 32) | (uint64_t)(in->attrs ? in->attrs->gen : 0);
@@ -2916,7 +2929,7 @@ enter_loop:;
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           (ic->kind == 6 || ic->kind == 7)) {
         Instance* in0 = (Instance*)v_ptr(obj);
-        if (!in0->attrs && ic->key1 == (uintptr_t)in0->shape) {
+        if (!in0->attrs && ic->key1 == ic_shape_key(in0)) {
           if (ic->kind == 6) {
             uint32_t sl = (uint32_t)ic->val;
             Value sv = (in0->slots && sl < in0->slot_cap) ? in0->slots[sl] : VAL_UNDEF;
@@ -2982,7 +2995,7 @@ enter_loop:;
           // shape 快速模式：方法命中且实例布局不含该名 ⇒ kind7（ver2 bit0=绑定）
           Instance* in = (Instance*)v_ptr(obj);
           if (!in->attrs) {
-            ic->key1 = (uintptr_t)in->shape;
+            ic->key1 = ic_shape_key(in);
             ic->ver2 = 1;
             ic->kind = 7;
           }
@@ -2995,7 +3008,7 @@ enter_loop:;
           Instance* in = (Instance*)v_ptr(obj);
           if (!in->attrs) {
             int32_t sl = in->shape ? shape_find_slot(in->shape, name) : -1;
-            ic->key1 = (uintptr_t)in->shape;
+            ic->key1 = ic_shape_key(in);
             ic->key2 = (uintptr_t)name;
             ic->ver1 = ver_type;
             ic->ver2 = 0;
@@ -3221,7 +3234,7 @@ enter_loop:;
         uint64_t ver_gen = ((uint64_t)in->attrs_version << 32) | (uint64_t)(in->attrs ? in->attrs->gen : 0);
         // kind6：shape 槽直写（item 2 Stage 3）。shape 指针+类字典代校验；
         // 自定义 __setattr__/property setter 的排除由回填门槛保证，类上后挂则 mro_stamp 失效。
-        if (ic->valid == vm.ic_epoch && ic->kind == 6 && ic->key1 == (uintptr_t)in->shape &&
+        if (ic->valid == vm.ic_epoch && ic->kind == 6 && ic->key1 == ic_shape_key(in) &&
             ic->key2 == (uintptr_t)name && ic->ver1 == ver_type) {
           uint32_t sl = (uint32_t)ic->val;
           if (!in->attrs && in->slots && sl < in->slot_cap) {
@@ -3261,7 +3274,7 @@ enter_loop:;
               !pyl_type_has_custom_setattr(vm, in->type)) {
             int32_t sl = in->shape ? shape_find_slot(in->shape, name) : -1;
             if (sl >= 0) {
-              ic->key1 = (uintptr_t)in->shape;
+              ic->key1 = ic_shape_key(in);
               ic->key2 = (uintptr_t)name;
               ic->ver1 = type_mro_stamp(vm, in->type);
               ic->ver2 = 0;
@@ -3344,7 +3357,7 @@ enter_loop:;
         GCObject* o = v_ptr(obj);
         if (o->tt == T_INSTANCE) {
           Instance* in = (Instance*)o;
-          fp_m = (uintptr_t)in->type;
+          fp_m = ic_uid_key((const GCObject*)in->type);
           ver_type = type_mro_stamp(vm, in->type);
           ver_attrs = ((uint64_t)in->attrs_version << 32) | (uint64_t)(in->attrs ? in->attrs->gen : 0);
         } else {
@@ -3364,7 +3377,7 @@ enter_loop:;
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           (ic->kind == 6 || ic->kind == 7)) {
         Instance* in0 = (Instance*)v_ptr(obj);
-        if (!in0->attrs && ic->key1 == (uintptr_t)in0->shape) {
+        if (!in0->attrs && ic->key1 == ic_shape_key(in0)) {
           if (ic->kind == 6) {
             uint32_t sl = (uint32_t)ic->val;
             Value sv = (in0->slots && sl < in0->slot_cap) ? in0->slots[sl] : VAL_UNDEF;
@@ -3402,7 +3415,7 @@ enter_loop:;
         if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && !vm.gc.shape_off) {
           Instance* in = (Instance*)v_ptr(obj);
           if (!in->attrs) {
-            ic->key1 = (uintptr_t)in->shape;
+            ic->key1 = ic_shape_key(in);
             ic->ver2 = 1;
             ic->kind = 7;
           }
@@ -3415,7 +3428,7 @@ enter_loop:;
           Instance* in = (Instance*)v_ptr(obj);
           if (!in->attrs) {
             int32_t sl = in->shape ? shape_find_slot(in->shape, name) : -1;
-            ic->key1 = (uintptr_t)in->shape;
+            ic->key1 = ic_shape_key(in);
             ic->key2 = (uintptr_t)name;
             ic->ver1 = ver_type;
             ic->ver2 = 0;

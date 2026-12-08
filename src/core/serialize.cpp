@@ -537,8 +537,11 @@ struct SerDec {
         uint8_t isz = arr_itemsize(a);
         if (ln % isz != 0) fail("bad array bytes");
         if (ln) {
-          a->data = (uint8_t*)pyl_realloc_checked(vm, nullptr, 0, ln);  // 紧邻一次分配：无 GC 点
-          a->cap = a->size = ln / isz;
+          // 必须走 arr_reserve：它经 gc_block_grow_checked 分配并 gc_payload_add 记账，与
+          // gc_free_array 的 gc_payload_sub/gc_block_free 成对。直接 pyl_realloc_checked 会让
+          // 分配器块被 gc_block_free 塞进 pool 空闲链（后续当作 GC 块复用），payload 记账也永久漂移。
+          arr_reserve(vm, a, ln / isz);
+          a->size = ln / isz;  // arr_reserve 只保证容量（2 的幂），size 由调用方定
           memcpy(a->data, v_bl_data(hb), ln);
         }
         r = v_ptrv(a);
