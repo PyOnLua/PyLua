@@ -1,0 +1,21 @@
+# 688_sqlite_bind_name — P1 回归：命名参数缺键的错误消息必须含参数名。native 绑定失败
+# 路径此前先 finalize 语句、随后才读 sqlite3_bind_parameter_name 返回的指针
+# （use-after-free）；现改为先格式化进栈缓冲再收语句。输出与 CPython 3.15.2 逐字节一致。
+import sqlite3
+from dbapi_compliance import attempt, section
+
+section('missing named parameter')
+con = sqlite3.connect(':memory:')
+cur = con.cursor()
+cur.execute('create table t(a integer, b text)')
+attempt('missing first',
+        lambda: cur.execute('insert into t values (:alpha, :beta)', {'beta': 'x'}))
+attempt('missing second',
+        lambda: cur.execute('insert into t values (:alpha, :beta)', {'alpha': 1}))
+attempt('missing long',
+        lambda: cur.execute('insert into t values (:a_rather_long_parameter_name, :b)',
+                            {'b': 2}))
+print('rows', cur.execute('select count(*) from t').fetchone()[0])
+cur.execute('insert into t values (:a, :b)', {'a': 7, 'b': 'ok'})
+print('inserted', cur.execute('select a, b from t').fetchone())
+print('DONE')
