@@ -515,7 +515,9 @@ static void bind_value(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, int idx, pyl_v
         bind_abort(cu);
         raise_cls(api, vm, "DataError", "blob larger than 2GB");
       }
-      rc = g.bind_blob(cu->st, idx, p, (int)n, SQL_TRANSIENT);
+      // 空 bytes/bytearray 的 data 指针可为 NULL：SQLite 把 NULL 缓冲当 SQL NULL，
+      // 必须给非空指针才绑成零长度 BLOB（CPython 同语义）。
+      rc = g.bind_blob(cu->st, idx, p ? p : "", (int)n, SQL_TRANSIENT);
       break;
     }
     default:
@@ -537,6 +539,7 @@ static void bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value para
     const char* pname = g.bind_parameter_name(cu->st, i);
     const char* key;
     size_t klen;
+    char pnamebuf[256];  // pname 指向 stmt 内部内存：getitem 重入 finalize 后即悬垂
     pyl_value kv, val;
     int err = 0;
     if (!pname) {
@@ -545,21 +548,32 @@ static void bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value para
                 "Binding %d has no name, but you supplied a dictionary (which has only names).", i);
     }
     key = pname;
+    // 错误文案用原始参数名（含 : @ $ 前缀）——副本必须在 getitem（可重入 finalize）之前取
+    {
+      size_t plen = strlen(pname);
+      if (plen >= sizeof pnamebuf) plen = sizeof pnamebuf - 1;
+      memcpy(pnamebuf, pname, plen);
+      pnamebuf[plen] = 0;
+    }
     if (*key == ':' || *key == '@' || *key == '$') key++;
     klen = strlen(key);
     if ((i & 1023) == 0) api->gc_poll(vm);  // params 在实参区有根；kv 跨 getitem 单独挂根
     kv = api->new_str(vm, key, klen);
     uint32_t rk = api->roots_mark(vm);
     api->roots_push(vm, kv);
+    sqlite3_stmt* st0 = cu->st;  // getitem 可重入（generic dict 键 __eq__）：记下原语句
     val = api->getitem(vm, params, kv, &err);
     api->roots_release(vm, rk);
     if (err) {
-      // pname 指向 stmt 内部内存，finalize 后即失效：先格式化进栈缓冲再收语句。
+      // 先格式化进栈副本再收语句（finalize 后 pname 失效）
       char m2[512];
-      snprintf(m2, sizeof m2,
-               "You did not supply a value for binding parameter %s.", pname);
+      snprintf(m2, sizeof m2, "You did not supply a value for binding parameter %s.", pnamebuf);
       bind_abort(cu);
       raise_cls(api, vm, "ProgrammingError", m2);
+    }
+    if (cu->closed || !cu->conn || cu->conn->closed || !cu->st || cu->st != st0) {
+      // 重入 getitem 期间 close()/execute() 已收掉或换掉语句：不能再向旧句柄绑定
+      raise_prog(api, vm, "Cannot operate on a closed cursor.");
     }
     bind_value(api, vm, cu, i, val);
   }
@@ -712,6 +726,7 @@ static int exec_sql(sqlite3* db, const char* sql, int nbytes) {
       if (rc != SQL_OK) return rc;
     }
     if (!tail) break;
+    if (tail <= cur) break;  // 未前进（嵌入 NUL 等：prepare 只消费到 NUL）：不得原地打转
     remain -= (int)(tail - cur);
     cur = tail;
     if (!remain) break;
@@ -736,18 +751,20 @@ static pyl_value make_row(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu) {
       case 2:  // SQLITE_FLOAT
         v = api->new_float(g.column_double(cu->st, i));
         break;
-      case 3: {  // SQLITE_TEXT
-        int nb = g.column_bytes(cu->st, i);
+      case 3: {  // SQLITE_TEXT：先 text() 再 bytes()（转换后再取字节长）
         const unsigned char* p = g.column_text(cu->st, i);
+        int nb = g.column_bytes(cu->st, i);
         if (!p && nb > 0)
           raise_builtin(api, vm, "MemoryError", "out of memory");
         v = api->new_str(vm, (const char*)(p ? p : (const unsigned char*)""), (size_t)nb);
         break;
       }
-      case 4: {  // SQLITE_BLOB
-        int nb = g.column_bytes(cu->st, i);
+      case 4: {  // SQLITE_BLOB：先 blob() 再 bytes()；空 blob 的 p 可能为 NULL 但 nb==0
         const void* p = g.column_blob(cu->st, i);
-        v = api->new_bytes(vm, p, (size_t)nb);
+        int nb = g.column_bytes(cu->st, i);
+        if (!p && nb > 0)
+          raise_builtin(api, vm, "MemoryError", "out of memory");
+        v = api->new_bytes(vm, p ? p : "", (size_t)nb);
         break;
       }
       default:  // SQLITE_NULL
@@ -934,6 +951,7 @@ static pyl_value cur_executemany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     }
   }
 
+  sqlite3_stmt* st0 = cu->st;  // 全程绑定的目标语句（重入 close/execute 后不得再碰）
   for (i = 0; i < count; i++) {
     pyl_value key = api->new_int(vm, i);
     pyl_value item;
@@ -941,11 +959,15 @@ static pyl_value cur_executemany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     if ((i & 1023) == 0) api->gc_poll(vm);  // seq 在实参区有根；item 是 seq 的子值
     item = api->getitem(vm, seq, key, &err);
     if (err) raise_prog(api, vm, "executemany() argument 2 must be a sequence");
+    if (cu->closed || !cu->conn || cu->conn->closed || !cu->st || cu->st != st0)
+      raise_prog(api, vm, "Cannot operate on a closed cursor.");  // getitem 重入已收语句
     rrc = g.reset(cu->st);
     if (rrc != SQL_OK && rrc != SQL_ROW && rrc != SQL_DONE)
       raise_sqlite(api, vm, cu->conn, rrc);
     g.clear_bindings(cu->st);
     bind_all(api, vm, cu, item);
+    if (cu->closed || !cu->conn || cu->conn->closed || !cu->st || cu->st != st0)
+      raise_prog(api, vm, "Cannot operate on a closed cursor.");  // 绑定期重入已收语句
     rc = g.step(cu->st);
     if (rc != SQL_DONE) {
       if (rc == SQL_ROW) rc = SQL_OK;  // DML 不应产出行；防御
@@ -1340,6 +1362,8 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   }
   path = api->str_data(vm, api->arg(vm, 0), &plen);
   if (!path) api->raise(vm, "_sqlite3: connect(path, timeout, uri)");
+  if (strlen(path) != plen)  // open_v2 只认 C 串：嵌入 NUL 会静默改路径（CPython 报 ValueError）
+    raise_builtin(api, vm, "ValueError", "embedded null character");
   rc = g.open_v2(path, &db, flags, NULL);
   if (rc != SQL_OK) {
     const char* msg = db ? g.errmsg(db) : NULL;
