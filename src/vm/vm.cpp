@@ -3986,7 +3986,7 @@ enter_loop:;
         R(_a) = v_dblv(v_dbl(bv) + (double)imm);
         done = true;
       }
-      if (done) {  VM_BREAK(); }
+      if (done) {  continue; }  // 快路径纯寄存器（慢路径才可能重入）
       Value iv = v_int48(imm);  // 慢路径右操作数（±65535 恒在 int48 域）
       pyl_arith(vm, OP_ADD, bv, iv, _a);  // 🔴k 位在 iAsBx 中=立即数 bit0
 
@@ -4004,7 +4004,7 @@ enter_loop:;
         R(_a) = v_dblv(v_dbl(bv) - (double)imm);
         done = true;
       }
-      if (done) {  VM_BREAK(); }
+      if (done) {  continue; }  // 快路径纯寄存器（慢路径才可能重入）
       Value iv = v_int48(imm);
       pyl_arith(vm, OP_SUB, bv, iv, _a);  // 🔴k 位不可读（同 ADDI）——原位走 ISUBI
 
@@ -4028,7 +4028,7 @@ enter_loop:;
         R(_a) = v_dblv(v_dbl(bv) * (double)imm);
         done = true;
       }
-      if (done) {  VM_BREAK(); }
+      if (done) {  continue; }  // 快路径纯寄存器（慢路径才可能重入）
       Value iv = v_int48(imm);
       pyl_arith(vm, OP_MUL, bv, iv, _a);  // 🔴k 位不可读（同 ADDI）——原位走 IMULI
 
@@ -4132,7 +4132,7 @@ enter_loop:;
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
       if (v_is_int(bv) && v_is_int(cv)) {
         int64_t r = v_int(bv) + v_int(cv);  // 两 int48 之和恒在 i64 域
-        if (i_fits48(r)) { R(_a) = v_int48(r); VM_BREAK(); }
+        if (i_fits48(r)) { R(_a) = v_int48(r); continue; }  // 纯寄存器：无需重载 ci/base/proto
       }
       *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_ADD);
       if (i_k(inst)) pyl_arith_inplace(vm, OP_ADD, bv, cv, _a);
@@ -4144,7 +4144,7 @@ enter_loop:;
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
       if (v_is_int(bv) && v_is_int(cv)) {
         int64_t r = v_int(bv) - v_int(cv);
-        if (i_fits48(r)) { R(_a) = v_int48(r); VM_BREAK(); }
+        if (i_fits48(r)) { R(_a) = v_int48(r); continue; }  // 纯寄存器：无需重载 ci/base/proto
       }
       *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_SUB);
       if (i_k(inst)) pyl_arith_inplace(vm, OP_SUB, bv, cv, _a);
@@ -4157,7 +4157,7 @@ enter_loop:;
       if (v_is_int(bv) && v_is_int(cv)) {
         __int128 r = (__int128)v_int(bv) * v_int(cv);
         if (r >= -(__int128)(1ll << 47) && r < (__int128)(1ll << 47)) {
-          R(_a) = v_int48((int64_t)r); VM_BREAK();
+          R(_a) = v_int48((int64_t)r); continue;  // 纯寄存器
         }
       }
       *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_MUL);
@@ -4273,46 +4273,64 @@ enter_loop:;
     // pyl_cmp 返回 2 = NaN 无序
     VM_CASE(ISEQ) {
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-      if (v_is_int(bv) && v_is_int(cv)) R(i_a(inst)) = v_int(bv) == v_int(cv) ? VAL_TRUE : VAL_FALSE;
-      else { chk_def(vm, bv); chk_def(vm, cv); pyl_eq(vm, bv, cv, i_a(inst)); }  // B 轨 dst
-       VM_BREAK();
+      if (v_is_int(bv) && v_is_int(cv)) {
+        R(i_a(inst)) = v_int(bv) == v_int(cv) ? VAL_TRUE : VAL_FALSE;
+        continue;  // 纯寄存器
+      }
+      chk_def(vm, bv); chk_def(vm, cv); pyl_eq(vm, bv, cv, i_a(inst));  // B 轨 dst
+      VM_BREAK();
     }
     VM_CASE(ISNE) {
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-      if (v_is_int(bv) && v_is_int(cv)) R(i_a(inst)) = v_int(bv) != v_int(cv) ? VAL_TRUE : VAL_FALSE;
-      else { chk_def(vm, bv); chk_def(vm, cv); pyl_ne(vm, bv, cv, i_a(inst)); }  // B 轨 dst
-       VM_BREAK();
+      if (v_is_int(bv) && v_is_int(cv)) {
+        R(i_a(inst)) = v_int(bv) != v_int(cv) ? VAL_TRUE : VAL_FALSE;
+        continue;
+      }
+      chk_def(vm, bv); chk_def(vm, cv); pyl_ne(vm, bv, cv, i_a(inst));  // B 轨 dst
+      VM_BREAK();
     }
     VM_CASE(ISLT) {
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-      if (v_is_int(bv) && v_is_int(cv)) R(i_a(inst)) = v_int(bv) < v_int(cv) ? VAL_TRUE : VAL_FALSE;
-      else { chk_def(vm, bv); chk_def(vm, cv); pyl_cmp(vm, bv, cv, i_a(inst), 0); }  // B 轨 dst（cmpop=0）
-       VM_BREAK();
+      if (v_is_int(bv) && v_is_int(cv)) {
+        R(i_a(inst)) = v_int(bv) < v_int(cv) ? VAL_TRUE : VAL_FALSE;
+        continue;
+      }
+      chk_def(vm, bv); chk_def(vm, cv); pyl_cmp(vm, bv, cv, i_a(inst), 0);  // B 轨 dst（cmpop=0）
+      VM_BREAK();
     }
     VM_CASE(ISLE) {
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-      if (v_is_int(bv) && v_is_int(cv)) R(i_a(inst)) = v_int(bv) <= v_int(cv) ? VAL_TRUE : VAL_FALSE;
-      else { chk_def(vm, bv); chk_def(vm, cv); pyl_cmp(vm, bv, cv, i_a(inst), 1); }  // B 轨 dst（cmpop=1）
-       VM_BREAK();
+      if (v_is_int(bv) && v_is_int(cv)) {
+        R(i_a(inst)) = v_int(bv) <= v_int(cv) ? VAL_TRUE : VAL_FALSE;
+        continue;
+      }
+      chk_def(vm, bv); chk_def(vm, cv); pyl_cmp(vm, bv, cv, i_a(inst), 1);  // B 轨 dst（cmpop=1）
+      VM_BREAK();
     }
     VM_CASE(ISGT) {
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-      if (v_is_int(bv) && v_is_int(cv)) R(i_a(inst)) = v_int(bv) > v_int(cv) ? VAL_TRUE : VAL_FALSE;
-      else { chk_def(vm, bv); chk_def(vm, cv); pyl_cmp(vm, bv, cv, i_a(inst), 2); }  // B 轨 dst（cmpop=2）
-       VM_BREAK();
+      if (v_is_int(bv) && v_is_int(cv)) {
+        R(i_a(inst)) = v_int(bv) > v_int(cv) ? VAL_TRUE : VAL_FALSE;
+        continue;
+      }
+      chk_def(vm, bv); chk_def(vm, cv); pyl_cmp(vm, bv, cv, i_a(inst), 2);  // B 轨 dst（cmpop=2）
+      VM_BREAK();
     }
     VM_CASE(ISGE) {
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-      if (v_is_int(bv) && v_is_int(cv)) R(i_a(inst)) = v_int(bv) >= v_int(cv) ? VAL_TRUE : VAL_FALSE;
-      else { chk_def(vm, bv); chk_def(vm, cv); pyl_cmp(vm, bv, cv, i_a(inst), 3); }  // B 轨 dst（cmpop=3）
-       VM_BREAK();
+      if (v_is_int(bv) && v_is_int(cv)) {
+        R(i_a(inst)) = v_int(bv) >= v_int(cv) ? VAL_TRUE : VAL_FALSE;
+        continue;
+      }
+      chk_def(vm, bv); chk_def(vm, cv); pyl_cmp(vm, bv, cv, i_a(inst), 3);  // B 轨 dst（cmpop=3）
+      VM_BREAK();
     }
     VM_CASE(ISID) {
       Value bv = R(i_b(inst)), cv = R(i_c(inst));
       chk_def(vm, bv);
       chk_def(vm, cv);
       R(i_a(inst)) = bv == cv ? VAL_TRUE : VAL_FALSE;
-      VM_BREAK();
+      continue;  // 纯寄存器
     }
 
     VM_CASE(JMP) {

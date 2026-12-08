@@ -941,7 +941,9 @@ void      gc_mark_abi_handles(VM& vm);
 void  gc_barrier_slow(VM& vm, GCObject* holder, GCObject* child);  // 写屏障慢路径
 inline void gc_barrier(VM& vm, GCObject* holder, Value v) {        // 容器写入屏障（内联快判）
   if (!v_is_ptr(v)) return;
-  if (vm.gc.phase != GCS_PROPAGATE && !gc_is_old(holder)) return;
+  if (vm.gc.phase == GCS_PROPAGATE) { gc_barrier_slow(vm, holder, v_ptr(v)); return; }
+  if (!gc_is_old(holder)) return;
+  if (holder->marked & GC_REM_T1) return;  // 已在记忆集：慢路径此处也是早退，内联短路
   gc_barrier_slow(vm, holder, v_ptr(v));
 }
 // payload 字节记账（P0-2）：分配/释放点成对调用；释放按已知块大小扣减，负值夹到 0（防漂移下溢）。
@@ -968,7 +970,11 @@ inline bool gc_due(VM& vm) {
       g.nrs_used[g.nrs_active] >= g.nursery_trigger) return true;
   if (g.phase != GCS_PAUSE || g.stress || g.oom_pending) return true;
   if (g.finals_n || vm.weak_pending_n || vm.prof) return true;
-  if (g.nrs_pending[0] || g.nrs_pending_disable) return true;
+  // pending 安装/关闭只在空 nursery 上能完成；非空时由下一次 minor 承接，
+  // 否则每个 safepoint 都会跨 TU 进 gc_check 空转。
+  if ((g.nrs_pending[0] || g.nrs_pending_disable) &&
+      (!g.nrs[0] || g.nrs_used[g.nrs_active] == 0))
+    return true;
   if (g.old_limit_bytes && g.old_limit_armed && g.old_bytes >= g.old_limit_bytes)
     return true;
   return false;

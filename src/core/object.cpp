@@ -89,6 +89,7 @@ static uint32_t utf8_decode(const char* p, const char* end, uint32_t* adv) {
   return cp;
 }
 static uint32_t str_cplen(Str* s) {
+  if (s->h.marked & GC_ASCII) return s->len;  // 建串时已判位：全 ASCII → 字节数==码点数
   // ASCII 快路径：无高位字节时字节数即码点数（常见热点）
   uint32_t n = s->len;
   const char* p = s->data;
@@ -3266,6 +3267,10 @@ bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out) {
       uint32_t cplen = str_cplen(s);
       if (idx < 0) idx += cplen;
       if (idx < 0 || idx >= (int64_t)cplen) return false;
+      if (s->h.marked & GC_ASCII) {  // 码点下标==字节偏移：免整串 UTF-8 扫描
+        *out = v_ptrv(pyl_str_new(vm, s->data + idx, 1, false));
+        return true;
+      }
       const char* p = s->data, * e = s->data + s->len;
       int64_t i = 0;
       while (p < e) {
@@ -4981,6 +4986,8 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
           if (idx < 0) idx += cplen;
           if (idx < 0 || idx >= (int64_t)cplen)
             pyl_error(vm, EXC_INDEX, "string index out of range");
+          if (s->h.marked & GC_ASCII)  // 码点下标==字节偏移：免整串 UTF-8 扫描
+            return v_ptrv(pyl_str_new(vm, s->data + idx, 1, false));
           const char* p = s->data, * e = s->data + s->len;
           int64_t i = 0;
           while (p < e) {
