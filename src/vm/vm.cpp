@@ -2853,8 +2853,12 @@ enter_loop:;
         }
         R(i_a(inst)) = out;
       } else if (dict_get_str(vm, vm.builtins, name, &out)) {
+        // builtins->generic 时 dict_get_str 可重入键 __eq__（搬迁 GC + 搬栈）：先重载 base 与
+        // env 再回填 IC/写寄存器——旧 env 解引用与旧 base 写都是 from-space 悬垂访问。
         // env 可为空（upvals[0] 未绑定字典）：上方查找已按空处理，回填 IC 也必须跳过，
         // 否则 ic_uid_key/env->version 直接解引用空指针。
+        base = vm.co->ci->base;
+        env = (Dict*)v_ptr(*((Function*)v_ptr(*ci->func))->upvals[0]->slot);
         if (env) {
           ic->key1 = ic_uid_key((GCObject*)env);
           ic->key2 = (uintptr_t)name;
@@ -2869,7 +2873,6 @@ enter_loop:;
       } else {
         pyl_error(vm, EXC_NAME, "name '%s' is not defined", name->data);
       }
-      base = vm.co->ci->base;  // dict_find_index_str/dict_get_str 可能跑键 __eq__ 搬栈
       continue;
     }
     VM_CASE(SETGLOBAL) {
@@ -2960,16 +2963,20 @@ enter_loop:;
       }
       if (ic->valid == vm.ic_epoch && ic->kind == 1 && ic->key1 == fp_m &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
-          ic->ver2 == ver_attrs &&
-          inst_attrs_miss_str(vm, obj, name)) {
+          ic->ver2 == ver_attrs) {
+        // inst_attrs_miss_str 走 generic attrs 的键 __eq__ 可重入：命中与否都要重取 base/obj，
+        // 未命中回落后续 kind4/慢路径时 obj 已可能是 from-space 旧地址。
+        bool miss = inst_attrs_miss_str(vm, obj, name);
         base = vm.co->ci->base;
         obj = R(i_b(inst));
-        // 绑定方法建出即写回寄存器，其间没有 GC 点——不入根（指令体产物一律 _tmp）
-        Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));
-        b->self = obj;
-        b->func = ic->val;
-        vm.co->ci->base[i_a(inst)] = v_ptrv(b);  // 写回经恒稳 ci（与下方 kind3 慢路径同型）
-        continue;
+        if (miss) {
+          // 绑定方法建出即写回寄存器，其间没有 GC 点——不入根（指令体产物一律 _tmp）
+          Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));
+          b->self = obj;
+          b->func = ic->val;
+          vm.co->ci->base[i_a(inst)] = v_ptrv(b);  // 写回经恒稳 ci（与下方 kind3 慢路径同型）
+          continue;
+        }
       }
       // kind4：entry-index——直访 entries[下标]，天然反映覆写（key1=实例 uid，aux=下标）
       if (ic->valid == vm.ic_epoch && ic->kind == 4 && ic->key1 == fp_v &&
@@ -2992,8 +2999,14 @@ enter_loop:;
           continue;
         }
       }
+      // 上方 inst_attrs_miss_str（generic attrs）可能已重入搬迁：寄存器槽是 obj 的唯一真相
+      base = vm.co->ci->base;
+      obj = base[i_b(inst)];
       Value raw;
       int kind = pyl_lookup_attr(vm, obj, name, &raw);
+      // pyl_lookup_attr 可重入（attrs generic 的键 __eq__）：base/obj 须重取后再写回
+      base = vm.co->ci->base;
+      obj = base[i_b(inst)];
       // B 轨：后置域改经恒稳 ci 下标写
       if (kind == 1) {
         Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));  // 建出即写回，不入根
@@ -3045,6 +3058,8 @@ enter_loop:;
             continue;  // esize 超 65535 时不落 kind2，防覆写后返回陈旧值
           }
           int32_t ei = dict_find_index_str(vm, ((Instance*)v_ptr(obj))->attrs, name);
+          // generic attrs 的键 __eq__ 可重入搬迁：raw 的真相已写入寄存器槽（上方已存）
+          raw = vm.co->ci->base[i_a(inst)];
           if (ei >= 0) {
             ic->key1 = fp_v;
             ic->aux = (uint32_t)ei;
@@ -3425,16 +3440,25 @@ enter_loop:;
       }
       if (ic->valid == vm.ic_epoch && ic->kind == 1 && ic->key1 == fp_m &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
-          ic->ver2 == ver_attrs &&
-          inst_attrs_miss_str(vm, obj, name)) {
+          ic->ver2 == ver_attrs) {
+        // inst_attrs_miss_str 走 generic attrs 的键 __eq__ 可重入：先重取 obj 再判命中/回填
+        bool miss = inst_attrs_miss_str(vm, obj, name);
         base = vm.co->ci->base;
         obj = R(i_b(inst));
-        R(i_a(inst)) = ic->val;   // 裸方法（无 Bound）
-        R(i_a(inst) + 1) = obj;   // self 就位
-        continue;
+        if (miss) {
+          R(i_a(inst)) = ic->val;   // 裸方法（无 Bound）
+          R(i_a(inst) + 1) = obj;   // self 就位
+          continue;
+        }
       }
+      // 上方判断链可能已重入搬迁；进入慢路径前把 base/obj 重取到现态
+      base = vm.co->ci->base;
+      obj = base[i_b(inst)];
       Value raw;
       int kind = pyl_lookup_attr(vm, obj, name, &raw);
+      // pyl_lookup_attr 可重入（attrs generic 的键 __eq__）：写回/绑定前重取 base 与 obj
+      base = vm.co->ci->base;
+      obj = base[i_b(inst)];
       if (kind == 1) {  // 类路径函数/native：绑定形态。写回经恒稳 ci
         // 分配可为 GC 点搬栈——R 的缓存 base 在此不可信；与 GETFIELD 同纪律
         vm.co->ci->base[i_a(inst)] = raw;
