@@ -1,8 +1,8 @@
 # ABI v7：移除 pin/unpin 清理方案
 
 - 日期：2026-12-05
-- 状态：**已实施**（2026-12-05；布局按 §2.1，不引入 `abi_layout`，见 §2.2）
-- 约束：`PYL_ABI_VERSION` 保持 **7**；直接删除 `pin/unpin` 两槽；不保留旧布局、不做任何兼容；只采用最干净的根模型。
+- 状态：**已实施，并已被 ABI v8 取代**（2026-12-06：`pyl_value` 改为“立即数或句柄”，`roots_mark/push/release` 保留为 no-op，新增 `handle_retain/retain_slot/release/same/identity`、`str_copy`/`bytes_copy`，当前 70 槽；见 [移动式分代GC](移动式分代GC_2026-12-06.md) §14.7 与 [插件开发](插件开发.md) §2）
+- 约束（当时）：`PYL_ABI_VERSION` 保持 **7**；直接删除 `pin/unpin` 两槽；不保留旧布局、不做任何兼容；只采用最干净的根模型。
 
 ---
 
@@ -186,62 +186,6 @@ void     (*gc_poll)(pyl_vm*);                 // 保持不变
 
 ---
 
-## 7. 关键文件
-
-- ABI/宿主：
-  - `src/host/pylua_ext.h`
-  - `src/host/pylua_ext.hpp`
-  - `src/pyl.h`
-  - `src/core/gc.cpp`
-  - `src/core/aio.cpp`
-  - `src/runtime/loadlib.cpp`
-  - `src/runtime/import.cpp`
-  - `src/runtime/runtime.cpp`
-- 插件：
-  - `src/ext/ctypes/ctypes_core.c`
-  - `src/ext/socket/socket_core.c`
-  - `src/ext/expat/expat_core.c`
-  - `src/ext/sqlite3/sqlite_core.c`
-  - `src/ext/mariadb/{mariadb_conv,mariadb_result,mariadb_stmt,mariadb_core}.c`
-  - `src/ext/psycopg/{psycopg_core,psycopg_conn,psycopg_result}.c`
-  - `src/ext/ssl/ssl_core.c`
-  - `src/ext/hashlib/hashlib_core.c`
-  - `src/ext/aes_gcm_siv/aes_gcm_siv_core.c`
-  - `src/ext/complex/complex_core.c`
-- 测试：
-  - `tests/ext/testext.c`
-  - `tests/ext/testcxx.cpp`
-  - 新增 `tests/ext/badlayout.c` 与 suite 用例
-  - `tests/suite/611_asyncio_native_post.pyl`、`615_asyncio_watch_cb.pyl` 扩展
-- 文档：
-  - `docs/插件开发.md`
-  - `docs/插件C++封装.md`
-  - `docs/精确根与safepoint.md`
-  - `docs/ABI-v6异步扩展计划.md`
-  - `docs/内存管理.md`
-  - `docs/代码审核与修改计划_2026-12-05.md`
-  - `README.md`
-
----
-
-## 8. 验证
-
-1. `./build.sh release`：所有 `.pil` 重编；编译期暴露残留 `pin/unpin`。
-2. `build/tests`：
-   - 新增 `roots_mark/push/release` 用例；
-   - longjmp 落点后水位恢复；
-   - `roots_release` floor 保护（插件试图释放宿主根时被夹紧）。
-3. `JOBS=4 tools/run_suite_parallel.sh`：全绿；611/615 在无 pin 下通过。
-4. ext 门禁：
-   `cd tests/ext && PYLUAPATH=../../build ../../build/pylua main.pyl`
-5. `./build.sh apicheck` + `build/tests`：根水位/longjmp 断言。
-7. 目标压力：
-   `PYLUA_GC_STRESS=1 PYLUA_GC_POISON=1` 跑 ctypes/socket/ssl/expat/sqlite/mariadb/psycopg 相关 suite。
-8. `findstr` 确认 `src/`、`tests/`、`examples/` 无 `api->pin`/`unpin`（历史 docs 只标注已过时）。
-9. `./build.sh check`：R16 清单同步；R19 过期项单独记录。
-
----
-
 ## 9. 风险与约束
 
 - **OOM/longjmp**：`roots_push` 可 OOM longjmp；调用点须在 `pcall_native`/宿主落点内；作用域由落点恢复。
@@ -252,157 +196,21 @@ void     (*gc_poll)(pyl_vm*);                 // 保持不变
 
 ---
 
-## 10. 附：OOM/longjmp、aio 队列锁与单线程优化问答
+## 10. 关键机制问答（2026-12-08 压缩；v8 下 `roots_*` 已为 no-op）
 
-### 10.1 `roots_push` 的 OOM/longjmp 如何保障
+**根 push 的 OOM/longjmp**（v7 时代）：`roots_push` 扩容走 `pyl_realloc_checked`，失败置 `oom_pending` 并 longjmp 到宿主保护窗落点；落点按 `entry_roots_n` 截断根栈、弹掉半压栈帧、执行 `GcPause`/`StrBuf`/`CxxGuard` 清理链，因此不需要显式 release。插件自持的 C 资源仍须放进 `pcall_native` 收口。v8 改句柄后这条路径只剩“句柄表扩容 OOM”，语义相同（表项按帧水位截断）。
 
-1. **失败路径是受控 longjmp，不是静默失败**
-   - `roots_push` → `gc_pin` → 根槽数组满时 `pyl_realloc_checked` → 分配失败置 `vm.gc.oom_pending=1` 并 `pyl_throw_oom`（MemoryError 单例）→ `longjmp(vm.recover)`。
-   - 不会返回半截状态；`roots_n` 仍是 push 前的值。
+**aio 队列锁与 GC 标记（现在仍适用）**：
+- 同一把 `AioWake::m` 保护 `closed`/`posts`/唤醒状态；post（任意线程）、mark（owner GC）、drain/destroy 全在锁内，GC 只会看到完整入队或尚未入队。
+- 持锁期间不调用任何 VM/GC/插件 API，唤醒只是非阻塞写；GC 等锁不会成环。
+- `pyl_aio_mark_posts` 的回调只允许 `gc_mark_value`：不分配、不跑脚本、不读写队列结构，否则会出现 GC-in-GC / 自死锁。
+- 门禁：APICHECK 断言标记相位不调 API；611/615 + 外部线程 post 与 `gc.collect()` 并发用例在 STRESS/POISON 下多轮跑。
 
-2. **必须有 recover 落点，且落点快照在 push 之前**
-   - 插件调用本身已在宿主保护窗内：`ext_trampoline`、`pyl_ext_plugin_call`、`invoke_ext_cb`、`pyl_pcall`/`pyl_pcall_native` 都在进入插件前保存 `entry_roots_n`（以及 `entry_ci/top/pause_n/ext_self/ext_roots_floor`）。
-   - OOM longjmp 到该落点后，`pyl_land_recover`：
-     - `co->roots_n = entry_roots_n`：被抛弃作用域里所有 `roots_push` 的槽全部作废（GC 只扫描 `[0, roots_n)`）；
-     - 弹掉半压栈帧、恢复栈顶；
-     - 执行 `GcPause`/`StrBuf`/`CxxGuard` 清理链；
-     - 恢复插件上下文与根地板。
-   - `roots_push` 是栈式追加，longjmp 后不需要显式 `roots_release`；水位回退就是批量释放。
-
-3. **插件自己的 C 资源仍需 `pcall_native` 收口**
-   - 若插件在 `roots_push` 之前 malloc/打开文件/持有句柄，longjmp 会跳过 C 清理。规定：可能 OOM 的序列放进 `api->pcall_native`；其落点返回非 0 + 异常值，插件在落点里释放自己的 C 资源，再 `raise_value` 重抛，或吞掉。
-   - 若插件自己 `setjmp`，OOM 会先落到插件落点；此时插件必须手动 `roots_release(mark)`（或恢复到自己的水位）后再重抛。宿主落点只保证“longjmp 穿过宿主保护窗”时自动收口。
-
-4. **边界与纪律**
-   - `roots_mark` 必须在任何 `roots_push` 之前调用；若在 push 之后取 mark，OOM 落点会保留这些根（泄漏）。
-   - `roots_release` 有 `ext_roots_floor` 夹紧，防止插件误释放宿主入口以下的根。
-   - 在无 `vm.recover` 的纯宿主/初始化窗口调用 `roots_push`，OOM 会落到 fatal anchor（CLI 退出）而不是插件可捕获的 MemoryError；因此插件 API 只应在宿主分发窗内使用。
-   - 验证靠 `PYLUA_ALLOC_FAIL_NTH` 注入 + `build/tests` 的 longjmp/水位回归，以及 `PYLUA_GC_STRESS` 下的插件回调路径。
-
-### 10.2 aio 队列锁与 mark 不分配如何保障
-
-1. **同一把锁保护同一份队列**
-   - `AioWake::m` 同时保护 `closed`、`posts`、唤醒通道状态。
-   - `pyl_aio_post`（任意线程）在锁内 `posts.push_back` 并 `wake_post_locked`；`pyl_aio_mark_posts`（owner 线程 GC）在锁内遍历 `posts`；`pyl_aio_drain_posts`、`pyl_aio_release_owner`、`pyl_aio_destroy` 也在锁内弹出/清空/置 `closed`。
-   - GC 看到的是“已完整入队”或“尚未入队”的队列，不会看到半写的 `AioPost`，也不会在队列销毁后继续遍历（`closed` 检查 + `AioWake` 引用计数保证生命周期）。
-
-2. **锁序唯一，临界区极短**
-   - 只存在 `w->m` 这一把锁；`pyl_aio_post` 持锁期间不调用任何 VM/GC/插件 API，`wake_post_locked` 只是非阻塞写唤醒 fd/IOCP。
-   - GC 是 STW（owner 线程），外线程持锁时间只覆盖一次 deque push + 唤醒写；GC 等锁不会与其它锁形成环。
-   - `pyl_aio_destroy`/`release_owner` 在锁内置 `closed`、摘队列，释放资源放在锁外，避免持锁回调/销毁 VM。
-
-3. **mark 回调被限定为“纯枚举 + 置灰”**
-   - `pyl_aio_mark_posts` 的回调签名只拿 `void*` + `Value`，不传 `pyl_ApiV1*`；实现里只调 `gc_mark_value`，不 `new_*`、不 `pcall`、不 `getattr/list_push/dict_set`，不读写 `posts` 结构，不分配 VM 对象。
-   - 原因：此时在 STW 标记相位且持 `w->m`。任何分配都可能触发 GC 重入、跑插件 `mark`/终结器、再次抢 `w->m`，造成 GC-in-GC / 自死锁 / 队列结构变化；任何脚本调用还可能反过来 post，破坏遍历。
-   - 灰栈扩容属于 GC 内部记账（不跑用户代码、不触发新的 GC），与“插件/业务分配”分开；回调层不暴露分配入口。
-
-4. **门禁与回归**
-   - `PYLUA_APICHECK` 可在插件面向的分配/调用入口断言 `vm.gc.phase` 不处于 mark 遍历态，发现“mark 里调 API”直接 abort。
-   - 回归：611/615 + 新增“外部线程 post 与 owner 线程 `gc.collect()` 并发”用例，开 `PYLUA_GC_STRESS=1`/`PYLUA_GC_POISON=1` 跑多轮；观察 `posts` 不丢、payload 不悬垂、无死锁。
-   - 代码审查点：`pyl_aio_mark_posts` 的 `lock_guard` 范围内只允许 `cb(ud, payload)`；`cb` 实现只允许 `gc_mark_value`；`pyl_aio_post` 持锁期间禁止任何 VM API。
-
-剩余风险：`std::deque::push_back` 自身可能 OOM（发生在 `aio_post` 的发送线程，不在 GC 标记期；返回 0/异常需由插件处理），以及 GC 等锁的延迟（临界区已压到最小）。
-
-### 10.3 语言特性能否缓解这两个问题
-
-可以**缓解**，但不能单靠语言特性根除；根因是 `longjmp` 会跳过析构、以及 C ABI 不能安全传播 C++ 异常。
-
-**对 `roots_push` 的 OOM/longjmp**
-
-- 普通 RAII 不够：`PinGuard`/`lock_guard` 的析构在 longjmp 时被跳过，不能保证收口。仓库现有的 `JmpCleanup`/`CxxGuard` 是“RAII + 宿主清理链”的变体，能用，但必须显式登记，不是语言自动保障。
-- C++ 异常不可行：核心是 `-fno-exceptions`，插件是 C ABI；让 `bad_alloc` 穿过 C 栈帧是 UB，不能作为局部缓解。
-- 最有效的语言/API 组合：作用域构造时预扩容根槽（`roots_reserve(n)` 或 `RootScope` ctor 预留），把可能 OOM 的分配提前到“还没 push 任何值”的时刻；之后的 `roots_push` 变成 `noexcept`、不分配。失败就整段放弃，不会出现“push 了一半再 longjmp”。
-- `std::expected`/错误码版 `roots_push` 可替代 longjmp，但调用方必须逐点检查，且值仍未挂根；只适合作为“预扩容失败”的返回，不适合常规路径。
-- `std::optional`/`std::variant` 只能表达失败，不解决析构跳过。
-
-**对 aio 队列锁 + mark 不分配**
-
-- `std::lock_guard`/`std::unique_lock` 已经解决“正常异常/早退忘记解锁”，但 longjmp 在锁内仍会跳过解锁；所以真正的纪律是“锁内绝不 longjmp/分配/调 VM API”，语言特性只能保证正常路径。
-- `noexcept` 标记回调 + 固定大小/就地遍历（`std::array`、侵入式链表）可把 mark 变成零分配；`std::deque` 的 push 分配发生在 `aio_post`，不在 mark 期，可接受。
-- C++20 `std::atomic<std::shared_ptr<const Snapshot>>`（或 RCU 式不可变快照）能让 GC 在锁外遍历快照、零分配；代价是 `aio_post` 侧复制/发布快照（O(n) 或 O(1) 持久链），且发布分配失败要在 post 侧处理。这是最接近“用语言特性消除锁内 mark”的方案。
-- `std::atomic` 引用计数 + `shared_ptr` 可保障 `AioWake` 生命周期，但不能替代队列结构一致性；`std::mutex` 仍是最简可靠解。
-- `[[nodiscard]]`/`noexcept`/静态分析只能做纪律约束；真正兜底是 APICHECK 在分配入口断言“当前处于 mark 相位即 abort”。
-
-**结论**：语言特性适合做正常路径的自动收口、失败表达、零分配约束、快照发布；但“longjmp 跳过析构”和“C ABI 不能抛异常”是硬约束，最终仍要靠：作用域入口预扩容、锁内/标记期禁止分配与重入、`pcall_native` 作为插件 C 资源的安全边界、不可变快照或侵入式队列减少锁内工作。
-
-### 10.4 四项各自的解决方式
-
-**1. 作用域入口预扩容（把 OOM 前移）**
-
-- 增加 `roots_reserve(vm, n)`：作用域开始前一次性扩容，失败时还没 push，longjmp 干净。
-- `RootScope`/`RootFrame` 构造函数接收容量（或默认预留 64），`roots_push` 变成 `noexcept`、只写槽不分配。
-- 宿主在插件分发入口统一预留一个基线容量（如 64），覆盖绝大多数插件调用；超出时插件必须显式 `roots_reserve`。
-- 循环/批量场景在循环入口预留上界，而不是每次 push 时扩容；无法预估时按块预留（如每 256 个）。
-- 内部实现可保留一个固定大小的 per-call 根 slab，`roots_push` 只 bump 指针；slab 用尽即断言/返回错误，避免隐式 realloc。
-
-**2. 锁内/标记期禁止分配与重入**
-
-- 签名约束：mark 回调只收 `void* + Value`，不传 `pyl_ApiV1*`；回调声明 `noexcept`。
-- 相位断言：在 `new_*`、`pcall`、`getattr`、`dict_set` 等会分配/重入的入口检查 `vm.gc.mark_phase`，开发档直接 abort。
-- 静态门禁：扫描 mark 实现中是否出现 `api->`、`new_`、`pcall`、`malloc`、`push_back` 等；纳入 `trav_check`/专用 checker。
-- 锁内纪律：`lock_guard` 只包住“纯遍历/纯 push”，不调用 VM API；`aio_post` 持锁期间禁止任何可 longjmp 的操作。
-- 把“标记”与“锁”拆开：锁内只做快照/摘链，锁外做 `gc_mark_value`（见第 4 项）。
-- 调试期用 `std::mutex::try_lock`/所有权标记检测重入；GC 期置全局 `mark_phase`，插件 API 入口统一检查。
-
-**3. `pcall_native` 作为插件 C 资源的唯一安全边界**
-
-- 规定所有可能 longjmp 的插件段必须包在 `api->pcall_native` 内：落点返回非 0，插件先释放 C 资源，再 `raise_value` 重抛或吞掉。
-- 提供清理回调/RAII 桥：`pcall_native(vm, fn, ud, &err)` + `on_fail(ud)`，或注册到宿主的 `JmpCleanup`/`CxxGuard` 清理链。
-- 入口检查：`raise`/`roots_push` 等可能 longjmp 的 API 在 `vm.recover == null` 时直接 abort/诊断，强制调用者先进入保护窗。
-- 禁止插件自建 `setjmp`；若必须，落点内先 `roots_release(mark)`、释放资源，再重抛。
-- C++ 插件用 `std::unique_ptr`/scope guard 持有资源，但必须在 `pcall_native` 落点内手动/清理链收口，不能依赖普通析构跨 longjmp。
-- 文档 + 静态检查：插件入口/钩子内出现 `malloc`/`fopen`/`new` 且未包 `pcall_native` 的，列为审查项。
-
-**4. 不可变快照或侵入式队列减少锁内工作**
-
-- 原子不可变快照：`std::atomic<std::shared_ptr<const Snapshot>>`；`aio_post` 生成新快照并发布，GC/mark 只 load 快照，锁外零分配遍历。代价是 O(n) 复制或持久链 O(1) prepend。
-- 持久不可变链：`shared_ptr<const Node>` 单链表，post 原子换头，mark 沿链遍历；drain 由 owner 独占摘链。无锁、无 mark 分配，节点在 post 时分配。
-- 双缓冲/swap：post 在锁内追加 pending；owner 在 safepoint 前 `exchange` 到 mark 缓冲，GC 标记新缓冲，drain 后回收旧缓冲；锁只覆盖交换。
-- 分块快照：锁内把至多 K 个 payload 拷到栈上固定数组，解锁后标记；循环处理剩余 K 个（每次短锁、标记在锁外），K 固定不分配。
-- 侵入式 MPSC 队列：原子 `next` 链表 + hazard pointer/epoch 回收；GC 无锁遍历，drain 摘链；避免 mark 期分配，但需内存回收方案。
-- 有界队列：限制 `posts` 上限，mark 在锁内就地遍历；因为队列有界、mark 纯置灰，临界区可预测（最简，但限制插件）。
-- 选择：优先“锁内分块拷贝 + 锁外标记”或“原子不可变链”，前者改动最小，后者锁竞争最低。
-
-### 10.5 单线程 VM 特性下的优化
-
-前提：**VM 内核（GC、分配、roots、插件回调）是 owner-thread-only**；但 `aio_post`、`aio_wake`、`threads`/channel 是真实的跨线程边界。不能把整个运行时当纯单线程，但可以把跨线程面收缩到“只传 token/唤醒”。
-
-1. **aio 双队列拆分（最大收益）**
-   - owner 线程队列：存 `pyl_value`，只由 owner 线程 push/drain，无锁；GC mark 直接遍历，不需要 `w->m`。
-   - 外部线程邮箱：只允许 `PYL_NONE`/int token，用 SPSC/MPSC 原子环或原子栈；GC 不扫描、不涉根。
-   - 结果：`pyl_aio_mark_posts` 的锁和“锁内不得分配”问题同时消失；外部线程也不再需要（也无法）pin 脚本值。
-
-2. **roots 去锁/去原子**
-   - 每个 VM 一根栈，只有 owner 线程读写；`roots_push` 不需要任何同步。
-   - 插件分发入口预扩容一个 per-call slab/基线容量，push 只 bump 指针，OOM 前移；单线程下无 ABA/竞态。
-
-3. **多 VM 单线程**
-   - 各 VM 独立 roots/GC/aio 队列，无需跨 VM 锁；避免任何静态可变全局（插件函数表保持只读）。
-   - `threads` 的 worker VM 各归其线程，仍通过 channel 通信；GC 不共享。
-
-4. **GC/标记路径简化**
-   - 已是 STW owner-only，可去掉防御性原子/锁；mark 仍然禁分配、禁 API，但不再需要处理“外线程正在 push 队列”。
-   - 插件 `mark` 钩子只在 owner 线程 GC 期调用，无需并发保护。
-
-5. **仍需并发处理的少数点**
-   - `aio_wake` 的跨线程信号（原子标志/管道/IOCP，不涉 GC）。
-   - 外部邮箱的发布/消费（原子 head/tail 或短锁，不扫 `pyl_value`）。
-   - `AioWake` 的 `closed`/refcount 生命周期（原子引用计数或短锁，锁外销毁）。
-   - channel/threads 自己的等待/唤醒（已有锁，不属于 VM 根/GC）。
-
-约束与代价：
-
-- 必须收紧 `aio_post` 契约：外部线程只传 token/`PYL_NONE`；脚本值只能 owner 线程 post，或放在 owner 对象的 `mark` 槽里传 key。
-- owner 队列必须严格 owner-thread-only；第三方插件从外线程调 VM API 仍是 UB，需文档/调试断言。
-- `roots_push` 的 OOM 仍是 longjmp 问题，单线程不能消除；靠“入口预扩容 + `pcall_native`”解决，不靠锁。
-
-一句话：按“VM 内单线程、跨线程只传 token/唤醒”重构，aio 队列锁和 roots 同步基本可以删掉；但线程边界不能假装不存在，必须把它压缩成无脚本值的原子邮箱。
-
----
+**语言特性**：C++ 异常与普通 RAII 都不能替代显式清理（`-fno-exceptions` + C ABI + longjmp 跳过析构）；有效做法是“先预留后提交”（作用域构造时扩容、后续 push 不再分配）与 `pcall_native` 收口。
 
 ## 11. 实施记录（2026-12-05）
 
-按 §2–§6 落地；§10.5 的“aio 双队列/去锁”属后续独立重构（本轮 `aio_post` 仍按 §5 保留 `pyl_value` + `AioWake::m` 锁，GC 标记期锁内纯枚举）。
+按 §2–§6 落地；“aio 双队列/去锁”属后续独立重构，未做（当时 `aio_post` 仍按 §5 保留 `pyl_value` + `AioWake::m` 锁，GC 标记期锁内纯枚举；v8 后 payload 为句柄，须先 `handle_retain`）。
 
 - 宿主：`pyl_ApiV1` 62 槽；`VM::ext_roots_floor` 在 `ext_trampoline` / `pyl_ext_plugin_call` / `invoke_ext_cb` 进入插件前保存并置为入口 `roots_n`，正常返回与 longjmp 落点都恢复；`roots_release` 双向夹紧（floor ≤ mark ≤ roots_n）。
 - 删除：`VM::pins/pins_n/pins_cap/pin_free/pin_scope/*`、`pin_grow_values/pin_grow_free/pin_scope_push/x_pin/x_unpin`、`gc_mark_roots` 的 pins 扫描、`vm_destroy` 的三块释放。

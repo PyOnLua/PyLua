@@ -1,6 +1,6 @@
 # ABI v5 扩展计划（面向 DB-API 2.0）
 
-> **布局提示（2026-12-05）**：ABI v7 最终布局已删除 `pin/unpin`、把 v2–v6 全部槽前移 2 位（版本号仍 7），本文中的槽数与偏移是当时状态；当前表结构见 [插件开发](插件开发.md) §2 / [pylua_ext.h](../src/host/pylua_ext.h)。
+> **历史文档（槽位状态已过时）**：当前 ABI 为 **v8**（`pyl_value` = 立即数或句柄，70 槽）。v5 之后又经 v6（asyncio 桥 + 通用 8 槽）、v7（删 pin/unpin，加 `gc_poll`/`roots_*`）、v8（句柄层）三次表尾扩展，本文的槽数与偏移只反映当时布局；当前表结构见 [插件开发](插件开发.md) §2 / [pylua_ext.h](../src/host/pylua_ext.h)。
 
 > 状态：**已执行（2026-12-04）**。ABI v5 + 文档 + 回归已落地；当时未实现的 `dbapi.pyl` / `sqlite3.pyl` / `_sqlite3.pil` 已在 2026-12-04 的 DB-API 轮实现（见 [DB-API设计](DB-API设计.md)）。
 > 关联：[DB-API设计.md](DB-API设计.md)。DB-API 设计稿 §2.1 已按 v5 能力更新。
@@ -223,41 +223,6 @@ typedef void (*pyl_mark_fn)(void* ud, pyl_value v);
 
 ---
 
-## 7. 测试
-
-1. **`tests/suite/584_abi_v5_values.pyl/.out`**
-   - `new_tuple`（类型/内容/repr）、`new_set` / `frozenset`、`new_exception`、`raise_exception`；
-   - 内建异常与模块异常；查找失败回落；
-   - 旧列表返回仍原样可解包（回归）。
-
-2. **`tests/suite/585_abi_v5_protocols.pyl/.out`**
-   - `len` / `getitem` / `contains` / `iter` / `next` / `call` / `repr` / truth；
-   - `hasattr` / 三参 `getattr` 走插件钩子；
-   - `PYL_OBJ_ALLOW_ATTRS` 的 set/get/del/`__dict__`；
-   - `mark` 持有脚本值的 GC churn（`gc.collect` 后仍活）；
-   - v4 尺寸 hooks 表仍只读、无协议。
-
-3. **`tests/suite/586_abi_v5_types.pyl/.out`**
-   - 同 hooks 多对象 `type is` 一致、不同 hooks 类型不同；
-   - `isinstance` / `issubclass`、类属性、`repr` 类型名；
-   - `class Sub(PluginType)` 可建，`Sub()` 为普通实例；
-   - 直接实例化插件基类型报 TypeError；
-   - 多 VM/VM 销毁后重新加载不崩（`tests/test_all.cpp` 的 `plugin_type_vm_cycle`）。
-
-4. **`tests/suite/587_abi_v5_iter_cxx.pyl/.out`**（同版本追加轮）
-   - `getiter`/`iternext`：list/str/生成器/自身迭代器；不可迭代 `*err=1`；迭代错误 `-1 + err`（保护式不抛）；
-   - `pylua_ext.hpp`：`IterGuard`（错误重抛）、`PinGuard`（手写循环 + rebind）、`RootScope::keep`、`RawBufOwner`、`CxxGuard`。
-
-4. **`tests/ext/testext.c` + `tests/ext/main.pyl`**
-   - 保留所有旧函数与列表返回断言；
-   - 新增 v5 函数/对象覆盖上述能力；
-   - `pyl_abi_version` 返回 5。
-
-5. **`tests/test_all.cpp`**
-   - `test_plugin_type_vm_cycle`：VM 创建 → 加载 testext → 建插件对象/类型 → 销毁 → 重建。
-
----
-
 ## 8. 文档同步
 
 - `docs/插件开发.md`：v5 槽表（41）、钩子表、`struct_size` 兼容、属性开关、类型身份/继承边界、GC mark/barrier、异常安全契约、旧列表协议冻结说明。
@@ -265,38 +230,6 @@ typedef void (*pyl_mark_fn)(void* ud, pyl_value v);
 - `docs/Python兼容路线图.md`：修正陈旧的 “ABI v2 / 33 槽” 描述。
 - `docs/DB-API设计.md`：§2.1 改为 v5 能力；§5 改为异常优先（不再推荐 `[value,error]`）；测试编号顺延为 588–591；注明本轮只交付 ABI。
 - `src/host/pylua_ext.h` 头注同步 v5 与各契约。
-
----
-
-## 9. 验收
-
-按仓库既有门禁：
-
-1. 构建：`C:\Tools\Git\bin\bash.exe -lc "./build.sh release"`（必须用 Git Bash 绝对路径）。
-2. suite：`build/pylua.exe --test-suite tests/suite`。
-3. C++：`build/tests.exe`。
-4. ext：`cd tests/ext && PYLUAPATH=../../build ../../build/pylua main.pyl`。
-5. 压测：上述 ext/suite 叠加 `PYLUA_GC_STRESS=1 PYLUA_GC_POISON=1 PYLUA_GC_GUARD=1`。
-6. `apicheck` 档构建 + suite。
-7. `./build.sh check` 仍只应有既有 R12/R14 项。
-8. 可选 `embed` 构建，确认头件/插件 ABI 不影响嵌入分发。
-
----
-
-## 10. 执行顺序
-
-1. 改 `src/host/pylua_ext.h`：版本、槽、钩子、探测宏。
-2. 改 `src/pyl.h`：`PluginObj` 字段、VM 缓存链、`gc_barrier_value` 声明。
-3. 改 `src/runtime/loadlib.cpp`：5 个新槽、`x_new_object` 兼容探测、`x_truth`/`x_len`。
-4. 改 `src/core/gc.cpp`：`gc_trav_plugin`、minor 强制置灰、`gc_barrier_value`、缓存根。
-5. 改 `src/runtime/runtime.cpp`：插件类型工厂/缓存/销毁、`prim_type_call` 直调拦截。
-6. 改 `src/core/object.cpp`：属性、下标、长度、迭代、包含、真值、类型名/类型回退。
-7. 改 `src/vm/vm.cpp`：`precall` 的 `T_PLUGIN` call 钩子。
-8. 改 `src/core/repr.cpp`：`repr` 钩子。
-9. 扩展 `tests/ext/testext.c` / `main.pyl`，新增 suite 575–577 与 C++ 生命周期用例。
-10. 运行全部门禁；修红。
-11. 同步文档（插件开发/已知问题/兼容路线图/DB-API 设计稿）。
-12. 复核：旧 v1–v4 用例逐字节不变，新 v5 用例全绿，压测/毒化/守卫通过。
 
 ---
 
