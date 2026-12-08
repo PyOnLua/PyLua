@@ -604,6 +604,7 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
   // T_DECCTX 结构非移动：挂根保活即可，返回值不须按搬迁槽重取。
   RootScope scope(vm);
   scope.pin(cv);
+  PinGuard pf6(vm, vals[6]), pf7(vm, vals[7]);
   DecCtx* c = dec_as_ctx(cv);
   // 标量六字段（kNames[0..5]：prec/rounding/Emin/Emax/capitals/clamp）——校验+赋值与 setattr 同口径单一实身
   for (int i = 0; i < 6; i++) {  // nogc: 每轮只做校验赋值，本轮不产出对象
@@ -613,17 +614,19 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
   }
   // flags/traps：从给定 dict 拷入（键=信号类）
   for (int fi = 6; fi <= 7; fi++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
-    Value fv = vals[fi];
+    Value fv = fi == 6 ? pf6.get() : pf7.get();
     if (fv == VAL_UNDEF || v_is_none(fv)) continue;
     if (!(v_is_ptr(fv) && v_ptr(fv)->tt == T_DICT))
       pyl_error(vm, EXC_TYPE, "'%s' must be a dict (signal -> bool)", kNames[fi]);
     Dict* dst = fi == 6 ? c->flags : c->traps;
     if (!dst) continue;
-    Dict* src = (Dict*)v_ptr(fv);
     PinGuard ps(vm, fv);
-    for (uint32_t e = 0; e < src->esize; e++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
+    for (uint32_t e = 0; ; e++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
+      Dict* src = (Dict*)v_ptr(ps.get());
+      if (!src->entries || e >= src->esize) break;
       if (src->entries[e].k == VAL_UNDEF) continue;
-      dict_set(vm, dst, src->entries[e].k, src->entries[e].v == VAL_TRUE ? VAL_TRUE : VAL_FALSE);
+      dict_set(vm, fi == 6 ? c->flags : c->traps, src->entries[e].k,
+               src->entries[e].v == VAL_TRUE ? VAL_TRUE : VAL_FALSE);
     }
   }
   return cv;
@@ -814,13 +817,15 @@ static Value cm_copy(VM& vm, uint32_t ab, int, Dict*) {
   c->round = src->round; c->clamp = src->clamp; c->capitals = src->capitals;
   // flags/traps 拷入（键序保持）
   for (int fi = 0; fi < 2; fi++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
-    Dict* from = fi == 0 ? src->flags : src->traps;
-    Dict* to = fi == 0 ? c->flags : c->traps;
-    if (!from || !to) continue;
-    PinGuard pf(vm, v_ptrv(from));
-    for (uint32_t e = 0; e < from->esize; e++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
+    Dict* from0 = fi == 0 ? src->flags : src->traps;
+    Dict* to0 = fi == 0 ? c->flags : c->traps;
+    if (!from0 || !to0) continue;
+    PinGuard pf(vm, v_ptrv(from0));
+    for (uint32_t e = 0; ; e++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
+      Dict* from = (Dict*)v_ptr(pf.get());
+      if (!from->entries || e >= from->esize) break;
       if (from->entries[e].k == VAL_UNDEF) continue;
-      dict_set(vm, to, from->entries[e].k,
+      dict_set(vm, fi == 0 ? c->flags : c->traps, from->entries[e].k,
                from->entries[e].v == VAL_TRUE ? VAL_TRUE : VAL_FALSE);
     }
   }
@@ -987,13 +992,15 @@ static Value mf_copy_context(VM& vm, uint32_t ab, int na, Dict*) {
   c->prec = src->prec; c->emax = src->emax; c->emin = src->emin;
   c->round = src->round; c->clamp = src->clamp; c->capitals = src->capitals;
   for (int fi = 0; fi < 2; fi++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
-    Dict* from = fi == 0 ? src->flags : src->traps;
-    Dict* to = fi == 0 ? c->flags : c->traps;
-    if (!from || !to) continue;
-    PinGuard pf(vm, v_ptrv(from));
-    for (uint32_t e = 0; e < from->esize; e++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
+    Dict* from0 = fi == 0 ? src->flags : src->traps;
+    Dict* to0 = fi == 0 ? c->flags : c->traps;
+    if (!from0 || !to0) continue;
+    PinGuard pf(vm, v_ptrv(from0));
+    for (uint32_t e = 0; ; e++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
+      Dict* from = (Dict*)v_ptr(pf.get());
+      if (!from->entries || e >= from->esize) break;
       if (from->entries[e].k == VAL_UNDEF) continue;
-      dict_set(vm, to, from->entries[e].k,
+      dict_set(vm, fi == 0 ? c->flags : c->traps, from->entries[e].k,
                from->entries[e].v == VAL_TRUE ? VAL_TRUE : VAL_FALSE);
     }
   }

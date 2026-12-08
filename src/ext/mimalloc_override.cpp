@@ -88,4 +88,22 @@ void free(void* p) {
 
 char* strdup(const char* s) { return mi_strdup(s); }
 
+#if defined(_WIN32)
+char* _strdup(const char* s) { return mi_strdup(s); }
+std::size_t _msize(void* p) {
+  if (!p) return 0;
+  if (mi_is_in_heap_region(p)) return mi_usable_size(p);
+  return 0;
+}
+void* _aligned_malloc(std::size_t sz, std::size_t align) { return mi_malloc_aligned(sz, align); }
+void _aligned_free(void* p) { free(p); }
+#else
+void* aligned_alloc(std::size_t align, std::size_t sz) { return mi_aligned_alloc(align, sz); }
+int posix_memalign(void** p, std::size_t align, std::size_t sz) { return mi_posix_memalign(p, align, sz); }
+void* memalign(std::size_t align, std::size_t sz) { return mi_memalign(align, sz); }
+char* strndup(const char* s, std::size_t n) { return mi_strndup(s, n); }
+void* reallocarray(void* p, std::size_t n, std::size_t sz) { return mi_reallocn(p, n, sz); }
+std::size_t malloc_usable_size(void* p) { return p && mi_is_in_heap_region(p) ? mi_usable_size(p) : 0; }
+#endif
+
 }  // extern "C"

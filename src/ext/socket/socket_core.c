@@ -17,6 +17,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <math.h>
+#include <limits.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -24,6 +26,7 @@
 #include <windows.h>
 typedef SOCKET sock_t;
 #define SOCK_INVALID INVALID_SOCKET
+#define PYL_GNI_LEN_T DWORD
 #else
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -37,6 +40,7 @@ typedef SOCKET sock_t;
 #include <fcntl.h>
 typedef int sock_t;
 #define SOCK_INVALID (-1)
+#define PYL_GNI_LEN_T socklen_t
 #endif
 
 #ifndef NI_MAXHOST
@@ -220,7 +224,7 @@ static int sock_type(sock_t s) {
 
 // 解析 host/port 到 sockaddr；host 为空串 → INADDR_ANY/IN6ADDR_ANY（passive）
 static int resolve_one(sock_t s, const char* host, const char* port, int passive,
-                       struct sockaddr_storage* out, socklen_t* outlen) {
+                       struct sockaddr_storage* out, socklen_t* outlen, int* out_err) {
   struct addrinfo hints, *res = NULL, *p;
   int family = fam_get((int64_t)(intptr_t)s);
   if (family != AF_INET && family != AF_INET6) family = sock_family(s);
@@ -230,12 +234,27 @@ static int resolve_one(sock_t s, const char* host, const char* port, int passive
   hints.ai_socktype = type;
   hints.ai_flags = passive ? AI_PASSIVE : 0;
   if (!host || !*host) {
-    if (!passive) return 0;  // connect 不接受空主机
+    if (!passive) {
+#ifdef _WIN32
+      if (out_err) *out_err = WSAEINVAL;
+#else
+      if (out_err) *out_err = EINVAL;
+#endif
+      return 0;  // connect 不接受空主机
+    }
     host = NULL;
   }
-  if (getaddrinfo(host, port, &hints, &res) != 0 || !res) {
-    if (res) freeaddrinfo(res);
-    return 0;
+  {
+    int gai_rc = getaddrinfo(host, port, &hints, &res);
+    if (gai_rc != 0 || !res) {
+      if (res) freeaddrinfo(res);
+#ifdef _WIN32
+      if (out_err) *out_err = gai_rc ? gai_rc : WSAEINVAL;
+#else
+      if (out_err) *out_err = gai_rc ? gai_rc : EINVAL;
+#endif
+      return 0;
+    }
   }
   for (p = res; p; p = p->ai_next) {
     if (p->ai_addr && p->ai_addrlen <= (socklen_t)sizeof *out) {
@@ -246,13 +265,18 @@ static int resolve_one(sock_t s, const char* host, const char* port, int passive
     }
   }
   freeaddrinfo(res);
+#ifdef _WIN32
+  if (out_err) *out_err = WSAEINVAL;
+#else
+  if (out_err) *out_err = EINVAL;
+#endif
   return 0;
 }
 
 static int format_addr(const struct sockaddr* sa, socklen_t sl, char* host, size_t hcap,
                        int* port) {
   char serv[32];
-  int rc = getnameinfo(sa, sl, host, (DWORD)hcap, serv, (DWORD)sizeof serv,
+  int rc = getnameinfo(sa, sl, host, (PYL_GNI_LEN_T)hcap, serv, (PYL_GNI_LEN_T)sizeof serv,
                        NI_NUMERICHOST | NI_NUMERICSERV);
   if (rc != 0) return 0;
   *port = atoi(serv);
@@ -309,8 +333,9 @@ static pyl_value f_bind(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
   fd = req_int(api, vm, 0);
   if (copy_text(api, vm, 1, host, sizeof host) < 0) api->raise(vm, "_socket: bad host");
   if (copy_text(api, vm, 2, port, sizeof port) < 0) api->raise(vm, "_socket: bad port");
-  if (!resolve_one(as_sock(fd), host, port, 1, &ss, &sl))
-    return pair2(api, vm, PYL_NONE, last_err());
+  int rerr = 0;
+  if (!resolve_one(as_sock(fd), host, port, 1, &ss, &sl, &rerr))
+    return pair2(api, vm, PYL_NONE, rerr);
   if (bind(as_sock(fd), (struct sockaddr*)&ss, sl) != 0)
     return pair2(api, vm, PYL_NONE, last_err());
   return ok_none(api, vm);
@@ -356,8 +381,9 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   fd = req_int(api, vm, 0);
   if (copy_text(api, vm, 1, host, sizeof host) < 0) api->raise(vm, "_socket: bad host");
   if (copy_text(api, vm, 2, port, sizeof port) < 0) api->raise(vm, "_socket: bad port");
-  if (!resolve_one(as_sock(fd), host, port, 0, &ss, &sl))
-    return pair2(api, vm, PYL_NONE, last_err());
+  int rerr = 0;
+  if (!resolve_one(as_sock(fd), host, port, 0, &ss, &sl, &rerr))
+    return pair2(api, vm, PYL_NONE, rerr);
   if (connect(as_sock(fd), (struct sockaddr*)&ss, sl) != 0)
     return pair2(api, vm, PYL_NONE, last_err());
   return ok_none(api, vm);
@@ -375,7 +401,7 @@ static pyl_value f_send(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
   p = (const char*)api->bytes_data(vm, api->arg(vm, 1), &n);
   if (!p) api->raise(vm, "_socket.send expects bytes");
 #ifdef _WIN32
-  sent = send(as_sock(fd), p, (int)n, 0);
+  sent = send(as_sock(fd), p, n > (size_t)INT_MAX ? INT_MAX : (int)n, 0);
 #else
   sent = (int)send(as_sock(fd), p, n, MSG_NOSIGNAL);
 #endif
@@ -424,10 +450,11 @@ static pyl_value f_sendto(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
   if (!p) api->raise(vm, "_socket.sendto expects bytes");
   if (copy_text(api, vm, 2, host, sizeof host) < 0) api->raise(vm, "_socket: bad host");
   if (copy_text(api, vm, 3, port, sizeof port) < 0) api->raise(vm, "_socket: bad port");
-  if (!resolve_one(as_sock(fd), host, port, 0, &ss, &sl))
-    return pair2(api, vm, PYL_NONE, last_err());
+  int rerr = 0;
+  if (!resolve_one(as_sock(fd), host, port, 0, &ss, &sl, &rerr))
+    return pair2(api, vm, PYL_NONE, rerr);
 #ifdef _WIN32
-  sent = sendto(as_sock(fd), p, (int)n, 0, (struct sockaddr*)&ss, sl);
+  sent = sendto(as_sock(fd), p, n > (size_t)INT_MAX ? INT_MAX : (int)n, 0, (struct sockaddr*)&ss, sl);
 #else
   sent = (int)sendto(as_sock(fd), p, n, MSG_NOSIGNAL, (struct sockaddr*)&ss, sl);
 #endif
@@ -462,10 +489,10 @@ static pyl_value f_recvfrom(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
   host[0] = '\0';  // getnameinfo 失败时 host 仍未写：先置空，防 strlen 读未初始化栈
   port = 0;
   (void)format_addr((struct sockaddr*)&ss, sl, host, sizeof host, &port);
-  l = api->new_list(vm);
   {
     pyl_value b = new_bytes_protected(api, vm, buf, (size_t)got, free, buf);
     free(buf);
+    l = api->new_list(vm);
     api->list_push(vm, l, b);
   }
   api->list_push(vm, l, api->new_str(vm, host, strlen(host)));
@@ -603,7 +630,7 @@ static int gai_build_cb(pyl_vm* vm, void* ud) {
     char h[256], svc[32];
     int prt = 0;
     pyl_value e = api->new_list(vm);
-    if (getnameinfo(p->ai_addr, p->ai_addrlen, h, (DWORD)sizeof h, svc, (DWORD)sizeof svc,
+    if (getnameinfo(p->ai_addr, p->ai_addrlen, h, (PYL_GNI_LEN_T)sizeof h, svc, (PYL_GNI_LEN_T)sizeof svc,
                     NI_NUMERICHOST | NI_NUMERICSERV) == 0)
       prt = atoi(svc);
     else
@@ -686,7 +713,7 @@ static pyl_value f_gethostbyname(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     int rc = getaddrinfo(host, NULL, &hints, &res);
     if (rc != 0 || !res) return pair2(api, vm, PYL_NONE, rc ? rc : EINVAL);
   }
-  if (getnameinfo(res->ai_addr, res->ai_addrlen, num, (DWORD)sizeof num, NULL, 0,
+  if (getnameinfo(res->ai_addr, res->ai_addrlen, num, (PYL_GNI_LEN_T)sizeof num, NULL, 0,
                   NI_NUMERICHOST) != 0) {
     freeaddrinfo(res);
     return pair2(api, vm, PYL_NONE, last_err());
@@ -710,7 +737,7 @@ static pyl_value f_gethostbyaddr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     int rc = getaddrinfo(addr, NULL, &hints, &res);
     if (rc != 0 || !res) return pair2(api, vm, PYL_NONE, rc ? rc : EINVAL);
   }
-  if (getnameinfo(res->ai_addr, res->ai_addrlen, name, (DWORD)sizeof name, NULL, 0,
+  if (getnameinfo(res->ai_addr, res->ai_addrlen, name, (PYL_GNI_LEN_T)sizeof name, NULL, 0,
                   NI_NAMEREQD) != 0) {
     int e = last_err();
     freeaddrinfo(res);
@@ -739,8 +766,15 @@ static pyl_value f_inet_pton(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   family = req_int(api, vm, 0);
   if (copy_text(api, vm, 1, text, sizeof text) < 0) api->raise(vm, "_socket: bad text");
   n = (family == AF_INET6) ? 16 : 4;
-  if (inet_pton((int)family, text, buf) != 1)
-    return pair2(api, vm, PYL_NONE, last_err());
+  if (inet_pton((int)family, text, buf) != 1) {
+    int e = last_err();
+#ifdef _WIN32
+    if (!e) e = WSAEINVAL;
+#else
+    if (!e) e = EINVAL;
+#endif
+    return pair2(api, vm, PYL_NONE, e);
+  }
   return pair2(api, vm, api->new_bytes(vm, buf, (size_t)n), 0);
 }
 
@@ -840,16 +874,32 @@ static pyl_value f_select(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
   sel_fill(api, vm, rv, nr, &rs, &maxfd);
   sel_fill(api, vm, wv, nw, &ws, &maxfd);
   sel_fill(api, vm, xv, nx, &xs, &maxfd);
+  double sec = 0.0;
   if (api->type(vm, tv) != PYL_T_NONE) {
     int ok = 0;
-    double sec = api->as_float(vm, tv, &ok);
-    if (!ok || sec < 0) api->raise(vm, "_socket.select: bad timeout");
+    sec = api->as_float(vm, tv, &ok);
+    if (!ok || isnan(sec) || isinf(sec) || sec < 0.0 || sec > (double)LONG_MAX)
+      api->raise(vm, "_socket.select: bad timeout");
     tval.tv_sec = (long)sec;
-    tval.tv_usec = (long)((sec - (double)tval.tv_sec) * 1000000.0);
+    tval.tv_usec = (long)((sec - (double)tval.tv_sec) * 1000000.0 + 0.5);
+    if (tval.tv_usec >= 1000000L) {
+      if (tval.tv_sec < LONG_MAX) tval.tv_sec += 1;
+      tval.tv_usec = 0;
+    }
     tp = &tval;
   }
 #ifdef _WIN32
-  rc = select(0, &rs, &ws, &xs, tp);  // Windows 忽略 nfds（fd_set 自带句柄数组）
+  if (nr == 0 && nw == 0 && nx == 0) {
+    if (tp) {
+      DWORD ms = sec > (double)(UINT_MAX / 1000u) ? UINT_MAX : (DWORD)(sec * 1000.0);
+      Sleep(ms);
+      rc = 0;
+    } else {
+      rc = select(0, &rs, &ws, &xs, tp);
+    }
+  } else {
+    rc = select(0, &rs, &ws, &xs, tp);  // Windows 忽略 nfds（fd_set 自带句柄数组）
+  }
 #else
   rc = select((int)(maxfd + 1), &rs, &ws, &xs, tp);
 #endif
@@ -885,7 +935,11 @@ static pyl_value f_error_string(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
     while (n > 0 && (buf[n - 1] == '\r' || buf[n - 1] == '\n')) buf[--n] = '\0';
   }
 #else
-  snprintf(buf, sizeof buf, "%s", strerror((int)e));
+  if (e < 0) {
+    snprintf(buf, sizeof buf, "%s", gai_strerror((int)e));
+  } else {
+    snprintf(buf, sizeof buf, "%s", strerror((int)e));
+  }
 #endif
   return api->new_str(vm, buf, strlen(buf));
 }

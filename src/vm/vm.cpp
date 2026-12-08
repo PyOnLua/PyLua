@@ -626,7 +626,7 @@ static void inplace_dict_ior(VM& vm, Value a, Value b) {
       Value v;
       if (!dict_get(vm, (Dict*)v_ptr(B()), k, &v)) continue;  // 键 hash/eq 可能搬迁两端
       pv.rebind(v);
-      dict_set(vm, D(), k, pv.get());
+      dict_set(vm, D(), vm.co->roots[ig.pelem], pv.get());
     }
     return;
   }
@@ -732,9 +732,9 @@ Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
     if (o->tt == T_INSTANCE) {          // __iXxx__ 优先（CPython 语义：返回值即新绑定）
       Rid ir = iop_rid(op);
       if (ir != RID_COUNT) {
+        LocalPin lpa(vm, a), lpb(vm, b);
         Value f = type_find_attr(vm, ((Instance*)o)->type, pyl_rstr(vm, ir));
         if (f != VAL_UNDEF && v_is_ptr(f)) {
-          // 传不钉：a/b/f 只作为实参传出，调用后不再解引用——无需 pin
           Value args[2] = {a, b};
           Value r = pyl_call(vm, f, args, 2);
           if (!v_is_notimpl(vm, r)) return r;  // NotImplemented：回落普通二元运算（CPython 同）
@@ -2054,6 +2054,8 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
       // 恒返回新字典：此前 dict(d) 直接把 d 原样返回——dict(d) is d 为 True，改"副本"影响原件
       if (nargs > 1) pyl_error(vm, EXC_TYPE, "dict expected at most 1 argument, got %d", nargs);
       Rooted<Dict*> d(vm, pyl_new_dict(vm));  // L3：构造窗守卫化（stress+poison 实证位）
+      Value kwv = kw ? v_ptrv(kw) : VAL_NONE;
+      LocalPin lpkw(vm, kwv);
       if (nargs == 1) {
         // mappingproxy（类 __dict__ 视图）：按底层字典拷贝（CPython dict(mp) 同）；视图由实参槽保活
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_MAPPINGPROXY) a0 = v_ptrv(((MappingProxy*)v_ptr(a0))->d);
@@ -2087,6 +2089,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
           }
         }
       }
+      kw = v_is_ptr(kwv) ? (Dict*)v_ptr(kwv) : nullptr;
       if (kw) {
         for (uint32_t i = 0; i < kw->esize; i++) {  // nogc: 每轮只调 dict_set（键为 str，不重入）
           if (kw->entries[i].k == VAL_UNDEF) continue;
@@ -2094,6 +2097,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
           if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
             pyl_error(vm, EXC_TYPE, "keywords must be strings");
           dict_set(vm, d, kk, vv);
+          kw = (Dict*)v_ptr(kwv);
         }
       }
       return v_ptrv(d);
@@ -2302,6 +2306,8 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
       // UAF 修复：下方 stack[func_idx]=instv 会摘除 Type 的唯一栈根（表达式形态 type('X',,{}) 直调时 callee 槽即全部引用）
       // nopin: in 经 instv = v_ptrv(in) 写入 co->stack[func_idx]（栈槽即根），其间没有 GC 点
       PinGuard pt(vm, v_ptrv(t));  // 同一 pin 槽（top=func_idx+nargs+2），守卫形态
+      Value kwv = kw ? v_ptrv(kw) : VAL_NONE;
+      LocalPin lpkw(vm, kwv);
       Value instv;
       if (t->vm_flags & TF_HAS_NEW) {
         // 用户自定义了 __new__（隐式静态方法，建类时已包成 staticmethod）：以 (cls, *args, **kwds)调用。
@@ -2337,6 +2343,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
         instv = v_ptrv(in);
         co->stack[func_idx] = instv;
       }
+      kw = v_is_ptr(kwv) ? (Dict*)v_ptr(kwv) : nullptr;
       Value init = type_find_attr(vm, t, pyl_rstr(vm, RID_INIT));
       if (init != VAL_UNDEF) {
         // __init__(self, ...)：实例作为首参
@@ -2802,6 +2809,8 @@ enter_loop:;
       }
       Value out;
       int32_t ei = env ? dict_find_index_str(vm, env, name) : -1;
+      base = ci->base;
+      env = (Dict*)v_ptr(*((Function*)v_ptr(*ci->func))->upvals[0]->slot);
       if (ei >= 0) {
         out = env->entries[ei].v;
         if (env->esize <= 0xFFFF) {  // 槽位化回填（key1=env uid + aux=下标；不持 GC 引用免 barrier）
@@ -2928,6 +2937,8 @@ enter_loop:;
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           ic->ver2 == ver_attrs &&
           inst_attrs_miss_str(vm, obj, name)) {
+        base = vm.co->ci->base;
+        obj = R(i_b(inst));
         // 绑定方法建出即写回寄存器，其间没有 GC 点——不入根（指令体产物一律 _tmp）
         Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));
         b->self = obj;
@@ -2951,6 +2962,7 @@ enter_loop:;
       if (ic->valid == vm.ic_epoch && ic->kind == 2 && ic->key1 == fp_v &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_attrs) {
         if (inst_attrs_miss_str(vm, obj, name)) {
+          base = vm.co->ci->base;
           R(i_a(inst)) = ic->val;
           VM_BREAK();
         }
@@ -3266,7 +3278,8 @@ enter_loop:;
               !pyl_is_descr_obj(vm, ta) &&
               !pyl_type_has_custom_setattr(vm, in->type)) {
             int32_t ei = dict_find_index_str(vm, in->attrs, name);
-            if (ei >= 0) {
+            in = (Instance*)v_ptr(po.get());
+            if (ei >= 0 && in->attrs) {
               ic->key1 = ic_uid_key((GCObject*)in);
               ic->aux = (uint32_t)ei;
               ic->key2 = (uintptr_t)name;
@@ -3281,7 +3294,7 @@ enter_loop:;
         VM_BREAK();
       }
       PinGuard po(vm, obj), pv(vm, val);  // 同上：慢路径可重入，寄存器槽不可作根
-      pyl_setattr(vm, obj, name, val);
+      pyl_setattr(vm, po.get(), name, pv.get());
       VM_BREAK();
     }
     VM_CASE(GETTABLE) {
@@ -3371,6 +3384,8 @@ enter_loop:;
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           ic->ver2 == ver_attrs &&
           inst_attrs_miss_str(vm, obj, name)) {
+        base = vm.co->ci->base;
+        obj = R(i_b(inst));
         R(i_a(inst)) = ic->val;   // 裸方法（无 Bound）
         R(i_a(inst) + 1) = obj;   // self 就位
         VM_BREAK();
@@ -3471,8 +3486,9 @@ enter_loop:;
           Value v = ci->base[i_a(inst) + 2 + i * 2];
           chk_def(vm, k);
           chk_def(vm, v);
-          dict_set(vm, d, k, v);
+          dict_set(vm, (Dict*)v_ptr(vm.co->roots[pin]), k, v);
         }
+        d = (Dict*)v_ptr(vm.co->roots[pin]);
         gc_unpin(vm, pin);
         ci->base[i_a(inst)] = v_ptrv(d);
       } else {
@@ -3602,8 +3618,10 @@ enter_loop:;
           stack_grow(vm, vm.co, fi + nargs + 2 + 64);
           if (vm.co->stack_top < fi + nargs + 2)
             stack_raise_top(vm.co, fi + nargs + 2, fi + 1 + nargs);
+          uint32_t roots0 = vm.co->roots_n;
           GcNativeBlock nb(vm);  // native 执行期禁止搬迁
           Value r = ((Native*)co_)->fn(vm, fi + 1, (int)nargs, nullptr);
+          vm.co->roots_n = roots0;
           vm.co->stack[fi] = r;
           gc_safepoint_blocked(vm);
           VM_BREAK();
@@ -3637,8 +3655,10 @@ enter_loop:;
               vm.co->stack[fi + 1] = b->self;
               // 被调槽换成被调的原生函数（与上面脚本函数分支同序）
               vm.co->stack[fi] = b->func;
+              uint32_t roots0 = vm.co->roots_n;
               GcNativeBlock nb(vm);  // native 执行期禁止搬迁
               Value r = ((Native*)f2)->fn(vm, fi + 1, (int)nargs + 1, nullptr);
+              vm.co->roots_n = roots0;
               vm.co->stack[fi] = r;
               gc_safepoint_blocked(vm);
               VM_BREAK();
@@ -3702,6 +3722,7 @@ enter_loop:;
           proto = ci->proto;
           fi = (uint32_t)(base - vm.co->stack) + i_a(inst);
         }
+        la = (List*)v_ptr(R(i_b(inst)));
       }
       Dict* kw = nullptr;
       if (i_c(inst) != 0 && R(i_c(inst) - 1) != VAL_NONE) {
@@ -3779,6 +3800,7 @@ enter_loop:;
       if (fo->tt == T_NATIVE) {  // native：原地调用，结果落 [fi]——下条 RETURN 收尾
         stack_grow(vm, co, fi + nargs + 2 + 64);
         stack_raise_top(co, fi + nargs + 2, fi + 1 + nargs);  // +2 暂存槽清残留（同 precall）
+        uint32_t roots0 = co->roots_n;
         GcNativeBlock nb(vm);  // native 执行期禁止搬迁
         Value nr;
         if (__builtin_expect(vm.mon != nullptr && vm.mon->profile_c_active != 0, 0)) {
@@ -3788,6 +3810,7 @@ enter_loop:;
         } else {
           nr = ((Native*)fo)->fn(vm, fi + 1, (int)nargs, kw);
         }
+        co->roots_n = roots0;
         co->stack[fi] = nr;
         gc_safepoint_blocked(vm);
         VM_BREAK();
@@ -4851,7 +4874,9 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   gc_barrier(vm, (GCObject*)co, arg);
 
   uint32_t localpin_n0 = vm.local_pin_n;  // yield 落点：生成器内被抛弃帧的 LocalPin 摘链
+  uint16_t exec_d0 = vm.gc.exec_depth;
   if (setjmp(rf.jb)) {  // YIELD 已切回调用方
+    vm.gc.exec_depth = exec_d0;
     pyl_localpin_land(vm, localpin_n0);
     co->roots_n = co_roots_n0;         // 被恢复协程的临时根随 yield 出口收口
     rf.caller->roots_n = rf.roots_n0;  // 调用方 HandleScope 水位恢复

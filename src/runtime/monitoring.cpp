@@ -183,29 +183,44 @@ static void frame_init(VM& vm, FrameObj* f, Coroutine* owner, CallInfo* ci) {
   frame_sync(vm, f);
 }
 
+static bool mon_co_alive(VM& vm, uintptr_t p) {
+  if (!p) return false;
+  if (p == (uintptr_t)&vm.main_co) return true;
+  for (uint32_t i = 0; i < vm.gc.co_roots_n; i++)
+    if ((uintptr_t)vm.gc.co_roots[i] == p) return true;
+  return false;
+}
+
 // 帧缓存清理：协程死亡/已失效的帧移出缓存（缓存超阈值时按批扫一遍；悬空 ci 不会被解引用——
-// 协程在 VM 存活期由 co_roots 保活，帧里的 co 地址恒有效）。
+// 协程若已不在 co_roots，直接按死亡失效，避免 UAF）。
 static void mon_prune_dead_frames(VM& vm, MonitorState* m) {
   Dict* d = m->frame_cache;
   if (!d || d->elive <= 64) return;
   Value keys[64];
   int n = 0;
-  uint32_t head = d->head;
-  for (uint32_t i = 0; i < head && n < 64; i++) {
+  for (uint32_t i = d->head; i < d->esize && n < 64; i++) {
     Value k = d->entries[i].k;
     if (k == VAL_UNDEF) continue;
     FrameObj* f = as_frame(d->entries[i].v);
     if (!f) continue;
     bool dead = f->dead != 0;
     if (!dead && f->co) {
-      Coroutine* co = (Coroutine*)f->co;
-      if (co->status == CO_DEAD) {
-        frame_sync(vm, f);
+      if (!mon_co_alive(vm, f->co)) {
         f->dead = 1;
         f->ci = nullptr;
         f->proto = nullptr;
         f->co = 0;
         dead = true;
+      } else {
+        Coroutine* co = (Coroutine*)f->co;
+        if (co->status == CO_DEAD) {
+          frame_sync(vm, f);
+          f->dead = 1;
+          f->ci = nullptr;
+          f->proto = nullptr;
+          f->co = 0;
+          dead = true;
+        }
       }
     }
     if (dead) keys[n++] = k;
@@ -220,8 +235,11 @@ static void mon_prune_dead_frames(VM& vm, MonitorState* m) {
 Value mon_frame_for(VM& vm, CallInfo* ci, Coroutine* owner) {
   Coroutine* co = owner ? owner : vm.co;
   if (!ci || !co || ci == &co->base_ci || !ci->proto) return VAL_NONE;
-  if (ci_mon_id(ci) == 0)
-    ci->mon_id = (ci->mon_id & 0x80000000u) | (++vm.mon_next_id);  // 懒分配（保留 started 位）
+  if (ci_mon_id(ci) == 0) {
+    uint32_t nid = (++vm.mon_next_id) & 0x7FFFFFFFu;
+    if (!nid) nid = (++vm.mon_next_id) & 0x7FFFFFFFu;
+    ci->mon_id = (ci->mon_id & 0x80000000u) | nid;  // 懒分配（保留 started 位）
+  }
   MonitorState* m = mon_state(vm);
   mon_prune_dead_frames(vm, m);
   Value k = pyl_int(vm, (int64_t)ci_mon_id(ci));
@@ -341,6 +359,10 @@ bool mon_frame_getattr(VM& vm, FrameObj* f, Str* name, Value* out) {
     return true;
   }
   if (str_is(name, "f_back")) {
+    if (!mon_co_alive(vm, f->co)) {
+      *out = VAL_NONE;
+      return true;
+    }
     Coroutine* co = (Coroutine*)f->co;
     CallInfo* prev = f->ci ? f->ci->prev : nullptr;
     if (prev && co && prev != &co->base_ci) { *out = mon_frame_for(vm, prev, co); return true; }
@@ -388,6 +410,19 @@ static bool mon_dispatch(VM& vm, MonEvent ev, Proto* p, CallInfo* ci,
   if (m->in_cb_mask & 0x80000000u) return false;  // 内部构造窗口
   bool ran = false;
   Value codev = VAL_NONE;
+  LocalPin lp_code(vm, codev);
+  LocalPin lp_sec(vm, second);
+  int nx = nextra < 4 ? nextra : 4;
+  Value e0 = nx > 0 ? extra[0] : VAL_NONE;
+  Value e1 = nx > 1 ? extra[1] : VAL_NONE;
+  Value e2 = nx > 2 ? extra[2] : VAL_NONE;
+  Value e3 = nx > 3 ? extra[3] : VAL_NONE;
+  LocalPin lp_e0(vm, e0), lp_e1(vm, e1), lp_e2(vm, e2), lp_e3(vm, e3);
+  struct MonMaskGuard {
+    MonitorState* m = nullptr;
+    uint32_t bits = 0;
+    ~MonMaskGuard() { if (m) m->in_cb_mask &= ~bits; }
+  };
   bool code_ready = false;
   for (int t = 0; t < MON_TOOL_COUNT; t++) {
     if (!tool_enabled(vm, m, t, (int)ev, p, off)) continue;
@@ -408,18 +443,23 @@ static bool mon_dispatch(VM& vm, MonEvent ev, Proto* p, CallInfo* ci,
         continue;
     }
     if (!code_ready) {
+      MonMaskGuard mg{m, 0x80000000u};
+      CxxGuard<MonMaskGuard> gmg(vm, &mg);
       m->in_cb_mask |= 0x80000000u;
       codev = mon_code_for(vm, p);
-      m->in_cb_mask &= ~0x80000000u;
       code_ready = true;
     }
-    Value args[4];
+    Value args[6];
     int n = 0;
     if (is_trace) {
       // sys.settrace：回调帧来自帧缓存；PY_START/PY_RESUME 的返回值成为 f_trace
-      m->in_cb_mask |= 0x80000000u;
-      Value fv = mon_frame_for(vm, ci);
-      m->in_cb_mask &= ~0x80000000u;
+      Value fv = VAL_NONE;
+      {
+        MonMaskGuard mg{m, 0x80000000u};
+        CxxGuard<MonMaskGuard> gmg(vm, &mg);
+        m->in_cb_mask |= 0x80000000u;
+        fv = mon_frame_for(vm, ci);
+      }
       FrameObj* fr = as_frame(fv);
       Value evname = VAL_NONE;
       Value arg = VAL_NONE;
@@ -431,13 +471,13 @@ static bool mon_dispatch(VM& vm, MonEvent ev, Proto* p, CallInfo* ci,
           break;
         case MEV_PY_RETURN: case MEV_PY_YIELD:
           evname = v_ptrv(pyl_str_c(vm, "return"));
-          arg = extra ? extra[0] : VAL_NONE;
+          arg = nx > 0 ? e0 : VAL_NONE;
           break;
         case MEV_RAISE: {
           evname = v_ptrv(pyl_str_c(vm, "exception"));
           // CPython settrace 的 exception 实参 = (type, value, traceback)；本 VM 无 traceback 对象
-          Value tup[3] = {pyl_type_of(vm, extra ? extra[0] : vm.err), extra ? extra[0] : vm.err,
-                          VAL_NONE};
+          Value evv = nx > 0 ? e0 : vm.err;
+          Value tup[3] = {pyl_type_of(vm, evv), evv, VAL_NONE};
           arg = v_ptrv(pyl_new_tuple(vm, tup, 3));
           break;
         }
@@ -454,10 +494,14 @@ static bool mon_dispatch(VM& vm, MonEvent ev, Proto* p, CallInfo* ci,
         fn = fr->trace;
       }
       args[0] = fv; args[1] = evname; args[2] = arg; n = 3;
-      m->in_cb_mask |= 0x80000000u | (1u << t);
       Value out = VAL_NONE;
-      int rc = pyl_pcall(vm, fn, args, n, &out);
-      m->in_cb_mask &= ~(0x80000000u | (1u << t));
+      int rc = 0;
+      {
+        MonMaskGuard mg{m, 0x80000000u | (1u << t)};
+        CxxGuard<MonMaskGuard> gmg(vm, &mg);
+        m->in_cb_mask |= 0x80000000u | (1u << t);
+        rc = pyl_pcall(vm, fn, args, n, &out);
+      }
       if (rc) {
         if (prop) pyl_throw(vm, out);
         continue;
@@ -470,16 +514,20 @@ static bool mon_dispatch(VM& vm, MonEvent ev, Proto* p, CallInfo* ci,
       continue;
     }
     if (is_prof) {
-      m->in_cb_mask |= 0x80000000u;
-      Value fv = mon_frame_for(vm, ci);
-      m->in_cb_mask &= ~0x80000000u;
+      Value fv = VAL_NONE;
+      {
+        MonMaskGuard mg{m, 0x80000000u};
+        CxxGuard<MonMaskGuard> gmg(vm, &mg);
+        m->in_cb_mask |= 0x80000000u;
+        fv = mon_frame_for(vm, ci);
+      }
       Value evname = VAL_NONE;
       Value arg = VAL_NONE;
       if (ev == MEV_PY_START || ev == MEV_PY_RESUME) {
         evname = v_ptrv(pyl_str_c(vm, "call"));
       } else if (ev == MEV_CALL) {
         // 3.15 profile：CALL→c_call 仅对 native 可调用（PyCFunction/方法描述符；Python 函数由 PY_START 报 call）
-        Value callable = extra ? extra[0] : VAL_NONE;
+        Value callable = nx > 0 ? e0 : VAL_NONE;
         bool native = v_is_ptr(callable) &&
                       (v_ptr(callable)->tt == T_NATIVE ||
                        (v_ptr(callable)->tt == T_BOUND && v_is_ptr(((Bound*)v_ptr(callable))->func) &&
@@ -489,19 +537,23 @@ static bool mon_dispatch(VM& vm, MonEvent ev, Proto* p, CallInfo* ci,
         arg = callable;
       } else if (ev == MEV_PY_RETURN) {
         evname = v_ptrv(pyl_str_c(vm, "return"));
-        arg = extra ? extra[0] : VAL_NONE;
+        arg = nx > 0 ? e0 : VAL_NONE;
       } else if (ev == MEV_C_RETURN) {
         evname = v_ptrv(pyl_str_c(vm, "c_return"));
-        arg = extra ? extra[0] : VAL_NONE;
+        arg = nx > 0 ? e0 : VAL_NONE;
       } else {
         evname = v_ptrv(pyl_str_c(vm, "c_exception"));
-        arg = extra ? extra[0] : VAL_NONE;
+        arg = nx > 0 ? e0 : VAL_NONE;
       }
       args[0] = fv; args[1] = evname; args[2] = arg; n = 3;
-      m->in_cb_mask |= 0x80000000u | (1u << t);
       Value out = VAL_NONE;
-      int rc = pyl_pcall(vm, m->profile_cb, args, n, &out);
-      m->in_cb_mask &= ~(0x80000000u | (1u << t));
+      int rc = 0;
+      {
+        MonMaskGuard mg{m, 0x80000000u | (1u << t)};
+        CxxGuard<MonMaskGuard> gmg(vm, &mg);
+        m->in_cb_mask |= 0x80000000u | (1u << t);
+        rc = pyl_pcall(vm, m->profile_cb, args, n, &out);
+      }
       if (rc) { if (prop) pyl_throw(vm, out); continue; }
       ran = true;
       continue;
@@ -509,12 +561,19 @@ static bool mon_dispatch(VM& vm, MonEvent ev, Proto* p, CallInfo* ci,
     // 普通 tool
     args[0] = codev;
     args[1] = second;
-    for (int i = 0; i < nextra; i++) args[2 + i] = extra[i];
-    n = 2 + nextra;
-    m->in_cb_mask |= 0x80000000u | (1u << t);
+    if (nx > 0) args[2] = e0;
+    if (nx > 1) args[3] = e1;
+    if (nx > 2) args[4] = e2;
+    if (nx > 3) args[5] = e3;
+    n = 2 + nx;
     Value out = VAL_NONE;
-    int rc = pyl_pcall(vm, m->cbs[t][ev], args, n, &out);
-    m->in_cb_mask &= ~(0x80000000u | (1u << t));
+    int rc = 0;
+    {
+      MonMaskGuard mg{m, 0x80000000u | (1u << t)};
+      CxxGuard<MonMaskGuard> gmg(vm, &mg);
+      m->in_cb_mask |= 0x80000000u | (1u << t);
+      rc = pyl_pcall(vm, m->cbs[t][ev], args, n, &out);
+    }
     if (rc) {
       if (prop) pyl_throw(vm, out);
       continue;
@@ -619,7 +678,7 @@ void mon_raise_landing(VM& vm) {
   vm.mon_reraise = 0;
   vm.mon_throw = 0;
   mon_dispatch(vm, ev, p, ci, second, extra, 1, off, false);
-  vm.err = exc;  // 吞掉回调异常：保留原异常继续回溯
+  vm.err = pexc.get();  // 吞掉回调异常：保留原异常继续回溯
   vm.err_pending = ep;
 }
 
@@ -636,7 +695,7 @@ void mon_unwind_frame(VM& vm, CallInfo* ci) {
     uint8_t ep = vm.err_pending;
     vm.err_pending = 0;
     mon_dispatch(vm, MEV_PY_UNWIND, p, ci, second, extra, 1, off, false);
-    vm.err = extra[0];  // 回调异常不替换原异常
+    vm.err = pexc.get();  // 回调异常不替换原异常
     vm.err_pending = ep;
   }
   mon_frame_pop(vm, ci);
@@ -681,6 +740,7 @@ static void mon_native_shim(VM& vm, void* ud) {
 }
 Value mon_native_call(VM& vm, NativeFn fn, uint32_t args_base, int nargs, Dict* kw,
                       Value callable, Proto* p, uint32_t off) {
+  LocalPin lp_cal(vm, callable);
   MonNativeCall c{fn, args_base, nargs, kw, VAL_NONE};
   Value out = VAL_NONE;
   if (pyl_pcall_native(vm, mon_native_shim, &c, &out)) {
@@ -688,13 +748,13 @@ Value mon_native_call(VM& vm, NativeFn fn, uint32_t args_base, int nargs, Dict* 
     Value extra[1] = {callable};
     Value second = pyl_int(vm, (int64_t)off);
     mon_dispatch(vm, MEV_C_RAISE, p, vm.co->ci, second, extra, 1, off, false);
-    pyl_throw(vm, out);
+    pyl_throw(vm, pout.get());
   }
   PinGuard pres(vm, c.result);
   Value extra[1] = {c.result};
   Value second = pyl_int(vm, (int64_t)off);
   mon_dispatch(vm, MEV_C_RETURN, p, vm.co->ci, second, extra, 1, off, false);
-  return c.result;
+  return pres.get();
 }
 
 // ---------------- sys.monitoring API ----------------

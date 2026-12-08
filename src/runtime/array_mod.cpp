@@ -321,6 +321,8 @@ static Value m_arr_insert(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint8_t isz = arr_itemsize(A());
   uint8_t tmp[8];
   arr_encode_elem(vm, A()->tc, tmp, MARG(2));  // 先校验并编码：防抛错时破坏原数组长度/元素
+  if (A()->exports) pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
+  if (i > (int64_t)A()->size) i = A()->size;
   arr_reserve(vm, A(), A()->size + 1);
   memmove(A()->data + (size_t)(i + 1) * isz, A()->data + (size_t)i * isz,
           (size_t)(A()->size - (uint32_t)i) * isz);

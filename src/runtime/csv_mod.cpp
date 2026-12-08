@@ -168,6 +168,7 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
   if (v_is_ptr(base) && v_ptr(base)->tt == T_CSVDIALECT && !csv_kw_any_of_eight(kw))
     return base;
   base = csv_base_resolve(vm, base);
+  LocalPin lp_base(vm, base);
 
   // 取值序：kw 覆盖 > base 属性（trygetattr）> 内置默认（CPython DIALECT_GETATTR 同序）
   Value v[8] = {VAL_UNDEF, VAL_UNDEF, VAL_UNDEF, VAL_UNDEF,
@@ -494,6 +495,7 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
 
   // 可迭代性：TypeError → csv.Error（CPython GetIter 失败转 Error "iterable expected"）
   Value it = VAL_NONE;
+  LocalPin lp_seq(vm, seq);
   {
     jmp_buf jb;
     jmp_buf* volatile saved = vm.recover;
@@ -651,6 +653,7 @@ static Value csv_register_dialect_fn(VM& vm, uint32_t args_base, int nargs, Dict
     if (csv_kw_get(vm, kw, "dialect", &v) && !v_is_none(v)) base = v;
   }
   base = csv_base_resolve(vm, base);
+  LocalPin lp_base(vm, base);
   Value dv = csv_make_dialect(vm, base, kw);
   Dict* reg = csv_registry(vm);
   if (!reg) pyl_error(vm, EXC_RUNTIME, "_csv module not registered");

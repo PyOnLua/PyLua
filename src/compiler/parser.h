@@ -2298,6 +2298,8 @@ struct Parser {
 
   Node* parse_compr(Node* first, bool generator, bool is_dict = false, bool need_close = true,
                     bool is_set = false) {
+    if (!nest_enter("expressions")) return nullptr;
+    NestGuard ng_compr{depth};
     Node* n = nd(NK_Comp);
     n->a = first;
     n->star = generator;

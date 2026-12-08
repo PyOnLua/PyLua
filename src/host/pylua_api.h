@@ -115,7 +115,7 @@ static Value map_conv_to(VM& vm, const M& m) {
     PinGuard kpin(vm, kvv);  // 键的短根：键转完到 dict_set 之间隔着值的转换（可跑脚本）
     Value vv = Conv<typename M::mapped_type>::to(vm, kv.second);
     PinGuard vpin(vm, vv);   // dict_set 内先跑键的 __hash__（可触发 GC），值此时还不是任何容器的元素
-    dict_set(vm, d, kvv, vv);
+    dict_set(vm, d, kpin.get(), vpin.get());
   }
   return v_ptrv(d);
 }
@@ -190,9 +190,9 @@ struct Conv<std::pair<A, B>> {
     // 两成员顺序求值：先转好的成员挂 CxxGuard——第二个成员转换失败（longjmp）时不泄漏
     using DA = std::remove_cv_t<std::remove_reference_t<A>>;
     using DB = std::remove_cv_t<std::remove_reference_t<B>>;
-    DA a = Conv<A>::from(vm, t->items[0]);
+    DA a = Conv<A>::from(vm, ((Tuple*)v_ptr(pt.get()))->items[0]);
     CxxGuard<DA> ga(vm, &a);
-    DB b = Conv<B>::from(vm, t->items[1]);
+    DB b = Conv<B>::from(vm, ((Tuple*)v_ptr(pt.get()))->items[1]);
     return {a, b};
   }
 };
@@ -212,18 +212,19 @@ struct Conv<std::tuple<Ts...>> {
   // 单个成员的转换与持有各自成句：转换产生的临时对象在语句末析构。若多个成员挤在同一条表达式里，
   // 先前成员的临时要等整条表达式结束才析构——后续成员转换失败（longjmp 跳过析构）时即泄漏
   template <size_t I>
-  static int from_one(VM& vm, Tuple* t, Holders& ptrs) {
+  static int from_one(VM& vm, const PinGuard& pt, Holders& ptrs) {
     using T = std::tuple_element_t<I, std::tuple<Ts...>>;
     std::get<I>(ptrs) =
-        std::make_unique<std::remove_cv_t<std::remove_reference_t<T>>>(Conv<T>::from(vm, t->items[I]));
+        std::make_unique<std::remove_cv_t<std::remove_reference_t<T>>>(
+            Conv<T>::from(vm, ((Tuple*)v_ptr(pt.get()))->items[I]));
     return 0;
   }
   template <size_t... I>
-  static std::tuple<Ts...> from_impl(VM& vm, Tuple* t, std::index_sequence<I...>) {
+  static std::tuple<Ts...> from_impl(VM& vm, const PinGuard& pt, std::index_sequence<I...>) {
     // 已转换的成员由 unique_ptr 持有、整体挂 CxxGuard：后续成员转换失败时经清理链释放
     Holders ptrs;
     CxxGuard<Holders> gptrs(vm, &ptrs);
-    int order[] = {0, from_one<I>(vm, t, ptrs)..., 0};  // 花括号初始化列表保证从左到右
+    int order[] = {0, from_one<I>(vm, pt, ptrs)..., 0};  // 花括号初始化列表保证从左到右
     (void)order;
     return std::tuple<Ts...>(std::move(*std::get<I>(ptrs))...);
   }
@@ -235,7 +236,7 @@ struct Conv<std::tuple<Ts...>> {
     if (t->len != (uint32_t)sizeof...(Ts))
       pyl_error(vm, EXC_TYPE, "expected tuple of %u elements, got %u",
                 (unsigned)sizeof...(Ts), t->len);
-    return from_impl(vm, t, std::index_sequence_for<Ts...>{});
+    return from_impl(vm, pt, std::index_sequence_for<Ts...>{});
   }
 };
 
@@ -738,7 +739,7 @@ class Engine {
     if (f == VAL_NONE) pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
     PinGuard fpin(*vm_, f);  // 实参封送会分配；可重入脚本不得让 callable 从根区脱落
     PinnedCallArgs<Args...> pa(*vm_, args...);
-    Value r = pyl_call(*vm_, f, pa.data(), (uint32_t)sizeof...(Args));
+    Value r = pyl_call(*vm_, fpin.get(), pa.data(), (uint32_t)sizeof...(Args));
     // 转换期间钉住返回值：pyl_call 返回后不再自动保活
     PinGuard rpin(*vm_, r);
     return Conv<Ret>::from(*vm_, r);
@@ -795,7 +796,7 @@ class Engine {
       PinGuard fpin(*vm_, f);
       PinnedCallArgs<Args...> pa(*vm_, args...);
       Value r;
-      if (pyl_pcall(*vm_, f, pa.data(), (uint32_t)sizeof...(Args), &r) != 0) {
+      if (pyl_pcall(*vm_, fpin.get(), pa.data(), (uint32_t)sizeof...(Args), &r) != 0) {
         last_error_ = exc_text(*vm_, r);
         break;
       }
@@ -824,10 +825,10 @@ class Engine {
       pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
     PinGuard fpin(*vm_, f);  // 同 call_of：封送/绑定期间保活 callable
     PinnedCallArgs<Args...> pa(*vm_, args...);
-    Value coro = pyl_call(*vm_, f, pa.data(), (uint32_t)sizeof...(Args));
+    Value coro = pyl_call(*vm_, fpin.get(), pa.data(), (uint32_t)sizeof...(Args));
     if (!v_is_ptr(coro) || v_ptr(coro)->tt != T_COROUTINE)
       pyl_error(*vm_, EXC_TYPE, "'%s.%s' is not an async function", module, fn);
-    Value r = pyl_call(*vm_, runf, &coro, 1);  // 传不钉：coro 入口压栈成根
+    Value r = pyl_call(*vm_, prun.get(), &coro, 1);  // 传不钉：coro 入口压栈成根
     PinGuard rpin(*vm_, r);  // 转换期间钉住返回值（同 call_of）
     return Conv<Ret>::from(*vm_, r);
   }
@@ -875,7 +876,7 @@ class Engine {
       PinGuard fpin(*vm_, f);
       PinnedCallArgs<Args...> pa(*vm_, args...);
       Value coro;
-      if (pyl_pcall(*vm_, f, pa.data(), (uint32_t)sizeof...(Args), &coro) != 0) {
+      if (pyl_pcall(*vm_, fpin.get(), pa.data(), (uint32_t)sizeof...(Args), &coro) != 0) {
         last_error_ = exc_text(*vm_, coro);
         break;
       }
@@ -885,7 +886,7 @@ class Engine {
       }
       Value run_args[1] = {coro};
       Value r;
-      if (pyl_pcall(*vm_, runf, run_args, 1, &r) != 0) {  // 传不钉：coro 入口压栈成根
+      if (pyl_pcall(*vm_, prun.get(), run_args, 1, &r) != 0) {  // 传不钉：coro 入口压栈成根
         last_error_ = exc_text(*vm_, r);
         break;
       }
@@ -953,17 +954,19 @@ class Engine {
         Instance* in = host_self(vm, vm.co->stack[ab], cb->owner, "__init__");
         if (in->host_type && in->host_type != cb->owner)
           pyl_error(vm, EXC_TYPE, "cannot re-initialize native object with different host type");
+        PinGuard pin_self(vm, v_ptrv(in));
         return host_try_call(vm, [&]() -> Value {
           T* obj = construct_at<T, Args...>(vm, ab, std::index_sequence_for<Args...>{});
           eng->own_obj<T>(obj);
+          Instance* in2 = (Instance*)v_ptr(pin_self.get());
           // 首建边屏障（同 pyl_setattr B2）
-          if (!in->attrs) {
-            in->attrs = pyl_new_dict(vm);
-            gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));
+          if (!in2->attrs) {
+            in2->attrs = pyl_new_dict(vm);
+            gc_barrier(vm, (GCObject*)in2, v_ptrv(in2->attrs));
           }
-          in->host = obj;
-          in->host_type = cb->owner;
-          gc_barrier(vm, (GCObject*)in, v_ptrv(cb->owner));
+          in2->host = obj;
+          in2->host_type = cb->owner;
+          gc_barrier(vm, (GCObject*)in2, v_ptrv(cb->owner));
           return VAL_NONE;
         });
       };

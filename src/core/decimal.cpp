@@ -23,7 +23,7 @@ static uint64_t dec_mix64(uint64_t x) {
 // ---------------- 信号体系 ----
 const uint32_t kSigBits[9] = {
   MPD_Clamped, MPD_Invalid_operation, MPD_Division_by_zero, MPD_Inexact,
-  MPD_Rounded, MPD_Subnormal, MPD_Overflow, MPD_Underflow, 0,
+  MPD_Rounded, MPD_Subnormal, MPD_Overflow, MPD_Underflow, 0x40000000u,
 };
 // SignalDict 显示序（对拍 CPython 3.12 repr(ctx.traps)）
 const int kSigDictOrder[9] = {

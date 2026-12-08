@@ -750,6 +750,9 @@ void aio_close_fd(AioState& st, int fd) {
     EV_SET(&ch[1], fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
     kevent(st.pollfd, ch, 2, nullptr, 0, nullptr);
 #endif
+    st.fires.erase(std::remove_if(st.fires.begin(), st.fires.end(),
+                                  [&](const WatchFire& f) { return f.fd == fd; }),
+                   st.fires.end());
   }
   close(fd);
 #endif
@@ -964,7 +967,8 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
   if (vm.co->dead_wm < ab + 1) vm.co->dead_wm = ab + 1;
   uint32_t volatile save_base = vm.ext_args_base;
   int32_t volatile save_n = vm.ext_nargs;
-  Dict* volatile save_kw = vm.ext_kw;
+  Value save_kw_v = vm.ext_kw ? v_ptrv(vm.ext_kw) : VAL_NONE;
+  LocalPin lp_skw(vm, save_kw_v);
   PluginObj* volatile save_self = vm.ext_self;
   vm.ext_args_base = ab;
   vm.ext_nargs = 1;
@@ -977,36 +981,49 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
   uint32_t volatile top0 = ab + 1;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile save_floor = vm.ext_roots_floor;
+  uint32_t volatile save_abi_floor = vm.abi_temp_floor;
+  uint32_t volatile save_abi_roots_floor = vm.abi_roots_floor;
+  uint32_t abi_base = abi_frame_mark(vm);
   uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
   vm.recover = &jb;
   if (setjmp(jb)) {
     pyl_gc_pause_land(vm, pause_d0);  // 落点第一句：作废被抛弃帧里的 GcPause 登记
     pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+    abi_frame_release(vm, abi_base);
+    vm.abi_temp_floor = save_abi_floor;
+    vm.abi_roots_floor = save_abi_roots_floor;
     vm.ext_roots_floor = save_floor;
     vm.ext_self = save_self;
     vm.ext_args_base = save_base;
     vm.ext_nargs = save_n;
-    vm.ext_kw = save_kw;
+    vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
     stack_shrink_top(vm.co, ab);
     pyl_throw(vm, vm.err);
   }
   vm.ext_roots_floor = entry_roots_n;
+  vm.abi_temp_floor = abi_base;
+  vm.abi_roots_floor = vm.abi_roots_n;
   {
     GcNativeBlock nb(vm);  // 插件回调执行期禁止搬迁
     fn(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, ab, 1, nullptr, user);
   }
+  abi_frame_release(vm, abi_base);
+  vm.abi_temp_floor = save_abi_floor;
+  vm.abi_roots_floor = save_abi_roots_floor;
   vm.recover = saved;
   vm.ext_roots_floor = save_floor;
   vm.ext_self = save_self;
   vm.ext_args_base = save_base;
   vm.ext_nargs = save_n;
-  vm.ext_kw = save_kw;
+  vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
   stack_shrink_top(vm.co, ab);
 }
 
 // poll + 取事件（转脚本 list[tuple(token,status,payload)]；GC pin 由调用方管理）payload
 void pyl_aio_poll_take(VM& vm, int timeout_ms, List* out) {
+  Value outv = v_ptrv(out);
+  LocalPin lp_out(vm, outv);
   AioState& st = *aio_get(vm);
   aio_poll(st, timeout_ms);
   // v6：先执行就绪回调（aio_watch_cb）——回调里可能继续 aio_post/调脚本回调
@@ -1028,7 +1045,7 @@ void pyl_aio_poll_take(VM& vm, int timeout_ms, List* out) {
                    : v_ptrv(pyl_new_bytes(vm, e.payload.data(),
                                           (uint32_t)e.payload.size()));
     Value items[3] = {pyl_int(vm, e.token), pyl_int(vm, e.status), pv};
-    list_push(vm, out, v_ptrv(pyl_new_tuple(vm, items, 3)));
+    list_push(vm, (List*)v_ptr(outv), v_ptrv(pyl_new_tuple(vm, items, 3)));
     st.events.pop_front();
   }
 }
