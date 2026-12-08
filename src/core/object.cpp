@@ -3287,7 +3287,7 @@ bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out) {
       if (!v_as_int64(vm, key, &idx)) return false;
       if (idx < 0) idx += u->len;
       if (idx < 0 || idx >= (int64_t)u->len) return false;
-      *out = v_ptrv(pyl_new_u32str(vm, u->data + idx, 1));
+      *out = v_ptrv(pyl_u32str_char(vm, u->data[idx]));  // 0..127 走缓存
       return true;
     }
     case T_BYTES: case T_BYTEARRAY: {  // 字节索引（全吞：非整/越界 → false）
@@ -6047,7 +6047,7 @@ static bool iter_builtin_next(VM& vm, Iter* it, Value* out) {
     case T_U32STR: {
       U32Str* u = (U32Str*)o;
       if (it->pos >= (int64_t)u->len) return false;
-      *out = v_ptrv(pyl_new_u32str(vm, u->data + it->pos, 1));
+      *out = v_ptrv(pyl_u32str_char(vm, u->data[it->pos]));  // 0..127 走缓存
       it->pos += 1;
       return true;
     }

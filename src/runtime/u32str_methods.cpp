@@ -729,8 +729,25 @@ static Value m_u32_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Str *enc, *errs;
   codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "encode"), &enc, &errs);
   U32Str* u = as_u32(vm, MSELF, "encode");
+  if (pyl_codec_is_utf8(enc)) {
+    // 编码名归一为 UTF-8：码点直写 bytes，省掉"先 to_str 再整串拷贝"的中间 Str
+    uint32_t bytes = u32str_utf8_byte_len(u);
+    Bytes* b = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + bytes);
+    b->hash = 0;
+    b->len = bytes;
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < u->len; i++) w += pyl_utf8_enc(b->data + w, u->data[i]);
+    return v_ptrv(b);
+  }
   Str* s = pyl_u32str_to_str(vm, u);
   return v_ptrv(pyl_codec_encode(vm, s, enc, errs));
+}
+
+// 扩展方法：文本的 UTF-8 字节数（len() 给码点数；u32str 侧现算，不缓存）
+static Value m_u32_byte_len(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base; (void)nargs;
+  U32Str* u = as_u32(vm, MSELF, "_byte_len");
+  return pyl_int(vm, (int64_t)u32str_utf8_byte_len(u));
 }
 
 // ---- 方法表登记（rt_register_methods 尾部调用；形参名/顺序与 str 逐项对应） ----
@@ -774,6 +791,7 @@ void rt_register_u32str_methods(VM& vm) {
   reg_method(vm, PK_U32STR, "istitle", m_u32_istitle);
   reg_method(vm, PK_U32STR, "format", m_u32_format);
   reg_method(vm, PK_U32STR, "encode", m_u32_encode);  // → bytes（str.encode 同形）
+  reg_method(vm, PK_U32STR, "_byte_len", m_u32_byte_len);  // 扩展：UTF-8 字节数（现算）
 }
 
 }  // namespace pyl

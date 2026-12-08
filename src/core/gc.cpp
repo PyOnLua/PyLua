@@ -780,6 +780,8 @@ static void gc_mark_roots(VM& vm, bool minor) {
   gc_mark_obj(vm, &vm.diag_cache_path);  // 诊断回显路径缓存（借自 Proto.source；str_eq 读悬垂即 UAF）
   for (uint32_t i = 0; i < vm.small_int_strs_hi; i++)  // 整数缓存已用上界（避免每轮固定扫 8208 槽）
     gc_mark_obj(vm, &vm.small_int_strs[i]);
+  for (uint32_t i = 0; i < vm.small_cp_strs_hi; i++)  // 单码点 u32str 缓存（0..127，懒填上界）
+    gc_mark_obj(vm, &vm.small_cp_strs[i]);
   for (int i = 0; i < RID_COUNT; i++)
     gc_mark_obj(vm, &vm.reserved[i]);
   gc_mark_value(vm, &vm.err);

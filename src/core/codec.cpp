@@ -1259,6 +1259,12 @@ Bytes* pyl_codec_encode(VM& vm, Str* s, Str* enc, Str* errors) {
   pyl_error(vm, EXC_VALUE, "unreachable encoding kind");
 }
 
+// 编码名归一后是否为 UTF-8（u32str.encode 的码点直写快路径用；别名/大小写口径与 enc_lookup 一致）
+bool pyl_codec_is_utf8(const Str* enc) {
+  EncSpec es;
+  return enc_lookup((Str*)enc, &es) && es.kind == ENC_UTF8;
+}
+
 Str* pyl_codec_decode(VM& vm, const uint8_t* p, uint32_t n, Str* enc, Str* errors) {
   ErrMode em = parse_errors(vm, errors);
   EncSpec es;

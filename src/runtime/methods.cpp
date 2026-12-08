@@ -3691,6 +3691,13 @@ static void rt_register_payload_types(VM& vm) {
   }
 }
 
+// 扩展方法：文本的 UTF-8 字节数（len() 给码点数；str 内部即 UTF-8，故等于 s->len）
+static Value m_str_byte_len(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base; (void)nargs;
+  Str* s = as_str(vm, MSELF, "_byte_len");
+  return pyl_int(vm, (int64_t)s->len);
+}
+
 void rt_register_methods(VM& vm) {
   reg_method(vm, PK_STR, "upper", m_str_upper);
   reg_method(vm, PK_STR, "lower", m_str_lower);
@@ -3729,6 +3736,7 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_STR, "islower", m_str_islower);
   reg_method(vm, PK_STR, "istitle", m_str_istitle);
   reg_method(vm, PK_STR, "format", m_str_format);
+  reg_method(vm, PK_STR, "_byte_len", m_str_byte_len);  // 扩展：UTF-8 字节数（= s->len）
 
   reg_method(vm, PK_LIST, "append", m_list_append);
   reg_method(vm, PK_LIST, "extend", m_list_extend);
