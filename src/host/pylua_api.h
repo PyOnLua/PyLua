@@ -919,7 +919,8 @@ class Engine {
                        v_ptrv(pyl_new_dict(*e.vm_))};
       // 实参到 pyl_call 入口复制入栈之间只有分配——不是 GC 点，无需挂根
       cls_ = pyl_call(*e.vm_, cc, args, 3);
-      cls_dict_ = ((Type*)v_ptr(cls_))->dict;
+      // 不缓存 Type::dict：类型字典是可搬 T_DICT，def_class() 与后续 .def()/.ctor() 之间
+      // 若发生 GC，缓存的裸 Dict* 即悬垂。统一经 type()->dict 现取（Type 本身不搬）。
       // 娉ㄥ唽杩?builtins 骞剁粡鎸佷箙鏍硅〃淇濇椿
       dict_set_str(*e.vm_, e.vm_->builtins, pyl_str_c(*e.vm_, name), cls_);
       e.hold(cls_);
@@ -956,7 +957,7 @@ class Engine {
       eng_.reserve_keep_raw(1);  // 先预留：后续 push_back 不再分配
       void* box = new CtorBox{&eng_, type()};
       eng_.keep_member_box(box);
-      eng_.reg_on(cls_dict_, "__init__", thunk, box);
+      eng_.reg_on(type()->dict, "__init__", thunk, box);
       return *this;
     }
 
@@ -965,7 +966,7 @@ class Engine {
       eng_.reserve_keep_raw(1);
       void* box = member_box(fn, type());
       eng_.keep_member_box(box);  // 先登记属主：reg_on 内部有分配，OOM 长跳时晚登记即永久泄漏
-      eng_.reg_on(cls_dict_, mname, MemberThunk<T, Ret, Args...>::call, box);
+      eng_.reg_on(type()->dict, mname, MemberThunk<T, Ret, Args...>::call, box);
       return *this;
     }
     template <typename Ret, typename... Args>
@@ -973,7 +974,7 @@ class Engine {
       eng_.reserve_keep_raw(1);
       void* box = member_box(fn, type());
       eng_.keep_member_box(box);
-      eng_.reg_on(cls_dict_, mname, MemberThunkC<T, Ret, Args...>::call, box);
+      eng_.reg_on(type()->dict, mname, MemberThunkC<T, Ret, Args...>::call, box);
       return *this;
     }
 
@@ -983,7 +984,7 @@ class Engine {
       eng_.reserve_keep_raw(1);
       auto* box = member_box(field, type());
       eng_.keep_member_box(box);
-      // 到入 cls_dict_ 之间只有分配（驻留/dict_set_str）——不是 GC 点，无需挂根；字段先清（gc_alloc 不清零）
+      // 到入类字典之间只有分配（驻留/dict_set_str）——不是 GC 点，无需挂根；字段先清（gc_alloc 不清零）
       Native* n = (Native*)gc_alloc(*eng_.vm_, T_NATIVE, sizeof(Native));
       n->name = nullptr;
       n->fn = nullptr;
@@ -999,14 +1000,13 @@ class Engine {
       w->b = VAL_NONE;    // 无 setter
       w->c = VAL_NONE;    // 无 fdel（gc_alloc 不清零：四槽逐一写全）
       w->d = VAL_NONE;    // 无 doc
-      dict_set_str(*eng_.vm_, cls_dict_, pyl_str_c(*eng_.vm_, fname), v_ptrv(w));
+      dict_set_str(*eng_.vm_, type()->dict, pyl_str_c(*eng_.vm_, fname), v_ptrv(w));
       return *this;
     }
 
    private:
     Engine& eng_;
     Value cls_;
-    Dict* cls_dict_ = nullptr;
   };
 
   template <typename T>

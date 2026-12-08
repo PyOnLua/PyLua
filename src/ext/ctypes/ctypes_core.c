@@ -111,6 +111,10 @@ static void ct_clo_drain_dead(CtState* st);  // 定义在 CtClo 段（ffi_call �
 
 static void ct_state_free(void* p) {
   CtState* st = (CtState*)p;
+  if (!st) return;
+  // ffi_call 窗内延迟释放的闭包：VM 析构时 c_call_depth 必为 0，先排空再释放状态，
+  // 否则这些 CtClo + ffi_closure 永久泄漏（它们已不在 GC 盒里，没人再调 free 钩子）。
+  ct_clo_drain_dead(st);
   free(st->clo_free);
   free(st);
 }
@@ -276,6 +280,20 @@ static void ct_store_int(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v,
     *(uint64_t*)dst = u;
     return;
   }
+  if (kind == K_PTR || kind == K_CP) {
+    // 指针域必须先走宽读：>INT64_MAX 的高位地址在 as_int 就被拒（旧版 u64 回退是死代码）；
+    // 负值按二补码（as_int_u64 只收正域），与 CPython PyLong_AsVoidPtr 口径一致。
+    int64_t xs = api->as_int(vm, v, &ok);
+    if (ok) {
+      *(uintptr_t*)dst = (uintptr_t)xs;
+      return;
+    }
+    ok = 0;
+    uint64_t u = api->as_int_u64(vm, v, &ok);
+    if (!ok) ct_raise_arg(api, vm, "%s: bad pointer value", who);
+    *(uintptr_t*)dst = (uintptr_t)u;
+    return;
+  }
   int64_t x = api->as_int(vm, v, &ok);
   if (!ok) ct_raise_arg(api, vm, "%s: expected int", who);
   switch (kind) {
@@ -309,13 +327,6 @@ static void ct_store_int(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v,
         if (x > 0xFFFFFFFFll) ct_raise_arg(api, vm, "%s: wchar unit overflow %lld", who, (long long)x);
         *(uint32_t*)dst = (uint32_t)x;
       }
-      break;
-    }
-    case K_PTR: case K_CP: {
-      // 指针域：int48 快路径 + u64 全域（读回的指针值可超 int48？——用户态 <2^47 恒 int48；但统一走 u64 读以防万一）
-      uint64_t u = (x >= 0 && x <= INT64_MAX) ? (uint64_t)x : api->as_int_u64(vm, v, &ok);
-      if (!ok) ct_raise_arg(api, vm, "%s: bad pointer value", who);
-      *(uintptr_t*)dst = (uintptr_t)u;
       break;
     }
     default:
@@ -522,6 +533,7 @@ static pyl_value f_getfield(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   int64_t addr = ct_arg_int(api, vm, 0, "getfield");
   int64_t off = ct_arg_int(api, vm, 1, "getfield");
   int64_t kind = ct_arg_int(api, vm, 2, "getfield");
+  if (addr == 0) api->raise(vm, "getfield: null address");
   unsigned char* p = (unsigned char*)(uintptr_t)addr + off;
   switch (kind) {
     case K_I8: return api->new_int(vm, *(int8_t*)p);
@@ -569,6 +581,7 @@ static pyl_value f_setfield(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   int64_t addr = ct_arg_int(api, vm, 0, "setfield");
   int64_t off = ct_arg_int(api, vm, 1, "setfield");
   int64_t kind = ct_arg_int(api, vm, 2, "setfield");
+  if (addr == 0) api->raise(vm, "setfield: null address");
   unsigned char* p = (unsigned char*)(uintptr_t)addr + off;
   pyl_value v = api->arg(vm, 3);
   switch (kind) {
@@ -801,6 +814,8 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
         int64_t x = api->as_int(vm, a, &aok);
         if (!aok)
           CT_CALL_ARG_FAIL("call_function: arg %u expected buffer address", i);
+        if (x == 0)
+          CT_CALL_ARG_FAIL("call_function: arg %u null struct buffer address", i);
         badr = x;
       }
       av[i] = (void*)(uintptr_t)badr;
@@ -980,6 +995,7 @@ static pyl_value f_read_cstr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   int64_t addr = ct_arg_int(api, vm, 0, "read_cstr");
   int64_t mx = nargs == 2 ? ct_arg_int(api, vm, 1, "read_cstr") : (1 << 20);
   if (mx < 0 || mx > (1 << 28)) api->raise(vm, "read_cstr: bad max");
+  if (addr == 0) api->raise(vm, "read_cstr: null address");
   const char* s = (const char*)(uintptr_t)addr;
   size_t n = strnlen(s, (size_t)mx);
   return api->new_bytes(vm, s, n);
@@ -1308,11 +1324,12 @@ static int clo_root_cb(pyl_vm* vm, void* ud) {
   uint32_t reuse_slot = 0;
   int has_reuse;
   if (clo_roots == PYL_NONE) return 0;
-  // 清理该 VM 之前 GC 回收留下的空闲槽位并复用其中之一
+  // 清理该 VM 之前 GC 回收留下的空闲槽位并复用其中之一。注意：这里只清根表条目，
+  // 不能把其余空闲槽从 st->clo_free 弹出后丢掉——每轮 GC 释放 N 个闭包就永久损失 N-1 个槽位。
   has_reuse = ct_clo_free_pop(st, &reuse_slot);
   if (has_reuse) {
-    uint32_t extra = 0;
-    while (ct_clo_free_pop(st, &extra)) {
+    for (uint32_t i = 0; i < st->clo_free_n; i++) {
+      uint32_t extra = st->clo_free[i];
       int e2 = 0;
       api->setitem(vm, clo_roots, api->new_int(vm, (int64_t)extra), PYL_NONE, &e2);
     }
@@ -1557,6 +1574,7 @@ static pyl_value f_read_wstr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   int64_t addr = ct_arg_int(api, vm, 0, "read_wstr");
   int64_t mx = nargs == 2 ? ct_arg_int(api, vm, 1, "read_wstr") : (1 << 20);
   if (mx < 0 || mx > (1 << 24)) api->raise(vm, "read_wstr: bad max");
+  if (addr == 0) api->raise(vm, "read_wstr: null address");
   const wchar_t* w = (const wchar_t*)(uintptr_t)addr;
   int64_t len = ct_wstrlen(w, mx);
   size_t un = 0;
@@ -1591,11 +1609,13 @@ pyl_value pyl_module__ctypes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
       }
       st->clo_roots = PYL_NONE;  // 未初始化变量不得被当成句柄
     }
-    st->clo_roots = clo_roots;
+      st->clo_roots = clo_roots;
     api->handle_retain_slot(vm, &st->clo_roots);
   }
-  st->clo_free_n = 0;
-  api->module_set(vm, m, "_clo_roots", clo_roots);
+  // 不重置 st->clo_free_n：闭包 root_slot 是同一张 clo_roots 的下标，free 链与表同寿命；
+  // 重导入清空计数会把已回收槽位全部变成不可复用的 NONE 项（单调泄漏）。
+  // _clo_roots 也不暴露给脚本：持久句柄（handle_retain_slot）已保活，脚本可写会破坏闭包
+  // 回调的 callable/wrapper 绑定。
   api->module_set(vm, m, "ffi_version", api->new_function(vm, f_ffi_version, NULL));
   api->module_set(vm, m, "load_library", api->new_function(vm, f_load_library, NULL));
   api->module_set(vm, m, "find_symbol", api->new_function(vm, f_find_symbol, NULL));

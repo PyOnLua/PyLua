@@ -1175,9 +1175,17 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   bool reverse = false;
   Value keyf = VAL_NONE;
   if (kw) {
+    // kw 与 self 都在解析期间可能被搬走（reverse 的真值判定可跑 __bool__）：裸指针/裸 Value
+    // 不能跨该点使用，一律经根槽重取。
+    uint32_t roots0 = vm.co->roots_n;
+    uint32_t pkw = gc_pin(vm, v_ptrv(kw));
+    uint32_t pself = gc_pin(vm, MSELF);
     Value v;
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "reverse"), &v)) reverse = pyl_truthy(vm, v);
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "key"), &v)) keyf = v;
+    if (dict_get_str(vm, (Dict*)v_ptr(vm.co->roots[pkw]), pyl_str_c(vm, "reverse"), &v))
+      reverse = pyl_truthy(vm, v);
+    if (dict_get_str(vm, (Dict*)v_ptr(vm.co->roots[pkw]), pyl_str_c(vm, "key"), &v)) keyf = v;
+    l = (List*)v_ptr(vm.co->roots[pself]);
+    vm.co->roots_n = roots0;  // 解开临时根；keyf 到下一处 gc_pin 之间无重入
   }
   uint32_t sz = l->size;
   if (sz < 2) return VAL_NONE;
@@ -1423,6 +1431,10 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   as_dict(vm, MSELF, "update");       // 类型校验
   PinGuard pd(vm, MSELF);             // 目标 dict 跨键 __hash__ 重入：每轮从槽重取
   auto D = [&]() -> Dict* { return (Dict*)v_ptr(pd.get()); };
+  // kw 在位置实参处理期间也可能被搬走（dict_set 跑键 __hash__/__eq__）：整函数持根槽，
+  // 关键字分支一律从槽重取（旧版在 if (MNARG(1)) 之后才 pin，拿到的是旧地址）。
+  Value kwv = kw ? v_ptrv(kw) : VAL_NONE;
+  LocalPin lpk(vm, kwv);
   if (MNARG(1)) {  // 位置实参（映射/键值对序列）在前，关键字实参后应用（CPython dict.update 同序）
   Value src_v = MARG(1);
   // mappingproxy（类 __dict__ 视图）是映射：按底层字典（视图留在实参槽上保活）
@@ -1471,9 +1483,7 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   }  // MNARG(1) 位置实参分支收口
   // 关键字实参：与上面映射分支同款防重入（dict_set 跑键 __hash__/__eq__ 期间用户代码可改写 kw——逐条按位拷出钉住；遍历一律 esize）
-  if (kw) {
-    Value kwv = v_ptrv(kw);
-    LocalPin lpk(vm, kwv);  // 关键字字典本身跨键 __hash__ 重入：每轮重取
+  if (kwv != VAL_NONE) {
     for (uint32_t i = 0; i < ((Dict*)v_ptr(kwv))->esize; i++) {
       Dict* kwc = (Dict*)v_ptr(kwv);
       if (kwc->entries[i].k == VAL_UNDEF) continue;
@@ -1718,13 +1728,14 @@ static Value m_mv_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (m->ndim == 0) pyl_error(vm, EXC_TYPE, "invalid indexing of 0-dim memory");  // iter 同款
   if (m->ndim > 1)
     pyl_error(vm, EXC_NOT_IMPL, "multi-dimensional sub-views are not implemented");
-  Value want = MARG(1);
   uint32_t hit = 0;
-  for (uint32_t i = 0; i < m->len; i++) {
+  for (uint32_t i = 0; i < ((MemView*)v_ptr(MSELF))->len; i++) {
+    // pyl_eq 可跑用户 __eq__（搬迁 self 与 ARG(1)）：每轮从 MSELF/实参槽重取
+    m = (MemView*)v_ptr(MSELF);
     Value e = mv_unpack_one(vm, mv_elem1(m, (int64_t)i), m->fmt, m->itemsize);
-    if (pyl_eq(vm, e, want)) hit++;
+    if (pyl_eq(vm, e, MARG(1))) hit++;
     // __eq__ 重入可 release 本视图（data 已置空）——下轮先验活再取元素（悬垂读防线）
-    mv_check_live(vm, m);
+    mv_check_live(vm, (MemView*)v_ptr(MSELF));
   }
   return pyl_int(vm, hit);
 }
@@ -1739,22 +1750,26 @@ static Value m_mv_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs >= 3) {  // start（nargs 含 self：2=仅 value、3=value+start、4=+stop）
     if (!v_as_int64(vm, MARG(2), &st))
       pyl_error(vm, EXC_TYPE, "slice indices must be integers");
+    m = (MemView*)v_ptr(MSELF);  // __index__ 回调可能搬迁 self
     if (st < 0) st += (int64_t)m->len;
     if (st < 0) st = 0;
     if (st > (int64_t)m->len) st = (int64_t)m->len;
+    en = (int64_t)m->len;
   }
   if (nargs >= 4) {
     if (!v_as_int64(vm, MARG(3), &en))
       pyl_error(vm, EXC_TYPE, "slice indices must be integers");
+    m = (MemView*)v_ptr(MSELF);
     if (en < 0) en += (int64_t)m->len;
     if (en < 0) en = 0;
     if (en > (int64_t)m->len) en = (int64_t)m->len;
   }
-  Value want = MARG(1);
   for (int64_t i = st; i < en; i++) {
+    // 同 m_mv_count：pyl_eq 可搬迁 self/ARG(1)，每轮重取
+    m = (MemView*)v_ptr(MSELF);
     Value e = mv_unpack_one(vm, mv_elem1(m, i), m->fmt, m->itemsize);
-    if (pyl_eq(vm, e, want)) return pyl_int(vm, i);
-    mv_check_live(vm, m);  // 同 m_mv_count：重入释放后下轮先验活
+    if (pyl_eq(vm, e, MARG(1))) return pyl_int(vm, i);
+    mv_check_live(vm, (MemView*)v_ptr(MSELF));  // 同 m_mv_count：重入释放后下轮先验活
   }
   pyl_error(vm, EXC_VALUE, "memoryview.index(x): x not found");
 }
@@ -1935,28 +1950,34 @@ static Value m_tuple_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (MNARG(2)) {
     if (!v_as_int64(vm, MARG(2), &st))
       pyl_error(vm, EXC_TYPE, "slice indices must be integers or have an __index__ method");
+    t = (Tuple*)v_ptr(MSELF);  // __index__ 回调可能搬迁 self
     if (st < 0) st += t->len;
     if (st < 0) st = 0;
     if (st > (int64_t)t->len) st = t->len;
+    en = (int64_t)t->len;
   }
   if (MNARG(3)) {
     if (!v_as_int64(vm, MARG(3), &en))
       pyl_error(vm, EXC_TYPE, "slice indices must be integers or have an __index__ method");
+    t = (Tuple*)v_ptr(MSELF);
     if (en < 0) en += t->len;
     if (en < 0) en = 0;
     if (en > (int64_t)t->len) en = t->len;
   }
-  for (int64_t i = st; i < en; i++)  // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
+  for (int64_t i = st; i < en; i++) {
+    t = (Tuple*)v_ptr(MSELF);  // pyl_eq 可跑用户 __eq__（搬迁 self/MARG(1)）
     if (pyl_eq(vm, t->items[i], MARG(1))) return pyl_int(vm, i);
+  }
   pyl_error(vm, EXC_VALUE, "tuple.index(x): x not in tuple");
 }
 static Value m_tuple_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "count");
   (void)nargs;
-  Tuple* t = (Tuple*)v_ptr(MSELF);
   int64_t c = 0;
-  for (uint32_t i = 0; i < t->len; i++)  // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
+  for (uint32_t i = 0; i < ((Tuple*)v_ptr(MSELF))->len; i++) {
+    Tuple* t = (Tuple*)v_ptr(MSELF);  // 每轮重取：pyl_eq 的 __eq__ 可搬迁 tuple/实参
     if (pyl_eq(vm, t->items[i], MARG(1))) c++;
+  }
   return pyl_int(vm, c);
 }
 // 生成器辅助：从 builtins 取 GeneratorExit 类并构造实例
@@ -1985,15 +2006,15 @@ static Value m_dv_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   RootScope scope(vm);
   scope.pin(v_ptrv(v));
   Set* s = pyl_dictview_as_set(vm, v);   // 物化（返回前挂根，pyl.h 契约）
-  scope.pin(v_ptrv(s));
-  Value sv = v_ptrv(s);
+  // set 可搬：后面的 getiter/contains 都跑用户代码；sv 必须是槽真相而不是裸 Value 快照
+  RootScope::Slot sv = scope.slot(v_ptrv(s));
   bool dis = true;
   // 迭代器+当前元素双根（原 it / elem 两槽）：iternext 可分配（实例 __iter__/__next__）
   IterGuard ig(vm, vm.co->stack[args_base + 1]);  // 参数（ARG(0)=self）
   Value elem;
   while (true) {
     if (!ig.next(&elem)) break;
-    if (pyl_contains(vm, elem, sv)) { dis = false; break; }
+    if (pyl_contains(vm, elem, scope.get(sv))) { dis = false; break; }
   }
   return dis ? VAL_TRUE : VAL_FALSE;
 }
@@ -2847,6 +2868,7 @@ static Value m_bl_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   MNEED(1, "join");
   (void)nargs;
   Value self = MSELF;
+  bool self_is_ba = v_ptr(self)->tt == T_BYTEARRAY;  // 类型不变；先取，循环后不再解引用裸 self
   Rooted<Bytes*> sep(vm, pyl_new_bytes(vm, v_bl_data(self), v_bl_len(self)));
   IterGuard ig(vm, MARG(1));  // 迭代器+元素双根（生成器源跨 resume）
   Rooted<List*> parts(vm, pyl_new_list(vm));
@@ -2880,7 +2902,7 @@ static Value m_bl_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
     w += n;
   }
   b->size = w;
-  if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(b);
+  if (self_is_ba) return v_ptrv(b);
   return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
 }
 // 前缀/后缀判定（byte 单位窗；元素须 bytes 族——int/memoryview 不收，异于 find 族）
@@ -3455,9 +3477,11 @@ static Value slot_forward(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     case FW_BOOL: return v_truthy_raw(p) ? VAL_TRUE : VAL_FALSE;
     case FW_PAYLOAD: return p;
     case FW_REPR_NAMED: {
+      // self 可搬：pyl_repr 跑用户 __repr__（搬迁 GC），之后不得再读裸 Value；先取 Type*（不搬）
+      bool is_inst = v_is_ptr(self) && v_ptr(self)->tt == T_INSTANCE;
+      Type* st = is_inst ? ((Instance*)v_ptr(self))->type : nullptr;
       Str* r = pyl_repr(vm, p);
-      if (!v_is_ptr(self) || v_ptr(self)->tt != T_INSTANCE) return v_ptrv(r);
-      Type* st = ((Instance*)v_ptr(self))->type;
+      if (!is_inst) return v_ptrv(r);
       return v_ptrv(pyl_str_fmt(vm, "%s(%s)", st->name ? st->name->data : "?", r->data));
     }
     case FW_EQ: need(2); return pyl_eq(vm, p, payload_peer(vm, ARG(1), sd->kind)) ? VAL_TRUE : VAL_FALSE;

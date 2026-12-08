@@ -295,7 +295,9 @@ void gc_debug_validate(VM& vm, bool pre_sweep) {
   // 不会遍历该 holder，子对象被 sweep，entry 悬垂（016ee22 前 495 的 __cause__ 即此）。
   // 先于悬垂检查执行：本项是根因，悬垂只是后果。
   // 排除项：IC 槽（epoch 统一失效）、upvalue 的 slot*、协程栈（两者本身即根）。
-  {
+  // 记忆集容量不足（GC_F_REM_OVERFLOW）：登记缺失是已知且被兜底的（下轮 minor 改做全量
+  // 扫描/traverse 全部老年代 holder），不是写屏障不变式破裂——不得据此 abort。
+  if (!(g.arr_flags & GC_F_REM_OVERFLOW)) {
     auto in_rem = [&](GCObject* o) {
       for (uint32_t i = 0; i < g.rem_n; i++) if (g.remembered[i] == o) return true;
       for (uint32_t i = 0; i < g.rem2_n; i++) if (g.remembered2[i] == o) return true;

@@ -177,6 +177,26 @@ static pyl_value pair2(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, int err) {
   return l;
 }
 
+// fd → pair2（OOM longjmp 保护）：new_int/pair2 的分配失败会 longjmp，调用方刚建立的
+// socket 与 g_fams 登记必须在这里回滚（否则 fd 泄漏 + 家族表项悬挂）。
+typedef struct {
+  const pyl_ApiV1* api;
+  int64_t fd;
+  pyl_value out;
+} FdPairReq;
+static int fd_pair_cb(pyl_vm* vm, void* ud) {
+  FdPairReq* r = (FdPairReq*)ud;
+  r->out = pair2(r->api, vm, r->api->new_int(vm, r->fd), 0);
+  return 0;
+}
+static void sock_close_raw(sock_t s) {
+#ifdef _WIN32
+  closesocket(s);
+#else
+  close(s);
+#endif
+}
+
 // new_bytes 受保护：gc_alloc 的 OOM 是 longjmp，直接调用会让调用方刚 malloc 的 C 缓冲
 // 永久泄漏。失败时先跑 on_fail（释放缓冲）再原样重抛。
 typedef struct {
@@ -304,7 +324,16 @@ static pyl_value f_open(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
     setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
   }
 #endif
-  return pair2(api, vm, api->new_int(vm, (int64_t)(intptr_t)s), 0);
+  {
+    FdPairReq r = {api, (int64_t)(intptr_t)s, PYL_NONE};
+    pyl_value e = PYL_NONE;
+    if (api->pcall_native(vm, fd_pair_cb, &r, &e)) {
+      fam_del((int64_t)(intptr_t)s);
+      sock_close_raw(s);
+      api->raise_value(vm, e);
+    }
+    return r.out;
+  }
 }
 
 static pyl_value f_close(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
@@ -367,7 +396,16 @@ static pyl_value f_accept(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
     if (fam == 0) fam = sock_family(as_sock(fd));
     fam_set((int64_t)(intptr_t)c, fam);
   }
-  return pair2(api, vm, api->new_int(vm, (int64_t)(intptr_t)c), 0);
+  {
+    FdPairReq r = {api, (int64_t)(intptr_t)c, PYL_NONE};
+    pyl_value e = PYL_NONE;
+    if (api->pcall_native(vm, fd_pair_cb, &r, &e)) {
+      fam_del((int64_t)(intptr_t)c);
+      sock_close_raw(c);
+      api->raise_value(vm, e);
+    }
+    return r.out;
+  }
 }
 
 static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
@@ -409,9 +447,12 @@ static pyl_value f_send(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
   return pair2(api, vm, api->new_int(vm, sent), 0);
 }
 
+// 小包接收走栈缓冲：<=8KiB 无需 malloc，也没有 OOM longjmp 需要回滚的堆块
+#define SOCK_RECV_STACK 8192
 static pyl_value f_recv(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                         pyl_kw* kw, void* user) {
   int64_t fd, want;
+  char stackbuf[SOCK_RECV_STACK];
   char* buf;
   int got;
   (void)ab; (void)kw; (void)user;
@@ -419,17 +460,19 @@ static pyl_value f_recv(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
   fd = req_int(api, vm, 0);
   want = req_int(api, vm, 1);
   if (want < 0 || want > 64 * 1024 * 1024) api->raise(vm, "_socket.recv: bad size");
-  buf = (char*)malloc((size_t)want + 1);
+  buf = want <= (int64_t)sizeof(stackbuf) ? stackbuf : (char*)malloc((size_t)want + 1);
   if (!buf) api->raise(vm, "_socket.recv: out of memory");
   got = (int)recv(as_sock(fd), buf, (size_t)want, 0);
   if (got < 0) {
     int e = last_err();
-    free(buf);
+    if (buf != stackbuf) free(buf);
     return pair2(api, vm, PYL_NONE, e);
   }
   {
-    pyl_value b = new_bytes_protected(api, vm, buf, (size_t)got, free, buf);
-    free(buf);
+    // 栈缓冲没有 needs-free 的堆块：直接 new_bytes（OOM longjmp 无泄漏）
+    pyl_value b = buf == stackbuf ? api->new_bytes(vm, buf, (size_t)got)
+                                  : new_bytes_protected(api, vm, buf, (size_t)got, free, buf);
+    if (buf != stackbuf) free(buf);
     return pair2(api, vm, b, 0);
   }
 }
@@ -465,6 +508,7 @@ static pyl_value f_sendto(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
 static pyl_value f_recvfrom(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                             pyl_kw* kw, void* user) {
   int64_t fd, want;
+  char stackbuf[SOCK_RECV_STACK];
   char* buf;
   int got;
   struct sockaddr_storage ss;
@@ -477,21 +521,22 @@ static pyl_value f_recvfrom(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
   fd = req_int(api, vm, 0);
   want = req_int(api, vm, 1);
   if (want < 0 || want > 64 * 1024 * 1024) api->raise(vm, "_socket.recvfrom: bad size");
-  buf = (char*)malloc((size_t)want + 1);
+  buf = want <= (int64_t)sizeof(stackbuf) ? stackbuf : (char*)malloc((size_t)want + 1);
   if (!buf) api->raise(vm, "_socket.recvfrom: out of memory");
   memset(&ss, 0, sizeof ss);
   got = (int)recvfrom(as_sock(fd), buf, (size_t)want, 0, (struct sockaddr*)&ss, &sl);
   if (got < 0) {
     int e = last_err();
-    free(buf);
+    if (buf != stackbuf) free(buf);
     return pair2(api, vm, PYL_NONE, e);
   }
   host[0] = '\0';  // getnameinfo 失败时 host 仍未写：先置空，防 strlen 读未初始化栈
   port = 0;
   (void)format_addr((struct sockaddr*)&ss, sl, host, sizeof host, &port);
   {
-    pyl_value b = new_bytes_protected(api, vm, buf, (size_t)got, free, buf);
-    free(buf);
+    pyl_value b = buf == stackbuf ? api->new_bytes(vm, buf, (size_t)got)
+                                  : new_bytes_protected(api, vm, buf, (size_t)got, free, buf);
+    if (buf != stackbuf) free(buf);
     l = api->new_list(vm);
     api->list_push(vm, l, b);
   }
@@ -878,7 +923,11 @@ static pyl_value f_select(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
   if (api->type(vm, tv) != PYL_T_NONE) {
     int ok = 0;
     sec = api->as_float(vm, tv, &ok);
-    if (!ok || isnan(sec) || isinf(sec) || sec < 0.0 || sec > (double)LONG_MAX)
+    // LP64 的 (double)LONG_MAX 会向上舍入到 2^63：sec == 2^63 能过 > 检查，随后 (long)sec
+    // 有符号溢出 UB。2^63 本身可精确表示，故 64 位按 >= 2^63 拒绝；32 位 LONG_MAX 精确。
+    bool too_big = (sizeof(long) >= 8) ? (sec >= 9223372036854775808.0)
+                                       : (sec > (double)LONG_MAX);
+    if (!ok || isnan(sec) || isinf(sec) || sec < 0.0 || too_big)
       api->raise(vm, "_socket.select: bad timeout");
     tval.tv_sec = (long)sec;
     tval.tv_usec = (long)((sec - (double)tval.tv_sec) * 1000000.0 + 0.5);
@@ -893,7 +942,9 @@ static pyl_value f_select(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
     // Winsock 的 select 对全空 fd_set 直接 WSAEINVAL（即使 timeout=NULL）；CPython 同款
     // 语义：有超时按毫秒睡，无超时（None）永久阻塞。
     if (tp) {
-      DWORD ms = sec > (double)(UINT_MAX / 1000u) ? UINT_MAX : (DWORD)(sec * 1000.0);
+      // Win32 下 UINT_MAX == INFINITE：大而有限的超时绝不能映射成 INFINITE（永久挂死）
+      DWORD ms = sec > (double)((UINT_MAX - 1u) / 1000u) ? (UINT_MAX - 1u)
+                                                         : (DWORD)(sec * 1000.0);
       Sleep(ms);
     } else {
       Sleep(INFINITE);

@@ -80,7 +80,8 @@ struct Lexer {
   uint32_t outermost_open_line = 1;  // 该开括号所在行（诊断指向）
   uint16_t outermost_open_col = 1;   // 该开括号列（诊断指向）
   uint32_t col_origin = 0;        // 行 1 列号起点（BOM 长度，诊断用）
-  std::vector<uint32_t> line_starts;  // 各行首字节偏移（tok_col O(log 行数)，旧版每 token 回扫 O(行长)）
+  std::vector<uint32_t> line_starts;  // 各行首字节偏移（tok_col 增量前进；回退时二分）
+  uint32_t col_line = 0;          // tok_col 缓存：上次命中的行下标（pos 单调前进时 O(1) 摊销）
   bool at_line_start = true;
   bool last_was_newline = true;   // 逻辑行是否已结束
   std::string chunkname;

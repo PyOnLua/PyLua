@@ -1215,11 +1215,11 @@ static Value n_map(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value n_filter(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 2)
     pyl_error(vm, EXC_TYPE, "filter expected 2 arguments, got %d", nargs);
-  Value pred = ARG(0);  // None = 完整真值过滤（推进逻辑见 natiter_next）
   RootScope s(vm);
   Value it = pyl_getiter(vm, ARG(1));
   s.pin(it);  // getiter 可跑用户 __iter__——建 NatIter 前先挂根
-  return nat_make(vm, 2, 0, pred, VAL_NONE, 1, &it);
+  // pred 在 getiter 之后重取（同 n_sum）：__iter__ 可搬迁 ARG(0) 的旧拷贝。
+  return nat_make(vm, 2, 0, ARG(0), VAL_NONE, 1, &it);
 }
 
 static Value n_pow(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -2694,13 +2694,15 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // functools.reduce：f, iterable[, initializer]
 Value n_reduce(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 2);
+  RootScope scope(vm);
+  // 先建迭代器（可跑 __iter__/搬迁 GC），再从实参槽取 f/initializer——提前缓存的裸 Value
+  // 会指向 from-space 旧地址。
+  RootScope::Slot sit = scope.slot(pyl_getiter(vm, ARG(1)));
   Value f = ARG(0);
   Value acc = VAL_NONE;
   bool has_acc = false;
   if (nargs >= 3) { acc = ARG(2); has_acc = true; }
-  RootScope scope(vm);
   RootScope::Slot sf = scope.slot(f);  // f 也可搬（函数/可调用对象）；iternext 后从槽重取
-  RootScope::Slot sit = scope.slot(pyl_getiter(vm, ARG(1)));
   RootScope::Slot pin_acc = scope.slot(has_acc ? acc : VAL_NONE);  // 累加器槽：换值不换槽
   while (true) {
     Value v;
@@ -2744,6 +2746,10 @@ static Value n_delglobal(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value n_sorted(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NARGC(nargs, 1);
   Rooted<List*> l(vm, pyl_new_list(vm));  // 迭代源可为生成器：跨 resume 挂根
+  // kw 由调用方（precall/TAILCALL 的 PinGuard）保活，但本函数内是裸 Dict*：迭代源可跑用户
+  // __iter__/__next__ 触发 minor，dict 被复制后旧地址即悬垂。跨迭代一律从根槽重取。
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* { return v_is_ptr(pkw.get()) ? (Dict*)v_ptr(pkw.get()) : nullptr; };
   // 迭代器+当前元素双根：迭代器（容器源会现造 T_ITER / 脚本 __iter__ 亦现造）与当前元素在 next 之后可能仅存 C 局部
   IterGuard ig(vm, ARG(0));
   Value out;
@@ -2753,7 +2759,7 @@ static Value n_sorted(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   // l 仍钉着跨 sort 方法查找与调用（pyl_getattr 可分配、pyl_call_kw 跑用户代码）
   Value sortm = pyl_getattr(vm, v_ptrv(l), pyl_str_c(vm, "sort"));
-  pyl_call_kw(vm, sortm, nullptr, 0, kw);
+  pyl_call_kw(vm, sortm, nullptr, 0, KW());
   return v_ptrv(l);
 }
 // _count_elements(mapping, iterable)：脚本层逐元素 `d[x] = d.get(x,0)+1`是 1 次方法解析 + 2 次哈希查找
@@ -2790,7 +2796,7 @@ Value n_count_elements(VM& vm, uint32_t args_base, int nargs, Dict*) {  // 非 s
       dict_set(vm, pm, k, v_int48(1));  // 缺失直接放 1（CPython 缓存 fast_int 1 同义）
     }
   }
-  return mv;
+  return v_ptrv(pm.get());  // 返回根槽真相：迭代中键的 __hash__/__eq__ 可搬迁该 dict
 }
 // reversed：定宽内建序列（list/tuple/bytes/bytearray）返回**惰性**反向迭代器（下标从 len-1 递减，每次 O(1)）
 static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -2913,10 +2919,11 @@ static Value n_max(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 
 static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NARGC(nargs, 1);
-  Value acc = nargs >= 2 ? ARG(1) : pyl_int(vm, 0);
   RootScope scope(vm);
   Value it = pyl_getiter(vm, ARG(0)), v;
   LocalPin lpit(vm, it);  // 迭代器跨元素运算重入自动更新
+  // acc 必须压在 getiter 之后取：__iter__ 可触发搬迁 GC，之前缓存的 ARG(1) 会成旧地址。
+  Value acc = nargs >= 2 ? ARG(1) : v_int48(0);
   RootScope::Slot pin_acc = scope.slot(acc);  // 累加器槽：换值不换槽
   int mode = v_is_int(acc) ? 1 : (v_is_double(acc) ? 2 : 0);
   __int128 is = mode == 1 ? v_int(acc) : 0;
@@ -2993,10 +3000,15 @@ static Value n_all(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value n_zip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   bool strict = false;
-  if (kw && kw->esize) {
-    for (uint32_t i = 0; i < kw->esize; i++) {  // nogc: 键/值只读名与真值，不入新容器
-      if (kw->entries[i].k == VAL_UNDEF) continue;
-      Value k = kw->entries[i].k, kv = kw->entries[i].v;
+  // kw 由调用方保活但本函数持裸 Dict*：strict 的真值判定可跑 __bool__（搬迁 GC），
+  // 之后继续按旧 kw->entries 遍历即悬垂。跨判定从根槽重取。
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* { return v_is_ptr(pkw.get()) ? (Dict*)v_ptr(pkw.get()) : nullptr; };
+  if (KW() && KW()->esize) {
+    for (uint32_t i = 0; i < KW()->esize; i++) {  // nogc: 键/值只读名与真值，不入新容器
+      Dict* kwc = KW();
+      if (kwc->entries[i].k == VAL_UNDEF) continue;
+      Value k = kwc->entries[i].k, kv = kwc->entries[i].v;
       if (v_is_ptr(k) && v_ptr(k)->tt == T_STR && str_eq((Str*)v_ptr(k), pyl_str_c(vm, "strict"))) {
         strict = pyl_truthy(vm, kv);  // 非常规真值对象走 __bool__（CPython PyObject_IsTrue 同型）
       } else {

@@ -24,8 +24,6 @@ namespace pyl {
 static uint8_t g_white(VM& vm) { return vm.gc.current_white & 1; }
 static uint8_t g_other(VM& vm) { return (vm.gc.current_white ^ 1) & 1; }
 
-enum : uint8_t { GC_F_GRAY_OVERFLOW = 1, GC_F_REM_OVERFLOW = 2 };
-
 // GC 内部数组的统一扩容（冷路径，一律不内联）：容量倍增（0 → seed），走 vm.alloc_fn realloc。
 __attribute__((noinline)) static void* gc_arr_grow(VM& vm, void* arr, uint32_t cap,
                                                    uint32_t* ncap_out, size_t elemsz,
@@ -418,7 +416,8 @@ static void gc_trav_list(VM& vm, GCObject* o) {
 }
 static void gc_trav_dict(VM& vm, GCObject* o) {
   Dict* d = (Dict*)o;
-  for (uint32_t i = 0; i < d->esize; i++) {
+  // [0, head) 是删除留下的死前缀（插入恒追加在 esize、不会回填），无需判空遍历
+  for (uint32_t i = d->head; i < d->esize; i++) {
     if (d->entries[i].k == VAL_UNDEF) continue;
     gc_mark_value(vm, &d->entries[i].k);
     gc_mark_value(vm, &d->entries[i].v);
@@ -1123,7 +1122,11 @@ static void gc_prepare_finalizers(VM& vm, bool minor) {
     resurrected = true;
   };
   for (GCObject* o = g.objects; o && (!minor || !gc_is_old(o)); o = o->next) consider(o);
-  if (minor && g.nrs[0]) {  // semispace from-space 驻留者
+  // semispace 驻留者：minor 常态下 from-space 由本轮收口释放；major 时 nursery 也可能非空
+  // （MoveFreeze/no_move 下 gc_minor_impl(full) 只复位颜色、原址保留）。此时 dying 的
+  // __del__ 实例若不在这里复活/入队，sweep_full 会先释放其非搬迁子对象（shape/type/slots），
+  // 下一轮 minor 再按 from-space 扫描并复活该实例时即遍历悬垂指针。故只要 nursery 非空就扫。
+  if (g.nrs[0] && g.nrs_used[g.nrs_active] > 0) {
     uint8_t* p = g.nrs[g.nrs_active];
     uint8_t* end = p + g.nrs_used[g.nrs_active];
     while (p < end) {
@@ -1933,6 +1936,11 @@ void gc_update_thresholds(VM& vm) {
   g.minor_threshold = th;
   uint32_t fill = g.nursery_fill_pct ? g.nursery_fill_pct : 90;
   g.nursery_trigger = (g.nrs[0] && g.nrs_cap) ? g.nrs_cap * fill / 100 : 0;
+  // payload 触发线：外置载荷没有对象头，必须独立成线（见 GC::payload_trigger 注释）。
+  uint64_t pt = (uint64_t)g.payload_bytes +
+                (uint64_t)((__int128)g.payload_bytes * pct / 100);
+  if (pt < 1024 * 1024) pt = 1024 * 1024;
+  g.payload_trigger = (size_t)pt;
 }
 
 static bool gc_minor_due(VM& vm) {
@@ -1940,6 +1948,7 @@ static bool gc_minor_due(VM& vm) {
   if (g.young_bytes > g.minor_threshold) return true;
   if (g.nursery_trigger && g.nrs[0] &&
       g.nrs_used[g.nrs_active] >= g.nursery_trigger) return true;
+  if (g.payload_bytes > g.payload_trigger) return true;  // 大载荷短命容器（无对象头）
   return false;
 }
 
@@ -2211,9 +2220,12 @@ static void gc_minor_impl(VM& vm, bool full) {
     // 避免“minor 依赖记忆集”在全量入口误收未登记的 OLD→幼年边。
     if (g.copy_allowed) {
       gc_fix_weakref_referents(vm);
+      // 弱引用清空必须先于终结复活（CPython subtype_dealloc：ClearWeakRefs 在 __del__ 之前）。
+      // 反序时 gc_prepare_finalizers_nursery 先把垂死实例复制成存活，随后 gc_clear_weakrefs
+      // 看到 referent 已不 dying → 弱引用永不清空/回调不触发（与常态 minor 顺序也不一致）。
+      gc_clear_weakrefs(vm, true);
       // 幼年可搬实例必须在 nursery 收口前复活/入队：收口会释放 from-space 的 payload
       gc_prepare_finalizers_nursery(vm);
-      gc_clear_weakrefs(vm, true);
       gc_detach_dead_memviews(vm, true);
       gc_nursery_finish(vm);
     } else {

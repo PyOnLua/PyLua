@@ -446,8 +446,8 @@ static Value mm_prod(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs >= 2) start = ARG(1);
   else mm_kw_value(vm, kw, "start", &start);
   RootScope scope(vm);
+  RootScope::Slot sacc = scope.slot(start);  // 先钉：getiter 可跑 __iter__（搬迁 GC）
   RootScope::Slot sit = scope.slot(pyl_getiter(vm, ARG(0)));
-  RootScope::Slot sacc = scope.slot(start);
   Value v;
   while (true) {
     if (!pyl_iternext(vm, scope.get(sit), &v)) break;
