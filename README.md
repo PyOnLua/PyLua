@@ -60,7 +60,7 @@ print(name |> (lambda s: s.upper()), describe(Circle(2)))
 - **指令集与分发**：`op(7)+A(8)+k(1)+B(8)+C(8)`，共 **85 条指令**（含显式 `OP_SAFEPOINT`）；支持尾调用优化、`pyluac -o` 输出 `.plc`（v18 明文 / v19 XTEA 加密）以及 `.plz` 归档单文件分发（源码 / `.plc` / `.pil` / 数据共容）。
 - **对象与语法**：C3 多继承、`metaclass`、魔术方法、`@property`/`@classmethod`/`@staticmethod`、PEP 649 惰性注解、PEP 695 类型参数与类型别名、f-string、`match`/`case`、`async`/`await`（无栈事件循环 + 内置 IOCP/epoll/kqueue 异步 I/O）、多 VM 线程（`threads`）、以及空安全（`?.`/`??.`/`??`）与管道（`|>`）语法扩展。
 - **标准库**：三层架构——原生模块/内核（`math` `time` `sys` `json` `gc` `serialize` `weakref` `zlib` `array` 及 `_os` `_re` `_random` `_decimal` `_base64` `_csv` `_locale` `_cProfile` `_functools` `_collections`）、`stdlib/` 懒载脚本模块（顶层模块 + `_prelude.pyl` + `email/html/http/urllib/xml/db/debugger` 包；数据库有 `sqlite3`、`dbapi`、对齐 PyPI 包 `mariadb` 接口的 `mariadb` 驱动，以及原生低层 `_psycopg`）、外置扩展插件 `_ctypes`/`_socket`/`_ssl`/`pyexpat`/`_sqlite3`/`_mariadb`/`_psycopg`/`_complex`/`_hashlib`/`_aes_gcm_siv`（均为 `.pil`，按需运行期加载）。
-- **宿主嵌入与扩展**：`src/host/pylua_api.h` 提供 C++20 `pylua::Engine`（`def`/`def_class`/`try_call`/`call_async`/`hold`），`./build.sh` 自动产出 `build/embed-kit/`；二进制扩展插件走纯 C99 `pyl_ApiV1` ABI v7（`src/host/pylua_ext.h`，`gc_poll` + 栈式根作用域 `roots_mark/roots_push/roots_release`；v7 最终布局已删除 pin/unpin，旧 .pil 须重编）。
+- **宿主嵌入与扩展**：`src/host/pylua_api.h` 提供 C++20 `pylua::Engine`（`def`/`def_class`/`try_call`/`call_async`/`hold`），`./build.sh` 自动产出 `build/embed-kit/`；二进制扩展插件走纯 C99 `pyl_ApiV1` ABI v8（`src/host/pylua_ext.h`，70 槽；`pyl_value` 为“立即数或句柄”，句柄即 GC 根，跨调用保存用 `handle_retain_slot`/`handle_release`；v7 的 `roots_*` 保留为 no-op，旧 .pil 须按 v8 头重编）。
 
 ## 仓库目录
 

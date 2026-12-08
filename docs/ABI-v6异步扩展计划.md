@@ -1,6 +1,6 @@
 # ABI v6 实施计划：asyncio L1 事件桥 + 8 个通用槽
 
-> **布局提示（2026-12-05）**：ABI v7 最终布局已删除 `pin/unpin`、把 v2–v6 全部槽前移 2 位（版本号仍 7，62 函数槽），并新增 `roots_mark/roots_push/roots_release`；本文中的“60 槽/17 槽”、`api->pin` 契约与 `v6_slots` 计数是当时状态。当前表结构与 aio 根契约见 [插件开发](插件开发.md) §2/§2.5、[精确根与safepoint](精确根与safepoint.md) §3.3。
+> **历史文档（槽位状态已过时）**：当前 ABI 为 **v8**（70 槽，句柄层）。本文的“60 槽/17 槽”、`api->pin` 契约与 `v6_slots` 计数只反映当时布局；v7 删除了 pin/unpin 并加 `gc_poll`/`roots_*`，v8 又把 `pyl_value` 改为句柄（`roots_*` 变 no-op）。当前表结构与 aio 契约见 [插件开发](插件开发.md) §2/§2.5、[精确根与safepoint](精确根与safepoint.md) §3.3。
 
 > 状态：**已实施并提交（2026-12-05）**；本文门禁数字（suite 414/0、tests 34001/0 等）是当时的基线，后续 ABI v7 最终布局已重排槽位并删除 `pin/unpin`（见上方布局提示）。`build.sh release` / `tests/ext` 门禁当时均通过。
 > 关联：[ABI-v5扩展计划.md](ABI-v5扩展计划.md)（表尾追加 / `struct_size` 探测范式）、[DB-API设计.md](DB-API设计.md)、[插件开发.md](插件开发.md)、[已知问题.md](已知问题.md)、psycopg 驱动轮（`.zcode/plans/plan-sess_0496fc63-*.md`）。
@@ -192,19 +192,6 @@ vm_destroy:      ts_note_vm_destroy → pyl_aio_destroy(清 ready/posts, wake.cl
 
 ---
 
-## 6. 实施步骤（每步独立可验收）
-
-| 步 | 内容 | 文件 | 验收 |
-|---|---|---|---|
-| A | ABI 头：版本 6、17 槽（8 aio + 8 通用 + aio_watch_cb）、`PYL_AIO_*` 宏；`pylua_ext.h` 注释写清线程/owner/pin 契约 | `src/host/pylua_ext.h` | 全量编译；旧 `.pil` 加载与套件不回归；`abi_version==6` |
-| B | 内核就绪表 + 事件 status 3/4 + `aio_pending` 口径 + `pyl_aio_watch/unwatch/release_owner`；POSIX 入 `FdEntry`，Windows `WSAPoll` | `src/core/aio.cpp`、`src/pyl.h` | `build/tests` 全绿；POSIX/Windows 各手工探针（脚本直调内建） |
-| C | `x_aio_*` 8 槽 + 通用 8 槽实现（含 `VM.ext_self` 分发点接线）+ 表尾挂齐；`__aio_watch/__aio_unwatch/__aio_set_running` 内建 | `src/runtime/loadlib.cpp`、`src/core/object.cpp`、`src/core/repr.cpp`、`src/runtime/runtime.cpp:3551-3560` 附近 | `tests/suite/602` 原样通过（add_reader 语义不变）+ 610；612 的 8 槽探针 |
-| D | 邮箱 + 唤醒：`AioWake.posts`、`pyl_aio_post/drain_posts`、`__aio_drain_posts`；`_run_once` 顶部排空 | `src/core/aio.cpp`、`src/runtime/runtime.cpp`、`stdlib/asyncio.pyl` | 611（后台线程唤醒延迟 < 100ms；回调异常口径） |
-| E | owner 收口：`gc_free_plugin` 调 `pyl_aio_release_owner`；销毁顺序回归 | `src/core/gc.cpp:1309` | 612（GC 后旧 fd 事件静默、`vm_destroy` 有在途登记不崩） |
-| F | 文档 + 全量门禁 + MIMALLOC 两档 | `docs/*`、`build.sh check` | 见第 8 节 |
-
----
-
 ## 7. 版本与兼容
 
 - `PYL_ABI_VERSION` = 6；`pyl_ApiV1` 只在表尾追加，v1–v5 结构体的偏移不变。
@@ -214,48 +201,16 @@ vm_destroy:      ts_note_vm_destroy → pyl_aio_destroy(清 ready/posts, wake.cl
 
 ---
 
-## 8. 测试
+## 8. 测试与验收
 
-- `tests/ext/testext.c` 增补 v6 导出（未新建 `aioext.c`，见执行偏差⑧）：`v6_slots`（17 槽非空计数）、`v6_watch/v6_watch_flags/unwatch`、`v6_probe`（`arm` 就绪回调 + 真实线程 `aio_post`/`aio_wake`）、`v6_selfbox/is_mine/self_outside`、`v6_find/kwargs/call_kw/repr/isinstance/type_name`。
-- `tests/suite/610_asyncio_native_watch`：读/写就绪触发、`remove_*` 后静默、与在途 `sock_recv` 并存、>63 fd、纯登记无定时器不报 deadlock、fd 被关后事件不崩。
-- `tests/suite/611_asyncio_native_post`：后台线程唤醒 < 100ms（验证无 2ms 封顶）、回调 `arg(0)` 取到 payload、回调抛错按循环顶层口径、循环退出后到达的 post 被丢弃。
-- `tests/suite/612_abi_v6_async`：`abi_version==6` 且 17 槽非空；watch 在对象 GC 后自动摘除；`vm_destroy` 时有在途登记/排队 post 不崩；`aio_watch` 对非 socket（Windows）返回 -1；8 个通用槽——`self_value` 钩子内非 None / 钩子外 None、`find_global` 取 builtins 与模块类及缺失语义、`kwargs` 透传、`pcall_kw` 关键字调用、`repr_value` 对抛错对象返回 `*err=1`、`isinstance` 命中/未命中与抛错、`plugin_self` 同 hooks 取到 self / 异 hooks 与普通值返回 0、`type_name` 对插件类型/实例/内建三种取值。
-- `tests/suite/615_asyncio_watch_cb`（修复轮）：`aio_watch_cb` 回调在循环线程执行、token 经 `arg(0)` 送达、回调内 `aio_unwatch`；无回调登记默认 one-shot 自动摘除；`PYL_AIO_LEVEL` 保持登记；回调登记随 owner GC 自动摘除。
-- 回归：`tests/suite` 全量、`build/tests` 计数不变、`build.sh check`、`MIMALLOC=1` 两档、`tests/ext` 手工跑。
-- 既有约束：每个特性/修复都必须有入库用例；不可自动化项逐条说明原因（见 [已知问题.md](已知问题.md) 体例）。
-
----
-
-## 9. 文档同步
-
-- `docs/插件开发.md` §5：新增"asyncio 事件桥"小节（8 槽、owner 契约、pin 契约、唯一跨线程豁免）与"通用 8 槽"小节（`self_value/find_global/pcall_kw/kwargs/repr_value/isinstance/plugin_self/type_name`）。
-- `docs/已知问题.md`：删"2ms 降级"条；改 `select` 边界条（aio 不再依赖 `_socket.pil` 的 select）；新增"Windows 管道/非 socket HANDLE 不支持"。
-- `docs/标准库说明.md`：asyncio 就绪层依赖改为宿主内建。
-- `docs/psycopg驱动设计.md`（若届时已落）：标注就绪层可选原生实现。
-- 本文件：实施后补"执行偏差"段（照 `ABI-v5扩展计划.md` 首部体例）。
-
----
-
-## 10. 工作量（估算）
-
-| 项 | 量 |
-|---|---|
-| ABI 头 + 注释 | ~80 行 |
-| 内核（POSIX 就绪表 + Windows WSAPoll + 邮箱 + owner + 销毁） | 650–900 行 C++ |
-| `loadlib.cpp` 8 槽 + 内建 | ~180 行 |
-| 通用 8 槽（`self_value` 分发点接线 + 7 个包装） | ~200 行（含 `object.cpp`/`repr.cpp`/`loadlib.cpp` 十余处置位） |
-| `asyncio.pyl` | 净减 ~90 行 |
-| 测试插件 + 3 个套件 | ~350 行 |
-| 文档 | ~120 行 |
-
----
+已按 §7 版本契约完成；回归用例与门禁见 [插件开发](插件开发.md) §2 末与 git 历史（612/615）。
 
 ## 11. 风险与已知限制
 
 1. **Windows 混合模式**（IOCP 在途 + 就绪登记并存）仍是短轮询；只在同时用 `__net_*` 与插件就绪时出现，记入已知问题。二期可加 poller 线程把就绪 post 进 IOCP。
 2. **WSAPoll 的 `POLLNVAL`**（socket 已被对方关闭）→ 摘除该登记并发 `status=2` 错误事件，避免循环里空转报错。
 3. **电平触发的事件量**：单次 poll 内去重是必须的，否则可读 fd 每轮生成事件、`_ready` 无界增长。
-4. **跨线程契约**：`aio_post` 的 payload 由宿主队列自持有根；跨线程只传 `PYL_NONE`/int token；对象释放后才到达的 post/事件属插件契约违约（与 threads 模块同口径，文档写明）。
+4. **跨线程契约**：`aio_post` 的 payload 由宿主队列自持有根（v8 起 payload 是句柄：脚本值须先 `handle_retain` 升级为持久句柄，或只传立即数）；跨线程只传 `PYL_NONE`/int token 或已持久化句柄；对象释放后才到达的 post/事件属插件契约违约（与 threads 模块同口径，文档写明）。
 5. **SOCKET 宽度**：`fd` 沿用 `int`（与 `__net_*` 一致）；64 位 `SOCKET` 超 `INT_MAX` 的场景不做承诺。
 6. **POSIX `select` 后备后端**（`AIO_BACKEND_SELECT`）：就绪表也受 `FD_SETSIZE` 限制；该后端本就只作兜底。
 

@@ -121,6 +121,12 @@ large_obj_max = clamp(nursery_size / 16, 4 KiB, 16 KiB)
 | `resize_count` | 成功安装 pending pair 的次数 |
 | `last_resize_reason` | `none/manual/grow/shrink/off/deferred/oom` |
 | `survivor_bytes` | 上一轮复制到 to-space 的字节 |
+| `minor_count` / `moved` / `promoted` | 累计 minor 次数 / 复制字节 / 晋升字节 |
+| `remembered` | 记忆集条目数（t1 + t2） |
+| `payload_bytes` / `payload_peak` | 容器载荷记账字节 / 峰值（list items、dict entries+index、bytearray/array、instance slots、shape edges、lru slots） |
+| `pool_outstanding` / `pool_slabs` | payload 块池在用的块数 / 已分配 slab 数 |
+| `co_scanned` / `co_skipped` / `co_stack_bytes` | 本轮扫描/跳过的协程数、登记协程栈总字节（脏位跳扫见 [内存管理](内存管理.md) §2.2） |
+| `minor_threshold` / `nursery_trigger` | safepoint 快判缓存的两个阈值（`young_threshold` 与 `minor_threshold` 同源） |
 | `old_bytes` | 老年代字节（两次 major 之间含已死未清扫对象，是上界） |
 | `old_limit` / `old_limit_hits` | 软上限与触发次数 |
 | `minor_frac_pct` / `stepmul_pct` / `nursery_fill_pct` | 当前触发参数 |

@@ -4,6 +4,7 @@
 
 - 纯头文件，C++11 起可用；建议与宿主同一纪律编译：`-fno-exceptions -fno-rtti`。
 - 全部实现只走公共 ABI：`roots_mark/roots_push/roots_release/getiter/iternext/raise_value`。
+- **ABI v8 起 `roots_*` 为 no-op**（`pyl_value` 是句柄，句柄本身即根）：本头件的 `PinGuard`/`RootScope`/`RootFrame` 仍可编译、仍保持原有的配对语义，但不再产生额外的根；跨调用持久化改用 `handle_retain_slot` / `handle_release`（§9）。
 - **不接入宿主的 longjmp 清理链**——异常路径的纪律见 §7。
 
 ---
@@ -43,7 +44,7 @@ pylua::PinGuard pg(api, vm, value);      // 构造即 roots_mark + roots_push
 pg.rebind(new_value);                    // release 到本守卫 mark 再 push（LIFO：须为最新根）
 ```
 
-对应宿主 `pyl.h` 的 `PinGuard`。适用场景：一个值要跨"可能执行用户代码"的调用继续使用。
+对应宿主 `pyl.h` 的 `PinGuard`。适用场景：一个值要跨"可能执行用户代码"的调用继续使用。**v8 起底层 `roots_*` 为 no-op**：句柄在帧内本就稳定，本类仅为旧代码兼容保留。
 
 ## 3. RootScope — 一组不再变的根（keep）
 
@@ -57,7 +58,7 @@ roots.release_all();                           // 提前截断（析构时也会
 
 对应宿主 `RootScope::keep`。`keep` 只是 `roots_push`：不会失败返回，OOM 走宿主 longjmp（落点回退水位）。
 
-## 3.1 RootFrame — 批量根帧（ABI v7 表尾）
+## 3.1 RootFrame — 批量根帧（ABI v7 表尾；v8 起 no-op）
 
 ```cpp
 pylua::RootFrame rf(api, vm);              // = RootScope：构造 roots_mark
@@ -88,7 +89,7 @@ while (ig.next(&v)) {           // 触发脚本 __next__；迭代器与当前元
 | `int iternext(vm, it, Value* out, int* err)` | `1` = 产出；`0` = 耗尽；`-1` = 出错（`*err=1`，`*out` 为异常对象） |
 
 - 需要"不抛、按错误返回"时直接调槽（保护式）；需要迭代错误穿透到脚本时用 `IterGuard`（它会 `raise_value`）。
-- 迭代器与当前元素是插件 C 局部的值，存活靠根作用域（`IterGuard` 内部即 mark/push/release 两段作用域）；手写循环可参考 `PinGuard` + `iternext`（见 `tests/ext/testcxx.cpp` 的 `rebind_scan`）。
+- 迭代器与当前元素是插件 C 局部的值：v8 下它们是句柄，调用帧内稳定；跨调用/结构体持有用 `handle_retain_slot`。`IterGuard` 内部仍按旧根作用域配对（v8 为 no-op），手写循环可参考 `tests/ext/testcxx.cpp` 的 `rebind_scan`。
 
 ## 5. RawBufOwner — malloc 缓冲属主
 
@@ -121,11 +122,11 @@ pylua::CxxGuard<State> guard(st);   // 出作用域调用 st->~State()
 
 ## 7. 长期纪律（必读）
 
-1. **longjmp 会跳过所有守卫析构**。`api->raise` / `raise_value` / `raise_exception` 以及宿主在钩子内报错（TypeError/KeyError/AttributeError）都是 longjmp；本头件的根栈由外层调度循环的落点按水位恢复统一回收，但 `free`/`~T()` 不会执行。
+1. **longjmp 会跳过所有守卫析构**。`api->raise` / `raise_value` / `raise_exception` 以及宿主在钩子内报错（TypeError/KeyError/AttributeError）都是 longjmp；v8 下临时句柄由外层调度循环的落点按句柄帧水位统一截断（不再有根栈水位），但 `free`/`~T()`/`handle_release` 不会自动执行。
 2. 需要在抛错路径释放 `malloc`/句柄/锁时，把整段包进 `api->pcall_native`：其落点内做清理，再 `raise_value` 重抛。
 3. 守卫不是宿主清理链的替代：它们只解决"正常作用域退出"与"根水位配对"。
 4. 插件编译建议 `-fno-exceptions -fno-rtti`（与宿主边界一致）。`-fno-exceptions` 下标准库容器 OOM 的行为是 abort，不是 `MemoryError`；本头件不用容器（根作用域走宿主根栈）。
-5. 插件对象 `self` 若要持脚本值，必须同时提供 `pyl_obj_hooks.mark` 并在写入后 `api->barrier(v)`；守卫不替代 mark。
+5. 插件对象 `self` 若要持脚本值，必须提供 `mark_slots`（或旧 `mark`）并在写入后 `api->barrier(v)`；守卫不替代 mark。
 
 ---
 
@@ -140,3 +141,27 @@ pylua::CxxGuard<State> guard(st);   // 出作用域调用 st->~State()
 | `pylua::CxxGuard<T>` | `CxxGuard<T>` | 只在作用域出口调析构；不注册宿主 longjmp 清理链 |
 
 测试：`tests/suite/587_abi_v5_iter_cxx.pyl`、`tests/ext/testcxx.cpp`、`tests/ext/main.pyl` 的 `abi v5 iter gate`。
+
+## 9. v8 句柄生命周期（替代根作用域）
+
+```c
+/* 帧内：临时句柄随函数返回自动作废，无需释放 */
+pyl_value v = api->new_list(vm);
+
+/* 存进结构体字段 / 跨调用保存：就地升级为持久句柄 */
+struct MyState { pyl_value buf; } st;
+st.buf = v;
+if (api->handle_retain_slot(vm, &st.buf)) { /* 1 = 发生了升级 */ }
+
+/* 比较 / 身份 / 内容复制（跨搬迁有效） */
+if (api->handle_same(vm, a, b)) { ... }
+uint64_t id = api->handle_identity(vm, v);
+size_t need = api->str_copy(vm, s, nullptr, 0);   /* cap 不足返回所需长度 */
+
+/* 清理钩子 / 显式释放（不得在 free 钩子里调 VM API，见 pyl_obj_hooks 契约） */
+api->handle_release(vm, st.buf);
+```
+
+- 立即数（None/True/False/int48/double）不是句柄，`handle_*` 原样返回/忽略。
+- 跨线程只允许立即数与已持久化的句柄；`aio_post` 的 payload 为脚本值时先 `handle_retain`。
+- `roots_mark/push/release` 为 no-op，仅保留旧插件可编译；不要再为新代码设计根作用域。

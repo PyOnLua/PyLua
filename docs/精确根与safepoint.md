@@ -1,7 +1,7 @@
 # 精确根与显式 Safepoint
 
-> 分支：`newvm`（2026-12-05）
-> 状态：已按“无兼容负担”实现；旧 keep 表与相关水位 API 已删除。
+> 分支：`newgc`（2026-12-05 起；2026-12-08 复核）
+> 状态：已实现；旧 keep 表与相关水位 API 已删除。插件 ABI 当前为 **v8**（`pyl_value` = 立即数或句柄，句柄即根）。
 > 相关：[内存管理](内存管理.md) · [技术方案](../技术方案.md) · [字节码规范](字节码规范.md)
 
 ---
@@ -60,11 +60,11 @@ using HandleScope = RootScope;   // roots_n 水位 + LIFO 收口
 
 ### 3.1 字节码层
 
-- 新增 `OP_SAFEPOINT`（`OP_COUNT` 85），无操作数。
+- 新增 `OP_SAFEPOINT`（操作码 84；当前 `OP_COUNT` = 88），无操作数。
 - `codegen` 在**调用点/批量分配点**自动发射：
   `CALL` / `CALL_LIST` / `TAILCALL`、`NEWLIST` / `NEWTUPLE` / `NEWDICT` / `NEWSET`、
   `LIST_APPEND` / `DICT_INSERT` / `SET_INSERT` / `SETKWDEF`、`CLOSURE`、`CONCAT`。
-- **回边 poll** 是 `JMP(back)` / `FORLOOP` 的指令属性：解释器只在 `oom_pending || stress || young_bytes > 256KB` 时调 `gc_safepoint`。
+- **回边 poll** 是 `JMP(back)` / `FORLOOP` 的指令属性：解释器只在 `gc_due(vm)` 为真时调 `gc_safepoint`——判定用 GC 侧缓存的 `minor_threshold`/`nursery_trigger`（`young_bytes`、semispace 填充、增量周期、stress/OOM、终结队列、老年代软上限等），热路径不重算阈值。
 
 ### 3.2 解释器
 
@@ -75,10 +75,10 @@ using HandleScope = RootScope;   // roots_n 水位 + LIFO 收口
 ### 3.3 native / 宿主
 
 - `pyl_gc_poll(VM&)`：native/宿主长循环每 N 次迭代调用一次。
-- `.pil` ABI v7 新增 `api->gc_poll(pyl_vm*)`；表尾为 `api->roots_mark(vm)` / `api->roots_push(vm, v)` / `api->roots_release(vm, mark)`（栈式根作用域；v7 最终布局已删除旧 pin/unpin 两槽，全部槽前移 2 位，旧 .pil 须重编）。
-- 插件分发入口（`ext_trampoline` / `pyl_ext_plugin_call` / `invoke_ext_cb`）在进入前把 `VM::ext_roots_floor` 置为当前 `roots_n`，正常与 longjmp 落点恢复；`roots_release` 把 mark 双向夹紧到 `[ext_roots_floor, roots_n]`，插件无法释放宿主入口以下的根。
+- `.pil` ABI 当前 **v8**（`PYL_ABI_VERSION 8`，共 70 个函数槽）：`pyl_value` 改为“立即数或句柄”，对象值一律经 per-VM 句柄表，**句柄本身即根**、搬迁时就地更新；临时句柄属于当前 native/插件调用帧，跨调用保存用 `handle_retain` / `handle_retain_slot` 升级为持久句柄，`handle_release` 释放；`roots_mark/roots_push/roots_release` 自 v8 起保留为 no-op（旧调用点可继续编译）。另有 `handle_same` / `handle_identity` / `str_copy` / `bytes_copy`。加载期只按 `pyl_abi_version` 把关（`> 宿主版本` 拒绝），旧 `.pil` 必须按 v8 头重编。
+- 插件分发入口（`ext_trampoline` / `pyl_ext_plugin_call` / `invoke_ext_cb`）在进入前把 `VM::ext_roots_floor` 置为当前 `roots_n`，正常与 longjmp 落点恢复；`roots_release` 把 mark 双向夹紧到 `[ext_roots_floor, roots_n]`（v8 下为 no-op，阈值契约仍保留给旧插件）。
 - `aio_post` 队列 payload 由 `pyl_aio_mark_posts` 在 GC 标记期枚举（持 `AioWake::m`，回调只 `gc_mark_value`，禁分配/禁 VM API）；drain 弹出时 `invoke_ext_cb` 先把 payload 压栈成根。
-- `src/host/pylua_ext.hpp` 提供 C++ `RootFrame`（= `RootScope`，基于 roots_mark/push/release）以及 `PinGuard`/`RootScope`/`IterGuard`；都不接入宿主 longjmp 清理链。
+- `src/host/pylua_ext.hpp` 提供 C++ `RootFrame`（= `RootScope`）、`PinGuard`/`RootScope`/`IterGuard` 与句柄封装；都不接入宿主 longjmp 清理链。
 - `Engine::gc_poll()` 作为宿主便捷入口。
 
 ### 3.4 静态门禁
@@ -121,37 +121,16 @@ using HandleScope = RootScope;   // roots_n 水位 + LIFO 收口
 
 - `gc_alloc`/`pyl_new_*` 返回后，若在下一个 safepoint 前没有写入 `stack`/`roots`，对象可能被回收。
 - 长循环 native 代码必须显式 `pyl_gc_poll`；否则内存只增不减（不再有 keep 表的隐式回收窗口）。
-- 旧 `.plc`（指令 0–83）仍可加载，但调用/批量分配前没有 `OP_SAFEPOINT`，只依赖解释器兜底检查；按新契约应重新编译以携带显式 safepoint（本分支无兼容负担）。
-- 旧 `.pil`（ABI v6 以及 ABI v7 删除 pin/unpin 之前的布局）不再兼容；插件需按当前 v7 头重新编译，长循环调用 `api->gc_poll`。加载期只按 `pyl_abi_version`（`> 宿主版本` 拒绝）把关，不引入布局签名。
+- 旧 `.plc`（不含 `OP_SAFEPOINT` 的旧指令集）仍可加载，但调用/批量分配前没有显式安全点，只依赖解释器兜底检查；按新契约应重新编译以携带显式 safepoint（本分支无兼容负担）。
+- 旧 `.pil`（ABI < 8）不再兼容；插件需按当前 v8 头重新编译，长循环调用 `api->gc_poll`，跨调用保存的对象值改用持久句柄。加载期只按 `pyl_abi_version`（`> 宿主版本` 拒绝）把关，不引入布局签名。
 
 ---
 
-## 7. 迁移记录（2026-12-05，全仓）
+## 7. 迁移记录（2026-12-05 全仓；2026-12-08 复核，细节见 git 历史）
 
-已按新契约迁移：
-
-- `src/core/`、`src/runtime/`、`src/vm/`、`src/compiler/`、`src/host/`；
-- `src/ext/` 全部外置插件已按 v7 最终契约迁移/复核（ctypes、socket、expat、mariadb、psycopg、sqlite3、ssl、complex、hashlib、aes_gcm_siv）。
-  - 模块入口的 `pin(module)` 全部删除（入口只做 `new_*`/`module_set`，无 safepoint）；
-  - ctypes/socket：临时值一律 `roots_mark/roots_push/roots_release`，socket 批量路径只挂顶层容器并每 256 条 `gc_poll`；
-  - expat：`get_handler` 的查找键与 `call_handler` 的实参无需挂根（dict 查找无用户代码；`pcall` 入口把实参压栈成根）；
-  - mariadb：行组装的逐列值用 `roots_push` 后一次 `roots_release` 收口；模块值不再缓存裸 `pyl_value`（改按 `sys.modules`/`find_global` 现查）；
-  - psycopg：`finish_query`/`conn_get_result` 重排为“先 deliver_notices 再包盒”，删除盒的临时 pin；描述项用单项根作用域；
-  - sqlite3：绑定循环里 `kv` 跨 `getitem`（脚本侧可重载）挂根，行构造无 safepoint 窗口，去掉逐行 pin；
-  - ssl/complex/hashlib/aes_gcm_siv：审计确认无活值跨 safepoint（构造期只调 `new_*`，或输出立即返回），无需额外根。
-
-本轮补的根安全点：
-
-- `str_format_core`：`!r/!s` 转换产物 `v` 用 `PinGuard` 跨 `format_value(__format__)`。
-- `pyl_getattr` / `pyl_setattr` 插件分支：`name` 用 `PinGuard` 跨插件 hook（hook 可经 API 分配/GC）。
-- `pyl_getattr` 函数 `__code__` 分支：`name` 跨 `pyl_code_from_proto`。
-- `type_setattr_default`：`name` 跨 `type_slot_write`（property setter）。
-- `n_generic_base` / `n_class_getitem` / `n_type_or` / `n_type_ror` / `sy_breakpointhook`：导入名 `Str*` 跨 `pyl_import_module`。
-- `m_str_splitlines` / `m_bl_splitlines` / `m_u32_splitlines` / `m_arr_tolist` / `mm_group` / `json_from_yy(ARR)`：结果容器改 `Rooted`。
-- 插件 API `api->new_*` / `pcall` / `getattr` / `getitem` / `getiter` / `iternext` / `kwargs` / `repr` 的返回值**不自动入根**；插件跨 API 调用继续使用某个值时，必须显式 `roots_push`，作用域末 `roots_release`。跨 native 返回的长期值放 GC 可见容器（插件对象 `mark` 钩子 / 模块容器）。全部外置插件已按此复核：批量根用 `roots_mark/push/release` 收口，长循环调用 `api->gc_poll`（间隔 256/1024）。
-- 旧 `nokeep` 注释统一改为 `nogc` / “不产根”，不再引用保活表。
-
-审计口径：函数内“分配 + 可重入入口”同时出现时，活值必须显式根化或证明到使用点之间无 safepoint；已逐项核对，剩余脚本报出的项均为“无活值跨 safepoint”的误报（如只把新值作为 `pyl_call` 实参、命中后立即返回、或纯注册/构造窗）。
+- `src/core/`、`src/runtime/`、`src/vm/`、`src/compiler/`、`src/host/` 与 `src/ext/` 全部外置插件已按新契约迁移/复核；模块入口的 `pin(module)` 全部删除。v8 句柄层落地后，插件持有的对象值一律为句柄（持久化用 `handle_retain_slot`），`roots_*` 仅为旧插件保留 no-op。
+- 本轮补的根安全点（现行代码仍在）：`str_format_core` 的 `!r/!s` 产物跨 `format_value`；`pyl_getattr`/`pyl_setattr` 插件分支的 `name` 跨 hook；`__code__` 分支的 `name` 跨 `pyl_code_from_proto`；`type_setattr_default` 的 `name` 跨 `type_slot_write`；`n_generic_base`/`n_class_getitem`/`n_type_or`/`n_type_ror`/`sy_breakpointhook` 的导入名跨 `pyl_import_module`；`m_str_splitlines`/`m_bl_splitlines`/`m_u32_splitlines`/`m_arr_tolist`/`mm_group`/`json_from_yy(ARR)` 的结果容器用 `Rooted`。
+- 审计口径：函数内“分配 + 可重入入口”同时出现时，活值必须显式根化或证明到使用点之间无 safepoint；剩余静态检查报出的项均为“无活值跨 safepoint”的误报（如只把新值作为 `pyl_call` 实参、命中后立即返回、或纯注册/构造窗）。
 
 ---
 
