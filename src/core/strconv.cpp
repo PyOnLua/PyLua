@@ -272,7 +272,7 @@ bool str_to_double(const char* s, uint32_t n, double* out) {
 Str* format_value(VM& vm, Value v, Str* spec) {
   // __format__ 钩子：实例自定义 spec 语义
   if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
-    Value f = type_find_attr(vm, ((Instance*)v_ptr(v))->type, pyl_str_c(vm, "__format__"));
+    Value f = type_find_attr(vm, ((Instance*)v_ptr(v))->type, pyl_rstr(vm, RID_FORMAT));
     if (f != VAL_UNDEF) {
       Value args[2] = {v, v_ptrv(spec)};
       // 传不钉：v/spec 只作为实参传出，调用后不再解引用——无需 pin
@@ -285,7 +285,7 @@ Str* format_value(VM& vm, Value v, Str* spec) {
   if (v_is_decimal(v)) {
     Value f = VAL_UNDEF;
     Type* t = vm.prim_types[PK_DECIMAL];
-    if (t && t->dict) dict_get_str(vm, t->dict, pyl_str_c(vm, "__format__"), &f);
+    if (t && t->dict) dict_get_str(vm, t->dict, pyl_rstr(vm, RID_FORMAT), &f);
     if (f != VAL_UNDEF) {
       Value args[2] = {v, v_ptrv(spec)};
       Value r = pyl_call(vm, f, args, 2);  // 传不钉：同上

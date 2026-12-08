@@ -3418,6 +3418,32 @@ static void test_ic_epoch_split() {
   mark("[ic-split] done\n");
 }
 
+// 少量 RID（__format__/__traceback__/__name__/__module__/__index__）：
+// 名表顺序由 string.cpp 的 static_assert 在编译期卡住；这里校运行期取值、驻留幂等、
+// 与 pyl_str_c 字面量路径共享同一 Str（dict 键不分裂），以及 reserved[] 作为永久根跨 full GC。
+static void test_rid_attr_names() {
+  mark("[rid-names] enter\n");
+  VM* vm = vm_create();
+  VM& m = *vm;
+  CHECK(strcmp(pyl_rid_name(RID_FORMAT), "__format__") == 0);
+  CHECK(strcmp(pyl_rid_name(RID_TRACEBACK), "__traceback__") == 0);
+  CHECK(strcmp(pyl_rid_name(RID_NAME), "__name__") == 0);
+  CHECK(strcmp(pyl_rid_name(RID_MODULE), "__module__") == 0);
+  CHECK(strcmp(pyl_rid_name(RID_INDEX), "__index__") == 0);
+  Str* n0 = pyl_rstr(m, RID_NAME);
+  CHECK(n0 && str_eq(n0, pyl_str_c(m, "__name__")));  // 同一驻留串（不新建）
+  CHECK(pyl_rstr(m, RID_NAME) == n0);                 // 幂等
+  CHECK(pyl_rstr(m, RID_INDEX) == pyl_str_c(m, "__index__"));
+  CHECK(pyl_rstr(m, RID_FORMAT) == pyl_str_c(m, "__format__"));
+  CHECK(pyl_rstr(m, RID_TRACEBACK) == pyl_str_c(m, "__traceback__"));
+  CHECK(pyl_rstr(m, RID_MODULE) == pyl_str_c(m, "__module__"));
+  gc_full(m);
+  CHECK(m.reserved[RID_NAME] == n0);  // 永久根：full GC 不回收
+  CHECK(str_eq(pyl_rstr(m, RID_NAME), n0));
+  vm_destroy(vm);
+  mark("[rid-names] done\n");
+}
+
 // memoryview（本次轮）GC 不变式：①视图死亡归还 bytearray 导出计数（GC 收走未 release 的
 // 视图后 bytearray 恢复可变长）；②trav 挂根 owner——bytearray 仅经视图可达时不被收、
 // 内容完好；③导出期 bytearray 变长被门禁拦住（BufferError）
@@ -5127,6 +5153,7 @@ int main(int argc, char** argv) {
     {"pool_payload", test_pool_payload},
     {"epoch_attr_cache", test_epoch_attr_cache},
     {"ic_epoch_split", test_ic_epoch_split},
+    {"rid_attr_names", test_rid_attr_names},
     {"str_fastsearch", test_str_fastsearch},
     {"str_slice_bounds", test_str_slice_bounds},
     {"regress_memory", test_regress_memory},

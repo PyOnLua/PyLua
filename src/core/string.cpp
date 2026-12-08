@@ -77,7 +77,10 @@ const char* pyl_rid_name(Rid rid) {
     "__rand__", "__ror__", "__rxor__", "__rlshift__", "__rrshift__",
     "__iadd__", "__isub__", "__imul__", "__itruediv__", "__ifloordiv__", "__imod__", "__ipow__",
     "__iand__", "__ior__", "__ixor__", "__ilshift__", "__irshift__",
+    "__format__", "__traceback__", "__name__", "__module__", "__index__",
   };
+  // 名表与 enum 必须一一对应：漏改/错位只会静默取错名字（不报错），故编译期卡长度
+  static_assert(sizeof(N) / sizeof(N[0]) == RID_COUNT, "Rid 名表长度必须等于 RID_COUNT");
   return N[rid];
 }
 

@@ -1962,7 +1962,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
         Instance* in = (Instance*)v_ptr(a0);
         Value self = a0;
         Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__int__"));
-        if (f == VAL_UNDEF) f = type_find_attr(vm, in->type, pyl_str_c(vm, "__index__"));
+        if (f == VAL_UNDEF) f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_INDEX));
         if (f != VAL_UNDEF) return pyl_call(vm, f, &self, 1);
       }
       pyl_error(vm, EXC_TYPE, "int() argument must be a number or a string, not '%s'", pyl_type_name(vm, a0));
@@ -2453,7 +2453,7 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
             pyl_inst_materialize(vm, vm.err);
             // 参数位窗口：嵌套构造的先求值产物无根（strtab 非根）——先建值串并钉住，key 串到 dict_set 入口间零分配
             Value tv = v_ptrv(pyl_str_new(vm, vm.tb.p, tl, false));
-            dict_set_str(vm, ein->attrs, pyl_str_c(vm, "__traceback__"), tv);
+            dict_set_str(vm, ein->attrs, pyl_rstr(vm, RID_TRACEBACK), tv);
           }
           vm.err_pending = 0;
           vm.tb.len = 0;  // 被捕获：丢弃已收集回溯
@@ -4980,7 +4980,7 @@ static void print_exc_chain(VM& vm, Value exc, const char* final_frames, int dep
   } else if (v_is_ptr(exc) && v_ptr(exc)->tt == T_INSTANCE) {
     Instance* in2 = (Instance*)v_ptr(exc);  // 递归打印期间 exc 可能搬迁：重取
     Value tbv;
-    if (in2->attrs && dict_get_str(vm, in2->attrs, pyl_str_c(vm, "__traceback__"), &tbv) &&
+    if (in2->attrs && dict_get_str(vm, in2->attrs, pyl_rstr(vm, RID_TRACEBACK), &tbv) &&
         v_is_ptr(tbv) && v_ptr(tbv)->tt == T_STR) {
       Str* s = (Str*)v_ptr(tbv);
       fwrite(s->data, 1, s->len, vm.errout);

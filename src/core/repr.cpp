@@ -339,7 +339,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       const char* mod = nullptr;
       const char* qual = t->qualname ? t->qualname->data : nm;
       if (t->dict) {
-        if (dict_get_str(vm, t->dict, pyl_str_c(vm, "__module__"), &mv) && v_is_ptr(mv) &&
+        if (dict_get_str(vm, t->dict, pyl_rstr(vm, RID_MODULE), &mv) && v_is_ptr(mv) &&
             v_ptr(mv)->tt == T_STR && ((Str*)v_ptr(mv))->len)
           mod = ((Str*)v_ptr(mv))->data;
         if (t->prim_kind == 0xFF && t != vm.object_type &&
