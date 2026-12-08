@@ -3177,9 +3177,17 @@ struct Codegen {
         std::vector<uint32_t> jends;
         Node* cur = n;
         while (true) {
-          int c = exp(fs, cur->a);
-          if (err.msg.size()) return;
-          uint32_t jf = fs->emit(mk_iAsBx(OP_JMPF, c, 0));
+          int c;
+          uint32_t jf;
+          int fused_reg = -1;
+          if (try_fused_cmp_jmp(fs, cur->a, &jf, &fused_reg)) {
+            if (err.msg.size()) return;
+            c = fused_reg;  // 已发出 FCMP+JMPF（占位），按同一 sbx 协议回填
+          } else {
+            c = exp(fs, cur->a);
+            if (err.msg.size()) return;
+            jf = fs->emit(mk_iAsBx(OP_JMPF, c, 0));
+          }
           for (Node* s : cur->kids) {
             stmt(fs, s);
             if (err.msg.size()) return;
