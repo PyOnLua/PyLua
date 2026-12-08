@@ -961,21 +961,7 @@ static inline bool gc_is_dying(VM& vm, GCObject* o, bool minor) {
 // P1-4：挂起协程的跳扫判据。may_young 为 0 表示"上次扫描后栈/roots/gen_* 字段均无幼年引用，
 // 且此后未运行"——挂起期间这些位置不会变化，本轮无需重扫（OLD 协程的 trav 在 minor 被跳过，
 // 正常情况下 rescan 是它唯一的栈扫描；跳扫只省掉"确定无幼年引用"的重复工作）。
-static bool gc_co_has_young(VM& vm, Coroutine* co) {
-  for (uint32_t i = 0; i < co->stack_top && i < co->stacksize; i++) {
-    Value v = co->stack[i];
-    if (v_is_ptr(v) && !gc_is_old(v_ptr(v))) return true;
-  }
-  for (uint32_t i = 0; i < co->roots_n && i < co->roots_cap; i++) {
-    Value v = co->roots[i];
-    if (v_is_ptr(v) && !gc_is_old(v_ptr(v))) return true;
-  }
-  Value fields[5] = {co->gen_func, co->resume_arg, co->yield_value, co->pending_exc, VAL_NONE};
-  for (int i = 0; i < 4; i++)
-    if (v_is_ptr(fields[i]) && !gc_is_old(v_ptr(fields[i]))) return true;
-  if (co->gen_args && !gc_is_old((GCObject*)co->gen_args)) return true;
-  return false;
-}
+// 幼年判定已并入 traverse（gc_mark_value/gc_mark_obj 置 young_child），不再单独预扫栈。
 
 static void gc_rescan_coroutines(VM& vm, bool atomic) {
   GC& g = vm.gc;
@@ -996,9 +982,14 @@ static void gc_rescan_coroutines(VM& vm, bool atomic) {
     // may_young 只描述"幼年引用"。全量收缩点（atomic）还承担补扫增量窗口内被写入的旧白对象，
     // 那些对象不是幼年、不会抬 may_young，跳扫会让它们逃过本轮 sweep_full（悬垂）。
     if (!atomic && parked && !co->may_young) { g.co_skipped++; continue; }
-    bool young = gc_co_has_young(vm, co);
+    // 一次遍历同时得到 may_young：gc_mark_value/gc_mark_obj 对幼年子对象置 young_child，
+    // 与旧 gc_co_has_young 的栈/roots/gen_* 检查集合完全一致（省掉第二遍栈扫描）。
+    uint8_t yc0 = g.young_child;
+    g.young_child = 0;
     if (atomic) mark_obj_gray(vm, oc);  // 幂等早退=已安全
     traverse_obj(vm, oc, false);  // 栈内容：直接重扫（龄/色无关）
+    bool young = g.young_child != 0;
+    g.young_child = yc0;
     g.co_scanned++;
     if (parked) co->may_young = young ? 1 : 0;  // 下次挂起期可跳扫
   }
@@ -1350,7 +1341,9 @@ static bool major_start(VM& vm) {
   GC& g = vm.gc;
   // 增量 major 期间不再分配 nursery（见 gc_alloc），入口先把现存 nursery 晋升干净，
   // 否则 major 的 sweep_full 会把幼年 holder 提为 OLD 而留下未登记的 OLD→nursery 边。
-  if (g.nrs[0] && g.nrs_used[g.nrs_active]) {
+  // MoveFreeze 下 copy_allowed=0，full minor 只复位颜色、nursery 原址保留（无可晋升）——
+  // 跳过这次纯空转；紧随的 major 标记同样覆盖 nursery 可达对象，major_finish 负责补登记/复位颜色。
+  if (g.move_freeze == 0 && g.nrs[0] && g.nrs_used[g.nrs_active]) {
     g.force_move++;
     gc_minor_impl(vm, true);
     g.force_move--;
@@ -1992,7 +1985,9 @@ void gc_full(VM& vm) {
   // nursery 为空时 pending 可直接安装/关闭；非空交给下面的 full minor。
   gc_apply_pending_if_empty(vm);
   // 整程前清空 nursery：所有可达年轻对象晋升，避免 major 清扫只认 objects 链而漏掉 nursery 垃圾。
-  if (g.nrs[0] && g.nrs_used[g.nrs_active]) {
+  // MoveFreeze 下无法晋升（copy_allowed=0），这次 full minor 只复位颜色、nursery 原样保留；
+  // major_atomic 的根重扫/标记同样覆盖 nursery，major_finish 再补 OLD→幼年登记并复位颜色。
+  if (g.move_freeze == 0 && g.nrs[0] && g.nrs_used[g.nrs_active]) {
     g.force_move++;
     gc_minor_impl(vm, true);
     g.force_move--;
