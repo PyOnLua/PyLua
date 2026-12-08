@@ -79,17 +79,37 @@ static void drop_notices(PgConn* c) {
   c->notice_count = 0;
 }
 
-// libpq 调用返回后投递队列里的通知。处理器可以先于本次调用的返回值看到通知
+// libpq 调用返回后投递队列里的通知。处理器可以先于本次调用的返回值看到通知。
+// 🔴本函数不得 longjmp：调用点往往正持有 PGresult*/PQfreemem 缓冲，通知盒的 OOM
+// 会越过它们造成泄漏。装盒失败按"丢弃本条通知"处理（同处理器异常吞掉）。
+typedef struct {
+  const pyl_ApiV1* api;
+  pyl_vm* vm;
+  PgNotice* n;
+  pyl_value out;
+} NoticeWrapReq;
+static int notice_wrap_cb(pyl_vm* vm, void* ud) {
+  NoticeWrapReq* r = (NoticeWrapReq*)ud;
+  r->out = pg_notice_wrap(r->api, vm, r->n);
+  return 0;
+}
 static void deliver_notices(const pyl_ApiV1* api, pyl_vm* vm, PgConn* c) {
   while (c->notice_head && c->notice_handler != PYL_NONE && c->notice_handler != PYL_UNDEF) {
     PgNotice* n = c->notice_head;  // 脱钩：此后 n 归本次投递所有
     pyl_value args[1];
     int err = 0;
+    NoticeWrapReq q;
+    pyl_value e = PYL_NONE;
     c->notice_head = n->next;
     n->next = NULL;
     c->notice_count--;
     if (!c->notice_head) c->notice_tail = NULL;
-    args[0] = pg_notice_wrap(api, vm, n);  // 失败时 n 已释放并抛 MemoryError
+    q.api = api;
+    q.vm = vm;
+    q.n = n;
+    q.out = PYL_NONE;
+    if (api->pcall_native(vm, notice_wrap_cb, &q, &e)) continue;  // OOM：n 已由 pg_notice_wrap 释放
+    args[0] = q.out;
     // pcall 入口把 args 压栈成根——处理器执行期间无需额外 pin
     api->pcall(vm, c->notice_handler, args, 1, &err);  // 处理器异常吞掉（同上游）
   }
@@ -372,6 +392,14 @@ static pyl_value conn_finish(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
     g_pg.finish(c->conn);
     c->conn = NULL;
     drop_notices(c);
+    // 回调槽是持久句柄（ABI 根）：显式 finish 后必须释放，否则 处理器↔连接 的
+    // 根循环让两者都不可回收（conn_free 永远等不到）。
+    if (c->api) {
+      c->api->handle_release(c->vm, c->notice_handler);
+      c->api->handle_release(c->vm, c->notify_handler);
+    }
+    c->notice_handler = PYL_NONE;
+    c->notify_handler = PYL_NONE;
   }
   return PYL_NONE;
 }
@@ -602,21 +630,50 @@ static pyl_value conn_get_cancel(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
 
 // ---------------------------------------------------------------- 方法：通知与 COPY
 
+// conn_take_notify 的受保护构造：PGnotify 在成功返回前由 cleanup 释放
+typedef struct {
+  const pyl_ApiV1* api;
+  pyl_vm* vm;
+  lpq_notify* n;
+  pyl_value out;
+} NotifyReq;
+static void notify_cleanup(void* ud) {
+  NotifyReq* r = (NotifyReq*)ud;
+  if (r->n) {
+    g_pg.freemem(r->n);
+    r->n = NULL;
+  }
+}
+static int notify_build_cb(pyl_vm* vm, void* ud) {
+  NotifyReq* r = (NotifyReq*)ud;
+  pyl_value items[3];
+  items[0] = pg_cstr_bytes(r->api, vm, r->n->relname);
+  items[1] = r->api->new_int(vm, (int64_t)r->n->be_pid);
+  items[2] = pg_cstr_bytes(r->api, vm, r->n->extra);
+  r->out = r->api->new_tuple(vm, items, 3);
+  return 0;
+}
+
 // 取一条 NOTIFY：(relname bytes, be_pid int, extra bytes) 或 None。脚本层包成 PGnotify
 static pyl_value conn_take_notify(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                                   pyl_kw* kw, void* user) {
   PgConn* c = conn_live(api, vm, user);
   lpq_notify* n;
-  pyl_value items[3];
   PG_UNUSED(ab, nargs, kw);
   n = g_pg.notifies(c->conn);
-  deliver_notices(api, vm, c);
+  deliver_notices(api, vm, c);  // 已不抛错
   if (!n) return PYL_NONE;
-  items[0] = pg_cstr_bytes(api, vm, n->relname);
-  items[1] = api->new_int(vm, (int64_t)n->be_pid);
-  items[2] = pg_cstr_bytes(api, vm, n->extra);
-  g_pg.freemem(n);
-  return api->new_tuple(vm, items, 3);
+  {
+    // 建值期间 new_bytes 可 OOM longjmp：PGnotify 必须由 cleanup 释放
+    NotifyReq r;
+    r.api = api;
+    r.vm = vm;
+    r.n = n;
+    r.out = PYL_NONE;
+    pg_guard(api, vm, notify_build_cb, &r, notify_cleanup);
+    notify_cleanup(&r);  // 成功路径同样释放（guard 只在抛错落点清）
+    return r.out;
+  }
 }
 
 static pyl_value conn_put_copy_data(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
@@ -834,9 +891,12 @@ static int conn_setattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const char
   if (!c) return 1;
   if (!strcmp(name, "notice_handler") || !strcmp(name, "notify_handler")) {
     pyl_value* slot = strcmp(name, "notice_handler") == 0 ? &c->notice_handler : &c->notify_handler;
+    // 交接值是临时句柄：先就地升级为持久句柄（OOM 时 *slot 仍是旧值，不会半替换），
+    // 再替换并释放旧槽。旧顺序（先 release 再 retain）在 retain 抛 OOM 时会丢句柄。
+    pyl_value nh = pg_is_absent(v) ? PYL_NONE : v;
+    api->handle_retain_slot(vm, &nh);  // 非句柄/已是持久句柄时原样返回
     api->handle_release(vm, *slot);
-    *slot = pg_is_absent(v) ? PYL_NONE : v;  // None = 取消处理器
-    api->handle_retain_slot(vm, slot);
+    *slot = nh;
     return 0;
   }
   if (!strcmp(name, "nonblocking")) {

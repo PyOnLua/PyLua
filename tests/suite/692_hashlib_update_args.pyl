@@ -1,0 +1,25 @@
+# 692_hashlib_update_args — 审核-08：native update() 缺参/错类型必须报错。
+# 旧实现直接 bytes_data（str/int 得到 (NULL,0)）→ 静默无操作产出错误摘要，且
+# memcpy(dst, NULL, 0) 是 UB。
+import hashlib
+import _hashlib
+
+h = _hashlib.new('md5')
+for label in ('noarg', 'str', 'int'):
+    try:
+        if label == 'noarg':
+            h.update()
+        elif label == 'str':
+            h.update('abc')
+        else:
+            h.update(1)
+    except Exception as e:
+        print(label, type(e).__name__)
+    else:
+        print(label, 'no-error')
+
+h.update(b'')
+h.update(bytearray(b'a'))
+h.update(b'bc')
+print('digest', h.hexdigest() == hashlib.md5(b'abc').hexdigest())
+print('DONE')
