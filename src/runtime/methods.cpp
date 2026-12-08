@@ -273,9 +273,17 @@ int64_t arg_maxsplit(VM& vm, uint32_t args_base, int nargs, int which) {
   }
   return -1;
 }
+// split/rsplit 受限预置：只有给出 maxsplit 时结果上限才可估；仍钳到 64 槽，避免
+// “大串 + 单字节 sep”按 s->len 估算造成巨量预留。maxsplit<0（不限）不预置。
+static uint32_t split_reserve_hint(int64_t maxsplit) {
+  if (maxsplit < 0) return 0;
+  uint64_t n = (uint64_t)maxsplit + 1;
+  return n > 64 ? 64 : (uint32_t)n;
+}
 static void rsplit_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit) {
   // 从右切：逆序收集，达上限后头部余段入列，最后整体反转
   List* rev = pyl_new_list(vm);
+  if (uint32_t hint = split_reserve_hint(maxsplit)) list_reserve(vm, rev, hint);
   int64_t end = (int64_t)s->len;
   int64_t cuts = 0;
   while (true) {
@@ -304,6 +312,7 @@ static void rsplit_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
                                   c == '\v' || c == '\f'; };
   // 从右取 token（逆序收集，最后反转）；达到上限后余段 = s[0..en) 整体
   List* toks = pyl_new_list(vm);
+  if (uint32_t hint = split_reserve_hint(maxsplit)) list_reserve(vm, toks, hint);
   int64_t i = (int64_t)s->len;
   int64_t cuts = 0;
   while (i > 0) {
@@ -326,6 +335,7 @@ static Value m_str_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* sep = nullptr;
   if (MNARG(1) && MARG(1) != VAL_NONE) sep = as_str(vm, MARG(1), "split");
   int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
+  if (uint32_t hint = split_reserve_hint(maxsplit)) list_reserve(vm, out, hint);
   if (!sep || sep->len == 0) {
     if (sep && sep->len == 0) pyl_error(vm, EXC_VALUE, "empty separator");
     split_ws(vm, out, s, maxsplit);
@@ -340,6 +350,7 @@ static Value m_str_rsplit(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* sep = nullptr;
   if (MNARG(1) && MARG(1) != VAL_NONE) sep = as_str(vm, MARG(1), "rsplit");
   int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
+  if (uint32_t hint = split_reserve_hint(maxsplit)) list_reserve(vm, out, hint);
   if (!sep) { rsplit_ws(vm, out, s, maxsplit); return v_ptrv(out); }
   if (sep->len == 0) pyl_error(vm, EXC_VALUE, "empty separator");
   rsplit_by_sep(vm, out, s, sep, maxsplit);
@@ -425,9 +436,22 @@ static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
                                         (int64_t)from->len, maxcount,
                                         strfind::FAST_COUNT);
   if (matches <= 0) return v_ptrv(s);
+  // 最终长度 = len + matches*(to_len-from_len)：一次预置，避免 StrBuf 逐次 put 扩容拷贝。
+  // 收缩型（to 更短）也不下溢：非重叠匹配消耗的 from 前缀总量不超过 len。
+  int64_t delta = (int64_t)to->len - (int64_t)from->len;
+  uint64_t total;
+  if (delta >= 0) {
+    total = (uint64_t)s->len + (uint64_t)matches * (uint64_t)delta;
+    if (total > 0x7FFFFFFFu)
+      pyl_error(vm, EXC_OVERFLOW, "replace result too large");
+  } else {
+    uint64_t shrink = (uint64_t)matches * (uint64_t)(-delta);
+    total = shrink >= s->len ? 0 : (uint64_t)s->len - shrink;
+  }
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);
+  sb.need(vm, (uint32_t)total);
   uint32_t i = 0;
   for (int64_t done = 0; done < matches; done++) {
     int64_t hit = strfind::fastsearch(s->data + i, (int64_t)s->len - (int64_t)i,

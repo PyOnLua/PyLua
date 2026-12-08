@@ -1,0 +1,15 @@
+False
+True
+True
+True
+True True True
+True 1
+a--b--c
+aLONGc
+
+abc
+['a', 'b,c']
+['a,b,c']
+['a b', 'c']
+['a', 'b']
+ababab  xyxy

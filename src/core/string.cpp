@@ -100,12 +100,28 @@ static bool str_ident_like(const char* p, uint32_t n) {
   return true;
 }
 
+// 单字节 ASCII 常驻单例（0..127）：迭代/下标/字面量共用同一对象，身份永久稳定（GC 根，不回收）。
+// 只收 0..127（0x80+ 不是合法 UTF-8 单字节起始）；与 u32str 的 small_cp_strs 同型。
+static inline Str* str_char_cached(VM& vm, const char* p, uint32_t n) {
+  if (n != 1) return nullptr;
+  unsigned char c = (unsigned char)p[0];
+  return c < 128 ? vm.small_char_strs[c] : nullptr;
+}
+static inline void str_char_store(VM& vm, Str* s) {
+  if (s->len != 1) return;
+  unsigned char c = (unsigned char)s->data[0];
+  if (c >= 128) return;
+  vm.small_char_strs[c] = s;
+  if (vm.small_char_strs_hi < (uint32_t)c + 1) vm.small_char_strs_hi = (uint32_t)c + 1;
+}
+
 Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
+  if (Str* c = str_char_cached(vm, p, n)) return c;
   uint32_t hash = str_hash(p, n);
   bool do_intern = intern ||
                    (vm.str_intern_all ? n <= 40 : str_ident_like(p, n));
   if (do_intern) {
-    if (Str* s = strtab_find(vm, hash, p, n)) return s;
+    if (Str* s = strtab_find(vm, hash, p, n)) { str_char_store(vm, s); return s; }
     if (vm.strtab_cap == 0 || (uint64_t)vm.strtab_used * 4 >= (uint64_t)vm.strtab_cap * 3) strtab_grow(vm);
     Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
     s->hash = hash;
@@ -119,6 +135,7 @@ Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
     while (vm.strtab[j]) j = (j + 1) & (vm.strtab_cap - 1);
     vm.strtab[j] = s;
     vm.strtab_used++;
+    str_char_store(vm, s);
     return s;
   }
   Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
@@ -128,6 +145,7 @@ Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
   s->len = n;
   if (n) memcpy(s->data, p, n);
   s->data[n] = 0;
+  str_char_store(vm, s);
   return s;
 }
 
@@ -168,14 +186,17 @@ uint32_t pyl_str_cp_to_byte(Str* s, uint32_t cps) {
   return bo;
 }
 
-// 运行期临时串（拼接/format 产物）：不驻留、不查池——直建（≤40B 强制驻留会撑爆驻留池）
+// 运行期临时串（拼接/format 产物）：不驻留、不查池——直建（≤40B 强制驻留会撑爆驻留池）。
+// 单字节 ASCII 例外：仍走常驻单例，否则迭代/拼小段会产生非规范副本。
 Str* pyl_str_raw(VM& vm, const char* p, uint32_t n) {
+  if (Str* c = str_char_cached(vm, p, n)) return c;
   Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
   s->hash = 0;
   s->len = n;
   if (str_bytes_are_ascii(p, n)) s->h.marked |= GC_ASCII;
   if (n) memcpy(s->data, p, n);
   s->data[n] = 0;
+  str_char_store(vm, s);
   return s;
 }
 

@@ -845,6 +845,10 @@ struct VM {
   uint32_t small_int_strs_hi;  // 已用槽上界（-16..8191 缓存；GC 根扫描只扫 [0,hi)）
   U32Str* small_cp_strs[128];  // 0..127 单码点 u32str 缓存（迭代/下标免分配；GC 根扫描只扫 [0,hi)）
   uint32_t small_cp_strs_hi;
+  // ASCII 单字符常驻单例（0..127）：迭代/下标/字面量共用同一对象，身份永久稳定（GC 根，永不回收）。
+  // 与 small_cp_strs 同型；pyl_str_new 与 pyl_str_raw 两个创建入口都查此表，避免非规范副本。
+  Str* small_char_strs[128];
+  uint32_t small_char_strs_hi;
   Str* reserved[RID_COUNT];
   uint32_t type_dict_epoch;
   uint8_t ic_epoch;              // IC 填充代际（0=空；仅 255 回绕时整体清空，搬迁不再变）
