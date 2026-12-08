@@ -1,0 +1,19 @@
+# 689_mariadb_conn_options — P2 回归：connect() 的字符串选项超过 32 个时必须干净报错。
+# 此前超限分支先 free 副本、仍把它交给 mysql_optionsv（库会拷贝→读已释放内存，UAF）。
+# 本用例只走选项校验，不建连、不触网。
+import _mariadb
+from db import dbapi
+
+if not _mariadb.available():
+    raise SystemExit('689 requires libmariadb: ' + _mariadb.load_error())
+
+opts = []
+for i in range(40):
+    opts.append(['init_command', 'set @pylua_probe = 1'])
+try:
+    _mariadb.connect(opts)
+except Exception as e:
+    print(type(e).__name__, e)
+else:
+    print('no-error')
+print('DONE')
