@@ -56,9 +56,12 @@ if [ "$MODE" = "check" ]; then  # 静态检查档（2026-11-23 计划 L4）：�
   echo "== check: R16/R17 controls PASS =="
   # getenv 编码门禁（2026-11-24 台账③）：中文 env 值端到端——CRT 的 ACP(如 cp936)
   # 字节必须经宽通道转码为 UTF-8 str（此前的缺陷形态：GBK 字节原样当 UTF-8 返回）。
-  # 名保持 ASCII（bash 赋值位不收非 ASCII 名）；值走完整 ACP→UTF-8 路径
+  # 名保持 ASCII（bash 赋值位不收非 ASCII 名）；值走完整 ACP→UTF-8 路径。
+  # 2026-12-08：期望串改用 chr() 码点拼（-c 实参保持纯 ASCII）——Git-Bash **脚本** 派生
+  # 子进程时 argv 已是 UTF-8，CLI 的 ACP→UTF-8 再转一次会二次编码（`-c` 交互派生路径不
+  # 会）；门禁要测的是 env 通道，不该被 -c 实参的宿主差异带偏（详见 实施记录 已知问题）。
   if [ -x build/pylua ]; then
-    if ! PYLUA_CHK_CN='路径值测试' build/pylua -c "import os; assert os.getenv('PYLUA_CHK_CN') == '路径值测试', 'getenv ACP→UTF-8 转码失效'" 2>/dev/null; then
+    if ! PYLUA_CHK_CN='路径值测试' build/pylua -c "import os; v=os.getenv('PYLUA_CHK_CN'); e=chr(0x8def)+chr(0x5f84)+chr(0x503c)+chr(0x6d4b)+chr(0x8bd5); assert v == e, 'getenv ACP->UTF-8 转码失效: %r' % (v,)" 2>/dev/null; then
       echo "FAIL: getenv 中文 env 转码门禁" >&2; exit 1
     fi
     echo "== check: getenv 中文转码 PASS =="

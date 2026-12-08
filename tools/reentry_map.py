@@ -15,12 +15,16 @@ pylV_execute/->fn(/宿主回调/插件入口）；闭包=调用了闭包内函�
   python tools/reentry_map.py --why 名字…     打印指定函数的判定与原因
   python tools/reentry_map.py --pins          pin 活窗报告
 
-trav_check 的 R14/R15/R16/R17/R19 调用本模块的检查函数（check_pins/check_str_sites/
-check_raw_pin_allowlist/check_passthrough/check_keep_loops）。
+trav_check 的 R14/R15/R16/R17/R24 调用本模块的检查函数（check_pins/check_str_sites/
+check_raw_pin_allowlist/check_passthrough/check_reentry_calls）。
 
 2026-11-27：`// notneedpin` 标记机制已退役（用户裁定）——标记的机械插入/摘除（--apply/
 --prune）、标注建议（--suggest）、标记清单导出（--dump-marked）与 R13 标记一致性检查
 （check_marks）一并移除。重入分析本身保留：它仍是上述各规则的底座。
+
+2026-12-08：R19（循环内重入须有释放点）随保活表退役——check_keep_loops 与循环体扫描
+（loop_spans/keep_loop_hits）一并删除；重入分类器（analyze/REENTRY_CALLS）仍为 R14/R15/
+R16/R17/R24 所用。
 """
 import argparse
 import bisect
@@ -118,16 +122,19 @@ unsafe_yyjson_get_next wcschr FreeEnvironmentStringsW GetEnvironmentStringsW
 ChanImpl AioState ThreadImpl ZipState RNode RParser REmitter RegexProg ProfState
 # gc 法证/trace 冷路径（gc_forensic.cpp）：_write/snprintf 纯打印，模板仿函数只做
 # 指针比对不重入（2026-11-28 gc 轮：#ifdef 内联改函数调用后被判 unres:f，毒化
-# mark_obj_gray→gc_barrier→dict_set_str→…→gc_alloc 全链 568 函数——R19 连锁误报）
+# mark_obj_gray→gc_barrier→dict_set_str→…→gc_alloc 全链 568 函数——当年 R19 连锁误报；
+# R19 已退役，但分类器同一精度限制仍会毒化 R14/R17 的判定，故豁免保持）
 gc_trace_mark_dead forensic_each_ref
 """.split())
 # 豁免叶：具名函数但按"调用点不产生重入边"处理（与 EXTERNAL_MORE 的区别：那些是
 # 未解析名；这些是图内真函数）。gc 法证/trace 冷路径——_write/snprintf 纯打印、
 # 模板仿函数只做指针比对，构造上不重入（2026-11-28 gc 轮：#ifdef 内联改函数调用
-# 后被判重入，毒化 mark_obj_gray→gc_barrier→…→gc_alloc 全链 568 函数致 R19 连锁误报）
+# 后被判重入，毒化 mark_obj_gray→gc_barrier→…→gc_alloc 全链 568 函数致 R19 连锁误报；
+# R19 已退役，但同一精度限制仍影响 R14/R17 判定）
 # pyl_cxx_cleanup：H14 清理链，体里的 `c->fn(...)` 是 C++ 析构/close/free thunk——
 # 只释放资源，不跑脚本、不产 GC 对象（2026-11-30 起由 pyl_throw 在抛出点调用；
-# 若按 ROOT_PATTERNS 的间接调用判重入，会经 pyl_throw→pyl_error 毒化全链致 R19 连锁误报）
+# 若按 ROOT_PATTERNS 的间接调用判重入，会经 pyl_throw→pyl_error 毒化全链致连锁误报；
+# 当年由 R19 首先暴露，R19 退役后仍按同一理由豁免）
 EXEMPT_LEAF = set("gc_trace_mark_dead forensic_each_ref pyl_cxx_cleanup".split())
 LAMBDA_DEF_RE = r"(?:\bauto\s+|\b[{,;(]\s*)%s\s*=\s*\[[^\]]*\]\s*\("
 # 条件重入函数：键是 str/int 时不跑用户代码，只有实例键才走 __hash__/__eq__。
@@ -909,153 +916,11 @@ def check_passthrough():
     return fails
 
 
-# ---- R19（2026-11-25 保活表轮）：循环内重入须有释放点 ----
-# 「创建即入表」之后，native 循环里每轮产出 / 收养的对象都进保活表。循环体里有会跑用户
-# 代码的调用时，本轮产出的对象要保活到 native 返回——浮动垃圾从 O(1) 变 O(n)。所以这类
-# 循环的循环体里必须有 KeepRelease（RAII；水位须在本轮取值之前）或裸的 gc_keep_release(；
-# 确实不产出对象的（字典探测环、freeze 窗内的编解码、被保守判成重入的解析器）行内写
-# `// nokeep: 理由`。
-# 豁免范围：调度循环 pylV_execute（指令体产物走 _tmp，且禁 RAII）、gc.cpp（GC 自身）。
-# 只认"已解析、在重入闭包内"的被调函数——分类器记 ? 的未解析调用 / 本地 lambda 不算
-#（误报集中在这里；边界记档：只经本地 lambda 重入的循环不报）。
-# 判定是文本级的：循环体（含嵌套循环的文本）里出现释放点 / 豁免即通过。
-KEEP_LOOP_RE = re.compile(r"^\s*(?:for|while)\s*\(")
-KEEP_RELEASE_RE = re.compile(r"\bKeepRelease\b|\bgc_keep_release\s*\(")
-NOKEEP_RE = re.compile(r"//\s*nokeep:")
-R19_SKIP_FILES = {"gc.cpp"}
-R19_SKIP_FUNCS = {"pylV_execute", "VM_CASE"}
-
-
-def _brace_block(code, j, k):
-    """code[j][k] 是 '{'：按花括号配对到对应的 '}'，返回 (首行, 末行) 下标；配不上返回 None。"""
-    j0, depth = j, 0
-    while j < len(code):
-        while k < len(code[j]):
-            ch = code[j][k]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    return j0, j
-            k += 1
-        j += 1
-        k = 0
-    return None
-
-
-def loop_spans(code):
-    """去注释代码行里的循环：[(循环头行, 体首行, 体末行)]，下标含两端；嵌套循环各自成项。
-    体＝循环头括号段之后先遇到的 '{'…'}' 块；先遇到 ';' 则单语句体止于该行。"""
-    spans, i, n = [], 0, len(code)
-    while i < n:
-        if not KEEP_LOOP_RE.match(code[i]):
-            i += 1
-            continue
-        # 1) 跳过循环头的括号段（for (;;) 的分号在括号里，不能当体结束）
-        j, k, depth, started = i, len(code[i]) - len(code[i].lstrip()), 0, False
-        rest = None
-        while j < n and rest is None:
-            line = code[j]
-            while k < len(line):
-                ch = line[k]
-                if ch == "(":
-                    depth += 1
-                    started = True
-                elif ch == ")" and started:
-                    depth -= 1
-                    if depth == 0:
-                        k += 1
-                        rest = (j, k)
-                        break
-                k += 1
-            if rest is None:
-                j += 1
-                k = 0
-        if rest is None:
-            i += 1
-            continue
-        # 2) 体
-        j, k = rest
-        body = None
-        while j < n and body is None:
-            line = code[j]
-            while k < len(line):
-                ch = line[k]
-                if ch == "{":
-                    body = _brace_block(code, j, k)
-                    break
-                if ch == ";":  # 单语句体与循环头同行
-                    body = (j, j)
-                    break
-                k += 1
-            if body is None:
-                j += 1
-                k = 0
-                if j < n:  # 下一条语句即体（无花括号）：止于其第一个 ';'
-                    semi = code[j].find(";")
-                    if semi >= 0 and "{" not in code[j][:semi]:
-                        body = (j, j)
-        if body is None:
-            body = (min(j, n - 1), n - 1)
-        spans.append((i, body[0], body[1]))
-        i = body[0] + 1 if body[0] > i else i + 1
-    return spans
-
-
-def keep_loop_hits(code, raw, haz_lines, callees=None):
-    """R19 判定主体（供 check_keep_loops 与阳性对照调用）。
-    code：函数的去注释代码行（下标 0 = 签名行）；raw：同一区间的原始行（豁免注释在这里）；
-    haz_lines：重入调用所在行的下标集合（相对 code）；callees：行下标 → 被调函数名。
-    返回 [(循环头行, 体首行, 体末行, 首个重入行, 被调函数名或空串)]。"""
-    hits = []
-    for h, a, b in loop_spans(code):
-        inside = sorted(x for x in haz_lines if a <= x <= b)
-        if not inside:
-            continue
-        if any(NOKEEP_RE.search(t) for t in raw[a:b + 1]):
-            continue  # 体内行内豁免
-        # 循环头行、或其上方紧邻的注释行里的豁免
-        exempt = False
-        for k in range(h, max(h - 6, -1), -1):
-            if NOKEEP_RE.search(raw[k]):
-                exempt = True
-                break
-            if k != h and not raw[k].strip().startswith("//"):
-                break
-        if exempt:
-            continue
-        if KEEP_RELEASE_RE.search("\n".join(code[a:b + 1])):
-            continue
-        first = inside[0]
-        name = (callees or {}).get(first, "")
-        hits.append((h, a, b, first, name))
-    return hits
-
-
-def check_keep_loops():
-    """R19（供 trav_check 调用）：循环体内有重入调用却无释放点 / 豁免。"""
-    funcs, re_names = analyze()
-    fails = []
-    for f in funcs:
-        if f["name"] in R19_SKIP_FUNCS or Path(f["path"]).name in R19_SKIP_FILES:
-            continue
-        a, b = f["line"], f["end"]
-        code = analyze.texts[f["path"]][0].split("\n")[a:b + 1]
-        raw = f["raw"][a:b + 1]
-        callees = {}
-        for ln, nm in f["calls"]:
-            # 直接递归也算重入点（repr_impl / json_to_yy：递归到深处会跑用户 __repr__ / default）
-            if nm != "?" and nm in re_names and a <= ln <= b:
-                callees.setdefault(ln - a, nm)
-        if not callees:
-            continue
-        for h, _a, _b, first, nm in keep_loop_hits(code, raw, set(callees), callees):
-            fails.append(f"[R19 循环内重入无释放点] {_rel(f['path'])}:{a + h + 1} {f['name']}(): "
-                         f"循环体内有重入调用 `{nm or '?'}`（体 L+{first}）——加 KeepRelease"
-                         f"（水位须在本轮取值之前），或行内 `// nokeep: 理由`")
-    return fails
-
+# ---- R19 已退役（2026-12-08）----
+# 循环内重入须有释放点（check_keep_loops / keep_loop_hits / loop_spans）以保活表的
+# KeepRelease、gc_keep_release 为判定对象；精确根轮删除保活表后这些 API 已不存在，
+# 规则失去对象（临时值改由 Coroutine.stack/roots 与 PinGuard/LocalPin 承担，循环每轮
+# 覆写寄存器即等价于释放）。判定实现与对照用例一并删除，规则编号不前移。
 
 def print_pins(show_needed):
     sites, manual = analyze_pins()
