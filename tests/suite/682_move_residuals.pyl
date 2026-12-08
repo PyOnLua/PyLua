@@ -1,0 +1,39 @@
+# 681_move_residuals — 搬迁 GC 重入点回归：
+# ① memoryview '?' 写入的 __bool__ 回调强制 gc.collect()（mv_setitem_pack 需重取 view/data）
+# ② list / dict_values 包含判断的 __eq__ 回调强制 gc.collect()（逐轮重取容器/元素）
+# ③ 实例 __eq__ 自身触发回收（pyl_eq 的 LocalPin 链）
+import gc
+import json
+
+
+class B:
+    def __bool__(self):
+        gc.collect()
+        return True
+
+
+class E:
+    def __init__(self, v):
+        self.v = v
+
+    def __eq__(self, other):
+        gc.collect()
+        return isinstance(other, E) and self.v == other.v
+
+
+# ① memoryview '?'：值转换走 pyl_truthy（可跑 __bool__ 并搬迁 view）
+ba = bytearray(b'\x00\x00')
+mv = memoryview(ba).cast('?')
+mv[0] = B()
+print(bytes(ba))
+
+# ② 容器包含：元素 __eq__ 每轮 gc.collect()
+l = [E(1), E(2)]
+print(E(2) in l, E(9) in l)
+d = {'a': E(3)}
+print(E(3) in d.values(), E(9) in d.values())
+
+# ③ 实例相等：两侧 __eq__ 链上的 GC
+print(E(4) == E(4), E(4) == E(5))
+
+print(json.dumps({'a': 1}, indent=2))

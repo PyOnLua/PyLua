@@ -941,6 +941,7 @@ static void propagate_all(VM& vm, bool minor) {
 
 // ---------------- 清扫（单对象核；整程与增量分片共用） ----
 static inline bool gc_is_dying(VM& vm, GCObject* o, bool minor) {
+  if (o->marked & GC_FORWARDED) return false;  // from-space 原址已转发=存活（新址在 to-space/老年代）
   bool dead;
   if (minor) {
     dead = (o->marked & 0x3) != GC_BLACK;
@@ -1510,6 +1511,20 @@ static void gc_detach_dead_memviews(VM& vm, bool minor) {
       if (sz < sizeof(GCObject)) break;
       p += ((size_t)sz + 15u) & ~(size_t)15u;
       if (!(o->marked & GC_FORWARDED) && o->tt == T_MEMVIEW) fix((MemView*)o);
+    }
+  } else if (!minor && g.nrs[0]) {
+    // MoveFreeze 下 full minor 无法晋升，major 收尾时 nursery 仍在：views 可能引用即将
+    // 被 sweep_full 释放的 objects 链 owner（反向顺序 UAF），同样要在 sweep 前断开。
+    for (int s = 0; s < 2; s++) {
+      uint8_t* p = g.nrs[s];
+      uint8_t* end = p + g.nrs_used[s];
+      while (p < end) {
+        GCObject* o = (GCObject*)p;
+        uint32_t sz = o->size;
+        if (sz < sizeof(GCObject)) break;
+        p += ((size_t)sz + 15u) & ~(size_t)15u;
+        if (!(o->marked & GC_FORWARDED) && o->tt == T_MEMVIEW) fix((MemView*)o);
+      }
     }
   }
   for (GCObject* o = g.objects; o && (!minor || !gc_is_old(o)); o = o->next)

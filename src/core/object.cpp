@@ -535,7 +535,14 @@ static void mv_setitem_pack(VM& vm, Value mv_val, ptrdiff_t off, Value v) {
     *((uint8_t*)m->data + off) = b ? 1 : 0;
     return;
   }
-  mv_pack_one(vm, (uint8_t*)m->data + off, m->fmt, m->itemsize, v);
+  // 非 '?' 格式的值转换（__index__/__float__）同样会重入脚本并触发搬迁/释放。
+  // 先写进栈上临时区，转换完成后再重取 m 并校验，避免沿旧 data 指针写已释放缓冲。
+  LocalPin lpm(vm, mv_val);
+  alignas(16) uint8_t tmp[16] = {};
+  mv_pack_one(vm, tmp, m->fmt, m->itemsize, v);
+  m = (MemView*)v_ptr(mv_val);
+  mv_check_live(vm, m);
+  memcpy((uint8_t*)m->data + off, tmp, m->itemsize);
 }
 
 // 消费端统一解包：bytes|bytearray|memoryview → 数据指针 + 字节数。
@@ -4565,9 +4572,11 @@ void pyl_delattr(VM& vm, Value obj, Str* name) {
 // step 0 使用期报 ValueError（构造不拦——3.12+ 槽位原样存）。所有切片消费方都经此处解包。
 static void slice_bounds(VM& vm, int64_t len, Slice* s, int64_t* out_lo, int64_t* out_hi, int64_t* out_st) {
   static const char* MUST_INT = "slice indices must be integers or have an __index__ method";
+  PinGuard ps(vm, v_ptrv(s));  // 分量 __index__ 可跑用户代码：Slice 自身可能被搬迁
   int64_t step = 1;
   if (!v_is_none(s->step)) {
     if (!v_as_int64(vm, s->step, &step)) pyl_error(vm, EXC_TYPE, "%s", MUST_INT);
+    s = (Slice*)v_ptr(ps.get());
     if (step == 0) pyl_error(vm, EXC_VALUE, "slice step cannot be zero");
   }
   int64_t lo, hi;
@@ -4575,12 +4584,14 @@ static void slice_bounds(VM& vm, int64_t len, Slice* s, int64_t* out_lo, int64_t
     lo = (step > 0) ? 0 : len - 1;
   } else {
     if (!v_as_int64(vm, s->start, &lo)) pyl_error(vm, EXC_TYPE, "%s", MUST_INT);
+    s = (Slice*)v_ptr(ps.get());
     if (lo < 0) lo += len;
   }
   if (v_is_none(s->stop)) {
     hi = (step > 0) ? len : -1;
   } else {
     if (!v_as_int64(vm, s->stop, &hi)) pyl_error(vm, EXC_TYPE, "%s", MUST_INT);
+    s = (Slice*)v_ptr(ps.get());
     if (hi < 0) hi += len;
   }
   if (step > 0) {
@@ -5343,6 +5354,7 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
                 pyl_type_name(vm, obj));
     }
     if (o->tt == T_MEMVIEW) {  // memoryview（本次轮）：CPython memory_ass_sub 同型（检查顺序同）
+      LocalPin lpv(vm, v);  // 值/键的 __index__ 可重入并搬迁被写值
       MemView* m = (MemView*)o;
       mv_check_live(vm, m);
       if (m->readonly)  // 先于值检查（CPython 同序）
@@ -5388,18 +5400,26 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
         }
         pyl_error(vm, EXC_TYPE, "memoryview: invalid slice key");
       }
-      if (v_as_int64(vm, key, &idx)) {
-        if (m->ndim != 1)
-          pyl_error(vm, EXC_NOT_IMPL, "sub-views are not implemented");
-        uint8_t* p = (uint8_t*)mv_elem_ptr(vm, m, idx, 0);
-        mv_setitem_pack(vm, obj, p - m->data, v);
-        return;
+      {
+        LocalPin lpm(vm, obj);  // key 的 __index__ 可搬迁视图
+        if (v_as_int64(vm, key, &idx)) {
+          m = (MemView*)v_ptr(obj);
+          mv_check_live(vm, m);
+          if (m->ndim != 1)
+            pyl_error(vm, EXC_NOT_IMPL, "sub-views are not implemented");
+          uint8_t* p = (uint8_t*)mv_elem_ptr(vm, m, idx, 0);
+          mv_setitem_pack(vm, obj, p - m->data, v);
+          return;
+        }
       }
       if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE && m->ndim == 1) {
         // 1 维切片赋值：rvalue 须 buffer 且结构等价（格式/itemsize/ndim/shape[0]）
+        LocalPin lpm(vm, obj);  // slice 分量 __index__ 可搬迁视图
         Slice* sl = (Slice*)v_ptr(key);
         int64_t lo, hi, st;
         slice_bounds(vm, (int64_t)mv_shape(m)[0], sl, &lo, &hi, &st);
+        m = (MemView*)v_ptr(obj);  // slice_bounds 内可搬迁
+        mv_check_live(vm, m);
         int64_t cnt = slice_count(lo, hi, st);
         const uint8_t* rdata = nullptr;  // R12
         uint32_t rlen;
@@ -5808,10 +5828,10 @@ bool pyl_contains(VM& vm, Value item, Value container) {
                                    strfind::FAST_SEARCH) >= 0;
       }
       case T_RANGE: {
-        Range* r = (Range*)o;
         int64_t i;
         if (!v_as_int64(vm, item, &i))
           pyl_error(vm, EXC_TYPE, "'in <range>' requires integer as left operand, not %s", pyl_type_name(vm, item));
+        Range* r = (Range*)v_ptr(container);  // item 的 __index__ 可搬迁 Range
         if (r->step > 0) {
           if (i < r->start || i >= r->stop) return false;
           return ((__int128)i - (__int128)r->start) % (__int128)r->step == 0;

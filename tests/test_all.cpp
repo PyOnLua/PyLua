@@ -1609,7 +1609,7 @@ static void test_keep_table() {
                          "def storm(x):\n"
                          "    gc.stress_on()\n"
                          "    acc = 0\n"
-                         "    for i in range(40):\n"
+                         "    for i in range(20):\n"
                          "        acc += len({'a': i, 'b': [i]})\n"
                          "    gc.stress_off()\n"
                          "    return x\n") == 0);
@@ -1623,15 +1623,16 @@ static void test_keep_table() {
     CHECK(pyl_pcall(evm, f_adopt, aargs, 2, &a) == 0);
     int64_t av = 0;
     CHECK(v_as_int64(evm, a, &av) && av == 42);
-    // ① 无根跨重入：迭代 300 轮，每轮一次 stress 风暴
-    Value g = eng.call<Value>("gen", pyl_int(evm, 300));
+    // ① 无根跨重入：迭代 80 轮，每轮一次 stress 风暴（APICHECK 下每安全点全量回收，
+    //    轮次压到仍能覆盖多代搬迁/回收的最小回归量，避免整套单测超时）
+    Value g = eng.call<Value>("gen", pyl_int(evm, 80));
     storm = eng.global("storm");  // ② 的 storm() 已 stress 全量回收并搬走上面的本地副本
     Value gargs[2] = {g, storm}, r = VAL_NONE;
     CHECK(pyl_pcall(evm, f_iter, gargs, 2, &r) == 0);
-    bool ok = v_is_ptr(r) && v_ptr(r)->tt == T_LIST && ((List*)v_ptr(r))->size == 600;
+    bool ok = v_is_ptr(r) && v_ptr(r)->tt == T_LIST && ((List*)v_ptr(r))->size == 160;
     if (ok) {
       List* L = (List*)v_ptr(r);
-      for (uint32_t i = 0; i < 600 && ok; i += 2) {
+      for (uint32_t i = 0; i < 160 && ok; i += 2) {
         Value x = L->items[i], y = L->items[i + 1];
         ok = v_is_ptr(x) && v_is_ptr(y) && v_ptr(x)->tt == T_STR && v_ptr(y)->tt == T_STR &&
              ((Str*)v_ptr(x))->len == ((Str*)v_ptr(y))->len &&

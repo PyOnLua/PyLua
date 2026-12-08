@@ -205,8 +205,21 @@ static int run_suite(const char* dir) {
   }
   std::error_code cwd_ec;
   fs::path cwd0 = fs::current_path(cwd_ec);  // 每个用例结束恢复 CWD（chdir 用例不得污染后续）
-  const char* only_env = getenv("PYLUA_SUITE_ONLY");   // 只跑文件名含该子串的用例（调试/并行分流）
-  const char* skip_env = getenv("PYLUA_SUITE_SKIP");   // 跳过文件名含该子串的用例
+  const char* only_env = getenv("PYLUA_SUITE_ONLY");   // 只跑文件名含任一子串的用例（逗号分隔）
+  const char* skip_env = getenv("PYLUA_SUITE_SKIP");   // 跳过文件名含任一子串的用例（逗号分隔）
+  auto env_match = [](const char* env, const char* base) {
+    if (!env || !*env) return false;
+    std::string s(env), b(base);
+    size_t p = 0;
+    while (p <= s.size()) {
+      size_t q = s.find(',', p);
+      std::string pat = s.substr(p, q == std::string::npos ? std::string::npos : q - p);
+      if (!pat.empty() && b.find(pat) != std::string::npos) return true;
+      if (q == std::string::npos) break;
+      p = q + 1;
+    }
+    return false;
+  };
   int pass = 0, fail = 0, helpers = 0;
   for (size_t fi = 0; fi < files.size(); fi++) {
     if (shards > 1 && (int)(fi % (size_t)shards) != shard) continue;
@@ -214,8 +227,8 @@ static int run_suite(const char* dir) {
     {
       size_t sl = f.find_last_of("/\\");
       const char* base = sl == std::string::npos ? f.c_str() : f.c_str() + sl + 1;
-      if (only_env && *only_env && !strstr(base, only_env)) continue;
-      if (skip_env && *skip_env && strstr(base, skip_env)) continue;
+      if (only_env && *only_env && !env_match(only_env, base)) continue;
+      if (skip_env && *skip_env && env_match(skip_env, base)) continue;
     }
     std::string outpath = f.substr(0, f.size() - 4) + ".out";
     if (!fs::is_regular_file(outpath, ec)) {  // 辅助模块

@@ -1635,6 +1635,8 @@ struct Codegen {
           fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("format"))));
           fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
           fs->emit(mk_iABC(OP_MOVE, f + 2, sp, 0));
+          if (f + 3 > fs->nregs.peak) fs->nregs.peak = f + 3;
+          if (f + 3 > fs->nregs.session) fs->nregs.session = f + 3;
           fs->emit(mk_iABC(OP_CALL, f, 3, 0));
           v = f;
           fs->nregs = f + 1;
@@ -4095,6 +4097,7 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
   jmp_buf* volatile dz_saved = vm.recover;
   uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(dz_jb)) {
+    vm.compile_roots_n = 0;  // 被 OOM 打断的编译常量根不得遗留到下一次编译前的回收窗
     pyl_gc_pause_land(vm, pause_d0);  // 落点恢复：本层之下被抛弃的 GcPause 一并作废（统一规则，这里不跑脚本）
     pyl_sb_cleanup(vm, &dz_jb);
     pyl_cxx_cleanup(vm, &dz_jb);
@@ -4131,6 +4134,7 @@ bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkna
   jmp_buf* volatile dz_saved = vm.recover;
   uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(dz_jb)) {
+    vm.compile_roots_n = 0;  // 被 OOM 打断的编译常量根不得遗留到下一次编译前的回收窗
     pyl_gc_pause_land(vm, pause_d0);  // 落点恢复：本层之下被抛弃的 GcPause 一并作废（统一规则，这里不跑脚本）
     pyl_sb_cleanup(vm, &dz_jb);
     pyl_cxx_cleanup(vm, &dz_jb);
@@ -4192,6 +4196,7 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
   jmp_buf* volatile dz_saved = vm.recover;
   uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
   if (setjmp(dz_jb)) {
+    vm.compile_roots_n = 0;  // 被 OOM 打断的编译常量根不得遗留到下一次编译前的回收窗
     pyl_gc_pause_land(vm, pause_d0);  // 落点恢复：本层之下被抛弃的 GcPause 一并作废（统一规则，这里不跑脚本）
     pyl_sb_cleanup(vm, &dz_jb);
     pyl_cxx_cleanup(vm, &dz_jb);

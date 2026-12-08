@@ -152,6 +152,14 @@ static bool forensic_each_ref(GCObject* h, F&& f) {
     case T_REGEX: if (v_is_ptr(((Regex*)h)->pattern) && f("pattern", v_ptr(((Regex*)h)->pattern))) return true; break;
     case T_REMATCH: { ReMatch* rm = (ReMatch*)h; if (v_is_ptr(rm->subject) && f("subject", v_ptr(rm->subject))) return true; if (f("re", (GCObject*)rm->re)) return true; break; }
     case T_NATIVE: { Native* n = (Native*)h; if (f("name", (GCObject*)n->name)) return true; if (v_is_ptr(n->owner) && f("owner", v_ptr(n->owner))) return true; break; }
+    case T_LRU: { LruCache* c = (LruCache*)h; if (v_is_ptr(c->fn) && f("fn", v_ptr(c->fn))) return true; if (f("map", (GCObject*)c->map)) return true; if (c->slots) for (uint32_t i = 0; i < c->cap; i++) { if (c->slots[i].key == VAL_UNDEF) continue; if (v_is_ptr(c->slots[i].key) && f("slot.key", v_ptr(c->slots[i].key))) return true; if (v_is_ptr(c->slots[i].val) && f("slot.val", v_ptr(c->slots[i].val))) return true; } break; }
+    case T_PLUGIN: { PluginObj* po = (PluginObj*)h; if (f("type", (GCObject*)po->type)) return true; if (f("attrs", (GCObject*)po->attrs)) return true; break; }
+    case T_DECCTX: { DecCtx* c = (DecCtx*)h; if (f("flags", (GCObject*)c->flags)) return true; if (f("traps", (GCObject*)c->traps)) return true; if (v_is_ptr(c->saved) && f("saved", v_ptr(c->saved))) return true; break; }
+    case T_CSVDIALECT: { CsvDialect* d = (CsvDialect*)h; if (f("lineterminator", (GCObject*)d->lineterminator)) return true; break; }
+    case T_CSVREADER: { CsvReader* r = (CsvReader*)h; if (v_is_ptr(r->input_iter) && f("input_iter", v_ptr(r->input_iter))) return true; if (v_is_ptr(r->dialect) && f("dialect", v_ptr(r->dialect))) return true; if (v_is_ptr(r->fields) && f("fields", v_ptr(r->fields))) return true; break; }
+    case T_CSVWRITER: { CsvWriter* w = (CsvWriter*)h; if (v_is_ptr(w->write) && f("write", v_ptr(w->write))) return true; if (v_is_ptr(w->dialect) && f("dialect", v_ptr(w->dialect))) return true; break; }
+    case T_FRAME: { FrameObj* fr = (FrameObj*)h; if (v_is_ptr(fr->func) && f("func", v_ptr(fr->func))) return true; if (v_is_ptr(fr->code) && f("code", v_ptr(fr->code))) return true; if (v_is_ptr(fr->globals) && f("globals", v_ptr(fr->globals))) return true; if (v_is_ptr(fr->trace) && f("trace", v_ptr(fr->trace))) return true; if (f("proto", (GCObject*)fr->proto)) return true; break; }
+    case T_MONITOR: { MonitorState* m = (MonitorState*)h; for (int t = 0; t < MON_TOOL_COUNT; t++) { if (v_is_ptr(m->names[t]) && f("name", v_ptr(m->names[t]))) return true; for (int e = 0; e < MON_EV_COUNT; e++) if (v_is_ptr(m->cbs[t][e]) && f("cb", v_ptr(m->cbs[t][e]))) return true; } if (v_is_ptr(m->missing) && f("missing", v_ptr(m->missing))) return true; if (v_is_ptr(m->disable) && f("disable", v_ptr(m->disable))) return true; if (v_is_ptr(m->trace_cb) && f("trace_cb", v_ptr(m->trace_cb))) return true; if (v_is_ptr(m->profile_cb) && f("profile_cb", v_ptr(m->profile_cb))) return true; if (f("frame_cache", (GCObject*)m->frame_cache)) return true; if (f("code_cache", (GCObject*)m->code_cache)) return true; break; }
     default: break;
   }
   return false;
@@ -297,6 +305,9 @@ void gc_debug_validate(VM& vm, bool pre_sweep) {
     GCObject* guilty = nullptr;
     for (GCObject* o = g.objects; o && !guilty; o = o->next) {
       if (!gc_is_old(o)) continue;
+      // 监控状态是根（gc_minor 每轮 traverse_obj 强制重扫），帧缓存随其整体遍历；
+      // 它们不需要 OLD→young 记忆集登记，只跳过 O2Y 项（悬垂反扫仍经 forensic_each_ref）。
+      if (o->tt == T_MONITOR || o->tt == T_FRAME) continue;
       if (o->marked & GC_REM_T1) continue;
       if (in_rem(o)) continue;
       forensic_each_ref(o, [&](const char* fld, GCObject* ref) {

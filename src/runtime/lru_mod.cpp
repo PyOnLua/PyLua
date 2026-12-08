@@ -82,9 +82,10 @@ Value lru_make_key(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool typed) 
 struct LruSlotRollback {
   LruCache* c;
   int32_t slot;
-  Value key;
+  uint64_t key_uid;  // 槽位键的稳定身份（Value 跨搬迁可能变址，uid 不随搬移）
   ~LruSlotRollback() {
-    if (c && slot >= 0 && (uint32_t)slot < c->cap && c->slots[slot].key == key) {
+    if (c && slot >= 0 && (uint32_t)slot < c->cap &&
+        v_is_ptr(c->slots[slot].key) && v_ptr(c->slots[slot].key)->uid == key_uid) {
       c->slots[slot].key = c->slots[slot].val = VAL_UNDEF;
       c->slots[slot].prev = -1;
       c->slots[slot].next = c->free_head;
@@ -152,7 +153,8 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
   c->slots[slot].next = -1;
   c->slots[slot].key = key;
   c->slots[slot].val = r;
-  LruSlotRollback rb{c, slot, VAL_UNDEF};
+  uint64_t key_uid = v_is_ptr(key) ? v_ptr(key)->uid : 0;
+  LruSlotRollback rb{c, slot, key_uid};
   CxxGuard<LruSlotRollback> grb(vm, &rb);
   // 槽位数组不被 GC 遍历持有者单独登记：老年代缓存写幼年键/值须补写屏障（否则下轮 minor 误收）
   gc_barrier(vm, (GCObject*)c, key);
