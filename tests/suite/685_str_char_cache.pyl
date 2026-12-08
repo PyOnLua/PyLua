@@ -1,0 +1,26 @@
+# 685_str_char_cache — T_STR 单字符常驻单例 + replace/split 预置回归
+import gc
+
+s = "ab"
+print(s[0] is s[1])                  # False：不同字符
+print(s[0] is "a")                   # True：字面量与下标共用常驻对象
+print("".join(["a"]) is "a")         # True：join 产物单字符也走缓存
+gc.collect()
+print("a" is s[0])                   # True：常驻根，回收后身份不变
+
+cs = [c for c in "abc"]
+print(cs[0] is "a", cs[1] is "b", cs[2] is "c")   # True True True
+print("中"[0] == "中", len("中"))     # True 1（非 ASCII 不受影响）
+
+# replace：增长 / 收缩 / 全删 / 空 from（引擎有意分歧：返回原串）
+print("aXbXc".replace("X", "--"))
+print("abc".replace("b", "LONG"))
+print("aaaa".replace("aa", ""))
+print("abc".replace("", "x"))
+
+# split/rsplit：受限预置不改变结果
+print("a,b,c".split(",", 1))
+print("a,b,c".split(",", 0))
+print("a b  c".rsplit(None, 1))
+print(" a  b ".split())
+print("ab" * 3, "a" * 0, "xy" * 2)   # str*n 预置路径

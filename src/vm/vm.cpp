@@ -792,6 +792,7 @@ static Value seq_repeat(VM& vm, Value a, int64_t n) {
       StrBuf sb;
       sb.init();
       pyl_sb_register(vm, &sb);  // P1-2：同 T_STR 拼接——OOM 窗登记
+      sb.need(vm, (uint32_t)total);  // 最终长度已知：一次预置，免逐次 put 扩容
       for (int64_t i = 0; i < n; i++) sb.put(vm, s->data, s->len);
       Value r = v_ptrv(sb.finish(vm, false));
       pyl_sb_unregister(vm, &sb);
@@ -913,6 +914,7 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         StrBuf sb;
         sb.init();
         pyl_sb_register(vm, &sb);  // P1-2：put 仅 OOM 窗可抛——登记后 longjmp 出口兜底
+        sb.need(vm, total);        // 最终长度已知：一次预置，免 put 增量扩容/拷贝
         sb.put(vm, x->data, x->len);
         sb.put(vm, y->data, y->len);
         Value r = v_ptrv(sb.finish(vm, false));

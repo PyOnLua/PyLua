@@ -112,6 +112,11 @@ uint32_t u32str_utf8_byte_len(U32Str* u) {
 }
 
 Str* pyl_u32str_to_str(VM& vm, U32Str* u) {
+  // 单 ASCII 码点：与 T_STR 的常驻单例共用同一对象（身份稳定，迭代/索引互相 is 恒真）
+  if (u->len == 1 && u->data[0] < 128) {
+    char c = (char)u->data[0];
+    return pyl_str_new(vm, &c, 1, false);
+  }
   uint32_t bytes = 0;
   bool ascii = true;
   for (uint32_t i = 0; i < u->len; i++) {
