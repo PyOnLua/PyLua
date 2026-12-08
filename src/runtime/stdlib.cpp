@@ -835,7 +835,7 @@ static Value sy_exc_info(VM& vm, uint32_t, int, Dict*) {
     t = v_ptrv(in->type);
     v = e;
     Value tv;
-    if (in->attrs && dict_get_str(vm, in->attrs, pyl_str_c(vm, "__traceback__"), &tv)) tb = tv;
+    if (in->attrs && dict_get_str(vm, in->attrs, pyl_rstr(vm, RID_TRACEBACK), &tv)) tb = tv;
   } else if (e != VAL_NONE) {
     v = e;
   }

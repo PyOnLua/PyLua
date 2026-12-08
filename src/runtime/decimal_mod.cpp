@@ -1020,7 +1020,7 @@ static Value mf_set_format_hook(VM& vm, uint32_t ab, int na, Dict*) {
   Value fn = dm_arg(vm, ab, 0);
   Type* t = vm.prim_types[PK_DECIMAL];
   if (!t || !t->dict) pyl_error(vm, EXC_RUNTIME, "Decimal type not initialized");
-  dict_set_str(vm, t->dict, pyl_str_c(vm, "__format__"), fn);
+  dict_set_str(vm, t->dict, pyl_rstr(vm, RID_FORMAT), fn);
   return VAL_NONE;
 }
 

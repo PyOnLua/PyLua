@@ -1,0 +1,59 @@
+# 681_rid_attr_names — 少量 RID：__format__/__traceback__/__name__/__module__/__index__
+# RID 只改"名字字面量→Str*"的取法（缓存进 reserved[]，永久根），语义必须与 pyl_str_c 完全一致，
+# 且在频繁 minor/major 搬迁后名字串与属性查表仍正确。
+import gc
+
+
+class F:
+    def __format__(self, spec):
+        return "F[" + spec + "]"
+
+
+print(format(F(), ">4"))
+print(f"{F():02d}")
+
+
+def fn():
+    pass
+
+
+class C:
+    pass
+
+
+print(fn.__name__)
+print(C.__name__)
+print(len.__name__)
+print(C.__module__ == __name__)
+print(int.__module__)
+print(type(C.__module__).__name__)
+
+
+class I:
+    def __index__(self):
+        return 255
+
+
+print(hex(I()))
+print(int(I()))
+print(bin(I()))
+
+try:
+    raise ValueError("boom")
+except ValueError as e:
+    print(isinstance(e.__traceback__, str))
+    print(len(e.__traceback__) > 0)
+    print("boom" in str(e))
+
+# 名字串是常驻根：搬迁/回收后仍可命中，查表结果不变
+for i in range(20000):
+    if i % 97 == 0:
+        junk = [str(j) for j in range(50)]
+    if format(F(), str(i)) != "F[" + str(i) + "]":
+        print("format-bad", i)
+        break
+gc.collect()
+print(format(F(), "x"))
+print(fn.__name__, C.__name__, len.__name__)
+print(hex(I()))
+print(C.__module__ == __name__)

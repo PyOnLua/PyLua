@@ -1280,7 +1280,7 @@ static Value n_base_conv(VM& vm, Value v, int base, const char* pfx) {
   if (!v_is_bigint(v) && !v_as_int64(vm, v, &i)) {  // __index__ 钩子（CPython 同：hex/bin/oct 收 __index__）
     if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
       Instance* in = (Instance*)v_ptr(v);
-      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__index__"));
+      Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_INDEX));
       if (f != VAL_UNDEF) {
         Value self = v;
         v = pyl_call(vm, f, &self, 1);

@@ -3013,13 +3013,13 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       Value fav;
       if (fn->slots && dict_get_str(vm, fn->slots, name, &fav)) { *out = fav; return true; }
       if (dunder_name(name, 7) &&
-          (str_eq(name, pyl_str_c(vm, "__globals__")) || str_eq(name, pyl_str_c(vm, "__module__")) ||
+          (str_eq(name, pyl_str_c(vm, "__globals__")) || str_eq(name, pyl_rstr(vm, RID_MODULE)) ||
            str_eq(name, pyl_str_c(vm, "__code__")))) {
         *out = pyl_getattr(vm, obj, name);  // 数据描述符：先于 __dict__（同 pyl_getattr）
         return true;
       }
       if (fn->attrs && dict_get_str(vm, fn->attrs, name, &fav)) { *out = fav; return true; }
-      if (fn->p->name && str_eq(name, pyl_str_c(vm, "__name__"))) { *out = v_ptrv(fn->p->name); return true; }
+      if (fn->p->name && str_eq(name, pyl_rstr(vm, RID_NAME))) { *out = v_ptrv(fn->p->name); return true; }
       if (str_eq(name, pyl_str_c(vm, "__annotations__")) || str_eq(name, pyl_str_c(vm, "__annotate__")) ||
           str_eq(name, pyl_str_c(vm, "__type_params__")) ||
           str_eq(name, pyl_str_c(vm, "__defaults__")) ||
@@ -3032,7 +3032,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
     }
     if (o->tt == T_TYPE) {
       Type* t = (Type*)o;
-      if (t->name && str_eq(name, pyl_str_c(vm, "__name__"))) { *out = v_ptrv(t->name); return true; }
+      if (t->name && str_eq(name, pyl_rstr(vm, RID_NAME))) { *out = v_ptrv(t->name); return true; }
       {
         Value sv;
         if (type_getset_attr(vm, t, name, &sv)) { *out = sv; return true; }
@@ -3068,7 +3068,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
           *out = t->qualname ? v_ptrv(t->qualname) : (t->name ? v_ptrv(t->name) : VAL_NONE);
           return true;
         }
-        if (str_eq(name, pyl_str_c(vm, "__module__")) && type_is_static(vm, t)) {
+        if (str_eq(name, pyl_rstr(vm, RID_MODULE)) && type_is_static(vm, t)) {
           *out = v_ptrv(pyl_str_c(vm, "builtins"));
           return true;
         }
@@ -3120,7 +3120,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
     }
     if (o->tt == T_NATIVE || o->tt == T_BOUND) {  // 内建函数 / 绑定方法的名字（与 pyl_getattr 同序）
       if (dunder_name(name, 7) &&
-          (str_eq(name, pyl_str_c(vm, "__name__")) || str_eq(name, pyl_str_c(vm, "__qualname__")))) {
+          (str_eq(name, pyl_rstr(vm, RID_NAME)) || str_eq(name, pyl_str_c(vm, "__qualname__")))) {
         Value fn = o->tt == T_NATIVE ? obj : ((Bound*)o)->func;
         if (v_is_ptr(fn) && v_ptr(fn)->tt == T_NATIVE && ((Native*)v_ptr(fn))->name) {
           *out = v_ptrv(((Native*)v_ptr(fn))->name);
@@ -3323,8 +3323,8 @@ bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out) {
 
 // 函数的槽位属性：CPython 里是函数对象上的 getset 槽位（__name__/__qualname__/__doc__/ __module__/__code__），写入不进 __dict__——本 VM 存进 Function.slots
 static bool func_slot_attr(VM& vm, Str* name) {
-  return str_eq(name, pyl_str_c(vm, "__name__")) || str_eq(name, pyl_str_c(vm, "__qualname__")) ||
-         str_eq(name, pyl_str_c(vm, "__doc__")) || str_eq(name, pyl_str_c(vm, "__module__")) ||
+  return str_eq(name, pyl_rstr(vm, RID_NAME)) || str_eq(name, pyl_str_c(vm, "__qualname__")) ||
+         str_eq(name, pyl_str_c(vm, "__doc__")) || str_eq(name, pyl_rstr(vm, RID_MODULE)) ||
          str_eq(name, pyl_str_c(vm, "__code__")) || str_eq(name, pyl_str_c(vm, "__annotate__")) ||
          str_eq(name, pyl_str_c(vm, "__annotations__")) || str_eq(name, pyl_str_c(vm, "__type_params__"));
 }
@@ -3542,7 +3542,7 @@ void type_setattr_default(VM& vm, Value obj, Str* name, Value v) {
   if ((t->tp_flags & TFC_IMMUTABLETYPE) && !(t->tp_flags & TFC_HEAPTYPE))
     pyl_error(vm, EXC_TYPE, "cannot set '%s' attribute of immutable type '%s'",
               name->data, t->name ? t->name->data : "?");
-  bool is_name = str_eq(name, pyl_str_c(vm, "__name__"));
+  bool is_name = str_eq(name, pyl_rstr(vm, RID_NAME));
   bool is_qual = !is_name && str_eq(name, pyl_str_c(vm, "__qualname__"));
   if (is_name || is_qual) {
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
@@ -3574,7 +3574,7 @@ void type_setattr_default(VM& vm, Value obj, Str* name, Value v) {
 // type.__getattribute__ 的默认实现
 Value type_getattr_default(VM& vm, Value obj, Str* name) {
       Type* t = (Type*)v_ptr(obj);
-      if (name == pyl_str_c(vm, "__name__") || str_eq(name, pyl_str_c(vm, "__name__"))) {
+      if (name == pyl_rstr(vm, RID_NAME) || str_eq(name, pyl_rstr(vm, RID_NAME))) {
         if (t->name) return v_ptrv(t->name);
       }
       {  // __mro__/__bases__/__base__/__dict__：type 上的 getset（先于类字典）
@@ -3595,7 +3595,7 @@ Value type_getattr_default(VM& vm, Value obj, Str* name) {
       // 合成槽位：__qualname__（CPython 3.13+ 类对象槽位，不在类字典；类字典里若有同名条目上面已返回——赋值 C.__qualname__ = ... 现落在类字典，读取仍动态生效）；内建类型的 __module__ 恒 'builtins'
       if (str_eq(name, pyl_str_c(vm, "__qualname__")))
         return t->qualname ? v_ptrv(t->qualname) : (t->name ? v_ptrv(t->name) : VAL_NONE);
-      if (str_eq(name, pyl_str_c(vm, "__module__")) && type_is_static(vm, t))
+      if (str_eq(name, pyl_rstr(vm, RID_MODULE)) && type_is_static(vm, t))
         return v_ptrv(pyl_str_c(vm, "builtins"));
       // __doc__ 也是 type 上的 getset
       if (str_eq(name, pyl_str_c(vm, "__doc__"))) return VAL_NONE;
@@ -3782,12 +3782,12 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       if (f->slots && dict_get_str(vm, f->slots, name, &fav)) return fav;
       // 合成属性全是 dunder 名：非 dunder 名直接落到 attrs → 方法表，不做名字比较
       if (dunder_name(name, 7) &&
-          (str_eq(name, pyl_str_c(vm, "__globals__")) || str_eq(name, pyl_str_c(vm, "__module__")))) {
+          (str_eq(name, pyl_str_c(vm, "__globals__")) || str_eq(name, pyl_rstr(vm, RID_MODULE)))) {
         Value ev = f->nupvals > 0 && f->upvals[0] ? *f->upvals[0]->slot : VAL_NONE;
         if (str_eq(name, pyl_str_c(vm, "__globals__"))) return v_is_ptr(ev) ? ev : VAL_NONE;
         if (v_is_ptr(ev) && v_ptr(ev)->tt == T_DICT) {
           Value mn;
-          if (dict_get_str(vm, (Dict*)v_ptr(ev), pyl_str_c(vm, "__name__"), &mn)) return mn;
+          if (dict_get_str(vm, (Dict*)v_ptr(ev), pyl_rstr(vm, RID_NAME), &mn)) return mn;
         }
         return VAL_NONE;
       }
@@ -3813,7 +3813,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
         }
         return v_ptrv(f->attrs);
       }
-      if (f->p->name && str_eq(name, pyl_str_c(vm, "__name__")))
+      if (f->p->name && str_eq(name, pyl_rstr(vm, RID_NAME)))
         return v_ptrv(f->p->name);
       if (str_eq(name, pyl_str_c(vm, "__doc__")))
         return f->p->doc ? v_ptrv(f->p->doc) : VAL_NONE;  // 无文档串=None（CPython 同）
@@ -4001,7 +4001,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
     if (o->tt == T_NATIVE || o->tt == T_BOUND) {
       // __name__ / __qualname__：内建函数的名字（绑定方法取被绑定函数的；无名 native 不提供）
       if (dunder_name(name, 7) &&
-          (str_eq(name, pyl_str_c(vm, "__name__")) || str_eq(name, pyl_str_c(vm, "__qualname__")))) {
+          (str_eq(name, pyl_rstr(vm, RID_NAME)) || str_eq(name, pyl_str_c(vm, "__qualname__")))) {
         Value fn = o->tt == T_NATIVE ? obj : ((Bound*)o)->func;
         if (v_is_ptr(fn) && v_ptr(fn)->tt == T_NATIVE && ((Native*)v_ptr(fn))->name)
           return v_ptrv(((Native*)v_ptr(fn))->name);
