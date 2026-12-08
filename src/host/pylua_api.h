@@ -324,10 +324,11 @@ struct HostCallArgs {
       nreg++;
     }
   }
-  // 顺序展开（逗号折叠保证从左到右）；off 为实参在栈上的起始偏移
+  // 顺序展开（逗号折叠保证从左到右）。每次转换现读 vm.co->stack：前一个实参的 __index__/
+  // __str__ 等用户钩子可触发搬迁 GC（栈槽就地更新），提前拷进局部 av[] 的后续实参即成悬垂。
   template <size_t Off, size_t... I>
-  void conv_all(const Value* av, std::index_sequence<I...>) {
-    (conv<I>(av[I + Off]), ...);
+  void conv_all(uint32_t ab, std::index_sequence<I...>) {
+    (conv<I>(vm.co->stack[ab + Off + I]), ...);
   }
 };
 
@@ -346,11 +347,9 @@ static Value host_conv_ret(VM& vm, Fn&& fn) {
 template <typename Ret, typename... Args, size_t... I>
 static Value invoke_free(VM& vm, uint32_t ab, Ret (*f)(Args...),
                          std::index_sequence<I...>) {
-  // 求值所有实参后调用（int 列表展开保证顺序）
-  Value av[sizeof...(Args) ? sizeof...(Args) : 1] = {vm.co->stack[ab + I]...};
-  (void)av;
+  // 实参逐个现读栈槽并转换（不预拷贝）：转换可重入，搬迁后后续实参原件仍在栈上
   HostCallArgs<Args...> ha(vm);
-  ha.template conv_all<0>(av, std::index_sequence<I...>{});
+  ha.template conv_all<0>(ab, std::index_sequence<I...>{});
   return host_conv_ret<Ret>(vm, [&]() {
     return std::apply([&](auto&... o) { return f(std::move(*o)...); }, ha.tup);
   });
@@ -358,10 +357,8 @@ static Value invoke_free(VM& vm, uint32_t ab, Ret (*f)(Args...),
 template <typename... Args, size_t... I>
 static Value invoke_free_void(VM& vm, uint32_t ab, void (*f)(Args...),
                               std::index_sequence<I...>) {
-  Value av[sizeof...(Args) ? sizeof...(Args) : 1] = {vm.co->stack[ab + I]...};
-  (void)av;
   HostCallArgs<Args...> ha(vm);
-  ha.template conv_all<0>(av, std::index_sequence<I...>{});
+  ha.template conv_all<0>(ab, std::index_sequence<I...>{});
   std::apply([&](auto&... o) { f(std::move(*o)...); }, ha.tup);
   return VAL_NONE;
 }
@@ -425,10 +422,8 @@ static T* self_ptr(VM& vm, uint32_t ab, Type* owner) {
 template <typename T, typename Ret, typename... Args, size_t... I>
 static Value invoke_member(VM& vm, uint32_t ab, T* self, Ret (T::*f)(Args...),
                            std::index_sequence<I...>) {
-  Value av[sizeof...(Args) ? sizeof...(Args) : 1] = {vm.co->stack[ab + 1 + I]...};
-  (void)av;
   HostCallArgs<Args...> ha(vm);
-  ha.template conv_all<0>(av, std::index_sequence<I...>{});
+  ha.template conv_all<0>(ab + 1, std::index_sequence<I...>{});
   return host_conv_ret<Ret>(vm, [&]() {
     return std::apply([&](auto&... o) { return (self->*f)(std::move(*o)...); }, ha.tup);
   });
@@ -436,20 +431,16 @@ static Value invoke_member(VM& vm, uint32_t ab, T* self, Ret (T::*f)(Args...),
 template <typename T, typename... Args, size_t... I>
 static Value invoke_member_void(VM& vm, uint32_t ab, T* self, void (T::*f)(Args...),
                                 std::index_sequence<I...>) {
-  Value av[sizeof...(Args) ? sizeof...(Args) : 1] = {vm.co->stack[ab + 1 + I]...};
-  (void)av;
   HostCallArgs<Args...> ha(vm);
-  ha.template conv_all<0>(av, std::index_sequence<I...>{});
+  ha.template conv_all<0>(ab + 1, std::index_sequence<I...>{});
   std::apply([&](auto&... o) { (self->*f)(std::move(*o)...); }, ha.tup);
   return VAL_NONE;
 }
 template <typename T, typename Ret, typename... Args, size_t... I>
 static Value invoke_member_c(VM& vm, uint32_t ab, T* self, Ret (T::*f)(Args...) const,
                              std::index_sequence<I...>) {
-  Value av[sizeof...(Args) ? sizeof...(Args) : 1] = {vm.co->stack[ab + 1 + I]...};
-  (void)av;
   HostCallArgs<Args...> ha(vm);
-  ha.template conv_all<0>(av, std::index_sequence<I...>{});
+  ha.template conv_all<0>(ab + 1, std::index_sequence<I...>{});
   return host_conv_ret<Ret>(vm, [&]() {
     return std::apply([&](auto&... o) { return (self->*f)(std::move(*o)...); }, ha.tup);
   });
@@ -457,20 +448,16 @@ static Value invoke_member_c(VM& vm, uint32_t ab, T* self, Ret (T::*f)(Args...) 
 template <typename T, typename... Args, size_t... I>
 static Value invoke_member_c_void(VM& vm, uint32_t ab, T* self, void (T::*f)(Args...) const,
                                   std::index_sequence<I...>) {
-  Value av[sizeof...(Args) ? sizeof...(Args) : 1] = {vm.co->stack[ab + 1 + I]...};
-  (void)av;
   HostCallArgs<Args...> ha(vm);
-  ha.template conv_all<0>(av, std::index_sequence<I...>{});
+  ha.template conv_all<0>(ab + 1, std::index_sequence<I...>{});
   std::apply([&](auto&... o) { (self->*f)(std::move(*o)...); }, ha.tup);
   return VAL_NONE;
 }
 
 template <typename T, typename... Args, size_t... I>
 static T* construct_at(VM& vm, uint32_t ab, std::index_sequence<I...>) {
-  Value av[sizeof...(Args) ? sizeof...(Args) : 1] = {vm.co->stack[ab + 1 + I]...};  // __init__(self, *a)：self=ARG0
-  (void)av;
-  HostCallArgs<Args...> ha(vm);
-  ha.template conv_all<0>(av, std::index_sequence<I...>{});
+  HostCallArgs<Args...> ha(vm);  // __init__(self, *a)：self=ARG0，实参从 ab+1 起
+  ha.template conv_all<0>(ab + 1, std::index_sequence<I...>{});
   return std::apply([&](auto&... o) { return new T(std::move(*o)...); }, ha.tup);
 }
 
@@ -515,10 +502,8 @@ struct Thunk<std::function<Ret(Args...)>> {
   }
   template <size_t... I>
   static Value call_impl(VM& vm, uint32_t ab, Fn& f, std::index_sequence<I...>) {
-    Value av[sizeof...(Args) ? sizeof...(Args) : 1] = {vm.co->stack[ab + I]...};
-    (void)av;
     HostCallArgs<Args...> ha(vm);
-    ha.template conv_all<0>(av, std::index_sequence<I...>{});
+    ha.template conv_all<0>(ab, std::index_sequence<I...>{});
     return host_conv_ret<Ret>(vm, [&]() {
       return std::apply([&](auto&... o) { return f(std::move(*o)...); }, ha.tup);
     });
@@ -537,10 +522,8 @@ struct Thunk<std::function<void(Args...)>> {
   }
   template <size_t... I>
   static Value call_impl(VM& vm, uint32_t ab, Fn& f, std::index_sequence<I...>) {
-    Value av[sizeof...(Args) ? sizeof...(Args) : 1] = {vm.co->stack[ab + I]...};
-    (void)av;
     HostCallArgs<Args...> ha(vm);
-    ha.template conv_all<0>(av, std::index_sequence<I...>{});
+    ha.template conv_all<0>(ab, std::index_sequence<I...>{});
     std::apply([&](auto&... o) { f(std::move(*o)...); }, ha.tup);
     return VAL_NONE;
   }

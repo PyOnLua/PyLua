@@ -713,6 +713,8 @@ void mon_exception_handled(VM& vm, CallInfo* ci, uint32_t off) {
 void mon_stop_iteration(VM& vm, Proto* p, uint32_t off, Value value) {
   MonitorState* m = vm.mon;
   if (!m || !m->active || !p) return;
+  // 分支事件会跑用户回调（可搬迁/回收）：value 是形参局部，需自动搬迁根
+  LocalPin lv(vm, value);
   // 同一个耗尽出口也是循环条件分支（落向后继 JMP 的 exit 方向）
   mon_branch_event(vm, p, off, off + 1, false);
   Value extra[1] = {value};

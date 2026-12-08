@@ -255,6 +255,9 @@ static Module* ensure_package(VM& vm, const char* pkgname) {
 }
 
 static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
+  // name 是 Str（不搬）但可被回收：入口 pcall（插件初始化可跑脚本）后仍要用它注册/拼父包名
+  Value nv = v_ptrv(name);
+  LocalPin lpn(vm, nv);
   char errbuf[256];
   void* lib = pyl_dylib_open(path.c_str(), errbuf, (int)sizeof errbuf);
   if (!lib)
@@ -497,6 +500,9 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
 }
 
 Module* pyl_import_module(VM& vm, Str* name) {
+  // name 是 Str（不搬）但可被回收：编译/反序列化/父包递归/模块体执行都是 GC 点；入口即钉
+  Value nv = v_ptrv(name);
+  LocalPin lpn(vm, nv);
   // 缓存命中
   Value cached;
   if (dict_get_str(vm, vm.modules, name, &cached) &&
