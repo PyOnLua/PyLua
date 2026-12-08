@@ -249,11 +249,25 @@ static lpq_result* call_simple(PgConn* c, const char* cmd, int send, int* ok) {
   return r;
 }
 
+// 捕获连接错误消息：deliver_notices 会跑脚本，处理器重入可发新命令覆盖连接错误区，
+// 失败路径必须先抓消息再投递通知（2026-12-09 审核 P2）。
+static void capture_conn_error(PgConn* c, char* buf, size_t cap) {
+  const char* em = (c && c->conn) ? g_pg.error_message(c->conn) : NULL;
+  pg_clean_conn_error(em, buf, cap);
+}
+static void raise_conn_error_captured(const pyl_ApiV1* api, pyl_vm* vm, const char* what,
+                                      const char* msg) {
+  if (!msg[0]) pg_raise_db(api, vm, "OperationalError", "%s failed", what);
+  pg_raise_db(api, vm, "OperationalError", "%s failed: %s", what, msg);
+}
+
 static pyl_value finish_query(const pyl_ApiV1* api, pyl_vm* vm, PgConn* c, lpq_result* r, int ok,
                               int send, const char* what) {
   if (!ok || (!send && !r)) {
+    char emsg[384];
+    capture_conn_error(c, emsg, sizeof emsg);
     deliver_notices(api, vm, c);
-    pg_raise_conn_error(api, vm, c->conn, what);
+    raise_conn_error_captured(api, vm, what, emsg);
   }
   // 先投递通知（可跑脚本、可 GC），再包 PGresult 盒：盒从创建到返回之间无 GC 点
   deliver_notices(api, vm, c);
@@ -514,10 +528,12 @@ static pyl_value conn_consume_input(const pyl_ApiV1* api, pyl_vm* vm, uint32_t a
                                     pyl_kw* kw, void* user) {
   PgConn* c = conn_live(api, vm, user);
   int ok;
+  char emsg[384];
   PG_UNUSED(ab, nargs, kw);
   ok = g_pg.consume_input(c->conn);
+  if (ok != 1) capture_conn_error(c, emsg, sizeof emsg);
   deliver_notices(api, vm, c);
-  if (ok != 1) pg_raise_conn_error(api, vm, c->conn, "consuming input");
+  if (ok != 1) raise_conn_error_captured(api, vm, "consuming input", emsg);
   return PYL_NONE;
 }
 
@@ -614,8 +630,13 @@ static pyl_value conn_put_copy_data(const pyl_ApiV1* api, pyl_vm* vm, uint32_t a
   p = pg_buffer_ptr(api, vm, pg_arg_or_kw(api, vm, 0, "buffer"), "buffer", &n);
   if (n > (size_t)INT_MAX) pg_raise_builtin(api, vm, "ValueError", "buffer too large");
   rv = g_pg.put_copy_data(c->conn, p ? (const char*)p : empty, (int)n);
+  if (rv < 0) {
+    char emsg[384];
+    capture_conn_error(c, emsg, sizeof emsg);
+    deliver_notices(api, vm, c);
+    raise_conn_error_captured(api, vm, "sending copy data", emsg);
+  }
   deliver_notices(api, vm, c);
-  if (rv < 0) pg_raise_conn_error(api, vm, c->conn, "sending copy data");
   return api->new_int(vm, (int64_t)rv);
 }
 
@@ -629,8 +650,13 @@ static pyl_value conn_put_copy_end(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab
   if (!pg_is_absent(err_v)) err = (char*)pg_bytes_dup(api, vm, err_v, "error", NULL);
   rv = g_pg.put_copy_end(c->conn, err);
   free(err);
+  if (rv < 0) {
+    char emsg[384];
+    capture_conn_error(c, emsg, sizeof emsg);
+    deliver_notices(api, vm, c);
+    raise_conn_error_captured(api, vm, "sending copy end", emsg);
+  }
   deliver_notices(api, vm, c);
-  if (rv < 0) pg_raise_conn_error(api, vm, c->conn, "sending copy end");
   return api->new_int(vm, (int64_t)rv);
 }
 
@@ -645,8 +671,13 @@ static pyl_value conn_get_copy_data(const pyl_ApiV1* api, pyl_vm* vm, uint32_t a
   nbytes = g_pg.get_copy_data(c->conn, &buffer,
                               (int)pg_arg_int(api, vm, pg_arg_or_kw(api, vm, 0, "async_"),
                                               "async_", 0));
+  if (nbytes == -2) {
+    char emsg[384];
+    capture_conn_error(c, emsg, sizeof emsg);
+    deliver_notices(api, vm, c);
+    raise_conn_error_captured(api, vm, "receiving copy data", emsg);
+  }
   deliver_notices(api, vm, c);
-  if (nbytes == -2) pg_raise_conn_error(api, vm, c->conn, "receiving copy data");
   items[0] = api->new_int(vm, (int64_t)nbytes);
   items[1] = (nbytes > 0 && buffer) ? pg_take_buffer(api, vm, buffer, buffer, (size_t)nbytes, 1)
                                     : api->new_bytes(vm, "", 0);
@@ -695,8 +726,13 @@ static pyl_value conn_send_flush_request(const pyl_ApiV1* api, pyl_vm* vm, uint3
   PG_UNUSED(ab, nargs, kw);
   PG_REQUIRE(send_flush_request, 140000, "PQsendFlushRequest");
   rv = g_pg.send_flush_request(c->conn);
+  if (rv == 0) {
+    char emsg[384];
+    capture_conn_error(c, emsg, sizeof emsg);
+    deliver_notices(api, vm, c);
+    raise_conn_error_captured(api, vm, "flush request", emsg);
+  }
   deliver_notices(api, vm, c);
-  if (rv == 0) pg_raise_conn_error(api, vm, c->conn, "flush request");
   return PYL_NONE;
 }
 
@@ -712,8 +748,13 @@ static pyl_value conn_encrypt_password(const pyl_ApiV1* api, pyl_vm* vm, uint32_
   pg_guard(api, vm, fill_encrypt_cb, &q, query_cleanup);
   out = g_pg.encrypt_password_conn(c->conn, q.s[0], q.s[1], q.s[2]);
   query_cleanup(&q);
+  if (!out) {
+    char emsg[384];
+    capture_conn_error(c, emsg, sizeof emsg);
+    deliver_notices(api, vm, c);
+    raise_conn_error_captured(api, vm, "password encryption", emsg);
+  }
   deliver_notices(api, vm, c);
-  if (!out) pg_raise_conn_error(api, vm, c->conn, "password encryption");
   return pg_take_buffer(api, vm, out, out, strlen(out), 1);
 }
 
@@ -733,9 +774,13 @@ static pyl_value conn_change_password(const pyl_ApiV1* api, pyl_vm* vm, uint32_t
   query_cleanup(&q);
   ok = r && g_pg.result_status(r) == LPQ_PGRES_COMMAND_OK;
   if (r) g_pg.clear(r);
+  if (!ok) {
+    char emsg[384];
+    capture_conn_error(c, emsg, sizeof emsg);
+    deliver_notices(api, vm, c);
+    raise_conn_error_captured(api, vm, "change password command", emsg);
+  }
   deliver_notices(api, vm, c);
-  if (!ok)
-    pg_raise_conn_error(api, vm, c->conn, "change password command");
   return PYL_NONE;
 }
 
