@@ -8,6 +8,12 @@
 
 namespace pyl {
 
+// 测试接缝（tests/test_all.cpp 的 white-box 用例）：让下一次匹配 type_name 的 new_object
+// 在“self/hooks 已挂、句柄尚未交付”的窗口失败（模拟 OOM），用于回归失败后 GC 不得再跑
+// 插件 free 钩子。传 nullptr 关闭；命中一次后自动复位。
+static const char* g_test_newobj_fail_type = nullptr;
+void pyl_test_new_object_fail_next(const char* type_name) { g_test_newobj_fail_type = type_name; }
+
 namespace {
 
 // 插件函数盒：所有权归所属 Native（GC 回收时经 user_free 释放）
@@ -305,6 +311,31 @@ static pyl_value x_new_function(pyl_vm* v, pyl_cfun_t fn, void* user) {
   }
   return api_ret(vm, v_ptrv(n));
 }
+// 测试接缝的判定（变量与设置入口在文件头，需外部链接给 tests/test_all.cpp）。
+static bool take_test_newobj_failure(const pyl_obj_hooks* hooks) {
+  const char* want = g_test_newobj_fail_type;
+  if (!want) return false;
+  if (!hooks || !hooks->type_name || strcmp(want, hooks->type_name) != 0) return false;
+  g_test_newobj_fail_type = nullptr;
+  return true;
+}
+
+namespace {
+struct NewObjectInit {
+  PluginObj* po;
+  const pyl_obj_hooks* hooks;
+  pyl_value out;
+};
+static void new_object_init(VM& vm, void* ud) {
+  NewObjectInit* w = (NewObjectInit*)ud;
+  if (take_test_newobj_failure(w->hooks))
+    pyl_error(vm, EXC_MEMORY, "test: injected new_object failure");
+  w->po->type = pyl_plugin_type(vm, w->hooks);
+  // v8：插件对象字段持有的是句柄；句柄表已覆盖根，不再登记 mark 链。
+  w->out = api_ret(vm, v_ptrv(w->po));
+}
+}  // namespace
+
 static pyl_value x_new_object(pyl_vm* v, const pyl_obj_hooks* hooks, void* self) {
   VM& vm = as_vm(v);
   if (!hooks)
@@ -315,12 +346,20 @@ static pyl_value x_new_object(pyl_vm* v, const pyl_obj_hooks* hooks, void* self)
   po->type = nullptr;
   po->attrs = nullptr;
   po->gc_mark_next = nullptr;
-  // 类型身份懒建可能分配：po 在返回给插件前放进根作用域；插件收到后自行用 roots_push 保活。
+  // 类型身份懒建与句柄交付都可能 OOM：整段走 pcall_native 落点。失败时对象从未交付给
+  // 插件——清空 hooks/self，GC sweep 不得再调插件 free，否则与插件 on_fail 二次释放同一
+  // self（2026-12-09 审核 P1）；self 的所有权仍在插件侧。
   RootScope rs(vm);
   rs.pin(v_ptrv(po));
-  po->type = pyl_plugin_type(vm, hooks);
-  // v8：插件对象字段持有的是句柄；句柄表已覆盖根，不再登记 mark 链。
-  return api_ret(vm, v_ptrv(po));
+  NewObjectInit w{po, hooks, PYL_NONE};
+  Value err = VAL_NONE;
+  if (pyl_pcall_native(vm, new_object_init, &w, &err)) {
+    po->hooks = nullptr;
+    po->self = nullptr;
+    po->type = nullptr;
+    pyl_throw(vm, err);
+  }
+  return w.out;
 }
 
 // ---- v5：值构造 / 异常 / 屏障 ----
