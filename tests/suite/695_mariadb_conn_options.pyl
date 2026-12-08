@@ -1,0 +1,22 @@
+# 695_mariadb_conn_options — 审核-08：connect() 负数/越界整数选项必须干净报错，
+# 不得静默回绕（旧实现 (unsigned int)v / (size_t)v 把 -1 变成 4294967295）。
+# 本用例只走选项校验，不建连、不触网。
+import _mariadb
+from db import dbapi
+
+if not _mariadb.available():
+    raise SystemExit('695 需要 libmariadb: ' + _mariadb.load_error())
+
+for label, opts in (
+    ('neg-timeout', [['connect_timeout', -1]]),
+    ('big-timeout', [['connect_timeout', 1 << 40]]),
+    ('neg-packet', [['max_allowed_packet', -1]]),
+    ('neg-port', [['port', -1]]),
+):
+    try:
+        _mariadb.connect(opts)
+    except Exception as e:
+        print(label, type(e).__name__, e)
+    else:
+        print(label, 'no-error')
+print('DONE')

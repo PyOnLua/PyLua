@@ -1,0 +1,5 @@
+neg-timeout ProgrammingError connect(): 'connect_timeout' must be between 0 and 4294967295
+big-timeout ProgrammingError connect(): 'connect_timeout' must be between 0 and 4294967295
+neg-packet ProgrammingError connect(): 'max_allowed_packet' is out of range
+neg-port ProgrammingError connect(): 'port' must be an integer between 0 and 65535
+DONE

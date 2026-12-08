@@ -45,7 +45,9 @@ void madb_guard(const pyl_ApiV1* api, pyl_vm* vm, pyl_pcall_native_fn fn, void* 
 
 // ---- 实参辅助 ----
 // 取 str 实参的副本（malloc）。str_data 指针仅到下次 api 调用有效，凡跨 api 调用
-// 使用都要先拷贝。实参不是 str → 抛 TypeError。
+// 使用都要先拷贝。实参不是 str → 抛 TypeError。*len_out（可空）收原始长度（含嵌入 NUL）。
+char* madb_arg_strdup_len(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const char* argname,
+                          size_t* len_out);
 char* madb_arg_strdup(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const char* argname);
 
 // ---------------------------------------------------------------- 对象
@@ -53,6 +55,7 @@ typedef struct MadbConn {
   madb_mysql* db;
   int refs;
   int closed;
+  int in_fetch;           // 行构造中（脚本构造器 Decimal/日期可重入）：禁止释放行缓冲/关闭连接
   struct MadbRes* res;    // 存活的结果对象链（侵入式双向，便于 O(1) 摘除）
   struct MadbStmt* stmt;  // 存活的语句对象链
 } MadbConn;
@@ -95,10 +98,12 @@ typedef struct MadbStmt {
   madb_bool* rnull;
   unsigned int nbind;
   // 参数绑定（库在 bind_param 时拷贝 MYSQL_BIND 数组，缓冲须活到 execute 之后）。
-  // 字符串/二进制参数的缓冲按需增长，pcap 记各自容量
+  // 字符串/二进制参数的缓冲按需增长，pcap 记各自容量。
+  // 🔴不得用 union：int/float/time 与 char* 复用同一 8 字节会把指针写成标量位型，
+  // 释放/realloc 时对任意地址操作（任意 free/写）。字符串缓冲与标量槽必须分开。
   unsigned int nparams;
   madb_bind* pbind;
-  union MadbPVal {
+  struct MadbPVal {
     int64_t i;
     double d;
     madb_time t;

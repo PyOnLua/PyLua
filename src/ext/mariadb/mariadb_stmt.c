@@ -100,7 +100,7 @@ static int ensure_pbuf(MadbStmt* s, unsigned int i, size_t cap) {
 static void bind_param(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s, unsigned int i,
                        pyl_value v) {
   madb_bind* b = &s->pbind[i];
-  union MadbPVal* pv = &s->pval[i];
+  struct MadbPVal* pv = &s->pval[i];
   int t = api->type(vm, v);
   int ok = 0;
   memset(b, 0, sizeof *b);
@@ -230,17 +230,15 @@ static void stmt_fail_prepare(const pyl_ApiV1* api, pyl_vm* vm, madb_stmt* st) {
 }
 
 // 关底层语句。库规定"别的语句无待决结果"时才允许 free_result / stmt_close：本语句
-// 的待决结果先释放；仍失败（别的语句占着连接）就把整条连接的待决结果清掉再关。
+// 的待决结果先释放；仍失败（别的语句占着连接）就把整条连接的待决结果清掉。
+// 🔴mysql_stmt_close 即使返回非零也已释放句柄（Connector/C 契约）：只调一次，
+// 二次调用必是 double-free/UAF。
 static void stmt_close_lib(MadbStmt* s) {
-  int rc = 0;
   if (!s->stmt) return;
   if (!s->conn->closed && s->conn->db) {
-    if (s->has_result) rc = g_ma.stmt_free_result(s->stmt);
-    if (rc == 0) rc = g_ma.stmt_close(s->stmt);
-    if (rc != 0) {
-      madb_conn_clear_pending(s->conn);
-      g_ma.stmt_close(s->stmt);
-    }
+    if (s->has_result && g_ma.stmt_free_result(s->stmt) != 0)
+      madb_conn_clear_pending(s->conn);  // 别的语句占着连接：清掉再关（close 本身只一次）
+    g_ma.stmt_close(s->stmt);
   } else {
     g_ma.stmt_close(s->stmt);  // 连接已关：库已让语句失效，这里只负责释放内存
   }
@@ -256,7 +254,8 @@ static void stmt_free_resources(MadbStmt* s) {
   free(s->rbind);
   free(s->rlen);
   free(s->rnull);
-  for (i = 0; i < s->nparams; i++) free(s->pval[i].s);
+  if (s->pval)  // calloc 部分成功（pval 为 NULL）时也要能走到这里
+    for (i = 0; i < s->nparams; i++) free(s->pval[i].s);
   free(s->pbind);
   free(s->pval);
   free(s->pcap);
@@ -300,7 +299,7 @@ pyl_value madb_stmt_new(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c, const cha
   if (np) {
     s->nparams = (unsigned int)np;
     s->pbind = (madb_bind*)calloc(np, sizeof(madb_bind));
-    s->pval = (union MadbPVal*)calloc(np, sizeof(union MadbPVal));
+    s->pval = (struct MadbPVal*)calloc(np, sizeof(struct MadbPVal));
     s->pcap = (unsigned long*)calloc(np, sizeof(unsigned long));
     if (!s->pbind || !s->pval || !s->pcap) {
       stmt_close_lib(s);
@@ -426,7 +425,9 @@ static pyl_value stmt_col(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* f, 
     default: {
       // 日期时间类的原始长度是二进制字节数，取成文本后更长：保底 64 字节
       unsigned long need = s->rlen[i];
-      unsigned long cap = need + 1 > 64 ? need + 1 : 64;
+      unsigned long cap;
+      if (need == (unsigned long)-1) need = 64;  // 库未给长度：走保底，靠下方 berr/len 复核
+      cap = need + 1 > 64 ? need + 1 : 64;
       if (s->ccap < cap) {
         void* p = realloc(s->cbuf, cap);
         if (!p) madb_raise_builtin(api, vm, "MemoryError", "out of memory");
@@ -437,7 +438,29 @@ static pyl_value stmt_col(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* f, 
       b.buffer = s->cbuf;
       b.buffer_length = cap;
       if (g_ma.stmt_fetch_column(s->stmt, &b, i, 0)) madb_raise_err(api, vm, NULL, s->stmt);
-      return is_null ? PYL_NONE : madb_value_text(api, vm, f, (const char*)s->cbuf, len);
+      if (is_null) return PYL_NONE;
+      // 截断：库把完整长度写进 len 并置 berr，但只拷了 cap 字节。必须先扩容再重取，
+      // 绝不能拿 len 去读旧缓冲（越界读）；len==(unsigned long)-1 是异常哨兵，直接拒绝。
+      if (berr || len > cap) {
+        unsigned long ncap;
+        void* p;
+        if (len == (unsigned long)-1 || len >= (unsigned long)-2)
+          madb_raise_db(api, vm, "DataError", "invalid column length");
+        ncap = len + 1;
+        p = realloc(s->cbuf, ncap);
+        if (!p) madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+        s->cbuf = p;
+        s->ccap = ncap;
+        berr = 0;
+        len = 0;
+        b.buffer = s->cbuf;
+        b.buffer_length = ncap;
+        if (g_ma.stmt_fetch_column(s->stmt, &b, i, 0)) madb_raise_err(api, vm, NULL, s->stmt);
+        if (is_null) return PYL_NONE;
+        if (berr || len > ncap)
+          madb_raise_db(api, vm, "DataError", "column value truncated");
+      }
+      return madb_value_text(api, vm, f, (const char*)s->cbuf, len);
     }
   }
 }
@@ -459,7 +482,12 @@ static pyl_value stmt_fetch_one(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s, i
     s->eof = 1;
     madb_raise_err(api, vm, NULL, s->stmt);
   }
-  return madb_build_row(api, vm, s->fields, s->nfields, stmt_col, s, rowtype, named_cls, perr);
+  // 行构造期脚本构造器（Decimal/日期类）可重入：守卫期间借 clear_pending/close 保护语句结果
+  s->conn->in_fetch++;
+  pyl_value out = madb_build_row(api, vm, s->fields, s->nfields, stmt_col, s, rowtype, named_cls,
+                                 perr);
+  s->conn->in_fetch--;
+  return out;
 }
 
 // fetch_row(rowtype, named_cls)
@@ -517,6 +545,8 @@ static pyl_value stmt_next_result(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   stmt_check(api, vm, s);
   if (!s->conn->db || s->conn->closed)
     madb_raise_db(api, vm, "ProgrammingError", "Connection not open");
+  if (s->conn->in_fetch)  // 行构造期重入：会释放正在取的行
+    madb_raise_db(api, vm, "ProgrammingError", "next_result() is not allowed during row fetch");
   if (!g_ma.stmt_more_results(s->stmt)) return PYL_FALSE;
   rc = g_ma.stmt_next_result(s->stmt);
   if (rc == -1) return PYL_FALSE;
@@ -566,10 +596,13 @@ STMT_GETTER(stmt_cursor, return s->cursor ? PYL_TRUE : PYL_FALSE)
 // close()：释放底层语句；之后本对象不可再用（脚本层换新语句）
 static pyl_value stmt_close(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                             pyl_kw* kw, void* user) {
-  (void)api;
-  (void)vm;
-  MADB_UNUSED(ab, nargs, kw);
-  stmt_close_lib((MadbStmt*)user);
+  MadbStmt* s = (MadbStmt*)user;
+  (void)ab;
+  (void)nargs;
+  (void)kw;
+  if (s->conn->in_fetch)  // 行构造期重入：stmt_free_result 会释放正在取的行
+    madb_raise_db(api, vm, "ProgrammingError", "statement cannot be closed during row fetch");
+  stmt_close_lib(s);
   return PYL_NONE;
 }
 
