@@ -234,7 +234,9 @@ int madb_api_init(void) {
     DWORD n = GetModuleFileNameW(g_lib, w, 1024);
     if (n > 0 && n < 1024) {
       wchar_t* slash = wcsrchr(w, L'\\');
-      if (slash) {
+      // 目录名后必须留得下 L"plugin"（6 字符 + NUL）：路径极长时直接放弃默认值，
+      // 不得越界写 w（旧代码无条件 lstrcpyW，目录贴尾时栈溢出）。
+      if (slash && (slash - w) <= 1016) {
         DWORD attr;
         lstrcpyW(slash + 1, L"plugin");
         attr = GetFileAttributesW(w);
@@ -431,8 +433,9 @@ void madb_guard(const pyl_ApiV1* api, pyl_vm* vm, pyl_pcall_native_fn fn, void* 
   }
 }
 
-// str_data 指针仅到下次 api 调用有效：取副本
-char* madb_arg_strdup(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const char* argname) {
+// str_data 指针仅到下次 api 调用有效：取副本（*len_out 收原始长度）
+char* madb_arg_strdup_len(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const char* argname,
+                          size_t* len_out) {
   size_t n = 0;
   const char* s;
   char* out;
@@ -443,7 +446,11 @@ char* madb_arg_strdup(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const char*
   if (!out) madb_raise_builtin(api, vm, "MemoryError", "out of memory");
   memcpy(out, s ? s : "", n);
   out[n] = 0;
+  if (len_out) *len_out = n;
   return out;
+}
+char* madb_arg_strdup(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const char* argname) {
+  return madb_arg_strdup_len(api, vm, v, argname, NULL);
 }
 
 // ---------------------------------------------------------------- 连接生命周期
@@ -561,6 +568,9 @@ void madb_conn_clear_pending(MadbConn* c) {
   MadbRes* r;
   MadbStmt* s;
   if (!c || c->closed || !c->db) return;
+  // 取行构造期（脚本 Decimal/日期构造器重入）不得释放正在使用的行缓冲：
+  // 这里静默跳过，重入的命令随后由库报 CR_COMMANDS_OUT_OF_SYNC（干净错误，非 UAF）。
+  if (c->in_fetch) return;
   for (r = c->res; r; r = r->next) {
     if (!r->res) continue;
     madb_res_release(r);
@@ -572,7 +582,10 @@ void madb_conn_clear_pending(MadbConn* c) {
       // 非缓冲：读到结尾；多结果集逐个读尽
       for (;;) {
         if (!s->stored && !s->eof) {
-          while (g_ma.stmt_fetch(s->stmt) == 0) {
+          int rc;
+          // 哑绑定下超长列会报 DATA_TRUNCATED——行本身已消费，必须继续读，
+          // 否则残留行包让连接协议失步（后续命令一律 CR_COMMANDS_OUT_OF_SYNC）。
+          while ((rc = g_ma.stmt_fetch(s->stmt)) == 0 || rc == MADB_STMT_DATA_TRUNCATED) {
           }
           s->eof = 1;
         }
@@ -814,6 +827,10 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
         break;
       }
       case CO_AUTOCOMMIT:
+        if (t != PYL_T_BOOL && t != PYL_T_INT) {  // 不跑 __bool__：脚本重入会在本函数内 longjmp
+          snprintf(ebuf, sizeof ebuf, "connect(): '%s' must be an integer/bool", nbuf);
+          break;
+        }
         autocommit = api->truth(vm, val, &err) ? 1 : 0;
         have_auto = 1;
         break;
@@ -826,11 +843,20 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
           break;
         }
         if (o->kind == CO_UINT) {
+          if (v < 0 || (uint64_t)v > 0xFFFFFFFFull) {  // 负值/超界不得静默回绕
+            snprintf(ebuf, sizeof ebuf, "connect(): '%s' must be between 0 and 4294967295", nbuf);
+            break;
+          }
           unsigned int u = (unsigned int)v;
           g_ma.optionsv(mysql, o->opt, &u);
         } else if (o->kind == CO_SIZE) {
-          size_t sz = (size_t)v;
-          g_ma.optionsv(mysql, o->opt, &sz);
+          // 库按 unsigned long* 读该选项（Win64 上 32 位）：不得传 size_t*（64 位）
+          if (v < 0 || (uint64_t)v > (uint64_t)~(unsigned long)0) {
+            snprintf(ebuf, sizeof ebuf, "connect(): '%s' is out of range", nbuf);
+            break;
+          }
+          unsigned long ul = (unsigned long)v;
+          g_ma.optionsv(mysql, o->opt, &ul);
         } else {
           madb_bool b = v ? 1 : 0;
           g_ma.optionsv(mysql, o->opt, &b);
@@ -861,6 +887,10 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
         break;
       }
       case CO_COMPRESS:
+        if (t != PYL_T_BOOL && t != PYL_T_INT) {
+          snprintf(ebuf, sizeof ebuf, "connect(): '%s' must be an integer/bool", nbuf);
+          break;
+        }
         if (api->truth(vm, val, &err)) g_ma.optionsv(mysql, MADB_OPT_COMPRESS, NULL);
         break;
     }
@@ -871,8 +901,8 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
     g_ma.close(mysql);
     madb_raise_db(api, vm, "ProgrammingError", "%s", ebuf);
   }
-  // 默认：多语句 + utf8mb4 + <DLL 目录>\plugin（存在时）
-  g_ma.optionsv(mysql, MADB_OPT_MULTI_STATEMENTS, NULL);
+  // 默认：utf8mb4 + <DLL 目录>\plugin（存在时）。多语句不默认开启（安全面：注入放大，
+  // 且与 CPython mysqlclient 默认一致）——需要时由 client_flag OR CLIENT_MULTI_STATEMENTS。
   if (!charset_given) g_ma.optionsv(mysql, MADB_SET_CHARSET_NAME, "utf8mb4");
   if (!plugdir_given && madb_lib_dir()) g_ma.optionsv(mysql, MADB_PLUGIN_DIR, madb_lib_dir());
   if (!g_ma.real_connect(mysql, carg[0], carg[1], carg[2], carg[3], port, carg[4], flag) ||

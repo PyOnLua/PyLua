@@ -35,10 +35,11 @@ static void conn_invalidate_stmts(MadbConn* c) {
 
 static pyl_value conn_close(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                             pyl_kw* kw, void* user) {
-  (void)api;
-  (void)vm;
+  MadbConn* c = (MadbConn*)user;
   MADB_UNUSED(ab, nargs, kw);
-  madb_conn_close((MadbConn*)user);
+  if (c->in_fetch)  // 脚本构造器重入 close()：关连接会释放正在读的 MYSQL_RES
+    madb_raise_db(api, vm, "ProgrammingError", "connection cannot be closed during row fetch");
+  madb_conn_close(c);
   return PYL_NONE;
 }
 
@@ -200,6 +201,15 @@ static pyl_value conn_escape_string(const pyl_ApiV1* api, pyl_vm* vm, uint32_t a
   buf = (char*)malloc(2 * n + 1);  // 库约定：目标缓冲至少 2*length+1
   if (!buf) madb_raise_builtin(api, vm, "MemoryError", "out of memory");
   len = g_ma.real_escape_string(c->db, buf, (const char*)(p ? p : ""), (unsigned long)n);
+  if (len == (unsigned long)-1) {  // 出错（连接错误区有原因）：不得把 -1 当长度构造对象
+    char msg[512], ss[16];
+    unsigned int e = g_ma.errcode(c->db);
+    const char *em = g_ma.error(c->db), *es = g_ma.sqlstate(c->db);
+    snprintf(msg, sizeof msg, "%s", (em && *em) ? em : "unknown error");
+    snprintf(ss, sizeof ss, "%s", (es && *es) ? es : "HY000");
+    free(buf);
+    madb_raise_errno(api, vm, e, ss, msg);
+  }
   {
     EscResReq q;
     pyl_value e = PYL_NONE;
@@ -225,6 +235,7 @@ typedef struct {
   pyl_vm* vm;
   MadbConn* c;
   char* sql;
+  size_t sqllen;  // 原始长度：strlen 会截断嵌入 NUL
   int flag;
   int is_prepare;
   pyl_value out;
@@ -240,9 +251,9 @@ static int sql_cb(pyl_vm* vm, void* ud) {
   SqlCtx* x = (SqlCtx*)ud;
   (void)vm;
   if (x->is_prepare)
-    x->out = madb_stmt_new(x->api, x->vm, x->c, x->sql, (unsigned long)strlen(x->sql), x->flag);
+    x->out = madb_stmt_new(x->api, x->vm, x->c, x->sql, (unsigned long)x->sqllen, x->flag);
   else
-    x->out = madb_res_new(x->api, x->vm, x->c, x->sql, (unsigned long)strlen(x->sql), x->flag);
+    x->out = madb_res_new(x->api, x->vm, x->c, x->sql, (unsigned long)x->sqllen, x->flag);
   return 0;
 }
 
@@ -254,8 +265,9 @@ static SqlCtx sql_ctx(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c, int nargs, 
   x.vm = vm;
   x.c = c;
   madb_check_conn(api, vm, c);
-  x.sql = madb_arg_strdup(api, vm, api->arg(vm, 0), is_prepare ? "prepare() argument 1"
-                                                                : "query() argument 1");
+  x.sql = madb_arg_strdup_len(api, vm, api->arg(vm, 0), is_prepare ? "prepare() argument 1"
+                                                                   : "query() argument 1",
+                              &x.sqllen);
   if (nargs >= 2) {
     int64_t v = api->as_int(vm, api->arg(vm, 1), &ok);
     x.flag = ok ? (v != 0) : (api->truth(vm, api->arg(vm, 1), &ok) ? 1 : 0);
@@ -355,6 +367,7 @@ static pyl_value conn_set_autocommit(const pyl_ApiV1* api, pyl_vm* vm, uint32_t 
   madb_check_conn(api, vm, c);
   madb_conn_clear_pending(c);
   on = api->truth(vm, api->arg(vm, 0), &err) ? 1 : 0;
+  madb_check_conn(api, vm, c);  // truth 可跑 __bool__：期间 close() 会把 db 置空
   if (g_ma.autocommit(c->db, on)) madb_raise_err(api, vm, c->db, NULL);
   return PYL_NONE;
 }
@@ -369,6 +382,7 @@ static pyl_value conn_set_auto_reconnect(const pyl_ApiV1* api, pyl_vm* vm, uint3
   (void)kw;
   madb_check_conn(api, vm, c);
   on = api->truth(vm, api->arg(vm, 0), &err) ? 1 : 0;
+  madb_check_conn(api, vm, c);  // truth 可跑 __bool__：期间 close() 会把 db 置空
   g_ma.optionsv(c->db, MADB_OPT_RECONNECT, &on);
   return PYL_NONE;
 }

@@ -624,6 +624,12 @@ pyl_value madb_build_row(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fiel
   r.out = PYL_NONE;
   if (api->pcall_native(vm, row_build_cb, &r, &e)) {
     if (heap) free(v);
+    // 列构造器（Decimal/日期类 pcall）抛错：不在这里 longjmp——调用方还持有"取行中"
+    // 守卫与连接状态，必须让其先清守卫再抛（*perr 收异常对象）。
+    if (perr) {
+      *perr = e;
+      return PYL_UNDEF;
+    }
     api->raise_value(vm, e);
   }
   if (heap) free(v);

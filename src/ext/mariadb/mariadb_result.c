@@ -79,15 +79,6 @@ static int res_load_fields(MadbRes* r) {
   return 1;
 }
 
-// 装载失败后的抛错：有连接错误码按它抛，否则是内存不足
-static void res_raise_load_fail(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c) {
-  unsigned int e;
-  char msg[512], ss[16];
-  capture_err(c->db, &e, msg, sizeof msg, ss, sizeof ss);
-  if (e) madb_raise_errno(api, vm, e, ss, msg);
-  madb_raise_builtin(api, vm, "MemoryError", "out of memory");
-}
-
 // 丢弃连接上当前这一个结果集（不缓冲：让库跳读剩余行包）
 static void discard_current(MadbConn* c) {
   if (g_ma.field_count(c->db)) {
@@ -125,8 +116,14 @@ pyl_value madb_res_new(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c, const char
   madb_conn_ref(c);
   snapshot_conn(r);
   if (!res_load_fields(r)) {
+    // 先抓错误：res_abort 内部的 free_result/drain 会改写连接错误区，事后再读只剩
+    // "unknown error"/0（真实错误被覆盖成 MemoryError）。
+    unsigned int e;
+    char msg[512], ss[16];
+    capture_err(c->db, &e, msg, sizeof msg, ss, sizeof ss);
     res_abort(r);
-    res_raise_load_fail(api, vm, c);
+    if (e) madb_raise_errno(api, vm, e, ss, msg);
+    madb_raise_builtin(api, vm, "MemoryError", "out of memory");
   }
   return madb_new_object(api, vm, &MADB_RES_HOOKS, r, res_free);
 }
@@ -153,7 +150,12 @@ static pyl_value res_fetch_one(const pyl_ApiV1* api, pyl_vm* vm, MadbRes* r, int
   }
   ctx.row = row;
   ctx.lengths = g_ma.fetch_lengths(r->res);
+  if (!ctx.lengths)  // 行已取到但长度区不可用：不得按 NULL 下标取值
+    madb_raise_db(api, vm, "OperationalError", "mysql_fetch_lengths failed");
+  // 行构造期脚本构造器（Decimal/日期类）可重入：守卫期间借 clear_pending/close 保护行缓冲
+  r->conn->in_fetch++;
   out = madb_build_row(api, vm, r->fields, r->nfields, text_col, &ctx, rowtype, named_cls, perr);
+  r->conn->in_fetch--;
   return out;
 }
 
@@ -236,13 +238,22 @@ static pyl_value res_next_result(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   MADB_UNUSED(ab, nargs, kw);
   if (!r->conn->db || r->conn->closed)
     madb_raise_db(api, vm, "ProgrammingError", "Connection not open");
+  if (r->conn->in_fetch)  // 行构造期重入：上一个结果集正在读，不能释放
+    madb_raise_db(api, vm, "ProgrammingError", "next_result() is not allowed during row fetch");
   if (!g_ma.more_results(r->conn->db)) return PYL_FALSE;
   madb_res_release(r);  // 上一个结果集（非缓冲的先读尽，连接才回到可收包状态）
   rc = g_ma.next_result(r->conn->db);
   if (rc == -1) return PYL_FALSE;
   if (rc != 0) madb_raise_err(api, vm, r->conn->db, NULL);
   snapshot_conn(r);
-  if (!res_load_fields(r)) res_raise_load_fail(api, vm, r->conn);
+  if (!res_load_fields(r)) {
+    // 先抓错误：res_load_fields 内部的 release 可能改写连接错误区
+    unsigned int e;
+    char msg[512], ss[16];
+    capture_err(r->conn->db, &e, msg, sizeof msg, ss, sizeof ss);
+    if (e) madb_raise_errno(api, vm, e, ss, msg);
+    madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+  }
   return PYL_TRUE;
 }
 
@@ -250,9 +261,11 @@ static pyl_value res_next_result(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
 static pyl_value res_close(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                            pyl_kw* kw, void* user) {
   MadbRes* r = (MadbRes*)user;
-  (void)api;
-  (void)vm;
-  MADB_UNUSED(ab, nargs, kw);
+  (void)ab;
+  (void)nargs;
+  (void)kw;
+  if (r->conn->in_fetch)  // 脚本构造器重入 close()：会释放正在读的 MYSQL_RES
+    madb_raise_db(api, vm, "ProgrammingError", "result cannot be closed during row fetch");
   if (r->conn->db && !r->conn->closed) {
     madb_res_release(r);
     madb_conn_drain_more(r->conn);
