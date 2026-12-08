@@ -306,6 +306,11 @@ struct pyl_ApiV1 {
   // 复制借用数据（推荐跨后续 API 调用缓存内容时使用）；cap 不足返回所需长度。
   size_t    (*str_copy)(pyl_vm*, pyl_value, char* dst, size_t cap);
   size_t    (*bytes_copy)(pyl_vm*, pyl_value, void* dst, size_t cap);
+
+  // ---- v8 同版本表尾追加：文本 UTF-8 字节数（版本号保持 8，与 v5 迭代协议同例） ----
+  // str = 字节数（O(1)）；u32str = 现算（O(码点数)）；非文本 *err=1 且返回 -1（同 len 口径）。
+  // ⚠ 旧 host 的表没有该槽：使用它的插件须与本 host 同源构建（版本号无法区分此追加）。
+  int64_t   (*byte_len)(pyl_vm*, pyl_value, int* err);
 };
 
 #ifdef __cplusplus

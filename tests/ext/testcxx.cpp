@@ -130,6 +130,22 @@ pyl_value f_guard_probe(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
   return api->new_int(vm, g_probe_dtor);
 }
 
+// ---- v8 同版本追加槽：byte_len 探针（str=字节数、u32str=现算、非文本 err） ----
+pyl_value f_byte_len_probe(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                           pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  if (nargs != 2) api->raise(vm, "byte_len_probe expects (text, other)");
+  int e1 = 0, e2 = 0;
+  int64_t n1 = api->byte_len(vm, api->arg(vm, 0), &e1);
+  int64_t n2 = api->byte_len(vm, api->arg(vm, 1), &e2);
+  pyl_value out = api->new_list(vm);
+  api->list_push(vm, out, api->new_int(vm, n1));
+  api->list_push(vm, out, api->new_int(vm, e1));
+  api->list_push(vm, out, api->new_int(vm, n2));
+  api->list_push(vm, out, api->new_int(vm, e2));
+  return out;
+}
+
 // ---- ABI 版本 ----
 pyl_value f_abi(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs, pyl_kw* kw,
                 void* user) {
@@ -150,5 +166,6 @@ extern "C" pyl_value pyl_module_testcxx(const pyl_ApiV1* api, pyl_vm* vm, uint32
   api->module_set(vm, m, "buf_reverse", api->new_function(vm, f_buf_reverse, nullptr));
   api->module_set(vm, m, "rebind_scan", api->new_function(vm, f_rebind_scan, nullptr));
   api->module_set(vm, m, "guard_probe", api->new_function(vm, f_guard_probe, nullptr));
+  api->module_set(vm, m, "byte_len_probe", api->new_function(vm, f_byte_len_probe, nullptr));
   return m;
 }

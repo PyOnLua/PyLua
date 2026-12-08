@@ -746,7 +746,7 @@ static Value m_u32_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 // 扩展方法：文本的 UTF-8 字节数（len() 给码点数；u32str 侧现算，不缓存）
 static Value m_u32_byte_len(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)args_base; (void)nargs;
-  U32Str* u = as_u32(vm, MSELF, "_byte_len");
+  U32Str* u = as_u32(vm, MSELF, "byte_len");
   return pyl_int(vm, (int64_t)u32str_utf8_byte_len(u));
 }
 
@@ -791,7 +791,7 @@ void rt_register_u32str_methods(VM& vm) {
   reg_method(vm, PK_U32STR, "istitle", m_u32_istitle);
   reg_method(vm, PK_U32STR, "format", m_u32_format);
   reg_method(vm, PK_U32STR, "encode", m_u32_encode);  // → bytes（str.encode 同形）
-  reg_method(vm, PK_U32STR, "_byte_len", m_u32_byte_len);  // 扩展：UTF-8 字节数（现算）
+  reg_method(vm, PK_U32STR, "byte_len", m_u32_byte_len);  // 扩展：UTF-8 字节数（现算）
 }
 
 }  // namespace pyl

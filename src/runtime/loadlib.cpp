@@ -729,6 +729,19 @@ static int64_t x_len(pyl_vm* v, pyl_value val, int* err) {
   int64_t n = -1;
   return v_as_int64(vm, out, &n) ? n : -1;
 }
+// v8 同版本表尾追加：文本 UTF-8 字节数（str O(1)；u32str 现算）；其它类型 *err=1、返回 -1（同 len 的错误口径）
+static int64_t x_byte_len(pyl_vm* v, pyl_value val, int* err) {
+  VM& vm = as_vm(v);
+  Value x = hval(vm, val);
+  if (err) *err = 0;
+  if (v_is_ptr(x)) {
+    if (v_ptr(x)->tt == T_STR) return (int64_t)((Str*)v_ptr(x))->len;
+    if (v_ptr(x)->tt == T_U32STR)
+      return (int64_t)u32str_utf8_byte_len((U32Str*)v_ptr(x));
+  }
+  if (err) *err = 1;
+  return -1;
+}
 static pyl_value x_getattr(pyl_vm* v, pyl_value obj, const char* name, int* err) {
   VM& vm = as_vm(v);
   if (err) *err = 0;
@@ -1036,6 +1049,8 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
     // v8：句柄生命周期 + 借用数据复制
     x_handle_retain, x_handle_retain_slot, x_handle_release,
     x_handle_same, x_handle_identity, x_str_copy, x_bytes_copy,
+    // v8 同版本表尾追加：文本 UTF-8 字节数
+    x_byte_len,
 };
 
 // ---- loadlib(path, symbol) 内建 ----

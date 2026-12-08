@@ -1,7 +1,7 @@
-# u32str 优化回归：_byte_len / 互转 / 切片 / 比较 / 迭代 / 混拼 / 格式化 / encode
+# u32str 优化回归：byte_len / 互转 / 切片 / 比较 / 迭代 / 混拼 / 格式化 / encode
 for s in ["", "abc", "\u00e9", "\u4e2d\u6587", "a\u4e2d\U0001F600"]:
     u = u32str(s)
-    print("bl", repr(s), s._byte_len(), u._byte_len(), len(s), len(u))
+    print("bl", repr(s), s.byte_len(), u.byte_len(), len(s), len(u))
 
 s = "\u4e2d\u6587abc"
 u = u32str(s)
