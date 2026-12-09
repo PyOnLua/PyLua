@@ -298,6 +298,7 @@ static pyl_value x_new_module(pyl_vm* v, const char* name) {
   api_ret(vm, v_ptrv(m));
   m->name = pyl_str_c(vm, name ? name : "plugin");
   m->globals = pyl_new_dict(vm);
+  gc_barrier(vm, (GCObject*)m, v_ptrv(m->globals));  // 清扫期 Module 出生即 OLD、globals 可为幼年
   dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), v_ptrv(m->name));
   return api_ret(vm, v_ptrv(m));
 }
@@ -1141,6 +1142,7 @@ Value native_register_module(VM& vm, const char* modname) {
   m->globals = nullptr;
   m->name = pyl_str_c(vm, modname);
   m->globals = pyl_new_dict(vm);
+  gc_barrier(vm, (GCObject*)m, v_ptrv(m->globals));  // 清扫期 Module 出生即 OLD、globals 可为幼年
   dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), v_ptrv(m->name));
   dict_set_str(vm, vm.modules, m->name, v_ptrv(m));
   return v_ptrv(m);

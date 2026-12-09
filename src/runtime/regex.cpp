@@ -1489,6 +1489,7 @@ static Value make_match(VM& vm, Regex* re, Value subject, const int32_t* caps,
   uint32_t ng = ((const RegexProg*)re->prog)->ngroups;
   ReMatch* m = (ReMatch*)gc_alloc(vm, T_REMATCH, sizeof(ReMatch) + 2 * (ng + 1) * sizeof(int32_t));
   m->subject = subject;
+  gc_barrier(vm, (GCObject*)m, subject);  // subject 可为 T_BYTEARRAY（可搬）；清扫期 ReMatch 出生即 OLD
   m->re = re;
   m->ngrp = ng;
   SubjV sv = subj_view(vm, subject, "subject");
@@ -2083,6 +2084,7 @@ Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
   }
   re_compute_info(*prog, ast);
   re->pattern = pat;
+  gc_barrier(vm, (GCObject*)re, pat);  // 模式可为 T_BYTEARRAY（可搬）；清扫期 Regex 出生即 OLD
   re->flags = flags;
   re->prog = prog;
   po.p = nullptr;  // 所有权移交 Regex（GC free 回调 delete）

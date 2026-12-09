@@ -2905,7 +2905,7 @@ struct Codegen {
     if (!t) return;
     switch (t->kind) {
       case NK_Name:
-        if (t->star) {  // 单独 *a = x：非法（须在元组/列表目标内）
+        if (t->star || t->unpack) {  // 单独 *a = x：非法（须在元组/列表目标内）
           *fs->err = {t->line, "starred assignment target must be inside a tuple or list"};
           return;
         }
@@ -2935,12 +2935,21 @@ struct Codegen {
       }
       case NK_TupleE: case NK_ListE: {
         // 星号解包：__unpack_ex(val, before, after) → (head_tuple, mid_list, tail_tuple)
+        // 目标构造可能来自表达式语境（链式赋值的中间 LHS 走 parse_exprlist）：那里的 `*x`
+        // 只置 unpack、不置 star。故两标志都算解包，且元素必须是 Name——NK_Comp 的 star
+        // 是"生成器表达式"标志（`[(x for x in y)] = z`），旧逻辑会把它当 *name 目标并
+        // 用 str==nullptr 走 store_name（常量表塞空指针 → 运行期段错误）。
         int star_i = -1;
-        for (size_t i = 0; i < t->kids.size(); i++)
-          if (t->kids[i]->star) {
-            if (star_i >= 0) { *fs->err = {t->line, "multiple starred assignment targets"}; return; }
-            star_i = (int)i;
+        for (size_t i = 0; i < t->kids.size(); i++) {
+          Node* k = t->kids[i];
+          if (!(k->star || k->unpack)) continue;
+          if (k->kind != NK_Name) {
+            *fs->err = {k->line, "starred assignment target must be a name"};
+            return;
           }
+          if (star_i >= 0) { *fs->err = {t->line, "multiple starred assignment targets"}; return; }
+          star_i = (int)i;
+        }
         if (star_i < 0) {
           // 常规：__unpack(val, n) → tuple，逐个存
           int f = fs->reg();

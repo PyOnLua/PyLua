@@ -163,6 +163,7 @@ Type* pyl_plugin_type(VM& vm, const pyl_obj_hooks* hooks) {
   t->name = pyl_str_c(vm, clsname);
   t->qualname = t->name;
   t->dict = pyl_new_dict(vm);
+  gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // GCS_SWEEP 期 T_TYPE 以 OLD 出生：漏屏障则 OLD→幼年边不入记忆集
   t->prim_kind = (uint8_t)PK_PLUGIN;
   t->payload_kind = 0xFF;
   // 与 PK_PLUGIN 表位对齐，另置 BASETYPE/HEAPTYPE：允许 class Sub(PluginType) 与类属性写入
@@ -2410,6 +2411,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   type_attr_cache_init(t);
   t->name = name;
   t->dict = D();
+  gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // 同上：清扫窗口内 Type 为 OLD、dict 可为幼年
   t->prim_kind = 0xFF;
   t->meta = meta;  // 元类推导的结果（上面的候选判定）
   t->qualname = nullptr;             // 下方确定后再写

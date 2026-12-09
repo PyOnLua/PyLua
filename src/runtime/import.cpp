@@ -249,6 +249,7 @@ static Module* ensure_package(VM& vm, const char* pkgname) {
   m->globals = nullptr;
   m->name = key;
   m->globals = pyl_new_dict(vm);
+  gc_barrier(vm, (GCObject*)m, v_ptrv(m->globals));  // 清扫窗口：Module 为 OLD、globals 可为幼年
   dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), v_ptrv(key));
   dict_set_str(vm, vm.modules, key, v_ptrv(m));
   return m;
@@ -422,6 +423,7 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   };
   m->name = name;
   m->globals = pyl_new_dict(vm);
+  gc_barrier(vm, (GCObject*)m, v_ptrv(m->globals));  // 同上：清扫期 Module 出生即 OLD
   setg("__name__", v_ptrv(name));
   dict_set_str(vm, vm.modules, name, v_ptrv(m));  // 注册先于执行（循环导入）
   if (file) {
@@ -470,6 +472,7 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
   Upvalue* u = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
   u->closed = v_ptrv(m->globals);
+  gc_barrier(vm, (GCObject*)u, u->closed);  // 清扫期 Upvalue 为 OLD、globals 可为幼年
   u->slot = &u->closed;
   u->next_open = nullptr;
   fn->upvals[0] = u;
@@ -883,6 +886,7 @@ static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
     fm->globals = nullptr;
     fm->name = name;
     fm->globals = pyl_new_dict(vm);
+    gc_barrier(vm, (GCObject*)fm, v_ptrv(fm->globals));  // 清扫期 Module 出生即 OLD
     static const char* FLAGS[] = {  // 常见 future 名（值恒 True——语义已内建或忽略）
       "annotations", "division", "print_function", "unicode_literals",
       "generator_stop", "nested_scopes", "generators", "with_statement",

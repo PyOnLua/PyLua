@@ -81,10 +81,10 @@ struct Conv<std::vector<T>> {
     if (v.size() > 0x3FFFFFFFu)  // cap/size 为 uint32：静默截断会把元素丢出活区
       pyl_error(vm, EXC_OVERFLOW, "vector too large for list");
     if (!v.empty()) {
-      // 免倍增 realloc 的对数轮次与累计 ~2n 槽搬运——数值元素（Conv 无分配）时循环退化为纯直写
-      l->items = (Value*)pyl_realloc_checked(vm, l->items, 0,
-                                             (size_t)v.size() * sizeof(Value));
-      l->cap = (uint32_t)v.size();
+      // 免倍增 realloc 的对数轮次与累计 ~2n 槽搬运——数值元素（Conv 无分配）时循环退化为纯直写。
+      // 🔴 必须走 list_reserve：pyl_new_list 的 items 初始指向对象内联缓冲，直接 realloc 是
+      // 对对象内部指针调 realloc（堆破坏），且绕过 gc_block_alloc/gc_payload_add/gc_nrs_track_payload。
+      list_reserve(vm, l, (uint32_t)v.size());
     }
     for (const T& e : v) list_push(vm, l, Conv<T>::to(vm, e));
     return v_ptrv(l);

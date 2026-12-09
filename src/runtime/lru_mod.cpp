@@ -186,6 +186,7 @@ static Value n_lru_make(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs >= 3) typed = pyl_truthy(vm, vm.co->stack[args_base + 2]);
   LruCache* c = (LruCache*)gc_alloc(vm, T_LRU, sizeof(LruCache));
   c->fn = vm.co->stack[args_base];
+  gc_barrier(vm, (GCObject*)c, c->fn);  // fn 可为可搬 Function/Bound；清扫期 LruCache 出生即 OLD
   c->maxsize = maxsize;
   c->typed = typed ? 1 : 0;
   c->hits = c->misses = 0;

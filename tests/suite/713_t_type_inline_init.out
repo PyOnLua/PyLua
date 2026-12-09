@@ -1,10 +1,11 @@
 basic: 1 2
 varargs: 2 3
-ret-ignore: True
-tail init: True 5
+ret-non-none: True
+ret-gen: True
+tail init: True 5 1
 raise: True
 new+init: True True
-super: 2
+super: 2 True
 gc-in-init: [1, 2, 3, 4] abc
 trace events: ['call', 'line', 'line', 'return']
 in-gen: 9
