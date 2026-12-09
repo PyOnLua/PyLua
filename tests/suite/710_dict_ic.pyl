@@ -1,0 +1,102 @@
+# 710_dict_ic —— GETTABLE/SETTABLE dict[str] 槽内联缓存
+import gc
+
+# ---- 热读：字面量键反复读（IC 命中） ----
+d = {'a': 1, 'b': 2, 'c': 3}
+s = 0
+for i in range(2000):
+    s += d['a'] + d['b'] + d['c']
+print('read sum:', s)
+assert s == 2000 * 6
+
+# ---- 热写：同键反复写（IC 直写）----
+d2 = {'x': 0}
+for i in range(1000):
+    d2['x'] = i
+print('write:', d2['x'])
+assert d2['x'] == 999
+
+# ---- 值更新可见性：直写后读、update/setdefault 后读 ----
+d3 = {'k': 1}
+assert d3['k'] == 1
+d3['k'] = 2          # 经 SETTABLE（IC 或慢路径）
+assert d3['k'] == 2  # 读必须看到最新值
+d3.update({'k': 3})
+assert d3['k'] == 3
+d3.setdefault('k', 99)
+assert d3['k'] == 3
+
+# ---- 结构变更失效：新键/删除/重插 ----
+d4 = {'a': 1}
+assert d4['a'] == 1
+d4['b'] = 2          # 新键 bump gen：旧读槽失效
+assert d4['a'] == 1 and d4['b'] == 2
+del d4['a']          # 删除 bump gen
+try:
+    d4['a']
+    gone = False
+except KeyError:
+    gone = True
+print('after del:', gone, d4['b'])
+assert gone and d4['b'] == 2
+d4['a'] = 7          # 重插
+assert d4['a'] == 7
+
+# ---- 大量插入触发 rehash 后仍正确 ----
+d5 = {'k': 0}
+for i in range(500):
+    d5['k' if i % 2 else 'n%d' % i] = i
+assert d5['k'] == 499
+for i in range(0, 500, 2):
+    assert d5['n%d' % i] == i
+
+# ---- 计算键（不同对象同内容）仍正确 ----
+key = 'ab'
+d6 = {'ab': 5}
+for i in range(100):
+    k = 'a' + 'b'  # 每轮新串
+    assert d6[k] == 5
+print('computed key ok')
+
+# ---- 年轻 dict 经 GC 搬迁后 IC 仍命中/正确 ----
+def fresh():
+    return {'p': 10, 'q': 20}
+d7 = fresh()
+assert d7['p'] == 10 and d7['q'] == 20
+gc.collect()
+assert d7['p'] == 10 and d7['q'] == 20
+print('gc move ok')
+
+# ---- 非 str 键仍走通用路径 ----
+d8 = {1: 'int', (2, 3): 'tuple', 4.5: 'float'}
+assert d8[1] == 'int' and d8[(2, 3)] == 'tuple' and d8[4.5] == 'float'
+try:
+    d8[[1]]
+    unhash = False
+except TypeError:
+    unhash = True
+print('non-str keys:', unhash)
+assert unhash
+
+# ---- dict 子类的 __getitem__/__setitem__ 不得被绕过 ----
+class D(dict):
+    def __getitem__(self, k):
+        return 'get'
+    def __setitem__(self, k, v):
+        dict.__setitem__(self, k, v * 10)
+sd = D()
+sd['a'] = 2
+print('subclass:', sd['a'], sd.get('a'))
+assert sd['a'] == 'get'
+assert sd.get('a') == 20
+
+# ---- 写入年轻值到老 dict：直写路径必须走屏障 ----
+old = {}
+old['v'] = [1, 2]
+for i in range(200):
+    old['v'] = [i]
+gc.collect()
+print('barrier:', old['v'])
+assert old['v'] == [199]
+
+print('710 ok')
