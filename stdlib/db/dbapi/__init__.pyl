@@ -325,6 +325,15 @@ class CursorBase:
             self._close()
             self._closed = True
 
+    def __del__(self):
+        # 未显式 close 的游标随 GC 回收（长连接反复 conn.execute 不累积原生游标）
+        try:
+            if not getattr(self, '_closed', False):
+                self._close()
+                self._closed = True
+        except Exception:
+            pass
+
     def setinputsizes(self, sizes):
         pass
 

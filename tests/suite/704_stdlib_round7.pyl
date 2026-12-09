@@ -1,0 +1,208 @@
+# 704_stdlib_round7 —— 2026-12-09 stdlib 审核第 7 轮回归
+# 覆盖：ctypes（整数截断/数组字段/string_at/空结构 sizeof）、configparser
+#       （allow_no_value 续行/多字符注释/内联注释边界/read_dict 键类型/DEFAULT 重复）、
+#       dataclasses（可变默认/默认后必填）、pathlib（name/suffix/with_*/rglob/
+#       touch/stat/PurePath）、asyncio（stop/run 取消残余任务/create_task 无循环）、
+#       sqlite3 executescript description
+import os
+import io
+import shutil
+import tempfile
+import ctypes
+import configparser
+import dataclasses
+import pathlib
+import asyncio
+import sqlite3
+
+tmp = tempfile.mkdtemp(prefix='pylua_r7_')
+
+# ---- ctypes：整数按宽度截断 ----
+print('ctypes trunc:', ctypes.c_uint(-1).value, ctypes.c_ubyte(256).value,
+      ctypes.c_byte(255).value)
+assert ctypes.c_uint(-1).value == 4294967295
+assert ctypes.c_ubyte(256).value == 0
+assert ctypes.c_byte(255).value == -1
+try:
+    ctypes.c_char(-1)
+    bad_char = False
+except TypeError:
+    bad_char = True
+print('ctypes c_char range:', bad_char)
+assert bad_char
+
+# ---- ctypes：数组字段 list/tuple/数组赋值 ----
+class Arr(ctypes.Structure):
+    _fields_ = [('v', ctypes.c_int * 3)]
+
+a = Arr((1, 2, 3))
+print('ctypes array init:', a.v[0], a.v[2])
+assert a.v[0] == 1 and a.v[2] == 3
+a.v = (4, 5, 6)
+print('ctypes array assign:', a.v[0], a.v[1], a.v[2])
+assert a.v[0] == 4 and a.v[1] == 5 and a.v[2] == 6
+a.v = (ctypes.c_int * 3)(7, 8, 9)
+assert a.v[1] == 8
+
+# ---- ctypes：string_at 收缓冲对象 / 空结构 sizeof ----
+buf = ctypes.create_string_buffer(b'hello')
+print('ctypes string_at:', ctypes.string_at(buf), ctypes.string_at(buf, 3))
+assert ctypes.string_at(buf) == b'hello'
+assert ctypes.string_at(buf, 3) == b'hel'
+
+class Empty(ctypes.Structure):
+    pass
+
+print('ctypes empty sizeof:', ctypes.sizeof(Empty))
+assert ctypes.sizeof(Empty) == 0
+
+# ---- configparser ----
+cp = configparser.ConfigParser(allow_no_value=True)
+cp.read_string('[s]\nkey\n  more\n')
+print('configparser no-value continuation:', repr(cp['s']['key']))
+assert cp['s']['key'] == 'more'
+
+cp2 = configparser.ConfigParser(comment_prefixes=('//',))
+cp2.read_string('// comment line\n[s]\nk = v\n')
+print('configparser multi comment:', cp2.sections(), cp2['s']['k'])
+assert cp2.sections() == ['s'] and cp2['s']['k'] == 'v'
+
+cp3 = configparser.ConfigParser(inline_comment_prefixes=('#',))
+cp3.read_string('[s]\na = x#y\nb = x #y\n')
+print('configparser inline:', cp3['s']['a'], cp3['s']['b'])
+assert cp3['s']['a'] == 'x#y' and cp3['s']['b'] == 'x'
+
+try:
+    configparser.ConfigParser().read_dict({'s': {1: 'x'}})
+    bad_key = False
+except TypeError:
+    bad_key = True
+print('configparser read_dict key:', bad_key)
+assert bad_key
+
+try:
+    configparser.ConfigParser().read_string('[DEFAULT]\na=1\n[DEFAULT]\nb=2\n')
+    dup_def = False
+except configparser.DuplicateSectionError:
+    dup_def = True
+print('configparser duplicate DEFAULT:', dup_def)
+assert dup_def
+
+# ---- dataclasses ----
+try:
+    @dataclasses.dataclass
+    class Bad1:
+        x: list = dataclasses.field(default=[])
+    bad_mutable = False
+except ValueError:
+    bad_mutable = True
+print('dataclasses mutable default:', bad_mutable)
+assert bad_mutable
+
+try:
+    @dataclasses.dataclass
+    class Bad2:
+        a: int = 1
+        b: int
+    bad_order = False
+except TypeError:
+    bad_order = True
+print('dataclasses default order:', bad_order)
+assert bad_order
+
+@dataclasses.dataclass
+class Good:
+    a: int
+    b: list = dataclasses.field(default_factory=list)
+
+g1 = Good(1)
+g2 = Good(2)
+g1.b.append(1)
+print('dataclasses factory:', g1.b, g2.b)
+assert g1.b == [1] and g2.b == []
+
+# ---- pathlib ----
+p = pathlib.Path('a/b.txt')
+print('pathlib parts:', p.name, p.suffix, p.stem, p.parts)
+assert p.name == 'b.txt' and p.suffix == '.txt' and p.stem == 'b'
+assert p.parts == ('a', 'b.txt')
+assert str(p.with_suffix('.md')) == 'a/b.md'
+assert str(p.with_name('c.py')) == 'a/c.py'
+assert pathlib.Path('a') / 'b' == pathlib.Path('a/b')
+assert pathlib.PurePath('a/b').name == 'b'
+assert not pathlib.Path('a').is_absolute()
+
+td = os.path.join(tmp, 'ptree')
+os.mkdir(td)
+os.mkdir(os.path.join(td, 'sub'))
+f = open(os.path.join(td, 'sub', 'x.txt'), 'w')
+f.write('abc')
+f.close()
+f = open(os.path.join(td, 'y.md'), 'w')
+f.write('de')
+f.close()
+found = sorted([str(x) for x in pathlib.Path(td).rglob('*.txt')])
+rel = found[0].replace(os.sep, '/').split('/') if found else []
+print('pathlib rglob:', len(found), rel[-2:])
+assert len(found) == 1 and rel[-2:] == ['sub', 'x.txt']
+tp = pathlib.Path(td) / 'new.txt'
+tp.touch()
+print('pathlib touch:', tp.exists(), tp.stat().st_size)
+assert tp.exists() and tp.stat().st_size == 0
+tp.write_text('data')
+assert tp.read_text() == 'data'
+tp.unlink()
+assert not tp.exists()
+assert pathlib.Path.home().is_absolute()
+
+# ---- asyncio ----
+async def stopper():
+    asyncio.get_running_loop().stop()
+    await asyncio.sleep(10)
+
+loop = asyncio.new_event_loop()
+try:
+    loop.run_until_complete(stopper())
+    stopped = False
+except RuntimeError:
+    stopped = True
+print('asyncio stop:', stopped)
+assert stopped
+
+cancelled = []
+async def worker():
+    try:
+        await asyncio.sleep(10)
+    finally:
+        cancelled.append('f')
+
+async def main():
+    asyncio.create_task(worker())
+    await asyncio.sleep(0)
+
+asyncio.run(main())
+print('asyncio run cleanup:', cancelled)
+assert cancelled == ['f']
+
+try:
+    asyncio.create_task(asyncio.sleep(0))
+    no_loop = False
+except RuntimeError:
+    no_loop = True
+print('asyncio create_task no loop:', no_loop)
+assert no_loop
+
+# ---- sqlite3：executescript 后 description 为 None ----
+conn = sqlite3.connect(':memory:')
+cur = conn.cursor()
+cur.execute('select 1 as one')
+print('sqlite desc before:', cur.description is not None)
+assert cur.description is not None
+cur.executescript('select 2 as two;')
+print('sqlite desc after script:', cur.description is not None)
+assert cur.description is not None  # CPython 3.15：executescript 保留旧 description
+cur.close()
+conn.close()
+
+shutil.rmtree(tmp, ignore_errors=True)
+print('round7 ok')

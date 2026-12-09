@@ -344,7 +344,11 @@ class Connection():
         self._check_closed()
         if type(xid).__name__ != 'xid':
             raise ProgrammingError('argument 1 must be xid not %s' % type(xid).__name__)
-        self._cmd("XA BEGIN '%s','%s',%s" % (xid[1], xid[2], xid[0]))
+        try:
+            self._cmd("XA BEGIN '%s','%s',%s" % (xid[1], xid[2], xid[0]))
+        except Exception:
+            self._tpc_reset()
+            raise
         self.tpc_state = TPC_STATE.XID
         self._xid = xid
 
@@ -363,12 +367,16 @@ class Connection():
             raise ProgrammingError('Transaction is not prepared.')
         if xid and type(xid).__name__ != 'xid':
             raise ProgrammingError('argument 1 must be xid not %s' % type(xid).__name__)
-        if self.tpc_state < TPC_STATE.PREPARE:
-            self._cmd("XA END '%s','%s',%s" % (xid[1], xid[2], xid[0]))
-        stmt = "XA COMMIT '%s','%s',%s" % (xid[1], xid[2], xid[0])
-        if self.tpc_state < TPC_STATE.PREPARE:
-            stmt = stmt + ' ONE PHASE'
-        self._cmd(stmt)
+        try:
+            if self.tpc_state < TPC_STATE.PREPARE:
+                self._cmd("XA END '%s','%s',%s" % (xid[1], xid[2], xid[0]))
+            stmt = "XA COMMIT '%s','%s',%s" % (xid[1], xid[2], xid[0])
+            if self.tpc_state < TPC_STATE.PREPARE:
+                stmt = stmt + ' ONE PHASE'
+            self._cmd(stmt)
+        except Exception:
+            self._tpc_reset()
+            raise
         self._tpc_reset()
 
     def tpc_prepare(self):
@@ -379,8 +387,12 @@ class Connection():
         if self.tpc_state == TPC_STATE.PREPARE:
             raise ProgrammingError('Transaction is already in prepared state.')
         xid = self._xid
-        self._cmd("XA END '%s','%s',%s" % (xid[1], xid[2], xid[0]))
-        self._cmd("XA PREPARE '%s','%s',%s" % (xid[1], xid[2], xid[0]))
+        try:
+            self._cmd("XA END '%s','%s',%s" % (xid[1], xid[2], xid[0]))
+            self._cmd("XA PREPARE '%s','%s',%s" % (xid[1], xid[2], xid[0]))
+        except Exception:
+            self._tpc_reset()
+            raise
         self.tpc_state = TPC_STATE.PREPARE
 
     def tpc_rollback(self, xid=None):
@@ -392,9 +404,13 @@ class Connection():
             raise ProgrammingError('argument 1 must be xid not %s' % type(xid).__name__)
         if not xid:
             xid = self._xid
-        if self.tpc_state < TPC_STATE.PREPARE:
-            self._cmd("XA END '%s','%s',%s" % (xid[1], xid[2], xid[0]))
-        self._cmd("XA ROLLBACK '%s','%s',%s" % (xid[1], xid[2], xid[0]))
+        try:
+            if self.tpc_state < TPC_STATE.PREPARE:
+                self._cmd("XA END '%s','%s',%s" % (xid[1], xid[2], xid[0]))
+            self._cmd("XA ROLLBACK '%s','%s',%s" % (xid[1], xid[2], xid[0]))
+        except Exception:
+            self._tpc_reset()
+            raise
         self._tpc_reset()
 
     def tpc_recover(self):

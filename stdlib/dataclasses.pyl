@@ -57,12 +57,28 @@ def dataclass(cls):
     cls.__dataclass_fields__ = fields
     cls.__match_args__ = tuple(fields)   # match 位置模式：字段序即位置序
     _nm = cls.__name__
-    for f in fields:  # CPython：可变类属性默认值在装饰期即拒绝（否则所有实例共享同一对象）
-        if f in cls.__dict__:
-            dv = cls.__dict__[f]
-            if not isinstance(dv, field) and isinstance(dv, (list, dict, set)):
+    seen_default = False
+    for f in fields:  # CPython：装饰期拒绝可变默认 + 默认字段后跟必填字段
+        dv = getattr(cls, f, MISSING)
+        has_default = False
+        if isinstance(dv, field):
+            if dv.default is not MISSING or dv.default_factory is not MISSING:
+                has_default = True
+            if (dv.default is not MISSING and
+                    isinstance(dv.default, (list, dict, set))):
+                raise ValueError(_nm + '.' + f + ': mutable default of type ' +
+                                 type(dv.default).__name__ + ' is not allowed: '
+                                 'use default_factory')
+        elif dv is not MISSING:
+            has_default = True
+            if isinstance(dv, (list, dict, set)):
                 raise ValueError(_nm + '.' + f + ': mutable default of type ' +
                                  type(dv).__name__ + ' is not allowed: use default_factory')
+        if has_default:
+            seen_default = True
+        elif seen_default:
+            raise TypeError(_nm + ': non-default argument ' + repr(f) +
+                            ' follows default argument')
 
     def __init__(self, *args, **kw):
         if len(args) > len(fields):

@@ -47,9 +47,8 @@ fc.restype = c_int8
 print("i8clamp:", fc(127), fc(-128))
 
 try:
-    fc(300)
-    print("FAIL: no ArgumentError")
-except ArgumentError as e:
+    print("i8wrap:", fc(300))  # CPython：整数按宽度截断（300 → 44）
+except ArgumentError:
     print("argerr: overflow")
 
 # c_long 宽度 = 本机 C 真值（插件 sizeof(long)：Win/LLP64=4，POSIX/LP64=8——断言跨平台恒真）
@@ -235,7 +234,14 @@ def boom(a, b):
     raise ValueError("boom")
 
 
-old = tri(1, 2, CMP(boom))  # 回调内异常 → 零返回存活
+import sys as _sys
+import io as _io
+_saved_err = _sys.stderr
+_sys.stderr = _io.StringIO()   # 回调异常 traceback 打印到 stderr，测试期静音
+try:
+    old = tri(1, 2, CMP(boom))  # 回调内异常 → 零返回存活
+finally:
+    _sys.stderr = _saved_err
 print("cb-exc:", old)
 
 qs = MSVCRT.qsort

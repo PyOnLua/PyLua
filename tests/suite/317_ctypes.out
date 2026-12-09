@@ -4,7 +4,7 @@ add_f32: 6.5
 u64mask: 1085102592571150095
 i64neg: 9223372036854775807
 i8clamp: 100 -100
-argerr: overflow
+i8wrap: 44
 c_long ok: True
 sizes: 1 2 4 8 8 16 16 32
 aligns: 8 8

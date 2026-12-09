@@ -442,14 +442,12 @@ class Cursor:
 
     def fetchone(self):
         """取结果集的下一行；没有更多数据返回 None。"""
-        if not (self.buffered and self._text):
-            self.check_closed()
+        self.check_closed()
         return self._fetch_row()
 
     def fetchmany(self, size=0):
         """取最多 size 行的列表；size 为 0 或 None 时取 arraysize 行。"""
-        if not (self.buffered and self._text):
-            self.check_closed()
+        self.check_closed()
         if size is None or size == 0:
             size = self.arraysize
         rows = []
@@ -462,8 +460,7 @@ class Cursor:
 
     def fetchall(self):
         """取结果集余下的全部行（列表）。"""
-        if not (self.buffered and self._text):
-            self.check_closed()
+        self.check_closed()
         rows = []
         while True:
             row = self._fetch_row()
@@ -484,8 +481,7 @@ class Cursor:
 
     def scroll(self, value, mode='relative'):
         """在缓冲结果集内移动位置：relative 按当前偏移，absolute 按绝对行号。"""
-        if not (self.buffered and self._text):
-            self.check_closed()
+        self.check_closed()
         if self._field_count == 0:
             raise ProgrammingError("Cursor doesn't have a result set")
         if not self.buffered:
