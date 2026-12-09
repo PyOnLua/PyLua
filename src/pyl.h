@@ -597,6 +597,9 @@ constexpr uint16_t GC_ASCII = (uint16_t)1 << 10;
 // 搬迁 GC 瞬时位（仅 nursery 收集期使用；sweep/收尾必须清理）
 constexpr uint16_t GC_FORWARDED = (uint16_t)1 << 11;   // from-space 对象已转发；next 存新址
 constexpr uint16_t GC_COPY_PROMOTE = (uint16_t)1 << 12;  // 晋升对象的子图也晋升（避免老→幼边）
+// nursery 侧表登记位（minor O(live) 收尾）：=1 ⟺ 对象在 gc.nrs_payload 表里。表项在复制时
+// 随转发地址重建；晋升/死亡即出表并清位。复制保持其余位，本位置位/清位由侧表处理点显式维护。
+constexpr uint16_t GC_NRS_TRACKED = (uint16_t)1 << 13;
 constexpr uint16_t GC_EPOCH_MASK = (uint16_t)3 << 14;    // 标记 epoch（1..3；0=新对象/未标记）
 constexpr uint8_t  GC_EPOCH_SHIFT = 14;
 inline bool str_is_ascii(const Str* s) { return (s->h.marked & GC_ASCII) != 0; }
@@ -697,6 +700,15 @@ struct GC {
   uint32_t stepmul_pct;
   Value* finals; uint32_t finals_n, finals_cap;
   Str* del_str;                   // "__del__" 预解析缓存（gc_mark_roots 显式挂根）
+  // ---- nursery 侧表（minor 收 O(live)；替代 from-space 三趟全扫）----
+  // 登记点只在"nursery 出生 + 首次需要"：payload=List 离开 inline_items / Dict 首次 rehash /
+  // Instance 首次分配 slots / ByteArray·Array 首次分配 data（GC_NRS_TRACKED 去重）；views=
+  // MemView 在 nursery 出生（gc_alloc_tmp 统一登记）；finals=类型含 __del__ 的实例在 nursery 出生。
+  // 表项在复制式 minor 中按转发地址重建；晋升/死亡即出表。APICHECK 下用 from-space 全扫对拍。
+  GCObject** nrs_payload; uint32_t nrs_payload_n, nrs_payload_cap;
+  GCObject** nrs_views;   uint32_t nrs_views_n, nrs_views_cap;
+  GCObject** nrs_finals;  uint32_t nrs_finals_n, nrs_finals_cap;
+  uint32_t nrs_finals_epoch;      // vm.type_dict_epoch 快照；变化 = 类型系统可能改 __del__ → 全扫重建
   size_t old_bytes;
   // ---- 可配置 GC（请求值；运行时安全判定可让生效值落后） ----
   size_t nrs_requested;          // 请求的每侧容量（0=请求关闭）
@@ -948,6 +960,10 @@ void  vm_bootstrap(VM& vm);                    // 方法表 + 标准库 + prelud
 void* gc_alloc(VM& vm, TypeTag tt, size_t size);        // 未根分配：产物必须写入栈槽/HandleScope
 void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size);    // 同 gc_alloc；_tmp 仅表达“立即写回”意图
 void* gc_alloc_old(VM& vm, TypeTag tt, size_t size);    // 非移动老年代出生（长期裸指针缓存对象）
+// nursery 侧表登记（见 GC 字段注释）：payload 由各外置载荷分配点在 nursery 出生对象上调用
+// （内部 GC_NRS_TRACKED 去重，可重复调用）；finalizer 由实例创建点在 type 赋值后调用。
+void  gc_nrs_track_payload(VM& vm, GCObject* o);
+void  gc_nrs_track_finalizer(VM& vm, Instance* in);
 // ---- ABI v8 句柄（src/runtime/handles.cpp） ----
 // 临时句柄：从 v 造一个当前 native/插件帧拥有的句柄；立即数原样返回。
 pyl_value abi_handle_temp(VM& vm, Value v);

@@ -1,0 +1,8 @@
+finalizer hits: True
+late __del__ seen: True
+view released: b'abcdefgh'
+live view: b'xyz'
+keep: True True [1, 2, 3, 4, 5]
+mixed ok
+promoted: True b'hello' [9, 8, 7]
+711 ok
