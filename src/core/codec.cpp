@@ -82,6 +82,10 @@ static ErrMode parse_errors(VM& vm, Str* e) {
   if (e->len == 7 && memcmp(e->data, "replace", 7) == 0) return ERR_REPLACE;
   // surrogateescape 近似：本仓 str 为合法 UTF-8，无法携带孤立代理；按 replace 处理
   if (e->len == 15 && memcmp(e->data, "surrogateescape", 15) == 0) return ERR_REPLACE;
+  // surrogatepass / backslashreplace：引擎无代理逃生与反斜杠转义通道，按 ignore 处理
+  // （不抛 bad errors value；编码侧丢弃不可编码码点、解码侧丢弃非法序列）
+  if (e->len == 13 && memcmp(e->data, "surrogatepass", 13) == 0) return ERR_IGNORE;
+  if (e->len == 16 && memcmp(e->data, "backslashreplace", 16) == 0) return ERR_IGNORE;
   if (e->len == 17 && memcmp(e->data, "xmlcharrefreplace", 17) == 0) return ERR_XMLCHARREF;
   pyl_error(vm, EXC_VALUE, "bad errors value '%.*s'", (int)e->len, e->data);
 }
