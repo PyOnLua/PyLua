@@ -81,7 +81,7 @@ True 4 ('name', 253) 3 0 None 0
 [(2, "b'b", 'y', 20), (3, None, 'z', 30)] 3
 (2, "b'b", 'y', 20) [(3, None, 'z', 30)]
 True 3
-no-error
+closed-fetch ProgrammingError
 False 0 (1, 'a', 'x', 10) 1 [(2, "b'b", 'y', 20), (3, None, 'z', 30)] 3
 ProgrammingError
 Row(id=1, name='a', select='x', column_3=10) Row 1 a x 10 x

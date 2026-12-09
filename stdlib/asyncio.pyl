@@ -122,6 +122,9 @@ class Task(Future):
         self._coro = coro
         self._fut_waiter = None       # v0.12 取消基建：挂起中的 await 目标（cancel 注入点）
         self._must_cancel = False     # 就绪期间收到 cancel → 下次 __step 以 throw 开场
+        tasks = getattr(self._loop, '_tasks', None)
+        if tasks is not None:
+            tasks.append(self)
         self._loop.call_soon(self.__step, None)
     def cancel(self):
         """请求取消。挂起中 → 取消其 fut_waiter（__wakeup 走取消路径注入 CancelledError
@@ -207,6 +210,7 @@ class _EventLoop:
         self._writers = {}            # fd → (callback, args, token)：外来 fd 可写就绪登记（add_writer）
         self._tok_next = 1            # 就绪登记 token 分配（与 aio 操作 token 各自独立命名空间）
         self._exception_handler = None
+        self._tasks = []              # 本循环创建的 Task（asyncio.run 收尾取消用）
     def set_exception_handler(self, handler):
         self._exception_handler = handler
     def get_exception_handler(self):
@@ -366,14 +370,20 @@ class _EventLoop:
         prev = _running_loop
         _running_loop = self
         self._running = True
+        self._stopping = False
         __aio_set_running(1)
         try:
             while not aw.done():
+                if self._stopping:
+                    break
                 self._run_once()
         finally:
             self._running = False
+            self._stopping = False
             _running_loop = prev
             __aio_set_running(0)
+        if not aw.done():
+            raise RuntimeError('Event loop stopped before Future completed.')
         return aw.result()
 
 # ---------- runners.py：get_event_loop/get_running_loop/run（Runner 语义）----------
@@ -395,6 +405,9 @@ def get_event_loop():
         _loop = _EventLoop()
     return _loop
 
+def new_event_loop():
+    return _EventLoop()
+
 def get_running_loop():
     if _running_loop is None:
         raise RuntimeError('no running event loop')
@@ -411,12 +424,33 @@ def run(coro):
     try:
         r = loop.run_until_complete(coro)
     finally:
-        _running_loop = None
-        _loop = None
+        # CPython Runner.close：取消残余任务并让其跑完 finally，再关循环
+        try:
+            for t in list(loop._tasks):
+                if not t.done():
+                    t.cancel()
+            for _ in range(1000):
+                has_ready = loop._ri < len(loop._ready)
+                has_timer = False
+                for ent in loop._scheduled:
+                    if not ent[2]._cancelled:
+                        has_timer = True
+                        break
+                if not (has_ready or has_timer):
+                    break
+                loop._run_once()
+        finally:
+            _running_loop = None
+            _loop = None
     return r
 
-def create_task(coro):
-    return Task(coro)
+def create_task(coro, *, name=None):
+    loop = _running_loop
+    if loop is None:
+        loop = _loop
+    if loop is None:
+        raise RuntimeError('no running event loop')
+    return Task(coro, loop=loop)
 
 # ---------- tasks.sleep（3.12 同构：timer → _set_result_unless_cancelled）----------
 async def sleep(delay, result=None):

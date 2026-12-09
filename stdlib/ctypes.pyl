@@ -122,6 +122,9 @@ def _bool_out(v):
 def _char_in(v):
     if isinstance(v, (bytes, bytearray)):
         return v[0]
+    v = int(v)
+    if not 0 <= v <= 255:
+        raise TypeError('integer not in range(256)')
     return v
 
 
@@ -129,24 +132,38 @@ def _char_out(v):
     return bytes([v & 0xFF])
 
 
+def _int_conv(size, signed):
+    """CPython 语义：整数赋值按本类型宽度截断（c_uint(-1)=0xFFFFFFFF、c_ubyte(256)=0）。"""
+    bits = size * 8
+    mask = (1 << bits) - 1
+    sign = 1 << (bits - 1)
+
+    def conv(v):
+        v = int(v) & mask
+        if signed and v >= sign:
+            v -= (1 << bits)
+        return v
+    return conv
+
+
 c_bool = _mk_simple("c_bool", _K_U8, 1, _bool_in, _bool_out)
-c_byte = _mk_simple("c_byte", _K_I8, 1)
-c_ubyte = _mk_simple("c_ubyte", _K_U8, 1)
+c_byte = _mk_simple("c_byte", _K_I8, 1, _int_conv(1, True))
+c_ubyte = _mk_simple("c_ubyte", _K_U8, 1, _int_conv(1, False))
 c_char = _mk_simple("c_char", _K_U8, 1, _char_in, _char_out)
-c_short = _mk_simple("c_short", _K_I16, 2)
-c_ushort = _mk_simple("c_ushort", _K_U16, 2)
-c_int = _mk_simple("c_int", _K_I32, 4)
-c_uint = _mk_simple("c_uint", _K_U32, 4)
+c_short = _mk_simple("c_short", _K_I16, 2, _int_conv(2, True))
+c_ushort = _mk_simple("c_ushort", _K_U16, 2, _int_conv(2, False))
+c_int = _mk_simple("c_int", _K_I32, 4, _int_conv(4, True))
+c_uint = _mk_simple("c_uint", _K_U32, 4, _int_conv(4, False))
 # c_long 宽度真值 = 插件侧 sizeof(long)（LLP64/Win=4，LP64/POSIX=8）——按平台
 # 正确分派，替代硬编码（CPython 同为本机编译期真值）
 if _ctypes.long_size() == 8:
-    c_long = _mk_simple("c_long", _K_I64, 8)
-    c_ulong = _mk_simple("c_ulong", _K_U64, 8)
+    c_long = _mk_simple("c_long", _K_I64, 8, _int_conv(8, True))
+    c_ulong = _mk_simple("c_ulong", _K_U64, 8, _int_conv(8, False))
 else:
-    c_long = _mk_simple("c_long", _K_I32, 4)
-    c_ulong = _mk_simple("c_ulong", _K_U32, 4)
-c_longlong = _mk_simple("c_longlong", _K_I64, 8)
-c_ulonglong = _mk_simple("c_ulonglong", _K_U64, 8)
+    c_long = _mk_simple("c_long", _K_I32, 4, _int_conv(4, True))
+    c_ulong = _mk_simple("c_ulong", _K_U32, 4, _int_conv(4, False))
+c_longlong = _mk_simple("c_longlong", _K_I64, 8, _int_conv(8, True))
+c_ulonglong = _mk_simple("c_ulonglong", _K_U64, 8, _int_conv(8, False))
 c_float = _mk_simple("c_float", _K_F32, 4)
 c_double = _mk_simple("c_double", _K_F64, 8)
 c_size_t = _mk_simple("c_size_t", _K_U64, 8)
@@ -295,6 +312,12 @@ def _ensure_layout(cls):
     lay = getattr(cls, "_layout_", None)
     if lay is not None and lay.get("cls") is cls:
         return lay  # 自身已算（缓存命中；继承的基类布局须重算——lay["cls"] 记属主）
+    if getattr(cls, "_fields_", None) is None:
+        # CPython：未声明 _fields_ 的结构体 sizeof == 0
+        lay = {"cls": cls, "size": 0, "align": 1, "names": [], "all": [],
+               "offsets": {}, "finfo": {}, "declared": None}
+        cls._layout_ = lay
+        return lay
     declared = _require_fields(cls, "class")
 
     # 基类：MRO 上最近的 Structure 子类，先把它的布局算出来（与布局先后顺序无关）。
@@ -544,8 +567,24 @@ def _copy_into(dst, src):
     """同型赋值（嵌套 struct/array 字段）。"""
     if type(src) is type(dst):
         _ctypes.memmove_addr(dst._addr, src._addr, type(dst)._sizeof_())
-    else:
-        raise TypeError("incompatible assign to " + type(dst).__name__)
+        return
+    # 数组字段：CPython 允许 list/tuple/同元素数组赋值（每次 c_int*3 生成新类，
+    # 不能要求类型同一；元素逐个 _conv_in）。
+    if isinstance(dst, _Array):
+        n = len(dst)
+        if isinstance(src, _Array):
+            if len(src) != n:
+                raise ValueError("invalid length for array assignment")
+            for i in range(n):
+                dst[i] = src[i]
+            return
+        if isinstance(src, (list, tuple)):
+            if len(src) != n:
+                raise ValueError("invalid length for array assignment")
+            for i in range(n):
+                dst[i] = src[i]
+            return
+    raise TypeError("incompatible assign to " + type(dst).__name__)
 
 
 class Structure(_CData):
@@ -609,6 +648,11 @@ class Union(Structure):
 def _union_layout(cls):
     lay = getattr(cls, "_layout_", None)
     if lay is not None and lay.get("cls") is cls:
+        return lay
+    if getattr(cls, "_fields_", None) is None:
+        lay = {"cls": cls, "size": 0, "align": 1, "names": [], "all": [],
+               "offsets": {}, "finfo": {}, "declared": None}
+        cls._layout_ = lay
         return lay
     declared = _require_fields(cls, "union")
     # 基类：MRO 上最近的 Union 子类，其成员一并纳入（全部重叠在偏移 0）。旧实现只排子类自己
@@ -1031,6 +1075,11 @@ class _FuncPtr(object):
             if i < len(ats):
                 spec = specs[i]
                 a = _check_arg_type(ats[i], a)
+                k = getattr(ats[i], "_kind_", None)
+                if (k in (_K_I8, _K_U8, _K_I16, _K_U16, _K_I32, _K_U32,
+                          _K_I64, _K_U64)
+                        and isinstance(a, int) and not isinstance(a, bool)):
+                    a = ats[i]._conv_in(a)  # 整数实参按声明宽度截断（CPython 同）
             else:
                 spec, a = _auto_arg(a)  # 变参：按值自判型
                 specs.append(spec)
@@ -1255,7 +1304,13 @@ def CFUNCTYPE(restype, *argtypes):
         cargs = []
         for i in range(len(raw)):
             cargs.append(_from_raw(argtypes[i], raw[i]))
-        res = cb(*cargs)
+        try:
+            res = cb(*cargs)
+        except BaseException:
+            # CPython：回调异常不能穿过 C 帧，打印 traceback 后按 0/NULL 返回
+            import traceback
+            traceback.print_exc()
+            res = None
         return _to_raw_ret(restype, res)
 
     specs = [_spec_of(t) for t in argtypes]
@@ -1300,13 +1355,24 @@ def addressof(inst):
     return inst._addr
 
 
+def _addr_of(v):
+    if isinstance(v, int):
+        return v
+    a = _raw_of(v)
+    if a is None:
+        raise TypeError('string_at/wstring_at expects an address or a ctypes buffer')
+    return a
+
+
 def string_at(addr, size=-1):
+    addr = _addr_of(addr)
     if size < 0:
         return _ctypes.read_cstr(addr)
     return _ctypes.read_bytes(addr, 0, size)
 
 
 def wstring_at(addr, max=-1):
+    addr = _addr_of(addr)
     if max < 0:
         return _ctypes.read_wstr(addr)
     return _ctypes.read_wstr(addr, max)

@@ -13,6 +13,51 @@ __all__ = ['Error', 'NoSectionError', 'DuplicateSectionError',
            'ConfigParser', 'BasicInterpolation']
 
 _UNSET = object()
+
+
+class SectionProxy:
+    """config['section'] 的映射视图（CPython SectionProxy 子集）。"""
+
+    def __init__(self, parser, name):
+        self._parser = parser
+        self._name = name
+
+    @property
+    def name(self):
+        return self._name
+
+    def __getitem__(self, key):
+        return self._parser.get(self._name, key)
+
+    def __setitem__(self, key, value):
+        self._parser.set(self._name, key, value)
+
+    def __delitem__(self, key):
+        self._parser.remove_option(self._name, key)
+
+    def __contains__(self, key):
+        return self._parser.has_option(self._name, key)
+
+    def __iter__(self):
+        return iter([k for k, v in self._parser.items(self._name)])
+
+    def __len__(self):
+        return len(self._parser.items(self._name))
+
+    def __repr__(self):
+        return '<Section: %s>' % (self._name,)
+
+    def get(self, key, fallback=_UNSET):
+        return self._parser.get(self._name, key, fallback=fallback)
+
+    def keys(self):
+        return [k for k, v in self._parser.items(self._name)]
+
+    def values(self):
+        return [v for k, v in self._parser.items(self._name)]
+
+    def items(self):
+        return self._parser.items(self._name)
 _MAX_INTERPOLATION_DEPTH = 10
 
 
@@ -189,14 +234,20 @@ class RawConfigParser:
 
     def read_dict(self, dictionary, source='<dict>'):
         for section, keys in dictionary.items():
+            if not isinstance(section, str):
+                raise TypeError('Section names must be strings')
             if section in self._sections:
                 raise DuplicateSectionError(section, source)
             self.add_section(section)
             for key, value in keys.items():
+                if not isinstance(key, str):
+                    raise TypeError('Option keys must be strings')
                 key = self.optionxform(key)
                 if key in self._sections[section]:
                     raise DuplicateOptionError(section, key, source)
-                self._sections[section][key] = value if value is None else str(value)
+                if value is not None and not isinstance(value, str):
+                    value = str(value)
+                self._sections[section][key] = value
 
     def _read(self, fp, fpname):
         cursect = None
@@ -204,6 +255,7 @@ class RawConfigParser:
         opt_indent = 0
         lineno = 0
         sectname = None
+        default_seen = False
         line = fp.readline()
         while line:
             lineno = lineno + 1
@@ -218,7 +270,12 @@ class RawConfigParser:
                     cursect[optname] = cursect[optname] + '\n'
                 line = fp.readline()
                 continue
-            if stripped[0] in self._comment_prefixes:
+            is_comment = False
+            for cp in self._comment_prefixes:
+                if stripped.startswith(cp):
+                    is_comment = True
+                    break
+            if is_comment:
                 line = fp.readline()
                 continue
             cur_indent = len(line) - len(line.lstrip(' \t'))
@@ -226,14 +283,16 @@ class RawConfigParser:
                     and cur_indent > opt_indent):
                 value = line.strip()
                 if value:
-                    cursect[optname] = cursect[optname] + '\n' + value
+                    prev = cursect.get(optname)
+                    cursect[optname] = value if not prev else prev + '\n' + value
                 line = fp.readline()
                 continue
             if stripped[0] == '[' and stripped[-1] == ']':
                 sectname = stripped[1:-1].strip()
                 if sectname == self.default_section:
-                    if self._defaults and self._strict:
+                    if default_seen and self._strict:
                         raise DuplicateSectionError(sectname, fpname, lineno)
+                    default_seen = True
                     cursect = self._defaults
                     optname = None
                     line = fp.readline()
@@ -257,8 +316,10 @@ class RawConfigParser:
             if self._inline_comment_prefixes:
                 for cp in self._inline_comment_prefixes:
                     pos = line.find(cp)
-                    if pos >= 0:
+                    # CPython：内联注释前缀前必须有空白（`a;b` 不是注释）
+                    if pos > 0 and line[pos - 1] in ' \t':
                         line = line[:pos]
+                        break
             delim_pos = -1
             delim_len = 1
             for d in self._delimiters:
@@ -289,6 +350,13 @@ class RawConfigParser:
 
     def sections(self):
         return list(self._sections.keys())
+
+    def __getitem__(self, section):
+        if section == self.default_section:
+            return self._defaults
+        if section not in self._sections:
+            raise KeyError(section)
+        return SectionProxy(self, section)
 
     def has_section(self, section):
         return section in self._sections

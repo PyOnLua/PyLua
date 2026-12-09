@@ -218,6 +218,99 @@ class Path:
     def __truediv__(self, other):
         return Path(self, other)
 
+    def __rtruediv__(self, other):
+        return Path(other, self)
+
+    def __fspath__(self):
+        return self._s
+
+    def as_posix(self):
+        return self._s.replace(os.sep, '/')
+
+    def is_absolute(self):
+        return bool(self._abs or self._drive)
+
+    @property
+    def suffixes(self):
+        out = []
+        name = self.name.lstrip('.')
+        i = name.find('.')
+        while i >= 0:
+            j = name.find('.', i + 1)
+            out.append(name[i:] if j < 0 else name[i:j])
+            i = j
+        return out
+
+    def with_name(self, name):
+        if not name or '/' in name or '\\' in name:
+            raise ValueError('Invalid name %r' % (name,))
+        if not self.name:
+            raise ValueError('%r has an empty name' % (str(self),))
+        parent = self.parent
+        return Path(str(parent)) / name if str(parent) != '.' else Path(name)
+
+    def with_suffix(self, suffix):
+        if suffix and not suffix.startswith('.'):
+            raise ValueError('Invalid suffix %r' % (suffix,))
+        if not self.name:
+            raise ValueError('%r has an empty name' % (str(self),))
+        base = self.stem if self.suffix else self.name
+        return self.with_name(base + suffix)
+
+    def rglob(self, pattern):
+        return self.glob('**/' + pattern)
+
+    def stat(self, follow_symlinks=True):
+        return os.stat(self._s)
+
+    def unlink(self, missing_ok=False):
+        try:
+            os.remove(self._s)
+        except FileNotFoundError:
+            if not missing_ok:
+                raise
+
+    def rmdir(self):
+        os.rmdir(self._s)
+
+    def rename(self, target):
+        return os.rename(self._s, str(target))
+
+    def replace(self, target):
+        t = str(target)
+        try:
+            os.remove(t)
+        except OSError:
+            pass
+        return os.rename(self._s, t)
+
+    def touch(self, mode=0o666, exist_ok=True):
+        if os.path.exists(self._s):
+            if not exist_ok:
+                raise FileExistsError("File exists: '%s'" % str(self))
+            return
+        f = open(self._s, 'a')
+        f.close()
+
+    def open(self, mode='r', buffering=-1, encoding=None, errors=None,
+             newline=None):
+        return open(self._s, mode, buffering, encoding, errors, newline)
+
+    @classmethod
+    def home(cls):
+        h = os.environ.get('USERPROFILE') or os.environ.get('HOME')
+        if not h:
+            raise RuntimeError('Could not determine home directory.')
+        return cls(h)
+
+    def expanduser(self):
+        s = self._s
+        if s == '~' or s.startswith('~/') or s.startswith('~\\'):
+            h = os.environ.get('USERPROFILE') or os.environ.get('HOME')
+            if h:
+                return Path(h) / s[2:] if len(s) > 1 else Path(h)
+        return self
+
     def __str__(self):
         return self._s
 
@@ -306,3 +399,21 @@ class Path:
                     os.mkdir(cur)
             return
         os.mkdir(self._s)
+
+
+class PurePath(Path):
+    """纯路径形（本仓 Path 已只做字符串语义；FS 方法保留但 PurePath 用例通常不用）。"""
+    pass
+
+
+class PurePosixPath(PurePath):
+    pass
+
+
+class PureWindowsPath(PurePath):
+    pass
+
+
+PosixPath = Path
+WindowsPath = Path
+
