@@ -91,6 +91,20 @@ def _as_bytes(s):
     return s.encode('latin-1')
 
 
+def _env_list(env):
+    """env dict → "K=V" 列表（__sub_spawn 整体替换环境）；None = 继承。"""
+    if env is None:
+        return None
+    pairs = []
+    for k, v in env.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise TypeError('subprocess env keys/values must be str')
+        if '=' in k or '\x00' in k or '\x00' in v:
+            raise ValueError('subprocess env: illegal key/value')
+        pairs.append(k + '=' + v)
+    return pairs
+
+
 class Popen:
     """同步 Popen：构造时即执行并回收，stdout/stderr 为可读文件对象。"""
 
@@ -102,6 +116,7 @@ class Popen:
                  group=None, extra_groups=None, encoding=None, errors=None,
                  text=None, umask=-1, pipesize=-1, process_group=-1):
         self.args = args
+        self.env = env
         self.returncode = None
         self.pid = -1
         self.stdin = None
@@ -123,7 +138,7 @@ class Popen:
             mode |= 16
         if creationflags & CREATE_NO_WINDOW:
             mode |= 4
-        rc, out, err = __sub_spawn(cmd, mode, encoding, errors)
+        rc, out, err = __sub_spawn(cmd, mode, encoding, errors, _env_list(env))
         self.returncode = rc
         if stderr == STDOUT:
             out = out + err

@@ -1,0 +1,25 @@
+zip write namelist: ['a.txt', 'b.txt', 'sub/', 'sub/src.txt']
+zip read: b'alpha' b'beta' b'from-file'
+zip date: (1981, 2, 3, 4, 5, 6)
+zip infolist: [('a.txt', False), ('b.txt', False), ('sub/', True), ('sub/src.txt', False)]
+zip append: ['a.txt', 'b.txt', 'sub/', 'sub/src.txt', 'c.txt'] b'gamma'
+zip dup names: ['d.txt', 'd.txt'] b'one' b'two'
+zip win names: ['_con.txt', 'a_b_c.txt', 'trail']
+gzip badgzip os error: True
+gzip mtime set: True
+gzip zero padding: b'hello'
+gzip truncated EOFError: True
+gzip FNAME: True b'named'
+gzip empty member: 26 b''
+zipapp filter: ['__main__.py', 'empty']
+zipapp entries: ['empty/', '__main__.py']
+zipapp file-like copy: b'#!' b'PAYLOAD'
+environ set/get: v1 v1
+environ setdefault: v1
+environ update: v3 b
+environ pop: v3
+subprocess env: sub-env
+aes short InvalidTag: True
+codeop child: True True True True
+codeop command compiler: True
+round5 ok

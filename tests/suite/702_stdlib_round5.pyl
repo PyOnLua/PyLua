@@ -1,0 +1,218 @@
+# 702_stdlib_round5 —— 2026-12-09 stdlib 审核第 5 轮回归
+# 覆盖：zipfile 写侧（ZipInfo/目录/append/重复名/Windows 名清洗）、gzip 异常与
+#       FNAME/空成员/零填充、zipapp file-like/filter/空目录、os.environ 写回、
+#       subprocess env=、aes 短密文 InvalidTag、codeop 不完整输入
+import os
+import io
+import sys
+import gzip
+import shutil
+import zipfile
+import zipapp
+import codeop
+import tempfile
+import subprocess
+import aes_gcm_siv
+
+tmp = tempfile.mkdtemp(prefix='pylua_r5_')
+
+def path(name):
+    return os.path.join(tmp, name)
+
+# ---- zipfile：写侧 API ----
+zp = path('basic.zip')
+z = zipfile.ZipFile(zp, 'w', compression=zipfile.ZIP_DEFLATED)
+z.writestr('a.txt', b'alpha')
+z.writestr(zipfile.ZipInfo('b.txt', zipfile.ZIP_DEFLATED, date_time=(1981, 2, 3, 4, 5, 6)),
+           b'beta')
+z.mkdir('sub')
+src = path('src.txt')
+f = open(src, 'wb')
+f.write(b'from-file')
+f.close()
+z.write(src, 'sub/src.txt')
+print('zip write namelist:', z.namelist())
+assert z.namelist() == ['a.txt', 'b.txt', 'sub/', 'sub/src.txt']
+z.close()
+
+z = zipfile.ZipFile(zp, 'r')
+print('zip read:', z.read('a.txt'), z.read('b.txt'), z.read('sub/src.txt'))
+assert z.read('a.txt') == b'alpha'
+assert z.read('b.txt') == b'beta'
+assert z.read('sub/src.txt') == b'from-file'
+info = z.getinfo('b.txt')
+print('zip date:', info.date_time)
+assert info.date_time == (1981, 2, 3, 4, 5, 6)
+print('zip infolist:', [(i.filename, i.is_dir()) for i in z.infolist()])
+assert len(z.infolist()) == 4
+assert z.getinfo('sub/').is_dir()
+z.close()
+
+# 追加模式
+z = zipfile.ZipFile(zp, 'a')
+z.writestr('c.txt', b'gamma')
+z.close()
+z = zipfile.ZipFile(zp, 'r')
+print('zip append:', z.namelist(), z.read('c.txt'))
+assert z.namelist() == ['a.txt', 'b.txt', 'sub/', 'sub/src.txt', 'c.txt']
+assert z.read('c.txt') == b'gamma'
+z.close()
+
+# 重复名：按 ZipInfo 精确抽取（第一个 info 拿第一条内容）
+dp = path('dup.zip')
+__zipw_begin(dp)
+__zipw_add(dp, 'd.txt', b'one', 0)
+__zipw_add(dp, 'd.txt', b'two', 0)
+__zipw_end(dp)
+z = zipfile.ZipFile(dp, 'r')
+infos = z.infolist()
+print('zip dup names:', z.namelist(), z.read(infos[0]), z.read(infos[1]))
+assert z.namelist() == ['d.txt', 'd.txt']
+assert z.read(infos[0]) == b'one'
+assert z.read(infos[1]) == b'two'
+assert z.read('d.txt') == b'two'  # getinfo 取最后一个（CPython NameToInfo）
+z.close()
+
+# Windows 非法名清洗 / 尾随点空格 / 设备名
+wp = path('win.zip')
+z = zipfile.ZipFile(wp, 'w')
+for n in ('a<b>c.txt', 'trail. ', 'con.txt'):
+    z.writestr(n, b'x')
+z.close()
+outdir = path('winout')
+os.mkdir(outdir)
+z = zipfile.ZipFile(wp, 'r')
+z.extractall(outdir)
+z.close()
+names = sorted(os.listdir(outdir))
+if os.name == 'nt':
+    print('zip win names:', names)
+    assert names == ['_con.txt', 'a_b_c.txt', 'trail']
+else:
+    print('zip win names (posix):', names)
+
+# ---- gzip ----
+print('gzip badgzip os error:', issubclass(gzip.BadGzipFile, OSError))
+assert issubclass(gzip.BadGzipFile, OSError)
+data = gzip.compress(b'hello', mtime=None)
+print('gzip mtime set:', int.from_bytes(data[4:8], 'little') > 0)
+assert int.from_bytes(data[4:8], 'little') > 0
+print('gzip zero padding:', gzip.decompress(data + b'\x00\x00'))
+assert gzip.decompress(data + b'\x00\x00') == b'hello'
+try:
+    gzip.decompress(data[:-4])
+    trunc = False
+except EOFError:
+    trunc = True
+print('gzip truncated EOFError:', trunc)
+assert trunc
+
+gp = path('named.gz')
+g = gzip.GzipFile(gp, 'wb')
+g.write(b'named')
+g.close()
+hdr = open(gp, 'rb').read(64)
+print('gzip FNAME:', (hdr[3] & 8) != 0, hdr[10:10 + len(b'named')])
+assert (hdr[3] & 8) != 0
+assert hdr[10:15] == b'named'
+
+ep = path('empty.gz')
+g = gzip.GzipFile(ep, 'wb')
+g.close()
+size = os.path.getsize(ep)
+print('gzip empty member:', size, gzip.decompress(open(ep, 'rb').read()))
+assert size > 0
+assert gzip.decompress(open(ep, 'rb').read()) == b''
+
+# ---- zipapp ----
+appdir = path('app')
+os.mkdir(appdir)
+m = open(os.path.join(appdir, '__main__.py'), 'wb')
+m.write(b'print(1)\n')
+m.close()
+os.mkdir(os.path.join(appdir, 'empty'))
+kept = []
+def filt(rel):
+    ok = rel.suffix != '.txt'
+    if ok:
+        kept.append(str(rel))
+    return ok
+t = open(os.path.join(appdir, 'skip.txt'), 'wb')
+t.write(b'x')
+t.close()
+buf = io.BytesIO()
+zipapp.create_archive(appdir, buf, filter=filt)
+raw = buf.getvalue()
+print('zipapp filter:', sorted(kept))
+assert 'skip.txt' not in kept
+assert '__main__.py' in kept
+ap = path('app.pyz')
+out = open(ap, 'wb')
+out.write(raw)
+out.close()
+z = zipfile.ZipFile(ap, 'r')
+print('zipapp entries:', z.namelist())
+assert '__main__.py' in z.namelist()
+assert 'empty/' in z.namelist()
+z.close()
+
+# file-like 源（复制存档 + shebang）
+srcbuf = io.BytesIO(b'PAYLOAD')
+outbuf = io.BytesIO()
+zipapp.create_archive(srcbuf, outbuf, interpreter='/usr/bin/python3')
+print('zipapp file-like copy:', outbuf.getvalue()[:2], outbuf.getvalue()[-7:])
+assert outbuf.getvalue().startswith(b'#!')
+assert outbuf.getvalue().endswith(b'PAYLOAD')
+
+# ---- os.environ 写回 ----
+os.environ['PYLUA_R5'] = 'v1'
+print('environ set/get:', os.getenv('PYLUA_R5'), os.environ['PYLUA_R5'])
+assert os.getenv('PYLUA_R5') == 'v1'
+print('environ setdefault:', os.environ.setdefault('PYLUA_R5', 'v2'))
+assert os.environ.setdefault('PYLUA_R5', 'v2') == 'v1'
+os.environ['PYLUA_R5'] = 'v3'
+os.environ.update({'PYLUA_R5B': 'b'})
+print('environ update:', os.getenv('PYLUA_R5'), os.getenv('PYLUA_R5B'))
+assert os.getenv('PYLUA_R5') == 'v3'
+assert os.getenv('PYLUA_R5B') == 'b'
+print('environ pop:', os.environ.pop('PYLUA_R5'))
+assert os.getenv('PYLUA_R5') is None
+del os.environ['PYLUA_R5B']
+assert os.getenv('PYLUA_R5B') is None
+
+# ---- subprocess env= ----
+r = subprocess.run('echo %PYLUA_SUB%', shell=True,
+                   env={'PYLUA_SUB': 'sub-env'}, capture_output=True)
+print('subprocess env:', r.stdout.strip())
+assert r.stdout.strip() == 'sub-env'
+
+# ---- aes：短密文抛 InvalidTag ----
+try:
+    aes_gcm_siv.decrypt(b'0' * 16, b'0' * 12, b'short')
+    short = False
+except aes_gcm_siv.InvalidTag:
+    short = True
+print('aes short InvalidTag:', short)
+assert short
+
+# ---- codeop ----
+# 不完整输入的编译失败会由编译器直接写 stderr（引擎 E4），放到子进程里跑并丢弃
+# stderr，避免污染 golden。
+child = path('codeop_child.pyl')
+cf = open(child, 'wb')
+cf.write(b"import codeop\n"
+         b"print(codeop.compile_command('if True:') is None,\n"
+         b"      codeop.compile_command('x = (1') is None,\n"
+         b"      codeop.compile_command('x = 1') is not None,\n"
+         b"      codeop.compile_command('') is not None)\n")
+cf.close()
+r = subprocess.run([sys.executable, child], capture_output=True)
+got = r.stdout.strip()
+print('codeop child:', got)
+assert got == 'True True True True'
+cc = codeop.CommandCompiler()
+print('codeop command compiler:', cc('y = 2') is not None)
+assert cc('y = 2') is not None
+
+shutil.rmtree(tmp, ignore_errors=True)
+print('round5 ok')

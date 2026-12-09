@@ -111,6 +111,14 @@ static void z_gzip_decompress(VM& vm, const uint8_t* src, size_t n, std::string&
   };
   size_t pos = 0;
   while (pos < n) {  // nogc: 解压循环不产 GC 对象，zthrow 只在出错路径
+    // 成员之间的零字节填充：CPython 容忍（gzip.decompress 对每段 unused_data
+    // 做 lstrip(b'\0')）。成员后全是 0 即正常结束，不报 trailing garbage。
+    if (pos > 0) {
+      size_t q = pos;
+      while (q < n && src[q] == 0) q++;
+      if (q == n) break;
+      pos = q;
+    }
     if (n - pos < 18 || src[pos] != 0x1f || src[pos + 1] != 0x8b || src[pos + 2] != 8)
       fail_hdr(pos == 0 ? "not in gzip format" : "trailing garbage after gzip member");
     uint8_t flg = src[pos + 3];
