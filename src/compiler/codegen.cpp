@@ -169,28 +169,16 @@ struct FnState {
 
   FnState(VM& v) : vm(v) {}
 
-  // 显式 safepoint 契约：调用点/批量分配点由 codegen 自动插入 OP_SAFEPOINT。
-  // 回边（后退 JMP / FORLOOP）不插入指令，由解释器按 opcode 属性 poll（见 vm.cpp）。
-  static bool needs_safepoint(Op op) {
-    switch (op) {
-      case OP_CALL: case OP_CALL_LIST: case OP_TAILCALL:
-      case OP_NEWLIST: case OP_NEWTUPLE: case OP_NEWDICT: case OP_NEWSET:
-      case OP_LIST_APPEND: case OP_DICT_INSERT: case OP_SET_INSERT: case OP_SETKWDEF:
-      case OP_CLOSURE: case OP_CONCAT:
-        return true;
-      default:
-        return false;
-    }
-  }
+  // GC 安全点不再占据独立字节码：旧实现为每条 CALL/批量分配指令前置一条 OP_SAFEPOINT
+  // （每调用点多一次派发 + 字节码膨胀）。现由解释器各重入/分配 handler 尾部的
+  // gc_safepoint_blocked 轮询承接（频率一致：每实例一次），回边 poll 仍是 JMP(back)/
+  // FORLOOP 的指令属性。旧 .plc 里的 OP_SAFEPOINT 仍由 VM 执行（字节码兼容，OP 枚举不变）。
   void raw_emit(Instruction i) {
     code.push_back(i);
     lines.push_back(cur_line);
     cols.push_back(cur_col);
   }
   uint32_t emit(Instruction i) {
-    Op op = (Op)(i & 0x7F);
-    if (op != OP_SAFEPOINT && needs_safepoint(op))
-      raw_emit(mk_iABC(OP_SAFEPOINT, 0, 0, 0));
     raw_emit(i);
     return (uint32_t)code.size() - 1;
   }

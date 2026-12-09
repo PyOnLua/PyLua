@@ -1,0 +1,16 @@
+mix -12824
+nest 12490000
+line-ok True boom-3
+gen 7
+yield-pair True True
+tail done
+finally-ran
+gen-fin [1, 2]
+literal 200 0 199 19900
+dict 2000 3998 98000
+setlit [1, 3, 5]
+roots-delta 0 2000
+call-roots-delta 0 6 42
+auto-minors True
+weak-dead True
+715 ok
