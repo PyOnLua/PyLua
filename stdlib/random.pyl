@@ -78,30 +78,60 @@ class Random:
     def randrange(self, start, stop=None, step=1):
         "Return a randomly-selected element from range(start, stop, step)."
         if stop is None:
-            return _random.randrange(start)
+            if step != 1:
+                raise TypeError('Missing a non-None stop argument')
+            if start > 0:
+                return self._randbelow(start)
+            raise ValueError('empty range for randrange()')
+        width = stop - start
         if step == 1:
-            return _random.randrange(start, stop)
-        return _random.randrange(start, stop, step)
+            if width > 0:
+                return start + self._randbelow(width)
+            raise ValueError('empty range in randrange(%r, %r)' % (start, stop))
+        if step > 0:
+            n = (width + step - 1) // step
+        elif step < 0:
+            n = (width + step + 1) // step
+        else:
+            raise ValueError('zero step for randrange()')
+        if n <= 0:
+            raise ValueError('empty range in randrange(%r, %r, %r)' % (start, stop, step))
+        return start + step * self._randbelow(n)
 
     def randint(self, a, b):
         "Return random integer in range [a, b], including both end points."
-        return _random.randint(a, b)
+        return self.randrange(a, b + 1)
 
     def choice(self, seq):
         "Return a random element from a non-empty sequence."
-        return _random.choice(seq)
+        if not len(seq):
+            raise IndexError('Cannot choose from an empty sequence')
+        return seq[self._randbelow(len(seq))]
 
     def shuffle(self, x):
         "Shuffle list x in place, and return None."
-        return _random.shuffle(x)
+        randbelow = self._randbelow
+        for i in reversed(range(1, len(x))):
+            j = randbelow(i + 1)
+            x[i], x[j] = x[j], x[i]
 
     def sample(self, population, k):
         "Return a k length list of unique elements chosen from the population."
-        return _random.sample(population, k)
+        n = len(population)
+        if not 0 <= k <= n:
+            raise ValueError('Sample larger than population or is negative')
+        pool = list(population)
+        result = []
+        for _ in range(k):
+            j = self._randbelow(len(pool))
+            result.append(pool[j])
+            pool[j] = pool[-1]
+            pool.pop()
+        return result
 
     def uniform(self, a, b):
         "Get a random number in the range [a, b)."
-        return _random.uniform(a, b)
+        return a + (b - a) * self.random()
 
     # ---- 以下为脚本层（CPython random.py 同算法）----
     def randbytes(self, n):
@@ -116,7 +146,7 @@ class Random:
         If the relative weights or cumulative weights are not specified,
         the selections are made with equal probability.
         """
-        random = _random.random
+        random = self.random
         n = len(population)
         if cum_weights is None:
             if weights is None:
@@ -142,7 +172,7 @@ class Random:
         Continuous distribution bounded by given lower and upper limits,
         and having a given mode value in-between.
         """
-        u = _random.random()
+        u = self.random()
         try:
             c = 0.5 if mode is None else (mode - low) / (high - low)
         except ZeroDivisionError:
@@ -158,7 +188,7 @@ class Random:
 
         mu is the mean, and sigma is the standard deviation.
         """
-        random = _random.random
+        random = self.random
         while True:
             u1 = random()
             u2 = 1.0 - random()
@@ -174,7 +204,7 @@ class Random:
         mu is the mean, and sigma is the standard deviation.  This is
         slightly faster than the normalvariate() function.
         """
-        random = _random.random
+        random = self.random
         z = self.gauss_next
         self.gauss_next = None
         if z is None:
@@ -197,7 +227,7 @@ class Random:
         nonzero.  (The parameter would be called "lambda", but that is
         a reserved word in Python.)
         """
-        return -_math.log(1.0 - _random.random()) / lambd
+        return -_math.log(1.0 - self.random()) / lambd
 
     def vonmisesvariate(self, mu, kappa):
         """Circular data distribution.
@@ -207,7 +237,7 @@ class Random:
         equal to zero.  If kappa is equal to zero, this distribution reduces
         to a uniform random angle over the range 0 to 2*pi.
         """
-        random = _random.random
+        random = self.random
         if kappa <= 1e-06:
             return TWOPI * random()
         s = 0.5 / kappa
@@ -238,7 +268,7 @@ class Random:
         """
         if alpha <= 0.0 or beta <= 0.0:
             raise ValueError('gammavariate: alpha and beta must be > 0.0')
-        random = _random.random
+        random = self.random
         if alpha > 1.0:
             ainv = _math.sqrt(2.0 * alpha - 1.0)
             bbb = alpha - LOG4
@@ -285,7 +315,7 @@ class Random:
 
     def paretovariate(self, alpha):
         """Pareto distribution.  alpha is the shape parameter."""
-        u = 1.0 - _random.random()
+        u = 1.0 - self.random()
         return u ** (-1.0 / alpha)
 
     def weibullvariate(self, alpha, beta):
@@ -293,19 +323,23 @@ class Random:
 
         alpha is the scale parameter and beta is the shape parameter.
         """
-        u = 1.0 - _random.random()
+        u = 1.0 - self.random()
         return alpha * (-_math.log(u)) ** (1.0 / beta)
 
 
 class SystemRandom(Random):
     """基于 os.urandom 的加密安全随机源（CPython SystemRandom 同形）。
 
-    只覆盖 secrets 需要的路径（random/getrandbits/randbytes/_randbelow/choice）；
-    shuffle/sample 等继承基类，仍走 _random 全局生成器。
+    基类 Random 的派生方法统一经 self.random()/self._randbelow() 取数，
+    因此 randrange/randint/shuffle/sample/uniform/各分布函数都走 os.urandom。
     """
 
     def __init__(self, x=None):
         self.gauss_next = None
+
+    def seed(self, *args, **kwds):
+        "Stub method. Not used for a system random number generator."
+        return None
 
     def random(self):
         return self.getrandbits(53) / 9007199254740992.0

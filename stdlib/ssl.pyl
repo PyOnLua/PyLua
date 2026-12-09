@@ -500,12 +500,17 @@ def get_server_certificate(addr, ssl_version=None, ca_certs=None, timeout=None):
     ctx = _create_unverified_context()
     if ca_certs:
         ctx.load_verify_locations(ca_certs)
+        # CPython：显式给出 ca_certs 即要求校验证书链。
+        ctx.verify_mode = CERT_REQUIRED
     s = _socket.create_connection((host, port), timeout=timeout)
+    ss = None
     try:
         ss = ctx.wrap_socket(s, server_hostname=host)
         der = ss.getpeercert(True)
         return DER_cert_to_PEM_cert(der)
     finally:
+        if ss is not None:
+            ss.close()
         s.close()
 
 

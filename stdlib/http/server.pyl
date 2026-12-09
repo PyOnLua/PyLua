@@ -146,6 +146,48 @@ DEFAULT_ERROR_MESSAGE = """\
 
 DEFAULT_ERROR_CONTENT_TYPE = "text/html;charset=utf-8"
 
+
+def _percent_map_format(template, mapping):
+    """CPython 风格的 %(key)[flags][width][.prec]conv 映射格式化。
+
+    本 VM 的 str % 不支持映射键（'%(a)s' % {...} 报 TypeError），
+    error_message_format 又要保持 CPython 可覆盖的模板语义，故此处实现
+    常用子集；未知键/不支持的转换原样保留。
+    """
+    out = []
+    i = 0
+    n = len(template)
+    while i < n:
+        c = template[i]
+        if c == '%' and i + 1 < n and template[i + 1] == '%':
+            out.append('%')
+            i += 2
+            continue
+        if c == '%' and i + 1 < n and template[i + 1] == '(':
+            j = template.find(')', i + 2)
+            if j > 0:
+                key = template[i + 2:j]
+                k = j + 1
+                while k < n and template[k] in '-+ #0':
+                    k += 1
+                while k < n and template[k].isdigit():
+                    k += 1
+                if k < n and template[k] == '.':
+                    k += 1
+                    while k < n and template[k].isdigit():
+                        k += 1
+                if (k < n and template[k] in 'diouxXeEfFgGcrs'
+                        and key in mapping):
+                    try:
+                        out.append(('%' + template[j + 1:k + 1]) % mapping[key])
+                    except (TypeError, ValueError):
+                        out.append(template[i:k + 1])
+                    i = k + 1
+                    continue
+        out.append(c)
+        i += 1
+    return ''.join(out)
+
 class HTTPServer(socketserver.TCPServer):
 
     allow_reuse_address = True    # Seems to make sense in testing environment
@@ -527,6 +569,7 @@ class BaseHTTPRequestHandler(socketserver.StreamRequestHandler):
 
         """
 
+        code = int(code)  # HTTPStatus 是脚本 IntEnum，先归一成 int 再查表/格式化
         try:
             shortmsg, longmsg = self.responses[code]
         except KeyError:
@@ -549,7 +592,7 @@ class BaseHTTPRequestHandler(socketserver.StreamRequestHandler):
                          HTTPStatus.NOT_MODIFIED)):
             # HTML encode to prevent Cross Site Scripting attacks
             # (see bug #1100201)
-            content = (self.error_message_format % {
+            content = _percent_map_format(self.error_message_format, {
                 'code': code,
                 'message': html.escape(message, quote=False),
                 'explain': html.escape(explain, quote=False)
@@ -577,6 +620,7 @@ class BaseHTTPRequestHandler(socketserver.StreamRequestHandler):
 
     def send_response_only(self, code, message=None):
         """Send the response header only."""
+        code = int(code)  # HTTPStatus → int（'%d' 与 responses 查表都需要）
         if self.request_version != 'HTTP/0.9':
             if message is None:
                 if code in self.responses:
@@ -805,7 +849,8 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
     def _send_extra_response_headers(self):
         """Send the headers stored in self.extra_response_headers."""
         if self.extra_response_headers is not None:
-            default_headers = {h.lower() for h, _ in self._default_response_headers}
+            default_headers = {h.lower() for h, _ in
+                               getattr(self, '_default_response_headers', [])}
             for header, value in self.extra_response_headers:
                 # Don't send the header if it's already sent
                 # as part of the default response headers
@@ -860,7 +905,7 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
             return None
 
         try:
-            fs = os.fstat(f.fileno())
+            fs = os.stat(path)
             # Use browser cache if possible
             if ("If-Modified-Since" in self.headers
                     and "If-None-Match" not in self.headers):
@@ -923,11 +968,11 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
         displaypath = displaypath.split('?', 1)[0]
         try:
             displaypath = urllib.parse.unquote(displaypath,
-                                               errors='surrogatepass')
+                                               errors='surrogateescape')
         except UnicodeDecodeError:
             displaypath = urllib.parse.unquote(displaypath)
         displaypath = html.escape(displaypath, quote=False)
-        enc = sys.getfilesystemencoding()
+        enc = 'utf-8'  # 本仓无 sys.getfilesystemencoding；io.open 文本模式同为 utf-8
         title = f'Directory listing for {displaypath}'
         r.append('<!DOCTYPE HTML>')
         r.append('<html lang="en">')
@@ -949,7 +994,7 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
                 # Note: a link to a directory displays with @ and links with /
             r.append('<li><a href="%s">%s</a></li>'
                     % (urllib.parse.quote(linkname,
-                                          errors='surrogatepass'),
+                                          errors='surrogateescape'),
                        html.escape(displayname, quote=False)))
         r.append('</ul>\n<hr>\n</body>\n</html>\n')
         encoded = '\n'.join(r).encode(enc, 'surrogateescape')
@@ -976,7 +1021,7 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
         path = path.split('?', 1)[0]
         # Don't forget explicit trailing slash when normalizing. Issue17324
         try:
-            path = urllib.parse.unquote(path, errors='surrogatepass')
+            path = urllib.parse.unquote(path, errors='surrogateescape')
         except UnicodeDecodeError:
             path = urllib.parse.unquote(path)
         trailing_slash = path.endswith('/')

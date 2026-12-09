@@ -3004,10 +3004,26 @@ static Dict* make_environ(VM& vm) {
 static Value os_islink(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
+#ifdef _WIN32
+  // MinGW 的 std::filesystem::is_symlink 对 NTFS 符号链接/目录联接点不可靠
+  // （实测恒 false）：直接按 reparse tag 判定。符号链接与联接点算链接；
+  // 云端占位符等其他 reparse 点不算，避免改变普通文件语义。
+  fs::path p = osp_path(arg_str(vm, args_base, 0, "islink"));
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW(p.wstring().c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return VAL_FALSE;
+  FindClose(h);
+  if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return VAL_FALSE;
+  return (fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK ||
+          fd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT)
+             ? VAL_TRUE
+             : VAL_FALSE;
+#else
   std::error_code ec;
   return fs::is_symlink(osp_path(arg_str(vm, args_base, 0, "islink")), ec)
              ? VAL_TRUE
              : VAL_FALSE;
+#endif
 }
 
 // 本进程可执行文件所在目录：sys.prefix 基点 + Win sys.path默认第三槽（<exe目录>/Lib）。

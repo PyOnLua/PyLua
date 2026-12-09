@@ -1,0 +1,180 @@
+# 698_stdlib_p0_fixes —— 2026-12-09 stdlib 审核 P0 脚本修复回归
+# 覆盖：ipaddress 多值 yield / tomllib \u 转义 / email 零参 defect args /
+#       SystemRandom 不消耗全局 RNG / subprocess Windows 元字符与 cwd 注入 /
+#       shutil.rmtree 链接与联接点 / http.server 响应链 / ssl ca_certs 校验
+import ipaddress
+import tomllib
+import email.errors
+import random
+import subprocess
+import shutil
+import os
+import tempfile
+import http
+import http.server
+import ssl
+
+# ---- ipaddress：_find_address_range 必须产出 (first, last) 元组 ----
+nets = list(ipaddress.collapse_addresses([
+    ipaddress.ip_address('192.0.2.1'),
+    ipaddress.ip_address('192.0.2.2'),
+    ipaddress.ip_address('192.0.2.9'),
+]))
+print('ipaddress:', [str(n) for n in nets])
+assert [str(n) for n in nets] == ['192.0.2.1/32', '192.0.2.2/32', '192.0.2.9/32']
+
+# ---- tomllib：\uXXXX / \UXXXXXXXX 必须推进位置 ----
+v1 = tomllib.loads('x = "\\u4e2d"')['x']
+v2 = tomllib.loads('x = "\\U0001F600"')['x']
+print('tomllib:', v1, v2)
+assert v1 == '\u4e2d'
+assert v2 == '\U0001F600'
+
+# ---- email：零参 defect 的 args 为 ()，str/repr 不再 AttributeError ----
+d = email.errors.NoBoundaryInMultipartDefect()
+print('email defect:', d.args, repr(str(d)))
+assert d.args == ()
+try:
+    raise d
+except email.errors.NoBoundaryInMultipartDefect:
+    pass
+
+# ---- random.SystemRandom：派生方法不得消耗全局 xorshift 状态 ----
+random.seed(20261209)
+expect = [random.random() for _ in range(3)]
+random.seed(20261209)
+sr = random.SystemRandom()
+_ = sr.randrange(1000)
+_ = sr.randint(0, 1000)
+_ = sr.uniform(0.0, 1.0)
+_ = sr.choice([1, 2, 3])
+_ = sr.sample([1, 2, 3, 4], 2)
+_ = sr.gauss(0.0, 1.0)
+xs = [1, 2, 3, 4, 5]
+sr.shuffle(xs)
+got = [random.random() for _ in range(3)]
+print('SystemRandom global state untouched:', got == expect)
+assert got == expect
+
+# ---- subprocess：Windows 列表参数元字符不得拆成第二条命令 ----
+out = subprocess.run(['echo', 'a&echo', 'INJECTED'],
+                     stdout=subprocess.PIPE).stdout
+line = str(out).strip()
+print('subprocess meta:', line)
+assert line == 'a&echo INJECTED'
+
+if os.name == 'nt':
+    try:
+        subprocess.run(['echo', 'x'], cwd='C:\\a" & echo INJECT',
+                       stdout=subprocess.PIPE)
+        guarded = False
+    except ValueError:
+        guarded = True
+    print('subprocess cwd guard:', guarded)
+    assert guarded
+else:
+    print('subprocess cwd guard: SKIP (non-nt)')
+
+# ---- shutil.rmtree：链接/联接点只删自身，不进入目标 ----
+if os.name == 'nt':
+    base = tempfile.mkdtemp(prefix='rmtree_link_')
+    target = os.path.join(base, 'target')
+    tree = os.path.join(base, 'tree')
+    link = os.path.join(tree, 'link')
+    os.makedirs(target)
+    os.makedirs(tree)
+    with open(os.path.join(target, 'keepme.txt'), 'w') as f:
+        f.write('keep')
+    rc = os.system('cmd /c mklink /J "' + link + '" "' + target + '" >nul')
+    if rc == 0:
+        assert os.islink(link) and os.path.islink(link)
+        try:
+            shutil.rmtree(link)
+            top_guard = False
+        except OSError:
+            top_guard = True
+        shutil.rmtree(tree)
+        kept = os.path.exists(os.path.join(target, 'keepme.txt'))
+        gone = not os.path.exists(link)
+        print('rmtree junction:', top_guard, kept, gone)
+        assert top_guard and kept and gone
+        shutil.rmtree(base)
+    else:
+        shutil.rmtree(base, ignore_errors=True)
+        print('rmtree junction: SKIP (mklink failed)')
+else:
+    print('rmtree junction: SKIP (non-nt)')
+
+# ---- http.server：HTTPStatus 响应、错误页、百分号路径 ----
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def log_error(self, *a):
+        pass
+
+def mk_handler():
+    h = object.__new__(H)
+    h.request_version = 'HTTP/1.1'
+    h.protocol_version = 'HTTP/1.1'
+    h.requestline = 'GET / HTTP/1.1'
+    h.command = 'GET'
+    h._headers_buffer = []
+    h.wfile = __import__('io').BytesIO()
+    return h
+
+h = mk_handler()
+h.send_response(http.HTTPStatus.OK)
+status = h._headers_buffer[0].split(b' ')[1].decode('ascii')
+print('http status:', status)
+assert status == '200'
+
+h = mk_handler()
+h.send_error(http.HTTPStatus.NOT_FOUND, 'File not found')
+raw = h.wfile.getvalue()
+print('http error:', b'404 File not found' in raw, b'Error code: 404' in raw)
+assert b'404 File not found' in raw and b'Error code: 404' in raw
+
+h = object.__new__(http.server.SimpleHTTPRequestHandler)
+h.directory = '.'
+p = h.translate_path('/a%20b.txt')
+print('http translate:', p.endswith('a b.txt'))
+assert p.endswith('a b.txt')
+
+# ---- ssl.get_server_certificate：给 ca_certs 时必须启用校验 ----
+class FakeSS:
+    def getpeercert(self, binary=False):
+        return b'DER'
+    def close(self):
+        pass
+
+class FakeConn:
+    def close(self):
+        pass
+
+class FakeCtx:
+    def __init__(self):
+        self.verify_mode = 0
+        self.loaded = None
+    def load_verify_locations(self, ca):
+        self.loaded = ca
+    def wrap_socket(self, s, server_hostname=None):
+        return FakeSS()
+
+class FakeSockMod:
+    def create_connection(self, addr, timeout=None):
+        return FakeConn()
+
+saved_socket = ssl._socket
+saved_ctx = ssl._create_unverified_context
+ctx = FakeCtx()
+ssl._socket = FakeSockMod()
+ssl._create_unverified_context = lambda: ctx
+try:
+    pem = ssl.get_server_certificate(('example.com', 443), ca_certs='CA')
+finally:
+    ssl._socket = saved_socket
+    ssl._create_unverified_context = saved_ctx
+print('ssl verify:', ctx.verify_mode == ssl.CERT_REQUIRED, ctx.loaded == 'CA')
+assert ctx.verify_mode == ssl.CERT_REQUIRED
+assert ctx.loaded == 'CA'
+assert pem.startswith('-----BEGIN CERTIFICATE-----')
