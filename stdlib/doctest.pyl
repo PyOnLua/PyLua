@@ -164,6 +164,12 @@ class DocTestParser:
                 output.append(string[charno:m.start()])
             source_lines = m.group('source').split('\n')
             indent = len(m.group('indent'))
+            # CPython _check_prompt_blank：提示符后必须有空格（">>>>" 非法）
+            for line in source_lines:
+                if len(line) >= indent + 4 and line[indent + 3] != ' ':
+                    raise ValueError('line %d of the docstring for %s lacks '
+                                     'blank after prompt: %r'
+                                     % (lineno + 1, name, line))
             src = '\n'.join(line[indent + 4:] for line in source_lines)
             want = m.group('want')
             had_nl = want.endswith('\n')
@@ -241,6 +247,63 @@ class OutputChecker:
         return 'Expected nothing\nGot:\n%s\n' % (got,)
 
 
+_STMT_PREFIXES = ('import ', 'from ', 'def ', 'class ', 'if ', 'elif ', 'else ',
+                  'for ', 'while ', 'try', 'except', 'finally', 'with ', 'return ',
+                  'yield ', 'raise ', 'assert ', 'del ', 'global ', 'nonlocal ',
+                  'pass', 'break', 'continue', 'async ', 'match ', 'case ', '@')
+
+
+def _looks_like_expression(src):
+    """保守判定源码是否为单行表达式：只有确定是表达式才走 compile(..., 'eval')，
+    避免对语句做 eval 试探触发编译器 stderr 诊断（引擎 E4）。"""
+    s = src.strip()
+    if not s or '\n' in s or s.endswith(':'):
+        return False
+    low = s.lower()
+    for k in _STMT_PREFIXES:
+        if low == k.strip() or low.startswith(k):
+            return False
+    depth = 0
+    quote = None
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if quote is not None:
+            if c == '\\':
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+            i += 1
+            continue
+        if c == '"' or c == "'":
+            quote = c
+            i += 1
+            continue
+        if c in '([{':
+            depth += 1
+        elif c in ')]}':
+            depth -= 1
+        elif c == ';' and depth == 0:
+            return False
+        elif c == '=' and depth == 0:
+            prev = s[i - 1] if i else ''
+            nxt = s[i + 1] if i + 1 < len(s) else ''
+            if prev not in '<>=!:' and nxt != '=':
+                return False
+        i += 1
+    return True
+
+
+def _strip_exc_detail(text):
+    """IGNORE_EXCEPTION_DETAIL：去掉异常名里的模块前缀（保留消息）。"""
+    s = text.strip()
+    if ':' in s:
+        name, msg = s.split(':', 1)
+        return name.strip().rsplit('.', 1)[-1] + ':' + msg
+    return s.rsplit('.', 1)[-1]
+
+
 class DocTestRunner:
     def __init__(self, checker=None, verbose=False, optionflags=0):
         self._checker = checker if checker is not None else OutputChecker()
@@ -279,18 +342,21 @@ class DocTestRunner:
             flags = self.optionflags
             for name, value in example.options.items():
                 flag = globals().get(name, None)
-                if flag is not None:
-                    flags = (flags | flag) if value else (flags & ~flag)
+                if not isinstance(flag, int) or isinstance(flag, bool):
+                    raise ValueError('unknown option flag %r' % (name,))
+                flags = (flags | flag) if value else (flags & ~flag)
             if flags & SKIP:
                 continue
             buf = io.StringIO()
-            globs = dict(test.globs)
+            globs = test.globs
             globs['print'] = self._make_print(buf)
+            globs.setdefault('__name__', '__main__')
             code = None
-            try:
-                code = compile(example.source, '<doctest>', 'eval')
-            except SyntaxError:
-                code = None
+            if _looks_like_expression(example.source):
+                try:
+                    code = compile(example.source, '<doctest>', 'eval')
+                except SyntaxError:
+                    code = None
             try:
                 if code is not None:
                     value = eval(code, globs)
@@ -309,7 +375,7 @@ class DocTestRunner:
                     got = got_exc.strip()
                     ok = (want == got)
                     if not ok and (flags & IGNORE_EXCEPTION_DETAIL):
-                        ok = want.split(':')[0] == got.split(':')[0]
+                        ok = _strip_exc_detail(want) == _strip_exc_detail(got)
                     if not ok and (flags & ELLIPSIS):
                         ok = _ellipsis_match(want, got)
                     if not ok:
@@ -380,7 +446,14 @@ class DocTestFinder:
             lineno = getattr(code, 'co_firstlineno', 0)
         return self._parser.get_doctest(doc, globs, name, filename, lineno)
 
-    def find(self, obj, name=None, module=None, globs=None, extraglobs=None):
+    def find(self, obj, name=None, module=None, globs=None, extraglobs=None,
+             _seen=None):
+        if _seen is None:
+            _seen = set()
+        key = id(obj)
+        if key in _seen:
+            return []
+        _seen.add(key)
         if module is None and inspect.ismodule(obj):
             module = obj
         if name is None:
@@ -415,7 +488,7 @@ class DocTestFinder:
             if not self._from_module(module, val):
                 continue
             tests.extend(self.find(val, name + '.' + attrname, module, globs,
-                                   extraglobs))
+                                   extraglobs, _seen))
         return tests
 
 
@@ -474,11 +547,13 @@ def DocTestSuite(module=None, globs=None, extraglobs=None, test_finder=None,
                         module, globs, extraglobs)
     suite = unittest.TestSuite()
     for test in tests:
-        def _run(t=test):
-            runner = DocTestRunner(optionflags=optionflags)
-            result = runner.run(t)
-            if result.failed:
-                raise AssertionError('%d of %d examples failed in %s' %
-                                     (result.failed, result.attempted, t.name))
-        suite.addTest(unittest.FunctionTestCase(_run))
+        def _make_run(t):
+            def _run():
+                runner = DocTestRunner(optionflags=optionflags)
+                result = runner.run(t)
+                if result.failed:
+                    raise AssertionError('%d of %d examples failed in %s' %
+                                         (result.failed, result.attempted, t.name))
+            return _run
+        suite.addTest(unittest.FunctionTestCase(_make_run(test)))
     return suite

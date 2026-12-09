@@ -228,9 +228,17 @@ def _cmdline(cc, ext, out, incs):
     msvc = cc['family'] == 'msvc'
     pre = ['/LD', '/O2'] if msvc else ['-O2', '-shared', '-fPIC']
     di, dm = ('/I', '/D') if msvc else ('-I', '-D')
+    macros = []
+    for m in ext.define_macros:
+        if isinstance(m, (tuple, list)):
+            name = str(m[0])
+            val = m[1] if len(m) > 1 else None
+            macros.append(name if val is None else name + '=' + str(val))
+        else:
+            macros.append(str(m))
     # 共通段：头目录/宏/源/附加参数（两族仅旗标前缀不同）
     mid = ([di + d for d in incs]
-           + [dm + m for m in ext.define_macros]
+           + [dm + m for m in macros]
            + list(ext.sources)
            + list(ext.extra_compile_args)
            + list(ext.extra_link_args))

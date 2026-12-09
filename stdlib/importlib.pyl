@@ -47,6 +47,8 @@ def _package_of(globals):
 
 
 def import_module(name, package=None):
+    if not name:
+        raise ValueError('Empty module name')
     if name.startswith('.'):
         if package is None:
             raise TypeError("the 'package' argument is required for relative import")
@@ -313,6 +315,8 @@ sys.modules['importlib.machinery'] = machinery
 
 
 def find_spec(name, package=None):
+    if not name:
+        raise ValueError('Empty module name')
     if name.startswith('.'):
         if package is None:
             raise TypeError("the 'package' argument is required for relative import")
@@ -320,4 +324,36 @@ def find_spec(name, package=None):
         while level < len(name) and name[level] == '.':
             level += 1
         name = resolve_name(name[level:], package, level)
+    # 原生内建模块（sys/_math/...）
+    if name in getattr(sys, 'builtin_module_names', ()):
+        return BuiltinImporter.find_spec(name)
+    # 已导入的脚本/扩展模块：直接给带 origin 的 spec
+    mod = sys.modules.get(name, None)
+    if mod is not None:
+        origin = getattr(mod, '__file__', None)
+        if origin:
+            if origin.endswith('.pil'):
+                return ModuleSpec(name, ExtensionFileLoader(name, origin), origin=origin)
+            if origin.endswith('.pyl') or origin.endswith('.py'):
+                spec = ModuleSpec(name, SourceFileLoader(name, origin), origin=origin)
+                spec._set_fileattr = True
+                if getattr(mod, '__path__', None) is not None:
+                    spec.submodule_search_locations = list(mod.__path__)
+                return spec
+        return ModuleSpec(name, BuiltinImporter, origin='built-in')
+    # 包内子模块：父包 __path__ 上查找
+    if '.' in name:
+        parent = name.rpartition('.')[0]
+        if parent not in sys.modules:
+            try:
+                import_module(parent)
+            except ImportError:
+                return None
+        pmod = sys.modules.get(parent, None)
+        ppath = getattr(pmod, '__path__', None) if pmod is not None else None
+        if ppath is None:
+            return None
+        if isinstance(ppath, str):
+            ppath = [ppath]
+        return PathFinder.find_spec(name, list(ppath))
     return PathFinder.find_spec(name)

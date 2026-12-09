@@ -62,10 +62,11 @@ def _is_skipped(obj):
 
 
 class _AssertRaisesContext:
-    def __init__(self, expected, test_case=None, msg=None):
+    def __init__(self, expected, test_case=None, msg=None, regex=None):
         self.expected = expected
         self.test_case = test_case
         self.msg = msg
+        self.regex = regex
         self.exception = None
 
     def __enter__(self):
@@ -76,8 +77,39 @@ class _AssertRaisesContext:
             raise AssertionError(self.msg or '%r not raised' % (self.expected,))
         if not issubclass(exc_type, self.expected):
             return False
+        if self.regex is not None and not self.regex.search(str(exc_value)):
+            raise AssertionError(self.msg or 'regex %r not found in %r' %
+                                 (self.regex.pattern, str(exc_value)))
         self.exception = exc_value
         return True
+
+
+class _AssertWarnsContext:
+    def __init__(self, expected, test_case=None, msg=None, regex=None):
+        self.expected = expected
+        self.test_case = test_case
+        self.msg = msg
+        self.regex = regex
+        self.warning = None
+
+    def __enter__(self):
+        import warnings
+        self._cm = warnings.catch_warnings(record=True)
+        self._log = self._cm.__enter__()
+        warnings.simplefilter('always')
+        return self
+
+    def __exit__(self, exc_type, exc_value, tb):
+        self._cm.__exit__(exc_type, exc_value, tb)
+        if exc_type is not None:
+            return False
+        for w in self._log:
+            if issubclass(w.category, self.expected):
+                if self.regex is not None and not self.regex.search(str(w.message)):
+                    continue
+                self.warning = w
+                return False
+        raise AssertionError(self.msg or '%r not triggered' % (self.expected,))
 
 
 class TestResult:
@@ -89,6 +121,7 @@ class TestResult:
         self.unexpectedSuccesses = []
         self.testsRun = 0
         self.shouldStop = False
+        self.failfast = False
         self._class_done = {}
 
     def startTest(self, test):
@@ -102,9 +135,13 @@ class TestResult:
 
     def addFailure(self, test, err):
         self.failures.append((test, err))
+        if self.failfast:
+            self.stop()
 
     def addError(self, test, err):
         self.errors.append((test, err))
+        if self.failfast:
+            self.stop()
 
     def addSkip(self, test, reason):
         self.skipped.append((test, reason))
@@ -114,6 +151,8 @@ class TestResult:
 
     def addUnexpectedSuccess(self, test):
         self.unexpectedSuccesses.append(test)
+        if self.failfast:
+            self.stop()
 
     def stop(self):
         self.shouldStop = True
@@ -334,6 +373,89 @@ class TestCase:
             self.fail(self._formatMessage(msg, 'regex %r not found in %r' %
                                          (expected_regex.pattern, text)))
 
+    def assertNotRegex(self, text, unexpected_regex, msg=None):
+        if isinstance(unexpected_regex, str):
+            unexpected_regex = re.compile(unexpected_regex)
+        if unexpected_regex.search(text):
+            self.fail(self._formatMessage(msg, 'regex %r found in %r' %
+                                         (unexpected_regex.pattern, text)))
+
+    def assertRaisesRegex(self, expected_exception, expected_regex,
+                          callableObj=None, *args, **kwargs):
+        if isinstance(expected_regex, str):
+            expected_regex = re.compile(expected_regex)
+        ctx = _AssertRaisesContext(expected_exception, self, regex=expected_regex)
+        if callableObj is None:
+            return ctx
+        try:
+            callableObj(*args, **kwargs)
+        except expected_exception as e:
+            if not expected_regex.search(str(e)):
+                raise AssertionError('regex %r not found in %r' %
+                                     (expected_regex.pattern, str(e)))
+            ctx.exception = e
+            return ctx
+        raise AssertionError('%r not raised' % (expected_exception,))
+
+    assertRaisesRegexp = assertRaisesRegex
+
+    def assertWarns(self, expected_warning, callableObj=None, *args, **kwargs):
+        ctx = _AssertWarnsContext(expected_warning, self)
+        if callableObj is None:
+            return ctx
+        with ctx:
+            callableObj(*args, **kwargs)
+        return ctx
+
+    def assertWarnsRegex(self, expected_warning, expected_regex,
+                         callableObj=None, *args, **kwargs):
+        if isinstance(expected_regex, str):
+            expected_regex = re.compile(expected_regex)
+        ctx = _AssertWarnsContext(expected_warning, self, regex=expected_regex)
+        if callableObj is None:
+            return ctx
+        with ctx:
+            callableObj(*args, **kwargs)
+        return ctx
+
+    def assertCountEqual(self, first, second, msg=None):
+        a = list(first)
+        b = list(second)
+        if len(a) != len(b):
+            self.fail(self._formatMessage(msg, 'element counts were not equal:\n'
+                                              'First has %d, Second has %d' %
+                                          (len(a), len(b))))
+        used = [False] * len(b)
+        for x in a:
+            found = False
+            for i in range(len(b)):
+                if not used[i] and x == b[i]:
+                    used[i] = True
+                    found = True
+                    break
+            if not found:
+                self.fail(self._formatMessage(msg, '%r not found in second' % (x,)))
+
+    def assertSetEqual(self, set1, set2, msg=None):
+        if set(set1) != set(set2):
+            self.fail(self._formatMessage(msg, '%r != %r' % (set1, set2)))
+
+    def assertListEqual(self, list1, list2, msg=None):
+        self.assertSequenceEqual(list1, list2, msg)
+
+    def assertTupleEqual(self, tuple1, tuple2, msg=None):
+        self.assertSequenceEqual(tuple1, tuple2, msg)
+
+    def assertIsSubclass(self, cls, class_or_tuple, msg=None):
+        if not issubclass(cls, class_or_tuple):
+            self.fail(self._formatMessage(msg, '%r is not a subclass of %r' %
+                                         (cls, class_or_tuple)))
+
+    def assertNotIsSubclass(self, cls, class_or_tuple, msg=None):
+        if issubclass(cls, class_or_tuple):
+            self.fail(self._formatMessage(msg, '%r is a subclass of %r' %
+                                         (cls, class_or_tuple)))
+
     def assertMultiLineEqual(self, first, second, msg=None):
         self.assertEqual(first, second, msg)
 
@@ -364,6 +486,48 @@ class FunctionTestCase(TestCase):
 
     def runTest(self):
         self._testFunc()
+
+
+class _ErrorHolder:
+    """fixture 级错误条目（setUpClass/setUpModule 失败），CPython _ErrorHolder 同型。"""
+
+    def __init__(self, description):
+        self.description = description
+
+    def id(self):
+        return self.description
+
+    def __str__(self):
+        return self.description
+
+    def __repr__(self):
+        return '<%s>' % (self.description,)
+
+    def countTestCases(self):
+        return 1
+
+
+class _FailedTest(TestCase):
+    """discover 导入失败：把导入异常记成一条 ERROR 而不是中止整轮发现。"""
+
+    def __init__(self, name, err):
+        TestCase.__init__(self, 'runTest')
+        self._failed_name = name
+        self._failed_err = err
+
+    def id(self):
+        return self._failed_name
+
+    def __str__(self):
+        return self._failed_name
+
+    def run(self, result=None):
+        if result is None:
+            result = TestResult()
+        result.startTest(self)
+        result.addError(self, self._failed_err)
+        result.stopTest(self)
+        return result
 
 
 class TestSuite:
@@ -399,21 +563,38 @@ class TestSuite:
             result = TestResult()
         current = None
         classes = []
+        setup_failed = False
         for test in self._tests:
             if result.shouldStop:
                 break
             cls = type(test) if isinstance(test, TestCase) else None
             if cls is not None and cls is not current:
                 current = cls
-                classes.append(cls)
+                setup_failed = False
                 fn = getattr(cls, 'setUpClass', None)
                 if fn is not None:
-                    fn()
+                    try:
+                        fn()
+                        classes.append(cls)
+                    except Exception:
+                        result.addError(_ErrorHolder('setUpClass (%s)'
+                                                     % (cls.__name__,)),
+                                        sys.exc_info())
+                        setup_failed = True
+                else:
+                    classes.append(cls)
+            if setup_failed:
+                continue  # CPython：setUpClass 失败后该类用例全部跳过
             test(result)
         for cls in classes:
             fn = getattr(cls, 'tearDownClass', None)
             if fn is not None:
-                fn()
+                try:
+                    fn()
+                except Exception:
+                    result.addError(_ErrorHolder('tearDownClass (%s)'
+                                                 % (cls.__name__,)),
+                                    sys.exc_info())
         return result
 
     def __call__(self, result=None):
@@ -449,22 +630,41 @@ class TestLoader:
     def loadTestsFromName(self, name, module=None):
         if module is None:
             module = sys.modules.get('__main__', None)
-        parts = name.split('.')
+        parts = [p for p in name.split('.') if p]
+        if not parts:
+            raise ValueError('empty test name')
+        import importlib
         obj = module
-        i = 0
-        while i < len(parts) and not isinstance(obj, type):
+        part = parts.pop(0)
+        try:
+            obj = getattr(obj, part)
+        except AttributeError:
             try:
-                obj = getattr(obj, parts[i])
+                obj = importlib.import_module(part)
+            except ImportError:
+                raise TypeError('cannot load %r' % (name,))
+        while parts:
+            if isinstance(obj, type) and issubclass(obj, TestCase):
+                break  # 剩余部分是测试方法名
+            part = parts.pop(0)
+            try:
+                obj = getattr(obj, part)
             except AttributeError:
-                import importlib
-                obj = importlib.import_module('.'.join(parts[:i + 1]))
-            i += 1
+                if isinstance(obj, _types.ModuleType):
+                    try:
+                        obj = importlib.import_module(obj.__name__ + '.' + part)
+                        continue
+                    except ImportError:
+                        pass
+                raise TypeError('cannot load %r' % (name,))
+        if isinstance(obj, _types.ModuleType):
+            return self.loadTestsFromModule(obj)
         if isinstance(obj, type) and issubclass(obj, TestCase):
-            if i < len(parts):  # 'module.Class.test_method'：只装载指定方法
-                meth = getattr(obj, parts[i], None)
-                if not callable(meth):
+            if parts:
+                meth = parts.pop(0)
+                if not callable(getattr(obj, meth, None)):
                     raise TypeError('cannot load %r' % (name,))
-                return self.suiteClass([obj(parts[i])])
+                return self.suiteClass([obj(meth)])
             return self.loadTestsFromTestCase(obj)
         if callable(obj):
             return self.suiteClass([obj])
@@ -491,7 +691,11 @@ class TestLoader:
                 modname = stem.replace(os.sep, '.')
                 if modname.endswith('.__init__'):
                     modname = modname[:-9]
-                mod = importlib.import_module(modname)
+                try:
+                    mod = importlib.import_module(modname)
+                except Exception:
+                    suite.addTest(_FailedTest(modname, sys.exc_info()))
+                    continue
                 suite.addTests(self.loadTestsFromModule(mod))
         return suite
 
@@ -529,6 +733,8 @@ class TextTestResult(TestResult):
         self.stream.write('\n')
         self._print_list('ERROR', self.errors)
         self._print_list('FAIL', self.failures)
+        for test in self.unexpectedSuccesses:
+            self.stream.write('UNEXPECTED SUCCESS: %s\n' % (test,))
 
     def _print_list(self, label, items):
         for test, err in items:
@@ -562,9 +768,15 @@ class TextTestRunner:
         if result.wasSuccessful():
             self.stream.write('OK\n')
         else:
-            self.stream.write('FAILED (failures=%d, errors=%d, skipped=%d)\n' %
-                              (len(result.failures), len(result.errors),
-                               len(result.skipped)))
+            bits = ['failures=%d' % len(result.failures),
+                    'errors=%d' % len(result.errors)]
+            if result.skipped:
+                bits.append('skipped=%d' % len(result.skipped))
+            if result.expectedFailures:
+                bits.append('expected failures=%d' % len(result.expectedFailures))
+            if result.unexpectedSuccesses:
+                bits.append('unexpected successes=%d' % len(result.unexpectedSuccesses))
+            self.stream.write('FAILED (%s)\n' % (', '.join(bits),))
         return result
 
 
@@ -573,6 +785,8 @@ def main(module=None, argv=None, verbosity=1, exit=True, failfast=False):
         module = sys.modules.get('__main__', None)
     if argv is None:
         argv = sys.argv[1:] if len(sys.argv) > 1 else []
+    else:
+        argv = list(argv)[1:]  # CPython：argv[0] 是程序名，不参与测试名解析
     names = []
     i = 0
     while i < len(argv):
@@ -724,9 +938,15 @@ class Mock:
         self.call_args = c
         self.call_args_list.append(c)
         if self._mock_parent is not None:
-            pc = _Call(self._mock_name or '', args, kwargs)
-            self._mock_parent.method_calls.append(pc)
-            self._mock_parent.mock_calls.append(pc)
+            name = self._mock_name or ''
+            self._mock_parent.method_calls.append(_Call(name, args, kwargs))
+            # 逐级向上传播：root.mock_calls 记 call.foo().bar(...) 形状
+            path = []
+            node = self
+            while node._mock_parent is not None:
+                path.insert(0, node._mock_name or '')
+                node = node._mock_parent
+                node.mock_calls.append(_Call('.'.join(path), args, kwargs))
         se = self._mock_side_effect
         if se is not None:
             if isinstance(se, BaseException):
@@ -900,8 +1120,18 @@ patch.object = _patch_object
 patch.dict = _patch_dict
 
 
+class _MockOpenHandle(MagicMock):
+    """mock_open 的句柄：`with mock_open()() as f` 必须拿回同一句柄。"""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
 def mock_open(read_data=''):
-    handle = MagicMock()
+    handle = _MockOpenHandle()
     state = [read_data]
 
     def _read(*args, **kwargs):
