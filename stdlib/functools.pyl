@@ -9,10 +9,27 @@ class partial:
         self._fn = fn
         self._a = a
         self._kw = kw
+    @property
+    def func(self):
+        return self._fn
+    @property
+    def args(self):
+        return self._a
+    @property
+    def keywords(self):
+        return self._kw
     def __call__(self, *a2, **kw2):
         merged = dict(self._kw)
         merged.update(kw2)
         return self._fn(*self._a, *a2, **merged)
+    def __repr__(self):
+        parts = ['functools.partial(%r' % (self._fn,)]
+        for a in self._a:
+            parts.append(', %r' % (a,))
+        for k in self._kw:
+            parts.append(', %s=%r' % (k, self._kw[k]))
+        parts.append(')')
+        return ''.join(parts)
 # lru_cache 原生内核（2026-11-28 批次5B-B8）：_functools.lru_cache 构造 T_LRU 包装——
 # 真 LRU（命中 O(1) 重排到尾 + 有界淘汰摘头，用户裁定 2026-11-29 对齐 CPython）；
 # cache_info/cache_clear/__wrapped__ 由内核提供。原脚本 _LruWrapper 是 FIFO（命中不重排）

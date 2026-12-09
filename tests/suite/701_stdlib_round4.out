@@ -1,0 +1,29 @@
+cmd lines: ['help', 'quit']
+cmd emptyline: 1
+ssl wrap: (1, 0, 'wrapped')
+socketpair v6: b'x'
+contextmanager name: simple_cm
+redirect_stdout: True
+chdir: (True, True)
+context decorator: (7, True)
+filehandler names: True
+deque get: (1, 3, True, 'deque([1, 2, 3])', True)
+deque ops: ([0, 1, 3], 1, 2)
+deque copy: [0, 1, 3]
+counter: (5, [('a', 2), ('b', 3)])
+counter ops: (3, 0)
+chainmap: (['b', 'a'], [('b', 2), ('a', 1)], "ChainMap([{'a': 1}, {'b': 2}])", True)
+chainmap child: (['b', 'a', 'c'], 3)
+chainmap pop: 2
+ordereddict eq: (True, False, True)
+namedtuple: (P(x=1, y=0), {'y': 0}, ('x', 'y'), (1, 0))
+namedtuple replace: P(x=1, y=2)
+namedtuple duplicate: True
+chain from_iterable: [1, 2, 3]
+compress: ['a', 'c']
+accumulate initial: [10, 11, 13]
+product repeat: [(0, 0), (0, 1), (1, 0), (1, 1)]
+batched: [('a', 'b'), ('c', 'd'), ('e',)]
+batched strict: True
+partial: (True, (2,), {}, 8)
+partial repr: True

@@ -1491,6 +1491,12 @@ class FileHandler(BaseHandler):
                 FileHandler.names = tuple(
                     socket.gethostbyname_ex('localhost')[2] +
                     socket.gethostbyname_ex(socket.gethostname())[2])
+            except AttributeError:
+                # 本仓 _socket 无 gethostbyname_ex
+                try:
+                    FileHandler.names = (socket.gethostbyname('localhost'),)
+                except OSError:
+                    FileHandler.names = ()
             except socket.gaierror:
                 FileHandler.names = (socket.gethostbyname('localhost'),)
         return FileHandler.names
@@ -1780,8 +1786,17 @@ def thishost():
     if _thishost is None:
         try:
             _thishost = tuple(socket.gethostbyname_ex(socket.gethostname())[2])
+        except AttributeError:
+            # 本仓 _socket 无 gethostbyname_ex
+            try:
+                _thishost = (socket.gethostbyname('localhost'),)
+            except OSError:
+                _thishost = ()
         except socket.gaierror:
-            _thishost = tuple(socket.gethostbyname_ex('localhost')[2])
+            try:
+                _thishost = tuple(socket.gethostbyname_ex('localhost')[2])
+            except AttributeError:
+                _thishost = (socket.gethostbyname('localhost'),)
     return _thishost
 
 _ftperrors = None
