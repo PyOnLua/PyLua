@@ -547,7 +547,14 @@ class HTTPResponse(io.BufferedIOBase):
         # we do not use _safe_read() here because this may be a .will_close
         # connection, and the user is reading more bytes than will be provided
         # (for example, reading in 1k chunks)
-        n = self.fp.readinto(b)
+        try:
+            n = self.fp.readinto(b)
+        except AttributeError:
+            # 本仓脚本层 BufferedReader 无 readinto：用 read 回填。
+            data = self.fp.read(len(b))
+            n = len(data)
+            if n:
+                b[:n] = data
         if not n and b:
             # Ideally, we would raise IncompleteRead if the content-length
             # wasn't satisfied, but it might break compatibility.
@@ -737,8 +744,18 @@ class HTTPResponse(io.BufferedIOBase):
         if self.fp is None or self._method == "HEAD":
             return b""
         if self.chunked:
-            # Fallback to IOBase readline which uses peek() and read()
-            return super().readline(limit)
+            # IOBase.readline 依赖 peek；本仓 IOBase 无 readline，按字节读。
+            out = []
+            total = 0
+            while limit < 0 or total < limit:
+                c = self.read(1)
+                if not c:
+                    break
+                out.append(c)
+                total = total + 1
+                if c == b'\n':
+                    break
+            return b''.join(out)
         if self.length is not None and (limit < 0 or limit > self.length):
             limit = self.length
         result = self.fp.readline(limit)
@@ -1208,6 +1225,9 @@ class HTTPConnection:
         'skip_accept_encoding' if True does not add automatically an
            'Accept-Encoding:' header
         """
+
+        if not isinstance(method, str):
+            method = str(method)  # http.HTTPMethod 是脚本 StrEnum，先归一为 str
 
         # if a prior response has been completed, then forget about it.
         if self.__response and self.__response.isclosed():

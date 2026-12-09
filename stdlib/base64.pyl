@@ -27,14 +27,20 @@ _MAXLINESIZE = 76
 def _input_type_check(s):
     # 编码侧：仅收 bytes-like（CPython 同型——str 不收；memoryview 轮收视图）
     # E1（2026-11-28）：文案补 not-X 尾（CPython 同文 "…required, not 'str'"）
-    if type(s) is not bytes and type(s) is not bytearray and type(s) is not memoryview:
+    if not isinstance(s, (bytes, bytearray, memoryview)):
         raise TypeError("a bytes-like object is required, not '" + type(s).__name__ + "'")
+    # 原生内核只收精确 bytes/bytearray/memoryview；子类先归一。
+    if type(s) is bytes or type(s) is bytearray or type(s) is memoryview:
+        return s
+    return bytes(s)
 
 
 def _bytes_from_decode_data(s):
     # 解码侧：bytes-like 直通；str 须纯 ASCII；其余 TypeError（E1：补 not-X 尾）
-    if type(s) is bytes or type(s) is bytearray or type(s) is memoryview:
-        return s
+    if isinstance(s, (bytes, bytearray, memoryview)):
+        if type(s) is bytes or type(s) is bytearray or type(s) is memoryview:
+            return s
+        return bytes(s)  # 子类实例交给原生前归一
     if isinstance(s, str):
         try:
             return s.encode('ascii')
@@ -46,7 +52,7 @@ def _bytes_from_decode_data(s):
 # ---------------- base64（RFC 4648 §4） ----------------
 
 def b64encode(s, altchars=None):
-    _input_type_check(s)
+    s = _input_type_check(s)
     # E1（2026-11-28）：altchars 校责与 b64decode 同点同文——原先 encode 侧漏检，
     # 报错落在内核层带 "base64: " 前缀，与 decode 的前端文案分叉
     if altchars is not None:
@@ -97,7 +103,7 @@ def standard_b64decode(s):
 
 
 def urlsafe_b64encode(s):
-    _input_type_check(s)
+    s = _input_type_check(s)
     return _base64.b64_encode(s, b'-_')
 
 
@@ -108,7 +114,7 @@ def urlsafe_b64decode(s):
 # ---------------- base32 / base32hex（RFC 4648 §6/§7） ----------------
 
 def b32encode(s):
-    _input_type_check(s)
+    s = _input_type_check(s)
     return _base64.b32_encode(s, _b32alphabet)
 
 
@@ -122,7 +128,7 @@ def b32decode(s, casefold=False, map01=None):
 
 
 def b32hexencode(s):
-    _input_type_check(s)
+    s = _input_type_check(s)
     return _base64.b32_encode(s, _b32hexalphabet)
 
 
@@ -134,7 +140,7 @@ def b32hexdecode(s, casefold=False):
 # ---------------- base16（RFC 4648 §8） ----------------
 
 def b16encode(s):
-    _input_type_check(s)
+    s = _input_type_check(s)
     return _base64.b16_encode(s)
 
 
@@ -146,7 +152,7 @@ def b16decode(s, casefold=False):
 # ---------------- base85（RFC 1924） ----------------
 
 def b85encode(s):
-    _input_type_check(s)
+    s = _input_type_check(s)
     return _base64.b85_encode(s)
 
 
@@ -158,7 +164,7 @@ def b85decode(b):
 # ---------------- Ascii85 ----------------
 
 def a85encode(b, foldspaces=False, wrapcol=0, pad=False, adobe=False):
-    _input_type_check(b)
+    b = _input_type_check(b)
     if pad and len(b) % 4:
         # 预补零至 4 倍数（CPython 内补零的同型前置——z 折叠路径等价：内核只见
         # 对齐数据、不截尾）；memoryview 不支持 +，先物化
@@ -193,7 +199,7 @@ def a85decode(b, foldspaces=False, adobe=False, ignorechars=b' \t\n\r\v'):
 # ---------------- 整缓冲 + 旧式文件接口 ----------------
 
 def encodebytes(s):
-    _input_type_check(s)
+    s = _input_type_check(s)
     # B4（2026-11-28）：块表 + bytes.join 原生粘合（原逐块 bytearray += 累积）；
     # 尾部 b'' 哨兵保证输出以 \n 结尾（CPython encodebytes 同形），空输入仍产 b''
     out = [_base64.b64_encode(s[i:i + _MAXBINSIZE], None)
@@ -203,7 +209,7 @@ def encodebytes(s):
 
 
 def decodebytes(s):
-    _input_type_check(s)
+    s = _input_type_check(s)
     return _base64.b64_decode(s, None, False)
 
 

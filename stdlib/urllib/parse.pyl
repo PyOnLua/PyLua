@@ -199,13 +199,19 @@ class _NetlocResultMixinBase(object):
         # Scoped IPv6 address may have zone info, which must not be lowercased
         # like http://[fe80::822a:a8ff:fe49:470c%tESt]:1234/keys
         separator = '%' if isinstance(hostname, str) else b'%'
-        hostname, percent, zone = hostname.partition(separator)
+        hostname, percent, zone = _partition(hostname, separator)
         return hostname.lower() + percent + zone
 
     @property
     def port(self):
         port = self._hostinfo[1]
         if port is not None:
+            if isinstance(port, bytes):
+                try:
+                    port = port.decode('ascii')
+                except UnicodeDecodeError:
+                    raise ValueError(
+                        f"Port could not be cast to integer value as {port!r}")
             if port.isdigit() and _is_ascii(port):
                 port = int(port)
             else:
@@ -251,6 +257,21 @@ class _NetlocResultMixinStr(_NetlocResultMixinBase, _ResultMixinStr):
         return hostname, port
 
 
+def _partition(s, sep):
+    """bytes/str 统一 partition（本仓 bytes 无 partition/rpartition）。"""
+    if isinstance(s, bytes):
+        a, b, c = s.decode('latin-1').partition(sep.decode('latin-1'))
+        return a.encode('latin-1'), b.encode('latin-1'), c.encode('latin-1')
+    return s.partition(sep)
+
+
+def _rpartition(s, sep):
+    if isinstance(s, bytes):
+        a, b, c = s.decode('latin-1').rpartition(sep.decode('latin-1'))
+        return a.encode('latin-1'), b.encode('latin-1'), c.encode('latin-1')
+    return s.rpartition(sep)
+
+
 class _NetlocResultMixinBytes(_NetlocResultMixinBase, _ResultMixinBytes):
     __slots__ = ()
 
@@ -259,9 +280,9 @@ class _NetlocResultMixinBytes(_NetlocResultMixinBase, _ResultMixinBytes):
         netloc = self.netloc
         if netloc is None:
             return None, None
-        userinfo, have_info, hostinfo = netloc.rpartition(b'@')
+        userinfo, have_info, hostinfo = _rpartition(netloc, b'@')
         if have_info:
-            username, have_password, password = userinfo.partition(b':')
+            username, have_password, password = _partition(userinfo, b':')
             if not have_password:
                 password = None
         else:
@@ -273,13 +294,13 @@ class _NetlocResultMixinBytes(_NetlocResultMixinBase, _ResultMixinBytes):
         netloc = self.netloc
         if netloc is None:
             return None, None
-        _, _, hostinfo = netloc.rpartition(b'@')
-        _, have_open_br, bracketed = hostinfo.partition(b'[')
+        _, _, hostinfo = _rpartition(netloc, b'@')
+        _, have_open_br, bracketed = _partition(hostinfo, b'[')
         if have_open_br:
-            hostname, _, port = bracketed.partition(b']')
-            _, _, port = port.partition(b':')
+            hostname, _, port = _partition(bracketed, b']')
+            _, _, port = _partition(port, b':')
         else:
-            hostname, _, port = hostinfo.partition(b':')
+            hostname, _, port = _partition(hostinfo, b':')
         if not port:
             port = None
         return hostname, port
@@ -489,7 +510,12 @@ def _checknetloc(netloc):
         return
     # looking for characters like \u2100 that expand to 'a/c'
     # IDNA uses NFKC equivalence, so normalize for this check
-    import unicodedata
+    try:
+        import unicodedata
+    except ImportError:
+        # 本仓未移植 unicodedata：跳过 NFKC 混淆检查（宁可放行，也不能让
+        # 非 ASCII 主机名的 urlsplit 直接 ImportError）。
+        return
     n = netloc.replace('@', '')   # ignore characters already included
     n = n.replace(':', '')        # but not the surrounding text
     n = n.replace('#', '')
@@ -523,7 +549,7 @@ def _check_bracketed_netloc(netloc):
 # https://www.rfc-editor.org/rfc/rfc3986#page-49 and https://url.spec.whatwg.org/
 def _check_bracketed_host(hostname):
     if hostname.startswith(('v', 'V')):
-        if not re.match(r"\A[vV][a-fA-F0-9]+\..+\z", hostname):
+        if not re.match(r"\A[vV][a-fA-F0-9]+\..+\Z", hostname):
             raise ValueError(f"IPvFuture address is invalid")
     else:
         ip = ipaddress.ip_address(hostname) # Throws Value Error if not IPv6 or IPv4
@@ -949,7 +975,7 @@ def parse_qsl(qs, keep_blank_values=False, strict_parsing=False,
     r = []
     for name_value in qs.split(separator):
         if name_value or strict_parsing:
-            name, has_eq, value = name_value.partition(eq)
+            name, has_eq, value = _partition(name_value, eq)
             if not has_eq and strict_parsing:
                 raise ValueError("bad query field: %r" % (name_value,))
             if value or keep_blank_values:

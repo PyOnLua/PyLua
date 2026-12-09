@@ -109,7 +109,7 @@ class _BufferBase(IOBase):
             raise ValueError('negative truncate size')
         if n < self._len():
             self._b = self._b[:n]
-        return self._len()
+        return n
     def __iter__(self):
         self._chk()
         while True:
@@ -166,12 +166,30 @@ class StringIO(_BufferBase):
                 self._n = end  # 覆盖写越过原尾部：逻辑长必须随之增长（旧版漏更新 → read 截断）
         self._p = self._p + len(s)
         return len(s)
+    def write(self, s):
+        if not isinstance(s, str):
+            raise TypeError('string argument expected, got %r' % (type(s).__name__,))
+        self._chk()
+        if self._p >= self._n:
+            if self._p > self._n:
+                self._c.append('\x00' * (self._p - self._n))
+                self._n = self._p
+            self._c.append(s)
+            self._n = self._n + len(s)
+        else:
+            self._mat()
+            end = self._p + len(s)
+            self._b = self._b[:self._p] + s + self._b[end:]
+            if end > self._n:
+                self._n = end  # 覆盖写越过原尾部：逻辑长必须随之增长（旧版漏更新 → read 截断）
+        self._p = self._p + len(s)
+        return len(s)
     def truncate(self, size=None):
         # 基类返回值按 _len() 计算——截断分支里它取到的是截断前逻辑长（过期），
         # 覆写侧以截断后的 _b 实长回填 _n
         _BufferBase.truncate(self, size)
         self._n = len(self._b)
-        return self._n
+        return size if size is not None else self._p
 
 class BytesIO(_BufferBase):
     def __init__(self, initial_bytes=None):
@@ -359,6 +377,7 @@ class TextIOWrapper(TextIOBase):
         self._name = getattr(buffer, 'name', None)
         self._buf = ''
         self._eof = False
+        self._skip_lf = False   # 上一块以 \r 结尾时，下一块开头的 \n 属于同一 CRLF
 
     def _dec(self, b):
         if isinstance(b, str):
@@ -402,22 +421,38 @@ class TextIOWrapper(TextIOBase):
     def seekable(self):
         return True
 
+    def _consume_pending_lf(self):
+        if not self._skip_lf:
+            return
+        if not self._buf and not self._eof:
+            self._more()
+        if self._buf.startswith('\n'):
+            self._buf = self._buf[1:]
+        self._skip_lf = False
+
     def read(self, size=-1):
         self._chk()
+        self._consume_pending_lf()
         if size is None or size < 0:
             while self._more():
                 pass
             s = self._buf
             self._buf = ''
+            self._skip_lf = False
             return self._tr(s)
         while len(self._buf) < size and self._more():
             pass
         s = self._buf[:size]
         self._buf = self._buf[size:]
+        # 块边界落在 CRLF 中间：本块把 \r 翻成 \n，下一块开头的 \n 丢弃
+        if self.newline is None and s.endswith('\r') and (self._buf or not self._eof):
+            s = s[:-1] + '\n'
+            self._skip_lf = True
         return self._tr(s)
 
     def readline(self, size=-1):
         self._chk()
+        self._consume_pending_lf()
         while True:
             k = -1
             for i in range(len(self._buf)):
@@ -438,6 +473,10 @@ class TextIOWrapper(TextIOBase):
                 if size is not None and size >= 0 and len(line) > size:
                     self._buf = line[size:] + self._buf
                     line = line[:size]
+                if (self.newline is None and line.endswith('\r')
+                        and (self._buf or not self._eof)):
+                    line = line[:-1] + '\n'
+                    self._skip_lf = True
                 return self._tr(line)
             if not self._more():
                 line = self._buf

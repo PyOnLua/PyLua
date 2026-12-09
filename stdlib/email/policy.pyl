@@ -30,6 +30,12 @@ class _SimpleHeader:
     def fold(self, policy=None):
         return self.value
 
+    def encode(self, linesep='\n', maxlinelen=None):
+        # _policybase._fold 对 Header-like 值调用 encode()；set_content(headers=...)
+        # 存入的轻量对象需要这一步。
+        from email.header import Header
+        return Header(self.value).encode(linesep=linesep, maxlinelen=maxlinelen)
+
     def __str__(self):
         return self.value
 

@@ -280,30 +280,34 @@ class Signature:
         params = list(self.parameters.values())
         bound = {}
         pos = 0
-        vararg = None
         varkw = None
         for p in params:
             if p.kind in (Parameter.POSITIONAL_ONLY,
                           Parameter.POSITIONAL_OR_KEYWORD):
                 if pos < len(args):
+                    if (p.kind == Parameter.POSITIONAL_OR_KEYWORD
+                            and p.name in kwargs):
+                        raise TypeError(
+                            'multiple values for argument %r' % (p.name,))
                     bound[p.name] = args[pos]
                     pos += 1
-                elif p.kind == Parameter.POSITIONAL_OR_KEYWORD and p.name in kwargs:
+                elif (p.kind == Parameter.POSITIONAL_OR_KEYWORD
+                      and p.name in kwargs):
                     bound[p.name] = kwargs.pop(p.name)
-                elif p.default is not Parameter.empty:
-                    bound[p.name] = p.default
-                elif not partial:
+                elif (not partial and p.default is Parameter.empty
+                      and p.kind != Parameter.POSITIONAL_ONLY):
+                    raise TypeError('missing a required argument: %r' % (p.name,))
+                elif (not partial and p.default is Parameter.empty
+                      and p.kind == Parameter.POSITIONAL_ONLY
+                      and p.name not in kwargs):
                     raise TypeError('missing a required argument: %r' % (p.name,))
             elif p.kind == Parameter.VAR_POSITIONAL:
-                vararg = p.name
                 bound[p.name] = tuple(args[pos:])
                 pos = len(args)
             elif p.kind == Parameter.KEYWORD_ONLY:
                 if p.name in kwargs:
                     bound[p.name] = kwargs.pop(p.name)
-                elif p.default is not Parameter.empty:
-                    bound[p.name] = p.default
-                elif not partial:
+                elif not partial and p.default is Parameter.empty:
                     raise TypeError('missing a required argument: %r' % (p.name,))
             elif p.kind == Parameter.VAR_KEYWORD:
                 varkw = p.name
@@ -326,28 +330,36 @@ class BoundArguments:
     def args(self):
         out = []
         for p in self.signature.parameters.values():
-            if p.kind in (Parameter.POSITIONAL_ONLY,
-                          Parameter.POSITIONAL_OR_KEYWORD,
-                          Parameter.VAR_POSITIONAL):
-                if p.name in self.arguments:
-                    v = self.arguments[p.name]
-                    if p.kind == Parameter.VAR_POSITIONAL:
-                        out.extend(v)
-                    else:
-                        out.append(v)
+            if p.kind in (Parameter.KEYWORD_ONLY, Parameter.VAR_KEYWORD):
+                break
+            if p.name not in self.arguments:
+                break
+            v = self.arguments[p.name]
+            if p.kind == Parameter.VAR_POSITIONAL:
+                out.extend(v)
+            else:
+                out.append(v)
         return tuple(out)
 
     @property
     def kwargs(self):
         out = {}
+        started = False
         for p in self.signature.parameters.values():
-            if p.kind in (Parameter.KEYWORD_ONLY, Parameter.VAR_KEYWORD):
-                if p.name in self.arguments:
-                    v = self.arguments[p.name]
-                    if p.kind == Parameter.VAR_KEYWORD:
-                        out.update(v)
-                    else:
-                        out[p.name] = v
+            if not started:
+                if p.kind in (Parameter.VAR_KEYWORD, Parameter.KEYWORD_ONLY):
+                    started = True
+                elif p.name not in self.arguments:
+                    started = True
+                    continue
+            if not started:
+                continue
+            if p.name in self.arguments:
+                v = self.arguments[p.name]
+                if p.kind == Parameter.VAR_KEYWORD:
+                    out.update(v)
+                else:
+                    out[p.name] = v
         return out
 
     def apply_defaults(self):

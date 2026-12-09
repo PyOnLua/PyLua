@@ -201,6 +201,7 @@ class RawConfigParser:
     def _read(self, fp, fpname):
         cursect = None
         optname = None
+        opt_indent = 0
         lineno = 0
         sectname = None
         line = fp.readline()
@@ -210,10 +211,19 @@ class RawConfigParser:
             if lineno == 1 and line.startswith('\ufeff'):
                 line = line[1:]
             stripped = line.strip()
-            if not stripped or stripped[0] in self._comment_prefixes:
+            if not stripped:
+                # 多行值中的空行：CPython empty_lines_in_values=True 时保留为空行
+                if (self._empty_lines_in_values and cursect is not None
+                        and optname and cursect.get(optname) is not None):
+                    cursect[optname] = cursect[optname] + '\n'
                 line = fp.readline()
                 continue
-            if line[0] in ' \t' and cursect is not None and optname:
+            if stripped[0] in self._comment_prefixes:
+                line = fp.readline()
+                continue
+            cur_indent = len(line) - len(line.lstrip(' \t'))
+            if (line[0] in ' \t' and cursect is not None and optname
+                    and cur_indent > opt_indent):
                 value = line.strip()
                 if value:
                     cursect[optname] = cursect[optname] + '\n' + value
@@ -236,6 +246,7 @@ class RawConfigParser:
                     cursect = self._dict_type()
                     self._sections[sectname] = cursect
                 optname = None
+                opt_indent = 0
                 line = fp.readline()
                 continue
             if cursect is None:
@@ -264,6 +275,7 @@ class RawConfigParser:
             else:
                 raise ParsingError(fpname)
             optname = self.optionxform(optname)
+            opt_indent = cur_indent
             if optname in cursect:
                 if self._strict:
                     raise DuplicateOptionError(sectname, optname, fpname, lineno)

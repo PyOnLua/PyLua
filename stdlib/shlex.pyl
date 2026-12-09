@@ -109,6 +109,7 @@ class shlex:
                     self._pos = self._pos + 1
                 continue
             break
+        start = self._pos
         out = []
         if not self.posix:
             while self._pos < n and s[self._pos] not in self.whitespace:
@@ -180,7 +181,7 @@ class shlex:
             out.append(c)
             self._pos = self._pos + 1
         result = ''.join(out)
-        if self.posix and result == '':
+        if self.posix and result == '' and self._pos == start:
             return None
         return result
 

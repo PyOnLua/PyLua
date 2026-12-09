@@ -316,7 +316,9 @@ class socket:
             self.connect(address)
             return 0
         except OSError as ex:
-            return ex.errno if ex.errno is not None else 1
+            # 单参 TimeoutError('timed out') 没有 errno 槽（本 VM 异常模型）。
+            e = getattr(ex, 'errno', None)
+            return e if e is not None else 1
 
     def accept(self):
         self._chk()
@@ -345,8 +347,12 @@ class socket:
                 raise OSError(e, _err(e))
 
     def recv_into(self, buffer, nbytes=0, flags=0):
+        if nbytes < 0:
+            raise ValueError('negative buffersize in recv_into')
         if nbytes == 0:
             nbytes = len(buffer)
+        elif nbytes > len(buffer):
+            raise ValueError('buffer too small for requested bytes')
         data = self.recv(nbytes)
         n = len(data)
         if n:

@@ -1,0 +1,361 @@
+# 699_stdlib_p1_fixes —— 2026-12-09 stdlib 审核 P1 批量修复回归
+# 覆盖：robotparser / http.cookies / http.cookiejar / urllib.parse(bytes,IDN) /
+#       urllib.request file URL / socket / logging / io CRLF / tempfile / optparse /
+#       glob / collections / functools / inspect / json NaN / configparser /
+#       struct / base64 / datetime+time / shlex / email / html.parser / http.client
+import os
+import io
+import glob
+import json
+import shlex
+import struct
+import base64
+import socket
+import logging
+import tempfile
+import datetime
+import time
+import collections
+import functools
+import inspect
+import configparser
+import urllib.parse
+import urllib.request
+import urllib.robotparser
+import http.cookies
+import http.cookiejar
+import http.client
+import html.parser
+import email
+import email.quoprimime
+import email.generator
+from email.mime.text import MIMEText
+from email.message import EmailMessage
+
+def show(name, value):
+    print(name + ':', value)
+
+# ---- robotparser ----
+r = urllib.robotparser.RobotFileParser()
+r.parse(['User-agent: *', 'Disallow: /*/*.php'])
+show('robot wildcard', r.can_fetch('*', 'http://h/a/b.php'))
+assert r.can_fetch('*', 'http://h/a/b.php') is False
+r = urllib.robotparser.RobotFileParser()
+r.parse(['User-agent: *', 'Disallow: /p'])
+show('robot query', r.can_fetch('*', 'http://h/p?x=1'))
+assert r.can_fetch('*', 'http://h/p?x=1') is False
+r = urllib.robotparser.RobotFileParser()
+r.parse(['User-agent: *', 'Crawl-delay: 5'])
+show('robot delay', r.crawl_delay('*'))
+assert r.crawl_delay('*') == 5
+
+# ---- http.cookies ----
+c = http.cookies.SimpleCookie()
+c.load('k="a\\101b"')
+show('cookie escape', c['k'].value)
+assert c['k'].value == 'aAb'
+m = http.cookies.Morsel()
+m.set('k', 'v', 'v')
+m['expires'] = 0
+show('cookie expires', m.OutputString().startswith('k=v; expires='))
+assert m.OutputString().startswith('k=v; expires=')
+
+# ---- http.cookiejar ----
+pairs = http.cookiejar.split_header_words(['foo="bar"; port="80,81"; discard, bar=baz'])
+show('cookiejar split', pairs)
+assert pairs == [[('foo', 'bar'), ('port', '80,81'), ('discard', None)], [('bar', 'baz')]]
+
+# ---- urllib.parse ----
+u = urllib.parse.urlsplit(b'http://u:p@h:81/')
+show('urlsplit bytes', (u.username, u.password, u.hostname, u.port))
+assert u.username == b'u' and u.password == b'p' and u.hostname == b'h' and u.port == 81
+show('parse_qsl bytes', urllib.parse.parse_qsl(b'a=1&b=2'))
+assert urllib.parse.parse_qsl(b'a=1&b=2') == [(b'a', b'1'), (b'b', b'2')]
+show('urlsplit idn', urllib.parse.urlsplit('http://münich.example/x').hostname)
+assert urllib.parse.urlsplit('http://münich.example/x').hostname == 'münich.example'
+show('urlsplit ipvfuture', urllib.parse.urlsplit('http://[v1.a]/').hostname)
+assert urllib.parse.urlsplit('http://[v1.a]/').hostname == 'v1.a'
+
+# ---- urllib.request file URL ----
+p = r'C:\Temp\a b.txt'
+url = urllib.request.pathname2url(p)
+show('pathname2url', url)
+assert url == '///C:/Temp/a%20b.txt'
+back = urllib.request.url2pathname(url)
+show('url2pathname', back)
+assert back.replace('/', '\\').lower() == p.lower()
+
+# ---- socket ----
+s = socket.socket()
+err = s.connect_ex(('127.0.0.1', 1))
+show('connect_ex', isinstance(err, int))
+assert isinstance(err, int)
+s.close()
+a, b = socket.socketpair()
+a.send(b'abc')
+try:
+    a.recv_into(bytearray(2), 4)
+    small = False
+except ValueError:
+    small = True
+show('recv_into bounds', small)
+assert small
+a.close(); b.close()
+
+# ---- logging ----
+rec = logging.LogRecord('n', logging.INFO, 'f.py', 42, 'v=%(x)s', ({'x': 1},), None)
+fmt = logging.Formatter('%(levelname)s %(name)s:%(lineno)d %(message)s').format(rec)
+show('logging fmt', fmt)
+assert fmt == 'INFO n:42 v=1'
+lg = logging.getLogger('t699')
+lg.setLevel('INFO')
+show('logging setLevel', lg.level)
+assert lg.level == logging.INFO
+logging.raiseExceptions = False
+lg2 = logging.getLogger('t699b')
+lg2.setLevel(logging.INFO)
+lg2.addHandler(logging.StreamHandler(io.StringIO()))
+lg2.info('%d', 'bad')
+show('logging bad format swallowed', True)
+logging.raiseExceptions = True
+
+# ---- io CRLF split ----
+path = tempfile.mktemp()
+with open(path, 'wb') as f:
+    f.write(b'abc\r\ndef\r\nghi')
+f = io.open(path, 'r', encoding='utf-8', newline=None)
+x = f.read(4)
+y = f.read(10)
+f.close()
+show('io read split', (x, y))
+assert (x, y) == ('abc\n', 'def\nghi')
+f = io.open(path, 'r', encoding='utf-8', newline=None)
+x = f.readline(4)
+y = f.readline()
+f.close()
+show('io readline split', (x, y))
+assert (x, y) == ('abc\n', 'def\n')
+os.remove(path)
+sio = io.StringIO()
+try:
+    sio.write(b'xy')
+    bad = False
+except TypeError:
+    bad = True
+show('StringIO write bytes', bad)
+assert bad
+show('StringIO truncate', io.StringIO('abc').truncate(10))
+assert io.StringIO('abc').truncate(10) == 10
+
+# ---- tempfile ----
+t = tempfile.NamedTemporaryFile(mode='r')
+show('NamedTemporaryFile r', t.read() == '')
+t.close()
+td = tempfile.mkdtemp()
+show('mkdtemp exists', os.path.isdir(td))
+assert os.path.isdir(td)
+os.rmdir(td)
+
+# ---- optparse ----
+import optparse
+op = optparse.OptionParser()
+op.add_option('-x', action='store')
+o, a = op.parse_args([])
+show('optparse default', o.x)
+assert o.x is None
+
+# ---- glob ----
+names = glob.glob('**', recursive=True)
+show('glob ** empty', '' not in names)
+assert '' not in names
+d = tempfile.mkdtemp()
+with open(os.path.join(d, 'a.txt'), 'w') as f:
+    f.write('x')
+with open(os.path.join(d, 'B.TXT'), 'w') as f:
+    f.write('x')
+low = [os.path.basename(x) for x in glob.glob(d + '\\*.txt')]
+if os.name == 'nt':
+    show('glob case', sorted(low))
+    assert sorted(low) == ['B.TXT', 'a.txt']
+else:
+    show('glob case', low)
+    assert low == ['a.txt']
+import shutil as _shutil
+_shutil.rmtree(d)
+
+# ---- collections ----
+T = collections.namedtuple('T', ['a', 'b'])
+t = T(1, 2)
+show('namedtuple hash', (t == (1, 2), hash(t) == hash((1, 2))))
+assert t == (1, 2) and hash(t) == hash((1, 2))
+class DD(collections.defaultdict):
+    def __missing__(self, k):
+        return 'MISS:' + k
+show('defaultdict missing', DD(lambda: 'FACT')['k'])
+assert DD(lambda: 'FACT')['k'] == 'MISS:k'
+
+# ---- functools ----
+@functools.singledispatch
+def sd(x):
+    return 'default'
+@sd.register(int)
+def _sd_int(x):
+    return 'int'
+class MyInt(int):
+    pass
+show('singledispatch subclass', sd(MyInt(2)))
+assert sd(MyInt(2)) == 'int'
+class HasM:
+    @sd.register(float)
+    def m(self, x):
+        return 'float'
+show('singledispatch method', HasM().m(1.5))
+assert HasM().m(1.5) == 'float'
+
+# ---- inspect ----
+def sigfn(a, b=2):
+    return (a, b)
+sig = inspect.signature(sigfn)
+show('inspect bind defaults', sig.bind(1).arguments)
+assert sig.bind(1).arguments == {'a': 1}
+try:
+    sig.bind(1, a=2)
+    dup = False
+except TypeError:
+    dup = True
+show('inspect bind duplicate', dup)
+assert dup
+ba = sig.bind_partial(b=2)
+show('inspect partial', (ba.args, ba.kwargs))
+assert ba.args == () and ba.kwargs == {'b': 2}
+
+# ---- json NaN ----
+val = json.loads(json.dumps(float('nan')))
+show('json nan', val != val)
+assert val != val
+show('json inf', json.loads('[Infinity, -Infinity]'))
+assert json.loads('[Infinity, -Infinity]')[0] == float('inf')
+
+# ---- configparser ----
+cp = configparser.ConfigParser()
+cp.read_string('[s]\n  k1 = v1\n  k2 = v2\n')
+show('configparser indent', (cp.get('s', 'k1'), cp.get('s', 'k2')))
+assert cp.get('s', 'k1') == 'v1' and cp.get('s', 'k2') == 'v2'
+cp2 = configparser.ConfigParser()
+cp2.read_string('[s]\nk = a\n\n  b\n')
+show('configparser empty line', repr(cp2.get('s', 'k')))
+assert cp2.get('s', 'k') == 'a\n\nb'
+
+# ---- struct ----
+try:
+    struct.pack('>f', 1e300)
+    ovf = False
+except OverflowError:
+    ovf = True
+show('struct f overflow', ovf)
+assert ovf
+try:
+    struct.pack('>e', 70000)
+    ovf = False
+except OverflowError:
+    ovf = True
+show('struct e overflow', ovf)
+assert ovf
+try:
+    struct.unpack('>i', b'\x00\x00\x00\x05EXTRA')
+    extra = False
+except struct.error:
+    extra = True
+show('struct unpack extra', extra)
+assert extra
+show('struct 0p', (struct.pack('>0p', b''), struct.unpack('>0p', b'')))
+assert struct.pack('>0p', b'') == b'' and struct.unpack('>0p', b'') == (b'',)
+
+# ---- base64 ----
+class B(bytes):
+    pass
+show('base64 bytes subclass', base64.b64encode(B(b'abc')))
+assert base64.b64encode(B(b'abc')) == b'YWJj'
+
+# ---- datetime / time ----
+d = datetime.timedelta(seconds=0.1)
+show('timedelta float', (d.days, d.seconds, d.microseconds, str(d)))
+assert (d.days, d.seconds, d.microseconds) == (0, 0, 100000)
+show('timedelta bool', bool(datetime.timedelta(0)))
+assert bool(datetime.timedelta(0)) is False
+show('timedelta div', datetime.timedelta(days=1) / datetime.timedelta(hours=12))
+assert datetime.timedelta(days=1) / datetime.timedelta(hours=12) == 2.0
+show('strftime tuple', time.strftime('%Y %j %w', (2020, 1, 2, 0, 0, 0, 3, 2, 0)))
+assert time.strftime('%Y %j %w', (2020, 1, 2, 0, 0, 0, 3, 2, 0)) == '2020 002 4'
+show('mktime type', type(time.mktime((2020, 1, 1, 0, 0, 0, 0, 0, -1))).__name__)
+assert isinstance(time.mktime((2020, 1, 1, 0, 0, 0, 0, 0, -1)), float)
+
+# ---- shlex ----
+show('shlex empty arg', shlex.split('a "" b'))
+assert shlex.split('a "" b') == ['a', '', 'b']
+assert shlex.split('""') == ['']
+
+# ---- email ----
+mt = MIMEText('\u00e9')
+show('MIMEText nonascii payload', mt.get_payload().strip())
+assert mt.get_payload().strip() == 'w6k='
+show('MIMEText as_bytes', isinstance(MIMEText('hi').as_bytes(), bytes))
+assert isinstance(MIMEText('hi').as_bytes(), bytes)
+show('quopri header', email.quoprimime.header_encode(b'a b', 'utf-8'))
+assert email.quoprimime.header_encode(b'a b', 'utf-8') == '=?utf-8?q?a_b?='
+show('quopri body', email.quoprimime.body_encode('\u00e9'))
+assert email.quoprimime.body_encode('\u00e9') == '=E9'
+raw = 'Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Disposition: inline\n\npart\n--b--\n'
+mp = email.message_from_string(raw, policy=email.policy.default)
+show('email get_body', mp.get_body() is not None)
+assert mp.get_body() is not None
+em = EmailMessage()
+em.set_content('x', headers=['X-Foo: bar'])
+show('email set_content headers', 'X-Foo: bar' in em.as_string())
+assert 'X-Foo: bar' in em.as_string()
+
+# ---- html.parser ----
+class P(html.parser.HTMLParser):
+    def __init__(self):
+        html.parser.HTMLParser.__init__(self)
+        self.tags = []
+    def handle_starttag(self, tag, attrs):
+        self.tags.append(tag)
+hp = P()
+hp.feed('<p class="x">hi</p>')
+show('html.parser', hp.tags)
+assert hp.tags == ['p']
+
+# ---- http.client ----
+class NoReadinto:
+    def __init__(self, data):
+        self._b = io.BytesIO(data)
+    def read(self, n=-1):
+        return self._b.read(n)
+    def readline(self, n=-1):
+        return self._b.readline(n)
+    def peek(self, n=-1):
+        return b''
+    def close(self):
+        pass
+
+class FakeSock:
+    def __init__(self, data):
+        self._data = data
+    def makefile(self, mode, *a, **kw):
+        return NoReadinto(self._data)
+
+resp = http.client.HTTPResponse(FakeSock(
+    b'HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello'))
+resp.begin()
+buf = bytearray(8)
+n = resp.readinto(buf)
+show('http readinto', (n, bytes(buf[:n])))
+assert n == 5 and bytes(buf[:n]) == b'hello'
+
+resp = http.client.HTTPResponse(FakeSock(
+    b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n'))
+resp.begin()
+line1 = resp.readline()
+show('http chunked readline', line1)
+assert line1 == b'hello'

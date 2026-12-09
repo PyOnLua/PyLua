@@ -54,7 +54,16 @@ def iglob(pathname, *, root_dir=None, dir_fd=None, recursive=False,
     if root_dir is not None:
         root = os.fspath(root_dir)
     pat = os.path.join(root, pathname) if root else pathname
-    for p in _iglob(pat, recursive, include_hidden, False):
+    src = _iglob(pat, recursive, include_hidden, False)
+    # CPython：'**' 递归模式会先产出一个空串，iglob 负责跳过它。
+    if not pathname or (recursive and pat[-2:] == '**'):
+        try:
+            first = next(src)
+        except StopIteration:
+            return
+        if first:
+            src = _chain_first(first, src)
+    for p in src:
         if root:
             pref = root
             if not pref.endswith(os.sep):
@@ -67,6 +76,12 @@ def iglob(pathname, *, root_dir=None, dir_fd=None, recursive=False,
                 yield p
         else:
             yield p
+
+
+def _chain_first(first, it):
+    yield first
+    for x in it:
+        yield x
 
 
 def _iglob(pathname, recursive, include_hidden, dironly):
@@ -112,7 +127,7 @@ def _glob1(dirname, pattern, dironly, include_hidden):
     if not include_hidden and not pattern.startswith('.'):
         names = [x for x in names if not _ishidden(x)]
     for name in names:
-        if fnmatch.fnmatchcase(name, pattern):
+        if fnmatch.fnmatch(name, pattern):
             if dironly and not _isdir(_join(dirname, name)):
                 continue
             yield name

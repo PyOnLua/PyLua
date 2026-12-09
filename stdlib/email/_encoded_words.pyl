@@ -107,7 +107,7 @@ def decode_b(encoded):
             base64.b64decode(encoded + missing_padding, validate=True),
             [errors.InvalidBase64PaddingDefect()] if pad_err else [],
         )
-    except binascii.Error:
+    except (binascii.Error, ValueError):
         # Since we had correct padding, this is likely an invalid char error.
         #
         # The non-alphabet characters are ignored as far as padding
@@ -118,7 +118,7 @@ def decode_b(encoded):
                 base64.b64decode(encoded, validate=False),
                 [errors.InvalidBase64CharactersDefect()],
             )
-        except binascii.Error:
+        except (binascii.Error, ValueError):
             # Add as much padding as could possibly be necessary (extra padding
             # is ignored).
             try:
@@ -127,7 +127,7 @@ def decode_b(encoded):
                     [errors.InvalidBase64CharactersDefect(),
                      errors.InvalidBase64PaddingDefect()],
                 )
-            except binascii.Error:
+            except (binascii.Error, ValueError):
                 # This only happens when the encoded string's length is 1 more
                 # than a multiple of 4, which is invalid.
                 #

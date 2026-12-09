@@ -206,10 +206,10 @@ def _quote(str):
 _unquote_sub = re.compile(r'\\(?:([0-3][0-7][0-7])|(.))').sub
 
 def _unquote_replace(m):
-    if m[1]:
-        return chr(int(m[1], 8))
+    if m.group(1):
+        return chr(int(m.group(1), 8))
     else:
-        return m[2]
+        return m.group(2)
 
 def _unquote(str):
     # If there aren't any doublequotes,
@@ -247,7 +247,7 @@ _monthname = [None,
 def _getdate(future=0, weekdayname=_weekdayname, monthname=_monthname):
     from time import gmtime, time
     now = time()
-    year, month, day, hh, mm, ss, wd, y, z = gmtime(now + future)
+    year, month, day, hh, mm, ss, wd, y, z = gmtime(int(now + future))
     return "%s, %02d %3s %4d %02d:%02d:%02d GMT" % \
            (weekdayname[wd], day, monthname[month], year, hh, mm, ss)
 
@@ -423,11 +423,8 @@ class Morsel(dict):
         """ % (output_encoded,)
 
     def js_output(self, attrs=None):
-        warnings._deprecated(
-            "http.cookies.Morsel.js_output",
-            message=warnings._DEPRECATED_MSG + "; use output() instead",
-            remove=(3, 19),
-        )
+        warnings._deprecated("http.cookies.Morsel.js_output",
+                             alternative='output()')
         return self._js_output(attrs)
 
     def OutputString(self, attrs=None):
