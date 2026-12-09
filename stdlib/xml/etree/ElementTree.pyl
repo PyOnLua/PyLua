@@ -395,10 +395,15 @@ class Element:
         """
         if tag == "*":
             tag = None
-        if tag is None or self.tag == tag:
-            yield self
-        for e in self._children:
-            yield from e.iter(tag)
+        # 显式栈迭代：本 VM 递归 yield from 约千层即进程栈溢出（0xC0000005）。
+        stack = [self]
+        while stack:
+            e = stack.pop()
+            if tag is None or e.tag == tag:
+                yield e
+            children = e._children
+            for i in range(len(children) - 1, -1, -1):
+                stack.append(children[i])
 
     def itertext(self):
         """Create text iterator.
@@ -410,14 +415,23 @@ class Element:
         tag = self.tag
         if not isinstance(tag, str) and tag is not None:
             return
-        t = self.text
-        if t:
-            yield t
-        for e in self:
-            yield from e.itertext()
-            t = e.tail
-            if t:
-                yield t
+        # 显式栈：(kind, value)，kind='node' 元素 / 'text' 文本
+        stack = [('node', self)]
+        while stack:
+            kind, obj = stack.pop()
+            if kind == 'text':
+                if obj:
+                    yield obj
+                continue
+            e = obj
+            # 逆序压栈：close 段由 node 自身展开；先压 children+tail，再压 text
+            for i in range(len(e._children) - 1, -1, -1):
+                c = e._children[i]
+                if c.tail:
+                    stack.append(('text', c.tail))
+                stack.append(('node', c))
+            if e.text:
+                stack.append(('text', e.text))
 
 
 def SubElement(parent, tag, /, attrib={}, **extra):
@@ -870,53 +884,69 @@ def _namespaces(elem, default_namespace=None):
 
 def _serialize_xml(write, elem, qnames, namespaces,
                    short_empty_elements, **kwargs):
-    tag = elem.tag
-    text = elem.text
-    if tag is Comment:
-        write("<!--%s-->" % text)
-    elif tag is ProcessingInstruction:
-        write("<?%s?>" % text)
-    else:
+    # 显式栈（避免深树递归溢出）：open / close / text 三种动作。
+    stack = [('open', elem, namespaces)]
+    while stack:
+        kind, payload, owner = stack.pop()
+        if kind == 'text':
+            write(_escape_cdata(payload))
+            continue
+        if kind == 'close':
+            write(payload)
+            if owner.tail:
+                write(_escape_cdata(owner.tail))
+            continue
+        el = payload
+        ns = owner
+        tag = el.tag
+        text = el.text
+        if tag is Comment:
+            write("<!--%s-->" % text)
+            if el.tail:
+                write(_escape_cdata(el.tail))
+            continue
+        if tag is ProcessingInstruction:
+            write("<?%s?>" % text)
+            if el.tail:
+                write(_escape_cdata(el.tail))
+            continue
         tag = qnames[tag]
         if tag is None:
+            # 片段（tag 被命名空间处理抹去）：text + children + tail
+            if el.tail:
+                stack.append(('text', el.tail, el))
+            for i in range(len(el._children) - 1, -1, -1):
+                stack.append(('open', el._children[i], None))
             if text:
-                write(_escape_cdata(text))
-            for e in elem:
-                _serialize_xml(write, e, qnames, None,
-                               short_empty_elements=short_empty_elements)
+                stack.append(('text', text, el))
+            continue
+        write("<" + tag)
+        items = list(el.items())
+        if items or ns:
+            if ns:
+                for v, k in sorted(ns.items(), key=lambda x: x[1]):
+                    if k:
+                        k = ":" + k
+                    write(" xmlns%s=\"%s\"" % (k, _escape_attrib(v)))
+            for k, v in items:
+                if isinstance(k, QName):
+                    k = k.text
+                if isinstance(v, QName):
+                    v = qnames[v.text]
+                else:
+                    v = _escape_attrib(v)
+                write(" %s=\"%s\"" % (qnames[k], v))
+        if text or len(el) or not short_empty_elements:
+            write(">")
+            stack.append(('close', "</" + tag + ">", el))
+            for i in range(len(el._children) - 1, -1, -1):
+                stack.append(('open', el._children[i], None))
+            if text:
+                stack.append(('text', text, el))
         else:
-            write("<" + tag)
-            items = list(elem.items())
-            if items or namespaces:
-                if namespaces:
-                    for v, k in sorted(namespaces.items(),
-                                       key=lambda x: x[1]):  # sort on prefix
-                        if k:
-                            k = ":" + k
-                        write(" xmlns%s=\"%s\"" % (
-                            k,
-                            _escape_attrib(v)
-                            ))
-                for k, v in items:
-                    if isinstance(k, QName):
-                        k = k.text
-                    if isinstance(v, QName):
-                        v = qnames[v.text]
-                    else:
-                        v = _escape_attrib(v)
-                    write(" %s=\"%s\"" % (qnames[k], v))
-            if text or len(elem) or not short_empty_elements:
-                write(">")
-                if text:
-                    write(_escape_cdata(text))
-                for e in elem:
-                    _serialize_xml(write, e, qnames, None,
-                                   short_empty_elements=short_empty_elements)
-                write("</" + tag + ">")
-            else:
-                write(" />")
-    if elem.tail:
-        write(_escape_cdata(elem.tail))
+            write(" />")
+            if el.tail:
+                write(_escape_cdata(el.tail))
 
 _CDATA_CONTENT_ELEMENTS = {"script", "style", "xmp", "iframe", "noembed",
                            "noframes", "plaintext"}

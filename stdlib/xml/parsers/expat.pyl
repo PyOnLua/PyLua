@@ -120,6 +120,11 @@ class Parser:
             return None
         return h(*args)
 
+    def set_namespace_prefixes(self, enable):
+        """开启/关闭 namespace triplet 模式（名字含第三段 prefix）。"""
+        self.namespace_prefixes = 1 if enable else 0
+        self._p.set_return_ns_triplet(1 if enable else 0)
+
     def Parse(self, data, isfinal):
         handlers = {}
         for attr, cbname in _HANDLERS:

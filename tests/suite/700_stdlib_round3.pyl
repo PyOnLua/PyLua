@@ -1,0 +1,80 @@
+# 700_stdlib_round3 —— 2026-12-09 stdlib 审核 P0 第三轮回归
+# 覆盖：XML 深树迭代/序列化不再栈溢出（0xC0000005）、itertext 顺序、
+#       minidom 命名空间前缀、email 嵌套 multipart 深度上限
+import xml.etree.ElementTree as ET
+import xml.dom.minidom as minidom
+import email
+
+# ---- 深树迭代/序列化 ----
+root = ET.Element('r')
+cur = root
+for i in range(1500):
+    cur = ET.SubElement(cur, 'n')
+cur.text = 'x'
+count = 0
+for e in root.iter():
+    count = count + 1
+print('xml deep iter:', count)
+assert count == 1501
+data = ET.tostring(root)
+print('xml deep tostring:', data.startswith(b'<r><n>') and len(data) > 3000)
+assert data.startswith(b'<r><n>') and len(data) > 3000
+assert ET.fromstring(data).tag == 'r'
+
+# ---- itertext / iter 顺序 ----
+r = ET.fromstring('<r>a<x>b<y>c</y>d</x>e<z>f</z>g</r>')
+texts = list(r.itertext())
+tags = [e.tag for e in r.iter()]
+tags_x = [e.tag for e in r.iter('x')]
+print('xml itertext:', texts)
+print('xml iter:', tags, tags_x)
+assert texts == ['a', 'b', 'c', 'd', 'e', 'f', 'g']
+assert tags == ['r', 'x', 'y', 'z'] and tags_x == ['x']
+
+# ---- 序列化往返 ----
+s = ET.fromstring('<r a="1">t<x/>tail</r>')
+print('xml serialize:', ET.tostring(s))
+assert ET.tostring(s) == b'<r a="1">t<x />tail</r>'
+
+# ---- minidom 命名空间前缀 ----
+d = minidom.parseString('<p:a xmlns:p="urn:x" xmlns="urn:d">'
+                        '<p:b p:at="v">t</p:b></p:a>')
+root = d.documentElement
+child = root.childNodes[0]
+print('minidom names:', (root.tagName, root.prefix),
+      (child.tagName, child.prefix))
+assert root.tagName == 'p:a' and root.prefix == 'p'
+assert child.tagName == 'p:b' and child.prefix == 'p'
+attrs = [(a.name, a.prefix, a.value) for a in child.attributes.values()]
+print('minidom attr:', attrs)
+assert ('p:at', 'p', 'v') in attrs
+out = d.toxml()
+print('minidom toxml:', '<p:b p:at="v">t</p:b>' in out)
+assert '<p:b p:at="v">t</p:b>' in out
+print('minidom byname:', len(d.getElementsByTagName('p:b')))
+assert len(d.getElementsByTagName('p:b')) == 1
+
+# ---- email 嵌套 multipart 深度 ----
+def build(n):
+    body = 'leaf'
+    for i in range(n):
+        b = 'b%d' % i
+        body = ('Content-Type: multipart/mixed; boundary=%s\n\n'
+                '--%s\n%s\n--%s--\n' % (b, b, body, b))
+    return body
+
+m = email.message_from_string(build(50))
+depth = 0
+cur = m
+while cur.is_multipart():
+    depth = depth + 1
+    cur = cur.get_payload(0)
+print('email depth 50:', depth)
+assert depth == 50
+try:
+    email.message_from_string(build(600))
+    deep = False
+except email.errors.MessageParseError:
+    deep = True
+print('email depth guard:', deep)
+assert deep

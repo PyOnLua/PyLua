@@ -593,6 +593,20 @@ static pyl_value f_set_param(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   return api->new_int(vm, 1);
 }
 
+// 命名空间前缀模式（minidom）：XML_SetReturnNSTriplet 让名字变成
+// "uri<sep>local<sep>prefix"，expatbuilder._parse_ns_name 已能解析三元组。
+static pyl_value f_set_return_ns_triplet(const pyl_ApiV1* api, pyl_vm* vm,
+                                         uint32_t ab, int nargs,
+                                         pyl_kw* kw, void* user) {
+  ParserObj* po = (ParserObj*)user;
+  int ok = 0, on = 0;
+  (void)ab; (void)kw;
+  parser_live(api, vm, po);
+  if (nargs >= 1) on = (int)api->as_int(vm, api->arg(vm, 0), &ok);
+  XML_SetReturnNSTriplet(po->p, on ? 1 : 0);
+  return api->new_int(vm, 1);
+}
+
 static pyl_value f_cur_line(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                             pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw;
@@ -616,6 +630,8 @@ static pyl_value h_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const c
   if (strcmp(name, "get_base") == 0) return api->new_function(vm, f_get_base, self);
   if (strcmp(name, "set_param_entity_parsing") == 0)
     return api->new_function(vm, f_set_param, self);
+  if (strcmp(name, "set_return_ns_triplet") == 0)
+    return api->new_function(vm, f_set_return_ns_triplet, self);
   if (strcmp(name, "current_line") == 0) return api->new_function(vm, f_cur_line, self);
   if (strcmp(name, "current_column") == 0) return api->new_function(vm, f_cur_col, self);
   if (strcmp(name, "current_byte_index") == 0) return api->new_function(vm, f_cur_byte, self);

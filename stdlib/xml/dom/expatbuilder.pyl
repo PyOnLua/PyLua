@@ -718,7 +718,7 @@ class Namespaces:
     def createParser(self):
         """Create a new namespace-handling parser."""
         parser = expat.ParserCreate(namespace_separator=" ")
-        parser.namespace_prefixes = True
+        parser.set_namespace_prefixes(True)
         return parser
 
     def install(self, parser):
