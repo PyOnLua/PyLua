@@ -1,0 +1,19 @@
+meta: True True
+ident: 1 1
+current: True MainThread 1 1
+thread: X False 1 [] False
+thread daemon: True X True
+thread start twice: True
+lock: True True
+lock ctx: True False
+rlock: True True True
+event: False False
+condition: True False
+semaphore: True False True
+bounded semaphore: True 1
+barrier: 0 0 False 3
+timer: True []
+local: 1 2
+trace/profile: None None None None 0
+excepthook: True None
+threading placeholder ok

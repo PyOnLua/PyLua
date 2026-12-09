@@ -1,0 +1,418 @@
+# threading — 占位模块（接口形似 CPython threading，功能为空）
+# ============================================================================
+# 本 VM 的并发模型是 threads（每线程独立 VM + serialized 值传递 + channel），
+# 不是 CPython 的共享内存线程模型。为让 `import threading` 形状兼容而提供本模块：
+#   * 所有类/函数/常量名与 CPython 对齐，可 import / 可调用；
+#   * 不做真实线程创建、不加锁、不阻塞：Thread.start() 不执行 target，
+#     Lock/Semaphore 的 acquire 不等待，Event.wait/Condition.wait 立即返回当前状态；
+#   * 跨 VM 互斥/通信请用 threads.channel。
+# 详见 docs/已知问题.md §3.6。
+# ============================================================================
+import sys
+
+__all__ = [
+    'Thread', 'Timer', 'Lock', 'RLock', 'Condition', 'Event', 'Semaphore',
+    'BoundedSemaphore', 'Barrier', 'BrokenBarrierError', 'ThreadError',
+    'local', 'current_thread', 'main_thread', 'active_count', 'enumerate',
+    'get_ident', 'get_native_id', 'settrace', 'setprofile', 'gettrace',
+    'getprofile', 'settrace_all_threads', 'setprofile_all_threads',
+    'stack_size', 'excepthook', 'ExceptHookArgs', 'TIMEOUT_MAX',
+]
+
+TIMEOUT_MAX = 9223372036.0  # 约 292 年，与 CPython 同量级
+ThreadError = RuntimeError
+
+_ident_counter = [1]
+
+
+def get_ident():
+    """占位：恒返回当前（唯一）执行流的标识。"""
+    return _ident_counter[0]
+
+
+def get_native_id():
+    return _ident_counter[0]
+
+
+class ExceptHookArgs:
+    def __init__(self, exc_type=None, exc_value=None, exc_traceback=None, thread=None):
+        self.exc_type = exc_type
+        self.exc_value = exc_value
+        self.exc_traceback = exc_traceback
+        self.thread = thread
+
+    def __iter__(self):
+        return iter((self.exc_type, self.exc_value, self.exc_traceback, self.thread))
+
+    def __repr__(self):
+        return 'ExceptHookArgs(exc_type=%r, exc_value=%r, exc_traceback=%r, thread=%r)' % (
+            self.exc_type, self.exc_value, self.exc_traceback, self.thread)
+
+
+def excepthook(args):
+    """占位：不做默认的 stderr 打印。"""
+    return None
+
+
+_thread_no = [0]
+
+
+class Thread:
+    """占位线程：start() 只记录状态，不创建 OS 线程、不执行 target。"""
+
+    def __init__(self, group=None, target=None, name=None, args=(), kwargs=None,
+                 *, daemon=None):
+        if group is not None:
+            raise RuntimeError('group argument must be None for now')
+        self._target = target
+        self._args = tuple(args)
+        self._kwargs = dict(kwargs or {})
+        if name is None:
+            _thread_no[0] += 1
+            name = 'Thread-%d' % (_thread_no[0],)
+        self._name = str(name)
+        self._daemon = bool(daemon) if daemon is not None else False
+        self._started = False
+        self._ident = None
+        self._native_id = None
+
+    # ---- CPython 公开面 ----
+    def start(self):
+        # 占位：不派发 run()；只把状态置为"已启动"，ident 取当前执行流
+        if self._started:
+            raise RuntimeError('threads can only be started once')
+        self._started = True
+        self._ident = get_ident()
+        self._native_id = get_native_id()
+
+    def run(self):
+        # 占位：不执行 target
+        return None
+
+    def join(self, timeout=None):
+        return None
+
+    def is_alive(self):
+        return False
+
+    @property
+    def name(self):
+        return self._name
+
+    @name.setter
+    def name(self, value):
+        self._name = str(value)
+
+    @property
+    def daemon(self):
+        return self._daemon
+
+    @daemon.setter
+    def daemon(self, value):
+        self._daemon = bool(value)
+
+    @property
+    def ident(self):
+        return self._ident
+
+    @property
+    def native_id(self):
+        return self._native_id
+
+    # ---- 旧式别名 ----
+    def getName(self):
+        return self._name
+
+    def setName(self, name):
+        self._name = str(name)
+
+    def isDaemon(self):
+        return self._daemon
+
+    def setDaemon(self, daemon):
+        self._daemon = bool(daemon)
+
+    def __repr__(self):
+        state = 'started' if self._started else 'initial'
+        return '<Thread(%s, %s%s)>' % (self._name, state,
+                                       ', daemon' if self._daemon else '')
+
+
+class Timer(Thread):
+    def __init__(self, interval, function, args=None, kwargs=None):
+        Thread.__init__(self, target=function, args=args or (), kwargs=kwargs or {})
+        self.interval = interval
+        self.function = function
+        self.args = tuple(args or ())
+        self.kwargs = dict(kwargs or {})
+        self.finished = Event()
+
+    def cancel(self):
+        self.finished.set()
+
+
+class Lock:
+    """占位锁：acquire 立即成功（不等待），release 立即返回。"""
+
+    def __init__(self):
+        self._locked = False
+
+    def acquire(self, blocking=True, timeout=-1):
+        self._locked = True
+        return True
+
+    def release(self):
+        self._locked = False
+
+    def locked(self):
+        return self._locked
+
+    def __enter__(self):
+        self.acquire()
+        return True
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+    acquire_lock = acquire
+    release_lock = release
+    locked_lock = locked
+
+
+class RLock(Lock):
+    """占位可重入锁（与 Lock 同为无操作实现）。"""
+
+    def __init__(self):
+        Lock.__init__(self)
+        self._count = 0
+        self._owner = None
+
+    def acquire(self, blocking=True, timeout=-1):
+        self._locked = True
+        self._count += 1
+        self._owner = get_ident()
+        return True
+
+    def release(self):
+        if self._count > 0:
+            self._count -= 1
+        if self._count == 0:
+            self._locked = False
+            self._owner = None
+
+    def _is_owned(self):
+        return self._owner == get_ident()
+
+    def _release_save(self):
+        count = self._count
+        self._count = 0
+        self._locked = False
+        self._owner = None
+        return count
+
+    def _acquire_restore(self, state):
+        self._locked = True
+        self._count = state
+        self._owner = get_ident()
+
+    def __repr__(self):
+        return '<unlocked _thread.RLock object>' if not self._locked else \
+            '<locked _thread.RLock object owner=%r count=%d>' % (self._owner, self._count)
+
+
+class Event:
+    """占位事件：wait 不阻塞，立即返回当前标志。"""
+
+    def __init__(self):
+        self._flag = False
+
+    def is_set(self):
+        return self._flag
+
+    def isSet(self):
+        return self._flag
+
+    def set(self):
+        self._flag = True
+
+    def clear(self):
+        self._flag = False
+
+    def wait(self, timeout=None):
+        return self._flag
+
+
+class Condition:
+    """占位条件变量：wait 立即返回，notify 无操作。"""
+
+    def __init__(self, lock=None):
+        self._lock = lock if lock is not None else RLock()
+        self.acquire = self._lock.acquire
+        self.release = self._lock.release
+        self.locked = self._lock.locked
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+    def wait(self, timeout=None):
+        return True
+
+    def wait_for(self, predicate, timeout=None):
+        return predicate()
+
+    def notify(self, n=1):
+        return None
+
+    def notify_all(self):
+        return None
+
+    notifyAll = notify_all
+
+
+class Semaphore:
+    """占位信号量：acquire 不阻塞（无配额时返回 False）。"""
+
+    def __init__(self, value=1):
+        if value < 0:
+            raise ValueError('semaphore initial value must be >= 0')
+        self._value = value
+
+    def acquire(self, blocking=True, timeout=None):
+        if self._value > 0:
+            self._value -= 1
+            return True
+        return False
+
+    def release(self, n=1):
+        self._value += n
+        return None
+
+    def locked(self):
+        return self._value == 0
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
+class BoundedSemaphore(Semaphore):
+    def __init__(self, value=1):
+        Semaphore.__init__(self, value)
+        self._initial_value = value
+
+    def release(self, n=1):
+        if self._value + n > self._initial_value:
+            raise ValueError('Semaphore released too many times')
+        self._value += n
+
+
+class BrokenBarrierError(RuntimeError):
+    pass
+
+
+class Barrier:
+    """占位屏障：wait 立即返回 0（不等待其他参与方）。"""
+
+    def __init__(self, parties, action=None, timeout=None):
+        if parties < 1:
+            raise ValueError('parties must be > 0')
+        self.parties = parties
+        self._action = action
+        self._timeout = timeout
+        self.n_waiting = 0
+        self.broken = False
+
+    def wait(self, timeout=None):
+        return 0
+
+    def reset(self):
+        self.broken = False
+        self.n_waiting = 0
+
+    def abort(self):
+        self.broken = True
+
+    @property
+    def aborting(self):
+        return self.broken
+
+
+class local:
+    """占位 thread-local：普通属性容器（不区分线程）。"""
+
+    def __init__(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+
+
+class _MainThread(Thread):
+    def __init__(self):
+        Thread.__init__(self, name='MainThread', daemon=False)
+        self._started = True
+        self._ident = 1
+        self._native_id = 1
+
+    def is_alive(self):
+        return True
+
+
+_main_thread = _MainThread()
+
+
+def current_thread():
+    return _main_thread
+
+
+currentThread = current_thread
+
+
+def main_thread():
+    return _main_thread
+
+
+def active_count():
+    return 1
+
+
+activeCount = active_count
+
+
+def enumerate():
+    return [_main_thread]
+
+
+def settrace(func):
+    return None
+
+
+def setprofile(func):
+    return None
+
+
+def gettrace():
+    return None
+
+
+def getprofile():
+    return None
+
+
+def settrace_all_threads(func):
+    return None
+
+
+def setprofile_all_threads(func):
+    return None
+
+
+def stack_size(size=None):
+    return 0
