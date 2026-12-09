@@ -1,0 +1,112 @@
+# 707_threading_placeholder —— threading 占位模块：接口齐全、功能为空
+import threading
+
+# ---- 模块/标识 ----
+print('meta:', threading.TIMEOUT_MAX > 0, threading.ThreadError is RuntimeError)
+assert threading.TIMEOUT_MAX > 0 and threading.ThreadError is RuntimeError
+print('ident:', threading.get_ident(), threading.get_native_id())
+assert threading.get_ident() == threading.get_native_id()
+print('current:', isinstance(threading.current_thread(), threading.Thread),
+      threading.current_thread().name, threading.active_count(),
+      len(threading.enumerate()))
+assert isinstance(threading.current_thread(), threading.Thread)
+assert threading.current_thread() is threading.main_thread()
+assert threading.current_thread().name == 'MainThread'
+assert threading.active_count() == 1 and len(threading.enumerate()) == 1
+
+# ---- Thread：start 不创建线程、不执行 target ----
+calls = []
+t = threading.Thread(target=calls.append, args=(1,), name='X')
+t.start()
+t.join()
+print('thread:', t.name, t.is_alive(), t.ident, calls, t.daemon)
+assert t.name == 'X' and not t.is_alive() and t.ident == 1 and calls == []
+t.daemon = True
+print('thread daemon:', t.daemon, t.getName(), t.isDaemon())
+assert t.daemon and t.getName() == 'X' and t.isDaemon()
+try:
+    t.start()
+    twice = False
+except RuntimeError:
+    twice = True
+print('thread start twice:', twice)
+assert twice
+
+# ---- Lock / RLock ----
+lk = threading.Lock()
+print('lock:', lk.acquire(), lk.locked())
+assert lk.locked()
+lk.release()
+assert not lk.locked() and lk.acquire(False)
+with lk:
+    inside = lk.locked()
+print('lock ctx:', inside, lk.locked())
+assert inside and not lk.locked()
+
+rl = threading.RLock()
+print('rlock:', rl.acquire(), rl.acquire(), rl.locked())
+assert rl._count == 2
+rl.release()
+rl.release()
+assert not rl.locked()
+
+# ---- Event ----
+ev = threading.Event()
+print('event:', ev.is_set(), ev.wait(0.01))
+assert not ev.is_set() and ev.wait(0.01) is False
+ev.set()
+assert ev.is_set() and ev.wait() is True
+ev.clear()
+assert not ev.is_set()
+
+# ---- Condition / Semaphore / BoundedSemaphore ----
+cond = threading.Condition()
+with cond:
+    got = cond.wait_for(lambda: True)
+    cond.notify_all()
+print('condition:', got, cond.locked())
+assert got and not cond.locked()
+
+sem = threading.Semaphore(1)
+print('semaphore:', sem.acquire(), sem.acquire(), sem.locked())
+assert sem._value == 0 and sem.locked()
+sem.release()
+assert sem.acquire()
+
+bs = threading.BoundedSemaphore(1)
+bs.acquire()
+bs.release()
+try:
+    bs.release()
+    bounded = False
+except ValueError:
+    bounded = True
+print('bounded semaphore:', bounded, bs._value)
+assert bounded and bs._value == 1
+
+# ---- Barrier / Timer ----
+b = threading.Barrier(3)
+print('barrier:', b.wait(), b.n_waiting, b.broken, b.parties)
+assert b.wait() == 0 and b.n_waiting == 0 and not b.broken and b.parties == 3
+b.abort()
+assert b.broken
+
+timer = threading.Timer(0, calls.append, args=(9,))
+timer.cancel()
+print('timer:', timer.finished.is_set(), calls)
+assert timer.finished.is_set() and calls == []
+
+# ---- local / 杂项 ----
+loc = threading.local(x=1)
+loc.y = 2
+print('local:', loc.x, loc.y)
+assert loc.x == 1 and loc.y == 2
+print('trace/profile:', threading.settrace(None), threading.setprofile(None),
+      threading.gettrace(), threading.getprofile(), threading.stack_size(4096))
+assert threading.gettrace() is None and threading.getprofile() is None
+assert threading.stack_size(4096) == 0
+args = threading.ExceptHookArgs(ValueError, ValueError('x'), None, None)
+print('excepthook:', args.exc_type is ValueError, threading.excepthook(args))
+assert args.exc_type is ValueError and threading.excepthook(args) is None
+
+print('threading placeholder ok')
