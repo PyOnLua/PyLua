@@ -151,17 +151,39 @@ def total_ordering(cls):
 
 class _Dispatch:
     """singledispatch 载体（可挂属性——函数对象现不可挂，见 wraps 注）：
-    按第一实参类型精确匹配注册实现，未命中走默认。"""
+    按第一实参类型的 MRO 查找注册实现，未命中再按 isinstance（ABC 虚拟子类），
+    最后走默认实现。"""
     def __init__(self, func):
         self._default = func
         self.registry = {}
     def __call__(self, *a, **kw):
         if not len(a):
             return self._default(*a, **kw)
-        impl = self.registry.get(type(a[0]))
+        arg = a[0]
+        tp = type(arg)
+        impl = self.registry.get(tp)
+        if impl is None:
+            for base in getattr(tp, '__mro__', ()):
+                impl = self.registry.get(base)
+                if impl is not None:
+                    break
+        if impl is None:
+            for cls, f in self.registry.items():
+                try:
+                    if isinstance(arg, cls):
+                        impl = f
+                        break
+                except TypeError:
+                    pass
         if impl is None:
             impl = self._default
         return impl(*a, **kw)
+    def __get__(self, obj, cls=None):
+        if obj is None:
+            return self
+        def bound(*a, **kw):
+            return self(obj, *a, **kw)
+        return bound
     def register(self, cls, impl=None):
         def deco(f):
             self.registry[cls] = f
@@ -172,6 +194,5 @@ class _Dispatch:
         return impl
 
 def singledispatch(func):
-    """泛型多分派（CLOS→Python 化身）：v1 无 MRO 回退（__mro__ 未暴露），
-    子类须显式注册。"""
+    """泛型多分派（CLOS→Python 化身）：沿 MRO 与 ABC 虚拟子类回退。"""
     return _Dispatch(func)

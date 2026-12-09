@@ -61,6 +61,8 @@ LAZY = [  # 懒加载（首次 import 时；decimal/base64/csv=_decimal/_base64/
     # MariaDB 驱动轮（2026-12-04）：mariadb 为 db.drivers.mariadb 的顶层兼容 shim
     # （实现在 stdlib/db/ 下，由 PACKAGES 自动收录；原生 _mariadb.pil 外置）
     "mariadb",
+    # 2026-12-09 stdlib 审核修复：html.parser 依赖的 CPython 顶层模块
+    "_markupbase",
 ]
 # 包目录（点分名递归登记）：包含 __init__.pyl 的目录按包条目内嵌，普通 .pyl 按模块。
 # 现有 CPython 镜像包（email/html/http/urllib/xml）暂不登记——保持既往“包不入内嵌表”

@@ -164,7 +164,7 @@ def offset_from_tz_string(tz):
 
 def _str2time(day, mon, yr, hr, min, sec, tz):
     yr = int(yr)
-    if yr > datetime.MAXYEAR:
+    if yr > 9999:  # CPython datetime.MAXYEAR；本仓 datetime 未导出该常量
         return None
 
     # translate month name to number
@@ -351,10 +351,10 @@ def iso2time(text):
 # Header parsing
 # -----------------------------------------------------------------------------
 
-def unmatched(match):
+def unmatched(match, text):
     """Return unmatched part of re.Match object."""
     start, end = match.span(0)
-    return match.string[:start]+match.string[end:]
+    return text[:start] + text[end:]
 
 HEADER_TOKEN_RE =        re.compile(r"^\s*([^=\s;,]+)")
 HEADER_QUOTED_VALUE_RE = re.compile(r"^\s*=\s*\"([^\"\\]*(?:\\.[^\"\\]*)*)\"")
@@ -413,17 +413,17 @@ def split_header_words(header_values):
         while text:
             m = HEADER_TOKEN_RE.search(text)
             if m:
-                text = unmatched(m)
+                text = unmatched(m, text)
                 name = m.group(1)
                 m = HEADER_QUOTED_VALUE_RE.search(text)
                 if m:  # quoted value
-                    text = unmatched(m)
+                    text = unmatched(m, text)
                     value = m.group(1)
                     value = HEADER_ESCAPE_RE.sub(r"\1", value)
                 else:
                     m = HEADER_VALUE_RE.search(text)
                     if m:  # unquoted value
-                        text = unmatched(m)
+                        text = unmatched(m, text)
                         value = m.group(1)
                         value = value.rstrip()
                     else:

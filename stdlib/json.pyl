@@ -216,7 +216,20 @@ def loads(s, *, cls=None, object_hook=None, parse_float=None, parse_int=None,
         else:
             obj = _loads(s)
     except ValueError as e:
-        raise _json_error(e, s)
+        # yyjson 不接受 NaN/Infinity；CPython 默认接受。含这些字面量时改走
+        # 脚本解码器（其 pc 默认实现返回 nan/inf）。
+        text = s
+        if isinstance(text, (bytes, bytearray)):
+            try:
+                text = bytes(text).decode('utf-8')
+            except ValueError:
+                text = ''
+        if (parse_float is None and parse_int is None and parse_constant is None
+                and isinstance(text, str)
+                and ('NaN' in text or 'Infinity' in text)):
+            obj = _loads_hooked(s, None, None, None)
+        else:
+            raise _json_error(e, s)
     if object_hook is not None or object_pairs_hook is not None:
         return _walk_hook(obj, object_hook, object_pairs_hook)
     return obj

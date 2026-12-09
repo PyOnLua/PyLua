@@ -124,6 +124,11 @@ def quote(c):
     return _QUOPRI_MAP[ord(c)]
 
 
+def _translate(s, table):
+    """str.translate 的脚本替代（本仓 str 无 translate）。"""
+    return ''.join(table[ord(c)] if ord(c) < len(table) else c for c in s)
+
+
 def header_encode(header_bytes, charset='iso-8859-1'):
     """Encode a single header line with quoted-printable (like) encoding.
 
@@ -139,7 +144,7 @@ def header_encode(header_bytes, charset='iso-8859-1'):
     if not header_bytes:
         return ''
     # Iterate over every byte, encoding if necessary.
-    encoded = header_bytes.decode('latin1').translate(_QUOPRI_HEADER_MAP)
+    encoded = _translate(header_bytes.decode('latin1'), _QUOPRI_HEADER_MAP)
     # Now add the RFC chrome to each encoded chunk and glue the chunks
     # together.
     return '=?%s?q?%s?=' % (charset, encoded)
@@ -175,7 +180,7 @@ def body_encode(body, maxlinelen=76, eol=NL):
         return body
 
     # quote special characters
-    body = body.translate(_QUOPRI_BODY_ENCODE_MAP)
+    body = _translate(body, _QUOPRI_BODY_ENCODE_MAP)
 
     soft_break = '=' + eol
     # leave space for the '=' at the end of a line

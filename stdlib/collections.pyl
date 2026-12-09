@@ -90,6 +90,10 @@ class defaultdict:
         self._d = {}
     def __getitem__(self, k):
         if k not in self._d:
+            missing = getattr(type(self), '__missing__', None)
+            if missing is not None:
+                # CPython：子类 __missing__ 优先于 default_factory，且不自动插入。
+                return missing(self, k)
             if self.default_factory is None:
                 raise KeyError(k)
             self._d[k] = self.default_factory()
@@ -248,8 +252,6 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
         if isinstance(other, tuple):
             return tuple(self) == other  # CPython：namedtuple 与普通 tuple 可互等
         return NotImplemented
-    def __hash__(self):
-        return hash(tuple([getattr(self, f) for f in fl]))
     def __iter__(self):   # 2026-11-22 补件：可迭代/长度/下标/替换/构造
         for f in fl:
             yield getattr(self, f)
@@ -275,7 +277,6 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
         # tuple 子类：载荷 = 位置/关键字/defaults 合并后的完整字段值（旧版只装 args → 关键字与缺省值丢失）
         return tuple.__new__(_cls, tuple(_gather(args, kwargs)))
     ns = {'__init__': __init__, '__new__': __new__, '__repr__': __repr__, '__eq__': __eq__,
-          '__hash__': __hash__,
           '_fields': tuple(fl), '_asdict': _asdict,
           '__iter__': __iter__, '__len__': __len__, '__getitem__': __getitem__,
           '_replace': _replace,

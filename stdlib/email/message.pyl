@@ -352,6 +352,13 @@ class Message:
                 return
             if not isinstance(charset, Charset):
                 charset = Charset(charset)
+            if isinstance(payload, str):
+                # 本仓无 surrogateescape 且字符串不能承载孤立代理：保留原 str，
+                # 由 set_charset 的 CTE 分支按 output_charset 编码。旧路径
+                # encode→ascii/replace 会把非 ASCII 文本静默变成 '?'。
+                self._payload = payload
+                self.set_charset(charset)
+                return
             payload = payload.encode(charset.output_charset, 'surrogateescape')
         if hasattr(payload, 'decode'):
             self._payload = payload.decode('ascii', 'surrogateescape')
@@ -400,11 +407,14 @@ class Message:
                 # message is serialized.
                 payload = self._payload
                 if payload:
-                    try:
-                        payload = payload.encode('ascii', 'surrogateescape')
-                    except UnicodeError:
-                        payload = payload.encode(charset.output_charset)
-                self._payload = charset.body_encode(payload)
+                    if isinstance(payload, str):
+                        try:
+                            payload = payload.encode('ascii')
+                        except UnicodeError:
+                            # 非 ASCII 文本按 output_charset 编码（本仓
+                            # surrogateescape 近似 replace，不能用它做回退判据）。
+                            payload = payload.encode(charset.output_charset)
+                    self._payload = charset.body_encode(payload)
                 self.add_header('Content-Transfer-Encoding', cte)
 
     def get_charset(self):
@@ -1016,7 +1026,8 @@ class MIMEPart(Message):
 
     def is_attachment(self):
         c_d = self.get('content-disposition')
-        return False if c_d is None else c_d.content_disposition == 'attachment'
+        # policy.default 精简层返回 str（非 header 对象）：按参数串解析首段。
+        return False if c_d is None else _splitparam(c_d)[0].lower() == 'attachment'
 
     def _find_body(self, part, preferencelist):
         if part.is_attachment():

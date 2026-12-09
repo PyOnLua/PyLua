@@ -166,6 +166,9 @@ class OptionParser:
             self._short_opts[o] = opt
         if opt.default is not NO_DEFAULT:
             self.defaults[opt.dest] = opt.default
+        elif opt.dest is not None:
+            # CPython：无 default 的 store 选项也登记 None，options.foo 恒可读。
+            self.defaults[opt.dest] = None
         return opt
 
     def get_default_values(self):

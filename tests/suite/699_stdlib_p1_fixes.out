@@ -1,0 +1,57 @@
+robot wildcard: False
+robot query: False
+robot delay: 5
+cookie escape: aAb
+cookie expires: True
+cookiejar split: [[('foo', 'bar'), ('port', '80,81'), ('discard', None)], [('bar', 'baz')]]
+urlsplit bytes: (b'u', b'p', b'h', 81)
+parse_qsl bytes: [(b'a', b'1'), (b'b', b'2')]
+urlsplit idn: münich.example
+urlsplit ipvfuture: v1.a
+pathname2url: ///C:/Temp/a%20b.txt
+url2pathname: C:\Temp\a b.txt
+connect_ex: True
+recv_into bounds: True
+logging fmt: INFO n:42 v=1
+logging setLevel: 20
+logging bad format swallowed: True
+io read split: ('abc\n', 'def\nghi')
+io readline split: ('abc\n', 'def\n')
+StringIO write bytes: True
+StringIO truncate: 10
+NamedTemporaryFile r: True
+mkdtemp exists: True
+optparse default: None
+glob ** empty: True
+glob case: ['B.TXT', 'a.txt']
+namedtuple hash: (True, True)
+defaultdict missing: MISS:k
+singledispatch subclass: int
+singledispatch method: float
+inspect bind defaults: {'a': 1}
+inspect bind duplicate: True
+inspect partial: ((), {'b': 2})
+json nan: True
+json inf: [inf, -inf]
+configparser indent: ('v1', 'v2')
+configparser empty line: 'a\n\nb'
+struct f overflow: True
+struct e overflow: True
+struct unpack extra: True
+struct 0p: (b'', (b'',))
+base64 bytes subclass: b'YWJj'
+timedelta float: (0, 0, 100000, '0:00:00.100000')
+timedelta bool: False
+timedelta div: 2.0
+strftime tuple: 2020 002 4
+mktime type: float
+shlex empty arg: ['a', '', 'b']
+MIMEText nonascii payload: w6k=
+MIMEText as_bytes: True
+quopri header: =?utf-8?q?a_b?=
+quopri body: =E9
+email get_body: True
+email set_content headers: True
+html.parser: ['p']
+http readinto: (5, b'hello')
+http chunked readline: b'hello'

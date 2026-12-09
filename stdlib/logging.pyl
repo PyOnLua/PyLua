@@ -11,9 +11,27 @@ NOTSET = 0
 
 _LEVEL_NAMES = {CRITICAL: 'CRITICAL', ERROR: 'ERROR', WARNING: 'WARNING',
                 INFO: 'INFO', DEBUG: 'DEBUG', NOTSET: 'NOTSET'}
+_LEVEL_NUMBERS = {'CRITICAL': CRITICAL, 'FATAL': CRITICAL, 'ERROR': ERROR,
+                  'WARNING': WARNING, 'WARN': WARNING, 'INFO': INFO,
+                  'DEBUG': DEBUG, 'NOTSET': NOTSET}
+
+raiseExceptions = True
+
 
 def getLevelName(lv):
+    if isinstance(lv, str):
+        return _LEVEL_NUMBERS.get(lv.upper(), 'Level %s' % lv)
     return _LEVEL_NAMES.get(lv, 'Level %d' % lv)
+
+
+def _checkLevel(level):
+    if isinstance(level, int):
+        return level
+    if isinstance(level, str):
+        if level.upper() in _LEVEL_NUMBERS:
+            return _LEVEL_NUMBERS[level.upper()]
+        raise ValueError('Unknown level: %r' % (level,))
+    raise TypeError('Level not an integer or a valid string: %r' % (level,))
 
 def _fmt_map(s, vals):
     # 解析 %(key)[flags][width][.precision]type；%% → %。旧实现只认 %(key)s/d，
@@ -70,14 +88,8 @@ class LogRecord:
         self.levelname = getLevelName(level)
         self.msg = msg
         self.args = args if args else ()
-        msg_s = str(msg)
-        if self.args:
-            if len(self.args) == 1 and isinstance(self.args[0], dict):
-                self.message = _fmt_map(msg_s, self.args[0])
-            else:
-                self.message = msg_s % tuple(self.args)
-        else:
-            self.message = msg_s
+        # message 惰性求值（CPython：Formatter 首次格式化时才计算）。旧测试
+        # 直接读 rec.message 时由 __getattr__ 兜底。
         t = time.time()
         self.created = t
         self.relativeCreated = (t - _start_time) * 1000.0
@@ -102,8 +114,18 @@ class LogRecord:
         self.process = os.getpid()
         self.thread = 0
 
+    def __getattr__(self, name):
+        if name == 'message':
+            return self.getMessage()
+        raise AttributeError(name)
+
     def getMessage(self):
-        return self.message
+        msg = str(self.msg)
+        if self.args:
+            if len(self.args) == 1 and isinstance(self.args[0], dict):
+                return _fmt_map(msg, self.args[0])
+            return msg % tuple(self.args)
+        return msg
 
 
 class Formatter:
@@ -129,22 +151,23 @@ class Formatter:
     def format(self, record):
         if record.exc_info and not record.exc_text:
             record.exc_text = self.formatException(record.exc_info)
+        record.message = record.getMessage()
         vals = dict(vars(record))
         vals.update({
             'message': record.message,
             'levelname': record.levelname,
-            'levelno': str(record.levelno),
+            'levelno': record.levelno,
             'asctime': self.formatTime(record),
             'module': record.module,
             'filename': record.filename,
             'pathname': record.pathname,
-            'lineno': str(record.lineno),
+            'lineno': record.lineno,
             'funcName': str(record.funcName) if record.funcName is not None else 'None',
-            'created': str(record.created),
-            'relativeCreated': str(record.relativeCreated),
-            'msecs': '%03d' % record.msecs,
-            'process': str(record.process),
-            'thread': str(record.thread),
+            'created': record.created,
+            'relativeCreated': record.relativeCreated,
+            'msecs': record.msecs,
+            'process': record.process,
+            'thread': record.thread,
             'exc_text': record.exc_text or '',
             'stack_info': record.stack_info or '',
         })
@@ -162,13 +185,24 @@ class Handler:
     def setFormatter(self, f):
         self.formatter = f
     def setLevel(self, lv):
-        self.level = lv
+        self.level = _checkLevel(lv)
     def format(self, record):
         f = self.formatter if self.formatter is not None else _default_formatter
         return f.format(record)
     def handle(self, record):
         if record.levelno >= self.level:
-            self.emit(record)
+            try:
+                self.emit(record)
+            except RecursionError:
+                raise
+            except Exception:
+                self.handleError(record)
+    def handleError(self, record):
+        # CPython：emit/格式化异常默认只打印诊断，不打断业务调用。
+        if not raiseExceptions:
+            return
+        import traceback as _traceback
+        _traceback.print_exc()
     def flush(self):
         pass
     def close(self):
@@ -386,7 +420,7 @@ class Logger:
         self.parent = None
         self.propagate = True
     def setLevel(self, lv):
-        self.level = lv
+        self.level = _checkLevel(lv)
     def addHandler(self, h):
         if h not in self.handlers:
             self.handlers.append(h)

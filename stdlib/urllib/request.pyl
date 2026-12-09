@@ -255,7 +255,7 @@ def urlcleanup():
     """Clean up temporary files from urlretrieve calls."""
     for temp_file in _url_tempfiles:
         try:
-            os.unlink(temp_file)
+            os.remove(temp_file)
         except OSError:
             pass
 
@@ -1723,8 +1723,8 @@ def url2pathname(url, *, require_scheme=False, resolve_host=False):
         url = url.replace('/', '\\')
     elif not _is_local_authority(authority, resolve_host):
         raise URLError("file:// scheme is supported only on localhost")
-    encoding = sys.getfilesystemencoding()
-    errors = sys.getfilesystemencodeerrors()
+    encoding = 'utf-8'          # 本仓 sys 无 getfilesystemencoding（io.open 同口径）
+    errors = 'surrogateescape'
     return unquote(url, encoding=encoding, errors=errors)
 
 
@@ -1736,8 +1736,8 @@ def pathname2url(pathname, *, add_scheme=False):
     """
     if os.name == 'nt':
         pathname = pathname.replace('\\', '/')
-    encoding = sys.getfilesystemencoding()
-    errors = sys.getfilesystemencodeerrors()
+    encoding = 'utf-8'
+    errors = 'surrogateescape'
     scheme = 'file:' if add_scheme else ''
     drive, root, tail = os.path.splitroot(pathname)
     if drive:

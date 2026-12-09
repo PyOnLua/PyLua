@@ -137,7 +137,7 @@ def _bits_from_half(x):
         return sign | (0x7c00 if mant == 0 else 0x7e00)
     e = exp - 1023
     if e > 15:
-        return sign | 0x7c00
+        raise OverflowError('float too large to pack with e format')
     if e >= -14:
         m = mant >> 42
         rem = mant & ((1 << 42) - 1)
@@ -148,7 +148,7 @@ def _bits_from_half(x):
             m = 0
             e = e + 1
         if e > 15:
-            return sign | 0x7c00
+            raise OverflowError('float too large to pack with e format')
         return sign | ((e + 15) << 10) | m
     shift = -14 - e
     total = 42 + shift
@@ -209,6 +209,10 @@ class _Codec:
         b = arr.tobytes()
         if size != len(b):
             raise error('float size mismatch')
+        if (code == 'f' and f == f
+                and f != float('inf') and f != float('-inf')
+                and (arr[0] == float('inf') or arr[0] == float('-inf'))):
+            raise OverflowError('float too large to pack with f format')
         if self._big == _LE:
             b = b[::-1]
         return b
@@ -239,6 +243,8 @@ class _Codec:
                         raw = raw + b'\x00' * (size - len(raw))
                     out = out + raw
                 else:
+                    if size == 0:
+                        continue  # 0p 不输出长度字节（CPython b''）
                     limit = size - 1
                     if limit < 0:
                         limit = 0
@@ -279,10 +285,13 @@ class _Codec:
         arr.frombytes(b)
         return arr[0]
 
-    def unpack(self, buf, offset):
+    def unpack(self, buf, offset, exact=False):
         if not isinstance(buf, (bytes, bytearray)):
             raise TypeError('a bytes-like object is required')
-        if offset + self.size > len(buf):
+        if exact:
+            if len(buf) != self.size:
+                raise error('unpack requires a buffer of %d bytes' % (self.size,))
+        elif offset + self.size > len(buf):
             raise error('unpack requires a buffer of %d bytes' % (self.size,))
         out = []
         pos = offset
@@ -293,6 +302,9 @@ class _Codec:
             if code == 's':
                 out.append(bytes(buf[pos:pos + size]))
             elif code == 'p':
+                if size == 0:
+                    out.append(b'')
+                    continue
                 ln = buf[pos]
                 if ln > size - 1:
                     ln = size - 1
@@ -322,7 +334,7 @@ class Struct:
         return self._c.pack(values)
 
     def unpack(self, buffer):
-        return self._c.unpack(buffer, 0)
+        return self._c.unpack(buffer, 0, True)
 
     def pack_into(self, buffer, offset, *values):
         if not isinstance(buffer, bytearray):
@@ -367,11 +379,11 @@ def pack_into(format, buffer, offset, *values):
 
 
 def unpack(format, buffer):
-    return _Codec(format).unpack(buffer, 0)
+    return Struct(format).unpack(buffer)
 
 
 def unpack_from(format, buffer, offset=0):
-    return _Codec(format).unpack(buffer, offset)
+    return Struct(format).unpack_from(buffer, offset)
 
 
 def iter_unpack(format, buffer):

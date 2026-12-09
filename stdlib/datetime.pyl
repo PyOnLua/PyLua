@@ -135,9 +135,9 @@ def _strftime(fmt, y, mo, d, h, mi, s, us, tz):
     # 日期/时间分量交 _time.strftime；%f/%z/%Z 在脚本层替换（libc 不支持或
     # 对 naive 有本地偏移歧义）。
     days = _days_from_civil(y, mo, d)
-    # Python 的 tm_wday 以周一为 0；libc strftime 以周日为 0——交给 _time.strftime
-    # 前 +1（%a/%A/%w 等按 C 约定取 tm_wday）。
-    tup = (y, mo, d, h, mi, s, (days + 4) % 7,
+    # Python 的 tm_wday 以周一为 0；time.strftime 会统一转成 libc 约定，
+    # 这里保持 Python 约定。
+    tup = (y, mo, d, h, mi, s, (days + 3) % 7,
            days - _days_from_civil(y, 1, 1) + 1, -1)
     out = ''
     seg = ''
@@ -225,10 +225,23 @@ class timedelta:
         us = ((weeks * 604800 + days * 86400 + hours * 3600 +
                minutes * 60 + seconds) * 1000000 +
               milliseconds * 1000 + microseconds)
+        if isinstance(us, float):
+            if us != us or us == float('inf') or us == float('-inf'):
+                raise OverflowError('date value out of range')
+            # CPython：总微秒按 round-half-even 取整，字段恒为 int。
+            f = int(us)
+            r = us - f
+            if r > 0.5 or (r == 0.5 and f % 2 != 0):
+                f = f + 1
+            elif r < -0.5 or (r == -0.5 and f % 2 != 0):
+                f = f - 1
+            us = f
         self._us = us
         self.days = us // _US_DAY
         self.seconds = (us // 1000000) % 86400
         self.microseconds = us % 1000000
+    def __bool__(self):
+        return self._us != 0
     def total_seconds(self):
         return self._us / 1000000
     def _mk(us):
@@ -264,6 +277,25 @@ class timedelta:
         if isinstance(other, timedelta):
             return self._us // other._us
         return timedelta._mk(self._us // other)
+    def __truediv__(self, other):
+        if isinstance(other, timedelta):
+            return self._us / other._us
+        v = self._us / other
+        f = int(v)
+        r = v - f
+        if r > 0.5 or (r == 0.5 and f % 2 != 0):
+            f = f + 1
+        elif r < -0.5 or (r == -0.5 and f % 2 != 0):
+            f = f - 1
+        return timedelta._mk(f)
+    def __mod__(self, other):
+        if isinstance(other, timedelta):
+            return timedelta._mk(self._us % other._us)
+        return NotImplemented
+    def __divmod__(self, other):
+        if isinstance(other, timedelta):
+            return (self._us // other._us, timedelta._mk(self._us % other._us))
+        return NotImplemented
     def __eq__(self, other):
         return isinstance(other, timedelta) and self._us == other._us
     def __hash__(self):
@@ -300,6 +332,12 @@ class timedelta:
         if not parts:
             return 'datetime.timedelta(0)'
         return 'datetime.timedelta(' + ', '.join(parts) + ')'
+
+
+timedelta.min = timedelta(days=-999999999)
+timedelta.max = timedelta(days=999999999, hours=23, minutes=59, seconds=59,
+                          microseconds=999999)
+timedelta.resolution = timedelta(microseconds=1)
 
 
 class tzinfo:

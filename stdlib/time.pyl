@@ -107,13 +107,15 @@ def gmtime(secs=None):
 
 
 def mktime(t):
-    return _time.mktime(_as_seq(t))
+    return float(_time.mktime(_as_seq(t)))
 
 
 def strftime(format, t=None):
-    if t is None:
-        return _time.strftime(format, _time.localtime())
-    return _time.strftime(format, _as_seq(t))
+    # 原生 strftime 按 C 的 tm_wday（0=周日）解释；Python 元组是 0=周一。
+    src = _time.localtime() if t is None else _as_seq(t)
+    seq = list(src)
+    seq[6] = (seq[6] + 1) % 7
+    return _time.strftime(format, tuple(seq))
 
 
 _DAY_ABBR = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
