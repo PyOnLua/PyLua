@@ -1,0 +1,32 @@
+# 705_stdlib_round8 —— asyncio.sock_recv 取消后已读字节不丢失
+# 场景：recv 已在内核挂起 → 取消 → 对端发送 → 完成包带数据返回；下一次 recv
+# 必须立即拿到该数据（旧实现完成包静默丢弃，数据永久丢失）。
+import asyncio
+
+async def main():
+    lfd, port = asyncio.start_server(0)
+    cfd = await asyncio.open_connection('127.0.0.1', port)
+    afd = await asyncio.sock_accept(lfd)
+
+    t = asyncio.create_task(asyncio.sock_recv(cfd, 100))
+    await asyncio.sleep(0)          # 让 recv 注册进原生等待
+    t.cancel()
+    got = None
+    try:
+        got = await t
+    except asyncio.CancelledError:
+        got = None
+
+    if got is None:
+        # 取消之后对端才发数据：完成包到达时 fut 已取消，数据应被暂存
+        await asyncio.sock_sendall(afd, b'hello')
+        got = await asyncio.wait_for(asyncio.sock_recv(cfd, 100), 1.0)
+
+    asyncio.sock_close(afd)
+    asyncio.sock_close(cfd)
+    return got
+
+res = asyncio.run(main())
+print('cancel leftover:', res)
+assert res == b'hello'
+print('round8 ok')
