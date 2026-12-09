@@ -1,0 +1,7 @@
+bump: 5 8
+acc: 1999000
+barrier: [299, 300]
+shadow len: 99
+shadow lookup: True
+del global: 2
+709 ok

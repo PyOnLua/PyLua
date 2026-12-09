@@ -1,0 +1,67 @@
+# 709_global_ic —— SETGLOBAL 内联缓存（写槽直写 + 新键/内置遮蔽失效 + 屏障）
+import gc
+
+G = 0
+def bump(n):
+    global G
+    for i in range(n):
+        G += 1
+    return G
+
+print('bump:', bump(5), bump(3))
+assert G == 8
+
+def getg():
+    return G
+assert getg() == 8
+
+# 同键反复写：IC 命中路径（含频繁 GC 触发）
+acc = 0
+def add(x):
+    global acc
+    acc = acc + x
+for i in range(2000):
+    add(i)
+print('acc:', acc)
+assert acc == 2000 * 1999 // 2
+
+# 写入年轻对象到老环境字典：直写路径必须走写屏障（major 后值仍可活）
+L = None
+def setl(v):
+    global L
+    L = v
+for i in range(300):
+    setl([i, i + 1])
+gc.collect()
+print('barrier:', L)
+assert L == [299, 300]
+
+# 新键遮蔽 builtins：SETGLOBAL 建键后 GETGLOBAL 的 builtins 值缓存必须失效
+real_len = len
+def use_len():
+    return len([1, 2, 3])
+assert use_len() == 3
+def shadow():
+    global len
+    len = 99
+shadow()
+print('shadow len:', len)
+assert len == 99 and real_len([1, 2]) == 2
+try:
+    use_len()
+    blocked = False
+except TypeError:
+    blocked = True
+print('shadow lookup:', blocked)
+assert blocked
+
+# 删除新键后回到 builtins（若引擎支持 del 全局名；失败则跳过）
+try:
+    del len
+    after_del = real_len([1, 2])
+    print('del global:', after_del)
+    assert after_del == 2
+except (NameError, SyntaxError):
+    print('del global: unsupported')
+
+print('709 ok')
