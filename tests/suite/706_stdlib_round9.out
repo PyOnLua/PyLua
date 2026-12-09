@@ -15,4 +15,5 @@ pathlib extra: True False True a.txt True True
 pathlib walk: [('.', ['a.txt'])]
 keyword lazy: True True
 zipfile stream: 1000000 True
+codec fallback: '' '' b''
 round9 ok

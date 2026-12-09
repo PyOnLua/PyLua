@@ -212,4 +212,13 @@ print('zipfile stream:', len(got), got == payload)
 assert len(got) == len(payload) and got == payload
 shutil.rmtree(td, ignore_errors=True)
 
+# ---- codec：surrogatepass/backslashreplace 按 ignore（不再 bad errors value）----
+sp = b'\xff'.decode('utf-8', 'surrogatepass')
+br = b'\xff'.decode('utf-8', 'backslashreplace')
+enc = 'é'.encode('ascii', 'backslashreplace')
+print('codec fallback:', repr(sp), repr(br), repr(enc))
+assert sp == '' and br == ''
+assert enc == b''
+
 print('round9 ok')
+
