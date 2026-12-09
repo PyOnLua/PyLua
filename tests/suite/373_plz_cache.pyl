@@ -27,14 +27,19 @@ def try_import(name):
 
 
 # ---- ① 归档原地更新：同一条目名，内容换成无效的 .pil ----
+# 测试隔离（2026-12-09）：导入期间把 sys.path 收敛为只含本用例归档。同进程前序用例
+# 若留下含 testext.pil 的目录/归档（如 append "build"），"陈旧归档"步骤会解析到合法
+# 模块而假通过（分片/顺序相关 → 间歇 FAIL）。结束后恢复快照，等价于不污染后续用例。
+path_saved = list(sys.path)
 Z1 = BASE + '/lib.plz'
 with zipfile.ZipFile(Z1, 'w') as z:
     z.writestr('testext.pil', good, zipfile.ZIP_DEFLATED)
-sys.path.append(Z1)
+sys.path[:] = [Z1]
 print('fresh:', try_import('testext'))
 sys.modules.pop('testext', None)
 with zipfile.ZipFile(Z1, 'w') as z:
     z.writestr('testext.pil', b'not a loadable library', zipfile.ZIP_DEFLATED)
+sys.path[:] = [Z1]
 print('stale:', try_import('testext'))
 
 # ---- ② 条目名穿越：fs::path(缓存目录) / "盘符绝对路径" 整体替换，文件落到缓存目录之外 ----
@@ -42,5 +47,6 @@ evil_a = cwd + '\\' + BASE.replace('/', '\\') + '\\out\\evil_a'
 Z2 = BASE + '/slip_a.plz'
 with zipfile.ZipFile(Z2, 'w') as z:
     z.writestr(evil_a + '.pil', good)
-sys.path.append(Z2)
+sys.path[:] = [Z2]
 print('drive:', try_import(evil_a), os.path.exists(OUT + '/evil_a.pil'))
+sys.path[:] = path_saved
