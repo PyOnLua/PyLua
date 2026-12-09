@@ -1,0 +1,18 @@
+re subclasses: True Xbc ['a', 'a'] True
+typing unions: 2 2 2
+TypeAliasType: A True
+annotationlib type params: True True
+dataclass frozen: F(x=1, y=2) True
+dataclass frozen assign: True
+dataclass kw_only: K(a=1, b=0)
+dataclass order: True True
+dataclass field opts: Fi(a=0, c=2) True 0
+dataclass slots placeholder: ('a',)
+extended interp: /srv/x /srv/x/y $5
+extended missing: True
+asyncio primitives: ('woke', [1, 2], True, False, (2, True, 1, 2), 1, 'cond')
+pathlib extra: True False True a.txt True True
+pathlib walk: [('.', ['a.txt'])]
+keyword lazy: True True
+zipfile stream: 1000000 True
+round9 ok

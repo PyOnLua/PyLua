@@ -176,6 +176,41 @@ static Value zn_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(out);
 }
 
+// 流式解压缓冲：不按中央目录声明的 usize 预分配，按实际解出字节增长，
+// 总量仍受 ZIP_ENTRY_MAX 限制（防"声明 256MB、实际 1KB"的分配放大）。
+struct ZipDynBuf {
+  char* p = nullptr;
+  size_t len = 0;
+  size_t cap = 0;
+  ~ZipDynBuf() {
+    free(p);
+    p = nullptr;  // R12：规范 §8 释放后置空
+  }
+};
+
+static size_t zip_dyn_write(void* op, mz_uint64, const void* buf, size_t n) {
+  ZipDynBuf* b = (ZipDynBuf*)op;
+  if (n > ZIP_ENTRY_MAX || b->len + n > ZIP_ENTRY_MAX) return 0;
+  size_t need = b->len + n;
+  if (need > b->cap) {
+    size_t nc = b->cap ? b->cap : 65536;
+    while (nc < need) {
+      nc *= 2;
+      if (nc > ZIP_ENTRY_MAX) {
+        nc = ZIP_ENTRY_MAX;
+        break;
+      }
+    }
+    char* np = (char*)realloc(b->p, nc);
+    if (!np) return 0;
+    b->p = np;
+    b->cap = nc;
+  }
+  if (n) memcpy(b->p + b->len, buf, n);
+  b->len += n;
+  return n;
+}
+
 // 按索引提取条目（重复名/按 ZipInfo 精确抽取共用；越界返回 None）
 static Value read_entry_at(VM& vm, mz_zip_archive* arc, const char* zip_path, int64_t idx) {
   mz_uint n = mz_zip_reader_get_num_files(arc);
@@ -189,18 +224,20 @@ static Value read_entry_at(VM& vm, mz_zip_archive* arc, const char* zip_path, in
     pyl_error(vm, EXC_VALUE, "zip: entry '%s' in '%s' too large (%llu bytes, limit %llu)",
               st.m_filename, zip_path, (unsigned long long)st.m_uncomp_size,
               (unsigned long long)ZIP_ENTRY_MAX);
-  uint32_t len = (uint32_t)st.m_uncomp_size;
   // 非空条目必须有压缩数据：miniz 对 comp_size==0 直接返回成功且不写缓冲，
   // gc_alloc 不清零——否则会把未初始化堆内存当内容交给脚本。
   if (st.m_comp_size == 0 && st.m_uncomp_size > 0)
     pyl_error(vm, EXC_VALUE, "zip: entry '%s' in '%s' has no compressed data", st.m_filename, zip_path);
+  ZipDynBuf db;
+  CxxGuard<ZipDynBuf> gdb(vm, &db);
+  if (!mz_zip_reader_extract_to_callback(arc, (mz_uint)idx, zip_dyn_write, &db, 0))
+    pyl_error(vm, EXC_VALUE, "zip: extract failed for '%s' in '%s' (%s)", st.m_filename, zip_path,
+              mz_zip_get_error_string(mz_zip_get_last_error(arc)));
+  uint32_t len = (uint32_t)db.len;
   Bytes* b = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + len);
   b->len = len;
   b->hash = 0;  // 先清字段（gc_alloc 不清零）
-  if (len) memset(b->data, 0, len);  // 纵深防御：不把未初始化字节交给脚本
-  if (!mz_zip_reader_extract_to_mem(arc, (mz_uint)idx, b->data, st.m_uncomp_size, 0))
-    pyl_error(vm, EXC_VALUE, "zip: extract failed for '%s' in '%s' (%s)", st.m_filename, zip_path,
-              mz_zip_get_error_string(mz_zip_get_last_error(arc)));
+  if (len) memcpy(b->data, db.p, len);
   b->hash = 0;
   return v_ptrv(b);
 }

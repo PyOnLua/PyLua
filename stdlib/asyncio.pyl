@@ -452,6 +452,301 @@ def create_task(coro, *, name=None):
         raise RuntimeError('no running event loop')
     return Task(coro, loop=loop)
 
+# ---------- locks.py / queues.py：单线程协作式原语 ----------
+# 本 VM 的 asyncio 是单线程协作调度；这些原语是事件循环内的同步/排队语义
+# （不是 OS 线程锁——跨 VM 线程请用 threads.channel）。
+class Event:
+    def __init__(self):
+        self._value = False
+        self._waiters = []
+
+    def is_set(self):
+        return self._value
+
+    def set(self):
+        if self._value:
+            return
+        self._value = True
+        waiters = self._waiters
+        self._waiters = []
+        for f in waiters:
+            if not f.done():
+                f.set_result(True)
+
+    def clear(self):
+        self._value = False
+
+    async def wait(self):
+        if self._value:
+            return True
+        fut = get_event_loop().create_future()
+        self._waiters.append(fut)
+        try:
+            await fut
+        finally:
+            try:
+                self._waiters.remove(fut)
+            except ValueError:
+                pass
+        return True
+
+
+class Lock:
+    def __init__(self):
+        self._locked = False
+        self._waiters = []
+
+    def locked(self):
+        return self._locked
+
+    async def acquire(self):
+        if not self._locked:
+            self._locked = True
+            return True
+        fut = get_event_loop().create_future()
+        self._waiters.append(fut)
+        try:
+            await fut
+        except CancelledError:
+            # release() 已把所有权交接给本 fut：取消也要把锁交出去
+            if getattr(fut, '_lock_granted', False):
+                self.release()
+            raise
+        return True
+
+    def release(self):
+        if not self._locked:
+            raise RuntimeError('Lock is not acquired.')
+        while self._waiters:
+            fut = self._waiters.pop(0)
+            if not fut.done():
+                fut._lock_granted = True
+                fut.set_result(True)   # 所有权直接交接，_locked 保持 True
+                return
+        self._locked = False
+
+    async def __aenter__(self):
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, *exc):
+        self.release()
+        return False
+
+
+class Semaphore:
+    def __init__(self, value=1):
+        if value < 0:
+            raise ValueError('Semaphore initial value must be >= 0')
+        self._value = value
+        self._waiters = []
+
+    def locked(self):
+        return self._value == 0
+
+    async def acquire(self):
+        while self._value <= 0:
+            fut = get_event_loop().create_future()
+            self._waiters.append(fut)
+            try:
+                await fut
+            except CancelledError:
+                if getattr(fut, '_sem_granted', False):
+                    self.release()
+                raise
+        self._value -= 1
+        return True
+
+    def release(self):
+        self._value += 1
+        while self._waiters:
+            fut = self._waiters.pop(0)
+            if not fut.done():
+                fut._sem_granted = True
+                fut.set_result(True)
+                return
+
+    async def __aenter__(self):
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, *exc):
+        self.release()
+        return False
+
+
+class BoundedSemaphore(Semaphore):
+    def __init__(self, value=1):
+        Semaphore.__init__(self, value)
+        self._initial = value
+
+    def release(self):
+        if self._value >= self._initial:
+            raise ValueError('BoundedSemaphore released too many times')
+        Semaphore.release(self)
+
+
+class Condition:
+    def __init__(self, lock=None):
+        self._lock = lock if lock is not None else Lock()
+        self._waiters = []
+
+    def locked(self):
+        return self._lock.locked()
+
+    async def acquire(self):
+        return await self._lock.acquire()
+
+    def release(self):
+        self._lock.release()
+
+    async def __aenter__(self):
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, *exc):
+        self.release()
+        return False
+
+    async def wait(self):
+        fut = get_event_loop().create_future()
+        self._waiters.append(fut)
+        self.release()
+        try:
+            await fut
+        finally:
+            try:
+                self._waiters.remove(fut)
+            except ValueError:
+                pass
+            await self.acquire()
+        return True
+
+    def notify(self, n=1):
+        count = 0
+        while self._waiters and count < n:
+            fut = self._waiters.pop(0)
+            if not fut.done():
+                fut.set_result(True)
+                count += 1
+
+    def notify_all(self):
+        self.notify(len(self._waiters))
+
+
+class QueueEmpty(Exception):
+    pass
+
+
+class QueueFull(Exception):
+    pass
+
+
+class Queue:
+    def __init__(self, maxsize=0):
+        self._maxsize = maxsize
+        self._queue = []
+        self._getters = []
+        self._putters = []
+        self._unfinished = 0
+        self._joiners = []
+
+    def qsize(self):
+        return len(self._queue)
+
+    def empty(self):
+        return not self._queue
+
+    def full(self):
+        return self._maxsize > 0 and len(self._queue) >= self._maxsize
+
+    def _wake(self, waiters):
+        while waiters:
+            fut = waiters.pop(0)
+            if not fut.done():
+                fut.set_result(True)
+                return
+
+    def put_nowait(self, item):
+        if self.full():
+            raise QueueFull
+        self._put(item)
+        self._unfinished += 1
+        self._wake(self._getters)
+
+    async def put(self, item):
+        while self.full():
+            fut = get_event_loop().create_future()
+            self._putters.append(fut)
+            try:
+                await fut
+            except CancelledError:
+                self._wake(self._putters)
+                raise
+        self.put_nowait(item)
+
+    def get_nowait(self):
+        if not self._queue:
+            raise QueueEmpty
+        item = self._get()
+        self._wake(self._putters)
+        return item
+
+    async def get(self):
+        while not self._queue:
+            fut = get_event_loop().create_future()
+            self._getters.append(fut)
+            try:
+                await fut
+            except CancelledError:
+                self._wake(self._getters)
+                raise
+        return self.get_nowait()
+
+    def task_done(self):
+        if self._unfinished <= 0:
+            raise ValueError('task_done() called too many times')
+        self._unfinished -= 1
+        if self._unfinished == 0:
+            for f in self._joiners:
+                if not f.done():
+                    f.set_result(True)
+            self._joiners = []
+
+    async def join(self):
+        if self._unfinished == 0:
+            return
+        fut = get_event_loop().create_future()
+        self._joiners.append(fut)
+        await fut
+
+    def __repr__(self):
+        return '<%s maxsize=%d>' % (type(self).__name__, self._maxsize)
+
+    # 子类钩子
+    def _put(self, item):
+        self._queue.append(item)
+
+    def _get(self):
+        return self._queue.pop(0)
+
+
+class LifoQueue(Queue):
+    def _put(self, item):
+        self._queue.append(item)
+
+    def _get(self):
+        return self._queue.pop()
+
+
+class PriorityQueue(Queue):
+    def _put(self, item):
+        heapq.heappush(self._queue, item)
+
+    def _get(self):
+        return heapq.heappop(self._queue)
+
+
 # ---------- tasks.sleep（3.12 同构：timer → _set_result_unless_cancelled）----------
 async def sleep(delay, result=None):
     loop = get_event_loop()

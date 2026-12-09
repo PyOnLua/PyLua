@@ -299,6 +299,17 @@ def get_annotations(obj, *, globals=None, locals=None, eval_str=False, format=Fo
         return dict(ann)
     if globals is None:
         globals = ForwardRef('')._own_globals(obj)
+    tparams = getattr(obj, '__type_params__', None)
+    if tparams:
+        # PEP 695：泛型函数/类的注解里可以直接引用类型参数（T）
+        extra = {}
+        for tp in tparams:
+            n = getattr(tp, '__name__', None)
+            if n:
+                extra[n] = tp
+        if extra:
+            globals = dict(globals or {})
+            globals.update(extra)
     if locals is None and isinstance(obj, type):
         locals = dict(vars(obj))  # CPython：类注解求值缺省带类命名空间
     if locals:

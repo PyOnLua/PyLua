@@ -10,7 +10,7 @@ __all__ = ['Error', 'NoSectionError', 'DuplicateSectionError',
            'DuplicateOptionError', 'NoOptionError', 'InterpolationError',
            'InterpolationMissingOptionError', 'InterpolationSyntaxError',
            'MissingSectionHeaderError', 'ParsingError', 'RawConfigParser',
-           'ConfigParser', 'BasicInterpolation']
+           'ConfigParser', 'BasicInterpolation', 'ExtendedInterpolation']
 
 _UNSET = object()
 
@@ -175,6 +175,65 @@ class BasicInterpolation:
                 continue
             raise InterpolationSyntaxError(
                 option, section, "'%%' must be followed by '%%' or '(' in %r" % (value,))
+        return ''.join(out)
+
+
+class ExtendedInterpolation:
+    """`${option}` / `${section:option}` 插值（CPython ExtendedInterpolation 子集）。
+
+    与 BasicInterpolation 不同，`$` 是转义符：`$$` 表示字面 `$`，其余 `$` 后必须
+    是 `{name}`；未闭合/空名报 InterpolationSyntaxError，查不到报 MissingOption。
+    """
+    def before_get(self, parser, section, option, value, defaults):
+        return self._interpolate(parser, section, option, value, defaults, 0)
+
+    def _lookup(self, parser, section, defaults, name):
+        if ':' in name:
+            sec, opt = name.split(':', 1)
+            tab = parser._sections.get(sec)
+            if tab is None:
+                return None
+            return tab.get(parser.optionxform(opt))
+        v = defaults.get(name)
+        if v is None:
+            v = parser._defaults.get(name)
+        return v
+
+    def _interpolate(self, parser, section, option, value, defaults, depth):
+        if depth > _MAX_INTERPOLATION_DEPTH:
+            raise InterpolationSyntaxError(
+                option, section, 'Interpolation depth exceeded in %r' % (value,))
+        out = []
+        i = 0
+        n = len(value)
+        while i < n:
+            ch = value[i]
+            if ch != '$':
+                out.append(ch)
+                i += 1
+                continue
+            if i + 1 < n and value[i + 1] == '$':
+                out.append('$')
+                i += 2
+                continue
+            if i + 1 >= n or value[i + 1] != '{':
+                raise InterpolationSyntaxError(
+                    option, section, "'$' must be followed by '$' or '{' in %r"
+                    % (value,))
+            j = value.find('}', i + 2)
+            if j < 0:
+                raise InterpolationSyntaxError(
+                    option, section, "unterminated '${' in %r" % (value,))
+            name = value[i + 2:j]
+            if not name:
+                raise InterpolationSyntaxError(
+                    option, section, 'empty interpolation key in %r' % (value,))
+            raw = self._lookup(parser, section, defaults, name)
+            if raw is None:
+                raise InterpolationMissingOptionError(option, section, value, name)
+            out.append(self._interpolate(parser, section, option, raw, defaults,
+                                         depth + 1))
+            i = j + 1
         return ''.join(out)
 
 
