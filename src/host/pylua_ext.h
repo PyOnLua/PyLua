@@ -311,6 +311,14 @@ struct pyl_ApiV1 {
   // str = 字节数（O(1)）；u32str = 现算（O(码点数)）；非文本 *err=1 且返回 -1（同 len 口径）。
   // ⚠ 旧 host 的表没有该槽：使用它的插件须与本 host 同源构建（版本号无法区分此追加）。
   int64_t   (*byte_len)(pyl_vm*, pyl_value, int* err);
+
+  // ---- v8 同版本表尾追加（2 槽）：临时句柄的帧内水位 ----
+  // 批量取行/长循环里 new_* 的返回值都是本帧临时句柄（整帧存活、逐轮累积成根）。
+  // temp_mark 记当前水位；temp_release(mark) 释放该水位之后的全部临时句柄——其
+  // pyl_value 立即失效（不得再用）。要跨轮/跨调用保留的值先 handle_retain(_slot)。
+  // ⚠ 旧 host 的表没有这两个槽：使用它的插件须与本 host 同源构建。
+  uint32_t  (*temp_mark)(pyl_vm*);
+  void      (*temp_release)(pyl_vm*, uint32_t mark);
 };
 
 #ifdef __cplusplus
