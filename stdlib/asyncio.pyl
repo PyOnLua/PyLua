@@ -586,6 +586,10 @@ async def shield(aw):
 _AIO_REG = {}
 # v6：就绪登记 token → (callback, args)（add_reader/add_writer 经 __aio_watch 登记）
 _WATCHES = {}
+# 取消读的补偿：等待方取消后完成包仍可能带着已从内核取走的数据（或 EOF），
+# 按 fd 暂存，下一次 sock_recv 先消费，避免取消一次读吃掉后续字节。
+_RECV_LEFT = {}
+_RECV_EOF = set()
 
 def _aio_dispatch(ev):
     tok, st, payload = ev[0], ev[1], ev[2]
@@ -601,11 +605,16 @@ def _aio_dispatch(ev):
     ent = _AIO_REG.pop(tok, None)
     if ent is None:
         return                                # close 触发的取消完成：丢弃
-    fut, kind = ent[0], ent[1]
+    fut, kind, fd = ent[0], ent[1], ent[2]
     if fut.done():
         if kind == 'accept' and st == 0:
             __net_close(int(payload.decode()))
-        return                                # 等待方已取消/终结：完成包静默丢弃（旧版 set_result 抛 already done 崩循环）
+        elif kind == 'recv' and fd is not None:
+            if st == 1:
+                _RECV_EOF.add(fd)
+            elif st == 0 and payload:
+                _RECV_LEFT[fd] = _RECV_LEFT.get(fd, b'') + payload
+        return                                # 等待方已取消/终结：完成包不再 set_result
     if st == 2:
         fut.set_exception(OSError(payload))
     elif st == 1:
@@ -618,13 +627,15 @@ def _aio_dispatch(ev):
         fut.set_result(payload)               # connect:b'' / recv:bytes（v0.10）
 
 def sock_close(fd):
+    _RECV_LEFT.pop(fd, None)
+    _RECV_EOF.discard(fd)
     __net_close(fd)
 
-def _aio_wait(tok, kind):
+def _aio_wait(tok, kind, fd=None):
     """aio 完成令牌登记 + 返回挂起 Future（connect/recv/send/accept 四路共用；
     native 侧完成后经 _aio_complete 按 st/kind 落值或置 OSError）"""
     fut = get_event_loop().create_future()
-    _AIO_REG[tok] = (fut, kind)
+    _AIO_REG[tok] = (fut, kind, fd)
     return fut
 
 async def open_connection(host, port):
@@ -640,8 +651,17 @@ async def open_connection(host, port):
 
 async def sock_recv(fd, maxlen=65536):
     """接收一次（完成时返回 bytes；EOF 返回 b''）"""
+    if fd in _RECV_EOF:
+        return b''
+    buf = _RECV_LEFT.get(fd)
+    if buf:
+        if len(buf) <= maxlen:
+            del _RECV_LEFT[fd]
+            return buf
+        _RECV_LEFT[fd] = buf[maxlen:]
+        return buf[:maxlen]
     tok = __net_recv(fd, maxlen)
-    return await _aio_wait(tok, 'recv')
+    return await _aio_wait(tok, 'recv', fd)
 
 async def sock_sendall(fd, data):
     """全部发出（IOCP WSASend 全量重叠 / POSIX 先同步试发+残余 watch）；
