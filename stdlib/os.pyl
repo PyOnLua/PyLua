@@ -10,10 +10,83 @@ from _os import (getenv, sep, system, remove, getcwd, listdir, mkdir, rmdir,
                  rename, getpid, chdir, utime, environ, name, pathsep,
                  curdir, pardir, SEEK_SET, SEEK_CUR, SEEK_END, islink,
                  makedirs, chmod, access, strerror, cpu_count,
-                 urandom, F_OK, X_OK, W_OK, R_OK,
+                 urandom, F_OK, X_OK, W_OK, R_OK, putenv, unsetenv,
                  open, close, read, write, lseek, fdopen,
                  O_RDONLY, O_WRONLY, O_RDWR, O_APPEND, O_CREAT, O_TRUNC,
                  O_EXCL, O_BINARY, O_TEXT)
+
+
+class _Environ(dict):
+    """os.environ：写操作同步进程环境（CPython _Environ 语义）。
+    进程启动快照来自 _os.environ；本类在 setitem/delitem 时调用 putenv/unsetenv，
+    使 os.getenv 与子进程（CreateProcess/execve 未显式给 env 时）看到新值。"""
+
+    def __setitem__(self, key, value):
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise TypeError('str expected, not %s' % (type(key).__name__,))
+        putenv(key, value)
+        dict.__setitem__(self, key, value)
+
+    def __delitem__(self, key):
+        if not dict.__contains__(self, key):
+            raise KeyError(key)
+        unsetenv(key)
+        dict.__delitem__(self, key)
+
+    def pop(self, key, *default):
+        if dict.__contains__(self, key):
+            v = dict.__getitem__(self, key)
+            self.__delitem__(key)
+            return v
+        if default:
+            return default[0]
+        raise KeyError(key)
+
+    def popitem(self):
+        if not self:
+            raise KeyError('popitem(): dictionary is empty')
+        k = list(self.keys())[0]
+        return (k, self.pop(k))
+
+    def setdefault(self, key, default=''):
+        if dict.__contains__(self, key):
+            return dict.__getitem__(self, key)
+        self[key] = default
+        return default
+
+    def clear(self):
+        for k in list(self.keys()):
+            self.__delitem__(k)
+
+    def update(self, other=None, **kw):
+        if other is not None:
+            if hasattr(other, 'items'):
+                for k, v in other.items():
+                    self[k] = v
+            else:
+                for k, v in other:
+                    self[k] = v
+        for k in kw:
+            self[k] = kw[k]
+
+    def copy(self):
+        return dict(self)
+
+    def encodekey(self, key):
+        return key
+
+    def encodevalue(self, value):
+        return value
+
+    def decodekey(self, key):
+        return key
+
+    def decodevalue(self, value):
+        return value
+
+
+environ = _Environ(environ)
+
 # prelude 挂到内核上的 os.stat 形状层（stat_result 类 + 包装函数）
 stat = _os.stat
 stat_result = _os.stat_result

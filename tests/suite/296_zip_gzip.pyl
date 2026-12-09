@@ -22,7 +22,8 @@ with zipfile.ZipFile(zp) as z:
     print(info_s.compress_type == zipfile.ZIP_STORED, info_d.compress_type == zipfile.ZIP_DEFLATED)
     print(info_d.compress_size < info_d.file_size)
     dt = info_s.date_time
-    print(2020 <= dt[0] <= 2100, 1 <= dt[1] <= 12, 1 <= dt[2] <= 31, 0 <= dt[3] <= 23)
+    # CPython：writestr(str) 用 ZipInfo 默认 date_time=(1980,1,1,0,0,0)
+    print(1980 <= dt[0] <= 2100, 1 <= dt[1] <= 12, 1 <= dt[2] <= 31, 0 <= dt[3] <= 23)
     print(z.read('s.txt'), z.read('sub/f.dat'))
 
 # zipfile：显式 compression=DEFLATED 传播到 write()

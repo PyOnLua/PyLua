@@ -54,8 +54,10 @@ class AESGCMSIV:
         if len(nonce) != NONCE_SIZE:
             raise ValueError('nonce must be 12 bytes')
         _check_bytes(ciphertext, 'ciphertext')
-        if len(ciphertext) < TAG_SIZE:
-            raise ValueError('ciphertext must be at least 16 bytes')
+        # cryptography 对短于 tag 的输入抛 InvalidTag（不是 ValueError），
+        # 且解密侧与加密侧同受明文上限约束（含 tag）。
+        if len(ciphertext) < TAG_SIZE or len(ciphertext) > _MAX_PLAINTEXT + TAG_SIZE:
+            raise InvalidTag('ciphertext length out of range')
         _check_bytes(aad, 'aad')
         if len(aad) > _MAX_AAD:
             raise ValueError('aad too large')

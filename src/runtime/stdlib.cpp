@@ -1085,6 +1085,66 @@ static Value os_getenv(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return r;
 #endif
 }
+static Value os_putenv(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  NA2();
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR) ||
+      !(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "putenv expects (str, str)");
+  Str* k = (Str*)v_ptr(ARG(0));
+  Str* v = (Str*)v_ptr(ARG(1));
+  if (k->len == 0 || memchr(k->data, '=', k->len) || memchr(k->data, '\0', k->len) ||
+      memchr(v->data, '\0', v->len))
+    pyl_error(vm, EXC_VALUE, "putenv: illegal value");
+#ifdef _WIN32
+  wchar_t* wk = pyl_u8_to_wide(k->data, k->len);
+  wchar_t* wv = pyl_u8_to_wide(v->data, v->len);
+  int ok = 0;
+  if (wk && wv) {
+    // _wputenv 同时更新 PEB 与 CRT（os.getenv 走 _wgetenv）；SetEnvironmentVariableW 只改 PEB。
+    std::wstring kv(wk);
+    kv.push_back(L'=');
+    kv.append(wv);
+    ok = _wputenv(kv.c_str()) == 0;
+  }
+  free(wk);
+  free(wv);
+  wk = nullptr;
+  wv = nullptr;
+#else
+  std::string ks(k->data, k->len), vs(v->data, v->len);
+  int ok = setenv(ks.c_str(), vs.c_str(), 1) == 0;
+#endif
+  if (!ok) pyl_error(vm, EXC_VALUE, "putenv failed");
+  return VAL_NONE;
+}
+
+static Value os_unsetenv(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)nargs;
+  NA1();
+  if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "unsetenv expects str");
+  Str* k = (Str*)v_ptr(ARG(0));
+  if (k->len == 0 || memchr(k->data, '=', k->len))
+    pyl_error(vm, EXC_VALUE, "unsetenv: illegal name");
+#ifdef _WIN32
+  wchar_t* wk = pyl_u8_to_wide(k->data, k->len);
+  int ok = 0;
+  if (wk) {
+    // CRT 语义：name= 删除变量；_wputenv 同步 PEB 与 CRT。
+    std::wstring kv(wk);
+    kv.push_back(L'=');
+    ok = _wputenv(kv.c_str()) == 0;
+  }
+  free(wk);
+  wk = nullptr;
+#else
+  std::string ks(k->data, k->len);
+  int ok = unsetenv(ks.c_str()) == 0;
+#endif
+  if (!ok) pyl_error(vm, EXC_VALUE, "unsetenv failed");
+  return VAL_NONE;
+}
 static Value os_sep(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)vm; (void)args_base; (void)nargs;
 #ifdef _WIN32
@@ -1095,8 +1155,14 @@ static Value os_sep(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 // ---- 进程执行底座 ----
 // 统一显式进程创建（Win: CreateProcessW + "cmd.exe /c"；POSIX: fork + execl(_PATH_BSHELL,"-c")——paths.h：Linux/macOS/BSD=/bin/sh、Android= /system/bin/sh、iOS 编译期拒绝），不经 C 运行库 system/popen——语义同源、进程/句柄可控。捕获用临时文件重定向（免双管道死锁；等完成读回，字节原样入 str 不转码——Windows 控制台非 UTF-8 代码页时乱码风险与 CPython 不指定encoding 时一致，文档注明）。mode 位：1=捕获 stdout 2=捕获 stderr 4=隐藏窗口（Win: CREATE_NO_WINDOW；直通+隐藏组合输出无处去=丢弃，文档注明）8=stdout→丢弃 16=stderr→丢弃返回 (rc, stdout, stderr)；未捕获流为 ''。rc：Win=退出码；POSIX=退出码（正）或 128+信号——os.system 的 POSIX wait-status 原值差异记入已知问题。
+// 子进程环境：env 为 None 时继承；否则用脚本层拼好的 "K=V" 列表整体替换。
+struct SpawnEnv {
+  bool set = false;
+  std::vector<std::string> entries;
+};
+
 static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc = nullptr,
-                           Str* errs = nullptr);
+                           Str* errs = nullptr, const SpawnEnv* env = nullptr);
 
 static Value os_system(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
@@ -1128,7 +1194,24 @@ static Value sub_spawn(VM& vm, uint32_t args_base, int nargs, Dict*) {
       pyl_error(vm, EXC_TYPE, "__sub_spawn errors must be str");
     errs = (Str*)v_ptr(ARG(3));
   }
-  return pyl_spawn_run(vm, (Str*)v_ptr(ARG(0)), mode, enc, errs);
+  SpawnEnv se;
+  CxxGuard<SpawnEnv> gse(vm, &se);
+  const SpawnEnv* envp = nullptr;
+  if (nargs >= 5 && !v_is_none(ARG(4))) {
+    if (!(v_is_ptr(ARG(4)) && v_ptr(ARG(4))->tt == T_LIST))
+      pyl_error(vm, EXC_TYPE, "__sub_spawn env must be list[str] or None");
+    List* L = (List*)v_ptr(ARG(4));
+    se.set = true;
+    for (uint32_t i = 0; i < L->size; i++) {
+      Value e = L->items[i];
+      if (!(v_is_ptr(e) && v_ptr(e)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "__sub_spawn env entries must be str");
+      Str* s = (Str*)v_ptr(e);
+      se.entries.emplace_back(s->data, s->len);
+    }
+    envp = &se;
+  }
+  return pyl_spawn_run(vm, (Str*)v_ptr(ARG(0)), mode, enc, errs, envp);
 }
 
 #ifdef _WIN32
@@ -1150,12 +1233,22 @@ struct SpawnTmp {
   }
 };
 
-static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) {
-  // 命令行 "cmd.exe /c <cmd>"（UTF-8 → UTF-16；前缀长取运行时 size——曾按字面数 12 写偏一位致 NUL 截断命令行、cmd 空跑恒 rc=0）
+static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
+                           const SpawnEnv* env) {
   int wn = MultiByteToWideChar(CP_UTF8, 0, cmd->data, (int)cmd->len + 1, nullptr, 0);
-  std::wstring line(L"cmd.exe /c ");
+  // 用系统目录下的 cmd.exe 全路径：env= 整体替换时子进程 PATH 可能没有系统目录，
+  // 靠 lpApplicationName=NULL 的搜索会失败（CPython 的 comspec 处理同因）。
+  std::wstring line;
+  wchar_t sysdir[MAX_PATH];
+  UINT sl = GetSystemDirectoryW(sysdir, MAX_PATH);
+  if (sl > 0 && sl < MAX_PATH) {
+    line.assign(sysdir, sl);
+    line += L"\\cmd.exe /c ";
+  } else {
+    line = L"cmd.exe /c ";
+  }
   CxxGuard<std::wstring> gline(vm, &line);
-  size_t plen = line.size();  // = 11
+  size_t plen = line.size();
   line.resize(plen + (size_t)wn - 1);
   MultiByteToWideChar(CP_UTF8, 0, cmd->data, (int)cmd->len + 1,
                       line.data() + plen, wn);
@@ -1189,9 +1282,37 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
   }
   // 捕获/丢弃（无 console 输出需求）或显式隐藏 → 不建新窗；纯直通 → 共享父console（CPython os.system 行为）
   DWORD flags = (use_handles || (mode & 4)) ? CREATE_NO_WINDOW : 0;
+  // 自定义环境块是 UTF-16，必须带 CREATE_UNICODE_ENVIRONMENT，否则系统按 ANSI
+  // 解释并对宽字符块报 ERROR_INVALID_PARAMETER (87)。
+  flags |= CREATE_UNICODE_ENVIRONMENT;
+  // env 给出时整体替换环境块（"K=V\0...\0\0"）；CxxGuard 管内存，含转换失败路径。
+  std::wstring envblock;
+  CxxGuard<std::wstring> genv(vm, &envblock);
+  LPVOID env_ptr = nullptr;
+  if (env && env->set) {
+    // CreateProcessW 要求环境块按名称（不区分大小写）排序。
+    std::vector<std::wstring> evs;
+    CxxGuard<std::vector<std::wstring>> gevs(vm, &evs);
+    for (const std::string& e : env->entries) {
+      wchar_t* we = pyl_u8_to_wide(e.data(), (uint32_t)e.size());
+      if (!we) pyl_error(vm, EXC_VALUE, "subprocess: bad environment entry");
+      evs.emplace_back(we);
+      free(we);
+      we = nullptr;  // R12：规范 §8 释放后置空
+    }
+    std::sort(evs.begin(), evs.end(), [](const std::wstring& a, const std::wstring& b) {
+      return _wcsicmp(a.c_str(), b.c_str()) < 0;
+    });
+    for (const std::wstring& w : evs) {
+      envblock.append(w);
+      envblock.push_back(0);
+    }
+    envblock.push_back(0);
+    env_ptr = (LPVOID)envblock.data();
+  }
   int64_t rc = -1;
   if (CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, flags,
-                     nullptr, nullptr, &si, &pi)) {
+                     env_ptr, nullptr, &si, &pi)) {
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);
@@ -1251,7 +1372,7 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
 #include <TargetConditionals.h>
 #endif
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
-static Value pyl_spawn_run(VM& vm, Str*, int64_t, Str*, Str*) {
+static Value pyl_spawn_run(VM& vm, Str*, int64_t, Str*, Str*, const SpawnEnv*) {
   pyl_error(vm, EXC_RUNTIME,
             "subprocess/os.system is not available on iOS (sandbox)");
 }
@@ -1274,7 +1395,8 @@ struct SpawnTmp {
     }
   }
 };
-static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) {
+static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
+                           const SpawnEnv* env) {
   bool useo = (mode & (1 | 8)) != 0, usee = (mode & (2 | 16)) != 0;
   SpawnTmp oo, oe;  // stdout / stderr 重定向
   CxxGuard<SpawnTmp> goo(vm, &oo), goe(vm, &oe);
@@ -1293,7 +1415,16 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs) 
   if (pid == 0) {  // 子：重定向后 exec（失败 _exit 127）
     if (useo) dup2(oo.fd, STDOUT_FILENO);
     if (usee) dup2(oe.fd, STDERR_FILENO);
-    execl(_PATH_BSHELL, "sh", "-c", cmd->data, (char*)nullptr);
+    if (env && env->set) {
+      std::vector<char*> ev;
+      ev.reserve(env->entries.size() + 1);
+      for (const std::string& e : env->entries) ev.push_back(const_cast<char*>(e.c_str()));
+      ev.push_back(nullptr);
+      char* argv[] = {(char*)"sh", (char*)"-c", cmd->data, (char*)nullptr};
+      execve(_PATH_BSHELL, argv, ev.data());
+    } else {
+      execl(_PATH_BSHELL, "sh", "-c", cmd->data, (char*)nullptr);
+    }
     _exit(127);
   }
   int status = 0;
@@ -3343,6 +3474,8 @@ void rt_register_stdlib(VM& vm) {
   // 模块名 _os（单下划线=原生内核：系统调用 + 平台常量 + os.stat 底座）
   Module* os = new_module(vm, "_os");
   mod_fn(vm, os, "getenv", os_getenv);
+  mod_fn(vm, os, "putenv", os_putenv);
+  mod_fn(vm, os, "unsetenv", os_unsetenv);
   {
     Value sep = os_sep(vm, 0, 0, nullptr);
     dict_set_str(vm, os->globals, pyl_str_c(vm, "sep"), sep);

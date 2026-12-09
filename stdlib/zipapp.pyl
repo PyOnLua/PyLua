@@ -14,11 +14,77 @@ import {module}
 {module}.{fn}()
 """
 
-shebang_encoding = 'utf-8' if sys.platform.startswith('win') else 'utf-8'
+shebang_encoding = 'utf-8'
 
 
 class ZipAppError(ValueError):
     pass
+
+
+class _RelPath:
+    """filter 回调收到的相对路径（CPython 传 PurePosixPath；本仓 pathlib 尚无
+    PurePath，提供等价的最小面：suffix/name/as_posix + str 属性转发）。"""
+
+    def __init__(self, s):
+        self._s = s
+
+    def __str__(self):
+        return self._s
+
+    def __fspath__(self):
+        return self._s
+
+    def __repr__(self):
+        return "PurePosixPath(%r)" % (self._s,)
+
+    def __eq__(self, other):
+        return str(other) == self._s
+
+    def __hash__(self):
+        return hash(self._s)
+
+    def __getattr__(self, name):
+        return getattr(self._s, name)
+
+    @property
+    def name(self):
+        return self._s.split('/')[-1]
+
+    @property
+    def suffix(self):
+        base = self.name
+        i = base.rfind('.')
+        if i <= 0:
+            return ''
+        return base[i:]
+
+    def as_posix(self):
+        return self._s
+
+
+def _is_pathlike(x):
+    return isinstance(x, str) or hasattr(x, '__fspath__')
+
+
+def _read_all(obj):
+    if _is_pathlike(obj):
+        f = open(obj, 'rb')
+        try:
+            return f.read()
+        finally:
+            f.close()
+    return obj.read()
+
+
+def _write_all(obj, data):
+    if _is_pathlike(obj):
+        f = open(obj, 'wb')
+        try:
+            f.write(data)
+        finally:
+            f.close()
+        return
+    obj.write(data)
 
 
 def _write_file_prefix(f, interpreter):
@@ -26,18 +92,36 @@ def _write_file_prefix(f, interpreter):
         f.write(b'#!' + interpreter.encode(shebang_encoding) + b'\n')
 
 
+def _strip_shebang(data):
+    if len(data) >= 2 and data[0:2] == b'#!':
+        i = data.find(b'\n')
+        return b'' if i < 0 else data[i + 1:]
+    return data
+
+
 def _copy_archive(archive, new_archive, interpreter=None):
-    with open(archive, 'rb') as src:
-        first_2 = src.read(2)
-        if first_2 == b'#!':
-            first_2 = b''
-            src.readline()
-        with open(new_archive, 'wb') as dst:
-            _write_file_prefix(dst, interpreter)
-            dst.write(first_2)
-            shutil.copyfileobj(src, dst)
+    if isinstance(new_archive, str) and os.path.exists(new_archive):
+        try:
+            if os.path.samefile(archive, new_archive):
+                raise ZipAppError("Source and target are the same file: %r"
+                                  % (new_archive,))
+        except OSError:
+            pass
+    data = _strip_shebang(_read_all(archive))
+    prefix = b''
     if interpreter:
+        prefix = b'#!' + interpreter.encode(shebang_encoding) + b'\n'
+    _write_all(new_archive, prefix + data)
+    if interpreter and isinstance(new_archive, str):
         os.chmod(new_archive, os.stat(new_archive).st_mode | 0o111)
+
+
+def _default_target(source):
+    base = source
+    if base.endswith(os.sep) or base.endswith('/'):
+        base = base[:-1]
+    stem, ext = os.path.splitext(base)
+    return stem + '.pyz'
 
 
 def create_archive(source, target=None, interpreter=None, main=None,
@@ -50,6 +134,7 @@ def create_archive(source, target=None, interpreter=None, main=None,
     if source_is_file:
         _copy_archive(source, target, interpreter)
         return
+    source = str(source)
     if not os.path.exists(source):
         raise ZipAppError("Source does not exist")
     main_path = os.path.join(source, '__main__.py')
@@ -75,25 +160,40 @@ def create_archive(source, target=None, interpreter=None, main=None,
             raise ZipAppError("Invalid entry point: " + main)
         main_py = MAIN_TEMPLATE.format(module=mod, fn=fn)
     if target is None:
-        base = source
-        if base.endswith(os.sep):
-            base = base[:-1]
-        target = base + '.pyz'
+        target = _default_target(source)
+    target_is_filelike = not _is_pathlike(target)
     files = []
     for root, dirs, names in os.walk(source):
         dirs.sort()
         names.sort()
+        for name in dirs:
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, source).replace(os.sep, '/')
+            rp = _RelPath(rel)
+            if filter is None or filter(rp):
+                files.append((full, rel))
         for name in names:
             full = os.path.join(root, name)
-            rel = os.path.relpath(full, source)
-            rel = rel.replace(os.sep, '/')
-            if filter is None or filter(rel):
+            rel = os.path.relpath(full, source).replace(os.sep, '/')
+            rp = _RelPath(rel)
+            if filter is None or filter(rp):
                 files.append((full, rel))
-    if isinstance(target, str) and os.path.abspath(target) in [os.path.abspath(f[0]) for f in files]:
-        raise ZipAppError("The target archive %s overwrites one of the source files." % (target,))
+    if not target_is_filelike:
+        target_abs = os.path.abspath(str(target))
+        for full, rel in files:
+            if os.path.abspath(full) == target_abs:
+                raise ZipAppError("The target archive %s overwrites one of the "
+                                  "source files." % (target,))
     compression = zipfile.ZIP_DEFLATED if compressed else zipfile.ZIP_STORED
-    tmp = target + '.zipbody'
-    z = zipfile.ZipFile(tmp, 'w', compression=compression)
+    tmp = None
+    if target_is_filelike:
+        import tempfile
+        fd, tmp = tempfile.mkstemp(suffix='.pyz')
+        os.close(fd)
+        out_path = tmp
+    else:
+        out_path = str(target)
+    z = zipfile.ZipFile(out_path, 'w', compression=compression)
     try:
         for full, rel in files:
             z.write(full, rel)
@@ -101,30 +201,29 @@ def create_archive(source, target=None, interpreter=None, main=None,
             z.writestr('__main__.py', main_py.encode('utf-8'))
     finally:
         z.close()
-    if interpreter:
-        f = open(target, 'wb')
-        try:
-            _write_file_prefix(f, interpreter)
-            src = open(tmp, 'rb')
-            try:
-                shutil.copyfileobj(src, f)
-            finally:
-                src.close()
-        finally:
-            f.close()
-        os.remove(tmp)
-        os.chmod(target, os.stat(target).st_mode | 0o111)
+    if interpreter or target_is_filelike:
+        data = _read_all(out_path)
+        if interpreter:
+            data = b'#!' + interpreter.encode(shebang_encoding) + b'\n' + data
+        _write_all(target, data)
+        if tmp is not None:
+            os.remove(tmp)
+        if interpreter and not target_is_filelike:
+            os.chmod(str(target), os.stat(str(target)).st_mode | 0o111)
     else:
-        os.rename(tmp, target)
+        os.rename(out_path, str(target))
 
 
 def get_interpreter(archive):
-    with open(archive, 'rb') as f:
+    f = open(archive, 'rb')
+    try:
         if f.read(2) == b'#!':
             line = f.readline()
             while line[-1:] == b'\n' or line[-1:] == b'\r':
                 line = line[:-1]
             return line.decode(shebang_encoding)
+    finally:
+        f.close()
     return None
 
 
@@ -147,6 +246,11 @@ def main(args=None):
     if os.path.isfile(ns.source):
         if ns.output is None:
             raise SystemExit("In-place editing of archives is not supported")
+        try:
+            if os.path.exists(ns.output) and os.path.samefile(ns.source, ns.output):
+                raise SystemExit("In-place editing of archives is not supported")
+        except OSError:
+            pass
         if ns.main:
             raise SystemExit("Cannot change the main function when copying")
     create_archive(ns.source, ns.output, interpreter=ns.python, main=ns.main,

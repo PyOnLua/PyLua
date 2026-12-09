@@ -1,22 +1,114 @@
-# codeop —— 交互式编译辅助（CPython codeop.py 的裁剪版）
-# compile_command：输入不完整（SyntaxError 文本判定）时返回 None，完整则返回代码对象。
+# codeop —— 交互式编译辅助（CPython 3.15 codeop.py 接口级移植）
+# compile_command：输入不完整时返回 None，完整则返回代码对象。
+# 偏差：本仓 SyntaxError 不携带 msg/lineno（引擎 E4），不完整判定靠源码启发式
+# （未闭合括号/字符串、块语句冒号、行尾运算符）而不是编译器错误文本。
 
-def _is_incomplete(msg):
-    low = msg.lower()
-    for k in ('unexpected eof', 'unexpected end', 'was never closed',
-              'expected an indented block', 'eof while scanning',
-              'unterminated', 'invalid syntax'):
-        # 'invalid syntax' 可能是真错；只有以冒号结尾的块会走到 indented block
-        if k == 'invalid syntax':
+__all__ = ['compile_command', 'Compile', 'CommandCompiler']
+
+_OPEN = '([{'
+_CLOSE = ')]}'
+_OPERATORS = '+-*/%&|^~<>.,=:@'
+
+
+def _is_incomplete(source):
+    # 1) 未闭合括号/三引号
+    stack = []
+    quote = None
+    triple = False
+    i = 0
+    n = len(source)
+    while i < n:
+        c = source[i]
+        if quote is not None:
+            if c == '\\':
+                i += 2
+                continue
+            if triple:
+                if c == quote and source[i:i + 3] == quote * 3:
+                    quote = None
+                    triple = False
+                    i += 3
+                    continue
+            elif c == quote:
+                quote = None
+            i += 1
             continue
-        if k in low:
-            return True
+        if c == '#':
+            j = source.find('\n', i)
+            if j < 0:
+                break
+            i = j + 1
+            continue
+        if c == '"' or c == "'":
+            if source[i:i + 3] == c * 3:
+                quote = c
+                triple = True
+                i += 3
+                continue
+            quote = c
+            triple = False
+            i += 1
+            continue
+        if c in _OPEN:
+            stack.append(c)
+        elif c in _CLOSE:
+            if not stack:
+                return False
+            open_c = stack.pop()
+            if _OPEN.index(open_c) != _CLOSE.index(c):
+                return False
+        i += 1
+    if quote is not None or stack:
+        return True
+    # 2) 最后一个有效字符：块语句冒号或运算符 → 还可能续行
+    last = ''
+    for ch in source:
+        if ch not in ' \t\r\n':
+            last = ch
+    if last == ':' or last in _OPERATORS:
+        return True
+    # 3) 反斜杠续行
+    if source.rstrip().endswith('\\'):
+        return True
     return False
 
-def compile_command(source, filename='<input>', symbol='single'):
+
+def _maybe_compile(compiler, source, filename, symbol):
+    blank = True
+    for line in source.split('\n'):
+        s = line.strip()
+        if s and s[0] != '#':
+            blank = False
+            break
+    text = source
+    if blank and symbol != 'eval':
+        text = 'pass'
     try:
-        return compile(source, filename, symbol)
-    except SyntaxError as e:
-        if _is_incomplete(str(e)):
+        return compiler(text, filename, symbol)
+    except SyntaxError:
+        if _is_incomplete(text):
             return None
         raise
+
+
+def compile_command(source, filename='<input>', symbol='single', flags=0):
+    return _maybe_compile(
+        lambda s, f, sym: compile(s, f, sym, flags), source, filename, symbol)
+
+
+class Compile:
+    """像编译内建，但记住后续编译需要继续生效的 flags。"""
+
+    def __init__(self):
+        self.flags = 0
+
+    def __call__(self, source, filename, symbol, flags=0, **kwargs):
+        return compile(source, filename, symbol, flags | self.flags)
+
+
+class CommandCompiler:
+    def __init__(self):
+        self.compiler = Compile()
+
+    def __call__(self, source, filename='<input>', symbol='single'):
+        return _maybe_compile(self.compiler, source, filename, symbol)

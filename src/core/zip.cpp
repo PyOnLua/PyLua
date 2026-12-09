@@ -176,6 +176,35 @@ static Value zn_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(out);
 }
 
+// 按索引提取条目（重复名/按 ZipInfo 精确抽取共用；越界返回 None）
+static Value read_entry_at(VM& vm, mz_zip_archive* arc, const char* zip_path, int64_t idx) {
+  mz_uint n = mz_zip_reader_get_num_files(arc);
+  if (idx < 0 || (mz_uint64)idx >= (mz_uint64)n) return VAL_NONE;
+  mz_zip_archive_file_stat st;
+  if (!mz_zip_reader_file_stat(arc, (mz_uint)idx, &st))
+    pyl_error(vm, EXC_VALUE, "zip: stat failed for index %lld in '%s'", (long long)idx, zip_path);
+  if (st.m_bit_flag & 1)
+    pyl_error(vm, EXC_VALUE, "zip: entry '%s' in '%s' is encrypted (unsupported)", st.m_filename, zip_path);
+  if (st.m_uncomp_size > ZIP_ENTRY_MAX)
+    pyl_error(vm, EXC_VALUE, "zip: entry '%s' in '%s' too large (%llu bytes, limit %llu)",
+              st.m_filename, zip_path, (unsigned long long)st.m_uncomp_size,
+              (unsigned long long)ZIP_ENTRY_MAX);
+  uint32_t len = (uint32_t)st.m_uncomp_size;
+  // 非空条目必须有压缩数据：miniz 对 comp_size==0 直接返回成功且不写缓冲，
+  // gc_alloc 不清零——否则会把未初始化堆内存当内容交给脚本。
+  if (st.m_comp_size == 0 && st.m_uncomp_size > 0)
+    pyl_error(vm, EXC_VALUE, "zip: entry '%s' in '%s' has no compressed data", st.m_filename, zip_path);
+  Bytes* b = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + len);
+  b->len = len;
+  b->hash = 0;  // 先清字段（gc_alloc 不清零）
+  if (len) memset(b->data, 0, len);  // 纵深防御：不把未初始化字节交给脚本
+  if (!mz_zip_reader_extract_to_mem(arc, (mz_uint)idx, b->data, st.m_uncomp_size, 0))
+    pyl_error(vm, EXC_VALUE, "zip: extract failed for '%s' in '%s' (%s)", st.m_filename, zip_path,
+              mz_zip_get_error_string(mz_zip_get_last_error(arc)));
+  b->hash = 0;
+  return v_ptrv(b);
+}
+
 // __zip_read(path, name) → bytes | None（条目缺失）
 static Value zn_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 2) pyl_error(vm, EXC_TYPE, "__zip_read expects (path, name)");
@@ -187,29 +216,22 @@ static Value zn_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_VALUE, "zip: '%s' is not a readable zip archive", p->data);
   int idx = mz_zip_reader_locate_file(arc, e->data, nullptr, 0);
   if (idx < 0) return VAL_NONE;  // 未命中
-  mz_zip_archive_file_stat st;
-  if (!mz_zip_reader_file_stat(arc, (mz_uint)idx, &st))
-    pyl_error(vm, EXC_VALUE, "zip: stat failed for '%s' in '%s'", e->data, p->data);
-  if (st.m_bit_flag & 1)
-    pyl_error(vm, EXC_VALUE, "zip: entry '%s' in '%s' is encrypted (unsupported)", e->data, p->data);
-  if (st.m_uncomp_size > ZIP_ENTRY_MAX)
-    pyl_error(vm, EXC_VALUE, "zip: entry '%s' in '%s' too large (%llu bytes, limit %llu)",
-              e->data, p->data, (unsigned long long)st.m_uncomp_size,
-              (unsigned long long)ZIP_ENTRY_MAX);
-  uint32_t len = (uint32_t)st.m_uncomp_size;
-  // 非空条目必须有压缩数据：miniz 对 comp_size==0 直接返回成功且不写缓冲，
-  // gc_alloc 不清零——否则会把未初始化堆内存当内容交给脚本。
-  if (st.m_comp_size == 0 && st.m_uncomp_size > 0)
-    pyl_error(vm, EXC_VALUE, "zip: entry '%s' in '%s' has no compressed data", e->data, p->data);
-  Bytes* b = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + len);
-  b->len = len;
-  b->hash = 0;  // 先清字段（gc_alloc 不清零）
-  if (len) memset(b->data, 0, len);  // 纵深防御：不把未初始化字节交给脚本
-  if (!mz_zip_reader_extract_to_mem(arc, (mz_uint)idx, b->data, st.m_uncomp_size, 0))
-    pyl_error(vm, EXC_VALUE, "zip: extract failed for '%s' in '%s' (%s)", e->data, p->data,
-              mz_zip_get_error_string(mz_zip_get_last_error(arc)));
-  b->hash = 0;
-  return v_ptrv(b);
+  return read_entry_at(vm, arc, p->data, idx);
+}
+
+// __zip_read_at(path, index) → bytes | None（越界/缺失）。重复条目按出现在中央
+// 目录中的位置精确读取（按名重查只能拿到 miniz 选中的那一个）。
+static Value zn_read_at(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 2) pyl_error(vm, EXC_TYPE, "__zip_read_at expects (path, index)");
+  Str* p = z_arg_str(vm, ARG(0), "__zip_read_at");
+  int64_t idx = 0;
+  if (!v_as_int64(vm, ARG(1), &idx))
+    pyl_error(vm, EXC_TYPE, "__zip_read_at index must be int");
+  bool corrupt = false;
+  mz_zip_archive* arc = get_reader(vm, p->data, &corrupt);
+  if (!arc)
+    pyl_error(vm, EXC_VALUE, "zip: '%s' is not a readable zip archive", p->data);
+  return read_entry_at(vm, arc, p->data, idx);
 }
 
 // __zipw_begin(path) → True。已开写/建失败 → ValueError
@@ -239,9 +261,11 @@ static Value zn_wbegin(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_TRUE;
 }
 
-// __zipw_add(path, name, data, level) → True。level 0=stored，1..9=deflate
+// __zipw_add(path, name, data, level[, mtime]) → True。level 0=stored，1..9=deflate；
+// mtime 缺省 None 时由 miniz 取当前时间，给出时按 unix 秒写入条目（ZipInfo.date_time）。
 static Value zn_wadd(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  if (nargs != 4) pyl_error(vm, EXC_TYPE, "__zipw_add expects (path, name, data, level)");
+  if (nargs < 4 || nargs > 5)
+    pyl_error(vm, EXC_TYPE, "__zipw_add expects (path, name, data, level[, mtime])");
   Str* p = z_arg_str(vm, ARG(0), "__zipw_add");
   Str* e = z_arg_str(vm, ARG(1), "__zipw_add");
   if (!v_is_byteslike(ARG(2)))
@@ -249,12 +273,27 @@ static Value zn_wadd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t level = 0;
   if (!v_as_int64(vm, ARG(3), &level) || level < 0 || level > 9)
     pyl_error(vm, EXC_VALUE, "__zipw_add level must be 0..9");
+  bool has_mtime = false;
+  MZ_TIME_T mtime = 0;
+  if (nargs >= 5 && !v_is_none(ARG(4))) {
+    int64_t t = 0;
+    if (!v_as_int64(vm, ARG(4), &t))
+      pyl_error(vm, EXC_TYPE, "__zipw_add mtime must be int or None");
+    mtime = (MZ_TIME_T)t;
+    has_mtime = true;
+  }
   ZipState* zs = zstate(vm);
   auto it = zs->writers.find(std::string(p->data, p->len));
   if (it == zs->writers.end())
     pyl_error(vm, EXC_VALUE, "zip: '%s' is not open for writing", p->data);
-  mz_uint fl = (mz_uint)level;  // miniz 低字节即压缩档（0=STORED，1..9 分级；原恒 DEFAULT 档）
-  if (!mz_zip_writer_add_mem(&it->second->arc, e->data, v_bl_data(ARG(2)), v_bl_len(ARG(2)), fl))
+  mz_uint fl = (mz_uint)level;  // miniz 低字节即压缩档（0=STORED，1..9 分级）
+  mz_bool ok = has_mtime
+                   ? mz_zip_writer_add_mem_ex_v2(&it->second->arc, e->data, v_bl_data(ARG(2)),
+                                                 v_bl_len(ARG(2)), nullptr, 0, fl, 0, 0, &mtime,
+                                                 nullptr, 0, nullptr, 0)
+                   : mz_zip_writer_add_mem(&it->second->arc, e->data, v_bl_data(ARG(2)),
+                                           v_bl_len(ARG(2)), fl);
+  if (!ok)
     pyl_error(vm, EXC_VALUE, "zip: add '%s' to '%s' failed", e->data, p->data);
   return VAL_TRUE;
 }
@@ -511,6 +550,7 @@ void pyl_zip_destroy(VM& vm) {
 void rt_register_zip(VM& vm) {
   z_reg_native(vm, "__zip_stat", zn_stat);
   z_reg_native(vm, "__zip_read", zn_read);
+  z_reg_native(vm, "__zip_read_at", zn_read_at);
   z_reg_native(vm, "__zip_close", zn_close);
   z_reg_native(vm, "__zipw_begin", zn_wbegin);
   z_reg_native(vm, "__zipw_add", zn_wadd);

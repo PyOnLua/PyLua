@@ -2,44 +2,84 @@
 # ============================================================================
 # 容器协议 RFC 1952 在 zlib 底座上（raw deflate + 头/CRC/ISIZE）。
 # 覆盖：compress/decompress、GzipFile（filename 或 fileobj、mtime/name、
-# read/readline/readlines/seek/tell/迭代/write/close）、open 的 rb/wb/rt/wt。
+# read/readline/readlines/seek/tell/迭代/write/close）、open 的二进制/文本模式。
 # 偏差：底层无流式 deflate/inflate 状态，GzipFile 仍是整缓冲（写侧 close 落盘）；
 # 不支持 pwd/多流之外的边角选项。单文件 embed 可用（纯脚本）。
 # ============================================================================
 import zlib
 import io
+import os
 import time
 
 _bopen = open  # capture 内建 open（下方 def open 会遮蔽模块级名字）
 
+_COMPRESS_LEVEL_TRADEOFF = 6
 
-class BadGzipFile(Exception):
+
+class BadGzipFile(OSError):
     pass
 
 
-def _compress_with_mtime(data, compresslevel=9, mtime=0):
+def _fname_bytes(name):
+    """RFC 1952 的 FNAME：只取 basename，去 .gz，必须是 Latin-1。"""
+    if not name or not isinstance(name, str):
+        return b''
+    base = name.replace('\\', '/').split('/')[-1]
+    if base.endswith('.gz'):
+        base = base[:-3]
+    try:
+        return base.encode('latin-1')
+    except UnicodeError:
+        return b''
+
+
+def _compress_with_mtime(data, compresslevel=_COMPRESS_LEVEL_TRADEOFF, mtime=0,
+                         fname=b''):
     raw = zlib.compress(bytes(data), compresslevel, -15)
     crc = zlib.crc32(bytes(data)) & 0xFFFFFFFF
     n = len(data) & 0xFFFFFFFF
-    hdr = bytearray(b'\x1f\x8b\x08\x00')
-    hdr.extend(int(mtime & 0xFFFFFFFF).to_bytes(4, 'little'))
-    hdr.extend(b'\x00\xff')
+    if mtime is None:
+        mtime = time.time()
+    if not 0 <= mtime < 2 ** 32:
+        mtime = 0
+    if compresslevel == 9:
+        xfl = 2
+    elif compresslevel == 1:
+        xfl = 4
+    else:
+        xfl = 0
+    flags = 8 if fname else 0
+    hdr = bytearray(b'\x1f\x8b\x08')
+    hdr.append(flags)
+    hdr.extend(int(mtime).to_bytes(4, 'little'))
+    hdr.append(xfl)
+    hdr.append(0xff)
+    if fname:
+        hdr.extend(fname)
+        hdr.append(0)
     out = bytes(hdr) + raw
     out += crc.to_bytes(4, 'little') + n.to_bytes(4, 'little')
     return out
 
 
-def compress(data, compresslevel=9, *, mtime=0):
+def compress(data, compresslevel=_COMPRESS_LEVEL_TRADEOFF, *, mtime=0):
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError('gzip.compress expects bytes')
     return _compress_with_mtime(data, compresslevel, mtime)
 
 
 def decompress(data):
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError('gzip.decompress expects bytes')
     try:
         return zlib.decompress(data, 31)
-    except zlib.error as e:
-        raise BadGzipFile(str(e))
+    except (zlib.error, ValueError) as e:
+        msg = str(e)
+        low = msg.lower()
+        if 'truncated' in low or 'incomplete' in low or 'unexpected eof' in low:
+            raise EOFError('Compressed file ended before the end-of-stream '
+                           'marker was reached')
+        raise BadGzipFile(msg)
 
 
 class _GzReadMixin:
@@ -53,6 +93,9 @@ class _GzReadMixin:
         return True
 
     def read(self, size=-1):
+        return self._buf.read(size)
+
+    def read1(self, size=-1):
         return self._buf.read(size)
 
     def readline(self, size=-1):
@@ -71,27 +114,16 @@ class _GzReadMixin:
         return iter(self._buf)
 
 
-class _GzWriteMixin:
-    def readable(self):
-        return False
-
-    def writable(self):
-        return True
-
-    def seekable(self):
-        return False
-
-
 class GzipFile(_GzReadMixin):
     """gzip 文件对象（整缓冲实现）。filename 与 fileobj 二选一。"""
 
-    def __init__(self, filename=None, mode=None, compresslevel=9,
+    def __init__(self, filename=None, mode=None, compresslevel=_COMPRESS_LEVEL_TRADEOFF,
                  fileobj=None, mtime=None):
         if filename is None and fileobj is None:
             raise TypeError('GzipFile requires filename or fileobj')
         if mode is None:
             mode = 'rb'
-        if 'r' not in mode and 'w' not in mode and 'a' not in mode:
+        if 'r' not in mode and 'w' not in mode and 'a' not in mode and 'x' not in mode:
             raise ValueError("Invalid mode: %r" % (mode,))
         self.mode = mode
         self.compresslevel = compresslevel
@@ -100,9 +132,12 @@ class GzipFile(_GzReadMixin):
         self.fileobj = fileobj
         self.myfileobj = None
         self._own = None
+        self._wrote_member = False
         if fileobj is None:
             if 'a' in mode:
                 self._own = _bopen(filename, 'ab')  # 追加成员，不能按 'wb' 截断
+            elif 'x' in mode and 'r' not in mode:
+                self._own = _bopen(filename, 'xb')
             elif 'r' in mode:
                 self._own = _bopen(filename, 'rb')
             else:
@@ -119,7 +154,7 @@ class GzipFile(_GzReadMixin):
                 self.mtime = 0
             try:
                 self._buf = io.BytesIO(decompress(data))
-            except BadGzipFile:
+            except (BadGzipFile, EOFError):
                 self._close_own()
                 raise
         else:
@@ -146,19 +181,24 @@ class GzipFile(_GzReadMixin):
     def write(self, data):
         if self.closed:
             raise ValueError('I/O operation on closed file')
+        if 'r' in self.mode:
+            raise OSError(9, 'write() on read-only GzipFile object')
         self._data.extend(data)
         return len(data)
 
-    def flush(self):
+    def flush(self, zlib_mode=None):
         if self.closed:
             raise ValueError('I/O operation on closed file')
-        if 'r' in self.mode or not self._data:
+        if 'r' in self.mode:
+            return
+        # 空 GzipFile 也要落一个合法的空成员（CPython 打开写模式即写头）。
+        if not self._data and self._wrote_member:
             return
         mt = self.mtime
-        if mt is None:
-            mt = int(time.time())
-        payload = _compress_with_mtime(bytes(self._data), self.compresslevel, mt)
+        payload = _compress_with_mtime(bytes(self._data), self.compresslevel, mt,
+                                       _fname_bytes(self.name))
         self._data = bytearray()
+        self._wrote_member = True
         self.fileobj.write(payload)
         if hasattr(self.fileobj, 'flush'):
             self.fileobj.flush()
@@ -187,12 +227,13 @@ class GzipFile(_GzReadMixin):
 
 
 class _GzTextReader(_GzReadMixin):
-    def __init__(self, path, encoding='utf-8'):
+    def __init__(self, path, encoding='utf-8', errors=None):
         self.name = path
         self.closed = False
+        self.mode = 'rt'
         r = GzipFile(path, 'rb')
         try:
-            self._buf = io.StringIO(r.read().decode(encoding))
+            self._buf = io.StringIO(r.read().decode(encoding or 'utf-8', errors or 'strict'))
         finally:
             r.close()
 
@@ -209,10 +250,13 @@ class _GzTextReader(_GzReadMixin):
 
 
 class _GzTextWriter:
-    def __init__(self, path, encoding='utf-8', compresslevel=9):
+    def __init__(self, path, encoding='utf-8', compresslevel=_COMPRESS_LEVEL_TRADEOFF,
+                 errors=None, mode='wt'):
         self.name = path
-        self._w = GzipFile(path, 'wb', compresslevel)
-        self._enc = encoding
+        self.mode = mode
+        self._w = GzipFile(path, mode.replace('t', 'b'), compresslevel)
+        self._enc = encoding or 'utf-8'
+        self._errors = errors or 'strict'
         self.closed = False
 
     def writable(self):
@@ -225,7 +269,7 @@ class _GzTextWriter:
         return False
 
     def write(self, s):
-        self._w.write(s.encode(self._enc))
+        self._w.write(s.encode(self._enc, self._errors))
         self.closed = self._w.closed
         return len(s)
 
@@ -244,13 +288,29 @@ class _GzTextWriter:
         return False
 
 
-def open(path, mode='rb', compresslevel=9, encoding='utf-8'):
+def open(path, mode='rb', compresslevel=_COMPRESS_LEVEL_TRADEOFF, encoding=None,
+         errors=None, newline=None):
+    if mode == 'r':
+        mode = 'rb'
+    elif mode == 'w':
+        mode = 'wb'
+    elif mode == 'a':
+        mode = 'ab'
+    elif mode == 'x':
+        mode = 'xb'
+    text = 't' in mode or ('b' not in mode)
+    if text:
+        gz_mode = mode.replace('t', '') or 'rb'
+        if 'r' in gz_mode:
+            return _GzTextReader(path, encoding, errors)
+        return _GzTextWriter(path, encoding, compresslevel, errors, mode)
     if mode == 'rb':
         return GzipFile(path, 'rb', compresslevel)
     if mode == 'wb':
         return GzipFile(path, 'wb', compresslevel)
-    if mode == 'rt':
-        return _GzTextReader(path, encoding)
-    if mode == 'wt':
-        return _GzTextWriter(path, encoding, compresslevel)
-    raise ValueError("gzip.open mode must be 'rb', 'wb', 'rt' or 'wt'")
+    if mode == 'ab':
+        return GzipFile(path, 'ab', compresslevel)
+    if mode == 'xb':
+        return GzipFile(path, 'xb', compresslevel)
+    raise ValueError("gzip.open mode must be 'rb', 'wb', 'ab', 'xb', "
+                     "'rt', 'wt', 'at' or 'xt'")
