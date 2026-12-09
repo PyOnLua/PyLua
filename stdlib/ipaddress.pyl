@@ -183,10 +183,10 @@ def _find_address_range(addresses):
     first = last = next(it)
     for ip in it:
         if ip._ip != last._ip + 1:
-            yield first, last
+            yield (first, last)
             first = ip
         last = ip
-    yield first, last
+    yield (first, last)
 
 
 def _count_righthand_zero_bits(number, bits):

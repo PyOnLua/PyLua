@@ -38,7 +38,12 @@ class MessageDefect(ValueError):
     """Base class for a message defect."""
 
     def __init__(self, line=None):
-        if line is not None:
+        # 零参 defect 也必须初始化 BaseException.args（CPython 为 ()）：
+        # 本 VM 对脚本异常子类不调 super().__init__ 时 args 缺失，
+        # 未捕获抛出会触发 0xC0000005。
+        if line is None:
+            super().__init__()
+        else:
             super().__init__(line)
         self.line = line
 

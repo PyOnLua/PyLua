@@ -139,7 +139,21 @@ def rmtree(path, ignore_errors=False, onerror=None):
         elif not ignore_errors:
             raise exc
 
+    def _unlink(p):
+        # 符号链接/联接点只删链接本身：目录链接在 Windows 用 rmdir 摘 reparse
+        # point（目标内容不动），POSIX 用 remove 删链接。
+        try:
+            os.remove(p)
+        except OSError:
+            os.rmdir(p)
+
     def _rm(p):
+        if os.path.islink(p):
+            try:
+                _unlink(p)
+            except OSError as e:
+                _err(os.remove, p, e)
+            return
         try:
             names = os.listdir(p)
         except OSError as e:
@@ -147,7 +161,12 @@ def rmtree(path, ignore_errors=False, onerror=None):
             return
         for name in names:
             full = os.path.join(p, name)
-            if os.path.isdir(full) and not os.islink(full):
+            if os.path.islink(full):
+                try:
+                    _unlink(full)
+                except OSError as e:
+                    _err(os.remove, full, e)
+            elif os.path.isdir(full):
                 _rm(full)
             else:
                 try:
@@ -167,6 +186,9 @@ def rmtree(path, ignore_errors=False, onerror=None):
             except OSError as e2:
                 _err(os.rmdir, p, e2)
 
+    # CPython：入口即拒绝符号链接，绝不进入链接目标。
+    if os.path.islink(path):
+        raise OSError("Cannot call rmtree on a symbolic link")
     _rm(path)
 
 

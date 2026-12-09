@@ -43,10 +43,24 @@ class CalledProcessError(Exception):
         self.stderr = stderr
 
 
+_CMD_META = '&|<>^()'
+
+
 def _quote_win(arg):
-    if arg == '' or any(c in arg for c in ' \t\n\v"'):
-        return '"' + arg.replace('"', '\\"') + '"'
-    return arg
+    # cmd.exe 元字符必须在引号外以 ^ 转义；含空白时整体加引号（引号内元字符为字面量）。
+    # 双引号无法在 cmd.exe 命令行里可靠转义（\ 不是 cmd 的转义符），直接拒绝，
+    # 避免 "a"&calc" 一类参数把后续文本甩出引号造成命令注入。
+    if '"' in arg or '\n' in arg or '\r' in arg:
+        raise ValueError('subprocess: argument contains a character unsupported '
+                         'under cmd.exe: %r' % (arg,))
+    if arg == '' or any(c in arg for c in ' \t\v'):
+        return '"' + arg + '"'
+    out = []
+    for c in arg:
+        if c in _CMD_META:
+            out.append('^')
+        out.append(c)
+    return ''.join(out)
 
 
 def _build_cmd(args, executable=None):
@@ -64,6 +78,10 @@ def _with_cwd(cmd, cwd):
     if not cwd:
         return cmd
     if os.name == 'nt':
+        # 引号内 & | < > 是字面量；只拒绝能跳出引号/换行的字符。
+        if '"' in cwd or '\n' in cwd or '\r' in cwd:
+            raise ValueError('subprocess: cwd contains a character unsupported '
+                             'under cmd.exe: %r' % (cwd,))
         return 'cd /d "' + cwd + '" && ' + cmd
     return 'cd ' + shlex.quote(cwd) + ' && ' + cmd
 

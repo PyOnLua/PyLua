@@ -320,9 +320,11 @@ class _Parser:
                 self.error('Invalid unicode escape')
             hexs = self.s[self.pos:self.pos + size]
             try:
-                return chr(int(hexs, 16))
+                value = chr(int(hexs, 16))
             except ValueError:
                 self.error('Invalid unicode escape')
+            self.pos = self.pos + size
+            return value
         self.error('Invalid escape')
 
     def parse_literal_string(self):

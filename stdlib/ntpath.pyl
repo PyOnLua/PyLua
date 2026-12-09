@@ -15,6 +15,9 @@ import _os as os
 from _os.path import exists, isfile, isdir, getsize, join, basename, dirname, splitext, abspath
 from genericpath import _check_str, commonprefix, getmtime, getatime, getctime
 
+# 原生 islink（Windows 按 reparse tag 判符号链接/联接点）；realpath 由 os.pyl 注入。
+islink = os.islink
+
 curdir = '.'
 pardir = '..'
 extsep = '.'
