@@ -73,12 +73,13 @@ bool pyl_diag_extract_line(const char* buf, uint32_t len, uint32_t line,
 }
 
 // ---------------- 内联缓存（技术方案 §5.3） ----
-// IC 指令白名单：与 ics_at 的调用点一一对应（GETGLOBAL/SETGLOBAL/GETFIELD/SETFIELD/SELF/CALL）。
-// 其余指令（MOVE/LOADI/算术/跳转…）不分配槽——旧版按 ncode×48B 全量分配，绝大多数槽永远空置。
+// IC 指令白名单：与 ics_at 的调用点一一对应（GETGLOBAL/SETGLOBAL/GETFIELD/SETFIELD/
+// GETTABLE/SETTABLE/SELF/CALL）。其余指令（MOVE/LOADI/算术/跳转…）不分配槽——
+// 旧版按 ncode×48B 全量分配，绝大多数槽永远空置。
 static inline bool ic_opcode(Op op) {
   switch (op) {
     case OP_GETGLOBAL: case OP_SETGLOBAL: case OP_GETFIELD: case OP_SETFIELD:
-    case OP_SELF: case OP_CALL:
+    case OP_GETTABLE: case OP_SETTABLE: case OP_SELF: case OP_CALL:
       return true;
     default: return false;
   }
@@ -3428,6 +3429,42 @@ enter_loop:;
         R(i_a(inst)) = l->items[idx];
         continue;  // list+int 快路径：纯寄存器/载荷读
       }
+      if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
+        Dict* d = (Dict*)v_ptr(ov);
+        Str* key = (Str*)v_ptr(kv);
+        ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+        // kind10：dict[str] 读槽缓存（key1=dict uid，key2=key*，ver1=dict->gen，aux=entry）。
+        // 值变更不 bump gen → 命中直读 entries[ei].v 恒为最新；新键/删除/rehash bump gen，
+        // 且命中还要求 entries[ei].k 与当前 key 同一对象——结构变动至多退化为未命中。
+        if (ic->valid == vm.ic_epoch && ic->kind == 10 &&
+            ic->key1 == ic_uid_key((GCObject*)d) && ic->key2 == (uintptr_t)key &&
+            ic->ver1 == d->gen) {
+          uint32_t ei = ic->aux;
+          if (ei < d->esize && d->entries[ei].k == v_ptrv(key)) {
+            R(i_a(inst)) = d->entries[ei].v;
+            continue;  // 纯寄存器读：无分配/无重入
+          }
+        }
+        pyl_getitem(vm, ov, kv, i_a(inst));  // 慢路径（含 KeyError 语义）
+        base = vm.co->ci->base;
+        ov = base[i_b(inst)];
+        kv = base[i_c(inst)];
+        if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
+          d = (Dict*)v_ptr(ov);
+          key = (Str*)v_ptr(kv);
+          int32_t ei = dict_find_index_str(vm, d, key);
+          if (ei >= 0) {
+            ic->key1 = ic_uid_key((GCObject*)d);
+            ic->key2 = (uintptr_t)key;
+            ic->ver1 = d->gen;
+            ic->aux = (uint32_t)ei;
+            ic->val = VAL_NONE;  // 值随 entries 变化，槽不持 GC 引用
+            ic->kind = 10;
+            ic_fill(vm, ic);
+          }
+        }
+        continue;
+      }
       chk_def(vm, R(i_b(inst)));
       chk_def(vm, R(i_c(inst)));
       pyl_getitem(vm, ov, kv, i_a(inst));  // B 轨 dst
@@ -3446,6 +3483,43 @@ enter_loop:;
         l->items[idx] = vv;
         gc_barrier(vm, (GCObject*)l, vv);
         continue;  // list+int 快路径：纯寄存器/载荷写
+      }
+      if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
+        Dict* d = (Dict*)v_ptr(ov);
+        Str* key = (Str*)v_ptr(kv);
+        ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+        // kind11：dict[str] 写槽缓存（字段同 kind10）。命中直写 + version++（保持 dict
+        // 内容版本语义）+ 写屏障；结构变动（gen 变/条目身份不符）走 dict_set 慢路径。
+        if (ic->valid == vm.ic_epoch && ic->kind == 11 &&
+            ic->key1 == ic_uid_key((GCObject*)d) && ic->key2 == (uintptr_t)key &&
+            ic->ver1 == d->gen) {
+          uint32_t ei = ic->aux;
+          if (ei < d->esize && d->entries[ei].k == v_ptrv(key)) {
+            d->entries[ei].v = vv;
+            d->version++;
+            gc_barrier(vm, (GCObject*)d, vv);
+            continue;
+          }
+        }
+        pyl_setitem(vm, ov, kv, vv);
+        base = vm.co->ci->base;
+        ov = base[i_a(inst)];
+        kv = base[i_b(inst)];
+        if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
+          d = (Dict*)v_ptr(ov);
+          key = (Str*)v_ptr(kv);
+          int32_t ei = dict_find_index_str(vm, d, key);
+          if (ei >= 0) {
+            ic->key1 = ic_uid_key((GCObject*)d);
+            ic->key2 = (uintptr_t)key;
+            ic->ver1 = d->gen;
+            ic->aux = (uint32_t)ei;
+            ic->val = VAL_NONE;
+            ic->kind = 11;
+            ic_fill(vm, ic);
+          }
+        }
+        continue;
       }
       chk_def(vm, R(i_a(inst)));
       chk_def(vm, R(i_b(inst)));

@@ -1,0 +1,9 @@
+read sum: 12000
+write: 999
+after del: True 2
+computed key ok
+gc move ok
+non-str keys: True
+subclass: get 20
+barrier: [199]
+710 ok
