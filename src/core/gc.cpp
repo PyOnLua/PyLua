@@ -236,6 +236,171 @@ void gc_apicheck_value(VM& vm, Value v, const char* where, const void* slot) {
   }
 }
 #endif
+// ---------------- 惰性 uid 侧表 ----------------
+// GCObject 头不再内联 uid（16B）。id()/默认 hash/LRU/插件身份键首次请求时插入
+// (对象地址 -> uid)；对象搬迁时 gc_copy_nursery 调 gc_uid_move 改键，对象释放时
+// sweep_release / nursery 收口 / free_all 删除——漏删会让新对象继承旧 uid（IC 假命中/身份串味）。
+// 开放寻址 + 墓碑：负载（活+墓碑）> 50% 扩容，保证 GC 期 move 的删+插永不失败在容量上。
+static constexpr uintptr_t GC_UID_TOMB = 1;  // 墓碑哨兵（真实对象地址不可能为 1）
+static inline uint64_t gc_uid_hash(uintptr_t p) {
+  return (uint64_t)(p >> 4) * 0x9E3779B97F4A7C15ull;
+}
+// 查找槽：命中返回项；未命中返回可写槽（首个墓碑优先，否则首个空槽）。cap==0 返回 nullptr。
+static GC::UidEnt* gc_uid_slot(VM& vm, GCObject* o, bool* found) {
+  GC& g = vm.gc;
+  if (!g.uids_cap) { *found = false; return nullptr; }
+  uint32_t mask = g.uids_cap - 1;
+  uint32_t i = (uint32_t)(gc_uid_hash((uintptr_t)o) & mask);
+  GC::UidEnt* tomb = nullptr;
+  for (;;) {
+    GC::UidEnt* e = &g.uids[i];
+    if (!e->o) { *found = false; return tomb ? tomb : e; }
+    if ((uintptr_t)e->o == GC_UID_TOMB) {
+      if (!tomb) tomb = e;
+    } else if (e->o == o) {
+      *found = true;
+      return e;
+    }
+    i = (i + 1) & mask;
+  }
+}
+// 扩容并重建（GC 期也可能被 move 触发：只搬键值，不依赖任何 GC 状态）
+__attribute__((noinline)) static bool gc_uid_grow(VM& vm) {
+  GC& g = vm.gc;
+  uint32_t ncap = g.uids_cap ? g.uids_cap * 2 : 64;
+  GC::UidEnt* ne = (GC::UidEnt*)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
+                                            (size_t)ncap * sizeof(GC::UidEnt));
+  if (!ne) return false;
+  memset(ne, 0, (size_t)ncap * sizeof(GC::UidEnt));
+  uint32_t mask = ncap - 1;
+  for (uint32_t i = 0; i < g.uids_cap; i++) {
+    GCObject* k = g.uids[i].o;
+    if (!k || (uintptr_t)k == GC_UID_TOMB) continue;
+    uint32_t j = (uint32_t)(gc_uid_hash((uintptr_t)k) & mask);
+    while (ne[j].o) j = (j + 1) & mask;
+    ne[j] = g.uids[i];
+  }
+  if (g.uids)
+    vm.alloc_fn(vm.alloc_ud, g.uids, (size_t)g.uids_cap * sizeof(GC::UidEnt), 0);
+  g.uids = ne;
+  g.uids_cap = ncap;
+  return true;
+}
+// 内部：已知 uid 的插入（move 用；容量由 50% 负载保证）
+static void gc_uid_insert_raw(VM& vm, GCObject* o, uint64_t uid) {
+  GC& g = vm.gc;
+  bool found = false;
+  GC::UidEnt* e = gc_uid_slot(vm, o, &found);
+  if (found) { e->uid = uid; return; }
+  if (!e) {
+    if (!gc_uid_grow(vm)) {
+      fprintf(stderr, "pylua: fatal: out of memory growing uid side table (GC)\n");
+      abort();
+    }
+    e = gc_uid_slot(vm, o, &found);
+  }
+  if ((uintptr_t)e->o == GC_UID_TOMB) g.uids_tomb--;
+  e->o = o;
+  e->uid = uid;
+  g.uids_n++;
+}
+// 搬迁改键：把 from 的 uid 转给新地址 to（无登记则无操作，快路径只看 uids_n）
+static void gc_uid_move(VM& vm, GCObject* from, GCObject* to) {
+  GC& g = vm.gc;
+  if (!g.uids_n) return;
+  bool found = false;
+  GC::UidEnt* e = gc_uid_slot(vm, from, &found);
+  if (!found) return;
+  uint64_t uid = e->uid;
+  e->o = (GCObject*)GC_UID_TOMB;
+  g.uids_n--;
+  g.uids_tomb++;
+  gc_uid_insert_raw(vm, to, uid);
+}
+// 释放删除（幂等；未登记对象短路）
+static void gc_uid_erase(VM& vm, GCObject* o) {
+  GC& g = vm.gc;
+  if (!g.uids_n) return;
+  bool found = false;
+  GC::UidEnt* e = gc_uid_slot(vm, o, &found);
+  if (!found) return;
+  e->o = (GCObject*)GC_UID_TOMB;
+  g.uids_n--;
+  g.uids_tomb++;
+}
+// nursery 收口：from-space 中未转发的对象已死——清掉残留登记（存活项已在 gc_copy_nursery 改键）
+static void gc_uid_purge_range(VM& vm, uint8_t* lo, size_t len) {
+  GC& g = vm.gc;
+  if (!g.uids_n || !lo || !len) return;
+  uint8_t* hi = lo + len;
+  for (uint32_t i = 0; i < g.uids_cap; i++) {
+    GCObject* k = g.uids[i].o;
+    if (!k || (uintptr_t)k == GC_UID_TOMB) continue;
+    uint8_t* p = (uint8_t*)k;
+    if (p >= lo && p < hi) {
+      g.uids[i].o = (GCObject*)GC_UID_TOMB;
+      g.uids_n--;
+      g.uids_tomb++;
+    }
+  }
+}
+static void gc_uid_clear(VM& vm) {
+  GC& g = vm.gc;
+  if (g.uids)
+    vm.alloc_fn(vm.alloc_ud, g.uids, (size_t)g.uids_cap * sizeof(GC::UidEnt), 0);
+  g.uids = nullptr;
+  g.uids_cap = 0;
+  g.uids_n = 0;
+  g.uids_tomb = 0;
+}
+uint64_t gc_obj_uid(VM& vm, GCObject* o) {
+  GC& g = vm.gc;
+  if (!o) return 0;
+  bool found = false;
+  GC::UidEnt* e = gc_uid_slot(vm, o, &found);
+  if (found) return e->uid;
+  // 负载控制：活+墓碑超过 50% 即扩容（move 期的删+插因此不会因容量失败）
+  if (!e || (g.uids_n + g.uids_tomb + 1) * 2 >= g.uids_cap) {
+    if (!gc_uid_grow(vm))
+      pyl_error(vm, EXC_MEMORY, "out of memory growing uid side table");
+    e = gc_uid_slot(vm, o, &found);
+    if (found) return e->uid;
+  }
+  if ((uintptr_t)e->o == GC_UID_TOMB) g.uids_tomb--;
+  e->o = o;
+  e->uid = ++g.next_uid;
+  g.uids_n++;
+  return e->uid;
+}
+#ifdef PYLUA_APICHECK
+// 对拍：uid 侧表不得残留已死对象（漏删会让新对象继承旧 uid → IC 假命中/身份串味）。
+// 每轮回收收口调用；O(身份对象数 × 活对象链)，仅 APICHECK 档。
+static void gc_uid_check_live(VM& vm) {
+  GC& g = vm.gc;
+  if (!g.uids_n) return;
+  for (uint32_t i = 0; i < g.uids_cap; i++) {
+    GCObject* k = g.uids[i].o;
+    if (!k || (uintptr_t)k == GC_UID_TOMB) continue;
+    bool live = false;
+    if (k->tt < T_COUNT && k->tt != 0xFF && !gc_in_nursery_dead(vm, k)) {
+      for (GCObject* o = g.objects; o && !live; o = o->next) live = (o == k);
+      for (GCObject* o = g.sweep_list; o && !live; o = o->next) live = (o == k);
+      if (!live && g.nrs[0]) {
+        uint8_t* p = (uint8_t*)k;
+        for (int s = 0; s < 2 && !live; s++) {
+          uint8_t* b = g.nrs[s];
+          if (b && p >= b && p < b + g.nrs_used[s]) live = true;
+        }
+      }
+    }
+    if (!live) {
+      fprintf(stderr, "[apicheck] uid 侧表残留死对象 %p tt=%u（漏删 → 新对象可继承旧 uid）\n",
+              (void*)k, (unsigned)k->tt);
+      abort();
+    }
+  }
+}
+#endif
 // 老年代边界插入：保持 objects = 幼年前缀 + 老年代后缀
 static inline void gc_link_old(VM& vm, GCObject* o) {
   GC& g = vm.gc;
@@ -259,8 +424,7 @@ static GCObject* gc_alloc_old_nothrow(VM& vm, TypeTag tt, size_t size) {
   o->size = (uint32_t)size;
   o->tt = (uint8_t)tt;
   o->marked = (uint16_t)(g_white(vm) | AGE_OLD);
-  o->uid = ++g.next_uid;
-  return o;
+    return o;
 }
 // 复制 from-space 对象：AGE_SURVIVAL 或晋升上下文 → 老年代；否则 → to-space。
 static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
@@ -319,6 +483,7 @@ static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
     if (fn->upvals == (Upvalue**)((char*)o + sizeof(Function)))
       fn->upvals = (Upvalue**)((char*)nw + sizeof(Function));
   }
+  gc_uid_move(vm, o, nw);  // 惰性身份随对象搬家（未登记对象在 uids_n==0/查找未命中时零成本）
   o->marked = (uint16_t)(o->marked | GC_FORWARDED);
   o->next = nw;
   gray_push(vm, nw);  // 溢出由 gc_gray_rescan 的 nursery/objects 扫描兜底
@@ -1370,6 +1535,7 @@ static void sweep_release(VM& vm, GCObject* o) {
   }
 #endif
   if (g_gc_has_payload[o->tt]) gc_free_payload(vm, o);
+  gc_uid_erase(vm, o);  // 惰性身份随对象死亡删除（地址复用不得继承旧 uid）
   if (vm.gc.poison) o->tt = 0xFF;  // 法证投毒（PYLUA_GC_POISON=1）：滞后标记必响
   gc_object_free(vm, o);
 }
@@ -1454,6 +1620,7 @@ static void sweep_young(VM& vm) {
 // ---------------- 增量 major 状态机 ----
 // PAUSE →（触发）major_start
 static void major_finish(VM& vm);
+static void gc_bump_move_epoch(VM& vm);  // 地址键代际推进（清扫释放后由 gc_sweep_step 调用）
 
 // 返回 false=灰栈拿不到最小容量、周期未启动（什么都不动）。
 // 翻白不在这里做：增量窗口内新分配对象若出生即为新白，本轮 sweep_full 会把它当活口晋升 OLD，
@@ -1626,6 +1793,9 @@ static void major_finish(VM& vm) {
   // mark_obj_gray 会因黑色早退，漏标其间新增的子对象，sweep_young 将其回收后留下悬垂。
   if (g.nrs[0] && g.nrs_used[g.nrs_active]) gc_nursery_reset_colors(vm);
   gc_update_thresholds(vm);
+#ifdef PYLUA_APICHECK
+  gc_uid_check_live(vm);
+#endif
 }
 
 // ---- 增量 SWEEP：待扫链与主链分离 ----
@@ -1651,11 +1821,13 @@ static void gc_sweep_begin(VM& vm) {
 static bool gc_sweep_step(VM& vm, size_t budget) {
   GC& g = vm.gc;
   if (g.phase != GCS_SWEEP) return true;
+  uint32_t released = 0;
   while (g.sweep_list && budget--) {
     GCObject* o = g.sweep_list;
     g.sweep_list = o->next;  // 先摘头（sweep_release 会释放 o）
     if (gc_is_dying(vm, o, false)) {
       sweep_release(vm, o);
+      released++;
       continue;
     }
     // 幸存：头插回主链（清扫期 young_last 恒空；用边界式插入保持"幼年前缀在前"不变式）
@@ -1665,6 +1837,9 @@ static bool gc_sweep_step(VM& vm, size_t budget) {
     g.old_head = o;
     sweep_survive_major(vm, o);
   }
+  // 本轮释放了对象：地址可能被之后的分配复用——在返回解释器前推进地址键代际，
+  // 使清扫前填入的 IC（key1=旧地址）整批失效（否则新对象顶替旧地址会假命中）。
+  if (released) gc_bump_move_epoch(vm);
   g.sweep_cur = g.sweep_list;
   if (g.sweep_list) return false;  // 本轮预算用完，下个安全点继续
   g.sweep_list = nullptr;
@@ -1944,6 +2119,9 @@ static void gc_nursery_finish(VM& vm) {
     }
     g.nrs_payload_n = w;
   }
+  // 惰性 uid 侧表：from-space 里未转发（本轮死亡）对象的登记清除；存活项已在
+  // gc_copy_nursery 改键到 to-space/老年代，这里剩下的 in-range 项一定是死对象。
+  gc_uid_purge_range(vm, from, from_used);
   uint8_t* p = to;
   uint8_t* end = p + to_used;
   while (p < end) {
@@ -1976,6 +2154,9 @@ static void gc_nursery_finish(VM& vm) {
   g.nrs_to_cap = 0;
   g.nrs_to_used = 0;
   g.nrs_to_is_pending = 0;
+#ifdef PYLUA_APICHECK
+  gc_uid_check_live(vm);  // 对拍：from-space 残留登记已清、存活项已改键
+#endif
 }
 
 // 非搬迁周期：nursery 原址保留，只把标记色复位供下轮使用（死亡对象留在原地）。
@@ -2057,23 +2238,24 @@ static void gc_nursery_destroy(VM& vm) {
 
 static void gc_minor_impl(VM& vm, bool full);
 
-// 搬迁后失效地址键缓存：当前所有 IC kind 都已改成 uid/稳定键（kind4/2 实例、GLOBAL env、
-// CALL 被调者均用 GCObject.uid|bit63；kind6/7 用不可搬的 Shape*）。ic_addr_epoch 暂无消费者，
-// 保留为防御位：将来新增任何以可搬对象地址作 key1 的 kind，必须同时检查 addr==ic_addr_epoch。
+// 地址键代际回绕（65535）时的整表清空：IC 的 key1 现在存对象地址，代际循环复用会让旧槽
+// 假命中。清扫期间 Proto 可能在 sweep_list（未扫回主链），两条链都要走。
 static void gc_clear_all_ics(VM& vm) {
-  for (GCObject* o = vm.gc.objects; o; o = o->next)
-    if (o->tt == T_PROTO) {
-      Proto* p = (Proto*)o;
-      if (p->ics)
-        for (uint32_t i = 0; i < p->ic_n; i++) {
-          p->ics[i].valid = 0;
-          p->ics[i].addr = 0;
-        }
-    }
+  for (int pass = 0; pass < 2; pass++) {
+    for (GCObject* o = pass == 0 ? vm.gc.objects : vm.gc.sweep_list; o; o = o->next)
+      if (o->tt == T_PROTO) {
+        Proto* p = (Proto*)o;
+        if (p->ics)
+          for (uint32_t i = 0; i < p->ic_n; i++) {
+            p->ics[i].valid = 0;
+            p->ics[i].addr = 0;
+          }
+      }
+  }
 }
 static void gc_bump_move_epoch(VM& vm) {
-  uint8_t ne = (uint8_t)(vm.ic_addr_epoch + 1);
-  if (!ne) {  // 255 回绕：清空全部 IC 槽，避免旧代际假命中（含 uid 键槽的陈旧 val）
+  uint16_t ne = (uint16_t)(vm.ic_addr_epoch + 1);
+  if (!ne) {  // 65535 回绕：清空全部 IC 槽，避免旧地址/旧代际假命中
     gc_clear_all_ics(vm);
     ne = 1;
   }
@@ -2923,8 +3105,7 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
         o->size = (uint32_t)size;
         o->tt = (uint8_t)tt;
         o->marked = (uint16_t)(g_white(vm) | AGE_NEW);
-        o->uid = ++g.next_uid;
-        // 侧表：MemView 出生登记（死亡视图要在 minor 收口前断开 owner/归还导出计数）
+                // 侧表：MemView 出生登记（死亡视图要在 minor 收口前断开 owner/归还导出计数）
         if (tt == T_MEMVIEW)
           nrs_table_push(vm, &g.nrs_views, &g.nrs_views_n, &g.nrs_views_cap, o);
         g.total_bytes += size;
@@ -2971,8 +3152,7 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
   }
   o->size = (uint32_t)size;
   o->tt = (uint8_t)tt;
-  o->uid = ++g.next_uid;
-  g.total_bytes += size;
+    g.total_bytes += size;
   if (g.phase != GCS_SWEEP) g.young_bytes += size;  // 清扫期新对象为 OLD，不进幼年账
   return o;
 }
@@ -3058,6 +3238,7 @@ void gc_free_all(VM& vm) {
   vm.gc.co_roots_n = 0;  // 数组本体 vm_destroy 释放（全清路径不逐个摘除）
   vm.gc.finals_n = 0;
   vm.gc.old_bytes = 0;
+  gc_uid_clear(vm);  // 惰性 uid 侧表随全清释放
 }
 
 // ---- free_payload 释放通道 ----

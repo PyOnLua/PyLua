@@ -1060,7 +1060,7 @@ static uint64_t hash_plain(VM& vm, Value v) {
     case T_BYTES: return bytes_hash_lazy((Bytes*)o);
     case T_MEMVIEW: return ((MemView*)o)->hash;
     case T_U32STR: return ((U32Str*)o)->hash;  // 同文本 str 同值（键/元素互通）
-    default: return mix64(o->uid);  // 函数/原生/模块等：稳定身份号（跨搬迁不变）
+    default: return mix64(gc_obj_uid(vm, o));  // 函数/原生/模块等：惰性稳定身份号（跨搬迁不变）
   }
 }
 
@@ -1784,7 +1784,7 @@ uint64_t pyl_hash(VM& vm, Value v) {
     }
     case T_INSTANCE: {
       Instance* in = (Instance*)o;
-      uint64_t iuid = o->uid;  // 跨 __hash__ 回调搬迁后仍稳定的身份号
+      uint64_t iuid = gc_obj_uid(vm, o);  // 跨 __hash__ 回调搬迁后仍稳定的身份号（先取值再用）
       Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_HASH));
       if (f == VAL_NONE)  // __hash__ = None：类不可哈希（CPython 惯用法；先于载荷判定）
         pyl_error(vm, EXC_TYPE, "unhashable type: '%s'",

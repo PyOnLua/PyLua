@@ -181,7 +181,9 @@ enum TypeTag : uint8_t {
   T_COUNT
 };
 
-struct GCObject { GCObject* next; uint32_t size; uint8_t tt; uint16_t marked; uint64_t uid; };
+// 16B 对象头：next/size/tt/marked。稳定身份号 uid 已惰性化（见 gc_obj_uid 侧表），
+// 不再内联——id()/默认 hash/LRU/插件身份键在首次使用时分配，IC 键改用对象地址+搬迁代际。
+struct GCObject { GCObject* next; uint32_t size; uint8_t tt; uint16_t marked; };
 
 struct Str       { GCObject h; uint32_t hash; uint32_t len; char data[]; };
 // 字节串：Str 同型布局（无 NUL 终止）。
@@ -225,7 +227,7 @@ struct ICSlot {
   uint64_t ver1, ver2;
   uint8_t kind;
   uint8_t valid;   // == vm.ic_epoch：槽已填充（回绕时清 0）
-  uint8_t addr;    // == vm.ic_addr_epoch：保留的地址键防御位（当前无 kind 使用）
+  uint16_t addr;   // == vm.ic_addr_epoch：地址键代际（对象搬迁/清扫释放后失效；见 gc_bump_move_epoch）
   uint32_t aux;    // kind4/5 的 entry 下标（uid 键化后不再挤在 key1 高 16 位）
 };
 
@@ -677,6 +679,11 @@ struct GC {
   GCObject* young_last;          // 幼年前缀的最后一个对象；无幼年 = nullptr
   GCObject* old_head;            // 老年代段首；无老年代 = nullptr（幼年前缀的 next 指向它）
   uint64_t next_uid;             // 稳定身份号（id()/identity hash）：单调递增，跨搬迁不变
+  // ---- 惰性 uid 侧表（id()/默认 hash/LRU/插件身份键；GCObject 头不再内联 uid）----
+  // 开放寻址 (对象地址 -> uid)：搬迁时改键（gc_obj_uid_move），对象释放时删除；
+  // 空槽 o=nullptr，墓碑 o=(GCObject*)1。只在首次请求身份时插入，表规模 ∝ 活身份对象数。
+  struct UidEnt { GCObject* o; uint64_t uid; };
+  UidEnt* uids; uint32_t uids_cap; uint32_t uids_n; uint32_t uids_tomb;
   // ---- semispace 复制式年轻代（可搬对象专用；不可搬对象仍走 young 前缀 mark-sweep）----
   uint8_t* nrs[2];               // 两片 semispace（懒分配；alloc_fn 托管）
   size_t nrs_cap;                // 每片容量（字节）
@@ -866,7 +873,7 @@ struct VM {
   uint8_t mon_any;           // mon_active || mon_frames（调用/返回点合并快判）
   // IC 代际（每次 IC 命中校验）：与 mon 标志同线，避免被 64KiB 级数组挤到远处
   uint8_t ic_epoch;              // IC 填充代际（0=空；仅 255 回绕时整体清空，搬迁不再变）
-  uint8_t ic_addr_epoch;         // IC 地址键代际：每次有搬迁的 minor 递增；当前无消费者（防御位）
+  uint16_t ic_addr_epoch;        // IC 地址键代际：对象搬迁/清扫释放后递增（旧地址键整批失效）
   uint32_t type_dict_epoch;
   GC gc;
   // 字符串驻留池
@@ -1030,6 +1037,9 @@ void      abi_frame_release(VM& vm, uint32_t mark);
 void      abi_handles_destroy(VM& vm);
 void      gc_mark_abi_handles(VM& vm);
 void  gc_barrier_slow(VM& vm, GCObject* holder, GCObject* child);  // 写屏障慢路径
+// 惰性稳定身份号（id()/默认 hash/identity）：首次调用分配，单调唯一、跨搬迁不变。
+// 对象释放时侧表项删除（新对象不会继承旧 uid）；无 GC 点/不重入，表扩容失败抛 MemoryError。
+uint64_t gc_obj_uid(VM& vm, GCObject* o);
 inline void gc_barrier(VM& vm, GCObject* holder, Value v) {        // 容器写入屏障（内联快判）
   if (!v_is_ptr(v)) return;
   if (vm.gc.phase == GCS_PROPAGATE) { gc_barrier_slow(vm, holder, v_ptr(v)); return; }

@@ -1715,9 +1715,9 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
       break;
     }
     case T_LIST: case T_TUPLE: {
-      if (ctx.active.count(o->uid))
+      if (ctx.active.count(gc_obj_uid(vm, o)))
         pyl_error(vm, EXC_VALUE, "Circular reference detected");
-      if (o->tt == T_LIST) ctx.active.insert(o->uid);
+      if (o->tt == T_LIST) ctx.active.insert(gc_obj_uid(vm, o));
       out = yyjson_mut_arr(doc);
       // list/tuple 本体会随递归搬迁：每轮从 pin 槽重取 v/o，items/size 不缓存跨轮。
       for (uint32_t k = 0;; k++) {
@@ -1737,15 +1737,15 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
         }
         yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, e, depth + 1, ctx));
       }
-      { GCObject* o2 = v_ptr(v); if (o2 && o2->tt == T_LIST) ctx.active.erase(o2->uid); }
+      { GCObject* o2 = v_ptr(v); if (o2 && o2->tt == T_LIST) ctx.active.erase(gc_obj_uid(vm, o2)); }
       break;
     }
     case T_DICT: {
       GCObject* od = v_ptr(v);
       if (!od || od->tt != T_DICT) break;
-      if (ctx.active.count(od->uid))  // ② 循环引用（同 list）
+      if (ctx.active.count(gc_obj_uid(vm, od)))  // ② 循环引用（同 list）
         pyl_error(vm, EXC_VALUE, "Circular reference detected");
-      ctx.active.insert(od->uid);
+      ctx.active.insert(gc_obj_uid(vm, od));
       out = yyjson_mut_obj(doc);
       if (!ctx.sort_keys) {
         for (uint32_t k = 0;; k++) {
@@ -1802,7 +1802,7 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
           yyjson_mut_obj_add(out, key, vv);
         }
       }
-      { GCObject* oc = v_ptr(v); if (oc && oc->tt == T_DICT) ctx.active.erase(oc->uid); }
+      { GCObject* oc = v_ptr(v); if (oc && oc->tt == T_DICT) ctx.active.erase(gc_obj_uid(vm, oc)); }
       break;
     }
     default: {
