@@ -1,0 +1,10 @@
+attrs: 0 7 8
+dict replace: 10 None
+growth: 1 6
+payload subclass: [1, 2, 3, 4] L 1 5
+descr: 6 R 2
+code: fn 2 ['a', 'b']
+gc-in-init: [1] [5]
+del: True
+empty materialize: 1
+714 ok

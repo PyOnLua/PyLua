@@ -1,0 +1,123 @@
+# 714_instance_inline_slots —— Instance 内联槽 + InstanceExt（payload/host 外置）
+import gc
+
+# ---- 1. 0..8 属性：内联（<=4）→ 外置增长，值不丢 ----
+class P:
+    pass
+p = P()
+for i in range(8):
+    setattr(p, 'a%d' % i, i)
+assert [getattr(p, 'a%d' % i) for i in range(8)] == list(range(8))
+d = p.__dict__  # 触发物化
+assert d['a0'] == 0 and d['a7'] == 7
+p.a8 = 8
+assert p.a8 == 8 and p.__dict__['a8'] == 8
+print('attrs:', d['a0'], d['a7'], p.a8)
+
+# ---- 2. __dict__ 整体替换：旧属性随旧字典 ----
+p.__dict__ = {'z': 9}
+assert p.z == 9
+assert getattr(p, 'a0', None) is None
+p.z = 10
+assert p.z == 10
+print('dict replace:', p.z, getattr(p, 'a0', None))
+
+# ---- 3. 构造期写 6 个属性（4 内联 + 2 外置）----
+class Q:
+    def __init__(self):
+        self.a = 1
+        self.b = 2
+        self.c = 3
+        self.d = 4
+        self.e = 5
+        self.f = 6
+q = Q()
+assert (q.a, q.b, q.c, q.d, q.e, q.f) == (1, 2, 3, 4, 5, 6)
+print('growth:', q.a, q.f)
+
+# ---- 4. 内建载荷子类：载荷与属性共存 ----
+class MyList(list):
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.tag = 'L'
+ml = MyList([1, 2, 3])
+ml.append(4)
+assert list(ml) == [1, 2, 3, 4] and ml.tag == 'L' and ml == [1, 2, 3, 4]
+
+class MyDict(dict):
+    def __init__(self):
+        super().__init__()
+        self.n = 0
+md = MyDict()
+md['k'] = 1
+md.n = 5
+assert md['k'] == 1 and md.n == 5 and dict(md) == {'k': 1}
+print('payload subclass:', list(ml), ml.tag, md['k'], md.n)
+
+# ---- 5. 描述符（payload=Wrapper）与代码对象（payload=Proto）----
+class R:
+    def __init__(self):
+        self._v = 0
+    @property
+    def v(self):
+        return self._v
+    @v.setter
+    def v(self, x):
+        self._v = x * 2
+    @classmethod
+    def cm(cls):
+        return cls.__name__
+    @staticmethod
+    def sm(x):
+        return x + 1
+r = R()
+r.v = 3
+assert r.v == 6 and R.cm() == 'R' and R.sm(1) == 2
+print('descr:', r.v, R.cm(), R.sm(1))
+
+def fn(a, b=2):
+    return a + b
+c = fn.__code__
+assert c.co_name == 'fn' and c.co_argcount == 2
+assert list(c.co_varnames)[:2] == ['a', 'b']
+assert c is fn.__code__  # 缓存同一对象
+print('code:', c.co_name, c.co_argcount, list(c.co_varnames)[:2])
+
+# ---- 6. 构造期 GC：内联槽/属性经搬迁仍有效 ----
+class G:
+    def __init__(self):
+        self.a = [1]
+        self.b = [2]
+        self.c = [3]
+        self.d = [4]
+        gc.collect()
+        self.e = [5]
+g2 = G()
+gc.collect()
+assert g2.a == [1] and g2.d == [4] and g2.e == [5]
+print('gc-in-init:', g2.a, g2.e)
+
+# ---- 7. __del__ 与扩展块 ----
+hits = []
+class D:
+    def __init__(self):
+        self.items = list(range(5))
+    def __del__(self):
+        hits.append(len(self.items))
+for _ in range(20):
+    d = D()
+    d = None
+gc.collect()
+assert len(hits) > 0
+print('del:', len(hits) > 0)
+
+# ---- 8. 0 属性实例 + __dict__ 物化 ----
+class E:
+    pass
+e = E()
+e.__dict__
+e.x = 1
+assert e.x == 1 and e.__dict__['x'] == 1
+print('empty materialize:', e.x)
+
+print('714 ok')

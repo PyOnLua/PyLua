@@ -140,6 +140,69 @@ List* pyl_new_list(VM& vm) {
   // 精确根：返回未根对象；调用方写入扫描区/HandleScope 后才能跨 safepoint。
   return pyl_new_list_tmp(vm);
 }
+
+// ---------------- Instance 扩展块（payload/host/host_type 惰性外置） ----------------
+InstanceExt* inst_ensure_ext(VM& vm, Instance* in) {
+  if (inst_has_ext(in)) return in->ext;
+  InstanceExt* e = (InstanceExt*)gc_block_alloc(vm, sizeof(InstanceExt));
+  if (!e) {
+    vm.gc.oom_pending = 1;
+    pyl_throw_oom(vm, sizeof(InstanceExt));
+  }
+  e->payload = VAL_UNDEF;
+  e->host = nullptr;
+  e->host_type = nullptr;
+  in->ext = e;
+  in->slot_cap |= INST_EXT_BIT;
+  gc_payload_add(vm, sizeof(InstanceExt));
+  gc_nrs_track_payload(vm, (GCObject*)in);  // nursery 侧表：扩展块也是外置载荷
+  return e;
+}
+void inst_set_payload(VM& vm, Instance* in, Value v) {
+  InstanceExt* e = inst_ensure_ext(vm, in);
+  e->payload = v;
+  gc_barrier(vm, (GCObject*)in, v);
+}
+void inst_set_host_type(VM& vm, Instance* in, Type* t) {
+  InstanceExt* e = inst_ensure_ext(vm, in);
+  e->host_type = t;
+  if (t) gc_barrier(vm, (GCObject*)in, v_ptrv(t));
+}
+void inst_free_ext(VM& vm, Instance* in) {
+  if (!inst_has_ext(in)) return;
+  gc_payload_sub(vm, sizeof(InstanceExt));
+  gc_block_free(vm, in->ext, sizeof(InstanceExt));
+  in->ext = nullptr;
+  in->slot_cap &= ~INST_EXT_BIT;
+}
+// shape 槽扩容：首次从 inline_slots 开始（cap=4），超过 4 才外置；内联段不计 payload/不走池。
+void inst_slots_reserve(VM& vm, Instance* in, uint32_t need) {
+  uint32_t cap = inst_cap(in);
+  if (in->slots && need <= cap) return;
+  if (!in->slots) {  // 首次：用内联槽（未写槽必须是 VAL_UNDEF，否则物化/读取会看到垃圾）
+    for (uint32_t i = 0; i < 4; i++) in->inline_slots[i] = VAL_UNDEF;
+    in->slots = in->inline_slots;
+    inst_set_cap(in, 4);
+    cap = 4;
+    if (need <= 4) return;
+  }
+  bool was_inline = inst_slots_inline(in);
+  uint32_t ncap = cap ? cap : 4;
+  while (ncap < need) ncap *= 2;
+  Value* ns = nullptr;
+  if (was_inline) {
+    ns = (Value*)gc_block_alloc_checked(vm, (size_t)ncap * sizeof(Value));
+    for (uint32_t i = 0; i < cap; i++) ns[i] = in->inline_slots[i];
+  } else {
+    ns = (Value*)gc_block_grow_checked(vm, in->slots, (size_t)cap * sizeof(Value),
+                                       (size_t)ncap * sizeof(Value));
+  }
+  for (uint32_t i = cap; i < ncap; i++) ns[i] = VAL_UNDEF;
+  in->slots = ns;
+  inst_set_cap(in, ncap);
+  gc_payload_add(vm, (size_t)(was_inline ? ncap : (ncap - cap)) * sizeof(Value));
+  gc_nrs_track_payload(vm, (GCObject*)in);  // nursery 侧表：首次外置 slots
+}
 void list_push(VM& vm, List* l, Value v) {
   if (l->size == l->cap) {
     if (l->cap >= 0x40000000u) pyl_error(vm, EXC_OVERFLOW, "list capacity overflow");
@@ -1727,10 +1790,11 @@ uint64_t pyl_hash(VM& vm, Value v) {
         pyl_error(vm, EXC_TYPE, "unhashable type: '%s'",
                   in->type->name ? in->type->name->data : "?");
       // 内建载荷：不可变标量/元组子类取载荷哈希——与等值裸值同哈希（相等比较按载荷）
-      if (in->payload != VAL_UNDEF && !(v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION)) {
+      Value pl = inst_payload(in);
+      if (pl != VAL_UNDEF && !(v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION)) {
         uint8_t pk = in->type->payload_kind;
         if (pk == PK_TUPLE || pk == PK_STR || pk == PK_BYTES || pk == PK_INT || pk == PK_FLOAT)
-          return pyl_hash(vm, in->payload);
+          return pyl_hash(vm, pl);
         pyl_error(vm, EXC_TYPE, "unhashable type: '%s'",
                   in->type->name ? in->type->name->data : "?");
       }
@@ -1866,9 +1930,10 @@ bool pyl_ne(VM& vm, Value a, Value b) {
 static inline Value payload_for_eq(VM& vm, Value v) {
   if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
     Instance* in = (Instance*)v_ptr(v);
-    if (in->payload != VAL_UNDEF) {
+    Value pl = inst_payload(in);
+    if (pl != VAL_UNDEF) {
       Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_EQ));
-      if (!(v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION)) return in->payload;
+      if (!(v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION)) return pl;
     }
   }
   return v;
@@ -2163,7 +2228,8 @@ Value pyl_payload(VM& vm, Value v, uint8_t kind) {
   (void)vm;
   if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
     Instance* in = (Instance*)v_ptr(v);
-    if (in->payload != VAL_UNDEF && (kind == 0xFF || in->type->payload_kind == kind)) return in->payload;
+    Value pl = inst_payload(in);
+    if (pl != VAL_UNDEF && (kind == 0xFF || in->type->payload_kind == kind)) return pl;
   }
   return v;
 }
@@ -2176,12 +2242,12 @@ static inline Value payload_for_order(VM& vm, Value v, bool sets) {
     bool want = sets ? pk == PK_SET
                      : (pk == PK_LIST || pk == PK_TUPLE || pk == PK_STR ||
                         pk == PK_BYTES || pk == PK_BYTEARRAY || pk == PK_INT || pk == PK_FLOAT);
-    if (want && in->payload != VAL_UNDEF) {
+    if (want && inst_payload(in) != VAL_UNDEF) {
       for (Rid rid : {RID_LT, RID_LE, RID_GT, RID_GE}) {
         Value f = type_find_attr(vm, in->type, pyl_rstr(vm, rid));
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) return v;
       }
-      return in->payload;
+      return inst_payload(in);
     }
   }
   return v;
@@ -2773,7 +2839,7 @@ static bool inst_attr_get(VM& vm, Instance* in, Str* name, Value* out) {
   if (!in->shape) return false;
   int32_t sl = shape_find_slot(in->shape, name);
   if (sl < 0) return false;
-  Value v = (in->slots && (uint32_t)sl < in->slot_cap) ? in->slots[sl] : VAL_UNDEF;
+  Value v = (in->slots && (uint32_t)sl < inst_cap(in)) ? in->slots[sl] : VAL_UNDEF;
   if (v == VAL_UNDEF) return false;
   *out = v;
   return true;
@@ -3747,8 +3813,7 @@ Value pyl_code_from_proto(VM& vm, Proto* p) {
   cargs[10] = ltuple;
   Value code = pyl_call(vm, cv, cargs, 11);
   if (v_is_ptr(code) && v_ptr(code)->tt == T_INSTANCE) {
-    ((Instance*)v_ptr(code))->payload = v_ptrv(p);
-    gc_barrier(vm, v_ptr(code), v_ptrv(p));
+    inst_set_payload(vm, (Instance*)v_ptr(code), v_ptrv(p));  // 扩展块惰性建 + 写屏障
   }
   return code;
 }
@@ -4247,12 +4312,12 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_DICT))
       pyl_error(vm, EXC_TYPE, "__dict__ must be set to a dictionary, not a '%s'", pyl_type_name(vm, v));
     // shape 快速模式：丢弃槽布局，整体换成给定字典（CPython：旧字典独立存活）
-    if (in->slots) {
-      gc_payload_sub(vm, (size_t)in->slot_cap * sizeof(Value));
-      gc_block_free(vm, in->slots, (size_t)in->slot_cap * sizeof(Value));
+    if (in->slots && !inst_slots_inline(in)) {
+      gc_payload_sub(vm, (size_t)inst_cap(in) * sizeof(Value));
+      gc_block_free(vm, in->slots, (size_t)inst_cap(in) * sizeof(Value));
     }
     in->slots = nullptr;
-    in->slot_cap = 0;
+    inst_set_cap(in, 0);
     in->shape = nullptr;
     in->attrs = (Dict*)v_ptr(v);
     gc_barrier(vm, (GCObject*)in, v);
@@ -4272,17 +4337,8 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
         pyl_inst_materialize(vm, ov);  // 超限：物化（幂等），随后走字典路径
         in = (Instance*)v_ptr(ov);
       } else {
-        if (child->nslots > in->slot_cap) {
-          uint32_t ncap = in->slot_cap ? in->slot_cap * 2 : 4;
-          while (ncap < child->nslots) ncap *= 2;
-          uint32_t old_cap = in->slot_cap;
-          Value* ns = (Value*)gc_block_grow_checked(vm, in->slots,
-              (size_t)in->slot_cap * sizeof(Value), (size_t)ncap * sizeof(Value));
-          for (uint32_t i = in->slot_cap; i < ncap; i++) ns[i] = VAL_UNDEF;
-          in->slots = ns;
-          in->slot_cap = ncap;
-          gc_payload_add(vm, (size_t)(ncap - old_cap) * sizeof(Value));
-          gc_nrs_track_payload(vm, (GCObject*)in);  // nursery 侧表：首次 slots（去重位幂等）
+        if (child->nslots > inst_cap(in) || !in->slots) {
+          inst_slots_reserve(vm, in, child->nslots);
         }
         in->shape = child;  // 扩容成功后才提交布局（OOM 时实例保持原状）
         gc_barrier(vm, (GCObject*)in, v_ptrv(child));  // 🔴 OLD 实例 → 幼年 shape：minor 记忆集
@@ -4466,12 +4522,12 @@ void pyl_inst_delattr_generic(VM& vm, Value obj, Str* name) {
               name->data, in->type->name ? in->type->name->data : "?");
   // __dict__：换新空属性字典（旧字典独立存活——CPython 同）
   if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {
-    if (in->slots) {
-      gc_payload_sub(vm, (size_t)in->slot_cap * sizeof(Value));
-      gc_block_free(vm, in->slots, (size_t)in->slot_cap * sizeof(Value));
+    if (in->slots && !inst_slots_inline(in)) {
+      gc_payload_sub(vm, (size_t)inst_cap(in) * sizeof(Value));
+      gc_block_free(vm, in->slots, (size_t)inst_cap(in) * sizeof(Value));
     }
     in->slots = nullptr;
-    in->slot_cap = 0;
+    inst_set_cap(in, 0);
     in->shape = nullptr;
     in->attrs = pyl_new_dict(vm);
     gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));

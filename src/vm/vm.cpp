@@ -317,9 +317,6 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {
   gc_nrs_track_finalizer(vm, in);  // nursery 侧表：类型含 __del__ 的实例（终结预扫免全扫）
   in->attrs_version = 0;
   in->attrs = nullptr;
-  in->payload = VAL_UNDEF;  // 无内建载荷（内建继承阶段填充）
-  in->host = nullptr;
-  in->host_type = nullptr;
   in->attrs = pyl_new_dict(vm);
   Value m = v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false));
   Value at = v_ptrv(pyl_new_tuple(vm, &m, 1));
@@ -384,9 +381,6 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {
   gc_nrs_track_finalizer(vm, in);  // nursery 侧表（同上）
   in->attrs_version = 0;
   in->attrs = nullptr;
-  in->payload = VAL_UNDEF;
-  in->host = nullptr;
-  in->host_type = nullptr;
   in->attrs = pyl_new_dict(vm);
   Value serr = v_ptrv(pyl_str_new(vm, stext, (uint32_t)strlen(stext), false));
   Value ev[2] = {pyl_int(vm, eno), serr};
@@ -656,7 +650,8 @@ static void inplace_dict_ior(VM& vm, Value a, Value b) {
   // dict 子类实例同上，按载荷（实例留在调用方的操作数槽上保活）
   if (v_is_ptr(B()) && v_ptr(B())->tt == T_INSTANCE) {
     Instance* ib = (Instance*)v_ptr(B());
-    if (ib->payload != VAL_UNDEF && ib->type->payload_kind == PK_DICT) scope.set(sb, ib->payload);
+    Value bpl = inst_payload(ib);
+    if (bpl != VAL_UNDEF && ib->type->payload_kind == PK_DICT) scope.set(sb, bpl);
   }
   if (v_is_ptr(B()) && v_ptr(B())->tt == T_DICT) {   // mapping：逐键覆写
     IterGuard ig(vm, B());
@@ -756,17 +751,19 @@ Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
     if (o->tt == T_INSTANCE) {
       // 内建载荷：类 MRO 上没有脚本定义的 __iXxx__时
       Instance* in = (Instance*)o;
-      if (in->payload != VAL_UNDEF) {
+      Value pl = inst_payload(in);
+      if (pl != VAL_UNDEF) {
         Rid r0 = iop_rid(op);
         Value f0 = r0 == RID_COUNT ? VAL_UNDEF : type_find_attr(vm, in->type, pyl_rstr(vm, r0));
         if (!(v_is_ptr(f0) && v_ptr(f0)->tt == T_FUNCTION)) {
           Value bp = b;
           if (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE) {
             Instance* ib = (Instance*)v_ptr(b);
-            if (ib->payload != VAL_UNDEF && ib->type->payload_kind == in->type->payload_kind) bp = ib->payload;
+            Value bpl = inst_payload(ib);
+            if (bpl != VAL_UNDEF && ib->type->payload_kind == in->type->payload_kind) bp = bpl;
           }
-          Value r = pyl_arith_inplace(vm, op, in->payload, bp);
-          return r == ((Instance*)v_ptr(pa.get()))->payload ? pa.get() : r;
+          Value r = pyl_arith_inplace(vm, op, pl, bp);
+          return r == inst_payload((Instance*)v_ptr(pa.get())) ? pa.get() : r;
         }
       }
     }
@@ -2380,9 +2377,6 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
         gc_nrs_track_finalizer(vm, in);  // nursery 侧表：__init__ 抛错时实例仍可被回收
         in->attrs_version = 0;
         in->attrs = nullptr;
-        in->payload = VAL_UNDEF;  // 无内建载荷（内建继承阶段填充）
-        in->host = nullptr;
-        in->host_type = nullptr;
         instv = v_ptrv(in);
         co->stack[func_idx] = instv;
       }
@@ -3024,7 +3018,7 @@ enter_loop:;
         if (!in0->attrs && ic->key1 == ic_shape_key(in0)) {
           if (ic->kind == 6) {
             uint32_t sl = (uint32_t)ic->val;
-            Value sv = (in0->slots && sl < in0->slot_cap) ? in0->slots[sl] : VAL_UNDEF;
+            Value sv = (in0->slots && sl < inst_cap(in0)) ? in0->slots[sl] : VAL_UNDEF;
             if (sv != VAL_UNDEF) { R(i_a(inst)) = sv; continue; }  // 纯寄存器
           } else if (ic->ver2 & 1) {
             Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));
@@ -3357,7 +3351,7 @@ enter_loop:;
         if (ic->valid == vm.ic_epoch && ic->kind == 6 && ic->key1 == ic_shape_key(in) &&
             ic->key2 == (uintptr_t)name && ic->ver1 == ver_type) {
           uint32_t sl = (uint32_t)ic->val;
-          if (!in->attrs && in->slots && sl < in->slot_cap) {
+          if (!in->attrs && in->slots && sl < inst_cap(in)) {
             in->slots[sl] = val;
             in->attrs_version++;
             gc_barrier(vm, (GCObject*)in, val);
@@ -3575,7 +3569,7 @@ enter_loop:;
         if (!in0->attrs && ic->key1 == ic_shape_key(in0)) {
           if (ic->kind == 6) {
             uint32_t sl = (uint32_t)ic->val;
-            Value sv = (in0->slots && sl < in0->slot_cap) ? in0->slots[sl] : VAL_UNDEF;
+            Value sv = (in0->slots && sl < inst_cap(in0)) ? in0->slots[sl] : VAL_UNDEF;
             if (sv != VAL_UNDEF) {
               R(i_a(inst)) = sv;
               R(i_a(inst) + 1) = VAL_NOSELF;

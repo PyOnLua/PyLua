@@ -3334,7 +3334,7 @@ static const char* payload_owner(VM& vm, uint8_t kind) {
 static Value payload_self(VM& vm, Value self, uint8_t kind, const char* mname) {
   if (v_is_ptr(self) && v_ptr(self)->tt == T_INSTANCE) {
     Instance* in = (Instance*)v_ptr(self);
-    if (in->type->payload_kind == kind && in->payload != VAL_UNDEF) return in->payload;
+    if (in->type->payload_kind == kind && inst_payload(in) != VAL_UNDEF) return inst_payload(in);
   } else if (pyl_prim_kind(vm, self) == kind &&
              !(v_is_ptr(self) && v_ptr(self)->tt == T_SET && ((Set*)v_ptr(self))->frozen)) {
     return self;  // 裸内建值（frozenset 与 set 同种类，但不接收 set 的方法）
@@ -3349,7 +3349,7 @@ static Value payload_peer(VM& vm, Value v, uint8_t kind) {
   (void)vm;
   if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
     Instance* in = (Instance*)v_ptr(v);
-    if (in->type->payload_kind == kind && in->payload != VAL_UNDEF) return in->payload;
+    if (in->type->payload_kind == kind && inst_payload(in) != VAL_UNDEF) return inst_payload(in);
   }
   return v;
 }
@@ -3397,9 +3397,7 @@ static Value payload_new(VM& vm, const SlotDesc* sd, uint32_t args_base, int nar
   gc_nrs_track_finalizer(vm, in);  // nursery 侧表：载荷子类实例（用户子类可带 __del__）
   in->attrs_version = 0;  // gc_alloc 不清零：字段逐一初始化
   in->attrs = nullptr;
-  in->payload = payload;
-  in->host = nullptr;
-  in->host_type = nullptr;
+  inst_set_payload(vm, in, payload);  // 扩展块惰性建（内建载荷）
   return v_ptrv(in);
 }
 

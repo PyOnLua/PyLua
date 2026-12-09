@@ -106,6 +106,9 @@ WHITELIST = {
     ("List", "inline_items"): "内联小列表槽：cap<=4 时 items 指向本数组（object.cpp 的 "
     "list_is_inline 判定），gc_trav_list 逐元素扫 items[0,size)——同一块存储，字段名不出现在 "
     "trav 体里；增长后 items 改指堆块、本数组内容作废且无人再读（只比指针）",
+    ("Instance", "inline_slots"): "内联实例槽：slot_cap<=4 时 slots 指向本数组（pyl.h 的 "
+    "inst_slots_inline 判定），gc_trav_instance 沿 slots[0,shape->nslots) 逐元素标记——同一块 "
+    "存储，字段名不出现在 trav 体里；增长到 >4 后 slots 改指堆块、本数组内容作废（只比指针）",
 }
 
 # 指针基类型属于以下集合 → GC 引用候选（连同 Value 标量字段）

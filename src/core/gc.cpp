@@ -309,6 +309,11 @@ static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
     if (l->items == (Value*)((char*)o + offsetof(List, inline_items)))
       l->items = (Value*)((char*)nw + offsetof(List, inline_items));
   }
+  if (o->tt == T_INSTANCE) {  // 内联 slots 指针同样按偏移重算（扩展块指针不变：非移动）
+    Instance* in = (Instance*)nw;
+    if (in->slots == (Value*)((char*)o + offsetof(Instance, inline_slots)))
+      in->slots = (Value*)((char*)nw + offsetof(Instance, inline_slots));
+  }
   if (o->tt == T_FUNCTION) {  // upvals 表内联在 Function 尾部（自相对指针）：随对象搬迁按偏移重算
     Function* fn = (Function*)nw;
     if (fn->upvals == (Upvalue**)((char*)o + sizeof(Function)))
@@ -593,13 +598,16 @@ static void gc_trav_instance(VM& vm, GCObject* o) {
   Instance* in = (Instance*)o;
   gc_mark_obj(vm, &in->type);
   gc_mark_obj(vm, &in->attrs);
-  gc_mark_value(vm, &in->payload);  // VAL_UNDEF/立即数载荷非指针
-  gc_mark_obj(vm, &in->host_type);
-  // shape 布局：shape 是 GC 对象（带 parent/edges/key）；slots 是实例自有 Value 数组
-  gc_mark_obj(vm, &in->shape);
+  gc_mark_obj(vm, &in->shape);  // 两种布局互斥：非当前模式恒 nullptr
+  if (InstanceExt* e = inst_ext(in)) {  // 重实例字段（payload/host_type 是 GC 引用）
+    gc_mark_value(vm, &e->payload);
+    gc_mark_obj(vm, &e->host_type);
+  }
+  // shape 布局：slots 是实例自有 Value 数组（内联或外置）
   if (in->slots) {
     uint32_t n = in->shape ? in->shape->nslots : 0;
-    if (n > in->slot_cap) n = in->slot_cap;
+    uint32_t cap = inst_cap(in);
+    if (n > cap) n = cap;
     for (uint32_t i = 0; i < n; i++) gc_mark_value(vm, &in->slots[i]);
   }
 }
@@ -1534,7 +1542,10 @@ static size_t gc_payload_size_of(GCObject* o) {
     }
     case T_INSTANCE: {
       Instance* in = (Instance*)o;
-      return in->slots ? (size_t)in->slot_cap * sizeof(Value) : 0;
+      size_t n = (in->slots && !inst_slots_inline(in))
+                     ? (size_t)inst_cap(in) * sizeof(Value) : 0;
+      if (inst_has_ext(in)) n += sizeof(InstanceExt);
+      return n;
     }
     case T_SHAPE: {
       size_t n = 0;
@@ -3211,13 +3222,14 @@ static void gc_free_coroutine(VM& vm, GCObject* o) {
 }
 static void gc_free_instance(VM& vm, GCObject* o) {
   Instance* in = (Instance*)o;
-  if (in->slots) {
-    gc_payload_sub(vm, (size_t)in->slot_cap * sizeof(Value));
-    gc_block_free(vm, in->slots, (size_t)in->slot_cap * sizeof(Value));
+  if (in->slots && !inst_slots_inline(in)) {  // 内联 slots 随对象本体释放
+    gc_payload_sub(vm, (size_t)inst_cap(in) * sizeof(Value));
+    gc_block_free(vm, in->slots, (size_t)inst_cap(in) * sizeof(Value));
   }
   in->slots = nullptr;
-  in->slot_cap = 0;
+  inst_set_cap(in, 0);
   in->shape = nullptr;
+  inst_free_ext(vm, in);
 }
 static void gc_free_shape(VM& vm, GCObject* o) {
   Shape* s = (Shape*)o;

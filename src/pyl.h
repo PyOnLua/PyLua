@@ -314,11 +314,50 @@ enum VMTypeFlags : uint32_t {
   TF_CUSTOM_DELATTR = 4,  // MRO 里有 object 之外的 __delattr__（按 hook_epoch 缓存）
   TF_HAS_DEL        = 8,  // MRO 里有 object 之外的 __del__（GC 终结候选快判；按 hook_epoch 缓存）
 };
-struct Instance { GCObject h; Type* type; Dict* attrs; uint32_t attrs_version; Value payload; void* host; Type* host_type;
-                  // ---- 对象布局 shape（item 2）----
-                  // 快速模式：attrs==nullptr、shape!=nullptr、值在 slots[0..shape->nslots)；
-                  // 字典模式：attrs!=nullptr、shape==nullptr、slots==nullptr（物化后单向不回退）。
-                  Shape* shape; Value* slots; uint32_t slot_cap; uint32_t shape_pad_; };
+// 实例扩展块：内建载荷 / 宿主绑定字段。普通脚本实例不分配（惰性建，指针在 Instance::ext）。
+// 独立于对象本体分配（非 GC 对象、不参与 semispace 复制）；payload/host_type 由 gc_trav_instance
+// 挂根，实例回收时 inst_free_ext 释放。
+struct InstanceExt { Value payload; void* host; Type* host_type; };
+// slot_cap bit31 = 带 InstanceExt（低 31 位为 slot 容量）。
+constexpr uint32_t INST_EXT_BIT = 0x80000000u;
+struct Instance {
+  GCObject h;
+  Type* type;
+  // ---- 对象布局 shape（item 2）----
+  // 快速模式：attrs==nullptr、shape!=nullptr、值在 slots[0..shape->nslots)；
+  // 字典模式：attrs!=nullptr、shape==nullptr（物化后单向不回退）。
+  Dict* attrs;
+  Shape* shape;
+  uint32_t attrs_version;
+  uint32_t slot_cap;        // 低31位容量；bit31=INST_EXT_BIT
+  InstanceExt* ext;         // 重实例字段（payload/host/host_type），无则 nullptr
+  Value* slots;             // cap<=4 时指向 inline_slots（复制时自相对重定位）
+  Value inline_slots[4];    // 小实例内联槽：<=4 属性免外置分配
+};
+inline uint32_t inst_cap(const Instance* in) { return in->slot_cap & ~INST_EXT_BIT; }
+inline void inst_set_cap(Instance* in, uint32_t cap) {
+  in->slot_cap = (in->slot_cap & INST_EXT_BIT) | (cap & ~INST_EXT_BIT);
+}
+inline bool inst_has_ext(const Instance* in) { return (in->slot_cap & INST_EXT_BIT) != 0; }
+inline InstanceExt* inst_ext(const Instance* in) { return inst_has_ext(in) ? in->ext : nullptr; }
+inline Value inst_payload(const Instance* in) {
+  InstanceExt* e = inst_ext(in);
+  return e ? e->payload : VAL_UNDEF;
+}
+inline void* inst_host(const Instance* in) {
+  InstanceExt* e = inst_ext(in);
+  return e ? e->host : nullptr;
+}
+inline Type* inst_host_type(const Instance* in) {
+  InstanceExt* e = inst_ext(in);
+  return e ? e->host_type : nullptr;
+}
+inline bool inst_slots_inline(const Instance* in) { return in->slots == in->inline_slots; }
+// ext 惰性建 / 写入（setter 内含写屏障。实现见 object.cpp）。
+InstanceExt* inst_ensure_ext(VM& vm, Instance* in);
+void inst_set_payload(VM& vm, Instance* in, Value v);
+void inst_set_host_type(VM& vm, Instance* in, Type* t);
+void inst_free_ext(VM& vm, Instance* in);
 // 对象布局 shape（hidden class）：不可变、按 (parent,name) 结构共享、GC 对象。
 // 实例 chain 从类根 shape 起，每次新增属性名产生一个子 shape（slot = 父 nslots）。
 // shape 指针本身即布局版本：实例增删属性 ⇒ in->shape 变化 ⇒ PC 侧 IC 自然失效。
