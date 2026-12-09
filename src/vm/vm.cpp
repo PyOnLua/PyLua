@@ -73,11 +73,12 @@ bool pyl_diag_extract_line(const char* buf, uint32_t len, uint32_t line,
 }
 
 // ---------------- 内联缓存（技术方案 §5.3） ----
-// IC 指令白名单：与 ics_at 的调用点一一对应（GETGLOBAL/GETFIELD/SETFIELD/SELF/CALL）。
+// IC 指令白名单：与 ics_at 的调用点一一对应（GETGLOBAL/SETGLOBAL/GETFIELD/SETFIELD/SELF/CALL）。
 // 其余指令（MOVE/LOADI/算术/跳转…）不分配槽——旧版按 ncode×48B 全量分配，绝大多数槽永远空置。
 static inline bool ic_opcode(Op op) {
   switch (op) {
-    case OP_GETGLOBAL: case OP_GETFIELD: case OP_SETFIELD: case OP_SELF: case OP_CALL:
+    case OP_GETGLOBAL: case OP_SETGLOBAL: case OP_GETFIELD: case OP_SETFIELD:
+    case OP_SELF: case OP_CALL:
       return true;
     default: return false;
   }
@@ -2910,7 +2911,38 @@ enter_loop:;
       chk_def(vm, val);
       Function* fn = (Function*)v_ptr(*ci->func);
       Dict* env = (Dict*)v_ptr(*fn->upvals[0]->slot);
-      dict_set_str(vm, env, kname(vm, proto, i_bx(inst)), val);
+      Str* name = kname(vm, proto, i_bx(inst));
+      ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+      // kind9：全局写槽缓存（key1=env uid，key2=name*，ver1=env->gen，aux=entry 下标）。
+      // 同键更新不改 gen（仅新键/清墓碑触发 rehash 才 ++）：命中直写 entries[ei].v，
+      // version++ 维持 GETGLOBAL kind3（builtins 值缓存）的失效依据。
+      if (env && ic->valid == vm.ic_epoch && ic->kind == 9 &&
+          ic->key1 == ic_uid_key((GCObject*)env) && ic->key2 == (uintptr_t)name &&
+          ic->ver1 == env->gen) {
+        uint32_t ei = ic->aux;
+        if (ei < env->esize && env->entries[ei].k == v_ptrv(name)) {
+          env->entries[ei].v = val;
+          env->version++;
+          gc_barrier(vm, (GCObject*)env, val);
+          continue;  // 纯载荷写 + 屏障：无分配/无重入
+        }
+      }
+      dict_set_str(vm, env, name, val);
+      base = vm.co->ci->base;  // dict_set_str 走既有键时常规路径不重入；恒稳重取防御
+      fn = (Function*)v_ptr(*ci->func);
+      env = (Dict*)v_ptr(*fn->upvals[0]->slot);
+      if (env && env->esize <= 0xFFFF) {
+        int32_t ei = dict_find_index_str(vm, env, name);
+        if (ei >= 0) {
+          ic->key1 = ic_uid_key((GCObject*)env);
+          ic->key2 = (uintptr_t)name;
+          ic->ver1 = env->gen;
+          ic->aux = (uint32_t)ei;
+          ic->val = VAL_NONE;  // 不持 GC 引用
+          ic->kind = 9;
+          ic_fill(vm, ic);
+        }
+      }
       VM_BREAK();
     }
     VM_CASE(GETUPVAL) {

@@ -216,6 +216,8 @@ struct TryBlock  { uint32_t start, end, handler; uint8_t depth; uint32_t hend; }
 struct ProtoLocalVar { uint16_t name; uint8_t reg; uint32_t start, end; };
 
 // 内联缓存槽（按指令 PC 侧表索引；技术方案 §5.3）FIELD: key1=类型指纹(instance→Type* / 原生→tt<<8)  key2=name*  ver1=dict->version GLOBAL: key1=env Dict*  key2=name*  ver1=env->version  ver2=builtins->version SLOT: key1=实例指针(低48位)|entry下标(高16位)  key2=name* ver1=type->dict->version  ver2=attrs->gen——读写共用；命中直访 entries[下标]（覆写不 bump gen → 读写交替不失效；新键/删除/rehash → gen 失效重验）
+// 现行 kind：1/2 GETFIELD 方法/值、3 GETGLOBAL(builtins 值)、4 GETFIELD 槽、5 GETGLOBAL 槽、
+// 6/7 SELF shape 槽/方法、8 CALL 被调者、9 SETGLOBAL 写槽（键均为 uid 稳定键；addr 无消费者）。
 struct ICSlot {
   uintptr_t key1, key2;
   Value val;
