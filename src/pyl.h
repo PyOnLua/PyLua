@@ -117,7 +117,7 @@ enum Op : uint8_t {
   // 原位变体（iAsBx 无 k 位，需独立操作码）
   OP_IADDI, OP_ISUBI, OP_IMULI,
   OP_FORPREP, OP_FORLOOP,
-  OP_SAFEPOINT,   // 显式 GC 安全点：唯一允许 gc_check 的字节码指令（codegen 在调用点/批量分配前发）
+  OP_SAFEPOINT,   // 旧字节码兼容（v18/v19 .plc 仍可含）：新 codegen 不再发射，GC 轮询在 handler 尾部
   // 自适应特化变体（运行时 quickening 产物，编译器不发射、.plc 不序列化；编码与泛型同型）。
   // 解释器在泛型 ADD/SUB/MUL 的 int48 快路径命中时就地改写操作码；类型/界失效即改回
   // 泛型并转慢路径（纯自改写，无侧表、无版本/调试兼容负担）。见 docs/虚拟机架构优化分析 §二.1。
@@ -1072,7 +1072,8 @@ inline bool gc_due(VM& vm) {
     return true;
   return false;
 }
-// 显式 safepoint：字节码 OP_SAFEPOINT 与 native 长循环共用的唯一 GC 入口。
+// 显式 safepoint：解释器重入/分配 handler 尾部（gc_safepoint_blocked）、回边 poll、
+// 旧字节码 OP_SAFEPOINT 与 native 长循环共用的唯一 GC 入口。
 inline void gc_safepoint(VM& vm) { if (gc_due(vm)) gc_check(vm); }
 // 阈值重算（配置变更/总字节变化后调用；只读热路径不调用）。
 void  gc_update_thresholds(VM& vm);

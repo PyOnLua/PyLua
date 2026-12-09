@@ -12,7 +12,7 @@ PyLua 的根模型从“**栈即根 + 保活表兜底**”改为“**精确根 +
 
 - **解释器寄存器/实参栈**与**协程 handle 根区**是仅有的临时根来源；C 栈永不扫描。
 - `gc_alloc` **不再自动入根**；分配产物必须立即写入扫描区或 `HandleScope`。
-- GC **只在显式 safepoint** 发生：字节码 `OP_SAFEPOINT`、回边 poll、调用点 poll、native `pyl_gc_poll`、显式 `gc.collect()`。
+- GC **只在显式 safepoint** 发生：解释器重入/分配 handler 尾部的 `gc_safepoint_blocked`、回边 poll、调用点 poll、旧字节码 `OP_SAFEPOINT`（2026-12-09 起新 codegen 不发射）、native `pyl_gc_poll`、显式 `gc.collect()`。
 - 旧 `keep` 表、`keep_mark` 水位、`keep_trim`、`gc_check_tail`、`KeepRelease`、`gc_keep_host_flush` **全部删除**。
 
 ---
@@ -60,16 +60,14 @@ using HandleScope = RootScope;   // roots_n 水位 + LIFO 收口
 
 ### 3.1 字节码层
 
-- 新增 `OP_SAFEPOINT`（操作码 84；当前 `OP_COUNT` = 88），无操作数。
-- `codegen` 在**调用点/批量分配点**自动发射：
-  `CALL` / `CALL_LIST` / `TAILCALL`、`NEWLIST` / `NEWTUPLE` / `NEWDICT` / `NEWSET`、
-  `LIST_APPEND` / `DICT_INSERT` / `SET_INSERT` / `SETKWDEF`、`CLOSURE`、`CONCAT`。
+- `OP_SAFEPOINT`（操作码 84；当前 `OP_COUNT` = 88），无操作数，**仅旧 `.plc` 兼容**。
+- **2026-12-09 起新 `codegen` 不再发射 `OP_SAFEPOINT`**：GC 轮询折入解释器各重入/分配 handler 尾部的 `gc_safepoint_blocked`（`CALL`/`CALL_LIST`/`TAILCALL`/`NEWLIST`/`NEWTUPLE`/`NEWDICT`/`NEWSET`/`LIST_APPEND`/`DICT_INSERT`/`SET_INSERT`/`CLOSURE`/`CONCAT`），每实例一次与旧前置 safepoint 频率一致；旧 `.plc` 中的 `OP_SAFEPOINT` 仍由 VM 执行。
 - **回边 poll** 是 `JMP(back)` / `FORLOOP` 的指令属性：解释器只在 `gc_due(vm)` 为真时调 `gc_safepoint`——判定用 GC 侧缓存的 `minor_threshold`/`nursery_trigger`（`young_bytes`、semispace 填充、增量周期、stress/OOM、终结队列、老年代软上限等），热路径不重算阈值。
 
 ### 3.2 解释器
 
-- `OP_SAFEPOINT` 是唯一直接调用 `gc_safepoint` 的字节码指令；命中后必须 `VM_BREAK` 重取 `ci/base/proto`（finalizer/weak 回调可重入）。
-- 原 `gc_check_tail`/`keep_trim` 全部删除；调用点/批量分配点由 `OP_SAFEPOINT` 覆盖。
+- 各重入/分配 handler 尾部调用 `gc_safepoint_blocked(vm)` 后经 `VM_BREAK` 重取 `ci/base/proto`（finalizer/weak 回调可重入）；旧字节码的 `OP_SAFEPOINT` 命中后同样 `VM_BREAK`。
+- 原 `gc_check_tail`/`keep_trim` 全部删除；调用点/批量分配点由 handler 尾 safepoint 覆盖。
 - `precall` 的生成器创建/类型构造分支保留 `gc_safepoint`（native 经 `pyl_call_kw` 进入时没有字节码 safepoint）。
 
 ### 3.3 native / 宿主
@@ -121,7 +119,7 @@ using HandleScope = RootScope;   // roots_n 水位 + LIFO 收口
 
 - `gc_alloc`/`pyl_new_*` 返回后，若在下一个 safepoint 前没有写入 `stack`/`roots`，对象可能被回收。
 - 长循环 native 代码必须显式 `pyl_gc_poll`；否则内存只增不减（不再有 keep 表的隐式回收窗口）。
-- 旧 `.plc`（不含 `OP_SAFEPOINT` 的旧指令集）仍可加载，但调用/批量分配前没有显式安全点，只依赖解释器兜底检查；按新契约应重新编译以携带显式 safepoint（本分支无兼容负担）。
+- 旧 `.plc` 若携带 `OP_SAFEPOINT`（v18/v19 缓存）仍可加载并照常执行；新 codegen 产出的字节码不含该指令，GC 轮询由 handler 尾承接——两者可混合运行，无需重编缓存。
 - 旧 `.pil`（ABI < 8）不再兼容；插件需按当前 v8 头重新编译，长循环调用 `api->gc_poll`，跨调用保存的对象值改用持久句柄。加载期只按 `pyl_abi_version`（`> 宿主版本` 拒绝）把关，不引入布局签名。
 
 ---

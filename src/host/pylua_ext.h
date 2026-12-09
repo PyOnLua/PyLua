@@ -278,7 +278,7 @@ struct pyl_ApiV1 {
                       uint32_t flags, pyl_cfun_t fn, void* user);
 
   // ---- v7：精确根 safepoint 轮询 ----
-  // 插件长循环每 N 次迭代调用；语义等同解释器 OP_SAFEPOINT。
+  // 插件长循环每 N 次迭代调用；语义等同解释器 handler 尾 safepoint。
   // 注意：api->new_* / pcall / getitem 等返回值不自动入根；跨 API 调用继续持有的值
   // 必须用 roots_mark/roots_push 保活，作用域结束 roots_release。
   void (*gc_poll)(pyl_vm*);
