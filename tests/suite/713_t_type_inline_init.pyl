@@ -1,0 +1,116 @@
+# 713_t_type_inline_init —— T_TYPE 构造原地压 __init__ 帧（免嵌套 pylV_execute）
+import gc
+import sys
+
+# ---- 1. 基本 / 默认值 / 关键字 / 变参 ----
+class A:
+    def __init__(self, x, y=2):
+        self.x = x
+        self.y = y
+a = A(1)
+print('basic:', a.x, a.y)
+assert (a.x, a.y) == (1, 2)
+assert A(1, 20).y == 20
+assert A(x=3).y == 2
+
+class F:
+    def __init__(self, *args, **kw):
+        self.n = len(args)
+        self.k = kw.get('k', -1)
+f = F(1, 2, k=3)
+print('varargs:', f.n, f.k)
+assert f.n == 2 and f.k == 3
+
+# ---- 2. __init__ 返回值忽略（含尾调用：帧复用必须被禁用）----
+class B:
+    def __init__(self):
+        return 99
+print('ret-ignore:', isinstance(B(), B))
+assert isinstance(B(), B)
+
+def helper(o):
+    return 123
+class C:
+    def __init__(self, x):
+        self.x = x
+        return helper(self)  # 尾调用：CI_INIT_RET 帧不得做 TCO 帧复用
+c = C(5)
+print('tail init:', isinstance(c, C), c.x)
+assert isinstance(c, C) and c.x == 5
+
+# ---- 3. 异常：__init__ 抛错不得返回半成品 ----
+class D:
+    def __init__(self):
+        self.partial = 1
+        raise RuntimeError('init-boom')
+try:
+    D()
+    raised = False
+except RuntimeError:
+    raised = True
+print('raise:', raised)
+assert raised
+
+# ---- 4. __new__ + __init__ ----
+class E:
+    def __new__(cls):
+        o = object.__new__(cls)
+        o.created = True
+        return o
+    def __init__(self):
+        self.inited = True
+e = E()
+print('new+init:', e.created, e.inited)
+assert e.created and e.inited
+
+# ---- 5. 继承 super().__init__ ----
+class Base:
+    def __init__(self, x):
+        self.x = x
+class Sub(Base):
+    def __init__(self, x):
+        super().__init__(x + 1)
+s = Sub(1)
+print('super:', s.x)
+assert s.x == 2
+
+# ---- 6. __init__ 内部触发 GC：实例/属性经搬迁仍有效 ----
+class G:
+    def __init__(self):
+        self.items = [1, 2, 3]
+        self.s = 'abc'
+        gc.collect()
+        self.items.append(4)
+g = G()
+gc.collect()
+print('gc-in-init:', g.items, g.s)
+assert g.items == [1, 2, 3, 4] and g.s == 'abc'
+
+# ---- 7. trace：__init__ 帧的 call/return 事件可见，构造结果为实例 ----
+ev = []
+def tr(frame, event, arg):
+    if frame.f_code.co_name == '__init__':
+        ev.append(event)
+    return tr
+sys.settrace(tr)
+t = A(7)
+sys.settrace(None)
+print('trace events:', ev)
+assert ('call' in ev and 'return' in ev and isinstance(t, A))
+
+# ---- 8. 生成器内构造（inline resume 边界）----
+def gen():
+    yield A(9)
+g2 = gen()
+a2 = next(g2)
+print('in-gen:', a2.x)
+assert a2.x == 9
+
+# ---- 9. 构造失败后 VM 仍能正常构造 ----
+try:
+    D()
+except RuntimeError:
+    pass
+assert A(11).x == 11
+
+print('713 ok')

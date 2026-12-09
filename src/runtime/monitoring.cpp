@@ -260,9 +260,10 @@ Value mon_frame_for(VM& vm, CallInfo* ci, Coroutine* owner) {
   Coroutine* co = owner ? owner : vm.co;
   if (!ci || !co || ci == &co->base_ci || !ci->proto) return VAL_NONE;
   if (ci_mon_id(ci) == 0) {
-    uint32_t nid = (++vm.mon_next_id) & 0x7FFFFFFFu;
-    if (!nid) nid = (++vm.mon_next_id) & 0x7FFFFFFFu;
-    ci->mon_id = (ci->mon_id & 0x80000000u) | nid;  // 懒分配（保留 started 位）
+    uint32_t nid = (++vm.mon_next_id) & 0x3FFFFFFFu;
+    if (!nid) nid = (++vm.mon_next_id) & 0x3FFFFFFFu;
+    // 懒分配：保留 started(bit31) 与 CI_INIT_RET(bit30) 位
+    ci->mon_id = (ci->mon_id & (0x80000000u | CI_INIT_RET_BIT)) | nid;
   }
   MonitorState* m = mon_state(vm);
   mon_prune_dead_frames(vm, m);

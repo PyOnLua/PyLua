@@ -483,14 +483,20 @@ struct CallInfo {
   uint32_t frame_top;      // 本帧占用栈顶（func下标+1+maxstack）
   uint32_t entry_top;      // 压帧前 stack_top（RETURN/unwind 收缩目标——native 调用区合法位于 caller frame_top 之上，不可按 frame_top 收缩）
   uint32_t last_line;      // 监控 LINE 事件：上一条已分发指令的行号（0=未分发）
-  uint32_t mon_id;         // 调试帧唯一 id（低31位；bit31 = started 标志——控制 CallInfo 不超 64 字节）
+  uint32_t mon_id;         // 调试帧唯一 id（低30位；bit30 = CI_INIT_RET（T_TYPE 原地 __init__ 帧：
+                            //   RETURN 以 base[0] 的 self 替换返回值）；bit31 = started 标志）
 };
+// T_TYPE 构造免嵌套 pylV_execute：原地压入的 __init__ 帧标记。mon_id 位域划分：
+// [0,29] 帧 id、bit30 init 帧、bit31 started。调试 id 分配处必须保留 bit30。
+constexpr uint32_t CI_INIT_RET_BIT = 0x40000000u;
 inline bool ci_started(const CallInfo* c) { return (c->mon_id & 0x80000000u) != 0; }
 inline void ci_set_started(CallInfo* c, bool s) {
   if (s) c->mon_id |= 0x80000000u;
   else c->mon_id &= 0x7FFFFFFFu;
 }
-inline uint32_t ci_mon_id(const CallInfo* c) { return c->mon_id & 0x7FFFFFFFu; }
+inline uint32_t ci_mon_id(const CallInfo* c) { return c->mon_id & 0x3FFFFFFFu; }
+inline bool ci_init_ret(const CallInfo* c) { return (c->mon_id & CI_INIT_RET_BIT) != 0; }
+inline void ci_set_init_ret(CallInfo* c) { c->mon_id |= CI_INIT_RET_BIT; }
 
 enum CoStatus : uint8_t { CO_NEW = 0, CO_SUSPENDED, CO_RUNNING, CO_NORMAL, CO_DEAD };
 

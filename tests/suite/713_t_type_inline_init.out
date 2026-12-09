@@ -1,0 +1,11 @@
+basic: 1 2
+varargs: 2 3
+ret-ignore: True
+tail init: True 5
+raise: True
+new+init: True True
+super: 2
+gc-in-init: [1, 2, 3, 4] abc
+trace events: ['call', 'line', 'line', 'return']
+in-gen: 9
+713 ok
