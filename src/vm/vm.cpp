@@ -2226,6 +2226,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
       m->globals = nullptr;
       m->name = (Str*)v_ptr(a0);
       m->globals = pyl_new_dict(vm);
+      gc_barrier(vm, (GCObject*)m, v_ptrv(m->globals));  // 清扫期 Module 出生即 OLD
       dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), a0);
       return v_ptrv(m);
     }
@@ -3101,6 +3102,26 @@ enter_loop:;
       // pyl_lookup_attr 可重入（attrs generic 的键 __eq__）：base/obj 须重取后再写回
       base = vm.co->ci->base;
       obj = base[i_b(inst)];
+      // 指纹/版本必须以重入后的现地址重算：fp_v/ver_attrs 是裸地址/代内版本，旧值配上
+      // 新 ic_addr_epoch 回填会让下一次同址新对象假命中（错值/错方法/写错槽）。
+      if (v_is_ptr(obj)) {
+        GCObject* o2 = v_ptr(obj);
+        if (o2->tt == T_INSTANCE) {
+          Instance* in2 = (Instance*)o2;
+          fp_m = ic_ptr_key((const GCObject*)in2->type);
+          fp_v = ic_ptr_key((GCObject*)in2);
+          ver_type = type_mro_stamp(vm, in2->type);
+          ver_attrs = ((uint64_t)in2->attrs_version << 32) | (uint64_t)(in2->attrs ? in2->attrs->gen : 0);
+        } else {
+          uintptr_t sub = (o2->tt == T_DICTVIEW) ? ((DictView*)o2)->kind
+                        : (o2->tt == T_SET)      ? ((Set*)o2)->frozen
+                        : (o2->tt == T_BOUND)    ? (uintptr_t)(v_is_ptr(((Bound*)o2)->func) && v_ptr(((Bound*)o2)->func)->tt == T_FUNCTION)
+                                                : 0;
+          fp_m = fp_v = (((uintptr_t)o2->tt + 1) << 8) | (sub << 16) | 1;
+        }
+      } else {
+        fp_m = fp_v = (((uintptr_t)vtag(obj) + 1) << 40) | 2;
+      }
       // B 轨：后置域改经恒稳 ci 下标写
       if (kind == 1) {
         Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));  // 建出即写回，不入根
@@ -3631,6 +3652,24 @@ enter_loop:;
       // pyl_lookup_attr 可重入（attrs generic 的键 __eq__）：写回/绑定前重取 base 与 obj
       base = vm.co->ci->base;
       obj = base[i_b(inst)];
+      // 指纹/版本按重入后的现地址重算（同 GETFIELD：旧键 + 新地址代际 = 假命中）
+      if (v_is_ptr(obj)) {
+        GCObject* o2 = v_ptr(obj);
+        if (o2->tt == T_INSTANCE) {
+          Instance* in2 = (Instance*)o2;
+          fp_m = ic_ptr_key((const GCObject*)in2->type);
+          ver_type = type_mro_stamp(vm, in2->type);
+          ver_attrs = ((uint64_t)in2->attrs_version << 32) | (uint64_t)(in2->attrs ? in2->attrs->gen : 0);
+        } else {
+          uintptr_t sub = (o2->tt == T_DICTVIEW) ? ((DictView*)o2)->kind
+                        : (o2->tt == T_SET)      ? ((Set*)o2)->frozen
+                        : (o2->tt == T_BOUND)    ? (uintptr_t)(v_is_ptr(((Bound*)o2)->func) && v_ptr(((Bound*)o2)->func)->tt == T_FUNCTION)
+                                                : 0;
+          fp_m = (((uintptr_t)o2->tt + 1) << 8) | (sub << 16) | 1;
+        }
+      } else {
+        fp_m = (((uintptr_t)vtag(obj) + 1) << 40) | 2;
+      }
       if (kind == 1) {  // 类路径函数/native：绑定形态。写回经恒稳 ci
         // 分配可为 GC 点搬栈——R 的缓存 base 在此不可信；与 GETFIELD 同纪律
         vm.co->ci->base[i_a(inst)] = raw;
@@ -3839,6 +3878,7 @@ enter_loop:;
       }
       Value callee = vm.co->stack[fi];
       chk_def(vm, callee);
+      LocalPin lpcallee(vm, callee);  // precall 内 bind_args/默认值 thunk 可搬迁：回填键按现地址重算
       // CALL 点单态 IC（kind=8）：key1=被调者（BOUND 记内层函数）的 uid|bit63，key2=形状。
       // uid 跨复制/晋升稳定，Call IC 不再需要地址代际；与属性 kind4（实例 uid 键）共用同一套
       // "GC 对象身份键"语义（kind 编号只用于区分键槽布局）。
@@ -3910,25 +3950,31 @@ enter_loop:;
         }
       }
       // 慢路径：precall 全量分发，随后按形状回填缓存（多形/复杂形状不缓存）。
+      // 键必须在 precall 之后按被调者的现地址算：入帧前的 fp 是旧地址，配上新
+      // ic_addr_epoch 会让搬迁后的同址新函数假命中（CALL 直跳错误 Proto）。
+      auto call_ic_keys = [&](uintptr_t* k1, uint32_t* k2, int* valid) {
+        *k1 = 0; *k2 = 0; *valid = 0;
+        Value callee_now = lpcallee.get();
+        if (!v_is_ptr(callee_now)) return;
+        GCObject* c2 = v_ptr(callee_now);
+        if (c2->tt == T_FUNCTION && !(((Function*)c2)->p->flags & PF_GENERATOR)) {
+          *k1 = ic_ptr_key(c2); *k2 = 1; *valid = 1;
+        } else if (c2->tt == T_NATIVE) {
+          *k1 = ic_ptr_key(c2); *k2 = 2; *valid = 1;
+        } else if (c2->tt == T_BOUND && v_is_ptr(((Bound*)c2)->func)) {
+          GCObject* f2 = v_ptr(((Bound*)c2)->func);
+          if (f2->tt == T_FUNCTION && !(((Function*)f2)->p->flags & PF_GENERATOR)) {
+            *k1 = ic_ptr_key(f2); *k2 = 3; *valid = 1;
+          } else if (f2->tt == T_NATIVE) {
+            *k1 = ic_ptr_key(f2); *k2 = 4; *valid = 1;
+          }
+        }
+      };
       uintptr_t ic_key1 = 0;
       uint32_t ic_key2 = 0;
       int ic_valid = 0;
-      if (v_is_ptr(callee)) {
-        GCObject* co_ = v_ptr(callee);
-        if (co_->tt == T_FUNCTION && !(((Function*)co_)->p->flags & PF_GENERATOR)) {
-          ic_key1 = ic_ptr_key(co_); ic_key2 = 1; ic_valid = 1;
-        } else if (co_->tt == T_NATIVE) {
-          ic_key1 = ic_ptr_key(co_); ic_key2 = 2; ic_valid = 1;
-        } else if (co_->tt == T_BOUND && v_is_ptr(((Bound*)co_)->func)) {
-          GCObject* f2 = v_ptr(((Bound*)co_)->func);
-          if (f2->tt == T_FUNCTION && !(((Function*)f2)->p->flags & PF_GENERATOR)) {
-            ic_key1 = ic_ptr_key(f2); ic_key2 = 3; ic_valid = 1;
-          } else if (f2->tt == T_NATIVE) {
-            ic_key1 = ic_ptr_key(f2); ic_key2 = 4; ic_valid = 1;
-          }
-        }
-      }
       if (precall(vm, fi, nargs, nullptr) == PRE_PY_FRAME) {
+        call_ic_keys(&ic_key1, &ic_key2, &ic_valid);
         ic->key1 = ic_key1; ic->key2 = ic_key2; ic->kind = 8;
         ic->val = VAL_NONE;  // kind8 不持 GC 引用（防止槽从值缓存 kind 切换时滞留）
         ic->valid = ic_valid ? vm.ic_epoch : 0;
@@ -3940,6 +3986,7 @@ enter_loop:;
           // 指令边界（进入被调帧）
         continue;
       }
+      call_ic_keys(&ic_key1, &ic_key2, &ic_valid);
       ic->key1 = ic_key1; ic->key2 = ic_key2; ic->kind = 8;
       ic->val = VAL_NONE;
       ic->valid = ic_valid ? vm.ic_epoch : 0;
@@ -4219,6 +4266,12 @@ enter_loop:;
         return out;  // init 帧：返回 self（pyl_call_kw(class) 直调路径）
       }
       SYNC();
+      // 纯 Python 递归（无循环/无分配）的回收安全点：每层 RETURN 兑现一次回边级轮询。
+      // 没有它，深递归拼接/大整数运算在无回边、无大分配时可能一路冲到底直到 OOM。
+      if (__builtin_expect(gc_backedge_due(vm), 0)) {
+        gc_safepoint_blocked(vm);
+        SYNC();  // gc_check 可经 drain 回调/缩容搬栈
+      }
       pc = ci->saved_pc;
       continue;
     }
@@ -5155,6 +5208,9 @@ Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, List* args) {
   co->status = CO_NEW;
   co->gen_func = func;
   co->gen_args = args;
+  // 清扫期 T_COROUTINE 出生即 OLD：gen_func/gen_args 可为幼年（精确记忆集后必需）
+  gc_barrier(vm, (GCObject*)co, func);
+  if (args) gc_barrier(vm, (GCObject*)co, v_ptrv(args));
   co->prev = nullptr;
   co->resume_arg = VAL_NONE;
   co->yield_value = VAL_NONE;
@@ -5480,6 +5536,7 @@ Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env) {
   fn->upvals[0] = nullptr;  // 先清槽：gc_alloc 不清零
   Upvalue* u = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
   u->closed = v_ptrv(env);
+  gc_barrier(vm, (GCObject*)u, u->closed);  // 清扫期 Upvalue 为 OLD、env 可为幼年（PERF 精确记忆集后的必需屏障）
   u->slot = &u->closed;
   u->next_open = nullptr;
   fn->upvals[0] = u;
@@ -5501,6 +5558,7 @@ static void register_main_module(VM& vm, Dict* env) {
   m->globals = nullptr;
   m->name = kmain;
   m->globals = env;
+  gc_barrier(vm, (GCObject*)m, v_ptrv(env));  // 清扫期 Module 出生即 OLD、env 可为幼年
   dict_set_str(vm, vm.modules, kmain, v_ptrv(m));  // 登记（m 转 modules 生根）
 }
 

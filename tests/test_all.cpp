@@ -3,6 +3,7 @@
 
 #include "pyl.h"
 #include "core/strfind.h"     // str 搜索原语（2026-11-28 fastsearch 移植对拍）
+#include "core/gc_internal.h" // GC::arr_flags 位（nursery 侧表 OOM 回退回归）
 #include "host/pylua_api.h"   // 嵌入 API（Engine hold 根表单测，v0.13）
 #ifdef PYL_USE_MIMALLOC
 #include <mimalloc.h>         // 可选分配器后端（build.sh MIMALLOC=1）
@@ -979,6 +980,7 @@ static void test_gc_gray_skip() {
   Dict* env = pyl_new_dict(*vm);
   uint32_t p_env = gc_pin(*vm, v_ptrv(env));  // C 层直接调 gc_*：env 须自行挂根
   auto run = [&](const char* s) {
+    env = (Dict*)v_ptr(vm->co->roots[p_env]);  // 可搬：上一轮脚本可能已搬迁，从 pin 根槽重取
     return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<garr>", env);
   };
   CHECK(run("keep = [[i, i + 1] for i in range(50)]\n"
@@ -1012,6 +1014,7 @@ static void test_gc_gray_overflow() {
   Dict* env = pyl_new_dict(*vm);
   uint32_t p_env = gc_pin(*vm, v_ptrv(env));
   auto run = [&](const char* s) {
+    env = (Dict*)v_ptr(vm->co->roots[p_env]);  // 可搬：上一轮脚本可能已搬迁，从 pin 根槽重取
     return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<garr>", env);
   };
   CHECK(run("keep = [[[i], [i + 1], [i + 2]] for i in range(300)]\n"
@@ -1052,6 +1055,7 @@ static void test_gc_rem_overflow() {
   Dict* env = pyl_new_dict(*vm);
   uint32_t p_env = gc_pin(*vm, v_ptrv(env));
   auto run = [&](const char* s) {
+    env = (Dict*)v_ptr(vm->co->roots[p_env]);  // 可搬：上一轮脚本可能已搬迁，从 pin 根槽重取
     return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<garr>", env);
   };
   CHECK(run("old = [1, 2, 3, 4]\nimport gc\ngc.collect()\n") == 0);  // 幸存者升 OLD
@@ -1096,6 +1100,7 @@ static void test_gc_finals_defer() {
   Dict* env = pyl_new_dict(*vm);
   uint32_t p_env = gc_pin(*vm, v_ptrv(env));
   auto run = [&](const char* s) {
+    env = (Dict*)v_ptr(vm->co->roots[p_env]);  // 可搬：上一轮脚本可能已搬迁，从 pin 根槽重取
     return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<garr>", env);
   };
   auto log_len = [&]() -> long {
@@ -1136,6 +1141,7 @@ static void test_gc_weak_defer() {
   Dict* env = pyl_new_dict(*vm);
   uint32_t p_env = gc_pin(*vm, v_ptrv(env));
   auto run = [&](const char* s) {
+    env = (Dict*)v_ptr(vm->co->roots[p_env]);  // 可搬：上一轮脚本可能已搬迁，从 pin 根槽重取
     return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<garr>", env);
   };
   auto lookup = [&](const char* name, Value* out) {
@@ -1187,6 +1193,7 @@ static void test_gc_coroots_oom() {
   Dict* env = pyl_new_dict(*vm);
   uint32_t p_env = gc_pin(*vm, v_ptrv(env));
   auto run = [&](const char* s) {
+    env = (Dict*)v_ptr(vm->co->roots[p_env]);  // 可搬：上一轮脚本可能已搬迁，从 pin 根槽重取
     return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<garr>", env);
   };
   CHECK(run("def gen():\n"
@@ -1241,9 +1248,11 @@ static void test_dict_memo_str() {
   Dict* env = pyl_new_dict(*vm);
   uint32_t p_env = gc_pin(*vm, v_ptrv(env));
   auto run = [&](const char* s) {
+    env = (Dict*)v_ptr(vm->co->roots[p_env]);  // 可搬：从 pin 根槽重取
     return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<dict-str>", env);
   };
   auto get = [&](const char* name) -> Value {
+    env = (Dict*)v_ptr(vm->co->roots[p_env]);
     Value v = VAL_NONE;
     dict_get_str(*vm, env, pyl_str_c(*vm, name), &v);
     return v;
@@ -2294,6 +2303,7 @@ static void test_plc_meta_roundtrip() {
   Dict* env1 = pyl_new_dict(*vm);
   uint32_t pe1 = gc_pin(*vm, v_ptrv(env1));
   CHECK(pyl_run_source_env(*vm, src, (uint32_t)strlen(src), "<plcmeta>", env1) == 0);
+  env1 = (Dict*)v_ptr(vm->co->roots[pe1]);  // 可搬：脚本经 RETURN 安全点的 minor 可能已搬迁
   Value refv;
   CHECK(dict_get_str(*vm, env1, pyl_str_c(*vm, "f"), &refv));
   Proto* p = pyl_compile(*vm, src, (uint32_t)strlen(src), "<plcmeta>", "m");
@@ -2573,6 +2583,7 @@ static void test_plc_closure_roundtrip() {
     Dict* env1 = pyl_new_dict(*vm);
     uint32_t pe1 = gc_pin(*vm, v_ptrv(env1));
     CHECK(pyl_run_source_env(*vm, src, len, "<plcclosure>", env1) == 0);
+    env1 = (Dict*)v_ptr(vm->co->roots[pe1]);  // 可搬：从 pin 根槽重取
     Value rv;
     CHECK(dict_get_str(*vm, env1, pyl_str_c(*vm, "r"), &rv));
     int64_t ref = v_int(rv);
@@ -3670,6 +3681,230 @@ static void test_gc_sweep_barrier() {
   mark("[sweepbar] done\n");
 }
 
+// ================= 2026-12-09 审计-10 第二批（HIGH / PERF）回归 =================
+
+// HIGH：类字典硬不变式——type(name, bases, ns) 的 generic 命名空间在入口被拷贝净化
+// （非 str 键对属性查找不可见），type_find_attr 的 MRO 遍历因此永不可重入。
+static void test_type_namespace_purify() {
+  mark("[typepur] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  Dict* env = pyl_new_dict(vm);
+  vm.main_co.stack[0] = v_ptrv(env);
+  stack_raise_top(&vm.main_co, 1, 1);
+  const char* src =
+      "o = object()\n"
+      "X = type('X', (), {o: 1, 'a': 2, 'b': 3})\n"
+      "assert X.a == 2 and X.b == 3\n"
+      "assert all(isinstance(k, str) for k in X.__dict__)\n";
+  CHECK(pyl_run_source_env(vm, src, (uint32_t)strlen(src), "<typepur>", env) == 0);
+  Dict* e = (Dict*)v_ptr(vm.main_co.stack[0]);
+  Value xv;
+  CHECK(dict_get_str(vm, e, pyl_str_c(vm, "X"), &xv));
+  CHECK(v_is_ptr(xv) && v_ptr(xv)->tt == T_TYPE);
+  Type* t = (Type*)v_ptr(xv);
+  CHECK(t->dict != nullptr);
+  CHECK(t->dict->generic == 0);  // 硬不变式：全 VM 属性查找按"类字典不重入"设计
+  CHECK(t->dict->elive >= 2);    // 'a'/'b'（可能另有 __module__ 等）
+  // GC 压力后属性仍在（dict 是类型 payload，随 major 全量标记）
+  for (int i = 0; i < 200; i++) gc_minor(vm);
+  gc_full(vm);
+  e = (Dict*)v_ptr(vm.main_co.stack[0]);
+  CHECK(dict_get_str(vm, e, pyl_str_c(vm, "X"), &xv));
+  t = (Type*)v_ptr(xv);
+  Value av;
+  CHECK(dict_get_str(vm, t->dict, pyl_str_c(vm, "a"), &av) && v_int(av) == 2);
+  stack_shrink_top(&vm.main_co, 0);
+  vm_destroy(vmp);
+  mark("[typepur] done\n");
+}
+
+// HIGH：nursery 侧表扩容 OOM 的回退（标志置位 → 收口全扫 from-space）
+static void test_gc_nrs_overflow_fallback() {
+  mark("[nrsoom] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  if (vm.gc.stress == 0) {
+    // ① payload 表不可信：清扫期死亡的 bytearray 外置块必须由全扫释放
+    size_t pb0 = vm.gc.payload_bytes;
+    ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
+    bytearray_reserve(vm, b, 4096);
+    CHECK(vm.gc.payload_bytes >= pb0 + 4096);
+    vm.gc.arr_flags |= GC_F_NRS_PAYLOAD;
+    gc_minor(vm);
+    CHECK((vm.gc.arr_flags & GC_F_NRS_PAYLOAD) == 0);  // 全扫成功清位
+    CHECK(vm.gc.payload_bytes < pb0 + 4096);           // 死亡 payload 已释放
+    // ② finals 表不可信：__del__ 实例必须由全扫补登并执行
+    Dict* env = pyl_new_dict(vm);
+    vm.main_co.stack[0] = v_ptrv(env);
+    stack_raise_top(&vm.main_co, 1, 1);
+    const char* src1 =
+        "HIT = 0\n"
+        "class D:\n"
+        "    def __del__(self):\n"
+        "        global HIT\n"
+        "        HIT = HIT + 1\n"
+        "d = D()\n";
+    CHECK(pyl_run_source_env(vm, src1, (uint32_t)strlen(src1), "<nrsoom>", env) == 0);
+    env = (Dict*)v_ptr(vm.main_co.stack[0]);  // 可搬：脚本执行期间可能已搬迁，从根槽重取
+    const char* src2 = "del d\n";
+    CHECK(pyl_run_source_env(vm, src2, (uint32_t)strlen(src2), "<nrsoom>", env) == 0);
+    vm.gc.arr_flags |= GC_F_NRS_FINALS;
+    gc_minor(vm);  // 全扫 + 复活入队 + drain 执行 __del__
+    CHECK((vm.gc.arr_flags & GC_F_NRS_FINALS) == 0);
+    Dict* e = (Dict*)v_ptr(vm.main_co.stack[0]);
+    Value hit;
+    CHECK(dict_get_str(vm, e, pyl_str_c(vm, "HIT"), &hit) && v_int(hit) == 1);
+    stack_shrink_top(&vm.main_co, 0);
+  }
+  vm_destroy(vmp);
+  mark("[nrsoom] done\n");
+}
+
+// PERF：增量清扫后记忆集只保留精确登记的 OLD→幼年边；major_finish 不再整堆重登记
+static void test_gc_sweep_rem_precise() {
+  mark("[remprec] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  if (vm.gc.stress == 0) {
+    vm.gc.live_bytes_last_major = 0;
+    vm.gc.young_bytes = vm.gc.total_bytes + (1u << 20);
+    gc_check(vm);
+    int guard = 0;
+    while (vm.gc.phase != GCS_SWEEP && guard++ < 100000) gc_check(vm);
+    CHECK(vm.gc.phase == GCS_SWEEP);
+    // 记忆集跨 major 保留（真实精确边），不再在 atomic 清空；清扫期只追加新的边
+    uint32_t rem_before = vm.gc.rem_n;
+    Value mvv = native_register_module(vm, "precise_rem_mod");
+    Module* m = (Module*)v_ptr(mvv);
+    CHECK(vm.gc.rem_n >= rem_before + 1);  // 屏障把新 Module（OLD）精确登记
+    vm.main_co.stack[0] = mvv;
+    stack_raise_top(&vm.main_co, 1, 1);
+    guard = 0;
+    while (vm.gc.phase != GCS_PAUSE && guard++ < 100000) gc_check(vm);
+    CHECK(vm.gc.phase == GCS_PAUSE);
+    // 旧实现：清扫期 nursery 非空 → gc_register_all_old 把全堆塞进 remembered。
+    // 现在只多出本轮清扫窗口内屏障实际登记的条目。
+    CHECK(vm.gc.rem_n <= rem_before + 8);
+    bool found = false;
+    for (uint32_t i = 0; i < vm.gc.rem_n; i++)
+      if ((GCObject*)m == vm.gc.remembered[i]) { found = true; break; }
+    CHECK(found);
+    gc_minor(vm);  // 下一轮 minor：精确边生效，globals 存活
+    gc_full(vm);
+    CHECK(mf_live(vm, (GCObject*)m->globals));
+    stack_shrink_top(&vm.main_co, 0);
+  }
+  vm_destroy(vmp);
+  mark("[remprec] done\n");
+}
+
+// HIGH：ABI 临时句柄释放必须按帧底（abi_temp_floor）钳制——内层 release(0) 不得销毁外层句柄
+static void test_abi_temp_floor() {
+  mark("[tempfloor] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  Dict* d = pyl_new_dict(vm);
+  Value dv = v_ptrv(d);
+  pyl_value h0 = abi_handle_temp(vm, dv);
+  CHECK(abi_handle_get(vm, h0) == dv);
+  uint32_t base = abi_frame_mark(vm);
+  uint32_t saved_floor = vm.abi_temp_floor;
+  vm.abi_temp_floor = base;                 // 模拟内层插件帧进入
+  pyl_value h1 = abi_handle_temp(vm, dv);   // 内层帧自有句柄
+  CHECK(abi_handle_get(vm, h1) == dv);
+  abi_frame_release(vm, 0);                 // 内层恶意/失误的 release(0)：钳到 floor
+  CHECK(vm.abi_temp_n == base);
+  CHECK(abi_handle_get(vm, h0) == dv);      // 外层句柄仍有效
+  vm.abi_temp_floor = saved_floor;
+  vm_destroy(vmp);
+  mark("[tempfloor] done\n");
+}
+
+// HIGH：LRU 回滚析构使用只读 uid 查询（不分配/不重入）
+static void test_gc_uid_peek() {
+  mark("[uidpeek] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  uint32_t n0 = vm.gc.uids_n;
+  List* a = pyl_new_list(vm);
+  vm.main_co.stack[0] = v_ptrv(a);
+  stack_raise_top(&vm.main_co, 1, 1);
+  uint64_t u = gc_obj_uid(vm, (GCObject*)a);
+  CHECK(u != 0);
+  a = (List*)v_ptr(vm.main_co.stack[0]);
+  CHECK(gc_obj_uid_peek(vm, (GCObject*)a) == u);  // 已登记：同 uid
+  List* b = pyl_new_list(vm);
+  CHECK(gc_obj_uid_peek(vm, (GCObject*)b) == 0);  // 未登记：0 且不建项
+  CHECK(vm.gc.uids_n == n0 + 1);
+  stack_shrink_top(&vm.main_co, 0);
+  vm_destroy(vmp);
+  mark("[uidpeek] done\n");
+}
+
+// HIGH：纯 Python 递归（无回边、无重分配点）也必须由 RETURN 安全点推进回收
+static void test_return_safepoint() {
+  mark("[retsafe] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  if (vm.gc.stress == 0) {
+    vm.gc.minor_threshold = 1;  // 每个安全点都到期
+    uint32_t m0 = vm.gc.minor_count;
+    const char* src =
+        "def f(n, s):\n"
+        "    if n == 0:\n"
+        "        return len(s)\n"
+        "    return f(n - 1, s + 'x' * 64)\n"
+        "r = f(2000, '')\n"
+        "assert r == 128000\n";
+    CHECK(pyl_run_source(vm, src, (uint32_t)strlen(src), "<retsafe>") == 0);
+    // 旧实现：递归期间只有 CALL/NEWLIST 等指令，无安全点 → minor 计数几乎不动
+    CHECK(vm.gc.minor_count - m0 > 100);
+  }
+  vm_destroy(vmp);
+  mark("[retsafe] done\n");
+}
+
+// HIGH：嵌套 try/finally 的跳转内联——外层 finally 抛错不得被内层保护区截获/重复执行
+static void test_finally_nested_order() {
+  mark("[finorder] enter\n");
+  const char* src =
+      "ev = []\n"
+      "def f():\n"
+      "    try:\n"
+      "        try:\n"
+      "            return 1\n"
+      "        finally:\n"
+      "            ev.append('inner')\n"
+      "    finally:\n"
+      "        ev.append('outer')\n"
+      "assert f() == 1\n"
+      "assert ev == ['inner', 'outer'], ev\n"
+      "def g():\n"
+      "    try:\n"
+      "        try:\n"
+      "            pass\n"
+      "        finally:\n"
+      "            ev.append('i2')\n"
+      "    finally:\n"
+      "        ev.append('o2')\n"
+      "        raise RuntimeError('boom')\n"
+      "try:\n"
+      "    g()\n"
+      "    raise AssertionError('expected RuntimeError')\n"
+      "except RuntimeError:\n"
+      "    pass\n"
+      "assert ev == ['inner', 'outer', 'i2', 'o2'], ev\n"
+      "def h():\n"
+      "    try:\n"
+      "        return 7\n"
+      "    finally:\n"
+      "        pass\n"
+      "assert h() == 7\n";
+  CHECK(run_regress_src(src) == 0);
+  mark("[finorder] done\n");
+}
+
 // 少量 RID（__format__/__traceback__/__name__/__module__/__index__）：
 // 名表顺序由 string.cpp 的 static_assert 在编译期卡住；这里校运行期取值、驻留幂等、
 // 与 pyl_str_c 字面量路径共享同一 Str（dict 键不分裂），以及 reserved[] 作为永久根跨 full GC。
@@ -4105,6 +4340,8 @@ static void test_str_slice_bounds() {
   Dict* env = pyl_new_dict(*vm);
   uint32_t pe = gc_pin(*vm, v_ptrv(env));
   auto run = [&](const char* s) {
+    // env 可搬：上一段脚本执行（含 RETURN 安全点的 minor）可能已搬走，从 pin 根槽重取
+    env = (Dict*)v_ptr(vm->co->roots[pe]);
     return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<slice-test>", env);
   };
   CHECK(run("s = 'abcde'\nassert s[5:2] == ''\nassert s[4:2] == ''\nassert s[0:5] == 'abcde'\n") == 0);
@@ -4513,6 +4750,7 @@ static void test_locale_float() {
         "e = 0.1 + 0.2 == 0.30000000000000004\n"
         "r = [a, b, c, d, e]\n";
     CHECK(pyl_run_source_env(*vm, src, (uint32_t)strlen(src), "<locflt>", env) == 0);
+    env = (Dict*)v_ptr(pe.get());  // 可搬：从 PinGuard 根槽重取
     Value r;
     CHECK(dict_get_str(*vm, env, pyl_str_c(*vm, "r"), &r));
     bool ok = v_is_ptr(r) && v_ptr(r)->tt == T_LIST && ((List*)v_ptr(r))->size == 5;
@@ -4596,11 +4834,11 @@ static void test_main_file() {
     {
       Dict* env = pyl_new_dict(*vm);
       PinGuard pe(*vm, v_ptrv(env));
-      CHECK(pyl_run_source_env(*vm, body, blen, "<t>", env) == 0);
+      CHECK(pyl_run_source_env(*vm, body, blen, "<t>", (Dict*)v_ptr(pe.get())) == 0);
       CHECK(!v_is_ptr(main_global(*vm, "__file__")));
       const char* files[2] = {"a.pyl", "b.pyl"};
       for (int i = 0; i < 2; i++) {
-        CHECK(pyl_run_source_env(*vm, body, blen, "<t>", env, files[i]) == 0);
+        CHECK(pyl_run_source_env(*vm, body, blen, "<t>", (Dict*)v_ptr(pe.get()), files[i]) == 0);
         char* w = pyl_abs_path(files[i]);
         CHECK(w && val_str_is(main_global(*vm, "__file__"), w));
         free(w);
@@ -4969,16 +5207,19 @@ static void test_multi_vm_same_thread() {
     Dict* eb = pyl_new_dict(*b);
     PinGuard pa(*a, v_ptrv(ea));
     PinGuard pb(*b, v_ptrv(eb));
-    CHECK(run_src_env(*a, ea, "import _random\n_random.seed(12345)\nr1 = _random.random()\n") == 0);
-    CHECK(run_src_env(*b, eb, "import _random\n_random.seed(12345)\nr1 = _random.random()\n") == 0);
-    CHECK(run_src_env(*a, ea, "r2 = _random.random()\n") == 0);
-    CHECK(run_src_env(*b, eb, "r2 = _random.random()\n") == 0);
-    CHECK(env_get(*a, ea, "r1") == env_get(*b, eb, "r1"));
-    CHECK(env_get(*a, ea, "r2") == env_get(*b, eb, "r2"));  // 共享状态时此处 a2 != b2
+    // env 可搬：每次调用从 PinGuard 根槽重取（RETURN 安全点后的 minor 会搬迁）
+    auto EA = [&]() -> Dict* { return (Dict*)v_ptr(pa.get()); };
+    auto EB = [&]() -> Dict* { return (Dict*)v_ptr(pb.get()); };
+    CHECK(run_src_env(*a, EA(), "import _random\n_random.seed(12345)\nr1 = _random.random()\n") == 0);
+    CHECK(run_src_env(*b, EB(), "import _random\n_random.seed(12345)\nr1 = _random.random()\n") == 0);
+    CHECK(run_src_env(*a, EA(), "r2 = _random.random()\n") == 0);
+    CHECK(run_src_env(*b, EB(), "r2 = _random.random()\n") == 0);
+    CHECK(env_get(*a, EA(), "r1") == env_get(*b, EB(), "r1"));
+    CHECK(env_get(*a, EA(), "r2") == env_get(*b, EB(), "r2"));  // 共享状态时此处 a2 != b2
     // 顶层名字空间隔离
-    CHECK(run_src_env(*a, ea, "x_only_a = 1\n") == 0);
-    CHECK(run_src_env(*b, eb, "try:\n    x_only_a\nexcept NameError:\n    isolated = True\n") == 0);
-    CHECK(env_get(*b, eb, "isolated") == VAL_TRUE);
+    CHECK(run_src_env(*a, EA(), "x_only_a = 1\n") == 0);
+    CHECK(run_src_env(*b, EB(), "try:\n    x_only_a\nexcept NameError:\n    isolated = True\n") == 0);
+    CHECK(env_get(*b, EB(), "isolated") == VAL_TRUE);
   }
   vm_destroy(a);
   vm_destroy(b);
@@ -5492,6 +5733,13 @@ int main(int argc, char** argv) {
     {"gc_ic_epoch_sweep", test_gc_ic_epoch_sweep},
     {"conv_vector_inline", test_conv_vector_inline},
     {"gc_sweep_barrier", test_gc_sweep_barrier},
+    {"type_namespace_purify", test_type_namespace_purify},
+    {"gc_nrs_overflow", test_gc_nrs_overflow_fallback},
+    {"gc_rem_precise", test_gc_sweep_rem_precise},
+    {"abi_temp_floor", test_abi_temp_floor},
+    {"gc_uid_peek", test_gc_uid_peek},
+    {"return_safepoint", test_return_safepoint},
+    {"finally_nested_order", test_finally_nested_order},
     {"rid_attr_names", test_rid_attr_names},
     {"str_fastsearch", test_str_fastsearch},
     {"str_slice_bounds", test_str_slice_bounds},

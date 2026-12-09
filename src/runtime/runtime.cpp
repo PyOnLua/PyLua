@@ -86,6 +86,7 @@ static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {
   t->subclasses_wrefs = nullptr;
   t->name = pyl_str_c(vm, name);
   t->dict = pyl_new_dict(vm);
+  gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // 年轻非搬 Type → nursery dict：精确记忆集必需
   t->prim_kind = (uint8_t)kind;
   t->tp_flags = 0;
   t->vm_flags = 0;
@@ -113,6 +114,7 @@ static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Ty
   t->subclasses_wrefs = nullptr;
   t->name = pyl_str_c(vm, name);
   t->dict = pyl_new_dict(vm);
+  gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // 年轻非搬 Type → nursery dict：精确记忆集必需
   t->prim_kind = (uint8_t)kind;
   t->tp_flags = 0;
   t->vm_flags = 0;
@@ -2143,6 +2145,21 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   auto D = [&]() -> Dict* { return (Dict*)v_ptr(dict_v); };
   Value kw_v = kw ? v_ptrv(kw) : VAL_NONE;  // 入口捕获：后续基类钩子可重入搬迁，kw 裸参不能再用
   LocalPin lpk_kw(vm, kw_v);
+  // Type::dict 硬不变式：类字典必须是非 generic（纯 str 键）。type(name, bases, ns) 的 ns 可含
+  // 非 str 键 / 需备注哈希的键 → generic；类字典 MRO 遍历（type_find_attr）里的键 __eq__ 因此可
+  // 回跑脚本、触发搬迁 GC，而全 VM 的属性查找/IC 回填都按"类字典查找不重入"设计。入口一次性
+  // 拷出 str 键（非 str 键对属性查找不可见，CPython 也只把它们留在 __dict__ 侧）。
+  if (D()->generic) {
+    Dict* src = D();
+    Value clean_v = v_ptrv(pyl_new_dict(vm));
+    LocalPin lp_clean(vm, clean_v);
+    for (uint32_t i = src->head; i < src->esize; i++) {
+      Entry& e = src->entries[i];
+      if (!v_is_ptr(e.k) || v_ptr(e.k)->tt != T_STR) continue;
+      dict_set_str(vm, (Dict*)v_ptr(clean_v), (Str*)v_ptr(e.k), e.v);
+    }
+    dict_v = clean_v;  // LocalPin(lp_dict) 跟踪：后续 D() 全部走净化后的字典
+  }
   // ① __mro_entries__
   Value orig_bases_v = VAL_NONE;
   LocalPin lp_orig(vm, orig_bases_v);

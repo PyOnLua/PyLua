@@ -1730,6 +1730,33 @@ bool dict_del_str(VM& vm, Dict* d, Str* k) {
   dict_after_delete(vm, d, (uint32_t)ei);
   return true;
 }
+// 清扫窗口/析构路径专用：删 int 键但【不做删除后整理】——dict_after_delete 的 rehash 会
+// 分配，OOM longjmp 会打断 sweep。墓碑按正常语义保留，后续插入/删除的守护会整理。
+// 键恒为 int（Python 侧 int48 立即数）时哈希是纯计算，无用户代码、无分配。
+bool dict_del_int_no_rehash(VM& vm, Dict* d, int64_t k) {
+  Value kv = pyl_int(vm, k);
+  if (d->generic || d->icap == 0 || d->elive == 0) return dict_del(vm, d, kv);
+  uint64_t h = hash_plain(vm, kv);
+  uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
+  for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
+    uint32_t s = d->index[j];
+    if (!s) return false;
+    if (s == DICT_TOMB) continue;
+    uint32_t ei = s - 1;
+    Value ek = d->entries[ei].k;
+    if (ek == VAL_UNDEF) continue;
+    if (!dict_key_plain(ek)) return dict_del(vm, d, kv);  // 罕见：保守走原路径
+    if (pyl_eq(vm, ek, kv)) {
+      d->entries[ei].k = VAL_UNDEF;
+      d->index[j] = DICT_TOMB;
+      d->elive--; d->dead++;
+      d->gen++;
+      d->version++;
+      return true;
+    }
+  }
+  return false;
+}
 bool set_add_str(VM& vm, Set* s, Str* k) {
   if (s->frozen)
     pyl_error(vm, EXC_ATTRIBUTE, "'frozenset' object has no attribute 'add'");
@@ -3021,20 +3048,27 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       return try_call_swallows(vm, getattr_fn, gargs, 2, 1, ATTR, out);
     }
     if (o->tt == T_INSTANCE) {
-      Instance* in = (Instance*)o;
+      // 实例可搬 + attrs 字典的键 __eq__ 可重入（generic 实例字典）：obj/in/类属性值
+      // 都必须在每次潜在重入后从根槽重取。
+      LocalPin lpobj(vm, obj);
+      auto IN = [&]() -> Instance* { return (Instance*)v_ptr(obj); };
+      Instance* in = IN();
       if (dunder_name(name, 9) && str_eq(name, pyl_rstr(vm, RID_CLASS))) { *out = v_ptrv(in->type); return true; }
       if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {  // 实例属性字典（同 pyl_getattr）
         pyl_inst_materialize(vm, obj);  // shape 快速模式 → 字典模式（幂等）
-        *out = v_ptrv(in->attrs);
+        *out = v_ptrv(IN()->attrs);
         return true;
       }
       {  // 描述符三类型实例：getset 字段（数据描述符——先于实例字典）
         Value fv;
         if (descr_field_read(vm, obj, name, &fv)) { *out = fv; return true; }
+        in = IN();
       }
       Value av;
       Value cv = type_find_attr(vm, in->type, name);
+      in = IN();  // 防御：类字典遍历期间的分配/搬迁
       if (cv != VAL_UNDEF) {
+        LocalPin lpcv(vm, cv);  // inst_attr_get 可重入：cv 随根槽更新
         Value wv = descr_as_wrapper(vm, cv);
         if (wv != VAL_UNDEF) {
           Wrapper* w = (Wrapper*)v_ptr(wv);
@@ -3045,11 +3079,16 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
           }
           // 非数据描述符（classmethod/staticmethod/普通函数）优先级低于实例字典（CPython 同）
           if (inst_attr_get(vm, in, name, &av)) { *out = av; return true; }
-          if (w->kind == W_CLASSMETHOD) { *out = bind_method(vm, v_ptrv(in->type), w->a); return true; }
+          cv = lpcv.get();
+          wv = descr_as_wrapper(vm, cv);
+          if (wv == VAL_UNDEF) { *out = cv; return true; }
+          w = (Wrapper*)v_ptr(wv);
+          if (w->kind == W_CLASSMETHOD) { *out = bind_method(vm, v_ptrv(IN()->type), w->a); return true; }
           *out = w->a;  // staticmethod
           return true;
         }
         if (inst_attr_get(vm, in, name, &av)) { *out = av; return true; }
+        cv = lpcv.get();
         if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE)) {
           *out = bind_method(vm, obj, cv);
           return true;
@@ -3058,6 +3097,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         return true;
       }
       if (inst_attr_get(vm, in, name, &av)) { *out = av; return true; }
+      in = IN();
       Value ga = type_find_attr(vm, in->type, pyl_rstr(vm, RID_GETATTR));
       if (ga != VAL_UNDEF) {
         Value gargs[2] = {obj, v_ptrv(name)};  // 未绑定函数：显式传 self
@@ -3844,6 +3884,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       Value out;
       Value cv = type_find_attr(vm, in->type, name);
       if (cv != VAL_UNDEF) {
+        LocalPin lpcv(vm, cv);  // inst_attr_get 可重入搬迁：类属性值/描述符随根槽更新
         Value wv = descr_as_wrapper(vm, cv);
         if (wv != VAL_UNDEF) {
           Wrapper* w = (Wrapper*)v_ptr(wv);
@@ -3854,6 +3895,10 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
           }
           // 实例 attrs 先于类上非数据描述符（classmethod/staticmethod；CPython 同）
           if (inst_attr_get(vm, IN(), name, &out)) return out;
+          cv = lpcv.get();
+          wv = descr_as_wrapper(vm, cv);
+          if (wv == VAL_UNDEF) return cv;
+          w = (Wrapper*)v_ptr(wv);
           if (w->kind == W_CLASSMETHOD) return bind_method(vm, v_ptrv(IN()->type), w->a);
           return w->a;  // staticmethod
         }

@@ -647,6 +647,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
       }
     }
     else p->k[i] = VAL_NONE;
+    gc_barrier(vm, (GCObject*)p, p->k[i]);  // 反序列化可能在 GCS_SWEEP 内：Proto 为 OLD，BigInt 等常量可为幼年
   }
   for (uint32_t i = 0; i < nprotos; i++) p->protos[i] = children[i];
   for (uint32_t i = 0; i < nup; i++) {

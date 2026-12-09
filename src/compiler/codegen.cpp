@@ -1915,6 +1915,9 @@ struct Codegen {
     if (!p->k) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
     p->nk = (uint32_t)fs->k.size();
     memcpy(p->k, fs->k.data(), fs->k.size() * sizeof(Value));
+    // 编译可能在 GCS_SWEEP 内进行（import/eval 在清扫窗口里跑脚本）：Proto 为 OLD，常量里的
+    // BigInt/元组等可搬类型是幼年——逐项登记 OLD→幼年边（精确记忆集后必需）。
+    for (size_t ki = 0; ki < fs->k.size(); ki++) gc_barrier(fs->vm, (GCObject*)p, p->k[ki]);
     if (fs->protos.size() > 0xFFFFu) { *fs->err = {fs->cur_line, "too many nested functions"}; return nullptr; }
     p->protos = (Proto**)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, (fs->protos.size() + 1) * sizeof(Proto*));
     if (!p->protos) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
@@ -1964,6 +1967,12 @@ struct Codegen {
       };
       for (const LocalVar& lv : fs->locals) add_local(lv);
       for (const LocalVar& lv : fs->extra_locals) add_local(lv);
+      // Proto::nvarnames/nlocalvars 是 uint16（调试信息段与 .plc 格式口径）：超限必须报错，
+      // 截断会让唯一名表尾部漏标（GC 泄漏）且 ProtoLocalVar::name 索引错位。
+      if (vnames.size() > 0xFFFFu || lvs.size() > 0xFFFFu) {
+        *fs->err = {fs->cur_line, "too many local variables"};
+        return nullptr;
+      }
       if (!vnames.empty()) {
         p->varnames = (Str**)fs->vm.alloc_fn(fs->vm.alloc_ud, nullptr, 0, vnames.size() * sizeof(Str*));
         if (!p->varnames) { *fs->err = {fs->cur_line, "out of memory"}; return nullptr; }
@@ -3056,7 +3065,11 @@ struct Codegen {
   }
 
   // 发射一层收尾（finally 体 / 管理器 exit）。
-  void emit_finally_layer(FnState* fs, size_t idx, bool split_region) {
+  // reopen_out 非空：保护区不在本层立刻重开（由 emit_finally_chain 在整条链发射完后统一重开），
+  // 否则内层保护区会盖住随后发射的外层 finally 体——外层 finally 抛错被内层 handler 截获，
+  // 或内层 finally 被重复执行。
+  void emit_finally_layer(FnState* fs, size_t idx, bool split_region,
+                          std::vector<std::pair<size_t, uint8_t>>* reopen_out = nullptr) {
     FinallyCtx fc = fs->finallies[idx];
     uint8_t split_depth = 0;
     bool reopened = false;
@@ -3091,17 +3104,23 @@ struct Codegen {
     }
     fs->finallies.resize(idx + tail.size());
     std::copy(tail.begin(), tail.end(), fs->finallies.begin() + idx);
-    if (reopened) try_group_reopen(fs, (size_t)fc.try_group, split_depth);
+    if (reopened) {
+      if (reopen_out) reopen_out->push_back({(size_t)fc.try_group, split_depth});
+      else try_group_reopen(fs, (size_t)fc.try_group, split_depth);
+    }
   }
 
   // 跳转路径（return / break / continue）内联收尾链：从下标 from 到链尾，由内向外。
+  // 保护区延迟重开：整条链发射完再统一 reopen（见 emit_finally_layer 注释）。
   void emit_finally_chain(FnState* fs, size_t from = 0) {
     if (from >= fs->finallies.size()) return;
     size_t n = fs->finallies.size();
+    std::vector<std::pair<size_t, uint8_t>> reopen;
     for (size_t i = n; i-- > from;) {
-      emit_finally_layer(fs, i, true);
+      emit_finally_layer(fs, i, true, &reopen);
       if (err.msg.size()) return;
     }
+    for (const auto& r : reopen) try_group_reopen(fs, r.first, r.second);
   }
   // 当前最内层循环开始以来压入的层 = 链尾连续一段（loop_depth 等于当前循环深度）
   static size_t loop_finally_from(FnState* fs) {

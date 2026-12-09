@@ -1118,15 +1118,13 @@ static Value n_loadlib(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!fn)
     pyl_error(vm, EXC_IMPORT, "loadlib: symbol '%s' not found in library '%s'",
               sym->data, path->data);
-  // ABI 版本探测（可选符号；未导出视为 v1）。
+  // ABI 版本探测（版本符号为必需：未导出视为 v1，已不兼容）。
   void* vfn = pyl_dylib_sym(lib, "pyl_abi_version");
-  if (vfn) {
-    int pv = ((int (*)(void))vfn)();
-    if (pv > PYL_ABI_VERSION)
-      pyl_error(vm, EXC_IMPORT,
-                "loadlib: ABI version mismatch in library '%s' (plugin %d, host %d)",
-                path->data, pv, PYL_ABI_VERSION);
-  }
+  int pv = vfn ? ((int (*)(void))vfn)() : 1;
+  if (pv < PYL_ABI_MIN_VERSION || pv > PYL_ABI_VERSION)
+    pyl_error(vm, EXC_IMPORT,
+              "loadlib: ABI version mismatch in library '%s' (plugin %d, host %d, min %d)",
+              path->data, pv, PYL_ABI_VERSION, PYL_ABI_MIN_VERSION);
   return v_ptrv(make_ext_native(vm, fn, nullptr, sym->data));
 }
 

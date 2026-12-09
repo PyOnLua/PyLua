@@ -73,6 +73,8 @@ static void grow_perm(VM& vm) {
 uint32_t abi_frame_mark(VM& vm) { return vm.abi_temp_n; }
 
 void abi_frame_release(VM& vm, uint32_t mark) {
+  // 外层插件帧的临时句柄不属于当前帧：内层 release(0) 不得销毁它们。
+  if (mark < vm.abi_temp_floor) mark = vm.abi_temp_floor;
   if (mark >= vm.abi_temp_n) return;
   for (uint32_t i = mark; i < vm.abi_temp_n; i++) {
     AbiHandle& e = vm.abi_temp[i];

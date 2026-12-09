@@ -86,6 +86,7 @@ static inline bool gc_in_nursery_to(VM& vm, GCObject* o) {
   uint8_t t = g.nrs_active ^ 1;
   return p >= g.nrs[t] && p < g.nrs[t] + g.nrs_used[t];
 }
+// 宿主屏障判定见 pyl.h 的 inline gc_is_nursery_object（与上面两函数同判）。
 
 // ---------------- nursery 侧表（minor 收 O(live)） ----------------
 // 目的：minor 收尾不再对 from-space 做三趟全扫（终结预扫 / 死亡视图断开 / 死对象 payload 释放）。
@@ -97,11 +98,16 @@ static inline bool gc_in_nursery_to(VM& vm, GCObject* o) {
 //    （类可能在实例创建后才挂上 __del__）。
 // 表项在复制式 minor 中按转发地址重建（o->next），晋升/死亡即出表。表只在当前 nursery 内
 // 持有裸指针（不是 GC 根：对象保活仍由栈/根扫描负责）。APICHECK 下用 from-space 全扫对拍。
-static bool nrs_table_push(VM& vm, GCObject*** tbl, uint32_t* n, uint32_t* cap, GCObject* o) {
+static bool nrs_table_push(VM& vm, GCObject*** tbl, uint32_t* n, uint32_t* cap, GCObject* o,
+                           uint8_t oflag) {
   if (*n == *cap) {
     uint32_t nc = 0;
     GCObject** q = (GCObject**)gc_arr_grow(vm, *tbl, *cap, &nc, sizeof(GCObject*), 64);
-    if (!q) return false;
+    if (!q) {
+      // 侧表不再可信：置溢出位，由消费点改全扫 from-space（payload/__del__/视图收口）
+      vm.gc.arr_flags |= oflag;
+      return false;
+    }
     *tbl = q;
     *cap = nc;
   }
@@ -113,7 +119,8 @@ void gc_nrs_track_payload(VM& vm, GCObject* o) {
   if (o->marked & GC_NRS_TRACKED) return;
   if (!g.nrs[0]) return;                  // nursery 未启用：对象在 objects 链，走原清扫
   if (!gc_in_nursery_from(vm, o)) return;  // 老年代出生/已晋升
-  if (!nrs_table_push(vm, &g.nrs_payload, &g.nrs_payload_n, &g.nrs_payload_cap, o)) return;
+  if (!nrs_table_push(vm, &g.nrs_payload, &g.nrs_payload_n, &g.nrs_payload_cap, o,
+                      GC_F_NRS_PAYLOAD)) return;
   o->marked |= GC_NRS_TRACKED;
 }
 void gc_nrs_track_finalizer(VM& vm, Instance* in) {
@@ -123,7 +130,8 @@ void gc_nrs_track_finalizer(VM& vm, Instance* in) {
   if (!pyl_type_has_finalizer(vm, in->type)) return;
   if (!g.nrs[0]) return;
   if (!gc_in_nursery_from(vm, (GCObject*)in)) return;
-  nrs_table_push(vm, &g.nrs_finals, &g.nrs_finals_n, &g.nrs_finals_cap, (GCObject*)in);
+  nrs_table_push(vm, &g.nrs_finals, &g.nrs_finals_n, &g.nrs_finals_cap, (GCObject*)in,
+                 GC_F_NRS_FINALS);
 }
 
 #ifdef PYLUA_APICHECK
@@ -382,6 +390,15 @@ static void gc_uid_clear(VM& vm) {
   g.uids_cap = 0;
   g.uids_n = 0;
   g.uids_tomb = 0;
+}
+// 只读身份查询：不分配、不重入、不登记（C++ 回滚/清理析构等 pyl_cxx_unwind 路径专用）。
+// 未登记返回 0。调用方须自行区分"0 = 无身份"与真实 uid。
+uint64_t gc_obj_uid_peek(VM& vm, GCObject* o) {
+  GC& g = vm.gc;
+  if (!o || !g.uids_n) return 0;
+  bool found = false;
+  GC::UidEnt* e = gc_uid_slot(vm, o, &found);
+  return (found && e) ? e->uid : 0;
 }
 uint64_t gc_obj_uid(VM& vm, GCObject* o) {
   GC& g = vm.gc;
@@ -1350,9 +1367,12 @@ static bool gc_nrs_finalizers_pass(VM& vm) {
     if (!(o->marked & GC_FORWARDED)) return;
     GCObject* nw = (GCObject*)o->next;
     if (gc_in_nursery_to(vm, nw) && !(nw->marked & GC_FINALIZED))
-      nrs_table_push(vm, &g.nrs_finals, &g.nrs_finals_n, &g.nrs_finals_cap, nw);
+      nrs_table_push(vm, &g.nrs_finals, &g.nrs_finals_n, &g.nrs_finals_cap, nw,
+                     GC_F_NRS_FINALS);
   };
-  if (g.nrs_finals_epoch != vm.type_dict_epoch || g.nrs_finals_epoch == 0) {
+  bool nrs_overflow_scan = (g.arr_flags & GC_F_NRS_FINALS) != 0;
+  if (nrs_overflow_scan) g.arr_flags &= (uint8_t)~GC_F_NRS_FINALS;  // 全扫仍失败时下面的 push 会重新置位
+  if (nrs_overflow_scan || g.nrs_finals_epoch != vm.type_dict_epoch || g.nrs_finals_epoch == 0) {
     // 权威全扫：清表重建（旧表可能含已晋升/已死指针，全扫保证不漏）
     g.nrs_finals_n = 0;
     uint8_t* p = g.nrs[g.nrs_active];
@@ -1368,12 +1388,14 @@ static bool gc_nrs_finalizers_pass(VM& vm) {
       if (!in->type || !pyl_type_has_finalizer(vm, in->type)) continue;
       if (o->marked & GC_FORWARDED) {
         if (gc_in_nursery_to(vm, tgt))
-          nrs_table_push(vm, &g.nrs_finals, &g.nrs_finals_n, &g.nrs_finals_cap, tgt);
+          nrs_table_push(vm, &g.nrs_finals, &g.nrs_finals_n, &g.nrs_finals_cap, tgt,
+                         GC_F_NRS_FINALS);
       } else if (copy && gc_is_dying(vm, o, true)) {
         consider(o);
         append_copy(o);
       } else {
-        nrs_table_push(vm, &g.nrs_finals, &g.nrs_finals_n, &g.nrs_finals_cap, o);
+        nrs_table_push(vm, &g.nrs_finals, &g.nrs_finals_n, &g.nrs_finals_cap, o,
+                       GC_F_NRS_FINALS);
       }
     }
     g.nrs_finals_epoch = vm.type_dict_epoch;
@@ -1499,11 +1521,33 @@ static void gc_prepare_finalizers(VM& vm, bool minor) {
 
 // 释放核（strtab 摘除 / open upvalue 摘链 / co_roots 摘除 / payload / 投毒 / 归还）
 static void gc_pool_free(VM& vm, GCObject* o);  // 小对象回 size-class 池（定义见「分配」段）
+// 从记忆集双缓冲摘除（对象死亡时调用）：major 不再整体丢弃记忆集，死 holder 的条目若不摘除，
+// 下一轮 minor 会遍历已释放内存。死 holder 的条目本就罕见（不可达对象仍在被写入），线性扫描
+// 的实际成本近似为零；顺带清掉在列位，避免位残留挡住后续屏障登记。
+static void gc_rem_erase(VM& vm, GCObject* o) {
+  GC& g = vm.gc;
+  // 第一轮缓冲里的条目必有在列位；位未置时只需查第二轮（rem2 条目按设计不带该位）。
+  bool in_rem1 = (o->marked & GC_REM_T1) != 0;
+  o->marked &= (uint16_t)~GC_REM_T1;
+  if (in_rem1 && g.rem_n) {
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < g.rem_n; i++)
+      if (g.remembered[i] != o) g.remembered[w++] = g.remembered[i];
+    g.rem_n = w;
+  }
+  if (g.rem2_n) {
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < g.rem2_n; i++)
+      if (g.remembered2[i] != o) g.remembered2[w++] = g.remembered2[i];
+    g.rem2_n = w;
+  }
+}
 static inline void gc_object_free(VM& vm, GCObject* o) {
   if (!vm.gc.pool_off && o->size <= GC_POOL_MAX) gc_pool_free(vm, o);
   else vm.alloc_fn(vm.alloc_ud, o, o->size, 0);
 }
 static void sweep_release(VM& vm, GCObject* o) {
+  gc_rem_erase(vm, o);  // 死 holder 不得留在记忆集（major 不再整体丢弃缓冲）
 #ifdef PYL_VM_TRACE
       {
         Coroutine* co = vm.co;
@@ -1588,10 +1632,11 @@ static void sweep_release(VM& vm, GCObject* o) {
   gc_object_free(vm, o);
 }
 
-// major 幸存者收尾：统一升 OLD（整程幸存即老年代——Lua fullgc 后同型；此后新分配才是 NEW）、色重置当前白、old_bytes 记账
+// major 幸存者收尾：统一升 OLD（整程幸存即老年代——Lua fullgc 后同型；此后新分配才是 NEW）、色重置当前白、old_bytes 记账。
+// GC_REM_T1 必须保留：清扫窗口内写屏障登记的 OLD→幼年边要活到下一轮 minor（旧版在这里连同
+// 记忆集一起清位，导致 major_finish 只能整堆重登记）。
 static inline void sweep_survive_major(VM& vm, GCObject* o) {
-  // 龄位连同记忆集在列位一起清：major 收尾会把两个缓冲整体丢弃（条目对象届时可能已释放，不能回去挨个清位）
-  o->marked = (uint16_t)((o->marked & ~(GC_AGE_MASK | GC_REM_T1)) | AGE_OLD);
+  o->marked = (uint16_t)((o->marked & ~GC_AGE_MASK) | AGE_OLD);
   o->marked = (uint16_t)((o->marked & ~(uint16_t)0x3u) | g_white(vm));
   vm.gc.total_bytes += o->size;
   vm.gc.old_bytes += o->size;
@@ -1649,8 +1694,9 @@ static void sweep_young(VM& vm) {
       // 🔴 晋升窗口补登记：容器在 SURVIVAL 期收的幼年子对象（插入时容器未老——分代屏障 no-op）随容器晋升失去下轮 minor 的遍历（OLD 跳过）→ 子对象以 SURVIVAL 龄被扫（模块 globals dict 的 def 值悬垂；apicheck validate 实证 tt=0xFF 投毒位 + 死龄 SURVIVAL）。Lua 5.4 G_OLD0 过渡龄+grayagain 同型：晋升容器补扫至子对象齐龄。trav_none（str/int/range/slice 标量）无引用免登记；协程登记冗余但无害（roots 本就永续重扫）
       if (g_gc_trav[o->tt] != gc_trav_none) {
         o->marked = (o->marked & ~GC_AGE_MASK) | AGE_TOUCHED;
-        // 失败→rem_overflow：下轮 minor 改全量。登记成功才置在列位（失败时它不在缓冲里）
-        if (rem_push(vm, &g.remembered, &g.rem_n, &g.rem_cap, o)) o->marked |= GC_REM_T1;
+        // 失败→rem_overflow：下轮 minor 改全量。已在列（屏障已登记）则免重复入队。
+        if (!(o->marked & GC_REM_T1) && rem_push(vm, &g.remembered, &g.rem_n, &g.rem_cap, o))
+          o->marked |= GC_REM_T1;
       }
       g.old_bytes += o->size;
       *ot = o; ot = &o->next;
@@ -1732,7 +1778,10 @@ static void major_atomic(VM& vm, bool complete) {
 static void gc_register_all_old(VM& vm) {
   GC& g = vm.gc;
   for (GCObject* o = g.objects; o; o = o->next) {
-    if (!gc_is_old(o) || g_gc_trav[o->tt] == gc_trav_none) continue;
+    // 覆盖"非 nursery 的全部容器"：老年代 + g.objects 上的年轻非搬对象（PROPAGATE 期新建/
+    // 尚未晋升者）——OOM 重建时后者的精确边同样可能丢失。
+    if (g_gc_trav[o->tt] == gc_trav_none) continue;
+    if (gc_is_nursery_object(vm, o)) continue;
     if (o->marked & GC_REM_T1) continue;
     o->marked = (uint16_t)((o->marked & ~GC_AGE_MASK) | AGE_TOUCHED);
     if (rem_push(vm, &g.remembered, &g.rem_n, &g.rem_cap, o)) o->marked |= GC_REM_T1;
@@ -1803,14 +1852,7 @@ static void gc_recount_payload(VM& vm) {
   if (n > g.payload_peak) g.payload_peak = n;
 }
 
-// major 收尾不变量修补：两个记忆集缓冲整体丢弃后，所有对象上的“在列位”一律作废。
-// 同步整程清扫时代 sweep_survive_major 给每个幸存者清位；增量清扫下“清扫期新分配”的
-// 老对象不在待扫链上，不会经过扫尾清位——若其位残留，写屏障会把“已在列”当去重依据而
-// 漏登记，下一轮 minor 漏遍历持有幼年引用的老容器（from-space 悬垂）。
-static void gc_clear_rem_bits(VM& vm) {
-  for (GCObject* o = vm.gc.objects; o; o = o->next)
-    o->marked &= (uint16_t)~GC_REM_T1;
-}
+// （gc_clear_rem_bits 已移除：记忆集不再在 major_finish 整体丢弃，见 gc_sweep_begin。）
 
 static void major_finish(VM& vm) {
   GC& g = vm.gc;
@@ -1818,20 +1860,25 @@ static void major_finish(VM& vm) {
   g.sweep_list = nullptr;  // 清扫已完成：待扫链必空（防御性复位）
   g.sweep_cur = nullptr;
   g.sweep_link = nullptr;
-  g.rem_n = 0;   // 记忆集作废（major 已全量标记；条目对象可能已释放——双缓冲同清）
-  g.rem2_n = 0;
-  gc_clear_rem_bits(vm);  // 缓冲已丢弃：清掉可能残留在未扫对象上的在列位
-  // 登记失败遗留的 OLD→幼年边已被本轮全量标记覆盖，溢出标志一并作废
-  g.arr_flags &= (uint8_t)~GC_F_REM_OVERFLOW;
+  // 记忆集跨 major 保留：其中是真实的"非 nursery holder → 年轻子对象"精确边，下一轮
+  // minor 仍要使用；本轮死亡 holder 的条目已在 sweep_release 摘除（gc_rem_erase）。
   // OOM 残留/禁搬期保留的 nursery 未入 objects 链：清扫开始前已存在的字节在 total 清零时被
   // 抹掉，收尾补记；清扫期新分配的 nursery 对象出生时已计 total，不能重复加（用 sweep_nrs0）。
   g.total_bytes += g.sweep_nrs0;
   g.sweep_nrs0 = 0;
   g.young_bytes = g.nrs_bytes;
-  // 上面的"全堆已 AGE_OLD / 无 OLD→幼年边"只在 nursery 成功收口时成立。冻结期
-  // （sort/set 等 MoveFreeze 窗口里脚本调 gc.collect()）nursery 原址保留，其对象仍是
-  // 幼年且只可能从老年代 holder 到达——不补登记就再也无人遍历，下一轮复制式 minor 收走子对象。
-  if (g.nrs[0] && g.nrs_used[g.nrs_active]) gc_register_all_old(vm);
+  // 下列两种情形必须保守整堆重登记（O(heap) 罕见路径）：
+  //  · 记忆集登记曾失败（OVERFLOW/PENDING）：原子标记只证明本轮可达性，下一轮 minor 仍需
+  //    精确边——重建失败则标志保留，下次 full 再试；
+  //  · 冻结/禁搬轮：nursery 原址保留且无复制晋升，边只能全量重建。
+  bool rem_lost = (g.arr_flags & (GC_F_REM_OVERFLOW | GC_F_REM_PENDING)) != 0;
+  bool nursery_kept = g.nrs[0] && g.nrs_used[g.nrs_active] &&
+                      (g.move_freeze != 0 || (g.no_move && !g.force_move));
+  if (rem_lost || nursery_kept) {
+    // 先清标志再重建：失败时 rem_grow 会重新置 GC_F_REM_OVERFLOW（下一轮 full 再试）。
+    g.arr_flags &= (uint8_t)~(GC_F_REM_OVERFLOW | GC_F_REM_PENDING);
+    gc_register_all_old(vm);
+  }
   g.young_seen = 0;
   g.step_debt = 0;
   g.minor_count++;
@@ -1860,6 +1907,10 @@ static void major_finish(VM& vm) {
 static void gc_sweep_begin(VM& vm) {
   GC& g = vm.gc;
   gc_guard_snapshot(vm);
+  // 记忆集不在 atomic 清空：其中可能含"老/非 nursery 年轻 holder → 年轻子对象"的精确边，
+  // 下一轮 minor 仍需要（清空会让 g.objects 上的年轻非搬对象被老 holder 独占时失联）。
+  // major_finish 也不再整堆重登记；清扫期新产生的边由写屏障追加。本轮死亡 holder 的
+  // 条目在 sweep_release 里摘除（见 gc_rem_erase）。
   g.sweep_list = g.objects;
   g.objects = nullptr;
   g.young_last = nullptr;
@@ -1981,22 +2032,52 @@ static void gc_detach_dead_memviews(VM& vm, bool minor) {
     // 侧表：存活视图按转发地址重建；copy 轮未转发 = 本轮死亡 → fix（修正/清空 owner）后
     // 归还导出计数。未搬轮视图原址保留，只做 fix，表项不动。
     uint32_t w = 0;
-    for (uint32_t i = 0; i < g.nrs_views_n; i++) {
-      GCObject* m = g.nrs_views[i];
-      if (m->marked & GC_FORWARDED) {
-        GCObject* nw = (GCObject*)m->next;
-        if (gc_in_nursery_to(vm, nw)) g.nrs_views[w++] = nw;
-        continue;
+    if (g.arr_flags & GC_F_NRS_VIEWS) {
+      // 表扩容 OOM：表不再可信 → 全扫 from-space 重建（导出计数归还优先于省这一次扫描）
+      g.arr_flags &= (uint8_t)~GC_F_NRS_VIEWS;
+      g.nrs_views_n = 0;
+      uint8_t* p = g.nrs[g.nrs_active];
+      uint8_t* end = p + g.nrs_used[g.nrs_active];
+      while (p < end) {
+        GCObject* o = (GCObject*)p;
+        uint32_t sz = o->size;
+        if (sz < sizeof(GCObject)) break;
+        p += ((size_t)sz + 15u) & ~(size_t)15u;
+        if (o->tt != T_MEMVIEW) continue;
+        if (o->marked & GC_FORWARDED) {
+          GCObject* nw = (GCObject*)o->next;
+          if (gc_in_nursery_to(vm, nw))
+            nrs_table_push(vm, &g.nrs_views, &g.nrs_views_n, &g.nrs_views_cap, nw,
+                           GC_F_NRS_VIEWS);
+          continue;
+        }
+        fix((MemView*)o);
+        if (g.copy_allowed) {
+          gc_free_memview(vm, o);  // 导出计数归还（owner 已被 fix 指向存活副本或清空）
+          o->marked &= (uint16_t)~GC_NRS_TRACKED;
+        } else {
+          nrs_table_push(vm, &g.nrs_views, &g.nrs_views_n, &g.nrs_views_cap, o,
+                         GC_F_NRS_VIEWS);
+        }
       }
-      fix((MemView*)m);
-      if (g.copy_allowed) {
-        gc_free_memview(vm, m);  // 导出计数归还（owner 已被 fix 指向存活副本或清空）
-        m->marked &= (uint16_t)~GC_NRS_TRACKED;
-      } else {
-        g.nrs_views[w++] = m;
+    } else {
+      for (uint32_t i = 0; i < g.nrs_views_n; i++) {
+        GCObject* m = g.nrs_views[i];
+        if (m->marked & GC_FORWARDED) {
+          GCObject* nw = (GCObject*)m->next;
+          if (gc_in_nursery_to(vm, nw)) g.nrs_views[w++] = nw;
+          continue;
+        }
+        fix((MemView*)m);
+        if (g.copy_allowed) {
+          gc_free_memview(vm, m);  // 导出计数归还（owner 已被 fix 指向存活副本或清空）
+          m->marked &= (uint16_t)~GC_NRS_TRACKED;
+        } else {
+          g.nrs_views[w++] = m;
+        }
       }
+      g.nrs_views_n = w;
     }
-    g.nrs_views_n = w;
   } else if (!minor && g.nrs[0]) {
     // MoveFreeze 下 full minor 无法晋升，major 收尾时 nursery 仍在：views 可能引用即将
     // 被 sweep_full 释放的 objects 链 owner（反向顺序 UAF），同样要在 sweep 前断开。
@@ -2154,7 +2235,33 @@ static void gc_nursery_finish(VM& vm) {
       g.nrs_payload[i]->marked &= (uint16_t)~GC_SEEN;
   }
 #endif
-  {
+  if (g.arr_flags & GC_F_NRS_PAYLOAD) {
+    // 表扩容 OOM：表缺项会让死亡 payload 泄漏（外置块永不释放）。改成全扫 from-space：
+    // 未转发=死亡 → 释放 payload；已转发=存活 → 重建表项（仍有失败则位保持，下轮再全扫）。
+    g.arr_flags &= (uint8_t)~GC_F_NRS_PAYLOAD;
+    g.nrs_payload_n = 0;
+    uint8_t* vp = from;
+    uint8_t* vend = vp + from_used;
+    while (vp < vend) {
+      GCObject* o = (GCObject*)vp;
+      uint32_t sz = o->size;
+      if (sz < sizeof(GCObject)) break;
+      vp += ((size_t)sz + 15u) & ~(size_t)15u;
+      if (o->marked & GC_FORWARDED) {
+        GCObject* nw = (GCObject*)o->next;
+        if (gc_in_nursery_to(vm, nw)) {
+          if (nw->marked & GC_NRS_TRACKED)  // 只重登曾追踪外置载荷的对象
+            nrs_table_push(vm, &g.nrs_payload, &g.nrs_payload_n, &g.nrs_payload_cap, nw,
+                           GC_F_NRS_PAYLOAD);
+        } else {
+          nw->marked &= (uint16_t)~GC_NRS_TRACKED;  // 晋升：payload 归老年代对象
+        }
+        continue;
+      }
+      if (o->tt != T_MEMVIEW && g_gc_has_payload[o->tt]) gc_free_payload(vm, o);
+      o->marked &= (uint16_t)~GC_NRS_TRACKED;
+    }
+  } else {
     uint32_t w = 0;
     for (uint32_t i = 0; i < g.nrs_payload_n; i++) {
       GCObject* o = g.nrs_payload[i];
@@ -2656,11 +2763,13 @@ static void gc_minor_impl(VM& vm, bool full) {
 #endif
   // 记忆集登记失败遗留过 OLD→幼年边。非 full 转整程；full（gc_full/major_start 的前置收口）
   // 不能指望"后续整程标记"——本函数随后就会释放未被转发的 nursery payload，悬垂已发生在标记之前。
-  bool rem_overflow = (g.arr_flags & GC_F_REM_OVERFLOW) != 0;
+  // PENDING：失败发生在 GCS_SWEEP（atomic 标记之后），同样必须靠随后的全量标记兜底。
+  bool rem_overflow = (g.arr_flags & (GC_F_REM_OVERFLOW | GC_F_REM_PENDING)) != 0;
   if (rem_overflow && !full) {
     gc_full(vm);
     return;
   }
+  // full 轮不清标志：重建在随后的 major_finish（gc_register_all_old）完成，失败则标志保留。
   // 灰栈拿不到最小容量：本次跳过（young_bytes 不清 → 阈值仍超 → 下个安全点重试）
   if (!gc_gray_ready(vm)) return;
   // 软应用 semispace 请求：只有 pending 容得下当前已分配对象（含死对象的上界）才复制到新空间；
@@ -2929,12 +3038,18 @@ void gc_barrier_slow(VM& vm, GCObject* holder, GCObject* child) {
       (holder->marked & GC_EPOCH_MASK) == ep) {
     mark_obj_gray(vm, child);
   }
-  // 分代屏障：老年代（OLD/TOUCHED）持幼年引用 → 触碰入记忆集（TOUCHED 龄即"在列"标记，取代旧 GC_OLD/GC_REMEMBERED 双位）
-  if (gc_is_old(holder) && !gc_is_old(child)) {
+  // 分代屏障：非 nursery holder（老年代，或 g.objects 上的年轻非搬对象/待扫对象）持年轻
+  // 引用 → 触碰入记忆集。年轻非搬 holder（如 PROPAGATE 期新建的 Type）同样需要：下一轮
+  // minor 只从根与记忆集遍历，sweep_young 只按颜色回收 g.objects 年轻对象。
+  if (!gc_is_nursery_object(vm, holder) && !gc_is_old(child)) {
     if (holder->marked & GC_REM_T1) return;
     holder->marked = (holder->marked & ~GC_AGE_MASK) | AGE_TOUCHED;
     // 登记失败（扩容拿不到内存）→ rem_overflow：这条 OLD→幼年边由下轮 minor 改做的全量标记兜住。
-    if (g.rem_n == g.rem_cap && !rem_grow(vm, &g.remembered, &g.rem_cap)) return;
+    // 若失败发生在 GCS_SWEEP（atomic 全量标记已结束），本轮标记覆盖不到它，另置 PENDING。
+    if (g.rem_n == g.rem_cap && !rem_grow(vm, &g.remembered, &g.rem_cap)) {
+      if (g.phase == GCS_SWEEP) g.arr_flags |= GC_F_REM_PENDING;
+      return;
+    }
     g.remembered[g.rem_n++] = holder;
     holder->marked |= GC_REM_T1;
   }
@@ -3323,7 +3438,8 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
         o->marked = (uint16_t)(g_white(vm) | AGE_NEW);
                 // 侧表：MemView 出生登记（死亡视图要在 minor 收口前断开 owner/归还导出计数）
         if (tt == T_MEMVIEW)
-          nrs_table_push(vm, &g.nrs_views, &g.nrs_views_n, &g.nrs_views_cap, o);
+          nrs_table_push(vm, &g.nrs_views, &g.nrs_views_n, &g.nrs_views_cap, o,
+                           GC_F_NRS_VIEWS);
         g.total_bytes += size;
         g.young_bytes += size;
         g.nrs_bytes += size;
@@ -3587,9 +3703,10 @@ static void gc_free_monitor(VM& vm, GCObject* o) {
 static void gc_free_coroutine(VM& vm, GCObject* o) {
   Coroutine* co = (Coroutine*)o;
   // 调试帧缓存：协程回收前把挂在它 CallInfo 上的帧移出缓存并失效（FrameObj 不保活 co，
-  // 故此处可被回收；避免缓存持有已释放 ci 的帧对象）。
+  // 故此处可被回收；避免缓存持有已释放 ci 的帧对象）。清扫窗口用不 rehash 的变体：
+  // 此处可能正处在 sweep_young 中，任何 OOM longjmp 都会留下损坏的 GC 状态。
   if (vm.mon) {
-    for (CallInfo* c = co->base_ci.next; c; c = c->next) mon_frame_pop(vm, c);
+    for (CallInfo* c = co->base_ci.next; c; c = c->next) mon_frame_pop_dead(vm, c);
   }
   // 先关闭指向本协程栈的所有 open upvalue：栈即将释放，若闭包仍存活（Upvalue 对象被引用），其 slot 会变成悬挂指针——后续 GC 遍历即 UAF
     if (co->stack) {

@@ -1063,12 +1063,41 @@ void  gc_revive_interned_str(VM& vm, Str* s);
 // 惰性稳定身份号（id()/默认 hash/identity）：首次调用分配，单调唯一、跨搬迁不变。
 // 对象释放时侧表项删除（新对象不会继承旧 uid）；无 GC 点/不重入，表扩容失败抛 MemoryError。
 uint64_t gc_obj_uid(VM& vm, GCObject* o);
+// 只读身份查询（不分配/不重入）：回滚析构等 unwind 路径专用。未登记返回 0。
+uint64_t gc_obj_uid_peek(VM& vm, GCObject* o);
+// 对象是否在 nursery（任一 semispace 区块）：与 gc.cpp 的 gc_in_nursery_from/to 同判。
+inline bool gc_is_nursery_object(VM& vm, GCObject* o) {
+  GC& g = vm.gc;
+  uint8_t* p = (uint8_t*)o;
+  if (g.nrs_from) {
+    if (p >= g.nrs_from && p < g.nrs_from + g.nrs_from_used) return true;
+  } else if (g.nrs[0]) {
+    uint8_t a = g.nrs_active;
+    if (p >= g.nrs[a] && p < g.nrs[a] + g.nrs_used[a]) return true;
+  }
+  if (g.nrs_to) {
+    if (p >= g.nrs_to && p < g.nrs_to + g.nrs_to_used) return true;
+  } else if (g.nrs[0]) {
+    uint8_t t = g.nrs_active ^ 1;
+    if (p >= g.nrs[t] && p < g.nrs[t] + g.nrs_used[t]) return true;
+  }
+  return false;
+}
 inline void gc_barrier(VM& vm, GCObject* holder, Value v) {        // 容器写入屏障（内联快判）
   if (!v_is_ptr(v)) return;
   if (vm.gc.phase == GCS_PROPAGATE) { gc_barrier_slow(vm, holder, v_ptr(v)); return; }
-  if (!gc_is_old(holder)) return;
-  if (gc_is_old(v_ptr(v))) return;         // 老→老边无需登记（慢路径同判，内联短路省一次跨 TU）
-  if (holder->marked & GC_REM_T1) return;  // 已在记忆集：慢路径此处也是早退，内联短路
+  if (gc_is_old(holder)) {                 // 老年代 holder（常见）：快判不进函数
+    if (gc_is_old(v_ptr(v))) return;       // 老→老边无需登记
+    if (holder->marked & GC_REM_T1) return;
+    gc_barrier_slow(vm, holder, v_ptr(v));
+    return;
+  }
+  // 非老年代 holder：nursery 内的随复制/遍历一起处理，无需登记；g.objects 上的年轻非搬
+  // 对象（PROPAGATE 期新建的 Type/Module/…、待扫对象）必须登记，否则下一轮 minor 不会
+  // 从老 holder 反向遍历到它，它持有的年轻子对象会被误收。
+  if (gc_is_nursery_object(vm, holder)) return;
+  if (gc_is_old(v_ptr(v))) return;
+  if (holder->marked & GC_REM_T1) return;
   gc_barrier_slow(vm, holder, v_ptr(v));
 }
 // payload 字节记账（P0-2）：分配/释放点成对调用；释放按已知块大小扣减，负值夹到 0（防漂移下溢）。
@@ -1343,6 +1372,8 @@ Value   dict_or_none(VM& vm, Dict* d, Value k);
 bool     dict_get_str(VM& vm, Dict* d, Str* k, Value* out);
 void     dict_set_str(VM& vm, Dict* d, Str* k, Value v);
 bool     dict_del_str(VM& vm, Dict* d, Str* k);
+// 清扫/析构路径专用：删 int 键且不做删除后整理（不 rehash、不分配、不 OOM 长跳）。
+bool     dict_del_int_no_rehash(VM& vm, Dict* d, int64_t k);
 int32_t  dict_find_index_str(VM& vm, Dict* d, Str* k);
 Range*  pyl_new_range(VM& vm, int64_t a, int64_t b, int64_t step);
 Slice*  pyl_new_slice(VM& vm, Value start, Value stop, Value step);
@@ -1740,6 +1771,8 @@ bool mon_c_events_active(VM& vm);             // C_RETURN/C_RAISE 活跃（IC �
 Value mon_native_call(VM& vm, NativeFn fn, uint32_t args_base, int nargs, Dict* kw,
                       Value callable, Proto* p, uint32_t off);
 void mon_frame_pop(VM& vm, CallInfo* ci);     // 正常弹帧：移出帧缓存并失效
+void mon_frame_pop_dead(VM& vm, CallInfo* ci);  // 协程回收路径：失效缓存项但不 rehash 字典
+                                                //（GC 清扫回调内禁止可 OOM longjmp 的分配）
 Value mon_frame_for(VM& vm, CallInfo* ci, Coroutine* owner = nullptr);
 Value mon_frame_at_depth(VM& vm, int64_t depth);
 Value mon_code_for(VM& vm, Proto* p);
