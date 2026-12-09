@@ -2394,6 +2394,17 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
         for (uint32_t i = nargs; i >= 1; i--)
           co->stack[func_idx + 1 + i] = co->stack[func_idx + i];
         co->stack[func_idx + 1] = instv;
+        // 原地压 __init__ 帧（免嵌套 pylV_execute/setjmp）：仅纯脚本函数且非生成器。
+        // 布局与普通调用一致：callee 槽=__init__、+1=self、+2..=实参；新帧打 CI_INIT_RET，
+        // OP_RETURN 以 base[0]（self）替换返回值。生成器/原生/绑定等罕见形态仍走 pyl_call。
+        if (v_is_ptr(init) && v_ptr(init)->tt == T_FUNCTION &&
+            !(((Function*)v_ptr(init))->p->flags & PF_GENERATOR)) {
+          co->stack[func_idx] = init;  // callee 槽换成 __init__（类由 PinGuard/实例 type 持有）
+          if (push_pyframe(vm, func_idx, (Function*)v_ptr(init), nargs + 1, kw) == PRE_PY_FRAME) {
+            ci_set_init_ret(vm.co->ci);
+            return PRE_PY_FRAME;  // 解释器循环直接续跑 __init__ 帧
+          }
+        }
         if (kw) pyl_call_kw(vm, init, co->stack + func_idx + 1, nargs + 1, kw);
         else pyl_call(vm, init, co->stack + func_idx + 1, nargs + 1);
       } else if ((nargs > 0 || (kw && kw->elive)) && !(t->vm_flags & TF_HAS_NEW)) {
@@ -4037,6 +4048,9 @@ enter_loop:;
           gc_safepoint_blocked(vm);
           VM_BREAK();
         }
+        // T_TYPE 原地 __init__ 帧（CI_INIT_RET）不可复用尾调用帧：帧复用会把 self 槽覆盖成
+        // 尾调用的实参，且返回值须整体替换为 self。落到下方 C 层完整调用（随后 RETURN 统一改返 self）。
+        if (!ci_init_ret(ci)) {
         Function* fn = (Function*)fo;
         Proto* p = fn->p;
         if (__builtin_expect(vm.mon_any != 0, 0)) {
@@ -4079,6 +4093,7 @@ enter_loop:;
         gc_safepoint_blocked(vm);  // 安全点（原 CALL 尾同款）
         base = vm.co->ci->base;  // gc_check 可经 drain 回调/缩容搬迁栈
         continue;
+        }
       }
       // 生成器（建协程即返回）与构造/__call__/wrapper 等罕见形态：C 层完整调用（生成器无栈深问题；罕见路径不做 TCO，正确性优先）
       {
@@ -4120,6 +4135,10 @@ enter_loop:;
       }
       close_upvals_from(vm, base);
       CallInfo* done = ci;
+      // T_TYPE 原地 __init__ 帧：整体调用结果必须是 self（而非 __init__ 返回值）。
+      // self 在 base[0]；必须在 stack_shrink_top 清窗之前读取。
+      Value out = result;
+      if (__builtin_expect(ci_init_ret(done), 0)) out = done->base[0];
       Coroutine* co = vm.co;
       co->ci = done->prev;
       co->ci->next = nullptr;
@@ -4131,7 +4150,7 @@ enter_loop:;
         for (Value* s = done->base; s < co->stack + done->entry_top; s++)
           *s = VAL_NONE;
       }
-      *done->func = result;  // 写回 func 槽（归还节点前）
+      *done->func = out;  // 写回 func 槽（归还节点前）
       ci_free(vm, done);
 #ifdef PYL_VM_TRACE
       {
@@ -4161,7 +4180,7 @@ enter_loop:;
       if (co->ci == entry_ci || co->ci == &co->base_ci) {
         vm.recover = saved_recover;
         pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
-        return result;
+        return out;  // init 帧：返回 self（pyl_call_kw(class) 直调路径）
       }
       SYNC();
       pc = ci->saved_pc;
