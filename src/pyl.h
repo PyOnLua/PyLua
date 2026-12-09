@@ -625,16 +625,35 @@ enum : uint8_t {
 };
 
 // ---- 非移动 size-class 分配池（架构优化 §二.3）----
-// size<=GC_POOL_MAX 的 GCObject 从 64KB slab 里 bump 分配；释放回 per-class 空闲链。
-// 对象永不搬移 —— CallInfo/Upvalue/栈槽里的裸指针恒有效（这是与 moving GC 的关键分界）。
+// size<=GC_POOL_MAX 的 GCObject/裸 payload 块从 64KB slab 里分配；**每 slab 自带空闲链与
+// bump 游标**，块释放后 slab 一旦变空（nlive==0）立即整页归还 alloc_fn（每类留 1 个备用），
+// major 收尾 gc_pool_sweep 清掉全部空 slab——峰值后内存可回落到实际用量附近，而不是等
+// "整类空闲"才归还。释放时按"地址二分"定位块所属 slab（每 class 维护按 mem 升序的指针数组，
+// 附最近命中缓存）。对象永不搬移 —— CallInfo/Upvalue/栈槽里的裸指针恒有效（与 moving GC 的分界）。
 // 大对象仍直接走 alloc_fn；slab 本身也只经 alloc_fn 申请/释放。
 constexpr uint32_t GC_POOL_MAX = 512;
 constexpr uint32_t GC_POOL_ALIGN = 16;
 constexpr uint32_t GC_POOL_CLASSES = GC_POOL_MAX / GC_POOL_ALIGN;  // 32（16..512，步长 16）
 constexpr uint32_t GC_POOL_SLAB_BYTES = 64 * 1024;
-struct GcPoolSlab { GcPoolSlab* next; void* mem; uint32_t bytes; uint32_t pad_; };
-struct GcPoolClass { uint8_t* bump; uint8_t* bump_end; void* free_head; GcPoolSlab* slabs;
-                     uint32_t outstanding; };  // 在用的块数（归零时可整类归还 slab）
+struct GcPoolSlab {
+  GcPoolSlab* next;   // 同 class 全部 slab 链（destroy/统计）
+  void* mem;          // slab 内存（alloc_fn 托管）
+  void* free_head;    // 本 slab 空闲块链（块首 8B 复用；块 >= 16B）
+  uint8_t* bump;      // 本 slab 尚未发放的区间
+  uint8_t* bump_end;
+  uint32_t bytes;     // slab 字节数
+  uint32_t cap;       // 槽数 = bytes / 该 class 块大小
+  uint32_t nlive;     // 在用块数（0=空，cap=满）
+};
+struct GcPoolClass {
+  GcPoolSlab* slabs;  // 全部 slab（destroy/统计）
+  GcPoolSlab* current;// 快速分配游标（可能已满；满时线性找其它有空槽的 slab）
+  GcPoolSlab** sorted;// 按 mem 升序：释放时二分定位块所属 slab
+  uint32_t sorted_n, sorted_cap;
+  GcPoolSlab* last_hit; // 释放局部性缓存（链序≈分配序）
+  uint32_t empty_n;   // nlive==0 的 slab 数（保留至多 1 个备用，其余立即归还）
+  uint32_t outstanding;  // 在用块数
+};
 // 记忆集第一轮在列标志：为 1 ⟺ 这个对象此刻在 gc.remembered[0, rem_n) 里（本轮 minor 还没扫到它）。写屏障据此不去重登记——同一个老容器在两次 minor 之间收一万个新对象，只登记一次。龄位的 TOUCHED 同时表示"在第一轮"和"在第二轮缓冲里"，分不开：2026-11-23 为了让"第二轮待消费的容器又收到新对象"能重新进第一轮，把按 TOUCHED 的去重整个撤了，代价是记忆集里全是重复项、每次 minor 把同一个容器整遍历几万遍（往列表里追加 20 万个字符串要 43 秒）。不变式由三处共同维持：登记成功才置位；minor 的第一轮循环消费时清位；major 的整程清扫给每个幸存对象清位（major 收尾会把两个缓冲整体丢弃，条目对象届时可能已释放，不能回去挨个清）。见 docs/内存管理.md §3.6
 constexpr uint16_t GC_REM_T1 = (uint16_t)1 << 8;
 constexpr uint16_t GC_HASH_OK = (uint16_t)1 << 9;
@@ -1126,7 +1145,7 @@ void  gc_block_free(VM& vm, void* p, size_t size);
 void* gc_block_grow(VM& vm, void* p, size_t oldsz, size_t newsz);
 void* gc_block_alloc_checked(VM& vm, size_t size);
 void* gc_block_grow_checked(VM& vm, void* p, size_t oldsz, size_t newsz);
-void  gc_pool_sweep(VM& vm);                   // full GC 收尾：outstanding==0 的类归还全部 slab
+void  gc_pool_sweep(VM& vm);                   // major 收尾：归还全部空 slab（nlive==0）
 // weakref：清除/回调 drain——gc.cpp 内部供 gc_minor/major_atomic/gc_check/gc_full
 void  gc_clear_weakrefs(VM& vm, bool minor);   // propagate 后 sweep 前：死 referent 清空+复活
 void  gc_drain_weak_callbacks(VM& vm);         // gc_check/gc_full 入口：cb(referent)（freeze 守卫）

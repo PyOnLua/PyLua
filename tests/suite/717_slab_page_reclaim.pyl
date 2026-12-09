@@ -1,0 +1,49 @@
+# 717_slab_page_reclaim —— size-class slab 按页回收（每 slab 独立空闲链，空页立即归还）
+#  旧行为：整类 outstanding==0 才归还 slab；本用例要求"仍有少量存活"时峰值 slab 已回落。
+import gc
+
+
+def slabs():
+    return gc.stats()["pool_slabs"]
+
+
+def outstanding():
+    return gc.stats()["pool_outstanding"]
+
+
+# 预热
+gc.collect()
+base_slabs = slabs()
+base_out = outstanding()
+
+# ---- 1. 峰值后仍有存活对象：空 slab 必须归还（旧实现会整批留着） ----
+keep = [[i] for i in range(50)]      # 少量长寿小列表（64B class）
+peak = [[i] for i in range(200000)]  # 峰值：约 200 个 64KiB slab
+peak_slabs = slabs()
+peak_out = outstanding()
+assert peak_slabs > base_slabs + 20, (base_slabs, peak_slabs)
+assert peak_out > base_out
+del peak
+gc.collect()
+after_slabs = slabs()
+after_out = outstanding()
+print('peak-grown', peak_slabs > base_slabs + 20)
+print('page-reclaim', after_slabs - base_slabs <= 2)
+print('outstanding-drop', peak_out - after_out > 100000)
+print('keep-alive', len(keep), sum(len(x) for x in keep))
+
+# ---- 2. 反复峰谷：slab 数量不随轮次累积 ----
+for r in range(3):
+    tmp = [[i] for i in range(50000)]
+    del tmp
+    gc.collect()
+print('churn-slabs', slabs() - base_slabs <= 2)
+
+# ---- 3. 完全空闲后回落（保留旧 gc_pool_sweep 语义） ----
+keep2 = keep
+keep = None
+del keep2
+gc.collect()
+print('idle-release', slabs() <= base_slabs + 1)
+
+print('717 ok')
