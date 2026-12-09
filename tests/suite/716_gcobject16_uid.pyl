@@ -1,0 +1,111 @@
+# 716_gcobject16_uid —— GCObject 16B + 惰性 uid（IC 键改地址+addr 代际）回归
+#  1) id() 跨 GC/晋升稳定、活对象间唯一
+#  2) 默认 hash() 稳定；实例作 dict 键跨 GC 仍可查
+#  3) 身份不复用：死对象的 id 不会出现在新对象上（惰性 uid 侧表删干净）
+#  4) 各类 IC（shape 槽/全局/下标/调用）在反复 GC 下仍命中且结果正确
+#  5) json 循环检测、deepcopy 自引用、weakref+id 共存
+import copy
+import gc
+import json
+import weakref
+
+
+# ---- 1. id 稳定/唯一 ----
+class P:
+    def __init__(self, v):
+        self.v = v
+
+
+ps = [P(i) for i in range(100)]
+ids0 = [id(p) for p in ps]
+gc.collect()  # 晋升 OLD：搬迁后身份不得变化
+assert [id(p) for p in ps] == ids0
+assert len(set(ids0)) == 100
+print('id-stable', len(set(ids0)))
+
+# ---- 2. hash 稳定 + 实例键跨 GC ----
+hs = [hash(p) for p in ps]
+gc.collect()
+assert [hash(p) for p in ps] == hs
+d = {p: i for i, p in enumerate(ps)}
+gc.collect()
+assert all(d[p] == i for i, p in enumerate(ps))
+print('hash-dict', len(d), sum(d.values()) % 100)
+
+# ---- 3. 身份不复用 ----
+dead_ids = set()
+for i in range(500):
+    tmp = P(i)
+    dead_ids.add(id(tmp))
+new_ids = set()
+for i in range(500):
+    tmp = P(i)
+    new_ids.add(id(tmp))
+assert not (dead_ids & new_ids)
+print('no-reuse', len(dead_ids), len(new_ids))
+
+# ---- 4. IC 跨 GC ----
+class Q:
+    def __init__(self, v):
+        self.a = v
+        self.b = v + 1
+
+
+def qsum(n):
+    s = 0
+    for i in range(n):
+        q = Q(i)
+        s += q.a * 2 + q.b
+        if i % 250 == 0:
+            gc.collect()
+    return s
+
+
+print('shape-ic', qsum(2000))
+
+G = {'x': 0}
+
+
+def gf():
+    return G['x']
+
+
+for i in range(2000):
+    G['x'] = i
+    gf()
+    if i % 500 == 0:
+        gc.collect()
+print('global-ic', gf(), G['x'])
+
+D = {'k': 1}
+for i in range(1500):
+    D['k'] += 1
+    if i % 300 == 0:
+        gc.collect()
+print('dict-ic', D['k'])
+
+# ---- 5. 循环检测/拷贝/弱引用 ----
+cyc = []
+cyc.append(cyc)
+try:
+    json.dumps(cyc)
+    print('cycle', False)
+except ValueError as e:
+    print('cycle', 'Circular' in str(e))
+
+a = []
+a.append(a)
+b = copy.deepcopy(a)
+print('deepcopy-cycle', b[0] is b)
+
+class W:
+    pass
+
+
+w = W()
+wid = id(w)
+r = weakref.ref(w)
+gc.collect()
+print('weak-id', r() is w and id(w) == wid)
+
+print('716 ok')

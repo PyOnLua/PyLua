@@ -157,7 +157,7 @@ int abi_handle_same(VM& vm, pyl_value a, pyl_value b) {
 
 uint64_t abi_handle_identity(VM& vm, pyl_value h) {
   Value v = abi_handle_get(vm, h);
-  if (v_is_ptr(v)) return v_ptr(v)->uid;
+  if (v_is_ptr(v)) return gc_obj_uid(vm, v_ptr(v));
   return (uint64_t)v;
 }
 

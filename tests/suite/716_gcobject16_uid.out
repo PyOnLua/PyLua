@@ -1,0 +1,10 @@
+id-stable 100
+hash-dict 100 50
+no-reuse 500 500
+shape-ic 5999000
+global-ic 1999 1999
+dict-ic 1501
+cycle True
+deepcopy-cycle True
+weak-id True
+716 ok
