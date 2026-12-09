@@ -747,8 +747,10 @@ struct GC {
   uint32_t minor_since_major;    // 上次 major 之后的 minor 次数（自动 major 触发阈值）
   // 增量 major
   uint8_t phase;                 // GCPhase：PAUSE=空闲
-  GCObject* sweep_cur;           // SWEEP 游标（null=完）
-  GCObject** sweep_link;         // 游标前驱链指针（摘链）
+  GCObject* sweep_list;          // SWEEP 待扫链（与 g.objects 分离：清扫期新分配留主链，互不干扰）
+  GCObject* sweep_cur;           // SWEEP 游标（null=完；诊断用）
+  GCObject** sweep_link;         // 游标前驱链指针（保留字段，增量实现用 sweep_list 头消费）
+  size_t sweep_nrs0;             // 进入 SWEEP 时的 nursery 字节（total_bytes 清零后收尾补记账）
   size_t step_debt;              // 分配债：步进预算来源（分配字节×步率）
   size_t young_seen;             // 上次 gc_check 的 young 快照（债增量）
   GcPoolClass pool[GC_POOL_CLASSES];  // size-class 分配池（calloc 零初始化=空池）
