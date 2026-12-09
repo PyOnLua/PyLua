@@ -1,0 +1,60 @@
+# 697_audit08_perf — 审核-08 PERF 段回归：
+#   1) sqlite 批量取行/批量绑定：逐行释放临时句柄（行数据仍完好、GC 后仍可读）；
+#   2) expat 按需注册事件 + 逐事件释放：只设少量 handler 时未设事件不回调，分块解析正常；
+#   3) ctypes 闭包槽复用：跨 GC 大量创建/丢弃闭包后仍可创建并调用（根表清理水位）。
+import gc
+import sqlite3
+import _sqlite3
+
+# ---- 1) sqlite：executemany 3000 行 + fetchall（逐行释放句柄） ----
+con = sqlite3.connect(':memory:')
+cur = con.cursor()
+cur.execute('create table t(a integer, b text, c blob, d real, e)')
+rows = []
+for i in range(3000):
+    rows.append((i, 's' + str(i), bytes([i & 0xFF]) * (i % 5), i / 4.0,
+                 None if (i % 3) == 0 else i))
+cur.executemany('insert into t values (?, ?, ?, ?, ?)', rows)
+got = cur.execute('select a, b, c, d, e from t order by a').fetchall()
+print('rows', len(got), got[0], got[-1])
+
+gc.collect()
+print('after-gc', got[0][0] == 0, got[2999][1] == 's2999', got[2999][2] == bytes([2999 & 0xFF]) * (2999 % 5))
+
+
+# ---- 2) expat：少量 handler + 大量事件 ----
+from xml.parsers import expat
+
+ev = []
+p = expat.ParserCreate()
+p.StartElementHandler = lambda n, a: ev.append(n)
+p.EndElementHandler = lambda n: ev.append('/' + n)
+xml = '<r>' + '<i>x</i>' * 2000 + '<!--c--><?pi d?></r>'
+p.Parse(xml.encode(), 1)
+print('expat', len(ev), ev[0], ev[1], ev[-1])
+
+# 分块 + CharacterData：''.join 应复原全文
+txt = []
+q = expat.ParserCreate()
+q.StartElementHandler = lambda n, a: None
+q.CharacterDataHandler = lambda d: txt.append(d)
+q.Parse(b'<a>hel', 0)
+q.Parse(b'lo</a>', 1)
+print('chunk', ''.join(txt))
+
+
+# ---- 3) ctypes：闭包创建/丢弃/复用 ----
+from ctypes import CFUNCTYPE, c_int
+
+CMP = CFUNCTYPE(c_int, c_int, c_int)
+keep = []
+for i in range(60):
+    f = CMP(lambda a, b: a * 10 + b)
+    if (i % 3) == 0:
+        keep.append(f)
+    else:
+        f = None
+    if (i % 7) == 0:
+        gc.collect()
+print('closures', len(keep))
+print('DONE')

@@ -257,8 +257,15 @@ const char* madb_lib_dir(void) { return g_libdir[0] ? g_libdir : NULL; }
 // 持本插件模块的初始化状态。v7 不再缓存裸模块值（sys.modules 可能被脚本移除，
 // 裸 pyl_value 会悬垂）：取值一律按 sys.modules["_mariadb"] 现查。
 // 状态只由所属 VM 线程访问，无需锁；析构在 VM 的 GC 对象全清之后。
+// cls[]：set_types 挂的四个构造类的持久句柄缓存（0=_t_date,1=_t_datetime,
+// 2=_t_timedelta,3=_t_decimal）。逐单元格 find_global（sys.modules + 模块字典）是
+// 日期/Decimal 列的主要开销；缓存用持久句柄（跨 GC 有效），set_types 重挂时整体失效。
+// state[idx]：0=未查/已失效，1=命中（cls 有效），2=确认缺失（负缓存）。
+#define MADB_NCLS 4
 typedef struct {
   int inited;
+  pyl_value cls[MADB_NCLS];
+  uint8_t cls_state[MADB_NCLS];
 } MadbState;
 
 static const char madb_state_key;  // 状态槽 key（地址身份）
@@ -268,6 +275,14 @@ static MadbState* madb_state(const pyl_ApiV1* api, pyl_vm* vm) {
 }
 
 static void madb_state_free(void* p) { free(p); }
+
+static int madb_cls_index(const char* attr) {
+  if (!strcmp(attr, "_t_date")) return 0;
+  if (!strcmp(attr, "_t_datetime")) return 1;
+  if (!strcmp(attr, "_t_timedelta")) return 2;
+  if (!strcmp(attr, "_t_decimal")) return 3;
+  return -1;
+}
 
 // 现查本插件模块值：sys.modules["_mariadb"]（模块值由 sys.modules 保根）
 pyl_value madb_module(const pyl_ApiV1* api, pyl_vm* vm) {
@@ -279,10 +294,39 @@ pyl_value madb_module(const pyl_ApiV1* api, pyl_vm* vm) {
   return err ? PYL_NONE : m;
 }
 
+// set_types 重挂构造类：旧缓存句柄释放并整体失效
+static void madb_cls_cache_clear(const pyl_ApiV1* api, pyl_vm* vm) {
+  MadbState* st = madb_state(api, vm);
+  int i;
+  if (!st) return;
+  for (i = 0; i < MADB_NCLS; i++) {
+    if (st->cls_state[i] == 1 && st->cls[i] != PYL_NONE)
+      api->handle_release(vm, st->cls[i]);
+    st->cls[i] = PYL_NONE;
+    st->cls_state[i] = 0;
+  }
+}
+
 pyl_value madb_type_cls(const pyl_ApiV1* api, pyl_vm* vm, const char* attr) {
+  MadbState* st = madb_state(api, vm);
+  int idx = madb_cls_index(attr);
   int err = 0;
-  pyl_value v = api->find_global(vm, "_mariadb", attr, &err);
-  return err ? PYL_NONE : v;
+  pyl_value v;
+  if (st && idx >= 0) {
+    if (st->cls_state[idx] == 1) return st->cls[idx];
+    if (st->cls_state[idx] == 2) return PYL_NONE;
+  }
+  v = api->find_global(vm, "_mariadb", attr, &err);
+  if (err || v == PYL_NONE) {
+    if (st && idx >= 0) st->cls_state[idx] = 2;  // 负缓存：无构造类时逐格重查 sys.modules 很贵
+    return PYL_NONE;
+  }
+  if (st && idx >= 0) {
+    st->cls[idx] = api->handle_retain(vm, v);  // 临时句柄 → 持久句柄（跨调用有效）
+    st->cls_state[idx] = 1;
+    return st->cls[idx];
+  }
+  return v;
 }
 
 // ---------------------------------------------------------------- 抛错
@@ -638,6 +682,7 @@ static pyl_value f_set_types(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   MADB_UNUSED(ab, nargs, kw);
   (void)user;
   if (nargs < 4) api->raise(vm, "_mariadb: set_types(date, datetime, timedelta, Decimal)");
+  madb_cls_cache_clear(api, vm);  // 重挂构造类：旧缓存句柄释放（逐格 find_global 已不必要）
   m = madb_module(api, vm);
   for (i = 0; i < 4; i++) api->module_set(vm, m, names[i], api->arg(vm, i));
   return PYL_NONE;
@@ -943,6 +988,10 @@ pyl_value pyl_module__mariadb(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
     }
   }
   st->inited = 1;
+  {
+    int i;
+    for (i = 0; i < MADB_NCLS; i++) st->cls[i] = PYL_NONE;  // calloc 的 0 不是合法 Value
+  }
   api->module_set(vm, m, "available", api->new_function(vm, f_available, NULL));
   api->module_set(vm, m, "libversion", api->new_function(vm, f_libversion, NULL));
   api->module_set(vm, m, "load_error", api->new_function(vm, f_load_error, NULL));

@@ -1,0 +1,6 @@
+rows 3000 (0, 's0', b'', 0.0, None) (2999, 's2999', b'\xb7\xb7\xb7\xb7', 749.75, 2999)
+after-gc True True True
+expat 4002 r i /r
+chunk hello
+closures 20
+DONE

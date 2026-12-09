@@ -952,6 +952,7 @@ static pyl_value cur_executemany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   }
 
   sqlite3_stmt* st0 = cu->st;  // 全程绑定的目标语句（重入 close/execute 后不得再碰）
+  uint32_t mk = api->temp_mark(vm);  // 每轮参数项的临时句柄在水位后，逐轮释放
   for (i = 0; i < count; i++) {
     pyl_value key = api->new_int(vm, i);
     pyl_value item;
@@ -977,6 +978,7 @@ static pyl_value cur_executemany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
       int changed = g.changes(cu->conn->db);
       total += changed > 0 ? changed : 0;
     }
+    api->temp_release(vm, mk);  // key/item 已用完
   }
   cu->done = 1;
   g.reset(cu->st);
@@ -1013,6 +1015,10 @@ static pyl_value cur_fetchmany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
   if (!ok || n < 0) n = 1;
   rows = api->new_list(vm);
   if (cu->st) {
+    // 批量取行：每行结束释放该行 new_* 产生的临时句柄（row 已入 rows，rows 句柄在
+    // 水位之前），否则整个 fetchall 的 O(行×列) 句柄/根一直累积到返回。
+    uint32_t mk = api->temp_mark(vm);
+    int64_t nrow = 0;
     for (i = 0; i < n; i++) {
       pyl_value row = PYL_NONE;
       int err_rc = 0;
@@ -1020,6 +1026,8 @@ static pyl_value cur_fetchmany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
       if (r < 0) raise_sqlite(api, vm, cu->conn, err_rc);
       if (r == 0) break;
       api->list_push(vm, rows, row);
+      api->temp_release(vm, mk);
+      if ((++nrow & 1023) == 0) api->gc_poll(vm);
     }
   }
   return rows;
@@ -1034,13 +1042,19 @@ static pyl_value cur_fetchall(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   (void)kw;
   if (!cur_check_open(api, vm, cu)) return PYL_NONE;
   rows = api->new_list(vm);
-  while (cu->st) {
-    pyl_value row = PYL_NONE;
-    int err_rc = 0;
-    int r = step_into_row(api, vm, cu, &row, &err_rc);
-    if (r < 0) raise_sqlite(api, vm, cu->conn, err_rc);
-    if (r == 0) break;
-    api->list_push(vm, rows, row);
+  {
+    uint32_t mk = api->temp_mark(vm);
+    int64_t nrow = 0;
+    while (cu->st) {
+      pyl_value row = PYL_NONE;
+      int err_rc = 0;
+      int r = step_into_row(api, vm, cu, &row, &err_rc);
+      if (r < 0) raise_sqlite(api, vm, cu->conn, err_rc);
+      if (r == 0) break;
+      api->list_push(vm, rows, row);
+      api->temp_release(vm, mk);
+      if ((++nrow & 1023) == 0) api->gc_poll(vm);
+    }
   }
   return rows;
 }

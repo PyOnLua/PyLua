@@ -53,6 +53,22 @@ static int get_handler(ParseCtx* c, const char* name, pyl_value* out) {
   return 1;
 }
 
+static int has_handler(ParseCtx* c, const char* name) {
+  pyl_value v;
+  return get_handler(c, name, &v);
+}
+
+// 回调帧水位：入口记临时句柄水位、出口释放——整次 f_parse 里每事件创建的
+// name/attrs 值不再累积成根（原实现 O(事件数) 句柄直到 Parse 返回才回收）。
+// CB_BEGIN 同时把 c->failed 的短路前置到任何分配之前。
+#define CB_BEGIN(c)                                     \
+  uint32_t _cb_mk = (c)->api->temp_mark((c)->vm);       \
+  if ((c)->failed) {                                    \
+    (c)->api->temp_release((c)->vm, _cb_mk);            \
+    return;                                             \
+  }
+#define CB_END(c) (c)->api->temp_release((c)->vm, _cb_mk)
+
 static int call_handler(ParseCtx* c, const char* name, const pyl_value* args, int n) {
   pyl_value fn;
   int err = 0;
@@ -107,7 +123,7 @@ static void XMLCALL cb_start(void* ud, const XML_Char* name, const XML_Char** at
   pyl_vm* vm = c->vm;
   pyl_value namev, attrs, args[2];
   int i, n = 0;
-  if (c->failed) return;
+  CB_BEGIN(c);
   namev = api->new_str(vm, name, strlen(name));
   for (i = 0; atts && atts[i]; i += 2) n++;
   if (c->ordered) {
@@ -126,66 +142,94 @@ static void XMLCALL cb_start(void* ud, const XML_Char* name, const XML_Char** at
   args[0] = namev;
   args[1] = attrs;
   call_handler(c, "StartElement", args, 2);
+  CB_END(c);
 }
 
 static void XMLCALL cb_end(void* ud, const XML_Char* name) {
   ParseCtx* c = ctx_of(ud);
-  pyl_value a = c->api->new_str(c->vm, name, strlen(name));
+  pyl_value a;
+  CB_BEGIN(c);
+  a = c->api->new_str(c->vm, name, strlen(name));
   call_handler(c, "EndElement", &a, 1);
+  CB_END(c);
 }
 
 static void XMLCALL cb_chardata(void* ud, const XML_Char* s, int len) {
   ParseCtx* c = ctx_of(ud);
-  pyl_value a = c->api->new_str(c->vm, s, (size_t)(len < 0 ? 0 : len));
+  pyl_value a;
+  CB_BEGIN(c);
+  a = c->api->new_str(c->vm, s, (size_t)(len < 0 ? 0 : len));
   call_handler(c, "CharacterData", &a, 1);
+  CB_END(c);
 }
 
 static void XMLCALL cb_pi(void* ud, const XML_Char* target, const XML_Char* data) {
   ParseCtx* c = ctx_of(ud);
   pyl_value a[2];
+  CB_BEGIN(c);
   a[0] = str_or_none(c, target);
   a[1] = str_or_none(c, data);
   call_handler(c, "ProcessingInstruction", a, 2);
+  CB_END(c);
 }
 
 static void XMLCALL cb_comment(void* ud, const XML_Char* data) {
   ParseCtx* c = ctx_of(ud);
-  pyl_value a = str_or_none(c, data);
+  pyl_value a;
+  CB_BEGIN(c);
+  a = str_or_none(c, data);
   call_handler(c, "Comment", &a, 1);
+  CB_END(c);
 }
 
 static void XMLCALL cb_start_cdata(void* ud) {
-  call_handler(ctx_of(ud), "StartCdataSection", NULL, 0);
+  ParseCtx* c = ctx_of(ud);
+  CB_BEGIN(c);
+  call_handler(c, "StartCdataSection", NULL, 0);
+  CB_END(c);
 }
 static void XMLCALL cb_end_cdata(void* ud) {
-  call_handler(ctx_of(ud), "EndCdataSection", NULL, 0);
+  ParseCtx* c = ctx_of(ud);
+  CB_BEGIN(c);
+  call_handler(c, "EndCdataSection", NULL, 0);
+  CB_END(c);
 }
 
 static void XMLCALL cb_start_ns(void* ud, const XML_Char* prefix, const XML_Char* uri) {
   ParseCtx* c = ctx_of(ud);
   pyl_value a[2];
+  CB_BEGIN(c);
   a[0] = str_or_none(c, prefix);
   a[1] = str_or_none(c, uri);
   call_handler(c, "StartNamespaceDecl", a, 2);
+  CB_END(c);
 }
 static void XMLCALL cb_end_ns(void* ud, const XML_Char* prefix) {
   ParseCtx* c = ctx_of(ud);
-  pyl_value a = str_or_none(c, prefix);
+  pyl_value a;
+  CB_BEGIN(c);
+  a = str_or_none(c, prefix);
   call_handler(c, "EndNamespaceDecl", &a, 1);
+  CB_END(c);
 }
 
 static void XMLCALL cb_doctype_start(void* ud, const XML_Char* name, const XML_Char* sysid,
                                      const XML_Char* pubid, int has_internal) {
   ParseCtx* c = ctx_of(ud);
   pyl_value a[4];
+  CB_BEGIN(c);
   a[0] = str_or_none(c, name);
   a[1] = str_or_none(c, sysid);
   a[2] = str_or_none(c, pubid);
   a[3] = c->api->new_int(c->vm, has_internal ? 1 : 0);
   call_handler(c, "StartDoctypeDecl", a, 4);
+  CB_END(c);
 }
 static void XMLCALL cb_doctype_end(void* ud) {
-  call_handler(ctx_of(ud), "EndDoctypeDecl", NULL, 0);
+  ParseCtx* c = ctx_of(ud);
+  CB_BEGIN(c);
+  call_handler(c, "EndDoctypeDecl", NULL, 0);
+  CB_END(c);
 }
 
 static void XMLCALL cb_entity_decl(void* ud, const XML_Char* name, int is_param,
@@ -194,6 +238,7 @@ static void XMLCALL cb_entity_decl(void* ud, const XML_Char* name, int is_param,
                                    const XML_Char* pubid, const XML_Char* notation) {
   ParseCtx* c = ctx_of(ud);
   pyl_value a[7];
+  CB_BEGIN(c);
   a[0] = str_or_none(c, name);
   a[1] = c->api->new_int(c->vm, is_param ? 1 : 0);
   a[2] = value ? c->api->new_str(c->vm, value, (size_t)(value_len < 0 ? 0 : value_len))
@@ -203,27 +248,32 @@ static void XMLCALL cb_entity_decl(void* ud, const XML_Char* name, int is_param,
   a[5] = str_or_none(c, pubid);
   a[6] = str_or_none(c, notation);
   call_handler(c, "EntityDecl", a, 7);
+  CB_END(c);
 }
 
 static void XMLCALL cb_notation_decl(void* ud, const XML_Char* name, const XML_Char* base,
                                      const XML_Char* sysid, const XML_Char* pubid) {
   ParseCtx* c = ctx_of(ud);
   pyl_value a[4];
+  CB_BEGIN(c);
   a[0] = str_or_none(c, name);
   a[1] = str_or_none(c, base);
   a[2] = str_or_none(c, sysid);
   a[3] = str_or_none(c, pubid);
   call_handler(c, "NotationDecl", a, 4);
+  CB_END(c);
 }
 
 static void XMLCALL cb_xml_decl(void* ud, const XML_Char* version, const XML_Char* encoding,
                                 int standalone) {
   ParseCtx* c = ctx_of(ud);
   pyl_value a[3];
+  CB_BEGIN(c);
   a[0] = str_or_none(c, version);
   a[1] = str_or_none(c, encoding);
   a[2] = c->api->new_int(c->vm, standalone);
   call_handler(c, "XmlDecl", a, 3);
+  CB_END(c);
 }
 
 // ElementDecl：model 归回调所有（expat 契约：必须 XML_FreeContentModel）——无条件泄漏
@@ -247,6 +297,7 @@ static void XMLCALL cb_element_decl(void* ud, const XML_Char* name, XML_Content*
   ParseCtx* c = ctx_of(ud);
   ElemDeclReq r;
   pyl_value e = PYL_NONE;
+  uint32_t mk = c->api->temp_mark(c->vm);
   r.c = c;
   r.name = name;
   r.model = model;
@@ -255,6 +306,7 @@ static void XMLCALL cb_element_decl(void* ud, const XML_Char* name, XML_Content*
     XML_StopParser(c->parser, XML_FALSE);
   }
   XML_FreeContentModel(c->parser, model);
+  c->api->temp_release(c->vm, mk);
 }
 
 static void XMLCALL cb_attlist_decl(void* ud, const XML_Char* elname, const XML_Char* attname,
@@ -262,27 +314,34 @@ static void XMLCALL cb_attlist_decl(void* ud, const XML_Char* elname, const XML_
                                     int isrequired) {
   ParseCtx* c = ctx_of(ud);
   pyl_value a[5];
+  CB_BEGIN(c);
   a[0] = str_or_none(c, elname);
   a[1] = str_or_none(c, attname);
   a[2] = str_or_none(c, type);
   a[3] = str_or_none(c, dflt);
   a[4] = c->api->new_int(c->vm, isrequired ? 1 : 0);
   call_handler(c, "AttlistDecl", a, 5);
+  CB_END(c);
 }
 
 static void XMLCALL cb_skipped_entity(void* ud, const XML_Char* name, int is_param) {
   ParseCtx* c = ctx_of(ud);
   pyl_value a[2];
+  CB_BEGIN(c);
   a[0] = str_or_none(c, name);
   a[1] = c->api->new_int(c->vm, is_param ? 1 : 0);
   call_handler(c, "SkippedEntity", a, 2);
+  CB_END(c);
 }
 
 static void XMLCALL cb_default(void* ud, const XML_Char* s, int len) {
   ParseCtx* c = ctx_of(ud);
-  pyl_value a = c->api->new_str(c->vm, s, (size_t)(len < 0 ? 0 : len));
+  pyl_value a;
+  CB_BEGIN(c);
+  a = c->api->new_str(c->vm, s, (size_t)(len < 0 ? 0 : len));
   if (!call_handler(c, "DefaultHandlerExpand", &a, 1))
     call_handler(c, "DefaultHandler", &a, 1);
+  CB_END(c);
 }
 
 static int XMLCALL cb_external_ref(XML_Parser parser, const XML_Char* context,
@@ -291,18 +350,25 @@ static int XMLCALL cb_external_ref(XML_Parser parser, const XML_Char* context,
   ParseCtx* c = (ParseCtx*)XML_GetUserData(parser);
   pyl_value a[4], fn;
   int err = 0;
-  if (!c || c->failed) return XML_STATUS_ERROR;
-  if (!get_handler(c, "ExternalEntityRef", &fn)) return XML_STATUS_OK;
-  a[0] = str_or_none(c, context);
-  a[1] = str_or_none(c, base);
-  a[2] = str_or_none(c, sysid);
-  a[3] = str_or_none(c, pubid);
-  c->api->pcall(c->vm, fn, a, 4, &err);
-  if (err) {
-    c->failed = 1;
-    return XML_STATUS_ERROR;
+  uint32_t mk;
+  int rc = XML_STATUS_OK;
+  if (!c) return XML_STATUS_ERROR;
+  mk = c->api->temp_mark(c->vm);
+  if (c->failed) rc = XML_STATUS_ERROR;
+  else if (!get_handler(c, "ExternalEntityRef", &fn)) rc = XML_STATUS_OK;
+  else {
+    a[0] = str_or_none(c, context);
+    a[1] = str_or_none(c, base);
+    a[2] = str_or_none(c, sysid);
+    a[3] = str_or_none(c, pubid);
+    c->api->pcall(c->vm, fn, a, 4, &err);
+    if (err) {
+      c->failed = 1;
+      rc = XML_STATUS_ERROR;
+    }
   }
-  return XML_STATUS_OK;
+  c->api->temp_release(c->vm, mk);
+  return rc;
 }
 
 // ---------------------------------------------------------------- 方法
@@ -340,6 +406,41 @@ static int parse_work_cb(pyl_vm* vm, void* ud) {
   (void)vm;
   w->rc = XML_Parse(w->parser, w->data, w->len, w->isfinal);
   return 0;
+}
+
+// 按本次 parse 的 handlers 字典注册事件：没有 handler 的事件不注册（expat 既不构造
+// 参数也不回调）；ElementDecl/AttlistDecl/EntityDecl 一类注册本身还会让 expat 做额外
+// 工作（内容模型构建、声明上报），按需注册一并省掉。
+static void apply_handlers(XML_Parser p, ParseCtx* c) {
+  uint32_t mk = c->api->temp_mark(c->vm);
+  XML_SetStartElementHandler(p, has_handler(c, "StartElement") ? cb_start : NULL);
+  XML_SetEndElementHandler(p, has_handler(c, "EndElement") ? cb_end : NULL);
+  XML_SetCharacterDataHandler(p, has_handler(c, "CharacterData") ? cb_chardata : NULL);
+  XML_SetProcessingInstructionHandler(p,
+                                      has_handler(c, "ProcessingInstruction") ? cb_pi : NULL);
+  XML_SetCommentHandler(p, has_handler(c, "Comment") ? cb_comment : NULL);
+  XML_SetStartCdataSectionHandler(p,
+                                  has_handler(c, "StartCdataSection") ? cb_start_cdata : NULL);
+  XML_SetEndCdataSectionHandler(p, has_handler(c, "EndCdataSection") ? cb_end_cdata : NULL);
+  XML_SetStartNamespaceDeclHandler(p,
+                                   has_handler(c, "StartNamespaceDecl") ? cb_start_ns : NULL);
+  XML_SetEndNamespaceDeclHandler(p, has_handler(c, "EndNamespaceDecl") ? cb_end_ns : NULL);
+  XML_SetStartDoctypeDeclHandler(p,
+                                 has_handler(c, "StartDoctypeDecl") ? cb_doctype_start : NULL);
+  XML_SetEndDoctypeDeclHandler(p, has_handler(c, "EndDoctypeDecl") ? cb_doctype_end : NULL);
+  XML_SetEntityDeclHandler(p, has_handler(c, "EntityDecl") ? cb_entity_decl : NULL);
+  XML_SetNotationDeclHandler(p, has_handler(c, "NotationDecl") ? cb_notation_decl : NULL);
+  XML_SetXmlDeclHandler(p, has_handler(c, "XmlDecl") ? cb_xml_decl : NULL);
+  XML_SetElementDeclHandler(p, has_handler(c, "ElementDecl") ? cb_element_decl : NULL);
+  XML_SetAttlistDeclHandler(p, has_handler(c, "AttlistDecl") ? cb_attlist_decl : NULL);
+  XML_SetSkippedEntityHandler(p, has_handler(c, "SkippedEntity") ? cb_skipped_entity : NULL);
+  XML_SetDefaultHandlerExpand(p, (has_handler(c, "DefaultHandlerExpand") ||
+                                  has_handler(c, "DefaultHandler"))
+                                     ? cb_default
+                                     : NULL);
+  XML_SetExternalEntityRefHandler(p,
+                                  has_handler(c, "ExternalEntityRef") ? cb_external_ref : NULL);
+  c->api->temp_release(c->vm, mk);
 }
 
 static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
@@ -397,6 +498,9 @@ static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
   c->ordered = ordered;
   c->specified = specified;
   c->failed = 0;
+  // 先注册本次事件集合（可分配/OOM），再置 in_parse/UserData：注册期 longjmp 不得把
+  // 解析器留在"递归解析中"状态或留下指向已返回栈帧的 userData。
+  apply_handlers(po->p, c);
   po->in_parse = 1;
   XML_SetUserData(po->p, c);
   {
@@ -607,25 +711,7 @@ static pyl_value f_new_parser(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   }
   p = sepp ? XML_ParserCreateNS(encp, (XML_Char)sepp[0]) : XML_ParserCreate(encp);
   if (!p) api->raise(vm, "pyexpat: cannot create parser");
-  XML_SetStartElementHandler(p, cb_start);
-  XML_SetEndElementHandler(p, cb_end);
-  XML_SetCharacterDataHandler(p, cb_chardata);
-  XML_SetProcessingInstructionHandler(p, cb_pi);
-  XML_SetCommentHandler(p, cb_comment);
-  XML_SetStartCdataSectionHandler(p, cb_start_cdata);
-  XML_SetEndCdataSectionHandler(p, cb_end_cdata);
-  XML_SetStartNamespaceDeclHandler(p, cb_start_ns);
-  XML_SetEndNamespaceDeclHandler(p, cb_end_ns);
-  XML_SetStartDoctypeDeclHandler(p, cb_doctype_start);
-  XML_SetEndDoctypeDeclHandler(p, cb_doctype_end);
-  XML_SetEntityDeclHandler(p, cb_entity_decl);
-  XML_SetNotationDeclHandler(p, cb_notation_decl);
-  XML_SetXmlDeclHandler(p, cb_xml_decl);
-  XML_SetElementDeclHandler(p, cb_element_decl);
-  XML_SetAttlistDeclHandler(p, cb_attlist_decl);
-  XML_SetSkippedEntityHandler(p, cb_skipped_entity);
-  XML_SetDefaultHandlerExpand(p, cb_default);
-  XML_SetExternalEntityRefHandler(p, cb_external_ref);
+  // 事件 handler 不在此注册：f_parse 每次按 handlers 字典 apply_handlers（按需注册）。
   XML_SetParamEntityParsing(p, XML_PARAM_ENTITY_PARSING_NEVER);
   po = (ParserObj*)calloc(1, sizeof *po);
   if (!po) {

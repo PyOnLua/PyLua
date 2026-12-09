@@ -188,6 +188,8 @@ static pyl_value res_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
   list = api->new_list(vm);
   uint32_t rf = api->roots_mark(vm);
   api->roots_push(vm, list);
+  uint32_t mk = api->temp_mark(vm);  // 每行结束释放该行的临时句柄（list 在水位之前）
+  int64_t nrow = 0;
   while (n < 0 || n > 0) {
     pyl_value row = res_fetch_one(api, vm, r, rowtype, named_cls, &err);
     if (row == PYL_NONE) break;
@@ -196,6 +198,8 @@ static pyl_value res_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
     }
     // list_push 只扩容不产 safepoint；row 从返回到入表之间没有 GC 点，无需逐行挂根。
     api->list_push(vm, list, row);
+    api->temp_release(vm, mk);
+    if ((++nrow & 1023) == 0) api->gc_poll(vm);
     if (n > 0) n--;
   }
   api->roots_release(vm, rf);

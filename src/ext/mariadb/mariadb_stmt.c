@@ -337,12 +337,14 @@ static pyl_value stmt_execute(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
       madb_raise_db(api, vm, "ProgrammingError",
                     "Incorrect number of parameters: expected %u, got %lld", s->nparams,
                     err ? -1LL : (long long)n);
+    uint32_t mk = api->temp_mark(vm);  // 每参的临时句柄在缓冲拷贝后即可释放
     for (i = 0; i < n; i++) {
       pyl_value v;
       if ((i & 1023) == 0) api->gc_poll(vm);  // getitem 造保护 thunk；params 在实参区有根
       v = api->getitem(vm, params, api->new_int(vm, i), &err);
       if (err) madb_raise_builtin(api, vm, "TypeError", "mariadb: cannot read parameter %d", i);
       bind_param(api, vm, s, (unsigned int)i, v);
+      api->temp_release(vm, mk);
     }
     if (g_ma.stmt_bind_param(s->stmt, s->pbind)) madb_raise_err(api, vm, NULL, s->stmt);
   } else {
@@ -422,10 +424,30 @@ static pyl_value stmt_col(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* f, 
       b.buffer_length = (unsigned long)sizeof dv;
       if (g_ma.stmt_fetch_column(s->stmt, &b, i, 0)) madb_raise_err(api, vm, NULL, s->stmt);
       return is_null ? PYL_NONE : api->new_float(dv);
+    case MADB_TYPE_DATE:
+    case MADB_TYPE_DATETIME:
+    case MADB_TYPE_TIMESTAMP:
+    case MADB_TYPE_TIME: {
+      // 二进制协议的时间类型直接取 MYSQL_TIME 构造，免"格式化成文本再解析"两趟
+      madb_time tm;
+      memset(&tm, 0, sizeof tm);
+      b.buffer_type = (unsigned int)f->type;
+      b.buffer = &tm;
+      b.buffer_length = (unsigned long)sizeof tm;
+      if (g_ma.stmt_fetch_column(s->stmt, &b, i, 0)) madb_raise_err(api, vm, NULL, s->stmt);
+      if (is_null) return PYL_NONE;
+      if (berr || len > sizeof tm) madb_raise_db(api, vm, "DataError", "invalid temporal value");
+      {
+        pyl_value v = madb_value_time(api, vm, f, &tm);
+        if (v != PYL_UNDEF) return v;  // UNDEF = 构造类缺失：回落文本路径（同文本协议）
+      }
+      goto text_path;
+    }
     default: {
+      unsigned long need, cap;
+    text_path:
       // 日期时间类的原始长度是二进制字节数，取成文本后更长：保底 64 字节
-      unsigned long need = s->rlen[i];
-      unsigned long cap;
+      need = s->rlen[i];
       if (need == (unsigned long)-1) need = 64;  // 库未给长度：走保底，靠下方 berr/len 复核
       cap = need + 1 > 64 ? need + 1 : 64;
       if (s->ccap < cap) {
@@ -519,6 +541,8 @@ static pyl_value stmt_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   list = api->new_list(vm);
   uint32_t rf = api->roots_mark(vm);
   api->roots_push(vm, list);
+  uint32_t mk = api->temp_mark(vm);  // 每行结束释放该行的临时句柄（list 在水位之前）
+  int64_t nrow = 0;
   while (n < 0 || n > 0) {
     pyl_value row = stmt_fetch_one(api, vm, s, rowtype, named_cls, &err);
     if (row == PYL_NONE) break;
@@ -527,6 +551,8 @@ static pyl_value stmt_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     }
     // list_push 只扩容不产 safepoint；row 从返回到入表之间没有 GC 点，无需逐行挂根。
     api->list_push(vm, list, row);
+    api->temp_release(vm, mk);
+    if ((++nrow & 1023) == 0) api->gc_poll(vm);
     if (n > 0) n--;
   }
   api->roots_release(vm, rf);

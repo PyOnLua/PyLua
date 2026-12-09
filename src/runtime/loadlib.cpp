@@ -1058,6 +1058,9 @@ Value pyl_ext_hook_repr(VM& vm, PluginObj* po, int* err) {
   return abi_handle_get(vm, rh);
 }
 
+static uint32_t x_temp_mark(pyl_vm* v) { return abi_frame_mark(as_vm(v)); }
+static void x_temp_release(pyl_vm* v, uint32_t mark) { abi_frame_release(as_vm(v), mark); }
+
 // API 表实例（v5；object.cpp T_PLUGIN 分发共用——pyl.h extern 声明）
 const pyl_ApiV1 pyl_ext_api_v1 = {
     PYL_ABI_VERSION,
@@ -1090,6 +1093,8 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
     x_handle_same, x_handle_identity, x_str_copy, x_bytes_copy,
     // v8 同版本表尾追加：文本 UTF-8 字节数
     x_byte_len,
+    // v8 同版本表尾追加：临时句柄帧内水位
+    x_temp_mark, x_temp_release,
 };
 
 // ---- loadlib(path, symbol) 内建 ----
