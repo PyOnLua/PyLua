@@ -20,7 +20,7 @@
 ./build/tests                         # C++ 内核单元测试
 ```
 
-可选构建档位：`debug`、`apicheck`、`trace`；附加第二参数 `embed` 可生成内嵌标准库构建；`MIMALLOC=1 ./build.sh ...` 启用可选全进程分配器覆盖 mimalloc 3.7.2（默认关闭；链接覆盖库后 malloc/free 与 C++ new/delete 全走 mimalloc）。
+可选构建档位：`debug`、`apicheck`、`trace`；附加第二参数 `embed` 可生成内嵌标准库构建；`MIMALLOC=1 ./build.sh ...` 启用可选全进程分配器覆盖 mimalloc 3.7.2（默认关闭；链接覆盖库后 malloc/free 与 C++ new/delete 全走 mimalloc）。外置 `.pil` 插件默认**增量生成**（已存在即跳过）；需要重生成时用 `PIL=all ./build.sh ...`，或只点名子集 `PIL=_ctypes,testext ./build.sh ...`（改了 `src/ext/` 或 ABI 头后必须点名，详见[使用说明](docs/使用说明.md#1-构建与档位)）。
 
 ## 语言示例
 
