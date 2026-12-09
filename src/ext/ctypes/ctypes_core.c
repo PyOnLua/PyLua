@@ -111,6 +111,7 @@ typedef struct {
   uint32_t* clo_free;
   uint32_t clo_free_n;
   uint32_t clo_free_cap;
+  uint32_t clo_free_dirty;  // [dirty,n) 是"根表条目尚未清"的空闲槽（每槽只清一次）
   void* dead_clos;           // 盒已回收但仍在 ffi_call 窗内的闭包（回调可能再被 C 调用）
   int c_call_depth;          // f_call_function 的 ffi_call 嵌套深度
   void* libs[CT_MAX_LIBS];  // 本 VM 的目标库句柄表（按句柄去重；库永不 dlclose）
@@ -212,6 +213,7 @@ static void ct_clo_free_push(CtState* st, uint32_t slot) {
 static int ct_clo_free_pop(CtState* st, uint32_t* out_slot) {
   if (!st || st->clo_free_n == 0) return 0;
   *out_slot = st->clo_free[--st->clo_free_n];
+  if (st->clo_free_dirty > st->clo_free_n) st->clo_free_dirty = st->clo_free_n;
   return 1;
 }
 
@@ -1404,12 +1406,16 @@ static int clo_root_cb(pyl_vm* vm, void* ud) {
   // 清理该 VM 之前 GC 回收留下的空闲槽位并复用其中之一。注意：这里只清根表条目，
   // 不能把其余空闲槽从 st->clo_free 弹出后丢掉——每轮 GC 释放 N 个闭包就永久损失 N-1 个槽位。
   has_reuse = ct_clo_free_pop(st, &reuse_slot);
-  if (has_reuse) {
-    for (uint32_t i = 0; i < st->clo_free_n; i++) {
+  if (has_reuse && st->clo_free_dirty < st->clo_free_n) {
+    // 清掉本轮空闲槽在根表里的旧 callable/wrapper。每槽只清一次（水位推进）：
+    // 旧实现每次创建闭包都重清整个 clo_free 列表 → 一次 GC 释放 N 个闭包后
+    // 连续创建 K 个闭包是 O(N*K) 次 setitem。
+    for (uint32_t i = st->clo_free_dirty; i < st->clo_free_n; i++) {
       uint32_t extra = st->clo_free[i];
       int e2 = 0;
       api->setitem(vm, clo_roots, api->new_int(vm, (int64_t)extra), PYL_NONE, &e2);
     }
+    st->clo_free_dirty = st->clo_free_n;
   }
   pyl_value pair = api->new_list(vm);
   api->list_push(vm, pair, r->callable);

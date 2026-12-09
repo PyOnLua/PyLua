@@ -84,7 +84,9 @@ static pyl_value f_encrypt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   const void *nonce_p = NULL, *data_p = NULL, *aad_p = NULL;
   size_t nonce_n = 0, data_n = 0, aad_n = 0, out_sz = 0, written = 0;
   unsigned char nonce[AES_GCMSIV_NONCE_SIZE];
+  _Alignas(16) unsigned char small[4096];
   unsigned char* out = NULL;
+  int heap;
   aes_gcmsiv_status_t st;
 
   get_bytes(api, vm, api->arg(vm, 0), "nonce", &nonce_p, &nonce_n);
@@ -106,21 +108,29 @@ static pyl_value f_encrypt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   if (aad_n == 0) aad_p = NULL;
 
   out_sz = data_n + AES_GCMSIV_TAG_SIZE;
-  out = (unsigned char*)malloc(out_sz ? out_sz : 1);
-  if (!out) api->raise(vm, "_aes_gcm_siv: out of memory");
+  // 小包走栈缓冲：免堆分配与"拷贝后释放"的受保护落点（大包仍堆分配 + 保护）
+  if (out_sz <= sizeof small) {
+    out = small;
+    heap = 0;
+  } else {
+    out = (unsigned char*)malloc(out_sz ? out_sz : 1);
+    if (!out) api->raise(vm, "_aes_gcm_siv: out of memory");
+    heap = 1;
+  }
 
   st = aes_gcmsiv_encrypt_with_tag(&o->ctx, nonce, AES_GCMSIV_NONCE_SIZE,
                                    (const uint8_t*)data_p, data_n,
                                    (const uint8_t*)aad_p, aad_n, out, out_sz,
                                    &written);
   if (st != AES_GCMSIV_SUCCESS) {
-    free(out);
+    if (heap) free(out);
     fail_status(api, vm, st);
   }
   if (written != out_sz) {  // 仅防御：尺寸契约固定为 plain_sz + 16
-    free(out);
+    if (heap) free(out);
     api->raise(vm, "_aes_gcm_siv: unexpected output size");
   }
+  if (!heap) return api->new_bytes(vm, small, written);
   return take_bytes(api, vm, out, written);
 }
 
@@ -133,7 +143,9 @@ static pyl_value f_decrypt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   const void *nonce_p = NULL, *ct_p = NULL, *aad_p = NULL;
   size_t nonce_n = 0, ct_n = 0, aad_n = 0, plain_n = 0, written = 0;
   unsigned char nonce[AES_GCMSIV_NONCE_SIZE];
+  _Alignas(16) unsigned char small[4096];
   unsigned char* plain = NULL;
+  int heap;
   aes_gcmsiv_status_t st;
 
   get_bytes(api, vm, api->arg(vm, 0), "nonce", &nonce_p, &nonce_n);
@@ -154,25 +166,32 @@ static pyl_value f_decrypt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   }
   if (aad_n == 0) aad_p = NULL;
 
-  plain = (unsigned char*)malloc(plain_n ? plain_n : 1);
-  if (!plain) api->raise(vm, "_aes_gcm_siv: out of memory");
+  if (plain_n <= sizeof small) {
+    plain = small;
+    heap = 0;
+  } else {
+    plain = (unsigned char*)malloc(plain_n ? plain_n : 1);
+    if (!plain) api->raise(vm, "_aes_gcm_siv: out of memory");
+    heap = 1;
+  }
 
   st = aes_gcmsiv_decrypt_and_check(&o->ctx, nonce, AES_GCMSIV_NONCE_SIZE,
                                     (const uint8_t*)ct_p, ct_n,
                                     (const uint8_t*)aad_p, aad_n, plain,
                                     plain_n, &written);
   if (st == AES_GCMSIV_INVALID_TAG) {
-    free(plain);
+    if (heap) free(plain);
     return PYL_NONE;  // 前端转成 InvalidTag
   }
   if (st != AES_GCMSIV_SUCCESS) {
-    free(plain);
+    if (heap) free(plain);
     fail_status(api, vm, st);
   }
   if (written != plain_n) {  // 仅防御
-    free(plain);
+    if (heap) free(plain);
     api->raise(vm, "_aes_gcm_siv: unexpected output size");
   }
+  if (!heap) return api->new_bytes(vm, small, written);
   return take_bytes(api, vm, plain, written);
 }
 

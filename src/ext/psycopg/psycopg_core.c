@@ -502,12 +502,38 @@ static void oid_at(const pyl_ApiV1* api, pyl_vm* vm, pyl_value seq, int64_t i, c
   *out = (lpq_oid)(uint32_t)x;
 }
 
+// 参数缓冲（pg_params_fill 专用）：只在出错路径拼 "param_values[i]" 名字。
+static const void* param_buffer(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, int64_t i,
+                                size_t* out_len) {
+  size_t n = 0;
+  const void* p = NULL;
+  int bad = 0, err = 0, t = api->type(vm, v);
+  if (t == PYL_T_STR)
+    p = api->str_data(vm, v, &n);
+  else if (t == PYL_T_BYTES)
+    p = api->bytes_data(vm, v, &n);
+  else if (t == PYL_T_OTHER) {
+    p = api->bytes_data(vm, v, &n);
+    if (!p) {
+      int64_t len = api->len(vm, v, &err);
+      bad = (err || len != 0);
+    }
+  } else
+    bad = 1;
+  *out_len = p ? n : 0;
+  if (bad) {
+    char nm[40];
+    snprintf(nm, sizeof nm, "param_values[%lld]", (long long)i);
+    pg_raise_builtin(api, vm, "TypeError", "%s must be bytes, got %s", nm,
+                     pg_type_name(api, vm, v));
+  }
+  return p;
+}
+
 void pg_params_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value values_v, pyl_value types_v,
                     pyl_value formats_v, PgParams* p) {
   int64_t n = 0, i;
   int err = 0, t;
-  size_t total = 0;
-  char* w;
   memset(p, 0, sizeof *p);
   // param_values 缺省或 None → 无参数（同上游 if param_values）
   if (!pg_is_absent(values_v)) {
@@ -519,7 +545,6 @@ void pg_params_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value values_v, pyl_va
     if (err || n < 0 || n > 65535)  // libpq 的 PQ_QUERY_PARAM_MAX_LIMIT
       pg_raise_builtin(api, vm, "ValueError", "invalid number of parameters");
   }
-  // 数组先于两遍扫描分配：第一遍把各参数长度存进 p->lengths（int 域，防截断）
   p->n = (int)n;
   p->values = (char**)calloc((size_t)n + 1, sizeof(char*));
   p->lengths = (int*)calloc((size_t)n + 1, sizeof(int));
@@ -527,50 +552,54 @@ void pg_params_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value values_v, pyl_va
   p->types = (lpq_oid*)calloc((size_t)n + 1, sizeof(lpq_oid));
   if (!p->values || !p->lengths || !p->formats || !p->types)
     pg_raise_builtin(api, vm, "MemoryError", "out of memory");
-  // 第一遍：元素类型与总长（元素指针到下次 api 调用即失效，只取长度）
-  for (i = 0; i < n; i++) {
-    pyl_value v;
-    char nm[40];
-    size_t ln = 0;
-    if ((i & 1023) == 0) api->gc_poll(vm);  // getitem 每次造保护 thunk；values_v 在实参区有根
-    v = api->getitem(vm, values_v, api->new_int(vm, i), &err);
-    if (err || v == PYL_UNDEF)
-      pg_raise_builtin(api, vm, "TypeError", "param_values[%lld] is missing", (long long)i);
-    if (api->type(vm, v) == PYL_T_NONE) continue;
-    snprintf(nm, sizeof nm, "param_values[%lld]", (long long)i);
-    pg_buffer_ptr(api, vm, v, nm, &ln);
-    if (ln > (size_t)INT_MAX)  // libpq 的 length 是 int：超出即截断成负数
-      pg_raise_builtin(api, vm, "ValueError", "%s is too large", nm);
-    if (ln + 1 > SIZE_MAX - total)  // 总长溢出（32 位 size_t 尤须）
-      pg_raise_builtin(api, vm, "MemoryError", "parameters too large");
-    total += ln + 1;
-    p->lengths[i] = (int)ln;
-  }
-  if (total) {
-    p->arena = malloc(total);
-    if (!p->arena) pg_raise_builtin(api, vm, "MemoryError", "out of memory");
-  }
-  // 第二遍：拷进 arena（每段带结尾 NUL；长度另给，内嵌 NUL 不丢）
-  w = (char*)p->arena;
-  for (i = 0; i < n; i++) {
-    pyl_value v;
-    char nm[40];
-    const void* src;
-    size_t ln = 0, lim = (size_t)p->lengths[i];  // 第一遍预留的槽容量（ln+1）
-    if ((i & 1023) == 0) api->gc_poll(vm);  // values_v 在实参区有根
-    v = api->getitem(vm, values_v, api->new_int(vm, i), &err);
-    if (err || v == PYL_UNDEF)
-      pg_raise_builtin(api, vm, "TypeError", "param_values[%lld] is missing", (long long)i);
-    if (api->type(vm, v) == PYL_T_NONE) continue;
-    snprintf(nm, sizeof nm, "param_values[%lld]", (long long)i);
-    src = pg_buffer_ptr(api, vm, v, nm, &ln);
-    // 两遍之间 finalizer/gc_poll 可改缓冲区长度：超过预留槽即拒绝（否则写穿 arena）
-    if (ln > lim) pg_raise_builtin(api, vm, "ValueError", "%s changed size during query", nm);
-    if (ln) memcpy(w, src, ln);
-    w[ln] = 0;
-    p->values[i] = w;
-    p->lengths[i] = (int)ln;
-    w += lim + 1;
+  // 单遍：逐参拷进可增长 arena（不再为"先算总长"二次 getitem；元素指针到下次 api
+  // 调用即失效，所以拷完立刻取下一个）。values[i] 暂存"偏移+1"，扫完再换成指针。
+  {
+    size_t cap = 0, used = 0;
+    char* arena = NULL;
+    for (i = 0; i < n; i++) {
+      pyl_value v;
+      const void* src;
+      size_t ln = 0, need;
+      if ((i & 1023) == 0) api->gc_poll(vm);  // values_v 在实参区有根
+      v = api->getitem(vm, values_v, api->new_int(vm, i), &err);
+      if (err || v == PYL_UNDEF)
+        pg_raise_builtin(api, vm, "TypeError", "param_values[%lld] is missing", (long long)i);
+      if (api->type(vm, v) == PYL_T_NONE) continue;
+      src = param_buffer(api, vm, v, i, &ln);
+      if (ln > (size_t)INT_MAX) {  // libpq 的 length 是 int：超出即截断成负数
+        char nm[40];
+        snprintf(nm, sizeof nm, "param_values[%lld]", (long long)i);
+        pg_raise_builtin(api, vm, "ValueError", "%s is too large", nm);
+      }
+      need = ln + 1;
+      if (need > SIZE_MAX - used)  // 总长溢出（32 位 size_t 尤须）
+        pg_raise_builtin(api, vm, "MemoryError", "parameters too large");
+      if (used + need > cap) {
+        size_t ncap = cap ? cap : 256;
+        char* np;
+        while (ncap < used + need) {
+          if (ncap > SIZE_MAX / 2) {
+            ncap = used + need;
+            break;
+          }
+          ncap *= 2;
+        }
+        np = (char*)realloc(arena, ncap);
+        if (!np) pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+        arena = np;
+        cap = ncap;
+        p->arena = arena;  // 出错路径由 pg_params_free 释放（guard cleanup）
+      }
+      if (ln) memcpy(arena + used, src, ln);
+      arena[used + ln] = 0;
+      p->values[i] = (char*)(uintptr_t)(used + 1);
+      p->lengths[i] = (int)ln;
+      used += need;
+    }
+    p->arena = arena;
+    for (i = 0; i < n; i++)
+      if (p->values[i]) p->values[i] = arena + ((uintptr_t)p->values[i] - 1);
   }
   if (!pg_is_absent(types_v)) {
     int64_t tn;
@@ -749,14 +778,14 @@ pyl_value pg_conninfo_list(const pyl_ApiV1* api, pyl_vm* vm, lpq_conninfo_option
 // "xxx failed: no connection provided"
 static pyl_value escape_with_conn(const pyl_ApiV1* api, pyl_vm* vm, lpq_conn* conn, pyl_value data,
                                   char* (*fn)(lpq_conn*, const char*, size_t), const char* what) {
-  unsigned char* from;
+  const void* from;
   char* r;
   size_t n;
   pg_ensure_lib(api, vm);
   if (!conn) pg_raise_db(api, vm, "OperationalError", "%s failed: no connection provided", what);
-  from = pg_bytes_dup(api, vm, data, "data", &n);
-  r = fn(conn, (const char*)from, n);
-  free(from);
+  // 入参缓冲直接借用：libpq 调用期间没有任何 VM api 调用（无 GC 安全点），无需 malloc+memcpy
+  from = pg_buffer_ptr(api, vm, data, "data", &n);
+  r = fn(conn, (const char*)(from ? from : ""), n);
   if (!r) pg_raise_db(api, vm, "OperationalError", "%s failed", what);
   return pg_take_buffer(api, vm, r, r, strlen(r), 1);
 }
@@ -770,26 +799,20 @@ pyl_value pg_escape_identifier(const pyl_ApiV1* api, pyl_vm* vm, lpq_conn* conn,
 }
 
 pyl_value pg_escape_string(const pyl_ApiV1* api, pyl_vm* vm, lpq_conn* conn, pyl_value data) {
-  unsigned char* from;
+  const void* from;
   char* to;
   size_t n, out_n;
   int err = 0;
   pg_ensure_lib(api, vm);
-  from = pg_bytes_dup(api, vm, data, "data", &n);
-  if (n > (SIZE_MAX - 1) / 2) {  // 2*n+1 溢出（32 位 size_t）
-    free(from);
+  from = pg_buffer_ptr(api, vm, data, "data", &n);
+  if (n > (SIZE_MAX - 1) / 2)  // 2*n+1 溢出（32 位 size_t）
     pg_raise_builtin(api, vm, "ValueError", "data too large to escape");
-  }
   to = (char*)malloc(2 * n + 1);  // 每个字节最坏转义成两字节
-  if (!to) {
-    free(from);
-    pg_raise_builtin(api, vm, "MemoryError", "out of memory");
-  }
+  if (!to) pg_raise_builtin(api, vm, "MemoryError", "out of memory");
   if (conn)
-    out_n = g_pg.escape_string_conn(conn, to, (const char*)from, n, &err);
+    out_n = g_pg.escape_string_conn(conn, to, (const char*)(from ? from : ""), n, &err);
   else
-    out_n = g_pg.escape_string(to, (const char*)from, n);
-  free(from);
+    out_n = g_pg.escape_string(to, (const char*)(from ? from : ""), n);
   if (err) {
     free(to);
     pg_raise_db(api, vm, "OperationalError", "PQescapeStringConn failed");
@@ -798,13 +821,13 @@ pyl_value pg_escape_string(const pyl_ApiV1* api, pyl_vm* vm, lpq_conn* conn, pyl
 }
 
 pyl_value pg_escape_bytea(const pyl_ApiV1* api, pyl_vm* vm, lpq_conn* conn, pyl_value data) {
-  unsigned char* from;
+  const void* from;
   unsigned char* r;
   size_t n, to_len = 0;
   pg_ensure_lib(api, vm);
-  from = pg_bytes_dup(api, vm, data, "data", &n);
-  r = conn ? g_pg.escape_bytea_conn(conn, from, n, &to_len) : g_pg.escape_bytea(from, n, &to_len);
-  free(from);
+  from = pg_buffer_ptr(api, vm, data, "data", &n);
+  r = conn ? g_pg.escape_bytea_conn(conn, (const unsigned char*)(from ? from : ""), n, &to_len)
+           : g_pg.escape_bytea((const unsigned char*)(from ? from : ""), n, &to_len);
   if (!r) pg_raise_builtin(api, vm, "MemoryError", "PQescapeBytea failed");
   // PQescapeBytea* 的 to_length 含结尾 NUL（上游同此取 len - 1）
   return pg_take_buffer(api, vm, r, r, to_len ? to_len - 1 : 0, 1);
@@ -815,6 +838,7 @@ pyl_value pg_unescape_bytea(const pyl_ApiV1* api, pyl_vm* vm, pyl_value data) {
   unsigned char* r;
   size_t n, out_len = 0;
   pg_ensure_lib(api, vm);
+  // PQunescapeBytea 只收 C 串（无长度参数）：bytes 不带结尾 NUL，必须拷一份
   from = pg_bytes_dup(api, vm, data, "data", &n);
   r = g_pg.unescape_bytea(from, &out_len);
   free(from);

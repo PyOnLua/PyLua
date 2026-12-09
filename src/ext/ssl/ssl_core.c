@@ -406,23 +406,36 @@ static pyl_value ssl_read(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
                           pyl_kw* kw, void* user) {
   SslObj* so = (SslObj*)user;
   int64_t n = 0;
+  const int64_t kStack = 4096;
+  _Alignas(16) char stackbuf[4096];
   char* buf;
+  int heap;
   int rc;
   (void)ab; (void)kw;
   if (nargs < 1 || !int_arg(api, vm, 0, &n) || n <= 0 || n > 64 * 1024 * 1024)
     api->raise(vm, "_ssl: read(n)");
-  buf = (char*)malloc((size_t)n);
-  if (!buf) api->raise(vm, "_ssl: out of memory");
+  heap = n > kStack;  // 小包走栈缓冲：免堆分配与 OOM 落点保护
+  if (heap) {
+    buf = (char*)malloc((size_t)n);
+    if (!buf) api->raise(vm, "_ssl: out of memory");
+  } else {
+    buf = stackbuf;
+  }
   g.ERR_clear_error();
   rc = g.SSL_read(so->ssl, buf, (int)n);
   if (rc > 0) {
-    pyl_value b = new_bytes_protected(api, vm, buf, (size_t)rc, free, buf);
-    free(buf);
+    pyl_value b;
+    if (heap) {
+      b = new_bytes_protected(api, vm, buf, (size_t)rc, free, buf);
+      free(buf);
+    } else {
+      b = api->new_bytes(vm, buf, (size_t)rc);  // 栈缓冲：OOM longjmp 无 C 资源可漏
+    }
     return io_result(api, vm, b, 0, 0);
   }
+  if (heap) free(buf);
   {
     int e = g.SSL_get_error(so->ssl, rc);
-    free(buf);
     return io_result(api, vm, PYL_NONE, e, 0);
   }
 }
