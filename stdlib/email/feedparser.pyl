@@ -216,7 +216,10 @@ class FeedParser:
             self._cur = None
         return retval
 
-    def _parsegen(self):
+    def _parsegen(self, depth=0):
+        # 本 VM 递归生成器链约千层即进程栈溢出（0xC0000005）：限制 MIME 嵌套深度。
+        if depth > 500:
+            raise errors.MessageParseError('Too many nested MIME parts')
         # Create a new message and start by parsing headers.
         self._new_message()
         headers = []
@@ -262,7 +265,7 @@ class FeedParser:
             # nested messages.  A blank line separates the subparts.
             while True:
                 self._input.push_eof_matcher(NLCRE.match)
-                for retval in self._parsegen():
+                for retval in self._parsegen(depth + 1):
                     if retval is NeedMoreData:
                         yield NeedMoreData
                         continue
@@ -296,7 +299,7 @@ class FeedParser:
         if self._cur.get_content_maintype() == 'message':
             # The message claims to be a message/* type, then what follows is
             # another RFC 5322 message.
-            for retval in self._parsegen():
+            for retval in self._parsegen(depth + 1):
                 if retval is NeedMoreData:
                     yield NeedMoreData
                     continue
@@ -385,7 +388,7 @@ class FeedParser:
                     # Recurse to parse this subpart; the input stream points
                     # at the subpart's first line.
                     self._input.push_eof_matcher(boundarymatch)
-                    for retval in self._parsegen():
+                    for retval in self._parsegen(depth + 1):
                         if retval is NeedMoreData:
                             yield NeedMoreData
                             continue

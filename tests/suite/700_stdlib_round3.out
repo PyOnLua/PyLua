@@ -1,0 +1,11 @@
+xml deep iter: 1501
+xml deep tostring: True
+xml itertext: ['a', 'b', 'c', 'd', 'e', 'f', 'g']
+xml iter: ['r', 'x', 'y', 'z'] ['x']
+xml serialize: b'<r a="1">t<x />tail</r>'
+minidom names: ('p:a', 'p') ('p:b', 'p')
+minidom attr: [('p:at', 'p', 'v')]
+minidom toxml: True
+minidom byname: 1
+email depth 50: 50
+email depth guard: True
