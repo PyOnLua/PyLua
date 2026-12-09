@@ -21,22 +21,39 @@ f = F(1, 2, k=3)
 print('varargs:', f.n, f.k)
 assert f.n == 2 and f.k == 3
 
-# ---- 2. __init__ 返回值忽略（含尾调用：帧复用必须被禁用）----
+# ---- 2. __init__ 返回值：必须是 None（CPython type_call 同型）；尾调用路径同样不得做帧复用 ----
 class B:
     def __init__(self):
         return 99
-print('ret-ignore:', isinstance(B(), B))
-assert isinstance(B(), B)
+try:
+    B()
+    bad_none = False
+except TypeError as e:
+    bad_none = 'should return None' in str(e)
+print('ret-non-none:', bad_none)
+assert bad_none
 
+class BG:
+    def __init__(self):
+        return (i for i in [1])  # 生成器返回值 ⇒ TypeError（旧实现造死协程后静默丢弃）
+try:
+    BG()
+    bad_gen = False
+except TypeError as e:
+    bad_gen = 'should return None' in str(e)
+print('ret-gen:', bad_gen)
+assert bad_gen
+
+calls = []
 def helper(o):
-    return 123
+    calls.append(o)
 class C:
     def __init__(self, x):
         self.x = x
-        return helper(self)  # 尾调用：CI_INIT_RET 帧不得做 TCO 帧复用
+        return helper(self)  # 尾调用：CI_INIT_RET 帧不得做 TCO 帧复用（helper 返回 None）
 c = C(5)
-print('tail init:', isinstance(c, C), c.x)
-assert isinstance(c, C) and c.x == 5
+print('tail init:', isinstance(c, C), c.x, len(calls))
+assert isinstance(c, C) and c.x == 5 and len(calls) == 1
 
 # ---- 3. 异常：__init__ 抛错不得返回半成品 ----
 class D:
@@ -69,10 +86,10 @@ class Base:
         self.x = x
 class Sub(Base):
     def __init__(self, x):
-        super().__init__(x + 1)
+        return super().__init__(x + 1)  # 尾调用普通函数：不可误当生成器建协程
 s = Sub(1)
-print('super:', s.x)
-assert s.x == 2
+print('super:', s.x, isinstance(s, Sub))
+assert s.x == 2 and isinstance(s, Sub)
 
 # ---- 6. __init__ 内部触发 GC：实例/属性经搬迁仍有效 ----
 class G:

@@ -121,7 +121,13 @@ Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
   bool do_intern = intern ||
                    (vm.str_intern_all ? n <= 40 : str_ident_like(p, n));
   if (do_intern) {
-    if (Str* s = strtab_find(vm, hash, p, n)) { str_char_store(vm, s); return s; }
+    if (Str* s = strtab_find(vm, hash, p, n)) {
+      // 增量清扫窗口：驻留串可能已在待扫链上（本轮死候选）。不复活就会被稍后的
+      // gc_sweep_step 释放——返回给调用方的指针立即悬垂。
+      gc_revive_interned_str(vm, s);
+      str_char_store(vm, s);
+      return s;
+    }
     if (vm.strtab_cap == 0 || (uint64_t)vm.strtab_used * 4 >= (uint64_t)vm.strtab_cap * 3) strtab_grow(vm);
     Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
     s->hash = hash;

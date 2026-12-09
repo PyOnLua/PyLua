@@ -75,6 +75,8 @@ MonitorState* mon_state(VM& vm) {
   m->profile_cb = VAL_NONE;
   m->frame_cache = pyl_new_dict(vm);
   m->code_cache = pyl_new_dict(vm);
+  gc_barrier(vm, (GCObject*)m, v_ptrv(m->frame_cache));  // 清扫期 MonitorState 为 OLD、缓存字典可为幼年
+  gc_barrier(vm, (GCObject*)m, v_ptrv(m->code_cache));
   vm.mon = m;
   vm.mon_active = 0;
   vm.mon_frames = 0;
@@ -180,6 +182,9 @@ static void frame_init(VM& vm, FrameObj* f, Coroutine* owner, CallInfo* ci) {
   f->proto = ci->proto;
   f->func = ci->func ? *ci->func : VAL_NONE;
   f->globals = frame_globals(vm, ci);
+  // 清扫期 FrameObj 以 OLD 出生：func/globals 可为幼年（Function/Dict），须登记 OLD→幼年边
+  if (v_is_ptr(f->func)) gc_barrier(vm, (GCObject*)f, f->func);
+  if (v_is_ptr(f->globals)) gc_barrier(vm, (GCObject*)f, f->globals);
   f->trace = VAL_NONE;
   f->trace_lines = 1;
   f->trace_opcodes = 0;

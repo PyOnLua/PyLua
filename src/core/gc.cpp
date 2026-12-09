@@ -246,13 +246,15 @@ static inline uint64_t gc_uid_hash(uintptr_t p) {
   return (uint64_t)(p >> 4) * 0x9E3779B97F4A7C15ull;
 }
 // 查找槽：命中返回项；未命中返回可写槽（首个墓碑优先，否则首个空槽）。cap==0 返回 nullptr。
+// 探测步数上界=cap：表若被墓碑/活项填满（不变式破或异常构造），也必须返回而非死循环；
+// 返回 nullptr 时调用方按"无空槽"走扩容/重哈希。
 static GC::UidEnt* gc_uid_slot(VM& vm, GCObject* o, bool* found) {
   GC& g = vm.gc;
   if (!g.uids_cap) { *found = false; return nullptr; }
   uint32_t mask = g.uids_cap - 1;
   uint32_t i = (uint32_t)(gc_uid_hash((uintptr_t)o) & mask);
   GC::UidEnt* tomb = nullptr;
-  for (;;) {
+  for (uint32_t steps = 0; steps < g.uids_cap; steps++) {
     GC::UidEnt* e = &g.uids[i];
     if (!e->o) { *found = false; return tomb ? tomb : e; }
     if ((uintptr_t)e->o == GC_UID_TOMB) {
@@ -263,11 +265,13 @@ static GC::UidEnt* gc_uid_slot(VM& vm, GCObject* o, bool* found) {
     }
     i = (i + 1) & mask;
   }
+  *found = false;
+  return tomb;  // 无空槽：有墓碑返回它（可复用），全活返回 nullptr（调用方扩容）
 }
-// 扩容并重建（GC 期也可能被 move 触发：只搬键值，不依赖任何 GC 状态）
-__attribute__((noinline)) static bool gc_uid_grow(VM& vm) {
+// 重建到 ncap（ncap 为 2 的幂，且 >= 当前活项数的 2 倍）：只搬活键值。
+// 成功时墓碑计数归零（旧表的墓碑不进入新表）。
+__attribute__((noinline)) static bool gc_uid_rehash_to(VM& vm, uint32_t ncap) {
   GC& g = vm.gc;
-  uint32_t ncap = g.uids_cap ? g.uids_cap * 2 : 64;
   GC::UidEnt* ne = (GC::UidEnt*)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
                                             (size_t)ncap * sizeof(GC::UidEnt));
   if (!ne) return false;
@@ -284,20 +288,46 @@ __attribute__((noinline)) static bool gc_uid_grow(VM& vm) {
     vm.alloc_fn(vm.alloc_ud, g.uids, (size_t)g.uids_cap * sizeof(GC::UidEnt), 0);
   g.uids = ne;
   g.uids_cap = ncap;
+  g.uids_tomb = 0;
   return true;
 }
-// 内部：已知 uid 的插入（move 用；容量由 50% 负载保证）
+// 扩容并重建（GC 期也可能被 move 触发：只搬键值，不依赖任何 GC 状态）
+__attribute__((noinline)) static bool gc_uid_grow(VM& vm) {
+  GC& g = vm.gc;
+  // 溢出守卫：cap 已是 2^30 时再倍增会回绕成 0（随后按 -1 掩码越界写）。
+  if (g.uids_cap >= 0x40000000u) return false;
+  uint32_t ncap = g.uids_cap ? g.uids_cap * 2 : 64;
+  return gc_uid_rehash_to(vm, ncap);
+}
+// 容量不足时整理：活项不足 1/4 ⇒ 同容量重哈希（只清墓碑，不涨内存）；否则倍增。
+static bool gc_uid_make_room(VM& vm) {
+  GC& g = vm.gc;
+  uint32_t cap = g.uids_cap ? g.uids_cap : 64;
+  if (g.uids_cap && (uint64_t)(g.uids_n + 1) * 4 <= (uint64_t)cap)
+    return gc_uid_rehash_to(vm, cap);
+  return gc_uid_grow(vm);
+}
+// 内部：已知 uid 的插入（move 用）。容量由 50% 负载保证——move 是"删+插"，
+// 若不在这里检查负载，多轮 minor 搬同一个对象会不断累积墓碑，直到探测环里
+// 既无空槽也无墓碑，后续任何未命中查找都死循环。
 static void gc_uid_insert_raw(VM& vm, GCObject* o, uint64_t uid) {
   GC& g = vm.gc;
   bool found = false;
   GC::UidEnt* e = gc_uid_slot(vm, o, &found);
   if (found) { e->uid = uid; return; }
-  if (!e) {
-    if (!gc_uid_grow(vm)) {
+  // 活+墓碑超过 50% 或探测无空槽：先整理/扩容
+  if (!e || (uint64_t)(g.uids_n + g.uids_tomb + 1) * 2 >= (uint64_t)g.uids_cap) {
+    if (!gc_uid_make_room(vm)) {
       fprintf(stderr, "pylua: fatal: out of memory growing uid side table (GC)\n");
       abort();
     }
-    e = gc_uid_slot(vm, o, &found);
+    bool f2 = false;
+    e = gc_uid_slot(vm, o, &f2);
+    if (f2) { e->uid = uid; return; }
+    if (!e) {
+      fprintf(stderr, "pylua: fatal: uid side table full after growth (GC)\n");
+      abort();
+    }
   }
   if ((uintptr_t)e->o == GC_UID_TOMB) g.uids_tomb--;
   e->o = o;
@@ -359,18 +389,29 @@ uint64_t gc_obj_uid(VM& vm, GCObject* o) {
   bool found = false;
   GC::UidEnt* e = gc_uid_slot(vm, o, &found);
   if (found) return e->uid;
-  // 负载控制：活+墓碑超过 50% 即扩容（move 期的删+插因此不会因容量失败）
-  if (!e || (g.uids_n + g.uids_tomb + 1) * 2 >= g.uids_cap) {
-    if (!gc_uid_grow(vm))
+  // 负载控制：活+墓碑超过 50% 即整理（墓碑主导时同容量重哈希，否则倍增）
+  if (!e || (uint64_t)(g.uids_n + g.uids_tomb + 1) * 2 >= (uint64_t)g.uids_cap) {
+    if (!gc_uid_make_room(vm))
       pyl_error(vm, EXC_MEMORY, "out of memory growing uid side table");
     e = gc_uid_slot(vm, o, &found);
     if (found) return e->uid;
   }
+  if (!e) pyl_error(vm, EXC_MEMORY, "uid side table has no free slot");
   if ((uintptr_t)e->o == GC_UID_TOMB) g.uids_tomb--;
   e->o = o;
   e->uid = ++g.next_uid;
   g.uids_n++;
   return e->uid;
+}
+// GCS_SWEEP 期间驻留串复活（pyl_str_new 从 strtab 命中）：清扫只认"黑 + 本轮 epoch"，
+// 原地标黑即让 gc_sweep_step 把它当幸存者重新挂回主链；字符串不搬，无其他动作。
+// 非清扫相位无需处理：STR 是非搬类型，增量标记/根重扫会按正常路径保活。
+void gc_revive_interned_str(VM& vm, Str* s) {
+  GC& g = vm.gc;
+  if (g.phase != GCS_SWEEP) return;
+  uint16_t ep = (uint16_t)((g.mark_epoch & 3u) << GC_EPOCH_SHIFT);
+  if ((s->h.marked & 0x3) == GC_BLACK && (s->h.marked & GC_EPOCH_MASK) == ep) return;
+  s->h.marked = (uint16_t)((s->h.marked & ~(uint16_t)(0x3u | GC_EPOCH_MASK)) | GC_BLACK | ep);
 }
 #ifdef PYLUA_APICHECK
 // 对拍：uid 侧表不得残留已死对象（漏删会让新对象继承旧 uid → IC 假命中/身份串味）。
@@ -794,6 +835,10 @@ static void gc_trav_coroutine(VM& vm, GCObject* o) {
   Coroutine* co = (Coroutine*)o;
   for (uint32_t i = 0; i < co->stack_top && i < co->stacksize; i++)
     gc_mark_value(vm, &co->stack[i]);
+  // CI_INIT_RET 帧的 self 独立根：脚本可改写/覆盖 base[0]（self=…、*args、del self），
+  // 只靠参数槽会漏根——GC 回收后 RETURN 返回悬垂实例。
+  for (CallInfo* c = co->base_ci.next; c; c = c->next)
+    if (ci_init_ret(c)) gc_mark_value(vm, &c->init_self);
   // 精确根：该协程当前所有活动 HandleScope 的根槽（索引稳定，GC 只扫 [0, roots_n)）。
   for (uint32_t i = 0; i < co->roots_n && i < co->roots_cap; i++)
     gc_mark_value(vm, &co->roots[i]);
@@ -964,6 +1009,9 @@ static void gc_mark_roots(VM& vm, bool minor) {
 #endif
   for (uint32_t i = 0; i < vm.main_co.stack_top && i < vm.main_co.stacksize; i++)
     gc_mark_value(vm, &vm.main_co.stack[i]);
+  // main 协程的 CI_INIT_RET 帧 init_self（同 gc_trav_coroutine：脚本覆盖 base[0] 时仍须有根）
+  for (CallInfo* c = vm.main_co.base_ci.next; c; c = c->next)
+    if (ci_init_ret(c)) gc_mark_value(vm, &c->init_self);
   // ============ 运行链显式根============
   // vm.co 与 co->prev 恢复链此前不是任何 GC 边（rf.caller 是 C 栈局部、prev 不入trav）
   if (vm.co && vm.co != &vm.main_co) {
@@ -1572,6 +1620,7 @@ static bool rem_push(VM& vm, GCObject*** arr, uint32_t* n, uint32_t* cap, GCObje
 }
 
 // old_bytes 增量记账（整程 sweep_full 全量重算兜底漂移）
+static void gc_bump_move_epoch(VM& vm);  // 地址键代际推进（释放/搬迁后调用）
 static void sweep_young(VM& vm) {
   GC& g = vm.gc;
   gc_guard_snapshot(vm);
@@ -1579,12 +1628,14 @@ static void sweep_young(VM& vm) {
   GCObject* oh = nullptr, **ot = &oh;  // 幸存·晋升（→OLD）
   GCObject* ylast = nullptr;           // 幼年前缀尾（扫描重建边界）
   size_t young_sum = 0;                // 仍为幼年的存活字节（不含晋升）
+  uint32_t released = 0;
   g.total_bytes = g.old_bytes;
   GCObject* o = g.objects;
   while (o && !gc_is_old(o)) {
     GCObject* nxt = o->next;
     if (gc_is_dying(vm, o, true)) {  // __del__ 实例已由 gc_prepare_finalizers 预先复活
       sweep_release(vm, o);
+      released++;
       o = nxt;
       continue;
     }
@@ -1615,6 +1666,9 @@ static void sweep_young(VM& vm) {
   g.young_last = ylast;
   g.old_head = oh ? oh : b;
   g.young_bytes = young_sum;
+  // 幼年非搬对象释放回 size-class 池：地址会被后续分配复用。IC 的 key1 是裸地址，
+  // 不推进代际的话新对象顶替旧地址会假命中旧槽（返回错值/错方法/写错槽）。
+  if (released) gc_bump_move_epoch(vm);
 }
 
 // ---------------- 增量 major 状态机 ----
@@ -2626,6 +2680,7 @@ static void gc_minor_impl(VM& vm, bool full) {
   }
   g.nrs_from = g.nrs[0] ? g.nrs[g.nrs_active] : nullptr;
   g.nrs_from_used = g.nrs[0] ? g.nrs_used[g.nrs_active] : 0;
+  bool from_had_objs = g.nrs_from_used > 0;  // nursery_finish 会清零 nrs_from_used，先记下
   g.nrs_to = nullptr;
   g.nrs_to_cap = 0;
   g.nrs_to_used = 0;
@@ -2638,7 +2693,6 @@ static void gc_minor_impl(VM& vm, bool full) {
     g.nrs_to = g.nrs[g.nrs_active ^ 1];
     g.nrs_to_cap = g.nrs_cap;
   }
-  uint32_t moved0 = g.nrs_moved + g.nrs_promoted;
   g.in_minor = 1;
   g.gray_n = 0;
   g.nrs_promote_all = full ? 1 : 0;
@@ -2713,7 +2767,9 @@ static void gc_minor_impl(VM& vm, bool full) {
     } else {
       gc_nursery_reset_colors(vm);
     }
-    if (g.copy_allowed && g.nrs_moved + g.nrs_promoted != moved0) gc_bump_move_epoch(vm);
+    // 地址键代际：本轮 nursery 只要有对象就推进——即使零存活（无复制/晋升），from-space
+    // 交换后同样会被复用；仅凭"迁移数变化"会漏掉全灭翻转的两轮后地址复用假命中。
+    if (g.copy_allowed && from_had_objs) gc_bump_move_epoch(vm);
     g.in_minor = 0;
     g.copy_allowed = 0;
     g.nrs_promote_all = 0;
@@ -2754,7 +2810,7 @@ static void gc_minor_impl(VM& vm, bool full) {
   }
   g.total_bytes += g.nrs_bytes;
   g.young_bytes += g.nrs_bytes;
-  if (g.copy_allowed && g.nrs_moved + g.nrs_promoted != moved0) gc_bump_move_epoch(vm);
+  if (g.copy_allowed && from_had_objs) gc_bump_move_epoch(vm);  // 同 full 分支：零存活翻转也要推进
   g.in_minor = 0;
   g.copy_allowed = 0;
   g.nrs_promote_all = 0;

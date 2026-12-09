@@ -180,6 +180,7 @@ void rt_run_prelude(VM& vm) {
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
   Upvalue* u = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
   u->closed = v_ptrv(vm.builtins);
+  gc_barrier(vm, (GCObject*)u, u->closed);  // 清扫期 Upvalue 为 OLD：幼年 builtins 边须入记忆集
   u->slot = &u->closed;
   u->next_open = nullptr;
   fn->upvals[0] = u;  // u 已链入 pinned fn——无中间分配点，无需单独 pin
@@ -279,6 +280,7 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
   };
   m->name = pyl_str_c(vm, name);
   m->globals = pyl_new_dict(vm);
+  gc_barrier(vm, (GCObject*)m, v_ptrv(m->globals));  // 清扫期 Module 出生即 OLD
   setg("__name__", v_ptrv(m->name));
   if (is_pkg) {
     // 内嵌包无磁盘目录：__path__ 只作“包识别”标记（n_import_from/frame_module/pkgutil），
@@ -346,6 +348,7 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
   fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
   Upvalue* u = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
   u->closed = v_ptrv(m->globals);
+  gc_barrier(vm, (GCObject*)u, u->closed);  // 清扫期 Upvalue 为 OLD、globals 可为幼年
   u->slot = &u->closed;
   u->next_open = nullptr;
   fn->upvals[0] = u;

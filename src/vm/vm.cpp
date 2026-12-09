@@ -1558,7 +1558,8 @@ static void close_upvals_from(VM& vm, Value* from) {
 }
 
 enum { PRE_NATIVE_DONE = 0, PRE_PY_FRAME = 1 };
-static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Dict* kw);
+static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Dict* kw,
+                        bool init_ret = false);
 
 // 参数绑定：positional/defaults/*args/**kwargs/仅关键字（Python 语义）帧布局契约
 static void missing_names(char* buf, size_t cap, const char* const* names, uint32_t n) {
@@ -1754,7 +1755,8 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
   for (uint32_t i = firstfree + nkw; i < p->maxstack; i++) co->stack[fb + i] = VAL_UNDEF;
 }
 
-static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Dict* kw) {
+static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Dict* kw,
+                        bool init_ret) {
   Coroutine* co = vm.co;
   Proto* p = fn->p;
   stack_grow(vm, co, func_idx + 1 + p->maxstack);
@@ -1771,6 +1773,11 @@ static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs,
   ci->entry_top = co->stack_top;  // 压帧前顶（precall 已保证 ≥ func+nargs+2：调用区完整入根）
   // 调试元数据清零（last_line+mon_id 相邻，一次 8 字节写；PY_START 在首条指令头惰性分发）
   { uint64_t dbg0 = 0; memcpy(&ci->last_line, &dbg0, sizeof dbg0); }
+  // T_TYPE 原地 __init__ 帧：self 在 bind_args 之前读（`def __init__(*args)` 会把整个实参区
+  // 打包进 base[0]，之后取就变成 tuple）。该槽已链入 co->ci，bind_args 内默认值 thunk 触发
+  // 的 GC 会经 gc_trav_coroutine 的 init_self 根就地改写它。
+  ci->init_self = init_ret ? co->stack[func_idx + 1] : VAL_NONE;
+  if (init_ret) ci_set_init_ret(ci);
   // P0 抬升契约：帧窗 [args_end, frame_top) 即刻清窗——默认值 thunk 嵌套 pyl_call（含 gc_check 安全点）发生在 bind_args 尾清之前，未写区曾以旧帧残留充当活根
   stack_raise_top(co, ci->frame_top, func_idx + 1 + nargs);
   bind_args(vm, func_idx, fn, nargs, kw);
@@ -2406,9 +2413,8 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
         if (v_is_ptr(init) && v_ptr(init)->tt == T_FUNCTION &&
             !(((Function*)v_ptr(init))->p->flags & PF_GENERATOR)) {
           co->stack[func_idx] = init;  // callee 槽换成 __init__（类由 PinGuard/实例 type 持有）
-          if (push_pyframe(vm, func_idx, (Function*)v_ptr(init), nargs + 1, kw) == PRE_PY_FRAME) {
-            ci_set_init_ret(vm.co->ci);
-            return PRE_PY_FRAME;  // 解释器循环直接续跑 __init__ 帧
+          if (push_pyframe(vm, func_idx, (Function*)v_ptr(init), nargs + 1, kw, true) == PRE_PY_FRAME) {
+            return PRE_PY_FRAME;  // 解释器循环直接续跑 __init__ 帧（CI_INIT_RET/self 已由 push 设置）
           }
         }
         if (kw) pyl_call_kw(vm, init, co->stack + func_idx + 1, nargs + 1, kw);
@@ -2950,11 +2956,14 @@ enter_loop:;
           continue;  // 纯载荷写 + 屏障：无分配/无重入
         }
       }
+      if (!env)
+        pyl_error(vm, EXC_NAME, "name '%s' is not defined", name->data);  // upvals[0] 未绑定字典
       dict_set_str(vm, env, name, val);
-      base = vm.co->ci->base;  // dict_set_str 走既有键时常规路径不重入；恒稳重取防御
+      base = vm.co->ci->base;  // dict_set_str 走既有键时常规路径不重入；泛型键 __eq__ 可重入，恒稳重取
       fn = (Function*)v_ptr(*ci->func);
       env = (Dict*)v_ptr(*fn->upvals[0]->slot);
-      if (env && env->esize <= 0xFFFF) {
+      if (env && !env->generic && env->esize <= 0xFFFF) {
+        // 非 generic：dict_find_index_str 是纯 memcmp 快路径（无重入），裸 env 可安全回填
         int32_t ei = dict_find_index_str(vm, env, name);
         if (ei >= 0) {
           ic->key1 = ic_ptr_key((GCObject*)env);
@@ -3474,6 +3483,9 @@ enter_loop:;
         if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
           d = (Dict*)v_ptr(ov);
           key = (Str*)v_ptr(kv);
+          // generic 表走 dict_find_index → 键 __eq__ 可重入（搬迁 GC + 搬栈）：d 会在调用中失效。
+          // 非 generic 是纯 memcmp 快路径（无重入），才可在外层裸指针上回填 IC。
+          if (d->generic) continue;
           int32_t ei = dict_find_index_str(vm, d, key);
           if (ei >= 0) {
             ic->key1 = ic_ptr_key((GCObject*)d);
@@ -3530,6 +3542,8 @@ enter_loop:;
         if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
           d = (Dict*)v_ptr(ov);
           key = (Str*)v_ptr(kv);
+          // 同 GETTABLE kind10：generic 表的查找可重入，裸 d 在调用中会失效
+          if (d->generic) continue;
           int32_t ei = dict_find_index_str(vm, d, key);
           if (ei >= 0) {
             ic->key1 = ic_ptr_key((GCObject*)d);
@@ -4106,7 +4120,9 @@ enter_loop:;
       // 生成器（建协程即返回）与构造/__call__/wrapper 等罕见形态：C 层完整调用（生成器无栈深问题；罕见路径不做 TCO，正确性优先）
       {
         Value r;
-        if (fo->tt == T_FUNCTION) {  // 生成器：同 precall 生成器分支（kw 暂驻协程栈）
+        // 只有生成器建协程返回；普通函数（含 CI_INIT_RET 帧里的 `return super().__init__()`）
+        // 必须真调用——旧代码只看 T_FUNCTION，把普通尾调用误当生成器造了个死 Coroutine。
+        if (fo->tt == T_FUNCTION && ((((Function*)fo)->p->flags) & PF_GENERATOR)) {
           List* la = pyl_new_list_tmp(vm);
           // la 到被 g->gen_args 接住之前只有分配——不是 GC 点（precall 生成器分支同型）
           for (uint32_t i = 0; i < nargs; i++) list_push(vm, la, co->stack[fi + 1 + i]);
@@ -4143,10 +4159,22 @@ enter_loop:;
       }
       close_upvals_from(vm, base);
       CallInfo* done = ci;
-      // T_TYPE 原地 __init__ 帧：整体调用结果必须是 self（而非 __init__ 返回值）。
-      // self 在 base[0]；必须在 stack_shrink_top 清窗之前读取。
+      // T_TYPE 原地 __init__ 帧：整体调用结果必须是 self（而非 __init__ 返回值），且 CPython
+      // 语义要求 __init__ 返回 None——非 None 必须先抛 TypeError，不能静默丢弃。
       Value out = result;
-      if (__builtin_expect(ci_init_ret(done), 0)) out = done->base[0];
+      if (__builtin_expect(ci_init_ret(done), 0)) {
+        if (__builtin_expect(result != VAL_NONE, 0)) {
+          const char* tn = "?";
+          Value self = done->init_self;
+          if (v_is_ptr(self) && v_ptr(self)->tt == T_INSTANCE) {
+            Type* st = ((Instance*)v_ptr(self))->type;
+            if (st && st->name) tn = st->name->data;
+          }
+          pyl_error(vm, EXC_TYPE, "%s() should return None, not '%s'",
+                    tn, pyl_type_name(vm, result));
+        }
+        out = done->init_self;  // 独立根槽：base[0] 可能已被脚本改写/覆盖
+      }
       Coroutine* co = vm.co;
       co->ci = done->prev;
       co->ci->next = nullptr;

@@ -525,7 +525,8 @@ struct CallInfo {
   uint32_t entry_top;      // 压帧前 stack_top（RETURN/unwind 收缩目标——native 调用区合法位于 caller frame_top 之上，不可按 frame_top 收缩）
   uint32_t last_line;      // 监控 LINE 事件：上一条已分发指令的行号（0=未分发）
   uint32_t mon_id;         // 调试帧唯一 id（低30位；bit30 = CI_INIT_RET（T_TYPE 原地 __init__ 帧：
-                            //   RETURN 以 base[0] 的 self 替换返回值）；bit31 = started 标志）
+                            //   RETURN 以 init_self 替换返回值）；bit31 = started 标志）
+  Value init_self;         // CI_INIT_RET 帧的 self（独立根：脚本可改写/绑定 *args 覆盖 base[0]）
 };
 // T_TYPE 构造免嵌套 pylV_execute：原地压入的 __init__ 帧标记。mon_id 位域划分：
 // [0,29] 帧 id、bit30 init 帧、bit31 started。调试 id 分配处必须保留 bit30。
@@ -1056,6 +1057,9 @@ void      abi_frame_release(VM& vm, uint32_t mark);
 void      abi_handles_destroy(VM& vm);
 void      gc_mark_abi_handles(VM& vm);
 void  gc_barrier_slow(VM& vm, GCObject* holder, GCObject* child);  // 写屏障慢路径
+// GCS_SWEEP 期间 pyl_str_new 从 strtab 命中垂死驻留串：原地标黑（本轮豁免清扫）。
+// 清扫只按 mark_epoch 着色判死，不复活就会被本轮释放——返回给脚本的指针立即悬垂。
+void  gc_revive_interned_str(VM& vm, Str* s);
 // 惰性稳定身份号（id()/默认 hash/identity）：首次调用分配，单调唯一、跨搬迁不变。
 // 对象释放时侧表项删除（新对象不会继承旧 uid）；无 GC 点/不重入，表扩容失败抛 MemoryError。
 uint64_t gc_obj_uid(VM& vm, GCObject* o);

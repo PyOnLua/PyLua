@@ -3388,7 +3388,8 @@ static void test_ic_epoch_split() {
       if (o->tt != T_PROTO) continue;
       Proto* p = (Proto*)o;
       if (!p->ics) continue;
-      for (uint32_t i = 0; i < p->ncode; i++) {
+      // ics 是紧凑槽数组（长度 ic_n），PC→槽号经 ic_map；按 ncode 遍历会越界读
+      for (uint32_t i = 0; i < p->ic_n; i++) {
         ICSlot& ic = p->ics[i];
         if (ic.valid != m.ic_epoch) continue;
         if (ic.kind == 3 || ic.kind == 5 || ic.kind == 8) {
@@ -3431,6 +3432,242 @@ static void test_ic_epoch_split() {
   stack_shrink_top(&m.main_co, 0);
   vm_destroy(vm);
   mark("[ic-split] done\n");
+}
+
+// ================= 2026-12-09 审计-10 FATAL 回归 =================
+
+// VM：T_TYPE 原地 __init__ 帧（CI_INIT_RET）
+//  ① `return super().__init__()` 尾调用普通函数曾被误当生成器（造死协程，Base.__init__ 不执行）；
+//  ② __init__ 返回值必须是 None（非 None 抛 TypeError），且 self 不能被参数槽覆盖。
+static void test_init_ret_semantics() {
+  mark("[initret] enter\n");
+  const char* src =
+      "class Base:\n"
+      "    def __init__(self, v):\n"
+      "        self.v = v\n"
+      "class Sub(Base):\n"
+      "    def __init__(self, v):\n"
+      "        return super().__init__(v)\n"
+      "s = Sub(42)\n"
+      "assert s.v == 42\n"
+      "assert isinstance(s, Sub)\n"
+      "class Wild:\n"
+      "    def __init__(self, *args):\n"
+      "        self.n = len(args)\n"
+      "w = Wild(1, 2, 3)\n"
+      "assert w.n == 3\n"
+      "class StarOnly:\n"
+      "    def __init__(*args):\n"       // 无显式 self：实参区整体打包进 base[0]（tuple）
+      "        args[0].seen = True\n"
+      "so = StarOnly()\n"
+      "assert isinstance(so, StarOnly) and so.seen\n"
+      "class Over:\n"
+      "    def __init__(self):\n"
+      "        self = 42\n"          // 参数槽被改写：self 须走独立根，RETURN 仍返回实例
+      "        import gc\n"
+      "        gc.collect()\n"        // 若实例只靠 base[0] 保活，此处已被回收
+      "o = Over()\n"
+      "assert isinstance(o, Over)\n"
+      "class Bad:\n"
+      "    def __init__(self):\n"
+      "        return 5\n"
+      "try:\n"
+      "    Bad()\n"
+      "    raise AssertionError('expected TypeError')\n"
+      "except TypeError as e:\n"
+      "    assert 'should return None' in str(e), str(e)\n"
+      "class BadG:\n"
+      "    def __init__(self):\n"
+      "        return (x for x in [1])\n"
+      "try:\n"
+      "    BadG()\n"
+      "    raise AssertionError('expected TypeError')\n"
+      "except TypeError as e:\n"
+      "    assert 'should return None' in str(e), str(e)\n";
+  CHECK(run_regress_src(src) == 0);
+  mark("[initret] done\n");
+}
+
+// Compiler：链式赋值中间目标的星号解包
+//  `a = [b, *c] = [...]` 的中间 LHS 走 parse_exprlist（只置 unpack、不置 star），旧逻辑漏判后
+//  按普通元素编译；`[(x for x in y)] = z` 则把 NK_Comp 的生成器标志 star 当 *name 目标。
+static void test_assign_star_target() {
+  mark("[startgt] enter\n");
+  const char* ok =
+      "a = [b, *c] = [1, 2, 3]\n"
+      "assert a == [1, 2, 3]\n"
+      "assert b == 1\n"
+      "assert c == [2, 3]\n"
+      "x = (y, *z) = (1, 2, 3)\n"
+      "assert x == (1, 2, 3)\n"
+      "assert y == 1 and z == [2, 3]\n"
+      "p = [q, *r] = [0, 1, 2, 3]\n"
+      "assert p == [0, 1, 2, 3] and q == 0 and r == [1, 2, 3]\n";
+  CHECK(run_regress_src(ok) == 0);
+  // 生成器表达式作赋值目标：编译期报错（旧行为把 nullptr 名常量塞进常量表 → 运行期段错误）
+  CHECK(run_regress_src("a = [(x for x in [1])] = [1]\n") != 0);
+  mark("[startgt] done\n");
+}
+
+// GC：GCS_SWEEP 期间 strtab 命中垂死驻留串必须复活（原地标黑），否则调用方拿到悬空指针
+static void test_gc_sweep_strtab_revive() {
+  mark("[sweepstr] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  if (vm.gc.stress == 0) {
+    // 1) 建驻留串并晋升 OLD，再断根（它仍在 strtab 中）
+    Str* s = pyl_str_new(vm, "sweep_revive_probe", 18, true);
+    vm.main_co.stack[0] = v_ptrv(s);
+    stack_raise_top(&vm.main_co, 1, 1);
+    gc_full(vm);
+    s = (Str*)v_ptr(vm.main_co.stack[0]);
+    // 2) 制造足量 OLD 垃圾，让增量清扫分多步
+    List* junk = pyl_new_list(vm);
+    vm.main_co.stack[1] = v_ptrv(junk);
+    stack_raise_top(&vm.main_co, 2, 2);
+    for (int i = 0; i < 4000; i++) {
+      char buf[24];
+      snprintf(buf, sizeof buf, "junk!%d", i);
+      list_push(vm, junk, v_ptrv(pyl_str_new(vm, buf, (uint32_t)strlen(buf), false)));
+    }
+    gc_full(vm);  // 全部晋升 OLD
+    // 3) 断根：s 与 junk 都成无根 OLD 垃圾
+    vm.main_co.stack[0] = VAL_NONE;
+    vm.main_co.stack[1] = VAL_NONE;
+    stack_shrink_top(&vm.main_co, 0);
+    // 4) 启动增量 major 并步进到 SWEEP（该次 gc_check 只做原子收尾，不扫对象）
+    vm.gc.live_bytes_last_major = 0;
+    vm.gc.young_bytes = vm.gc.total_bytes + (1u << 20);
+    gc_check(vm);
+    int guard = 0;
+    while (vm.gc.phase != GCS_SWEEP && guard++ < 100000) gc_check(vm);
+    CHECK(vm.gc.phase == GCS_SWEEP);
+    // 5) s 必在待扫链上且未被判过
+    bool on_sweep = false;
+    for (GCObject* o = vm.gc.sweep_list; o; o = o->next)
+      if ((GCObject*)s == o) { on_sweep = true; break; }
+    CHECK(on_sweep);
+    // 6) 清扫窗口内按同内容再取驻留串：命中同一对象并被复活
+    Str* again = pyl_str_new(vm, "sweep_revive_probe", 18, true);
+    CHECK(again == s);
+    vm.main_co.stack[0] = v_ptrv(again);
+    stack_raise_top(&vm.main_co, 1, 1);
+    // 7) 走完清扫：未复活的话，s 会被本轮释放
+    guard = 0;
+    while (vm.gc.phase != GCS_PAUSE && guard++ < 100000) gc_check(vm);
+    CHECK(vm.gc.phase == GCS_PAUSE);
+    CHECK(mf_live(vm, (GCObject*)s));
+    CHECK(s->len == 18 && memcmp(s->data, "sweep_revive_probe", 18) == 0);
+  }
+  vm_destroy(vmp);
+  mark("[sweepstr] done\n");
+}
+
+// GC：惰性 uid 侧表——多轮搬迁不得让墓碑无限累积/表容量无限倍增（旧实现每轮 minor 都扩一倍）
+static void test_gc_uid_table() {
+  mark("[uidtab] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  if (vm.gc.stress == 0) {
+    uint64_t uid0 = 0;
+    for (int i = 0; i < 600; i++) {
+      List* l = pyl_new_list(vm);  // nursery 出生
+      vm.main_co.stack[0] = v_ptrv(l);
+      stack_raise_top(&vm.main_co, 1, 1);
+      uint64_t uid = gc_obj_uid(vm, (GCObject*)l);
+      CHECK(uid != 0);
+      if (i == 0) uid0 = uid;
+      gc_minor(vm);  // 搬迁：旧槽墓碑 + 新址插入
+      l = (List*)v_ptr(vm.main_co.stack[0]);
+      CHECK(gc_obj_uid(vm, (GCObject*)l) == uid);  // uid 跨搬迁稳定
+    }
+    CHECK(uid0 != 0);
+    // 容量/墓碑受控：旧实现 tomb 从不归零 → 每次 uid 请求都触发倍增
+    CHECK(vm.gc.uids_cap <= 65536);
+    CHECK(vm.gc.uids_tomb <= vm.gc.uids_cap);
+    CHECK(vm.gc.uids_n <= vm.gc.uids_cap);
+  }
+  vm_destroy(vmp);
+  mark("[uidtab] done\n");
+}
+
+// GC：IC 地址键代际——幼年非搬对象释放（sweep_young）与零存活 nursery 翻转都必须推进
+static void test_gc_ic_epoch_sweep() {
+  mark("[icep] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  // a) 释放幼年非搬对象 → 地址可能被池复用
+  uint16_t a0 = vm.ic_addr_epoch;
+  Str* junk = pyl_str_new(vm, "icep_junk!", 10, false);
+  (void)junk;
+  gc_minor(vm);
+  CHECK(vm.ic_addr_epoch != a0);
+  // b) nursery 有对象但零存活（无 move/promote 计数变化）→ from-space 翻转后地址复用
+  uint16_t a1 = vm.ic_addr_epoch;
+  List* dead = pyl_new_list(vm);
+  (void)dead;
+  gc_minor(vm);
+  CHECK(vm.ic_addr_epoch != a1);
+  // c) 空 nursery + 无幼年垃圾：不推进（避免无谓整批 IC 失效）
+  gc_full(vm);
+  uint16_t a2 = vm.ic_addr_epoch;
+  gc_minor(vm);
+  CHECK(vm.ic_addr_epoch == a2);
+  vm_destroy(vmp);
+  mark("[icep] done\n");
+}
+
+// Host ABI：Conv<std::vector<T>>::to 必须走 list_reserve（内联缓冲不能 realloc）
+static void test_conv_vector_inline() {
+  mark("[convvec] enter\n");
+  VM* vmp = vm_create();
+  std::vector<int> v;
+  for (int i = 0; i < 100; i++) v.push_back(i);
+  Value r = pylua::Conv<std::vector<int>>::to(*vmp, v);
+  CHECK(v_is_ptr(r) && v_ptr(r)->tt == T_LIST);
+  List* l = (List*)v_ptr(r);
+  CHECK(l->size == 100);
+  bool same = true;
+  for (int i = 0; i < 100 && same; i++) same = (v_int(l->items[i]) == i);
+  CHECK(same);
+  vm_destroy(vmp);
+  mark("[convvec] done\n");
+}
+
+// GC：GCS_SWEEP 期新建非搬对象（Module/Type/Upvalue/...）持幼年子对象必须走写屏障。
+// 直接验证 native_register_module（loadlib 入口）在清扫窗口内登记了 OLD→幼年边。
+static void test_gc_sweep_barrier() {
+  mark("[sweepbar] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  if (vm.gc.stress == 0) {
+    // 步进到 GCS_SWEEP（原子收尾后、扫第一个对象前）
+    vm.gc.live_bytes_last_major = 0;
+    vm.gc.young_bytes = vm.gc.total_bytes + (1u << 20);
+    gc_check(vm);
+    int guard = 0;
+    while (vm.gc.phase != GCS_SWEEP && guard++ < 100000) gc_check(vm);
+    CHECK(vm.gc.phase == GCS_SWEEP);
+    // 清扫窗口内建模块：Module 以 OLD 出生、globals 是可搬幼年 Dict
+    Value mvv = native_register_module(vm, "sweep_barrier_mod");
+    Module* m = (Module*)v_ptr(mvv);
+    CHECK(m != nullptr);
+    // 屏障必须立即登记（不能等 major_finish 的全堆兜底）
+    bool in_rem = false;
+    for (uint32_t i = 0; i < vm.gc.rem_n; i++)
+      if ((GCObject*)m == vm.gc.remembered[i]) { in_rem = true; break; }
+    CHECK(in_rem);
+    CHECK((m->h.marked & GC_REM_T1) != 0);
+    vm.main_co.stack[0] = mvv;
+    stack_raise_top(&vm.main_co, 1, 1);
+    guard = 0;
+    while (vm.gc.phase != GCS_PAUSE && guard++ < 100000) gc_check(vm);
+    CHECK(vm.gc.phase == GCS_PAUSE);
+    gc_full(vm);  // 晋升后按主链复核 globals 仍活
+    CHECK(mf_live(vm, (GCObject*)m->globals));
+  }
+  vm_destroy(vmp);
+  mark("[sweepbar] done\n");
 }
 
 // 少量 RID（__format__/__traceback__/__name__/__module__/__index__）：
@@ -5248,6 +5485,13 @@ int main(int argc, char** argv) {
     {"pool_payload", test_pool_payload},
     {"epoch_attr_cache", test_epoch_attr_cache},
     {"ic_epoch_split", test_ic_epoch_split},
+    {"init_ret", test_init_ret_semantics},
+    {"assign_star_target", test_assign_star_target},
+    {"gc_sweep_strtab", test_gc_sweep_strtab_revive},
+    {"gc_uid_table", test_gc_uid_table},
+    {"gc_ic_epoch_sweep", test_gc_ic_epoch_sweep},
+    {"conv_vector_inline", test_conv_vector_inline},
+    {"gc_sweep_barrier", test_gc_sweep_barrier},
     {"rid_attr_names", test_rid_attr_names},
     {"str_fastsearch", test_str_fastsearch},
     {"str_slice_bounds", test_str_slice_bounds},
