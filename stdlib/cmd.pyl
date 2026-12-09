@@ -19,7 +19,7 @@ class Cmd:
         line = self.stdin.readline()
         if line == '':
             raise EOFError
-        return line.rstrip('\n')
+        return line.rstrip('\r\n')
 
     def cmdloop(self):
         stop = False
@@ -65,8 +65,10 @@ class Cmd:
         return False
 
     def emptyline(self):
-        # CPython：空行重复上一条命令——pdb 重写为"继续"；基类只报未知
-        return self.default('')
+        # CPython：空行重复上一条非空命令（pdb 重写为"继续"）。
+        if self.lastcmd:
+            return self.onecmd(self.lastcmd)
+        return False
 
     def completenames(self, text, line, begidx, endidx):
         out = []

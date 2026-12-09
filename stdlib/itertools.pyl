@@ -5,11 +5,24 @@ def count(start=0, step=1):
     while True:
         yield start
         start = start + step
-def chain(*its):
-    """串联多个可迭代对象，依次穷尽。"""
-    for it in its:
-        for x in it:
-            yield x
+class chain:
+    """串联多个可迭代对象；chain.from_iterable(seq) 展平一层。"""
+    def __init__(self, *its):
+        self._its = its
+        self._gen = None
+    def __iter__(self):
+        return self
+    def __next__(self):
+        if self._gen is None:
+            self._gen = self._walk()
+        return next(self._gen)
+    def _walk(self):
+        for it in self._its:
+            for x in it:
+                yield x
+    @classmethod
+    def from_iterable(cls, it):
+        return (x for seq in it for x in seq)
 def islice(it, *args):
     """迭代器切片：islice(it, stop) / (it, start, stop[, step])。"""
     n = len(args)
@@ -109,10 +122,14 @@ def zip_longest(*its, fillvalue=None):
         if not active:
             return
         yield tuple(vals)
-def accumulate(it, func=None):
-    """累计序列（func=None 用加法；首元素为初值）。"""
+def accumulate(it, func=None, *, initial=None):
+    """累计序列（func=None 用加法；可给 initial 作为首个产出）。"""
     _unset = ('__acc__',)  # C8：哨兵初值——首元素为 None 不再被吞
-    total = _unset
+    if initial is not None:
+        total = initial
+        yield total
+    else:
+        total = _unset
     for x in it:
         if total is _unset:
             total = x
@@ -125,8 +142,12 @@ def starmap(func, it):
     """解包映射：对每个 args 产出 func(*args)。"""
     for args in it:
         yield func(*args)
-def product(*its):
+def product(*its, repeat=1):
     """笛卡尔积（各输入物化为池，递归展开）。"""
+    if repeat < 0:
+        raise ValueError('repeat argument cannot be negative')
+    if repeat != 1:
+        its = its * repeat
     pools = [list(p) for p in its]
     if not pools:
         yield ()
@@ -296,8 +317,8 @@ def pairwise(it):
             yield (prev, x)
         prev = x
 
-def batched(it, n):
-    """CPython 3.12：依次切 n 长批（末批可短）。"""
+def batched(it, n, *, strict=False):
+    """CPython 3.12+：依次切 n 长批；strict 时末批不足报错。"""
     if n < 1:
         raise ValueError('n must be at least one')
     buf = []
@@ -307,4 +328,13 @@ def batched(it, n):
             yield tuple(buf)
             buf = []
     if buf:
+        if strict and len(buf) != n:
+            raise ValueError('batched(): incomplete batch')
         yield tuple(buf)
+
+
+def compress(data, selectors):
+    """仅保留 selectors 为真的位置的 data 元素。"""
+    for d, s in zip(data, selectors):
+        if s:
+            yield d

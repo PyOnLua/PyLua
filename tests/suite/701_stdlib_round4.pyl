@@ -1,0 +1,223 @@
+# 701_stdlib_round4 —— 2026-12-09 stdlib 审核第 4 轮回归
+# 覆盖：cmd CRLF/emptyline、ssl.wrap_socket、socketpair IPv6、contextlib 扩展、
+#       urllib FileHandler、collections（deque/Counter/ChainMap/OrderedDict/namedtuple）、
+#       itertools 新接口、functools.partial 属性
+import io
+import os
+import cmd
+import ssl
+import socket
+import tempfile
+import contextlib
+import functools
+import itertools
+import collections
+import urllib.request
+
+def show(name, value):
+    print(name + ':', value)
+
+# ---- cmd ----
+class C(cmd.Cmd):
+    def __init__(self, text):
+        cmd.Cmd.__init__(self, stdin=io.StringIO(text), stdout=io.StringIO())
+        self.calls = []
+    def do_help(self, arg):
+        pass
+    def do_quit(self, arg):
+        pass
+    def onecmd(self, line):
+        self.calls.append(line)
+        return line == 'quit'
+
+c = C('help\r\nquit\r\n')
+c.cmdloop()
+show('cmd lines', c.calls)
+assert c.calls == ['help', 'quit']
+
+class D(cmd.Cmd):
+    def __init__(self):
+        cmd.Cmd.__init__(self, stdin=io.StringIO(''), stdout=io.StringIO())
+        self.n = 0
+    def do_go(self, arg):
+        self.n = self.n + 1
+        return False
+
+d = D()
+d.lastcmd = 'go'
+d.emptyline()
+show('cmd emptyline', d.n)
+assert d.n == 1
+
+# ---- ssl.wrap_socket（假 SSLContext）----
+class FakeCtx:
+    def __init__(self, proto):
+        self.proto = proto
+        self.verify_mode = None
+        self.ca = None
+        self.cert = None
+    def load_cert_chain(self, *a):
+        self.cert = a
+    def load_verify_locations(self, *a):
+        self.ca = a
+    def wrap_socket(self, sock, **kw):
+        return ('wrapped', sock, kw)
+
+made = []
+def fake_ctx(proto):
+    c = FakeCtx(proto)
+    made.append(c)
+    return c
+
+saved_ctx_cls = ssl.SSLContext
+ssl.SSLContext = fake_ctx
+try:
+    r = ssl.wrap_socket('sockobj')
+finally:
+    ssl.SSLContext = saved_ctx_cls
+show('ssl wrap', (made[0].proto, made[0].verify_mode, r[0]))
+assert made[0].proto == ssl.PROTOCOL_TLS
+assert made[0].verify_mode == ssl.CERT_NONE
+
+# ---- socketpair IPv6 ----
+try:
+    a, b = socket.socketpair(socket.AF_INET6)
+    a.send(b'x')
+    got = b.recv(1)
+    a.close()
+    b.close()
+    show('socketpair v6', got)
+    assert got == b'x'
+except OSError:
+    show('socketpair v6', 'SKIP (no ipv6)')
+
+# ---- contextlib ----
+@contextlib.contextmanager
+def simple_cm():
+    yield 1
+
+show('contextmanager name', simple_cm.__name__)
+assert simple_cm.__name__ == 'simple_cm'
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf) as target:
+    pass
+show('redirect_stdout', target is buf)
+assert target is buf
+tmpd = tempfile.mkdtemp()
+old = os.getcwd()
+with contextlib.chdir(tmpd):
+    inside = os.getcwd()
+show('chdir', (inside.lower() != old.lower(), os.getcwd().lower() == old.lower()))
+assert inside.lower() != old.lower() and os.getcwd().lower() == old.lower()
+os.rmdir(tmpd)
+
+class Dec(contextlib.ContextDecorator):
+    def __init__(self):
+        self.used = False
+    def __enter__(self):
+        self.used = True
+        return self
+    def __exit__(self, *exc):
+        return False
+
+dec = Dec()
+@dec
+def seven():
+    return 7
+
+show('context decorator', (seven(), dec.used))
+assert seven() == 7 and dec.used
+
+# ---- urllib FileHandler.get_names ----
+fh = urllib.request.FileHandler()
+names = fh.get_names()
+show('filehandler names', isinstance(names, tuple))
+assert isinstance(names, tuple)
+
+# ---- collections: deque ----
+dq = collections.deque([1, 2, 3])
+show('deque get', (dq[0], dq[-1], 2 in dq, repr(dq), dq == collections.deque([1, 2, 3])))
+assert dq[0] == 1 and dq[-1] == 3 and 2 in dq
+assert repr(dq) == 'deque([1, 2, 3])'
+dq[1] = 9
+del dq[1]
+dq.insert(0, 0)
+dq.append(7)
+dq.remove(7)
+show('deque ops', (list(dq), dq.count(0), dq.index(3)))
+assert list(dq) == [0, 1, 3]
+assert dq.count(0) == 1 and dq.index(3) == 2
+show('deque copy', list(dq.copy()))
+assert list(dq.copy()) == [0, 1, 3]
+
+# ---- collections: Counter ----
+cnt = collections.Counter(a=2, b=3)
+show('counter', (cnt.total(), sorted(cnt.items())))
+assert cnt.total() == 5
+assert sorted(cnt.items()) == [('a', 2), ('b', 3)]
+del cnt['a']
+val = cnt.pop('b')
+show('counter ops', (val, len(cnt)))
+assert val == 3 and len(cnt) == 0
+
+# ---- collections: ChainMap ----
+cm = collections.ChainMap({'a': 1}, {'b': 2})
+show('chainmap', (list(cm), cm.items(), repr(cm), cm == {'a': 1, 'b': 2}))
+assert list(cm) == ['b', 'a']
+assert sorted(cm.items()) == [('a', 1), ('b', 2)]
+assert cm == {'a': 1, 'b': 2}
+cm2 = cm.new_child({'c': 3})
+show('chainmap child', (list(cm2), cm2['c']))
+assert cm2['c'] == 3
+show('chainmap pop', cm.pop('b'))
+assert cm.pop('b', None) is None
+
+# ---- collections: OrderedDict eq ----
+od1 = collections.OrderedDict([('a', 1), ('b', 2)])
+od2 = collections.OrderedDict([('b', 2), ('a', 1)])
+show('ordereddict eq', (od1 == od1, od1 == od2, od1 == {'a': 1, 'b': 2}))
+assert od1 == od1 and not (od1 == od2) and od1 == {'a': 1, 'b': 2}
+
+# ---- collections: namedtuple ----
+P = collections.namedtuple('P', ['x', 'y'], defaults=[0])
+p = P(1)
+show('namedtuple', (p, P._field_defaults, P.__match_args__, p.__getnewargs__()))
+assert P._field_defaults == {'y': 0}
+assert P.__match_args__ == ('x', 'y')
+assert p.__getnewargs__() == (1, 0)
+show('namedtuple replace', p._replace(y=2))
+assert p._replace(y=2) == (1, 2)
+try:
+    collections.namedtuple('X', ['a', 'a'])
+    dup = False
+except ValueError:
+    dup = True
+show('namedtuple duplicate', dup)
+assert dup
+
+# ---- itertools ----
+show('chain from_iterable', list(itertools.chain.from_iterable([[1, 2], [3]])))
+assert list(itertools.chain.from_iterable([[1, 2], [3]])) == [1, 2, 3]
+show('compress', list(itertools.compress('abc', [1, 0, 1])))
+assert list(itertools.compress('abc', [1, 0, 1])) == ['a', 'c']
+show('accumulate initial', list(itertools.accumulate([1, 2], initial=10)))
+assert list(itertools.accumulate([1, 2], initial=10)) == [10, 11, 13]
+show('product repeat', list(itertools.product([0, 1], repeat=2)))
+assert list(itertools.product([0, 1], repeat=2)) == [(0, 0), (0, 1), (1, 0), (1, 1)]
+show('batched', list(itertools.batched('abcde', 2)))
+assert list(itertools.batched('abcde', 2)) == [('a', 'b'), ('c', 'd'), ('e',)]
+try:
+    list(itertools.batched('abc', 2, strict=True))
+    strict = False
+except ValueError:
+    strict = True
+show('batched strict', strict)
+assert strict
+
+# ---- functools.partial 属性 ----
+part = functools.partial(pow, 2)
+show('partial', (part.func is pow, part.args, part.keywords, part(3)))
+assert part.func is pow and part.args == (2,)
+assert part(3) == 8
+show('partial repr', repr(part).startswith('functools.partial('))
+assert repr(part).startswith('functools.partial(')

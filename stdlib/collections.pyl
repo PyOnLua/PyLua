@@ -5,10 +5,12 @@ abc = _collections_abc
 sys.modules['collections.abc'] = _collections_abc  # collections.abc 是 _collections_abc 的别名（CPython 3.15 同）
 
 class Counter:
-    def __init__(self, it=None):
+    def __init__(self, it=None, **kwds):
         self._d = {}
         if it is not None:
             self.update(it)
+        if kwds:
+            self.update(kwds)
     def __getitem__(self, k):
         return self._d.get(k, 0)
     def __setitem__(self, k, v):
@@ -37,6 +39,28 @@ class Counter:
         return items[:n]
     def keys(self):
         return self._d.keys()
+    def items(self):
+        return self._d.items()
+    def values(self):
+        return self._d.values()
+    def get(self, k, d=None):
+        return self._d.get(k, d)
+    def setdefault(self, k, d=0):
+        return self._d.setdefault(k, d)
+    def copy(self):
+        c = Counter()
+        c._d = dict(self._d)
+        return c
+    def clear(self):
+        self._d.clear()
+    def pop(self, k, *args):
+        return self._d.pop(k, *args)
+    def popitem(self):
+        return self._d.popitem()
+    def __delitem__(self, k):
+        del self._d[k]
+    def total(self):
+        return sum(self._d.values())
     # 批次5E-#2 顺带补齐：等值（CPython Counter 是 dict 子类，与 Counter/dict 均按计数字典比；
     # 缺失计为 0、空 Counter 与空 dict 相等——3.15.2 实测）。原实现无 __eq__ 走身份比较
     def __eq__(self, other):
@@ -197,6 +221,74 @@ class deque:
         return len(self._q) - self._h
     def __iter__(self):
         return iter(list(self._q[self._h:]))
+    def __getitem__(self, i):
+        if not isinstance(i, int):
+            raise TypeError("sequence index must be integer, not '%s'"
+                            % type(i).__name__)
+        live = self._q[self._h:]
+        return live[i]
+    def __setitem__(self, i, v):
+        if not isinstance(i, int):
+            raise TypeError("sequence index must be integer, not '%s'"
+                            % type(i).__name__)
+        n = len(self._q) - self._h
+        idx = i if i >= 0 else n + i
+        if idx < 0 or idx >= n:
+            raise IndexError('deque index out of range')
+        self._q[self._h + idx] = v
+    def __delitem__(self, i):
+        if not isinstance(i, int):
+            raise TypeError("sequence index must be integer, not '%s'"
+                            % type(i).__name__)
+        n = len(self._q) - self._h
+        idx = i if i >= 0 else n + i
+        if idx < 0 or idx >= n:
+            raise IndexError('deque index out of range')
+        del self._q[self._h + idx]
+        if self._h >= len(self._q):
+            self._q = []
+            self._h = 0
+    def __contains__(self, v):
+        return v in self._q[self._h:]
+    def __repr__(self):
+        if self.maxlen is None:
+            return 'deque(%r)' % (list(self),)
+        return 'deque(%r, maxlen=%r)' % (list(self), self.maxlen)
+    def __eq__(self, other):
+        if isinstance(other, deque):
+            return list(self) == list(other)
+        return NotImplemented
+    def count(self, v):
+        return self._q[self._h:].count(v)
+    def index(self, v, start=0, stop=None):
+        live = self._q[self._h:]
+        if stop is None:
+            return live.index(v, start)
+        return live.index(v, start, stop)
+    def remove(self, v):
+        live = self._q[self._h:]
+        idx = live.index(v)
+        del self._q[self._h + idx]
+        if self._h >= len(self._q):
+            self._q = []
+            self._h = 0
+    def insert(self, i, x):
+        live = self._q[self._h:]
+        n = len(live)
+        if i < 0:
+            i = max(0, n + i)
+        elif i > n:
+            i = n
+        live.insert(i, x)
+        self._q = live
+        self._h = 0
+        if self.maxlen is not None:
+            if self.maxlen == 0:
+                self._q = []
+            elif len(self._q) > self.maxlen:
+                self._q = self._q[-self.maxlen:]
+    def copy(self):
+        return deque(self, self.maxlen)
 def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
     if isinstance(fields, str):
         fl = fields.replace(',', ' ').split()
@@ -212,6 +304,20 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
             if (not f.isidentifier() or keyword.iskeyword(f) or f.startswith('_') or f in seen):
                 fl[i] = '_' + str(i)
             seen.add(fl[i])
+    else:
+        import keyword
+        seen = set()
+        for f in fl:
+            if (not isinstance(f, str) or not f.isidentifier()
+                    or keyword.iskeyword(f) or f.startswith('_')):
+                raise ValueError(
+                    'Type names and field names must be valid identifiers: %r' % (f,))
+            if f in seen:
+                raise ValueError('Encountered duplicate field name: %r' % (f,))
+            seen.add(f)
+    ndef = len(defaults) if defaults is not None else 0
+    if ndef > len(fl):
+        raise TypeError('Got more default values than fields')
     def _gather(vals, kw):
         # 位置/关键字合并 + defaults 落位（CPython namedtuple.__new__ 同型）
         if len(vals) > len(fl):
@@ -219,7 +325,6 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
         for k in kw:
             if k not in fl:
                 raise TypeError(name + ' got an unexpected keyword argument ' + repr(k))
-        ndef = len(defaults) if defaults is not None else 0
         out = []
         for i in range(len(fl)):
             f = fl[i]
@@ -276,10 +381,19 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
         # _make_nmtuple 要在 `nm_tpl.__new__.__annotate__` 上挂字段注解，内建 __new__ 不支持设属性。
         # tuple 子类：载荷 = 位置/关键字/defaults 合并后的完整字段值（旧版只装 args → 关键字与缺省值丢失）
         return tuple.__new__(_cls, tuple(_gather(args, kwargs)))
+    def __getnewargs__(self):
+        return tuple(self)
+    field_defaults = {}
+    for i in range(len(fl) - ndef, len(fl)):
+        field_defaults[fl[i]] = defaults[i - (len(fl) - ndef)]
     ns = {'__init__': __init__, '__new__': __new__, '__repr__': __repr__, '__eq__': __eq__,
           '_fields': tuple(fl), '_asdict': _asdict,
+          '_field_defaults': field_defaults,
+          '__match_args__': tuple(fl),
+          '__getnewargs__': __getnewargs__,
           '__iter__': __iter__, '__len__': __len__, '__getitem__': __getitem__,
           '_replace': _replace,
+          '__replace__': _replace,
           '_make': classmethod(lambda cls, it: cls(*list(it)))}
     if module is not None:
         ns['__module__'] = module
@@ -316,6 +430,12 @@ class OrderedDict(dict):
             return 'OrderedDict()'
         return 'OrderedDict(' + repr(dict(self)) + ')'
 
+    def __eq__(self, other):
+        # CPython：两个 OrderedDict 比较顺序敏感；与普通 dict 比较按值。
+        if isinstance(other, OrderedDict):
+            return list(self.items()) == list(other.items())
+        return dict.__eq__(self, other)
+
 # ---- 2026-11-22 借鉴轮 B 补件：Counter 算术族 ----
 def _ctr_merge(a, b, keep, combine):
     out = Counter()
@@ -348,14 +468,14 @@ class ChainMap:
         for m in self._maps:
             if k in m:
                 return m[k]
-        raise KeyError(repr(k))
+        raise KeyError(k)
     def __setitem__(self, k, v):
         self._maps[0][k] = v
     def __delitem__(self, k):
         if k in self._maps[0]:
             del self._maps[0][k]
             return
-        raise KeyError(repr(k))
+        raise KeyError(k)
     def __contains__(self, k):
         for m in self._maps:
             if k in m:
@@ -368,8 +488,9 @@ class ChainMap:
                 s.add(k)
         return len(s)
     def __iter__(self):
+        # CPython：从最后一层向前，后层键先出现（去重）。
         seen = set()
-        for m in self._maps:
+        for m in reversed(self._maps):
             for k in m.keys():
                 if k not in seen:
                     seen.add(k)
@@ -379,6 +500,57 @@ class ChainMap:
             if k in m:
                 return m[k]
         return default
+    def items(self):
+        seen = set()
+        out = []
+        for m in reversed(self._maps):
+            for k, v in m.items():
+                if k not in seen:
+                    seen.add(k)
+                    out.append((k, v))
+        return out
+    def values(self):
+        return [self[k] for k in self]
+    def pop(self, k, *args):
+        for m in self._maps:
+            if k in m:
+                return m.pop(k)
+        if args:
+            return args[0]
+        raise KeyError(k)
+    def popitem(self):
+        for m in self._maps:
+            if m:
+                return m.popitem()
+        raise KeyError('popitem(): dictionary is empty')
+    def setdefault(self, k, default=None):
+        if k in self:
+            return self[k]
+        self[k] = default
+        return default
+    def clear(self):
+        for m in self._maps:
+            m.clear()
+    def update(self, other=None, **kwargs):
+        if other is not None:
+            if hasattr(other, 'keys'):
+                for k in other.keys():
+                    self[k] = other[k]
+            else:
+                for k, v in other:
+                    self[k] = v
+        for k in kwargs:
+            self[k] = kwargs[k]
+    def copy(self):
+        return ChainMap(*[dict(m) for m in self._maps])
+    def __eq__(self, other):
+        if isinstance(other, ChainMap):
+            return dict(self.items()) == dict(other.items())
+        if isinstance(other, dict):
+            return dict(self.items()) == other
+        return NotImplemented
+    def __repr__(self):
+        return 'ChainMap(%r)' % (self._maps,)
     def new_child(self, m=None):
         return ChainMap(m if m is not None else {}, *self._maps)
     @property

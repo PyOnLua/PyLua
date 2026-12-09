@@ -55,6 +55,15 @@ def _samefile(src, dst):
 def copyfile(src, dst, *, follow_symlinks=True):
     if _samefile(src, dst):
         raise SameFileError('{!r} and {!r} are the same file'.format(src, dst))
+    try:
+        mode = os.stat(src).st_mode
+    except OSError:
+        pass
+    else:
+        # FIFO/字符设备/块设备/套接字拒绝；目录交给 open 报 IsADirectoryError。
+        fmt = mode & 0o170000
+        if fmt in (0o010000, 0o020000, 0o060000, 0o140000):
+            raise SpecialFileError("`%s` is a named pipe" % (src,))
     with open(src, 'rb') as fsrc:
         with open(dst, 'wb') as fdst:
             copyfileobj(fsrc, fdst)
