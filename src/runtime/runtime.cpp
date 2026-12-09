@@ -3771,6 +3771,7 @@ void rt_register_core(VM& vm) {
 VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc_ud_param) {
   VM* vm = (VM*)calloc(1, sizeof(VM));
   if (!vm) return nullptr;
+  gc_registry_init();  // 类型注册表一次性初始化（此后分配热路径不再逐次查 magic static）
   vm->alloc_fn = alloc_fn_param ? alloc_fn_param : default_alloc;
   // 默认分配器时 ud 强制指回 vm（default_alloc 的 NTH 注入按 VM 计数需要；宿主自定义 alloc_fn 的 ud 语义不变——旧默认分配器本就忽略 ud，无人依赖）
   vm->alloc_ud = alloc_fn_param ? alloc_ud_param : (void*)vm;
@@ -3910,6 +3911,13 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->co = &vm->main_co;
 
   vm->gc.freeze++;
+  // 空元组单例（CPython 同型）：old 出生——永不搬迁/Nursery 不收，C 侧裸指针稳定；
+  // gc_mark_roots 挂根（major 才能保活）。Tuple 只读，可安全跨模块共享同一身份。
+  {
+    Tuple* et = (Tuple*)gc_alloc_old(*vm, T_TUPLE, sizeof(Tuple));
+    et->len = 0; et->hash_ok = 0; et->hash = 0;
+    vm->empty_tuple = et;
+  }
   vm->builtins = pyl_new_dict(*vm);
   // builtins.__name__（CPython：内建命名空间是个名为 builtins 的模块）。
   dict_set_str(*vm, vm->builtins, pyl_str_c(*vm, "__name__"), v_ptrv(pyl_str_c(*vm, "builtins")));

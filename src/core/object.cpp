@@ -175,6 +175,7 @@ void list_extend_bulk(VM& vm, List* l, Value src) {
   l->size += n;
 }
 Tuple* pyl_new_tuple(VM& vm, const Value* items, uint32_t n) {
+  if (n == 0 && vm.empty_tuple) return vm.empty_tuple;  // 全局只读单例（CPython 同型）
   Tuple* t = (Tuple*)gc_alloc(vm, T_TUPLE, sizeof(Tuple) + n * sizeof(Value));
   t->len = n; t->hash_ok = 0; t->hash = 0;
   if (n) memcpy(t->items, items, n * sizeof(Value));

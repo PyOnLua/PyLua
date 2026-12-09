@@ -919,6 +919,9 @@ struct VM {
   uint32_t local_pin_n;
   // P0-3 回退开关：1 = 恢复旧口径（≤40B 一律自动驻留）；0 = 只驻留标识符形短串。
   uint8_t str_intern_all;
+  // 空元组单例：`()` / `pyl_new_tuple(vm, nullptr, 0)` / OP_NEWTUPLE 0 共用同一只读对象
+  // （CPython 同型）。old 出生（永不搬迁）：C 侧裸指针稳定，GC 根扫描挂根。
+  Tuple* empty_tuple;
 };
 
 // ---- 核心 API（对象构造 / 值语义） ----
@@ -1049,6 +1052,8 @@ typedef void (*GcTraverseFn)(VM&, GCObject*);  // 遍历子引用（经 gc_mark_
 typedef void (*GcFreeFn)(VM&, GCObject*);      // 释放裸资源（经 gc_pf_free；契约同 free_payload 碑）
 void  gc_register_type(TypeTag tt, const char* name, GcTraverseFn trav, GcFreeFn fre);
 int   gc_registry_missing(char* buf, int cap); // 未注册 tag 数（0=完整；buf 可 null，单测/调试用）
+// 注册表进程级一次性初始化：vm_create 在首次 gc_alloc 之前调用（此后分配热路径免逐次守卫检查）。
+void  gc_registry_init();
 
 Str*  pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern = false);
 Str*  pyl_str_raw(VM& vm, const char* p, uint32_t n);  // 运行期临时串：不驻留

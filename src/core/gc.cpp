@@ -377,9 +377,11 @@ static inline void gc_mark_obj(VM& vm, T** slot) {
 
 // ---------------- TypeTag 注册表 ----
 // traverse/free_payload 按类型注册表分派
+static void gc_free_none(VM&, GCObject*);  // 前置声明：注册表据此判"无外置载荷"
 static GcTraverseFn g_gc_trav[T_COUNT];
 static GcFreeFn     g_gc_free[T_COUNT];
 static bool         g_gc_movable[T_COUNT];  // nursery 复制式年轻代白名单
+static bool         g_gc_has_payload[T_COUNT];  // false = 无外置载荷（扫尾整跳过 free 钩子调用）
 const char*        g_gc_names[T_COUNT];  // 外部链接（gc_internal.h；法证输出用）
 
 static inline void gc_set_movable(TypeTag tt, bool v) {
@@ -393,6 +395,7 @@ void gc_register_type(TypeTag tt, const char* name, GcTraverseFn trav, GcFreeFn 
   }
   g_gc_trav[tt] = trav;
   g_gc_free[tt] = fre;
+  g_gc_has_payload[tt] = (fre != gc_free_none);
   g_gc_names[tt] = name;
 }
 
@@ -764,6 +767,7 @@ static void gc_mark_roots(VM& vm, bool minor) {
   }
   gc_mark_obj(vm, &vm.object_type);
   gc_mark_obj(vm, &vm.frozenset_type);
+  gc_mark_obj(vm, &vm.empty_tuple);  // 空元组单例（old 出生；major 需根）
   gc_mark_obj(vm, &vm.ext_self);
   gc_mark_obj(vm, &vm.ext_kw);
   for (int i = 0; i < EXC_KIND_COUNT; i++)
@@ -1222,7 +1226,7 @@ static void sweep_release(VM& vm, GCObject* o) {
     pyl_dbg_dead_n++;
   }
 #endif
-  gc_free_payload(vm, o);
+  if (g_gc_has_payload[o->tt]) gc_free_payload(vm, o);
   if (vm.gc.poison) o->tt = 0xFF;  // 法证投毒（PYLUA_GC_POISON=1）：滞后标记必响
   gc_object_free(vm, o);
 }
@@ -1648,7 +1652,8 @@ static void gc_nursery_finish(VM& vm) {
     uint32_t sz = o->size;
     if (sz < sizeof(GCObject)) break;
     p += ((size_t)sz + 15u) & ~(size_t)15u;
-    if (!(o->marked & GC_FORWARDED)) gc_free_payload(vm, o);  // 已转发：payload 归副本
+    if (!(o->marked & GC_FORWARDED) && g_gc_has_payload[o->tt])
+      gc_free_payload(vm, o);  // 已转发：payload 归副本；无外置载荷：整跳过函数指针分派
   }
   p = to;
   end = p + to_used;
@@ -1746,7 +1751,7 @@ static void gc_nursery_destroy(VM& vm) {
       uint32_t sz = o->size;
       if (sz < sizeof(GCObject)) break;
       p += ((size_t)sz + 15u) & ~(size_t)15u;
-      if (!(o->marked & GC_FORWARDED)) gc_free_payload(vm, o);
+      if (!(o->marked & GC_FORWARDED) && g_gc_has_payload[o->tt]) gc_free_payload(vm, o);
     }
     vm.alloc_fn(vm.alloc_ud, g.nrs[s], g.nrs_cap, 0);
     g.nrs[s] = nullptr;
@@ -2535,7 +2540,6 @@ void gc_pool_sweep(VM& vm) {
 }
 // 非移动老年代出生：宿主/引擎长期缓存裸 Dict* 等对象用（不参与 semispace）。
 void* gc_alloc_old(VM& vm, TypeTag tt, size_t size) {
-  gc_ensure_registry();
   GCObject* o = gc_alloc_old_nothrow(vm, tt, size);
   if (!o) {
     vm.gc.oom_pending = 1;
@@ -2587,7 +2591,6 @@ static void gc_ensure_nursery(VM& vm) {
 void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
   // 注意：stress 回收不在此处触发——分配处于"对象构造中"的不一致窗口，回收一律经
   // gc_safepoint / pyl_gc_poll 在显式安全点执行。
-  gc_ensure_registry();
   GC& g = vm.gc;
   size_t lomax = g.large_obj_max ? g.large_obj_max : GC_NRS_OBJ_MAX;
   // 增量 major 期间禁止新建 nursery 对象：否则 atomic sweep_full 会把幼年 holder 提为 OLD，
@@ -2725,7 +2728,7 @@ void gc_free_all(VM& vm) {
   while (o) {
     GCObject* n = o->next;
     vm.gc.objects = n;  // 先摘头再回收
-    gc_free_payload(vm, o);
+    if (g_gc_has_payload[o->tt]) gc_free_payload(vm, o);
     if (vm.gc.poison) o->tt = 0xFF;  // 法证投毒（同 sweep_one）
     gc_object_free(vm, o);
     o = n;
@@ -3226,5 +3229,9 @@ static void gc_ensure_registry() {
   static const bool done = (gc_register_builtins(), true);
   (void)done;
 }
+
+// 对外一次性初始化入口：vm_create 在首次 gc_alloc 之前调用，此后分配热路径不再逐次
+// 过 magic static 守卫检查（gc_alloc_tmp/gc_alloc_old 已删去逐次调用）。
+void gc_registry_init() { gc_ensure_registry(); }
 
 }  // namespace pyl

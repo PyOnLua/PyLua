@@ -1,0 +1,11 @@
+empty: () 0 True True True True
+empty key: 1 2
+empty after gc: True
+list iterate mutate: [1, 2, 3, 4]
+list iterate shrink: [1]
+tuple iterate: 60
+nested iterate: 10
+generic iterators ok
+defaults: (1, 2, 3) (1, 20, 3) (1, 20, 30) (1, 5, 3) (1, 2, 3)
+too many args: True
+708 ok
