@@ -86,6 +86,46 @@ static inline bool gc_in_nursery_to(VM& vm, GCObject* o) {
   uint8_t t = g.nrs_active ^ 1;
   return p >= g.nrs[t] && p < g.nrs[t] + g.nrs_used[t];
 }
+
+// ---------------- nursery 侧表（minor 收 O(live)） ----------------
+// 目的：minor 收尾不再对 from-space 做三趟全扫（终结预扫 / 死亡视图断开 / 死对象 payload 释放）。
+// 登记点只在“nursery 出生 + 首次需要”：
+//  - payload：List 离开 inline_items / Dict 首次 rehash / Instance 首次分配 slots /
+//    ByteArray·Array 首次分配 data。GC_NRS_TRACKED 位去重（可重复调用）。
+//  - views：MemView 在 nursery 出生（gc_alloc_tmp 的 bump 分支统一登记）。
+//  - finals：类型含 __del__ 的实例在 nursery 出生；type_dict_epoch 变化时保守全扫并重建表
+//    （类可能在实例创建后才挂上 __del__）。
+// 表项在复制式 minor 中按转发地址重建（o->next），晋升/死亡即出表。表只在当前 nursery 内
+// 持有裸指针（不是 GC 根：对象保活仍由栈/根扫描负责）。APICHECK 下用 from-space 全扫对拍。
+static bool nrs_table_push(VM& vm, GCObject*** tbl, uint32_t* n, uint32_t* cap, GCObject* o) {
+  if (*n == *cap) {
+    uint32_t nc = 0;
+    GCObject** q = (GCObject**)gc_arr_grow(vm, *tbl, *cap, &nc, sizeof(GCObject*), 64);
+    if (!q) return false;
+    *tbl = q;
+    *cap = nc;
+  }
+  (*tbl)[(*n)++] = o;
+  return true;
+}
+void gc_nrs_track_payload(VM& vm, GCObject* o) {
+  GC& g = vm.gc;
+  if (o->marked & GC_NRS_TRACKED) return;
+  if (!g.nrs[0]) return;                  // nursery 未启用：对象在 objects 链，走原清扫
+  if (!gc_in_nursery_from(vm, o)) return;  // 老年代出生/已晋升
+  if (!nrs_table_push(vm, &g.nrs_payload, &g.nrs_payload_n, &g.nrs_payload_cap, o)) return;
+  o->marked |= GC_NRS_TRACKED;
+}
+void gc_nrs_track_finalizer(VM& vm, Instance* in) {
+  GC& g = vm.gc;
+  if (!in || !in->type) return;
+  if (!vm.gc.del_str) return;  // "__del__" 预解析未就绪：首个 minor 的 epoch 全扫会补登
+  if (!pyl_type_has_finalizer(vm, in->type)) return;
+  if (!g.nrs[0]) return;
+  if (!gc_in_nursery_from(vm, (GCObject*)in)) return;
+  nrs_table_push(vm, &g.nrs_finals, &g.nrs_finals_n, &g.nrs_finals_cap, (GCObject*)in);
+}
+
 #ifdef PYLUA_APICHECK
 // 死半区判定：落在任一半区块内、但已不在该块当前 used 区间 → 陈旧/未使用地址。
 // 交换后旧 active 块 used 归零但 hwm 保留；此时该块内任何对象地址都是死的。
@@ -286,6 +326,7 @@ static void gc_nursery_reset_colors(VM& vm);
 static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old);
 static void gc_guard_snapshot(VM& vm);
 static void gc_detach_dead_memviews(VM& vm, bool minor);
+static void gc_free_memview(VM& vm, GCObject* o);  // 定义见「free_payload 小函数」段
 static void gc_pf_free(VM& vm, void* p, GCObject* owner);
 static void gc_ensure_registry();
 
@@ -1069,34 +1110,128 @@ static Value gc_resurrect_value(VM& vm, Value v) {
   return v;
 }
 
-// 只需在 nursery 收口前抢救"可搬且带 __del__"的实例：非移动幼年/老年代由随后的
-// major 预扫处理（提前加入会改变 __del__/close 的兑现时机，破坏生成器回收语义）。
-static void gc_prepare_finalizers_nursery(VM& vm) {
+// 侧表版终结预扫（nursery 部分）：返回 true = 有复活（调用方需 propagate_all）。
+// 常规轮：遍历登记表，按转发地址重建；copy 轮未转发表项 = 本轮死亡，候选者复活入队。
+// 类型系统代际变化（vm.type_dict_epoch != 快照）→ 保守全扫 from-space 并重建表
+// （类可能在实例创建后才挂上 __del__，见 pyl_type_has_finalizer 的按 epoch 缓存）。
+static bool gc_nrs_finalizers_pass(VM& vm) {
   GC& g = vm.gc;
-  if (!g.nrs[0]) return;
+  const bool copy = g.copy_allowed != 0;
   bool resurrected = false;
-  uint8_t* p = g.nrs[g.nrs_active];
-  uint8_t* end = p + g.nrs_used[g.nrs_active];
-  while (p < end) {
-    GCObject* o = (GCObject*)p;
-    uint32_t sz = o->size;
-    if (sz < sizeof(GCObject)) break;
-    p += ((size_t)sz + 15u) & ~(size_t)15u;
-    if (o->marked & GC_FORWARDED) continue;
-    if (!g_gc_movable[o->tt]) continue;      // 非移动类型交给 major 预扫
-    if (!gc_is_dying(vm, o, true)) continue;
-    if (!gc_obj_finalize_candidate(vm, o)) continue;
+  auto consider = [&](GCObject* o) {
     bool pushed = finals_push(vm, v_ptrv(o));
     if (pushed) o->marked |= GC_FINALIZED;
     Value nv = gc_resurrect_value(vm, v_ptrv(o));
     if (pushed) g.finals[g.finals_n - 1] = nv;
     resurrected = true;
+  };
+  auto append_copy = [&](GCObject* o) {  // 复活产物：留在 to-space 且未入队才继续登记（重建分支用）
+    if (!(o->marked & GC_FORWARDED)) return;
+    GCObject* nw = (GCObject*)o->next;
+    if (gc_in_nursery_to(vm, nw) && !(nw->marked & GC_FINALIZED))
+      nrs_table_push(vm, &g.nrs_finals, &g.nrs_finals_n, &g.nrs_finals_cap, nw);
+  };
+  if (g.nrs_finals_epoch != vm.type_dict_epoch || g.nrs_finals_epoch == 0) {
+    // 权威全扫：清表重建（旧表可能含已晋升/已死指针，全扫保证不漏）
+    g.nrs_finals_n = 0;
+    uint8_t* p = g.nrs[g.nrs_active];
+    uint8_t* end = p + g.nrs_used[g.nrs_active];
+    while (p < end) {
+      GCObject* o = (GCObject*)p;
+      uint32_t sz = o->size;
+      if (sz < sizeof(GCObject)) break;
+      p += ((size_t)sz + 15u) & ~(size_t)15u;
+      GCObject* tgt = (o->marked & GC_FORWARDED) ? (GCObject*)o->next : o;
+      if (tgt->tt != T_INSTANCE || (tgt->marked & GC_FINALIZED)) continue;
+      Instance* in = (Instance*)tgt;
+      if (!in->type || !pyl_type_has_finalizer(vm, in->type)) continue;
+      if (o->marked & GC_FORWARDED) {
+        if (gc_in_nursery_to(vm, tgt))
+          nrs_table_push(vm, &g.nrs_finals, &g.nrs_finals_n, &g.nrs_finals_cap, tgt);
+      } else if (copy && gc_is_dying(vm, o, true)) {
+        consider(o);
+        append_copy(o);
+      } else {
+        nrs_table_push(vm, &g.nrs_finals, &g.nrs_finals_n, &g.nrs_finals_cap, o);
+      }
+    }
+    g.nrs_finals_epoch = vm.type_dict_epoch;
+    return resurrected;
   }
-  if (resurrected) {
-    propagate_all(vm, false);
-    if (g.copy_allowed) gc_fix_weakref_referents(vm);
-    gc_clear_revived_weakrefs(vm, true);
+#ifdef PYLUA_APICHECK
+  {
+    // 对拍：epoch 未变时 from-space 中每个未入队的候选实例都必须在表内。
+    // 临时用 GC_SEEN（从未消费的调试位）标记表项，扫完清位。
+    if (g.nrs[0] && g.nrs_used[g.nrs_active]) {
+      for (uint32_t i = 0; i < g.nrs_finals_n; i++) {
+        GCObject* o = g.nrs_finals[i];
+        if (!gc_in_nursery_from(vm, o)) {
+          fprintf(stderr, "[apicheck] nrs_finals 表项不在 from-space: %p tt=%u\n",
+                  (void*)o, (unsigned)o->tt);
+          abort();
+        }
+        if (o->marked & GC_SEEN) {
+          fprintf(stderr, "[apicheck] nrs_finals 表项重复: %p\n", (void*)o);
+          abort();
+        }
+        o->marked |= GC_SEEN;
+      }
+      uint8_t* p = g.nrs[g.nrs_active];
+      uint8_t* end = p + g.nrs_used[g.nrs_active];
+      while (p < end) {
+        GCObject* o = (GCObject*)p;
+        uint32_t sz = o->size;
+        if (sz < sizeof(GCObject)) break;
+        p += ((size_t)sz + 15u) & ~(size_t)15u;
+        if (!(o->marked & GC_FORWARDED) && o->tt == T_INSTANCE &&
+            !(o->marked & GC_FINALIZED) && !(o->marked & GC_SEEN)) {
+          Instance* in = (Instance*)o;
+          if (in->type && pyl_type_has_finalizer(vm, in->type)) {
+            fprintf(stderr,
+                    "[apicheck] nrs_finals 漏登: in=%p type=%s dying=%d copy=%u\n",
+                    (void*)o, in->type->name ? in->type->name->data : "?",
+                    (int)gc_is_dying(vm, o, true), (unsigned)g.copy_allowed);
+            abort();
+          }
+        }
+      }
+      for (uint32_t i = 0; i < g.nrs_finals_n; i++)
+        g.nrs_finals[i]->marked &= (uint16_t)~GC_SEEN;
+    }
   }
+#endif
+  uint32_t w = 0;
+  for (uint32_t i = 0; i < g.nrs_finals_n; i++) {
+    GCObject* o = g.nrs_finals[i];
+    if (o->marked & GC_FORWARDED) {
+      GCObject* nw = (GCObject*)o->next;
+      if (gc_in_nursery_to(vm, nw) && !(nw->marked & GC_FINALIZED)) g.nrs_finals[w++] = nw;
+      continue;
+    }
+    if (!copy) {  // 未搬轮：对象原址保留，表项保留
+      g.nrs_finals[w++] = o;
+      continue;
+    }
+    // 复制轮未转发 = 本轮死亡：候选者复活入队；复活副本若仍在 to-space 且未入队则原位保留
+    if (!gc_is_dying(vm, o, true) || !gc_obj_finalize_candidate(vm, o)) continue;
+    consider(o);
+    if (!(o->marked & GC_FORWARDED)) continue;  // 防御：未搬则原址保留（w 处就是 o）
+    GCObject* nw = (GCObject*)o->next;
+    if (gc_in_nursery_to(vm, nw) && !(nw->marked & GC_FINALIZED)) g.nrs_finals[w++] = nw;
+  }
+  g.nrs_finals_n = w;
+  return resurrected;
+}
+
+// 只需在 nursery 收口前抢救"可搬且带 __del__"的实例：非移动幼年/老年代由随后的
+// major 预扫处理（提前加入会改变 __del__/close 的兑现时机，破坏生成器回收语义）。
+static void gc_prepare_finalizers_nursery(VM& vm) {
+  GC& g = vm.gc;
+  if (!g.nrs[0]) return;
+  if (!gc_nrs_finalizers_pass(vm)) return;
+  propagate_all(vm, false);
+  if (g.copy_allowed) gc_fix_weakref_referents(vm);
+  gc_clear_revived_weakrefs(vm, true);
 }
 
 // __del__ 终结预扫（propagate 后 sweep 前，与 gc_clear_weakrefs 同位）。
@@ -1117,11 +1252,11 @@ static void gc_prepare_finalizers(VM& vm, bool minor) {
     resurrected = true;
   };
   for (GCObject* o = g.objects; o && (!minor || !gc_is_old(o)); o = o->next) consider(o);
-  // semispace 驻留者：minor 常态下 from-space 由本轮收口释放；major 时 nursery 也可能非空
-  // （MoveFreeze/no_move 下 gc_minor_impl(full) 只复位颜色、原址保留）。此时 dying 的
-  // __del__ 实例若不在这里复活/入队，sweep_full 会先释放其非搬迁子对象（shape/type/slots），
-  // 下一轮 minor 再按 from-space 扫描并复活该实例时即遍历悬垂指针。故只要 nursery 非空就扫。
-  if (g.nrs[0] && g.nrs_used[g.nrs_active] > 0) {
+  // semispace 驻留者：minor 阶段用侧表（gc_nrs_finalizers_pass，含类型代际变化的保守全扫）；
+  // major 时 nursery 也可能非空（MoveFreeze/no_move 只复位颜色、原址保留），仍走全扫。
+  if (minor) {
+    if (g.nrs[0] && g.nrs_used[g.nrs_active] > 0 && gc_nrs_finalizers_pass(vm)) resurrected = true;
+  } else if (g.nrs[0] && g.nrs_used[g.nrs_active] > 0) {
     uint8_t* p = g.nrs[g.nrs_active];
     uint8_t* end = p + g.nrs_used[g.nrs_active];
     while (p < end) {
@@ -1520,15 +1655,58 @@ static void gc_detach_dead_memviews(VM& vm, bool minor) {
     }
   };
   if (minor && g.nrs[0]) {
-    uint8_t* p = g.nrs[g.nrs_active];
-    uint8_t* end = p + g.nrs_used[g.nrs_active];
-    while (p < end) {
-      GCObject* o = (GCObject*)p;
-      uint32_t sz = o->size;
-      if (sz < sizeof(GCObject)) break;
-      p += ((size_t)sz + 15u) & ~(size_t)15u;
-      if (!(o->marked & GC_FORWARDED) && o->tt == T_MEMVIEW) fix((MemView*)o);
+#ifdef PYLUA_APICHECK
+    // 对拍：from-space 中每个 MemView 都必须在侧表里（GC_SEEN 临时标记，扫完清位）
+    if (g.nrs_used[g.nrs_active]) {
+      for (uint32_t i = 0; i < g.nrs_views_n; i++) {
+        GCObject* o = g.nrs_views[i];
+        if (!gc_in_nursery_from(vm, o)) {
+          fprintf(stderr, "[apicheck] nrs_views 表项不在 from-space: %p tt=%u\n",
+                  (void*)o, (unsigned)o->tt);
+          abort();
+        }
+        if (o->marked & GC_SEEN) {
+          fprintf(stderr, "[apicheck] nrs_views 表项重复: %p\n", (void*)o);
+          abort();
+        }
+        o->marked |= GC_SEEN;
+      }
+      uint8_t* p = g.nrs[g.nrs_active];
+      uint8_t* end = p + g.nrs_used[g.nrs_active];
+      while (p < end) {
+        GCObject* o = (GCObject*)p;
+        uint32_t sz = o->size;
+        if (sz < sizeof(GCObject)) break;
+        p += ((size_t)sz + 15u) & ~(size_t)15u;
+        if (o->tt == T_MEMVIEW && !(o->marked & GC_SEEN)) {
+          fprintf(stderr, "[apicheck] nrs_views 漏登: view=%p forwarded=%d\n",
+                  (void*)o, (int)((o->marked & GC_FORWARDED) != 0));
+          abort();
+        }
+      }
+      for (uint32_t i = 0; i < g.nrs_views_n; i++)
+        g.nrs_views[i]->marked &= (uint16_t)~GC_SEEN;
     }
+#endif
+    // 侧表：存活视图按转发地址重建；copy 轮未转发 = 本轮死亡 → fix（修正/清空 owner）后
+    // 归还导出计数。未搬轮视图原址保留，只做 fix，表项不动。
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < g.nrs_views_n; i++) {
+      GCObject* m = g.nrs_views[i];
+      if (m->marked & GC_FORWARDED) {
+        GCObject* nw = (GCObject*)m->next;
+        if (gc_in_nursery_to(vm, nw)) g.nrs_views[w++] = nw;
+        continue;
+      }
+      fix((MemView*)m);
+      if (g.copy_allowed) {
+        gc_free_memview(vm, m);  // 导出计数归还（owner 已被 fix 指向存活副本或清空）
+        m->marked &= (uint16_t)~GC_NRS_TRACKED;
+      } else {
+        g.nrs_views[w++] = m;
+      }
+    }
+    g.nrs_views_n = w;
   } else if (!minor && g.nrs[0]) {
     // MoveFreeze 下 full minor 无法晋升，major 收尾时 nursery 仍在：views 可能引用即将
     // 被 sweep_full 释放的 objects 链 owner（反向顺序 UAF），同样要在 sweep 前断开。
@@ -1622,6 +1800,9 @@ static void gc_disable_nursery_now(VM& vm) {
   g.nrs_pending_disable = 0;
   g.nrs_resize_status = GCRS_APPLIED;
   g.nrs_resize_reason = GCRR_OFF;
+  g.nrs_payload_n = 0;  // nursery 已空：侧表不应有条目（防御）
+  g.nrs_views_n = 0;
+  g.nrs_finals_n = 0;
   g.resize_count++;
   gc_update_thresholds(vm);
 }
@@ -1645,18 +1826,65 @@ static void gc_nursery_finish(VM& vm) {
     to_used = 0;
   }
   size_t have = 0;
-  uint8_t* p = from;
-  uint8_t* end = p + from_used;
-  while (p < end) {
-    GCObject* o = (GCObject*)p;
-    uint32_t sz = o->size;
-    if (sz < sizeof(GCObject)) break;
-    p += ((size_t)sz + 15u) & ~(size_t)15u;
-    if (!(o->marked & GC_FORWARDED) && g_gc_has_payload[o->tt])
-      gc_free_payload(vm, o);  // 已转发：payload 归副本；无外置载荷：整跳过函数指针分派
+  // 死对象 payload 释放：侧表驱动（只处理"曾在 nursery 分配过外置载荷"的对象），
+  // 替代 from-space 全量扫描。finish 只在 copy_allowed 轮调用：未转发 = 本轮死亡；
+  // 存活项按转发地址重建（GC_NRS_TRACKED 位随复制保留），晋升项出表并清位。
+  // MemView 的导出计数归还走 nrs_views/gc_detach_dead_memviews，不在本表。
+#ifdef PYLUA_APICHECK
+  if (from && from_used) {
+    // 对拍：from-space 中每个有外置载荷的对象都必须在表内（GC_SEEN 临时标记）
+    for (uint32_t i = 0; i < g.nrs_payload_n; i++) {
+      GCObject* o = g.nrs_payload[i];
+      if (!gc_in_nursery_from(vm, o)) {
+        fprintf(stderr, "[apicheck] nrs_payload 表项不在 from-space: %p tt=%u\n",
+                (void*)o, (unsigned)o->tt);
+        abort();
+      }
+      if (!(o->marked & GC_NRS_TRACKED) || (o->marked & GC_SEEN)) {
+        fprintf(stderr, "[apicheck] nrs_payload 表项位异常: %p marked=0x%x\n",
+                (void*)o, (unsigned)o->marked);
+        abort();
+      }
+      o->marked |= GC_SEEN;
+    }
+    uint8_t* vp = from;
+    uint8_t* vend = vp + from_used;
+    while (vp < vend) {
+      GCObject* o = (GCObject*)vp;
+      uint32_t sz = o->size;
+      if (sz < sizeof(GCObject)) break;
+      vp += ((size_t)sz + 15u) & ~(size_t)15u;
+      if (o->tt != T_MEMVIEW && gc_payload_size_of(o) != 0 && !(o->marked & GC_SEEN)) {
+        fprintf(stderr, "[apicheck] nrs_payload 漏登: %p tt=%u payload=%zu\n",
+                (void*)o, (unsigned)o->tt, gc_payload_size_of(o));
+        abort();
+      }
+    }
+    for (uint32_t i = 0; i < g.nrs_payload_n; i++)
+      g.nrs_payload[i]->marked &= (uint16_t)~GC_SEEN;
   }
-  p = to;
-  end = p + to_used;
+#endif
+  {
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < g.nrs_payload_n; i++) {
+      GCObject* o = g.nrs_payload[i];
+      if (o->marked & GC_FORWARDED) {
+        GCObject* nw = (GCObject*)o->next;
+        if (gc_in_nursery_to(vm, nw)) {
+          g.nrs_payload[w++] = nw;  // 存活：表项跟到新址，追踪位随复制保留
+        } else {
+          nw->marked &= (uint16_t)~GC_NRS_TRACKED;  // 晋升：出表（payload 归老年代对象，major 释放）
+        }
+        continue;
+      }
+      if (o->tt != T_MEMVIEW && g_gc_has_payload[o->tt])
+        gc_free_payload(vm, o);  // 未转发 = 死亡（已转发：payload 归副本，上面重建表项）
+      o->marked &= (uint16_t)~GC_NRS_TRACKED;
+    }
+    g.nrs_payload_n = w;
+  }
+  uint8_t* p = to;
+  uint8_t* end = p + to_used;
   while (p < end) {
     GCObject* o = (GCObject*)p;
     uint32_t sz = o->size;
@@ -1761,6 +1989,9 @@ static void gc_nursery_destroy(VM& vm) {
   g.nrs_cap = 0;
   g.nrs_active = 0;
   g.nrs_bytes = 0;
+  g.nrs_payload_n = 0;  // 两片内存即将释放：裸指针侧表整体作废（数组本体 vm_destroy 释放）
+  g.nrs_views_n = 0;
+  g.nrs_finals_n = 0;
 }
 
 static void gc_minor_impl(VM& vm, bool full);
@@ -2626,6 +2857,9 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
         o->tt = (uint8_t)tt;
         o->marked = (uint16_t)(g_white(vm) | AGE_NEW);
         o->uid = ++g.next_uid;
+        // 侧表：MemView 出生登记（死亡视图要在 minor 收口前断开 owner/归还导出计数）
+        if (tt == T_MEMVIEW)
+          nrs_table_push(vm, &g.nrs_views, &g.nrs_views_n, &g.nrs_views_cap, o);
         g.total_bytes += size;
         g.young_bytes += size;
         g.nrs_bytes += size;

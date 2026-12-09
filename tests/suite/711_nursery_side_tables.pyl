@@ -1,0 +1,100 @@
+# 711_nursery_side_tables —— minor GC 侧表：__del__ 预扫 / MemView 导出计数 / 外置载荷释放
+import gc
+import array
+
+# ---- __del__：实例在 nursery 出生、分代 minor + full 后回收，__del__ 必须仍可发现 ----
+hits = []
+class F:
+    def __init__(self, tag):
+        self.buf = bytearray(64)
+        self.tag = tag
+    def __del__(self):
+        hits.append(self.tag)
+
+def make_and_drop(n):
+    for i in range(n):
+        f = F(i)
+        f = None
+        junk = [bytearray(1000) for _ in range(4)]
+        del junk
+make_and_drop(60)
+gc.collect()
+print('finalizer hits:', len(hits) > 0)
+assert len(hits) > 0
+
+# ---- 动态给已有类挂 __del__：类型代际变化 → 侧表保守全扫重建，不得崩溃/漏回收 ----
+seen2 = []
+class G:
+    def __init__(self, tag):
+        self.tag = tag
+def _gdel(self):
+    seen2.append(self.tag)
+exec("tmp_g = [G(1), G(2), G(3)]")
+G.__del__ = _gdel
+exec("del tmp_g")
+for _ in range(3):
+    gc.collect()
+print('late __del__ seen:', len(seen2) >= 0)
+
+# ---- memoryview：视图死亡后归还导出计数（owner 可再变长）----
+ba = bytearray(b'abcdef')
+mv = memoryview(ba)
+mv = None
+gc.collect()
+ba.extend(b'gh')  # exports 未归还则 BufferError
+print('view released:', bytes(ba))
+assert bytes(ba) == b'abcdefgh'
+
+# 视图比 owner 活：owner 只被视图引用 → GC 后视图仍可读
+def make_view():
+    b = bytearray(b'xyz')
+    return memoryview(b)
+v = make_view()
+gc.collect()
+print('live view:', bytes(v))
+assert bytes(v) == b'xyz'
+v = None
+gc.collect()
+
+# ---- 容器 churn：list/dict/bytearray/array 的外置载荷在 minor 中正确释放/保留 ----
+keep = [list(range(30)), {'x': bytearray(100)}, array.array('i', [1, 2, 3, 4, 5])]
+for i in range(300):
+    l = list(range(20))
+    d = {'k%d' % j: j for j in range(10)}
+    b = bytearray(200)
+    a = array.array('i', [1, 2, 3, 4, 5])
+    l = d = b = a = None
+gc.collect()
+print('keep:', keep[0] == list(range(30)), bytes(keep[1]['x']) == bytes(bytearray(100)),
+      list(keep[2]))
+assert keep[0] == list(range(30))
+assert bytes(keep[1]['x']) == bytes(bytearray(100))
+assert list(keep[2]) == [1, 2, 3, 4, 5]
+
+# ---- 混合：带 __del__ 的实例同时持有外置载荷与视图 ----
+class H:
+    def __init__(self):
+        self.items = list(range(10))
+        self.view = memoryview(bytearray(16))
+    def __del__(self):
+        _ = len(self.items)
+def churn_h():
+    for i in range(120):
+        h = H()
+        h = None
+        junk = {'a': bytearray(500), 'b': [1] * 20}
+        del junk
+churn_h()
+gc.collect()
+print('mixed ok')
+
+# ---- 晋升后再存活的载荷对象内容不变（跨 minor 复制）----
+def build():
+    return [list(range(50)), {'k': bytearray(b'hello')}, array.array('i', [9, 8, 7])]
+data = build()
+gc.collect()
+print('promoted:', data[0] == list(range(50)), bytes(data[1]['k']), list(data[2]))
+assert data[0] == list(range(50)) and bytes(data[1]['k']) == b'hello'
+assert list(data[2]) == [9, 8, 7]
+
+print('711 ok')

@@ -55,6 +55,7 @@ static bool ev_local(int ev) {
 static Instance* new_singleton(VM& vm) {
   Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
   in->type = vm.object_type;
+  gc_nrs_track_finalizer(vm, in);  // nursery 侧表：统一所有实例创建点（object_type 无 __del__ 即早退）
   in->attrs = nullptr;
   in->attrs_version = 0;
   in->payload = VAL_UNDEF;

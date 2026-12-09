@@ -66,6 +66,7 @@ void arr_reserve(VM& vm, Array* a, uint32_t need_elems) {
                                             (size_t)nc * isz);
   gc_payload_add(vm, (size_t)(nc - a->cap) * isz);
   a->cap = nc;
+  gc_nrs_track_payload(vm, (GCObject*)a);  // nursery 侧表：首次 data 缓冲（去重位幂等）
 }
 
 static inline int64_t arr_load_i64(const Array* a, uint32_t i) {

@@ -3394,6 +3394,7 @@ static Value payload_new(VM& vm, const SlotDesc* sd, uint32_t args_base, int nar
   if (cls == bt) return payload;
   Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
   in->type = cls;
+  gc_nrs_track_finalizer(vm, in);  // nursery 侧表：载荷子类实例（用户子类可带 __del__）
   in->attrs_version = 0;  // gc_alloc 不清零：字段逐一初始化
   in->attrs = nullptr;
   in->payload = payload;
