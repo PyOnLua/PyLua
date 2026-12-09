@@ -79,16 +79,16 @@ void pyl_inst_materialize(VM& vm, Value obj) {
     for (Shape* s = in->shape; s && s->key && n < SHAPE_MAX_SLOTS; s = s->parent) chain[n++] = s;
     for (uint32_t i = n; i > 0; i--) {
       Shape* s = chain[i - 1];
-      Value v = (in->slots && s->slot < in->slot_cap) ? in->slots[s->slot] : VAL_UNDEF;
+      Value v = (in->slots && s->slot < inst_cap(in)) ? in->slots[s->slot] : VAL_UNDEF;
       if (v != VAL_UNDEF) dict_set_str(vm, d, s->key, v);  // nokeep: 纯字符串键插入，不跑用户代码、不是 GC 点
     }
   }
-  if (in->slots) {
-    gc_payload_sub(vm, (size_t)in->slot_cap * sizeof(Value));
-    gc_block_free(vm, in->slots, (size_t)in->slot_cap * sizeof(Value));
+  if (in->slots && !inst_slots_inline(in)) {  // 内联槽随对象本体，不单独释放
+    gc_payload_sub(vm, (size_t)inst_cap(in) * sizeof(Value));
+    gc_block_free(vm, in->slots, (size_t)inst_cap(in) * sizeof(Value));
   }
   in->slots = nullptr;
-  in->slot_cap = 0;
+  inst_set_cap(in, 0);
   in->shape = nullptr;
   in->attrs = d;
   gc_barrier(vm, (GCObject*)in, v_ptrv(d));

@@ -414,9 +414,10 @@ static inline Value host_try_call(VM& vm, F&& fn) {
 template <typename T>
 static T* self_ptr(VM& vm, uint32_t ab, Type* owner) {
   Instance* in = host_self(vm, vm.co->stack[ab], owner, "native method");
-  if (!in->host || in->host_type != owner)
+  void* h = inst_host(in);
+  if (!h || inst_host_type(in) != owner)
     pyl_error(vm, EXC_TYPE, "missing or mismatched native object handle");
-  return (T*)in->host;
+  return (T*)h;
 }
 
 template <typename T, typename Ret, typename... Args, size_t... I>
@@ -936,21 +937,28 @@ class Engine {
         Engine* eng = cb->eng;
         // self 先校验再构造：非本类实例直接 TypeError
         Instance* in = host_self(vm, vm.co->stack[ab], cb->owner, "__init__");
-        if (in->host_type && in->host_type != cb->owner)
+        Type* ht0 = inst_host_type(in);
+        if (ht0 && ht0 != cb->owner)
           pyl_error(vm, EXC_TYPE, "cannot re-initialize native object with different host type");
         PinGuard pin_self(vm, v_ptrv(in));
         return host_try_call(vm, [&]() -> Value {
           T* obj = construct_at<T, Args...>(vm, ab, std::index_sequence_for<Args...>{});
           eng->own_obj<T>(obj);
           Instance* in2 = (Instance*)v_ptr(pin_self.get());
-          // 首建边屏障（同 pyl_setattr B2）
+          // 首建边屏障（同 pyl_setattr B2）。attrs/shape 共槽：shape 模式实例先物化，
+          // 否则写 attrs 会把 Shape* 当 Dict* 用。
           if (!in2->attrs) {
-            in2->attrs = pyl_new_dict(vm);
-            gc_barrier(vm, (GCObject*)in2, v_ptrv(in2->attrs));
+            if (in2->shape) {
+              pyl_inst_materialize(vm, pin_self.get());
+              in2 = (Instance*)v_ptr(pin_self.get());
+            }
+            if (!in2->attrs) {
+              in2->attrs = pyl_new_dict(vm);
+              gc_barrier(vm, (GCObject*)in2, v_ptrv(in2->attrs));
+            }
           }
-          in2->host = obj;
-          in2->host_type = cb->owner;
-          gc_barrier(vm, (GCObject*)in2, v_ptrv(cb->owner));
+          inst_ensure_ext(vm, in2)->host = obj;  // 宿主指针放扩展块
+          inst_set_host_type(vm, in2, cb->owner);  // 含写屏障
           return VAL_NONE;
         });
       };

@@ -24,7 +24,7 @@ static inline FrameObj* as_frame(Value v) {
 }
 static inline Proto* code_proto(Value v) {
   if (!v_is_ptr(v) || v_ptr(v)->tt != T_INSTANCE) return nullptr;
-  Value pl = ((Instance*)v_ptr(v))->payload;
+  Value pl = inst_payload((Instance*)v_ptr(v));
   if (!v_is_ptr(pl) || v_ptr(pl)->tt != T_PROTO) return nullptr;
   return (Proto*)v_ptr(pl);
 }
@@ -58,9 +58,6 @@ static Instance* new_singleton(VM& vm) {
   gc_nrs_track_finalizer(vm, in);  // nursery 侧表：统一所有实例创建点（object_type 无 __del__ 即早退）
   in->attrs = nullptr;
   in->attrs_version = 0;
-  in->payload = VAL_UNDEF;
-  in->host = nullptr;
-  in->host_type = nullptr;
   return in;
 }
 

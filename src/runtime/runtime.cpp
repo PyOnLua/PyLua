@@ -1633,9 +1633,10 @@ Value pyl_descr_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw, uint8
 static Value descr_self(VM& vm, Value self, uint8_t pk, const char* mname) {
   if (v_is_ptr(self) && v_ptr(self)->tt == T_INSTANCE) {
     Instance* in = (Instance*)v_ptr(self);
-    if (in->type->payload_kind == pk && in->payload != VAL_UNDEF &&
-        v_is_ptr(in->payload) && v_ptr(in->payload)->tt == T_WRAPPER)
-      return in->payload;
+    Value pl = inst_payload(in);
+    if (in->type->payload_kind == pk && pl != VAL_UNDEF &&
+        v_is_ptr(pl) && v_ptr(pl)->tt == T_WRAPPER)
+      return pl;
   } else if (v_is_ptr(self) && v_ptr(self)->tt == T_WRAPPER &&
              ((Wrapper*)v_ptr(self))->kind == wkind_of_pk(pk)) {
     return self;
@@ -1817,9 +1818,7 @@ static Value n_descr_new(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   in->attrs = nullptr;
   w = (Wrapper*)v_ptr(wv);  // gc_alloc 可回收（搬迁）：Wrapper 槽是真相
   w->a = VAL_NONE; w->b = VAL_NONE; w->c = VAL_NONE; w->d = VAL_NONE;
-  in->payload = wv;  // 其间只有分配——不是 GC 点
-  in->host = nullptr;
-  in->host_type = nullptr;
+  inst_set_payload(vm, in, wv);  // 扩展块惰性建（描述符载荷）
   return v_ptrv(in);
 }
 static Value n_descr_init(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
@@ -1880,9 +1879,6 @@ static Value n_object_new(VM& vm, uint32_t args_base, int nargs, Dict*) {
   gc_nrs_track_finalizer(vm, in);  // nursery 侧表：object.__new__ 建的实例
   in->attrs_version = 0;  // gc_alloc 不清零：字段逐一初始化
   in->attrs = nullptr;
-  in->payload = VAL_UNDEF;
-  in->host = nullptr;
-  in->host_type = nullptr;
   return v_ptrv(in);
 }
 
