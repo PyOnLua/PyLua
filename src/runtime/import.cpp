@@ -273,11 +273,12 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
     pyl_error(vm, EXC_IMPORT, "loadlib: symbol '%s' not found in library '%s'",
               sym.c_str(), path.c_str());
   void* vfn = pyl_dylib_sym(lib, "pyl_abi_version");
-  // v2 起门放宽：plugin ≤ host 放行（表尾追加单调向后兼容；与 n_loadlib 同口径）
-  if (vfn && ((int (*)(void))vfn)() > PYL_ABI_VERSION)
+  // v8 是兼容下限：v1–v7 的值语义与句柄语义不兼容；未导出视为 v1。与 n_loadlib 同口径。
+  int pv = vfn ? ((int (*)(void))vfn)() : 1;
+  if (pv < PYL_ABI_MIN_VERSION || pv > PYL_ABI_VERSION)
     pyl_error(vm, EXC_IMPORT,
-              "loadlib: ABI version mismatch in library '%s' (host %d)",
-              path.c_str(), PYL_ABI_VERSION);
+              "loadlib: ABI version mismatch in library '%s' (plugin %d, host %d, min %d)",
+              path.c_str(), pv, PYL_ABI_VERSION, PYL_ABI_MIN_VERSION);
   // 经 loadlib 同一包装路径调用入口（ExtFn 盒 + 保护调用——入口内 raise 照常上抛）
   Value entry = pyl_ext_wrap_entry(vm, fn, nullptr, sym.c_str());
   // 传不钉：entry 只作为被调函数传给 pyl_pcall（入口先压栈成根）

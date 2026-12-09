@@ -3403,6 +3403,7 @@ void rt_register_stdlib(VM& vm) {
     imp->globals = nullptr;
     imp->name = pyl_str_c(vm, "sys.implementation");
     imp->globals = pyl_new_dict(vm);
+    gc_barrier(vm, (GCObject*)imp, v_ptrv(imp->globals));  // 清扫期 Module 出生即 OLD
     dict_set_str(vm, imp->globals, pyl_str_c(vm, "name"), v_ptrv(pyl_str_c(vm, "cpython")));
     dict_set_str(vm, imp->globals, pyl_str_c(vm, "cache_tag"), v_ptrv(pyl_str_c(vm, "cpython-315")));
     Value iv[5] = {pyl_int(vm, 3), pyl_int(vm, 15), pyl_int(vm, 2),
@@ -3422,6 +3423,7 @@ void rt_register_stdlib(VM& vm) {
     fl->globals = nullptr;
     fl->name = pyl_str_c(vm, "sys.flags");
     fl->globals = pyl_new_dict(vm);
+    gc_barrier(vm, (GCObject*)fl, v_ptrv(fl->globals));  // 清扫期 Module 出生即 OLD
     static const char* ZERO_FLAGS[] = {
         "debug", "inspect", "interactive", "optimize", "no_user_site", "no_site",
         "ignore_environment", "verbose", "bytes_warning", "quiet", "isolated",
@@ -3554,6 +3556,7 @@ void rt_register_stdlib(VM& vm) {
     osp->globals = nullptr;
     osp->name = pyl_str_c(vm, "_os.path");
     osp->globals = pyl_new_dict(vm);
+    gc_barrier(vm, (GCObject*)osp, v_ptrv(osp->globals));  // 清扫期 Module 出生即 OLD
     dict_set_str(vm, osp->globals, pyl_str_c(vm, "__name__"), v_ptrv(osp->name));
     // 热小函数（join/basename/dirname/splitext/abspath）与访问文件系统的谓词都在此
     mod_fn(vm, osp, "exists", osp_exists);

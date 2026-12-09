@@ -85,9 +85,11 @@ struct LruSlotRollback {
   int32_t slot;
   uint64_t key_uid;  // 槽位键的稳定身份（Value 跨搬迁可能变址，uid 不随搬移）
   ~LruSlotRollback() {
-    if (c && slot >= 0 && (uint32_t)slot < c->cap &&
+    // 只读 peek：析构可能跑在 pyl_cxx_unwind 里，gc_obj_uid 的表扩容分配会 OOM longjmp。
+    // key_uid==0（键不是指针）时不得按"未登记对象 peek 返回 0"误判。
+    if (c && key_uid && slot >= 0 && (uint32_t)slot < c->cap &&
         v_is_ptr(c->slots[slot].key) &&
-        gc_obj_uid(*vm, v_ptr(c->slots[slot].key)) == key_uid) {
+        gc_obj_uid_peek(*vm, v_ptr(c->slots[slot].key)) == key_uid) {
       c->slots[slot].key = c->slots[slot].val = VAL_UNDEF;
       c->slots[slot].prev = -1;
       c->slots[slot].next = c->free_head;

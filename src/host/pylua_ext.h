@@ -19,6 +19,9 @@
 //   · roots_* 保留为 no-op（句柄本身已是根），旧调用点可继续编译。
 // 布局不再做 struct_size 逐字段探测；旧 .pil 必须按本头重编。
 #define PYL_ABI_VERSION 8
+// 兼容下限：v8 起 pyl_value 改为"立即数或句柄"（旧值语义不兼容），v1–v7 的 .pil 必须按本头
+// 重编，不得加载。loadlib/import 的版本探测统一按 [MIN, VERSION] 闭区间放行。
+#define PYL_ABI_MIN_VERSION 8
 
 // 就绪位（aio_watch / aio_watch_cb 的 mask）
 #define PYL_AIO_READ     1u

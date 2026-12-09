@@ -322,6 +322,30 @@ void mon_frame_pop(VM& vm, CallInfo* ci) {
   }
 }
 
+// 协程回收（GC sweep 回调）专用：失效帧缓存项但不做删除后整理——dict_del 的墓碑守护
+// 可能 rehash 分配，OOM longjmp 会打断 sweep_young/gc_sweep_step，留下 in_minor=1 与
+// 半链状态。墓碑保留到后续正常插入/删除时再整理。
+void mon_frame_pop_dead(VM& vm, CallInfo* ci) {
+  MonitorState* m = vm.mon;
+  if (!m || !m->frame_cache || !ci || ci_mon_id(ci) == 0) return;
+  Value k = pyl_int(vm, (int64_t)ci_mon_id(ci));
+  Value fv;
+  if (!dict_get(vm, m->frame_cache, k, &fv)) return;
+  FrameObj* f = as_frame(fv);
+  if (f) {
+    frame_sync(vm, f);  // 保留最终行号快照
+    f->dead = 1;
+    f->ci = nullptr;
+    f->co = 0;
+    f->proto = nullptr;
+  }
+  dict_del_int_no_rehash(vm, m->frame_cache, (int64_t)ci_mon_id(ci));
+  if (m->frame_cache->elive == 0) {
+    vm.mon_frames = 0;
+    vm.mon_any = vm.mon_active;
+  }
+}
+
 // f_locals：按当前指令偏移从局部变量调试信息重建快照字典（同一名字取覆盖当前偏移的最后一条）
 static Value frame_locals(VM& vm, FrameObj* f) {
   if (!frame_still_live(vm, f) || !f->ci || !f->proto) return v_ptrv(pyl_new_dict(vm));
@@ -817,17 +841,26 @@ static MonitorState* mon_used(VM& vm, int t) {
   return m;
 }
 
+// 增量 GCS_SWEEP 期间：活 Proto 可能还挂在待扫链（sweep_list）上尚未回主链。监控状态
+// 遍历必须两链都走——只扫 objects 会让这些 Proto 的局部事件/禁用位被漏算或漏清。
+template <class F>
+static void for_each_proto_gc(VM& vm, F&& f) {
+  for (GCObject* o = vm.gc.objects; o; o = o->next)
+    if (o->tt == T_PROTO) f((Proto*)o);
+  for (GCObject* o = vm.gc.sweep_list; o; o = o->next)
+    if (o->tt == T_PROTO) f((Proto*)o);
+}
+
 // 重算 active：全局掩码 ∪ 任一 Proto 的局部掩码。保留具体事件位（旧版对局部事件直接置 1，
 // 让"启用了任意事件"看起来所有事件都启用，mon_instruction_head 每条指令都完整 dispatch）。
 static void mon_recompute_active(VM& vm, MonitorState* m) {
   uint32_t mask = 0;
   for (int q = 0; q < MON_TOOL_COUNT; q++) mask |= m->events[q];
-  for (GCObject* o = vm.gc.objects; o; o = o->next) {
-    if (o->tt != T_PROTO) continue;
-    ProtoMon* pm = (ProtoMon*)((Proto*)o)->mon_data;
-    if (!pm) continue;
+  for_each_proto_gc(vm, [&](Proto* p) {
+    ProtoMon* pm = (ProtoMon*)p->mon_data;
+    if (!pm) return;
     for (int q = 0; q < MON_TOOL_COUNT; q++) mask |= pm->local[q];
-  }
+  });
   m->active = mask;
   vm.mon_active = mask ? 1 : 0;
   vm.mon_any = (vm.mon_active || vm.mon_frames) ? 1 : 0;
@@ -835,10 +868,9 @@ static void mon_recompute_active(VM& vm, MonitorState* m) {
 
 // 清某 tool 在所有 Proto 上的本地状态（free/clear_tool_id 时）
 static void mon_clear_tool_local(VM& vm, int t) {
-  for (GCObject* o = vm.gc.objects; o; o = o->next) {
-    if (o->tt != T_PROTO) continue;
-    ProtoMon* pm = (ProtoMon*)((Proto*)o)->mon_data;
-    if (!pm) continue;
+  for_each_proto_gc(vm, [&](Proto* p) {
+    ProtoMon* pm = (ProtoMon*)p->mon_data;
+    if (!pm) return;
     pm->local[t] = 0;
     pm->dis_code[t] = 0;
     // 位图里该 tool 的切片也要清零：tool id 复用后旧 DISABLE 位不得影响新工具
@@ -848,7 +880,7 @@ static void mon_clear_tool_local(VM& vm, int t) {
       size_t len = (size_t)MON_EV_COUNT * bits;
       if (base + len <= pm_bytes(pm->ncode)) memset(pm->dis + base, 0, len);
     }
-  }
+  });
 }
 
 // 3.15 事件集规范化：BRANCH 伪事件展开为 LEFT|RIGHT；C_RETURN/C_RAISE 必须与 CALL 同开
@@ -969,14 +1001,13 @@ static Value mo_set_local_events(VM& vm, uint32_t ab, int nargs, Dict*) {
   return VAL_NONE;
 }
 static Value mo_restart_events(VM& vm, uint32_t, int, Dict*) {
-  // 清空所有 Proto 的 DISABLE 状态（遍历 GC 对象链；此时不执行脚本）
-  for (GCObject* o = vm.gc.objects; o; o = o->next) {
-    if (o->tt != T_PROTO) continue;
-    ProtoMon* pm = (ProtoMon*)((Proto*)o)->mon_data;
-    if (!pm) continue;
+  // 清空所有 Proto 的 DISABLE 状态（两条 GC 链都走；此时不执行脚本）
+  for_each_proto_gc(vm, [&](Proto* p) {
+    ProtoMon* pm = (ProtoMon*)p->mon_data;
+    if (!pm) return;
     memset(pm->dis_code, 0, sizeof(pm->dis_code));
     if (pm->dis) memset(pm->dis, 0, pm_bytes(pm->ncode));
-  }
+  });
   return VAL_NONE;
 }
 static Value mo_get_tool_name(VM& vm, uint32_t ab, int nargs, Dict*) {
@@ -1067,6 +1098,7 @@ void rt_register_monitoring(VM& vm) {
   memset((char*)mon + sizeof(GCObject), 0, sizeof(Module) - sizeof(GCObject));
   mon->name = pyl_str_c(vm, "sys.monitoring");
   mon->globals = pyl_new_dict(vm);
+  gc_barrier(vm, (GCObject*)mon, v_ptrv(mon->globals));  // 清扫期 Module 出生即 OLD
   dict_set_str(vm, sys->globals, pyl_str_c(vm, "monitoring"), v_ptrv(mon));
   mon_fn(vm, mon, "use_tool_id", mo_use_tool);
   mon_fn(vm, mon, "free_tool_id", mo_free_tool);
@@ -1091,6 +1123,7 @@ void rt_register_monitoring(VM& vm) {
     memset((char*)ev + sizeof(GCObject), 0, sizeof(Module) - sizeof(GCObject));
     ev->name = pyl_str_c(vm, "sys.monitoring.events");
     ev->globals = pyl_new_dict(vm);
+    gc_barrier(vm, (GCObject*)ev, v_ptrv(ev->globals));  // 同上：清扫期 Module 出生即 OLD
     dict_set_str(vm, mon->globals, pyl_str_c(vm, "events"), v_ptrv(ev));
     static const char* N[MON_EV_COUNT] = {
         "PY_START", "PY_RESUME", "PY_RETURN", "PY_YIELD", "CALL", "LINE",
