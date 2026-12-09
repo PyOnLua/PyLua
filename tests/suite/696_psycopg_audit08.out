@@ -2,4 +2,5 @@ set True True
 after-finish None None
 params OperationalError
 escape no-error
+row-api ValueError ValueError [] []
 DONE

@@ -200,6 +200,59 @@ static pyl_value res_get_value(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
   return g_pg.getisnull(r->res, row, col) ? PYL_NONE : api->new_bytes(vm, "", 0);
 }
 
+// 一行全部列值 —— 一次跨边界返回 [bytes|None, ...]（脚本层逐格 get_value 的替代）。
+static pyl_value res_get_row(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                             pyl_kw* kw, void* user) {
+  PgRes* r = res_live(api, vm, user);
+  pyl_value out;
+  int row, col, nf;
+  PG_UNUSED(ab, nargs, kw);
+  row = res_arg_index(api, vm, 0, "row_number", res_row_count(r));
+  nf = res_col_count(r);
+  out = api->new_list(vm);
+  for (col = 0; col < nf; col++) {
+    int len = g_pg.getlength(r->res, row, col);
+    if (len)
+      api->list_push(vm, out, api->new_bytes(vm, g_pg.getvalue(r->res, row, col), (size_t)len));
+    else
+      api->list_push(vm, out,
+                     g_pg.getisnull(r->res, row, col) ? PYL_NONE : api->new_bytes(vm, "", 0));
+  }
+  return out;
+}
+
+// 批量取行：get_rows(row_number, count) → [[...], ...]；count<0 或越界取到末尾。
+static pyl_value res_get_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                              pyl_kw* kw, void* user) {
+  PgRes* r = res_live(api, vm, user);
+  pyl_value out, rowv;
+  int nr, nf, row, col;
+  int64_t start, want = -1;
+  PG_UNUSED(ab, nargs, kw);
+  nr = res_row_count(r);
+  start = pg_req_int(api, vm, 0, "row_number");
+  if (start < 0 || start > nr)
+    pg_raise_builtin(api, vm, "ValueError", "row_number %lld out of range (result has %d)",
+                     (long long)start, nr);
+  if (nargs >= 2) want = pg_req_int(api, vm, 1, "count");
+  if (want < 0 || start + want > nr) want = nr - start;
+  nf = res_col_count(r);
+  out = api->new_list(vm);
+  for (row = (int)start; row < (int)start + (int)want; row++) {
+    rowv = api->new_list(vm);
+    for (col = 0; col < nf; col++) {
+      int len = g_pg.getlength(r->res, row, col);
+      if (len)
+        api->list_push(vm, rowv, api->new_bytes(vm, g_pg.getvalue(r->res, row, col), (size_t)len));
+      else
+        api->list_push(vm, rowv,
+                       g_pg.getisnull(r->res, row, col) ? PYL_NONE : api->new_bytes(vm, "", 0));
+    }
+    api->list_push(vm, out, rowv);
+  }
+  return out;
+}
+
 static pyl_value res_set_attributes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                                     pyl_kw* kw, void* user) {
   PgRes* r = res_live(api, vm, user);
@@ -373,6 +426,8 @@ static pyl_value res_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const
   RES_METHOD("clear", res_clear);
   RES_METHOD("error_field", res_error_field);
   RES_METHOD("get_value", res_get_value);
+  RES_METHOD("get_row", res_get_row);
+  RES_METHOD("get_rows", res_get_rows);
   RES_METHOD("set_attributes", res_set_attributes);
   RES_METHOD("fname", res_fname);
   RES_METHOD("ftable", res_ftable);

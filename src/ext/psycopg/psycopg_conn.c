@@ -946,13 +946,14 @@ static pyl_value conn_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, cons
   PgConn* c = (PgConn*)self;
   int live = c && c->conn;
   lpq_conn* conn = live ? c->conn : NULL;
+  size_t nlen = strlen(name);  // 长度预过滤：75 项线性 strcmp 先比长度
 #define CONN_METHOD(n, fn)                                                     \
   do {                                                                         \
-    if (!strcmp(name, n)) return api->new_function(vm, fn, self);              \
+    if ((nlen == sizeof(n) - 1 && !memcmp(name, n, sizeof(n) - 1))) return api->new_function(vm, fn, self);              \
   } while (0)
 #define CONN_BYTES(n, libfn)                                                   \
   do {                                                                         \
-    if (!strcmp(name, n))                                                      \
+    if ((nlen == sizeof(n) - 1 && !memcmp(name, n, sizeof(n) - 1)))                                                      \
       return live ? pg_cstr_bytes(api, vm, g_pg.libfn(conn))                   \
                   : api->new_bytes(vm, "", 0);                                 \
   } while (0)
@@ -1010,50 +1011,50 @@ static pyl_value conn_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, cons
   CONN_METHOD("unescape_bytea", conn_unescape_bytea);
 
   // ---- 只读事实：已 finish 时取 FinishedPGconn 的值 ----
-  if (!strcmp(name, "status"))
+  if ((nlen == sizeof("status") - 1 && !memcmp(name, "status", sizeof("status") - 1)))
     return api->new_int(vm, live ? (int64_t)g_pg.status(conn) : (int64_t)LPQ_CONNECTION_BAD);
-  if (!strcmp(name, "transaction_status"))
+  if ((nlen == sizeof("transaction_status") - 1 && !memcmp(name, "transaction_status", sizeof("transaction_status") - 1)))
     return api->new_int(vm, live ? (int64_t)g_pg.transaction_status(conn)
                                  : (int64_t)LPQ_PQTRANS_UNKNOWN);
-  if (!strcmp(name, "pipeline_status"))
+  if ((nlen == sizeof("pipeline_status") - 1 && !memcmp(name, "pipeline_status", sizeof("pipeline_status") - 1)))
     return api->new_int(vm, (live && g_pg.pipeline_status) ? (int64_t)g_pg.pipeline_status(conn)
                                                            : (int64_t)LPQ_PQ_PIPELINE_OFF);
-  if (!strcmp(name, "error_message"))
+  if ((nlen == sizeof("error_message") - 1 && !memcmp(name, "error_message", sizeof("error_message") - 1)))
     return live ? pg_cstr_bytes(api, vm, g_pg.error_message(conn)) : api->new_bytes(vm, "", 0);
-  if (!strcmp(name, "protocol_version"))
+  if ((nlen == sizeof("protocol_version") - 1 && !memcmp(name, "protocol_version", sizeof("protocol_version") - 1)))
     return api->new_int(vm, live ? (int64_t)g_pg.protocol_version(conn) : 0);
-  if (!strcmp(name, "server_version"))
+  if ((nlen == sizeof("server_version") - 1 && !memcmp(name, "server_version", sizeof("server_version") - 1)))
     return api->new_int(vm, live ? (int64_t)g_pg.server_version(conn) : 0);
-  if (!strcmp(name, "full_protocol_version")) {
+  if ((nlen == sizeof("full_protocol_version") - 1 && !memcmp(name, "full_protocol_version", sizeof("full_protocol_version") - 1))) {
     if (!live) return api->new_int(vm, 0);
     PG_REQUIRE(full_protocol_version, 180000, "PQfullProtocolVersion");
     return api->new_int(vm, (int64_t)g_pg.full_protocol_version(conn));
   }
-  if (!strcmp(name, "backend_pid"))
+  if ((nlen == sizeof("backend_pid") - 1 && !memcmp(name, "backend_pid", sizeof("backend_pid") - 1)))
     return api->new_int(vm, live ? (int64_t)g_pg.backend_pid(conn) : 0);
-  if (!strcmp(name, "socket")) {
+  if ((nlen == sizeof("socket") - 1 && !memcmp(name, "socket", sizeof("socket") - 1))) {
     int rv;
     conn_live(api, vm, c);
     rv = g_pg.socket(conn);
     if (rv == -1) pg_raise_db(api, vm, "OperationalError", "the connection is lost");
     return api->new_int(vm, (int64_t)rv);
   }
-  if (!strcmp(name, "needs_password"))
+  if ((nlen == sizeof("needs_password") - 1 && !memcmp(name, "needs_password", sizeof("needs_password") - 1)))
     return (live && g_pg.connection_needs_password(conn)) ? PYL_TRUE : PYL_FALSE;
-  if (!strcmp(name, "used_password"))
+  if ((nlen == sizeof("used_password") - 1 && !memcmp(name, "used_password", sizeof("used_password") - 1)))
     return (live && g_pg.connection_used_password(conn)) ? PYL_TRUE : PYL_FALSE;
-  if (!strcmp(name, "used_gssapi")) {
+  if ((nlen == sizeof("used_gssapi") - 1 && !memcmp(name, "used_gssapi", sizeof("used_gssapi") - 1))) {
     if (!live) return PYL_FALSE;
     PG_REQUIRE(connection_used_gssapi, 160000, "PQconnectionUsedGSSAPI");
     return g_pg.connection_used_gssapi(conn) ? PYL_TRUE : PYL_FALSE;
   }
-  if (!strcmp(name, "ssl_in_use"))
+  if ((nlen == sizeof("ssl_in_use") - 1 && !memcmp(name, "ssl_in_use", sizeof("ssl_in_use") - 1)))
     return (live && g_pg.ssl_in_use && g_pg.ssl_in_use(conn)) ? PYL_TRUE : PYL_FALSE;
-  if (!strcmp(name, "nonblocking"))
+  if ((nlen == sizeof("nonblocking") - 1 && !memcmp(name, "nonblocking", sizeof("nonblocking") - 1)))
     return api->new_int(vm, live ? (int64_t)g_pg.isnonblocking(conn) : 0);
-  if (!strcmp(name, "notice_handler")) return c ? c->notice_handler : PYL_NONE;
-  if (!strcmp(name, "notify_handler")) return c ? c->notify_handler : PYL_NONE;
-  if (!strcmp(name, "pgconn_ptr"))
+  if ((nlen == sizeof("notice_handler") - 1 && !memcmp(name, "notice_handler", sizeof("notice_handler") - 1))) return c ? c->notice_handler : PYL_NONE;
+  if ((nlen == sizeof("notify_handler") - 1 && !memcmp(name, "notify_handler", sizeof("notify_handler") - 1))) return c ? c->notify_handler : PYL_NONE;
+  if ((nlen == sizeof("pgconn_ptr") - 1 && !memcmp(name, "pgconn_ptr", sizeof("pgconn_ptr") - 1)))
     return live ? api->new_int_u64(vm, (uint64_t)(uintptr_t)conn) : PYL_NONE;
 
   CONN_BYTES("db", db);
@@ -1063,7 +1064,7 @@ static pyl_value conn_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, cons
   CONN_BYTES("port", port);
   CONN_BYTES("tty", tty);
   CONN_BYTES("options", options);
-  if (!strcmp(name, "hostaddr")) {
+  if ((nlen == sizeof("hostaddr") - 1 && !memcmp(name, "hostaddr", sizeof("hostaddr") - 1))) {
     if (!live) return api->new_bytes(vm, "", 0);
     PG_REQUIRE(hostaddr, 120000, "PQhostaddr");
     return pg_cstr_bytes(api, vm, g_pg.hostaddr(conn));

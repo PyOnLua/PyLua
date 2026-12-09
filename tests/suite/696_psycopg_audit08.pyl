@@ -33,4 +33,9 @@ def etype(fn, *args):
 c2 = _psycopg.connect_start(b'host=nonexistent.invalid')
 print('params', etype(c2.exec_params, b'select $1, $2', (b'a', None), [0, 0], [0, 0]))
 print('escape', etype(c2.escape_string, b"a'b"))
+
+# C 层整行/批量取行接口：空结果上只验错误/空返回（行内容需真实服务器）
+res = c2.make_empty_result(1)
+print('row-api', etype(res.get_row, 0), etype(res.get_rows, -1), res.get_rows(0), res.get_rows(0, 5))
+res.clear()
 print('DONE')
