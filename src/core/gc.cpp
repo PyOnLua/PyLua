@@ -459,7 +459,7 @@ static void gc_trav_proto(VM& vm, GCObject* o) {
     for (uint32_t i = 0; i < p->nvarnames; i++)
       gc_mark_obj(vm, &p->varnames[i]);
   if (p->ics)  // 内联缓存槽的 val 是 GC 引用（活槽即根；所有 kind 已 uid/稳定键化，不再看 addr）
-    for (uint32_t i = 0; i < p->ncode; i++) {
+    for (uint32_t i = 0; i < p->ic_n; i++) {
       ICSlot& ic = p->ics[i];
       if (ic.valid != vm.ic_epoch) continue;
       gc_mark_value(vm, &ic.val);
@@ -1773,7 +1773,7 @@ static void gc_clear_all_ics(VM& vm) {
     if (o->tt == T_PROTO) {
       Proto* p = (Proto*)o;
       if (p->ics)
-        for (uint32_t i = 0; i < p->ncode; i++) {
+        for (uint32_t i = 0; i < p->ic_n; i++) {
           p->ics[i].valid = 0;
           p->ics[i].addr = 0;
         }
@@ -2086,18 +2086,25 @@ static void gc_apicheck_ic_values(VM& vm) {
     if (gc_is_dying(vm, o, true)) continue;  // 死 Proto 尚未 sweep：IC 槽不是根，允许悬垂
     Proto* p = (Proto*)o;
     if (!p->ics) continue;
-    for (uint32_t i = 0; i < p->ncode; i++) {
+    for (uint32_t i = 0; i < p->ic_n; i++) {
       ICSlot& ic = p->ics[i];
       if (ic.valid != vm.ic_epoch) continue;
       if (!v_is_ptr(ic.val)) continue;
       GCObject* v = v_ptr(ic.val);
       if (gc_in_nursery_dead(vm, v)) {
-        uint32_t ln = (p->lines && i < p->ncode) ? p->lines[i] : 0;
+        uint32_t pc = 0, ln = 0;  // 紧凑槽号反查 PC（仅 APICHECK 诊断，冷路径）
+        for (uint32_t k = 0; k < p->ncode; k++) {
+          if (p->ic_map && p->ic_map[k] == i) {
+            pc = k;
+            ln = p->lines ? p->lines[k] : 0;
+            break;
+          }
+        }
         fprintf(stderr,
                 "[apicheck] IC stale: proto=%s src=%s pc=%u line=%u kind=%u val=%p\n",
                 p->name ? p->name->data : "?",
                 p->source ? p->source->data : "?",
-                i, ln, (unsigned)ic.kind, (void*)v);
+                pc, ln, (unsigned)ic.kind, (void*)v);
         abort();
       }
     }
@@ -2854,7 +2861,7 @@ static void gc_free_proto(VM& vm, GCObject* o) {  Proto* p = (Proto*)o;
   gc_pf_free(vm, p->code, o); gc_pf_free(vm, p->lines, o); gc_pf_free(vm, p->cols, o);
   gc_pf_free(vm, p->k, o); gc_pf_free(vm, p->protos, o); gc_pf_free(vm, p->upvals, o);
   gc_pf_free(vm, p->param_names, o); gc_pf_free(vm, p->kwonly_names, o);
-  gc_pf_free(vm, p->tryb, o); gc_pf_free(vm, p->ics, o);
+  gc_pf_free(vm, p->tryb, o); gc_pf_free(vm, p->ics, o); gc_pf_free(vm, p->ic_map, o);
   gc_pf_free(vm, p->varnames, o); gc_pf_free(vm, p->localvars, o);
   if (p->mon_data) {
     ProtoMon* pm = (ProtoMon*)p->mon_data;

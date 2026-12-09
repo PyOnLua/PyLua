@@ -227,21 +227,27 @@ struct ICSlot {
 };
 
 struct Proto {
-  GCObject h; Str* name; Str* source; Str* module_name;
-  Instruction* code; uint32_t ncode; uint32_t* lines;
-  uint16_t* cols;   // 指令起始列（诊断；仅源码编译路径，.plc 加载恒 null）
-  Value* k; uint32_t nk;
-  Proto** protos; uint16_t nprotos;
+  // ---- 热字段（解释器每指令/每调用读取）：压缩进前 2 条 64B cache line ----
+  GCObject h;
+  Instruction* code; uint32_t ncode; uint32_t nk;
+  Value* k;
+  ICSlot* ics;               // 紧凑 IC 侧表（懒建；只为 IC 指令分配槽，长度 ic_n）
+  uint16_t* ic_map;          // pc → 紧凑槽号（0xFFFF=无槽；懒建，与 ics 同生命周期）
+  uint32_t ic_n;             // ics 槽数
   UpvalDesc* upvals; uint8_t nupvals;
   Str** param_names; uint8_t nparam_names;
   Str** kwonly_names; uint8_t nkwonly;   // 仅关键字形参名（帧内位于 **kwargs 之后）
   TryBlock* tryb; uint16_t ntry;
-  ICSlot* ics;                    // 内联缓存侧表（懒分配，长度 ncode）
+  Proto** protos; uint16_t nprotos;
   uint8_t numparams; uint8_t ndefaults; uint8_t is_vararg; uint8_t has_kwargs;
   uint8_t maxstack;
   uint8_t nposonly;   // param_names 开头的仅位置形参数（`/` 之前，PEP 570；.plc v12+ 尾段）。占原 maxstack后填充字节里的一个（proto 按 memset 0 建，缺省 0）
   uint8_t pad_[2];
   uint32_t flags;
+  // ---- 冷字段（调试/元数据：traceback、诊断、序列化）----
+  Str* name; Str* source; Str* module_name;
+  uint32_t* lines;
+  uint16_t* cols;   // 指令起始列（诊断；仅源码编译路径，.plc 加载恒 null）
   Str* doc;         // 函数文档串（.plc v8+ 追加段；null=无）
   Str* qualname;    // 限定名（.plc v8+；null=无，如模块 Proto）——GC trav 挂根
   uint32_t first_line;  // def/class 语句行（.plc v8+；0=未知）
@@ -788,18 +794,23 @@ enum Rid : uint8_t {
 };
 
 struct VM {
+  // ================= 热区（解释器每指令/每调用/GC 快判读取）=================
   // 分配器
   void* (*alloc_fn)(void* ud, void* ptr, size_t osize, size_t nsize);
   void* alloc_ud;
-  // 调试热判标志（置顶：指令/调用/返回路径高频读取，与 co/gc 同热缓存线）
+  // 调试热判标志（指令/调用/返回路径高频读取）
   uint8_t mon_active;        // 任一 tool 有全局/局部事件（指令头快判）
   uint8_t mon_frames;        // 帧缓存非空（弹帧失效快判）
   uint8_t mon_any;           // mon_active || mon_frames（调用/返回点合并快判）
+  // IC 代际（每次 IC 命中校验）：与 mon 标志同线，避免被 64KiB 级数组挤到远处
+  uint8_t ic_epoch;              // IC 填充代际（0=空；仅 255 回绕时整体清空，搬迁不再变）
+  uint8_t ic_addr_epoch;         // IC 地址键代际：每次有搬迁的 minor 递增；当前无消费者（防御位）
+  uint32_t type_dict_epoch;
   GC gc;
   // 字符串驻留池
   Str** strtab; uint32_t strtab_cap, strtab_used;
-  // 执行状态
-  Coroutine main_co; Coroutine* co;
+  // 执行状态（co 每指令读）
+  Coroutine* co;
   CallInfo* free_cis;
   Upvalue* open_upvals;
   // 错误通道
@@ -809,55 +820,44 @@ struct VM {
   // 世界
   Dict* builtins;
   Dict* modules;
-  Value compile_roots[256];
-  uint32_t compile_roots_n;
+  // 高频字面名/基础类型（pyl_rstr、构造与调用分派常读）
+  Str* reserved[RID_COUNT];
   Type* prim_types[PK_MAX];
   Dict* method_tables[PK_MAX];   // str/list/dict/tuple/range... 方法表
   Type* exc_types[EXC_KIND_COUNT];
+  Type* frozenset_type;             // frozenset 的 Type 对象（与 set 同 PK_SET）
+  Type* object_type;
   // decimal：当前 Context（T_DECCTX）+ 9 个信号异常类（脚本 decimal.pyl 经_decimal._use_exceptions 注册——值存此保 pyl_arith 隐式 context 路径零 dict 查找；根扫描各挂一行/一圈）
   Value dec_ctx;
   Value dec_exc[9];
-  Type* frozenset_type;             // frozenset 的 Type 对象（与 set 同 PK_SET）
-  Type* object_type;
   FILE* out, *errout;
   FILE* in;
+  // weakref：per-VM 弱引用挂链（gc_clear_weakrefs 遍历；free 钩子摘除）
+  WeakRef* weak_head;
+  Value* weak_pending;              // 待 drain 的 (callback, referent) 对
+  uint32_t weak_pending_n, weak_pending_cap;  // drain 前恒无回收窗口（gc_check/gc_full 入口先 drain）
+  void* prof;
+  // 协程机制（生成器切换常读）
+  ResumeFrame* resume_top;
+  uint32_t native_depth;         // pyl_call 嵌套深度（跨 native yield 守卫）
+  InlineResume* inl_top;
+  uint32_t inl_n;
+  uint32_t call_depth_max;
+  uint32_t cmp_depth;            // pyl_eq / pyl_cmp / pyl_hash 容器递归深度护栏
+                                  // 调用尾闸门据此判定——采样以安全点为节拍，启用期不得跳过
+  // ================= 温区（宿主/诊断/调试/生命周期；非指令级热路径）=================
+  Coroutine main_co;             // 主协程（216B；vm.co 热指针与本体分离）
   void* aio_state;                  // 异步 socket 底座（core/aio.cpp pimpl；per-VM 懒建；vm_destroy 释放）
   uint8_t aio_loop_running;         // v6：事件循环运行标志（aio_running 槽读取）
   PluginObj* ext_self;              // v6：当前分发的插件对象（hooks 分发期设置；落点/异常恢复时清空）
-  void* prof;
   void* zip_state;
   // loadlib：当前插件调用的帧上下文（ext_trampoline 进入时保存旧值并设置、返回时恢复——嵌套"插件→pcall→脚本→插件"自然形成栈式切换；api->arg/nargs/kwarg的数据源。钩子分发（hooks->getattr）不在 trampoline 内——其中禁用这三个 api）
   uint32_t ext_args_base;
   int32_t  ext_nargs;
   Dict*    ext_kw;
   char* script_dir;                 // import 查找序根（sys.path[0] 语义；malloc；spawn 时子 VM 继承）
-  // weakref：per-VM 弱引用挂链（gc_clear_weakrefs 遍历；free 钩子摘除）
-  WeakRef* weak_head;
-  Value* weak_pending;              // 待 drain 的 (callback, referent) 对
-  uint32_t weak_pending_n, weak_pending_cap;  // drain 前恒无回收窗口（gc_check/gc_full 入口先 drain）
-  // 协程机制
-  ResumeFrame* resume_top;
-  uint32_t native_depth;         // pyl_call 嵌套深度（跨 native yield 守卫）
-  InlineResume* inl_top;
-  uint32_t inl_n;
-  InlineResume inl_pool[16];
-  uint32_t call_depth_max;
-  uint32_t cmp_depth;            // pyl_eq / pyl_cmp / pyl_hash 容器递归深度护栏
-                                  // 调用尾闸门据此判定——采样以安全点为节拍，启用期不得跳过
   char scratch[2][96];           // 类型名等临时缓冲
   uint8_t scratch_i;
-  Str* small_int_strs[8208];
-  uint32_t small_int_strs_hi;  // 已用槽上界（-16..8191 缓存；GC 根扫描只扫 [0,hi)）
-  U32Str* small_cp_strs[128];  // 0..127 单码点 u32str 缓存（迭代/下标免分配；GC 根扫描只扫 [0,hi)）
-  uint32_t small_cp_strs_hi;
-  // ASCII 单字符常驻单例（0..127）：迭代/下标/字面量共用同一对象，身份永久稳定（GC 根，永不回收）。
-  // 与 small_cp_strs 同型；pyl_str_new 与 pyl_str_raw 两个创建入口都查此表，避免非规范副本。
-  Str* small_char_strs[128];
-  uint32_t small_char_strs_hi;
-  Str* reserved[RID_COUNT];
-  uint32_t type_dict_epoch;
-  uint8_t ic_epoch;              // IC 填充代际（0=空；仅 255 回绕时整体清空，搬迁不再变）
-  uint8_t ic_addr_epoch;         // IC 地址键代际：每次有搬迁的 minor 递增；当前无消费者（防御位）
   StrBuf tb;                     // traceback 收集缓冲
   StrBuf* active_sbs;         // P1-2：活动 StrBuf 登记链头（异常出口确定性清理）
   JmpCleanup* cxx_cleanups;   // H14：C++ 容器/句柄 longjmp 确定性清理链
@@ -867,7 +867,6 @@ struct VM {
   uint32_t diag_cache_len;
   // IC 侧表分配失败的哑槽：ics_at 每次取用整体清零——valid=0 恒未命中（走慢路径；慢路径回填写入哑槽无害）。
   ICSlot ic_scratch;
-  // ---- 2026-11-24 新增字段置于结构体末尾：保持既有热点字段偏移不变 ----
   // 预置 MemoryError 单例：prelude 异常类就绪后由 rt_run_prelude 建、gc_mark_roots 挂根
   Value mem_err; size_t oom_size;
   // 重入序号：进入脚本执行（pylV_execute）与各回收入口（gc_check/gc_minor/gc_full）时自增。
@@ -876,24 +875,24 @@ struct VM {
   // Coroutine::stack[0, stack_top)（解释器寄存器/实参）或 Coroutine::roots[0, roots_n)
   // （native HandleScope）。GC 只在显式 safepoint 触发（见 gc_safepoint/pyl_gc_poll）。
   // 元类 __call__ 默认实现的一次性跳过标记（typing 轮 3c）
-  Value meta_call_skip;        // VAL_UNDEF = 无
-  // 禁 GC 守卫的登记栈：pauses[0, pause_n)，栈顶是最近进入的守卫。按需分配（第一次 GcPause 才分配），走 vm.alloc_fn（vm_destroy 释放）。放 VM 尾部，理由同上
+  Value meta_call_skip;        // VAL_UNDEF = 无标记
+  // 禁 GC 守卫的登记栈：pauses[0, pause_n)，栈顶是最近进入的守卫。按需分配（第一次 GcPause 才分配），走 vm.alloc_fn（vm_destroy 释放）
   GcPauseRec* pauses; uint32_t pause_n, pause_cap;
   // NotImplemented 单例
   Value not_impl;
-  // ---- 2026-12-02 per-VM 状态（追加于尾部，保持既有字段偏移） ----
+  // ---- per-VM 状态 ----
   uint64_t rng_state;   // random 内核状态（xorshift64*；每 VM 独立）
   void* ext_states;     // 插件私有状态链（.pil 经 api->vm_state_get/set；vm_destroy 释放）
   uint32_t recursion_limit;  // sys.get/setrecursionlimit（记录用；栈上限仍由 PYL_MAX_STACK 把守）
   Value last_exc;            // 最近一次被捕获的异常（sys.exc_info / traceback 现状快照）
   int exit_code;             // 未捕获 SystemExit 的退出码（pyl_run_function 设置）
   uint8_t exit_requested;    // 1 = 本次顶层运行因未捕获 SystemExit 结束（REPL 据此退出）
-  // ---- 调试体系（2026-12-04）：监控状态（懒建；GC 对象 T_MONITOR） ----
+  // ---- 调试体系：监控状态（懒建；GC 对象 T_MONITOR） ----
   MonitorState* mon;
   uint8_t mon_reraise;       // 下一条 RAISE 落点按 RERAISE 事件分发（RERAISE 指令置位）
   uint32_t mon_next_id;      // 调试帧 id 分配器（帧缓存的稳定键）
   uint8_t mon_throw;         // 下一次异常落点按 PY_THROW 分发（生成器 throw/close 注入）
-  // ---- ABI v5（2026-12-04）：插件对象类型身份与 GC mark ----
+  // ---- ABI v5：插件对象类型身份与 GC mark ----
   PluginTypeNode* plugin_types;   // per-VM 插件类型缓存链（runtime.cpp 建；gc_mark_roots 挂根；vm_destroy 释放节点）
   PluginObj* plugin_mark_head;    // 带 mark 钩子的 T_PLUGIN 链（minor 强制重扫；free 时摘除）
   // ---- ABI v7 插件根作用域（roots_mark/push/release）----
@@ -922,6 +921,18 @@ struct VM {
   // 空元组单例：`()` / `pyl_new_tuple(vm, nullptr, 0)` / OP_NEWTUPLE 0 共用同一只读对象
   // （CPython 同型）。old 出生（永不搬迁）：C 侧裸指针稳定，GC 根扫描挂根。
   Tuple* empty_tuple;
+  // ================= 冷区（大数组置于尾部：避免把热字段挤出早期 cache line）=================
+  Value compile_roots[256];
+  uint32_t compile_roots_n;
+  InlineResume inl_pool[16];
+  Str* small_int_strs[8208];
+  uint32_t small_int_strs_hi;  // 已用槽上界（-16..8191 缓存；GC 根扫描只扫 [0,hi)）
+  U32Str* small_cp_strs[128];  // 0..127 单码点 u32str 缓存（迭代/下标免分配；GC 根扫描只扫 [0,hi)）
+  uint32_t small_cp_strs_hi;
+  // ASCII 单字符常驻单例（0..127）：迭代/下标/字面量共用同一对象，身份永久稳定（GC 根，永不回收）。
+  // 与 small_cp_strs 同型；pyl_str_new 与 pyl_str_raw 两个创建入口都查此表，避免非规范副本。
+  Str* small_char_strs[128];
+  uint32_t small_char_strs_hi;
 };
 
 // ---- 核心 API（对象构造 / 值语义） ----

@@ -73,13 +73,35 @@ bool pyl_diag_extract_line(const char* buf, uint32_t len, uint32_t line,
 }
 
 // ---------------- 内联缓存（技术方案 §5.3） ----
-// 侧表懒分配（Proto.ics，长 ncode）
-static ICSlot* ics_alloc(VM& vm, Proto* p) {
-  ICSlot* t = (ICSlot*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (size_t)p->ncode * sizeof(ICSlot));
-  if (t) {
-    memset(t, 0, (size_t)p->ncode * sizeof(ICSlot));
-    p->ics = t;
+// IC 指令白名单：与 ics_at 的调用点一一对应（GETGLOBAL/GETFIELD/SETFIELD/SELF/CALL）。
+// 其余指令（MOVE/LOADI/算术/跳转…）不分配槽——旧版按 ncode×48B 全量分配，绝大多数槽永远空置。
+static inline bool ic_opcode(Op op) {
+  switch (op) {
+    case OP_GETGLOBAL: case OP_GETFIELD: case OP_SETFIELD: case OP_SELF: case OP_CALL:
+      return true;
+    default: return false;
   }
+}
+// 侧表懒分配：pc→紧凑槽号映射（uint16 足够：单 Proto 的 IC 指令数远小于 65535）+ 紧凑槽数组。
+static ICSlot* ics_alloc(VM& vm, Proto* p) {
+  uint16_t* map = (uint16_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
+                                         (size_t)p->ncode * sizeof(uint16_t));
+  if (!map) return nullptr;
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < p->ncode; i++)
+    map[i] = ic_opcode((Op)(p->code[i] & 0x7F)) ? (uint16_t)n++ : 0xFFFF;
+  ICSlot* t = nullptr;
+  if (n) {
+    t = (ICSlot*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (size_t)n * sizeof(ICSlot));
+    if (!t) {
+      vm.alloc_fn(vm.alloc_ud, map, 0, 0);
+      return nullptr;
+    }
+    memset(t, 0, (size_t)n * sizeof(ICSlot));
+  }
+  p->ic_map = map;
+  p->ic_n = n;
+  p->ics = t;
   return t;
 }
 // 热路径保持精简（每条带 IC 的指令都取槽），冷路径拆出不内联。
@@ -103,12 +125,20 @@ static inline uintptr_t ic_shape_key(const Instance* in) {
                    : ic_uid_key((const GCObject*)in->type);
 }
 static __attribute__((always_inline)) inline ICSlot* ics_at(VM& vm, Proto* p, uint32_t pcidx) {
-  ICSlot* t = p->ics ? p->ics : ics_alloc(vm, p);
-  if (!t) {
+  if (!p->ic_map && !ics_alloc(vm, p)) {
     vm.ic_scratch = ICSlot{};
     return &vm.ic_scratch;
   }
-  return &t[pcidx];
+  if (__builtin_expect(pcidx >= p->ncode, 0)) {  // crafted 字节码防御
+    vm.ic_scratch = ICSlot{};
+    return &vm.ic_scratch;
+  }
+  uint16_t s = p->ic_map[pcidx];
+  if (s >= p->ic_n) {  // 非 IC 指令（不应到达；哑槽恒未命中）
+    vm.ic_scratch = ICSlot{};
+    return &vm.ic_scratch;
+  }
+  return &p->ics[s];
 }
 
 // ---------------- 活动 StrBuf 登记链 ----
