@@ -1,0 +1,114 @@
+# 708_gc_vm_optimizations —— 空元组单例 / list·tuple 直迭代 / 默认参数快路径 回归
+import gc
+
+# ---- 空元组单例：所有零元组构造路径同一身份 ----
+e = ()
+print('empty:', e, len(e), e is (), tuple() is e, tuple([]) is e, () == ())
+assert e is ()
+assert tuple() is e and tuple([]) is e and tuple(iter([])) is e
+assert e == () and hash(e) == hash(())
+
+d = {e: 1}
+d[()] = 2
+print('empty key:', len(d), d[()])
+assert len(d) == 1 and d[()] == 2
+
+# 空元组跨 GC 身份稳定（old 出生 + 根挂）：收集后仍是同一对象
+gc.collect()
+print('empty after gc:', tuple() is e)
+assert tuple() is e
+
+# ---- for x in list/tuple：直迭代路径语义（含循环中修改 list）----
+a = [1, 2, 3]
+out = []
+for x in a:
+    out.append(x)
+    if x == 1:
+        a.append(4)
+print('list iterate mutate:', out)
+assert out == [1, 2, 3, 4]
+
+b = [1, 2, 3]
+out2 = []
+for x in b:
+    out2.append(x)
+    if x == 1:
+        del b[1:]
+print('list iterate shrink:', out2)
+assert out2 == [1]
+
+t = (10, 20, 30)
+acc = 0
+for x in t:
+    acc += x
+print('tuple iterate:', acc)
+assert acc == 60
+
+nested = [(1, 2), (3, 4)]
+s = 0
+for p in nested:
+    for q in p:
+        s += q
+print('nested iterate:', s)
+assert s == 10
+
+# 通用迭代器路径不受影响（range/str/生成器/自定义 __next__）
+assert list(range(3)) == [0, 1, 2]
+assert ''.join(str(c) for c in 'abc') == 'abc'
+def gen():
+    yield 1
+    yield 2
+assert sum(gen()) == 3
+class Counter:
+    def __init__(self):
+        self.n = 0
+    def __iter__(self):
+        return self
+    def __next__(self):
+        self.n += 1
+        if self.n > 3:
+            raise StopIteration
+        return self.n
+assert list(Counter()) == [1, 2, 3]
+print('generic iterators ok')
+
+# ---- bind_args：默认值存在但位置实参给全 → 快路径；缺省/关键字 → 慢路径 ----
+def f(a, b=2, c=3):
+    return (a, b, c)
+print('defaults:', f(1), f(1, 20), f(1, 20, 30), f(1, b=5), f(a=1))
+assert f(1) == (1, 2, 3)
+assert f(1, 20) == (1, 20, 3)
+assert f(1, 20, 30) == (1, 20, 30)
+assert f(1, b=5) == (1, 5, 3)
+assert f(a=1) == (1, 2, 3)
+
+def g(a, b=2, *, c=3):
+    return a + b + c
+assert g(1) == 6 and g(1, 2) == 6 and g(1, c=10) == 13
+
+# 缺省时默认值仍在调用期求值（本引擎口径：默认表达式每缺省一次求值一次）
+calls2 = []
+def mk2():
+    calls2.append(1)
+    return 5
+def h(x, y=mk2()):
+    return x + y
+assert h(1) == 6 and len(calls2) == 1
+assert h(1, 2) == 3 and len(calls2) == 1  # 位置实参给全：默认值不求值（快路径）
+
+def mk():
+    return 7
+def k(a, b=mk()):
+    return a + b
+assert k(1) == 8 and k(1, 2) == 3
+
+# 带默认值的位置参数不足仍报错
+try:
+    f(1, 2, 3, 4)
+    too_many = False
+except TypeError:
+    too_many = True
+print('too many args:', too_many)
+assert too_many
+
+print('708 ok')

@@ -1544,9 +1544,9 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
               nargs, nargs == 1 ? "was" : "were");
 
   uint32_t np = nargs < params ? nargs : params;
-  // 快路径：实参恰等于位置形参，无默认/可变/仅关键字——实参已在槽位，零拷贝。带关键字实参时不走
-  if (nargs == params && !kw && !p->is_vararg && !p->has_kwargs && p->nkwonly == 0 &&
-      (!fn->defaults || fn->defaults->size == 0)) {
+  // 快路径：实参恰等于位置形参，无关键字/可变/仅关键字——实参已在槽位，零拷贝。
+  // 有默认值也不影响：位置实参已给全，默认值本就不会被取用（旧版在此多退一次慢路径）。
+  if (nargs == params && !kw && !p->is_vararg && !p->has_kwargs && p->nkwonly == 0) {
     for (uint32_t i = params; i < p->maxstack; i++) co->stack[fb + i] = VAL_UNDEF;
     return;
   }
@@ -3530,6 +3530,10 @@ enter_loop:;
     }
     VM_CASE(NEWTUPLE) {
       uint32_t n = i_b(inst);
+      if (n == 0 && vm.empty_tuple) {  // 空元组单例：零分配、无重入
+        R(i_a(inst)) = v_ptrv(vm.empty_tuple);
+        continue;
+      }
       // 分配不搬栈；源与写回经恒稳 vm.co->ci 取（B 轨同型，CLOSURE 先例）
       Tuple* t = (Tuple*)gc_alloc_tmp(vm, T_TUPLE, sizeof(Tuple) + n * sizeof(Value));
       t->len = n; t->hash_ok = 0; t->hash = 0;
@@ -4516,6 +4520,41 @@ enter_loop:;
               VM_BREAK();
             }
             // 耗尽：落入下方通用路径（保持单一出口——JMP exit 协议不变）
+          } else if (v_is_ptr(it->src)) {
+            // 内联直迭代：list/tuple 逐元素读取（免每步跨 TU pyl_iternext + 函数指针分派）。
+            // 语义与 iter_builtin_next 逐条对齐：list 按下标/当前 size（无 mutation 检查）、tuple 同型。
+            GCObject* src = v_ptr(it->src);
+            if (src->tt == T_LIST || src->tt == T_TUPLE) {
+              Value ev;
+              int64_t n = 0, pos = it->pos;
+              bool have = false;
+              if (src->tt == T_LIST) {
+                List* l = (List*)src;
+                n = (int64_t)l->size;
+                if (pos < n) { ev = l->items[pos]; have = true; }
+              } else {
+                Tuple* t = (Tuple*)src;
+                n = (int64_t)t->len;
+                if (pos < n) { ev = t->items[pos]; have = true; }
+              }
+              if (have) {
+                it->pos = pos + 1;
+                R(_b) = ev;  // 纯寄存器写：无分配/无重入（items 读取在 GC 点之前）
+                if (__builtin_expect(vm.mon_active != 0, 0))  // 循环体方向分支（跳过 exit JMP）
+                  mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
+                                   (uint32_t)(pc + 1 - proto->code), false);
+                pc += 1;
+                // 回边 GC 轮询（与 FORLOOP 数值快路径同律：热循环唯一安全点）
+                if (__builtin_expect(vm.gc.oom_pending || vm.gc.stress ||
+                                     vm.gc.young_bytes > vm.gc.minor_threshold, 0)) {
+                  gc_safepoint_blocked(vm);
+                  base = vm.co->ci->base;
+                  proto = vm.co->ci->proto;
+                }
+                VM_BREAK();
+              }
+            }
+            // 非 list/tuple 或耗尽：落入下方通用路径
           }
         }
       }
