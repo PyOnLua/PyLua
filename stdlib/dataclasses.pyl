@@ -34,12 +34,35 @@ class _MISSING_TYPE:
 MISSING = _MISSING_TYPE()
 
 class field:
-    """字段描述标记（类体占位）：default / default_factory。"""
-    def __init__(self, default=MISSING, default_factory=MISSING):
+    """字段描述标记（类体占位）：default / default_factory / init / repr /
+    compare / kw_only / metadata。"""
+    def __init__(self, default=MISSING, default_factory=MISSING, *, init=True,
+                 repr=True, compare=True, kw_only=False, metadata=None):
         self.default = default
         self.default_factory = default_factory
+        self.init = init
+        self.repr = repr
+        self.compare = compare
+        self.kw_only = kw_only
+        self.metadata = metadata if metadata is not None else {}
 
-def dataclass(cls):
+
+class FrozenInstanceError(AttributeError):
+    pass
+
+
+def dataclass(cls=None, *, init=True, repr=True, eq=True, order=False,
+              frozen=False, slots=False, kw_only=False):
+    """@dataclass 与 @dataclass(...) 两种形式；选项按 CPython 子集实现。
+    slots 仅记录 __slots__（类已创建，真实槽位由 VM 布局决定——占位语义）。"""
+    def wrap(c):
+        return _dataclass_impl(c, init, repr, eq, order, frozen, slots, kw_only)
+    if cls is None:
+        return wrap
+    return wrap(cls)
+
+
+def _dataclass_impl(cls, do_init, do_repr, do_eq, do_order, frozen, slots, kw_only):
     ann = {}
     for base in reversed(cls.__mro__):
         if base is cls:
@@ -55,11 +78,27 @@ def dataclass(cls):
         raise ValueError(cls.__name__ + ': dataclass requires annotated fields')
     _REGISTRY[cls.__name__] = cls
     cls.__dataclass_fields__ = fields
-    cls.__match_args__ = tuple(fields)   # match 位置模式：字段序即位置序
     _nm = cls.__name__
+
+    def _marker(f):
+        return getattr(cls, f, MISSING)
+
+    def _fopt(f, name, default):
+        m = _marker(f)
+        return getattr(m, name) if isinstance(m, field) else default
+
+    pos_fields = []
+    for f in fields:
+        if not _fopt(f, 'init', True):
+            continue
+        if kw_only or _fopt(f, 'kw_only', False):
+            continue
+        pos_fields.append(f)
+    cls.__match_args__ = tuple(pos_fields)
+
     seen_default = False
     for f in fields:  # CPython：装饰期拒绝可变默认 + 默认字段后跟必填字段
-        dv = getattr(cls, f, MISSING)
+        dv = _marker(f)
         has_default = False
         if isinstance(dv, field):
             if dv.default is not MISSING or dv.default_factory is not MISSING:
@@ -80,49 +119,86 @@ def dataclass(cls):
             raise TypeError(_nm + ': non-default argument ' + repr(f) +
                             ' follows default argument')
 
+    setter = object.__setattr__ if frozen else setattr
+
     def __init__(self, *args, **kw):
-        if len(args) > len(fields):
-            raise TypeError(_nm + '() takes ' + str(len(fields)) + ' positional arguments but ' + str(len(args)) + ' were given')
+        if len(args) > len(pos_fields):
+            raise TypeError(_nm + '() takes ' + str(len(pos_fields)) +
+                            ' positional arguments but ' + str(len(args)) +
+                            ' were given')
         given = {}
         for i in range(len(args)):
-            given[fields[i]] = args[i]
+            given[pos_fields[i]] = args[i]
         for k in kw:
-            if k not in ann:
-                raise TypeError(_nm + '() got an unexpected keyword argument ' + repr(k))
-            if k in given:  # 位置 + 关键字重复（旧版静默覆盖）
-                raise TypeError(_nm + '() got multiple values for argument ' + repr(k))
+            if k not in ann or not _fopt(k, 'init', True):
+                raise TypeError(_nm + '() got an unexpected keyword argument ' +
+                                repr(k))
+            if k in given:  # 位置 + 关键字重复
+                raise TypeError(_nm + '() got multiple values for argument ' +
+                                repr(k))
             given[k] = kw[k]
         for f in fields:
             if f in given:
-                setattr(self, f, given[f])
+                setter(self, f, given[f])
                 continue
-            if hasattr(cls, f):   # 类体默认 / field 标记
-                d = getattr(cls, f)
+            d = _marker(f)
+            if not _fopt(f, 'init', True):
+                # init=False：有默认则写入，否则留给用户后续赋值
                 if isinstance(d, field):
                     if d.default_factory is not MISSING:
-                        setattr(self, f, d.default_factory())
+                        setter(self, f, d.default_factory())
                     elif d.default is not MISSING:
-                        setattr(self, f, d.default)
-                    else:
-                        raise TypeError(_nm + '() missing required argument: ' + repr(f))
+                        setter(self, f, d.default)
+                elif d is not MISSING:
+                    setter(self, f, d)
+                continue
+            if isinstance(d, field):
+                if d.default_factory is not MISSING:
+                    setter(self, f, d.default_factory())
+                elif d.default is not MISSING:
+                    setter(self, f, d.default)
                 else:
-                    setattr(self, f, d)
+                    raise TypeError(_nm + '() missing required argument: ' +
+                                    repr(f))
+            elif d is not MISSING:
+                setter(self, f, d)
             else:
                 raise TypeError(_nm + '() missing required argument: ' + repr(f))
 
     def __repr__(self):
         parts = []
         for f in fields:
-            parts.append(f + '=' + repr(getattr(self, f)))
+            if _fopt(f, 'repr', True):
+                parts.append(f + '=' + repr(getattr(self, f)))
         return _nm + '(' + ', '.join(parts) + ')'
+
+    def _cmp_tuple(self):
+        return tuple(getattr(self, f) for f in fields if _fopt(f, 'compare', True))
 
     def __eq__(self, other):
         if type(self) is not type(other):
             return False
-        for f in fields:
-            if getattr(self, f) != getattr(other, f):
-                return False
-        return True
+        return self._cmp_tuple() == other._cmp_tuple()
+
+    def __lt__(self, other):
+        if type(self) is not type(other):
+            return NotImplemented
+        return self._cmp_tuple() < other._cmp_tuple()
+
+    def __le__(self, other):
+        if type(self) is not type(other):
+            return NotImplemented
+        return self._cmp_tuple() <= other._cmp_tuple()
+
+    def __gt__(self, other):
+        if type(self) is not type(other):
+            return NotImplemented
+        return self._cmp_tuple() > other._cmp_tuple()
+
+    def __ge__(self, other):
+        if type(self) is not type(other):
+            return NotImplemented
+        return self._cmp_tuple() >= other._cmp_tuple()
 
     def __json__(self):
         return asdict(self)
@@ -130,14 +206,34 @@ def dataclass(cls):
     def to_json(self, **kw):
         return _json.dumps(asdict(self), **kw)
 
-    if '__init__' not in cls.__dict__:
+    if do_init and '__init__' not in cls.__dict__:
         cls.__init__ = __init__
-    if '__repr__' not in cls.__dict__:
+    if do_repr and '__repr__' not in cls.__dict__:
         cls.__repr__ = __repr__
-    if '__eq__' not in cls.__dict__:
+    if do_eq and '__eq__' not in cls.__dict__:
+        cls._cmp_tuple = _cmp_tuple
         cls.__eq__ = __eq__
         if '__hash__' not in cls.__dict__:
-            cls.__hash__ = None  # eq 但未显式定义 hash：不可哈希（CPython dataclass 同）
+            if frozen:
+                cls.__hash__ = lambda self: hash(self._cmp_tuple())
+            else:
+                cls.__hash__ = None  # eq 但未显式定义 hash：不可哈希
+    if do_order and '__lt__' not in cls.__dict__:
+        if '_cmp_tuple' not in cls.__dict__:
+            cls._cmp_tuple = _cmp_tuple
+        cls.__lt__ = __lt__
+        cls.__le__ = __le__
+        cls.__gt__ = __gt__
+        cls.__ge__ = __ge__
+    if frozen:
+        def __setattr__(self, name, value):
+            raise FrozenInstanceError(_nm + ' instance is frozen')
+        def __delattr__(self, name):
+            raise FrozenInstanceError(_nm + ' instance is frozen')
+        cls.__setattr__ = __setattr__
+        cls.__delattr__ = __delattr__
+    if slots:
+        cls.__slots__ = tuple(fields)  # 占位：VM 实例仍用属性字典
     cls.__json__ = __json__
     cls.to_json = to_json
     cls.from_json = classmethod(_cls_from_json)

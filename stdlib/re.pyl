@@ -105,8 +105,18 @@ def _strip_verbose(pattern):
     return ''.join(out)
 
 
+def _base_str(s):
+    """str/bytes 子类 → 基类实例（原生引擎只认精确类型；CPython 接受子类）。"""
+    if isinstance(s, str) and type(s) is not str:
+        return str(s)
+    if isinstance(s, bytes) and type(s) is not bytes:
+        return bytes(s)
+    return s
+
+
 # module-level compatibility functions
 def _compile(pattern, flags):
+    pattern = _base_str(pattern)
     if type(pattern) is Pattern:
         if flags:
             raise ValueError(
@@ -140,26 +150,26 @@ def _compile(pattern, flags):
 def match(pattern, string, flags=0):
     "Try to apply the pattern at the start of the string, returning\n" \
     "a Match object, or None if no match was found."
-    return _compile(pattern, flags).match(string)
+    return _compile(pattern, flags).match(_base_str(string))
 
 
 def fullmatch(pattern, string, flags=0):
     "Try to apply the pattern to all of the string, returning\n" \
     "a Match object, or None if no match was found."
-    return _compile(pattern, flags).fullmatch(string)
+    return _compile(pattern, flags).fullmatch(_base_str(string))
 
 
 def search(pattern, string, flags=0):
     "Scan the string looking for a match to the pattern, returning\n" \
     "a Match object, or None if no match was found."
-    return _compile(pattern, flags).search(string)
+    return _compile(pattern, flags).search(_base_str(string))
 
 
 def sub(pattern, repl, string, count=0, flags=0):
     "Return the string obtained by replacing the leftmost\n" \
     "non-overlapping occurrences of the pattern in string by the\n" \
     "replacement repl."
-    return _compile(pattern, flags).sub(repl, string, count)
+    return _compile(pattern, flags).sub(_base_str(repl), _base_str(string), count)
 
 
 def subn(pattern, repl, string, count=0, flags=0):
@@ -167,16 +177,16 @@ def subn(pattern, repl, string, count=0, flags=0):
     if count < 0:
         return string, 0  # CPython 3.15：负数视为零次替换（0 才是全部）
     pat = _compile(pattern, flags)
-    n = len(pat.findall(string))
+    n = len(pat.findall(_base_str(string)))
     if count and n > count:
         n = count
-    return _compile(pattern, flags).sub(repl, string, count), n
+    return _compile(pattern, flags).sub(_base_str(repl), _base_str(string), count), n
 
 
 def split(pattern, string, maxsplit=0, flags=0):
     "Split the source string by the occurrences of the pattern,\n" \
     "returning a list containing the resulting substrings."
-    return _compile(pattern, flags).split(string, maxsplit)
+    return _compile(pattern, flags).split(_base_str(string), maxsplit)
 
 
 def findall(pattern, string, flags=0):
@@ -185,13 +195,13 @@ def findall(pattern, string, flags=0):
     "If one or more groups are present in the pattern, return a\n" \
     "list of groups; this will be a list of tuples if the pattern\n" \
     "has more than one group."
-    return _compile(pattern, flags).findall(string)
+    return _compile(pattern, flags).findall(_base_str(string))
 
 
 def finditer(pattern, string, flags=0):
     "Return an iterator over all non-overlapping matches in the\n" \
     "string.  For each match, the iterator returns a Match object."
-    return _compile(pattern, flags).finditer(string)
+    return _compile(pattern, flags).finditer(_base_str(string))
 
 
 def compile(pattern, flags=0):

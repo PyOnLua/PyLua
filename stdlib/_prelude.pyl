@@ -628,12 +628,24 @@ def __generic_orig_bases__(cls, type_params):
 # ---- 类型别名对象（type X = 值 / type X[T] = 值，PEP 695）----
 # 编译器脱糖为 X = __type_alias__('X', 右值 thunk, (T, …))。右值惰性：首次取 __value__ 才求值并缓存
 # （求值抛错则不缓存，下次重试——CPython 同）。下标（X[int]）、并集（X | int）等随 typing 移植（阶段 8）
+class __AliasThunk__:
+    """编译器 type X = ... 的右值惰性 thunk 标记（公开 TypeAliasType(name, value)
+    的第二参是值本身，不能当函数调用）。"""
+    def __init__(self, fn):
+        self.fn = fn
+
+
 class __TypeAliasType__:
     def __init__(self, name, value_thunk, qualname=None, type_params=()):
         self.__name__ = name
         self.__qualname__ = qualname if qualname is not None else name
-        self._thunk = value_thunk
-        self._value = __NoDefault__
+        if isinstance(value_thunk, __AliasThunk__):
+            self._thunk = value_thunk.fn
+            self._value = __NoDefault__
+        else:
+            # 公开构造 TypeAliasType(name, value)：value 是已求值对象
+            self._thunk = None
+            self._value = value_thunk
         self.__type_params__ = type_params
 
     def evaluate_value(self):
@@ -675,7 +687,7 @@ class __TypeAliasType__:
 
 
 def __type_alias__(name, value_thunk, qualname=None, type_params=()):
-    a = __TypeAliasType__(name, value_thunk, qualname, type_params)
+    a = __TypeAliasType__(name, __AliasThunk__(value_thunk), qualname, type_params)
     a.__module__ = value_thunk.__module__
     return a
 

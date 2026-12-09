@@ -263,6 +263,89 @@ class Path:
     def stat(self, follow_symlinks=True):
         return os.stat(self._s)
 
+    def is_symlink(self):
+        return os.path.islink(self._s)
+
+    def _filetype(self):
+        return os.stat(self._s).st_mode & 0o170000
+
+    def is_fifo(self):
+        return self._filetype() == 0o010000
+
+    def is_socket(self):
+        return self._filetype() == 0o140000
+
+    def is_block_device(self):
+        return self._filetype() == 0o060000
+
+    def is_char_device(self):
+        return self._filetype() == 0o020000
+
+    def samefile(self, other):
+        try:
+            return os.path.samefile(self._s, str(other))
+        except (AttributeError, OSError):
+            return os.path.normcase(os.path.realpath(self._s)) == \
+                os.path.normcase(os.path.realpath(str(other)))
+
+    def absolute(self):
+        return Path(os.path.abspath(self._s))
+
+    def relative_to(self, *other):
+        base = str(Path(*other))
+        if self._s == base:
+            return Path('.')
+        prefix = base.rstrip('/') + '/'
+        if not self._s.startswith(prefix):
+            raise ValueError('%r is not in the subpath of %r' % (str(self), base))
+        return Path(self._s[len(prefix):])
+
+    def is_relative_to(self, *other):
+        try:
+            self.relative_to(*other)
+            return True
+        except ValueError:
+            return False
+
+    def as_uri(self):
+        if not self.is_absolute():
+            raise ValueError('relative path can\'t be converted to a URI')
+        from urllib.parse import quote
+        return 'file://' + quote(self.as_posix(), safe='/')
+
+    def readlink(self):
+        if not hasattr(os, 'readlink'):
+            raise NotImplementedError('os.readlink is not available')
+        return Path(os.readlink(self._s))
+
+    def symlink_to(self, target, target_is_directory=False):
+        if not hasattr(os, 'symlink'):
+            raise NotImplementedError('os.symlink is not available')
+        os.symlink(str(target), self._s, target_is_directory)
+
+    def hardlink_to(self, target):
+        if not hasattr(os, 'link'):
+            raise NotImplementedError('os.link is not available')
+        os.link(str(target), self._s)
+
+    def walk(self, top_down=True, on_error=None, follow_symlinks=False):
+        for root, dirs, files in os.walk(self._s):
+            if not top_down:
+                dirs.reverse()
+            yield (Path(root), dirs, files)
+
+    def __lt__(self, other):
+        return self._s < str(other)
+
+    def __le__(self, other):
+        return self._s <= str(other)
+
+    def __gt__(self, other):
+        return self._s > str(other)
+
+    def __ge__(self, other):
+        return self._s >= str(other)
+
     def unlink(self, missing_ok=False):
         try:
             os.remove(self._s)

@@ -1,4 +1,4 @@
-# keyword —— 关键字表（CPython 3.15.2 同形；仅去掉本解释器没有的 `lazy` 软关键字）
+# keyword —— 关键字表（CPython 3.15.2 同形；`lazy` 为 3.15 新增软关键字）
 __all__ = ["iskeyword", "issoftkeyword", "kwlist", "softkwlist"]
 
 kwlist = [
@@ -9,7 +9,7 @@ kwlist = [
 ]
 
 softkwlist = [
-    '_', 'case', 'match', 'type',
+    '_', 'case', 'lazy', 'match', 'type',
 ]
 
 iskeyword = frozenset(kwlist).__contains__

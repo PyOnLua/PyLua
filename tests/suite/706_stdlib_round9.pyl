@@ -1,0 +1,215 @@
+# 706_stdlib_round9 —— 剩余问题（可脚本层解决的）回归
+# 覆盖：re 收 str/bytes 子类、typing Union 前向引用与 typing 别名并集、
+#       TypeAliasType(name, value) 值语义、annotationlib PEP695 类型参数、
+#       dataclasses 选项（frozen/kw_only/order/field init/repr/compare/slots）、
+#       configparser ExtendedInterpolation、asyncio 原语（Event/Lock/Semaphore/
+#       Condition/Queue）、pathlib 补充面、keyword.softkwlist、zipfile 流式解压
+import io
+import os
+import re
+import shutil
+import keyword
+import tempfile
+import typing
+import zipfile
+import dataclasses
+import annotationlib
+import configparser
+import pathlib
+import asyncio
+
+class S(str):
+    pass
+
+class B(bytes):
+    pass
+
+# ---- re：str/bytes 子类 ----
+print('re subclasses:', re.match('a', S('abc')) is not None,
+      re.sub('a', S('X'), S('abc')), re.findall('a', S('aba')),
+      re.match(b'a', B(b'abc')) is not None)
+assert re.match('a', S('abc')) is not None
+assert re.sub('a', S('X'), S('abc')) == 'Xbc'
+assert re.findall('a', S('aba')) == ['a', 'a']
+assert re.match(b'a', B(b'abc')) is not None
+
+# ---- typing：Union 接受 ForwardRef / typing 别名 ----
+u1 = typing.Union[int, 'Node']
+u2 = typing.Optional['Node']
+u3 = typing.List[int] | None
+print('typing unions:', len(u1.__args__), len(u2.__args__), len(u3.__args__))
+assert len(u1.__args__) == 2 and len(u2.__args__) == 2 and len(u3.__args__) == 2
+assert isinstance(u1.__args__[1], annotationlib.ForwardRef)
+
+# ---- TypeAliasType(name, value)：第二参是值，不是 thunk ----
+A = typing.TypeAliasType('A', list[int])
+print('TypeAliasType:', A.__name__, A.__value__.__origin__ is list)
+assert A.__name__ == 'A'
+assert A.__value__.__origin__ is list
+
+T = typing.TypeVar('T')
+def generic(x: T) -> T:
+    return x
+
+ann = annotationlib.get_annotations(generic, eval_str=True)
+print('annotationlib type params:', ann['x'] is T, ann['return'] is T)
+assert ann['x'] is T and ann['return'] is T
+
+# ---- dataclasses 选项 ----
+@dataclasses.dataclass(frozen=True)
+class F:
+    x: int
+    y: int = 2
+
+f = F(1)
+print('dataclass frozen:', f, hash(f) == hash(F(1)))
+assert hash(f) == hash(F(1))
+try:
+    f.x = 9
+    frozen_ok = False
+except dataclasses.FrozenInstanceError:
+    frozen_ok = True
+print('dataclass frozen assign:', frozen_ok)
+assert frozen_ok
+
+@dataclasses.dataclass(kw_only=True)
+class K:
+    a: int
+    b: int = 0
+
+print('dataclass kw_only:', K(a=1))
+assert K(a=1).b == 0
+try:
+    K(1)
+    kw_positional = False
+except TypeError:
+    kw_positional = True
+assert kw_positional
+
+@dataclasses.dataclass(order=True)
+class O:
+    x: int
+
+print('dataclass order:', O(1) < O(2), O(2) >= O(1))
+assert O(1) < O(2) and O(2) >= O(1)
+
+@dataclasses.dataclass
+class Fi:
+    a: int = dataclasses.field(default=0, init=False)
+    b: int = dataclasses.field(default=1, repr=False)
+    c: int = dataclasses.field(default=2, compare=False)
+
+x1 = Fi(5)
+x2 = Fi(5)
+x2.c = 99
+print('dataclass field opts:', x1, x1 == x2, x1.a)
+assert repr(x1) == 'Fi(a=0, c=2)'
+assert x1 == x2
+assert x1.a == 0
+
+@dataclasses.dataclass(slots=True)
+class Sl:
+    a: int
+
+print('dataclass slots placeholder:', Sl.__slots__)
+assert Sl.__slots__ == ('a',)
+
+# ---- configparser ExtendedInterpolation ----
+cp = configparser.ConfigParser(interpolation=configparser.ExtendedInterpolation())
+cp.read_string('[DEFAULT]\nbase = /srv\n[s]\npath = ${base}/x\nsub = ${s:path}/y\n'
+               'dollar = $$5\n')
+print('extended interp:', cp['s']['path'], cp['s']['sub'], cp['s']['dollar'])
+assert cp['s']['path'] == '/srv/x'
+assert cp['s']['sub'] == '/srv/x/y'
+assert cp['s']['dollar'] == '$5'
+try:
+    cp.read_string('[t]\nbad = ${nope}\n')
+    cp['t']['bad']
+    missing = False
+except configparser.InterpolationMissingOptionError:
+    missing = True
+print('extended missing:', missing)
+assert missing
+
+# ---- asyncio 原语 ----
+async def prim():
+    ev = asyncio.Event()
+    async def waiter():
+        await ev.wait()
+        return 'woke'
+    t = asyncio.create_task(waiter())
+    await asyncio.sleep(0)
+    ev.set()
+    ev_ok = await t
+
+    lock = asyncio.Lock()
+    order = []
+    async def job(n):
+        async with lock:
+            order.append(n)
+            await asyncio.sleep(0)
+    await asyncio.gather(asyncio.create_task(job(1)), asyncio.create_task(job(2)))
+
+    sem = asyncio.Semaphore(1)
+    async with sem:
+        sem_locked = sem.locked()
+    sem_free = sem.locked()
+
+    q = asyncio.Queue(2)
+    await q.put(1)
+    await q.put(2)
+    qs = (q.qsize(), q.full(), await q.get(), await q.get())
+    q.put_nowait(3)
+    q.task_done()
+
+    cond = asyncio.Condition()
+    async def cw():
+        async with cond:
+            await cond.wait()
+            return 'cond'
+    ct = asyncio.create_task(cw())
+    await asyncio.sleep(0)
+    async with cond:
+        cond.notify_all()
+    cond_ok = await ct
+    return (ev_ok, order, sem_locked, sem_free, qs, q.qsize(), cond_ok)
+
+res = asyncio.run(prim())
+print('asyncio primitives:', res)
+assert res == ('woke', [1, 2], True, False, (2, True, 1, 2), 1, 'cond')
+
+# ---- pathlib 补充面 ----
+td = tempfile.mkdtemp(prefix='pylua_r9_')
+p = pathlib.Path(td) / 'a.txt'
+p.write_text('x')
+print('pathlib extra:', p.is_file(), p.is_symlink(), p.samefile(p),
+      str(p.relative_to(td)), p.as_uri().startswith('file://'),
+      p < pathlib.Path(td) / 'b.txt')
+assert p.is_file() and not p.is_symlink() and p.samefile(p)
+assert str(p.relative_to(td)) == 'a.txt'
+assert p.as_uri().startswith('file://')
+assert p < pathlib.Path(td) / 'b.txt'
+walked = [(str(r.relative_to(td)), files) for r, dirs, files in pathlib.Path(td).walk()]
+print('pathlib walk:', walked)
+assert walked == [('.', ['a.txt'])]
+shutil.rmtree(td, ignore_errors=True)
+
+# ---- keyword.softkwlist（3.15 lazy）----
+print('keyword lazy:', 'lazy' in keyword.softkwlist, keyword.issoftkeyword('lazy'))
+assert 'lazy' in keyword.softkwlist and keyword.issoftkeyword('lazy')
+
+# ---- zipfile：流式解压仍正确（1MB 压缩条目）----
+td = tempfile.mkdtemp(prefix='pylua_r9z_')
+zp = os.path.join(td, 'big.zip')
+payload = b'abcdefghij' * 100000
+z = zipfile.ZipFile(zp, 'w', compression=zipfile.ZIP_DEFLATED)
+z.writestr('big.bin', payload)
+z.close()
+z = zipfile.ZipFile(zp, 'r')
+got = z.read('big.bin')
+z.close()
+print('zipfile stream:', len(got), got == payload)
+assert len(got) == len(payload) and got == payload
+shutil.rmtree(td, ignore_errors=True)
+
+print('round9 ok')

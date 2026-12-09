@@ -259,9 +259,14 @@ def _union_fold(flat):
 
 
 def _is_valid_union_arg(a):
-    if isinstance(a, (type, GenericAlias, UnionType)):
+    if isinstance(a, (type, GenericAlias, UnionType, str)):
         return True
-    return hasattr(a, '__typing_subst__') or type(a).__name__ in ('TypeVar', 'ParamSpec', 'TypeVarTuple')
+    if hasattr(a, '__forward_arg__') or hasattr(a, '__origin__'):
+        return True  # ForwardRef / typing 别名（typing._GenericAlias）
+    if hasattr(a, '__supertype__') or hasattr(a, '__value__'):
+        return True  # NewType / TypeAliasType
+    return hasattr(a, '__typing_subst__') or type(a).__name__ in (
+        'TypeVar', 'ParamSpec', 'TypeVarTuple')
 
 
 def _make_union(*args):
@@ -269,6 +274,13 @@ def _make_union(*args):
     for a in args:
         if a is None:
             a = NoneType  # int | None → int | NoneType（CPython 同）
+        if isinstance(a, str):
+            # typing.Union[int, 'X']：字符串成员转 ForwardRef（延迟求值）
+            try:
+                from annotationlib import ForwardRef
+                a = ForwardRef(a)
+            except Exception:
+                pass
         if not _is_valid_union_arg(a):
             raise TypeError('Union[arg, ...]: each arg must be a type. Got %r.' % (a,))
         if isinstance(a, UnionType):
