@@ -133,6 +133,9 @@ def extend_path(path, name):
                 for line in f.read().splitlines():
                     line = line.strip()
                     if line and not line.startswith('#'):
+                        # CPython：清单里的 '*' 代表包名（*.pkg 约定）
+                        if '*' in line:
+                            line = line.replace('*', pname)
                         full = os.path.join(item, line)
                         if full not in path:
                             path.append(full)
@@ -142,4 +145,23 @@ def extend_path(path, name):
     return path
 
 
-resolve_name = importlib.resolve_name
+def resolve_name(name):
+    """pkgutil.resolve_name：'pkg.mod:attr.sub' → 对象（CPython 同型）。"""
+    if '::' in name:
+        raise ValueError('invalid format: %r' % (name,))
+    if ':' in name:
+        pkg, attr = name.split(':', 1)
+    else:
+        pkg, attr = name, None
+    if not pkg:
+        if not attr:
+            raise ValueError('Empty module name')
+        raise ValueError('no package specified')
+    if pkg.startswith('_') or pkg.startswith('.'):
+        raise ValueError('invalid format: %r' % (name,))
+    importlib.import_module(pkg)
+    obj = sys.modules[pkg]
+    if attr:
+        for part in attr.split('.'):
+            obj = getattr(obj, part)
+    return obj

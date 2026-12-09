@@ -13,6 +13,7 @@ class Breakpoint:
         self.temporary = temporary
         self.cond = cond
         self.funcname = funcname
+        self.number = 0
         self.ignore = 0
         self.hits = 0
         self.enabled = True
@@ -20,6 +21,18 @@ class Breakpoint:
 
     def __repr__(self):
         s = 'Breakpoint(%r, %d' % (self.file, self.line)
+        if self.number:
+            s = 'Breakpoint %d at %r:%d' % (self.number, self.file, self.line)
+            if self.temporary:
+                s += ' (temporary)'
+            nons = []
+            if self.cond:
+                nons.append('cond=%r' % self.cond)
+            if self.ignore:
+                nons.append('ignore=%d' % self.ignore)
+            if not self.enabled:
+                nons.append('disabled')
+            return s + ((' ' + ', '.join(nons)) if nons else '')
         if self.temporary:
             s += ', temporary=True'
         if self.cond:
@@ -46,6 +59,7 @@ class Bdb:
         self._return_frame = None
         self._skip_files = {}
         self._last_hit = None
+        self._next_bp_number = 1
 
     # ---- 控制 ----
     def reset(self):
@@ -307,12 +321,38 @@ class Bdb:
     def set_break(self, filename, lineno, temporary=False, cond=None, funcname=None):
         if funcname and not lineno:
             bp = Breakpoint(filename, 0, temporary, cond, funcname)
+            bp.number = self._next_bp_number
+            self._next_bp_number += 1
             self.func_breaks[funcname] = bp
             return bp
         bps = self.breaks.setdefault(filename, {})
         bp = Breakpoint(filename, lineno, temporary, cond, funcname)
+        bp.number = self._next_bp_number
+        self._next_bp_number += 1
         bps[lineno] = bp
         return bp
+
+    def get_break_by_number(self, number):
+        for bps in self.breaks.values():
+            for bp in bps.values():
+                if bp.number == number:
+                    return bp
+        for bp in self.func_breaks.values():
+            if bp.number == number:
+                return bp
+        return None
+
+    def clear_break_by_number(self, number):
+        for bps in list(self.breaks.values()):
+            for lineno in list(bps.keys()):
+                if bps[lineno].number == number:
+                    del bps[lineno]
+                    return True
+        for name in list(self.func_breaks.keys()):
+            if self.func_breaks[name].number == number:
+                del self.func_breaks[name]
+                return True
+        return False
 
     def clear_break(self, filename, lineno):
         bps = self.breaks.get(filename)

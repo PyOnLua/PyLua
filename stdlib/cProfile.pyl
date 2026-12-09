@@ -33,6 +33,15 @@ class Profile:
     def snapshot_stats(self):
         self.stats = self.getstats()
 
+    def dump_stats(self, filename):
+        """统计落盘（本仓格式为 JSON；CPython 是 marshal，文件不互通）。"""
+        import json
+        f = open(filename, 'w', encoding='utf-8')
+        try:
+            json.dump(self.getstats(), f)
+        finally:
+            f.close()
+
     def print_stats(self, sort=-1):
         pstats.Stats(self.getstats()).sort_stats(sort).print_stats()
 

@@ -1,0 +1,242 @@
+# 703_stdlib_round6 —— 2026-12-09 stdlib 审核第 6 轮回归
+# 覆盖：unittest（setUpClass 错误、loadTestsFromName、failfast、unexpectedSuccess、
+#       discover 导入失败、main argv、Mock 传播、mock_open、断言族）、doctest
+#       （globs 共享、Suite 闭包、Finder 防环、未知 flag）、importlib/pkgutil、
+#       setuptools define_macros、pstats、pdb 断点编号
+import io
+import os
+import sys
+import json
+import types
+import shutil
+import tempfile
+import warnings
+import unittest
+import doctest
+import importlib
+import pkgutil
+import pstats
+import setuptools
+import debugger.pdb
+
+tmp = tempfile.mkdtemp(prefix='pylua_r6_')
+sys.path.insert(0, tmp)
+
+# ---- unittest：setUpClass 失败不终止整轮、不跑用例/tearDownClass ----
+calls = []
+class S(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        raise RuntimeError('setup boom')
+    @classmethod
+    def tearDownClass(cls):
+        calls.append('tearDown')
+    def test_a(self):
+        calls.append('test')
+
+res = unittest.TestResult()
+unittest.TestSuite([S('test_a')]).run(res)
+print('setUpClass error:', len(res.errors), res.errors[0][0])
+assert len(res.errors) == 1 and calls == []
+
+# ---- unittest：loadTestsFromName('module') / 'module.Class.method' ----
+modp = os.path.join(tmp, 'r6mod.py')
+f = open(modp, 'w', encoding='utf-8')
+f.write('import unittest\n'
+        'class T(unittest.TestCase):\n'
+        '    def test_one(self):\n'
+        '        pass\n')
+f.close()
+importlib.import_module('r6mod')
+loader = unittest.TestLoader()
+suite = loader.loadTestsFromName('r6mod')
+print('load module:', suite.countTestCases())
+assert suite.countTestCases() == 1
+suite = loader.loadTestsFromName('r6mod.T.test_one')
+print('load method:', suite.countTestCases())
+assert suite.countTestCases() == 1
+
+# ---- unittest：failfast 生效 ----
+class F(unittest.TestCase):
+    def test_a(self):
+        self.fail('one')
+    def test_b(self):
+        self.fail('two')
+
+stream = io.StringIO()
+runner = unittest.TextTestRunner(stream=stream, failfast=True)
+res = runner.run(loader.loadTestsFromTestCase(F))
+print('failfast:', res.testsRun, len(res.failures))
+assert res.testsRun == 1 and len(res.failures) == 1
+
+# ---- unittest：unexpectedSuccess 计入/输出 ----
+class U(unittest.TestCase):
+    @unittest.expectedFailure
+    def test_ok(self):
+        pass
+
+stream = io.StringIO()
+res = unittest.TextTestRunner(stream=stream).run(loader.loadTestsFromTestCase(U))
+out = stream.getvalue()
+print('unexpected success:', len(res.unexpectedSuccesses),
+      'UNEXPECTED SUCCESS' in out, 'unexpected successes=1' in out)
+assert len(res.unexpectedSuccesses) == 1
+assert 'UNEXPECTED SUCCESS' in out
+assert 'unexpected successes=1' in out
+
+# ---- unittest：discover 导入失败记 ERROR 而不中止 ----
+d = os.path.join(tmp, 'discover_dir')
+os.mkdir(d)
+bad = os.path.join(d, 'test_bad_r6.py')
+f = open(bad, 'w', encoding='utf-8')
+f.write('raise RuntimeError("import boom")\n')
+f.close()
+suite = loader.discover(d, pattern='test*.py')
+res = unittest.TestResult()
+suite.run(res)
+print('discover import failure:', res.testsRun, len(res.errors))
+assert res.testsRun == 1 and len(res.errors) == 1
+
+# ---- unittest.main(argv=...)：argv[0] 是程序名 ----
+empty = types.ModuleType('r6empty')
+_saved_err = sys.stderr
+sys.stderr = io.StringIO()
+try:
+    res = unittest.main(module=empty, argv=['prog', '-q'], exit=False)
+finally:
+    sys.stderr = _saved_err
+print('main argv skip:', res.testsRun)
+assert res.testsRun == 0
+
+# ---- unittest.mock：子调用传播到根 mock_calls ----
+from unittest import mock
+m = mock.Mock()
+m.foo(1)
+print('mock propagate:', m.mock_calls)
+assert mock.call.foo(1) in m.mock_calls
+
+with mock.mock_open(read_data='DATA')() as fh:
+    data = fh.read()
+print('mock_open:', data)
+assert data == 'DATA'
+
+# ---- 断言族 ----
+tc = unittest.TestCase('runTest')
+tc.assertCountEqual([1, 2, 2], [2, 1, 2])
+
+def _raise_bad():
+    raise ValueError('bad thing')
+
+tc.assertRaisesRegex(ValueError, 'bad', _raise_bad)
+with tc.assertWarns(UserWarning):
+    warnings.warn('careful')
+print('assertions: ok')
+
+# ---- doctest：globs 在示例间共享 ----
+doc = '>>> x = 1\n>>> x\n1\n'
+test = doctest.DocTestParser().get_doctest(doc, {}, 'g', '<g>', 0)
+runner = doctest.DocTestRunner()
+buf = io.StringIO()
+res = runner.run(test, out=buf.write)
+print('doctest globs:', res.failed, res.attempted)
+assert res.failed == 0 and res.attempted == 2
+
+# ---- doctest：未知 flag 报 ValueError ----
+doc = '>>> 1\n1\n# doctest: +NOPE\n'
+try:
+    t = doctest.DocTestParser().get_doctest('>>> 1 + 1  # doctest: +NOPE\n2\n',
+                                           {}, 'f', '<f>', 0)
+    doctest.DocTestRunner().run(t, out=io.StringIO().write)
+    unknown = False
+except ValueError:
+    unknown = True
+print('doctest unknown flag:', unknown)
+assert unknown
+
+# ---- doctest：Finder 防自引用环 ----
+class Cyc:
+    """cycle doc
+    >>> 1
+    1
+    """
+Cyc.self = Cyc
+tests = doctest.DocTestFinder().find(Cyc)
+print('doctest finder cycle:', len(tests))
+assert len(tests) == 1
+
+# ---- doctest.DocTestSuite：每个 DocTest 独立闭包 ----
+class FakeFinder:
+    def find(self, *a, **kw):
+        return [t1, t2]
+
+counter = []
+t1 = doctest.DocTestParser().get_doctest('>>> counter.append(1)\n', {'counter': counter},
+                                         't1', '<t1>', 0)
+t2 = doctest.DocTestParser().get_doctest('>>> 1 + 1\n2\n', {}, 't2', '<t2>', 0)
+suite = doctest.DocTestSuite(module=object(), test_finder=FakeFinder())
+res = unittest.TextTestRunner(stream=io.StringIO()).run(suite)
+print('doctest suite closure:', res.testsRun, len(counter))
+assert res.testsRun == 2 and len(counter) == 1
+
+# ---- importlib：find_spec / import_module('') ----
+import xml.etree.ElementTree
+spec = importlib.find_spec('sys')
+spec2 = importlib.find_spec('xml.etree.ElementTree')
+spec3 = importlib.find_spec('os')
+print('find_spec:', spec is not None, spec2 is not None, spec3 is not None)
+assert spec is not None and spec2 is not None and spec3 is not None
+try:
+    importlib.import_module('')
+    empty_ok = False
+except ValueError:
+    empty_ok = True
+print('import_module empty:', empty_ok)
+assert empty_ok
+
+# ---- pkgutil.resolve_name / '*.pkg' ----
+print('resolve_name:', pkgutil.resolve_name('os:getcwd') is os.getcwd,
+      pkgutil.resolve_name('json:loads') is json.loads)
+assert pkgutil.resolve_name('os:getcwd') is os.getcwd
+assert pkgutil.resolve_name('json:loads') is json.loads
+os.mkdir(os.path.join(tmp, 'r6pkg'))
+os.mkdir(os.path.join(tmp, 'extra'))
+f = open(os.path.join(tmp, 'r6pkg.pkg'), 'w', encoding='utf-8')
+f.write('*\nextra\n')
+f.close()
+paths = pkgutil.extend_path([], 'r6pkg')
+print('extend_path star:', os.path.join(tmp, 'r6pkg') in paths,
+      os.path.join(tmp, 'extra') in paths)
+assert os.path.join(tmp, 'r6pkg') in paths
+assert os.path.join(tmp, 'extra') in paths
+
+# ---- setuptools define_macros 元组 ----
+ext = setuptools.Extension('m', ['m.c'], define_macros=[('FOO', '1'), ('BAR', None)])
+cmd = setuptools._cmdline({'family': 'gcc', 'path': 'gcc'}, ext, 'out.pil', [])
+print('define_macros:', 'DFOO=1' in cmd, 'DBAR' in cmd)
+assert 'DFOO=1' in cmd and 'DBAR' in cmd
+
+# ---- pstats：多键排序 / Stats(filename) ----
+pf = os.path.join(tmp, 'p.prof')
+f = open(pf, 'w', encoding='utf-8')
+f.write('{"f g": 3, "h": 1}')
+f.close()
+st = pstats.Stats(pf).sort_stats('calls', 'tottime')
+print('pstats:', st.total, st.sort)
+assert st.total == 4 and st.sort == 'calls'
+
+# ---- pdb：断点编号 ----
+out = io.StringIO()
+p = debugger.pdb.Pdb(stdin=io.StringIO(''), stdout=out)
+p.set_break('a.py', 10)
+p.set_break('a.py', 20)
+p.do_break('')
+text = out.getvalue()
+print('pdb listing:', 'Breakpoint 1' in text, 'Breakpoint 2' in text)
+assert 'Breakpoint 1' in text and 'Breakpoint 2' in text
+assert p._parse_spec('b.py:7') == ('b.py', 7)
+p.do_clear('1')
+print('pdb clear:', p.get_break('a.py', 10), p.get_break('a.py', 20) is not None)
+assert p.get_break('a.py', 10) is None and p.get_break('a.py', 20) is not None
+
+shutil.rmtree(tmp, ignore_errors=True)
+print('round6 ok')

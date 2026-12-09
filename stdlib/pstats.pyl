@@ -10,19 +10,31 @@ class Stats:
     def __init__(self, *args):
         self.data = {}
         for a in args:
-            if isinstance(a, dict):
+            if isinstance(a, str):
+                # 本仓 cProfile.dump_stats 写 JSON（CPython marshal 文件不互通）
+                import json
+                f = open(a, 'r', encoding='utf-8')
+                try:
+                    d = json.load(f)
+                finally:
+                    f.close()
+            elif isinstance(a, dict):
                 d = a
             elif hasattr(a, 'getstats'):
                 d = a.getstats()
             else:
-                raise TypeError('pstats.Stats: expected a Profile or a dict of samples')
+                raise TypeError('pstats.Stats: expected a filename, Profile or '
+                                'dict of samples')
             for k in d:
                 self.data[k] = self.data.get(k, 0) + d[k]
         self.total = sum(self.data.values())
         self.sort = 'samples'
 
-    # 链式方法：返回 self
-    def sort_stats(self, key='name'):
+    # 链式方法：返回 self。多键时取第一个可识别键（本仓数据只有样本数一列）。
+    def sort_stats(self, *keys):
+        if not keys:
+            keys = ('name',)
+        key = keys[0]
         if key is None or key == -1:
             key = 'samples'
         elif isinstance(key, int):

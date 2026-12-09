@@ -1,0 +1,23 @@
+setUpClass error: 1 setUpClass (S)
+load module: 1
+load method: 1
+failfast: 1 1
+unexpected success: 1 True True
+discover import failure: 1 1
+main argv skip: 0
+mock propagate: [call.foo(1)]
+mock_open: DATA
+assertions: ok
+doctest globs: 0 2
+doctest unknown flag: True
+doctest finder cycle: 1
+doctest suite closure: 2 1
+find_spec: True True True
+import_module empty: True
+resolve_name: True True
+extend_path star: True True
+define_macros: True True
+pstats: 4 calls
+pdb listing: True True
+pdb clear: None True
+round6 ok
