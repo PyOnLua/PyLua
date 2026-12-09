@@ -1376,31 +1376,7 @@ static inline void sweep_survive_major(VM& vm, GCObject* o) {
 }
 
 // 整程清扫（major 专用；link 指针走全链）。
-static bool sweep_one(VM& vm, GCObject** link) {
-  GCObject* o = *link;
-  if (gc_is_dying(vm, o, false)) {
-    *link = o->next;
-    sweep_release(vm, o);
-    return true;  // 已摘除（*link 现指后继）
-  }
-  sweep_survive_major(vm, o);
-  return false;
-}
-
-static void sweep_full(VM& vm) {
-  GC& g = vm.gc;
-  gc_guard_snapshot(vm);
-  GCObject** link = &g.objects;
-  g.total_bytes = 0;
-  g.old_bytes = 0;
-  while (*link) {
-    if (sweep_one(vm, link)) continue;  // 摘除：link 已指后继
-    link = &(*link)->next;
-  }
-  // 整程后全部幸存者均为 OLD：幼年前缀消失，边界重置。
-  g.young_last = nullptr;
-  g.old_head = g.objects;
-}
+// 增量 SWEEP：见 gc_sweep_begin/gc_sweep_step（待扫链与主链分离，清扫期新分配不受影响）。
 
 // 记忆集缓冲扩容（t1=remembered / t2=remembered2）：失败置 rem_overflow 并返回 false，漏登记边由下次全量标记兜底
 __attribute__((noinline)) static bool rem_grow(VM& vm, GCObject*** arr, uint32_t* cap) {
@@ -1496,23 +1472,29 @@ static bool major_start(VM& vm) {
   return true;
 }
 
-static void major_atomic(VM& vm) {
+// 增量 SWEEP（定义见 major_finish 之后）：原子收尾把整链摘下作为待扫链，之后由安全点
+// 按预算步进；complete=true 时在同一次调用里扫完（显式 gc.collect / OOM 补救的 STW 语义）。
+static void gc_sweep_begin(VM& vm);
+static bool gc_sweep_step(VM& vm, size_t budget);
+static void gc_sweep_complete(VM& vm);
+
+static void major_atomic(VM& vm, bool complete) {
   gc_mark_roots(vm, false);  // 重扫根：增量窗口内被栈新引用的对象补灰
-  gc_rescan_coroutines(vm, true);  // 弱枚举收敛点：活协程重扫，不可达者交 sweep_full
-  // 增量期开放 upvalue 可能已变黑而其宿主协程将死：显式重标 *u->slot 防 sweep_full 误收活值
+  gc_rescan_coroutines(vm, true);  // 弱枚举收敛点：活协程重扫，不可达者交清扫
+  // 增量期开放 upvalue 可能已变黑而其宿主协程将死：显式重标 *u->slot 防清扫误收活值
   for (Upvalue* u = vm.open_upvals; u; u = u->next_open)
     if (u->slot) gc_mark_value(vm, u->slot);
   propagate_all(vm, false);
   gc_check_gray_clean(vm, "major_atomic");
-  // 可达子图已全部标黑后翻白：此后 g_other 才是本轮死色。sweep_full 依赖该顺序，
+  // 可达子图已全部标黑后翻白：此后 g_other 才是本轮死色。清扫依赖该顺序，
   // gc_clear_weakrefs / gc_prepare_finalizers 也必须在翻白之后才能正确判死。
   vm.gc.current_white ^= 1;
   gc_clear_dead_stack_slices(vm);  // Lua ② atomic 死区清写（sweep 释放后残值不再可被圈回活窗）
   gc_clear_weakrefs(vm, false);
   gc_prepare_finalizers(vm, false);
   gc_detach_dead_memviews(vm, false);
-  sweep_full(vm);
-  major_finish(vm);
+  gc_sweep_begin(vm);
+  if (complete) gc_sweep_complete(vm);
 }
 
 // 冻结/禁搬（MoveFreeze、no_move 且未 force_move）下的全量回收收尾：nursery 无法晋升，
@@ -1589,14 +1571,30 @@ static void gc_recount_payload(VM& vm) {
   if (n > g.payload_peak) g.payload_peak = n;
 }
 
+// major 收尾不变量修补：两个记忆集缓冲整体丢弃后，所有对象上的“在列位”一律作废。
+// 同步整程清扫时代 sweep_survive_major 给每个幸存者清位；增量清扫下“清扫期新分配”的
+// 老对象不在待扫链上，不会经过扫尾清位——若其位残留，写屏障会把“已在列”当去重依据而
+// 漏登记，下一轮 minor 漏遍历持有幼年引用的老容器（from-space 悬垂）。
+static void gc_clear_rem_bits(VM& vm) {
+  for (GCObject* o = vm.gc.objects; o; o = o->next)
+    o->marked &= (uint16_t)~GC_REM_T1;
+}
+
 static void major_finish(VM& vm) {
   GC& g = vm.gc;
   g.phase = GCS_PAUSE;
+  g.sweep_list = nullptr;  // 清扫已完成：待扫链必空（防御性复位）
+  g.sweep_cur = nullptr;
+  g.sweep_link = nullptr;
   g.rem_n = 0;   // 记忆集作废（major 已全量标记；条目对象可能已释放——双缓冲同清）
   g.rem2_n = 0;
+  gc_clear_rem_bits(vm);  // 缓冲已丢弃：清掉可能残留在未扫对象上的在列位
   // 登记失败遗留的 OLD→幼年边已被本轮全量标记覆盖，溢出标志一并作废
   g.arr_flags &= (uint8_t)~GC_F_REM_OVERFLOW;
-  g.total_bytes += g.nrs_bytes;  // OOM 残留的 nursery 未入 objects 链
+  // OOM 残留/禁搬期保留的 nursery 未入 objects 链：清扫开始前已存在的字节在 total 清零时被
+  // 抹掉，收尾补记；清扫期新分配的 nursery 对象出生时已计 total，不能重复加（用 sweep_nrs0）。
+  g.total_bytes += g.sweep_nrs0;
+  g.sweep_nrs0 = 0;
   g.young_bytes = g.nrs_bytes;
   // 上面的"全堆已 AGE_OLD / 无 OLD→幼年边"只在 nursery 成功收口时成立。冻结期
   // （sort/set 等 MoveFreeze 窗口里脚本调 gc.collect()）nursery 原址保留，其对象仍是
@@ -1619,6 +1617,58 @@ static void major_finish(VM& vm) {
   gc_update_thresholds(vm);
 }
 
+// ---- 增量 SWEEP：待扫链与主链分离 ----
+// 原子收尾（major_atomic）把整链摘下放进 sweep_list；此后清扫期间新分配（gc_link_old）
+// 只进主链 g.objects，不会被本轮清扫判死/重复记账。幸存者边走边头插回 g.objects，
+// 链完后两链自然合一（全部 AGE_OLD）。这样既消除了"清扫游标与新对象插入"的竞争，
+// 也不需要把新对象强制染色——它们根本不参与本轮判定，下轮 major 由 epoch 递增复位。
+static void gc_sweep_begin(VM& vm) {
+  GC& g = vm.gc;
+  gc_guard_snapshot(vm);
+  g.sweep_list = g.objects;
+  g.objects = nullptr;
+  g.young_last = nullptr;
+  g.old_head = nullptr;
+  g.total_bytes = 0;  // 幸存者在本轮清扫中重新记账（新分配对象出生时已记账）
+  g.old_bytes = 0;
+  g.sweep_nrs0 = g.nrs_bytes;  // 清扫期 nursery 可能继续增长：收尾只补记进入时已有的部分
+  g.sweep_cur = g.sweep_list;
+  g.sweep_link = nullptr;
+  g.phase = GCS_SWEEP;
+}
+// 步进预算按对象数计；返回 true=清扫完成（已调用 major_finish）。
+static bool gc_sweep_step(VM& vm, size_t budget) {
+  GC& g = vm.gc;
+  if (g.phase != GCS_SWEEP) return true;
+  while (g.sweep_list && budget--) {
+    GCObject* o = g.sweep_list;
+    g.sweep_list = o->next;  // 先摘头（sweep_release 会释放 o）
+    if (gc_is_dying(vm, o, false)) {
+      sweep_release(vm, o);
+      continue;
+    }
+    // 幸存：头插回主链（清扫期 young_last 恒空；用边界式插入保持"幼年前缀在前"不变式）
+    GCObject** link = g.young_last ? &g.young_last->next : &g.objects;
+    o->next = *link;
+    *link = o;
+    g.old_head = o;
+    sweep_survive_major(vm, o);
+  }
+  g.sweep_cur = g.sweep_list;
+  if (g.sweep_list) return false;  // 本轮预算用完，下个安全点继续
+  g.sweep_list = nullptr;
+  g.sweep_cur = nullptr;
+  g.sweep_link = nullptr;
+  g.young_last = nullptr;  // 整程后全部幸存者均为 OLD：幼年前缀消失，边界重置
+  g.old_head = g.objects;
+  major_finish(vm);
+  return true;
+}
+static void gc_sweep_complete(VM& vm) {
+  while (!gc_sweep_step(vm, (size_t)-1)) {
+  }
+}
+
 static void major_step(VM& vm, size_t budget) {
   GC& g = vm.gc;
   if (g.phase != GCS_PROPAGATE) return;
@@ -1627,7 +1677,7 @@ static void major_step(VM& vm, size_t budget) {
     o->marked = (uint16_t)((o->marked & ~(uint16_t)0x3u) | GC_BLACK);
     traverse_obj(vm, o, false);
   }
-  if (!g.gray_n) major_atomic(vm);  // 灰空 → 原子收尾（含整程清扫）
+  if (!g.gray_n) major_atomic(vm, false);  // 灰空 → 原子收尾（进入增量清扫）
 }
 
 // 死 MemView 的 owner 清理：必须在 sweep_young / sweep_full / nursery 重置前做，避免按释放顺序读到已释放的
@@ -2213,10 +2263,11 @@ void gc_full(VM& vm) {
     if (tn > 0) _write(2, tb, (unsigned)tn);
   }
 #endif
-  // 🔴 增量周期进行中（PROPAGATE）：先把这一轮按正常路径走完，再从 PAUSE 起新的整程。
+  // 🔴 增量周期进行中：SWEEP 先同步扫完（显式回收必须一步到位），PROPAGATE 按正常路径收尾。
+  if (g.phase == GCS_SWEEP) gc_sweep_complete(vm);
   if (g.phase != GCS_PAUSE) {
     propagate_all(vm, false);
-    major_atomic(vm);
+    major_atomic(vm, true);
   }
   // nursery 为空时 pending 可直接安装/关闭；非空交给下面的 full minor。
   gc_apply_pending_if_empty(vm);
@@ -2232,7 +2283,7 @@ void gc_full(VM& vm) {
   gc_apply_pending_if_empty(vm);
   major_start(vm);  // epoch 递增，旧 BLACK/GRAY 自动失效
   propagate_all(vm, false);
-  major_atomic(vm);  // 根重扫 + 掏灰 + 整程清扫 + 收尾（一步到位）
+  major_atomic(vm, true);  // 根重扫 + 掏灰 + 整程清扫 + 收尾（一步到位）
   // 全量回收后全堆已是 AGE_OLD，且不存在 OLD→幼年边（幼年对象也已升龄）；
   // 旧版把全堆容器重新塞进 remembered 并置 TOUCHED——此后连续两次 minor 退化为全堆遍历。
   // 分代写屏障会在真实 OLD→幼年写入时按需登记。
@@ -2597,7 +2648,10 @@ void gc_check(VM& vm) {
     uint32_t sm = g.stepmul_pct ? g.stepmul_pct : 50;
     size_t budget = g.step_debt * sm / 100 + 16;
     g.step_debt = 0;
-    major_step(vm, budget);
+    if (g.phase == GCS_SWEEP)
+      gc_sweep_step(vm, budget);  // 增量清扫（预算按对象数）
+    else
+      major_step(vm, budget);
     if (g.phase == GCS_PAUSE) {  // 周期刚完成：补跑被推迟的 minor（若有）
       if (gc_minor_due(vm)) gc_minor(vm);
     }
@@ -2831,9 +2885,11 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
   // gc_safepoint / pyl_gc_poll 在显式安全点执行。
   GC& g = vm.gc;
   size_t lomax = g.large_obj_max ? g.large_obj_max : GC_NRS_OBJ_MAX;
-  // 增量 major 期间禁止新建 nursery 对象：否则 atomic sweep_full 会把幼年 holder 提为 OLD，
-  // 留下未登记的 OLD→nursery 边。可搬类型直接在老年代出生。
-  if (g.phase != GCS_PAUSE && g_gc_movable[tt] && !g.no_move && size <= lomax) {
+  // 增量 major 的标记窗口（PROPAGATE）禁止新建 nursery 对象：新对象以老年代出生，由 atomic
+  // 根重扫 + 翻白统一判定可达性。SWEEP 阶段标记已结束、待扫链已摘下，新对象不参与本轮判定——
+  // 放回 nursery 正常出生，让随后的 minor 立即回收（否则清扫期分配的老年代垃圾要等下一轮 major，
+  // payload 触发线/内存上界都会失效）。
+  if (g.phase == GCS_PROPAGATE && g_gc_movable[tt] && !g.no_move && size <= lomax) {
     return gc_alloc_old(vm, tt, size);
   }
   // 搬迁白名单 + 小对象：semispace bump 分配（不链入 objects；minor 时复制/晋升）
@@ -2894,13 +2950,19 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
   }
   o->next = g.objects;
   g.objects = o;
-  if (!g.young_last) g.young_last = o;  // 新对象成为唯一幼年（链上老年代段从它之后开始）
+  if (g.phase == GCS_SWEEP) {
+    // 清扫期新生（不可搬类型）：本轮待扫链已摘下，新对象不参与本轮判定，直接以 OLD 出生——
+    // 保持“幼年前缀在链头、老年代段从 young_last 之后开始”的不变式（清扫期 young_last 恒空）。
+    o->marked = (uint16_t)(g_white(vm) | AGE_OLD);
+  } else {
+    if (!g.young_last) g.young_last = o;  // 新对象成为唯一幼年（链上老年代段从它之后开始）
+    o->marked = (uint16_t)(g_white(vm) | AGE_NEW);
+  }
   o->size = (uint32_t)size;
   o->tt = (uint8_t)tt;
-  o->marked = g_white(vm) | AGE_NEW;
   o->uid = ++g.next_uid;
   g.total_bytes += size;
-  g.young_bytes += size;
+  if (g.phase != GCS_SWEEP) g.young_bytes += size;  // 清扫期新对象为 OLD，不进幼年账
   return o;
 }
 
@@ -2965,16 +3027,21 @@ void gc_free_all(VM& vm) {
   vm.open_upvals = nullptr;  // 全部 Upvalue 与 Coroutine 一同销毁，避免 gc_free_coroutine 读已释放 Upvalue
   vm.weak_head = nullptr;    // 全清路径不逐个摘 WeakRef 链
   gc_nursery_destroy(vm);    // nursery 对象不在 objects 链上：先断视图依赖再释放 payload/两片内存
-  GCObject* o = vm.gc.objects;
-  while (o) {
-    GCObject* n = o->next;
-    vm.gc.objects = n;  // 先摘头再回收
-    if (g_gc_has_payload[o->tt]) gc_free_payload(vm, o);
-    if (vm.gc.poison) o->tt = 0xFF;  // 法证投毒（同 sweep_one）
-    gc_object_free(vm, o);
-    o = n;
+  // 增量 SWEEP 中途销毁：待扫链独立于 objects，需一并全清（幸存者已头插回主链，这里只剩未扫项）
+  for (int pass = 0; pass < 2; pass++) {
+    GCObject* o = pass == 0 ? vm.gc.objects : vm.gc.sweep_list;
+    while (o) {
+      GCObject* n = o->next;
+      if (g_gc_has_payload[o->tt]) gc_free_payload(vm, o);
+      if (vm.gc.poison) o->tt = 0xFF;  // 法证投毒（同 sweep_release）
+      gc_object_free(vm, o);
+      o = n;
+    }
   }
   vm.gc.objects = nullptr;
+  vm.gc.sweep_list = nullptr;
+  vm.gc.sweep_cur = nullptr;
+  vm.gc.sweep_link = nullptr;
   vm.gc.young_last = nullptr;
   vm.gc.old_head = nullptr;
   vm.gc.co_roots_n = 0;  // 数组本体 vm_destroy 释放（全清路径不逐个摘除）

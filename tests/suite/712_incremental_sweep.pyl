@@ -1,0 +1,72 @@
+# 712_incremental_sweep —— 增量 GCS_SWEEP：清扫窗口内突变/分配/屏障/弱引用/终结器/显式 full
+import gc
+import weakref
+
+# 老年代软上限强制“增量 major”（在安全点启动，清扫按预算跨安全点步进；
+# 期间脚本继续分配/修改老容器——本用例的核心窗口）
+gc.set_old_limit(200 * 1024)
+
+live = {'counter': 0, 'items': [], 'map': {}}
+def churn(n):
+    for i in range(n):
+        live['counter'] = i
+        live['items'].append([i, i + 1])            # 老 list 收幼年 list：写屏障
+        live['map']['k%d' % (i % 64)] = [i] * 4     # 老 dict 收幼年 list：屏障 + 侧表
+        junk = {'a': [i] * 8, 'b': bytearray(64)}   # 垃圾：清扫期回收
+        junk = None
+        if i % 97 == 0:
+            gc.collect()                            # 显式整程与增量清扫交错
+churn(3000)
+print('live:', live['counter'], len(live['items']), live['map']['k1'])
+assert live['counter'] == 2999
+assert live['items'][0] == [0, 1] and live['items'][-1] == [2999, 3000]
+assert live['map']['k1'] == [2945] * 4
+
+# 弱引用：清扫窗口内死亡的对象，引用必须清空
+class Node:
+    pass
+holder = Node()
+holder.ref = weakref.ref(Node())
+tmp = Node()
+r2 = weakref.ref(tmp)
+tmp = None
+churn(500)
+gc.collect()
+print('weak cleared:', holder.ref() is None, r2() is None)
+assert holder.ref() is None
+assert r2() is None
+
+# __del__：清扫窗口内分配并死亡
+calls = []
+class D:
+    def __init__(self):
+        self.buf = [0] * 32
+    def __del__(self):
+        calls.append(1)
+def make_d():
+    for i in range(200):
+        d = D()
+        d = None
+        junk = [bytearray(128) for _ in range(2)]
+        del junk
+make_d()
+gc.collect()
+print('del calls:', len(calls) > 0)
+assert len(calls) > 0
+
+# 清扫窗口内反复显式 full：必须先把增量清扫同步收口再整程
+gc.set_old_limit(64 * 1024)
+for i in range(2000):
+    live['map']['z%d' % (i % 100)] = [i] * 16
+    if i % 211 == 0:
+        gc.collect()
+print('mixed:', live['map']['z7'])
+assert live['map']['z7'] == [1907] * 16
+assert live['map']['z99'] == [1999] * 16
+
+st = gc.stats()
+print('limit hits:', st['old_limit_hits'] > 0, st['minor_count'] > 0)
+assert st['old_limit_hits'] > 0
+gc.set_old_limit(0)
+
+print('712 ok')

@@ -1,0 +1,6 @@
+live: 2999 3000 [2945, 2945, 2945, 2945]
+weak cleared: True True
+del calls: True
+mixed: [1907, 1907, 1907, 1907, 1907, 1907, 1907, 1907, 1907, 1907, 1907, 1907, 1907, 1907, 1907, 1907]
+limit hits: True True
+712 ok
