@@ -30,6 +30,12 @@ namespace pyl {
 
 class VM;
 
+// C++ 异常控制流载体（M1 双轨）：异常对象仍只存 VM::err；PylThrown 无载荷。
+// PYLUA_CPP_THROW 打开时 pyl_throw 改为 throw，不再 longjmp。
+struct PylThrown {};
+// 协程 yield：从字节码循环抛到 pyl_resume 的专用载具（后续步骤启用）。
+struct PylYield {};
+
 // longjmp 清理项：C++ 容器/OS 句柄在 pyl_error longjmp 时析构被跳过——按 owner jmp_buf 登记，
 // 落点统一执行 fn（析构/close/free）。正常出口由 CxxGuard 析构注销（不重复执行）。
 struct JmpCleanup {

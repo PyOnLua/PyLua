@@ -4350,6 +4350,9 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
     pyl_throw(vm, vm.err);
   }
   vm.recover = &dz_jb;
+#if defined(PYLUA_CPP_THROW)
+  try {
+#endif
   // CxxGuard 必须在 setjmp/vm.recover 之后构造：此前注册的守卫 owner 是外层落点，
   // 本层 longjmp 后不会被 pyl_cxx_cleanup(&dz_jb) 清理，外层清理将析构已退栈的局部
   // （Use-After-Return；与 pyl_check_syntax/pyl_compile 对齐，审计-11 C3）。
@@ -4372,6 +4375,17 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
   vm.gc.freeze--;
   vm.recover = dz_saved;
   return ok;
+#if defined(PYLUA_CPP_THROW)
+  } catch (const PylThrown&) {
+    vm.compile_roots_n = 0;
+    pyl_gc_pause_land(vm, pause_d0);
+    pyl_sb_cleanup(vm, &dz_jb);
+    pyl_cxx_cleanup(vm, &dz_jb);
+    vm.recover = dz_saved;
+    vm.gc.freeze--;
+    throw;
+  }
+#endif
 }
 
 bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkname) {
@@ -4392,6 +4406,9 @@ bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkna
     pyl_throw(vm, vm.err);
   }
   vm.recover = &dz_jb;
+#if defined(PYLUA_CPP_THROW)
+  try {
+#endif
   SrcNewlineNorm norm(src, len);
   CxxGuard<SrcNewlineNorm> gnorm(vm, &norm);
   Lexer lex(vm, src, len, chunkname ? chunkname : "<string>");
@@ -4417,6 +4434,17 @@ bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkna
   vm.gc.freeze--;
   vm.recover = dz_saved;
   return ok;
+#if defined(PYLUA_CPP_THROW)
+  } catch (const PylThrown&) {
+    vm.compile_roots_n = 0;
+    pyl_gc_pause_land(vm, pause_d0);
+    pyl_sb_cleanup(vm, &dz_jb);
+    pyl_cxx_cleanup(vm, &dz_jb);
+    vm.recover = dz_saved;
+    vm.gc.freeze--;
+    throw;
+  }
+#endif
 }
 
 // 语法错误诊断：line[:col] + 源码行回显 + 脱字符（col=0 时只出行号）
@@ -4455,6 +4483,9 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
     pyl_throw(vm, vm.err);
   }
   vm.recover = &dz_jb;
+#if defined(PYLUA_CPP_THROW)
+  try {
+#endif
   SrcNewlineNorm norm(src, len);  // 置于落点之后：OOM longjmp 时由 CxxGuard 释放其 std::string
   CxxGuard<SrcNewlineNorm> gnorm(vm, &norm);
   Lexer lex(vm, src, len, chunk);
@@ -4499,6 +4530,17 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
   vm.gc.freeze--;
   vm.recover = dz_saved;
   return p;
+#if defined(PYLUA_CPP_THROW)
+  } catch (const PylThrown&) {
+    vm.compile_roots_n = 0;
+    pyl_gc_pause_land(vm, pause_d0);
+    pyl_sb_cleanup(vm, &dz_jb);
+    pyl_cxx_cleanup(vm, &dz_jb);
+    vm.recover = dz_saved;
+    vm.gc.freeze--;
+    throw;
+  }
+#endif
 }
 
 // ============ 反汇编 ============

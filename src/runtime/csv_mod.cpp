@@ -524,7 +524,22 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
       pyl_throw(vm, vm.err);
     }
     vm.recover = &jb;
+#if defined(PYLUA_CPP_THROW)
+    try {
+#endif
     it = pyl_getiter(vm, seq);
+#if defined(PYLUA_CPP_THROW)
+    } catch (const PylThrown&) {
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                       localpin_n0);
+      if (exc_is(vm, vm.err, EXC_TYPE)) {
+        vm.err = VAL_NONE;
+        vm.err_pending = 0;
+        csv_throw(vm, "iterable expected, not %s", pyl_type_name(vm, seq));
+      }
+      throw;
+    }
+#endif
     vm.recover = saved;
   }
   PinGuard ipin(vm, it);  // 迭代器建即钉（容器源=现造 T_ITER）——早于 StrBuf 登记与 IterGuard 构造

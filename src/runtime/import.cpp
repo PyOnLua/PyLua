@@ -498,9 +498,24 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
     pyl_throw(vm, vm.err);
   }
   vm.recover = &jb;
+#if defined(PYLUA_CPP_THROW)
+  try {
+#endif
   pyl_call(vm, v_ptrv(fn), nullptr, 0);
   vm.recover = saved;
   return m;  // m 已注册 modules、fn 执行毕——作用域出口统一回收
+#if defined(PYLUA_CPP_THROW)
+  } catch (const PylThrown&) {
+    pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                     localpin_n0);
+    Value cur;
+    if (dict_get_str(vm, vm.modules, name, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
+      dict_del_str(vm, vm.modules, name);
+    if (pm && dict_get_str(vm, pm->globals, pseg, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
+      dict_del_str(vm, pm->globals, pseg);
+    throw;
+  }
+#endif
 }
 
 Module* pyl_import_module(VM& vm, Str* name) {

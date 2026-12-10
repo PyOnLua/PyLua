@@ -662,6 +662,9 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_throw(vm, vm.err);
   }
   vm.recover = &dz_jb;
+#if defined(PYLUA_CPP_THROW)
+  try {
+#endif
   {
     pyl_sb_register(vm, &e.sb);
     e.enc(SR_ARG(0));
@@ -672,6 +675,15 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
     vm.recover = dz_saved;
     return v_ptrv(out);
   }
+#if defined(PYLUA_CPP_THROW)
+  } catch (const PylThrown&) {
+    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
+                     localpin_n0);
+    vm.gc.freeze--;
+    std::unordered_map<GCObject*, uint32_t>().swap(e.memo);
+    throw;
+  }
+#endif
 }
 
 // ---- VM 级全局注册表（键 = <__module__>.<__qualname__>；不支持裸名键） ----
@@ -750,12 +762,24 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_throw(vm, vm.err);
   }
   vm.recover = &dz_jb;
+#if defined(PYLUA_CPP_THROW)
+  try {
+#endif
   [[maybe_unused]] PinGuard spg(vm, sv);  // L3 守卫化：解码期间保活输入串（longjmp 残留=一帧过度保活，自愈）
   Value r = d.dec(classes);
   if (d.i != d.n) d.fail("trailing data");
   vm.gc.freeze--;
   vm.recover = dz_saved;
   return r;
+#if defined(PYLUA_CPP_THROW)
+  } catch (const PylThrown&) {
+    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
+                     localpin_n0);
+    vm.gc.freeze--;
+    std::vector<Value>().swap(d.refs);
+    throw;
+  }
+#endif
 }
 
 }  // namespace pyl
