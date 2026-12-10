@@ -116,6 +116,32 @@ static Str* dunder_text(VM& vm, Value r, const char* which) {
   pyl_error(vm, EXC_TYPE, "%s returned non-string (type %s)", which, pyl_type_name(vm, r));
 }
 
+// 容器 repr 的活跃路径环检测（审计-11 H10）：仅靠 depth>20 时，[a,a,a,a] 自引用会
+// 展开 4^21 次（指数级 DoS）且输出不符合 Python 的 [...] 语义。活跃集合按对象地址
+// 判环（只比较不解引用；搬迁导致地址变化最多多展开一层，循环引用仍会被下一层命中）。
+// 顶层入口用 ReprActiveScope 记录水位：longjmp 跳过 RAII 出栈时由 CxxGuard 恢复计数。
+struct ReprActive {
+  GCObject* objs[64];
+  uint32_t n = 0;
+};
+static thread_local ReprActive g_repr_active;
+static inline bool repr_active_push(GCObject* o) {
+  for (uint32_t i = 0; i < g_repr_active.n; i++)
+    if (g_repr_active.objs[i] == o) return false;  // 已在当前路径 → 循环引用
+  if (g_repr_active.n >= (uint32_t)(sizeof(g_repr_active.objs) / sizeof(g_repr_active.objs[0])))
+    return false;  // 路径过深（depth 上限 20，正常不可达）：按循环处理防爆栈
+  g_repr_active.objs[g_repr_active.n++] = o;
+  return true;
+}
+struct ReprActivePop {
+  ~ReprActivePop() { if (g_repr_active.n) g_repr_active.n--; }
+};
+struct ReprActiveScope {
+  uint32_t saved;
+  ReprActiveScope() : saved(g_repr_active.n) {}
+  ~ReprActiveScope() { g_repr_active.n = saved; }
+};
+
 static Str* repr_impl(VM& vm, Value v, int depth) {
   if (depth > 20) return pyl_str_new(vm, "...", 3, false);
   if (v == VAL_NONE) return pyl_str_new(vm, "None", 4, true);
@@ -149,6 +175,8 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     }
     case T_LIST: {
       LocalPin pself(vm, v);  // 元素 __repr__ 可能清空外层容器并触发 GC：v 自动更新
+      if (!repr_active_push(o)) return pyl_str_new(vm, "[...]", 5, true);
+      ReprActivePop rap;
       PinGuard pe(vm, VAL_NONE);
       StrBuf sb;
       sb.init();
@@ -170,6 +198,8 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     }
     case T_TUPLE: {
       LocalPin pself(vm, v);  // 元素 __repr__ 可重入 GC：v 自动更新
+      if (!repr_active_push(o)) return pyl_str_new(vm, "(...)", 5, true);
+      ReprActivePop rap;
       StrBuf sb;
       sb.init();
       SbGuard sbg(vm, sb);
@@ -192,6 +222,8 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     }
     case T_DICT: {
       PinGuard pself(vm, v);  // 嵌套字典：元素 __repr__ 可能清空外层容器并触发 GC
+      if (!repr_active_push(o)) return pyl_str_new(vm, "{...}", 5, true);
+      ReprActivePop rap;
       StrBuf sb;
       sb.init();
       SbGuard sbg(vm, sb);
@@ -320,8 +352,9 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
         Value f = type_find_attr(vm, meta, pyl_str_c(vm, "__repr__"));
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
           Value r = pyl_call(vm, f, &v, 1);
+          PinGuard pr(vm, r);  // 用户 __repr__ 结果须跨错误分支的重入/异常构造保活（审计-11 H9）
           // 返回值须是 str（CPython：__repr__ must return a str, not int）
-          if (!(v_is_ptr(r) && v_ptr(r)->tt == T_STR)) {
+          if (!(v_is_ptr(pr.get()) && v_ptr(pr.get())->tt == T_STR)) {
             Str* mn = meta->name ? meta->name : nullptr;
             Str* mname = mn ? mn : pyl_str_c(vm, "?");
             Str* qn = mname;
@@ -331,9 +364,9 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
               qn = (Str*)v_ptr(qv);
             else if (meta->qualname) qn = meta->qualname;
             pyl_error(vm, EXC_TYPE, "%s.__repr__() must return a str, not %s",
-                      qn->data, pyl_type_name(vm, r));
+                      qn->data, pyl_type_name(vm, pr.get()));
           }
-          return (Str*)v_ptr(r);
+          return (Str*)v_ptr(pr.get());
         }
       }
       // CPython 同型：静态（内建）类型只印类名 <class 'int'>
@@ -485,6 +518,8 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
 
 Str* pyl_repr(VM& vm, Value v) {
   PYL_APICHECK_VALUE(vm, v, "pyl_repr");
+  ReprActiveScope scope;  // longjmp 穿过 repr 时恢复活跃路径水位（审计-11 H10）
+  CxxGuard<ReprActiveScope> gscope(vm, &scope);
   return repr_impl(vm, v, 0);
 }
 
@@ -510,6 +545,8 @@ Str* pyl_strvalue(VM& vm, Value v) {
       return dunder_text(vm, r, which);  // 收口前后无 GC 安全点（类型检查/可选转码）
     }
   }
+  ReprActiveScope scope;  // longjmp 穿过 repr 时恢复活跃路径水位（审计-11 H10）
+  CxxGuard<ReprActiveScope> gscope(vm, &scope);
   return repr_impl(vm, v, 0);
 }
 

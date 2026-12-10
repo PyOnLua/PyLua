@@ -1071,8 +1071,13 @@ static Value os_getenv(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!wv) return VAL_NONE;
   char* v = pyl_wide_to_u8(wv, (uint32_t)wcslen(wv));
   if (!v) return VAL_NONE;
+  RawBufOwner vo;
+  vo.p = v;
+  CxxGuard<RawBufOwner> gvo(vm, &vo);  // pyl_str_new OOM longjmp 时释放（审计-11 H15）
   Value r = v_ptrv(pyl_str_new(vm, v, (uint32_t)strlen(v), false));
   free(v);
+  v = nullptr;
+  vo.p = nullptr;
   return r;
 #else
   // POSIX：preferred 编码（UTF-8 locale 直通；否则尽力转码——编码驱动边界层）
@@ -1080,8 +1085,13 @@ static Value os_getenv(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!v) return VAL_NONE;
   if (pyl_boundary_is_utf8()) return v_ptrv(pyl_str_new(vm, v, (uint32_t)strlen(v), false));
   char* u = pyl_boundary_to_u8(v, strlen(v));
+  RawBufOwner uo;
+  uo.p = u;
+  CxxGuard<RawBufOwner> guo(vm, &uo);  // pyl_str_new OOM longjmp 时释放（审计-11 H15）
   Value r = v_ptrv(pyl_str_new(vm, u ? u : v, (uint32_t)strlen(u ? u : v), false));
   free(u);
+  u = nullptr;
+  uo.p = nullptr;
   return r;
 #endif
 }
@@ -1180,6 +1190,8 @@ static Value sub_spawn(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA2();
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "__sub_spawn expects (str, int)");
+  if (memchr(((Str*)v_ptr(ARG(0)))->data, '\0', ((Str*)v_ptr(ARG(0)))->len))
+    pyl_error(vm, EXC_VALUE, "__sub_spawn: embedded null character in command");  // 审计-11 H15
   int64_t mode = 0;
   v_as_int64(vm, ARG(1), &mode);
   Str* enc = nullptr;
@@ -1236,6 +1248,10 @@ struct SpawnTmp {
 static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
                            const SpawnEnv* env) {
   int wn = MultiByteToWideChar(CP_UTF8, 0, cmd->data, (int)cmd->len + 1, nullptr, 0);
+  // 非法 UTF-8（宿主直传）时 MultiByteToWideChar 返回 0：下方 (size_t)wn-1 会无符号下溢成
+  // 巨大 resize（审计-11 H15）。
+  if (wn <= 0)
+    pyl_error(vm, EXC_VALUE, "subprocess: command contains invalid UTF-8");
   // 用系统目录下的 cmd.exe 全路径：env= 整体替换时子进程 PATH 可能没有系统目录，
   // 靠 lpApplicationName=NULL 的搜索会失败（CPython 的 comspec 处理同因）。
   std::wstring line;
@@ -1250,8 +1266,9 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
   CxxGuard<std::wstring> gline(vm, &line);
   size_t plen = line.size();
   line.resize(plen + (size_t)wn - 1);
-  MultiByteToWideChar(CP_UTF8, 0, cmd->data, (int)cmd->len + 1,
-                      line.data() + plen, wn);
+  if (MultiByteToWideChar(CP_UTF8, 0, cmd->data, (int)cmd->len + 1,
+                          line.data() + plen, wn) != wn)
+    pyl_error(vm, EXC_VALUE, "subprocess: command contains invalid UTF-8");
   bool useo = (mode & (1 | 8)) != 0, usee = (mode & (2 | 16)) != 0;
   SpawnTmp oo, oe;  // stdout / stderr 重定向（R12：句柄创建即 INVALID_HANDLE_VALUE）
   CxxGuard<SpawnTmp> goo(vm, &oo), goe(vm, &oe);
@@ -1410,23 +1427,42 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
     oe.fd = mkstemp(oe.path);
     if (oe.fd < 0) { oe.path[0] = 0; pyl_os_error(vm, errno); }
   }
+  // env= 整体替换：envp 必须在 fork 前构造——fork 后子进程不得再分配（多线程下 malloc 锁
+  // 可死锁；审计-11 H15）。字符串本体在 fork 的 COW 副本里，子进程只填指针数组。
+  char** envp = nullptr;
+  if (env && env->set) {
+    size_t n = env->entries.size();
+    envp = (char**)malloc((n + 1) * sizeof(char*));
+    if (!envp) {
+      vm.gc.oom_pending = 1;
+      pyl_throw_oom(vm, (n + 1) * sizeof(char*));
+    }
+    for (size_t i = 0; i < n; i++) envp[i] = const_cast<char*>(env->entries[i].c_str());
+    envp[n] = nullptr;
+  }
   pid_t pid = fork();
-  if (pid < 0) pyl_os_error(vm, errno);  // 原实现落到 waitpid(-1) 把 status=0 误判为成功
+  if (pid < 0) {
+    free(envp);
+    pyl_os_error(vm, errno);  // 原实现落到 waitpid(-1) 把 status=0 误判为成功
+  }
   if (pid == 0) {  // 子：重定向后 exec（失败 _exit 127）
-    if (useo) dup2(oo.fd, STDOUT_FILENO);
-    if (usee) dup2(oe.fd, STDERR_FILENO);
-    if (env && env->set) {
-      std::vector<char*> ev;
-      ev.reserve(env->entries.size() + 1);
-      for (const std::string& e : env->entries) ev.push_back(const_cast<char*>(e.c_str()));
-      ev.push_back(nullptr);
+    if (useo) {
+      dup2(oo.fd, STDOUT_FILENO);
+      if (oo.fd != STDOUT_FILENO) close(oo.fd);  // 子进程不继承临时文件 fd
+    }
+    if (usee) {
+      dup2(oe.fd, STDERR_FILENO);
+      if (oe.fd != STDERR_FILENO) close(oe.fd);
+    }
+    if (envp) {
       char* argv[] = {(char*)"sh", (char*)"-c", cmd->data, (char*)nullptr};
-      execve(_PATH_BSHELL, argv, ev.data());
+      execve(_PATH_BSHELL, argv, envp);
     } else {
       execl(_PATH_BSHELL, "sh", "-c", cmd->data, (char*)nullptr);
     }
     _exit(127);
   }
+  free(envp);
   int status = 0;
   while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}  // 信号中断重试
   int64_t rc = WIFEXITED(status) ? WEXITSTATUS(status)
@@ -1491,6 +1527,8 @@ static Value os_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "remove expects str");
   Str* p = (Str*)v_ptr(ARG(0));
+  if (memchr(p->data, '\0', p->len))
+    pyl_error(vm, EXC_VALUE, "remove(): embedded null character in path");
 #ifdef _WIN32
   std::wstring wp = path_wide(p);
   CxxGuard<std::wstring> gwp(vm, &wp);
@@ -2487,7 +2525,11 @@ static Str* arg_str(VM& vm, uint32_t args_base, int i, const char* who) {
   if (!(v_is_ptr(ARG(i)) && v_ptr(ARG(i))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "%s() argument must be str, not %s", who,
               pyl_type_name(vm, ARG(i)));
-  return (Str*)v_ptr(ARG(i));
+  Str* s = (Str*)v_ptr(ARG(i));
+  // 路径参数统一拒绝内嵌 NUL（CRT/POSIX 只看 C 串会静默截断；审计-11 H15）
+  if (memchr(s->data, '\0', s->len))
+    pyl_error(vm, EXC_VALUE, "%s(): embedded null character in path", who);
+  return s;
 }
 // ---- v0.13 台账④：路径边界层（编码驱动，内部恒 UTF-8 → OS 原生表示） ----
 // Windows：u8→wide（W API 消费，尽力 U+FFFD——非法输入报"查无此文件"而非挂死）POSIX
@@ -2670,6 +2712,7 @@ static Value os_realpath(VM& vm, uint32_t args_base, int nargs, Dict*) {
   CxxGuard<fs::path> gfp(vm, &fp);
   std::error_code ec;
   fs::path rp = fs::weakly_canonical(fp, ec);
+  CxxGuard<fs::path> grp(vm, &rp);  // pyl_str_new OOM longjmp 时勿泄漏其内部串（审计-11 H15）
   if (ec) {  // 不存在路径：退到 absolute（CPython strict=False 同口径：不解析尾段符号链接）
     ec.clear();
     rp = fs::absolute(fp, ec);
@@ -2784,6 +2827,9 @@ static Value os_open_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "open() expects file path str");
   Str* path = (Str*)v_ptr(ARG(0));
+  // 内嵌 NUL：CRT/POSIX 只看 C 串，语义被静默截断——拒绝（审计-11 H15）
+  if (memchr(path->data, '\0', path->len))
+    pyl_error(vm, EXC_VALUE, "open(): embedded null character in path");
   int64_t flags, mode = 0777;
   if (!v_as_int64(vm, ARG(1), &flags))
     pyl_error(vm, EXC_TYPE, "open() flags must be int");
@@ -2799,7 +2845,7 @@ static Value os_open_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
     fd = _wopen(wp.c_str(), fl, (int)mode);
   }
 #else
-  fd = ::open(path->data, (int)flags, (mode_t)mode);
+  fd = ::open(path_narrow(path).c_str(), (int)flags, (mode_t)mode);
 #endif
   if (fd < 0) pyl_os_error(vm, errno, path);
   return pyl_int(vm, fd);
@@ -3203,23 +3249,35 @@ static Value os_getpid(VM& vm, uint32_t, int, Dict*) {
 static Dict* make_environ(VM& vm) {
   Dict* d = pyl_new_dict(vm);
 #ifdef _WIN32
-  LPWCH env = GetEnvironmentStringsW();
+  struct EnvBlock {
+    wchar_t* p = nullptr;
+    ~EnvBlock() {
+      if (p) FreeEnvironmentStringsW(p);
+      p = nullptr;
+    }
+  } eb;
+  CxxGuard<EnvBlock> geb(vm, &eb);  // pyl_str_new OOM longjmp 时释放环境块（审计-11 H15）
+  eb.p = GetEnvironmentStringsW();
+  LPWCH env = eb.p;
   if (env) {
     for (wchar_t* p = env; *p; p += wcslen(p) + 1) {
       wchar_t* eq = wcschr(p, L'=');
       if (eq && eq != p) {  // 跳过 Windows 兼容层以 '=' 开头的伪条目
-        char* kb = pyl_wide_to_u8(p, (uint32_t)(eq - p));
-        Str* k = pyl_str_new(vm, kb ? kb : "", kb ? (uint32_t)strlen(kb) : 0, false);
-        free(kb);
-        kb = nullptr;  // R12：规范 §8 释放后置空
-        char* vb = pyl_wide_to_u8(eq + 1, (uint32_t)wcslen(eq + 1));
-        Str* v = pyl_str_new(vm, vb ? vb : "", vb ? (uint32_t)strlen(vb) : 0, false);
-        free(vb);
-        vb = nullptr;  // R12：规范 §8 释放后置空
+        RawBufOwner ko, vo;
+        CxxGuard<RawBufOwner> gko(vm, &ko), gvo2(vm, &vo);
+        ko.p = pyl_wide_to_u8(p, (uint32_t)(eq - p));
+        Str* k = pyl_str_new(vm, ko.p ? ko.p : "", ko.p ? (uint32_t)strlen(ko.p) : 0, false);
+        free(ko.p);
+        ko.p = nullptr;
+        vo.p = pyl_wide_to_u8(eq + 1, (uint32_t)wcslen(eq + 1));
+        Str* v = pyl_str_new(vm, vo.p ? vo.p : "", vo.p ? (uint32_t)strlen(vo.p) : 0, false);
+        free(vo.p);
+        vo.p = nullptr;
         dict_set_str(vm, d, k, v_ptrv(v));
       }
     }
     FreeEnvironmentStringsW(env);
+    eb.p = nullptr;
   }
 #else
   for (char** e = ::environ; e && *e; e++) {
@@ -3228,11 +3286,13 @@ static Dict* make_environ(VM& vm) {
       Str* k = pyl_str_new(vm, *e, (uint32_t)(eq - *e), false);
       const char* rv = eq + 1;
       size_t rn = strlen(rv);
-      char* rb = pyl_boundary_is_utf8() ? nullptr : pyl_boundary_to_u8(rv, rn);
-      const char* fv = rb ? rb : rv;
-      Str* v = pyl_str_new(vm, fv, (uint32_t)(rb ? strlen(rb) : rn), false);
-      free(rb);
-      rb = nullptr;  // R12：规范 §8 释放后置空
+      RawBufOwner ro;
+      CxxGuard<RawBufOwner> gro(vm, &ro);  // pyl_str_new OOM longjmp 时释放（审计-11 H15）
+      ro.p = pyl_boundary_is_utf8() ? nullptr : pyl_boundary_to_u8(rv, rn);
+      const char* fv = ro.p ? ro.p : rv;
+      Str* v = pyl_str_new(vm, fv, (uint32_t)(ro.p ? strlen(ro.p) : rn), false);
+      free(ro.p);
+      ro.p = nullptr;
       dict_set_str(vm, d, k, v_ptrv(v));
     }
   }

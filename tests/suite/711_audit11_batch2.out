@@ -1,0 +1,13 @@
+h5h6 ok
+h7a TypeError
+h7b TypeError
+h7c TypeError
+h8 ok
+h10 ok
+h13 ok
+h14a ok
+h15 open ValueError
+h15 remove ValueError
+h15 osopen ValueError
+h16 ok
+done

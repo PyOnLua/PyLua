@@ -1,6 +1,6 @@
 inf -inf 0.0
 int huge OverflowError
-hash huge OverflowError
+hash huge ok int
 ratio huge OverflowError
 hash350 int True
 2 4 2

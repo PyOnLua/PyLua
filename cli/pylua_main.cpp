@@ -144,7 +144,7 @@ static int precompile_imports(const char* dir) {
     auto ext = p.extension();
     if (ext != ".pyl" && ext != ".py") continue;
     std::string src = fs_path_u8(p);
-    std::string stem = src.substr(0, src.size() - 4);
+    std::string stem = src.substr(0, src.size() - ext.string().size());  // .pyl=4/.py=3（审计-11 H16）
     std::error_code eo;
     if (fs::is_regular_file(fs_path_of(stem + ".out"), eo)) continue;  // suite 入口
     std::string plc = stem + ".plc";
@@ -376,26 +376,8 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
   // -c 实参 ANSI→UTF-8（2026-11-23）：Windows CRT 给 main 的是 ACP（如 cp936）编码
   // argv，而 -c 代码串与其后程序实参属 str 域（VM 恒 UTF-8）——不转则中文按 GBK
-  // 字节误读成乱码（曾在 ascii 冒烟中伪装成转义 bug）。**路径位不转**（argv[0]/
-  // 脚本路径/suite 目录）：fopen 路径层为 ANSI 直通（全仓无 u8→wide 通道），转换
-  // 反而破坏既有非 ASCII 路径可用性。一次性 CLI 转换，进程退出即回收
-  {
-    int inline_idx = 0;
-    for (int i = 1; i < argc; i++) {
-      if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) { inline_idx = i; break; }
-      // 脚本名之后的参数归脚本（可能是路径）：到脚本名为止（与下方主解析同一规则）
-      if (strncmp(argv[i], "-", 1) != 0) break;
-      if ((strcmp(argv[i], "--source-encoding") == 0 || strcmp(argv[i], "--test-suite") == 0) &&
-          i + 1 < argc)
-        i++;
-    }
-    if (inline_idx) {
-      for (int k = inline_idx + 1; k < argc; k++) {  // 失败（nullptr）保持原串
-        char* u = pyl_acp_to_u8(argv[k]);
-        if (u) argv[k] = u;
-      }
-    }
-  }
+  // 字节误读成乱码。**只在此处做一次**：下方 argv 全量 ACP→UTF-8 覆盖 -c 区域，
+  // 旧的两段式转码会把中文二次编码（审计-11 H16）。
 #endif
 #ifdef _WIN32
   // 崩溃地址捕获（调试辅助）：segfault 时打印异常码+地址（配合 addr2line 定位）

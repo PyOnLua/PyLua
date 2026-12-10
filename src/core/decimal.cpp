@@ -593,6 +593,55 @@ static BigInt* dec_bi_from_parsed(VM& vm, const DecParsed& p, bool keep_frac) {
   return bi_from_dec(vm, s.c_str(), (uint32_t)s.size(), &ok);
 }
 
+// digits × 10^exp10（exp10>=0）的 BigInt 值：平方-乘构造，不生成"补零十进制串"
+// （4M 位字符串的展开/解析是 CPU/内存 DoS；指数按二进制只需 ~log2(exp) 次乘法）。
+static Value dec_int_value_pow(VM& vm, const std::string& digits, int64_t exp10, bool neg) {
+  bool ok = false;
+  BigInt* c = bi_from_dec(vm, digits.c_str(), (uint32_t)digits.size(), &ok);
+  if (!ok) pyl_error(vm, EXC_VALUE, "decimal: invalid coefficient");
+  PinGuard pc(vm, v_ptrv(c));
+  PinGuard pt(vm, v_ptrv(bi_from_i64(vm, 10)));
+  int64_t e = exp10;
+  while (e > 0) {
+    if (e & 1) {
+      Value r = big_arith(vm, OP_MUL, bi_of_value(vm, pc.get()), bi_of_value(vm, pt.get()));
+      pc.rebind(r);
+    }
+    e >>= 1;
+    if (e) {
+      Value b = pt.get();
+      Value r = big_arith(vm, OP_MUL, bi_of_value(vm, b), bi_of_value(vm, b));
+      pt.rebind(r);
+    }
+  }
+  if (neg) {
+    Value r = big_arith(vm, OP_MUL, bi_of_value(vm, pc.get()), bi_from_i64(vm, -1));
+    pc.rebind(r);
+  }
+  return pc.get();
+}
+
+// 超大整数指数（>4M 位）的退化哈希：规格化 (sign, digits, exp10) 的 FNV。同值 Decimal
+// 必同哈希（去尾零后表示唯一）；与同值 int 的哈希不再保证（该量级 int 键不可实战使用）。
+static uint64_t dec_hash_int_spec(const std::string& digits_in, int64_t exp10, bool neg) {
+  std::string digs = digits_in;
+  int64_t e = exp10;
+  while (digs.size() > 1 && digs.back() == '0') {
+    digs.pop_back();
+    e++;
+  }
+  uint64_t h = 1469598103934665603ull ^ (uint64_t)(neg ? 1 : 0);
+  for (size_t i = 0; i < digs.size(); i++) {
+    h ^= (uint8_t)digs[i];
+    h *= 1099511628211ull;
+  }
+  for (int i = 0; i < 8; i++) {
+    h ^= (uint8_t)((uint64_t)e >> (i * 8));
+    h *= 1099511628211ull;
+  }
+  return (uint32_t)(h ^ (h >> 32));
+}
+
 uint64_t dec_hash(VM& vm, Decimal* dec) {
   mpd_t* d = dec_ptr(v_ptrv(dec));
   if (mpd_issnan(d))
@@ -623,10 +672,16 @@ uint64_t dec_hash(VM& vm, Decimal* dec) {
       return pyl_hash(vm, bi_canonical(vm, b));
     }
   }
-  if (p.exp10 >= 0) {  // 整值 → bigint → pyl_hash
-    BigInt* b = dec_bi_from_parsed(vm, p, false);
-    Rooted<BigInt*> rb(vm, b);
-    return pyl_hash(vm, bi_canonical(vm, b));
+  if (p.exp10 >= 0) {  // 整值 → bigint → pyl_hash（不展开补零串；>4M 位退化为规格化哈希）
+    int64_t total = (int64_t)p.digits.size() + p.exp10;
+    if (total <= 4000000) {
+      Value iv = dec_int_value_pow(vm, p.digits, p.exp10, p.neg);
+      PinGuard piv(vm, iv);
+      Value cv = bi_canonical(vm, bi_of_value(vm, piv.get()));
+      piv.rebind(cv);
+      return pyl_hash(vm, piv.get());
+    }
+    return dec_hash_int_spec(p.digits, p.exp10, p.neg);
   }
   int64_t k = -p.exp10;
   std::string digs = p.digits;

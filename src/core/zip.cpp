@@ -98,7 +98,45 @@ static mz_zip_archive* get_reader(VM& vm, const char* path, bool* corrupt) {
   return &ins.first->second.arc;
 }
 
-// 条目定位 + 提取（共享核）：未命中返回 nullptr 且 *miss=true
+// 流式解压缓冲：不按中央目录声明的 usize 预分配，按实际解出字节增长，
+// 总量仍受 ZIP_ENTRY_MAX 限制（防"声明 256MB、实际 1KB"的分配放大）。
+struct ZipDynBuf {
+  char* p = nullptr;
+  size_t len = 0;
+  size_t cap = 0;
+  ~ZipDynBuf() {
+    free(p);
+    p = nullptr;  // R12：规范 §8 释放后置空
+  }
+};
+
+static size_t zip_dyn_write(void* op, mz_uint64, const void* buf, size_t n) {
+  ZipDynBuf* b = (ZipDynBuf*)op;
+  if (n > ZIP_ENTRY_MAX || b->len + n > ZIP_ENTRY_MAX) return 0;
+  size_t need = b->len + n;
+  if (need > b->cap) {
+    size_t nc = b->cap ? b->cap : 65536;
+    while (nc < need) {
+      nc *= 2;
+      if (nc > ZIP_ENTRY_MAX) {
+        nc = ZIP_ENTRY_MAX;
+        break;
+      }
+    }
+    char* np = (char*)realloc(b->p, nc);
+    if (!np) return 0;
+    b->p = np;
+    b->cap = nc;
+  }
+  if (n) memcpy(b->p + b->len, buf, n);
+  b->len += n;
+  return n;
+}
+
+// 条目定位 + 提取（共享核）：未命中返回 nullptr 且 *miss=true。
+// 流式解压（ZipDynBuf + callback）：不信任中央目录声明的 usize 预分配——防"声明 256MB、
+// 实际 1KB"的分配放大与未初始化堆内存泄露；comp_size==0 且 usize>0 的畸形条目直接拒绝
+// （miniz 会"成功"但不写缓冲）。与 read_entry_at 同型（审计-11 H11）。
 static void* extract_entry(VM& vm, mz_zip_archive* arc, const char* zip_path,
                            const char* entry, ExcKind ek, bool* miss, uint32_t* out_len) {
   *miss = false;
@@ -116,13 +154,24 @@ static void* extract_entry(VM& vm, mz_zip_archive* arc, const char* zip_path,
     pyl_error(vm, ek, "zip: entry '%s' in '%s' too large (%llu bytes, limit %llu)",
               entry, zip_path, (unsigned long long)st.m_uncomp_size,
               (unsigned long long)ZIP_ENTRY_MAX);
-  size_t n = 0;
-  void* data = mz_zip_reader_extract_to_heap(arc, (mz_uint)idx, &n, 0);
-  if (!data)
+  if (st.m_comp_size == 0 && st.m_uncomp_size > 0)
+    pyl_error(vm, ek, "zip: entry '%s' in '%s' has no compressed data", entry, zip_path);
+  ZipDynBuf db;
+  CxxGuard<ZipDynBuf> gdb(vm, &db);
+  if (!mz_zip_reader_extract_to_callback(arc, (mz_uint)idx, zip_dyn_write, &db, 0))
     pyl_error(vm, ek, "zip: extract failed for '%s' in '%s' (%s)", entry, zip_path,
               mz_zip_get_error_string(mz_zip_get_last_error(arc)));
-  *out_len = (uint32_t)n;
-  return data;
+  *out_len = (uint32_t)db.len;
+  char* out = db.p;
+  if (!out) {  // 空条目：调用方以非 null 判定命中、按 len=0 使用
+    out = (char*)malloc(1);
+    if (!out) {
+      vm.gc.oom_pending = 1;
+      pyl_throw_oom(vm, 1);
+    }
+  }
+  db.p = nullptr;  // 所有权移交调用方（free 契约同 pyl_read_file）
+  return out;
 }
 
 // ---------------- zipfile 模块底座 natives（挂 builtins，脚本层转语义） ----
@@ -174,41 +223,6 @@ static Value zn_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
     list_push(vm, out, row);
   }
   return v_ptrv(out);
-}
-
-// 流式解压缓冲：不按中央目录声明的 usize 预分配，按实际解出字节增长，
-// 总量仍受 ZIP_ENTRY_MAX 限制（防"声明 256MB、实际 1KB"的分配放大）。
-struct ZipDynBuf {
-  char* p = nullptr;
-  size_t len = 0;
-  size_t cap = 0;
-  ~ZipDynBuf() {
-    free(p);
-    p = nullptr;  // R12：规范 §8 释放后置空
-  }
-};
-
-static size_t zip_dyn_write(void* op, mz_uint64, const void* buf, size_t n) {
-  ZipDynBuf* b = (ZipDynBuf*)op;
-  if (n > ZIP_ENTRY_MAX || b->len + n > ZIP_ENTRY_MAX) return 0;
-  size_t need = b->len + n;
-  if (need > b->cap) {
-    size_t nc = b->cap ? b->cap : 65536;
-    while (nc < need) {
-      nc *= 2;
-      if (nc > ZIP_ENTRY_MAX) {
-        nc = ZIP_ENTRY_MAX;
-        break;
-      }
-    }
-    char* np = (char*)realloc(b->p, nc);
-    if (!np) return 0;
-    b->p = np;
-    b->cap = nc;
-  }
-  if (n) memcpy(b->p + b->len, buf, n);
-  b->len += n;
-  return n;
 }
 
 // 按索引提取条目（重复名/按 ZipInfo 精确抽取共用；越界返回 None）
@@ -461,13 +475,19 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
   const char* env = getenv("PYLUAPLZCACHE");
   std::string base;
   CxxGuard<std::string> gbase(vm, &base);
-  if (env && *env) base = env;
+  bool base_is_default = !(env && *env);
+  if (!base_is_default) base = env;
   else {
     const char* tmp = getenv("TEMP");
     if (!tmp || !*tmp) tmp = getenv("TMP");
     if (!tmp || !*tmp) tmp = getenv("TMPDIR");
     if (!tmp || !*tmp) tmp = "/tmp";
+#ifdef _WIN32
     base = std::string(tmp) + "/pylua_plz";
+#else
+    // 多用户主机：默认缓存父目录带 uid（/tmp 全局可写，固定名可被他人先占并整目录替换）。
+    base = std::string(tmp) + "/pylua_plz_" + std::to_string((unsigned)geteuid());
+#endif
   }
   std::string key = std::string(zip_path) + "|" + entry;
   CxxGuard<std::string> gkey(vm, &key);
@@ -489,6 +509,34 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
     struct stat sb;
     return lstat(dp.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode) && sb.st_uid == geteuid();
   };
+  // 默认父目录同样校验属主/非符号链接并收紧到 0700：仅校验叶子目录不足以阻止
+  // “父目录被他人持有 → 整目录替换后再 dlopen”的劫持（审计-11 H12）。
+  if (base_is_default) {
+    fs::create_directories(fs_path_of(base), ec);
+    if (ec) {
+      free(data);
+      data = nullptr;
+      std::string ds = fs_path_u8(fs_path_of(base));
+      CxxGuard<std::string> gds(vm, &ds);
+      pyl_error(vm, EXC_IMPORT, "zip: cannot create cache dir '%s'", ds.c_str());
+    }
+    if (!cache_dir_safe(fs_path_of(base))) {
+      free(data);
+      data = nullptr;
+      std::string ds = fs_path_u8(fs_path_of(base));
+      CxxGuard<std::string> gds(vm, &ds);
+      pyl_error(vm, EXC_IMPORT, "zip: unsafe cache dir '%s'", ds.c_str());
+    }
+    std::error_code pec0;
+    fs::permissions(fs_path_of(base), fs::perms::owner_all, pec0);
+    if (pec0) {
+      free(data);
+      data = nullptr;
+      std::string ds = fs_path_u8(fs_path_of(base));
+      CxxGuard<std::string> gds(vm, &ds);
+      pyl_error(vm, EXC_IMPORT, "zip: cannot protect cache dir '%s'", ds.c_str());
+    }
+  }
 #endif
   if (fs::exists(dest, ec) &&
 #ifndef _WIN32

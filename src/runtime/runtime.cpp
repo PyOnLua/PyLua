@@ -3469,6 +3469,9 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "open() expects file path str");
   Str* path = (Str*)v_ptr(ARG(0));
+  // 内嵌 NUL 会被宽/narrow 路径静默截断（打开的是前缀文件）——拒绝（审计-11 H15）
+  if (memchr(path->data, '\0', path->len))
+    pyl_error(vm, EXC_VALUE, "open(): embedded null character in path");
   char mode_c[8] = "r";
   Str* enc_name = nullptr;
   Str* errs_name = nullptr;
