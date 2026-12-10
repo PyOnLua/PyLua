@@ -5183,6 +5183,7 @@ Value pyl_call(VM& vm, Value f, Value* args, uint32_t nargs) {
 }
 
 Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
+  gc_assert_allowed(vm, "pyl_call_kw");
   PYL_APICHECK_VALUE(vm, f, "pyl_call_kw.f");
   Coroutine* co = vm.co;
   uint32_t top = co->stack_top;
@@ -5271,6 +5272,7 @@ __attribute__((noinline)) static int pcall_land(VM& vm, jmp_buf* jb, jmp_buf* sa
 }
 
 int pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out) {
+  gc_assert_allowed(vm, "pyl_pcall");
   PYL_APICHECK_VALUE(vm, f, "pyl_pcall.f");
   jmp_buf jb;
   jmp_buf* volatile saved = vm.recover;
@@ -5298,6 +5300,7 @@ int pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out) {
 
 // 原生保护调用：在 pyl_pcall 同款落点下运行一段原生序列 fn(vm, ud)
 int pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out) {
+  gc_assert_allowed(vm, "pyl_pcall_native");
   jmp_buf jb;
   jmp_buf* volatile saved = vm.recover;
   Coroutine* volatile entry_co = vm.co;
@@ -5382,6 +5385,7 @@ static bool mon_py_resume_guarded(VM& vm, CallInfo* ci) {
 }
 
 Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
+  gc_assert_allowed(vm, "pyl_resume");
   // 「传不钉」契约：到下方 `co->resume_arg = arg` 之前不得有任何重入（arg 写入协程字段才成根——gc_trav_coroutine 扫它）。
 #ifdef PYLUA_APICHECK
   uint32_t reentry_seq0 = vm.reentry_seq;

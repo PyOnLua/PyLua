@@ -979,6 +979,7 @@ struct VM {
   Value meta_call_skip;        // VAL_UNDEF = 无标记
   // 禁 GC 守卫的登记栈：pauses[0, pause_n)，栈顶是最近进入的守卫。按需分配（第一次 GcPause 才分配），走 vm.alloc_fn（vm_destroy 释放）
   GcPauseRec* pauses; uint32_t pause_n, pause_cap;
+  uint32_t no_gc_depth;  // NoGCGuard 嵌套深度（APICHECK 断言用；Release 不增不减）
   // NotImplemented 单例
   Value not_impl;
   // ---- per-VM 状态 ----
@@ -2148,12 +2149,92 @@ struct RootScope {
 #undef PYL_KEEP_NONMOVING
 };
 
-// Handle：roots 槽的稳定索引。数组扩容不影响索引；GC 扫描 roots[0, roots_n) 即得到全部显式根。
-struct Handle {
-  uint32_t idx;
-  Value get(const VM& vm) const { return vm.co->roots[idx]; }
-  void set(VM& vm, Value v) const { vm.co->roots[idx] = v; }
+// ============ NoGCGuard / typed Root<T> / Handle<T> ============
+// M2：把“解包裸指针”变成必须出示令牌的显式动作。
+// Release 下 NoGCGuard 为空类；APICHECK 下维护 vm.no_gc_depth，GC/重入入口断言为 0。
+struct NoGCGuard {
+#ifdef PYLUA_APICHECK
+  VM& vm;
+  explicit NoGCGuard(VM& vm_) : vm(vm_) { ++vm.no_gc_depth; }
+  ~NoGCGuard() { if (vm.no_gc_depth) --vm.no_gc_depth; }
+  NoGCGuard(const NoGCGuard&) = delete;
+  NoGCGuard& operator=(const NoGCGuard&) = delete;
+#else
+  explicit NoGCGuard(VM&) {}
+  NoGCGuard(const NoGCGuard&) = delete;
+  NoGCGuard& operator=(const NoGCGuard&) = delete;
+#endif
 };
+
+inline void gc_assert_allowed(VM& vm, const char* site) {
+#ifdef PYLUA_APICHECK
+  if (vm.no_gc_depth != 0) {
+    fprintf(stderr, "[apicheck] FATAL: GC/reentry at %s inside NoGCGuard (depth=%u)\n",
+            site ? site : "?", vm.no_gc_depth);
+    abort();
+  }
+#else
+  (void)vm;
+  (void)site;
+#endif
+}
+
+template <class T>
+class Handle;
+
+// Root<T>：占一个精确根槽；析构退回。T 的首成员必须是 GCObject h（旧对象模型不继承）。
+template <class T>
+class Root {
+ public:
+  Root(VM& vm, T* obj) : vm_(&vm), idx_(gc_pin(vm, v_ptrv(obj))) {}
+  explicit Root(VM& vm, Value v) : vm_(&vm), idx_(gc_pin(vm, v)) {}
+  ~Root() {
+    if (vm_ && idx_ != 0xFFFFFFFFu) gc_unpin_at(vm_->co, idx_);
+  }
+  Root(const Root&) = delete;
+  Root& operator=(const Root&) = delete;
+
+  [[nodiscard]] Handle<T> handle() const;
+  [[nodiscard]] Value value() const { return vm_->co->roots[idx_]; }
+  void set(Value v) { vm_->co->roots[idx_] = v; }
+  void set(T* p) { set(v_ptrv(p)); }
+  // 裸指针只能凭 NoGCGuard 取出；每次调用都从根槽重读最新地址。
+  [[nodiscard]] T* raw(const NoGCGuard&) const {
+    return reinterpret_cast<T*>(v_ptr(value()));
+  }
+
+ private:
+  template <class U>
+  friend class Handle;
+  VM* vm_;
+  uint32_t idx_;
+};
+
+// Handle<T>：Root 的只读索引视图；只能由 Root<T> 构造。
+template <class T>
+class Handle {
+ public:
+  Handle(const Root<T>& r) : vm_(r.vm_), idx_(r.idx_) {}
+  Handle(const Handle&) = default;
+  Handle& operator=(const Handle&) = default;
+
+  Handle(T*) = delete;
+  Handle& operator=(T*) = delete;
+
+  [[nodiscard]] Value value() const { return vm_->co->roots[idx_]; }
+  [[nodiscard]] T* raw(const NoGCGuard&) const {
+    return reinterpret_cast<T*>(v_ptr(value()));
+  }
+
+ private:
+  VM* vm_;
+  uint32_t idx_;
+};
+
+template <class T>
+Handle<T> Root<T>::handle() const {
+  return Handle<T>(*this);
+}
 // HandleScope / RootFrame 是 RootScope 的显式命名别名（同一套 roots 水位）。
 using HandleScope = RootScope;
 using RootFrame = RootScope;

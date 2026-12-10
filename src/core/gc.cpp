@@ -2618,6 +2618,7 @@ static bool gc_major_due(VM& vm) {
 void gc_full(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze) return;
+  gc_assert_allowed(vm, "gc_full");
 #ifdef PYLUA_APICHECK
   vm.reentry_seq++;              // 传不钉契约：回收入口即重入点（APICHECK 断言用）
 #endif
@@ -2769,6 +2770,7 @@ static void gc_minor_impl(VM& vm, bool full) {
   GC& g = vm.gc;
   if (g.freeze) return;                    // 冻结：编译期不回收
   if (!full && g.user_pause) return;       // 关键区：自动回收不运行（显式 full 不受影响）
+  gc_assert_allowed(vm, "gc_minor");
   // 增量 major 进行中：自动 minor 交 gc_full 收口；full 调用方应已收口。
   if (g.phase != GCS_PAUSE) {
     if (!full) gc_full(vm);
@@ -2986,6 +2988,7 @@ __attribute__((noinline)) static void gc_oom_recover(VM& vm) {
 void gc_check(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze || g.user_pause) return;  // 冻结/关键区禁用：自动回收不运行（显式 gc_full 不受 user_pause 影响）
+  gc_assert_allowed(vm, "gc_check");
 #ifdef PYLUA_APICHECK
   vm.reentry_seq++;  // 传不钉契约：安全点即重入点（drain 回调可跑脚本）；release 无读者
 #endif

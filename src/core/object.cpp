@@ -4440,9 +4440,12 @@ static bool descr_readonly_field(VM& vm, uint8_t pk, Str* name) {
 // 实例通用属性写（property setter / __dict__ 整体替换 / attrs 落表）——CPython
 // PyObject_GenericSetAttr 同序；object.__setattr__ 与无自定义 __setattr__ 时的公共落点。
 void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
-  Instance* in = (Instance*)v_ptr(obj);
-  PinGuard pobj(vm, obj);  // 实例可搬：探测里的 __eq__ 可能触发 GC
-  auto IN = [&]() -> Instance* { return (Instance*)v_ptr(pobj.get()); };
+  Root<Instance> robj(vm, (Instance*)v_ptr(obj));  // typed 根：探测里的 __eq__ 可能触发 GC
+  auto IN = [&]() -> Instance* {
+    NoGCGuard nogc(vm);
+    return robj.raw(nogc);  // 每次从根槽重读最新地址
+  };
+  Instance* in = IN();
   if (descr_readonly_field(vm, in->type->payload_kind, name))
     pyl_error(vm, EXC_ATTRIBUTE, "attribute '%s' of '%s' objects is not writable",
               name->data, in->type->name ? in->type->name->data : "?");
@@ -4484,7 +4487,7 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
       uint32_t nslot = 0;
       Shape* child = shape_child(vm, base, name, &nslot);
       if (!child) {
-        Value ov = pobj.get();
+        Value ov = robj.value();
         pyl_inst_materialize(vm, ov);  // 超限：物化（幂等），随后走字典路径
         in = (Instance*)v_ptr(ov);
       } else {

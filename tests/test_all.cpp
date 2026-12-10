@@ -1558,6 +1558,25 @@ static void kt_oom_fn(VM& vm, void* ud) {
   (void)ud;
   for (int i = 0; i < 200; i++) pyl_new_list(vm);
 }
+// M2：typed Root/Handle 只能从根槽取裸指针；NoGCGuard 深度在退出后归零
+static void test_typed_roots() {
+  mark("[troot] enter\n");
+  VM* vm = vm_create();
+  Value lv = v_ptrv(pyl_new_list(*vm));
+  {
+    Root<List> r(*vm, (List*)v_ptr(lv));
+    Handle<List> h = r.handle();
+    CHECK(h.value() == lv);
+    {
+      NoGCGuard g(*vm);
+      CHECK(h.raw(g) == (List*)v_ptr(lv));
+    }
+  }
+  CHECK(vm->no_gc_depth == 0);
+  vm_destroy(vm);
+  mark("[troot] done\n");
+}
+
 static void test_keep_table() {
   mark("[ktab] enter\n");
   // ---- 分配不自动入根 / _tmp 同义 / 无根对象可被全量回收 ----
@@ -6022,6 +6041,7 @@ int main(int argc, char** argv) {
     {"threads_oom", test_threads_oom},
     {"dict_memo_str", test_dict_memo_str},
     {"root_scope", test_root_scope},
+    {"typed_roots", test_typed_roots},
     {"keep_table", test_keep_table},
     {"compiler_rejects", test_compiler_rejects},
     {"proto_depth_roundtrip", test_proto_depth_roundtrip},
