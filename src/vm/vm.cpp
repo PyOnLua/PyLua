@@ -286,12 +286,15 @@ jmp_buf* pyl_set_fatal_anchor(jmp_buf* b) {
     pyl_cxx_cleanup(vm, vm.recover);
     pyl_sb_cleanup(vm, vm.recover);
   }
-  // 隐式 __context__
-  if (!(v_is_ptr(vm.mem_err) && exc == vm.mem_err) &&
-      v_is_ptr(exc) && v_ptr(exc)->tt == T_INSTANCE &&
-      !exc_linked(vm, exc, "__context__")) {
+  // 隐式 __context__：exc_linked/exc_link 可经用户 __setattr__ 重入并搬迁异常实例——
+  // vm.err 是根，每步之后从根槽重载（审计-11 M5）。
+  Value excv = vm.err;
+  if (!(v_is_ptr(vm.mem_err) && excv == vm.mem_err) &&
+      v_is_ptr(excv) && v_ptr(excv)->tt == T_INSTANCE &&
+      !exc_linked(vm, excv, "__context__")) {
     Value ctx = find_active_exc(vm);
-    if (ctx != VAL_NONE && ctx != exc) exc_link(vm, exc, "__context__", ctx);
+    excv = vm.err;
+    if (ctx != VAL_NONE && ctx != excv) exc_link(vm, excv, "__context__", ctx);
   }
 #ifdef PYL_VM_TRACE
   {
@@ -3954,6 +3957,9 @@ enter_loop:;
       VM_BREAK();
     }
     VM_CASE(CALL) {
+      // 畸形字节码：B=0 会让 nargs-1 无符号下溢（审计-11 L2）
+      if (i_b(inst) == 0)
+        pyl_error(vm, EXC_RUNTIME, "invalid bytecode: CALL with zero argument count");
       // 调试：CALL 事件（在 IC/参数整理之前；回调可能搬栈，随后重算 fi）
       if (__builtin_expect(vm.mon_any != 0, 0)) {
         uint32_t fi0 = (uint32_t)(base - vm.co->stack) + i_a(inst);
@@ -4138,6 +4144,9 @@ enter_loop:;
       VM_BREAK();
     }
     VM_CASE(TAILCALL) {
+      // 畸形字节码：B=0 会让 nargs-1 无符号下溢（审计-11 L2）
+      if (i_b(inst) == 0)
+        pyl_error(vm, EXC_RUNTIME, "invalid bytecode: TAILCALL with zero argument count");
       // 调试：TAILCALL 同样按 CALL 事件分发
       if (__builtin_expect(vm.mon_any != 0, 0)) {
         uint32_t fi0 = (uint32_t)(base - vm.co->stack) + i_a(inst);
@@ -5049,14 +5058,15 @@ enter_loop:;
       if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
         if (!exc_is(vm, v, EXC_BASE))
           pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
+        LocalPin lpv(vm, v);  // exc_link 可经用户 __setattr__ 重入并搬迁异常值（审计-11 M5）
         if (i_k(inst)) {
           Value cause = R(i_b(inst));
           chk_def(vm, cause);  // 缺省/垃圾槽不得进 exc_link
           LocalPin lpcause(vm, cause);  // exc_link 可经用户 __setattr__ 重入，cause 随搬迁自动更新
-          if (!v_is_none(cause)) exc_link(vm, v, "__cause__", cause);
-          exc_link(vm, v, "__suppress_context__", VAL_TRUE);
+          if (!v_is_none(cause)) exc_link(vm, lpv.get(), "__cause__", cause);
+          exc_link(vm, lpv.get(), "__suppress_context__", VAL_TRUE);
         }
-        pyl_throw(vm, v);  // 隐式 __context__ 在 pyl_throw 单咽喉挂接
+        pyl_throw(vm, lpv.get());  // 隐式 __context__ 在 pyl_throw 单咽喉挂接
       }
       if (v_is_ptr(v) && v_ptr(v)->tt == T_TYPE) {
         // 🔴局部名不得叫 inst——会遮蔽指令变量致 i_k/i_b 读 Value 位（本轮实踩）

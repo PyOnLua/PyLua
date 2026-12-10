@@ -2133,10 +2133,14 @@ struct Parser {
       if (at_op(P_SLASH)) {  // lambda a, /, b: …（PEP 570）：`/` 之前的位置形参是仅位置的
         uint32_t sline = cur().line;
         if (star_seen) { err = {sline, "/ must be ahead of *"}; return nullptr; }
-        bool any = false;
+        bool any = false, dup = false;
         for (Node* pa : n->kids)
-          if (!pa->star && !pa->dstar) { any = true; pa->posonly = true; }
-        if (!any) { err = {sline, "invalid syntax"}; return nullptr; }
+          if (!pa->star && !pa->dstar) {
+            any = true;
+            if (pa->posonly) dup = true;  // 已有一组仅位置形参：重复的 '/'（审计-11 M11）
+            pa->posonly = true;
+          }
+        if (!any || dup) { err = {sline, "invalid syntax"}; return nullptr; }
         advance();
         if (at_op(P_COMMA)) { advance(); continue; }
         break;

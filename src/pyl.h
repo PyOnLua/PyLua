@@ -147,7 +147,9 @@ inline int32_t  i_sj(Instruction i)   { return ((int32_t)i) >> 7; }
 constexpr int   SBX_BIAS = 0xFFFF;
 
 constexpr Instruction mk_iABC(Op op, int a, int b, int c) {
-  return (Instruction)op | ((a & 0xFF) << 7) | ((c & 0xFF) << 16) | ((b & 0xFF) << 24);
+  // 移位前先转无符号：`(b & 0xFF) << 24` 在 int 上是 0xFF000000 溢出（有符号左移 UB；审计-11 L1）
+  return (Instruction)op | ((Instruction)((uint32_t)a & 0xFFu) << 7) |
+         ((Instruction)((uint32_t)c & 0xFFu) << 16) | ((Instruction)((uint32_t)b & 0xFFu) << 24);
 }
 constexpr Instruction mk_iABCk(Op op, int a, int b, int c, int k = 1) {
   return mk_iABC(op, a, b, c) | ((Instruction)(k & 1) << 15);  // k 位（bit15）
@@ -1916,7 +1918,7 @@ inline void stack_shrink_top(Coroutine* co, uint32_t new_top) {
     for (uint32_t i = new_top; i < old; i++) co->stack[i] = VAL_NONE;
   } else if (new_top > old) {
     co->stack_top = new_top;  // 语义完整性：入帧 bump 仍允许（不常用）
-    co->dead_wm = new_top;    // 未清写抬升：触及区间转"可能脏"（清水位记账）
+    if (new_top > co->dead_wm) co->dead_wm = new_top;  // 只抬不降：不把未清写区误标成清水区（审计-11 M3）
   }
 }
 // 栈顶抬升契约：活窗 [0, stack_top) 恒为已初始化值。cleared_from = 调用方合法写入终点（调用约定实参寄存器位于 maxstack 之外、先写后抬——[old_top, cleared_from) 是实参不得清）；[max(old_top, cleared_from), new_top) 统一清 VAL_NONE 后抬升。一切抬升点必须经此入口：旧分散 bump 曾把未写槽圈进活窗 → 根扫描标记旧帧残留 → 滞后 UAF（栈协议洞族，16:500 真身）
@@ -1932,7 +1934,8 @@ inline void stack_raise_top(Coroutine* co, uint32_t new_top, uint32_t cleared_fr
   uint32_t from = cleared_from > co->stack_top ? cleared_from : co->stack_top;
   for (uint32_t i = from; i < new_top; i++) co->stack[i] = VAL_NONE;
   co->stack_top = new_top;
-  co->dead_wm = new_top;  // [old_top, cleared_from) 为调用方实参区（已写=可能脏）
+  // [old_top, cleared_from) 为调用方实参区（已写=可能脏）：只抬不降水位（审计-11 M3）
+  if (new_top > co->dead_wm) co->dead_wm = new_top;
 }
 inline uint32_t gc_pin(VM& vm, Value v) {
   Coroutine* co = vm.co;

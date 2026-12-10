@@ -1,0 +1,20 @@
+m7 ok
+m1 ok
+mode 'rr' ValueError
+mode 'rbb' ValueError
+mode 'rbt' ValueError
+mode '' ValueError
+readable: False
+wread OSError
+wreadline OSError
+wplus read: abc
+pop: 3 1 2 []
+pop empty IndexError
+gnosuch re.error
+gmissing re.error
+l8 ok
+utime int TypeError
+utime len TypeError
+fspec != parsed
+m10 ok
+done

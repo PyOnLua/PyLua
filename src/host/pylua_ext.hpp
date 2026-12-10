@@ -103,15 +103,25 @@ using RootFrame = RootScope;
 // ============================================================================
 // 基于 ABI v5 的 getiter / iternext 槽。语义对齐宿主 IterGuard：
 //   · 构造即 api->getiter；失败 → ok()==false（err 被吞，不抛）
-//   · next() 触发脚本 __next__（可重入 + GC），迭代器与当前元素都挂在根栈上
+//   · next() 触发脚本 __next__（可重入 + GC），迭代器与当前元素都保活
 //   · 迭代过程出错（*err=1）→ 以 api->raise_value 重新抛出（longjmp）
+// v8 句柄模型：临时句柄整帧存活，长循环会累积——next() 每轮与析构均
+// temp_release 释放此前产物；**要把元素返回/跨轮保留，先 api->handle_retain(v)**。
 class IterGuard {
  public:
   IterGuard(const pyl_ApiV1* api, pyl_vm* vm, Value src)
-      : api_(api), vm_(vm), it_(PYL_NONE), mark_it_(0), mark_elem_(0), ok_(false) {
+      : api_(api), vm_(vm), it_(PYL_NONE), mark_it_(0), mark_elem_(0), ok_(false),
+        tmark0_(0), tmark_(0),
+        v8_(api->temp_mark != nullptr && api->temp_release != nullptr) {
+    if (v8_) tmark0_ = api->temp_mark(vm);  // 迭代器句柄本身也落在本帧临时区，析构一并回收
     int err = 0;
     it_ = api->getiter(vm, src, &err);
     if (err) return;
+    if (v8_) {
+      tmark_ = api->temp_mark(vm);  // it_ 位于水位之下：逐轮释放产物不影响迭代器
+      ok_ = true;
+      return;
+    }
     mark_it_ = api->roots_mark(vm);
     api->roots_push(vm, it_);
     mark_elem_ = api->roots_mark(vm);
@@ -119,6 +129,7 @@ class IterGuard {
     ok_ = true;
   }
   ~IterGuard() {
+    if (v8_) { api_->temp_release(vm_, tmark0_); return; }  // 含 getiter 失败时产生的临时句柄
     if (ok_) api_->roots_release(vm_, mark_it_);
   }
 
@@ -131,13 +142,22 @@ class IterGuard {
   // true = 产出（*out 有效）；false = 耗尽；出错重新抛出
   bool next(Value* out) {
     if (!ok_) return false;
+    if (v8_) {
+      // ABI v8：roots_mark/release 已退化为 no-op，长循环里逐轮产生的临时句柄
+      // 会存活到帧返回（累积成根）——每轮先截回水位释放上一轮产物（审计-11 L7）。
+      // 契约同旧版：上一次 next() 的 *out 在下一次 next() 后失效；LIFO——本守卫之后
+      // 调用方自行取得的临时句柄也会一并释放，需要跨轮保留时先 handle_retain。
+      api_->temp_release(vm_, tmark_);
+    }
     int err = 0;
     int r = api_->iternext(vm_, it_, out, &err);
     if (r < 0) api_->raise_value(vm_, *out);  // noreturn
     if (r == 0) return false;
-    // 元素根换值：先截回元素 mark，再压入本轮产物（仍保持 LIFO）
-    api_->roots_release(vm_, mark_elem_);
-    api_->roots_push(vm_, *out);
+    if (!v8_) {
+      // 元素根换值：先截回元素 mark，再压入本轮产物（仍保持 LIFO）
+      api_->roots_release(vm_, mark_elem_);
+      api_->roots_push(vm_, *out);
+    }
     return true;
   }
 
@@ -147,6 +167,8 @@ class IterGuard {
   Value it_;
   uint32_t mark_it_, mark_elem_;
   bool ok_;
+  uint32_t tmark0_, tmark_;
+  bool v8_;
 };
 
 // ============================================================================
@@ -171,8 +193,9 @@ struct RawBufOwner {
     p = nullptr;
     return r;
   }
-  // 换持：释放旧缓冲后接管新缓冲
+  // 换持：释放旧缓冲后接管新缓冲（同指针 = 自重置：不重复 free，审计-11 L7）
   void reset(char* buf) {
+    if (buf == p) return;
     std::free(p);
     p = buf;
   }

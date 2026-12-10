@@ -3481,18 +3481,26 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       pyl_error(vm, EXC_TYPE, "open() mode must be str");
     Str* m = (Str*)v_ptr(ARG(1));
     mode_s = m;
-    int has_r = 0, has_w = 0, has_a = 0, has_x = 0, has_plus = 0, has_b = 0;
+    int has_r = 0, has_w = 0, has_a = 0, has_x = 0, has_plus = 0, has_b = 0, has_t = 0;
+    unsigned seen = 0;
     for (uint32_t i = 0; i < m->len; i++) {
+      unsigned bit = 0;
       switch (m->data[i]) {
-        case 'r': has_r = 1; break;
-        case 'w': has_w = 1; break;
-        case 'a': has_a = 1; break;
-        case 'x': has_x = 1; break;
-        case '+': has_plus = 1; break;
-        case 'b': case 't': has_b |= (m->data[i] == 'b'); break;
+        case 'r': has_r = 1; bit = 1u << 0; break;
+        case 'w': has_w = 1; bit = 1u << 1; break;
+        case 'a': has_a = 1; bit = 1u << 2; break;
+        case 'x': has_x = 1; bit = 1u << 3; break;
+        case '+': has_plus = 1; bit = 1u << 4; break;
+        case 'b': has_b = 1; bit = 1u << 5; break;
+        case 't': has_t = 1; bit = 1u << 6; break;
         default: pyl_error(vm, EXC_VALUE, "invalid mode: '%c'", m->data[i]);
       }
+      if (seen & bit)
+        pyl_error(vm, EXC_VALUE, "invalid mode: '%.*s'", (int)m->len, m->data);  // 重复字符（审计-11 M12）
+      seen |= bit;
     }
+    if (has_b && has_t)
+      pyl_error(vm, EXC_VALUE, "can't have text and binary mode at once");
     if (has_r + has_w + has_a + has_x != 1)
       pyl_error(vm, EXC_VALUE, "must have exactly one of create/read/write/append mode");
     char* p = mode_c;

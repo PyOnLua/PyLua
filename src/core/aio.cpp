@@ -102,7 +102,7 @@ struct Watcher {
   int token;
   int fd;
   AioOp op;
-  int want;            // READ: maxlen；SEND: 残余偏移
+  uint32_t want;       // READ: maxlen；SEND: 残余偏移（uint64 长度域内的安全偏移；int 会溢出 UB）
   std::string buf;     // SEND: 待发数据（残余自 want 起）
 #ifdef _WIN32
   OVERLAPPED ov;       // 重叠 I/O 载体（本结构生命周期 = 挂起期间稳定）
@@ -370,7 +370,7 @@ void posix_dispatch_ready(AioState& st, Watcher* w) {
     size_t left = w->buf.size() - (size_t)w->want;
     ssize_t n = send(fd, p, left, MSG_NOSIGNAL);  // 对端已关：要 EPIPE，不要 SIGPIPE 杀进程
     if (n >= 0) {
-      w->want += (int)n;
+      w->want += (uint32_t)n;
       if ((size_t)w->want == w->buf.size())
         ev_push(st, w->token, 0, std::to_string(w->buf.size()));
       // 部分发送：留 watcher 等下次可写
@@ -443,8 +443,8 @@ bool iocp_dispatch(AioState& st, Watcher* w, BOOL ok, DWORD bytes, int wsa_err) 
         err_push(st, w->token, "send failed");
         break;
       }
-      w->want += (int)bytes;
-      if (w->want >= 0 && (size_t)w->want < w->buf.size()) {
+      w->want += (uint32_t)bytes;
+      if ((size_t)w->want < w->buf.size()) {
         WSABUF wb;
         wb.len = (ULONG)(w->buf.size() - (size_t)w->want);
         wb.buf = w->buf.data() + w->want;
@@ -455,7 +455,7 @@ bool iocp_dispatch(AioState& st, Watcher* w, BOOL ok, DWORD bytes, int wsa_err) 
         err_push(st, w->token, "send failed");
         break;
       }
-      ev_push(st, w->token, 0, std::to_string((unsigned long long)(w->want > 0 ? w->want : 0)));
+      ev_push(st, w->token, 0, std::to_string((unsigned long long)w->want));
       break;
     }
     case OP_ACCEPT: {
@@ -666,7 +666,7 @@ int aio_send(AioState& st, int fd, const char* data, uint32_t len) {
   }
   Watcher* w = watch_new(st, fd, OP_WRITE, token);
   w->buf.assign(data, len);
-  w->want = n > 0 ? (int)n : 0;
+  w->want = n > 0 ? (uint32_t)n : 0;
   watch_attach(st, w);
   return token;
 #endif
@@ -961,10 +961,6 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
                           PluginObj* owner_obj = nullptr) {
   if (!fn) return;
   uint32_t ab = vm.co->stack_top;
-  stack_ensure(vm, vm.co, ab + 1);
-  vm.co->stack[ab] = (Value)payload;
-  vm.co->stack_top = ab + 1;
-  if (vm.co->dead_wm < ab + 1) vm.co->dead_wm = ab + 1;
   uint32_t volatile save_base = vm.ext_args_base;
   int32_t volatile save_n = vm.ext_nargs;
   Value save_kw_v = vm.ext_kw ? v_ptrv(vm.ext_kw) : VAL_NONE;
@@ -1005,6 +1001,13 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
   vm.abi_temp_floor = abi_base;
   vm.abi_roots_floor = vm.abi_roots_n;
   {
+    // ABI v8：payload 是"立即数或句柄"，ext 实参槽必须放解码后的 Value（api->arg 直接读栈）。
+    // 解码放在 setjmp 之后：陈旧句柄 pyl_error 走本层落点，不穿透插件 C 栈帧（审计-11 M8）。
+    Value pv = abi_handle_get(vm, payload);
+    stack_ensure(vm, vm.co, ab + 1);
+    vm.co->stack[ab] = pv;
+    vm.co->stack_top = ab + 1;
+    if (vm.co->dead_wm < ab + 1) vm.co->dead_wm = ab + 1;
     fn(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, ab, 1, nullptr, user);
   }
   abi_frame_release(vm, abi_base);
@@ -1146,31 +1149,47 @@ int pyl_aio_unwatch(VM& vm, void* owner, int fd, uint32_t mask, int64_t token) {
   AioState* sp = (AioState*)vm.aio_state;
   if (!sp) return -1;
   AioState& st = *sp;
-  auto match = [&](const ReadyWatch& r) {
-    return r.token == token && (r.mask & mask) != 0 && (!owner || r.owner == owner);
-  };
+  // 只摘请求的位：按 mask 重叠判定会整条删除，丢掉未取消的另一方向兴趣（审计-11 M8）。
   bool hit = false;
 #ifdef _WIN32
   auto it = st.ready.find(fd);
   if (it != st.ready.end()) {
-    size_t before = it->second.size();
-    it->second.erase(std::remove_if(it->second.begin(), it->second.end(), match),
-                     it->second.end());
-    hit = it->second.size() != before;
-    if (it->second.empty()) st.ready.erase(it);
+    auto& v = it->second;
+    for (size_t i = 0; i < v.size();) {
+      ReadyWatch& r = v[i];
+      if (r.token == token && (!owner || r.owner == owner) && (r.mask & mask)) {
+        r.mask &= ~mask;
+        hit = true;
+        if (!r.mask) {
+          v.erase(v.begin() + (std::ptrdiff_t)i);
+          continue;
+        }
+      }
+      i++;
+    }
+    if (v.empty()) st.ready.erase(it);
   }
 #else
   auto it = st.fds.find(fd);
   if (it != st.fds.end()) {
-    size_t before = it->second.rdy.size();
-    it->second.rdy.erase(std::remove_if(it->second.rdy.begin(), it->second.rdy.end(), match),
-                         it->second.rdy.end());
-    hit = it->second.rdy.size() != before;
+    auto& v = it->second.rdy;
+    for (size_t i = 0; i < v.size();) {
+      ReadyWatch& r = v[i];
+      if (r.token == token && (!owner || r.owner == owner) && (r.mask & mask)) {
+        r.mask &= ~mask;
+        hit = true;
+        if (!r.mask) {
+          v.erase(v.begin() + (std::ptrdiff_t)i);
+          continue;
+        }
+      }
+      i++;
+    }
     if (it->second.rd.empty() && it->second.wr.empty() && it->second.rdy.empty()) {
       fd_rearm(st, fd);  // 全空：先从 poller 注销
       st.fds.erase(it);
-    } else {
-      fd_rearm(st, fd);
+    } else if (hit) {
+      fd_rearm(st, fd);  // 掩码变化：重挂兴趣
     }
   }
 #endif
@@ -1237,6 +1256,8 @@ void pyl_aio_mark_posts(VM& vm, void (*cb)(void* ud, Value* slot), void* ud) {
   std::lock_guard<std::mutex> g(w->m);
   if (w->closed) return;
   for (AioPost& p : w->posts)
+    // payload 可为 ABI v8 句柄：句柄表本身由 gc_mark_abi_handles 整体挂根，所指对象已经标记；
+    // 这里只补标"立即数/裸 Value"形态。禁止在此解码（陈旧句柄会 pyl_error，不能在 STW 期抛）。
     if (p.payload != PYL_UNDEF) cb(ud, (Value*)&p.payload);
 }
 
@@ -1403,6 +1424,7 @@ int pyl_net_send(int fd, const char* data, uint32_t len) {
   return n < 0 ? -1 : n;  // 阻塞 fd：n==0 罕见（len 0），照实上报
 }
 int pyl_net_recv(int fd, char* buf, int maxlen) {
+  if (maxlen <= 0) return -1;  // (size_t)负值会变成巨型长度（审计-11 L4）
   int n = (int)recv(NET_SOCK(fd), buf, (size_t)maxlen, 0);
   return n < 0 ? -1 : n;  // 0 = 对端有序关闭（脚本层产 b''）
 }

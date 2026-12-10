@@ -749,7 +749,20 @@ Value big_arith(VM& vm, Op op, BigInt* a, BigInt* b) {
       double r = 0.0;
       if (diff > 36) pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
       if (diff >= -37) {
-        r = (ma / mb) * pow(1e9, (double)diff);
+        if (diff >= 9) {
+          // 1e9^diff 自身在 diff>=35 时即溢出成 inf，但先除后乘的结果仍可能有限：
+          // 以 ma/mb 为基数分段乘，逐步检测溢出（审计-11 L4）
+          r = ma / mb;
+          int d = diff;
+          while (d >= 9) {
+            r *= 1e9;
+            d -= 9;
+            if (std::isinf(r)) break;
+          }
+          if (d > 0 && !std::isinf(r)) r *= pow(1e9, (double)d);
+        } else {
+          r = (ma / mb) * pow(1e9, (double)diff);
+        }
         if (std::isinf(r)) pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
       }
       if (a->neg != b->neg && r != 0.0) r = -r;

@@ -301,7 +301,10 @@ struct Codegen {
         for (Node* s : n->kids) collect_bound(s, bound, gdecl, nldecl, order);
         return;
       case NK_Assign:
-        for (Node* t : n->kids) bind_name(t);
+        for (Node* t : n->kids) {
+          bind_name(t);
+          collect_bound(t, bound, gdecl, nldecl, order);  // 目标下标/属性表达式内的海象（审计-11 L5）
+        }
         collect_bound(n->a, bound, gdecl, nldecl, order);
         return;
       case NK_Ann:  // x: T [= v]（PEP 526）：带值才绑定名；注解式与值式按普通表达式下钻
@@ -315,6 +318,7 @@ struct Codegen {
         return;
       case NK_AugAssign:
         bind_name(n->a);
+        collect_bound(n->a, bound, gdecl, nldecl, order);  // 目标下标内的海象（审计-11 L5）
         collect_bound(n->b, bound, gdecl, nldecl, order);
         return;
       case NK_ExprStmt: case NK_Return: case NK_Assert: case NK_Raise:
@@ -396,6 +400,7 @@ struct Codegen {
         return;
       case NK_Del:
         bind_name(n->a);
+        collect_bound(n->a, bound, gdecl, nldecl, order);  // del 目标下标内的海象（审计-11 L5）
         return;
       case NK_Match:  // 主体是普通表达式；模式捕获名 + 守卫/体内赋值均入本函数绑定集
         collect_bound(n->a, bound, gdecl, nldecl, order);
@@ -1597,7 +1602,17 @@ struct Codegen {
             expr.push_back(d); j++;
             continue;
           }
-          if (depth == 0 && (d == ':' || d == '!')) break;
+          if (depth == 0 && d == '!') {
+            // `!=` 是表达式运算符，不是转换符起点（审计-11 M11：嵌套 f-string 格式说明）
+            if (j + 1 < spec.size() && spec[j + 1] == '=') {
+              expr.push_back('!');
+              expr.push_back('=');
+              j += 2;
+              continue;
+            }
+            break;
+          }
+          if (depth == 0 && d == ':') break;
           expr.push_back(d); j++;
         }
         if (j >= spec.size()) { *fs->err = {line, "unmatched '{' in format spec"}; return 0; }
@@ -2362,6 +2377,29 @@ struct Codegen {
     child.bound = bound;
     child.global_decl = gdecl;
     child.nonlocal_decl = nldecl;
+    // 作用域校验（审计-11 M11）：形参与 global/nonlocal 冲突；nonlocal 必须有外层函数局部绑定
+    for (int i = 0; i < nparams_total; i++) {
+      Node* pa = e->kids[i];
+      if (!pa->str) continue;
+      if (gdecl.count(pa->str)) {
+        err = {pa->line, "name is parameter and global"};
+        return 0;
+      }
+      if (nldecl.count(pa->str)) {
+        err = {pa->line, "name is parameter and nonlocal"};
+        return 0;
+      }
+    }
+    for (Str* s : nldecl) {
+      bool found = false;
+      // 模块作用域（name==nullptr）不是合法的 nonlocal 目标（CPython 同）
+      for (FnState* p = fs; p && p->name && !found; p = p->prev)
+        found = p->find_local(s) != nullptr;
+      if (!found) {
+        err = {e->line, "no binding found for nonlocal declaration"};
+        return 0;
+      }
+    }
     child.annot = e->annot;
     // global/nonlocal 声明名不得成为局部寄存器（仍为全局/外层捕获）
     for (Str* s : order) {
@@ -2419,6 +2457,7 @@ struct Codegen {
           int r = gen_dflt_value(fs, pa->b, prefix);
           if (err.msg.size()) return 0;
           fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));
+          fs->nregs = r;  // 临时寄存器回收：下一默认值复用（审计-11 M10）
         }
       }
       fs->emit(mk_iABC(OP_SETDEF, dst, dl, 0));
@@ -2449,6 +2488,7 @@ struct Codegen {
         int r = gen_dflt_value(fs, pa->b, param_names);
         if (err.msg.size()) return 0;
         fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));
+        fs->nregs = r;  // 临时寄存器回收（审计-11 M10）
       }
       fs->emit(mk_iABC(OP_SETKWDEF, dst, dl, 0));
       fs->nregs = dl + 1;
@@ -3571,7 +3611,7 @@ struct Codegen {
           nm.str = bindto;
           nm.line = n->line;
           store_name(fs, &nm, f);
-          fs->nregs = f + 1;
+          fs->nregs = f;  // 临时寄存器回收：每项 import 复用同一槽（审计-11 M10）
         }
         fs->nregs = base_nregs;
         return;
@@ -3600,7 +3640,7 @@ struct Codegen {
             tgt.str = asname ? asname : nm;
             tgt.line = n->line;
             store_name(fs, &tgt, f);
-            fs->nregs = f + 1;
+            fs->nregs = f;  // 临时寄存器回收（审计-11 M10）
           }
           fs->nregs = base_nregs;
           return;
@@ -3626,7 +3666,7 @@ struct Codegen {
           tgt.str = asname ? asname : nm;
           tgt.line = n->line;
           store_name(fs, &tgt, f);
-          fs->nregs = f + 1;
+          fs->nregs = f;  // 临时寄存器回收（审计-11 M10）
         }
         fs->nregs = base_nregs;
         return;
@@ -4236,6 +4276,11 @@ struct Codegen {
     std::set<Str*> bound, gdecl, nldecl;
     std::vector<Str*> order;
     collect_bound(mod, bound, gdecl, nldecl, order);
+    // 模块顶层：nonlocal 无外层函数作用域可绑定（审计-11 M11）
+    if (!nldecl.empty()) {
+      err = {1, "nonlocal declaration not allowed at module level"};
+      return nullptr;
+    }
     fs.bound = bound;
     // 模块顶层：一切绑定即全局（无局部寄存器）；全局声明并入
     for (Str* s : order) fs.global_decl.insert(s);
@@ -4363,6 +4408,7 @@ bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkna
       ok = p != nullptr && cg.err.msg.empty();
     }
   }
+  vm.compile_roots_n = 0;  // codegen 亦填 compile_roots：正常出口同样复位（审计-11 L5）
   vm.gc.freeze--;
   vm.recover = dz_saved;
   return ok;

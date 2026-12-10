@@ -307,6 +307,9 @@ Value dec_construct(VM& vm, Value arg, DecCtx* use_ctx) {
     GCObject* o = v_ptr(arg);
     if (o->tt == T_STR) {
       Str* s = (Str*)o;
+      // 内嵌 NUL 会被 C 串接口静默截断（Decimal("123\0x") → 123）——拒绝（审计-11 L4）
+      if (memchr(s->data, '\0', s->len))
+        pyl_error(vm, EXC_VALUE, "Invalid literal for Decimal: embedded null character");
       std::string t(s->data, s->len);
       CxxGuard<std::string> gt(vm, &t);  // 非法字面量路径 longjmp 不跑析构
       return dec_from_cstr_exact(vm, t.c_str());
@@ -376,7 +379,13 @@ DecParsed dec_parse_sci(const char* s) {
       after_dot = true;
     }
   }
-  if (*p == 'E' || *p == 'e') r.exp10 = strtoll(p + 1, nullptr, 10);
+  if (*p == 'E' || *p == 'e') {
+    long long ev = strtoll(p + 1, nullptr, 10);
+    // 饱和到 ±LLONG_MAX/2：下方 `-= frac` 在 LLONG_MIN 上会下溢 UB（审计-11 L4）
+    if (ev > LLONG_MAX / 2) ev = LLONG_MAX / 2;
+    if (ev < LLONG_MIN / 2) ev = LLONG_MIN / 2;
+    r.exp10 = ev;
+  }
   r.exp10 -= frac;
   if (r.digits.empty()) r.digits = "0";
   size_t nz = r.digits.find_first_not_of('0');

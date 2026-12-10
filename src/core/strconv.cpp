@@ -687,7 +687,10 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
         sb.put(vm, cs->data, cs->len);
       } else {
         int64_t cp;
-        if (!v_as_int64(vm, av, &cp) || cp < 0 || cp > 0x10FFFF)
+        // 拒绝孤立代理项（0xD800..0xDFFF）：它们不是合法码点，按 UTF-8 编码会产生 ED A0 80
+        // 一类非法串（与 UTF-8 解码口径同型；审计-11 M9）。
+        if (!v_as_int64(vm, av, &cp) || cp < 0 || cp > 0x10FFFF ||
+            (cp >= 0xD800 && cp <= 0xDFFF))
           pyl_error(vm, EXC_TYPE, "%%c requires int or single-char str");
         char ub[4];
         uint32_t n = pyl_utf8_enc(ub, (uint32_t)cp);

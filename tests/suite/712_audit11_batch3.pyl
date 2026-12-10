@@ -1,0 +1,148 @@
+# 712_audit11_batch3 —— 审计-11 第三批回归（M/L：哈希契约、弱引用、文件可读性、
+# 正则八进制/命名组、参数与模式校验、编译器作用域/寄存器水位）
+import gc
+import os
+import re
+import weakref
+
+# ---- M7：int/float 同值同哈希（含 BigInt 域）；dict 双向查找；NaN 同值位查找 ----
+pairs = [(1, 1.0), (2**53, float(2**53)), (10**18, 1e18),
+         (2**63, float(2**63)), (-(2**63), -float(2**63)),
+         (2**100, float(2**100))]
+for iv, fv in pairs:
+    assert hash(iv) == hash(fv), (iv, hash(iv), hash(fv))
+    d = {iv: 'i'}
+    assert d[fv] == 'i'
+    d2 = {fv: 'f'}
+    assert d2[iv] == 'f'
+assert hash(0.0) == hash(0)
+assert hash(-0.0) == hash(0)
+assert hash(-1.0) == hash(-1)
+n = float('nan')
+dnan = {n: 'nan'}
+assert dnan[n] == 'nan'
+assert n in {n: 1}
+print('m7 ok')
+
+# ---- M1：同一目标的多个带回调弱引用在 GC 后全部清空且回调各触发一次 ----
+class Node:
+    def __init__(self, v):
+        self.v = v
+
+log = []
+def make_cb(i):
+    def cb(obj):
+        log.append((i, obj.v))
+    return cb
+
+def mk_multi():
+    t = Node(5)
+    ws = []
+    for i in range(3):
+        ws.append(weakref.ref(t, make_cb(i)))
+    del t
+    return ws
+
+ws = mk_multi()
+gc.collect()
+gc.collect()
+assert all(w() is None for w in ws)
+assert sorted(log) == [(0, 5), (1, 5), (2, 5)], log
+print('m1 ok')
+
+# ---- M12：open 模式重复/冲突校验 ----
+for mode in ('rr', 'rbb', 'rbt', ''):
+    try:
+        open('build/_712_never.txt', mode)
+        print('mode', repr(mode), 'no-error')
+    except ValueError:
+        print('mode', repr(mode), 'ValueError')
+
+# ---- L6：写only 文件读取报错（readable() 同口径）；list.pop 边界 ----
+p = 'build/_712_rw.txt'
+f = open(p, 'w')
+f.write('x')
+f.flush()
+print('readable:', f.readable())
+try:
+    f.read()
+    print('wread no-error')
+except OSError:
+    print('wread OSError')
+try:
+    f.readline()
+    print('wreadline no-error')
+except OSError:
+    print('wreadline OSError')
+f.close()
+f = open(p, 'w+')
+f.write('abc')
+f.seek(0)
+print('wplus read:', f.read())
+f.close()
+os.remove(p)
+
+l = [1, 2, 3]
+print('pop:', l.pop(), l.pop(0), l.pop(), l)
+try:
+    l.pop()
+    print('pop empty no-error')
+except IndexError:
+    print('pop empty IndexError')
+
+# ---- L8：正则八进制转义位数与 \g<name>/数字组替换 ----
+assert re.match(r'\0123', '\n3')
+assert re.match(r'\0123', 'S3') is None
+assert re.match('\0' + '12', '\x0012')
+assert re.sub(r'(?P<word>ab)c', r'<\g<word>>', 'abc') == '<ab>'
+assert re.sub(r'(a)(b)', r'\g<2>\g<1>', 'ab') == 'ba'
+assert re.sub(r'(a)', r'\g<0>\g<0>', 'a') == 'aa'
+try:
+    re.sub(r'(a)', r'\g<nosuch>', 'a')
+    print('gnosuch no-error')
+except re.error:
+    print('gnosuch re.error')
+try:
+    re.sub(r'(a)', '\\g<a', 'a')
+    print('gmissing no-error')
+except re.error:
+    print('gmissing re.error')
+print('l8 ok')
+
+# ---- M12：os.utime times 类型/元组长度校验 ----
+pu = 'build/_712_utime.txt'
+fu = open(pu, 'w')
+fu.write('x')
+fu.close()
+os.utime(pu, (1000000000, 1000000000))
+stu = os.stat(pu)
+assert int(stu.st_mtime) == 1000000000 and int(stu.st_atime) == 1000000000
+try:
+    os.utime(pu, 5)
+    print('utime int no-error')
+except TypeError:
+    print('utime int TypeError')
+try:
+    os.utime(pu, (1, 2, 3))
+    print('utime len no-error')
+except TypeError:
+    print('utime len TypeError')
+os.remove(pu)
+
+# ---- M11：编译器作用域/语法校验（顶层 nonlocal/参数冲突/未绑定 nonlocal/重复 '/'）
+# 由 C++ 用例 audit11_compiler_scope 走 pyl_check_syntax 覆盖（避免失败编译的诊断污染本用例输出）。
+
+# 嵌套格式说明中的 != 不再被误判成转换符（能通过编译期即可；运行期报格式值错误）
+w = 2
+try:
+    f"{5:{w != 3}}"
+    print('fspec != accepted')
+except ValueError:
+    print('fspec != parsed')
+
+# ---- M10：导入语句循环的临时寄存器回收（300 项不得误报 too many registers）----
+src = 'def f():\n' + ('    import os\n' * 300) + '    return os.sep\n'
+imp = compile(src, '<imp300>', 'exec')
+imp()
+print('m10 ok')
+print('done')

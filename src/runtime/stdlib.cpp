@@ -1193,7 +1193,8 @@ static Value sub_spawn(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (memchr(((Str*)v_ptr(ARG(0)))->data, '\0', ((Str*)v_ptr(ARG(0)))->len))
     pyl_error(vm, EXC_VALUE, "__sub_spawn: embedded null character in command");  // 审计-11 H15
   int64_t mode = 0;
-  v_as_int64(vm, ARG(1), &mode);
+  if (!v_as_int64(vm, ARG(1), &mode))
+    pyl_error(vm, EXC_TYPE, "__sub_spawn mode must be int");  // 审计-11 M12：静默按 0 处理会错走捕获路径
   Str* enc = nullptr;
   Str* errs = nullptr;
   if (nargs >= 3 && !v_is_none(ARG(2))) {
@@ -1594,14 +1595,20 @@ static Value os_utime(VM& vm, uint32_t args_base, int nargs, Dict*) {
 #else
   struct utimbuf buf, *bp = nullptr;
 #endif
-  if (nargs >= 2 && v_is_ptr(ARG(1))) {
-    if (v_ptr(ARG(1))->tt != T_TUPLE)
+  if (nargs >= 2 && !v_is_none(ARG(1))) {
+    // 非 None 的 times 必须是二元组：指针型无效值（如 int/str）此前被静默忽略并改成"当前时间"
+    // （审计-11 M12）
+    if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_TUPLE))
       pyl_error(vm, EXC_TYPE, "utime: times must be (atime, mtime) tuple or None");
     Tuple* t = (Tuple*)v_ptr(ARG(1));
     if (t->len != 2) pyl_error(vm, EXC_TYPE, "utime: times must be a 2-tuple");
     double at, mt;
     if (!v_as_double_chk(vm, t->items[0], &at) || !v_as_double_chk(vm, t->items[1], &mt))
       pyl_error(vm, EXC_TYPE, "utime: times must be numbers");
+    // 浮点→time_t 越界/NaN 是 UB：先界检（±9.2e18 覆盖 64 位 time_t）
+    if (!(at == at) || at < -9.2e18 || at > 9.2e18 ||
+        !(mt == mt) || mt < -9.2e18 || mt > 9.2e18)
+      pyl_error(vm, EXC_OVERFLOW, "utime: times out of range");
     buf.actime = (time_t)at;
     buf.modtime = (time_t)mt;
     bp = &buf;

@@ -77,6 +77,7 @@ static bool v_is_num(Value v) {
 static uint32_t utf8_decode(const char* p, const char* end, uint32_t* adv) {
   unsigned char c = (unsigned char)*p;
   if (c < 0x80) { *adv = 1; return c; }
+  if (c >= 0xF5) { *adv = 1; return 0xFFFD; }  // 越界前导：与 codec.cpp:utf8_get 同口径
   uint32_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
   if (need == 1 || p + need > end) { *adv = 1; return 0xFFFD; }
   uint32_t cp = c & (0xFF >> (need + 1));
@@ -84,6 +85,12 @@ static uint32_t utf8_decode(const char* p, const char* end, uint32_t* adv) {
     unsigned char cc = (unsigned char)p[i];
     if ((cc & 0xC0) != 0x80) { *adv = 1; return 0xFFFD; }
     cp = (cp << 6) | (cc & 0x3F);
+  }
+  // 超长/代理项/>U+10FFFF 与 codec.cpp:utf8_get 同口径；仍按整序列前进（计数一致，审计-11 L3）
+  static const uint32_t kMin[5] = {0, 0, 0x80u, 0x800u, 0x10000u};
+  if (cp < kMin[need] || (cp >= 0xD800u && cp <= 0xDFFFu) || cp > 0x10FFFFu) {
+    *adv = need;
+    return 0xFFFD;
   }
   *adv = need;
   return cp;
@@ -647,13 +654,17 @@ bool pyl_buffer_view(VM& vm, Value v, const uint8_t** data, uint32_t* len) {
     if (!(m->contig & 1))
       pyl_error(vm, EXC_BUFFER, "memoryview: underlying buffer is not C-contiguous");
     *data = m->data;
-    *len = m->len * m->itemsize;
+    uint64_t bl = (uint64_t)m->len * m->itemsize;  // 32 位相乘会回绕（审计-11 L3）
+    if (bl > 0xFFFFFFFFu) pyl_error(vm, EXC_OVERFLOW, "memoryview: byte length overflow");
+    *len = (uint32_t)bl;
     return true;
   }
   if (tt == T_ARRAY) {
     Array* a = (Array*)v_ptr(v);
     *data = a->data;
-    *len = (uint32_t)((size_t)a->size * arr_itemsize(a));
+    uint64_t bl = (uint64_t)a->size * arr_itemsize(a);
+    if (bl > 0xFFFFFFFFu) pyl_error(vm, EXC_OVERFLOW, "array: byte length overflow");
+    *len = (uint32_t)bl;
     return true;
   }
   return false;
@@ -1035,6 +1046,48 @@ static inline size_t dict_entries_bytes(uint32_t ecap, bool generic) {
   return (size_t)ecap * (sizeof(Entry) + (generic ? sizeof(uint64_t) : 0));
 }
 
+// 整值 double 且 |d| ≥ 2^63：按与 T_BIGINT 完全相同的肢字节 FNV 计算（不构造 BigInt）。
+// 用于 float/int 同值等价的哈希契约：hash(2.0**100) == hash(2**100)。
+// BigInt 肢基是 10^9（BI_BASE），先把 IEEE 有效数的二进制位精确落成 2^32 肢，再逐次除 10^9 转成
+// 十进制肢（≤35 肢 × ≤33 轮，纯定长栈数组）。
+static uint32_t hash_int_double_big(double d) {
+  uint64_t bits = __builtin_bit_cast(uint64_t, d);
+  bool neg = (bits >> 63) != 0;
+  uint32_t expo = (uint32_t)((bits >> 52) & 0x7FF);
+  uint64_t sig = (bits & ((1ull << 52) - 1)) | (1ull << 52);  // 53 位有效数
+  uint32_t shift = expo - 1075;  // 整值且 |d| ≥ 2^63 ⇒ shift ≥ 11；≤ 971
+  uint32_t bin[33] = {0};
+  uint32_t limb = shift / 32, off = shift % 32;
+  bin[limb] |= (uint32_t)(sig << off);
+  if (off) {
+    bin[limb + 1] |= (uint32_t)(sig >> (32 - off));
+    bin[limb + 2] |= (uint32_t)(sig >> (64 - off));
+  } else {
+    bin[limb + 1] |= (uint32_t)(sig >> 32);
+  }
+  uint32_t nbin = (53 + shift + 31) / 32;
+  constexpr uint32_t DEC_BASE = 1000000000u;  // BigInt BI_BASE
+  uint32_t dec[40];
+  uint32_t ndec = 0;
+  while (nbin > 0) {
+    uint64_t rem = 0;
+    for (uint32_t i = nbin; i-- > 0;) {
+      uint64_t cur = (rem << 32) | bin[i];  // rem < 1e9（30 位）+ 32 位 → 62 位，不溢出
+      bin[i] = (uint32_t)(cur / DEC_BASE);
+      rem = cur % DEC_BASE;
+    }
+    dec[ndec++] = (uint32_t)rem;
+    while (nbin > 0 && bin[nbin - 1] == 0) nbin--;
+  }
+  uint64_t h = 1469598103934665603ull ^ (uint64_t)neg;
+  for (uint32_t i = 0; i < ndec; i++)
+    for (int q = 0; q < 4; q++) {
+      h ^= (dec[i] >> (q * 8)) & 0xFF;
+      h *= 1099511628211ull;
+    }
+  return (uint32_t)(h ^ (h >> 32));
+}
+
 // 不跑用户代码的那部分哈希（备注键之外的全部类型）。
 static uint64_t hash_plain(VM& vm, Value v) {
   if (v_is_int(v)) return mix64((uint64_t)v_int(v));
@@ -1045,8 +1098,16 @@ static uint64_t hash_plain(VM& vm, Value v) {
     double d = v_dbl(v);
     if (d != d) return mix64(0x7FF8ull);
     if (d == 0.0) d = 0.0;  // -0.0 归一
-    // 注意次序：先界检后 (int64_t) 转换——对超大值直接转换是 UB
-    if (fabs(d) < 4e18 && d == (double)(int64_t)d) return mix64((uint64_t)(int64_t)d);  // 与 int 键一致
+    // 整值 double 一律按同值 int 哈希：|d|<2^63 → mix64(int64)；|d|≥2^63 → 按 IEEE754 位模式
+    // 展开出整数的肢做与 BigInt 键相同的 FNV（不构造 BigInt；审计-11 M7 哈希/相等契约）。
+    const double I63 = 9223372036854775808.0;  // 2^63
+    if (__builtin_isinf(d)) return mix64(__builtin_bit_cast(uint64_t, d));  // 无对应 BigInt
+    if (d == trunc(d)) {
+      if (fabs(d) < I63) return mix64((uint64_t)(int64_t)d);
+      if (d == -I63) return mix64((uint64_t)INT64_MIN);  // int64 域里唯一的 ±2^63 负值
+      return hash_int_double_big(d);
+    }
+    // 非整值：位模式哈希
     return mix64(__builtin_bit_cast(uint64_t, d) & ~0x8000000000000000ull);
   }
   if (!v_is_ptr(v)) return mix64(v);
@@ -1083,8 +1144,18 @@ static uint64_t hash_plain(VM& vm, Value v) {
 
 // 扩容/压缩：重建条目块与索引表。不跑用户代码（见哈希备注注）；新块建好才释放旧块——分配失败抛错时字典原样
 static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
+  // 32 位容量上限：翻倍/`new_ecap*2` 在 >2^30 时回绕成 0 → 死循环（审计-11 M6）。
+  // 5.4 亿条目（条目块 ≥4GB）实际必先 OOM；此上限只保证回绕不可达。
+  constexpr uint32_t DICT_MAX_ECAP = 0x20000000u;
+  if (d->elive >= DICT_MAX_ECAP) pyl_error(vm, EXC_MEMORY, "dict too large");
   // 容量只需覆盖存活条目（压实后 esize=elive）；按 esize 判会因尾部存活墓碑而多余翻倍
-  while (new_ecap <= d->elive) new_ecap *= 2;
+  while (new_ecap <= d->elive) {
+    if (new_ecap >= DICT_MAX_ECAP / 2) {
+      new_ecap = DICT_MAX_ECAP;
+      break;
+    }
+    new_ecap *= 2;
+  }
   Entry* oe = d->entries;
   uint64_t* om = dict_memo(d);
   uint32_t nicap = 8;
@@ -1248,7 +1319,9 @@ restart:
       Value ek = d->entries[ei].k;
       if (ek != VAL_UNDEF) {
         LocalPin lpek(vm, ek);
-        if (pyl_eq(vm, ek, K())) {
+        // 先判同一 Value（identity）：NaN 等自不相等键靠同一对象命中（CPython dict 同型；
+        // 审计-11 M7）。pyl_eq 仍可在 identity 为假时重入。
+        if (ek == K() || pyl_eq(vm, ek, K())) {
           d = D();
           // 先校验 d->gen == gen0（与 d->index 非空）：__eq__ 调 d.clear 返回 True 时 index 已置空
           if (d->gen == gen0 && d->index && j < d->icap &&
@@ -1298,7 +1371,7 @@ restart:
       Value ek = d->entries[ei].k;
       if (ek != VAL_UNDEF) {
         LocalPin lpek(vm, ek);
-        if (pyl_eq(vm, ek, K())) {
+        if (ek == K() || pyl_eq(vm, ek, K())) {
           d = D();
           if (d->gen == gen0 && d->index && j < d->icap &&
               d->index[j] == ei + 1 && d->entries[ei].k == ek)
@@ -1364,7 +1437,7 @@ restart:
       Value ek = d->entries[ei].k;
       if (ek != VAL_UNDEF) {
         LocalPin lpek(vm, ek);
-        if (pyl_eq(vm, ek, K())) {
+        if (ek == K() || pyl_eq(vm, ek, K())) {
           d = D();
           k = K();
           v = V();
@@ -1431,7 +1504,7 @@ restart:
       Value ek = d->entries[ei].k;
       if (ek != VAL_UNDEF) {
         LocalPin lpek(vm, ek);
-        if (pyl_eq(vm, ek, K())) {
+        if (ek == K() || pyl_eq(vm, ek, K())) {
           d = D();
           if (d->gen == gen0 && d->index && j < d->icap &&
               d->index[j] == ei + 1 && d->entries[ei].k == ek) return (int32_t)ei;
@@ -1471,7 +1544,7 @@ restart:
       Value ek = d->entries[ei].k;
       if (ek != VAL_UNDEF) {
         LocalPin lpek(vm, ek);
-        if (pyl_eq(vm, ek, K())) {
+        if (ek == K() || pyl_eq(vm, ek, K())) {
           d = D();
           if (!(d->gen == gen0 && d->index && j < d->icap &&
                 d->index[j] == ei + 1 && d->entries[ei].k == ek)) goto restart;
@@ -1516,7 +1589,7 @@ static bool dict_get_plain(VM& vm, Dict* d, Value k, Value* out, bool* applied) 
     Value ek = d->entries[ei].k;
     if (ek == VAL_UNDEF) continue;
     if (!dict_key_plain(ek)) { *applied = false; return false; }
-    if (pyl_eq(vm, ek, k)) { *out = d->entries[ei].v; *applied = true; return true; }
+    if (ek == k || pyl_eq(vm, ek, k)) { *out = d->entries[ei].v; *applied = true; return true; }
   }
   *applied = true;
   return false;
@@ -1536,7 +1609,7 @@ static bool dict_upsert_plain(VM& vm, Dict* d, Value k, Value v, bool overwrite,
     Value ek = d->entries[ei].k;
     if (ek == VAL_UNDEF) continue;
     if (!dict_key_plain(ek)) { *applied = false; return false; }
-    if (pyl_eq(vm, ek, k)) {
+    if (ek == k || pyl_eq(vm, ek, k)) {
       if (overwrite) {
         d->entries[ei].v = v;
         d->version++;
@@ -1576,7 +1649,7 @@ static int32_t dict_find_index_plain(VM& vm, Dict* d, Value k, bool* applied) {
     Value ek = d->entries[ei].k;
     if (ek == VAL_UNDEF) continue;
     if (!dict_key_plain(ek)) { *applied = false; return -1; }
-    if (pyl_eq(vm, ek, k)) { *applied = true; return (int32_t)ei; }
+    if (ek == k || pyl_eq(vm, ek, k)) { *applied = true; return (int32_t)ei; }
   }
   *applied = true;
   return -1;
@@ -1594,7 +1667,7 @@ static bool dict_del_plain(VM& vm, Dict* d, Value k, bool* applied) {
     Value ek = d->entries[ei].k;
     if (ek == VAL_UNDEF) continue;
     if (!dict_key_plain(ek)) { *applied = false; return false; }
-    if (pyl_eq(vm, ek, k)) {
+    if (ek == k || pyl_eq(vm, ek, k)) {
       d->entries[ei].k = VAL_UNDEF;
       d->index[j] = DICT_TOMB;
       d->elive--; d->dead++;

@@ -18,6 +18,8 @@ namespace {
 
 constexpr uint32_t RE_I = 2, RE_S = 4, RE_M = 8;
 constexpr uint64_t RE_STEP_LIMIT = 1'000'000;
+// 递归深度上限：栈帧主体 snap_inl 已从 512 槽降到 8 槽（组多时改堆分配，见 LookSnap），
+// 每层栈开销大幅下降；8000 上限保留以容纳 (ab)+ 这类逐段深递归的合法长输入（审计-11 M14）。
 constexpr uint32_t RE_DEPTH_LIMIT = 8000;
 // 解析期嵌套深度帽（CPython re._parser MAXDEPTH 同位；3.12 取 200）：解析/发射/AST 析构的递归深度同源于嵌套层级——'
 constexpr uint32_t RE_PARSE_MAXDEPTH = 200;
@@ -505,9 +507,9 @@ struct RParser {
       case 'r': out.k = RNode::CHAR; out.a = '\r'; return true;
       case 'f': out.k = RNode::CHAR; out.a = '\f'; return true;
       case 'v': out.k = RNode::CHAR; out.a = '\v'; return true;
-      case '0': {  // 八进制（最多 3 位，含前导 0）
+      case '0': {  // 八进制（总计最多 3 位，含前导 0；\0123 = "\n3" 而非 "\123"）
         uint32_t val = 0, cnt = 0;
-        while (cnt < 3) {
+        while (cnt < 2) {
           int oc = peekc();
           if (oc < '0' || oc > '7') break;
           val = val * 8 + (uint32_t)(oc - '0');
@@ -1139,7 +1141,7 @@ struct LookSnap {
   CxxGuard<std::vector<int32_t>> g;
   int32_t* p;
   LookSnap(VM& vm, uint32_t ncap, int32_t* inl) : g(vm, &v), p(inl) {
-    if (ncap > 512) {
+    if (ncap > 8) {  // 栈内只留 8 槽：组数多时堆分配，避免每层 4KB 快照叠爆线程栈（审计-11 M14）
       v.assign(ncap, 0);
       p = v.data();
     }
@@ -1154,7 +1156,7 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
   if (c.look_depth >= RE_LOOK_LIMIT)
     pyl_error(*c.vm, EXC_RUNTIME, "regex lookaround nesting too deep");
   c.look_depth++;
-  int32_t snap_inl[512];
+  int32_t snap_inl[8];
   LookSnap snap(*c.vm, ncap, snap_inl);
   for (uint32_t i = 0; i < ncap; i++) snap.p[i] = c.caps[i];
   bool m = false;
@@ -1182,7 +1184,7 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
       }
     }
     for (uint32_t st = st_begin; st <= st_end && !m; st++) {  // nogc: 执行器不分配 GC 对象（caps 为 C 数组）
-      int32_t snap2_inl[512];
+      int32_t snap2_inl[8];
       LookSnap snap2(*c.vm, ncap, snap2_inl);
       for (uint32_t i = 0; i < ncap; i++) snap2.p[i] = c.caps[i];
       sc.steps = c.steps; sc.depth = c.depth; sc.look_steps = c.look_steps;
@@ -1742,24 +1744,40 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         char nx = rv.p[i + 1];
         if (nx == '\\') { sb.putc1(vm, '\\'); i += 2; continue; }
         if (nx == 'g' && i + 2 < rv.n && rv.p[i + 2] == '<') {
-          uint32_t j = i + 3, g = 0;
-          bool anyd = false, digits = true;
-          while (j < rv.n && rv.p[j] != '>') {
-            char d = rv.p[j];
-            if (d < '0' || d > '9') { digits = false; break; }
-            if (g <= 1000000u) g = g * 10 + (uint32_t)(d - '0');
-            anyd = true;
-            j++;
-          }
-          if (j >= rv.n || rv.p[j] != '>')
+          uint32_t j = i + 3, name_at = j;
+          while (j < rv.n && rv.p[j] != '>') j++;
+          if (j >= rv.n)
             pyl_throw_module_exc(vm, "_re", "error", "%s", "missing '>' in group name");
-          if (!digits || !anyd)
+          uint32_t nlen = j - name_at;
+          if (nlen == 0)
             pyl_throw_module_exc(vm, "_re", "error", "%s",
-                                 "unknown group name in replacement template");
-          if (g > ng) {
-            char eb[64];
-            snprintf(eb, sizeof eb, "invalid group reference %u", g);
-            pyl_throw_module_exc(vm, "_re", "error", "%s", eb);
+                                 "missing group name in replacement template");
+          bool all_digits = true;
+          for (uint32_t k = name_at; k < j; k++)
+            if (rv.p[k] < '0' || rv.p[k] > '9') { all_digits = false; break; }
+          uint32_t g = 0;
+          if (all_digits) {
+            for (uint32_t k = name_at; k < j; k++)
+              if (g <= 1000000u) g = g * 10 + (uint32_t)(rv.p[k] - '0');
+            if (g > ng) {
+              char eb[64];
+              snprintf(eb, sizeof eb, "invalid group reference %u", g);
+              pyl_throw_module_exc(vm, "_re", "error", "%s", eb);
+            }
+          } else {
+            // 命名组引用 \g<name>（CPython 支持；此前非数字一律误报 missing '>'，审计-11 L8）
+            const RegexProg* prog = (const RegexProg*)re->prog;
+            bool found = false;
+            for (auto& np : prog->names)
+              if (np.first.size() == nlen &&
+                  memcmp(np.first.data(), rv.p + name_at, nlen) == 0) {
+                g = np.second;
+                found = true;
+                break;
+              }
+            if (!found)
+              pyl_throw_module_exc(vm, "_re", "error", "%s",
+                                   "unknown group name in replacement template");
           }
           if (caps[2 * g] >= 0)
             sb.put(vm, sv.p + caps[2 * g], (uint32_t)(caps[2 * g + 1] - caps[2 * g]));
