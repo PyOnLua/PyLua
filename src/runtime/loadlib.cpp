@@ -58,36 +58,19 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t volatile save_abi_floor = vm.abi_temp_floor;
   uint32_t volatile save_abi_roots_floor = vm.abi_roots_floor;
   uint32_t abi_base = abi_frame_mark(vm);
-  uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+  uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  if (setjmp(jb)) {
-    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
-    abi_frame_release(vm, abi_base);
-    vm.abi_temp_floor = save_abi_floor;
-    vm.abi_roots_floor = save_abi_roots_floor;
-    vm.ext_roots_floor = save_floor;
-    vm.ext_self = save_self;
-    vm.ext_args_base = save_base;
-    vm.ext_nargs = save_n;
-    vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
-    pyl_throw(vm, vm.err);
-  }
-  vm.recover = &jb;
+  vm.recover = &jb;  // owner 令牌（无 setjmp）
   vm.abi_temp_floor = abi_base;
   vm.abi_roots_floor = vm.abi_roots_n;
   vm.ext_roots_floor = entry_roots_n;  // 插件根作用域下限：不得释放宿主入口以下的根
   Value r = VAL_NONE;
-#if defined(PYLUA_CPP_THROW)
   try {
-#endif
   pyl_value rh = ((pyl_cfun_t)e->fn)(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm,
                                      args_base, nargs, (pyl_kw*)kw, e->user);
-#if defined(PYLUA_CPP_THROW)
-  // 边界 B：C 帧已正常返回；api->raise 只挂起，不抛。
+  // 边界 B：C 帧已正常返回；若 C 侧只挂起而未抛，这里重抛。
   if (vm.err_pending) throw PylThrown{};
-#endif
   r = hval(vm, rh);
-#if defined(PYLUA_CPP_THROW)
   } catch (const PylThrown&) {
     pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
     abi_frame_release(vm, abi_base);
@@ -100,7 +83,6 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
     throw;  // 交给 execute/pcall 的 catch；C 栈帧已完成正常返回
   }
-#endif
   abi_frame_release(vm, abi_base);
   vm.abi_temp_floor = save_abi_floor;
   vm.abi_roots_floor = save_abi_roots_floor;
@@ -559,19 +541,8 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-#if !defined(PYLUA_CPP_THROW)
-  vm.recover = &jb;
-  if (setjmp(jb)) {
-    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
-    Value e = vm.err;
-    vm.err_pending = 0;
-    if (err) *err = 1;
-    return api_ret(vm, e);
-  }
-#else
-  vm.recover = &jb;
+  vm.recover = &jb;  // owner 令牌（无 setjmp）
   try {
-#endif
   if (kwdict != PYL_NONE) {
     if (!v_is_ptr(kwv) || v_ptr(kwv)->tt != T_DICT) { if (err) *err = 1; return PYL_NONE; }
     kw = (Dict*)v_ptr(kwv);
@@ -584,7 +555,6 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
   Value out = pyl_call_kw(vm, fnv, n ? av.data() : nullptr, (uint32_t)n, kw);
   vm.recover = saved;
   return api_ret(vm, out);
-#if defined(PYLUA_CPP_THROW)
   } catch (const PylThrown&) {
     // PinGuard/CxxGuard 已在栈展开时析构；落点只收口 VM 状态。
     pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
@@ -593,7 +563,6 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
     if (err) *err = 1;
     return api_ret(vm, e);
   }
-#endif
 }
 static pyl_value x_kwargs(pyl_vm* v) {
   VM& vm = as_vm(v);
@@ -977,34 +946,16 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   uint32_t abi_base = abi_frame_mark(vm);
   uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  if (setjmp(jb)) {
-    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
-    abi_frame_release(vm, abi_base);
-    vm.abi_temp_floor = save_abi_floor;
-    vm.abi_roots_floor = save_abi_roots_floor;
-    vm.ext_roots_floor = save_floor;
-    vm.ext_self = save_self;
-    vm.ext_args_base = save_base;
-    vm.ext_nargs = save_n;
-    vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
-    pyl_throw(vm, vm.err);
-  }
-  vm.recover = &jb;
+  vm.recover = &jb;  // owner 令牌（无 setjmp）
   vm.ext_roots_floor = entry_roots_n;
   vm.abi_temp_floor = abi_base;
   vm.abi_roots_floor = vm.abi_roots_n;
   Value r = VAL_NONE;
-#if defined(PYLUA_CPP_THROW)
   try {
-#endif
   pyl_value rh = hk->call(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, args_base, nargs,
                           (pyl_kw*)kw, po->self);
-#if defined(PYLUA_CPP_THROW)
   if (vm.err_pending) throw PylThrown{};
-#endif
-  r = hval(vm, rh);
-#if defined(PYLUA_CPP_THROW)
-  } catch (const PylThrown&) {
+  r = hval(vm, rh);  } catch (const PylThrown&) {
     pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;
@@ -1016,7 +967,6 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
     vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
     throw;
   }
-#endif
   abi_frame_release(vm, abi_base);
   vm.abi_temp_floor = save_abi_floor;
   vm.abi_roots_floor = save_abi_roots_floor;

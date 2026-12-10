@@ -13,16 +13,8 @@
 #include <cstdarg>
 #include <cmath>
 
-// MinGW 的 setjmp 宏把 __builtin_frame_address(0) 作为 msvcrt 的 SEH 帧参数传入，
-// longjmp 因此恒走 RtlUnwindEx 的 SEH 展开路径。内核以 -fno-exceptions 构建、没有
-// __try/__finally，且 CxxGuard/StrBuf 的清理由 pyl_throw 在抛出点显式执行——不依赖
-// （也不能安全依赖）展开器；实测该路径在编译窗 OOM 的 longjmp 上会偶发崩在
-// RtlVirtualUnwind2（Frame 与 -fomit-frame-pointer 生成的帧不匹配，审计-11 C3 回归做实）。
-// 改传 Frame=0：msvcrt longjmp 走纯寄存器恢复路径（无 SEH 展开）。longjmp 仍是 msvcrt 实现。
-#ifdef _WIN32
-#undef setjmp
-#define setjmp(buf) _setjmp((buf), nullptr)
-#endif
+// 新轨：内核不再使用非局部跳转。`jmp_buf` 仅作为“受保护帧 owner 令牌”的
+// 地址类型保留（清理登记只比较指针，不 setjmp/longjmp）。
 
 #include "host/pylua_ext.h"
 

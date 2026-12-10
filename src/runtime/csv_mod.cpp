@@ -504,31 +504,17 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
   Value it = VAL_NONE;
   LocalPin lp_seq(vm, seq);
   {
-    jmp_buf jb;
+    jmp_buf jb;  // owner 令牌（无 setjmp）
     jmp_buf* volatile saved = vm.recover;
     Coroutine* volatile entry_co = vm.co;
     CallInfo* volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->stack_top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
-    uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+    uint32_t volatile pause_d0 = vm.pause_n;
     uint32_t volatile localpin_n0 = vm.local_pin_n;
-    if (setjmp(jb)) {
-      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                       localpin_n0);
-      if (exc_is(vm, vm.err, EXC_TYPE)) {
-        // 清挂起态再转换：csv_throw 经 pyl_call 跑脚本 __init__ 建类实例——旧 err_pending 若残留会泄漏进嵌套执行（旧错误顶替新异常上抛）
-        vm.err = VAL_NONE;
-        vm.err_pending = 0;
-        csv_throw(vm, "iterable expected, not %s", pyl_type_name(vm, seq));
-      }
-      pyl_throw(vm, vm.err);
-    }
     vm.recover = &jb;
-#if defined(PYLUA_CPP_THROW)
     try {
-#endif
     it = pyl_getiter(vm, seq);
-#if defined(PYLUA_CPP_THROW)
     } catch (const PylThrown&) {
       pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
                        localpin_n0);
@@ -539,7 +525,6 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
       }
       throw;
     }
-#endif
     vm.recover = saved;
   }
   PinGuard ipin(vm, it);  // 迭代器建即钉（容器源=现造 T_ITER）——早于 StrBuf 登记与 IterGuard 构造

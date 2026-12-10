@@ -694,22 +694,12 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
   // owner 是外层落点，本层 OOM longjmp 既不清理它、外层又会析构已退栈的局部（UAF）。
   // freeze 提前到 setjmp 前：正文解密/CRC 不分配 GC 对象，仅使后续反序列化处于冻结窗。
   vm.gc.freeze++;
-  jmp_buf dz_jb;
+  jmp_buf dz_jb;  // 本层清理 owner 令牌（无 setjmp）
   jmp_buf* volatile dz_saved = vm.recover;
-  uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
-  if (setjmp(dz_jb)) {
-    pyl_gc_pause_land(vm, pause_d0);  // 落点恢复：本层之下被抛弃的 GcPause 一并作废（统一规则，这里不跑脚本）
-    pyl_sb_cleanup(vm, &dz_jb);
-    pyl_cxx_cleanup(vm, &dz_jb);
-    vm.recover = dz_saved;
-    vm.gc.freeze--;
-    pyl_throw(vm, vm.err);  // 先解冻再重抛（非返回 unwind）
-  }
+  uint32_t pause_d0 = vm.pause_n;
   vm.recover = &dz_jb;
-#if defined(PYLUA_CPP_THROW)
   try {
-#endif
-  std::vector<uint8_t> body;  // 明文 proto 流（本层落点清理）
+  std::vector<uint8_t> body;  // 明文 proto 流
   CxxGuard<std::vector<uint8_t>> gbody(vm, &body);
   bool body_ok = true;
   if (is_crypt) {
@@ -773,7 +763,6 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
   vm.recover = dz_saved;
   vm.gc.freeze--;
   return p;
-#if defined(PYLUA_CPP_THROW)
   } catch (const PylThrown&) {
     pyl_gc_pause_land(vm, pause_d0);
     pyl_sb_cleanup(vm, &dz_jb);
@@ -782,7 +771,6 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
     vm.gc.freeze--;
     throw;
   }
-#endif
 }
 
 Proto* pyl_deserialize(VM& vm, const char* path) {
@@ -805,23 +793,13 @@ Proto* pyl_deserialize(VM& vm, const char* path) {
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  if (setjmp(jb)) {
-    pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                     localpin_n0);
-    free(buf);
-    buf = nullptr;  // R12：规范 §8 释放后置空
-    pyl_throw(vm, vm.err);
-  }
-  vm.recover = &jb;
-#if defined(PYLUA_CPP_THROW)
+  vm.recover = &jb;  // owner 令牌（无 setjmp）
   try {
-#endif
   Proto* p = pyl_deserialize_buf(vm, buf, (size_t)sz, path);
   vm.recover = saved;
   free(buf);
   buf = nullptr;  // R12：规范 §8 释放后置空
   return p;
-#if defined(PYLUA_CPP_THROW)
   } catch (const PylThrown&) {
     pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
                      localpin_n0);
@@ -829,7 +807,6 @@ Proto* pyl_deserialize(VM& vm, const char* path) {
     buf = nullptr;
     throw;
   }
-#endif
 }
 
 }  // namespace pyl

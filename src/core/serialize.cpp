@@ -646,25 +646,16 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
   vm.gc.freeze++;
   // 【审计 P1 2026-11-22】__getstate__ 可抛用户异常
   SerEnc e(vm);
-  jmp_buf dz_jb;
+  jmp_buf dz_jb;  // owner 令牌（无 setjmp）
   jmp_buf* volatile dz_saved = vm.recover;
   Coroutine* volatile dz_co = vm.co;
   CallInfo* volatile dz_ci = vm.co->ci;
   uint32_t volatile dz_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
-  uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+  uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  if (setjmp(dz_jb)) {
-    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
-                     localpin_n0);
-    vm.gc.freeze--;
-    std::unordered_map<GCObject*, uint32_t>().swap(e.memo);
-    pyl_throw(vm, vm.err);
-  }
   vm.recover = &dz_jb;
-#if defined(PYLUA_CPP_THROW)
   try {
-#endif
   {
     pyl_sb_register(vm, &e.sb);
     e.enc(SR_ARG(0));
@@ -675,7 +666,6 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
     vm.recover = dz_saved;
     return v_ptrv(out);
   }
-#if defined(PYLUA_CPP_THROW)
   } catch (const PylThrown&) {
     pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
                      localpin_n0);
@@ -683,7 +673,6 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
     std::unordered_map<GCObject*, uint32_t>().swap(e.memo);
     throw;
   }
-#endif
 }
 
 // ---- VM 级全局注册表（键 = <__module__>.<__qualname__>；不支持裸名键） ----
@@ -752,26 +741,16 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   CallInfo* volatile dz_ci = vm.co->ci;
   uint32_t volatile dz_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
-  uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+  uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  if (setjmp(dz_jb)) {
-    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
-                     localpin_n0);
-    vm.gc.freeze--;
-    std::vector<Value>().swap(d.refs);
-    pyl_throw(vm, vm.err);
-  }
   vm.recover = &dz_jb;
-#if defined(PYLUA_CPP_THROW)
   try {
-#endif
   [[maybe_unused]] PinGuard spg(vm, sv);  // L3 守卫化：解码期间保活输入串（longjmp 残留=一帧过度保活，自愈）
   Value r = d.dec(classes);
   if (d.i != d.n) d.fail("trailing data");
   vm.gc.freeze--;
   vm.recover = dz_saved;
   return r;
-#if defined(PYLUA_CPP_THROW)
   } catch (const PylThrown&) {
     pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
                      localpin_n0);
@@ -779,7 +758,6 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
     std::vector<Value>().swap(d.refs);
     throw;
   }
-#endif
 }
 
 }  // namespace pyl

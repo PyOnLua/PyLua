@@ -4337,25 +4337,12 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
   Parser::depth = 0;  // 上次编译若被 OOM longjmp 打断
   vm.gc.freeze++;
   // 【审计 P2 2026-11-22】OOM longjmp 先解冻再重抛（同 pyl_compile；词法驻留分配）
-  jmp_buf dz_jb;
+  jmp_buf dz_jb;  // 本层清理 owner 令牌（无 setjmp）
   jmp_buf* volatile dz_saved = vm.recover;
-  uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
-  if (setjmp(dz_jb)) {
-    vm.compile_roots_n = 0;  // 被 OOM 打断的编译常量根不得遗留到下一次编译前的回收窗
-    pyl_gc_pause_land(vm, pause_d0);  // 落点恢复：本层之下被抛弃的 GcPause 一并作废（统一规则，这里不跑脚本）
-    pyl_sb_cleanup(vm, &dz_jb);
-    pyl_cxx_cleanup(vm, &dz_jb);
-    vm.recover = dz_saved;
-    vm.gc.freeze--;
-    pyl_throw(vm, vm.err);
-  }
+  uint32_t pause_d0 = vm.pause_n;
   vm.recover = &dz_jb;
-#if defined(PYLUA_CPP_THROW)
   try {
-#endif
-  // CxxGuard 必须在 setjmp/vm.recover 之后构造：此前注册的守卫 owner 是外层落点，
-  // 本层 longjmp 后不会被 pyl_cxx_cleanup(&dz_jb) 清理，外层清理将析构已退栈的局部
-  // （Use-After-Return；与 pyl_check_syntax/pyl_compile 对齐，审计-11 C3）。
+  // CxxGuard 必须在 vm.recover 之后构造，保证清理/展开 owner 一致。
   SrcNewlineNorm norm(src, len);
   CxxGuard<SrcNewlineNorm> gnorm(vm, &norm);
   Lexer lex(vm, src, len, chunkname ? chunkname : "<string>");
@@ -4375,7 +4362,6 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
   vm.gc.freeze--;
   vm.recover = dz_saved;
   return ok;
-#if defined(PYLUA_CPP_THROW)
   } catch (const PylThrown&) {
     vm.compile_roots_n = 0;
     pyl_gc_pause_land(vm, pause_d0);
@@ -4385,30 +4371,17 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
     vm.gc.freeze--;
     throw;
   }
-#endif
 }
 
 bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkname) {
-  Parser::depth = 0;  // 上次编译若被 OOM longjmp 打断
+  Parser::depth = 0;  // 上次编译若被异常打断
   vm.compile_roots_n = 0;  // 同 pyl_compile：codegen 亦填 compile_roots，每次复位
   vm.gc.freeze++;
-  // 【审计 P2 2026-11-22】OOM longjmp 先解冻再重抛（同 pyl_compile）
-  jmp_buf dz_jb;
+  jmp_buf dz_jb;  // 本层清理 owner 令牌（无 setjmp）
   jmp_buf* volatile dz_saved = vm.recover;
-  uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
-  if (setjmp(dz_jb)) {
-    vm.compile_roots_n = 0;  // 被 OOM 打断的编译常量根不得遗留到下一次编译前的回收窗
-    pyl_gc_pause_land(vm, pause_d0);  // 落点恢复：本层之下被抛弃的 GcPause 一并作废（统一规则，这里不跑脚本）
-    pyl_sb_cleanup(vm, &dz_jb);
-    pyl_cxx_cleanup(vm, &dz_jb);
-    vm.recover = dz_saved;
-    vm.gc.freeze--;
-    pyl_throw(vm, vm.err);
-  }
+  uint32_t pause_d0 = vm.pause_n;
   vm.recover = &dz_jb;
-#if defined(PYLUA_CPP_THROW)
   try {
-#endif
   SrcNewlineNorm norm(src, len);
   CxxGuard<SrcNewlineNorm> gnorm(vm, &norm);
   Lexer lex(vm, src, len, chunkname ? chunkname : "<string>");
@@ -4434,7 +4407,6 @@ bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkna
   vm.gc.freeze--;
   vm.recover = dz_saved;
   return ok;
-#if defined(PYLUA_CPP_THROW)
   } catch (const PylThrown&) {
     vm.compile_roots_n = 0;
     pyl_gc_pause_land(vm, pause_d0);
@@ -4444,7 +4416,6 @@ bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkna
     vm.gc.freeze--;
     throw;
   }
-#endif
 }
 
 // 语法错误诊断：line[:col] + 源码行回显 + 脱字符（col=0 时只出行号）
@@ -4470,23 +4441,12 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
   vm.compile_roots_n = 0;
   vm.gc.freeze++;
   // 【审计 P2 2026-11-22】编译期唯一 longjmp 源=OOM MemoryError：曾跳过 freeze--→ 该 VM 永久禁 GC（无界增长）。
-  jmp_buf dz_jb;
+  jmp_buf dz_jb;  // 本层清理 owner 令牌（无 setjmp）
   jmp_buf* volatile dz_saved = vm.recover;
-  uint32_t pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
-  if (setjmp(dz_jb)) {
-    vm.compile_roots_n = 0;  // 被 OOM 打断的编译常量根不得遗留到下一次编译前的回收窗
-    pyl_gc_pause_land(vm, pause_d0);  // 落点恢复：本层之下被抛弃的 GcPause 一并作废（统一规则，这里不跑脚本）
-    pyl_sb_cleanup(vm, &dz_jb);
-    pyl_cxx_cleanup(vm, &dz_jb);
-    vm.recover = dz_saved;
-    vm.gc.freeze--;
-    pyl_throw(vm, vm.err);
-  }
+  uint32_t pause_d0 = vm.pause_n;
   vm.recover = &dz_jb;
-#if defined(PYLUA_CPP_THROW)
   try {
-#endif
-  SrcNewlineNorm norm(src, len);  // 置于落点之后：OOM longjmp 时由 CxxGuard 释放其 std::string
+  SrcNewlineNorm norm(src, len);  // 置于 owner 之后：异常展开时由 CxxGuard 释放其 std::string
   CxxGuard<SrcNewlineNorm> gnorm(vm, &norm);
   Lexer lex(vm, src, len, chunk);
   CxxGuard<Lexer> glex(vm, &lex);
@@ -4530,7 +4490,6 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
   vm.gc.freeze--;
   vm.recover = dz_saved;
   return p;
-#if defined(PYLUA_CPP_THROW)
   } catch (const PylThrown&) {
     vm.compile_roots_n = 0;
     pyl_gc_pause_land(vm, pause_d0);
@@ -4540,7 +4499,6 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
     vm.gc.freeze--;
     throw;
   }
-#endif
 }
 
 // ============ 反汇编 ============

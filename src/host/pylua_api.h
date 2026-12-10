@@ -758,10 +758,9 @@ class Engine {
   }
   template <typename Ret, typename... Args>
   bool try_call_of(const char* module, const char* fn, Ret* out, const Args&... args) {
-    // 查找与参数封送同样会分配（pyl_str_c / Conv::to）并可能 OOM longjmp；只在 pyl_pcall
-    // 内部 setjmp 不够——无 recover 帧时会 abort。整段纳入本层受保护窗口。
+    // 查找与参数封送同样会分配；整段纳入本层 C++ 异常窗口。
     VM& vm = *vm_;
-    jmp_buf jb;
+    jmp_buf jb;  // owner 令牌（无 setjmp）
     jmp_buf* volatile saved = vm.recover;
     Coroutine* volatile entry_co = vm.co;
     CallInfo* volatile entry_ci = vm.co->ci;
@@ -769,21 +768,9 @@ class Engine {
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t pause_d0 = vm.pause_n;
     uint32_t volatile localpin_n0 = vm.local_pin_n;
-    if (setjmp(jb)) {
-      pyl_gc_pause_land(vm, pause_d0);  // 落点第一句：先恢复禁 GC 计数
-      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                       localpin_n0);
-      Value errv = vm.err;
-      PinGuard perr(vm, errv);
-      vm.err_pending = 0;
-      last_error_ = exc_text(vm, errv);
-      return false;
-    }
     vm.recover = &jb;
     bool ok = false;
-#if defined(PYLUA_CPP_THROW)
     try {
-#endif
     do {
       Value f = global_of(module, fn);
       if (f == VAL_NONE) {
@@ -799,7 +786,6 @@ class Engine {
       }
       ok = guarded_from(*vm_, r, out);
     } while (0);
-#if defined(PYLUA_CPP_THROW)
     } catch (const PylThrown&) {
       pyl_gc_pause_land(vm, pause_d0);
       pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
@@ -810,7 +796,6 @@ class Engine {
       last_error_ = exc_text(vm, errv);
       return false;
     }
-#endif
     vm.recover = saved;
     vm.err_pending = 0;
     return ok;
@@ -850,7 +835,7 @@ class Engine {
   bool try_call_async_of(const char* module, const char* fn, Ret* out, Args... args) {
     // 同 try_call_of：asyncio_run_fn / global_of / PinnedCallArgs 都在 pyl_pcall 之外分配。
     VM& vm = *vm_;
-    jmp_buf jb;
+    jmp_buf jb;  // owner 令牌（无 setjmp）
     jmp_buf* volatile saved = vm.recover;
     Coroutine* volatile entry_co = vm.co;
     CallInfo* volatile entry_ci = vm.co->ci;
@@ -858,21 +843,9 @@ class Engine {
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t pause_d0 = vm.pause_n;
     uint32_t volatile localpin_n0 = vm.local_pin_n;
-    if (setjmp(jb)) {
-      pyl_gc_pause_land(vm, pause_d0);  // 落点第一句：先恢复禁 GC 计数
-      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                       localpin_n0);
-      Value errv = vm.err;
-      PinGuard perr(vm, errv);
-      vm.err_pending = 0;
-      last_error_ = exc_text(vm, errv);
-      return false;
-    }
     vm.recover = &jb;
     bool ok = false;
-#if defined(PYLUA_CPP_THROW)
     try {
-#endif
     do {
       Value runf = asyncio_run_fn();
       if (runf == VAL_NONE) {
@@ -904,7 +877,6 @@ class Engine {
       }
       ok = guarded_from(*vm_, r, out);
     } while (0);
-#if defined(PYLUA_CPP_THROW)
     } catch (const PylThrown&) {
       pyl_gc_pause_land(vm, pause_d0);
       pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
@@ -915,7 +887,6 @@ class Engine {
       last_error_ = exc_text(vm, errv);
       return false;
     }
-#endif
     vm.recover = saved;
     vm.err_pending = 0;
     return ok;
@@ -1127,37 +1098,18 @@ class Engine {
   // try_* 尾部 Ret 转换保护帧
   template <typename Ret>
   bool guarded_from(VM& vm, Value r, Ret* out, bool format_err = true) {
-    jmp_buf jb;
+    jmp_buf jb;  // owner 令牌（无 setjmp）
     jmp_buf* volatile saved = vm.recover;
-    uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位
+    uint32_t volatile pause_d0 = vm.pause_n;
     Coroutine* volatile entry_co = vm.co;
     CallInfo* volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->stack_top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;  // 先取水位：不含下方 rpin
     uint32_t volatile localpin_n0 = vm.local_pin_n;
     PinGuard rpin(vm, r);  // 转换期间钉住返回值 / 异常对象（__str__ 重入可触发 GC）
-    if (setjmp(jb)) {
-      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                       localpin_n0);
-      rpin.dismiss();  // 落点已把 rpin 槽随水位作废：析构不得再 unpin 陈旧槽（APICHECK 会 abort）
-      vm.err_pending = 0;  // 须先清再取消息：pyl_strvalue=str 会重入 execute
-      // 预置 OOM 单例：字面量直取——pyl_strvalue 会执行异常类 __str__（脚本，需分配），硬 OOM 下再抛即无 recover 可落
-      if (format_err) {
-        if (v_is_ptr(vm.mem_err) && vm.err == vm.mem_err) {
-          last_error_ = "MemoryError: out of memory";
-        } else {
-          last_error_ = exc_text(vm, vm.err);
-        }
-      }
-      pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");
-      return false;
-    }
     vm.recover = &jb;
-#if defined(PYLUA_CPP_THROW)
     try {
-#endif
     *out = Conv<Ret>::from(vm, r);
-#if defined(PYLUA_CPP_THROW)
     } catch (const PylThrown&) {
       pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
                        localpin_n0);
@@ -1173,7 +1125,6 @@ class Engine {
       pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");
       return false;
     }
-#endif
     vm.recover = saved;
     vm.err_pending = 0;  // 防残留污染后续调用（同 pcall）
     pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");
