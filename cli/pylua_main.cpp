@@ -302,7 +302,10 @@ static int repl() {
 #else
   printf("PyLua %s (PyOnLua project) - REPL. Ctrl+D to exit.\n", PYLUA_VERSION);
 #endif
-  Dict* env = pyl_new_dict(*vm);  // 持久全局环境（跨轮共享）
+  // 持久全局环境（跨轮共享）：非移动老年代分配——裸 Dict* 跨多轮 pyl_run_source_env，
+  // 若在 nursery 出生，任意一轮 minor 都会搬走它，下一轮传入旧地址即悬垂（审计-11 C5）。
+  // 运行期间由 pyl_run_source_env 的 RootScope 扎根，首轮后另经 __main__ Module.globals 持久可达。
+  Dict* env = pyl_new_dict_old(*vm);
   std::string buf;
   while (true) {
     fputs(buf.empty() ? ">>> " : "... ", stdout);

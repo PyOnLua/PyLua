@@ -1388,7 +1388,10 @@ static Value m_list_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
   List* out = pyl_new_list(vm);
   list_reserve(vm, out, l->size);
   if (l->size) memcpy(out->items, l->items, (size_t)l->size * sizeof(Value));
-  out->size = l->size;  // 新表尚不可达：无需逐元素写屏障
+  out->size = l->size;
+  // 产物可能非 nursery 出生（GCS_SWEEP/禁搬窗）：批量拷贝后补 OLD→幼年屏障（审计-11 C2）
+  if (!gc_is_nursery_object(vm, (GCObject*)out))
+    for (uint32_t i = 0; i < out->size; i++) gc_barrier(vm, (GCObject*)out, out->items[i]);
   return v_ptrv(out);
 }
 
@@ -1918,6 +1921,8 @@ static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // 建结果视图（ndim 可能变——内联构造，不用 mv_derive）
   MemView* r = (MemView*)gc_alloc(vm, T_MEMVIEW, sizeof(MemView) + 2 * sizeof(int64_t) * ndim);
   r->owner = m->owner;
+  // OLD 视图出生（GCS_SWEEP/禁搬窗）→ 幼年 owner 须入记忆集（审计-11 C2）
+  gc_barrier(vm, (GCObject*)r, r->owner);
   r->data = m->data;
   r->hash = 0;
   r->len = dlen;

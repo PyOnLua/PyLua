@@ -682,55 +682,12 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
   uint32_t ver = 0;
   memcpy(&ver, buf + 4, 4);
 
-  std::vector<uint8_t> body;  // 明文 proto 流
-  CxxGuard<std::vector<uint8_t>> gbody(vm, &body);
   // 兼容只读：v16/v17 无局部变量调试段；v18/v19 追加。更早版本（旧注解模型）一律拒收。
   const bool is_crypt = (ver == 17 || ver == PYL_PLC_VER_CRYPT);
   const bool is_plain = (ver == 16 || ver == PYL_PLC_VER_PLAIN);
-  if (is_crypt) {
-    if (sz < 20 + 8 + 4) return nullptr;
-    uint32_t plain_len = 0;
-    memcpy(&plain_len, buf + 8, 4);
-    uint64_t salt = 0;
-    memcpy(&salt, buf + 12, 8);
-    size_t cipher_off = 20;
-    // 密文与尾 tag 之间不得有空隙；写成精确相等
-    if (plain_len == 0 || plain_len > 64 * 1024 * 1024 ||
-        cipher_off + ((size_t)plain_len + 7) / 8 * 8 + 4 != sz)
-      return nullptr;
-    uint32_t tag_stored = 0;
-    memcpy(&tag_stored, buf + sz - 4, 4);
-    size_t pad_len = ((size_t)plain_len + 7) & ~(size_t)7;
-    uint32_t k[4];
-    m6_derive(salt, k);
-    uint8_t* plain = (uint8_t*)malloc(pad_len);
-    if (!plain) return nullptr;
-    memcpy(plain, buf + cipher_off, pad_len);
-    m6_crypt(plain, pad_len, k, true);
-    uint32_t crc = crc32_buf(plain, plain_len);
-    uint32_t keytag = crc32_buf((const uint8_t*)k, sizeof(k));
-    if ((crc ^ keytag) != tag_stored) {
-      free(plain);
-      fprintf(vm.errout ? vm.errout : stderr,
-              "pylua: %s: bytecode integrity check failed (corrupted or tampered)\n", origin);
-      return nullptr;
-    }
-    body.assign(plain, plain + plain_len);
-    free(plain);
-  } else if (is_plain) {  // 明文：proto 流 + 尾 4 字节 CRC
-    uint32_t crc_stored = 0;
-    memcpy(&crc_stored, buf + sz - 4, 4);
-    if (crc_stored != crc32_buf(buf + 8, (size_t)sz - 12)) {
-      fprintf(vm.errout ? vm.errout : stderr,
-              "pylua: %s: bytecode CRC mismatch (corrupted or tampered)\n", origin);
-      return nullptr;
-    }
-    body.assign(buf + 8, buf + sz - 4);
-  } else {
-    return nullptr;
-  }
-  Reader r{body.data(), body.size(), 0, false};
-  // 【审计 P1 2026-11-22】反序列化全程 freeze
+  // 【审计-11 C3】body 与其 CxxGuard 必须在 setjmp/vm.recover 之后构造：此前注册的守卫
+  // owner 是外层落点，本层 OOM longjmp 既不清理它、外层又会析构已退栈的局部（UAF）。
+  // freeze 提前到 setjmp 前：正文解密/CRC 不分配 GC 对象，仅使后续反序列化处于冻结窗。
   vm.gc.freeze++;
   jmp_buf dz_jb;
   jmp_buf* volatile dz_saved = vm.recover;
@@ -744,7 +701,67 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
     pyl_throw(vm, vm.err);  // 先解冻再重抛（非返回 unwind）
   }
   vm.recover = &dz_jb;
-  Proto* p = deser_proto(vm, r, ver >= 2, ver >= 4, ver >= 6, ver >= 16, ver >= 18);
+  std::vector<uint8_t> body;  // 明文 proto 流（本层落点清理）
+  CxxGuard<std::vector<uint8_t>> gbody(vm, &body);
+  bool body_ok = true;
+  if (is_crypt) {
+    if (sz < 20 + 8 + 4) body_ok = false;
+    else {
+      uint32_t plain_len = 0;
+      memcpy(&plain_len, buf + 8, 4);
+      uint64_t salt = 0;
+      memcpy(&salt, buf + 12, 8);
+      size_t cipher_off = 20;
+      // 密文与尾 tag 之间不得有空隙；写成精确相等
+      if (plain_len == 0 || plain_len > 64 * 1024 * 1024 ||
+          cipher_off + ((size_t)plain_len + 7) / 8 * 8 + 4 != sz) {
+        body_ok = false;
+      } else {
+        uint32_t tag_stored = 0;
+        memcpy(&tag_stored, buf + sz - 4, 4);
+        size_t pad_len = ((size_t)plain_len + 7) & ~(size_t)7;
+        uint32_t k[4];
+        m6_derive(salt, k);
+        uint8_t* plain = (uint8_t*)malloc(pad_len);
+        if (!plain) {
+          body_ok = false;
+        } else {
+          memcpy(plain, buf + cipher_off, pad_len);
+          m6_crypt(plain, pad_len, k, true);
+          uint32_t crc = crc32_buf(plain, plain_len);
+          uint32_t keytag = crc32_buf((const uint8_t*)k, sizeof(k));
+          if ((crc ^ keytag) != tag_stored) {
+            free(plain);
+            plain = nullptr;
+            fprintf(vm.errout ? vm.errout : stderr,
+                    "pylua: %s: bytecode integrity check failed (corrupted or tampered)\n", origin);
+            body_ok = false;
+          } else {
+            body.assign(plain, plain + plain_len);
+            free(plain);
+            plain = nullptr;
+          }
+        }
+      }
+    }
+  } else if (is_plain) {  // 明文：proto 流 + 尾 4 字节 CRC
+    uint32_t crc_stored = 0;
+    memcpy(&crc_stored, buf + sz - 4, 4);
+    if (crc_stored != crc32_buf(buf + 8, (size_t)sz - 12)) {
+      fprintf(vm.errout ? vm.errout : stderr,
+              "pylua: %s: bytecode CRC mismatch (corrupted or tampered)\n", origin);
+      body_ok = false;
+    } else {
+      body.assign(buf + 8, buf + sz - 4);
+    }
+  } else {
+    body_ok = false;
+  }
+  Proto* p = nullptr;
+  if (body_ok) {
+    Reader r{body.data(), body.size(), 0, false};
+    p = deser_proto(vm, r, ver >= 2, ver >= 4, ver >= 6, ver >= 16, ver >= 18);
+  }
   vm.recover = dz_saved;
   vm.gc.freeze--;
   return p;

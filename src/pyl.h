@@ -13,6 +13,17 @@
 #include <cstdarg>
 #include <cmath>
 
+// MinGW 的 setjmp 宏把 __builtin_frame_address(0) 作为 msvcrt 的 SEH 帧参数传入，
+// longjmp 因此恒走 RtlUnwindEx 的 SEH 展开路径。内核以 -fno-exceptions 构建、没有
+// __try/__finally，且 CxxGuard/StrBuf 的清理由 pyl_throw 在抛出点显式执行——不依赖
+// （也不能安全依赖）展开器；实测该路径在编译窗 OOM 的 longjmp 上会偶发崩在
+// RtlVirtualUnwind2（Frame 与 -fomit-frame-pointer 生成的帧不匹配，审计-11 C3 回归做实）。
+// 改传 Frame=0：msvcrt longjmp 走纯寄存器恢复路径（无 SEH 展开）。longjmp 仍是 msvcrt 实现。
+#ifdef _WIN32
+#undef setjmp
+#define setjmp(buf) _setjmp((buf), nullptr)
+#endif
+
 #include "host/pylua_ext.h"
 
 namespace pyl {
@@ -182,7 +193,7 @@ enum TypeTag : uint8_t {
 };
 
 // 16B 对象头：next/size/tt/marked。稳定身份号 uid 已惰性化（见 gc_obj_uid 侧表），
-// 不再内联——id()/默认 hash/LRU/插件身份键在首次使用时分配，IC 键改用对象地址+搬迁代际。
+// 不再内联——id()/默认 hash/LRU/插件身份键在首次使用时分配，IC 键改用对象地址+搬迁代际。tt是 TypeTag。
 struct GCObject { GCObject* next; uint32_t size; uint8_t tt; uint16_t marked; };
 
 struct Str       { GCObject h; uint32_t hash; uint32_t len; char data[]; };

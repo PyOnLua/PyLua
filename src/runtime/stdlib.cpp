@@ -2374,6 +2374,10 @@ static void tm_from_seq(VM& vm, Value v, struct tm* t) {
   int64_t a[9] = {0, 1, 1, 0, 0, 0, 0, 1, -1};
   int n = tm_seq_args(vm, v, a);
   if (n < 6) pyl_error(vm, EXC_TYPE, "expected a 9-sequence (struct_time)");
+  for (int i = 0; i < n; i++)  // CPython PyArg_ParseTuple "i" 同型：C int 放不下即 OverflowError
+    if (a[i] < (int64_t)INT_MIN || a[i] > (int64_t)INT_MAX)
+      pyl_error(vm, EXC_OVERFLOW, "time field out of range");
+  if (a[0] < (int64_t)INT_MIN + 1900) pyl_error(vm, EXC_OVERFLOW, "year out of range");
   memset(t, 0, sizeof(*t));
   t->tm_year = (int)a[0] - 1900;
   t->tm_mon = (int)a[1] - 1;
@@ -2381,9 +2385,32 @@ static void tm_from_seq(VM& vm, Value v, struct tm* t) {
   t->tm_hour = (int)a[3];
   t->tm_min = (int)a[4];
   t->tm_sec = (int)a[5];
-  if (n >= 7) t->tm_wday = (int)a[6];
+  if (n >= 7) {
+    // Python 周一=0 → C 周日=0（CPython timemodule.c gettmarg 同型：tm_wday = (wday+1)%7）。
+    // 缺此转换时 strftime("%A"/"%w") 星期整体错一天（审计-11 C6）。
+    int64_t wd = (a[6] + 1) % 7;
+    if (wd < 0) pyl_error(vm, EXC_VALUE, "day of week out of range");
+    t->tm_wday = (int)wd;
+  } else {
+    t->tm_wday = 0;  // 缺省：C 周日（与 memset 等价，显式写出）
+  }
   if (n >= 8) t->tm_yday = (int)a[7] - 1;
   t->tm_isdst = n >= 9 ? (int)a[8] : -1;  // 缺省 DST 未知 → libc 按本地规则判定
+}
+// CPython timemodule.c checktm 同型：strftime 前校验各字段。CRT 会按这些下标直接索引
+// 星期/月份名表，越界值是越界读甚至 invalid-parameter 终止（审计-11 C6）。
+// 0 值按 CPython 语义夹到最低合法值（-1 的月/年日视作缺省）。
+static void tm_check_fields(VM& vm, struct tm* buf) {
+  if (buf->tm_mon == -1) buf->tm_mon = 0;
+  else if (buf->tm_mon < 0 || buf->tm_mon > 11) pyl_error(vm, EXC_VALUE, "month out of range");
+  if (buf->tm_mday == 0) buf->tm_mday = 1;
+  else if (buf->tm_mday < 0 || buf->tm_mday > 31) pyl_error(vm, EXC_VALUE, "day of month out of range");
+  if (buf->tm_hour < 0 || buf->tm_hour > 23) pyl_error(vm, EXC_VALUE, "hour out of range");
+  if (buf->tm_min < 0 || buf->tm_min > 59) pyl_error(vm, EXC_VALUE, "minute out of range");
+  if (buf->tm_sec < 0 || buf->tm_sec > 61) pyl_error(vm, EXC_VALUE, "seconds out of range");
+  if (buf->tm_wday < 0 || buf->tm_wday > 6) pyl_error(vm, EXC_VALUE, "day of week out of range");
+  if (buf->tm_yday == -1) buf->tm_yday = 0;
+  else if (buf->tm_yday < 0 || buf->tm_yday > 365) pyl_error(vm, EXC_VALUE, "day of year out of range");
 }
 static Value tm_mktime(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA1();
@@ -2391,24 +2418,67 @@ static Value tm_mktime(VM& vm, uint32_t args_base, int nargs, Dict*) {
   tm_from_seq(vm, ARG(0), &t);
   return pyl_int(vm, (int64_t)mktime(&t));
 }
+#ifdef _WIN32
+// UCRT 对非法 % 指令/越界 tm 走 invalid-parameter handler（默认直接终止进程）。
+// MinGW 只暴露进程级入口（无 _set_thread_local_*），临时替换为静默处理器后恢复；
+// 调用窗口极短，其它线程即使撞上非法参数也只会得到 errno 而非终止。
+static void pyl_iph_silent(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, uintptr_t) {}
+// fd 原语的 CRT 调用同样可能因无效 fd/mode/flags 触发 IPH：短窗抑制后再报 errno。
+struct IphGuard {
+  _invalid_parameter_handler old;
+  IphGuard() : old(_set_invalid_parameter_handler(pyl_iph_silent)) {}
+  ~IphGuard() { _set_invalid_parameter_handler(old); }
+};
+#endif
 static Value tm_strftime(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA1();
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "strftime() argument 1 must be str, not %s", pyl_type_name(vm, ARG(0)));
   Str* fmt = (Str*)v_ptr(ARG(0));
+  // 内嵌 NUL：CRT 只看 C 串，整串语义被静默截断——拒绝（审计-11 C6）
+  if (memchr(fmt->data, '\0', fmt->len)) pyl_error(vm, EXC_VALUE, "embedded null character");
   std::string fs(fmt->data, fmt->len);
   CxxGuard<std::string> gfs(vm, &fs);
   struct tm t;
   if (nargs >= 2) {
     tm_from_seq(vm, ARG(1), &t);
+    tm_check_fields(vm, &t);
   } else {
     time_t now = time(nullptr);
     if (!tm_split(now, true, &t)) pyl_error(vm, EXC_VALUE, "timestamp out of range");
   }
-  char buf[1024];
-  size_t r = strftime(buf, sizeof(buf), fs.c_str(), &t);
-  if (r == 0 && !fs.empty()) pyl_error(vm, EXC_VALUE, "strftime() returned empty string");
-  return v_ptrv(pyl_str_new(vm, buf, (uint32_t)r, false));
+#ifdef _WIN32
+  // CPython 仅在这些平台限制 strftime 年份范围（MSVC/Android/...；libc 不支持更早年份）
+  if (t.tm_year + 1900 < 1 || t.tm_year + 1900 > 9999)
+    pyl_error(vm, EXC_VALUE, "strftime() requires year in [1; 9999]");
+#endif
+#ifdef _WIN32
+  _invalid_parameter_handler old_iph = _set_invalid_parameter_handler(pyl_iph_silent);
+#endif
+  // 输出缓冲动态扩容（CPython time_strftime1 同型）：固定 1024 在合法长输出下会失败。
+  std::vector<char> buf;
+  CxxGuard<std::vector<char>> gbuf(vm, &buf);
+  size_t grow_lim = 256 * (fs.size() ? fs.size() : 1);
+  if (grow_lim > (size_t)(16u << 20)) grow_lim = (size_t)(16u << 20);
+  size_t cap = 1024, outlen = 0;
+  bool bad_fmt = false;
+  for (;;) {
+    buf.resize(cap);
+    errno = 0;
+    size_t r = strftime(buf.data(), cap, fs.c_str(), &t);
+    if (r == 0 && errno == EINVAL) {  // 非法 % 指令（UCRT/msvcrt 同报 EINVAL）
+      bad_fmt = true;
+      break;
+    }
+    if (r == 0 && cap < grow_lim) { cap *= 2; continue; }
+    outlen = r;  // 0 且无 EINVAL：格式产生空结果（CPython 返回空串）
+    break;
+  }
+#ifdef _WIN32
+  _set_invalid_parameter_handler(old_iph);
+#endif
+  if (bad_fmt) pyl_error(vm, EXC_VALUE, "Invalid format string");
+  return v_ptrv(pyl_str_new(vm, buf.data(), (uint32_t)outlen, false));
 }
 
 // ---------------- os 扩容 + os.path（std::filesystem，error_code 重载防异常） ----
@@ -2636,7 +2706,13 @@ static Value os_access(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!v_as_int64(vm, ARG(1), &mode))
     pyl_error(vm, EXC_TYPE, "access: mode must be int, not %s", pyl_type_name(vm, ARG(1)));
 #ifdef _WIN32
-  return _waccess(path_wide(p).c_str(), (int)mode) == 0 ? VAL_TRUE : VAL_FALSE;
+  // _waccess 只接受 {0,2,4,6}：X_OK(1) 会触发 UCRT invalid-parameter 终止进程。
+  // CPython posixmodule.c 同型：Windows 用文件属性判定（存在 && (未请求写 || 非只读 || 目录)）。
+  DWORD attr = GetFileAttributesW(path_wide(p).c_str());
+  return (attr != INVALID_FILE_ATTRIBUTES &&
+          (!(mode & 2) || !(attr & FILE_ATTRIBUTE_READONLY) ||
+           (attr & FILE_ATTRIBUTE_DIRECTORY)))
+             ? VAL_TRUE : VAL_FALSE;
 #else
   return ::access(path_narrow(p).c_str(), (int)mode) == 0 ? VAL_TRUE : VAL_FALSE;
 #endif
@@ -2719,6 +2795,7 @@ static Value os_open_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(fl & (_O_BINARY | _O_TEXT))) fl |= _O_BINARY;  // CPython Windows 缺省二进制
   {
     std::wstring wp = path_wide(path);
+    IphGuard iph;  // 非法 flags/mode 由 IPH 终止改为 errno 报错（审计-11 C7）
     fd = _wopen(wp.c_str(), fl, (int)mode);
   }
 #else
@@ -2732,7 +2809,9 @@ static Value os_close_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t fd;
   if (!v_as_int64(vm, ARG(0), &fd)) pyl_error(vm, EXC_TYPE, "close() fd must be int");
 #ifdef _WIN32
-  if (_close((int)fd) != 0) pyl_os_error(vm, errno, nullptr);
+  int r;
+  { IphGuard iph; r = _close((int)fd); }
+  if (r != 0) pyl_os_error(vm, errno, nullptr);
 #else
   if (close((int)fd) != 0) pyl_os_error(vm, errno, nullptr);
 #endif
@@ -2747,7 +2826,8 @@ static Value os_read_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   std::string buf((size_t)n, '\0');
   CxxGuard<std::string> gbak(vm, &buf);
 #ifdef _WIN32
-  int r = _read((int)fd, buf.data(), (unsigned)n);
+  int r;
+  { IphGuard iph; r = _read((int)fd, buf.data(), (unsigned)n); }
 #else
   ssize_t r = read((int)fd, buf.data(), (size_t)n);
 #endif
@@ -2764,7 +2844,8 @@ static Value os_write_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t n = v_bl_len(ARG(1));
   const char* p = (const char*)v_bl_data(ARG(1));
 #ifdef _WIN32
-  int r = _write((int)fd, p, (unsigned)n);
+  int r;
+  { IphGuard iph; r = _write((int)fd, p, (unsigned)n); }
 #else
   ssize_t r = write((int)fd, p, (size_t)n);
 #endif
@@ -2777,8 +2858,12 @@ static Value os_lseek_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "lseek() expects fd and offset");
   if (nargs >= 3 && !v_as_int64(vm, ARG(2), &whence))
     pyl_error(vm, EXC_TYPE, "lseek() whence must be int");
+  // whence 只有三个合法值：CRT 对越界 whence 走 invalid-parameter（审计-11 C7）
+  if (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END)
+    pyl_error(vm, EXC_VALUE, "lseek() whence must be 0, 1, or 2");
 #ifdef _WIN32
-  __int64 r = _lseeki64((int)fd, off, (int)whence);
+  __int64 r;
+  { IphGuard iph; r = _lseeki64((int)fd, off, (int)whence); }
 #else
   off_t r = lseek((int)fd, (off_t)off, (int)whence);
 #endif
@@ -2795,12 +2880,35 @@ static Value os_fdopen_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
       pyl_error(vm, EXC_TYPE, "fdopen() mode must be str");
     mode_s = (Str*)v_ptr(ARG(1));
   }
+  // 模式语法校验（C/CRT 同型：[rwa] 后跟可选的 '+' 与 'b'/'t'）：非法模式在 UCRT
+  // 直接走 invalid-parameter 终止（审计-11 C7）。
+  if (mode_s->len == 0 || mode_s->len > 7 || memchr(mode_s->data, '\0', mode_s->len))
+    pyl_error(vm, EXC_VALUE, "invalid mode '%s'", mode_s->data);
+  {
+    char m0 = mode_s->data[0];
+    if (m0 != 'r' && m0 != 'w' && m0 != 'a')
+      pyl_error(vm, EXC_VALUE, "invalid mode '%s'", mode_s->data);
+    bool plus = false, bt = false;
+    for (uint32_t i = 1; i < mode_s->len; i++) {
+      char c = mode_s->data[i];
+      if (c == '+') {
+        if (plus) pyl_error(vm, EXC_VALUE, "invalid mode '%s'", mode_s->data);
+        plus = true;
+      } else if (c == 'b' || c == 't') {
+        if (bt) pyl_error(vm, EXC_VALUE, "invalid mode '%s'", mode_s->data);
+        bt = true;
+      } else {
+        pyl_error(vm, EXC_VALUE, "invalid mode '%s'", mode_s->data);
+      }
+    }
+  }
   char mode_c[8] = "r";
   for (uint32_t i = 0; i < mode_s->len && i < 7; i++) mode_c[i] = mode_s->data[i];
   bool binary = strchr(mode_c, 'b') != nullptr;
   bool writable = strchr(mode_c, 'w') || strchr(mode_c, 'a') || strchr(mode_c, '+');
 #ifdef _WIN32
-  FILE* fp = _fdopen((int)fd, mode_c);
+  FILE* fp = nullptr;
+  { IphGuard iph; fp = _fdopen((int)fd, mode_c); }
 #else
   FILE* fp = fdopen((int)fd, mode_c);
 #endif
