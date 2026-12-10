@@ -322,6 +322,7 @@ static Value n_wrap(VM& vm, uint32_t ab, int nargs, Dict*) {
   TNARG(1);
   int64_t cid;
   if (!v_as_int64(vm, TARG(0), &cid)) pyl_error(vm, EXC_TYPE, "wrap expects int cid");
+  if (cid < 0 || cid > INT_MAX) pyl_error(vm, EXC_VALUE, "unknown channel id");  // 截断会命中别的通道（审计-11 L4）
   Value h = mk_chan_handle(vm, (int)cid);
   if (h == VAL_NONE) pyl_error(vm, EXC_VALUE, "unknown channel id");
   return h;
@@ -663,6 +664,8 @@ static Value n_wrap_list(VM& vm, uint32_t ab, int nargs, Dict*) {
     int64_t cid;
     if (!v_as_int64(vm, src->items[i], &cid))
       pyl_error(vm, EXC_TYPE, "__th_wrap_list expects ints");
+    if (cid < 0 || cid > INT_MAX)
+      pyl_error(vm, EXC_VALUE, "unknown channel id");  // 截断会命中别的通道（审计-11 L4）
     list_push(vm, out, mk_chan_handle(vm, (int)cid));
   }
   return v_ptrv(out);

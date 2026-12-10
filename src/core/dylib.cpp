@@ -1,5 +1,6 @@
 // dylib.cpp — 二进制扩展库加载底座：平台动态加载器封装 +进程级注册表。
 #include "../pyl.h"
+#include "fs_path.h"  // fs_u8_valid：区分 Python str（UTF-8）与宿主 ACP 直传路径（审计-11 L4）
 
 #ifdef _WIN32
   #include <windows.h>
@@ -57,15 +58,19 @@ void* pyl_dylib_open(const char* path, char* errbuf, int errcap) {
   }
   void* h = nullptr;
 #ifdef _WIN32
-  // 宽转换唯一通道（pyl_u8_to_wide，堆分配——不再受 1024 栈缓冲上限）
-  wchar_t* w = pyl_u8_to_wide(path, (uint32_t)strlen(path));
-  if (!w) {
-    if (errbuf && errcap > 0) snprintf(errbuf, errcap, "path too long");
-    return nullptr;
+  {
+    // 宽转换唯一通道（pyl_u8_to_wide，堆分配——不再受 1024 栈缓冲上限）。
+    // 非法 UTF-8 = 宿主 ACP 路径（argv 直传）：回退 ACP 宽转换，否则中文 DLL 路径报"path too long"（审计-11 L4）。
+    wchar_t* w = pyl_u8_to_wide(path, (uint32_t)strlen(path));
+    if (!w && !fs_u8_valid(path)) w = pyl_acp_to_wide(path);
+    if (!w) {
+      if (errbuf && errcap > 0) snprintf(errbuf, errcap, "cannot convert library path encoding");
+      return nullptr;
+    }
+    h = (void*)LoadLibraryW(w);
+    free(w);
+    w = nullptr;  // R12：释放后置空
   }
-  h = (void*)LoadLibraryW(w);
-  free(w);
-  w = nullptr;  // R12：释放后置空
   if (!h && errbuf && errcap > 0) {
     DWORD e = GetLastError();
     const char* msg =

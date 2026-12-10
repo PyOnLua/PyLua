@@ -296,7 +296,7 @@ static Value zn_wbegin(VM& vm, uint32_t args_base, int nargs, Dict*) {
     zip_reader_close(rit->second);
     zs->readers.erase(rit);
   }
-  if (zs->writers.count(p->data))
+  if (zs->writers.count(std::string(p->data, p->len)))
     pyl_error(vm, EXC_VALUE, "zip: '%s' is already open for writing", p->data);
   FILE* fp = fs_fopen(p->data, "wb");
   if (!fp) pyl_error(vm, EXC_VALUE, "zip: cannot create '%s'", p->data);

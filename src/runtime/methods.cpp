@@ -270,6 +270,10 @@ int64_t arg_maxsplit(VM& vm, uint32_t args_base, int nargs, int which) {
   if (nargs > which) {
     int64_t m;
     if (v_as_int64(vm, ARG(which), &m)) return m;
+    // 超出 i64 的 BigInt：按"不限"钳制（CPython 接受任意大 maxsplit）；其余类型 TypeError
+    if (v_is_bigint(ARG(which)))
+      return ((BigInt*)v_ptr(ARG(which)))->neg ? INT64_MIN : INT64_MAX;
+    pyl_error(vm, EXC_TYPE, "maxsplit must be int, not %s", pyl_type_name(vm, ARG(which)));
   }
   return -1;
 }
@@ -1087,7 +1091,9 @@ static Value m_list_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (idx < 0) idx += l->size;
   if (idx < 0 || idx >= (int64_t)l->size) pyl_error(vm, EXC_INDEX, "pop index out of range");
   Value r = l->items[idx];
-  memmove(l->items + idx, l->items + idx + 1, (l->size - (uint32_t)idx - 1) * sizeof(Value));
+  int64_t tail = (int64_t)l->size - idx - 1;  // idx ∈ [0,size) → 非负，不依赖 uint32 回绕
+  if (tail > 0)
+    memmove(l->items + idx, l->items + idx + 1, (size_t)tail * sizeof(Value));
   l->size--;
   return r;
 }
@@ -2403,9 +2409,18 @@ static File* as_file(VM& vm, Value v) {
 static void file_check_open(VM& vm, File* f) {
   if (f->closed || !file_stream(vm, f)) pyl_error(vm, EXC_VALUE, "I/O operation on closed file");
 }
+// 可读性判定与 readable() 同口径；写only 文件读取须报错而非读到实现定义结果（审计-11 L6）
+static bool file_is_readable(File* f) {
+  return f->std == 3 || (f->mode_s && f->mode_s->len > 0 && f->mode_s->data[0] == 'r') ||
+         (f->mode_s && memchr(f->mode_s->data, '+', f->mode_s->len));
+}
+static void file_check_readable(VM& vm, File* f) {
+  file_check_open(vm, f);
+  if (!file_is_readable(f)) pyl_error(vm, EXC_IO, "not readable");
+}
 static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
   File* f = as_file(vm, MSELF);
-  file_check_open(vm, f);
+  file_check_readable(vm, f);
   int64_t n = -1;
   if (MNARG(1) && MARG(1) != VAL_NONE &&
       (!v_as_int64(vm, MARG(1), &n) || n < 0))
@@ -2449,6 +2464,7 @@ static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_file_readline(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
+  file_check_readable(vm, f);
   Value line = file_readline_value(vm, f);  // binary → bytes / EOF → UNDEF
   if (line == VAL_UNDEF) {
     if (f->binary) return v_ptrv(pyl_new_bytes(vm, "", 0));
@@ -2459,7 +2475,7 @@ static Value m_file_readline(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_file_readlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
-  file_check_open(vm, f);
+  file_check_readable(vm, f);
   List* out = pyl_new_list(vm);
   Value line;
   while ((line = file_readline_value(vm, f)) != VAL_UNDEF)
@@ -2622,9 +2638,7 @@ static Value m_file_readable(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
-  bool r = f->std == 3 || (f->mode_s && f->mode_s->len > 0 && f->mode_s->data[0] == 'r') ||
-           (f->mode_s && memchr(f->mode_s->data, '+', f->mode_s->len));
-  return r ? VAL_TRUE : VAL_FALSE;
+  return file_is_readable(f) ? VAL_TRUE : VAL_FALSE;
 }
 static Value m_file_writable(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
@@ -3374,15 +3388,16 @@ static Value payload_new(VM& vm, const SlotDesc* sd, uint32_t args_base, int nar
               cls && cls->name ? cls->name->data : "?", bn);
   Value payload;
   if (sd->fw == FW_NEW_VALUE) {
-    // 标量内建：把 (cls, *args) 去掉 cls 后交给基类型构造器
+    // 标量内建：把 (cls, *args) 去掉 cls 后交给基类型构造器（off 可为 1：绑定形态多一个 self 槽；审计-11 M12）
     Value base = v_ptrv(bt);
-    uint32_t n = nargs > 1 ? (uint32_t)(nargs - 1) : 0;
-    payload = pyl_call(vm, base, n ? vm.co->stack + args_base + 1 : nullptr, n);
+    uint32_t n = nargs > off + 1 ? (uint32_t)(nargs - off - 1) : 0;
+    payload = pyl_call(vm, base, n ? vm.co->stack + args_base + off + 1 : nullptr, n);
   } else if (sd->fw == FW_NEW_TUPLE) {
-    if (nargs > 2) pyl_error(vm, EXC_TYPE, "tuple expected at most 1 argument, got %d", nargs - 1);
+    if (nargs > off + 2)
+      pyl_error(vm, EXC_TYPE, "tuple expected at most 1 argument, got %d", nargs - off - 1);
     Rooted<List*> items(vm, pyl_new_list(vm));
-    if (nargs == 2) {
-      IterGuard ig(vm, ARG(1));
+    if (nargs == off + 2) {
+      IterGuard ig(vm, ARG(off + 1));
       Value v;
       while (true) {
         if (!ig.next(&v)) break;

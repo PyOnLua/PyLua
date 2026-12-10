@@ -87,10 +87,10 @@ print(type(F % ('k', 7)).__name__, type(u[1:]).__name__, type(u[0]).__name__, ty
 print(type(u.partition('a')[0]).__name__, type(u32str('-').join(['a'])).__name__, type(u.encode()).__name__, type(F % ('x', 1)).__name__, type(min(u)).__name__)
 print(isinstance(u, str), isinstance(u, u32str), isinstance(u, object), isinstance(T, u32str), u32str('a') is u32str('a'), u32str(u) is u, type(u32str('')) is u32str, type(u32str('a') + u32str('b')) is u32str)
 # 镜像 str 现状（非 CPython）：负数重复抛错、带 maxsplit 的空白切分余段口径、join 对元素宽松、
-# replace 空模式返回原串、maxsplit 非整数不报错
+# replace 空模式返回原串、maxsplit 非整数 TypeError（审计-11 M12 起与 CPython 同）
 print(exc(lambda: u32str('ab') * -1), repr(u32str('ab') * 0), repr(F % ('k', 7)))
 print([p for p in u32str('a b  cd  ').split(None, 1)], [p for p in u32str(' a b ').rsplit(None, 1)], repr(u.join([1, 2])), repr(t.replace('', '-')), repr(u32str('a1').isalpha()))
-print(exc(lambda: u32str('a b').split(' ', 'x')), repr(u32str('a b').split(' ', 'x')), repr(u32str('a b c').rsplit(None, 'x')))
+print(exc(lambda: u32str('a b').split(' ', 'x')), exc(lambda: u32str('a b').split(' ', 'x')), exc(lambda: u32str('a b c').rsplit(None, 'x')))
 # 最小互通边界：写死 T_STR 的消费点仍要求 str（需显式 str(u)）
 print(exc(lambda: 'abc'.find(u32str('b'))), exc(lambda: 'abc'.startswith(u)), exc(lambda: 'abc'.replace(u32str('b'), 'X')), exc(lambda: int(u32str('42'))), exc(lambda: float(u32str('1.5'))), exc(lambda: ord(u[0])), exc(lambda: '%c' % u32str(Z)), exc(lambda: '%d' % u))
 print(int(str(u32str('42'))), ord(str(u[1])), '%c' % str(u32str(Z)), exc(lambda: u32str(encoding='utf-8')), exc(lambda: u32str(b'ab', 'utf-8', 'strict', 1)), exc(lambda: u32str(1, 2)), exc(lambda: u32str(b'\xff', 'utf-8')))

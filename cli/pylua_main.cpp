@@ -6,6 +6,8 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -75,6 +77,17 @@ static const char* opt_value(const char* arg, const char* name) {
   size_t n = strlen(name);
   if (strncmp(arg, name, n) != 0 || arg[n] != '=') return nullptr;
   return arg + n + 1;
+}
+
+// 严格十进制整数解析：整串必须消费完、无溢出（atol 会把 "abc" 静默当 0，审计-11 L9）
+static bool parse_cli_long(const char* s, long* out) {
+  if (!s || !*s) return false;
+  errno = 0;
+  char* end = nullptr;
+  long v = strtol(s, &end, 10);
+  if (errno != 0 || !end || *end != '\0') return false;
+  *out = v;
+  return true;
 }
 
 // 整文件读入唯一实身 = pyl_read_file（import.cpp；判空口径 2026-11-26 高危 37 同款）
@@ -358,17 +371,24 @@ static int repl() {
 }
 
 // --pdb：导入 pdb 并以首行单步开始（settrace 后端；脚本 __main__/sys.argv/脚本目录语义不变）
-static void cli_enable_pdb(VM* vm) {
-  Module* pm = pyl_import_module(*vm, pyl_str_c(*vm, "pdb"));
+static void cli_enable_pdb_body(VM& vm, void*) {
+  Module* pm = pyl_import_module(vm, pyl_str_c(vm, "pdb"));
   if (!pm) return;
   Value cls;
-  if (!dict_get_str(*vm, pm->globals, pyl_str_c(*vm, "Pdb"), &cls)) return;
-  Value inst = pyl_call(*vm, cls, nullptr, 0);
-  uint32_t pin = gc_pin(*vm, inst);
+  if (!dict_get_str(vm, pm->globals, pyl_str_c(vm, "Pdb"), &cls)) return;
+  Value inst = pyl_call(vm, cls, nullptr, 0);
+  uint32_t pin = gc_pin(vm, inst);
   Value st;
-  if (pyl_trygetattr(*vm, inst, pyl_str_c(*vm, "set_trace"), &st))
-    pyl_call(*vm, st, nullptr, 0);
-  gc_unpin(*vm, pin);
+  if (pyl_trygetattr(vm, inst, pyl_str_c(vm, "set_trace"), &st))
+    pyl_call(vm, st, nullptr, 0);
+  gc_unpin(vm, pin);
+}
+static void cli_enable_pdb(VM* vm) {
+  // 受保护调用：pdb 导入/执行异常（含 OOM）不得 longjmp 到 fatal_jb 被误报成初始化 OOM，
+  // 也不得跳过后续正常启动（审计-11 M15）。
+  Value exc = VAL_NONE;
+  if (pyl_pcall_native(*vm, cli_enable_pdb_body, nullptr, &exc) != 0)
+    fprintf(stderr, "pylua: --pdb initialization failed: %s\n", pyl_type_name(*vm, exc));
 }
 
 int main(int argc, char** argv) {
@@ -442,48 +462,76 @@ int main(int argc, char** argv) {
     // 此前 pylua script.pyl -c "…" 会改去执行 -c 的代码、脚本不跑；--test-suite X 被当成测试目录）
     if (script) break;
     if (strcmp(argv[i], "--test-suite") == 0 && i + 1 < argc) suite_dir = argv[++i];
+    else if (strcmp(argv[i], "--test-suite") == 0) {
+      fprintf(stderr, "pylua: --test-suite requires a directory\n"); return 2;
+    }
     else if (strcmp(argv[i], "--precompile-imports") == 0 && i + 1 < argc) precompile_imports_arg = argv[++i];
+    else if (strcmp(argv[i], "--precompile-imports") == 0) {
+      fprintf(stderr, "pylua: --precompile-imports requires a directory\n"); return 2;
+    }
     else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) { inline_idx = i; inline_code = argv[++i]; break; }  // -c 之后归 sys.argv（第二轮审核 Reg-11）
+    else if (strcmp(argv[i], "-c") == 0) {
+      fprintf(stderr, "pylua: -c requires a code argument\n"); return 2;
+    }
     else if (strcmp(argv[i], "--source-encoding") == 0 && i + 1 < argc) src_encoding = argv[++i];
+    else if (strcmp(argv[i], "--source-encoding") == 0) {
+      fprintf(stderr, "pylua: --source-encoding requires an encoding name\n"); return 2;
+    }
     else if (strcmp(argv[i], "--pdb") == 0) use_pdb = true;
     else if (const char* v = opt_value(argv[i], "--gc-nursery")) {
-      long n = atol(v);
-      if (n < 0) { fprintf(stderr, "pylua: invalid --gc-nursery=%s\n", v); return 2; }
+      long n;
+      if (!parse_cli_long(v, &n) || n < 0 || (uint64_t)n > (uint64_t)SIZE_MAX / 1024) {
+        fprintf(stderr, "pylua: invalid --gc-nursery=%s\n", v); return 2;
+      }
       g_gc_cli.has_nursery = true;
       g_gc_cli.nursery = (size_t)n * 1024;
     } else if (const char* v = opt_value(argv[i], "--gc-fill-pct")) {
-      long n = atol(v);
-      if (n < 1 || n > 100) { fprintf(stderr, "pylua: invalid --gc-fill-pct=%s\n", v); return 2; }
+      long n;
+      if (!parse_cli_long(v, &n) || n < 1 || n > 100) {
+        fprintf(stderr, "pylua: invalid --gc-fill-pct=%s\n", v); return 2;
+      }
       g_gc_cli.has_fill = true;
       g_gc_cli.fill = (uint32_t)n;
     } else if (const char* v = opt_value(argv[i], "--gc-minor-pct")) {
-      long n = atol(v);
-      if (n < 1 || n > 10000) { fprintf(stderr, "pylua: invalid --gc-minor-pct=%s\n", v); return 2; }
+      long n;
+      if (!parse_cli_long(v, &n) || n < 1 || n > 10000) {
+        fprintf(stderr, "pylua: invalid --gc-minor-pct=%s\n", v); return 2;
+      }
       g_gc_cli.has_minor = true;
       g_gc_cli.minor_pct = (uint32_t)n;
     } else if (const char* v = opt_value(argv[i], "--gc-stepmul-pct")) {
-      long n = atol(v);
-      if (n < 1 || n > 100000) { fprintf(stderr, "pylua: invalid --gc-stepmul-pct=%s\n", v); return 2; }
+      long n;
+      if (!parse_cli_long(v, &n) || n < 1 || n > 100000) {
+        fprintf(stderr, "pylua: invalid --gc-stepmul-pct=%s\n", v); return 2;
+      }
       g_gc_cli.has_stepmul = true;
       g_gc_cli.stepmul_pct = (uint32_t)n;
     } else if (const char* v = opt_value(argv[i], "--gc-old-limit")) {
-      long n = atol(v);
-      if (n < 0) { fprintf(stderr, "pylua: invalid --gc-old-limit=%s\n", v); return 2; }
+      long n;
+      if (!parse_cli_long(v, &n) || n < 0 || (uint64_t)n > (uint64_t)SIZE_MAX / 1024) {
+        fprintf(stderr, "pylua: invalid --gc-old-limit=%s\n", v); return 2;
+      }
       g_gc_cli.has_old_limit = true;
       g_gc_cli.old_limit = (size_t)n * 1024;
     } else if (const char* v = opt_value(argv[i], "--gc-major-growth-pct")) {
-      long n = atol(v);
-      if (n < 1 || n > 100000) { fprintf(stderr, "pylua: invalid --gc-major-growth-pct=%s\n", v); return 2; }
+      long n;
+      if (!parse_cli_long(v, &n) || n < 1 || n > 100000) {
+        fprintf(stderr, "pylua: invalid --gc-major-growth-pct=%s\n", v); return 2;
+      }
       g_gc_cli.has_growth = true;
       g_gc_cli.growth_pct = (uint32_t)n;
     } else if (const char* v = opt_value(argv[i], "--gc-major-minors")) {
-      long n = atol(v);
-      if (n < 1 || n > 1000000) { fprintf(stderr, "pylua: invalid --gc-major-minors=%s\n", v); return 2; }
+      long n;
+      if (!parse_cli_long(v, &n) || n < 1 || n > 1000000) {
+        fprintf(stderr, "pylua: invalid --gc-major-minors=%s\n", v); return 2;
+      }
       g_gc_cli.has_minors = true;
       g_gc_cli.min_minors = (uint32_t)n;
     } else if (const char* v = opt_value(argv[i], "--gc-major-min-kb")) {
-      long n = atol(v);
-      if (n < 0) { fprintf(stderr, "pylua: invalid --gc-major-min-kb=%s\n", v); return 2; }
+      long n;
+      if (!parse_cli_long(v, &n) || n < 0 || (uint64_t)n > (uint64_t)SIZE_MAX / 1024) {
+        fprintf(stderr, "pylua: invalid --gc-major-min-kb=%s\n", v); return 2;
+      }
       g_gc_cli.has_min_kb = true;
       g_gc_cli.min_kb = (size_t)n;
     } else if (strcmp(argv[i], "--gc-nursery-auto") == 0) {

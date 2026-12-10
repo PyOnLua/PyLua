@@ -66,10 +66,15 @@ template <> struct Conv<std::string> {
 };
 template <> struct Conv<const char*> {
   static Value to(VM& vm, const char* v) {
+    if (!v) return PYL_NONE;  // 空指针 → None（此前 strlen(NULL) 直接崩，审计-11 L7）
     return v_ptrv(pyl_str_new(vm, v, (uint32_t)strlen(v), false));
   }
   // 🔴出借指针契约：返回的 data 指针仅在下一次可能分配/重入脚本（pyl_call/ dict_set/pyl_strvalue 等）之前有效——任何此类调用后旧指针须重取
   static const char* from(VM& vm, Value v) { return pyl_strvalue(vm, v)->data; }
+};
+// 非 const 字符数组/指针实参：const Args& 绑定时字面量推导为 char[N]，decay 后落到这里
+template <> struct Conv<char*> {
+  static Value to(VM& vm, const char* v) { return Conv<const char*>::to(vm, v); }
 };
 
 // ---------------- STL 容器族（模板递归 → 任意嵌套） ----
@@ -267,12 +272,14 @@ struct PinnedCallArgs {
   Value vals[N + 1];
   struct Tag {};
   template <size_t... I>
-  PinnedCallArgs(VM& vm, Tag, std::index_sequence<I...>, Args... args) : scope(vm) {
+  PinnedCallArgs(VM& vm, Tag, std::index_sequence<I...>, const Args&... args) : scope(vm) {
     // 逐个转换并开槽：转换之间可重入脚本/GC，槽里的值随搬迁就地更新。
-    ((slots[I] = scope.slot(Conv<Args>::to(vm, args))), ...);
+    // 实参按 const 引用传：后续实参转换抛错 longjmp 时不跳过已构造实参的析构（审计-11 M13）。
+    // Conv 查表按 decay：字符串字面量在这里推导成 char[N]，需还原为 const char*（实参仍按引用绑定）。
+    ((slots[I] = scope.slot(Conv<std::decay_t<Args>>::to(vm, args))), ...);
     refresh();
   }
-  explicit PinnedCallArgs(VM& vm, Args... args)
+  explicit PinnedCallArgs(VM& vm, const Args&... args)
       : PinnedCallArgs(vm, Tag{}, std::index_sequence_for<Args...>{}, args...) {}
   void refresh() {
     for (size_t i = 0; i < N; i++) vals[i] = scope.get(slots[i]);
@@ -714,11 +721,11 @@ class Engine {
   }
 
   template <typename Ret, typename... Args>
-  Ret call(const char* fn, Args... args) {
+  Ret call(const char* fn, const Args&... args) {
     return call_of<Ret>("__main__", fn, args...);
   }
   template <typename Ret, typename... Args>
-  Ret call_of(const char* module, const char* fn, Args... args) {
+  Ret call_of(const char* module, const char* fn, const Args&... args) {
     Value f = global_of(module, fn);
     if (f == VAL_NONE) pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
     PinGuard fpin(*vm_, f);  // 实参封送会分配；可重入脚本不得让 callable 从根区脱落
@@ -743,11 +750,11 @@ class Engine {
 
   // 受保护调用：脚本函数抛错时返回 false 并带出异常描述（不 abort、不打印）Ret 需可默认构造；无错误时写入 *out
   template <typename Ret, typename... Args>
-  bool try_call(Ret* out, const char* fn, Args... args) {
+  bool try_call(Ret* out, const char* fn, const Args&... args) {
     return try_call_of<Ret>("__main__", fn, out, args...);
   }
   template <typename Ret, typename... Args>
-  bool try_call_of(const char* module, const char* fn, Ret* out, Args... args) {
+  bool try_call_of(const char* module, const char* fn, Ret* out, const Args&... args) {
     // 查找与参数封送同样会分配（pyl_str_c / Conv::to）并可能 OOM longjmp；只在 pyl_pcall
     // 内部 setjmp 不够——无 recover 帧时会 abort。整段纳入本层受保护窗口。
     VM& vm = *vm_;

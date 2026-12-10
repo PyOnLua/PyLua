@@ -3881,6 +3881,64 @@ static void test_gc_sweep_alloc_barrier() {
   mark("[sweepalloc] done\n");
 }
 
+// MEDIUM M1：同目标多弱引用（带回调）在移动式 minor GC 下必须全部清空。
+// 旧实现单遍：首个回调的 gc_resurrect_value 把 from-space 原址置 GC_FORWARDED，后续弱引用
+// 的 gc_is_dying 误判存活 → 既不清 referent 也不入队。
+// 注：minor 收尾会 drain 弱回调队列（非指针 cb 被跳过），队列内容不可在 gc_minor 后检查；
+// 回调确实各触发一次由 suite 712（脚本函数回调）覆盖。
+static void test_gc_weakref_multi_minor() {
+  mark("[wkmulti] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  if (vm.gc.stress == 0) {
+    List* target = pyl_new_list(vm);
+    list_push(vm, target, v_int48(7));
+    WeakRef* ws[3];
+    uint32_t pins[3];
+    for (int i = 0; i < 3; i++) {
+      WeakRef* w = (WeakRef*)gc_alloc(vm, T_WEAKREF, sizeof(WeakRef));
+      w->referent = v_ptrv(target);
+      w->callback = v_int48(i);
+      w->prev = nullptr;
+      w->next = vm.weak_head;
+      if (vm.weak_head) vm.weak_head->prev = w;
+      vm.weak_head = w;
+      ws[i] = w;
+      pins[i] = gc_pin(vm, v_ptrv(w));
+    }
+    gc_minor(vm);  // target 仅弱引用：本轮死亡
+    for (int i = 0; i < 3; i++) {
+      ws[i] = (WeakRef*)v_ptr(vm.main_co.roots[pins[i]]);
+      CHECK(ws[i] && ws[i]->h.tt == T_WEAKREF);
+      CHECK(ws[i]->referent == VAL_NONE);   // 三条都必须清空（旧实现只有首条）
+      CHECK(ws[i]->callback == VAL_NONE);   // 回调单次语义
+    }
+    for (int i = 0; i < 3; i++) gc_unpin(vm, pins[i]);
+  }
+  vm_destroy(vmp);
+  mark("[wkmulti] done\n");
+}
+
+// MEDIUM M11：顶层 nonlocal / 形参与 global·nonlocal 冲突 / 无外层绑定的 nonlocal /
+// 重复 '/' 必须在语法检查期报错；合法的外层函数绑定 nonlocal 不得误报。
+static void test_audit11_compiler_scope() {
+  mark("[c11scope] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  auto bad = [&](const char* src) {
+    return !pyl_check_syntax(vm, src, (uint32_t)strlen(src), "<scope>");
+  };
+  CHECK(bad("nonlocal x"));
+  CHECK(bad("def f(x):\n    global x\n"));
+  CHECK(bad("def f(x):\n    nonlocal x\n"));
+  CHECK(bad("def f():\n    nonlocal x\n"));
+  CHECK(bad("f = lambda a, /, b, /: a"));
+  CHECK(!bad("def f():\n    x = 1\n    def g():\n        nonlocal x\n        x = 2\n    return g"));
+  CHECK(!bad("def f(x):\n    global y\n    y = x\n"));
+  vm_destroy(vmp);
+  mark("[c11scope] done\n");
+}
+
 // HIGH H1：MoveFreeze 下 major_start 跳过晋升式 full minor；冻结在增量窗口内解除时，
 // major_finish 仍须保守整堆重登记（否则 OLD→nursery 边失联）。
 static void test_gc_major_freeze_rem() {
@@ -4271,7 +4329,8 @@ static uint32_t fs_rnd() {
 static int64_t fs_naive(const char* s, int64_t n, const char* p, int64_t m,
                         int64_t maxcount, int mode) {
   using namespace strfind;
-  if (n < m || (mode == FAST_COUNT && maxcount == 0)) return -1;
+  if (mode == FAST_COUNT && maxcount == 0) return 0;
+  if (n < m) return -1;
   if (m <= 0) return -1;
   if (m == 1) {
     if (mode == FAST_SEARCH) {
@@ -4585,7 +4644,7 @@ static void test_str_fastsearch() {
   CHECK(rfind_char(hay, 600, '\0') == 500);
   CHECK(fastsearch(hay, 600, "\0", 1, INT64_MAX, FAST_COUNT) == 2);
   CHECK(fastsearch("abc", 3, "abcd", 4, INT64_MAX, FAST_SEARCH) == -1);
-  CHECK(fastsearch("abc", 3, "abc", 3, 0, FAST_COUNT) == -1);
+  CHECK(fastsearch("abc", 3, "abc", 3, 0, FAST_COUNT) == 0);  // 计数上限 0 → 计数 0（审计-11 L3）
 }
 
 static void test_str_slice_bounds() {
@@ -5993,6 +6052,8 @@ int main(int argc, char** argv) {
     {"gc_barrier_young_prefix", test_gc_barrier_young_prefix},
     {"gc_sweep_alloc_barrier", test_gc_sweep_alloc_barrier},
     {"gc_major_freeze_rem", test_gc_major_freeze_rem},
+    {"gc_weakref_multi_minor", test_gc_weakref_multi_minor},
+    {"audit11_compiler_scope", test_audit11_compiler_scope},
     {"gc_atomic_may_young", test_gc_atomic_may_young},
     {"gc_destroy_mid_sweep_view", test_gc_destroy_mid_sweep_view},
     {"gc_nrs_payload_oom_recover", test_gc_nrs_payload_oom_recover},

@@ -123,11 +123,19 @@ static uint32_t utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv) {
   if (need > avail) { *adv = 1; return 0xFFFD; }  // 串尾截断
   for (uint32_t i = 1; i < need; i++)
     if ((p[i] & 0xC0) != 0x80) { *adv = 1; return 0xFFFD; }  // 坏续字节
-  *adv = need;
-  return need == 2 ? (((uint32_t)b & 0x1F) << 6) | (p[1] & 0x3F)
+  uint32_t cpv = need == 2 ? (((uint32_t)b & 0x1F) << 6) | (p[1] & 0x3F)
        : need == 3 ? (((uint32_t)b & 0x0F) << 12) | (((uint32_t)p[1] & 0x3F) << 6) | (p[2] & 0x3F)
                    : (((uint32_t)b & 0x07) << 18) | (((uint32_t)p[1] & 0x3F) << 12) |
                      (((uint32_t)p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+  // 超长编码 / 代理项 / >U+10FFFF：与"非法→U+FFFD"同口径（审计-11 M9）；仍按整序列前进，
+  // 使码点计数与 object.cpp 的 utf8_decode 一致（审计-11 L3）。
+  uint32_t minv = need == 2 ? 0x80u : need == 3 ? 0x800u : 0x10000u;
+  if (cpv < minv || (cpv >= 0xD800u && cpv <= 0xDFFFu) || cpv > 0x10FFFFu) {
+    *adv = need;
+    return 0xFFFD;
+  }
+  *adv = need;
+  return cpv;
 }
 // 公共包装（pyl.h 声明；ascii 内建等消费——不动内部 static 面）。
 }  // namespace（匿名）
@@ -472,6 +480,9 @@ struct RawPtrOwner {
 };
 
 static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) {
+  // 单元计数与 API 的 int 长度域：> INT_MAX 会溢出（s->len 上限 4G-1；审计-11 M9）
+  if (s->len > (uint32_t)INT_MAX)
+    pyl_error(vm, EXC_OVERFLOW, "string too large for code page conversion");
   size_t cap = s->len ? s->len : 1;
   wchar_t* w = (wchar_t*)malloc(sizeof(wchar_t) * cap);
   uint32_t* u8s = (uint32_t*)malloc(sizeof(uint32_t) * cap);  // 各单元所属码点的起始字节（异常 position 用）
@@ -669,6 +680,8 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
 // 带状态代码页的解码（设计见上）。严格模式的 position = 出错字节的偏移
 static Str* win_stateful_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t cp, Str* encName,
                                 ErrMode em) {
+  if (n > (uint32_t)INT_MAX)  // 解码后的 UTF-16 单元计数与闭包 int 下标同域（审计-11 M9）
+    pyl_error(vm, EXC_OVERFLOW, "input too large for code page conversion");
   const bool jp = cp >= 50220 && cp <= 50222;  // 日文族：G0 切换；韩 / 中族：G1 + SO / SI
   StrBuf sb;
   sb.init();
@@ -694,14 +707,15 @@ static Str* win_stateful_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t c
   uint32_t mode_n = 0;
   // 试解 [from, from + len)（前面拼上续解前缀）。有效且 emit 时把文本追加到 sb。返回 1 / 0 / -2
   auto attempt = [&](uint32_t from, uint32_t len, bool emit) {
-    uint32_t cn = carry_n + len;
-    char* piece = (char*)malloc((size_t)cn + 4);
+    size_t cn = (size_t)carry_n + len;
+    if (cn > 0xFFFFFFFFu) oom();  // uint32 加法回绕会 malloc 偏小后 memcpy 溢出（审计-11 M9）
+    char* piece = (char*)malloc(cn + 4);
     if (!piece) oom();
     memcpy(piece, carry, carry_n);
     memcpy(piece + carry_n, p + from, len);
     wchar_t* w = nullptr;
     int wn = 0;
-    int rc = win_stateful_try(cp, jp, piece, cn, carry_n, &w, &wn);
+    int rc = win_stateful_try(cp, jp, piece, (uint32_t)cn, carry_n, &w, &wn);
     free(piece);
     piece = nullptr;  // R12：规范 §8 释放后置空
     if (rc == -2) {
@@ -878,9 +892,15 @@ static Str* win_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t cp, Str* e
     }
     for (int j = 0; j < wn2; j++) {
       uint32_t cpv = (uint32_t)w[j];
-      if (w[j] >= 0xD800 && w[j] <= 0xDBFF && j + 1 < wn2 && w[j + 1] >= 0xDC00) {
+      if (w[j] >= 0xD800 && w[j] <= 0xDBFF && j + 1 < wn2 && w[j + 1] >= 0xDC00 &&
+          w[j + 1] <= 0xDFFF) {
         cpv = 0x10000 + (((w[j] - 0xD800) << 10) | (w[j + 1] - 0xDC00));
         j++;
+      }
+      if (cpv >= 0xD800 && cpv <= 0xDFFF) {  // 孤立代理项不得写进 str（审计-11 M9）
+        if (em == ERR_STRICT) { sb.free_buf(vm); codec_err(vm, EXC_UNICODE_DEC, encName, "decode byte", i); }
+        utf8_put(sb, vm, 0xFFFD);
+        continue;
       }
       utf8_put(sb, vm, cpv);
     }
@@ -1385,6 +1405,8 @@ const char* pyl_preferred_encoding() {
 
 #ifdef _WIN32
 wchar_t* pyl_u8_to_wide(const char* s, uint32_t n) {
+  // n > INT_MAX 时 (int)n 为负：-1 会被当成"NUL 结尾串"而越界读（审计-11 M9）
+  if (n > (uint32_t)INT_MAX) return nullptr;
   int wn = MultiByteToWideChar(CP_UTF8, 0, s, (int)n, nullptr, 0);
   if (wn < 0 || (wn == 0 && n > 0)) return nullptr;
   wchar_t* w = (wchar_t*)malloc(sizeof(wchar_t) * ((size_t)wn + 1));
@@ -1394,6 +1416,7 @@ wchar_t* pyl_u8_to_wide(const char* s, uint32_t n) {
   return w;
 }
 char* pyl_wide_to_u8(const wchar_t* w, uint32_t wn) {
+  if (wn > (uint32_t)INT_MAX) return nullptr;  // 同上：负值会被当成 NUL 结尾串
   int un = WideCharToMultiByte(CP_UTF8, 0, w, (int)wn, nullptr, 0, nullptr, nullptr);
   if (un < 0 || (un == 0 && wn > 0)) return nullptr;
   char* u = (char*)malloc((size_t)un + 1);

@@ -34,7 +34,13 @@ int main(int argc, char** argv) {
     if ((strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--dump") == 0)) dump = true;
     else if (strcmp(argv[i], "--plain") == 0) plain = true;  // 输出明文 .plc（调试）
     else if (strcmp(argv[i], "--strip") == 0) strip = true;  // 脱敏：去源名/行号（推荐搭配加密）
-    else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) && i + 1 < argc) out = argv[++i];
+    else if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) {
+      if (i + 1 >= argc) {
+        fprintf(stderr, "pyluac: %s requires an output path\n", argv[i]);
+        return 2;
+      }
+      out = argv[++i];  // 末尾裸 -o 不再被当成输入文件名（审计-11 L9）
+    }
     else file = argv[i];
   }
   if (!file) {
@@ -60,6 +66,7 @@ int main(int argc, char** argv) {
   Proto* p = pyl_compile(*vm, buf, rd, file, "__main__");
   if (!p) {
     vm_destroy(vm);
+    free(buf);  // 出错路径同样归还源缓冲（审计-11 L9）
     return 1;
   }
   if (dump) {
@@ -69,6 +76,7 @@ int main(int argc, char** argv) {
     if (!pyl_serialize(*vm, p, out, plain, strip)) {
       fprintf(stderr, "pyluac: cannot write %s\n", out);
       vm_destroy(vm);
+      free(buf);
       return 1;
     }
     printf("compiled -> %s (%s v%u%s)\n", out, plain ? "plain" : "encrypted",

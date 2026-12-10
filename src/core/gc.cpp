@@ -934,7 +934,8 @@ static void gc_clear_dead_stack_slices(VM& vm) {
     chk("main", &vm.main_co);
     for (uint32_t k = 0; k < vm.gc.co_roots_n; k++) chk("co", (Coroutine*)vm.gc.co_roots[k]);
     for (Upvalue* u = vm.open_upvals; u && u->next_open; u = u->next_open)
-      if (u->slot && u->next_open->slot && u->slot < u->next_open->slot) {
+      if (u->slot && u->next_open->slot &&
+          (uintptr_t)u->slot < (uintptr_t)u->next_open->slot) {
         fprintf(stderr, "[apicheck] upvalue 链降序破：%p < %p\n", (void*)u->slot,
                 (void*)u->next_open->slot);
         abort();
@@ -1599,7 +1600,7 @@ static void sweep_release(VM& vm, GCObject* o) {
           break;
         }
         if (!(*ul)->slot) { ul = &(*ul)->next_open; continue; }  // 空防御
-        if ((*ul)->slot < ((Upvalue*)o)->slot) break;
+        if ((uintptr_t)(*ul)->slot < (uintptr_t)((Upvalue*)o)->slot) break;
         ul = &(*ul)->next_open;
       }
       }
@@ -3500,6 +3501,7 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
     // 清扫期新生（不可搬类型）：本轮待扫链已摘下，新对象不参与本轮判定，直接以 OLD 出生——
     // 保持“幼年前缀在链头、老年代段从 young_last 之后开始”的不变式（清扫期 young_last 恒空）。
     o->marked = (uint16_t)(g_white(vm) | AGE_OLD);
+    g.old_bytes += size;  // OLD 出生必须进老年代账（sweep_young 重置 total_bytes=old_bytes 会吞掉漏记；审计-11 M2）
   } else {
     if (!g.young_last) g.young_last = o;  // 新对象成为唯一幼年（链上老年代段从它之后开始）
     o->marked = (uint16_t)(g_white(vm) | AGE_NEW);
@@ -3744,8 +3746,8 @@ static void gc_free_coroutine(VM& vm, GCObject* o) {
       while (*link) {
         Upvalue* u = *link;
         if (!u->slot) { link = &u->next_open; continue; }  // 空防御（不变量下不可达）
-        if (u->slot < lo) break;
-        if (u->slot >= lo && u->slot < hi) {
+        if ((uintptr_t)u->slot < (uintptr_t)lo) break;
+        if ((uintptr_t)u->slot >= (uintptr_t)lo && (uintptr_t)u->slot < (uintptr_t)hi) {
           u->closed = *u->slot;
           // minor 期间补齐屏障；GCS_SWEEP 期同理——清扫窗口内新建的 nursery 对象不进
           // 待扫链，若此处闭合值来自 nursery，存活 Upvalue（收尾晋升 OLD）会漏登记
@@ -3911,6 +3913,10 @@ static bool weak_pending_push(VM& vm, Value cb, Value ref) {
 void gc_clear_weakrefs(VM& vm, bool minor) {
   if (!vm.weak_head) return;
   bool resurrected = false;
+  // 两遍：先把全部"referent 将死"的弱引用清空/入队，再统一复活。单遍时首个带回调弱引用
+  // 的 gc_resurrect_value 会把 from-space 原址置 GC_FORWARDED，同一目标的后续弱引用
+  // 会被 gc_is_dying 误判为存活——既漏清空又漏回调（审计-11 M1）。
+  uint32_t q_start = vm.weak_pending_n;
   for (WeakRef* w = vm.weak_head; w; w = w->next) {
     if (gc_is_dying(vm, (GCObject*)w, minor)) continue;  // (a) 垃圾 weakref：回调不触发（CPython gc 同口径）
     Value ref = w->referent;
@@ -3921,19 +3927,20 @@ void gc_clear_weakrefs(VM& vm, bool minor) {
       continue;
     }
     // 带回调：先入队后清——清了却没入队=回调丢失。
-    uint32_t qidx = vm.weak_pending_n * 2 + 1;
     if (!weak_pending_push(vm, w->callback, ref)) {
       w->referent = gc_resurrect_value(vm, ref);  // 搬迁式年轻代：复活必须复制
       resurrected = true;
       continue;
     }
     w->referent = VAL_NONE;
-    vm.weak_pending[qidx] = gc_resurrect_value(vm, ref);  // 队列持有搬迁后的地址
     if (v_is_ptr(w->callback)) mark_obj_gray(vm, v_ptr(w->callback));  // (b) cb 同轮标活
     w->callback = VAL_NONE;  // 单次语义（CPython 同）
     resurrected = true;
   }
   if (resurrected) {
+    // 第二遍：队列里的 referent 统一复活（gc_copy_nursery 幂等：同目标多弱引用取同一副本）
+    for (uint32_t i = q_start; i < vm.weak_pending_n; i++)
+      vm.weak_pending[i * 2 + 1] = gc_resurrect_value(vm, vm.weak_pending[i * 2 + 1]);
     propagate_all(vm, false);  // 同 gc_prepare_finalizers：复活对象可能 OLD，须完整遍历
     if (minor && vm.gc.copy_allowed) gc_fix_weakref_referents(vm);
     gc_clear_revived_weakrefs(vm, minor);  // 排在本条之前、当时还是垃圾的弱引用：补清

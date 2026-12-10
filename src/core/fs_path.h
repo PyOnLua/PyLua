@@ -50,9 +50,15 @@ inline std::wstring fs_wide_auto(const char* p) {
   wchar_t* w = pyl_acp_to_wide(p);  // 失败 → 空宽串：后续 fs:: 调用按"不存在"处理
   std::wstring ws = w ? std::wstring(w) : std::wstring();
   free(w);
+  w = nullptr;  // R12：释放后置空
   return ws;
 #else
-  return std::wstring(p, p + strlen(p));
+  // 字节→宽字符按无符号扩展（char 负值直接转 wchar_t 会符号扩展出 0xFFFFFFxx；审计-11 M9）
+  std::wstring w;
+  size_t n = strlen(p);
+  w.reserve(n);
+  for (size_t i = 0; i < n; i++) w.push_back((wchar_t)(unsigned char)p[i]);
+  return w;
 #endif
 }
 
@@ -67,6 +73,7 @@ inline std::filesystem::path fs_path_of(const std::string& p) {
 // 文件打开：Windows 走宽字符 API（避免 ACP fopen 对 UTF-8 路径失败）。
 inline FILE* fs_fopen(const char* path, const char* mode) {
 #ifdef _WIN32
+  if (strlen(mode) > 7) return nullptr;  // wmode[8] 会静默截断（审计-11 M9）
   std::wstring wpath = fs_wide_auto(path);
   wchar_t wmode[8];
   size_t i = 0;
@@ -80,6 +87,7 @@ inline FILE* fs_fopen(const char* path, const char* mode) {
 
 inline FILE* fs_fopen_path(const std::filesystem::path& p, const char* mode) {
 #ifdef _WIN32
+  if (strlen(mode) > 7) return nullptr;  // 同上：wmode[8] 截断
   wchar_t wmode[8];
   size_t i = 0;
   for (; mode[i] && i + 1 < sizeof(wmode) / sizeof(wmode[0]); i++) wmode[i] = (wchar_t)mode[i];
@@ -94,7 +102,7 @@ inline std::string fs_path_u8(const std::filesystem::path& p) {
 #ifdef _WIN32
   std::wstring ws = p.wstring();
   char* u = pyl_wide_to_u8(ws.c_str(), (uint32_t)ws.size());
-  if (!u) return p.string();
+  if (!u) return std::string();  // 失败不可调 p.string()：-fno-exceptions 下会 abort（审计-11 M9）
   std::string out(u);
   free(u);
   return out;

@@ -411,7 +411,8 @@ inline int64_t default_rfind(const char* s, int64_t n, const char* p, int64_t m,
 
 inline int64_t fastsearch(const char* s, int64_t n, const char* p, int64_t m,
                           int64_t maxcount, int mode) {
-  if (n < m || (mode == FAST_COUNT && maxcount == 0)) return -1;
+  if (mode == FAST_COUNT && maxcount == 0) return 0;  // 计数上限 0 → 计数为 0（返回 -1 是"未找到"；审计-11 L3）
+  if (n < m) return -1;
 
   if (m <= 1) {
     if (m <= 0) return -1;  // 空针：调用方先行处理（CPython 同约）
