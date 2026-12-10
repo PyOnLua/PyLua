@@ -2441,8 +2441,15 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
             return PRE_PY_FRAME;  // 解释器循环直接续跑 __init__ 帧（CI_INIT_RET/self 已由 push 设置）
           }
         }
-        if (kw) pyl_call_kw(vm, init, co->stack + func_idx + 1, nargs + 1, kw);
-        else pyl_call(vm, init, co->stack + func_idx + 1, nargs + 1);
+        Value iret;
+        // 与解释器 CI_INIT_RET 收尾同语义：__init__ 返回非 None 必须 TypeError（CPython 同）。
+        if (kw) iret = pyl_call_kw(vm, init, co->stack + func_idx + 1, nargs + 1, kw);
+        else iret = pyl_call(vm, init, co->stack + func_idx + 1, nargs + 1);
+        if (iret != VAL_NONE) {
+          // t 由 PinGuard 钉住（非搬运），名称指针在 pyl_error 的 vsnprintf 阶段即被消费
+          pyl_error(vm, EXC_TYPE, "%s() should return None, not '%s'",
+                    t->name ? t->name->data : "?", pyl_type_name(vm, iret));
+        }
       } else if ((nargs > 0 || (kw && kw->elive)) && !(t->vm_flags & TF_HAS_NEW)) {
         // CPython object.__init__ 同型：__new__ 与 __init__ 都没覆盖时多余实参才报错
         pyl_error(vm, EXC_TYPE, "%s() takes no arguments", t->name ? t->name->data : "type");
@@ -2898,7 +2905,7 @@ enter_loop:;
           ic->ver1 == env->gen && ic->key1 == ic_ptr_key((GCObject*)env) &&
           ic->key2 == (uintptr_t)name) {
         uint32_t ei = ic->aux;
-        if (ei < env->esize && env->entries[ei].k == v_ptrv(name)) {
+        if (env->entries && ei < env->esize && env->entries[ei].k == v_ptrv(name)) {
           R(i_a(inst)) = env->entries[ei].v;
           continue;  // IC 命中：纯寄存器读，无重入
         }
@@ -2912,10 +2919,24 @@ enter_loop:;
         continue;  // 同上
       }
       Value out;
-      int32_t ei = env ? dict_find_index_str(vm, env, name) : -1;
+      // globals 为 generic 时 dict_find_index_str 会重入键 __eq__（可清空/缩容/rehash env），
+      // 返回的裸下标 ei 在重入后不再可信 → 改用按内容查找并跳过基于下标的 IC 回填
+      // （审计-11 H8；builtins 回退路径不变）。
+      bool env_generic = env && env->generic;
+      int32_t ei = -1;
+      if (env_generic) {
+        bool got = dict_get_str(vm, env, name, &out);
+        base = ci->base;
+        if (got) {
+          R(i_a(inst)) = out;
+          continue;
+        }
+      } else if (env) {
+        ei = dict_find_index_str(vm, env, name);
+      }
       base = ci->base;
       env = (Dict*)v_ptr(*((Function*)v_ptr(*ci->func))->upvals[0]->slot);
-      if (ei >= 0) {
+      if (!env_generic && ei >= 0 && env && env->entries && (uint32_t)ei < env->esize) {
         out = env->entries[ei].v;
         if (env->esize <= 0xFFFF) {  // 槽位化回填（key1=env 地址 + aux=下标；不持 GC 引用免 barrier）
           ic->key1 = ic_ptr_key((GCObject*)env);
@@ -3055,6 +3076,15 @@ enter_loop:;
         fp_m = fp_v = (((uintptr_t)vtag(obj) + 1) << 40) | 2;
       }
       ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+      // generic 实例字典的键 __eq__ 可重入用户代码（搬迁 GC + 搬栈 + 可递归执行同一 PC 覆写
+      // 本条 IC）：kind1/2 的命中校验 inst_attrs_miss_str 构建在其上，命中后 ic->val 已可能是
+      // 递归写入的 kind6 槽号（类型混淆）。generic 时直接绕过 kind1/2，慢路径也不回填
+      // （审计-11 H5/H6；与 GETTABLE/SETTABLE 的 d->generic 门控同型）。
+      bool gen_attrs = false;
+      if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) {
+        Instance* in0g = (Instance*)v_ptr(obj);
+        gen_attrs = in0g->attrs && in0g->attrs->generic;
+      }
       // kind6/7：shape 布局缓存（item 2 Stage 3）。shape 指针即布局版本：
       //   6 = 该 shape 含此名（val=槽下标，直读 slots）；7 = 不含（val=类属性值，ver2 bit0=方法需绑定）。
       // ver1=mro_stamp：类字典变化（后挂 property/改方法）即失效；实例增删属性 ⇒ shape 指针变 ⇒ 失效。
@@ -3082,7 +3112,7 @@ enter_loop:;
           }
         }
       }
-      if (ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 1 && ic->key1 == fp_m &&
+      if (!gen_attrs && ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 1 && ic->key1 == fp_m &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           ic->ver2 == ver_attrs) {
         // inst_attrs_miss_str 走 generic attrs 的键 __eq__ 可重入：命中与否都要重取 base/obj，
@@ -3114,7 +3144,7 @@ enter_loop:;
           }
         }
       }
-      if (ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 2 && ic->key1 == fp_v &&
+      if (!gen_attrs && ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 2 && ic->key1 == fp_v &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_attrs) {
         if (inst_attrs_miss_str(vm, obj, name)) {
           base = vm.co->ci->base;
@@ -3150,6 +3180,13 @@ enter_loop:;
       } else {
         fp_m = fp_v = (((uintptr_t)vtag(obj) + 1) << 40) | 2;
       }
+      // pyl_lookup_attr 重入后按现对象重判 generic：键 __eq__ 可在查找中把字典置为 generic
+      // （或本就在 generic 表上查找），此后任何 IC 回填都会带重入前的陈旧指纹（审计-11 H5）。
+      bool gen_now = false;
+      if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) {
+        Instance* ing = (Instance*)v_ptr(obj);
+        gen_now = ing->attrs && ing->attrs->generic;
+      }
       // B 轨：后置域改经恒稳 ci 下标写
       if (kind == 1) {
         Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));  // 建出即写回，不入根
@@ -3158,21 +3195,25 @@ enter_loop:;
         gc_barrier(vm, (GCObject*)b, b->self);  // OLD Bound → 幼年 self/func
         gc_barrier(vm, (GCObject*)b, b->func);
         vm.co->ci->base[i_a(inst)] = v_ptrv(b);
-        ic->key1 = fp_m; ic->key2 = (uintptr_t)name; ic->ver1 = ver_type;
-        ic->ver2 = ver_attrs;  // 陈旧性修复配套：实例形状代一并入键（命中侧校验）
-        ic->val = raw; ic->kind = 1; ic_fill(vm, ic);
-        if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && !vm.gc.shape_off) {
-          // shape 快速模式：方法命中且实例布局不含该名 ⇒ kind7（ver2 bit0=绑定）
-          Instance* in = (Instance*)v_ptr(obj);
-          if (!in->attrs) {
-            ic->key1 = ic_shape_key(in);
-            ic->ver2 = 1;
-            ic->kind = 7;
+        if (!gen_now) {
+          ic->key1 = fp_m; ic->key2 = (uintptr_t)name; ic->ver1 = ver_type;
+          ic->ver2 = ver_attrs;  // 陈旧性修复配套：实例形状代一并入键（命中侧校验）
+          ic->val = raw; ic->kind = 1; ic_fill(vm, ic);
+          if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && !vm.gc.shape_off) {
+            // shape 快速模式：方法命中且实例布局不含该名 ⇒ kind7（ver2 bit0=绑定）
+            Instance* in = (Instance*)v_ptr(obj);
+            if (!in->attrs) {
+              ic->key1 = ic_shape_key(in);
+              ic->ver2 = 1;
+              ic->kind = 7;
+            }
           }
         }
         gc_barrier(vm, (GCObject*)proto, raw);
       } else if (kind == 2) {
         vm.co->ci->base[i_a(inst)] = raw;
+        // generic attrs：慢路径查找已重入过用户代码，ic 可能被递归覆写/指纹已陈旧——不回填
+        if (gen_now) continue;
         // shape 快速模式：实例布局含该名 → kind6 槽直读；不含 → kind7 类属性值。
         if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && !vm.gc.shape_off) {
           Instance* in = (Instance*)v_ptr(obj);
@@ -3639,6 +3680,13 @@ enter_loop:;
         fp_m = (((uintptr_t)vtag(obj) + 1) << 40) | 2;
       }
       ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+      // generic attrs：inst_attrs_miss_str 的键 __eq__ 可重入并递归覆写本条 IC（kind6 槽号
+      // 可被后续当作 Value 使用）——与 GETFIELD 同门控（审计-11 H6）。
+      bool gen_attrs = false;
+      if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) {
+        Instance* in0g = (Instance*)v_ptr(obj);
+        gen_attrs = in0g->attrs && in0g->attrs->generic;
+      }
       // kind6/7：shape 布局缓存（SELF 版）。6=实例槽值（无绑定，self 槽=NOSELF）；
       // 7=类方法（ver2 bit0=1，self=obj）或类值（bit0=0，NOSELF）。
       if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch &&
@@ -3661,7 +3709,7 @@ enter_loop:;
           }
         }
       }
-      if (ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 1 && ic->key1 == fp_m &&
+      if (!gen_attrs && ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 1 && ic->key1 == fp_m &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           ic->ver2 == ver_attrs) {
         // inst_attrs_miss_str 走 generic attrs 的键 __eq__ 可重入：先重取 obj 再判命中/回填
@@ -3700,42 +3748,52 @@ enter_loop:;
       } else {
         fp_m = (((uintptr_t)vtag(obj) + 1) << 40) | 2;
       }
+      // pyl_lookup_attr 重入后按现对象重判 generic：generic 表不回填 IC（审计-11 H5/H6）
+      bool gen_now = false;
+      if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) {
+        Instance* ing = (Instance*)v_ptr(obj);
+        gen_now = ing->attrs && ing->attrs->generic;
+      }
       if (kind == 1) {  // 类路径函数/native：绑定形态。写回经恒稳 ci
         // 分配可为 GC 点搬栈——R 的缓存 base 在此不可信；与 GETFIELD 同纪律
         vm.co->ci->base[i_a(inst)] = raw;
         vm.co->ci->base[i_a(inst) + 1] = obj;
-        ic->key1 = fp_m; ic->key2 = (uintptr_t)name;
-        ic->ver1 = ver_type; ic->ver2 = ver_attrs;
-        ic->val = raw; ic->kind = 1; ic_fill(vm, ic);
-        if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && !vm.gc.shape_off) {
-          Instance* in = (Instance*)v_ptr(obj);
-          if (!in->attrs) {
-            ic->key1 = ic_shape_key(in);
-            ic->ver2 = 1;
-            ic->kind = 7;
+        if (!gen_now) {
+          ic->key1 = fp_m; ic->key2 = (uintptr_t)name;
+          ic->ver1 = ver_type; ic->ver2 = ver_attrs;
+          ic->val = raw; ic->kind = 1; ic_fill(vm, ic);
+          if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && !vm.gc.shape_off) {
+            Instance* in = (Instance*)v_ptr(obj);
+            if (!in->attrs) {
+              ic->key1 = ic_shape_key(in);
+              ic->ver2 = 1;
+              ic->kind = 7;
+            }
           }
         }
         gc_barrier(vm, (GCObject*)proto, raw);
       } else if (kind == 2) {  // 实例值/类值：无绑定（CPython：值调用不传 self）
         vm.co->ci->base[i_a(inst)] = raw;
         vm.co->ci->base[i_a(inst) + 1] = VAL_NOSELF;
-        if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && !vm.gc.shape_off) {
-          Instance* in = (Instance*)v_ptr(obj);
-          if (!in->attrs) {
-            int32_t sl = in->shape ? shape_find_slot(in->shape, name) : -1;
-            ic->key1 = ic_shape_key(in);
-            ic->key2 = (uintptr_t)name;
-            ic->ver1 = ver_type;
-            ic->ver2 = 0;
-            if (sl >= 0) {
-              ic->val = (Value)(uint32_t)sl;
-              ic->kind = 6;
-            } else {
-              ic->val = raw;
-              ic->kind = 7;
-              gc_barrier(vm, (GCObject*)proto, raw);
+        if (!gen_now) {
+          if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && !vm.gc.shape_off) {
+            Instance* in = (Instance*)v_ptr(obj);
+            if (!in->attrs) {
+              int32_t sl = in->shape ? shape_find_slot(in->shape, name) : -1;
+              ic->key1 = ic_shape_key(in);
+              ic->key2 = (uintptr_t)name;
+              ic->ver1 = ver_type;
+              ic->ver2 = 0;
+              if (sl >= 0) {
+                ic->val = (Value)(uint32_t)sl;
+                ic->kind = 6;
+              } else {
+                ic->val = raw;
+                ic->kind = 7;
+                gc_barrier(vm, (GCObject*)proto, raw);
+              }
+              ic_fill(vm, ic);
             }
-            ic_fill(vm, ic);
           }
         }
       } else {  // property/classmethod/staticmethod/__getattr__ 等慢路径：全语义取值后无绑定
@@ -4250,6 +4308,8 @@ enter_loop:;
       // T_TYPE 原地 __init__ 帧：整体调用结果必须是 self（而非 __init__ 返回值），且 CPython
       // 语义要求 __init__ 返回 None——非 None 必须先抛 TypeError，不能静默丢弃。
       Value out = result;
+      char init_err[288];
+      init_err[0] = 0;
       if (__builtin_expect(ci_init_ret(done), 0)) {
         if (__builtin_expect(result != VAL_NONE, 0)) {
           const char* tn = "?";
@@ -4258,8 +4318,11 @@ enter_loop:;
             Type* st = ((Instance*)v_ptr(self))->type;
             if (st && st->name) tn = st->name->data;
           }
-          pyl_error(vm, EXC_TYPE, "%s() should return None, not '%s'",
-                    tn, pyl_type_name(vm, result));
+          // 消息在帧仍存活时成型：下面先出栈/清死区再抛——否则 longjmp 回溯时 vm.co->ci
+          // 仍是已返回的 __init__ 帧，它自己的 except TypeError 能捕获并继续执行（且
+          // mon_unwind_frame 会重复弹栈；审计-11 H7）。
+          snprintf(init_err, sizeof init_err, "%s() should return None, not '%s'",
+                   tn, pyl_type_name(vm, result));
         }
         out = done->init_self;  // 独立根槽：base[0] 可能已被脚本改写/覆盖
       }
@@ -4276,6 +4339,7 @@ enter_loop:;
       }
       *done->func = out;  // 写回 func 槽（归还节点前）
       ci_free(vm, done);
+      if (init_err[0]) pyl_error(vm, EXC_TYPE, "%s", init_err);
 #ifdef PYL_VM_TRACE
       {
         char tb[160];

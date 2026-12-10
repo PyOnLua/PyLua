@@ -1,0 +1,179 @@
+# 711_audit11_batch2 —— 审计-11 第二批回归（VM 重入/编译器/运行时/CLI 语义）
+import gc
+import sys
+
+# ---- H5/H6：generic 实例字典的键 __eq__ 重入（改写 attrs + 递归同一 GETFIELD/SELF 槽）----
+class C:
+    def mm(self):
+        return 7
+    def getv(self):
+        return 'v'
+
+c = C()
+DEPTH = [0]
+
+class K:
+    def __hash__(self):
+        return 1
+    def __eq__(self, other):
+        if DEPTH[0] == 0:   # 只重入一层（避免脚本级互递归）
+            DEPTH[0] = 1
+            try:
+                del c.__dict__[kk]
+            except Exception:
+                pass
+            try:
+                _ = c.mm        # 递归 GETFIELD/SELF 同一 IC 槽
+                _ = c.zz
+            except Exception:
+                pass
+            DEPTH[0] = 0
+        return False
+
+kk = K()
+c.__dict__[kk] = 123         # 非字符串键 → attrs->generic
+for i in range(300):
+    k = K()
+    c.__dict__[k] = i
+    gc.collect()
+    assert c.mm() == 7, i           # 方法绑定/调用正确
+    assert c.getv() == 'v', i
+    c.zz = i                        # SETFIELD 在 generic 下走慢路径
+    assert c.zz == i, i
+    assert c.mm() == 7, i
+    kk = k
+print('h5h6 ok')
+
+# ---- H7：__init__ 返回非 None → TypeError（不能被自身 except 捕获；native __init__ 同）----
+class A:
+    def __init__(self):
+        return 1
+try:
+    A()
+    print('h7a no-error')
+except TypeError:
+    print('h7a TypeError')
+
+class B:
+    def __init__(self):
+        try:
+            return 2
+        except TypeError:
+            print('h7a caught-inside')
+try:
+    B()
+    print('h7b no-error')
+except TypeError:
+    print('h7b TypeError')
+
+class D:
+    __init__ = len
+try:
+    D([1, 2])
+    print('h7c no-error')
+except TypeError:
+    print('h7c TypeError')
+
+# ---- H8：generic globals（非字符串键）下的 GETGLOBAL 仍正确 ----
+gobj = object()
+globals()[gobj] = 1
+G = 5
+def fg():
+    return G
+for _i in range(300):
+    assert fg() == 5
+    gc.collect()
+print('h8 ok')
+
+# ---- H10：自引用容器 repr 有环检测（不指数展开）----
+a = []
+a.append(a)
+a.append(a)
+assert repr(a) == '[[...], [...]]', repr(a)
+d = {}
+d['k'] = d
+assert repr(d) == "{'k': {...}}", repr(d)
+t = ([],)
+t[0].append(t)
+assert repr(t) == '([(...)],)', repr(t)
+print('h10 ok')
+
+# ---- H13：Decimal 整数哈希与 int 一致；大指数不展开十进制串 ----
+from decimal import Decimal
+for s in ('5', '100', '1e10', '1.000e2', '123456789012345678901234567890'):
+    v = Decimal(s)
+    assert hash(v) == hash(int(v)), s
+big = Decimal('1e100000')
+assert hash(big) == hash(Decimal('10e99999'))   # 同值不同表示同哈希
+print('h13 ok')
+
+# ---- H14a：循环 else 中的 break/continue 绑定外层循环 ----
+out = []
+for i in range(3):
+    for j in range(2):
+        pass
+    else:
+        if i == 0:
+            break
+        out.append(i)
+assert out == [], out
+out2 = []
+for i in range(3):
+    for j in range(2):
+        pass
+    else:
+        if i == 1:
+            continue
+        out2.append(i)
+assert out2 == [0, 2], out2
+print('h14a ok')
+
+# ---- H15：路径/命令内嵌 NUL 一律拒绝（不静默截断）----
+try:
+    open('a\0b')
+    print('h15 open no-error')
+except ValueError:
+    print('h15 open ValueError')
+import os
+try:
+    os.remove('a\0b')
+    print('h15 remove no-error')
+except ValueError:
+    print('h15 remove ValueError')
+try:
+    os.open('a\0b', 0)
+    print('h15 osopen no-error')
+except ValueError:
+    print('h15 osopen ValueError')
+
+# ---- H16：LRU 键 __eq__ 重入 cache_clear 后的槽位别名（旧键不得读到新键值）----
+from functools import lru_cache
+PLAN = [False]
+
+class LK:
+    def __init__(self, tag):
+        self.tag = tag
+    def __hash__(self):
+        return 1
+    def __eq__(self, other):
+        if PLAN[0] and isinstance(other, LK):
+            PLAN[0] = False
+            fetch.cache_clear()
+        return self is other
+
+@lru_cache(maxsize=16)
+def fetch(k):
+    return k.tag
+
+lk1 = LK(1)
+assert fetch(lk1) == 1
+PLAN[0] = True
+lk2 = LK(2)
+assert fetch(lk2) == 2
+lk3 = LK(3)
+assert fetch(lk3) == 3
+lk4 = LK(4)
+assert fetch(lk4) == 4
+assert fetch(lk2) == 2, 'lru slot alias'
+print('h16 ok')
+print('done')

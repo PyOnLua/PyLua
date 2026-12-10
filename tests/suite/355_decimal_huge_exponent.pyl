@@ -2,6 +2,8 @@
 # 修复前：float / int / hash 三个入口在 Decimal("1E+100000000000") 上进程直接消失（std::terminate，无报错）；
 # hash(350 位小数) 抛 OverflowError。CPython：float 得 inf / -inf / 0.0，hash 正常返回整数；
 # int 与 as_integer_ratio 在 CPython 是 MemoryError，本实现抛 OverflowError（都是可捕获的异常）。
+# 审计-11 H13：hash 的超大整数指数不再展开十进制串、也不再抛 OverflowError（改用规格化哈希，
+# 同值 Decimal 必同哈希；>4M 位时不承诺与同值 int 同哈希——该量级 int 键不可实战使用）。
 import decimal
 from decimal import Decimal
 print(float(Decimal("1E+100000000000")), float(Decimal("-1E+100000000000")), float(Decimal("1E-100000000000")))

@@ -3532,13 +3532,14 @@ static Value func_annotations(VM& vm, GCObject* o, Function* f, bool create) {
   Value d = func_slot_value(vm, f, "__annotations__", VAL_UNDEF);
   if (d != VAL_UNDEF || !create) return d;
   d = call_annotate(vm, func_slot_value(vm, f, "__annotate__", VAL_NONE));
+  LocalPin pd(vm, d);  // 跨建槽表/dict_set 的键 __eq__ 重入（审计-11 H9）
   f = (Function*)v_ptr(po.get());
   if (!f->slots) {  // 槽位表先建后写：新字典到手即进已挂根的容器；首建边屏障（同 B2）
     f->slots = pyl_new_dict(vm);
     gc_barrier(vm, (GCObject*)f, v_ptrv(f->slots));
   }
-  dict_set_str(vm, f->slots, pyl_str_c(vm, "__annotations__"), d);
-  return d;
+  dict_set_str(vm, f->slots, pyl_str_c(vm, "__annotations__"), pd.get());
+  return pd.get();
 }
 
 // 类的 __annotations__：类字典里有（算过或被赋值）就返回它
@@ -3551,13 +3552,15 @@ static Value type_annotations(VM& vm, Type* t) {
   Value ann = VAL_NONE;
   if (t->dict) dict_get_str(vm, t->dict, pyl_str_c(vm, "__annotate__"), &ann);
   d = call_annotate(vm, ann);
+  LocalPin pd(vm, d);  // 跨建类字典/dict_set 的键 __eq__ 重入（审计-11 H9）
+  t = (Type*)v_ptr(pt.get());
   if (!t->dict) {
     t->dict = pyl_new_dict(vm);
     gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));
   }
-  dict_set_str(vm, t->dict, kann, d);
+  dict_set_str(vm, t->dict, kann, pd.get());
   vm.type_dict_epoch++;  // 类字典新增 __annotations__：令子类实例属性 IC 失效
-  return d;
+  return pd.get();
 }
 
 // 模块的 __annotations__：模块全局表里有（算过或被赋值）就返回它
@@ -3570,11 +3573,14 @@ static Value module_annotations(VM& vm, Module* m) {
   if (d != VAL_UNDEF) return d;
   Value ann = VAL_NONE;
   dict_get_str(vm, m->globals, pyl_str_c(vm, "__annotate__"), &ann);
+  LocalPin pann(vm, ann);  // pyl_setattr 可重入（用户 __setattr__/GC 搬迁；审计-11 H9）
   if (v_is_ptr(ann) && v_ptr(ann)->tt == T_FUNCTION)  // 所属对象 = 这个模块（随 ForwardRef 走）
     pyl_setattr(vm, ann, pyl_str_c(vm, "__ann_owner__"), v_ptrv(m));
-  d = call_annotate(vm, ann);
-  dict_set_str(vm, m->globals, kann, d);
-  return d;
+  d = call_annotate(vm, pann.get());
+  LocalPin pd(vm, d);  // 跨 dict_set 的键 __eq__ 重入
+  m = (Module*)v_ptr(pm.get());
+  dict_set_str(vm, m->globals, kann, pd.get());
+  return pd.get();
 }
 
 // 类对象上的 getset 属性（CPython：type 上的数据描述符，先于类字典）：__mro__/__bases__/ __base__/__dict__。

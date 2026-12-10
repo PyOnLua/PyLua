@@ -734,6 +734,7 @@ struct Codegen {
         }
         int dst = fs->reg();
         std::vector<uint32_t> false_js;
+        CxxGuard<std::vector<uint32_t>> gfalse(vm, &false_js);  // OOM longjmp 析构保护（审计-11 H14c）
         for (size_t i = 0; i < e->ops.size(); i++) {
           int right = exp(fs, e->kids[i]);
           if (err.msg.size()) return 0;
@@ -1949,6 +1950,8 @@ struct Codegen {
     {
       std::vector<Str*> vnames;
       std::vector<ProtoLocalVar> lvs;
+      CxxGuard<std::vector<Str*>> gvn(vm, &vnames);   // OOM longjmp 析构保护（审计-11 H14c）
+      CxxGuard<std::vector<ProtoLocalVar>> glv(vm, &lvs);
       auto add_local = [&](const LocalVar& lv) {
         if (!lv.name || lv.name->len == 0 || lv.name->data[0] == '@') return;
         uint32_t vi = 0xFFFFFFFFu;
@@ -2290,6 +2293,7 @@ struct Codegen {
     Node* vararg = nullptr, * kwarg = nullptr;
     int npos = 0;
     std::vector<Node*> kwonlys;  // 仅关键字形参（帧布局：pos → *args → **kw → kwonly）
+    CxxGuard<std::vector<Node*>> gkwonly(vm, &kwonlys);  // OOM longjmp 析构保护（审计-11 H14c）
     for (int i = 0; i < nparams_total; i++) {
       Node* pa = e->kids[i];
       if (pa->star) vararg = pa;
@@ -2317,10 +2321,16 @@ struct Codegen {
 
     std::set<Str*> bound, gdecl, nldecl;
     std::vector<Str*> order;
+    // OOM longjmp 会跳过这些局部容器析构（审计-11 H14c）
+    CxxGuard<std::set<Str*>> gbound(vm, &bound);
+    CxxGuard<std::set<Str*>> ggdecl(vm, &gdecl);
+    CxxGuard<std::set<Str*>> gnldecl(vm, &nldecl);
+    CxxGuard<std::vector<Str*>> gorder(vm, &order);
     for (int i = nparams_total; i < (int)e->kids.size(); i++)
       collect_bound(e->kids[i], bound, gdecl, nldecl, order);
 
     std::vector<Str*> param_names;
+    CxxGuard<std::vector<Str*>> gpnames(vm, &param_names);
     for (int i = 0; i < nparams_total; i++) {
       Node* pa = e->kids[i];
       if (!pa->star && !pa->dstar && pa->op != 1) {
@@ -2330,6 +2340,7 @@ struct Codegen {
       }
     }
     std::vector<Str*> kwonly_names;
+    CxxGuard<std::vector<Str*>> gkwnames(vm, &kwonly_names);  // OOM longjmp 析构保护（审计-11 H14c）
     if (vararg) {
       child.locals.push_back({vararg->str, (uint8_t)child.locals.size(), false});
       bound.erase(vararg->str);
@@ -2404,6 +2415,7 @@ struct Codegen {
         if (pa->op == 1) break;
         if (pa->b) {
           std::vector<Str*> prefix(param_names.begin(), param_names.begin() + i);
+          CxxGuard<std::vector<Str*>> gprefix(vm, &prefix);  // gen_dflt_value 可 OOM longjmp（审计-11 H14c）
           int r = gen_dflt_value(fs, pa->b, prefix);
           if (err.msg.size()) return 0;
           fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));
@@ -2705,10 +2717,16 @@ struct Codegen {
       if (cl->kind == NK_CompFor) collect_targets(cl->a, targets);
     std::set<Str*> seen_targets;
     std::vector<Str*> ungdecl;  // 临时摘除 global_decl 的目标名（循环后恢复全局性）
+    // OOM longjmp 会跳过这些局部容器析构（审计-11 H14c）
+    CxxGuard<std::vector<Node*>> gtargets(vm, &targets);
+    CxxGuard<std::set<Str*>> gseen(vm, &seen_targets);
+    CxxGuard<std::vector<Str*>> gung(vm, &ungdecl);
     size_t locals_base = fs->locals.size();
     int first_target_reg = fs->nregs;
     std::set<Str*> b1;
     std::vector<Str*> o1;
+    CxxGuard<std::set<Str*>> gb1(vm, &b1);
+    CxxGuard<std::vector<Str*>> go1(vm, &o1);
     for (Node* t : targets) {
       o1.clear();
       b1.clear();
@@ -2777,12 +2795,16 @@ struct Codegen {
     child.locals.push_back({p0, 0, false});
     child.locals.push_back({fs->intern_c("@acc"), 1, false});
     std::vector<Node*> targets;
+    CxxGuard<std::vector<Node*>> gtargets2(vm, &targets);  // OOM longjmp 析构保护（审计-11 H14c）
     for (Node* cl : e->kids)
       if (cl->kind == NK_CompFor) collect_targets(cl->a, targets);
     std::set<Str*> seen_t;
+    CxxGuard<std::set<Str*>> gseent(vm, &seen_t);
     for (Node* t : targets) {
       std::set<Str*> b1;
       std::vector<Str*> o1;
+      CxxGuard<std::set<Str*>> gb12(vm, &b1);
+      CxxGuard<std::vector<Str*>> go12(vm, &o1);
       bind_name_into(t, b1, o1);  // 目标名直接收集（collect_bound 不处理表达式节点）
       for (Str* s : o1) {
         if (!seen_t.insert(s).second) continue;
@@ -2910,6 +2932,15 @@ struct Codegen {
     }
   }
 
+  // OP_LOADI 是 17 位有符号立即数（sBx）：越界会静默回绕（如解包元素数 >65535 变负数）。
+  // 越界改走常量表整数（审计-11 H14b）。
+  static void load_int(FnState* fs, int reg, int64_t v) {
+    if (v >= -65536 && v <= 65535)
+      fs->emit(mk_iAsBx(OP_LOADI, reg, (int32_t)v));
+    else
+      fs->emit(mk_iABx(OP_LOADK, reg, fs->kint(v)));
+  }
+
   void store_target(FnState* fs, Node* t, int val_reg) {
     if (!t) return;
     switch (t->kind) {
@@ -2964,11 +2995,11 @@ struct Codegen {
           int f = fs->reg();
           fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__unpack"))));
           fs->emit(mk_iABC(OP_MOVE, f + 1, val_reg, 0));
-          fs->emit(mk_iAsBx(OP_LOADI, f + 2, (int32_t)t->kids.size()));
+          load_int(fs, f + 2, (int64_t)t->kids.size());
           fs->emit(mk_iABC(OP_CALL, f, 3, 0));
           int tmp = fs->reg();
           for (size_t i = 0; i < t->kids.size(); i++) {
-            fs->emit(mk_iAsBx(OP_LOADI, f + 2, (int32_t)i));
+            load_int(fs, f + 2, (int64_t)i);
             fs->emit(mk_iABC(OP_GETTABLE, tmp, f, f + 2));
             store_target(fs, t->kids[i], tmp);
             if (err.msg.size()) return;
@@ -2981,19 +3012,19 @@ struct Codegen {
         int f = fs->reg();
         fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__unpack_ex"))));
         fs->emit(mk_iABC(OP_MOVE, f + 1, val_reg, 0));
-        fs->emit(mk_iAsBx(OP_LOADI, f + 2, (int32_t)nbefore));
-        fs->emit(mk_iAsBx(OP_LOADI, f + 3, (int32_t)nafter));
+        load_int(fs, f + 2, nbefore);
+        load_int(fs, f + 3, nafter);
         fs->emit(mk_iABC(OP_CALL, f, 4, 0));
         int tmp = fs->reg();
         int idx = fs->reg();
         auto part_get = [&](int part) {
-          fs->emit(mk_iAsBx(OP_LOADI, idx, part));
+          load_int(fs, idx, part);
           fs->emit(mk_iABC(OP_GETTABLE, tmp, f, idx));
         };
         for (int i = 0; i < nbefore; i++) {  // 前缀元组逐个存
-          fs->emit(mk_iAsBx(OP_LOADI, idx, 0));
+          load_int(fs, idx, 0);
           fs->emit(mk_iABC(OP_GETTABLE, tmp, f, idx));
-          fs->emit(mk_iAsBx(OP_LOADI, idx, i));
+          load_int(fs, idx, i);
           fs->emit(mk_iABC(OP_GETTABLE, tmp, tmp, idx));
           store_target(fs, t->kids[i], tmp);
           if (err.msg.size()) return;
@@ -3001,9 +3032,9 @@ struct Codegen {
         part_get(1);  // 中段列表 → 星号目标（必为 Name；直接 store_name 绕过单星守卫）
         store_name(fs, t->kids[star_i], tmp);
         for (int j = 0; j < nafter; j++) {  // 后缀元组
-          fs->emit(mk_iAsBx(OP_LOADI, idx, 2));
+          load_int(fs, idx, 2);
           fs->emit(mk_iABC(OP_GETTABLE, tmp, f, idx));
-          fs->emit(mk_iAsBx(OP_LOADI, idx, j));
+          load_int(fs, idx, j);
           fs->emit(mk_iABC(OP_GETTABLE, tmp, tmp, idx));
           store_target(fs, t->kids[star_i + 1 + j], tmp);
           if (err.msg.size()) return;
@@ -3344,11 +3375,19 @@ struct Codegen {
         fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
         fs->set_sbx(jexit, OP_JMPF, c, (int32_t)(fs->here() - jexit - 1));
         if (n->c) {  // else：正常耗尽路径
+          // CPython：else 子句不在循环体内——先弹出本循环上下文，else 里的 break/continue
+          // 绑定到外层循环；本循环体的 break 目标仍是 else 结束处（审计-11 H14a）。
+          LoopCtx lp = fs->loops.back();
+          fs->loops.pop_back();
           for (Node* s : n->c->kids) {
             stmt(fs, s);
             if (err.msg.size()) return;
             fs->nregs = base_nregs;
           }
+          for (uint32_t pc : lp.break_pcs)
+            fs->code[pc] = mk_iJ(OP_JMP, (int32_t)(fs->here() - pc - 1));
+          fs->nregs = base_nregs;
+          return;
         }
         patch_breaks(fs);
         fs->loops.pop_back();
@@ -3407,11 +3446,18 @@ struct Codegen {
           fs->tryb[tb_idx].hend = fs->here();
           fs->code[jexit] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jexit - 1));
           if (n->c) {
+            // else 不在循环体内：先弹本循环上下文（break/continue 绑定外层；审计-11 H14a）
+            LoopCtx lp = fs->loops.back();
+            fs->loops.pop_back();
             for (Node* s : n->c->kids) {
               stmt(fs, s);
               if (err.msg.size()) return;
               fs->nregs = adep + 1;
             }
+            for (uint32_t pc : lp.break_pcs)
+              fs->code[pc] = mk_iJ(OP_JMP, (int32_t)(fs->here() - pc - 1));
+            fs->nregs = base_nregs;
+            return;
           }
           patch_breaks(fs);
           fs->loops.pop_back();
@@ -3438,11 +3484,18 @@ struct Codegen {
         fs->code[jexit] = mk_iJ(OP_JMP, (int32_t)(fs->here() - jexit - 1));
         fs->set_sbx(jprep, OP_FORPREP, src, (int32_t)(fs->here() - jprep - 1));
         if (n->c) {
+          // else 不在循环体内：先弹本循环上下文（break/continue 绑定外层；审计-11 H14a）
+          LoopCtx lp = fs->loops.back();
+          fs->loops.pop_back();
           for (Node* s : n->c->kids) {
             stmt(fs, s);
             if (err.msg.size()) return;
             fs->nregs = val + 1;
           }
+          for (uint32_t pc : lp.break_pcs)
+            fs->code[pc] = mk_iJ(OP_JMP, (int32_t)(fs->here() - pc - 1));
+          fs->nregs = base_nregs;
+          return;
         }
         patch_breaks(fs);
         fs->loops.pop_back();
@@ -3814,8 +3867,8 @@ struct Codegen {
         int f = fs->reg();
         fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__match_seq"))));
         fs->emit(mk_iABC(OP_MOVE, f + 1, vreg, 0));
-        fs->emit(mk_iAsBx(OP_LOADI, f + 2, nmin));
-        fs->emit(mk_iAsBx(OP_LOADI, f + 3, nmax));
+        load_int(fs, f + 2, nmin);
+        load_int(fs, f + 3, nmax);
         fs->emit(mk_iABC(OP_CALL, f, 4, 0));
         int isn = fs->reg();
         fs->emit(mk_iABC(OP_ISNONE, isn, f, 0));
@@ -3830,8 +3883,8 @@ struct Codegen {
               int g = fs->reg();
               fs->emit(mk_iABx(OP_GETGLOBAL, g, fs->kstr(fs->intern_c("__match_star"))));
               fs->emit(mk_iABC(OP_MOVE, g + 1, f, 0));
-              fs->emit(mk_iAsBx(OP_LOADI, g + 2, pos));
-              fs->emit(mk_iAsBx(OP_LOADI, g + 3, nafter));
+              load_int(fs, g + 2, pos);
+              load_int(fs, g + 3, nafter);
               fs->emit(mk_iABC(OP_CALL, g, 4, 0));
               store_name(fs, el, g);
               fs->nregs = g + 1;
@@ -3841,7 +3894,7 @@ struct Codegen {
           // 星号前的元素按正向下标；星号后的元素按负向下标（旧版沿用 pos → 错取星后剩余段开头）
           int p = pos;
           if (star_i >= 0 && (int)i > star_i) p = (int)i - star_i - 1 - nafter;
-          fs->emit(mk_iAsBx(OP_LOADI, idx, p));
+          load_int(fs, idx, p);
           fs->emit(mk_iABC(OP_GETTABLE, idx, f, idx));
           gen_pattern(fs, el, idx, fails);
           if (err.msg.size()) return;
@@ -3918,8 +3971,8 @@ struct Codegen {
             fs->emit(mk_iABx(OP_GETGLOBAL, g, fs->kstr(fs->intern_c("__match_posattr"))));
             fs->emit(mk_iABC(OP_MOVE, g + 1, cls, 0));
             fs->emit(mk_iABC(OP_MOVE, g + 2, ma, 0));
-            fs->emit(mk_iAsBx(OP_LOADI, g + 3, (int32_t)i));
-            fs->emit(mk_iAsBx(OP_LOADI, g + 4, (int32_t)npos));
+            load_int(fs, g + 3, (int64_t)i);
+            load_int(fs, g + 4, (int64_t)npos);
             fs->emit(mk_iABC(OP_CALL, g, 5, 0));
           }
           a = fs->reg();
@@ -3950,9 +4003,11 @@ struct Codegen {
     exp_to(fs, n->a, vreg);
     if (err.msg.size()) return;
     std::vector<uint32_t> exits;
+    CxxGuard<std::vector<uint32_t>> gexits(vm, &exits);  // OOM longjmp 析构保护（审计-11 H14c）
     for (size_t ci = 0; ci < n->kids.size(); ci++) {
       Node* cs = n->kids[ci];
       std::vector<uint32_t> fails;
+      CxxGuard<std::vector<uint32_t>> gfails(vm, &fails);
       gen_pattern(fs, cs->a, vreg, &fails);
       if (err.msg.size()) return;
       if (cs->b) {  // 守卫：失败 → 下一 case

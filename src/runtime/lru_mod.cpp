@@ -171,6 +171,15 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
   gc_barrier(vm, (GCObject*)c, r);
   dict_set(vm, c->map, key, v_int48(slot));  // 槽下标恒 < 2^31；先入 map 再连链防 dict_set 内重入 cache_clear() 毁链
   rb.c = nullptr;
+  if (c->slots[slot].key != key) {
+    // 插入期间用户键 __eq__ 执行了 cache_clear()/整表重排：槽已清空或被别的键复用。
+    // 若放任 map 里的 key→slot，后续同键查找会读到复用槽的新键值（审计-11 H16）。
+    // 撤销本次 map 项（仍持有同一 slot 下标时才删），保持"miss 但结果正确"。
+    Value cur;
+    if (dict_get(vm, c->map, key, &cur) && cur == v_int48(slot))
+      dict_del(vm, c->map, key);
+    return r;
+  }
   if (c->slots[slot].key == key && c->slots[slot].prev == -1 && c->slots[slot].next == -1 &&
       c->head != slot) {
     lru_link_tail(c, slot);
