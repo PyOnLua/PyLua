@@ -1,0 +1,628 @@
+#include "immix.h"
+
+#include <cstring>
+
+#include "gc.h"
+#include "old_space.h"
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
+namespace pyl::mm {
+namespace {
+
+[[nodiscard]] inline uint32_t ctz64(uint64_t x) noexcept {
+#if defined(_MSC_VER)
+  unsigned long idx = 0;
+  _BitScanForward64(&idx, x);
+  return static_cast<uint32_t>(idx);
+#else
+  return static_cast<uint32_t>(__builtin_ctzll(x));
+#endif
+}
+
+[[nodiscard]] inline uint32_t clz64(uint64_t x) noexcept {
+#if defined(_MSC_VER)
+  unsigned long idx = 0;
+  _BitScanReverse64(&idx, x);
+  return static_cast<uint32_t>(idx);
+#else
+  return static_cast<uint32_t>(__builtin_clzll(x));
+#endif
+}
+
+[[nodiscard]] inline uintptr_t align_ptr(uintptr_t p, size_t align) noexcept {
+  return (p + align - 1u) & ~static_cast<uintptr_t>(align - 1u);
+}
+
+}  // namespace
+
+// ===========================================================================
+// BlockArena
+// ===========================================================================
+BlockArena::~BlockArena() { reset(nullptr); }
+
+void BlockArena::reset(Allocator* alloc) noexcept {
+  Chunk* c = chunks_;
+  while (c) {
+    Chunk* next = c->next;
+    if (alloc_) {
+      alloc_->free(c->raw, c->bytes + kBlockBytes);
+      alloc_->free(c, sizeof(Chunk));
+    }
+    c = next;
+  }
+  chunks_ = nullptr;
+  alloc_ = alloc;
+}
+
+uint8_t* BlockArena::new_chunk() {
+  if (!alloc_ || !alloc_->valid()) return nullptr;
+
+  const size_t bytes = kBlockArenaChunkBytes;
+  const size_t alloc_bytes = bytes + kBlockBytes;  // 对齐余量
+  void* raw = alloc_->alloc(alloc_bytes);
+  if (!raw) return nullptr;
+
+  Chunk* c = static_cast<Chunk*>(alloc_->alloc(sizeof(Chunk)));
+  if (!c) {
+    alloc_->free(raw, alloc_bytes);
+    return nullptr;
+  }
+
+  uint8_t* base = reinterpret_cast<uint8_t*>(
+      align_ptr(reinterpret_cast<uintptr_t>(raw), kBlockBytes));
+  c->next = chunks_;
+  c->raw = raw;
+  c->base = base;
+  c->bytes = bytes;
+  chunks_ = c;
+  return base;
+}
+
+bool BlockArena::owns(const void* p) const noexcept {
+  const auto addr = reinterpret_cast<uintptr_t>(p);
+  for (const Chunk* c = chunks_; c; c = c->next) {
+    const auto lo = reinterpret_cast<uintptr_t>(c->base);
+    if (addr >= lo && addr < lo + c->bytes) return true;
+  }
+  return false;
+}
+
+ImmixBlock* BlockArena::block_of(const void* p) const noexcept {
+  const auto addr = reinterpret_cast<uintptr_t>(p);
+  for (const Chunk* c = chunks_; c; c = c->next) {
+    const auto lo = reinterpret_cast<uintptr_t>(c->base);
+    if (addr >= lo && addr < lo + c->bytes) {
+      const uintptr_t block_addr = lo + ((addr - lo) & ~static_cast<uintptr_t>(kBlockBytes - 1u));
+      return reinterpret_cast<ImmixBlock*>(block_addr);
+    }
+  }
+  return nullptr;
+}
+
+// ===========================================================================
+// ImmixSpace
+// ===========================================================================
+ImmixSpace::~ImmixSpace() { destroy(); }
+
+void ImmixSpace::init(Allocator* alloc, uint32_t initial_blocks, uint32_t max_blocks) {
+  destroy();
+  arena_.reset(alloc);
+  max_blocks_ = max_blocks ? max_blocks : 1;
+  if (initial_blocks > max_blocks_) initial_blocks = max_blocks_;
+  while (block_count_ < initial_blocks) {
+    if (!grow()) break;
+  }
+}
+
+void ImmixSpace::destroy() {
+  arena_.reset(nullptr);
+  all_head_ = nullptr;
+  free_head_ = nullptr;
+  recyclable_head_ = nullptr;
+  evac_free_head_ = nullptr;
+  current_ = nullptr;
+  evac_current_ = nullptr;
+  block_count_ = 0;
+  max_blocks_ = 0;
+  used_bytes_ = 0;
+  live_bytes_ = 0;
+  pinned_objects_ = 0;
+  collecting_ = false;
+}
+
+void ImmixSpace::block_init(ImmixBlock* b, uint32_t index) noexcept {
+  std::memset(b, 0, sizeof(ImmixBlock));
+  b->index = index;
+  b->flags = kBlockFree;
+  b->cursor = static_cast<uint32_t>(kFirstObjectOffset);
+  b->limit = static_cast<uint32_t>(kBlockBytes);
+  b->search_line = static_cast<uint32_t>(kFirstUsableLine);
+  for (size_t i = 0; i < kFirstUsableLine; ++i) b->line_mark[i] = kLineLive;
+}
+
+void ImmixSpace::block_reset_free(ImmixBlock* b) noexcept {
+  std::memset(b->alloc_bits, 0, sizeof(b->alloc_bits));
+  std::memset(b->line_mark, kLineFree, sizeof(b->line_mark));
+  for (size_t i = 0; i < kFirstUsableLine; ++i) b->line_mark[i] = kLineLive;
+  b->cursor = static_cast<uint32_t>(kFirstObjectOffset);
+  b->limit = static_cast<uint32_t>(kBlockBytes);
+  b->search_line = static_cast<uint32_t>(kFirstUsableLine);
+}
+
+void ImmixSpace::block_set_alloc_bit(ImmixBlock* b, uint32_t offset) noexcept {
+  const uint32_t idx = offset / static_cast<uint32_t>(kObjectAlign);
+  b->alloc_bits[idx >> 6] |= (1ull << (idx & 63u));
+}
+
+void ImmixSpace::block_clear_alloc_bit(ImmixBlock* b, uint32_t offset) noexcept {
+  const uint32_t idx = offset / static_cast<uint32_t>(kObjectAlign);
+  b->alloc_bits[idx >> 6] &= ~(1ull << (idx & 63u));
+}
+
+bool ImmixSpace::block_has_alloc_bit(const ImmixBlock* b, uint32_t offset) noexcept {
+  const uint32_t idx = offset / static_cast<uint32_t>(kObjectAlign);
+  return (b->alloc_bits[idx >> 6] & (1ull << (idx & 63u))) != 0;
+}
+
+bool ImmixSpace::block_is_empty(const ImmixBlock* b) noexcept {
+  for (uint32_t i = 0; i < 32; ++i) {
+    if (b->alloc_bits[i] != 0) return false;
+  }
+  return true;
+}
+
+bool ImmixSpace::block_has_free_line(const ImmixBlock* b) noexcept {
+  for (uint32_t i = static_cast<uint32_t>(kFirstUsableLine);
+       i < static_cast<uint32_t>(kLinesPerBlock); ++i) {
+    if (b->line_mark[i] == kLineFree) return true;
+  }
+  return false;
+}
+
+bool ImmixSpace::grow() {
+  if (block_count_ >= max_blocks_) return false;
+  uint8_t* base = arena_.new_chunk();
+  if (!base) return false;
+
+  uint32_t n = static_cast<uint32_t>(kBlockArenaChunkBlocks);
+  if (block_count_ + n > max_blocks_) n = max_blocks_ - block_count_;
+
+  for (uint32_t i = 0; i < n; ++i) {
+    auto* b = reinterpret_cast<ImmixBlock*>(base + static_cast<size_t>(i) * kBlockBytes);
+    block_init(b, block_count_++);
+    b->all_next = all_head_;
+    all_head_ = b;
+    if (collecting_) {
+      b->flags = kBlockFree;
+      b->list_next = evac_free_head_;
+      evac_free_head_ = b;
+    } else {
+      push_free(b);
+    }
+  }
+  return true;
+}
+
+void ImmixSpace::push_free(ImmixBlock* b) noexcept {
+  b->flags = kBlockFree;
+  b->list_next = free_head_;
+  free_head_ = b;
+}
+
+void ImmixSpace::push_recyclable(ImmixBlock* b) noexcept {
+  b->flags = kBlockRecyclable;
+  b->list_next = recyclable_head_;
+  recyclable_head_ = b;
+}
+
+ImmixBlock* ImmixSpace::pop_free() noexcept {
+  ImmixBlock* b = free_head_;
+  if (!b) return nullptr;
+  free_head_ = b->list_next;
+  b->list_next = nullptr;
+  b->flags = kBlockFull;
+  return b;
+}
+
+ImmixBlock* ImmixSpace::pop_recyclable() noexcept {
+  ImmixBlock* b = recyclable_head_;
+  if (!b) return nullptr;
+  recyclable_head_ = b->list_next;
+  b->list_next = nullptr;
+  b->flags = kBlockFull;
+  return b;
+}
+
+ImmixBlock* ImmixSpace::acquire_block() {
+  if (ImmixBlock* b = pop_free()) {
+    block_reset_free(b);
+    return b;
+  }
+  if (ImmixBlock* b = pop_recyclable()) {
+    b->cursor = 0;
+    b->limit = 0;
+    b->search_line = static_cast<uint32_t>(kFirstUsableLine);
+    return b;
+  }
+  if (!grow()) return nullptr;
+  if (ImmixBlock* b = pop_free()) {
+    block_reset_free(b);
+    return b;
+  }
+  return nullptr;
+}
+
+ImmixBlock* ImmixSpace::acquire_evac_block() {
+  ImmixBlock* b = evac_free_head_;
+  if (b) {
+    evac_free_head_ = b->list_next;
+    b->list_next = nullptr;
+  } else if ((b = free_head_) != nullptr) {
+    free_head_ = b->list_next;
+    b->list_next = nullptr;
+  }
+  if (!b) {
+    if (!grow()) return nullptr;
+    b = evac_free_head_;
+    if (!b) return nullptr;
+    evac_free_head_ = b->list_next;
+    b->list_next = nullptr;
+  }
+  block_reset_free(b);
+  b->flags = kBlockEvac;
+  return b;
+}
+
+bool ImmixSpace::find_hole(const ImmixBlock* b, uint32_t need_lines,
+                           uint32_t* start_line, uint32_t* run_lines) const noexcept {
+  uint32_t line = b->search_line;
+  if (line < kFirstUsableLine) line = static_cast<uint32_t>(kFirstUsableLine);
+  while (line + need_lines <= kLinesPerBlock) {
+    if (b->line_mark[line] != kLineFree) {
+      ++line;
+      continue;
+    }
+    uint32_t run = 0;
+    while (line + run < kLinesPerBlock && b->line_mark[line + run] == kLineFree) ++run;
+    if (run >= need_lines) {
+      *start_line = line;
+      *run_lines = run;
+      return true;
+    }
+    line += run;
+  }
+  return false;
+}
+
+GCObject* ImmixSpace::allocate_in(ImmixBlock* b, TypeTag tt, size_t size) {
+  const uint32_t off = b->cursor;
+  auto* base = reinterpret_cast<uint8_t*>(b);
+  auto* obj = reinterpret_cast<GCObject*>(base + off);
+
+  b->cursor = off + static_cast<uint32_t>(size);
+  block_set_alloc_bit(b, off);
+
+  // 新架构契约：分配清零。
+  std::memset(obj, 0, size);
+  obj->next = nullptr;
+  obj->size = static_cast<uint32_t>(size);
+  obj->tt = tt;
+  obj->flags = kAgeNew;
+
+  used_bytes_ += size;
+  return obj;
+}
+
+GCObject* ImmixSpace::allocate(TypeTag tt, size_t size) {
+  if (size < sizeof(GCObject)) size = sizeof(GCObject);
+  size = align_up(size, kObjectAlign);
+  if (size > kMaxSmallObjectBytes) return nullptr;
+
+  const uint32_t need_lines =
+      static_cast<uint32_t>((size + kLineBytes - 1u) / kLineBytes);
+
+  for (;;) {
+    if (!current_) {
+      current_ = acquire_block();
+      if (!current_) return nullptr;
+    }
+
+    if (current_->cursor + size <= current_->limit) {
+      return allocate_in(current_, tt, size);
+    }
+
+    uint32_t start = 0;
+    uint32_t run = 0;
+    if (find_hole(current_, need_lines, &start, &run)) {
+      current_->cursor = start * static_cast<uint32_t>(kLineBytes);
+      current_->limit = (start + run) * static_cast<uint32_t>(kLineBytes);
+      current_->search_line = start + run;
+      continue;
+    }
+
+    // 当前 Block 的 Hole 用完：它可能已无任何 FREE Line，不能回 recyclable，
+    // 否则 acquire_block 会反复取回同一个满块形成死循环。
+    current_->flags = kBlockFull;
+    current_->list_next = nullptr;
+    current_ = nullptr;
+  }
+}
+
+GCObject* ImmixSpace::allocate_evac(TypeTag tt, size_t size) {
+  if (size < sizeof(GCObject)) size = sizeof(GCObject);
+  size = align_up(size, kObjectAlign);
+  if (size > kMaxSmallObjectBytes) return nullptr;
+
+  for (;;) {
+    if (!evac_current_) {
+      evac_current_ = acquire_evac_block();
+      if (!evac_current_) return nullptr;
+    }
+    if (evac_current_->cursor + size <= evac_current_->limit) {
+      GCObject* obj = allocate_in(evac_current_, tt, size);
+      if (!obj) return nullptr;
+      // 搬迁目标是存活对象；line_mark 立即标 LIVE，sweep 不再重复判断。
+      mark_lines(obj);
+      return obj;
+    }
+    evac_current_ = nullptr;  // 满块留在 all 链，finish_collection 分类
+  }
+}
+
+void ImmixSpace::mark_lines(GCObject* obj) noexcept {
+  if (!obj || !owns(obj)) return;
+  ImmixBlock* b = block_of(obj);
+  if (!b) return;
+  const auto base = reinterpret_cast<uintptr_t>(b);
+  const auto addr = reinterpret_cast<uintptr_t>(obj);
+  const uint32_t off = static_cast<uint32_t>(addr - base);
+  if (off >= kBlockBytes) return;
+  uint32_t first = off / static_cast<uint32_t>(kLineBytes);
+  const size_t end = static_cast<size_t>(off) + obj->size;
+  if (end == 0) return;
+  uint32_t last = static_cast<uint32_t>((end - 1u) / kLineBytes);
+  if (last >= kLinesPerBlock) last = static_cast<uint32_t>(kLinesPerBlock - 1);
+  for (uint32_t i = first; i <= last; ++i) b->line_mark[i] = kLineLive;
+}
+
+GCObject* ImmixSpace::object_start_for(const void* p) const noexcept {
+  if (!arena_.owns(p)) return nullptr;
+  ImmixBlock* b = arena_.block_of(p);
+  if (!b) return nullptr;
+
+  const auto base = reinterpret_cast<uintptr_t>(b);
+  const auto addr = reinterpret_cast<uintptr_t>(p);
+  const uint32_t off = static_cast<uint32_t>(addr - base);
+  if (off < kFirstObjectOffset || off >= kBlockBytes) return nullptr;
+
+  const uint32_t idx = off / static_cast<uint32_t>(kObjectAlign);
+  uint32_t found = 0;
+  bool have = false;
+
+  const uint32_t word = idx >> 6;
+  const uint32_t bit = idx & 63u;
+  uint64_t w = b->alloc_bits[word] & (~0ull << bit);
+  if (w) {
+    found = (word << 6) + ctz64(w);
+    have = true;
+  } else {
+    for (uint32_t wi = word; wi-- > 0;) {
+      if (b->alloc_bits[wi]) {
+        found = (wi << 6) + (63u - clz64(b->alloc_bits[wi]));
+        have = true;
+        break;
+      }
+    }
+  }
+  if (!have) return nullptr;
+
+  const uint32_t start_off = found * static_cast<uint32_t>(kObjectAlign);
+  if (start_off < kFirstObjectOffset || start_off >= kBlockBytes) return nullptr;
+
+  auto* obj = reinterpret_cast<GCObject*>(base + start_off);
+  if (obj->size < sizeof(GCObject)) return nullptr;
+  if (static_cast<size_t>(start_off) + obj->size > kBlockBytes) return nullptr;
+  if (off < start_off || off >= start_off + obj->size) return nullptr;
+  return obj;
+}
+
+void ImmixSpace::begin_collection() {
+  live_bytes_ = 0;
+  pinned_objects_ = 0;
+  current_ = nullptr;
+  evac_current_ = nullptr;
+  collecting_ = true;
+
+  // 旧 free/recyclable 链失效；本轮结束时由 sweep 重新构建。
+  free_head_ = nullptr;
+  recyclable_head_ = nullptr;
+  evac_free_head_ = nullptr;
+
+  for (ImmixBlock* b = all_head_; b; b = b->all_next) {
+    b->flags = kBlockCollect;
+    b->cursor = 0;
+    b->limit = 0;
+    b->search_line = static_cast<uint32_t>(kFirstUsableLine);
+    std::memset(b->line_mark, kLineFree, sizeof(b->line_mark));
+    for (size_t i = 0; i < kFirstUsableLine; ++i) b->line_mark[i] = kLineLive;
+
+    // 完全空白的 Block 本轮可以直接作为搬迁目标，避免每轮都扩新 4 MiB 区段。
+    if (block_is_empty(b)) {
+      b->flags = kBlockFree | kBlockCollect;
+      b->list_next = evac_free_head_;
+      evac_free_head_ = b;
+    } else {
+      b->list_next = nullptr;
+    }
+  }
+}
+
+void ImmixSpace::sweep(Heap& heap) {
+  const TypeDescriptor* types = heap.type_table();
+
+  for (ImmixBlock* b = all_head_; b; b = b->all_next) {
+    if (b->flags & kBlockEvac) {
+      // 搬迁目标：全部存活。清运行时位，保留 alloc_bits/line_mark。
+      for (uint32_t word = 0; word < 32; ++word) {
+        uint64_t bits = b->alloc_bits[word];
+        while (bits) {
+          const uint32_t bit = ctz64(bits);
+          bits &= bits - 1;
+          const uint32_t off =
+              ((word << 6) + bit) * static_cast<uint32_t>(kObjectAlign);
+          auto* obj = reinterpret_cast<GCObject*>(reinterpret_cast<uint8_t*>(b) + off);
+          obj->flags &= static_cast<uint16_t>(~(GC_MARKED | GC_PINNED | GC_FORWARDED));
+          live_bytes_ += obj->size;
+        }
+      }
+      b->flags &= ~(kBlockEvac | kBlockCollect);
+      b->cursor = 0;
+      b->limit = 0;
+      b->search_line = static_cast<uint32_t>(kFirstUsableLine);
+      if (block_has_free_line(b)) {
+        push_recyclable(b);
+      } else {
+        // 恰好填满：不能再回 recyclable，否则分配器会反复取到无 Hole 的块。
+        b->flags = kBlockFull;
+        b->list_next = nullptr;
+      }
+      continue;
+    }
+
+    bool has_live = false;
+    for (uint32_t word = 0; word < 32; ++word) {
+      uint64_t bits = b->alloc_bits[word];
+      while (bits) {
+        const uint32_t bit = ctz64(bits);
+        bits &= bits - 1;
+        const uint32_t off =
+            ((word << 6) + bit) * static_cast<uint32_t>(kObjectAlign);
+        auto* obj = reinterpret_cast<GCObject*>(reinterpret_cast<uint8_t*>(b) + off);
+
+        if (obj->flags & GC_FORWARDED) {
+          // 已复制到别处：本块内是死内存，payload 所有权已转移。
+          block_clear_alloc_bit(b, off);
+          if (used_bytes_ >= obj->size) used_bytes_ -= obj->size;
+          continue;
+        }
+
+        if (!(obj->flags & GC_MARKED)) {
+          // 真死对象：释放外置载荷。
+          const TypeDescriptor& td = types[obj->tt < kTypeCount ? obj->tt : 0];
+          if (td.free_payload) td.free_payload(heap, obj);
+          block_clear_alloc_bit(b, off);
+          if (used_bytes_ >= obj->size) used_bytes_ -= obj->size;
+          continue;
+        }
+
+        // pinned 原地存活（或 OOM 回退保留）。pin 只对本轮有效。
+        has_live = true;
+        live_bytes_ += obj->size;
+        obj->flags &= static_cast<uint16_t>(~(GC_MARKED | GC_PINNED | GC_FORWARDED));
+        if (gc_age(obj) < kAgeSurvival) gc_set_age(obj, kAgeSurvival);
+        // 仍留在 Immix 的对象不能标成 AGE_OLD；下一轮若解除 pin 再晋升。
+      }
+    }
+
+    b->flags &= ~kBlockCollect;
+    if (!has_live) {
+      block_reset_free(b);
+      push_free(b);
+    } else {
+      b->cursor = 0;
+      b->limit = 0;
+      b->search_line = static_cast<uint32_t>(kFirstUsableLine);
+      if (block_has_free_line(b)) {
+        push_recyclable(b);
+      } else {
+        b->flags = kBlockFull;
+        b->list_next = nullptr;
+      }
+    }
+  }
+}
+
+void ImmixSpace::finish_collection() {
+  current_ = nullptr;
+  evac_current_ = nullptr;
+  evac_free_head_ = nullptr;
+  collecting_ = false;
+  for (ImmixBlock* b = all_head_; b; b = b->all_next) {
+    b->flags &= ~kBlockCollect;
+  }
+}
+
+void ImmixSpace::clear_marks() noexcept {
+  for (ImmixBlock* b = all_head_; b; b = b->all_next) {
+    if (b->flags & kBlockFree) continue;
+    for (uint32_t word = 0; word < 32; ++word) {
+      uint64_t bits = b->alloc_bits[word];
+      while (bits) {
+        const uint32_t bit = ctz64(bits);
+        bits &= bits - 1;
+        const uint32_t off =
+            ((word << 6) + bit) * static_cast<uint32_t>(kObjectAlign);
+        auto* obj = reinterpret_cast<GCObject*>(reinterpret_cast<uint8_t*>(b) + off);
+        obj->flags &= static_cast<uint16_t>(~(GC_MARKED | GC_PINNED | GC_FORWARDED));
+      }
+    }
+  }
+}
+
+void ImmixSpace::for_each_collect_object(ObjectFn fn, void* ctx) const {
+  if (!fn) return;
+  for (ImmixBlock* b = all_head_; b; b = b->all_next) {
+    if ((b->flags & kBlockCollect) == 0) continue;
+    if (b->flags & kBlockEvac) continue;
+    for (uint32_t word = 0; word < 32; ++word) {
+      uint64_t bits = b->alloc_bits[word];
+      while (bits) {
+        const uint32_t bit = ctz64(bits);
+        bits &= bits - 1;
+        const uint32_t off =
+            ((word << 6) + bit) * static_cast<uint32_t>(kObjectAlign);
+        fn(ctx, reinterpret_cast<GCObject*>(reinterpret_cast<uint8_t*>(b) + off));
+      }
+    }
+  }
+}
+
+void ImmixSpace::for_each_object(ObjectFn fn, void* ctx) const {
+  if (!fn) return;
+  for (ImmixBlock* b = all_head_; b; b = b->all_next) {
+    for (uint32_t word = 0; word < 32; ++word) {
+      uint64_t bits = b->alloc_bits[word];
+      while (bits) {
+        const uint32_t bit = ctz64(bits);
+        bits &= bits - 1;
+        const uint32_t off =
+            ((word << 6) + bit) * static_cast<uint32_t>(kObjectAlign);
+        fn(ctx, reinterpret_cast<GCObject*>(reinterpret_cast<uint8_t*>(b) + off));
+      }
+    }
+  }
+}
+
+ImmixSpace::Stats ImmixSpace::stats() const {
+  Stats s;
+  s.used_bytes = used_bytes_;
+  s.live_bytes = live_bytes_;
+  s.capacity_bytes = static_cast<size_t>(block_count_) * kBlockBytes;
+  s.blocks_total = block_count_;
+  s.pinned_objects = pinned_objects_;
+  for (ImmixBlock* b = all_head_; b; b = b->all_next) {
+    if (b->flags & kBlockFree) {
+      ++s.blocks_free;
+    } else if (b->flags & kBlockRecyclable) {
+      ++s.blocks_recyclable;
+    } else {
+      ++s.blocks_full;
+    }
+  }
+  return s;
+}
+
+}  // namespace pyl::mm

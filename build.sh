@@ -131,7 +131,8 @@ else
 fi
 
 # 内核源集不含可选分配器覆盖适配 TU（它只编进 build/libmimalloc.a，见下方 MIMALLOC 段）
-SRC=$(find src -name '*.cpp' ! -name 'mimalloc_override.cpp' | sort)
+# src/mm 是下一代内存子系统，尚未接入；本轮只落盘代码，不参与构建。
+SRC=$(find src -name '*.cpp' ! -name 'mimalloc_override.cpp' ! -path 'src/mm/*' | sort)
 mkdir -p build build/tmp   # build/tmp：suite 155/160 的 os.mkdir 暂存父目录（非递归）
 # 对象目录必须从空开始：下方 OBJS 用 find 全目录收集，删除/改名 .cpp 后的陈旧 .o 会被静默链入
 rm -rf build/obj

@@ -1,0 +1,184 @@
+// pyl::mm —— Immix 年轻代（Block / Line）
+// ============================================================================
+// 一个 Block = 32 KiB，32 KiB 对齐；头 1024 B（line 0..7）放元数据：
+//
+//   uint64_t alloc_bits[32]  对象起始位图：16 B 粒度，1 bit。
+//                            保守扫描发现任意地址后，用它 O(1) 验证“真对象头”；
+//                            内部指针用 clz 向前回溯最近起始位。
+//   uint8_t  line_mark[256]  GC 后的 Line 状态：FREE / LIVE。
+//                            mutator 分配不写 line_mark；Hole 由上一轮 GC 结果决定。
+//
+// 分配：
+//   · 当前 Hole 内 bump；用完从 search_line 起找连续 FREE Line 组成新 Hole；
+//   · 没有 Hole 时从 free / recyclable Block 取；必要时向 BlockArena 扩区段。
+//
+// 收集：
+//   · begin_collection() 清 line_mark、把所有 Block 标记为 collect 集合；
+//   · 标记/搬迁阶段对存活对象 mark_lines()；
+//   · sweep() 按 alloc_bits 遍历对象：死对象 free_payload，转发对象清位，
+//     pinned 对象保留；全空 Block 回收，部分存活 Block 进 recyclable。
+// ============================================================================
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "allocator.h"
+#include "mm_config.h"
+#include "object.h"
+
+namespace pyl::mm {
+
+class Heap;
+
+enum : uint32_t {
+  kBlockFree = 1u << 0,        // 完全空闲，可直接 bump
+  kBlockRecyclable = 1u << 1,  // 部分存活，有空 Hole
+  kBlockFull = 1u << 2,        // 当前正在使用/Hole 已用完
+  kBlockEvac = 1u << 3,        // 本轮 GC 的搬迁目标块
+  kBlockCollect = 1u << 4,     // 在本轮收集集合内
+};
+
+struct ImmixBlock {
+  ImmixBlock* all_next;   // 全部 Block 链
+  ImmixBlock* list_next;  // free / recyclable 链
+  uint32_t index;
+  uint32_t flags;
+  uint32_t cursor;       // 当前 Hole 的 bump 偏移
+  uint32_t limit;        // 当前 Hole 的上界
+  uint32_t search_line;  // 下一次找 Hole 的起始 Line
+  uint32_t reserved;
+  uint64_t alloc_bits[32];
+  uint8_t line_mark[256];
+};
+
+static_assert(sizeof(ImmixBlock) <= kBlockHeaderBytes, "ImmixBlock 元数据必须放得进 Block 头");
+
+class BlockArena {
+ public:
+  explicit BlockArena(Allocator* alloc) noexcept : alloc_(alloc) {}
+  ~BlockArena();
+
+  BlockArena(const BlockArena&) = delete;
+  BlockArena& operator=(const BlockArena&) = delete;
+
+  // 释放全部区段并切换分配器（nullptr 只释放）。
+  void reset(Allocator* alloc) noexcept;
+
+  // 申请一个 4 MiB 区段，返回 32 KiB 对齐的基址；失败返回 nullptr。
+  [[nodiscard]] uint8_t* new_chunk();
+  [[nodiscard]] bool owns(const void* p) const noexcept;
+  [[nodiscard]] ImmixBlock* block_of(const void* p) const noexcept;
+
+ private:
+  struct Chunk {
+    Chunk* next;
+    void* raw;
+    uint8_t* base;
+    size_t bytes;
+  };
+
+  Allocator* alloc_ = nullptr;
+  Chunk* chunks_ = nullptr;
+};
+
+class ImmixSpace {
+ public:
+  struct Stats {
+    size_t used_bytes = 0;
+    size_t live_bytes = 0;
+    size_t capacity_bytes = 0;
+    uint32_t blocks_total = 0;
+    uint32_t blocks_free = 0;
+    uint32_t blocks_recyclable = 0;
+    uint32_t blocks_full = 0;
+    uint32_t pinned_objects = 0;
+  };
+
+  ImmixSpace() = default;
+  ~ImmixSpace();
+
+  ImmixSpace(const ImmixSpace&) = delete;
+  ImmixSpace& operator=(const ImmixSpace&) = delete;
+
+  void init(Allocator* alloc, uint32_t initial_blocks, uint32_t max_blocks);
+  void destroy();
+
+  // 小型可搬对象分配。size 含 16 B 对象头；不触发 GC。
+  [[nodiscard]] GCObject* allocate(TypeTag tt, size_t size);
+
+  // GC 搬迁目标分配（只从 free Block bump，不复用 collect 集合）。
+  [[nodiscard]] GCObject* allocate_evac(TypeTag tt, size_t size);
+
+  // GC 生命周期。
+  void begin_collection();
+  void sweep(Heap& heap);
+  void finish_collection();
+
+  // 只清运行时标记位（不释放对象）。full GC 收尾对残留 pinned 对象使用。
+  void clear_marks() noexcept;
+
+  // 标记对象占用的全部 Line 为 LIVE（可跨 Line）。
+  void mark_lines(GCObject* obj) noexcept;
+
+  // 统计：本轮被保守扫描钉住的对象数。
+  void note_pinned() noexcept { ++pinned_objects_; }
+
+  // 保守扫描用：验证 p 是否是合法对象（支持内部指针）。
+  [[nodiscard]] GCObject* object_start_for(const void* p) const noexcept;
+
+  [[nodiscard]] bool owns(const void* p) const noexcept { return arena_.owns(p); }
+  [[nodiscard]] ImmixBlock* block_of(const void* p) const noexcept {
+    return arena_.block_of(p);
+  }
+
+  using ObjectFn = void (*)(void* ctx, GCObject* obj);
+  // 遍历本轮 collect 集合（不含 evac 块）内的所有已分配对象。
+  void for_each_collect_object(ObjectFn fn, void* ctx) const;
+  // 遍历全空间所有已分配对象（析构清载荷用）。
+  void for_each_object(ObjectFn fn, void* ctx) const;
+
+  [[nodiscard]] size_t used_bytes() const noexcept { return used_bytes_; }
+  [[nodiscard]] size_t live_bytes() const noexcept { return live_bytes_; }
+  [[nodiscard]] size_t capacity_bytes() const noexcept {
+    return static_cast<size_t>(block_count_) * kBlockBytes;
+  }
+  [[nodiscard]] Stats stats() const;
+
+ private:
+  static void block_init(ImmixBlock* b, uint32_t index) noexcept;
+  static void block_reset_free(ImmixBlock* b) noexcept;
+  static void block_set_alloc_bit(ImmixBlock* b, uint32_t offset) noexcept;
+  static void block_clear_alloc_bit(ImmixBlock* b, uint32_t offset) noexcept;
+  static bool block_has_alloc_bit(const ImmixBlock* b, uint32_t offset) noexcept;
+  static bool block_is_empty(const ImmixBlock* b) noexcept;
+  static bool block_has_free_line(const ImmixBlock* b) noexcept;
+
+  [[nodiscard]] bool grow();
+  [[nodiscard]] ImmixBlock* acquire_block();
+  [[nodiscard]] ImmixBlock* acquire_evac_block();
+  [[nodiscard]] bool find_hole(const ImmixBlock* b, uint32_t need_lines,
+                               uint32_t* start_line, uint32_t* run_lines) const noexcept;
+
+  [[nodiscard]] GCObject* allocate_in(ImmixBlock* b, TypeTag tt, size_t size);
+  void push_free(ImmixBlock* b) noexcept;
+  void push_recyclable(ImmixBlock* b) noexcept;
+  [[nodiscard]] ImmixBlock* pop_free() noexcept;
+  [[nodiscard]] ImmixBlock* pop_recyclable() noexcept;
+
+  BlockArena arena_{nullptr};
+  ImmixBlock* all_head_ = nullptr;
+  ImmixBlock* free_head_ = nullptr;
+  ImmixBlock* recyclable_head_ = nullptr;
+  ImmixBlock* evac_free_head_ = nullptr;  // GC 期间可用于搬迁的空块
+  ImmixBlock* current_ = nullptr;
+  ImmixBlock* evac_current_ = nullptr;
+  uint32_t block_count_ = 0;
+  uint32_t max_blocks_ = 0;
+  size_t used_bytes_ = 0;
+  size_t live_bytes_ = 0;
+  uint32_t pinned_objects_ = 0;
+  bool collecting_ = false;
+};
+
+}  // namespace pyl::mm

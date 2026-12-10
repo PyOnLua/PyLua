@@ -1,0 +1,422 @@
+// pyl::mm —— Heap：Immix 年轻代 + 非移动老年代 + 精确根/保守栈扫描
+// ============================================================================
+// 设计要点（与 docs 下的长跳解决方案文档对齐）：
+//
+//   1. 零非局部跳转
+//      所有错误走 Result<T>/Status 或内部 PylThrown；C 扩展边界在 boundary.h。
+//      信号处理器只置原子标志，safepoint 里走 KeyboardInterrupt 的常规抛出路径。
+//
+//   2. 两类根
+//      · 精确根：RootStack 的 Value 槽、global_roots_、HeapHooks::trace_extra_roots。
+//        允许搬迁：GC 遍历时原地回写槽。
+//      · 保守根：当前线程 C 栈 + 寄存器 + 注册的外部栈区间。
+//        只 Pin、不搬迁、不改写 C 栈；下一轮可搬。
+//
+//   3. Handle 契约
+//      可能触发 GC/重入的 API 一律收 Handle<T>，禁止收裸 T*。
+//      Handle<T> 只能由 Root<T> 构造；要拿裸指针必须持 NoGCGuard；
+//      GC/重入入口在 APICHECK 下断言 no_gc_depth_ == 0。
+//
+//   4. 分配
+//      分配不触发 GC；小对象可搬 → Immix，大对象/非移动 → 老年代。
+//      OOM：ErrorState 挂 MemoryError 后 throw PylThrown。
+// ============================================================================
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+#include <vector>
+
+#include "allocator.h"
+#include "error.h"
+#include "immix.h"
+#include "interrupt.h"
+#include "mm_config.h"
+#include "object.h"
+#include "old_space.h"
+#include "roots.h"
+
+namespace pyl::mm {
+
+// ---------------------------------------------------------------------------
+// 异常种类（由 VM 侧工厂构造真正的异常实例）
+// ---------------------------------------------------------------------------
+enum class ExceptionKind : uint8_t {
+  RuntimeError = 0,
+  TypeError,
+  ValueError,
+  MemoryError,
+  KeyboardInterrupt,
+  SystemExit,
+  AttributeError,
+  KeyError,
+  StopIteration,
+  OSError,
+};
+
+struct HeapConfig {
+  uint32_t initial_blocks = 8;
+  uint32_t max_blocks = 4096;
+  size_t large_object_threshold = kLargeObjectThreshold;
+  size_t minor_threshold_bytes = 256u * 1024u;
+  uint32_t promote_after_minors = kPromoteAfterMinors;
+  bool conservative_stack = true;
+  bool zero_on_alloc = true;
+};
+
+struct HeapHooks {
+  void* user = nullptr;
+
+  // VM 的额外精确根（ABI 句柄表、模块表、异常单例等）。
+  void (*trace_extra_roots)(void* user, SlotVisitor& visitor) = nullptr;
+
+  // 构造异常实例。返回 GC 对象 Value；返回 VAL_NONE 表示无工厂（仍会抛）。
+  Value (*make_exception)(void* user, ExceptionKind kind, const char* message) = nullptr;
+
+  // 终结器/弱引用回调（在 GC 收尾、无裸指针窗口内调用）。
+  void (*on_finalize)(void* user, Value obj) = nullptr;
+  void (*on_weak_clear)(void* user, Value* slot) = nullptr;
+};
+
+struct HeapStats {
+  size_t young_used = 0;
+  size_t young_live = 0;
+  size_t young_capacity = 0;
+  size_t old_bytes = 0;
+  size_t roots = 0;
+  size_t moved_bytes = 0;
+  size_t promoted_bytes = 0;
+  uint32_t blocks_total = 0;
+  uint32_t blocks_free = 0;
+  uint32_t blocks_recyclable = 0;
+  uint32_t blocks_full = 0;
+  uint32_t pinned_objects = 0;
+  uint32_t minor_count = 0;
+  uint32_t major_count = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Heap
+// ---------------------------------------------------------------------------
+class Heap {
+ public:
+  explicit Heap(const Allocator& alloc = default_allocator(),
+                const HeapConfig& cfg = HeapConfig{});
+  ~Heap();
+
+  Heap(const Heap&) = delete;
+  Heap& operator=(const Heap&) = delete;
+
+  // ---- 类型注册 ----
+  void register_type(TypeTag tt, const TypeDescriptor& desc) noexcept;
+  [[nodiscard]] const TypeDescriptor& type_of(TypeTag tt) const noexcept;
+  [[nodiscard]] const TypeDescriptor* type_table() const noexcept { return types_; }
+
+  // ---- 分配 ----
+  // 不触发 GC；返回对象已清零、对象头已初始化。
+  // OOM 时 ErrorState 挂 MemoryError 并 throw PylThrown。
+  [[nodiscard]] GCObject* allocate(TypeTag tt, size_t size);
+  [[nodiscard]] GCObject* allocate_old(TypeTag tt, size_t size);
+
+  // ---- 根 ----
+  [[nodiscard]] RootStack& roots() noexcept { return roots_; }
+  [[nodiscard]] const RootStack& roots() const noexcept { return roots_; }
+  [[nodiscard]] uint32_t push_root(Value v);
+  void pop_roots_to(uint32_t watermark) noexcept { roots_.truncate(watermark); }
+
+  void add_global_root(Value* slot);
+  void add_conservative_range(void* lo, void* hi);
+
+  // ---- 安全点 / 收集 ----
+  void safepoint();
+  void collect_minor(bool promote_all = false);
+  void collect_full();
+
+  // ---- 写屏障 ----
+  // 老对象写入年轻对象时登记记忆集；必须通过本函数写槽。
+  void write_barrier(GCObject* holder, Value* slot, Value value);
+
+  // ---- GC 内部使用（也供保守扫描调用） ----
+  [[nodiscard]] bool try_pin_conservative(uintptr_t word) noexcept;
+  void mark_value(Value* slot);
+  void mark_object_slot(GCObject** slot);
+  void mark_object(GCObject* obj);
+  void note_weak_slot(Value* slot);
+
+  // ---- 错误 ----
+  [[nodiscard]] ErrorState& errors() noexcept { return errors_; }
+  [[nodiscard]] const ErrorState& errors() const noexcept { return errors_; }
+  [[nodiscard]] Value make_exception(ExceptionKind kind, const char* message);
+  [[noreturn]] void raise_memory_error(size_t size);
+  [[noreturn]] void raise_keyboard_interrupt();
+
+  // ---- hooks / 配置 / 统计 ----
+  void set_hooks(const HeapHooks& hooks) noexcept { hooks_ = hooks; }
+  [[nodiscard]] const HeapHooks& hooks() const noexcept { return hooks_; }
+  [[nodiscard]] const HeapConfig& config() const noexcept { return cfg_; }
+  [[nodiscard]] const Allocator& allocator() const noexcept { return alloc_; }
+  [[nodiscard]] HeapStats stats() const;
+
+  [[nodiscard]] bool is_young(const void* p) const noexcept { return young_.owns(p); }
+  [[nodiscard]] bool is_old(const GCObject* o) const noexcept {
+    return o && (o->flags & GC_OLD) != 0;
+  }
+
+  // APICHECK：NoGCGuard 计数。
+  void enter_no_gc() noexcept {
+#ifdef PYLUA_APICHECK
+    ++no_gc_depth_;
+#endif
+  }
+  void leave_no_gc() noexcept {
+#ifdef PYLUA_APICHECK
+    if (no_gc_depth_ > 0) --no_gc_depth_;
+#endif
+  }
+  void assert_gc_allowed(const char* site) const;
+
+ private:
+  enum class Phase : uint8_t { Idle, MinorMark, MajorMark };
+
+  struct ConservativeRange {
+    void* lo;
+    void* hi;
+  };
+
+  [[nodiscard]] GCObject* allocate_young(TypeTag tt, size_t size);
+  [[nodiscard]] GCObject* evacuate(GCObject* obj);
+  [[nodiscard]] GCObject* resurrect_finalizer(GCObject* obj);
+  void trace_roots();
+  void trace_remembered();
+  void filter_remembered();
+  void resurrect_old_finalizers();
+  void trace_object(GCObject* obj);
+  void propagate();
+  void process_weak_slots();
+  void drain_finalizers();
+  [[nodiscard]] bool holder_has_young_child(GCObject* holder);
+
+  static void visit_value_cb(void* ctx, Value* slot);
+  static void visit_object_cb(void* ctx, GCObject** slot);
+  static void finalizer_scan_cb(void* ctx, GCObject* obj);
+  static void major_mark_young_cb(void* ctx, GCObject* obj);
+  static void destroy_young_cb(void* ctx, GCObject* obj);
+
+  Allocator alloc_;
+  HeapConfig cfg_;
+  TypeDescriptor types_[kTypeCount];
+
+  RootStack roots_;
+  ImmixSpace young_;
+  OldSpace old_;
+
+  std::vector<Value*> global_roots_;
+  std::vector<ConservativeRange> conservative_ranges_;
+
+  std::vector<GCObject*> gray_;
+  std::vector<GCObject*> remembered_;
+  std::vector<GCObject*> promoted_this_minor_;
+  std::vector<Value*> weak_slots_;
+  std::vector<Value> final_queue_;
+
+  ErrorState errors_;
+  HeapHooks hooks_;
+
+  Phase phase_ = Phase::Idle;
+  bool in_gc_ = false;
+  bool promote_all_ = false;
+  bool in_minor_ = false;
+
+  size_t minor_threshold_ = 256u * 1024u;
+  size_t moved_bytes_ = 0;
+  size_t promoted_bytes_ = 0;
+  uint32_t minor_count_ = 0;
+  uint32_t major_count_ = 0;
+  uint32_t no_gc_depth_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// NoGCGuard：解包裸指针的唯一通行证
+// ---------------------------------------------------------------------------
+// Release：空类，零开销。
+// APICHECK：构造/析构增减 Heap::no_gc_depth_；GC/重入入口断言为 0。
+class NoGCGuard {
+ public:
+  explicit NoGCGuard(Heap& heap) noexcept;
+  ~NoGCGuard();
+
+  NoGCGuard(const NoGCGuard&) = delete;
+  NoGCGuard& operator=(const NoGCGuard&) = delete;
+
+ private:
+#if defined(PYLUA_APICHECK)
+  Heap* heap_ = nullptr;
+#endif
+};
+
+// ---------------------------------------------------------------------------
+// Root<T>：RAII 根槽
+// ---------------------------------------------------------------------------
+template <class T>
+class Handle;
+
+template <class T>
+class Root {
+  static_assert(std::is_base_of_v<GCObject, T>,
+                "Root<T> 的 T 必须是 GCObject 派生类型");
+
+ public:
+  Root(Heap& heap, T* obj) : heap_(&heap) { init(v_ptrv(obj)); }
+  explicit Root(Heap& heap, Value v) : heap_(&heap) { init(v); }
+  ~Root() { reset(); }
+
+  Root(const Root&) = delete;
+  Root& operator=(const Root&) = delete;
+
+  Root(Root&& other) noexcept
+      : heap_(other.heap_), idx_(other.idx_) {
+    other.heap_ = nullptr;
+    other.idx_ = kNoRootIndex;
+  }
+  Root& operator=(Root&& other) noexcept {
+    if (this != &other) {
+      reset();
+      heap_ = other.heap_;
+      idx_ = other.idx_;
+      other.heap_ = nullptr;
+      other.idx_ = kNoRootIndex;
+    }
+    return *this;
+  }
+
+  [[nodiscard]] Handle<T> handle() const noexcept;
+  [[nodiscard]] Value value() const noexcept {
+    return heap_ && idx_ != kNoRootIndex ? heap_->roots().get(idx_) : VAL_NONE;
+  }
+  void set(Value v) noexcept {
+    if (heap_ && idx_ != kNoRootIndex) heap_->roots().set(idx_, v);
+  }
+  void set(T* obj) noexcept { set(v_ptrv(obj)); }
+
+  [[nodiscard]] T* raw(const NoGCGuard&) const noexcept {
+    return static_cast<T*>(v_ptr(value()));
+  }
+
+  [[nodiscard]] RootStack* roots_ptr() const noexcept {
+    return heap_ ? &heap_->roots() : nullptr;
+  }
+  [[nodiscard]] uint32_t index() const noexcept { return idx_; }
+
+ private:
+  void init(Value v) { idx_ = heap_->push_root(v); }
+
+  void reset() noexcept {
+    if (!heap_ || idx_ == kNoRootIndex) return;
+    RootStack& r = heap_->roots();
+    if (idx_ + 1 == r.size()) {
+      r.truncate(idx_);
+    } else {
+      // 非栈顶销毁：留洞，避免破坏其它 Root 的槽。
+      r.set(idx_, VAL_NONE);
+    }
+    heap_ = nullptr;
+    idx_ = kNoRootIndex;
+  }
+
+  Heap* heap_ = nullptr;
+  uint32_t idx_ = kNoRootIndex;
+};
+
+// ---------------------------------------------------------------------------
+// Handle<T>：只读句柄，只能由 Root<T> 构造
+// ---------------------------------------------------------------------------
+template <class T>
+class Handle {
+  static_assert(std::is_base_of_v<GCObject, T>,
+                "Handle<T> 的 T 必须是 GCObject 派生类型");
+
+ public:
+  Handle(const Root<T>& root) noexcept
+      : roots_(root.roots_ptr()), idx_(root.index()) {}
+
+  Handle(const Handle&) = default;
+  Handle& operator=(const Handle&) = default;
+
+  // 禁止从裸指针隐式/显式构造：必须先有 Root<T>。
+  Handle(T*) = delete;
+  Handle& operator=(T*) = delete;
+
+  [[nodiscard]] Value value() const noexcept {
+    return roots_ ? roots_->get(idx_) : VAL_NONE;
+  }
+
+  // 解包裸指针必须出示 NoGCGuard。每次调用都从槽重新读取最新地址。
+  [[nodiscard]] T* raw(const NoGCGuard&) const noexcept {
+    return static_cast<T*>(v_ptr(value()));
+  }
+
+  [[nodiscard]] uint32_t index() const noexcept { return idx_; }
+
+ private:
+  RootStack* roots_ = nullptr;
+  uint32_t idx_ = kNoRootIndex;
+};
+
+// ---------------------------------------------------------------------------
+// RootScope：水位批量管理
+// ---------------------------------------------------------------------------
+class RootScope {
+ public:
+  explicit RootScope(Heap& heap) noexcept
+      : heap_(&heap), wm_(heap.roots().watermark()) {}
+  ~RootScope() {
+    if (heap_) heap_->roots().truncate(wm_);
+  }
+
+  RootScope(const RootScope&) = delete;
+  RootScope& operator=(const RootScope&) = delete;
+
+  [[nodiscard]] uint32_t watermark() const noexcept { return wm_; }
+
+  [[nodiscard]] uint32_t pin(Value v) { return heap_->push_root(v); }
+  void set(uint32_t idx, Value v) noexcept { heap_->roots().set(idx, v); }
+  [[nodiscard]] Value get(uint32_t idx) const noexcept { return heap_->roots().get(idx); }
+
+  template <class T>
+  [[nodiscard]] Root<T> root(T* obj) {
+    return Root<T>(*heap_, obj);
+  }
+  [[nodiscard]] Root<GCObject> root(Value v) {
+    return Root<GCObject>(*heap_, v);
+  }
+
+ private:
+  Heap* heap_;
+  uint32_t wm_;
+};
+
+// ---------------------------------------------------------------------------
+// 内联定义（依赖 Heap 完整类型）
+// ---------------------------------------------------------------------------
+inline NoGCGuard::NoGCGuard(Heap& heap) noexcept {
+#if defined(PYLUA_APICHECK)
+  heap_ = &heap;
+  heap.enter_no_gc();
+#else
+  (void)heap;
+#endif
+}
+
+inline NoGCGuard::~NoGCGuard() {
+#if defined(PYLUA_APICHECK)
+  if (heap_) heap_->leave_no_gc();
+#endif
+}
+
+template <class T>
+Handle<T> Root<T>::handle() const noexcept {
+  return Handle<T>(*this);
+}
+
+}  // namespace pyl::mm
