@@ -3,7 +3,7 @@
 #   + 嵌入分发双形态：build/libpylua.a（静态）/ build/pylua.dll|libpylua.so（动态）
 #   + build/embed-kit/（第三方头件包：include/{pyl.h,host/*} + lib/*）
 #   + 嵌入示例门禁（examples/*.cpp 编译运行）
-# 用法：./build.sh [release|debug|apicheck|trace] [embed]（embed = 内嵌标准库，见下方「内嵌标准库」段）
+# 用法：./build.sh [release|debug|apicheck|trace|check|mm|mm-apicheck] [embed]（embed = 内嵌标准库，见下方「内嵌标准库」段）
 # 依赖：yyjson 0.13.0 + miniz 3.1.2 + libmpdec 2.5.1（vendored，构建期校验；见 third_party/*/README.md）
 # 可选：MIMALLOC=1 编 mimalloc 3.7.2 为独立覆盖库并链接（全进程 malloc/free + C++ new/delete）
 # 可选：PIL=all 强制重生成全部 .pil；PIL=_ctypes,testext 只强制点名目标（逗号分隔、无空格）。
@@ -19,19 +19,19 @@ cd "$(dirname "$0")"
 
 CXX="${CXX:-g++}"
 CC_="${CC:-gcc}"
-MODE="${1:-release}"   # release | debug | apicheck | trace
+MODE="${1:-release}"   # release | debug | apicheck | trace | check | mm | mm-apicheck
 EMBED="${2:-}"         # embed = 内嵌标准库；缺省空 = 纯文件装载（缺省形态）
 MIMALLOC="${MIMALLOC:-0}"  # 1 = 启用 mimalloc 3.7.2 全进程分配器覆盖（third_party/mimalloc）
 case "$MIMALLOC" in
   0|1) ;;
-  *) echo "usage: MIMALLOC=0|1 ./build.sh [release|debug|apicheck|trace|check] [embed]" >&2; exit 1 ;;
+  *) echo "usage: MIMALLOC=0|1 ./build.sh [release|debug|apicheck|trace|check|mm|mm-apicheck] [embed]" >&2; exit 1 ;;
 esac
 case "$MODE" in
-  release|debug|apicheck|trace|check) ;;
-  *) echo "usage: ./build.sh [release|debug|apicheck|trace|check] [embed]" >&2; exit 1 ;;
+  release|debug|apicheck|trace|check|mm|mm-apicheck) ;;
+  *) echo "usage: ./build.sh [release|debug|apicheck|trace|check|mm|mm-apicheck] [embed]" >&2; exit 1 ;;
 esac
 if [ -n "$3" ] || { [ -n "$EMBED" ] && [ "$EMBED" != "embed" ]; }; then
-  echo "usage: ./build.sh [release|debug|apicheck|trace|check] [embed]" >&2; exit 1
+  echo "usage: ./build.sh [release|debug|apicheck|trace|check|mm|mm-apicheck] [embed]" >&2; exit 1
 fi
 
 # ---- .pil 增量生成策略（2026-12-09）----
@@ -103,6 +103,24 @@ CXXFLAGS="-std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-paramet
 # 🔴 勿把 third_party/libmpdec 加进 INC：其内部头 io.h 与 CRT <io.h> 同名互撞
 #（gc.cpp 的 _write 曾被遮蔽）——decimal 侧经相对路径引 mpdecimal.h（decimal_internal.h）
 INC="-Isrc -Ithird_party/yyjson -Ithird_party/miniz"
+
+# ---- 下一代内存子系统 M0 门禁（./build.sh mm | ./build.sh mm-apicheck）----
+# 只编 src/mm + tests/mm_smoke.cpp，启用异常（-fexceptions），不触碰 pylua_core。
+if [ "$MODE" = "mm" ] || [ "$MODE" = "mm-apicheck" ]; then
+  MM_OPT="-O1 -g"
+  [ "$MODE" = "mm-apicheck" ] && MM_OPT="$MM_OPT -DPYLUA_APICHECK"
+  MM_CXXFLAGS="-std=c++20 -fexceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter $MM_OPT"
+  MM_LIBS=""
+  case "$("$CC_" -dumpmachine)" in
+    *mingw*|*windows*) ;;
+    *) MM_LIBS="-lpthread" ;;
+  esac
+  mkdir -p build
+  "$CXX" $MM_CXXFLAGS -Isrc -Isrc/mm tests/mm_smoke.cpp src/mm/*.cpp -o build/mm_smoke.exe $MM_LIBS
+  ./build/mm_smoke.exe
+  echo "== OK: mm smoke ($MODE) =="
+  exit 0
+fi
 # 内置 C 库（yyjson/miniz/libmpdec）与核心同链 mimalloc：它们有名为 malloc/free/realloc
 # 的结构体成员，不能用上游函数宏；用 C 适配头保留 _aligned_*/_msize 改写，标准五个标识符
 # 交给链接期适配 TU（仍走 mimalloc，并保留外来 CRT 指针回落）。

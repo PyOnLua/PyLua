@@ -118,6 +118,31 @@ else()
   target_compile_options(pylua_core PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter)
 endif()
 
+# ---- 下一代内存子系统（src/mm）：独立目标，启用异常；暂不接入 pylua_core ----
+# 对应 docs 的长跳解决方案：PylThrown/Result、Immix、保守 Pinning。
+# 旧 pylua_core 保持 -fno-exceptions；两边互不影响。
+file(GLOB_RECURSE PYL_MM_SRC CONFIGURE_DEPENDS src/mm/*.cpp)
+add_library(pylua_mm STATIC ${PYL_MM_SRC})
+target_include_directories(pylua_mm PUBLIC ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(pylua_mm PUBLIC cxx_std_20)
+if(NOT WIN32)
+  find_package(Threads REQUIRED)
+  target_link_libraries(pylua_mm PUBLIC Threads::Threads)
+endif()
+if(MSVC)
+  target_compile_options(pylua_mm PRIVATE /utf-8 /GR- /W4 /EHsc)
+else()
+  target_compile_options(pylua_mm PRIVATE -fexceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter)
+endif()
+
+add_executable(mm_smoke tests/mm_smoke.cpp)
+target_link_libraries(mm_smoke PRIVATE pylua_mm)
+if(MSVC)
+  target_compile_options(mm_smoke PRIVATE /utf-8 /GR- /EHsc)
+else()
+  target_compile_options(mm_smoke PRIVATE -fexceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter)
+endif()
+
 add_executable(pylua cli/pylua_main.cpp)
 add_executable(pyluac cli/pyluac_main.cpp)
 add_executable(pyltests tests/test_all.cpp)
