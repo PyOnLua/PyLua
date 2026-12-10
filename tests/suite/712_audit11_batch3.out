@@ -17,4 +17,9 @@ utime int TypeError
 utime len TypeError
 fspec != parsed
 m10 ok
+del read: NameError
+double del NameError
+del restore: 2
+del arg NameError
+del capture: NameError
 done

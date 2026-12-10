@@ -200,7 +200,7 @@ void gc_apicheck_value(VM& vm, Value v, const char* where, const void* slot) {
                       (unsigned)(vs - co->roots));
             else {
               bool lp_hit = false;
-              for (LocalPin* lp = vm.local_pins; lp; lp = lp->next)
+              for (PinNode* lp = vm.local_pins; lp; lp = lp->next)
                 if (lp->p == vs) {
                   fprintf(stderr, "[apicheck]   slot is LocalPin local %p\n", (void*)vs);
                   lp_hit = true;
@@ -1094,7 +1094,7 @@ static void gc_mark_roots(VM& vm, bool minor) {
   gc_mark_abi_handles(vm);
   // LocalPin：native/host 栈局部 Value 的自动搬迁根。单线程侵入链；gc_mark_value 直接
   // 写回局部变量，调用方无需 .get()。longjmp 落点已按水位摘除被抛弃帧的节点。
-  for (LocalPin* lp = vm.local_pins; lp; lp = lp->next)
+  for (PinNode* lp = vm.local_pins; lp; lp = lp->next)
     if (lp->p) gc_mark_value(vm, lp->p);
   // aio_post 跨线程队列：payload 由宿主队列自持有根（锁内纯枚举，回调只置灰）
   pyl_aio_mark_posts(vm, gc_mark_posts_cb, &vm);
