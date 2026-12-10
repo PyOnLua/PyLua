@@ -402,6 +402,9 @@ static inline Value host_try_call(VM& vm, F&& fn) {
   bool caught = false;
   try {
     return fn();
+  } catch (const PylThrown&) {
+    // VM 已挂起脚本异常（类型信息在 vm.err），不得再包装成 RuntimeError。
+    throw;
   } catch (const std::exception& e) {
     std::snprintf(ebuf, sizeof(ebuf), "%s", e.what());
     caught = true;
@@ -778,6 +781,9 @@ class Engine {
     }
     vm.recover = &jb;
     bool ok = false;
+#if defined(PYLUA_CPP_THROW)
+    try {
+#endif
     do {
       Value f = global_of(module, fn);
       if (f == VAL_NONE) {
@@ -793,6 +799,18 @@ class Engine {
       }
       ok = guarded_from(*vm_, r, out);
     } while (0);
+#if defined(PYLUA_CPP_THROW)
+    } catch (const PylThrown&) {
+      pyl_gc_pause_land(vm, pause_d0);
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                       localpin_n0);
+      Value errv = vm.err;
+      PinGuard perr(vm, errv);
+      vm.err_pending = 0;
+      last_error_ = exc_text(vm, errv);
+      return false;
+    }
+#endif
     vm.recover = saved;
     vm.err_pending = 0;
     return ok;
@@ -852,6 +870,9 @@ class Engine {
     }
     vm.recover = &jb;
     bool ok = false;
+#if defined(PYLUA_CPP_THROW)
+    try {
+#endif
     do {
       Value runf = asyncio_run_fn();
       if (runf == VAL_NONE) {
@@ -883,6 +904,18 @@ class Engine {
       }
       ok = guarded_from(*vm_, r, out);
     } while (0);
+#if defined(PYLUA_CPP_THROW)
+    } catch (const PylThrown&) {
+      pyl_gc_pause_land(vm, pause_d0);
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                       localpin_n0);
+      Value errv = vm.err;
+      PinGuard perr(vm, errv);
+      vm.err_pending = 0;
+      last_error_ = exc_text(vm, errv);
+      return false;
+    }
+#endif
     vm.recover = saved;
     vm.err_pending = 0;
     return ok;
@@ -1120,7 +1153,27 @@ class Engine {
       return false;
     }
     vm.recover = &jb;
+#if defined(PYLUA_CPP_THROW)
+    try {
+#endif
     *out = Conv<Ret>::from(vm, r);
+#if defined(PYLUA_CPP_THROW)
+    } catch (const PylThrown&) {
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                       localpin_n0);
+      rpin.dismiss();  // 落点已把 rpin 槽随水位作废：析构不得再 unpin 陈旧槽
+      vm.err_pending = 0;
+      if (format_err) {
+        if (v_is_ptr(vm.mem_err) && vm.err == vm.mem_err) {
+          last_error_ = "MemoryError: out of memory";
+        } else {
+          last_error_ = exc_text(vm, vm.err);
+        }
+      }
+      pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");
+      return false;
+    }
+#endif
     vm.recover = saved;
     vm.err_pending = 0;  // 防残留污染后续调用（同 pcall）
     pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");

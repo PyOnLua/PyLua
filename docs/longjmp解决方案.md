@@ -7,24 +7,6 @@
 
 ---
 
-### 一、数据结构层：彻底消灭“栈上侵入式链表”（最小改动、立竿见影）
-
-**核心原则**：绝不把任何跨帧维护的节点（`prev`/`next`）放在 C 栈上，也不在 `longjmp` 落点解引用任何被跳过的栈内存。
-
-#### 方案 A：VM 自管分块句柄池（Chunked Handle Arena，类似 V8 `HandleScope` / `Local<T>`）
-PyOnLua 已有 `co->roots`（`PinGuard`），当初另起炉灶做 `LocalPin` 主要是为了“GC 搬迁后自动更新局部变量，免去每次 `p.get()`”。其实不需要把 `Value` 放 C 栈上再挂 `&local`：
-- 在 VM 侧维护一个**定长分块数组**（例如每块 256 个 `Value` 的 `Chunk` 链表，扩容只追加新块，**永不 `realloc` 搬移旧块**）。
-- C++ 局部变量不再存 `Value` 本体，而是持有一个轻量的 **`Handle<T>`（内部就是一个永不失效的 `Value* slot`）**，通过 `h->field` 或 `h.get()` 直接解引用读取。
-- **彻底根治的原因**：
-  1. `longjmp` 落点只需要**一条整数/游标赋值**（`vm.handle_top = saved_top`），**O(1) 且零解引用**，永远不会触碰已退栈的 C 栈帧。
-  2. GC 搬迁时只扫描分块数组原地写回 `Value`，`Handle<T>` 永远指向最新对象，同时消灭“C 栈值与根表不同步”的问题。
-  3. 甚至完全消灭了“VM 持有指向 C 栈的裸指针”这个危险概念（哪怕正常路径忘了析构，也不会把悬垂栈地址留给 GC）。
-
-#### 方案 B（过渡折中）：外部线性栈存 `Value**`
-如果短期内想保留 `LocalPin(vm, val)` 的 API 形态，把侵入式双向链表 `PinNode` 改为 VM 堆上的动态数组 `Value** local_pins`。落点只需 `vm.local_pin_n = mark;`（同样零解引用死栈帧）。但它仍保留了“指向 C 栈的指针”这一隐患，不如方案 A 彻底。
-
----
-
 ### 二、异常机制层：彻底淘汰 `setjmp/longjmp`（根治所有 RAII 泄漏与水位线失步）
 
 只要内核还用 `setjmp/longjmp`，`CxxGuard` 漏挂、C 资源泄漏、状态计数器（如 `in_fetch`、`mon->in_cb_mask`）回滚遗漏就会持续复发。根本解法有两条路线：
@@ -623,16 +605,8 @@ Immix 把堆内存划成严格对齐的两级结构：
 
 ---
 
-### 1. 分阶段落地路线（避免“大重构泥潭”）
-切忌把多个底层架构改动揉在同一个分支里一起做，建议拆成 4 个可独立合入、每步都能跑通全量测试的里程碑：
-1. **M1（先止血）**：先修掉本次 P0 单点高危缺陷（`pyl_localpin_land` 改存 `head0` 零解引用、`memoryview.cast`、`array_mod`、`subprocess.pyl`、`mariadb/_sql.pyl`、`_ctypes`/`_expat`/`_mariadb`），保证主干立即可用安全。
-2. **M2（换年轻代）**：只把 Semispace Nursery 替换为 **Immix + 保守 C 栈 Pinning**；先保留 `LocalPin` 跑通全量测试与 `APICHECK`，稳住后再整套删除 `LocalPin`/`PinNode`，并放开 `T_STR` 等剩余类型的搬迁。
-3. **M3（淘汰 `longjmp`）**：`pylua_core` 统一启用异常（保持 `-fno-rtti`），`pyl_throw` 改 `throw PylThrown{}`，`loadlib.cpp` 升 ABI v9 在 C 边界转错误码，随后删除 `CxxGuard` / `JmpCleanup` / `pyl_land_recover`。
-4. **M4（测试与安全基线固化）**：接入重入对抗测试与 Sanitizer/Fuzzing。
-
----
-
 ### 2. 用“两阶段写法”根治 Immix 管不到的重入突变 / TOCTOU
+
 本次审计中，`array_mod.cpp`、`m_mv_cast`/`m_mv_index`、`sqlite3`/`mariadb`/`psycopg` 的重入 Bug 都不是 GC 搬迁导致的，而是**“先检查状态/取裸缓冲指针 → 中间触发了 Python 回调 → 回来继续用旧状态/旧指针”**。
 
 建议在 C/C++ 原生方法里定一条简单统一的编码规范——**阶段分离（Parse-then-Commit）**：

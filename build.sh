@@ -99,7 +99,8 @@ if [ "$MODE" = "check" ]; then  # 静态检查档（2026-11-23 计划 L4）：�
   fi
   exit 0
 fi
-CXXFLAGS="-std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter -Wno-maybe-uninitialized -Wno-clobbered -Wno-unused-function $OPT"
+# M1 新轨：内核统一启用 C++ 异常，pyl_throw 走 PylThrown（不再提供旧 longjmp 运行档）。
+CXXFLAGS="-std=c++20 -fexceptions -DPYLUA_CPP_THROW=1 -fno-rtti -Wall -Wextra -Wno-unused-parameter -Wno-maybe-uninitialized -Wno-clobbered -Wno-unused-function $OPT"
 # 🔴 勿把 third_party/libmpdec 加进 INC：其内部头 io.h 与 CRT <io.h> 同名互撞
 #（gc.cpp 的 _write 曾被遮蔽）——decimal 侧经相对路径引 mpdecimal.h（decimal_internal.h）
 INC="-Isrc -Ithird_party/yyjson -Ithird_party/miniz"

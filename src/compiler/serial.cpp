@@ -706,6 +706,9 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
     pyl_throw(vm, vm.err);  // 先解冻再重抛（非返回 unwind）
   }
   vm.recover = &dz_jb;
+#if defined(PYLUA_CPP_THROW)
+  try {
+#endif
   std::vector<uint8_t> body;  // 明文 proto 流（本层落点清理）
   CxxGuard<std::vector<uint8_t>> gbody(vm, &body);
   bool body_ok = true;
@@ -770,6 +773,16 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
   vm.recover = dz_saved;
   vm.gc.freeze--;
   return p;
+#if defined(PYLUA_CPP_THROW)
+  } catch (const PylThrown&) {
+    pyl_gc_pause_land(vm, pause_d0);
+    pyl_sb_cleanup(vm, &dz_jb);
+    pyl_cxx_cleanup(vm, &dz_jb);
+    vm.recover = dz_saved;
+    vm.gc.freeze--;
+    throw;
+  }
+#endif
 }
 
 Proto* pyl_deserialize(VM& vm, const char* path) {
@@ -800,11 +813,23 @@ Proto* pyl_deserialize(VM& vm, const char* path) {
     pyl_throw(vm, vm.err);
   }
   vm.recover = &jb;
+#if defined(PYLUA_CPP_THROW)
+  try {
+#endif
   Proto* p = pyl_deserialize_buf(vm, buf, (size_t)sz, path);
   vm.recover = saved;
   free(buf);
   buf = nullptr;  // R12：规范 §8 释放后置空
   return p;
+#if defined(PYLUA_CPP_THROW)
+  } catch (const PylThrown&) {
+    pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                     localpin_n0);
+    free(buf);
+    buf = nullptr;
+    throw;
+  }
+#endif
 }
 
 }  // namespace pyl

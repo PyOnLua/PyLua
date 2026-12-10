@@ -264,7 +264,7 @@ jmp_buf* pyl_set_fatal_anchor(jmp_buf* b) {
 }
 
 // 投递尾段（pyl_throw / pyl_throw_oom 共用）：有恢复点则 longjmp
-[[noreturn]] static void throw_deliver(VM& vm) {
+[[maybe_unused]] [[noreturn]] static void throw_deliver(VM& vm) {
   if (vm.recover) longjmp(*vm.recover, 1);
   // 装载期守护锚：bootstrap/编译窗无 execute 帧的致命上抛（OOM 为主）——本线程设锚则转干净致命错
   if (pyl_g_fatal_anchor) longjmp(*pyl_g_fatal_anchor, 1);
@@ -282,10 +282,18 @@ jmp_buf* pyl_set_fatal_anchor(jmp_buf* b) {
   // 反例（旧实现只在落点清理）：落点函数自身的调用（析构器/free/getenv…）会压在死栈上，
   // 把同样躺在死栈里的其余 JmpCleanup 节点的 fn/next 冲掉——先析构的节点毁掉后一个节点，
   // 下一次 call *(%rbx) 即跳垃圾地址（threads_oom + prelude RawBufOwner 的 0xC0000005 即此）。
+#if !defined(PYLUA_CPP_THROW)
+  // C++ 异常路径不能在这里手工析构：CxxGuard 的析构器会在栈展开时自动执行，
+  // 提前跑清理链会造成同一对象二次析构。
   if (vm.recover) {
     pyl_cxx_cleanup(vm, vm.recover);
     pyl_sb_cleanup(vm, vm.recover);
   }
+#else
+  // StrBuf 没有 RAII 释放：SbGuard 只负责从活动链摘除，缓冲由 pyl_sb_cleanup 释放。
+  // 必须在抛出点、栈帧尚未死亡时清理；否则展开后活动链上会留下已退栈的 StrBuf。
+  if (vm.recover) pyl_sb_cleanup(vm, vm.recover);
+#endif
   // 隐式 __context__：exc_linked/exc_link 可经用户 __setattr__ 重入并搬迁异常实例——
   // vm.err 是根，每步之后从根槽重载（审计-11 M5）。
   Value excv = vm.err;
@@ -303,7 +311,11 @@ jmp_buf* pyl_set_fatal_anchor(jmp_buf* b) {
     if (tn > 0) _write(2, tb, sizeof(tb));
   }
 #endif
+#if defined(PYLUA_CPP_THROW)
+  throw PylThrown{};
+#else
   throw_deliver(vm);
+#endif
 }
 
 // 预置 MemoryError 单例直抛：零分配——硬 OOM 下不再因异常对象建不出来而 abort，脚本可 except。
@@ -2823,6 +2835,9 @@ enter_loop:;
 #define SYNC() do { ci = vm.co->ci; base = ci->base; proto = ci->proto; } while (0)
 
   for (;;) {
+#if defined(PYLUA_CPP_THROW)
+    try {
+#endif
     Instruction inst = *pc;
     ci->saved_pc = pc + 1;
     Op op = (Op)(inst & 0x7F);
@@ -5178,6 +5193,32 @@ enter_loop:;
       pyl_error(vm, EXC_RUNTIME, "invalid opcode %d", (int)op);
     }  // switch
 #endif
+#if defined(PYLUA_CPP_THROW)
+    } catch (const PylThrown&) {
+      // C++ 栈展开已析构 CxxGuard/StrBuf/LocalPin/GcPause；这里只做 VM 状态收口。
+      // 保留旧落点的清理调用：对已注销/已摘链的对象是幂等的，对尚无 RAII 的裸登记是兜底。
+      pyl_localpin_land(vm, localpin_n0);
+      pyl_gc_pause_land(vm, pause_depth0);
+      if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
+      pyl_sb_cleanup(vm, &rec);
+      pyl_cxx_cleanup(vm, &rec);
+      mon_raise_landing(vm);
+      if (vm.co == entry_co) vm.co->roots_n = roots_n0;
+      else if (vm.inl_top && vm.inl_top->gen == vm.co)
+        vm.co->roots_n = vm.inl_top->gen_roots_n0;
+      if (unwind_find(vm, entry_ci, &ci, &base, &proto, &pc)) {
+        ext = 0;  // 处理器入口：EXTEND 累积作废
+        continue;
+      }
+      vm.inl_n = inl_n0;
+      vm.inl_top = inl_top0;
+      vm.resume_top = resume_top0;
+      vm.recover = saved_recover;
+      vm.err_pending = 1;
+      pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
+      return vm.err;
+    }
+#endif
   }  // for
 #undef R
 #undef SYNC
@@ -5303,7 +5344,17 @@ int pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out) {
                       localpin_n0);
   }
   vm.recover = &jb;
+#if defined(PYLUA_CPP_THROW)
+  try {
+#endif
   *out = pyl_call_kw(vm, f, args, nargs, nullptr);
+#if defined(PYLUA_CPP_THROW)
+  } catch (const PylThrown&) {
+    if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
+    return pcall_land(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, out,
+                      pause_depth0, localpin_n0);
+  }
+#endif
   vm.recover = saved;
   vm.err_pending = 0;
   pyl_gc_pause_exit_check(vm, pause_depth0, "pyl_pcall");
@@ -5327,7 +5378,17 @@ int pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out) {
                       localpin_n0);
   }
   vm.recover = &jb;
+#if defined(PYLUA_CPP_THROW)
+  try {
+#endif
   fn(vm, ud);  // 精确根：fn 内的临时根由调用方 native 帧 / 宿主 HandleScope 收口
+#if defined(PYLUA_CPP_THROW)
+  } catch (const PylThrown&) {
+    if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
+    return pcall_land(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, out,
+                      pause_depth0, localpin_n0);
+  }
+#endif
   vm.recover = saved;
   vm.err_pending = 0;
   pyl_gc_pause_exit_check(vm, pause_depth0, "pyl_pcall_native");
@@ -5449,6 +5510,8 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
 
   uint32_t localpin_n0 = vm.local_pin_n;  // yield 落点：生成器内被抛弃帧的 LocalPin 摘链
   uint16_t exec_d0 = vm.gc.exec_depth;
+  jmp_buf* const saved_recover_resume = vm.recover;
+  uint32_t const pause_depth_resume = vm.pause_n;
   if (setjmp(rf.jb)) {  // YIELD 已切回调用方
     vm.gc.exec_depth = exec_d0;
     pyl_localpin_land(vm, localpin_n0);
@@ -5458,6 +5521,13 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     *errored = co->err_flag != 0;
     return co->yield_value;  // 未根返回值：调用方必须立即写入扫描区
   }
+
+#if defined(PYLUA_CPP_THROW)
+  // 异常跨协程边界：生成器首帧 bind_args/默认值 thunk、monitor 回调等抛 PylThrown 时，
+  // 必须在回到恢复者之前把 vm.co/resume_top/CallInfo 链恢复；否则外层 execute 的
+  // unwind_find 会拿恢复者的 entry_ci 去遍历生成器的 base_ci（审计 M1 实测崩溃点）。
+  try {
+#endif
 
   // throw/close 注入：恢复点即异常点（execute 入口的 err_pending 检查接管）
   if (co->pending_exc != VAL_NONE) {
@@ -5538,6 +5608,31 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     return co_die_exit(vm, co, &rf, vm.err, true, errored);
   // 正常 return：生成器耗尽（返回值已由收养方持有，死生成器不再钉住可达图）
   return co_die_exit(vm, co, &rf, r, false, errored);
+#if defined(PYLUA_CPP_THROW)
+  } catch (const PylThrown&) {
+    // 异常在生成器内部/首帧求值中抛出：先恢复协程归属与半压帧，再按生成器错误出口返回。
+    vm.gc.exec_depth = exec_d0;
+    pyl_localpin_land(vm, localpin_n0);
+    pyl_gc_pause_land(vm, pause_depth_resume);
+    vm.recover = saved_recover_resume;
+    vm.ext_self = nullptr;
+    while (co->ci != &co->base_ci) {
+      CallInfo* bad = co->ci;
+      if (vm.mon_frames) mon_frame_pop(vm, bad);  // nogc: 仅 dict 查找/删除
+      close_upvals_from(vm, bad->base);
+      co->ci = bad->prev;
+      co->ci->next = nullptr;
+      stack_shrink_top(co, (uint32_t)(bad->func - co->stack));
+      ci_free(vm, bad);
+    }
+    co->roots_n = co_roots_n0;
+    rf.caller->roots_n = rf.roots_n0;
+    vm.resume_top = rf.prev;
+    vm.co = rf.caller;
+    *errored = true;
+    return co_die_exit(vm, co, &rf, vm.err, true, errored);
+  }
+#endif
 }
 
 // ---- 顶层运行 ----

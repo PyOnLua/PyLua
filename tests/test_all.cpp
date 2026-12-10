@@ -4100,6 +4100,20 @@ static void test_cxx_guard_oom_order() {
   jmp_buf jb;
   jmp_buf* volatile saved = vm.recover;
   volatile bool caught = false;
+#if defined(PYLUA_CPP_THROW)
+  // cppthrow 档：pyl_repl_is_expr 内部把 OOM 转成 PylThrown；测试侧按 C++ 异常接住。
+  try {
+    vm.recover = &jb;
+    fn.count = 0;
+    fn.fail_at = 1;
+    (void)pyl_repl_is_expr(vm, "zz_audit11_oom_only_name + 1",
+                           (uint32_t)strlen("zz_audit11_oom_only_name + 1"), "<cexp>");
+    vm.recover = saved;
+  } catch (const PylThrown&) {
+    caught = true;
+    vm.recover = saved;
+  }
+#else
   if (setjmp(jb) == 0) {
     vm.recover = &jb;
     fn.count = 0;
@@ -4111,6 +4125,7 @@ static void test_cxx_guard_oom_order() {
     caught = true;
     vm.recover = saved;
   }
+#endif
   CHECK(caught);
   CHECK(vm.recover == saved);
   CHECK(vm.gc.freeze == 0);
