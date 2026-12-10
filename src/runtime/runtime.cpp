@@ -3857,6 +3857,9 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   if (getenv("PYLUA_NO_POOL")) vm->gc.pool_off = 1;  // 诊断/回退开关：禁用 size-class 池
   const char* no_move = getenv("PYLUA_NO_MOVE");
   if (no_move && no_move[0] == '1') vm->gc.no_move = 1;  // 回退开关：整个 VM 非移动 GC
+  // M3 opt-in：Immix 年轻代（仅简单类型；与 semispace 并行，默认关）
+  const char* immix = getenv("PYLUA_IMMIX");
+  if (immix && immix[0] == '1' && !vm->gc.no_move) vm->gc.immix_mode = 1;
   {
     // semispace 尺寸（KiB；64 KiB–64 MiB 夹紧；0=请求关闭；缺省 256 KiB）
     const char* nk = getenv("PYLUA_GC_NURSERY_KB");

@@ -21,6 +21,7 @@
 namespace pyl {
 
 class VM;
+namespace mm { class ImmixSpace; struct Allocator; }  // src/mm Immix 年轻代（M3 opt-in）
 
 // C++ 异常控制流载体（M1 双轨）：异常对象仍只存 VM::err；PylThrown 无载荷。
 // PYLUA_CPP_THROW 打开时 pyl_throw 改为 throw，不再 longjmp。
@@ -733,6 +734,13 @@ struct GC {
   uint16_t exec_depth;           // pylV_execute 嵌套深度（顶层脚本=1；用户回调=2）
   uint16_t move_freeze;          // C++ 引导/宿主临界段：只收集不搬迁
   uint8_t force_move;            // full GC 显式强制搬迁（STW；调用方须遵守精确根契约）
+  // ---- M3 opt-in：Immix 年轻代（PYLUA_IMMIX=1；非空即启用）----
+  mm::ImmixSpace* immix;
+  mm::Allocator* immix_alloc;    // Immix 持有该指针；VM 生命周期内稳定
+  GCObject** immix_pinned; uint32_t immix_pinned_n, immix_pinned_cap;
+  uint8_t immix_mode;            // 配置请求（env/默认）
+  uint8_t immix_pin_overflow;    // 保守 pin 表 OOM：本轮禁止搬迁
+  uint8_t immix_no_copy;         // 本轮原址标记（MoveFreeze/no_move）
   uint32_t nrs_moved;            // 累计复制到 to-space 次数
   uint32_t nrs_promoted;         // 累计晋升次数
   GCObject** gray; uint32_t gray_n, gray_cap;
@@ -1080,10 +1088,12 @@ void  gc_revive_interned_str(VM& vm, Str* s);
 uint64_t gc_obj_uid(VM& vm, GCObject* o);
 // 只读身份查询（不分配/不重入）：回滚析构等 unwind 路径专用。未登记返回 0。
 uint64_t gc_obj_uid_peek(VM& vm, GCObject* o);
-// 对象是否在 nursery（任一 semispace 区块）：与 gc.cpp 的 gc_in_nursery_from/to 同判。
+// 对象是否在 nursery（Immix 或 semispace）。
+bool gc_immix_owns(VM& vm, const void* p);
 inline bool gc_is_nursery_object(VM& vm, GCObject* o) {
   GC& g = vm.gc;
   uint8_t* p = (uint8_t*)o;
+  if (g.immix && gc_immix_owns(vm, p)) return true;
   if (g.nrs_from) {
     if (p >= g.nrs_from && p < g.nrs_from + g.nrs_from_used) return true;
   } else if (g.nrs[0]) {

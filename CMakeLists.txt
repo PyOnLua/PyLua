@@ -7,9 +7,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 file(GLOB_RECURSE PYL_SRC CONFIGURE_DEPENDS src/*.cpp)
 # 可选分配器覆盖适配 TU 不进内核（只在 PYL_USE_MIMALLOC 时编入 mimalloc_override）
 list(REMOVE_ITEM PYL_SRC ${CMAKE_SOURCE_DIR}/src/ext/mimalloc_override.cpp)
-# 下一代内存管理/GC 子系统（src/mm）尚未接入：本轮只落盘代码，不参与构建。
-# 接入时删除本 FILTER，并为这些 TU 启用 -fexceptions（保持 -fno-rtti）。
-list(FILTER PYL_SRC EXCLUDE REGEX "/src/mm/")
 
 # ---- v0.15 stdlib 文件库发现位：构建目录 Lib/（可执行经 <exe>/Lib 槽命中，CWD 无关；
 # 与 build.sh 同产物语义——脚本标准库源头 = 仓库 stdlib/，缺省不内嵌进二进制）----
@@ -106,6 +103,10 @@ add_library(pylua_core STATIC ${PYL_SRC})
 pyl_mimalloc_force_include(pylua_core)
 target_include_directories(pylua_core PUBLIC src)
 target_link_libraries(pylua_core PUBLIC yyjson miniz libmpdec)
+if(NOT WIN32)
+  find_package(Threads REQUIRED)
+  target_link_libraries(pylua_core PUBLIC Threads::Threads)
+endif()
 set_target_properties(pylua_core PROPERTIES OUTPUT_NAME pylua)  # 与 build.sh 的 libpylua.a 对齐
 if(WIN32)
   # aio.cpp 直接用 WSAStartup/WSAPoll/closesocket，静态库须向所有消费者传播

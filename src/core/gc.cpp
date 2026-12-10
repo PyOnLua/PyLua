@@ -2,6 +2,8 @@
 
 #include "../pyl.h"
 #include "gc_internal.h"
+#include "mm/conservative.h"
+#include "mm/immix.h"
 #ifdef _WIN32
 #include <io.h>           // _write（调试输出）
 #else
@@ -9,6 +11,7 @@
 #define _write write
 #endif
 #include <algorithm>
+#include <new>
 
 namespace pyl {
 #ifdef PYL_VM_TRACE
@@ -485,9 +488,76 @@ static GCObject* gc_alloc_old_nothrow(VM& vm, TypeTag tt, size_t size) {
     return o;
 }
 // 复制 from-space 对象：AGE_SURVIVAL 或晋升上下文 → 老年代；否则 → to-space。
+static void mark_obj_gray(VM& vm, GCObject* o);
+static bool gc_immix_is_pinned(VM& vm, GCObject* o);
 static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
   GC& g = vm.gc;
   if (o->marked & GC_FORWARDED) return (GCObject*)o->next;
+
+  if (g.immix && gc_immix_owns(vm, o)) {
+    // Immix：pinned / 禁搬轮原址标活；否则复制到 evac block 或晋升。
+    const bool pinned = gc_immix_is_pinned(vm, o);
+    if (!g.copy_allowed || g.immix_no_copy || pinned) {
+      g.immix->mark_lines((mm::GCObject*)o);
+      mark_obj_gray(vm, o);  // 子对象仍需扫描
+      return o;
+    }
+    bool promote = g.nrs_promote_all || g.copy_promote ||
+                   ((o->marked & GC_AGE_MASK) == AGE_SURVIVAL);
+    GCObject* nw = nullptr;
+    if (promote) {
+      nw = gc_alloc_old_nothrow(vm, (TypeTag)o->tt, o->size);
+      if (!nw) promote = false;
+    }
+    if (!nw) nw = (GCObject*)g.immix->allocate_evac((mm::TypeTag)o->tt, o->size);
+    if (!nw) {
+      promote = true;
+      nw = gc_alloc_old_nothrow(vm, (TypeTag)o->tt, o->size);
+    }
+    if (!nw) {  // 彻底 OOM：原址钉住，保正确性
+      g.immix->mark_lines((mm::GCObject*)o);
+      mark_obj_gray(vm, o);
+      return o;
+    }
+    memcpy(nw, o, o->size);
+    nw->next = nullptr;
+    nw->size = o->size;
+    nw->tt = o->tt;
+    uint16_t keep = (uint16_t)(o->marked &
+        ~(uint16_t)(0x3u | GC_AGE_MASK | GC_FORWARDED | GC_REM_T1 | GC_COPY_PROMOTE |
+                    GC_EPOCH_MASK));
+    nw->marked = (uint16_t)(keep | (promote ? AGE_OLD : AGE_SURVIVAL) | GC_GRAY |
+                            (promote ? GC_COPY_PROMOTE : 0));
+    if (promote) {
+      gc_link_old(vm, nw);
+      g.old_bytes += nw->size;
+      g.nrs_promoted++;
+    } else {
+      g.nrs_moved++;
+      g.nrs_survivor_bytes += o->size;
+    }
+    if (o->tt == T_LIST) {
+      List* l = (List*)nw;
+      if (l->items == (Value*)((char*)o + offsetof(List, inline_items)))
+        l->items = (Value*)((char*)nw + offsetof(List, inline_items));
+    }
+    if (o->tt == T_INSTANCE) {
+      Instance* in = (Instance*)nw;
+      if (in->slots == (Value*)((char*)o + offsetof(Instance, inline_slots)))
+        in->slots = (Value*)((char*)nw + offsetof(Instance, inline_slots));
+    }
+    if (o->tt == T_FUNCTION) {
+      Function* fn = (Function*)nw;
+      if (fn->upvals == (Upvalue**)((char*)o + sizeof(Function)))
+        fn->upvals = (Upvalue**)((char*)nw + sizeof(Function));
+    }
+    gc_uid_move(vm, o, nw);
+    o->marked = (uint16_t)(o->marked | GC_FORWARDED);
+    o->next = nw;
+    gray_push(vm, nw);
+    return nw;
+  }
+
   bool promote = g.nrs_promote_all || g.copy_promote ||
                  ((o->marked & GC_AGE_MASK) == AGE_SURVIVAL);
   GCObject* nw = nullptr;
@@ -551,6 +621,10 @@ static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
 static void gc_mark_value(VM& vm, Value* slot);
 static void gc_minor_impl(VM& vm, bool full);
 static void gc_nursery_reset_colors(VM& vm);
+static bool gc_immix_is_pinned(VM& vm, GCObject* o);
+static void gc_immix_finish(VM& vm);
+static void gc_immix_conservative_scan(VM& vm);
+static void gc_immix_mark_all_cb(void* ctx, mm::GCObject* mo);
 static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old);
 static void gc_guard_snapshot(VM& vm);
 static void gc_detach_dead_memviews(VM& vm, bool minor);
@@ -583,6 +657,19 @@ static void gc_mark_value(VM& vm, Value* slot) {
   if (!v_is_ptr(v)) return;
   GCObject* o = v_ptr(v);
   if (vm.gc.in_minor) {
+    if (vm.gc.immix && gc_immix_owns(vm, o)) {
+      if (!vm.gc.copy_allowed || vm.gc.immix_no_copy) {
+        vm.gc.young_child = 1;
+        vm.gc.immix->mark_lines((mm::GCObject*)o);
+        mark_obj_gray(vm, o);
+        return;
+      }
+      GCObject* nw = gc_copy_nursery(vm, o);
+      *slot = v_ptrv(nw);
+      if (vm.gc.copy_promote && !gc_is_old(nw)) vm.gc.copy_need_rem = 1;
+      if (!gc_is_old(nw)) vm.gc.young_child = 1;
+      return;
+    }
     if (gc_in_nursery_from(vm, o)) {
       if (!vm.gc.copy_allowed) {  // 禁搬周期：只标记，原址保留
         vm.gc.young_child = 1;
@@ -618,6 +705,19 @@ static inline void gc_mark_obj(VM& vm, T** slot) {
 #endif
   GCObject* o = (GCObject*)p;
   if (vm.gc.in_minor) {
+    if (vm.gc.immix && gc_immix_owns(vm, o)) {
+      if (!vm.gc.copy_allowed || vm.gc.immix_no_copy) {
+        vm.gc.young_child = 1;
+        vm.gc.immix->mark_lines((mm::GCObject*)o);
+        mark_obj_gray(vm, o);
+        return;
+      }
+      GCObject* nw = gc_copy_nursery(vm, o);
+      *slot = (T*)nw;
+      if (vm.gc.copy_promote && !gc_is_old(nw)) vm.gc.copy_need_rem = 1;
+      if (!gc_is_old(nw)) vm.gc.young_child = 1;
+      return;
+    }
     if (gc_in_nursery_from(vm, o)) {
       if (!vm.gc.copy_allowed) {
         vm.gc.young_child = 1;
@@ -650,6 +750,7 @@ static void gc_free_none(VM&, GCObject*);  // 前置声明：注册表据此判"
 static GcTraverseFn g_gc_trav[T_COUNT];
 static GcFreeFn     g_gc_free[T_COUNT];
 static bool         g_gc_movable[T_COUNT];  // nursery 复制式年轻代白名单
+static bool         g_immix_types[T_COUNT]; // M3 opt-in：先只把无外置载荷/无终结器的简单类型放 Immix
 static bool         g_gc_has_payload[T_COUNT];  // false = 无外置载荷（扫尾整跳过 free 钩子调用）
 const char*        g_gc_names[T_COUNT];  // 外部链接（gc_internal.h；法证输出用）
 
@@ -2362,6 +2463,20 @@ static void gc_nursery_reset_colors(VM& vm) {
 // vm_destroy 全清：先断开所有 MemView.owner（避免跨片释放顺序），再释放 payload 与两片内存。
 static void gc_nursery_destroy(VM& vm) {
   GC& g = vm.gc;
+  if (g.immix) {
+    delete g.immix;
+    g.immix = nullptr;
+  }
+  if (g.immix_alloc) {
+    delete g.immix_alloc;
+    g.immix_alloc = nullptr;
+  }
+  if (g.immix_pinned) {
+    vm.alloc_fn(vm.alloc_ud, g.immix_pinned,
+                (size_t)g.immix_pinned_cap * sizeof(GCObject*), 0);
+    g.immix_pinned = nullptr;
+    g.immix_pinned_n = g.immix_pinned_cap = 0;
+  }
   if (g.nrs_pending[0]) {
     if (g.nrs_pending[0]) vm.alloc_fn(vm.alloc_ud, g.nrs_pending[0], g.nrs_pending_cap, 0);
     if (g.nrs_pending[1]) vm.alloc_fn(vm.alloc_ud, g.nrs_pending[1], g.nrs_pending_cap, 0);
@@ -2808,7 +2923,7 @@ static void gc_minor_impl(VM& vm, bool full) {
   }
   g.nrs_from = g.nrs[0] ? g.nrs[g.nrs_active] : nullptr;
   g.nrs_from_used = g.nrs[0] ? g.nrs_used[g.nrs_active] : 0;
-  bool from_had_objs = g.nrs_from_used > 0;  // nursery_finish 会清零 nrs_from_used，先记下
+  bool from_had_objs = g.nrs_from_used > 0 || (g.immix && g.immix->used_bytes() > 0);
   g.nrs_to = nullptr;
   g.nrs_to_cap = 0;
   g.nrs_to_used = 0;
@@ -2829,6 +2944,20 @@ static void gc_minor_impl(VM& vm, bool full) {
   // ABI v8：插件/宿主值全部经句柄表持有，native/插件执行期也允许搬迁。
   // 仅 move_freeze（C++ 引导/宿主显式临界段）与 no_move 调试开关会阻止复制。
   g.copy_allowed = ((!g.no_move || g.force_move) && g.move_freeze == 0) ? 1 : 0;
+  if (g.immix) {
+    g.immix_pinned_n = 0;
+    g.immix_pin_overflow = 0;
+    g.immix_no_copy = g.copy_allowed ? 0 : 1;
+    g.immix->begin_collection();
+    if (g.copy_allowed) gc_immix_conservative_scan(vm);
+    if (g.immix_pin_overflow) {  // pin 表 OOM：本轮彻底禁搬（安全降级）
+      g.copy_allowed = 0;
+      g.immix_no_copy = 1;
+    }
+    if (g.immix_no_copy) {
+      g.immix->for_each_collect_object(&gc_immix_mark_all_cb, &vm);
+    }
+  }
   gc_mark_roots(vm, true);
   gc_rescan_coroutines(vm, false);  // 弱枚举：全量 traverse 保栈上幼年值，不标本体（防致盲 atomic 过滤）
   // 监控缓存与开放 upvalue 可能以 OLD 形态持有可搬值：每轮强制重扫其槽（不保活，只更新地址）。
@@ -2897,6 +3026,7 @@ static void gc_minor_impl(VM& vm, bool full) {
     } else {
       gc_nursery_reset_colors(vm);
     }
+    gc_immix_finish(vm);
     // 地址键代际：本轮 nursery 只要有对象就推进——即使零存活（无复制/晋升），from-space
     // 交换后同样会被复用；仅凭"迁移数变化"会漏掉全灭翻转的两轮后地址复用假命中。
     if (g.copy_allowed && from_had_objs) gc_bump_move_epoch(vm);
@@ -2938,6 +3068,7 @@ static void gc_minor_impl(VM& vm, bool full) {
     sweep_young(vm);              // 非移动幼年仍可正常 mark-sweep
     gc_nursery_reset_colors(vm);  // nursery 原址保留，仅复位标记色
   }
+  gc_immix_finish(vm);
   g.total_bytes += g.nrs_bytes;
   g.young_bytes += g.nrs_bytes;
   if (g.copy_allowed && from_had_objs) gc_bump_move_epoch(vm);  // 同 full 分支：零存活翻转也要推进
@@ -3399,9 +3530,146 @@ void* gc_alloc_old(VM& vm, TypeTag tt, size_t size) {
 // 保留两个名字只为表达调用点意图（_tmp = 明确立即写回），不再有 keep 表。
 constexpr size_t GC_NRS_OBJ_MAX = 16 * 1024;  // 超过此大小直接走非移动年轻代（避免整块复制）
 
+// ---- M3 opt-in：Immix 年轻代适配（旧 GCObject/TypeTag 直通）----
+static void* gc_immix_alloc_adapter(void* ud, void* ptr, size_t osize, size_t nsize) {
+  VM* vm = static_cast<VM*>(ud);
+  return vm->alloc_fn(vm->alloc_ud, ptr, osize, nsize);
+}
+
+static void gc_immix_ensure(VM& vm) {
+  GC& g = vm.gc;
+  if (g.immix || g.nrs_off) return;
+  size_t cap = g.nrs_target ? g.nrs_target : (256 * 1024);
+  if (cap < 64 * 1024) cap = 64 * 1024;
+  if (cap > 64ull * 1024 * 1024) cap = 64ull * 1024 * 1024;
+  uint32_t max_blocks = (uint32_t)(cap / mm::kBlockBytes);
+  if (max_blocks < 8) max_blocks = 8;
+  uint32_t initial = max_blocks < 8 ? max_blocks : 8;
+  auto* sp = new (std::nothrow) mm::ImmixSpace();
+  auto* al = new (std::nothrow) mm::Allocator();
+  if (!sp || !al) {
+    delete sp;
+    delete al;
+    g.nrs_off = 1;
+    g.nrs_resize_status = GCRS_OOM;
+    g.nrs_resize_reason = GCRR_OOM;
+    return;
+  }
+  al->fn = &gc_immix_alloc_adapter;
+  al->ud = &vm;
+  sp->init(al, initial, max_blocks);
+  g.immix = sp;
+  g.immix_alloc = al;
+  g.nrs_bytes = 0;
+  if (!g.nrs_requested) g.nrs_requested = cap;
+  gc_update_large_obj_max(g);
+  gc_update_thresholds(vm);
+}
+
+bool gc_immix_owns(VM& vm, const void* p) {
+  return vm.gc.immix && vm.gc.immix->owns(p);
+}
+
+static bool gc_immix_is_pinned(VM& vm, GCObject* o) {
+  GC& g = vm.gc;
+  for (uint32_t i = 0; i < g.immix_pinned_n; i++) {
+    if (g.immix_pinned[i] == o) return true;
+  }
+  return false;
+}
+
+static void gc_immix_pin(VM& vm, GCObject* o) {
+  GC& g = vm.gc;
+  if (gc_immix_is_pinned(vm, o)) {
+    g.immix->mark_lines((mm::GCObject*)o);
+    return;
+  }
+  if (g.immix_pinned_n == g.immix_pinned_cap) {
+    uint32_t ncap = g.immix_pinned_cap ? g.immix_pinned_cap * 2 : 64;
+    GCObject** q = (GCObject**)vm.alloc_fn(vm.alloc_ud, g.immix_pinned,
+        (size_t)g.immix_pinned_cap * sizeof(GCObject*),
+        (size_t)ncap * sizeof(GCObject*));
+    if (!q) {
+      g.immix_pin_overflow = 1;  // 保守 pin 不完整：本轮禁止搬迁（安全降级）
+      return;
+    }
+    g.immix_pinned = q;
+    g.immix_pinned_cap = ncap;
+  }
+  g.immix_pinned[g.immix_pinned_n++] = o;
+  g.immix->mark_lines((mm::GCObject*)o);
+}
+
+static void gc_immix_pin_word(VM& vm, uintptr_t word) {
+  if (!word || !vm.gc.immix) return;
+  auto* p = reinterpret_cast<void*>(word);
+  if (!vm.gc.immix->owns(p)) return;
+  auto* mo = vm.gc.immix->object_start_for(p);
+  if (mo) gc_immix_pin(vm, (GCObject*)mo);
+}
+
+static void gc_immix_conservative_scan(VM& vm) {
+  if (!vm.gc.immix) return;
+  mm::StackRange r = mm::current_thread_stack_range();
+  if (!r.lo || !r.hi) return;
+  uintptr_t regs[16];
+  mm::capture_registers(regs);
+  for (uintptr_t w : regs) gc_immix_pin_word(vm, w);
+  void* sp = mm::capture_stack_pointer();
+  uintptr_t lo = (uintptr_t)r.lo, cur = (uintptr_t)sp, hi = (uintptr_t)r.hi;
+  if (cur < lo) cur = lo;
+  if (cur >= hi) return;
+  cur = (cur + sizeof(uintptr_t) - 1) & ~(sizeof(uintptr_t) - 1);
+  for (; cur + sizeof(uintptr_t) <= hi; cur += sizeof(uintptr_t)) {
+    uintptr_t word = 0;
+    memcpy(&word, (const void*)cur, sizeof(word));
+    gc_immix_pin_word(vm, word);
+  }
+}
+
+static void gc_immix_mark_all_cb(void* ctx, mm::GCObject* mo) {
+  VM* vm = static_cast<VM*>(ctx);
+  vm->gc.immix->mark_lines(mo);
+}
+
+static bool gc_immix_keep_cb(void* ctx, mm::GCObject* mo) {
+  VM& vm = *static_cast<VM*>(ctx);
+  GCObject* o = (GCObject*)mo;
+  if (vm.gc.immix_no_copy) return true;           // 禁搬轮：全部原址保留
+  if (o->marked & GC_FORWARDED) return false;     // 已复制：from-space 死内存
+  if (gc_immix_is_pinned(vm, o)) return true;     // 保守钉住：原址存活
+  gc_uid_erase(vm, o);                            // 真死：身份侧表删除
+  o->marked &= (uint16_t)~GC_NRS_TRACKED;
+  return false;
+}
+
+static void gc_immix_survivor_cb(void* ctx, mm::GCObject* mo) {
+  VM& vm = *static_cast<VM*>(ctx);
+  GCObject* o = (GCObject*)mo;
+  uint16_t age = (uint16_t)(o->marked & GC_AGE_MASK);
+  if (!vm.gc.immix_no_copy && age < AGE_SURVIVAL) age = AGE_SURVIVAL;
+  o->marked = (uint16_t)((o->marked &
+      ~(uint16_t)(0x3u | GC_AGE_MASK | GC_REM_T1 | GC_COPY_PROMOTE | GC_FORWARDED)) |
+      age | g_white(vm));
+}
+
+static void gc_immix_finish(VM& vm) {
+  GC& g = vm.gc;
+  if (!g.immix) return;
+  g.immix->sweep_custom(&gc_immix_keep_cb, &vm);
+  g.immix->for_each_object(&gc_immix_survivor_cb, &vm);
+  g.immix->finish_collection();
+  g.nrs_bytes += g.immix->used_bytes();
+  g.immix_pinned_n = 0;
+  g.immix_pin_overflow = 0;
+  g.immix_no_copy = 0;
+}
+
 static void gc_ensure_nursery(VM& vm) {
   GC& g = vm.gc;
-  if (g.nrs[0] || g.nrs_off || g.no_move) return;
+  if (g.nrs_off || g.no_move) return;
+  if (g.immix_mode && !g.immix) gc_immix_ensure(vm);
+  if (g.nrs[0]) return;
   size_t cap = g.nrs_target ? g.nrs_target : (256 * 1024);
   if (cap < 64 * 1024) cap = 64 * 1024;
   if (cap > 64ull * 1024 * 1024) cap = 64ull * 1024 * 1024;
@@ -3443,8 +3711,22 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
     return gc_alloc_old(vm, tt, size);
   }
   // 搬迁白名单 + 小对象：semispace bump 分配（不链入 objects；minor 时复制/晋升）
-  if (g_gc_movable[tt] && !g.no_move && !g.nrs_off && size <= lomax) {
+  if (g_gc_movable[tt] && !g.no_move && size <= lomax) {
     gc_ensure_nursery(vm);
+    if (g.immix && g_immix_types[tt]) {
+      auto* mo = g.immix->allocate((mm::TypeTag)tt, size);
+      if (mo) {
+        GCObject* o = (GCObject*)mo;
+        o->marked = (uint16_t)(g_white(vm) | AGE_NEW);
+        if (tt == T_MEMVIEW)
+          nrs_table_push(vm, &g.nrs_views, &g.nrs_views_n, &g.nrs_views_cap, o,
+                         GC_F_NRS_VIEWS);
+        g.total_bytes += size;
+        g.young_bytes += size;
+        g.nrs_bytes += size;
+        return o;
+      }
+    }
     if (g.nrs[0]) {
       size_t need = (size + 15u) & ~(size_t)15u;
       uint8_t a = g.nrs_active;
@@ -4097,6 +4379,9 @@ static void gc_register_builtins() {
   gc_set_movable(T_FUNCTION, true);
   gc_set_movable(T_BOUND, true);
   gc_set_movable(T_WRAPPER, true);
+
+  // M3 首切片：Immix 只接无外置载荷、无终结器/弱引用、无内联自相对指针的简单类型。
+  g_immix_types[T_INT64] = true;
 }
 
 static void gc_ensure_registry() {
