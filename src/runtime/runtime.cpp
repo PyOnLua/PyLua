@@ -165,6 +165,7 @@ Type* pyl_plugin_type(VM& vm, const pyl_obj_hooks* hooks) {
   t->name = pyl_str_c(vm, clsname);
   t->qualname = t->name;
   t->dict = pyl_new_dict(vm);
+  gc_barrier(vm, (GCObject*)t, v_ptrv(t->name));  // GCS_SWEEP 期 T_TYPE 以 OLD 出生：name 可为幼年 Str
   gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // GCS_SWEEP 期 T_TYPE 以 OLD 出生：漏屏障则 OLD→幼年边不入记忆集
   t->prim_kind = (uint8_t)PK_PLUGIN;
   t->payload_kind = 0xFF;
@@ -1358,6 +1359,12 @@ static Value nat_make(VM& vm, uint8_t kind, uint8_t strict, Value fn, Value sent
   it->n = n;
   Value* p = ni_its(it);
   for (int32_t i = 0; i < n; i++) p[i] = its[i];
+  // NatIter 可能以 OLD 出生（GCS_SWEEP/禁搬窗）：fn/sentinel/its 可为幼年引用（审计-11 C2）
+  if (!gc_is_nursery_object(vm, (GCObject*)it)) {
+    gc_barrier(vm, (GCObject*)it, it->fn);
+    gc_barrier(vm, (GCObject*)it, it->sentinel);
+    for (int32_t i = 0; i < n; i++) gc_barrier(vm, (GCObject*)it, p[i]);
+  }
   return v_ptrv(it);
 }
 
@@ -1653,6 +1660,8 @@ static Value descr_self(VM& vm, Value self, uint8_t pk, const char* mname) {
 static Value rt_bind_method(VM& vm, Value self, Value func) {
   Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
   b->self = self; b->func = func;
+  gc_barrier(vm, (GCObject*)b, self);  // OLD Bound → 幼年 self/func（审计-11 C2）
+  gc_barrier(vm, (GCObject*)b, func);
   return v_ptrv(b);
 }
 static Value descr_field_user(VM& vm, uint32_t args_base) {
@@ -1680,6 +1689,11 @@ static Value prop_copy(VM& vm, Value recv, Value fget, Value fset, Value fdel, V
   Wrapper* nw = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
   nw->kind = W_PROPERTY;
   nw->a = fget; nw->b = fset; nw->c = fdel; nw->d = doc;
+  // Wrapper 可能以 OLD 出生（GCS_SWEEP/禁搬窗）：四字段可为幼年引用（审计-11 C2）
+  gc_barrier(vm, (GCObject*)nw, nw->a);
+  gc_barrier(vm, (GCObject*)nw, nw->b);
+  gc_barrier(vm, (GCObject*)nw, nw->c);
+  gc_barrier(vm, (GCObject*)nw, nw->d);
   return v_ptrv(nw);
 }
 static Value m_prop_getter(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -2428,9 +2442,11 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   type_attr_cache_init(t);
   t->name = name;
   t->dict = D();
+  gc_barrier(vm, (GCObject*)t, v_ptrv(t->name));  // 清扫窗口内 Type 为 OLD、name 可为幼年 Str
   gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // 同上：清扫窗口内 Type 为 OLD、dict 可为幼年
   t->prim_kind = 0xFF;
   t->meta = meta;  // 元类推导的结果（上面的候选判定）
+  gc_barrier(vm, (GCObject*)t, v_ptrv(meta));  // 清扫窗口内 Type 为 OLD、meta 可为幼年非搬 Type
   t->qualname = nullptr;             // 下方确定后再写
   t->bases = nullptr;                // 先空后填（计数最后写——半建窗内 trav 判空化）
   t->nbases = 0;
@@ -2448,6 +2464,10 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     if (merged[i] == t) continue;  // 防重复
     t->mro[t->nmro++] = merged[i];
   }
+  // 清扫窗口内 Type 为 OLD：mro 内的幼年非搬 Type 须入记忆集（审计-11 C2）
+  if (!gc_is_nursery_object(vm, (GCObject*)t))
+    for (uint32_t i = 0; i < t->nmro; i++)
+      gc_barrier(vm, (GCObject*)t, v_ptrv(t->mro[i]));
   if (merged) vm.alloc_fn(vm.alloc_ud, merged, 0, 0);
   merged = nullptr;  // R12：释放后置空（下方还有填充代码，不再是函数尾）
   mb.p = nullptr;    // 清理链属主同步置空，防二次释放
@@ -2455,6 +2475,10 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   for (uint32_t i = 0; i < B()->len; i++) t->bases[i] = (Type*)v_ptr(B()->items[i]);
   if (B()->len == 0 && inject_object) t->bases[0] = vm.object_type;
   t->nbases = nb;
+  // 同 mro：OLD Type 的直接基类数组（__bases__）持幼年 Type 时须登记
+  if (!gc_is_nursery_object(vm, (GCObject*)t))
+    for (uint32_t i = 0; i < t->nbases; i++)
+      gc_barrier(vm, (GCObject*)t, v_ptrv(t->bases[i]));
   // 类型标志轮：异常族的用户子类带 BASE_EXC_SUBCLASS 位。
   for (uint32_t i = 0; i < t->nmro; i++) {
     if (t->mro[i]->tp_flags & (1UL << 30)) {  // Py_TPFLAGS_BASE_EXC_SUBCLASS
@@ -2482,6 +2506,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       w->b = VAL_NONE;
       w->c = VAL_NONE;  // gc_alloc 不清零：四槽逐一写全（真类型化轮扩槽）
       w->d = VAL_NONE;
+      gc_barrier(vm, (GCObject*)w, w->a);  // 清扫窗口内 Wrapper 为 OLD、fv 可为幼年
       dict_set_str(vm, D(), kd, v_ptrv(w));  // 新包装对象到手即写入已挂根的字典，其间无 GC 点
     }
   }
@@ -2496,6 +2521,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       w->b = VAL_NONE;
       w->c = VAL_NONE;  // 同上
       w->d = VAL_NONE;
+      gc_barrier(vm, (GCObject*)w, w->a);  // 清扫窗口内 Wrapper 为 OLD、fv 可为幼年
       dict_set_str(vm, D(), kn, v_ptrv(w));
     }
     for (uint32_t i = 0; i < t->nmro; i++) {
@@ -2521,6 +2547,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       }
     }
     t->qualname = (v_is_ptr(q) && v_ptr(q)->tt == T_STR) ? (Str*)v_ptr(q) : name;
+    gc_barrier(vm, (GCObject*)t, v_ptrv(t->qualname));  // 清扫窗口内 Type 为 OLD、qualname 可为幼年 Str
     // 类字典缺 __module__ 时补调用方模块名（class 语句的类体首部已带 __module__ = __name__；这里兜住动态建类）。
     Value have;
     Str* kmod = pyl_str_c(vm, "__module__");
@@ -3155,6 +3182,10 @@ static Value n_super(VM& vm, uint32_t args_base, int nargs, Dict*) {
   sp->cls = cls;
   sp->obj = obj;
   sp->bind = bind;
+  // Super 可能以 OLD 出生（GCS_SWEEP/禁搬窗）：cls/obj/bind 可为幼年引用（审计-11 C2）
+  gc_barrier(vm, (GCObject*)sp, v_ptrv(sp->cls));
+  gc_barrier(vm, (GCObject*)sp, sp->obj);
+  gc_barrier(vm, (GCObject*)sp, sp->bind);
   return v_ptrv(sp);
 }
 
@@ -3620,14 +3651,15 @@ static Value n_generic_base(VM& vm, uint32_t, int, Dict*) {
 // 内建容器的 __class_getitem__：list[int] → types.GenericAlias(list, (int,))。
 static Value n_class_getitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "__class_getitem__() requires 2 arguments");
-  Value cls = ARG(0), key = ARG(1);
   Str* modname = pyl_str_c(vm, "types");
   PinGuard pmod(vm, v_ptrv(modname));
   Module* tm = pyl_import_module(vm, modname);
   Value GA = VAL_UNDEF;
   if (!tm || !pyl_trygetattr(vm, v_ptrv(tm), pyl_str_c(vm, "GenericAlias"), &GA))
     pyl_error(vm, EXC_IMPORT, "generic aliases need types.GenericAlias (cannot import types)");
-  Value args[2] = {cls, key};
+  // 实参不得提前缓存：pyl_import_module/pyl_trygetattr 可执行脚本并触发移动 GC，
+  // key 若是 nursery 容器（list[(int, str)]）搬迁后旧地址即悬垂（审计-11 C4）。
+  Value args[2] = {ARG(0), ARG(1)};
   return pyl_call(vm, GA, args, 2);
 }
 

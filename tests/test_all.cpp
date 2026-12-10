@@ -3799,6 +3799,260 @@ static void test_gc_sweep_rem_precise() {
   mark("[remprec] done\n");
 }
 
+// ================= 2026-12-10 审计-11 第一批（CRITICAL / GC HIGH）回归 =================
+
+// CRITICAL C1：非 nursery 年轻对象被写屏障触碰后不得改"老"——否则 g.objects 幼年前缀
+// 被从中截断，排在其后的年轻对象（本例 dead）漏扫。
+static void test_gc_barrier_young_prefix() {
+  mark("[younghold] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  if (vm.gc.stress == 0) {
+    // 先分配的死对象（比 holder 更老：排在幼年前缀后段）
+    Upvalue* dead = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
+    dead->closed = VAL_NONE;
+    dead->slot = &dead->closed;
+    dead->next_open = nullptr;
+    uint64_t dead_uid = gc_obj_uid(vm, (GCObject*)dead);
+    // 年轻非搬 holder（链头附近，AGE_NEW）+ nursery 子对象
+    Upvalue* hold = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
+    hold->closed = VAL_NONE;
+    hold->slot = &hold->closed;
+    hold->next_open = nullptr;
+    ByteArray* ba = pyl_new_bytearray(vm, nullptr, 0);
+    hold->closed = v_ptrv(ba);
+    uint32_t p_hold = gc_pin(vm, v_ptrv(hold));
+    uint64_t hold_uid = gc_obj_uid(vm, (GCObject*)hold);
+    CHECK(!gc_is_old((GCObject*)hold));
+    gc_barrier(vm, (GCObject*)hold, hold->closed);
+    CHECK(!gc_is_old((GCObject*)hold));          // 年龄不得被屏障改写（旧实现置 AGE_TOUCHED）
+    CHECK((hold->h.marked & GC_REM_T1) != 0);    // 仍应登记进记忆集
+    gc_minor(vm);
+    // 前缀后段的死对象必须被清扫（旧实现从 holder 截断，dead 逃过本轮）
+    CHECK(gc_obj_uid_peek(vm, (GCObject*)dead) == 0);
+    hold = (Upvalue*)v_ptr(vm.main_co.roots[p_hold]);
+    CHECK(hold && gc_obj_uid_peek(vm, (GCObject*)hold) == hold_uid);
+    CHECK(!gc_is_old((GCObject*)hold));  // 首轮 minor 只升 SURVIVAL
+    gc_unpin(vm, p_hold);
+    CHECK(dead_uid != 0);
+  }
+  vm_destroy(vmp);
+  mark("[younghold] done\n");
+}
+
+// CRITICAL C2：GCS_SWEEP 期以 OLD 出生的大容器批量拷贝幼年元素后必须补写屏障
+static void test_gc_sweep_alloc_barrier() {
+  mark("[sweepalloc] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  if (vm.gc.stress == 0) {
+    vm.gc.live_bytes_last_major = 0;
+    vm.gc.young_bytes = vm.gc.total_bytes + (1u << 20);
+    gc_check(vm);
+    int guard = 0;
+    while (vm.gc.phase != GCS_SWEEP && guard++ < 100000) gc_check(vm);
+    CHECK(vm.gc.phase == GCS_SWEEP);
+    // 清扫窗口内：小列表走 nursery；>16KiB 元组直接 OLD 出生
+    List* child = pyl_new_list(vm);
+    list_push(vm, child, v_int48(7));
+    Value cv = v_ptrv(child);
+    uint64_t cuid = gc_obj_uid(vm, (GCObject*)child);
+    static Value arr[2200];
+    for (int i = 0; i < 2200; i++) arr[i] = cv;
+    Tuple* big = pyl_new_tuple(vm, arr, 2200);
+    CHECK(gc_is_old((GCObject*)big));            // >16KiB：OLD 出生
+    CHECK((big->h.marked & GC_REM_T1) != 0);     // 补屏障后应入记忆集（旧实现无）
+    Value bv = v_ptrv(big);
+    vm.main_co.stack[0] = bv;
+    stack_raise_top(&vm.main_co, 1, 1);
+    guard = 0;
+    while (vm.gc.phase != GCS_PAUSE && guard++ < 100000) gc_check(vm);
+    CHECK(vm.gc.phase == GCS_PAUSE);
+    gc_minor(vm);  // 下一轮 minor：元组经记忆集遍历，child 必须被转发（uid 跟到新址）
+    big = (Tuple*)v_ptr(vm.main_co.stack[0]);
+    CHECK(big && big->h.tt == T_TUPLE && big->len == 2200);
+    Value c2 = big->items[0];
+    CHECK(v_is_ptr(c2) && v_ptr(c2)->tt == T_LIST);
+    CHECK(gc_obj_uid_peek(vm, v_ptr(c2)) == cuid);
+    CHECK(((List*)v_ptr(c2))->items[0] == v_int48(7));
+    stack_shrink_top(&vm.main_co, 0);
+  }
+  vm_destroy(vmp);
+  mark("[sweepalloc] done\n");
+}
+
+// HIGH H1：MoveFreeze 下 major_start 跳过晋升式 full minor；冻结在增量窗口内解除时，
+// major_finish 仍须保守整堆重登记（否则 OLD→nursery 边失联）。
+static void test_gc_major_freeze_rem() {
+  mark("[majfreeze] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  if (vm.gc.stress == 0) {
+    List* keep = pyl_new_list(vm);
+    list_push(vm, keep, v_int48(1));
+    uint32_t p_keep = gc_pin(vm, v_ptrv(keep));
+    vm.gc.move_freeze = 1;
+    vm.gc.live_bytes_last_major = 0;
+    vm.gc.young_bytes = vm.gc.total_bytes + (1u << 20);
+    gc_check(vm);  // minor（禁搬）+ major_start（跳过 full minor）
+    CHECK(vm.gc.phase == GCS_PROPAGATE);
+    uint32_t rem1 = vm.gc.rem_n;
+    vm.gc.move_freeze = 0;  // 冻结在增量窗口内解除：收尾的 move_freeze 判据会失灵
+    int guard = 0;
+    while (vm.gc.phase != GCS_PAUSE && guard++ < 100000) gc_check(vm);
+    CHECK(vm.gc.phase == GCS_PAUSE);
+    // H1：进入 SWEEP 时 nursery 非空 → 必须走 gc_register_all_old 保守重建
+    CHECK(vm.gc.rem_n > rem1);
+    keep = (List*)v_ptr(vm.main_co.roots[p_keep]);  // 禁搬期间原址保留
+    CHECK(keep && keep->h.tt == T_LIST && keep->items[0] == v_int48(1));
+    gc_unpin(vm, p_keep);
+  }
+  vm_destroy(vmp);
+  mark("[majfreeze] done\n");
+}
+
+// HIGH H2：atomic 全量协程重扫不得把挂起协程的 may_young 清零（in_minor=0 时测不准幼年）
+static void test_gc_atomic_may_young() {
+  mark("[mayout] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  if (vm.gc.stress == 0) {
+    Coroutine* co = pyl_new_coroutine(vm, VAL_NONE, nullptr);
+    List* l = pyl_new_list(vm);
+    list_push(vm, l, v_int48(42));
+    uint64_t luid = gc_obj_uid(vm, (GCObject*)l);
+    co->stack[0] = v_ptrv(l);
+    co->stack_top = 1;
+    uint32_t p_co = gc_pin(vm, v_ptrv(co));
+    CHECK(co->may_young == 1);
+    vm.gc.move_freeze = 1;  // 跳过晋升式 full minor：nursery 原址保留
+    vm.gc.live_bytes_last_major = 0;
+    vm.gc.young_bytes = vm.gc.total_bytes + (1u << 20);
+    gc_check(vm);
+    CHECK(vm.gc.phase == GCS_PROPAGATE);
+    int guard = 0;
+    while (vm.gc.phase != GCS_SWEEP && guard++ < 100000) gc_check(vm);
+    CHECK(vm.gc.phase == GCS_SWEEP);
+    CHECK(co->may_young == 1);  // 旧实现：atomic 扫描后清 0
+    vm.gc.move_freeze = 0;
+    guard = 0;
+    while (vm.gc.phase != GCS_PAUSE && guard++ < 100000) gc_check(vm);
+    CHECK(vm.gc.phase == GCS_PAUSE);
+    gc_minor(vm);  // may_young=1 ⇒ 重扫协程栈并转发
+    co = (Coroutine*)v_ptr(vm.main_co.roots[p_co]);
+    CHECK(co && co->stack_top >= 1);
+    Value v = co->stack[0];
+    CHECK(v_is_ptr(v) && v_ptr(v)->tt == T_LIST);
+    CHECK(gc_obj_uid_peek(vm, v_ptr(v)) == luid);   // 旧实现：跳过扫描，槽位停在已释放的 from-space
+    CHECK(((List*)v_ptr(v))->items[0] == v_int48(42));
+    gc_unpin(vm, p_co);
+  }
+  vm_destroy(vmp);
+  mark("[mayout] done\n");
+}
+
+// HIGH H3：增量 SWEEP 中途 vm_destroy——sweep_list 里的 MemView 必须先断 owner，
+// 否则 pass 1 归还导出计数时解引用 pass 0 已释放的 owner（UAF）。
+static void test_gc_destroy_mid_sweep_view() {
+  mark("[sweepview] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  if (vm.gc.stress == 0) {
+    ByteArray* ba = pyl_new_bytearray(vm, nullptr, 0);  // nursery
+    Value bv = v_ptrv(ba);
+    uint32_t p_ba = gc_pin(vm, bv);
+    vm.gc.move_freeze = 1;  // 保 nursery 原址（不晋升）
+    vm.gc.live_bytes_last_major = 0;
+    vm.gc.young_bytes = vm.gc.total_bytes + (1u << 20);
+    gc_check(vm);
+    CHECK(vm.gc.phase == GCS_PROPAGATE);
+    ba = (ByteArray*)v_ptr(vm.main_co.roots[p_ba]);
+    // PROPAGATE 期可搬类型以 OLD 出生（gc_alloc_old）→ 视图进 objects → atomic 后进 sweep_list
+    MemView* mv = pyl_new_memview(vm, v_ptrv(ba));
+    CHECK(mv->owner == v_ptrv(ba));
+    int guard = 0;
+    while (vm.gc.phase != GCS_SWEEP && guard++ < 100000) gc_check(vm);
+    CHECK(vm.gc.phase == GCS_SWEEP);
+    bool in_sweep = false;
+    for (GCObject* o = vm.gc.sweep_list; o; o = o->next)
+      if (o == (GCObject*)mv) { in_sweep = true; break; }
+    CHECK(in_sweep);
+    gc_unpin(vm, p_ba);
+    vm_destroy(vmp);  // 修复前：free 顺序导致 UAF
+    vmp = nullptr;
+  }
+  if (vmp) vm_destroy(vmp);
+  mark("[sweepview] done\n");
+}
+
+// HIGH H4：payload 侧表 OOM 恢复分支必须按类型能力重登（失败登记的对象没有 GC_NRS_TRACKED）
+static void test_gc_nrs_payload_oom_recover() {
+  mark("[nrspoom] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  if (vm.gc.stress == 0) {
+    size_t pb0 = vm.gc.payload_bytes;
+    ByteArray* ba = pyl_new_bytearray(vm, nullptr, 0);
+    bytearray_reserve(vm, ba, 4096);
+    CHECK(vm.gc.payload_bytes >= pb0 + 4096);
+    uint32_t p_ba = gc_pin(vm, v_ptrv(ba));
+    // 模拟"登记时扩容失败"：从表里摘除并清追踪位（OOM 路径正是这种状态）
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < vm.gc.nrs_payload_n; i++)
+      if (vm.gc.nrs_payload[i] != (GCObject*)ba) vm.gc.nrs_payload[w++] = vm.gc.nrs_payload[i];
+    vm.gc.nrs_payload_n = w;
+    ba = (ByteArray*)v_ptr(vm.main_co.roots[p_ba]);
+    ba->h.marked &= (uint16_t)~GC_NRS_TRACKED;
+    vm.gc.arr_flags |= GC_F_NRS_PAYLOAD;
+    gc_minor(vm);  // 全扫恢复：存活对象按类型能力重登并补位
+    CHECK((vm.gc.arr_flags & GC_F_NRS_PAYLOAD) == 0);
+    ba = (ByteArray*)v_ptr(vm.main_co.roots[p_ba]);
+    bool found = false;
+    for (uint32_t i = 0; i < vm.gc.nrs_payload_n; i++)
+      if (vm.gc.nrs_payload[i] == (GCObject*)ba) { found = true; break; }
+    CHECK(found);
+    CHECK((ba->h.marked & GC_NRS_TRACKED) != 0);  // 旧实现：只重登带位者 → 泄漏
+    gc_unpin(vm, p_ba);
+    gc_minor(vm);  // 死亡：表驱动释放 payload
+    CHECK((vm.gc.arr_flags & GC_F_NRS_PAYLOAD) == 0);
+    CHECK(vm.gc.payload_bytes < pb0 + 4096);
+  }
+  vm_destroy(vmp);
+  mark("[nrspoom] done\n");
+}
+
+// CRITICAL C3：CxxGuard 必须在 setjmp/vm.recover 之后注册——OOM longjmp 后清理链不得残留
+// 属于本层已退栈对象的守卫（旧实现会把 ~std::string 留给外层在死栈上执行）。
+static void test_cxx_guard_oom_order() {
+  mark("[cxxorder] enter\n");
+  FailNth fn;
+  VM* vmp = vm_create(fn_alloc, &fn);
+  VM& vm = *vmp;
+  CHECK(pyl_repl_is_expr(vm, "zz_audit11_unique_name + 1",
+                         (uint32_t)strlen("zz_audit11_unique_name + 1"), "<cexp>"));  // 正常路径
+  jmp_buf jb;
+  jmp_buf* volatile saved = vm.recover;
+  volatile bool caught = false;
+  if (setjmp(jb) == 0) {
+    vm.recover = &jb;
+    fn.count = 0;
+    fn.fail_at = 1;  // 编译窗首个分配（未驻留标识符的 Str）即失败 → OOM longjmp
+    (void)pyl_repl_is_expr(vm, "zz_audit11_oom_only_name + 1",
+                           (uint32_t)strlen("zz_audit11_oom_only_name + 1"), "<cexp>");
+    vm.recover = saved;
+  } else {
+    caught = true;
+    vm.recover = saved;
+  }
+  CHECK(caught);
+  CHECK(vm.recover == saved);
+  CHECK(vm.gc.freeze == 0);
+  CHECK(vm.cxx_cleanups == nullptr);  // C3：本层守卫已由本层落点清理（残留即死栈析构隐患）
+  CHECK(pyl_repl_is_expr(vm, "2*3", 3, "<cexp>"));  // OOM 后仍可用
+  vm_destroy(vmp);
+  mark("[cxxorder] done\n");
+}
+
 // HIGH：ABI 临时句柄释放必须按帧底（abi_temp_floor）钳制——内层 release(0) 不得销毁外层句柄
 static void test_abi_temp_floor() {
   mark("[tempfloor] enter\n");
@@ -5736,6 +5990,13 @@ int main(int argc, char** argv) {
     {"type_namespace_purify", test_type_namespace_purify},
     {"gc_nrs_overflow", test_gc_nrs_overflow_fallback},
     {"gc_rem_precise", test_gc_sweep_rem_precise},
+    {"gc_barrier_young_prefix", test_gc_barrier_young_prefix},
+    {"gc_sweep_alloc_barrier", test_gc_sweep_alloc_barrier},
+    {"gc_major_freeze_rem", test_gc_major_freeze_rem},
+    {"gc_atomic_may_young", test_gc_atomic_may_young},
+    {"gc_destroy_mid_sweep_view", test_gc_destroy_mid_sweep_view},
+    {"gc_nrs_payload_oom_recover", test_gc_nrs_payload_oom_recover},
+    {"cxx_guard_oom_order", test_cxx_guard_oom_order},
     {"abi_temp_floor", test_abi_temp_floor},
     {"gc_uid_peek", test_gc_uid_peek},
     {"return_safepoint", test_return_safepoint},

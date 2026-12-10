@@ -1,0 +1,91 @@
+# 710_audit11_batch1 —— 审计-11 第一批回归：GC 屏障/协程 + 时间/OS 崩溃止血。
+# 覆盖：C4（__class_getitem__ 实参缓存）、C6（strftime 星期/字段校验/非法格式）、
+#       C7（os.access X_OK / fdopen 模式 / lseek whence）、C2（移动 GC 下的容器写屏障压力）。
+import gc
+import os
+import time
+
+# ---- C4：__class_getitem__ 不提前缓存可搬实参（跨 import 的移动 GC）----
+for _i in range(40):
+    ga = list[(int, str)]
+    gc.collect()
+assert repr(ga) == 'list[int, str]', repr(ga)
+print('class_getitem:', repr(ga))
+
+# ---- C6：星期换算（Python 周一=0 → libc 周日=0，CPython gettmarg 同型）----
+t = (2020, 1, 2, 0, 0, 0, 3, 2, 0)  # 2020-01-02 周四
+print('wday:', time.strftime('%A %w %a', t))
+assert time.strftime('%A %w', t) == 'Thursday 4'
+lt = time.localtime(0)
+assert time.strftime('%w', lt) == str((lt.tm_wday + 1) % 7)
+
+# 字段越界必须在进 CRT 前报 ValueError（旧实现把越界索引交给 libc，UCRT 直接终止进程）
+for bad in ((2020, 13, 1, 0, 0, 0, 0, 1, -1),
+            (2020, 1, 32, 0, 0, 0, 0, 1, -1),
+            (2020, 1, 1, 24, 0, 0, 0, 1, -1),
+            (2020, 1, 1, 0, 60, 0, 0, 1, -1),
+            (2020, 1, 1, 0, 0, 62, 0, 1, -1),
+            (2020, 1, 1, 0, 0, 0, -2, 1, -1),
+            (2020, 1, 1, 0, 0, 0, 0, 367, -1)):
+    try:
+        time.strftime('%Y', bad)
+        print('range no-error')
+    except ValueError:
+        print('range ValueError')
+
+# 内嵌 NUL 与非法 % 指令：拒绝而不是截断/崩 CRT
+try:
+    time.strftime('%Y\0%m')
+    print('nul no-error')
+except ValueError:
+    print('nul ValueError')
+try:
+    time.strftime('%Q')
+    print('fmt no-error')
+except ValueError:
+    print('fmt ValueError')
+
+# ---- C7：os.access(X_OK) / fdopen 模式 / lseek whence ----
+print('xok:', isinstance(os.access('__no_such_file_710__', os.X_OK), bool))
+for mode in ('rr', 'z', ''):
+    try:
+        os.fdopen(0, mode)
+        print('fdmode no-error', mode)
+    except (ValueError, OSError):
+        print('fdmode err', mode)
+try:
+    os.lseek(0, 0, 5)
+    print('whence no-error')
+except (ValueError, OSError):
+    print('whence err')
+
+# ---- C1/C2：年轻非搬 holder（Type/Module）与容器写屏障压力 ----
+class Box:
+    pass
+
+def churn(n):
+    acc = 0
+    for i in range(n):
+        b = Box()
+        b.v = [i, i + 1, (i, i + 2)]
+        Box.last = b.v
+        if i % 97 == 0:
+            gc.collect()
+        acc += b.v[0]
+    return acc
+
+print('churn:', churn(800))
+assert Box.last == [799, 800, (799, 801)]
+
+# 模块/类型对象（非搬、可能年轻）挂幼年容器后经历多次 minor，引用必须存活
+import types
+m = types.ModuleType('audit11_mod')
+for i in range(120):
+    m.payload = [i] * 4
+    gc.collect()
+print('module payload:', m.payload)
+assert m.payload == [119] * 4
+
+del m
+gc.collect()
+print('done')

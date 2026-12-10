@@ -108,6 +108,7 @@ static Proto* probe_stdlib_file(VM& vm, const char* stem, const char* chunk, con
         p = pyl_deserialize_buf(vm, (const uint8_t*)buf, len, ent.c_str());
         if (p) {
           p->module_name = pyl_str_c(vm, modname);
+          gc_barrier(vm, (GCObject*)p, v_ptrv(p->module_name));  // 清扫期 Proto 为 OLD、名字可为幼年
         }
       }
       free(buf);
@@ -135,6 +136,7 @@ static Proto* resolve_std_proto(VM& vm, const char* stem, const char* chunk, con
     Proto* q = pyl_deserialize_buf(vm, eplc, eplen, chunk);
     if (q) {
       q->module_name = pyl_str_c(vm, modname);
+      gc_barrier(vm, (GCObject*)q, v_ptrv(q->module_name));  // 清扫期 Proto 为 OLD、名字可为幼年
       return q;
     }
     // 坏内嵌 .plc 自愈：降级 SRC / 文件
@@ -184,6 +186,8 @@ void rt_run_prelude(VM& vm) {
   u->slot = &u->closed;
   u->next_open = nullptr;
   fn->upvals[0] = u;  // u 已链入 pinned fn——无中间分配点，无需单独 pin
+  gc_barrier(vm, (GCObject*)fn, v_ptrv(u));  // fn 可为 OLD（清扫期）：幼年 Upvalue 边须入记忆集
+  gc_barrier(vm, (GCObject*)fn, v_ptrv(fn->p));  // 同上：p 可为幼年 Proto
   pyl_call(vm, v_ptrv(fn), nullptr, 0);
   static const struct { ExcKind k; const char* name; } EXC_MAP[] = {
     {EXC_BASE, "BaseException"}, {EXC_EXCEPTION, "Exception"}, {EXC_TYPE, "TypeError"},
@@ -352,6 +356,8 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
   u->slot = &u->closed;
   u->next_open = nullptr;
   fn->upvals[0] = u;
+  gc_barrier(vm, (GCObject*)fn, v_ptrv(u));  // fn 可为 OLD（清扫期）：幼年 Upvalue 边须入记忆集
+  gc_barrier(vm, (GCObject*)fn, v_ptrv(fn->p));  // 同上：p 可为幼年 Proto
   pyl_call(vm, v_ptrv(fn), nullptr, 0);
   mod_rb.vm = nullptr;
   return m;  // m 已注册 modules、fn 执行毕——作用域出口统一回收
@@ -411,6 +417,7 @@ Module* pyl_import_embedded(VM& vm, const char* stem) {
     if (q) {
       PinGuard pq(vm, v_ptrv(q));  // L3：OOM 构造窗（resolve_std_proto 同型）
       q->module_name = pyl_str_c(vm, mn.c_str());
+      gc_barrier(vm, (GCObject*)q, v_ptrv(q->module_name));  // 清扫期 Proto 为 OLD、名字可为幼年
       return exec_std_module(vm, stem, q, nullptr, is_pkg != 0);
     }
     // 坏内嵌 .plc 自愈：降级 SRC（与 resolve_std_proto 同契约）

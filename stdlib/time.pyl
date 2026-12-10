@@ -111,11 +111,10 @@ def mktime(t):
 
 
 def strftime(format, t=None):
-    # 原生 strftime 按 C 的 tm_wday（0=周日）解释；Python 元组是 0=周一。
+    # 原生 strftime 与 CPython gettmarg 同型：接收 Python 元组（tm_wday 周一=0），
+    # 内部自行转成 libc 的 0=周日约定。脚本层不再预先转换。
     src = _time.localtime() if t is None else _as_seq(t)
-    seq = list(src)
-    seq[6] = (seq[6] + 1) % 7
-    return _time.strftime(format, tuple(seq))
+    return _time.strftime(format, tuple(src))
 
 
 _DAY_ABBR = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')

@@ -4229,8 +4229,6 @@ struct SrcNewlineNorm {
 
 // REPL 判定：buf 是否为"单个表达式"（顶层仅一条 ExprStmt，非赋值/语句块）
 bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkname) {
-  SrcNewlineNorm norm(src, len);
-  CxxGuard<SrcNewlineNorm> gnorm(vm, &norm);
   Parser::depth = 0;  // 上次编译若被 OOM longjmp 打断
   vm.gc.freeze++;
   // 【审计 P2 2026-11-22】OOM longjmp 先解冻再重抛（同 pyl_compile；词法驻留分配）
@@ -4247,6 +4245,11 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
     pyl_throw(vm, vm.err);
   }
   vm.recover = &dz_jb;
+  // CxxGuard 必须在 setjmp/vm.recover 之后构造：此前注册的守卫 owner 是外层落点，
+  // 本层 longjmp 后不会被 pyl_cxx_cleanup(&dz_jb) 清理，外层清理将析构已退栈的局部
+  // （Use-After-Return；与 pyl_check_syntax/pyl_compile 对齐，审计-11 C3）。
+  SrcNewlineNorm norm(src, len);
+  CxxGuard<SrcNewlineNorm> gnorm(vm, &norm);
   Lexer lex(vm, src, len, chunkname ? chunkname : "<string>");
   CxxGuard<Lexer> glex(vm, &lex);
   std::vector<Token> toks = lex.run();

@@ -330,6 +330,8 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {
   in->attrs_version = 0;
   in->attrs = nullptr;
   in->attrs = pyl_new_dict(vm);
+  // 异常实例可能以 OLD 出生（GCS_SWEEP/禁搬窗）：attrs 为 nursery 字典时必须入记忆集
+  gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));
   Value m = v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false));
   Value at = v_ptrv(pyl_new_tuple(vm, &m, 1));
   dict_set_str(vm, in->attrs, pyl_str_c(vm, "args"), at);
@@ -394,6 +396,7 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {
   in->attrs_version = 0;
   in->attrs = nullptr;
   in->attrs = pyl_new_dict(vm);
+  gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));  // OLD 实例 → 幼年 attrs（同 pyl_make_exc）
   Value serr = v_ptrv(pyl_str_new(vm, stext, (uint32_t)strlen(stext), false));
   Value ev[2] = {pyl_int(vm, eno), serr};
   Value at = v_ptrv(pyl_new_tuple(vm, ev, 2));
@@ -855,6 +858,10 @@ static Value seq_repeat(VM& vm, Value a, int64_t n) {
           memcpy(tmp->items + tmp->size, tmp->items, (size_t)chunk * sizeof(Value));
           tmp->size += (uint32_t)chunk;
         }
+        // 产物可能非 nursery 出生（PROPAGATE 期/清扫期/禁搬/超大）：批量拷贝后统一补屏障
+        if (!gc_is_nursery_object(vm, (GCObject*)tmp))
+          for (uint32_t i = 0; i < tmp->size; i++)
+            gc_barrier(vm, (GCObject*)tmp, tmp->items[i]);
       }
       return v_ptrv(tmp);
     }
@@ -873,6 +880,9 @@ static Value seq_repeat(VM& vm, Value a, int64_t n) {
           memcpy(out->items + sz, out->items, (size_t)chunk * sizeof(Value));
           sz += chunk;
         }
+        if (!gc_is_nursery_object(vm, (GCObject*)out))
+          for (uint32_t i = 0; i < out->len; i++)
+            gc_barrier(vm, (GCObject*)out, out->items[i]);
       }
       return v_ptrv(out);
     }
@@ -988,6 +998,9 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         t->len = (uint32_t)tot; t->hash_ok = 0; t->hash = 0;
         if (x->len) memcpy(t->items, x->items, (size_t)x->len * sizeof(Value));
         if (y->len) memcpy(t->items + x->len, y->items, (size_t)y->len * sizeof(Value));
+        // 产物可能非 nursery 出生（PROPAGATE 期/清扫期/禁搬/超大）：批量拷贝后补屏障
+        if (!gc_is_nursery_object(vm, (GCObject*)t))
+          for (uint32_t i = 0; i < t->len; i++) gc_barrier(vm, (GCObject*)t, t->items[i]);
         return v_ptrv(t);
       }
       default: break;
@@ -1600,7 +1613,12 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
     // 源下标在分配之后才换成栈指针（pyl_new_tuple 拷贝自 co->stack；分配不搬栈，保留为稳健写法——历史：emergency 回收时期 gc_alloc 可能搬栈）
     Tuple* t = (Tuple*)gc_alloc(vm, T_TUPLE, sizeof(Tuple) + extra * sizeof(Value));
     t->len = extra; t->hash_ok = 0; t->hash = 0;
-    if (extra) memcpy(t->items, co->stack + func_idx + 1 + params, extra * sizeof(Value));
+    if (extra) {
+      memcpy(t->items, co->stack + func_idx + 1 + params, extra * sizeof(Value));
+      // 超大 vararg 元组（>16KiB）或 GCS_SWEEP/禁搬窗出生即 OLD：需补 OLD→幼年屏障
+      if (!gc_is_nursery_object(vm, (GCObject*)t))
+        for (uint32_t i = 0; i < extra; i++) gc_barrier(vm, (GCObject*)t, t->items[i]);
+    }
     for (uint32_t i = 0; i < np; i++) co->stack[fb + i] = co->stack[func_idx + 1 + i];
     co->stack[fb + params] = v_ptrv(t);
     firstfree = params + 1;
@@ -1900,6 +1918,8 @@ static Value mv_ctor(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     MemView* m = (MemView*)gc_alloc(vm, T_MEMVIEW,
                                     sizeof(MemView) + 2 * sizeof(int64_t) * src->ndim);
     m->owner = src->owner;
+    // 视图可能以 OLD 出生（GCS_SWEEP/禁搬窗）：owner 为幼年 ByteArray/Array 时须入记忆集
+    gc_barrier(vm, (GCObject*)m, m->owner);
     m->data = src->data;
     m->hash = 0;
     m->len = src->len;
@@ -2226,6 +2246,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
       m->globals = nullptr;
       m->name = (Str*)v_ptr(a0);
       m->globals = pyl_new_dict(vm);
+      gc_barrier(vm, (GCObject*)m, v_ptrv(m->name));  // 清扫期 Module 出生即 OLD、name 可为幼年 Str
       gc_barrier(vm, (GCObject*)m, v_ptrv(m->globals));  // 清扫期 Module 出生即 OLD
       dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), a0);
       return v_ptrv(m);
@@ -2394,6 +2415,8 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
       } else {
         Instance* in = (Instance*)gc_alloc_tmp(vm, T_INSTANCE, sizeof(Instance));
         in->type = t;
+        // 实例可能以 OLD 出生（GCS_SWEEP/禁搬窗）而类仍是幼年非搬 Type：补 OLD→幼年屏障
+        gc_barrier(vm, (GCObject*)in, v_ptrv(t));
         gc_nrs_track_finalizer(vm, in);  // nursery 侧表：__init__ 抛错时实例仍可被回收
         in->attrs_version = 0;
         in->attrs = nullptr;
@@ -3048,6 +3071,9 @@ enter_loop:;
             Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));
             b->self = obj;
             b->func = ic->val;
+            // Bound 可能以 OLD 出生（GCS_SWEEP/禁搬窗）：self/func 可为幼年引用，须入记忆集
+            gc_barrier(vm, (GCObject*)b, b->self);
+            gc_barrier(vm, (GCObject*)b, b->func);
             vm.co->ci->base[i_a(inst)] = v_ptrv(b);
             continue;  // gc_alloc_tmp 不触发 GC
           } else {
@@ -3069,6 +3095,8 @@ enter_loop:;
           Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));
           b->self = obj;
           b->func = ic->val;
+          gc_barrier(vm, (GCObject*)b, b->self);  // OLD Bound → 幼年 self/func
+          gc_barrier(vm, (GCObject*)b, b->func);
           vm.co->ci->base[i_a(inst)] = v_ptrv(b);  // 写回经恒稳 ci（与下方 kind3 慢路径同型）
           continue;
         }
@@ -3127,6 +3155,8 @@ enter_loop:;
         Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));  // 建出即写回，不入根
         b->self = obj;
         b->func = raw;
+        gc_barrier(vm, (GCObject*)b, b->self);  // OLD Bound → 幼年 self/func
+        gc_barrier(vm, (GCObject*)b, b->func);
         vm.co->ci->base[i_a(inst)] = v_ptrv(b);
         ic->key1 = fp_m; ic->key2 = (uintptr_t)name; ic->ver1 = ver_type;
         ic->ver2 = ver_attrs;  // 陈旧性修复配套：实例形状代一并入键（命中侧校验）
@@ -3726,6 +3756,9 @@ enter_loop:;
         list_reserve(vm, l, n);
         memcpy(l->items, vm.co->ci->base + i_a(inst) + 1, n * sizeof(Value));
         l->size = n;
+        // 列表可能以 OLD 出生（GCS_SWEEP/禁搬窗）：批量拷贝后补 OLD→幼年屏障
+        if (!gc_is_nursery_object(vm, (GCObject*)l))
+          for (uint32_t i = 0; i < n; i++) gc_barrier(vm, (GCObject*)l, l->items[i]);
       }
       vm.co->ci->base[i_a(inst)] = v_ptrv(l);
       gc_safepoint_blocked(vm);
@@ -3752,6 +3785,9 @@ enter_loop:;
       if (n) {
         for (uint32_t i = 0; i < n; i++) chk_def(vm, vm.co->ci->base[i_a(inst) + 1 + i]);
         memcpy(t->items, vm.co->ci->base + i_a(inst) + 1, n * sizeof(Value));
+        // 元组可能以 OLD 出生（GCS_SWEEP/禁搬窗/超大）：批量拷贝后补 OLD→幼年屏障
+        if (!gc_is_nursery_object(vm, (GCObject*)t))
+          for (uint32_t i = 0; i < n; i++) gc_barrier(vm, (GCObject*)t, t->items[i]);
       }
       vm.co->ci->base[i_a(inst)] = v_ptrv(t);
       gc_safepoint_blocked(vm);
@@ -3850,6 +3886,11 @@ enter_loop:;
           fn->upvals[i] = find_open_upval(vm, (uint32_t)(ci->base - vm.co->stack) + d->idx);
         else fn->upvals[i] = parent->upvals[d->idx];
       }
+      // fn 可能以 OLD 出生（GCS_SWEEP/禁搬窗）：UPVAL 不可搬但可为幼年非 nursery 对象，
+      // 老函数持幼年 Upvalue 必须入记忆集（审计-11 C2）
+      if (!gc_is_nursery_object(vm, (GCObject*)fn))
+        for (uint32_t i = 0; i < child->nupvals; i++)
+          gc_barrier(vm, (GCObject*)fn, v_ptrv(fn->upvals[i]));
       ci->base[i_a(inst)] = v_ptrv(fn);
       gc_safepoint_blocked(vm);
       VM_BREAK();
@@ -5540,6 +5581,8 @@ Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env) {
   u->slot = &u->closed;
   u->next_open = nullptr;
   fn->upvals[0] = u;
+  // fn 出生可能即 OLD（GCS_SWEEP/禁搬窗）：UPVAL 非搬运类型但可为幼年，老函数持幼年 Upvalue 须登记
+  gc_barrier(vm, (GCObject*)fn, v_ptrv(u));
   return v_ptrv(fn);
 }
 
@@ -5558,6 +5601,7 @@ static void register_main_module(VM& vm, Dict* env) {
   m->globals = nullptr;
   m->name = kmain;
   m->globals = env;
+  gc_barrier(vm, (GCObject*)m, v_ptrv(m->name));  // 清扫期 Module 出生即 OLD、name 可为幼年 Str
   gc_barrier(vm, (GCObject*)m, v_ptrv(env));  // 清扫期 Module 出生即 OLD、env 可为幼年
   dict_set_str(vm, vm.modules, kmain, v_ptrv(m));  // 登记（m 转 modules 生根）
 }

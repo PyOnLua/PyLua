@@ -48,6 +48,12 @@ Value lru_make_key(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool typed) 
   t->len = klen;
   t->hash_ok = 0;
   t->hash = 0;
+  // 键元组可能以 OLD 出生（GCS_SWEEP/禁搬窗/超大）：填充完毕后补 OLD→幼年屏障（审计-11 C2）
+  auto done = [&]() -> Value {
+    if (!gc_is_nursery_object(vm, (GCObject*)t))
+      for (uint32_t i = 0; i < t->len; i++) gc_barrier(vm, (GCObject*)t, t->items[i]);
+    return v_ptrv(t);
+  };
   VM& v = vm;
   Coroutine* co = v.co;
   for (int i = 0; i < nargs; i++) t->items[i] = co->stack[args_base + (uint32_t)i];
@@ -67,14 +73,14 @@ Value lru_make_key(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool typed) 
     uint32_t w = nargs + (nkw ? 1 + 2 * nkw : 0);
     for (int i = 0; i < nargs; i++) t->items[w + (uint32_t)i] = pyl_type_of(vm, t->items[i]);
     w += (uint32_t)nargs;
-    if (!kw) return v_ptrv(t);  // typed 但无 kw（kw 可为 nullptr——空指针守卫）
+    if (!kw) return done();  // typed 但无 kw（kw 可为 nullptr——空指针守卫）
     for (uint32_t ei = 0; ei < kw->esize; ei++) {
       Entry& e = kw->entries[ei];
       if (e.k == VAL_UNDEF) continue;
       t->items[w++] = pyl_type_of(vm, e.v);
     }
   }
-  return v_ptrv(t);
+  return done();
 }
 
 }  // namespace

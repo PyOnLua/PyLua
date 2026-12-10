@@ -242,7 +242,12 @@ Tuple* pyl_new_tuple(VM& vm, const Value* items, uint32_t n) {
   if (n == 0 && vm.empty_tuple) return vm.empty_tuple;  // 全局只读单例（CPython 同型）
   Tuple* t = (Tuple*)gc_alloc(vm, T_TUPLE, sizeof(Tuple) + n * sizeof(Value));
   t->len = n; t->hash_ok = 0; t->hash = 0;
-  if (n) memcpy(t->items, items, n * sizeof(Value));
+  if (n) {
+    memcpy(t->items, items, n * sizeof(Value));
+    // 元组可能以 OLD 出生（GCS_SWEEP/禁搬窗/超大）：拷贝后补 OLD→幼年屏障（审计-11 C2）
+    if (!gc_is_nursery_object(vm, (GCObject*)t))
+      for (uint32_t i = 0; i < n; i++) gc_barrier(vm, (GCObject*)t, t->items[i]);
+  }
   return t;
 }
 Dict* pyl_new_dict_tmp(VM& vm) {
@@ -292,6 +297,10 @@ Value pyl_len_val(VM& vm, uint64_t n) {
 Slice* pyl_new_slice(VM& vm, Value start, Value stop, Value step) {
   Slice* s = (Slice*)gc_alloc(vm, T_SLICE, sizeof(Slice));
   s->start = start; s->stop = stop; s->step = step;
+  // Slice 可搬：GCS_SWEEP/禁搬窗以 OLD 出生时，三分量（任意脚本值）须补屏障
+  gc_barrier(vm, (GCObject*)s, start);
+  gc_barrier(vm, (GCObject*)s, stop);
+  gc_barrier(vm, (GCObject*)s, step);
   return s;
 }
 
@@ -302,6 +311,8 @@ Set* pyl_new_set_tmp(VM& vm, bool frozen) {
   s->items = nullptr;
   s->frozen = frozen ? 1 : 0;
   s->items = pyl_new_dict_tmp(vm);  // 内部条目块经 s 可达，不单独入根
+  // Set 可搬：GCS_SWEEP/禁搬窗以 OLD 出生时，条目字典为幼年 → 补 OLD→幼年屏障
+  gc_barrier(vm, (GCObject*)s, v_ptrv(s->items));
   return s;
 }
 Set* pyl_new_set(VM& vm, bool frozen) {
@@ -346,6 +357,7 @@ DictView* pyl_new_dictview(VM& vm, Dict* d, uint8_t kind) {
   DictView* v = (DictView*)gc_alloc(vm, T_DICTVIEW, sizeof(DictView));
   v->d = d;
   v->kind = kind;
+  gc_barrier(vm, (GCObject*)v, v_ptrv(d));  // OLD 视图 → 幼年源字典（审计-11 C2）
   return v;
 }
 
@@ -353,6 +365,7 @@ DictView* pyl_new_dictview(VM& vm, Dict* d, uint8_t kind) {
 MappingProxy* pyl_new_mappingproxy(VM& vm, Dict* d) {
   MappingProxy* m = (MappingProxy*)gc_alloc(vm, T_MAPPINGPROXY, sizeof(MappingProxy));
   m->d = d;
+  gc_barrier(vm, (GCObject*)m, v_ptrv(d));  // 同上
   return m;
 }
 
@@ -385,6 +398,8 @@ MemView* pyl_new_memview(VM& vm, Value owner) {
   }
   MemView* m = (MemView*)gc_alloc(vm, T_MEMVIEW, sizeof(MemView) + 2 * sizeof(int64_t));
   m->owner = owner;
+  // 视图可能以 OLD 出生（GCS_SWEEP/禁搬窗）：owner 为幼年 ByteArray/Array 时须入记忆集
+  gc_barrier(vm, (GCObject*)m, owner);
   m->data = d;
   m->hash = 0;
   m->len = n;
@@ -675,6 +690,8 @@ Value mv_derive(VM& vm, MemView* m, const uint8_t* data, uint32_t len, uint8_t r
                        const int64_t* shape, const int64_t* strides) {
   MemView* nm = (MemView*)gc_alloc(vm, T_MEMVIEW, sizeof(MemView) + 2 * sizeof(int64_t) * m->ndim);
   nm->owner = m->owner;
+  // 派生视图可能以 OLD 出生（GCS_SWEEP/禁搬窗）：owner 为幼年时须入记忆集（审计-11 C2）
+  gc_barrier(vm, (GCObject*)nm, m->owner);
   nm->data = data;
   nm->hash = 0;
   nm->len = len;
@@ -2782,6 +2799,9 @@ bool pyl_type_has_finalizer(VM& vm, Type* t) {
 static Value bind_method(VM& vm, Value self, Value func) {
   Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
   b->self = self; b->func = func;
+  // Bound 可能以 OLD 出生（GCS_SWEEP/禁搬窗）：self/func 可为幼年引用（审计-11 C2）
+  gc_barrier(vm, (GCObject*)b, self);
+  gc_barrier(vm, (GCObject*)b, func);
   return v_ptrv(b);
 }
 
@@ -2989,6 +3009,9 @@ static Value super_getattr(VM& vm, Super* sp, Str* name) {
       Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
       b->self = self_v;
       b->func = out;
+      // Bound 可能以 OLD 出生（GCS_SWEEP/禁搬窗）：self/func 可为幼年引用（审计-11 C2）
+      gc_barrier(vm, (GCObject*)b, b->self);
+      gc_barrier(vm, (GCObject*)b, b->func);
       return v_ptrv(b);
     }
     return out;
@@ -3000,6 +3023,8 @@ static Value super_getattr(VM& vm, Super* sp, Str* name) {
       Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
       b->self = sp->obj;
       b->func = f;
+      gc_barrier(vm, (GCObject*)b, b->self);  // OLD Bound → 幼年 self/func
+      gc_barrier(vm, (GCObject*)b, b->func);
       return v_ptrv(b);
     }
   }
@@ -3010,6 +3035,8 @@ static Value super_getattr(VM& vm, Super* sp, Str* name) {
       Bound* b = (Bound*)gc_alloc(vm, T_BOUND, sizeof(Bound));
       b->self = v_is_ptr(sp->bind) ? sp->bind : sp->obj;
       b->func = f;
+      gc_barrier(vm, (GCObject*)b, b->self);  // OLD Bound → 幼年 self/func
+      gc_barrier(vm, (GCObject*)b, b->func);
       return v_ptrv(b);
     }
   }
@@ -6040,12 +6067,14 @@ Value pyl_getiter(VM& vm, Value v) {
         Iter* it = (Iter*)gc_alloc(vm, T_ITER, sizeof(Iter));
         it->src = v; it->pos = 0;
         it->gen = (o->tt == T_DICT) ? ((Dict*)o)->gen : 0;
+        gc_barrier(vm, (GCObject*)it, it->src);  // OLD 迭代器 → 幼年源容器（审计-11 C2）
         return v_ptrv(it);
       }
       case T_ARRAY: {
         Iter* it = (Iter*)gc_alloc(vm, T_ITER, sizeof(Iter));
         it->src = v; it->pos = 0;
         it->gen = 0;
+        gc_barrier(vm, (GCObject*)it, it->src);
         return v_ptrv(it);
       }
       case T_SET: {  // 直接迭代内部键表：与 dict 迭代失效语义一致（增删即失效）
@@ -6054,6 +6083,7 @@ Value pyl_getiter(VM& vm, Value v) {
         it->src = v_ptrv(s->items);
         it->pos = 0;
         it->gen = s->items->gen;
+        gc_barrier(vm, (GCObject*)it, it->src);
         return v_ptrv(it);
       }
       case T_DICTVIEW: {  // 视图迭代：持视图（GC 经视图标记源字典）
@@ -6062,6 +6092,7 @@ Value pyl_getiter(VM& vm, Value v) {
         it->src = v_ptrv(v);
         it->pos = 0;
         it->gen = v->d->gen;
+        gc_barrier(vm, (GCObject*)it, it->src);
         return v_ptrv(it);
       }
       case T_FILE:    // 文件即自身迭代器（耗尽语义同 Python）
@@ -6079,6 +6110,7 @@ Value pyl_getiter(VM& vm, Value v) {
         it->src = v;  // 持视图值（GC 经 Iter 标记视图 → 视图标记基对象）
         it->pos = 0;
         it->gen = 0;
+        gc_barrier(vm, (GCObject*)it, it->src);  // OLD 迭代器 → 幼年视图
         return v_ptrv(it);
       }
       case T_INSTANCE: {
