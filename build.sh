@@ -149,9 +149,8 @@ else
   find stdlib -name '*.plc' -delete
 fi
 
-# 内核源集不含可选分配器覆盖适配 TU（它只编进 build/libmimalloc.a，见下方 MIMALLOC 段）
-# src/mm 是下一代内存子系统，尚未接入；本轮只落盘代码，不参与构建。
-SRC=$(find src -name '*.cpp' ! -name 'mimalloc_override.cpp' ! -path 'src/mm/*' | sort)
+# 内核源集含 src/mm（Immix 子系统，M3 opt-in）。
+SRC=$(find src -name '*.cpp' ! -name 'mimalloc_override.cpp' | sort)
 mkdir -p build build/tmp   # build/tmp：suite 155/160 的 os.mkdir 暂存父目录（非递归）
 # 对象目录必须从空开始：下方 OBJS 用 find 全目录收集，删除/改名 .cpp 后的陈旧 .o 会被静默链入
 rm -rf build/obj
@@ -248,8 +247,8 @@ case "$("$CC_" -dumpmachine)" in
   *mingw*|*windows*) NET_LIBS="-lws2_32"; MINGW=1 ;;
   *)                NET_LIBS="";        MINGW=0 ;;
 esac
-# mimalloc 在 POSIX 需 pthread（Windows 无需额外库；POSIX 形态见 third_party/mimalloc/README.md）
-if [ "$MIMALLOC" = "1" ] && [ "$MINGW" = 0 ]; then NET_LIBS="$NET_LIBS -lpthread"; fi
+# mimalloc 在 POSIX 需 pthread；src/mm 的保守栈扫描也需要 pthread。
+if [ "$MINGW" = 0 ]; then NET_LIBS="$NET_LIBS -lpthread"; fi
 
 # ---- 内核对象化编译（一次；-fPIC 兼顾静态/动态库两形态）----
 for f in $SRC; do

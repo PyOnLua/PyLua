@@ -5183,7 +5183,6 @@ Value pyl_call(VM& vm, Value f, Value* args, uint32_t nargs) {
 }
 
 Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
-  gc_assert_allowed(vm, "pyl_call_kw");
   PYL_APICHECK_VALUE(vm, f, "pyl_call_kw.f");
   Coroutine* co = vm.co;
   uint32_t top = co->stack_top;
@@ -5199,6 +5198,7 @@ Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
   co->stack[top] = f;
   for (uint32_t i = 0; i < nargs; i++) co->stack[top + 1 + i] = args[i];
   stack_raise_top(co, top + 1 + nargs, top + 1 + nargs);
+  gc_assert_allowed(vm, "pyl_call_kw");  // 实参已成根后才能进入可 GC 调用
 #ifdef PYLUA_APICHECK
   if (vm.reentry_seq != reentry_seq0) {  // 传不钉契约：实参成根之前不得有任何重入
     fprintf(stderr, "[apicheck] pyl_call_kw: 实参成根之前发生重入（违反传不钉契约）\n");
@@ -5385,7 +5385,6 @@ static bool mon_py_resume_guarded(VM& vm, CallInfo* ci) {
 }
 
 Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
-  gc_assert_allowed(vm, "pyl_resume");
   // 「传不钉」契约：到下方 `co->resume_arg = arg` 之前不得有任何重入（arg 写入协程字段才成根——gc_trav_coroutine 扫它）。
 #ifdef PYLUA_APICHECK
   uint32_t reentry_seq0 = vm.reentry_seq;
@@ -5421,6 +5420,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   }
 #endif
   gc_barrier(vm, (GCObject*)co, arg);
+  gc_assert_allowed(vm, "pyl_resume");  // resume_arg 已成根后才能进入可 GC 调用
 
   uint32_t localpin_n0 = vm.local_pin_n;  // yield 落点：生成器内被抛弃帧的 LocalPin 摘链
   uint16_t exec_d0 = vm.gc.exec_depth;

@@ -113,6 +113,10 @@ class ImmixSpace {
   // GC 生命周期。
   void begin_collection();
   void sweep(Heap& heap);
+  // 外部回收器（旧内核）驱动：keep 返回 true 的对象保留，false 视为死亡并清位。
+  // 不修改对象 flags；payload/uid 由回调自行处理。
+  using KeepFn = bool (*)(void* ctx, GCObject* obj);
+  void sweep_custom(KeepFn keep, void* ctx);
   void finish_collection();
 
   // 只清运行时标记位（不释放对象）。full GC 收尾对残留 pinned 对象使用。
