@@ -970,7 +970,7 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
   vm.ext_nargs = 1;
   vm.ext_kw = nullptr;
   if (owner_obj) vm.ext_self = owner_obj;
-  jmp_buf jb;
+  jmp_buf jb;  // owner 令牌（无 setjmp）
   jmp_buf* volatile saved = vm.recover;
   Coroutine* volatile co0 = vm.co;
   CallInfo* volatile ci0 = vm.co->ci;
@@ -983,26 +983,10 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
   uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
   vm.recover = &jb;
-  if (setjmp(jb)) {
-    pyl_gc_pause_land(vm, pause_d0);  // 落点第一句：作废被抛弃帧里的 GcPause 登记
-    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
-    abi_frame_release(vm, abi_base);
-    vm.abi_temp_floor = save_abi_floor;
-    vm.abi_roots_floor = save_abi_roots_floor;
-    vm.ext_roots_floor = save_floor;
-    vm.ext_self = save_self;
-    vm.ext_args_base = save_base;
-    vm.ext_nargs = save_n;
-    vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
-    stack_shrink_top(vm.co, ab);
-    pyl_throw(vm, vm.err);
-  }
   vm.ext_roots_floor = entry_roots_n;
   vm.abi_temp_floor = abi_base;
   vm.abi_roots_floor = vm.abi_roots_n;
-#if defined(PYLUA_CPP_THROW)
   try {
-#endif
   {
     // ABI v8：payload 是"立即数或句柄"，ext 实参槽必须放解码后的 Value（api->arg 直接读栈）。
     // 解码放在 setjmp 之后：陈旧句柄 pyl_error 走本层落点，不穿透插件 C 栈帧（审计-11 M8）。
@@ -1013,7 +997,6 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
     if (vm.co->dead_wm < ab + 1) vm.co->dead_wm = ab + 1;
     fn(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, ab, 1, nullptr, user);
   }
-#if defined(PYLUA_CPP_THROW)
   } catch (const PylThrown&) {
     pyl_gc_pause_land(vm, pause_d0);
     pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
@@ -1028,7 +1011,6 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
     stack_shrink_top(vm.co, ab);
     throw;
   }
-#endif
   abi_frame_release(vm, abi_base);
   vm.abi_temp_floor = save_abi_floor;
   vm.abi_roots_floor = save_abi_roots_floor;

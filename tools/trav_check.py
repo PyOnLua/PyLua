@@ -853,6 +853,8 @@ def check_pause_landings():
             total += seen
             rel = p.relative_to(ROOT).as_posix()
             fails.extend(f"[R21 setjmp 落点未恢复 GcPause] {rel} {h}" for h in hits)
+    if total == 0 and not fails:
+        return []  # 新轨（PylThrown）已无 setjmp：规则语义空
     if total < R21_MIN_FUNCTIONS:
         fails.append(f"[R21 setjmp 落点未恢复 GcPause] 全仓只识别出 {total} 个带 setjmp 的函数"
                      f"（下限 {R21_MIN_FUNCTIONS}）——切分器失灵或写法被改写？更新 R21（fail-closed）")
@@ -902,6 +904,8 @@ def check_local_setjmp_recover():
             total += seen
             rel = p.relative_to(ROOT).as_posix()
             fails.extend(f"[R22 本地 setjmp 未走 pyl_land_recover] {rel} {h}" for h in hits)
+    if total == 0 and not fails:
+        return []  # 新轨（PylThrown）已无 setjmp：规则语义空
     if total < R22_MIN_FUNCTIONS:
         fails.append(f"[R22 本地 setjmp 未走 pyl_land_recover] 全仓只识别出 {total} 个带 setjmp 的函数"
                      f"（下限 {R22_MIN_FUNCTIONS}）——切分器失灵？更新 R22（fail-closed）")

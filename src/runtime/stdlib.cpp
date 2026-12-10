@@ -1963,28 +1963,18 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   yyjson_mut_doc* doc = yyjson_mut_doc_new(&alc);
   if (!doc) pyl_error(vm, EXC_MEMORY, "json: out of memory");
   // 实参 ARG(0) 在协程栈上本就是根
-  jmp_buf dp_jb;
+  jmp_buf dp_jb;  // owner 令牌（无 setjmp）
   jmp_buf* volatile dp_saved = vm.recover;
   Coroutine* volatile dp_co = vm.co;
   CallInfo* volatile dp_ci = vm.co->ci;
   uint32_t volatile dp_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
-  uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+  uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
   yyjson_mut_doc* volatile dp_doc = doc;
   char* volatile dp_txt = nullptr;
-  if (setjmp(dp_jb)) {
-    pyl_land_recover(vm, &dp_jb, dp_saved, dp_co, dp_ci, dp_top, entry_roots_n, pause_d0,
-                     localpin_n0);
-    if (dp_doc) yyjson_mut_doc_free(dp_doc);
-    if (dp_txt) (alc.free)(alc.ctx, dp_txt);
-    std::unordered_set<uint64_t>().swap(ctx.active);
-    pyl_throw(vm, vm.err);
-  }
   vm.recover = &dp_jb;
-#if defined(PYLUA_CPP_THROW)
   try {
-#endif
   yyjson_mut_val* root = json_to_yy(vm, doc, ARG(0), 0, ctx);
   if (!root) pyl_error(vm, EXC_MEMORY, "json: out of memory");
   yyjson_mut_doc_set_root(doc, root);
@@ -2035,7 +2025,6 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   dp_txt = nullptr;
   (alc.free)(alc.ctx, txt);
   return v_ptrv(out);
-#if defined(PYLUA_CPP_THROW)
   } catch (const PylThrown&) {
     pyl_land_recover(vm, &dp_jb, dp_saved, dp_co, dp_ci, dp_top, entry_roots_n, pause_d0,
                      localpin_n0);
@@ -2044,7 +2033,6 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     std::unordered_set<uint64_t>().swap(ctx.active);
     throw;
   }
-#endif
 }
 
 static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -2080,36 +2068,26 @@ static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
       pyl_error(vm, EXC_MEMORY, "json: out of memory");
     pyl_error(vm, EXC_VALUE, "json: %s at position %u", err.msg, (unsigned)err.pos);
   }
-  jmp_buf ld_jb;
+  jmp_buf ld_jb;  // owner 令牌（无 setjmp）
   jmp_buf* volatile ld_saved = vm.recover;
   Coroutine* volatile ld_co = vm.co;
   CallInfo* volatile ld_ci = vm.co->ci;
   uint32_t volatile ld_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
-  uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+  uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  if (setjmp(ld_jb)) {
-    pyl_land_recover(vm, &ld_jb, ld_saved, ld_co, ld_ci, ld_top, entry_roots_n, pause_d0,
-                     localpin_n0);
-    yyjson_doc_free(doc);
-    pyl_throw(vm, vm.err);
-  }
   vm.recover = &ld_jb;
-#if defined(PYLUA_CPP_THROW)
   try {
-#endif
   Value r = json_from_yy(vm, yyjson_doc_get_root(doc), 0);
   vm.recover = ld_saved;
   yyjson_doc_free(doc);
   return r;
-#if defined(PYLUA_CPP_THROW)
   } catch (const PylThrown&) {
     pyl_land_recover(vm, &ld_jb, ld_saved, ld_co, ld_ci, ld_top, entry_roots_n, pause_d0,
                      localpin_n0);
     yyjson_doc_free(doc);
     throw;
   }
-#endif
 }
 
 // ---------------- gc 模块 ----

@@ -423,18 +423,7 @@ int main(int argc, char** argv) {
   //（跨线程现场，定位 winpthreads 启动竞态一类只在并发下出现的崩溃）
   pyl_install_crash_dump("pylua");
 #endif
-  // 装载期守护锚（2026-11-23 NTH 收口轮）：bootstrap/首编译窗无 execute 帧的 OOM
-  // 致命上抛落此转干净致命错 exit(1)（此前 "pylua internal: throw outside
-  // execution" abort；CPython 启动期 OOM 同型）。锚覆盖 main 全程——运行期真
-  // "outside execution" 引擎缺陷亦落此（消息口径取主因 OOM，遮蔽 abort 换确定
-  // 退出码，CLI 形态可接受）
-  jmp_buf fatal_jb;
-  if (setjmp(fatal_jb) == 0) {
-    pyl_set_fatal_anchor(&fatal_jb);
-  } else {
-    fprintf(stderr, "pylua: fatal: out of memory during initialization\n");
-    return 1;
-  }
+  // 新轨：装载期错误走 PylThrown + 顶层 main 的 catch，不再设置非局部跳转锚。
 #ifdef _WIN32
   std::vector<std::string> u8_args((size_t)argc);
   std::vector<char*> u8_argv((size_t)argc);

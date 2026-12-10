@@ -477,34 +477,20 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   u->slot = &u->closed;
   u->next_open = nullptr;
   fn->upvals[0] = u;
-  // 本地落点：模块体抛错走 longjmp——模块上面已先注册进 modules（循环导入需要），失败后留在缓存里，下次 import 静默拿到半初始化模块。
-  jmp_buf jb;
+  // 本地收口：模块体抛错时从 modules/父包摘除，避免半初始化模块留在缓存。
+  jmp_buf jb;  // owner 令牌（无 setjmp）
   jmp_buf* volatile saved = vm.recover;
   Coroutine* volatile entry_co = vm.co;
   CallInfo* volatile entry_ci = vm.co->ci;
   uint32_t volatile entry_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
-  uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位
+  uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  if (setjmp(jb)) {
-    pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                     localpin_n0);
-    Value cur;
-    // 仅当缓存里仍是本模块时才摘（模块体里可能已被替换或删除）
-    if (dict_get_str(vm, vm.modules, name, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
-      dict_del_str(vm, vm.modules, name);
-    if (pm && dict_get_str(vm, pm->globals, pseg, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
-      dict_del_str(vm, pm->globals, pseg);
-    pyl_throw(vm, vm.err);
-  }
   vm.recover = &jb;
-#if defined(PYLUA_CPP_THROW)
   try {
-#endif
   pyl_call(vm, v_ptrv(fn), nullptr, 0);
   vm.recover = saved;
   return m;  // m 已注册 modules、fn 执行毕——作用域出口统一回收
-#if defined(PYLUA_CPP_THROW)
   } catch (const PylThrown&) {
     pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
                      localpin_n0);
@@ -515,7 +501,6 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
       dict_del_str(vm, pm->globals, pseg);
     throw;
   }
-#endif
 }
 
 Module* pyl_import_module(VM& vm, Str* name) {

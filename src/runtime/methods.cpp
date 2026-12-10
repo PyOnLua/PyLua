@@ -1229,19 +1229,11 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t volatile entry_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   Value pending_exc = VAL_NONE;
-  uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位（setjmp 之后不再改）
+  uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  if (setjmp(sort_jb)) {
-    pyl_land_recover(vm, &sort_jb, saved_recover, entry_co, entry_ci, entry_top,
-                     entry_roots_n, pause_d0, localpin_n0);
-    pending_exc = vm.err;  // volatile 语义经结构成员/参数规避：此值仅在 longjmp 后写一次
-  } else {
-    vm.recover = &sort_jb;
-#if defined(PYLUA_CPP_THROW)
-    try {
-#endif
-    // nogc: 本函数带本地 setjmp（禁 RAII）。key 直接写进缓冲 List：keys_l 可能在回调触发的
-    // minor 中晋升为老年代，写入后补写屏障（下方 gc_barrier）。
+  vm.recover = &sort_jb;
+  try {
+    // key 直接写进缓冲 List：keys_l 可能在回调触发的 minor 中晋升为老年代，写入后补写屏障。
     for (uint32_t i = 0; i < sz; i++) {
       keys[i] = keyf == VAL_NONE ? items[i] : pyl_call(vm, keyf, &items[i], 1);
       // keys_l 可能在 key 回调触发的 minor 中被晋升：写入年轻 key 须补屏障
@@ -1379,14 +1371,11 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     memcpy(l->items, items, sz * sizeof(Value));  // 写回（l->items 现取：全程未跨用户代码缓存）
     for (uint32_t i = 0; i < sz; i++) gc_barrier(vm, (GCObject*)l, l->items[i]);
     vm.recover = saved_recover;
-#if defined(PYLUA_CPP_THROW)
     } catch (const PylThrown&) {
       pyl_land_recover(vm, &sort_jb, saved_recover, entry_co, entry_ci, entry_top,
                        entry_roots_n, pause_d0, localpin_n0);
       pending_exc = vm.err;
     }
-#endif
-  }
   vm.gc.move_freeze--;  // 正常/异常两路统一撤销（见入口）
   gc_unpin_frame(vm, pf);  // 正常/异常两路统一退水位（List 本体交 GC）
   if (pending_exc != VAL_NONE) pyl_throw(vm, pending_exc);
