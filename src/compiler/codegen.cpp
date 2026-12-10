@@ -3721,7 +3721,12 @@ struct Codegen {
       case NK_Del: {
         if (n->a->kind == NK_Name) {
           Res r = resolve(fs, n->a->str);
-          if (r.k == Res::LOCAL) fs->emit(mk_iABC(OP_LOADNIL, r.idx, 0, 0));
+          // 局部名写 VAL_UNDEF（不是 None）：调度循环的 chk_def 在后续任何读取点抛
+          // "local variable referenced before assignment"；先自读一次让重复 del 也报错（审计-11 L5）。
+          if (r.k == Res::LOCAL) {
+            fs->emit(mk_iABC(OP_MOVE, r.idx, r.idx, 0));  // k=0：UNDEF 即 chk_def
+            fs->emit(mk_iABx(OP_LOADK, r.idx, fs->kconst(VAL_UNDEF)));
+          }
           else if (r.k == Res::GLOBAL) {
             // 真删除：__delglobal__(name) 经调用帧 env 删除模块绑定
             int f = fs->reg();
@@ -4505,7 +4510,8 @@ void pyl_dump_proto(Proto* p, FILE* f, int indent) {
   for (uint32_t i = 0; i < p->nk; i++) {
     for (int q = 0; q < indent + 2; q++) fputc(' ', f);
     Value v = p->k[i];
-    if (v_is_int(v)) fprintf(f, "k[%u] = %lld\n", i, (long long)v_int(v));
+    if (v == VAL_UNDEF) fprintf(f, "k[%u] = <undef>\n", i);
+    else if (v_is_int(v)) fprintf(f, "k[%u] = %lld\n", i, (long long)v_int(v));
     else if (v_is_double(v)) fprintf(f, "k[%u] = %g\n", i, v_dbl(v));
     else if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) fprintf(f, "k[%u] = \"%s\"\n", i, ((Str*)v_ptr(v))->data);
     else fprintf(f, "k[%u] = <obj>\n", i);

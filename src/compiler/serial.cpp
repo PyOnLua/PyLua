@@ -174,6 +174,8 @@ static void ser_proto(Writer& w, Proto* p, bool strip) {
       Bytes* b = (Bytes*)v_ptr(v);
       w.w8(6);
       w.wstr(b->data, b->len);
+    } else if (v == VAL_UNDEF) {
+      w.w8(7);  // 已删局部名哨兵（del x；审计-11 L5）。旧运行时按未知 tag 拒收本 .plc
     } else {
       w.w8(0);  // 未知类型占位（不应出现）
     }
@@ -390,6 +392,8 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
       char* kp; uint32_t kl;
       if (!r.rstr(&kp, &kl)) break;
       ks[i].s.assign(kp, kl);
+    } else if (ks[i].tag == 7) {
+      // VAL_UNDEF：无载荷（已删局部名哨兵；审计-11 L5）
     } else if (ks[i].tag == 4) {
       uint8_t neg = r.r8();
       uint32_t nl = r.r32();
@@ -646,6 +650,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
         p->k[i] = bi_canonical(vm, b);
       }
     }
+    else if (ks[i].tag == 7) p->k[i] = VAL_UNDEF;  // 已删局部名哨兵
     else p->k[i] = VAL_NONE;
     gc_barrier(vm, (GCObject*)p, p->k[i]);  // 反序列化可能在 GCS_SWEEP 内：Proto 为 OLD，BigInt 等常量可为幼年
   }

@@ -3494,9 +3494,12 @@ enter_loop:;
         }
         // 慢路径可重入用户 __setattr__/property setter：obj/val 的寄存器槽可能被闭包改写，
         // 下方 IC 回填还要解引用裸 in —— 钉住接收者与值直到本指令结束。
-        PinGuard po(vm, obj), pv(vm, val);
+        // 铁律：调度循环内禁非平凡析构局部 → 无析构链节点（正常出口显式摘链，长跳按水位摘除）。
+        PinNode pn_obj, pn_val;
+        pin_node_attach(vm, pn_obj, obj);
+        pin_node_attach(vm, pn_val, val);
         pyl_setattr(vm, obj, name, val);  // 慢路径（__setattr__ 钩子 / property setter / 新键插入）
-        in = (Instance*)v_ptr(po.get());  // 钩子里的 GC 可能搬迁接收者
+        in = (Instance*)v_ptr(obj);  // 钩子里的 GC 可能搬迁接收者（链节点已就地更新）
         if (!in->attrs && !vm.gc.shape_off) {
           // shape 快速模式回填：当前布局含该名且无数据描述符/自定义钩子 → kind6 槽直写
           Value ta = type_find_attr(vm, in->type, name);
@@ -3523,7 +3526,7 @@ enter_loop:;
               !pyl_is_descr_obj(vm, ta) &&
               !pyl_type_has_custom_setattr(vm, in->type)) {
             int32_t ei = dict_find_index_str(vm, in->attrs, name);
-            in = (Instance*)v_ptr(po.get());
+            in = (Instance*)v_ptr(obj);
             if (ei >= 0 && in->attrs) {
               ic->key1 = ic_ptr_key((GCObject*)in);
               ic->aux = (uint32_t)ei;
@@ -3536,11 +3539,17 @@ enter_loop:;
             }
           }
         }
+        pin_node_detach(pn_val);
+        pin_node_detach(pn_obj);
         base = vm.co->ci->base;  // pyl_setattr 可重入 __setattr__/setter
         continue;
       }
-      PinGuard po(vm, obj), pv(vm, val);  // 同上：慢路径可重入，寄存器槽不可作根
-      pyl_setattr(vm, po.get(), name, pv.get());
+      PinNode pn_obj, pn_val;
+      pin_node_attach(vm, pn_obj, obj);  // 同上：慢路径可重入，寄存器槽不可作根
+      pin_node_attach(vm, pn_val, val);
+      pyl_setattr(vm, obj, name, val);
+      pin_node_detach(pn_val);
+      pin_node_detach(pn_obj);
       base = vm.co->ci->base;
       continue;
     }
@@ -3983,10 +3992,8 @@ enter_loop:;
       }
       Value callee = vm.co->stack[fi];
       chk_def(vm, callee);
-      LocalPin lpcallee(vm, callee);  // precall 内 bind_args/默认值 thunk 可搬迁：回填键按现地址重算
-      // CALL 点单态 IC（kind=8）：key1=被调者（BOUND 记内层函数）的 uid|bit63，key2=形状。
-      // uid 跨复制/晋升稳定，Call IC 不再需要地址代际；与属性 kind4（实例 uid 键）共用同一套
-      // "GC 对象身份键"语义（kind 编号只用于区分键槽布局）。
+      // CALL 点单态 IC（kind=8）：key1=被调者（BOUND 记内层函数）的地址|bit63，key2=形状。
+      // 地址键由 ic_addr_epoch 守卫：回填键必须在 precall 之后按现地址重算（慢路径内联）。
       ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
       if (ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 8 &&
           v_is_ptr(callee) && !mon_c_events_active(vm)) {
@@ -4057,29 +4064,33 @@ enter_loop:;
       // 慢路径：precall 全量分发，随后按形状回填缓存（多形/复杂形状不缓存）。
       // 键必须在 precall 之后按被调者的现地址算：入帧前的 fp 是旧地址，配上新
       // ic_addr_epoch 会让搬迁后的同址新函数假命中（CALL 直跳错误 Proto）。
-      auto call_ic_keys = [&](uintptr_t* k1, uint32_t* k2, int* valid) {
-        *k1 = 0; *k2 = 0; *valid = 0;
-        Value callee_now = lpcallee.get();
-        if (!v_is_ptr(callee_now)) return;
-        GCObject* c2 = v_ptr(callee_now);
-        if (c2->tt == T_FUNCTION && !(((Function*)c2)->p->flags & PF_GENERATOR)) {
-          *k1 = ic_ptr_key(c2); *k2 = 1; *valid = 1;
-        } else if (c2->tt == T_NATIVE) {
-          *k1 = ic_ptr_key(c2); *k2 = 2; *valid = 1;
-        } else if (c2->tt == T_BOUND && v_is_ptr(((Bound*)c2)->func)) {
-          GCObject* f2 = v_ptr(((Bound*)c2)->func);
-          if (f2->tt == T_FUNCTION && !(((Function*)f2)->p->flags & PF_GENERATOR)) {
-            *k1 = ic_ptr_key(f2); *k2 = 3; *valid = 1;
-          } else if (f2->tt == T_NATIVE) {
-            *k1 = ic_ptr_key(f2); *k2 = 4; *valid = 1;
-          }
-        }
-      };
+      // 铁律：调度循环内禁非平凡析构局部 → 无析构链节点；precall 后按现地址取键。
+      PinNode pn_callee;
+      pin_node_attach(vm, pn_callee, callee);
+      int pre_rc = precall(vm, fi, nargs, nullptr);
+      Value callee_now = callee;  // 链节点已就地更新到搬迁后地址
       uintptr_t ic_key1 = 0;
       uint32_t ic_key2 = 0;
       int ic_valid = 0;
-      if (precall(vm, fi, nargs, nullptr) == PRE_PY_FRAME) {
-        call_ic_keys(&ic_key1, &ic_key2, &ic_valid);
+      {
+        if (v_is_ptr(callee_now)) {
+          GCObject* c2 = v_ptr(callee_now);
+          if (c2->tt == T_FUNCTION && !(((Function*)c2)->p->flags & PF_GENERATOR)) {
+            ic_key1 = ic_ptr_key(c2); ic_key2 = 1; ic_valid = 1;
+          } else if (c2->tt == T_NATIVE) {
+            ic_key1 = ic_ptr_key(c2); ic_key2 = 2; ic_valid = 1;
+          } else if (c2->tt == T_BOUND && v_is_ptr(((Bound*)c2)->func)) {
+            GCObject* f2 = v_ptr(((Bound*)c2)->func);
+            if (f2->tt == T_FUNCTION && !(((Function*)f2)->p->flags & PF_GENERATOR)) {
+              ic_key1 = ic_ptr_key(f2); ic_key2 = 3; ic_valid = 1;
+            } else if (f2->tt == T_NATIVE) {
+              ic_key1 = ic_ptr_key(f2); ic_key2 = 4; ic_valid = 1;
+            }
+          }
+        }
+      }
+      pin_node_detach(pn_callee);  // 键已取，摘链
+      if (pre_rc == PRE_PY_FRAME) {
         ic->key1 = ic_key1; ic->key2 = ic_key2; ic->kind = 8;
         ic->val = VAL_NONE;  // kind8 不持 GC 引用（防止槽从值缓存 kind 切换时滞留）
         ic->valid = ic_valid ? vm.ic_epoch : 0;
@@ -4091,7 +4102,6 @@ enter_loop:;
           // 指令边界（进入被调帧）
         continue;
       }
-      call_ic_keys(&ic_key1, &ic_key2, &ic_valid);
       ic->key1 = ic_key1; ic->key2 = ic_key2; ic->kind = 8;
       ic->val = VAL_NONE;
       ic->valid = ic_valid ? vm.ic_epoch : 0;
@@ -4126,11 +4136,16 @@ enter_loop:;
           pyl_error(vm, EXC_TYPE, "**kwargs argument must be a dict");
         kw = (Dict*)v_ptr(kv);
       }
-      // kw 寄存器会被被调帧覆盖：用精确根槽保住到 bind_args/native 调用消费为止。
-      PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+      // kw 寄存器会被被调帧覆盖：用局部根节点保住到 bind_args/native 调用消费为止。
+      // 铁律：调度循环内禁非平凡析构局部 → 无析构链节点，正常出口显式摘链。
+      Value kwv = kw ? v_ptrv(kw) : VAL_NONE;
+      PinNode pn_kw;
+      pin_node_attach(vm, pn_kw, kwv);
       stack_grow(vm, vm.co, fi + la->size + 4);
       for (uint32_t i = 0; i < la->size; i++) vm.co->stack[fi + 1 + i] = la->items[i];
-      if (precall(vm, fi, la->size, kw) == PRE_PY_FRAME) {
+      int pre_rc = precall(vm, fi, la->size, kw);
+      pin_node_detach(pn_kw);  // precall 已消费 kw
+      if (pre_rc == PRE_PY_FRAME) {
         ci = vm.co->ci;
         base = ci->base;
         proto = ci->proto;
@@ -4177,7 +4192,10 @@ enter_loop:;
           pyl_error(vm, EXC_RUNTIME, "TAILCALL kw expects dict");
         kw = (Dict*)v_ptr(kwv);
       }
-      PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+      // 铁律：调度循环内禁非平凡析构局部 → 无析构链节点（每个正常出口显式摘链）。
+      Value kwv = kw ? v_ptrv(kw) : VAL_NONE;
+      PinNode pn_kw;
+      pin_node_attach(vm, pn_kw, kwv);
       Coroutine* co = vm.co;
       // bound 解包（self 方法递归——状态机主流形态；上限 4 跳防病态链）
       for (int gd = 0; gd < 4 && v_is_ptr(fv) && v_ptr(fv)->tt == T_BOUND; gd++) {
@@ -4198,7 +4216,6 @@ enter_loop:;
       if (fo->tt == T_NATIVE) {  // native：原地调用，结果落 [fi]——下条 RETURN 收尾
         stack_grow(vm, co, fi + nargs + 2 + 64);
         stack_raise_top(co, fi + nargs + 2, fi + 1 + nargs);  // +2 暂存槽清残留（同 precall）
-        uint32_t roots0 = co->roots_n;
           Value nr;
         if (__builtin_expect(vm.mon != nullptr && vm.mon->profile_c_active != 0, 0)) {
           uint32_t coff = 0;
@@ -4207,15 +4224,17 @@ enter_loop:;
         } else {
           nr = ((Native*)fo)->fn(vm, fi + 1, (int)nargs, kw);
         }
-        co->roots_n = roots0;
         co->stack[fi] = nr;
+        pin_node_detach(pn_kw);  // native 已消费 kw
         gc_safepoint_blocked(vm);
         VM_BREAK();
       }
       if (fo->tt == T_FUNCTION && !((((Function*)fo)->p->flags) & PF_GENERATOR)) {
         // 调试开启时不做尾调用帧复用：保留 f_back 帧链（pdb w/u/d 与 CPython 一致）
         if (__builtin_expect(vm.mon_active != 0, 0)) {
-          if (precall(vm, fi, nargs, kw) == PRE_PY_FRAME) {
+          int mrc = precall(vm, fi, nargs, kw);
+          pin_node_detach(pn_kw);  // precall 已消费 kw
+          if (mrc == PRE_PY_FRAME) {
             ci = vm.co->ci;
             base = ci->base;
             proto = ci->proto;
@@ -4267,6 +4286,7 @@ enter_loop:;
         base = ci->base;
         pc = p->code;
         ci = vm.co->ci;  // SYNC 展开式（同 CALL_LIST）
+        pin_node_detach(pn_kw);  // bind_args 已消费 kw
         gc_safepoint_blocked(vm);  // 安全点（原 CALL 尾同款）
         base = vm.co->ci->base;  // gc_check 可经 drain 回调/缩容搬迁栈
         continue;
@@ -4293,6 +4313,7 @@ enter_loop:;
           r = pyl_call_kw(vm, fv, co->stack + fi + 1, nargs, kw);
         }
         co->stack[fi] = r;
+        pin_node_detach(pn_kw);  // 调用已消费 kw
         gc_safepoint_blocked(vm);
         VM_BREAK();  // 下条 RETURN 收尾
       }
@@ -5058,23 +5079,29 @@ enter_loop:;
       if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
         if (!exc_is(vm, v, EXC_BASE))
           pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
-        LocalPin lpv(vm, v);  // exc_link 可经用户 __setattr__ 重入并搬迁异常值（审计-11 M5）
+        // 铁律：调度循环内禁非平凡析构局部。本支路必然 longjmp，链节点由落点水位摘除；
+        // exc_link 可经用户 __setattr__ 重入并搬迁异常值，链节点就地更新局部量（审计-11 M4）。
+        PinNode pn_v;
+        pin_node_attach(vm, pn_v, v);
         if (i_k(inst)) {
           Value cause = R(i_b(inst));
           chk_def(vm, cause);  // 缺省/垃圾槽不得进 exc_link
-          LocalPin lpcause(vm, cause);  // exc_link 可经用户 __setattr__ 重入，cause 随搬迁自动更新
-          if (!v_is_none(cause)) exc_link(vm, lpv.get(), "__cause__", cause);
-          exc_link(vm, lpv.get(), "__suppress_context__", VAL_TRUE);
+          PinNode pn_cause;  // exc_link 可重入：cause 随链节点就地更新
+          pin_node_attach(vm, pn_cause, cause);
+          if (!v_is_none(cause)) exc_link(vm, v, "__cause__", cause);
+          exc_link(vm, v, "__suppress_context__", VAL_TRUE);
         }
-        pyl_throw(vm, lpv.get());  // 隐式 __context__ 在 pyl_throw 单咽喉挂接
+        pyl_throw(vm, v);  // 隐式 __context__ 在 pyl_throw 单咽喉挂接
       }
       if (v_is_ptr(v) && v_ptr(v)->tt == T_TYPE) {
         // 🔴局部名不得叫 inst——会遮蔽指令变量致 i_k/i_b 读 Value 位（本轮实踩）
         Value cause = i_k(inst) ? R(i_b(inst)) : VAL_NONE;
         chk_def(vm, cause);  // 同上：缺省槽在 exc_link 前拦截
-        LocalPin lpcause(vm, cause);  // 构造异常实例可重入用户 __new__/__init__：cause 自动随搬迁更新
+        PinNode pn_cause;  // 构造异常实例可重入用户 __new__/__init__
+        pin_node_attach(vm, pn_cause, cause);
         Value exc_inst = pyl_call(vm, v, nullptr, 0);
-        LocalPin lpexc(vm, exc_inst);
+        PinNode pn_exc;
+        pin_node_attach(vm, pn_exc, exc_inst);
         if (!(v_is_ptr(exc_inst) && v_ptr(exc_inst)->tt == T_INSTANCE &&
               exc_is(vm, exc_inst, EXC_BASE)))
           pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");

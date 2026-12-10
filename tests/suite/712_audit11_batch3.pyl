@@ -145,4 +145,50 @@ src = 'def f():\n' + ('    import os\n' * 300) + '    return os.sep\n'
 imp = compile(src, '<imp300>', 'exec')
 imp()
 print('m10 ok')
+
+# ---- L5：del 局部名写 VAL_UNDEF——读取/重复删除抛 NameError，再赋值可恢复 ----
+def del_read():
+    x = 1
+    del x
+    try:
+        return x
+    except NameError:
+        return 'NameError'
+print('del read:', del_read())
+
+def del_again():
+    x = 1
+    del x
+    del x
+try:
+    del_again()
+except NameError:
+    print('double del NameError')
+
+def del_restore():
+    x = 1
+    del x
+    x = 2
+    return x
+print('del restore:', del_restore())
+
+def del_arg(x):
+    del x
+    return x
+try:
+    del_arg(7)
+except NameError:
+    print('del arg NameError')
+
+def del_capture():
+    x = [1]
+    def g():
+        return x
+    del x
+    try:
+        g()
+    except NameError:
+        return 'NameError'
+    return 'alive'
+print('del capture:', del_capture())
 print('done')

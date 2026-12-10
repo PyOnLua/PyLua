@@ -2574,9 +2574,18 @@ static void test_plc_closure_roundtrip() {
       "    return mid\n"
       "s, i = outer()()\n"
       "r = s() * 10 + i()\n",
+      // del 局部名：VAL_UNDEF 常量（PLC tag 7）往返后仍须在读取点抛 NameError（审计-11 L5）
+      "def f():\n"
+      "    x = 1\n"
+      "    del x\n"
+      "    try:\n"
+      "        return x\n"
+      "    except NameError:\n"
+      "        return 5\n"
+      "r = f()\n",
   };
-  const int64_t want[2] = {100, 12};
-  for (int si = 0; si < 2; si++) {
+  const int64_t want[3] = {100, 12, 5};
+  for (int si = 0; si < 3; si++) {
     const char* src = srcs[si];
     uint32_t len = (uint32_t)strlen(src);
     VM* vm = vm_create();
@@ -2600,7 +2609,7 @@ static void test_plc_closure_roundtrip() {
           for (uint32_t u = 0; u < lam->nupvals; u++)
             if (lam->upvals[u].instack && lam->upvals[u].idx >= lam->maxstack) has = true;
         CHECK(has);
-      } else {  // instack=0：inner 只捕获 1 个外层变量，但它是父级的第 2 个 upvalue
+      } else if (si == 1) {  // instack=0：inner 只捕获 1 个外层变量，但它是父级的第 2 个 upvalue
         Proto* mid = p->nprotos == 1 && p->protos[0]->nprotos == 1 ? p->protos[0]->protos[0] : nullptr;
         Proto* inner = mid && mid->nprotos == 2 ? mid->protos[1] : nullptr;
         bool has = false;

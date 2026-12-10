@@ -45,6 +45,7 @@ struct GCObject;
 struct Type;
 struct Shape;
 struct LocalPin;
+struct PinNode;
 
 namespace box {
 constexpr Value PAYLOAD = 0x0000FFFFFFFFFFFFull;
@@ -1016,7 +1017,9 @@ struct VM {
   // 对该槽执行 gc_mark_value（搬迁就地写回，局部变量随之更新）。longjmp 落点按入口计数
   // 水位批量摘除被抛弃帧的节点（pyl_localpin_land），故节点必须是栈对象且不得跨其局部
   // 变量的生命周期。LocalPin 必须声明在受保护调用之前、并在其返回后仍存活。
-  LocalPin* local_pins;
+  // 链节点类型是 POD PinNode：LocalPin 派生自它（RAII 析构），调度循环用裸 PinNode +
+  // pin_node_attach/detach（无析构——铁律；正常出口显式摘链，longjmp 由水位摘除）。
+  PinNode* local_pins;
   uint32_t local_pin_n;
   // P0-3 回退开关：1 = 恢复旧口径（≤40B 一律自动驻留）；0 = 只驻留标识符形短串。
   uint8_t str_intern_all;
@@ -1968,32 +1971,41 @@ inline void gc_unpin(VM& vm, uint32_t slot) { gc_unpin_at(vm.co, slot); }
 // 搬迁更新——调用方不需要也无法忘记重取。单线程 VM：侵入链 + 计数水位，无原子/无锁。
 // 生命周期纪律：LocalPin 必须声明在受保护调用之前，并在其返回后仍存活；只用于栈局部
 // Value（不得指向已出作用域的变量，不得堆分配/拷贝）。
-struct LocalPin {
-  VM& vm; Value* p; LocalPin* prev; LocalPin* next; bool linked;
-  explicit LocalPin(VM& vm_, Value& local)
-      : vm(vm_), p(&local), prev(nullptr), next(vm_.local_pins), linked(true) {
-    if (next) next->prev = this;
-    vm_.local_pins = this;
-    vm_.local_pin_n++;
+//
+// 链节点 PinNode 是 POD（平凡析构）：调度循环本体禁非平凡析构局部（longjmp 穿越），
+// 用裸 PinNode + pin_node_attach/detach——正常出口显式摘链，长跳出口按水位批量摘除。
+struct PinNode {
+  VM* vm; Value* p; PinNode* prev; PinNode* next; bool linked;
+};
+inline void pin_node_attach(VM& v, PinNode& n, Value& local) {
+  n.vm = &v; n.p = &local; n.prev = nullptr; n.next = v.local_pins; n.linked = true;
+  if (n.next) n.next->prev = &n;
+  v.local_pins = &n;
+  v.local_pin_n++;
+}
+inline void pin_node_detach(PinNode& n) {
+  if (!n.linked) return;
+  if (n.prev) n.prev->next = n.next;
+  else if (n.vm->local_pins == &n) n.vm->local_pins = n.next;
+  if (n.next) n.next->prev = n.prev;
+  n.prev = n.next = nullptr;
+  n.p = nullptr;
+  n.linked = false;
+  if (n.vm->local_pin_n) n.vm->local_pin_n--;
+}
+struct LocalPin : PinNode {
+  explicit LocalPin(VM& vm_, Value& local) {
+    pin_node_attach(vm_, *this, local);
   }
   ~LocalPin() { unlink(); }
   LocalPin(const LocalPin&) = delete;
   LocalPin& operator=(const LocalPin&) = delete;
-  void unlink() {
-    if (!linked) return;
-    if (prev) prev->next = next;
-    else if (vm.local_pins == this) vm.local_pins = next;
-    if (next) next->prev = prev;
-    prev = next = nullptr;
-    p = nullptr;
-    linked = false;
-    if (vm.local_pin_n) vm.local_pin_n--;
-  }
+  void unlink() { pin_node_detach(*this); }
   [[nodiscard]] Value get() const { return p ? *p : VAL_NONE; }  // 搬迁后的真相
   operator Value() const { return get(); }
   void set(Value v) { if (p) *p = v; }
 };
-// longjmp 水位：入口记 count；落点把被抛弃帧里的 LocalPin 节点批量摘除（不跑析构）。
+// longjmp 水位：入口记 count；落点把被抛弃帧里的 LocalPin/PinNode 批量摘除（不跑析构）。
 inline uint32_t pyl_localpin_mark(VM& vm) { return vm.local_pin_n; }
 inline void pyl_localpin_land(VM& vm, uint32_t mark) {
 #ifdef PYLUA_APICHECK
@@ -2004,7 +2016,7 @@ inline void pyl_localpin_land(VM& vm, uint32_t mark) {
   }
 #endif
   while (vm.local_pin_n > mark && vm.local_pins) {
-    LocalPin* n = vm.local_pins;
+    PinNode* n = vm.local_pins;
     vm.local_pins = n->next;
     if (vm.local_pins) vm.local_pins->prev = nullptr;
     n->prev = n->next = nullptr;
