@@ -62,8 +62,10 @@ struct HeapConfig {
   size_t chunk_bytes = 0;
   size_t large_object_threshold = kLargeObjectThreshold;
   size_t minor_threshold_bytes = 256u * 1024u;
-  uint32_t promote_after_minors = kPromoteAfterMinors;
+  uint32_t promote_after_minors = kPromoteAfterMinors;  // N：第 N 次 minor 晋升（年龄级 1..3）
   bool conservative_stack = true;
+  // 保留字段：新架构恒按"分配清零"契约执行（未初始化指针会直接破坏 GC 遍历），
+  // false 当前不生效。
   bool zero_on_alloc = true;
 };
 

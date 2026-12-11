@@ -102,8 +102,12 @@ static ICSlot* ics_alloc(VM& vm, Proto* p) {
                                          (size_t)p->ncode * sizeof(uint16_t));
   if (!map) return nullptr;
   uint32_t n = 0;
-  for (uint32_t i = 0; i < p->ncode; i++)
-    map[i] = ic_opcode((Op)(p->code[i] & 0x7F)) ? (uint16_t)n++ : 0xFFFF;
+  for (uint32_t i = 0; i < p->ncode; i++) {
+    // 紧凑槽号是 uint16；0xFFFF 是"非 IC"哨兵。超过 0xFFFE 个 IC 点时停用后续槽
+    // （退化为无 IC），绝不能让 n 回绕到与已有槽别名。
+    if (ic_opcode((Op)(p->code[i] & 0x7F)) && n < 0xFFFEu) map[i] = (uint16_t)n++;
+    else map[i] = 0xFFFF;
+  }
   ICSlot* t = nullptr;
   if (n) {
     t = (ICSlot*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (size_t)n * sizeof(ICSlot));
@@ -1165,6 +1169,8 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         case OP_BXOR: return pyl_int(vm, ia ^ ib);
         case OP_SHL: {
           if (ib < 0) pyl_error(vm, EXC_VALUE, "negative shift count");
+          // 负数左移在 C++ 是 UB（即便落在 __int128）：直接走 bigint 任意精度路径。
+          if (ia < 0) return big_shift(vm, bi_from_i64(vm, ia), ib, true);
           if (ib >= 62) return big_shift(vm, bi_from_i64(vm, ia), ib, true);
           __int128 r = (__int128)ia << ib;
           if (r > (__int128)INT64_MAX || r < (__int128)INT64_MIN)
@@ -1218,7 +1224,11 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         if (r != 0.0 && ((r < 0) != (y < 0))) r += y;
         return v_dblv(r);
       }
-      case OP_POW: return v_dblv(pow(x, y));
+      case OP_POW:
+        // CPython：0.0 的负数次幂抛 ZeroDivisionError（pow 本身返回 inf）
+        if (x == 0.0 && y < 0.0)
+          pyl_error(vm, EXC_ZERODIV, "0.0 cannot be raised to a negative power");
+        return v_dblv(pow(x, y));
       default: break;
     }
   }

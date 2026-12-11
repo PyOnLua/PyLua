@@ -548,7 +548,12 @@ void ImmixSpace::sweep(Heap& heap) {
         has_live = true;
         live_bytes_ += obj->size;
         obj->flags &= static_cast<uint16_t>(~(GC_MARKED | GC_PINNED | GC_FORWARDED));
-        if (gc_age(obj) < kAgeSurvival) gc_set_age(obj, kAgeSurvival);
+        // 每存活一轮年龄 +1 级（封顶 3）：Heap::evacuate 按 promote_after_minors 读取。
+        {
+          const uint16_t age = gc_age(obj);
+          if (age < (3u << GC_AGE_SHIFT))
+            gc_set_age(obj, static_cast<uint16_t>(age + (1u << GC_AGE_SHIFT)));
+        }
         // 仍留在 Immix 的对象不能标成 AGE_OLD；下一轮若解除 pin 再晋升。
       }
     }

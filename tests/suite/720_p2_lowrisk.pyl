@@ -1,0 +1,47 @@
+# 720_p2_lowrisk — P2 低风险修复回归：
+#   浮点 0.0 负数次幂、负数左移、set/dictview repr 环检测、os.fdopen 非法 fd。
+import os
+
+# 1) 0.0 ** 负指数：ZeroDivisionError（不是 inf）
+try:
+    x = 0.0 ** -1.0
+    print('zeropow MISSING', x)
+except ZeroDivisionError:
+    print('zeropow True')
+print(2.0 ** -1 == 0.5, (-0.0) ** 2 == 0.0)
+
+# 2) 负数左移走 bigint，不触发有符号移位 UB
+print((-5) << 2, (-1) << 100, 1 << 63)
+
+# 3) set repr 活跃路径环检测：6 个元素的 __repr__ 都回指外层 set
+class R:
+    def __init__(self, s):
+        self.s = s
+
+    def __repr__(self):
+        return repr(self.s)
+
+
+s = set()
+for i in range(6):
+    s.add(R(s))
+r = repr(s)
+print(r.count('set(...)'), len(r) < 200)
+
+# 4) dict_values repr 同类环
+d = {}
+v = d.values()
+for i in range(6):
+    d['k%d' % i] = v
+rv = repr(v)
+print(rv.count('dict_view(...)'), len(rv) < 300)
+
+# 5) os.fdopen 非法 fd：报 OSError/ValueError，不得终止进程
+try:
+    os.fdopen(-1)
+except (OSError, ValueError):
+    print('fdopen-error True')
+else:
+    print('fdopen-error MISSING')
+
+print('720 ok')

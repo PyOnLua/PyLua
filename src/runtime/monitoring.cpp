@@ -140,12 +140,13 @@ Value mon_code_for(VM& vm, Proto* p) {
   if (!p) return VAL_NONE;
   MonitorState* m = mon_state(vm);
   Value k = ptr_key(vm, p);
+  LocalPin lpk(vm, k);  // code 构造可跑 prelude 脚本/GC：T_INT64 键须跨重入保活并更新
   Value cv;
-  if (dict_get(vm, m->code_cache, k, &cv)) {
+  if (dict_get(vm, m->code_cache, lpk.get(), &cv)) {
     if (code_proto(cv) == p) return cv;  // 地址复用校验：payload 指向同一 Proto 才算命中
   }
   cv = pyl_code_from_proto(vm, p);
-  dict_set(vm, m->code_cache, k, cv);
+  dict_set(vm, m->code_cache, lpk.get(), cv);
   return cv;
 }
 

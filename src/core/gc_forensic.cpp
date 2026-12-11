@@ -495,6 +495,8 @@ void gc_debug_validate(VM& vm, bool pre_sweep) {
 #ifdef PYL_VM_TRACE
 void gc_trace_mark_dead(VM& vm, GCObject* o) {
   {
+    // Immix 对象不在 objects 链，但仍是登记中的合法对象：不是尸体。
+    if (vm.gc.immix && vm.gc.immix->object_start_for(o) == (mm::GCObject*)o) return;
     bool onlist = false;
     for (GCObject* x = vm.gc.objects; x; x = x->next)
       if (x == o) { onlist = true; break; }

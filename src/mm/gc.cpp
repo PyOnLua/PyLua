@@ -298,7 +298,12 @@ GCObject* Heap::evacuate(GCObject* obj) {
   }
 
   const TypeDescriptor& td = type_of(obj->tt);
-  const bool promote = promote_all_ || gc_age(obj) >= kAgeSurvival;
+  // promote_after_minors=N：第 N 次 minor 时晋升（年龄级 = N-1，1..3 封顶）。
+  uint32_t need_age = cfg_.promote_after_minors > 1 ? cfg_.promote_after_minors - 1u : 0u;
+  if (need_age > 3u) need_age = 3u;
+  const uint32_t age_level =
+      (static_cast<uint32_t>(obj->flags & GC_AGE_MASK)) >> GC_AGE_SHIFT;
+  const bool promote = promote_all_ || age_level >= need_age;
 
   GCObject* dst = nullptr;
   if (promote) dst = old_.allocate(obj->tt, obj->size);
@@ -323,8 +328,13 @@ GCObject* Heap::evacuate(GCObject* obj) {
   const uint16_t keep = static_cast<uint16_t>(
       obj->flags & ~(GC_MARKED | GC_PINNED | GC_FORWARDED | GC_REMEMBERED |
                      GC_AGE_MASK | GC_OLD));
+  // 复制存活 = 又活过一轮：年龄 +1 级（封顶 3）。不能固定写 kAgeSurvival——
+  // promote_after_minors>2 时年龄永远停在 1 级，第三次 minor 也无法晋升。
+  uint32_t next_level = age_level + 1u;
+  if (next_level > 3u) next_level = 3u;
+  const uint16_t next_age = static_cast<uint16_t>(next_level << GC_AGE_SHIFT);
   dst->flags = static_cast<uint16_t>(
-      keep | GC_MARKED | (promoted ? (GC_OLD | kAgeOld) : kAgeSurvival));
+      keep | GC_MARKED | (promoted ? (GC_OLD | kAgeOld) : next_age));
 
   if (promoted) {
     promoted_bytes_ += obj->size;
