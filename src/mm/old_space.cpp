@@ -1,10 +1,43 @@
 #include "old_space.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "gc.h"
 
 namespace pyl::mm {
+
+void OldSpace::prepare_conservative_index() noexcept {
+  index_.clear();
+  index_ready_ = false;
+  try {
+    for (GCObject* o = head_; o; o = o->next) {
+      index_.push_back(Range{reinterpret_cast<uintptr_t>(o), o->size, o});
+    }
+    std::sort(index_.begin(), index_.end(),
+              [](const Range& a, const Range& b) { return a.lo < b.lo; });
+    index_ready_ = !index_.empty();
+  } catch (...) {
+    // 元数据 OOM：保守老年代根不可用，但精确根/标记清扫不受影响。
+    invalidate_index();
+  }
+}
+
+GCObject* OldSpace::object_start_for(const void* p) const noexcept {
+  if (!index_ready_ || !p) return nullptr;
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+  auto it = std::upper_bound(
+      index_.begin(), index_.end(), addr,
+      [](uintptr_t v, const Range& r) { return v < r.lo; });
+  if (it == index_.begin()) return nullptr;
+  --it;
+  if (addr >= it->lo && addr < it->lo + it->size) return it->obj;
+  return nullptr;
+}
+
+bool OldSpace::contains(const void* p) const noexcept {
+  return object_start_for(p) != nullptr;
+}
 
 GCObject* OldSpace::allocate(TypeTag tt, size_t size) {
   if (!alloc_ || !alloc_->valid()) return nullptr;
@@ -28,6 +61,7 @@ GCObject* OldSpace::allocate(TypeTag tt, size_t size) {
 }
 
 void OldSpace::sweep(Heap& heap) {
+  invalidate_index();  // 清扫会释放对象并可能复用地址：旧区间索引立即作废
   const TypeDescriptor* types = heap.type_table();
   GCObject* kept = nullptr;
   GCObject* obj = head_;
@@ -53,6 +87,7 @@ void OldSpace::sweep(Heap& heap) {
 }
 
 void OldSpace::destroy(Heap& heap) {
+  invalidate_index();
   const TypeDescriptor* types = heap.type_table();
   GCObject* obj = head_;
   while (obj) {

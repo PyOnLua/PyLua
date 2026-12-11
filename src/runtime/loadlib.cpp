@@ -521,6 +521,12 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
   Value kwv = hval(vm, kwdict);
   // 必须先于 entry_roots_n 快照构造：落点恢复水位后，守卫槽仍在有效区间内。
   PinGuard pkw(vm, kwv);
+  // kwdict 校验必须放在 vm.recover = &jb 之前：早期 return 若跳过 saved 恢复，
+  // vm.recover 会悬垂指向本函数已销毁的栈上 jmp_buf。
+  if (kwdict != PYL_NONE) {
+    if (!v_is_ptr(kwv) || v_ptr(kwv)->tt != T_DICT) { if (err) *err = 1; return PYL_NONE; }
+    kw = (Dict*)v_ptr(kwv);
+  }
 
   jmp_buf jb;
   jmp_buf* volatile saved = vm.recover;
@@ -532,10 +538,6 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
   uint32_t volatile localpin_n0 = vm.local_pin_n;
   vm.recover = &jb;  // owner 令牌（无 setjmp）
   try {
-  if (kwdict != PYL_NONE) {
-    if (!v_is_ptr(kwv) || v_ptr(kwv)->tt != T_DICT) { if (err) *err = 1; return PYL_NONE; }
-    kw = (Dict*)v_ptr(kwv);
-  }
   std::vector<Value> av((size_t)(n > 0 ? n : 0));
   CxxGuard<std::vector<Value>> gav(vm, &av);
   for (int i = 0; i < n; i++) av[(size_t)i] = hval(vm, args[i]);

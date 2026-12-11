@@ -1,0 +1,52 @@
+# 718_mv_cast_reentrant — memoryview.cast() 的 self/shape 稳定性与常用路径回归。
+# 说明：本引擎 v_as_int64 目前不派发 __index__，cast 的 shape 解析本身没有用户回调；
+#   native 侧已按“self/kw/shape 先钉住、单遍解析、建结果前重取并 re-check live”加固。
+#   本用例覆盖加固后的正常/关键字/空 shape/错误路径，并在低阈值 GC 压力下反复 cast。
+import gc
+
+gc.set_nursery(65536)
+gc.set_threshold(1, 50)
+
+# 1) 位置 shape：对象身份与数据仍正确
+ba = bytearray(range(6))
+mv = memoryview(ba)
+c = mv.cast('B', (2, 3))
+print(c.shape, c.obj is ba, bytes(c.tobytes()) == bytes(range(6)))
+
+# 2) 关键字 shape
+c2 = mv.cast('B', shape=(3, 2))
+print(c2.shape, c2.obj is ba, bytes(c2.tobytes()) == bytes(range(6)))
+
+# 3) 空 shape（0 维；nbytes 必须等于 itemsize）
+ba0 = bytearray(b'a')
+c3 = memoryview(ba0).cast('B', [])
+print(c3.shape, c3.obj is ba0, c3.tobytes() == b'a')
+
+# 4) 低阈值下反复 cast（每轮可能触发自动 minor/major）
+ok = True
+for i in range(300):
+    b = bytearray(bytes([i % 256]) * 6)
+    m = memoryview(b)
+    x = m.cast('B', (2, 3))
+    if x.obj is not b or bytes(x.tobytes()) != bytes([i % 256]) * 6:
+        ok = False
+        break
+    junk = [bytearray(32) for _ in range(8)]
+print('stress', ok)
+
+# 5) 错误路径仍按原语义
+for shape in ([0], [-1], [2, 4], ['x']):
+    try:
+        memoryview(bytearray(b'abcdef')).cast('B', shape)
+    except (ValueError, TypeError):
+        print('error', len(shape))
+
+# 6) released 视图入口即拒绝
+m2 = memoryview(bytearray(b'ab'))
+m2.release()
+try:
+    m2.cast('B')
+except ValueError as e:
+    print('released', 'released memoryview' in str(e))
+
+print('718 ok')

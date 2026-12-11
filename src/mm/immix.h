@@ -67,8 +67,9 @@ class BlockArena {
   // 释放全部区段并切换分配器（nullptr 只释放）；chunk_bytes 归一化后生效。
   void reset(Allocator* alloc, size_t chunk_bytes = kBlockArenaChunkBytesDefault) noexcept;
 
-  // 申请一个区段（大小由构造/reset 指定，默认 4 MiB），返回 32 KiB 对齐基址；失败返回 nullptr。
-  [[nodiscard]] uint8_t* new_chunk();
+  // 申请一个区段（默认大小为构造/reset 指定的 chunk_bytes；want_bytes 非 0 时按
+  // 32 KiB 向下取整且不超过 chunk_bytes），返回 32 KiB 对齐基址；失败返回 nullptr。
+  [[nodiscard]] uint8_t* new_chunk(size_t want_bytes = 0);
   [[nodiscard]] bool owns(const void* p) const noexcept;
   [[nodiscard]] ImmixBlock* block_of(const void* p) const noexcept;
 

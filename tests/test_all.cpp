@@ -5068,6 +5068,52 @@ static void test_plc_tailcall_last() {
   mark("[plctl] done\n");
 }
 
+// 形态合法但病态：CALL/TAILCALL B=1（nargs=0）且 k=1，R(A+1)=VAL_NOSELF。
+// 旧实现对 (nargs-1) 做无符号运算 → ~32GiB memmove 崩溃；修复后按零参调用正常收尾。
+static void test_call_noself_underflow() {
+  mark("[cnos] enter\n");
+  VM* vm = vm_create();
+  vm->gc.freeze++;
+  Proto* p = (Proto*)gc_alloc(*vm, T_PROTO, sizeof(Proto));
+  memset((char*)p + sizeof(GCObject), 0, sizeof(Proto) - sizeof(GCObject));
+  p->code = (Instruction*)vm->alloc_fn(vm->alloc_ud, nullptr, 0, 12 * sizeof(Instruction));
+  p->lines = (uint32_t*)vm->alloc_fn(vm->alloc_ud, nullptr, 0, 12 * sizeof(uint32_t));
+  p->maxstack = 4;
+  uint32_t n = 0;
+  p->code[n] = mk_iABx(OP_GETGLOBAL, 0, 1); p->lines[n++] = 1;    // R0 = print
+  p->code[n] = mk_iABx(OP_LOADK, 1, 0); p->lines[n++] = 1;        // R1 = VAL_NOSELF
+  p->code[n] = mk_iABCk(OP_CALL, 0, 1, 0); p->lines[n++] = 1;     // CALL nargs=0, k=1
+  p->code[n] = mk_iABx(OP_GETGLOBAL, 0, 1); p->lines[n++] = 1;
+  p->code[n] = mk_iABx(OP_LOADK, 1, 0); p->lines[n++] = 1;
+  p->code[n] = mk_iABCk(OP_TAILCALL, 0, 1, 0); p->lines[n++] = 1; // TAILCALL 同型
+  p->code[n] = mk_iABC(OP_RETURN, 0, 0, 0); p->lines[n++] = 1;
+  p->ncode = n;
+  p->k = (Value*)vm->alloc_fn(vm->alloc_ud, nullptr, 0, 2 * sizeof(Value));
+  p->k[0] = VAL_NOSELF;
+  p->k[1] = v_ptrv(pyl_str_c(*vm, "print"));
+  p->nk = 2;
+  p->nupvals = 1;
+  p->upvals = (UpvalDesc*)vm->alloc_fn(vm->alloc_ud, nullptr, 0, sizeof(UpvalDesc));
+  p->upvals[0] = {nullptr, 0, 0};
+  Dict* env = pyl_new_dict(*vm);
+  Function* fn = (Function*)gc_alloc(*vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
+  fn->p = p;
+  fn->nupvals = 1;
+  fn->defaults = nullptr;
+  fn->kw_defaults = nullptr;
+  fn->upvals = (Upvalue**)((char*)fn + sizeof(Function));
+  Upvalue* u = (Upvalue*)gc_alloc(*vm, T_UPVAL, sizeof(Upvalue));
+  u->closed = v_ptrv(env);
+  u->slot = &u->closed;
+  u->next_open = nullptr;
+  fn->upvals[0] = u;
+  vm->gc.freeze--;
+  Value r = pyl_call(*vm, v_ptrv(fn), nullptr, 0);
+  CHECK(v_is_none(r));
+  vm_destroy(vm);
+  mark("[cnos] done\n");
+}
+
 // 宿主 setlocale 到小数点非 '.' 的 locale 后：浮点字面量 / float() / 格式化 / .plc 往返
 // 都必须按 '.' 口径工作（CPython 与 locale 无关）。环境无逗号小数点 locale 时跳过。
 static void test_locale_float() {
@@ -6122,6 +6168,7 @@ int main(int argc, char** argv) {
     {"allocator_backend", test_allocator_backend},
     {"plc_call_bzero", test_plc_call_bzero},
     {"plc_tailcall_last", test_plc_tailcall_last},
+    {"call_noself_underflow", test_call_noself_underflow},
     {"locale_float", test_locale_float},
     {"multi_vm_same_thread", test_multi_vm_same_thread},
     {"ctypes_vm_state", test_ctypes_vm_state},

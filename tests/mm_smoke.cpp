@@ -49,6 +49,12 @@ static Status mm_try(int x, int* out) {
   return Status::Ok;
 }
 
+static int g_fin_count = 0;
+static void throwing_finalize(void*, Value) {
+  ++g_fin_count;
+  throw PylThrown{};
+}
+
 int main() {
   TypeDescriptor td{};
   td.name = "Box";
@@ -264,6 +270,134 @@ int main() {
     assert(heap.stats().young_chunk_bytes == 256 * 1024);
     std::printf("chunk ok: %zu / %u blocks\n", heap.stats().young_chunk_bytes,
                 static_cast<unsigned>(heap.stats().young_capacity / kBlockBytes));
+  }
+
+  // 8) Immix 内部指针回溯：同 word 内的对象头在指针之前、跨 word 回溯、精确指针。
+  {
+    Allocator alloc = default_allocator();
+    ImmixSpace sp;
+    sp.init(&alloc, 1, 8);
+    auto* a = static_cast<GCObject*>(sp.allocate(1, sizeof(Box)));
+    auto* b = static_cast<GCObject*>(sp.allocate(1, sizeof(Box)));
+    auto* c = static_cast<GCObject*>(sp.allocate(1, 2000));
+    assert(a && b && c);
+    assert(sp.object_start_for(a) == a);
+    assert(sp.object_start_for(reinterpret_cast<char*>(a) + 7) == a);
+    // b 的对象头位与 b+16 在同一 64-bit word 内且位于指针之前（旧实现取 >= bit 会漏）。
+    assert(sp.object_start_for(reinterpret_cast<char*>(b) + 16) == b);
+    // c+1056 已跨到下一个 alloc_bits word，须向前回扫上一 word 的最高位。
+    assert(sp.object_start_for(reinterpret_cast<char*>(c) + 1056) == c);
+    assert(sp.object_start_for(reinterpret_cast<char*>(c) + 1999) == c);
+    std::printf("object_start_for ok: a=%p b=%p c=%p\n", (void*)a, (void*)b, (void*)c);
+  }
+
+  // 9) max_blocks 截断时区段尾部不属于年轻代（否则保守扫描会读未初始化 Block 头）。
+  {
+    Allocator alloc = default_allocator();
+    ImmixSpace sp;
+    sp.init(&alloc, 3, 3);  // 3 Block 上限，区段只应登记 96 KiB
+    auto* a = static_cast<GCObject*>(sp.allocate(1, sizeof(Box)));
+    assert(a);
+    assert(!sp.owns(reinterpret_cast<char*>(a) + 3 * kBlockBytes));
+    assert(sp.block_of(reinterpret_cast<char*>(a) + 3 * kBlockBytes) == nullptr);
+    std::printf("chunk tail ok\n");
+  }
+
+  // 10) v_dblv：高 16 位落入 TAG_HANDLE..0x7FFF 的 NaN 必须规范化，不得被当成指针。
+  {
+    const Value n1 = v_dblv(std::bit_cast<double>(0x7FFC000000000001ull));
+    const Value n2 = v_dblv(std::bit_cast<double>(0x7FF9000000000000ull));
+    assert(!v_is_tagged(n1) && v_is_double(n1));
+    assert(!v_is_tagged(n2) && v_is_double(n2));
+    // 普通数值/规范 NaN 不受影响。
+    assert(v_dblv(1.5) == std::bit_cast<Value>(1.5));
+    assert(v_dbl(v_dblv(-0.0)) == 0.0);
+    std::printf("nan canon ok\n");
+  }
+
+  // 11) 保守扫描必须解包 TAG_PTR：栈上的 NaN-boxed Value 也要 Pin 住对象。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 64;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    Root<Box> root(heap, static_cast<Box*>(v_ptr(make_box(heap, VAL_NONE))));
+    const Value before = root.value();
+    assert(heap.try_pin_conservative(before));  // 修复前：带 TAG_PTR 的字返回 false
+    heap.collect_minor(false);
+    assert(root.value() == before);  // pinned → 不搬迁
+    std::printf("tagged conservative pin ok\n");
+  }
+
+  // 12) MajorMark 保守扫描识别老年代对象（否则仅被 C 栈引用的老对象被 sweep）。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 64;
+    cfg.conservative_stack = true;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    auto* old = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
+    old->child = VAL_NONE;
+    volatile Value hold = v_ptrv(old);
+    (void)hold;
+    heap.collect_full();
+    assert(heap.stats().old_bytes >= sizeof(Box));
+    assert(old->tt == 1);
+    std::printf("old conservative root ok\n");
+  }
+
+  // 13) OldSpace 链完整性：晋升插链不得截断已有对象；全部死亡后 old_bytes 归零。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 64;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    Root<Box> old_root(heap, static_cast<Box*>(heap.allocate_old(1, sizeof(Box))));
+    old_root.set(static_cast<Box*>(nullptr));
+    Root<Box> young_root(heap, static_cast<Box*>(v_ptr(make_box(heap, VAL_NONE))));
+    heap.collect_minor(true);  // promote_all：年轻对象头插老年代链（旧实现截断前驱链）
+    young_root.set(static_cast<Box*>(nullptr));
+    heap.collect_full();
+    assert(heap.stats().old_bytes == 0);  // 链被截断时孤立对象不会被 sweep，字节数残留
+    std::printf("old chain ok\n");
+  }
+
+  // 14) 终结回调抛异常不得冻结 GC：in_gc_/phase 必须先复位再执行回调。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 64;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    TypeDescriptor fin{};
+    fin.name = "Fin";
+    fin.traverse = &box_traverse;
+    fin.flags = kTypeMovable | kTypeFinalizable;
+    heap.register_type(1, fin);
+    HeapHooks hooks{};
+    hooks.on_finalize = &throwing_finalize;
+    heap.set_hooks(hooks);
+
+    const uint32_t before = heap.stats().minor_count;
+    (void)make_box(heap, VAL_NONE);  // 无根、可终结
+    bool thrown = false;
+    try {
+      heap.collect_minor(false);
+    } catch (const PylThrown&) {
+      thrown = true;
+    }
+    assert(thrown);
+    assert(g_fin_count == 1);
+    // 修复前 in_gc_ 永久为 true：这里 collect_minor 会直接 return，minor_count 不增。
+    heap.collect_minor(false);
+    assert(heap.stats().minor_count == before + 2);
+    assert(g_fin_count == 1);  // GC_FINALIZED 防重复入队
+    std::printf("finalizer exception ok\n");
   }
 
   std::printf("mm smoke: all ok\n");

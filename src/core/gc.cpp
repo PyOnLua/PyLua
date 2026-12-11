@@ -396,6 +396,7 @@ static GCObject* gc_alloc_old_nothrow(VM& vm, TypeTag tt, size_t size) {
 static void mark_obj_gray(VM& vm, GCObject* o);
 static void mark_obj_gray_force(VM& vm, GCObject* o);
 static bool gc_immix_is_pinned(VM& vm, GCObject* o);
+static void gc_immix_pin(VM& vm, GCObject* o);
 static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
   GC& g = vm.gc;
   if (o->marked & GC_FORWARDED) return (GCObject*)o->next;
@@ -424,6 +425,9 @@ static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
       nw = gc_alloc_old_nothrow(vm, (TypeTag)o->tt, o->size);
     }
     if (!nw) {  // 彻底 OOM：原址钉住，保正确性
+      // 必须登记 pin 表：sweep_custom 的 keep 判定只认 immix_no_copy / pin 表，
+      // 漏登记会把标黑但未转发的存活对象当死对象释放 payload → 全部根悬垂。
+      gc_immix_pin(vm, o);
       g.immix->mark_lines((mm::GCObject*)o);
       mark_obj_gray_force(vm, o);
       return o;
@@ -470,6 +474,8 @@ static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
     gray_push(vm, nw);
     return nw;
   }
+  // 防御：调用方都先判 immix owns；非 Immix 对象原址返回（避免非 void 函数漏 return 的 UB）。
+  return o;
 }
 
 static void gc_mark_value(VM& vm, Value* slot);
@@ -1664,7 +1670,14 @@ static void major_atomic(VM& vm, bool complete) {
   // 只根化 pin 表（=本轮被保留的对象），不整块遍历：否则临时容器把老年代子对象拖成活口，
   // 延迟回收（584/585 的插件 mark 统计口径）。
   if (vm.gc.immix) {
-    if (vm.gc.immix_pin_overflow) {  // pin 表不完整：保守起见整块根化
+    // MoveFreeze/no_move（禁搬）时 major_start 跳过 pre-major full minor：Immix 里
+    // 未被 pin 表覆盖的原址保留对象（含窗口内新分配）不会晋升/清扫，其老年代子对象
+    // 若随 major 被回收，下一轮禁搬 minor 整块遍历这些对象就会写/读悬垂槽。此时
+    // 整块根化保正确性（罕见路径；常态仍只根化 pin 表）。
+    const bool immix_kept =
+        vm.gc.immix->used_bytes() > 0 &&
+        (vm.gc.move_freeze != 0 || (vm.gc.no_move && !vm.gc.force_move));
+    if (vm.gc.immix_pin_overflow || immix_kept) {  // pin 表不完整/禁搬未收口：整块根化
       vm.gc.immix->for_each_object(&gc_immix_major_root_cb, &vm);
     } else {
       for (uint32_t i = 0; i < vm.gc.immix_pinned_n; i++)
@@ -3023,12 +3036,18 @@ static void gc_immix_pin(VM& vm, GCObject* o) {
 
 static void gc_immix_pin_word(VM& vm, uintptr_t word) {
   if (!word || !vm.gc.immix) return;
+  // 注意：这里只认裸地址，有意不解包 NaN-boxed Value。活跃引擎的契约是 Value 局部
+  // 必须走精确根/PinGuard/LocalPin；把 C 栈上的 TAG_PTR 残值也当保守根会每轮钉住
+  // 已死对象（C 帧复用槽里的陈旧 Value），使大容器 payload 永不回收（674 回归）。
+  // mm 新内核（pyl::mm::Heap）的保守扫描则解包 Value（见 src/mm/gc.cpp）。
   auto* p = reinterpret_cast<void*>(word);
   if (!vm.gc.immix->owns(p)) return;
   auto* mo = vm.gc.immix->object_start_for(p);
   if (mo) gc_immix_pin(vm, (GCObject*)mo);
 }
 
+// 扫描范围含当前函数栈帧上方的未初始化槽/红区：ASan 下不得插桩读取。
+PYL_MM_NO_SANITIZE_ADDRESS
 static void gc_immix_conservative_scan(VM& vm) {
   if (!vm.gc.immix) return;
   mm::StackRange r = mm::current_thread_stack_range();
@@ -3067,6 +3086,10 @@ static bool gc_immix_keep_cb(void* ctx, mm::GCObject* mo) {
   if (vm.gc.immix_no_copy) return true;           // 禁搬轮：全部原址保留
   if (o->marked & GC_FORWARDED) return false;     // 已复制：from-space 死内存（payload 归副本）
   if (gc_immix_is_pinned(vm, o)) return true;     // 保守钉住：原址存活
+  // 本轮已标黑但未转发：搬迁 OOM 回退等原址保留路径。pin 表是主判据，这里再兜一层，
+  // 避免任何漏登记形态把标黑存活对象误判为死对象。
+  const uint16_t ep = (uint16_t)((vm.gc.mark_epoch & 3u) << GC_EPOCH_SHIFT);
+  if ((o->marked & 0x3) == GC_BLACK && (o->marked & GC_EPOCH_MASK) == ep) return true;
   // 真死：释放外置载荷（List/Dict/Instance/ByteArray/Array/LRU）。sweep_custom 逐块遍历
   // 已分配对象，死亡 payload 在这里逐对象归还（无侧表）。
   // MemView 的 owner 已在 gc_detach_dead_memviews 修正到存活副本或清空（此处只归还计数）。
@@ -3274,7 +3297,7 @@ static void gc_guard_snapshot(VM& vm) {
   // 计数→容量→填充→排序（裸数组，alloc_fn 托管；手写排序/二分——内核风格，亦规避标准库模板在此环境的内联疑点）
   uint32_t n = 0;
   for (GCObject* o = vm.gc.objects; o; o = o->next) n++;
-  {
+  if (vm.gc.immix) {
     struct NCtx { uint32_t* n; } c{&n};
     vm.gc.immix->for_each_object(
         [](void* ctx, mm::GCObject*) { ++*(static_cast<NCtx*>(ctx)->n); }, &c);
@@ -3298,7 +3321,7 @@ static void gc_guard_snapshot(VM& vm) {
   }
   uint32_t i = 0;
   for (GCObject* o = vm.gc.objects; o; o = o->next) vm.gc.guard_snap[i++] = o;
-  {
+  if (vm.gc.immix) {
     struct SCtx { const GCObject** arr; uint32_t* i; } c{vm.gc.guard_snap, &i};
     vm.gc.immix->for_each_object(
         [](void* ctx, mm::GCObject* mo) {

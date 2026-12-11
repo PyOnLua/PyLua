@@ -26,7 +26,8 @@ namespace {
 #if defined(_MSC_VER)
   unsigned long idx = 0;
   _BitScanReverse64(&idx, x);
-  return static_cast<uint32_t>(idx);
+  // _BitScanReverse64 返回最高有效位下标（63-clz），调用方统一按 clz 语义使用。
+  return 63u - static_cast<uint32_t>(idx);
 #else
   return static_cast<uint32_t>(__builtin_clzll(x));
 #endif
@@ -58,10 +59,15 @@ void BlockArena::reset(Allocator* alloc, size_t chunk_bytes) noexcept {
   chunk_bytes_ = normalize_chunk_bytes(chunk_bytes);
 }
 
-uint8_t* BlockArena::new_chunk() {
+uint8_t* BlockArena::new_chunk(size_t want_bytes) {
   if (!alloc_ || !alloc_->valid()) return nullptr;
 
-  const size_t bytes = chunk_bytes_;
+  // max_blocks 截断时只申请实际需要的整数个 Block：Chunk::owns 以 bytes 为上界，
+  // 区段尾部未初始化的 Block 不得被保守扫描当作合法年轻代地址。
+  size_t bytes = want_bytes ? want_bytes : chunk_bytes_;
+  if (bytes > chunk_bytes_) bytes = chunk_bytes_;
+  bytes -= bytes % kBlockBytes;
+  if (bytes < kBlockBytes) bytes = kBlockBytes;
   const size_t alloc_bytes = bytes + kBlockBytes;  // 对齐余量
   void* raw = alloc_->alloc(alloc_bytes);
   if (!raw) return nullptr;
@@ -186,11 +192,11 @@ bool ImmixSpace::block_has_free_line(const ImmixBlock* b) noexcept {
 
 bool ImmixSpace::grow() {
   if (block_count_ >= max_blocks_) return false;
-  uint8_t* base = arena_.new_chunk();
-  if (!base) return false;
-
   uint32_t n = arena_.chunk_blocks();
   if (block_count_ + n > max_blocks_) n = max_blocks_ - block_count_;
+  if (n == 0) return false;
+  uint8_t* base = arena_.new_chunk(static_cast<size_t>(n) * kBlockBytes);
+  if (!base) return false;
 
   for (uint32_t i = 0; i < n; ++i) {
     auto* b = reinterpret_cast<ImmixBlock*>(base + static_cast<size_t>(i) * kBlockBytes);
@@ -421,9 +427,12 @@ GCObject* ImmixSpace::object_start_for(const void* p) const noexcept {
 
   const uint32_t word = idx >> 6;
   const uint32_t bit = idx & 63u;
-  uint64_t w = b->alloc_bits[word] & (~0ull << bit);
+  // 内部指针回溯：对象头是 <= 指针偏移的最近一个分配位（同 word 内取最高位，
+  // 而不是 >= bit 的最低分配位——后者只会找到指针之后的下一个对象）。
+  const uint64_t mask = (bit == 63u) ? ~0ull : ((1ull << (bit + 1u)) - 1ull);
+  uint64_t w = b->alloc_bits[word] & mask;
   if (w) {
-    found = (word << 6) + ctz64(w);
+    found = (word << 6) + (63u - clz64(w));
     have = true;
   } else {
     for (uint32_t wi = word; wi-- > 0;) {
