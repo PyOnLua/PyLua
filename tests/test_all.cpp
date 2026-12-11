@@ -1596,8 +1596,34 @@ static void test_typed_roots() {
       NoGCGuard g(*vm);
       CHECK(h.raw(g) == (List*)v_ptr(lv));
     }
+    // 跨一次真实全量 GC：根槽保活；搬迁后 raw 必须给出新地址（Handle 仍有效）
+    list_push(*vm, (List*)v_ptr(r.value()), pyl_int(*vm, 7));
+    gc_full(*vm);
+    Value after = r.value();
+    CHECK(v_is_ptr(after) && v_ptr(after)->tt == T_LIST);
+    {
+      NoGCGuard g(*vm);
+      List* l = r.raw(g);
+      CHECK(l == (List*)v_ptr(after));
+      CHECK(l->size == 1 && v_int(l->items[0]) == 7);
+    }
+    // set：替换根槽内容后 value/handle 同步可见
+    Value l2 = v_ptrv(pyl_new_list(*vm));
+    r.set(l2);
+    CHECK(r.value() == l2);
+    CHECK(h.value() == l2);
   }
   CHECK(vm->no_gc_depth == 0);
+  // Root<Dict>：字典跨 GC 保活 + 内容可读（容器类搬移的典型路径）
+  {
+    Dict* d = pyl_new_dict(*vm);
+    Root<Dict> rd(*vm, d);
+    dict_set_str(*vm, d, pyl_str_c(*vm, "k"), pyl_int(*vm, 42));
+    gc_full(*vm);
+    Value got;
+    NoGCGuard g(*vm);
+    CHECK(dict_get_str(*vm, rd.raw(g), pyl_str_c(*vm, "k"), &got) && v_int(got) == 42);
+  }
   vm_destroy(vm);
   mark("[troot] done\n");
 }

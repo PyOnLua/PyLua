@@ -2969,20 +2969,24 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
   if (v_is_ptr(obj)) {
     GCObject* o = v_ptr(obj);
     if (o->tt == T_INSTANCE) {
-      // 实例字典/类字典查找可重入键 __eq__（generic 表）与分配：obj 只在本分支内钉根
-      LocalPin lpobj(vm, obj);
-      Instance* in = (Instance*)o;
+      // 实例字典/类字典查找可重入键 __eq__（generic 表）与分配：typed 根，每次从根槽重取。
+      Root<Instance> robj(vm, (Instance*)o);
+      auto IN = [&]() -> Instance* {
+        NoGCGuard nogc(vm);
+        return robj.raw(nogc);
+      };
+      Instance* in = IN();
       if (dunder_name(name, 8) &&
           (str_eq(name, pyl_rstr(vm, RID_CLASS)) || str_eq(name, pyl_rstr(vm, RID_DICT))))
         return 3;  // __class__ / __dict__ 与 pyl_getattr 同序，不走 attrs 遮蔽
-      in = (Instance*)v_ptr(obj);  // pyl_rstr 首用可分配搬迁
+      in = IN();  // pyl_rstr 首用可分配搬迁
       // 描述符三类型实例（真类型化轮）：getset 字段直读在 pyl_getattr——类字典原生一律慢路径
       if (in->type->payload_kind == PK_PROPERTY || in->type->payload_kind == PK_CLASSMETHOD ||
           in->type->payload_kind == PK_STATICMETHOD)
         return 3;
       Value cv = type_find_attr(vm, in->type, name);
       // 类字典 MRO 遍历可重入键 __eq__：实例可能已搬迁，后续 inst_attr_get 必须用现地址
-      in = (Instance*)v_ptr(obj);
+      in = IN();
       if (cv != VAL_UNDEF) {
         LocalPin lpcv(vm, cv);  // inst_attr_get 可重入搬迁：cv 随槽更新，未命中回填时不悬垂
         if (pyl_is_descr_obj(vm, cv)) return 3;  // property/class/static（含三类型子类实例）：慢路径
@@ -3143,20 +3147,23 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       return try_call_swallows(vm, getattr_fn, gargs, 2, 1, ATTR, out);
     }
     if (o->tt == T_INSTANCE) {
-      // 实例可搬 + attrs 字典的键 __eq__ 可重入（generic 实例字典）：obj/in/类属性值
-      // 都必须在每次潜在重入后从根槽重取。
-      LocalPin lpobj(vm, obj);
-      auto IN = [&]() -> Instance* { return (Instance*)v_ptr(obj); };
+      // 实例可搬 + attrs 字典的键 __eq__ 可重入（generic 实例字典）：typed 根，
+      // obj/in 都在每次潜在重入后从根槽重取。
+      Root<Instance> robj(vm, (Instance*)o);
+      auto IN = [&]() -> Instance* {
+        NoGCGuard nogc(vm);
+        return robj.raw(nogc);
+      };
       Instance* in = IN();
       if (dunder_name(name, 9) && str_eq(name, pyl_rstr(vm, RID_CLASS))) { *out = v_ptrv(in->type); return true; }
       if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {  // 实例属性字典（同 pyl_getattr）
-        pyl_inst_materialize(vm, obj);  // shape 快速模式 → 字典模式（幂等）
+        pyl_inst_materialize(vm, robj.value());  // shape 快速模式 → 字典模式（幂等）
         *out = v_ptrv(IN()->attrs);
         return true;
       }
       {  // 描述符三类型实例：getset 字段（数据描述符——先于实例字典）
         Value fv;
-        if (descr_field_read(vm, obj, name, &fv)) { *out = fv; return true; }
+        if (descr_field_read(vm, robj.value(), name, &fv)) { *out = fv; return true; }
         in = IN();
       }
       Value av;
@@ -3169,7 +3176,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
           Wrapper* w = (Wrapper*)v_ptr(wv);
           if (w->kind == W_PROPERTY) {
             if (w->a == VAL_NONE) return false;  // 无 getter
-            Value gargs[1] = {obj};
+            Value gargs[1] = {robj.value()};
             return try_call_swallows(vm, w->a, gargs, 1, 1, ATTR, out);
           }
           // 非数据描述符（classmethod/staticmethod/普通函数）优先级低于实例字典（CPython 同）
@@ -3185,7 +3192,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         if (inst_attr_get(vm, in, name, &av)) { *out = av; return true; }
         cv = lpcv.get();
         if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE)) {
-          *out = bind_method(vm, obj, cv);
+          *out = bind_method(vm, robj.value(), cv);
           return true;
         }
         *out = cv;
@@ -3195,7 +3202,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       in = IN();
       Value ga = type_find_attr(vm, in->type, pyl_rstr(vm, RID_GETATTR));
       if (ga != VAL_UNDEF) {
-        Value gargs[2] = {obj, v_ptrv(name)};  // 未绑定函数：显式传 self
+        Value gargs[2] = {robj.value(), v_ptrv(name)};  // 未绑定函数：显式传 self
         return try_call_swallows(vm, ga, gargs, 2, 1, ATTR, out);
       }
       return false;
@@ -4665,7 +4672,12 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
 // 实例通用属性删（__dict__ 清空 / __class__ 与 property 拦截 / attrs 落表）——
 // object.__delattr__ 与类型 MRO 上无自定义 __delattr__ 时的公共落点。
 void pyl_inst_delattr_generic(VM& vm, Value obj, Str* name) {
-  Instance* in = (Instance*)v_ptr(obj);
+  Root<Instance> robj(vm, (Instance*)v_ptr(obj));
+  auto IN = [&]() -> Instance* {
+    NoGCGuard nogc(vm);
+    return robj.raw(nogc);
+  };
+  Instance* in = IN();
   if (descr_readonly_field(vm, in->type->payload_kind, name))
     pyl_error(vm, EXC_ATTRIBUTE, "cannot delete attribute '%s' of '%s' objects",
               name->data, in->type->name ? in->type->name->data : "?");
@@ -4694,22 +4706,21 @@ void pyl_inst_delattr_generic(VM& vm, Value obj, Str* name) {
       if (w->c == VAL_NONE)
         pyl_error(vm, EXC_ATTRIBUTE, "property '%s' of '%s' object has no deleter",
                   name->data, in->type->name ? in->type->name->data : "?");
-      Value args[1] = {obj};
+      Value args[1] = {robj.value()};
       pyl_call(vm, w->c, args, 1);  // pyl_call 入口即挂根，nopin
       return;
     }
   }
   // 同 setattr：generic attrs 的 __eq__ 可替换 __dict__；pin 住探测字典并复核。
   // shape 快速模式的删除一律先物化（删除是冷路径；复用字典删除的完整语义）。
-  LocalPin lpobj(vm, obj);
-  if (!in->attrs && in->shape) pyl_inst_materialize(vm, obj);
+  if (!in->attrs && in->shape) pyl_inst_materialize(vm, robj.value());
   for (uint32_t tries = 0; tries < 64; tries++) {
-    in = (Instance*)v_ptr(obj);
+    in = IN();
     if (!in->attrs) break;
     Dict* d0 = in->attrs;
     PinGuard pd(vm, v_ptrv(d0));
     bool deleted = dict_del_str(vm, d0, name);
-    in = (Instance*)v_ptr(obj);
+    in = IN();
     d0 = (Dict*)v_ptr(pd.get());
     if (in->attrs != d0) continue;
     if (deleted) {
@@ -4719,7 +4730,7 @@ void pyl_inst_delattr_generic(VM& vm, Value obj, Str* name) {
     break;
   }
   pyl_error(vm, EXC_ATTRIBUTE, "'%s' object has no attribute '%s'",
-            pyl_type_name(vm, obj), name->data);
+            pyl_type_name(vm, robj.value()), name->data);
 }
 
 // 属性删除的兜底入口：实例（__delattr__ 分派 / 通用删）、类对象（问元类）、函数与模块的
