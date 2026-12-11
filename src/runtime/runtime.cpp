@@ -1830,7 +1830,6 @@ static Value n_descr_new(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
   in->type = cls;
-  gc_nrs_track_finalizer(vm, in);  // nursery 侧表（描述符类无 __del__ 时零成本早退）
   in->attrs_version = 0;  // gc_alloc 不清零：字段逐一初始化
   in->attrs = nullptr;
   w = (Wrapper*)v_ptr(wv);  // gc_alloc 可回收（搬迁）：Wrapper 槽是真相
@@ -1893,7 +1892,6 @@ static Value n_object_new(VM& vm, uint32_t args_base, int nargs, Dict*) {
               t->name ? t->name->data : "?", t->name ? t->name->data : "?");
   Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
   in->type = t;
-  gc_nrs_track_finalizer(vm, in);  // nursery 侧表：object.__new__ 建的实例
   in->attrs_version = 0;  // gc_alloc 不清零：字段逐一初始化
   in->attrs = nullptr;
   return v_ptrv(in);
@@ -3857,11 +3855,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   if (getenv("PYLUA_NO_POOL")) vm->gc.pool_off = 1;  // 诊断/回退开关：禁用 size-class 池
   const char* no_move = getenv("PYLUA_NO_MOVE");
   if (no_move && no_move[0] == '1') vm->gc.no_move = 1;  // 回退开关：整个 VM 非移动 GC
-  // 新一代年轻代：Immix 默认开启（PYLUA_IMMIX=0 回退 semispace；PYLUA_NO_MOVE=1 恒关闭）。
-  const char* immix = getenv("PYLUA_IMMIX");
-  vm->gc.immix_mode = 1;
-  if (immix && immix[0] == '0') vm->gc.immix_mode = 0;
-  if (vm->gc.no_move) vm->gc.immix_mode = 0;
+  // 新一代年轻代：Immix 默认开启（PYLUA_NO_MOVE=1 关闭年轻代，全部对象非移动）。
   {
     // Immix 区段大小（KiB；64–16384，向下取整到 32 KiB 的整数倍；0/缺省=4 MiB）
     const char* ck = getenv("PYLUA_IMMIX_CHUNK");
@@ -4324,12 +4318,6 @@ void vm_destroy(VM* vm) {
   vm->gc.co_roots = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->gc.finals, 0, 0);
   vm->gc.finals = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->gc.nrs_payload, 0, 0);
-  vm->gc.nrs_payload = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->gc.nrs_views, 0, 0);
-  vm->gc.nrs_views = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->gc.nrs_finals, 0, 0);
-  vm->gc.nrs_finals = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->pauses, 0, 0);
   vm->pauses = nullptr;
   if (vm->gc.guard_snap) {

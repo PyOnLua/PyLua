@@ -122,6 +122,8 @@ class ImmixSpace {
   [[nodiscard]] GCObject* allocate_evac(TypeTag tt, size_t size);
 
   // GC 生命周期。
+  // 预算调整（软）：只影响后续 Block 增长；已分配 Block 保留（0=停止增长）。
+  void set_max_blocks(uint32_t n) noexcept { max_blocks_ = n; }
   void begin_collection();
   void sweep(Heap& heap);
   // 外部回收器（旧内核）驱动：keep 返回 true 的对象保留，false 视为死亡并清位。

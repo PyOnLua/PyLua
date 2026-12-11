@@ -185,30 +185,19 @@ void report_still_referenced(VM& vm, GCObject* victim) {
   }
 }
 
-// APICHECK 分代不变式①（propagate 之后、from-space 回收之前调用）：活对象不得再指向
-// from-space 对象——活对象都被遍历过，被搬走的子对象应已就地写回新地址；仍指 from-space
-// 说明 holder 没被遍历（漏登记/出列过早），from-space 收口后即悬垂。
+// APICHECK 分代不变式①（propagate 之后、from-space sweep 之前调用）：活对象不得再指向
+// 已被转发的 Immix from-space 对象——活对象都被遍历过，被搬走的子对象应已就地写回新地址；
+// 仍指 from-space 说明 holder 没被遍历（漏登记/出列过早），sweep 后即悬垂。
 void gc_apicheck_no_fromspace_refs(VM& vm, const char* where) {
   GC& g = vm.gc;
-  if (!g.nrs[0] && !g.nrs_from) return;
+  if (!g.immix) return;
   if (!g.copy_allowed) return;
-  size_t from_used = g.nrs_from ? g.nrs_from_used : g.nrs_used[g.nrs_active];
-  if (!from_used) return;
-  uint8_t* fb = g.nrs_from ? g.nrs_from : g.nrs[g.nrs_active];
-  uint8_t* fe = fb + from_used;
-  uint8_t* tb2 = g.nrs_to ? g.nrs_to : g.nrs[g.nrs_active ^ 1];
-  size_t to_used = g.nrs_to ? g.nrs_to_used : g.nrs_used[g.nrs_active ^ 1];
-  uint8_t* te2 = tb2 + to_used;
-  auto in_from = [&](GCObject* o) {
-    uint8_t* p = (uint8_t*)o;
-    return p >= fb && p < fe;
-  };
   char buf[256];
   int hits = 0;
   auto chk = [&](GCObject* o) {
     if (o->tt == T_MEMVIEW) return;  // owner 由 gc_detach_dead_memviews 单独修正
     forensic_each_ref(o, [&](const char* fld, GCObject* ref) {
-      if (!in_from(ref)) return false;
+      if (!(g.immix->owns(ref) && (ref->marked & GC_FORWARDED))) return false;
       if (fld[0] == 'i' && fld[1] == 'c') return false;  // IC 槽：搬迁后由 ic_epoch 统一失效
       hits++;
       int tn = snprintf(buf, sizeof(buf),
@@ -219,16 +208,8 @@ void gc_apicheck_no_fromspace_refs(VM& vm, const char* where) {
       return false;
     });
   };
-  // 活对象：objects 链上的老年代 + 已黑幼年，以及 to-space 幸存者
   for (GCObject* o = g.objects; o; o = o->next) {
     if (!gc_is_old(o) && (o->marked & 0x3) != GC_BLACK) continue;
-    chk(o);
-  }
-  for (uint8_t* p = tb2; p < te2;) {
-    GCObject* o = (GCObject*)p;
-    uint32_t sz = o->size;
-    if (sz < sizeof(GCObject)) break;
-    p += ((size_t)sz + 15u) & ~(size_t)15u;
     chk(o);
   }
   if (hits) {
@@ -255,21 +236,8 @@ void gc_debug_validate(VM& vm, bool pre_sweep) {
   uint32_t n = 0;
   uint32_t immix_n = 0;
   for (GCObject* o = g.objects; o; o = o->next) n++;
-  if (g.nrs[0]) {
-    for (int s = 0; s < 2; s++) {
-      uint8_t* p = g.nrs[s];
-      uint8_t* end = p + g.nrs_used[s];
-      while (p < end) {
-        GCObject* o = (GCObject*)p;
-        uint32_t sz = o->size;
-        if (sz < sizeof(GCObject)) break;
-        p += ((size_t)sz + 15u) & ~(size_t)15u;
-        n++;
-      }
-    }
-  }
   // Immix 对象不在 objects 链/半区里：必须一并进快照，否则指向它们的合法引用会被
-  // 误报成 dangling（APICHECK+PYLUA_IMMIX 档）。
+  // 误报成 dangling（APICHECK 档）。
   if (g.immix) g.immix->for_each_object(&forensic_snap_count_cb, &immix_n);
   n += immix_n;
   if (!n) return;
@@ -279,19 +247,6 @@ void gc_debug_validate(VM& vm, bool pre_sweep) {
   if (!snap) return;  // 调试档容忍：分配失败跳过本轮校验
   uint32_t si = 0;
   for (GCObject* o = g.objects; o; o = o->next) snap[si++] = o;
-  if (g.nrs[0]) {
-    for (int s = 0; s < 2; s++) {
-      uint8_t* p = g.nrs[s];
-      uint8_t* end = p + g.nrs_used[s];
-      while (p < end) {
-        GCObject* o = (GCObject*)p;
-        uint32_t sz = o->size;
-        if (sz < sizeof(GCObject)) break;
-        p += ((size_t)sz + 15u) & ~(size_t)15u;
-        snap[si++] = o;
-      }
-    }
-  }
   if (immix_n) {
     ForensicSnapFill fill{snap, &si};
     g.immix->for_each_object(&forensic_snap_fill_cb, &fill);
