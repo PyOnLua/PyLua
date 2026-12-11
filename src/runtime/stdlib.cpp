@@ -2144,12 +2144,13 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
       }
     }
   }
-  dict_set_str(vm, d, pyl_str_c(vm, "objects"), pyl_int(vm, cnt + nrs_cnt));
+  const uint32_t immix_cnt = gc_immix_object_count(vm);  // Immix 对象不在链/半区里
+  dict_set_str(vm, d, pyl_str_c(vm, "objects"), pyl_int(vm, cnt + nrs_cnt + immix_cnt));
   dict_set_str(vm, d, pyl_str_c(vm, "nursery_bytes"), pyl_int(vm, (int64_t)vm.gc.nrs_bytes));
   dict_set_str(vm, d, pyl_str_c(vm, "nursery_size"), pyl_int(vm, (int64_t)vm.gc.nrs_cap));
   dict_set_str(vm, d, pyl_str_c(vm, "nursery_used"),
                pyl_int(vm, (int64_t)vm.gc.nrs_used[vm.gc.nrs_active]));
-  dict_set_str(vm, d, pyl_str_c(vm, "nursery_objects"), pyl_int(vm, nrs_cnt));
+  dict_set_str(vm, d, pyl_str_c(vm, "nursery_objects"), pyl_int(vm, nrs_cnt + immix_cnt));
   dict_set_str(vm, d, pyl_str_c(vm, "nursery_requested"),
                pyl_int(vm, (int64_t)vm.gc.nrs_requested));
   dict_set_str(vm, d, pyl_str_c(vm, "nursery_pending_size"),
