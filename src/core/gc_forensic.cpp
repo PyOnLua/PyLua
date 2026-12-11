@@ -2,6 +2,7 @@
 
 #include "../pyl.h"
 #include "gc_internal.h"
+#include "mm/immix.h"
 #ifdef _WIN32
 #include <io.h>           // _write（调试输出）
 #else
@@ -237,9 +238,22 @@ void gc_apicheck_no_fromspace_refs(VM& vm, const char* where) {
   }
 }
 
+static int forensic_ptr_cmp(const void* a, const void* b) {
+  const GCObject* x = *(const GCObject* const*)a;
+  const GCObject* y = *(const GCObject* const*)b;
+  return (x < y) ? -1 : (x > y) ? 1 : 0;
+}
+static void forensic_snap_count_cb(void* p, mm::GCObject*) { ++*(uint32_t*)p; }
+struct ForensicSnapFill { const GCObject** snap; uint32_t* si; };
+static void forensic_snap_fill_cb(void* p, mm::GCObject* mo) {
+  ForensicSnapFill* c = static_cast<ForensicSnapFill*>(p);
+  c->snap[(*c->si)++] = (const GCObject*)mo;
+}
+
 void gc_debug_validate(VM& vm, bool pre_sweep) {
   GC& g = vm.gc;
   uint32_t n = 0;
+  uint32_t immix_n = 0;
   for (GCObject* o = g.objects; o; o = o->next) n++;
   if (g.nrs[0]) {
     for (int s = 0; s < 2; s++) {
@@ -254,8 +268,12 @@ void gc_debug_validate(VM& vm, bool pre_sweep) {
       }
     }
   }
+  // Immix 对象不在 objects 链/半区里：必须一并进快照，否则指向它们的合法引用会被
+  // 误报成 dangling（APICHECK+PYLUA_IMMIX 档）。
+  if (g.immix) g.immix->for_each_object(&forensic_snap_count_cb, &immix_n);
+  n += immix_n;
   if (!n) return;
-  // 地址有序快照（局部暂存，alloc_fn 托管；链表本近有序→插入排序摊销 O(n)）
+  // 地址有序快照（局部暂存，alloc_fn 托管；混合 Immix 块后链表序不再近有序 → 通用排序）
   const GCObject** snap = (const GCObject**)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
                                                         (size_t)n * sizeof(void*));
   if (!snap) return;  // 调试档容忍：分配失败跳过本轮校验
@@ -274,12 +292,11 @@ void gc_debug_validate(VM& vm, bool pre_sweep) {
       }
     }
   }
-  for (uint32_t a = 1; a < n; a++) {
-    const GCObject* k = snap[a];
-    uint32_t b = a;
-    while (b > 0 && snap[b - 1] > k) { snap[b] = snap[b - 1]; b--; }
-    snap[b] = k;
+  if (immix_n) {
+    ForensicSnapFill fill{snap, &si};
+    g.immix->for_each_object(&forensic_snap_fill_cb, &fill);
   }
+  qsort(snap, n, sizeof(*snap), &forensic_ptr_cmp);
   auto in_list = [&](GCObject* o) {
     uint32_t lo = 0, hi = n;  // 手写二分（gc_assert_not_managed 同型）
     while (lo < hi) {

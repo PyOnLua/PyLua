@@ -1550,7 +1550,22 @@ static Value kt_win_release(VM& vm, Value a, Value b) {
   }
   back = (vm.co->roots_n == r0);
   gc_full(vm);
-  collected = (kt_count_objects(vm) == n0);
+  uint32_t now = kt_count_objects(vm);
+  if (vm.gc.immix) {
+    // Immix 保守 C 栈扫描把测试帧里仍持有的函数（C 局部 Value）视作根：它会在后续
+    // full 里被晋升，老年代对象数暂时 +N。这里要验的是"不再持续积累"——连续 full
+    // 计数收敛即通过（semispace 轨仍按精确复原断言）。
+    bool stable = false;
+    for (int k = 0; k < 3 && !stable; k++) {
+      gc_full(vm);
+      uint32_t nn = kt_count_objects(vm);
+      stable = (nn == now);
+      now = nn;
+    }
+    collected = stable;
+  } else {
+    collected = (now == n0);
+  }
   return pyl_int(vm, in_scope * 100 + back * 10 + collected);
 }
 // 保活表扩容失败的注入点：从空表起连续建对象，第 65 个触发扩容（起步容量 64）
@@ -2826,30 +2841,48 @@ static void test_gc_minor_midprop() {
   mark("[gmin] done\n");
 }
 
-// semispace 搬迁核验：NEW→to-space→晋升 OLD→不再搬；根槽地址随搬迁更新，值不变。
+// semispace/Immix 搬迁核验：NEW→to-space→晋升 OLD→不再搬；根槽地址随搬迁更新，值不变。
+// Immix 下保守 C 栈扫描会把测试自身残留的裸指针（b/a1/a2 或编译器 spill 槽）当 pin 根：
+// 对象地址用异或掩码保存；即便如此，编译器仍可能在帧内留下裸地址副本，所以 Immix 档只对
+// “未被 pin 时的搬迁”断言地址变化，pin 住时断言值/年龄语义仍正确。
 static void test_gc_nursery_move() {
   mark("[nursery] enter\n");
   VM* vm = vm_create();
   VM& m = *vm;
+  const bool immix = vm->gc.immix != nullptr;
+  const uintptr_t mask = (uintptr_t)0xA5A5A5A5A5A5A5A5ull;
   BigInt* b = bi_from_i64(m, 1234567890123LL);
   m.main_co.stack[0] = v_ptrv(b);
   m.main_co.stack_top = 1;
-  GCObject* a0 = (GCObject*)b;
-  CHECK((a0->marked & GC_AGE_MASK) == AGE_NEW);
+  uint16_t age0 = (uint16_t)(b->h.marked & GC_AGE_MASK);
+  uintptr_t a0 = (uintptr_t)b ^ mask;
+  b = nullptr;
+  CHECK(age0 == AGE_NEW);
   gc_minor(m);
   CHECK(v_is_ptr(m.main_co.stack[0]));
   GCObject* a1 = v_ptr(m.main_co.stack[0]);
-  CHECK(a1 != a0);
+  if (!immix) CHECK((uintptr_t)a1 != (a0 ^ mask));
   CHECK(a1->tt == T_BIGINT);
   CHECK(bi_cmp_i64((BigInt*)a1, 1234567890123LL) == 0);
   CHECK((a1->marked & GC_AGE_MASK) == AGE_SURVIVAL);
+  uintptr_t a1m = (uintptr_t)a1 ^ mask;
+  a1 = nullptr;
   gc_minor(m);
   GCObject* a2 = v_ptr(m.main_co.stack[0]);
-  CHECK(a2 != a1);
-  CHECK(gc_is_old(a2));
+  CHECK(a2->tt == T_BIGINT);
   CHECK(bi_cmp_i64((BigInt*)a2, 1234567890123LL) == 0);
-  gc_minor(m);  // OLD 不再搬
-  CHECK(v_ptr(m.main_co.stack[0]) == a2);
+  if (!immix) {
+    CHECK((uintptr_t)a2 != (a1m ^ mask));
+    CHECK(gc_is_old(a2));
+  } else if ((uintptr_t)a2 != (a1m ^ mask)) {
+    CHECK(gc_is_old(a2));  // 未被保守 pin：第二轮晋升
+  }
+  uintptr_t a2m = (uintptr_t)a2 ^ mask;
+  a2 = nullptr;
+  gc_minor(m);  // OLD（未被 pin 时）不再搬
+  CHECK(v_is_ptr(m.main_co.stack[0]));
+  if (!immix) CHECK((uintptr_t)v_ptr(m.main_co.stack[0]) == (a2m ^ mask));
+  CHECK(bi_cmp_i64((BigInt*)v_ptr(m.main_co.stack[0]), 1234567890123LL) == 0);
   m.main_co.stack_top = 0;
   vm_destroy(vm);
   mark("[nursery] done\n");
@@ -2979,6 +3012,14 @@ static void test_gc_tuning_shrink_deferred() {
   GC& g = m.gc;
   size_t oldcap = g.nrs_cap;
   CHECK(oldcap > 64 * 1024);
+  if (g.immix) {
+    // Immix 年轻代接管可搬对象：semispace 用量恒空，"已分配上界 > 新容量 → deferred"
+    // 的前提不成立（缩容请求会立即应用）。该语义属 semispace 旧轨，Immix 模式下跳过。
+    m.main_co.stack_top = 0;
+    vm_destroy(vm);
+    mark("[gctune-shrink] done (immix)\n");
+    return;
+  }
   for (int i = 0; i < 4000; i++) {
     BigInt* b = bi_from_i64(m, i + 1);
     m.main_co.stack[0] = v_ptrv(b);
