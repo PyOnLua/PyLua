@@ -53,8 +53,8 @@ constexpr uint64_t TAG_PTR    = 0x7FFC;  // 堆对象指针(低48位)
 constexpr uint64_t TAG_INT    = 0x7FFD;  // int48
 constexpr uint64_t TAG_SINGLE = 0x7FFE;  // 单例(低16位枚举)
 constexpr uint64_t TAG_MISC   = 0x7FFF;  // 预留
-// ABI v8：插件/宿主可见的 GC 句柄。0x7FF9 在运行时内部未使用；负载 =
-// [47] 持久/临时 | [46:32] 代际(15) | [31:0] 槽号。句柄表是 GC 根，搬迁时就地更新。
+// ABI v9：插件/宿主可见的 GC 句柄。0x7FF9 在运行时内部未使用；负载 =
+// [47] 持久/临时 | [46:30] 代际(17) | [29:0] 槽号(30)。句柄表是 GC 根，搬迁时就地更新。
 constexpr uint64_t TAG_HANDLE = 0x7FF9;
 }
 
@@ -452,11 +452,13 @@ struct PluginObj {
   Dict* attrs;
   PluginObj* gc_mark_next;
 };
-// ABI v8 句柄槽：v 为当前对象地址（GC 搬迁时原地更新）；gen 防陈旧句柄；next_free 串持久空闲链。
+// ABI v9 句柄槽：v 为当前对象地址（GC 搬迁时原地更新）；gen 防陈旧句柄；
+// refs 为持久句柄所有权计数（临时槽恒 0）；next_free 串持久空闲链。
 struct AbiHandle {
   Value v;
   uint32_t gen;
   uint32_t next_free;
+  uint32_t refs;
 };
 // 插件类型缓存节点（malloc；per-VM 链，VM 生命周期内常驻；Type 本体随 GC 回收）
 struct PluginTypeNode {

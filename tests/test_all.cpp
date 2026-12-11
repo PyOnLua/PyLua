@@ -4171,6 +4171,77 @@ static void test_abi_temp_floor() {
   mark("[tempfloor] done\n");
 }
 
+// 持久句柄所有权语义：retain=refs++（同 token 共享）、release 逐份释放、归零才失效；
+// retain_slot 升级产生新所有权、对已持久只校验不新增；陈旧持久句柄在 retain_slot 即报错。
+static void test_abi_handle_refcount() {
+  mark("[hndref] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  Value v = v_ptrv(pyl_str_c(vm, "hndref_obj"));
+  uint32_t pv = gc_pin(vm, v);
+  {
+    pyl_value h = abi_handle_perm(vm, v);
+    CHECK(abi_handle_get(vm, h) == v);
+    pyl_value h2 = abi_handle_retain(vm, h);
+    CHECK(h2 == h);                       // 共享同一 token
+    abi_handle_release(vm, h);            // 释放一份：仍有效
+    CHECK(abi_handle_get(vm, h2) == v);
+    abi_handle_release(vm, h2);           // 最后一份：失效
+    bool thrown = false;
+    try { (void)abi_handle_get(vm, h); } catch (const PylThrown&) { thrown = true; }
+    CHECK(thrown);
+    // 陈旧持久句柄在 retain_slot 即校验报错（旧实现对 perm 直接 return 0）
+    pyl_value bad = h;
+    thrown = false;
+    try { (void)abi_handle_retain_slot(vm, &bad); } catch (const PylThrown&) { thrown = true; }
+    CHECK(thrown);
+  }
+  {
+    // 临时 → 持久升级：返回 1，refs=1，release 一次即失效
+    Value tv = v_ptrv(pyl_new_dict(vm));
+    pyl_value th = abi_handle_temp(vm, tv);
+    CHECK(abi_handle_retain_slot(vm, &th) == 1);
+    CHECK(abi_handle_get(vm, th) == tv);
+    abi_handle_release(vm, th);
+    bool thrown = false;
+    try { (void)abi_handle_get(vm, th); } catch (const PylThrown&) { thrown = true; }
+    CHECK(thrown);
+    // 已持久：retain_slot 校验后 refs++（槽取得独立所有权），需 release 两次才归零
+    pyl_value ph = abi_handle_perm(vm, tv);
+    CHECK(abi_handle_retain_slot(vm, &ph) == 0);
+    abi_handle_release(vm, ph);
+    CHECK(abi_handle_get(vm, ph) == tv);  // 尚有一份所有权
+    abi_handle_release(vm, ph);
+    thrown = false;
+    try { (void)abi_handle_get(vm, ph); } catch (const PylThrown&) { thrown = true; }
+    CHECK(thrown);
+  }
+  gc_unpin(vm, pv);
+  vm_destroy(vmp);
+  mark("[hndref] done\n");
+}
+
+// 17-bit 代际：热槽复用 32766 次后旧句柄仍须失效（15-bit 实现在此会 ABA 回绕命中）。
+static void test_abi_handle_gen_aba() {
+  mark("[hndaba] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  Value v = v_ptrv(pyl_str_c(vm, "hndaba_obj"));
+  uint32_t pv = gc_pin(vm, v);
+  pyl_value stale = abi_handle_perm(vm, v);
+  abi_handle_release(vm, stale);  // 槽回空闲链头，gen++
+  for (uint32_t i = 0; i < 32766; ++i) {
+    pyl_value h = abi_handle_perm(vm, v);
+    abi_handle_release(vm, h);
+  }
+  bool thrown = false;
+  try { (void)abi_handle_get(vm, stale); } catch (const PylThrown&) { thrown = true; }
+  CHECK(thrown);
+  gc_unpin(vm, pv);
+  vm_destroy(vmp);
+  mark("[hndaba] done\n");
+}
+
 // HIGH：LRU 回滚析构使用只读 uid 查询（不分配/不重入）
 static void test_gc_uid_peek() {
   mark("[uidpeek] enter\n");
@@ -6160,6 +6231,8 @@ int main(int argc, char** argv) {
     {"gc_destroy_mid_sweep_view", test_gc_destroy_mid_sweep_view},
     {"cxx_guard_oom_order", test_cxx_guard_oom_order},
     {"abi_temp_floor", test_abi_temp_floor},
+    {"abi_handle_refcount", test_abi_handle_refcount},
+    {"abi_handle_gen_aba", test_abi_handle_gen_aba},
     {"gc_uid_peek", test_gc_uid_peek},
     {"return_safepoint", test_return_safepoint},
     {"finally_nested_order", test_finally_nested_order},

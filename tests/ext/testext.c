@@ -1117,6 +1117,7 @@ static pyl_value postprobe_setcb(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     if (nargs != 1) api->raise(vm, "set_cb expects 1 arg");
     return 0;
   }
+  if (p->has && p->api) p->api->handle_release(p->vm, p->cb);  // 覆盖前释放旧持久句柄
   p->cb = api->arg(vm, 0);
   p->has = 1;
   p->api = api;
