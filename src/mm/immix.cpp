@@ -312,6 +312,10 @@ GCObject* ImmixSpace::allocate_in(ImmixBlock* b, TypeTag tt, size_t size) {
   obj->tt = tt;
   obj->flags = kAgeNew;
 
+  // mutator 分配同样要把占用 Line 标 LIVE：否则 bump 洞耗尽后 find_hole 会把
+  // 这些 Line 当 FREE 再分配一次，原地覆盖存活对象（洞边界必须真实）。
+  mark_lines(obj);
+
   used_bytes_ += size;
   return obj;
 }
@@ -333,6 +337,11 @@ GCObject* ImmixSpace::allocate(TypeTag tt, size_t size) {
     if (current_->cursor + size <= current_->limit) {
       return allocate_in(current_, tt, size);
     }
+
+    // 当前 bump 洞耗尽：洞起点之前的 Line 都已被对象覆盖（allocate_in 标 LIVE），
+    // 从 cursor 所在行继续找 Hole，避免每轮从头扫。
+    const uint32_t cur_line = current_->cursor / static_cast<uint32_t>(kLineBytes);
+    if (cur_line > current_->search_line) current_->search_line = cur_line;
 
     uint32_t start = 0;
     uint32_t run = 0;
@@ -386,6 +395,12 @@ void ImmixSpace::mark_lines(GCObject* obj) noexcept {
   uint32_t last = static_cast<uint32_t>((end - 1u) / kLineBytes);
   if (last >= kLinesPerBlock) last = static_cast<uint32_t>(kLinesPerBlock - 1);
   for (uint32_t i = first; i <= last; ++i) b->line_mark[i] = kLineLive;
+}
+
+bool ImmixSpace::is_evac_address(const void* p) const noexcept {
+  if (!p) return false;
+  ImmixBlock* b = arena_.block_of(p);
+  return b && (b->flags & kBlockEvac) != 0;
 }
 
 GCObject* ImmixSpace::object_start_for(const void* p) const noexcept {

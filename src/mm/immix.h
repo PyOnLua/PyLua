@@ -131,6 +131,10 @@ class ImmixSpace {
   // 保守扫描用：验证 p 是否是合法对象（支持内部指针）。
   [[nodiscard]] GCObject* object_start_for(const void* p) const noexcept;
 
+  // 本轮搬迁目标块判定：p 已在本轮 evac 块内 ⟺ 它是本轮已复制的存活副本，
+  // 不得再次搬迁（同一 holder 被多趟遍历时会二次遇到）。
+  [[nodiscard]] bool is_evac_address(const void* p) const noexcept;
+
   [[nodiscard]] bool owns(const void* p) const noexcept { return arena_.owns(p); }
   [[nodiscard]] ImmixBlock* block_of(const void* p) const noexcept {
     return arena_.block_of(p);
