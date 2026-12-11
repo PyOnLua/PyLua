@@ -435,6 +435,38 @@ int main() {
     std::printf("boundary noexcept ok\n");
   }
 
+  // 17) HeapConfig::promote_after_minors 生效：1=首次 minor 晋升；3=第三次 minor 晋升。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 32;
+    cfg.conservative_stack = false;
+    cfg.promote_after_minors = 1;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    Root<Box> root(heap, static_cast<Box*>(v_ptr(make_box(heap, VAL_NONE))));
+    heap.collect_minor(false);
+    assert(gc_is_old(v_ptr(root.value())));
+    std::printf("promote_after=1 ok\n");
+  }
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 32;
+    cfg.conservative_stack = false;
+    cfg.promote_after_minors = 3;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    Root<Box> root(heap, static_cast<Box*>(v_ptr(make_box(heap, VAL_NONE))));
+    heap.collect_minor(false);
+    assert(!gc_is_old(v_ptr(root.value())));
+    heap.collect_minor(false);
+    assert(!gc_is_old(v_ptr(root.value())));
+    heap.collect_minor(false);
+    assert(gc_is_old(v_ptr(root.value())));
+    std::printf("promote_after=3 ok\n");
+  }
+
   std::printf("mm smoke: all ok\n");
   return 0;
 }

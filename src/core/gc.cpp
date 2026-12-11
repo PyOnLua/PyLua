@@ -377,6 +377,7 @@ static inline void gc_link_old(VM& vm, GCObject* o) {
 }
 static GCObject* gc_alloc_old_nothrow(VM& vm, TypeTag tt, size_t size) {
   GC& g = vm.gc;
+  if (size > 0xFFFFFFFFu) return nullptr;  // GCObject::size 是 u32：截断会破坏 free/账目
   void* p = (size <= GC_POOL_MAX && !g.pool_off)
                 ? gc_pool_alloc(vm, size)
                 : vm.alloc_fn(vm.alloc_ud, nullptr, 0, size);
@@ -3132,6 +3133,10 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
   // 注意：stress 回收不在此处触发——分配处于"对象构造中"的不一致窗口，回收一律经
   // gc_safepoint / pyl_gc_poll 在显式安全点执行。
   GC& g = vm.gc;
+  if (size > 0xFFFFFFFFu) {  // o->size 是 u32：先拒绝，避免截断后 free 尺寸错乱
+    g.oom_pending = 1;
+    pyl_throw_oom(vm, size);
+  }
   size_t lomax = g.large_obj_max ? g.large_obj_max : GC_NRS_OBJ_MAX;
   // 增量 major 的标记窗口（PROPAGATE）禁止新建 nursery 对象：新对象以老年代出生，由 atomic
   // 根重扫 + 翻白统一判定可达性。SWEEP 阶段标记已结束、待扫链已摘下，新对象不参与本轮判定——

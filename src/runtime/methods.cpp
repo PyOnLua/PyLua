@@ -3011,8 +3011,8 @@ static Value m_bl_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_bl_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value self = MSELF;
   LocalPin lpself(vm, self);  // bytearray 可搬：arg_maxsplit 的 __index__ 可搬走接收者
-  List* out = pyl_new_list(vm);
   int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
+  List* out = pyl_new_list(vm);  // 必须在参数求值之后分配：否则 fresh 列表跨重入无根
   const uint8_t* sd = v_bl_data(self);  // 参数求值之后取：__index__ 可能 extend/缩容使缓冲搬迁
   uint32_t sl = v_bl_len(self);
   bool by_sep = MNARG(1) && MARG(1) != VAL_NONE;

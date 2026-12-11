@@ -2955,12 +2955,15 @@ static Value os_fdopen_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   FILE* fp = fdopen((int)fd, mode_c);
 #endif
   if (!fp) {
+    const int saved_errno = errno;
 #ifdef _WIN32
-    _close((int)fd);
+    // UCRT 的 _close 对无效 fd 会触发 invalid-parameter handler（默认终止进程）；
+    // 与 _fdopen 同用 IphGuard 包裹，并保留 _fdopen 的 errno 供报错。
+    { IphGuard iph; _close((int)fd); }
 #else
     close((int)fd);
 #endif
-    pyl_os_error(vm, errno, nullptr);
+    pyl_os_error(vm, saved_errno, nullptr);
   }
   struct FileHold { FILE* fp = nullptr; ~FileHold() { if (fp) fclose(fp); } };
   FileHold fh{fp};

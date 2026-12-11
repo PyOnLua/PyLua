@@ -14,7 +14,8 @@ void RootStack::init(Allocator* alloc, uint32_t initial_cap) {
     slots_ = static_cast<Value*>(alloc_->alloc(sizeof(Value) * initial_cap));
     if (slots_) {
       cap_ = initial_cap;
-      std::memset(slots_, 0, sizeof(Value) * cap_);
+      // 未使用槽是 VAL_NONE（不是 +0.0）：Root 槽在 trace 前被误读时不应伪装成 double。
+      for (uint32_t i = 0; i < cap_; ++i) slots_[i] = VAL_NONE;
     }
   }
 }
@@ -39,7 +40,7 @@ bool RootStack::ensure(uint32_t need) {
       alloc_->realloc(slots_, sizeof(Value) * cap_, sizeof(Value) * next));
   if (!grown) return false;
   // 初始化新增区域，保证从未使用的槽是 VAL_NONE 而不是垃圾。
-  std::memset(grown + cap_, 0, sizeof(Value) * (next - cap_));
+  for (uint32_t i = cap_; i < next; ++i) grown[i] = VAL_NONE;
   slots_ = grown;
   cap_ = next;
   return true;

@@ -640,14 +640,18 @@ static Value n_mod_classes(VM& vm, uint32_t ab, int nargs, Dict*) {
   if (!(v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE))
     pyl_error(vm, EXC_TYPE, "__th_mod_classes expects module");
   Module* m = (Module*)v_ptr(mv);
+  Rooted<Module*> pm(vm, m);              // 非 str 全局键的 __hash__/__eq__ 可重入并搬迁模块
   Rooted<Dict*> out(vm, pyl_new_dict(vm));  // 构造窗：dict_set 实例键重入
-  if (m->globals) {
-    for (uint32_t i = 0; i < m->globals->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
-      Entry& e = m->globals->entries[i];
-      if (e.k == VAL_UNDEF || e.v == VAL_UNDEF) continue;
-      if (v_is_ptr(e.v) && v_ptr(e.v)->tt == T_TYPE)
-        dict_set(vm, out, e.k, e.v);
-    }
+  for (uint32_t i = 0;; i++) {
+    m = pm.get();
+    Dict* g = m->globals;
+    if (!g || i >= g->esize) break;
+    // 条目引用跨 dict_set 的用户回调不可持有：先按值拷贝，回调可能 rehash/搬迁 globals。
+    const Value ek = g->entries[i].k;
+    const Value ev = g->entries[i].v;
+    if (ek == VAL_UNDEF || ev == VAL_UNDEF) continue;
+    if (v_is_ptr(ev) && v_ptr(ev)->tt == T_TYPE)
+      dict_set(vm, out, ek, ev);
   }
   return v_ptrv(out);
 }

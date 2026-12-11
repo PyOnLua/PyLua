@@ -13,6 +13,7 @@
 #include <atomic>
 #include <mutex>
 #include <cstddef>
+#include <climits>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -549,7 +550,17 @@ bool win_poll_ready(AioState& st, int timeout_ms) {
 #endif
 
 // ---------------- 提交接口 ----
-int tok_alloc(AioState& st) { return st.next_token++; }
+int tok_alloc(AioState& st) {
+  // next_token 是 int：递增不得到 INT_MAX 后溢出（有符号 UB），且回绕后不得撞上
+  // 仍在 pending 的 token（watch_new 会覆盖 map 项 → watcher 永久泄漏）。
+  const size_t tries = st.pending.size() + 1;
+  for (size_t i = 0; i < tries; i++) {
+    const int t = st.next_token;
+    st.next_token = (t >= INT_MAX || t <= 0) ? 1 : t + 1;
+    if (!st.pending.count(t)) return t;
+  }
+  return st.next_token;
+}
 
 Watcher* watch_new(AioState& st, int fd, AioOp op, int token) {
   // 禁对含 std::string 的结构 memset（技术性 UB——换标准库实现/消毒器即炸）

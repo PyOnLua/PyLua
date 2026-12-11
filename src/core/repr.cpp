@@ -271,6 +271,9 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     case T_DICTVIEW: {
       DictView* dv = (DictView*)o;
       PinGuard pself(vm, v);  // 保活视图及底层 d，防元素 __repr__ 清外层容器并 GC
+      if (!repr_active_push(o))  // 同 set：活跃路径环检测防指数展开
+        return pyl_str_new(vm, "dict_view(...)", 15, false);
+      ReprActivePop rap;
       PinGuard pe(vm, VAL_NONE);
       const char* head = dv->kind == 0 ? "dict_keys([" : dv->kind == 1 ? "dict_values([" : "dict_items([";
       StrBuf sb;
@@ -478,6 +481,10 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       if (s0->items && s0->items->elive == 0)
         return pyl_str_new(vm, frozen ? "frozenset()" : "set()", frozen ? 11 : 5, false);
       LocalPin pself(vm, v);  // 元素 __repr__ 可能清空外层容器并触发 GC：v 自动更新
+      if (!repr_active_push(o0))  // 活跃路径环检测：多元素自引用会指数展开
+        return pyl_str_new(vm, frozen ? "frozenset(...)" : "set(...)",
+                           frozen ? 14 : 8, false);
+      ReprActivePop rap;
       PinGuard pe(vm, VAL_NONE);
       StrBuf sb;
       sb.init();
