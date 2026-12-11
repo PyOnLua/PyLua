@@ -323,13 +323,20 @@ struct pyl_ApiV1 {
   uint32_t  (*temp_mark)(pyl_vm*);
   void      (*temp_release)(pyl_vm*, uint32_t mark);
 
-  // ---- v9 预备（尾加 2 槽）：错误码版 raise（非抛出） ----
+  // ---- v9 预备（尾加 4 槽）：错误码版 raise（非抛出） ----
   // 登记 pending 后返回 PYL_UNDEF；调用方必须立即 return。C 帧正常返回后由
-  // ext_trampoline / 钩子分发点在 C++ 侧重抛。全部内置插件迁移完成后，`raise` /
-  // `raise_value` 本身改为同语义并升 PYL_ABI_VERSION=9。
-  // ⚠ 旧 host 的表没有这两槽：使用它的插件须与本 host 同源构建。
+  // ext_trampoline / 钩子分发点 / pcall_native 落点在 C++ 侧重抛。全部内置插件
+  // 迁移完成后，`raise` / `raise_value` 本身改为同语义并升 PYL_ABI_VERSION=9。
+  // ⚠ 旧 host 的表没有这四槽：使用它的插件须与本 host 同源构建。
   pyl_value (*raise_code)(pyl_vm*, const char* fmt, ...);
   pyl_value (*raise_value_code)(pyl_vm*, pyl_value exc);
+  // 是否已有待重抛的 pending 异常（错误码版 raise 之后为真）。C 侧助手函数打 pending
+  // 后返回哨兵，调用方用本槽统一早退；宿主边界负责重抛。
+  int (*pending)(pyl_vm*);
+  // raise_exception 的错误码版：按 模块.类名 构造并登记 pending（查找失败回落
+  // RuntimeError），不抛。调用方拿到 PYL_UNDEF 后必须立即 return。
+  pyl_value (*raise_exception_code)(pyl_vm*, const char* module, const char* cls,
+                                    const char* msg);
 };
 
 #ifdef __cplusplus

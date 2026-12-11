@@ -137,10 +137,19 @@ static int is_type(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, int t) {
   return api->type(vm, v) == t;
 }
 
+// ---- 错误码版 raise（ABI v9 预备）----
+// 插件 C 帧不抛异常：raise_code 只登记 pending 并返回，调用点必须立即 return。
+// C 助手函数（req_int/opt_int/copy_text/sel_fill）打 pending 后返回哨兵，调用方用
+// SOCK_PENDING() 统一早退；真正的重抛发生在 ext_trampoline / pcall_native 落点。
+#define SOCK_PENDING() (api->pending(vm) != 0)
+
 static int64_t req_int(const pyl_ApiV1* api, pyl_vm* vm, int i) {
   int ok = 0;
   int64_t v = api->as_int(vm, api->arg(vm, i), &ok);
-  if (!ok) api->raise(vm, "_socket: argument %d must be int", i + 1);
+  if (!ok) {
+    api->raise_code(vm, "_socket: argument %d must be int", i + 1);
+    return 0;
+  }
   return v;
 }
 
@@ -149,7 +158,10 @@ static int64_t opt_int(const pyl_ApiV1* api, pyl_vm* vm, int i, int64_t def) {
   if (api->type(vm, v) == PYL_T_NONE) return def;
   int ok = 0;
   int64_t r = api->as_int(vm, v, &ok);
-  if (!ok) api->raise(vm, "_socket: argument %d must be int", i + 1);
+  if (!ok) {
+    api->raise_code(vm, "_socket: argument %d must be int", i + 1);
+    return 0;
+  }
   return r;
 }
 
@@ -216,7 +228,8 @@ static pyl_value new_bytes_protected(const pyl_ApiV1* api, pyl_vm* vm, const voi
   pyl_value e = PYL_NONE;
   if (api->pcall_native(vm, bytes_req_cb, &r, &e)) {
     if (on_fail) on_fail(fail_ud);
-    api->raise_value(vm, e);
+    api->raise_value_code(vm, e);
+    return PYL_UNDEF;  // C 帧正常返回；pending 由 ext 边界重抛
   }
   return r.out;
 }
@@ -310,10 +323,16 @@ static pyl_value f_open(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
   int64_t family, type, proto;
   sock_t s;
   (void)ab; (void)kw; (void)user;
-  if (nargs < 3) api->raise(vm, "_socket.open expects (family, type, proto)");
+  if (nargs < 3) {
+    api->raise_code(vm, "_socket.open expects (family, type, proto)");
+    return PYL_UNDEF;
+  }
   family = req_int(api, vm, 0);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   type = req_int(api, vm, 1);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   proto = req_int(api, vm, 2);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   if (!ensure_init()) return pair2(api, vm, PYL_NONE, last_err());
   s = socket((int)family, (int)type, (int)proto);
   if (s == SOCK_INVALID) return pair2(api, vm, PYL_NONE, last_err());
@@ -330,7 +349,8 @@ static pyl_value f_open(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
     if (api->pcall_native(vm, fd_pair_cb, &r, &e)) {
       fam_del((int64_t)(intptr_t)s);
       sock_close_raw(s);
-      api->raise_value(vm, e);
+      api->raise_value_code(vm, e);
+      return PYL_UNDEF;  // C 帧正常返回；pending 由 ext 边界重抛
     }
     return r.out;
   }
@@ -340,8 +360,12 @@ static pyl_value f_close(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
                          pyl_kw* kw, void* user) {
   int64_t fd;
   (void)ab; (void)kw; (void)user;
-  if (nargs < 1) api->raise(vm, "_socket.close expects fd");
+  if (nargs < 1) {
+    api->raise_code(vm, "_socket.close expects fd");
+    return PYL_UNDEF;
+  }
   fd = req_int(api, vm, 0);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   fam_del(fd);
 #ifdef _WIN32
   closesocket(as_sock(fd));
@@ -358,10 +382,20 @@ static pyl_value f_bind(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
   struct sockaddr_storage ss;
   socklen_t sl = 0;
   (void)ab; (void)kw; (void)user;
-  if (nargs < 3) api->raise(vm, "_socket.bind expects (fd, host, port)");
+  if (nargs < 3) {
+    api->raise_code(vm, "_socket.bind expects (fd, host, port)");
+    return PYL_UNDEF;
+  }
   fd = req_int(api, vm, 0);
-  if (copy_text(api, vm, 1, host, sizeof host) < 0) api->raise(vm, "_socket: bad host");
-  if (copy_text(api, vm, 2, port, sizeof port) < 0) api->raise(vm, "_socket: bad port");
+  if (SOCK_PENDING()) return PYL_UNDEF;
+  if (copy_text(api, vm, 1, host, sizeof host) < 0) {
+    api->raise_code(vm, "_socket: bad host");
+    return PYL_UNDEF;
+  }
+  if (copy_text(api, vm, 2, port, sizeof port) < 0) {
+    api->raise_code(vm, "_socket: bad port");
+    return PYL_UNDEF;
+  }
   int rerr = 0;
   if (!resolve_one(as_sock(fd), host, port, 1, &ss, &sl, &rerr))
     return pair2(api, vm, PYL_NONE, rerr);
@@ -374,9 +408,14 @@ static pyl_value f_listen(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
                           pyl_kw* kw, void* user) {
   int64_t fd, backlog;
   (void)ab; (void)kw; (void)user;
-  if (nargs < 2) api->raise(vm, "_socket.listen expects (fd, backlog)");
+  if (nargs < 2) {
+    api->raise_code(vm, "_socket.listen expects (fd, backlog)");
+    return PYL_UNDEF;
+  }
   fd = req_int(api, vm, 0);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   backlog = req_int(api, vm, 1);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   if (listen(as_sock(fd), (int)backlog) != 0)
     return pair2(api, vm, PYL_NONE, last_err());
   return ok_none(api, vm);
@@ -387,8 +426,12 @@ static pyl_value f_accept(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
   int64_t fd;
   sock_t c;
   (void)ab; (void)kw; (void)user;
-  if (nargs < 1) api->raise(vm, "_socket.accept expects fd");
+  if (nargs < 1) {
+    api->raise_code(vm, "_socket.accept expects fd");
+    return PYL_UNDEF;
+  }
   fd = req_int(api, vm, 0);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   c = accept(as_sock(fd), NULL, NULL);
   if (c == SOCK_INVALID) return pair2(api, vm, PYL_NONE, last_err());
   {
@@ -402,7 +445,8 @@ static pyl_value f_accept(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
     if (api->pcall_native(vm, fd_pair_cb, &r, &e)) {
       fam_del((int64_t)(intptr_t)c);
       sock_close_raw(c);
-      api->raise_value(vm, e);
+      api->raise_value_code(vm, e);
+      return PYL_UNDEF;  // C 帧正常返回；pending 由 ext 边界重抛
     }
     return r.out;
   }
@@ -415,10 +459,20 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   struct sockaddr_storage ss;
   socklen_t sl = 0;
   (void)ab; (void)kw; (void)user;
-  if (nargs < 3) api->raise(vm, "_socket.connect expects (fd, host, port)");
+  if (nargs < 3) {
+    api->raise_code(vm, "_socket.connect expects (fd, host, port)");
+    return PYL_UNDEF;
+  }
   fd = req_int(api, vm, 0);
-  if (copy_text(api, vm, 1, host, sizeof host) < 0) api->raise(vm, "_socket: bad host");
-  if (copy_text(api, vm, 2, port, sizeof port) < 0) api->raise(vm, "_socket: bad port");
+  if (SOCK_PENDING()) return PYL_UNDEF;
+  if (copy_text(api, vm, 1, host, sizeof host) < 0) {
+    api->raise_code(vm, "_socket: bad host");
+    return PYL_UNDEF;
+  }
+  if (copy_text(api, vm, 2, port, sizeof port) < 0) {
+    api->raise_code(vm, "_socket: bad port");
+    return PYL_UNDEF;
+  }
   int rerr = 0;
   if (!resolve_one(as_sock(fd), host, port, 0, &ss, &sl, &rerr))
     return pair2(api, vm, PYL_NONE, rerr);
@@ -434,10 +488,17 @@ static pyl_value f_send(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
   size_t n = 0;
   int64_t sent;
   (void)ab; (void)kw; (void)user;
-  if (nargs < 2) api->raise(vm, "_socket.send expects (fd, data)");
+  if (nargs < 2) {
+    api->raise_code(vm, "_socket.send expects (fd, data)");
+    return PYL_UNDEF;
+  }
   fd = req_int(api, vm, 0);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   p = (const char*)api->bytes_data(vm, api->arg(vm, 1), &n);
-  if (!p) api->raise(vm, "_socket.send expects bytes");
+  if (!p) {
+    api->raise_code(vm, "_socket.send expects bytes");
+    return PYL_UNDEF;
+  }
 #ifdef _WIN32
   sent = send(as_sock(fd), p, n > (size_t)INT_MAX ? INT_MAX : (int)n, 0);
 #else
@@ -456,12 +517,23 @@ static pyl_value f_recv(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
   char* buf;
   int got;
   (void)ab; (void)kw; (void)user;
-  if (nargs < 2) api->raise(vm, "_socket.recv expects (fd, size)");
+  if (nargs < 2) {
+    api->raise_code(vm, "_socket.recv expects (fd, size)");
+    return PYL_UNDEF;
+  }
   fd = req_int(api, vm, 0);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   want = req_int(api, vm, 1);
-  if (want < 0 || want > 64 * 1024 * 1024) api->raise(vm, "_socket.recv: bad size");
+  if (SOCK_PENDING()) return PYL_UNDEF;
+  if (want < 0 || want > 64 * 1024 * 1024) {
+    api->raise_code(vm, "_socket.recv: bad size");
+    return PYL_UNDEF;
+  }
   buf = want <= (int64_t)sizeof(stackbuf) ? stackbuf : (char*)malloc((size_t)want + 1);
-  if (!buf) api->raise(vm, "_socket.recv: out of memory");
+  if (!buf) {
+    api->raise_code(vm, "_socket.recv: out of memory");
+    return PYL_UNDEF;
+  }
   got = (int)recv(as_sock(fd), buf, (size_t)want, 0);
   if (got < 0) {
     int e = last_err();
@@ -487,12 +559,25 @@ static pyl_value f_sendto(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
   socklen_t sl = 0;
   int64_t sent;
   (void)ab; (void)kw; (void)user;
-  if (nargs < 4) api->raise(vm, "_socket.sendto expects (fd, data, host, port)");
+  if (nargs < 4) {
+    api->raise_code(vm, "_socket.sendto expects (fd, data, host, port)");
+    return PYL_UNDEF;
+  }
   fd = req_int(api, vm, 0);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   p = (const char*)api->bytes_data(vm, api->arg(vm, 1), &n);
-  if (!p) api->raise(vm, "_socket.sendto expects bytes");
-  if (copy_text(api, vm, 2, host, sizeof host) < 0) api->raise(vm, "_socket: bad host");
-  if (copy_text(api, vm, 3, port, sizeof port) < 0) api->raise(vm, "_socket: bad port");
+  if (!p) {
+    api->raise_code(vm, "_socket.sendto expects bytes");
+    return PYL_UNDEF;
+  }
+  if (copy_text(api, vm, 2, host, sizeof host) < 0) {
+    api->raise_code(vm, "_socket: bad host");
+    return PYL_UNDEF;
+  }
+  if (copy_text(api, vm, 3, port, sizeof port) < 0) {
+    api->raise_code(vm, "_socket: bad port");
+    return PYL_UNDEF;
+  }
   int rerr = 0;
   if (!resolve_one(as_sock(fd), host, port, 0, &ss, &sl, &rerr))
     return pair2(api, vm, PYL_NONE, rerr);
@@ -517,12 +602,23 @@ static pyl_value f_recvfrom(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
   int port = 0;
   pyl_value l;
   (void)ab; (void)kw; (void)user;
-  if (nargs < 2) api->raise(vm, "_socket.recvfrom expects (fd, size)");
+  if (nargs < 2) {
+    api->raise_code(vm, "_socket.recvfrom expects (fd, size)");
+    return PYL_UNDEF;
+  }
   fd = req_int(api, vm, 0);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   want = req_int(api, vm, 1);
-  if (want < 0 || want > 64 * 1024 * 1024) api->raise(vm, "_socket.recvfrom: bad size");
+  if (SOCK_PENDING()) return PYL_UNDEF;
+  if (want < 0 || want > 64 * 1024 * 1024) {
+    api->raise_code(vm, "_socket.recvfrom: bad size");
+    return PYL_UNDEF;
+  }
   buf = want <= (int64_t)sizeof(stackbuf) ? stackbuf : (char*)malloc((size_t)want + 1);
-  if (!buf) api->raise(vm, "_socket.recvfrom: out of memory");
+  if (!buf) {
+    api->raise_code(vm, "_socket.recvfrom: out of memory");
+    return PYL_UNDEF;
+  }
   memset(&ss, 0, sizeof ss);
   got = (int)recvfrom(as_sock(fd), buf, (size_t)want, 0, (struct sockaddr*)&ss, &sl);
   if (got < 0) {
@@ -550,9 +646,14 @@ static pyl_value f_shutdown(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
                             pyl_kw* kw, void* user) {
   int64_t fd, how;
   (void)ab; (void)kw; (void)user;
-  if (nargs < 2) api->raise(vm, "_socket.shutdown expects (fd, how)");
+  if (nargs < 2) {
+    api->raise_code(vm, "_socket.shutdown expects (fd, how)");
+    return PYL_UNDEF;
+  }
   fd = req_int(api, vm, 0);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   how = req_int(api, vm, 1);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   if (shutdown(as_sock(fd), (int)how) != 0)
     return pair2(api, vm, PYL_NONE, last_err());
   return ok_none(api, vm);
@@ -562,9 +663,14 @@ static pyl_value f_setblocking(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
                                pyl_kw* kw, void* user) {
   int64_t fd, block;
   (void)ab; (void)kw; (void)user;
-  if (nargs < 2) api->raise(vm, "_socket.setblocking expects (fd, flag)");
+  if (nargs < 2) {
+    api->raise_code(vm, "_socket.setblocking expects (fd, flag)");
+    return PYL_UNDEF;
+  }
   fd = req_int(api, vm, 0);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   block = req_int(api, vm, 1);
+  if (SOCK_PENDING()) return PYL_UNDEF;
 #ifdef _WIN32
   {
     u_long mode = block ? 0 : 1;
@@ -587,18 +693,28 @@ static pyl_value f_setsockopt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
                               pyl_kw* kw, void* user) {
   int64_t fd, level, opt, val;
   (void)ab; (void)kw; (void)user;
-  if (nargs < 4) api->raise(vm, "_socket.setsockopt expects (fd, level, opt, value)");
+  if (nargs < 4) {
+    api->raise_code(vm, "_socket.setsockopt expects (fd, level, opt, value)");
+    return PYL_UNDEF;
+  }
   fd = req_int(api, vm, 0);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   level = req_int(api, vm, 1);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   opt = req_int(api, vm, 2);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   if (api->type(vm, api->arg(vm, 3)) == PYL_T_BYTES) {
     size_t n = 0;
     const char* p = (const char*)api->bytes_data(vm, api->arg(vm, 3), &n);
-    if (!p) api->raise(vm, "_socket.setsockopt: bad value");
+    if (!p) {
+      api->raise_code(vm, "_socket.setsockopt: bad value");
+      return PYL_UNDEF;
+    }
     if (setsockopt(as_sock(fd), (int)level, (int)opt, p, (socklen_t)n) != 0)
       return pair2(api, vm, PYL_NONE, last_err());
   } else {
     val = req_int(api, vm, 3);
+    if (SOCK_PENDING()) return PYL_UNDEF;
     {
       int v = (int)val;
       if (setsockopt(as_sock(fd), (int)level, (int)opt, (const char*)&v, (socklen_t)sizeof v) != 0)
@@ -614,10 +730,16 @@ static pyl_value f_getsockopt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   int v = 0;
   socklen_t n = (socklen_t)sizeof v;
   (void)ab; (void)kw; (void)user;
-  if (nargs < 3) api->raise(vm, "_socket.getsockopt expects (fd, level, opt)");
+  if (nargs < 3) {
+    api->raise_code(vm, "_socket.getsockopt expects (fd, level, opt)");
+    return PYL_UNDEF;
+  }
   fd = req_int(api, vm, 0);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   level = req_int(api, vm, 1);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   opt = req_int(api, vm, 2);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   if (getsockopt(as_sock(fd), (int)level, (int)opt, (char*)&v, &n) != 0)
     return pair2(api, vm, PYL_NONE, last_err());
   return pair2(api, vm, api->new_int(vm, v), 0);
@@ -645,15 +767,25 @@ static pyl_value name_of(const pyl_ApiV1* api, pyl_vm* vm, sock_t s, int peer) {
 static pyl_value f_getsockname(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                                pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs < 1) api->raise(vm, "_socket.getsockname expects fd");
-  return name_of(api, vm, as_sock(req_int(api, vm, 0)), 0);
+  if (nargs < 1) {
+    api->raise_code(vm, "_socket.getsockname expects fd");
+    return PYL_UNDEF;
+  }
+  int64_t fd = req_int(api, vm, 0);
+  if (SOCK_PENDING()) return PYL_UNDEF;
+  return name_of(api, vm, as_sock(fd), 0);
 }
 
 static pyl_value f_getpeername(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                                pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs < 1) api->raise(vm, "_socket.getpeername expects fd");
-  return name_of(api, vm, as_sock(req_int(api, vm, 0)), 1);
+  if (nargs < 1) {
+    api->raise_code(vm, "_socket.getpeername expects fd");
+    return PYL_UNDEF;
+  }
+  int64_t fd = req_int(api, vm, 0);
+  if (SOCK_PENDING()) return PYL_UNDEF;
+  return name_of(api, vm, as_sock(fd), 1);
 }
 
 // addrinfo 链表 → 脚本列表：建表期间分配失败会 longjmp，链表须在落点释放
@@ -702,13 +834,26 @@ static pyl_value f_getaddrinfo(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
   int64_t family, type, proto, flags;
   struct addrinfo hints, *res = NULL;
   (void)ab; (void)kw; (void)user;
-  if (nargs < 6) api->raise(vm, "_socket.getaddrinfo expects 6 args");
-  if (copy_text(api, vm, 0, host, sizeof host) < 0) api->raise(vm, "_socket: bad host");
-  if (copy_text(api, vm, 1, port, sizeof port) < 0) api->raise(vm, "_socket: bad port");
+  if (nargs < 6) {
+    api->raise_code(vm, "_socket.getaddrinfo expects 6 args");
+    return PYL_UNDEF;
+  }
+  if (copy_text(api, vm, 0, host, sizeof host) < 0) {
+    api->raise_code(vm, "_socket: bad host");
+    return PYL_UNDEF;
+  }
+  if (copy_text(api, vm, 1, port, sizeof port) < 0) {
+    api->raise_code(vm, "_socket: bad port");
+    return PYL_UNDEF;
+  }
   family = req_int(api, vm, 2);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   type = req_int(api, vm, 3);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   proto = req_int(api, vm, 4);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   flags = req_int(api, vm, 5);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   memset(&hints, 0, sizeof hints);
   hints.ai_family = (int)family;
   hints.ai_socktype = (int)type;
@@ -726,7 +871,8 @@ static pyl_value f_getaddrinfo(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
     r.out = PYL_NONE;
     if (api->pcall_native(vm, gai_build_cb, &r, &e)) {
       freeaddrinfo(res);
-      api->raise_value(vm, e);
+      api->raise_value_code(vm, e);
+      return PYL_UNDEF;  // C 帧正常返回；pending 由 ext 边界重抛
     }
     freeaddrinfo(res);
     return pair2(api, vm, r.out, 0);
@@ -749,8 +895,14 @@ static pyl_value f_gethostbyname(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   struct addrinfo hints, *res = NULL;
   char num[256];
   (void)ab; (void)kw; (void)user;
-  if (nargs < 1) api->raise(vm, "_socket.gethostbyname expects name");
-  if (copy_text(api, vm, 0, host, sizeof host) < 0) api->raise(vm, "_socket: bad host");
+  if (nargs < 1) {
+    api->raise_code(vm, "_socket.gethostbyname expects name");
+    return PYL_UNDEF;
+  }
+  if (copy_text(api, vm, 0, host, sizeof host) < 0) {
+    api->raise_code(vm, "_socket: bad host");
+    return PYL_UNDEF;
+  }
   memset(&hints, 0, sizeof hints);
   hints.ai_family = AF_INET;
   hints.ai_socktype = SOCK_STREAM;
@@ -773,8 +925,14 @@ static pyl_value f_gethostbyaddr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   struct addrinfo hints, *res = NULL;
   pyl_value l;
   (void)ab; (void)kw; (void)user;
-  if (nargs < 1) api->raise(vm, "_socket.gethostbyaddr expects addr");
-  if (copy_text(api, vm, 0, addr, sizeof addr) < 0) api->raise(vm, "_socket: bad addr");
+  if (nargs < 1) {
+    api->raise_code(vm, "_socket.gethostbyaddr expects addr");
+    return PYL_UNDEF;
+  }
+  if (copy_text(api, vm, 0, addr, sizeof addr) < 0) {
+    api->raise_code(vm, "_socket: bad addr");
+    return PYL_UNDEF;
+  }
   memset(&hints, 0, sizeof hints);
   hints.ai_family = AF_UNSPEC;
   hints.ai_flags = AI_NUMERICHOST;
@@ -807,9 +965,16 @@ static pyl_value f_inet_pton(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   unsigned char buf[16];
   int n;
   (void)ab; (void)kw; (void)user;
-  if (nargs < 2) api->raise(vm, "_socket.inet_pton expects (family, text)");
+  if (nargs < 2) {
+    api->raise_code(vm, "_socket.inet_pton expects (family, text)");
+    return PYL_UNDEF;
+  }
   family = req_int(api, vm, 0);
-  if (copy_text(api, vm, 1, text, sizeof text) < 0) api->raise(vm, "_socket: bad text");
+  if (SOCK_PENDING()) return PYL_UNDEF;
+  if (copy_text(api, vm, 1, text, sizeof text) < 0) {
+    api->raise_code(vm, "_socket: bad text");
+    return PYL_UNDEF;
+  }
   n = (family == AF_INET6) ? 16 : 4;
   if (inet_pton((int)family, text, buf) != 1) {
     int e = last_err();
@@ -830,21 +995,33 @@ static pyl_value f_inet_ntop(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   size_t n = 0;
   char text[256];
   (void)ab; (void)kw; (void)user;
-  if (nargs < 2) api->raise(vm, "_socket.inet_ntop expects (family, packed)");
+  if (nargs < 2) {
+    api->raise_code(vm, "_socket.inet_ntop expects (family, packed)");
+    return PYL_UNDEF;
+  }
   family = req_int(api, vm, 0);
+  if (SOCK_PENDING()) return PYL_UNDEF;
   p = api->bytes_data(vm, api->arg(vm, 1), &n);
-  if (!p) api->raise(vm, "_socket.inet_ntop expects bytes");
+  if (!p) {
+    api->raise_code(vm, "_socket.inet_ntop expects bytes");
+    return PYL_UNDEF;
+  }
   // inet_ntop 按地址族固定读 4/16 字节：长度不足会越界读堆
   if (family == AF_INET) {
-    if (n != 4)
-      api->raise_exception(vm, "builtins", "ValueError",
-                           "invalid length of packed IP address string");
+    if (n != 4) {
+      api->raise_exception_code(vm, "builtins", "ValueError",
+                                "invalid length of packed IP address string");
+      return PYL_UNDEF;
+    }
   } else if (family == AF_INET6) {
-    if (n != 16)
-      api->raise_exception(vm, "builtins", "ValueError",
-                           "invalid length of packed IP address string");
+    if (n != 16) {
+      api->raise_exception_code(vm, "builtins", "ValueError",
+                                "invalid length of packed IP address string");
+      return PYL_UNDEF;
+    }
   } else {
-    api->raise_exception(vm, "builtins", "ValueError", "unknown address family");
+    api->raise_exception_code(vm, "builtins", "ValueError", "unknown address family");
+    return PYL_UNDEF;
   }
   if (!inet_ntop((int)family, p, text, (socklen_t)sizeof text))
     return pair2(api, vm, PYL_NONE, last_err());
@@ -861,27 +1038,34 @@ static pyl_value f_inet_ntop(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
 #define SEL_ISSET(fd, s) FD_ISSET((int)(fd), (s))
 #endif
 
-// 第一遍：校验每个 fd 并填 fd_set（跨平台取值规则见上）
-static void sel_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value seq, int64_t n, fd_set* set,
-                     int64_t* maxfd) {
+// 第一遍：校验每个 fd 并填 fd_set（跨平台取值规则见上）。0 = 成功，-1 = 已登记 pending。
+static int sel_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value seq, int64_t n, fd_set* set,
+                    int64_t* maxfd) {
   int64_t i;
   for (i = 0; i < n; i++) {
     int ok = 0;
     int64_t fd = api->as_int(vm, api->getitem(vm, seq, api->new_int(vm, i), NULL), &ok);
-    if (!ok)
-      api->raise_exception(vm, "builtins", "TypeError",
-                           "select() file descriptor must be an integer");
-    if (fd < 0)
-      api->raise_exception(vm, "builtins", "ValueError",
-                           "negative file descriptor in select()");
+    if (!ok) {
+      api->raise_exception_code(vm, "builtins", "TypeError",
+                                "select() file descriptor must be an integer");
+      return -1;
+    }
+    if (fd < 0) {
+      api->raise_exception_code(vm, "builtins", "ValueError",
+                                "negative file descriptor in select()");
+      return -1;
+    }
 #ifndef _WIN32
-    if (fd >= FD_SETSIZE)
-      api->raise_exception(vm, "builtins", "ValueError",
-                           "filedescriptor out of range in select()");
+    if (fd >= FD_SETSIZE) {
+      api->raise_exception_code(vm, "builtins", "ValueError",
+                                "filedescriptor out of range in select()");
+      return -1;
+    }
 #endif
     SEL_SET(fd, set);
     if (fd > *maxfd) *maxfd = fd;
   }
+  return 0;
 }
 
 // 第二遍（select 之后）：按输入顺序收集就绪 fd（与 CPython 同形：重复项各出一份）
@@ -907,18 +1091,23 @@ static pyl_value f_select(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
   pyl_value rl, wl, xl, out;
   uint32_t rf = api->roots_mark(vm);
   (void)ab; (void)kw; (void)user;
-  if (nargs < 4) api->raise(vm, "_socket.select expects (r, w, x, timeout)");
+  if (nargs < 4) {
+    api->raise_code(vm, "_socket.select expects (r, w, x, timeout)");
+    return PYL_UNDEF;
+  }
   nr = is_type(api, vm, rv, PYL_T_LIST) ? api->len(vm, rv, NULL) : 0;
   nw = is_type(api, vm, wv, PYL_T_LIST) ? api->len(vm, wv, NULL) : 0;
   nx = is_type(api, vm, xv, PYL_T_LIST) ? api->len(vm, xv, NULL) : 0;
   // fd_set 条目上限（CPython 同文案；POSIX 的 fd 值校验在 sel_fill 里逐项做）
-  if (nr > FD_SETSIZE || nw > FD_SETSIZE || nx > FD_SETSIZE)
-    api->raise_exception(vm, "builtins", "ValueError",
-                         "too many file descriptors in select()");
+  if (nr > FD_SETSIZE || nw > FD_SETSIZE || nx > FD_SETSIZE) {
+    api->raise_exception_code(vm, "builtins", "ValueError",
+                              "too many file descriptors in select()");
+    return PYL_UNDEF;
+  }
   FD_ZERO(&rs); FD_ZERO(&ws); FD_ZERO(&xs);
-  sel_fill(api, vm, rv, nr, &rs, &maxfd);
-  sel_fill(api, vm, wv, nw, &ws, &maxfd);
-  sel_fill(api, vm, xv, nx, &xs, &maxfd);
+  if (sel_fill(api, vm, rv, nr, &rs, &maxfd) < 0) return PYL_UNDEF;
+  if (sel_fill(api, vm, wv, nw, &ws, &maxfd) < 0) return PYL_UNDEF;
+  if (sel_fill(api, vm, xv, nx, &xs, &maxfd) < 0) return PYL_UNDEF;
   double sec = 0.0;
   if (api->type(vm, tv) != PYL_T_NONE) {
     int ok = 0;
@@ -927,8 +1116,10 @@ static pyl_value f_select(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
     // 有符号溢出 UB。2^63 本身可精确表示，故 64 位按 >= 2^63 拒绝；32 位 LONG_MAX 精确。
     bool too_big = (sizeof(long) >= 8) ? (sec >= 9223372036854775808.0)
                                        : (sec > (double)LONG_MAX);
-    if (!ok || isnan(sec) || isinf(sec) || sec < 0.0 || too_big)
-      api->raise(vm, "_socket.select: bad timeout");
+    if (!ok || isnan(sec) || isinf(sec) || sec < 0.0 || too_big) {
+      api->raise_code(vm, "_socket.select: bad timeout");
+      return PYL_UNDEF;
+    }
     tval.tv_sec = (long)sec;
     tval.tv_usec = (long)((sec - (double)tval.tv_sec) * 1000000.0 + 0.5);
     if (tval.tv_usec >= 1000000L) {
@@ -978,8 +1169,12 @@ static pyl_value f_error_string(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
   int64_t e;
   char buf[512];
   (void)ab; (void)kw; (void)user;
-  if (nargs < 1) api->raise(vm, "_socket.error_string expects errno");
+  if (nargs < 1) {
+    api->raise_code(vm, "_socket.error_string expects errno");
+    return PYL_UNDEF;
+  }
   e = req_int(api, vm, 0);
+  if (SOCK_PENDING()) return PYL_UNDEF;
 #ifdef _WIN32
   {
     DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
@@ -1012,7 +1207,10 @@ int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 pyl_value pyl_module__socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                              pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw; (void)user;
-  if (!ensure_init()) api->raise(vm, "_socket: WSAStartup failed");
+  if (!ensure_init()) {
+    api->raise_code(vm, "_socket: WSAStartup failed");
+    return PYL_UNDEF;
+  }
   pyl_value m = api->new_module(vm, "_socket");
 
   def_int(api, vm, m, "AF_INET", AF_INET);

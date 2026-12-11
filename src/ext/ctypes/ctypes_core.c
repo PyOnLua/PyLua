@@ -245,7 +245,8 @@ static pyl_value ct_new_obj_protected(const pyl_ApiV1* api, pyl_vm* vm,
   pyl_value e = PYL_NONE;
   if (api->pcall_native(vm, ct_new_obj_cb, &x, &e)) {
     if (on_fail) on_fail(fail_ud);
-    api->raise_value(vm, e);
+    api->raise_value_code(vm, e);
+    return PYL_UNDEF;  // C 帧正常返回；pending 由 ext 边界重抛
   }
   return x.box;
 }
@@ -268,7 +269,8 @@ static pyl_value ct_new_str_protected(const pyl_ApiV1* api, pyl_vm* vm, const ch
   pyl_value e = PYL_NONE;
   if (api->pcall_native(vm, ct_str_cb, &r, &e)) {
     if (on_fail) on_fail(fail_ud);
-    api->raise_value(vm, e);
+    api->raise_value_code(vm, e);
+    return PYL_UNDEF;  // C 帧正常返回；pending 由 ext 边界重抛
   }
   return r.out;
 }
@@ -290,29 +292,36 @@ static void ct_raise_arg(const pyl_ApiV1* api, pyl_vm* vm, const char* fmt, ...)
       pyl_value cargs[1] = {sarg};
       int cerr = 0;
       pyl_value exc = api->pcall(vm, cls, cargs, 1, &cerr);
-      if (!cerr) api->raise_value(vm, exc);  // noreturn
+      if (!cerr) {
+        api->raise_value_code(vm, exc);
+        return;  // 调用方用 api->pending(vm) 早退
+      }
     }
   }
-  api->raise(vm, "ctypes argument error: %s", msg);  // noreturn 回落
+  api->raise_code(vm, "ctypes argument error: %s", msg);  // 回落 RuntimeError
 }
 
 // ---------------- 小工具 ----
 static int64_t ct_arg_int(const pyl_ApiV1* api, pyl_vm* vm, int i, const char* who) {
   int ok = 0;
   int64_t x = api->as_int(vm, api->arg(vm, i), &ok);
-  if (!ok) api->raise(vm, "%s: arg %d expected int", who, i);
+  if (!ok) {
+    api->raise_code(vm, "%s: arg %d expected int", who, i);
+    return 0;
+  }
   return x;
 }
 
-// 数值域检查 + 写入（按 kind）；失败抛 ArgumentError
-static void ct_store_int(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v,
-                         int kind, void* dst, const char* who) {
+// 数值域检查 + 写入（按 kind）。0 = 成功，-1 = 已登记 pending（ArgumentError）。
+#define CT_STORE_FAIL(...) do { ct_raise_arg(api, vm, __VA_ARGS__); return -1; } while (0)
+static int ct_store_int(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v,
+                        int kind, void* dst, const char* who) {
   int ok = 0;
   if (kind == K_U64) {
     uint64_t u = api->as_int_u64(vm, v, &ok);
-    if (!ok) ct_raise_arg(api, vm, "%s: expected uint64", who);
+    if (!ok) CT_STORE_FAIL("%s: expected uint64", who);
     *(uint64_t*)dst = u;
-    return;
+    return 0;
   }
   if (kind == K_PTR || kind == K_CP) {
     // 指针域必须先走宽读：>INT64_MAX 的高位地址在 as_int 就被拒（旧版 u64 回退是死代码）；
@@ -320,58 +329,63 @@ static void ct_store_int(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v,
     int64_t xs = api->as_int(vm, v, &ok);
     if (ok) {
       *(uintptr_t*)dst = (uintptr_t)xs;
-      return;
+      return 0;
     }
     ok = 0;
     uint64_t u = api->as_int_u64(vm, v, &ok);
-    if (!ok) ct_raise_arg(api, vm, "%s: bad pointer value", who);
+    if (!ok) CT_STORE_FAIL("%s: bad pointer value", who);
     *(uintptr_t*)dst = (uintptr_t)u;
-    return;
+    return 0;
   }
   int64_t x = api->as_int(vm, v, &ok);
-  if (!ok) ct_raise_arg(api, vm, "%s: expected int", who);
+  if (!ok) CT_STORE_FAIL("%s: expected int", who);
   switch (kind) {
     case K_I8:
-      if (x < -128 || x > 127) ct_raise_arg(api, vm, "%s: int8 overflow %lld", who, (long long)x);
+      if (x < -128 || x > 127) CT_STORE_FAIL("%s: int8 overflow %lld", who, (long long)x);
       *(int8_t*)dst = (int8_t)x; break;
     case K_U8:
-      if (x < 0 || x > 255) ct_raise_arg(api, vm, "%s: uint8 overflow %lld", who, (long long)x);
+      if (x < 0 || x > 255) CT_STORE_FAIL("%s: uint8 overflow %lld", who, (long long)x);
       *(uint8_t*)dst = (uint8_t)x; break;
     case K_I16:
-      if (x < -32768 || x > 32767) ct_raise_arg(api, vm, "%s: int16 overflow %lld", who, (long long)x);
+      if (x < -32768 || x > 32767) CT_STORE_FAIL("%s: int16 overflow %lld", who, (long long)x);
       *(int16_t*)dst = (int16_t)x; break;
     case K_U16:
-      if (x < 0 || x > 65535) ct_raise_arg(api, vm, "%s: uint16 overflow %lld", who, (long long)x);
+      if (x < 0 || x > 65535) CT_STORE_FAIL("%s: uint16 overflow %lld", who, (long long)x);
       *(uint16_t*)dst = (uint16_t)x; break;
     case K_I32:
-      if (x < INT32_MIN || x > INT32_MAX) ct_raise_arg(api, vm, "%s: int32 overflow %lld", who, (long long)x);
+      if (x < INT32_MIN || x > INT32_MAX) CT_STORE_FAIL("%s: int32 overflow %lld", who, (long long)x);
       *(int32_t*)dst = (int32_t)x; break;
     case K_U32:
-      if (x < 0 || x > (int64_t)UINT32_MAX) ct_raise_arg(api, vm, "%s: uint32 overflow %lld", who, (long long)x);
+      if (x < 0 || x > (int64_t)UINT32_MAX) CT_STORE_FAIL("%s: uint32 overflow %lld", who, (long long)x);
       *(uint32_t*)dst = (uint32_t)x; break;
     case K_I64:
       *(int64_t*)dst = x; break;
     case K_WCHAR: {
       // 单码元（Win=16bit / POSIX=32bit 无符号域）
-      if (x < 0) ct_raise_arg(api, vm, "%s: wchar unit overflow %lld", who, (long long)x);
+      if (x < 0) CT_STORE_FAIL("%s: wchar unit overflow %lld", who, (long long)x);
       if (sizeof(wchar_t) == 2) {
-        if (x > 0xFFFF) ct_raise_arg(api, vm, "%s: wchar unit overflow %lld", who, (long long)x);
+        if (x > 0xFFFF) CT_STORE_FAIL("%s: wchar unit overflow %lld", who, (long long)x);
         *(uint16_t*)dst = (uint16_t)x;
       } else {
-        if (x > 0xFFFFFFFFll) ct_raise_arg(api, vm, "%s: wchar unit overflow %lld", who, (long long)x);
+        if (x > 0xFFFFFFFFll) CT_STORE_FAIL("%s: wchar unit overflow %lld", who, (long long)x);
         *(uint32_t*)dst = (uint32_t)x;
       }
       break;
     }
     default:
-      ct_raise_arg(api, vm, "%s: not an integer kind (%d)", who, kind);
+      CT_STORE_FAIL("%s: not an integer kind (%d)", who, kind);
   }
+  return 0;
 }
+#undef CT_STORE_FAIL
 
 static double ct_arg_float(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const char* who) {
   int ok = 0;
   double d = api->as_float(vm, v, &ok);
-  if (!ok) ct_raise_arg(api, vm, "%s: expected float", who);
+  if (!ok) {
+    ct_raise_arg(api, vm, "%s: expected float", who);
+    return 0.0;  // 调用方用 api->pending(vm) 早退
+  }
   return d;
 }
 
@@ -388,12 +402,21 @@ static pyl_value f_ffi_version(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_load_library(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                 int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "load_library expects (path: str)");
+  if (nargs != 1) {
+    api->raise_code(vm, "load_library expects (path: str)");
+    return PYL_UNDEF;
+  }
   CtState* st = ct_state(api, vm);
-  if (!st) api->raise(vm, "load_library: _ctypes state missing");
+  if (!st) {
+    api->raise_code(vm, "load_library: _ctypes state missing");
+    return PYL_UNDEF;
+  }
   size_t n = 0;
   const char* path = api->str_data(vm, api->arg(vm, 0), &n);
-  if (!path || n == 0 || n >= 1000) api->raise(vm, "load_library: bad path");
+  if (!path || n == 0 || n >= 1000) {
+    api->raise_code(vm, "load_library: bad path");
+    return PYL_UNDEF;
+  }
   char pbuf[1024];
   memcpy(pbuf, path, n);
   pbuf[n] = 0;
@@ -402,7 +425,8 @@ static pyl_value f_load_library(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   if (!h) {
     char msg[320];
     snprintf(msg, sizeof msg, "could not load library '%s': %s", pbuf, err);
-    api->raise(vm, "%s", msg);
+    api->raise_code(vm, "%s", msg);
+    return PYL_UNDEF;
   }
   // 本 VM 库表按句柄去重：OS loader 对同路径返同句柄，这里要把多取的那次引用还掉
   for (int i = 0; i < st->nlibs; i++) {
@@ -413,7 +437,8 @@ static pyl_value f_load_library(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   }
   if (st->nlibs >= CT_MAX_LIBS) {
     ct_lib_close(h);
-    api->raise(vm, "load_library: too many libraries");
+    api->raise_code(vm, "load_library: too many libraries");
+    return PYL_UNDEF;
   }
   int idx = st->nlibs;
   st->libs[st->nlibs++] = h;
@@ -424,16 +449,26 @@ static pyl_value f_load_library(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_find_symbol(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 2) api->raise(vm, "find_symbol expects (handle: int, name: str)");
+  if (nargs != 2) {
+    api->raise_code(vm, "find_symbol expects (handle: int, name: str)");
+    return PYL_UNDEF;
+  }
   int64_t h = ct_arg_int(api, vm, 0, "find_symbol");
+  if (api->pending(vm)) return PYL_UNDEF;
   size_t n = 0;
   const char* name = api->str_data(vm, api->arg(vm, 1), &n);
-  if (!name || n == 0 || n >= 256) api->raise(vm, "find_symbol: bad arguments");
+  if (!name || n == 0 || n >= 256) {
+    api->raise_code(vm, "find_symbol: bad arguments");
+    return PYL_UNDEF;
+  }
   char nbuf[256];
   memcpy(nbuf, name, n);
   nbuf[n] = 0;
   void* sym = ct_lib_sym(ct_state(api, vm), (int)h, nbuf);
-  if (!sym) api->raise(vm, "undefined symbol '%s' (handle %lld)", nbuf, (long long)h);
+  if (!sym) {
+    api->raise_code(vm, "undefined symbol '%s' (handle %lld)", nbuf, (long long)h);
+    return PYL_UNDEF;
+  }
   return api->new_int_u64(vm, (uint64_t)(uintptr_t)sym);
 }
 
@@ -441,13 +476,27 @@ static pyl_value f_find_symbol(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_make_buffer(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "make_buffer expects (size: int)");
+  if (nargs != 1) {
+    api->raise_code(vm, "make_buffer expects (size: int)");
+    return PYL_UNDEF;
+  }
   int64_t sz = ct_arg_int(api, vm, 0, "make_buffer");
-  if (sz < 0 || sz > (1 << 30)) api->raise(vm, "make_buffer: bad size");
+  if (api->pending(vm)) return PYL_UNDEF;
+  if (sz < 0 || sz > (1 << 30)) {
+    api->raise_code(vm, "make_buffer: bad size");
+    return PYL_UNDEF;
+  }
   CtBuf* b = (CtBuf*)malloc(sizeof(CtBuf));
-  if (!b) api->raise(vm, "make_buffer: out of memory");
+  if (!b) {
+    api->raise_code(vm, "make_buffer: out of memory");
+    return PYL_UNDEF;
+  }
   b->data = (unsigned char*)calloc(1, (size_t)sz + 8);  // +8 尾垫（小返回 8B 写越界防护）
-  if (!b->data) { free(b); api->raise(vm, "make_buffer: out of memory"); }
+  if (!b->data) {
+    free(b);
+    api->raise_code(vm, "make_buffer: out of memory");
+    return PYL_UNDEF;
+  }
   b->size = (uint32_t)sz;
   pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
   // box → new_list → list_push 之间只有分配、无 GC 安全点：建出即入结果列表
@@ -479,35 +528,54 @@ static int make_struct_build(pyl_vm* vm, void* ud) {
   int err = 0;
   for (int64_t i = 0; i < c->n; i++) {
     pyl_value kv = api->getitem(vm, c->kinds, api->new_int(vm, i), &err);
-    if (err) api->raise(vm, "make_struct: kinds read failed");
+    if (err) {
+      api->raise_code(vm, "make_struct: kinds read failed");
+      return -1;
+    }
     int kok = 0;
     int64_t k = api->as_int(vm, kv, &kok);
-    if (!kok) api->raise(vm, "make_struct: bad kind at %lld", (long long)i);
+    if (!kok) {
+      api->raise_code(vm, "make_struct: bad kind at %lld", (long long)i);
+      return -1;
+    }
     ffi_type* ft = ct_spec_ffi(k);
-    if (!ft) api->raise(vm, "make_struct: bad kind %lld", (long long)k);
+    if (!ft) {
+      api->raise_code(vm, "make_struct: bad kind %lld", (long long)k);
+      return -1;
+    }
     c->t->elements[i] = ft;
   }
   c->t->elements[c->n] = NULL;
 
   ffi_status st = ffi_get_struct_offsets(FFI_DEFAULT_ABI, &c->t->ft, c->offs);
-  if (st != FFI_OK) api->raise(vm, "make_struct: libffi layout failed (%d)", (int)st);
+  if (st != FFI_OK) {
+    api->raise_code(vm, "make_struct: libffi layout failed (%d)", (int)st);
+    return -1;
+  }
   if ((int64_t)c->t->ft.size != c->want_size ||
-      (int64_t)c->t->ft.alignment != c->want_align)
-    api->raise(vm,
-               "make_struct: layout mismatch with C ABI (size %zu vs %lld, align %u vs %lld)",
-               c->t->ft.size, (long long)c->want_size, c->t->ft.alignment,
-               (long long)c->want_align);
+      (int64_t)c->t->ft.alignment != c->want_align) {
+    api->raise_code(vm,
+                    "make_struct: layout mismatch with C ABI (size %zu vs %lld, align %u vs %lld)",
+                    c->t->ft.size, (long long)c->want_size, c->t->ft.alignment,
+                    (long long)c->want_align);
+    return -1;
+  }
 
   pyl_value ol = api->new_list(vm);  // v8 句柄本身是根：无需 roots_push
   for (int64_t i = 0; i < c->n; i++) {
     if ((i & 1023) == 0) api->gc_poll(vm);
     pyl_value ov = api->getitem(vm, c->offsets, api->new_int(vm, i), &err);
-    if (err) api->raise(vm, "make_struct: offsets read failed");
+    if (err) {
+      api->raise_code(vm, "make_struct: offsets read failed");
+      return -1;
+    }
     int ook = 0;
     int64_t want = api->as_int(vm, ov, &ook);
-    if (!ook || (int64_t)c->offs[i] != want)
+    if (!ook || (int64_t)c->offs[i] != want) {
       ct_raise_arg(api, vm, "make_struct: field %lld offset %zu != expected %lld",
                    (long long)i, c->offs[i], (long long)want);
+      return -1;
+    }
     api->list_push(vm, ol, api->new_int(vm, (int64_t)c->offs[i]));
   }
   free(c->offs);
@@ -530,20 +598,39 @@ static int make_struct_build(pyl_vm* vm, void* ud) {
 static pyl_value f_make_struct(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 4) api->raise(vm, "make_struct expects (kinds, offsets, size, align)");
+  if (nargs != 4) {
+    api->raise_code(vm, "make_struct expects (kinds, offsets, size, align)");
+    return PYL_UNDEF;
+  }
   int64_t want_size = ct_arg_int(api, vm, 2, "make_struct");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t want_align = ct_arg_int(api, vm, 3, "make_struct");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t n = api->len(vm, api->arg(vm, 0), NULL);
-  if (n < 0 || n > (1 << 20)) api->raise(vm, "make_struct: bad field count");  // 与 _mk_array 上限一致
+  if (n < 0 || n > (1 << 20)) {  // 与 _mk_array 上限一致
+    api->raise_code(vm, "make_struct: bad field count");
+    return PYL_UNDEF;
+  }
   int64_t n2 = api->len(vm, api->arg(vm, 1), NULL);
-  if (n != n2) api->raise(vm, "make_struct: kinds/offs length mismatch");
+  if (n != n2) {
+    api->raise_code(vm, "make_struct: kinds/offs length mismatch");
+    return PYL_UNDEF;
+  }
 
   CtType* t = (CtType*)calloc(1, sizeof(CtType));
-  if (!t) api->raise(vm, "make_struct: out of memory");
+  if (!t) {
+    api->raise_code(vm, "make_struct: out of memory");
+    return PYL_UNDEF;
+  }
   t->elements = (ffi_type**)calloc((size_t)n + 1, sizeof(ffi_type*));
   size_t* offs = (size_t*)calloc((size_t)n + 1, sizeof(size_t));
-  if (!t->elements || !offs) { free(t->elements); free(offs); free(t);
-                               api->raise(vm, "make_struct: out of memory"); }
+  if (!t->elements || !offs) {
+    free(t->elements);
+    free(offs);
+    free(t);
+    api->raise_code(vm, "make_struct: out of memory");
+    return PYL_UNDEF;
+  }
   t->ft.size = 0;
   t->ft.alignment = 0;
   t->ft.type = FFI_TYPE_STRUCT;
@@ -554,7 +641,8 @@ static pyl_value f_make_struct(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   pyl_value exc = PYL_NONE;
   if (api->pcall_native(vm, make_struct_build, &ctx, &exc)) {
     if (!ctx.owns_t) ct_free_type(ctx.t, ctx.offs);
-    api->raise_value(vm, exc);
+    api->raise_value_code(vm, exc);
+    return PYL_UNDEF;  // C 帧正常返回；pending 由 ext 边界重抛
   }
   return ctx.out;
 }
@@ -563,11 +651,20 @@ static pyl_value f_make_struct(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_getfield(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                             int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 3) api->raise(vm, "getfield expects (addr, offset, kind)");
+  if (nargs != 3) {
+    api->raise_code(vm, "getfield expects (addr, offset, kind)");
+    return PYL_UNDEF;
+  }
   int64_t addr = ct_arg_int(api, vm, 0, "getfield");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t off = ct_arg_int(api, vm, 1, "getfield");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t kind = ct_arg_int(api, vm, 2, "getfield");
-  if (addr == 0) api->raise(vm, "getfield: null address");
+  if (api->pending(vm)) return PYL_UNDEF;
+  if (addr == 0) {
+    api->raise_code(vm, "getfield: null address");
+    return PYL_UNDEF;
+  }
   unsigned char* p = (unsigned char*)(uintptr_t)addr + off;
   switch (kind) {
     case K_I8: return api->new_int(vm, *(int8_t*)p);
@@ -595,14 +692,19 @@ static pyl_value f_getfield(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
       if (!w) return PYL_NONE;
       size_t un = 0;
       char* u = ct_wchar_to_utf8(w, ct_wstrlen(w, 1 << 20), &un);
-      if (!u) api->raise(vm, "getfield: out of memory");
+      if (!u) {
+        api->raise_code(vm, "getfield: out of memory");
+        return PYL_UNDEF;
+      }
       {
         pyl_value out = ct_new_str_protected(api, vm, u, un, free, u);
         free(u);
         return out;
       }
     }
-    default: api->raise(vm, "getfield: bad kind %lld", (long long)kind);
+    default:
+      api->raise_code(vm, "getfield: bad kind %lld", (long long)kind);
+      return PYL_UNDEF;
   }
   return PYL_NONE;
 }
@@ -611,21 +713,33 @@ static pyl_value f_getfield(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_setfield(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                             int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 4) api->raise(vm, "setfield expects (addr, offset, kind, value)");
+  if (nargs != 4) {
+    api->raise_code(vm, "setfield expects (addr, offset, kind, value)");
+    return PYL_UNDEF;
+  }
   int64_t addr = ct_arg_int(api, vm, 0, "setfield");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t off = ct_arg_int(api, vm, 1, "setfield");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t kind = ct_arg_int(api, vm, 2, "setfield");
-  if (addr == 0) api->raise(vm, "setfield: null address");
+  if (api->pending(vm)) return PYL_UNDEF;
+  if (addr == 0) {
+    api->raise_code(vm, "setfield: null address");
+    return PYL_UNDEF;
+  }
   unsigned char* p = (unsigned char*)(uintptr_t)addr + off;
   pyl_value v = api->arg(vm, 3);
   switch (kind) {
     case K_F32: {
       double d = ct_arg_float(api, vm, v, "setfield");
+      if (api->pending(vm)) return PYL_UNDEF;
       *(float*)p = (float)d;
       return PYL_NONE;
     }
     case K_F64: {
-      *(double*)p = ct_arg_float(api, vm, v, "setfield");
+      double d = ct_arg_float(api, vm, v, "setfield");
+      if (api->pending(vm)) return PYL_UNDEF;
+      *(double*)p = d;
       return PYL_NONE;
     }
     case K_PTR: case K_CP: case K_WCP: {
@@ -633,12 +747,16 @@ static pyl_value f_setfield(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
       if (v == PYL_NONE) { *(uintptr_t*)p = 0; return PYL_NONE; }
       int ok = 0;
       uint64_t u = api->as_int_u64(vm, v, &ok);
-      if (!ok) ct_raise_arg(api, vm, "setfield: pointer field expects int or None");
+      if (!ok) {
+        ct_raise_arg(api, vm, "setfield: pointer field expects int or None");
+        return PYL_UNDEF;
+      }
       *(uintptr_t*)p = (uintptr_t)u;
       return PYL_NONE;
     }
     default:
-      ct_store_int(api, vm, v, (int)kind, p, "setfield");
+      if (ct_store_int(api, vm, v, (int)kind, p, "setfield") < 0)
+        return PYL_UNDEF;  // ct_store_int 已登记 pending
       return PYL_NONE;
   }
 }
@@ -646,36 +764,62 @@ static pyl_value f_setfield(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_setfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                   int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 4) api->raise(vm, "setfields_many expects (addr, kind, stride, values)");
+  if (nargs != 4) {
+    api->raise_code(vm, "setfields_many expects (addr, kind, stride, values)");
+    return PYL_UNDEF;
+  }
   int64_t addr = ct_arg_int(api, vm, 0, "setfields_many");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t kind = ct_arg_int(api, vm, 1, "setfields_many");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t stride = ct_arg_int(api, vm, 2, "setfields_many");
-  if (stride <= 0) api->raise(vm, "setfields_many: bad stride");
+  if (api->pending(vm)) return PYL_UNDEF;
+  if (stride <= 0) {
+    api->raise_code(vm, "setfields_many: bad stride");
+    return PYL_UNDEF;
+  }
   pyl_value vals = api->arg(vm, 3);
   int err = 0;
   int64_t n = api->len(vm, vals, &err);
-  if (err || n < 0) api->raise(vm, "setfields_many: values must be a sequence");
-  if (n > (1 << 20)) api->raise(vm, "setfields_many: too many values");
-  if (n > 0 && (addr == 0 || (uint64_t)stride > (uint64_t)INT64_MAX / (uint64_t)n))
-    api->raise(vm, "setfields_many: null address or stride*count overflow");
+  if (err || n < 0) {
+    api->raise_code(vm, "setfields_many: values must be a sequence");
+    return PYL_UNDEF;
+  }
+  if (n > (1 << 20)) {
+    api->raise_code(vm, "setfields_many: too many values");
+    return PYL_UNDEF;
+  }
+  if (n > 0 && (addr == 0 || (uint64_t)stride > (uint64_t)INT64_MAX / (uint64_t)n)) {
+    api->raise_code(vm, "setfields_many: null address or stride*count overflow");
+    return PYL_UNDEF;
+  }
   unsigned char* base = (unsigned char*)(uintptr_t)addr;
   for (int64_t i = 0; i < n; i++) {
     if ((i & 1023) == 0) api->gc_poll(vm);
     pyl_value v = api->getitem(vm, vals, api->new_int(vm, i), &err);
-    if (err) api->raise(vm, "setfields_many: values read failed at %lld", (long long)i);
+    if (err) {
+      api->raise_code(vm, "setfields_many: values read failed at %lld", (long long)i);
+      return PYL_UNDEF;
+    }
     unsigned char* p = base + (size_t)i * (size_t)stride;
     if (kind == K_F32) {
       int ok = 0;
       double d = api->as_float(vm, v, &ok);
-      if (!ok) ct_raise_arg(api, vm, "setfields_many: expected number");
+      if (!ok) {
+        ct_raise_arg(api, vm, "setfields_many: expected number");
+        return PYL_UNDEF;
+      }
       *(float*)p = (float)d;
     } else if (kind == K_F64) {
       int ok = 0;
       double d = api->as_float(vm, v, &ok);
-      if (!ok) ct_raise_arg(api, vm, "setfields_many: expected number");
+      if (!ok) {
+        ct_raise_arg(api, vm, "setfields_many: expected number");
+        return PYL_UNDEF;
+      }
       *(double*)p = d;
-    } else {
-      ct_store_int(api, vm, v, (int)kind, p, "setfields_many");
+    } else if (ct_store_int(api, vm, v, (int)kind, p, "setfields_many") < 0) {
+      return PYL_UNDEF;  // ct_store_int 已登记 pending
     }
   }
   return PYL_NONE;
@@ -685,15 +829,30 @@ static pyl_value f_setfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_getfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                   int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 4) api->raise(vm, "getfields_many expects (addr, kind, stride, n)");
+  if (nargs != 4) {
+    api->raise_code(vm, "getfields_many expects (addr, kind, stride, n)");
+    return PYL_UNDEF;
+  }
   int64_t addr = ct_arg_int(api, vm, 0, "getfields_many");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t kind = ct_arg_int(api, vm, 1, "getfields_many");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t stride = ct_arg_int(api, vm, 2, "getfields_many");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t n = ct_arg_int(api, vm, 3, "getfields_many");
-  if (stride <= 0) api->raise(vm, "getfields_many: bad stride");
-  if (n < 0 || n > (1 << 20)) api->raise(vm, "getfields_many: bad n");
-  if (n > 0 && (addr == 0 || (uint64_t)stride > (uint64_t)INT64_MAX / (uint64_t)n))
-    api->raise(vm, "getfields_many: null address or stride*count overflow");
+  if (api->pending(vm)) return PYL_UNDEF;
+  if (stride <= 0) {
+    api->raise_code(vm, "getfields_many: bad stride");
+    return PYL_UNDEF;
+  }
+  if (n < 0 || n > (1 << 20)) {
+    api->raise_code(vm, "getfields_many: bad n");
+    return PYL_UNDEF;
+  }
+  if (n > 0 && (addr == 0 || (uint64_t)stride > (uint64_t)INT64_MAX / (uint64_t)n)) {
+    api->raise_code(vm, "getfields_many: null address or stride*count overflow");
+    return PYL_UNDEF;
+  }
   unsigned char* base = (unsigned char*)(uintptr_t)addr;
   uint32_t rf = api->roots_mark(vm);
   pyl_value out = api->new_list(vm);
@@ -716,7 +875,10 @@ static pyl_value f_getfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
         api->list_push(vm, out, api->new_int(vm, (int64_t)(sizeof(wchar_t) == 2
                                                               ? *(uint16_t*)p : *(uint32_t*)p)));
         break;
-      default: api->raise(vm, "getfields_many: bad kind %lld", (long long)kind);
+      default:
+        api->roots_release(vm, rf);
+        api->raise_code(vm, "getfields_many: bad kind %lld", (long long)kind);
+        return PYL_UNDEF;
     }
   }
   api->roots_release(vm, rf);
@@ -727,25 +889,48 @@ static pyl_value f_getfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_read_bytes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                               int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 3) api->raise(vm, "read_bytes expects (addr, offset, n)");
+  if (nargs != 3) {
+    api->raise_code(vm, "read_bytes expects (addr, offset, n)");
+    return PYL_UNDEF;
+  }
   int64_t addr = ct_arg_int(api, vm, 0, "read_bytes");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t off = ct_arg_int(api, vm, 1, "read_bytes");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t n = ct_arg_int(api, vm, 2, "read_bytes");
-  if (n < 0 || n > (1 << 28)) api->raise(vm, "read_bytes: bad n");
-  if (n > 0 && addr == 0) api->raise(vm, "read_bytes: null address");
+  if (api->pending(vm)) return PYL_UNDEF;
+  if (n < 0 || n > (1 << 28)) {
+    api->raise_code(vm, "read_bytes: bad n");
+    return PYL_UNDEF;
+  }
+  if (n > 0 && addr == 0) {
+    api->raise_code(vm, "read_bytes: null address");
+    return PYL_UNDEF;
+  }
   return api->new_bytes(vm, (unsigned char*)(uintptr_t)addr + off, (size_t)n);
 }
 
 static pyl_value f_write_bytes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 3) api->raise(vm, "write_bytes expects (addr, offset, bytes)");
+  if (nargs != 3) {
+    api->raise_code(vm, "write_bytes expects (addr, offset, bytes)");
+    return PYL_UNDEF;
+  }
   int64_t addr = ct_arg_int(api, vm, 0, "write_bytes");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t off = ct_arg_int(api, vm, 1, "write_bytes");
+  if (api->pending(vm)) return PYL_UNDEF;
   size_t n = 0;
   const void* p = api->bytes_data(vm, api->arg(vm, 2), &n);
-  if (!p) api->raise(vm, "write_bytes: expected bytes");
-  if (n > 0 && addr == 0) api->raise(vm, "write_bytes: null address");
+  if (!p) {
+    api->raise_code(vm, "write_bytes: expected bytes");
+    return PYL_UNDEF;
+  }
+  if (n > 0 && addr == 0) {
+    api->raise_code(vm, "write_bytes: null address");
+    return PYL_UNDEF;
+  }
   memcpy((unsigned char*)(uintptr_t)addr + off, p, n);
   return PYL_NONE;
 }
@@ -754,13 +939,26 @@ static pyl_value f_write_bytes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_memset_addr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 4) api->raise(vm, "memset_addr expects (addr, offset, n, byte)");
+  if (nargs != 4) {
+    api->raise_code(vm, "memset_addr expects (addr, offset, n, byte)");
+    return PYL_UNDEF;
+  }
   int64_t addr = ct_arg_int(api, vm, 0, "memset_addr");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t off = ct_arg_int(api, vm, 1, "memset_addr");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t n = ct_arg_int(api, vm, 2, "memset_addr");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t by = ct_arg_int(api, vm, 3, "memset_addr");
-  if (n < 0 || by < 0 || by > 255) api->raise(vm, "memset_addr: bad args");
-  if (n > 0 && addr == 0) api->raise(vm, "memset_addr: null address");
+  if (api->pending(vm)) return PYL_UNDEF;
+  if (n < 0 || by < 0 || by > 255) {
+    api->raise_code(vm, "memset_addr: bad args");
+    return PYL_UNDEF;
+  }
+  if (n > 0 && addr == 0) {
+    api->raise_code(vm, "memset_addr: null address");
+    return PYL_UNDEF;
+  }
   memset((unsigned char*)(uintptr_t)addr + off, (int)by, (size_t)n);
   return PYL_NONE;
 }
@@ -768,12 +966,24 @@ static pyl_value f_memset_addr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_memmove_addr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                 int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 3) api->raise(vm, "memmove_addr expects (dst, src, n)");
+  if (nargs != 3) {
+    api->raise_code(vm, "memmove_addr expects (dst, src, n)");
+    return PYL_UNDEF;
+  }
   int64_t dst = ct_arg_int(api, vm, 0, "memmove_addr");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t src = ct_arg_int(api, vm, 1, "memmove_addr");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t n = ct_arg_int(api, vm, 2, "memmove_addr");
-  if (n < 0 || n > (1 << 30)) api->raise(vm, "memmove_addr: bad n");
-  if (n > 0 && (dst == 0 || src == 0)) api->raise(vm, "memmove_addr: null address");
+  if (api->pending(vm)) return PYL_UNDEF;
+  if (n < 0 || n > (1 << 30)) {
+    api->raise_code(vm, "memmove_addr: bad n");
+    return PYL_UNDEF;
+  }
+  if (n > 0 && (dst == 0 || src == 0)) {
+    api->raise_code(vm, "memmove_addr: null address");
+    return PYL_UNDEF;
+  }
   memmove((void*)(uintptr_t)dst, (void*)(uintptr_t)src, (size_t)n);
   return PYL_NONE;
 }
@@ -783,19 +993,37 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                  int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
   CtState* stt = ct_state(api, vm);
-  if (nargs < 4 || nargs > 5) api->raise(vm, "call_function expects (addr, argtypes, restype, args[, nfixed])");
+  if (nargs < 4 || nargs > 5) {
+    api->raise_code(vm, "call_function expects (addr, argtypes, restype, args[, nfixed])");
+    return PYL_UNDEF;
+  }
   int64_t faddr = ct_arg_int(api, vm, 0, "call_function");
-  if (faddr == 0) api->raise(vm, "call_function: null function address");
+  if (api->pending(vm)) return PYL_UNDEF;
+  if (faddr == 0) {
+    api->raise_code(vm, "call_function: null function address");
+    return PYL_UNDEF;
+  }
   pyl_value at_list = api->arg(vm, 1);
   int64_t rspec = ct_arg_int(api, vm, 2, "call_function");
+  if (api->pending(vm)) return PYL_UNDEF;
   pyl_value args_list = api->arg(vm, 3);
   int64_t nfixed = nargs == 5 ? ct_arg_int(api, vm, 4, "call_function") : -1;
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t nt = api->len(vm, at_list, NULL);
   int64_t na = api->len(vm, args_list, NULL);
-  if (nt < 0 || na < 0) api->raise(vm, "call_function: argtypes/args must be lists");
-  if (nt != na) ct_raise_arg(api, vm, "call_function: %lld args for %lld argtypes",
-                             (long long)na, (long long)nt);
-  if (nt > 64) api->raise(vm, "call_function: too many arguments (max 64)");
+  if (nt < 0 || na < 0) {
+    api->raise_code(vm, "call_function: argtypes/args must be lists");
+    return PYL_UNDEF;
+  }
+  if (nt != na) {
+    ct_raise_arg(api, vm, "call_function: %lld args for %lld argtypes",
+                 (long long)na, (long long)nt);
+    return PYL_UNDEF;
+  }
+  if (nt > 64) {
+    api->raise_code(vm, "call_function: too many arguments (max 64)");
+    return PYL_UNDEF;
+  }
   uint32_t n = (uint32_t)nt;
   uint32_t rf = api->roots_mark(vm);
 
@@ -808,10 +1036,14 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   _Alignas(16) unsigned char cp_short[64][32];  // ≤31B 的 NUL 拷贝走栈，免 malloc/free
   int ncp = 0;
 #define CT_CALL_UNPIN() do { api->roots_release(vm, rf); } while (0)
+// 错误码版 raise：清理本次调用的 C 资源后正常返回，pending 由 ext 边界重抛。
 #define CT_CALL_FAIL(...) do { CT_CALL_UNPIN(); for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
-                               api->raise(vm, __VA_ARGS__); } while (0)
+                               api->raise_code(vm, __VA_ARGS__); return PYL_UNDEF; } while (0)
 #define CT_CALL_ARG_FAIL(...) do { CT_CALL_UNPIN(); for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
-                                   ct_raise_arg(api, vm, __VA_ARGS__); } while (0)
+                                   ct_raise_arg(api, vm, __VA_ARGS__); return PYL_UNDEF; } while (0)
+// 助手函数已登记 pending（如 ct_store_int 失败）：只清理资源并返回。
+#define CT_CALL_ABORT() do { CT_CALL_UNPIN(); for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
+                             return PYL_UNDEF; } while (0)
 
   // 先一次性快照 argtypes / args 并解析 ffi_type
   for (uint32_t i = 0; i < n; i++) {
@@ -856,6 +1088,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
       av[i] = (void*)(uintptr_t)badr;
     } else if (k == K_F32 || k == K_F64) {
       double d = ct_arg_float(api, vm, a, "call_function");
+      if (api->pending(vm)) CT_CALL_ABORT();  // ct_arg_float 已登记 pending
       if (k == K_F32) { *(float*)scratch[i] = (float)d; av[i] = scratch[i]; }
       else { *(double*)scratch[i] = d; av[i] = scratch[i]; }
     } else if (k == K_WCP) {
@@ -916,7 +1149,8 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
       }
     } else {
       // 整数/指针族
-      ct_store_int(api, vm, a, (int)k, scratch[i], "call_function");
+      if (ct_store_int(api, vm, a, (int)k, scratch[i], "call_function") < 0)
+        CT_CALL_ABORT();  // ct_store_int 已登记 pending：清理本次调用的 C 资源后返回
       av[i] = scratch[i];
     }
   }
@@ -1020,7 +1254,10 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
       if (!w) return PYL_NONE;
       size_t un = 0;
       char* u = ct_wchar_to_utf8(w, ct_wstrlen(w, 1 << 20), &un);
-      if (!u) api->raise(vm, "call_function: out of memory");
+      if (!u) {
+        api->raise_code(vm, "call_function: out of memory");
+        return PYL_UNDEF;
+      }
       pyl_value out = ct_new_str_protected(api, vm, u, un, free, u);
       free(u);
       return out;
@@ -1038,7 +1275,9 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     case K_I16: return api->new_int(vm, (int64_t)*(int16_t*)rscratch);
     case K_I32: return api->new_int(vm, (int64_t)*(int32_t*)rscratch);
     case K_I64: return api->new_int(vm, *(int64_t*)rscratch);
-    default: api->raise(vm, "call_function: bad restype kind %lld", (long long)rspec);
+    default:
+      api->raise_code(vm, "call_function: bad restype kind %lld", (long long)rspec);
+      return PYL_UNDEF;
   }
   return PYL_NONE;
 }
@@ -1047,14 +1286,27 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_make_bytes_box(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                   int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "make_bytes_box expects (bytes)");
+  if (nargs != 1) {
+    api->raise_code(vm, "make_bytes_box expects (bytes)");
+    return PYL_UNDEF;
+  }
   size_t n = 0;
   const void* p = api->bytes_data(vm, api->arg(vm, 0), &n);
-  if (!p) api->raise(vm, "make_bytes_box: expected bytes");
+  if (!p) {
+    api->raise_code(vm, "make_bytes_box: expected bytes");
+    return PYL_UNDEF;
+  }
   CtBuf* b = (CtBuf*)malloc(sizeof(CtBuf));
-  if (!b) api->raise(vm, "make_bytes_box: out of memory");
+  if (!b) {
+    api->raise_code(vm, "make_bytes_box: out of memory");
+    return PYL_UNDEF;
+  }
   b->data = (unsigned char*)malloc(n + 1);
-  if (!b->data) { free(b); api->raise(vm, "make_bytes_box: out of memory"); }
+  if (!b->data) {
+    free(b);
+    api->raise_code(vm, "make_bytes_box: out of memory");
+    return PYL_UNDEF;
+  }
   memcpy(b->data, p, n);
   b->data[n] = 0;
   b->size = (uint32_t)n;
@@ -1070,11 +1322,22 @@ static pyl_value f_make_bytes_box(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_read_cstr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs < 1 || nargs > 2) api->raise(vm, "read_cstr expects (addr[, max])");
+  if (nargs < 1 || nargs > 2) {
+    api->raise_code(vm, "read_cstr expects (addr[, max])");
+    return PYL_UNDEF;
+  }
   int64_t addr = ct_arg_int(api, vm, 0, "read_cstr");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t mx = nargs == 2 ? ct_arg_int(api, vm, 1, "read_cstr") : (1 << 20);
-  if (mx < 0 || mx > (1 << 28)) api->raise(vm, "read_cstr: bad max");
-  if (addr == 0) api->raise(vm, "read_cstr: null address");
+  if (api->pending(vm)) return PYL_UNDEF;
+  if (mx < 0 || mx > (1 << 28)) {
+    api->raise_code(vm, "read_cstr: bad max");
+    return PYL_UNDEF;
+  }
+  if (addr == 0) {
+    api->raise_code(vm, "read_cstr: null address");
+    return PYL_UNDEF;
+  }
   const char* s = (const char*)(uintptr_t)addr;
   size_t n = strnlen(s, (size_t)mx);
   return api->new_bytes(vm, s, n);
@@ -1200,7 +1463,8 @@ static int ct_clo_run_protected(pyl_vm* vm, void* ud) {
   }
   if (e) {
     api->roots_release(vm, rf);
-    api->raise(vm, "ctypes: closure root missing");
+    api->raise_code(vm, "ctypes: closure root missing");
+    return -1;
   }
   ct_clo_run(x->c, callable, wrapper, x->ret, x->args);
   api->roots_release(vm, rf);
@@ -1437,14 +1701,21 @@ static int clo_root_cb(pyl_vm* vm, void* ud) {
 static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                 int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 4) api->raise(vm, "make_closure expects (rspec, argtypes, callable, wrapper)");
+  if (nargs != 4) {
+    api->raise_code(vm, "make_closure expects (rspec, argtypes, callable, wrapper)");
+    return PYL_UNDEF;
+  }
   CtState* st = ct_state(api, vm);
   int64_t rspec = ct_arg_int(api, vm, 0, "make_closure");
+  if (api->pending(vm)) return PYL_UNDEF;
   pyl_value at_list = api->arg(vm, 1);
   pyl_value callable = api->arg(vm, 2);
   pyl_value wrapper = api->arg(vm, 3);
   int64_t nt = api->len(vm, at_list, NULL);
-  if (nt < 0 || nt > 64) api->raise(vm, "make_closure: bad argtype count");
+  if (nt < 0 || nt > 64) {
+    api->raise_code(vm, "make_closure: bad argtype count");
+    return PYL_UNDEF;
+  }
   uint32_t n = (uint32_t)nt;
 
   // 先在栈上解析 argtypes（此间 new_int 可 OOM 长跳，但尚无 C 资源，免费）。
@@ -1453,21 +1724,36 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   for (uint32_t i = 0; i < n; i++) {
     int err = 0;
     pyl_value tv = api->getitem(vm, at_list, api->new_int(vm, (int64_t)i), &err);
-    if (err) api->raise(vm, "make_closure: argtypes read failed");
+    if (err) {
+      api->raise_code(vm, "make_closure: argtypes read failed");
+      return PYL_UNDEF;
+    }
     int ok = 0;
     int64_t k = api->as_int(vm, tv, &ok);
-    if (!ok) api->raise(vm, "make_closure: bad argtype");
+    if (!ok) {
+      api->raise_code(vm, "make_closure: bad argtype");
+      return PYL_UNDEF;
+    }
     ffi_type* ft = ct_spec_ffi(k);
-    if (!ft) api->raise(vm, "make_closure: bad argtype kind %lld", (long long)k);
+    if (!ft) {
+      api->raise_code(vm, "make_closure: bad argtype kind %lld", (long long)k);
+      return PYL_UNDEF;
+    }
     at[i] = ft;
     aspecs[i] = k;
   }
   at[n] = NULL;
   ffi_type* rt = (rspec == K_VOID) ? &ffi_type_void : ct_spec_ffi(rspec);
-  if (!rt) api->raise(vm, "make_closure: bad restype");
+  if (!rt) {
+    api->raise_code(vm, "make_closure: bad restype");
+    return PYL_UNDEF;
+  }
 
   CtClo* c = (CtClo*)calloc(1, sizeof(CtClo));
-  if (!c) api->raise(vm, "make_closure: out of memory");
+  if (!c) {
+    api->raise_code(vm, "make_closure: out of memory");
+    return PYL_UNDEF;
+  }
   c->api = api;
   c->vm = vm;
   c->st = st;
@@ -1483,7 +1769,8 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 #endif
   if (ffi_prep_cif(&c->cif, FFI_DEFAULT_ABI, n, rt, c->at_owns) != FFI_OK) {
     free(c);
-    api->raise(vm, "make_closure: ffi_prep_cif failed");
+    api->raise_code(vm, "make_closure: ffi_prep_cif failed");
+    return PYL_UNDEF;
   }
 
   void* code = NULL;
@@ -1491,13 +1778,15 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   if (!c->clo || !code) {
     if (c->clo) ffi_closure_free(c->clo);
     free(c);
-    api->raise(vm, "make_closure: ffi_closure_alloc failed");
+    api->raise_code(vm, "make_closure: ffi_closure_alloc failed");
+    return PYL_UNDEF;
   }
   c->code = code;
   if (ffi_prep_closure_loc(c->clo, &c->cif, ct_clo_bind, c, code) != FFI_OK) {
     ffi_closure_free(c->clo);
     free(c);
-    api->raise(vm, "make_closure: ffi_prep_closure_loc failed");
+    api->raise_code(vm, "make_closure: ffi_prep_closure_loc failed");
+    return PYL_UNDEF;
   }
   {
     CloRootReq r;
@@ -1507,7 +1796,8 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     r.wrapper = wrapper;
     if (api->pcall_native(vm, clo_root_cb, &r, &e)) {
       ct_clo_free(c);
-      api->raise_value(vm, e);
+      api->raise_value_code(vm, e);
+      return PYL_UNDEF;  // C 帧正常返回；pending 由 ext 边界重抛
     }
   }
   pyl_value box = ct_new_obj_protected(api, vm, &g_clo_hooks, c, ct_clo_free, c);
@@ -1627,18 +1917,34 @@ static pyl_value f_wchar_size(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_make_wstr_box(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                  int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "make_wstr_box expects (str)");
+  if (nargs != 1) {
+    api->raise_code(vm, "make_wstr_box expects (str)");
+    return PYL_UNDEF;
+  }
   size_t n = 0;
   const char* s = api->str_data(vm, api->arg(vm, 0), &n);
-  if (!s) api->raise(vm, "make_wstr_box: expected str");
+  if (!s) {
+    api->raise_code(vm, "make_wstr_box: expected str");
+    return PYL_UNDEF;
+  }
   int64_t need = ct_utf8_to_wchar(s, n, NULL, 0);
-  if (need < 0) api->raise(vm, "make_wstr_box: invalid UTF-8");
+  if (need < 0) {
+    api->raise_code(vm, "make_wstr_box: invalid UTF-8");
+    return PYL_UNDEF;
+  }
   wchar_t* w = (wchar_t*)malloc(((size_t)need + 1) * sizeof(wchar_t));
-  if (!w) api->raise(vm, "make_wstr_box: out of memory");
+  if (!w) {
+    api->raise_code(vm, "make_wstr_box: out of memory");
+    return PYL_UNDEF;
+  }
   ct_utf8_to_wchar(s, n, w, (size_t)need + 1);
   w[need] = 0;
   CtBuf* b = (CtBuf*)malloc(sizeof(CtBuf));
-  if (!b) { free(w); api->raise(vm, "make_wstr_box: out of memory"); }
+  if (!b) {
+    free(w);
+    api->raise_code(vm, "make_wstr_box: out of memory");
+    return PYL_UNDEF;
+  }
   b->data = (unsigned char*)w;
   b->size = (uint32_t)(((size_t)need + 1) * sizeof(wchar_t));
   pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
@@ -1653,16 +1959,30 @@ static pyl_value f_make_wstr_box(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_read_wstr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs < 1 || nargs > 2) api->raise(vm, "read_wstr expects (addr[, max])");
+  if (nargs < 1 || nargs > 2) {
+    api->raise_code(vm, "read_wstr expects (addr[, max])");
+    return PYL_UNDEF;
+  }
   int64_t addr = ct_arg_int(api, vm, 0, "read_wstr");
+  if (api->pending(vm)) return PYL_UNDEF;
   int64_t mx = nargs == 2 ? ct_arg_int(api, vm, 1, "read_wstr") : (1 << 20);
-  if (mx < 0 || mx > (1 << 24)) api->raise(vm, "read_wstr: bad max");
-  if (addr == 0) api->raise(vm, "read_wstr: null address");
+  if (api->pending(vm)) return PYL_UNDEF;
+  if (mx < 0 || mx > (1 << 24)) {
+    api->raise_code(vm, "read_wstr: bad max");
+    return PYL_UNDEF;
+  }
+  if (addr == 0) {
+    api->raise_code(vm, "read_wstr: null address");
+    return PYL_UNDEF;
+  }
   const wchar_t* w = (const wchar_t*)(uintptr_t)addr;
   int64_t len = ct_wstrlen(w, mx);
   size_t un = 0;
   char* u = ct_wchar_to_utf8(w, len, &un);
-  if (!u) api->raise(vm, "read_wstr: out of memory");
+  if (!u) {
+    api->raise_code(vm, "read_wstr: out of memory");
+    return PYL_UNDEF;
+  }
   {
     pyl_value out = ct_new_str_protected(api, vm, u, un, free, u);
     free(u);
@@ -1685,10 +2005,14 @@ pyl_value pyl_module__ctypes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     clo_roots = api->new_list(vm);
     if (!st) {
       st = (CtState*)calloc(1, sizeof(CtState));
-      if (!st) api->raise(vm, "_ctypes: out of memory");
+      if (!st) {
+        api->raise_code(vm, "_ctypes: out of memory");
+        return PYL_UNDEF;
+      }
       if (api->vm_state_set(vm, &ct_state_key, st, ct_state_free) != 0) {
         free(st);
-        api->raise(vm, "_ctypes: cannot register VM state");
+        api->raise_code(vm, "_ctypes: cannot register VM state");
+        return PYL_UNDEF;
       }
       st->clo_roots = PYL_NONE;  // 未初始化变量不得被当成句柄
     }
