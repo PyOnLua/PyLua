@@ -1,6 +1,6 @@
 # GC 配置（新生代 / 老年代 / 触发比例 / 自动调节）
 
-> 适用分支：`newgc`（可移动 semispace 年轻代 + 非移动老年代）。
+> 适用分支：`newbase`（可移动 Immix 年轻代 + 非移动老年代）。
 > 设计背景见 [移动式分代GC_2026-12-06](移动式分代GC_2026-12-06.md)。
 
 ## 1. 配置入口与优先级
@@ -13,14 +13,14 @@
 4. 环境变量 `PYLUA_GC_*`（在 `vm_create` 读取）
 5. 编译期默认
 
-环境变量和 CLI 使用 **KiB**；脚本/宿主 API 使用 **字节**。所有尺寸按 64 KiB 对齐，semispace 每侧夹紧 **64 KiB–64 MiB**。
+环境变量和 CLI 使用 **KiB**；脚本/宿主 API 使用 **字节**。所有尺寸按 64 KiB 对齐，年轻代预算夹紧 **64 KiB–64 MiB**（对应 Immix Block 上限）。
 
 ## 2. 配置表
 
 | 配置项 | 环境变量 | CLI | 脚本 API | 宿主 API | 默认 |
 |---|---|---|---|---|---|
-| 新生代每侧大小 | `PYLUA_GC_NURSERY_KB` | `--gc-nursery=KB` | `gc.set_nursery(bytes)` / `gc.get_nursery()` | `pyl_gc_set_nursery` / `pyl_gc_get_nursery` | 256 KiB；`0`=请求关闭 |
-| semispace 填充触发比 | `PYLUA_GC_FILL_PCT` | `--gc-fill-pct=N` | `gc.set_nursery_fill(pct)` / `gc.get_nursery_fill()` | `pyl_gc_set_nursery_fill` | 90% |
+| 年轻代预算 | `PYLUA_GC_NURSERY_KB` | `--gc-nursery=KB` | `gc.set_nursery(bytes)` / `gc.get_nursery()` | `pyl_gc_set_nursery` / `pyl_gc_get_nursery` | 256 KiB；`0`=请求关闭 |
+| 年轻代填充触发比 | `PYLUA_GC_FILL_PCT` | `--gc-fill-pct=N` | `gc.set_nursery_fill(pct)` / `gc.get_nursery_fill()` | `pyl_gc_set_nursery_fill` | 90% |
 | minor 触发比 | `PYLUA_GC_MINOR_PCT` | `--gc-minor-pct=N` | `gc.set_threshold(t0)` / `gc.get_threshold()` | `pyl_gc_set_minor_pct` | 25% |
 | major 增量步进倍率 | `PYLUA_GC_STEPMUL_PCT` | `--gc-stepmul-pct=N` | `gc.set_threshold(_, t1)` / `gc.get_threshold()` | `pyl_gc_set_stepmul_pct` | 50% |
 | 老年代软上限 | `PYLUA_GC_OLD_LIMIT_KB` | `--gc-old-limit=KB` | `gc.set_old_limit(bytes)` / `gc.get_old_limit()` | `pyl_gc_set_old_limit` | `0`=不限 |
@@ -43,11 +43,11 @@
 
 ```
 young_bytes > max(total_bytes × minor_frac_pct / 100, 256 KiB)
-nursery_used >= nrs_cap × nursery_fill_pct / 100
+nursery_bytes >= nursery_budget × nursery_fill_pct / 100
 ```
 
 - `minor_frac_pct` 默认 25，范围 1–10000。
-- `nursery_fill_pct` 默认 90，范围 1–100；用于避免 semispace 满后新对象静默落到非移动年轻代。
+- `nursery_fill_pct` 默认 90，范围 1–100；用于避免 Immix 预算耗尽后新对象静默落到非移动年轻代。
 
 ### 3.2 major
 
@@ -72,7 +72,7 @@ minor_since_major >= major_min_minors && total_bytes > major_min_bytes
 
 ### 3.4 大对象阈值
 
-进入 semispace 的单对象上限随新生代尺寸联动：
+进入 Immix 的单对象上限随年轻代预算联动（超出者落 `objects` 链幼年前缀，非移动）：
 
 ```
 large_obj_max = clamp(nursery_size / 16, 4 KiB, 16 KiB)
@@ -85,13 +85,12 @@ large_obj_max = clamp(nursery_size / 16, 4 KiB, 16 KiB)
 所有配置都是**请求值**。运行时安全判定优先，生效值可以落后：
 
 - **硬约束不可覆盖**：`PYLUA_NO_MOVE=1`、自定义分配器、`PYLUA_NO_POOL`、故障注入下 nursery 硬禁用；脚本 `gc.set_nursery` 报 `RuntimeError`，宿主 setter 返回 `false`。
-- **扩容**：新容量必然 ≥ 当前已分配字节，下一次 minor 复制进新空间。
-- **缩容**：仅当 `pending_cap >= nrs_used[active]`（当前已分配对象上界，含死对象）才应用；否则保持旧尺寸，`resize_status="deferred"`，下一次 minor 在更小的 used 上再试。
-- **关闭（`set_nursery(0)`）**：仅当 nursery 为空时落地；否则 deferred，等 `gc.collect()` 把存活者全部晋升、nursery 清空后再关闭。
-- **分配失败**：保持旧 pair，状态 `oom`；脚本显式 `set_nursery` 在预分配失败时抛 `MemoryError`。
-- **不做强制 promote_all 缩容**：装不下就原地不动，GC 正确性不依赖配置被满足。
+- **预算就地生效**：Immix 预算 = Block 上限 × 32 KiB。扩容即时可用；缩容只降上限，已分配 Block 与其中对象原样保留（不搬迁、不重建），`resize_status="applied"`。
+- **关闭（`set_nursery(0)`）**：立即软关闭——`nrs_off` 阻止新分配，已分配 Block 由后续 minor 正常回收；重新 `set_nursery(bytes>0)` 立即恢复分配。
+- **分配失败**：保持现有空间，状态 `oom`。
+- **不做强制 promote_all 缩容**：GC 正确性不依赖配置被满足。
 
-`gc.get_nursery()` 返回**生效值**（当前每侧容量）；请求值看 `gc.stats()['nursery_requested']`。
+`gc.get_nursery()` 返回**生效值**（当前预算）；请求值看 `gc.stats()['nursery_requested']`。
 
 ## 5. 自动调节
 
@@ -103,7 +102,7 @@ large_obj_max = clamp(nursery_size / 16, 4 KiB, 16 KiB)
 - `survivor_bytes > cap/2` 且未到 64 MiB → 请求 2×；
 - `survivor_bytes < cap/8` 连续 8 个 minor 且未到 64 KiB → 请求 ½；
 - 两次调整至少间隔 4 个 minor；`freeze` / `user_pause` / `phase != PAUSE` 不调整；
-- 自动请求同样走软判定；缩容被 deferred 时保留请求，下次再试；
+- 自动请求同样走预算就地调整（即时生效）；
 - 显式 `gc.set_nursery` 覆盖一次并重置连续计数；`gc.set_nursery_auto(False)` 关闭自动。
 
 ## 6. `gc.stats()` 字段
@@ -112,14 +111,14 @@ large_obj_max = clamp(nursery_size / 16, 4 KiB, 16 KiB)
 
 | 字段 | 含义 |
 |---|---|
-| `nursery_used` | 当前 active 片 bump 用量（含对齐填充） |
-| `nursery_requested` | 请求的每侧容量（0=请求关闭） |
-| `nursery_pending_size` | 已预分配、等待切换的每侧容量 |
-| `nursery_peak` | 单侧 used 历史峰值 |
+| `nursery_used` | Immix 当前分配字节（收口后=存活字节） |
+| `nursery_requested` | 请求的年轻代预算（0=请求关闭） |
+| `nursery_pending_size` | 保留字段（预算就地生效后恒 0） |
+| `nursery_peak` | Immix 分配字节历史峰值 |
 | `nursery_auto` | 自动调节是否开启 |
-| `resize_status` | `idle/pending/applied/deferred/rejected/oom` |
-| `resize_count` | 成功安装 pending pair 的次数 |
-| `last_resize_reason` | `none/manual/grow/shrink/off/deferred/oom` |
+| `resize_status` | `idle/applied/rejected/oom`（预算就地生效，无 deferred） |
+| `resize_count` | 成功应用预算请求的次数 |
+| `last_resize_reason` | `none/manual/grow/shrink/off/oom` |
 | `survivor_bytes` | 上一轮复制到 to-space 的字节 |
 | `minor_count` / `moved` / `promoted` | 累计 minor 次数 / 复制字节 / 晋升字节 |
 | `remembered` | 记忆集条目数（t1 + t2） |
@@ -159,8 +158,8 @@ pylua --gc-nursery=128 --gc-old-limit=1024 --gc-minor-pct=10 app.pyl
 ```python
 import gc
 
-gc.set_nursery(512 * 1024)      # 请求每侧 512 KiB；下一次 minor/collect 软应用
-gc.set_nursery_fill(80)         # semispace 用到 80% 触发 minor
+gc.set_nursery(512 * 1024)      # 请求 512 KiB 预算；立即生效（Block 上限调整）
+gc.set_nursery_fill(80)         # Immix 分配量到 80% 预算触发 minor
 gc.set_threshold(10, 20)        # minor 占堆 10%，major 步进 20%
 gc.set_old_limit(64 * 1024 * 1024)
 gc.set_major_threshold(150, 8, 2 * 1024 * 1024)
@@ -184,7 +183,7 @@ eng.set_gc_nursery_auto(true);
 
 | Java | PyLua | 说明 |
 |---|---|---|
-| `-Xmn`（年轻代大小） | `PYLUA_GC_NURSERY_KB` / `gc.set_nursery` | semispace 每侧大小；总年轻代约为 2× |
+| `-Xmn`（年轻代大小） | `PYLUA_GC_NURSERY_KB` / `gc.set_nursery` | Immix 预算（Block 上限 × 32 KiB） |
 | `-Xmx`（最大堆） | `PYLUA_GC_OLD_LIMIT_KB` / `gc.set_old_limit` | **软上限**：只触发 major，不 OOM |
 | `-XX:NewRatio` | `minor_frac_pct` / `nursery_fill_pct` | 用最小触发比例代替固定分代比例 |
 | `-XX:MaxTenuringThreshold` | 固定 2 次 minor 晋升 | 当前不开放配置 |
@@ -195,13 +194,13 @@ eng.set_gc_nursery_auto(true);
 
 - 老年代上限是软上限，回收后仍超限不会抛 `MemoryError`。
 - `old_bytes` 在两次 major 之间包含已死未清扫对象，触发会偏早；`sweep_full` 后精确重算。
-- 缩容/关闭可能长期 `deferred`（存活集大于目标或 nursery 一直非空），这是“运行态优先”的预期行为。
+- 缩容只降 Block 上限，不回收已分配 Block；内存回落发生在空间重建/VM 销毁时。
 - `PYLUA_GC_NURSERY_KB=0` 的语义是“请求关闭”（软），不是“使用默认值”。
-- 本页参数只影响 GC 调度与 semispace 尺寸，不改变对象模型、根协议或 ABI。
+- 本页参数只影响 GC 调度与年轻代预算，不改变对象模型、根协议或 ABI。
 
 ## 10. Immix 年轻代（默认）
 
-年轻代默认使用 Immix（Block 32 KiB / Line 128 B）；`PYLUA_IMMIX=0` 回退 semispace，`PYLUA_NO_MOVE=1` 恒关闭 Immix。所有可搬类型（含 LIST/DICT/INSTANCE/BYTEARRAY/ARRAY/MEMVIEW）都在 Immix 里；外置 payload 的死亡释放由 sweep 逐对象完成，终结器复活与 MemView 导出计数走 Immix 专用路径。semispace 参数不再影响 Immix 空间；`nrs_target` 仍决定 Immix 的 Block 上限（`cap / 32 KiB`）。
+年轻代固定使用 Immix（Block 32 KiB / Line 128 B），semispace 实现已删除；`PYLUA_NO_MOVE=1` 关闭年轻代（全部对象非移动、走 `objects` 链幼年前缀）。所有可搬类型（含 LIST/DICT/INSTANCE/BYTEARRAY/ARRAY/MEMVIEW）都在 Immix 里；外置 payload 的死亡释放由 sweep 逐对象完成，终结器复活与 MemView 导出计数走 Immix 专用路径。`nursery` 配置项即 Immix 预算（`cap / 32 KiB` 个 Block 上限）。
 
 保守 C 栈扫描会把仅被栈字定位的对象原址钉住（pin-only），该对象及其子图会持续存活到栈字消失为止；因此依赖“对象立刻可回收”的计数类测试需要先解除容器引用再采样。
 

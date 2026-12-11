@@ -2000,9 +2000,9 @@ static bool rd_list_ok(VM& vm, Value v, int marker) {
 }
 static void test_rem_dedup() {
   mark("[remdedup] enter\n");
-  // 本用例验证 semispace 老年代晋升 + 记忆集双缓冲时序：Immix 下 pinned 对象不晋升
-  //（保守 C 栈扫描），旧轨语义按 semispace 回退档覆盖。
-  gc_env_set("PYLUA_IMMIX", "0");
+  // 本用例验证老年代晋升 + 记忆集双缓冲时序：Immix 下被保守 C 栈扫描钉住的对象不搬迁/
+  // 不晋升（pin-only 原址保活），因此按 PYLUA_NO_MOVE=1（无年轻代、非移动晋升阶梯）覆盖。
+  gc_env_set("PYLUA_NO_MOVE", "1");
   VM* vm = vm_create();
   Dict* d = pyl_new_dict(*vm);
   uint32_t pd = gc_pin(*vm, v_ptrv(d));  // 根：栈槽
@@ -2114,7 +2114,7 @@ static void test_rem_dedup() {
 
   gc_unpin(*vm, pd);
   vm_destroy(vm);
-  gc_env_set("PYLUA_IMMIX", "");
+  gc_env_set("PYLUA_NO_MOVE", "");
   mark("[remdedup] done\n");
 }
 
@@ -3003,14 +3003,14 @@ static void test_gc_tuning_resize() {
   size_t oldcap = g.nrs_cap;
   CHECK(oldcap > 64 * 1024);
   size_t newcap = oldcap / 2;
-  CHECK(pyl_gc_set_nursery(m, newcap));
-  CHECK(g.nrs_pending_cap == newcap);
   size_t rc = g.resize_count;
-  gc_minor(m);
+  CHECK(pyl_gc_set_nursery(m, newcap));
+  // 预算就地生效：只改 Block 上限（不搬迁/不重建），已分配 Block 保留
   CHECK(g.nrs_cap == newcap);
   CHECK(g.resize_count == rc + 1);
   CHECK(g.nrs_resize_status == GCRS_APPLIED);
-  CHECK((v_ptr(m.main_co.stack[0])->marked & GC_AGE_MASK) == AGE_SURVIVAL);
+  gc_full(m);
+  CHECK((v_ptr(m.main_co.stack[0])->marked & GC_AGE_MASK) == AGE_OLD);
   m.main_co.stack_top = 0;
   vm_destroy(vm);
   mark("[gctune-resize] done\n");
@@ -3023,25 +3023,19 @@ static void test_gc_tuning_shrink_deferred() {
   GC& g = m.gc;
   size_t oldcap = g.nrs_cap;
   CHECK(oldcap > 64 * 1024);
-  if (g.immix) {
-    // Immix 年轻代接管可搬对象：semispace 用量恒空，"已分配上界 > 新容量 → deferred"
-    // 的前提不成立（缩容请求会立即应用）。该语义属 semispace 旧轨，Immix 模式下跳过。
-    m.main_co.stack_top = 0;
-    vm_destroy(vm);
-    mark("[gctune-shrink] done (immix)\n");
-    return;
-  }
   for (int i = 0; i < 4000; i++) {
     BigInt* b = bi_from_i64(m, i + 1);
     m.main_co.stack[0] = v_ptrv(b);
     m.main_co.stack_top = 1;
   }
-  CHECK(g.nrs_used[g.nrs_active] > 64 * 1024);
+  CHECK(g.nrs_bytes > 64 * 1024);
   CHECK(pyl_gc_set_nursery(m, 64 * 1024));
-  gc_minor(m);  // 已分配对象上界大于 64 KiB：deferred，旧尺寸保留
-  CHECK(g.nrs_cap == oldcap);
-  CHECK(g.nrs_resize_status == GCRS_DEFERRED);
-  gc_minor(m);  // minor 后 used 收缩，pending 应用
+  // 缩容就地生效：只降 Block 上限，已分配 Block 与其中对象原样保留
+  CHECK(g.nrs_cap == 64 * 1024);
+  CHECK(g.nrs_resize_status == GCRS_APPLIED);
+  gc_minor(m);
+  CHECK(g.nrs_cap == 64 * 1024);
+  gc_full(m);
   CHECK(g.nrs_cap == 64 * 1024);
   m.main_co.stack_top = 0;
   vm_destroy(vm);
@@ -3050,8 +3044,6 @@ static void test_gc_tuning_shrink_deferred() {
 
 static void test_gc_tuning_disable_deferred() {
   mark("[gctune-disable] enter\n");
-  // 关闭延迟语义按 semispace 用量判定（旧轨）；Immix 下需另立口径，先用回退档覆盖。
-  gc_env_set("PYLUA_IMMIX", "0");
   VM* vm = vm_create();
   VM& m = *vm;
   GC& g = m.gc;
@@ -3059,24 +3051,22 @@ static void test_gc_tuning_disable_deferred() {
   m.main_co.stack[0] = v_ptrv(b);
   m.main_co.stack_top = 1;
   CHECK(pyl_gc_set_nursery(m, 0));
-  CHECK(g.nrs_pending_disable != 0);
-  CHECK(g.nrs_cap != 0);
-  gc_minor(m);  // 非空：deferred
-  CHECK(g.nrs_cap != 0);
-  gc_full(m);  // 全部晋升后关闭
-  CHECK(g.nrs_cap == 0);
+  // 软关闭立即生效：nrs_off 阻止新分配；已分配 Block 由后续回收正常清空
   CHECK(g.nrs_off != 0);
+  CHECK(g.nrs_cap == 0);
   CHECK(g.nrs_pending_disable == 0);
+  CHECK(g.nrs_resize_status == GCRS_APPLIED);
+  gc_minor(m);
+  gc_full(m);
+  CHECK(g.nrs_off != 0);
+  CHECK(g.nrs_cap == 0);
   m.main_co.stack_top = 0;
   vm_destroy(vm);
-  gc_env_set("PYLUA_IMMIX", "");
   mark("[gctune-disable] done\n");
 }
 
 static void test_gc_tuning_fill() {
   mark("[gctune-fill] enter\n");
-  // 填充率触发按 semispace used 判定（旧轨）；Immix 下需另立口径，先用回退档覆盖。
-  gc_env_set("PYLUA_IMMIX", "0");
   VM* vm = vm_create();
   VM& m = *vm;
   GC& g = m.gc;
@@ -3087,12 +3077,11 @@ static void test_gc_tuning_fill() {
     m.main_co.stack[0] = v_ptrv(b);
     m.main_co.stack_top = 1;
   }
-  CHECK(g.nrs_used[g.nrs_active] >= g.nrs_cap / 100);
+  CHECK(g.nrs_bytes >= g.nrs_cap / 100);
   gc_check(m);
   CHECK(g.minor_count > before);
   m.main_co.stack_top = 0;
   vm_destroy(vm);
-  gc_env_set("PYLUA_IMMIX", "");
   mark("[gctune-fill] done\n");
 }
 
@@ -3163,7 +3152,7 @@ static void test_safepoint_gate() {
   // 空堆：阈值下限 256KiB。注意 vm_create 的 prelude 在 freeze 窗里也走 nursery，
   // 所以 young_bytes/nursery_trigger 可能非零——门控快判的断言先把 young 归零。
   CHECK(g.minor_threshold == 256 * 1024);
-  CHECK(g.nursery_trigger == (g.nrs[0] ? g.nrs_cap * g.nursery_fill_pct / 100 : 0));
+  CHECK(g.nursery_trigger == (g.immix ? g.nrs_cap * g.nursery_fill_pct / 100 : 0));
   size_t young0 = g.young_bytes;
   g.young_bytes = 0;
   CHECK(!gc_due(m));
@@ -3194,7 +3183,7 @@ static void test_safepoint_gate() {
   if (want < 256 * 1024) want = 256 * 1024;
   CHECK(g.minor_threshold == want);
   CHECK(g.minor_threshold > 256 * 1024);
-  CHECK(g.nrs[0] && g.nursery_trigger == g.nrs_cap * g.nursery_fill_pct / 100);
+  CHECK(g.immix && g.nursery_trigger == g.nrs_cap * g.nursery_fill_pct / 100);
   stack_shrink_top(&m.main_co, 0);
   vm_destroy(vm);
   mark("[sp-gate] done\n");
@@ -3805,48 +3794,6 @@ static void test_type_namespace_purify() {
   mark("[typepur] done\n");
 }
 
-// HIGH：nursery 侧表扩容 OOM 的回退（标志置位 → 收口全扫 from-space）
-static void test_gc_nrs_overflow_fallback() {
-  mark("[nrsoom] enter\n");
-  VM* vmp = vm_create();
-  VM& vm = *vmp;
-  if (vm.gc.stress == 0) {
-    // ① payload 表不可信：清扫期死亡的 bytearray 外置块必须由全扫释放
-    size_t pb0 = vm.gc.payload_bytes;
-    ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
-    bytearray_reserve(vm, b, 4096);
-    CHECK(vm.gc.payload_bytes >= pb0 + 4096);
-    vm.gc.arr_flags |= GC_F_NRS_PAYLOAD;
-    gc_minor(vm);
-    CHECK((vm.gc.arr_flags & GC_F_NRS_PAYLOAD) == 0);  // 全扫成功清位
-    CHECK(vm.gc.payload_bytes < pb0 + 4096);           // 死亡 payload 已释放
-    // ② finals 表不可信：__del__ 实例必须由全扫补登并执行
-    Dict* env = pyl_new_dict(vm);
-    vm.main_co.stack[0] = v_ptrv(env);
-    stack_raise_top(&vm.main_co, 1, 1);
-    const char* src1 =
-        "HIT = 0\n"
-        "class D:\n"
-        "    def __del__(self):\n"
-        "        global HIT\n"
-        "        HIT = HIT + 1\n"
-        "d = D()\n";
-    CHECK(pyl_run_source_env(vm, src1, (uint32_t)strlen(src1), "<nrsoom>", env) == 0);
-    env = (Dict*)v_ptr(vm.main_co.stack[0]);  // 可搬：脚本执行期间可能已搬迁，从根槽重取
-    const char* src2 = "del d\n";
-    CHECK(pyl_run_source_env(vm, src2, (uint32_t)strlen(src2), "<nrsoom>", env) == 0);
-    vm.gc.arr_flags |= GC_F_NRS_FINALS;
-    gc_minor(vm);  // 全扫 + 复活入队 + drain 执行 __del__
-    CHECK((vm.gc.arr_flags & GC_F_NRS_FINALS) == 0);
-    Dict* e = (Dict*)v_ptr(vm.main_co.stack[0]);
-    Value hit;
-    CHECK(dict_get_str(vm, e, pyl_str_c(vm, "HIT"), &hit) && v_int(hit) == 1);
-    stack_shrink_top(&vm.main_co, 0);
-  }
-  vm_destroy(vmp);
-  mark("[nrsoom] done\n");
-}
-
 // PERF：增量清扫后记忆集只保留精确登记的 OLD→幼年边；major_finish 不再整堆重登记
 static void test_gc_sweep_rem_precise() {
   mark("[remprec] enter\n");
@@ -4127,46 +4074,6 @@ static void test_gc_destroy_mid_sweep_view() {
   }
   if (vmp) vm_destroy(vmp);
   mark("[sweepview] done\n");
-}
-
-// HIGH H4：payload 侧表 OOM 恢复分支必须按类型能力重登（失败登记的对象没有 GC_NRS_TRACKED）
-static void test_gc_nrs_payload_oom_recover() {
-  mark("[nrspoom] enter\n");
-  // 本用例验证 semispace nrs_payload 侧表的 OOM 恢复分支；Immix 对象不走该侧表
-  //（payload 由 sweep_custom 逐对象释放），按回退档覆盖旧轨。
-  gc_env_set("PYLUA_IMMIX", "0");
-  VM* vmp = vm_create();
-  VM& vm = *vmp;
-  if (vm.gc.stress == 0) {
-    size_t pb0 = vm.gc.payload_bytes;
-    ByteArray* ba = pyl_new_bytearray(vm, nullptr, 0);
-    bytearray_reserve(vm, ba, 4096);
-    CHECK(vm.gc.payload_bytes >= pb0 + 4096);
-    uint32_t p_ba = gc_pin(vm, v_ptrv(ba));
-    // 模拟"登记时扩容失败"：从表里摘除并清追踪位（OOM 路径正是这种状态）
-    uint32_t w = 0;
-    for (uint32_t i = 0; i < vm.gc.nrs_payload_n; i++)
-      if (vm.gc.nrs_payload[i] != (GCObject*)ba) vm.gc.nrs_payload[w++] = vm.gc.nrs_payload[i];
-    vm.gc.nrs_payload_n = w;
-    ba = (ByteArray*)v_ptr(vm.main_co.roots[p_ba]);
-    ba->h.marked &= (uint16_t)~GC_NRS_TRACKED;
-    vm.gc.arr_flags |= GC_F_NRS_PAYLOAD;
-    gc_minor(vm);  // 全扫恢复：存活对象按类型能力重登并补位
-    CHECK((vm.gc.arr_flags & GC_F_NRS_PAYLOAD) == 0);
-    ba = (ByteArray*)v_ptr(vm.main_co.roots[p_ba]);
-    bool found = false;
-    for (uint32_t i = 0; i < vm.gc.nrs_payload_n; i++)
-      if (vm.gc.nrs_payload[i] == (GCObject*)ba) { found = true; break; }
-    CHECK(found);
-    CHECK((ba->h.marked & GC_NRS_TRACKED) != 0);  // 旧实现：只重登带位者 → 泄漏
-    gc_unpin(vm, p_ba);
-    gc_minor(vm);  // 死亡：表驱动释放 payload
-    CHECK((vm.gc.arr_flags & GC_F_NRS_PAYLOAD) == 0);
-    CHECK(vm.gc.payload_bytes < pb0 + 4096);
-  }
-  vm_destroy(vmp);
-  gc_env_set("PYLUA_IMMIX", "");
-  mark("[nrspoom] done\n");
 }
 
 // CRITICAL C3：CxxGuard 必须在 setjmp/vm.recover 之后注册——OOM longjmp 后清理链不得残留
@@ -6153,7 +6060,6 @@ int main(int argc, char** argv) {
     {"conv_vector_inline", test_conv_vector_inline},
     {"gc_sweep_barrier", test_gc_sweep_barrier},
     {"type_namespace_purify", test_type_namespace_purify},
-    {"gc_nrs_overflow", test_gc_nrs_overflow_fallback},
     {"gc_rem_precise", test_gc_sweep_rem_precise},
     {"gc_barrier_young_prefix", test_gc_barrier_young_prefix},
     {"gc_sweep_alloc_barrier", test_gc_sweep_alloc_barrier},
@@ -6162,7 +6068,6 @@ int main(int argc, char** argv) {
     {"audit11_compiler_scope", test_audit11_compiler_scope},
     {"gc_atomic_may_young", test_gc_atomic_may_young},
     {"gc_destroy_mid_sweep_view", test_gc_destroy_mid_sweep_view},
-    {"gc_nrs_payload_oom_recover", test_gc_nrs_payload_oom_recover},
     {"cxx_guard_oom_order", test_cxx_guard_oom_order},
     {"abi_temp_floor", test_abi_temp_floor},
     {"gc_uid_peek", test_gc_uid_peek},

@@ -677,9 +677,7 @@ constexpr uint16_t GC_ASCII = (uint16_t)1 << 10;
 // 搬迁 GC 瞬时位（仅 nursery 收集期使用；sweep/收尾必须清理）
 constexpr uint16_t GC_FORWARDED = (uint16_t)1 << 11;   // from-space 对象已转发；next 存新址
 constexpr uint16_t GC_COPY_PROMOTE = (uint16_t)1 << 12;  // 晋升对象的子图也晋升（避免老→幼边）
-// nursery 侧表登记位（minor O(live) 收尾）：=1 ⟺ 对象在 gc.nrs_payload 表里。表项在复制时
-// 随转发地址重建；晋升/死亡即出表并清位。复制保持其余位，本位置位/清位由侧表处理点显式维护。
-constexpr uint16_t GC_NRS_TRACKED = (uint16_t)1 << 13;
+// （bit13 曾用于 nursery 侧表登记，semispace 删除后退役。）
 constexpr uint16_t GC_EPOCH_MASK = (uint16_t)3 << 14;    // 标记 epoch（1..3；0=新对象/未标记）
 constexpr uint8_t  GC_EPOCH_SHIFT = 14;
 inline bool str_is_ascii(const Str* s) { return (s->h.marked & GC_ASCII) != 0; }
@@ -717,15 +715,11 @@ struct GC {
   // 空槽 o=nullptr，墓碑 o=(GCObject*)1。只在首次请求身份时插入，表规模 ∝ 活身份对象数。
   struct UidEnt { GCObject* o; uint64_t uid; };
   UidEnt* uids; uint32_t uids_cap; uint32_t uids_n; uint32_t uids_tomb;
-  // ---- semispace 复制式年轻代（可搬对象专用；不可搬对象仍走 young 前缀 mark-sweep）----
-  uint8_t* nrs[2];               // 两片 semispace（懒分配；alloc_fn 托管）
-  size_t nrs_cap;                // 每片容量（字节）
-  size_t nrs_target;             // 配置目标容量（0=默认 256KiB）
-  size_t nrs_used[2];            // 各片 bump 用量（含对齐填充）
-  size_t nrs_hwm[2];             // 各片曾经使用高水位（APICHECK 死半区判定；交换不归零）
-  size_t nrs_bytes;              // 当前 active 片内对象字节数（统计/阈值）
-  uint8_t nrs_active;            // 当前分配片（0/1）
-  uint8_t nrs_off;               // 1 = nursery 不可用（分配失败/显式关闭）
+  // ---- 年轻代（Immix-only；不可搬/超大对象仍走 young 前缀 mark-sweep）----
+  size_t nrs_cap;                // 年轻代预算字节（= Immix Block 上限 × 32 KiB；0=无年轻代）
+  size_t nrs_target;             // 配置目标预算（0=默认 256KiB）
+  size_t nrs_bytes;              // Immix 当前分配字节（统计/阈值；收口后=存活字节）
+  uint8_t nrs_off;               // 1 = nursery 不可用（分配失败/显式关闭/no_move）
   uint8_t nrs_promote_all;       // 本轮 young 收集：所有可达对象直接晋升
   uint8_t copy_promote;          // 正在扫描晋升对象：子对象跟随晋升
   uint8_t copy_need_rem;         // 晋升对象仍持幼年子引用：需登记记忆集
@@ -734,11 +728,10 @@ struct GC {
   uint16_t exec_depth;           // pylV_execute 嵌套深度（顶层脚本=1；用户回调=2）
   uint16_t move_freeze;          // C++ 引导/宿主临界段：只收集不搬迁
   uint8_t force_move;            // full GC 显式强制搬迁（STW；调用方须遵守精确根契约）
-  // ---- M3 opt-in：Immix 年轻代（PYLUA_IMMIX=1；非空即启用）----
+  // ---- Immix 年轻代（默认启用；nrs_off/no_move 时无年轻代）----
   mm::ImmixSpace* immix;
   mm::Allocator* immix_alloc;    // Immix 持有该指针；VM 生命周期内稳定
   GCObject** immix_pinned; uint32_t immix_pinned_n, immix_pinned_cap;
-  uint8_t immix_mode;            // 配置请求（env/默认）
   uint8_t immix_pin_overflow;    // 保守 pin 表 OOM：本轮禁止搬迁
   uint8_t immix_no_copy;         // 本轮原址标记（MoveFreeze/no_move）
   size_t immix_chunk_bytes;      // BlockArena 区段大小（0=默认 4 MiB；PYLUA_IMMIX_CHUNK，KiB）
@@ -793,33 +786,16 @@ struct GC {
   uint32_t stepmul_pct;
   Value* finals; uint32_t finals_n, finals_cap;
   Str* del_str;                   // "__del__" 预解析缓存（gc_mark_roots 显式挂根）
-  // ---- nursery 侧表（minor 收 O(live)；替代 from-space 三趟全扫）----
-  // 登记点只在"nursery 出生 + 首次需要"：payload=List 离开 inline_items / Dict 首次 rehash /
-  // Instance 首次分配 slots / ByteArray·Array 首次分配 data（GC_NRS_TRACKED 去重）；views=
-  // MemView 在 nursery 出生（gc_alloc_tmp 统一登记）；finals=类型含 __del__ 的实例在 nursery 出生。
-  // 表项在复制式 minor 中按转发地址重建；晋升/死亡即出表。APICHECK 下用 from-space 全扫对拍。
-  GCObject** nrs_payload; uint32_t nrs_payload_n, nrs_payload_cap;
-  GCObject** nrs_views;   uint32_t nrs_views_n, nrs_views_cap;
-  GCObject** nrs_finals;  uint32_t nrs_finals_n, nrs_finals_cap;
-  uint32_t nrs_finals_epoch;      // vm.type_dict_epoch 快照；变化 = 类型系统可能改 __del__ → 全扫重建
   size_t old_bytes;
   // ---- 可配置 GC（请求值；运行时安全判定可让生效值落后） ----
-  size_t nrs_requested;          // 请求的每侧容量（0=请求关闭）
-  size_t nrs_peak;               // 历史峰值（单侧 used 最大）
-  uint8_t* nrs_pending[2];       // 预分配的待切换 pair（软应用；空=无）
-  size_t nrs_pending_cap;
-  uint8_t nrs_pending_disable;   // 1=请求关闭，等待 nursery 清空
+  size_t nrs_requested;          // 请求的年轻代预算（0=请求关闭）
+  size_t nrs_peak;               // Immix 分配字节历史峰值
+  size_t nrs_pending_cap;        // 挂起的预算请求（软应用：等 Immix 清空后重建）
+  uint8_t nrs_pending_disable;   // 1=请求关闭，等待年轻代清空
   uint8_t nrs_resize_status;     // GcResizeStatus
   uint8_t nrs_resize_reason;     // GcResizeReason（最近一次请求/应用原因）
-  uint32_t resize_count;         // 成功安装 pending 的次数
-  size_t nrs_survivor_bytes;     // 本轮复制到 to-space 的字节（不含直接晋升）
-  // 本轮 minor 的 from/to 视图（to 可指向 pending）
-  uint8_t* nrs_from;
-  size_t nrs_from_used;
-  uint8_t* nrs_to;
-  size_t nrs_to_cap;
-  size_t nrs_to_used;
-  uint8_t nrs_to_is_pending;
+  uint32_t resize_count;         // 成功应用 pending 的次数
+  size_t nrs_survivor_bytes;     // 本轮复制/晋升传递的字节（不含直接晋升）
   // 老年代软上限与触发比例
   size_t old_limit_bytes;        // 0=不限
   uint32_t old_limit_hits;
@@ -1058,10 +1034,6 @@ void  vm_bootstrap(VM& vm);                    // 方法表 + 标准库 + prelud
 void* gc_alloc(VM& vm, TypeTag tt, size_t size);        // 未根分配：产物必须写入栈槽/HandleScope
 void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size);    // 同 gc_alloc；_tmp 仅表达“立即写回”意图
 void* gc_alloc_old(VM& vm, TypeTag tt, size_t size);    // 非移动老年代出生（长期裸指针缓存对象）
-// nursery 侧表登记（见 GC 字段注释）：payload 由各外置载荷分配点在 nursery 出生对象上调用
-// （内部 GC_NRS_TRACKED 去重，可重复调用）；finalizer 由实例创建点在 type 赋值后调用。
-void  gc_nrs_track_payload(VM& vm, GCObject* o);
-void  gc_nrs_track_finalizer(VM& vm, Instance* in);
 // ---- ABI v8 句柄（src/runtime/handles.cpp） ----
 // 临时句柄：从 v 造一个当前 native/插件帧拥有的句柄；立即数原样返回。
 pyl_value abi_handle_temp(VM& vm, Value v);
@@ -1094,22 +1066,7 @@ bool gc_immix_owns(VM& vm, const void* p);
 // gc.stats：Immix 对象不在 objects 链/半区缓冲里，按块遍历计数。
 uint32_t gc_immix_object_count(VM& vm);
 inline bool gc_is_nursery_object(VM& vm, GCObject* o) {
-  GC& g = vm.gc;
-  uint8_t* p = (uint8_t*)o;
-  if (g.immix && gc_immix_owns(vm, p)) return true;
-  if (g.nrs_from) {
-    if (p >= g.nrs_from && p < g.nrs_from + g.nrs_from_used) return true;
-  } else if (g.nrs[0]) {
-    uint8_t a = g.nrs_active;
-    if (p >= g.nrs[a] && p < g.nrs[a] + g.nrs_used[a]) return true;
-  }
-  if (g.nrs_to) {
-    if (p >= g.nrs_to && p < g.nrs_to + g.nrs_to_used) return true;
-  } else if (g.nrs[0]) {
-    uint8_t t = g.nrs_active ^ 1;
-    if (p >= g.nrs[t] && p < g.nrs[t] + g.nrs_used[t]) return true;
-  }
-  return false;
+  return vm.gc.immix && gc_immix_owns(vm, o);
 }
 inline void gc_barrier(VM& vm, GCObject* holder, Value v) {        // 容器写入屏障（内联快判）
   if (!v_is_ptr(v)) return;
@@ -1148,15 +1105,14 @@ inline bool gc_due(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze || g.user_pause) return false;
   if (g.young_bytes > g.minor_threshold) return true;
-  if (g.nursery_trigger && g.nrs[0] &&
-      g.nrs_used[g.nrs_active] >= g.nursery_trigger) return true;
+  if (g.nursery_trigger && g.nrs_bytes >= g.nursery_trigger) return true;
   if (g.payload_bytes > g.payload_trigger) return true;
   if (g.phase != GCS_PAUSE || g.stress || g.oom_pending) return true;
   if (g.finals_n || vm.weak_pending_n || vm.prof) return true;
-  // pending 安装/关闭只在空 nursery 上能完成；非空时由下一次 minor 承接，
+  // pending 预算应用/关闭只在空年轻代上能完成；非空时由下一次 minor 承接，
   // 否则每个 safepoint 都会跨 TU 进 gc_check 空转。
-  if ((g.nrs_pending[0] || g.nrs_pending_disable) &&
-      (!g.nrs[0] || g.nrs_used[g.nrs_active] == 0))
+  if ((g.nrs_pending_cap || g.nrs_pending_disable) &&
+      (!g.immix || g.nrs_bytes == 0))
     return true;
   if (g.old_limit_bytes && g.old_limit_armed && g.old_bytes >= g.old_limit_bytes)
     return true;

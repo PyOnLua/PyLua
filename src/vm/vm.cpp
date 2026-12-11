@@ -311,7 +311,6 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {
   }
   Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
   in->type = t;
-  gc_nrs_track_finalizer(vm, in);  // nursery 侧表：类型含 __del__ 的实例（终结预扫免全扫）
   in->attrs_version = 0;
   in->attrs = nullptr;
   in->attrs = pyl_new_dict(vm);
@@ -377,7 +376,6 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {
   const char* stext = strerror(eno);
   Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
   in->type = t;
-  gc_nrs_track_finalizer(vm, in);  // nursery 侧表（同上）
   in->attrs_version = 0;
   in->attrs = nullptr;
   in->attrs = pyl_new_dict(vm);
@@ -2402,7 +2400,6 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
         in->type = t;
         // 实例可能以 OLD 出生（GCS_SWEEP/禁搬窗）而类仍是幼年非搬 Type：补 OLD→幼年屏障
         gc_barrier(vm, (GCObject*)in, v_ptrv(t));
-        gc_nrs_track_finalizer(vm, in);  // nursery 侧表：__init__ 抛错时实例仍可被回收
         in->attrs_version = 0;
         in->attrs = nullptr;
         instv = v_ptrv(in);

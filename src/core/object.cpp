@@ -136,7 +136,6 @@ static void list_grow(VM& vm, List* l, uint32_t nc) {
   l->items = nb;
   l->cap = nc;
   gc_payload_add(vm, (size_t)nc * sizeof(Value) - old_b);
-  gc_nrs_track_payload(vm, (GCObject*)l);  // nursery 侧表：首次外置 items（去重位幂等）
 }
 List* pyl_new_list_tmp(VM& vm) {
   List* l = (List*)gc_alloc_tmp(vm, T_LIST, sizeof(List));
@@ -162,7 +161,6 @@ InstanceExt* inst_ensure_ext(VM& vm, Instance* in) {
   in->ext = e;
   in->slot_cap |= INST_EXT_BIT;
   gc_payload_add(vm, sizeof(InstanceExt));
-  gc_nrs_track_payload(vm, (GCObject*)in);  // nursery 侧表：扩展块也是外置载荷
   return e;
 }
 void inst_set_payload(VM& vm, Instance* in, Value v) {
@@ -208,7 +206,6 @@ void inst_slots_reserve(VM& vm, Instance* in, uint32_t need) {
   in->slots = ns;
   inst_set_cap(in, ncap);
   gc_payload_add(vm, (size_t)(was_inline ? ncap : (ncap - cap)) * sizeof(Value));
-  gc_nrs_track_payload(vm, (GCObject*)in);  // nursery 侧表：首次外置 slots
 }
 void list_push(VM& vm, List* l, Value v) {
   if (l->size == l->cap) {
@@ -987,7 +984,6 @@ void bytearray_reserve(VM& vm, ByteArray* b, uint32_t need) {
   b->data = (uint8_t*)gc_block_grow_checked(vm, b->data, b->cap, nc);
   gc_payload_add(vm, (size_t)nc - b->cap);
   b->cap = nc;
-  gc_nrs_track_payload(vm, (GCObject*)b);  // nursery 侧表：首次 data 缓冲（去重位幂等）
 }
 
 void bytearray_check_resize(VM& vm, const ByteArray* b) {
@@ -1201,7 +1197,6 @@ static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
   d->gen++;
   gc_payload_sub(vm, old_b);
   gc_payload_add(vm, ne_bytes + ni_bytes);
-  gc_nrs_track_payload(vm, (GCObject*)d);  // nursery 侧表：首次 entries/index（去重位幂等）
 }
 
 // 预置容量（P0-4：dict/set 字面量已知元素数）：一次分配 entries+index，后续插入不再触发 rehash。

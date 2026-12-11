@@ -10,11 +10,6 @@ namespace pyl {
 enum : uint8_t {
   GC_F_GRAY_OVERFLOW = 1,
   GC_F_REM_OVERFLOW = 2,
-  // nursery 侧表扩容失败（OOM）：对应表不再可信，收口/预扫改全扫 from-space。
-  // 三张表分开记：各消费点独立判断，全扫成功后清位；仍有失败则位保持（下轮继续全扫）。
-  GC_F_NRS_PAYLOAD = 4,  // nrs_payload：gc_nursery_finish 的死亡 payload 释放
-  GC_F_NRS_FINALS = 8,   // nrs_finals：__del__ 实例预扫
-  GC_F_NRS_VIEWS = 16,   // nrs_views：MemView owner/导出计数收口
   // 清扫窗口内（atomic 标记已结束）写屏障登记 OLD→幼年边失败：该边不再被全量标记覆盖，
   // 下一轮 minor 必须 gc_full 兜底。与 GC_F_REM_OVERFLOW（可被本轮标记覆盖）区分开。
   GC_F_REM_PENDING = 32,
