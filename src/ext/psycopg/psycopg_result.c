@@ -53,6 +53,7 @@ pyl_value pg_result_wrap(const pyl_ApiV1* api, pyl_vm* vm, lpq_result* res) {
   if (!r) {
     g_pg.clear(res);
     pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+    return PYL_UNDEF;
   }
   r->res = res;
   return pg_new_object(api, vm, &PG_RES_HOOKS, r, res_free);
@@ -63,6 +64,7 @@ pyl_value pg_notice_wrap(const pyl_ApiV1* api, pyl_vm* vm, PgNotice* n) {
   if (!r) {
     pg_notice_free(n);
     pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+    return PYL_UNDEF;
   }
   r->notice = n;
   return pg_new_object(api, vm, &PG_RES_HOOKS, r, res_free);
@@ -73,7 +75,10 @@ pyl_value pg_notice_wrap(const pyl_ApiV1* api, pyl_vm* vm, PgNotice* n) {
 // 已 clear → ProgrammingError
 static PgRes* res_live(const pyl_ApiV1* api, pyl_vm* vm, void* self) {
   PgRes* r = (PgRes*)self;
-  if (!r || (!r->res && !r->notice)) pg_raise_db(api, vm, "ProgrammingError", PG_CLEARED_MSG);
+  if (!r || (!r->res && !r->notice)) {
+    pg_raise_db(api, vm, "ProgrammingError", PG_CLEARED_MSG);
+    return NULL;
+  }
   return r;
 }
 
@@ -84,9 +89,12 @@ static int res_row_count(const PgRes* r) { return r->res ? g_pg.ntuples(r->res) 
 // 下标实参：越界 → ValueError
 static int res_arg_index(const pyl_ApiV1* api, pyl_vm* vm, int i, const char* argname, int count) {
   int64_t x = pg_req_int(api, vm, i, argname);
-  if (x < 0 || x >= count)
+  if (api->pending(vm)) return -1;
+  if (x < 0 || x >= count) {
     pg_raise_builtin(api, vm, "ValueError", "%s %lld out of range (result has %d)", argname,
                      (long long)x, count);
+    return -1;
+  }
   return (int)x;
 }
 
@@ -95,12 +103,16 @@ static int desc_int(const pyl_ApiV1* api, pyl_vm* vm, pyl_value d, int idx, int 
   pyl_value v = api->getitem(vm, d, api->new_int(vm, k), NULL);
   int ok = 0;
   int64_t x;
-  if (v == PYL_UNDEF)
+  if (v == PYL_UNDEF) {
     pg_raise_builtin(api, vm, "TypeError", "descriptions[%d][%d] is missing", idx, k);
+    return -1;
+  }
   x = api->as_int(vm, v, &ok);
-  if (!ok)
+  if (!ok) {
     pg_raise_builtin(api, vm, "TypeError", "descriptions[%d][%d] must be an integer, got %s", idx,
                      k, pg_type_name(api, vm, v));
+    return -1;
+  }
   return (int)x;
 }
 
@@ -138,17 +150,25 @@ static int setattrs_fill_cb(pyl_vm* vm, void* ud) {
     d = api->getitem(vm, x->descs, api->new_int(vm, i), NULL);
     api->roots_push(vm, d);
     len = api->len(vm, d, &err);
-    if (d == PYL_UNDEF || err || len != 7)
+    if (d == PYL_UNDEF || err || len != 7) {
       pg_raise_builtin(api, vm, "TypeError", "descriptions[%d] must be a sequence of 7 items", i);
+      return -1;
+    }
     x->names[i] =
         (char*)pg_bytes_dup(api, vm, api->getitem(vm, d, api->new_int(vm, 0), NULL), "name", NULL);
     x->atts[i].name = (char*)x->names[i];
     x->atts[i].tableid = (lpq_oid)desc_int(api, vm, d, i, 1);
+    if (api->pending(vm)) return -1;
     x->atts[i].columnid = desc_int(api, vm, d, i, 2);
+    if (api->pending(vm)) return -1;
     x->atts[i].format = desc_int(api, vm, d, i, 3);
+    if (api->pending(vm)) return -1;
     x->atts[i].typid = (lpq_oid)desc_int(api, vm, d, i, 4);
+    if (api->pending(vm)) return -1;
     x->atts[i].typlen = desc_int(api, vm, d, i, 5);
+    if (api->pending(vm)) return -1;
     x->atts[i].atttypmod = desc_int(api, vm, d, i, 6);
+    if (api->pending(vm)) return -1;
     api->roots_release(vm, rd);
   }
   return 0;
@@ -176,7 +196,9 @@ static pyl_value res_clear(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
 static pyl_value res_error_field(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                                  pyl_kw* kw, void* user) {
   PgRes* r = res_live(api, vm, user);
+  if (!r) return PYL_UNDEF;
   int code = (int)pg_req_int(api, vm, 0, "fieldcode");
+  if (api->pending(vm)) return PYL_UNDEF;
   int i;
   PG_UNUSED(ab, nargs, kw);
   if (r->notice) {
@@ -190,10 +212,13 @@ static pyl_value res_error_field(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
 static pyl_value res_get_value(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                                pyl_kw* kw, void* user) {
   PgRes* r = res_live(api, vm, user);
+  if (!r) return PYL_UNDEF;
   int row, col, len;
   PG_UNUSED(ab, nargs, kw);
   row = res_arg_index(api, vm, 0, "row_number", res_row_count(r));
+  if (api->pending(vm)) return PYL_UNDEF;
   col = res_arg_index(api, vm, 1, "column_number", res_col_count(r));
+  if (api->pending(vm)) return PYL_UNDEF;
   // 同上游：长度非 0 → 取值；否则按 isnull 区分 None 与 b""
   len = g_pg.getlength(r->res, row, col);
   if (len) return api->new_bytes(vm, g_pg.getvalue(r->res, row, col), (size_t)len);
@@ -204,10 +229,12 @@ static pyl_value res_get_value(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
 static pyl_value res_get_row(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                              pyl_kw* kw, void* user) {
   PgRes* r = res_live(api, vm, user);
+  if (!r) return PYL_UNDEF;
   pyl_value out;
   int row, col, nf;
   PG_UNUSED(ab, nargs, kw);
   row = res_arg_index(api, vm, 0, "row_number", res_row_count(r));
+  if (api->pending(vm)) return PYL_UNDEF;
   nf = res_col_count(r);
   out = api->new_list(vm);
   for (col = 0; col < nf; col++) {
@@ -225,16 +252,21 @@ static pyl_value res_get_row(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
 static pyl_value res_get_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                               pyl_kw* kw, void* user) {
   PgRes* r = res_live(api, vm, user);
+  if (!r) return PYL_UNDEF;
   pyl_value out, rowv;
   int nr, nf, row, col;
   int64_t start, want = -1;
   PG_UNUSED(ab, nargs, kw);
   nr = res_row_count(r);
   start = pg_req_int(api, vm, 0, "row_number");
-  if (start < 0 || start > nr)
+  if (api->pending(vm)) return PYL_UNDEF;
+  if (start < 0 || start > nr) {
     pg_raise_builtin(api, vm, "ValueError", "row_number %lld out of range (result has %d)",
                      (long long)start, nr);
+    return PYL_UNDEF;
+  }
   if (nargs >= 2) want = pg_req_int(api, vm, 1, "count");
+  if (api->pending(vm)) return PYL_UNDEF;
   if (want < 0 || start + want > nr) want = nr - start;
   nf = res_col_count(r);
   out = api->new_list(vm);
@@ -256,15 +288,21 @@ static pyl_value res_get_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
 static pyl_value res_set_attributes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                                     pyl_kw* kw, void* user) {
   PgRes* r = res_live(api, vm, user);
+  if (!r) return PYL_UNDEF;
   pyl_value descs = pg_arg_or_kw(api, vm, 0, "descriptions");
   SetAttrsCtx x;
   int64_t n;
   int err = 0, rc;
   PG_UNUSED(ab, nargs, kw);
-  if (r->notice) pg_raise_db(api, vm, "ProgrammingError", "cannot set attributes on a notice");
+  if (r->notice) {
+    pg_raise_db(api, vm, "ProgrammingError", "cannot set attributes on a notice");
+    return PYL_UNDEF;
+  }
   n = api->len(vm, descs, &err);
-  if (descs == PYL_UNDEF || err || n < 0 || n > 65535)
+  if (descs == PYL_UNDEF || err || n < 0 || n > 65535) {
     pg_raise_builtin(api, vm, "TypeError", "descriptions must be a sequence");
+    return PYL_UNDEF;
+  }
   memset(&x, 0, sizeof x);
   x.api = api;
   x.vm = vm;
@@ -276,14 +314,22 @@ static pyl_value res_set_attributes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t a
     if (!x.atts || !x.names) {
       setattrs_cleanup(&x);
       pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+      return PYL_UNDEF;
     }
   }
   pg_guard(api, vm, setattrs_fill_cb, &x, setattrs_cleanup);
+  if (api->pending(vm)) return PYL_UNDEF;
   // 填充期 gc_poll 可跑 finalizer：重入 clear() 会把 r->res 置空
-  if (!r->res || r->notice) pg_raise_db(api, vm, "ProgrammingError", PG_CLEARED_MSG);
+  if (!r->res || r->notice) {
+    pg_raise_db(api, vm, "ProgrammingError", PG_CLEARED_MSG);
+    return PYL_UNDEF;
+  }
   rc = g_pg.set_result_attrs(r->res, x.n, x.atts);
   setattrs_cleanup(&x);
-  if (rc == 0) pg_raise_db(api, vm, "OperationalError", "PQsetResultAttrs failed");
+  if (rc == 0) {
+    pg_raise_db(api, vm, "OperationalError", "PQsetResultAttrs failed");
+    return PYL_UNDEF;
+  }
   return PYL_NONE;
 }
 
@@ -291,6 +337,7 @@ static pyl_value res_set_attributes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t a
 static pyl_value res_command_tuples(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                                     pyl_kw* kw, void* user) {
   PgRes* r = res_live(api, vm, user);
+  if (!r) return PYL_UNDEF;
   const char* rv;
   char* end;
   long long v;
@@ -299,17 +346,21 @@ static pyl_value res_command_tuples(const pyl_ApiV1* api, pyl_vm* vm, uint32_t a
   if (!rv || !*rv) return PYL_NONE;
   v = strtoll(rv, &end, 10);
   while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') end++;
-  if (*end)
+  if (*end) {
     pg_raise_builtin(api, vm, "ValueError", "invalid literal for int() with base 10: b'%s'", rv);
+    return PYL_UNDEF;
+  }
   return api->new_int(vm, (int64_t)v);
 }
 
 static pyl_value res_param_type(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                                 pyl_kw* kw, void* user) {
   PgRes* r = res_live(api, vm, user);
+  if (!r) return PYL_UNDEF;
   int num;
   PG_UNUSED(ab, nargs, kw);
   num = res_arg_index(api, vm, 0, "param_number", r->res ? g_pg.nparams(r->res) : 0);
+  if (api->pending(vm)) return PYL_UNDEF;
   return api->new_int(vm, (int64_t)g_pg.paramtype(r->res, num));
 }
 
@@ -319,6 +370,7 @@ static pyl_value res_param_type(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
   static pyl_value fn_name(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,   \
                            pyl_kw* kw, void* user) {                                    \
     PgRes* r = res_live(api, vm, user);                                                 \
+    if (!r) return PYL_UNDEF;           \
     PG_UNUSED(ab, nargs, kw);                                                           \
     return api->new_int(vm, (int64_t)(r->res ? (expr_res) : (expr_notice)));            \
   }
@@ -333,6 +385,7 @@ RES_INT_PROP(res_oid_value, g_pg.oid_value(r->res), 0)
 static pyl_value res_error_message(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                                    pyl_kw* kw, void* user) {
   PgRes* r = res_live(api, vm, user);
+  if (!r) return PYL_UNDEF;
   PG_UNUSED(ab, nargs, kw);
   if (r->notice) return pg_cstr_bytes(api, vm, r->notice->message);
   return pg_cstr_bytes(api, vm, g_pg.result_error_message(r->res));
@@ -341,6 +394,7 @@ static pyl_value res_error_message(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab
 static pyl_value res_command_status(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                                     pyl_kw* kw, void* user) {
   PgRes* r = res_live(api, vm, user);
+  if (!r) return PYL_UNDEF;
   PG_UNUSED(ab, nargs, kw);
   return r->res ? pg_cstr_bytes(api, vm, g_pg.cmd_status(r->res)) : PYL_NONE;
 }
@@ -360,9 +414,11 @@ static pyl_value res_pgresult_ptr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   static pyl_value fn_name(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,   \
                            pyl_kw* kw, void* user) {                                    \
     PgRes* r = res_live(api, vm, user);                                                 \
+    if (!r) return PYL_UNDEF;           \
     int col;                                                                            \
     PG_UNUSED(ab, nargs, kw);                                                           \
     col = res_arg_index(api, vm, 0, "column_number", res_col_count(r));                   \
+    if (api->pending(vm)) return PYL_UNDEF;                             \
     body;                                                                               \
   }
 
@@ -370,10 +426,13 @@ static pyl_value res_pgresult_ptr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   static pyl_value fn_name(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,   \
                            pyl_kw* kw, void* user) {                                    \
     PgRes* r = res_live(api, vm, user);                                                 \
+    if (!r) return PYL_UNDEF;           \
     int row, col;                                                                       \
     PG_UNUSED(ab, nargs, kw);                                                           \
     row = res_arg_index(api, vm, 0, "row_number", res_row_count(r));                      \
+    if (api->pending(vm)) return PYL_UNDEF;                          \
     col = res_arg_index(api, vm, 1, "column_number", res_col_count(r));                   \
+    if (api->pending(vm)) return PYL_UNDEF;                             \
     body;                                                                               \
   }
 

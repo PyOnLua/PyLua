@@ -102,13 +102,18 @@ pyl_value madb_res_new(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c, const char
                        unsigned long len, int buffered) {
   MadbRes* r;
   madb_check_conn(api, vm, c);
+  if (api->pending(vm)) return PYL_UNDEF;
   madb_conn_clear_pending(c);
-  if (g_ma.real_query(c->db, sql, len)) madb_raise_err(api, vm, c->db, NULL);
+  if (g_ma.real_query(c->db, sql, len)) {
+    madb_raise_err(api, vm, c->db, NULL);
+    return PYL_UNDEF;
+  }
   r = (MadbRes*)calloc(1, sizeof *r);
   if (!r) {
     discard_current(c);
     madb_conn_drain_more(c);
     madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+    return PYL_UNDEF;
   }
   r->conn = c;
   r->unbuffered = !buffered;
@@ -122,8 +127,12 @@ pyl_value madb_res_new(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c, const char
     char msg[512], ss[16];
     capture_err(c->db, &e, msg, sizeof msg, ss, sizeof ss);
     res_abort(r);
-    if (e) madb_raise_errno(api, vm, e, ss, msg);
+    if (e) {
+      madb_raise_errno(api, vm, e, ss, msg);
+      return PYL_UNDEF;
+    }
     madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+    return PYL_UNDEF;
   }
   return madb_new_object(api, vm, &MADB_RES_HOOKS, r, res_free);
 }
@@ -145,13 +154,18 @@ static pyl_value res_fetch_one(const pyl_ApiV1* api, pyl_vm* vm, MadbRes* r, int
     capture_err(r->conn->db, &e, msg, sizeof msg, ss, sizeof ss);
     madb_res_release(r);
     r->eof = 1;
-    if (e) madb_raise_errno(api, vm, e, ss, msg);
+    if (e) {
+      madb_raise_errno(api, vm, e, ss, msg);
+      return PYL_UNDEF;
+    }
     return PYL_NONE;
   }
   ctx.row = row;
   ctx.lengths = g_ma.fetch_lengths(r->res);
-  if (!ctx.lengths)  // 行已取到但长度区不可用：不得按 NULL 下标取值
+  if (!ctx.lengths) {
     madb_raise_db(api, vm, "OperationalError", "mysql_fetch_lengths failed");
+    return PYL_UNDEF;
+  }
   // 行构造期脚本构造器（Decimal/日期类）可重入：守卫期间借 clear_pending/close 保护行缓冲
   r->conn->in_fetch++;
   out = madb_build_row(api, vm, r->fields, r->nfields, text_col, &ctx, rowtype, named_cls, perr);
@@ -167,7 +181,10 @@ static pyl_value res_fetch_row(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
   MADB_UNUSED(ab, nargs, kw);
   out = res_fetch_one(api, vm, r, madb_rowtype_arg(api, vm, nargs, 0),
                       nargs >= 2 ? api->arg(vm, 1) : PYL_NONE, &err);
-  if (out == PYL_UNDEF) api->raise_value(vm, err);
+  if (out == PYL_UNDEF) {
+    api->raise_value_code(vm, err);
+    return PYL_UNDEF;
+  }
   return out;
 }
 
@@ -194,7 +211,8 @@ static pyl_value res_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
     pyl_value row = res_fetch_one(api, vm, r, rowtype, named_cls, &err);
     if (row == PYL_NONE) break;
     if (row == PYL_UNDEF) {
-      api->raise_value(vm, err);
+      api->raise_value_code(vm, err);
+      return PYL_UNDEF;
     }
     // list_push 只扩容不产 safepoint；row 从返回到入表之间没有 GC 点，无需逐行挂根。
     api->list_push(vm, list, row);
@@ -240,23 +258,34 @@ static pyl_value res_next_result(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   MadbRes* r = (MadbRes*)user;
   int rc;
   MADB_UNUSED(ab, nargs, kw);
-  if (!r->conn->db || r->conn->closed)
+  if (!r->conn->db || r->conn->closed) {
     madb_raise_db(api, vm, "ProgrammingError", "Connection not open");
-  if (r->conn->in_fetch)  // 行构造期重入：上一个结果集正在读，不能释放
+    return PYL_UNDEF;
+  }
+  if (r->conn->in_fetch) {
     madb_raise_db(api, vm, "ProgrammingError", "next_result() is not allowed during row fetch");
+    return PYL_UNDEF;
+  }
   if (!g_ma.more_results(r->conn->db)) return PYL_FALSE;
   madb_res_release(r);  // 上一个结果集（非缓冲的先读尽，连接才回到可收包状态）
   rc = g_ma.next_result(r->conn->db);
   if (rc == -1) return PYL_FALSE;
-  if (rc != 0) madb_raise_err(api, vm, r->conn->db, NULL);
+  if (rc != 0) {
+    madb_raise_err(api, vm, r->conn->db, NULL);
+    return PYL_UNDEF;
+  }
   snapshot_conn(r);
   if (!res_load_fields(r)) {
     // 先抓错误：res_load_fields 内部的 release 可能改写连接错误区
     unsigned int e;
     char msg[512], ss[16];
     capture_err(r->conn->db, &e, msg, sizeof msg, ss, sizeof ss);
-    if (e) madb_raise_errno(api, vm, e, ss, msg);
+    if (e) {
+      madb_raise_errno(api, vm, e, ss, msg);
+      return PYL_UNDEF;
+    }
     madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+    return PYL_UNDEF;
   }
   return PYL_TRUE;
 }
@@ -268,8 +297,10 @@ static pyl_value res_close(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   (void)ab;
   (void)nargs;
   (void)kw;
-  if (r->conn->in_fetch)  // 脚本构造器重入 close()：会释放正在读的 MYSQL_RES
+  if (r->conn->in_fetch) {
     madb_raise_db(api, vm, "ProgrammingError", "result cannot be closed during row fetch");
+    return PYL_UNDEF;
+  }
   if (r->conn->db && !r->conn->closed) {
     madb_res_release(r);
     madb_conn_drain_more(r->conn);

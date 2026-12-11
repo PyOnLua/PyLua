@@ -285,15 +285,16 @@ static const char* exc_class_for(int primary) {
   }
 }
 
+// 错误码版抛错：只登记 pending 并返回，调用点必须立即 return（ABI v9 预备）。
 static void raise_builtin(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* msg) {
-  api->raise_exception(vm, "builtins", cls, msg);
+  api->raise_exception_code(vm, "builtins", cls, msg);
 }
 
 static void raise_cls(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* msg) {
   // 异常类定义在 db.dbapi（顶层 sqlite3/dbapi 只是转发 shim）。驱动一定先导入
   // db.dbapi，因此这里按公共层模块名抛错；裸 import _sqlite3 时查找失败回落
   // RuntimeError（内部件，业务代码应 import sqlite3）。
-  api->raise_exception(vm, "db.dbapi", cls, msg);
+  api->raise_exception_code(vm, "db.dbapi", cls, msg);
 }
 
 static void raise_fmt(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* fmt, ...) {
@@ -302,7 +303,7 @@ static void raise_fmt(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const c
   va_start(ap, fmt);
   vsnprintf(buf, sizeof buf, fmt, ap);
   va_end(ap);
-  api->raise_exception(vm, "db.dbapi", cls, buf);
+  api->raise_exception_code(vm, "db.dbapi", cls, buf);
 }
 
 static void raise_prog(const pyl_ApiV1* api, pyl_vm* vm, const char* msg) {
@@ -411,9 +412,10 @@ static void raise_sqlite(const pyl_ApiV1* api, pyl_vm* vm, Conn* c, int rc) {
       api->setattr(vm, exc, "sqlite_errorcode", api->new_int(vm, ext), &e2);
       api->setattr(vm, exc, "sqlite_errorname", api->new_str(vm, name, strlen(name)), &e2);
       api->roots_release(vm, rf);
-      api->raise_value(vm, exc);
+      api->raise_value_code(vm, exc);
+      return;
     }
-    api->raise_exception(vm, mod, cls, msg);
+    api->raise_exception_code(vm, mod, cls, msg);
   }
 }
 
@@ -464,8 +466,9 @@ static void bind_abort(Cur* cu) {
   cu->done = 1;
 }
 
-// 绑定值：None/bool/int/float/str/bytes（脚本已把 bytearray/memoryview 归一到 bytes）
-static void bind_value(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, int idx, pyl_value v) {
+// 绑定值：None/bool/int/float/str/bytes（脚本已把 bytearray/memoryview 归一到 bytes）。
+// 0 = 成功，-1 = 已登记 pending（调用方必须立即 return）。
+static int bind_value(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, int idx, pyl_value v) {
   int t = api->type(vm, v);
   int rc = SQL_OK;
   switch (t) {
@@ -484,6 +487,7 @@ static void bind_value(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, int idx, pyl_v
       if (!ok) {
         bind_abort(cu);
         raise_builtin(api, vm, "OverflowError", "Python int too large to convert to SQLite INTEGER");
+        return -1;
       }
       rc = g.bind_int64(cu->st, idx, (long long)x);
       break;
@@ -494,6 +498,7 @@ static void bind_value(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, int idx, pyl_v
       if (!ok) {
         bind_abort(cu);
         raise_cls(api, vm, "DataError", "could not convert parameter to float");
+        return -1;
       }
       rc = g.bind_double(cu->st, idx, d);
       break;
@@ -504,6 +509,7 @@ static void bind_value(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, int idx, pyl_v
       if (n > (size_t)INT_MAX) {
         bind_abort(cu);
         raise_cls(api, vm, "DataError", "string larger than 2GB");
+        return -1;
       }
       rc = g.bind_text(cu->st, idx, s ? s : "", (int)n, SQL_TRANSIENT);
       break;
@@ -514,6 +520,7 @@ static void bind_value(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, int idx, pyl_v
       if (n > (size_t)INT_MAX) {
         bind_abort(cu);
         raise_cls(api, vm, "DataError", "blob larger than 2GB");
+        return -1;
       }
       // 空 bytes/bytearray 的 data 指针可为 NULL：SQLite 把 NULL 缓冲当 SQL NULL，
       // 必须给非空指针才绑成零长度 BLOB（CPython 同语义）。
@@ -525,15 +532,18 @@ static void bind_value(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, int idx, pyl_v
       raise_fmt(api, vm, "ProgrammingError",
                 "Error binding parameter %d: type '%s' is not supported", idx,
                 value_type_name(api, vm, v));
+      return -1;
   }
   if (rc != SQL_OK) {
     bind_abort(cu);
     raise_sqlite(api, vm, cu->conn, rc);
+    return -1;
   }
+  return 0;
 }
 
 // dict 参数：按绑定参数名查找（仅去 : @ $ 前缀；?NNN 保留 ? 前缀，CPython 同）
-static void bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value params, int nbind) {
+static int bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value params, int nbind) {
   int i;
   for (i = 1; i <= nbind; i++) {
     const char* pname = g.bind_parameter_name(cu->st, i);
@@ -546,6 +556,7 @@ static void bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value para
       bind_abort(cu);
       raise_fmt(api, vm, "ProgrammingError",
                 "Binding %d has no name, but you supplied a dictionary (which has only names).", i);
+      return -1;
     }
     key = pname;
     // 错误文案用原始参数名（含 : @ $ 前缀）——副本必须在 getitem（可重入 finalize）之前取
@@ -570,22 +581,26 @@ static void bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value para
       snprintf(m2, sizeof m2, "You did not supply a value for binding parameter %s.", pnamebuf);
       bind_abort(cu);
       raise_cls(api, vm, "ProgrammingError", m2);
+      return -1;
     }
     if (cu->closed || !cu->conn || cu->conn->closed || !cu->st || cu->st != st0) {
       // 重入 getitem 期间 close()/execute() 已收掉或换掉语句：不能再向旧句柄绑定
       raise_prog(api, vm, "Cannot operate on a closed cursor.");
+      return -1;
     }
-    bind_value(api, vm, cu, i, val);
+    if (bind_value(api, vm, cu, i, val) < 0) return -1;
   }
+  return 0;
 }
 
-static void bind_positional(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value params, int nbind) {
+static int bind_positional(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value params, int nbind) {
   int err = 0;
   int64_t n = api->len(vm, params, &err);
   int i;
   if (err) {
     bind_abort(cu);
     raise_prog(api, vm, "parameters are of unsupported type");
+    return -1;
   }
   if (n != nbind) {
     bind_abort(cu);
@@ -593,6 +608,7 @@ static void bind_positional(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value
               "Incorrect number of bindings supplied. The current statement uses %d, "
               "and there are %lld supplied.",
               nbind, (long long)n);
+    return -1;
   }
   for (i = 0; i < nbind; i++) {
     pyl_value key = api->new_int(vm, i);
@@ -602,32 +618,34 @@ static void bind_positional(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value
     if (err) {
       bind_abort(cu);
       raise_prog(api, vm, "parameters are of unsupported type");
+      return -1;
     }
-    bind_value(api, vm, cu, i + 1, v);
+    if (bind_value(api, vm, cu, i + 1, v) < 0) return -1;
   }
+  return 0;
 }
 
 // 参数形状分发：dict → 命名；list/tuple → 位置；None/未给 → 仅当语句无参数时合法
-static void bind_all(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value params) {
+static int bind_all(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value params) {
   int nbind = g.bind_parameter_count(cu->st);
   int t = params == PYL_UNDEF ? PYL_T_NONE : api->type(vm, params);
   if (t == PYL_T_NONE) {
     if (nbind > 0) {
       bind_abort(cu);
       raise_prog(api, vm, "parameters are of unsupported type");
+      return -1;
     }
-    return;
+    return 0;
   }
   if (t == PYL_T_DICT) {
-    bind_named(api, vm, cu, params, nbind);
-    return;
+    return bind_named(api, vm, cu, params, nbind);
   }
   if (t == PYL_T_LIST || t == PYL_T_TUPLE) {
-    bind_positional(api, vm, cu, params, nbind);
-    return;
+    return bind_positional(api, vm, cu, params, nbind);
   }
   bind_abort(cu);
   raise_prog(api, vm, "parameters are of unsupported type");
+  return -1;
 }
 
 // ---------------------------------------------------------------- SQL 文本工具
@@ -754,16 +772,20 @@ static pyl_value make_row(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu) {
       case 3: {  // SQLITE_TEXT：先 text() 再 bytes()（转换后再取字节长）
         const unsigned char* p = g.column_text(cu->st, i);
         int nb = g.column_bytes(cu->st, i);
-        if (!p && nb > 0)
+        if (!p && nb > 0) {
           raise_builtin(api, vm, "MemoryError", "out of memory");
+          return PYL_UNDEF;
+        }
         v = api->new_str(vm, (const char*)(p ? p : (const unsigned char*)""), (size_t)nb);
         break;
       }
       case 4: {  // SQLITE_BLOB：先 blob() 再 bytes()；空 blob 的 p 可能为 NULL 但 nb==0
         const void* p = g.column_blob(cu->st, i);
         int nb = g.column_bytes(cu->st, i);
-        if (!p && nb > 0)
+        if (!p && nb > 0) {
           raise_builtin(api, vm, "MemoryError", "out of memory");
+          return PYL_UNDEF;
+        }
         v = api->new_bytes(vm, p ? p : "", (size_t)nb);
         break;
       }
@@ -815,9 +837,14 @@ static pyl_value cur_execute(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   (void)ab;
   (void)kw;
   if (!cur_check_open(api, vm, cu)) return PYL_NONE;
-  if (nargs < 1) api->raise(vm, "_sqlite3: execute(sql, params, begin_mode, dml_only)");
-  if (api->type(vm, api->arg(vm, 0)) != PYL_T_STR)
+  if (nargs < 1) {
+    api->raise_code(vm, "_sqlite3: execute(sql, params, begin_mode, dml_only)");
+    return PYL_UNDEF;
+  }
+  if (api->type(vm, api->arg(vm, 0)) != PYL_T_STR) {
     raise_prog(api, vm, "execute() argument 1 must be str");
+    return PYL_UNDEF;
+  }
   params = nargs >= 2 ? api->arg(vm, 1) : PYL_UNDEF;
   begin_mode = nargs >= 3 ? api->arg(vm, 2) : PYL_NONE;
   dml_only = nargs >= 4 ? api->arg(vm, 3) : PYL_NONE;
@@ -827,8 +854,14 @@ static pyl_value cur_execute(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
     dml = ok ? x : 1;
   }
   sql = api->str_data(vm, api->arg(vm, 0), &sqllen);  // 最后取：后续立即 prepare
-  if (!sql) raise_prog(api, vm, "execute() argument 1 must be str");
-  if (sqllen > (size_t)INT_MAX) raise_prog(api, vm, "SQL statement too large");
+  if (!sql) {
+    raise_prog(api, vm, "execute() argument 1 must be str");
+    return PYL_UNDEF;
+  }
+  if (sqllen > (size_t)INT_MAX) {
+    raise_prog(api, vm, "SQL statement too large");
+    return PYL_UNDEF;
+  }
 
   // 旧语句 finalize（结果集不再可读；CPython 同）
   if (cu->st) {
@@ -843,10 +876,12 @@ static pyl_value cur_execute(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   if (rc != SQL_OK) {
     if (st) g.finalize(st);
     raise_sqlite(api, vm, cu->conn, rc);
+    return PYL_UNDEF;
   }
   if (tail && tail_has_sql(tail)) {
     if (st) g.finalize(st);
     raise_prog(api, vm, "You can only execute one statement at a time.");
+    return PYL_UNDEF;
   }
   if (!st) {  // 空 SQL / 纯注释：无操作（description None / rowcount -1）
     pyl_value items[2];
@@ -858,7 +893,7 @@ static pyl_value cur_execute(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   cu->is_dml = sql_is_dml(sql);
   cu->ncols = g.column_count(st);
 
-  bind_all(api, vm, cu, params);
+  if (bind_all(api, vm, cu, params) < 0) return PYL_UNDEF;
 
   // 事务起点：脚本按 legacy/PEP249 语义决定是否传 BEGIN（§5.4）
   if (begin_mode != PYL_NONE && api->type(vm, begin_mode) == PYL_T_STR) {
@@ -866,7 +901,10 @@ static pyl_value cur_execute(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
     const char* bsql = api->str_data(vm, begin_mode, &blen);
     if (bsql && blen > 0 && g.get_autocommit(cu->conn->db) && (!dml || cu->is_dml)) {
       rc = exec_sql(cu->conn->db, bsql, (int)blen);
-      if (rc != SQL_OK) raise_sqlite(api, vm, cu->conn, rc);
+      if (rc != SQL_OK) {
+        raise_sqlite(api, vm, cu->conn, rc);
+        return PYL_UNDEF;
+      }
     }
   }
 
@@ -874,7 +912,10 @@ static pyl_value cur_execute(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   if (cu->ncols == 0) {
     rc = g.step(cu->st);
     cu->done = 1;
-    if (rc != SQL_DONE && rc != SQL_ROW) raise_sqlite(api, vm, cu->conn, rc);
+    if (rc != SQL_DONE && rc != SQL_ROW) {
+      raise_sqlite(api, vm, cu->conn, rc);
+      return PYL_UNDEF;
+    }
   }
 
   {
@@ -899,19 +940,35 @@ static pyl_value cur_executemany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   (void)ab;
   (void)kw;
   if (!cur_check_open(api, vm, cu)) return PYL_NONE;
-  if (nargs < 2) api->raise(vm, "_sqlite3: executemany(sql, seq, begin_mode)");
-  if (api->type(vm, api->arg(vm, 0)) != PYL_T_STR)
+  if (nargs < 2) {
+    api->raise_code(vm, "_sqlite3: executemany(sql, seq, begin_mode)");
+    return PYL_UNDEF;
+  }
+  if (api->type(vm, api->arg(vm, 0)) != PYL_T_STR) {
     raise_prog(api, vm, "executemany() argument 1 must be str");
+    return PYL_UNDEF;
+  }
   seq = api->arg(vm, 1);
   begin_mode = nargs >= 3 ? api->arg(vm, 2) : PYL_NONE;
-  if (api->type(vm, seq) != PYL_T_LIST && api->type(vm, seq) != PYL_T_TUPLE)
+  if (api->type(vm, seq) != PYL_T_LIST && api->type(vm, seq) != PYL_T_TUPLE) {
     raise_prog(api, vm, "executemany() argument 2 must be a sequence");
+    return PYL_UNDEF;
+  }
   count = api->len(vm, seq, &err);
-  if (err) raise_prog(api, vm, "executemany() argument 2 must be a sequence");
+  if (err) {
+    raise_prog(api, vm, "executemany() argument 2 must be a sequence");
+    return PYL_UNDEF;
+  }
 
   sql = api->str_data(vm, api->arg(vm, 0), &sqllen);
-  if (!sql) raise_prog(api, vm, "executemany() argument 1 must be str");
-  if (sqllen > (size_t)INT_MAX) raise_prog(api, vm, "SQL statement too large");
+  if (!sql) {
+    raise_prog(api, vm, "executemany() argument 1 must be str");
+    return PYL_UNDEF;
+  }
+  if (sqllen > (size_t)INT_MAX) {
+    raise_prog(api, vm, "SQL statement too large");
+    return PYL_UNDEF;
+  }
 
   if (cu->st) {
     g.finalize(cu->st);
@@ -925,10 +982,12 @@ static pyl_value cur_executemany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   if (rc != SQL_OK) {
     if (st) g.finalize(st);
     raise_sqlite(api, vm, cu->conn, rc);
+    return PYL_UNDEF;
   }
   if (tail && tail_has_sql(tail)) {
     if (st) g.finalize(st);
     raise_prog(api, vm, "You can only execute one statement at a time.");
+    return PYL_UNDEF;
   }
   if (!st) return api->new_int(vm, 0);
   cu->st = st;
@@ -939,6 +998,7 @@ static pyl_value cur_executemany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     cu->st = NULL;
     cu->ncols = 0;
     raise_prog(api, vm, "executemany() can only execute DML statements.");
+    return PYL_UNDEF;
   }
 
   // BEGIN 一次（§4.3：executemany 只允许 DML）
@@ -947,7 +1007,10 @@ static pyl_value cur_executemany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     const char* bsql = api->str_data(vm, begin_mode, &blen);
     if (bsql && blen > 0 && g.get_autocommit(cu->conn->db)) {
       rc = exec_sql(cu->conn->db, bsql, (int)blen);
-      if (rc != SQL_OK) raise_sqlite(api, vm, cu->conn, rc);
+      if (rc != SQL_OK) {
+        raise_sqlite(api, vm, cu->conn, rc);
+        return PYL_UNDEF;
+      }
     }
   }
 
@@ -959,20 +1022,32 @@ static pyl_value cur_executemany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     int rrc;
     if ((i & 1023) == 0) api->gc_poll(vm);  // seq 在实参区有根；item 是 seq 的子值
     item = api->getitem(vm, seq, key, &err);
-    if (err) raise_prog(api, vm, "executemany() argument 2 must be a sequence");
-    if (cu->closed || !cu->conn || cu->conn->closed || !cu->st || cu->st != st0)
+    if (err) {
+      raise_prog(api, vm, "executemany() argument 2 must be a sequence");
+      return PYL_UNDEF;
+    }
+    if (cu->closed || !cu->conn || cu->conn->closed || !cu->st || cu->st != st0) {
       raise_prog(api, vm, "Cannot operate on a closed cursor.");  // getitem 重入已收语句
+      return PYL_UNDEF;
+    }
     rrc = g.reset(cu->st);
-    if (rrc != SQL_OK && rrc != SQL_ROW && rrc != SQL_DONE)
+    if (rrc != SQL_OK && rrc != SQL_ROW && rrc != SQL_DONE) {
       raise_sqlite(api, vm, cu->conn, rrc);
+      return PYL_UNDEF;
+    }
     g.clear_bindings(cu->st);
-    bind_all(api, vm, cu, item);
-    if (cu->closed || !cu->conn || cu->conn->closed || !cu->st || cu->st != st0)
+    if (bind_all(api, vm, cu, item) < 0) return PYL_UNDEF;
+    if (cu->closed || !cu->conn || cu->conn->closed || !cu->st || cu->st != st0) {
       raise_prog(api, vm, "Cannot operate on a closed cursor.");  // 绑定期重入已收语句
+      return PYL_UNDEF;
+    }
     rc = g.step(cu->st);
     if (rc != SQL_DONE) {
       if (rc == SQL_ROW) rc = SQL_OK;  // DML 不应产出行；防御
-      else raise_sqlite(api, vm, cu->conn, rc);
+      else {
+        raise_sqlite(api, vm, cu->conn, rc);
+        return PYL_UNDEF;
+      }
     }
     {
       int changed = g.changes(cu->conn->db);
@@ -997,7 +1072,10 @@ static pyl_value cur_fetchone(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   {
     int err_rc = 0;
     int r = step_into_row(api, vm, cu, &out, &err_rc);
-    if (r < 0) raise_sqlite(api, vm, cu->conn, err_rc);
+    if (r < 0) {
+      raise_sqlite(api, vm, cu->conn, err_rc);
+      return PYL_UNDEF;
+    }
   }
   return out;
 }
@@ -1023,7 +1101,10 @@ static pyl_value cur_fetchmany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
       pyl_value row = PYL_NONE;
       int err_rc = 0;
       int r = step_into_row(api, vm, cu, &row, &err_rc);
-      if (r < 0) raise_sqlite(api, vm, cu->conn, err_rc);
+      if (r < 0) {
+        raise_sqlite(api, vm, cu->conn, err_rc);
+        return PYL_UNDEF;
+      }
       if (r == 0) break;
       api->list_push(vm, rows, row);
       api->temp_release(vm, mk);
@@ -1049,7 +1130,10 @@ static pyl_value cur_fetchall(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
       pyl_value row = PYL_NONE;
       int err_rc = 0;
       int r = step_into_row(api, vm, cu, &row, &err_rc);
-      if (r < 0) raise_sqlite(api, vm, cu->conn, err_rc);
+      if (r < 0) {
+        raise_sqlite(api, vm, cu->conn, err_rc);
+        return PYL_UNDEF;
+      }
       if (r == 0) break;
       api->list_push(vm, rows, row);
       api->temp_release(vm, mk);
@@ -1182,7 +1266,8 @@ static pyl_value new_object_protected(const pyl_ApiV1* api, pyl_vm* vm, const py
   pyl_value e = PYL_NONE;
   if (api->pcall_native(vm, new_obj_cb, &r, &e)) {
     if (on_fail) on_fail(self);
-    api->raise_value(vm, e);
+    api->raise_value_code(vm, e);
+    return PYL_UNDEF;  // C 帧正常返回；pending 由 ext 边界重抛
   }
   return r.box;
 }
@@ -1203,9 +1288,15 @@ static pyl_value conn_cursor(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   (void)ab;
   (void)nargs;
   (void)kw;
-  if (c->closed) raise_prog(api, vm, "Cannot operate on a closed database.");
+  if (c->closed) {
+    raise_prog(api, vm, "Cannot operate on a closed database.");
+    return PYL_UNDEF;
+  }
   cu = (Cur*)calloc(1, sizeof *cu);
-  if (!cu) raise_builtin(api, vm, "MemoryError", "out of memory");
+  if (!cu) {
+    raise_builtin(api, vm, "MemoryError", "out of memory");
+    return PYL_UNDEF;
+  }
   cu->conn = c;
   c->refs++;
   return new_object_protected(api, vm, &CUR_HOOKS, cu, cur_new_fail);
@@ -1230,13 +1321,28 @@ static pyl_value conn_exec(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   int rc;
   (void)ab;
   (void)kw;
-  if (c->closed) raise_prog(api, vm, "Cannot operate on a closed database.");
-  if (nargs < 1 || api->type(vm, api->arg(vm, 0)) != PYL_T_STR) api->raise(vm, "_sqlite3: exec(sql)");
+  if (c->closed) {
+    raise_prog(api, vm, "Cannot operate on a closed database.");
+    return PYL_UNDEF;
+  }
+  if (nargs < 1 || api->type(vm, api->arg(vm, 0)) != PYL_T_STR) {
+    api->raise_code(vm, "_sqlite3: exec(sql)");
+    return PYL_UNDEF;
+  }
   sql = api->str_data(vm, api->arg(vm, 0), &n);
-  if (!sql) api->raise(vm, "_sqlite3: exec(sql)");
-  if (n > (size_t)INT_MAX) raise_prog(api, vm, "SQL statement too large");
+  if (!sql) {
+    api->raise_code(vm, "_sqlite3: exec(sql)");
+    return PYL_UNDEF;
+  }
+  if (n > (size_t)INT_MAX) {
+    raise_prog(api, vm, "SQL statement too large");
+    return PYL_UNDEF;
+  }
   rc = exec_sql(c->db, sql, (int)n);
-  if (rc != SQL_OK) raise_sqlite(api, vm, c, rc);
+  if (rc != SQL_OK) {
+    raise_sqlite(api, vm, c, rc);
+    return PYL_UNDEF;
+  }
   return PYL_NONE;
 }
 
@@ -1365,9 +1471,14 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   (void)kw;
   (void)user;
   api_init();
-  if (!g_ok) raise_cls(api, vm, "InterfaceError", g_err[0] ? g_err : "SQLite library not available");
-  if (nargs < 1 || api->type(vm, api->arg(vm, 0)) != PYL_T_STR)
-    api->raise(vm, "_sqlite3: connect(path, timeout, uri)");
+  if (!g_ok) {
+    raise_cls(api, vm, "InterfaceError", g_err[0] ? g_err : "SQLite library not available");
+    return PYL_UNDEF;
+  }
+  if (nargs < 1 || api->type(vm, api->arg(vm, 0)) != PYL_T_STR) {
+    api->raise_code(vm, "_sqlite3: connect(path, timeout, uri)");
+    return PYL_UNDEF;
+  }
   if (nargs >= 2) timeout = api->as_float(vm, api->arg(vm, 1), &ok);
   if (nargs >= 3) {
     int ok2 = 0;
@@ -1375,15 +1486,21 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
     if (ok2 && uri) flags |= SQLITE_OPEN_URI;
   }
   path = api->str_data(vm, api->arg(vm, 0), &plen);
-  if (!path) api->raise(vm, "_sqlite3: connect(path, timeout, uri)");
-  if (strlen(path) != plen)  // open_v2 只认 C 串：嵌入 NUL 会静默改路径（CPython 报 ValueError）
+  if (!path) {
+    api->raise_code(vm, "_sqlite3: connect(path, timeout, uri)");
+    return PYL_UNDEF;
+  }
+  if (strlen(path) != plen) {  // open_v2 只认 C 串：嵌入 NUL 会静默改路径（CPython 报 ValueError）
     raise_builtin(api, vm, "ValueError", "embedded null character");
+    return PYL_UNDEF;
+  }
   rc = g.open_v2(path, &db, flags, NULL);
   if (rc != SQL_OK) {
     const char* msg = db ? g.errmsg(db) : NULL;
     if (!msg) msg = g.errstr ? g.errstr(rc) : "unable to open database file";
     if (db) g.close_v2(db);
     raise_cls(api, vm, exc_class_for(rc & 0xff), msg);
+    return PYL_UNDEF;
   }
   {
     int ms = 0;
@@ -1397,6 +1514,7 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   if (!c) {
     g.close_v2(db);
     raise_builtin(api, vm, "MemoryError", "out of memory");
+    return PYL_UNDEF;
   }
   c->db = db;
   c->refs = 1;

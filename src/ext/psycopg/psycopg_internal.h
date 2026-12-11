@@ -31,21 +31,22 @@ int pg_api_init(void);
 // 要用库的函数入口：库未就绪 → OperationalError(加载失败原因)
 void pg_ensure_lib(const pyl_ApiV1* api, pyl_vm* vm);
 
-// ---- 抛错（均不返回）----
-void pg_raise_builtin(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* fmt, ...)
-    PYL_API_NORETURN;
-void pg_raise_db(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* fmt, ...)
-    PYL_API_NORETURN;
+// ---- 抛错（错误码版：只登记 pending 并返回，调用点必须立即 return）----
+void pg_raise_builtin(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* fmt, ...);
+void pg_raise_db(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* fmt, ...);
 // 用连接上的 PQerrorMessage 抛 OperationalError（libpq 调用失败时的统一出口）
-void pg_raise_conn_error(const pyl_ApiV1* api, pyl_vm* vm, lpq_conn* conn, const char* what)
-    PYL_API_NORETURN;
+void pg_raise_conn_error(const pyl_ApiV1* api, pyl_vm* vm, lpq_conn* conn, const char* what);
 // PQerrorMessage → buf：去掉结尾换行与开头的严重级别前缀（"ERROR:  " 一类）
 void pg_clean_conn_error(const char* em, char* buf, size_t cap);
-void pg_need_version(const pyl_ApiV1* api, pyl_vm* vm, int ver, const char* what) PYL_API_NORETURN;
-// 可选符号 + 版本门控：函数表字段缺失或 libpq 版本不足 → NotSupportedError。api/vm 须在作用域内
+void pg_need_version(const pyl_ApiV1* api, pyl_vm* vm, int ver, const char* what);
+// 可选符号 + 版本门控：函数表字段缺失或 libpq 版本不足 → NotSupportedError。
+// api/vm 须在作用域内；用法限于返回 pyl_value 的函数（失败直接 return PYL_UNDEF）。
 #define PG_REQUIRE(field, ver, what)                                            \
   do {                                                                          \
-    if (!g_pg.field || g_pg_version < (ver)) pg_need_version(api, vm, (ver), what); \
+    if (!g_pg.field || g_pg_version < (ver)) {                                   \
+      pg_need_version(api, vm, (ver), what);                                     \
+      return PYL_UNDEF;                                                          \
+    }                                                                            \
   } while (0)
 
 // ---- 受保护调用（longjmp 时不泄漏资源）----
