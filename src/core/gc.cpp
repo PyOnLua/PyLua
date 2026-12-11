@@ -3613,7 +3613,7 @@ static void gc_immix_ensure(VM& vm) {
   }
   al->fn = &gc_immix_alloc_adapter;
   al->ud = &vm;
-  sp->init(al, initial, max_blocks);
+  sp->init(al, initial, max_blocks, g.immix_chunk_bytes);
   g.immix = sp;
   g.immix_alloc = al;
   g.nrs_bytes = 0;

@@ -58,6 +58,8 @@ enum class ExceptionKind : uint8_t {
 struct HeapConfig {
   uint32_t initial_blocks = 8;
   uint32_t max_blocks = 4096;
+  // BlockArena 区段大小（0 = kBlockArenaChunkBytesDefault；内部归一化到 32 KiB 整数倍）。
+  size_t chunk_bytes = 0;
   size_t large_object_threshold = kLargeObjectThreshold;
   size_t minor_threshold_bytes = 256u * 1024u;
   uint32_t promote_after_minors = kPromoteAfterMinors;
@@ -83,6 +85,7 @@ struct HeapStats {
   size_t young_used = 0;
   size_t young_live = 0;
   size_t young_capacity = 0;
+  size_t young_chunk_bytes = 0;  // 实际生效的 BlockArena 区段大小
   size_t old_bytes = 0;
   size_t roots = 0;
   size_t moved_bytes = 0;

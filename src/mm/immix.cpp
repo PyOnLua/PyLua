@@ -43,7 +43,7 @@ namespace {
 // ===========================================================================
 BlockArena::~BlockArena() { reset(nullptr); }
 
-void BlockArena::reset(Allocator* alloc) noexcept {
+void BlockArena::reset(Allocator* alloc, size_t chunk_bytes) noexcept {
   Chunk* c = chunks_;
   while (c) {
     Chunk* next = c->next;
@@ -55,12 +55,13 @@ void BlockArena::reset(Allocator* alloc) noexcept {
   }
   chunks_ = nullptr;
   alloc_ = alloc;
+  chunk_bytes_ = normalize_chunk_bytes(chunk_bytes);
 }
 
 uint8_t* BlockArena::new_chunk() {
   if (!alloc_ || !alloc_->valid()) return nullptr;
 
-  const size_t bytes = kBlockArenaChunkBytes;
+  const size_t bytes = chunk_bytes_;
   const size_t alloc_bytes = bytes + kBlockBytes;  // 对齐余量
   void* raw = alloc_->alloc(alloc_bytes);
   if (!raw) return nullptr;
@@ -107,9 +108,10 @@ ImmixBlock* BlockArena::block_of(const void* p) const noexcept {
 // ===========================================================================
 ImmixSpace::~ImmixSpace() { destroy(); }
 
-void ImmixSpace::init(Allocator* alloc, uint32_t initial_blocks, uint32_t max_blocks) {
+void ImmixSpace::init(Allocator* alloc, uint32_t initial_blocks, uint32_t max_blocks,
+                      size_t chunk_bytes) {
   destroy();
-  arena_.reset(alloc);
+  arena_.reset(alloc, chunk_bytes);
   max_blocks_ = max_blocks ? max_blocks : 1;
   if (initial_blocks > max_blocks_) initial_blocks = max_blocks_;
   while (block_count_ < initial_blocks) {
@@ -118,7 +120,7 @@ void ImmixSpace::init(Allocator* alloc, uint32_t initial_blocks, uint32_t max_bl
 }
 
 void ImmixSpace::destroy() {
-  arena_.reset(nullptr);
+  arena_.reset(nullptr, arena_.chunk_bytes());
   all_head_ = nullptr;
   free_head_ = nullptr;
   recyclable_head_ = nullptr;
@@ -187,7 +189,7 @@ bool ImmixSpace::grow() {
   uint8_t* base = arena_.new_chunk();
   if (!base) return false;
 
-  uint32_t n = static_cast<uint32_t>(kBlockArenaChunkBlocks);
+  uint32_t n = arena_.chunk_blocks();
   if (block_count_ + n > max_blocks_) n = max_blocks_ - block_count_;
 
   for (uint32_t i = 0; i < n; ++i) {

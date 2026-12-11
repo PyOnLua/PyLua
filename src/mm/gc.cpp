@@ -54,7 +54,7 @@ Heap::Heap(const Allocator& alloc, const HeapConfig& cfg)
 
   roots_.init(&alloc_, 64);
   young_.init(&alloc_, cfg_.initial_blocks ? cfg_.initial_blocks : 8u,
-              cfg_.max_blocks ? cfg_.max_blocks : 4096u);
+              cfg_.max_blocks ? cfg_.max_blocks : 4096u, cfg_.chunk_bytes);
   old_.init(&alloc_);
 
   gray_.reserve(1024);
@@ -672,6 +672,7 @@ HeapStats Heap::stats() const {
   s.young_used = ys.used_bytes;
   s.young_live = ys.live_bytes;
   s.young_capacity = ys.capacity_bytes;
+  s.young_chunk_bytes = young_.chunk_bytes();
   s.old_bytes = old_.bytes();
   s.roots = roots_.size();
   s.moved_bytes = moved_bytes_;
