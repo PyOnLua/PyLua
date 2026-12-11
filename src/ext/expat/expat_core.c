@@ -388,7 +388,7 @@ static pyl_value err_result(const pyl_ApiV1* api, pyl_vm* vm, int code, int line
 // 解析器可用性：回调内 longjmp 越出 XML_Parse 后解析器内部状态不可信（见 f_parse 落点）
 static XML_Parser parser_live(const pyl_ApiV1* api, pyl_vm* vm, ParserObj* po) {
   if (po->poisoned || !po->p) {
-    api->raise_code(vm, "pyexpat: parser is no longer usable after an aborted parse");
+    api->raise(vm, "pyexpat: parser is no longer usable after an aborted parse");
     return 0;
   }
   return po->p;
@@ -457,13 +457,13 @@ static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
   int rc;
   (void)ab; (void)kw;
   if (nargs < 5) {
-    if (nargs < 5) api->raise_code(vm, "pyexpat: parse expects (data, isfinal, handlers, ordered, specified)");
+    if (nargs < 5) api->raise(vm, "pyexpat: parse expects (data, isfinal, handlers, ordered, specified)");
     return PYL_UNDEF;
   }
   parser_live(api, vm, po);
   if (api->pending(vm)) return PYL_UNDEF;
   if (po->in_parse) {
-    api->raise_exception_code(vm, NULL, "ValueError", "cannot parse recursively");
+    api->raise_exception(vm, NULL, "ValueError", "cannot parse recursively");
     return PYL_UNDEF;
   }
   t = api->type(vm, api->arg(vm, 0));
@@ -472,20 +472,20 @@ static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
   else api->raise(vm, "pyexpat: Parse() argument must be str or bytes");
   if (!data) {
     if (len != 0) {
-      if (len != 0) api->raise_code(vm, "pyexpat: bad input buffer");
+      if (len != 0) api->raise(vm, "pyexpat: bad input buffer");
       return PYL_UNDEF;
     }
     data = "";  // 空 bytearray 可能 data==NULL
   }
   if (api->type(vm, api->arg(vm, 2)) != PYL_T_DICT) {
-    api->raise_code(vm, "pyexpat: handlers must be a dict");
+    api->raise(vm, "pyexpat: handlers must be a dict");
     return PYL_UNDEF;
   }
   {
     int ok = 0;
     isfinal = (int)api->as_int(vm, api->arg(vm, 1), &ok);
     if (!ok) {
-      if (!ok) api->raise_code(vm, "pyexpat: isfinal must be int");
+      if (!ok) api->raise(vm, "pyexpat: isfinal must be int");
       return PYL_UNDEF;
     }
     ok = 0;
@@ -496,7 +496,7 @@ static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
     if (!ok) specified = 0;
   }
   if (len > 0x7FFFFFFFu) {
-    if (len > 0x7FFFFFFFu) api->raise_code(vm, "pyexpat: input too large");
+    if (len > 0x7FFFFFFFu) api->raise(vm, "pyexpat: input too large");
     return PYL_UNDEF;
   }
   // PYL_T_BYTES 同时覆盖 bytes 与可变 bytearray：回调里脚本可清空/扩容后者，而 XML_Parse
@@ -504,7 +504,7 @@ static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
   if (len) {
     copy = (char*)malloc(len);
     if (!copy) {
-      if (!copy) api->raise_code(vm, "pyexpat: out of memory");
+      if (!copy) api->raise(vm, "pyexpat: out of memory");
       return PYL_UNDEF;
     }
     memcpy(copy, data, len);
@@ -545,7 +545,7 @@ static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
       XML_ParserFree(po->p);
       po->p = NULL;
       po->poisoned = 1;
-      api->raise_value_code(vm, e);
+      api->raise_value(vm, e);
       return PYL_UNDEF;
     }
     rc = w.rc;
@@ -583,18 +583,18 @@ static pyl_value f_set_base(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
   parser_live(api, vm, po);
   if (api->pending(vm)) return PYL_UNDEF;
   if (nargs < 1) {
-    if (nargs < 1) api->raise_code(vm, "pyexpat: set_base expects str");
+    if (nargs < 1) api->raise(vm, "pyexpat: set_base expects str");
     return PYL_UNDEF;
   }
   s = api->str_data(vm, api->arg(vm, 0), &n);
   if (!s) {
-    if (!s) api->raise_code(vm, "pyexpat: set_base expects str");
+    if (!s) api->raise(vm, "pyexpat: set_base expects str");
     return PYL_UNDEF;
   }
   free(po->base);
   po->base = (char*)malloc(n + 1);
   if (!po->base) {
-    if (!po->base) api->raise_code(vm, "pyexpat: out of memory");
+    if (!po->base) api->raise(vm, "pyexpat: out of memory");
     return PYL_UNDEF;
   }
   memcpy(po->base, s, n);
@@ -622,12 +622,12 @@ static pyl_value f_set_param(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   parser_live(api, vm, po);
   if (api->pending(vm)) return PYL_UNDEF;
   if (nargs < 1) {
-    if (nargs < 1) api->raise_code(vm, "pyexpat: set_param_entity_parsing expects int");
+    if (nargs < 1) api->raise(vm, "pyexpat: set_param_entity_parsing expects int");
     return PYL_UNDEF;
   }
   v = (int)api->as_int(vm, api->arg(vm, 0), &ok);
   if (!ok) {
-    if (!ok) api->raise_code(vm, "pyexpat: set_param_entity_parsing expects int");
+    if (!ok) api->raise(vm, "pyexpat: set_param_entity_parsing expects int");
     return PYL_UNDEF;
   }
   XML_SetParamEntityParsing(po->p, (enum XML_ParamEntityParsing)v);
@@ -742,7 +742,7 @@ static pyl_value new_object_protected(const pyl_ApiV1* api, pyl_vm* vm, const py
   pyl_value e = PYL_NONE;
   if (api->pcall_native(vm, new_obj_cb, &r, &e)) {
     if (on_fail) on_fail(self);
-    api->raise_value_code(vm, e);
+    api->raise_value(vm, e);
     return PYL_UNDEF;
   }
   return r.box;
@@ -763,7 +763,7 @@ static pyl_value f_new_parser(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
       const char* s = api->str_data(vm, api->arg(vm, 0), &n);
       if (s && n < sizeof enc) { memcpy(enc, s, n); enc[n] = 0; encp = enc; }
     } else if (api->type(vm, api->arg(vm, 0)) != PYL_T_NONE) {
-      api->raise_code(vm, "pyexpat: encoding must be str or None");
+      api->raise(vm, "pyexpat: encoding must be str or None");
       return PYL_UNDEF;
     }
   }
@@ -772,19 +772,19 @@ static pyl_value f_new_parser(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
       size_t n = 0;
       const char* s = api->str_data(vm, api->arg(vm, 1), &n);
       if (!s || n != 1) {
-        if (!s || n != 1) api->raise_code(vm, "pyexpat: namespace_separator must be one char");
+        if (!s || n != 1) api->raise(vm, "pyexpat: namespace_separator must be one char");
         return PYL_UNDEF;
       }
       sep[0] = s[0];
       sepp = sep;
     } else if (api->type(vm, api->arg(vm, 1)) != PYL_T_NONE) {
-      api->raise_code(vm, "pyexpat: namespace_separator must be str or None");
+      api->raise(vm, "pyexpat: namespace_separator must be str or None");
       return PYL_UNDEF;
     }
   }
   p = sepp ? XML_ParserCreateNS(encp, (XML_Char)sepp[0]) : XML_ParserCreate(encp);
   if (!p) {
-    if (!p) api->raise_code(vm, "pyexpat: cannot create parser");
+    if (!p) api->raise(vm, "pyexpat: cannot create parser");
     return PYL_UNDEF;
   }
   // 事件 handler 不在此注册：f_parse 每次按 handlers 字典 apply_handlers（按需注册）。
@@ -792,7 +792,7 @@ static pyl_value f_new_parser(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   po = (ParserObj*)calloc(1, sizeof *po);
   if (!po) {
     XML_ParserFree(p);
-    api->raise_code(vm, "pyexpat: out of memory");
+    api->raise(vm, "pyexpat: out of memory");
     return PYL_UNDEF;
   }
   po->p = p;

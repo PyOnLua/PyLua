@@ -12,16 +12,20 @@
 // + 通用 8 槽（self_value/find_global/pcall_kw/kwargs/repr_value/isinstance/plugin_self/type_name）；
 // 同版本表尾再追加 1 槽 aio_watch_cb（就绪回调，无需脚本侧消费者）。
 // pyl_obj_hooks 不变。v1–v5 布局与旧插件行为零变更。
+// v9：`raise` / `raise_value` / `raise_exception` 改为**非抛出**（只登记待抛异常并返回
+//   PYL_UNDEF），配套表尾新增 `pending` 查询。C 帧因此总是正常返回，宿主在边界统一重抛；
+//   插件必须在 raise* 之后立即 return，助手函数打 pending 后由调用方用 `pending` 早退。
+//   这是不兼容变更：v8 及更早的 .pil 按旧语义（noreturn）编译，必须重编。
 // v8：pyl_value 改为“立即数或句柄”，允许 GC 在 native/插件执行期搬迁：
 //   · 对象值一律经 per-VM 句柄表；句柄是 GC 根，搬迁时就地更新，C 局部/结构体里的句柄不会悬垂；
 //   · 临时句柄属于当前 native/插件调用帧，跨调用保存必须 handle_retain_slot 升级为持久句柄；
 //   · 持久句柄用 handle_release 释放（插件对象在 free/清理钩子里释放自己的字段）；
 //   · roots_* 保留为 no-op（句柄本身已是根），旧调用点可继续编译。
 // 布局不再做 struct_size 逐字段探测；旧 .pil 必须按本头重编。
-#define PYL_ABI_VERSION 8
-// 兼容下限：v8 起 pyl_value 改为"立即数或句柄"（旧值语义不兼容），v1–v7 的 .pil 必须按本头
-// 重编，不得加载。loadlib/import 的版本探测统一按 [MIN, VERSION] 闭区间放行。
-#define PYL_ABI_MIN_VERSION 8
+#define PYL_ABI_VERSION 9
+// 兼容下限：v9 的 raise* 语义与 v8 不兼容（noreturn → 登记 pending 后返回），v1–v8 的 .pil
+// 必须按本头重编，不得加载。loadlib/import 的版本探测统一按 [MIN, VERSION] 闭区间放行。
+#define PYL_ABI_MIN_VERSION 9
 
 // 就绪位（aio_watch / aio_watch_cb 的 mask）
 #define PYL_AIO_READ     1u
@@ -177,7 +181,9 @@ struct pyl_ApiV1 {
 
   // —— 调用与抛错 ——
   pyl_value (*pcall)(pyl_vm*, pyl_value fn, const pyl_value* args, int n, int* err);
-  void (*raise)(pyl_vm*, const char* fmt, ...) PYL_API_NORETURN;  // 主动抛 RuntimeError（noreturn）
+  // v9：登记 RuntimeError(fmt) 并返回 PYL_UNDEF，**不抛**。调用方必须立即 return；
+  // 宿主在 ext_trampoline / 钩子分发 / pcall·pcall_native 落点统一重抛。
+  pyl_value (*raise)(pyl_vm*, const char* fmt, ...);
 
 // ---- 生命周期（跨重入调用持值时的临时根） ----
 // v7：临时根只走协程根栈（roots_mark/roots_push/roots_release，见表尾）；
@@ -185,7 +191,7 @@ struct pyl_ApiV1 {
 // 不再有 VM 级持久 pin 表。
 
 // ---- v2 表尾追加 ----
-  void (*raise_value)(pyl_vm*, pyl_value exc) PYL_API_NORETURN;
+  pyl_value (*raise_value)(pyl_vm*, pyl_value exc);  // v9：登记已有异常实例后返回（非抛出）
   pyl_value (*new_int_u64)(pyl_vm*, uint64_t);    // u64 全正域：≤INT64_MAX 同 new_int
   uint64_t (*as_int_u64)(pyl_vm*, pyl_value, int* ok);  // int48/bool/Int64 直取
 
@@ -207,10 +213,10 @@ struct pyl_ApiV1 {
   // 查找失败或不是异常类 → *err=1、返回 PYL_NONE。
   pyl_value (*new_exception)(pyl_vm*, const char* module, const char* cls,
                              const char* msg, int* err);
-  // 查找并抛出异常（noreturn）；查找失败回落 RuntimeError(msg)。
-  // 异常是 longjmp：会穿过插件 C 栈帧——调用点必须已释放 C 资源，或整段用 pcall_native。
-  void (*raise_exception)(pyl_vm*, const char* module, const char* cls,
-                          const char* msg) PYL_API_NORETURN;
+  // 按 模块.类名 构造异常并登记 pending，返回 PYL_UNDEF（v9：非抛出）；查找失败回落
+  // RuntimeError(msg)。调用方必须立即 return。
+  pyl_value (*raise_exception)(pyl_vm*, const char* module, const char* cls,
+                               const char* msg);
   // 写屏障：增量 major 期间插件把脚本值写入 self 后调用（内部 gc_barrier_value）。
   // 分代 minor 由带 mark 钩子的 OLD 插件强制重扫兜底；无 mark 的 self 仍禁持 pyl_value。
   void (*barrier)(pyl_vm*, pyl_value v);
@@ -323,20 +329,10 @@ struct pyl_ApiV1 {
   uint32_t  (*temp_mark)(pyl_vm*);
   void      (*temp_release)(pyl_vm*, uint32_t mark);
 
-  // ---- v9 预备（尾加 4 槽）：错误码版 raise（非抛出） ----
-  // 登记 pending 后返回 PYL_UNDEF；调用方必须立即 return。C 帧正常返回后由
-  // ext_trampoline / 钩子分发点 / pcall_native 落点在 C++ 侧重抛。全部内置插件
-  // 迁移完成后，`raise` / `raise_value` 本身改为同语义并升 PYL_ABI_VERSION=9。
-  // ⚠ 旧 host 的表没有这四槽：使用它的插件须与本 host 同源构建。
-  pyl_value (*raise_code)(pyl_vm*, const char* fmt, ...);
-  pyl_value (*raise_value_code)(pyl_vm*, pyl_value exc);
-  // 是否已有待重抛的 pending 异常（错误码版 raise 之后为真）。C 侧助手函数打 pending
-  // 后返回哨兵，调用方用本槽统一早退；宿主边界负责重抛。
+  // ---- v9 表尾追加（1 槽）：pending 异常查询 ----
+  // raise* 登记后为真。C 侧助手函数打 pending 后返回哨兵，调用方用本槽统一早退；
+  // 宿主边界负责重抛（见头文件顶部 v9 说明）。
   int (*pending)(pyl_vm*);
-  // raise_exception 的错误码版：按 模块.类名 构造并登记 pending（查找失败回落
-  // RuntimeError），不抛。调用方拿到 PYL_UNDEF 后必须立即 return。
-  pyl_value (*raise_exception_code)(pyl_vm*, const char* module, const char* cls,
-                                    const char* msg);
 };
 
 #ifdef __cplusplus

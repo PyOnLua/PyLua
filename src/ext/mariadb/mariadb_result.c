@@ -182,7 +182,7 @@ static pyl_value res_fetch_row(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
   out = res_fetch_one(api, vm, r, madb_rowtype_arg(api, vm, nargs, 0),
                       nargs >= 2 ? api->arg(vm, 1) : PYL_NONE, &err);
   if (out == PYL_UNDEF) {
-    api->raise_value_code(vm, err);
+    api->raise_value(vm, err);
     return PYL_UNDEF;
   }
   return out;
@@ -211,7 +211,7 @@ static pyl_value res_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
     pyl_value row = res_fetch_one(api, vm, r, rowtype, named_cls, &err);
     if (row == PYL_NONE) break;
     if (row == PYL_UNDEF) {
-      api->raise_value_code(vm, err);
+      api->raise_value(vm, err);
       return PYL_UNDEF;
     }
     // list_push 只扩容不产 safepoint；row 从返回到入表之间没有 GC 点，无需逐行挂根。

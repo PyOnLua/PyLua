@@ -17,21 +17,33 @@ int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 static pyl_value f_add(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                        int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 2) api->raise(vm, "add expects 2 args");
+  if (nargs != 2) {
+    if (nargs != 2) api->raise(vm, "add expects 2 args");
+    return PYL_UNDEF;
+  }
   int ok1 = 0, ok2 = 0;
   long long a = api->as_int(vm, api->arg(vm, 0), &ok1);
   double b = api->as_float(vm, api->arg(vm, 1), &ok2);
-  if (!ok1 || !ok2) api->raise(vm, "add expects numbers");
+  if (!ok1 || !ok2) {
+    if (!ok1 || !ok2) api->raise(vm, "add expects numbers");
+    return PYL_UNDEF;
+  }
   return api->new_int(vm, (long long)(a + b));
 }
 
 static pyl_value f_greet(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                          int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "greet expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "greet expects 1 arg");
+    return PYL_UNDEF;
+  }
   size_t n = 0;
   const char* name = api->str_data(vm, api->arg(vm, 0), &n);
-  if (!name || n > 200) api->raise(vm, "greet expects a short str");
+  if (!name || n > 200) {
+    if (!name || n > 200) api->raise(vm, "greet expects a short str");
+    return PYL_UNDEF;
+  }
   char buf[256];  // str 拼接标准做法：C buffer + 一次 new_str（非 api 能力）
   int w = snprintf(buf, sizeof buf, "hello, %.*s!", (int)n, name);
   return api->new_str(vm, buf, (size_t)w);
@@ -40,10 +52,16 @@ static pyl_value f_greet(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_sum_bytes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "sum_bytes expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "sum_bytes expects 1 arg");
+    return PYL_UNDEF;
+  }
   size_t n = 0;
   const unsigned char* p = (const unsigned char*)api->bytes_data(vm, api->arg(vm, 0), &n);
-  if (!p) api->raise(vm, "sum_bytes expects bytes");
+  if (!p) {
+    if (!p) api->raise(vm, "sum_bytes expects bytes");
+    return PYL_UNDEF;
+  }
   long long s = 0;
   for (size_t i = 0; i < n; i++) s += p[i];
   return api->new_int(vm, s);
@@ -54,7 +72,10 @@ static pyl_value f_make_list(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   (void)ab; (void)kw; (void)user;
   int ok = 0;
   long long n = api->as_int(vm, api->arg(vm, 0), &ok);
-  if (!ok || n < 0 || n > 100000) api->raise(vm, "make_list expects 0..100000");
+  if (!ok || n < 0 || n > 100000) {
+    if (!ok || n < 0 || n > 100000) api->raise(vm, "make_list expects 0..100000");
+    return PYL_UNDEF;
+  }
   pyl_value l = api->new_list(vm);
   for (long long i = 0; i < n; i++)
     api->list_push(vm, l, api->new_int(vm, i));
@@ -77,27 +98,42 @@ static pyl_value f_kwtag(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_truthy(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                           int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "truthy expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "truthy expects 1 arg");
+    return PYL_UNDEF;
+  }
   int err = 0;
   int t = api->truth(vm, api->arg(vm, 0), &err);
-  if (err) api->raise(vm, "truthy: __bool__ raised");
+  if (err) {
+    if (err) api->raise(vm, "truthy: __bool__ raised");
+    return PYL_UNDEF;
+  }
   return t ? PYL_TRUE : PYL_FALSE;
 }
 
 static pyl_value f_length(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                           int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "length expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "length expects 1 arg");
+    return PYL_UNDEF;
+  }
   int err = 0;
   int64_t n = api->len(vm, api->arg(vm, 0), &err);
-  if (err) api->raise(vm, "length: no len()");
+  if (err) {
+    if (err) api->raise(vm, "length: no len()");
+    return PYL_UNDEF;
+  }
   return api->new_int(vm, (long long)n);
 }
 
 static pyl_value f_get_at(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                           int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 2) api->raise(vm, "get_at expects 2 args");
+  if (nargs != 2) {
+    if (nargs != 2) api->raise(vm, "get_at expects 2 args");
+    return PYL_UNDEF;
+  }
   int err = 0;
   pyl_value out = api->getitem(vm, api->arg(vm, 0), api->arg(vm, 1), &err);
   return err ? PYL_NONE : out;  // err 统一映射 None（门禁脚本断言两态）
@@ -106,7 +142,10 @@ static pyl_value f_get_at(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_set_at(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                           int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 3) api->raise(vm, "set_at expects 3 args");
+  if (nargs != 3) {
+    if (nargs != 3) api->raise(vm, "set_at expects 3 args");
+    return PYL_UNDEF;
+  }
   int err = 0;
   api->setitem(vm, api->arg(vm, 0), api->arg(vm, 1), api->arg(vm, 2), &err);
   return err ? PYL_FALSE : PYL_TRUE;
@@ -115,10 +154,16 @@ static pyl_value f_set_at(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_fetch(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                          int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 2) api->raise(vm, "fetch expects 2 args");
+  if (nargs != 2) {
+    if (nargs != 2) api->raise(vm, "fetch expects 2 args");
+    return PYL_UNDEF;
+  }
   size_t n = 0;
   const char* name = api->str_data(vm, api->arg(vm, 1), &n);
-  if (!name || n >= 128) api->raise(vm, "fetch expects short name");
+  if (!name || n >= 128) {
+    if (!name || n >= 128) api->raise(vm, "fetch expects short name");
+    return PYL_UNDEF;
+  }
   char buf[128];
   memcpy(buf, name, n);
   buf[n] = 0;  // getattr 收 C 串（str_data 非 NUL 结尾——拷贝定界）
@@ -130,10 +175,16 @@ static pyl_value f_fetch(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_write_attr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                               int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 3) api->raise(vm, "write_attr expects 3 args");
+  if (nargs != 3) {
+    if (nargs != 3) api->raise(vm, "write_attr expects 3 args");
+    return PYL_UNDEF;
+  }
   size_t n = 0;
   const char* name = api->str_data(vm, api->arg(vm, 1), &n);
-  if (!name || n >= 128) api->raise(vm, "write_attr expects short name");
+  if (!name || n >= 128) {
+    if (!name || n >= 128) api->raise(vm, "write_attr expects short name");
+    return PYL_UNDEF;
+  }
   char buf[128];
   memcpy(buf, name, n);
   buf[n] = 0;
@@ -145,7 +196,10 @@ static pyl_value f_write_attr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_call_fn(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                            int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 2) api->raise(vm, "call_fn expects 2 args");
+  if (nargs != 2) {
+    if (nargs != 2) api->raise(vm, "call_fn expects 2 args");
+    return PYL_UNDEF;
+  }
   pyl_value args[1];
   args[0] = api->arg(vm, 1);
   int err = 0;
@@ -156,7 +210,8 @@ static pyl_value f_call_fn(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_raise_demo(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                               int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw; (void)user;
-  api->raise(vm, "boom from plugin");  // noreturn
+  api->raise(vm, "boom from plugin");  // v9：登记 pending 后返回
+  return PYL_UNDEF;
   return PYL_NONE;  // 不可达
 }
 
@@ -167,7 +222,10 @@ static pyl_value f_raise_demo(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_probe_after_error(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                      int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 2) api->raise(vm, "probe_after_error expects 2 args");
+  if (nargs != 2) {
+    if (nargs != 2) api->raise(vm, "probe_after_error expects 2 args");
+    return PYL_UNDEF;
+  }
   pyl_value args[1];
   args[0] = api->arg(vm, 1);
   int err = 0;
@@ -185,7 +243,10 @@ static pyl_value f_probe_after_error(const pyl_ApiV1* api, pyl_vm* vm, uint32_t 
 static pyl_value f_typeof_of(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "typeof_of expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "typeof_of expects 1 arg");
+    return PYL_UNDEF;
+  }
   return api->new_int(vm, api->type(vm, api->arg(vm, 0)));
 }
 
@@ -194,7 +255,10 @@ static pyl_value f_typeof_of(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_err_reuse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 2) api->raise(vm, "err_reuse expects 2 args");
+  if (nargs != 2) {
+    if (nargs != 2) api->raise(vm, "err_reuse expects 2 args");
+    return PYL_UNDEF;
+  }
   pyl_value obj = api->arg(vm, 0);
   pyl_value seq = api->arg(vm, 1);
   int err = 0;
@@ -254,7 +318,10 @@ static pyl_value f_make(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                         int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw; (void)user;
   Counter* c = (Counter*)malloc(sizeof(Counter));
-  if (!c) api->raise(vm, "make: out of memory");
+  if (!c) {
+    if (!c) api->raise(vm, "make: out of memory");
+    return PYL_UNDEF;
+  }
   c->n = 0;
   g_created++;
   return api->new_object(vm, &g_counter_hooks, c);
@@ -275,7 +342,10 @@ static pyl_value f_churn(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   (void)ab; (void)kw; (void)user;
   int ok = 0;
   long long n = api->as_int(vm, api->arg(vm, 0), &ok);
-  if (!ok || n < 0 || n > 200000) api->raise(vm, "churn expects 0..200000");
+  if (!ok || n < 0 || n > 200000) {
+    if (!ok || n < 0 || n > 200000) api->raise(vm, "churn expects 0..200000");
+    return PYL_UNDEF;
+  }
   long long total = 0;
   for (long long i = 0; i < n; i++) {
     uint32_t rf = api->roots_mark(vm);
@@ -302,17 +372,26 @@ static pyl_value f_u64_max(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_u64_bits(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                             int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "u64_bits expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "u64_bits expects 1 arg");
+    return PYL_UNDEF;
+  }
   int ok = 0;
   long long lo = api->as_int(vm, api->arg(vm, 0), &ok);
-  if (!ok || lo < 0 || lo > 0xFFFFFFFFll) api->raise(vm, "u64_bits expects uint32 payload");
+  if (!ok || lo < 0 || lo > 0xFFFFFFFFll) {
+    if (!ok || lo < 0 || lo > 0xFFFFFFFFll) api->raise(vm, "u64_bits expects uint32 payload");
+    return PYL_UNDEF;
+  }
   return api->new_int_u64(vm, 0x8000000000000000ull | (uint64_t)(uint32_t)lo);
 }
 
 static pyl_value f_as_int_ok(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                              int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "as_int_ok expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "as_int_ok expects 1 arg");
+    return PYL_UNDEF;
+  }
   int ok = 0;
   api->as_int(vm, api->arg(vm, 0), &ok);  // bigint 超域应 ok=0（契约复核）
   return ok ? PYL_TRUE : PYL_FALSE;
@@ -321,18 +400,28 @@ static pyl_value f_as_int_ok(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_raise_value(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "raise_value expects 1 arg");
-  api->raise_value(vm, api->arg(vm, 0));  // v2：抛既有异常对象（noreturn）
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "raise_value expects 1 arg");
+    return PYL_UNDEF;
+  }
+  api->raise_value(vm, api->arg(vm, 0));  // v2：抛既有异常对象（v9 起非抛出）
+  return PYL_UNDEF;
   return PYL_NONE;  // 不可达
 }
 
 static pyl_value f_u64_echo(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                             int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "u64_echo expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "u64_echo expects 1 arg");
+    return PYL_UNDEF;
+  }
   int ok = 0;
   uint64_t u = api->as_int_u64(vm, api->arg(vm, 0), &ok);  // v2：bigint 正域读回
-  if (!ok) api->raise(vm, "u64_echo: not a u64 value");
+  if (!ok) {
+    if (!ok) api->raise(vm, "u64_echo: not a u64 value");
+    return PYL_UNDEF;
+  }
   return api->new_int_u64(vm, u ^ 0x5A5A5A5A5A5A5A5Aull);
 }
 
@@ -356,16 +445,25 @@ static pyl_value f_v5_tuple(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
 static pyl_value f_v5_set(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                           pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 2) api->raise(vm, "v5_set expects (items, frozen)");
+  if (nargs != 2) {
+    if (nargs != 2) api->raise(vm, "v5_set expects (items, frozen)");
+    return PYL_UNDEF;
+  }
   pyl_value items = api->arg(vm, 0);
   int ok = 0;
   long long frozen = api->as_int(vm, api->arg(vm, 1), &ok);
   if (!ok) frozen = 0;
   int err = 0;
   int64_t n = api->len(vm, items, &err);
-  if (err || n < 0 || n > 100000) api->raise(vm, "v5_set expects a sequence");
+  if (err || n < 0 || n > 100000) {
+    if (err || n < 0 || n > 100000) api->raise(vm, "v5_set expects a sequence");
+    return PYL_UNDEF;
+  }
   pyl_value* vals = (pyl_value*)malloc(sizeof(pyl_value) * (size_t)(n ? n : 1));
-  if (!vals) api->raise(vm, "v5_set: out of memory");
+  if (!vals) {
+    if (!vals) api->raise(vm, "v5_set: out of memory");
+    return PYL_UNDEF;
+  }
   for (int64_t i = 0; i < n; i++) {
     int e2 = 0;
     vals[i] = api->getitem(vm, items, api->new_int(vm, i), &e2);
@@ -390,7 +488,10 @@ static void copy_arg_str(const pyl_ApiV1* api, pyl_vm* vm, int i, char* buf, siz
 static pyl_value f_v5_exception(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                                 pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 3) api->raise(vm, "v5_exception expects (module, cls, msg)");
+  if (nargs != 3) {
+    if (nargs != 3) api->raise(vm, "v5_exception expects (module, cls, msg)");
+    return PYL_UNDEF;
+  }
   char mod[64], cls[64], msg[256];
   copy_arg_str(api, vm, 0, mod, sizeof mod);
   copy_arg_str(api, vm, 1, cls, sizeof cls);
@@ -404,19 +505,26 @@ static pyl_value f_v5_exception(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
 static pyl_value f_v5_raise(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                             pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 3) api->raise(vm, "v5_raise expects (module, cls, msg)");
+  if (nargs != 3) {
+    if (nargs != 3) api->raise(vm, "v5_raise expects (module, cls, msg)");
+    return PYL_UNDEF;
+  }
   char mod[64], cls[64], msg[256];
   copy_arg_str(api, vm, 0, mod, sizeof mod);
   copy_arg_str(api, vm, 1, cls, sizeof cls);
   copy_arg_str(api, vm, 2, msg, sizeof msg);
-  api->raise_exception(vm, mod, cls, msg);  // noreturn
+  api->raise_exception(vm, mod, cls, msg);  // v9：登记 pending 后返回
+  return PYL_UNDEF;
   return PYL_NONE;
 }
 
 static pyl_value f_v5_barrier(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                               pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "v5_barrier expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "v5_barrier expects 1 arg");
+    return PYL_UNDEF;
+  }
   api->barrier(vm, api->arg(vm, 0));
   return PYL_NONE;
 }
@@ -425,7 +533,10 @@ static pyl_value f_v5_barrier(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
 static pyl_value f_v5_iter_count(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                                  pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "v5_iter_count expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "v5_iter_count expects 1 arg");
+    return PYL_UNDEF;
+  }
   int err = 0;
   pyl_value it = api->getiter(vm, api->arg(vm, 0), &err);
   if (err) return api->new_int(vm, -1);
@@ -438,6 +549,7 @@ static pyl_value f_v5_iter_count(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     int r = api->iternext(vm, it, &v, &err);
     if (r < 0) {  // 迭代出错：重抛（longjmp 落点会回退根水位）
       api->raise_value(vm, v);
+      return PYL_UNDEF;
     }
     if (r == 0) break;
     n++;
@@ -454,7 +566,10 @@ static pyl_value f_v5_iter_count(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
 static pyl_value f_v5_iter_errok(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                                  pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "v5_iter_errok expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "v5_iter_errok expects 1 arg");
+    return PYL_UNDEF;
+  }
   int err = 0;
   pyl_value it = api->getiter(vm, api->arg(vm, 0), &err);
   if (err) return PYL_FALSE;
@@ -517,7 +632,10 @@ static pyl_value f_v5_seq(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
                           pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw; (void)user;
   Seq* s = (Seq*)malloc(sizeof(Seq));
-  if (!s) api->raise(vm, "v5_seq: out of memory");
+  if (!s) {
+    if (!s) api->raise(vm, "v5_seq: out of memory");
+    return PYL_UNDEF;
+  }
   s->pos = 0;
   return api->new_object(vm, &g_seq_hooks, s);
 }
@@ -534,8 +652,10 @@ static pyl_value calc_call(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   for (int i = 0; i < nargs; i++) {
     int ok = 0;
     long long v = api->as_int(vm, api->arg(vm, i), &ok);
-    if (!ok)
+    if (!ok) {
       api->raise_exception(vm, "builtins", "TypeError", "calc expects int args");
+      return PYL_UNDEF;
+    }
     s += v;
   }
   // call 钩子内 kwarg 读取（宿主调用期设置 ext_kw）
@@ -543,8 +663,10 @@ static pyl_value calc_call(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   if (extra != PYL_UNDEF) {
     int ok = 0;
     long long ev = api->as_int(vm, extra, &ok);
-    if (!ok)
+    if (!ok) {
       api->raise_exception(vm, "builtins", "TypeError", "calc extra= expects int");
+      return PYL_UNDEF;
+    }
     s += ev;
   }
   return api->new_int(vm, s);
@@ -568,7 +690,10 @@ static pyl_value f_v5_calc(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   long long base = 0;
   if (nargs >= 1) base = api->as_int(vm, api->arg(vm, 0), &ok);
   Calc* c = (Calc*)malloc(sizeof(Calc));
-  if (!c) api->raise(vm, "v5_calc: out of memory");
+  if (!c) {
+    if (!c) api->raise(vm, "v5_calc: out of memory");
+    return PYL_UNDEF;
+  }
   c->base = ok ? base : 0;
   return api->new_object(vm, &g_calc_hooks, c);
 }
@@ -606,7 +731,10 @@ static pyl_value f_v5_attrs(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
                             pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw; (void)user;
   AttrBox* a = (AttrBox*)malloc(sizeof(AttrBox));
-  if (!a) api->raise(vm, "v5_attrs: out of memory");
+  if (!a) {
+    if (!a) api->raise(vm, "v5_attrs: out of memory");
+    return PYL_UNDEF;
+  }
   a->native = 7;
   return api->new_object(vm, &g_attrs_hooks, a);
 }
@@ -630,7 +758,10 @@ static pyl_value markbox_set(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
                              pyl_kw* kw, void* user) {
   (void)ab; (void)kw;
   MarkBox* m = (MarkBox*)user;
-  if (nargs != 1) api->raise(vm, "markbox.set expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "markbox.set expects 1 arg");
+    return PYL_UNDEF;
+  }
   if (m->has && m->api) m->api->handle_release(m->vm, m->held);  // 覆盖前释放旧持久句柄
   m->held = api->arg(vm, 0);
   m->has = 1;
@@ -663,7 +794,10 @@ static pyl_value f_v5_mark(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
                            pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw; (void)user;
   MarkBox* m = (MarkBox*)malloc(sizeof(MarkBox));
-  if (!m) api->raise(vm, "v5_mark: out of memory");
+  if (!m) {
+    if (!m) api->raise(vm, "v5_mark: out of memory");
+    return PYL_UNDEF;
+  }
   m->held = PYL_NONE;
   m->has = 0;
   m->api = NULL;
@@ -719,37 +853,55 @@ static pyl_value f_v6_slots(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_v6_watch(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                             int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 3) api->raise(vm, "v6_watch expects (fd, mask, token)");
+  if (nargs != 3) {
+    if (nargs != 3) api->raise(vm, "v6_watch expects (fd, mask, token)");
+    return PYL_UNDEF;
+  }
   int o1 = 0, o2 = 0, o3 = 0;
   long long fd = api->as_int(vm, api->arg(vm, 0), &o1);
   long long mask = api->as_int(vm, api->arg(vm, 1), &o2);
   long long tok = api->as_int(vm, api->arg(vm, 2), &o3);
-  if (!o1 || !o2 || !o3) api->raise(vm, "v6_watch: int args required");
+  if (!o1 || !o2 || !o3) {
+    if (!o1 || !o2 || !o3) api->raise(vm, "v6_watch: int args required");
+    return PYL_UNDEF;
+  }
   return api->new_int(vm, api->aio_watch(vm, NULL, (int)fd, (uint32_t)mask, tok, 0));
 }
 
 static pyl_value f_v6_watch_flags(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                   int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 4) api->raise(vm, "v6_watch_flags expects (fd, mask, token, flags)");
+  if (nargs != 4) {
+    if (nargs != 4) api->raise(vm, "v6_watch_flags expects (fd, mask, token, flags)");
+    return PYL_UNDEF;
+  }
   int o1 = 0, o2 = 0, o3 = 0, o4 = 0;
   long long fd = api->as_int(vm, api->arg(vm, 0), &o1);
   long long mask = api->as_int(vm, api->arg(vm, 1), &o2);
   long long tok = api->as_int(vm, api->arg(vm, 2), &o3);
   long long fl = api->as_int(vm, api->arg(vm, 3), &o4);
-  if (!o1 || !o2 || !o3 || !o4) api->raise(vm, "v6_watch_flags: int args required");
+  if (!o1 || !o2 || !o3 || !o4) {
+    if (!o1 || !o2 || !o3 || !o4) api->raise(vm, "v6_watch_flags: int args required");
+    return PYL_UNDEF;
+  }
   return api->new_int(vm, api->aio_watch(vm, NULL, (int)fd, (uint32_t)mask, tok, (uint32_t)fl));
 }
 
 static pyl_value f_v6_unwatch(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                               int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 3) api->raise(vm, "v6_unwatch expects (fd, mask, token)");
+  if (nargs != 3) {
+    if (nargs != 3) api->raise(vm, "v6_unwatch expects (fd, mask, token)");
+    return PYL_UNDEF;
+  }
   int o1 = 0, o2 = 0, o3 = 0;
   long long fd = api->as_int(vm, api->arg(vm, 0), &o1);
   long long mask = api->as_int(vm, api->arg(vm, 1), &o2);
   long long tok = api->as_int(vm, api->arg(vm, 2), &o3);
-  if (!o1 || !o2 || !o3) api->raise(vm, "v6_unwatch: int args required");
+  if (!o1 || !o2 || !o3) {
+    if (!o1 || !o2 || !o3) api->raise(vm, "v6_unwatch: int args required");
+    return PYL_UNDEF;
+  }
   return api->new_int(vm, api->aio_unwatch(vm, NULL, (int)fd, (uint32_t)mask, tok));
 }
 
@@ -774,7 +926,10 @@ static pyl_value f_v6_selfbox(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                               int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw; (void)user;
   SelfBox* b = (SelfBox*)malloc(sizeof(SelfBox));
-  if (!b) api->raise(vm, "v6_selfbox: out of memory");
+  if (!b) {
+    if (!b) api->raise(vm, "v6_selfbox: out of memory");
+    return PYL_UNDEF;
+  }
   return api->new_object(vm, &g_selfbox_hooks, b);
 }
 static pyl_value f_v6_self_outside(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
@@ -785,7 +940,10 @@ static pyl_value f_v6_self_outside(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab
 static pyl_value f_v6_is_mine(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                               int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "v6_is_mine expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "v6_is_mine expects 1 arg");
+    return PYL_UNDEF;
+  }
   void* out = NULL;
   int rc = api->plugin_self(vm, api->arg(vm, 0), &g_selfbox_hooks, &out);
   return rc && out ? PYL_TRUE : PYL_FALSE;
@@ -794,15 +952,24 @@ static pyl_value f_v6_is_mine(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_v6_find(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                            int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 2) api->raise(vm, "v6_find expects (module, name)");
+  if (nargs != 2) {
+    if (nargs != 2) api->raise(vm, "v6_find expects (module, name)");
+    return PYL_UNDEF;
+  }
   size_t mn = 0, nn = 0;
   const char* m = api->str_data(vm, api->arg(vm, 0), &mn);
   size_t nn2 = 0;
   const char* n = api->str_data(vm, api->arg(vm, 1), &nn2);
   (void)nn;
-  if (!m || !n) api->raise(vm, "v6_find expects str args");
+  if (!m || !n) {
+    if (!m || !n) api->raise(vm, "v6_find expects str args");
+    return PYL_UNDEF;
+  }
   char mod[128], name[128];
-  if (mn >= sizeof mod || nn2 >= sizeof name) api->raise(vm, "v6_find: name too long");
+  if (mn >= sizeof mod || nn2 >= sizeof name) {
+    if (mn >= sizeof mod || nn2 >= sizeof name) api->raise(vm, "v6_find: name too long");
+    return PYL_UNDEF;
+  }
   memcpy(mod, m, mn); mod[mn] = 0;
   memcpy(name, n, nn2); name[nn2] = 0;
   int err = 0;
@@ -819,7 +986,10 @@ static pyl_value f_v6_kwargs(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_v6_call_kw(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                               int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 2) api->raise(vm, "v6_call_kw expects (fn, kwdict)");
+  if (nargs != 2) {
+    if (nargs != 2) api->raise(vm, "v6_call_kw expects (fn, kwdict)");
+    return PYL_UNDEF;
+  }
   int err = 0;
   pyl_value r = api->pcall_kw(vm, api->arg(vm, 0), NULL, 0, api->arg(vm, 1), &err);
   if (err) return r;  // 异常对象照原样回给脚本（测试只走成功分支）
@@ -829,7 +999,10 @@ static pyl_value f_v6_call_kw(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_v6_repr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                            int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "v6_repr expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "v6_repr expects 1 arg");
+    return PYL_UNDEF;
+  }
   int err = 0;
   pyl_value r = api->repr_value(vm, api->arg(vm, 0), &err);
   if (err) return api->new_str(vm, "<err>", 5);
@@ -839,17 +1012,26 @@ static pyl_value f_v6_repr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_v6_isinstance(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                  int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 2) api->raise(vm, "v6_isinstance expects (value, cls)");
+  if (nargs != 2) {
+    if (nargs != 2) api->raise(vm, "v6_isinstance expects (value, cls)");
+    return PYL_UNDEF;
+  }
   int err = 0;
   int rc = api->isinstance(vm, api->arg(vm, 0), api->arg(vm, 1), &err);
-  if (err) api->raise(vm, "isinstance failed");
+  if (err) {
+    if (err) api->raise(vm, "isinstance failed");
+    return PYL_UNDEF;
+  }
   return rc ? PYL_TRUE : PYL_FALSE;
 }
 
 static pyl_value f_v6_type_name(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                 int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "v6_type_name expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "v6_type_name expects 1 arg");
+    return PYL_UNDEF;
+  }
   const char* n = api->type_name(vm, api->arg(vm, 0));
   if (!n) n = "?";
   return api->new_str(vm, n, strlen(n));
@@ -931,7 +1113,10 @@ static pyl_value postprobe_setcb(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                  int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw;
   PostProbe* p = (PostProbe*)user;
-  if (nargs != 1) api->raise(vm, "set_cb expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "set_cb expects 1 arg");
+    return 0;
+  }
   p->cb = api->arg(vm, 0);
   p->has = 1;
   p->api = api;
@@ -944,17 +1129,27 @@ static pyl_value postprobe_post(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                 int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw;
   PostProbe* p = (PostProbe*)user;
-  if (nargs != 1) api->raise(vm, "post_after expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "post_after expects 1 arg");
+    return 0;
+  }
   int ok = 0;
   long long ms = api->as_int(vm, api->arg(vm, 0), &ok);
-  if (!ok || ms < 0 || ms > 60000) api->raise(vm, "post_after expects 0..60000 ms");
+  if (!ok || ms < 0 || ms > 60000) {
+    if (!ok || ms < 0 || ms > 60000) api->raise(vm, "post_after expects 0..60000 ms");
+    return 0;
+  }
   void* h = api->aio_warm(vm);
-  if (!h) api->raise(vm, "post_after: aio_warm failed");
+  if (!h) {
+    if (!h) api->raise(vm, "post_after: aio_warm failed");
+    return 0;
+  }
   api->aio_wake_ref(h);
   PostJob* j = (PostJob*)malloc(sizeof(PostJob));
   if (!j) {
     api->aio_wake_unref(h);
     api->raise(vm, "post_after: out of memory");
+    return 0;
   }
   j->api = api;
   j->handle = h;
@@ -966,6 +1161,7 @@ static pyl_value postprobe_post(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     api->aio_wake_unref(h);
     free(j);
     api->raise(vm, "post_after: CreateThread failed");
+    return 0;
   }
   CloseHandle(th);
 #else
@@ -974,6 +1170,7 @@ static pyl_value postprobe_post(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     api->aio_wake_unref(h);
     free(j);
     api->raise(vm, "post_after: pthread_create failed");
+    return 0;
   }
   pthread_detach(th);
 #endif
@@ -984,12 +1181,18 @@ static pyl_value postprobe_watch(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                  int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw;
   PostProbe* p = (PostProbe*)user;
-  if (nargs != 3) api->raise(vm, "watch expects (fd, mask, token)");
+  if (nargs != 3) {
+    if (nargs != 3) api->raise(vm, "watch expects (fd, mask, token)");
+    return 0;
+  }
   int o1 = 0, o2 = 0, o3 = 0;
   long long fd = api->as_int(vm, api->arg(vm, 0), &o1);
   long long mask = api->as_int(vm, api->arg(vm, 1), &o2);
   long long tok = api->as_int(vm, api->arg(vm, 2), &o3);
-  if (!o1 || !o2 || !o3) api->raise(vm, "watch: int args required");
+  if (!o1 || !o2 || !o3) {
+    if (!o1 || !o2 || !o3) api->raise(vm, "watch: int args required");
+    return 0;
+  }
   return api->new_int(vm, api->aio_watch(vm, p, (int)fd, (uint32_t)mask, tok, 0));
 }
 
@@ -998,11 +1201,17 @@ static pyl_value postprobe_arm(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw;
   PostProbe* p = (PostProbe*)user;
-  if (nargs != 2) api->raise(vm, "arm expects (fd, token)");
+  if (nargs != 2) {
+    if (nargs != 2) api->raise(vm, "arm expects (fd, token)");
+    return 0;
+  }
   int o1 = 0, o2 = 0;
   long long fd = api->as_int(vm, api->arg(vm, 0), &o1);
   long long tok = api->as_int(vm, api->arg(vm, 1), &o2);
-  if (!o1 || !o2) api->raise(vm, "arm: int args required");
+  if (!o1 || !o2) {
+    if (!o1 || !o2) api->raise(vm, "arm: int args required");
+    return 0;
+  }
   return api->new_int(vm, api->aio_watch_cb(vm, p, (int)fd, PYL_AIO_READ, tok, 0,
                                             watch_fire_cb, p));
 }
@@ -1030,7 +1239,10 @@ static pyl_value f_v6_probe(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                             int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw; (void)user;
   PostProbe* p = (PostProbe*)malloc(sizeof(PostProbe));
-  if (!p) api->raise(vm, "v6_probe: out of memory");
+  if (!p) {
+    if (!p) api->raise(vm, "v6_probe: out of memory");
+    return 0;
+  }
   p->cb = PYL_NONE;
   p->has = 0;
   p->posts = 0;
@@ -1064,17 +1276,26 @@ static pyl_value f_roots_levels(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 static pyl_value f_roots_hold(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                               int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 2) api->raise(vm, "roots_hold expects (n, fn)");
+  if (nargs != 2) {
+    if (nargs != 2) api->raise(vm, "roots_hold expects (n, fn)");
+    return 0;
+  }
   int ok = 0;
   long long n = api->as_int(vm, api->arg(vm, 0), &ok);
-  if (!ok || n < 0 || n > 100000) api->raise(vm, "roots_hold expects 0..100000");
+  if (!ok || n < 0 || n > 100000) {
+    if (!ok || n < 0 || n > 100000) api->raise(vm, "roots_hold expects 0..100000");
+    return 0;
+  }
   uint32_t rf = api->roots_mark(vm);
   pyl_value l = api->new_list(vm);
   api->roots_push(vm, l);
   for (long long i = 0; i < n; i++) api->list_push(vm, l, api->new_int(vm, i));
   int err = 0;
   pyl_value r = api->pcall(vm, api->arg(vm, 1), NULL, 0, &err);
-  if (err) api->raise_value(vm, r);
+  if (err) {
+    if (err) api->raise_value(vm, r);
+    return 0;
+  }
   int64_t got = api->len(vm, l, &err);
   api->roots_release(vm, rf);
   return api->new_int(vm, got);
@@ -1106,7 +1327,7 @@ static int roots_raise_cb(pyl_vm* vm, void* ud) {
   c->m0 = c->api->roots_mark(vm);
   c->api->roots_push(vm, c->api->new_list(vm));
   c->api->roots_push(vm, c->api->new_int(vm, 5));
-  c->api->raise(vm, "roots boom");  // noreturn → longjmp 到 pcall_native 落点
+  c->api->raise(vm, "roots boom");  // v9：登记 pending；本回调返回后落点重抛
   return 0;
 }
 

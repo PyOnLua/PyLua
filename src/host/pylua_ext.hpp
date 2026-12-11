@@ -104,7 +104,7 @@ using RootFrame = RootScope;
 // 基于 ABI v5 的 getiter / iternext 槽。语义对齐宿主 IterGuard：
 //   · 构造即 api->getiter；失败 → ok()==false（err 被吞，不抛）
 //   · next() 触发脚本 __next__（可重入 + GC），迭代器与当前元素都保活
-//   · 迭代过程出错（*err=1）→ 以 api->raise_value 重新抛出（longjmp）
+//   · 迭代过程出错（*err=1）→ 调 api->raise_value 登记 pending 并返回 PYL_UNDEF（v9 非抛出）
 // v8 句柄模型：临时句柄整帧存活，长循环会累积——next() 每轮与析构均
 // temp_release 释放此前产物；**要把元素返回/跨轮保留，先 api->handle_retain(v)**。
 class IterGuard {
@@ -151,7 +151,10 @@ class IterGuard {
     }
     int err = 0;
     int r = api_->iternext(vm_, it_, out, &err);
-    if (r < 0) api_->raise_value(vm_, *out);  // noreturn
+    if (r < 0) {
+      api_->raise_value(vm_, *out);  // v9：只登记 pending
+      return false;                  // 调用方随后用 api->pending(vm) 早退
+    }
     if (r == 0) return false;
     if (!v8_) {
       // 元素根换值：先截回元素 mark，再压入本轮产物（仍保持 LIFO）
@@ -240,9 +243,10 @@ class CxxGuard {
 // ============================================================================
 // 长期纪律（与 docs/插件C++封装.md 一致）
 // ============================================================================
-// 1) longjmp：api->raise / raise_value / raise_exception 以及插件钩子内出错都是
-//    longjmp，会跳过本头件所有守卫的析构（根栈由外层调度循环的落点按水位恢复回收）。
-//    需要"抛错时释放 C 资源"时，把整段放进 api->pcall_native，在其落点内清理后再重抛。
+// 1) v9 起 api->raise / raise_value / raise_exception 只登记待抛异常并返回（非抛出），
+//    C 帧正常返回、守卫析构照常执行；调用点必须紧跟 return，助手失败后用
+//    api->pending(vm) 早退。需要把一段原生代码的 OOM/脚本异常限制在落点内时仍可用
+//    api->pcall_native。
 // 2) 这些薄封装只是宿主工具的等价物，不注册宿主清理链；不要在 pcall_native 落点之外
 //    依赖它们替代 C 资源管理。
 // 3) 插件编译建议 -fno-exceptions -fno-rtti，与宿主边界纪律一致；标准库容器在

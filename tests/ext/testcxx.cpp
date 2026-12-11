@@ -24,16 +24,24 @@ using pylua::Value;
 pyl_value f_sum_iter(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                      pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "sum_iter expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "sum_iter expects 1 arg");
+    return 0;
+  }
   IterGuard ig(api, vm, api->arg(vm, 0));
-  if (!ig.ok())
+  if (!ig.ok()) {
     api->raise_exception(vm, "builtins", "TypeError", "sum_iter: object is not iterable");
+    return 0;
+  }
   long long sum = 0, n = 0;
   Value v;
   while (ig.next(&v)) {
     int ok = 0;
     long long x = api->as_int(vm, v, &ok);
-    if (!ok) api->raise(vm, "sum_iter: non-int element");
+    if (!ok) {
+      if (!ok) api->raise(vm, "sum_iter: non-int element");
+      return 0;
+    }
     sum += x;
     n++;
   }
@@ -44,7 +52,10 @@ pyl_value f_sum_iter(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
 pyl_value f_first(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                   pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "first expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "first expects 1 arg");
+    return 0;
+  }
   IterGuard ig(api, vm, api->arg(vm, 0));
   if (!ig.ok()) return PYL_NONE;
   Value v;
@@ -58,7 +69,10 @@ pyl_value f_roots_sum(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
   (void)ab; (void)kw; (void)user;
   int ok = 0;
   long long n = nargs >= 1 ? api->as_int(vm, api->arg(vm, 0), &ok) : 0;
-  if (!ok || n < 0 || n > 100000) api->raise(vm, "roots_sum expects 0..100000");
+  if (!ok || n < 0 || n > 100000) {
+    if (!ok || n < 0 || n > 100000) api->raise(vm, "roots_sum expects 0..100000");
+    return 0;
+  }
   RootScope roots(api, vm);
   Value l = roots.keep(api->new_list(vm));  // 跨下面的分配/读回保活
   for (long long i = 0; i < n; i++) api->list_push(vm, l, api->new_int(vm, i));
@@ -78,12 +92,21 @@ pyl_value f_roots_sum(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
 pyl_value f_buf_reverse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                         pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "buf_reverse expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "buf_reverse expects 1 arg");
+    return 0;
+  }
   size_t n = 0;
   const char* s = api->str_data(vm, api->arg(vm, 0), &n);
-  if (!s) api->raise(vm, "buf_reverse expects str");
+  if (!s) {
+    if (!s) api->raise(vm, "buf_reverse expects str");
+    return 0;
+  }
   RawBufOwner owner((char*)malloc(n ? n : 1));
-  if (!owner.p) api->raise(vm, "buf_reverse: out of memory");
+  if (!owner.p) {
+    if (!owner.p) api->raise(vm, "buf_reverse: out of memory");
+    return 0;
+  }
   for (size_t i = 0; i < n; i++) owner.p[i] = s[n - 1 - i];
   return api->new_str(vm, owner.p, n);  // 宿主复制；owner 随后 free
 }
@@ -92,7 +115,10 @@ pyl_value f_buf_reverse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
 pyl_value f_rebind_scan(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                         pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 1) api->raise(vm, "rebind_scan expects 1 arg");
+  if (nargs != 1) {
+    if (nargs != 1) api->raise(vm, "rebind_scan expects 1 arg");
+    return 0;
+  }
   int err = 0;
   Value it = api->getiter(vm, api->arg(vm, 0), &err);
   if (err) return api->new_int(vm, -1);
@@ -103,7 +129,10 @@ pyl_value f_rebind_scan(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
     Value v = PYL_NONE;
     err = 0;
     int r = api->iternext(vm, it, &v, &err);
-    if (r < 0) api->raise_value(vm, v);  // 迭代出错：重抛
+    if (r < 0) {
+      if (r < 0) api->raise_value(vm, v);  // 迭代出错：重抛
+      return 0;
+    }
     if (r == 0) break;
     pe.rebind(v);  // 换值不换槽：脚本侧对元素的 __eq__/__hash__ 重入也保活
     n++;
@@ -125,7 +154,10 @@ pyl_value f_guard_probe(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
   Probe* p = new (store) Probe{41};
   {
     CxxGuard<Probe> guard(p);  // 出作用域调用 ~Probe()
-    if (guard->v != 41) api->raise(vm, "guard_probe: bad object");
+    if (guard->v != 41) {
+      if (guard->v != 41) api->raise(vm, "guard_probe: bad object");
+      return 0;
+    }
   }
   return api->new_int(vm, g_probe_dtor);
 }
@@ -134,7 +166,10 @@ pyl_value f_guard_probe(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
 pyl_value f_byte_len_probe(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                            pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
-  if (nargs != 2) api->raise(vm, "byte_len_probe expects (text, other)");
+  if (nargs != 2) {
+    if (nargs != 2) api->raise(vm, "byte_len_probe expects (text, other)");
+    return 0;
+  }
   int e1 = 0, e2 = 0;
   int64_t n1 = api->byte_len(vm, api->arg(vm, 0), &e1);
   int64_t n2 = api->byte_len(vm, api->arg(vm, 1), &e2);

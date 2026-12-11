@@ -447,7 +447,7 @@ pyl_value madb_description(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fi
   d.out = PYL_NONE;
   if (api->pcall_native(vm, desc_build_cb, &d, &e)) {
     if (heap) free(cols);
-    api->raise_value_code(vm, e);
+    api->raise_value(vm, e);
     return PYL_UNDEF;
   }
   if (heap) free(cols);
@@ -526,7 +526,7 @@ static pyl_value col_tuple(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fi
   r.out = PYL_NONE;
   if (api->pcall_native(vm, col_build_cb, &r, &e)) {
     if (heap) free(v);
-    api->raise_value_code(vm, e);
+    api->raise_value(vm, e);
     return PYL_UNDEF;
   }
   if (heap) free(v);
@@ -635,7 +635,7 @@ pyl_value madb_build_row(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fiel
       *perr = e;
       return PYL_UNDEF;
     }
-    api->raise_value_code(vm, e);
+    api->raise_value(vm, e);
     return 0;
   }
   if (heap) free(v);

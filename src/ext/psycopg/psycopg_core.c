@@ -317,7 +317,7 @@ void pg_raise_builtin(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const c
   va_start(ap, fmt);
   format_into(buf, sizeof buf, fmt, ap);
   va_end(ap);
-  api->raise_exception_code(vm, "builtins", cls, buf);
+  api->raise_exception(vm, "builtins", cls, buf);
   return;
 }
 
@@ -327,7 +327,7 @@ void pg_raise_db(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* 
   va_start(ap, fmt);
   format_into(buf, sizeof buf, fmt, ap);
   va_end(ap);
-  api->raise_exception_code(vm, PG_EXC_MODULE, cls, buf);
+  api->raise_exception(vm, PG_EXC_MODULE, cls, buf);
   return;
 }
 
@@ -371,7 +371,7 @@ void pg_raise_conn_error(const pyl_ApiV1* api, pyl_vm* vm, lpq_conn* conn, const
 void pg_need_version(const pyl_ApiV1* api, pyl_vm* vm, int ver, const char* what) {
   char buf[160];
   snprintf(buf, sizeof buf, "%s requires libpq >= %d", what, ver / 10000);
-  api->raise_exception_code(vm, PG_EXC_MODULE, "NotSupportedError", buf);
+  api->raise_exception(vm, PG_EXC_MODULE, "NotSupportedError", buf);
   return;
 }
 
@@ -410,7 +410,7 @@ pyl_value pg_new_object(const pyl_ApiV1* api, pyl_vm* vm, const pyl_obj_hooks* h
   x.box = PYL_NONE;
   if (api->pcall_native(vm, new_obj_cb, &x, &e)) {
     if (on_fail) on_fail(self);
-    api->raise_value_code(vm, e);
+    api->raise_value(vm, e);
     return PYL_UNDEF;
   }
   return x.box;
@@ -421,7 +421,7 @@ void pg_guard(const pyl_ApiV1* api, pyl_vm* vm, pyl_pcall_native_fn fn, void* ud
   pyl_value e = PYL_NONE;
   if (api->pcall_native(vm, fn, ud, &e)) {
     if (cleanup) cleanup(ud);
-    api->raise_value_code(vm, e);
+    api->raise_value(vm, e);
     return;
   }
 }

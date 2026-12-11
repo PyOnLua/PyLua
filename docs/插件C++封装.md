@@ -5,7 +5,7 @@
 - 纯头文件，C++11 起可用；建议与宿主同一纪律编译：`-fno-exceptions -fno-rtti`。
 - 全部实现只走公共 ABI：`roots_mark/roots_push/roots_release/getiter/iternext/raise_value`。
 - **ABI v8 起 `roots_*` 为 no-op**（`pyl_value` 是句柄，句柄本身即根）：本头件的 `PinGuard`/`RootScope`/`RootFrame` 仍可编译、仍保持原有的配对语义，但不再产生额外的根；跨调用持久化改用 `handle_retain_slot` / `handle_release`（§9）。
-- **不接入宿主的 longjmp 清理链**——异常路径的纪律见 §7。
+- **不接入宿主的异常清理链**——异常路径的纪律见 §7。
 
 ---
 
@@ -88,7 +88,7 @@ while (ig.next(&v)) {           // 触发脚本 __next__；迭代器与当前元
 | `pyl_value getiter(vm, v, int* err)` | 成功返回迭代器；`*err=1` → 不可迭代（原异常被吞，返回 `PYL_NONE`） |
 | `int iternext(vm, it, Value* out, int* err)` | `1` = 产出；`0` = 耗尽；`-1` = 出错（`*err=1`，`*out` 为异常对象） |
 
-- 需要"不抛、按错误返回"时直接调槽（保护式）；需要迭代错误穿透到脚本时用 `IterGuard`（它会 `raise_value`）。
+- 需要"不抛、按错误返回"时直接调槽（保护式）；需要迭代错误穿透到脚本时用 `IterGuard`（它调 `raise_value` 登记 pending 并返回）。
 - 迭代器与当前元素是插件 C 局部的值：v8 下它们是句柄，调用帧内稳定；跨调用/结构体持有用 `handle_retain_slot`。`IterGuard` 内部仍按旧根作用域配对（v8 为 no-op），手写循环可参考 `tests/ext/testcxx.cpp` 的 `rebind_scan`。
 
 ## 5. RawBufOwner — malloc 缓冲属主
@@ -122,8 +122,8 @@ pylua::CxxGuard<State> guard(st);   // 出作用域调用 st->~State()
 
 ## 7. 长期纪律（必读）
 
-1. **longjmp 会跳过所有守卫析构**。`api->raise` / `raise_value` / `raise_exception` 以及宿主在钩子内报错（TypeError/KeyError/AttributeError）都是 longjmp；v8 下临时句柄由外层调度循环的落点按句柄帧水位统一截断（不再有根栈水位），但 `free`/`~T()`/`handle_release` 不会自动执行。
-2. 需要在抛错路径释放 `malloc`/句柄/锁时，把整段包进 `api->pcall_native`：其落点内做清理，再 `raise_value` 重抛。
+1. **v9 起 `api->raise` / `raise_value` / `raise_exception` 不再抛**：只登记待抛异常并返回 `PYL_UNDEF`，异常由宿主边界在 C++ 侧重抛。因此 C 帧总是正常返回——调用点必须紧跟 `return`，编译器才能看见作用域出口（`free`/`~T()`/`handle_release` 照常执行）。
+2. 助手函数打 pending 后返回哨兵时，调用方用 `api->pending(vm)` 早退（见 `插件开发.md` §2.2）；需要把一段原生代码的 OOM/脚本异常限制在落点内时仍可用 `api->pcall_native`。
 3. 守卫不是宿主清理链的替代：它们只解决"正常作用域退出"与"根水位配对"。
 4. 插件编译建议 `-fno-exceptions -fno-rtti`（与宿主边界一致）。`-fno-exceptions` 下标准库容器 OOM 的行为是 abort，不是 `MemoryError`；本头件不用容器（根作用域走宿主根栈）。
 5. 插件对象 `self` 若要持脚本值，必须提供 `mark_slots`（或旧 `mark`）并在写入后 `api->barrier(v)`；守卫不替代 mark。
