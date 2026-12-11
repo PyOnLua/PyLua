@@ -19,8 +19,12 @@
 // v8：pyl_value 改为“立即数或句柄”，允许 GC 在 native/插件执行期搬迁：
 //   · 对象值一律经 per-VM 句柄表；句柄是 GC 根，搬迁时就地更新，C 局部/结构体里的句柄不会悬垂；
 //   · 临时句柄属于当前 native/插件调用帧，跨调用保存必须 handle_retain_slot 升级为持久句柄；
-//   · 持久句柄用 handle_release 释放（插件对象在 free/清理钩子里释放自己的字段）；
+//   · 持久句柄是所有权引用：handle_retain/handle_retain_slot 每成功取得一份所有权，
+//     就必须配对一次 handle_release；引用计数归零才回收槽（句柄即可继续复用该 token 共享访问）；
 //   · roots_* 保留为 no-op（句柄本身已是根），旧调用点可继续编译。
+// v9 开发期修订（未对外发布，版本号仍为 9，旧 .pil 必须按本头重编）：
+//   句柄表项增加 refs 引用计数；句柄载荷改为 [47] perm | [46:30] 17-bit 代际 | [29:0] 30-bit 槽号，
+//   配合引用计数关闭“共享句柄被单方 release 失效”和热槽 ABA（活句柄期间槽不复用）。
 // 布局不再做 struct_size 逐字段探测；旧 .pil 必须按本头重编。
 #define PYL_ABI_VERSION 9
 // 兼容下限：v9 的 raise* 语义与 v8 不兼容（noreturn → 登记 pending 后返回），v1–v8 的 .pil
@@ -45,9 +49,10 @@
 extern "C" {
 #endif
 
-// ABI v8 不透明值（64 位）：立即数（None/True/False/int48/double）或 GC 句柄。
+// ABI v9 不透明值（64 位）：立即数（None/True/False/int48/double）或 GC 句柄。
 // 单例常量为固定位模式，可直接 == 比较；对象值不要自行解址，只经 API 使用。
 // 句柄在所属调用帧内稳定（GC 搬迁会更新表项），跨调用保存先 handle_retain_slot。
+// 句柄载荷不许插件自行解析：[47] perm | [46:30] 17-bit 代际 | [29:0] 30-bit 槽号。
 typedef uint64_t pyl_value;
 typedef struct pyl_vm pyl_vm;   // 虚拟机（不透明，api 首参）
 typedef struct pyl_kw  pyl_kw;  // 关键字参数表（不透明，仅经 kwarg 读取）
@@ -301,12 +306,15 @@ struct pyl_ApiV1 {
   void     (*roots_push)(pyl_vm*, pyl_value);
   void     (*roots_release)(pyl_vm*, uint32_t);
 
-  // ---- v8：句柄生命周期（roots_* 保留为 no-op；句柄本身即根） ----
-  // 把当前帧的临时句柄升级为持久句柄；立即数/已持久原样返回。持久句柄需 release。
+  // ---- v8/v9：句柄生命周期（roots_* 保留为 no-op；句柄本身即根） ----
+  // 取得一份持久所有权：临时句柄 → 新建持久槽（refs=1）；已是持久句柄 → 就地 refs++。
+  // 无论哪种，成功返回后都必须配对一次 handle_release（同一 token 可由多方共享）。
   pyl_value (*handle_retain)(pyl_vm*, pyl_value);
-  // 就地升级槽：字段赋值后调用；返回 1 = 发生了升级。
+  // 就地取得一份槽所有权：临时句柄 → 升级为持久（refs=1，返回 1）；
+  // 已是持久句柄 → 校验后 refs++（返回 0）。两种情况都需为该槽配对一次 handle_release。
   int       (*handle_retain_slot)(pyl_vm*, pyl_value*);
-  // 释放持久句柄（临时句柄无需释放，帧返回自动作废；release 临时句柄也安全）。
+  // 释放一份持久所有权；refs 归零才真正回收槽并推进代际。
+  // 临时句柄无需释放（帧返回自动作废；release 临时句柄安全且无副作用）。
   void      (*handle_release)(pyl_vm*, pyl_value);
   // 解码后比较对象身份（跨搬迁有效）；不是句柄位比较。
   int       (*handle_same)(pyl_vm*, pyl_value, pyl_value);

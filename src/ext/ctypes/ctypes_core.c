@@ -107,6 +107,8 @@ typedef struct CtCifEnt {
 } CtCifEnt;
 
 typedef struct {
+  const struct pyl_ApiV1* api;  // 析构期释放 clo_roots 持久句柄
+  pyl_vm* vm;
   pyl_value clo_roots;
   uint32_t* clo_free;
   uint32_t clo_free_n;
@@ -147,6 +149,10 @@ static void ct_state_free(void* p) {
   // ffi_call 窗内延迟释放的闭包：VM 析构时 c_call_depth 必为 0，先排空再释放状态，
   // 否则这些 CtClo + ffi_closure 永久泄漏（它们已不在 GC 盒里，没人再调 free 钩子）。
   ct_clo_drain_dead(st);
+  // clo_roots 由 handle_retain_slot 升级为持久句柄（refs=1）：本模块只在 VM 生命周期内
+  // 持有它，析构时必须配对 release。状态回调先于 abi_handles_destroy 执行，表仍有效。
+  if (st->api && st->vm && st->clo_roots != PYL_NONE && st->clo_roots != 0)
+    st->api->handle_release(st->vm, st->clo_roots);
   free(st->cif_cache);
   free(st->clo_free);
   free(st);
@@ -2009,6 +2015,8 @@ pyl_value pyl_module__ctypes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
         api->raise(vm, "_ctypes: out of memory");
         return PYL_UNDEF;
       }
+      st->api = api;
+      st->vm = vm;
       if (api->vm_state_set(vm, &ct_state_key, st, ct_state_free) != 0) {
         free(st);
         api->raise(vm, "_ctypes: cannot register VM state");
