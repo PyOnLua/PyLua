@@ -198,3 +198,16 @@ eng.set_gc_nursery_auto(true);
 - 缩容/关闭可能长期 `deferred`（存活集大于目标或 nursery 一直非空），这是“运行态优先”的预期行为。
 - `PYLUA_GC_NURSERY_KB=0` 的语义是“请求关闭”（软），不是“使用默认值”。
 - 本页参数只影响 GC 调度与 semispace 尺寸，不改变对象模型、根协议或 ABI。
+
+## 10. Immix 年轻代（实验，opt-in）
+
+`PYLUA_IMMIX=1` 时年轻代切换为 Immix（Block 32 KiB / Line 128 B），semispace 参数不再影响 Immix 空间；`nrs_target` 仍决定 Immix 的 Block 上限（`cap / 32 KiB`）。
+
+| 配置项 | 环境变量 | 默认 | 夹紧 |
+|---|---|---|---|
+| BlockArena 区段大小 | `PYLUA_IMMIX_CHUNK`（KiB） | 4 MiB | 64 KiB–16 MiB，向下取整到 32 KiB 整数倍 |
+
+- 区段只决定“每次向分配器申请多少”，不是年轻代总上限；Immix 按需增长，实际驻留 ≈ 已增长 Block 数 × 32 KiB（单个区段内部可能有余量）。
+- 区段大小在 Immix 空间创建时固定，之后不再变化；小堆建议 64–256 KiB，大堆再放大以摊薄分配器调用。
+- `PYLUA_IMMIX_CHUNK=0` 或未设置 = 4 MiB；非法/超范围值被夹紧而非报错。
+- 该开关不改变对象布局与 ABI，只影响 Immix 扩块粒度。

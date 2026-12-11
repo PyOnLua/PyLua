@@ -741,6 +741,7 @@ struct GC {
   uint8_t immix_mode;            // 配置请求（env/默认）
   uint8_t immix_pin_overflow;    // 保守 pin 表 OOM：本轮禁止搬迁
   uint8_t immix_no_copy;         // 本轮原址标记（MoveFreeze/no_move）
+  size_t immix_chunk_bytes;      // BlockArena 区段大小（0=默认 4 MiB；PYLUA_IMMIX_CHUNK，KiB）
   uint32_t nrs_moved;            // 累计复制到 to-space 次数
   uint32_t nrs_promoted;         // 累计晋升次数
   GCObject** gray; uint32_t gray_n, gray_cap;

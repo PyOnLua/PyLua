@@ -230,6 +230,42 @@ int main() {
                 st.blocks_total, st.minor_count, st.major_count);
   }
 
+  // 7) BlockArena 区段大小可配置：归一化（夹紧/向下取整 32 KiB）并在分配中生效。
+  {
+    Allocator alloc = default_allocator();
+    ImmixSpace sp;
+    sp.init(&alloc, 1, 8, 128 * 1024);  // 128 KiB = 4 Block
+    assert(sp.chunk_bytes() == 128 * 1024);
+    assert(sp.chunk_blocks() == 4);
+    assert(sp.capacity_bytes() >= kBlockBytes);
+
+    ImmixSpace sp2;
+    sp2.init(&alloc, 1, 8, 100 * 1024);  // 非整数倍 → 向下取整到 96 KiB（3 Block）
+    assert(sp2.chunk_bytes() == 96 * 1024);
+    assert(sp2.chunk_blocks() == 3);
+
+    ImmixSpace sp3;
+    sp3.init(&alloc, 1, 8, 1);  // 过小 → 夹紧到下限（64 KiB）
+    assert(sp3.chunk_bytes() == kBlockArenaChunkBytesMin);
+    assert(sp3.chunk_blocks() == 2);
+
+    HeapConfig cfg;
+    cfg.initial_blocks = 1;
+    cfg.max_blocks = 64;
+    cfg.chunk_bytes = 256 * 1024;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    Root<Box> root(heap, static_cast<Box*>(nullptr));
+    for (int i = 0; i < 64; ++i) {
+      root.set(static_cast<Box*>(v_ptr(make_box(heap, VAL_NONE))));
+    }
+    heap.collect_minor(false);
+    assert(heap.stats().young_chunk_bytes == 256 * 1024);
+    std::printf("chunk ok: %zu / %u blocks\n", heap.stats().young_chunk_bytes,
+                static_cast<unsigned>(heap.stats().young_capacity / kBlockBytes));
+  }
+
   std::printf("mm smoke: all ok\n");
   return 0;
 }

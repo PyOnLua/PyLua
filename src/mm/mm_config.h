@@ -51,9 +51,20 @@ inline constexpr size_t kLargeObjectThreshold = 8u * 1024u;
 // 年龄：第 1 次 minor 后 = survival；第 2 次 minor 前尝试晋升。
 inline constexpr uint32_t kPromoteAfterMinors = 2;
 
-// BlockArena 向分配器申请的区段大小（必须 32 KiB 对齐切块）。
-inline constexpr size_t kBlockArenaChunkBytes = 4u * 1024u * 1024u;
-inline constexpr size_t kBlockArenaChunkBlocks = kBlockArenaChunkBytes / kBlockBytes;
+// BlockArena 向分配器申请的区段大小（必须由整数个 32 KiB Block 组成）。
+// 运行期可配置（VM: PYLUA_IMMIX_CHUNK，单位 KiB）；下列为默认值与夹紧区间。
+inline constexpr size_t kBlockArenaChunkBytesDefault = 4u * 1024u * 1024u;
+inline constexpr size_t kBlockArenaChunkBytesMin = 64u * 1024u;
+inline constexpr size_t kBlockArenaChunkBytesMax = 16u * 1024u * 1024u;
+inline constexpr size_t kBlockArenaChunkBlocks = kBlockArenaChunkBytesDefault / kBlockBytes;
+
+// 归一化区段大小：0 = 用默认值；否则向下取整到 kBlockBytes 的整数倍并夹紧到 [Min, Max]。
+[[nodiscard]] inline constexpr size_t normalize_chunk_bytes(size_t bytes) noexcept {
+  if (bytes == 0) return kBlockArenaChunkBytesDefault;
+  if (bytes < kBlockArenaChunkBytesMin) bytes = kBlockArenaChunkBytesMin;
+  if (bytes > kBlockArenaChunkBytesMax) bytes = kBlockArenaChunkBytesMax;
+  return bytes - (bytes % kBlockBytes);
+}
 
 // 类型描述表容量（新 VM 的 TypeTag 映射到 0..kTypeCount-1）。
 inline constexpr uint32_t kTypeCount = 64;
@@ -70,7 +81,9 @@ inline constexpr uint32_t kNoRootIndex = 0xFFFFFFFFu;
 inline constexpr uint32_t kNoSlot = kNoRootIndex;
 
 static_assert((kBlockBytes % kLineBytes) == 0, "Block 必须由整数条 Line 组成");
-static_assert((kBlockArenaChunkBytes % kBlockBytes) == 0, "区段必须由整数个 Block 组成");
+static_assert((kBlockArenaChunkBytesDefault % kBlockBytes) == 0, "区段默认值必须由整数个 Block 组成");
+static_assert((kBlockArenaChunkBytesMin % kBlockBytes) == 0, "区段下限必须由整数个 Block 组成");
+static_assert((kBlockArenaChunkBytesMax % kBlockBytes) == 0, "区段上限必须由整数个 Block 组成");
 static_assert(kBlockHeaderBytes <= kBlockBytes / 4, "Block 头部过大");
 static_assert((kObjectAlign % sizeof(void*)) == 0, "对象对齐不得小于指针宽度");
 static_assert(kLargeObjectThreshold <= kMaxSmallObjectBytes, "大对象阈值必须落在 Block 内");

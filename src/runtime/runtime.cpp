@@ -3861,6 +3861,14 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   const char* immix = getenv("PYLUA_IMMIX");
   if (immix && immix[0] == '1' && !vm->gc.no_move) vm->gc.immix_mode = 1;
   {
+    // Immix 区段大小（KiB；64–16384，向下取整到 32 KiB 的整数倍；0/缺省=4 MiB）
+    const char* ck = getenv("PYLUA_IMMIX_CHUNK");
+    if (ck && ck[0]) {
+      long v = atol(ck);
+      if (v > 0) vm->gc.immix_chunk_bytes = (size_t)v * 1024;
+    }
+  }
+  {
     // semispace 尺寸（KiB；64 KiB–64 MiB 夹紧；0=请求关闭；缺省 256 KiB）
     const char* nk = getenv("PYLUA_GC_NURSERY_KB");
     if (nk && nk[0]) {

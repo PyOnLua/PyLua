@@ -56,19 +56,27 @@ static_assert(sizeof(ImmixBlock) <= kBlockHeaderBytes, "ImmixBlock 元数据必�
 
 class BlockArena {
  public:
-  explicit BlockArena(Allocator* alloc) noexcept : alloc_(alloc) {}
+  explicit BlockArena(Allocator* alloc,
+                      size_t chunk_bytes = kBlockArenaChunkBytesDefault) noexcept
+      : alloc_(alloc), chunk_bytes_(normalize_chunk_bytes(chunk_bytes)) {}
   ~BlockArena();
 
   BlockArena(const BlockArena&) = delete;
   BlockArena& operator=(const BlockArena&) = delete;
 
-  // 释放全部区段并切换分配器（nullptr 只释放）。
-  void reset(Allocator* alloc) noexcept;
+  // 释放全部区段并切换分配器（nullptr 只释放）；chunk_bytes 归一化后生效。
+  void reset(Allocator* alloc, size_t chunk_bytes = kBlockArenaChunkBytesDefault) noexcept;
 
-  // 申请一个 4 MiB 区段，返回 32 KiB 对齐的基址；失败返回 nullptr。
+  // 申请一个区段（大小由构造/reset 指定，默认 4 MiB），返回 32 KiB 对齐基址；失败返回 nullptr。
   [[nodiscard]] uint8_t* new_chunk();
   [[nodiscard]] bool owns(const void* p) const noexcept;
   [[nodiscard]] ImmixBlock* block_of(const void* p) const noexcept;
+
+  // 单个区段切出的 Block 数（运行期确定）。
+  [[nodiscard]] uint32_t chunk_blocks() const noexcept {
+    return static_cast<uint32_t>(chunk_bytes_ / kBlockBytes);
+  }
+  [[nodiscard]] size_t chunk_bytes() const noexcept { return chunk_bytes_; }
 
  private:
   struct Chunk {
@@ -79,6 +87,7 @@ class BlockArena {
   };
 
   Allocator* alloc_ = nullptr;
+  size_t chunk_bytes_ = kBlockArenaChunkBytesDefault;
   Chunk* chunks_ = nullptr;
 };
 
@@ -101,7 +110,9 @@ class ImmixSpace {
   ImmixSpace(const ImmixSpace&) = delete;
   ImmixSpace& operator=(const ImmixSpace&) = delete;
 
-  void init(Allocator* alloc, uint32_t initial_blocks, uint32_t max_blocks);
+  // chunk_bytes 必须是 32 KiB 整数倍（内部归一化并夹紧）；创建后不可改。
+  void init(Allocator* alloc, uint32_t initial_blocks, uint32_t max_blocks,
+            size_t chunk_bytes = kBlockArenaChunkBytesDefault);
   void destroy();
 
   // 小型可搬对象分配。size 含 16 B 对象头；不触发 GC。
@@ -151,6 +162,9 @@ class ImmixSpace {
   [[nodiscard]] size_t capacity_bytes() const noexcept {
     return static_cast<size_t>(block_count_) * kBlockBytes;
   }
+  // 实际生效的区段大小 / 单区段 Block 数（init 归一化后）。
+  [[nodiscard]] size_t chunk_bytes() const noexcept { return arena_.chunk_bytes(); }
+  [[nodiscard]] uint32_t chunk_blocks() const noexcept { return arena_.chunk_blocks(); }
   [[nodiscard]] Stats stats() const;
 
  private:
