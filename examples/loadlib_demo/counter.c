@@ -43,7 +43,10 @@ static pyl_value f_make(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                         int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)nargs; (void)kw; (void)user;
   Counter* c = (Counter*)malloc(sizeof(Counter));
-  if (!c) api->raise(vm, "oom");
+  if (!c) {
+    if (!c) api->raise(vm, "oom");
+    return PYL_UNDEF;
+  }
   c->n = 0;
   return api->new_object(vm, &g_counter, c);
 }

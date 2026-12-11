@@ -261,7 +261,7 @@ static pyl_value conn_escape_string(const pyl_ApiV1* api, pyl_vm* vm, uint32_t a
     q.out = PYL_NONE;
     if (api->pcall_native(vm, esc_res_cb, &q, &e)) {
       free(buf);
-      api->raise_value_code(vm, e);
+      api->raise_value(vm, e);
       return PYL_UNDEF;
     }
     free(buf);

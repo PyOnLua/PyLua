@@ -361,7 +361,7 @@ static void raise_formatted(const pyl_ApiV1* api, pyl_vm* vm, const char* mod, c
                             const char* fmt, va_list ap) {
   char buf[512];
   vsnprintf(buf, sizeof buf, fmt, ap);
-  api->raise_exception_code(vm, mod, cls, buf);
+  api->raise_exception(vm, mod, cls, buf);
   return;
 }
 
@@ -408,10 +408,10 @@ void madb_raise_errno(const pyl_ApiV1* api, pyl_vm* vm, unsigned int e, const ch
     api->setattr(vm, exc, "msg", vmsg, &e2);
     api->setattr(vm, exc, "args", vargs, &e2);
     api->roots_release(vm, rf);
-    api->raise_value_code(vm, exc);
+    api->raise_value(vm, exc);
     return;
   }
-  api->raise_exception_code(vm, MADB_EXC_MODULE, cls, msg);
+  api->raise_exception(vm, MADB_EXC_MODULE, cls, msg);
   return;
 }
 
@@ -468,7 +468,7 @@ pyl_value madb_new_object(const pyl_ApiV1* api, pyl_vm* vm, const pyl_obj_hooks*
   pyl_value e = PYL_NONE;
   if (api->pcall_native(vm, new_obj_cb, &x, &e)) {
     if (on_fail) on_fail(self);
-    api->raise_value_code(vm, e);
+    api->raise_value(vm, e);
     return PYL_UNDEF;
   }
   return x.box;
@@ -481,7 +481,7 @@ void madb_guard(const pyl_ApiV1* api, pyl_vm* vm, pyl_pcall_native_fn fn, void* 
   pyl_value e = PYL_NONE;
   if (api->pcall_native(vm, fn, ud, &e)) {
     if (cleanup) cleanup(ud);
-    api->raise_value_code(vm, e);
+    api->raise_value(vm, e);
     return;
   }
 }
@@ -696,7 +696,7 @@ static pyl_value f_set_types(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   MADB_UNUSED(ab, nargs, kw);
   (void)user;
   if (nargs < 4) {
-    api->raise_code(vm, "_mariadb: set_types(date, datetime, timedelta, Decimal)");
+    api->raise(vm, "_mariadb: set_types(date, datetime, timedelta, Decimal)");
     return PYL_UNDEF;
   }
   madb_cls_cache_clear(api, vm);  // 重挂构造类：旧缓存句柄释放（逐格 find_global 已不必要）
@@ -1014,12 +1014,12 @@ pyl_value pyl_module__mariadb(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   if (!st) {
     st = (MadbState*)calloc(1, sizeof *st);
     if (!st) {
-      api->raise_code(vm, "_mariadb: out of memory");
+      api->raise(vm, "_mariadb: out of memory");
       return PYL_UNDEF;
     }
     if (api->vm_state_set(vm, &madb_state_key, st, madb_state_free) != 0) {
       free(st);
-      api->raise_code(vm, "_mariadb: cannot register VM state");
+      api->raise(vm, "_mariadb: cannot register VM state");
       return PYL_UNDEF;
     }
   }

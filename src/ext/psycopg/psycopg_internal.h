@@ -31,7 +31,7 @@ int pg_api_init(void);
 // 要用库的函数入口：库未就绪 → OperationalError(加载失败原因)
 void pg_ensure_lib(const pyl_ApiV1* api, pyl_vm* vm);
 
-// ---- 抛错（错误码版：只登记 pending 并返回，调用点必须立即 return）----
+// ---- 抛错（v9 非抛出：只登记 pending 并返回，调用点必须立即 return）----
 void pg_raise_builtin(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* fmt, ...);
 void pg_raise_db(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* fmt, ...);
 // 用连接上的 PQerrorMessage 抛 OperationalError（libpq 调用失败时的统一出口）

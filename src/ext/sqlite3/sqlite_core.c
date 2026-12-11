@@ -285,16 +285,16 @@ static const char* exc_class_for(int primary) {
   }
 }
 
-// 错误码版抛错：只登记 pending 并返回，调用点必须立即 return（ABI v9 预备）。
+// 抛错助手（v9 非抛出）：只登记 pending 并返回，调用点必须立即 return。
 static void raise_builtin(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* msg) {
-  api->raise_exception_code(vm, "builtins", cls, msg);
+  api->raise_exception(vm, "builtins", cls, msg);
 }
 
 static void raise_cls(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* msg) {
   // 异常类定义在 db.dbapi（顶层 sqlite3/dbapi 只是转发 shim）。驱动一定先导入
   // db.dbapi，因此这里按公共层模块名抛错；裸 import _sqlite3 时查找失败回落
   // RuntimeError（内部件，业务代码应 import sqlite3）。
-  api->raise_exception_code(vm, "db.dbapi", cls, msg);
+  api->raise_exception(vm, "db.dbapi", cls, msg);
 }
 
 static void raise_fmt(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* fmt, ...) {
@@ -303,7 +303,7 @@ static void raise_fmt(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const c
   va_start(ap, fmt);
   vsnprintf(buf, sizeof buf, fmt, ap);
   va_end(ap);
-  api->raise_exception_code(vm, "db.dbapi", cls, buf);
+  api->raise_exception(vm, "db.dbapi", cls, buf);
 }
 
 static void raise_prog(const pyl_ApiV1* api, pyl_vm* vm, const char* msg) {
@@ -412,10 +412,10 @@ static void raise_sqlite(const pyl_ApiV1* api, pyl_vm* vm, Conn* c, int rc) {
       api->setattr(vm, exc, "sqlite_errorcode", api->new_int(vm, ext), &e2);
       api->setattr(vm, exc, "sqlite_errorname", api->new_str(vm, name, strlen(name)), &e2);
       api->roots_release(vm, rf);
-      api->raise_value_code(vm, exc);
+      api->raise_value(vm, exc);
       return;
     }
-    api->raise_exception_code(vm, mod, cls, msg);
+    api->raise_exception(vm, mod, cls, msg);
   }
 }
 
@@ -838,7 +838,7 @@ static pyl_value cur_execute(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   (void)kw;
   if (!cur_check_open(api, vm, cu)) return PYL_NONE;
   if (nargs < 1) {
-    api->raise_code(vm, "_sqlite3: execute(sql, params, begin_mode, dml_only)");
+    api->raise(vm, "_sqlite3: execute(sql, params, begin_mode, dml_only)");
     return PYL_UNDEF;
   }
   if (api->type(vm, api->arg(vm, 0)) != PYL_T_STR) {
@@ -941,7 +941,7 @@ static pyl_value cur_executemany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   (void)kw;
   if (!cur_check_open(api, vm, cu)) return PYL_NONE;
   if (nargs < 2) {
-    api->raise_code(vm, "_sqlite3: executemany(sql, seq, begin_mode)");
+    api->raise(vm, "_sqlite3: executemany(sql, seq, begin_mode)");
     return PYL_UNDEF;
   }
   if (api->type(vm, api->arg(vm, 0)) != PYL_T_STR) {
@@ -1266,7 +1266,7 @@ static pyl_value new_object_protected(const pyl_ApiV1* api, pyl_vm* vm, const py
   pyl_value e = PYL_NONE;
   if (api->pcall_native(vm, new_obj_cb, &r, &e)) {
     if (on_fail) on_fail(self);
-    api->raise_value_code(vm, e);
+    api->raise_value(vm, e);
     return PYL_UNDEF;  // C 帧正常返回；pending 由 ext 边界重抛
   }
   return r.box;
@@ -1326,12 +1326,12 @@ static pyl_value conn_exec(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
     return PYL_UNDEF;
   }
   if (nargs < 1 || api->type(vm, api->arg(vm, 0)) != PYL_T_STR) {
-    api->raise_code(vm, "_sqlite3: exec(sql)");
+    api->raise(vm, "_sqlite3: exec(sql)");
     return PYL_UNDEF;
   }
   sql = api->str_data(vm, api->arg(vm, 0), &n);
   if (!sql) {
-    api->raise_code(vm, "_sqlite3: exec(sql)");
+    api->raise(vm, "_sqlite3: exec(sql)");
     return PYL_UNDEF;
   }
   if (n > (size_t)INT_MAX) {
@@ -1476,7 +1476,7 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
     return PYL_UNDEF;
   }
   if (nargs < 1 || api->type(vm, api->arg(vm, 0)) != PYL_T_STR) {
-    api->raise_code(vm, "_sqlite3: connect(path, timeout, uri)");
+    api->raise(vm, "_sqlite3: connect(path, timeout, uri)");
     return PYL_UNDEF;
   }
   if (nargs >= 2) timeout = api->as_float(vm, api->arg(vm, 1), &ok);
@@ -1487,7 +1487,7 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   }
   path = api->str_data(vm, api->arg(vm, 0), &plen);
   if (!path) {
-    api->raise_code(vm, "_sqlite3: connect(path, timeout, uri)");
+    api->raise(vm, "_sqlite3: connect(path, timeout, uri)");
     return PYL_UNDEF;
   }
   if (strlen(path) != plen) {  // open_v2 只认 C 串：嵌入 NUL 会静默改路径（CPython 报 ValueError）
