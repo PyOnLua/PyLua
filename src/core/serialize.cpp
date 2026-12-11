@@ -672,6 +672,13 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
     vm.gc.freeze--;
     std::unordered_map<GCObject*, uint32_t>().swap(e.memo);
     throw;
+  } catch (...) {
+    // 非 PylThrown（std::bad_alloc 等）：同一收口，避免 freeze/recover/缓冲泄漏。
+    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
+                     localpin_n0);
+    vm.gc.freeze--;
+    std::unordered_map<GCObject*, uint32_t>().swap(e.memo);
+    throw;
   }
 }
 
@@ -752,6 +759,12 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   vm.recover = dz_saved;
   return r;
   } catch (const PylThrown&) {
+    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
+                     localpin_n0);
+    vm.gc.freeze--;
+    std::vector<Value>().swap(d.refs);
+    throw;
+  } catch (...) {
     pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
                      localpin_n0);
     vm.gc.freeze--;

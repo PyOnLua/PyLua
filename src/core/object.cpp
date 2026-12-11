@@ -3257,7 +3257,10 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       return false;
     }
     if (o->tt == T_FUNCTION) {  // 函数属性（与 pyl_getattr 的 T_FUNCTION 分支同序；未命中落方法表）
-      Function* fn = (Function*)o;
+      // 函数 attrs（= __dict__）可被用户写入非 str 键而变 generic：dict_get_str 会跑
+      // 用户 __hash__/__eq__ 并搬迁 fn。先钉住（槽随 GC 更新）。
+      PinGuard pfn(vm, obj);
+      Function* fn = (Function*)v_ptr(pfn.get());
       Value fav;
       if (fn->slots && dict_get_str(vm, fn->slots, name, &fav)) { *out = fav; return true; }
       if (dunder_name(name, 7) &&
@@ -4040,7 +4043,9 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
                 pyl_type_name(vm, po.get()), name->data);
     }
     if (o->tt == T_FUNCTION) {
-      Function* f = (Function*)o;
+      // 同 pyl_trygetattr：函数 __dict__ 可成 generic，查找键 __eq__ 可重入搬迁。
+      PinGuard pfn(vm, obj);
+      Function* f = (Function*)v_ptr(pfn.get());
       Value fav;
       if (f->slots && dict_get_str(vm, f->slots, name, &fav)) return fav;
       // 合成属性全是 dunder 名：非 dunder 名直接落到 attrs → 方法表，不做名字比较
@@ -4443,6 +4448,7 @@ static bool descr_readonly_field(VM& vm, uint8_t pk, Str* name) {
 // PyObject_GenericSetAttr 同序；object.__setattr__ 与无自定义 __setattr__ 时的公共落点。
 void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
   Root<Instance> robj(vm, (Instance*)v_ptr(obj));  // typed 根：探测里的 __eq__ 可能触发 GC
+  LocalPin lpv(vm, v);  // 值也跨 type_find_attr / property setter 重入（早于全部使用点）
   auto IN = [&]() -> Instance* {
     NoGCGuard nogc(vm);
     return robj.raw(nogc);  // 每次从根槽重读最新地址
@@ -4452,13 +4458,14 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
     pyl_error(vm, EXC_ATTRIBUTE, "attribute '%s' of '%s' objects is not writable",
               name->data, in->type->name ? in->type->name->data : "?");
   Value cv = type_find_attr(vm, in->type, name);
+  in = IN();  // type_find_attr 可重入（generic 类字典的键 __eq__）：实例可能已搬迁
   Value wv = descr_as_wrapper(vm, cv);
   if (wv != VAL_UNDEF && ((Wrapper*)v_ptr(wv))->kind == W_PROPERTY) {
     Wrapper* w = (Wrapper*)v_ptr(wv);
     if (w->b == VAL_NONE)
       pyl_error(vm, EXC_ATTRIBUTE, "property '%s' of '%s' object has no setter",
                 name->data, in->type->name ? in->type->name->data : "?");
-    Value args[2] = {obj, v};
+    Value args[2] = {robj.value(), v};  // 用搬迁后的实例地址与 LocalPin 更新后的值
     pyl_call(vm, w->b, args, 2);
     return;
   }
@@ -4512,7 +4519,6 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
   // attrs 是裸 Dict*：dict_find_index_str 在 generic 字典上会跑用户 __eq__，期间脚本可
   // 把 __dict__ 整体替换。旧实现拿旧下标直接写 in->attrs，新字典可能 entries==nullptr。
   // 这里 pin 住探测时的字典，探测后复核仍是同一字典/同一条目；变化则重试或走原子 set。
-  LocalPin lpv(vm, v);
   for (uint32_t tries = 0; tries < 64; tries++) {
     in = IN();
     if (!in->attrs) {
@@ -4603,7 +4609,9 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
       return;
     }
     if (o->tt == T_FUNCTION) {  // 函数属性：槽位属性进 slots，其余进 attrs（= __dict__）
-      Function* fn = (Function*)o;
+      // generic attrs 的 dict_set_str 会跑用户 __hash__/__eq__：函数可能被搬迁。
+      PinGuard pfn(vm, obj);
+      Function* fn = (Function*)v_ptr(pfn.get());
       Dict** slotp = func_slot_attr(vm, name) ? &fn->slots : &fn->attrs;
       if (!*slotp) {
         *slotp = pyl_new_dict(vm);
@@ -4700,6 +4708,7 @@ void pyl_inst_delattr_generic(VM& vm, Value obj, Str* name) {
   // property（数据描述符）：有 fdel 调 fdel(obj)；无按 CPython 文案报（真类型化轮起支持 deleter）
   {
     Value cv = type_find_attr(vm, in->type, name);
+    in = IN();  // 同类 setattr：type_find_attr 可重入并搬迁实例
     Value wv = descr_as_wrapper(vm, cv);
     if (wv != VAL_UNDEF && ((Wrapper*)v_ptr(wv))->kind == W_PROPERTY) {
       Wrapper* w = (Wrapper*)v_ptr(wv);

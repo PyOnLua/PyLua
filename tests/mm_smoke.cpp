@@ -55,6 +55,10 @@ static void throwing_finalize(void*, Value) {
   throw PylThrown{};
 }
 
+static Value throwing_make_exception(void*, ExceptionKind, const char*) {
+  throw PylThrown{};
+}
+
 int main() {
   TypeDescriptor td{};
   td.name = "Box";
@@ -398,6 +402,37 @@ int main() {
     assert(heap.stats().minor_count == before + 2);
     assert(g_fin_count == 1);  // GC_FINALIZED 防重复入队
     std::printf("finalizer exception ok\n");
+  }
+
+  // 15) OldSpace::allocate 尺寸上限：align_up 不得把 0xFFFFFFF1.. 推到 2^32 后截断为 0。
+  {
+    Allocator alloc = default_allocator();
+    OldSpace os;
+    os.init(&alloc);
+    assert(os.allocate(1, 0xFFFFFFF1u) == nullptr);
+    assert(os.allocate(1, 0xFFFFFFFFu) == nullptr);
+    assert(os.allocate(1, 0x100000000ull) == nullptr);
+    std::printf("old size bound ok\n");
+  }
+
+  // 16) ext_guard 是 noexcept：make_exception 自身 OOM 抛异常时不得 terminate。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 16;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    HeapHooks hooks{};
+    hooks.make_exception = &throwing_make_exception;
+    heap.set_hooks(hooks);
+    const int rc = ext_guard(heap, -7, [&]() -> int {
+      throw 42;  // 非 PylThrown：走 catch(...) → make_exception
+    });
+    assert(rc == -7);
+    assert(heap.errors().has_pending());
+    ext_guard_void(heap, [&]() { throw 43; });  // 同样不得 terminate
+    std::printf("boundary noexcept ok\n");
   }
 
   std::printf("mm smoke: all ok\n");

@@ -974,7 +974,7 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
   jmp_buf* volatile saved = vm.recover;
   Coroutine* volatile co0 = vm.co;
   CallInfo* volatile ci0 = vm.co->ci;
-  uint32_t volatile top0 = ab + 1;
+  uint32_t volatile top0 = ab;  // 落点只回退到进入时水位：stack_ensure 失败时 ab+1 可能越界
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile save_floor = vm.ext_roots_floor;
   uint32_t volatile save_abi_floor = vm.abi_temp_floor;
@@ -996,6 +996,9 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
     vm.co->stack_top = ab + 1;
     if (vm.co->dead_wm < ab + 1) vm.co->dead_wm = ab + 1;
     fn(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, ab, 1, nullptr, user);
+    // ABI v9 非抛出 raise：C 回调正常返回后必须在这里把挂起异常重新抛成 PylThrown，
+    // 否则 aio 通知链会静默吞掉插件错误。
+    if (vm.err_pending) throw PylThrown{};
   }
   } catch (const PylThrown&) {
     pyl_gc_pause_land(vm, pause_d0);

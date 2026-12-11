@@ -44,6 +44,8 @@ GCObject* OldSpace::allocate(TypeTag tt, size_t size) {
   if (size < sizeof(GCObject)) size = sizeof(GCObject);
   if (size > 0xFFFFFFFFu) return nullptr;
   size = align_up(size, kObjectAlign);
+  // align_up 可能把 0xFFFFFFF1..0xFFFFFFFF 推到 2^32；截断为 0 会破坏 size/free 账目。
+  if (size > 0xFFFFFFFFu) return nullptr;
 
   void* mem = alloc_->alloc(size);
   if (!mem) return nullptr;

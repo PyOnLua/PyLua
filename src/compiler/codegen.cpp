@@ -2392,9 +2392,13 @@ struct Codegen {
     }
     for (Str* s : nldecl) {
       bool found = false;
-      // 模块作用域（name==nullptr）不是合法的 nonlocal 目标（CPython 同）
-      for (FnState* p = fs; p && p->name && !found; p = p->prev)
+      // 模块作用域（prev==nullptr）不是合法 nonlocal 目标；类体作用域须跳过（CPython 同）。
+      // 不能按 name==nullptr 截断：PEP 695 泛型包装帧就是 name==nullptr，按它停会把外层
+      // 真实函数的绑定漏掉 → 合法 nonlocal 误报。
+      for (FnState* p = fs; p && p->prev && !found; p = p->prev) {
+        if (p->is_class_body) continue;
         found = p->find_local(s) != nullptr;
+      }
       if (!found) {
         err = {e->line, "no binding found for nonlocal declaration"};
         return 0;
@@ -2975,7 +2979,8 @@ struct Codegen {
   // OP_LOADI 是 17 位有符号立即数（sBx）：越界会静默回绕（如解包元素数 >65535 变负数）。
   // 越界改走常量表整数（审计-11 H14b）。
   static void load_int(FnState* fs, int reg, int64_t v) {
-    if (v >= -65536 && v <= 65535)
+    // sBx 17 位有符号域是 [-65535, +65536]（SBX_BIAS=0xFFFF，见 set_sbx 同判据）。
+    if (v >= -65535 && v <= 65536)
       fs->emit(mk_iAsBx(OP_LOADI, reg, (int32_t)v));
     else
       fs->emit(mk_iABx(OP_LOADK, reg, fs->kint(v)));
@@ -4415,6 +4420,15 @@ bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkna
     vm.recover = dz_saved;
     vm.gc.freeze--;
     throw;
+  } catch (...) {
+    // 非 PylThrown（std::bad_alloc 等）：同一收口，防止 freeze/recover 泄漏。
+    vm.compile_roots_n = 0;
+    pyl_gc_pause_land(vm, pause_d0);
+    pyl_sb_cleanup(vm, &dz_jb);
+    pyl_cxx_cleanup(vm, &dz_jb);
+    vm.recover = dz_saved;
+    vm.gc.freeze--;
+    throw;
   }
 }
 
@@ -4491,6 +4505,15 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
   vm.recover = dz_saved;
   return p;
   } catch (const PylThrown&) {
+    vm.compile_roots_n = 0;
+    pyl_gc_pause_land(vm, pause_d0);
+    pyl_sb_cleanup(vm, &dz_jb);
+    pyl_cxx_cleanup(vm, &dz_jb);
+    vm.recover = dz_saved;
+    vm.gc.freeze--;
+    throw;
+  } catch (...) {
+    // 非 PylThrown：同一收口（编译期 std::bad_alloc 曾使 gc.freeze 永久 +1）。
     vm.compile_roots_n = 0;
     pyl_gc_pause_land(vm, pause_d0);
     pyl_sb_cleanup(vm, &dz_jb);

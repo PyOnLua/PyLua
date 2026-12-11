@@ -5886,6 +5886,24 @@ static void test_compiler_rejects() {
   for (const char* s : bad) CHECK(pyl_compile(*vm, s, (uint32_t)strlen(s), "<crej>", "__main__") == nullptr);
   const char* good[] = {"x = 0x_FF", "x = 1_000", "x = 1_0.0_1", "x = 1e1_0", "x = .5"};
   for (const char* s : good) CHECK(pyl_compile(*vm, s, (uint32_t)strlen(s), "<crej>", "__main__") != nullptr);
+  // nonlocal：PEP 695 泛型包装帧（name==nullptr）不得截断外层查找
+  const char* ok_tparams =
+      "def outer():\n"
+      "    x = 1\n"
+      "    def inner[T]():\n"
+      "        nonlocal x\n"
+      "        return x\n"
+      "    return inner()\n";
+  CHECK(pyl_compile(*vm, ok_tparams, (uint32_t)strlen(ok_tparams), "<crej>", "__main__") != nullptr);
+  // nonlocal：类体作用域不是合法目标（须跳过并继续向外找）
+  const char* bad_class =
+      "def f():\n"
+      "    class C:\n"
+      "        z = 1\n"
+      "        def g():\n"
+      "            nonlocal z\n"
+      "            return z\n";
+  CHECK(pyl_compile(*vm, bad_class, (uint32_t)strlen(bad_class), "<crej>", "__main__") == nullptr);
   vm_destroy(vm);
   mark("[crej] done\n");
 }
