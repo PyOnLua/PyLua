@@ -1832,16 +1832,24 @@ static Value m_mv_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   MemView* m = (MemView*)v_ptr(MSELF);
   mv_check_live(vm, m);
-  Value fv = nargs >= 2 ? MARG(1) : VAL_UNDEF;
-  Value shp = nargs >= 3 ? MARG(2) : VAL_UNDEF;
+  // self/kw 均可能是可搬对象；下方解析 format/shape 的 v_as_int64 可跑用户 __index__，
+  // 触发搬迁 GC。先钉住，保证裸指针在整段解析期间稳定。
+  PinGuard pm(vm, MSELF);
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  // 关键字 dict 查询自身可重入（__hash__/__eq__）：查询后再从栈槽/关键字值取形参。
+  Value shp = VAL_UNDEF;
+  bool shp_from_kw = false;
   if (kw && kw->elive) {
     Value kv;
     if (dict_get_str(vm, kw, pyl_str_c(vm, "shape"), &kv)) {
       if (nargs >= 3)
         pyl_error(vm, EXC_TYPE, "argument for memoryview.cast() given by name and position");
       shp = kv;
+      shp_from_kw = true;
     }
   }
+  Value fv = nargs >= 2 ? MARG(1) : VAL_UNDEF;
+  if (!shp_from_kw && nargs >= 3) shp = MARG(2);
   if (fv == VAL_UNDEF)
     pyl_error(vm, EXC_TYPE, "cast() missing required argument 'format' (pos 1)");
   // 格式串：str；剥离一个前导 '@'；余下须单字符原生码
@@ -1880,17 +1888,25 @@ static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   } else {
     if (!(v_is_ptr(shp) && (v_ptr(shp)->tt == T_LIST || v_ptr(shp)->tt == T_TUPLE)))
       pyl_error(vm, EXC_TYPE, "shape must be a list or a tuple");
-    uint32_t nsh = v_ptr(shp)->tt == T_LIST ? ((List*)v_ptr(shp))->size
-                                            : ((Tuple*)v_ptr(shp))->len;
+    // shape 自身也可搬：__index__ 回调前先钉住，后续 items 访问用稳定地址。
+    PinGuard pshp(vm, shp);
+    const bool shp_list = v_ptr(shp)->tt == T_LIST;
+    const uint32_t nsh = shp_list ? ((List*)v_ptr(shp))->size
+                                  : ((Tuple*)v_ptr(shp))->len;
     if (nsh > 64)
       pyl_error(vm, EXC_VALUE, "memoryview: number of dimensions must not exceed 64");
     if (m->ndim != 1 && nsh != 1)
       pyl_error(vm, EXC_TYPE, "memoryview: cast must be 1D -> ND or ND -> 1D");
-    // 逐元素取 int（>0 校验）
+    // 单遍解析：__index__ 只调用一次/元素（第二遍会再次重入并可能改写 shape）。
     uint64_t prod = 1;
     for (uint32_t i = 0; i < nsh; i++) {
-      Value e = v_ptr(shp)->tt == T_LIST ? ((List*)v_ptr(shp))->items[i]
-                                         : ((Tuple*)v_ptr(shp))->items[i];
+      // __index__ 可重入并缩容 list（tuple 不可变）：每轮按当前长度校验。
+      const uint32_t cur_n = shp_list ? ((List*)v_ptr(shp))->size
+                                      : ((Tuple*)v_ptr(shp))->len;
+      if (cur_n != nsh)
+        pyl_error(vm, EXC_VALUE, "memoryview.cast(): shape changed size during cast");
+      Value e = shp_list ? ((List*)v_ptr(shp))->items[i]
+                         : ((Tuple*)v_ptr(shp))->items[i];
       int64_t v;
       if (!v_as_int64(vm, e, &v))
         pyl_error(vm, EXC_TYPE, "memoryview.cast(): elements of shape must be integers");
@@ -1899,6 +1915,7 @@ static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       if (prod > (uint64_t)INT64_MAX / (uint64_t)v)
         pyl_error(vm, EXC_VALUE, "memoryview.cast(): product(shape) > SSIZE_MAX");
       prod *= (uint64_t)v;
+      shape64[i] = v;
     }
     // 除法式等值判定（乘法式在 prod 边界仍可回绕）
     if (nbytes % ditem != 0 || nbytes / ditem != prod)
@@ -1909,13 +1926,6 @@ static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       strides64[0] = 0;
     } else {
       dlen = (uint32_t)prod;
-      for (uint32_t i = 0; i < nsh; i++) {
-        Value e = v_ptr(shp)->tt == T_LIST ? ((List*)v_ptr(shp))->items[i]
-                                           : ((Tuple*)v_ptr(shp))->items[i];
-        int64_t v;
-        v_as_int64(vm, e, &v);  // 已校验过 int>0
-        shape64[i] = v;
-      }
       int64_t st = (int64_t)ditem;
       for (int i = (int)nsh - 1; i >= 0; i--) {  // C 连续 strides
         strides64[i] = st;
@@ -1923,6 +1933,9 @@ static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       }
     }
   }
+  // 上方 __index__/__hash__ 重入可 release 本视图（data 置空）：建结果前重取并验活。
+  m = (MemView*)v_ptr(pm.get());
+  mv_check_live(vm, m);
   // 建结果视图（ndim 可能变——内联构造，不用 mv_derive）
   MemView* r = (MemView*)gc_alloc(vm, T_MEMVIEW, sizeof(MemView) + 2 * sizeof(int64_t) * ndim);
   r->owner = m->owner;

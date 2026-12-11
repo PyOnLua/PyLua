@@ -2735,8 +2735,19 @@ static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
   vm.recover = &rec;
   if (vm.err_pending) {
     // 生成器 throw/close 注入：恢复点即异常点（直接回溯，不经非局部跳转）
-    mon_raise_landing(vm);  // 调试：注入异常同样按 RAISE 分发
-    if (unwind_find(vm, entry_ci, &ci, &base, &proto, &pc)) { goto enter_loop; }
+    // unwind_find 内部可分配/写 __traceback__（OOM/用户回调异常）。它必须在
+    // vm.recover 仍指向本帧时也不得让异常逃出本函数——否则 rec 随栈展开销毁，
+    // vm.recover 悬垂，且 inl_*/resume_top/native_depth 计数永久错乱。
+    const Value injected = vm.err;
+    bool handled = false;
+    try {
+      mon_raise_landing(vm);  // 调试：注入异常同样按 RAISE 分发
+      handled = unwind_find(vm, entry_ci, &ci, &base, &proto, &pc);
+    } catch (...) {
+      vm.err = injected;  // 回溯诊断失败：保留原异常，放弃回溯
+      vm.err_pending = 1;
+    }
+    if (handled) { goto enter_loop; }
     vm.recover = saved_recover;
     pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
     return vm.err;
@@ -3959,7 +3970,7 @@ enter_loop:;
       }
       uint32_t fi = (uint32_t)(base - vm.co->stack) + i_a(inst);  // 相对→绝对
       uint32_t nargs = (uint32_t)i_b(inst) - 1;
-      if (i_k(inst) && vm.co->stack[fi + 1] == VAL_NOSELF) {
+      if (nargs > 0 && i_k(inst) && vm.co->stack[fi + 1] == VAL_NOSELF) {
         memmove(vm.co->stack + fi + 1, vm.co->stack + fi + 2, (size_t)(nargs - 1) * sizeof(Value));
         nargs -= 1;
       }
@@ -4152,7 +4163,7 @@ enter_loop:;
       }
       uint32_t fi = (uint32_t)(base - vm.co->stack) + i_a(inst);
       uint32_t nargs = (uint32_t)i_b(inst) - 1;
-      if (i_k(inst) && vm.co->stack[fi + 1] == VAL_NOSELF) {
+      if (nargs > 0 && i_k(inst) && vm.co->stack[fi + 1] == VAL_NOSELF) {
         memmove(vm.co->stack + fi + 1, vm.co->stack + fi + 2, (size_t)(nargs - 1) * sizeof(Value));
         nargs -= 1;
       }
@@ -5163,7 +5174,17 @@ enter_loop:;
       if (vm.co == entry_co) vm.co->roots_n = roots_n0;
       else if (vm.inl_top && vm.inl_top->gen == vm.co)
         vm.co->roots_n = vm.inl_top->gen_roots_n0;
-      if (unwind_find(vm, entry_ci, &ci, &base, &proto, &pc)) {
+      // 同入口路径：unwind_find 的分配/用户回调可能再抛。捕获后保留原异常并走
+      // 下方统一状态恢复，绝不能让它带着本帧 vm.recover 逃出 pylV_execute。
+      const Value unwind_err = vm.err;
+      bool handled = false;
+      try {
+        handled = unwind_find(vm, entry_ci, &ci, &base, &proto, &pc);
+      } catch (...) {
+        vm.err = unwind_err;
+        vm.err_pending = 1;
+      }
+      if (handled) {
         ext = 0;  // 处理器入口：EXTEND 累积作废
         continue;
       }
@@ -5223,7 +5244,15 @@ Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
   if (pr == PRE_PY_FRAME) {
     vm.native_depth++;
     vm.gc.exec_depth++;
-    r = pylV_execute(vm, co->ci->proto->code, entry);
+    // pylV_execute 正常路径把 PylThrown 收口为返回值；只有回溯诊断等极端路径会再抛。
+    // 计数必须在异常路径也回退，否则 native/exec 深度永久漂移。
+    try {
+      r = pylV_execute(vm, co->ci->proto->code, entry);
+    } catch (...) {
+      vm.gc.exec_depth--;
+      vm.native_depth--;
+      throw;
+    }
     vm.gc.exec_depth--;
     vm.native_depth--;
   } else {

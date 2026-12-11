@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "allocator.h"
 #include "mm_config.h"
@@ -46,10 +47,31 @@ class OldSpace {
   [[nodiscard]] size_t bytes() const noexcept { return bytes_; }
   [[nodiscard]] bool empty() const noexcept { return head_ == nullptr; }
 
+  // MajorMark 保守扫描：按需为当前对象链建地址区间索引（O(n log n)）。构建失败
+  // （OOM）时索引保持不可用，保守老年代根降级为“不识别”，不影响精确根。
+  void prepare_conservative_index() noexcept;
+  // 区间命中判定（支持对象内部指针）。索引未构建/已失效时恒 false。
+  [[nodiscard]] bool contains(const void* p) const noexcept;
+  // 找到 p 所在对象（内部指针回溯到对象头）；未命中/索引不可用返回 nullptr。
+  [[nodiscard]] GCObject* object_start_for(const void* p) const noexcept;
+
  private:
+  struct Range {
+    uintptr_t lo;
+    size_t size;
+    GCObject* obj;
+  };
+
+  void invalidate_index() noexcept {
+    index_.clear();
+    index_ready_ = false;
+  }
+
   Allocator* alloc_ = nullptr;
   GCObject* head_ = nullptr;
   size_t bytes_ = 0;
+  std::vector<Range> index_;
+  bool index_ready_ = false;
 };
 
 }  // namespace pyl::mm

@@ -56,7 +56,14 @@ inline constexpr Value VAL_UNDEF = (box::TAG_SINGLE << 48) | 4;
   return (box::TAG_INT << 48) | (static_cast<uint64_t>(i) & box::PAYLOAD);
 }
 [[nodiscard]] inline double v_dbl(Value v) noexcept { return std::bit_cast<double>(v); }
-[[nodiscard]] inline Value v_dblv(double d) noexcept { return std::bit_cast<Value>(d); }
+[[nodiscard]] inline Value v_dblv(double d) noexcept {
+  const Value b = std::bit_cast<Value>(d);
+  // NaN 载荷的高 16 位可能落在 TAG_HANDLE..0x7FFF（含 TAG_PTR）区间；不规范化会被
+  // v_is_ptr/v_is_tagged 误判为指针。统一折叠到规范 NaN（TAG_NAN），与主引擎 pyl.h 同口径。
+  if (((b >> 52) & 0x7FFu) == 0x7FFu && (b & 0xFFFFFFFFFFFFFull) != 0)
+    return box::TAG_NAN << 48;
+  return b;
+}
 
 [[nodiscard]] inline bool v_is_none(Value v) noexcept { return v == VAL_NONE; }
 [[nodiscard]] inline bool v_is_bool(Value v) noexcept { return v == VAL_TRUE || v == VAL_FALSE; }

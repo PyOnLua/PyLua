@@ -112,6 +112,21 @@ void capture_registers(uintptr_t out[16]) noexcept {
       :
       : "r"(out)
       : "memory");
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+  // 参数/返回值寄存器 x0-x3 + 被调用者保存寄存器 x19-x30。栈指针 sp 由
+  // conservative_pin_current_stack 的栈扫描起点覆盖（此处不再单独占槽）。
+  __asm__ __volatile__(
+      "stp x0,  x1,  [%0, #0]\n\t"
+      "stp x2,  x3,  [%0, #16]\n\t"
+      "stp x19, x20, [%0, #32]\n\t"
+      "stp x21, x22, [%0, #48]\n\t"
+      "stp x23, x24, [%0, #64]\n\t"
+      "stp x25, x26, [%0, #80]\n\t"
+      "stp x27, x28, [%0, #96]\n\t"
+      "stp x29, x30, [%0, #112]\n\t"
+      :
+      : "r"(out)
+      : "memory");
 #endif
 }
 

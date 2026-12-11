@@ -252,19 +252,34 @@ void Heap::note_weak_slot(Value* slot) {
 
 bool Heap::try_pin_conservative(uintptr_t word) noexcept {
   if (word == 0) return false;
-  auto* p = reinterpret_cast<void*>(word);
-  if (!young_.owns(p)) return false;
+  // 栈上既可能是裸地址，也可能是 NaN-boxed Value（TAG_PTR）。不解包会让所有
+  // Value 局部变量（含对象引用）逃过保守扫描。
+  const void* p = v_is_ptr(word)
+                      ? static_cast<const void*>(v_ptr(static_cast<Value>(word)))
+                      : reinterpret_cast<const void*>(word);
 
-  GCObject* obj = young_.object_start_for(p);
-  if (!obj) return false;
+  if (young_.owns(p)) {
+    GCObject* obj = young_.object_start_for(p);
+    if (!obj) return false;
 
-  if (!(obj->flags & GC_PINNED)) {
-    obj->flags |= GC_PINNED;
-    young_.note_pinned();
+    if (!(obj->flags & GC_PINNED)) {
+      obj->flags |= GC_PINNED;
+      young_.note_pinned();
+    }
+    young_.mark_lines(obj);
+    mark_object(obj);  // push_or_abort：不会抛
+    return true;
   }
-  young_.mark_lines(obj);
-  mark_object(obj);  // push_or_abort：不会抛
-  return true;
+
+  // 老年代非移动：MajorMark 阶段把栈上命中的对象标活即可（不搬、无需 pin）。
+  // 只认已建索引的对象（见 collect_full 的 prepare_conservative_index）。
+  if (phase_ == Phase::MajorMark) {
+    if (GCObject* obj = old_.object_start_for(p)) {
+      mark_object(obj);
+      return true;
+    }
+  }
+  return false;
 }
 
 GCObject* Heap::evacuate(GCObject* obj) {
@@ -299,8 +314,11 @@ GCObject* Heap::evacuate(GCObject* obj) {
   }
 
   const bool promoted = (dst->flags & GC_OLD) != 0;
+  // OldSpace::allocate 通过 obj->next 头插进老年代单链；memcpy 会覆盖该链指针，
+  // 不保存/恢复会把 dst 之前的全部老年代对象从链上截断（永久泄漏且 sweep 不可见）。
+  GCObject* const old_link = promoted ? dst->next : nullptr;
   std::memcpy(dst, obj, obj->size);
-  dst->next = nullptr;
+  dst->next = old_link;
 
   const uint16_t keep = static_cast<uint16_t>(
       obj->flags & ~(GC_MARKED | GC_PINNED | GC_FORWARDED | GC_REMEMBERED |
@@ -345,8 +363,10 @@ GCObject* Heap::resurrect_finalizer(GCObject* obj) {
     return obj;
   }
 
+  // 同 evacuate：保留 OldSpace 头插链指针，否则链上更早的对象全部脱链。
+  GCObject* const old_link = dst->next;
   std::memcpy(dst, obj, obj->size);
-  dst->next = nullptr;
+  dst->next = old_link;
   const uint16_t keep = static_cast<uint16_t>(
       obj->flags & ~(GC_MARKED | GC_PINNED | GC_FORWARDED | GC_REMEMBERED |
                      GC_AGE_MASK | GC_OLD));
@@ -522,10 +542,26 @@ void Heap::process_weak_slots() {
 }
 
 void Heap::drain_finalizers() {
-  for (Value v : final_queue_) {
-    if (hooks_.on_finalize) hooks_.on_finalize(hooks_.user, v);
+  if (final_queue_.empty()) return;
+
+  // 换出局部队列：回调可重入 GC，GC 入口会清空/重填 final_queue_；直接遍历成员
+  // 会因 vector 变更而失效。每个值在回调期间挂精确根（回调用户代码可触发 GC）。
+  std::vector<Value> queue;
+  queue.swap(final_queue_);
+  for (size_t i = 0; i < queue.size(); ++i) {
+    RootScope scope(*this);
+    (void)scope.pin(queue[i]);
+    try {
+      if (hooks_.on_finalize) hooks_.on_finalize(hooks_.user, queue[i]);
+    } catch (...) {
+      // 回调失败：剩余终结器放回队列，下一次安全点继续；原异常照常上抛。
+      try {
+        for (size_t j = i + 1; j < queue.size(); ++j) final_queue_.push_back(queue[j]);
+      } catch (...) {
+      }
+      throw;
+    }
   }
-  final_queue_.clear();
 }
 
 // ===========================================================================
@@ -580,10 +616,9 @@ void Heap::collect_minor(bool promote_all) {
   young_.for_each_collect_object(&Heap::finalizer_scan_cb, this);
   propagate();
 
-  // 4) 弱引用 / 清扫 / 终结回调。
+  // 4) 弱引用 / 清扫。
   process_weak_slots();
   young_.sweep(*this);
-  drain_finalizers();
 
   // 5) 清掉 minor 期间在晋升对象上留下的标记位。
   for (GCObject* obj : promoted_this_minor_) {
@@ -600,6 +635,10 @@ void Heap::collect_minor(bool promote_all) {
   ++minor_count_;
   minor_threshold_ =
       cfg_.minor_threshold_bytes ? cfg_.minor_threshold_bytes : (256u * 1024u);
+
+  // 6) 终结回调必须在 GC 状态复位之后：回调是用户代码，可分配/触发 GC；
+  // 若在 in_gc_/phase 未复位时抛出，GC 会永久卡死（后续回收全部跳过）。
+  drain_finalizers();
 }
 
 void Heap::collect_full() {
@@ -618,7 +657,12 @@ void Heap::collect_full() {
   weak_slots_.clear();
   final_queue_.clear();
 
-  if (cfg_.conservative_stack) conservative_pin_current_stack(*this);
+  if (cfg_.conservative_stack) {
+    // 老年代对象逐个 malloc、非连续：先建地址区间索引，保守扫描才能把栈上的
+    // 老对象指针纳入标记（否则 major 会回收仍被 C 栈引用的老对象）。
+    old_.prepare_conservative_index();
+    conservative_pin_current_stack(*this);
+  }
   for (const ConservativeRange& r : conservative_ranges_) {
     conservative_pin_range(*this, r.lo, r.hi);
   }
@@ -637,12 +681,14 @@ void Heap::collect_full() {
 
   old_.sweep(*this);
   young_.clear_marks();  // pinned 对象下一轮重新判断
-  drain_finalizers();
 
   phase_ = Phase::Idle;
   in_gc_ = false;
   promote_all_ = false;
   ++major_count_;
+
+  // 同 collect_minor：终结回调在状态复位后执行，回调抛出不得冻结 GC。
+  drain_finalizers();
 }
 
 // ===========================================================================
