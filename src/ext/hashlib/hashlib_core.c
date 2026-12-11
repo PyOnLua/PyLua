@@ -49,7 +49,8 @@ static pyl_value new_object_protected(const pyl_ApiV1* api, pyl_vm* vm,
   pyl_value e = PYL_NONE;
   if (api->pcall_native(vm, new_obj_cb, &r, &e)) {
     if (on_fail) on_fail(self);
-    api->raise_value(vm, e);
+    api->raise_value_code(vm, e);
+    return PYL_UNDEF;  // C 帧正常返回；pending 由 ext 边界重抛
   }
   return r.box;
 }
@@ -105,11 +106,19 @@ static pyl_value f_update(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   const void* p;
   // 参数个数/类型必须显式校验：缺参或 str/int 会被 bytes_data 报成 (NULL,0)，
   // 静默无操作产出错误摘要（且 memcpy(dst,NULL,0) 是 UB）。
-  if (nargs < 1) api->raise(vm, "update() takes exactly one argument");
-  if (api->type(vm, api->arg(vm, 0)) != PYL_T_BYTES)
-    api->raise(vm, "update() argument must be bytes-like");
+  if (nargs < 1) {
+    api->raise_code(vm, "update() takes exactly one argument");
+    return PYL_UNDEF;
+  }
+  if (api->type(vm, api->arg(vm, 0)) != PYL_T_BYTES) {
+    api->raise_code(vm, "update() argument must be bytes-like");
+    return PYL_UNDEF;
+  }
   p = api->bytes_data(vm, api->arg(vm, 0), &n);
-  if (!p && n) api->raise(vm, "update(): buffer unavailable");
+  if (!p && n) {
+    api->raise_code(vm, "update(): buffer unavailable");
+    return PYL_UNDEF;
+  }
   if (n) hash_update(h, p, n);  // 空更新不触碰缓冲
   return PYL_NONE;
 }
@@ -154,7 +163,10 @@ static pyl_value f_copy(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   (void)kw;
   HashObj* src = (HashObj*)user;
   HashObj* dst = (HashObj*)malloc(sizeof(HashObj));
-  if (!dst) api->raise(vm, "_hashlib: out of memory");
+  if (!dst) {
+    api->raise_code(vm, "_hashlib: out of memory");
+    return PYL_UNDEF;
+  }
   *dst = *src;
   return new_object_protected(api, vm, hooks_for(dst->alg), dst, h_free);
 }
@@ -200,13 +212,22 @@ static pyl_value f_new(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   char name[16];
   int alg;
   HashObj* h;
-  if (!s || n >= sizeof(name)) api->raise(vm, "_hashlib: unsupported hash type");
+  if (!s || n >= sizeof(name)) {
+    api->raise_code(vm, "_hashlib: unsupported hash type");
+    return PYL_UNDEF;
+  }
   memcpy(name, s, n);
   name[n] = '\0';
   alg = alg_from_name(name);
-  if (alg < 0) api->raise(vm, "_hashlib: unsupported hash type '%s'", name);
+  if (alg < 0) {
+    api->raise_code(vm, "_hashlib: unsupported hash type '%s'", name);
+    return PYL_UNDEF;
+  }
   h = (HashObj*)malloc(sizeof(HashObj));
-  if (!h) api->raise(vm, "_hashlib: out of memory");
+  if (!h) {
+    api->raise_code(vm, "_hashlib: out of memory");
+    return PYL_UNDEF;
+  }
   hash_init(h, alg);
   return new_object_protected(api, vm, hooks_for(alg), h, h_free);
 }

@@ -288,6 +288,21 @@ jmp_buf* pyl_set_fatal_anchor(jmp_buf* b) {
   throw PylThrown{};
 }
 
+// 非抛出投递（ABI v9 预备）：登记 pending + 隐式 __context__ 链，不清理 StrBuf、不抛。
+// 供 C 插件边界使用：C 帧必须正常返回，由 ext_trampoline/hook 分发点在 C++ 侧重抛。
+void pyl_set_pending_error(VM& vm, Value exc) {
+  vm.err = exc;
+  vm.err_pending = 1;
+  Value excv = vm.err;
+  if (!(v_is_ptr(vm.mem_err) && excv == vm.mem_err) &&
+      v_is_ptr(excv) && v_ptr(excv)->tt == T_INSTANCE &&
+      !exc_linked(vm, excv, "__context__")) {
+    Value ctx = find_active_exc(vm);
+    excv = vm.err;
+    if (ctx != VAL_NONE && ctx != excv) exc_link(vm, excv, "__context__", ctx);
+  }
+}
+
 // 预置 MemoryError 单例直抛：零分配——硬 OOM 下不再因异常对象建不出来而 abort，脚本可 except。
 [[noreturn]] void pyl_throw_oom(VM& vm, size_t size) {
   if (!v_is_ptr(vm.mem_err)) {

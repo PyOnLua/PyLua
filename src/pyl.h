@@ -1597,6 +1597,7 @@ Value pyl_create_class_call(VM& vm, uint32_t args_base, int nargs, Dict* kw = nu
 // 调用元类 = 建类：meta 是被直接调用的元类（M('C',, {})）——它的身份参与元类推导，新类的元类即它
 Value pyl_create_class_as(VM& vm, Value meta, uint32_t args_base, int nargs, Dict* kw = nullptr);
 [[noreturn]] void pyl_throw(VM& vm, Value exc);
+void pyl_set_pending_error(VM& vm, Value exc);  // 非抛出投递（C 插件边界用）
 [[noreturn]] void pyl_error(VM& vm, ExcKind kind, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
 // 预置 MemoryError 单例直抛
 [[noreturn]] void pyl_throw_oom(VM& vm, size_t size);

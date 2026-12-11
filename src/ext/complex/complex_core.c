@@ -218,7 +218,10 @@ static pcx c_pow(pcx a, pcx b) {
 static double argf(const pyl_ApiV1* api, pyl_vm* vm, int i) {
   int ok = 0;
   double d = api->as_float(vm, api->arg(vm, i), &ok);
-  if (!ok) api->raise(vm, "_complex: numeric argument required");
+  if (!ok) {
+    api->raise_code(vm, "_complex: numeric argument required");
+    return 0.0;  // C 帧正常返回；pending 由 ext 边界重抛
+  }
   return d;
 }
 
