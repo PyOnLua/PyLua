@@ -770,6 +770,15 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
     vm.recover = dz_saved;
     vm.gc.freeze--;
     throw;
+  } catch (...) {
+    // std::bad_alloc 等非 PylThrown 异常：同样必须收口，否则 vm.recover 悬垂、
+    // gc.freeze 永久 +1（此后 GC 全跳过）。
+    pyl_gc_pause_land(vm, pause_d0);
+    pyl_sb_cleanup(vm, &dz_jb);
+    pyl_cxx_cleanup(vm, &dz_jb);
+    vm.recover = dz_saved;
+    vm.gc.freeze--;
+    throw;
   }
 }
 
@@ -801,6 +810,12 @@ Proto* pyl_deserialize(VM& vm, const char* path) {
   buf = nullptr;  // R12：规范 §8 释放后置空
   return p;
   } catch (const PylThrown&) {
+    pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                     localpin_n0);
+    free(buf);
+    buf = nullptr;
+    throw;
+  } catch (...) {
     pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
                      localpin_n0);
     free(buf);

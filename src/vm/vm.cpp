@@ -3926,6 +3926,9 @@ enter_loop:;
       Proto* child = proto->protos[bx];
       Function* fn = (Function*)gc_alloc_tmp(vm, T_FUNCTION, sizeof(Function) + child->nupvals * sizeof(Upvalue*));
       fn->p = child;
+      // fn 可能以 OLD 出生（GCS_PROPAGATE 窗口）：Proto 虽不可搬但可为幼年非 nursery 对象，
+      // 老函数持幼年 Proto 必须走写屏障（PROPAGATE 期同时是标记屏障）。
+      gc_barrier(vm, (GCObject*)fn, v_ptrv(child));
       fn->nupvals = child->nupvals;
       fn->defaults = nullptr;
       fn->kw_defaults = nullptr;
@@ -4200,6 +4203,7 @@ enter_loop:;
       if (fo->tt == T_NATIVE) {  // native：原地调用，结果落 [fi]——下条 RETURN 收尾
         stack_grow(vm, co, fi + nargs + 2 + 64);
         stack_raise_top(co, fi + nargs + 2, fi + 1 + nargs);  // +2 暂存槽清残留（同 precall）
+        uint32_t roots0 = co->roots_n;  // 同 OP_CALL native 分支：native 内 HandleScope 水位回收
           Value nr;
         if (__builtin_expect(vm.mon != nullptr && vm.mon->profile_c_active != 0, 0)) {
           uint32_t coff = 0;
@@ -4208,6 +4212,7 @@ enter_loop:;
         } else {
           nr = ((Native*)fo)->fn(vm, fi + 1, (int)nargs, kw);
         }
+        co->roots_n = roots0;
         co->stack[fi] = nr;
         pin_node_detach(pn_kw);  // native 已消费 kw
         gc_safepoint_blocked(vm);
@@ -5698,6 +5703,7 @@ void pyl_print_exc(VM& vm, Value exc) {
 Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env) {
   Function* fn = (Function*)gc_alloc(vm, T_FUNCTION, sizeof(Function) + sizeof(Upvalue*));
   fn->p = p;
+  gc_barrier(vm, (GCObject*)fn, v_ptrv(p));  // 同 OP_CLOSURE：fn 出生即 OLD / 清扫窗
   fn->nupvals = 1;
   fn->defaults = nullptr;
   fn->kw_defaults = nullptr;

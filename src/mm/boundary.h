@@ -34,9 +34,15 @@ template <class Fn, class Err>
     // 异常载荷已在 ErrorState；返回哨兵让 C 侧走正常清理路径。
     return err_value;
   } catch (...) {
-    heap.errors().set_pending(
-        heap.make_exception(ExceptionKind::RuntimeError,
-                            "C++ exception crossed an extension boundary"));
+    // make_exception 可能 OOM 再抛 PylThrown；函数是 noexcept，绝不能让异常穿出
+    // （std::terminate）。失败时退化为“已挂起但载荷为 None”。
+    try {
+      heap.errors().set_pending(
+          heap.make_exception(ExceptionKind::RuntimeError,
+                              "C++ exception crossed an extension boundary"));
+    } catch (...) {
+      heap.errors().set_pending(VAL_NONE);
+    }
     return err_value;
   }
 }
@@ -49,9 +55,13 @@ void ext_guard_void(Heap& heap, Fn&& fn) noexcept {
   } catch (const PylThrown&) {
     // 已挂起。
   } catch (...) {
-    heap.errors().set_pending(
-        heap.make_exception(ExceptionKind::RuntimeError,
-                            "C++ exception crossed an extension boundary"));
+    try {
+      heap.errors().set_pending(
+          heap.make_exception(ExceptionKind::RuntimeError,
+                              "C++ exception crossed an extension boundary"));
+    } catch (...) {
+      heap.errors().set_pending(VAL_NONE);
+    }
   }
 }
 

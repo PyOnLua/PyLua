@@ -1830,6 +1830,7 @@ static Value n_descr_new(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
   in->type = cls;
+  gc_barrier(vm, (GCObject*)in, v_ptrv(cls));  // OLD 实例（PROPAGATE 窗）→ 幼年 Type
   in->attrs_version = 0;  // gc_alloc 不清零：字段逐一初始化
   in->attrs = nullptr;
   w = (Wrapper*)v_ptr(wv);  // gc_alloc 可回收（搬迁）：Wrapper 槽是真相
@@ -1892,6 +1893,7 @@ static Value n_object_new(VM& vm, uint32_t args_base, int nargs, Dict*) {
               t->name ? t->name->data : "?", t->name ? t->name->data : "?");
   Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
   in->type = t;
+  gc_barrier(vm, (GCObject*)in, v_ptrv(t));  // 同 n_descr_new：OLD→幼年 Type 须登记
   in->attrs_version = 0;  // gc_alloc 不清零：字段逐一初始化
   in->attrs = nullptr;
   return v_ptrv(in);

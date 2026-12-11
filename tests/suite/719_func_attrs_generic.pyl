@@ -1,0 +1,58 @@
+# 719_func_attrs_generic — 函数 __dict__ 可被非 str 键变为 generic；getattr/hasattr/setattr
+# 的 str 探测只有哈希命中才会跑用户 __eq__。本例用 mix64 的逆把自定义键的哈希调到
+# hash('x')，从而让 str 查询真正进入 __eq__（内含两次 gc.collect，搬迁函数对象）。
+import gc
+
+M = (1 << 64) - 1
+INV1 = 0x96DE1B173F119089  # inverse of 0xBF58476D1CE4E5B9 mod 2^64
+INV2 = 0x319642B2D24D8EC3  # inverse of 0x94D049BB133111EB mod 2^64
+
+
+def unxor(x, s):
+    r = x
+    for _ in range(8):
+        r = x ^ (r >> s)
+    return r & M
+
+
+def unmix(x):
+    x = unxor(x, 31)
+    x = (x * INV2) & M
+    x = unxor(x, 27)
+    x = (x * INV1) & M
+    x = unxor(x, 30)
+    return x
+
+
+TARGET = unmix(hash('x') & M)
+if TARGET >= (1 << 63):
+    TARGET -= (1 << 64)
+
+
+class EvilKey:
+    def __init__(self, tag):
+        self.tag = tag
+
+    def __hash__(self):
+        return TARGET
+
+    def __eq__(self, other):
+        gc.collect()
+        gc.collect()
+        return other == self.tag
+
+
+def f():
+    return 7
+
+
+f.__dict__[EvilKey('x')] = 11
+print(getattr(f, 'x'))
+print(hasattr(f, 'x'))
+f.x = 22
+print(f.__dict__[EvilKey('x')])
+print(f.x)
+del f.__dict__[EvilKey('x')]
+print(hasattr(f, 'x'))
+print(f())
+print('719 ok')
