@@ -361,7 +361,8 @@ static void raise_formatted(const pyl_ApiV1* api, pyl_vm* vm, const char* mod, c
                             const char* fmt, va_list ap) {
   char buf[512];
   vsnprintf(buf, sizeof buf, fmt, ap);
-  api->raise_exception(vm, mod, cls, buf);
+  api->raise_exception_code(vm, mod, cls, buf);
+  return;
 }
 
 void madb_raise_builtin(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* fmt, ...) {
@@ -407,9 +408,11 @@ void madb_raise_errno(const pyl_ApiV1* api, pyl_vm* vm, unsigned int e, const ch
     api->setattr(vm, exc, "msg", vmsg, &e2);
     api->setattr(vm, exc, "args", vargs, &e2);
     api->roots_release(vm, rf);
-    api->raise_value(vm, exc);
+    api->raise_value_code(vm, exc);
+    return;
   }
-  api->raise_exception(vm, MADB_EXC_MODULE, cls, msg);
+  api->raise_exception_code(vm, MADB_EXC_MODULE, cls, msg);
+  return;
 }
 
 void madb_raise_err(const pyl_ApiV1* api, pyl_vm* vm, const madb_mysql* mysql,
@@ -432,10 +435,14 @@ void madb_raise_err(const pyl_ApiV1* api, pyl_vm* vm, const madb_mysql* mysql,
   }
   if (!ss || !*ss) ss = "HY000";
   madb_raise_errno(api, vm, e, ss, msg);
+  return;
 }
 
 void madb_check_conn(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c) {
-  if (!c || c->closed) madb_raise_db(api, vm, "ProgrammingError", "Invalid connection or not connected");
+  if (!c || c->closed) {
+    madb_raise_db(api, vm, "ProgrammingError", "Invalid connection or not connected");
+    return;
+  }
 }
 
 // ---------------------------------------------------------------- 受保护 new_object
@@ -461,7 +468,8 @@ pyl_value madb_new_object(const pyl_ApiV1* api, pyl_vm* vm, const pyl_obj_hooks*
   pyl_value e = PYL_NONE;
   if (api->pcall_native(vm, new_obj_cb, &x, &e)) {
     if (on_fail) on_fail(self);
-    api->raise_value(vm, e);
+    api->raise_value_code(vm, e);
+    return PYL_UNDEF;
   }
   return x.box;
 }
@@ -473,7 +481,8 @@ void madb_guard(const pyl_ApiV1* api, pyl_vm* vm, pyl_pcall_native_fn fn, void* 
   pyl_value e = PYL_NONE;
   if (api->pcall_native(vm, fn, ud, &e)) {
     if (cleanup) cleanup(ud);
-    api->raise_value(vm, e);
+    api->raise_value_code(vm, e);
+    return;
   }
 }
 
@@ -483,11 +492,16 @@ char* madb_arg_strdup_len(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const c
   size_t n = 0;
   const char* s;
   char* out;
-  if (v == PYL_UNDEF || api->type(vm, v) != PYL_T_STR)
+  if (v == PYL_UNDEF || api->type(vm, v) != PYL_T_STR) {
     madb_raise_builtin(api, vm, "TypeError", "%s must be str", argname);
+    return NULL;
+  }
   s = api->str_data(vm, v, &n);
   out = (char*)malloc(n + 1);
-  if (!out) madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+  if (!out) {
+    madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+    return NULL;
+  }
   memcpy(out, s ? s : "", n);
   out[n] = 0;
   if (len_out) *len_out = n;
@@ -681,7 +695,10 @@ static pyl_value f_set_types(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   int i;
   MADB_UNUSED(ab, nargs, kw);
   (void)user;
-  if (nargs < 4) api->raise(vm, "_mariadb: set_types(date, datetime, timedelta, Decimal)");
+  if (nargs < 4) {
+    api->raise_code(vm, "_mariadb: set_types(date, datetime, timedelta, Decimal)");
+    return PYL_UNDEF;
+  }
   madb_cls_cache_clear(api, vm);  // 重挂构造类：旧缓存句柄释放（逐格 find_global 已不必要）
   m = madb_module(api, vm);
   for (i = 0; i < 4; i++) api->module_set(vm, m, names[i], api->arg(vm, i));
@@ -791,6 +808,7 @@ static void connect_fail(const pyl_ApiV1* api, pyl_vm* vm, madb_mysql* mysql) {
   snprintf(sbuf, sizeof sbuf, "%s", (ss && *ss) ? ss : "HY000");
   g_ma.close(mysql);
   madb_raise_errno(api, vm, e, sbuf, msg);
+  return;
 }
 
 static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
@@ -809,14 +827,25 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   MADB_UNUSED(ab, nargs, kw);
   (void)user;
   memset(sopts, 0, sizeof sopts);
-  if (!g_ma_ok) madb_raise_db(api, vm, "InterfaceError", "%s", g_ma_err);
-  if (nargs < 1 || api->type(vm, api->arg(vm, 0)) != PYL_T_LIST)
+  if (!g_ma_ok) {
+    madb_raise_db(api, vm, "InterfaceError", "%s", g_ma_err);
+    return PYL_UNDEF;
+  }
+  if (nargs < 1 || api->type(vm, api->arg(vm, 0)) != PYL_T_LIST) {
     madb_raise_builtin(api, vm, "TypeError", "connect(opts) expects a list of [name, value]");
+    return PYL_UNDEF;
+  }
   opts = api->arg(vm, 0);
   n = api->len(vm, opts, &err);
-  if (err) madb_raise_builtin(api, vm, "TypeError", "connect(opts) expects a list of [name, value]");
+  if (err) {
+    madb_raise_builtin(api, vm, "TypeError", "connect(opts) expects a list of [name, value]");
+    return PYL_UNDEF;
+  }
   mysql = g_ma.init(NULL);
-  if (!mysql) madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+  if (!mysql) {
+    madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+    return PYL_UNDEF;
+  }
   ebuf[0] = 0;
   for (i = 0; i < n && !ebuf[0]; i++) {
     pyl_value pair = list_at(api, vm, opts, i);
@@ -945,6 +974,7 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
     free_all(sopts, (int)(sizeof sopts / sizeof sopts[0]));
     g_ma.close(mysql);
     madb_raise_db(api, vm, "ProgrammingError", "%s", ebuf);
+    return PYL_UNDEF;
   }
   // 默认：utf8mb4 + <DLL 目录>\plugin（存在时）。多语句不默认开启（安全面：注入放大，
   // 且与 CPython mysqlclient 默认一致）——需要时由 client_flag OR CLIENT_MULTI_STATEMENTS。
@@ -955,6 +985,7 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
     free_all(carg, 5);
     free_all(sopts, (int)(sizeof sopts / sizeof sopts[0]));
     connect_fail(api, vm, mysql);
+    return PYL_UNDEF;
   }
   free_all(carg, 5);
   free_all(sopts, (int)(sizeof sopts / sizeof sopts[0]));
@@ -962,6 +993,7 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   if (!c) {
     g_ma.close(mysql);
     madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+    return PYL_UNDEF;
   }
   return madb_new_object(api, vm, &MADB_CONN_HOOKS, c, MADB_CONN_HOOKS.free);
 }
@@ -981,10 +1013,14 @@ pyl_value pyl_module__mariadb(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   st = madb_state(api, vm);
   if (!st) {
     st = (MadbState*)calloc(1, sizeof *st);
-    if (!st) api->raise(vm, "_mariadb: out of memory");
+    if (!st) {
+      api->raise_code(vm, "_mariadb: out of memory");
+      return PYL_UNDEF;
+    }
     if (api->vm_state_set(vm, &madb_state_key, st, madb_state_free) != 0) {
       free(st);
-      api->raise(vm, "_mariadb: cannot register VM state");
+      api->raise_code(vm, "_mariadb: cannot register VM state");
+      return PYL_UNDEF;
     }
   }
   st->inited = 1;

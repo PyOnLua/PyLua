@@ -328,7 +328,8 @@ static pyl_value new_bytes_protected(const pyl_ApiV1* api, pyl_vm* vm, const voi
   pyl_value e = PYL_NONE;
   if (api->pcall_native(vm, bytes_req_cb, &r, &e)) {
     if (on_fail) on_fail(fail_ud);
-    api->raise_value(vm, e);
+    api->raise_value_code(vm, e);
+    return PYL_UNDEF;
   }
   return r.out;
 }
@@ -351,7 +352,8 @@ static pyl_value new_object_protected(const pyl_ApiV1* api, pyl_vm* vm,
   pyl_value e = PYL_NONE;
   if (api->pcall_native(vm, new_obj_cb, &r, &e)) {
     if (on_fail) on_fail(self);
-    api->raise_value(vm, e);
+    api->raise_value_code(vm, e);
+    return 0;
   }
   return r.box;
 }
@@ -412,12 +414,17 @@ static pyl_value ssl_read(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
   int heap;
   int rc;
   (void)ab; (void)kw;
-  if (nargs < 1 || !int_arg(api, vm, 0, &n) || n <= 0 || n > 64 * 1024 * 1024)
-    api->raise(vm, "_ssl: read(n)");
+  if (nargs < 1 || !int_arg(api, vm, 0, &n) || n <= 0 || n > 64 * 1024 * 1024) {
+    api->raise_code(vm, "_ssl: read(n)");
+    return PYL_UNDEF;
+  }
   heap = n > kStack;  // 小包走栈缓冲：免堆分配与 OOM 落点保护
   if (heap) {
     buf = (char*)malloc((size_t)n);
-    if (!buf) api->raise(vm, "_ssl: out of memory");
+    if (!buf) {
+      if (!buf) api->raise_code(vm, "_ssl: out of memory");
+      return PYL_UNDEF;
+    }
   } else {
     buf = stackbuf;
   }
@@ -447,12 +454,23 @@ static pyl_value ssl_write(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   const void* p;
   int rc;
   (void)ab; (void)kw;
-  if (nargs < 1) api->raise(vm, "_ssl: write(data)");
-  if (api->type(vm, api->arg(vm, 0)) != PYL_T_BYTES)
-    api->raise(vm, "_ssl: write expects bytes");
+  if (nargs < 1) {
+    if (nargs < 1) api->raise_code(vm, "_ssl: write(data)");
+    return PYL_UNDEF;
+  }
+  if (api->type(vm, api->arg(vm, 0)) != PYL_T_BYTES) {
+    api->raise_code(vm, "_ssl: write expects bytes");
+    return PYL_UNDEF;
+  }
   p = api->bytes_data(vm, api->arg(vm, 0), &n);
-  if (!p && n) api->raise(vm, "_ssl: write expects bytes");
-  if (n > (size_t)INT_MAX) api->raise(vm, "_ssl: write() data too large");  // int 截断
+  if (!p && n) {
+    if (!p && n) api->raise_code(vm, "_ssl: write expects bytes");
+    return PYL_UNDEF;
+  }
+  if (n > (size_t)INT_MAX) {
+    if (n > (size_t)INT_MAX) api->raise_code(vm, "_ssl: write() data too large");  // int 截断
+    return PYL_UNDEF;
+  }
   if (n == 0) return io_result(api, vm, api->new_int(vm, 0), 0, 0);  // 空写不调库
   g.ERR_clear_error();
   rc = g.SSL_write(so->ssl, p, (int)n);
@@ -565,7 +583,8 @@ static pyl_value ssl_get_peer_cert(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab
     r.out = PYL_NONE;
     if (api->pcall_native(vm, cert_dict_cb, &r, &e)) {
       g.X509_free(x);
-      api->raise_value(vm, e);
+      api->raise_value_code(vm, e);
+      return PYL_UNDEF;
     }
     g.X509_free(x);
     return pair(api, vm, r.out, 0);
@@ -649,8 +668,10 @@ static pyl_value ctx_load_cert(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
   int ok = 0;
   (void)ab; (void)kw;
   if (!g.ok) return pair_msg(api, vm, 0);
-  if (nargs < 1 || !text_arg(api, vm, 0, cert, sizeof cert))
-    api->raise(vm, "_ssl: load_cert_chain(certfile)");
+  if (nargs < 1 || !text_arg(api, vm, 0, cert, sizeof cert)) {
+    api->raise_code(vm, "_ssl: load_cert_chain(certfile)");
+    return PYL_UNDEF;
+  }
   key[0] = 0;
   if (nargs >= 2 && api->type(vm, api->arg(vm, 1)) == PYL_T_STR)
     text_arg(api, vm, 1, key, sizeof key);
@@ -727,7 +748,10 @@ static pyl_value ctx_set_verify(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
                                 pyl_kw* kw, void* user) {
   int64_t mode = 0;
   (void)ab; (void)kw;
-  if (nargs < 1 || !int_arg(api, vm, 0, &mode)) api->raise(vm, "_ssl: set_verify(mode)");
+  if (nargs < 1 || !int_arg(api, vm, 0, &mode)) {
+    if (nargs < 1 || !int_arg(api, vm, 0, &mode)) api->raise_code(vm, "_ssl: set_verify(mode)");
+    return PYL_UNDEF;
+  }
   CtxObj* co = (CtxObj*)user;
   co->verify_mode = (int)mode;
   if (g.ok) g.SSL_CTX_set_verify(co->ctx, (int)mode, NULL);
@@ -738,7 +762,10 @@ static pyl_value ctx_set_minmax(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
                                 pyl_kw* kw, void* user, int which) {
   int64_t v = 0;
   (void)ab; (void)kw;
-  if (nargs < 1 || !int_arg(api, vm, 0, &v)) api->raise(vm, "_ssl: version");
+  if (nargs < 1 || !int_arg(api, vm, 0, &v)) {
+    if (nargs < 1 || !int_arg(api, vm, 0, &v)) api->raise_code(vm, "_ssl: version");
+    return PYL_UNDEF;
+  }
   if (g.ok) g.SSL_CTX_ctrl(((CtxObj*)user)->ctx, which, (long)v, NULL);
   return PYL_NONE;
 }
@@ -756,7 +783,10 @@ static pyl_value ctx_set_ciphers(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   char buf[2048];
   int ok = 0;
   (void)ab; (void)kw;
-  if (nargs < 1 || !text_arg(api, vm, 0, buf, sizeof buf)) api->raise(vm, "_ssl: ciphers");
+  if (nargs < 1 || !text_arg(api, vm, 0, buf, sizeof buf)) {
+    if (nargs < 1 || !text_arg(api, vm, 0, buf, sizeof buf)) api->raise_code(vm, "_ssl: ciphers");
+    return PYL_UNDEF;
+  }
   if (!g.ok) return pair_msg(api, vm, 0);
   g.ERR_clear_error();
   ok = g.SSL_CTX_set_cipher_list(((CtxObj*)user)->ctx, buf) == 1;
@@ -770,12 +800,23 @@ static pyl_value ctx_set_alpn(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   size_t n = 0;
   const void* p;
   (void)ab; (void)kw;
-  if (nargs < 1) api->raise(vm, "_ssl: set_alpn_protocols(bytes)");
-  if (api->type(vm, api->arg(vm, 0)) != PYL_T_BYTES)
-    api->raise(vm, "_ssl: set_alpn_protocols expects bytes");
+  if (nargs < 1) {
+    if (nargs < 1) api->raise_code(vm, "_ssl: set_alpn_protocols(bytes)");
+    return PYL_UNDEF;
+  }
+  if (api->type(vm, api->arg(vm, 0)) != PYL_T_BYTES) {
+    api->raise_code(vm, "_ssl: set_alpn_protocols expects bytes");
+    return PYL_UNDEF;
+  }
   p = api->bytes_data(vm, api->arg(vm, 0), &n);
-  if (!p && n) api->raise(vm, "_ssl: set_alpn_protocols expects bytes");
-  if (n > 0xFFFFFFFFull) api->raise(vm, "_ssl: ALPN data too large");  // unsigned 截断
+  if (!p && n) {
+    if (!p && n) api->raise_code(vm, "_ssl: set_alpn_protocols expects bytes");
+    return PYL_UNDEF;
+  }
+  if (n > 0xFFFFFFFFull) {
+    if (n > 0xFFFFFFFFull) api->raise_code(vm, "_ssl: ALPN data too large");  // unsigned 截断
+    return PYL_UNDEF;
+  }
   if (!g.ok) return pair_msg(api, vm, 0);
   g.ERR_clear_error();
   return pair_msg(api, vm, g.SSL_CTX_set_alpn_protos(((CtxObj*)user)->ctx,
@@ -806,22 +847,31 @@ static pyl_value ctx_wrap_socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     api->list_push(vm, l, api->new_str(vm, g.err, strlen(g.err)));
     return l;
   }
-  if (nargs < 4) api->raise(vm, "_ssl: wrap_socket(fd, server_side, hostname, check_hostname)");
-  if (!int_arg(api, vm, 0, &fd) || !int_arg(api, vm, 1, &server_side))
-    api->raise(vm, "_ssl: wrap_socket fd/server_side must be int");
+  if (nargs < 4) {
+    if (nargs < 4) api->raise_code(vm, "_ssl: wrap_socket(fd, server_side, hostname, check_hostname)");
+    return PYL_UNDEF;
+  }
+  if (!int_arg(api, vm, 0, &fd) || !int_arg(api, vm, 1, &server_side)) {
+    api->raise_code(vm, "_ssl: wrap_socket fd/server_side must be int");
+    return PYL_UNDEF;
+  }
   host[0] = 0;
   if (api->type(vm, api->arg(vm, 2)) == PYL_T_STR) {
     // 长主机名不得静默置空 host（否则跳过 SNI/证书主机名校验）
-    if (!text_arg(api, vm, 2, host, sizeof host))
-      api->raise(vm, "_ssl: hostname too long");
+    if (!text_arg(api, vm, 2, host, sizeof host)) {
+      api->raise_code(vm, "_ssl: hostname too long");
+      return PYL_UNDEF;
+    }
   }
   {
     int64_t chk = 0;
     int_arg(api, vm, 3, &chk);
     check_host = (int)chk;
   }
-  if (!server_side && check_host && !host[0])
-    api->raise(vm, "_ssl: check_hostname requires a server hostname");  // CPython 同
+  if (!server_side && check_host && !host[0]) {
+    api->raise_code(vm, "_ssl: check_hostname requires a server hostname");  // CPython 同
+    return PYL_UNDEF;
+  }
   g.ERR_clear_error();
   ssl = g.SSL_new(co->ctx);
   if (!ssl) {
@@ -833,23 +883,27 @@ static pyl_value ctx_wrap_socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   }
   if (g.SSL_set_fd(ssl, (int)fd) != 1) {
     g.SSL_free(ssl);
-    api->raise(vm, "_ssl: SSL_set_fd failed");
+    api->raise_code(vm, "_ssl: SSL_set_fd failed");
+    return PYL_UNDEF;
   }
   if (!server_side && host[0]) {
     if (g.SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name,
                    (void*)host) != 1) {
       g.SSL_free(ssl);
-      api->raise(vm, "_ssl: cannot set SNI hostname");
+      api->raise_code(vm, "_ssl: cannot set SNI hostname");
+      return PYL_UNDEF;
     }
     if (check_host && g.SSL_set1_host(ssl, host) != 1) {
       g.SSL_free(ssl);
-      api->raise(vm, "_ssl: cannot set hostname for verification");
+      api->raise_code(vm, "_ssl: cannot set hostname for verification");
+      return PYL_UNDEF;
     }
   }
   so = (SslObj*)calloc(1, sizeof *so);
   if (!so) {
     g.SSL_free(ssl);
-    api->raise(vm, "_ssl: out of memory");
+    api->raise_code(vm, "_ssl: out of memory");
+    return PYL_UNDEF;
   }
   so->ssl = ssl;
   so->fd = (int)fd;
@@ -903,10 +957,16 @@ static pyl_value f_ctx_new(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   CtxObj* co;
   (void)ab; (void)kw; (void)user;
   if (nargs >= 1) int_arg(api, vm, 0, &server);
-  if (!g.ok) api->raise(vm, "_ssl: OpenSSL not available: %s", g.err);
+  if (!g.ok) {
+    if (!g.ok) api->raise_code(vm, "_ssl: OpenSSL not available: %s", g.err);
+    return PYL_UNDEF;
+  }
   m = server ? g.TLS_server_method() : g.TLS_client_method();
   ctx = g.SSL_CTX_new(m);
-  if (!ctx) api->raise(vm, "_ssl: SSL_CTX_new failed");
+  if (!ctx) {
+    if (!ctx) api->raise_code(vm, "_ssl: SSL_CTX_new failed");
+    return PYL_UNDEF;
+  }
   co = (CtxObj*)calloc(1, sizeof *co);
   if (!co) { g.SSL_CTX_free(ctx); api->raise(vm, "_ssl: out of memory"); }
   co->ctx = ctx;
@@ -931,14 +991,23 @@ static pyl_value f_rand_bytes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   unsigned char* buf;
   pyl_value l;
   (void)ab; (void)kw; (void)user;
-  if (nargs < 1 || !int_arg(api, vm, 0, &n) || n < 0 || n > 1024 * 1024)
-    api->raise(vm, "_ssl: rand_bytes(n)");
-  if (!g.ok) api->raise(vm, "_ssl: OpenSSL not available");
+  if (nargs < 1 || !int_arg(api, vm, 0, &n) || n < 0 || n > 1024 * 1024) {
+    api->raise_code(vm, "_ssl: rand_bytes(n)");
+    return PYL_UNDEF;
+  }
+  if (!g.ok) {
+    if (!g.ok) api->raise_code(vm, "_ssl: OpenSSL not available");
+    return PYL_UNDEF;
+  }
   buf = (unsigned char*)malloc(n ? (size_t)n : 1);  // malloc(0) 可能返回 NULL：空产出不误报 OOM
-  if (!buf) api->raise(vm, "_ssl: out of memory");
+  if (!buf) {
+    if (!buf) api->raise_code(vm, "_ssl: out of memory");
+    return PYL_UNDEF;
+  }
   if (g.RAND_bytes(buf, (int)n) != 1) {
     free(buf);
-    api->raise(vm, "_ssl: RAND_bytes failed");
+    api->raise_code(vm, "_ssl: RAND_bytes failed");
+    return PYL_UNDEF;
   }
   {
     // 先造 bytes（失败落点 free）；成功后入根再建列表，new_list 的 OOM 不泄漏也不悬垂

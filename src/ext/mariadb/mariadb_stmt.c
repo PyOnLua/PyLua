@@ -25,8 +25,10 @@ static void stmt_load_result(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s);
 void madb_stmt_invalidate(MadbStmt* s) { s->dead = 1; }
 
 static void stmt_check(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s) {
-  if (s->dead || !s->stmt)
+  if (s->dead || !s->stmt) {
     madb_raise_db(api, vm, "ProgrammingError", "Prepared statement is closed");
+    return;
+  }
 }
 
 // 执行后的状态快照：影响行数/自增 id 取自语句，告警数与服务器状态在连接上
@@ -114,9 +116,11 @@ static void bind_param(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s, unsigned i
       if (!ok) {
         // 超出有符号 64 位的大整数：只要在 u64 域内仍可按无符号发送
         uint64_t u = api->as_int_u64(vm, v, &ok);
-        if (!ok)
+        if (!ok) {
           madb_raise_builtin(api, vm, "OverflowError",
                              "Python int too large to convert to a MariaDB integer");
+          return;
+        }
         pv->i = (int64_t)u;
         b->is_unsigned = 1;
       } else {
@@ -129,7 +133,10 @@ static void bind_param(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s, unsigned i
     }
     case PYL_T_FLOAT:
       pv->d = api->as_float(vm, v, &ok);
-      if (!ok) madb_raise_db(api, vm, "DataError", "could not convert parameter to float");
+      if (!ok) {
+        madb_raise_db(api, vm, "DataError", "could not convert parameter to float");
+        return;
+      }
       b->buffer_type = MADB_TYPE_DOUBLE;
       b->buffer = &pv->d;
       return;
@@ -138,8 +145,14 @@ static void bind_param(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s, unsigned i
       size_t n = 0;
       const void* p = t == PYL_T_STR ? (const void*)api->str_data(vm, v, &n)
                                      : api->bytes_data(vm, v, &n);
-      if (n > 0xFFFFFFFFull) madb_raise_db(api, vm, "DataError", "parameter larger than 4GB");
-      if (!ensure_pbuf(s, i, n + 1)) madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+      if (n > 0xFFFFFFFFull) {
+        madb_raise_db(api, vm, "DataError", "parameter larger than 4GB");
+        return;
+      }
+      if (!ensure_pbuf(s, i, n + 1)) {
+        madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+        return;
+      }
       memcpy(pv->s, p ? p : "", n);
       b->buffer_type = t == PYL_T_STR ? MADB_TYPE_STRING : MADB_TYPE_BLOB;
       b->buffer = pv->s;
@@ -209,10 +222,12 @@ static void bind_param(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s, unsigned i
       madb_raise_builtin(api, vm, "TypeError", "mariadb: malformed temporal parameter at index %u",
                          i);
       return;
+      return;
     }
     default:
       madb_raise_builtin(api, vm, "TypeError",
                          "mariadb: unsupported parameter type at index %u", i);
+      return;
   }
 }
 
@@ -227,6 +242,7 @@ static void stmt_fail_prepare(const pyl_ApiV1* api, pyl_vm* vm, madb_stmt* st) {
   snprintf(ss, sizeof ss, "%s", (es && *es) ? es : "HY000");
   g_ma.stmt_close(st);
   madb_raise_errno(api, vm, e, ss, msg);
+  return;
 }
 
 // 关底层语句。库规定"别的语句无待决结果"时才允许 free_result / stmt_close：本语句
@@ -277,18 +293,26 @@ pyl_value madb_stmt_new(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c, const cha
   MadbStmt* s;
   unsigned long np;
   madb_check_conn(api, vm, c);
+  if (api->pending(vm)) return PYL_UNDEF;
   madb_conn_clear_pending(c);
   st = g_ma.stmt_init(c->db);
-  if (!st) madb_raise_err(api, vm, c->db, NULL);
+  if (!st) {
+    madb_raise_err(api, vm, c->db, NULL);
+    return PYL_UNDEF;
+  }
   if (cursor) {
     unsigned long ct = MADB_CURSOR_TYPE_READ_ONLY;
     g_ma.stmt_attr_set(st, MADB_STMT_ATTR_CURSOR_TYPE, &ct);
   }
-  if (g_ma.stmt_prepare(st, sql, len)) stmt_fail_prepare(api, vm, st);
+  if (g_ma.stmt_prepare(st, sql, len)) {
+    stmt_fail_prepare(api, vm, st);
+    return PYL_UNDEF;
+  }
   s = (MadbStmt*)calloc(1, sizeof *s);
   if (!s) {
     g_ma.stmt_close(st);
     madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+    return PYL_UNDEF;
   }
   s->conn = c;
   s->stmt = st;
@@ -308,6 +332,7 @@ pyl_value madb_stmt_new(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c, const cha
       stmt_free_resources(s);
       free(s);
       madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+      return PYL_UNDEF;
     }
   }
   return madb_new_object(api, vm, &MADB_STMT_HOOKS, s, stmt_free);
@@ -323,37 +348,54 @@ static pyl_value stmt_execute(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   (void)ab;
   (void)kw;
   stmt_check(api, vm, s);
+  if (api->pending(vm)) return PYL_UNDEF;
   // 同连接不得有待决结果（含本语句上一次的结果），否则库直接报 CR_COMMANDS_OUT_OF_SYNC
   madb_conn_clear_pending(s->conn);
   params = nargs >= 1 ? api->arg(vm, 0) : PYL_NONE;
   t = params == PYL_NONE ? PYL_T_NONE : api->type(vm, params);
   if (t == PYL_T_NONE) {
-    if (s->nparams)
+    if (s->nparams) {
       madb_raise_db(api, vm, "ProgrammingError",
                     "Incorrect number of parameters: expected %u, got 0", s->nparams);
+      return PYL_UNDEF;
+    }
   } else if (t == PYL_T_LIST || t == PYL_T_TUPLE) {
     n = api->len(vm, params, &err);
-    if (err || n != (int64_t)s->nparams)
+    if (err || n != (int64_t)s->nparams) {
       madb_raise_db(api, vm, "ProgrammingError",
                     "Incorrect number of parameters: expected %u, got %lld", s->nparams,
                     err ? -1LL : (long long)n);
+      return PYL_UNDEF;
+    }
     uint32_t mk = api->temp_mark(vm);  // 每参的临时句柄在缓冲拷贝后即可释放
     for (i = 0; i < n; i++) {
       pyl_value v;
       if ((i & 1023) == 0) api->gc_poll(vm);  // getitem 造保护 thunk；params 在实参区有根
       v = api->getitem(vm, params, api->new_int(vm, i), &err);
-      if (err) madb_raise_builtin(api, vm, "TypeError", "mariadb: cannot read parameter %d", i);
+      if (err) {
+        madb_raise_builtin(api, vm, "TypeError", "mariadb: cannot read parameter %d", i);
+        return PYL_UNDEF;
+      }
       bind_param(api, vm, s, (unsigned int)i, v);
+      if (api->pending(vm)) return PYL_UNDEF;
       api->temp_release(vm, mk);
     }
-    if (g_ma.stmt_bind_param(s->stmt, s->pbind)) madb_raise_err(api, vm, NULL, s->stmt);
+    if (g_ma.stmt_bind_param(s->stmt, s->pbind)) {
+      madb_raise_err(api, vm, NULL, s->stmt);
+      return PYL_UNDEF;
+    }
   } else {
     madb_raise_builtin(api, vm, "TypeError", "mariadb: parameters must be a sequence");
+    return PYL_UNDEF;
   }
-  if (g_ma.stmt_execute(s->stmt)) madb_raise_err(api, vm, NULL, s->stmt);
+  if (g_ma.stmt_execute(s->stmt)) {
+    madb_raise_err(api, vm, NULL, s->stmt);
+    return PYL_UNDEF;
+  }
   s->executed = 1;
   snapshot_stmt(s);
   stmt_load_result(api, vm, s);
+  if (api->pending(vm)) return PYL_UNDEF;
   return PYL_NONE;
 }
 
@@ -376,8 +418,12 @@ static void stmt_load_result(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s) {
     s->fields = NULL;
     s->nfields = 0;
     madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+    return;
   }
-  if (g_ma.stmt_bind_result(s->stmt, s->rbind)) madb_raise_err(api, vm, NULL, s->stmt);
+  if (g_ma.stmt_bind_result(s->stmt, s->rbind)) {
+    madb_raise_err(api, vm, NULL, s->stmt);
+    return;
+  }
 }
 
 // ---- 取值 ----
@@ -410,19 +456,28 @@ static pyl_value stmt_col(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* f, 
       b.is_unsigned = (f->flags & MADB_UNSIGNED_FLAG) ? 1 : 0;
       b.buffer = &iv;
       b.buffer_length = (unsigned long)sizeof iv;
-      if (g_ma.stmt_fetch_column(s->stmt, &b, i, 0)) madb_raise_err(api, vm, NULL, s->stmt);
+      if (g_ma.stmt_fetch_column(s->stmt, &b, i, 0)) {
+        madb_raise_err(api, vm, NULL, s->stmt);
+        return PYL_UNDEF;
+      }
       return is_null ? PYL_NONE : madb_value_int(api, vm, f, (uint64_t)iv);
     case MADB_TYPE_FLOAT:
       b.buffer_type = MADB_TYPE_FLOAT;
       b.buffer = &fv;
       b.buffer_length = (unsigned long)sizeof fv;
-      if (g_ma.stmt_fetch_column(s->stmt, &b, i, 0)) madb_raise_err(api, vm, NULL, s->stmt);
+      if (g_ma.stmt_fetch_column(s->stmt, &b, i, 0)) {
+        madb_raise_err(api, vm, NULL, s->stmt);
+        return PYL_UNDEF;
+      }
       return is_null ? PYL_NONE : api->new_float(fv);
     case MADB_TYPE_DOUBLE:
       b.buffer_type = MADB_TYPE_DOUBLE;
       b.buffer = &dv;
       b.buffer_length = (unsigned long)sizeof dv;
-      if (g_ma.stmt_fetch_column(s->stmt, &b, i, 0)) madb_raise_err(api, vm, NULL, s->stmt);
+      if (g_ma.stmt_fetch_column(s->stmt, &b, i, 0)) {
+        madb_raise_err(api, vm, NULL, s->stmt);
+        return PYL_UNDEF;
+      }
       return is_null ? PYL_NONE : api->new_float(dv);
     case MADB_TYPE_DATE:
     case MADB_TYPE_DATETIME:
@@ -434,9 +489,15 @@ static pyl_value stmt_col(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* f, 
       b.buffer_type = (unsigned int)f->type;
       b.buffer = &tm;
       b.buffer_length = (unsigned long)sizeof tm;
-      if (g_ma.stmt_fetch_column(s->stmt, &b, i, 0)) madb_raise_err(api, vm, NULL, s->stmt);
+      if (g_ma.stmt_fetch_column(s->stmt, &b, i, 0)) {
+        madb_raise_err(api, vm, NULL, s->stmt);
+        return PYL_UNDEF;
+      }
       if (is_null) return PYL_NONE;
-      if (berr || len > sizeof tm) madb_raise_db(api, vm, "DataError", "invalid temporal value");
+      if (berr || len > sizeof tm) {
+        madb_raise_db(api, vm, "DataError", "invalid temporal value");
+        return PYL_UNDEF;
+      }
       {
         pyl_value v = madb_value_time(api, vm, f, &tm);
         if (v != PYL_UNDEF) return v;  // UNDEF = 构造类缺失：回落文本路径（同文本协议）
@@ -452,35 +513,51 @@ static pyl_value stmt_col(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* f, 
       cap = need + 1 > 64 ? need + 1 : 64;
       if (s->ccap < cap) {
         void* p = realloc(s->cbuf, cap);
-        if (!p) madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+        if (!p) {
+          madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+          return PYL_UNDEF;
+        }
         s->cbuf = p;
         s->ccap = cap;
       }
       b.buffer_type = MADB_TYPE_STRING;
       b.buffer = s->cbuf;
       b.buffer_length = cap;
-      if (g_ma.stmt_fetch_column(s->stmt, &b, i, 0)) madb_raise_err(api, vm, NULL, s->stmt);
+      if (g_ma.stmt_fetch_column(s->stmt, &b, i, 0)) {
+        madb_raise_err(api, vm, NULL, s->stmt);
+        return PYL_UNDEF;
+      }
       if (is_null) return PYL_NONE;
       // 截断：库把完整长度写进 len 并置 berr，但只拷了 cap 字节。必须先扩容再重取，
       // 绝不能拿 len 去读旧缓冲（越界读）；len==(unsigned long)-1 是异常哨兵，直接拒绝。
       if (berr || len > cap) {
         unsigned long ncap;
         void* p;
-        if (len == (unsigned long)-1 || len >= (unsigned long)-2)
+        if (len == (unsigned long)-1 || len >= (unsigned long)-2) {
           madb_raise_db(api, vm, "DataError", "invalid column length");
+          return PYL_UNDEF;
+        }
         ncap = len + 1;
         p = realloc(s->cbuf, ncap);
-        if (!p) madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+        if (!p) {
+          madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+          return PYL_UNDEF;
+        }
         s->cbuf = p;
         s->ccap = ncap;
         berr = 0;
         len = 0;
         b.buffer = s->cbuf;
         b.buffer_length = ncap;
-        if (g_ma.stmt_fetch_column(s->stmt, &b, i, 0)) madb_raise_err(api, vm, NULL, s->stmt);
+        if (g_ma.stmt_fetch_column(s->stmt, &b, i, 0)) {
+          madb_raise_err(api, vm, NULL, s->stmt);
+          return PYL_UNDEF;
+        }
         if (is_null) return PYL_NONE;
-        if (berr || len > ncap)
+        if (berr || len > ncap) {
           madb_raise_db(api, vm, "DataError", "column value truncated");
+          return PYL_UNDEF;
+        }
       }
       return madb_value_text(api, vm, f, (const char*)s->cbuf, len);
     }
@@ -503,6 +580,7 @@ static pyl_value stmt_fetch_one(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s, i
   if (rc == 1) {
     s->eof = 1;
     madb_raise_err(api, vm, NULL, s->stmt);
+    return PYL_UNDEF;
   }
   // 行构造期脚本构造器（Decimal/日期类）可重入：守卫期间借 clear_pending/close 保护语句结果
   s->conn->in_fetch++;
@@ -520,7 +598,10 @@ static pyl_value stmt_fetch_row(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
   MADB_UNUSED(ab, nargs, kw);
   out = stmt_fetch_one(api, vm, s, madb_rowtype_arg(api, vm, nargs, 0),
                        nargs >= 2 ? api->arg(vm, 1) : PYL_NONE, &err);
-  if (out == PYL_UNDEF) api->raise_value(vm, err);
+  if (out == PYL_UNDEF) {
+    api->raise_value_code(vm, err);
+    return PYL_UNDEF;
+  }
   return out;
 }
 
@@ -547,7 +628,8 @@ static pyl_value stmt_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     pyl_value row = stmt_fetch_one(api, vm, s, rowtype, named_cls, &err);
     if (row == PYL_NONE) break;
     if (row == PYL_UNDEF) {
-      api->raise_value(vm, err);
+      api->raise_value_code(vm, err);
+      return PYL_UNDEF;
     }
     // list_push 只扩容不产 safepoint；row 从返回到入表之间没有 GC 点，无需逐行挂根。
     api->list_push(vm, list, row);
@@ -569,16 +651,25 @@ static pyl_value stmt_next_result(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   int rc;
   MADB_UNUSED(ab, nargs, kw);
   stmt_check(api, vm, s);
-  if (!s->conn->db || s->conn->closed)
+  if (api->pending(vm)) return PYL_UNDEF;
+  if (!s->conn->db || s->conn->closed) {
     madb_raise_db(api, vm, "ProgrammingError", "Connection not open");
-  if (s->conn->in_fetch)  // 行构造期重入：会释放正在取的行
+    return PYL_UNDEF;
+  }
+  if (s->conn->in_fetch) {
     madb_raise_db(api, vm, "ProgrammingError", "next_result() is not allowed during row fetch");
+    return PYL_UNDEF;
+  }
   if (!g_ma.stmt_more_results(s->stmt)) return PYL_FALSE;
   rc = g_ma.stmt_next_result(s->stmt);
   if (rc == -1) return PYL_FALSE;
-  if (rc != 0) madb_raise_err(api, vm, NULL, s->stmt);
+  if (rc != 0) {
+    madb_raise_err(api, vm, NULL, s->stmt);
+    return PYL_UNDEF;
+  }
   snapshot_stmt(s);
   stmt_load_result(api, vm, s);
+  if (api->pending(vm)) return PYL_UNDEF;
   return PYL_TRUE;
 }
 
@@ -626,8 +717,10 @@ static pyl_value stmt_close(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
   (void)ab;
   (void)nargs;
   (void)kw;
-  if (s->conn->in_fetch)  // 行构造期重入：stmt_free_result 会释放正在取的行
+  if (s->conn->in_fetch) {
     madb_raise_db(api, vm, "ProgrammingError", "statement cannot be closed during row fetch");
+    return PYL_UNDEF;
+  }
   stmt_close_lib(s);
   return PYL_NONE;
 }

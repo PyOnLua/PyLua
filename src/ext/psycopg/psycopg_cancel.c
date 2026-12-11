@@ -30,6 +30,7 @@ pyl_value pg_cancel_wrap(const pyl_ApiV1* api, pyl_vm* vm, lpq_cancel* cancel) {
   if (!c) {
     g_pg.free_cancel(cancel);
     pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+    return PYL_UNDEF;
   }
   c->cancel = cancel;
   return pg_new_object(api, vm, &PG_CANCEL_HOOKS, c, cancel_free);
@@ -52,10 +53,14 @@ static pyl_value cancel_cancel(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
   PgCancel* c = (PgCancel*)user;
   PG_UNUSED(ab, nargs, kw);
   buf[0] = 0;
-  if (!c || !c->cancel)
+  if (!c || !c->cancel) {
     pg_raise_db(api, vm, "OperationalError", "cancel failed: cancel pointer is NULL");
-  if (!g_pg.cancel(c->cancel, buf, (int)sizeof buf))
+    return PYL_UNDEF;
+  }
+  if (!g_pg.cancel(c->cancel, buf, (int)sizeof buf)) {
     pg_raise_db(api, vm, "OperationalError", "cancel failed: %s", buf);
+    return PYL_UNDEF;
+  }
   return PYL_NONE;
 }
 
@@ -97,6 +102,7 @@ pyl_value pg_cancel_conn_wrap(const pyl_ApiV1* api, pyl_vm* vm, lpq_cancel_conn*
   if (!c) {
     g_pg.cancel_finish(cc);
     pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+    return PYL_UNDEF;
   }
   c->cc = cc;
   return pg_new_object(api, vm, &PG_CANCEL_CONN_HOOKS, c, cc_free);
@@ -105,7 +111,10 @@ pyl_value pg_cancel_conn_wrap(const pyl_ApiV1* api, pyl_vm* vm, lpq_cancel_conn*
 // 已 finish → OperationalError
 static PgCancelConn* cc_live(const pyl_ApiV1* api, pyl_vm* vm, void* self) {
   PgCancelConn* c = (PgCancelConn*)self;
-  if (!c || !c->cc) pg_raise_db(api, vm, "OperationalError", CC_CLOSED_MSG);
+  if (!c || !c->cc) {
+    pg_raise_db(api, vm, "OperationalError", CC_CLOSED_MSG);
+    return NULL;
+  }
   return c;
 }
 
@@ -126,10 +135,13 @@ static const char* cc_error(PgCancelConn* c, char* buf, size_t cap) {
 static pyl_value cc_start_common(const pyl_ApiV1* api, pyl_vm* vm, void* user, int blocking) {
   char msg[384];
   PgCancelConn* c = cc_live(api, vm, user);
+  if (!c) return PYL_UNDEF;
   int ok = blocking ? g_pg.cancel_blocking(c->cc) : g_pg.cancel_start(c->cc);
-  if (!ok)
+  if (!ok) {
     pg_raise_db(api, vm, "OperationalError", "couldn't start cancellation: %s",
                 cc_error(c, msg, sizeof msg));
+    return PYL_UNDEF;
+  }
   return PYL_NONE;
 }
 
@@ -148,6 +160,7 @@ static pyl_value cc_blocking(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
 static pyl_value cc_poll(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs, pyl_kw* kw,
                          void* user) {
   PgCancelConn* c = cc_live(api, vm, user);
+  if (!c) return PYL_UNDEF;
   PG_UNUSED(ab, nargs, kw);
   return api->new_int(vm, (int64_t)g_pg.cancel_poll(c->cc));
 }
@@ -155,16 +168,21 @@ static pyl_value cc_poll(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
 static pyl_value cc_socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs, pyl_kw* kw,
                            void* user) {
   PgCancelConn* c = cc_live(api, vm, user);
+  if (!c) return PYL_UNDEF;
   int rv;
   PG_UNUSED(ab, nargs, kw);
   rv = g_pg.cancel_socket(c->cc);
-  if (rv == -1) pg_raise_db(api, vm, "OperationalError", "cancel connection not opened");
+  if (rv == -1) {
+    pg_raise_db(api, vm, "OperationalError", "cancel connection not opened");
+    return PYL_UNDEF;
+  }
   return api->new_int(vm, (int64_t)rv);
 }
 
 static pyl_value cc_reset(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs, pyl_kw* kw,
                           void* user) {
   PgCancelConn* c = cc_live(api, vm, user);
+  if (!c) return PYL_UNDEF;
   PG_UNUSED(ab, nargs, kw);
   g_pg.cancel_reset(c->cc);
   return PYL_NONE;

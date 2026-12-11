@@ -37,8 +37,10 @@ static pyl_value conn_close(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
                             pyl_kw* kw, void* user) {
   MadbConn* c = (MadbConn*)user;
   MADB_UNUSED(ab, nargs, kw);
-  if (c->in_fetch)  // 脚本构造器重入 close()：关连接会释放正在读的 MYSQL_RES
+  if (c->in_fetch) {
     madb_raise_db(api, vm, "ProgrammingError", "connection cannot be closed during row fetch");
+    return PYL_UNDEF;
+  }
   madb_conn_close(c);
   return PYL_NONE;
 }
@@ -48,7 +50,11 @@ static pyl_value conn_ping(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   MadbConn* c = (MadbConn*)user;
   MADB_UNUSED(ab, nargs, kw);
   madb_check_conn(api, vm, c);
-  if (g_ma.ping(c->db)) madb_raise_err(api, vm, c->db, NULL);
+  if (api->pending(vm)) return PYL_UNDEF;
+  if (g_ma.ping(c->db)) {
+    madb_raise_err(api, vm, c->db, NULL);
+    return PYL_UNDEF;
+  }
   return PYL_NONE;
 }
 
@@ -59,12 +65,14 @@ static pyl_value conn_reconnect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
   madb_bool one = 1, old = 0;
   MADB_UNUSED(ab, nargs, kw);
   madb_check_conn(api, vm, c);
+  if (api->pending(vm)) return PYL_UNDEF;
   g_ma.get_option(c->db, MADB_OPT_RECONNECT, &old);
   g_ma.optionsv(c->db, MADB_OPT_RECONNECT, &one);
   if (g_ma.reconnect(c->db)) {
     madb_bool keep = old;
     g_ma.optionsv(c->db, MADB_OPT_RECONNECT, &keep);
     madb_raise_err(api, vm, c->db, NULL);
+    return PYL_UNDEF;
   }
   g_ma.optionsv(c->db, MADB_OPT_RECONNECT, &old);
   conn_invalidate_stmts(c);  // 库把全部语句重置为未预编译状态
@@ -76,8 +84,12 @@ static pyl_value conn_reset(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
   MadbConn* c = (MadbConn*)user;
   MADB_UNUSED(ab, nargs, kw);
   madb_check_conn(api, vm, c);
+  if (api->pending(vm)) return PYL_UNDEF;
   madb_conn_clear_pending(c);
-  if (g_ma.reset_connection(c->db)) madb_raise_err(api, vm, c->db, NULL);
+  if (g_ma.reset_connection(c->db)) {
+    madb_raise_err(api, vm, c->db, NULL);
+    return PYL_UNDEF;
+  }
   conn_invalidate_stmts(c);
   return PYL_NONE;
 }
@@ -106,13 +118,20 @@ static int change_user_cb(pyl_vm* vm, void* ud) {
   (void)vm;
   // str_data 指针仅到下次 api 调用有效：逐个取副本
   x->user = madb_arg_strdup(x->api, x->vm, x->vuser, "change_user() argument 1 (user)");
-  if (x->api->type(x->vm, x->vpass) == PYL_T_STR)
+  if (x->api->pending(x->vm)) return -1;
+  if (x->api->type(x->vm, x->vpass) == PYL_T_STR) {
     x->password = madb_arg_strdup(x->api, x->vm, x->vpass, "change_user() argument 2 (password)");
-  if (x->api->type(x->vm, x->vdb) == PYL_T_STR)
+    if (x->api->pending(x->vm)) return -1;
+  }
+  if (x->api->type(x->vm, x->vdb) == PYL_T_STR) {
     x->db = madb_arg_strdup(x->api, x->vm, x->vdb, "change_user() argument 3 (database)");
+    if (x->api->pending(x->vm)) return -1;
+  }
   madb_conn_clear_pending(x->c);
-  if (g_ma.change_user(x->c->db, x->user, x->password, x->db))
+  if (g_ma.change_user(x->c->db, x->user, x->password, x->db)) {
     madb_raise_err(x->api, x->vm, x->c->db, NULL);
+    return -1;
+  }
   return 0;
 }
 
@@ -124,6 +143,7 @@ static pyl_value conn_change_user(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   (void)nargs;
   (void)kw;
   madb_check_conn(api, vm, c);
+  if (api->pending(vm)) return PYL_UNDEF;
   memset(&x, 0, sizeof x);
   x.api = api;
   x.vm = vm;
@@ -132,6 +152,7 @@ static pyl_value conn_change_user(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   x.vpass = nargs >= 2 ? api->arg(vm, 1) : PYL_NONE;
   x.vdb = nargs >= 3 ? api->arg(vm, 2) : PYL_NONE;
   madb_guard(api, vm, change_user_cb, &x, change_user_cleanup);
+  if (api->pending(vm)) return PYL_UNDEF;
   change_user_cleanup(&x);  // 成功路径同样释放（guard 只在抛错落点清）
   conn_invalidate_stmts(c);
   return PYL_NONE;
@@ -146,11 +167,17 @@ static pyl_value conn_kill(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   (void)nargs;
   (void)kw;
   madb_check_conn(api, vm, c);
+  if (api->pending(vm)) return PYL_UNDEF;
   if (nargs >= 1) id = api->as_int(vm, api->arg(vm, 0), &ok);
-  if (!ok || id < 0 || id > 0xFFFFFFFFLL)
+  if (!ok || id < 0 || id > 0xFFFFFFFFLL) {
     madb_raise_builtin(api, vm, "TypeError", "kill() argument must be an integer");
+    return PYL_UNDEF;
+  }
   madb_conn_clear_pending(c);
-  if (g_ma.kill(c->db, (unsigned long)id)) madb_raise_err(api, vm, c->db, NULL);
+  if (g_ma.kill(c->db, (unsigned long)id)) {
+    madb_raise_err(api, vm, c->db, NULL);
+    return PYL_UNDEF;
+  }
   return PYL_NONE;
 }
 
@@ -159,8 +186,12 @@ static pyl_value conn_dump_debug_info(const pyl_ApiV1* api, pyl_vm* vm, uint32_t
   MadbConn* c = (MadbConn*)user;
   MADB_UNUSED(ab, nargs, kw);
   madb_check_conn(api, vm, c);
+  if (api->pending(vm)) return PYL_UNDEF;
   madb_conn_clear_pending(c);
-  if (g_ma.dump_debug_info(c->db)) madb_raise_err(api, vm, c->db, NULL);
+  if (g_ma.dump_debug_info(c->db)) {
+    madb_raise_err(api, vm, c->db, NULL);
+    return PYL_UNDEF;
+  }
   return PYL_NONE;
 }
 
@@ -192,14 +223,23 @@ static pyl_value conn_escape_string(const pyl_ApiV1* api, pyl_vm* vm, uint32_t a
   (void)nargs;
   (void)kw;
   madb_check_conn(api, vm, c);
+  if (api->pending(vm)) return PYL_UNDEF;
   v = nargs >= 1 ? api->arg(vm, 0) : PYL_UNDEF;
   t = api->type(vm, v);
-  if (t != PYL_T_STR && t != PYL_T_BYTES)
+  if (t != PYL_T_STR && t != PYL_T_BYTES) {
     madb_raise_builtin(api, vm, "TypeError", "escape_string() argument must be str or bytes");
+    return PYL_UNDEF;
+  }
   p = t == PYL_T_STR ? (const void*)api->str_data(vm, v, &n) : api->bytes_data(vm, v, &n);
-  if (n > (size_t)(INT_MAX / 2)) madb_raise_db(api, vm, "DataError", "string too large to escape");
+  if (n > (size_t)(INT_MAX / 2)) {
+    madb_raise_db(api, vm, "DataError", "string too large to escape");
+    return PYL_UNDEF;
+  }
   buf = (char*)malloc(2 * n + 1);  // 库约定：目标缓冲至少 2*length+1
-  if (!buf) madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+  if (!buf) {
+    madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+    return PYL_UNDEF;
+  }
   len = g_ma.real_escape_string(c->db, buf, (const char*)(p ? p : ""), (unsigned long)n);
   if (len == (unsigned long)-1) {  // 出错（连接错误区有原因）：不得把 -1 当长度构造对象
     char msg[512], ss[16];
@@ -209,6 +249,7 @@ static pyl_value conn_escape_string(const pyl_ApiV1* api, pyl_vm* vm, uint32_t a
     snprintf(ss, sizeof ss, "%s", (es && *es) ? es : "HY000");
     free(buf);
     madb_raise_errno(api, vm, e, ss, msg);
+    return PYL_UNDEF;
   }
   {
     EscResReq q;
@@ -220,7 +261,8 @@ static pyl_value conn_escape_string(const pyl_ApiV1* api, pyl_vm* vm, uint32_t a
     q.out = PYL_NONE;
     if (api->pcall_native(vm, esc_res_cb, &q, &e)) {
       free(buf);
-      api->raise_value(vm, e);
+      api->raise_value_code(vm, e);
+      return PYL_UNDEF;
     }
     free(buf);
     return q.out;
@@ -265,9 +307,11 @@ static SqlCtx sql_ctx(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c, int nargs, 
   x.vm = vm;
   x.c = c;
   madb_check_conn(api, vm, c);
+  if (api->pending(vm)) return (SqlCtx){0};
   x.sql = madb_arg_strdup_len(api, vm, api->arg(vm, 0), is_prepare ? "prepare() argument 1"
                                                                    : "query() argument 1",
                               &x.sqllen);
+  if (api->pending(vm)) return (SqlCtx){0};
   if (nargs >= 2) {
     int64_t v = api->as_int(vm, api->arg(vm, 1), &ok);
     x.flag = ok ? (v != 0) : (api->truth(vm, api->arg(vm, 1), &ok) ? 1 : 0);
@@ -280,10 +324,12 @@ static SqlCtx sql_ctx(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c, int nargs, 
 static pyl_value conn_query(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                             pyl_kw* kw, void* user) {
   SqlCtx x = sql_ctx(api, vm, (MadbConn*)user, nargs, 0);
+  if (api->pending(vm)) return PYL_UNDEF;
   (void)ab;
   (void)nargs;
   (void)kw;
   madb_guard(api, vm, sql_cb, &x, sql_cleanup);
+  if (api->pending(vm)) return PYL_UNDEF;
   sql_cleanup(&x);  // 成功路径同样释放（guard 只在抛错落点清）
   return x.out;
 }
@@ -291,10 +337,12 @@ static pyl_value conn_query(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
 static pyl_value conn_prepare(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                               pyl_kw* kw, void* user) {
   SqlCtx x = sql_ctx(api, vm, (MadbConn*)user, nargs, 1);
+  if (api->pending(vm)) return PYL_UNDEF;
   (void)ab;
   (void)nargs;
   (void)kw;
   madb_guard(api, vm, sql_cb, &x, sql_cleanup);
+  if (api->pending(vm)) return PYL_UNDEF;
   sql_cleanup(&x);  // 成功路径同样释放（guard 只在抛错落点清）
   return x.out;
 }
@@ -306,8 +354,12 @@ static pyl_value conn_commit(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   MadbConn* c = (MadbConn*)user;
   MADB_UNUSED(ab, nargs, kw);
   madb_check_conn(api, vm, c);
+  if (api->pending(vm)) return PYL_UNDEF;
   madb_conn_clear_pending(c);
-  if (g_ma.commit(c->db)) madb_raise_err(api, vm, c->db, NULL);
+  if (g_ma.commit(c->db)) {
+    madb_raise_err(api, vm, c->db, NULL);
+    return PYL_UNDEF;
+  }
   return PYL_NONE;
 }
 
@@ -316,8 +368,12 @@ static pyl_value conn_rollback(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
   MadbConn* c = (MadbConn*)user;
   MADB_UNUSED(ab, nargs, kw);
   madb_check_conn(api, vm, c);
+  if (api->pending(vm)) return PYL_UNDEF;
   madb_conn_clear_pending(c);
-  if (g_ma.rollback(c->db)) madb_raise_err(api, vm, c->db, NULL);
+  if (g_ma.rollback(c->db)) {
+    madb_raise_err(api, vm, c->db, NULL);
+    return PYL_UNDEF;
+  }
   return PYL_NONE;
 }
 
@@ -331,11 +387,16 @@ static pyl_value conn_select_db(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
   (void)nargs;
   (void)kw;
   madb_check_conn(api, vm, c);
+  if (api->pending(vm)) return PYL_UNDEF;
   db = madb_arg_strdup(api, vm, api->arg(vm, 0), "select_db() argument 1");
+  if (api->pending(vm)) return PYL_UNDEF;
   madb_conn_clear_pending(c);
   rc = g_ma.select_db(c->db, db);
   free(db);
-  if (rc) madb_raise_err(api, vm, c->db, NULL);
+  if (rc) {
+    madb_raise_err(api, vm, c->db, NULL);
+    return PYL_UNDEF;
+  }
   return PYL_NONE;
 }
 
@@ -348,11 +409,16 @@ static pyl_value conn_set_character_set(const pyl_ApiV1* api, pyl_vm* vm, uint32
   (void)nargs;
   (void)kw;
   madb_check_conn(api, vm, c);
+  if (api->pending(vm)) return PYL_UNDEF;
   cs = madb_arg_strdup(api, vm, api->arg(vm, 0), "set_character_set() argument 1");
+  if (api->pending(vm)) return PYL_UNDEF;
   madb_conn_clear_pending(c);
   rc = g_ma.set_character_set(c->db, cs);
   free(cs);
-  if (rc) madb_raise_err(api, vm, c->db, NULL);
+  if (rc) {
+    madb_raise_err(api, vm, c->db, NULL);
+    return PYL_UNDEF;
+  }
   return PYL_NONE;
 }
 
@@ -365,10 +431,15 @@ static pyl_value conn_set_autocommit(const pyl_ApiV1* api, pyl_vm* vm, uint32_t 
   (void)nargs;
   (void)kw;
   madb_check_conn(api, vm, c);
+  if (api->pending(vm)) return PYL_UNDEF;
   madb_conn_clear_pending(c);
   on = api->truth(vm, api->arg(vm, 0), &err) ? 1 : 0;
   madb_check_conn(api, vm, c);  // truth 可跑 __bool__：期间 close() 会把 db 置空
-  if (g_ma.autocommit(c->db, on)) madb_raise_err(api, vm, c->db, NULL);
+  if (api->pending(vm)) return PYL_UNDEF;
+  if (g_ma.autocommit(c->db, on)) {
+    madb_raise_err(api, vm, c->db, NULL);
+    return PYL_UNDEF;
+  }
   return PYL_NONE;
 }
 
@@ -381,8 +452,10 @@ static pyl_value conn_set_auto_reconnect(const pyl_ApiV1* api, pyl_vm* vm, uint3
   (void)nargs;
   (void)kw;
   madb_check_conn(api, vm, c);
+  if (api->pending(vm)) return PYL_UNDEF;
   on = api->truth(vm, api->arg(vm, 0), &err) ? 1 : 0;
   madb_check_conn(api, vm, c);  // truth 可跑 __bool__：期间 close() 会把 db 置空
+  if (api->pending(vm)) return PYL_UNDEF;
   g_ma.optionsv(c->db, MADB_OPT_RECONNECT, &on);
   return PYL_NONE;
 }
@@ -465,9 +538,14 @@ static pyl_value conn_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, cons
   if (!strcmp(name, "thread_id")) return api->new_int(vm, db ? (int64_t)g_ma.thread_id(db) : 0);
   if (!strcmp(name, "fileno")) {
     // 底层 socket（Win64 上是句柄值）：脚本层用它构造 socket 对象
-    if (!db) madb_raise_db(api, vm, "ProgrammingError", "Connection not open");
-    if (!g_ma.get_socket)
+    if (!db) {
+      madb_raise_db(api, vm, "ProgrammingError", "Connection not open");
+      return PYL_UNDEF;
+    }
+    if (!g_ma.get_socket) {
       madb_raise_db(api, vm, "NotSupportedError", "mysql_get_socket not available");
+      return PYL_UNDEF;
+    }
     return api->new_int_u64(vm, (uint64_t)g_ma.get_socket(db));
   }
   if (!strcmp(name, "server_version_info")) return conn_server_version_info(api, vm, c);

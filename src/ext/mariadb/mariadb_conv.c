@@ -447,7 +447,8 @@ pyl_value madb_description(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fi
   d.out = PYL_NONE;
   if (api->pcall_native(vm, desc_build_cb, &d, &e)) {
     if (heap) free(cols);
-    api->raise_value(vm, e);
+    api->raise_value_code(vm, e);
+    return PYL_UNDEF;
   }
   if (heap) free(cols);
   return d.out;
@@ -525,7 +526,8 @@ static pyl_value col_tuple(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fi
   r.out = PYL_NONE;
   if (api->pcall_native(vm, col_build_cb, &r, &e)) {
     if (heap) free(v);
-    api->raise_value(vm, e);
+    api->raise_value_code(vm, e);
+    return PYL_UNDEF;
   }
   if (heap) free(v);
   return r.out;
@@ -609,7 +611,10 @@ pyl_value madb_build_row(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fiel
   pyl_value e = PYL_NONE;
   if (n > 64) {
     v = (pyl_value*)malloc((size_t)n * sizeof(pyl_value));
-    if (!v) madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+    if (!v) {
+      madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+      return 0;
+    }
     heap = 1;
   }
   r.api = api;
@@ -630,7 +635,8 @@ pyl_value madb_build_row(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fiel
       *perr = e;
       return PYL_UNDEF;
     }
-    api->raise_value(vm, e);
+    api->raise_value_code(vm, e);
+    return 0;
   }
   if (heap) free(v);
   return r.out;

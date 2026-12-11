@@ -297,7 +297,10 @@ int pg_api_init(void) {
 }
 
 void pg_ensure_lib(const pyl_ApiV1* api, pyl_vm* vm) {
-  if (!g_pg_ok && !pg_api_init()) pg_raise_db(api, vm, "OperationalError", "%s", g_pg_err);
+  if (!g_pg_ok && !pg_api_init()) {
+    pg_raise_db(api, vm, "OperationalError", "%s", g_pg_err);
+    return;
+  }
 }
 
 // ---------------------------------------------------------------- 抛错
@@ -314,7 +317,8 @@ void pg_raise_builtin(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const c
   va_start(ap, fmt);
   format_into(buf, sizeof buf, fmt, ap);
   va_end(ap);
-  api->raise_exception(vm, "builtins", cls, buf);
+  api->raise_exception_code(vm, "builtins", cls, buf);
+  return;
 }
 
 void pg_raise_db(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* fmt, ...) {
@@ -323,7 +327,8 @@ void pg_raise_db(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char* 
   va_start(ap, fmt);
   format_into(buf, sizeof buf, fmt, ap);
   va_end(ap);
-  api->raise_exception(vm, PG_EXC_MODULE, cls, buf);
+  api->raise_exception_code(vm, PG_EXC_MODULE, cls, buf);
+  return;
 }
 
 // PQerrorMessage 的副本：去掉结尾换行，以及开头的严重级别前缀（"ERROR:  " 一类，只认
@@ -354,15 +359,20 @@ void pg_clean_conn_error(const char* em, char* buf, size_t cap) {
 void pg_raise_conn_error(const pyl_ApiV1* api, pyl_vm* vm, lpq_conn* conn, const char* what) {
   char msg[384];
   const char* em = conn ? g_pg.error_message(conn) : NULL;
-  if (!em || !*em) pg_raise_db(api, vm, "OperationalError", "%s failed", what);
+  if (!em || !*em) {
+    pg_raise_db(api, vm, "OperationalError", "%s failed", what);
+    return;
+  }
   pg_clean_conn_error(em, msg, sizeof msg);
   pg_raise_db(api, vm, "OperationalError", "%s failed: %s", what, msg);
+  return;
 }
 
 void pg_need_version(const pyl_ApiV1* api, pyl_vm* vm, int ver, const char* what) {
   char buf[160];
   snprintf(buf, sizeof buf, "%s requires libpq >= %d", what, ver / 10000);
-  api->raise_exception(vm, PG_EXC_MODULE, "NotSupportedError", buf);
+  api->raise_exception_code(vm, PG_EXC_MODULE, "NotSupportedError", buf);
+  return;
 }
 
 // ---------------------------------------------------------------- 受保护调用
@@ -400,7 +410,8 @@ pyl_value pg_new_object(const pyl_ApiV1* api, pyl_vm* vm, const pyl_obj_hooks* h
   x.box = PYL_NONE;
   if (api->pcall_native(vm, new_obj_cb, &x, &e)) {
     if (on_fail) on_fail(self);
-    api->raise_value(vm, e);
+    api->raise_value_code(vm, e);
+    return PYL_UNDEF;
   }
   return x.box;
 }
@@ -410,7 +421,8 @@ void pg_guard(const pyl_ApiV1* api, pyl_vm* vm, pyl_pcall_native_fn fn, void* ud
   pyl_value e = PYL_NONE;
   if (api->pcall_native(vm, fn, ud, &e)) {
     if (cleanup) cleanup(ud);
-    api->raise_value(vm, e);
+    api->raise_value_code(vm, e);
+    return;
   }
 }
 
@@ -435,8 +447,10 @@ const void* pg_buffer_ptr(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const c
   size_t n = 0;
   const void* p = NULL;
   int bad = 0, err = 0, t;
-  if (v == PYL_UNDEF)
+  if (v == PYL_UNDEF) {
     pg_raise_builtin(api, vm, "TypeError", "missing required argument '%s'", argname);
+    return NULL;
+  }
   t = api->type(vm, v);
   // bytes/bytearray 走 PYL_T_BYTES；memoryview 与其它句柄类走 PYL_T_OTHER，由 bytes_data
   // 探测是否真是缓冲。其余类型直接拒绝——否则空容器（如 []）会被当成"空缓冲"放过
@@ -453,9 +467,11 @@ const void* pg_buffer_ptr(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const c
     }
   } else
     bad = 1;
-  if (bad)
+  if (bad) {
     pg_raise_builtin(api, vm, "TypeError", "%s must be bytes, got %s", argname,
                      pg_type_name(api, vm, v));
+    return NULL;
+  }
   *out_len = p ? n : 0;
   return p;
 }
@@ -466,9 +482,11 @@ int64_t pg_arg_int(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const char* ar
   int64_t x;
   if (pg_is_absent(v)) return dflt;
   x = api->as_int(vm, v, &ok);
-  if (!ok)
+  if (!ok) {
     pg_raise_builtin(api, vm, "TypeError", "%s must be an integer, got %s", argname,
                      pg_type_name(api, vm, v));
+    return -1;
+  }
   return x;
 }
 
@@ -476,8 +494,12 @@ unsigned char* pg_bytes_dup(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const
                             size_t* out_len) {
   size_t n = 0;
   const void* p = pg_buffer_ptr(api, vm, v, argname, &n);
+  if (api->pending(vm)) return NULL;
   unsigned char* out = (unsigned char*)malloc(n + 1);
-  if (!out) pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+  if (!out) {
+    pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+    return NULL;
+  }
   if (n) memcpy(out, p, n);
   out[n] = 0;
   if (out_len) *out_len = n;
@@ -492,13 +514,17 @@ static void oid_at(const pyl_ApiV1* api, pyl_vm* vm, pyl_value seq, int64_t i, c
   int64_t x;
   pyl_value v = api->getitem(vm, seq, api->new_int(vm, i), &err);
   *out = 0;
-  if (err || v == PYL_UNDEF)
+  if (err || v == PYL_UNDEF) {
     pg_raise_builtin(api, vm, "TypeError", "%s[%lld] is missing", what, (long long)i);
+    return;
+  }
   if (pg_is_absent(v)) return;
   x = api->as_int(vm, v, &ok);
-  if (!ok || x < 0 || x > 0xFFFFFFFFLL)
+  if (!ok || x < 0 || x > 0xFFFFFFFFLL) {
     pg_raise_builtin(api, vm, "TypeError", "%s[%lld] must be an integer or None, got %s", what,
                      (long long)i, pg_type_name(api, vm, v));
+    return;
+  }
   *out = (lpq_oid)(uint32_t)x;
 }
 
@@ -526,6 +552,7 @@ static const void* param_buffer(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, i
     snprintf(nm, sizeof nm, "param_values[%lld]", (long long)i);
     pg_raise_builtin(api, vm, "TypeError", "%s must be bytes, got %s", nm,
                      pg_type_name(api, vm, v));
+    return NULL;
   }
   return p;
 }
@@ -538,20 +565,26 @@ void pg_params_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value values_v, pyl_va
   // param_values 缺省或 None → 无参数（同上游 if param_values）
   if (!pg_is_absent(values_v)) {
     t = api->type(vm, values_v);
-    if (t != PYL_T_LIST && t != PYL_T_TUPLE)
+    if (t != PYL_T_LIST && t != PYL_T_TUPLE) {
       pg_raise_builtin(api, vm, "TypeError", "param_values must be a list or tuple, got %s",
                        pg_type_name(api, vm, values_v));
+      return;
+    }
     n = api->len(vm, values_v, &err);
-    if (err || n < 0 || n > 65535)  // libpq 的 PQ_QUERY_PARAM_MAX_LIMIT
+    if (err || n < 0 || n > 65535) {
       pg_raise_builtin(api, vm, "ValueError", "invalid number of parameters");
+      return;
+    }
   }
   p->n = (int)n;
   p->values = (char**)calloc((size_t)n + 1, sizeof(char*));
   p->lengths = (int*)calloc((size_t)n + 1, sizeof(int));
   p->formats = (int*)calloc((size_t)n + 1, sizeof(int));
   p->types = (lpq_oid*)calloc((size_t)n + 1, sizeof(lpq_oid));
-  if (!p->values || !p->lengths || !p->formats || !p->types)
+  if (!p->values || !p->lengths || !p->formats || !p->types) {
     pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+    return;
+  }
   // 单遍：逐参拷进可增长 arena（不再为"先算总长"二次 getitem；元素指针到下次 api
   // 调用即失效，所以拷完立刻取下一个）。values[i] 暂存"偏移+1"，扫完再换成指针。
   {
@@ -563,18 +596,24 @@ void pg_params_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value values_v, pyl_va
       size_t ln = 0, need;
       if ((i & 1023) == 0) api->gc_poll(vm);  // values_v 在实参区有根
       v = api->getitem(vm, values_v, api->new_int(vm, i), &err);
-      if (err || v == PYL_UNDEF)
+      if (err || v == PYL_UNDEF) {
         pg_raise_builtin(api, vm, "TypeError", "param_values[%lld] is missing", (long long)i);
+        return;
+      }
       if (api->type(vm, v) == PYL_T_NONE) continue;
       src = param_buffer(api, vm, v, i, &ln);
+      if (api->pending(vm)) return;
       if (ln > (size_t)INT_MAX) {  // libpq 的 length 是 int：超出即截断成负数
         char nm[40];
         snprintf(nm, sizeof nm, "param_values[%lld]", (long long)i);
         pg_raise_builtin(api, vm, "ValueError", "%s is too large", nm);
+        return;
       }
       need = ln + 1;
-      if (need > SIZE_MAX - used)  // 总长溢出（32 位 size_t 尤须）
+      if (need > SIZE_MAX - used) {
         pg_raise_builtin(api, vm, "MemoryError", "parameters too large");
+        return;
+      }
       if (used + need > cap) {
         size_t ncap = cap ? cap : 256;
         char* np;
@@ -586,7 +625,10 @@ void pg_params_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value values_v, pyl_va
           ncap *= 2;
         }
         np = (char*)realloc(arena, ncap);
-        if (!np) pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+        if (!np) {
+          pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+          return;
+        }
         arena = np;
         cap = ncap;
         p->arena = arena;  // 出错路径由 pg_params_free 释放（guard cleanup）
@@ -604,32 +646,42 @@ void pg_params_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value values_v, pyl_va
   if (!pg_is_absent(types_v)) {
     int64_t tn;
     t = api->type(vm, types_v);
-    if (t != PYL_T_LIST && t != PYL_T_TUPLE)
+    if (t != PYL_T_LIST && t != PYL_T_TUPLE) {
       pg_raise_builtin(api, vm, "TypeError", "param_types must be a list or tuple or None");
+      return;
+    }
     tn = api->len(vm, types_v, &err);
-    if (err || tn != n)
+    if (err || tn != n) {
       pg_raise_builtin(api, vm, "ValueError", "got %lld param_values but %lld param_types",
                        (long long)n, (long long)tn);
+      return;
+    }
     for (i = 0; i < n; i++) {
       if ((i & 1023) == 0) api->gc_poll(vm);
       oid_at(api, vm, types_v, i, "param_types", &p->types[i]);
+      if (api->pending(vm)) return;
     }
   }
   if (!pg_is_absent(formats_v)) {
     int64_t fn_;
     t = api->type(vm, formats_v);
-    if (t != PYL_T_LIST && t != PYL_T_TUPLE)
+    if (t != PYL_T_LIST && t != PYL_T_TUPLE) {
       pg_raise_builtin(api, vm, "TypeError",
                        "param_formats must be a list or tuple or None, got %s",
                        pg_type_name(api, vm, formats_v));
+      return;
+    }
     fn_ = api->len(vm, formats_v, &err);
-    if (err || fn_ != n)
+    if (err || fn_ != n) {
       pg_raise_builtin(api, vm, "ValueError", "got %lld param_values but %lld param_formats",
                        (long long)n, (long long)fn_);
+      return;
+    }
     for (i = 0; i < n; i++) {
       lpq_oid f;
       if ((i & 1023) == 0) api->gc_poll(vm);
       oid_at(api, vm, formats_v, i, "param_formats", &f);
+      if (api->pending(vm)) return;
       p->formats[i] = (int)f;
     }
   }
@@ -651,19 +703,27 @@ void pg_types_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value types_v, lpq_oid*
   *out_n = 0;
   if (pg_is_absent(types_v)) return;
   t = api->type(vm, types_v);
-  if (t != PYL_T_LIST && t != PYL_T_TUPLE)
+  if (t != PYL_T_LIST && t != PYL_T_TUPLE) {
     pg_raise_builtin(api, vm, "TypeError", "param_types must be a list or tuple or None, got %s",
                      pg_type_name(api, vm, types_v));
+    return;
+  }
   n = api->len(vm, types_v, &err);
-  if (err || n < 0 || n > 65535)
+  if (err || n < 0 || n > 65535) {
     pg_raise_builtin(api, vm, "ValueError", "invalid number of parameter types");
+    return;
+  }
   if (n == 0) return;
   *out = (lpq_oid*)calloc((size_t)n, sizeof(lpq_oid));
-  if (!*out) pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+  if (!*out) {
+    pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+    return;
+  }
   *out_n = (int)n;
   for (i = 0; i < n; i++) {
     if ((i & 1023) == 0) api->gc_poll(vm);  // types_v 在实参区有根；*out 为 malloc 区
     oid_at(api, vm, types_v, i, "param_types", &(*out)[i]);
+    if (api->pending(vm)) return;
   }
 }
 
@@ -707,6 +767,7 @@ pyl_value pg_take_buffer(const pyl_ApiV1* api, pyl_vm* vm, void* owned, const vo
   x.libpq_owned = libpq_owned;
   x.out = PYL_NONE;
   pg_guard(api, vm, buf_copy_cb, &x, buf_cleanup);
+  if (api->pending(vm)) return PYL_UNDEF;
   buf_cleanup(&x);
   return x.out;
 }
@@ -762,12 +823,17 @@ pyl_value pg_conninfo_list(const pyl_ApiV1* api, pyl_vm* vm, lpq_conninfo_option
       msg[n] = 0;
       g_pg.freemem(errmsg);
     }
-    if (n)
+    if (n) {
       pg_raise_db(api, vm, "OperationalError", "%s", msg);
-    else
+      return PYL_UNDEF;
+    }
+    else {
       pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+      return PYL_UNDEF;
+    }
   }
   pg_guard(api, vm, conninfo_build_cb, &x, conninfo_cleanup);
+  if (api->pending(vm)) return PYL_UNDEF;
   conninfo_cleanup(&x);
   return x.out;
 }
@@ -782,11 +848,19 @@ static pyl_value escape_with_conn(const pyl_ApiV1* api, pyl_vm* vm, lpq_conn* co
   char* r;
   size_t n;
   pg_ensure_lib(api, vm);
-  if (!conn) pg_raise_db(api, vm, "OperationalError", "%s failed: no connection provided", what);
+  if (api->pending(vm)) return PYL_UNDEF;
+  if (!conn) {
+    pg_raise_db(api, vm, "OperationalError", "%s failed: no connection provided", what);
+    return PYL_UNDEF;
+  }
   // 入参缓冲直接借用：libpq 调用期间没有任何 VM api 调用（无 GC 安全点），无需 malloc+memcpy
   from = pg_buffer_ptr(api, vm, data, "data", &n);
+  if (api->pending(vm)) return PYL_UNDEF;
   r = fn(conn, (const char*)(from ? from : ""), n);
-  if (!r) pg_raise_db(api, vm, "OperationalError", "%s failed", what);
+  if (!r) {
+    pg_raise_db(api, vm, "OperationalError", "%s failed", what);
+    return PYL_UNDEF;
+  }
   return pg_take_buffer(api, vm, r, r, strlen(r), 1);
 }
 
@@ -804,11 +878,18 @@ pyl_value pg_escape_string(const pyl_ApiV1* api, pyl_vm* vm, lpq_conn* conn, pyl
   size_t n, out_n;
   int err = 0;
   pg_ensure_lib(api, vm);
+  if (api->pending(vm)) return PYL_UNDEF;
   from = pg_buffer_ptr(api, vm, data, "data", &n);
-  if (n > (SIZE_MAX - 1) / 2)  // 2*n+1 溢出（32 位 size_t）
+  if (api->pending(vm)) return PYL_UNDEF;
+  if (n > (SIZE_MAX - 1) / 2) {
     pg_raise_builtin(api, vm, "ValueError", "data too large to escape");
+    return PYL_UNDEF;
+  }
   to = (char*)malloc(2 * n + 1);  // 每个字节最坏转义成两字节
-  if (!to) pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+  if (!to) {
+    pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+    return PYL_UNDEF;
+  }
   if (conn)
     out_n = g_pg.escape_string_conn(conn, to, (const char*)(from ? from : ""), n, &err);
   else
@@ -816,6 +897,7 @@ pyl_value pg_escape_string(const pyl_ApiV1* api, pyl_vm* vm, lpq_conn* conn, pyl
   if (err) {
     free(to);
     pg_raise_db(api, vm, "OperationalError", "PQescapeStringConn failed");
+    return PYL_UNDEF;
   }
   return pg_take_buffer(api, vm, to, to, out_n, 0);
 }
@@ -825,10 +907,15 @@ pyl_value pg_escape_bytea(const pyl_ApiV1* api, pyl_vm* vm, lpq_conn* conn, pyl_
   unsigned char* r;
   size_t n, to_len = 0;
   pg_ensure_lib(api, vm);
+  if (api->pending(vm)) return PYL_UNDEF;
   from = pg_buffer_ptr(api, vm, data, "data", &n);
+  if (api->pending(vm)) return PYL_UNDEF;
   r = conn ? g_pg.escape_bytea_conn(conn, (const unsigned char*)(from ? from : ""), n, &to_len)
            : g_pg.escape_bytea((const unsigned char*)(from ? from : ""), n, &to_len);
-  if (!r) pg_raise_builtin(api, vm, "MemoryError", "PQescapeBytea failed");
+  if (!r) {
+    pg_raise_builtin(api, vm, "MemoryError", "PQescapeBytea failed");
+    return PYL_UNDEF;
+  }
   // PQescapeBytea* 的 to_length 含结尾 NUL（上游同此取 len - 1）
   return pg_take_buffer(api, vm, r, r, to_len ? to_len - 1 : 0, 1);
 }
@@ -838,11 +925,16 @@ pyl_value pg_unescape_bytea(const pyl_ApiV1* api, pyl_vm* vm, pyl_value data) {
   unsigned char* r;
   size_t n, out_len = 0;
   pg_ensure_lib(api, vm);
+  if (api->pending(vm)) return PYL_UNDEF;
   // PQunescapeBytea 只收 C 串（无长度参数）：bytes 不带结尾 NUL，必须拷一份
   from = pg_bytes_dup(api, vm, data, "data", &n);
+  if (api->pending(vm)) return PYL_UNDEF;
   r = g_pg.unescape_bytea(from, &out_len);
   free(from);
-  if (!r) pg_raise_builtin(api, vm, "MemoryError", "PQunescapeBytea failed");
+  if (!r) {
+    pg_raise_builtin(api, vm, "MemoryError", "PQunescapeBytea failed");
+    return PYL_UNDEF;
+  }
   return pg_take_buffer(api, vm, r, r, out_len, 1);
 }
 
@@ -878,7 +970,9 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   PG_UNUSED(ab, nargs, kw);
   (void)user;
   pg_ensure_lib(api, vm);
+  if (api->pending(vm)) return PYL_UNDEF;
   ci = (char*)pg_bytes_dup(api, vm, pg_arg_or_kw(api, vm, 0, "conninfo"), "conninfo", NULL);
+  if (api->pending(vm)) return PYL_UNDEF;
   conn = g_pg.connectdb(ci);
   free(ci);
   return pg_conn_wrap(api, vm, conn);
@@ -891,7 +985,9 @@ static pyl_value f_connect_start(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   PG_UNUSED(ab, nargs, kw);
   (void)user;
   pg_ensure_lib(api, vm);
+  if (api->pending(vm)) return PYL_UNDEF;
   ci = (char*)pg_bytes_dup(api, vm, pg_arg_or_kw(api, vm, 0, "conninfo"), "conninfo", NULL);
+  if (api->pending(vm)) return PYL_UNDEF;
   conn = g_pg.connect_start(ci);
   free(ci);
   return pg_conn_wrap(api, vm, conn);
@@ -904,7 +1000,9 @@ static pyl_value f_ping(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
   PG_UNUSED(ab, nargs, kw);
   (void)user;
   pg_ensure_lib(api, vm);
+  if (api->pending(vm)) return PYL_UNDEF;
   ci = (char*)pg_bytes_dup(api, vm, pg_arg_or_kw(api, vm, 0, "conninfo"), "conninfo", NULL);
+  if (api->pending(vm)) return PYL_UNDEF;
   r = g_pg.ping(ci);
   free(ci);
   return api->new_int(vm, (int64_t)r);
@@ -915,6 +1013,7 @@ static pyl_value f_conninfo_get_defaults(const pyl_ApiV1* api, pyl_vm* vm, uint3
   PG_UNUSED(ab, nargs, kw);
   (void)user;
   pg_ensure_lib(api, vm);
+  if (api->pending(vm)) return PYL_UNDEF;
   return pg_conninfo_list(api, vm, g_pg.conndefaults(), NULL);
 }
 
@@ -925,7 +1024,9 @@ static pyl_value f_conninfo_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   PG_UNUSED(ab, nargs, kw);
   (void)user;
   pg_ensure_lib(api, vm);
+  if (api->pending(vm)) return PYL_UNDEF;
   ci = (char*)pg_bytes_dup(api, vm, pg_arg_or_kw(api, vm, 0, "conninfo"), "conninfo", NULL);
+  if (api->pending(vm)) return PYL_UNDEF;
   opts = g_pg.conninfo_parse(ci, &errmsg);
   free(ci);
   return pg_conninfo_list(api, vm, opts, errmsg);
