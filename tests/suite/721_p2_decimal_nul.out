@@ -1,0 +1,11 @@
+True False
+True True
+True -Infinity
+bad-exponent 1
+bad-exponent 3
+bad-exponent 4
+bad-exponent 0
+unsetenv-nul True
+system-nul True
+zip-nul True
+721 ok

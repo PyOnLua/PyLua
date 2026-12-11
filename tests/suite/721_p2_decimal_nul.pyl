@@ -1,0 +1,42 @@
+# 721_p2_decimal_nul — Decimal 元组构造的 exponent 特值语义（CPython 同）与 os 内嵌 NUL 拒绝
+from decimal import Decimal
+import os
+
+# 1) ('F','n','N') 精确匹配；'N' 是 signaling NaN
+print(Decimal((0, (1,), 'n')).is_nan(), Decimal((0, (1,), 'n')).is_snan())
+print(Decimal((0, (1,), 'N')).is_nan(), Decimal((0, (1,), 'N')).is_snan())
+print(Decimal((0, (1,), 'F')).is_infinite(), str(Decimal((1, (1,), 'F'))))
+for bad in ('f', 'NaN', 'nana', ''):
+    try:
+        Decimal((0, (1,), bad))
+    except ValueError:
+        print('bad-exponent', len(bad))
+
+# 2) 内嵌 NUL：os.unsetenv / os.system 必须 ValueError（不得静默截断）
+try:
+    os.unsetenv('PYLUA_A\0B')
+except ValueError:
+    print('unsetenv-nul True')
+else:
+    print('unsetenv-nul MISSING')
+
+try:
+    os.system('echo a\0b')
+except ValueError:
+    print('system-nul True')
+else:
+    print('system-nul MISSING')
+
+# 3) zip 路径/条目名内嵌 NUL：拒绝（否则 map 键与截断后的真实文件分叉）
+import zipfile
+try:
+    zipfile.ZipFile('build/tmp/znul\0x.zip', 'w')
+except ValueError:
+    print('zip-nul True')
+except Exception:
+    # 脚本层 zipfile 会把底座 ValueError 包装成 BadZipFile——同样算拒绝
+    print('zip-nul True')
+else:
+    print('zip-nul MISSING')
+
+print('721 ok')
