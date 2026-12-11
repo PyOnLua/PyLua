@@ -1135,7 +1135,8 @@ static Value os_unsetenv(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "unsetenv expects str");
   Str* k = (Str*)v_ptr(ARG(0));
-  if (k->len == 0 || memchr(k->data, '=', k->len))
+  if (k->len == 0 || memchr(k->data, '=', k->len) ||
+      memchr(k->data, '\0', k->len))  // 内嵌 NUL 会被 C 串接口静默截断
     pyl_error(vm, EXC_VALUE, "unsetenv: illegal name");
 #ifdef _WIN32
   wchar_t* wk = pyl_u8_to_wide(k->data, k->len);
@@ -1248,6 +1249,8 @@ struct SpawnTmp {
 
 static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
                            const SpawnEnv* env) {
+  if (memchr(cmd->data, '\0', cmd->len))
+    pyl_error(vm, EXC_VALUE, "embedded null character in command");
   int wn = MultiByteToWideChar(CP_UTF8, 0, cmd->data, (int)cmd->len + 1, nullptr, 0);
   // 非法 UTF-8（宿主直传）时 MultiByteToWideChar 返回 0：下方 (size_t)wn-1 会无符号下溢成
   // 巨大 resize（审计-11 H15）。
@@ -1415,6 +1418,8 @@ struct SpawnTmp {
 };
 static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
                            const SpawnEnv* env) {
+  if (memchr(cmd->data, '\0', cmd->len))  // execv 以 C 串收尾：内嵌 NUL 会静默截断命令
+    pyl_error(vm, EXC_VALUE, "embedded null character in command");
   bool useo = (mode & (1 | 8)) != 0, usee = (mode & (2 | 16)) != 0;
   SpawnTmp oo, oe;  // stdout / stderr 重定向
   CxxGuard<SpawnTmp> goo(vm, &oo), goe(vm, &oe);

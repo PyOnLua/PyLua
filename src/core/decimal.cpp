@@ -197,6 +197,13 @@ Value dec_wrap(VM& vm, mpd_t* owned) {
 Value dec_from_cstr_exact(VM& vm, const char* s) {
   uint32_t status = 0;
   mpd_t* m = dec_mpd_new_checked(vm);
+  // m 在移交给 dec_wrap 之前必须是异常安全的：中间 std::string 可抛 bad_alloc。
+  struct MpdHold {
+    mpd_t* p = nullptr;
+    ~MpdHold() { dec_free_mpd(p); }
+  } hold;
+  hold.p = m;
+  CxxGuard<MpdHold> gh(vm, &hold);
   // 前后空白剥除（CPython 构造器语义；内部空白仍语法错）
   while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
   const char* e = s + strlen(s);
@@ -205,14 +212,11 @@ Value dec_from_cstr_exact(VM& vm, const char* s) {
   CxxGuard<std::string> gstripped(vm, &stripped);
   mpd_qset_string_exact(m, stripped.c_str(), &status);
   status = dec_map_status(status);
-  if (status & MPD_Conversion_syntax) {
-    mpd_del(m);
+  if (status & MPD_Conversion_syntax)
     pyl_error(vm, EXC_VALUE, "Invalid literal for Decimal: '%s'", stripped.c_str());
-  }
-  if (status & MPD_Malloc_error) {
-    mpd_del(m);
+  if (status & MPD_Malloc_error)
     pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
-  }
+  hold.p = nullptr;  // 所有权移交 dec_wrap（其内部另有 RAII 兜底）
   return dec_wrap(vm, m);
 }
 
@@ -334,14 +338,17 @@ Value dec_construct(VM& vm, Value arg, DecCtx* use_ctx) {
         ds.push_back((char)('0' + d));
       }
       if (ds.empty()) ds = "0";
-      if (v_is_ptr(ev) && v_ptr(ev)->tt == T_STR) {  // 'n'/'F' 特值形态
-        char kind = ((Str*)v_ptr(ev))->len ? ((Str*)v_ptr(ev))->data[0] : 0;
+      if (v_is_ptr(ev) && v_ptr(ev)->tt == T_STR) {  // 'F'/'n'/'N' 特值形态（CPython 精确匹配）
+        Str* es = (Str*)v_ptr(ev);
+        const char kind = es->len == 1 ? es->data[0] : 0;
         mpd_t* m = dec_mpd_new_checked(vm);
-        if (kind == 'n' || kind == 'N') mpd_set_qnan(m);
-        else if (kind == 'F' || kind == 'f') mpd_set_infinity(m);
+        if (kind == 'n') mpd_set_qnan(m);
+        else if (kind == 'N') mpd_set_snan(m);  // 大写 N = signaling NaN（CPython 同）
+        else if (kind == 'F') mpd_set_infinity(m);
         else {
           mpd_del(m);
-          pyl_error(vm, EXC_VALUE, "Invalid exponent for Decimal construction");
+          pyl_error(vm, EXC_VALUE,
+                    "string argument in the third position must be 'F', 'n' or 'N'");
         }
         mpd_set_sign(m, (uint8_t)sign);
         return dec_wrap(vm, m);

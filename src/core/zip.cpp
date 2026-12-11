@@ -179,7 +179,12 @@ static void* extract_entry(VM& vm, mz_zip_archive* arc, const char* zip_path,
 static Str* z_arg_str(VM& vm, Value v, const char* who) {
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "%s expects a str argument", who);
-  return (Str*)v_ptr(v);
+  Str* s = (Str*)v_ptr(v);
+  // 路径/条目名一律以 C 串交给 miniz/CRT：内嵌 NUL 会让 map 键（按 len）与实际文件
+  // （截断处）分叉，绕过重复写者检查甚至泄漏 FILE*。CPython zipfile 同拒。
+  if (memchr(s->data, '\0', s->len))
+    pyl_error(vm, EXC_VALUE, "%s: embedded null character", who);
+  return s;
 }
 
 // __zip_stat(path) → [(name, method, crc, csize, usize, (y,m,d,H,M,S)), ...]（mtime 在 C 侧 localtime 展开——脚本层免历法换算）。文件缺失/非 zip → ValueError

@@ -2,6 +2,7 @@
 
 #include "../pyl.h"
 #include <cerrno>
+#include <climits>
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
@@ -433,6 +434,7 @@ static int win_stateful_try(uint32_t cp, bool jp, const char* c, uint32_t cn, ui
   *out = nullptr;
   *out_n = 0;
   if (cn == 0) return 0;
+  if (cn > (uint32_t)INT_MAX - 3u) return -2;  // (int)cn + 3 不得有符号溢出
   char* buf = (char*)malloc((size_t)cn + 4);
   if (!buf) return -2;
   memcpy(buf, c, cn);
@@ -899,7 +901,7 @@ static Str* win_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t cp, Str* e
       }
       if (cpv >= 0xD800 && cpv <= 0xDFFF) {  // 孤立代理项不得写进 str（审计-11 M9）
         if (em == ERR_STRICT) { sb.free_buf(vm); codec_err(vm, EXC_UNICODE_DEC, encName, "decode byte", i); }
-        utf8_put(sb, vm, 0xFFFD);
+        if (em == ERR_REPLACE) utf8_put(sb, vm, 0xFFFD);  // ignore/surrogatepass 丢弃
         continue;
       }
       utf8_put(sb, vm, cpv);
