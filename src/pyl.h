@@ -1091,6 +1091,8 @@ uint64_t gc_obj_uid(VM& vm, GCObject* o);
 uint64_t gc_obj_uid_peek(VM& vm, GCObject* o);
 // 对象是否在 nursery（Immix 或 semispace）。
 bool gc_immix_owns(VM& vm, const void* p);
+// gc.stats：Immix 对象不在 objects 链/半区缓冲里，按块遍历计数。
+uint32_t gc_immix_object_count(VM& vm);
 inline bool gc_is_nursery_object(VM& vm, GCObject* o) {
   GC& g = vm.gc;
   uint8_t* p = (uint8_t*)o;

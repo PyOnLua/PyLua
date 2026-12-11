@@ -26,6 +26,16 @@
 // 崩溃安全标记：绕过 stdio 缓冲直写 fd
 static void mark(const char* s) { _write(2, s, (unsigned int)strlen(s)); }
 
+// 环境变量开关（GC 配置/回退轨）：VM 在 vm_create 时读取。
+#ifdef _WIN32
+static void gc_env_set(const char* k, const char* v) { _putenv_s(k, v); }
+#else
+static void gc_env_set(const char* k, const char* v) {
+  if (v && *v) setenv(k, v, 1);
+  else unsetenv(k);
+}
+#endif
+
 #ifdef _WIN32
 #include <windows.h>
 // 崩溃法证（2026-11-25）：堆布局相关的间歇崩溃在 gdb 下常不复现，这里在进程内打印
@@ -1990,6 +2000,9 @@ static bool rd_list_ok(VM& vm, Value v, int marker) {
 }
 static void test_rem_dedup() {
   mark("[remdedup] enter\n");
+  // 本用例验证 semispace 老年代晋升 + 记忆集双缓冲时序：Immix 下 pinned 对象不晋升
+  //（保守 C 栈扫描），旧轨语义按 semispace 回退档覆盖。
+  gc_env_set("PYLUA_IMMIX", "0");
   VM* vm = vm_create();
   Dict* d = pyl_new_dict(*vm);
   uint32_t pd = gc_pin(*vm, v_ptrv(d));  // 根：栈槽
@@ -2101,6 +2114,7 @@ static void test_rem_dedup() {
 
   gc_unpin(*vm, pd);
   vm_destroy(vm);
+  gc_env_set("PYLUA_IMMIX", "");
   mark("[remdedup] done\n");
 }
 
@@ -2770,6 +2784,11 @@ static void test_gc_full_midprop() {
     // ③ 本轮新分配的垃圾（谁也不引用）
     Value junk = rd_new_marked(*vm, 44);
     CHECK(gf_on_heap(*vm, v_ptr(junk)));
+    // 判死不能按地址反查（旧空间块会被后续晋升复用，地址身份失效）：登记 uid，回收后
+    // 侧表项必须被删除（gc_uid_erase）。地址复用对象不会继承旧 uid。
+    CHECK(gc_obj_uid(*vm, v_ptr(junk)) != 0);
+    uint64_t junk_uid = gc_obj_uid_peek(*vm, v_ptr(junk));
+    CHECK(junk_uid != 0);
     // 全量回收撞上进行中的标记
     gc_full(*vm);
     CHECK(vm->gc.phase == GCS_PAUSE);
@@ -2786,7 +2805,7 @@ static void test_gc_full_midprop() {
     CHECK(l2->size == 1 && rd_list_ok(*vm, l2->items[0], 33));
     // ③ 垃圾被收掉：gc.collect() 的语义是"现在就把垃圾收干净"。只走完被打断的周期、不再起
     // 一轮的话它收不掉（那一轮里它是当前白）——所以必须是"先走完、再起一轮"
-    CHECK(!gf_on_heap(*vm, v_ptr(junk)));
+    CHECK(gc_obj_uid_peek(*vm, v_ptr(junk)) == 0);  // 原对象已死 → uid 侧表项删除
     // 再收一轮，确认稳定
     gc_full(*vm);
     n1 = Gp()->items[0];
@@ -2889,14 +2908,6 @@ static void test_gc_nursery_move() {
 }
 
 // ---------------- GC 配置（软设置：请求值 / 生效值） ----------------
-#ifdef _WIN32
-static void gc_env_set(const char* k, const char* v) { _putenv_s(k, v); }
-#else
-static void gc_env_set(const char* k, const char* v) {
-  if (v && *v) setenv(k, v, 1);
-  else unsetenv(k);
-}
-#endif
 
 static void test_gc_tuning_defaults() {
   mark("[gctune-defaults] enter\n");
@@ -3039,6 +3050,8 @@ static void test_gc_tuning_shrink_deferred() {
 
 static void test_gc_tuning_disable_deferred() {
   mark("[gctune-disable] enter\n");
+  // 关闭延迟语义按 semispace 用量判定（旧轨）；Immix 下需另立口径，先用回退档覆盖。
+  gc_env_set("PYLUA_IMMIX", "0");
   VM* vm = vm_create();
   VM& m = *vm;
   GC& g = m.gc;
@@ -3056,11 +3069,14 @@ static void test_gc_tuning_disable_deferred() {
   CHECK(g.nrs_pending_disable == 0);
   m.main_co.stack_top = 0;
   vm_destroy(vm);
+  gc_env_set("PYLUA_IMMIX", "");
   mark("[gctune-disable] done\n");
 }
 
 static void test_gc_tuning_fill() {
   mark("[gctune-fill] enter\n");
+  // 填充率触发按 semispace used 判定（旧轨）；Immix 下需另立口径，先用回退档覆盖。
+  gc_env_set("PYLUA_IMMIX", "0");
   VM* vm = vm_create();
   VM& m = *vm;
   GC& g = m.gc;
@@ -3076,6 +3092,7 @@ static void test_gc_tuning_fill() {
   CHECK(g.minor_count > before);
   m.main_co.stack_top = 0;
   vm_destroy(vm);
+  gc_env_set("PYLUA_IMMIX", "");
   mark("[gctune-fill] done\n");
 }
 
@@ -4115,6 +4132,9 @@ static void test_gc_destroy_mid_sweep_view() {
 // HIGH H4：payload 侧表 OOM 恢复分支必须按类型能力重登（失败登记的对象没有 GC_NRS_TRACKED）
 static void test_gc_nrs_payload_oom_recover() {
   mark("[nrspoom] enter\n");
+  // 本用例验证 semispace nrs_payload 侧表的 OOM 恢复分支；Immix 对象不走该侧表
+  //（payload 由 sweep_custom 逐对象释放），按回退档覆盖旧轨。
+  gc_env_set("PYLUA_IMMIX", "0");
   VM* vmp = vm_create();
   VM& vm = *vmp;
   if (vm.gc.stress == 0) {
@@ -4145,6 +4165,7 @@ static void test_gc_nrs_payload_oom_recover() {
     CHECK(vm.gc.payload_bytes < pb0 + 4096);
   }
   vm_destroy(vmp);
+  gc_env_set("PYLUA_IMMIX", "");
   mark("[nrspoom] done\n");
 }
 

@@ -557,6 +557,10 @@ static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
       if (fn->upvals == (Upvalue**)((char*)o + sizeof(Function)))
         fn->upvals = (Upvalue**)((char*)nw + sizeof(Function));
     }
+    if (o->tt == T_UPVAL) {  // 已闭合 upvalue 的 slot 指向自身 closed：随对象搬迁按偏移重算
+      Upvalue* u = (Upvalue*)nw;
+      if (u->slot == &((Upvalue*)o)->closed) u->slot = &u->closed;
+    }
     gc_uid_move(vm, o, nw);
     o->marked = (uint16_t)(o->marked | GC_FORWARDED);
     o->next = nw;
@@ -592,7 +596,7 @@ static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
   nw->tt = o->tt;
   uint16_t keep = (uint16_t)(o->marked &
       ~(uint16_t)(0x3u | GC_AGE_MASK | GC_FORWARDED | GC_REM_T1 | GC_COPY_PROMOTE |
-                  GC_EPOCH_MASK));
+                  GC_EPOCH_MASK | GC_SEEN));
   nw->marked = (uint16_t)(keep | (promote ? AGE_OLD : AGE_SURVIVAL) | GC_GRAY |
                           (promote ? GC_COPY_PROMOTE : 0));
   if (promote) {
@@ -617,6 +621,10 @@ static GCObject* gc_copy_nursery(VM& vm, GCObject* o) {
     if (fn->upvals == (Upvalue**)((char*)o + sizeof(Function)))
       fn->upvals = (Upvalue**)((char*)nw + sizeof(Function));
   }
+  if (o->tt == T_UPVAL) {  // 已闭合 upvalue 的 slot 指向自身 closed：随对象搬迁按偏移重算
+    Upvalue* u = (Upvalue*)nw;
+    if (u->slot == &((Upvalue*)o)->closed) u->slot = &u->closed;
+  }
   gc_uid_move(vm, o, nw);  // 惰性身份随对象搬家（未登记对象在 uids_n==0/查找未命中时零成本）
   o->marked = (uint16_t)(o->marked | GC_FORWARDED);
   o->next = nw;
@@ -631,6 +639,7 @@ static bool gc_immix_is_pinned(VM& vm, GCObject* o);
 static void gc_immix_finish(VM& vm);
 static void gc_immix_conservative_scan(VM& vm);
 static void gc_immix_mark_all_cb(void* ctx, mm::GCObject* mo);
+static void gc_immix_pin_all_cb(void* ctx, mm::GCObject* mo);
 static void traverse_obj(VM& vm, GCObject* o, bool minor_skip_old);
 static void gc_guard_snapshot(VM& vm);
 static void gc_detach_dead_memviews(VM& vm, bool minor);
@@ -657,8 +666,15 @@ static void mark_obj_gray(VM& vm, GCObject* o) {
 // 原址保留路径（保守 pin / 禁搬轮 / 搬迁 OOM 回退）专用：对象本轮必然存活，必须强制
 // 重扫其子图。不能用 mark_obj_gray：major 遗留的 BLACK 颜色在 minor 下会早退（epoch 不
 // 参与 minor 判定），子对象漏标后在 sweep 中被回收，留下悬垂字段。
+// ⚠ 必须幂等：借用 minor 的 epoch 标记“本轮已置灰/已遍历”。无条件置灰会在对象图有环
+// （实例 ↔ 属性字典/键）时形成 灰→遍历→再置灰 的死循环。gc_minor 入口推进 mark_epoch，
+// 因此 major 遗留黑（旧 epoch）仍会被强制重扫，本轮已扫过的黑（当前 epoch）直接跳过。
 static void mark_obj_gray_force(VM& vm, GCObject* o) {
-  o->marked = (uint16_t)(o->marked & ~(uint16_t)0x3u) | GC_GRAY;
+  uint16_t c = o->marked & 0x3;
+  uint16_t ep = (uint16_t)((vm.gc.mark_epoch & 3u) << GC_EPOCH_SHIFT);
+  if (c == GC_GRAY) return;  // 已在灰队列
+  if (c == GC_BLACK && (o->marked & GC_EPOCH_MASK) == ep) return;  // 本轮已遍历
+  o->marked = (uint16_t)((o->marked & ~(uint16_t)(0x3u | GC_EPOCH_MASK)) | GC_GRAY | ep);
   gray_push(vm, o);  // 溢出由 gc_gray_rescan（含 Immix）兜底
 }
 // 可写槽协议：GC 只接收字段地址，搬迁阶段就地写回转发/新地址。
@@ -1397,6 +1413,12 @@ static inline bool gc_is_dying(VM& vm, GCObject* o, bool minor) {
   }
   return dead;
 }
+// 弱引用/终结器口径的“语义死亡”：pin-only（GC_SEEN，仅被保守 C 栈字定位）视同死亡——
+// 对象为裸指针原址保活，但不再算作被程序引用（否则寄存器残留会让 __del__/弱回调永不兑现）。
+static inline bool gc_is_dying_semantic(VM& vm, GCObject* o, bool minor) {
+  if (minor && (o->marked & GC_SEEN)) return true;
+  return gc_is_dying(vm, o, minor);
+}
 
 // ============ 协程弱枚举重扫============
 // P1-4：挂起协程的跳扫判据。may_young 为 0 表示"上次扫描后栈/roots/gen_* 字段均无幼年引用，
@@ -1487,11 +1509,12 @@ static void gc_clear_revived_weakrefs(VM& vm, bool minor) {
     Value ref = w->referent;
     if (!v_is_ptr(ref)) continue;  // 已清/恒 None
     GCObject* ro = v_ptr(ref);
-    if (minor && vm.gc.copy_allowed && gc_in_nursery_from(vm, ro) && (ro->marked & GC_FORWARDED)) {
+    if (minor && vm.gc.copy_allowed && (ro->marked & GC_FORWARDED) &&
+        (gc_in_nursery_from(vm, ro) || (vm.gc.immix && gc_immix_owns(vm, ro)))) {
       w->referent = v_ptrv((GCObject*)ro->next);
       continue;
     }
-    if (!gc_is_dying(vm, ro, minor)) continue;
+    if (!gc_is_dying_semantic(vm, ro, minor)) continue;
     w->referent = VAL_NONE;
     w->callback = VAL_NONE;
   }
@@ -1503,8 +1526,15 @@ static void gc_clear_revived_weakrefs(VM& vm, bool minor) {
 static Value gc_resurrect_value(VM& vm, Value v) {
   if (!v_is_ptr(v)) return v;
   GCObject* o = v_ptr(v);
-  if (vm.gc.in_minor && gc_in_nursery_from(vm, o) && vm.gc.copy_allowed)
-    return v_ptrv(gc_copy_nursery(vm, o));
+  if (vm.gc.in_minor && vm.gc.copy_allowed) {
+    if (gc_in_nursery_from(vm, o)) return v_ptrv(gc_copy_nursery(vm, o));
+    // Immix 原址集同理：死亡对象在 gc_immix_finish 会被 sweep，复活必须复制出去
+    //（已转发的取转发地址；pinned 对象本轮存活，直接原址返回）。
+    if (vm.gc.immix && gc_immix_owns(vm, o)) {
+      if (o->marked & GC_FORWARDED) return v_ptrv((GCObject*)o->next);
+      return v_ptrv(gc_copy_nursery(vm, o));
+    }
+  }
   mark_obj_gray(vm, o);
   return v;
 }
@@ -1627,12 +1657,46 @@ static bool gc_nrs_finalizers_pass(VM& vm) {
   return resurrected;
 }
 
+// Immix 原址集终结预扫：未转发（本轮将死）且带 __del__ 的实例必须复活——它不在
+// semispace from-space/nrs_finals 侧表里，只能按块全扫。pinned/禁搬轮对象已强制标黑，
+// gc_is_dying 会跳过（本轮存活）。复活走 gc_resurrect_value → 复制到 evac/老年代。
+struct ImmixFinalCtx { VM* vm; bool minor; bool resurrected; };
+static void gc_immix_finalizer_cb(void* p, mm::GCObject* mo) {
+  ImmixFinalCtx* c = static_cast<ImmixFinalCtx*>(p);
+  VM& vm = *c->vm;
+  GCObject* o = (GCObject*)mo;
+  if (o->marked & GC_FORWARDED) return;
+  // GC_SEEN = 仅被保守 C 栈字定位（pin-only，minor 独有）：本轮原址保活，但语义上不可达。
+  // 可终结实例照常入队 __del__，不做复制（C 裸指针仍指向它，搬走即 UAF）。
+  const bool pin_only = c->minor && (o->marked & GC_SEEN) != 0;
+  if (!pin_only && !gc_is_dying(vm, o, c->minor)) return;
+  if (!gc_obj_finalize_candidate(vm, o)) return;
+  bool pushed = finals_push(vm, v_ptrv(o));
+  if (pushed) o->marked |= GC_FINALIZED;
+  if (!pin_only) {
+    Value nv = gc_resurrect_value(vm, v_ptrv(o));
+    if (pushed) vm.gc.finals[vm.gc.finals_n - 1] = nv;  // 队列持有搬迁后的地址
+  }
+  c->resurrected = true;
+}
+static bool gc_immix_prepare_finalizers(VM& vm, bool minor) {
+  if (!vm.gc.immix) return false;
+  ImmixFinalCtx c{&vm, minor, false};
+  if (minor)
+    vm.gc.immix->for_each_collect_object(&gc_immix_finalizer_cb, &c);
+  else
+    vm.gc.immix->for_each_object(&gc_immix_finalizer_cb, &c);
+  return c.resurrected;
+}
+
 // 只需在 nursery 收口前抢救"可搬且带 __del__"的实例：非移动幼年/老年代由随后的
 // major 预扫处理（提前加入会改变 __del__/close 的兑现时机，破坏生成器回收语义）。
 static void gc_prepare_finalizers_nursery(VM& vm) {
   GC& g = vm.gc;
-  if (!g.nrs[0]) return;
-  if (!gc_nrs_finalizers_pass(vm)) return;
+  if (!g.nrs[0] && !g.immix) return;
+  bool resurrected = g.nrs[0] ? gc_nrs_finalizers_pass(vm) : false;
+  if (g.immix && gc_immix_prepare_finalizers(vm, true)) resurrected = true;
+  if (!resurrected) return;
   propagate_all(vm, false);
   if (g.copy_allowed) gc_fix_weakref_referents(vm);
   gc_clear_revived_weakrefs(vm, true);
@@ -1660,16 +1724,22 @@ static void gc_prepare_finalizers(VM& vm, bool minor) {
   // major 时 nursery 也可能非空（MoveFreeze/no_move 只复位颜色、原址保留），仍走全扫。
   if (minor) {
     if (g.nrs[0] && g.nrs_used[g.nrs_active] > 0 && gc_nrs_finalizers_pass(vm)) resurrected = true;
-  } else if (g.nrs[0] && g.nrs_used[g.nrs_active] > 0) {
-    uint8_t* p = g.nrs[g.nrs_active];
-    uint8_t* end = p + g.nrs_used[g.nrs_active];
-    while (p < end) {
-      GCObject* o = (GCObject*)p;
-      uint32_t sz = o->size;
-      if (sz < sizeof(GCObject)) break;
-      p += ((size_t)sz + 15u) & ~(size_t)15u;
-      consider(o);
+    if (g.immix && gc_immix_prepare_finalizers(vm, true)) resurrected = true;
+  } else {
+    if (g.nrs[0] && g.nrs_used[g.nrs_active] > 0) {
+      uint8_t* p = g.nrs[g.nrs_active];
+      uint8_t* end = p + g.nrs_used[g.nrs_active];
+      while (p < end) {
+        GCObject* o = (GCObject*)p;
+        uint32_t sz = o->size;
+        if (sz < sizeof(GCObject)) break;
+        p += ((size_t)sz + 15u) & ~(size_t)15u;
+        consider(o);
+      }
     }
+    // major（MoveFreeze 下 full minor 被跳过、Immix 原址保留）：按块全扫未标黑的带
+    // __del__ 实例并入队。Immix 不被本轮 major 清扫，入队根保证它随后的存活。
+    if (g.immix && gc_immix_prepare_finalizers(vm, false)) resurrected = true;
   }
   if (resurrected) {
     // 复活对象可能被晋升为 OLD：必须完整遍历其子图（minor_skip_old=false），
@@ -1888,13 +1958,20 @@ static void gc_bump_move_epoch(VM& vm);  // 地址键代际推进（清扫释放
 // 而它引用的旧白子图已在本轮被回收——浮垃圾带着悬垂子指针进入老年代（weakref/__del__ 可再触达）。
 // 翻白下移到 major_atomic 的 propagate_all 之后：窗口内新对象出生为旧白，atomic 根重扫/写屏障
 // 先把可达者标黑，再翻白把未着色的旧白统一判死，垃圾当轮收掉。
+static void gc_immix_major_root_cb(void* ctx, mm::GCObject* mo) {
+  mark_obj_gray_force(*static_cast<VM*>(ctx), (GCObject*)mo);
+}
 static bool major_start(VM& vm) {
   GC& g = vm.gc;
   // 增量 major 期间不再分配 nursery（见 gc_alloc），入口先把现存 nursery 晋升干净，
   // 否则 major 的 sweep_full 会把幼年 holder 提为 OLD 而留下未登记的 OLD→nursery 边。
   // MoveFreeze 下 copy_allowed=0，full minor 只复位颜色、nursery 原址保留（无可晋升）——
   // 跳过这次纯空转；紧随的 major 标记同样覆盖 nursery 可达对象，major_finish 负责补登记/复位颜色。
-  if (g.move_freeze == 0 && g.nrs[0] && g.nrs_used[g.nrs_active]) {
+  // Immix 原址集也算 nursery 非空：immix-only 时同样要先收口（可达者晋升、死亡者 sweep），
+  // 否则 major 清扫只认 objects 链，Immix 垃圾要拖到下一轮 minor。
+  bool nursery_nonempty = (g.nrs[0] && g.nrs_used[g.nrs_active]) ||
+                          (g.immix && g.immix->used_bytes() > 0);
+  if (g.move_freeze == 0 && nursery_nonempty) {
     g.force_move++;
     gc_minor_impl(vm, true);
     g.force_move--;
@@ -1929,6 +2006,22 @@ static void major_atomic(VM& vm, bool complete) {
   gc_clear_weakrefs(vm, false);
   gc_prepare_finalizers(vm, false);
   gc_detach_dead_memviews(vm, false);
+  // Immix 保活对象（保守 pin/禁搬轮原址保留者，不在任何精确根上）的老年代子图必须随
+  // major 一起标活：major 只扫 objects 链，子对象若被清而 Immix 对象仍原址存活（pin-only/
+  // no_copy 轮还会再遍历它），下一轮就沿悬垂槽写内存（665_raise_from_move：外层 List 仅
+  // pin 保活 → 内层 List 被 major 收掉 → 复用的索引表被 GC 对象头踩写）。必须排在终结/
+  // 弱引用/视图判死之后：提前染色会让语义已死的实例/视图逃过 __del__、弱回调与 detach。
+  // 只根化 pin 表（=本轮被保留的对象），不整块遍历：否则临时容器把老年代子对象拖成活口，
+  // 延迟回收（584/585 的插件 mark 统计口径）。
+  if (vm.gc.immix) {
+    if (vm.gc.immix_pin_overflow) {  // pin 表不完整：保守起见整块根化
+      vm.gc.immix->for_each_object(&gc_immix_major_root_cb, &vm);
+    } else {
+      for (uint32_t i = 0; i < vm.gc.immix_pinned_n; i++)
+        mark_obj_gray_force(vm, vm.gc.immix_pinned[i]);
+    }
+    propagate_all(vm, false);
+  }
   gc_sweep_begin(vm);
   if (complete) gc_sweep_complete(vm);
 }
@@ -1992,6 +2085,10 @@ static size_t gc_payload_size_of(GCObject* o) {
 }
 
 // 存活对象重算（major_finish：抹平分配/释放点漏记或双记的漂移）。O(heap)，与 major 同量级。
+struct PayloadCountCtx { size_t n; };
+static void gc_payload_count_cb(void* p, mm::GCObject* mo) {
+  static_cast<PayloadCountCtx*>(p)->n += gc_payload_size_of((GCObject*)mo);
+}
 static void gc_recount_payload(VM& vm) {
   GC& g = vm.gc;
   size_t n = 0;
@@ -2008,6 +2105,11 @@ static void gc_recount_payload(VM& vm) {
         n += gc_payload_size_of(o);
       }
     }
+  }
+  if (g.immix) {
+    PayloadCountCtx c{n};
+    g.immix->for_each_object(&gc_payload_count_cb, &c);
+    n = c.n;
   }
   g.payload_bytes = n;
   if (n > g.payload_peak) g.payload_peak = n;
@@ -2139,28 +2241,52 @@ static void major_step(VM& vm, size_t budget) {
 
 // 死 MemView 的 owner 清理：必须在 sweep_young / sweep_full / nursery 重置前做，避免按释放顺序读到已释放的
 // ByteArray/Array（nursery 的 bump 顺序是“先 owner 后 view”，与 objects 链的头插顺序相反）。
+// 单个视图的 owner 修正（semispace/Immix owner 共用）：搬迁轮把 owner 指向存活副本；
+// owner 本轮死亡则清空（死亡视图不再归还导出计数）；存活/pin/禁搬轮原样保留。
+static void gc_memview_fix_owner(VM& vm, MemView* m, bool minor) {
+  GC& g = vm.gc;
+  if (m->released || !v_is_ptr(m->owner)) return;
+  GCObject* ow = v_ptr(m->owner);
+  if (!minor) {
+    if (gc_is_dying(vm, ow, false)) m->owner = VAL_NONE;
+    return;
+  }
+  if (g.immix && gc_immix_owns(vm, ow)) {
+    // Immix owner：已转发 → 指向副本；pinned/禁搬轮（标黑）→ 本轮存活；其余本轮死亡。
+    if (g.copy_allowed && (ow->marked & GC_FORWARDED)) {
+      m->owner = v_ptrv((GCObject*)ow->next);
+    } else if ((ow->marked & 0x3) == GC_BLACK) {
+      return;
+    } else if (!g.copy_allowed) {
+      return;
+    } else {
+      m->owner = VAL_NONE;
+    }
+    return;
+  }
+  if (g.nrs[0] && gc_in_nursery_from(vm, ow)) {
+    if (g.copy_allowed && (ow->marked & GC_FORWARDED)) {
+      m->owner = v_ptrv((GCObject*)ow->next);
+    } else if (!g.copy_allowed && (ow->marked & 0x3) == GC_BLACK) {
+      return;
+    } else {
+      m->owner = VAL_NONE;  // 同轮死亡的 owner：不再归还导出计数
+    }
+    return;
+  }
+  if (g.nrs[0] && gc_in_nursery_to(vm, ow)) return;
+  if (!gc_is_old(ow) && ((ow->marked & 0x3) != GC_BLACK)) m->owner = VAL_NONE;
+}
+struct MemViewFixCtx { VM* vm; bool minor; };
+static void gc_immix_view_fix_cb(void* p, mm::GCObject* mo) {
+  MemViewFixCtx* c = static_cast<MemViewFixCtx*>(p);
+  GCObject* o = (GCObject*)mo;
+  if (o->tt != T_MEMVIEW) return;
+  gc_memview_fix_owner(*c->vm, (MemView*)o, c->minor);
+}
 static void gc_detach_dead_memviews(VM& vm, bool minor) {
   GC& g = vm.gc;
-  auto fix = [&](MemView* m) {
-    if (m->released || !v_is_ptr(m->owner)) return;
-    GCObject* ow = v_ptr(m->owner);
-    if (minor) {
-      if (g.nrs[0] && gc_in_nursery_from(vm, ow)) {
-        if (g.copy_allowed && (ow->marked & GC_FORWARDED)) {
-          m->owner = v_ptrv((GCObject*)ow->next);
-        } else if (!g.copy_allowed && (ow->marked & 0x3) == GC_BLACK) {
-          return;
-        } else {
-          m->owner = VAL_NONE;  // 同轮死亡的 owner：不再归还导出计数
-        }
-        return;
-      }
-      if (g.nrs[0] && gc_in_nursery_to(vm, ow)) return;
-      if (!gc_is_old(ow) && ((ow->marked & 0x3) != GC_BLACK)) m->owner = VAL_NONE;
-    } else {
-      if (gc_is_dying(vm, ow, false)) m->owner = VAL_NONE;
-    }
-  };
+  auto fix = [&](MemView* m) { gc_memview_fix_owner(vm, m, minor); };
   if (minor && g.nrs[0]) {
 #ifdef PYLUA_APICHECK
     // 对拍：from-space 中每个 MemView 都必须在侧表里（GC_SEEN 临时标记，扫完清位）。
@@ -2262,16 +2388,23 @@ static void gc_detach_dead_memviews(VM& vm, bool minor) {
   }
   for (GCObject* o = g.objects; o && (!minor || !gc_is_old(o)); o = o->next)
     if (o->tt == T_MEMVIEW) fix((MemView*)o);
+  // Immix 视图不在 nrs_views 侧表（每轮按块全扫即可）：owner 修正必须早于 gc_immix_finish
+  // 的 sweep；死亡视图的导出计数归还在 keep_cb 里做（此时 owner 已指向存活副本或清空）。
+  if (minor && g.immix) {
+    MemViewFixCtx c{&vm, true};
+    g.immix->for_each_collect_object(&gc_immix_view_fix_cb, &c);
+  }
 }
 
 // 弱引用 referent 的搬迁修正：WeakRef.trav 有意不追 referent（弱语义），所以复制后
 // 必须按转发表把指到 from-space 的 referent 改到新地址，否则 r() 会返回悬垂值。
 static void gc_fix_weakref_referents(VM& vm) {
-  if (!vm.gc.nrs[0]) return;
+  if (!vm.gc.nrs[0] && !vm.gc.immix) return;
   for (WeakRef* w = vm.weak_head; w; w = w->next) {
     if (!v_is_ptr(w->referent)) continue;
     GCObject* r = v_ptr(w->referent);
-    if (gc_in_nursery_from(vm, r) && (r->marked & GC_FORWARDED))
+    if (!(r->marked & GC_FORWARDED)) continue;
+    if (gc_in_nursery_from(vm, r) || (vm.gc.immix && gc_immix_owns(vm, r)))
       w->referent = v_ptrv((GCObject*)r->next);
   }
 }
@@ -2517,9 +2650,22 @@ static void gc_nursery_reset_colors(VM& vm) {
 }
 
 // vm_destroy 全清：先断开所有 MemView.owner（避免跨片释放顺序），再释放 payload 与两片内存。
+static void gc_immix_destroy_clearview_cb(void*, mm::GCObject* mo) {
+  GCObject* o = (GCObject*)mo;
+  if (o->tt == T_MEMVIEW && !((MemView*)o)->released) ((MemView*)o)->owner = VAL_NONE;
+}
+static void gc_immix_destroy_payload_cb(void* p, mm::GCObject* mo) {
+  VM& vm = *static_cast<VM*>(p);
+  GCObject* o = (GCObject*)mo;
+  if (g_gc_has_payload[o->tt]) gc_free_payload(vm, o);
+}
 static void gc_nursery_destroy(VM& vm) {
   GC& g = vm.gc;
   if (g.immix) {
+    // Immix 对象不在 objects 链/半区：析构前逐一清视图 owner（避免归还计数解引用已释放
+    // owner）再释放 payload（List/Dict/Instance/ByteArray/Array/LRU）。
+    g.immix->for_each_object(&gc_immix_destroy_clearview_cb, nullptr);
+    g.immix->for_each_object(&gc_immix_destroy_payload_cb, &vm);
     delete g.immix;
     g.immix = nullptr;
   }
@@ -2817,7 +2963,11 @@ void gc_full(VM& vm) {
   // 整程前清空 nursery：所有可达年轻对象晋升，避免 major 清扫只认 objects 链而漏掉 nursery 垃圾。
   // MoveFreeze 下无法晋升（copy_allowed=0），这次 full minor 只复位颜色、nursery 原样保留；
   // major_atomic 的根重扫/标记同样覆盖 nursery，major_finish 再补 OLD→幼年登记并复位颜色。
-  if (g.move_freeze == 0 && g.nrs[0] && g.nrs_used[g.nrs_active]) {
+  // Immix 原址集也算 nursery 非空：immix-only 时同样要先收口（可达者晋升、死亡者 sweep），
+  // 否则 major 清扫只认 objects 链，Immix 垃圾要拖到下一轮 minor。
+  bool nursery_nonempty = (g.nrs[0] && g.nrs_used[g.nrs_active]) ||
+                          (g.immix && g.immix->used_bytes() > 0);
+  if (g.move_freeze == 0 && nursery_nonempty) {
     g.force_move++;
     gc_minor_impl(vm, true);
     g.force_move--;
@@ -2993,6 +3143,9 @@ static void gc_minor_impl(VM& vm, bool full) {
     g.nrs_to_cap = g.nrs_cap;
   }
   g.in_minor = 1;
+  // 新一轮 minor 的标记代际：供 mark_obj_gray_force 区分“major 遗留黑（须重扫）”与
+  // “本轮已遍历黑（幂等跳过）”——否则原址保留路径遇对象图环会死循环。
+  g.mark_epoch = (uint8_t)(g.mark_epoch % 3u + 1u);
   g.gray_n = 0;
   g.nrs_promote_all = full ? 1 : 0;
   g.copy_promote = 0;
@@ -3012,6 +3165,9 @@ static void gc_minor_impl(VM& vm, bool full) {
     }
     if (g.immix_no_copy) {
       g.immix->for_each_collect_object(&gc_immix_mark_all_cb, &vm);
+      // 同时全部记入 pin 表：禁搬轮整块原址保留，随后的 major 必须把它们当根，
+      // 否则其老年代子对象被 major 清扫后，这些对象下一轮再被遍历即写悬垂槽。
+      g.immix->for_each_collect_object(&gc_immix_pin_all_cb, &vm);
     }
   }
   gc_mark_roots(vm, true);
@@ -3061,7 +3217,26 @@ static void gc_minor_impl(VM& vm, bool full) {
     for (GCObject* h = g.old_head; h; h = h->next)
       if (g_gc_trav[h->tt] != gc_trav_none) traverse_obj(vm, h, false);
   }
+  // 保守 pin 的收尾分类必须排在精确传播之后：可达对象常常是“经复制后的 holder 在灰传播
+  // 里才被遍历到”，早于 propagate 判白会把正常可达对象误判成“仅 pin 定位”。
   propagate_all(vm, false);  // 灰集里可能含 promoted old / to-space 新对象：不按 old 跳过
+  bool pin_only_found = false;
+  if (g.immix && g.immix_pinned_n) {
+    const uint16_t pin_ep = (uint16_t)((g.mark_epoch & 3u) << GC_EPOCH_SHIFT);
+    for (uint32_t i = 0; i < g.immix_pinned_n; i++) {
+      GCObject* po = g.immix_pinned[i];
+      uint16_t c = (uint16_t)(po->marked & 0x3);
+      // 本轮已遍历（当前 epoch 的黑）或被精确根标灰：可达，跳过。
+      if (c == GC_GRAY) continue;
+      if (c == GC_BLACK && (po->marked & GC_EPOCH_MASK) == pin_ep) continue;
+      // 仅被 C 栈字定位（含 major 遗留黑）：本轮原址保活并完整遍历子图，打 GC_SEEN 让
+      // 终结/弱引用知道它语义上不可达（对象不复制——C 裸指针恒有效）。
+      po->marked |= GC_SEEN;
+      mark_obj_gray_force(vm, po);
+      pin_only_found = true;
+    }
+  }
+  if (pin_only_found) propagate_all(vm, false);  // 只遍历 pin-only 子图
 #ifdef PYLUA_APICHECK
   gc_apicheck_no_fromspace_refs(vm, full ? "minor-full" : "minor");
 #endif
@@ -3626,6 +3801,14 @@ bool gc_immix_owns(VM& vm, const void* p) {
   return vm.gc.immix && vm.gc.immix->owns(p);
 }
 
+// gc.stats 用：Immix 对象不在 objects 链/半区缓冲里，需按块遍历计数。
+static void gc_immix_count_cb(void* p, mm::GCObject*) { ++*(uint32_t*)p; }
+uint32_t gc_immix_object_count(VM& vm) {
+  uint32_t n = 0;
+  if (vm.gc.immix) vm.gc.immix->for_each_object(&gc_immix_count_cb, &n);
+  return n;
+}
+
 static bool gc_immix_is_pinned(VM& vm, GCObject* o) {
   GC& g = vm.gc;
   for (uint32_t i = 0; i < g.immix_pinned_n; i++) {
@@ -3634,30 +3817,33 @@ static bool gc_immix_is_pinned(VM& vm, GCObject* o) {
   return false;
 }
 
-static void gc_immix_pin(VM& vm, GCObject* o) {
+// 只追加（调用方保证不重复）：禁搬轮把"全部原址保留对象"一次记入 pin 表，
+// 供随后的 major 当根用；逐对象走 gc_immix_pin 的 O(n) 去重会退化成 O(n²)。
+static bool gc_immix_pin_append(VM& vm, GCObject* o) {
   GC& g = vm.gc;
-  if (gc_immix_is_pinned(vm, o)) {
-    g.immix->mark_lines((mm::GCObject*)o);
-    mark_obj_gray_force(vm, o);  // 已入 pin 表：保证子图被遍历
-    return;
-  }
   if (g.immix_pinned_n == g.immix_pinned_cap) {
     uint32_t ncap = g.immix_pinned_cap ? g.immix_pinned_cap * 2 : 64;
     GCObject** q = (GCObject**)vm.alloc_fn(vm.alloc_ud, g.immix_pinned,
         (size_t)g.immix_pinned_cap * sizeof(GCObject*),
         (size_t)ncap * sizeof(GCObject*));
-    if (!q) {
-      g.immix_pin_overflow = 1;  // 保守 pin 不完整：本轮禁止搬迁（安全降级）
-      return;
-    }
+    if (!q) return false;
     g.immix_pinned = q;
     g.immix_pinned_cap = ncap;
   }
   g.immix_pinned[g.immix_pinned_n++] = o;
   g.immix->mark_lines((mm::GCObject*)o);
-  // 保守 pin 等价于把该对象当根：C 裸指针可能在后续 native 代码里继续使用，其子对象
-  // （attrs dict / List payload / 元素）必须一并保活。只标 line 不遍历 → 子对象悬垂。
-  mark_obj_gray_force(vm, o);
+  return true;
+}
+static void gc_immix_pin(VM& vm, GCObject* o) {
+  GC& g = vm.gc;
+  if (gc_immix_is_pinned(vm, o)) {
+    g.immix->mark_lines((mm::GCObject*)o);
+    return;
+  }
+  if (!gc_immix_pin_append(vm, o)) g.immix_pin_overflow = 1;  // pin 不完整：本轮禁止搬迁（安全降级）
+  // 注意：这里不立即置灰。精确根遍历（根 + 记忆集）跑完后才能区分"被唯一定位到"
+  // 与"仅被 C 栈字钉住"：后者也要保活并遍历子图（见 gc_minor_impl 的 pin-only 段），
+  // 但可终结实例需要照常触发 __del__（否则保守扫描的寄存器残留会让终结器永不兑现）。
 }
 
 static void gc_immix_pin_word(VM& vm, uintptr_t word) {
@@ -3694,13 +3880,23 @@ static void gc_immix_mark_all_cb(void* ctx, mm::GCObject* mo) {
   // 幼年）无人标记，sweep_young 照样回收 → 保留下来的对象字段悬垂。
   mark_obj_gray_force(*vm, (GCObject*)mo);
 }
+// 禁搬轮：全部原址保留对象进入 pin 表，作为随后 major 的根（见 major_atomic）。
+static void gc_immix_pin_all_cb(void* ctx, mm::GCObject* mo) {
+  VM* vm = static_cast<VM*>(ctx);
+  if (!gc_immix_pin_append(*vm, (GCObject*)mo)) vm->gc.immix_pin_overflow = 1;
+}
 
 static bool gc_immix_keep_cb(void* ctx, mm::GCObject* mo) {
   VM& vm = *static_cast<VM*>(ctx);
   GCObject* o = (GCObject*)mo;
   if (vm.gc.immix_no_copy) return true;           // 禁搬轮：全部原址保留
-  if (o->marked & GC_FORWARDED) return false;     // 已复制：from-space 死内存
+  if (o->marked & GC_FORWARDED) return false;     // 已复制：from-space 死内存（payload 归副本）
   if (gc_immix_is_pinned(vm, o)) return true;     // 保守钉住：原址存活
+  // 真死：释放外置载荷（List/Dict/Instance/ByteArray/Array/LRU）。sweep_custom 逐块遍历
+  // 已分配对象，等价于 semispace 的 nrs_payload 侧表职责，Immix 对象不进侧表。
+  // MemView 的 owner 已在 gc_detach_dead_memviews 修正到存活副本或清空（此处只归还计数）。
+  if (o->tt == T_MEMVIEW) gc_free_memview(vm, o);
+  else if (g_gc_has_payload[o->tt]) gc_free_payload(vm, o);
   gc_uid_erase(vm, o);                            // 真死：身份侧表删除
   o->marked &= (uint16_t)~GC_NRS_TRACKED;
   return false;
@@ -3712,7 +3908,7 @@ static void gc_immix_survivor_cb(void* ctx, mm::GCObject* mo) {
   uint16_t age = (uint16_t)(o->marked & GC_AGE_MASK);
   if (!vm.gc.immix_no_copy && age < AGE_SURVIVAL) age = AGE_SURVIVAL;
   o->marked = (uint16_t)((o->marked &
-      ~(uint16_t)(0x3u | GC_AGE_MASK | GC_REM_T1 | GC_COPY_PROMOTE | GC_FORWARDED)) |
+      ~(uint16_t)(0x3u | GC_AGE_MASK | GC_REM_T1 | GC_COPY_PROMOTE | GC_FORWARDED | GC_SEEN)) |
       age | g_white(vm));
 }
 
@@ -3723,8 +3919,9 @@ static void gc_immix_finish(VM& vm) {
   g.immix->for_each_object(&gc_immix_survivor_cb, &vm);
   g.immix->finish_collection();
   g.nrs_bytes += g.immix->used_bytes();
-  g.immix_pinned_n = 0;
-  g.immix_pin_overflow = 0;
+  // pin 表与 pin_overflow 保留到下一次 minor 入口（那里清零重扫）：本轮保留对象的指针集
+  // 还要供随后的 major 当根（pin-only 对象的子图必须随 major 标活）；overflow 则提示
+  // major 走"整块根化"兜底。immix_no_copy 是本轮决策位，照旧清零。
   g.immix_no_copy = 0;
 }
 
@@ -3781,9 +3978,8 @@ void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) {
       if (mo) {
         GCObject* o = (GCObject*)mo;
         o->marked = (uint16_t)(g_white(vm) | AGE_NEW);
-        if (tt == T_MEMVIEW)
-          nrs_table_push(vm, &g.nrs_views, &g.nrs_views_n, &g.nrs_views_cap, o,
-                         GC_F_NRS_VIEWS);
+        // MemView 不登记 nrs_views：Immix 视图每轮按块全扫（detach/keep_cb 逐对象处理），
+        // 侧表只服务 semispace from-space 的 O(live) 收口。
         g.total_bytes += size;
         g.young_bytes += size;
         g.nrs_bytes += size;
@@ -4269,7 +4465,7 @@ void gc_clear_weakrefs(VM& vm, bool minor) {
     if (gc_is_dying(vm, (GCObject*)w, minor)) continue;  // (a) 垃圾 weakref：回调不触发（CPython gc 同口径）
     Value ref = w->referent;
     if (!v_is_ptr(ref)) continue;  // 已清/恒 None
-    if (!gc_is_dying(vm, v_ptr(ref), minor)) continue;
+    if (!gc_is_dying_semantic(vm, v_ptr(ref), minor)) continue;
     if (w->callback == VAL_NONE) {  // 无回调：直接清空
       w->referent = VAL_NONE;
       continue;
@@ -4443,10 +4639,9 @@ static void gc_register_builtins() {
   gc_set_movable(T_BOUND, true);
   gc_set_movable(T_WRAPPER, true);
 
-  // M3：Immix 白名单 = 无外置载荷、无终结器/弱引用、无内联自相对指针的简单类型。
-  // TUPLE/SLICE 的 Value 子引用由 traverse/复制就地回写；BIGINT/INT64/RANGE 无子引用。
-  // T_LIST/T_DICT/T_INSTANCE/BYTEARRAY/ARRAY/MEMVIEW 仍走 semispace：它们的 payload 释放、
-  // 终结器复活与 MemView 导出计数依赖 semispace 侧表，待后续里程碑接入。
+  // 新一代年轻代：全部可搬类型走 Immix（默认）。外置 payload 的死亡释放由 sweep_custom
+  // 逐对象完成（List/Dict/Instance/ByteArray/Array/LRU），MemView 导出计数在 detach+keep_cb
+  // 里归还；终结器复活由 gc_immix_prepare_finalizers 按块预扫。
   g_immix_types[T_INT64] = true;
   g_immix_types[T_BIGINT] = true;
   g_immix_types[T_TUPLE] = true;
@@ -4461,6 +4656,12 @@ static void gc_register_builtins() {
   g_immix_types[T_SET] = true;
   g_immix_types[T_DICTVIEW] = true;
   g_immix_types[T_MAPPINGPROXY] = true;
+  g_immix_types[T_LIST] = true;
+  g_immix_types[T_DICT] = true;
+  g_immix_types[T_INSTANCE] = true;
+  g_immix_types[T_BYTEARRAY] = true;
+  g_immix_types[T_ARRAY] = true;
+  g_immix_types[T_MEMVIEW] = true;
 }
 
 static void gc_ensure_registry() {

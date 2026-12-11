@@ -12,7 +12,11 @@ base = m.v5_mark_stats()
 def churn():
     xs = [m.v5_mark() for _ in range(20)]
     xs[0].set({"a": 1})
-    return len(xs)
+    n = len(xs)
+    # 先解除对插件对象的引用再返回：外层列表可能被保守 C 栈扫描钉住（解释器残留 List*），
+    # 若仍挂着元素会把插件对象一并保活，计数器就测不到“对象生灭”而只测到容器命运。
+    xs.clear()
+    return n
 
 print("churn:", churn())
 gc.collect()

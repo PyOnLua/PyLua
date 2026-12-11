@@ -199,9 +199,11 @@ eng.set_gc_nursery_auto(true);
 - `PYLUA_GC_NURSERY_KB=0` 的语义是“请求关闭”（软），不是“使用默认值”。
 - 本页参数只影响 GC 调度与 semispace 尺寸，不改变对象模型、根协议或 ABI。
 
-## 10. Immix 年轻代（实验，opt-in）
+## 10. Immix 年轻代（默认）
 
-`PYLUA_IMMIX=1` 时年轻代切换为 Immix（Block 32 KiB / Line 128 B），semispace 参数不再影响 Immix 空间；`nrs_target` 仍决定 Immix 的 Block 上限（`cap / 32 KiB`）。
+年轻代默认使用 Immix（Block 32 KiB / Line 128 B）；`PYLUA_IMMIX=0` 回退 semispace，`PYLUA_NO_MOVE=1` 恒关闭 Immix。所有可搬类型（含 LIST/DICT/INSTANCE/BYTEARRAY/ARRAY/MEMVIEW）都在 Immix 里；外置 payload 的死亡释放由 sweep 逐对象完成，终结器复活与 MemView 导出计数走 Immix 专用路径。semispace 参数不再影响 Immix 空间；`nrs_target` 仍决定 Immix 的 Block 上限（`cap / 32 KiB`）。
+
+保守 C 栈扫描会把仅被栈字定位的对象原址钉住（pin-only），该对象及其子图会持续存活到栈字消失为止；因此依赖“对象立刻可回收”的计数类测试需要先解除容器引用再采样。
 
 | 配置项 | 环境变量 | 默认 | 夹紧 |
 |---|---|---|---|

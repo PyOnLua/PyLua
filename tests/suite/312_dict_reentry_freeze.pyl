@@ -45,6 +45,9 @@ except ValueError as e:
     print('caught', e)
 drop = [[i] for i in range(300)]
 n1 = gc.stats()['objects']
+# 先清空再丢弃：外层列表可能被保守 C 栈扫描钉住（解释器残留 List*），
+# 若仍挂着 300 个子列表，计数就测不到“GC 确实在回收”。
+drop.clear()
 drop = None
 gc.collect()
 n2 = gc.stats()['objects']
