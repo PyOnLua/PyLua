@@ -553,6 +553,7 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
   Value fnv = hval(vm, fn);
   kw = v_is_ptr(pkw.get()) ? (Dict*)v_ptr(pkw.get()) : nullptr;
   Value out = pyl_call_kw(vm, fnv, n ? av.data() : nullptr, (uint32_t)n, kw);
+  if (vm.err_pending) throw PylThrown{};  // 错误码版 raise：非抛出投递在边界统一转抛
   vm.recover = saved;
   return api_ret(vm, out);
   } catch (const PylThrown&) {
@@ -879,6 +880,23 @@ static pyl_value x_raise_value_code(pyl_vm* v, pyl_value exc) {
   pyl_set_pending_error(vm, hval(vm, exc));
   return PYL_UNDEF;
 }
+static int x_pending(pyl_vm* v) { return as_vm(v).err_pending ? 1 : 0; }
+// raise_exception 的错误码版：与 x_raise_exception 同查找/构造，但登记 pending 后返回。
+// 注意异常类的 __init__ 若自身抛错仍直接上抛（与 new_exception 一致）——正常路径不抛。
+static pyl_value x_raise_exception_code(pyl_vm* v, const char* module, const char* cls,
+                                        const char* msg) {
+  VM& vm = as_vm(v);
+  if (!msg) msg = "";
+  Value c;
+  if (!ext_lookup_exc(vm, module, cls, &c)) {  // 查找失败回落 RuntimeError(msg)
+    pyl_set_pending_error(vm, pyl_make_exc(vm, EXC_RUNTIME, msg));
+    return PYL_UNDEF;
+  }
+  Value args[1] = {v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false))};
+  Value inst = pyl_call(vm, c, args, 1);
+  pyl_set_pending_error(vm, inst);
+  return PYL_UNDEF;
+}
 
 // —— v7 根作用域在 v8 变为 no-op：句柄表本身就是根，临时句柄随插件帧回收。
 // 保留三个槽只为源码平移；新插件不需要调用。
@@ -1134,8 +1152,8 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
     x_byte_len,
     // v8 同版本表尾追加：临时句柄帧内水位
     x_temp_mark, x_temp_release,
-    // v9 预备：错误码版 raise（非抛出）
-    x_raise_code, x_raise_value_code,
+    // v9 预备：错误码版 raise（非抛出）+ pending 查询
+    x_raise_code, x_raise_value_code, x_pending, x_raise_exception_code,
 };
 
 // ---- loadlib(path, symbol) 内建 ----

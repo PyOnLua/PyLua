@@ -5299,6 +5299,7 @@ int pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out) {
   vm.recover = &jb;  // owner 令牌（无 setjmp）
   try {
   *out = pyl_call_kw(vm, f, args, nargs, nullptr);
+  if (vm.err_pending) throw PylThrown{};  // 错误码版 raise 只登记不抛：此处统一转抛
   } catch (const PylThrown&) {
     if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
     return pcall_land(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, out,
@@ -5325,6 +5326,9 @@ int pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out) {
   vm.recover = &jb;  // owner 令牌（无 setjmp）
   try {
   fn(vm, ud);  // 精确根：fn 内的临时根由调用方 native 帧 / 宿主 HandleScope 收口
+  // 错误码版 raise：C 回调正常返回但置了 pending —— 必须在清 err_pending 之前转抛，
+  // 否则错误被静默吞掉（ctypes 闭包封送、make_struct 构造段都走这条路径）。
+  if (vm.err_pending) throw PylThrown{};
   } catch (const PylThrown&) {
     if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
     return pcall_land(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, out,
