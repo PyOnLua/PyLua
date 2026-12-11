@@ -322,6 +322,14 @@ struct pyl_ApiV1 {
   // ⚠ 旧 host 的表没有这两个槽：使用它的插件须与本 host 同源构建。
   uint32_t  (*temp_mark)(pyl_vm*);
   void      (*temp_release)(pyl_vm*, uint32_t mark);
+
+  // ---- v9 预备（尾加 2 槽）：错误码版 raise（非抛出） ----
+  // 登记 pending 后返回 PYL_UNDEF；调用方必须立即 return。C 帧正常返回后由
+  // ext_trampoline / 钩子分发点在 C++ 侧重抛。全部内置插件迁移完成后，`raise` /
+  // `raise_value` 本身改为同语义并升 PYL_ABI_VERSION=9。
+  // ⚠ 旧 host 的表没有这两槽：使用它的插件须与本 host 同源构建。
+  pyl_value (*raise_code)(pyl_vm*, const char* fmt, ...);
+  pyl_value (*raise_value_code)(pyl_vm*, pyl_value exc);
 };
 
 #ifdef __cplusplus

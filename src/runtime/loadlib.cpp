@@ -863,6 +863,23 @@ static void x_raise_value(pyl_vm* v, pyl_value exc) {
   pyl_throw(vm, hval(vm, exc));  // v2：抛既有异常对象（noreturn——同 x_raise 调用点纪律）
 }
 
+// v9 预备：错误码版 raise —— 登记 pending 后返回 PYL_UNDEF，不抛（C 帧必须正常返回）。
+static pyl_value x_raise_code(pyl_vm* v, const char* fmt, ...) {
+  VM& vm = as_vm(v);
+  char buf[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  pyl_set_pending_error(vm, pyl_make_exc(vm, EXC_RUNTIME, buf));
+  return PYL_UNDEF;
+}
+static pyl_value x_raise_value_code(pyl_vm* v, pyl_value exc) {
+  VM& vm = as_vm(v);
+  pyl_set_pending_error(vm, hval(vm, exc));
+  return PYL_UNDEF;
+}
+
 // —— v7 根作用域在 v8 变为 no-op：句柄表本身就是根，临时句柄随插件帧回收。
 // 保留三个槽只为源码平移；新插件不需要调用。
 static uint32_t x_roots_mark(pyl_vm* v) { return as_vm(v).abi_roots_n; }
@@ -1020,32 +1037,39 @@ Value pyl_ext_hook_getattr(VM& vm, PluginObj* po, Str* name, int* err) {
   HookFrame hf(vm, po);
   pyl_value rh = hk->getattr(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self,
                             name->data, err);
+  if (vm.err_pending) throw PylThrown{};  // 错误码版 raise：C 帧已正常返回
   return abi_handle_get(vm, rh);
 }
 int pyl_ext_hook_setattr(VM& vm, PluginObj* po, Str* name, Value v) {
   const pyl_obj_hooks* hk = po->hooks;
   HookFrame hf(vm, po);
-  return hk->setattr(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, name->data,
-                     abi_handle_temp(vm, v));
+  int rc = hk->setattr(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, name->data,
+                       abi_handle_temp(vm, v));
+  if (vm.err_pending) throw PylThrown{};  // 错误码版 raise：C 帧已正常返回
+  return rc;
 }
 Value pyl_ext_hook_getitem(VM& vm, PluginObj* po, Value key, int* err) {
   const pyl_obj_hooks* hk = po->hooks;
   HookFrame hf(vm, po);
   pyl_value rh = hk->getitem(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self,
                             abi_handle_temp(vm, key), err);
+  if (vm.err_pending) throw PylThrown{};  // 错误码版 raise：C 帧已正常返回
   return abi_handle_get(vm, rh);
 }
 int pyl_ext_hook_contains(VM& vm, PluginObj* po, Value item, int* err) {
   const pyl_obj_hooks* hk = po->hooks;
   HookFrame hf(vm, po);
-  return hk->contains(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self,
-                      abi_handle_temp(vm, item), err);
+  int rc = hk->contains(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self,
+                        abi_handle_temp(vm, item), err);
+  if (vm.err_pending) throw PylThrown{};  // 错误码版 raise：C 帧已正常返回
+  return rc;
 }
 int pyl_ext_hook_iter(VM& vm, PluginObj* po, Value* out) {
   const pyl_obj_hooks* hk = po->hooks;
   HookFrame hf(vm, po);
   pyl_value rh = PYL_UNDEF;
   int rc = hk->iter(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, &rh);
+  if (vm.err_pending) throw PylThrown{};  // 错误码版 raise：C 帧已正常返回
   if (rc) *out = abi_handle_get(vm, rh);
   return rc;
 }
@@ -1054,18 +1078,22 @@ int pyl_ext_hook_next(VM& vm, PluginObj* po, Value* out) {
   HookFrame hf(vm, po);
   pyl_value rh = PYL_NONE;
   int rc = hk->next(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, &rh);
+  if (vm.err_pending) throw PylThrown{};  // 错误码版 raise：C 帧已正常返回
   if (rc) *out = abi_handle_get(vm, rh);
   return rc;
 }
 int64_t pyl_ext_hook_len(VM& vm, PluginObj* po, int* err) {
   const pyl_obj_hooks* hk = po->hooks;
   HookFrame hf(vm, po);
-  return hk->len(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, err);
+  int64_t n = hk->len(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, err);
+  if (vm.err_pending) throw PylThrown{};  // 错误码版 raise：C 帧已正常返回
+  return n;
 }
 Value pyl_ext_hook_repr(VM& vm, PluginObj* po, int* err) {
   const pyl_obj_hooks* hk = po->hooks;
   HookFrame hf(vm, po);
   pyl_value rh = hk->repr(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, po->self, err);
+  if (vm.err_pending) throw PylThrown{};  // 错误码版 raise：C 帧已正常返回
   return abi_handle_get(vm, rh);
 }
 
@@ -1106,6 +1134,8 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
     x_byte_len,
     // v8 同版本表尾追加：临时句柄帧内水位
     x_temp_mark, x_temp_release,
+    // v9 预备：错误码版 raise（非抛出）
+    x_raise_code, x_raise_value_code,
 };
 
 // ---- loadlib(path, symbol) 内建 ----
