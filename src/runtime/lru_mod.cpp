@@ -50,7 +50,7 @@ Value lru_make_key(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool typed) 
   t->hash = 0;
   // 键元组可能以 OLD 出生（GCS_SWEEP/禁搬窗/超大）：填充完毕后补 OLD→幼年屏障（审计-11 C2）
   auto done = [&]() -> Value {
-    if (!gc_is_nursery_object(vm, (GCObject*)t))
+    if (!gc_is_young_object(vm, (GCObject*)t))
       for (uint32_t i = 0; i < t->len; i++) gc_barrier(vm, (GCObject*)t, t->items[i]);
     return v_ptrv(t);
   };

@@ -281,8 +281,7 @@ bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain, bool strip) {
 }
 
 // ---------------- 反序列化 ----
-static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6body, bool v8body,
-                          bool v18body, int depth = 0);
+static Proto* deser_proto(VM& vm, Reader& r, int depth = 0);
 
 static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
                           uint32_t nupvals, uint32_t nparams, uint32_t ntry, uint32_t nkwo,
@@ -360,8 +359,7 @@ static void rstr_opt_std(Reader& r, bool* has, std::string* out) {
   else r.bad = true;
 }
 
-static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6body, bool v8body,
-                          bool v18body, int depth) {
+static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   // 嵌套 Proto 深度上限——crafted 深链可在递归 deser 中打爆 C 栈（仅结构/范围校验，不逐指令校验 op/寄存器/跳转——已知问题记档：畸形 .plc 未定义行为）
   // 与 parser.h MAX_NEST 对齐：编译器允许的嵌套深度必须能被序列化/反序列化。
   static constexpr int MAX_PROTO_DEPTH = 250;
@@ -418,7 +416,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   std::vector<Proto*> children;
   CxxGuard<std::vector<Proto*>> gchildren(vm, &children);
   for (uint32_t i = 0; i < nprotos && !r.bad; i++) {
-    Proto* c = deser_proto(vm, r, v2body, v4body, v6body, v8body, v18body, depth + 1);
+    Proto* c = deser_proto(vm, r, depth + 1);
     if (!c) return nullptr;
     children.push_back(c);
   }
@@ -453,7 +451,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
     tbs[i].end = r.r32();
     tbs[i].handler = r.r32();
     tbs[i].depth = r.r8();
-    if (v6body) tbs[i].hend = r.r32();  // v6+；旧档留 0 → 隐式 context 区间空恒不命中
+    tbs[i].hend = r.r32();
   }
   uint8_t numparams = r.r8();
   uint8_t is_vararg = r.r8();
@@ -463,7 +461,7 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
   uint32_t nkwo = 0;
   std::vector<Str*> kwos;
   CxxGuard<std::vector<Str*>> gkwos(vm, &kwos);
-  if (v2body && !r.bad) {  // v2+ 追加段：仅关键字形参名
+  if (!r.bad) {  // 仅关键字形参名
     nkwo = r.r32();
     if (r.bad || nkwo > 250 || nkwo > r.rem()) return nullptr;
     kwos.resize(nkwo, nullptr);
@@ -472,28 +470,28 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
       if (r.bad) break;
     }
   }
-  std::string annot_s;  // v4+ 追加段：注解源码串
+  std::string annot_s;  // 注解源码串
   CxxGuard<std::string> gannot(vm, &annot_s);
   bool has_annot = false;
-  if (v4body && !r.bad) rstr_opt_std(r, &has_annot, &annot_s);
-  std::string doc_s, qual_s;  // v8+ 追加段：doc、qualname、first_line；v12+：nposonly
+  if (!r.bad) rstr_opt_std(r, &has_annot, &annot_s);
+  std::string doc_s, qual_s;  // doc、qualname、first_line、nposonly
   CxxGuard<std::string> gdoc(vm, &doc_s), gqual(vm, &qual_s);
   bool has_doc = false, has_qual = false;
   uint32_t first_line = 0;
   uint8_t nposonly = 0;
-  if (v8body && !r.bad) {
+  if (!r.bad) {
     rstr_opt_std(r, &has_doc, &doc_s);
     if (!r.bad) rstr_opt_std(r, &has_qual, &qual_s);
     if (!r.bad) first_line = r.r32();
     if (!r.bad) nposonly = r.r8();  // v12+
   }
-  // v18+ 追加段：局部变量调试信息（唯一名表 + 区间条目）
+  // 局部变量调试信息（唯一名表 + 区间条目）
   std::vector<Str*> vns;
   CxxGuard<std::vector<Str*>> gvns(vm, &vns);
   std::vector<ProtoLocalVar> lvs;
   CxxGuard<std::vector<ProtoLocalVar>> glvs(vm, &lvs);
   uint32_t nvn = 0, nlv = 0;
-  if (v18body && !r.bad) {
+  if (!r.bad) {
     nvn = r.r32();
     if (r.bad || nvn > 65535 || nvn > r.rem()) return nullptr;
     vns.resize(nvn, nullptr);
@@ -552,8 +550,8 @@ static Proto* deser_proto(VM& vm, Reader& r, bool v2body, bool v4body, bool v6bo
     // handler == ncode 亦越界（pc 越过末指令执行）——>= 收口
     if (tbs[i].start > tbs[i].end || tbs[i].end > ncode || tbs[i].handler >= ncode)
       return nullptr;
-    // v6+：hend 为区间终点（== ncode 合法：RERAISE 恰为末指令），仅界外拒收
-    if (v6body && tbs[i].hend > ncode) return nullptr;
+    // hend 为区间终点（== ncode 合法：RERAISE 恰为末指令），仅界外拒收
+    if (tbs[i].hend > ncode) return nullptr;
     // 进处理器时写 base[depth]（异常对象槽）：depth 必须落在帧内
     if (tbs[i].depth >= maxstack) return nullptr;
   }
@@ -687,9 +685,9 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
   uint32_t ver = 0;
   memcpy(&ver, buf + 4, 4);
 
-  // 兼容只读：v16/v17 无局部变量调试段；v18/v19 追加。更早版本（旧注解模型）一律拒收。
-  const bool is_crypt = (ver == 17 || ver == PYL_PLC_VER_CRYPT);
-  const bool is_plain = (ver == 16 || ver == PYL_PLC_VER_PLAIN);
+  // 只接受当前版本（v18 明文 / v19 加密）；更早或更新的版本一律拒收（缓存按陈旧处理、重编译覆写）。
+  const bool is_crypt = (ver == PYL_PLC_VER_CRYPT);
+  const bool is_plain = (ver == PYL_PLC_VER_PLAIN);
   // 【审计-11 C3】body 与其 CxxGuard 必须在 setjmp/vm.recover 之后构造：此前注册的守卫
   // owner 是外层落点，本层 OOM longjmp 既不清理它、外层又会析构已退栈的局部（UAF）。
   // freeze 提前到 setjmp 前：正文解密/CRC 不分配 GC 对象，仅使后续反序列化处于冻结窗。
@@ -758,7 +756,7 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
   Proto* p = nullptr;
   if (body_ok) {
     Reader r{body.data(), body.size(), 0, false};
-    p = deser_proto(vm, r, ver >= 2, ver >= 4, ver >= 6, ver >= 16, ver >= 18);
+    p = deser_proto(vm, r);
   }
   vm.recover = dz_saved;
   vm.gc.freeze--;

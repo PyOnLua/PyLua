@@ -38,7 +38,7 @@
 
 ### 2.1 `.pil` ABI 约束
 
-插件 ABI 当前为 **v7 / 62 槽**（`src/host/pylua_ext.h`；v5 能力于 2026-12-04 落地，v7 最终布局删除了 `pin/unpin` 并新增 `roots_mark/roots_push/roots_release`，见 [插件开发.md](插件开发.md) §2）：
+插件 ABI 当前为 **v9 / 70 槽**（`src/host/pylua_ext.h`；`pyl_value` 为句柄、句柄本身即根，见 [插件开发.md](插件开发.md) §2）：
 
 - 能构造 `int/float/str/bytes/list/dict/tuple/set/frozenset/module/function/T_PLUGIN`；
 - 能按 `module.cls` 实例化并抛出已存在的脚本异常类（`new_exception` / `raise_exception`），失败按类型化异常传播；

@@ -61,7 +61,6 @@ static const char* opnames[OP_COUNT] = {
   "FCMPLT", "FCMPLE", "FCMPGT", "FCMPGE", "FCMPEQ", "FCMPNE",
   "ADDI", "SUBI", "MULI", "IADDI", "ISUBI", "IMULI",
   "FORPREP", "FORLOOP",
-  "SAFEPOINT",
   "ADD_II", "SUB_II", "MUL_II",
 };
 const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
@@ -257,15 +256,6 @@ static Value gen_stopiter_to_runtime(VM& vm, Value exc) {
   return re;
 }
 
-// ---- 装载期守护锚 ----
-// 线程级单槽：保留给旧宿主查询/嵌套；新轨不再用非局部跳转投递。
-static thread_local jmp_buf* pyl_g_fatal_anchor = nullptr;
-jmp_buf* pyl_set_fatal_anchor(jmp_buf* b) {
-  jmp_buf* prev = pyl_g_fatal_anchor;
-  pyl_g_fatal_anchor = b;
-  return prev;
-}
-
 [[noreturn]] void pyl_throw(VM& vm, Value exc) {
   vm.err = exc;
   vm.err_pending = 1;
@@ -333,7 +323,7 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg) {
   in->attrs_version = 0;
   in->attrs = nullptr;
   in->attrs = pyl_new_dict(vm);
-  // 异常实例可能以 OLD 出生（GCS_SWEEP/禁搬窗）：attrs 为 nursery 字典时必须入记忆集
+  // 异常实例可能以 OLD 出生（GCS_SWEEP/禁搬窗）：attrs 为 young 字典时必须入记忆集
   gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));
   Value m = v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false));
   Value at = v_ptrv(pyl_new_tuple(vm, &m, 1));
@@ -860,8 +850,8 @@ static Value seq_repeat(VM& vm, Value a, int64_t n) {
           memcpy(tmp->items + tmp->size, tmp->items, (size_t)chunk * sizeof(Value));
           tmp->size += (uint32_t)chunk;
         }
-        // 产物可能非 nursery 出生（PROPAGATE 期/清扫期/禁搬/超大）：批量拷贝后统一补屏障
-        if (!gc_is_nursery_object(vm, (GCObject*)tmp))
+        // 产物可能非 young 出生（PROPAGATE 期/清扫期/禁搬/超大）：批量拷贝后统一补屏障
+        if (!gc_is_young_object(vm, (GCObject*)tmp))
           for (uint32_t i = 0; i < tmp->size; i++)
             gc_barrier(vm, (GCObject*)tmp, tmp->items[i]);
       }
@@ -882,7 +872,7 @@ static Value seq_repeat(VM& vm, Value a, int64_t n) {
           memcpy(out->items + sz, out->items, (size_t)chunk * sizeof(Value));
           sz += chunk;
         }
-        if (!gc_is_nursery_object(vm, (GCObject*)out))
+        if (!gc_is_young_object(vm, (GCObject*)out))
           for (uint32_t i = 0; i < out->len; i++)
             gc_barrier(vm, (GCObject*)out, out->items[i]);
       }
@@ -1000,8 +990,8 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         t->len = (uint32_t)tot; t->hash_ok = 0; t->hash = 0;
         if (x->len) memcpy(t->items, x->items, (size_t)x->len * sizeof(Value));
         if (y->len) memcpy(t->items + x->len, y->items, (size_t)y->len * sizeof(Value));
-        // 产物可能非 nursery 出生（PROPAGATE 期/清扫期/禁搬/超大）：批量拷贝后补屏障
-        if (!gc_is_nursery_object(vm, (GCObject*)t))
+        // 产物可能非 young 出生（PROPAGATE 期/清扫期/禁搬/超大）：批量拷贝后补屏障
+        if (!gc_is_young_object(vm, (GCObject*)t))
           for (uint32_t i = 0; i < t->len; i++) gc_barrier(vm, (GCObject*)t, t->items[i]);
         return v_ptrv(t);
       }
@@ -1624,7 +1614,7 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
     if (extra) {
       memcpy(t->items, co->stack + func_idx + 1 + params, extra * sizeof(Value));
       // 超大 vararg 元组（>16KiB）或 GCS_SWEEP/禁搬窗出生即 OLD：需补 OLD→幼年屏障
-      if (!gc_is_nursery_object(vm, (GCObject*)t))
+      if (!gc_is_young_object(vm, (GCObject*)t))
         for (uint32_t i = 0; i < extra; i++) gc_barrier(vm, (GCObject*)t, t->items[i]);
     }
     for (uint32_t i = 0; i < np; i++) co->stack[fb + i] = co->stack[func_idx + 1 + i];
@@ -2288,7 +2278,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
       return PRE_NATIVE_DONE;
     }
     case T_NATIVE: {
-      // native 调用边界 = HandleScope 边界：fn 内为了跨 pyl_call 挂的临时根在返回时全部释放；
+      // native 调用边界 = RootScope 边界：fn 内为了跨 pyl_call 挂的临时根在返回时全部释放；
       // 返回值先写入扫描栈槽（co->stack[func_idx]）再收口，因此不会悬空。
       uint32_t roots0 = co->roots_n;
       Value r;
@@ -2324,13 +2314,13 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
       if (fn->p->flags & PF_GENERATOR) {  // 生成器：创建即挂起，不执行
         // 以下 la / g 建出即写回栈槽（g 引用 la），其间只有分配——不入根（_tmp）
         List* la = pyl_new_list_tmp(vm);
-        // la 到被 g->gen_args 接住之前只有 push/pyl_new_coroutine 的分配——不是 GC 点
+        // la 到被 g->gen_args 接住之前只有 push/pyl_new_coroutine_tmp 的分配——不是 GC 点
         for (uint32_t i = 0; i < nargs; i++) list_push(vm, la, co->stack[func_idx + 1 + i]);
         Coroutine* g = pyl_new_coroutine_tmp(vm, f, la);
         if (kw) {
           // 首帧 bind_args 消费——曾整体丢掉致 await a2(1, y=2) 的 y 落默认参
           stack_grow(vm, g, la->size + 3);
-          // P0：初栈/扩容段已 nil 填充（pyl_new_coroutine/stack_grow），占位区[0..size] 不再是未初始化 malloc——纯抬升即可
+          // P0：初栈/扩容段已 nil 填充（pyl_new_coroutine_tmp/stack_grow），占位区[0..size] 不再是未初始化 malloc——纯抬升即可
           g->stack[1 + la->size] = v_ptrv(kw);
           stack_raise_top(g, 2 + la->size, 2 + la->size);
         }
@@ -2685,7 +2675,7 @@ static inline bool inl_resume_begin(VM& vm, Coroutine* g, Instruction* pc_at, ui
   if (g->gen_func != VAL_NONE) return false;  // 首帧（懒启动未消费）留原嵌套路径
   // 与 pyl_resume 同一条不变式：即将运行 ⇒ 挂起期"无需扫描"的标记作废。内联 resume 绕过
   // pyl_resume，若不在此复位，生成器先前被扫描成 may_young=0 后，内联期间新写入栈/根的幼年
-  // 引用会在下次 minor 被 gc_rescan_coroutines 跳扫，nursery 清空后留下悬垂 Value。
+  // 引用会在下次 minor 被 gc_rescan_coroutines 跳扫，young 清空后留下悬垂 Value。
   g->may_young = 1;
   InlineResume* ir = &vm.inl_pool[vm.inl_n++];
   ir->prev = vm.inl_top;
@@ -2697,7 +2687,7 @@ static inline bool inl_resume_begin(VM& vm, Coroutine* g, Instruction* pc_at, ui
   ir->rf.native_depth = vm.native_depth;
   ir->rf.co = g;
   ir->rf.caller = vm.co;
-  ir->rf.roots_n0 = vm.co->roots_n;   // 调用方协程的 HandleScope 水位
+  ir->rf.roots_n0 = vm.co->roots_n;   // 调用方协程的 RootScope 水位
   vm.resume_top = &ir->rf;
   vm.inl_top = ir;
   g->prev = vm.co;
@@ -2719,7 +2709,7 @@ static inline void inl_resume_end(VM& vm, InlineResume* ir, bool has_value, Valu
   caller->status = CO_RUNNING;
   vm.co = caller;
   g->roots_n = ir->gen_roots_n0;      // 生成器内创建、未随返回值上交的临时根
-  caller->roots_n = ir->rf.roots_n0;  // 调用方 HandleScope 水位恢复
+  caller->roots_n = ir->rf.roots_n0;  // 调用方 RootScope 水位恢复
   if (has_value) caller->ci->base[ir->reg] = v;  // 跨 co 栈写：值即将由调用方帧持有
 }
 
@@ -2731,7 +2721,7 @@ static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
   InlineResume* inl_top0 = vm.inl_top;
   ResumeFrame* resume_top0 = vm.resume_top;
   Coroutine* entry_co = vm.co;
-  uint32_t roots_n0 = entry_co->roots_n;  // 精确根水位：longjmp 抛弃的 HandleScope 在此收口
+  uint32_t roots_n0 = entry_co->roots_n;  // 精确根水位：longjmp 抛弃的 RootScope 在此收口
   uint32_t localpin_n0 = vm.local_pin_n;   // LocalPin 水位：落点摘除被抛弃帧的局部根
   CallInfo* ci = vm.co->ci;
   Proto* proto = ci->proto;
@@ -2777,7 +2767,7 @@ enter_loop:;
 #endif
 
 #ifdef PYL_COMPUTED_GOTO
-  static_assert(OP_COUNT == 88, "sync disp[] and 128-slot padding");
+  static_assert(OP_COUNT == 87, "sync disp[] and 128-slot padding");
 #define BAD8 &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode
   static void* disp[128] = {
     &&L_MOVE, &&L_LOADK, &&L_LOADI, &&L_LOADNIL, &&L_LOADTRUE, &&L_LOADFALSE,
@@ -2805,9 +2795,8 @@ enter_loop:;
     &&L_ADDI, &&L_SUBI, &&L_MULI,
     &&L_IADDI, &&L_ISUBI, &&L_IMULI,
     &&L_FORPREP, &&L_FORLOOP,
-    &&L_SAFEPOINT,
     &&L_ADD_II, &&L_SUB_II, &&L_MUL_II,
-    BAD8, BAD8, BAD8, BAD8, BAD8,
+    BAD8, BAD8, BAD8, BAD8, BAD8, &&bad_opcode,
   };
 #undef BAD8
 #endif
@@ -3821,7 +3810,7 @@ enter_loop:;
         memcpy(l->items, vm.co->ci->base + i_a(inst) + 1, n * sizeof(Value));
         l->size = n;
         // 列表可能以 OLD 出生（GCS_SWEEP/禁搬窗）：批量拷贝后补 OLD→幼年屏障
-        if (!gc_is_nursery_object(vm, (GCObject*)l))
+        if (!gc_is_young_object(vm, (GCObject*)l))
           for (uint32_t i = 0; i < n; i++) gc_barrier(vm, (GCObject*)l, l->items[i]);
       }
       vm.co->ci->base[i_a(inst)] = v_ptrv(l);
@@ -3834,7 +3823,7 @@ enter_loop:;
       if (!(v_is_ptr(lv) && v_ptr(lv)->tt == T_LIST))
         pyl_error(vm, EXC_RUNTIME, "LIST_APPEND expects list");
       list_push(vm, (List*)v_ptr(lv), ev);
-      gc_safepoint_blocked(vm);  // 原 OP_SAFEPOINT 前置换点尾随化（批量字面量逐项仍受控）
+      gc_safepoint_blocked(vm);  // 分配 handler 尾随 safepoint（批量字面量逐项仍受控）
       VM_BREAK();
     }
     VM_CASE(NEWTUPLE) {
@@ -3850,7 +3839,7 @@ enter_loop:;
         for (uint32_t i = 0; i < n; i++) chk_def(vm, vm.co->ci->base[i_a(inst) + 1 + i]);
         memcpy(t->items, vm.co->ci->base + i_a(inst) + 1, n * sizeof(Value));
         // 元组可能以 OLD 出生（GCS_SWEEP/禁搬窗/超大）：批量拷贝后补 OLD→幼年屏障
-        if (!gc_is_nursery_object(vm, (GCObject*)t))
+        if (!gc_is_young_object(vm, (GCObject*)t))
           for (uint32_t i = 0; i < n; i++) gc_barrier(vm, (GCObject*)t, t->items[i]);
       }
       vm.co->ci->base[i_a(inst)] = v_ptrv(t);
@@ -3898,7 +3887,7 @@ enter_loop:;
           pyl_error(vm, EXC_RUNTIME, "DICT_INSERT expects dict");
         dict_set(vm, (Dict*)v_ptr(dv), kv, vv);
       }
-      gc_safepoint_blocked(vm);  // 原 OP_SAFEPOINT 前置换点尾随化（dict_set 可 rehash 分配）
+      gc_safepoint_blocked(vm);  // 分配 handler 尾随 safepoint（dict_set 可 rehash 分配）
       VM_BREAK();
     }
     VM_CASE(SET_INSERT) {
@@ -3908,7 +3897,7 @@ enter_loop:;
       if (!(v_is_ptr(sv) && v_ptr(sv)->tt == T_SET))
         pyl_error(vm, EXC_RUNTIME, "SET_INSERT expects set");
       set_add(vm, (Set*)v_ptr(sv), ev);
-      gc_safepoint_blocked(vm);  // 原 OP_SAFEPOINT 前置换点尾随化（set_add 可 rehash 分配）
+      gc_safepoint_blocked(vm);  // 分配 handler 尾随 safepoint（set_add 可 rehash 分配）
       VM_BREAK();
     }
     VM_CASE(SETDEF) {
@@ -3936,7 +3925,7 @@ enter_loop:;
       Proto* child = proto->protos[bx];
       Function* fn = (Function*)gc_alloc_tmp(vm, T_FUNCTION, sizeof(Function) + child->nupvals * sizeof(Upvalue*));
       fn->p = child;
-      // fn 可能以 OLD 出生（GCS_PROPAGATE 窗口）：Proto 虽不可搬但可为幼年非 nursery 对象，
+      // fn 可能以 OLD 出生（GCS_PROPAGATE 窗口）：Proto 虽不可搬但可为幼年非 young 对象，
       // 老函数持幼年 Proto 必须走写屏障（PROPAGATE 期同时是标记屏障）。
       gc_barrier(vm, (GCObject*)fn, v_ptrv(child));
       fn->nupvals = child->nupvals;
@@ -3953,9 +3942,9 @@ enter_loop:;
           fn->upvals[i] = find_open_upval(vm, (uint32_t)(ci->base - vm.co->stack) + d->idx);
         else fn->upvals[i] = parent->upvals[d->idx];
       }
-      // fn 可能以 OLD 出生（GCS_SWEEP/禁搬窗）：UPVAL 不可搬但可为幼年非 nursery 对象，
+      // fn 可能以 OLD 出生（GCS_SWEEP/禁搬窗）：UPVAL 不可搬但可为幼年非 young 对象，
       // 老函数持幼年 Upvalue 必须入记忆集（审计-11 C2）
-      if (!gc_is_nursery_object(vm, (GCObject*)fn))
+      if (!gc_is_young_object(vm, (GCObject*)fn))
         for (uint32_t i = 0; i < child->nupvals; i++)
           gc_barrier(vm, (GCObject*)fn, v_ptrv(fn->upvals[i]));
       ci->base[i_a(inst)] = v_ptrv(fn);
@@ -4213,7 +4202,7 @@ enter_loop:;
       if (fo->tt == T_NATIVE) {  // native：原地调用，结果落 [fi]——下条 RETURN 收尾
         stack_grow(vm, co, fi + nargs + 2 + 64);
         stack_raise_top(co, fi + nargs + 2, fi + 1 + nargs);  // +2 暂存槽清残留（同 precall）
-        uint32_t roots0 = co->roots_n;  // 同 OP_CALL native 分支：native 内 HandleScope 水位回收
+        uint32_t roots0 = co->roots_n;  // 同 OP_CALL native 分支：native 内 RootScope 水位回收
           Value nr;
         if (__builtin_expect(vm.mon != nullptr && vm.mon->profile_c_active != 0, 0)) {
           uint32_t coff = 0;
@@ -5160,15 +5149,6 @@ enter_loop:;
     }
     VM_CASE(RESUMEVAL) R(i_a(inst)) = vm.co->resume_arg; VM_BREAK();
 
-    // OP_SAFEPOINT 保留仅为旧 .plc 字节码兼容（v18/v19 缓存里仍可能出现）：新 codegen
-    // 不再发射该指令，GC 轮询已折入各重入/分配 handler 尾部的 gc_safepoint_blocked，
-    // 回边 poll 仍是 JMP(back)/FORLOOP 的指令属性。gc 后可重入 finalizer/weak 回调 ——
-    // VM_BREAK 会重取 ci/base/proto。
-    VM_CASE(SAFEPOINT) {
-      gc_safepoint(vm);
-      VM_BREAK();
-    }
-
 #ifdef PYL_COMPUTED_GOTO
   bad_opcode:
     pyl_error(vm, EXC_RUNTIME, "invalid opcode %d", (int)op);
@@ -5221,7 +5201,7 @@ enter_loop:;
 
 // ---- 通用调用入口 ----
 // 精确根：pyl_call_kw 的返回值在返回后【不再被 VM 保活】。调用方若要在下一个 safepoint
-// 之后继续使用，必须写入扫描区或 HandleScope。native call 边界由 precall 的 RootFrame 收口。
+// 之后继续使用，必须写入扫描区或 RootScope。native call 边界由 precall 的 RootScope 收口。
 Value pyl_call(VM& vm, Value f, Value* args, uint32_t nargs) {
 #ifdef PYLUA_APICHECK
   gc_apicheck_note_caller(__builtin_return_address(0));  // 诊断：pyl_call 的调用点
@@ -5295,12 +5275,11 @@ __attribute__((noinline)) void pyl_land_recover(VM& vm, jmp_buf* jb, jmp_buf* sa
   // 注意：不能在这里按 abi_temp_floor 截断。pyl_land_recover 的落点可能在外层插件帧内部
   // （如 f_parse 内的 pcall_native），截断会把外层仍存活的临时句柄作废。各自帧在正常返回
   // 时释放；longjmp 抛弃的帧由最外层插件入口/宿主 pcall 收口。
-  vm.abi_roots_n = vm.abi_roots_floor;  // v8 roots_* 计数：被抛弃帧的 push 一并作废
   vm.recover = saved;
   vm.ext_self = nullptr;        // v6：被抛弃的插件分发上下文不得残留（self_value 的失效保证）
   if (vm.co == entry_co) {  // 防御：协程切换病理下不动（resume 侧自管）
     Coroutine* co = vm.co;
-    co->roots_n = entry_roots_n;  // 精确根：被抛弃帧里的 HandleScope 全部作废
+    co->roots_n = entry_roots_n;  // 精确根：被抛弃帧里的 RootScope 全部作废
     while (co->ci != entry_ci && co->ci != &co->base_ci) {  // 弹全部半压帧（unwind 同型）
       CallInfo* bad = co->ci;
       if (vm.mon_frames) mon_frame_pop(vm, bad);  // nogc: 仅 dict 查找/删除，不执行脚本、不入根
@@ -5369,7 +5348,7 @@ int pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out) {
   uint32_t volatile mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
   vm.recover = &jb;  // owner 令牌（无 setjmp）
   try {
-  fn(vm, ud);  // 精确根：fn 内的临时根由调用方 native 帧 / 宿主 HandleScope 收口
+  fn(vm, ud);  // 精确根：fn 内的临时根由调用方 native 帧 / 宿主 RootScope 收口
   // 错误码版 raise：C 回调正常返回但置了 pending —— 必须在清 err_pending 之前转抛，
   // 否则错误被静默吞掉（ctypes 闭包封送、make_struct 构造段都走这条路径）。
   if (vm.err_pending) throw PylThrown{};
@@ -5412,30 +5391,25 @@ Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, List* args) {
   gc_track_coroutine(vm, (GCObject*)co);
   return co;
 }
-Coroutine* pyl_new_coroutine(VM& vm, Value func, List* args) {
-  // 精确根：返回未根协程；跨 safepoint 前必须由调用方写入栈槽或 HandleScope。
-  return pyl_new_coroutine_tmp(vm, func, args);
-}
-
 // 生成器/协程死亡出口公共体（pyl_resume 四处：未启动 throw 注入 / 首帧 bind_args错误 / 未捕获错误传播 / 正常耗尽）
 static Value co_die_exit(VM& vm, Coroutine* co, ResumeFrame* rf,
                          Value val, bool err, bool* errored) {
   // 先恢复协程/恢复链状态再执行可分配的 PEP 479 转换，避免 OOM longjmp 遗留悬垂 resume_top 栈指针
   co->status = CO_DEAD;
-  co->roots_n = 0;  // 死亡协程的 HandleScope 全部作废
+  co->roots_n = 0;  // 死亡协程的 RootScope 全部作废
   co->err_flag = err ? 1 : 0;
   if (err) vm.err_pending = 0;
   vm.mon_throw = 0;  // 未进入 execute 的注入（未启动生成器）不产生 PY_THROW 落点
   vm.co = rf->caller;
   vm.co->status = CO_RUNNING;
-  vm.co->roots_n = rf->roots_n0;  // 生成器内的 HandleScope 随死亡出口作废
+  vm.co->roots_n = rf->roots_n0;  // 生成器内的 RootScope 随死亡出口作废
   vm.resume_top = rf->prev;
   co->yield_value = VAL_NONE;
   co->pending_exc = VAL_NONE;
   co->resume_arg = VAL_NONE;
   *errored = err;
   if (err) val = gen_stopiter_to_runtime(vm, val);  // PEP 479：生成器体内逃出的 StopIteration
-  return val;  // 未根返回值：调用方必须立即写入扫描区/HandleScope
+  return val;  // 未根返回值：调用方必须立即写入扫描区/RootScope
 }
 
 static bool mon_py_resume_guarded(VM& vm, CallInfo* ci) {
@@ -5465,7 +5439,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   rf.native_depth = vm.native_depth;
   rf.co = co;
   rf.caller = vm.co;
-  rf.roots_n0 = rf.caller->roots_n;  // 恢复者的 HandleScope 水位：YIELD/死亡出口恢复
+  rf.roots_n0 = rf.caller->roots_n;  // 恢复者的 RootScope 水位：YIELD/死亡出口恢复
   uint32_t volatile co_roots_n0 = co->roots_n;  // 被恢复协程的入口水位：yield 时收口
   vm.resume_top = &rf;
   co->prev = vm.co;
@@ -5752,19 +5726,6 @@ static void register_main_module(VM& vm, Dict* env) {
   dict_set_str(vm, vm.modules, kmain, v_ptrv(m));  // 登记（m 转 modules 生根）
 }
 
-Value pyl_call_string(VM& vm, const char* src, uint32_t len, const char* chunkname) {
-  Proto* p = pyl_compile(vm, src, len, chunkname, "__main__");
-  if (!p) pyl_error(vm, EXC_VALUE, "compilation failed: %s", chunkname ? chunkname : "<string>");
-  // p 与 env 到入闭包（pyl_make_module_fn）之前仅存 C 局部——入作用域。env 跨下面的脚本调用
-  RootScope scope(vm);
-  scope.pin(v_ptrv(p));
-  Dict* env = pyl_new_dict(vm);
-  scope.pin(v_ptrv(env));
-  dict_set_str(vm, env, pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
-  register_main_module(vm, env);
-  return pyl_call(vm, pyl_make_module_fn(vm, p, env), nullptr, 0);
-}
-
 // 脚本文件入口的 __file__ 注入：file 非空 → 绝对路径写入 env（每次调用按 file 覆写；file 为空不设）
 static void set_main_file(VM& vm, Dict* env, const char* file) {
   if (!file || !*file) return;
@@ -5774,7 +5735,7 @@ static void set_main_file(VM& vm, Dict* env, const char* file) {
 
 // 执行已编译 Proto（.plc 加载路径；env 为 NULL 时新建模块环境）
 int pyl_run_proto(VM& vm, Proto* p, Dict* env, const char* file) {
-  RootScope scope(vm);  // 同 pyl_call_string；env 由调用方持有时只钉本函数新建的那份
+  RootScope scope(vm);  // env 由调用方持有时只钉本函数新建的那份
   scope.pin(v_ptrv(p));
   if (!env) {
     env = pyl_new_dict(vm);

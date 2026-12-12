@@ -336,7 +336,7 @@ static pyl_value f_stats(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return l;
 }
 
-// ---------------- 根作用域 + GC churn（正确模式示范）----------------
+// ---------------- GC churn（正确模式示范）----------------
 static pyl_value f_churn(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                          int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
@@ -348,16 +348,13 @@ static pyl_value f_churn(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   }
   long long total = 0;
   for (long long i = 0; i < n; i++) {
-    uint32_t rf = api->roots_mark(vm);
-    pyl_value l = api->new_list(vm);
-    api->roots_push(vm, l);  // 持有跨 new_str/new_int 分配点 → 必须挂根
+    pyl_value l = api->new_list(vm);  // 句柄本身是根：跨 new_str/new_int 分配点持有无需额外操作
     char buf[32];
     int w = snprintf(buf, sizeof buf, "item-%lld", i);
     api->list_push(vm, l, api->new_str(vm, buf, (size_t)w));
     api->list_push(vm, l, api->new_int(vm, i * 3));
     int err = 0;
     total += api->len(vm, l, &err);
-    api->roots_release(vm, rf);
   }
   return api->new_int(vm, total);
 }
@@ -540,14 +537,12 @@ static pyl_value f_v5_iter_count(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   int err = 0;
   pyl_value it = api->getiter(vm, api->arg(vm, 0), &err);
   if (err) return api->new_int(vm, -1);
-  uint32_t rf = api->roots_mark(vm);
-  api->roots_push(vm, it);  // iternext 可跑用户 __next__（重入 + GC）
   long long sum = 0, n = 0;
   for (;;) {
     pyl_value v = PYL_NONE;
     err = 0;
     int r = api->iternext(vm, it, &v, &err);
-    if (r < 0) {  // 迭代出错：重抛（longjmp 落点会回退根水位）
+    if (r < 0) {  // 迭代出错：重抛
       api->raise_value(vm, v);
       return PYL_UNDEF;
     }
@@ -557,7 +552,6 @@ static pyl_value f_v5_iter_count(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     long long x = api->as_int(vm, v, &ok);
     if (ok) sum += x;
   }
-  api->roots_release(vm, rf);
   return api->new_int(vm, sum * 1000 + n);
 }
 
@@ -573,15 +567,12 @@ static pyl_value f_v5_iter_errok(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   int err = 0;
   pyl_value it = api->getiter(vm, api->arg(vm, 0), &err);
   if (err) return PYL_FALSE;
-  uint32_t rf = api->roots_mark(vm);
-  api->roots_push(vm, it);
   pyl_value v = PYL_NONE;
   int r = 1;
   for (int step = 0; step < 10000 && r == 1; step++) {
     err = 0;
     r = api->iternext(vm, it, &v, &err);
   }
-  api->roots_release(vm, rf);
   return (r < 0 && err) ? PYL_TRUE : PYL_FALSE;
 }
 
@@ -1253,43 +1244,22 @@ static pyl_value f_v6_probe(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return api->new_object(vm, &g_probe_hooks, p);
 }
 
-// ---------------- ABI v7 根作用域回归 ----------------
-// 水位语义：mark/push/release 单调、LIFO、PYL_UNDEF 不占槽
-static pyl_value f_roots_levels(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
-                                int nargs, pyl_kw* kw, void* user) {
-  (void)ab; (void)nargs; (void)kw; (void)user;
-  uint32_t m0 = api->roots_mark(vm);
-  api->roots_push(vm, api->new_int(vm, 1));
-  uint32_t m1 = api->roots_mark(vm);
-  api->roots_push(vm, api->new_str(vm, "x", 1));
-  uint32_t m2 = api->roots_mark(vm);
-  api->roots_push(vm, PYL_UNDEF);  // 哨兵：忽略
-  uint32_t m3 = api->roots_mark(vm);
-  api->roots_release(vm, m1);      // 截回 m1：m2 起的根释放
-  uint32_t m4 = api->roots_mark(vm);
-  api->roots_release(vm, m0);      // 回到入口水位
-  uint32_t m5 = api->roots_mark(vm);
-  int ok = (m1 == m0 + 1) && (m2 == m0 + 2) && (m3 == m2) && (m4 == m1) && (m5 == m0);
-  return api->new_int(vm, ok ? 1 : 0);
-}
-
-// 跨脚本 GC 的保活：列表挂根 → 调 fn（脚本里 gc.collect）→ 回读长度
-static pyl_value f_roots_hold(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+// ---------------- 句柄保活回归 ----------------
+// v8 起 API 返回值是句柄、本身即根：C 局部持有列表 → 调 fn（脚本里 gc.collect）→ 回读长度。
+static pyl_value f_hold_alive(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                               int nargs, pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
   if (nargs != 2) {
-    if (nargs != 2) api->raise(vm, "roots_hold expects (n, fn)");
+    if (nargs != 2) api->raise(vm, "hold_alive expects (n, fn)");
     return 0;
   }
   int ok = 0;
   long long n = api->as_int(vm, api->arg(vm, 0), &ok);
   if (!ok || n < 0 || n > 100000) {
-    if (!ok || n < 0 || n > 100000) api->raise(vm, "roots_hold expects 0..100000");
+    if (!ok || n < 0 || n > 100000) api->raise(vm, "hold_alive expects 0..100000");
     return 0;
   }
-  uint32_t rf = api->roots_mark(vm);
   pyl_value l = api->new_list(vm);
-  api->roots_push(vm, l);
   for (long long i = 0; i < n; i++) api->list_push(vm, l, api->new_int(vm, i));
   int err = 0;
   pyl_value r = api->pcall(vm, api->arg(vm, 1), NULL, 0, &err);
@@ -1298,48 +1268,7 @@ static pyl_value f_roots_hold(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     return 0;
   }
   int64_t got = api->len(vm, l, &err);
-  api->roots_release(vm, rf);
   return api->new_int(vm, got);
-}
-
-// floor 夹紧：插件用错误 mark（0）release，宿主夹到入口水位，不得放掉宿主根
-static pyl_value f_roots_floor(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
-                               int nargs, pyl_kw* kw, void* user) {
-  (void)ab; (void)nargs; (void)kw; (void)user;
-  uint32_t base = api->roots_mark(vm);  // 插件入口水位 = ext_roots_floor
-  api->roots_push(vm, api->new_list(vm));
-  api->roots_push(vm, api->new_int(vm, 7));
-  api->roots_release(vm, 0);  // 越权：夹紧到 base（本插件自己的两个根也被截掉）
-  uint32_t after = api->roots_mark(vm);
-  // 夹紧后水位必须恰为入口水位；继续一次完整 pcall 证明宿主上下文仍可用
-  int err = 0;
-  api->pcall(vm, api->arg(vm, 0), NULL, 0, &err);
-  return api->new_int(vm, after == base && !err ? 1 : 0);
-}
-
-// longjmp 落点水位恢复：pcall_native 内 push 后抛错，落点后水位回到进入前
-typedef struct {
-  const pyl_ApiV1* api;
-  uint32_t m0;
-} RootsRaiseCtx;
-
-static int roots_raise_cb(pyl_vm* vm, void* ud) {
-  RootsRaiseCtx* c = (RootsRaiseCtx*)ud;
-  c->m0 = c->api->roots_mark(vm);
-  c->api->roots_push(vm, c->api->new_list(vm));
-  c->api->roots_push(vm, c->api->new_int(vm, 5));
-  c->api->raise(vm, "roots boom");  // v9：登记 pending；本回调返回后落点重抛
-  return 0;
-}
-
-static pyl_value f_roots_after_longjmp(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
-                                       int nargs, pyl_kw* kw, void* user) {
-  (void)ab; (void)nargs; (void)kw; (void)user;
-  RootsRaiseCtx c = {api, 0};
-  pyl_value err = PYL_NONE;
-  int failed = api->pcall_native(vm, roots_raise_cb, &c, &err);
-  uint32_t mark = api->roots_mark(vm);
-  return api->new_int(vm, failed && mark == c.m0 ? 1 : 0);
 }
 
 // ---------------- 模块入口 ----------------
@@ -1400,11 +1329,7 @@ pyl_value pyl_module_testext(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->module_set(vm, m, "v6_isinstance", api->new_function(vm, f_v6_isinstance, NULL));
   api->module_set(vm, m, "v6_type_name", api->new_function(vm, f_v6_type_name, NULL));
   api->module_set(vm, m, "v6_probe", api->new_function(vm, f_v6_probe, NULL));
-  // ---- v7 根作用域 ----
-  api->module_set(vm, m, "roots_levels", api->new_function(vm, f_roots_levels, NULL));
-  api->module_set(vm, m, "roots_hold", api->new_function(vm, f_roots_hold, NULL));
-  api->module_set(vm, m, "roots_floor", api->new_function(vm, f_roots_floor, NULL));
-  api->module_set(vm, m, "roots_after_longjmp",
-                  api->new_function(vm, f_roots_after_longjmp, NULL));
+  // ---- 句柄保活 ----
+  api->module_set(vm, m, "hold_alive", api->new_function(vm, f_hold_alive, NULL));
   return m;
 }

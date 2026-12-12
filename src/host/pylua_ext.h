@@ -21,10 +21,10 @@
 //   · 临时句柄属于当前 native/插件调用帧，跨调用保存必须 handle_retain_slot 升级为持久句柄；
 //   · 持久句柄是所有权引用：handle_retain/handle_retain_slot 每成功取得一份所有权，
 //     就必须配对一次 handle_release；引用计数归零才回收槽（句柄即可继续复用该 token 共享访问）；
-//   · roots_* 保留为 no-op（句柄本身已是根），旧调用点可继续编译。
 // v9 开发期修订（未对外发布，版本号仍为 9，旧 .pil 必须按本头重编）：
 //   句柄表项增加 refs 引用计数；句柄载荷改为 [47] perm | [46:30] 17-bit 代际 | [29:0] 30-bit 槽号，
-//   配合引用计数关闭“共享句柄被单方 release 失效”和热槽 ABA（活句柄期间槽不复用）。
+//   配合引用计数关闭“共享句柄被单方 release 失效”和热槽 ABA（活句柄期间槽不复用）；
+//   删除 v7 的 roots_mark/roots_push/roots_release（句柄本身即根，v8 起已是 no-op）。
 // 布局不再做 struct_size 逐字段探测；旧 .pil 必须按本头重编。
 #define PYL_ABI_VERSION 9
 // 兼容下限：v9 的 raise* 语义与 v8 不兼容（noreturn → 登记 pending 后返回），v1–v8 的 .pil
@@ -136,15 +136,15 @@ typedef struct pyl_obj_hooks {
                 (uint32_t)(offsetof(pyl_obj_hooks, field) +                 \
                            sizeof(((pyl_obj_hooks*)0)->field)))
 
-// 受保护原生调用：fn 在 pyl_pcall_native 的 setjmp 落点内运行；任何 longjmp（OOM/脚本异常）
+// 受保护原生调用：fn 在 pyl_pcall_native 的保护落点内运行；任何错误（OOM/脚本异常）
 // 都不会穿透插件/外部 C 栈帧，而是回到本调用并返回非 0、*err 为异常值。插件据此清理后
 // 可用 raise_value 重新抛出，或在 C 回调边界吞掉（ctypes 语义）。
 typedef int (*pyl_pcall_native_fn)(pyl_vm*, void* ud);
 
-// ---- API 表（v7 最终布局，函数槽 62 个）----
-// v1 28（不含已删除的 pin/unpin）+ v2 3 + v3 1 + v4 2 + v5 5 + 2 + v6 8 + 8 + 1
-// + v7 gc_poll 1 + roots_mark/roots_push/roots_release 3。
-// 版本号仍为 7；布局与旧 v7 不兼容，旧 .pil 必须重编。后续版本只能尾加。
+// ---- API 表（函数槽 70 个）----
+// v1 28 + v2 3 + v3 1 + v4 2 + v5 7 + v6 17（事件桥 8 + 通用 8 + 就绪回调 1）
+// + v7 gc_poll 1 + v8 10（句柄 7 + byte_len 1 + temp_mark/temp_release 2）+ v9 pending 1。
+// 版本号 9；布局变更后旧 .pil 必须重编。后续版本只能尾加。
 struct pyl_ApiV1 {
   int abi_version;  // 恒 = PYL_ABI_VERSION
 
@@ -190,10 +190,11 @@ struct pyl_ApiV1 {
   // 宿主在 ext_trampoline / 钩子分发 / pcall·pcall_native 落点统一重抛。
   pyl_value (*raise)(pyl_vm*, const char* fmt, ...);
 
-// ---- 生命周期（跨重入调用持值时的临时根） ----
-// v7：临时根只走协程根栈（roots_mark/roots_push/roots_release，见表尾）；
-// 跨 native 返回的长期值必须放进 GC 可见容器（插件对象 mark 钩子 / 模块容器）。
-// 不再有 VM 级持久 pin 表。
+// ---- 生命周期（跨重入调用持值） ----
+// v8 起 API 的脚本值是句柄：句柄表是 GC 根，句柄本身即根，跨重入调用持有无需额外操作；
+// 长循环用 temp_mark/temp_release（表尾）逐轮释放本轮产物。
+// 跨 native 返回的长期值用 handle_retain / handle_retain_slot 升级为持久句柄（须配对
+// handle_release），或放进 GC 可见容器（插件对象 mark 钩子 / 模块容器）。
 
 // ---- v2 表尾追加 ----
   pyl_value (*raise_value)(pyl_vm*, pyl_value exc);  // v9：登记已有异常实例后返回（非抛出）
@@ -231,7 +232,7 @@ struct pyl_ApiV1 {
   // 与 getitem/len 同型：不把"不可迭代"当错误抛出，便于插件探测；需要异常语义时用 raise_value。
   pyl_value (*getiter)(pyl_vm*, pyl_value v, int* err);
   // 迭代一步：1 = 产出且 *out 有效；0 = 耗尽（*out=PYL_NONE）；-1 = 出错（*err=1，*out 为异常对象）。
-  // 迭代器/当前元素在插件 C 局部的存活性由插件用根作用域守护（见 pylua_ext.hpp 的 IterGuard）。
+  // 迭代器/当前元素是句柄（本帧临时区，本身即根）；长循环逐轮 temp_release（见 pylua_ext.hpp 的 IterGuard）。
   int (*iternext)(pyl_vm*, pyl_value it, pyl_value* out, int* err);
 
   // ---- v6 表尾追加：asyncio 事件桥 8 槽 ----
@@ -250,9 +251,9 @@ struct pyl_ApiV1 {
   int (*aio_wake)(void* handle);
   void (*aio_wake_ref)(void* handle);
   void (*aio_wake_unref)(void* handle);
-  // 任意线程：把回调排入事件循环线程。payload 由宿主 aio 队列自持有根（GC 标记期枚举）；
-  // 调用方在 owner 线程 post 前用 roots_push 保活、post 后即可 roots_release（队列接管到 drain）。
-  // 跨线程只允许 PYL_NONE / int token；真实脚本值请放 owner 对象的 mark 槽传递。
+  // 任意线程：把回调排入事件循环线程。payload 为脚本值时，owner 线程在 post 前须用
+  // handle_retain 升级为持久句柄、回调结束后 handle_release（GC 经持久句柄表保活）；
+  // 跨线程只允许立即数或已持久化的句柄，临时句柄会在发起帧返回时作废。
   // 回调里 api->arg(vm, 0) 取得 payload。owner 用于对象回收时丢弃排队回调（可 NULL）。
   // 返回 1 = 已入队 / 0 = 句柄无效或已关闭。
   int (*aio_post)(void* handle, void* owner, pyl_cfun_t fn, void* user,
@@ -293,20 +294,10 @@ struct pyl_ApiV1 {
 
   // ---- v7：精确根 safepoint 轮询 ----
   // 插件长循环每 N 次迭代调用；语义等同解释器 handler 尾 safepoint。
-  // 注意：api->new_* / pcall / getitem 等返回值不自动入根；跨 API 调用继续持有的值
-  // 必须用 roots_mark/roots_push 保活，作用域结束 roots_release。
+  // 返回值是句柄（本身即根），跨 API 调用继续持有无需额外保活。
   void (*gc_poll)(pyl_vm*);
 
-  // ---- v7 表尾：根作用域（单线程 VM：每个 VM 一根栈，仅 owner 线程读写，无同步） ----
-  // roots_mark：返回当前协程根栈水位（必须在任何 roots_push 之前调用）。
-  // roots_push：压入一个临时根（PYL_UNDEF 忽略）。OOM 走宿主落点 longjmp，不返回半截状态。
-  // roots_release：截回 mark（夹紧到 [ext_roots_floor, 当前水位]）；不逐槽析构。
-  // 必须后进先出配对；跨 native 返回的长期值请放进 GC 可见容器（mark 钩子）。
-  uint32_t (*roots_mark)(pyl_vm*);
-  void     (*roots_push)(pyl_vm*, pyl_value);
-  void     (*roots_release)(pyl_vm*, uint32_t);
-
-  // ---- v8/v9：句柄生命周期（roots_* 保留为 no-op；句柄本身即根） ----
+  // ---- v8/v9：句柄生命周期（句柄本身即根） ----
   // 取得一份持久所有权：临时句柄 → 新建持久槽（refs=1）；已是持久句柄 → 就地 refs++。
   // 无论哪种，成功返回后都必须配对一次 handle_release（同一 token 可由多方共享）。
   pyl_value (*handle_retain)(pyl_vm*, pyl_value);

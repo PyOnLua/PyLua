@@ -3,7 +3,7 @@
 
 #include "pyl.h"
 #include "core/strfind.h"     // str 搜索原语（2026-11-28 fastsearch 移植对拍）
-#include "core/gc_internal.h" // GC::arr_flags 位（nursery 侧表 OOM 回退回归）
+#include "core/gc_internal.h" // GC::arr_flags 位（young 侧表 OOM 回退回归）
 #include "host/pylua_api.h"   // 嵌入 API（Engine hold 根表单测，v0.13）
 #ifdef PYL_USE_MIMALLOC
 #include <mimalloc.h>         // 可选分配器后端（build.sh MIMALLOC=1）
@@ -333,6 +333,12 @@ static void test_strtab_grow() {
   mark("[t] strtab_grow OK\n");
 }
 
+// 白盒探针（定义在 src/core/codec.cpp；不进 pyl.h）：恒走内置码表，锁无平台 API 场景的兜底路径。
+namespace pyl {
+bool pyl_codec_tbl_dec(Str* enc, const uint8_t* p, uint32_t* uni);
+bool pyl_codec_tbl_enc(Str* enc, uint32_t uni, uint8_t out[4], int* out_len);
+}  // namespace pyl
+
 // codec 内置表锚点（v0.11）：探针强制走 codec_tables.inc，锁 Android biconv /
 // glibc 静态等无平台 API 场景的兜底路径。锚点值与 CPython 同源（'中'↔GBK D6D0、
 // GB18030 四字节 U+1F600=9439FC36 等；U+20000 线性段 90 40 81 30 由整数进位推得）。
@@ -513,6 +519,11 @@ static void test_u32str() {
     vm_destroy(vm);
   }
 }
+
+// 白盒诊断（定义在 src/core/gc.cpp；不进 pyl.h）：未注册 tag 数（0=完整；buf 可 null）。
+namespace pyl {
+int gc_registry_missing(char* buf, int cap);
+}  // namespace pyl
 
 // GC 注册表（v0.11 ③档）：全部 TypeTag 的 traverse/free 双槽显式注册——漏注册
 // 在 GC 分派点 abort（新类型忘注册 = 即时红灯），此处锁死注册表完整性
@@ -2444,7 +2455,7 @@ static void test_plc_meta_roundtrip() {
 }
 
 // .plc v18 局部变量调试信息往返：编译器产出 varnames/localvars（名字、寄存器、生效区间），
-// 明文/加密往返后逐项一致；--strip 档整段清零；v16（无该段）仍可只读兼容。
+// 明文/加密往返后逐项一致；--strip 档整段清零；其它版本号拒收。
 static void test_plc_localvars_roundtrip() {
   mark("[plcloc] enter\n");
   VM* vm = vm_create();
@@ -2516,47 +2527,42 @@ static void test_plc_localvars_roundtrip() {
     CHECK(qs->nprotos == 1 && qs->protos[0]->nvarnames == 0 && qs->protos[0]->nlocalvars == 0);
     gc_unpin(*vm, pqs);
   }
-  remove(sp);
-  // 兼容 v16：无嵌套 proto 的模块（v18 段恒为末尾 8 个 0 字节）——去掉该段、改写版本号并重算 CRC。
-  // 嵌套 proto 各自带 v18 段，无法靠截尾降级（这里刻意选无函数源码）。
+  // 只接受当前版本：把明文文件的版本号改写成 16 / 17 并重算 CRC，反序列化必须拒收。
   {
-    const char* v16p = "build/tmp/_plcloc_v16.plc";
-    const char* msrc = "x = 1\n";
-    Proto* mp = pyl_compile(*vm, msrc, (uint32_t)strlen(msrc), "<plcloc16>", "m");
-    CHECK(mp != nullptr);
-    if (!mp) { vm_destroy(vm); return; }
-    CHECK(pyl_serialize(*vm, mp, v16p, true, false));
-    FILE* f = fopen(v16p, "rb");
+    std::vector<uint8_t> base;
+    FILE* f = fopen(sp, "rb");
     CHECK(f != nullptr);
     if (f) {
       fseek(f, 0, SEEK_END);
       long sz = ftell(f);
       fseek(f, 0, SEEK_SET);
-      std::vector<uint8_t> b((size_t)sz);
-      CHECK(fread(b.data(), 1, b.size(), f) == b.size());
+      CHECK(sz > 12);
+      if (sz > 12) {
+        base.resize((size_t)sz);
+        CHECK(fread(base.data(), 1, base.size(), f) == base.size());
+      }
       fclose(f);
-      CHECK(b.size() > 12 + 8);
-      b.resize(b.size() - 4 - 8);  // 去尾 CRC(4) + 模块 v18 段(8)
-      uint32_t v16 = 16;
-      memcpy(&b[4], &v16, 4);
+    }
+    remove(sp);
+    for (uint32_t old_ver : {16u, 17u}) {
+      if (base.empty()) break;
+      std::vector<uint8_t> b = base;
+      memcpy(&b[4], &old_ver, 4);
       uint32_t crc = 0xFFFFFFFFu;
-      for (size_t i = 8; i < b.size(); i++) {
+      for (size_t i = 8; i + 4 < b.size(); i++) {
         crc ^= b[i];
         for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1)));
       }
       crc ^= 0xFFFFFFFFu;
-      for (int i = 0; i < 4; i++) b.push_back((uint8_t)(crc >> (i * 8)));
-      f = fopen(v16p, "wb");
+      memcpy(&b[b.size() - 4], &crc, 4);
+      f = fopen(sp, "wb");
       CHECK(f != nullptr);
       if (f) { CHECK(fwrite(b.data(), 1, b.size(), f) == b.size()); fclose(f); }
-      Proto* q16 = pyl_deserialize(*vm, v16p);
-      CHECK(q16 != nullptr);
-      if (q16) {
-        CHECK(q16->nvarnames == 0 && q16->nlocalvars == 0 && q16->ncode > 0);
-      }
+      CHECK(pyl_deserialize(*vm, sp) == nullptr);
+      remove(sp);
     }
-    remove(v16p);
   }
+  remove(sp);
   gc_unpin(*vm, pp);
   vm_destroy(vm);
   mark("[plcloc] done\n");
@@ -2890,8 +2896,8 @@ static void test_gc_minor_midprop() {
 // Immix 下保守 C 栈扫描会把测试自身残留的裸指针（b/a1/a2 或编译器 spill 槽）当 pin 根：
 // 对象地址用异或掩码保存；即便如此，编译器仍可能在帧内留下裸地址副本，所以 Immix 档只对
 // “未被 pin 时的搬迁”断言地址变化，pin 住时断言值/年龄语义仍正确。
-static void test_gc_nursery_move() {
-  mark("[nursery] enter\n");
+static void test_gc_young_move() {
+  mark("[young] enter\n");
   VM* vm = vm_create();
   VM& m = *vm;
   const bool immix = vm->gc.immix != nullptr;
@@ -2930,7 +2936,7 @@ static void test_gc_nursery_move() {
   CHECK(bi_cmp_i64((BigInt*)v_ptr(m.main_co.stack[0]), 1234567890123LL) == 0);
   m.main_co.stack_top = 0;
   vm_destroy(vm);
-  mark("[nursery] done\n");
+  mark("[young] done\n");
 }
 
 // ---------------- GC 配置（软设置：请求值 / 生效值） ----------------
@@ -2939,7 +2945,7 @@ static void test_gc_tuning_defaults() {
   mark("[gctune-defaults] enter\n");
   VM* vm = vm_create();
   GC& g = vm->gc;
-  CHECK(g.nursery_fill_pct == 90);
+  CHECK(g.young_fill_pct == 90);
   CHECK(g.minor_frac_pct == 25);
   CHECK(g.stepmul_pct == 50);
   CHECK(g.major_growth_pct == 200);
@@ -2947,7 +2953,7 @@ static void test_gc_tuning_defaults() {
   CHECK(g.major_min_bytes == 1024 * 1024);
   CHECK(g.old_limit_bytes == 0);
   CHECK(g.large_obj_max == 16 * 1024);
-  CHECK(!g.nursery_auto);
+  CHECK(!g.young_auto);
   vm_destroy(vm);
   mark("[gctune-defaults] done\n");
 }
@@ -2957,8 +2963,8 @@ static void test_gc_tuning_api() {
   VM* vm = vm_create();
   VM& m = *vm;
   GC& g = m.gc;
-  pyl_gc_set_nursery_fill(m, 55);
-  CHECK(g.nursery_fill_pct == 55);
+  pyl_gc_set_young_fill(m, 55);
+  CHECK(g.young_fill_pct == 55);
   pyl_gc_set_minor_pct(m, 7);
   CHECK(g.minor_frac_pct == 7);
   pyl_gc_set_stepmul_pct(m, 17);
@@ -2971,17 +2977,17 @@ static void test_gc_tuning_api() {
   size_t mb = 0;
   pyl_gc_get_major_policy(m, &gp, &mm, &mb);
   CHECK(gp == 150 && mm == 5 && mb == 2048);
-  pyl_gc_set_nursery_auto(m, true);
-  CHECK(g.nursery_auto == 1);
-  pyl_gc_set_nursery_auto(m, false);
-  CHECK(g.nursery_auto == 0);
+  pyl_gc_set_young_auto(m, true);
+  CHECK(g.young_auto == 1);
+  pyl_gc_set_young_auto(m, false);
+  CHECK(g.young_auto == 0);
   vm_destroy(vm);
   mark("[gctune-api] done\n");
 }
 
 static void test_gc_tuning_env() {
   mark("[gctune-env] enter\n");
-  gc_env_set("PYLUA_GC_NURSERY_KB", "128");
+  gc_env_set("PYLUA_GC_YOUNG_KB", "128");
   gc_env_set("PYLUA_GC_FILL_PCT", "70");
   gc_env_set("PYLUA_GC_MINOR_PCT", "7");
   gc_env_set("PYLUA_GC_STEPMUL_PCT", "17");
@@ -2989,20 +2995,20 @@ static void test_gc_tuning_env() {
   gc_env_set("PYLUA_GC_MAJOR_GROWTH_PCT", "150");
   gc_env_set("PYLUA_GC_MAJOR_MIN_MINORS", "5");
   gc_env_set("PYLUA_GC_MAJOR_MIN_KB", "2");
-  gc_env_set("PYLUA_GC_NURSERY_AUTO", "1");
+  gc_env_set("PYLUA_GC_YOUNG_AUTO", "1");
   VM* vm = vm_create();
   GC& g = vm->gc;
-  CHECK(g.nrs_target == 128 * 1024);
-  CHECK(g.nursery_fill_pct == 70);
+  CHECK(g.young_target == 128 * 1024);
+  CHECK(g.young_fill_pct == 70);
   CHECK(g.minor_frac_pct == 7);
   CHECK(g.stepmul_pct == 17);
   CHECK(g.old_limit_bytes == 16 * 1024);
   CHECK(g.major_growth_pct == 150);
   CHECK(g.major_min_minors == 5);
   CHECK(g.major_min_bytes == 2 * 1024);
-  CHECK(g.nursery_auto == 1);
+  CHECK(g.young_auto == 1);
   vm_destroy(vm);
-  gc_env_set("PYLUA_GC_NURSERY_KB", "0");
+  gc_env_set("PYLUA_GC_YOUNG_KB", "0");
   gc_env_set("PYLUA_GC_FILL_PCT", "");
   gc_env_set("PYLUA_GC_MINOR_PCT", "");
   gc_env_set("PYLUA_GC_STEPMUL_PCT", "");
@@ -3010,11 +3016,11 @@ static void test_gc_tuning_env() {
   gc_env_set("PYLUA_GC_MAJOR_GROWTH_PCT", "");
   gc_env_set("PYLUA_GC_MAJOR_MIN_MINORS", "");
   gc_env_set("PYLUA_GC_MAJOR_MIN_KB", "");
-  gc_env_set("PYLUA_GC_NURSERY_AUTO", "");
+  gc_env_set("PYLUA_GC_YOUNG_AUTO", "");
   VM* vm2 = vm_create();
-  CHECK(vm2->gc.nrs_off != 0);
+  CHECK(vm2->gc.young_off != 0);
   vm_destroy(vm2);
-  gc_env_set("PYLUA_GC_NURSERY_KB", "");
+  gc_env_set("PYLUA_GC_YOUNG_KB", "");
   mark("[gctune-env] done\n");
 }
 
@@ -3026,15 +3032,15 @@ static void test_gc_tuning_resize() {
   BigInt* b = bi_from_i64(m, 7);
   m.main_co.stack[0] = v_ptrv(b);
   m.main_co.stack_top = 1;
-  size_t oldcap = g.nrs_cap;
+  size_t oldcap = g.young_cap;
   CHECK(oldcap > 64 * 1024);
   size_t newcap = oldcap / 2;
   size_t rc = g.resize_count;
-  CHECK(pyl_gc_set_nursery(m, newcap));
+  CHECK(pyl_gc_set_young(m, newcap));
   // 预算就地生效：只改 Block 上限（不搬迁/不重建），已分配 Block 保留
-  CHECK(g.nrs_cap == newcap);
+  CHECK(g.young_cap == newcap);
   CHECK(g.resize_count == rc + 1);
-  CHECK(g.nrs_resize_status == GCRS_APPLIED);
+  CHECK(g.young_resize_status == GCRS_APPLIED);
   gc_full(m);
   CHECK((v_ptr(m.main_co.stack[0])->marked & GC_AGE_MASK) == AGE_OLD);
   m.main_co.stack_top = 0;
@@ -3047,22 +3053,22 @@ static void test_gc_tuning_shrink_deferred() {
   VM* vm = vm_create();
   VM& m = *vm;
   GC& g = m.gc;
-  size_t oldcap = g.nrs_cap;
+  size_t oldcap = g.young_cap;
   CHECK(oldcap > 64 * 1024);
   for (int i = 0; i < 4000; i++) {
     BigInt* b = bi_from_i64(m, i + 1);
     m.main_co.stack[0] = v_ptrv(b);
     m.main_co.stack_top = 1;
   }
-  CHECK(g.nrs_bytes > 64 * 1024);
-  CHECK(pyl_gc_set_nursery(m, 64 * 1024));
+  CHECK(g.young_used > 64 * 1024);
+  CHECK(pyl_gc_set_young(m, 64 * 1024));
   // 缩容就地生效：只降 Block 上限，已分配 Block 与其中对象原样保留
-  CHECK(g.nrs_cap == 64 * 1024);
-  CHECK(g.nrs_resize_status == GCRS_APPLIED);
+  CHECK(g.young_cap == 64 * 1024);
+  CHECK(g.young_resize_status == GCRS_APPLIED);
   gc_minor(m);
-  CHECK(g.nrs_cap == 64 * 1024);
+  CHECK(g.young_cap == 64 * 1024);
   gc_full(m);
-  CHECK(g.nrs_cap == 64 * 1024);
+  CHECK(g.young_cap == 64 * 1024);
   m.main_co.stack_top = 0;
   vm_destroy(vm);
   mark("[gctune-shrink] done\n");
@@ -3076,16 +3082,15 @@ static void test_gc_tuning_disable_deferred() {
   BigInt* b = bi_from_i64(m, 9);
   m.main_co.stack[0] = v_ptrv(b);
   m.main_co.stack_top = 1;
-  CHECK(pyl_gc_set_nursery(m, 0));
-  // 软关闭立即生效：nrs_off 阻止新分配；已分配 Block 由后续回收正常清空
-  CHECK(g.nrs_off != 0);
-  CHECK(g.nrs_cap == 0);
-  CHECK(g.nrs_pending_disable == 0);
-  CHECK(g.nrs_resize_status == GCRS_APPLIED);
+  CHECK(pyl_gc_set_young(m, 0));
+  // 软关闭立即生效：young_off 阻止新分配；已分配 Block 由后续回收正常清空
+  CHECK(g.young_off != 0);
+  CHECK(g.young_cap == 0);
+  CHECK(g.young_resize_status == GCRS_APPLIED);
   gc_minor(m);
   gc_full(m);
-  CHECK(g.nrs_off != 0);
-  CHECK(g.nrs_cap == 0);
+  CHECK(g.young_off != 0);
+  CHECK(g.young_cap == 0);
   m.main_co.stack_top = 0;
   vm_destroy(vm);
   mark("[gctune-disable] done\n");
@@ -3096,14 +3101,14 @@ static void test_gc_tuning_fill() {
   VM* vm = vm_create();
   VM& m = *vm;
   GC& g = m.gc;
-  pyl_gc_set_nursery_fill(m, 1);
+  pyl_gc_set_young_fill(m, 1);
   size_t before = g.minor_count;
   for (int i = 0; i < 200; i++) {
     BigInt* b = bi_from_i64(m, i + 1);
     m.main_co.stack[0] = v_ptrv(b);
     m.main_co.stack_top = 1;
   }
-  CHECK(g.nrs_bytes >= g.nrs_cap / 100);
+  CHECK(g.young_used >= g.young_cap / 100);
   gc_check(m);
   CHECK(g.minor_count > before);
   m.main_co.stack_top = 0;
@@ -3135,7 +3140,7 @@ static void test_gc_tuning_major_policy() {
   VM* vm = vm_create();
   VM& m = *vm;
   GC& g = m.gc;
-  pyl_gc_set_nursery_fill(m, 1);
+  pyl_gc_set_young_fill(m, 1);
   pyl_gc_set_major_policy(m, 100, 1, 0);
   CHECK(g.major_growth_pct == 100);
   CHECK(g.major_min_minors == 1);
@@ -3157,14 +3162,14 @@ static void test_gc_tuning_auto() {
   VM* vm = vm_create();
   VM& m = *vm;
   GC& g = m.gc;
-  size_t cap = g.nrs_cap;
+  size_t cap = g.young_cap;
   CHECK(cap > 64 * 1024);
-  pyl_gc_set_nursery_auto(m, true);
+  pyl_gc_set_young_auto(m, true);
   size_t rc = g.resize_count;
   for (int i = 0; i < 14; i++) gc_minor(m);
-  CHECK(g.nrs_cap < cap);
+  CHECK(g.young_cap < cap);
   CHECK(g.resize_count > rc);
-  CHECK(g.nrs_requested < cap);
+  CHECK(g.young_requested < cap);
   vm_destroy(vm);
   mark("[gctune-auto] done\n");
 }
@@ -3175,10 +3180,10 @@ static void test_safepoint_gate() {
   VM* vm = vm_create();
   VM& m = *vm;
   GC& g = m.gc;
-  // 空堆：阈值下限 256KiB。注意 vm_create 的 prelude 在 freeze 窗里也走 nursery，
-  // 所以 young_bytes/nursery_trigger 可能非零——门控快判的断言先把 young 归零。
+  // 空堆：阈值下限 256KiB。注意 vm_create 的 prelude 在 freeze 窗里也走 young，
+  // 所以 young_bytes/young_trigger 可能非零——门控快判的断言先把 young 归零。
   CHECK(g.minor_threshold == 256 * 1024);
-  CHECK(g.nursery_trigger == (g.immix ? g.nrs_cap * g.nursery_fill_pct / 100 : 0));
+  CHECK(g.young_trigger == (g.immix ? g.young_cap * g.young_fill_pct / 100 : 0));
   size_t young0 = g.young_bytes;
   g.young_bytes = 0;
   CHECK(!gc_due(m));
@@ -3195,7 +3200,7 @@ static void test_safepoint_gate() {
   g.freeze = 0;
   g.young_bytes = young0;
 
-  // 阈值公式：minor 收尾重算 total*minor_frac/100（下限 256KiB）；nursery_trigger 跟随 cap/fill
+  // 阈值公式：minor 收尾重算 total*minor_frac/100（下限 256KiB）；young_trigger 跟随 cap/fill
   pyl_gc_set_minor_pct(m, 50);
   List* keep = pyl_new_list(m);
   m.main_co.stack[0] = v_ptrv(keep);
@@ -3209,7 +3214,7 @@ static void test_safepoint_gate() {
   if (want < 256 * 1024) want = 256 * 1024;
   CHECK(g.minor_threshold == want);
   CHECK(g.minor_threshold > 256 * 1024);
-  CHECK(g.immix && g.nursery_trigger == g.nrs_cap * g.nursery_fill_pct / 100);
+  CHECK(g.immix && g.young_trigger == g.young_cap * g.young_fill_pct / 100);
   stack_shrink_top(&m.main_co, 0);
   vm_destroy(vm);
   mark("[sp-gate] done\n");
@@ -3449,6 +3454,13 @@ static void test_epoch_attr_cache() {
 
 // B1：IC 代际拆分——kind4 实例键改 uid；搬迁只失效地址键槽（kind3/5/8），
 // 值/uid 键槽（kind1/2/4/6/7）保持有效；地址键槽在下一次执行时按新代际回填。
+// 白盒小助手（原 pyl.h 的 dict_or_none；不进引擎）：键缺失 → None。
+static Value dict_or_none(VM& vm, Dict* d, Value k) {
+  Value out;
+  if (dict_get(vm, d, k, &out)) return out;
+  return VAL_NONE;
+}
+
 static void test_ic_epoch_split() {
   mark("[ic-split] enter\n");
   VM* vm = vm_create();
@@ -3683,7 +3695,7 @@ static void test_gc_uid_table() {
   if (vm.gc.stress == 0) {
     uint64_t uid0 = 0;
     for (int i = 0; i < 600; i++) {
-      List* l = pyl_new_list(vm);  // nursery 出生
+      List* l = pyl_new_list(vm);  // young 出生
       vm.main_co.stack[0] = v_ptrv(l);
       stack_raise_top(&vm.main_co, 1, 1);
       uint64_t uid = gc_obj_uid(vm, (GCObject*)l);
@@ -3703,7 +3715,7 @@ static void test_gc_uid_table() {
   mark("[uidtab] done\n");
 }
 
-// GC：IC 地址键代际——幼年非搬对象释放（sweep_young）与零存活 nursery 翻转都必须推进
+// GC：IC 地址键代际——幼年非搬对象释放（sweep_young）与零存活 young 翻转都必须推进
 static void test_gc_ic_epoch_sweep() {
   mark("[icep] enter\n");
   VM* vmp = vm_create();
@@ -3714,13 +3726,13 @@ static void test_gc_ic_epoch_sweep() {
   (void)junk;
   gc_minor(vm);
   CHECK(vm.ic_addr_epoch != a0);
-  // b) nursery 有对象但零存活（无 move/promote 计数变化）→ from-space 翻转后地址复用
+  // b) young 有对象但零存活（无 move/promote 计数变化）→ from-space 翻转后地址复用
   uint16_t a1 = vm.ic_addr_epoch;
   List* dead = pyl_new_list(vm);
   (void)dead;
   gc_minor(vm);
   CHECK(vm.ic_addr_epoch != a1);
-  // c) 空 nursery + 无幼年垃圾：不推进（避免无谓整批 IC 失效）
+  // c) 空 young + 无幼年垃圾：不推进（避免无谓整批 IC 失效）
   gc_full(vm);
   uint16_t a2 = vm.ic_addr_epoch;
   gc_minor(vm);
@@ -3842,7 +3854,7 @@ static void test_gc_sweep_rem_precise() {
     guard = 0;
     while (vm.gc.phase != GCS_PAUSE && guard++ < 100000) gc_check(vm);
     CHECK(vm.gc.phase == GCS_PAUSE);
-    // 旧实现：清扫期 nursery 非空 → gc_register_all_old 把全堆塞进 remembered。
+    // 旧实现：清扫期 young 非空 → gc_register_all_old 把全堆塞进 remembered。
     // 现在只多出本轮清扫窗口内屏障实际登记的条目。
     CHECK(vm.gc.rem_n <= rem_before + 8);
     bool found = false;
@@ -3860,7 +3872,7 @@ static void test_gc_sweep_rem_precise() {
 
 // ================= 2026-12-10 审计-11 第一批（CRITICAL / GC HIGH）回归 =================
 
-// CRITICAL C1：非 nursery 年轻对象被写屏障触碰后不得改"老"——否则 g.objects 幼年前缀
+// CRITICAL C1：非 young 年轻对象被写屏障触碰后不得改"老"——否则 g.objects 幼年前缀
 // 被从中截断，排在其后的年轻对象（本例 dead）漏扫。
 static void test_gc_barrier_young_prefix() {
   mark("[younghold] enter\n");
@@ -3873,7 +3885,7 @@ static void test_gc_barrier_young_prefix() {
     dead->slot = &dead->closed;
     dead->next_open = nullptr;
     uint64_t dead_uid = gc_obj_uid(vm, (GCObject*)dead);
-    // 年轻非搬 holder（链头附近，AGE_NEW）+ nursery 子对象
+    // 年轻非搬 holder（链头附近，AGE_NEW）+ young 子对象
     Upvalue* hold = (Upvalue*)gc_alloc(vm, T_UPVAL, sizeof(Upvalue));
     hold->closed = VAL_NONE;
     hold->slot = &hold->closed;
@@ -3911,7 +3923,7 @@ static void test_gc_sweep_alloc_barrier() {
     int guard = 0;
     while (vm.gc.phase != GCS_SWEEP && guard++ < 100000) gc_check(vm);
     CHECK(vm.gc.phase == GCS_SWEEP);
-    // 清扫窗口内：小列表走 nursery；>16KiB 元组直接 OLD 出生
+    // 清扫窗口内：小列表走 young；>16KiB 元组直接 OLD 出生
     List* child = pyl_new_list(vm);
     list_push(vm, child, v_int48(7));
     Value cv = v_ptrv(child);
@@ -3984,8 +3996,11 @@ static void test_audit11_compiler_scope() {
   mark("[c11scope] enter\n");
   VM* vmp = vm_create();
   VM& vm = *vmp;
+  FILE* quiet = tmpfile();  // pyl_compile 对失败源码出诊断：预期失败体的诊断转临时文件，不污染测试输出
+  FILE* err0 = vm.errout;
+  if (quiet) vm.errout = quiet;
   auto bad = [&](const char* src) {
-    return !pyl_check_syntax(vm, src, (uint32_t)strlen(src), "<scope>");
+    return pyl_compile(vm, src, (uint32_t)strlen(src), "<scope>", "__check__") == nullptr;
   };
   CHECK(bad("nonlocal x"));
   CHECK(bad("def f(x):\n    global x\n"));
@@ -3994,12 +4009,13 @@ static void test_audit11_compiler_scope() {
   CHECK(bad("f = lambda a, /, b, /: a"));
   CHECK(!bad("def f():\n    x = 1\n    def g():\n        nonlocal x\n        x = 2\n    return g"));
   CHECK(!bad("def f(x):\n    global y\n    y = x\n"));
+  if (quiet) { vm.errout = err0; fclose(quiet); }
   vm_destroy(vmp);
   mark("[c11scope] done\n");
 }
 
 // HIGH H1：MoveFreeze 下 major_start 跳过晋升式 full minor；冻结在增量窗口内解除时，
-// major_finish 仍须保守整堆重登记（否则 OLD→nursery 边失联）。
+// major_finish 仍须保守整堆重登记（否则 OLD→young 边失联）。
 static void test_gc_major_freeze_rem() {
   mark("[majfreeze] enter\n");
   VM* vmp = vm_create();
@@ -4018,7 +4034,7 @@ static void test_gc_major_freeze_rem() {
     int guard = 0;
     while (vm.gc.phase != GCS_PAUSE && guard++ < 100000) gc_check(vm);
     CHECK(vm.gc.phase == GCS_PAUSE);
-    // H1：进入 SWEEP 时 nursery 非空 → 必须走 gc_register_all_old 保守重建
+    // H1：进入 SWEEP 时 young 非空 → 必须走 gc_register_all_old 保守重建
     CHECK(vm.gc.rem_n > rem1);
     keep = (List*)v_ptr(vm.main_co.roots[p_keep]);  // 禁搬期间原址保留
     CHECK(keep && keep->h.tt == T_LIST && keep->items[0] == v_int48(1));
@@ -4034,7 +4050,7 @@ static void test_gc_atomic_may_young() {
   VM* vmp = vm_create();
   VM& vm = *vmp;
   if (vm.gc.stress == 0) {
-    Coroutine* co = pyl_new_coroutine(vm, VAL_NONE, nullptr);
+    Coroutine* co = pyl_new_coroutine_tmp(vm, VAL_NONE, nullptr);
     List* l = pyl_new_list(vm);
     list_push(vm, l, v_int48(42));
     uint64_t luid = gc_obj_uid(vm, (GCObject*)l);
@@ -4042,7 +4058,7 @@ static void test_gc_atomic_may_young() {
     co->stack_top = 1;
     uint32_t p_co = gc_pin(vm, v_ptrv(co));
     CHECK(co->may_young == 1);
-    vm.gc.move_freeze = 1;  // 跳过晋升式 full minor：nursery 原址保留
+    vm.gc.move_freeze = 1;  // 跳过晋升式 full minor：young 原址保留
     vm.gc.live_bytes_last_major = 0;
     vm.gc.young_bytes = vm.gc.total_bytes + (1u << 20);
     gc_check(vm);
@@ -4075,10 +4091,10 @@ static void test_gc_destroy_mid_sweep_view() {
   VM* vmp = vm_create();
   VM& vm = *vmp;
   if (vm.gc.stress == 0) {
-    ByteArray* ba = pyl_new_bytearray(vm, nullptr, 0);  // nursery
+    ByteArray* ba = pyl_new_bytearray(vm, nullptr, 0);  // young
     Value bv = v_ptrv(ba);
     uint32_t p_ba = gc_pin(vm, bv);
-    vm.gc.move_freeze = 1;  // 保 nursery 原址（不晋升）
+    vm.gc.move_freeze = 1;  // 保 young 原址（不晋升）
     vm.gc.live_bytes_last_major = 0;
     vm.gc.young_bytes = vm.gc.total_bytes + (1u << 20);
     gc_check(vm);
@@ -4100,6 +4116,39 @@ static void test_gc_destroy_mid_sweep_view() {
   }
   if (vmp) vm_destroy(vmp);
   mark("[sweepview] done\n");
+}
+
+// 审核-14 H1：MoveFreeze 段内（list.sort/集合运算/切片）禁搬轮无法让年轻代回落，字节触发线持续
+// 满足 → 段内每个安全点空跑一次全量 minor（sorted(key=) 3 万次 key 调用 1.5 万次 minor）。
+// 退避：上一轮为禁搬轮且 Immix 有原址保留对象时，距上次收尾新分配不足一个步长不再触发。
+static void test_gc_freeze_throttle() {
+  mark("[gfthrottle] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  // stress：安全点恒做全量回收；no_move：无 Immix，禁搬轮照常回收（不属退避范围）
+  if (vm.gc.stress == 0 && !vm.gc.no_move) {
+    Value one[1] = {v_int48(0)};
+    pyl_new_tuple(vm, one, 1);                 // 先建 Immix，预算设置才能就地生效
+    (void)pyl_gc_set_young(vm, 256 * 1024);  // 不依赖环境默认值：本例按 256 KiB 推算
+    uint32_t m0 = vm.gc.minor_count;
+    vm.gc.move_freeze = 1;
+    for (uint32_t i = 0; i < 20000; i++) {
+      Value two[2] = {v_int48((int64_t)i), v_int48(1)};
+      pyl_new_tuple(vm, two, 2);  // 立即成垃圾：段内的典型形态（比较器/键函数的临时对象）
+      gc_safepoint(vm);
+    }
+    uint32_t frozen_minors = vm.gc.minor_count - m0;
+    // 修复前：Immix 触发线到达后每个安全点一次（本例 >10000）
+    CHECK(frozen_minors < 16);
+    CHECK(vm.gc.freeze_retained == 1);   // 禁搬轮：Immix 垃圾只能原址保留
+    CHECK(vm.gc.young_used > 128 * 1024);
+    vm.gc.move_freeze = 0;               // 段结束：恢复搬迁，退避随之失效
+    gc_minor(vm);
+    CHECK(vm.gc.freeze_retained == 0);
+    CHECK(vm.gc.young_used < 64 * 1024);  // 段内积压的年轻代垃圾一次回收
+  }
+  vm_destroy(vmp);
+  mark("[gfthrottle] done\n");
 }
 
 // CRITICAL C3：CxxGuard 必须在 setjmp/vm.recover 之后注册——OOM longjmp 后清理链不得残留
@@ -5892,18 +5941,6 @@ static void test_new_object_fail_cleanup() {
   mark("[nofail] done\n");
 }
 
-// fatal anchor：线程级单槽 + set 返回旧锚（同线程多 VM 可保存/恢复）
-static void test_fatal_anchor_stack() {
-  mark("[fanchor] enter\n");
-  jmp_buf a, b;
-  CHECK(pyl_set_fatal_anchor(&a) == nullptr);
-  CHECK(pyl_set_fatal_anchor(&b) == &a);
-  CHECK(pyl_set_fatal_anchor(nullptr) == &b);
-  CHECK(pyl_set_fatal_anchor(&a) == nullptr);
-  CHECK(pyl_set_fatal_anchor(nullptr) == &a);
-  mark("[fanchor] done\n");
-}
-
 // sys.exit/quit/exit：SystemExit 可捕获；未捕获时顶层返回 code 且不打印 traceback
 static void test_sys_exit() {
   mark("[sysexit] enter\n");
@@ -6193,7 +6230,7 @@ int main(int argc, char** argv) {
     {"plc_closure_roundtrip", test_plc_closure_roundtrip},
     {"plc_stdlib_roundtrip", test_plc_stdlib_roundtrip},
     {"memview_gc", test_memview_gc},
-    {"gc_nursery_move", test_gc_nursery_move},
+    {"gc_young_move", test_gc_young_move},
     {"gc_tuning_defaults", test_gc_tuning_defaults},
     {"gc_tuning_api", test_gc_tuning_api},
     {"gc_tuning_env", test_gc_tuning_env},
@@ -6229,6 +6266,7 @@ int main(int argc, char** argv) {
     {"audit11_compiler_scope", test_audit11_compiler_scope},
     {"gc_atomic_may_young", test_gc_atomic_may_young},
     {"gc_destroy_mid_sweep_view", test_gc_destroy_mid_sweep_view},
+    {"gc_freeze_throttle", test_gc_freeze_throttle},
     {"cxx_guard_oom_order", test_cxx_guard_oom_order},
     {"abi_temp_floor", test_abi_temp_floor},
     {"abi_handle_refcount", test_abi_handle_refcount},
@@ -6266,7 +6304,6 @@ int main(int argc, char** argv) {
     {"loadlib_vm_cycle", test_loadlib_vm_cycle},
     {"plugin_type_vm_cycle", test_plugin_type_vm_cycle},
     {"new_object_fail_cleanup", test_new_object_fail_cleanup},
-    {"fatal_anchor_stack", test_fatal_anchor_stack},
     {"sys_exit", test_sys_exit},
   };
   for (const Entry& e : T) {

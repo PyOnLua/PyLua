@@ -130,7 +130,7 @@ except TypeError:
 os.remove(pu)
 
 # ---- M11：编译器作用域/语法校验（顶层 nonlocal/参数冲突/未绑定 nonlocal/重复 '/'）
-# 由 C++ 用例 audit11_compiler_scope 走 pyl_check_syntax 覆盖（避免失败编译的诊断污染本用例输出）。
+# 由 C++ 用例 audit11_compiler_scope 走 pyl_compile 覆盖（避免失败编译的诊断污染本用例输出）。
 
 # 嵌套格式说明中的 != 不再被误判成转换符（能通过编译期即可；运行期报格式值错误）
 w = 2

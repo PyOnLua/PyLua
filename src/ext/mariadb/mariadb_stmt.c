@@ -620,8 +620,6 @@ static pyl_value stmt_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   rowtype = madb_rowtype_arg(api, vm, nargs, 1);
   named_cls = nargs >= 3 ? api->arg(vm, 2) : PYL_NONE;
   list = api->new_list(vm);
-  uint32_t rf = api->roots_mark(vm);
-  api->roots_push(vm, list);
   uint32_t mk = api->temp_mark(vm);  // 每行结束释放该行的临时句柄（list 在水位之前）
   int64_t nrow = 0;
   while (n < 0 || n > 0) {
@@ -637,7 +635,6 @@ static pyl_value stmt_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     if ((++nrow & 1023) == 0) api->gc_poll(vm);
     if (n > 0) n--;
   }
-  api->roots_release(vm, rf);
   return list;
 }
 

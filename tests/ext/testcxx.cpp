@@ -1,5 +1,5 @@
-// testcxx.cpp — C++ 插件门禁：pylua_ext.hpp 薄封装（PinGuard/RootScope/IterGuard/
-// RawBufOwner/CxxGuard）与 ABI v5 的 getiter / iternext 槽。
+// testcxx.cpp — C++ 插件门禁：pylua_ext.hpp 薄封装（IterGuard/RawBufOwner/
+// CxxGuard）与 ABI v5 的 getiter / iternext 槽。
 // 构建：build.sh / CMakeLists 的 testcxx 目标 → build/testcxx.pil
 // 只包含 host/pylua_ext.h + host/pylua_ext.hpp，与宿主零符号耦合。
 #include "host/pylua_ext.hpp"
@@ -15,9 +15,7 @@ namespace {
 
 using pylua::CxxGuard;
 using pylua::IterGuard;
-using pylua::PinGuard;
 using pylua::RawBufOwner;
-using pylua::RootScope;
 using pylua::Value;
 
 // ---- IterGuard：sum * 1000 + 元素个数；不可迭代抛 TypeError ----
@@ -63,18 +61,17 @@ pyl_value f_first(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
   return v;
 }
 
-// ---- RootScope：建 list + 跨分配保活 + 逐项读回 ----
-pyl_value f_roots_sum(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+// ---- 句柄建 list + 逐项读回（句柄本身即根，跨分配无需保活） ----
+pyl_value f_list_sum(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                       pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
   int ok = 0;
   long long n = nargs >= 1 ? api->as_int(vm, api->arg(vm, 0), &ok) : 0;
   if (!ok || n < 0 || n > 100000) {
-    if (!ok || n < 0 || n > 100000) api->raise(vm, "roots_sum expects 0..100000");
+    if (!ok || n < 0 || n > 100000) api->raise(vm, "list_sum expects 0..100000");
     return 0;
   }
-  RootScope roots(api, vm);
-  Value l = roots.keep(api->new_list(vm));  // 跨下面的分配/读回保活
+  Value l = api->new_list(vm);  // 句柄本身是根：跨下面的分配/读回持续有效
   for (long long i = 0; i < n; i++) api->list_push(vm, l, api->new_int(vm, i));
   long long sum = 0;
   for (long long i = 0; i < n; i++) {
@@ -111,30 +108,29 @@ pyl_value f_buf_reverse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
   return api->new_str(vm, owner.p, n);  // 宿主复制；owner 随后 free
 }
 
-// ---- PinGuard：手写迭代循环（pin 迭代器 + rebind 当前元素） ----
-pyl_value f_rebind_scan(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+// ---- 手写迭代循环：直接调 getiter / iternext，每轮先回收到水位 ----
+pyl_value f_iter_scan(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                         pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
   if (nargs != 1) {
-    if (nargs != 1) api->raise(vm, "rebind_scan expects 1 arg");
+    if (nargs != 1) api->raise(vm, "iter_scan expects 1 arg");
     return 0;
   }
   int err = 0;
   Value it = api->getiter(vm, api->arg(vm, 0), &err);
   if (err) return api->new_int(vm, -1);
-  PinGuard pi(api, vm, it);
-  PinGuard pe(api, vm, PYL_NONE);
+  uint32_t tm = api->temp_mark(vm);  // it 位于水位之下：每轮先回收上一轮的临时句柄，不累积
   long long n = 0;
   for (;;) {
     Value v = PYL_NONE;
     err = 0;
+    api->temp_release(vm, tm);
     int r = api->iternext(vm, it, &v, &err);
     if (r < 0) {
       if (r < 0) api->raise_value(vm, v);  // 迭代出错：重抛
       return 0;
     }
     if (r == 0) break;
-    pe.rebind(v);  // 换值不换槽：脚本侧对元素的 __eq__/__hash__ 重入也保活
     n++;
   }
   return api->new_int(vm, n);
@@ -197,9 +193,9 @@ extern "C" pyl_value pyl_module_testcxx(const pyl_ApiV1* api, pyl_vm* vm, uint32
   api->module_set(vm, m, "abi_version", api->new_function(vm, f_abi, nullptr));
   api->module_set(vm, m, "sum_iter", api->new_function(vm, f_sum_iter, nullptr));
   api->module_set(vm, m, "first", api->new_function(vm, f_first, nullptr));
-  api->module_set(vm, m, "roots_sum", api->new_function(vm, f_roots_sum, nullptr));
+  api->module_set(vm, m, "list_sum", api->new_function(vm, f_list_sum, nullptr));
   api->module_set(vm, m, "buf_reverse", api->new_function(vm, f_buf_reverse, nullptr));
-  api->module_set(vm, m, "rebind_scan", api->new_function(vm, f_rebind_scan, nullptr));
+  api->module_set(vm, m, "iter_scan", api->new_function(vm, f_iter_scan, nullptr));
   api->module_set(vm, m, "guard_probe", api->new_function(vm, f_guard_probe, nullptr));
   api->module_set(vm, m, "byte_len_probe", api->new_function(vm, f_byte_len_probe, nullptr));
   return m;

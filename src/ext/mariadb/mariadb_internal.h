@@ -162,7 +162,7 @@ int madb_rowtype_arg(const pyl_ApiV1* api, pyl_vm* vm, int nargs, int i);
 pyl_value madb_assemble_row(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fields,
                             unsigned int n, const pyl_value* items, int rowtype,
                             pyl_value named_cls, pyl_value* perr);
-// 逐列取值并组行（内部逐列 roots_push）：fn 取第 i 列的值，NULL 列由 fn 返回 None
+// 逐列取值并组行：fn 取第 i 列的值，NULL 列由 fn 返回 None
 typedef pyl_value (*madb_col_fn)(const pyl_ApiV1*, pyl_vm*, const MadbField*, unsigned int i,
                                  void* ud);
 pyl_value madb_build_row(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fields,

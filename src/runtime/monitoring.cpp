@@ -84,9 +84,6 @@ MonitorState* mon_state(VM& vm) {
 }
 
 void mon_destroy(VM& vm) { vm.mon = nullptr; vm.mon_active = 0; vm.mon_frames = 0; vm.mon_any = 0; }
-void mon_reset_in_cb(VM& vm) {
-  if (vm.mon) vm.mon->in_cb_mask = 0;
-}
 
 // ---------------- ProtoMon（本地事件/禁用位） ----------------
 static ProtoMon* pm_of(VM& vm, Proto* p, bool create) {
@@ -374,14 +371,6 @@ static Value frame_locals(VM& vm, FrameObj* f) {
     dict_set_str(vm, d, p->varnames[lv.name], v);
   }
   return v_ptrv(d);
-}
-
-bool mon_frame_lines(VM& vm, FrameObj* f, uint32_t* line, uint32_t* lasti) {
-  if (!f) return false;
-  frame_sync(vm, f);  // 内含存活复核（协程已回收则只留最后快照）
-  if (line) *line = f->lineno;
-  if (lasti) *lasti = f->lasti;
-  return true;
 }
 
 bool mon_frame_getattr(VM& vm, FrameObj* f, Str* name, Value* out) {

@@ -4,7 +4,7 @@
 #   本用例覆盖加固后的正常/关键字/空 shape/错误路径，并在低阈值 GC 压力下反复 cast。
 import gc
 
-gc.set_nursery(65536)
+gc.set_young(65536)
 gc.set_threshold(1, 50)
 
 # 1) 位置 shape：对象身份与数据仍正确

@@ -678,15 +678,6 @@ static Value n_wrap_list(VM& vm, uint32_t ab, int nargs, Dict*) {
 }  // namespace
 
 // ---------------- pyl.h 导出（生命周期） ----
-int pyl_channel_create(int cap) {
-  std::lock_guard<std::mutex> g(g_m);
-  int cid = g_next_id++;
-  ChanImpl* c = new ChanImpl();
-  c->cap = (size_t)(cap > 0 ? cap : 0);
-  g_chans[cid] = c;
-  return cid;
-}
-
 void pyl_channel_unref(int cid) {
   std::lock_guard<std::mutex> g(g_m);
   ChanImpl* c = chan_find(cid);

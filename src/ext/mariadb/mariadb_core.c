@@ -388,26 +388,19 @@ void madb_raise_errno(const pyl_ApiV1* api, pyl_vm* vm, unsigned int e, const ch
   pyl_value exc = api->new_exception(vm, MADB_EXC_MODULE, cls, msg, &err);
   if (!err) {
     int e2 = 0;
-    // 异常实例与属性值在 setattr 序列期间只存在于 C 局部：整组挂根，末尾一次截断
-    uint32_t rf = api->roots_mark(vm);
+    // 异常实例与属性值在 setattr 序列期间只存在于 C 局部：句柄本身是根，无需额外保活
     pyl_value ve = api->new_int(vm, (int64_t)e);
-    api->roots_push(vm, exc);
-    api->roots_push(vm, ve);
     pyl_value vmsg = api->new_str(vm, msg, strlen(msg));
-    api->roots_push(vm, vmsg);
     pyl_value vss = api->new_str(vm, ss, strlen(ss));
-    api->roots_push(vm, vss);
     pyl_value items[2];
     pyl_value vargs;
     items[0] = ve;
     items[1] = vmsg;
     vargs = api->new_tuple(vm, items, 2);
-    api->roots_push(vm, vargs);
     api->setattr(vm, exc, "errno", ve, &e2);
     api->setattr(vm, exc, "sqlstate", vss, &e2);
     api->setattr(vm, exc, "msg", vmsg, &e2);
     api->setattr(vm, exc, "args", vargs, &e2);
-    api->roots_release(vm, rf);
     api->raise_value(vm, exc);
     return;
   }

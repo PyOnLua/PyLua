@@ -10,7 +10,7 @@ import ctypes
 import _collections
 import _ctypes
 
-print("== 1. MoveFreeze 窗口内为 nursery 垂死 __del__ 实例入队 ==")
+print("== 1. MoveFreeze 窗口内为年轻代垂死 __del__ 实例入队 ==")
 
 class D:
     def __init__(self):

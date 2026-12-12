@@ -987,16 +987,12 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
   CallInfo* volatile ci0 = vm.co->ci;
   uint32_t volatile top0 = ab;  // 落点只回退到进入时水位：stack_ensure 失败时 ab+1 可能越界
   uint32_t volatile entry_roots_n = vm.co->roots_n;
-  uint32_t volatile save_floor = vm.ext_roots_floor;
   uint32_t volatile save_abi_floor = vm.abi_temp_floor;
-  uint32_t volatile save_abi_roots_floor = vm.abi_roots_floor;
   uint32_t abi_base = abi_frame_mark(vm);
   uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
   vm.recover = &jb;
-  vm.ext_roots_floor = entry_roots_n;
   vm.abi_temp_floor = abi_base;
-  vm.abi_roots_floor = vm.abi_roots_n;
   try {
   {
     // ABI v8：payload 是"立即数或句柄"，ext 实参槽必须放解码后的 Value（api->arg 直接读栈）。
@@ -1016,8 +1012,6 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
     pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;
-    vm.abi_roots_floor = save_abi_roots_floor;
-    vm.ext_roots_floor = save_floor;
     vm.ext_self = save_self;
     vm.ext_args_base = save_base;
     vm.ext_nargs = save_n;
@@ -1027,9 +1021,7 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
   }
   abi_frame_release(vm, abi_base);
   vm.abi_temp_floor = save_abi_floor;
-  vm.abi_roots_floor = save_abi_roots_floor;
   vm.recover = saved;
-  vm.ext_roots_floor = save_floor;
   vm.ext_self = save_self;
   vm.ext_args_base = save_base;
   vm.ext_nargs = save_n;

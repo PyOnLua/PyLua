@@ -88,7 +88,7 @@ struct Conv<std::vector<T>> {
     if (!v.empty()) {
       // 免倍增 realloc 的对数轮次与累计 ~2n 槽搬运——数值元素（Conv 无分配）时循环退化为纯直写。
       // 🔴 必须走 list_reserve：pyl_new_list 的 items 初始指向对象内联缓冲，直接 realloc 是
-      // 对对象内部指针调 realloc（堆破坏），且绕过 gc_block_alloc/gc_payload_add/gc_nrs_track_payload。
+      // 对对象内部指针调 realloc（堆破坏），且绕过 gc_block_alloc/gc_payload_add/gc_payload_add。
       list_reserve(vm, l, (uint32_t)v.size());
     }
     for (const T& e : v) list_push(vm, l, Conv<T>::to(vm, e));
@@ -665,14 +665,14 @@ class Engine {
   // 宿主 native 长循环的显式 safepoint 轮询（每 N 次调用一次）。
   void gc_poll() { pyl_gc_poll(*vm_); }
   // GC 配置（软设置：请求值；生效值以运行时安全判定为准）。
-  bool set_gc_nursery(size_t bytes) { return pyl_gc_set_nursery(*vm_, bytes); }
-  size_t get_gc_nursery() const { return pyl_gc_get_nursery(*vm_); }
-  void set_gc_nursery_fill(uint32_t pct) { pyl_gc_set_nursery_fill(*vm_, pct); }
+  bool set_gc_young(size_t bytes) { return pyl_gc_set_young(*vm_, bytes); }
+  size_t get_gc_young() const { return pyl_gc_get_young(*vm_); }
+  void set_gc_young_fill(uint32_t pct) { pyl_gc_set_young_fill(*vm_, pct); }
   void set_gc_old_limit(size_t bytes) { pyl_gc_set_old_limit(*vm_, bytes); }
   void set_gc_major_policy(uint32_t growth_pct, uint32_t min_minors, size_t min_bytes) {
     pyl_gc_set_major_policy(*vm_, growth_pct, min_minors, min_bytes);
   }
-  void set_gc_nursery_auto(bool on) { pyl_gc_set_nursery_auto(*vm_, on); }
+  void set_gc_young_auto(bool on) { pyl_gc_set_young_auto(*vm_, on); }
   // 宿主注入库路径：追加 sys.path 尾（字面查重；可多次调用）。
   void add_path(const char* dir) { pyl_add_path(*vm_, dir); }
 

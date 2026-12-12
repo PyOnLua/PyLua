@@ -145,10 +145,8 @@ static int setattrs_fill_cb(pyl_vm* vm, void* ud) {
     pyl_value d;
     int64_t len;
     int err = 0;
-    if ((i & 255) == 0) api->gc_poll(vm);  // x->descs 在实参区有根；当前项挂到本项作用域
-    uint32_t rd = api->roots_mark(vm);
+    if ((i & 255) == 0) api->gc_poll(vm);  // x->descs 在实参区有根；当前项是句柄（本身即根）
     d = api->getitem(vm, x->descs, api->new_int(vm, i), NULL);
-    api->roots_push(vm, d);
     len = api->len(vm, d, &err);
     if (d == PYL_UNDEF || err || len != 7) {
       pg_raise_builtin(api, vm, "TypeError", "descriptions[%d] must be a sequence of 7 items", i);
@@ -169,7 +167,6 @@ static int setattrs_fill_cb(pyl_vm* vm, void* ud) {
     if (api->pending(vm)) return -1;
     x->atts[i].atttypmod = desc_int(api, vm, d, i, 6);
     if (api->pending(vm)) return -1;
-    api->roots_release(vm, rd);
   }
   return 0;
 }

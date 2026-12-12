@@ -1,4 +1,4 @@
-== 1. MoveFreeze 窗口内为 nursery 垂死 __del__ 实例入队 ==
+== 1. MoveFreeze 窗口内为年轻代垂死 __del__ 实例入队 ==
 del 1
 after-sort
 == 2. full minor：弱引用清空先于析构复活 ==

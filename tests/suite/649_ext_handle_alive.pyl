@@ -1,0 +1,16 @@
+# 649_ext_handle_alive — 句柄保活回归（v8 起 API 返回值是句柄、本身即根；roots_* 已删除）。
+# 覆盖：插件 C 局部持有列表，跨脚本回调连续两次 gc.collect 后仍可完整读回。
+import gc
+
+_f = loadlib("build/testext.pil", "pyl_module_testext")
+testext = _f()
+
+
+def collect_twice():
+    gc.collect()
+    gc.collect()
+
+
+print('hold', testext.hold_alive(1000, collect_twice))
+gc.collect()
+print('done')

@@ -140,7 +140,7 @@ LAMBDA_DEF_RE = r"(?:\bauto\s+|\b[{,;(]\s*)%s\s*=\s*\[[^\]]*\]\s*\("
 # 条件重入函数：键是 str/int 时不跑用户代码，只有实例键才走 __hash__/__eq__。
 # 值=键实参在调用实参里的下标。调用点键实参"显然为 str/int"则不算重入边（见 evident_key）。
 # 2026-11-25：另有整函数不重入的字符串键变体 dict_get_str/dict_set_str/dict_del_str/
-# dict_find_index_str/set_has_str/set_add_str（不在此表——它们不在闭包内）
+# dict_find_index_str/set_add_str（不在此表——它们不在闭包内）
 CONDITIONAL_KEY = {"dict_get": 2, "dict_set": 2, "dict_del": 2, "dict_find_index": 2,
                    "set_has": 1, "set_add": 1}
 STR_CALL_RE = re.compile(r"^v_ptrv\(\s*pyl_(?:str_c|str_new|str_fmt|str_raw|str_value)\s*\(")
@@ -735,8 +735,8 @@ def check_pins():
 
 
 # ---- R16（2026-11-25 去句柄化轮 / v7 根作用域轮）：裸 pin/unpin 例外清单 ----
-# 「要留的放进作用域」落地后，src/ 内只许少数几处保持手工 pin：插件 C ABI 的
-# roots_push（唯一对外的临时根入口）、m_list_sort（本地 setjmp 且落点后继续执行，禁 RAII）、
+# 「要留的放进作用域」落地后，src/ 内只许少数几处保持手工 pin：
+# m_list_sort（本地 setjmp 且落点后继续执行，禁 RAII）、
 # 调度循环 pylV_execute 的 NEWDICT（OP 体禁 RAII）。pyl.h 里"GC pin"段起的定义与守卫类成员不受限。
 # fail-closed：清单里的函数若已不含裸 pin 同样报——清单须与代码同步，防它腐烂成摆设。
 RAW_PIN_RE = re.compile(r"\bgc_(?:un)?pin(?:_frame)?\s*\(")

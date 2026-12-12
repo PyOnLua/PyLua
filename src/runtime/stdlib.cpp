@@ -2105,9 +2105,7 @@ static Value gc_collect(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static const char* gc_resize_status_str(uint8_t s) {
   switch (s) {
     case GCRS_IDLE: return "idle";
-    case GCRS_PENDING: return "pending";
     case GCRS_APPLIED: return "applied";
-    case GCRS_DEFERRED: return "deferred";
     case GCRS_REJECTED: return "rejected";
     case GCRS_OOM: return "oom";
     default: return "unknown";
@@ -2120,7 +2118,6 @@ static const char* gc_resize_reason_str(uint8_t r) {
     case GCRR_GROW: return "grow";
     case GCRR_SHRINK: return "shrink";
     case GCRR_OFF: return "off";
-    case GCRR_DEFERRED: return "deferred";
     case GCRR_OOM: return "oom";
     default: return "unknown";
   }
@@ -2137,32 +2134,30 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
   for (GCObject* o = vm.gc.objects; o; o = o->next) cnt++;
   const uint32_t immix_cnt = gc_immix_object_count(vm);  // Immix 对象不在 objects 链里
   dict_set_str(vm, d, pyl_str_c(vm, "objects"), pyl_int(vm, cnt + immix_cnt));
-  dict_set_str(vm, d, pyl_str_c(vm, "nursery_bytes"), pyl_int(vm, (int64_t)vm.gc.nrs_bytes));
-  dict_set_str(vm, d, pyl_str_c(vm, "nursery_size"), pyl_int(vm, (int64_t)vm.gc.nrs_cap));
-  dict_set_str(vm, d, pyl_str_c(vm, "nursery_used"),
-               pyl_int(vm, (int64_t)vm.gc.nrs_bytes));
-  dict_set_str(vm, d, pyl_str_c(vm, "nursery_objects"), pyl_int(vm, immix_cnt));
-  dict_set_str(vm, d, pyl_str_c(vm, "nursery_requested"),
-               pyl_int(vm, (int64_t)vm.gc.nrs_requested));
-  dict_set_str(vm, d, pyl_str_c(vm, "nursery_pending_size"),
-               pyl_int(vm, (int64_t)vm.gc.nrs_pending_cap));
-  dict_set_str(vm, d, pyl_str_c(vm, "nursery_peak"), pyl_int(vm, (int64_t)vm.gc.nrs_peak));
-  dict_set_str(vm, d, pyl_str_c(vm, "nursery_auto"), vm.gc.nursery_auto ? VAL_TRUE : VAL_FALSE);
+  dict_set_str(vm, d, pyl_str_c(vm, "young_used"), pyl_int(vm, (int64_t)vm.gc.young_used));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_cap"), pyl_int(vm, (int64_t)vm.gc.young_cap));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_used"),
+               pyl_int(vm, (int64_t)vm.gc.young_used));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_objects"), pyl_int(vm, immix_cnt));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_requested"),
+               pyl_int(vm, (int64_t)vm.gc.young_requested));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_peak"), pyl_int(vm, (int64_t)vm.gc.young_peak));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_auto"), vm.gc.young_auto ? VAL_TRUE : VAL_FALSE);
   dict_set_str(vm, d, pyl_str_c(vm, "resize_status"),
-               v_ptrv(pyl_str_c(vm, gc_resize_status_str(vm.gc.nrs_resize_status))));
+               v_ptrv(pyl_str_c(vm, gc_resize_status_str(vm.gc.young_resize_status))));
   dict_set_str(vm, d, pyl_str_c(vm, "last_resize_reason"),
-               v_ptrv(pyl_str_c(vm, gc_resize_reason_str(vm.gc.nrs_resize_reason))));
+               v_ptrv(pyl_str_c(vm, gc_resize_reason_str(vm.gc.young_resize_reason))));
   dict_set_str(vm, d, pyl_str_c(vm, "resize_count"), pyl_int(vm, vm.gc.resize_count));
   dict_set_str(vm, d, pyl_str_c(vm, "survivor_bytes"),
-               pyl_int(vm, (int64_t)vm.gc.nrs_survivor_bytes));
+               pyl_int(vm, (int64_t)vm.gc.young_survivor_bytes));
   dict_set_str(vm, d, pyl_str_c(vm, "old_bytes"), pyl_int(vm, (int64_t)vm.gc.old_bytes));
   dict_set_str(vm, d, pyl_str_c(vm, "old_limit"), pyl_int(vm, (int64_t)vm.gc.old_limit_bytes));
   dict_set_str(vm, d, pyl_str_c(vm, "old_limit_hits"), pyl_int(vm, vm.gc.old_limit_hits));
   uint32_t mp = vm.gc.minor_frac_pct ? vm.gc.minor_frac_pct : 25;
   dict_set_str(vm, d, pyl_str_c(vm, "minor_frac_pct"), pyl_int(vm, mp));
   dict_set_str(vm, d, pyl_str_c(vm, "minor_count"), pyl_int(vm, vm.gc.minor_count));
-  dict_set_str(vm, d, pyl_str_c(vm, "moved"), pyl_int(vm, vm.gc.nrs_moved));
-  dict_set_str(vm, d, pyl_str_c(vm, "promoted"), pyl_int(vm, vm.gc.nrs_promoted));
+  dict_set_str(vm, d, pyl_str_c(vm, "moved"), pyl_int(vm, vm.gc.young_moved));
+  dict_set_str(vm, d, pyl_str_c(vm, "promoted"), pyl_int(vm, vm.gc.young_promoted));
   dict_set_str(vm, d, pyl_str_c(vm, "remembered"), pyl_int(vm, vm.gc.rem_n + vm.gc.rem2_n));
   {
     uint32_t pool_out = 0, pool_slabs = 0;
@@ -2186,12 +2181,12 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   dict_set_str(vm, d, pyl_str_c(vm, "minor_threshold"),
                pyl_int(vm, (int64_t)vm.gc.minor_threshold));
-  dict_set_str(vm, d, pyl_str_c(vm, "nursery_trigger"),
-               pyl_int(vm, (int64_t)vm.gc.nursery_trigger));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_trigger"),
+               pyl_int(vm, (int64_t)vm.gc.young_trigger));
   dict_set_str(vm, d, pyl_str_c(vm, "stepmul_pct"),
                pyl_int(vm, vm.gc.stepmul_pct ? vm.gc.stepmul_pct : 50));
-  dict_set_str(vm, d, pyl_str_c(vm, "nursery_fill_pct"),
-               pyl_int(vm, vm.gc.nursery_fill_pct ? vm.gc.nursery_fill_pct : 90));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_fill_pct"),
+               pyl_int(vm, vm.gc.young_fill_pct ? vm.gc.young_fill_pct : 90));
   dict_set_str(vm, d, pyl_str_c(vm, "young_threshold"),
                pyl_int(vm, (int64_t)vm.gc.minor_threshold));  // 与 safepoint 门同源
   dict_set_str(vm, d, pyl_str_c(vm, "major_growth_pct"),
@@ -2263,33 +2258,33 @@ static Value gc_get_threshold(VM& vm, uint32_t args_base, int nargs, Dict*) {
                    pyl_int(vm, vm.gc.stepmul_pct ? vm.gc.stepmul_pct : 50)};
   return v_ptrv(pyl_new_tuple(vm, vals, 2));
 }
-static Value gc_set_nursery(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  if (nargs < 1) pyl_error(vm, EXC_TYPE, "set_nursery() missing required argument");
+static Value gc_set_young(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 1) pyl_error(vm, EXC_TYPE, "set_young() missing required argument");
   int64_t a = 0;
   if (!v_as_int64(vm, vm.co->stack[args_base], &a))
-    pyl_error(vm, EXC_TYPE, "set_nursery() argument must be int");
-  if (a < 0) pyl_error(vm, EXC_VALUE, "set_nursery() size must be >= 0");
+    pyl_error(vm, EXC_TYPE, "set_young() argument must be int");
+  if (a < 0) pyl_error(vm, EXC_VALUE, "set_young() size must be >= 0");
   if (vm.gc.no_move || vm.gc.pool_off)
-    pyl_error(vm, EXC_RUNTIME, "nursery is disabled (no_move/custom allocator/PYLUA_NO_POOL)");
-  if (!pyl_gc_set_nursery(vm, (size_t)a)) pyl_throw_oom(vm, (size_t)a);
+    pyl_error(vm, EXC_RUNTIME, "young is disabled (no_move/custom allocator/PYLUA_NO_POOL)");
+  if (!pyl_gc_set_young(vm, (size_t)a)) pyl_throw_oom(vm, (size_t)a);
   return VAL_NONE;
 }
-static Value gc_get_nursery(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_get_young(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)args_base; (void)nargs;
-  return pyl_int(vm, (int64_t)vm.gc.nrs_cap);
+  return pyl_int(vm, (int64_t)vm.gc.young_cap);
 }
-static Value gc_set_nursery_fill(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  if (nargs < 1) pyl_error(vm, EXC_TYPE, "set_nursery_fill() missing required argument");
+static Value gc_set_young_fill(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 1) pyl_error(vm, EXC_TYPE, "set_young_fill() missing required argument");
   int64_t a = 0;
   if (!v_as_int64(vm, vm.co->stack[args_base], &a))
-    pyl_error(vm, EXC_TYPE, "set_nursery_fill() argument must be int");
-  if (a < 1 || a > 100) pyl_error(vm, EXC_VALUE, "set_nursery_fill() must be 1..100");
-  pyl_gc_set_nursery_fill(vm, (uint32_t)a);
+    pyl_error(vm, EXC_TYPE, "set_young_fill() argument must be int");
+  if (a < 1 || a > 100) pyl_error(vm, EXC_VALUE, "set_young_fill() must be 1..100");
+  pyl_gc_set_young_fill(vm, (uint32_t)a);
   return VAL_NONE;
 }
-static Value gc_get_nursery_fill(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_get_young_fill(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)args_base; (void)nargs;
-  return pyl_int(vm, vm.gc.nursery_fill_pct ? vm.gc.nursery_fill_pct : 90);
+  return pyl_int(vm, vm.gc.young_fill_pct ? vm.gc.young_fill_pct : 90);
 }
 static Value gc_set_old_limit(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "set_old_limit() missing required argument");
@@ -2337,14 +2332,14 @@ static Value gc_get_major_threshold(VM& vm, uint32_t args_base, int nargs, Dict*
                                                                : (1024 * 1024)))};
   return v_ptrv(pyl_new_tuple(vm, vals, 3));
 }
-static Value gc_set_nursery_auto(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  if (nargs < 1) pyl_error(vm, EXC_TYPE, "set_nursery_auto() missing required argument");
-  pyl_gc_set_nursery_auto(vm, pyl_truthy(vm, vm.co->stack[args_base]));
+static Value gc_set_young_auto(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 1) pyl_error(vm, EXC_TYPE, "set_young_auto() missing required argument");
+  pyl_gc_set_young_auto(vm, pyl_truthy(vm, vm.co->stack[args_base]));
   return VAL_NONE;
 }
-static Value gc_get_nursery_auto(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_get_young_auto(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)args_base; (void)nargs;
-  return vm.gc.nursery_auto ? VAL_TRUE : VAL_FALSE;
+  return vm.gc.young_auto ? VAL_TRUE : VAL_FALSE;
 }
 
 // ============================================================
@@ -3784,16 +3779,16 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, gcm, "stress_off", gc_stress_off);
   mod_fn(vm, gcm, "set_threshold", gc_set_threshold);
   mod_fn(vm, gcm, "get_threshold", gc_get_threshold);
-  mod_fn(vm, gcm, "set_nursery", gc_set_nursery);
-  mod_fn(vm, gcm, "get_nursery", gc_get_nursery);
-  mod_fn(vm, gcm, "set_nursery_fill", gc_set_nursery_fill);
-  mod_fn(vm, gcm, "get_nursery_fill", gc_get_nursery_fill);
+  mod_fn(vm, gcm, "set_young", gc_set_young);
+  mod_fn(vm, gcm, "get_young", gc_get_young);
+  mod_fn(vm, gcm, "set_young_fill", gc_set_young_fill);
+  mod_fn(vm, gcm, "get_young_fill", gc_get_young_fill);
   mod_fn(vm, gcm, "set_old_limit", gc_set_old_limit);
   mod_fn(vm, gcm, "get_old_limit", gc_get_old_limit);
   mod_fn(vm, gcm, "set_major_threshold", gc_set_major_threshold);
   mod_fn(vm, gcm, "get_major_threshold", gc_get_major_threshold);
-  mod_fn(vm, gcm, "set_nursery_auto", gc_set_nursery_auto);
-  mod_fn(vm, gcm, "get_nursery_auto", gc_get_nursery_auto);
+  mod_fn(vm, gcm, "set_young_auto", gc_set_young_auto);
+  mod_fn(vm, gcm, "get_young_auto", gc_get_young_auto);
   mod_fn(vm, gcm, "disable", gc_disable);              // 关键区禁 GC
   mod_fn(vm, gcm, "enable", gc_enable);
   mod_fn(vm, gcm, "isenabled", gc_isenabled);

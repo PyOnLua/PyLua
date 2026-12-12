@@ -74,7 +74,7 @@ if [ "$MODE" = "check" ]; then  # 静态检查档（2026-11-23 计划 L4）：�
   python -X utf8 tools/pin_check.py --diff || exit 1
   echo "== check: pin_check PASS =="
   # safepoint 白名单（newvm 精确根轮）：gc_check 只许在 gc.cpp；gc_safepoint 只许
-  # 在 gc.cpp / vm.cpp（OP_SAFEPOINT、调用点、回边 poll）；native 长循环用 pyl_gc_poll。
+  # 在 gc.cpp / vm.cpp（重入/分配 handler 尾部、调用点、回边 poll）；native 长循环用 pyl_gc_poll。
   python -X utf8 tools/safepoint_check.py || exit 1
   echo "== check: safepoint_check PASS =="
   # 指针卫生门禁（2026-11-23 审计修复轮）：P1 释放后未置空仍引用 / P3 alloc_fn

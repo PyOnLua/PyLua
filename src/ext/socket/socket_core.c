@@ -4,8 +4,7 @@
 //   * 插件不能建 tuple / 类 / 自定义异常；所有可失败原语统一返回 [值, errno] 列表，
 //     由 stdlib/socket.pyl 转成 OSError / tuple。
 //   * 字符串/字节指针仅在下次 API 调用前有效：本文件先复制到栈缓冲再用。
-//   * API 返回值不自动入根：跨 API 调用的列表/值用 api->roots_push 显式挂根，
-//     作用域末 api->roots_release 一次截断。
+//   * API 返回值不自动入根：跨 API 调用持有的列表/值无需额外操作。
 //   * 句柄（fd）以 int64 传递；Windows SOCKET 亦按现有网络层的 int 约定处理。
 //
 // 导出符号：pyl_module__socket（注意模块名 _socket → 双下划线）。
@@ -798,12 +797,10 @@ static int gai_build_cb(pyl_vm* vm, void* ud) {
   GaiReq* r = (GaiReq*)ud;
   const pyl_ApiV1* api = r->api;
   struct addrinfo* p;
-  uint32_t rf = api->roots_mark(vm);
   pyl_value out = api->new_list(vm);
-  api->roots_push(vm, out);
   uint32_t ni = 0;
   for (p = r->res; p; p = p->ai_next) {
-    if ((ni++ & 255) == 0) api->gc_poll(vm);  // out 已挂根；大 addrinfo 链表周期性回收
+    if ((ni++ & 255) == 0) api->gc_poll(vm);  // 句柄本身是根；大 addrinfo 链表周期性回收
     char h[256], svc[32];
     int prt = 0;
     pyl_value e = api->new_list(vm);
@@ -821,9 +818,8 @@ static int gai_build_cb(pyl_vm* vm, void* ud) {
       api->list_push(vm, e, api->new_str(vm, "", 0));
     api->list_push(vm, e, api->new_str(vm, h, strlen(h)));
     api->list_push(vm, e, api->new_int(vm, prt));
-    api->list_push(vm, out, e);  // e 立即入 out：out 已挂根，无需逐项保活
+    api->list_push(vm, out, e);  // e 立即入 out，由 out 可达
   }
-  api->roots_release(vm, rf);
   r->out = out;
   return 0;
 }
@@ -1089,7 +1085,6 @@ static pyl_value f_select(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
   struct timeval tval, *tp = NULL;
   int rc;
   pyl_value rl, wl, xl, out;
-  uint32_t rf = api->roots_mark(vm);
   (void)ab; (void)kw; (void)user;
   if (nargs < 4) {
     api->raise(vm, "_socket.select expects (r, w, x, timeout)");
@@ -1149,7 +1144,6 @@ static pyl_value f_select(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
 #endif
   if (rc < 0) return pair2(api, vm, PYL_NONE, last_err());
   out = api->new_list(vm);
-  api->roots_push(vm, out);  // 顶层结果容器：子列表先入 out 再填充，无需逐个保活
   rl = api->new_list(vm);
   api->list_push(vm, out, rl);
   wl = api->new_list(vm);
@@ -1160,7 +1154,6 @@ static pyl_value f_select(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
   sel_collect(api, vm, wv, nw, &ws, wl);
   sel_collect(api, vm, xv, nx, &xs, xl);
   api->list_push(vm, out, api->new_int(vm, 0));
-  api->roots_release(vm, rf);
   return out;
 }
 

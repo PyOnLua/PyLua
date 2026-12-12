@@ -1,6 +1,6 @@
 # 587_abi_v5_iter_cxx — ABI v5 迭代槽（getiter / iternext）与 C++ 薄封装 pylua_ext.hpp。
 # C 侧：tests/ext/testext.c 的 v5_iter_count / v5_iter_errok（保护式错误返回）。
-# C++ 侧：tests/ext/testcxx.cpp 用 PinGuard/RootScope/IterGuard/RawBufOwner/CxxGuard。
+# C++ 侧：tests/ext/testcxx.cpp 用 IterGuard/RawBufOwner/CxxGuard。
 m = loadlib("build/testext.pil", "pyl_module_testext")()
 c = loadlib("build/testcxx.pil", "pyl_module_testcxx")()
 
@@ -15,8 +15,8 @@ print("cxx sum:", c.sum_iter([1, 2, 3]), c.sum_iter(range(4)),
       c.sum_iter((x for x in [5, 6])))
 print("first:", c.first([7, 8]), c.first([]))
 
-# RootScope：批量根 + 逐项读回
-print("roots:", c.roots_sum(5), c.roots_sum(0))
+# 句柄建 list + 逐项读回（句柄本身即根）
+print("list:", c.list_sum(5), c.list_sum(0))
 
 # RawBufOwner：自有缓冲 → 宿主复制（作用域退出 free）
 print("buf:", c.buf_reverse("hello"))
@@ -26,8 +26,8 @@ a = c.guard_probe()
 b = c.guard_probe()
 print("guard delta:", b - a)
 
-# PinGuard：手写迭代循环（迭代器 + 元素 rebind）
-print("rebind:", c.rebind_scan([1, 2, 3, 4]))
+# 手写迭代循环：直接调 getiter / iternext，每轮先回收到水位
+print("iter scan:", c.iter_scan([1, 2, 3, 4]))
 
 def bad():
     yield 1

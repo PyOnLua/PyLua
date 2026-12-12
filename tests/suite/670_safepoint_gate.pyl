@@ -1,5 +1,5 @@
 # 670_safepoint_gate — P0-1：safepoint 到期门控（gc_due）后，自动 minor、终结器、弱引用回调
-# 仍按 young 阈值/nursery 填充触发；显式 gc.collect 与阈值配置不变。
+# 仍按 young 阈值/young 填充触发；显式 gc.collect 与阈值配置不变。
 
 import gc
 import weakref
@@ -15,7 +15,7 @@ def build_garbage(n):
 build_garbage(30000)
 build_garbage(30000)  # 函数调用点就是 safepoint：门控到期后下一次调用前会回收
 st = gc.stats()
-print(st["nursery_used"] < st["nursery_size"])
+print(st["young_used"] < st["young_cap"])
 print(st["objects"] < 150000)
 
 # ---- 2) __del__ 不经 gc.collect 自动兑现 ----
