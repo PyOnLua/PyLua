@@ -183,8 +183,8 @@ if testcxx.abi_version() != 9 or testcxx.sum_iter([1, 2, 3]) != 6003:
 if testcxx.buf_reverse("abc") != "cba" or testcxx.first([]) is not None:
     print("FAIL: cxx guards")
     sys.exit(1)
-if testcxx.roots_sum(4) != 6 or testcxx.rebind_scan([1, 2]) != 2:
-    print("FAIL: RootScope/PinGuard")
+if testcxx.list_sum(4) != 6 or testcxx.iter_scan([1, 2]) != 2:
+    print("FAIL: list_sum/iter_scan")
     sys.exit(1)
 a = testcxx.guard_probe()
 b = testcxx.guard_probe()

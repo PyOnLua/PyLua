@@ -10,12 +10,11 @@ False
 (150, 5, 2048)
 True
 False
-nursery_size True
-nursery_used True
-nursery_requested True
-nursery_pending_size True
-nursery_peak True
-nursery_auto True
+young_cap True
+young_used True
+young_requested True
+young_peak True
+young_auto True
 resize_status True
 resize_count True
 last_resize_reason True
@@ -25,7 +24,7 @@ old_limit True
 old_limit_hits True
 minor_frac_pct True
 stepmul_pct True
-nursery_fill_pct True
+young_fill_pct True
 young_threshold True
 major_growth_pct True
 major_min_minors True

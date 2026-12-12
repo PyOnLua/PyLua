@@ -1,8 +1,8 @@
-# 711_nursery_side_tables —— minor GC 侧表：__del__ 预扫 / MemView 导出计数 / 外置载荷释放
+# 711_young_side_tables —— minor GC 侧表：__del__ 预扫 / MemView 导出计数 / 外置载荷释放
 import gc
 import array
 
-# ---- __del__：实例在 nursery 出生、分代 minor + full 后回收，__del__ 必须仍可发现 ----
+# ---- __del__：实例在 young 出生、分代 minor + full 后回收，__del__ 必须仍可发现 ----
 hits = []
 class F:
     def __init__(self, tag):

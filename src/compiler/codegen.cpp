@@ -20,7 +20,7 @@ int pyl_inst_reg_hi(Instruction inst) {
   int a = i_a(inst), b = i_b(inst), c = i_c(inst);
   auto mx = [](int x, int y) { return x > y ? x : y; };
   switch ((Op)i_op(inst)) {
-    case OP_JMP: case OP_EXTEND: case OP_SAFEPOINT:  // 无寄存器操作数
+    case OP_JMP: case OP_EXTEND:  // 无寄存器操作数
       return 0;
     case OP_LOADK: case OP_LOADI: case OP_LOADTRUE: case OP_LOADFALSE:
     case OP_GETGLOBAL: case OP_SETGLOBAL: case OP_GETUPVAL: case OP_SETUPVAL:
@@ -169,10 +169,9 @@ struct FnState {
 
   FnState(VM& v) : vm(v) {}
 
-  // GC 安全点不再占据独立字节码：旧实现为每条 CALL/批量分配指令前置一条 OP_SAFEPOINT
-  // （每调用点多一次派发 + 字节码膨胀）。现由解释器各重入/分配 handler 尾部的
-  // gc_safepoint_blocked 轮询承接（频率一致：每实例一次），回边 poll 仍是 JMP(back)/
-  // FORLOOP 的指令属性。旧 .plc 里的 OP_SAFEPOINT 仍由 VM 执行（字节码兼容，OP 枚举不变）。
+  // GC 安全点不占据独立字节码：由解释器各重入/分配 handler 尾部的
+  // gc_safepoint_blocked 轮询承接（每实例一次），回边 poll 是 JMP(back)/
+  // FORLOOP 的指令属性。
   void raw_emit(Instruction i) {
     code.push_back(i);
     lines.push_back(cur_line);
@@ -4368,60 +4367,6 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
   vm.recover = dz_saved;
   return ok;
   } catch (const PylThrown&) {
-    vm.compile_roots_n = 0;
-    pyl_gc_pause_land(vm, pause_d0);
-    pyl_sb_cleanup(vm, &dz_jb);
-    pyl_cxx_cleanup(vm, &dz_jb);
-    vm.recover = dz_saved;
-    vm.gc.freeze--;
-    throw;
-  }
-}
-
-bool pyl_check_syntax(VM& vm, const char* src, uint32_t len, const char* chunkname) {
-  Parser::depth = 0;  // 上次编译若被异常打断
-  vm.compile_roots_n = 0;  // 同 pyl_compile：codegen 亦填 compile_roots，每次复位
-  vm.gc.freeze++;
-  jmp_buf dz_jb;  // 本层清理 owner 令牌（无 setjmp）
-  jmp_buf* volatile dz_saved = vm.recover;
-  uint32_t pause_d0 = vm.pause_n;
-  vm.recover = &dz_jb;
-  try {
-  SrcNewlineNorm norm(src, len);
-  CxxGuard<SrcNewlineNorm> gnorm(vm, &norm);
-  Lexer lex(vm, src, len, chunkname ? chunkname : "<string>");
-  CxxGuard<Lexer> glex(vm, &lex);
-  std::vector<Token> toks = lex.run();
-  CxxGuard<std::vector<Token>> gtoks(vm, &toks);
-  bool ok = toks.size() > 0 && lex.err.msg.empty();
-  if (ok) {
-    NodeArena arena;
-    CxxGuard<NodeArena> garena(vm, &arena);
-    Parser ps(vm, std::move(toks), arena, chunkname);
-    CxxGuard<Parser> gps(vm, &ps);
-    Node* mod = ps.parse_module();
-    ok = mod != nullptr && ps.err.msg.empty();
-    if (ok) {
-      Codegen cg(vm, arena, chunkname ? chunkname : "<string>");
-      CxxGuard<Codegen> gcg(vm, &cg);
-      Proto* p = cg.compile_toplevel(mod, "__check__");
-      ok = p != nullptr && cg.err.msg.empty();
-    }
-  }
-  vm.compile_roots_n = 0;  // codegen 亦填 compile_roots：正常出口同样复位（审计-11 L5）
-  vm.gc.freeze--;
-  vm.recover = dz_saved;
-  return ok;
-  } catch (const PylThrown&) {
-    vm.compile_roots_n = 0;
-    pyl_gc_pause_land(vm, pause_d0);
-    pyl_sb_cleanup(vm, &dz_jb);
-    pyl_cxx_cleanup(vm, &dz_jb);
-    vm.recover = dz_saved;
-    vm.gc.freeze--;
-    throw;
-  } catch (...) {
-    // 非 PylThrown（std::bad_alloc 等）：同一收口，防止 freeze/recover 泄漏。
     vm.compile_roots_n = 0;
     pyl_gc_pause_land(vm, pause_d0);
     pyl_sb_cleanup(vm, &dz_jb);

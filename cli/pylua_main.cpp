@@ -26,8 +26,8 @@ using namespace pyl;
 
 // ---- CLI GC 配置（env 在 vm_create 读取；这里在创建后覆盖，后写者胜） ----
 struct GcCliConfig {
-  bool has_nursery = false;
-  size_t nursery = 0;
+  bool has_young = false;
+  size_t young = 0;
   bool has_fill = false;
   uint32_t fill = 90;
   bool has_minor = false;
@@ -49,8 +49,8 @@ static GcCliConfig g_gc_cli;
 
 static void apply_gc_cli(VM* vm) {
   if (!vm) return;
-  if (g_gc_cli.has_nursery) pyl_gc_set_nursery(*vm, g_gc_cli.nursery);
-  if (g_gc_cli.has_fill) pyl_gc_set_nursery_fill(*vm, g_gc_cli.fill);
+  if (g_gc_cli.has_young) pyl_gc_set_young(*vm, g_gc_cli.young);
+  if (g_gc_cli.has_fill) pyl_gc_set_young_fill(*vm, g_gc_cli.fill);
   if (g_gc_cli.has_minor) pyl_gc_set_minor_pct(*vm, g_gc_cli.minor_pct);
   if (g_gc_cli.has_stepmul) pyl_gc_set_stepmul_pct(*vm, g_gc_cli.stepmul_pct);
   if (g_gc_cli.has_old_limit) pyl_gc_set_old_limit(*vm, g_gc_cli.old_limit);
@@ -64,7 +64,7 @@ static void apply_gc_cli(VM* vm) {
     if (g_gc_cli.has_min_kb) min_bytes = g_gc_cli.min_kb * 1024;
     pyl_gc_set_major_policy(*vm, growth, minors, min_bytes);
   }
-  if (g_gc_cli.has_auto) pyl_gc_set_nursery_auto(*vm, g_gc_cli.auto_on);
+  if (g_gc_cli.has_auto) pyl_gc_set_young_auto(*vm, g_gc_cli.auto_on);
 }
 
 static VM* cli_vm_create() {
@@ -316,7 +316,7 @@ static int repl() {
   printf("PyLua %s (PyOnLua project) - REPL. Ctrl+D to exit.\n", PYLUA_VERSION);
 #endif
   // 持久全局环境（跨轮共享）：非移动老年代分配——裸 Dict* 跨多轮 pyl_run_source_env，
-  // 若在 nursery 出生，任意一轮 minor 都会搬走它，下一轮传入旧地址即悬垂（审计-11 C5）。
+  // 若在 young 出生，任意一轮 minor 都会搬走它，下一轮传入旧地址即悬垂（审计-11 C5）。
   // 运行期间由 pyl_run_source_env 的 RootScope 扎根，首轮后另经 __main__ Module.globals 持久可达。
   Dict* env = pyl_new_dict_old(*vm);
   std::string buf;
@@ -467,13 +467,13 @@ int main(int argc, char** argv) {
       fprintf(stderr, "pylua: --source-encoding requires an encoding name\n"); return 2;
     }
     else if (strcmp(argv[i], "--pdb") == 0) use_pdb = true;
-    else if (const char* v = opt_value(argv[i], "--gc-nursery")) {
+    else if (const char* v = opt_value(argv[i], "--gc-young")) {
       long n;
       if (!parse_cli_long(v, &n) || n < 0 || (uint64_t)n > (uint64_t)SIZE_MAX / 1024) {
-        fprintf(stderr, "pylua: invalid --gc-nursery=%s\n", v); return 2;
+        fprintf(stderr, "pylua: invalid --gc-young=%s\n", v); return 2;
       }
-      g_gc_cli.has_nursery = true;
-      g_gc_cli.nursery = (size_t)n * 1024;
+      g_gc_cli.has_young = true;
+      g_gc_cli.young = (size_t)n * 1024;
     } else if (const char* v = opt_value(argv[i], "--gc-fill-pct")) {
       long n;
       if (!parse_cli_long(v, &n) || n < 1 || n > 100) {
@@ -523,10 +523,10 @@ int main(int argc, char** argv) {
       }
       g_gc_cli.has_min_kb = true;
       g_gc_cli.min_kb = (size_t)n;
-    } else if (strcmp(argv[i], "--gc-nursery-auto") == 0) {
+    } else if (strcmp(argv[i], "--gc-young-auto") == 0) {
       g_gc_cli.has_auto = true;
       g_gc_cli.auto_on = true;
-    } else if (const char* v = opt_value(argv[i], "--gc-nursery-auto")) {
+    } else if (const char* v = opt_value(argv[i], "--gc-young-auto")) {
       g_gc_cli.has_auto = true;
       g_gc_cli.auto_on = strcmp(v, "0") != 0;
     } else if (strncmp(argv[i], "--gc-", 5) == 0) {

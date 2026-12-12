@@ -86,7 +86,7 @@ static Type* new_prim_type(VM& vm, const char* name, PrimKind kind) {
   t->subclasses_wrefs = nullptr;
   t->name = pyl_str_c(vm, name);
   t->dict = pyl_new_dict(vm);
-  gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // 年轻非搬 Type → nursery dict：精确记忆集必需
+  gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // 年轻非搬 Type → young dict：精确记忆集必需
   t->prim_kind = (uint8_t)kind;
   t->tp_flags = 0;
   t->vm_flags = 0;
@@ -114,7 +114,7 @@ static Type* new_prim_type_with_base(VM& vm, const char* name, PrimKind kind, Ty
   t->subclasses_wrefs = nullptr;
   t->name = pyl_str_c(vm, name);
   t->dict = pyl_new_dict(vm);
-  gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // 年轻非搬 Type → nursery dict：精确记忆集必需
+  gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));  // 年轻非搬 Type → young dict：精确记忆集必需
   t->prim_kind = (uint8_t)kind;
   t->tp_flags = 0;
   t->vm_flags = 0;
@@ -1360,7 +1360,7 @@ static Value nat_make(VM& vm, uint8_t kind, uint8_t strict, Value fn, Value sent
   Value* p = ni_its(it);
   for (int32_t i = 0; i < n; i++) p[i] = its[i];
   // NatIter 可能以 OLD 出生（GCS_SWEEP/禁搬窗）：fn/sentinel/its 可为幼年引用（审计-11 C2）
-  if (!gc_is_nursery_object(vm, (GCObject*)it)) {
+  if (!gc_is_young_object(vm, (GCObject*)it)) {
     gc_barrier(vm, (GCObject*)it, it->fn);
     gc_barrier(vm, (GCObject*)it, it->sentinel);
     for (int32_t i = 0; i < n; i++) gc_barrier(vm, (GCObject*)it, p[i]);
@@ -2465,7 +2465,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     t->mro[t->nmro++] = merged[i];
   }
   // 清扫窗口内 Type 为 OLD：mro 内的幼年非搬 Type 须入记忆集（审计-11 C2）
-  if (!gc_is_nursery_object(vm, (GCObject*)t))
+  if (!gc_is_young_object(vm, (GCObject*)t))
     for (uint32_t i = 0; i < t->nmro; i++)
       gc_barrier(vm, (GCObject*)t, v_ptrv(t->mro[i]));
   if (merged) vm.alloc_fn(vm.alloc_ud, merged, 0, 0);
@@ -2476,7 +2476,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   if (B()->len == 0 && inject_object) t->bases[0] = vm.object_type;
   t->nbases = nb;
   // 同 mro：OLD Type 的直接基类数组（__bases__）持幼年 Type 时须登记
-  if (!gc_is_nursery_object(vm, (GCObject*)t))
+  if (!gc_is_young_object(vm, (GCObject*)t))
     for (uint32_t i = 0; i < t->nbases; i++)
       gc_barrier(vm, (GCObject*)t, v_ptrv(t->bases[i]));
   // 类型标志轮：异常族的用户子类带 BASE_EXC_SUBCLASS 位。
@@ -3669,7 +3669,7 @@ static Value n_class_getitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!tm || !pyl_trygetattr(vm, v_ptrv(tm), pyl_str_c(vm, "GenericAlias"), &GA))
     pyl_error(vm, EXC_IMPORT, "generic aliases need types.GenericAlias (cannot import types)");
   // 实参不得提前缓存：pyl_import_module/pyl_trygetattr 可执行脚本并触发移动 GC，
-  // key 若是 nursery 容器（list[(int, str)]）搬迁后旧地址即悬垂（审计-11 C4）。
+  // key 若是 young 容器（list[(int, str)]）搬迁后旧地址即悬垂（审计-11 C4）。
   Value args[2] = {ARG(0), ARG(1)};
   return pyl_call(vm, GA, args, 2);
 }
@@ -3867,23 +3867,23 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
     }
   }
   {
-    // semispace 尺寸（KiB；64 KiB–64 MiB 夹紧；0=请求关闭；缺省 256 KiB）
-    const char* nk = getenv("PYLUA_GC_NURSERY_KB");
+    // 年轻代预算（KiB；64 KiB–64 MiB 夹紧；0=请求关闭；缺省 256 KiB）
+    const char* nk = getenv("PYLUA_GC_YOUNG_KB");
     if (nk && nk[0]) {
       long v = atol(nk);
       if (v == 0) {
-        vm->gc.nrs_off = 1;
-        vm->gc.nrs_requested = 0;
+        vm->gc.young_off = 1;
+        vm->gc.young_requested = 0;
       } else if (v > 0) {
         if (v < 64) v = 64;
         if (v > 65536) v = 65536;
-        vm->gc.nrs_target = (size_t)v * 1024;
-        vm->gc.nrs_requested = vm->gc.nrs_target;
+        vm->gc.young_target = (size_t)v * 1024;
+        vm->gc.young_requested = vm->gc.young_target;
       }
     }
   }
   // 可配置 GC 默认值（环境变量在下面覆盖）
-  vm->gc.nursery_fill_pct = 90;
+  vm->gc.young_fill_pct = 90;
   vm->gc.minor_frac_pct = 25;
   vm->gc.stepmul_pct = 50;
   vm->gc.major_growth_pct = 200;
@@ -3912,7 +3912,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->gc.stress = (stress && stress[0] == '1') ? 1 : 0;
   // 自定义分配器/池关闭/故障注入：保持“每次对象分配都经过 alloc_fn”的旧契约，
   // semispace 的两块预分配会改变计数与失败点——这些 VM 一律走非移动路径。
-  if (alloc_fn_param || vm->gc.pool_off) vm->gc.nrs_off = 1;
+  if (alloc_fn_param || vm->gc.pool_off) vm->gc.young_off = 1;
   const char* guard = getenv("PYLUA_GC_GUARD");
   vm->gc.guard = (guard && guard[0] == '1') ? 1 : 0;
   const char* poison = getenv("PYLUA_GC_POISON");
@@ -3923,7 +3923,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
     const char* v = getenv("PYLUA_GC_FILL_PCT");
     if (v && v[0]) {
       long n = atol(v);
-      if (n >= 1 && n <= 100) vm->gc.nursery_fill_pct = (uint32_t)n;
+      if (n >= 1 && n <= 100) vm->gc.young_fill_pct = (uint32_t)n;
     }
     v = getenv("PYLUA_GC_MINOR_PCT");
     if (v && v[0]) {
@@ -3955,12 +3955,12 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
       long n = atol(v);
       if (n >= 0) vm->gc.major_min_bytes = (size_t)n * 1024;
     }
-    v = getenv("PYLUA_GC_NURSERY_AUTO");
-    if (v && v[0] == '1') vm->gc.nursery_auto = 1;
+    v = getenv("PYLUA_GC_YOUNG_AUTO");
+    if (v && v[0] == '1') vm->gc.young_auto = 1;
   }
-  if (!vm->gc.nrs_requested && !vm->gc.nrs_off)
-    vm->gc.nrs_requested = vm->gc.nrs_target ? vm->gc.nrs_target : (256 * 1024);
-  // safepoint 门阈值初值（nursery 尚未分配：nursery_trigger=0，首次 ensure 后重算）
+  if (!vm->gc.young_requested && !vm->gc.young_off)
+    vm->gc.young_requested = vm->gc.young_target ? vm->gc.young_target : (256 * 1024);
+  // safepoint 门阈值初值（young 尚未分配：young_trigger=0，首次 ensure 后重算）
   gc_update_thresholds(*vm);
 #ifdef PYL_GC_STRESS_DEFAULT
   vm->gc.stress = 1;
@@ -4271,7 +4271,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   for (int k = 0; k < PK_MAX; k++) vm->method_tables[k] = pyl_new_dict(*vm);
   rt_register_core(*vm);
   // 引导期全程冻结 GC：避免把 Type/Module 等非移动对象提前晋升 OLD，而它们的
-  // dict/globals 仍是 movable nursery 对象（OLD→nursery 边未登记，首次搬迁即悬垂）。
+  // dict/globals 仍是 movable young 对象（OLD→young 边未登记，首次搬迁即悬垂）。
   vm_bootstrap(*vm);  // 方法表 + 标准库 + prelude（异常类层级）
   vm->gc.freeze--;
   return vm;

@@ -1344,7 +1344,7 @@ Str* pyl_codec_decode(VM& vm, const uint8_t* p, uint32_t n, Str* enc, Str* error
   pyl_error(vm, EXC_VALUE, "unreachable encoding kind");
 }
 
-// ---- 内置表探针（恒走表，绕过平台 API——单测/诊断锁兜底路径） ----
+// ---- 内置表探针（恒走表，绕过平台 API——单测/诊断锁兜底路径；声明见 tests/test_all.cpp） ----
 bool pyl_codec_tbl_dec(Str* enc, const uint8_t* p, uint32_t* uni) {
   char buf[32];
   norm_name(enc, buf, sizeof buf);

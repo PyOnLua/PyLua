@@ -405,13 +405,10 @@ static void raise_sqlite(const pyl_ApiV1* api, pyl_vm* vm, Conn* c, int rc) {
     pyl_value exc = api->new_exception(vm, mod, cls, msg, &err);
     if (!err) {
       const char* name = errorname_of(ext);
-      // setattr 走通用属性写（异常实例）；保守挂根到作用域结束
-      uint32_t rf = api->roots_mark(vm);
-      api->roots_push(vm, exc);
+      // setattr 走通用属性写（异常实例）；exc 是句柄（本身即根）
       int e2 = 0;
       api->setattr(vm, exc, "sqlite_errorcode", api->new_int(vm, ext), &e2);
       api->setattr(vm, exc, "sqlite_errorname", api->new_str(vm, name, strlen(name)), &e2);
-      api->roots_release(vm, rf);
       api->raise_value(vm, exc);
       return;
     }
@@ -568,13 +565,10 @@ static int bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value param
     }
     if (*key == ':' || *key == '@' || *key == '$') key++;
     klen = strlen(key);
-    if ((i & 1023) == 0) api->gc_poll(vm);  // params 在实参区有根；kv 跨 getitem 单独挂根
+    if ((i & 1023) == 0) api->gc_poll(vm);  // params 在实参区有根；kv 是句柄（本身即根）
     kv = api->new_str(vm, key, klen);
-    uint32_t rk = api->roots_mark(vm);
-    api->roots_push(vm, kv);
     sqlite3_stmt* st0 = cu->st;  // getitem 可重入（generic dict 键 __eq__）：记下原语句
     val = api->getitem(vm, params, kv, &err);
-    api->roots_release(vm, rk);
     if (err) {
       // 先格式化进栈副本再收语句（finalize 后 pname 失效）
       char m2[512];
@@ -799,7 +793,7 @@ static pyl_value make_row(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu) {
 }
 
 // 取一行：1 = 有行，0 = 耗尽，-1 = step 失败（*err_rc 为 SQLite 返回码）。
-// 失败不在此抛错：调用方可能持有根作用域，须先 roots_release 再 raise_sqlite
+// 失败不在此抛错：由取行调用方统一 raise_sqlite
 // （errmsg 在释放前后一致——中间不调 SQLite）。
 static int step_into_row(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value* out,
                          int* err_rc) {

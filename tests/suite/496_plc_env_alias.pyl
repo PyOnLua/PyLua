@@ -10,7 +10,7 @@ BASE = "build/_496_plc"
 if not os.path.exists(BASE):
     os.mkdir(BASE)
 
-VER_PLAIN = 16
+VER_PLAIN = 18
 LOADNIL, CLOSURE, RETURN = 3, 21, 24
 
 
@@ -57,6 +57,7 @@ def enc(code, protos, nup, name):
     out += b"\x00"                # qualname
     out += u32(0)                 # first_line
     out += b"\x00"                # nposonly
+    out += u32(0) + u32(0)           # nvarnames / nlocalvars（v18+）
     return bytes(out)
 
 

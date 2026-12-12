@@ -143,7 +143,7 @@ List* pyl_new_list_tmp(VM& vm) {
   return l;
 }
 List* pyl_new_list(VM& vm) {
-  // 精确根：返回未根对象；调用方写入扫描区/HandleScope 后才能跨 safepoint。
+  // 精确根：返回未根对象；调用方写入扫描区/RootScope 后才能跨 safepoint。
   return pyl_new_list_tmp(vm);
 }
 
@@ -249,7 +249,7 @@ Tuple* pyl_new_tuple(VM& vm, const Value* items, uint32_t n) {
   if (n) {
     memcpy(t->items, items, n * sizeof(Value));
     // 元组可能以 OLD 出生（GCS_SWEEP/禁搬窗/超大）：拷贝后补 OLD→幼年屏障（审计-11 C2）
-    if (!gc_is_nursery_object(vm, (GCObject*)t))
+    if (!gc_is_young_object(vm, (GCObject*)t))
       for (uint32_t i = 0; i < n; i++) gc_barrier(vm, (GCObject*)t, t->items[i]);
   }
   return t;
@@ -877,29 +877,6 @@ static bool file_readline_block(VM& vm, File* f, StrBuf& sb) {
     file_rbuf_fill(vm, f);
     if (f->rbuf_len == 0) return true;  // EOF
   }
-}
-
-// 逐字符读行（文本模式 CRT 已把 CRLF 归一为 \n；\r 单独成行也按行界）
-Str* file_readline(VM& vm, File* f) {
-  if (f->closed || !file_stream(vm, f)) return nullptr;
-  StrBuf sb;
-  sb.init();
-  pyl_sb_register(vm, &sb);  // P1-2：putc1 仅 OOM 窗可抛——登记兜底（与下方 _value 同型）
-  if (!file_readline_block(vm, f, sb)) {
-    int c;
-    while ((c = fgetc(file_stream(vm, f))) != EOF) {
-      sb.putc1(vm, (char)c);
-      if (c == '\n') break;
-    }
-  }
-  if (sb.len == 0) {
-    sb.free_buf(vm);
-    pyl_sb_unregister(vm, &sb);
-    return nullptr;  // EOF 且无内容
-  }
-  Str* r = sb.finish(vm, false);
-  pyl_sb_unregister(vm, &sb);
-  return r;
 }
 
 // 按模式产 str|bytes 的统一读行（'b' 模式 → bytes；EOF → VAL_UNDEF）v0.11 非 UTF-8 文本
@@ -1733,12 +1710,6 @@ bool dict_del(VM& vm, Dict* d, Value k) {
   return dict_del_slow(vm, d, k);
 }
 
-Value dict_or_none(VM& vm, Dict* d, Value k) {
-  Value out;
-  if (dict_get(vm, d, k, &out)) return out;
-  return VAL_NONE;
-}
-
 // ---- 字符串键专用变体 ----
 // 探测核：哈希取 k->hash（= pyl_hash(T_STR)；u32str 同文本同哈希）
 static int32_t dict_probe_str(Dict* d, Str* k, uint32_t* slot) {
@@ -1851,11 +1822,6 @@ bool set_add_str(VM& vm, Set* s, Str* k) {
   Set* cur = (Set*)v_ptr(ps.get());
   return dict_add_if_absent(vm, cur->items, v_ptrv(k), VAL_NONE);
 }
-bool set_has_str(VM& vm, Set* s, Str* k) {
-  Value out;
-  return dict_get_str(vm, s->items, k, &out);
-}
-
 // ---------------- hash / eq / cmp ----
 // 容器递归深度护栏（longjmp 时经 CxxGuard 自动减回，防自引用或深层嵌套 C 栈溢出）
 struct CmpDepthGuard {

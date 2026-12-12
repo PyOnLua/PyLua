@@ -1,5 +1,5 @@
 // ctypes_core.c — _ctypes.pil：ctypes 二进制接口底座
-// 分层契约（裁定：外置 .pil + 脚本前端 stdlib/ctypes.pyl）：- 脚本层承载全部形状层（c_* 类族/CDLL/Structure/property 注入/懒布局/ CFUNCTYPE 工厂）——本插件不出建类；- 数据面全走整数地址（addr/kind/offset）：盒（缓冲盒/类型盒）只作 GC keepalive 锚（hooks 仅挂 free），脚本层在实例属性上持盒保活；- 类型规约 "spec"：0..12 = 原始 kind 码；≥0x10000 = CtType 地址（用户态地址恒 ≥64KB，判据无歧义）。嵌套 struct 字段在 kinds 列表里同此表示；- GC 契约（ABI v7 精确根）：盒 self 禁持 pyl_value——keepalive 一律脚本侧属性持有；插件内跨 API 调用的临时值用 api->roots_mark/roots_push/roots_release 显式挂根，长循环每 N 次调 api->gc_poll；- 回调仅 VM 线程内。kind 码（脚本层 ctypes.pyl 共享同值常量）：K_VOID=0 K_I8=1 K_U8=2 K_I16=3 K_U16=4 K_I32=5 K_U32=6 K_I64=7 K_U64=8 K_F32=9 K_F64=10 K_PTR=11 K_CP=12（c_char_p）底座：libffi 3.4.8 vendored（third_party/libffi；构建接线见 build.sh）。🔴 两条实证纪律：小返回类型 rvalue 一律 8 字节暂存后窄化；dlmalloc 不独立编译。
+// 分层契约（裁定：外置 .pil + 脚本前端 stdlib/ctypes.pyl）：- 脚本层承载全部形状层（c_* 类族/CDLL/Structure/property 注入/懒布局/ CFUNCTYPE 工厂）——本插件不出建类；- 数据面全走整数地址（addr/kind/offset）：盒（缓冲盒/类型盒）只作 GC keepalive 锚（hooks 仅挂 free），脚本层在实例属性上持盒保活；- 类型规约 "spec"：0..12 = 原始 kind 码；≥0x10000 = CtType 地址（用户态地址恒 ≥64KB，判据无歧义）。嵌套 struct 字段在 kinds 列表里同此表示；- GC 契约（ABI v9 句柄）：盒 self 禁持 pyl_value——keepalive 一律脚本侧属性持有；API 返回值是句柄（本身即根），长循环每 N 次调 api->gc_poll；- 回调仅 VM 线程内。kind 码（脚本层 ctypes.pyl 共享同值常量）：K_VOID=0 K_I8=1 K_U8=2 K_I16=3 K_U16=4 K_I32=5 K_U32=6 K_I64=7 K_U64=8 K_F32=9 K_F64=10 K_PTR=11 K_CP=12（c_char_p）底座：libffi 3.4.8 vendored（third_party/libffi；构建接线见 build.sh）。🔴 两条实证纪律：小返回类型 rvalue 一律 8 字节暂存后窄化；dlmalloc 不独立编译。
 #include "host/pylua_ext.h"
 
 #include <ffi.h>
@@ -567,7 +567,7 @@ static int make_struct_build(pyl_vm* vm, void* ud) {
     return -1;
   }
 
-  pyl_value ol = api->new_list(vm);  // v8 句柄本身是根：无需 roots_push
+  pyl_value ol = api->new_list(vm);  // 句柄本身是根
   for (int64_t i = 0; i < c->n; i++) {
     if ((i & 1023) == 0) api->gc_poll(vm);
     pyl_value ov = api->getitem(vm, c->offsets, api->new_int(vm, i), &err);
@@ -860,9 +860,7 @@ static pyl_value f_getfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     return PYL_UNDEF;
   }
   unsigned char* base = (unsigned char*)(uintptr_t)addr;
-  uint32_t rf = api->roots_mark(vm);
   pyl_value out = api->new_list(vm);
-  api->roots_push(vm, out);  // 批量读跨 gc_poll
   for (int64_t i = 0; i < n; i++) {
     if ((i & 1023) == 0) api->gc_poll(vm);
     unsigned char* p = base + (size_t)i * (size_t)stride;
@@ -882,12 +880,10 @@ static pyl_value f_getfields_many(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                                               ? *(uint16_t*)p : *(uint32_t*)p)));
         break;
       default:
-        api->roots_release(vm, rf);
         api->raise(vm, "getfields_many: bad kind %lld", (long long)kind);
         return PYL_UNDEF;
     }
   }
-  api->roots_release(vm, rf);
   return out;
 }
 
@@ -1031,7 +1027,6 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     return PYL_UNDEF;
   }
   uint32_t n = (uint32_t)nt;
-  uint32_t rf = api->roots_mark(vm);
 
   ffi_type* at[65];
   void* av[65];
@@ -1041,14 +1036,13 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   unsigned char* cp_copies[64];         // char_p 实参的 C 拷贝（调用后释放）
   _Alignas(16) unsigned char cp_short[64][32];  // ≤31B 的 NUL 拷贝走栈，免 malloc/free
   int ncp = 0;
-#define CT_CALL_UNPIN() do { api->roots_release(vm, rf); } while (0)
 // 非抛出 raise（v9）：清理本次调用的 C 资源后正常返回，pending 由 ext 边界重抛。
-#define CT_CALL_FAIL(...) do { CT_CALL_UNPIN(); for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
+#define CT_CALL_FAIL(...) do { for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
                                api->raise(vm, __VA_ARGS__); return PYL_UNDEF; } while (0)
-#define CT_CALL_ARG_FAIL(...) do { CT_CALL_UNPIN(); for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
+#define CT_CALL_ARG_FAIL(...) do { for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
                                    ct_raise_arg(api, vm, __VA_ARGS__); return PYL_UNDEF; } while (0)
 // 助手函数已登记 pending（如 ct_store_int 失败）：只清理资源并返回。
-#define CT_CALL_ABORT() do { CT_CALL_UNPIN(); for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
+#define CT_CALL_ABORT() do { for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
                              return PYL_UNDEF; } while (0)
 
   // 先一次性快照 argtypes / args 并解析 ffi_type
@@ -1066,7 +1060,6 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     av[i] = NULL;
     argvs[i] = api->getitem(vm, args_list, api->new_int(vm, (int64_t)i), &err);
     if (err) CT_CALL_FAIL("call_function: args read failed");
-    api->roots_push(vm, argvs[i]);  // 后续 __getitem__ 分配可触发 GC；整组由 rf 一次释放
   }
 
   // 两趟编组：第一趟只做标量实参（转换助手 ct_arg_float / ct_store_int 自己会抛错——此时还没有任何拷贝可漏）
@@ -1161,7 +1154,6 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     }
   }
 
-  CT_CALL_UNPIN();  // 编组完成：argvs 已不再被读取（ffi_call 只用 av[] 的原始指针）
   ffi_type* rt = (rspec == K_VOID) ? &ffi_type_void : ct_spec_ffi(rspec);
   if (!rt) CT_CALL_FAIL("call_function: bad restype");
 
@@ -1454,7 +1446,6 @@ typedef struct {
 static int ct_clo_run_protected(pyl_vm* vm, void* ud) {
   CtCloRunCtx* x = (CtCloRunCtx*)ud;
   const pyl_ApiV1* api = x->c->api;
-  uint32_t rf = api->roots_mark(vm);
   // callable/wrapper 由 _clo_roots[root_slot] 强根；每次回调现取（盒已死也仍可取到，
   // 根表槽在 ct_clo_dispose 之前不会被回收/复用）。
   pyl_value callable = PYL_NONE, wrapper = PYL_NONE;
@@ -1468,12 +1459,10 @@ static int ct_clo_run_protected(pyl_vm* vm, void* ud) {
     e = 1;
   }
   if (e) {
-    api->roots_release(vm, rf);
     api->raise(vm, "ctypes: closure root missing");
     return -1;
   }
   ct_clo_run(x->c, callable, wrapper, x->ret, x->args);
-  api->roots_release(vm, rf);
   return 0;
 }
 
@@ -1512,10 +1501,7 @@ static void ct_clo_bind(ffi_cif* cif, void* ret, void** args, void* ud) {
 static void ct_clo_run(CtClo* c, pyl_value callable, pyl_value wrapper, void* ret, void** args) {
   const pyl_ApiV1* api = c->api;
   pyl_vm* vm = c->vm;
-  uint32_t rf = api->roots_mark(vm);
   pyl_value raw = api->new_list(vm);
-  api->roots_push(vm, raw);
-#define CT_CLO_RELEASE() do { api->roots_release(vm, rf); } while (0)
   for (int32_t i = 0; i < c->nfixed_specs; i++) {
     int64_t k = c->aspecs[i];
     void* p = args[i];
@@ -1587,7 +1573,6 @@ static void ct_clo_run(CtClo* c, pyl_value callable, pyl_value wrapper, void* re
   int err = 0;
   pyl_value out = api->pcall(vm, wrapper, cargs, 2, &err);
   if (err) {
-    CT_CLO_RELEASE();
     // 诊断可开（PYLUA_CTYPES_VERBOSE=1）；缺省静默——suite 比较 2>&1 合流不被污染
     if (getenv("PYLUA_CTYPES_VERBOSE"))
       fprintf(stderr, "ctypes: exception in callback — returning zero\n");
@@ -1595,12 +1580,9 @@ static void ct_clo_run(CtClo* c, pyl_value callable, pyl_value wrapper, void* re
     return;
   }
   // 返回值按 rspec 写回
-  if (c->rspec == K_VOID) { CT_CLO_RELEASE(); return; }
+  if (c->rspec == K_VOID) { return; }
   if (c->rspec >= CT_TYPE_ADDR_MIN) {
     CtType* t = (CtType*)(uintptr_t)c->rspec;
-    CT_CLO_RELEASE();
-    uint32_t rfo = api->roots_mark(vm);
-    api->roots_push(vm, out);  // 返回列表跨 getitem 分配窗（GC 可收走）
     if (api->type(vm, out) == PYL_T_LIST) {  // [box, addr]
       int e2 = 0;
       pyl_value av2 = api->getitem(vm, out, api->new_int(vm, 1), &e2);
@@ -1614,10 +1596,8 @@ static void ct_clo_run(CtClo* c, pyl_value callable, pyl_value wrapper, void* re
         }
       }
     }
-    api->roots_release(vm, rfo);
     return;
   }
-  CT_CLO_RELEASE();
   if (c->rspec == K_F32) {
     int ok2 = 0;
     double d = api->as_float(vm, out, &ok2);
@@ -1655,7 +1635,6 @@ static void ct_clo_run(CtClo* c, pyl_value callable, pyl_value wrapper, void* re
     }
   }
 }
-#undef CT_CLO_RELEASE
 
 // 闭包根表登记：new_int/new_list/list_push/setitem 的 OOM longjmp 会漏掉刚建的
 // CtClo+ffi_closure，放进受保护调用，失败先 ct_clo_free 再重抛。

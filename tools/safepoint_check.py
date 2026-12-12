@@ -3,9 +3,9 @@
 
 规则：
   1. 只允许 src/core/gc.cpp 出现 gc_check( ——它是 GC 内部实现，外部只能经
-     gc_safepoint（字节码 OP_SAFEPOINT / 调用点）或 pyl_gc_poll（native 长循环）进入。
+     gc_safepoint（解释器重入/分配 handler 尾部、调用点、回边）或 pyl_gc_poll（native 长循环）进入。
   2. gc_safepoint( 只允许出现在 gc.cpp（定义）与 vm.cpp（解释器白名单：
-     OP_SAFEPOINT、precall 调用点、回边 poll）。
+     重入/分配 handler 尾部、precall 调用点、回边 poll）。
   3. pyl_gc_poll( 允许在任意 native/host 代码：长循环每 N 次显式轮询。
 
 用法：python -X utf8 tools/safepoint_check.py

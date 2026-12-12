@@ -639,8 +639,9 @@ Module* pyl_import_module(VM& vm, Str* name) {
         CxxGuard<RawBufOwner> gbco(vm, &bco);  // 反序列化 OOM longjmp 时释放
         if (bc) {
           bco.p = bc;
-          // 版本低于 v8 的缓存缺 doc/qualname/first_line（旧二进制所留）→ 视同陈旧，重编译覆写
-          Proto* q = pyl_plc_version((const uint8_t*)bc, blen) >= PYL_PLC_VER_PLAIN
+          // 版本不是当前 v18/v19 的缓存（旧二进制所留）→ 视同陈旧，重编译覆写
+          const uint32_t pver = pyl_plc_version((const uint8_t*)bc, blen);
+          Proto* q = (pver == PYL_PLC_VER_PLAIN || pver == PYL_PLC_VER_CRYPT)
                          ? pyl_deserialize_buf(vm, (const uint8_t*)bc, blen, plc_path.c_str())
                          : nullptr;
           free(bc);

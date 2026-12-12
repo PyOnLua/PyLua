@@ -909,16 +909,13 @@ static pyl_value ctx_wrap_socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   so->fd = (int)fd;
   so->server_side = server_side ? 1 : 0;
   {
-    // 先建盒（失败时 new_object_protected 走 s_free，不泄漏 SSL）；盒建出后先入根，
-    // 再建返回列表——new_list 的 OOM 会 longjmp，此前不得留下未挂根的盒。
-    uint32_t rk = api->roots_mark(vm);
+    // 先建盒（失败时 new_object_protected 走 s_free，不泄漏 SSL）；盒是句柄（本身是根），
+    // 再建返回列表。
     pyl_value obj = new_object_protected(api, vm, &SSL_HOOKS, so, s_free);
-    api->roots_push(vm, obj);
     pyl_value l = api->new_list(vm);
     api->list_push(vm, l, obj);
     api->list_push(vm, l, api->new_int(vm, 0));
     api->list_push(vm, l, api->new_str(vm, "", 0));
-    api->roots_release(vm, rk);
     return l;
   }
 }
@@ -1010,14 +1007,11 @@ static pyl_value f_rand_bytes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
     return PYL_UNDEF;
   }
   {
-    // 先造 bytes（失败落点 free）；成功后入根再建列表，new_list 的 OOM 不泄漏也不悬垂
-    uint32_t rk = api->roots_mark(vm);
+    // 先造 bytes（失败落点 free）；成功后再建列表（句柄本身是根），不泄漏也不悬垂
     pyl_value b = new_bytes_protected(api, vm, buf, (size_t)n, free, buf);
     free(buf);
-    api->roots_push(vm, b);
     l = api->new_list(vm);
     api->list_push(vm, l, b);
-    api->roots_release(vm, rk);
   }
   api->list_push(vm, l, api->new_int(vm, 1));
   return l;

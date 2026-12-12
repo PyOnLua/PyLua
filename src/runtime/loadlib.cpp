@@ -54,16 +54,12 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   CallInfo* volatile ci0 = vm.co->ci;
   uint32_t volatile top0 = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
-  uint32_t volatile save_floor = vm.ext_roots_floor;
   uint32_t volatile save_abi_floor = vm.abi_temp_floor;
-  uint32_t volatile save_abi_roots_floor = vm.abi_roots_floor;
   uint32_t abi_base = abi_frame_mark(vm);
   uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
   vm.recover = &jb;  // owner 令牌（无 setjmp）
   vm.abi_temp_floor = abi_base;
-  vm.abi_roots_floor = vm.abi_roots_n;
-  vm.ext_roots_floor = entry_roots_n;  // 插件根作用域下限：不得释放宿主入口以下的根
   Value r = VAL_NONE;
   try {
   pyl_value rh = ((pyl_cfun_t)e->fn)(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm,
@@ -75,8 +71,6 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;
-    vm.abi_roots_floor = save_abi_roots_floor;
-    vm.ext_roots_floor = save_floor;
     vm.ext_self = save_self;
     vm.ext_args_base = save_base;
     vm.ext_nargs = save_n;
@@ -85,9 +79,7 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   abi_frame_release(vm, abi_base);
   vm.abi_temp_floor = save_abi_floor;
-  vm.abi_roots_floor = save_abi_roots_floor;
   vm.recover = saved;
-  vm.ext_roots_floor = save_floor;
   vm.ext_self = save_self;
   vm.ext_args_base = save_base;
   vm.ext_nargs = save_n;
@@ -876,20 +868,6 @@ static pyl_value x_raise_exception(pyl_vm* v, const char* module, const char* cl
   return PYL_UNDEF;
 }
 
-// —— v7 根作用域在 v8 变为 no-op：句柄表本身就是根，临时句柄随插件帧回收。
-// 保留三个槽只为源码平移；新插件不需要调用。
-static uint32_t x_roots_mark(pyl_vm* v) { return as_vm(v).abi_roots_n; }
-static void x_roots_push(pyl_vm* v, pyl_value val) {
-  if (val == PYL_UNDEF) return;
-  as_vm(v).abi_roots_n++;
-}
-static void x_roots_release(pyl_vm* v, uint32_t mark) {
-  VM& vm = as_vm(v);
-  if (mark < vm.abi_roots_floor) mark = vm.abi_roots_floor;
-  if (mark > vm.abi_roots_n) mark = vm.abi_roots_n;
-  vm.abi_roots_n = mark;
-}
-
 // —— v4：per-VM 插件私有状态
 static void* x_vm_state_get(pyl_vm* v, const void* key) {
   if (!v || !key) return nullptr;
@@ -953,16 +931,12 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   CallInfo* volatile ci0 = vm.co->ci;
   uint32_t volatile top0 = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
-  uint32_t volatile save_floor = vm.ext_roots_floor;
   uint32_t volatile save_abi_floor = vm.abi_temp_floor;
-  uint32_t volatile save_abi_roots_floor = vm.abi_roots_floor;
   uint32_t abi_base = abi_frame_mark(vm);
   uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
   vm.recover = &jb;  // owner 令牌（无 setjmp）
-  vm.ext_roots_floor = entry_roots_n;
   vm.abi_temp_floor = abi_base;
-  vm.abi_roots_floor = vm.abi_roots_n;
   Value r = VAL_NONE;
   try {
   pyl_value rh = hk->call(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, args_base, nargs,
@@ -972,8 +946,6 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
     pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;
-    vm.abi_roots_floor = save_abi_roots_floor;
-    vm.ext_roots_floor = save_floor;
     vm.ext_self = save_self;
     vm.ext_args_base = save_base;
     vm.ext_nargs = save_n;
@@ -982,10 +954,8 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   }
   abi_frame_release(vm, abi_base);
   vm.abi_temp_floor = save_abi_floor;
-  vm.abi_roots_floor = save_abi_roots_floor;
   vm.ext_self = save_self;
   vm.recover = saved;
-  vm.ext_roots_floor = save_floor;
   vm.ext_args_base = save_base;
   vm.ext_nargs = save_n;
   vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
@@ -1121,8 +1091,6 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
     x_aio_watch_cb,
     // v7：精确根 safepoint 轮询
     x_gc_poll,
-    // v7 表尾：根作用域（v8 为 no-op，保留槽位）
-    x_roots_mark, x_roots_push, x_roots_release,
     // v8：句柄生命周期 + 借用数据复制
     x_handle_retain, x_handle_retain_slot, x_handle_release,
     x_handle_same, x_handle_identity, x_str_copy, x_bytes_copy,

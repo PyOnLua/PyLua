@@ -5,9 +5,9 @@
 //   DATE → date、DATETIME/TIMESTAMP → datetime、TIME → timedelta（零值/非法 → None）；
 //   二进制字符集（63）的 BLOB/BIT/GEOMETRY → bytes，其余 → str；NULL → None。
 // 构造脚本值一律经 pcall：构造类由脚本前端 set_types 挂到模块属性上。组行途中
-// 抛错会跳过调用方的 roots_release，所以这里不抛错——类缺失返回 PYL_UNDEF（调用方回落
+// 这里不抛错——类缺失返回 PYL_UNDEF（调用方回落
 // str），构造抛错（如 0000-00-00）返回 None。
-// GC 纪律：new_str/new_bytes/new_dict 是分配点；跨分配点存活的值必须 roots_push；
+// GC 纪律：返回值是句柄（本身即根），跨分配点持有无需额外操作；长循环注意 temp_release；
 // new_tuple 构造期无 GC 点（C 数组里的值已挂根即可直接组元组）。
 // ============================================================================
 
@@ -102,11 +102,8 @@ static pyl_value make_timedelta(const pyl_ApiV1* api, pyl_vm* vm, unsigned long 
 
 pyl_value madb_value_decimal(const pyl_ApiV1* api, pyl_vm* vm, const char* s,
                              unsigned long len) {
-  uint32_t rf = api->roots_mark(vm);
   pyl_value str = api->new_str(vm, s, len);  // 分配点
-  api->roots_push(vm, str);                  // str 跨构造类 pcall
   pyl_value v = madb_call_ctor(api, vm, "_t_decimal", &str, 1);
-  api->roots_release(vm, rf);
   return v;
 }
 
@@ -544,16 +541,13 @@ pyl_value madb_metadata(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* field
   pyl_value d;
   int i;
   if (!n || !fields) return PYL_NONE;
-  uint32_t rf = api->roots_mark(vm);
   d = api->new_dict(vm);
-  api->roots_push(vm, d);  // col_tuple 走 pcall_native；d 跨整轮键构造保活
   for (i = 0; i < 13; i++) {
     pyl_value t = col_tuple(api, vm, fields, n, i, i < 6);  // 前 6 项是字符串
     pyl_value k = api->new_str(vm, keys[i], strlen(keys[i]));
     // t/k 由 x_dict_set 在其执行期间自行保活；入 d 后经字典可达。
     api->dict_set(vm, d, k, t);
   }
-  api->roots_release(vm, rf);
   return d;
 }
 
@@ -572,8 +566,8 @@ int madb_rowtype_arg(const pyl_ApiV1* api, pyl_vm* vm, int nargs, int i) {
 typedef pyl_value (*madb_col_fn)(const pyl_ApiV1*, pyl_vm*, const MadbField*, unsigned int i,
                                  void* ud);
 
-// 一行的列值在组行前只存在于 C 局部：逐列 roots_push，组完行用 roots_release 一次收口
-// （ABI v7；不再维护句柄数组，列数 > 64 时也省掉一份 int 堆数组）。列数 ≤ 64 用栈区。
+// 一行的列值在组行前只存在于 C 局部：值是句柄（本身即根），逐列取值后一次组行
+// （不再维护句柄数组，列数 > 64 时也省掉一份 int 堆数组）。列数 ≤ 64 用栈区。
 typedef struct {
   const pyl_ApiV1* api;
   const MadbField* fields;
@@ -590,14 +584,11 @@ static int row_build_cb(pyl_vm* vm, void* ud) {
   RowReq* r = (RowReq*)ud;
   const pyl_ApiV1* api = r->api;
   unsigned int i;
-  uint32_t rf = api->roots_mark(vm);
   for (i = 0; i < r->n; i++) {
     r->v[i] = r->fn(r->api, vm, &r->fields[i], i, r->fn_ud);
-    api->roots_push(vm, r->v[i]);  // 逐列值可能跨后续列构造的 pcall（Decimal/日期类）
   }
   r->out = madb_assemble_row(r->api, vm, r->fields, r->n, r->v, r->rowtype, r->named_cls,
                              r->perr);
-  api->roots_release(vm, rf);
   return 0;
 }
 
