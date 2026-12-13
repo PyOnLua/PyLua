@@ -2,7 +2,7 @@
 
 **语法像 Python、内核像 Lua 的轻量脚本语言**——以 Lua 5.4/5.5 风格的寄存器虚拟机承载精简的 Python 3 语义。C++20 实现（核心 `-fno-exceptions -fno-rtti`），当前版本 `0.14.0`。
 
-重建基础
+注意：这是个AI项目！！！
 
 - **内嵌三方依赖**（vendored SHA256 锁定）：`yyjson 0.13.0`（json）、`miniz 3.1.2`（zlib / `.plz` 归档）、`libmpdec 2.5.1`（decimal）、`libffi 3.4.8`（外置 `_ctypes.pil`）、`expat 2.x`（外置 `pyexpat.pil`，来源 CPython 3.15.2）；可选 `mimalloc 3.7.2`（全进程分配器覆盖，需显式开启）。`_ssl.pil` 在运行期动态加载 **OpenSSL 3.x**（Windows 运行库置于 `tools/openssl-win-3.5/`，构建时按架构复制到 `build/Lib/`）；`_mariadb.pil` / `_psycopg.pil` / `_sqlite3.pil` 同样在运行期动态加载 **MariaDB Connector/C** / **libpq** / **系统 SQLite**（Windows 运行库分别置于 `tools/mariadb-win/`、`tools/postgresql-win/`）。
 
