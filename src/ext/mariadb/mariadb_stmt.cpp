@@ -1,4 +1,4 @@
-// mariadb_stmt.c — 外置 _mariadb.pil：二进制协议预编译语句对象（类型名 mariadb.stmt）
+// mariadb_stmt.cpp — 外置 _mariadb.pil：二进制协议预编译语句对象（类型名 mariadb.stmt）
 // ============================================================================
 // 对应上游 Cursor(prepared=True) 背后的 MYSQL_STMT：prepare 一次、execute 多次。
 // 参数：每次 execute 都重新 mysql_stmt_bind_param（库在调用时拷贝 MYSQL_BIND 数组，
@@ -102,7 +102,7 @@ static int ensure_pbuf(MadbStmt* s, unsigned int i, size_t cap) {
 static void bind_param(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s, unsigned int i,
                        pyl_value v) {
   madb_bind* b = &s->pbind[i];
-  struct MadbPVal* pv = &s->pval[i];
+  MadbStmt::MadbPVal* pv = &s->pval[i];
   int t = api->type(vm, v);
   int ok = 0;
   memset(b, 0, sizeof *b);
@@ -323,7 +323,7 @@ pyl_value madb_stmt_new(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c, const cha
   if (np) {
     s->nparams = (unsigned int)np;
     s->pbind = (madb_bind*)calloc(np, sizeof(madb_bind));
-    s->pval = (struct MadbPVal*)calloc(np, sizeof(struct MadbPVal));
+    s->pval = (MadbStmt::MadbPVal*)calloc(np, sizeof(MadbStmt::MadbPVal));
     s->pcap = (unsigned long*)calloc(np, sizeof(unsigned long));
     if (!s->pbind || !s->pval || !s->pcap) {
       stmt_close_lib(s);

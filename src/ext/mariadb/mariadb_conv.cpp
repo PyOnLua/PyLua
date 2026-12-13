@@ -1,4 +1,4 @@
-// mariadb_conv.c — _mariadb.pil：字段元数据副本与取值转换（文本/二进制协议共用）
+// mariadb_conv.cpp — _mariadb.pil：字段元数据副本与取值转换（文本/二进制协议共用）
 // ============================================================================
 // 取值规则（对齐 MariaDB Connector/Python 1.1 的主路径）：
 //   整数类 → int（无符号列走 u64）；FLOAT/DOUBLE → float；DECIMAL → Decimal；

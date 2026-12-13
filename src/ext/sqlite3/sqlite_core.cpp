@@ -1,4 +1,4 @@
-// sqlite_core.c — 外置 _sqlite3.pil：SQLite 原生低层（DB-API 轮 2026-12-04）
+// sqlite_core.cpp — 外置 _sqlite3.pil：SQLite 原生低层（DB-API 轮 2026-12-04）
 // ============================================================================
 // 设计见 docs/DB-API设计.md §5。分工：
 //   * 本插件只做"句柄 + 原语"：连接/语句句柄、bind/step/column、错误码；
@@ -38,7 +38,7 @@ typedef void* lib_t;
 #endif
 
 // ---------------------------------------------------------------- SQLite 最小函数表
-// 不包含 sqlite3.h：仅按 C ABI 声明用到的符号（与 ssl_core.c 同法）。
+// 不包含 sqlite3.h：仅按 C ABI 声明用到的符号（与 ssl_core.cpp 同法）。
 typedef struct sqlite3 sqlite3;
 typedef struct sqlite3_stmt sqlite3_stmt;
 typedef void (*sql_destructor)(void*);
@@ -1515,10 +1515,10 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   return new_object_protected(api, vm, &CONN_HOOKS, c, conn_new_fail);
 }
 
-int pyl_abi_version(void) { return PYL_ABI_VERSION; }
+extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 
-pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
-                              pyl_kw* kw, void* user) {
+extern "C" pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                              pyl_kw* kw, void* user) try {
   pyl_value m = api->new_module(vm, "_sqlite3");
   (void)ab;
   (void)nargs;
@@ -1530,4 +1530,6 @@ pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   api->module_set(vm, m, "load_error", api->new_function(vm, f_load_error, NULL));
   api->module_set(vm, m, "connect", api->new_function(vm, f_connect, NULL));
   return m;
+} catch (...) {
+  return api->raise(vm, "_sqlite3: C++ exception escaped plugin entry");
 }

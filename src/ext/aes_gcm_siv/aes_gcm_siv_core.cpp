@@ -1,4 +1,4 @@
-// aes_gcm_siv_core.c — _aes_gcm_siv.pil 原生核（v4 C ABI）
+// aes_gcm_siv_core.cpp — _aes_gcm_siv.pil 原生核（v4 C ABI）
 // ============================================================================
 // LINE aes-gcm-siv 1.6.0（RFC 8452）的 PyOnLua 胶水层。算法实现在
 // third_party/aes-gcm-siv/（MANIFEST.sha256 锁定，唯一本地修改见其 README：
@@ -13,9 +13,9 @@
 // （归属单个 VM）里。加密/解密按上游契约对已 set_key 的 ctx 可并发。
 //
 // 编译（build.sh 同口径）：
-//   gcc -shared -fPIC -std=gnu11 -Isrc -Ithird_party/aes-gcm-siv/include \
+//   g++ -shared -fPIC -std=c++20 -fexceptions -fno-rtti -Isrc -Ithird_party/aes-gcm-siv/include \
 //       -Ithird_party/aes-gcm-siv/src -DUSE_ROM_TABLES ... \
-//       src/ext/aes_gcm_siv/aes_gcm_siv_core.c third_party/aes-gcm-siv/src/*.c \
+//       src/ext/aes_gcm_siv/aes_gcm_siv_core.cpp third_party/aes-gcm-siv/src/*.c \
 //       -o build/Lib/_aes_gcm_siv.pil
 // ============================================================================
 #include "host/pylua_ext.h"
@@ -90,7 +90,7 @@ static pyl_value f_encrypt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   const void *nonce_p = NULL, *data_p = NULL, *aad_p = NULL;
   size_t nonce_n = 0, data_n = 0, aad_n = 0, out_sz = 0, written = 0;
   unsigned char nonce[AES_GCMSIV_NONCE_SIZE];
-  _Alignas(16) unsigned char small[4096];
+  alignas(16) unsigned char small[4096];
   unsigned char* out = NULL;
   int heap;
   aes_gcmsiv_status_t st;
@@ -163,7 +163,7 @@ static pyl_value f_decrypt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   const void *nonce_p = NULL, *ct_p = NULL, *aad_p = NULL;
   size_t nonce_n = 0, ct_n = 0, aad_n = 0, plain_n = 0, written = 0;
   unsigned char nonce[AES_GCMSIV_NONCE_SIZE];
-  _Alignas(16) unsigned char small[4096];
+  alignas(16) unsigned char small[4096];
   unsigned char* plain = NULL;
   int heap;
   aes_gcmsiv_status_t st;
@@ -312,11 +312,11 @@ static pyl_value f_new(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return new_object_protected(api, vm, &HOOKS, o, h_free);
 }
 
-int pyl_abi_version(void) { return PYL_ABI_VERSION; }
+extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 
-pyl_value pyl_module__aes_gcm_siv(const pyl_ApiV1* api, pyl_vm* vm,
+extern "C" pyl_value pyl_module__aes_gcm_siv(const pyl_ApiV1* api, pyl_vm* vm,
                                   uint32_t ab, int nargs, pyl_kw* kw,
-                                  void* user) {
+                                  void* user) try {
   (void)ab;
   (void)nargs;
   (void)kw;
@@ -324,4 +324,6 @@ pyl_value pyl_module__aes_gcm_siv(const pyl_ApiV1* api, pyl_vm* vm,
   pyl_value m = api->new_module(vm, "_aes_gcm_siv");
   api->module_set(vm, m, "new", api->new_function(vm, f_new, NULL));
   return m;
+} catch (...) {
+  return api->raise(vm, "_aes_gcm_siv: C++ exception escaped plugin entry");
 }

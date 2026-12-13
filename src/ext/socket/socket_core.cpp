@@ -1,4 +1,4 @@
-// socket_core.c — 外置 _socket.pil：同步 BSD socket 原语（IPv4/IPv6、TCP/UDP、超时由脚本层组合）
+// socket_core.cpp — 外置 _socket.pil：同步 BSD socket 原语（IPv4/IPv6、TCP/UDP、超时由脚本层组合）
 //
 // 设计约束（pylua_ext.h v7 精确根）：
 //   * 插件不能建 tuple / 类 / 自定义异常；所有可失败原语统一返回 [值, errno] 列表，
@@ -1195,10 +1195,10 @@ static void def_fn(const pyl_ApiV1* api, pyl_vm* vm, pyl_value m, const char* na
   api->module_set(vm, m, name, api->new_function(vm, fn, NULL));
 }
 
-int pyl_abi_version(void) { return PYL_ABI_VERSION; }
+extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 
-pyl_value pyl_module__socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
-                             pyl_kw* kw, void* user) {
+extern "C" pyl_value pyl_module__socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                             pyl_kw* kw, void* user) try {
   (void)ab; (void)nargs; (void)kw; (void)user;
   if (!ensure_init()) {
     api->raise(vm, "_socket: WSAStartup failed");
@@ -1293,4 +1293,6 @@ pyl_value pyl_module__socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   def_fn(api, vm, m, "error_string", f_error_string);
 
   return m;
+} catch (...) {
+  return api->raise(vm, "_socket: C++ exception escaped plugin entry");
 }

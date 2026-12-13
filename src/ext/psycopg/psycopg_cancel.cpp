@@ -1,4 +1,4 @@
-// psycopg_cancel.c — 外置 _psycopg.pil：PGcancel（阻塞取消令牌）与 PGcancelConn（非阻塞取消连接）
+// psycopg_cancel.cpp — 外置 _psycopg.pil：PGcancel（阻塞取消令牌）与 PGcancelConn（非阻塞取消连接）
 // ============================================================================
 // 设计见 docs/psycopg驱动设计.md；分工见 psycopg_internal.h。契约对照上游 pq.abc.PGcancel /
 // PGcancelConn。PGcancelConn 整族是 libpq ≥ 17 的可选符号：版本不足时 PGconn.cancel_conn()

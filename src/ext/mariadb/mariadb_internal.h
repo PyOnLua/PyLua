@@ -1,6 +1,6 @@
 // mariadb_internal.h — _mariadb.pil 内部共用声明（仅 src/ext/mariadb/*.c 包含）
 // ============================================================================
-// 分工见 mariadb_core.c 文件头与 docs/MariaDB驱动设计.md。对象一律"句柄 + 原语"：
+// 分工见 mariadb_core.cpp 文件头与 docs/MariaDB驱动设计.md。对象一律"句柄 + 原语"：
 // self 禁持 pyl_value（无 mark 钩子），free 钩子只释放 C 资源、不触碰 VM。
 // ============================================================================
 #pragma once
@@ -11,7 +11,7 @@
 // DB-API 异常类的定义处（stdlib/db/dbapi/__init__.pyl）；抛错一律按 模块.类名 查找
 #define MADB_EXC_MODULE "db.dbapi"
 
-// ---- 库句柄（mariadb_core.c）----
+// ---- 库句柄（mariadb_core.cpp）----
 extern MariadbApi g_ma;
 extern int g_ma_ok;         // 1 = 库已加载且全部必需符号就绪
 extern char g_ma_err[256];  // 加载失败原因
@@ -118,7 +118,7 @@ typedef struct MadbStmt {
   struct MadbStmt *next, *prev;
 } MadbStmt;
 
-// ---- 连接生命周期（mariadb_core.c）----
+// ---- 连接生命周期（mariadb_core.cpp）----
 MadbConn* madb_conn_new(madb_mysql* db);
 void madb_conn_ref(MadbConn* c);
 void madb_conn_unref(MadbConn* c);
@@ -137,7 +137,7 @@ void madb_unlink_res(MadbRes* r);
 void madb_link_stmt(MadbConn* c, MadbStmt* s);
 void madb_unlink_stmt(MadbStmt* s);
 
-// ---- 共用转换（mariadb_conv.c）----
+// ---- 共用转换（mariadb_conv.cpp）----
 MadbField* madb_fields_copy(const madb_field* src, unsigned int n);
 void madb_fields_free(MadbField* f);
 // 取值构造：文本与二进制协议共用，按列类型分派

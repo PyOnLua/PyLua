@@ -1,4 +1,4 @@
-// ssl_core.c — 外置 _ssl.pil：OpenSSL 3.x 动态加载封装
+// ssl_core.cpp — 外置 _ssl.pil：OpenSSL 3.x 动态加载封装
 //
 // 设计：
 //   * 不依赖 OpenSSL 头件/导入库：运行期 LoadLibrary/dlopen 后按名解析符号。
@@ -409,7 +409,7 @@ static pyl_value ssl_read(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
   SslObj* so = (SslObj*)user;
   int64_t n = 0;
   const int64_t kStack = 4096;
-  _Alignas(16) char stackbuf[4096];
+  alignas(16) char stackbuf[4096];
   char* buf;
   int heap;
   int rc;
@@ -1017,10 +1017,10 @@ static pyl_value f_rand_bytes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   return l;
 }
 
-int pyl_abi_version(void) { return PYL_ABI_VERSION; }
+extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 
-pyl_value pyl_module__ssl(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
-                          pyl_kw* kw, void* user) {
+extern "C" pyl_value pyl_module__ssl(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                          pyl_kw* kw, void* user) try {
   pyl_value m = api->new_module(vm, "_ssl");
   (void)ab; (void)nargs; (void)kw; (void)user;
   api_init();
@@ -1029,4 +1029,6 @@ pyl_value pyl_module__ssl(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
   api->module_set(vm, m, "ctx_new", api->new_function(vm, f_ctx_new, NULL));
   api->module_set(vm, m, "rand_bytes", api->new_function(vm, f_rand_bytes, NULL));
   return m;
+} catch (...) {
+  return api->raise(vm, "_ssl: C++ exception escaped plugin entry");
 }

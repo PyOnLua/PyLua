@@ -1,6 +1,6 @@
-// mariadb_conn.c — 外置 _mariadb.pil：连接对象的方法与只读属性（类型名 mariadb.connection）
+// mariadb_conn.cpp — 外置 _mariadb.pil：连接对象的方法与只读属性（类型名 mariadb.connection）
 // ============================================================================
-// 对象由 mariadb_core.c 的 connect 创建。可失败方法抛 db.dbapi 异常；只读属性由
+// 对象由 mariadb_core.cpp 的 connect 创建。可失败方法抛 db.dbapi 异常；只读属性由
 // getattr 直接返回值（脚本层 Connection 再把它们包成同名 property）。
 // 库的"字符串有效期"约定：错误文本、服务器版本号、用户名等指向连接内部缓冲，只到
 // 下一次库调用前有效——返回脚本前一律 new_str 拷贝。

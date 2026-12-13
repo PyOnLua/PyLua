@@ -1,4 +1,4 @@
-// mariadb_core.c — 外置 _mariadb.pil：MariaDB 原生低层（句柄 + 原语）
+// mariadb_core.cpp — 外置 _mariadb.pil：MariaDB 原生低层（句柄 + 原语）
 // ============================================================================
 // 设计见 docs/MariaDB驱动设计.md。分工：
 //   * 本插件只做"句柄 + 原语"：连接/结果/语句句柄、查询、取行、状态与错误码；
@@ -17,8 +17,8 @@
 // CR_COMMANDS_OUT_OF_SYNC。free 钩子内不触碰任何 VM API。
 //
 // 本文件：加载器、per-VM 状态、抛错、连接生命周期、模块函数（connect/set_types）。
-// 连接对象方法在 mariadb_conn.c，结果对象在 mariadb_result.c，预编译语句在
-// mariadb_stmt.c，取值/组行在 mariadb_conv.c。
+// 连接对象方法在 mariadb_conn.cpp，结果对象在 mariadb_result.cpp，预编译语句在
+// mariadb_stmt.cpp，取值/组行在 mariadb_conv.cpp。
 // ============================================================================
 
 #include "mariadb_internal.h"
@@ -268,7 +268,7 @@ typedef struct {
   uint8_t cls_state[MADB_NCLS];
 } MadbState;
 
-static const char madb_state_key;  // 状态槽 key（地址身份）
+static const char madb_state_key = 0;  // 状态槽 key（地址身份）
 
 static MadbState* madb_state(const pyl_ApiV1* api, pyl_vm* vm) {
   return (MadbState*)api->vm_state_get(vm, &madb_state_key);
@@ -991,10 +991,10 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   return madb_new_object(api, vm, &MADB_CONN_HOOKS, c, MADB_CONN_HOOKS.free);
 }
 
-int pyl_abi_version(void) { return PYL_ABI_VERSION; }
+extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 
-pyl_value pyl_module__mariadb(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
-                              pyl_kw* kw, void* user) {
+extern "C" pyl_value pyl_module__mariadb(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                              pyl_kw* kw, void* user) try {
   pyl_value m = api->new_module(vm, "_mariadb");
   MadbState* st;
   (void)ab;
@@ -1027,4 +1027,6 @@ pyl_value pyl_module__mariadb(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   api->module_set(vm, m, "set_types", api->new_function(vm, f_set_types, NULL));
   api->module_set(vm, m, "connect", api->new_function(vm, f_connect, NULL));
   return m;
+} catch (...) {
+  return api->raise(vm, "_mariadb: C++ exception escaped plugin entry");
 }

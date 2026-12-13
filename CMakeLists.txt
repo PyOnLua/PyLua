@@ -4,7 +4,17 @@ project(pylua CXX C ASM)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# ext/ 内置插件按 C++ 编译：统一启用异常、禁用 RTTI（与内核口径一致）。
+# 仅作用于 C++ 编译单元；同 target 内 vendored .c 仍按 C 编译。
+function(pyl_ext_cxx target)
+  target_compile_options(${target} PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-fexceptions>
+    $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>)
+endfunction()
+
 file(GLOB_RECURSE PYL_SRC CONFIGURE_DEPENDS src/*.cpp)
+# src/ext/ 全是外置插件（.pil）源码/适配 TU：单独按 MODULE 编译，不进内核库。
+list(FILTER PYL_SRC EXCLUDE REGEX "/src/ext/")
 # 可选分配器覆盖适配 TU 不进内核（只在 PYL_USE_MIMALLOC 时编入 mimalloc_override）
 list(REMOVE_ITEM PYL_SRC ${CMAKE_SOURCE_DIR}/src/ext/mimalloc_override.cpp)
 
@@ -214,7 +224,8 @@ set_target_properties(badlayout PROPERTIES PREFIX "" SUFFIX ".pil"
 
 # ---- 同步 socket 原生核插件（2026-12-03 网络标准库轮）：_socket.pil ----
 # stdlib/socket.pyl 前端；IPv4/IPv6、TCP/UDP、select 原语，仅依赖系统 socket 库。
-add_library(_socket MODULE src/ext/socket/socket_core.c)
+add_library(_socket MODULE src/ext/socket/socket_core.cpp)
+pyl_ext_cxx(_socket)
 target_include_directories(_socket PRIVATE src)
 if(WIN32)
   target_link_libraries(_socket PRIVATE ws2_32)
@@ -242,7 +253,8 @@ if(NOT MSVC)
   else()
     list(APPEND FFI_SRC ${FFI_DIR}/src/x86/ffi64.c ${FFI_DIR}/src/x86/unix64.S)
   endif()
-  add_library(_ctypes MODULE src/ext/ctypes/ctypes_core.c ${FFI_SRC})
+  add_library(_ctypes MODULE src/ext/ctypes/ctypes_core.cpp ${FFI_SRC})
+  pyl_ext_cxx(_ctypes)
   target_include_directories(_ctypes PRIVATE
     src ${FFI_DIR}/include ${FFI_DIR}/src ${FFI_DIR}/src/x86)
   set_target_properties(_ctypes PROPERTIES PREFIX "" SUFFIX ".pil"
@@ -252,7 +264,8 @@ if(NOT MSVC)
 endif()
 
 # ---- complex 原生核插件（2026-12-03）：_complex.pil（stdlib/complex.pyl、cmath.pyl 底座）----
-add_library(_complex MODULE src/ext/complex/complex_core.c)
+add_library(_complex MODULE src/ext/complex/complex_core.cpp)
+pyl_ext_cxx(_complex)
 target_include_directories(_complex PRIVATE src)
 if(NOT WIN32)
   target_link_libraries(_complex PRIVATE m)
@@ -263,7 +276,8 @@ set_target_properties(_complex PROPERTIES PREFIX "" SUFFIX ".pil"
 add_dependencies(_complex stdlib_lib)
 
 # ---- SSL 原生核插件（2026-12-03）：_ssl.pil（运行期动态加载 OpenSSL 3.x）----
-add_library(_ssl MODULE src/ext/ssl/ssl_core.c)
+add_library(_ssl MODULE src/ext/ssl/ssl_core.cpp)
+pyl_ext_cxx(_ssl)
 target_include_directories(_ssl PRIVATE src)
 if(WIN32)
   target_link_libraries(_ssl PRIVATE ws2_32 crypt32)
@@ -279,7 +293,8 @@ add_dependencies(_ssl stdlib_lib)
 # 不链接 SQLite：Windows 优先 .pil/exe 同目录 sqlite3.dll → winsqlite3.dll；
 # POSIX libsqlite3.so.0/.so/.dylib。Windows 构建后把 tools/sqlite3-win/<arch>/
 # sqlite3.dll 复制到 Lib/（与 .pil 同目录；该目录不入库）。
-add_library(_sqlite3 MODULE src/ext/sqlite3/sqlite_core.c)
+add_library(_sqlite3 MODULE src/ext/sqlite3/sqlite_core.cpp)
+pyl_ext_cxx(_sqlite3)
 target_include_directories(_sqlite3 PRIVATE src)
 if(NOT WIN32)
   target_link_libraries(_sqlite3 PRIVATE dl)
@@ -308,11 +323,12 @@ endif()
 # libmariadb.3.dylib；POSIX libmariadb.so.3。Windows 构建后把 tools/mariadb-win/<arch>/
 # 下的 libmariadb.dll 与认证插件目录 plugin/ 复制到 Lib/（与 .pil 同目录；该目录不入库）。
 add_library(_mariadb MODULE
-  src/ext/mariadb/mariadb_core.c
-  src/ext/mariadb/mariadb_conv.c
-  src/ext/mariadb/mariadb_result.c
-  src/ext/mariadb/mariadb_stmt.c
-  src/ext/mariadb/mariadb_conn.c)
+  src/ext/mariadb/mariadb_core.cpp
+  src/ext/mariadb/mariadb_conv.cpp
+  src/ext/mariadb/mariadb_result.cpp
+  src/ext/mariadb/mariadb_stmt.cpp
+  src/ext/mariadb/mariadb_conn.cpp)
+pyl_ext_cxx(_mariadb)
 target_include_directories(_mariadb PRIVATE src)
 if(NOT WIN32)
   target_link_libraries(_mariadb PRIVATE dl pthread)
@@ -349,10 +365,11 @@ endif()
 # 不入库）。libpq 的 libssl/libcrypto 依赖复用 _ssl 步骤已复制的 tools/openssl-win-3.5（同名
 # DLL，不能两份都拷）。手写 ABI 的校验程序见 tests/ext/psycopg_abi_{check,proto}.c。
 add_library(_psycopg MODULE
-  src/ext/psycopg/psycopg_core.c
-  src/ext/psycopg/psycopg_conn.c
-  src/ext/psycopg/psycopg_result.c
-  src/ext/psycopg/psycopg_cancel.c)
+  src/ext/psycopg/psycopg_core.cpp
+  src/ext/psycopg/psycopg_conn.cpp
+  src/ext/psycopg/psycopg_result.cpp
+  src/ext/psycopg/psycopg_cancel.cpp)
+pyl_ext_cxx(_psycopg)
 target_include_directories(_psycopg PRIVATE src)
 if(NOT WIN32)
   target_link_libraries(_psycopg PRIVATE dl)
@@ -383,11 +400,12 @@ endif()
 # ---- expat 原生核插件（2026-12-03）：pyexpat.pil（xml.etree/minidom 底座）----
 set(EXPAT_DIR ${CMAKE_SOURCE_DIR}/third_party/expat)
 add_library(pyexpat MODULE
-  src/ext/expat/expat_core.c
+  src/ext/expat/expat_core.cpp
   ${EXPAT_DIR}/xcs.c
   ${EXPAT_DIR}/xmlparse.c
   ${EXPAT_DIR}/xmlrole.c
   ${EXPAT_DIR}/xmltok.c)
+pyl_ext_cxx(pyexpat)
 target_include_directories(pyexpat PRIVATE src ${EXPAT_DIR})
 target_compile_definitions(pyexpat PRIVATE XML_STATIC)
 set_target_properties(pyexpat PROPERTIES PREFIX "" SUFFIX ".pil"
@@ -398,11 +416,12 @@ add_dependencies(pyexpat stdlib_lib)
 # hashlib 原生核插件（2026-12-03）：third_party/hashlib 算法 + 插件胶水，
 # 输出 build/Lib/_hashlib.pil（stdlib/hashlib.pyl 前端）。
 add_library(_hashlib MODULE
-  src/ext/hashlib/hashlib_core.c
+  src/ext/hashlib/hashlib_core.cpp
   third_party/hashlib/md5.c
   third_party/hashlib/sha1.c
   third_party/hashlib/sha256.c
   third_party/hashlib/sha512.c)
+pyl_ext_cxx(_hashlib)
 target_include_directories(_hashlib PRIVATE src third_party/hashlib)
 set_target_properties(_hashlib PROPERTIES PREFIX "" SUFFIX ".pil"
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
@@ -419,8 +438,9 @@ file(GLOB AES_SRC
   ${AES_DIR}/src/x86_64/*.c
   ${AES_DIR}/src/arm64/*.c)
 add_library(_aes_gcm_siv MODULE
-  src/ext/aes_gcm_siv/aes_gcm_siv_core.c
+  src/ext/aes_gcm_siv/aes_gcm_siv_core.cpp
   ${AES_SRC})
+pyl_ext_cxx(_aes_gcm_siv)
 target_include_directories(_aes_gcm_siv PRIVATE
   src
   ${AES_DIR}/include

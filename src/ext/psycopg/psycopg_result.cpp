@@ -1,4 +1,4 @@
-// psycopg_result.c — 外置 _psycopg.pil：PGresult 对象（libpq 结果句柄，兼作通知快照）
+// psycopg_result.cpp — 外置 _psycopg.pil：PGresult 对象（libpq 结果句柄，兼作通知快照）
 // ============================================================================
 // 设计见 docs/psycopg驱动设计.md；分工见 psycopg_internal.h。契约对照上游 pq.abc.PGresult：
 // 文本/值一律 bytes 或 None，整数即 libpq 的 int，Oid 以 int 返回。

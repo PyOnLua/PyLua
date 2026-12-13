@@ -1,11 +1,11 @@
-// complex_core.c — _complex.pil 原生核（外置 .pil，v2 C ABI）
+// complex_core.cpp — _complex.pil 原生核（外置 .pil，v2 C ABI）
 // ============================================================================
 // 2026-12-03 complex/cmath 迁移轮：从 CPython 3.15.2 移植双精度复杂核：
 //   Modules/cmathmodule.c（c_exp/c_log/c_sqrt 与特殊值表）
 //   Objects/complexobject.c（_Py_c_abs/_Py_c_pow）
 // 分工：语言层 stdlib/complex.pyl 承担构造/解析/四则/repr/hash/比较；
 // 本插件只提供 abs/phase/exp/log/sqrt/pow，供 complex.__abs__/__pow__ 与 cmath.pyl。
-// 编译：gcc -shared -fPIC -Isrc src/ext/complex/complex_core.c -lm -o build/Lib/_complex.pil
+// 编译：g++ -shared -fPIC -std=c++20 -fexceptions -fno-rtti -Isrc src/ext/complex/complex_core.cpp -lm -o build/Lib/_complex.pil
 // ============================================================================
 #include "host/pylua_ext.h"
 #include <math.h>
@@ -306,10 +306,10 @@ static pyl_value f_pow(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
 }
 
 // 可选 ABI 版本探测（宿主门：plugin <= host 放行）
-int pyl_abi_version(void) { return PYL_ABI_VERSION; }
+extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 
-pyl_value pyl_module__complex(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
-                              int nargs, pyl_kw* kw, void* user) {
+extern "C" pyl_value pyl_module__complex(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                              int nargs, pyl_kw* kw, void* user) try {
   (void)ab;
   (void)nargs;
   (void)kw;
@@ -322,4 +322,6 @@ pyl_value pyl_module__complex(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->module_set(vm, m, "sqrt", api->new_function(vm, f_sqrt, NULL));
   api->module_set(vm, m, "pow", api->new_function(vm, f_pow, NULL));
   return m;
+} catch (...) {
+  return api->raise(vm, "_complex: C++ exception escaped plugin entry");
 }

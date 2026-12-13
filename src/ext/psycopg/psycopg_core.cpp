@@ -1,4 +1,4 @@
-// psycopg_core.c — 外置 _psycopg.pil：libpq 原生低层（句柄 + 原语），即上游 psycopg.pq 那一层
+// psycopg_core.cpp — 外置 _psycopg.pil：libpq 原生低层（句柄 + 原语），即上游 psycopg.pq 那一层
 // ============================================================================
 // 设计见 docs/psycopg驱动设计.md；分工见 psycopg_internal.h。本文件：加载器、模块入口、
 // 模块级函数（阻塞/非阻塞连接、conninfo、无连接转义、ping）、抛错与实参辅助。
@@ -1054,7 +1054,7 @@ static pyl_value f_unescape_bytea(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return pg_unescape_bytea(api, vm, api->arg(vm, 0));
 }
 
-int pyl_abi_version(void) { return PYL_ABI_VERSION; }
+extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 
 // 导出插件类型：宿主按 hooks 指针懒建并缓存 Type。这里用一个 self == NULL 的探针对象取
 // __class__（探针随即成为垃圾——各 free/mark 钩子须容忍 self == NULL）。脚本层据此在类型上
@@ -1066,8 +1066,8 @@ static pyl_value type_of(const pyl_ApiV1* api, pyl_vm* vm, const pyl_obj_hooks* 
   return err ? PYL_NONE : t;
 }
 
-pyl_value pyl_module__psycopg(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
-                              pyl_kw* kw, void* user) {
+extern "C" pyl_value pyl_module__psycopg(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                              pyl_kw* kw, void* user) try {
   pyl_value m = api->new_module(vm, "_psycopg");
   PG_UNUSED(ab, nargs, kw);
   (void)user;
@@ -1091,4 +1091,6 @@ pyl_value pyl_module__psycopg(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   api->module_set(vm, m, "PGcancel", type_of(api, vm, &PG_CANCEL_HOOKS));
   api->module_set(vm, m, "PGcancelConn", type_of(api, vm, &PG_CANCEL_CONN_HOOKS));
   return m;
+} catch (...) {
+  return api->raise(vm, "_psycopg: C++ exception escaped plugin entry");
 }

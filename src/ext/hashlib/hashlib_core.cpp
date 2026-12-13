@@ -1,14 +1,18 @@
-// hashlib_core.c — _hashlib.pil 原生核（v2 C ABI）
+// hashlib_core.cpp — _hashlib.pil 原生核（v2 C ABI）
 // ============================================================================
 // 2026-12-03 hashlib 迁移轮：加密哈希底座（MD5/SHA1/SHA224/SHA256/SHA384/
 // SHA512）。算法实现在 third_party/hashlib/（MANIFEST.sha256 锁定）；本文件仅做
 // T_PLUGIN 胶水：new(name) 返回带 update/digest/hexdigest/copy 的对象。
 // 语言层 stdlib/hashlib.pyl 提供 new/md5/sha*/pbkdf2_hmac/file_digest 形状。
-// 编译：gcc -shared -fPIC -Isrc -Ithird_party/hashlib \
-//       src/ext/hashlib/hashlib_core.c third_party/hashlib/*.c -o build/Lib/_hashlib.pil
+// 编译：g++ -shared -fPIC -std=c++20 -fexceptions -fno-rtti -Isrc -Ithird_party/hashlib \
+//       src/ext/hashlib/hashlib_core.cpp（vendored .c 由 gcc 编成对象后链接）
+//       -o build/Lib/_hashlib.pil
 // ============================================================================
 #include "host/pylua_ext.h"
+// 算法底座按 C 编译（third_party/hashlib/*.c）：其头未带 C++ 链接守卫，这里显式 extern "C"。
+extern "C" {
 #include "hashlib_impl.h"
+}
 #include <stdlib.h>
 #include <string.h>
 
@@ -245,10 +249,10 @@ static pyl_value f_algorithms(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return list;
 }
 
-int pyl_abi_version(void) { return PYL_ABI_VERSION; }
+extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 
-pyl_value pyl_module__hashlib(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
-                              int nargs, pyl_kw* kw, void* user) {
+extern "C" pyl_value pyl_module__hashlib(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                              int nargs, pyl_kw* kw, void* user) try {
   (void)ab;
   (void)nargs;
   (void)kw;
@@ -257,4 +261,6 @@ pyl_value pyl_module__hashlib(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->module_set(vm, m, "new", api->new_function(vm, f_new, NULL));
   api->module_set(vm, m, "algorithms", api->new_function(vm, f_algorithms, NULL));
   return m;
+} catch (...) {
+  return api->raise(vm, "_hashlib: C++ exception escaped plugin entry");
 }

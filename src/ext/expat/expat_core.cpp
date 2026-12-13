@@ -1,4 +1,4 @@
-// expat_core.c — 外置 pyexpat.pil：expat 2.x 封装（xml.etree / xml.dom.minidom 底座）
+// expat_core.cpp — 外置 pyexpat.pil：expat 2.x 封装（xml.etree / xml.dom.minidom 底座）
 //
 // 设计（pylua_ext.h v4）：
 //   * 插件对象只持 C 指针（XML_Parser），不持 pyl_value；脚本回调表由 .pyl 侧
@@ -802,10 +802,10 @@ static pyl_value f_new_parser(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   return new_object_protected(api, vm, &HOOKS, po, h_free);
 }
 
-int pyl_abi_version(void) { return PYL_ABI_VERSION; }
+extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 
-pyl_value pyl_module_pyexpat(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
-                             pyl_kw* kw, void* user) {
+extern "C" pyl_value pyl_module_pyexpat(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                             pyl_kw* kw, void* user) try {
   pyl_value m = api->new_module(vm, "pyexpat");
   (void)ab; (void)nargs; (void)kw; (void)user;
   api->module_set(vm, m, "new_parser", api->new_function(vm, f_new_parser, NULL));
@@ -815,4 +815,6 @@ pyl_value pyl_module_pyexpat(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   api->module_set(vm, m, "XML_PARAM_ENTITY_PARSING_ALWAYS",
                   api->new_int(vm, XML_PARAM_ENTITY_PARSING_ALWAYS));
   return m;
+} catch (...) {
+  return api->raise(vm, "pyexpat: C++ exception escaped plugin entry");
 }

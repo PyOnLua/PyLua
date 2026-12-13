@@ -1,7 +1,7 @@
 // mariadb_abi.h — MariaDB Connector/C 3.4 的最小 ABI 声明（外置 _mariadb.pil 用）
 // ============================================================================
 // 不包含 mysql.h：按 Connector/C 3.4.11 公共头（include/mysql.h、mariadb_com.h、
-// mariadb_stmt.h）的布局手写用到的类型、常量与函数原型——与 sqlite_core.c
+// mariadb_stmt.h）的布局手写用到的类型、常量与函数原型——与 sqlite_core.cpp
 // "不含 sqlite3.h" 同法，构建期不需要 Connector/C SDK。
 //
 // 布局核对：tests/ext/mariadb_abi_check.c 同时包含本文件与官方 mysql.h，对
@@ -244,7 +244,7 @@ enum {
 #define MADB_CR_COMMANDS_OUT_OF_SYNC 2014
 
 // ---------------------------------------------------------------- 函数表
-// 运行期用 GetProcAddress/dlsym 逐个解析（见 mariadb_core.c 的 api_init）。
+// 运行期用 GetProcAddress/dlsym 逐个解析（见 mariadb_core.cpp 的 api_init）。
 // 每个原型的调用约定与参数类型照抄官方头；optionsv 为变参。
 typedef struct MariadbApi {
   madb_mysql *(MADB_CALL *init)(madb_mysql *);

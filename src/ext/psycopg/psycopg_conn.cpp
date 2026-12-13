@@ -1,4 +1,4 @@
-// psycopg_conn.c — 外置 _psycopg.pil：PGconn 对象（libpq 连接句柄）
+// psycopg_conn.cpp — 外置 _psycopg.pil：PGconn 对象（libpq 连接句柄）
 // ============================================================================
 // 设计见 docs/psycopg驱动设计.md；分工见 psycopg_internal.h。契约对照上游 pq.abc.PGconn。
 //

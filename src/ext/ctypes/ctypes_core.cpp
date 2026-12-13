@@ -1,4 +1,4 @@
-// ctypes_core.c — _ctypes.pil：ctypes 二进制接口底座
+// ctypes_core.cpp — _ctypes.pil：ctypes 二进制接口底座
 // 分层契约（裁定：外置 .pil + 脚本前端 stdlib/ctypes.pyl）：- 脚本层承载全部形状层（c_* 类族/CDLL/Structure/property 注入/懒布局/ CFUNCTYPE 工厂）——本插件不出建类；- 数据面全走整数地址（addr/kind/offset）：盒（缓冲盒/类型盒）只作 GC keepalive 锚（hooks 仅挂 free），脚本层在实例属性上持盒保活；- 类型规约 "spec"：0..12 = 原始 kind 码；≥0x10000 = CtType 地址（用户态地址恒 ≥64KB，判据无歧义）。嵌套 struct 字段在 kinds 列表里同此表示；- GC 契约（ABI v9 句柄）：盒 self 禁持 pyl_value——keepalive 一律脚本侧属性持有；API 返回值是句柄（本身即根），长循环每 N 次调 api->gc_poll；- 回调仅 VM 线程内。kind 码（脚本层 ctypes.pyl 共享同值常量）：K_VOID=0 K_I8=1 K_U8=2 K_I16=3 K_U16=4 K_I32=5 K_U32=6 K_I64=7 K_U64=8 K_F32=9 K_F64=10 K_PTR=11 K_CP=12（c_char_p）底座：libffi 3.4.8 vendored（third_party/libffi；构建接线见 build.sh）。🔴 两条实证纪律：小返回类型 rvalue 一律 8 字节暂存后窄化；dlmalloc 不独立编译。
 #include "host/pylua_ext.h"
 
@@ -17,7 +17,7 @@
 #endif
 
 // 可选 ABI 版本探测符号（v2 表编译；宿主门放行 plugin ≤ host）
-int pyl_abi_version(void) { return PYL_ABI_VERSION; }
+extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 
 // ---------------- kind 码 ----
 enum {
@@ -136,7 +136,7 @@ static uint64_t ct_cif_hash(const int64_t* ks, uint32_t n, int64_t rspec, int32_
   return h ? h : 1;
 }
 
-static const char ct_state_key;  // 状态槽 key（地址身份）
+static const char ct_state_key = 0;  // 状态槽 key（地址身份）
 
 static CtState* ct_state(const pyl_ApiV1* api, pyl_vm* vm) {
   return (CtState*)api->vm_state_get(vm, &ct_state_key);
@@ -1032,9 +1032,9 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   void* av[65];
   int64_t ks[64];
   pyl_value argvs[64];
-  _Alignas(16) unsigned char scratch[64][16];  // 每参编组暂存（16B 足容纳最大标量）
+  alignas(16) unsigned char scratch[64][16];  // 每参编组暂存（16B 足容纳最大标量）
   unsigned char* cp_copies[64];         // char_p 实参的 C 拷贝（调用后释放）
-  _Alignas(16) unsigned char cp_short[64][32];  // ≤31B 的 NUL 拷贝走栈，免 malloc/free
+  alignas(16) unsigned char cp_short[64][32];  // ≤31B 的 NUL 拷贝走栈，免 malloc/free
   int ncp = 0;
 // 非抛出 raise（v9）：清理本次调用的 C 资源后正常返回，pending 由 ext 边界重抛。
 #define CT_CALL_FAIL(...) do { for (int j = 0; j < ncp; j++) free(cp_copies[j]); \
@@ -1230,7 +1230,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     return out;
   }
 
-  _Alignas(16) unsigned char rscratch[16];  // 8B 纪律（+余量）
+  alignas(16) unsigned char rscratch[16];  // 8B 纪律（+余量）
   memset(rscratch, 0, sizeof rscratch);
   if (stt) stt->c_call_depth++;
   ffi_call(cifp, (void (*)(void))(uintptr_t)faddr, rscratch, av);
@@ -1759,7 +1759,7 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   }
 
   void* code = NULL;
-  c->clo = ffi_closure_alloc(sizeof(ffi_closure), &code);
+  c->clo = (ffi_closure*)ffi_closure_alloc(sizeof(ffi_closure), &code);
   if (!c->clo || !code) {
     if (c->clo) ffi_closure_free(c->clo);
     free(c);
@@ -1976,8 +1976,8 @@ static pyl_value f_read_wstr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
 }
 
 // ---------------- 模块入口 ----
-pyl_value pyl_module__ctypes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
-                             int nargs, pyl_kw* kw, void* user) {
+extern "C" pyl_value pyl_module__ctypes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                             int nargs, pyl_kw* kw, void* user) try {
   (void)ab; (void)nargs; (void)kw; (void)user;
   pyl_value m = api->new_module(vm, "_ctypes");
   // per-VM 状态：首次导入创建并登记析构；重复导入必须沿用同一根表——旧闭包的 root_slot
@@ -2032,4 +2032,6 @@ pyl_value pyl_module__ctypes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   api->module_set(vm, m, "make_wstr_box", api->new_function(vm, f_make_wstr_box, NULL));
   api->module_set(vm, m, "read_wstr", api->new_function(vm, f_read_wstr, NULL));
   return m;
+} catch (...) {
+  return api->raise(vm, "_ctypes: C++ exception escaped plugin entry");
 }

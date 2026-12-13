@@ -1,7 +1,7 @@
 // libpq_abi.h — libpq（PostgreSQL 客户端库）的最小 ABI 声明（外置 _psycopg.pil 用）
 // ============================================================================
 // 不包含 libpq-fe.h：按 PostgreSQL 公共头（libpq-fe.h / postgres_ext.h）的布局手写用到的
-// 类型、常量与函数原型——与 sqlite_core.c "不含 sqlite3.h"、mariadb_abi.h 同法，构建期不需要
+// 类型、常量与函数原型——与 sqlite_core.cpp "不含 sqlite3.h"、mariadb_abi.h 同法，构建期不需要
 // PostgreSQL SDK。libpq 对外几乎全是"不透明句柄 + 函数"，有布局的结构只有 PGnotify、
 // PQconninfoOption、PGresAttDesc 三个。
 //

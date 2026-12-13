@@ -66,6 +66,9 @@ OPT="-O2"; [ "$MODE" = "debug" ] && OPT="-O0 -g"
 # apicheck 档（Lua -DLUA_USE_APICHECK 同型）：栈协议/GC 不变式断言族全开
 if [ "$MODE" = "apicheck" ]; then OPT="-O1 -g -DPYLUA_APICHECK"; fi
 if [ "$MODE" = "trace" ]; then OPT="-O1 -g -DPYLUA_APICHECK -DPYL_VM_TRACE"; fi  # 法证临时档（勿提交）
+# ext/ 内置插件源码统一按 C++ 编译（异常/RTTI 全禁用，与内核 -fno-rtti 口径一致）；
+# vendored 第三方 .c（libffi/hashlib/expat/aes/…）仍按 C 编译成对象后与插件 .cpp 链接。
+PIL_CXXFLAGS="$OPT -std=c++20 -fexceptions -fno-rtti -fPIC -Isrc"
 if [ "$MODE" = "check" ]; then  # 静态检查档（2026-11-23 计划 L4）：只跑 trav_check 不编译
   python tools/trav_check.py || exit 1
   echo "== check: trav_check PASS =="
@@ -150,7 +153,8 @@ else
 fi
 
 # 内核源集含 src/mm（Immix 子系统，M3 opt-in）。
-SRC=$(find src -name '*.cpp' ! -name 'mimalloc_override.cpp' | sort)
+# 内核源集：src/ext/ 下的插件源码（含改为 .cpp 的内置 .pil 核）单独编译，不进内核库。
+SRC=$(find src -name '*.cpp' ! -path 'src/ext/*' | sort)
 mkdir -p build build/tmp   # build/tmp：suite 155/160 的 os.mkdir 暂存父目录（非递归）
 # 对象目录必须从空开始：下方 OBJS 用 find 全目录收集，删除/改名 .cpp 后的陈旧 .o 会被静默链入
 rm -rf build/obj
@@ -261,7 +265,7 @@ OBJS=$(find build/obj -name '*.o' | sort)
 # 原内建 __sock_*（IPv4 TCP）改为外置插件：IPv4/IPv6、TCP/UDP、select、makefile
 # 所需原语；stdlib/socket.pyl 为脚本前端。产物落 build/Lib（<exe>/Lib 槽发现）。
 if pil_want build/Lib/_socket.pil; then
-  "$CC_" $OPT -shared -fPIC -Isrc src/ext/socket/socket_core.c $NET_LIBS \
+  "$CXX" $PIL_CXXFLAGS -shared src/ext/socket/socket_core.cpp $NET_LIBS \
     -o build/Lib/_socket.pil
 fi
 
@@ -300,14 +304,15 @@ if pil_want build/Lib/_ctypes.pil; then
     "$CC_" $OPT -fPIC -c "$s" $FFI_INC -o "$o"
     FFI_OBJS="$FFI_OBJS $o"
   done
-  "$CC_" $OPT -shared -fPIC -Isrc $FFI_INC src/ext/ctypes/ctypes_core.c $FFI_OBJS -o build/Lib/_ctypes.pil
+  "$CXX" $PIL_CXXFLAGS $FFI_INC src/ext/ctypes/ctypes_core.cpp $FFI_OBJS -shared \
+    -o build/Lib/_ctypes.pil
 fi
 
 # ---- complex 原生核插件 _complex.pil（2026-12-03 complex/cmath 迁移轮）----
 # 语言层 stdlib/complex.pyl + stdlib/cmath.pyl 的前端；纯 C、仅依赖 libm。
 # 与 _ctypes.pil 同型：产物落 build/Lib/（<exe>/Lib 槽发现），embed 单文件形态不含。
 if pil_want build/Lib/_complex.pil; then
-  "$CC_" $OPT -shared -fPIC -Isrc src/ext/complex/complex_core.c -lm -o build/Lib/_complex.pil
+  "$CXX" $PIL_CXXFLAGS -shared src/ext/complex/complex_core.cpp -lm -o build/Lib/_complex.pil
 fi
 
 # ---- hashlib 原生核插件 _hashlib.pil（2026-12-03 hashlib 迁移轮）----
@@ -318,8 +323,15 @@ if ! (cd "$HASHLIB" && sha256sum -c MANIFEST.sha256 --quiet); then
   echo "FATAL: hashlib vendored tree checksum mismatch ($HASHLIB/MANIFEST.sha256)"; exit 1
 fi
 if pil_want build/Lib/_hashlib.pil; then
-  "$CC_" $OPT -shared -fPIC -Isrc -I$HASHLIB src/ext/hashlib/hashlib_core.c \
-    $HASHLIB/md5.c $HASHLIB/sha1.c $HASHLIB/sha256.c $HASHLIB/sha512.c \
+  # vendored 摘要实现保持 C 编译（对象复用），插件核按 C++ 链接。
+  mkdir -p build/obj_hashlib
+  HASH_OBJS=""
+  for s in $HASHLIB/md5.c $HASHLIB/sha1.c $HASHLIB/sha256.c $HASHLIB/sha512.c; do
+    o="build/obj_hashlib/$(echo "$s" | tr '/' '_').o"
+    "$CC_" $OPT -fPIC -I$HASHLIB -c "$s" -o "$o"
+    HASH_OBJS="$HASH_OBJS $o"
+  done
+  "$CXX" $PIL_CXXFLAGS -I$HASHLIB -shared src/ext/hashlib/hashlib_core.cpp $HASH_OBJS \
     -o build/Lib/_hashlib.pil
 fi
 
@@ -327,7 +339,7 @@ fi
 # 不链接 OpenSSL：运行期从 .pil 同目录动态加载 libssl-3*/libcrypto-3*。
 # 开发/测试期按目标架构把 tools/openssl-win-3.5/<arch>/bin 的 DLL 复制到 build/Lib。
 if pil_want build/Lib/_ssl.pil; then
-  "$CC_" $OPT -shared -fPIC -Isrc src/ext/ssl/ssl_core.c \
+  "$CXX" $PIL_CXXFLAGS -shared src/ext/ssl/ssl_core.cpp \
     $([ "$MINGW" = 1 ] && echo "-lws2_32 -lcrypt32" || echo "-ldl") \
     -o build/Lib/_ssl.pil
 fi
@@ -350,7 +362,7 @@ fi
 # 开发/测试期按目标架构把 tools/sqlite3-win/<arch>/sqlite3.dll 复制到 build/Lib
 # （与 _sqlite3.pil 同目录；该目录 .gitignore，非 vendored 源码）。
 if pil_want build/Lib/_sqlite3.pil; then
-  "$CC_" $OPT -shared -fPIC -Isrc src/ext/sqlite3/sqlite_core.c \
+  "$CXX" $PIL_CXXFLAGS -shared src/ext/sqlite3/sqlite_core.cpp \
     $([ "$MINGW" = 1 ] && echo "" || echo "-ldl") \
     -o build/Lib/_sqlite3.pil
 fi
@@ -371,8 +383,8 @@ fi
 # 插件目录 plugin/ 复制到 build/Lib（与 .pil 同目录；该目录 .gitignore，非 vendored）。
 # 手写 ABI 的布局校验见 tests/ext/mariadb_abi_check.c（开发机单独编译，不进构建）。
 if pil_want build/Lib/_mariadb.pil; then
-  "$CC_" $OPT -shared -fPIC -Isrc src/ext/mariadb/mariadb_core.c src/ext/mariadb/mariadb_conv.c \
-    src/ext/mariadb/mariadb_result.c src/ext/mariadb/mariadb_stmt.c src/ext/mariadb/mariadb_conn.c \
+  "$CXX" $PIL_CXXFLAGS -shared src/ext/mariadb/mariadb_core.cpp src/ext/mariadb/mariadb_conv.cpp \
+    src/ext/mariadb/mariadb_result.cpp src/ext/mariadb/mariadb_stmt.cpp src/ext/mariadb/mariadb_conn.cpp \
     $([ "$MINGW" = 1 ] && echo "" || echo "-ldl -lpthread") \
     -o build/Lib/_mariadb.pil
 fi
@@ -399,8 +411,8 @@ fi
 # DLL，不能两份都拷）。手写 ABI 的校验程序见 tests/ext/psycopg_abi_{check,proto}.c
 # （开发机单独编译，不进构建）。
 if pil_want build/Lib/_psycopg.pil; then
-  "$CC_" $OPT -shared -fPIC -Isrc src/ext/psycopg/psycopg_core.c src/ext/psycopg/psycopg_conn.c \
-    src/ext/psycopg/psycopg_result.c src/ext/psycopg/psycopg_cancel.c \
+  "$CXX" $PIL_CXXFLAGS -shared src/ext/psycopg/psycopg_core.cpp src/ext/psycopg/psycopg_conn.cpp \
+    src/ext/psycopg/psycopg_result.cpp src/ext/psycopg/psycopg_cancel.cpp \
     $([ "$MINGW" = 1 ] && echo "" || echo "-ldl") \
     -o build/Lib/_psycopg.pil
 fi
@@ -424,10 +436,16 @@ if ! (cd "$EXPAT" && sha256sum -c MANIFEST.sha256 --quiet); then
   echo "FATAL: expat vendored tree checksum mismatch ($EXPAT/MANIFEST.sha256)" >&2; exit 1
 fi
 if pil_want build/Lib/pyexpat.pil; then
-  "$CC_" $OPT -shared -fPIC -Isrc -I$EXPAT -DXML_STATIC \
-    src/ext/expat/expat_core.c \
-    $EXPAT/xcs.c $EXPAT/xmlparse.c $EXPAT/xmlrole.c $EXPAT/xmltok.c \
-    -o build/Lib/pyexpat.pil
+  # vendored expat 保持 C 编译（对象复用），插件核按 C++ 链接。
+  mkdir -p build/obj_expat
+  EXPAT_OBJS=""
+  for s in $EXPAT/xcs.c $EXPAT/xmlparse.c $EXPAT/xmlrole.c $EXPAT/xmltok.c; do
+    o="build/obj_expat/$(echo "$s" | tr '/' '_').o"
+    "$CC_" $OPT -fPIC -I$EXPAT -DXML_STATIC -c "$s" -o "$o"
+    EXPAT_OBJS="$EXPAT_OBJS $o"
+  done
+  "$CXX" $PIL_CXXFLAGS -DXML_STATIC -I$EXPAT -shared \
+    src/ext/expat/expat_core.cpp $EXPAT_OBJS -o build/Lib/pyexpat.pil
 fi
 
 # ---- aes-gcm-siv 原生核插件 _aes_gcm_siv.pil（第三方 LINE aes-gcm-siv 1.6.0）----
@@ -448,11 +466,21 @@ if pil_want build/Lib/_aes_gcm_siv.pil; then
     aarch64*|arm64*)  AES_DEFS="$AES_DEFS -DUSE_INTRINSICS -DUSE_NEON"
                       AES_ARCH="-march=armv8-a+crypto" ;;
   esac
-  "$CC_" $OPT -shared -fPIC -std=gnu11 -Isrc -I$AES/include -I$AES/src \
-    -I$AES/src/generic -I$AES/src/x86_64 -I$AES/src/arm64 $AES_DEFS $AES_ARCH \
-    src/ext/aes_gcm_siv/aes_gcm_siv_core.c \
-    $AES/src/aes_gcmsiv.c $AES/src/utils.c \
-    $AES/src/generic/*.c $AES/src/x86_64/*.c $AES/src/arm64/*.c \
+  # 算法底座保持 C 编译（对象复用；-std=gnu11 与上游要求一致），插件核按 C++ 链接。
+  mkdir -p build/obj_aes
+  AES_OBJS=""
+  for s in $AES/src/aes_gcmsiv.c $AES/src/utils.c $AES/src/generic/*.c \
+           $AES/src/x86_64/*.c $AES/src/arm64/*.c; do
+    [ -f "$s" ] || continue
+    o="build/obj_aes/$(echo "$s" | tr '/' '_').o"
+    "$CC_" $OPT -fPIC -std=gnu11 -I$AES/include -I$AES/src \
+      -I$AES/src/generic -I$AES/src/x86_64 -I$AES/src/arm64 $AES_DEFS $AES_ARCH \
+      -c "$s" -o "$o"
+    AES_OBJS="$AES_OBJS $o"
+  done
+  "$CXX" $PIL_CXXFLAGS -I$AES/include -I$AES/src \
+    -I$AES/src/generic -I$AES/src/x86_64 -I$AES/src/arm64 $AES_DEFS -shared \
+    src/ext/aes_gcm_siv/aes_gcm_siv_core.cpp $AES_OBJS \
     -o build/Lib/_aes_gcm_siv.pil
 fi
 

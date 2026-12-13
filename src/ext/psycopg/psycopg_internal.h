@@ -1,10 +1,10 @@
 // psycopg_internal.h — _psycopg.pil 内部共用声明（仅 src/ext/psycopg/*.c 包含）
 // ============================================================================
 // 本插件是上游 psycopg.pq 那一层——libpq 句柄 + 原语。分工（设计见 docs/psycopg驱动设计.md）：
-//   psycopg_core.c    加载器、模块入口、模块级函数（连接/conninfo/转义/ping）、抛错与实参辅助
-//   psycopg_conn.c    PGconn 对象（状态、send/exec、COPY、pipeline、通知队列）
-//   psycopg_result.c  PGresult 对象（含交给 notice_handler 的通知快照）
-//   psycopg_cancel.c  PGcancel / PGcancelConn 对象
+//   psycopg_core.cpp    加载器、模块入口、模块级函数（连接/conninfo/转义/ping）、抛错与实参辅助
+//   psycopg_conn.cpp    PGconn 对象（状态、send/exec、COPY、pipeline、通知队列）
+//   psycopg_result.cpp  PGresult 对象（含交给 notice_handler 的通知快照）
+//   psycopg_cancel.cpp  PGcancel / PGcancelConn 对象
 //
 // 值语义：文本一律 bytes（解码在上层脚本做）；整数即 libpq 的 int/枚举值；"没有数据"返回 None。
 // 错误协议（异常优先，ABI v5 起）：可失败方法直接抛 db.dbapi 已定义的异常。
@@ -21,7 +21,7 @@
 // 插件类型的 type_name 前缀：最后一个 '.' 之后为类名（故 __module__ = db.drivers.psycopg.pq）
 #define PG_TYPE_PREFIX "db.drivers.psycopg.pq."
 
-// ---- 库句柄（psycopg_core.c）----
+// ---- 库句柄（psycopg_core.cpp）----
 extern LibpqApi g_pg;
 extern int g_pg_ok;         // 1 = 库已加载且全部必需符号就绪
 extern int g_pg_version;    // PQlibVersion()（形如 190001）；未加载为 0
@@ -109,7 +109,7 @@ void pg_params_free(PgParams* p);
 // 只有类型没有值的场合（prepare / send_prepare）：types → malloc 的 Oid 数组（None 元素 → 0）
 void pg_types_fill(const pyl_ApiV1* api, pyl_vm* vm, pyl_value types_v, lpq_oid** out, int* out_n);
 
-// ---- conninfo / 转义（psycopg_core.c）----
+// ---- conninfo / 转义（psycopg_core.cpp）----
 // PQconninfoOption 数组 → [(keyword, envvar, compiled, val, label, dispchar, disp_size), ...]
 // （bytes / None）。数组随后 PQconninfoFree。opts 为 NULL 时用 errmsg（PQconninfoParse 的
 // 错误串，归 libpq）抛 OperationalError；errmsg 为 NULL 抛 MemoryError
@@ -167,7 +167,7 @@ typedef struct PgCancelConn {
   lpq_cancel_conn* cc;      // NULL = 已 finish
 } PgCancelConn;
 
-// ---- psycopg_result.c ----
+// ---- psycopg_result.cpp ----
 extern const pyl_obj_hooks PG_RES_HOOKS;
 // 接管 res（NULL → 返回 None）：建普通 PGresult 盒；建盒 OOM 时 PQclear(res)
 pyl_value pg_result_wrap(const pyl_ApiV1* api, pyl_vm* vm, lpq_result* res);
@@ -176,12 +176,12 @@ pyl_value pg_notice_wrap(const pyl_ApiV1* api, pyl_vm* vm, PgNotice* n);
 // 释放一条通知记录及其字段（兼容 void*：兼作 on_fail；容忍 NULL）
 void pg_notice_free(void* n);
 
-// ---- psycopg_conn.c ----
+// ---- psycopg_conn.cpp ----
 extern const pyl_obj_hooks PG_CONN_HOOKS;
 // 接管 conn（NULL → MemoryError）：建 PGconn 盒并挂通知接收器；建盒 OOM 时 PQfinish(conn)
 pyl_value pg_conn_wrap(const pyl_ApiV1* api, pyl_vm* vm, lpq_conn* conn);
 
-// ---- psycopg_cancel.c ----
+// ---- psycopg_cancel.cpp ----
 extern const pyl_obj_hooks PG_CANCEL_HOOKS;
 extern const pyl_obj_hooks PG_CANCEL_CONN_HOOKS;
 pyl_value pg_cancel_wrap(const pyl_ApiV1* api, pyl_vm* vm, lpq_cancel* cancel);
