@@ -16,6 +16,7 @@ build-/
 *.log
 *.log.*
 *.bak
+*.dmp
 # editors
 .vscode/
 .idea/

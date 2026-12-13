@@ -836,7 +836,7 @@ template <class F>
 static void for_each_proto_gc(VM& vm, F&& f) {
   if (!vm.gc.heap) return;
   struct Ctx {
-    F* f;
+    F* f = nullptr;
   } ctx{&f};
   auto cb = [](void* p, GCObject* o) {
     auto* c = static_cast<Ctx*>(p);

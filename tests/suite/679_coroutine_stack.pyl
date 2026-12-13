@@ -1,4 +1,7 @@
-# 679_coroutine_stack — P1-4：挂起协程栈收缩 + 无幼年引用的挂起协程跳扫
+# 679_coroutine_stack — P1-4：挂起协程栈收缩 + 挂起协程跳扫
+# Phase 1（mm::Heap 年轻代 no-move）说明：存活对象不做复制晋升，已启动协程的栈里可能长期
+# 持有幼年对象（不会被晋升成老年代），这类协程不跳扫；从未启动的挂起协程栈为空，
+# 首轮扫描后 may_young=0，后续回收可跳扫（co_skipped 递增）。gen_* 等小字段每轮照扫。
 import gc
 
 def rec(n):

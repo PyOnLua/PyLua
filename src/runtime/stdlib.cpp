@@ -794,7 +794,12 @@ static Value sy_getsizeof(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value v = vm.co->stack[args_base];
   if (!v_is_ptr(v)) return pyl_int(vm, 8);
   GCObject* o = v_ptr(v);
-  int64_t sz = o->size;
+  // 字符串族按逻辑长度报大小：分配尺寸会按 8 字节对齐，短串（''/'abc'）会得到同一数字，
+  // 违背 getsizeof 的单调语义。
+  int64_t sz;
+  if (o->tt == T_STR) sz = (int64_t)sizeof(Str) + (int64_t)((Str*)o)->len + 1;
+  else if (o->tt == T_BYTES) sz = (int64_t)sizeof(Bytes) + (int64_t)((Bytes*)o)->len;
+  else sz = o->size;
   if (o->tt == T_LIST) sz += (int64_t)((List*)o)->cap * (int64_t)sizeof(Value);
   else if (o->tt == T_DICT) {
     Dict* d = (Dict*)o;
@@ -2142,15 +2147,21 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
   dict_set_str(vm, d, pyl_str_c(vm, "payload_peak"), pyl_int(vm, (int64_t)g.payload_peak));
   dict_set_str(vm, d, pyl_str_c(vm, "objects"), pyl_int(vm, cnt.total));
   dict_set_str(vm, d, pyl_str_c(vm, "young_used"), pyl_int(vm, (int64_t)hs.young_used));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_cap"), pyl_int(vm, (int64_t)hs.young_capacity));
+  // young_cap：配置预算（requested 优先）；kernel 实际 Immix 容量另见 young_cap_effective。
+  dict_set_str(vm, d, pyl_str_c(vm, "young_cap"),
+               pyl_int(vm, (int64_t)(g.young_target ? g.young_target : hs.young_capacity)));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_cap_effective"),
+               pyl_int(vm, (int64_t)hs.young_capacity));
   dict_set_str(vm, d, pyl_str_c(vm, "young_objects"), pyl_int(vm, cnt.young));
   dict_set_str(vm, d, pyl_str_c(vm, "young_requested"),
                pyl_int(vm, (int64_t)(g.young_target ? g.young_target : g.minor_threshold)));
   dict_set_str(vm, d, pyl_str_c(vm, "young_peak"), pyl_int(vm, (int64_t)hs.young_capacity));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_auto"), VAL_FALSE);
-  dict_set_str(vm, d, pyl_str_c(vm, "resize_status"), v_ptrv(pyl_str_c(vm, "idle")));
-  dict_set_str(vm, d, pyl_str_c(vm, "last_resize_reason"), v_ptrv(pyl_str_c(vm, "none")));
-  dict_set_str(vm, d, pyl_str_c(vm, "resize_count"), pyl_int(vm, 0));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_auto"), g.young_auto ? VAL_TRUE : VAL_FALSE);
+  dict_set_str(vm, d, pyl_str_c(vm, "resize_status"),
+               v_ptrv(pyl_str_c(vm, gc_resize_status_str(g.resize_status))));
+  dict_set_str(vm, d, pyl_str_c(vm, "last_resize_reason"),
+               v_ptrv(pyl_str_c(vm, gc_resize_reason_str(g.resize_reason))));
+  dict_set_str(vm, d, pyl_str_c(vm, "resize_count"), pyl_int(vm, g.resize_count));
   dict_set_str(vm, d, pyl_str_c(vm, "survivor_bytes"), pyl_int(vm, (int64_t)hs.promoted_bytes));
   dict_set_str(vm, d, pyl_str_c(vm, "old_bytes"), pyl_int(vm, (int64_t)hs.old_bytes));
   dict_set_str(vm, d, pyl_str_c(vm, "old_limit"), pyl_int(vm, (int64_t)g.old_limit_bytes));
@@ -2172,8 +2183,8 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
     dict_set_str(vm, d, pyl_str_c(vm, "pool_outstanding"), pyl_int(vm, pool_out));
     dict_set_str(vm, d, pyl_str_c(vm, "pool_slabs"), pyl_int(vm, pool_slabs));
   }
-  dict_set_str(vm, d, pyl_str_c(vm, "co_scanned"), pyl_int(vm, 0));
-  dict_set_str(vm, d, pyl_str_c(vm, "co_skipped"), pyl_int(vm, 0));
+  dict_set_str(vm, d, pyl_str_c(vm, "co_scanned"), pyl_int(vm, g.co_scanned));
+  dict_set_str(vm, d, pyl_str_c(vm, "co_skipped"), pyl_int(vm, g.co_skipped));
   {
     size_t co_bytes = 0;
     for (uint32_t i = 0; i < g.co_roots_n; i++) {
@@ -2269,7 +2280,7 @@ static Value gc_set_young(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value gc_get_young(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)args_base; (void)nargs;
-  return pyl_int(vm, (int64_t)vm.gc.young_cap);
+  return pyl_int(vm, (int64_t)pyl_gc_get_young(vm));
 }
 static Value gc_set_young_fill(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "set_young_fill() missing required argument");
@@ -2336,8 +2347,8 @@ static Value gc_set_young_auto(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 static Value gc_get_young_auto(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)args_base; (void)nargs; (void)vm;
-  return VAL_FALSE;
+  (void)args_base; (void)nargs;
+  return vm.gc.young_auto ? VAL_TRUE : VAL_FALSE;  // 占位：自动调参已退役，写入原样读回
 }
 
 // ============================================================

@@ -751,6 +751,15 @@ void Heap::collect_minor(bool promote_all, bool no_move) {
 
   // 2) 精确根 + 记忆集。
   trace_roots();
+  // 老→幼边兜底登记：结构边（类 dict/mro、模块 globals 等）不保证经过写屏障，
+  // 半建对象也可能在屏障建立前就持有幼年子对象。按 OBJ_REMEMBERED 去重，
+  // 老年代清扫会把幸存者位清掉，因此每个 major 后只需重登一次。
+  for (GCObject* o = old_.head(); o; o = o->next) {
+    if (!(o->marked & OBJ_REMEMBERED)) {
+      o->marked |= OBJ_REMEMBERED;
+      push_or_abort(remembered_, o);
+    }
+  }
   trace_remembered();
   propagate();
 
@@ -765,8 +774,10 @@ void Heap::collect_minor(bool promote_all, bool no_move) {
   }
 
   // 4) 弱引用 / 清扫（带回调的 referent 已被置灰：先传播再扫）。
-  process_weak_slots();
-  propagate();
+  while (!weak_slots_.empty()) {
+    process_weak_slots();
+    propagate();
+  }
   young_.sweep(*this);
 
   // 5) 晋升到老年代的对象：清掉本轮颜色/运行时位，回白并置 OLD。
@@ -827,9 +838,20 @@ void Heap::atomic_finish() {
   // 可达子图已全部标黑后翻白：此后 current_white 才是本轮死色。
   current_white_ ^= 1;
 
-  process_weak_slots();
+  // ① 先判死清弱引用：此刻尚未复活任何终结器，语义已死的协程/实例的弱引用按 CPython
+  //    口径立即清空（否则挂起生成器因"待执行 finally"被复活，weakref 会晚一轮）。
+  while (!weak_slots_.empty()) {
+    process_weak_slots();
+    propagate();
+  }
+  // ② 终结器复活：复活子图里的 weakref 要先被遍历登记（334：复活实例子图内的弱槽必须
+  //    在其 referent 被清扫前清空），再跑一轮弱处理收敛。
   resurrect_old_finalizers();
   propagate();
+  while (!weak_slots_.empty()) {
+    process_weak_slots();
+    propagate();
+  }
   filter_remembered();
 
   // 原子收尾完成后进入可续扫：head_ 摘到待扫链，新分配只进 head_。
@@ -855,6 +877,13 @@ bool Heap::major_step(size_t budget_bytes) {
   if (phase_ == Phase::MajorSweep) {
     if (old_.sweep_step(*this, budget_bytes)) return true;
     old_.finish_sweep();
+    // major 期间 young 只被染色、不被清扫（禁搬基线：存活 young 原址保留）。必须复位
+    // young 颜色：否则下一轮 no-move minor 的 mark_object 遇到陈旧 BLACK 会早退，
+    // 漏标 major 之后新增的子对象，sweep 后留下悬垂引用。
+    young_.clear_marks(current_white_);
+    // 清扫已把幸存老对象的 OBJ_REMEMBERED 位清掉：旧记忆集向量作废，下一轮 minor
+    // 按需重新登记（否则向量只增不减，回收代价随回收次数线性增长）。
+    remembered_.clear();
     phase_ = Phase::Idle;
     in_gc_ = false;
     ++major_count_;

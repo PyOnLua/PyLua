@@ -208,6 +208,7 @@ class Heap {
   void set_max_blocks(uint32_t n) noexcept { young_.set_max_blocks(n); }
   [[nodiscard]] size_t young_used() const noexcept { return young_.used_bytes(); }
   [[nodiscard]] size_t old_bytes() const noexcept { return old_.bytes(); }
+  [[nodiscard]] size_t remembered_count() const noexcept { return remembered_.size(); }
   [[nodiscard]] bool has_pending_finalizers() const noexcept { return !final_queue_.empty(); }
 
   // 不跑终结器地释放全部对象/载荷/空间（VM 销毁顺序：先于 strtab/uid 表拆除）。

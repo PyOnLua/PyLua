@@ -547,8 +547,8 @@ struct Coroutine {
   // 生成器懒启动
   Value gen_func; List* gen_args;
   uint8_t stack_os;   // 1 = 栈为 OS 预留虚拟地址段（永不搬移；增长=commit，不 translate）
-  // P1-4：上次弱枚举扫描后是否仍可能持有幼年引用（栈/roots/gen_* 字段）。仅对
-  // SUSPENDED/CO_NEW 生效：resume 置 1，minor 扫描后按扫描结果清零；运行中的协程永不跳扫。
+  // P1-4：挂起协程栈是否需要重扫（minor 期）。仅对 SUSPENDED/CO_NEW 生效：
+  // resume 置 1，minor 栈扫描后按扫描结果清零；gen_*/roots 等小字段每轮照扫，不作判据。
   uint8_t may_young;
 };
 
@@ -710,12 +710,20 @@ struct GC {
   uint32_t major_min_minors;     // 默认 16
   size_t major_min_bytes;        // 默认 1 MiB
   uint32_t stepmul_pct;          // 增量 major 步进预算倍率
-  uint32_t minor_frac_pct;       // 兼容字段（阈值下限）
+  uint32_t minor_frac_pct;       // minor 触发线 = total_bytes * pct%（下限 256KiB）
   uint32_t minor_count;          // 累计 minor 次数
   uint32_t major_count;          // 累计 major 次数
   uint32_t minor_since_major;    // 上次 major 之后的 minor 次数
+  uint32_t co_scanned;           // 协程栈扫描次数（诊断）
+  uint32_t co_skipped;           // 挂起且无幼年引用的协程跳扫次数（诊断）
   uint8_t phase;                 // 镜像 Heap::Phase：0 Idle / 1 Minor / 2 Prop / 3 Atomic / 4 Sweep
   size_t step_debt;              // 增量 major 分配债
+  // young 配置面（mm::Heap 固定 Immix 容量，运行时只能限制增长上限；
+  // requested/effective 分开暴露，auto 已退役但保留占位字段）
+  uint8_t young_auto;            // 占位：自动调参已退役（写入后原样读回）
+  uint8_t resize_status;         // GcResizeStatus
+  uint8_t resize_reason;         // GcResizeReason
+  uint32_t resize_count;         // 手动配置生效次数
   // ================= 开关 / 错误 / 根 =================
   uint8_t freeze;                // >0：编译期/临界段禁 GC
   uint8_t user_pause;            // gc.disable 嵌套计数
@@ -1010,6 +1018,20 @@ inline bool gc_due(VM& vm) {
   if (g.major_min_minors && g.minor_since_major >= g.major_min_minors &&
       g.old_bytes >= g.major_min_bytes)
     return true;
+  // major 增长快判（2× 近似；精确 growth_pct 在 gc_check 里按 __int128 复算）。
+  // 必须读 Heap 实时字节：g.total_bytes/old_bytes 只在 gc_check 内刷新，作为门控依据
+  // 会形成"不回收→不刷新→不触发"的死锁（老年代大对象/字符串增长尤其明显）。
+  // 首次检查（基线未建立）用当前量建档，避免启动期任何分配都命中 2×0。
+  {
+    const size_t cur = g.heap->young_used() + g.heap->old_bytes() + g.payload_bytes;
+    const size_t live = g.live_bytes_last_major + g.live_payload_last_major;
+    if (live == 0) {
+      g.live_bytes_last_major = cur;
+      g.live_payload_last_major = g.payload_bytes;
+    } else if (cur > live && (cur - live) > live) {
+      return true;
+    }
+  }
   return false;
 }
 // 显式 safepoint：解释器重入/分配 handler 尾部（gc_safepoint_blocked）、回边 poll、

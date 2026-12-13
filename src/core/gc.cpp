@@ -57,6 +57,7 @@ static inline void mark_obj_gray(VM& vm, GCObject* o) {
 
 static void gc_ensure_registry();
 static bool weak_pending_push(VM& vm, Value cb, Value ref);
+static void gc_shrink_suspended_stacks(VM& vm);
 
 
 // ===== 稳定身份 uid 侧表 =====
@@ -470,6 +471,62 @@ static void gc_trav_coroutine(VM& vm, GCObject* o) {
   gc_mark_value(vm, &co->yield_value);
   gc_mark_value(vm, &co->pending_exc);
 }
+
+// minor 的挂起协程重扫（旧 gc_rescan_coroutines 同型）：
+//  - 协程对象是非移动类型（出生即老年代），minor 不遍历 OLD 对象，因此其栈里的幼年引用
+//    只能靠这里显式重扫，否则会被本轮 young sweep 回收成悬垂。
+//  - 挂起且上次扫描后无幼年引用（may_young==0）时跳扫并计入 co_skipped；
+//    运行中/可达性变化不回写，避免把仍持幼年对象的状态清成 0。
+static void gc_rescan_coroutines_minor(VM& vm) {
+  GC& g = vm.gc;
+  if (!g.heap || g.heap->phase() != mm::Heap::Phase::MinorMark) return;
+  auto scan_slot = [&](Value* slot, bool* young) {
+    if (!slot) return;
+    Value v = *slot;
+    if (v_is_ptr(v)) {
+      GCObject* o = v_ptr(v);
+      if (o && g.heap->is_young(o)) *young = true;
+    }
+    gc_mark_value(vm, slot);
+  };
+  for (uint32_t i = 0; i < g.co_roots_n; i++) {
+    Coroutine* co = (Coroutine*)g.co_roots[i];
+    if (!co || co == &vm.main_co) continue;
+    if (co->status == CO_DEAD) continue;
+    const bool parked = co->status == CO_SUSPENDED || co->status == CO_NEW;
+    bool young = false;
+    // 跳扫只针对"大块且稳定"的栈：挂起且上次扫描确认栈内无幼年引用时不再重扫。
+    // gen_*/roots 等小字段每轮照扫（它们可能长期指向幼年对象，不能作为跳扫判据）。
+    if (parked && co != vm.co && !co->may_young) {
+      ++g.co_skipped;
+    } else {
+      for (uint32_t k = 0; k < co->stack_top && k < co->stacksize; k++)
+        scan_slot(&co->stack[k], &young);
+      ++g.co_scanned;
+      if (parked && co != vm.co) co->may_young = young ? 1 : 0;
+    }
+    for (CallInfo* c = co->base_ci.next; c; c = c->next)
+      if (ci_init_ret(c)) scan_slot(&c->init_self, &young);
+    for (uint32_t k = 0; k < co->roots_n && k < co->roots_cap; k++)
+      scan_slot(&co->roots[k], &young);
+    scan_slot(&co->gen_func, &young);
+    scan_slot(&co->resume_arg, &young);
+    scan_slot(&co->yield_value, &young);
+    scan_slot(&co->pending_exc, &young);
+    if (co->gen_args) gc_mark_obj(vm, &co->gen_args);
+  }
+}
+
+// 挂起协程栈收缩（Lua luaD_shrinkstack 同型；只动非运行协程）。
+static void gc_shrink_suspended_stacks(VM& vm) {
+  GC& g = vm.gc;
+  for (uint32_t i = 0; i < g.co_roots_n; i++) {
+    Coroutine* co = (Coroutine*)g.co_roots[i];
+    if (!co || co == vm.co || co == &vm.main_co) continue;
+    if (co->status != CO_SUSPENDED && co->status != CO_NEW) continue;
+    stack_shrink_memory(vm, co);
+  }
+}
 static void gc_trav_iter(VM& vm, GCObject* o) { gc_mark_value(vm, &((Iter*)o)->src); }
 // 惰性原生迭代器：fn/sentinel/its[] 全是 Value——逐个挂根
 static void gc_trav_natiter(VM& vm, GCObject* o) {
@@ -639,6 +696,8 @@ static void gc_mark_roots(VM& vm, bool minor) {
     if (ci_init_ret(c)) gc_mark_value(vm, &c->init_self);
     gc_mark_obj(vm, &c->proto);  // 主协程活动帧的执行中 Proto
   }
+  // minor：挂起协程栈重扫/跳扫（协程对象为非移动 OLD，minor 不遍历它）。
+  gc_rescan_coroutines_minor(vm);
   // ============ 运行链显式根============
   // vm.co 与 co->prev 恢复链此前不是任何 GC 边（rf.caller 是 C 栈局部、prev 不入trav）
   if (vm.co && vm.co != &vm.main_co) {
@@ -1053,6 +1112,13 @@ static void gc_free_monitor(VM& vm, GCObject* o) {
 // T_FUNCTION/T_TYPE：upvals/mro 数组内联于对象尾部，不单独释放（gc_free_none）
 static void gc_free_coroutine(VM& vm, GCObject* o) {
   Coroutine* co = (Coroutine*)o;
+  // 从协程根表摘除：sweep 后条目若悬垂，下一轮 gc_mark_roots/统计会解引用已释放内存。
+  for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
+    if (vm.gc.co_roots[i] == o) {
+      vm.gc.co_roots[i] = vm.gc.co_roots[--vm.gc.co_roots_n];
+      break;
+    }
+  }
   // 调试帧缓存：协程回收前把挂在它 CallInfo 上的帧移出缓存并失效（FrameObj 不保活 co，
   // 故此处可被回收；避免缓存持有已释放 ci 的帧对象）。清扫窗口用不 rehash 的变体：
   // 此处可能正处在 sweep_young 中，任何 OOM longjmp 都会留下损坏的 GC 状态。
@@ -1240,20 +1306,20 @@ static void gc_drain_queue(VM& vm, Value** queue, uint32_t* qn, uint32_t* qcap, 
   // 窗外先备好栈容量：栈只增不减，备好后窗内每轮 pcall 调用帧恒走快路径
   stack_ensure(vm, vm.co, vm.co->stack_top + 2);
   struct FreezeGuard {
-    GC& g;
-    explicit FreezeGuard(GC& g_) : g(g_) { g.freeze++; }
-    ~FreezeGuard() { if (g.freeze) g.freeze--; }
+    uint8_t* freeze = nullptr;
+    explicit FreezeGuard(GC& g_) : freeze(&g_.freeze) { ++*freeze; }
+    ~FreezeGuard() { if (*freeze) --*freeze; }
     FreezeGuard(const FreezeGuard&) = delete;
     FreezeGuard& operator=(const FreezeGuard&) = delete;
   } fg(vm.gc);
   uint32_t n = *qn;
   Value* q = *queue;
   struct QGuard {
-    VM& vm;
-    Value* p;
-    QGuard(VM& v, Value* q) : vm(v), p(q) {}
+    VM* vmp = nullptr;
+    Value* p = nullptr;
+    QGuard(VM& v, Value* q) : vmp(&v), p(q) {}
     ~QGuard() {
-      if (p) vm.alloc_fn(vm.alloc_ud, p, 0, 0);
+      if (p) vmp->alloc_fn(vmp->alloc_ud, p, 0, 0);
     }
     QGuard(const QGuard&) = delete;
     QGuard& operator=(const QGuard&) = delete;
@@ -1263,6 +1329,7 @@ static void gc_drain_queue(VM& vm, Value** queue, uint32_t* qn, uint32_t* qcap, 
   *qcap = 0;
   for (uint32_t i = 0; i < n; i++) body(vm, q, i);
   vm.alloc_fn(vm.alloc_ud, q, 0, 0);
+  q = nullptr;
   qg.p = nullptr;
 }
 
@@ -1576,7 +1643,7 @@ static void gc_sync_stats(VM& vm) {
   g.young_bytes = s.young_used;
   g.young_cap = s.young_capacity;
   g.old_bytes = s.old_bytes;
-  g.total_bytes = s.young_used + s.old_bytes + g.payload_bytes;
+  g.total_bytes = s.young_used + s.old_bytes;  // 对象字节（载荷另计：payload_bytes）
   g.minor_count = s.minor_count;
   g.major_count = s.major_count;
   g.step_debt = g.heap->step_debt();
@@ -1593,25 +1660,30 @@ void gc_update_thresholds(VM& vm) {
   GC& g = vm.gc;
   if (!g.heap) return;
   gc_sync_stats(vm);
-  if (g.young_target) {
-    g.minor_threshold = g.young_target;
-  } else if (g.minor_threshold == 0) {
-    g.minor_threshold = 256u * 1024u;
+  // minor 触发线（旧口径）：total_bytes × minor_frac_pct%（下限 256 KiB）。
+  // 禁搬基线不晋升：存活 young 会留在年轻代，阈值必须高于 2×存活量，否则“刚收完仍超线”
+  // 会让每个安全点都重跑 minor（boom 类长活集用例退化为死循环）。
+  {
+    uint32_t pct = g.minor_frac_pct ? g.minor_frac_pct : 25;
+    size_t live_floor = g.young_used * 2;
+    size_t th = g.total_bytes / 100u * pct;
+    if (th < live_floor) th = live_floor;
+    if (th < 256u * 1024u) th = 256u * 1024u;
+    g.minor_threshold = th;
   }
-  if (g.minor_threshold < 64u * 1024u) g.minor_threshold = 64u * 1024u;
   g.heap->set_minor_threshold(g.minor_threshold);
   g.young_trigger =
       g.young_cap ? (g.young_cap * (g.young_fill_pct ? g.young_fill_pct : 90u)) / 100u : 0;
-  if (g.payload_trigger == 0) {
-    g.payload_trigger =
-        g.live_payload_last_major > (1u << 20) ? g.live_payload_last_major * 2 : (1u << 20);
+  if (g.young_trigger < g.minor_threshold) g.young_trigger = g.minor_threshold;
+  // payload 触发线（旧口径）：以外置载荷当前量为基（+pct%），随每次阈值重算滚动；
+  // 固定 1 MiB 会让大载荷程序每个安全点都判定到期。
+  {
+    uint32_t pct = g.minor_frac_pct ? g.minor_frac_pct : 25;
+    uint64_t pt = (uint64_t)g.payload_bytes + (uint64_t)g.payload_bytes * pct / 100u;
+    if (pt < 1024u * 1024u) pt = 1024u * 1024u;
+    g.payload_trigger = (size_t)pt;
   }
-  if (g.old_limit_bytes == 0) {
-    const size_t base = g.live_bytes_last_major ? g.live_bytes_last_major * 2 : 0;
-    g.old_limit_bytes = base > (8u << 20) ? base : (8u << 20);
-  }
-  g.old_limit_armed = 1;
-  g.live_payload_last_major = g.payload_bytes;
+  // old_limit 只由用户/env 设置（0=不启用该触发线）；armed 由 gc_check 的命中/回落逻辑维护。
 }
 
 static void gc_note_major_end(VM& vm) {
@@ -1619,43 +1691,36 @@ static void gc_note_major_end(VM& vm) {
   g.minor_since_major = 0;
   g.heap->reset_step_debt();
   gc_sync_stats(vm);
-  g.live_bytes_last_major = g.old_bytes;
+  // 基线必须含年轻代存活量（与 minor 收尾同口径）：只记老年代会让"major 刚结束"就被
+  // 增长判据误判成 2× 超限，进而在每个安全点反复触发全量回收。
+  g.live_bytes_last_major = g.total_bytes;
   g.live_payload_last_major = g.payload_bytes;
-  // 老年代增长策略：每次 full 后按 growth 放宽软上限（下限 8 MiB）。
-  if (g.major_growth_pct) {
-    size_t next = g.old_bytes * g.major_growth_pct / 100u;
-    if (next < (8u << 20)) next = (8u << 20);
-    g.old_limit_bytes = next;
-  }
-  g.old_limit_armed = 1;
 }
 
 void gc_minor(VM& vm) {
   GC& g = vm.gc;
   if (!g.heap || g.freeze || g.user_pause) return;
   if (!g.del_str && !g.oom_pending) g.del_str = pyl_str_c(vm, "__del__");
-  const bool no_move = (g.move_freeze != 0) || (g.exec_depth > 1);
-  g.heap->collect_minor(false, no_move);
+  // Phase 1 基线：Immix 年轻代只做原址 mark-sweep（禁搬），搬迁待 traverse 全面接入
+  // SlotVisitor 后再启用（见 gc_trav_* 的 Phase 2 注释）。
+  g.heap->collect_minor(false, /*no_move=*/true);
   gc_bump_addr_epoch(vm);
   gc_sync_stats(vm);
-  // 自适应 minor 阈值：至少 2×本轮年轻代存活，避免“收完仍超阈值 → 下个安全点再收”的抖动。
-  {
-    size_t t = g.heap->young_used() * 2;
-    if (t < 256u * 1024u) t = 256u * 1024u;
-    g.minor_threshold = t;
-    g.heap->set_minor_threshold(t);
-  }
+  // 增长基线随每次回收刷新（旧口径：grows 判据比较"上次回收后的存活量"）。
+  g.live_bytes_last_major = g.total_bytes;
+  g.live_payload_last_major = g.payload_bytes;
   gc_update_thresholds(vm);
   gc_drain_weak_callbacks(vm);
   gc_pool_sweep(vm);
+  gc_shrink_suspended_stacks(vm);
 }
 
 void gc_full(VM& vm) {
   GC& g = vm.gc;
-  if (!g.heap || g.freeze || g.user_pause) return;
+  // 显式 gc.collect() 不受 gc.disable 影响（CPython 口径）；只认编译期/临界段冻结。
+  if (!g.heap || g.freeze) return;
   if (!g.del_str && !g.oom_pending) g.del_str = pyl_str_c(vm, "__del__");
-  const bool no_move = (g.move_freeze != 0) || (g.exec_depth > 1);
-  if (g.heap->phase() == mm::Heap::Phase::Idle) g.heap->start_major(no_move);
+  if (g.heap->phase() == mm::Heap::Phase::Idle) g.heap->start_major(/*no_move=*/true);
   while (g.heap->major_step(SIZE_MAX)) {
   }
   gc_bump_addr_epoch(vm);
@@ -1663,6 +1728,7 @@ void gc_full(VM& vm) {
   gc_note_major_end(vm);
   gc_drain_weak_callbacks(vm);
   gc_pool_sweep(vm);
+  gc_shrink_suspended_stacks(vm);
 }
 
 void gc_check(VM& vm) {
@@ -1670,6 +1736,7 @@ void gc_check(VM& vm) {
   if (!g.heap || g.freeze || g.user_pause) return;
   if (!g.del_str && !g.oom_pending) g.del_str = pyl_str_c(vm, "__del__");
   mm::Heap& h = *g.heap;
+  gc_sync_stats(vm);  // 判据用实时字节（gc_due 门控只看 Heap 实时值）
 
   if (h.major_active()) {
     const size_t budget = g.step_debt ? g.step_debt : (256u * 1024u);
@@ -1686,15 +1753,32 @@ void gc_check(VM& vm) {
     return;
   }
 
+  // 老年代软上限：命中后 disarm，回落到 7/8 以下再 arm——避免"刚收完仍超限"
+  // 在每个安全点反复触发全量回收。
+  if (g.old_limit_bytes) {
+    const size_t rearm = g.old_limit_bytes - g.old_limit_bytes / 8u;
+    if (!g.old_limit_armed && g.old_bytes <= rearm) g.old_limit_armed = 1;
+  }
+  // major 判据（旧口径）：软上限命中，或 (总字节+载荷) 相对上次 major 存活量增长超过 growth%。
+  const bool over_limit =
+      g.old_limit_bytes && g.old_limit_armed &&
+      (g.old_bytes >= g.old_limit_bytes || h.old_bytes() >= g.old_limit_bytes);
+  const uint32_t gp = g.major_growth_pct ? g.major_growth_pct : 200;
+  const size_t base_live = g.live_bytes_last_major + g.live_payload_last_major;
+  // 基线未建立（首次回收前）不做增长判定：否则任何分配都会命中 2×0。
+  const bool grows =
+      base_live != 0 &&
+      (__int128)(g.total_bytes + g.payload_bytes) * 100 > (__int128)base_live * gp;
   const bool major_due =
-      (g.old_limit_bytes && g.old_limit_armed &&
-       (g.old_bytes >= g.old_limit_bytes || h.old_bytes() >= g.old_limit_bytes)) ||
+      over_limit ||
+      grows ||
       (g.major_min_minors && g.minor_since_major >= g.major_min_minors &&
-       g.old_bytes >= g.major_min_bytes);
+       g.total_bytes >= g.major_min_bytes);
   if (major_due) {
-    if (g.old_limit_bytes && g.old_limit_armed &&
-        (g.old_bytes >= g.old_limit_bytes || h.old_bytes() >= g.old_limit_bytes))
+    if (over_limit) {
       ++g.old_limit_hits;
+      g.old_limit_armed = 0;  // 等回落到 7/8 以下再启用（同上，防抖）
+    }
     // Phase 1 稳定性：增量步进先降级为 STW 全量；增量状态机已在内核中，
     // tests/suite 全绿后再切回分步（gc_check 的 major_active 分支）。
     gc_full(vm);
@@ -1702,9 +1786,18 @@ void gc_check(VM& vm) {
     gc_sync_stats(vm);
     gc_update_thresholds(vm);
     return;
-  } else {
+  }
+  // 只有确实到期才做 minor（gc_check 也会被 finalizer/弱回调/payload 等条件唤醒；
+  // 无条件 minor 会让长活集程序在每个安全点全量标一遍，退化为二次方）。
+  const bool minor_due =
+      h.young_used() > g.minor_threshold ||
+      (g.young_trigger && h.young_used() >= g.young_trigger) ||
+      g.payload_bytes > g.payload_trigger;
+  if (minor_due) {
     gc_minor(vm);
     ++g.minor_since_major;
+  } else {
+    gc_drain_weak_callbacks(vm);
   }
   gc_sync_stats(vm);
   gc_update_thresholds(vm);
@@ -1789,16 +1882,28 @@ bool pyl_gc_set_young(VM& vm, size_t bytes) {
   GC& g = vm.gc;
   g.young_target = bytes;
   if (bytes == 0) {
-    g.minor_threshold = 64u * 1024u;
+    // 0 = 交回内核默认（Immix 初始 8 Block）。
+    if (g.heap) g.heap->set_max_blocks(4096);
   } else {
-    g.minor_threshold = bytes;
-    if (g.heap) g.heap->set_max_blocks((uint32_t)(bytes / 32768u));
+    // Immix 容量不能在线回收已分配 Block：这里只能限制后续增长上限；
+    // 统计以 requested（young_target）作为生效预算暴露。
+    if (g.heap) {
+      uint32_t blocks = (uint32_t)(bytes / 32768u);
+      if (blocks == 0) blocks = 1;
+      if (blocks > 4096u) blocks = 4096u;
+      g.heap->set_max_blocks(blocks);
+    }
   }
+  g.resize_status = GCRS_APPLIED;
+  g.resize_reason = bytes ? GCRR_MANUAL : GCRR_OFF;
+  ++g.resize_count;
   gc_update_thresholds(vm);
   return true;
 }
 
 size_t pyl_gc_get_young(const VM& vm) {
+  // requested 优先（软配置口径：请求值原样回读；实际 Immix 容量见 stats young_cap_effective）。
+  if (vm.gc.young_target) return vm.gc.young_target;
   return vm.gc.young_cap ? vm.gc.young_cap : vm.gc.young_target;
 }
 
@@ -1835,7 +1940,8 @@ void pyl_gc_get_major_policy(const VM& vm, uint32_t* growth_pct, uint32_t* min_m
   if (min_bytes) *min_bytes = vm.gc.major_min_bytes;
 }
 
-void pyl_gc_set_young_auto(VM& vm, bool on) { (void)vm; (void)on; }
+// 自动调参已退役（mm::Heap 固定 Immix 语义）；保留占位：写入原样读回，不改变回收行为。
+void pyl_gc_set_young_auto(VM& vm, bool on) { vm.gc.young_auto = on ? 1 : 0; }
 
 // 显式 safepoint / pyl_gc_poll 的入口在 pyl.h 内联（gc_due 门控）；此处只保留 native 轮询语义。
 void pyl_gc_poll(VM& vm) {
@@ -1900,7 +2006,12 @@ void gc_heap_create(VM& vm, size_t immix_chunk_bytes) {
   //（旧内核的保守扫描只作兜底，且会把陈旧裸指针钉成活口，weakref/__del__ 被延迟）。
   cfg.conservative_stack = false;
   // 自定义分配器/池关闭/故障注入：每次对象分配都必须经过 alloc_fn（旧契约）。
-  cfg.disable_young = true;
+  // 年轻代启用（Immix），但引擎侧收集统一传 no_move=true：非移动类型直接老年代，
+  // 可移动类型的 minor 为本轮原址 mark-sweep。搬迁（Phase 2）待 traverse 全面接入
+  // SlotVisitor 后启用。
+  // 自定义分配器/池关闭/故障注入（pool_off）：契约要求每次对象分配都经 alloc_fn，
+  // 此时关闭年轻代（Immix 预分配块会绕过分配器 → 故障注入/OOM 用例失真）。
+  cfg.disable_young = vm.gc.pool_off != 0;
   // 引擎契约：Value 局部必须显式挂根；解包陈旧 Value 会钉住死对象（674 回归）。
   cfg.conservative_unpack_values = false;
   mm::Allocator alloc;
