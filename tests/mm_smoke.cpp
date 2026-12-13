@@ -162,7 +162,7 @@ int main() {
     heap.collect_full();
     assert(v_is_ptr(root.value()));
     auto* top = static_cast<Box*>(v_ptr(root.value()));
-    assert((top->marked & HB_OLD) != 0);
+    assert(hb_is_old(top));
     assert(v_is_ptr(top->child));
     std::printf("full ok: %p\n", static_cast<void*>(top));
   }
@@ -465,6 +465,255 @@ int main() {
     heap.collect_minor(false);
     assert(hb_is_old(v_ptr(root.value())));
     std::printf("promote_after=3 ok\n");
+  }
+
+  // 18) 增量 major：三色 + epoch + 分步推进（PROPAGATE → ATOMIC → SWEEP）。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 64;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+
+    auto* a = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
+    a->child = VAL_NONE;
+    Root<Box> ra(heap, a);
+
+    heap.start_major();
+    assert(heap.phase() == Heap::Phase::MajorPropagate);
+    assert(heap.major_step(SIZE_MAX));                 // propagate → atomic
+    assert(heap.phase() == Heap::Phase::MajorAtomic);
+    assert(heap.major_step(SIZE_MAX));                 // atomic → sweep
+    assert(heap.phase() == Heap::Phase::MajorSweep);
+    assert(!heap.major_step(SIZE_MAX));                // sweep 完成
+    assert(heap.phase() == Heap::Phase::Idle);
+    assert(hb_is_old(v_ptr(ra.value())));
+    std::printf("incremental major stepping ok\n");
+  }
+
+  // 19) 增量 major 的 Steele 写屏障：黑对象在标记期写入白对象 → 白对象被置灰保活。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 64;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+
+    auto* a = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
+    auto* b = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
+    a->child = VAL_NONE;
+    b->child = VAL_NONE;
+    Root<Box> ra(heap, a);
+    Value bv = v_ptrv(b);
+    assert(!heap.is_marked_major(b));
+
+    heap.start_major();
+    heap.major_step(SIZE_MAX);  // a 标黑
+    assert(heap.is_marked_major(a));
+    heap.write_barrier(a, &a->child, bv);  // 黑→白：b 置灰
+    assert(hb_color(b) == OBJ_GRAY || hb_color(b) == OBJ_BLACK);
+    heap.major_step(SIZE_MAX);  // atomic
+    heap.major_step(SIZE_MAX);  // sweep
+    assert(heap.phase() == Heap::Phase::Idle);
+    assert(hb_is_old(b));
+    std::printf("incremental write barrier ok\n");
+  }
+
+  // 20) ATOMIC 根重扫：标记开始后才挂上的根，原子阶段补标并保活。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 64;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+
+    auto* a = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
+    auto* late = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
+    a->child = VAL_NONE;
+    late->child = VAL_NONE;
+    Root<Box> ra(heap, a);
+
+    heap.start_major();
+    heap.major_step(SIZE_MAX);  // propagate a
+    Root<Box> rlate(heap, late);  // 标记开始后新增根
+    heap.major_step(SIZE_MAX);  // atomic 重扫根 → late 标活
+    heap.major_step(SIZE_MAX);  // sweep
+    assert(hb_is_old(late));
+    std::printf("atomic root rescan ok\n");
+  }
+
+  // 21) 增量清扫期新分配：进 head_，不在待扫链，不被误收。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 64;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+
+    auto* a = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
+    a->child = VAL_NONE;
+    Root<Box> ra(heap, a);
+    heap.start_major();
+    heap.major_step(SIZE_MAX);
+    heap.major_step(SIZE_MAX);  // 进入 MajorSweep
+
+    auto* late = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
+    late->child = VAL_NONE;
+    Root<Box> rlate(heap, late);
+    heap.major_step(SIZE_MAX);  // 扫完
+    assert(heap.phase() == Heap::Phase::Idle);
+    assert(hb_is_old(late));
+    std::printf("incremental sweep with allocation ok\n");
+  }
+
+  // 22) try_allocate 不抛：超 u32 size 直接返 nullptr。
+  {
+    Heap heap;
+    heap.register_type(1, td);
+    assert(heap.try_allocate(1, (size_t)0x1'0000'0000ull) == nullptr);
+    assert(heap.try_allocate_old(1, (size_t)0x1'0000'0000ull) == nullptr);
+    std::printf("try_allocate null ok\n");
+  }
+
+  // 23) no_move minor：对象原址保留、垃圾照常回收、子图保活。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 32;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+
+    Root<Box> root(heap, static_cast<Box*>(nullptr));
+    root.set(static_cast<Box*>(v_ptr(make_box(heap, make_box(heap, VAL_NONE)))));
+    const Value before = root.value();
+    auto* dead = static_cast<Box*>(heap.allocate(1, sizeof(Box)));
+    dead->child = VAL_NONE;
+    (void)dead;
+
+    heap.collect_minor(false, /*no_move=*/true);
+    assert(root.value() == before);  // 未搬迁
+    auto* top = static_cast<Box*>(v_ptr(root.value()));
+    assert(v_is_ptr(top->child));
+    std::printf("no-move minor ok\n");
+  }
+
+  // 24) per-object FINALIZABLE + on_finalize 只触发一次。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 32;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    static int fin_n = 0;
+    fin_n = 0;
+    HeapHooks hooks;
+    hooks.on_finalize = [](void*, Value) { ++fin_n; };
+    heap.set_hooks(hooks);
+
+    auto* o = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
+    o->child = VAL_NONE;
+    o->marked |= OBJ_FINALIZABLE;
+    heap.collect_full();
+    assert(fin_n == 1);
+    heap.collect_full();
+    assert(fin_n == 1);  // FINALIZED 防重复
+    std::printf("per-object finalizer ok\n");
+  }
+
+  // 25) 弱槽回调带死值；槽被清空。
+  {
+    struct WBox : GCObject { Value ref; };
+    auto wbox_trav = [](Heap& h, GCObject* o, SlotVisitor&) {
+      h.note_weak_slot(&static_cast<WBox*>(o)->ref);
+    };
+    TypeDescriptor wtd{};
+    wtd.name = "WBox";
+    wtd.traverse = +wbox_trav;
+    wtd.flags = kTypeNonMoving | kTypeWeak;
+
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 32;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    heap.register_type(3, wtd);
+
+    static Value dead_seen = VAL_UNDEF;
+    static int weak_n = 0;
+    weak_n = 0;
+    dead_seen = VAL_UNDEF;
+    HeapHooks hooks;
+    hooks.on_weak_clear = [](void*, Value* slot, Value dead) {
+      ++weak_n;
+      dead_seen = dead;
+      assert(*slot == VAL_NONE);
+    };
+    heap.set_hooks(hooks);
+
+    auto* target = static_cast<Box*>(heap.allocate(1, sizeof(Box)));
+    target->child = VAL_NONE;
+    Value tv = v_ptrv(target);
+    auto* wb = static_cast<WBox*>(heap.allocate_old(3, sizeof(WBox)));
+    wb->ref = tv;
+    Root<WBox> rw(heap, wb);
+
+    heap.collect_minor(false);
+    assert(weak_n == 1);
+    assert(dead_seen == tv);
+    assert(wb->ref == VAL_NONE);
+    std::printf("weak clear with dead value ok\n");
+  }
+
+  // 26) on_object_moved：搬迁回调给 from/to。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 32;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    static int moved_n = 0;
+    static GCObject* moved_from = nullptr;
+    static GCObject* moved_to = nullptr;
+    moved_n = 0;
+    moved_from = moved_to = nullptr;
+    HeapHooks hooks;
+    hooks.on_object_moved = [](void*, GCObject* from, GCObject* to) {
+      ++moved_n;
+      moved_from = from;
+      moved_to = to;
+    };
+    heap.set_hooks(hooks);
+
+    Root<Box> root(heap, static_cast<Box*>(v_ptr(make_box(heap, VAL_NONE))));
+    const GCObject* before = v_ptr(root.value());
+    heap.collect_minor(false);
+    assert(moved_n > 0);
+    assert(moved_from == before);
+    assert(moved_to == v_ptr(root.value()));
+    std::printf("on_object_moved ok\n");
+  }
+
+  // 27) destroy_all：载荷释放、统计归零。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 32;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    (void)make_box(heap, make_box(heap, VAL_NONE));
+    heap.destroy_all();
+    assert(heap.stats().young_capacity == 0);
+    assert(heap.stats().old_bytes == 0);
+    std::printf("destroy_all ok\n");
   }
 
   std::printf("mm smoke: all ok\n");

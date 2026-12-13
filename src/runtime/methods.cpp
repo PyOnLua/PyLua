@@ -3434,6 +3434,7 @@ static Value payload_new(VM& vm, const SlotDesc* sd, uint32_t args_base, int nar
   if (cls == bt) return payload;
   Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
   in->type = cls;
+  gc_note_instance_finalizable(vm, (GCObject*)in);
   in->attrs_version = 0;  // gc_alloc 不清零：字段逐一初始化
   in->attrs = nullptr;
   inst_set_payload(vm, in, payload);  // 扩展块惰性建（内建载荷）

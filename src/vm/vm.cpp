@@ -1452,9 +1452,9 @@ static void stack_translate(VM& vm, Coroutine* co, Value* ns, uint32_t nsz) {
   }
 }
 
-// 旧栈投毒（法证，PYLUA_GC_POISON 门控）
+// 旧栈投毒（法证，PYLUA_GC_POISON 门控）：Heap 迁移后退役。
 static void stack_poison_old(VM& vm, Value* old, uint32_t oldsz) {
-  if (vm.gc.poison) memset(old, 0xDD, (size_t)oldsz * sizeof(Value));
+  (void)vm; (void)old; (void)oldsz;
 }
 
 static void stack_grow(VM& vm, Coroutine* co, uint32_t need) {
@@ -2413,6 +2413,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
       } else {
         Instance* in = (Instance*)gc_alloc_tmp(vm, T_INSTANCE, sizeof(Instance));
         in->type = t;
+        gc_note_instance_finalizable(vm, (GCObject*)in);
         // 实例可能以 OLD 出生（GCS_SWEEP/禁搬窗）而类仍是幼年非搬 Type：补 OLD→幼年屏障
         gc_barrier(vm, (GCObject*)in, v_ptrv(t));
         in->attrs_version = 0;

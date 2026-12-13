@@ -834,10 +834,15 @@ static MonitorState* mon_used(VM& vm, int t) {
 // 遍历必须两链都走——只扫 objects 会让这些 Proto 的局部事件/禁用位被漏算或漏清。
 template <class F>
 static void for_each_proto_gc(VM& vm, F&& f) {
-  for (GCObject* o = vm.gc.objects; o; o = o->next)
-    if (o->tt == T_PROTO) f((Proto*)o);
-  for (GCObject* o = vm.gc.sweep_list; o; o = o->next)
-    if (o->tt == T_PROTO) f((Proto*)o);
+  if (!vm.gc.heap) return;
+  struct Ctx {
+    F* f;
+  } ctx{&f};
+  auto cb = [](void* p, GCObject* o) {
+    auto* c = static_cast<Ctx*>(p);
+    if (o->tt == T_PROTO) (*c->f)(reinterpret_cast<Proto*>(o));
+  };
+  vm.gc.heap->for_each_object(cb, &ctx);
 }
 
 // 重算 active：全局掩码 ∪ 任一 Proto 的局部掩码。保留具体事件位（旧版对局部事件直接置 1，

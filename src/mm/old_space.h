@@ -40,8 +40,15 @@ class OldSpace {
   // 失败返回 nullptr（调用方负责置 MemoryError）。
   [[nodiscard]] GCObject* allocate(TypeTag tt, size_t size);
 
-  // 标记-清扫：保留 HB_MARKED，释放其余对象并归还内存。
+  // 标记-清扫（STW 一步到位；内部由 begin/sweep_step/finish 组合）。
   void sweep(Heap& heap);
+
+  // 增量清扫：begin 把当前链摘下为待扫链，head_ 置空承接新分配；
+  // sweep_step 按预算逐对象保留/释放并重链到 head_；finish 收尾。
+  void begin_sweep();
+  // 返回 true 表示还有待扫对象。
+  bool sweep_step(Heap& heap, size_t budget_bytes);
+  void finish_sweep();
 
   [[nodiscard]] GCObject* head() const noexcept { return head_; }
   [[nodiscard]] size_t bytes() const noexcept { return bytes_; }
@@ -69,6 +76,8 @@ class OldSpace {
 
   Allocator* alloc_ = nullptr;
   GCObject* head_ = nullptr;
+  GCObject* sweep_head_ = nullptr;   // 增量清扫：待扫链（head_ 只承接新分配/幸存者）
+  GCObject* sweep_cursor_ = nullptr;
   size_t bytes_ = 0;
   std::vector<Range> index_;
   bool index_ready_ = false;

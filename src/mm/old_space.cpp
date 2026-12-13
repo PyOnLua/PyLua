@@ -11,9 +11,12 @@ void OldSpace::prepare_conservative_index() noexcept {
   index_.clear();
   index_ready_ = false;
   try {
-    for (GCObject* o = head_; o; o = o->next) {
-      index_.push_back(Range{reinterpret_cast<uintptr_t>(o), o->size, o});
-    }
+    auto add = [&](GCObject* head) {
+      for (GCObject* o = head; o; o = o->next)
+        index_.push_back(Range{reinterpret_cast<uintptr_t>(o), o->size, o});
+    };
+    add(head_);
+    add(sweep_head_);  // 增量清扫期：待扫链也可能被精确定位到
     std::sort(index_.begin(), index_.end(),
               [](const Range& a, const Range& b) { return a.lo < b.lo; });
     index_ready_ = !index_.empty();
@@ -55,52 +58,80 @@ GCObject* OldSpace::allocate(TypeTag tt, size_t size) {
   obj->next = head_;
   obj->size = static_cast<uint32_t>(size);
   obj->tt = tt;
-  obj->marked = static_cast<uint16_t>(HB_OLD | kAgeOld);
+  obj->marked = static_cast<uint16_t>(OBJ_OLD | kAgeOld);
 
   head_ = obj;
   bytes_ += size;
   return obj;
 }
 
-void OldSpace::sweep(Heap& heap) {
-  invalidate_index();  // 清扫会释放对象并可能复用地址：旧区间索引立即作废
+void OldSpace::begin_sweep() {
+  invalidate_index();
+  sweep_head_ = head_;
+  sweep_cursor_ = sweep_head_;
+  head_ = nullptr;
+  bytes_ = 0;  // 重新累计：新分配 + 幸存者
+}
+
+bool OldSpace::sweep_step(Heap& heap, size_t budget_bytes) {
   const TypeDescriptor* types = heap.type_table();
-  GCObject* kept = nullptr;
-  GCObject* obj = head_;
-
-  while (obj) {
-    GCObject* next = obj->next;
+  size_t scanned = 0;
+  while (sweep_cursor_) {
+    if (scanned >= budget_bytes && scanned != 0) break;
+    GCObject* obj = sweep_cursor_;
+    sweep_cursor_ = obj->next;
     obj->next = nullptr;
+    scanned += obj->size;
 
-    if (obj->marked & HB_MARKED) {
-      obj->marked &= static_cast<uint16_t>(~(HB_MARKED | HB_PINNED | HB_FORWARDED));
-      obj->next = kept;
-      kept = obj;
+    if (heap.is_marked_major(obj)) {
+      // 幸存：保留驻留/哈希/终结等标志，复位颜色/运行时位，统一升 OLD。
+      obj->marked &= static_cast<uint16_t>(
+          ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_REMEMBERED |
+            OBJ_COPY_PROMOTE | OBJ_EPOCH_MASK | OBJ_OLD));
+      obj->marked |= static_cast<uint16_t>(heap.current_white() | OBJ_OLD | OBJ_AGE_OLD);
+      obj->next = head_;
+      head_ = obj;
+      bytes_ += obj->size;
     } else {
       const TypeDescriptor& td = types[obj->tt < kTypeCount ? obj->tt : 0];
       if (td.free_payload) td.free_payload(heap, obj);
       const size_t size = obj->size;
-      if (bytes_ >= size) bytes_ -= size;
       alloc_->free(obj, size);
     }
-    obj = next;
   }
-  head_ = kept;
+  return sweep_cursor_ != nullptr;
+}
+
+void OldSpace::finish_sweep() {
+  sweep_head_ = nullptr;
+  sweep_cursor_ = nullptr;
+}
+
+void OldSpace::sweep(Heap& heap) {
+  begin_sweep();
+  while (sweep_step(heap, SIZE_MAX)) {}
+  finish_sweep();
 }
 
 void OldSpace::destroy(Heap& heap) {
   invalidate_index();
   const TypeDescriptor* types = heap.type_table();
-  GCObject* obj = head_;
-  while (obj) {
-    GCObject* next = obj->next;
-    const TypeDescriptor& td = types[obj->tt < kTypeCount ? obj->tt : 0];
-    if (td.free_payload) td.free_payload(heap, obj);
-    const size_t size = obj->size;
-    if (alloc_) alloc_->free(obj, size);
-    obj = next;
-  }
+  auto free_list = [&](GCObject* head) {
+    GCObject* obj = head;
+    while (obj) {
+      GCObject* next = obj->next;
+      const TypeDescriptor& td = types[obj->tt < kTypeCount ? obj->tt : 0];
+      if (td.free_payload) td.free_payload(heap, obj);
+      const size_t size = obj->size;
+      if (alloc_) alloc_->free(obj, size);
+      obj = next;
+    }
+  };
+  free_list(head_);
+  free_list(sweep_head_);
   head_ = nullptr;
+  sweep_head_ = nullptr;
+  sweep_cursor_ = nullptr;
   bytes_ = 0;
 }
 

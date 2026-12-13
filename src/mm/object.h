@@ -1,12 +1,7 @@
-// pyl::mm —— GC 对象层：mm::Heap 私有标记位义、类型描述与可写槽访问器
+// pyl::mm —— GC 对象层：类型描述与可写槽访问器
 // ============================================================================
-// 值表示 / 单例 / 取值器 / GCObject 头 / 分配器签名都在 value.h（引擎与 src/mm 共用）。
-//
-// 本文件的 HB_* 位是 **mm::Heap 私有**的 16 位 marked 用法：
-//   · 引擎的权威位布局在 src/pyl.h「GC」段（三色 bit0-1、年龄 bit2-4、驻留/终结/
-//     转发/epoch），产品对象全部按它解释；
-//   · mm::Heap 尚未被引擎使用（只由 tests/mm_smoke 驱动），两套布局互斥、禁止混用；
-//   · mm::Heap 接管主引擎时须整体移植到引擎布局（见 docs/内存管理.md）。
+// 值表示 / 单例 / 取值器 / GCObject 头 / marked 位布局都在 value.h（引擎与 src/mm 共用）。
+// 本文件只保留 Heap 使用的 HB_* 兼容别名、类型描述表与 SlotVisitor。
 // ============================================================================
 #pragma once
 
@@ -21,44 +16,41 @@ namespace pyl::mm {
 class Heap;
 struct SlotVisitor;
 
-// marked 位布局（uint16_t；HB_ = Heap-only，与 pyl.h 的 GC_* 位义互斥）
+// marked 位布局：单一权威来源在 value.h 的 OBJ_*（三色 + 年龄 + 驻留/终结/转发/
+// epoch/pinned）。HB_* 只是 Heap 内部沿用的旧名别名，不再另设一套位义。
 enum : uint16_t {
-  HB_PINNED = 1u << 0,      // 本轮 GC 被保守扫描/回退路径钉住，不得搬迁
-  HB_MARKED = 1u << 1,      // 本轮可达
-  HB_OLD = 1u << 2,         // 位于老年代（非移动）
-  HB_FORWARDED = 1u << 3,   // from-space 对象已转发；next 指向新地址
-  HB_LARGE = 1u << 4,       // 大对象/原生资源，直接老年代
-  HB_REMEMBERED = 1u << 5,  // 老对象已登记进记忆集（有 old→young 边）
-  HB_FINALIZABLE = 1u << 6, // 类型带终结器
-  HB_WEAK = 1u << 7,        // 弱引用对象
-  HB_INTERNED = 1u << 8,    // 驻留串（未来字符串层使用）
-  HB_FINALIZED = 1u << 11,  // 终结器已入队/已执行，避免重复复活
+  HB_PINNED = OBJ_PINNED,
+  HB_FORWARDED = OBJ_FORWARDED,
+  HB_REMEMBERED = OBJ_REMEMBERED,
+  HB_FINALIZABLE = OBJ_FINALIZABLE,
+  HB_INTERNED = OBJ_INTERNED,
+  HB_FINALIZED = OBJ_FINALIZED,
 
-  HB_AGE_SHIFT = 9,
-  HB_AGE_MASK = 3u << HB_AGE_SHIFT
+  HB_AGE_SHIFT = OBJ_AGE_SHIFT,
+  HB_AGE_MASK = OBJ_AGE_MASK
 };
 
-inline constexpr uint16_t kAgeNew = 0u << HB_AGE_SHIFT;
-inline constexpr uint16_t kAgeSurvival = 1u << HB_AGE_SHIFT;
-inline constexpr uint16_t kAgeOld = 2u << HB_AGE_SHIFT;
+inline constexpr uint16_t kAgeNew = OBJ_AGE_NEW;
+inline constexpr uint16_t kAgeSurvival = OBJ_AGE_SURVIVAL;
+inline constexpr uint16_t kAgeOld = OBJ_AGE_OLD;
 
 [[nodiscard]] inline uint16_t hb_age(const GCObject* o) noexcept {
-  return static_cast<uint16_t>(o->marked & HB_AGE_MASK);
+  return static_cast<uint16_t>(o->marked & OBJ_AGE_MASK);
 }
 inline void hb_set_age(GCObject* o, uint16_t age) noexcept {
-  o->marked = static_cast<uint16_t>((o->marked & ~HB_AGE_MASK) | age);
+  o->marked = static_cast<uint16_t>((o->marked & ~OBJ_AGE_MASK) | age);
 }
 [[nodiscard]] inline bool hb_is_old(const GCObject* o) noexcept {
-  return (o->marked & HB_OLD) != 0;
+  return (o->marked & OBJ_OLD) != 0;
 }
 [[nodiscard]] inline bool hb_is_forwarded(const GCObject* o) noexcept {
-  return (o->marked & HB_FORWARDED) != 0;
+  return (o->marked & OBJ_FORWARDED) != 0;
 }
 [[nodiscard]] inline bool hb_is_pinned(const GCObject* o) noexcept {
-  return (o->marked & HB_PINNED) != 0;
+  return (o->marked & OBJ_PINNED) != 0;
 }
-[[nodiscard]] inline bool hb_is_marked(const GCObject* o) noexcept {
-  return (o->marked & HB_MARKED) != 0;
+[[nodiscard]] inline uint16_t hb_color(const GCObject* o) noexcept {
+  return static_cast<uint16_t>(o->marked & OBJ_COLOR_MASK);
 }
 
 // ===========================================================================

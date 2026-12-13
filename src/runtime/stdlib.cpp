@@ -2125,88 +2125,86 @@ static const char* gc_resize_reason_str(uint8_t r) {
 static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)args_base; (void)nargs;
   Dict* d = pyl_new_dict(vm);
-  dict_set_str(vm, d, pyl_str_c(vm, "objects_bytes"), pyl_int(vm, (int64_t)vm.gc.total_bytes));
-  dict_set_str(vm, d, pyl_str_c(vm, "payload_bytes"),
-               pyl_int(vm, (int64_t)vm.gc.payload_bytes));
-  dict_set_str(vm, d, pyl_str_c(vm, "payload_peak"),
-               pyl_int(vm, (int64_t)vm.gc.payload_peak));
-  uint32_t cnt = 0;
-  for (GCObject* o = vm.gc.objects; o; o = o->next) cnt++;
-  const uint32_t immix_cnt = gc_immix_object_count(vm);  // Immix 对象不在 objects 链里
-  dict_set_str(vm, d, pyl_str_c(vm, "objects"), pyl_int(vm, cnt + immix_cnt));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_used"), pyl_int(vm, (int64_t)vm.gc.young_used));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_cap"), pyl_int(vm, (int64_t)vm.gc.young_cap));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_used"),
-               pyl_int(vm, (int64_t)vm.gc.young_used));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_objects"), pyl_int(vm, immix_cnt));
+  GC& g = vm.gc;
+  mm::HeapStats hs{};
+  if (g.heap) hs = g.heap->stats();
+  struct Cnt { VM* vm; uint32_t total; uint32_t young; } cnt{&vm, 0, 0};
+  if (g.heap) {
+    auto cb = [](void* p, GCObject* o) {
+      auto* c = static_cast<Cnt*>(p);
+      ++c->total;
+      if (c->vm->gc.heap->is_young(o)) ++c->young;
+    };
+    g.heap->for_each_object(cb, &cnt);
+  }
+  dict_set_str(vm, d, pyl_str_c(vm, "objects_bytes"), pyl_int(vm, (int64_t)g.total_bytes));
+  dict_set_str(vm, d, pyl_str_c(vm, "payload_bytes"), pyl_int(vm, (int64_t)g.payload_bytes));
+  dict_set_str(vm, d, pyl_str_c(vm, "payload_peak"), pyl_int(vm, (int64_t)g.payload_peak));
+  dict_set_str(vm, d, pyl_str_c(vm, "objects"), pyl_int(vm, cnt.total));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_used"), pyl_int(vm, (int64_t)hs.young_used));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_cap"), pyl_int(vm, (int64_t)hs.young_capacity));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_objects"), pyl_int(vm, cnt.young));
   dict_set_str(vm, d, pyl_str_c(vm, "young_requested"),
-               pyl_int(vm, (int64_t)vm.gc.young_requested));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_peak"), pyl_int(vm, (int64_t)vm.gc.young_peak));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_auto"), vm.gc.young_auto ? VAL_TRUE : VAL_FALSE);
-  dict_set_str(vm, d, pyl_str_c(vm, "resize_status"),
-               v_ptrv(pyl_str_c(vm, gc_resize_status_str(vm.gc.young_resize_status))));
-  dict_set_str(vm, d, pyl_str_c(vm, "last_resize_reason"),
-               v_ptrv(pyl_str_c(vm, gc_resize_reason_str(vm.gc.young_resize_reason))));
-  dict_set_str(vm, d, pyl_str_c(vm, "resize_count"), pyl_int(vm, vm.gc.resize_count));
-  dict_set_str(vm, d, pyl_str_c(vm, "survivor_bytes"),
-               pyl_int(vm, (int64_t)vm.gc.young_survivor_bytes));
-  dict_set_str(vm, d, pyl_str_c(vm, "old_bytes"), pyl_int(vm, (int64_t)vm.gc.old_bytes));
-  dict_set_str(vm, d, pyl_str_c(vm, "old_limit"), pyl_int(vm, (int64_t)vm.gc.old_limit_bytes));
-  dict_set_str(vm, d, pyl_str_c(vm, "old_limit_hits"), pyl_int(vm, vm.gc.old_limit_hits));
-  uint32_t mp = vm.gc.minor_frac_pct ? vm.gc.minor_frac_pct : 25;
-  dict_set_str(vm, d, pyl_str_c(vm, "minor_frac_pct"), pyl_int(vm, mp));
-  dict_set_str(vm, d, pyl_str_c(vm, "minor_count"), pyl_int(vm, vm.gc.minor_count));
-  dict_set_str(vm, d, pyl_str_c(vm, "moved"), pyl_int(vm, vm.gc.young_moved));
-  dict_set_str(vm, d, pyl_str_c(vm, "promoted"), pyl_int(vm, vm.gc.young_promoted));
-  dict_set_str(vm, d, pyl_str_c(vm, "remembered"), pyl_int(vm, vm.gc.rem_n + vm.gc.rem2_n));
+               pyl_int(vm, (int64_t)(g.young_target ? g.young_target : g.minor_threshold)));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_peak"), pyl_int(vm, (int64_t)hs.young_capacity));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_auto"), VAL_FALSE);
+  dict_set_str(vm, d, pyl_str_c(vm, "resize_status"), v_ptrv(pyl_str_c(vm, "idle")));
+  dict_set_str(vm, d, pyl_str_c(vm, "last_resize_reason"), v_ptrv(pyl_str_c(vm, "none")));
+  dict_set_str(vm, d, pyl_str_c(vm, "resize_count"), pyl_int(vm, 0));
+  dict_set_str(vm, d, pyl_str_c(vm, "survivor_bytes"), pyl_int(vm, (int64_t)hs.promoted_bytes));
+  dict_set_str(vm, d, pyl_str_c(vm, "old_bytes"), pyl_int(vm, (int64_t)hs.old_bytes));
+  dict_set_str(vm, d, pyl_str_c(vm, "old_limit"), pyl_int(vm, (int64_t)g.old_limit_bytes));
+  dict_set_str(vm, d, pyl_str_c(vm, "old_limit_hits"), pyl_int(vm, g.old_limit_hits));
+  dict_set_str(vm, d, pyl_str_c(vm, "minor_frac_pct"),
+               pyl_int(vm, g.minor_frac_pct ? g.minor_frac_pct : 25));
+  dict_set_str(vm, d, pyl_str_c(vm, "minor_count"), pyl_int(vm, hs.minor_count));
+  dict_set_str(vm, d, pyl_str_c(vm, "major_count"), pyl_int(vm, hs.major_count));
+  dict_set_str(vm, d, pyl_str_c(vm, "moved"), pyl_int(vm, (int64_t)hs.moved_bytes));
+  dict_set_str(vm, d, pyl_str_c(vm, "promoted"), pyl_int(vm, (int64_t)hs.promoted_bytes));
+  dict_set_str(vm, d, pyl_str_c(vm, "remembered"), pyl_int(vm, 0));
   {
     uint32_t pool_out = 0, pool_slabs = 0;
     for (uint32_t ci = 0; ci < GC_POOL_CLASSES; ci++) {
-      const GcPoolClass& pc = vm.gc.pool[ci];
+      const GcPoolClass& pc = g.pool[ci];
       pool_out += pc.outstanding;
       for (GcPoolSlab* s = pc.slabs; s; s = s->next) pool_slabs++;
     }
     dict_set_str(vm, d, pyl_str_c(vm, "pool_outstanding"), pyl_int(vm, pool_out));
     dict_set_str(vm, d, pyl_str_c(vm, "pool_slabs"), pyl_int(vm, pool_slabs));
   }
-  dict_set_str(vm, d, pyl_str_c(vm, "co_scanned"), pyl_int(vm, vm.gc.co_scanned));
-  dict_set_str(vm, d, pyl_str_c(vm, "co_skipped"), pyl_int(vm, vm.gc.co_skipped));
+  dict_set_str(vm, d, pyl_str_c(vm, "co_scanned"), pyl_int(vm, 0));
+  dict_set_str(vm, d, pyl_str_c(vm, "co_skipped"), pyl_int(vm, 0));
   {
     size_t co_bytes = 0;
-    for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
-      Coroutine* co = (Coroutine*)vm.gc.co_roots[i];
+    for (uint32_t i = 0; i < g.co_roots_n; i++) {
+      Coroutine* co = (Coroutine*)g.co_roots[i];
       co_bytes += (size_t)co->stacksize * sizeof(Value);
     }
     dict_set_str(vm, d, pyl_str_c(vm, "co_stack_bytes"), pyl_int(vm, (int64_t)co_bytes));
   }
-  dict_set_str(vm, d, pyl_str_c(vm, "minor_threshold"),
-               pyl_int(vm, (int64_t)vm.gc.minor_threshold));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_trigger"),
-               pyl_int(vm, (int64_t)vm.gc.young_trigger));
+  dict_set_str(vm, d, pyl_str_c(vm, "minor_threshold"), pyl_int(vm, (int64_t)g.minor_threshold));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_trigger"), pyl_int(vm, (int64_t)g.young_trigger));
   dict_set_str(vm, d, pyl_str_c(vm, "stepmul_pct"),
-               pyl_int(vm, vm.gc.stepmul_pct ? vm.gc.stepmul_pct : 50));
+               pyl_int(vm, g.stepmul_pct ? g.stepmul_pct : 50));
   dict_set_str(vm, d, pyl_str_c(vm, "young_fill_pct"),
-               pyl_int(vm, vm.gc.young_fill_pct ? vm.gc.young_fill_pct : 90));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_threshold"),
-               pyl_int(vm, (int64_t)vm.gc.minor_threshold));  // 与 safepoint 门同源
+               pyl_int(vm, g.young_fill_pct ? g.young_fill_pct : 90));
+  dict_set_str(vm, d, pyl_str_c(vm, "young_threshold"), pyl_int(vm, (int64_t)g.minor_threshold));
   dict_set_str(vm, d, pyl_str_c(vm, "major_growth_pct"),
-               pyl_int(vm, vm.gc.major_growth_pct ? vm.gc.major_growth_pct : 200));
+               pyl_int(vm, g.major_growth_pct ? g.major_growth_pct : 200));
   dict_set_str(vm, d, pyl_str_c(vm, "major_min_minors"),
-               pyl_int(vm, vm.gc.major_min_minors ? vm.gc.major_min_minors : 16));
+               pyl_int(vm, g.major_min_minors ? g.major_min_minors : 16));
   dict_set_str(vm, d, pyl_str_c(vm, "major_min_bytes"),
-               pyl_int(vm, (int64_t)(vm.gc.major_min_bytes ? vm.gc.major_min_bytes
-                                                          : (1024 * 1024))));
-  dict_set_str(vm, d, pyl_str_c(vm, "minor_since_major"), pyl_int(vm, vm.gc.minor_since_major));
+               pyl_int(vm, (int64_t)(g.major_min_bytes ? g.major_min_bytes : (1024 * 1024))));
+  dict_set_str(vm, d, pyl_str_c(vm, "minor_since_major"), pyl_int(vm, g.minor_since_major));
   dict_set_str(vm, d, pyl_str_c(vm, "live_bytes_last_major"),
-               pyl_int(vm, (int64_t)vm.gc.live_bytes_last_major));
-  dict_set_str(vm, d, pyl_str_c(vm, "large_obj_max"),
-               pyl_int(vm, (int64_t)(vm.gc.large_obj_max ? vm.gc.large_obj_max : (16 * 1024))));
-  dict_set_str(vm, d, pyl_str_c(vm, "phase"),
-           pyl_int(vm, vm.gc.phase));
-  dict_set_str(vm, d, pyl_str_c(vm, "gray"), pyl_int(vm, vm.gc.gray_n));
+               pyl_int(vm, (int64_t)g.live_bytes_last_major));
+  dict_set_str(vm, d, pyl_str_c(vm, "large_obj_max"), pyl_int(vm, 8192));
+  dict_set_str(vm, d, pyl_str_c(vm, "phase"), pyl_int(vm, g.phase));
+  dict_set_str(vm, d, pyl_str_c(vm, "gray"), pyl_int(vm, 0));
   dict_set_str(vm, d, pyl_str_c(vm, "roots"), pyl_int(vm, vm.co->roots_n));
   return v_ptrv(d);
 }
+
 static Value gc_stress_on(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)args_base; (void)nargs;
   vm.gc.stress = 1;
@@ -2264,8 +2262,8 @@ static Value gc_set_young(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!v_as_int64(vm, vm.co->stack[args_base], &a))
     pyl_error(vm, EXC_TYPE, "set_young() argument must be int");
   if (a < 0) pyl_error(vm, EXC_VALUE, "set_young() size must be >= 0");
-  if (vm.gc.no_move || vm.gc.pool_off)
-    pyl_error(vm, EXC_RUNTIME, "young is disabled (no_move/custom allocator/PYLUA_NO_POOL)");
+  if (vm.gc.pool_off)
+    pyl_error(vm, EXC_RUNTIME, "young is disabled (custom allocator/PYLUA_NO_POOL)");
   if (!pyl_gc_set_young(vm, (size_t)a)) pyl_throw_oom(vm, (size_t)a);
   return VAL_NONE;
 }
@@ -2338,8 +2336,8 @@ static Value gc_set_young_auto(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 static Value gc_get_young_auto(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)args_base; (void)nargs;
-  return vm.gc.young_auto ? VAL_TRUE : VAL_FALSE;
+  (void)args_base; (void)nargs; (void)vm;
+  return VAL_FALSE;
 }
 
 // ============================================================

@@ -87,9 +87,65 @@ struct GCObject {
   GCObject* next;  // 对象链 / GC 转发地址
   uint32_t size;   // 对象总字节数（含 16 B 头）
   uint8_t tt;      // 类型 id（TypeTag）
-  uint16_t marked;  // 标记/年龄/驻留/转发位（位义见 pyl.h；mm::Heap 私有位见 mm/object.h）
+  uint16_t marked;  // 三色/年龄/驻留/转发/epoch 位（单一权威布局，见下）
 };
 static_assert(sizeof(GCObject) == 16, "GCObject 头必须保持 16 B");
+
+// ===========================================================================
+// marked 16 位布局（引擎与 src/mm 单一权威来源）
+// ---------------------------------------------------------------------------
+// 三色协议（白位翻转 + epoch）：
+//   0-1   color：0/1=白（current_white 决定哪一个是本轮死色）、2=灰、3=黑
+//   2-4   age：0=NEW 1=SURVIVAL 2=OLD 3=TOUCHED（bit4 保留，mask 0x7 与引擎一致）
+//   5     INTERNED     驻留串（sweep 时摘 strtab）
+//   6     FINALIZABLE  对象可终结（实例 __del__ / 协程 finally）
+//   7     FINALIZED    已入终结队列（防重复）
+//   8     REMEMBERED   在分代记忆集里（老→幼边）
+//   9     HASH_OK      哈希已计算
+//   10    ASCII        str 全 ASCII
+//   11    FORWARDED    年轻代已复制；next 指向新地址
+//   12    COPY_PROMOTE 晋升对象的子图跟随晋升
+//   13    PINNED       本轮被保守扫描/回退路径钉住，不得搬迁
+//   14-15 EPOCH       增量 major 标记代际（1..3；0=未标记/新对象）
+//
+// 判定口径：
+//   · 分代 minor：存活 = color==BLACK（OLD 对象不参与 minor 清扫）；
+//   · 增量 major：存活 = color==BLACK 且 EPOCH==当前 mark_epoch。
+//   · 对象是否老年代：age >= AGE_OLD（不单独占 OLD 位）。
+// ===========================================================================
+enum : uint16_t {
+  OBJ_COLOR_MASK = 0x3,
+  OBJ_WHITE0 = 0,
+  OBJ_WHITE1 = 1,
+  OBJ_GRAY = 2,
+  OBJ_BLACK = 3,
+
+  OBJ_AGE_SHIFT = 2,
+  OBJ_AGE_MASK = 0x3u << OBJ_AGE_SHIFT,
+  OBJ_AGE_NEW = 0u << OBJ_AGE_SHIFT,
+  OBJ_AGE_SURVIVAL = 1u << OBJ_AGE_SHIFT,
+  OBJ_AGE_OLD = 2u << OBJ_AGE_SHIFT,
+  OBJ_AGE_TOUCHED = 3u << OBJ_AGE_SHIFT,
+  // 物理老年代位（与年龄计数分离：年龄可到 3 级仍未晋升）。
+  OBJ_OLD = 1u << 4,
+
+  OBJ_INTERNED = 1u << 5,
+  OBJ_FINALIZABLE = 1u << 6,
+  OBJ_FINALIZED = 1u << 7,
+  OBJ_REMEMBERED = 1u << 8,
+  OBJ_HASH_OK = 1u << 9,
+  OBJ_ASCII = 1u << 10,
+  OBJ_FORWARDED = 1u << 11,
+  OBJ_COPY_PROMOTE = 1u << 12,
+  OBJ_PINNED = 1u << 13,
+
+  OBJ_EPOCH_SHIFT = 14,
+  OBJ_EPOCH_MASK = 0x3u << OBJ_EPOCH_SHIFT,
+};
+
+static_assert((OBJ_COLOR_MASK & OBJ_AGE_MASK) == 0, "color/age 位重叠");
+static_assert((OBJ_AGE_MASK & OBJ_INTERNED) == 0, "age/interned 位重叠");
+static_assert((OBJ_EPOCH_MASK & OBJ_PINNED) == 0, "epoch/pinned 位重叠");
 
 [[nodiscard]] inline GCObject* v_ptr(Value v) noexcept {
   return reinterpret_cast<GCObject*>(static_cast<uintptr_t>(v & box::PAYLOAD));

@@ -18,6 +18,7 @@
 
 #include "host/pylua_ext.h"
 #include "mm/value.h"   // 值层单一来源（与 src/mm 共用一份定义）
+#include "mm/gc.h"      // mm::Heap：唯一 GC 内核（三色 + 增量 major）
 
 namespace pyl {
 
@@ -598,16 +599,49 @@ struct ProtoMon {
   uint8_t* dis;                       // DISABLE 位图：tool/ev/offset 位（懒分配）
 };
 
-// ---- GC（技术方案 §4.3：三色 + 分代，分代默认） ----
-// 对象 marked 位的**唯一权威布局**（mm::Heap 的私有位见 mm/object.h HB_*，互斥）。
-enum : uint8_t {
-  GC_WHITE0 = 0, GC_WHITE1 = 1, GC_GRAY = 2, GC_BLACK = 3,  // marked 低2位
-  GC_AGE_MASK = 0x7 << 2,
-  AGE_NEW = 0 << 2, AGE_SURVIVAL = 1 << 2, AGE_OLD = 2 << 2, AGE_TOUCHED = 3 << 2,
-  GC_INTERNED = 1 << 5,   // 字符串在驻留池中（sweep 时需摘除；值不变）
-  GC_SEEN = 1 << 6,       // 调试/压测用
-  GC_FINALIZED = 1 << 7,  // P4 __del__：已分离入队（无复活语义——再死不二次终结）
-};
+// ---- GC：三色 + 分代；marked 位唯一权威布局在 src/mm/value.h（OBJ_*） ----
+// 引擎沿用的 GC_* 名字是 OBJ_* 的别名。位义：
+//   0-1 color（WHITE0/WHITE1/GRAY/BLACK）  2-3 age  4 OLD  5 INTERNED
+//   6 FINALIZABLE  7 FINALIZED  8 REMEMBERED  9 HASH_OK  10 ASCII
+//   11 FORWARDED  12 COPY_PROMOTE  13 PINNED  14-15 EPOCH
+constexpr uint16_t GC_COLOR_MASK = mm::OBJ_COLOR_MASK;
+constexpr uint16_t GC_WHITE0 = mm::OBJ_WHITE0;
+constexpr uint16_t GC_WHITE1 = mm::OBJ_WHITE1;
+constexpr uint16_t GC_GRAY = mm::OBJ_GRAY;
+constexpr uint16_t GC_BLACK = mm::OBJ_BLACK;
+constexpr uint16_t GC_AGE_MASK = mm::OBJ_AGE_MASK;
+constexpr uint16_t AGE_NEW = mm::OBJ_AGE_NEW;
+constexpr uint16_t AGE_SURVIVAL = mm::OBJ_AGE_SURVIVAL;
+constexpr uint16_t AGE_OLD = mm::OBJ_AGE_OLD;
+constexpr uint16_t AGE_TOUCHED = mm::OBJ_AGE_TOUCHED;
+constexpr uint16_t GC_INTERNED = mm::OBJ_INTERNED;
+constexpr uint16_t GC_FINALIZABLE = mm::OBJ_FINALIZABLE;
+constexpr uint16_t GC_FINALIZED = mm::OBJ_FINALIZED;
+constexpr uint16_t GC_REMEMBERED = mm::OBJ_REMEMBERED;
+constexpr uint16_t GC_HASH_OK = mm::OBJ_HASH_OK;
+constexpr uint16_t GC_ASCII = mm::OBJ_ASCII;
+constexpr uint16_t GC_FORWARDED = mm::OBJ_FORWARDED;
+constexpr uint16_t GC_COPY_PROMOTE = mm::OBJ_COPY_PROMOTE;
+constexpr uint16_t GC_PINNED = mm::OBJ_PINNED;
+constexpr uint16_t GC_EPOCH_SHIFT = mm::OBJ_EPOCH_SHIFT;
+constexpr uint16_t GC_EPOCH_MASK = mm::OBJ_EPOCH_MASK;
+constexpr uint16_t GC_OLD = mm::OBJ_OLD;
+// 旧名兼容：SEEN 语义已由 FINALIZABLE 承担；REM_T1 并入 REMEMBERED。
+constexpr uint16_t GC_SEEN = mm::OBJ_FINALIZABLE;
+constexpr uint16_t GC_REM_T1 = mm::OBJ_REMEMBERED;
+// 8 字节块快扫：任一字节高位即非 ASCII。
+inline bool str_bytes_are_ascii(const char* p, uint32_t n) {
+  uint32_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    uint64_t w;
+    memcpy(&w, p + i, 8);
+    if (w & 0x8080808080808080ull) return false;
+  }
+  for (; i < n; i++)
+    if ((uint8_t)p[i] & 0x80) return false;
+  return true;
+}
+inline bool gc_is_old(GCObject* o) { return (o->marked & GC_OLD) != 0; }
 
 // ---- 非移动 size-class 分配池（架构优化 §二.3）----
 // size<=GC_POOL_MAX 的 GCObject/裸 payload 块从 64KB slab 里分配；**每 slab 自带空闲链与
@@ -638,32 +672,6 @@ struct GcPoolClass {
   uint32_t empty_n;   // nlive==0 的 slab 数（保留至多 1 个备用，其余立即归还）
   uint32_t outstanding;  // 在用块数
 };
-// 记忆集第一轮在列标志：为 1 ⟺ 这个对象此刻在 gc.remembered[0, rem_n) 里（本轮 minor 还没扫到它）。写屏障据此不去重登记——同一个老容器在两次 minor 之间收一万个新对象，只登记一次。龄位的 TOUCHED 同时表示"在第一轮"和"在第二轮缓冲里"，分不开：2026-11-23 为了让"第二轮待消费的容器又收到新对象"能重新进第一轮，把按 TOUCHED 的去重整个撤了，代价是记忆集里全是重复项、每次 minor 把同一个容器整遍历几万遍（往列表里追加 20 万个字符串要 43 秒）。不变式由三处共同维持：登记成功才置位；minor 的第一轮循环消费时清位；major 的整程清扫给每个幸存对象清位（major 收尾会把两个缓冲整体丢弃，条目对象届时可能已释放，不能回去挨个清）。见 docs/内存管理.md §3.6
-constexpr uint16_t GC_REM_T1 = (uint16_t)1 << 8;
-constexpr uint16_t GC_HASH_OK = (uint16_t)1 << 9;
-// str 表示位（item 5 自适应表示第一步）：全 ASCII 时字节数==码点数，len/s[i] 走 O(1)；
-// 非 ASCII 保持 UTF-8 线性扫描（u32str 仍是显式 O(1) 码点通道）。
-constexpr uint16_t GC_ASCII = (uint16_t)1 << 10;
-// 搬迁 GC 瞬时位（仅年轻代收集期使用；sweep/收尾必须清理）
-constexpr uint16_t GC_FORWARDED = (uint16_t)1 << 11;   // from-space 对象已转发；next 存新址
-constexpr uint16_t GC_COPY_PROMOTE = (uint16_t)1 << 12;  // 晋升对象的子图也晋升（避免老→幼边）
-// （bit13 空闲。）
-constexpr uint16_t GC_EPOCH_MASK = (uint16_t)3 << 14;    // 标记 epoch（1..3；0=新对象/未标记）
-constexpr uint8_t  GC_EPOCH_SHIFT = 14;
-// 8 字节块快扫：任一字节高位即非 ASCII。
-inline bool str_bytes_are_ascii(const char* p, uint32_t n) {
-  uint32_t i = 0;
-  for (; i + 8 <= n; i += 8) {
-    uint64_t w;
-    memcpy(&w, p + i, 8);
-    if (w & 0x8080808080808080ull) return false;
-  }
-  for (; i < n; i++)
-    if ((uint8_t)p[i] & 0x80) return false;
-  return true;
-}
-inline bool gc_is_old(GCObject* o) { return (o->marked & GC_AGE_MASK) >= AGE_OLD; }
-
 enum GCPhase : uint8_t { GCS_PAUSE = 0, GCS_PROPAGATE, GCS_ATOMIC, GCS_SWEEP };
 
 // GC 配置：请求值 / 生效值。运行时安全判定优先，生效值可以落后于请求值。
@@ -675,122 +683,56 @@ enum GcResizeReason : uint8_t {
 };
 
 struct GC {
-  GCObject* objects;             // 全部对象链：幼年前缀 + 老年代后缀
-  GCObject* young_last;          // 幼年前缀的最后一个对象；无幼年 = nullptr
-  GCObject* old_head;            // 老年代段首；无老年代 = nullptr（幼年前缀的 next 指向它）
-  uint64_t next_uid;             // 稳定身份号（id()/identity hash）：单调递增，跨搬迁不变
-  // ---- 惰性 uid 侧表（id()/默认 hash/LRU/插件身份键；GCObject 头不再内联 uid）----
-  // 开放寻址 (对象地址 -> uid)：搬迁时改键（gc_obj_uid_move），对象释放时删除；
-  // 空槽 o=nullptr，墓碑 o=(GCObject*)1。只在首次请求身份时插入，表规模 ∝ 活身份对象数。
+  // ================= mm::Heap 内核与稳定身份 =================
+  mm::Heap* heap;                // mm::Heap 唯一收集器（vm_create 构造；GC 只做 facade）
   struct UidEnt { GCObject* o; uint64_t uid; };
   UidEnt* uids; uint32_t uids_cap; uint32_t uids_n; uint32_t uids_tomb;
-  // ---- 年轻代（Immix-only；不可搬/超大对象仍走 young 前缀 mark-sweep）----
-  size_t young_cap;                // 年轻代预算字节（= Immix Block 上限 × 32 KiB；0=无年轻代）
-  size_t young_target;             // 配置目标预算（0=默认 256KiB）
-  size_t young_used;              // Immix 当前分配字节（统计/阈值；收口后=存活字节）
-  uint8_t young_off;               // 1 = 年轻代不可用（分配失败/显式关闭/no_move）
-  uint8_t young_promote_all;       // 本轮 young 收集：所有可达对象直接晋升
-  uint8_t copy_promote;          // 正在扫描晋升对象：子对象跟随晋升
-  uint8_t copy_need_rem;         // 晋升对象仍持幼年子引用：需登记记忆集
-  uint8_t young_child;           // 当前 traverse 的 holder 留下了幼年子对象（记忆集出列判据）
-  uint8_t copy_allowed;          // 本次 minor 允许搬迁（exec_depth<=1 且无 native 帧）
-  uint16_t exec_depth;           // pylV_execute 嵌套深度（顶层脚本=1；用户回调=2）
-  uint16_t move_freeze;          // C++ 引导/宿主临界段：只收集不搬迁
-  uint8_t force_move;            // full GC 显式强制搬迁（STW；调用方须遵守精确根契约）
-  // ---- Immix 年轻代（默认启用；young_off/no_move 时无年轻代）----
-  mm::ImmixSpace* immix;
-  mm::Allocator* immix_alloc;    // Immix 持有该指针；VM 生命周期内稳定
-  GCObject** immix_pinned; uint32_t immix_pinned_n, immix_pinned_cap;
-  uint8_t immix_pin_overflow;    // 保守 pin 表 OOM：本轮禁止搬迁
-  uint8_t immix_no_copy;         // 本轮原址标记（MoveFreeze/no_move）
-  uint8_t freeze_retained;       // 上一轮为禁搬轮且 Immix 有原址保留对象（段内退避仅此时生效）
-  size_t freeze_mark;            // 禁搬退避水位：上次收尾后的 young 字节（gc_update_thresholds 刷新）
-  size_t freeze_step;            // 禁搬期间再次触发的步长 = max(minor_threshold, young_cap)
-  size_t immix_chunk_bytes;      // BlockArena 区段大小（0=默认 4 MiB；PYLUA_IMMIX_CHUNK，KiB）
-  uint32_t young_moved;            // 累计搬迁复制次数
-  uint32_t young_promoted;         // 累计晋升次数
-  GCObject** gray; uint32_t gray_n, gray_cap;
-  GCObject** remembered; uint32_t rem_n, rem_cap;   // TOUCHED t1（本轮新触碰）
-  GCObject** remembered2; uint32_t rem2_n, rem2_cap;  // TOUCHED t2
-  // 配套：OLD 容器的新 entry 须重扫至子对象晋升 OLD 为止，单轮会令 SURVIVAL 裸奔
-  uint8_t current_white;         // bit0：major 周期开始翻转（白位协议）
-  uint8_t mark_epoch;            // 当前 major 标记 epoch（1..3；0 保留给未标记对象）
-  uint8_t in_minor;              // 分代 minor 进行中：mark 层跳过 OLD 对象
-  size_t total_bytes;            // 活动字节估算
-  size_t live_bytes_last_major;
-  size_t young_bytes;
-  // safepoint 到期阈值（gc_update_thresholds 维护；safepoint 热路径只读）：
-  // minor_threshold = max(total_bytes*minor_frac_pct/100, 256KiB)；
-  // young_trigger = young_cap*young_fill_pct/100（无年轻代时为 0）。
-  // 总字节在两个 GC 之间只会增长，故阈值滞后只会让回收略微提前（安全侧）。
-  size_t minor_threshold;
-  size_t young_trigger;
-  // payload 触发线（gc_update_thresholds 维护）：外置载荷块（bytearray/array/list/dict 数据）
-  // 只计入 payload_bytes，不会抬 young_bytes/total_bytes；大载荷短命容器循环若没有这条触发线，
-  // 对象头远不足阈值 → 永不回收直至 OOM。取"上次回收后 payload 记账 * (1+minor_frac_pct%)"，
-  // 下限 1MiB；payload 在两次 GC 间只增不减，阈值滞后只让回收略提前（安全侧）。
-  size_t payload_trigger;
-  // payload 记账（P0-2）：容器外置块（list items / dict entries+index / bytearray·array data /
-  // instance slots / shape edges / lru slots）的活字节估算。GC 触发用 total+payload 联合判断；
-  // 由分配/释放点成对维护，major_finish 用存活对象重算兜底漂移。
-  size_t payload_bytes;
+  uint64_t next_uid;             // 稳定身份号（id()/identity hash）：单调递增，跨搬迁不变
+  // ================= 策略 / 统计（facade 维护；外部仍读） =================
+  size_t payload_bytes;          // 容器外置块活字节估算
   size_t payload_peak;
+  size_t payload_trigger;        // payload 触发线
   size_t live_payload_last_major;
-  uint32_t freeze;               // >0: 冻结（编译期）
-  uint8_t stress;                // 每次分配做完整回收（压测）
-  uint8_t oom;                   // P1-1：防递归位
-  uint8_t oom_pending;
-  uint8_t guard;
-  uint8_t poison;
-  // 搬迁陈旧指针检查（APICHECK 专用诊断）：PYLUA_GC_MOVE_CHECK=1 开启。
-  // 默认关闭——当前会暴露存量 native 裸局部/槽滞后（408/441/550 类），清零前不进默认门禁。
-  uint8_t move_check;
-  // 关键区禁 GC 计数：脚本 gc.disable/enable 与宿主 pyl_gc_disable/enable的嵌套层数
-  uint8_t user_pause;
-  uint8_t arr_flags;
-  uint8_t alloc_fail_hard;       // PYLUA_ALLOC_FAIL_HARD 故障注入：置位后 default_alloc 的一切分配恒返 NULL（FAIL_NTH 命中后转持续失败；0=一次性）
-  uint8_t pool_off;              // 1 = 关闭 size-class 池（自定义 alloc_fn / 故障注入 VM：保持"每次对象分配都调 alloc_fn"的旧契约）
-  uint8_t no_move;               // 1 = 退回非移动 GC（旧只读 mark 插件降级；搬迁阶段生效）
-  uint8_t shape_off;             // 1 = 关闭实例 shape 快速模式（PYLUA_NO_SHAPE=1：全走 attrs 字典，语义回退开关）
-  long alloc_fail_nth;
-  GCObject** co_roots; uint32_t co_roots_n, co_roots_cap;
-  uint32_t minor_frac_pct;
-  uint32_t stepmul_pct;
-  Value* finals; uint32_t finals_n, finals_cap;
-  Str* del_str;                   // "__del__" 预解析缓存（gc_mark_roots 显式挂根）
-  size_t old_bytes;
-  // ---- 可配置 GC（请求值；运行时安全判定可让生效值落后） ----
-  size_t young_requested;          // 请求的年轻代预算（0=请求关闭）
-  size_t young_peak;               // Immix 分配字节历史峰值
-  uint8_t young_resize_status;     // GcResizeStatus
-  uint8_t young_resize_reason;     // GcResizeReason（最近一次请求/应用原因）
-  uint32_t resize_count;         // 成功应用 pending 的次数
-  size_t young_survivor_bytes;     // 本轮复制/晋升传递的字节（不含直接晋升）
-  // 老年代软上限与触发比例
-  size_t old_limit_bytes;        // 0=不限
+  size_t minor_threshold;        // minor 触发线（Heap young_used 比较）
+  size_t young_trigger;          // Immix 填充触发线
+  size_t young_used;             // Immix 当前分配字节
+  size_t young_bytes;            // 与 young_used 同口径的兼容字段
+  size_t young_cap;              // Immix 预算字节
+  size_t young_target;           // 配置目标预算
+  size_t old_bytes;              // 老年代当前字节（含未清扫垃圾）
+  size_t total_bytes;            // young + old
+  size_t live_bytes_last_major;
+  size_t old_limit_bytes;        // 0=自动（max(8MiB, 2*live_old)）
   uint32_t old_limit_hits;
   uint8_t old_limit_armed;
-  uint32_t young_fill_pct;     // 默认 90
+  uint32_t young_fill_pct;       // 默认 90
   uint32_t major_growth_pct;     // 默认 200
   uint32_t major_min_minors;     // 默认 16
   size_t major_min_bytes;        // 默认 1 MiB
-  size_t large_obj_max;          // 单对象进年轻代上限；随尺寸重算
-  uint8_t young_auto;          // 1=按存活率自动扩缩
-  uint32_t auto_low_streak;
-  uint32_t auto_last_resize_minor;
-  const GCObject** guard_snap;   // 护栏周期快照
-  uint32_t guard_snap_n, guard_snap_cap;  // 非平凡析构成员；回收入口重建，二分查
-  uint32_t minor_count;          // 累计 GC 次数（诊断/trace 用）
-  uint32_t co_scanned;           // P1-4：协程栈重扫次数
-  uint32_t co_skipped;           // P1-4：挂起协程跳扫次数（上次扫描后无幼年引用且未运行）
-  uint32_t minor_since_major;    // 上次 major 之后的 minor 次数（自动 major 触发阈值）
-  // 增量 major
-  uint8_t phase;                 // GCPhase：PAUSE=空闲
-  GCObject* sweep_list;          // SWEEP 待扫链（与 g.objects 分离：清扫期新分配留主链，互不干扰）
-  size_t sweep_young0;             // 进入 SWEEP 时的 young 字节（total_bytes 清零后收尾补记账）
-  size_t step_debt;              // 分配债：步进预算来源（分配字节×步率）
-  size_t young_seen;             // 上次 gc_check 的 young 快照（债增量）
-  GcPoolClass pool[GC_POOL_CLASSES];  // size-class 分配池（calloc 零初始化=空池）
+  uint32_t stepmul_pct;          // 增量 major 步进预算倍率
+  uint32_t minor_frac_pct;       // 兼容字段（阈值下限）
+  uint32_t minor_count;          // 累计 minor 次数
+  uint32_t major_count;          // 累计 major 次数
+  uint32_t minor_since_major;    // 上次 major 之后的 minor 次数
+  uint8_t phase;                 // 镜像 Heap::Phase：0 Idle / 1 Minor / 2 Prop / 3 Atomic / 4 Sweep
+  size_t step_debt;              // 增量 major 分配债
+  // ================= 开关 / 错误 / 根 =================
+  uint8_t freeze;                // >0：编译期/临界段禁 GC
+  uint8_t user_pause;            // gc.disable 嵌套计数
+  uint8_t stress;                // 每次安全点做完整回收（压测）
+  uint8_t oom_pending;           // OOM 补救标记
+  uint8_t oom;                   // OOM 异常构造递归守卫
+  uint8_t alloc_fail_hard;       // PYLUA_ALLOC_FAIL_HARD 故障注入
+  uint8_t pool_off;              // 关闭 payload size-class 池
+  uint8_t move_check;            // APICHECK 陈旧指针检查开关
+  uint8_t shape_off;             // 1 = 关闭实例 shape 快速模式（PYLUA_NO_SHAPE）
+  long alloc_fail_nth;           // PYLUA_ALLOC_FAIL_NTH
+  size_t oom_size;
+  uint16_t exec_depth;           // pylV_execute 嵌套深度（>1 禁搬）
+  uint16_t move_freeze;          // MoveFreeze：本轮 minor 只回收不搬迁
+  GCObject** co_roots; uint32_t co_roots_n; uint32_t co_roots_cap;
+  Str* del_str;                  // "__del__" 预解析缓存（根扫描挂根）
+  GcPoolClass pool[GC_POOL_CLASSES];  // payload size-class 池（calloc 零初始化=空池）
 };
 
 // ---- VM ----
@@ -993,6 +935,9 @@ void  vm_bootstrap(VM& vm);                    // 方法表 + 标准库 + prelud
 void* gc_alloc(VM& vm, TypeTag tt, size_t size);        // 未根分配：产物必须写入栈槽/RootScope
 void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size);    // 同 gc_alloc；_tmp 仅表达“立即写回”意图
 void* gc_alloc_old(VM& vm, TypeTag tt, size_t size);    // 非移动老年代出生（长期裸指针缓存对象）
+// Heap 生命周期（vm_create/vm_destroy 调用）。
+void gc_heap_create(VM& vm, size_t immix_chunk_bytes);
+void gc_heap_destroy(VM& vm);
 // ---- ABI v8 句柄（src/runtime/handles.cpp） ----
 // 临时句柄：从 v 造一个当前 native/插件帧拥有的句柄；立即数原样返回。
 pyl_value abi_handle_temp(VM& vm, Value v);
@@ -1013,6 +958,9 @@ void      abi_frame_release(VM& vm, uint32_t mark);
 void      abi_handles_destroy(VM& vm);
 void      gc_mark_abi_handles(VM& vm);
 void  gc_barrier_slow(VM& vm, GCObject* holder, GCObject* child);  // 写屏障慢路径
+void  gc_barrier_value(VM& vm, Value v);  // v5 插件 barrier：值写入 self 后调用
+// 实例构造点：类 MRO 含 __del__ 时置 FINALIZABLE（Heap 终结器扫描用）。
+void  gc_note_instance_finalizable(VM& vm, GCObject* o);
 // GCS_SWEEP 期间 pyl_str_new 从 strtab 命中垂死驻留串：原地标黑（本轮豁免清扫）。
 // 清扫只按 mark_epoch 着色判死，不复活就会被本轮释放——返回给脚本的指针立即悬垂。
 void  gc_revive_interned_str(VM& vm, Str* s);
@@ -1026,24 +974,11 @@ bool gc_immix_owns(VM& vm, const void* p);
 // gc.stats：Immix 对象不在 objects 链里，按块遍历计数。
 uint32_t gc_immix_object_count(VM& vm);
 inline bool gc_is_young_object(VM& vm, GCObject* o) {
-  return vm.gc.immix && gc_immix_owns(vm, o);
+  return vm.gc.heap && vm.gc.heap->is_young(o);
 }
 inline void gc_barrier(VM& vm, GCObject* holder, Value v) {        // 容器写入屏障（内联快判）
-  if (!v_is_ptr(v)) return;
-  if (vm.gc.phase == GCS_PROPAGATE) { gc_barrier_slow(vm, holder, v_ptr(v)); return; }
-  if (gc_is_old(holder)) {                 // 老年代 holder（常见）：快判不进函数
-    if (gc_is_old(v_ptr(v))) return;       // 老→老边无需登记
-    if (holder->marked & GC_REM_T1) return;
-    gc_barrier_slow(vm, holder, v_ptr(v));
-    return;
-  }
-  // 非老年代 holder：年轻代内的随复制/遍历一起处理，无需登记；g.objects 上的年轻非搬
-  // 对象（PROPAGATE 期新建的 Type/Module/…、待扫对象）必须登记，否则下一轮 minor 不会
-  // 从老 holder 反向遍历到它，它持有的年轻子对象会被误收。
-  if (gc_is_young_object(vm, holder)) return;
-  if (gc_is_old(v_ptr(v))) return;
-  if (holder->marked & GC_REM_T1) return;
-  gc_barrier_slow(vm, holder, v_ptr(v));
+  if (!v_is_ptr(v) || !vm.gc.heap) return;
+  vm.gc.heap->write_barrier_value(holder, v);
 }
 // payload 字节记账（P0-2）：分配/释放点成对调用；释放按已知块大小扣减，负值夹到 0（防漂移下溢）。
 inline void gc_payload_add(VM& vm, size_t n) {
@@ -1059,27 +994,18 @@ inline void gc_payload_sub(VM& vm, size_t n) {
 void  gc_check(VM& vm);
 // safepoint 到期快判（内联热路径）：阈值/触发条件由 GC 侧（gc_update_thresholds）维护。
 // 只有"确实可能需要回收"时才跨 TU 调用 gc_check；冻结/关键区直接跳过（恢复后下个 safepoint 补）。
-// 必须保留的条件：minor 阈值/young 填充触发（WIP 的 gc_minor_due 同源）、增量 major 周期、
-// OOM 补救、finalizer/weak 待 drain、profiler 采样、老年代软上限。
-// 禁搬退避：MoveFreeze 段内（list.sort/集合运算/切片）年轻代只能原址保留，回收不会让字节
-// 触发线回落——不退避则段内每个安全点都空跑一次全量年轻代标记（sorted(key=) 慢数百倍）。
-// 上一轮确属"禁搬且 Immix 有保留对象"时，距上次收尾新分配不足一个步长就不判字节到期；
-// OOM 补救、显式 gc.collect、增量 major 步进、终结器/弱回调 drain 均不受影响。
-inline bool gc_freeze_throttled(const GC& g) {
-  return g.move_freeze && g.freeze_retained &&
-         g.young_bytes < g.freeze_mark + g.freeze_step;
-}
 inline bool gc_due(VM& vm) {
   GC& g = vm.gc;
-  if (g.freeze || g.user_pause) return false;
-  if (!gc_freeze_throttled(g)) {
-    if (g.young_bytes > g.minor_threshold) return true;
-    if (g.young_trigger && g.young_used >= g.young_trigger) return true;
-    if (g.payload_bytes > g.payload_trigger) return true;
-  }
-  if (g.phase != GCS_PAUSE || g.stress || g.oom_pending) return true;
-  if (g.finals_n || vm.weak_pending_n || vm.prof) return true;
-  if (g.old_limit_bytes && g.old_limit_armed && g.old_bytes >= g.old_limit_bytes)
+  if (g.freeze || g.user_pause || !g.heap) return false;
+  if (g.heap->major_active()) return true;
+  if (g.young_used > g.minor_threshold) return true;
+  if (g.young_trigger && g.young_used >= g.young_trigger) return true;
+  if (g.payload_bytes > g.payload_trigger) return true;
+  if (g.stress || g.oom_pending) return true;
+  if (g.heap->has_pending_finalizers() || vm.weak_pending_n || vm.prof) return true;
+  if (g.old_limit_bytes && g.old_limit_armed && g.old_bytes >= g.old_limit_bytes) return true;
+  if (g.major_min_minors && g.minor_since_major >= g.major_min_minors &&
+      g.old_bytes >= g.major_min_bytes)
     return true;
   return false;
 }

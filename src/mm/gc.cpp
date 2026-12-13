@@ -1,6 +1,5 @@
 #include "gc.h"
 
-#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,7 +14,7 @@ void push_or_abort(std::vector<T>& v, T value) {
   try {
     v.push_back(value);
   } catch (...) {
-    // GC å†…éƒ¨å…ƒæ•°æ®æ‰©å®¹å¤±è´¥è§†ä¸ºä¸å¯æ¢å¤ï¼šå®å¯ç›´æ¥ç»ˆæ­¢ï¼Œä¹Ÿä¸åœ¨åŠæ”¶é›†çŠ¶æ€ç»§ç»­ã€‚
+    // GC ÄÚ²¿ÔªÊı¾İÀ©ÈİÊ§°ÜÊÓÎª²»¿É»Ö¸´£ºÄş¿ÉÖ±½ÓÖÕÖ¹£¬Ò²²»ÔÚ°ëÊÕ¼¯×´Ì¬¼ÌĞø¡£
     std::fprintf(stderr, "[pyl::mm] FATAL: out of memory growing GC metadata\n");
     std::abort();
   }
@@ -38,10 +37,21 @@ void young_check_object(void* ctx, GCObject** slot) {
   if (c->heap->is_young(*slot)) c->found = true;
 }
 
+inline uint16_t epoch_bits(uint8_t epoch) noexcept {
+  return static_cast<uint16_t>((epoch & 3u) << OBJ_EPOCH_SHIFT);
+}
+
+inline bool is_gray(const GCObject* o) noexcept {
+  return o && hb_color(o) == OBJ_GRAY;
+}
+inline bool is_black(const GCObject* o) noexcept {
+  return o && hb_color(o) == OBJ_BLACK;
+}
+
 }  // namespace
 
 // ===========================================================================
-// æ„é€  / é”€æ¯
+// ¹¹Ôì / Ïú»Ù
 // ===========================================================================
 Heap::Heap(const Allocator& alloc, const HeapConfig& cfg)
     : alloc_(alloc.valid() ? alloc : default_allocator()), cfg_(cfg) {
@@ -64,16 +74,26 @@ Heap::Heap(const Allocator& alloc, const HeapConfig& cfg)
   final_queue_.reserve(64);
 }
 
-Heap::~Heap() {
-  // å…ˆé‡Šæ”¾æ‰€æœ‰å¯¹è±¡çš„è‡ªæœ‰è½½è·ï¼ˆéœ€è¦ type_table_ï¼‰ï¼Œå†é‡Šæ”¾ Immix åŒºæ®µä¸æ ¹æ§½ã€‚
+Heap::~Heap() { destroy_all(); }
+
+void Heap::destroy_all() {
+  if (destroyed_) return;
+  destroyed_ = true;
+  // ÏÈÊÍ·ÅËùÓĞ¶ÔÏóµÄ×ÔÓĞÔØºÉ£¨ĞèÒª type_table_£©£¬ÔÙÊÍ·Å Immix Çø¶ÎÓë¸ù²Û¡£
   young_.for_each_object(&Heap::destroy_young_cb, this);
   old_.destroy(*this);
   young_.destroy();
   roots_.destroy();
 }
 
+void Heap::for_each_object(ObjectFn fn, void* ctx) const {
+  if (!fn) return;
+  young_.for_each_object(fn, ctx);
+  for (GCObject* o = old_.head(); o; o = o->next) fn(ctx, o);
+}
+
 // ===========================================================================
-// ç±»å‹è¡¨
+// ÀàĞÍ±í
 // ===========================================================================
 void Heap::register_type(TypeTag tt, const TypeDescriptor& desc) noexcept {
   if (tt >= kTypeCount) return;
@@ -88,49 +108,78 @@ const TypeDescriptor& Heap::type_of(TypeTag tt) const noexcept {
 }
 
 // ===========================================================================
-// åˆ†é…
+// ·ÖÅä
 // ===========================================================================
-GCObject* Heap::allocate_young(TypeTag tt, size_t size) {
-  return young_.allocate(tt, size);
-}
-
-GCObject* Heap::allocate(TypeTag tt, size_t size) {
+GCObject* Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
   if (size < sizeof(GCObject)) size = sizeof(GCObject);
-  if (size > 0xFFFFFFFFu) raise_memory_error(size);
+  if (size > 0xFFFFFFFFu) return nullptr;
   size = align_up(size, kObjectAlign);
+  if (size > 0xFFFFFFFFu) return nullptr;
 
   const TypeDescriptor& td = type_of(tt);
   const bool force_old =
+      cfg_.disable_young ||
       (td.flags & (kTypeNonMoving | kTypeLargeOnly)) != 0 ||
       size > cfg_.large_object_threshold || phase_ != Phase::Idle;
 
   GCObject* obj = nullptr;
   if (!force_old) obj = young_.allocate(tt, size);
   if (!obj) obj = old_.allocate(tt, size);
-  if (!obj) raise_memory_error(size);
+  if (!obj) return nullptr;
 
-  uint16_t flags = (obj->marked & HB_OLD) ? static_cast<uint16_t>(HB_OLD | kAgeOld)
-                                         : static_cast<uint16_t>(kAgeNew);
-  if (td.flags & kTypeFinalizable) flags |= HB_FINALIZABLE;
-  if (td.flags & kTypeWeak) flags |= HB_WEAK;
+  const bool old = hb_is_old(obj);
+  uint16_t flags = static_cast<uint16_t>(
+      current_white_ | (old ? (OBJ_OLD | OBJ_AGE_OLD) : OBJ_AGE_NEW));
+  if (td.flags & kTypeFinalizable) flags |= OBJ_FINALIZABLE;
   obj->marked = flags;
+  step_debt_ += size;  // ÔöÁ¿ major µÄ·ÖÅäÕ®
+  return obj;
+}
+
+GCObject* Heap::allocate(TypeTag tt, size_t size) {
+  GCObject* obj = allocate_impl(tt, size);
+  if (!obj) raise_memory_error(size);
   return obj;
 }
 
 GCObject* Heap::allocate_old(TypeTag tt, size_t size) {
+  if (size < sizeof(GCObject)) size = sizeof(GCObject);
+  if (size > 0xFFFFFFFFu) raise_memory_error(size);
+  size = align_up(size, kObjectAlign);
+  if (size > 0xFFFFFFFFu) raise_memory_error(size);
+
   GCObject* obj = old_.allocate(tt, size);
   if (!obj) raise_memory_error(size);
 
   const TypeDescriptor& td = type_of(tt);
-  uint16_t flags = static_cast<uint16_t>(HB_OLD | kAgeOld);
-  if (td.flags & kTypeFinalizable) flags |= HB_FINALIZABLE;
-  if (td.flags & kTypeWeak) flags |= HB_WEAK;
+  uint16_t flags = static_cast<uint16_t>(current_white_ | OBJ_OLD | OBJ_AGE_OLD);
+  if (td.flags & kTypeFinalizable) flags |= OBJ_FINALIZABLE;
   obj->marked = flags;
+  step_debt_ += size;
+  return obj;
+}
+
+GCObject* Heap::try_allocate(TypeTag tt, size_t size) noexcept {
+  return allocate_impl(tt, size);
+}
+
+GCObject* Heap::try_allocate_old(TypeTag tt, size_t size) noexcept {
+  if (size < sizeof(GCObject)) size = sizeof(GCObject);
+  if (size > 0xFFFFFFFFu) return nullptr;
+  size = align_up(size, kObjectAlign);
+  if (size > 0xFFFFFFFFu) return nullptr;
+  GCObject* obj = old_.allocate(tt, size);
+  if (!obj) return nullptr;
+  const TypeDescriptor& td = type_of(tt);
+  uint16_t flags = static_cast<uint16_t>(current_white_ | OBJ_OLD | OBJ_AGE_OLD);
+  if (td.flags & kTypeFinalizable) flags |= OBJ_FINALIZABLE;
+  obj->marked = flags;
+  step_debt_ += size;
   return obj;
 }
 
 // ===========================================================================
-// æ ¹
+// ¸ù
 // ===========================================================================
 uint32_t Heap::push_root(Value v) {
   const uint32_t idx = roots_.push(v);
@@ -149,7 +198,7 @@ void Heap::add_conservative_range(void* lo, void* hi) {
 }
 
 // ===========================================================================
-// é”™è¯¯
+// ´íÎó
 // ===========================================================================
 Value Heap::make_exception(ExceptionKind kind, const char* message) {
   if (hooks_.make_exception) {
@@ -183,13 +232,26 @@ void Heap::assert_gc_allowed(const char* site) const {
 }
 
 // ===========================================================================
-// æ ‡è®° / æ¬è¿
+// ±ê¼Ç / °áÇ¨£¨ÈıÉ« + epoch£©
 // ===========================================================================
+bool Heap::is_marked_major(const GCObject* o) const noexcept {
+  return o && hb_color(o) == OBJ_BLACK &&
+         (o->marked & OBJ_EPOCH_MASK) == epoch_bits(mark_epoch_);
+}
+
 void Heap::mark_object(GCObject* obj) {
   if (!obj) return;
-  if (obj->marked & HB_MARKED) return;
-  obj->marked |= HB_MARKED;
-  if (young_.owns(obj)) young_.mark_lines(obj);
+  const bool major = phase_ == Phase::MajorPropagate || phase_ == Phase::MajorAtomic;
+  if (!major && in_minor_ && hb_is_old(obj)) return;  // ·Ö´ú minor£ºOLD ×ÓÍ¼²»×·
+  if (is_gray(obj)) return;
+  if (is_black(obj)) {
+    if (!major || (obj->marked & OBJ_EPOCH_MASK) == epoch_bits(mark_epoch_)) return;
+  }
+  const uint16_t epoch =
+      major ? epoch_bits(mark_epoch_)
+            : static_cast<uint16_t>(obj->marked & OBJ_EPOCH_MASK);
+  obj->marked = static_cast<uint16_t>(
+      (obj->marked & ~(OBJ_COLOR_MASK | OBJ_EPOCH_MASK)) | OBJ_GRAY | epoch);
   push_or_abort(gray_, obj);
 }
 
@@ -202,13 +264,11 @@ void Heap::mark_value(Value* slot) {
   if (!obj) return;
 
   if (young_.owns(obj)) {
-    if (obj->marked & HB_FORWARDED) {
+    if (obj->marked & OBJ_FORWARDED) {
       *slot = v_ptrv(obj->next);
       return;
     }
-    // å·²æ ‡è®°ï¼ˆå«å·²å¤åˆ¶åˆ° evac å—ï¼‰çš„å¯¹è±¡ä¸å¾—å†æ¬¡æ¬è¿ã€‚
-    if (phase_ == Phase::MinorMark &&
-        !(obj->marked & (HB_PINNED | HB_MARKED))) {
+    if (phase_ == Phase::MinorMark && !no_move_ && !(obj->marked & OBJ_PINNED)) {
       GCObject* moved = evacuate(obj);
       *slot = v_ptrv(moved);
       obj = moved;
@@ -217,7 +277,7 @@ void Heap::mark_value(Value* slot) {
     return;
   }
 
-  // è€å¹´ä»£ï¼šminor ä¸æ ‡è®°ï¼›major æ­£å¸¸æ ‡è®°ã€‚
+  // ÀÏÄê´ú£ºminor ²»±ê¼Ç£»major Õı³£±ê¼Ç¡£
   if (phase_ == Phase::MinorMark && hb_is_old(obj)) return;
   mark_object(obj);
 }
@@ -227,12 +287,11 @@ void Heap::mark_object_slot(GCObject** slot) {
   GCObject* obj = *slot;
 
   if (young_.owns(obj)) {
-    if (obj->marked & HB_FORWARDED) {
+    if (obj->marked & OBJ_FORWARDED) {
       *slot = static_cast<GCObject*>(obj->next);
       return;
     }
-    if (phase_ == Phase::MinorMark &&
-        !(obj->marked & (HB_PINNED | HB_MARKED))) {
+    if (phase_ == Phase::MinorMark && !no_move_ && !(obj->marked & OBJ_PINNED)) {
       GCObject* moved = evacuate(obj);
       *slot = moved;
       obj = moved;
@@ -252,28 +311,30 @@ void Heap::note_weak_slot(Value* slot) {
 
 bool Heap::try_pin_conservative(uintptr_t word) noexcept {
   if (word == 0) return false;
-  // æ ˆä¸Šæ—¢å¯èƒ½æ˜¯è£¸åœ°å€ï¼Œä¹Ÿå¯èƒ½æ˜¯ NaN-boxed Valueï¼ˆTAG_PTRï¼‰ã€‚ä¸è§£åŒ…ä¼šè®©æ‰€æœ‰
-  // Value å±€éƒ¨å˜é‡ï¼ˆå«å¯¹è±¡å¼•ç”¨ï¼‰é€ƒè¿‡ä¿å®ˆæ‰«æã€‚
-  const void* p = v_is_ptr(word)
-                      ? static_cast<const void*>(v_ptr(static_cast<Value>(word)))
-                      : reinterpret_cast<const void*>(word);
+  // Õ»ÉÏ¼È¿ÉÄÜÊÇÂãµØÖ·£¬Ò²¿ÉÄÜÊÇ NaN-boxed Value£¨TAG_PTR£©¡£ÒıÇæ²àÆõÔ¼ÒªÇó
+  // Value ¾Ö²¿ÏÔÊ½¹Ò¸ù£¬cfg_.conservative_unpack_values=false Ê±Ö»ÈÏÂãµØÖ·¡£
+  const void* p;
+  if (cfg_.conservative_unpack_values && v_is_ptr(static_cast<Value>(word))) {
+    p = static_cast<const void*>(v_ptr(static_cast<Value>(word)));
+  } else {
+    p = reinterpret_cast<const void*>(word);
+  }
 
   if (young_.owns(p)) {
     GCObject* obj = young_.object_start_for(p);
     if (!obj) return false;
 
-    if (!(obj->marked & HB_PINNED)) {
-      obj->marked |= HB_PINNED;
+    if (!(obj->marked & OBJ_PINNED)) {
+      obj->marked |= OBJ_PINNED;
       young_.note_pinned();
     }
     young_.mark_lines(obj);
-    mark_object(obj);  // push_or_abortï¼šä¸ä¼šæŠ›
+    mark_object(obj);  // push_or_abort£º²»»áÅ×
     return true;
   }
 
-  // è€å¹´ä»£éç§»åŠ¨ï¼šMajorMark é˜¶æ®µæŠŠæ ˆä¸Šå‘½ä¸­çš„å¯¹è±¡æ ‡æ´»å³å¯ï¼ˆä¸æ¬ã€æ— éœ€ pinï¼‰ã€‚
-  // åªè®¤å·²å»ºç´¢å¼•çš„å¯¹è±¡ï¼ˆè§ collect_full çš„ prepare_conservative_indexï¼‰ã€‚
-  if (phase_ == Phase::MajorMark) {
+  // ÀÏÄê´ú·ÇÒÆ¶¯£ºMajorAtomic ½×¶Î°ÑÕ»ÉÏÃüÖĞµÄ¶ÔÏó±ê»î¼´¿É£¨²»°á¡¢ÎŞĞè pin£©¡£
+  if (phase_ == Phase::MajorAtomic) {
     if (GCObject* obj = old_.object_start_for(p)) {
       mark_object(obj);
       return true;
@@ -284,13 +345,13 @@ bool Heap::try_pin_conservative(uintptr_t word) noexcept {
 
 GCObject* Heap::evacuate(GCObject* obj) {
   if (!obj) return nullptr;
-  if (obj->marked & HB_PINNED) {
+  if (obj->marked & OBJ_PINNED) {
     young_.mark_lines(obj);
     return obj;
   }
-  if (obj->marked & HB_FORWARDED) return static_cast<GCObject*>(obj->next);
+  if (obj->marked & OBJ_FORWARDED) return static_cast<GCObject*>(obj->next);
 
-  // é˜²å¾¡ï¼šå·²ç»åœ¨æ¬è¿ç›®æ ‡å—é‡Œçš„å¯¹è±¡ï¼ˆæœ¬è½®å·²å®Œæˆå¤åˆ¶ï¼‰ç»ä¸èƒ½å†å¤åˆ¶ä¸€æ¬¡ã€‚
+  // ·ÀÓù£ºÒÑ¾­ÔÚ°áÇ¨Ä¿±ê¿éÀïµÄ¶ÔÏó£¨±¾ÂÖÒÑÍê³É¸´ÖÆ£©¾ø²»ÄÜÔÙ¸´ÖÆÒ»´Î¡£
   ImmixBlock* blk = young_.block_of(obj);
   if (blk && (blk->flags & kBlockEvac)) {
     young_.mark_lines(obj);
@@ -298,11 +359,11 @@ GCObject* Heap::evacuate(GCObject* obj) {
   }
 
   const TypeDescriptor& td = type_of(obj->tt);
-  // promote_after_minors=Nï¼šç¬¬ N æ¬¡ minor æ—¶æ™‹å‡ï¼ˆå¹´é¾„çº§ = N-1ï¼Œ1..3 å°é¡¶ï¼‰ã€‚
+  // promote_after_minors=N£ºµÚ N ´Î minor Ê±½úÉı£¨ÄêÁä¼¶ = N-1£¬1..3 ·â¶¥£©¡£
   uint32_t need_age = cfg_.promote_after_minors > 1 ? cfg_.promote_after_minors - 1u : 0u;
   if (need_age > 3u) need_age = 3u;
   const uint32_t age_level =
-      (static_cast<uint32_t>(obj->marked & HB_AGE_MASK)) >> HB_AGE_SHIFT;
+      (static_cast<uint32_t>(obj->marked & OBJ_AGE_MASK)) >> OBJ_AGE_SHIFT;
   const bool promote = promote_all_ || age_level >= need_age;
 
   GCObject* dst = nullptr;
@@ -311,37 +372,37 @@ GCObject* Heap::evacuate(GCObject* obj) {
   if (!dst && !promote) dst = old_.allocate(obj->tt, obj->size);
 
   if (!dst) {
-    // to-space/è€å¹´ä»£éƒ½æ»¡ï¼šé€€åŒ–ä¸ºåŸåœ°é’‰ä½ã€‚æ­£ç¡®æ€§ä¼˜å…ˆï¼Œä¸‹ä¸€è½®å†æ¬ã€‚
-    obj->marked |= HB_PINNED;
+    // to-space/ÀÏÄê´ú¶¼Âú£ºÍË»¯ÎªÔ­µØ¶¤×¡¡£ÕıÈ·ĞÔÓÅÏÈ£¬ÏÂÒ»ÂÖÔÙ°á¡£
+    obj->marked |= OBJ_PINNED;
     young_.mark_lines(obj);
     young_.note_pinned();
     return obj;
   }
 
-  const bool promoted = (dst->marked & HB_OLD) != 0;
-  // OldSpace::allocate é€šè¿‡ obj->next å¤´æ’è¿›è€å¹´ä»£å•é“¾ï¼›memcpy ä¼šè¦†ç›–è¯¥é“¾æŒ‡é’ˆï¼Œ
-  // ä¸ä¿å­˜/æ¢å¤ä¼šæŠŠ dst ä¹‹å‰çš„å…¨éƒ¨è€å¹´ä»£å¯¹è±¡ä»é“¾ä¸Šæˆªæ–­ï¼ˆæ°¸ä¹…æ³„æ¼ä¸” sweep ä¸å¯è§ï¼‰ã€‚
+  const bool promoted = hb_is_old(dst);
+  // OldSpace::allocate Í¨¹ı obj->next Í·²å½øÀÏÄê´úµ¥Á´£»memcpy »á¸²¸Ç¸ÃÁ´Ö¸Õë£¬
+  // ²»±£´æ/»Ö¸´»á°Ñ dst Ö®Ç°µÄÈ«²¿ÀÏÄê´ú¶ÔÏó´ÓÁ´ÉÏ½Ø¶Ï£¨ÓÀ¾ÃĞ¹Â©ÇÒ sweep ²»¿É¼û£©¡£
   GCObject* const old_link = promoted ? dst->next : nullptr;
   std::memcpy(dst, obj, obj->size);
   dst->next = old_link;
 
   const uint16_t keep = static_cast<uint16_t>(
-      obj->marked & ~(HB_MARKED | HB_PINNED | HB_FORWARDED | HB_REMEMBERED |
-                     HB_AGE_MASK | HB_OLD));
-  // å¤åˆ¶å­˜æ´» = åˆæ´»è¿‡ä¸€è½®ï¼šå¹´é¾„ +1 çº§ï¼ˆå°é¡¶ 3ï¼‰ã€‚ä¸èƒ½å›ºå®šå†™ kAgeSurvivalâ€”â€”
-  // promote_after_minors>2 æ—¶å¹´é¾„æ°¸è¿œåœåœ¨ 1 çº§ï¼Œç¬¬ä¸‰æ¬¡ minor ä¹Ÿæ— æ³•æ™‹å‡ã€‚
+      obj->marked & ~(OBJ_COLOR_MASK | OBJ_AGE_MASK | OBJ_OLD | OBJ_FORWARDED |
+                      OBJ_REMEMBERED | OBJ_COPY_PROMOTE | OBJ_PINNED |
+                      OBJ_EPOCH_MASK));
   uint32_t next_level = age_level + 1u;
   if (next_level > 3u) next_level = 3u;
-  const uint16_t next_age = static_cast<uint16_t>(next_level << HB_AGE_SHIFT);
+  const uint16_t next_age = static_cast<uint16_t>(next_level << OBJ_AGE_SHIFT);
   dst->marked = static_cast<uint16_t>(
-      keep | HB_MARKED | (promoted ? (HB_OLD | kAgeOld) : next_age));
+      keep | OBJ_GRAY | epoch_bits(mark_epoch_) |
+      (promoted ? static_cast<uint16_t>(OBJ_OLD | OBJ_AGE_OLD) : next_age));
 
   if (promoted) {
     promoted_bytes_ += obj->size;
     push_or_abort(promoted_this_minor_, dst);
     if (td.traverse) {
-      // æ™‹å‡å¯¹è±¡å¯èƒ½æŒ‡å‘å¹´è½»å­å¯¹è±¡ï¼›ç™»è®°è®°å¿†é›†ï¼Œä¸‹ä¸€è½®æ‰«æå®ƒçš„æ§½ã€‚
-      dst->marked |= HB_REMEMBERED;
+      // ½úÉı¶ÔÏó¿ÉÄÜÖ¸ÏòÄêÇá×Ó¶ÔÏó£»µÇ¼Ç¼ÇÒä¼¯£¬ÏÂÒ»ÂÖÉ¨ÃèËüµÄ²Û¡£
+      dst->marked |= OBJ_REMEMBERED;
       push_or_abort(remembered_, dst);
     }
   } else {
@@ -349,8 +410,9 @@ GCObject* Heap::evacuate(GCObject* obj) {
   }
 
   if (td.relocate_fixup) td.relocate_fixup(dst, obj);
+  if (hooks_.on_object_moved) hooks_.on_object_moved(hooks_.user, obj, dst);
 
-  obj->marked |= HB_FORWARDED;
+  obj->marked |= OBJ_FORWARDED;
   obj->next = dst;
 
   push_or_abort(gray_, dst);
@@ -358,14 +420,14 @@ GCObject* Heap::evacuate(GCObject* obj) {
 }
 
 GCObject* Heap::resurrect_finalizer(GCObject* obj) {
-  if (!obj || (obj->marked & (HB_FORWARDED | HB_FINALIZED))) return obj;
+  if (!obj || (obj->marked & (OBJ_FORWARDED | OBJ_FINALIZED))) return obj;
 
   const TypeDescriptor& td = type_of(obj->tt);
   GCObject* dst = old_.allocate(obj->tt, obj->size);
 
   if (!dst) {
-    // è€å¹´ä»£åˆ†é…å¤±è´¥ï¼šåŸåœ°é’‰ä½ä¿æ´»ï¼Œé˜Ÿåˆ—ä»ç™»è®°ï¼ˆè°ƒç”¨æ–¹å¿…é¡»å°½å¿«æŒ‚æ ¹ï¼‰ã€‚
-    obj->marked |= HB_PINNED | HB_FINALIZABLE | HB_FINALIZED;
+    // ÀÏÄê´ú·ÖÅäÊ§°Ü£ºÔ­µØ¶¤×¡±£»î£¬¶ÓÁĞÈÔµÇ¼Ç£¨µ÷ÓÃ·½±ØĞë¾¡¿ì¹Ò¸ù£©¡£
+    obj->marked |= OBJ_PINNED | OBJ_FINALIZABLE | OBJ_FINALIZED;
     young_.mark_lines(obj);
     young_.note_pinned();
     mark_object(obj);
@@ -373,22 +435,23 @@ GCObject* Heap::resurrect_finalizer(GCObject* obj) {
     return obj;
   }
 
-  // åŒ evacuateï¼šä¿ç•™ OldSpace å¤´æ’é“¾æŒ‡é’ˆï¼Œå¦åˆ™é“¾ä¸Šæ›´æ—©çš„å¯¹è±¡å…¨éƒ¨è„±é“¾ã€‚
   GCObject* const old_link = dst->next;
   std::memcpy(dst, obj, obj->size);
   dst->next = old_link;
   const uint16_t keep = static_cast<uint16_t>(
-      obj->marked & ~(HB_MARKED | HB_PINNED | HB_FORWARDED | HB_REMEMBERED |
-                     HB_AGE_MASK | HB_OLD));
-  dst->marked = static_cast<uint16_t>(keep | HB_OLD | kAgeOld | HB_MARKED |
-                                     HB_FINALIZABLE | HB_FINALIZED);
+      obj->marked & ~(OBJ_COLOR_MASK | OBJ_AGE_MASK | OBJ_OLD | OBJ_FORWARDED |
+                      OBJ_REMEMBERED | OBJ_PINNED | OBJ_EPOCH_MASK));
+  dst->marked = static_cast<uint16_t>(
+      keep | OBJ_GRAY | epoch_bits(mark_epoch_) | OBJ_OLD | OBJ_AGE_OLD |
+      OBJ_FINALIZABLE | OBJ_FINALIZED);
   if (td.relocate_fixup) td.relocate_fixup(dst, obj);
+  if (hooks_.on_object_moved) hooks_.on_object_moved(hooks_.user, obj, dst);
 
-  obj->marked |= HB_FORWARDED;
+  obj->marked |= OBJ_FORWARDED;
   obj->next = dst;
 
   if (td.traverse) {
-    dst->marked |= HB_REMEMBERED;
+    dst->marked |= OBJ_REMEMBERED;
     push_or_abort(remembered_, dst);
   }
   push_or_abort(promoted_this_minor_, dst);
@@ -398,7 +461,7 @@ GCObject* Heap::resurrect_finalizer(GCObject* obj) {
 }
 
 // ===========================================================================
-// éå†
+// ±éÀú
 // ===========================================================================
 void Heap::visit_value_cb(void* ctx, Value* slot) {
   static_cast<Heap*>(ctx)->mark_value(slot);
@@ -417,8 +480,11 @@ void Heap::trace_roots() {
     if (slot) mark_value(slot);
   }
 
-  // æŒ‚èµ·å¼‚å¸¸æ˜¯ GC æ ¹ï¼ˆå¼‚å¸¸å®ä¾‹å¯èƒ½æ˜¯å¹´è½»ä»£å¯¹è±¡ï¼‰ã€‚
+  // ¹ÒÆğÒì³£ÊÇ GC ¸ù£¨Òì³£ÊµÀı¿ÉÄÜÊÇÄêÇá´ú¶ÔÏó£©¡£
   if (errors_.has_pending()) mark_value(errors_.pending_slot());
+
+  // ´ı drain µÄÖÕ½áÆ÷Öµ£º»Øµ÷Å×´íºó»á¿ç»ØÊÕ±£Áô£¬±ØĞë×÷Îª¸ù¡£
+  for (Value& v : final_queue_) mark_value(&v);
 
   if (hooks_.trace_extra_roots) {
     hooks_.trace_extra_roots(hooks_.user, visitor);
@@ -433,10 +499,15 @@ void Heap::trace_object(GCObject* obj) {
   td.traverse(*this, obj, visitor);
 }
 
-void Heap::propagate() {
+void Heap::propagate(size_t budget_bytes) {
+  size_t scanned = 0;
   while (!gray_.empty()) {
+    if (scanned >= budget_bytes && scanned != 0) break;
     GCObject* obj = gray_.back();
     gray_.pop_back();
+    if (obj->marked & OBJ_FORWARDED) continue;
+    obj->marked = static_cast<uint16_t>((obj->marked & ~OBJ_COLOR_MASK) | OBJ_BLACK);
+    scanned += obj->size;
     trace_object(obj);
   }
 }
@@ -453,8 +524,8 @@ bool Heap::holder_has_young_child(GCObject* holder) {
 }
 
 void Heap::trace_remembered() {
-  // trace_object() å¯èƒ½å› æ™‹å‡æŠŠæ–° holder è¿½åŠ è¿› remembered_ï¼›
-  // å…ˆæŠŠæ—§é›†åˆæ¢å‡ºï¼Œé¿å…éå† vector æ—¶ realloc é€ æˆè¿­ä»£å™¨å¤±æ•ˆã€‚
+  // trace_object() ¿ÉÄÜÒò½úÉı°ÑĞÂ holder ×·¼Ó½ø remembered_£»
+  // ÏÈ°Ñ¾É¼¯ºÏ»»³ö£¬±ÜÃâ±éÀú vector Ê± realloc Ôì³Éµü´úÆ÷Ê§Ğ§¡£
   std::vector<GCObject*> pending;
   pending.swap(remembered_);
 
@@ -462,16 +533,15 @@ void Heap::trace_remembered() {
   keep.reserve(pending.size() + remembered_.size());
 
   for (GCObject* holder : pending) {
-    if (!holder || !(holder->marked & HB_REMEMBERED)) continue;
-    if (holder_has_young_child(holder)) {
-      trace_object(holder);
-      keep.push_back(holder);
-    } else {
-      holder->marked &= static_cast<uint16_t>(~HB_REMEMBERED);
-    }
+    if (!holder || !(holder->marked & OBJ_REMEMBERED)) continue;
+    // Phase 1£ºÒıÇæ traverse ÈÔ×ß gc_mark_value£¨ºöÂÔ SlotVisitor£©£¬holder_has_young_child
+    // »áºã false£»´Ë´¦±£ÊØµØÃ¿ÂÖÈ«É¨ remembered holder£¬µÈ traverse È«Á¿¸ÄÓÃ SlotVisitor
+    // ºóÔÙ»Ö¸´¡°ÎŞÓ×Äê×Ó¼´³öÁĞ¡±µÄ¹ıÂË£¨Phase 2£©¡£
+    trace_object(holder);
+    keep.push_back(holder);
   }
 
-  // æœ¬è½®æ™‹å‡è¿‡ç¨‹ä¸­æ–°ç™»è®°çš„ holderï¼šå­å¯¹è±¡å·²ç»ç”±ç°æ ˆå¤„ç†ï¼Œä¸‹ä¸€è½®å†æ‰«ã€‚
+  // ±¾ÂÖ½úÉı¹ı³ÌÖĞĞÂµÇ¼ÇµÄ holder£º×Ó¶ÔÏóÒÑ¾­ÓÉ»ÒÕ»´¦Àí£¬ÏÂÒ»ÂÖÔÙÉ¨¡£
   for (GCObject* holder : remembered_) keep.push_back(holder);
 
   remembered_.swap(keep);
@@ -483,10 +553,10 @@ void Heap::filter_remembered() {
 
   for (GCObject* holder : remembered_) {
     if (!holder) continue;
-    if ((holder->marked & HB_MARKED) && !(holder->marked & HB_FORWARDED)) {
+    if (is_marked_major(holder) && !(holder->marked & OBJ_FORWARDED)) {
       keep.push_back(holder);
     } else {
-      holder->marked &= static_cast<uint16_t>(~HB_REMEMBERED);
+      holder->marked &= static_cast<uint16_t>(~OBJ_REMEMBERED);
     }
   }
   remembered_.swap(keep);
@@ -495,17 +565,25 @@ void Heap::filter_remembered() {
 void Heap::finalizer_scan_cb(void* ctx, GCObject* obj) {
   auto* heap = static_cast<Heap*>(ctx);
   if (!obj) return;
-  if (obj->marked & (HB_MARKED | HB_FORWARDED | HB_FINALIZED)) return;
+  if (obj->marked & (OBJ_FORWARDED | OBJ_FINALIZED)) return;
+  if (is_black(obj)) return;  // minor ´æ»î
 
   const TypeDescriptor& td = heap->type_of(obj->tt);
-  if (!(td.flags & kTypeFinalizable)) return;
+  bool fin = (obj->marked & OBJ_FINALIZABLE) || (td.flags & kTypeFinalizable);
+  if (!fin && heap->hooks().is_finalizable)
+    fin = heap->hooks().is_finalizable(heap->hooks().user, obj);
+  if (!fin) return;
   (void)heap->resurrect_finalizer(obj);
 }
 
-void Heap::major_mark_young_cb(void* ctx, GCObject* obj) {
+void Heap::pin_all_cb(void* ctx, GCObject* obj) {
   auto* heap = static_cast<Heap*>(ctx);
   if (!obj) return;
-  if (obj->marked & HB_PINNED) heap->mark_object(obj);
+  if (!(obj->marked & OBJ_PINNED)) {
+    obj->marked |= OBJ_PINNED;
+    heap->young_.note_pinned();
+  }
+  heap->young_.mark_lines(obj);
 }
 
 void Heap::destroy_young_cb(void* ctx, GCObject* obj) {
@@ -517,10 +595,15 @@ void Heap::destroy_young_cb(void* ctx, GCObject* obj) {
 
 void Heap::resurrect_old_finalizers() {
   for (GCObject* obj = old_.head(); obj; obj = obj->next) {
-    if (obj->marked & (HB_MARKED | HB_FINALIZED)) continue;
+    if (obj->marked & OBJ_FINALIZED) continue;
+    if (is_marked_major(obj)) continue;
     const TypeDescriptor& td = type_of(obj->tt);
-    if (!(td.flags & kTypeFinalizable)) continue;
-    obj->marked |= HB_MARKED | HB_FINALIZABLE | HB_FINALIZED;
+    bool fin = (obj->marked & OBJ_FINALIZABLE) || (td.flags & kTypeFinalizable);
+    if (!fin && hooks_.is_finalizable)
+      fin = hooks_.is_finalizable(hooks_.user, obj);
+    if (!fin) continue;
+    obj->marked |= static_cast<uint16_t>(
+        OBJ_BLACK | epoch_bits(mark_epoch_) | OBJ_FINALIZABLE | OBJ_FINALIZED);
     push_or_abort(gray_, obj);
     push_or_abort(final_queue_, v_ptrv(obj));
   }
@@ -535,17 +618,18 @@ void Heap::process_weak_slots() {
     GCObject* obj = v_ptr(v);
     if (!obj) continue;
 
-    if (obj->marked & HB_FORWARDED) {
+    if (obj->marked & OBJ_FORWARDED) {
       *slot = v_ptrv(obj->next);
       continue;
     }
 
-    bool alive = (obj->marked & HB_MARKED) != 0;
+    bool alive = is_black(obj);
     if (!alive && phase_ == Phase::MinorMark && hb_is_old(obj)) alive = true;
 
     if (!alive) {
+      const Value dead = *slot;
       *slot = VAL_NONE;
-      if (hooks_.on_weak_clear) hooks_.on_weak_clear(hooks_.user, slot);
+      if (hooks_.on_weak_clear) hooks_.on_weak_clear(hooks_.user, slot, dead);
     }
   }
   weak_slots_.clear();
@@ -554,8 +638,8 @@ void Heap::process_weak_slots() {
 void Heap::drain_finalizers() {
   if (final_queue_.empty()) return;
 
-  // æ¢å‡ºå±€éƒ¨é˜Ÿåˆ—ï¼šå›è°ƒå¯é‡å…¥ GCï¼ŒGC å…¥å£ä¼šæ¸…ç©º/é‡å¡« final_queue_ï¼›ç›´æ¥éå†æˆå‘˜
-  // ä¼šå›  vector å˜æ›´è€Œå¤±æ•ˆã€‚æ¯ä¸ªå€¼åœ¨å›è°ƒæœŸé—´æŒ‚ç²¾ç¡®æ ¹ï¼ˆå›è°ƒç”¨æˆ·ä»£ç å¯è§¦å‘ GCï¼‰ã€‚
+  // »»³ö¾Ö²¿¶ÓÁĞ£º»Øµ÷¿ÉÖØÈë GC£¬GC Èë¿Ú»áÇå¿Õ/ÖØÌî final_queue_£»Ö±½Ó±éÀú³ÉÔ±
+  // »áÒò vector ±ä¸ü¶øÊ§Ğ§¡£Ã¿¸öÖµÔÚ»Øµ÷ÆÚ¼ä¹Ò¾«È·¸ù£¨»Øµ÷ÓÃ»§´úÂë¿É´¥·¢ GC£©¡£
   std::vector<Value> queue;
   queue.swap(final_queue_);
   for (size_t i = 0; i < queue.size(); ++i) {
@@ -564,7 +648,7 @@ void Heap::drain_finalizers() {
     try {
       if (hooks_.on_finalize) hooks_.on_finalize(hooks_.user, queue[i]);
     } catch (...) {
-      // å›è°ƒå¤±è´¥ï¼šå‰©ä½™ç»ˆç»“å™¨æ”¾å›é˜Ÿåˆ—ï¼Œä¸‹ä¸€æ¬¡å®‰å…¨ç‚¹ç»§ç»­ï¼›åŸå¼‚å¸¸ç…§å¸¸ä¸ŠæŠ›ã€‚
+      // »Øµ÷Ê§°Ü£ºÊ£ÓàÖÕ½áÆ÷·Å»Ø¶ÓÁĞ£¬ÏÂÒ»´Î°²È«µã¼ÌĞø£»Ô­Òì³£ÕÕ³£ÉÏÅ×¡£
       try {
         for (size_t j = i + 1; j < queue.size(); ++j) final_queue_.push_back(queue[j]);
       } catch (...) {
@@ -575,15 +659,55 @@ void Heap::drain_finalizers() {
 }
 
 // ===========================================================================
-// æ”¶é›†
+// Ğ´ÆÁÕÏ
+// ===========================================================================
+void Heap::write_barrier(GCObject* holder, Value* slot, Value value) {
+  if (slot) *slot = value;
+  write_barrier_value(holder, value);
+}
+
+void Heap::write_barrier_value(GCObject* holder, Value value) {
+  if (!v_is_ptr(value)) return;
+  GCObject* child = v_ptr(value);
+  if (!child) return;
+
+  // ÔöÁ¿ major£ººÚ¶ÔÏóĞ´Èë±¾ÂÖ°×¶ÔÏó ¡ú ÖÃ»Ò£¨Steele ¸üĞÂÆÁÕÏ£©¡£
+  if (phase_ == Phase::MajorPropagate || phase_ == Phase::MajorAtomic) {
+    if (holder && is_black(holder) &&
+        (holder->marked & OBJ_EPOCH_MASK) == epoch_bits(mark_epoch_) &&
+        hb_color(child) == current_white_) {
+      mark_object(child);
+    }
+  }
+
+  // ·Ö´ú£ºÀÏ holder Ğ´ÈëÄêÇá child ¡ú ¼ÇÒä¼¯¡£
+  if (!holder || !hb_is_old(holder)) return;
+  if (!young_.owns(child)) return;
+  if (holder->marked & OBJ_REMEMBERED) return;
+  holder->marked |= OBJ_REMEMBERED;
+  push_or_abort(remembered_, holder);
+}
+
+void Heap::write_barrier_holder(GCObject* holder) {
+  if (!holder || !hb_is_old(holder)) return;
+  if (holder->marked & OBJ_REMEMBERED) return;
+  holder->marked |= OBJ_REMEMBERED;
+  push_or_abort(remembered_, holder);
+}
+
+// ===========================================================================
+// ÊÕ¼¯
 // ===========================================================================
 void Heap::safepoint() {
   assert_gc_allowed("safepoint");
 
-  // Ctrl+Cï¼šä¿¡å·å¤„ç†å™¨åªç½®ä½ï¼›è¿™é‡Œèµ°å¸¸è§„é”™è¯¯è·¯å¾„ï¼ˆPylThrownï¼‰ã€‚
+  // Ctrl+C£ºĞÅºÅ´¦ÀíÆ÷Ö»ÖÃÎ»£»ÕâÀï×ß³£¹æ´íÎóÂ·¾¶£¨PylThrown£©¡£
   if (InterruptSource::take()) raise_keyboard_interrupt();
 
-  if (phase_ != Phase::Idle) return;
+  if (phase_ != Phase::Idle) {
+    (void)major_step(256u * 1024u);
+    return;
+  }
 
   const size_t used = young_.used_bytes();
   const size_t cap = young_.capacity_bytes();
@@ -592,47 +716,62 @@ void Heap::safepoint() {
   if (threshold_hit || fill_hit) collect_minor(false);
 }
 
-void Heap::collect_minor(bool promote_all) {
-  if (in_gc_) return;
+void Heap::collect_minor(bool promote_all, bool no_move) {
+  if (in_gc_ || phase_ != Phase::Idle) return;
   assert_gc_allowed("collect_minor");
   if (InterruptSource::take()) raise_keyboard_interrupt();
 
   in_gc_ = true;
   in_minor_ = true;
   promote_all_ = promote_all;
+  no_move_ = no_move;
   phase_ = Phase::MinorMark;
+  mark_epoch_ = static_cast<uint8_t>(mark_epoch_ % 3u + 1u);
   moved_bytes_ = 0;
   promoted_bytes_ = 0;
 
   gray_.clear();
   promoted_this_minor_.clear();
   weak_slots_.clear();
-  final_queue_.clear();
 
   young_.begin_collection();
 
-  // 1) ä¿å®ˆæ ¹ï¼šC æ ˆ + å¯„å­˜å™¨ + æ³¨å†ŒåŒºé—´ã€‚åª Pinï¼Œä¸æ”¹å†™ C æ ˆã€‚
+  // ½û°áÂÖ£º±¾ÂÖËùÓĞ young ¶ÔÏóÔ­Ö·±£Áô£¬ÕÕ³£±ê¼Ç/ÇåÉ¨£¬½ö²»¸´ÖÆ¡£
+  if (no_move_) {
+    young_.for_each_collect_object(&Heap::pin_all_cb, this);
+  }
+
+  // 1) ±£ÊØ¸ù£ºC Õ» + ¼Ä´æÆ÷ + ×¢²áÇø¼ä¡£Ö» Pin£¬²»¸ÄĞ´ C Õ»¡£
   if (cfg_.conservative_stack) conservative_pin_current_stack(*this);
   for (const ConservativeRange& r : conservative_ranges_) {
     conservative_pin_range(*this, r.lo, r.hi);
   }
 
-  // 2) ç²¾ç¡®æ ¹ + è®°å¿†é›†ã€‚
+  // 2) ¾«È·¸ù + ¼ÇÒä¼¯¡£
   trace_roots();
   trace_remembered();
   propagate();
 
-  // 3) ç»ˆç»“å™¨å¤æ´»ï¼ˆæœªæ ‡è®°ä¸” kTypeFinalizableï¼‰ã€‚
+  // 3) ÖÕ½áÆ÷¸´»î£¨Î´¿É´ïÇÒ FINALIZABLE£©¡£
   young_.for_each_collect_object(&Heap::finalizer_scan_cb, this);
   propagate();
 
-  // 4) å¼±å¼•ç”¨ / æ¸…æ‰«ã€‚
+  // 3b) ÀÏÄê´úÈõÒıÓÃ¶ÔÏó£ºminor ²»±ê¼Ç OLD ×ÓÍ¼£¬µ«ÆäÈõ²Û±ØĞëÃ¿ÂÖÖØĞÂµÇ¼Ç¡£
+  for (GCObject* o = old_.head(); o; o = o->next) {
+    const TypeDescriptor& td = type_of(o->tt);
+    if ((td.flags & kTypeWeak) && td.traverse) trace_object(o);
+  }
+
+  // 4) ÈõÒıÓÃ / ÇåÉ¨¡£
   process_weak_slots();
   young_.sweep(*this);
 
-  // 5) æ¸…æ‰ minor æœŸé—´åœ¨æ™‹å‡å¯¹è±¡ä¸Šç•™ä¸‹çš„æ ‡è®°ä½ã€‚
+  // 5) ½úÉıµ½ÀÏÄê´úµÄ¶ÔÏó£ºÇåµô±¾ÂÖÑÕÉ«/ÔËĞĞÊ±Î»£¬»Ø°×²¢ÖÃ OLD¡£
   for (GCObject* obj : promoted_this_minor_) {
-    obj->marked &= static_cast<uint16_t>(~(HB_MARKED | HB_FORWARDED));
+    obj->marked &= static_cast<uint16_t>(
+        ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_REMEMBERED |
+          OBJ_COPY_PROMOTE | OBJ_EPOCH_MASK));
+    obj->marked |= static_cast<uint16_t>(current_white_ | OBJ_OLD | OBJ_AGE_OLD);
   }
   promoted_this_minor_.clear();
 
@@ -642,34 +781,37 @@ void Heap::collect_minor(bool promote_all) {
   in_gc_ = false;
   in_minor_ = false;
   promote_all_ = false;
+  no_move_ = false;
   ++minor_count_;
   minor_threshold_ =
       cfg_.minor_threshold_bytes ? cfg_.minor_threshold_bytes : (256u * 1024u);
 
-  // 6) ç»ˆç»“å›è°ƒå¿…é¡»åœ¨ GC çŠ¶æ€å¤ä½ä¹‹åï¼šå›è°ƒæ˜¯ç”¨æˆ·ä»£ç ï¼Œå¯åˆ†é…/è§¦å‘ GCï¼›
-  // è‹¥åœ¨ in_gc_/phase æœªå¤ä½æ—¶æŠ›å‡ºï¼ŒGC ä¼šæ°¸ä¹…å¡æ­»ï¼ˆåç»­å›æ”¶å…¨éƒ¨è·³è¿‡ï¼‰ã€‚
+  // 6) ÖÕ½á»Øµ÷±ØĞëÔÚ GC ×´Ì¬¸´Î»Ö®ºó£º»Øµ÷ÊÇÓÃ»§´úÂë£¬¿É·ÖÅä/´¥·¢ GC£»
+  // ÈôÔÚ in_gc_/phase Î´¸´Î»Ê±Å×³ö£¬GC »áÓÀ¾Ã¿¨ËÀ£¨ºóĞø»ØÊÕÈ«²¿Ìø¹ı£©¡£
   drain_finalizers();
 }
 
-void Heap::collect_full() {
-  if (in_gc_) return;
-  assert_gc_allowed("collect_full");
+void Heap::start_major(bool no_move) {
+  if (in_gc_ || phase_ != Phase::Idle) return;
+  assert_gc_allowed("start_major");
   if (InterruptSource::take()) raise_keyboard_interrupt();
 
-  // é˜¶æ®µ 1ï¼šå¹´è½»ä»£å…¨éƒ¨æ™‹å‡/é’‰ä½å¹¶æ¸…æ‰«ã€‚ä¹‹å young åªå‰© pinned å¯¹è±¡ã€‚
-  collect_minor(true);
+  // major ÆÚ¼ä²»·ÖÅä young£ºÈë¿ÚÏÈ°ÑÏÖ´æ young ÊÕ¿Ú£¨¿Õ young Ò²ËãÒ»´Î minor£¬
+  // Óë¾ÉÒıÇæ¡°full Ç°±Ø×ö full minor¡±µÄ¼ÆÊı/ÓïÒåÒ»ÖÂ£©¡£
+  collect_minor(true, no_move);
+  if (phase_ != Phase::Idle) return;
 
-  // é˜¶æ®µ 2ï¼šè€å¹´ä»£æ ‡è®°-æ¸…æ‰«ï¼ˆä¸å†æ¬ youngï¼›pinned å¯¹è±¡æŒ‰æ ¹å¤„ç†ï¼‰ã€‚
   in_gc_ = true;
-  phase_ = Phase::MajorMark;
-  promote_all_ = true;
+  // ĞÂ major ÖÜÆÚ£ºepoch µİÔö£¬¾ÉÖÜÆÚµÄºÚ/»ÒÒ»ÂÉÊÓÎªÎ´±ê¼Ç£»²»ĞèÒª O(heap) ÑÕÉ«¸´Î»¡£
+  mark_epoch_ = static_cast<uint8_t>(mark_epoch_ % 3u + 1u);
   gray_.clear();
-  weak_slots_.clear();
-  final_queue_.clear();
+  phase_ = Phase::MajorPropagate;
+  trace_roots();
+}
 
+void Heap::atomic_finish() {
+  // Ô­×ÓÊÕÎ²£ºÖØÉ¨¾«È·¸ù + ±£ÊØ C Õ» + ¼ÇÒä¼¯£¬ÅÅ¿Õ»Ò¡£
   if (cfg_.conservative_stack) {
-    // è€å¹´ä»£å¯¹è±¡é€ä¸ª mallocã€éè¿ç»­ï¼šå…ˆå»ºåœ°å€åŒºé—´ç´¢å¼•ï¼Œä¿å®ˆæ‰«ææ‰èƒ½æŠŠæ ˆä¸Šçš„
-    // è€å¯¹è±¡æŒ‡é’ˆçº³å…¥æ ‡è®°ï¼ˆå¦åˆ™ major ä¼šå›æ”¶ä»è¢« C æ ˆå¼•ç”¨çš„è€å¯¹è±¡ï¼‰ã€‚
     old_.prepare_conservative_index();
     conservative_pin_current_stack(*this);
   }
@@ -679,48 +821,59 @@ void Heap::collect_full() {
 
   trace_roots();
   propagate();
-
-  young_.for_each_object(&Heap::major_mark_young_cb, this);
-  propagate();
-
-  resurrect_old_finalizers();
-  propagate();
+  // ¿É´ï×ÓÍ¼ÒÑÈ«²¿±êºÚºó·­°×£º´Ëºó current_white ²ÅÊÇ±¾ÂÖËÀÉ«¡£
+  current_white_ ^= 1;
 
   process_weak_slots();
+  resurrect_old_finalizers();
+  propagate();
   filter_remembered();
 
-  old_.sweep(*this);
-  young_.clear_marks();  // pinned å¯¹è±¡ä¸‹ä¸€è½®é‡æ–°åˆ¤æ–­
+  // Ô­×ÓÊÕÎ²Íê³Éºó½øÈë¿ÉĞøÉ¨£ºhead_ Õªµ½´ıÉ¨Á´£¬ĞÂ·ÖÅäÖ»½ø head_¡£
+  old_.begin_sweep();
+  phase_ = Phase::MajorSweep;
+}
 
-  phase_ = Phase::Idle;
-  in_gc_ = false;
-  promote_all_ = false;
-  ++major_count_;
+bool Heap::major_step(size_t budget_bytes) {
+  if (phase_ == Phase::Idle) return false;
 
-  // åŒ collect_minorï¼šç»ˆç»“å›è°ƒåœ¨çŠ¶æ€å¤ä½åæ‰§è¡Œï¼Œå›è°ƒæŠ›å‡ºä¸å¾—å†»ç»“ GCã€‚
-  drain_finalizers();
+  if (phase_ == Phase::MajorPropagate) {
+    propagate(budget_bytes);
+    if (!gray_.empty()) return true;
+    phase_ = Phase::MajorAtomic;
+    return true;
+  }
+
+  if (phase_ == Phase::MajorAtomic) {
+    atomic_finish();
+    return true;
+  }
+
+  if (phase_ == Phase::MajorSweep) {
+    if (old_.sweep_step(*this, budget_bytes)) return true;
+    old_.finish_sweep();
+    phase_ = Phase::Idle;
+    in_gc_ = false;
+    ++major_count_;
+    drain_finalizers();
+    return false;
+  }
+
+  return false;
+}
+
+void Heap::collect_full() {
+  if (in_gc_) return;
+  assert_gc_allowed("collect_full");
+  if (InterruptSource::take()) raise_keyboard_interrupt();
+
+  if (phase_ == Phase::Idle) start_major();
+  while (major_step(SIZE_MAX)) {
+  }
 }
 
 // ===========================================================================
-// å†™å±éšœ
-// ===========================================================================
-void Heap::write_barrier(GCObject* holder, Value* slot, Value value) {
-  if (!slot) return;
-  *slot = value;
-
-  if (!holder || !v_is_ptr(value)) return;
-  if (!hb_is_old(holder)) return;
-
-  GCObject* child = v_ptr(value);
-  if (!child || !young_.owns(child)) return;
-  if (holder->marked & HB_REMEMBERED) return;
-
-  holder->marked |= HB_REMEMBERED;
-  push_or_abort(remembered_, holder);
-}
-
-// ===========================================================================
-// ç»Ÿè®¡
+// Í³¼Æ
 // ===========================================================================
 HeapStats Heap::stats() const {
   const ImmixSpace::Stats ys = young_.stats();

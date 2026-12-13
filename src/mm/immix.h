@@ -134,7 +134,8 @@ class ImmixSpace {
   void finish_collection();
 
   // 只清运行时标记位（不释放对象）。full GC 收尾对残留 pinned 对象使用。
-  void clear_marks() noexcept;
+  // white = 当前白位；存活对象复位为该白以进入下一轮。
+  void clear_marks(uint8_t white) noexcept;
 
   // 标记对象占用的全部 Line 为 LIVE（可跨 Line）。
   void mark_lines(GCObject* obj) noexcept;

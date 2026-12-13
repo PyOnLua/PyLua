@@ -500,7 +500,10 @@ void ImmixSpace::sweep(Heap& heap) {
           const uint32_t off =
               ((word << 6) + bit) * static_cast<uint32_t>(kObjectAlign);
           auto* obj = reinterpret_cast<GCObject*>(reinterpret_cast<uint8_t*>(b) + off);
-          obj->marked &= static_cast<uint16_t>(~(HB_MARKED | HB_PINNED | HB_FORWARDED));
+          obj->marked &= static_cast<uint16_t>(
+              ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_REMEMBERED |
+                OBJ_COPY_PROMOTE | OBJ_EPOCH_MASK));
+          obj->marked |= heap.current_white();
           live_bytes_ += obj->size;
         }
       }
@@ -535,7 +538,7 @@ void ImmixSpace::sweep(Heap& heap) {
           continue;
         }
 
-        if (!(obj->marked & HB_MARKED)) {
+        if (hb_color(obj) != OBJ_BLACK) {
           // 真死对象：释放外置载荷。
           const TypeDescriptor& td = types[obj->tt < kTypeCount ? obj->tt : 0];
           if (td.free_payload) td.free_payload(heap, obj);
@@ -547,12 +550,15 @@ void ImmixSpace::sweep(Heap& heap) {
         // pinned 原地存活（或 OOM 回退保留）。pin 只对本轮有效。
         has_live = true;
         live_bytes_ += obj->size;
-        obj->marked &= static_cast<uint16_t>(~(HB_MARKED | HB_PINNED | HB_FORWARDED));
+        obj->marked &= static_cast<uint16_t>(
+            ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_REMEMBERED |
+              OBJ_COPY_PROMOTE | OBJ_EPOCH_MASK));
+        obj->marked |= heap.current_white();
         // 每存活一轮年龄 +1 级（封顶 3）：Heap::evacuate 按 promote_after_minors 读取。
         {
           const uint16_t age = hb_age(obj);
-          if (age < (3u << HB_AGE_SHIFT))
-            hb_set_age(obj, static_cast<uint16_t>(age + (1u << HB_AGE_SHIFT)));
+          if (age < (3u << OBJ_AGE_SHIFT))
+            hb_set_age(obj, static_cast<uint16_t>(age + (1u << OBJ_AGE_SHIFT)));
         }
         // 仍留在 Immix 的对象不能标成 AGE_OLD；下一轮若解除 pin 再晋升。
       }
@@ -651,7 +657,7 @@ void ImmixSpace::finish_collection() {
   }
 }
 
-void ImmixSpace::clear_marks() noexcept {
+void ImmixSpace::clear_marks(uint8_t white) noexcept {
   for (ImmixBlock* b = all_head_; b; b = b->all_next) {
     if (b->flags & kBlockFree) continue;
     for (uint32_t word = 0; word < 32; ++word) {
@@ -662,7 +668,10 @@ void ImmixSpace::clear_marks() noexcept {
         const uint32_t off =
             ((word << 6) + bit) * static_cast<uint32_t>(kObjectAlign);
         auto* obj = reinterpret_cast<GCObject*>(reinterpret_cast<uint8_t*>(b) + off);
-        obj->marked &= static_cast<uint16_t>(~(HB_MARKED | HB_PINNED | HB_FORWARDED));
+        obj->marked &= static_cast<uint16_t>(
+            ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_REMEMBERED |
+              OBJ_COPY_PROMOTE | OBJ_EPOCH_MASK));
+        obj->marked |= white;
       }
     }
   }

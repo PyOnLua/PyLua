@@ -1830,6 +1830,7 @@ static Value n_descr_new(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   Instance* in = (Instance*)gc_alloc(vm, T_INSTANCE, sizeof(Instance));
   in->type = cls;
+  gc_note_instance_finalizable(vm, (GCObject*)in);
   gc_barrier(vm, (GCObject*)in, v_ptrv(cls));  // OLD 实例（PROPAGATE 窗）→ 幼年 Type
   in->attrs_version = 0;  // gc_alloc 不清零：字段逐一初始化
   in->attrs = nullptr;
@@ -3847,78 +3848,30 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->ic_addr_epoch = 1;           // ICSlot.addr：地址键代际（0 保留给"槽未填"）
   vm->gc.next_uid = 1;             // 稳定身份号从 1 起（0 未使用）
   vm->oom_size = 0;
-  vm->rng_state = 0x9E3779B97F4A7C15ull;  // random 内核初值（per-VM；与历史 thread_local 初值一致）
+  vm->rng_state = 0x9E3779B97F4A7C15ull;  // random 内核初值（per-VM）
   vm->recursion_limit = 1000;              // CPython 默认值
-  vm->last_exc = VAL_NONE;                 // 最近捕获异常（VM 由 calloc 清零，VAL_NONE 须显式）
+  vm->last_exc = VAL_NONE;                 // VM 由 calloc 清零，VAL_NONE 须显式
   vm->gc.freeze = 0;
-  // size-class 池默认开启；自定义 alloc_fn（宿主内存契约/测试失败注入）与故障注入 VM
-  // 关闭池，保持"每次对象分配都经过 alloc_fn"的可观察语义（见 gc_alloc_tmp）。
   vm->gc.pool_off = alloc_fn_param != nullptr ? 1 : 0;
-  if (getenv("PYLUA_NO_POOL")) vm->gc.pool_off = 1;  // 诊断/回退开关：禁用 size-class 池
-  const char* no_move = getenv("PYLUA_NO_MOVE");
-  if (no_move && no_move[0] == '1') vm->gc.no_move = 1;  // 回退开关：整个 VM 非移动 GC
-  // 新一代年轻代：Immix 默认开启（PYLUA_NO_MOVE=1 关闭年轻代，全部对象非移动）。
+  if (getenv("PYLUA_NO_POOL")) vm->gc.pool_off = 1;
+  size_t immix_chunk_bytes = 0;
   {
-    // Immix 区段大小（KiB；64–16384，向下取整到 32 KiB 的整数倍；0/缺省=4 MiB）
     const char* ck = getenv("PYLUA_IMMIX_CHUNK");
     if (ck && ck[0]) {
       long v = atol(ck);
-      if (v > 0) vm->gc.immix_chunk_bytes = (size_t)v * 1024;
+      if (v > 0) immix_chunk_bytes = (size_t)v * 1024;
     }
   }
-  {
-    // 年轻代预算（KiB；64 KiB–64 MiB 夹紧；0=请求关闭；缺省 256 KiB）
-    const char* nk = getenv("PYLUA_GC_YOUNG_KB");
-    if (nk && nk[0]) {
-      long v = atol(nk);
-      if (v == 0) {
-        vm->gc.young_off = 1;
-        vm->gc.young_requested = 0;
-      } else if (v > 0) {
-        if (v < 64) v = 64;
-        if (v > 65536) v = 65536;
-        vm->gc.young_target = (size_t)v * 1024;
-        vm->gc.young_requested = vm->gc.young_target;
-      }
-    }
-  }
-  // 可配置 GC 默认值（环境变量在下面覆盖）
   vm->gc.young_fill_pct = 90;
   vm->gc.minor_frac_pct = 25;
   vm->gc.stepmul_pct = 50;
   vm->gc.major_growth_pct = 200;
   vm->gc.major_min_minors = 16;
   vm->gc.major_min_bytes = 1024 * 1024;
-  vm->gc.large_obj_max = 16 * 1024;
   vm->gc.old_limit_bytes = 0;
   vm->gc.old_limit_armed = 1;
-  vm->gc.shape_off = getenv("PYLUA_NO_SHAPE") ? 1 : 0;  // 回退开关：实例属性全走字典
-  // P0-3：自动驻留口径回退（1=旧口径 ≤40B 全驻留；默认只驻留标识符形短串）
+  vm->gc.shape_off = getenv("PYLUA_NO_SHAPE") ? 1 : 0;
   vm->str_intern_all = getenv("PYLUA_STR_INTERN_ALL") ? 1 : 0;
-  {
-    // NTH 注入 per-VM 初始化（先于本函数首次 alloc_fn 调用——初栈分配）
-    const char* hard = getenv("PYLUA_ALLOC_FAIL_HARD");
-    if (hard && atol(hard) > 0) {  // 持续失败：第 N 次起恒 NULL（优先于 FAIL_NTH）
-      vm->gc.alloc_fail_nth = atol(hard);
-      vm->gc.alloc_fail_hard = 2;  // 2=武装；命中后转 1（持续）
-      vm->gc.pool_off = 1;
-    } else {
-      const char* nth = getenv("PYLUA_ALLOC_FAIL_NTH");
-      vm->gc.alloc_fail_nth = (nth && atol(nth) > 0) ? atol(nth) : -1;
-      if (vm->gc.alloc_fail_nth > 0) vm->gc.pool_off = 1;
-    }
-  }
-  const char* stress = getenv("PYLUA_GC_STRESS");
-  vm->gc.stress = (stress && stress[0] == '1') ? 1 : 0;
-  // 自定义分配器/池关闭/故障注入：保持“每次对象分配都经过 alloc_fn”的旧契约，
-  // semispace 的两块预分配会改变计数与失败点——这些 VM 一律走非移动路径。
-  if (alloc_fn_param || vm->gc.pool_off) vm->gc.young_off = 1;
-  const char* guard = getenv("PYLUA_GC_GUARD");
-  vm->gc.guard = (guard && guard[0] == '1') ? 1 : 0;
-  const char* poison = getenv("PYLUA_GC_POISON");
-  vm->gc.poison = (poison && poison[0] == '1') ? 1 : 0;
-  const char* move_check = getenv("PYLUA_GC_MOVE_CHECK");
-  vm->gc.move_check = (move_check && move_check[0] == '1') ? 1 : 0;  // APICHECK 陈旧指针诊断（opt-in）
   {
     const char* v = getenv("PYLUA_GC_FILL_PCT");
     if (v && v[0]) {
@@ -3955,12 +3908,24 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
       long n = atol(v);
       if (n >= 0) vm->gc.major_min_bytes = (size_t)n * 1024;
     }
-    v = getenv("PYLUA_GC_YOUNG_AUTO");
-    if (v && v[0] == '1') vm->gc.young_auto = 1;
   }
-  if (!vm->gc.young_requested && !vm->gc.young_off)
-    vm->gc.young_requested = vm->gc.young_target ? vm->gc.young_target : (256 * 1024);
-  // safepoint 门阈值初值（young 尚未分配：young_trigger=0，首次 ensure 后重算）
+  const char* stress = getenv("PYLUA_GC_STRESS");
+  vm->gc.stress = (stress && stress[0] == '1') ? 1 : 0;
+  const char* move_check = getenv("PYLUA_GC_MOVE_CHECK");
+  vm->gc.move_check = (move_check && move_check[0] == '1') ? 1 : 0;
+  gc_heap_create(*vm, immix_chunk_bytes);
+  {
+    const char* hard = getenv("PYLUA_ALLOC_FAIL_HARD");
+    if (hard && atol(hard) > 0) {
+      vm->gc.alloc_fail_nth = atol(hard);
+      vm->gc.alloc_fail_hard = 2;
+      vm->gc.pool_off = 1;
+    } else {
+      const char* nth = getenv("PYLUA_ALLOC_FAIL_NTH");
+      vm->gc.alloc_fail_nth = (nth && atol(nth) > 0) ? atol(nth) : -1;
+      if (vm->gc.alloc_fail_nth > 0) vm->gc.pool_off = 1;
+    }
+  }
   gc_update_thresholds(*vm);
 #ifdef PYL_GC_STRESS_DEFAULT
   vm->gc.stress = 1;
@@ -4279,11 +4244,6 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
 
 void vm_destroy(VM* vm) {
   if (!vm) return;
-  if (vm->gc.freeze) {
-    vm->gc.finals_n = 0;
-  } else {
-    while (vm->gc.finals_n) gc_drain_finalizers(*vm);  // nogc: 关停路径，对象即将全部释放
-  }
   pyl_threads_note_vm_destroy(*vm);  // threads：清除指向本 VM 的等待登记（先于 aio 释放）
   pyl_aio_destroy(*vm);  // aio 底座（per-VM；登记过跨线程唤醒的保留句柄）
   free(vm->script_dir);  // import 查找根（spawn 子 VM 继承时 malloc）
@@ -4294,10 +4254,9 @@ void vm_destroy(VM* vm) {
   prof_destroy(*vm);
   pyl_zip_destroy(*vm);
   mon_destroy(*vm);  // 监控状态：先摘 vm.mon（对象本身随 gc_free_all 回收）
-  // 释放所有 GC 对象（含子结构）——统一走 gc_free_all
+  // 释放所有 GC 对象（含子结构）；Heap 的 destroy_all 在 gc_free_all 内完成。
   gc_free_all(*vm);
-  // size-class slab 池：对象本体已归还池链，这里统一把 slab 还给 alloc_fn
-  gc_pool_destroy(*vm);
+  gc_heap_destroy(*vm);
   // 插件私有状态在 GC 全清之后释放：T_PLUGIN 的 free 钩子（ctypes 闭包归还空闲槽等）需要状态仍有效
   pyl_vm_state_destroy(*vm);
   // v5：插件类型缓存节点（Type 本体已随 gc_free_all 回收——节点只 free，不解引用）
@@ -4310,22 +4269,10 @@ void vm_destroy(VM* vm) {
   vm->main_co.roots = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->strtab, 0, 0);
   vm->strtab = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->gc.gray, 0, 0);
-  vm->gc.gray = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->gc.remembered, 0, 0);
-  vm->gc.remembered = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->gc.remembered2, 0, 0);
-  vm->gc.remembered2 = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->gc.co_roots, 0, 0);
   vm->gc.co_roots = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->gc.finals, 0, 0);
-  vm->gc.finals = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->pauses, 0, 0);
   vm->pauses = nullptr;
-  if (vm->gc.guard_snap) {
-    vm->alloc_fn(vm->alloc_ud, (void*)vm->gc.guard_snap, 0, 0);
-    vm->gc.guard_snap = nullptr;
-  }
   free(vm->diag_cache_buf);  // 诊断回显缓存（malloc 缓冲）
   {
      // 帧进了 free_cis；脚本执行中被销毁则链上还挂着帧——下面只释放 free_cis，这一段泄漏

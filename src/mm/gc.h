@@ -64,6 +64,11 @@ struct HeapConfig {
   size_t minor_threshold_bytes = 256u * 1024u;
   uint32_t promote_after_minors = kPromoteAfterMinors;  // N：第 N 次 minor 晋升（年龄级 1..3）
   bool conservative_stack = true;
+  // 关闭年轻代：所有对象直接老年代逐次走 alloc_fn（故障注入/自定义分配器契约）。
+  bool disable_young = false;
+  // 保守扫描是否解包 NaN-boxed Value（TAG_PTR）。mm 默认 true；引擎侧契约要求
+  // "Value 局部必须显式挂根"，解包陈旧 Value 会钉住死对象（674 回归），故引擎置 false。
+  bool conservative_unpack_values = true;
   // 保留字段：新架构恒按"分配清零"契约执行（未初始化指针会直接破坏 GC 遍历），
   // false 当前不生效。
   bool zero_on_alloc = true;
@@ -78,9 +83,15 @@ struct HeapHooks {
   // 构造异常实例。返回 GC 对象 Value；返回 VAL_NONE 表示无工厂（仍会抛）。
   Value (*make_exception)(void* user, ExceptionKind kind, const char* message) = nullptr;
 
+  // 对象搬迁后回调（uid 侧表改键等）。必须在复制完成、relocate_fixup 之后调用。
+  void (*on_object_moved)(void* user, GCObject* from, GCObject* to) = nullptr;
+
   // 终结器/弱引用回调（在 GC 收尾、无裸指针窗口内调用）。
+  // on_weak_clear 在槽被清空前回调，dead_value 为原 referent（引擎的弱回调需要它）。
   void (*on_finalize)(void* user, Value obj) = nullptr;
-  void (*on_weak_clear)(void* user, Value* slot) = nullptr;
+  void (*on_weak_clear)(void* user, Value* slot, Value dead_value) = nullptr;
+  // 逐对象终结资格（实例按类 MRO 动态判定 __del__；协程按状态）。禁止分配。
+  bool (*is_finalizable)(void* user, GCObject* obj) = nullptr;
 };
 
 struct HeapStats {
@@ -123,6 +134,9 @@ class Heap {
   // OOM 时 ErrorState 挂 MemoryError 并 throw PylThrown。
   [[nodiscard]] GCObject* allocate(TypeTag tt, size_t size);
   [[nodiscard]] GCObject* allocate_old(TypeTag tt, size_t size);
+  // 不抛版本：失败返回 nullptr（引擎 gc_alloc 的 null-返回 OOM 契约）。
+  [[nodiscard]] GCObject* try_allocate(TypeTag tt, size_t size) noexcept;
+  [[nodiscard]] GCObject* try_allocate_old(TypeTag tt, size_t size) noexcept;
 
   // ---- 根 ----
   [[nodiscard]] RootStack& roots() noexcept { return roots_; }
@@ -134,13 +148,36 @@ class Heap {
   void add_conservative_range(void* lo, void* hi);
 
   // ---- 安全点 / 收集 ----
+  // 三色协议 + 增量 major：
+  //   collect_minor：STW 的 Immix 复制 minor（no_move=true 时原址 mark-sweep）；
+  //   start_major：先跑 promote_all minor，再进入 MajorPropagate；
+  //   major_step：按预算推进 标记→原子收尾→清扫，返回 true 表示周期仍活跃；
+  //   collect_full：start_major + 一次跑完（显式 gc.collect/OOM 的 STW 语义）。
+  enum class Phase : uint8_t { Idle, MinorMark, MajorPropagate, MajorAtomic, MajorSweep };
+
   void safepoint();
-  void collect_minor(bool promote_all = false);
+  void collect_minor(bool promote_all = false, bool no_move = false);
   void collect_full();
+  void start_major(bool no_move = false);
+  bool major_step(size_t budget_bytes);
+  [[nodiscard]] bool major_active() const noexcept { return phase_ != Phase::Idle; }
+  [[nodiscard]] Phase phase() const noexcept { return phase_; }
+  [[nodiscard]] uint8_t current_white() const noexcept { return current_white_; }
+  [[nodiscard]] uint8_t mark_epoch() const noexcept { return mark_epoch_; }
+  // 增量 major 存活判定：BLACK 且 epoch==当前。
+  [[nodiscard]] bool is_marked_major(const GCObject* o) const noexcept;
+  // 分配债（增量 major 步进预算来源）。
+  void note_allocation(size_t n) noexcept { step_debt_ += n; }
+  [[nodiscard]] size_t step_debt() const noexcept { return step_debt_; }
+  void reset_step_debt() noexcept { step_debt_ = 0; }
 
   // ---- 写屏障 ----
-  // 老对象写入年轻对象时登记记忆集；必须通过本函数写槽。
+  // 分代：老对象写入年轻对象时登记记忆集。
+  // 增量 major：holder 已黑而 value 仍为本轮白时置灰 value（Steele 更新屏障）。
+  // 必须通过本函数写槽（或先写槽再调用 holder/value 版本）。
   void write_barrier(GCObject* holder, Value* slot, Value value);
+  void write_barrier_value(GCObject* holder, Value value);
+  void write_barrier_holder(GCObject* holder);
 
   // ---- GC 内部使用（也供保守扫描调用） ----
   [[nodiscard]] bool try_pin_conservative(uintptr_t word) noexcept;
@@ -163,10 +200,23 @@ class Heap {
   [[nodiscard]] const Allocator& allocator() const noexcept { return alloc_; }
   [[nodiscard]] HeapStats stats() const;
 
-  [[nodiscard]] bool is_young(const void* p) const noexcept { return young_.owns(p); }
-  [[nodiscard]] bool is_old(const GCObject* o) const noexcept {
-    return o && (o->marked & HB_OLD) != 0;
+  // 运行期软配置（不重建 Immix）。
+  void set_minor_threshold(size_t bytes) noexcept {
+    minor_threshold_ = bytes ? bytes : (256u * 1024u);
   }
+  void set_max_blocks(uint32_t n) noexcept { young_.set_max_blocks(n); }
+  [[nodiscard]] size_t young_used() const noexcept { return young_.used_bytes(); }
+  [[nodiscard]] size_t old_bytes() const noexcept { return old_.bytes(); }
+  [[nodiscard]] bool has_pending_finalizers() const noexcept { return !final_queue_.empty(); }
+
+  // 不跑终结器地释放全部对象/载荷/空间（VM 销毁顺序：先于 strtab/uid 表拆除）。
+  void destroy_all();
+  // 遍历全部已分配对象（诊断/统计；不保证顺序）。
+  using ObjectFn = void (*)(void* ctx, GCObject* obj);
+  void for_each_object(ObjectFn fn, void* ctx) const;
+
+  [[nodiscard]] bool is_young(const void* p) const noexcept { return young_.owns(p); }
+  [[nodiscard]] bool is_old(const GCObject* o) const noexcept { return hb_is_old(o); }
 
   // APICHECK：NoGCGuard 计数。
   void enter_no_gc() noexcept {
@@ -182,14 +232,12 @@ class Heap {
   void assert_gc_allowed(const char* site) const;
 
  private:
-  enum class Phase : uint8_t { Idle, MinorMark, MajorMark };
-
   struct ConservativeRange {
     void* lo;
     void* hi;
   };
 
-  [[nodiscard]] GCObject* allocate_young(TypeTag tt, size_t size);
+  [[nodiscard]] GCObject* allocate_impl(TypeTag tt, size_t size) noexcept;
   [[nodiscard]] GCObject* evacuate(GCObject* obj);
   [[nodiscard]] GCObject* resurrect_finalizer(GCObject* obj);
   void trace_roots();
@@ -197,7 +245,8 @@ class Heap {
   void filter_remembered();
   void resurrect_old_finalizers();
   void trace_object(GCObject* obj);
-  void propagate();
+  void propagate(size_t budget_bytes = SIZE_MAX);
+  void atomic_finish();
   void process_weak_slots();
   void drain_finalizers();
   [[nodiscard]] bool holder_has_young_child(GCObject* holder);
@@ -205,7 +254,7 @@ class Heap {
   static void visit_value_cb(void* ctx, Value* slot);
   static void visit_object_cb(void* ctx, GCObject** slot);
   static void finalizer_scan_cb(void* ctx, GCObject* obj);
-  static void major_mark_young_cb(void* ctx, GCObject* obj);
+  static void pin_all_cb(void* ctx, GCObject* obj);
   static void destroy_young_cb(void* ctx, GCObject* obj);
 
   Allocator alloc_;
@@ -232,8 +281,14 @@ class Heap {
   bool in_gc_ = false;
   bool promote_all_ = false;
   bool in_minor_ = false;
+  bool no_move_ = false;
+  bool destroyed_ = false;
+
+  uint8_t current_white_ = 0;  // 0/1；本轮死色（白位翻转）
+  uint8_t mark_epoch_ = 0;     // 1..3；增量 major 标记代际
 
   size_t minor_threshold_ = 256u * 1024u;
+  size_t step_debt_ = 0;
   size_t moved_bytes_ = 0;
   size_t promoted_bytes_ = 0;
   uint32_t minor_count_ = 0;
