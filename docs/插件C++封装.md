@@ -2,7 +2,7 @@
 
 `pylua_ext.hpp` 是 `.pil` 插件的**可选** C++ 辅助头：只包含公共 C ABI（`pylua_ext.h`），不依赖 `pyl.h`、不链接宿主符号。它把宿主内部常用的几件"迭代/收资源"工具做成对应物，避免插件作者手写迭代样板与临时缓冲释放。
 
-- 纯头文件，C++11 起可用；建议与宿主同一纪律编译：`-fno-exceptions -fno-rtti`。
+- 纯头文件，C++11 起可用。**仓库内建插件**与宿主同源编译：`-std=c++20 -fexceptions -fno-rtti`，异常只允许在 `.pil` 内部展开、入口 `try/catch(...)` 收口；**外部插件**可继续 `-fno-exceptions -fno-rtti`（此时只能走非抛出的 pending/返回值路径）。
 - 全部实现只走公共 ABI：`getiter`/`iternext`/`raise_value`/`temp_mark`/`temp_release`。
 - **句柄本身即根**（`pyl_value` 是句柄）：帧内持有值不需要任何保活操作，本头件不提供根守卫；跨调用持久化用 `handle_retain_slot` / `handle_release`（§7）。
 - **不接入宿主的异常清理链**——异常路径的纪律见 §5。
@@ -12,7 +12,9 @@
 ## 1. 编译与使用
 
 ```bash
-# C++ 插件与 C 插件同一套 ABI
+# 内建插件：与内核同源 C++ 工具链（C ABI 不变）
+g++ -std=c++20 -O2 -shared -fPIC -fexceptions -fno-rtti -Isrc mylib.cpp -o mylib.pil
+# 外部/第三方插件可继续关闭异常（仅用 pending/返回值错误路径）
 g++ -O2 -shared -fPIC -fno-exceptions -fno-rtti -Isrc mylib.cpp -o mylib.pil
 ```
 
