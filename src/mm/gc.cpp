@@ -544,9 +544,10 @@ void Heap::trace_remembered() {
 
   for (GCObject* holder : pending) {
     if (!holder || !(holder->marked & OBJ_REMEMBERED)) continue;
-    // Phase 1：引擎 traverse 仍走 gc_mark_value（忽略 SlotVisitor），holder_has_young_child
-    // 会恒 false；此处保守地每轮全扫 remembered holder，等 traverse 全量改用 SlotVisitor
-    // 后再恢复“无幼年子即出列”的过滤（Phase 2）。
+    // 记忆集目前是“可能含老→幼边的老对象”集合：minor 前的兜底登记会把所有老对象
+    // 纳入一次，结构边（类 dict/mro、模块 globals、半建对象）不经过写屏障也能被追到。
+    // 因此这里不做“无幼年子即出列”的过滤——位只在 major 收尾统一清除，下一轮 minor
+    // 再整批重登。代价是最坏 O(老年代对象数)/minor；逐点补齐结构边屏障后可改为过滤式。
     trace_object(holder);
     keep.push_back(holder);
   }
@@ -846,11 +847,12 @@ void Heap::atomic_finish() {
 
   trace_roots();
   propagate();
-  // 增量窗口兜底：脚本在 PROPAGATE 期间写入的旧→X 边不一定都经过写屏障登记；
-  // 翻白前对**本轮已标黑的老对象**再做一次重扫，把其当前槽值统一标灰。
-  // 只扫活对象：扫死对象会把它们的子图标活，造成"父死子活、滞留一轮"。
+  // 增量窗口兜底（定向）：解释器/协程状态机对 Coroutine 的栈槽、gen_* 等字段是直接写入，
+  // 不经过 write_barrier；而原子根重扫只重扫根槽，已标黑 holder 的子图不会重扫。故仅对
+  // 声明了 kTypeRetraceAtomic 的类型（协程）强制重扫。其余容器/实例/类等写路径统一走
+  // gc_barrier（Steele），经审计（全量 tests/suite/压力负载）不再需要全堆活对象重扫。
   for (GCObject* o = old_.head(); o; o = o->next)
-    if (is_marked_major(o)) trace_object(o);
+    if (is_marked_major(o) && (type_of(o->tt).flags & kTypeRetraceAtomic)) trace_object(o);
   propagate();
   // 可达子图已全部标黑后翻白：此后 current_white 才是本轮死色。
   current_white_ ^= 1;

@@ -1,0 +1,53 @@
+# 720_atomic_coroutine_retrace —— 增量 major 原子收尾的协程定向重扫
+# 协程栈/gen_* 是解释器直接写入（不走写屏障）；原子根重扫只重扫根槽，
+# 已标黑的协程子图必须靠 kTypeRetraceAtomic 定向重扫兜住，否则标记窗口内
+# 新写入的 yield/参数会被漏标，翻白后清扫成悬垂。
+import gc
+
+gc.set_old_limit(64 * 1024)   # 频繁触发增量 major/清扫窗口
+
+def gen(n):
+    for i in range(n):
+        box = [i] * 8
+        payload = {'i': i, 'box': box}
+        yield (i, box, payload, 'v%d' % (i % 37))
+
+g = gen(4000)
+out = []
+for i in range(4000):
+    out.append(next(g))
+    junk = [{'k%d' % (i % 53): [i] * 16, 's': 'j%d' % (i % 97)} for _ in range(3)]
+    junk = None
+    if i % 101 == 0:
+        gc.collect()
+
+print('count', len(out))
+print('first', out[0])
+print('mid', out[1500])
+print('last', out[-1])
+assert len(out) == 4000
+assert out[1500] == (1500, [1500] * 8, {'i': 1500, 'box': [1500] * 8}, 'v20')
+assert out[-1][0] == 3999 and out[-1][3] == 'v%d' % (3999 % 37)
+
+# 挂起协程在 major 窗口后仍可继续（yield 值/参数未被漏标）
+def echo():
+    got = []
+    while True:
+        v = yield (len(got), got[-1] if got else None)
+        if v is None:
+            return got
+        got.append([v] * 4)
+
+e = echo()
+next(e)
+probe = None
+for i in range(600):
+    junk = [tuple([i] * 4), {'x': [i] * 8}]
+    if i % 100 == 0:
+        probe = e.send(i)
+    junk = None
+print('echo', probe)
+assert probe == (6, [500] * 4)
+
+gc.set_old_limit(0)
+print('720 ok')

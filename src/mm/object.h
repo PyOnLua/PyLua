@@ -70,7 +70,11 @@ enum : uint32_t {
   kTypeWeak = 1u << 3,                // 弱引用：referent 不参与强标记
   kTypeFinalizable = 1u << 4,         // 不可达时复活并进终结队列
   kTypeLargeOnly = 1u << 5,           // 即使尺寸不大也直接进老年代
-  kTypeHasInteriorPointers = 1u << 6  // 载荷含可被 C 裸指针借用的内部地址（str/bytes）
+  kTypeHasInteriorPointers = 1u << 6, // 载荷含可被 C 裸指针借用的内部地址（str/bytes）
+  // 持有“非屏障可变槽”：解释器/状态机直接改写其引用槽（协程栈、gen_* 等），不经过
+  // Heap::write_barrier。增量 major 的原子收尾必须对该类型的活对象强制重扫一次，
+  // 否则标记窗口内写入的新子对象会在翻白时被漏标。
+  kTypeRetraceAtomic = 1u << 7
 };
 
 struct TypeDescriptor {

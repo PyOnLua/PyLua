@@ -1419,6 +1419,8 @@ static uint32_t gc_desc_flags(TypeTag tt) {
   if (tt == T_STR || tt == T_BYTES || tt == T_U32STR)
     f |= mm::kTypeHasInteriorPointers;
   if (tt == T_WEAKREF) f |= mm::kTypeWeak;
+  // 协程栈/gen_* 由解释器与协程状态机直接改写（非屏障），原子收尾须强制重扫其活对象。
+  if (tt == T_COROUTINE) f |= mm::kTypeRetraceAtomic;
   return f;
 }
 
