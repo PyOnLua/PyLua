@@ -1,7 +1,8 @@
 // pyl::mm —— 下一代内存管理/GC 子系统（伞头）
 // ============================================================================
-// 本目录是独立的新架构代码，当前**不接入** src/vm、src/compiler、src/runtime、
-// src/host、src/ext，也不参与 CMake/build.sh 编译。旧引擎保持原样可构建。
+// src/mm 已编入主内核构建（CMake PYL_SRC 与 build.sh 内核源集都含 src/*.cpp），
+// 但**引擎尚未切换到 mm::Heap**：主引擎只用 ImmixSpace/Allocator/保守扫描，对象
+// 编排仍在 src/core/gc.cpp；mm::Heap 目前仅由 tests/mm_smoke 驱动。
 //
 // 架构一句话：
 //
@@ -27,7 +28,8 @@
 // 目录：
 //   mm_config.h     几何/对齐/阈值
 //   allocator.h     可替换分配器
-//   object.h        Value/GCObject/TypeDescriptor/可写槽
+//   value.h         共享值层（Value/单例/取值器/GCObject/分配器签名；引擎共用）
+//   object.h        Heap 私有标记位（HB_*）/TypeDescriptor/可写槽
 //   error.h         Status/Result<T>/PylThrown/ErrorState
 //   interrupt.h     Ctrl+C 标志
 //   roots.h         RootStack（一维槽数组 + 水位）

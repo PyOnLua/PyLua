@@ -1,0 +1,120 @@
+// pyl::mm —— 共享值层（单一来源）
+// ============================================================================
+// 引擎（src/pyl.h）与 src/mm/*.h 都只从这里取 NaN-boxing 值表示、单例常量、
+// 取值器与 GCObject 固定 16 B 头；不得再各留一份副本。
+//
+// 本文件只依赖 <bit>/<cstddef>/<cstdint>，不依赖 VM / Heap / GC 任何一层。
+//
+// ⚠ GCObject 的 16 位 `marked` 字段：
+//   · 权威位布局在 src/pyl.h 的「GC」段（三色 bit0-1、分代年龄 bit2-4、驻留/
+//     终结/转发/epoch 等），产品对象全部按它解释；
+//   · src/mm 的 Heap 目前未被引擎使用（只由 tests/mm_smoke 驱动），它的私有位义
+//     见 mm/object.h 的 HB_* 区段；两套布局互斥，禁止在同一对象上混用。
+// ============================================================================
+#pragma once
+
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+
+namespace pyl::mm {
+
+// ===========================================================================
+// Value：NaN-boxing
+// ===========================================================================
+using Value = uint64_t;
+
+namespace box {
+inline constexpr Value PAYLOAD = 0x0000FFFFFFFFFFFFull;
+inline constexpr uint64_t TAG_NAN = 0x7FF8;     // 规范 NaN（仍按 double 解释）
+inline constexpr uint64_t TAG_HANDLE = 0x7FF9;  // ABI 句柄（插件/宿主层）
+inline constexpr uint64_t TAG_PTR = 0x7FFC;     // 堆对象裸地址（低 48 位）
+inline constexpr uint64_t TAG_INT = 0x7FFD;     // int48
+inline constexpr uint64_t TAG_SINGLE = 0x7FFE;  // None/True/False/内部哨兵
+inline constexpr uint64_t TAG_MISC = 0x7FFF;    // 预留
+}  // namespace box
+
+// 单例
+inline constexpr Value VAL_NONE = (box::TAG_SINGLE << 48) | 0;
+inline constexpr Value VAL_TRUE = (box::TAG_SINGLE << 48) | 1;
+inline constexpr Value VAL_FALSE = (box::TAG_SINGLE << 48) | 2;
+inline constexpr Value VAL_UNDEF = (box::TAG_SINGLE << 48) | 4;   // 未初始化寄存器/已删槽
+inline constexpr Value VAL_NOSELF = (box::TAG_SINGLE << 48) | 5;  // 绑定方法无 self 哨兵
+
+[[nodiscard]] inline uint64_t vtag(Value v) noexcept { return v >> 48; }
+// 0x7FF8 高位 = 规范化 double NaN（v_dblv 产物）——必须留在 double 域
+[[nodiscard]] inline bool v_is_tagged(Value v) noexcept {
+  const uint64_t t = vtag(v);
+  return t >= box::TAG_HANDLE && t <= 0x7FFF;
+}
+[[nodiscard]] inline bool v_is_double(Value v) noexcept { return !v_is_tagged(v); }
+[[nodiscard]] inline bool v_is_int(Value v) noexcept { return vtag(v) == box::TAG_INT; }
+[[nodiscard]] inline int64_t v_int(Value v) noexcept {
+  return static_cast<int64_t>(v << 16) >> 16;
+}
+[[nodiscard]] inline bool i_fits48(int64_t i) noexcept {
+  return i >= -(1ll << 47) && i < (1ll << 47);
+}
+[[nodiscard]] inline Value v_int48(int64_t i) noexcept {
+  return (box::TAG_INT << 48) | (static_cast<uint64_t>(i) & box::PAYLOAD);
+}
+[[nodiscard]] inline bool v_is_ptr(Value v) noexcept { return vtag(v) == box::TAG_PTR; }
+[[nodiscard]] inline double v_dbl(Value v) noexcept { return std::bit_cast<double>(v); }
+[[nodiscard]] inline Value v_dblv(double d) noexcept {
+  const Value b = std::bit_cast<Value>(d);
+  // NaN 载荷的高 16 位可能落在 TAG_HANDLE..0x7FFF（含 TAG_PTR）区间；不规范化会被
+  // v_is_ptr/v_is_tagged 误判为指针。统一折叠到规范 NaN（TAG_NAN）。
+  if (((b >> 52) & 0x7FFu) == 0x7FFu && (b & 0xFFFFFFFFFFFFFull) != 0)
+    return box::TAG_NAN << 48;
+  return b;
+}
+[[nodiscard]] inline bool v_is_none(Value v) noexcept { return v == VAL_NONE; }
+[[nodiscard]] inline bool v_is_bool(Value v) noexcept { return v == VAL_TRUE || v == VAL_FALSE; }
+// 原始真值（不含容器 __len__/__bool__；实例由 VM 层补全）。int/double 按数值判真，
+// NaN 为真（与 Python 一致）。
+[[nodiscard]] inline bool v_truthy_raw(Value v) noexcept {
+  if (v == VAL_TRUE) return true;
+  if (v == VAL_NONE || v == VAL_FALSE) return false;
+  if (v_is_int(v)) return v_int(v) != 0;
+  if (v_is_double(v)) return v_dbl(v) != 0.0;
+  return true;
+}
+
+// ===========================================================================
+// GCObject：16 B 固定头（布局由引擎 pyl.h 的 marked 位定义权威解释）
+// ===========================================================================
+struct GCObject {
+  GCObject* next;  // 对象链 / GC 转发地址
+  uint32_t size;   // 对象总字节数（含 16 B 头）
+  uint8_t tt;      // 类型 id（TypeTag）
+  uint16_t marked;  // 标记/年龄/驻留/转发位（位义见 pyl.h；mm::Heap 私有位见 mm/object.h）
+};
+static_assert(sizeof(GCObject) == 16, "GCObject 头必须保持 16 B");
+
+[[nodiscard]] inline GCObject* v_ptr(Value v) noexcept {
+  return reinterpret_cast<GCObject*>(static_cast<uintptr_t>(v & box::PAYLOAD));
+}
+[[nodiscard]] inline Value v_ptrv(const void* p) noexcept {
+  return (box::TAG_PTR << 48) | static_cast<Value>(reinterpret_cast<uintptr_t>(p));
+}
+
+// ===========================================================================
+// 通用工具（引擎与 src/mm 共用）
+// ===========================================================================
+[[nodiscard]] inline size_t align_up(size_t n, size_t align) noexcept {
+  return (n + align - 1u) & ~(align - 1u);
+}
+[[nodiscard]] inline bool addr_is_aligned(const void* p, size_t align) noexcept {
+  return (reinterpret_cast<uintptr_t>(p) & (align - 1u)) == 0;
+}
+
+// 分配器回调签名（VM::alloc_fn 与 mm::Allocator::Fn 共用）
+using AllocFn = void* (*)(void* ud, void* ptr, size_t osize, size_t nsize);
+
+// 无效槽/根下标哨兵（PinGuard、RootStack 共用）
+inline constexpr uint32_t kNoSlot = 0xFFFFFFFFu;
+
+// 共享控制流载体：异常对象只存实体（VM::err / Heap::ErrorState），PylThrown 无载荷。
+struct PylThrown {};
+
+}  // namespace pyl::mm

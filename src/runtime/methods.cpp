@@ -1375,6 +1375,14 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       pyl_land_recover(vm, &sort_jb, saved_recover, entry_co, entry_ci, entry_top,
                        entry_roots_n, pause_d0, localpin_n0);
       pending_exc = vm.err;
+    } catch (...) {
+      // 非 PylThrown（OOM 的 bad_alloc 等）：收口后原样上抛；禁搬计数与根水位仍要撤销，
+      // 否则 move_freeze 永久>0（此后所有 minor 都退化为禁搬轮，与 H1 叠加成永久空转）
+      pyl_land_recover(vm, &sort_jb, saved_recover, entry_co, entry_ci, entry_top,
+                       entry_roots_n, pause_d0, localpin_n0);
+      vm.gc.move_freeze--;
+      gc_unpin_frame(vm, pf);
+      throw;
     }
   vm.gc.move_freeze--;  // 正常/异常两路统一撤销（见入口）
   gc_unpin_frame(vm, pf);  // 正常/异常两路统一退水位（List 本体交 GC）

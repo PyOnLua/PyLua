@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <clocale>
+#include <new>
 #include <string>
 #ifdef _WIN32
 #include <io.h>              // _write（崩溃安全标记直写 fd）
@@ -4151,6 +4152,80 @@ static void test_gc_freeze_throttle() {
   mark("[gfthrottle] done\n");
 }
 
+// 审核-14 H2：终结器/弱回调 drain 的回调抛非 PylThrown（系统 OOM 的 bad_alloc 等）时，
+// gc.freeze 必须复位、队列块必须释放，否则此后 gc_due 恒假、GC 永久停用。
+static Value n_throw_bad_alloc(VM&, uint32_t, int, Dict*) { throw std::bad_alloc(); }
+static void test_gc_drain_freeze_raii() {
+  mark("[drainfreeze] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  if (vm.gc.stress == 0) {
+    Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+    n->name = nullptr;  // gc_alloc 不清零：字段逐一初始化
+    n->fn = nullptr;
+    n->user = nullptr;
+    n->user_free = nullptr;
+    n->owner = VAL_NONE;
+    n->name = pyl_str_c(vm, "boom");
+    n->fn = n_throw_bad_alloc;
+    uint32_t p_cb = gc_pin(vm, v_ptrv(n));
+    Value* q = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, 2 * sizeof(Value));
+    q[0] = vm.main_co.roots[p_cb];  // 回调对象
+    q[1] = v_int48(7);              // referent（弱回调只把 referent 传给 cb）
+    vm.weak_pending = q;
+    vm.weak_pending_n = 1;
+    vm.weak_pending_cap = 2;
+    bool threw = false;
+    try {
+      gc_drain_weak_callbacks(vm);
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    CHECK(threw);
+    CHECK(vm.gc.freeze == 0);                       // 修复前：freeze 永久 +1
+    CHECK(vm.weak_pending_n == 0 && vm.weak_pending == nullptr);
+    gc_unpin(vm, p_cb);
+    gc_minor(vm);  // GC 仍可用
+    CHECK(vm.gc.phase == GCS_PAUSE);
+  }
+  vm_destroy(vmp);
+  mark("[drainfreeze] done\n");
+}
+
+// 审核-14 E2/E3/E4：Engine 受保护入口对非 PylThrown 异常收口成失败（MemoryError/描述），
+// PylYield 原样上抛；import asyncio 失败保留真实原因。
+static void test_host_engine_foreign_exc() {
+  mark("[hostfx] enter\n");
+  pylua::Engine eng;
+  VM& vm = eng.raw();
+  bool yield_passed = false;
+  try {
+    pylua::host_try_call(vm, []() -> Value { throw PylYield{}; });
+  } catch (const PylYield&) {
+    yield_passed = true;
+  } catch (...) {
+  }
+  CHECK(yield_passed);  // E4：修复前被包成 RuntimeError
+  // E2：native 抛 bad_alloc → try_call 返回 false 且 last_error 是 MemoryError，VM 仍可用
+  eng.def_native("boom", +[](VM&, uint32_t, int, Dict*) -> Value { throw std::bad_alloc(); });
+  CHECK(eng.run_source("def call_boom():\n    return boom()\n") == 0);
+  int out = 0;
+  bool ok = eng.try_call<int>(&out, "call_boom");
+  CHECK(!ok);
+  CHECK(eng.last_error().find("MemoryError") != std::string::npos);
+  CHECK(eng.run_source("z = 5\n") == 0);
+  // E3：__import__ 失败 → try_call_async 带回 import 的真实原因而不是 "unavailable"
+  dict_del_str(vm, vm.modules, pyl_str_c(vm, "asyncio"));
+  eng.def_native("__import__", +[](VM& vm2, uint32_t, int, Dict*) -> Value {
+    pyl_error(vm2, EXC_IMPORT, "blocked import");
+  });
+  int aout = 0;
+  bool aok = eng.try_call_async<int>(&aout, "whatever");
+  CHECK(!aok);
+  CHECK(eng.last_error().find("blocked import") != std::string::npos);
+  mark("[hostfx] done\n");
+}
+
 // CRITICAL C3：CxxGuard 必须在 setjmp/vm.recover 之后注册——OOM longjmp 后清理链不得残留
 // 属于本层已退栈对象的守卫（旧实现会把 ~std::string 留给外层在死栈上执行）。
 static void test_cxx_guard_oom_order() {
@@ -6267,6 +6342,8 @@ int main(int argc, char** argv) {
     {"gc_atomic_may_young", test_gc_atomic_may_young},
     {"gc_destroy_mid_sweep_view", test_gc_destroy_mid_sweep_view},
     {"gc_freeze_throttle", test_gc_freeze_throttle},
+    {"gc_drain_freeze_raii", test_gc_drain_freeze_raii},
+    {"host_engine_foreign_exc", test_host_engine_foreign_exc},
     {"cxx_guard_oom_order", test_cxx_guard_oom_order},
     {"abi_temp_floor", test_abi_temp_floor},
     {"abi_handle_refcount", test_abi_handle_refcount},

@@ -17,6 +17,7 @@
 // 地址类型保留（清理登记只比较指针，不 setjmp/longjmp）。
 
 #include "host/pylua_ext.h"
+#include "mm/value.h"   // 值层单一来源（与 src/mm 共用一份定义）
 
 namespace pyl {
 
@@ -24,7 +25,7 @@ class VM;
 namespace mm { class ImmixSpace; struct Allocator; }  // src/mm 内存管理内核（Immix 空间/分配器，由 GC 持有）
 
 // C++ 异常控制流载体：异常对象只存 VM::err；PylThrown 无载荷。
-struct PylThrown {};
+using mm::PylThrown;
 // 协程 yield：从字节码循环抛到 pyl_resume 的专用载具。
 struct PylYield {};
 
@@ -38,63 +39,35 @@ struct JmpCleanup {
 };
 
 // ---- §3 值与内存表示：NaN-Boxing（技术方案 §3.1） ----
-using Value = uint64_t;
-struct GCObject;
+// 单一来源：src/mm/value.h（引擎与 src/mm 共用 Value/box/单例/取值器/GCObject 头）。
+using mm::Value;
+using mm::GCObject;
+namespace box = mm::box;
+using mm::VAL_NONE;
+using mm::VAL_TRUE;
+using mm::VAL_FALSE;
+using mm::VAL_UNDEF;
+using mm::VAL_NOSELF;
+using mm::vtag;
+using mm::v_is_tagged;
+using mm::v_is_double;
+using mm::v_is_int;
+using mm::v_int;
+using mm::i_fits48;
+using mm::v_int48;
+using mm::v_is_ptr;
+using mm::v_ptr;
+using mm::v_ptrv;
+using mm::v_dbl;
+using mm::v_dblv;
+using mm::v_is_none;
+using mm::v_is_bool;
+using mm::v_truthy_raw;
+
 struct Type;
 struct Shape;
 struct LocalPin;
 struct PinNode;
-
-namespace box {
-constexpr Value PAYLOAD = 0x0000FFFFFFFFFFFFull;
-constexpr uint64_t TAG_NAN    = 0x7FF8;  // 规范化 double NaN
-constexpr uint64_t TAG_PTR    = 0x7FFC;  // 堆对象指针(低48位)
-constexpr uint64_t TAG_INT    = 0x7FFD;  // int48
-constexpr uint64_t TAG_SINGLE = 0x7FFE;  // 单例(低16位枚举)
-constexpr uint64_t TAG_MISC   = 0x7FFF;  // 预留
-// ABI v9：插件/宿主可见的 GC 句柄。0x7FF9 在运行时内部未使用；负载 =
-// [47] 持久/临时 | [46:30] 代际(17) | [29:0] 槽号(30)。句柄表是 GC 根，搬迁时就地更新。
-constexpr uint64_t TAG_HANDLE = 0x7FF9;
-}
-
-// 单例
-constexpr Value VAL_NONE      = (0x7FFEull << 48) | 0;
-constexpr Value VAL_TRUE      = (0x7FFEull << 48) | 1;
-constexpr Value VAL_FALSE     = (0x7FFEull << 48) | 2;
-constexpr Value VAL_UNDEF     = (0x7FFEull << 48) | 4;  // 未初始化寄存器/已删槽位
-constexpr Value VAL_NOSELF    = (0x7FFEull << 48) | 5;
-
-inline uint64_t vtag(Value v) { return v >> 48; }
-// 0x7FF8 高位 = 规范化 double NaN（v_dblv 产物）——必须留在 double 域
-inline bool v_is_tagged(Value v) { uint64_t t = vtag(v); return t >= 0x7FF9 && t <= 0x7FFF; }
-inline bool v_is_double(Value v) { return !v_is_tagged(v); }
-inline bool v_is_int(Value v)    { return vtag(v) == 0x7FFD; }
-inline int64_t v_int(Value v)    { return (int64_t)(v << 16) >> 16; }
-inline bool i_fits48(int64_t i)  { return i >= -(1ll << 47) && i < (1ll << 47); }
-inline Value v_int48(int64_t i)  { return (0x7FFDull << 48) | ((uint64_t)i & box::PAYLOAD); }
-inline bool v_is_ptr(Value v)    { return vtag(v) == 0x7FFC; }
-inline GCObject* v_ptr(Value v)  { return (GCObject*)(v & box::PAYLOAD); }
-inline Value v_ptrv(const void* p) {
-  uintptr_t a = (uintptr_t)p;
-  return (0x7FFCull << 48) | (Value)a;
-}
-inline double v_dbl(Value v)     { return __builtin_bit_cast(double, v); }
-inline Value v_dblv(double d) {
-  uint64_t b = __builtin_bit_cast(uint64_t, d);
-  if (((b >> 52) & 0x7FF) == 0x7FF && (b & 0xFFFFFFFFFFFFFull) != 0)
-    return 0x7FF8ull << 48;  // NaN 规范化
-  return b;
-}
-inline bool v_is_none(Value v) { return v == VAL_NONE; }
-inline bool v_is_bool(Value v) { return v == VAL_TRUE || v == VAL_FALSE; }
-// 原始真值（不含容器 __len__/__bool__，实例由 VM 层补全）
-inline bool v_truthy_raw(Value v) {
-  if (v == VAL_TRUE) return true;
-  if (v == VAL_NONE || v == VAL_FALSE) return false;
-  if (v_is_int(v)) return v_int(v) != 0;
-  if (v_is_double(v)) { return v_dbl(v) != 0.0; }  // NaN 为真，与 Python 一致
-  return true;
-}
 
 // ---- §6.1 指令编码：op(7) A(8) k(1) B(8) C(8)，Lua 5.4 同型 ----
 using Instruction = uint32_t;
@@ -190,10 +163,11 @@ enum TypeTag : uint8_t {
   T_SHAPE,    // 对象布局 shape/hidden class（item 2，尾部追加）：不可变、可共享、GC 对象
   T_COUNT
 };
+static_assert(sizeof(TypeTag) == 1, "TypeTag 必须是单字节（与 GCObject::tt 一致）");
 
-// 16B 对象头：next/size/tt/marked。稳定身份号 uid 已惰性化（见 gc_obj_uid 侧表），
-// 不再内联——id()/默认 hash/LRU/插件身份键在首次使用时分配，IC 键改用对象地址+搬迁代际。tt是 TypeTag。
-struct GCObject { GCObject* next; uint32_t size; uint8_t tt; uint16_t marked; };
+// 16B 对象头定义在 src/mm/value.h（GCObject：next/size/tt/marked，单一来源）。
+// 稳定身份号 uid 已惰性化（见 gc_obj_uid 侧表），不再内联——id()/默认 hash/LRU/
+// 插件身份键在首次使用时分配，IC 键改用对象地址+搬迁代际。tt 是 TypeTag。
 
 struct Str       { GCObject h; uint32_t hash; uint32_t len; char data[]; };
 // 字节串：Str 同型布局（无 NUL 终止）。
@@ -625,6 +599,7 @@ struct ProtoMon {
 };
 
 // ---- GC（技术方案 §4.3：三色 + 分代，分代默认） ----
+// 对象 marked 位的**唯一权威布局**（mm::Heap 的私有位见 mm/object.h HB_*，互斥）。
 enum : uint8_t {
   GC_WHITE0 = 0, GC_WHITE1 = 1, GC_GRAY = 2, GC_BLACK = 3,  // marked 低2位
   GC_AGE_MASK = 0x7 << 2,
@@ -875,7 +850,7 @@ enum Rid : uint8_t {
 struct VM {
   // ================= 热区（解释器每指令/每调用/GC 快判读取）=================
   // 分配器
-  void* (*alloc_fn)(void* ud, void* ptr, size_t osize, size_t nsize);
+  mm::AllocFn alloc_fn;
   void* alloc_ud;
   // 调试热判标志（指令/调用/返回路径高频读取）
   uint8_t mon_active;        // 任一 tool 有全局/局部事件（指令头快判）
@@ -1010,7 +985,7 @@ struct VM {
 
 // ---- 核心 API（对象构造 / 值语义） ----
 // native 函数/插件回调执行期禁止搬迁（计数泄漏只会更保守，安全）。
-VM*   vm_create(void* (*alloc_fn)(void*, void*, size_t, size_t) = nullptr, void* alloc_ud = nullptr);
+VM*   vm_create(mm::AllocFn alloc_fn = nullptr, void* alloc_ud = nullptr);
 void  vm_destroy(VM* vm);
 // NotImplemented 判定：dunder 返回值是否为 NotImplemented 单例（prelude 未跑恒假）
 inline bool v_is_notimpl(VM& vm, Value v) { return v_is_ptr(vm.not_impl) && v == vm.not_impl; }
@@ -1026,7 +1001,8 @@ pyl_value abi_handle_perm(VM& vm, Value v);
 pyl_value abi_handle_retain(VM& vm, pyl_value h);
 // 解码：句柄校验代际/范围；立即数原样返回；陈旧句柄抛 RuntimeError。
 Value     abi_handle_get(VM& vm, pyl_value h);
-// 把槽里的临时句柄升级为持久句柄（不改立即数/已持久）；返回 1 表示发生升级。
+// 把槽里的临时句柄升级为持久句柄（立即数原样返回；已持久句柄校验后 refs++，返回 0）；
+// 返回 1 表示发生升级。两种情形都要为该槽配对一次 abi_handle_release。
 int       abi_handle_retain_slot(VM& vm, pyl_value* slot);
 void      abi_handle_release(VM& vm, pyl_value h);
 int       abi_handle_same(VM& vm, pyl_value a, pyl_value b);
@@ -1961,7 +1937,7 @@ inline void pyl_localpin_land(VM& vm, uint32_t mark) {
 // 使用域限定：仅 native 层与宿主嵌入层（含 precall/prim_type_call 等被调度循环调用的独立函数）。
 struct PinGuard {
   VM& vm; Coroutine* co; uint32_t slot;
-  static constexpr uint32_t kNoSlot = 0xFFFFFFFFu;
+  static constexpr uint32_t kNoSlot = mm::kNoSlot;
   PinGuard(VM& vm_, Value v) : vm(vm_), co(vm_.co), slot(gc_pin(vm_, v)) {}
   ~PinGuard() { if (slot != kNoSlot) gc_unpin_at(co, slot); }
   PinGuard(const PinGuard&) = delete;

@@ -318,7 +318,7 @@ GCObject* ImmixSpace::allocate_in(ImmixBlock* b, TypeTag tt, size_t size) {
   obj->next = nullptr;
   obj->size = static_cast<uint32_t>(size);
   obj->tt = tt;
-  obj->flags = kAgeNew;
+  obj->marked = kAgeNew;
 
   // mutator 分配同样要把占用 Line 标 LIVE：否则 bump 洞耗尽后 find_hole 会把
   // 这些 Line 当 FREE 再分配一次，原地覆盖存活对象（洞边界必须真实）。
@@ -500,7 +500,7 @@ void ImmixSpace::sweep(Heap& heap) {
           const uint32_t off =
               ((word << 6) + bit) * static_cast<uint32_t>(kObjectAlign);
           auto* obj = reinterpret_cast<GCObject*>(reinterpret_cast<uint8_t*>(b) + off);
-          obj->flags &= static_cast<uint16_t>(~(GC_MARKED | GC_PINNED | GC_FORWARDED));
+          obj->marked &= static_cast<uint16_t>(~(HB_MARKED | HB_PINNED | HB_FORWARDED));
           live_bytes_ += obj->size;
         }
       }
@@ -528,14 +528,14 @@ void ImmixSpace::sweep(Heap& heap) {
             ((word << 6) + bit) * static_cast<uint32_t>(kObjectAlign);
         auto* obj = reinterpret_cast<GCObject*>(reinterpret_cast<uint8_t*>(b) + off);
 
-        if (obj->flags & GC_FORWARDED) {
+        if (obj->marked & HB_FORWARDED) {
           // 已复制到别处：本块内是死内存，payload 所有权已转移。
           block_clear_alloc_bit(b, off);
           if (used_bytes_ >= obj->size) used_bytes_ -= obj->size;
           continue;
         }
 
-        if (!(obj->flags & GC_MARKED)) {
+        if (!(obj->marked & HB_MARKED)) {
           // 真死对象：释放外置载荷。
           const TypeDescriptor& td = types[obj->tt < kTypeCount ? obj->tt : 0];
           if (td.free_payload) td.free_payload(heap, obj);
@@ -547,12 +547,12 @@ void ImmixSpace::sweep(Heap& heap) {
         // pinned 原地存活（或 OOM 回退保留）。pin 只对本轮有效。
         has_live = true;
         live_bytes_ += obj->size;
-        obj->flags &= static_cast<uint16_t>(~(GC_MARKED | GC_PINNED | GC_FORWARDED));
+        obj->marked &= static_cast<uint16_t>(~(HB_MARKED | HB_PINNED | HB_FORWARDED));
         // 每存活一轮年龄 +1 级（封顶 3）：Heap::evacuate 按 promote_after_minors 读取。
         {
-          const uint16_t age = gc_age(obj);
-          if (age < (3u << GC_AGE_SHIFT))
-            gc_set_age(obj, static_cast<uint16_t>(age + (1u << GC_AGE_SHIFT)));
+          const uint16_t age = hb_age(obj);
+          if (age < (3u << HB_AGE_SHIFT))
+            hb_set_age(obj, static_cast<uint16_t>(age + (1u << HB_AGE_SHIFT)));
         }
         // 仍留在 Immix 的对象不能标成 AGE_OLD；下一轮若解除 pin 再晋升。
       }
@@ -662,7 +662,7 @@ void ImmixSpace::clear_marks() noexcept {
         const uint32_t off =
             ((word << 6) + bit) * static_cast<uint32_t>(kObjectAlign);
         auto* obj = reinterpret_cast<GCObject*>(reinterpret_cast<uint8_t*>(b) + off);
-        obj->flags &= static_cast<uint16_t>(~(GC_MARKED | GC_PINNED | GC_FORWARDED));
+        obj->marked &= static_cast<uint16_t>(~(HB_MARKED | HB_PINNED | HB_FORWARDED));
       }
     }
   }

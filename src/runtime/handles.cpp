@@ -13,7 +13,8 @@
 //     abi_handle_retain_slot（升级）各产生一份所有权（refs++）；每一次都必须配对
 //     abi_handle_release。refs 归零才回收槽、推进代际、允许槽复用。
 //   · abi_handle_retain 对持久句柄就地 refs++ 并返回同一个 token（同一句柄可被多方共享）；
-//     abi_handle_retain_slot 对已是持久的句柄只做有效性校验，不新增所有权。
+//     abi_handle_retain_slot 对已是持久的句柄校验后 refs++ 并返回 0（同样要配对一次 release，
+//     与常规契约一致——审核-14 E1：旧注释误称“不新增所有权”）。
 //   · 插件对象在 free/清理钩子里释放自己的字段；漏 release 是泄漏（APICHECK 会报告）。
 //
 // 句柄表是单线程 VM 的 owner 线程数据；aio 跨线程只允许立即数。

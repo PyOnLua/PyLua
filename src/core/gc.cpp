@@ -3614,20 +3614,37 @@ void gc_clear_weakrefs(VM& vm, bool minor) {
   }
 }
 // drain 公共骨架（weak 回调 / __del__ 终结器同型）
+// 计数与队列块都走 RAII：回调经 pyl_pcall，非 PylThrown（系统 OOM 的 std::bad_alloc 等）会
+// 穿出本函数——旧实现此时 gc.freeze 永不复位（此后 GC 全跳过）且队列块泄漏（审核-14 H2）。
 template <typename Body>
 static void gc_drain_queue(VM& vm, Value** queue, uint32_t* qn, uint32_t* qcap, Body body) {
   // 窗外先备好栈容量：栈只增不减，备好后窗内每轮 pcall 调用帧恒走快路径
   stack_ensure(vm, vm.co, vm.co->stack_top + 2);
-  vm.gc.freeze++;
+  struct FreezeGuard {
+    GC& g;
+    explicit FreezeGuard(GC& g_) : g(g_) { g.freeze++; }
+    ~FreezeGuard() { if (g.freeze) g.freeze--; }
+    FreezeGuard(const FreezeGuard&) = delete;
+    FreezeGuard& operator=(const FreezeGuard&) = delete;
+  } fg(vm.gc);
   uint32_t n = *qn;
   Value* q = *queue;
+  struct QGuard {
+    VM& vm;
+    Value* p;
+    QGuard(VM& v, Value* q) : vm(v), p(q) {}
+    ~QGuard() {
+      if (p) vm.alloc_fn(vm.alloc_ud, p, 0, 0);
+    }
+    QGuard(const QGuard&) = delete;
+    QGuard& operator=(const QGuard&) = delete;
+  } qg(vm, q);
   *qn = 0;  // 先清零计数防重入双跑；drain 中新入队（不可能——freeze 屏蔽）转下轮
   *queue = nullptr;
   *qcap = 0;
   for (uint32_t i = 0; i < n; i++) body(vm, q, i);
   vm.alloc_fn(vm.alloc_ud, q, 0, 0);
-  q = nullptr;  // R12：规范 §8 释放后置空
-  vm.gc.freeze--;
+  qg.p = nullptr;
 }
 
 // drain（gc_check / gc_full 入口）：cb(referent)。

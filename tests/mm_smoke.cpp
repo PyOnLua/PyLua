@@ -162,7 +162,7 @@ int main() {
     heap.collect_full();
     assert(v_is_ptr(root.value()));
     auto* top = static_cast<Box*>(v_ptr(root.value()));
-    assert((top->flags & GC_OLD) != 0);
+    assert((top->marked & HB_OLD) != 0);
     assert(v_is_ptr(top->child));
     std::printf("full ok: %p\n", static_cast<void*>(top));
   }
@@ -446,7 +446,7 @@ int main() {
     heap.register_type(1, td);
     Root<Box> root(heap, static_cast<Box*>(v_ptr(make_box(heap, VAL_NONE))));
     heap.collect_minor(false);
-    assert(gc_is_old(v_ptr(root.value())));
+    assert(hb_is_old(v_ptr(root.value())));
     std::printf("promote_after=1 ok\n");
   }
   {
@@ -459,11 +459,11 @@ int main() {
     heap.register_type(1, td);
     Root<Box> root(heap, static_cast<Box*>(v_ptr(make_box(heap, VAL_NONE))));
     heap.collect_minor(false);
-    assert(!gc_is_old(v_ptr(root.value())));
+    assert(!hb_is_old(v_ptr(root.value())));
     heap.collect_minor(false);
-    assert(!gc_is_old(v_ptr(root.value())));
+    assert(!hb_is_old(v_ptr(root.value())));
     heap.collect_minor(false);
-    assert(gc_is_old(v_ptr(root.value())));
+    assert(hb_is_old(v_ptr(root.value())));
     std::printf("promote_after=3 ok\n");
   }
 

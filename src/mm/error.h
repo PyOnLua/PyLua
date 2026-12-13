@@ -101,7 +101,7 @@ class [[nodiscard]] Result<void> {
 // ---------------------------------------------------------------------------
 // PylThrown / ErrorState
 // ---------------------------------------------------------------------------
-struct PylThrown final {};
+// PylThrown 定义在 value.h（引擎与 src/mm 共用一份，无载荷）。
 
 // 异常载荷的唯一事实源。Value 是 GC 对象（异常实例）或 VAL_NONE。
 class ErrorState {

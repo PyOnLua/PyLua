@@ -109,11 +109,11 @@ GCObject* Heap::allocate(TypeTag tt, size_t size) {
   if (!obj) obj = old_.allocate(tt, size);
   if (!obj) raise_memory_error(size);
 
-  uint16_t flags = (obj->flags & GC_OLD) ? static_cast<uint16_t>(GC_OLD | kAgeOld)
+  uint16_t flags = (obj->marked & HB_OLD) ? static_cast<uint16_t>(HB_OLD | kAgeOld)
                                          : static_cast<uint16_t>(kAgeNew);
-  if (td.flags & kTypeFinalizable) flags |= GC_FINALIZABLE;
-  if (td.flags & kTypeWeak) flags |= GC_WEAK;
-  obj->flags = flags;
+  if (td.flags & kTypeFinalizable) flags |= HB_FINALIZABLE;
+  if (td.flags & kTypeWeak) flags |= HB_WEAK;
+  obj->marked = flags;
   return obj;
 }
 
@@ -122,10 +122,10 @@ GCObject* Heap::allocate_old(TypeTag tt, size_t size) {
   if (!obj) raise_memory_error(size);
 
   const TypeDescriptor& td = type_of(tt);
-  uint16_t flags = static_cast<uint16_t>(GC_OLD | kAgeOld);
-  if (td.flags & kTypeFinalizable) flags |= GC_FINALIZABLE;
-  if (td.flags & kTypeWeak) flags |= GC_WEAK;
-  obj->flags = flags;
+  uint16_t flags = static_cast<uint16_t>(HB_OLD | kAgeOld);
+  if (td.flags & kTypeFinalizable) flags |= HB_FINALIZABLE;
+  if (td.flags & kTypeWeak) flags |= HB_WEAK;
+  obj->marked = flags;
   return obj;
 }
 
@@ -187,8 +187,8 @@ void Heap::assert_gc_allowed(const char* site) const {
 // ===========================================================================
 void Heap::mark_object(GCObject* obj) {
   if (!obj) return;
-  if (obj->flags & GC_MARKED) return;
-  obj->flags |= GC_MARKED;
+  if (obj->marked & HB_MARKED) return;
+  obj->marked |= HB_MARKED;
   if (young_.owns(obj)) young_.mark_lines(obj);
   push_or_abort(gray_, obj);
 }
@@ -202,13 +202,13 @@ void Heap::mark_value(Value* slot) {
   if (!obj) return;
 
   if (young_.owns(obj)) {
-    if (obj->flags & GC_FORWARDED) {
+    if (obj->marked & HB_FORWARDED) {
       *slot = v_ptrv(obj->next);
       return;
     }
     // 已标记（含已复制到 evac 块）的对象不得再次搬迁。
     if (phase_ == Phase::MinorMark &&
-        !(obj->flags & (GC_PINNED | GC_MARKED))) {
+        !(obj->marked & (HB_PINNED | HB_MARKED))) {
       GCObject* moved = evacuate(obj);
       *slot = v_ptrv(moved);
       obj = moved;
@@ -218,7 +218,7 @@ void Heap::mark_value(Value* slot) {
   }
 
   // 老年代：minor 不标记；major 正常标记。
-  if (phase_ == Phase::MinorMark && gc_is_old(obj)) return;
+  if (phase_ == Phase::MinorMark && hb_is_old(obj)) return;
   mark_object(obj);
 }
 
@@ -227,12 +227,12 @@ void Heap::mark_object_slot(GCObject** slot) {
   GCObject* obj = *slot;
 
   if (young_.owns(obj)) {
-    if (obj->flags & GC_FORWARDED) {
+    if (obj->marked & HB_FORWARDED) {
       *slot = static_cast<GCObject*>(obj->next);
       return;
     }
     if (phase_ == Phase::MinorMark &&
-        !(obj->flags & (GC_PINNED | GC_MARKED))) {
+        !(obj->marked & (HB_PINNED | HB_MARKED))) {
       GCObject* moved = evacuate(obj);
       *slot = moved;
       obj = moved;
@@ -241,7 +241,7 @@ void Heap::mark_object_slot(GCObject** slot) {
     return;
   }
 
-  if (phase_ == Phase::MinorMark && gc_is_old(obj)) return;
+  if (phase_ == Phase::MinorMark && hb_is_old(obj)) return;
   mark_object(obj);
 }
 
@@ -262,8 +262,8 @@ bool Heap::try_pin_conservative(uintptr_t word) noexcept {
     GCObject* obj = young_.object_start_for(p);
     if (!obj) return false;
 
-    if (!(obj->flags & GC_PINNED)) {
-      obj->flags |= GC_PINNED;
+    if (!(obj->marked & HB_PINNED)) {
+      obj->marked |= HB_PINNED;
       young_.note_pinned();
     }
     young_.mark_lines(obj);
@@ -284,11 +284,11 @@ bool Heap::try_pin_conservative(uintptr_t word) noexcept {
 
 GCObject* Heap::evacuate(GCObject* obj) {
   if (!obj) return nullptr;
-  if (obj->flags & GC_PINNED) {
+  if (obj->marked & HB_PINNED) {
     young_.mark_lines(obj);
     return obj;
   }
-  if (obj->flags & GC_FORWARDED) return static_cast<GCObject*>(obj->next);
+  if (obj->marked & HB_FORWARDED) return static_cast<GCObject*>(obj->next);
 
   // 防御：已经在搬迁目标块里的对象（本轮已完成复制）绝不能再复制一次。
   ImmixBlock* blk = young_.block_of(obj);
@@ -302,7 +302,7 @@ GCObject* Heap::evacuate(GCObject* obj) {
   uint32_t need_age = cfg_.promote_after_minors > 1 ? cfg_.promote_after_minors - 1u : 0u;
   if (need_age > 3u) need_age = 3u;
   const uint32_t age_level =
-      (static_cast<uint32_t>(obj->flags & GC_AGE_MASK)) >> GC_AGE_SHIFT;
+      (static_cast<uint32_t>(obj->marked & HB_AGE_MASK)) >> HB_AGE_SHIFT;
   const bool promote = promote_all_ || age_level >= need_age;
 
   GCObject* dst = nullptr;
@@ -312,13 +312,13 @@ GCObject* Heap::evacuate(GCObject* obj) {
 
   if (!dst) {
     // to-space/老年代都满：退化为原地钉住。正确性优先，下一轮再搬。
-    obj->flags |= GC_PINNED;
+    obj->marked |= HB_PINNED;
     young_.mark_lines(obj);
     young_.note_pinned();
     return obj;
   }
 
-  const bool promoted = (dst->flags & GC_OLD) != 0;
+  const bool promoted = (dst->marked & HB_OLD) != 0;
   // OldSpace::allocate 通过 obj->next 头插进老年代单链；memcpy 会覆盖该链指针，
   // 不保存/恢复会把 dst 之前的全部老年代对象从链上截断（永久泄漏且 sweep 不可见）。
   GCObject* const old_link = promoted ? dst->next : nullptr;
@@ -326,22 +326,22 @@ GCObject* Heap::evacuate(GCObject* obj) {
   dst->next = old_link;
 
   const uint16_t keep = static_cast<uint16_t>(
-      obj->flags & ~(GC_MARKED | GC_PINNED | GC_FORWARDED | GC_REMEMBERED |
-                     GC_AGE_MASK | GC_OLD));
+      obj->marked & ~(HB_MARKED | HB_PINNED | HB_FORWARDED | HB_REMEMBERED |
+                     HB_AGE_MASK | HB_OLD));
   // 复制存活 = 又活过一轮：年龄 +1 级（封顶 3）。不能固定写 kAgeSurvival——
   // promote_after_minors>2 时年龄永远停在 1 级，第三次 minor 也无法晋升。
   uint32_t next_level = age_level + 1u;
   if (next_level > 3u) next_level = 3u;
-  const uint16_t next_age = static_cast<uint16_t>(next_level << GC_AGE_SHIFT);
-  dst->flags = static_cast<uint16_t>(
-      keep | GC_MARKED | (promoted ? (GC_OLD | kAgeOld) : next_age));
+  const uint16_t next_age = static_cast<uint16_t>(next_level << HB_AGE_SHIFT);
+  dst->marked = static_cast<uint16_t>(
+      keep | HB_MARKED | (promoted ? (HB_OLD | kAgeOld) : next_age));
 
   if (promoted) {
     promoted_bytes_ += obj->size;
     push_or_abort(promoted_this_minor_, dst);
     if (td.traverse) {
       // 晋升对象可能指向年轻子对象；登记记忆集，下一轮扫描它的槽。
-      dst->flags |= GC_REMEMBERED;
+      dst->marked |= HB_REMEMBERED;
       push_or_abort(remembered_, dst);
     }
   } else {
@@ -350,7 +350,7 @@ GCObject* Heap::evacuate(GCObject* obj) {
 
   if (td.relocate_fixup) td.relocate_fixup(dst, obj);
 
-  obj->flags |= GC_FORWARDED;
+  obj->marked |= HB_FORWARDED;
   obj->next = dst;
 
   push_or_abort(gray_, dst);
@@ -358,14 +358,14 @@ GCObject* Heap::evacuate(GCObject* obj) {
 }
 
 GCObject* Heap::resurrect_finalizer(GCObject* obj) {
-  if (!obj || (obj->flags & (GC_FORWARDED | GC_FINALIZED))) return obj;
+  if (!obj || (obj->marked & (HB_FORWARDED | HB_FINALIZED))) return obj;
 
   const TypeDescriptor& td = type_of(obj->tt);
   GCObject* dst = old_.allocate(obj->tt, obj->size);
 
   if (!dst) {
     // 老年代分配失败：原地钉住保活，队列仍登记（调用方必须尽快挂根）。
-    obj->flags |= GC_PINNED | GC_FINALIZABLE | GC_FINALIZED;
+    obj->marked |= HB_PINNED | HB_FINALIZABLE | HB_FINALIZED;
     young_.mark_lines(obj);
     young_.note_pinned();
     mark_object(obj);
@@ -378,17 +378,17 @@ GCObject* Heap::resurrect_finalizer(GCObject* obj) {
   std::memcpy(dst, obj, obj->size);
   dst->next = old_link;
   const uint16_t keep = static_cast<uint16_t>(
-      obj->flags & ~(GC_MARKED | GC_PINNED | GC_FORWARDED | GC_REMEMBERED |
-                     GC_AGE_MASK | GC_OLD));
-  dst->flags = static_cast<uint16_t>(keep | GC_OLD | kAgeOld | GC_MARKED |
-                                     GC_FINALIZABLE | GC_FINALIZED);
+      obj->marked & ~(HB_MARKED | HB_PINNED | HB_FORWARDED | HB_REMEMBERED |
+                     HB_AGE_MASK | HB_OLD));
+  dst->marked = static_cast<uint16_t>(keep | HB_OLD | kAgeOld | HB_MARKED |
+                                     HB_FINALIZABLE | HB_FINALIZED);
   if (td.relocate_fixup) td.relocate_fixup(dst, obj);
 
-  obj->flags |= GC_FORWARDED;
+  obj->marked |= HB_FORWARDED;
   obj->next = dst;
 
   if (td.traverse) {
-    dst->flags |= GC_REMEMBERED;
+    dst->marked |= HB_REMEMBERED;
     push_or_abort(remembered_, dst);
   }
   push_or_abort(promoted_this_minor_, dst);
@@ -462,12 +462,12 @@ void Heap::trace_remembered() {
   keep.reserve(pending.size() + remembered_.size());
 
   for (GCObject* holder : pending) {
-    if (!holder || !(holder->flags & GC_REMEMBERED)) continue;
+    if (!holder || !(holder->marked & HB_REMEMBERED)) continue;
     if (holder_has_young_child(holder)) {
       trace_object(holder);
       keep.push_back(holder);
     } else {
-      holder->flags &= static_cast<uint16_t>(~GC_REMEMBERED);
+      holder->marked &= static_cast<uint16_t>(~HB_REMEMBERED);
     }
   }
 
@@ -483,10 +483,10 @@ void Heap::filter_remembered() {
 
   for (GCObject* holder : remembered_) {
     if (!holder) continue;
-    if ((holder->flags & GC_MARKED) && !(holder->flags & GC_FORWARDED)) {
+    if ((holder->marked & HB_MARKED) && !(holder->marked & HB_FORWARDED)) {
       keep.push_back(holder);
     } else {
-      holder->flags &= static_cast<uint16_t>(~GC_REMEMBERED);
+      holder->marked &= static_cast<uint16_t>(~HB_REMEMBERED);
     }
   }
   remembered_.swap(keep);
@@ -495,7 +495,7 @@ void Heap::filter_remembered() {
 void Heap::finalizer_scan_cb(void* ctx, GCObject* obj) {
   auto* heap = static_cast<Heap*>(ctx);
   if (!obj) return;
-  if (obj->flags & (GC_MARKED | GC_FORWARDED | GC_FINALIZED)) return;
+  if (obj->marked & (HB_MARKED | HB_FORWARDED | HB_FINALIZED)) return;
 
   const TypeDescriptor& td = heap->type_of(obj->tt);
   if (!(td.flags & kTypeFinalizable)) return;
@@ -505,7 +505,7 @@ void Heap::finalizer_scan_cb(void* ctx, GCObject* obj) {
 void Heap::major_mark_young_cb(void* ctx, GCObject* obj) {
   auto* heap = static_cast<Heap*>(ctx);
   if (!obj) return;
-  if (obj->flags & GC_PINNED) heap->mark_object(obj);
+  if (obj->marked & HB_PINNED) heap->mark_object(obj);
 }
 
 void Heap::destroy_young_cb(void* ctx, GCObject* obj) {
@@ -517,10 +517,10 @@ void Heap::destroy_young_cb(void* ctx, GCObject* obj) {
 
 void Heap::resurrect_old_finalizers() {
   for (GCObject* obj = old_.head(); obj; obj = obj->next) {
-    if (obj->flags & (GC_MARKED | GC_FINALIZED)) continue;
+    if (obj->marked & (HB_MARKED | HB_FINALIZED)) continue;
     const TypeDescriptor& td = type_of(obj->tt);
     if (!(td.flags & kTypeFinalizable)) continue;
-    obj->flags |= GC_MARKED | GC_FINALIZABLE | GC_FINALIZED;
+    obj->marked |= HB_MARKED | HB_FINALIZABLE | HB_FINALIZED;
     push_or_abort(gray_, obj);
     push_or_abort(final_queue_, v_ptrv(obj));
   }
@@ -535,13 +535,13 @@ void Heap::process_weak_slots() {
     GCObject* obj = v_ptr(v);
     if (!obj) continue;
 
-    if (obj->flags & GC_FORWARDED) {
+    if (obj->marked & HB_FORWARDED) {
       *slot = v_ptrv(obj->next);
       continue;
     }
 
-    bool alive = (obj->flags & GC_MARKED) != 0;
-    if (!alive && phase_ == Phase::MinorMark && gc_is_old(obj)) alive = true;
+    bool alive = (obj->marked & HB_MARKED) != 0;
+    if (!alive && phase_ == Phase::MinorMark && hb_is_old(obj)) alive = true;
 
     if (!alive) {
       *slot = VAL_NONE;
@@ -632,7 +632,7 @@ void Heap::collect_minor(bool promote_all) {
 
   // 5) 清掉 minor 期间在晋升对象上留下的标记位。
   for (GCObject* obj : promoted_this_minor_) {
-    obj->flags &= static_cast<uint16_t>(~(GC_MARKED | GC_FORWARDED));
+    obj->marked &= static_cast<uint16_t>(~(HB_MARKED | HB_FORWARDED));
   }
   promoted_this_minor_.clear();
 
@@ -709,13 +709,13 @@ void Heap::write_barrier(GCObject* holder, Value* slot, Value value) {
   *slot = value;
 
   if (!holder || !v_is_ptr(value)) return;
-  if (!gc_is_old(holder)) return;
+  if (!hb_is_old(holder)) return;
 
   GCObject* child = v_ptr(value);
   if (!child || !young_.owns(child)) return;
-  if (holder->flags & GC_REMEMBERED) return;
+  if (holder->marked & HB_REMEMBERED) return;
 
-  holder->flags |= GC_REMEMBERED;
+  holder->marked |= HB_REMEMBERED;
   push_or_abort(remembered_, holder);
 }
 
