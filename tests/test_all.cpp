@@ -2072,6 +2072,7 @@ static void test_plc_meta_roundtrip() {
   env1 = (Dict*)v_ptr(vm->co->roots[pe1]);  // 可搬：脚本经 RETURN 安全点的 minor 可能已搬迁
   Value refv;
   CHECK(dict_get_str(*vm, env1, pyl_str_c(*vm, "f"), &refv));
+  (void)refv;  // 仅确认源码执行产出了 f；后续一律从 pin 根槽重取（可搬）
   Proto* p = pyl_compile(*vm, src, (uint32_t)strlen(src), "<plcmeta>", "m");
   CHECK(p != nullptr);
   if (p) {
@@ -2096,10 +2097,14 @@ static void test_plc_meta_roundtrip() {
       Dict* env2 = pyl_new_dict(*vm);
       uint32_t pe2 = gc_pin(*vm, v_ptrv(env2));
       pyl_call(*vm, pyl_make_module_fn(*vm, q, env2), nullptr, 0);
-      Value fv;
+      // 可搬：deserialize/pyl_call 内的安全点可能已搬迁 env1/env2——从 pin 根槽重取。
+      env2 = (Dict*)v_ptr(vm->co->roots[pe2]);
+      env1 = (Dict*)v_ptr(vm->co->roots[pe1]);
+      Value fv, refv2;
       CHECK(dict_get_str(*vm, env2, pyl_str_c(*vm, "f"), &fv));
+      CHECK(dict_get_str(*vm, env1, pyl_str_c(*vm, "f"), &refv2));
       if (v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION) {
-        Proto* rp = ((Function*)v_ptr(refv))->p;
+        Proto* rp = ((Function*)v_ptr(refv2))->p;  // Proto 非搬
         Proto* qp = ((Function*)v_ptr(fv))->p;
         CHECK(str_is(qp->doc, "doc of f") && str_is(rp->doc, "doc of f"));
         CHECK(str_is(qp->qualname, "f") && str_is(rp->qualname, "f"));
@@ -2107,8 +2112,14 @@ static void test_plc_meta_roundtrip() {
         {  // 注解（PEP 649）：往返后 __annotations__ 仍求值出同样的类型对象；两份字典条目数一致
           Value qa = pyl_getattr(*vm, fv, pyl_str_c(*vm, "__annotations__"));
           uint32_t pqa = gc_pin(*vm, qa);
-          Value ra = pyl_getattr(*vm, refv, pyl_str_c(*vm, "__annotations__"));
+          // 上一次 getattr 可能搬迁 fv/refv2：重取函数后再求 ra。
+          env2 = (Dict*)v_ptr(vm->co->roots[pe2]);
+          env1 = (Dict*)v_ptr(vm->co->roots[pe1]);
+          dict_get_str(*vm, env2, pyl_str_c(*vm, "f"), &fv);
+          dict_get_str(*vm, env1, pyl_str_c(*vm, "f"), &refv2);
+          Value ra = pyl_getattr(*vm, refv2, pyl_str_c(*vm, "__annotations__"));
           uint32_t pra = gc_pin(*vm, ra);
+          qa = vm->co->roots[pqa];  // 第二次 getattr 同样可能搬迁 qa
           Value ai = VAL_NONE, ri = VAL_NONE;
           CHECK(v_is_ptr(qa) && v_ptr(qa)->tt == T_DICT &&
                 dict_get_str(*vm, (Dict*)v_ptr(qa), pyl_str_c(*vm, "a"), &ai) &&
@@ -2389,6 +2400,8 @@ static void test_plc_closure_roundtrip() {
           Dict* env2 = pyl_new_dict(*vm);
           uint32_t pe2 = gc_pin(*vm, v_ptrv(env2));
           pyl_call(*vm, pyl_make_module_fn(*vm, q, env2), nullptr, 0);
+          // 可搬：deserialize/pyl_call 内的安全点可能已搬迁 env2——从 pin 根槽重取。
+          env2 = (Dict*)v_ptr(vm->co->roots[pe2]);
           Value ov;
           CHECK(dict_get_str(*vm, env2, pyl_str_c(*vm, "r"), &ov));
           CHECK(v_int(ov) == ref);
