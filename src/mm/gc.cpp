@@ -117,10 +117,13 @@ GCObject* Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
   if (size > 0xFFFFFFFFu) return nullptr;
 
   const TypeDescriptor& td = type_of(tt);
+  // 增量 major 期间也允许年轻代分配：major 只清扫老年代，新生对象（含 major 窗口内
+  // 新建的）不在本轮待扫链上；老→幼边由写屏障登记，且下一轮 minor 会全量重扫老对象兜底。
+  // 强制老年代的只有：非移动/大对象/关闭年轻代（自定义分配器契约）。
   const bool force_old =
       cfg_.disable_young ||
       (td.flags & (kTypeNonMoving | kTypeLargeOnly)) != 0 ||
-      size > cfg_.large_object_threshold || phase_ != Phase::Idle;
+      size > cfg_.large_object_threshold;
 
   GCObject* obj = nullptr;
   if (!force_old) obj = young_.allocate(tt, size);
@@ -778,6 +781,7 @@ void Heap::collect_minor(bool promote_all, bool no_move) {
     process_weak_slots();
     propagate();
   }
+  if (hooks_.before_sweep) hooks_.before_sweep(hooks_.user, false);
   young_.sweep(*this);
 
   // 5) 晋升到老年代的对象：清掉本轮颜色/运行时位，回白并置 OLD。
@@ -835,6 +839,12 @@ void Heap::atomic_finish() {
 
   trace_roots();
   propagate();
+  // 增量窗口兜底：脚本在 PROPAGATE 期间写入的旧→X 边不一定都经过写屏障登记；
+  // 翻白前对**本轮已标黑的老对象**再做一次重扫，把其当前槽值统一标灰。
+  // 只扫活对象：扫死对象会把它们的子图标活，造成"父死子活、滞留一轮"。
+  for (GCObject* o = old_.head(); o; o = o->next)
+    if (is_marked_major(o)) trace_object(o);
+  propagate();
   // 可达子图已全部标黑后翻白：此后 current_white 才是本轮死色。
   current_white_ ^= 1;
 
@@ -854,6 +864,8 @@ void Heap::atomic_finish() {
   }
   filter_remembered();
 
+  // 老年代清扫前同样给引擎一次处理死亡对象副作用的窗口（MemView exports 等）。
+  if (hooks_.before_sweep) hooks_.before_sweep(hooks_.user, true);
   // 原子收尾完成后进入可续扫：head_ 摘到待扫链，新分配只进 head_。
   old_.begin_sweep();
   phase_ = Phase::MajorSweep;
@@ -881,8 +893,10 @@ bool Heap::major_step(size_t budget_bytes) {
     // young 颜色：否则下一轮 no-move minor 的 mark_object 遇到陈旧 BLACK 会早退，
     // 漏标 major 之后新增的子对象，sweep 后留下悬垂引用。
     young_.clear_marks(current_white_);
-    // 清扫已把幸存老对象的 OBJ_REMEMBERED 位清掉：旧记忆集向量作废，下一轮 minor
-    // 按需重新登记（否则向量只增不减，回收代价随回收次数线性增长）。
+    // 清扫已把幸存老对象的 OBJ_REMEMBERED 位清掉，但清扫窗口内的写屏障可能又把位置上；
+    // 若只清向量不清位，下一轮 minor 的兜底登记会因"位已在"跳过入列 → 漏扫该 holder
+    // 的幼年子对象。这里统一复位位并丢弃向量，下一轮 minor 重新登记。
+    for (GCObject* o = old_.head(); o; o = o->next) o->marked &= static_cast<uint16_t>(~OBJ_REMEMBERED);
     remembered_.clear();
     phase_ = Phase::Idle;
     in_gc_ = false;

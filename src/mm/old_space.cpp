@@ -80,6 +80,9 @@ bool OldSpace::sweep_step(Heap& heap, size_t budget_bytes) {
     if (scanned >= budget_bytes && scanned != 0) break;
     GCObject* obj = sweep_cursor_;
     sweep_cursor_ = obj->next;
+    // sweep_head_ 必须始终指向待扫链首：已处理节点会被重链到 head_ 或释放，
+    // 若仍留在 sweep_head_ 上，vm_destroy 的 destroy() 会把它二次释放。
+    if (obj == sweep_head_) sweep_head_ = sweep_cursor_;
     obj->next = nullptr;
     scanned += obj->size;
 

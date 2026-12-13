@@ -93,6 +93,11 @@ struct HeapHooks {
   bool (*on_weak_clear)(void* user, Value* slot, Value dead_value) = nullptr;
   // 逐对象终结资格（实例按类 MRO 动态判定 __del__；协程按状态）。禁止分配。
   bool (*is_finalizable)(void* user, GCObject* obj) = nullptr;
+
+  // 清扫前回调（禁止分配）：引擎在 young sweep / old begin_sweep 前处理内核不认识的
+  // 跨对象副作用（如死亡 MemView 归还 owner 的导出计数）。major=false 只查年轻代
+  // （老年代本轮不清扫），major=true 两代都查（仅本轮已判死者）。
+  void (*before_sweep)(void* user, bool major) = nullptr;
 };
 
 struct HeapStats {

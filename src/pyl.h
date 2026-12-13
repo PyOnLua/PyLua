@@ -1082,7 +1082,7 @@ void  gc_drain_finalizers(VM& vm);
 void  prof_sample(VM& vm);                     // gc_check 入口调用（enabled 时轻量）
 void  prof_destroy(VM& vm);                    // vm_destroy：释放 prof 状态
 // TypeTag 注册表：traverse/free_payload 按类型注册表分派——每个TypeTag 必须显式注册（标量/无资源类型注册共享 no-op）
-typedef void (*GcTraverseFn)(VM&, GCObject*);  // 遍历子引用（经 gc_mark_value 回灰）
+typedef void (*GcTraverseFn)(mm::Heap&, GCObject*, mm::SlotVisitor&);  // 遍历子引用（槽经 visitor 暴露/搬迁写回）
 typedef void (*GcFreeFn)(VM&, GCObject*);      // 释放裸资源（经 gc_pf_free；契约同 free_payload 碑）
 void  gc_register_type(TypeTag tt, const char* name, GcTraverseFn trav, GcFreeFn fre);
 // 注册表进程级一次性初始化：vm_create 在首次 gc_alloc 之前调用（此后分配热路径免逐次守卫检查）。
