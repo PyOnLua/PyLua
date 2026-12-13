@@ -2988,8 +2988,55 @@ static void test_gc_ic_epoch_sweep() {
   const uint32_t e1 = vm.ic_addr_epoch;
   gc_full(vm);   // 完整 major 周期收尾
   CHECK(vm.ic_addr_epoch != e1);
+  // 16 位地址代际回绕：bump 必须同时前推填充代际（valid），让旧槽在执行侧与
+  // GC 遍历侧同时失效，避免旧地址键与新对象"同代同址"假命中。
+  vm.ic_addr_epoch = 0xFFFF;
+  const uint8_t ie0 = vm.ic_epoch;
+  gc_minor(vm);
+  CHECK(vm.ic_addr_epoch == 1);
+  CHECK(vm.ic_epoch != ie0);
   vm_destroy(vmp);
   mark("[gc-ic-epoch-sweep] done\n");
+}
+
+// GC：终结器 drain 期间其余待终结对象必须全程挂根。__del__ 内 gc.collect() 会重入
+// full GC；修复前只有当前项被 RootScope 钉住，其余项被当垃圾回收 -> 只有 1 次回调。
+// 注意：PYLUA_GC_STRESS=1 下每个安全点都 full GC，会逐个提前终结而掩盖该缺陷，
+// 所以 stress 档跳过（与 test_gc_drain_freeze_raii 同型）。
+static void test_gc_finalizer_reentrant_collect() {
+  mark("[gc-finalizer-reentrant] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  if (vm.gc.stress == 0) {
+    Dict* env = pyl_new_dict(vm);
+    uint32_t p_env = gc_pin(vm, v_ptrv(env));
+    const char* src =
+        "import gc\n"
+        "calls = []\n"
+        "class A:\n"
+        "    def __init__(self, n):\n"
+        "        self.n = n\n"
+        "    def __del__(self):\n"
+        "        gc.collect()\n"
+        "        calls.append(self.n)\n"
+        "def make():\n"
+        "    for i in range(8):\n"
+        "        A(i)\n"
+        "make()\n"
+        "gc.collect()\n"
+        "n_calls = len(calls)\n"
+        "ok = (sorted(calls) == list(range(8)))\n";
+    CHECK(pyl_run_source_env(vm, src, (uint32_t)strlen(src), "<finreent>", env) == 0);
+    env = (Dict*)v_ptr(vm.co->roots[p_env]);
+    Value v;
+    CHECK(dict_get_str(vm, env, pyl_str_c(vm, "n_calls"), &v));
+    CHECK(v_is_int(v) && v_int(v) == 8);
+    CHECK(dict_get_str(vm, env, pyl_str_c(vm, "ok"), &v));
+    CHECK(v == VAL_TRUE);
+    gc_unpin(vm, p_env);
+  }
+  vm_destroy(vmp);
+  mark("[gc-finalizer-reentrant] done\n");
 }
 
 // Host ABI：Conv<std::vector<T>>::to 必须走 list_reserve（内联缓冲不能 realloc）
@@ -5305,6 +5352,7 @@ int main(int argc, char** argv) {
     {"gc_sweep_strtab", test_gc_sweep_strtab_revive},
     {"gc_uid_table", test_gc_uid_table},
     {"gc_ic_epoch_sweep", test_gc_ic_epoch_sweep},
+    {"gc_finalizer_reentrant", test_gc_finalizer_reentrant_collect},
     {"conv_vector_inline", test_conv_vector_inline},
     {"gc_sweep_barrier", test_gc_sweep_barrier},
     {"type_namespace_purify", test_type_namespace_purify},

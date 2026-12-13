@@ -90,6 +90,11 @@ class BlockArena {
   Allocator* alloc_ = nullptr;
   size_t chunk_bytes_ = kBlockArenaChunkBytesDefault;
   Chunk* chunks_ = nullptr;
+  // owns()/block_of() 是标记热路径：先用全局 [lo_,hi_) 快拒，再命中缓存。
+  // 单线程 VM；chunk 只在 reset() 整体释放，缓存随之失效。
+  mutable Chunk* last_hit_ = nullptr;
+  uintptr_t lo_ = 0;
+  uintptr_t hi_ = 0;
 };
 
 class ImmixSpace {

@@ -5,11 +5,10 @@
 //
 // 本文件只依赖 <bit>/<cstddef>/<cstdint>，不依赖 VM / Heap / GC 任何一层。
 //
-// ⚠ GCObject 的 16 位 `marked` 字段：
-//   · 权威位布局在 src/pyl.h 的「GC」段（三色 bit0-1、分代年龄 bit2-4、驻留/
-//     终结/转发/epoch 等），产品对象全部按它解释；
-//   · src/mm 的 Heap 目前未被引擎使用（只由 tests/mm_smoke 驱动），它的私有位义
-//     见 mm/object.h 的 HB_* 区段；两套布局互斥，禁止在同一对象上混用。
+// GCObject 的 16 位 `marked` 字段：
+//   · 权威位布局就在本文件下方（OBJ_*）；src/pyl.h 的 GC_* 与 src/mm/object.h 的 HB_*
+//     都是它的别名，全仓只有一套布局，禁止另立副本。
+//   · src/mm::Heap 是引擎唯一的收集器；本文件的位布局直接决定产品对象的三色/年龄语义。
 // ============================================================================
 #pragma once
 
@@ -96,7 +95,8 @@ static_assert(sizeof(GCObject) == 16, "GCObject 头必须保持 16 B");
 // ---------------------------------------------------------------------------
 // 三色协议（白位翻转 + epoch）：
 //   0-1   color：0/1=白（current_white 决定哪一个是本轮死色）、2=灰、3=黑
-//   2-4   age：0=NEW 1=SURVIVAL 2=OLD 3=TOUCHED（bit4 保留，mask 0x7 与引擎一致）
+//   2-3   age：0=NEW 1=SURVIVAL 2=OLD 3=TOUCHED（2 位，mask 0x3）
+//   4     OLD       物理老年代位（与年龄计数分离）
 //   5     INTERNED     驻留串（sweep 时摘 strtab）
 //   6     FINALIZABLE  对象可终结（实例 __del__ / 协程 finally）
 //   7     FINALIZED    已入终结队列（防重复）
@@ -104,14 +104,14 @@ static_assert(sizeof(GCObject) == 16, "GCObject 头必须保持 16 B");
 //   9     HASH_OK      哈希已计算
 //   10    ASCII        str 全 ASCII
 //   11    FORWARDED    年轻代已复制；next 指向新地址
-//   12    COPY_PROMOTE 晋升对象的子图跟随晋升
+//   12    COPY_PROMOTE 预留（当前只被清除，未使用）
 //   13    PINNED       本轮被保守扫描/回退路径钉住，不得搬迁
 //   14-15 EPOCH       增量 major 标记代际（1..3；0=未标记/新对象）
 //
 // 判定口径：
 //   · 分代 minor：存活 = color==BLACK（OLD 对象不参与 minor 清扫）；
 //   · 增量 major：存活 = color==BLACK 且 EPOCH==当前 mark_epoch。
-//   · 对象是否老年代：age >= AGE_OLD（不单独占 OLD 位）。
+//   · 对象是否老年代：看 OBJ_OLD 位（hb_is_old）。
 // ===========================================================================
 enum : uint16_t {
   OBJ_COLOR_MASK = 0x3,

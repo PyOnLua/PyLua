@@ -55,6 +55,9 @@ void BlockArena::reset(Allocator* alloc, size_t chunk_bytes) noexcept {
     c = next;
   }
   chunks_ = nullptr;
+  last_hit_ = nullptr;
+  lo_ = 0;
+  hi_ = 0;
   alloc_ = alloc;
   chunk_bytes_ = normalize_chunk_bytes(chunk_bytes);
 }
@@ -85,23 +88,49 @@ uint8_t* BlockArena::new_chunk(size_t want_bytes) {
   c->base = base;
   c->bytes = bytes;
   chunks_ = c;
+  const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
+  const uintptr_t hi = lo + bytes;
+  if (lo_ == 0 && hi_ == 0) {
+    lo_ = lo;
+    hi_ = hi;
+  } else {
+    if (lo < lo_) lo_ = lo;
+    if (hi > hi_) hi_ = hi;
+  }
   return base;
 }
 
 bool BlockArena::owns(const void* p) const noexcept {
   const auto addr = reinterpret_cast<uintptr_t>(p);
-  for (const Chunk* c = chunks_; c; c = c->next) {
+  if (addr < lo_ || addr >= hi_) return false;
+  if (Chunk* h = last_hit_) {
+    const auto hlo = reinterpret_cast<uintptr_t>(h->base);
+    if (addr >= hlo && addr < hlo + h->bytes) return true;
+  }
+  for (Chunk* c = chunks_; c; c = c->next) {
     const auto lo = reinterpret_cast<uintptr_t>(c->base);
-    if (addr >= lo && addr < lo + c->bytes) return true;
+    if (addr >= lo && addr < lo + c->bytes) {
+      last_hit_ = c;
+      return true;
+    }
   }
   return false;
 }
 
 ImmixBlock* BlockArena::block_of(const void* p) const noexcept {
   const auto addr = reinterpret_cast<uintptr_t>(p);
-  for (const Chunk* c = chunks_; c; c = c->next) {
+  if (addr < lo_ || addr >= hi_) return nullptr;
+  if (Chunk* h = last_hit_) {
+    const auto hlo = reinterpret_cast<uintptr_t>(h->base);
+    if (addr >= hlo && addr < hlo + h->bytes) {
+      const uintptr_t block_addr = hlo + ((addr - hlo) & ~static_cast<uintptr_t>(kBlockBytes - 1u));
+      return reinterpret_cast<ImmixBlock*>(block_addr);
+    }
+  }
+  for (Chunk* c = chunks_; c; c = c->next) {
     const auto lo = reinterpret_cast<uintptr_t>(c->base);
     if (addr >= lo && addr < lo + c->bytes) {
+      last_hit_ = c;
       const uintptr_t block_addr = lo + ((addr - lo) & ~static_cast<uintptr_t>(kBlockBytes - 1u));
       return reinterpret_cast<ImmixBlock*>(block_addr);
     }
@@ -358,6 +387,17 @@ GCObject* ImmixSpace::allocate(TypeTag tt, size_t size) {
       current_->limit = (start + run) * static_cast<uint32_t>(kLineBytes);
       current_->search_line = start + run;
       continue;
+    }
+    // 二次机会：search_line 单调前进会漏掉它之前的洞（当时的对象更大，装不下）。
+    // 当前对象更小时，从块首重扫一遍再决定是否报废；找不到才标 Full。
+    if (current_->search_line > kFirstUsableLine) {
+      current_->search_line = static_cast<uint32_t>(kFirstUsableLine);
+      if (find_hole(current_, need_lines, &start, &run)) {
+        current_->cursor = start * static_cast<uint32_t>(kLineBytes);
+        current_->limit = (start + run) * static_cast<uint32_t>(kLineBytes);
+        current_->search_line = start + run;
+        continue;
+      }
     }
 
     // 当前 Block 的 Hole 用完：它可能已无任何 FREE Line，不能回 recyclable，
