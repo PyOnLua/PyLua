@@ -11,7 +11,7 @@
 //        · 地址落在 Immix 区段内；
 //        · 通过对象起始位图找到最近对象头（支持内部指针）；
 //        · 校验 p < obj + obj->size；
-//        · 命中则 GC_PINNED + Line 标 LIVE + 入灰。
+//        · 命中则 HB_PINNED + Line 标 LIVE + 入灰。
 //
 // 约束：
 //   · 只 Pin，绝不搬迁、绝不改写 C 栈内容；

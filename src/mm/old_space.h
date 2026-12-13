@@ -40,7 +40,7 @@ class OldSpace {
   // 失败返回 nullptr（调用方负责置 MemoryError）。
   [[nodiscard]] GCObject* allocate(TypeTag tt, size_t size);
 
-  // 标记-清扫：保留 GC_MARKED，释放其余对象并归还内存。
+  // 标记-清扫：保留 HB_MARKED，释放其余对象并归还内存。
   void sweep(Heap& heap);
 
   [[nodiscard]] GCObject* head() const noexcept { return head_; }

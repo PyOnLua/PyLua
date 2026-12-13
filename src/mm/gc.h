@@ -165,7 +165,7 @@ class Heap {
 
   [[nodiscard]] bool is_young(const void* p) const noexcept { return young_.owns(p); }
   [[nodiscard]] bool is_old(const GCObject* o) const noexcept {
-    return o && (o->flags & GC_OLD) != 0;
+    return o && (o->marked & HB_OLD) != 0;
   }
 
   // APICHECK：NoGCGuard 计数。

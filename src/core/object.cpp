@@ -3229,6 +3229,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       Function* fn = (Function*)v_ptr(pfn.get());
       Value fav;
       if (fn->slots && dict_get_str(vm, fn->slots, name, &fav)) { *out = fav; return true; }
+      fn = (Function*)v_ptr(pfn.get());  // 查找可重入（generic 字典键 __eq__/__hash__）→ 重取
       if (dunder_name(name, 7) &&
           (str_eq(name, pyl_str_c(vm, "__globals__")) || str_eq(name, pyl_rstr(vm, RID_MODULE)) ||
            str_eq(name, pyl_str_c(vm, "__code__")))) {
@@ -3236,6 +3237,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         return true;
       }
       if (fn->attrs && dict_get_str(vm, fn->attrs, name, &fav)) { *out = fav; return true; }
+      fn = (Function*)v_ptr(pfn.get());  // 同上：attrs 查找可重入
       if (fn->p->name && str_eq(name, pyl_rstr(vm, RID_NAME))) { *out = v_ptrv(fn->p->name); return true; }
       if (str_eq(name, pyl_str_c(vm, "__annotations__")) || str_eq(name, pyl_str_c(vm, "__annotate__")) ||
           str_eq(name, pyl_str_c(vm, "__type_params__")) ||
@@ -4014,6 +4016,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       Function* f = (Function*)v_ptr(pfn.get());
       Value fav;
       if (f->slots && dict_get_str(vm, f->slots, name, &fav)) return fav;
+      f = (Function*)v_ptr(pfn.get());  // 查找可重入（generic 字典键 __eq__/__hash__）→ 重取
       // 合成属性全是 dunder 名：非 dunder 名直接落到 attrs → 方法表，不做名字比较
       if (dunder_name(name, 7) &&
           (str_eq(name, pyl_str_c(vm, "__globals__")) || str_eq(name, pyl_rstr(vm, RID_MODULE)))) {
@@ -4040,6 +4043,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
         return code;
       }
       if (f->attrs && dict_get_str(vm, f->attrs, name, &fav)) return fav;
+      f = (Function*)v_ptr(pfn.get());  // attrs 查找可重入（generic 键哈希）→ 重取
       if (dunder_name(name, 7)) {
       if (str_eq(name, pyl_rstr(vm, RID_DICT))) {
         if (!f->attrs) {
@@ -4584,8 +4588,10 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
         gc_barrier(vm, o, v_ptrv(*slotp));  // 首建边屏障（同实例 attrs 的 B2）
       }
       dict_set_str(vm, *slotp, name, v);
-      if (str_eq(name, pyl_str_c(vm, "__annotations__")))  // 赋值即缓存；__annotate__ 置 None（CPython 同）
-        dict_set_str(vm, fn->slots, pyl_str_c(vm, "__annotate__"), VAL_NONE);
+      if (str_eq(name, pyl_str_c(vm, "__annotations__"))) {  // 赋值即缓存；__annotate__ 置 None（CPython 同）
+        Function* fn2 = (Function*)v_ptr(pfn.get());  // dict_set_str 可重入（generic 键哈希）→ 重取
+        dict_set_str(vm, fn2->slots, pyl_str_c(vm, "__annotate__"), VAL_NONE);
+      }
       return;
     }
     if (o->tt == T_MODULE) {

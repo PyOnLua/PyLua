@@ -55,7 +55,7 @@ GCObject* OldSpace::allocate(TypeTag tt, size_t size) {
   obj->next = head_;
   obj->size = static_cast<uint32_t>(size);
   obj->tt = tt;
-  obj->flags = static_cast<uint16_t>(GC_OLD | kAgeOld);
+  obj->marked = static_cast<uint16_t>(HB_OLD | kAgeOld);
 
   head_ = obj;
   bytes_ += size;
@@ -72,8 +72,8 @@ void OldSpace::sweep(Heap& heap) {
     GCObject* next = obj->next;
     obj->next = nullptr;
 
-    if (obj->flags & GC_MARKED) {
-      obj->flags &= static_cast<uint16_t>(~(GC_MARKED | GC_PINNED | GC_FORWARDED));
+    if (obj->marked & HB_MARKED) {
+      obj->marked &= static_cast<uint16_t>(~(HB_MARKED | HB_PINNED | HB_FORWARDED));
       obj->next = kept;
       kept = obj;
     } else {

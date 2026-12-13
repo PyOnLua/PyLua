@@ -120,9 +120,9 @@ else()
   target_compile_definitions(pylua_core PUBLIC PYLUA_CPP_THROW=1)
 endif()
 
-# ---- 下一代内存子系统（src/mm）：独立目标，启用异常；暂不接入 pylua_core ----
-# 对应 docs 的长跳解决方案：PylThrown/Result、Immix、保守 Pinning。
-# 旧 pylua_core 保持 -fno-exceptions；两边互不影响。
+# ---- src/mm 子系统库（pylua_mm / mm_smoke）----
+# src/mm 已编入 pylua_core（PYL_SRC 递归含 src/*.cpp）；此目标供 tests/mm_smoke
+# 单独链接，与主内核共用同一套头文件（value.h 为值层单一来源）。
 file(GLOB_RECURSE PYL_MM_SRC CONFIGURE_DEPENDS src/mm/*.cpp)
 add_library(pylua_mm STATIC ${PYL_MM_SRC})
 target_include_directories(pylua_mm PUBLIC ${CMAKE_SOURCE_DIR}/src)

@@ -3477,10 +3477,9 @@ enter_loop:;
         }
         // 慢路径可重入用户 __setattr__/property setter：obj/val 的寄存器槽可能被闭包改写，
         // 下方 IC 回填还要解引用裸 in —— 钉住接收者与值直到本指令结束。
-        // 铁律：调度循环内禁非平凡析构局部 → 无析构链节点（正常出口显式摘链，长跳按水位摘除）。
-        PinNode pn_obj, pn_val;
-        pin_node_attach(vm, pn_obj, obj);
-        pin_node_attach(vm, pn_val, val);
+        // longjmp 已移除（M1）：调度循环里的根改回 RAII——非 PylThrown（OOM 的 bad_alloc 等）
+        // 也由栈展开统一摘链；裸节点依赖落点水位，计数与链分叉时会留脏节点（审核-14 H2）。
+        LocalPin lp_obj(vm, obj), lp_val(vm, val);
         pyl_setattr(vm, obj, name, val);  // 慢路径（__setattr__ 钩子 / property setter / 新键插入）
         in = (Instance*)v_ptr(obj);  // 钩子里的 GC 可能搬迁接收者（链节点已就地更新）
         if (!in->attrs && !vm.gc.shape_off) {
@@ -3522,17 +3521,12 @@ enter_loop:;
             }
           }
         }
-        pin_node_detach(pn_val);
-        pin_node_detach(pn_obj);
+        // lp_obj/lp_val 随作用域（continue/栈展开）自动摘链
         base = vm.co->ci->base;  // pyl_setattr 可重入 __setattr__/setter
         continue;
       }
-      PinNode pn_obj, pn_val;
-      pin_node_attach(vm, pn_obj, obj);  // 同上：慢路径可重入，寄存器槽不可作根
-      pin_node_attach(vm, pn_val, val);
+      LocalPin lp_obj(vm, obj), lp_val(vm, val);  // 同上：慢路径可重入，寄存器槽不可作根
       pyl_setattr(vm, obj, name, val);
-      pin_node_detach(pn_val);
-      pin_node_detach(pn_obj);
       base = vm.co->ci->base;
       continue;
     }
@@ -4050,9 +4044,9 @@ enter_loop:;
       // 慢路径：precall 全量分发，随后按形状回填缓存（多形/复杂形状不缓存）。
       // 键必须在 precall 之后按被调者的现地址算：入帧前的 fp 是旧地址，配上新
       // ic_addr_epoch 会让搬迁后的同址新函数假命中（CALL 直跳错误 Proto）。
-      // 铁律：调度循环内禁非平凡析构局部 → 无析构链节点；precall 后按现地址取键。
-      PinNode pn_callee;
-      pin_node_attach(vm, pn_callee, callee);
+      // 铁律（longjmp 版）已随 M1 退役：改用 RAII 根节点；非 PylThrown 也由栈展开摘链。
+      // precall 后按现地址取键。
+      LocalPin lp_callee(vm, callee);
       int pre_rc = precall(vm, fi, nargs, nullptr);
       Value callee_now = callee;  // 链节点已就地更新到搬迁后地址
       uintptr_t ic_key1 = 0;
@@ -4075,7 +4069,7 @@ enter_loop:;
           }
         }
       }
-      pin_node_detach(pn_callee);  // 键已取，摘链
+      // 键已取：lp_callee 随作用域/栈展开自动摘链
       if (pre_rc == PRE_PY_FRAME) {
         ic->key1 = ic_key1; ic->key2 = ic_key2; ic->kind = 8;
         ic->val = VAL_NONE;  // kind8 不持 GC 引用（防止槽从值缓存 kind 切换时滞留）
@@ -4122,15 +4116,14 @@ enter_loop:;
           pyl_error(vm, EXC_TYPE, "**kwargs argument must be a dict");
         kw = (Dict*)v_ptr(kv);
       }
-      // kw 寄存器会被被调帧覆盖：用局部根节点保住到 bind_args/native 调用消费为止。
-      // 铁律：调度循环内禁非平凡析构局部 → 无析构链节点，正常出口显式摘链。
+      // kw 寄存器会被被调帧覆盖：RAII 根节点保住到 bind_args/native 调用消费为止
+      // （longjmp 已移除，栈展开自动摘链）。
       Value kwv = kw ? v_ptrv(kw) : VAL_NONE;
-      PinNode pn_kw;
-      pin_node_attach(vm, pn_kw, kwv);
+      LocalPin lp_kw(vm, kwv);
       stack_grow(vm, vm.co, fi + la->size + 4);
       for (uint32_t i = 0; i < la->size; i++) vm.co->stack[fi + 1 + i] = la->items[i];
       int pre_rc = precall(vm, fi, la->size, kw);
-      pin_node_detach(pn_kw);  // precall 已消费 kw
+      // precall 已消费 kw：lp_kw 随作用域/栈展开自动摘链
       if (pre_rc == PRE_PY_FRAME) {
         ci = vm.co->ci;
         base = ci->base;
@@ -4178,10 +4171,9 @@ enter_loop:;
           pyl_error(vm, EXC_RUNTIME, "TAILCALL kw expects dict");
         kw = (Dict*)v_ptr(kwv);
       }
-      // 铁律：调度循环内禁非平凡析构局部 → 无析构链节点（每个正常出口显式摘链）。
+      // longjmp 已移除：RAII 根节点，栈展开自动摘链。
       Value kwv = kw ? v_ptrv(kw) : VAL_NONE;
-      PinNode pn_kw;
-      pin_node_attach(vm, pn_kw, kwv);
+      LocalPin lp_kw(vm, kwv);
       Coroutine* co = vm.co;
       // bound 解包（self 方法递归——状态机主流形态；上限 4 跳防病态链）
       for (int gd = 0; gd < 4 && v_is_ptr(fv) && v_ptr(fv)->tt == T_BOUND; gd++) {
@@ -4213,7 +4205,7 @@ enter_loop:;
         }
         co->roots_n = roots0;
         co->stack[fi] = nr;
-        pin_node_detach(pn_kw);  // native 已消费 kw
+        // native 已消费 kw：lp_kw 随作用域/栈展开自动摘链
         gc_safepoint_blocked(vm);
         VM_BREAK();
       }
@@ -4221,7 +4213,7 @@ enter_loop:;
         // 调试开启时不做尾调用帧复用：保留 f_back 帧链（pdb w/u/d 与 CPython 一致）
         if (__builtin_expect(vm.mon_active != 0, 0)) {
           int mrc = precall(vm, fi, nargs, kw);
-          pin_node_detach(pn_kw);  // precall 已消费 kw
+          // precall 已消费 kw：lp_kw 随作用域/栈展开自动摘链
           if (mrc == PRE_PY_FRAME) {
             ci = vm.co->ci;
             base = ci->base;
@@ -4274,7 +4266,7 @@ enter_loop:;
         base = ci->base;
         pc = p->code;
         ci = vm.co->ci;  // SYNC 展开式（同 CALL_LIST）
-        pin_node_detach(pn_kw);  // bind_args 已消费 kw
+        // bind_args 已消费 kw：lp_kw 随作用域/栈展开自动摘链
         gc_safepoint_blocked(vm);  // 安全点（原 CALL 尾同款）
         base = vm.co->ci->base;  // gc_check 可经 drain 回调/缩容搬迁栈
         continue;
@@ -4301,7 +4293,7 @@ enter_loop:;
           r = pyl_call_kw(vm, fv, co->stack + fi + 1, nargs, kw);
         }
         co->stack[fi] = r;
-        pin_node_detach(pn_kw);  // 调用已消费 kw
+        // 调用已消费 kw：lp_kw 随作用域/栈展开自动摘链
         gc_safepoint_blocked(vm);
         VM_BREAK();  // 下条 RETURN 收尾
       }
@@ -5067,15 +5059,13 @@ enter_loop:;
       if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
         if (!exc_is(vm, v, EXC_BASE))
           pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
-        // 铁律：调度循环内禁非平凡析构局部。本支路必然 longjmp，链节点由落点水位摘除；
-        // exc_link 可经用户 __setattr__ 重入并搬迁异常值，链节点就地更新局部量（审计-11 M4）。
-        PinNode pn_v;
-        pin_node_attach(vm, pn_v, v);
+        // longjmp 已移除：RAII 在 pyl_throw 展开时自动摘链；exc_link 可经用户 __setattr__
+        // 重入并搬迁异常值，LocalPin 就地更新局部量（审计-11 M4）。
+        LocalPin lp_v(vm, v);
         if (i_k(inst)) {
           Value cause = R(i_b(inst));
           chk_def(vm, cause);  // 缺省/垃圾槽不得进 exc_link
-          PinNode pn_cause;  // exc_link 可重入：cause 随链节点就地更新
-          pin_node_attach(vm, pn_cause, cause);
+          LocalPin lp_cause(vm, cause);  // exc_link 可重入：cause 随栈展开自动摘链
           if (!v_is_none(cause)) exc_link(vm, v, "__cause__", cause);
           exc_link(vm, v, "__suppress_context__", VAL_TRUE);
         }
@@ -5085,11 +5075,9 @@ enter_loop:;
         // 🔴局部名不得叫 inst——会遮蔽指令变量致 i_k/i_b 读 Value 位（本轮实踩）
         Value cause = i_k(inst) ? R(i_b(inst)) : VAL_NONE;
         chk_def(vm, cause);  // 同上：缺省槽在 exc_link 前拦截
-        PinNode pn_cause;  // 构造异常实例可重入用户 __new__/__init__
-        pin_node_attach(vm, pn_cause, cause);
+        LocalPin lp_cause(vm, cause);  // 构造异常实例可重入用户 __new__/__init__
         Value exc_inst = pyl_call(vm, v, nullptr, 0);
-        PinNode pn_exc;
-        pin_node_attach(vm, pn_exc, exc_inst);
+        LocalPin lp_exc(vm, exc_inst);
         if (!(v_is_ptr(exc_inst) && v_ptr(exc_inst)->tt == T_INSTANCE &&
               exc_is(vm, exc_inst, EXC_BASE)))
           pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
@@ -5327,6 +5315,14 @@ int pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out) {
     if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
     return pcall_land(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, out,
                       pause_depth0, localpin_n0);
+  } catch (...) {
+    // 非 PylThrown（std::bad_alloc 等）：同一落点收口后原样上抛——绝不能让异常带着本层
+    // 已销毁的 recover 令牌/局部 pin 水位逃出去（否则 vm.recover 悬垂、GC 状态错乱）。
+    if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
+    pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_depth0,
+                     localpin_n0);
+    vm.err_pending = 0;
+    throw;
   }
   vm.recover = saved;
   vm.err_pending = 0;
@@ -5356,6 +5352,13 @@ int pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out) {
     if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
     return pcall_land(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, out,
                       pause_depth0, localpin_n0);
+  } catch (...) {
+    // 同 pyl_pcall：非 PylThrown 也要收口后再抛（回收链路里的 fn 可能抛 bad_alloc）
+    if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
+    pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_depth0,
+                     localpin_n0);
+    vm.err_pending = 0;
+    throw;
   }
   vm.recover = saved;
   vm.err_pending = 0;

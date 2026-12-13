@@ -19,6 +19,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "value.h"
+
 #if defined(__GNUC__) || defined(__clang__)
 #define PYL_MM_LIKELY(x) __builtin_expect(!!(x), 1)
 #define PYL_MM_UNLIKELY(x) __builtin_expect(!!(x), 0)
@@ -76,9 +78,8 @@ inline constexpr uint8_t kLineLive = 1;
 // Value 指针只编码低 48 位。
 inline constexpr uint64_t kMaxValueAddress = (1ull << 48);
 
-// RootStack 分配失败时返回的哨兵下标。
-inline constexpr uint32_t kNoRootIndex = 0xFFFFFFFFu;
-inline constexpr uint32_t kNoSlot = kNoRootIndex;
+// RootStack 分配失败时返回的哨兵下标（kNoSlot 定义在 value.h，与引擎 PinGuard 共用）。
+inline constexpr uint32_t kNoRootIndex = kNoSlot;
 
 static_assert((kBlockBytes % kLineBytes) == 0, "Block 必须由整数条 Line 组成");
 static_assert((kBlockArenaChunkBytesDefault % kBlockBytes) == 0, "区段默认值必须由整数个 Block 组成");

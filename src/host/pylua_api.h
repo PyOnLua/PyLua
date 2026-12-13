@@ -8,6 +8,7 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -400,11 +401,19 @@ static inline Value host_try_call(VM& vm, F&& fn) {
 #if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
   char ebuf[512];
   bool caught = false;
+  bool mem_err = false;
   try {
     return fn();
   } catch (const PylThrown&) {
     // VM 已挂起脚本异常（类型信息在 vm.err），不得再包装成 RuntimeError。
     throw;
+  } catch (const PylYield&) {
+    // 协程 yield 载体：不是错误，交回调度层（pyl_resume / 内联 resume）处理。
+    throw;
+  } catch (const std::bad_alloc&) {
+    std::snprintf(ebuf, sizeof(ebuf), "out of memory");
+    caught = true;
+    mem_err = true;
   } catch (const std::exception& e) {
     std::snprintf(ebuf, sizeof(ebuf), "%s", e.what());
     caught = true;
@@ -412,7 +421,7 @@ static inline Value host_try_call(VM& vm, F&& fn) {
     std::snprintf(ebuf, sizeof(ebuf), "unknown C++ exception");
     caught = true;
   }
-  if (caught) pyl_error(vm, EXC_RUNTIME, "%s", ebuf);
+  if (caught) pyl_error(vm, mem_err ? EXC_MEMORY : EXC_RUNTIME, "%s", ebuf);
   return VAL_NONE;
 #else
   (void)vm;
@@ -774,14 +783,16 @@ class Engine {
     do {
       Value f = global_of(module, fn);
       if (f == VAL_NONE) {
-        last_error_ = "function not found: " + std::string(module) + "." + fn;
+        char eb[320];
+        std::snprintf(eb, sizeof(eb), "function not found: %s.%s", module, fn);
+        set_error(eb);
         break;
       }
       PinGuard fpin(*vm_, f);
       PinnedCallArgs<Args...> pa(*vm_, args...);
       Value r;
       if (pyl_pcall(*vm_, fpin.get(), pa.data(), (uint32_t)sizeof...(Args), &r) != 0) {
-        last_error_ = exc_text(*vm_, r);
+        set_error_from_exc(vm, r);
         break;
       }
       ok = guarded_from(*vm_, r, out);
@@ -793,7 +804,27 @@ class Engine {
       Value errv = vm.err;
       PinGuard perr(vm, errv);
       vm.err_pending = 0;
-      last_error_ = exc_text(vm, errv);
+      set_error_from_exc(vm, errv);
+      return false;
+    } catch (const PylYield&) {
+      // 协程载体不是错误：收口后原样上抛（本层不消费）
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                       localpin_n0);
+      vm.err_pending = 0;
+      throw;
+    } catch (const std::bad_alloc&) {
+      land_foreign(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                   localpin_n0, "MemoryError: out of memory");
+      return false;
+    } catch (const std::exception& e) {
+      char eb[288];
+      std::snprintf(eb, sizeof(eb), "C++ exception in try_call: %s", e.what());
+      land_foreign(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                   localpin_n0, eb);
+      return false;
+    } catch (...) {
+      land_foreign(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                   localpin_n0, "unknown C++ exception in try_call");
       return false;
     }
     vm.recover = saved;
@@ -849,30 +880,34 @@ class Engine {
     do {
       Value runf = asyncio_run_fn();
       if (runf == VAL_NONE) {
-        last_error_ = "asyncio module unavailable";
+        if (last_error_.empty()) set_error("asyncio module unavailable");  // 保留 import 的真实原因
         break;
       }
       PinGuard prun(*vm_, runf);
       Value f = global_of(module, fn);
       if (f == VAL_NONE) {
-        last_error_ = "function not found: " + std::string(module) + "." + fn;
+        char eb[320];
+        std::snprintf(eb, sizeof(eb), "function not found: %s.%s", module, fn);
+        set_error(eb);
         break;
       }
       PinGuard fpin(*vm_, f);
       PinnedCallArgs<Args...> pa(*vm_, args...);
       Value coro;
       if (pyl_pcall(*vm_, fpin.get(), pa.data(), (uint32_t)sizeof...(Args), &coro) != 0) {
-        last_error_ = exc_text(*vm_, coro);
+        set_error_from_exc(vm, coro);
         break;
       }
       if (!v_is_ptr(coro) || v_ptr(coro)->tt != T_COROUTINE) {
-        last_error_ = std::string(fn) + " is not an async function";
+        char eb[288];
+        std::snprintf(eb, sizeof(eb), "%s is not an async function", fn);
+        set_error(eb);
         break;
       }
       Value run_args[1] = {coro};
       Value r;
       if (pyl_pcall(*vm_, prun.get(), run_args, 1, &r) != 0) {  // 传不钉：coro 入口压栈成根
-        last_error_ = exc_text(*vm_, r);
+        set_error_from_exc(vm, r);
         break;
       }
       ok = guarded_from(*vm_, r, out);
@@ -884,7 +919,26 @@ class Engine {
       Value errv = vm.err;
       PinGuard perr(vm, errv);
       vm.err_pending = 0;
-      last_error_ = exc_text(vm, errv);
+      set_error_from_exc(vm, errv);
+      return false;
+    } catch (const PylYield&) {
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                       localpin_n0);
+      vm.err_pending = 0;
+      throw;
+    } catch (const std::bad_alloc&) {
+      land_foreign(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                   localpin_n0, "MemoryError: out of memory");
+      return false;
+    } catch (const std::exception& e) {
+      char eb[288];
+      std::snprintf(eb, sizeof(eb), "C++ exception in try_call_async: %s", e.what());
+      land_foreign(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                   localpin_n0, eb);
+      return false;
+    } catch (...) {
+      land_foreign(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                   localpin_n0, "unknown C++ exception in try_call_async");
       return false;
     }
     vm.recover = saved;
@@ -1095,6 +1149,26 @@ class Engine {
   std::vector<std::shared_ptr<void>> keep_;
   std::vector<void*> keep_raw_;
 
+  // 受保护 API 的错误文本：格式化/拼接本身可能抛（std::bad_alloc），绝不能漏给宿主
+  void set_error(const char* msg) {
+    try { last_error_ = msg; } catch (...) { last_error_.clear(); }
+  }
+  void set_error_str(const std::string& msg) {
+    try { last_error_ = msg; } catch (...) { last_error_.clear(); }
+  }
+  void set_error_from_exc(VM& vm, Value exc) {
+    try { last_error_ = exc_text(vm, exc); } catch (...) { last_error_.clear(); }
+  }
+  // 非 PylThrown（std::bad_alloc 等）穿出受保护帧：落点收口 + 错误文本，调用方返回 false
+  void land_foreign(VM& vm, jmp_buf* jb, jmp_buf* saved, Coroutine* co, CallInfo* ci,
+                    uint32_t top, uint32_t roots_n, uint32_t pause_d0, uint32_t lp0,
+                    const char* msg) {
+    pyl_gc_pause_land(vm, pause_d0);
+    pyl_land_recover(vm, jb, saved, co, ci, top, roots_n, pause_d0, lp0);
+    vm.err_pending = 0;
+    set_error(msg);
+  }
+
   // try_* 尾部 Ret 转换保护帧
   template <typename Ret>
   bool guarded_from(VM& vm, Value r, Ret* out, bool format_err = true) {
@@ -1117,11 +1191,30 @@ class Engine {
       vm.err_pending = 0;
       if (format_err) {
         if (v_is_ptr(vm.mem_err) && vm.err == vm.mem_err) {
-          last_error_ = "MemoryError: out of memory";
+          set_error("MemoryError: out of memory");
         } else {
-          last_error_ = exc_text(vm, vm.err);
+          set_error_from_exc(vm, vm.err);
         }
       }
+      pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");
+      return false;
+    } catch (const PylYield&) {
+      // 协程载体不是错误：收口后原样上抛
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                       localpin_n0);
+      rpin.dismiss();
+      vm.err_pending = 0;
+      throw;
+    } catch (const std::bad_alloc&) {
+      land_foreign(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                   localpin_n0, "MemoryError: out of memory");
+      rpin.dismiss();
+      pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");
+      return false;
+    } catch (...) {
+      land_foreign(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                   localpin_n0, "C++ exception while converting result");
+      rpin.dismiss();
       pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");
       return false;
     }
@@ -1153,8 +1246,14 @@ class Engine {
       PinGuard pname(*vm_, name);  // 跨 pyl_pcall 保活实参（同下方 prun）
       Value args[1] = {name};
       Value r;
-      if (pyl_pcall(*vm_, imp, args, 1, &r) != 0 || !v_is_ptr(r) || v_ptr(r)->tt != T_MODULE)
+      if (pyl_pcall(*vm_, imp, args, 1, &r) != 0) {
+        set_error_from_exc(*vm_, r);  // 记录 import 的真实失败原因（审核-14 E3）
         return VAL_NONE;
+      }
+      if (!v_is_ptr(r) || v_ptr(r)->tt != T_MODULE) {
+        set_error("import asyncio did not return a module");
+        return VAL_NONE;
+      }
       m = r;  // 导入成功即已登记 vm.modules（常驻根）
     }
     Value fn;

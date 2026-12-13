@@ -14,10 +14,12 @@
 
 #include <cstddef>
 
+#include "value.h"
+
 namespace pyl::mm {
 
 struct Allocator {
-  using Fn = void* (*)(void* ud, void* ptr, size_t osize, size_t nsize);
+  using Fn = AllocFn;  // 共享签名（value.h）
 
   Fn fn = nullptr;
   void* ud = nullptr;
