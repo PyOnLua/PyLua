@@ -88,7 +88,7 @@ void Lexer::handle_indentation(std::vector<Token>& out) {
 
 std::vector<Token> Lexer::run() {
   std::vector<Token> out;
-  // OOM longjmp 会跳过局部容器析构：登记清理链（审计-11 H14c）。正常返回时 out 被
+  // 局部容器析构由栈展开执行；CxxGuard 兜底清理链（审计-11 H14c）。正常返回时 out 被
   // move 走，析构的是已空壳。
   CxxGuard<std::vector<Token>> gout(vm, &out);
   at_line_start = true;
@@ -319,7 +319,7 @@ bool Lexer::lex_number(Token& t) {
     uint64_t v = 0;
     bool any = false, over = false, prev_digit = false, lead_us = false;
     std::string digits;
-    CxxGuard<std::string> gdigits(vm, &digits);  // OOM longjmp 析构保护（审计-11 H14c）
+    CxxGuard<std::string> gdigits(vm, &digits);  // OOM 异常路径析构保护（审计-11 H14c）
     while (true) {
       int c = peekc();
       if (c == '_') {
@@ -428,7 +428,7 @@ bool Lexer::lex_number(Token& t) {
     }
   }
   std::string s(src + start, pos - start);
-  CxxGuard<std::string> gs(vm, &s);  // OOM longjmp 析构保护（审计-11 H14c）
+  CxxGuard<std::string> gs(vm, &s);  // OOM 异常路径析构保护（审计-11 H14c）
   s.erase(std::remove(s.begin(), s.end(), '_'), s.end());
   if (is_float) {
     t.kind = TK_FLOAT;
@@ -550,7 +550,7 @@ bool Lexer::lex_string(Token& t, bool raw, bool fstr, bool byts) {
     }
   }
   std::string buf;
-  CxxGuard<std::string> gbuf(vm, &buf);  // OOM longjmp 析构保护（审计-11 H14c）
+  CxxGuard<std::string> gbuf(vm, &buf);  // OOM 异常路径析构保护（审计-11 H14c）
   if (fstr) return lex_fstring_inner(t.fparts, quote, triple, raw);
   while (true) {
     int c = getc_();
@@ -590,7 +590,7 @@ bool Lexer::lex_string(Token& t, bool raw, bool fstr, bool byts) {
 
 bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool triple, bool raw) {
   std::string lit;
-  CxxGuard<std::string> glit(vm, &lit);  // OOM longjmp 析构保护（审计-11 H14c）
+  CxxGuard<std::string> glit(vm, &lit);  // OOM 异常路径析构保护（审计-11 H14c）
   while (true) {
     int c = peekc();
     if (c == -1 || (!triple && c == '\n')) {
@@ -610,7 +610,7 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
       pos++;  // 进入表达式
       // 读表达式源码到深度0的 '}' 或 ':'；支持嵌套括号与字符串中的 ':'/'}'
       std::string expr;
-      CxxGuard<std::string> gexpr(vm, &expr);  // OOM longjmp 析构保护（审计-11 H14c）
+      CxxGuard<std::string> gexpr(vm, &expr);  // OOM 异常路径析构保护（审计-11 H14c）
       int depth = 0;
       char instr = 0;
       bool esc = false;  // 串内反斜杠奇偶追踪（'\\'' 的被转义反斜杠不得再转义引号）
@@ -688,7 +688,7 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
       if (peekc() == ':') {
         pos++;
         std::string spec;
-        CxxGuard<std::string> gspec(vm, &spec);  // OOM longjmp 析构保护（审计-11 H14c）
+        CxxGuard<std::string> gspec(vm, &spec);  // OOM 异常路径析构保护（审计-11 H14c）
         int sdepth = 0;
         while (true) {
           int e = peekc();

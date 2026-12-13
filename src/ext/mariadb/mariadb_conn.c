@@ -195,7 +195,7 @@ static pyl_value conn_dump_debug_info(const pyl_ApiV1* api, pyl_vm* vm, uint32_t
   return PYL_NONE;
 }
 
-// 转义结果构造：new_str/new_bytes 的 OOM longjmp 不能漏掉转义缓冲
+// 转义结果构造：new_str/new_bytes 的 OOM 异常不能漏掉转义缓冲
 typedef struct {
   const pyl_ApiV1* api;
   const char* p;
@@ -270,7 +270,7 @@ static pyl_value conn_escape_string(const pyl_ApiV1* api, pyl_vm* vm, uint32_t a
 }
 
 // ---- query / prepare ----
-// SQL 文本是堆副本，建对象可能抛错（longjmp）：放进受保护调用，失败先释放再重抛
+// SQL 文本是堆副本，建对象可能抛错（异常）：放进受保护调用，失败先释放再重抛
 
 typedef struct {
   const pyl_ApiV1* api;

@@ -777,7 +777,7 @@ static void test_oom_uncaught() {
 
 // ---- 移除 emergency GC（2026-11-24）：GC 只在安全点发生，分配点不是 GC 点 ----
 // bigint 路径硬 OOM：抛单例后 gc.freeze 不得残留（原 bigint 十个 freeze 窗在窗内
-// 分配失败时 longjmp 跳过 freeze--，此后该 VM 的 GC 永久关闭——窗已删，此为回归锁）
+// 分配失败时异常跳过 freeze--，此后该 VM 的 GC 永久关闭——窗已删，此为回归锁）
 static void test_bigint_oom() {
   mark("[bo] enter\n");
   FailAlloc fa; fa.fail = 0;
@@ -818,7 +818,7 @@ static void test_bigint_oom() {
   mark("[bo] done\n");
 }
 
-// H14 清理时序：登记项必须在"抛出点"执行，而不是 longjmp 落点。
+// H14 清理时序：登记项必须在"抛出点"执行，而不是 catch 落点。
 // 旧实现只在落点清理：落点函数（及其调用的析构器）的栈帧压在死栈上，会把同样躺在死栈里、
 // 尚待处理的 JmpCleanup 节点的 fn/next 冲掉 → 下一次 call 跳垃圾地址（threads_oom 曾因此
 // 稳定 0xC0000005）。这里用 64 层递归守卫 + 每次析构烧 16KB 栈强制该几何：旧实现首个析构器
@@ -853,7 +853,7 @@ static void test_cxx_cleanup_shallow() {
 }
 
 
-// H14 清理登记表端到端：上面各 native 在 longjmp 落点由 CxxGuard 释放 C++ 容器/句柄。
+// H14 清理登记表端到端：上面各 native 在 catch 落点由 CxxGuard 释放 C++ 容器/句柄。
 // 这里在"首个分配即失败"的硬 OOM 下逐个调用这些路径，锁三件事：不崩（清理不重复释放/不碰已弃栈）、
 // 抛的是 MemoryError 单例、落点恢复后 VM 仍可正常运行。泄漏量本身依赖 C++ 堆计数（不可移植），
 // 由人工用 build.sh + 分配失败扫描（tools/nth_sweep.py）复核，不在此断言。
@@ -1651,9 +1651,9 @@ static void test_keep_table() {
 }
 
 // ================= 禁 GC 守卫 GcPause（2026-11-25）专项单测 =================
-// 守卫本身不跑用户代码。要验的是：计数按"构造时的值"恢复；错误（longjmp）穿过守卫所在的 native
+// 守卫本身不跑用户代码。要验的是：计数按"构造时的值"恢复；错误（异常）穿过守卫所在的 native
 // 帧之后计数照样恢复——每条落点路径各走一遍（调度循环的 try/except、pcall、排序 / json 这类本地
-// setjmp、生成器首帧的默认值求值、宿主的返回值转换）；登记栈数组的扩容与扩容失败。
+// 落点、生成器首帧的默认值求值、宿主的返回值转换）；登记栈数组的扩容与扩容失败。
 // 配 PYLUA_APICHECK 构建再跑一遍，出口断言（本层没有登记残留）才会生效。
 // 阳性对照：把 pyl_gc_pause_land 临时改成空操作，"错误穿过落点"的用例必须失败。
 static int64_t gp_enabled(VM& vm) { return pyl_gc_is_disabled(vm) ? 0 : 1; }
@@ -1707,7 +1707,7 @@ static Value gp_toggle(VM& vm, uint32_t ab, int nargs, Dict*) {
   }
   return pyl_int(vm, vm.gc.user_pause == before ? 1 : 0);
 }
-// 错误穿过守卫：窗口内调一个会抛的脚本函数，longjmp 跳过析构
+// 错误穿过守卫：窗口内调一个会抛的脚本函数，异常展开后计数仍恢复
 static Value gp_raise(VM& vm, uint32_t ab, int nargs, Dict*) {
   (void)nargs;
   Value fn = vm.co->stack[ab];
@@ -1802,12 +1802,12 @@ static void test_gc_pause() {
               "        sorted([3, 1, 2], key=kf)\n"
               "    except ValueError:\n"
               "        pass\n"
-              "    m |= (gc.isenabled() and gp_state() == 0) << 7\n"  // sort 的本地 setjmp 落点
+              "    m |= (gc.isenabled() and gp_state() == 0) << 7\n"  // sort 的本地 catch 落点
               "    try:\n"
               "        json.dumps(W(), default=dh)\n"
               "    except ValueError:\n"
               "        pass\n"
-              "    m |= (gc.isenabled() and gp_state() == 0) << 8\n"  // json 的本地 setjmp 落点
+              "    m |= (gc.isenabled() and gp_state() == 0) << 8\n"  // json 的本地 catch 落点
               "    it = g()\n"
               "    try:\n"
               "        next(it)\n"
@@ -1826,7 +1826,7 @@ static void test_gc_pause() {
     CHECK(dict_get_str(evm, evm.builtins, pyl_str_c(evm, "gp_raise"), &f_raise));
     CHECK(pyl_pcall(evm, f_raise, args, 1, &out) == 1);
     CHECK(gp_enabled(evm) == 1 && evm.pause_n == 0);
-    // 宿主：返回值转换里迭代脚本对象（guarded_from 的本地 setjmp 落点——落点之后还要跑脚本的 __str__）
+    // 宿主：返回值转换里迭代脚本对象（guarded_from 的本地 catch 落点——落点之后还要跑脚本的 __str__）
     std::vector<int> vec;
     CHECK(eng.try_call<std::vector<int>>(&vec, "gen_items") == false);
     CHECK(gp_enabled(evm) == 1 && evm.pause_n == 0);
@@ -3229,7 +3229,7 @@ static void test_host_engine_foreign_exc() {
   mark("[hostfx] done\n");
 }
 
-// CRITICAL C3：CxxGuard 必须在 setjmp/vm.recover 之后注册——OOM longjmp 后清理链不得残留
+// CRITICAL C3：CxxGuard 必须在落点/vm.recover 之后注册——OOM 异常展开后清理链不得残留
 // 属于本层已退栈对象的守卫（旧实现会把 ~std::string 留给外层在死栈上执行）。
 static void test_cxx_guard_oom_order() {
   mark("[cxxorder] enter\n");
@@ -3258,7 +3258,7 @@ static void test_cxx_guard_oom_order() {
   if (setjmp(jb) == 0) {
     vm.recover = &jb;
     fn.count = 0;
-    fn.fail_at = 1;  // 编译窗首个分配（未驻留标识符的 Str）即失败 → OOM longjmp
+    fn.fail_at = 1;  // 编译窗首个分配（未驻留标识符的 Str）即失败 → OOM 异常
     (void)pyl_repl_is_expr(vm, "zz_audit11_oom_only_name + 1",
                            (uint32_t)strlen("zz_audit11_oom_only_name + 1"), "<cexp>");
     vm.recover = saved;
@@ -4509,7 +4509,7 @@ static void test_main_file() {
 
 // ---- 宿主 STL 容器实参转换失败的 C++ 资源释放（bugfix-02 核验报告"二"⑥，C-15 同族）----
 // Conv<vector<T>>::from / map_conv_from / pair / tuple 的局部 C++ 容器跨越"元素转换可 pyl_error
-// （longjmp 跳过析构）"的窗口，须登记 CxxGuard。旧实现每次失败调用泄漏约 80 字节（实测 30 万次
+// （异常抛错）"的窗口，须登记 CxxGuard。旧实现每次失败调用泄漏约 80 字节（实测 30 万次
 // 工作集 +23.5 MB）。这里用析构计数的宿主类型直接断言"存活对象数 == 0"，不依赖内存统计
 static int g_dtc_ctor = 0, g_dtc_alive = 0;
 struct DtorCount {
@@ -4533,7 +4533,7 @@ template <> struct Conv<DtorCount> {
 }  // namespace pylua
 
 // 多实参桥：首实参转好、次实参失败时，首实参（C++ 侧已转换对象）必须随清理链析构。
-// 旧实现把全部实参写在同一条调用表达式里（f(Conv<Args>::from(...)...)），longjmp
+// 旧实现把全部实参写在同一条调用表达式里（f(Conv<Args>::from(...)...)），异常
 // 跳过临时对象析构——每次失败调用泄漏。
 static int dtc_sum2(DtorCount a, DtorCount b) { return a.v + b.v; }
 struct DtcPair {
@@ -4631,7 +4631,7 @@ static void test_conv_cleanup() {
 }
 
 // ---- spawn 捕获重定向的临时文件善后（bugfix-02 核验报告"二"⑤）----
-// readback 内硬 OOM（StrBuf 扩容 → 预置 MemoryError → longjmp）时，旧实现的 CloseHandle /
+// readback 内硬 OOM（StrBuf 扩容 → 预置 MemoryError → 异常）时，旧实现的 CloseHandle /
 // DeleteFileW 全在 readback 之后被跳过：每次泄漏一个句柄与一个 %TEMP%\pl*.tmp。回归锁：失败调用
 // 前后 %TEMP% 下 pl*.tmp 集合不变
 #ifdef _WIN32

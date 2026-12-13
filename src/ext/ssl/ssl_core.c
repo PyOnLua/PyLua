@@ -310,7 +310,7 @@ static pyl_value pair_msg(const pyl_ApiV1* api, pyl_vm* vm, int ok) {
   return l;
 }
 
-// 受保护构造：new_bytes/new_object 走 gc_alloc，OOM 会 longjmp；失败先释放调用方 C 资源再重抛
+// 受保护构造：new_bytes/new_object 走 gc_alloc，OOM 会抛异常；失败先释放调用方 C 资源再重抛
 typedef struct {
   const pyl_ApiV1* api;
   const void* p;
@@ -436,7 +436,7 @@ static pyl_value ssl_read(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
       b = new_bytes_protected(api, vm, buf, (size_t)rc, free, buf);
       free(buf);
     } else {
-      b = api->new_bytes(vm, buf, (size_t)rc);  // 栈缓冲：OOM longjmp 无 C 资源可漏
+      b = api->new_bytes(vm, buf, (size_t)rc);  // 栈缓冲：OOM 异常无 C 资源可漏
     }
     return io_result(api, vm, b, 0, 0);
   }
@@ -503,7 +503,7 @@ static pyl_value time_str(const pyl_ApiV1* api, pyl_vm* vm, const ASN1_TIME* t) 
   return api->new_str(vm, buf, (size_t)n);
 }
 
-// 证书 → dict：建 dict/str/int 期间分配失败会 longjmp，X509 须在落点释放
+// 证书 → dict：建 dict/str/int 期间分配失败会抛异常，X509 须在落点释放
 typedef struct {
   const pyl_ApiV1* api;
   X509* x;

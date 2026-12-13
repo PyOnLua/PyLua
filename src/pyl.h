@@ -14,7 +14,7 @@
 #include <cmath>
 
 // 新轨：内核不再使用非局部跳转。`jmp_buf` 仅作为“受保护帧 owner 令牌”的
-// 地址类型保留（清理登记只比较指针，不 setjmp/longjmp）。
+// 地址类型保留（清理登记只比较指针，不实际跳转）。
 
 #include "host/pylua_ext.h"
 #include "mm/value.h"   // 值层单一来源（与 src/mm 共用一份定义）
@@ -1509,7 +1509,7 @@ void     pyl_gc_pause_land(VM& vm, uint32_t depth);
 inline void pyl_gc_pause_exit_check(VM& vm, uint32_t depth0, const char* where) {
 #ifdef PYLUA_APICHECK
   if (vm.pause_n != depth0) {
-    fprintf(stderr, "[apicheck] %s: 禁 GC 守卫登记残留（%u 项，进入时 %u）——某个 setjmp 落点漏了 "
+    fprintf(stderr, "[apicheck] %s: 禁 GC 守卫登记残留（%u 项，进入时 %u）——某个 catch 落点漏了 "
                     "pyl_gc_pause_land\n", where, vm.pause_n, depth0);
     abort();
   }

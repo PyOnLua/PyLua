@@ -756,7 +756,7 @@ static int buf_copy_cb(pyl_vm* vm, void* ud) {
   return 0;
 }
 
-// 把缓冲拷成 bytes 再释放：new_bytes 的 OOM longjmp 不会让缓冲泄漏
+// 把缓冲拷成 bytes 再释放：new_bytes 的 OOM 异常不会让缓冲泄漏
 pyl_value pg_take_buffer(const pyl_ApiV1* api, pyl_vm* vm, void* owned, const void* p,
                          size_t n, int libpq_owned) {
   BufCtx x;

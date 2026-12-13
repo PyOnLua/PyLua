@@ -1787,7 +1787,7 @@ bool dict_del_str(VM& vm, Dict* d, Str* k) {
   return true;
 }
 // 清扫窗口/析构路径专用：删 int 键但【不做删除后整理】——dict_after_delete 的 rehash 会
-// 分配，OOM longjmp 会打断 sweep。墓碑按正常语义保留，后续插入/删除的守护会整理。
+// 分配，OOM 异常会打断 sweep。墓碑按正常语义保留，后续插入/删除的守护会整理。
 // 键恒为 int（Python 侧 int48 立即数）时哈希是纯计算，无用户代码、无分配。
 bool dict_del_int_no_rehash(VM& vm, Dict* d, int64_t k) {
   Value kv = pyl_int(vm, k);
@@ -1823,7 +1823,7 @@ bool set_add_str(VM& vm, Set* s, Str* k) {
   return dict_add_if_absent(vm, cur->items, v_ptrv(k), VAL_NONE);
 }
 // ---------------- hash / eq / cmp ----
-// 容器递归深度护栏（longjmp 时经 CxxGuard 自动减回，防自引用或深层嵌套 C 栈溢出）
+// 容器递归深度护栏（异常时经 CxxGuard 自动减回，防自引用或深层嵌套 C 栈溢出）
 struct CmpDepthGuard {
   uint32_t* p = nullptr;
   ~CmpDepthGuard() { if (p) (*p)--; }
@@ -4848,7 +4848,7 @@ static uint32_t slice_count(int64_t lo, int64_t hi, int64_t st) {
   return (uint32_t)(((uint64_t)(lo - hi) - 1) / ast + 1);
 }
 
-// slice_container 的 UTF-8 偏移表属主：登记到 longjmp 清理链。JmpCleanup::fn 收到 VM&，
+// slice_container 的 UTF-8 偏移表属主：登记到异常清理链。JmpCleanup::fn 收到 VM&，
 // 经 vm.alloc_fn 释放（兼容自定义分配器；需 VM 引用的 CxxGuard 载体则触发 R12 门禁）
 struct bslab_release_guard {
   JmpCleanup c{};
@@ -5659,7 +5659,7 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
             pyl_error(vm, EXC_VALUE,
                       "memoryview assignment: lvalue and rvalue have different structures");
           if (v_is_ptr(rm->owner) && rm->owner == m->owner) {  // 同基：先物化（防自拷覆盖）。
-            // 物化后到拷贝循环之间无收集点（memcpy/报错 longjmp）——无需 pin（R14 核实）
+            // 物化后到拷贝循环之间无收集点（memcpy/报错异常）——无需 pin（R14 核实）
             Bytes* tb = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)(rm->len * rm->itemsize));
             for (uint32_t i2 = 0; i2 < rm->len; i2++)
               memcpy(tb->data + i2 * rm->itemsize, mv_elem1(rm, (int64_t)i2), rm->itemsize);

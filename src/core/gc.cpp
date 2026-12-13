@@ -763,7 +763,7 @@ static void gc_mark_roots(VM& vm, bool minor) {
   // ABI v8 句柄表：插件/宿主可见值的根。搬迁时 gc_mark_value 就地写回 AbiHandle::v。
   gc_mark_abi_handles(vm);
   // LocalPin：native/host 栈局部 Value 的自动搬迁根。单线程侵入链；gc_mark_value 直接
-  // 写回局部变量，调用方无需 .get()。longjmp 落点已按水位摘除被抛弃帧的节点。
+  // 写回局部变量，调用方无需 .get()。catch 落点已按水位摘除被抛弃帧的节点。
   for (PinNode* lp = vm.local_pins; lp; lp = lp->next)
     if (lp->p) {
       gc_mark_value(vm, lp->p);
@@ -1124,7 +1124,7 @@ static void gc_free_coroutine(VM& vm, GCObject* o) {
   }
   // 调试帧缓存：协程回收前把挂在它 CallInfo 上的帧移出缓存并失效（FrameObj 不保活 co，
   // 故此处可被回收；避免缓存持有已释放 ci 的帧对象）。清扫窗口用不 rehash 的变体：
-  // 此处可能正处在 sweep_young 中，任何 OOM longjmp 都会留下损坏的 GC 状态。
+  // 此处可能正处在 sweep_young 中，任何 OOM 异常 都会留下损坏的 GC 状态。
   if (vm.mon) {
     for (CallInfo* c = co->base_ci.next; c; c = c->next) mon_frame_pop_dead(vm, c);
   }
@@ -2032,7 +2032,7 @@ void pyl_gc_enable(VM& vm) { if (vm.gc.user_pause) vm.gc.user_pause--; }
 bool pyl_gc_is_disabled(const VM& vm) { return vm.gc.user_pause != 0; }
 
 // ---- 禁 GC 守卫的登记栈 ----
-// 登记项放在 VM 自己的数组里，不放守卫对象里：longjmp 落点恢复时只读这里，不读已经被抛弃的栈帧。
+// 登记项放在 VM 自己的数组里，不放守卫对象里：catch 落点恢复时只读这里，不读已经被抛弃的栈帧。
 uint32_t pyl_gc_pause_enter(VM& vm) {
   if (vm.pause_n == vm.pause_cap) {
     uint32_t ncap = vm.pause_cap ? vm.pause_cap * 2 : 16;

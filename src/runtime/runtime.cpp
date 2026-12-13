@@ -1183,7 +1183,7 @@ struct ScratchMem {
     heap = false;
   }
   // 正常出口自动摘除登记：漏 release 会让 active_sbs 留下指向已销毁栈帧的悬垂项。
-  // longjmp 不跑析构——该路径由 pyl_sb_cleanup(owner) 统一摘除/释放。
+  // StrBuf 无 RAII 析构——异常路径由 pyl_sb_cleanup(owner) 统一摘除/释放。
   ~ScratchMem() { if (vm_) release(*vm_); }
 };
 // 个数上限：暂存数组以 uint32 计容量，封顶 2^24 个（单个数组 ≤ 128MB）
@@ -2423,8 +2423,8 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   }
   uint32_t merged_n = 0;
   Type** merged = c3_merge(vm, mros, mro_lens, nmros, base_arr, nmros, &merged_n);
-  // merged 由 alloc_fn 分配，下面 gc_alloc 可能 OOM longjmp——普通析构器不会执行，
-  // 必须经 CxxGuard 登记到 longjmp 清理链。
+  // merged 由 alloc_fn 分配，下面 gc_alloc 可能 OOM 异常——普通析构器不会执行，
+  // 必须经 CxxGuard 登记到异常清理链。
   struct MergedBuf {
     VM* vm;
     Type** p;
@@ -3366,7 +3366,7 @@ static Proto* eval_src_or_fn(VM& vm, Value srcv, bool eval_mode, const char* chu
   if (v_is_ptr(srcv) && v_ptr(srcv)->tt == T_STR) {
     Str* src = (Str*)v_ptr(srcv);
     std::string source(src->data, src->len);
-    CxxGuard<std::string> gsource(vm, &source);  // pyl_compile 语法错/编译 OOM 走 longjmp
+    CxxGuard<std::string> gsource(vm, &source);  // pyl_compile 语法错/编译 OOM 走抛异常
     if (eval_mode) source = "return (" + source + ")";
     return pyl_compile(vm, source.data(), (uint32_t)source.size(), chunk, "__main__");
   }

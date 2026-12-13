@@ -147,7 +147,7 @@ static void z_gzip_decompress(VM& vm, const uint8_t* src, size_t n, std::string&
     size_t consumed = 0;
     z_inflate_stream(vm, src + p, n - p, -15, body, &consumed, &out);
     size_t t = p + consumed;
-    // 成员解出之后的任何报错都先放掉 body / out（同上：longjmp 不跑析构，body 可达 256MB）
+    // 成员解出之后的任何报错都先放掉 body / out（body 可达 256MB，提前释放避免峰值叠加）
     auto fail = [&](const char* msg) {
       std::string().swap(body);
       std::string().swap(out);
@@ -211,7 +211,7 @@ static Value zn_compress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   bool gz = wbits >= 25;                 // gzip 容器
   int lvl = level < 0 ? MZ_DEFAULT_LEVEL : (int)level;
   std::string out;
-  CxxGuard<std::string> gout(vm, &out);  // pyl_new_bytes OOM longjmp（输出可达输入规模）
+  CxxGuard<std::string> gout(vm, &out);  // pyl_new_bytes OOM 异常（输出可达输入规模）
   if (wbits == 15) {
     mz_ulong cap = mz_compressBound(dn);
     uint8_t* buf = (uint8_t*)malloc(cap ? (size_t)cap : 1);
@@ -267,7 +267,7 @@ static Value zn_decompress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   if (wbits == 0) wbits = 15;  // zlib 语义：0=按头（对齐结果）
   std::string out;
-  CxxGuard<std::string> gout2(vm, &out);  // 解压产物可 256MB；pyl_new_bytes OOM longjmp
+  CxxGuard<std::string> gout2(vm, &out);  // 解压产物可 256MB；pyl_new_bytes OOM 异常
   if (wbits >= 25 && wbits <= 31) {
     z_gzip_decompress(vm, d, dn, out);
   } else if ((wbits >= 9 && wbits <= 15) || (wbits >= -15 && wbits <= -9)) {

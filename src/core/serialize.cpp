@@ -43,7 +43,7 @@ struct SerEnc {
   explicit SerEnc(VM& v) : vm(v) { sb.init(); }
 
   [[noreturn]] void fail_type(const char* t) {
-    // 【审计 P1 2026-11-22】freeze/缓冲清理统一交入口 setjmp 落地（pyl_sb_cleanup + freeze--）：此处散点解冻与落地并存会双重递减
+    // 【审计 P1 2026-11-22】freeze/缓冲清理统一交入口 catch 落地（pyl_sb_cleanup + freeze--）：此处散点解冻与落地并存会双重递减
     pyl_error(vm, EXC_TYPE, "cannot serialize %s", t);
   }
   void put_i64(int64_t x) {  // 十进制（i..e / R 段 / num 前缀复用）
@@ -281,7 +281,7 @@ struct SerDec {
     char msg[160];
     vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
-    // 【审计 P1 2026-11-22】freeze-- 统一交入口 setjmp 落地（散点解冻并存会双重递减）
+    // 【审计 P1 2026-11-22】freeze-- 统一交入口 catch 落地（散点解冻并存会双重递减）
     pyl_error(vm, EXC_VALUE, "serialize: %s at %u", msg, i);
   }
   uint8_t peek() {
@@ -476,7 +476,7 @@ struct SerDec {
           } else {  // 溢出/下溢/异常写法：回落 strtod，保持旧语义
             ok = str_to_double_l10n(fbuf, &d);
           }
-        } else {  // 超长数字串：旧路径（堆缓冲 + longjmp 清理登记）
+        } else {  // 超长数字串：旧路径（堆缓冲 + 异常清理登记）
           std::string fbuf(s + at, ln);
           CxxGuard<std::string> gfbuf(vm, &fbuf);
           ok = str_to_double_l10n(fbuf.c_str(), &d);
@@ -581,7 +581,7 @@ struct SerDec {
       }
       case 'u': {  // tuple：不作 refs 根
         i++;
-        // 用 GC 容器收集（旧 std::vector 在 dec 抛错 longjmp 时析构被跳过 → 泄漏）
+        // 用 GC 容器收集（旧 std::vector 在 dec 抛错时需手动保证释放 → 改用 GC 容器）
         List* l = pyl_new_list(vm);
         PinGuard p(vm, v_ptrv(l));  // 子元素递归期间保活（ABI v7：分配不自动入根）
         while (peek() != 'e') {
@@ -646,7 +646,7 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
   vm.gc.freeze++;
   // 【审计 P1 2026-11-22】__getstate__ 可抛用户异常
   SerEnc e(vm);
-  jmp_buf dz_jb;  // owner 令牌（无 setjmp）
+  jmp_buf dz_jb;  // owner 令牌（仅地址比较）
   jmp_buf* volatile dz_saved = vm.recover;
   Coroutine* volatile dz_co = vm.co;
   CallInfo* volatile dz_ci = vm.co->ci;
@@ -706,7 +706,7 @@ Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Dict*) {
     Str *mod = nullptr, *qn = nullptr;
     if (!type_qual_parts(vm, t, &mod, &qn))
       pyl_error(vm, EXC_TYPE, "register: class has no __module__/__qualname__");
-    std::string kbuf;               // longjmp 安全：落点析构由 CxxGuard 登记
+    std::string kbuf;               // 异常 安全：落点析构由 CxxGuard 登记
     CxxGuard<std::string> gk(vm, &kbuf);
     kbuf.append(mod->data, mod->len);
     kbuf.push_back('.');
@@ -752,7 +752,7 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t volatile localpin_n0 = vm.local_pin_n;
   vm.recover = &dz_jb;
   try {
-  [[maybe_unused]] PinGuard spg(vm, sv);  // L3 守卫化：解码期间保活输入串（longjmp 残留=一帧过度保活，自愈）
+  [[maybe_unused]] PinGuard spg(vm, sv);  // L3 守卫化：解码期间保活输入串（异常 残留=一帧过度保活，自愈）
   Value r = d.dec(classes);
   if (d.i != d.n) d.fail("trailing data");
   vm.gc.freeze--;

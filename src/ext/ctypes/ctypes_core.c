@@ -230,7 +230,7 @@ static void ct_free_type(CtType* t, size_t* offs) {
   free(t);
 }
 
-// new_object 的受保护包装：建盒本身走 gc_alloc，OOM 会 longjmp。若直接调用，调用方手里
+// new_object 的受保护包装：建盒本身走 gc_alloc，OOM 会抛异常。若直接调用，调用方手里
 // 刚 malloc 的 CtBuf/CtType/CtClo 会永久泄漏。失败时先跑 on_fail（就是各 hooks 的 free）
 // 再原样重抛，成功则所有权移交 GC 盒。
 typedef struct {
@@ -257,7 +257,7 @@ static pyl_value ct_new_obj_protected(const pyl_ApiV1* api, pyl_vm* vm,
   return x.box;
 }
 
-// new_str 受保护：转码缓冲跨 new_str 的 OOM longjmp 时先释放再重抛
+// new_str 受保护：转码缓冲跨 new_str 的 OOM 异常时先释放再重抛
 typedef struct {
   const pyl_ApiV1* api;
   const char* p;
@@ -1436,8 +1436,8 @@ static void ct_clo_zero(const CtClo* c, void* ret) {
 // 蹦床（ffi 绑定形）：原始实参 → raw list → pcall(wrapper, callable, raw) → 按rspec 写回 ret。
 static void ct_clo_run(CtClo* c, pyl_value callable, pyl_value wrapper, void* ret, void** args);
 
-// 回调封送全程（new_list/list_push/getitem/new_str…）都可能 OOM longjmp。ct_clo_bind 是
-// libffi 蹦床，longjmp 会直接穿透外部 C/qsort + libffi 帧。整段封送放进 v3 受保护原生调用。
+// 回调封送全程（new_list/list_push/getitem/new_str…）都可能 OOM 异常。ct_clo_bind 是
+// libffi 蹦床，异常不能穿越外部 C/qsort + libffi 帧（无 EH 表，必须由 pcall_native 收口）。整段封送放进 v3 受保护原生调用。
 typedef struct {
   CtClo* c;
   void* ret;
@@ -1494,7 +1494,7 @@ static void ct_clo_bind(ffi_cif* cif, void* ret, void** args, void* ud) {
     return;
   }
   if (rc) {
-    ct_clo_zero(c, ret);  // 封送中途 longjmp：返回值按零写回，异常在回调边界吞掉
+    ct_clo_zero(c, ret);  // 封送中途异常：返回值按零写回，异常在回调边界吞掉
   }
 }
 
@@ -1636,7 +1636,7 @@ static void ct_clo_run(CtClo* c, pyl_value callable, pyl_value wrapper, void* re
   }
 }
 
-// 闭包根表登记：new_int/new_list/list_push/setitem 的 OOM longjmp 会漏掉刚建的
+// 闭包根表登记：new_int/new_list/list_push/setitem 的 OOM 异常会漏掉刚建的
 // CtClo+ffi_closure，放进受保护调用，失败先 ct_clo_free 再重抛。
 typedef struct {
   CtClo* c;

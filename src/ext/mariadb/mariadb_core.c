@@ -440,7 +440,7 @@ void madb_check_conn(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c) {
 
 // ---------------------------------------------------------------- 受保护 new_object
 
-// 同 ctypes ct_new_obj_protected：建盒本身走 gc_alloc，OOM 会 longjmp；若直接调用，
+// 同 ctypes ct_new_obj_protected：建盒本身走 gc_alloc，OOM 会抛异常；若直接调用，
 // 调用方手里刚 malloc 的句柄会永久泄漏。失败时先跑 on_fail 再原样重抛。
 typedef struct {
   const pyl_ApiV1* api;
@@ -467,7 +467,7 @@ pyl_value madb_new_object(const pyl_ApiV1* api, pyl_vm* vm, const pyl_obj_hooks*
   return x.box;
 }
 
-// 在 pcall_native 的落点内跑 fn：fn 内任何 longjmp（OOM、脚本异常）都回到这里，
+// 在 pcall_native 的落点内跑 fn：fn 内任何异常（OOM、脚本异常）都回到这里，
 // 先 cleanup 再原样重抛。用于"手里攥着堆资源、被调函数会抛错"的调用点（结果存 ud）。
 void madb_guard(const pyl_ApiV1* api, pyl_vm* vm, pyl_pcall_native_fn fn, void* ud,
                 void (*cleanup)(void*)) {
@@ -758,7 +758,7 @@ static const ConnOpt kConnOpts[] = {
     {"charset", CO_STR, 0, MADB_SET_CHARSET_NAME},
     {NULL, 0, 0, 0}};
 
-// 不抛错的取值：连接循环里任何抛错（longjmp）都会跳过 mysql_close，
+// 不抛错的取值：连接循环里任何抛错（异常）都会跳过 mysql_close，
 // 所以循环内一律用返回值报错、出循环后统一释放再抛。
 // 精确根：返回值是 opts/pair 的子值，随实参区可达；连接选项只允许 list，无脚本重入。
 static pyl_value list_at(const pyl_ApiV1* api, pyl_vm* vm, pyl_value list, int64_t i) {
@@ -792,7 +792,7 @@ static void free_all(char** arr, int n) {
   }
 }
 
-// 连接阶段失败：抓取错误 → 关句柄 → 抛（异常是 longjmp，必须先释放 MYSQL）
+// 连接阶段失败：抓取错误 → 关句柄 → 抛（错误是 C++ 异常，必须先释放 MYSQL）
 static void connect_fail(const pyl_ApiV1* api, pyl_vm* vm, madb_mysql* mysql) {
   unsigned int e = g_ma.errcode(mysql);
   const char *em = g_ma.error(mysql), *ss = g_ma.sqlstate(mysql);
@@ -894,7 +894,7 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
         break;
       }
       case CO_AUTOCOMMIT:
-        if (t != PYL_T_BOOL && t != PYL_T_INT) {  // 不跑 __bool__：脚本重入会在本函数内 longjmp
+        if (t != PYL_T_BOOL && t != PYL_T_INT) {  // 不跑 __bool__：脚本重入会在本函数内异常
           snprintf(ebuf, sizeof ebuf, "connect(): '%s' must be an integer/bool", nbuf);
           break;
         }

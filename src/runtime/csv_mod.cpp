@@ -504,7 +504,7 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
   Value it = VAL_NONE;
   LocalPin lp_seq(vm, seq);
   {
-    jmp_buf jb;  // owner 令牌（无 setjmp）
+    jmp_buf jb;  // owner 令牌（仅地址比较）
     jmp_buf* volatile saved = vm.recover;
     Coroutine* volatile entry_co = vm.co;
     CallInfo* volatile entry_ci = vm.co->ci;

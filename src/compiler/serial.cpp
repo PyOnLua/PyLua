@@ -688,11 +688,11 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
   // 只接受当前版本（v18 明文 / v19 加密）；更早或更新的版本一律拒收（缓存按陈旧处理、重编译覆写）。
   const bool is_crypt = (ver == PYL_PLC_VER_CRYPT);
   const bool is_plain = (ver == PYL_PLC_VER_PLAIN);
-  // 【审计-11 C3】body 与其 CxxGuard 必须在 setjmp/vm.recover 之后构造：此前注册的守卫
-  // owner 是外层落点，本层 OOM longjmp 既不清理它、外层又会析构已退栈的局部（UAF）。
-  // freeze 提前到 setjmp 前：正文解密/CRC 不分配 GC 对象，仅使后续反序列化处于冻结窗。
+  // 【审计-11 C3】body 与其 CxxGuard 必须在 落点/vm.recover 之后构造：此前注册的守卫
+  // owner 是外层落点，本层 OOM 异常 既不清理它、外层又会析构已退栈的局部（UAF）。
+  // freeze 提前到落点前：正文解密/CRC 不分配 GC 对象，仅使后续反序列化处于冻结窗。
   vm.gc.freeze++;
-  jmp_buf dz_jb;  // 本层清理 owner 令牌（无 setjmp）
+  jmp_buf dz_jb;  // 本层清理 owner 令牌（仅地址比较）
   jmp_buf* volatile dz_saved = vm.recover;
   uint32_t pause_d0 = vm.pause_n;
   vm.recover = &dz_jb;
@@ -800,7 +800,7 @@ Proto* pyl_deserialize(VM& vm, const char* path) {
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  vm.recover = &jb;  // owner 令牌（无 setjmp）
+  vm.recover = &jb;  // owner 令牌（仅地址比较）
   try {
   Proto* p = pyl_deserialize_buf(vm, buf, (size_t)sz, path);
   vm.recover = saved;

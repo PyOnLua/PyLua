@@ -58,7 +58,7 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t abi_base = abi_frame_mark(vm);
   uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  vm.recover = &jb;  // owner 令牌（无 setjmp）
+  vm.recover = &jb;  // owner 令牌（仅地址比较）
   vm.abi_temp_floor = abi_base;
   Value r = VAL_NONE;
   try {
@@ -528,7 +528,7 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  vm.recover = &jb;  // owner 令牌（无 setjmp）
+  vm.recover = &jb;  // owner 令牌（仅地址比较）
   try {
   std::vector<Value> av((size_t)(n > 0 ? n : 0));
   CxxGuard<std::vector<Value>> gav(vm, &av);
@@ -713,7 +713,7 @@ static const void* x_bytes_data(pyl_vm* v, pyl_value val, size_t* n) {
   // memoryview 轮：视图同收。
   if (v_is_memview(x)) {
     MemView* m = (MemView*)v_ptr(x);
-    if (m->released || !(m->contig & 1)) return nullptr;  // 契约：出错返回 nullptr，不得从插件 C 帧 longjmp
+    if (m->released || !(m->contig & 1)) return nullptr;  // 契约：出错返回 nullptr，不得让异常从插件 C 帧展开（C 帧无 EH 表）
     const uint8_t* p = nullptr;  // R12
     uint32_t ln;
     if (!pyl_buffer_view(vm, x, &p, &ln)) return nullptr;
@@ -810,8 +810,8 @@ static pyl_value x_pcall(pyl_vm* v, pyl_value fn, const pyl_value* args, int n,
   if (err) *err = rc;
   return api_ret(vm, out);
 }
-// v3：受保护原生调用。fn 是插件侧 C 回调，整段运行在 pyl_pcall_native 的 setjmp 落点内，
-// 使 new_*/list_push/getitem 等可能 OOM longjmp 的调用不会穿透外部 C/libffi 栈帧。
+// v3：受保护原生调用。fn 是插件侧 C 回调，整段运行在 pyl_pcall_native 的 catch 落点内，
+// 使 new_*/list_push/getitem 等可能 OOM 异常的调用不会穿透外部 C/libffi 栈帧。
 namespace {
 struct PcallNativeCtx {
   int (*fn)(pyl_vm*, void*);
@@ -913,7 +913,7 @@ void pyl_vm_state_destroy(VM& vm) {
 }
 
 // ABI v5：插件对象 __call__ 钩子分发。与 ext_trampoline 同型——设置 ext 帧上下文供
-// api->arg/nargs/kwarg 读取；钩子内抛错（longjmp）经本地落点恢复上下文后重抛。
+// api->arg/nargs/kwarg 读取；钩子内抛错（异常）经本地落点恢复上下文后重抛。
 Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, Dict* kw) {
   const pyl_obj_hooks* hk = po->hooks;
   uint32_t volatile save_base = vm.ext_args_base;
@@ -935,7 +935,7 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   uint32_t abi_base = abi_frame_mark(vm);
   uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  vm.recover = &jb;  // owner 令牌（无 setjmp）
+  vm.recover = &jb;  // owner 令牌（仅地址比较）
   vm.abi_temp_floor = abi_base;
   Value r = VAL_NONE;
   try {

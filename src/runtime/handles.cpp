@@ -7,7 +7,7 @@
 // 在整个 native/插件调用帧内（临时句柄）或显式持久化后（持久句柄）都保持有效。
 //
 // 生命周期与所有权契约：
-//   · 每次插件函数/钩子入口记 abi_frame_mark；返回或 longjmp 落点截断到该水位。
+//   · 每次插件函数/钩子入口记 abi_frame_mark；返回或 catch 落点截断到该水位。
 //   · 临时句柄只属于当前帧；要跨调用保存，必须 abi_handle_retain_slot 升级为持久句柄。
 //   · 持久句柄是“所有权引用”：abi_handle_perm / abi_handle_retain /
 //     abi_handle_retain_slot（升级）各产生一份所有权（refs++）；每一次都必须配对

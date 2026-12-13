@@ -79,10 +79,10 @@ static void stdlib_roots(VM& vm, std::vector<std::string>& roots) {
 static Proto* probe_stdlib_file(VM& vm, const char* stem, const char* chunk, const char* modname,
                                 std::string* file) {
   std::vector<std::string> roots;
-  CxxGuard<std::vector<std::string>> groots(vm, &roots);  // 下方编译/反序列化可 longjmp
+  CxxGuard<std::vector<std::string>> groots(vm, &roots);  // 下方编译/反序列化可抛异常
   stdlib_roots(vm, roots);
   RawBufOwner bo;
-  CxxGuard<RawBufOwner> gbo(vm, &bo);  // 编译/反序列化 OOM longjmp 时释放探测缓冲
+  CxxGuard<RawBufOwner> gbo(vm, &bo);  // 编译/反序列化 OOM 异常时释放探测缓冲
   const char* exts[2] = {".pyl", ".plc"};
   for (const char* ext : exts) {  // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
     std::string ent = std::string(stem) + ext;
@@ -368,7 +368,7 @@ static Module* run_script_module(VM& vm, const char* name) {
   char chunk[64];
   snprintf(chunk, sizeof(chunk), "<std:%s>", name);
   std::string file;  // 文件形态标准库模块的命中路径（内嵌形态保持为空）
-  CxxGuard<std::string> gfile(vm, &file);  // 编译/反序列化可 OOM longjmp
+  CxxGuard<std::string> gfile(vm, &file);  // 编译/反序列化可 OOM 异常
   Proto* p = resolve_std_proto(vm, name, chunk, name, &file);
   if (!p) return nullptr;
   return exec_std_module(vm, name, p, file.empty() ? nullptr : file.c_str());
@@ -386,7 +386,7 @@ Module* pyl_import_embedded(VM& vm, const char* stem) {
       return (Module*)v_ptr(cached);
   }
   std::string full(stem);
-  CxxGuard<std::string> gfull(vm, &full);  // 下方反序列化/编译可 longjmp
+  CxxGuard<std::string> gfull(vm, &full);  // 下方反序列化/编译可抛异常
   std::string parent;
   CxxGuard<std::string> gparent(vm, &parent);
   size_t dot = full.rfind('.');

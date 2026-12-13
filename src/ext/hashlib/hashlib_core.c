@@ -29,7 +29,7 @@ static const char* const ALG_NAMES[] = {"md5", "sha1", "sha224",
 static const int ALG_DIGEST_SIZE[] = {16, 20, 28, 32, 48, 64};
 static const int ALG_BLOCK_SIZE[] = {64, 64, 64, 64, 128, 128};
 
-// new_object 受保护：建盒本身走 gc_alloc / 类型懒建，OOM 会 longjmp；失败先释放
+// new_object 受保护：建盒本身走 gc_alloc / 类型懒建，OOM 会抛异常；失败先释放
 // 刚建的 HashObj 再重抛（宿主在失败窗口清空 hooks/self，GC 不会再替我们释放）。
 typedef struct {
   const pyl_ApiV1* api;

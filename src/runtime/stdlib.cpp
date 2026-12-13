@@ -863,7 +863,7 @@ static Value loc_getpreferredencoding(VM& vm, uint32_t args_base, int nargs, Dic
 
 static bool init_venv_impl(VM& vm, const char* root) {
   std::string cfg_path = std::string(root) + "/pyvenv.cfg";
-  CxxGuard<std::string> gcfg(vm, &cfg_path);  // 下方 sys 落表会分配/触发 GC（OOM longjmp）
+  CxxGuard<std::string> gcfg(vm, &cfg_path);  // 下方 sys 落表会分配/触发 GC（OOM 异常）
   uint32_t len = 0;
   char* txt = pyl_read_file(cfg_path.c_str(), &len);
   if (!txt) return false;  // 非 venv 目录——静默（启动探测的常态路径）
@@ -950,7 +950,7 @@ static Value sys_init_venv(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "_init_venv expects str path");
   Str* root = (Str*)v_ptr(ARG(0));
   std::string r(root->data, root->len);
-  CxxGuard<std::string> gr(vm, &r);  // init_venv_impl 落表分配可 longjmp
+  CxxGuard<std::string> gr(vm, &r);  // init_venv_impl 落表分配可抛异常
   if (!init_venv_impl(vm, r.c_str()))
     pyl_error(vm, EXC_VALUE, "_init_venv: no pyvenv.cfg under '%s'", r.c_str());
   return VAL_NONE;
@@ -1078,7 +1078,7 @@ static Value os_getenv(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!v) return VAL_NONE;
   RawBufOwner vo;
   vo.p = v;
-  CxxGuard<RawBufOwner> gvo(vm, &vo);  // pyl_str_new OOM longjmp 时释放（审计-11 H15）
+  CxxGuard<RawBufOwner> gvo(vm, &vo);  // pyl_str_new OOM 异常时释放（审计-11 H15）
   Value r = v_ptrv(pyl_str_new(vm, v, (uint32_t)strlen(v), false));
   free(v);
   v = nullptr;
@@ -1092,7 +1092,7 @@ static Value os_getenv(VM& vm, uint32_t args_base, int nargs, Dict*) {
   char* u = pyl_boundary_to_u8(v, strlen(v));
   RawBufOwner uo;
   uo.p = u;
-  CxxGuard<RawBufOwner> guo(vm, &uo);  // pyl_str_new OOM longjmp 时释放（审计-11 H15）
+  CxxGuard<RawBufOwner> guo(vm, &uo);  // pyl_str_new OOM 异常时释放（审计-11 H15）
   Value r = v_ptrv(pyl_str_new(vm, u ? u : v, (uint32_t)strlen(u ? u : v), false));
   free(u);
   u = nullptr;
@@ -1234,8 +1234,8 @@ static Value sub_spawn(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 #ifdef _WIN32
-// spawn 重定向临时文件属主：readback 内 OOM longjmp 时经清理链善后（关句柄 + 删临时文件）。
-// 旧实现的 CloseHandle / DeleteFileW 全在 readback 之后，被 longjmp 跳过——每次泄漏一个句柄与一个 pl*.tmp。
+// spawn 重定向临时文件属主：readback 内 OOM 异常时经清理链善后（关句柄 + 删临时文件）。
+// 旧实现的 CloseHandle / DeleteFileW 全在 readback 之后，被异常展开跳过（C 调用无清理）——每次泄漏一个句柄与一个 pl*.tmp。
 // 正常出口手动关闭/删除后把成员复位，析构即无事可做
 struct SpawnTmp {
   HANDLE h = INVALID_HANDLE_VALUE;
@@ -1359,8 +1359,8 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
     pyl_sb_unregister(vm, &sb);
     return _sb_r;
   };
-  // 先读回并关闭句柄/删临时文件，再做解码——解码可抛（longjmp 跳过后续 CloseHandle/DeleteFile）；
-  // readback 自身的 OOM longjmp（sb.put/sb.finish 分配失败）由上方 CxxGuard 登记的属主善后
+  // 先读回并关闭句柄/删临时文件，再做解码——解码可抛（异常跳过后续 CloseHandle/DeleteFile）；
+  // readback 自身的 OOM 异常（sb.put/sb.finish 分配失败）由上方 CxxGuard 登记的属主善后
   Str* rawo = nullptr;  // R12：规范 §8 创建即 nullptr
   Str* rawe = nullptr;
   if (oo.h != INVALID_HANDLE_VALUE) {
@@ -1405,7 +1405,7 @@ static Value pyl_spawn_run(VM& vm, Str*, int64_t, Str*, Str*, const SpawnEnv*) {
 #else
 #include <paths.h>
 #include <errno.h>
-// spawn 重定向临时文件属主（Windows 版 SpawnTmp 同型）：readfd 内 OOM longjmp 时经清理链善后
+// spawn 重定向临时文件属主（Windows 版 SpawnTmp 同型）：readfd 内 OOM 异常时经清理链善后
 // （关 fd + 删临时文件）。正常出口手动关闭/删除后把成员复位，析构即无事可做
 struct SpawnTmp {
   int fd = -1;
@@ -1491,7 +1491,7 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
     return _sb_r;
   };
   // out/errv 仅存 C 局部直到元组构造；其间只有读回/解码/关句柄（不跑用户代码）——没有GC 点，无需 pin。
-  // readfd 自身的 OOM longjmp（sb.put/sb.finish 分配失败）由上方 CxxGuard 登记的属主善后
+  // readfd 自身的 OOM 异常（sb.put/sb.finish 分配失败）由上方 CxxGuard 登记的属主善后
   Str* rawo = nullptr;
   Str* rawe = nullptr;
   if (oo.fd >= 0) {
@@ -1512,7 +1512,7 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
       oe.path[0] = 0;
     }
   }
-  // 句柄已关/临时文件已删，再解码（编码错误 longjmp 不再泄漏 fd/文件）
+  // 句柄已关/临时文件已删，再解码（编码错误异常不再泄漏 fd/文件）
   Value dummy = v_ptrv(pyl_str_new(vm, "", 0, false));
   Value out = rawo ? v_ptrv(enc ? pyl_codec_decode(vm, (const uint8_t*)rawo->data, rawo->len, enc, errs)
                                  : rawo)
@@ -1825,7 +1825,7 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
         RootScope scope(vm);
         struct KV { Str* k; RootScope::Slot key; };
         std::vector<KV> kvs;
-        CxxGuard<std::vector<KV>> gkvs(vm, &kvs);  // 值递归/strvalue 重入可 longjmp
+        CxxGuard<std::vector<KV>> gkvs(vm, &kvs);  // 值递归/strvalue 重入可抛异常
         {
           GCObject* oc = v_ptr(v);
           kvs.reserve(oc && oc->tt == T_DICT ? ((Dict*)oc)->elive : 0);
@@ -1898,7 +1898,7 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // default 回调存在 JCtx 结构里：pdef 只保活、不更新这份副本。T_FUNCTION/T_BOUND 可搬，
   // 钩子调用后 ctx.deflt 会陈旧——用 LocalPin 挂地址，GC 就地写回（同 pyl.h LocalPin 口径）。
   LocalPin lp_deflt(vm, ctx.deflt);
-  PinGuard pdef(vm, VAL_NONE);  // default 回调跨 setjmp 窗保活；槽在 entry_top 之下，落点必重抛时析构跳过即无残留（自愈）
+  PinGuard pdef(vm, VAL_NONE);  // default 回调跨 抛错窗保活；槽在 entry_top 之下，落点必重抛时析构跳过即无残留（自愈）
   PinGuard psep_item(vm, VAL_NONE), psep_key(vm, VAL_NONE);
   yyjson_write_flag wflg = 0;
   bool has_sep = false;
@@ -1973,7 +1973,7 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   yyjson_mut_doc* doc = yyjson_mut_doc_new(&alc);
   if (!doc) pyl_error(vm, EXC_MEMORY, "json: out of memory");
   // 实参 ARG(0) 在协程栈上本就是根
-  jmp_buf dp_jb;  // owner 令牌（无 setjmp）
+  jmp_buf dp_jb;  // owner 令牌（仅地址比较）
   jmp_buf* volatile dp_saved = vm.recover;
   Coroutine* volatile dp_co = vm.co;
   CallInfo* volatile dp_ci = vm.co->ci;
@@ -2078,7 +2078,7 @@ static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
       pyl_error(vm, EXC_MEMORY, "json: out of memory");
     pyl_error(vm, EXC_VALUE, "json: %s at position %u", err.msg, (unsigned)err.pos);
   }
-  jmp_buf ld_jb;  // owner 令牌（无 setjmp）
+  jmp_buf ld_jb;  // owner 令牌（仅地址比较）
   jmp_buf* volatile ld_saved = vm.recover;
   Coroutine* volatile ld_co = vm.co;
   CallInfo* volatile ld_ci = vm.co->ci;
@@ -2587,7 +2587,7 @@ static Value os_getcwd(VM& vm, uint32_t, int, Dict*) {
 #else
   std::string s = narrow_result_u8(fs::current_path(ec).string());
 #endif
-  CxxGuard<std::string> gs(vm, &s);  // 后续 pyl_os_error / pyl_str_new 可 longjmp
+  CxxGuard<std::string> gs(vm, &s);  // 后续 pyl_os_error / pyl_str_new 可抛异常
   if (ec) pyl_os_error(vm, ec_errno(ec));
   return v_ptrv(pyl_str_new(vm, s.data(), (uint32_t)s.size(), false));
 }
@@ -2603,7 +2603,7 @@ static Value os_listdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!fs::is_directory(fp, ec)) pyl_os_error(vm, ec ? ec_errno(ec) : ENOTDIR, dirarg);
   Rooted<List*> l(vm, pyl_new_list(vm));
   std::vector<std::string> names;  // 目录句柄存活期间不产生 GC 对象 → 先收集再入表
-  CxxGuard<std::vector<std::string>> gnames(vm, &names);  // 入表分配可 longjmp（名单可达 MB 级）
+  CxxGuard<std::vector<std::string>> gnames(vm, &names);  // 入表分配可抛异常（名单可达 MB 级）
   for (fs::directory_iterator it(fp, ec), end; !ec && it != end; it.increment(ec)) {  // nogc: 只做路径转码并建串，建出的串随即入列表
 #ifdef _WIN32
     names.push_back(wide_result_u8(it->path().filename().wstring()));
@@ -2719,7 +2719,7 @@ static Value os_realpath(VM& vm, uint32_t args_base, int nargs, Dict*) {
   CxxGuard<fs::path> gfp(vm, &fp);
   std::error_code ec;
   fs::path rp = fs::weakly_canonical(fp, ec);
-  CxxGuard<fs::path> grp(vm, &rp);  // pyl_str_new OOM longjmp 时勿泄漏其内部串（审计-11 H15）
+  CxxGuard<fs::path> grp(vm, &rp);  // pyl_str_new OOM 异常时勿泄漏其内部串（审计-11 H15）
   if (ec) {  // 不存在路径：退到 absolute（CPython strict=False 同口径：不解析尾段符号链接）
     ec.clear();
     rp = fs::absolute(fp, ec);
@@ -3266,7 +3266,7 @@ static Dict* make_environ(VM& vm) {
       p = nullptr;
     }
   } eb;
-  CxxGuard<EnvBlock> geb(vm, &eb);  // pyl_str_new OOM longjmp 时释放环境块（审计-11 H15）
+  CxxGuard<EnvBlock> geb(vm, &eb);  // pyl_str_new OOM 异常时释放环境块（审计-11 H15）
   eb.p = GetEnvironmentStringsW();
   LPWCH env = eb.p;
   if (env) {
@@ -3297,7 +3297,7 @@ static Dict* make_environ(VM& vm) {
       const char* rv = eq + 1;
       size_t rn = strlen(rv);
       RawBufOwner ro;
-      CxxGuard<RawBufOwner> gro(vm, &ro);  // pyl_str_new OOM longjmp 时释放（审计-11 H15）
+      CxxGuard<RawBufOwner> gro(vm, &ro);  // pyl_str_new OOM 异常时释放（审计-11 H15）
       ro.p = pyl_boundary_is_utf8() ? nullptr : pyl_boundary_to_u8(rv, rn);
       const char* fv = ro.p ? ro.p : rv;
       Str* v = pyl_str_new(vm, fv, (uint32_t)(ro.p ? strlen(ro.p) : rn), false);

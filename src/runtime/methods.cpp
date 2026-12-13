@@ -941,7 +941,7 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Dict*
       // 一个占位符一轮——format_value（可经 __format__ 跑用户代码）的说明串与产物在分支结束时放掉
       uint32_t j = i + 1;
       std::string key, spec;
-      CxxGuard<std::string> gkey(vm, &key), gspec(vm, &spec);  // longjmp 时析构（H14）
+      CxxGuard<std::string> gkey(vm, &key), gspec(vm, &spec);  // 异常路径析构（H14）
       char conv = 0;
       while (j < s->len && s->data[j] != '}' && s->data[j] != ':' && s->data[j] != '!') {
         key.push_back(s->data[j]);
@@ -1218,7 +1218,7 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   memcpy(items, l->items, sz * sizeof(Value));  // 快照（此处无用户代码窗口）
   // 建表期间的分配可触发 minor 把 snap 晋升为老年代：快照写入须补写屏障
   for (uint32_t i = 0; i < sz; i++) gc_barrier(vm, (GCObject*)snap, items[i]);
-  // key 函数/比较器可能抛异常（longjmp）：缓冲为 GC 托管 List（无需手清），水位在重抛前退回（防过度保活）——setjmp 两路出口统一走下方 unpin_frame
+  // key 函数/比较器可能抛异常（异常）：缓冲为 GC 托管 List（无需手清），水位在重抛前退回（防过度保活）——抛错两路出口统一走下方 unpin_frame
   // 搬迁：本算法全程持裸 List*/缓冲指针；调用期只收集不搬迁（回调里的 gc.collect 仍回收，
   // 元素/缓冲全部经 GC 托管 List 可达），两路出口在下方统一撤销。
   vm.gc.move_freeze++;
@@ -1249,7 +1249,7 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     };
     // 二分插入：[lo,mid) 已序，扩展到 hi（等值插在其后——首个 d(keys[m],vk)>0 位）
     auto binsort_range = [&](uint32_t lo, uint32_t mid, uint32_t hi) {
-      for (uint32_t i3 = mid; i3 < hi; i3++) {  // nogc: 本地 setjmp 禁 RAII；比较只产出布尔
+      for (uint32_t i3 = mid; i3 < hi; i3++) {  // nogc: 本地落点 禁 RAII；比较只产出布尔
         Value vi = items[i3], vk = keys[i3];
         uint32_t a = lo, b = i3;
         while (a < b) {  // nogc: 同上
@@ -1280,7 +1280,7 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
           gc_barrier(vm, (GCObject*)tk, tkey[m3]);
         }
         uint32_t a = 0, b = mi, k = lo;
-        while (a < lenA && b < hi) {  // nogc: 本地 setjmp 禁 RAII；比较只产出布尔
+        while (a < lenA && b < hi) {  // nogc: 本地落点 禁 RAII；比较只产出布尔
           if (dcmp(tkey[a], keys[b]) <= 0) { items[k] = titem[a]; keys[k] = tkey[a]; a++; }
           else { items[k] = items[b]; keys[k] = keys[b]; b++; }
           k++;
@@ -1321,7 +1321,7 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       minrun = n2 + r;
     }
     uint32_t pos = 0;
-    while (pos < sz) {  // nogc: 本地 setjmp 禁 RAII；比较只产出布尔
+    while (pos < sz) {  // nogc: 本地落点 禁 RAII；比较只产出布尔
       if (pos + 1 == sz) { run_start[nruns] = pos; run_len[nruns] = 1; nruns++; pos++; }
       else {
         int d0 = dcmp(keys[pos], keys[pos + 1]);
@@ -1628,7 +1628,7 @@ static Bytes* mv_to_bytes_flat(VM& vm, MemView* m, bool fortran) {
   out->hash = 0;
   return out;
 }
-// ND 嵌套 tolist：递归子层与 unpack 只做纯分配（gc_alloc/list_push 扩容不收集；分配失败走 longjmp）
+// ND 嵌套 tolist：递归子层与 unpack 只做纯分配（gc_alloc/list_push 扩容不收集；分配失败走抛异常）
 static Value mv_tolist_rec(VM& vm, MemView* m, int dim, const uint8_t* base) {
   List* l = pyl_new_list(vm);
   int64_t n = mv_shape(m)[dim];
@@ -1815,7 +1815,7 @@ static Value m_mv_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
     }
   }
   Bytes* flat = mv_to_bytes_flat(vm, m, false);
-  // flat 持有期间只有 StrBuf 扩容（纯分配，失败 longjmp）——无收集点，无需 pin（R14 核实）
+  // flat 持有期间只有 StrBuf 扩容（纯分配，失败异常）——无收集点，无需 pin（R14 核实）
   const char* H = PYL_HEX_LC;
   StrBuf sb;
   sb.init();
@@ -2998,7 +2998,7 @@ static Value m_bl_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
     uint32_t next = i + 1;
     if (c == '\r' && next < len && d[next] == '\n') next++;
     if (keep) {
-      // keepends：两段拼一行。用 GC 登记的 StrBuf（SbGuard 兜 longjmp），避免 vector 在
+      // keepends：两段拼一行。用 GC 登记的 StrBuf（SbGuard 兜异常），避免 vector 在
       // list_push/bl_ret 的 OOM 长跳路径上泄漏。
       StrBuf sb;
       sb.init();

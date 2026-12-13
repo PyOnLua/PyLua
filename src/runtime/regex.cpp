@@ -1103,7 +1103,7 @@ static void re_compute_info(RegexProg& prog, const RNode& ast) {
 
 // ---------------- 执行器 ----------------
 struct RexCtx {
-  VM* vm = nullptr;  // 报错入口（显式传递；旧 thread_local+ReVmGuard 在 longjmp 后留悬垂指针）
+  VM* vm = nullptr;  // 报错入口（显式传递；旧 thread_local+ReVmGuard 在异常展开后留悬垂指针）
   const uint8_t* s;
   uint32_t n;
   const RegexProg* prog;
@@ -1718,7 +1718,7 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // count 在位置 3 或关键字；flags 在位置 4（模块级 pattern, repl, string, count, flags）
   StrBuf sb;
   sb.init();
-  SbGuard sbg(vm, sb);  // put 的 OOM/用户异常窗——longjmp 出口兜底；多路径出口自动摘登记
+  SbGuard sbg(vm, sb);  // put 的 OOM/用户异常窗——异常出口兜底；多路径出口自动摘登记
   uint32_t last = 0, done = 0;
   RootScope::Slot pin_m = s.slot(VAL_NONE);
   re_iter_all(vm, re, sv, [&](const int32_t* caps, uint32_t ng) -> bool {
@@ -2094,10 +2094,10 @@ Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
   prog->ngroups = parser.ngroups;
   prog->names = parser.names;
   REmitter em(*prog);
-  CxxGuard<REmitter> gem(vm, &em);  // pending_jmps/err 随 longjmp 出口释放
+  CxxGuard<REmitter> gem(vm, &em);  // pending_jmps/err 随异常出口释放
   em.node(ast);
   em.emit(R_MATCH);
-  if (!em.ok) {  // 发射总量越界（RE_PROG_MAX）：半成品 prog 由 ProgOwner 在 longjmp 出口释放
+  if (!em.ok) {  // 发射总量越界（RE_PROG_MAX）：半成品 prog 由 ProgOwner 在异常出口释放
     throw_re_error(em.err);
   }
   re_compute_info(*prog, ast);

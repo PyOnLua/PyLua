@@ -1,4 +1,4 @@
-// vm.cpp — 寄存器 VM：调度循环（computed goto / switch 双路径）、调用协议、算术分发、协程 resume/yield、零开销异常表回溯、traceback。铁律：调度循环内不得创建非平凡析构局部对象（longjmp 穿越）。
+// vm.cpp — 寄存器 VM：调度循环（computed goto / switch 双路径）、调用协议、算术分发、协程 resume/yield、零开销异常表回溯、traceback。异常统一走 C++ 展开（PylThrown/PylYield）；调度循环内可用 RAII，VM 状态只在 catch 落点统一收口。
 
 #include "../pyl.h"
 #include <errno.h>
@@ -159,7 +159,7 @@ static __attribute__((always_inline)) inline ICSlot* ics_at(VM& vm, Proto* p, ui
 }
 
 // ---------------- 活动 StrBuf 登记链 ----
-// 局部 StrBuf 处于可被 longjmp 穿越的域（调度循环铁律禁析构）
+// 局部 StrBuf 无 RAII 析构：登记后由 pyl_sb_cleanup 在异常落点统一摘除/释放。
 void pyl_sb_register(VM& vm, StrBuf* sb) {
   sb->owner = vm.recover;
   sb->next_active = vm.active_sbs;
@@ -958,7 +958,7 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         }
         StrBuf sb;
         sb.init();
-        pyl_sb_register(vm, &sb);  // P1-2：put 仅 OOM 窗可抛——登记后 longjmp 出口兜底
+        pyl_sb_register(vm, &sb);  // P1-2：put 仅 OOM 窗可抛——登记后异常出口兜底
         sb.need(vm, total);        // 最终长度已知：一次预置，免 put 增量扩容/拷贝
         sb.put(vm, x->data, x->len);
         sb.put(vm, y->data, y->len);
@@ -2429,7 +2429,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
         for (uint32_t i = nargs; i >= 1; i--)
           co->stack[func_idx + 1 + i] = co->stack[func_idx + i];
         co->stack[func_idx + 1] = instv;
-        // 原地压 __init__ 帧（免嵌套 pylV_execute/setjmp）：仅纯脚本函数且非生成器。
+        // 原地压 __init__ 帧（免嵌套 pylV_execute 落点）：仅纯脚本函数且非生成器。
         // 布局与普通调用一致：callee 槽=__init__、+1=self、+2..=实参；新帧打 CI_INIT_RET，
         // OP_RETURN 以 base[0]（self）替换返回值。生成器/原生/绑定等罕见形态仍走 pyl_call。
         if (v_is_ptr(init) && v_ptr(init)->tt == T_FUNCTION &&
@@ -2717,18 +2717,18 @@ static inline void inl_resume_end(VM& vm, InlineResume* ir, bool has_value, Valu
 static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
   vm.reentry_seq++;  // 传不钉契约：自此可能跑脚本（指令尾 gc_check 可重入）
   uint32_t pause_depth0 = vm.pause_n;  // GcPause 登记栈的本层水位：落点弹回这里、出口断言回到这里
-  // 内联 resume 池的本层水位：longjmp 会跳过内联切回点的 inl_n--，落点按此行恢复
+  // 内联 resume 池的本层水位：异常会跳过内联切回点的 inl_n--，落点按此行恢复
   uint32_t inl_n0 = vm.inl_n;
   InlineResume* inl_top0 = vm.inl_top;
   ResumeFrame* resume_top0 = vm.resume_top;
   Coroutine* entry_co = vm.co;
-  uint32_t roots_n0 = entry_co->roots_n;  // 精确根水位：longjmp 抛弃的 RootScope 在此收口
+  uint32_t roots_n0 = entry_co->roots_n;  // 精确根水位：异常抛弃的 RootScope 在此收口
   uint32_t localpin_n0 = vm.local_pin_n;   // LocalPin 水位：落点摘除被抛弃帧的局部根
   CallInfo* ci = vm.co->ci;
   Proto* proto = ci->proto;
   Value* base = ci->base;
   Instruction* pc = pc0;
-  jmp_buf rec;  // 本层 owner 令牌（不再 setjmp；错误由下方 PylThrown catch 收口）
+  jmp_buf rec;  // 本层 owner 令牌（仅地址比较；错误由下方 PylThrown catch 收口）
   jmp_buf* saved_recover = vm.recover;
   uint32_t volatile mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
   uint32_t ext = 0;  // OP_EXTEND 累积的属性名常量下标高位（紧邻属性指令读取后清零）
@@ -2755,7 +2755,7 @@ static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
   }
 
 enter_loop:;
-  ext = 0;  // 重入循环（首进 / longjmp 后 unwind 回跳）复位 EXTEND 累积
+  ext = 0;  // 重入循环（首进 / 异常展开后 unwind 回跳）复位 EXTEND 累积
 
 #ifdef PYL_COMPUTED_GOTO
 #define VM_DISPATCH(op) goto *disp[op]
@@ -3478,7 +3478,7 @@ enter_loop:;
         }
         // 慢路径可重入用户 __setattr__/property setter：obj/val 的寄存器槽可能被闭包改写，
         // 下方 IC 回填还要解引用裸 in —— 钉住接收者与值直到本指令结束。
-        // longjmp 已移除（M1）：调度循环里的根改回 RAII——非 PylThrown（OOM 的 bad_alloc 等）
+        // 异常统一走 C++ 展开（M1 起）：调度循环里的根改回 RAII——非 PylThrown（OOM 的 bad_alloc 等）
         // 也由栈展开统一摘链；裸节点依赖落点水位，计数与链分叉时会留脏节点（审核-14 H2）。
         LocalPin lp_obj(vm, obj), lp_val(vm, val);
         pyl_setattr(vm, obj, name, val);  // 慢路径（__setattr__ 钩子 / property setter / 新键插入）
@@ -4045,7 +4045,7 @@ enter_loop:;
       // 慢路径：precall 全量分发，随后按形状回填缓存（多形/复杂形状不缓存）。
       // 键必须在 precall 之后按被调者的现地址算：入帧前的 fp 是旧地址，配上新
       // ic_addr_epoch 会让搬迁后的同址新函数假命中（CALL 直跳错误 Proto）。
-      // 铁律（longjmp 版）已随 M1 退役：改用 RAII 根节点；非 PylThrown 也由栈展开摘链。
+      // 铁律（旧异常 版）已随 M1 退役：改用 RAII 根节点；非 PylThrown 也由栈展开摘链。
       // precall 后按现地址取键。
       LocalPin lp_callee(vm, callee);
       int pre_rc = precall(vm, fi, nargs, nullptr);
@@ -4118,7 +4118,7 @@ enter_loop:;
         kw = (Dict*)v_ptr(kv);
       }
       // kw 寄存器会被被调帧覆盖：RAII 根节点保住到 bind_args/native 调用消费为止
-      // （longjmp 已移除，栈展开自动摘链）。
+      // （异常已移除，栈展开自动摘链）。
       Value kwv = kw ? v_ptrv(kw) : VAL_NONE;
       LocalPin lp_kw(vm, kwv);
       stack_grow(vm, vm.co, fi + la->size + 4);
@@ -4172,7 +4172,7 @@ enter_loop:;
           pyl_error(vm, EXC_RUNTIME, "TAILCALL kw expects dict");
         kw = (Dict*)v_ptr(kwv);
       }
-      // longjmp 已移除：RAII 根节点，栈展开自动摘链。
+      // 异常统一走 C++ 展开（M1 起）：RAII 根节点，栈展开自动摘链。
       Value kwv = kw ? v_ptrv(kw) : VAL_NONE;
       LocalPin lp_kw(vm, kwv);
       Coroutine* co = vm.co;
@@ -4329,7 +4329,7 @@ enter_loop:;
             Type* st = ((Instance*)v_ptr(self))->type;
             if (st && st->name) tn = st->name->data;
           }
-          // 消息在帧仍存活时成型：下面先出栈/清死区再抛——否则 longjmp 回溯时 vm.co->ci
+          // 消息在帧仍存活时成型：下面先出栈/清死区再抛——否则异常回溯时 vm.co->ci
           // 仍是已返回的 __init__ 帧，它自己的 except TypeError 能捕获并继续执行（且
           // mon_unwind_frame 会重复弹栈；审计-11 H7）。
           snprintf(init_err, sizeof init_err, "%s() should return None, not '%s'",
@@ -5060,7 +5060,7 @@ enter_loop:;
       if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
         if (!exc_is(vm, v, EXC_BASE))
           pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
-        // longjmp 已移除：RAII 在 pyl_throw 展开时自动摘链；exc_link 可经用户 __setattr__
+        // 异常统一走 C++ 展开（M1 起）：RAII 在 pyl_throw 展开时自动摘链；exc_link 可经用户 __setattr__
         // 重入并搬迁异常值，LocalPin 就地更新局部量（审计-11 M4）。
         LocalPin lp_v(vm, v);
         if (i_k(inst)) {
@@ -5249,21 +5249,21 @@ Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
   return r;
 }
 
-// 落点收口：抛错 longjmp 回到 setjmp 之后调本函数
+// 落点收口：catch 到 PylThrown 后调本函数恢复 VM 状态
 __attribute__((noinline)) void pyl_land_recover(VM& vm, jmp_buf* jb, jmp_buf* saved,
                                                 Coroutine* entry_co, CallInfo* entry_ci,
                                                 uint32_t entry_top, uint32_t entry_roots_n,
                                                 uint32_t pause_depth0, uint32_t localpin_n0) {
-  // LocalPin 先收口：被 longjmp 抛弃的帧里的 &局部 已失效，必须在任何可能再跑 GC/用户
-  // 代码之前摘链（节点本体在被抛弃栈帧里，不跑析构，只摘链并清 p）。
+  // LocalPin 先收口：被异常展开抛弃的帧里的 &局部 已失效，必须在任何可能再跑 GC/用户
+  // 代码之前摘链（已退栈帧的节点随析构摘除，这里按水位兜底清理落点帧遗留节点）。
   pyl_localpin_land(vm, localpin_n0);
-  // 本层之下被 longjmp 抛弃的帧里来不及析构的 GcPause 一并作废（禁 GC 计数恢复到进入时的值）
+  // 本层之下被异常展开跳过的 GcPause 一并作废（禁 GC 计数恢复到进入时的值）
   pyl_gc_pause_land(vm, pause_depth0);
   pyl_sb_cleanup(vm, jb);  // P1-2：本层登记的半成品 StrBuf（native 域 sb 场景）
   pyl_cxx_cleanup(vm, jb);  // H14：本层 C++ 容器/句柄清理
   // 注意：不能在这里按 abi_temp_floor 截断。pyl_land_recover 的落点可能在外层插件帧内部
   // （如 f_parse 内的 pcall_native），截断会把外层仍存活的临时句柄作废。各自帧在正常返回
-  // 时释放；longjmp 抛弃的帧由最外层插件入口/宿主 pcall 收口。
+  // 时释放；异常抛弃的帧由最外层插件入口/宿主 pcall 收口。
   vm.recover = saved;
   vm.ext_self = nullptr;        // v6：被抛弃的插件分发上下文不得残留（self_value 的失效保证）
   if (vm.co == entry_co) {  // 防御：协程切换病理下不动（resume 侧自管）
@@ -5281,7 +5281,7 @@ __attribute__((noinline)) void pyl_land_recover(VM& vm, jmp_buf* jb, jmp_buf* sa
   }
 }
 
-// pcall 落点恢复（pyl_pcall / pyl_pcall_native 共用）：抛错 longjmp 回到 setjmp 之后调本函数。
+// pcall 落点恢复（pyl_pcall / pyl_pcall_native 共用）：catch 到 PylThrown 后调本函数。
 __attribute__((noinline)) static int pcall_land(VM& vm, jmp_buf* jb, jmp_buf* saved,
                                                 Coroutine* entry_co, CallInfo* entry_ci,
                                                 uint32_t entry_top, uint32_t entry_roots_n,
@@ -5308,7 +5308,7 @@ int pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out) {
   uint32_t volatile pause_depth0 = vm.pause_n;  // GcPause 登记栈水位
   uint32_t volatile localpin_n0 = vm.local_pin_n;
   uint32_t volatile mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
-  vm.recover = &jb;  // owner 令牌（无 setjmp）
+  vm.recover = &jb;  // owner 令牌（仅地址比较）
   try {
   *out = pyl_call_kw(vm, f, args, nargs, nullptr);
   if (vm.err_pending) throw PylThrown{};  // 错误码版 raise 只登记不抛：此处统一转抛
@@ -5343,7 +5343,7 @@ int pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out) {
   uint32_t volatile pause_depth0 = vm.pause_n;  // GcPause 登记栈水位
   uint32_t volatile localpin_n0 = vm.local_pin_n;
   uint32_t volatile mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
-  vm.recover = &jb;  // owner 令牌（无 setjmp）
+  vm.recover = &jb;  // owner 令牌（仅地址比较）
   try {
   fn(vm, ud);  // 精确根：fn 内的临时根由调用方 native 帧 / 宿主 RootScope 收口
   // 错误码版 raise：C 回调正常返回但置了 pending —— 必须在清 err_pending 之前转抛，
@@ -5370,7 +5370,7 @@ int pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out) {
 // ---- 协程 / 生成器 ----
 Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, List* args) {
   Coroutine* co = (Coroutine*)gc_alloc_tmp(vm, T_COROUTINE, sizeof(Coroutine));
-  // 半建窗防御：gc_alloc 不清零——下方初栈分配失败即 longjmp 抛出，对象已在 GC 链上而 base_ci 链指针/值字段全是垃圾
+  // 半建窗防御：gc_alloc 不清零——下方初栈分配失败即异常抛出，对象已在 GC 链上而 base_ci 链指针/值字段全是垃圾
   memset((char*)co + sizeof(GCObject), 0, sizeof(Coroutine) - sizeof(GCObject));
   co->stacksize = 64;
   co->stack = stack_reserve(vm, 64, &co->stacksize, &co->stack_os);
@@ -5398,7 +5398,7 @@ Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, List* args) {
 // 生成器/协程死亡出口公共体（pyl_resume 四处：未启动 throw 注入 / 首帧 bind_args错误 / 未捕获错误传播 / 正常耗尽）
 static Value co_die_exit(VM& vm, Coroutine* co, ResumeFrame* rf,
                          Value val, bool err, bool* errored) {
-  // 先恢复协程/恢复链状态再执行可分配的 PEP 479 转换，避免 OOM longjmp 遗留悬垂 resume_top 栈指针
+  // 先恢复协程/恢复链状态再执行可分配的 PEP 479 转换，避免 OOM 异常 遗留悬垂 resume_top 栈指针
   co->status = CO_DEAD;
   co->roots_n = 0;  // 死亡协程的 RootScope 全部作废
   co->err_flag = err ? 1 : 0;
@@ -5465,7 +5465,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   jmp_buf* const saved_recover_resume = vm.recover;
   uint32_t const pause_depth_resume = vm.pause_n;
   uint32_t const mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
-  // 新轨：yield/异常统一走 C++ 展开，不再 setjmp；PylYield 与 PylThrown 分别收口。
+  // 新轨：yield/异常统一走 C++ 展开，不再依赖 setjmp；PylYield 与 PylThrown 分别收口。
   try {
 
   // throw/close 注入：恢复点即异常点（execute 入口的 err_pending 检查接管）
@@ -5512,7 +5512,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     r = pylV_execute(vm, co->ci->proto->code, &co->base_ci);
     vm.gc.exec_depth--;
   } else {
-    // 调试：生成器恢复（帧已存在且已启动）→ PY_RESUME（加本地 setjmp 守卫，防异常跳过 rf 弹栈）
+    // 调试：生成器恢复（帧已存在且已启动）→ PY_RESUME（加本地落点守卫，防异常跳过 rf 弹栈）
     if (__builtin_expect(vm.mon_any != 0, 0) && co->ci && co->ci->proto && ci_started(co->ci)) {
       if (!mon_py_resume_guarded(vm, co->ci))
         return co_die_exit(vm, co, &rf, vm.err, true, errored);
@@ -5526,7 +5526,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   // 正常 return：生成器耗尽（返回值已由收养方持有，死生成器不再钉住可达图）
   return co_die_exit(vm, co, &rf, r, false, errored);
   } catch (const PylYield&) {
-    // 协程 yield：恢复正常者水位并交回 yield_value（不再经 longjmp）。
+    // 协程 yield：恢复正常者水位并交回 yield_value（不再经异常）。
     vm.gc.exec_depth = exec_d0;
     pyl_localpin_land(vm, localpin_n0);
     if (vm.mon) vm.mon->in_cb_mask = mon_cb0;

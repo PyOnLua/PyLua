@@ -188,7 +188,7 @@ static pyl_value pair2(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, int err) {
   return l;
 }
 
-// fd → pair2（OOM longjmp 保护）：new_int/pair2 的分配失败会 longjmp，调用方刚建立的
+// fd → pair2（OOM 异常保护）：new_int/pair2 的分配失败会抛异常，调用方刚建立的
 // socket 与 g_fams 登记必须在这里回滚（否则 fd 泄漏 + 家族表项悬挂）。
 typedef struct {
   const pyl_ApiV1* api;
@@ -208,7 +208,7 @@ static void sock_close_raw(sock_t s) {
 #endif
 }
 
-// new_bytes 受保护：gc_alloc 的 OOM 是 longjmp，直接调用会让调用方刚 malloc 的 C 缓冲
+// new_bytes 受保护：gc_alloc 的 OOM 是抛异常，直接调用会让调用方刚 malloc 的 C 缓冲
 // 永久泄漏。失败时先跑 on_fail（释放缓冲）再原样重抛。
 typedef struct {
   const pyl_ApiV1* api;
@@ -507,7 +507,7 @@ static pyl_value f_send(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
   return pair2(api, vm, api->new_int(vm, sent), 0);
 }
 
-// 小包接收走栈缓冲：<=8KiB 无需 malloc，也没有 OOM longjmp 需要回滚的堆块
+// 小包接收走栈缓冲：<=8KiB 无需 malloc，也没有 OOM 异常需要回滚的堆块
 #define SOCK_RECV_STACK 8192
 static pyl_value f_recv(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                         pyl_kw* kw, void* user) {
@@ -540,7 +540,7 @@ static pyl_value f_recv(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
     return pair2(api, vm, PYL_NONE, e);
   }
   {
-    // 栈缓冲没有 needs-free 的堆块：直接 new_bytes（OOM longjmp 无泄漏）
+    // 栈缓冲没有 needs-free 的堆块：直接 new_bytes（OOM 异常无泄漏）
     pyl_value b = buf == stackbuf ? api->new_bytes(vm, buf, (size_t)got)
                                   : new_bytes_protected(api, vm, buf, (size_t)got, free, buf);
     if (buf != stackbuf) free(buf);
@@ -787,7 +787,7 @@ static pyl_value f_getpeername(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
   return name_of(api, vm, as_sock(fd), 1);
 }
 
-// addrinfo 链表 → 脚本列表：建表期间分配失败会 longjmp，链表须在落点释放
+// addrinfo 链表 → 脚本列表：建表期间分配失败会抛异常，链表须在落点释放
 typedef struct {
   const pyl_ApiV1* api;
   struct addrinfo* res;

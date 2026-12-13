@@ -294,7 +294,7 @@ Value dec_construct(VM& vm, Value arg, DecCtx* use_ctx) {
     mpd_t* m = dec_mpd_new_checked(vm);
     uint32_t status = 0;
     mpd_qcopy(m, dec_ptr(arg), &status);
-    Value res = dec_wrap(vm, m);  // 先交由 GC 托管，再做信号检查防 longjmp 泄漏 m
+    Value res = dec_wrap(vm, m);  // 先交由 GC 托管，再做信号检查防异常 泄漏 m
     PinGuard pr(vm, res);
     dec_signal_check(vm, use_ctx, status);
     return res;
@@ -315,7 +315,7 @@ Value dec_construct(VM& vm, Value arg, DecCtx* use_ctx) {
       if (memchr(s->data, '\0', s->len))
         pyl_error(vm, EXC_VALUE, "Invalid literal for Decimal: embedded null character");
       std::string t(s->data, s->len);
-      CxxGuard<std::string> gt(vm, &t);  // 非法字面量路径 longjmp 不跑析构
+      CxxGuard<std::string> gt(vm, &t);  // 非法字面量路径：异常展开时由守卫析构释放
       return dec_from_cstr_exact(vm, t.c_str());
     }
     if (o->tt == T_TUPLE) {  // (sign, (d0,d1,...), exponent)（as_tuple 往返）
@@ -569,7 +569,7 @@ int dec_cmp_values(VM& vm, Value a, Value b) {
   if (mpd_isnan(A) || mpd_isnan(B)) {
     // 任何 NaN 的有序比较信号 InvalidOperation（默认陷阱 → raise；未陷阱 → 无序）
     uint32_t st = MPD_Invalid_operation;
-    // 先取/当前上下文：dec_ctx_current 可能 GC 分配并 OOM longjmp，早于 tmp 分配即可免泄漏
+    // 先取/当前上下文：dec_ctx_current 可能 GC 分配并 OOM 异常，早于 tmp 分配即可免泄漏
     mpd_context_t mc = dec_mpdctx(dec_ctx_current(vm));
     mpd_t* tmp = mpd_qnew();
     if (tmp) {
@@ -591,7 +591,7 @@ int dec_cmp_values(VM& vm, Value a, Value b) {
 // eq ⇒ hash 相等（dict 一致性；与本项目 float/int mix64 体系对齐）
 static BigInt* dec_bi_from_parsed(VM& vm, const DecParsed& p, bool keep_frac) {
   std::string s;
-  CxxGuard<std::string> gs(vm, &s);  // 展开可达 400 万位；bi_from_dec OOM 可 longjmp
+  CxxGuard<std::string> gs(vm, &s);  // 展开可达 400 万位；bi_from_dec OOM 可抛异常
   if (p.neg) s.push_back('-');
   if (p.exp10 >= 0) {
     constexpr int64_t DEC_MAX_EXPAND_DIGITS = 4000000;

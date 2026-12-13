@@ -80,7 +80,7 @@ static void drop_notices(PgConn* c) {
 }
 
 // libpq 调用返回后投递队列里的通知。处理器可以先于本次调用的返回值看到通知。
-// 🔴本函数不得 longjmp：调用点往往正持有 PGresult*/PQfreemem 缓冲，通知盒的 OOM
+// 🔴本函数不得异常：调用点往往正持有 PGresult*/PQfreemem 缓冲，通知盒的 OOM
 // 会越过它们造成泄漏。装盒失败按"丢弃本条通知"处理（同处理器异常吞掉）。
 typedef struct {
   const pyl_ApiV1* api;
@@ -488,7 +488,7 @@ static pyl_value conn_parameter_status(const pyl_ApiV1* api, pyl_vm* vm, uint32_
   char* name = arg_cstr(api, vm, 0, "name");
   if (api->pending(vm)) return PYL_UNDEF;
   const char* v = g_pg.parameter_status(c->conn, name);
-  free(name);  // pg_cstr_bytes 会分配（可能 longjmp）：先释放 C 副本
+  free(name);  // pg_cstr_bytes 会分配（可能异常）：先释放 C 副本
   PG_UNUSED(ab, nargs, kw);
   return pg_cstr_bytes(api, vm, v);
 }
@@ -747,7 +747,7 @@ static pyl_value conn_take_notify(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   deliver_notices(api, vm, c);  // 已不抛错
   if (!n) return PYL_NONE;
   {
-    // 建值期间 new_bytes 可 OOM longjmp：PGnotify 必须由 cleanup 释放
+    // 建值期间 new_bytes 可 OOM 异常：PGnotify 必须由 cleanup 释放
     NotifyReq r;
     r.api = api;
     r.vm = vm;

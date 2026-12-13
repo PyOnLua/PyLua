@@ -233,7 +233,7 @@ static void bind_param(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s, unsigned i
 
 // ---- 生命周期 ----
 
-// 预编译失败：先抓错误再关句柄（异常是 longjmp，MYSQL_STMT 必须先释放）
+// 预编译失败：先抓错误再关句柄（错误是 C++ 异常，MYSQL_STMT 必须先释放）
 static void stmt_fail_prepare(const pyl_ApiV1* api, pyl_vm* vm, madb_stmt* st) {
   unsigned int e = g_ma.stmt_errno(st);
   const char *em = g_ma.stmt_error(st), *es = g_ma.stmt_sqlstate(st);

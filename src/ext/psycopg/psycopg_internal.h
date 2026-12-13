@@ -49,7 +49,7 @@ void pg_need_version(const pyl_ApiV1* api, pyl_vm* vm, int ver, const char* what
     }                                                                            \
   } while (0)
 
-// ---- 受保护调用（longjmp 时不泄漏资源）----
+// ---- 受保护调用（异常时不泄漏资源）----
 // 建 T_PLUGIN 盒：失败先跑 on_fail(self) 再原样重抛
 pyl_value pg_new_object(const pyl_ApiV1* api, pyl_vm* vm, const pyl_obj_hooks* hooks, void* self,
                         void (*on_fail)(void*));
@@ -75,7 +75,7 @@ unsigned char* pg_bytes_dup(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const
 // 整数实参（bool 亦收）；缺省/None → dflt；其它类型 → TypeError
 int64_t pg_arg_int(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const char* argname, int64_t dflt);
 // 把缓冲拷成 bytes 再释放（owned 为 NULL = 不释放；libpq_owned 选 PQfreemem 或 free）：
-// new_bytes 的 OOM longjmp 不会让缓冲泄漏。n 为 0 时指针可为 NULL
+// new_bytes 的 OOM 异常不会让缓冲泄漏。n 为 0 时指针可为 NULL
 pyl_value pg_take_buffer(const pyl_ApiV1* api, pyl_vm* vm, void* owned, const void* p, size_t n,
                          int libpq_owned);
 // 必填整数实参（位置 i，缺省时取关键字 name）：缺省或非整数 → TypeError

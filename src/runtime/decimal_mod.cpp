@@ -8,7 +8,7 @@
 #include "../core/decimal_internal.h"
 
 namespace pyl {
-// 裸 mpd_t* 在送入 dec_wrap（其内部已有属主守卫）之前的 longjmp 兜底。
+// 裸 mpd_t* 在送入 dec_wrap（其内部已有属主守卫）之前的异常兜底。
 // 移交前必须 p=nullptr，避免与 dec_wrap 的守卫二次释放。
 struct MpdRawHold {
   mpd_t* p = nullptr;
@@ -304,7 +304,7 @@ static Value dm_as_tuple(VM& vm, uint32_t ab, int, Dict*) {
     if (!scis) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
     DecParsed p = dec_parse_sci(scis);
     mpd_free(scis);
-    CxxGuard<DecParsed> gp(vm, &p);  // list_push/pyl_new_tuple 可 OOM longjmp
+    CxxGuard<DecParsed> gp(vm, &p);  // list_push/pyl_new_tuple 可 OOM 异常
     List* lst = pyl_new_list(vm);
     for (size_t i = 0; i < p.digits.size(); i++)
       list_push(vm, lst, pyl_int(vm, p.digits[i] - '0'));
@@ -325,7 +325,7 @@ static Value dm_as_integer_ratio(VM& vm, uint32_t ab, int, Dict*) {
   if (!scis) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   DecParsed p = dec_parse_sci(scis);
   mpd_free(scis);
-  CxxGuard<DecParsed> gp(vm, &p);  // 下方 bi_from_dec 可抛（OOM longjmp）
+  CxxGuard<DecParsed> gp(vm, &p);  // 下方 bi_from_dec 可抛（OOM 异常）
   if (p.exp10 > 1000000 || p.exp10 < -1000000)
     pyl_error(vm, EXC_OVERFLOW, "decimal: exponent too large for as_integer_ratio");
   int64_t k = p.exp10 < 0 ? -p.exp10 : 0;
@@ -392,7 +392,7 @@ static Value dm_to_eng_string(VM& vm, uint32_t ab, int na, Dict* kw) {
   char* s = mpd_to_eng(dec_ptr(self), c->capitals);
   if (!s) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   std::string r(s);
-  CxxGuard<std::string> gr(vm, &r);  // pyl_str_new / 信号检查可 longjmp
+  CxxGuard<std::string> gr(vm, &r);  // pyl_str_new / 信号检查可抛异常
   mpd_free(s);
   return v_ptrv(pyl_str_new(vm, r.data(), (uint32_t)r.size(), false));
 }
@@ -918,7 +918,7 @@ static Value cm_to_sci_string(VM& vm, uint32_t ab, int na, Dict*) {
   char* str = mpd_to_sci(s.m[0], c->capitals);
   if (!str) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   std::string r(str);
-  CxxGuard<std::string> gr(vm, &r);  // pyl_str_new 可 longjmp
+  CxxGuard<std::string> gr(vm, &r);  // pyl_str_new 可抛异常
   mpd_free(str);
   return v_ptrv(pyl_str_new(vm, r.data(), (uint32_t)r.size(), false));
 }
@@ -930,7 +930,7 @@ static Value cm_to_eng_string(VM& vm, uint32_t ab, int na, Dict*) {
   char* str = mpd_to_eng(s.m[0], c->capitals);
   if (!str) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   std::string r(str);
-  CxxGuard<std::string> gr(vm, &r);  // pyl_str_new 可 longjmp
+  CxxGuard<std::string> gr(vm, &r);  // pyl_str_new 可抛异常
   mpd_free(str);
   return v_ptrv(pyl_str_new(vm, r.data(), (uint32_t)r.size(), false));
 }
@@ -1043,7 +1043,7 @@ static Value mf_sci(VM& vm, uint32_t ab, int na, Dict*) {
   char* s = mpd_to_sci(dec_ptr(dm_arg(vm, ab, 0)), caps);
   if (!s) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   std::string r(s);
-  CxxGuard<std::string> gr(vm, &r);  // pyl_str_new / 信号检查可 longjmp
+  CxxGuard<std::string> gr(vm, &r);  // pyl_str_new / 信号检查可抛异常
   mpd_free(s);
   return v_ptrv(pyl_str_new(vm, r.data(), (uint32_t)r.size(), false));
 }
@@ -1058,7 +1058,7 @@ static Value mf_eng(VM& vm, uint32_t ab, int na, Dict*) {
   char* s = mpd_to_eng(dec_ptr(dm_arg(vm, ab, 0)), caps);
   if (!s) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
   std::string r(s);
-  CxxGuard<std::string> gr(vm, &r);  // pyl_str_new / 信号检查可 longjmp
+  CxxGuard<std::string> gr(vm, &r);  // pyl_str_new / 信号检查可抛异常
   mpd_free(s);
   return v_ptrv(pyl_str_new(vm, r.data(), (uint32_t)r.size(), false));
 }
@@ -1070,14 +1070,14 @@ static Value mf_fmt(VM& vm, uint32_t ab, int na, Dict*) {
     pyl_error(vm, EXC_TYPE, "_fmt() takes a Decimal and a format string");
   Str* fmt = (Str*)v_ptr(dm_arg(vm, ab, 1));
   std::string f(fmt->data, fmt->len);
-  CxxGuard<std::string> gf(vm, &f);  // mpd_qformat 失败/信号检查可 longjmp
+  CxxGuard<std::string> gf(vm, &f);  // mpd_qformat 失败/信号检查可抛异常
   DecCtx* c = dec_ctx_current(vm);
   mpd_context_t mc = dec_mpdctx(c);
   uint32_t st = 0;
   char* s = mpd_qformat(dec_ptr(dm_arg(vm, ab, 0)), f.c_str(), &mc, &st);
   if (!s) pyl_error(vm, EXC_VALUE, "Invalid format specifier: '%s'", f.c_str());
   std::string r(s);
-  CxxGuard<std::string> gr(vm, &r);  // pyl_str_new / 信号检查可 longjmp
+  CxxGuard<std::string> gr(vm, &r);  // pyl_str_new / 信号检查可抛异常
   mpd_free(s);
   dec_signal_check(vm, c, st);
   return v_ptrv(pyl_str_new(vm, r.data(), (uint32_t)r.size(), false));

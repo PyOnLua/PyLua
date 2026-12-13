@@ -738,7 +738,7 @@ struct Codegen {
         }
         int dst = fs->reg();
         std::vector<uint32_t> false_js;
-        CxxGuard<std::vector<uint32_t>> gfalse(vm, &false_js);  // OOM longjmp 析构保护（审计-11 H14c）
+        CxxGuard<std::vector<uint32_t>> gfalse(vm, &false_js);  // OOM 异常路径析构保护（审计-11 H14c）
         for (size_t i = 0; i < e->ops.size(); i++) {
           int right = exp(fs, e->kids[i]);
           if (err.msg.size()) return 0;
@@ -1964,7 +1964,7 @@ struct Codegen {
     {
       std::vector<Str*> vnames;
       std::vector<ProtoLocalVar> lvs;
-      CxxGuard<std::vector<Str*>> gvn(vm, &vnames);   // OOM longjmp 析构保护（审计-11 H14c）
+      CxxGuard<std::vector<Str*>> gvn(vm, &vnames);   // OOM 异常路径析构保护（审计-11 H14c）
       CxxGuard<std::vector<ProtoLocalVar>> glv(vm, &lvs);
       auto add_local = [&](const LocalVar& lv) {
         if (!lv.name || lv.name->len == 0 || lv.name->data[0] == '@') return;
@@ -2307,7 +2307,7 @@ struct Codegen {
     Node* vararg = nullptr, * kwarg = nullptr;
     int npos = 0;
     std::vector<Node*> kwonlys;  // 仅关键字形参（帧布局：pos → *args → **kw → kwonly）
-    CxxGuard<std::vector<Node*>> gkwonly(vm, &kwonlys);  // OOM longjmp 析构保护（审计-11 H14c）
+    CxxGuard<std::vector<Node*>> gkwonly(vm, &kwonlys);  // OOM 异常路径析构保护（审计-11 H14c）
     for (int i = 0; i < nparams_total; i++) {
       Node* pa = e->kids[i];
       if (pa->star) vararg = pa;
@@ -2335,7 +2335,7 @@ struct Codegen {
 
     std::set<Str*> bound, gdecl, nldecl;
     std::vector<Str*> order;
-    // OOM longjmp 会跳过这些局部容器析构（审计-11 H14c）
+    // OOM 异常路径的局部容器析构由栈展开执行，CxxGuard 仅做幂等兜底（审计-11 H14c）
     CxxGuard<std::set<Str*>> gbound(vm, &bound);
     CxxGuard<std::set<Str*>> ggdecl(vm, &gdecl);
     CxxGuard<std::set<Str*>> gnldecl(vm, &nldecl);
@@ -2354,7 +2354,7 @@ struct Codegen {
       }
     }
     std::vector<Str*> kwonly_names;
-    CxxGuard<std::vector<Str*>> gkwnames(vm, &kwonly_names);  // OOM longjmp 析构保护（审计-11 H14c）
+    CxxGuard<std::vector<Str*>> gkwnames(vm, &kwonly_names);  // OOM 异常路径析构保护（审计-11 H14c）
     if (vararg) {
       child.locals.push_back({vararg->str, (uint8_t)child.locals.size(), false});
       bound.erase(vararg->str);
@@ -2456,7 +2456,7 @@ struct Codegen {
         if (pa->op == 1) break;
         if (pa->b) {
           std::vector<Str*> prefix(param_names.begin(), param_names.begin() + i);
-          CxxGuard<std::vector<Str*>> gprefix(vm, &prefix);  // gen_dflt_value 可 OOM longjmp（审计-11 H14c）
+          CxxGuard<std::vector<Str*>> gprefix(vm, &prefix);  // gen_dflt_value 可 OOM 异常（审计-11 H14c）
           int r = gen_dflt_value(fs, pa->b, prefix);
           if (err.msg.size()) return 0;
           fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));
@@ -2760,7 +2760,7 @@ struct Codegen {
       if (cl->kind == NK_CompFor) collect_targets(cl->a, targets);
     std::set<Str*> seen_targets;
     std::vector<Str*> ungdecl;  // 临时摘除 global_decl 的目标名（循环后恢复全局性）
-    // OOM longjmp 会跳过这些局部容器析构（审计-11 H14c）
+    // OOM 异常路径的局部容器析构由栈展开执行，CxxGuard 仅做幂等兜底（审计-11 H14c）
     CxxGuard<std::vector<Node*>> gtargets(vm, &targets);
     CxxGuard<std::set<Str*>> gseen(vm, &seen_targets);
     CxxGuard<std::vector<Str*>> gung(vm, &ungdecl);
@@ -2838,7 +2838,7 @@ struct Codegen {
     child.locals.push_back({p0, 0, false});
     child.locals.push_back({fs->intern_c("@acc"), 1, false});
     std::vector<Node*> targets;
-    CxxGuard<std::vector<Node*>> gtargets2(vm, &targets);  // OOM longjmp 析构保护（审计-11 H14c）
+    CxxGuard<std::vector<Node*>> gtargets2(vm, &targets);  // OOM 异常路径析构保护（审计-11 H14c）
     for (Node* cl : e->kids)
       if (cl->kind == NK_CompFor) collect_targets(cl->a, targets);
     std::set<Str*> seen_t;
@@ -4052,7 +4052,7 @@ struct Codegen {
     exp_to(fs, n->a, vreg);
     if (err.msg.size()) return;
     std::vector<uint32_t> exits;
-    CxxGuard<std::vector<uint32_t>> gexits(vm, &exits);  // OOM longjmp 析构保护（审计-11 H14c）
+    CxxGuard<std::vector<uint32_t>> gexits(vm, &exits);  // OOM 异常路径析构保护（审计-11 H14c）
     for (size_t ci = 0; ci < n->kids.size(); ci++) {
       Node* cs = n->kids[ci];
       std::vector<uint32_t> fails;
@@ -4338,10 +4338,10 @@ struct SrcNewlineNorm {
 
 // REPL 判定：buf 是否为"单个表达式"（顶层仅一条 ExprStmt，非赋值/语句块）
 bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkname) {
-  Parser::depth = 0;  // 上次编译若被 OOM longjmp 打断
+  Parser::depth = 0;  // 上次编译若被 OOM 异常打断
   vm.gc.freeze++;
-  // 【审计 P2 2026-11-22】OOM longjmp 先解冻再重抛（同 pyl_compile；词法驻留分配）
-  jmp_buf dz_jb;  // 本层清理 owner 令牌（无 setjmp）
+  // 【审计 P2 2026-11-22】OOM 异常 先解冻再重抛（同 pyl_compile；词法驻留分配）
+  jmp_buf dz_jb;  // 本层清理 owner 令牌（仅地址比较）
   jmp_buf* volatile dz_saved = vm.recover;
   uint32_t pause_d0 = vm.pause_n;
   vm.recover = &dz_jb;
@@ -4394,13 +4394,13 @@ static void syn_diag(VM& vm, const char* src, uint32_t srclen, const char* chunk
 }
 
 Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* modname) {
-  Parser::depth = 0;  // 上次编译若被 OOM longjmp 打断
+  Parser::depth = 0;  // 上次编译若被 OOM 异常打断
   const char* chunk = chunkname ? chunkname : "<string>";
   // 【审计 P2 2026-11-22】每次编译复位 compile_roots
   vm.compile_roots_n = 0;
   vm.gc.freeze++;
-  // 【审计 P2 2026-11-22】编译期唯一 longjmp 源=OOM MemoryError：曾跳过 freeze--→ 该 VM 永久禁 GC（无界增长）。
-  jmp_buf dz_jb;  // 本层清理 owner 令牌（无 setjmp）
+  // 【审计 P2 2026-11-22】编译期唯一异常 源=OOM MemoryError：曾跳过 freeze--→ 该 VM 永久禁 GC（无界增长）。
+  jmp_buf dz_jb;  // 本层清理 owner 令牌（仅地址比较）
   jmp_buf* volatile dz_saved = vm.recover;
   uint32_t pause_d0 = vm.pause_n;
   vm.recover = &dz_jb;

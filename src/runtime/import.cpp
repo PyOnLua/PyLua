@@ -227,7 +227,7 @@ char* pyl_abs_path(const char* path) {
 Str* pyl_str_abs_path(VM& vm, const char* path) {
   char* a = pyl_abs_path(path);
   if (!a) return nullptr;
-  RawBufOwner bo;  // pyl_str_new 可 OOM longjmp：缓冲经清理链释放
+  RawBufOwner bo;  // pyl_str_new 可 OOM 异常：缓冲经清理链释放
   CxxGuard<RawBufOwner> gbo(vm, &bo);
   bo.p = a;
   Str* s = pyl_str_new(vm, a, (uint32_t)strlen(a), false);
@@ -265,7 +265,7 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
     pyl_error(vm, EXC_IMPORT, "loadlib: could not load library '%s': %s",
               path.c_str(), errbuf[0] ? errbuf : "unknown error");
   std::string sym = "pyl_module_";
-  CxxGuard<std::string> gsym(vm, &sym);  // 符号探测/入口执行失败 longjmp
+  CxxGuard<std::string> gsym(vm, &sym);  // 符号探测/入口执行失败异常
   for (uint32_t i = 0; i < name->len; i++)
     sym.push_back(name->data[i] == '.' ? '_' : name->data[i]);
   void* fn = pyl_dylib_sym(lib, sym.c_str());
@@ -302,7 +302,7 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
   {
     // 父包挂接：与 .pyl 路径同待遇（import a.b 绑定 a 的语义基础）
     std::string full(name->data, name->len);
-    CxxGuard<std::string> gfull(vm, &full);  // ensure_package 递归导入可 longjmp
+    CxxGuard<std::string> gfull(vm, &full);  // ensure_package 递归导入可抛异常
     size_t dot = full.rfind('.');
     if (dot != std::string::npos) {
       std::string parent = full.substr(0, dot);
@@ -409,7 +409,7 @@ static bool plc_cache_from(const Proto* q, const std::string& found) {
 static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
                                  const char* file = nullptr, const char* pkgdir = nullptr) {
   // 装载器挂根（作用域统一回收）：name/p 为裸传参，m/fn 在入根之前仅存 C 局部——它们都要跨下面的模块体执行（pyl_call——GC 点）。
-  // 守卫先于本地 setjmp 建立，且落点必重抛（帧被抛弃）——不依赖析构；落点 entry_top ≥ wm，收缩由 pyl_land_recover/外层统一收。
+  // 守卫先于本地落点 建立，且落点必重抛（帧被抛弃）——不依赖析构；落点 entry_top ≥ wm，收缩由 pyl_land_recover/外层统一收。
   RootScope scope(vm);
   scope.pin(v_ptrv(name));
   scope.pin(v_ptrv(p));
@@ -446,7 +446,7 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   {
     // 父包挂接：a.b 加载后，包 a 获得 attr b（import a.b 绑定 a 的语义基础）
     std::string full(name->data, name->len);
-    CxxGuard<std::string> gfull3(vm, &full);  // ensure_package 递归导入/pyl_setattr 可 longjmp
+    CxxGuard<std::string> gfull3(vm, &full);  // ensure_package 递归导入/pyl_setattr 可抛异常
     size_t dot = full.rfind('.');
     if (dot != std::string::npos) {
       std::string parent = full.substr(0, dot);
@@ -478,7 +478,7 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   u->next_open = nullptr;
   fn->upvals[0] = u;
   // 本地收口：模块体抛错时从 modules/父包摘除，避免半初始化模块留在缓存。
-  jmp_buf jb;  // owner 令牌（无 setjmp）
+  jmp_buf jb;  // owner 令牌（仅地址比较）
   jmp_buf* volatile saved = vm.recover;
   Coroutine* volatile entry_co = vm.co;
   CallInfo* volatile entry_ci = vm.co->ci;
@@ -600,7 +600,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
   // 七步探测：① a/__init__.pyl（目录包源码）② a.pyl 源码（源码优先——开发树不被旧 .plc 遮蔽）③ a/__init__.py（目录包源码，Python 兼容后缀）④ a.py 源码（Python 兼容后缀）⑤ a/__init__.plc（目录包字节码）⑥ a.plc 字节码（无 __pycache__ 式新鲜度校验——分发者保证内容；坏版本/CRC已由反序列化校验拒绝，stderr 注记后按未命中继续，不遮蔽后续 root）⑦ a.pil 二进制扩展（无包形态；.plz 内条目经解包缓存目录转真实路径）
   char* src = nullptr;
   RawBufOwner srco;
-  CxxGuard<RawBufOwner> gsrco(vm, &srco);  // 编译 OOM longjmp 时缓冲仍要被释放
+  CxxGuard<RawBufOwner> gsrco(vm, &srco);  // 编译 OOM 异常时缓冲仍要被释放
   uint32_t len = 0;
   std::string found;
   CxxGuard<std::string> gfound(vm, &found);
@@ -636,7 +636,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
         uint32_t blen = 0;
         char* bc = read_file(plc_path.c_str(), &blen);
         RawBufOwner bco;
-        CxxGuard<RawBufOwner> gbco(vm, &bco);  // 反序列化 OOM longjmp 时释放
+        CxxGuard<RawBufOwner> gbco(vm, &bco);  // 反序列化 OOM 异常时释放
         if (bc) {
           bco.p = bc;
           // 版本不是当前 v18/v19 的缓存（旧二进制所留）→ 视同陈旧，重编译覆写
@@ -663,7 +663,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
         srco.p = nullptr;
         pyl_error(vm, EXC_IMPORT, "compilation failed for module '%s'", name->data);
       }
-      free(src);  // 源码已消费：先释放再落 .plc（序列化 OOM longjmp 不再泄漏）
+      free(src);  // 源码已消费：先释放再落 .plc（序列化 OOM 异常不再泄漏）
       src = nullptr;
       srco.p = nullptr;
       // 尝试写邻位 .plc（目录可写性只判一次：失败即 memo，进程内不再尝试）
@@ -705,7 +705,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
                        : read_file(cand.c_str(), &blen);
         if (!bc) continue;
         RawBufOwner bco2;
-        CxxGuard<RawBufOwner> gbco2(vm, &bco2);  // 反序列化 OOM longjmp 时释放
+        CxxGuard<RawBufOwner> gbco2(vm, &bco2);  // 反序列化 OOM 异常时释放
         bco2.p = bc;
         Proto* p = pyl_deserialize_buf(vm, (const uint8_t*)bc, blen, cand.c_str());
         free(bc);
@@ -751,7 +751,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
   // 父包先行逻辑经内嵌通道导入，子模块按点分名命中内嵌表。
   {
     std::string emb_name(name->data, name->len);  // Str 数据不保证 NUL 结尾
-    CxxGuard<std::string> gemb(vm, &emb_name);    // 编译/反序列化可 longjmp
+    CxxGuard<std::string> gemb(vm, &emb_name);    // 编译/反序列化可抛异常
     Module* em = pyl_import_embedded(vm, emb_name.c_str());
     if (em) return em;
   }

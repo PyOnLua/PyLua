@@ -146,7 +146,7 @@ static M map_conv_from(VM& vm, Value v) {
   using K = typename M::key_type;
   using V = typename M::mapped_type;
   for (size_t i = 0; i + 1 < kvs.size(); i += 2) {
-    // 键值顺序转换、各自成句：先转好的键挂 CxxGuard——值转换失败（longjmp 跳过析构）时不泄漏
+    // 键值顺序转换、各自成句：先转好的键挂 CxxGuard——值转换失败（异常展开）时不泄漏
     std::remove_cv_t<std::remove_reference_t<K>> k = Conv<K>::from(vm, scope.get(kvs[i]));
     CxxGuard<std::remove_cv_t<std::remove_reference_t<K>>> gk(vm, &k);
     std::remove_cv_t<std::remove_reference_t<V>> v = Conv<V>::from(vm, scope.get(kvs[i + 1]));
@@ -193,7 +193,7 @@ struct Conv<std::pair<A, B>> {
     PinGuard pt(vm, v);  // 元素转换可重入脚本触发 GC，须保活外层 Tuple
     Tuple* t = (Tuple*)v_ptr(v);
     if (t->len != 2) pyl_error(vm, EXC_TYPE, "expected 2-tuple, got %u elements", t->len);
-    // 两成员顺序求值：先转好的成员挂 CxxGuard——第二个成员转换失败（longjmp）时不泄漏
+    // 两成员顺序求值：先转好的成员挂 CxxGuard——第二个成员转换失败（异常）时不泄漏
     using DA = std::remove_cv_t<std::remove_reference_t<A>>;
     using DB = std::remove_cv_t<std::remove_reference_t<B>>;
     DA a = Conv<A>::from(vm, ((Tuple*)v_ptr(pt.get()))->items[0]);
@@ -216,7 +216,7 @@ struct Conv<std::tuple<Ts...>> {
     return to_impl(vm, v, std::index_sequence_for<Ts...>{});
   }
   // 单个成员的转换与持有各自成句：转换产生的临时对象在语句末析构。若多个成员挤在同一条表达式里，
-  // 先前成员的临时要等整条表达式结束才析构——后续成员转换失败（longjmp 跳过析构）时即泄漏
+  // 先前成员的临时要等整条表达式结束才析构——后续成员转换失败（异常展开）时即泄漏
   template <size_t I>
   static int from_one(VM& vm, const PinGuard& pt, Holders& ptrs) {
     using T = std::tuple_element_t<I, std::tuple<Ts...>>;
@@ -275,7 +275,7 @@ struct PinnedCallArgs {
   template <size_t... I>
   PinnedCallArgs(VM& vm, Tag, std::index_sequence<I...>, const Args&... args) : scope(vm) {
     // 逐个转换并开槽：转换之间可重入脚本/GC，槽里的值随搬迁就地更新。
-    // 实参按 const 引用传：后续实参转换抛错 longjmp 时不跳过已构造实参的析构（审计-11 M13）。
+    // 实参按 const 引用传：后续实参转换抛错时，已构造实参的析构由栈展开执行（审计-11 M13）。
     // Conv 查表按 decay：字符串字面量在这里推导成 char[N]，需还原为 const char*（实参仍按引用绑定）。
     ((slots[I] = scope.slot(Conv<std::decay_t<Args>>::to(vm, args))), ...);
     refresh();
@@ -395,7 +395,7 @@ static inline Instance* host_self(VM& vm, Value self, Type* owner, const char* w
             on, tn);
 }
 
-// 拦截 C++ 异常跨越 VM setjmp/longjmp 边界：catch 块退出后再调 pyl_error，避免跳过异常对象析构
+// 拦截 C++ 异常跨越 VM 落点/ABI 边界：catch 块退出后再调 pyl_error，避免异常对象在跨边界展开中析构时序不一致
 template <typename F>
 static inline Value host_try_call(VM& vm, F&& fn) {
 #if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
@@ -709,7 +709,7 @@ class Engine {
       size_t rd = fread(src.data(), 1, (size_t)sz, f);
       src.resize(rd);
     }
-    CxxGuard<std::string> gsrc(*vm_, &src);  // 编译/执行 OOM longjmp 时释放源缓冲
+    CxxGuard<std::string> gsrc(*vm_, &src);  // 编译/执行 OOM 异常时释放源缓冲
     // __file__ = 脚本文件绝对路径（run_source 则不定义——与 CLI / CPython 同）
     return pyl_run_source_env(*vm_, src.data(), (uint32_t)src.size(), path, env(), path);
   }
@@ -769,7 +769,7 @@ class Engine {
   bool try_call_of(const char* module, const char* fn, Ret* out, const Args&... args) {
     // 查找与参数封送同样会分配；整段纳入本层 C++ 异常窗口。
     VM& vm = *vm_;
-    jmp_buf jb;  // owner 令牌（无 setjmp）
+    jmp_buf jb;  // owner 令牌（仅地址比较）
     jmp_buf* volatile saved = vm.recover;
     Coroutine* volatile entry_co = vm.co;
     CallInfo* volatile entry_ci = vm.co->ci;
@@ -866,7 +866,7 @@ class Engine {
   bool try_call_async_of(const char* module, const char* fn, Ret* out, Args... args) {
     // 同 try_call_of：asyncio_run_fn / global_of / PinnedCallArgs 都在 pyl_pcall 之外分配。
     VM& vm = *vm_;
-    jmp_buf jb;  // owner 令牌（无 setjmp）
+    jmp_buf jb;  // owner 令牌（仅地址比较）
     jmp_buf* volatile saved = vm.recover;
     Coroutine* volatile entry_co = vm.co;
     CallInfo* volatile entry_ci = vm.co->ci;
@@ -1172,7 +1172,7 @@ class Engine {
   // try_* 尾部 Ret 转换保护帧
   template <typename Ret>
   bool guarded_from(VM& vm, Value r, Ret* out, bool format_err = true) {
-    jmp_buf jb;  // owner 令牌（无 setjmp）
+    jmp_buf jb;  // owner 令牌（仅地址比较）
     jmp_buf* volatile saved = vm.recover;
     uint32_t volatile pause_d0 = vm.pause_n;
     Coroutine* volatile entry_co = vm.co;

@@ -926,7 +926,7 @@ static const char* posix_iconv_alias(Str* enc, char* buf, uint32_t cap) {
   return buf;
 }
 // ---- POSIX 路径：iconv（返回 nullptr = 转换器不可用 → 上层走表/报 LookupError） ----
-// H14：longjmp 时销毁（iconv_close / StrBuf free_buf）；正常出口同样走析构（幂等）
+// H14：异常时销毁（iconv_close / StrBuf free_buf）；正常出口同样走析构（幂等）
 struct IconvAuto {
   iconv_t cd;
   ~IconvAuto() { if (cd != (iconv_t)-1) iconv_close(cd); }

@@ -119,7 +119,7 @@ static Str* dunder_text(VM& vm, Value r, const char* which) {
 // 容器 repr 的活跃路径环检测（审计-11 H10）：仅靠 depth>20 时，[a,a,a,a] 自引用会
 // 展开 4^21 次（指数级 DoS）且输出不符合 Python 的 [...] 语义。活跃集合按对象地址
 // 判环（只比较不解引用；搬迁导致地址变化最多多展开一层，循环引用仍会被下一层命中）。
-// 顶层入口用 ReprActiveScope 记录水位：longjmp 跳过 RAII 出栈时由 CxxGuard 恢复计数。
+// 顶层入口用 ReprActiveScope 记录水位：异常展开时由 CxxGuard 恢复计数。
 struct ReprActive {
   GCObject* objs[64];
   uint32_t n = 0;
@@ -525,7 +525,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
 
 Str* pyl_repr(VM& vm, Value v) {
   PYL_APICHECK_VALUE(vm, v, "pyl_repr");
-  ReprActiveScope scope;  // longjmp 穿过 repr 时恢复活跃路径水位（审计-11 H10）
+  ReprActiveScope scope;  // 异常展开经过 repr 时由守卫恢复活跃路径水位（审计-11 H10）
   CxxGuard<ReprActiveScope> gscope(vm, &scope);
   return repr_impl(vm, v, 0);
 }
@@ -552,7 +552,7 @@ Str* pyl_strvalue(VM& vm, Value v) {
       return dunder_text(vm, r, which);  // 收口前后无 GC 安全点（类型检查/可选转码）
     }
   }
-  ReprActiveScope scope;  // longjmp 穿过 repr 时恢复活跃路径水位（审计-11 H10）
+  ReprActiveScope scope;  // 异常展开经过 repr 时由守卫恢复活跃路径水位（审计-11 H10）
   CxxGuard<ReprActiveScope> gscope(vm, &scope);
   return repr_impl(vm, v, 0);
 }

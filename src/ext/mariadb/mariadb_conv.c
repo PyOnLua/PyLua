@@ -401,7 +401,7 @@ unsigned int madb_mbmaxlen(MadbConn* c) {
   return cs.mbmaxlen ? cs.mbmaxlen : 4;
 }
 
-// 列数 > 64 时的堆数组：逐列取值的 API 调用可能 longjmp（OOM），数组须在落点释放
+// 列数 > 64 时的堆数组：逐列取值的 API 调用可能异常（OOM），数组须在落点释放
 typedef struct {
   const pyl_ApiV1* api;
   const MadbField* fields;
@@ -620,7 +620,7 @@ pyl_value madb_build_row(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fiel
   r.out = PYL_NONE;
   if (api->pcall_native(vm, row_build_cb, &r, &e)) {
     if (heap) free(v);
-    // 列构造器（Decimal/日期类 pcall）抛错：不在这里 longjmp——调用方还持有"取行中"
+    // 列构造器（Decimal/日期类 pcall）抛错：不在这里异常——调用方还持有"取行中"
     // 守卫与连接状态，必须让其先清守卫再抛（*perr 收异常对象）。
     if (perr) {
       *perr = e;

@@ -453,7 +453,7 @@ static const char* value_type_name(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v
   }
 }
 
-// 绑定失败收口：raise_* 会 longjmp，语句必须先收掉——否则 cu->st 带着部分绑定
+// 绑定失败收口：raise_* 会抛异常，语句必须先收掉——否则 cu->st 带着部分绑定
 // 留在游标上，后续 fetch 会以 NULL 参数真正执行（CPython 绑定失败不留可执行语句）。
 static void bind_abort(Cur* cu) {
   if (cu->st) {
@@ -1242,7 +1242,7 @@ static void cur_free(void* self) {
 static const pyl_obj_hooks CUR_HOOKS = {sizeof(pyl_obj_hooks), "sqlite3.Cursor", cur_getattr,
                                         NULL, cur_free};
 
-// new_object 受保护：建盒本身走 gc_alloc，OOM 会 longjmp；失败先跑 on_fail 再原位重抛
+// new_object 受保护：建盒本身走 gc_alloc，OOM 会抛异常；失败先跑 on_fail 再原位重抛
 typedef struct {
   const pyl_ApiV1* api;
   const pyl_obj_hooks* hooks;

@@ -172,7 +172,7 @@ struct Parser {
   Node* parse_statement() {
     if (at_op(P_AT)) {  // 装饰器
       std::vector<Node*> decos;
-      CxxGuard<std::vector<Node*>> gdecos(vm, &decos);  // OOM longjmp 析构保护（审计-11 H14c）
+      CxxGuard<std::vector<Node*>> gdecos(vm, &decos);  // OOM 异常路径析构保护（审计-11 H14c）
       while (at_op(P_AT)) {
         advance();
         Node* d = parse_expr();
@@ -1025,7 +1025,7 @@ struct Parser {
 
   Node* parse_pattern() {
     std::vector<Str*> caps;
-    CxxGuard<std::vector<Str*>> gcaps(vm, &caps);  // OOM longjmp 析构保护（审计-11 H14c）
+    CxxGuard<std::vector<Str*>> gcaps(vm, &caps);  // OOM 异常路径析构保护（审计-11 H14c）
     Node* first = parse_pattern_term(&caps);
     if (!first) return nullptr;
     Node* top = first;
@@ -1276,7 +1276,7 @@ struct Parser {
         Str* seg = cur().str;
         advance();
         std::string dotted(im->str->data, im->str->len);
-        CxxGuard<std::string> gdotted(vm, &dotted);  // OOM longjmp 析构保护（审计-11 H14c）
+        CxxGuard<std::string> gdotted(vm, &dotted);  // OOM 异常路径析构保护（审计-11 H14c）
         dotted.push_back('.');
         dotted.append(seg->data, seg->len);
         im->str = pyl_str_new(vm, dotted.data(), (uint32_t)dotted.size(), true);
@@ -1304,7 +1304,7 @@ struct Parser {
     }
     n->op = level;  // 相对层级（0 = 绝对）
     std::string mod;
-    CxxGuard<std::string> gmod(vm, &mod);  // OOM longjmp 析构保护（审计-11 H14c）
+    CxxGuard<std::string> gmod(vm, &mod);  // OOM 异常路径析构保护（审计-11 H14c）
     if (at(TK_NAME)) {
       mod = cur().str->data;
       advance();
@@ -1323,7 +1323,7 @@ struct Parser {
     // n->str：相对 → "."×level + rest；绝对 → 原名
     if (level) {
       std::string rel(level, '.');
-      CxxGuard<std::string> grel(vm, &rel);  // OOM longjmp 析构保护（审计-11 H14c）
+      CxxGuard<std::string> grel(vm, &rel);  // OOM 异常路径析构保护（审计-11 H14c）
       rel += mod;
       n->str = pyl_str_new(vm, rel.data(), (uint32_t)rel.size(), true);
     } else {
@@ -1605,7 +1605,7 @@ struct Parser {
     if (!first) return nullptr;
     std::vector<int> ops;
     std::vector<Node*> vals;
-    CxxGuard<std::vector<int>> gops(vm, &ops);       // OOM longjmp 析构保护（审计-11 H14c）
+    CxxGuard<std::vector<int>> gops(vm, &ops);       // OOM 异常路径析构保护（审计-11 H14c）
     CxxGuard<std::vector<Node*>> gvals(vm, &vals);
     vals.push_back(first);
     while (true) {

@@ -967,7 +967,7 @@ int pyl_aio_accept(VM& vm, int lfd) { return aio_accept(*aio_get(vm), lfd); }
 void pyl_aio_close(VM& vm, int fd) { aio_close_fd(*aio_get(vm), fd); }
 size_t pyl_aio_pending(VM& vm) { return aio_pending(*aio_get(vm)); }
 // v6：在 owner 线程执行一次插件回调（ext 实参 = [payload]）。
-// 本地 setjmp 落点保护：回调抛错时恢复 VM 上下文后重抛给脚本层（循环顶层口径）。
+// 本地 catch 落点保护：回调抛错时恢复 VM 上下文后重抛给脚本层（循环顶层口径）。
 static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
                           PluginObj* owner_obj = nullptr) {
   if (!fn) return;
@@ -981,7 +981,7 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
   vm.ext_nargs = 1;
   vm.ext_kw = nullptr;
   if (owner_obj) vm.ext_self = owner_obj;
-  jmp_buf jb;  // owner 令牌（无 setjmp）
+  jmp_buf jb;  // owner 令牌（仅地址比较）
   jmp_buf* volatile saved = vm.recover;
   Coroutine* volatile co0 = vm.co;
   CallInfo* volatile ci0 = vm.co->ci;
@@ -996,7 +996,7 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
   try {
   {
     // ABI v8：payload 是"立即数或句柄"，ext 实参槽必须放解码后的 Value（api->arg 直接读栈）。
-    // 解码放在 setjmp 之后：陈旧句柄 pyl_error 走本层落点，不穿透插件 C 栈帧（审计-11 M8）。
+    // 解码放在受保护落点内：陈旧句柄 pyl_error 走本层 catch，不穿透插件 C 栈帧（审计-11 M8）。
     Value pv = abi_handle_get(vm, payload);
     stack_ensure(vm, vm.co, ab + 1);
     vm.co->stack[ab] = pv;

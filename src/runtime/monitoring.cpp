@@ -320,7 +320,7 @@ void mon_frame_pop(VM& vm, CallInfo* ci) {
 }
 
 // 协程回收（GC sweep 回调）专用：失效帧缓存项但不做删除后整理——dict_del 的墓碑守护
-// 可能 rehash 分配，OOM longjmp 会打断 sweep_young/gc_sweep_step，留下 in_minor=1 与
+// 可能 rehash 分配，OOM 异常会打断 sweep_young/gc_sweep_step，留下 in_minor=1 与
 // 半链状态。墓碑保留到后续正常插入/删除时再整理。
 void mon_frame_pop_dead(VM& vm, CallInfo* ci) {
   MonitorState* m = vm.mon;

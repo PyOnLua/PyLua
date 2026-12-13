@@ -3,9 +3,9 @@
 // 设计（pylua_ext.h v4）：
 //   * 插件对象只持 C 指针（XML_Parser），不持 pyl_value；脚本回调表由 .pyl 侧
 //     每次 Parse 以 dict 传入，本文件把它放在插件对象自带的 ParseCtx 里交给 expat userData
-//     （堆上，回调内 longjmp 越出 XML_Parse 后也不会留下悬空栈指针）。
+//     （堆上，回调内异常越出 XML_Parse 后也不会留下悬空栈指针）。
 //   * 错误以 [ok, code, line, col, byteindex, message] 列表返回；脚本 shim 抛 ExpatError。
-//   * 回调里脚本抛异常：pcall 返回 err（不 longjmp），置 failed + XML_StopParser，
+//   * 回调里脚本抛异常：pcall 返回 err（不抛异常），置 failed + XML_StopParser，
 //     Parse 返回后由脚本侧按 code=-2 报错。
 //
 // 导出：pyl_module_pyexpat（模块名 pyexpat）。
@@ -28,13 +28,13 @@ typedef struct ParseCtx {
   int failed;
 } ParseCtx;
 
-// 解析上下文嵌在插件对象上（堆上）而非 f_parse 的栈帧：回调内 OOM 的 longjmp 会越过
+// 解析上下文嵌在插件对象上（堆上）而非 f_parse 的栈帧：回调内 OOM 的异常会越过
 // libexpat 的 C 栈帧，若 userData 指向已返回的栈帧，下次使用解析器即 UAF。
 typedef struct ParserObj {
   XML_Parser p;
   char* base;
   ParseCtx ctx;
-  int poisoned;  // 回调内 longjmp 越出 XML_Parse 后置位：解析器内部状态不可信，不可再用
+  int poisoned;  // 回调内异常越出 XML_Parse 后置位：解析器内部状态不可信，不可再用
   int in_parse;  // 1 = 正在 XML_Parse 内（回调里递归 Parse 会破坏 userData/解析器状态）
 } ParserObj;
 
@@ -278,7 +278,7 @@ static void XMLCALL cb_xml_decl(void* ud, const XML_Char* version, const XML_Cha
 
 // ElementDecl：model 归回调所有（expat 契约：必须 XML_FreeContentModel）——无条件泄漏
 // 会随 DTD 元素声明数线性增长。内容模型构造含多次分配（new_str/new_list/list_push 可
-// OOM longjmp），故经 pcall_native 收回错误后再释放，避免 longjmp 越过 expat C 帧。
+// OOM 异常），故经 pcall_native 收回错误后再释放，避免异常越过 expat C 帧（C 帧无 EH 表，必须由 pcall_native 收口）。
 typedef struct {
   ParseCtx* c;
   const XML_Char* name;
@@ -385,7 +385,7 @@ static pyl_value err_result(const pyl_ApiV1* api, pyl_vm* vm, int code, int line
   return l;
 }
 
-// 解析器可用性：回调内 longjmp 越出 XML_Parse 后解析器内部状态不可信（见 f_parse 落点）
+// 解析器可用性：回调内异常越出 XML_Parse 后解析器内部状态不可信（见 f_parse 落点）
 static XML_Parser parser_live(const pyl_ApiV1* api, pyl_vm* vm, ParserObj* po) {
   if (po->poisoned || !po->p) {
     api->raise(vm, "pyexpat: parser is no longer usable after an aborted parse");
@@ -394,7 +394,7 @@ static XML_Parser parser_live(const pyl_ApiV1* api, pyl_vm* vm, ParserObj* po) {
   return po->p;
 }
 
-// XML_Parse 的受保护执行体：回调内的 longjmp（OOM）在本层 pcall_native 落点收口，
+// XML_Parse 的受保护执行体：回调内的异常（OOM）在本层 pcall_native 落点收口，
 // 不再越过 libexpat 的 C 栈帧；落点里清理 userData/输入副本并把解析器置毒。
 typedef struct {
   XML_Parser parser;
@@ -520,7 +520,7 @@ static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
   c->ordered = ordered;
   c->specified = specified;
   c->failed = 0;
-  // 先注册本次事件集合（可分配/OOM），再置 in_parse/UserData：注册期 longjmp 不得把
+  // 先注册本次事件集合（可分配/OOM），再置 in_parse/UserData：注册期异常不得把
   // 解析器留在"递归解析中"状态或留下指向已返回栈帧的 userData。
   apply_handlers(po->p, c);
   po->in_parse = 1;
@@ -540,7 +540,7 @@ static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
     c->handlers = PYL_NONE;        // 不在插件对象里留脚本值（hooks 无 mark 钩子）
     free(copy);
     if (aborted) {
-      // 回调内 longjmp 已越过 libexpat：解析器状态不可信，废弃（handler 深度未复位时
+      // 回调内异常已越过 libexpat：解析器状态不可信，废弃（handler 深度未复位时
       // XML_ParserFree 自身 no-op，仅泄漏）并置毒；再原样重抛 OOM/异常。
       XML_ParserFree(po->p);
       po->p = NULL;
@@ -724,7 +724,7 @@ static const pyl_obj_hooks HOOKS = {
     h_mark_slots,
 };
 
-// new_object 受保护：建盒本身走 gc_alloc，OOM 会 longjmp；失败先释放刚建的解析器/对象再重抛
+// new_object 受保护：建盒本身走 gc_alloc，OOM 会抛异常；失败先释放刚建的解析器/对象再重抛
 typedef struct {
   const pyl_ApiV1* api;
   const pyl_obj_hooks* hooks;

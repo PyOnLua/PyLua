@@ -400,7 +400,7 @@ static Value n_recv(VM& vm, uint32_t ab, int nargs, Dict*) {
   int cid = ((Channel*)v_ptr(chv))->cid;
   int rc;  // 0 got / 1 eof / 2 timeout
   std::string payload;
-  CxxGuard<std::string> gpayload(vm, &payload);  // pyl_str_new OOM longjmp（消息可达 MB 级）
+  CxxGuard<std::string> gpayload(vm, &payload);  // pyl_str_new OOM 异常（消息可达 MB 级）
   {
     std::unique_lock<std::mutex> lk(g_m);
     ChanImpl* c = chan_find(cid);
@@ -462,7 +462,7 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "spawn channels must be a list");
   List* chs = (List*)v_ptr(chl);
   std::vector<int> cids;
-  CxxGuard<std::vector<int>> gcids(vm, &cids);  // 下方 gc_alloc/启动失败 pyl_error 可 longjmp
+  CxxGuard<std::vector<int>> gcids(vm, &cids);  // 下方 gc_alloc/启动失败 pyl_error 可抛异常
   for (uint32_t i = 0; i < chs->size; i++) {
     Value v = chs->items[i];
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_CHANNEL))
