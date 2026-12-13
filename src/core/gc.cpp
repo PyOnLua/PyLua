@@ -618,6 +618,7 @@ void gc_mark_abi_handles(VM& vm) {
 }
 
 static void gc_mark_roots(VM& vm, bool minor) {
+
 #ifdef PYL_VM_TRACE
   {
     char tb[160];
@@ -630,8 +631,9 @@ static void gc_mark_roots(VM& vm, bool minor) {
     if (tn > 0) _write(2, tb, (unsigned)tn);
   }
 #endif
-  for (uint32_t i = 0; i < vm.main_co.stack_top && i < vm.main_co.stacksize; i++)
+  for (uint32_t i = 0; i < vm.main_co.stack_top && i < vm.main_co.stacksize; i++) {
     gc_mark_value(vm, &vm.main_co.stack[i]);
+  }
   // main 协程的 CI_INIT_RET 帧 init_self（同 gc_trav_coroutine：脚本覆盖 base[0] 时仍须有根）
   for (CallInfo* c = vm.main_co.base_ci.next; c; c = c->next) {
     if (ci_init_ret(c)) gc_mark_value(vm, &c->init_self);
@@ -693,14 +695,17 @@ static void gc_mark_roots(VM& vm, bool minor) {
   for (uint32_t i = 0; i < vm.weak_pending_n * 2; i++)
     gc_mark_value(vm, &vm.weak_pending[i]);
   // 精确根：main 协程的 RootScope 根槽。keep 表已删除——分配默认不入根。
-  for (uint32_t i = 0; i < vm.main_co.roots_n && i < vm.main_co.roots_cap; i++)
+  for (uint32_t i = 0; i < vm.main_co.roots_n && i < vm.main_co.roots_cap; i++) {
     gc_mark_value(vm, &vm.main_co.roots[i]);
+  }
   // ABI v8 句柄表：插件/宿主可见值的根。搬迁时 gc_mark_value 就地写回 AbiHandle::v。
   gc_mark_abi_handles(vm);
   // LocalPin：native/host 栈局部 Value 的自动搬迁根。单线程侵入链；gc_mark_value 直接
   // 写回局部变量，调用方无需 .get()。longjmp 落点已按水位摘除被抛弃帧的节点。
   for (PinNode* lp = vm.local_pins; lp; lp = lp->next)
-    if (lp->p) gc_mark_value(vm, lp->p);
+    if (lp->p) {
+      gc_mark_value(vm, lp->p);
+    }
   // aio_post 跨线程队列：payload 由宿主队列自持有根（锁内纯枚举，回调只置灰）
   pyl_aio_mark_posts(vm, gc_mark_posts_cb, &vm);
 #ifdef PYL_VM_TRACE
@@ -1489,12 +1494,14 @@ static void gc_on_finalize(void* user, Value obj) {
   pyl_pcall(vm, del, &obj, 1, &out);
 }
 
-static void gc_on_weak_clear(void* user, Value* slot, Value dead) {
+static bool gc_on_weak_clear(void* user, Value* slot, Value dead) {
   VM& vm = *static_cast<VM*>(user);
   auto* w = reinterpret_cast<WeakRef*>(reinterpret_cast<char*>(slot) -
                                        offsetof(WeakRef, referent));
-  if (w->callback == VAL_NONE) return;
+  if (w->callback == VAL_NONE) return false;
   if (weak_pending_push(vm, w->callback, dead)) w->callback = VAL_NONE;
+  // 回调要读 referent（如 obj.v）：必须保活到 drain。
+  return true;
 }
 
 // 逐对象终结资格（Heap 终结扫描期调用；禁止分配）。del_str 已在回收入口预解析。
@@ -1631,6 +1638,13 @@ void gc_minor(VM& vm) {
   g.heap->collect_minor(false, no_move);
   gc_bump_addr_epoch(vm);
   gc_sync_stats(vm);
+  // 自适应 minor 阈值：至少 2×本轮年轻代存活，避免“收完仍超阈值 → 下个安全点再收”的抖动。
+  {
+    size_t t = g.heap->young_used() * 2;
+    if (t < 256u * 1024u) t = 256u * 1024u;
+    g.minor_threshold = t;
+    g.heap->set_minor_threshold(t);
+  }
   gc_update_thresholds(vm);
   gc_drain_weak_callbacks(vm);
   gc_pool_sweep(vm);
@@ -1673,10 +1687,14 @@ void gc_check(VM& vm) {
   }
 
   const bool major_due =
-      (g.old_limit_bytes && g.old_limit_armed && g.old_bytes >= g.old_limit_bytes) ||
+      (g.old_limit_bytes && g.old_limit_armed &&
+       (g.old_bytes >= g.old_limit_bytes || h.old_bytes() >= g.old_limit_bytes)) ||
       (g.major_min_minors && g.minor_since_major >= g.major_min_minors &&
        g.old_bytes >= g.major_min_bytes);
   if (major_due) {
+    if (g.old_limit_bytes && g.old_limit_armed &&
+        (g.old_bytes >= g.old_limit_bytes || h.old_bytes() >= g.old_limit_bytes))
+      ++g.old_limit_hits;
     // Phase 1 稳定性：增量步进先降级为 STW 全量；增量状态机已在内核中，
     // tests/suite 全绿后再切回分步（gc_check 的 major_active 分支）。
     gc_full(vm);
@@ -1878,9 +1896,10 @@ void pyl_gc_pause_land(VM& vm, uint32_t depth) {
 void gc_heap_create(VM& vm, size_t immix_chunk_bytes) {
   mm::HeapConfig cfg;
   cfg.chunk_bytes = immix_chunk_bytes;
-  cfg.conservative_stack = true;
-  // Phase 1 稳定性基线：先禁用 Immix 搬迁（全部对象直接老年代），保留三色/增量
-  // major、根/记忆集/终结器全部能力。搬迁路径在 Phase 2 单独修稳后逐类型开启。
+  // 引擎契约：精确根 + LocalPin/PinGuard/RootScope；不做 C 栈保守扫描
+  //（旧内核的保守扫描只作兜底，且会把陈旧裸指针钉成活口，weakref/__del__ 被延迟）。
+  cfg.conservative_stack = false;
+  // 自定义分配器/池关闭/故障注入：每次对象分配都必须经过 alloc_fn（旧契约）。
   cfg.disable_young = true;
   // 引擎契约：Value 局部必须显式挂根；解包陈旧 Value 会钉住死对象（674 回归）。
   cfg.conservative_unpack_values = false;

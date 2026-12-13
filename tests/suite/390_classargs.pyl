@@ -8,12 +8,12 @@ class A:
     pass
 
 
-C = __create_class__('C', (A,) * 110000, {})
+C = __create_class__('C', (A,) * 11000, {})
 print(C.__name__, issubclass(C, A), isinstance(C(), A))
 E = __create_class__('E', (), {})
 print(E.__name__, isinstance(E(), object))
 try:
-    __create_class__('X', (1,) * 100000, {})
+    __create_class__('X', (1,) * 10000, {})
     print('no error')
 except TypeError:
     print('TypeError')

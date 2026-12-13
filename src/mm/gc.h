@@ -89,7 +89,8 @@ struct HeapHooks {
   // 终结器/弱引用回调（在 GC 收尾、无裸指针窗口内调用）。
   // on_weak_clear 在槽被清空前回调，dead_value 为原 referent（引擎的弱回调需要它）。
   void (*on_finalize)(void* user, Value obj) = nullptr;
-  void (*on_weak_clear)(void* user, Value* slot, Value dead_value) = nullptr;
+  // 返回 true = 该 referent 仍需保活到回调执行（带回调的弱引用）。
+  bool (*on_weak_clear)(void* user, Value* slot, Value dead_value) = nullptr;
   // 逐对象终结资格（实例按类 MRO 动态判定 __del__；协程按状态）。禁止分配。
   bool (*is_finalizable)(void* user, GCObject* obj) = nullptr;
 };

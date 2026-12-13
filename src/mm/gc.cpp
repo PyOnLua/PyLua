@@ -629,7 +629,9 @@ void Heap::process_weak_slots() {
     if (!alive) {
       const Value dead = *slot;
       *slot = VAL_NONE;
-      if (hooks_.on_weak_clear) hooks_.on_weak_clear(hooks_.user, slot, dead);
+      const bool keep =
+          hooks_.on_weak_clear ? hooks_.on_weak_clear(hooks_.user, slot, dead) : false;
+      if (keep) mark_object(obj);  // 回调需要 referent 存活到 drain
     }
   }
   weak_slots_.clear();
@@ -762,8 +764,9 @@ void Heap::collect_minor(bool promote_all, bool no_move) {
     if ((td.flags & kTypeWeak) && td.traverse) trace_object(o);
   }
 
-  // 4) 弱引用 / 清扫。
+  // 4) 弱引用 / 清扫（带回调的 referent 已被置灰：先传播再扫）。
   process_weak_slots();
+  propagate();
   young_.sweep(*this);
 
   // 5) 晋升到老年代的对象：清掉本轮颜色/运行时位，回白并置 OLD。

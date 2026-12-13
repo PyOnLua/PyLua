@@ -654,6 +654,7 @@ int main() {
       ++weak_n;
       dead_seen = dead;
       assert(*slot == VAL_NONE);
+      return false;
     };
     heap.set_hooks(hooks);
 

@@ -998,12 +998,15 @@ inline bool gc_due(VM& vm) {
   GC& g = vm.gc;
   if (g.freeze || g.user_pause || !g.heap) return false;
   if (g.heap->major_active()) return true;
+  if (g.heap->young_used() > g.minor_threshold) return true;
   if (g.young_used > g.minor_threshold) return true;
   if (g.young_trigger && g.young_used >= g.young_trigger) return true;
   if (g.payload_bytes > g.payload_trigger) return true;
   if (g.stress || g.oom_pending) return true;
+  if (g.old_limit_bytes && g.old_limit_armed &&
+      (g.old_bytes >= g.old_limit_bytes || g.heap->old_bytes() >= g.old_limit_bytes))
+    return true;
   if (g.heap->has_pending_finalizers() || vm.weak_pending_n || vm.prof) return true;
-  if (g.old_limit_bytes && g.old_limit_armed && g.old_bytes >= g.old_limit_bytes) return true;
   if (g.major_min_minors && g.minor_since_major >= g.major_min_minors &&
       g.old_bytes >= g.major_min_bytes)
     return true;

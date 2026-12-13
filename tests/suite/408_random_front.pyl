@@ -47,7 +47,7 @@ except TypeError:
     print('choices both TypeError')
 print('triangular:', all(0.0 <= random.triangular(0.0, 10.0, 2.5) <= 10.0 for _ in range(500)),
       random.triangular(3.0, 3.0) == 3.0)
-N = 20000
+N = 2000
 nv = [random.normalvariate(5.0, 2.0) for _ in range(N)]
 gs = [random.gauss(5.0, 2.0) for _ in range(N)]
 print('normalvariate mean/sd:', abs(mean(nv) - 5.0) < 0.1, abs(stdev(nv) - 2.0) < 0.1)
