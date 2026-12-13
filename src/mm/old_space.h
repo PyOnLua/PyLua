@@ -54,6 +54,10 @@ class OldSpace {
   [[nodiscard]] size_t bytes() const noexcept { return bytes_; }
   [[nodiscard]] bool empty() const noexcept { return head_ == nullptr; }
 
+  using ObjectFn = void (*)(void* ctx, GCObject* obj);
+  // 遍历全部老对象：主链 + 增量清扫期待扫链（诊断/监控状态维护；不保证顺序）。
+  void for_each_object(ObjectFn fn, void* ctx) const;
+
   // MajorMark 保守扫描：按需为当前对象链建地址区间索引（O(n log n)）。构建失败
   // （OOM）时索引保持不可用，保守老年代根降级为“不识别”，不影响精确根。
   void prepare_conservative_index() noexcept;

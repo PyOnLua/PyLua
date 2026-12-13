@@ -89,7 +89,7 @@ void Heap::destroy_all() {
 void Heap::for_each_object(ObjectFn fn, void* ctx) const {
   if (!fn) return;
   young_.for_each_object(fn, ctx);
-  for (GCObject* o = old_.head(); o; o = o->next) fn(ctx, o);
+  old_.for_each_object(fn, ctx);
 }
 
 // ===========================================================================
@@ -240,6 +240,13 @@ void Heap::assert_gc_allowed(const char* site) const {
 bool Heap::is_marked_major(const GCObject* o) const noexcept {
   return o && hb_color(o) == OBJ_BLACK &&
          (o->marked & OBJ_EPOCH_MASK) == epoch_bits(mark_epoch_);
+}
+
+void Heap::revive_in_sweep(GCObject* obj) noexcept {
+  if (!obj || phase_ != Phase::MajorSweep) return;
+  obj->marked = static_cast<uint16_t>(
+      (obj->marked & static_cast<uint16_t>(~(OBJ_COLOR_MASK | OBJ_EPOCH_MASK))) |
+      OBJ_BLACK | epoch_bits(mark_epoch_));
 }
 
 void Heap::mark_object(GCObject* obj) {

@@ -110,6 +110,12 @@ void OldSpace::finish_sweep() {
   sweep_cursor_ = nullptr;
 }
 
+void OldSpace::for_each_object(ObjectFn fn, void* ctx) const {
+  if (!fn) return;
+  for (GCObject* o = head_; o; o = o->next) fn(ctx, o);
+  for (GCObject* o = sweep_head_; o; o = o->next) fn(ctx, o);
+}
+
 void OldSpace::sweep(Heap& heap) {
   begin_sweep();
   while (sweep_step(heap, SIZE_MAX)) {}

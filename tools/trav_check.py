@@ -97,7 +97,7 @@ WHITELIST = {
     ("WeakRef", "prev"): "weak 双向链由 sweep/weak_pending 管辖（gc.cpp O(1) 摘链）",
     ("WeakRef", "next"): "weak 链由 sweep/weak_pending 管辖（gc.cpp 摘链逻辑遍历）",
     ("WeakRef", "referent"): "弱引用语义本体：强遍历即 referent 永不死；存活性由 "
-    "gc_clear_weakrefs 清扫相位经专用路径判定（弱键表/WKD 同族）",
+    "Heap::process_weak_slots 在标记收尾经 note_weak_slot 专用路径判定（弱键表/WKD 同族）",
     ("Coroutine", "prev"): "恢复者链：协程全体经 co_roots 注册表每轮 mark_obj_gray 强保活"
     "（永续重扫设计），prev 所指协程必活；唯一读取点=YIELD 返回路径（此刻恢复者必在执行链上）",
     ("PluginObj", "gc_mark_next"): "intrusive 重扫链：仅把'带 mark 钩子的插件对象'串进 "

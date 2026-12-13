@@ -2060,7 +2060,7 @@ static Value m_gen_send(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return r;  // 本仓生成器协议：耗尽时返回 return 值（yield from 代码生成依赖此约定）
 }
 // GC 终结：对挂起生成器执行 close（finally/GeneratorExit）。
-// 由 gc_drain_finalizers 在 freeze 窗内调用；构造/恢复期异常一律吞掉（CPython ignored 口径），
+// 由 Heap drain_finalizers 在 freeze 窗内调用；构造/恢复期异常一律吞掉（CPython ignored 口径），
 // 再次 yield 也强制置死，避免下一轮重复终结。
 struct GenCloseArgs { Coroutine* co; };
 static void gen_close_guarded(VM& vm, void* ud) {

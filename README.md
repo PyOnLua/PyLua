@@ -58,7 +58,7 @@ print(name |> (lambda s: s.upper()), describe(Circle(2)))
 
 - **值表示**：64 位 NaN-Boxing（`double` / 堆指针 / `int48` / 单例），±2⁴⁷ 整数零装箱；超界自动升级 `bigint`。
 - **字符串**：`str`（内部 UTF-8，字符级语义）与 `u32str`（UTF-32 码点串，O(1) 索引且与 `str` 文本/哈希等价）。
-- **垃圾回收**：三色增量标记-清除 + 分代 GC（minor/记忆集/OLD 晋升）与字符串驻留回收；**精确根 + 显式 safepoint**（回边 poll/`pyl_gc_poll`/`gc.collect()`；分配默认不入根，OOM 零分配直抛预置 `MemoryError`），native 用 `RootScope`/`PinGuard`/`Rooted<T>`，见[精确根与safepoint](docs/精确根与safepoint.md)。
+- **垃圾回收**：唯一收集器 `pyl::mm::Heap`（`src/mm`）——可移动 Immix 年轻代 + 非移动老年代、三色标记 + **增量 major 分步推进与增量清扫**、记忆集与 OLD 晋升、字符串驻留回收；**精确根 + 显式 safepoint**（回边 poll/`pyl_gc_poll`/`gc.collect()`；分配默认不入根，OOM 零分配直抛预置 `MemoryError`），native 用 `RootScope`/`PinGuard`/`Rooted<T>`，见[内存管理](docs/内存管理.md)与[精确根与safepoint](docs/精确根与safepoint.md)。
 - **指令集与分发**：`op(7)+A(8)+k(1)+B(8)+C(8)`，共 **87 条指令**；支持尾调用优化、`pyluac -o` 输出 `.plc`（v18 明文 / v19 XTEA 加密）以及 `.plz` 归档单文件分发（源码 / `.plc` / `.pil` / 数据共容）。
 - **对象与语法**：C3 多继承、`metaclass`、魔术方法、`@property`/`@classmethod`/`@staticmethod`、PEP 649 惰性注解、PEP 695 类型参数与类型别名、f-string、`match`/`case`、`async`/`await`（无栈事件循环 + 内置 IOCP/epoll/kqueue 异步 I/O）、多 VM 线程（`threads`）、以及空安全（`?.`/`??.`/`??`）与管道（`|>`）语法扩展。
 - **标准库**：三层架构——原生模块/内核（`math` `time` `sys` `json` `gc` `serialize` `weakref` `zlib` `array` 及 `_os` `_re` `_random` `_decimal` `_base64` `_csv` `_locale` `_cProfile` `_functools` `_collections`）、`stdlib/` 懒载脚本模块（顶层模块 + `_prelude.pyl` + `email/html/http/urllib/xml/db/debugger` 包；数据库有 `sqlite3`、`dbapi`、对齐 PyPI 包 `mariadb` 接口的 `mariadb` 驱动，以及原生低层 `_psycopg`）、外置扩展插件 `_ctypes`/`_socket`/`_ssl`/`pyexpat`/`_sqlite3`/`_mariadb`/`_psycopg`/`_complex`/`_hashlib`/`_aes_gcm_siv`（均为 `.pil`，按需运行期加载）。
@@ -68,8 +68,9 @@ print(name |> (lambda s: s.upper()), describe(Circle(2)))
 
 | 路径 | 内容 |
 |---|---|
-| `src/pyl.h` | 统一内部头（NaN-Box Value、87 条指令、堆对象、GC、守卫与 VM API） |
-| `src/core/` | GC、对象核心、字符串/`u32str`、`bigint`、`decimal`、编解码、序列化、异步 I/O、`.plz`/`.pil` 加载 |
+| `src/pyl.h` | 统一内部头（NaN-Box Value、87 条指令、堆对象、GC façade、守卫与 VM API） |
+| `src/mm/` | 内存管理内核：`Heap` 唯一收集器（Immix 年轻代 + 非移动老年代 + 三色 + 增量 major）、`SlotVisitor`、分配器 |
+| `src/core/` | GC 引擎 façade（类型注册表/根枚举/uid 侧表/payload 池）、对象核心、字符串/`u32str`、`bigint`、`decimal`、编解码、序列化、异步 I/O、`.plz`/`.pil` 加载 |
 | `src/vm/` | 调度循环（computed-goto / switch）、调用栈、协程、异常表 |
 | `src/compiler/` | Lexer / Parser / CodeGen / `.plc` 序列化（v18/v19） |
 | `src/runtime/` | 内置函数、类型方法表、bootstrap 装载、原生标准库模块、import |

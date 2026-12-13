@@ -30,7 +30,7 @@ static inline bool gc_backedge_due(VM& vm) {
   GC& g = vm.gc;
   if (__builtin_expect(g.phase != GCS_PAUSE, 0)) return true;
   if (__builtin_expect(g.oom_pending || g.stress, 0)) return true;
-  if (g.young_bytes > g.minor_threshold) return true;
+  if (g.heap && g.heap->young_used() > g.minor_threshold) return true;
   if (g.payload_trigger && g.payload_bytes > g.payload_trigger) return true;
   return false;
 }

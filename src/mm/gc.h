@@ -172,6 +172,10 @@ class Heap {
   [[nodiscard]] uint8_t mark_epoch() const noexcept { return mark_epoch_; }
   // 增量 major 存活判定：BLACK 且 epoch==当前。
   [[nodiscard]] bool is_marked_major(const GCObject* o) const noexcept;
+  // 清扫窗口内复活本轮已判死的对象（如 strtab 命中的垂死驻留串）：标黑并盖上本轮
+  // epoch，使随后的 sweep_step 保留它。仅 MajorSweep 阶段生效；调用方须保证对象尚未
+  // 被扫过（仍在其类型侧表/根可见，如驻留串仍在 strtab 中）。
+  void revive_in_sweep(GCObject* obj) noexcept;
   // 分配债（增量 major 步进预算来源）。
   void note_allocation(size_t n) noexcept { step_debt_ += n; }
   [[nodiscard]] size_t step_debt() const noexcept { return step_debt_; }
@@ -214,6 +218,7 @@ class Heap {
   [[nodiscard]] size_t young_used() const noexcept { return young_.used_bytes(); }
   [[nodiscard]] size_t old_bytes() const noexcept { return old_.bytes(); }
   [[nodiscard]] size_t remembered_count() const noexcept { return remembered_.size(); }
+  [[nodiscard]] size_t gray_count() const noexcept { return gray_.size(); }
   [[nodiscard]] bool has_pending_finalizers() const noexcept { return !final_queue_.empty(); }
 
   // 不跑终结器地释放全部对象/载荷/空间（VM 销毁顺序：先于 strtab/uid 表拆除）。

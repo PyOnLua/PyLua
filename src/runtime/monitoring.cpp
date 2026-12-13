@@ -830,8 +830,8 @@ static MonitorState* mon_used(VM& vm, int t) {
   return m;
 }
 
-// 增量 GCS_SWEEP 期间：活 Proto 可能还挂在待扫链（sweep_list）上尚未回主链。监控状态
-// 遍历必须两链都走——只扫 objects 会让这些 Proto 的局部事件/禁用位被漏算或漏清。
+// 增量 GCS_SWEEP 期间：活 Proto 可能还在老年代待扫链上尚未回主链。Heap::for_each_object
+// 同时覆盖主链与待扫链，监控状态遍历才不会漏算/漏清这些 Proto 的局部事件与禁用位。
 template <class F>
 static void for_each_proto_gc(VM& vm, F&& f) {
   if (!vm.gc.heap) return;

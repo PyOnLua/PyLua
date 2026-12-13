@@ -123,7 +123,7 @@ Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
   if (do_intern) {
     if (Str* s = strtab_find(vm, hash, p, n)) {
       // 增量清扫窗口：驻留串可能已在待扫链上（本轮死候选）。不复活就会被稍后的
-      // gc_sweep_step 释放——返回给调用方的指针立即悬垂。
+      // sweep_step 释放——返回给调用方的指针立即悬垂。
       gc_revive_interned_str(vm, s);
       str_char_store(vm, s);
       return s;

@@ -7,7 +7,6 @@
 //   · 分配、屏障、minor/full/增量步进、统计与配置的转发。
 // ============================================================================
 #include "../pyl.h"
-#include "gc_internal.h"
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -1679,7 +1678,6 @@ static void gc_sync_stats(VM& vm) {
   if (!g.heap) return;
   const mm::HeapStats s = g.heap->stats();
   g.young_used = s.young_used;
-  g.young_bytes = s.young_used;
   g.young_cap = s.young_capacity;
   g.old_bytes = s.old_bytes;
   g.total_bytes = s.young_used + s.old_bytes;  // 对象字节（载荷另计：payload_bytes）
@@ -1901,9 +1899,11 @@ bool gc_immix_owns(VM& vm, const void* p) {
   return vm.gc.heap && vm.gc.heap->is_young(p);
 }
 
-uint32_t gc_immix_object_count(VM&) { return 0; }
-
-void gc_revive_interned_str(VM&, Str*) {}  // STW 收集：清扫期不存在 mutator
+void gc_revive_interned_str(VM& vm, Str* s) {
+  // 增量清扫窗口：驻留串可能已在待扫链上（本轮死候选）。标黑保住它，否则稍后的
+  // sweep_step 会释放——返回给调用方的指针立即悬垂。非清扫阶段为 no-op。
+  if (vm.gc.heap) vm.gc.heap->revive_in_sweep(reinterpret_cast<GCObject*>(s));
+}
 
 void gc_barrier_slow(VM& vm, GCObject* holder, GCObject*) {
   if (vm.gc.heap) vm.gc.heap->write_barrier_holder(holder);
@@ -1924,10 +1924,6 @@ void gc_note_instance_finalizable(VM& vm, GCObject* o) {
   Instance* in = reinterpret_cast<Instance*>(o);
   if (in->type && pyl_type_has_finalizer(vm, in->type)) o->marked |= GC_FINALIZABLE;
 }
-
-void gc_clear_weakrefs(VM&, bool) {}  // 由 Heap 弱槽 process_weak_slots 统一处理
-
-void gc_drain_finalizers(VM&) {}      // 由 Heap drain_finalizers 统一处理
 
 void gc_apicheck_value(VM& vm, Value v, const char* where, const void* slot) {
   if (!vm.gc.move_check) return;
@@ -2075,10 +2071,6 @@ void gc_heap_create(VM& vm, size_t immix_chunk_bytes) {
   // 引擎契约：精确根 + LocalPin/PinGuard/RootScope；不做 C 栈保守扫描
   //（旧内核的保守扫描只作兜底，且会把陈旧裸指针钉成活口，weakref/__del__ 被延迟）。
   cfg.conservative_stack = false;
-  // 自定义分配器/池关闭/故障注入：每次对象分配都必须经过 alloc_fn（旧契约）。
-  // 年轻代启用（Immix），但引擎侧收集统一传 no_move=true：非移动类型直接老年代，
-  // 可移动类型的 minor 为本轮原址 mark-sweep。搬迁（Phase 2）待 traverse 全面接入
-  // SlotVisitor 后启用。
   // 自定义分配器/池关闭/故障注入（pool_off）：契约要求每次对象分配都经 alloc_fn，
   // 此时关闭年轻代（Immix 预分配块会绕过分配器 → 故障注入/OOM 用例失真）。
   cfg.disable_young = vm.gc.pool_off != 0;

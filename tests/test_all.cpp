@@ -3,7 +3,6 @@
 
 #include "pyl.h"
 #include "core/strfind.h"     // str 搜索原语（2026-11-28 fastsearch 移植对拍）
-#include "core/gc_internal.h" // GC::arr_flags 位（young 侧表 OOM 回退回归）
 #include "host/pylua_api.h"   // 嵌入 API（Engine hold 根表单测，v0.13）
 #ifdef PYL_USE_MIMALLOC
 #include <mimalloc.h>         // 可选分配器后端（build.sh MIMALLOC=1）
@@ -962,8 +961,7 @@ static void test_oom_pending_gc() {
   mark("[op] done\n");
 }
 
-// ---- 2026-11-25：GC 内部数组扩容失败降级（替代 gc_realloc_fatal 的 abort）+ worker OOM ----
-// gc.arr_flags 位（gc.cpp）：bit0=灰栈溢出 bit1=记忆集溢出
+// ---- 2026-11-25：GC 内部扩容失败降级（MemoryError，不 abort）+ worker OOM ----
 static long count_objs(VM* vm) {
   long n = 0;
   struct C { long* n; } c{&n};
@@ -2015,15 +2013,6 @@ static bool gf_on_heap(VM& vm, GCObject* o) {
   return c.found;
 }
 
-// 强制启动一轮增量 major：下一次 gc_check 先做一次 minor，再因为"存活量翻倍"启动周期。
-// 返回时根刚入灰栈、一个都还没弹出
-static bool gf_enter_propagate(VM& vm) {
-  vm.gc.live_bytes_last_major = 0;
-  vm.gc.young_bytes = vm.gc.total_bytes + (1u << 20);
-  gc_check(vm);
-  return vm.gc.phase == GCS_PROPAGATE;
-}
-
 // 函数属性（typing 轮阶段 1）：任意属性读写、__dict__、__name__ 覆写、delattr；属性值经 GC 存活
 static void test_function_attrs() {
   mark("[fattr] enter\n");
@@ -2913,11 +2902,34 @@ static void test_assign_star_target() {
   mark("[startgt] done\n");
 }
 
-// GC：GCS_SWEEP 期间 strtab 命中垂死驻留串必须复活（原地标黑），否则调用方拿到悬空指针
+// GC：增量 GCS_SWEEP 期间 strtab 命中垂死驻留串必须复活（标黑），否则调用方拿到悬空指针
 static void test_gc_sweep_strtab_revive() {
   mark("[gc-sweep-strtab-revive] enter\n");
-  // 旧 GC 内部白盒（objects/gray/immix/rem 缓冲）在 Heap 迁移中退役；
-  // 等价覆盖见 tests/mm_smoke.cpp 与 Phase 5 的 engine 回归。
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  const char* nm = "sweep_revive_probe_ident";
+  const uint32_t n = (uint32_t)strlen(nm);
+  Str* s = pyl_str_new(vm, nm, n, true);
+  CHECK(s != nullptr);
+  CHECK(gc_is_old((GCObject*)s));  // 字符串族非移动：直接老年代
+  mm::Heap& h = *vm.gc.heap;
+  h.start_major(false);
+  CHECK(h.phase() == mm::Heap::Phase::MajorPropagate);
+  // budget=1：最小步进推进到清扫相位。s 只为 strtab 引用（非强根）→ 本轮死候选，
+  // 且位于链尾（full-minor 晋升对象在链头），不会被首个 sweep_step 扫到。
+  int guard = 0;
+  while (h.phase() != mm::Heap::Phase::MajorSweep && guard++ < 10000000) h.major_step(1);
+  CHECK(h.phase() == mm::Heap::Phase::MajorSweep);
+  // 清扫窗口内重新驻留同名串：必须原地复活，同一指针返回。
+  Str* s2 = pyl_str_new(vm, nm, n, true);
+  CHECK(s2 == s);
+  // 跑完本轮：复活串必须保留（未被 sweep_step 释放），内容/标志完好。
+  while (h.major_step(SIZE_MAX)) {
+  }
+  CHECK(s2->len == n);
+  CHECK(memcmp(s2->data, nm, n) == 0);
+  CHECK(gc_is_old((GCObject*)s2));
+  vm_destroy(vmp);
   mark("[gc-sweep-strtab-revive] done\n");
 }
 
@@ -2949,11 +2961,21 @@ static void test_gc_uid_table() {
   mark("[uidtab] done\n");
 }
 
-// GC：IC 地址键代际——幼年非搬对象释放（sweep_young）与零存活 young 翻转都必须推进
+// GC：IC 地址键代际——minor 搬迁与 major 周期推进都必须使地址键整批失效
 static void test_gc_ic_epoch_sweep() {
   mark("[gc-ic-epoch-sweep] enter\n");
-  // Phase 1 no-move 基线：该用例断言旧搬迁/分代/增量相位内部；
-  // 对应能力在 Phase 2 恢复后重新启用（mm_smoke 已覆盖内核路径）。
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  List* l = pyl_new_list(vm);
+  vm.main_co.stack[0] = v_ptrv(l);
+  stack_raise_top(&vm.main_co, 1, 1);
+  const uint32_t e0 = vm.ic_addr_epoch;
+  gc_minor(vm);  // 复制式 minor（搬迁→地址键失效）
+  CHECK(vm.ic_addr_epoch != e0);
+  const uint32_t e1 = vm.ic_addr_epoch;
+  gc_full(vm);   // 完整 major 周期收尾
+  CHECK(vm.ic_addr_epoch != e1);
+  vm_destroy(vmp);
   mark("[gc-ic-epoch-sweep] done\n");
 }
 

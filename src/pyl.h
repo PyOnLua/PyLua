@@ -695,8 +695,7 @@ struct GC {
   size_t live_payload_last_major;
   size_t minor_threshold;        // minor 触发线（Heap young_used 比较）
   size_t young_trigger;          // Immix 填充触发线
-  size_t young_used;             // Immix 当前分配字节
-  size_t young_bytes;            // 与 young_used 同口径的兼容字段
+  size_t young_used;             // Immix 当前分配字节（安全点快照）
   size_t young_cap;              // Immix 预算字节
   size_t young_target;           // 配置目标预算
   size_t old_bytes;              // 老年代当前字节（含未清扫垃圾）
@@ -835,7 +834,7 @@ struct VM {
   Value dec_exc[9];
   FILE* out, *errout;
   FILE* in;
-  // weakref：per-VM 弱引用挂链（gc_clear_weakrefs 遍历；free 钩子摘除）
+  // weakref：per-VM 弱引用挂链（Heap process_weak_slots 清槽；free 钩子摘除）
   WeakRef* weak_head;
   Value* weak_pending;              // 待 drain 的 (callback, referent) 对
   uint32_t weak_pending_n, weak_pending_cap;  // drain 前恒无回收窗口（gc_check/gc_full 入口先 drain）
@@ -979,8 +978,6 @@ uint64_t gc_obj_uid(VM& vm, GCObject* o);
 uint64_t gc_obj_uid_peek(VM& vm, GCObject* o);
 // 对象是否在 young（Immix）。
 bool gc_immix_owns(VM& vm, const void* p);
-// gc.stats：Immix 对象不在 objects 链里，按块遍历计数。
-uint32_t gc_immix_object_count(VM& vm);
 inline bool gc_is_young_object(VM& vm, GCObject* o) {
   return vm.gc.heap && vm.gc.heap->is_young(o);
 }
@@ -1073,11 +1070,10 @@ void* gc_block_grow(VM& vm, void* p, size_t oldsz, size_t newsz);
 void* gc_block_alloc_checked(VM& vm, size_t size);
 void* gc_block_grow_checked(VM& vm, void* p, size_t oldsz, size_t newsz);
 void  gc_pool_sweep(VM& vm);                   // major 收尾：归还全部空 slab（nlive==0）
-// weakref：清除/回调 drain——gc.cpp 内部供 gc_minor/major_atomic/gc_check/gc_full
-void  gc_clear_weakrefs(VM& vm, bool minor);   // propagate 后 sweep 前：死 referent 清空+复活
+// weakref：弱槽清除与回调 drain——弱槽由 Heap process_weak_slots 统一清空，
+// 回调队列由 gc.cpp gc_drain_weak_callbacks 在安全点/收尾排出。
 void  gc_drain_weak_callbacks(VM& vm);         // gc_check/gc_full 入口：cb(referent)（freeze 守卫）
 void  gc_track_coroutine(VM& vm, GCObject* co);
-void  gc_drain_finalizers(VM& vm);
 // cProfile 采样器：gc_check 安全点采样顶帧 proto 名直方图
 void  prof_sample(VM& vm);                     // gc_check 入口调用（enabled 时轻量）
 void  prof_destroy(VM& vm);                    // vm_destroy：释放 prof 状态

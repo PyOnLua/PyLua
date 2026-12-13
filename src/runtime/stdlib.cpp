@@ -2172,7 +2172,8 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
   dict_set_str(vm, d, pyl_str_c(vm, "major_count"), pyl_int(vm, hs.major_count));
   dict_set_str(vm, d, pyl_str_c(vm, "moved"), pyl_int(vm, (int64_t)hs.moved_bytes));
   dict_set_str(vm, d, pyl_str_c(vm, "promoted"), pyl_int(vm, (int64_t)hs.promoted_bytes));
-  dict_set_str(vm, d, pyl_str_c(vm, "remembered"), pyl_int(vm, 0));
+  dict_set_str(vm, d, pyl_str_c(vm, "remembered"),
+               pyl_int(vm, (int64_t)(g.heap ? g.heap->remembered_count() : 0)));
   {
     uint32_t pool_out = 0, pool_slabs = 0;
     for (uint32_t ci = 0; ci < GC_POOL_CLASSES; ci++) {
@@ -2211,7 +2212,8 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
                pyl_int(vm, (int64_t)g.live_bytes_last_major));
   dict_set_str(vm, d, pyl_str_c(vm, "large_obj_max"), pyl_int(vm, 8192));
   dict_set_str(vm, d, pyl_str_c(vm, "phase"), pyl_int(vm, g.phase));
-  dict_set_str(vm, d, pyl_str_c(vm, "gray"), pyl_int(vm, 0));
+  dict_set_str(vm, d, pyl_str_c(vm, "gray"),
+               pyl_int(vm, (int64_t)(g.heap ? g.heap->gray_count() : 0)));
   dict_set_str(vm, d, pyl_str_c(vm, "roots"), pyl_int(vm, vm.co->roots_n));
   return v_ptrv(d);
 }
@@ -3803,7 +3805,7 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, gcm, "isenabled", gc_isenabled);
 
   {
-     // GC 清理/回调 drain 见 gc.cpp gc_clear_weakrefs / gc_drain_weak_callbacks
+     // GC 清理/回调 drain 见 gc.cpp process_weak_slots(Heap) / gc_drain_weak_callbacks
     Module* wm = new_module(vm, "weakref");
     mod_fn(vm, wm, "ref", wk_ref);
   }
