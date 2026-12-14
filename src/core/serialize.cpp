@@ -8,7 +8,6 @@
 #include <cstdlib>
 #include <vector>
 #include <string>
-#include <unordered_map>
 
 namespace pyl {
 
@@ -31,13 +30,90 @@ static bool type_qual_parts(VM& vm, Type* t, Str** mod, Str** qn) {
   return true;
 }
 
+// 编码期 memo 表：指针 → 首次访问序号。生命周期限于单次 dumps：
+// 栈内联 64 槽开放寻址，首次遇到 memo 根才初始化；超过负载阈值再堆扩容。
+// 常规小消息的容器记忆零堆分配（仅扩容时 new[]/delete[]）。
+struct MemoTable {
+  struct Slot { GCObject* key; uint32_t idx; };
+  enum : uint32_t { kInlineCap = 64, kLoadPct = 70 };
+  Slot inline_slots[kInlineCap];
+  Slot* slots = nullptr;  // nullptr = 尚未启用（延迟到首个容器/实例）
+  uint32_t cap = 0;
+  uint32_t n = 0;
+
+  MemoTable() = default;
+  MemoTable(const MemoTable&) = delete;
+  MemoTable& operator=(const MemoTable&) = delete;
+  ~MemoTable() { release(); }
+
+  static uint32_t hash_ptr(const GCObject* o) {
+    uint64_t x = (uint64_t)(uintptr_t)o >> 4;  // 去掉对象对齐低位
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;                // 混洗低位，防幂次取模聚簇
+    x ^= x >> 29;
+    return (uint32_t)x;
+  }
+
+  void enable() {
+    slots = inline_slots;
+    cap = kInlineCap;
+    for (uint32_t i = 0; i < cap; i++) { slots[i].key = nullptr; slots[i].idx = 0; }
+  }
+
+  bool find(GCObject* o, uint32_t* out) const {
+    if (!slots) return false;
+    uint32_t mask = cap - 1;
+    uint32_t i = hash_ptr(o) & mask;
+    for (;;) {
+      GCObject* k = slots[i].key;
+      if (!k) return false;
+      if (k == o) { *out = slots[i].idx; return true; }
+      i = (i + 1) & mask;
+    }
+  }
+
+  void place(GCObject* o, uint32_t idx) {
+    uint32_t mask = cap - 1;
+    uint32_t i = hash_ptr(o) & mask;
+    while (slots[i].key) i = (i + 1) & mask;
+    slots[i].key = o;
+    slots[i].idx = idx;
+  }
+
+  void grow() {
+    uint32_t old_cap = cap;
+    Slot* old = slots;
+    uint32_t new_cap = old_cap * 2;
+    Slot* ns = new Slot[new_cap]();  // 失败抛 bad_alloc：旧表保持原样，由清理路径释放
+    slots = ns;
+    cap = new_cap;
+    for (uint32_t i = 0; i < old_cap; i++)
+      if (old[i].key) place(old[i].key, old[i].idx);
+    if (old != inline_slots) delete[] old;
+  }
+
+  void put(GCObject* o) {  // 只插入新键；idx 按首次访问顺序递增（与旧 map.size() 同序）
+    if (!slots) enable();
+    if ((uint64_t)(n + 1) * 100 > (uint64_t)cap * kLoadPct) grow();
+    place(o, n);
+    n++;
+  }
+
+  void release() {
+    if (slots && slots != inline_slots) delete[] slots;
+    slots = nullptr;
+    cap = 0;
+    n = 0;
+  }
+};
+
 // ---------------- 编码器 ----
 struct SerEnc {
   struct TypeHookEnt { Type* t = nullptr; Value f = VAL_UNDEF; };
   VM& vm;
   StrBuf sb;
-  std::unordered_map<GCObject*, uint32_t> memo;  // 指针 → memo 序号
-  TypeHookEnt gs_cache[4];                       // __getstate__ 按类型缓存
+  MemoTable memo;            // 指针 → memo 序号
+  TypeHookEnt gs_cache[4];   // __getstate__ 按类型缓存
   int depth = 0;
 
   explicit SerEnc(VM& v) : vm(v) { sb.init(); }
@@ -122,11 +198,11 @@ struct SerEnc {
     // L3 守卫化（余量迁移轮③）：逐层析构保 O(depth) 槽位——勿改入口水位式：宽结构（长列表逐元素 pin）会把槽位放大到 O(值数)，可撞 PYL_MAX_STACK
     // dumps 入口已 gc.freeze：窗口内不回收也不搬迁，v/子元素只需 C 局部存活。
     auto memoed = [&]() {
-      auto it = memo.find(o);
-      if (it != memo.end()) { emit_memo_get(it->second); return true; }
+      uint32_t idx;
+      if (memo.find(o, &idx)) { emit_memo_get(idx); return true; }
       return false;
     };
-    auto memo_put = [&]() { memo[o] = (uint32_t)memo.size(); };
+    auto memo_put = [&]() { memo.put(o); };
     switch (o->tt) {
       case T_STR:
         sb.putc1(vm, 's');
@@ -678,14 +754,14 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
                      localpin_n0);
     vm.gc.freeze--;
-    std::unordered_map<GCObject*, uint32_t>().swap(e.memo);
+    e.memo.release();
     throw;
   } catch (...) {
     // 非 PylThrown（std::bad_alloc 等）：同一收口，避免 freeze/recover/缓冲泄漏。
     pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
                      localpin_n0);
     vm.gc.freeze--;
-    std::unordered_map<GCObject*, uint32_t>().swap(e.memo);
+    e.memo.release();
     throw;
   }
 }

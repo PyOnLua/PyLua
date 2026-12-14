@@ -1,0 +1,42 @@
+# 743 — serialize memo 表：内联 64 槽开放寻址 + 首次容器才初始化 + 超限堆扩容。
+# 协议输出与旧 unordered_map 实现逐字节一致（序号按首次访问顺序），
+# 别名/自环在扩容后仍能正确回引，异常中断不污染后续调用。
+import serialize
+
+# ① 精确输出：共享引用 / 自环 / tuple 不作 memo 根 / set 共享
+shared = [1]
+print(serialize.dumps([shared, shared]))
+cyc = []
+cyc.append(cyc)
+print(serialize.dumps(cyc))
+d = {}
+d['self'] = d
+print(serialize.dumps(d))
+st = {7}
+print(serialize.dumps([st, st]))
+print(serialize.dumps((shared, shared)))
+
+# ② 标量路径不触发 memo 表，输出不变
+print(serialize.dumps(123), serialize.dumps('abc'), serialize.dumps(b'ab'))
+
+# ③ 超过内联容量（64 槽，约 44 个 memo 根即扩容）后仍保持别名与自环
+subs = []
+for i in range(100):
+    x = [i]
+    x.append(x)
+    subs.append(x)
+doc = [subs, subs[0], subs[50], subs[99]]
+s = serialize.dumps(doc)
+r = serialize.loads(s)
+print(len(r[0]), r[0][50][0], r[0][99][0])
+print(r[0][0][1] is r[0][0], r[0][50][1] is r[0][50], r[0][99][1] is r[0][99])
+print(r[1] is r[0][0], r[2] is r[0][50], r[3] is r[0][99])
+
+# ④ 扩容后抛错：清理路径释放堆扩容表，后续调用不受影响
+try:
+    serialize.dumps([subs, len])
+    print('NO-ERR')
+except TypeError:
+    print('TypeError')
+print(serialize.loads(serialize.dumps({'ok': [1, 2]})) == {'ok': [1, 2]})
+print(serialize.dumps([shared, shared]))
