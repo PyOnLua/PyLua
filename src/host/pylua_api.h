@@ -738,14 +738,41 @@ class Engine {
   }
   template <typename Ret, typename... Args>
   Ret call_of(const char* module, const char* fn, const Args&... args) {
-    Value f = global_of(module, fn);
-    if (f == VAL_NONE) pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
-    PinGuard fpin(*vm_, f);  // 实参封送会分配；可重入脚本不得让 callable 从根区脱落
-    PinnedCallArgs<Args...> pa(*vm_, args...);
-    Value r = pyl_call(*vm_, fpin.get(), pa.data(), (uint32_t)sizeof...(Args));
-    // 转换期间钉住返回值：pyl_call 返回后不再自动保活
-    PinGuard rpin(*vm_, r);
-    return Conv<Ret>::from(*vm_, r);
+    // 与 try_call 同款受保护窗口：脚本 raise / 返回值转换失败后必须落点并清 pending，
+    // 否则同一 Engine 的下一次调用会把旧 vm.err 当“生成器 throw 注入”重放。
+    VM& vm = *vm_;
+    jmp_buf jb;  // owner 令牌（仅地址比较）
+    jmp_buf* volatile saved = vm.recover;
+    Coroutine* volatile entry_co = vm.co;
+    CallInfo* volatile entry_ci = vm.co->ci;
+    uint32_t volatile entry_top = vm.co->stack_top;
+    uint32_t volatile entry_roots_n = vm.co->roots_n;
+    uint32_t volatile pause_d0 = vm.pause_n;
+    uint32_t volatile localpin_n0 = vm.local_pin_n;
+    vm.recover = &jb;
+    try {
+      Value f = global_of(module, fn);
+      if (f == VAL_NONE) pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
+      PinGuard fpin(*vm_, f);  // 实参封送会分配；可重入脚本不得让 callable 从根区脱落
+      PinnedCallArgs<Args...> pa(*vm_, args...);
+      Value r = pyl_call(*vm_, fpin.get(), pa.data(), (uint32_t)sizeof...(Args));
+      // 转换期间钉住返回值：pyl_call 返回后不再自动保活
+      PinGuard rpin(*vm_, r);
+      Ret out = Conv<Ret>::from(*vm_, r);
+      vm.recover = saved;
+      vm.err_pending = 0;
+      return out;
+    } catch (const PylYield&) {  // 协程载体不是错误：收口后原样上抛
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                       localpin_n0);
+      vm.err_pending = 0;
+      throw;
+    } catch (...) {
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                       localpin_n0);
+      vm.err_pending = 0;
+      throw;
+    }
   }
 
   // 异常对象 → "类型: 消息"。

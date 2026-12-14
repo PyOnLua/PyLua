@@ -1913,7 +1913,7 @@ static Value rn_escape(VM& vm, uint32_t args_base, int nargs, Dict*) {
   SubjV sv = subj_view(vm, ARG(0), "escape");
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);
+  SbGuard sbg(vm, sb);
   for (uint32_t i = 0; i < sv.n; i++) {
     unsigned char c = (unsigned char)sv.p[i];
     if (isalnum(c) || c == '_' || (!sv.is_b && c >= 0x80)) sb.putc1(vm, (char)c);
@@ -1938,6 +1938,8 @@ static bool re_bounds(VM& vm, uint32_t args_base, int nargs, Dict* kw,
                       const SubjV& sv, const char* who, uint32_t* pos, uint32_t* endpos) {
   if (nargs > 4)
     pyl_error(vm, EXC_TYPE, "%s() takes at most 3 arguments (%d given)", who, nargs - 1);
+  // pos/endpos 两次查 kw：generic 键的 __eq__ 可搬迁字典，每次从根槽重取。
+  Rooted<Dict*> pkw(vm, kw);
   int64_t p = 0, e = (int64_t)sv.n;
   bool has_end = false;
   auto rd = [&](int idx, const char* name, int64_t* out) -> bool {
@@ -1947,7 +1949,8 @@ static bool re_bounds(VM& vm, uint32_t args_base, int nargs, Dict* kw,
       return true;
     }
     Value kv;
-    if (kw && dict_get_str(vm, kw, pyl_str_c(vm, name), &kv)) {
+    Dict* k = pkw.get();
+    if (k && dict_get_str(vm, k, pyl_str_c(vm, name), &kv)) {
       if (!v_as_int64(vm, kv, out))
         pyl_error(vm, EXC_TYPE, "%s must be an integer", name);
       return true;

@@ -1940,7 +1940,12 @@ struct IterGuard {
 struct SbGuard {
   VM& vm; StrBuf* sb;
   SbGuard(VM& vm_, StrBuf& s) : vm(vm_), sb(&s) { pyl_sb_register(vm_, sb); }
-  ~SbGuard() { pyl_sb_unregister(vm, sb); }
+  // 摘链并释放：正常出口 finish() 已清 p（幂等），异常展开（含非 PylThrown）也不会
+  // 留下已退栈的登记节点或泄漏缓冲。
+  ~SbGuard() {
+    pyl_sb_unregister(vm, sb);
+    sb->free_buf(vm);
+  }
   SbGuard(const SbGuard&) = delete;
   SbGuard& operator=(const SbGuard&) = delete;
 };

@@ -2848,13 +2848,15 @@ Value n_count_elements(VM& vm, uint32_t args_base, int nargs, Dict*) {  // 非 s
   Value k;
   while (true) {
     if (!ig.next(&k)) break;
+    LocalPin lpk(vm, k);  // dict_get 的用户 __hash__/__eq__ 可搬迁键：后续从槽重取
     Value cur;
     if (dict_get(vm, pm, k, &cur)) {   // 1 次哈希探询
+      Value kk = lpk.get();
       // int 计数快路径：str/int 键不会重入脚本；一次 find 后原地写 entry（通用路径仍需两次
       // 探测——pyl_arith 的用户 __add__ 可能 rehash/删键，不能合并）。
-      bool simple_key = v_is_int(k) || (v_is_ptr(k) && v_ptr(k)->tt == T_STR);
+      bool simple_key = v_is_int(kk) || (v_is_ptr(kk) && v_ptr(kk)->tt == T_STR);
       if (simple_key && v_is_int(cur) && v_int(cur) < INT64_MAX) {
-        int32_t ei = dict_find_index(vm, pm, k);
+        int32_t ei = dict_find_index(vm, pm, kk);
         if (ei >= 0) {
           pm->entries[ei].v = pyl_int(vm, v_int(cur) + 1);
           pm->version++;  // 内容变更：IC 失效
@@ -2863,9 +2865,9 @@ Value n_count_elements(VM& vm, uint32_t args_base, int nargs, Dict*) {  // 非 s
         }
       }
       scope.set(pin, pyl_arith(vm, OP_ADD, cur, v_int48(1)));  // 值可能是任何数（mapping 累计形态）
-      dict_set(vm, pm, k, scope.get(pin));
+      dict_set(vm, pm, lpk.get(), scope.get(pin));
     } else {
-      dict_set(vm, pm, k, v_int48(1));  // 缺失直接放 1（CPython 缓存 fast_int 1 同义）
+      dict_set(vm, pm, lpk.get(), v_int48(1));  // 缺失直接放 1（CPython 缓存 fast_int 1 同义）
     }
   }
   return v_ptrv(pm.get());  // 返回根槽真相：迭代中键的 __hash__/__eq__ 可搬迁该 dict

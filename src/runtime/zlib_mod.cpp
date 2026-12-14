@@ -46,8 +46,11 @@ static void z_opt_int(VM& vm, Dict* kw, int64_t* out, int nargs, int pos_slot,
     return;
   }
   if (kw) {
+    // z_opt_int 会被同一调用连续使用多次；kw 是裸 Dict*，前一次 dict_get_str 的
+    // 用户 __eq__ 可搬迁字典——每次从根槽重取。
+    Rooted<Dict*> pkw(vm, kw);
     Value v;
-    if (dict_get_str(vm, kw, pyl_str_c(vm, name), &v)) {
+    if (dict_get_str(vm, pkw.get(), pyl_str_c(vm, name), &v)) {
       if (!v_as_int64(vm, v, out))
         pyl_error(vm, EXC_TYPE, "zlib: '%s' must be int", name);
     }

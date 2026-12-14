@@ -897,7 +897,7 @@ Value file_readline_value(VM& vm, File* f) {
   if (f->closed || !file_stream(vm, f)) return VAL_UNDEF;
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);
+  SbGuard sbg(vm, sb);
   FILE* fp = file_stream(vm, f);
   if (!file_readline_block(vm, f, sb)) {
     int c;
@@ -3245,7 +3245,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
           str_eq(name, pyl_str_c(vm, "__kwdefaults__")) ||
           str_eq(name, pyl_rstr(vm, RID_DICT)) ||
           str_eq(name, pyl_str_c(vm, "__doc__")) || str_eq(name, pyl_str_c(vm, "__qualname__"))) {
-        *out = pyl_getattr(vm, obj, name);
+        *out = pyl_getattr(vm, pfn.get(), name);  // 前面的 dict_get 可重入搬迁：用根槽真相
         return true;
       }
     }
@@ -4048,7 +4048,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       if (str_eq(name, pyl_rstr(vm, RID_DICT))) {
         if (!f->attrs) {
           f->attrs = pyl_new_dict(vm);
-          gc_barrier(vm, o, v_ptrv(f->attrs));  // 首建边屏障（同实例 attrs 的 B2）
+          gc_barrier(vm, (GCObject*)f, v_ptrv(f->attrs));  // 首建边屏障（同实例 attrs 的 B2）
         }
         return v_ptrv(f->attrs);
       }
@@ -4063,8 +4063,10 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
         return func_slot_value(vm, f, "__annotate__", VAL_NONE);
       if (str_eq(name, pyl_str_c(vm, "__type_params__")))  // PEP 695：带类型参数的 def 才有；其余空元组
         return func_slot_value(vm, f, "__type_params__", v_ptrv(pyl_new_tuple(vm, nullptr, 0)));
-      if (str_eq(name, pyl_str_c(vm, "__annotations__")))
-        return func_annotations(vm, o, f, true);
+      if (str_eq(name, pyl_str_c(vm, "__annotations__"))) {
+        f = (Function*)v_ptr(pfn.get());  // 前面的 slot/str 查找亦可能重入
+        return func_annotations(vm, (GCObject*)f, f, true);
+      }
       if (str_eq(name, pyl_str_c(vm, "__defaults__"))) {  // Phase C：位置形参默认值
         if (!f->defaults || f->defaults->size == 0) return VAL_NONE;
         return v_ptrv(pyl_new_tuple(vm, f->defaults->items, f->defaults->size));
@@ -4930,7 +4932,7 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
     }
     StrBuf sb;
     sb.init();
-    pyl_sb_register(vm, &sb);
+    SbGuard sbg(vm, sb);
     for (uint32_t k = 0; k < scnt; k++) {
       int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
       if (i < 0 || i >= (int64_t)cplen) break;

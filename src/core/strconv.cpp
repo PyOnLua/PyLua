@@ -540,7 +540,7 @@ Str* format_value(VM& vm, Value v, Str* spec) {
   if (width <= (int64_t)cpn) return body;
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);
+  SbGuard sbg(vm, sb);
   uint32_t pad = (uint32_t)width - cpn;
   bool right = numeric;  // 整数（含 bigint）与浮点缺省右对齐
   auto putfill = [&](uint32_t cnt) {
@@ -565,7 +565,6 @@ Str* format_value(VM& vm, Value v, Str* spec) {
     putfill(pad);
   }
   Str* _sb_r = sb.finish(vm, false);
-  pyl_sb_unregister(vm, &sb);
   return _sb_r;
 }
 
@@ -613,7 +612,7 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
   }
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);
+  SbGuard sbg(vm, sb);
   uint32_t ai = 0;
   PinGuard pin(vm, rhs);  // 参数源跨 pyl_strvalue/repr（可能执行脚本）挂根
   auto next_arg = [&](Value* out) -> bool {
@@ -780,7 +779,6 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
   if (ai < argc)
     pyl_error(vm, EXC_TYPE, "not all arguments converted during string formatting");
   Str* _sb_r = sb.finish(vm, false);
-  pyl_sb_unregister(vm, &sb);
   return _sb_r;
 }
 

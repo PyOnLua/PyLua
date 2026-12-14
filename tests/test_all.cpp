@@ -3273,6 +3273,17 @@ static void test_host_engine_foreign_exc() {
   bool aok = eng.try_call_async<int>(&aout, "whatever");
   CHECK(!aok);
   CHECK(eng.last_error().find("blocked import") != std::string::npos);
+  // H-07 回归：call() 抛出后必须落点并清 err_pending，同一 Engine 的下一次调用不得重放旧异常。
+  CHECK(eng.run_source("def raise_me():\n    raise ValueError('boom')\n"
+                       "def ok_after():\n    return 7\n") == 0);
+  bool call_threw = false;
+  try {
+    (void)eng.call<int>("raise_me");
+  } catch (...) {
+    call_threw = true;
+  }
+  CHECK(call_threw);
+  CHECK(eng.call<int>("ok_after") == 7);
   mark("[hostfx] done\n");
 }
 

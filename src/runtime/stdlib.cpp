@@ -1352,7 +1352,7 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
     DWORD got;
     StrBuf sb;
     sb.init();
-    pyl_sb_register(vm, &sb);
+    SbGuard sbg(vm, sb);
     while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0)
       sb.put(vm, buf, got);
     Str* _sb_r = sb.finish(vm, false);
@@ -1484,7 +1484,7 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
     ssize_t got;
     StrBuf sb;
     sb.init();
-    pyl_sb_register(vm, &sb);
+    SbGuard sbg(vm, sb);
     while ((got = read(fd, buf, sizeof(buf))) > 0) sb.put(vm, buf, (uint32_t)got);
     Str* _sb_r = sb.finish(vm, false);
     pyl_sb_unregister(vm, &sb);
