@@ -1,0 +1,43 @@
+# contextvars + asyncio Task 上下文隔离（确定性输出）
+import contextvars
+import asyncio
+
+v = contextvars.ContextVar('v', default='D')
+print(v.get())
+tok = v.set('A')
+print(v.get())
+v.reset(tok)
+print(v.get())
+with v.set('B'):
+    print(v.get())
+print(v.get())
+
+ctx = contextvars.copy_context()
+ctx.run(v.set, 'C')
+print(ctx[v], contextvars.copy_context().get(v, 'absent'))
+print(v.get())
+
+v2 = contextvars.ContextVar('v2')
+try:
+    v2.get()
+    print('unreachable')
+except LookupError:
+    print('lookup-error')
+
+async def worker(name, out):
+    v.set(name)
+    await asyncio.sleep(0)
+    out.append(v.get())
+    await asyncio.sleep(0)
+    out.append(v.get())
+
+async def main():
+    out = []
+    a = asyncio.create_task(worker('a', out), name='a')
+    b = asyncio.create_task(worker('b', out), name='b')
+    await asyncio.gather(a, b)
+    return out, a.get_name(), b.get_name()
+
+out, n1, n2 = asyncio.run(main())
+print(out, n1, n2)
+print(v.get())

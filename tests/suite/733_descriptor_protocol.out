@@ -1,0 +1,19 @@
+set_name Base nd
+1
+10
+nd-c
+shadow
+nd-class
+dd-class
+-1
+default
+fb-x
+9 hooked
+7
+['a', 'b']
+42 42 1 42 value
+<class 'str'> <class 'list'> (<class 'int'>,)
+typing.Annotated
+3
+oga-missing
+hook:missing

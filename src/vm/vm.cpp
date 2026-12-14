@@ -3099,6 +3099,33 @@ enter_loop:;
           }
         }
       }
+      // kind12：脚本描述符读缓存（ORM 热路径）。key1=类型 uid、key2=name*；
+      // ver1 高 32 位=填表类型字典代际（任何类字典变更整批失效）、低 32 位=mro_stamp；
+      // 描述符目标本身在 Type.descr_cache（GC 遍历、随 epoch 失效），不占 IC 槽的 GC 引用。
+      if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ic->valid == vm.ic_epoch &&
+          ic->addr == vm.ic_addr_epoch && ic->kind == 12 && ic->key1 == fp_m &&
+          ic->key2 == (uintptr_t)name &&
+          (uint32_t)(ic->ver1 >> 32) == vm.type_dict_epoch &&
+          (uint32_t)ic->ver1 == (uint32_t)ver_type) {
+        Instance* in12 = (Instance*)v_ptr(obj);
+        // generic 实例字典的键 __eq__ 会重入并可能覆写本槽：直接让路慢路径
+        bool gen12 = in12->attrs && in12->attrs->generic;
+        // 命中路径内联取 Type.descr_cache（免函数调用）：IC 填表时同一 epoch 已填过该槽，
+        // epoch 相同即条目仍有效；name 校验防直接映射冲突。
+        DescrCacheEntry* ce =
+            &in12->type->descr_cache[str_hash_lazy(name) & (TYPE_DESCR_CACHE_SLOTS - 1)];
+        if (!gen12 && ce->name == name && ce->epoch == vm.type_dict_epoch &&
+            (ce->kind & TF_HAS_GET)) {
+          bool data12 = (ce->kind & (TF_HAS_SET | TF_HAS_DELETE)) != 0;
+          if (data12 || inst_attrs_miss_str(vm, obj, name)) {
+            Value args[3] = {ce->descr, obj, v_ptrv(in12->type)};
+            Value r = pyl_call(vm, ce->get_fn, args, 3);
+            base = vm.co->ci->base;  // 描述符可搬栈
+            vm.co->ci->base[i_a(inst)] = r;
+            continue;
+          }
+        }
+      }
       if (!gen_attrs && ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 1 && ic->key1 == fp_m &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           ic->ver2 == ver_attrs) {
@@ -3252,7 +3279,45 @@ enter_loop:;
         ic->val = raw; ic->kind = 2; ic_fill(vm, ic);
         gc_barrier(vm, (GCObject*)proto, raw);
       } else {
-        pyl_getattr(vm, obj, name, i_a(inst));  // 慢路径（含异常），不缓存——B 轨 dst 写回
+        // 首次慢路径：脚本描述符直接调用并回填 kind12（省去 pyl_getattr 的完整分派）。
+        // 类 MRO 有 __getattr__ 时不缓存——描述符抛 AttributeError 需要走 __getattr__ 回落。
+        bool filled = false;
+        if (!gen_now && v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) {
+          Type* td = ((Instance*)v_ptr(obj))->type;
+          bool has_ga = type_find_attr(vm, td, pyl_rstr(vm, RID_GETATTR)) != VAL_UNDEF;
+          base = vm.co->ci->base;  // pyl_rstr 首用可分配搬迁
+          obj = R(i_b(inst));
+          if (!has_ga && v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE &&
+              ((Instance*)v_ptr(obj))->type == td) {
+            Value descr, getf, setf, delf;
+            uint32_t dk;
+            if (pyl_descr_cache_get(vm, td, name, &descr, &getf, &setf, &delf, &dk) &&
+                (dk & TF_HAS_GET)) {
+              bool data = (dk & (TF_HAS_SET | TF_HAS_DELETE)) != 0;
+              if (data || inst_attrs_miss_str(vm, obj, name)) {
+                uint32_t ep0 = vm.type_dict_epoch;
+                Value args[3] = {descr, obj, v_ptrv(td)};
+                Value r = pyl_call(vm, getf, args, 3);
+                base = vm.co->ci->base;  // 描述符可搬栈
+                obj = base[i_b(inst)];
+                vm.co->ci->base[i_a(inst)] = r;
+                if (vm.type_dict_epoch == ep0 && v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE &&
+                    ((Instance*)v_ptr(obj))->type == td) {
+                  ic->key1 = fp_m;
+                  ic->key2 = (uintptr_t)name;
+                  ic->ver1 = ((uint64_t)ep0 << 32) | (uint64_t)(ver_type & 0xFFFFFFFFu);
+                  ic->ver2 = 0;
+                  ic->val = VAL_UNDEF;
+                  ic->aux = 0;
+                  ic->kind = 12;
+                  ic_fill(vm, ic);
+                }
+                filled = true;
+              }
+            }
+          }
+        }
+        if (!filled) pyl_getattr(vm, obj, name, i_a(inst));  // 慢路径（含异常），不缓存——B 轨 dst 写回
       }
 
       base = vm.co->ci->base;  // pyl_lookup_attr/pyl_getattr 可能搬栈
@@ -3476,6 +3541,20 @@ enter_loop:;
             }
           }
         }
+        // kind13：脚本数据描述符写缓存（set_fn 经 Type.descr_cache 直取；类字典变更随 epoch 失效）。
+        if (ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 13 &&
+            ic->key1 == ic_ptr_key((GCObject*)t) && ic->key2 == (uintptr_t)name &&
+            (uint32_t)(ic->ver1 >> 32) == vm.type_dict_epoch &&
+            (uint32_t)ic->ver1 == (uint32_t)ver_type) {
+          DescrCacheEntry* ce =
+              &t->descr_cache[str_hash_lazy(name) & (TYPE_DESCR_CACHE_SLOTS - 1)];
+          if (ce->name == name && ce->epoch == vm.type_dict_epoch &&
+              (ce->kind & TF_HAS_SET) && ce->set_fn != VAL_UNDEF) {
+            pyl_descr_set_call_fn(vm, ce->descr, ce->set_fn, obj, val);
+            base = vm.co->ci->base;  // setter 可搬栈
+            continue;
+          }
+        }
         // 慢路径可重入用户 __setattr__/property setter：obj/val 的寄存器槽可能被闭包改写，
         // 下方 IC 回填还要解引用裸 in —— 钉住接收者与值直到本指令结束。
         // 异常统一走 C++ 展开（M1 起）：调度循环里的根改回 RAII——非 PylThrown（OOM 的 bad_alloc 等）
@@ -3488,8 +3567,9 @@ enter_loop:;
           Value ta = type_find_attr(vm, in->type, name);
           if (!str_eq(name, pyl_rstr(vm, RID_DICT)) &&
               !str_eq(name, pyl_rstr(vm, RID_CLASS)) &&
-              !pyl_is_descr_obj(vm, ta) &&
+              pyl_descr_kind(vm, ta) == 0 &&
               !pyl_type_has_custom_setattr(vm, in->type)) {
+            in = (Instance*)v_ptr(obj);  // 描述符标志刷新可能驻留名字/分配：接收者重取
             int32_t sl = in->shape ? shape_find_slot(in->shape, name) : -1;
             if (sl >= 0) {
               ic->key1 = ic_shape_key(in);
@@ -3506,9 +3586,10 @@ enter_loop:;
           Value ta = type_find_attr(vm, in->type, name);
           if (!str_eq(name, pyl_rstr(vm, RID_DICT)) &&
               !str_eq(name, pyl_rstr(vm, RID_CLASS)) &&  // __class__ 赋值走 pyl_setattr 的换类型语义
-              !pyl_is_descr_obj(vm, ta) &&
+              pyl_descr_kind(vm, ta) == 0 &&
               !pyl_type_has_custom_setattr(vm, in->type)) {
-            int32_t ei = dict_find_index_str(vm, in->attrs, name);
+            in = (Instance*)v_ptr(obj);  // 同上：刷新可能分配，按根槽重取
+            int32_t ei = in->attrs ? dict_find_index_str(vm, in->attrs, name) : -1;
             in = (Instance*)v_ptr(obj);
             if (ei >= 0 && in->attrs) {
               ic->key1 = ic_ptr_key((GCObject*)in);
@@ -3520,6 +3601,24 @@ enter_loop:;
               ic->kind = 4;
               ic_fill(vm, ic);
             }
+          }
+        }
+        // kind13 回填：脚本数据描述符 + 无自定义 __setattr__（直调 setter 不得绕过钩子）。
+        if (!pyl_type_has_custom_setattr(vm, in->type)) {
+          Value descr, gfn, sfn, dfn;
+          uint32_t dk;
+          if (pyl_descr_cache_get(vm, in->type, name, &descr, &gfn, &sfn, &dfn, &dk) &&
+              (dk & TF_HAS_SET) && sfn != VAL_UNDEF) {
+            in = (Instance*)v_ptr(obj);  // cache_get 可能刷新名字驻留/搬迁：接收者重取
+            ic->key1 = ic_ptr_key((GCObject*)in->type);
+            ic->key2 = (uintptr_t)name;
+            ic->ver1 = ((uint64_t)vm.type_dict_epoch << 32) |
+                       (uint64_t)(type_mro_stamp(vm, in->type) & 0xFFFFFFFFu);
+            ic->ver2 = 0;
+            ic->val = VAL_UNDEF;
+            ic->aux = 0;
+            ic->kind = 13;
+            ic_fill(vm, ic);
           }
         }
         // lp_obj/lp_val 随作用域（continue/栈展开）自动摘链

@@ -1,0 +1,161 @@
+# contextvars —— PEP 567 上下文变量（纯脚本实现）
+# ============================================================================
+# 语义范围：单 VM 内的“执行上下文”。模块级 _current 为当前 Context；Context 是
+# ContextVar → 值 的映射，copy_context() 返回浅拷贝。asyncio Task 创建时复制当前
+# context，__step/__wakeup 期间切换（见 stdlib/asyncio.pyl），实现协程隔离。
+# 跨 VM 线程不共享 context（本仓并发模型为每线程独立 VM）。
+# ============================================================================
+
+__all__ = ['ContextVar', 'Context', 'Token', 'copy_context']
+
+_MISSING = object()
+
+
+class Token:
+    """ContextVar.set() 的返回值：可传给 ContextVar.reset()/with 恢复旧值。"""
+    MISSING = _MISSING
+
+    def __init__(self, var, old_value, missing, context):
+        self.var = var
+        self.old_value = _MISSING if missing else old_value
+        self._missing = missing
+        self._context = context
+        self._used = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.var.reset(self)
+        return False
+
+    def __repr__(self):
+        return '<Token var=%r%s>' % (self.var,
+                                     '' if not self._missing else ' MISSING')
+
+
+class ContextVar:
+    """上下文变量；get/set/reset 作用于当前 Context。"""
+    def __init__(self, name, *, default=_MISSING):
+        if not isinstance(name, str):
+            raise TypeError('context variable name must be a str')
+        self._name = name
+        self._default = default
+
+    @property
+    def name(self):
+        return self._name
+
+    def get(self, default=_MISSING):
+        ctx = _current
+        d = ctx._data
+        if self in d:
+            return d[self]
+        if self._default is not _MISSING:
+            return self._default
+        if default is not _MISSING:
+            return default
+        raise LookupError(self)
+
+    def set(self, value):
+        ctx = _current
+        d = ctx._data
+        old = d.get(self, _MISSING)
+        d[self] = value
+        return Token(self, old, old is _MISSING, ctx)
+
+    def reset(self, token):
+        if not isinstance(token, Token):
+            raise TypeError('expected an instance of Token, got %r' % (type(token).__name__,))
+        if token.var is not self:
+            raise ValueError('Token was created by a different ContextVar')
+        if token._used:
+            raise RuntimeError('Token has already been used once')
+        token._used = True
+        d = token._context._data
+        if token._missing:
+            d.pop(self, None)
+        else:
+            d[self] = token.old_value
+
+    def __repr__(self):
+        return '<ContextVar name=%r%s>' % (
+            self._name, '' if self._default is _MISSING else ' default=%r' % (self._default,))
+
+
+class Context:
+    """ContextVar → 值 的映射（只读面 + run() 切换当前上下文）。"""
+    def __init__(self):
+        self._data = {}
+        self._entered = False
+
+    def __getitem__(self, var):
+        try:
+            return self._data[var]
+        except KeyError:
+            raise KeyError(var)
+
+    def __contains__(self, var):
+        return var in self._data
+
+    def __len__(self):
+        return len(self._data)
+
+    def __iter__(self):
+        return iter(self._data)
+
+    def get(self, var, default=None):
+        return self._data.get(var, default)
+
+    def keys(self):
+        return self._data.keys()
+
+    def values(self):
+        return self._data.values()
+
+    def items(self):
+        return self._data.items()
+
+    def copy(self):
+        c = Context()
+        c._data = dict(self._data)
+        return c
+
+    def run(self, func, *args, **kwargs):
+        """在 self 上下文内执行 func；返回其结果（异常原样上抛）。"""
+        if self._entered:
+            raise RuntimeError('cannot enter context: %r is already entered' % (self,))
+        self._entered = True
+        global _current
+        old = _current
+        _current = self
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _current = old
+            self._entered = False
+
+    def __repr__(self):
+        return '<Context at %x>' % (id(self),)
+
+
+_current = Context()
+
+
+def copy_context():
+    """返回当前上下文的浅拷贝（新 Context，后续修改互不影响）。"""
+    return _current.copy()
+
+
+# ---- asyncio Task 集成内部 API（非 CPython 公开面）----
+def _swap(ctx):
+    """进入 ctx，返回旧 context（调用方 finally 里 _restore(old)）。"""
+    global _current
+    old = _current
+    _current = ctx
+    return old
+
+
+def _restore(old):
+    global _current
+    _current = old

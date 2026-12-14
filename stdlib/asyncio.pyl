@@ -14,6 +14,7 @@ TimeoutError = TimeoutError
 
 import time
 import heapq
+import contextvars
 
 
 def _stop_value(e):
@@ -117,15 +118,27 @@ def _set_result_unless_cancelled(fut, res):
 
 # ---------- tasks.py：Task（无栈协程驱动器；__step/__wakeup）----------
 class Task(Future):
-    def __init__(self, coro, *, loop=None):
+    def __init__(self, coro, *, loop=None, context=None):
         Future.__init__(self, loop=loop)
         self._coro = coro
         self._fut_waiter = None       # v0.12 取消基建：挂起中的 await 目标（cancel 注入点）
         self._must_cancel = False     # 就绪期间收到 cancel → 下次 __step 以 throw 开场
+        # PEP 567：创建时捕获当前 context；__step/__wakeup 期间切换为该任务的 context，
+        # 协程之间互不污染（CPython 3.11 Task(context=...) 同义）。
+        self._context = context if context is not None else contextvars.copy_context()
+        self._task_name = None
         tasks = getattr(self._loop, '_tasks', None)
         if tasks is not None:
             tasks.append(self)
         self._loop.call_soon(self.__step, None)
+    def get_context(self):
+        return self._context
+    def get_name(self):
+        if self._task_name is not None:
+            return self._task_name
+        return 'Task-%x' % (id(self),)
+    def set_name(self, name):
+        self._task_name = str(name)
     def cancel(self):
         """请求取消。挂起中 → 取消其 fut_waiter（__wakeup 走取消路径注入 CancelledError
         于 await 点）；就绪中 → 置 _must_cancel 延迟到下一 __step。返回 False 仅当已终结"""
@@ -139,20 +152,24 @@ class Task(Future):
     def __step(self, v):
         if self._done:
             return
-        self._fut_waiter = None
+        _ctx_old = contextvars._swap(self._context)
         try:
-            if self._must_cancel:
-                self._must_cancel = False
-                r = self._coro.throw(CancelledError())   # 就绪期取消：throw 开场
-            else:
-                r = self._coro.send(v)
-        except StopIteration as e:  # 协程 return：StopIteration.value 是返回值（CPython Task 同）
-            self.set_result(_stop_value(e))
-            return
-        except BaseException as e:   # 协程终结于异常 → _settle 分派（取消位/Task 失败）
-            self._settle(e)
-            return
-        self._post(r)
+            self._fut_waiter = None
+            try:
+                if self._must_cancel:
+                    self._must_cancel = False
+                    r = self._coro.throw(CancelledError())   # 就绪期取消：throw 开场
+                else:
+                    r = self._coro.send(v)
+            except StopIteration as e:  # 协程 return：StopIteration.value 是返回值（CPython Task 同）
+                self.set_result(_stop_value(e))
+                return
+            except BaseException as e:   # 协程终结于异常 → _settle 分派（取消位/Task 失败）
+                self._settle(e)
+                return
+            self._post(r)
+        finally:
+            contextvars._restore(_ctx_old)
     def _post(self, r):
         # 驱动后三态（send/throw 共用）：alive → r 为挂起 Future；!alive → r 为 return 值
         if __co_alive(self._coro):
@@ -170,24 +187,28 @@ class Task(Future):
     def __wakeup(self, fut):
         if self._done:
             return
-        self._fut_waiter = None
-        if self._must_cancel:
-            self._must_cancel = False
-            e = CancelledError()
-        else:
-            e = fut.exception()
-        if e is not None:
-            try:
-                r = self._coro.throw(e)  # 注入 await 点（异常穿透；含被取消 fut 的 CancelledError）
-            except StopIteration as se:
-                self.set_result(_stop_value(se))
+        _ctx_old = contextvars._swap(self._context)
+        try:
+            self._fut_waiter = None
+            if self._must_cancel:
+                self._must_cancel = False
+                e = CancelledError()
+            else:
+                e = fut.exception()
+            if e is not None:
+                try:
+                    r = self._coro.throw(e)  # 注入 await 点（异常穿透；含被取消 fut 的 CancelledError）
+                except StopIteration as se:
+                    self.set_result(_stop_value(se))
+                    return
+                except BaseException as e2:
+                    self._settle(e2)
+                    return
+                self._post(r)               # 三态同 send：捕获后续跑 / 挂新 Future / return
                 return
-            except BaseException as e2:
-                self._settle(e2)
-                return
-            self._post(r)               # 三态同 send：捕获后续跑 / 挂新 Future / return
-            return
-        self.__step(fut.result())
+            self.__step(fut.result())
+        finally:
+            contextvars._restore(_ctx_old)
 
     def _settle(self, e):
         """协程终结于异常的统一收口（__step/__wakeup 共用）：一律 set_exception——
@@ -444,13 +465,16 @@ def run(coro):
             _loop = None
     return r
 
-def create_task(coro, *, name=None):
+def create_task(coro, *, name=None, context=None):
     loop = _running_loop
     if loop is None:
         loop = _loop
     if loop is None:
         raise RuntimeError('no running event loop')
-    return Task(coro, loop=loop)
+    t = Task(coro, loop=loop, context=context)
+    if name is not None:
+        t.set_name(name)
+    return t
 
 # ---------- locks.py / queues.py：单线程协作式原语 ----------
 # 本 VM 的 asyncio 是单线程协作调度；这些原语是事件循环内的同步/排队语义

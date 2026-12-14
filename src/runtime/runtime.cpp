@@ -852,6 +852,20 @@ static Value n_delattr(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
+// object.__getattribute__(obj, name)：默认属性查找（含数据/非数据描述符），
+// 不回落 __getattr__——CPython slot wrapper 同型；显式调用语义锚点。
+static Value n_object_getattribute(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs == 0)
+    pyl_error(vm, EXC_TYPE, "descriptor '__getattribute__' of 'object' object needs an argument");
+  if (nargs != 2)
+    pyl_error(vm, EXC_TYPE, "__getattribute__ expected 1 argument, got %d",
+              nargs >= 2 ? nargs - 1 : 0);
+  if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "attribute name must be string, not '%s'",
+              pyl_type_name(vm, ARG(1)));
+  return pyl_getattr_default(vm, ARG(0), (Str*)v_ptr(ARG(1)));
+}
+
 // object.__setattr__(obj, name, value) / object.__delattr__(obj, name)：通用（generic）属性写/删
 // ——CPython slot wrapper 同型。实例落通用路径（绕过自定义钩子——钩子里 super().__setattr__
 // / object.__setattr__(self, ...) 惯用法的落点）；函数/模块等带属性字典的对象与内建 setattr
@@ -2559,6 +2573,34 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       if (cenv && dict_get_str(vm, cenv, pyl_str_c(vm, "__name__"), &mn)) dict_set_str(vm, D(), kmod, mn);
     }
   }
+  // ③ __set_name__：本类字典中定义了 __set_name__ 的值按字典序回调（CPython type_new_set_names 同型）。
+  //    只扫本类字典（继承来的不补调）；回调可任意分配/改类字典——先快照名字并把值挂根。
+  {
+    Str* ksn = pyl_str_c(vm, "__set_name__");
+    PinGuard pcd(vm, v_ptrv(D()));  // 类字典可搬：快照期间每次按根槽重取
+    std::vector<Value> names;
+    std::vector<RootScope::Slot> vslots;
+    CxxGuard<std::vector<Value>> gnames(vm, &names);
+    CxxGuard<std::vector<RootScope::Slot>> gslots(vm, &vslots);
+    for (uint32_t i = 0;; i++) {
+      Dict* cd = (Dict*)v_ptr(pcd.get());
+      if (!cd->entries || i >= cd->esize) break;
+      Entry& e = cd->entries[i];
+      if (e.k == VAL_UNDEF || !v_is_ptr(e.v) || v_ptr(e.v)->tt != T_INSTANCE) continue;
+      Type* vt = ((Instance*)v_ptr(e.v))->type;
+      if (type_find_attr(vm, vt, ksn) == VAL_UNDEF) continue;  // 类字典非 generic：无重入
+      names.push_back(e.k);           // Str 非搬：名字指针跨回调稳定
+      vslots.push_back(scope.slot(e.v));  // 值可搬：回调前按根槽取现地址
+    }
+    for (size_t i = 0; i < names.size(); i++) {
+      Value val = scope.get(vslots[i]);  // 值可搬：按根槽取现地址
+      Value fn = type_find_attr(vm, ((Instance*)v_ptr(val))->type, ksn);
+      if (fn == VAL_UNDEF) continue;  // 快照后被改掉（防御）
+      PinGuard pv(vm, val), pf(vm, fn);
+      Value args[3] = {pv.get(), v_ptrv(t), names[i]};  // 显式传 self（不构造 T_BOUND）
+      pyl_call(vm, pf.get(), args, 3);  // 异常原样上抛（CPython 3.12 前口径）
+    }
+  }
   // ② __init_subclass__：沿新类的 MRO（跳过自身）取第一个自带者——隐式类方法，以 (cls, **kwds)调用
   {
     // 类语句经第 5 参传 kwds 字典
@@ -4212,6 +4254,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
     // 挂载发生在任何用户类建类之前，类侧 per-MRO 判定首算即见
     {
       static const struct { const char* name; NativeFn fn; } ON[] = {
+          {"__getattribute__", n_object_getattribute},
           {"__setattr__", n_object_setattr}, {"__delattr__", n_object_delattr}};
       for (auto& e : ON) {
         Native* on = (Native*)gc_alloc(*vm, T_NATIVE, sizeof(Native));

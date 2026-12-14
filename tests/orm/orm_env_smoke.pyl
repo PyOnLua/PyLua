@@ -1,0 +1,117 @@
+# ORM 运行环境冒烟：contextvars + asyncio 协程隔离 + threading 兼容面
+# 运行：build/pylua.exe tests/orm/orm_env_smoke.pyl
+
+import asyncio
+import contextvars
+import threading
+
+FAILS = []
+
+def check(name, cond):
+    if cond:
+        print("[PASS]", name)
+    else:
+        print("[FAIL]", name)
+        FAILS.append(name)
+
+def eq(name, got, want):
+    if got != want:
+        print("       got=", got, "want=", want)
+        check(name, False)
+    else:
+        check(name, True)
+
+# ---------------- contextvars 同步语义 ----------------
+print("== contextvars sync ==")
+var = contextvars.ContextVar("var", default="default")
+v2 = contextvars.ContextVar("v2")
+eq("default read", var.get(), "default")
+ok = True
+try:
+    v2.get()
+    ok = False
+except LookupError:
+    ok = True
+check("missing var raises LookupError", ok)
+tok = var.set("A")
+eq("set/get", var.get(), "A")
+var.reset(tok)
+eq("reset restores default", var.get(), "default")
+with var.set("B"):
+    eq("with token set", var.get(), "B")
+eq("with token exit restores", var.get(), "default")
+
+ctx = contextvars.copy_context()
+# Context.get 不查 ContextVar 的构造默认值（CPython 同：未 set 即返回传入默认）
+eq("copy captures empty mapping", ctx.get(var, "absent"), "absent")
+ctx.run(var.set, "ctx-value")
+eq("run sees set", ctx[var], "ctx-value")
+eq("current unaffected by copy", var.get(), "default")
+eq("copy did not leak", contextvars.copy_context().get(var, "absent"), "absent")
+
+# ---------------- asyncio Task 上下文隔离 ----------------
+print("== asyncio context isolation ==")
+
+async def worker(name, out):
+    var.set(name)
+    await asyncio.sleep(0)
+    out.append((name, var.get()))
+    await asyncio.sleep(0)
+    out.append((name, var.get()))
+
+async def main():
+    out = []
+    t1 = asyncio.create_task(worker("a", out), name="t1")
+    t2 = asyncio.create_task(worker("b", out), name="t2")
+    await asyncio.gather(t1, t2)
+    return out, t1.get_name(), t2.get_name()
+
+out, n1, n2 = asyncio.run(main())
+eq("task names", (n1, n2), ("t1", "t2"))
+vals_a = [v for n, v in out if n == "a"]
+vals_b = [v for n, v in out if n == "b"]
+eq("task a isolated", vals_a, ["a", "a"])
+eq("task b isolated", vals_b, ["b", "b"])
+eq("main context unaffected", var.get(), "default")
+
+# ---------------- asyncio 原语 ----------------
+print("== asyncio primitives ==")
+
+async def prims():
+    lock = asyncio.Lock()
+    order = []
+    async with lock:
+        order.append("locked")
+    eq("asyncio.Lock basic", order, ["locked"])
+
+    ev = asyncio.Event()
+    async def waiter():
+        await ev.wait()
+        return "woke"
+    t = asyncio.create_task(waiter())
+    await asyncio.sleep(0)
+    ev.set()
+    eq("asyncio.Event", await t, "woke")
+
+    q = asyncio.Queue()
+    await q.put(1)
+    await q.put(2)
+    eq("asyncio.Queue", (await q.get(), await q.get()), (1, 2))
+
+asyncio.run(prims())
+
+# ---------------- threading 兼容面 ----------------
+print("== threading placeholder ==")
+lock = threading.RLock()
+with lock:
+    check("threading.RLock context", lock._is_owned())
+loc = threading.local()
+loc.value = 1
+eq("threading.local attr", loc.value, 1)
+
+print("== env smoke summary ==")
+if FAILS:
+    print("FAILED:", FAILS)
+    import sys
+    sys.exit(1)
+print("ORM ENV SMOKE OK")

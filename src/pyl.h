@@ -266,13 +266,29 @@ struct Wrapper  { GCObject h; uint8_t kind; Value a, b, c, d; };
 // 缓存值是 GC 引用：gc_trav_type 挂根；旧代际的残留值只会延迟一次回收，不会造成 UAF。
 struct TypeAttrCacheEntry { Str* name; Value value; Type* owner; uint32_t epoch; };
 constexpr int TYPE_ATTR_CACHE_SLOTS = 8;
+// per-Type 描述符目标缓存（按 name 直接映射）：ORM 热路径经 IC 命中后直取
+// descr/get_fn（写路径另有 set_fn/del_fn），避免重复 MRO 查找。失效同 attr_cache：
+// vm.type_dict_epoch 一变全部作废；GC 只遍历当前代际的 Value（陈旧项可能是搬迁前地址，
+// 遍历会 UAF）。Type 非移动，条目本身不搬迁。
+struct DescrCacheEntry {
+  Str* name;      // 空槽 nullptr
+  Value descr;    // 描述符对象（T_INSTANCE）
+  Value get_fn;   // __get__ 目标（VAL_UNDEF=无）
+  Value set_fn;   // __set__ 目标（VAL_UNDEF=无）
+  Value del_fn;   // __delete__ 目标（VAL_UNDEF=无）
+  uint32_t epoch; // 填表时的 vm.type_dict_epoch
+  uint32_t kind;  // TF_HAS_GET/SET/DELETE 位（0=空槽）
+};
+constexpr int TYPE_DESCR_CACHE_SLOTS = 8;
 // meta：元类（vm_create 收尾统一置 type，脚本类建类时按基类推导；nullptr 只出现在 vm_create建立 type 对象之前的窗口）。
 struct Type     { GCObject h; Str* name; Dict* dict; Type** mro; Type* meta; Type** bases; Str* qualname;
                   uint16_t nmro; uint8_t prim_kind; uint8_t payload_kind; uint32_t tp_flags; uint32_t vm_flags; uint32_t nbases;
                   uint32_t mro_stamp; uint32_t mro_epoch; uint32_t hook_epoch;
                   uint32_t del_epoch;  // TF_HAS_DEL 专用代际（GC 预扫零分配刷新）
+                  uint32_t descr_epoch;  // TF_HAS_GET/SET/DELETE/SET_NAME 专用代际（属性协议惰性刷新）
                   List* subclasses_wrefs;
                   TypeAttrCacheEntry attr_cache[TYPE_ATTR_CACHE_SLOTS];
+                  DescrCacheEntry descr_cache[TYPE_DESCR_CACHE_SLOTS];
                   Shape* shape_root;  // 空布局根 shape（惰性建；属性名→槽位布局的转移起点）
 };
 // 构造点手清（gc_alloc 目前不保证清零；item 3 落地后仍是幂等保险）
@@ -285,6 +301,16 @@ inline void type_attr_cache_init(Type* t) {
   }
   t->shape_root = nullptr;
   t->del_epoch = 0;
+  t->descr_epoch = 0;
+  for (int i = 0; i < TYPE_DESCR_CACHE_SLOTS; i++) {
+    t->descr_cache[i].name = nullptr;
+    t->descr_cache[i].descr = VAL_UNDEF;
+    t->descr_cache[i].get_fn = VAL_UNDEF;
+    t->descr_cache[i].set_fn = VAL_UNDEF;
+    t->descr_cache[i].del_fn = VAL_UNDEF;
+    t->descr_cache[i].epoch = 0;
+    t->descr_cache[i].kind = 0;
+  }
 }
 // CPython Py_TPFLAGS 位值（Include/object.h 3.15.2 逐条对抄；仅取有观察面/判定面的）
 enum PyTypeFlagsC : uint32_t {
@@ -298,6 +324,11 @@ enum VMTypeFlags : uint32_t {
   TF_CUSTOM_SETATTR = 2,  // MRO 里有 object 之外的 __setattr__（按 hook_epoch 缓存）
   TF_CUSTOM_DELATTR = 4,  // MRO 里有 object 之外的 __delattr__（按 hook_epoch 缓存）
   TF_HAS_DEL        = 8,  // MRO 里有 object 之外的 __del__（GC 终结候选快判；按 hook_epoch 缓存）
+  // 描述符能力（值对象类型侧：该类型的实例可否作为描述符）：按 descr_epoch 随类字典变更惰性重算。
+  TF_HAS_GET        = 1u << 4,  // MRO 里有 __get__
+  TF_HAS_SET        = 1u << 5,  // MRO 里有 __set__（数据描述符）
+  TF_HAS_DELETE     = 1u << 6,  // MRO 里有 __delete__（数据描述符）
+  TF_HAS_SET_NAME   = 1u << 7,  // MRO 里有 __set_name__
 };
 // 实例扩展块：内建载荷 / 宿主绑定字段。普通脚本实例不分配（惰性建，指针在 Instance::ext）。
 // 独立于对象本体分配（非 GC 对象）；payload/host_type 由 gc_trav_instance
@@ -1417,6 +1448,15 @@ bool     pyl_type_has_finalizer(VM& vm, Type* t);  // MRO 上有 __del__（GC �
 // property/classmethod/staticmethod 形态判定（真类型化轮）：T_WRAPPER 或三类型的脚本子类
 // 实例（载荷 Wrapper）——类属性分派/属性写 IC 放行按此归一
 bool     pyl_is_descr_obj(VM& vm, Value v);
+// 通用描述符能力位（TF_HAS_GET/SET/DELETE）：T_WRAPPER 原生三件套 + 脚本类实例按其类型标志；
+// 非描述符返回 0。属性读/写/删路径共用（property 子类实例由 descr_as_wrapper 归一后仍走旧特判）。
+uint32_t pyl_descr_kind(VM& vm, Value v);
+// 取/填 (owner type, name) 的描述符目标缓存：脚本描述符返回 true 并给出 descr/get_fn/kind 位；
+// 非描述符/原生三件套（P4 前仍走旧特判）返回 false。缓存按 vm.type_dict_epoch 失效。
+bool     pyl_descr_cache_get(VM& vm, Type* t, Str* name, Value* descr, Value* get_fn,
+                             Value* set_fn, Value* del_fn, uint32_t* kind);
+// 已取得 __set__ 目标的数据描述符写（SETFIELD kind13 热路径；异常原样上抛）
+void     pyl_descr_set_call_fn(VM& vm, Value descr, Value fn, Value obj, Value v);
 // 三描述符构造（prim_type_call PK_PROPERTY/PK_CLASSMETHOD/PK_STATICMETHOD 承接；pk 取 PrimKind）
 Value    pyl_descr_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw, uint8_t pk);
 int      pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw);  // IC 消费：1=方法 2=值 3=慢路径（自身不重入）
@@ -1440,6 +1480,8 @@ Value    pyl_len_val(VM& vm, uint64_t n);        // 长度 → 值：≤ INT64_M
 
 Value pyl_getattr(VM& vm, Value obj, Str* name);          // 含方法绑定/property
 Value pyl_getattr(VM& vm, Value obj, Str* name, uint32_t dst);  // B 轨
+// object.__getattribute__(obj, name) 默认语义：完整描述符协议，但不回落 __getattr__
+Value pyl_getattr_default(VM& vm, Value obj, Str* name);
 // 全吞读取（??. / getattr 三参）：命中返回 true 并写 *out
 bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out);
 bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out);

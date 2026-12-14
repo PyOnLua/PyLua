@@ -1,0 +1,127 @@
+# 通用描述符协议（__get__/__set__/__delete__/__set_name__）冒烟（确定性输出）
+class ND:
+    def __get__(self, obj, owner):
+        return 'nd-class' if obj is None else 'nd-' + obj.tag
+    def __set_name__(self, owner, name):
+        print('set_name', owner.__name__, name)
+
+class DD:
+    def __get__(self, obj, owner):
+        return 'dd-class' if obj is None else obj.val
+    def __set__(self, obj, v):
+        obj.val = v * 2
+    def __delete__(self, obj):
+        obj.val = -1
+
+class Base:
+    nd = ND()
+    dd = DD()
+
+class C(Base):
+    tag = 'c'
+    def __init__(self):
+        self.val = 1
+
+c = C()
+print(c.dd)
+c.dd = 5
+print(c.val)
+print(c.nd)
+c.__dict__['nd'] = 'shadow'
+print(c.nd)
+print(C.nd)
+print(C.dd)
+del c.dd
+print(c.val)
+print(getattr(c, 'missing', 'default'))
+
+class Raise:
+    def __get__(self, obj, owner):
+        raise AttributeError('nope')
+
+class F2:
+    x = Raise()
+    def __getattr__(self, name):
+        return 'fb-' + name
+
+print(F2().x)
+
+class NData:
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        return 'hooked'
+    def __set__(self, obj, v):
+        obj.seen = v
+
+class N:
+    x = NData()
+    def __init__(self):
+        self.seen = None
+
+n = N()
+n.x = 9
+print(n.seen, n.x)
+
+# 类访问与 super
+class SB:
+    d = DD()
+    def __init__(self):
+        self.val = 7
+class SC(SB):
+    d = DD()
+    def read(self):
+        return super().d
+print(SC().read())
+
+# type() 建类同样执行 __set_name__
+set_name_log = []
+class SN:
+    def __set_name__(self, owner, name):
+        set_name_log.append(name)
+def init_self(self):
+    self.x = 0
+Made = type('Made', (), {'a': SN(), 'b': SN(), '__init__': init_self})
+print(set_name_log)
+
+# functools.cached_property（非数据描述符 + __set_name__ + 实例字典遮蔽）
+import functools
+class CP:
+    def __init__(self):
+        self.calls = 0
+    @functools.cached_property
+    def value(self):
+        self.calls += 1
+        return 42
+
+c = CP()
+print(c.value, c.value, c.calls, c.__dict__['value'], CP.value.attrname)
+
+# typing 注解面（SQLAlchemy 2.0 声明式依赖）
+import typing
+class Typed:
+    id: typing.List[int]
+    name: str
+
+h = typing.get_type_hints(Typed)
+print(h['name'], typing.get_origin(h['id']), typing.get_args(h['id']))
+print(typing.get_origin(typing.Annotated[int, 'm']))
+
+# object.__getattribute__：默认语义（描述符生效、不回落 __getattr__）
+class OG:
+    d = DD()
+    def __init__(self):
+        self.val = 3
+    def __getattr__(self, name):
+        return 'hook:' + name
+
+og = OG()
+print(object.__getattribute__(og, 'd'))
+try:
+    object.__getattribute__(og, 'missing')
+    print('unreachable')
+except AttributeError:
+    print('oga-missing')
+print(og.missing)
+
+

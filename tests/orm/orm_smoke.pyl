@@ -1,0 +1,367 @@
+# ORM 协议级冒烟（mini-ORM：SQLAlchemy 风格声明式 + Django 风格 Manager/QuerySet）
+# 运行：build/pylua.exe tests/orm/orm_smoke.pyl
+# 覆盖：通用描述符 __get__/__set__/__delete__/__set_name__、类访问、super、实例 __dict__ 契约、
+#       __getattr__ 回落、weakref 身份映射、异常 from 链、object.__setattr__ 绕过自定义钩子。
+# 退出码：0=全部通过；1=有 FAIL（输出缺口清单）。
+
+import gc
+import sys
+import weakref
+
+FAILS = []
+
+def check(name, cond):
+    if cond:
+        print("[PASS]", name)
+    else:
+        print("[FAIL]", name)
+        FAILS.append(name)
+
+def eq(name, got, want):
+    ok = got == want
+    if not ok:
+        print("       got=", got, "want=", want)
+    check(name, ok)
+
+# ---------------- 1. SQLAlchemy 风格 InstrumentedAttribute ----------------
+print("== declarative model ==")
+
+class InstrumentedAttribute:
+    def __init__(self, key, default=None):
+        self.key = key
+        self.default = default
+        self.name = None
+        self.owner = None
+    def __set_name__(self, owner, name):
+        self.name = name
+        self.owner = owner
+        if "_columns" not in owner.__dict__:
+            owner._columns = []
+        owner._columns.append(name)
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        return obj._data.get(self.key, self.default)
+    def __set__(self, obj, value):
+        obj._data[self.key] = value
+        obj._dirty = True
+    def __delete__(self, obj):
+        obj._data.pop(self.key, None)
+        obj._dirty = True
+
+class Model:
+    _columns = []
+    def __init_subclass__(cls, **kw):
+        super().__init_subclass__(**kw)
+        if "_columns" not in cls.__dict__:
+            cls._columns = []
+    def __init__(self, **kw):
+        object.__setattr__(self, "_data", {})
+        object.__setattr__(self, "_dirty", False)
+        for k in kw:
+            setattr(self, k, kw[k])
+    def save(self):
+        object.__setattr__(self, "_dirty", False)
+
+class User(Model):
+    id: int = InstrumentedAttribute("id", 0)
+    name: str = InstrumentedAttribute("name", "")
+
+eq("class access returns descriptor", User.id.key, "id")
+eq("class access descriptor owner", User.id.owner, User)
+eq("__set_name__ collected columns", User._columns, ["id", "name"])
+
+u = User()
+eq("default read through descriptor", u.id, 0)
+u.id = 7
+u.name = "alice"
+eq("descriptor write/read", (u.id, u.name), (7, "alice"))
+eq("descriptor bypasses instance __dict__", "id" not in u.__dict__, True)
+eq("descriptor storage", u._data, {"id": 7, "name": "alice"})
+check("dirty flag via __set__", u._dirty)
+
+d0 = u.__dict__
+u.extra = 123
+check("__dict__ identity stable", d0 is u.__dict__)
+eq("dynamic attr visible in __dict__", u.__dict__["extra"], 123)
+u.__dict__["extra"] = 456
+eq("direct __dict__ write visible", u.extra, 456)
+
+del u.id
+eq("__delete__", u.id, 0)
+check("__delete__ marks dirty", u._dirty)
+
+# 继承：子类新增描述符，父类不受影响
+class Admin(User):
+    level = InstrumentedAttribute("level", 1)
+
+eq("subclass columns", Admin._columns, ["level"])
+eq("parent columns unchanged", User._columns, ["id", "name"])
+a = Admin()
+a.name = "root"
+eq("inherited descriptor", a.name, "root")
+eq("subclass descriptor", a.level, 1)
+
+# ---------------- 2. Django 风格 Manager / QuerySet ----------------
+print("== django-style manager ==")
+
+class QuerySet:
+    def __init__(self, rows, model):
+        self.rows = rows
+        self.model = model
+    def filter(self, **kw):
+        out = []
+        for r in self.rows:
+            ok = True
+            for k in kw:
+                if getattr(r, k) != kw[k]:
+                    ok = False
+            if ok:
+                out.append(r)
+        return QuerySet(out, self.model)
+    def get(self, **kw):
+        qs = self.filter(**kw)
+        if len(qs.rows) != 1:
+            raise LookupError("expected exactly one row")
+        return qs.rows[0]
+    def __iter__(self):
+        return iter(self.rows)
+
+class Manager:
+    def __get__(self, instance, owner):
+        if instance is not None:
+            raise AttributeError("Manager is not accessible on instances")
+        self.model = owner
+        return self
+
+class ModelBase(type):
+    def __new__(mcls, name, bases, ns):
+        cls = type.__new__(mcls, name, bases, ns)
+        cls._table = name.lower()
+        return cls
+
+class DModel(metaclass=ModelBase):
+    objects = Manager()
+    def __init__(self, **kw):
+        self._data = {}
+        for k in kw:
+            setattr(self, k, kw[k])
+
+class DUser(DModel):
+    name = InstrumentedAttribute("name", "")
+    age = InstrumentedAttribute("age", 0)
+
+rows = [DUser(name="a", age=1), DUser(name="b", age=2), DUser(name="a", age=3)]
+eq("metaclass table", DUser._table, "duser")
+qs = QuerySet(rows, DUser)
+eq("manager class attr", DUser.objects.model, DUser)
+ok = True
+try:
+    DUser(name="x").objects
+    ok = False
+except AttributeError:
+    ok = True
+check("manager rejects instance access", ok)
+eq("queryset filter", [r.age for r in qs.filter(name="a")], [1, 3])
+eq("queryset get", qs.get(age=2).name, "b")
+ok = True
+try:
+    qs.get(name="zzz")
+    ok = False
+except LookupError:
+    ok = True
+check("queryset get raises LookupError", ok)
+
+# ---------------- 3. cached_property（非数据描述符 + __set_name__）----------------
+print("== cached_property ==")
+
+class cached_property:
+    def __init__(self, func):
+        self.func = func
+        self.attrname = None
+        self.calls = 0
+    def __set_name__(self, owner, name):
+        self.attrname = name
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        if self.attrname in obj.__dict__:
+            return obj.__dict__[self.attrname]
+        val = self.func(obj)
+        obj.__dict__[self.attrname] = val
+        return val
+
+class Stats:
+    def __init__(self):
+        self.n = 0
+    @cached_property
+    def total(self):
+        self.n = self.n + 1
+        return self.n * 10
+
+s = Stats()
+eq("cached first", s.total, 10)
+eq("cached second", s.total, 10)
+eq("cached func called once", s.n, 1)
+eq("cache lands in __dict__", s.__dict__["total"], 10)
+
+# ---------------- 4. __getattr__ 回落与三参 getattr ----------------
+print("== __getattr__ fallback ==")
+
+class ProxyField:
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        raise AttributeError("lazy miss")
+
+class WithFallback:
+    field = ProxyField()
+    def __getattr__(self, name):
+        return "fallback:" + name
+
+w = WithFallback()
+eq("__get__ AttributeError falls to __getattr__", w.field, "fallback:field")
+eq("getattr default", getattr(w, "field", "default"), "fallback:field")
+eq("hasattr true via fallback", hasattr(w, "field"), True)
+
+# super() 访问描述符
+class SuperBase:
+    field = InstrumentedAttribute("field", "base")
+    def __init__(self):
+        self._data = {"field": "mine"}
+        self._dirty = False
+class SuperChild(SuperBase):
+    field = InstrumentedAttribute("field", "child")
+    def read_super_field(self):
+        return super().field
+
+sc = SuperChild()
+eq("super descriptor", sc.read_super_field(), "mine")
+
+# ---------------- 5. weakref 身份映射 ----------------
+print("== identity map ==")
+
+class Session:
+    def __init__(self):
+        self.identity = weakref.WeakValueDictionary()
+        self.dirty = []
+    def add(self, key, obj):
+        self.identity[key] = obj
+    def get(self, key):
+        return self.identity.get(key)
+
+sess = Session()
+obj = User()
+sess.add(1, obj)
+check("identity map hit", sess.get(1) is obj)
+del obj
+gc.collect()
+eq("identity map cleared after collection", sess.get(1), None)
+
+# ---------------- 6. 异常 from 链（ORM 包装样板）----------------
+print("== exception chaining ==")
+
+class DBAPIError(Exception):
+    pass
+class ORMError(Exception):
+    pass
+
+caught = None
+try:
+    try:
+        raise DBAPIError("db down")
+    except DBAPIError as e:
+        raise ORMError("wrapped") from e
+except ORMError as e:
+    caught = e
+check("raise from sets __cause__", isinstance(caught.__cause__, DBAPIError))
+eq("exception args", (caught.args[0] if caught and len(caught.args) else None), "wrapped")
+
+# ---------------- 7. object.__setattr__ 绕过自定义钩子但执行描述符 ----------------
+print("== object.__setattr__ ==")
+
+class Guarded(User):
+    def __setattr__(self, name, value):
+        if name.startswith("_"):
+            object.__setattr__(self, name, value)
+        else:
+            super().__setattr__(name, value)
+
+g = Guarded()
+g.name = "via-hook"
+eq("custom hook forwards to descriptor", g.name, "via-hook")
+object.__setattr__(g, "name", "direct")
+eq("object.__setattr__ invokes __set__", g.name, "direct")
+object.__delattr__(g, "name")
+eq("object.__delattr__ invokes __delete__", g.name, "")
+
+# ---------------- 8. 类字典动态增删描述符（epoch 失效）----------------
+print("== dynamic class dict ==")
+
+class Dyn:
+    def __init__(self):
+        self._data = {}
+        self._dirty = False
+
+d = Dyn()
+eq("missing before attach", getattr(d, "x", "miss"), "miss")
+Dyn.x = InstrumentedAttribute("x", "dyn-default")
+eq("descriptor attached later", d.x, "dyn-default")
+d.x = "v"
+eq("late descriptor set", d.x, "v")
+del Dyn.x
+eq("descriptor removed", getattr(d, "x", "miss"), "miss")
+
+# ---------------- 9. type() 建类与 __init_subclass__ 关键字 ----------------
+print("== class factory / init_subclass ==")
+
+def made_init(self):
+    self._data = {}
+    self._dirty = False
+
+Made = type("Made", (), {"col": InstrumentedAttribute("col", "made-default"),
+                         "__init__": made_init})
+m = Made()
+eq("type() runs __set_name__", Made.col.name, "col")
+eq("type() descriptor read", m.col, "made-default")
+
+seen_sub = []
+class KwBase:
+    def __init_subclass__(cls, **kw):
+        seen_sub.append((cls.__name__, kw.get("flag")))
+class KwChild(KwBase, flag=7):
+    pass
+eq("__init_subclass__ kwargs", seen_sub, [("KwChild", 7)])
+
+# ---------------- 10. functools.cached_property 与 typing 注解面 ----------------
+print("== stdlib integration ==")
+
+import functools
+class FC:
+    def __init__(self):
+        self.calls = 0
+    @functools.cached_property
+    def value(self):
+        self.calls += 1
+        return 5
+fc = FC()
+eq("functools.cached_property first", fc.value, 5)
+eq("functools.cached_property cached", (fc.value, fc.calls), (5, 1))
+eq("functools.cached_property set_name", FC.value.attrname, "value")
+
+import typing
+class Typed:
+    id: typing.List[int]
+    name: str
+hints = typing.get_type_hints(Typed)
+eq("get_type_hints name", hints["name"], str)
+eq("get_type_hints origin", typing.get_origin(hints["id"]), list)
+eq("get_type_hints args", typing.get_args(hints["id"]), (int,))
+eq("Annotated origin", typing.get_origin(typing.Annotated[int, "m"]), typing.Annotated)
+
+# ---------------- 汇总 ----------------
+print("== orm smoke summary ==")
+print("checks:", "all pass" if not FAILS else ("FAILED: " + str(FAILS)))
+if FAILS:
+    sys.exit(1)
+print("ORM SMOKE OK")

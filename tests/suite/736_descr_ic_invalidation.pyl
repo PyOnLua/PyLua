@@ -1,0 +1,145 @@
+# 描述符 IC（kind12/Type.descr_cache）失效语义（确定性输出）
+class D:
+    def __init__(self, v):
+        self.v = v
+    def __get__(self, obj, owner):
+        return self.v
+
+class C:
+    x = D("one")
+
+c = C()
+acc = None
+for i in range(2000):
+    acc = c.x
+print(acc)
+
+D.__get__ = lambda self, obj, owner: self.v + "-new"
+print(c.x)
+
+class D2:
+    def __get__(self, obj, owner):
+        return "replaced"
+
+C.x = D2()
+print(c.x)
+
+class P:
+    def __get__(self, obj, owner):
+        return "prop"
+
+class S:
+    p = P()
+
+s = S()
+for i in range(2000):
+    acc = s.p
+print(acc)
+s.__dict__["p"] = "shadow"
+print(s.p)
+del s.__dict__["p"]
+print(s.p)
+
+class R:
+    def __get__(self, obj, owner):
+        raise AttributeError("nope")
+
+class G:
+    r = R()
+    def __getattr__(self, name):
+        return "ga:" + name
+
+g = G()
+for i in range(2000):
+    acc = g.r
+print(acc)
+
+class BaseD:
+    def __get__(self, obj, owner):
+        return "base"
+
+class Base:
+    y = BaseD()
+
+class Sub(Base):
+    pass
+
+sub = Sub()
+for i in range(2000):
+    acc = sub.y
+print(acc)
+Base.y = D("base2")
+print(sub.y)
+
+# 数据描述符写后读仍走 __set__ 存的值
+class W:
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        return obj._v
+    def __set__(self, obj, v):
+        obj._v = v * 2
+
+class WC:
+    w = W()
+
+wc = WC()
+wc.w = 5
+print(wc.w, wc._v)
+print(WC.w.__class__ is W)
+
+# 写路径 kind13：__set__ 变更 / 类属性替换 / 后挂自定义 __setattr__ / 删除描述符
+class SW:
+    def __get__(self, obj, owner):
+        return obj._v
+    def __set__(self, obj, v):
+        obj._v = v + 1
+
+class SC:
+    sw = SW()
+    def __init__(self):
+        self._v = 0
+
+sc = SC()
+for i in range(2000):
+    sc.sw = i
+print(sc._v)
+
+SW.__set__ = lambda self, obj, v: setattr(obj, "_v", v + 100)
+sc.sw = 5
+print(sc._v)
+
+class SW2:
+    def __get__(self, obj, owner):
+        return "g2"
+    def __set__(self, obj, v):
+        obj._s2 = v
+
+SC.sw = SW2()
+sc.sw = 7
+print(sc._s2)
+
+def hooked(self, n, v):
+    object.__setattr__(self, "_hooked", (n, v))
+
+SC.__setattr__ = hooked
+sc.sw = 9
+print(sc._hooked)
+
+class DW:
+    def __get__(self, obj, owner):
+        return "dw"
+    def __set__(self, obj, v):
+        obj._dw = v
+
+class DC:
+    dw = DW()
+
+dc = DC()
+for i in range(2000):
+    dc.dw = i
+print(dc._dw)
+del DC.dw
+dc.dw = 5
+print(dc.__dict__["dw"])
+

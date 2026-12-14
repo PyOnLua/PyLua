@@ -213,3 +213,44 @@ class _Dispatch:
 def singledispatch(func):
     """泛型多分派（CLOS→Python 化身）：沿 MRO 与 ABC 虚拟子类回退。"""
     return _Dispatch(func)
+
+
+# ---- cached_property（CPython 3.8+ 同形；依赖通用描述符协议 + __set_name__）----
+_NOT_FOUND = object()
+
+
+class cached_property:
+    """把方法结果缓存进实例 __dict__ 的非数据描述符（首次访问后实例字典遮蔽）。"""
+    def __init__(self, func):
+        self.func = func
+        self.attrname = None
+        self.__doc__ = getattr(func, '__doc__', None)
+
+    def __set_name__(self, owner, name):
+        if self.attrname is None:
+            self.attrname = name
+        elif name != self.attrname:
+            raise TypeError(
+                'Cannot assign the same cached_property to two different names '
+                '(%r and %r).' % (self.attrname, name))
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return self
+        if self.attrname is None:
+            raise TypeError(
+                'Cannot use cached_property instance without calling __set_name__ on it.')
+        try:
+            cache = instance.__dict__
+        except AttributeError:
+            raise TypeError(
+                'No __dict__ found on type %r' % (type(instance).__name__,))
+        val = cache.get(self.attrname, _NOT_FOUND)
+        if val is _NOT_FOUND:
+            val = self.func(instance)
+            cache[self.attrname] = val
+        return val
+
+    def __repr__(self):
+        return '<cached_property %r>' % (getattr(self.func, '__name__', self.func),)
+

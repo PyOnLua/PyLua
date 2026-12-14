@@ -53,6 +53,77 @@ NotSupportedError = dbapi.NotSupportedError
 PARSE_DECLTYPES = 1
 PARSE_COLNAMES = 2
 
+# ---- 适配器注册（CPython register_adapter 的脚本层等价）----
+# 参数进原生层前按“精确类型”查表转换；默认适配 datetime 族（CPython sqlite3 同）。
+_adapters = {}
+
+
+def register_adapter(type_, adapter):
+    if not callable(adapter):
+        raise TypeError('adapter must be callable')
+    _adapters[type_] = adapter
+
+
+def _adapt_date(v):
+    return v.isoformat()
+
+
+def _adapt_datetime(v):
+    return v.isoformat(' ')
+
+
+def _adapt_time(v):
+    return v.isoformat()
+
+
+register_adapter(_datetime.date, _adapt_date)
+register_adapter(_datetime.datetime, _adapt_datetime)
+register_adapter(_datetime.time, _adapt_time)
+
+# ---- 回调异常回溯开关（UDF 未实现前仅保存标志；接口形状对齐 CPython）----
+_callback_tracebacks = False
+
+
+def enable_callback_tracebacks(flag):
+    global _callback_tracebacks
+    _callback_tracebacks = bool(flag)
+
+
+# ---- SQL 完整性判定（sqlite3_complete 的脚本近似：字符串/注释感知）----
+def complete_statement(sql):
+    if not isinstance(sql, str):
+        raise TypeError('complete_statement() argument must be str, not ' + type(sql).__name__)
+    i = 0
+    n = len(sql)
+    last = ''
+    while i < n:
+        c = sql[i]
+        if c == "'" or c == '"':
+            q = c
+            i += 1
+            while i < n:
+                if sql[i] == q:
+                    if i + 1 < n and sql[i + 1] == q:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            last = q
+            continue
+        if c == '-' and i + 1 < n and sql[i + 1] == '-':
+            j = sql.find('\n', i + 2)
+            i = n if j < 0 else j + 1
+            continue
+        if c == '/' and i + 1 < n and sql[i + 1] == '*':
+            j = sql.find('*/', i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        if not c.isspace():
+            last = c
+        i += 1
+    return last == ';'
+
 # ---- 事务控制 ----
 LEGACY_TRANSACTION_CONTROL = -1
 
@@ -183,6 +254,9 @@ class Transaction(dbapi.ext.TransactionBase):
 # 参数规范化：bool → int；bytearray/memoryview → bytes；dict 逐值处理
 # ============================================================================
 def _norm_value(v):
+    ad = _adapters.get(type(v))
+    if ad is not None:
+        v = ad(v)
     if isinstance(v, bool):
         return int(v)
     t = type(v)
@@ -437,6 +511,30 @@ class Connection(dbapi.ConnectionBase):
     def isolation_level(self, value):
         self._check_open()
         self._isolation_level = _normalize_isolation(value)
+
+    # CPython 3.12+：autocommit 三态（True / False / LEGACY_TRANSACTION_CONTROL）。
+    # 切出 False（PEP 249 模式）前提交当前事务；切入 False 立即开事务。
+    @property
+    def autocommit(self):
+        self._check_open()
+        return self._autocommit
+
+    @autocommit.setter
+    def autocommit(self, value):
+        self._check_open()
+        if value is not True and value is not False and value != LEGACY_TRANSACTION_CONTROL:
+            raise ValueError(
+                'autocommit must be True, False, or sqlite3.LEGACY_TRANSACTION_CONTROL')
+        old = self._autocommit
+        if value == old:
+            return
+        # CPython 3.12 语义：切到 True 隐式提交待决事务；切到 False 隐式开启新事务；
+        # 切到 LEGACY_TRANSACTION_CONTROL 不改变当前事务。
+        if value is True and self.in_transaction:
+            self._db.exec('COMMIT')
+        self._autocommit = value
+        if value is False and self._db.autocommit():
+            self._db.exec('BEGIN')
 
     @property
     def in_transaction(self):

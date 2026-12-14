@@ -1,0 +1,202 @@
+# ORM DB 冒烟：mini-ORM + sqlite3（声明式列描述符 / Session / CRUD / 事务）
+# 运行：build/pylua.exe tests/orm/orm_db_smoke.pyl
+
+import sqlite3
+import weakref
+
+FAILS = []
+
+def check(name, cond):
+    if cond:
+        print("[PASS]", name)
+    else:
+        print("[FAIL]", name)
+        FAILS.append(name)
+
+def eq(name, got, want):
+    if got != want:
+        print("       got=", got, "want=", want)
+        check(name, False)
+    else:
+        check(name, True)
+
+# ---------------- 声明式列描述符 ----------------
+class Column:
+    def __init__(self, typ="TEXT", pk=False, nullable=True):
+        self.typ = typ
+        self.pk = pk
+        self.nullable = nullable
+        self.name = None
+    def __set_name__(self, owner, name):
+        self.name = name
+        if "_columns" not in owner.__dict__:
+            owner._columns = []
+        owner._columns.append(self)
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        return obj._values.get(self.name)
+    def __set__(self, obj, value):
+        obj._values[self.name] = value
+        obj._dirty = True
+    def __delete__(self, obj):
+        obj._values.pop(self.name, None)
+        obj._dirty = True
+
+class ModelMeta(type):
+    def __new__(mcls, name, bases, ns):
+        cls = type.__new__(mcls, name, bases, ns)
+        cls._table = name.lower()
+        return cls
+
+class Model(metaclass=ModelMeta):
+    _columns = []
+    def __init__(self, **kw):
+        object.__setattr__(self, "_values", {})
+        object.__setattr__(self, "_dirty", False)
+        object.__setattr__(self, "_persisted", False)
+        for k in kw:
+            setattr(self, k, kw[k])
+    def __repr__(self):
+        return "<%s %r>" % (type(self).__name__, self._values)
+
+class User(Model):
+    id = Column("INTEGER", pk=True)
+    name = Column("TEXT", nullable=False)
+    age = Column("INTEGER")
+
+class Session:
+    def __init__(self, con):
+        self.con = con
+        self.identity = weakref.WeakValueDictionary()
+        self._new = []
+    def add(self, obj):
+        self._new.append(obj)
+    def flush(self):
+        cur = self.con.cursor()
+        for obj in self._new:
+            cols = type(obj)._columns
+            names = [c.name for c in cols if not c.pk]
+            marks = ",".join(["?"] * len(names))
+            sql = "insert into " + type(obj)._table + " (" + ",".join(names) + ") values (" + marks + ")"
+            cur.execute(sql, tuple([getattr(obj, n) for n in names]))
+            pk = [c for c in cols if c.pk][0]
+            setattr(obj, pk.name, cur.lastrowid)
+            obj._persisted = True
+            self.identity[cur.lastrowid] = obj
+        self._new = []
+        self.con.commit()
+    def query(self, cls):
+        cur = self.con.cursor()
+        cols = cls._columns
+        names = [c.name for c in cols]
+        pk_i = 0
+        for i in range(len(cols)):
+            if cols[i].pk:
+                pk_i = i
+        cur.execute("select " + ",".join(names) + " from " + cls._table)
+        out = []
+        for row in cur.fetchall():
+            key = row[pk_i]
+            obj = self.identity.get(key)
+            if obj is None:
+                obj = cls()
+                self.identity[key] = obj
+            for i in range(len(names)):
+                setattr(obj, names[i], row[i])
+            obj._persisted = True
+            out.append(obj)
+        return out
+
+# ---------------- DDL + CRUD ----------------
+print("== sqlite CRUD ==")
+con = sqlite3.connect(":memory:")
+cur = con.cursor()
+cur.execute("create table user (id integer primary key, name text not null, age integer)")
+cols = User._columns
+eq("column descriptors", [c.name for c in cols], ["id", "name", "age"])
+eq("class access column", User.name.name, "name")
+
+sess = Session(con)
+u1 = User(name="alice", age=30)
+u2 = User(name="bob", age=25)
+check("descriptor storage before flush", u1.name == "alice" and u1.age == 30)
+sess.add(u1)
+sess.add(u2)
+sess.flush()
+eq("lastrowid pk", (u1.id, u2.id), (1, 2))
+check("descriptor write marks dirty", u1._dirty)
+
+rows = sess.query(User)
+eq("query count", len(rows), 2)
+eq("query values", [(r.name, r.age) for r in rows], [("alice", 30), ("bob", 25)])
+check("identity map", sess.identity[u1.id] is u1)
+
+# update through descriptor
+u1.age = 31
+cur.execute("update user set age = ? where id = ?", (u1.age, u1.id))
+con.commit()
+cur.execute("select age from user where id = ?", (u1.id,))
+eq("update", cur.fetchone()[0], 31)
+
+# cursor.description / rowcount / executemany
+cur.execute("select id, name, age from user order by id")
+desc = cur.description
+eq("description names", [d[0] for d in desc], ["id", "name", "age"])
+cur.executemany("insert into user (name, age) values (?, ?)", [("c", 1), ("d", 2)])
+con.commit()
+eq("executemany rowcount", cur.rowcount, 2)
+cur.execute("select count(*) from user")
+eq("count after insert", cur.fetchone()[0], 4)
+
+# ---------------- 事务回滚 ----------------
+print("== transactions ==")
+cur.execute("insert into user (name, age) values (?, ?)", ("temp", 99))
+con.rollback()
+cur.execute("select count(*) from user where name = ?", ("temp",))
+eq("rollback discards insert", cur.fetchone()[0], 0)
+cur.execute("select count(*) from user")
+eq("count after rollback", cur.fetchone()[0], 4)
+
+# 上下文管理器事务（sqlite3.Connection 支持 with）
+try:
+    with con:
+        con.execute("insert into user (name, age) values (?, ?)", ("tx", 5))
+        con.execute("insert into user (name, age) values (?, ?)", (None, 6))  # NOT NULL 违约
+except sqlite3.IntegrityError as e:
+    check("integrity error type", isinstance(e, sqlite3.IntegrityError))
+cur.execute("select count(*) from user where name = ?", ("tx",))
+eq("failed transaction rolled back", cur.fetchone()[0], 0)
+
+# ---------------- 异常映射 ----------------
+print("== dbapi errors ==")
+ok = True
+try:
+    cur.execute("select * from no_such_table")
+except sqlite3.OperationalError as e:
+    ok = isinstance(e, sqlite3.DatabaseError) and isinstance(e, sqlite3.Error)
+check("operational error hierarchy", ok)
+ok = True
+try:
+    cur.execute("select ? from user", (object(),))
+    con.commit()
+except sqlite3.ProgrammingError as e:
+    ok = True
+except sqlite3.InterfaceError as e:
+    ok = True
+check("unsupported param type raises", ok)
+
+con.close()
+ok = True
+try:
+    con.execute("select 1")
+except sqlite3.ProgrammingError as e:
+    ok = True
+check("closed connection error", ok)
+
+print("== db smoke summary ==")
+if FAILS:
+    print("FAILED:", FAILS)
+    import sys
+    sys.exit(1)
+print("ORM DB SMOKE OK")

@@ -1,0 +1,36 @@
+# sqlite3 ORM 支撑面：默认 datetime 适配 / register_adapter / autocommit / complete_statement
+import sqlite3
+import datetime
+
+con = sqlite3.connect(":memory:")
+cur = con.cursor()
+cur.execute("create table t (d text, dt text, x text)")
+d = datetime.date(2026, 12, 14)
+dt = datetime.datetime(2026, 12, 14, 10, 30, 0)
+cur.execute("insert into t values (?, ?, ?)", (d, dt, "v"))
+cur.execute("select d, dt, x from t")
+print(cur.fetchone())
+
+class Point:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+sqlite3.register_adapter(Point, lambda p: "%d,%d" % (p.x, p.y))
+cur.execute("insert into t values (?, ?, ?)", (Point(1, 2), "b", "c"))
+cur.execute("select d from t where d = ?", ("1,2",))
+print(cur.fetchone()[0])
+
+print(con.autocommit)
+con.autocommit = True
+print(con.autocommit, con.in_transaction)
+con.autocommit = False
+print(con.autocommit, con.in_transaction)
+con.commit()
+print(con.in_transaction)
+
+print(sqlite3.complete_statement("select 1;"))
+print(sqlite3.complete_statement("select 1"))
+print(sqlite3.complete_statement("select ';';"))
+print(sqlite3.complete_statement("-- c;\nselect 1;"))
+print(sqlite3.complete_statement("/* ; */ select 1;"))

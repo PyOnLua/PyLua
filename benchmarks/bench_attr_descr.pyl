@@ -1,0 +1,66 @@
+# bench_attr_descr.pyl — 描述符属性读/写 vs 普通属性（ORM 热路径；kind12/Type.descr_cache 目标场景）
+# 口径同 benchmarks 其余脚本：time.monotonic、3 次取最小值、4 位小数。
+import time
+
+class D:
+    def __init__(self, v):
+        self.v = v
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        return obj._v + self.v
+    def __set__(self, obj, v):
+        obj._v = v
+
+class Model:
+    plain = 1
+    col = D(1)
+    def __init__(self):
+        self._v = 0
+        self.plain = 1
+
+def read_plain():
+    m = Model()
+    acc = 0
+    for i in range(500000):
+        acc += m.plain
+    return acc
+
+def read_descr():
+    m = Model()
+    acc = 0
+    for i in range(500000):
+        acc += m.col
+    return acc
+
+def write_plain():
+    m = Model()
+    for i in range(500000):
+        m.plain = i
+    return m.plain
+
+def write_descr():
+    m = Model()
+    for i in range(500000):
+        m.col = i
+    return m._v
+
+def best_of(fn):
+    best = 1e9
+    out = 0
+    for _ in range(3):
+        t0 = time.monotonic()
+        out = fn()
+        dt = time.monotonic() - t0
+        if dt < best:
+            best = dt
+    return best, out
+
+t, a = best_of(read_plain)
+print('attr read plain  500k:', a, 'in %.4f s' % t)
+t2, a2 = best_of(read_descr)
+print('attr read descr  500k:', a2, 'in %.4f s' % t2, ' x%.2f' % (t2 / t))
+t3, a3 = best_of(write_plain)
+print('attr write plain 500k:', a3, 'in %.4f s' % t3)
+t4, a4 = best_of(write_descr)
+print('attr write descr 500k:', a4, 'in %.4f s' % t4, ' x%.2f' % (t4 / t3))

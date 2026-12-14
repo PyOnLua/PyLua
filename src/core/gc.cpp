@@ -432,6 +432,17 @@ static void gc_trav_type(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
     if (ce.epoch == vm.type_dict_epoch) gc_mark_value(v, &ce.value);
     gc_mark_obj(v, &ce.owner);
   }
+  // 描述符目标缓存：同口径——仅当代 Value 可遍历（陈旧项是搬迁前地址，遍历即 UAF）
+  for (int i = 0; i < TYPE_DESCR_CACHE_SLOTS; i++) {
+    DescrCacheEntry& de = t->descr_cache[i];
+    gc_mark_obj(v, &de.name);
+    if (de.epoch != 0 && de.epoch == vm.type_dict_epoch) {
+      gc_mark_value(v, &de.descr);
+      gc_mark_value(v, &de.get_fn);
+      gc_mark_value(v, &de.set_fn);
+      gc_mark_value(v, &de.del_fn);
+    }
+  }
 }
 static void gc_trav_instance(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
   Instance* in = (Instance*)o;
