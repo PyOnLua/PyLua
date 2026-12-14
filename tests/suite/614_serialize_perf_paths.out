@@ -1,25 +1,15 @@
-f3:0.0 0.0
-f4:-0.0 -0.0
-f3:1.5 1.5
-f5:-2.25 -2.25
-f6:1e+300 1e+300
-f6:1e-300 1e-300
-f6:5e-324 5e-324
-f23:1.7976931348623157e+308 1.7976931348623157e+308
-f3:2.0 2.0
-f4:-3.0 -3.0
-f5:1e+16 1e+16
-f18:1000000000000000.0 1000000000000000.0
-f13:123456789.125 123456789.125
-f3:inf inf
-f4:-inf -inf
-f3:nan True
-f3:0.1 f4:-0.0
-1.5 inf -inf inf
-ValueError ValueError ValueError ValueError
-hex-boundaries ok
+10 True 10 True 10 True 10 True 10 True 10 True 10 True 10 True 10 True 10 True 10 True 10 True 10 True 10 True 10 True 
+04050000000000000080
+10 True True
+3 True 3 True 3 True 3 True 4 True 3 True 4 True 4 True 5 True 6 True 7 True 8 True 12 True 11 True 12 True 12 True 
+3 True 4 True 12 True 13 True 102 True 103 True 130 True 132 True 16387 True 16389 True 
+3 True 4 True 259 True 260 True 261 True 1027 True 1028 True 2051 True 2052 True 65542 True 
+ValueError
+ValueError
+b 7 True B 6 True h 8 True H 8 True i 12 True I 12 True l 20 True L 20 True q 20 True Q 20 True f 12 True d 20 True 
+28 4
+l-overflow True
 ValueError ValueError
-str-len ok
 2000 1999000 True True
 100 99 True
 True

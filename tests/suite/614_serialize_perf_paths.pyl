@@ -1,21 +1,7 @@
-# 614 — serialize 性能路径回归（不改协议）：
-#   float 直写缓冲 / from_chars 快路径、hex 批量编码与单趟解码、实例类解析与
-#   __setstate__ 缓存、长度前缀 to_chars。断言行为与优化前一致。
+# 614 — serialize v4 性能路径/边界回归（二进制，不再有文本 float/hex/长度公式）：
+# float 8B 位保真、ZigZag+LEB128 边界、长度前缀边界、array 规范宽度 + little-endian。
 import serialize
-
-# ① float：最短往返 + 特殊值（含 -0.0 / 次正规 / 最大有限值）
-vals = [0.0, -0.0, 1.5, -2.25, 1e300, 1e-300, 5e-324,
-        1.7976931348623157e308, 2.0, -3.0, 1e16, 1e15, 123456789.125,
-        float('inf'), float('-inf')]
-for v in vals:
-    print(serialize.dumps(v), repr(serialize.loads(serialize.dumps(v))))
-nan_in = serialize.dumps(float('nan'))
-print(nan_in, serialize.loads(nan_in) != serialize.loads(nan_in))
-print(serialize.dumps(0.1), serialize.dumps(-0.0))
-
-# ② 手工 float 载荷：前导 '+'（from_chars 不收，需回落 strtod）、inf/nan、坏格式
-print(serialize.loads('f4:+1.5'), serialize.loads('f3:inf'), serialize.loads('f4:-inf'),
-      serialize.loads('f4:+inf'))
+from array import array
 
 def e(fn, *args):
     try:
@@ -24,24 +10,61 @@ def e(fn, *args):
     except Exception as ex:
         return type(ex).__name__
 
-print(e(serialize.loads, 'f3:abc'), e(serialize.loads, 'f'),
-      e(serialize.loads, 'f3:1 x'), e(serialize.loads, 'f3:1\x00x'))
+# ① float：最短往返 + 特殊值（含 -0.0 / 次正规 / 最大有限值）
+vals = [0.0, -0.0, 1.5, -2.25, 1e300, 1e-300, 5e-324,
+        1.7976931348623157e308, 2.0, -3.0, 1e16, 1e15, 123456789.125,
+        float('inf'), float('-inf')]
+for v in vals:
+    s = serialize.dumps(v)
+    print(len(s), serialize.loads(s) == v, end=' ')
+print()
+print(serialize.dumps(-0.0).hex())
+nan_in = serialize.dumps(float('nan'))
+print(len(nan_in), nan_in[1] == 5, serialize.loads(nan_in) != serialize.loads(nan_in))
 
-# ③ hex：批量缓冲分块边界（4096 字节输出块 = 2048 输入字节）+ 单趟解码
+# ② int：ZigZag + ULEB128 跨位数边界
+for x in [0, 1, -1, 63, 64, -64, -65, 2 ** 6, 2 ** 13, 2 ** 20, 2 ** 27,
+          2 ** 34, 2 ** 62, -(2 ** 62), 2 ** 63 - 1, -(2 ** 63)]:
+    s = serialize.dumps(x)
+    print(len(s), serialize.loads(s) == x, end=' ')
+print()
+
+# ③ 变长长度前缀：str / bytes 跨 127/128/16383/16384 边界
+for n in [0, 1, 9, 10, 99, 100, 127, 128, 16383, 16384]:
+    st = 'x' * n
+    s = serialize.dumps(st)
+    print(len(s), serialize.loads(s) == st, end=' ')
+print()
 octets = bytes(range(256))
 for n in [0, 1, 255, 256, 257, 1023, 1024, 2047, 2048, 65537]:
     b = (octets * ((n // 256) + 1))[:n]
     s = serialize.dumps(b)
     assert serialize.loads(s) == b
-    assert len(s) == 2 + len(str(n)) + n * 2  # 'B' + <len> + ':' + 2n
-print('hex-boundaries ok')
-print(e(serialize.loads, 'B2:0g'), e(serialize.loads, 'B3:abc'))
+    print(len(s), s[1] == 9, end=' ')
+print()
+print(e(serialize.loads, b'\x04\x09\x80\x80\x80\x01'))  # 长度超过剩余输入
+print(e(serialize.loads, b'\x04\x09\x80\x80\x80\x80\x80\x80\x80\x80\x80\x02'))  # varint 溢出
 
-# ④ 长度前缀 to_chars：跨位数边界
-for n in [0, 1, 9, 10, 99, 100, 65535]:
-    s = 'x' * n
-    assert serialize.loads(serialize.dumps(s)) == s
-print('str-len ok')
+# ④ array：全型码规范宽度 + little-endian；l/L 在 LLP64 固定 8B
+cases = [('b', [-1, 0, 1]), ('B', [0, 255]), ('h', [-2, 2]), ('H', [0, 65535]),
+         ('i', [-2, 2]), ('I', [0, 2 ** 32 - 1]), ('l', [-2, 2]), ('L', [0, 2 ** 32 - 1]),
+         ('q', [-2, 2]), ('Q', [0, 2 ** 64 - 1]), ('f', [-1.5, 0.5]), ('d', [-1.5, 0.5])]
+for tc, vals in cases:
+    a = array(tc, vals)
+    s = serialize.dumps(a)
+    r = serialize.loads(s)
+    print(tc, len(s), r == a, end=' ')
+print()
+# count=3 的 l：1(version)+1(tag)+1(tc)+1(count)+3*8 = 28 字节（与平台 sizeof(long) 无关）
+print(len(serialize.dumps(array('l', [1, 2, 3]))), array('l').itemsize)
+# 规范 8B 的 l=2^32：32 位原生 long 不可表示 → OverflowError；64 位可读回
+bad_l = b'\x04\x0bl\x01\x00\x00\x00\x00\x01\x00\x00\x00'
+try:
+    rr = serialize.loads(bad_l)
+    print('l-overflow', rr[0] == 4294967296, array('l').itemsize)
+except OverflowError:
+    print('l-overflow', array('l').itemsize == 4)
+print(e(serialize.loads, b'\x04\x0bu\x01\x00'), e(serialize.loads, b'\x04\x0bz\x01\x00'))
 
 # ⑤ 实例缓存：同类密集 + 两类交错（含显式裸名 classes 表）
 class A:

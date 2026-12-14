@@ -253,6 +253,7 @@ struct Proto {
   Str** varnames; uint16_t nvarnames;
   ProtoLocalVar* localvars; uint16_t nlocalvars;
   void* mon_data;  // 监控本地状态（runtime/monitoring.cpp；懒分配，Proto 释放时回收）
+  void* arrays;    // .plc 反序列化合并数组块基址（null=codegen 逐段分配路径；单次 alloc/free）
 };
 enum ProtoFlags : uint32_t { PF_GENERATOR = 1, PF_CLASSBODY = 2, PF_VARARGS = 4 };
 // attrs：函数属性字典=__dict__（惰性建；nullptr=从未挂过属性）
@@ -1299,6 +1300,7 @@ void    list_push(VM& vm, List* l, Value v);
 void    list_reserve(VM& vm, List* l, uint32_t need);    // 一次性预留容量（已知元素数的批量填充）
 void    list_extend_bulk(VM& vm, List* l, Value src);   // 原位批量追加（src=T_LIST|T_TUPLE，带写屏障）
 Tuple*  pyl_new_tuple(VM& vm, const Value* items, uint32_t n);
+Tuple*  pyl_new_tuple_n(VM& vm, uint32_t n);  // 半建元组：len=0 分配，调用方填 items[0..n) 后置 len=n
 Dict*   pyl_new_dict(VM& vm);
 Dict*   pyl_new_dict_tmp(VM& vm);
 Dict*   pyl_new_dict_old(VM& vm);  // 直接落老年代（非移动）：宿主/引擎长期裸 Dict* 缓存
@@ -1313,6 +1315,9 @@ void    dict_clear(VM& vm, Dict* d);  // 清空：释放条目块与索引表（
 void    dict_del_at(VM& vm, Dict* d, uint32_t ei);  // 按条目下标删（不重入；ei 须是当前活条目）
 // 字符串键专用变体：键恒为 Str*
 bool     dict_get_str(VM& vm, Dict* d, Str* k, Value* out);
+bool     dict_get_str_join_view(VM& vm, Dict* d, const char* a, uint32_t an, char sep,
+                                const char* b, uint32_t bn, Value* out);  // 无临时 Str 查找 a<sep>b
+bool     dict_get_str_view(VM& vm, Dict* d, const char* p, uint32_t n, Value* out);  // 无临时 Str 查找 p
 void     dict_set_str(VM& vm, Dict* d, Str* k, Value v);
 bool     dict_del_str(VM& vm, Dict* d, Str* k);
 // 清扫/析构路径专用：删 int 键且不做删除后整理（不 rehash、不分配、不抛错）。
@@ -1746,6 +1751,9 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw);
 Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict* kw);
 Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Dict* kw);
 Value pyl_ser_registry(VM& vm, uint32_t args_base, int nargs, Dict* kw);
+// 内部字节入口（不进脚本 API）：编码缓冲所有权交调用方（malloc/free）；loads 直接解析外部字节。
+bool pyl_ser_dumps_buf(VM& vm, Value v, char** p, uint32_t* n);
+Value pyl_ser_loads_buf(VM& vm, const char* p, uint32_t n, Dict* classes);
 void rt_register_re(VM& vm);        // re 模块（regex.cpp）
 void*   pyl_dylib_open(const char* path, char* errbuf, int errcap);  // → LibCtx；失败 nullptr+errbuf
 void*   pyl_dylib_sym(void* lib, const char* sym);                   // → 符号地址；失败 nullptr

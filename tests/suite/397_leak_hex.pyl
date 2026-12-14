@@ -1,6 +1,5 @@
-# 397_leak_hex — 审核报告高危 38：报错走 longjmp、C++ 析构与释放被跳过造成的泄漏（量化回归）。
-# serialize.loads 的十六进制解码原先先分配 nbytes 的临时块再逐位转换，坏数字抛错即漏一块：
-# 100 次 2MB 的坏输入，私有内存 2MB → 212MB。修复后先校验再直接建对象，没有临时块。
+# 397_leak_hex — 审核报告高危 38 的回归入口（v4 后 hex 解码已删除）：
+# 坏长度/varint 在分配任何对象前失败；100 次 2MB 坏输入不得造成私有内存增长。
 # 进程私有内存经 Win32 API 读取（Windows 专用口径），期望手工核验冻结。
 # 判据只看增量（m1 - m0）：--test-suite 同进程顺序跑全部用例，起始基线含前面用例的驻留，
 # 不能对 m0 的绝对值设限（此前单跑过、整套里恒败）。
@@ -33,8 +32,7 @@ def private_mb():
 
 
 def run():
-    n = 2 * 1024 * 1024
-    bad = 'B%d:%s' % (n, 'zz' * n)
+    bad = b'\x04\x09' + b'\xff' * (2 * 1024 * 1024)  # bytes tag + 超长 varint
     good = serialize.dumps(b'\x00\x01\xfe\xff' * 16)
     m0 = private_mb()
     errs = 0
@@ -49,5 +47,6 @@ def run():
 
 
 print('roundtrip:', run())
-print(serialize.loads('B2:00ff'), serialize.loads('B0:'), len(serialize.loads(serialize.dumps(bytes(300)))),
-      serialize.loads('B1:41') == b'A', serialize.loads('B3:414243') == b'ABC')
+print(serialize.loads(b'\x04\x09\x02\x00\xff'), serialize.loads(b'\x04\x09\x00'),
+      len(serialize.loads(serialize.dumps(bytes(300)))),
+      serialize.loads(b'\x04\x09\x01A') == b'A', serialize.loads(b'\x04\x09\x03ABC') == b'ABC')

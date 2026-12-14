@@ -52,7 +52,7 @@ TypeError TypeError TypeError TypeError TypeError TypeError TypeError TypeError
 42 20013 中 TypeError TypeError TypeError UnicodeDecodeError
 TypeError True
 u32str True dict True u32str u32str ['q'] u32str
-True 'U2:ab' 'U10:a中😀bc' 'ds1:ss10:a中😀bcs1:uU2:xye'
+True b'\x04\x08\x02ab' b'\x04\x08\x05a\xad\x9c\x01\x80\xec\x07bc' b'\x04\x0f\x02\x06\x01s\x06\na\xe4\xb8\xad\xf0\x9f\x98\x80bc\x06\x01u\x08\x02xy'
 40 ['byte_len', 'capitalize', 'center', 'count', 'encode', 'endswith', 'find', 'format', 'index', 'insert_boundaries', 'isalnum', 'isalpha', 'isdigit', 'isidentifier', 'islower', 'isspace', 'istitle', 'isupper', 'join', 'ljust', 'lower', 'lstrip', 'partition', 'removeprefix', 'removesuffix', 'replace', 'rfind', 'rindex', 'rjust', 'rpartition', 'rsplit', 'rstrip', 'split', 'splitlines', 'startswith', 'strip', 'swapcase', 'title', 'upper', 'zfill']
 True set() set()
 True XaX你XbX

@@ -27,8 +27,31 @@ namespace {
 #define TNARG(n) do { if (nargs < (n)) pyl_error(vm, EXC_TYPE, "missing argument"); } while (0)
 
 // ---------------- 实体 ----
+// owned 字节消息：跨线程队列不再套 std::string（encode 结果直接入队、recv 直接解析）。
+struct MsgBuf {
+  char* p = nullptr;
+  uint32_t n = 0;
+  MsgBuf() = default;
+  MsgBuf(char* pp, uint32_t nn) : p(pp), n(nn) {}
+  MsgBuf(const MsgBuf&) = delete;
+  MsgBuf& operator=(const MsgBuf&) = delete;
+  MsgBuf(MsgBuf&& o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
+  MsgBuf& operator=(MsgBuf&& o) noexcept {
+    if (this != &o) {
+      free(p);
+      p = nullptr;
+      n = 0;
+      p = o.p;
+      n = o.n;
+      o.p = nullptr;
+      o.n = 0;
+    }
+    return *this;
+  }
+  ~MsgBuf() { free(p); p = nullptr; n = 0; }
+};
 struct ChanImpl {
-  std::deque<std::string> q;   // serialize 编码消息
+  std::deque<MsgBuf> q;        // serialize 编码消息（owned malloc 缓冲）
   size_t cap = 0;              // 0 = 无界
   bool closed = false;
   int refs = 0;                // 存活 T_CHANNEL 句柄数（跨 VM 计数；0 → 删除）
@@ -126,9 +149,10 @@ struct WorkerCtx {
   const std::vector<int>* cids;
   const std::string* script_dir;
   Value exc;           // worker_str：待转文本的异常值
-  Str* text;           // 产物文本（子 VM 内；vm_destroy 前有效）
+  Str* text;           // 失败文案（子 VM 内；vm_destroy 前有效）
+  Bytes* result;       // 成功结果编码（v4 bytes；子 VM 内；vm_destroy 前有效）
   const char* fixed;   // 非 null＝以固定文案失败（不进子 VM 转文本）
-  bool ok;             // true＝text 是结果编码
+  bool ok;             // true＝result 是结果编码；false＝text 是异常文本
 };
 
 // 引导子 VM + 调 __th_main。任何抛错（分配失败/脚本异常）上抛到 pyl_pcall_native 落点
@@ -150,14 +174,20 @@ static void worker_run(VM& vm, void* ud) {
   Value argv[4] = {
       v_ptrv(pyl_str_raw(vm, c.mod->data(), (uint32_t)c.mod->size())),
       v_ptrv(pyl_str_raw(vm, c.qual->data(), (uint32_t)c.qual->size())),
-      v_ptrv(pyl_str_raw(vm, c.args_ser->data(), (uint32_t)c.args_ser->size())),
+      v_ptrv(pyl_new_bytes(vm, c.args_ser->data(), (uint32_t)c.args_ser->size())),
       v_ptrv(cl)};
   for (int cid : *c.cids) list_push(vm, cl, pyl_int(vm, cid));
   // 传不钉：argv 只作为实参传出（pyl_call 入口先压栈成根）——无需 pin
   Value out = pyl_call(vm, th_main, argv, 4);  // 异常直接上抛（落点在外层 thread_body）
-  // L3：out 仅存 C 局部——strvalue 对非 str 返回值会跑 __str__（重入可触发 GC）
+  // 结果必须是 v4 编码 bytes（__th_main 返回 serialize.dumps(...)）。
   PinGuard pout(vm, out);
-  c.text = pyl_strvalue(vm, out);
+  if (!v_is_ptr(out) || v_ptr(out)->tt != T_BYTES) {
+    c.fixed = "thread result is not bytes";
+    c.ok = false;
+    return;
+  }
+  c.result = (Bytes*)v_ptr(out);
+  c.text = nullptr;
   c.ok = true;
 }
 
@@ -171,8 +201,8 @@ static void worker_str(VM& vm, void* ud) {
 static void thread_body(std::string mod, std::string qual, std::string args_ser,
                         std::vector<int> cids, std::string script_dir,
                         ThreadImpl* ti) {
-  WorkerCtx c{&mod, &qual, &args_ser, &cids, &script_dir, VAL_NONE, nullptr, nullptr, false};
-  // 文本落缓冲。🔴 须在 vm_destroy 之前调：c.text 指向子 VM 内的 Str
+  WorkerCtx c{&mod, &qual, &args_ser, &cids, &script_dir, VAL_NONE, nullptr, nullptr, nullptr, false};
+  // 结果/异常文本落缓冲。🔴 须在 vm_destroy 之前调：c.text/c.result 指向子 VM 内对象
   auto store_text = [&]() {
     if (c.fixed) {
       ti->text = c.fixed;
@@ -180,10 +210,17 @@ static void thread_body(std::string mod, std::string qual, std::string args_ser,
       ti->ok = false;
       return;
     }
-    size_t n = c.text ? c.text->len : 0;
+    const char* src = "";
+    size_t n = 0;
+    if (c.ok) {
+      if (c.result) { src = c.result->data; n = c.result->len; }
+    } else if (c.text) {
+      src = c.text->data;
+      n = c.text->len;
+    }
     ti->buf = (char*)malloc(n + 1);
     if (ti->buf) {
-      if (n) memcpy(ti->buf, c.text->data, n);
+      if (n) memcpy(ti->buf, src, n);
       ti->buf[n] = 0;
       ti->text = ti->buf;
       ti->len = n;
@@ -346,7 +383,11 @@ static Value n_send(VM& vm, uint32_t ab, int nargs, Dict*) {
   int64_t tms = -1;
   if (nargs >= 3 && !v_as_int64(vm, TARG(2), &tms))
     pyl_error(vm, EXC_TYPE, "timeout must be int");
-  std::string payload(s->data, s->len);
+  uint32_t pn = s->len;
+  char* pp = (char*)malloc(pn ? pn : 1);
+  if (!pp) pyl_throw_oom(vm, pn);
+  if (pn) memcpy(pp, s->data, pn);
+  MsgBuf payload(pp, pn);
   int cid = ((Channel*)v_ptr(chv))->cid;
   int rc;  // 0 ok / 1 closed / 2 timeout
   std::vector<void*> wakes;
@@ -382,7 +423,6 @@ static Value n_send(VM& vm, uint32_t ab, int nargs, Dict*) {
     return VAL_TRUE;
   }
   if (rc == 2) {
-    std::string().swap(payload);
     pyl_error(vm, EXC_RUNTIME, "send timeout");
   }
   return VAL_FALSE;
@@ -399,8 +439,7 @@ static Value n_recv(VM& vm, uint32_t ab, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "timeout must be int");
   int cid = ((Channel*)v_ptr(chv))->cid;
   int rc;  // 0 got / 1 eof / 2 timeout
-  std::string payload;
-  CxxGuard<std::string> gpayload(vm, &payload);  // pyl_str_new OOM 异常（消息可达 MB 级）
+  MsgBuf payload;
   {
     std::unique_lock<std::mutex> lk(g_m);
     ChanImpl* c = chan_find(cid);
@@ -424,7 +463,7 @@ static Value n_recv(VM& vm, uint32_t ab, int nargs, Dict*) {
   }
   if (rc == 0) {
     g_chan_cv.notify_all();  // 有界发送方腾位
-    return v_ptrv(pyl_str_new(vm, payload.data(), (uint32_t)payload.size(), false));
+    return v_ptrv(pyl_str_new(vm, payload.p ? payload.p : "", payload.n, false));
   }
   if (rc == 1) return VAL_NONE;
   return VAL_FALSE;
@@ -451,12 +490,23 @@ static Value n_close(VM& vm, uint32_t ab, int nargs, Dict*) {
 // spawn(mod, qual, args_ser, channels_list, daemon) → T_THREAD
 static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
   TNARG(5);
-  Str *mod = nullptr, *qual = nullptr, *args_ser = nullptr;
+  Str *mod = nullptr, *qual = nullptr;
+  const char* args_data = nullptr;
+  uint32_t args_len = 0;
   if (v_is_ptr(TARG(0)) && v_ptr(TARG(0))->tt == T_STR) mod = (Str*)v_ptr(TARG(0));
   if (v_is_ptr(TARG(1)) && v_ptr(TARG(1))->tt == T_STR) qual = (Str*)v_ptr(TARG(1));
-  if (v_is_ptr(TARG(2)) && v_ptr(TARG(2))->tt == T_STR) args_ser = (Str*)v_ptr(TARG(2));
-  if (!mod || !qual || !args_ser)
-    pyl_error(vm, EXC_TYPE, "spawn expects (str, str, str, list, bool)");
+  if (v_is_ptr(TARG(2))) {
+    uint8_t tt = v_ptr(TARG(2))->tt;
+    if (tt == T_BYTES || tt == T_BYTEARRAY) {
+      args_data = (const char*)v_bl_data(TARG(2));
+      args_len = v_bl_len(TARG(2));
+    } else if (tt == T_STR) {  // 兼容旧调用方直传 str 字节载荷
+      args_data = ((Str*)v_ptr(TARG(2)))->data;
+      args_len = ((Str*)v_ptr(TARG(2)))->len;
+    }
+  }
+  if (!mod || !qual || !args_data)
+    pyl_error(vm, EXC_TYPE, "spawn expects (str, str, bytes, list, bool)");
   Value chl = TARG(3);
   if (!(v_is_ptr(chl) && v_ptr(chl)->tt == T_LIST))
     pyl_error(vm, EXC_TYPE, "spawn channels must be a list");
@@ -471,6 +521,9 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
   }
   bool daemon = TARG(4) == VAL_TRUE;
   const char* sd = vm.script_dir ? vm.script_dir : "";
+  // 先拷贝实参字节（bytearray 可搬且数据可能被重分配；后续 gc_alloc 前没有 VM 回调，此处安全）
+  std::string args_ser_copy(args_data, args_len);
+  CxxGuard<std::string> gargs(vm, &args_ser_copy);
   // 前置分配 ThreadH：避免启线程后再分配 OOM 导致 ThreadImpl 永久泄漏
   ThreadH* th = (ThreadH*)gc_alloc(vm, T_THREAD, sizeof(ThreadH));
   th->tid = 0;
@@ -480,7 +533,7 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
   // 实参盒先备好（分配失败发生在任何计数变更之前；线程入口负责 delete）
   ThreadStart* st = new ThreadStart{std::string(mod->data, mod->len),
                                     std::string(qual->data, qual->len),
-                                    std::string(args_ser->data, args_ser->len),
+                                    args_ser_copy,
                                     std::string(sd), cids, nullptr};
   { std::lock_guard<std::mutex> g(g_m);
     tid = g_next_id++;
@@ -590,8 +643,7 @@ static Value n_watch(VM& vm, uint32_t ab, int nargs, Dict*) {
   if (v_ptr(obj)->tt == T_CHANNEL) {
     int cid = ((Channel*)v_ptr(obj))->cid;
     int rc;  // 0 payload / 1 eof / 3 registered
-    std::string payload;
-    CxxGuard<std::string> gpayload4(vm, &payload);  // 消息跨 pyl_str_new OOM
+    MsgBuf payload;
     { std::lock_guard<std::mutex> g(g_m);
       ChanImpl* c = chan_find(cid);
       if (!c) rc = 1;
@@ -603,7 +655,7 @@ static Value n_watch(VM& vm, uint32_t ab, int nargs, Dict*) {
       else { wake_add(c->wait_wakes, wake); rc = 3; } }
     if (rc == 0) {
       g_chan_cv.notify_all();
-      return v_ptrv(pyl_str_new(vm, payload.data(), (uint32_t)payload.size(), false));
+      return v_ptrv(pyl_str_new(vm, payload.p ? payload.p : "", payload.n, false));
     }
     if (rc == 1) return VAL_FALSE;
     return VAL_NONE;
@@ -619,6 +671,176 @@ static Value n_watch(VM& vm, uint32_t ab, int nargs, Dict*) {
   if (!have) return VAL_NONE;
   Value items[2] = {ok ? VAL_TRUE : VAL_FALSE,
                     v_ptrv(pyl_str_new(vm, payload.data(), (uint32_t)payload.size(), false))};
+  Tuple* tp = pyl_new_tuple(vm, items, 2);
+  return v_ptrv(tp);
+}
+
+// __th_send_ser(ch, value, timeout_ms)：v4 编码后直接入队（owned 字节缓冲）
+static Value n_send_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
+  TNARG(2);
+  Value chv = TARG(0);
+  if (!(v_is_ptr(chv) && v_ptr(chv)->tt == T_CHANNEL))
+    pyl_error(vm, EXC_TYPE, "send expects a channel");
+  int64_t tms = -1;
+  if (nargs >= 3 && !v_as_int64(vm, TARG(2), &tms))
+    pyl_error(vm, EXC_TYPE, "timeout must be int");
+  char* bp = nullptr;
+  uint32_t bn = 0;
+  pyl_ser_dumps_buf(vm, TARG(1), &bp, &bn);
+  MsgBuf payload(bp, bn);
+  int cid = ((Channel*)v_ptr(chv))->cid;
+  int rc;  // 0 ok / 1 closed / 2 timeout
+  std::vector<void*> wakes;
+  {
+    std::unique_lock<std::mutex> lk(g_m);
+    ChanImpl* cc = chan_find(cid);
+    if (!cc || cc->closed) rc = 1;
+    else {
+      auto deadline = safe_deadline_ms(tms);
+      while (cc->cap && cc->q.size() >= cc->cap) {
+        if (cc->closed) break;
+        if (tms < 0) g_chan_cv.wait(lk);
+        else {
+          auto now = std::chrono::steady_clock::now();
+          if (now >= deadline) break;
+          g_chan_cv.wait_until(lk, deadline);
+        }
+        if (!(cc = chan_find(cid))) break;
+      }
+      if (!cc || cc->closed) rc = 1;
+      else if (cc->cap && cc->q.size() >= cc->cap) rc = 2;
+      else {
+        cc->q.push_back(std::move(payload));
+        wake_take(cc->wait_wakes, wakes);
+        rc = 0;
+      }
+    }
+  }
+  if (rc == 0) {
+    g_chan_cv.notify_all();
+    for (void* w : wakes) { pyl_aio_wake(w); pyl_aio_wake_unref(w); }  // nogc: 纯 OS 唤醒与原子释放
+    return VAL_TRUE;
+  }
+  if (rc == 2) pyl_error(vm, EXC_RUNTIME, "send timeout");
+  return VAL_FALSE;
+}
+
+// __th_recv_ser(ch, timeout_ms)：取消息并直接 v4 解码；None=EOF，False=超时
+static Value n_recv_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
+  TNARG(1);
+  Value chv = TARG(0);
+  if (!(v_is_ptr(chv) && v_ptr(chv)->tt == T_CHANNEL))
+    pyl_error(vm, EXC_TYPE, "recv expects a channel");
+  int64_t tms = -1;
+  if (nargs >= 2 && !v_as_int64(vm, TARG(1), &tms))
+    pyl_error(vm, EXC_TYPE, "timeout must be int");
+  int cid = ((Channel*)v_ptr(chv))->cid;
+  int rc;  // 0 got / 1 eof / 2 timeout
+  MsgBuf payload;
+  {
+    std::unique_lock<std::mutex> lk(g_m);
+    ChanImpl* c = chan_find(cid);
+    if (!c) rc = 1;
+    else {
+      auto deadline = safe_deadline_ms(tms);
+      while (c->q.empty() && !c->closed &&
+             !(c->ever_bound && c->writers == 0)) {
+        if (tms < 0) g_chan_cv.wait(lk);
+        else {
+          auto now = std::chrono::steady_clock::now();
+          if (now >= deadline) break;
+          g_chan_cv.wait_until(lk, deadline);
+        }
+        if (!(c = chan_find(cid))) break;
+      }
+      if (c && !c->q.empty()) { payload = std::move(c->q.front()); c->q.pop_front(); rc = 0; }
+      else if (!c || c->closed || (c->ever_bound && c->writers == 0)) rc = 1;
+      else rc = 2;
+    }
+  }
+  if (rc == 0) {
+    g_chan_cv.notify_all();
+    return pyl_ser_loads_buf(vm, payload.p ? payload.p : "", payload.n, nullptr);
+  }
+  if (rc == 1) return VAL_NONE;
+  return VAL_FALSE;
+}
+
+// __th_result_ser(t) → None(未结束) | (True, 解码结果) | (False, 异常文本)
+static Value n_result_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
+  TNARG(1);
+  Value tv = TARG(0);
+  if (!(v_is_ptr(tv) && v_ptr(tv)->tt == T_THREAD))
+    pyl_error(vm, EXC_TYPE, "result expects a thread");
+  int tid = ((ThreadH*)v_ptr(tv))->tid;
+  bool done = false, ok = false;
+  std::string payload;
+  CxxGuard<std::string> gpayload(vm, &payload);
+  {
+    std::lock_guard<std::mutex> g(g_m);
+    ThreadImpl* t = thread_find(tid);
+    if (t && t->done) {
+      done = true;
+      ok = t->ok;
+      payload.assign(t->text, t->len);
+    }
+  }
+  if (!done) return VAL_NONE;
+  Value v;
+  if (ok) v = pyl_ser_loads_buf(vm, payload.data(), (uint32_t)payload.size(), nullptr);
+  else v = v_ptrv(pyl_str_new(vm, payload.data(), (uint32_t)payload.size(), false));
+  PinGuard pv(vm, v);
+  Value items[2] = {ok ? VAL_TRUE : VAL_FALSE, v};
+  Tuple* tp = pyl_new_tuple(vm, items, 2);
+  return v_ptrv(tp);
+}
+
+// __th_watch_ser(obj)：channel 有消息直接解码；EOF 返回 False；已登记返回 None；
+// thread 已结束返回 (ok, 解码结果或异常文本)
+static Value n_watch_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
+  TNARG(1);
+  Value obj = TARG(0);
+  if (!(v_is_ptr(obj) && (v_ptr(obj)->tt == T_CHANNEL || v_ptr(obj)->tt == T_THREAD)))
+    pyl_error(vm, EXC_TYPE, "watch expects a channel or thread");
+  void* wake = pyl_aio_warm(vm);
+  if (v_ptr(obj)->tt == T_CHANNEL) {
+    int cid = ((Channel*)v_ptr(obj))->cid;
+    int rc;
+    MsgBuf payload;
+    {
+      std::lock_guard<std::mutex> g(g_m);
+      ChanImpl* c = chan_find(cid);
+      if (!c) rc = 1;
+      else if (!c->q.empty()) {
+        payload = std::move(c->q.front());
+        c->q.pop_front();
+        rc = 0;
+      } else if (c->closed || (c->ever_bound && c->writers == 0)) rc = 1;
+      else { wake_add(c->wait_wakes, wake); rc = 3; }
+    }
+    if (rc == 0) {
+      g_chan_cv.notify_all();
+      return pyl_ser_loads_buf(vm, payload.p ? payload.p : "", payload.n, nullptr);
+    }
+    if (rc == 1) return VAL_FALSE;
+    return VAL_NONE;
+  }
+  int tid = ((ThreadH*)v_ptr(obj))->tid;
+  bool ok = false, have = false;
+  std::string payload;
+  CxxGuard<std::string> gpayload(vm, &payload);
+  {
+    std::lock_guard<std::mutex> g(g_m);
+    ThreadImpl* t = thread_find(tid);
+    if (t && t->done) { ok = t->ok; payload.assign(t->text, t->len); have = true; }
+    else if (t) wake_add(t->wait_wakes, wake);
+  }
+  if (!have) return VAL_NONE;
+  Value v;
+  if (ok) v = pyl_ser_loads_buf(vm, payload.data(), (uint32_t)payload.size(), nullptr);
+  else v = v_ptrv(pyl_str_new(vm, payload.data(), (uint32_t)payload.size(), false));
+  PinGuard pv(vm, v);
+  Value items[2] = {ok ? VAL_TRUE : VAL_FALSE, v};
   Tuple* tp = pyl_new_tuple(vm, items, 2);
   return v_ptrv(tp);
 }
@@ -755,6 +977,8 @@ void rt_register_threads(VM& vm) {
       {"__th_result", n_result},   {"__th_watch", n_watch},
       {"__th_call", n_call},       {"__th_wrap_list", n_wrap_list},
       {"__th_mod_classes", n_mod_classes},
+      {"__th_send_ser", n_send_ser}, {"__th_recv_ser", n_recv_ser},
+      {"__th_watch_ser", n_watch_ser}, {"__th_result_ser", n_result_ser},
   };
   for (auto& e : FNS)
     pyl_reg_native(vm, m->globals, e.name, e.fn);

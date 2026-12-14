@@ -1,7 +1,5 @@
-# 613 — serialize v3：实例类标记带模块限定名，注册表按 <module>.<qualname> 索引。
-# 修复前：两模块同名类 register 后静默互相覆盖，loads 还原成后注册者（错误类型）；
-# 修复后：载荷写 __module__.__qualname__，同名类各自命中；不做旧 v2 裸名载荷兼容，
-# 裸名歧义时明确 ValueError（不再猜）。
+# 613 — serialize v4：实例类标记带模块限定名，注册表按 <module>.<qualname> 索引。
+# 两模块同名类 register 后各自命中；裸名歧义时明确 ValueError（不再猜）。
 import serialize
 import helper_ser_qual_a
 import helper_ser_qual_b
@@ -16,9 +14,9 @@ print(a.who(), b.who())
 print('helper_ser_qual_a.Point' in serialize.registry(),
       'helper_ser_qual_b.Point' in serialize.registry())
 
-# ② 载荷用限定名标记（v3 'K'，模块名随字节走）
+# ② 载荷用限定名标记（v4 实例 tag 0x12，模块名随字节走）
 s = serialize.dumps(helper_ser_qual_a.Point(3))
-print(s.startswith('K'), 'helper_ser_qual_a' in s)
+print(s[:1] == b'\x04', b'helper_ser_qual_a' in s, b'Point' in s)
 
 # ③ 同一类重复 register 幂等；同限定键的不同类（同名重定义）报错
 class Dup:
@@ -43,15 +41,17 @@ try:
 except ValueError:
     print('duplicate ValueError')
 
-# ④ 旧 v2 裸名标记（'C'）不再接受：按坏标记报错（当前明确不做旧载荷兼容）
+# ④ 旧文本载荷不再接受：首字节 'C' != 0x04 → 版本错误
 try:
-    serialize.loads('CPoint ui5eee', {'Point': helper_ser_qual_a.Point})
+    serialize.loads(b'CPoint ui5eee', {'Point': helper_ser_qual_a.Point})
 except ValueError:
     print('legacy-c-rejected ValueError')
 
-# ⑤ 裸名歧义：显式表含两个 'Point' 限定键 → 限定名缺模块时 ValueError（不再静默取一个）
+# ⑤ 裸名歧义：实例 module=other、qualname=Point，显式表含两个 Point 限定键 →
+#    限定/裸键均 miss，唯一后缀命中 2 项 → ValueError（不再静默取一个）
+amb = b'\x04\x12\x05other\x05Point\x0e\x00'  # Instance(other, Point, state=())
 try:
-    serialize.loads('K5:other5:Pointui5eee',
+    serialize.loads(amb,
                     {'helper_ser_qual_a.Point': helper_ser_qual_a.Point,
                      'helper_ser_qual_b.Point': helper_ser_qual_b.Point})
 except ValueError:

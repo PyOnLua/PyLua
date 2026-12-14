@@ -217,7 +217,7 @@ assert re.search(r'(?<=abc)d', 'xbc') is None
 assert re.search(r'(?<=ab{2})c', 'abbc') is not None
 import serialize
 try:
-    serialize.loads('y')
+    serialize.loads(b'\x05')
     assert False
 except ValueError:
     pass

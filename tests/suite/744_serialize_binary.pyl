@@ -1,0 +1,91 @@
+# 744 — serialize v4 线格式精确字节 + 非法输入矩阵。
+# 覆盖：版本、标量 tag、ZigZag/ULEB128、BigInt 肢、str/bytes/bytearray/array、
+# list/tuple/dict/set/frozenset/range、memo 回引、实例限定名、Decimal/U32Str。
+import serialize
+from array import array
+from decimal import Decimal
+
+def e(fn, *args):
+    try:
+        fn(*args)
+        return 'NO-ERR'
+    except Exception as ex:
+        return type(ex).__name__
+
+def chk(tag, v, want):
+    got = serialize.dumps(v).hex()
+    assert got == want, (tag, got, want)
+
+# 标量
+chk('none', None, '0400')
+chk('false', False, '0401')
+chk('true', True, '0402')
+chk('int0', 0, '040300')
+chk('int-1', -1, '040301')
+chk('int1', 1, '040302')
+chk('int-64', -64, '04037f')
+chk('int64', 64, '04038001')
+chk('big', 10 ** 19, '0404000300000a')       # limbs [0,0,10]（base 1e9）
+chk('big-neg', -(10 ** 19), '0404010300000a')
+chk('float', 0.5, '0405000000000000e03f')
+chk('negzero', -0.0, '04050000000000000080')
+chk('str', 'ab', '0406026162')
+chk('str-cn', '中', '040603e4b8ad')
+chk('bytes', b'\x00\xff', '04090200ff')
+chk('bytearray', bytearray(b'xy'), '040a027879')
+chk('decimal', Decimal('1.5e10'), '040707312e35452b3130')
+chk('u32str', u32str('a中'), '04080261ad9c01')
+
+# 容器 / 范围
+chk('range', range(1, 5, 2), '040c020a04')
+chk('list', [1, 2], '040d0203020304')
+chk('tuple', (1, 2), '040e0203020304')
+chk('dict', {'a': 1}, '040f010601610302')
+chk('set', {1}, '0410010302')
+chk('frozen', frozenset([1]), '0411010302')
+
+# array 规范宽度 + little-endian
+chk('arr-b', array('b', [-1]), '040b6201ff')
+chk('arr-h', array('h', [-2, 2]), '040b6802feff0200')
+chk('arr-i', array('i', [1]), '040b690101000000')
+chk('arr-l', array('l', [1]), '040b6c010100000000000000')
+chk('arr-L', array('L', [2 ** 32 - 1]), '040b4c01ffffffff00000000')
+chk('arr-f', array('f', [0.5]), '040b66010000003f')
+chk('arr-d', array('d', [0.5]), '040b6401000000000000e03f')
+
+# memo：共享列表 → Ref；tuple 不作根
+shared = [1]
+chk('alias', [shared, shared], '040d020d0103021301')
+chk('tuple-shared', (shared, shared), '040e020d0103021300')
+
+# 实例：tag 0x12 + module/qualname + state
+class P:
+    def __init__(self, v=0):
+        self.v = v
+    def __getstate__(self):
+        return self.v
+    def __setstate__(self, st):
+        self.v = st
+
+chk('instance', P(7), '0412085f5f6d61696e5f5f0150030e')
+print('exact ok')
+
+# 非法输入矩阵
+bad = [
+    b'',                                            # 空
+    b'\x03',                                        # 版本
+    b'\x04\x14',                                    # 未知 tag
+    b'\x04\x03\x80',                                # 截断 varint
+    b'\x04\x03\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02',  # varint 第 10 字节
+    b'\x04\x06\x05ab',                              # Str 长度越界
+    b'\x04\x0d\x05',                                # List count 越界
+    b'\x04\x0f\x02',                                # Dict pair_count 越界
+    b'\x04\x0bu\x00',                               # 非法 array typecode
+    b'\x04\x0bi\x02\x01\x00\x00\x00',               # array count*width 越界
+    b'\x04\x13\x00',                                # Ref 越界
+    b'\x04\x00\x00',                                # 尾部多余
+    b'\x04\x04\x02\x00',                            # BigInt 非法 sign
+]
+for b in bad:
+    print(e(serialize.loads, b))
+print(e(serialize.loads, 'not-bytes'))

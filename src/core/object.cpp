@@ -519,6 +519,16 @@ Tuple* pyl_new_tuple(VM& vm, const Value* items, uint32_t n) {
   }
   return t;
 }
+// 半建元组（deserialize 用）：len=0 返回，调用方逐项填 items 后再置 len=n。
+// 半建窗内 len=0，traverse 不会读到未初始化槽；分配失败/异常由入口 gc.freeze 收口。
+Tuple* pyl_new_tuple_n(VM& vm, uint32_t n) {
+  if (n == 0 && vm.empty_tuple) return vm.empty_tuple;
+  Tuple* t = (Tuple*)gc_alloc(vm, T_TUPLE, sizeof(Tuple) + (size_t)n * sizeof(Value));
+  t->len = 0;
+  t->hash_ok = 0;
+  t->hash = 0;
+  return t;
+}
 Dict* pyl_new_dict_tmp(VM& vm) {
   Dict* d = (Dict*)gc_alloc_tmp(vm, T_DICT, sizeof(Dict));
   d->entries = nullptr; d->index = nullptr;
@@ -2004,6 +2014,60 @@ bool dict_get_str(VM& vm, Dict* d, Str* k, Value* out) {
   if (ei < 0) return false;
   *out = d->entries[ei].v;
   return true;
+}
+// 无临时 Str 的字符串键查找：按 <a><sep><b> 字节流直接 FNV 探测（sep 插入由 has_sep 控制）。
+// 只匹配 T_STR 键（类注册表/显式 classes 表键均为 Str；U32Str 键不在该调用域）。
+static bool dict_probe_str_parts(Dict* d, const char* a, uint32_t an, bool has_sep, char sep,
+                                 const char* b, uint32_t bn, Value* out) {
+  if (!d || d->elive == 0 || !d->index) return false;
+  uint64_t h = 1469598103934665603ull;
+  auto put = [&](const char* p, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+      h ^= (uint8_t)p[i];
+      h *= 1099511628211ull;
+    }
+  };
+  put(a, an);
+  if (has_sep) {
+    h ^= (uint8_t)sep;
+    h *= 1099511628211ull;
+  }
+  put(b, bn);
+  uint32_t hv = (uint32_t)(h ^ (h >> 32));
+  uint32_t mask = d->icap - 1;
+  uint32_t j = hv & mask;
+  uint64_t total = (uint64_t)an + (has_sep ? 1 : 0) + bn;
+  while (d->index[j]) {
+    if (d->index[j] != DICT_TOMB) {
+      Entry& e = d->entries[d->index[j] - 1];
+      if (v_is_ptr(e.k) && v_ptr(e.k)->tt == T_STR) {
+        Str* key = (Str*)v_ptr(e.k);
+        if ((uint64_t)key->len == total) {
+          uint32_t off = 0;
+          bool ok = an == 0 || memcmp(key->data, a, an) == 0;
+          off = an;
+          if (ok && has_sep) {
+            if (key->data[off] != sep) ok = false;
+            off++;
+          }
+          if (ok && bn && memcmp(key->data + off, b, bn) != 0) ok = false;
+          if (ok) {
+            *out = e.v;
+            return true;
+          }
+        }
+      }
+    }
+    j = (j + 1) & mask;
+  }
+  return false;
+}
+bool dict_get_str_join_view(VM&, Dict* d, const char* a, uint32_t an, char sep,
+                            const char* b, uint32_t bn, Value* out) {
+  return dict_probe_str_parts(d, a, an, true, sep, b, bn, out);
+}
+bool dict_get_str_view(VM&, Dict* d, const char* p, uint32_t n, Value* out) {
+  return dict_probe_str_parts(d, p, n, false, 0, nullptr, 0, out);
 }
 int32_t dict_find_index_str(VM& vm, Dict* d, Str* k) {
   if (d->generic) return dict_find_index(vm, d, v_ptrv(k));

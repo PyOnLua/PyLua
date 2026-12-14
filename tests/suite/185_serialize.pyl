@@ -1,23 +1,36 @@
+# 185 — serialize v4 二进制协议：dumps→bytes、loads 只收 bytes/bytearray。
+# 覆盖基础类型、bigint、float、实例、循环/共享引用、dict 任意键、错误载荷。
 import serialize
 
-# 基础类型往返
+def e(fn, *args):
+    try:
+        fn(*args)
+        return 'NO-ERR'
+    except Exception as ex:
+        return type(ex).__name__
+
+# 基础类型往返 + 版本字节/返回类型
 v = [1, -2, 0, 2 ** 100, 0.5, -0.25, 1e300, 'txt 中文', True, False, None,
      (1, 'a'), {'k': [1, [2, [3]]]}, {1, 9}, frozenset(['x'])]
 s = serialize.dumps(v)
-print(s[:60])
+print(type(s).__name__, s[:1] == b'\x04')
 v2 = serialize.loads(s, {})
 print(v2 == v)
 print(type(v2[11]).__name__, type(v2[12]).__name__, type(v2[13]).__name__)
 
-# 任意精度 int
+# 任意精度 int + BigInt 归一化
 big = 123456789012345678901234567890
 print(serialize.loads(serialize.dumps(big), {}) == big)
 print(serialize.loads(serialize.dumps(-2 ** 70), {}) == -(2 ** 70))
+print(serialize.loads(serialize.dumps(2 ** 63)) == 2 ** 63,
+      serialize.loads(serialize.dumps(-(2 ** 63))) == -(2 ** 63))
 
-# float 往返（repr 最短往返）
-for f in [0.1, 2.5, 1e-7, -3.0, 1e21]:
+# float 往返（含 NaN 位保真）
+for f in [0.1, 2.5, 1e-7, -3.0, 1e21, -0.0]:
     print(serialize.loads(serialize.dumps(f), {}) == f, end=' ')
 print()
+nan_in = serialize.dumps(float('nan'))
+print(nan_in[1] == 5, serialize.loads(nan_in) != serialize.loads(nan_in))
 
 # 实例协议
 class Point:
@@ -35,15 +48,14 @@ class Point:
 classes = {'Point': Point}
 p = Point(3, 9)
 s = serialize.dumps(p)
-print(s)
+print(s[:1] == b'\x04' and b'Point' in s)
 p2 = serialize.loads(s, classes)
 print(p2.x, p2.y, p2 == p)
 
 # 循环引用
 a = [1, 2]
 a.append(a)
-s = serialize.dumps(a)
-b = serialize.loads(s, {})
+b = serialize.loads(serialize.dumps(a), {})
 print(b[0], b[1], b[2] is b)
 
 # 共享（同对象多处引用 → 回引）
@@ -89,38 +101,42 @@ print(r.items[0] is r, r.items[1][0] is r, r.items[1][1])
 d = {(1, 2): 'tuple-key', 42: 'int-key', 's': 9}
 print(serialize.loads(serialize.dumps(d), {}) == d)
 
-# 错误路径
-def e(fn, *args):
-    try:
-        fn(*args)
-        return 'NO-ERR'
-    except Exception as ex:
-        return type(ex).__name__
+# 错误路径：首字节/版本/坏 tag/截断 varint/坏引用/尾部多余/类型错误
 class NoState:
     pass
 print(e(serialize.dumps, NoState()))
 print(e(serialize.dumps, len))
 print(e(serialize.dumps, [1, len]))
-print(e(serialize.loads, 'K5:other4:NopeNe', {'X': Point}))   # v3 未知类（限定名）
-print(e(serialize.loads, 'i12', {}))            # 尾部缺 e
-print(e(serialize.loads, 'x', {}))              # 坏 tag
-print(e(serialize.loads, 'l1', {}))             # 截断
-print(e(serialize.loads, 'r5e', {}))            # 坏回引
-# 未知类
-print(e(serialize.loads, serialize.dumps(Point(1, 1)), {}))
+print(e(serialize.loads, 'not-bytes'))
+print(e(serialize.loads, b'\x03'))                    # 未知版本
+print(e(serialize.loads, b'\x04\xff'))                # 未知 tag
+print(e(serialize.loads, b'\x04\x03\x80'))            # 截断 varint
+print(e(serialize.loads, b'\x04\x13\x00'))            # 引用越界
+print(e(serialize.loads, b'\x04\x00\x00'))            # 尾部多余
+print(e(serialize.loads, serialize.dumps(Point(1, 1)), {}))  # 未注册类
 
-# v0.11 全型补齐：bytes（v0.10 B）/ bytearray 保真（A）/ range（R，值 hash 后可作键）
+# 全型补齐：bytes / bytearray / range / array
+from array import array
 bv = [b'ab', bytearray(b'\xff\x00'), range(2, 10, 3), range(5),
       [b'x', bytearray(b'y'), range(1, 2)], {1: b'k', (2,): bytearray(b't')},
-      {b'a', range(3)}, {range(3): 'v', b'k': range(2)}]
+      {b'a', range(3)}, {range(3): 'v', b'k': range(2)},
+      array('i', [1, -2, 3]), array('d', [0.5, -1.5])]
 for x in bv:
     y = serialize.loads(serialize.dumps(x), {})
     print(type(y).__name__, y == x, isinstance(y, type(x)))
 rr = serialize.loads(serialize.dumps(range(7, 3, -2)), {})
 print(rr.start, rr.stop, rr.step, list(rr))
-print(range(3) in {range(0, 3, 1)})   # 值 hash：归一化等价命中
+print(range(3) in {range(0, 3, 1)})
 
-# v0.11 VM 级全局注册表：register 入表 / loads 缺省查表 / 显式参优先（空白名单）
+# u32str / Decimal 往返
+u = u32str('a中b')
+du = serialize.loads(serialize.dumps(u))
+print(type(du).__name__, du == u)
+from decimal import Decimal
+dd = Decimal('1.5e10')
+print(serialize.loads(serialize.dumps(dd)) == dd)
+
+# VM 级全局注册表（限定键）
 class RegP:
     def __init__(self, x=0):
         self.x = x
@@ -133,8 +149,5 @@ serialize.register(RegP)
 _sr = serialize.dumps(RegP(7))
 print(type(serialize.loads(_sr)).__name__, serialize.loads(_sr).x)
 print(serialize.loads(_sr, {'RegP': RegP}).x)
-try:
-    serialize.loads(_sr, {})
-except ValueError:
-    print('empty-whitelist ValueError')
-print('__main__.RegP' in serialize.registry())   # v3：注册表键 = __module__.__qualname__
+print(e(serialize.loads, _sr, {}))
+print('__main__.RegP' in serialize.registry())

@@ -1,16 +1,19 @@
-li1ei-2ei0ei1267650600228229401496703205376ef3:0.5f5:-0.25f6
+bytes True
 True
 tuple dict set
 True
 True
-True True True True True 
-K8:__main__5:Pointds1:xi3es1:yi9eee
+True True
+True True True True True True 
+True True
+True
 3 9 True
 1 2 True
 True True 1
 1 2 True
 True True 5
 True
+TypeError
 TypeError
 TypeError
 TypeError
@@ -28,9 +31,13 @@ list True True
 dict True True
 set True True
 dict True True
+array True True
+array True True
 7 3 -2 [7, 5]
+True
+u32str True
 True
 RegP 7
 7
-empty-whitelist ValueError
+ValueError
 True

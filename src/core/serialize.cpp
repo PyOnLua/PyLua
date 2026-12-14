@@ -1,7 +1,6 @@
 // serialize.cpp — 对象序列化 native 底座。
 
 #include "../pyl.h"
-#include <charconv>
 #include <cstring>
 #include <cstdio>
 #include <cstdarg>
@@ -107,7 +106,77 @@ struct MemoTable {
   }
 };
 
-// ---------------- 编码器 ----
+// ---------------- v4 线格式常量与数组规范宽度 ----------------
+enum : uint8_t {
+  ST_NONE = 0x00, ST_FALSE = 0x01, ST_TRUE = 0x02, ST_INT = 0x03, ST_BIGINT = 0x04,
+  ST_FLOAT = 0x05, ST_STR = 0x06, ST_DECIMAL = 0x07, ST_U32STR = 0x08,
+  ST_BYTES = 0x09, ST_BYTEARRAY = 0x0A, ST_ARRAY = 0x0B, ST_RANGE = 0x0C,
+  ST_LIST = 0x0D, ST_TUPLE = 0x0E, ST_DICT = 0x0F, ST_SET = 0x10,
+  ST_FROZENSET = 0x11, ST_INSTANCE = 0x12, ST_REF = 0x13,
+};
+
+// array 规范宽度：l/L 固定按 LP64 语义 8 字节，与平台 sizeof(long) 无关；'u' 不支持。
+static uint8_t arr_canon_width(char tc) {
+  switch (tc) {
+    case 'b': case 'B': return 1;
+    case 'h': case 'H': return 2;
+    case 'i': case 'I': case 'f': return 4;
+    case 'l': case 'L': case 'q': case 'Q': case 'd': return 8;
+    default: return 0;
+  }
+}
+static bool host_is_le() {
+  static const bool le = ([]() { uint16_t x = 1; return *(const uint8_t*)&x == 1; })();
+  return le;
+}
+static uint64_t load_native_u64(const uint8_t* p, uint8_t isz) {
+  uint64_t u = 0;
+  if (host_is_le()) {
+    if (isz) memcpy(&u, p, isz);
+  } else {
+    for (uint8_t k = 0; k < isz; k++) u = (u << 8) | p[k];
+  }
+  return u;
+}
+static void store_native_u64(uint8_t* p, uint8_t isz, uint64_t u) {
+  if (host_is_le()) {
+    if (isz) memcpy(p, &u, isz);
+  } else {
+    for (uint8_t k = 0; k < isz; k++) p[k] = (uint8_t)(u >> (8 * (isz - 1 - k)));
+  }
+}
+// BigInt 装得下 i64 时取值（与本 TU 的 limb 布局一致；装不下返回 false，编码按 ST_BIGINT）。
+static bool ser_bi_as_i64(const BigInt* b, int64_t* out) {
+  constexpr uint64_t B = 1000000000ull;  // BI_BASE
+  if (b->len == 0) { *out = 0; return true; }
+  if (b->len <= 2) {
+    uint64_t m = b->len == 1 ? b->limbs[0]
+                             : (uint64_t)b->limbs[0] + (uint64_t)b->limbs[1] * B;
+    if (b->neg) {
+      if (m > (uint64_t)INT64_MAX + 1) return false;
+      *out = m == (uint64_t)INT64_MAX + 1 ? INT64_MIN : -(int64_t)m;
+    } else {
+      if (m > (uint64_t)INT64_MAX) return false;
+      *out = (int64_t)m;
+    }
+    return true;
+  }
+  if (b->len == 3) {
+    unsigned __int128 m = (unsigned __int128)b->limbs[2] * B * B +
+                          (unsigned __int128)b->limbs[1] * B + b->limbs[0];
+    if (b->neg) {
+      if (m > (unsigned __int128)INT64_MAX + 1) return false;
+      *out = m == (unsigned __int128)INT64_MAX + 1 ? INT64_MIN : -(int64_t)m;
+    } else {
+      if (m > (unsigned __int128)INT64_MAX) return false;
+      *out = (int64_t)m;
+    }
+    return true;
+  }
+  return false;
+}
+
+// ---------------- 编码器 ----------------
 struct SerEnc {
   struct TypeHookEnt { Type* t = nullptr; Value f = VAL_UNDEF; };
   VM& vm;
@@ -122,74 +191,112 @@ struct SerEnc {
     // 【审计 P1 2026-11-22】freeze/缓冲清理统一交入口 catch 落地（pyl_sb_cleanup + freeze--）：此处散点解冻与落地并存会双重递减
     pyl_error(vm, EXC_TYPE, "cannot serialize %s", t);
   }
-  void put_i64(int64_t x) {  // 十进制（i..e / R 段 / num 前缀复用）
-    char buf[24];
-    auto r = std::to_chars(buf, buf + sizeof buf, x);
-    sb.put(vm, buf, (uint32_t)(r.ptr - buf));
+  void put_uleb(uint64_t x) {
+    char b[10];
+    uint32_t n = 0;
+    do {
+      uint8_t y = (uint8_t)(x & 0x7F);
+      x >>= 7;
+      if (x) y |= 0x80;
+      b[n++] = (char)y;
+    } while (x);
+    sb.put(vm, b, n);
   }
-  void put_u32(uint32_t x) {  // 长度前缀（<len>: 口径）
-    char buf[16];
-    auto r = std::to_chars(buf, buf + sizeof buf, x);
-    sb.put(vm, buf, (uint32_t)(r.ptr - buf));
+  void put_zigzag(int64_t x) {
+    uint64_t u = ((uint64_t)x << 1) ^ (x < 0 ? ~(uint64_t)0 : 0);
+    put_uleb(u);
   }
-  void put_strraw(const char* p, uint32_t n) {  // <len>:<bytes>（str/float 共形）
-    put_u32(n);
-    sb.putc1(vm, ':');
-    if (n && n <= 0xFFFFFFFFu - 16) sb.need(vm, n);  // 已知长度：一次预留，省倍增拷贝
-    sb.put(vm, p, n);
+  void put_raw(const void* p, uint32_t n) {
+    if (n) sb.put(vm, (const char*)p, n);
   }
-  void put_strbody(Str* s) { put_strraw(s->data, s->len); }
-  void put_hex(const uint8_t* p, uint32_t n) {
-    put_u32(n);
-    sb.putc1(vm, ':');
-    if (n && n <= (0xFFFFFFFFu - 16) / 2) sb.need(vm, n * 2 + 16);
-    const char* H = PYL_HEX_LC;
-    char buf[4096];  // 批量转换：每字节 2 字符，4096 一次 sb.put（每字节只做一次扩容检查）
-    uint32_t j = 0;
-    for (uint32_t i = 0; i < n; i++) {
-      buf[j++] = H[p[i] >> 4];
-      buf[j++] = H[p[i] & 15];
-      if (j == sizeof buf) {
-        sb.put(vm, buf, j);
-        j = 0;
-      }
-    }
-    if (j) sb.put(vm, buf, j);
+  void put_len(uint32_t n) { put_uleb(n); }
+  void put_u64le(uint64_t x) {
+    char b[8];
+    for (int k = 0; k < 8; k++) b[k] = (char)((x >> (8 * k)) & 0xFF);
+    sb.put(vm, b, 8);
   }
   void emit_memo_get(uint32_t idx) {
-    sb.putc1(vm, 'r');
-    put_i64((int64_t)idx);
-    sb.putc1(vm, 'e');
+    sb.putc1(vm, (char)ST_REF);
+    put_uleb(idx);
+  }
+  void enc_array(Array* a) {
+    char tc = arr_typecode_char(a);
+    uint8_t cw = arr_canon_width(tc);
+    if (!cw) pyl_error(vm, EXC_VALUE, "serialize: unsupported array typecode");
+    uint32_t sz = a->size;
+    if ((uint64_t)sz * cw > 0xFFFFFFFFull)
+      pyl_error(vm, EXC_OVERFLOW, "serialize: array too large");
+    sb.putc1(vm, (char)ST_ARRAY);
+    sb.putc1(vm, tc);
+    put_len(sz);
+    if (!sz) return;
+    uint8_t isz = arr_itemsize(a);
+    if (isz == cw && host_is_le()) {  // 同宽小端：整块 memcpy 快路径
+      put_raw(a->data, (uint32_t)((uint64_t)sz * cw));
+      return;
+    }
+    bool is_float = (tc == 'f' || tc == 'd');
+    bool is_signed = (tc == 'b' || tc == 'h' || tc == 'i' || tc == 'l' || tc == 'q');
+    for (uint32_t k = 0; k < sz; k++) {
+      const uint8_t* p = a->data + (size_t)k * isz;
+      uint64_t bits;
+      if (is_float) {
+        if (cw == 4) {
+          uint32_t u;
+          memcpy(&u, p, 4);
+          bits = u;
+        } else {
+          uint64_t u;
+          memcpy(&u, p, 8);
+          bits = u;
+        }
+      } else {
+        bits = load_native_u64(p, isz);
+        if (is_signed && isz < cw && isz < 8) {  // LLP64 的 l：符号扩展到规范 8 字节
+          uint32_t sh = (uint32_t)isz * 8;
+          if (bits & (1ull << (sh - 1))) bits |= ~((1ull << sh) - 1);
+        }
+      }
+      char b[8];
+      for (uint8_t q = 0; q < cw; q++) b[q] = (char)((bits >> (8 * q)) & 0xFF);
+      sb.put(vm, b, cw);
+    }
   }
 
   void enc(Value v) {
     if (++depth > 512) pyl_error(vm, EXC_VALUE, "serialize: too deep");  // 清理统一走入口落地
-    if (v_is_none(v)) { sb.putc1(vm, 'N'); depth--; return; }
-    if (v == VAL_TRUE) { sb.putc1(vm, 'T'); depth--; return; }
-    if (v == VAL_FALSE) { sb.putc1(vm, 'F'); depth--; return; }
-    if (v_is_double(v)) {  // f<len>:<repr>（无终结 e，协议同脚本版）。
-      // 直渲染进栈缓冲：不再为每个 float 分配一个 Str（旧路径分配 + 复制）
-      sb.putc1(vm, 'f');
-      char buf[64];
-      put_strraw(buf, dbl_repr_to(buf, v_dbl(v)));
+    if (v_is_none(v)) { sb.putc1(vm, (char)ST_NONE); depth--; return; }
+    if (v == VAL_TRUE) { sb.putc1(vm, (char)ST_TRUE); depth--; return; }
+    if (v == VAL_FALSE) { sb.putc1(vm, (char)ST_FALSE); depth--; return; }
+    if (v_is_double(v)) {
+      uint64_t bits;
+      double d = v_dbl(v);
+      memcpy(&bits, &d, 8);
+      sb.putc1(vm, (char)ST_FLOAT);
+      put_u64le(bits);
       depth--;
       return;
     }
-    if (v_is_int(v) || (v_is_ptr(v) && v_ptr(v)->tt == T_INT64)) {  // i<十进制>e 直出
+    if (v_is_int(v) || (v_is_ptr(v) && v_ptr(v)->tt == T_INT64)) {
       int64_t x;
       v_as_int64(vm, v, &x);
-      sb.putc1(vm, 'i');
-      put_i64(x);
-      sb.putc1(vm, 'e');
+      sb.putc1(vm, (char)ST_INT);
+      put_zigzag(x);
       depth--;
       return;
     }
-    if (v_is_bigint(v)) {  // 大数：十进制串（同脚本版 str(v)）
-      sb.putc1(vm, 'i');
-      Str* s = pyl_strvalue(vm, v);
-      // PinGuard：转码产物 fresh 无根——op 只钉 v 不钉产物，sb.put 扩容窗（同 T_U32STR 分支 up 先例）
-      sb.put(vm, s->data, s->len);
-      sb.putc1(vm, 'e');
+    if (v_is_bigint(v)) {
+      BigInt* b = (BigInt*)v_ptr(v);
+      int64_t iv;
+      if (ser_bi_as_i64(b, &iv)) {  // 归一化：装得下 i64 的一律按 Int 编码
+        sb.putc1(vm, (char)ST_INT);
+        put_zigzag(iv);
+      } else {
+        sb.putc1(vm, (char)ST_BIGINT);
+        sb.putc1(vm, (char)((b->len && b->neg) ? 1 : 0));
+        put_len(b->len);
+        for (uint32_t i = 0; i < b->len; i++) put_uleb(b->limbs[i]);
+      }
       depth--;
       return;
     }
@@ -204,92 +311,94 @@ struct SerEnc {
     };
     auto memo_put = [&]() { memo.put(o); };
     switch (o->tt) {
-      case T_STR:
-        sb.putc1(vm, 's');
-        put_strbody((Str*)o);
+      case T_STR: {
+        Str* s = (Str*)o;
+        sb.putc1(vm, (char)ST_STR);
+        put_len(s->len);
+        put_raw(s->data, s->len);
         break;
+      }
       case T_DECIMAL: {
-        sb.putc1(vm, 'D');
+        sb.putc1(vm, (char)ST_DECIMAL);
         Str* ds = dec_to_str(vm, (Decimal*)o);  // 当前 ctx capitals——读回重建同值
-        put_strbody(ds);
+        put_len(ds->len);
+        put_raw(ds->data, ds->len);
         break;
       }
       case T_U32STR: {
-        sb.putc1(vm, 'U');
-        Str* us = pyl_u32str_to_str(vm, (U32Str*)o);
-        put_strbody(us);
+        U32Str* u = (U32Str*)o;
+        sb.putc1(vm, (char)ST_U32STR);
+        put_len(u->len);
+        for (uint32_t i = 0; i < u->len; i++) put_uleb(u->data[i]);
         break;
       }
-      case T_BYTES:
-        sb.putc1(vm, 'B');
-        put_hex((const uint8_t*)((Bytes*)o)->data, ((Bytes*)o)->len);
+      case T_BYTES: {
+        Bytes* b = (Bytes*)o;
+        sb.putc1(vm, (char)ST_BYTES);
+        put_len(b->len);
+        put_raw(b->data, b->len);
         break;
+      }
       case T_BYTEARRAY: {
         ByteArray* b = (ByteArray*)o;
-        sb.putc1(vm, 'A');
-        put_hex(b->data, b->size);
+        sb.putc1(vm, (char)ST_BYTEARRAY);
+        put_len(b->size);
+        put_raw(b->data, b->size);
         break;
       }
-      case T_ARRAY: {
-        Array* a = (Array*)o;
-        uint64_t nb = (uint64_t)a->size * arr_itemsize(a);
-        if (nb > 0xFFFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "serialize: array too large");
-        sb.putc1(vm, 'y');
-        sb.putc1(vm, arr_typecode_char(a));
-        put_hex(a->data, (uint32_t)nb);
+      case T_ARRAY:
+        enc_array((Array*)o);
         break;
-      }
-      case T_RANGE: {  // Ri<a>ei<b>ei<c>ee（不可变，无 memo）
+      case T_RANGE: {  // 不可变，无 memo
         Range* r = (Range*)o;
-        sb.putc1(vm, 'R');
-        sb.putc1(vm, 'i'); put_i64(r->start); sb.putc1(vm, 'e');
-        sb.putc1(vm, 'i'); put_i64(r->stop);  sb.putc1(vm, 'e');
-        sb.putc1(vm, 'i'); put_i64(r->step);  sb.putc1(vm, 'e');
-        sb.putc1(vm, 'e');
+        sb.putc1(vm, (char)ST_RANGE);
+        put_zigzag(r->start);
+        put_zigzag(r->stop);
+        put_zigzag(r->step);
         break;
       }
       case T_LIST: {
         if (memoed()) break;
-        memo_put();  // 先注册后编子元素（循环引用闭合，脚本版同序）
+        memo_put();  // 先注册后编子元素（循环引用闭合）
         List* l = (List*)o;
-        sb.putc1(vm, 'l');
+        sb.putc1(vm, (char)ST_LIST);
+        put_len(l->size);
         for (uint32_t i = 0; i < l->size; i++) enc(l->items[i]);  // nogc: 入口已 gc.freeze，窗内不发生回收
-        sb.putc1(vm, 'e');
         break;
       }
       case T_TUPLE: {  // 不作 memo 根（不可变）
         Tuple* t = (Tuple*)o;
-        sb.putc1(vm, 'u');
+        sb.putc1(vm, (char)ST_TUPLE);
+        put_len(t->len);
         for (uint32_t i = 0; i < t->len; i++) enc(t->items[i]);  // nogc: 同上
-        sb.putc1(vm, 'e');
         break;
       }
       case T_DICT: {
         if (memoed()) break;
         memo_put();
         Dict* d = (Dict*)o;
-        sb.putc1(vm, 'd');
+        sb.putc1(vm, (char)ST_DICT);
+        put_len(d->elive);
         for (uint32_t i = 0; i < d->esize; i++) {  // nogc: 入口已 gc.freeze，窗内不发生回收
           if (d->entries[i].k == VAL_UNDEF) continue;
           Value ek = d->entries[i].k, ev = d->entries[i].v;
           enc(ek);
           enc(ev);
         }
-        sb.putc1(vm, 'e');
         break;
       }
-      case T_SET: {  // set/frozenset 共用 T_SET（frozen 位分流 S/Z；frozenset 不作根）
+      case T_SET: {  // set/frozenset 共用 T_SET（frozen 位分流；frozenset 不作根）
         Set* s = (Set*)o;
         if (!s->frozen) {
           if (memoed()) break;
           memo_put();
         }
-        sb.putc1(vm, s->frozen ? 'Z' : 'S');
+        sb.putc1(vm, (char)(s->frozen ? ST_FROZENSET : ST_SET));
+        put_len(s->items->elive);
         for (uint32_t i = 0; i < s->items->esize; i++) {  // nogc: 入口已 gc.freeze，窗内不发生回收
           if (s->items->entries[i].k == VAL_UNDEF) continue;
           enc(s->items->entries[i].k);
         }
-        sb.putc1(vm, 'e');
         break;
       }
       case T_INSTANCE: {
@@ -318,14 +427,14 @@ struct SerEnc {
         [[maybe_unused]] PinGuard spg(vm, v_is_ptr(state) ? state : VAL_NONE);  // state 递归编期间保活
         if (memoed()) break;
         memo_put();
-        // v3：'K' 写 <len>:<module><len>:<qualname>（类名必须可限定；不再产出 v2 'C' 裸名标记）
         Str *mod = nullptr, *qn = nullptr;
         if (!type_qual_parts(vm, in->type, &mod, &qn)) { depth--; fail_type("instance without __module__"); }
-        sb.putc1(vm, 'K');
-        put_strbody(mod);
-        put_strbody(qn);
+        sb.putc1(vm, (char)ST_INSTANCE);
+        put_len(mod->len);
+        put_raw(mod->data, mod->len);
+        put_len(qn->len);
+        put_raw(qn->data, qn->len);
         enc(state);
-        sb.putc1(vm, 'e');
         break;
       }
       default:
@@ -368,69 +477,48 @@ struct SerDec {
     // 【审计 P1 2026-11-22】freeze-- 统一交入口 catch 落地（散点解冻并存会双重递减）
     pyl_error(vm, EXC_VALUE, "serialize: %s at %u", msg, i);
   }
-  uint8_t peek() {
+  uint8_t byte() {
     if (i >= n) fail("unexpected end");
-    return (uint8_t)s[i];
+    return (uint8_t)s[i++];
   }
-  void take(char ch) {
-    if (i >= n || s[i] != ch) fail("expected '%c'", ch);
-    i++;
-  }
-  uint32_t num() {  // 无符号数字串（len 前缀 / 回引序号）
-    uint32_t j = i;
-    while (j < n && s[j] >= '0' && s[j] <= '9') j++;
-    if (j == i) fail("expected number");
+  uint64_t uleb64() {
     uint64_t r = 0;
-    for (uint32_t k = i; k < j; k++) {
-      r = r * 10 + (uint64_t)(s[k] - '0');
-      if (r > 0xFFFFFFFFull) fail("number too large");
+    for (uint32_t k = 0; k < 10; k++) {
+      uint8_t b = byte();
+      if (k == 9) {  // 第 10 字节只允许 0x00/0x01（仅 bit63）
+        if (b > 1) fail("varint overflow");
+        r |= (uint64_t)b << 63;
+        return r;
+      }
+      r |= (uint64_t)(b & 0x7F) << (7 * k);
+      if (!(b & 0x80)) return r;
     }
-    i = j;
-    return (uint32_t)r;
+    fail("varint too long");  // 不可达
   }
-  // i 标记体：[+-]?数字+ 'e' —— i64 域内直取，超界升 bigint（脚本版 int 同梯升）
-  Value dec_int() {
-    uint32_t j = i;
-    if (j < n && (s[j] == '-' || s[j] == '+')) j++;
-    uint32_t ds = j;
-    while (j < n && s[j] >= '0' && s[j] <= '9') j++;
-    if (j == ds) fail("bad int");
-    int64_t iv;
-    if (str_to_int64(s + i, j - i, &iv)) {
-      i = j;
-      take('e');
-      return pyl_int(vm, iv);
-    }
-    bool neg = s[i] == '-';
-    uint32_t digits_at = i + ((s[i] == '-' || s[i] == '+') ? 1 : 0);  // bi_from_base 只收无符号
-    BigInt* b = bi_from_base(vm, 10, s + digits_at, j - digits_at);
-    if (neg && b->len) b->neg = 1;
-    i = j;
-    take('e');
-    return bi_canonical(vm, b);
+  uint32_t uleb32() {
+    uint64_t u = uleb64();
+    if (u > 0xFFFFFFFFull) fail("varint exceeds u32");
+    return (uint32_t)u;
   }
-  std::pair<uint32_t, uint32_t> len_colon() {  // <num>':'
-    uint32_t ln = num();
-    take(':');
+  int64_t zigzag() {
+    uint64_t u = uleb64();
+    return (int64_t)(u >> 1) ^ -(int64_t)(u & 1);
+  }
+  uint32_t len32() {
+    uint32_t ln = uleb32();
     if (ln > n - i) fail("length overflows input");
-    return {ln, i};
+    return ln;
   }
-  Bytes* dec_hex(uint32_t nbytes) {
-    if (nbytes > 0x7FFFFFFFu) fail("length overflows input");  // 防 nbytes*2 回绕
-    if (nbytes * 2 > n - i) fail("length overflows input");
-    Bytes* b = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + nbytes);
-    b->len = nbytes;
-    b->hash = 0;  // 先清字段（gc_alloc 不清零）
-    // 单趟：边校验边转换（旧版先整段校验再整段转换，两次扫）
-    const char* q = s + i;
-    for (uint32_t k = 0; k < nbytes; k++) {
-      int hi = pyl_hexval((uint8_t)q[2 * k]);
-      int lo = pyl_hexval((uint8_t)q[2 * k + 1]);
-      if (hi < 0 || lo < 0) fail("bad hex");
-      b->data[k] = (char)(hi * 16 + lo);
-    }
-    i += nbytes * 2;
-    return b;
+  uint32_t count_le_rem() {  // List/Tuple/Set/U32Str/BigInt：每个元素至少 1 字节
+    uint32_t c = uleb32();
+    if (c > n - i) fail("count overflows input");
+    return c;
+  }
+  void check_version() {
+    if (n == 0) fail("unexpected end");
+    uint8_t v = (uint8_t)s[0];
+    if (v != 0x04) { i = 0; fail("unsupported version %u", (unsigned)v); }
+    i = 1;
   }
 
   // ---------------- 类名解析（v3 限定名：精确键 → 显式表裸名键 → 跨 VM 唯一后缀） ----------------
@@ -479,16 +567,12 @@ struct SerDec {
     return as_class(hit);
   }
   // v3 解析序：限定键 → 裸 qualname 键（显式 classes 表，如 threads 的模块类收集）→ 唯一后缀
+  // 限定键与裸键走 O(1) 无临时 Str 查找；唯一后缀仅 miss 冷路径线性扫描。
   Value find_class(Dict* d, const char* mod, uint32_t ml, const char* qn, uint32_t ql) {
     if (!d) fail("unknown class %.*s.%.*s", cap_len(ml), mod, cap_len(ql), qn);
-    for (uint32_t k = 0; k < d->esize; k++) {
-      Entry& e = d->entries[k];
-      if (e.k == VAL_UNDEF) continue;
-      if (!(v_is_ptr(e.k) && v_ptr(e.k)->tt == T_STR)) continue;
-      if (key_is_qualified((Str*)v_ptr(e.k), mod, ml, qn, ql)) return as_class(e.v);
-    }
     Value out;
-    if (exact_key(d, qn, ql, &out)) return as_class(out);
+    if (dict_get_str_join_view(vm, d, mod, ml, '.', qn, ql, &out)) return as_class(out);
+    if (dict_get_str_view(vm, d, qn, ql, &out)) return as_class(out);
     out = suffix_class(d, qn, ql);
     if (out != VAL_UNDEF) return out;
     fail("unknown class %.*s.%.*s", cap_len(ml), mod, cap_len(ql), qn);
@@ -516,7 +600,7 @@ struct SerDec {
     e.f = f;
     return f;
   }
-  // 'K'：无参构造 → 入 refs → 解 state → __setstate__ → 收 'e'
+  // 无参构造 → 入 refs → 解 state → __setstate__
   Value make_instance(Dict* classes, Value cls) {
     // loads 入口已 gc.freeze：cls（T_TYPE，非移动）与 ctor 产物 obj 在解码窗内都不会被回收/搬迁。
     Value obj = pyl_call(vm, cls, nullptr, 0);
@@ -528,202 +612,246 @@ struct SerDec {
     if (f == VAL_UNDEF) fail("missing __setstate__");
     Value sargs[2] = {obj, state};
     pyl_call(vm, f, sargs, 2);      // 未绑定：显式传 self
-    take('e');
     return obj;
   }
 
+  int depth = 0;
   Value dec(Dict* classes) {
     if (++depth > 512) fail("too deep");
-    uint8_t c = peek();
+    uint8_t tag = byte();
     Value r;
-    switch (c) {
-      case 'N': i++; r = VAL_NONE; break;
-      case 'T': i++; r = VAL_TRUE; break;
-      case 'F': i++; r = VAL_FALSE; break;
-      case 'i': i++; r = dec_int(); break;
-      case 'f': {
-        i++;
-        auto [ln, at] = len_colon();
-        if (memchr(s + at, 0, ln) != nullptr) fail("bad float");
-        double d = 0.0;
-        bool ok;
-        if (ln < 64) {  // 快路径：栈缓冲 + std::from_chars（locale 无关、无堆分配）
-          char fbuf[64];
-          memcpy(fbuf, s + at, ln);
-          fbuf[ln] = 0;
-          const char* b = fbuf;
-          const char* e = fbuf + ln;
-          if (ln && *b == '+') b++;  // from_chars 不收前导 '+'（旧 strtod 接受）
-          auto fr = std::from_chars(b, e, d);
-          if (fr.ec == std::errc() && fr.ptr == e) {
-            ok = true;
-          } else {  // 溢出/下溢/异常写法：回落 strtod，保持旧语义
-            ok = str_to_double_l10n(fbuf, &d);
-          }
-        } else {  // 超长数字串：旧路径（堆缓冲 + 异常清理登记）
-          std::string fbuf(s + at, ln);
-          CxxGuard<std::string> gfbuf(vm, &fbuf);
-          ok = str_to_double_l10n(fbuf.c_str(), &d);
+    switch (tag) {
+      case ST_NONE: r = VAL_NONE; break;
+      case ST_FALSE: r = VAL_FALSE; break;
+      case ST_TRUE: r = VAL_TRUE; break;
+      case ST_INT: r = pyl_int(vm, zigzag()); break;
+      case ST_BIGINT: {
+        uint8_t neg = byte();
+        if (neg > 1) fail("bad bigint sign");
+        uint32_t cnt = count_le_rem();  // 每肢至少 1 字节
+        if ((uint64_t)cnt * 4 > 0xFFFFFFFFull - sizeof(BigInt))
+          fail("bigint too large");
+        BigInt* b = (BigInt*)gc_alloc(vm, T_BIGINT, sizeof(BigInt) + (size_t)cnt * 4);
+        b->len = 0;  // 半建窗防御：gc_alloc 不清零
+        b->neg = 0;
+        for (uint32_t k = 0; k < cnt; k++) {
+          uint64_t lim = uleb64();
+          if (lim >= 1000000000ull) fail("bad bigint limb");
+          b->limbs[k] = (uint32_t)lim;
         }
-        if (!ok) fail("bad float");
-        i = at + ln;
+        uint32_t ln = cnt;
+        while (ln && b->limbs[ln - 1] == 0) ln--;
+        b->len = ln;
+        b->neg = (uint8_t)((ln && neg) ? 1 : 0);
+        r = bi_canonical(vm, b);
+        break;
+      }
+      case ST_FLOAT: {
+        if (n - i < 8) fail("unexpected end");
+        uint64_t bits = 0;
+        for (int k = 0; k < 8; k++) bits |= (uint64_t)(uint8_t)s[i + k] << (8 * k);
+        i += 8;
+        double d;
+        memcpy(&d, &bits, 8);
         r = v_dblv(d);
         break;
       }
-      case 's': {
-        i++;
-        auto [ln, at] = len_colon();
-        r = v_ptrv(pyl_str_new(vm, s + at, ln, false));  // v2：len 即字节
-        i = at + ln;
+      case ST_STR: {
+        uint32_t ln = len32();
+        const char* p = s + i;
+        i += ln;
+        r = v_ptrv(pyl_str_new(vm, p, ln, false));
         break;
       }
-      case 'U': {
-        i++;
-        auto [ln, at] = len_colon();
-        Str* us = pyl_str_new(vm, s + at, ln, false);
-        r = v_ptrv(pyl_u32str_from_str(vm, us));
-        i = at + ln;
-        break;
-      }
-      case 'D': {
-        i++;
-        auto [ln, at] = len_colon();
-        Str* ds = pyl_str_new(vm, s + at, ln, false);
+      case ST_DECIMAL: {
+        uint32_t ln = len32();
+        const char* p = s + i;
+        i += ln;
+        Str* ds = pyl_str_new(vm, p, ln, false);
         PinGuard dp(vm, v_ptrv(ds));  // 构造窗保活
         r = dec_construct(vm, v_ptrv(ds), nullptr);
-        i = at + ln;
         break;
       }
-      case 'B': {
-        i++;
-        auto [ln, at] = len_colon();
-        (void)at;
-        r = v_ptrv(dec_hex(ln));
+      case ST_U32STR: {
+        uint32_t cnt = count_le_rem();
+        if (cnt > 0x0FFFFFFFu) fail("u32str too large");
+        U32Str* u = pyl_u32str_alloc(vm, cnt);
+        for (uint32_t k = 0; k < cnt; k++) {
+          uint64_t cp = uleb64();
+          if (cp > 0x10FFFFull) fail("bad codepoint");
+          u->data[k] = (uint32_t)cp;
+        }
+        pyl_u32str_finalize(u, cnt);
+        r = v_ptrv(u);
         break;
       }
-      case 'A': {
-        i++;
-        auto [ln, at] = len_colon();
-        (void)at;
-        Value hb = v_ptrv(dec_hex(ln));
-        ByteArray* b = pyl_new_bytearray(vm, v_bl_data(hb), ln);  // 紧邻的一次分配：无 GC 点
-        r = v_ptrv(b);
+      case ST_BYTES: {
+        uint32_t ln = len32();
+        const char* p = s + i;
+        i += ln;
+        r = v_ptrv(pyl_new_bytes(vm, p, ln));
         break;
       }
-      case 'y': {
-        i++;
-        char tc = (char)peek();  // 先判界（旧版 s[i++] 越过末字节 → 越界读）
-        i++;
-        auto [ln, at] = len_colon();
-        (void)at;
-        Value hb = v_ptrv(dec_hex(ln));
+      case ST_BYTEARRAY: {
+        uint32_t ln = len32();
+        const char* p = s + i;
+        i += ln;
+        r = v_ptrv(pyl_new_bytearray(vm, p, ln));
+        break;
+      }
+      case ST_ARRAY: {
+        char tc = (char)byte();
+        uint8_t cw = arr_canon_width(tc);
+        if (!cw) fail("bad typecode");
+        uint32_t cnt = uleb32();
+        if (cnt > 0x7FFFFFFFu) fail("count overflows input");
+        if ((uint64_t)cnt * cw > (uint64_t)(n - i)) fail("count overflows input");
         Array* a = pyl_new_array(vm, tc);
+        PinGuard pa(vm, v_ptrv(a));
         uint8_t isz = arr_itemsize(a);
-        if (ln % isz != 0) fail("bad array bytes");
-        if (ln) {
-          // 必须走 arr_reserve：它经 gc_block_grow_checked 分配并 gc_payload_add 记账，与
-          // gc_free_array 的 gc_payload_sub/gc_block_free 成对。直接 pyl_realloc_checked 会让
-          // 分配器块被 gc_block_free 塞进 pool 空闲链（后续当作 GC 块复用），payload 记账也永久漂移。
-          arr_reserve(vm, a, ln / isz);
-          a->size = ln / isz;  // arr_reserve 只保证容量（2 的幂），size 由调用方定
-          memcpy(a->data, v_bl_data(hb), ln);
+        if (cnt) {
+          arr_reserve(vm, a, cnt);
+          a->size = cnt;
+        }
+        if (cnt) {
+          const uint8_t* src = (const uint8_t*)(s + i);
+          if (isz == cw && host_is_le()) {
+            memcpy(a->data, src, (size_t)cnt * cw);
+          } else {
+            bool is_float = (tc == 'f' || tc == 'd');
+            bool is_signed = (tc == 'b' || tc == 'h' || tc == 'i' || tc == 'l' || tc == 'q');
+            for (uint32_t k = 0; k < cnt; k++) {
+              const uint8_t* p = src + (size_t)k * cw;
+              uint64_t u = 0;
+              for (uint8_t q = 0; q < cw; q++) u |= (uint64_t)p[q] << (8 * q);
+              uint8_t* dst = a->data + (size_t)k * isz;
+              if (is_float) {
+                if (cw == 4) {
+                  uint32_t u32 = (uint32_t)u;
+                  float f;
+                  memcpy(&f, &u32, 4);
+                  memcpy(dst, &f, 4);
+                } else {
+                  double d;
+                  memcpy(&d, &u, 8);
+                  memcpy(dst, &d, 8);
+                }
+              } else {
+                if (isz < cw) {  // 规范更宽（Windows x64 的 l/L）：检查原生可表示范围
+                  if (is_signed) {
+                    int64_t sv = (cw == 8) ? (int64_t)u : (int64_t)u;
+                    if (cw < 8) {
+                      uint32_t bits = cw * 8;
+                      if (u & (1ull << (bits - 1))) sv = (int64_t)(u | ~((1ull << bits) - 1));
+                    }
+                    int64_t lo = -(int64_t)(1ull << (8 * isz - 1));
+                    int64_t hi = (int64_t)((1ull << (8 * isz - 1)) - 1);
+                    if (sv < lo || sv > hi)
+                      pyl_error(vm, EXC_OVERFLOW, "array element out of range");
+                    u = (uint64_t)sv;
+                  } else {
+                    uint64_t maxv = (1ull << (8 * isz)) - 1;
+                    if (u > maxv)
+                      pyl_error(vm, EXC_OVERFLOW, "array element out of range");
+                  }
+                }
+                store_native_u64(dst, isz, u);
+              }
+            }
+          }
+          i += cnt * cw;
         }
         r = v_ptrv(a);
         break;
       }
-      case 'R': {
-        i++;
-        Value a = dec(classes), b2 = dec(classes), c3 = dec(classes);
-        int64_t ia, ib, ic;
-        if (!v_as_int64(vm, a, &ia) || !v_as_int64(vm, b2, &ib) || !v_as_int64(vm, c3, &ic))
-          fail("bad range args");
-        take('e');
-        if (ic == 0) fail("range step cannot be zero");
-        r = v_ptrv(pyl_new_range(vm, ia, ib, ic));
+      case ST_RANGE: {
+        int64_t a = zigzag(), b = zigzag(), c = zigzag();
+        if (c == 0) fail("range step cannot be zero");
+        r = v_ptrv(pyl_new_range(vm, a, b, c));
         break;
       }
-      case 'r': {
-        i++;
-        uint32_t idx = num();
-        take('e');
+      case ST_REF: {
+        uint32_t idx = uleb32();
         if (idx >= refs.size()) fail("bad reference");
         r = refs[idx];
         break;
       }
-      case 'l': {
-        i++;
+      case ST_LIST: {
+        uint32_t cnt = count_le_rem();
         List* l = pyl_new_list(vm);
         [[maybe_unused]] PinGuard p(vm, v_ptrv(l));  // L3 守卫化：子元素递归期间保活
-        refs.push_back(v_ptrv(l));  // 无再入改写——原防御性回写删除
-        while (peek() != 'e') {  // nogc: 入口已 gc.freeze，窗内不发生回收
+        list_reserve(vm, l, cnt);
+        refs.push_back(v_ptrv(l));
+        for (uint32_t k = 0; k < cnt; k++) {  // nogc: 入口已 gc.freeze，窗内不发生回收
           Value x = dec(classes);
           list_push(vm, l, x);
         }
-        i++;
         r = v_ptrv(l);
         break;
       }
-      case 'u': {  // tuple：不作 refs 根
-        i++;
-        // 用 GC 容器收集（旧 std::vector 在 dec 抛错时需手动保证释放 → 改用 GC 容器）
-        List* l = pyl_new_list(vm);
-        PinGuard p(vm, v_ptrv(l));  // 子元素递归期间保活（ABI v7：分配不自动入根）
-        while (peek() != 'e') {
-          Value x = dec(classes);
-          list_push(vm, l, x);
-        }
-        i++;
-        r = v_ptrv(pyl_new_tuple(vm, l->items, l->size));
+      case ST_TUPLE: {  // 不作 refs 根
+        uint32_t cnt = count_le_rem();
+        Tuple* t = pyl_new_tuple_n(vm, cnt);
+        PinGuard p(vm, v_ptrv(t));  // 子元素递归期间保活
+        for (uint32_t k = 0; k < cnt; k++) t->items[k] = dec(classes);
+        t->len = cnt;
+        if (cnt && !gc_is_young_object(vm, (GCObject*)t))
+          for (uint32_t k = 0; k < cnt; k++) gc_barrier(vm, (GCObject*)t, t->items[k]);
+        r = v_ptrv(t);
         break;
       }
-      case 'd': {
-        i++;
+      case ST_DICT: {
+        uint32_t cnt = uleb32();
+        if ((uint64_t)cnt * 2 > (uint64_t)(n - i)) fail("count overflows input");
         Dict* d = pyl_new_dict(vm);
-        [[maybe_unused]] PinGuard p(vm, v_ptrv(d));  // L3 守卫化：同 'l'
+        [[maybe_unused]] PinGuard p(vm, v_ptrv(d));  // L3 守卫化：同 ST_LIST
+        dict_reserve(vm, d, cnt);
         refs.push_back(v_ptrv(d));
-        while (peek() != 'e') {  // nogc: 入口已 gc.freeze，窗内不发生回收
-          Value k = dec(classes);
-          Value v = dec(classes);
-          dict_set(vm, d, k, v);
+        for (uint32_t k = 0; k < cnt; k++) {  // nogc: 入口已 gc.freeze，窗内不发生回收
+          Value key = dec(classes);
+          Value val = dec(classes);
+          dict_set(vm, d, key, val);
         }
-        i++;
         r = v_ptrv(d);
         break;
       }
-      case 'S': case 'Z': {
-        i++;
-        Set* st = pyl_new_set(vm, c == 'Z');  // Z = frozenset
-        [[maybe_unused]] PinGuard p(vm, v_ptrv(st));  // L3 守卫化：同 'l'
-        if (c == 'S') refs.push_back(v_ptrv(st));  // frozenset 不作根
-        while (peek() != 'e') {  // nogc: 入口已 gc.freeze，窗内不发生回收
+      case ST_SET: case ST_FROZENSET: {
+        bool frozen = tag == ST_FROZENSET;
+        uint32_t cnt = count_le_rem();
+        Set* st = pyl_new_set(vm, frozen);
+        [[maybe_unused]] PinGuard p(vm, v_ptrv(st));  // L3 守卫化：同 ST_LIST
+        dict_reserve(vm, st->items, cnt);
+        if (!frozen) refs.push_back(v_ptrv(st));  // frozenset 不作根
+        for (uint32_t k = 0; k < cnt; k++) {  // nogc: 入口已 gc.freeze，窗内不发生回收
           Value x = dec(classes);
           dict_set(vm, st->items, x, VAL_NONE);
         }
-        i++;
         r = v_ptrv(st);
         break;
       }
-      case 'K': {  // v3：K<len>:<module><len>:<qualname><state>e（无分隔符，两个长度前缀定界）
-        i++;
-        auto [ml, mat] = len_colon();
-        i = mat + ml;
-        auto [ql, qat] = len_colon();
-        i = qat + ql;
+      case ST_INSTANCE: {
+        uint32_t ml = len32();
+        uint32_t mat = i;
+        i += ml;
+        uint32_t ql = len32();
+        uint32_t qat = i;
+        i += ql;
         // 零分配：直接用载荷内字节区间解析（旧版每实例为 module/qualname 各建一个 Str）
         r = make_instance(classes, class_at(classes, mat, ml, qat, ql));
         break;
       }
       default:
-        fail("bad tag");
+        fail("bad tag %u", (unsigned)tag);
     }
     depth--;
     return r;
   }
-  int depth = 0;
 };
 
 // ---------------- 模块入口（导出给 stdlib.cpp 挂接——new_module/mod_fn 为其内部static；匿名 namespace 内的 SerEnc/SerDec 对本 TU 可见）
 }  // namespace
+
+static Dict* ser_registry(VM& vm);  // 定义见下
 
 Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "dumps() takes exactly one argument");
@@ -742,8 +870,9 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
   try {
   {
     pyl_sb_register(vm, &e.sb);
+    e.sb.putc1(vm, (char)0x04);  // v4 版本字节
     e.enc(SR_ARG(0));
-    Str* out = pyl_str_raw(vm, e.sb.p, e.sb.len);  // 登记期分配：OOM 落地经 sb_cleanup 回收
+    Bytes* out = pyl_new_bytes(vm, e.sb.p, e.sb.len);  // 登记期分配：OOM 落地经 sb_cleanup 回收
     pyl_sb_unregister(vm, &e.sb);
     e.sb.free_buf(vm);
     vm.gc.freeze--;
@@ -758,6 +887,53 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
     throw;
   } catch (...) {
     // 非 PylThrown（std::bad_alloc 等）：同一收口，避免 freeze/recover/缓冲泄漏。
+    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
+                     localpin_n0);
+    vm.gc.freeze--;
+    e.memo.release();
+    throw;
+  }
+}
+
+// 内部字节入口：编码结果用 malloc 交付（不建 GC Bytes）；allocator 失败按 OOM 抛。
+bool pyl_ser_dumps_buf(VM& vm, Value v, char** out_p, uint32_t* out_n) {
+  if (out_p) *out_p = nullptr;
+  if (out_n) *out_n = 0;
+  vm.gc.freeze++;
+  SerEnc e(vm);
+  jmp_buf dz_jb;
+  jmp_buf* volatile dz_saved = vm.recover;
+  Coroutine* volatile dz_co = vm.co;
+  CallInfo* volatile dz_ci = vm.co->ci;
+  uint32_t volatile dz_top = vm.co->stack_top;
+  uint32_t volatile entry_roots_n = vm.co->roots_n;
+  uint32_t volatile pause_d0 = vm.pause_n;
+  uint32_t volatile localpin_n0 = vm.local_pin_n;
+  vm.recover = &dz_jb;
+  try {
+  {
+    pyl_sb_register(vm, &e.sb);
+    e.sb.putc1(vm, (char)0x04);
+    e.enc(v);
+    uint32_t len = e.sb.len;
+    char* buf = (char*)malloc(len ? len : 1);  // 调用方 free
+    if (!buf) pyl_throw_oom(vm, len);
+    if (len) memcpy(buf, e.sb.p, len);
+    pyl_sb_unregister(vm, &e.sb);
+    e.sb.free_buf(vm);
+    vm.gc.freeze--;
+    vm.recover = dz_saved;
+    if (out_p) *out_p = buf;
+    if (out_n) *out_n = len;
+    return true;
+  }
+  } catch (const PylThrown&) {
+    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
+                     localpin_n0);
+    vm.gc.freeze--;
+    e.memo.release();
+    throw;
+  } catch (...) {
     pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
                      localpin_n0);
     vm.gc.freeze--;
@@ -810,21 +986,9 @@ Value pyl_ser_registry(VM& vm, uint32_t, int, Dict*) {
   return v_ptrv(ser_registry(vm));  // 只读约定（调用方勿改）
 }
 
-Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  if (nargs < 1 || nargs > 2) pyl_error(vm, EXC_TYPE, "loads() takes 1 or 2 arguments");
-  Value sv = SR_ARG(0);
-  if (!v_is_ptr(sv) || v_ptr(sv)->tt != T_STR)
-    pyl_error(vm, EXC_TYPE, "loads expects str");
-  // classes 语义：显式提供即优先（白名单/覆盖——含显式 {} 空白名单）
-  Dict* classes = nullptr;
-  if (nargs == 2 && !v_is_none(SR_ARG(1))) {
-    if (!v_is_ptr(SR_ARG(1)) || v_ptr(SR_ARG(1))->tt != T_DICT)
-      pyl_error(vm, EXC_TYPE, "classes must be dict");
-    classes = (Dict*)v_ptr(SR_ARG(1));
-  }
-  if (!classes) classes = ser_registry(vm);
-  Str* s = (Str*)v_ptr(sv);
-  SerDec d(vm, s->data, s->len);
+// 解码公共实现：data 指向 bytes/bytearray 或调用方 own-buffer；pin 为持有该缓冲的 GC 值（裸缓冲传 VAL_NONE）。
+static Value ser_decode(VM& vm, const char* data, uint32_t len, Dict* classes, Value pin) {
+  SerDec d(vm, data, len);
   vm.gc.freeze++;
   jmp_buf dz_jb;
   jmp_buf* volatile dz_saved = vm.recover;
@@ -836,7 +1000,8 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t volatile localpin_n0 = vm.local_pin_n;
   vm.recover = &dz_jb;
   try {
-  [[maybe_unused]] PinGuard spg(vm, sv);  // L3 守卫化：解码期间保活输入串（异常 残留=一帧过度保活，自愈）
+  [[maybe_unused]] PinGuard spg(vm, pin);  // L3 守卫化：解码期间保活输入缓冲宿主（异常残留=一帧过度保活，自愈）
+  d.check_version();
   Value r = d.dec(classes);
   if (d.i != d.n) d.fail("trailing data");
   vm.gc.freeze--;
@@ -855,6 +1020,36 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
     std::vector<Value>().swap(d.refs);
     throw;
   }
+}
+
+Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs < 1 || nargs > 2) pyl_error(vm, EXC_TYPE, "loads() takes 1 or 2 arguments");
+  Value sv = SR_ARG(0);
+  if (!v_is_ptr(sv) || !(v_ptr(sv)->tt == T_BYTES || v_ptr(sv)->tt == T_BYTEARRAY))
+    pyl_error(vm, EXC_TYPE, "loads expects bytes");
+  // classes 语义：显式提供即优先（白名单/覆盖——含显式 {} 空白名单）
+  Dict* classes = nullptr;
+  if (nargs == 2 && !v_is_none(SR_ARG(1))) {
+    if (!v_is_ptr(SR_ARG(1)) || v_ptr(SR_ARG(1))->tt != T_DICT)
+      pyl_error(vm, EXC_TYPE, "classes must be dict");
+    classes = (Dict*)v_ptr(SR_ARG(1));
+  }
+  if (!classes) classes = ser_registry(vm);
+  const char* data = (const char*)v_bl_data(sv);
+  uint32_t len = v_bl_len(sv);
+  if (v_ptr(sv)->tt == T_BYTEARRAY) {
+    // bytearray 可被 __setstate__ 用户代码修改/重分配（可搬且 data 会 realloc），先拷贝一份稳定输入
+    std::string copy;
+    if (len) copy.assign(data, len);
+    CxxGuard<std::string> gc(vm, &copy);
+    return ser_decode(vm, len ? copy.data() : "", len, classes, sv);
+  }
+  return ser_decode(vm, data, len, classes, sv);
+}
+
+Value pyl_ser_loads_buf(VM& vm, const char* p, uint32_t n, Dict* classes) {
+  if (!classes) classes = ser_registry(vm);
+  return ser_decode(vm, p, n, classes, VAL_NONE);
 }
 
 }  // namespace pyl

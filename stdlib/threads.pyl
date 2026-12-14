@@ -28,26 +28,26 @@ def _to_ms(timeout):
     return -1 if timeout is None else int(timeout * 1000)
 
 def send(ch, v, timeout=None):
-    """向 channel 发送一个值（经 serialize 拷贝；有界满则等待）。"""
-    if not __th_send(ch, serialize.dumps(v), _to_ms(timeout)):
+    """向 channel 发送一个值（v4 编码入队；有界满则等待）。"""
+    if not __th_send_ser(ch, v, _to_ms(timeout)):
         raise ValueError('send on closed channel')
 
 def recv(ch, timeout=None):
     """阻塞接收一个值；关闭抛 Closed、超时抛 RuntimeError。"""
     ms = _to_ms(timeout)
-    r = __th_recv(ch, ms)
+    r = __th_recv_ser(ch, ms)
     if r is None:
         raise Closed('channel closed')
     if r is False:
         raise RuntimeError('recv timeout')
-    return serialize.loads(r)
+    return r
 
 def try_recv(ch):
     """非阻塞接收：无消息/关闭/超时皆返回 None。"""
-    r = __th_recv(ch, 0)
+    r = __th_recv_ser(ch, 0)
     if r is None or r is False:
         return None
-    return serialize.loads(r)
+    return r
 
 def close(ch):
     """关闭 channel（接收侧排空后收到 Closed）。"""
@@ -68,13 +68,13 @@ def join(t, timeout=None):
     ms = _to_ms(timeout)
     if not __th_join(t, ms):
         raise RuntimeError('join timeout')
-    r = __th_result(t)
+    r = __th_result_ser(t)
     if r is None:
         raise RuntimeError('thread has no result')
     ok, payload = r
     if not ok:
         raise RuntimeError('thread failed: ' + payload)
-    return serialize.loads(payload)
+    return payload
 
 def is_alive(t):
     """线程是否仍在运行。"""
@@ -108,7 +108,7 @@ def _drain():
             if not ent:
                 _WATCH.pop(obj, None)
                 break
-            r = __th_watch(obj)
+            r = __th_watch_ser(obj)
             if r is None:
                 break
             fut, kind = _peek(ent)
@@ -125,12 +125,7 @@ def _drain():
                     if not ent:
                         _WATCH.pop(obj, None)
                     if not fut.done():
-                        try:
-                            val = serialize.loads(r)
-                        except Exception as e:
-                            fut.set_exception(e)
-                        else:
-                            fut.set_result(val)
+                        fut.set_result(r)
             else:
                 _WATCH.pop(obj, None)  # 线程终结：所有等待者同结果
                 if not r[0]:
@@ -139,16 +134,9 @@ def _drain():
                         if not f.done():
                             f.set_exception(exc)
                 else:
-                    try:
-                        val = serialize.loads(r[1])
-                    except Exception as e:
-                        for f, k in ent:
-                            if not f.done():
-                                f.set_exception(e)
-                    else:
-                        for f, k in ent:
-                            if not f.done():
-                                f.set_result(val)
+                    for f, k in ent:
+                        if not f.done():
+                            f.set_result(r[1])
                 break
 
 def _waiting():
@@ -161,32 +149,26 @@ def arecv(ch):
     """await 接收：channel 有消息或关闭（threads.Closed）时恢复（返回 Future）。
     就绪即关闭/失败同样返回已置异常的 Future——同步 raise 会在 gather() 建任务前炸穿调用方。"""
     # FIFO：已有等待者时不得走快路径抢消息，否则后来的 arecv 会截走先注册者的消息
-    r = None if ch in _WATCH else __th_watch(ch)
+    r = None if ch in _WATCH else __th_watch_ser(ch)
     fut = asyncio.get_event_loop().create_future()
     if r is None:
         _WATCH.setdefault(ch, collections.deque()).append((fut, 'c'))
     elif r is False:
         fut.set_exception(Closed('channel closed'))
     else:
-        try:
-            fut.set_result(serialize.loads(r))
-        except Exception as e:  # 反序列化失败进 Future，不同步炸穿调用方
-            fut.set_exception(e)
+        fut.set_result(r)
     return fut
 
 def ajoin(t):
     """await 等待线程结束并返回其结果（返回 Future；失败以 RuntimeError 传播）。"""
-    r = __th_watch(t)
+    r = __th_watch_ser(t)
     fut = asyncio.get_event_loop().create_future()
     if r is None:
         _WATCH.setdefault(t, collections.deque()).append((fut, 't'))
     elif not r[0]:
         fut.set_exception(RuntimeError('thread failed: ' + r[1]))
     else:
-        try:
-            fut.set_result(serialize.loads(r[1]))
-        except Exception as e:
-            fut.set_exception(e)
+        fut.set_result(r[1])
     return fut
 
 def __th_main(mod, qual, args_ser, cids):

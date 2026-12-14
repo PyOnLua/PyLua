@@ -1,23 +1,22 @@
 # 743 — serialize memo 表：内联 64 槽开放寻址 + 首次容器才初始化 + 超限堆扩容。
-# 协议输出与旧 unordered_map 实现逐字节一致（序号按首次访问顺序），
-# 别名/自环在扩容后仍能正确回引，异常中断不污染后续调用。
+# v4 输出序号按首次访问顺序；别名/自环在扩容后仍能正确回引，异常中断不污染后续调用。
 import serialize
 
 # ① 精确输出：共享引用 / 自环 / tuple 不作 memo 根 / set 共享
 shared = [1]
-print(serialize.dumps([shared, shared]))
+print(serialize.dumps([shared, shared]).hex())
 cyc = []
 cyc.append(cyc)
-print(serialize.dumps(cyc))
+print(serialize.dumps(cyc).hex())
 d = {}
 d['self'] = d
-print(serialize.dumps(d))
+print(serialize.dumps(d).hex())
 st = {7}
-print(serialize.dumps([st, st]))
-print(serialize.dumps((shared, shared)))
+print(serialize.dumps([st, st]).hex())
+print(serialize.dumps((shared, shared)).hex())
 
-# ② 标量路径不触发 memo 表，输出不变
-print(serialize.dumps(123), serialize.dumps('abc'), serialize.dumps(b'ab'))
+# ② 标量路径不触发 memo 表
+print(serialize.dumps(123).hex(), serialize.dumps('abc').hex(), serialize.dumps(b'ab').hex())
 
 # ③ 超过内联容量（64 槽，约 44 个 memo 根即扩容）后仍保持别名与自环
 subs = []
@@ -39,4 +38,4 @@ try:
 except TypeError:
     print('TypeError')
 print(serialize.loads(serialize.dumps({'ok': [1, 2]})) == {'ok': [1, 2]})
-print(serialize.dumps([shared, shared]))
+print(serialize.dumps([shared, shared]).hex())

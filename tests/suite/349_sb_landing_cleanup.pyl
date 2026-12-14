@@ -19,7 +19,7 @@ twice('json', lambda: json.dumps(set(), default=os.path.join))
 class A:
     pass
 A.__setstate__ = os.path.join
-twice('ser', lambda: serialize.loads('K8:__main__1:Ai5ee', {'A': A}))
+twice('ser', lambda: serialize.loads(b'\x04\x12\x08__main__\x01A\x03\x0a', {'A': A}))
 # ④ csv.writer.writerow 的 __iter__ 是原生方法（csv_mod.cpp csv_writerow_val 的落点）
 class Boom:
     pass

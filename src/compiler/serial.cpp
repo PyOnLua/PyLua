@@ -2,6 +2,7 @@
 
 #include "../pyl.h"
 #include "../core/fs_path.h"
+#include "miniz.h"
 #include <atomic>
 #include <chrono>
 #include <new>
@@ -11,15 +12,9 @@
 
 namespace pyl {
 
-// ---------------- CRC32（IEEE，查表免生成——逐位多项式，文件小可接受） ----
+// ---------------- CRC32（IEEE）：复用 miniz 的查表实现（与 zip/zlib 同源） ----------------
 static uint32_t crc32_buf(const uint8_t* p, size_t n) {
-  uint32_t c = 0xFFFFFFFFu;
-  for (size_t i = 0; i < n; i++) {
-    c ^= p[i];
-    for (int k = 0; k < 8; k++)
-      c = (c >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(c & 1)));
-  }
-  return c ^ 0xFFFFFFFFu;
+  return (uint32_t)mz_crc32(0, (const mz_uint8*)p, n);
 }
 
 // ---------------- XTEA-32 与内嵌密钥 ----
@@ -95,6 +90,13 @@ struct Writer {
   }
 };
 
+static inline bool ser_host_le() {
+  static const bool le = ([]() { uint16_t x = 1; return *(const uint8_t*)&x == 1; })();
+  return le;
+}
+static inline uint32_t rd_u32le(const uint8_t* p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
 struct Reader {
   const uint8_t* p;
   size_t n, pos = 0;
@@ -110,14 +112,26 @@ struct Reader {
   }
   size_t rem() const { return pos <= n ? n - pos : 0; }
   uint8_t r8() { return pos < n ? p[pos++] : (bad = true, 0); }
-  uint32_t r32() {
-    uint32_t v = 0;
-    for (int i = 0; i < 4; i++) v |= (uint32_t)r8() << (i * 8);
+  uint32_t r32() {  // 格式恒 little-endian；小端主机一次 memcpy
+    if (pos + 4 > n) { bad = true; return 0; }
+    uint32_t v;
+    if (ser_host_le()) {
+      memcpy(&v, p + pos, 4);
+    } else {
+      v = rd_u32le(p + pos);
+    }
+    pos += 4;
     return v;
   }
   uint64_t r64() {
+    if (pos + 8 > n) { bad = true; return 0; }
     uint64_t v = 0;
-    for (int i = 0; i < 8; i++) v |= (uint64_t)r8() << (i * 8);
+    if (ser_host_le()) {
+      memcpy(&v, p + pos, 8);
+    } else {
+      for (int i = 0; i < 8; i++) v |= (uint64_t)p[pos + i] << (i * 8);
+    }
+    pos += 8;
     return v;
   }
   bool rstr(char** out, uint32_t* len) {
@@ -298,33 +312,46 @@ static Proto* alloc_proto(VM& vm, uint32_t ncode, uint32_t nk, uint32_t nprotos,
                           uint32_t nvarnames, uint32_t nlocalvars) {
   Proto* p = (Proto*)gc_alloc(vm, T_PROTO, sizeof(Proto));
   memset((char*)p + sizeof(GCObject), 0, sizeof(Proto) - sizeof(GCObject));
-  // 八个数组先分配到局部、全部到手后再成对写入"指针 + 计数"：原先先写全部计数再逐个分配，任一失败返回 nullptr，留下"计数非零、指针为空"的半建对象
-  Instruction* code = (Instruction*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (ncode + 1) * sizeof(Instruction));
-  uint32_t* lines = (uint32_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (ncode + 1) * sizeof(uint32_t));
-  Value* k = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nk + 1) * sizeof(Value));
-  Proto** protos = (Proto**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nprotos + 1) * sizeof(Proto*));
-  UpvalDesc* upvals = (UpvalDesc*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nupvals + 1) * sizeof(UpvalDesc));
-  Str** param_names = (Str**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nparams + 1) * sizeof(Str*));
-  TryBlock* tryb = (TryBlock*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (ntry + 1) * sizeof(TryBlock));
-  Str** kwonly_names = (Str**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nkwo + 1) * sizeof(Str*));
-  Str** varnames = (Str**)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (nvarnames + 1) * sizeof(Str*));
-  ProtoLocalVar* localvars = (ProtoLocalVar*)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
-                                                         (nlocalvars + 1) * sizeof(ProtoLocalVar));
-  // 分配失败判空（自定义分配器可返 null；直 memcpy 即空指针写）。数组尚未挂到 p 上，逐个释放
-  if (!code || !lines || !k || !protos || !upvals || !param_names || !tryb || !kwonly_names ||
-      !varnames || !localvars) {
-    vm.alloc_fn(vm.alloc_ud, code, 0, 0);
-    vm.alloc_fn(vm.alloc_ud, lines, 0, 0);
-    vm.alloc_fn(vm.alloc_ud, k, 0, 0);
-    vm.alloc_fn(vm.alloc_ud, protos, 0, 0);
-    vm.alloc_fn(vm.alloc_ud, upvals, 0, 0);
-    vm.alloc_fn(vm.alloc_ud, param_names, 0, 0);
-    vm.alloc_fn(vm.alloc_ud, tryb, 0, 0);
-    vm.alloc_fn(vm.alloc_ud, kwonly_names, 0, 0);
-    vm.alloc_fn(vm.alloc_ud, varnames, 0, 0);
-    vm.alloc_fn(vm.alloc_ud, localvars, 0, 0);
-    return nullptr;
-  }
+  // 零计数段不分配；非零段按对齐合并为一次连续块分配（p->arrays 记基址，gc_free_proto 单次释放）。
+  // 分配失败时 p 保持全零（计数=0/指针=null），由通用回收安全释放。
+  const size_t NO = (size_t)-1;
+  size_t total = 0;
+  auto place = [&](uint64_t count, size_t elem, size_t align) -> size_t {
+    if (count == 0 || total == NO) return NO;
+    size_t off = (total + align - 1) & ~(align - 1);
+    uint64_t bytes = (count + 1) * (uint64_t)elem;  // +1 尾槽语义与原逐段分配一致
+    if (bytes > (uint64_t)(NO - off)) {
+      total = NO;
+      return NO;
+    }
+    total = off + (size_t)bytes;
+    return off;
+  };
+  size_t o_code = place(ncode, sizeof(Instruction), alignof(Instruction));
+  size_t o_lines = place(ncode, sizeof(uint32_t), alignof(uint32_t));
+  size_t o_k = place(nk, sizeof(Value), alignof(Value));
+  size_t o_protos = place(nprotos, sizeof(Proto*), alignof(Proto*));
+  size_t o_upvals = place(nupvals, sizeof(UpvalDesc), alignof(UpvalDesc));
+  size_t o_pnames = place(nparams, sizeof(Str*), alignof(Str*));
+  size_t o_tryb = place(ntry, sizeof(TryBlock), alignof(TryBlock));
+  size_t o_kwo = place(nkwo, sizeof(Str*), alignof(Str*));
+  size_t o_vnames = place(nvarnames, sizeof(Str*), alignof(Str*));
+  size_t o_lvars = place(nlocalvars, sizeof(ProtoLocalVar), alignof(ProtoLocalVar));
+  if (total == NO) return nullptr;
+  uint8_t* base = total ? (uint8_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, total) : nullptr;
+  if (total && !base) return nullptr;
+  p->arrays = base;
+  auto at = [&](size_t off) -> uint8_t* { return off == NO ? nullptr : base + off; };
+  Instruction* code = (Instruction*)at(o_code);
+  uint32_t* lines = (uint32_t*)at(o_lines);
+  Value* k = (Value*)at(o_k);
+  Proto** protos = (Proto**)at(o_protos);
+  UpvalDesc* upvals = (UpvalDesc*)at(o_upvals);
+  Str** param_names = (Str**)at(o_pnames);
+  TryBlock* tryb = (TryBlock*)at(o_tryb);
+  Str** kwonly_names = (Str**)at(o_kwo);
+  Str** varnames = (Str**)at(o_vnames);
+  ProtoLocalVar* localvars = (ProtoLocalVar*)at(o_lvars);
   p->code = code;
   p->lines = lines;
   p->ncode = ncode;
@@ -360,13 +387,21 @@ static Str* rstr_opt(VM& vm, Reader& r) {
   char* s; uint32_t sl;
   return r.rstr(&s, &sl) ? pyl_str_new(vm, s, sl, true) : nullptr;
 }
-// 可空 std::string 读（r8 标志 + rstr→assign）
-static void rstr_opt_std(Reader& r, bool* has, std::string* out) {
+// 可空字符串视图（body 在整次 deser 期间有效；不拷贝）
+struct StrView {
+  const char* p = nullptr;
+  uint32_t n = 0;
+};
+static void rstr_opt_view(Reader& r, bool* has, StrView* out) {
   *has = r.r8() != 0;
   if (!*has || r.bad) return;
   char* s; uint32_t l;
-  if (r.rstr(&s, &l)) out->assign(s, l);
-  else r.bad = true;
+  if (r.rstr(&s, &l)) {
+    out->p = s;
+    out->n = l;
+  } else {
+    r.bad = true;
+  }
 }
 
 static Proto* deser_proto(VM& vm, Reader& r, int depth) {
@@ -379,45 +414,57 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   Str* modname = rstr_opt(vm, r);
   if (r.bad) return nullptr;
   uint32_t ncode = r.r32();
-  if (r.bad || ncode > 16 * 1024 * 1024 || (size_t)ncode * 8 > r.rem()) return nullptr;
+  if (r.bad || ncode > 16 * 1024 * 1024 || (uint64_t)ncode * 8 > r.rem()) return nullptr;
   if (!r.charge((uint64_t)ncode * 8 + 64)) return nullptr;  // code+lines 两份 4B/指令
-  std::vector<uint32_t> code(ncode), lines(ncode);
-  CxxGuard<std::vector<uint32_t>> gcode(vm, &code), glines(vm, &lines);
-  for (uint32_t i = 0; i < ncode && !r.bad; i++) code[i] = r.r32();
-  for (uint32_t i = 0; i < ncode && !r.bad; i++) lines[i] = r.r32();
+  // code/lines 不建临时 vector：直接引用 body 内 LE 4B 数组，校验时按需读。
+  const uint8_t* code_bytes = r.p + r.pos;
+  r.pos += (size_t)ncode * 4;
+  const uint8_t* lines_bytes = r.p + r.pos;
+  r.pos += (size_t)ncode * 4;
+  auto code_at = [&](uint32_t i) -> Instruction {
+    return (Instruction)rd_u32le(code_bytes + (size_t)i * 4);
+  };
   uint32_t nk = r.r32();
   if (r.bad || nk > 0x1FFFF || nk > r.rem()) return nullptr;
-  // KEnt 约 72B（tag/u64/两个容器），而输入每项至少 1 字节 tag——按 72B/项预扣
-  if (!r.charge((uint64_t)nk * 72 + 64)) return nullptr;
-  struct KEnt { uint8_t tag; uint64_t u; std::string s; std::vector<uint32_t> bi; };
+  // KEnt 只存视图（body 全程有效），不再为每项分配 std::string/vector。
+  if (!r.charge((uint64_t)nk * 48 + 64)) return nullptr;
+  struct KEnt {
+    uint8_t tag;
+    uint64_t u;          // int/double 位模式；BigInt 时存符号
+    const char* s;       // str/bytes 视图
+    uint32_t sl;
+    const uint8_t* bi;   // BigInt 肢视图（LE 4B）
+    uint32_t bi_n;
+  };
   std::vector<KEnt> ks(nk);
   CxxGuard<std::vector<KEnt>> gks(vm, &ks);
   for (uint32_t i = 0; i < nk && !r.bad; i++) {
     ks[i].tag = r.r8();
     if (ks[i].tag == 1 || ks[i].tag == 2 || ks[i].tag == 5) ks[i].u = r.r64();
-    else if (ks[i].tag == 3) {
+    else if (ks[i].tag == 3 || ks[i].tag == 6) {
       char* kp; uint32_t kl;
       if (!r.rstr(&kp, &kl)) break;
-      ks[i].s.assign(kp, kl);
-    } else if (ks[i].tag == 6) {
-      char* kp; uint32_t kl;
-      if (!r.rstr(&kp, &kl)) break;
-      ks[i].s.assign(kp, kl);
+      ks[i].s = kp;
+      ks[i].sl = kl;
     } else if (ks[i].tag == 7) {
       // VAL_UNDEF：无载荷（已删局部名哨兵；审计-11 L5）
     } else if (ks[i].tag == 4) {
       uint8_t neg = r.r8();
       uint32_t nl = r.r32();
-      if (r.bad || neg > 1 || nl > 65536 || (size_t)nl * 4 > r.rem()) { r.bad = true; break; }
-      ks[i].bi.resize(nl);
+      if (r.bad || neg > 1 || nl > 65536 || (uint64_t)nl * 4 > r.rem()) { r.bad = true; break; }
+      const uint8_t* bp = r.p + r.pos;
+      r.pos += (size_t)nl * 4;
       ks[i].u = neg;  // 复用 u 存符号
-      for (uint32_t q = 0; q < nl && !r.bad; q++) {
-        ks[i].bi[q] = r.r32();
+      ks[i].bi = bp;
+      uint32_t bn = nl;
+      for (uint32_t q = 0; q < nl; q++) {
         // 肢基是 10^9（bigint.cpp BI_BASE）：越界肢让后续运算回绕出错值
-        if (r.bad || ks[i].bi[q] >= 1000000000u) { r.bad = true; break; }
+        if (rd_u32le(bp + (size_t)q * 4) >= 1000000000u) { r.bad = true; break; }
       }
+      if (r.bad) break;
       // 剥离高位零肢：防止畸形 .plc 构造 limbs=[0] 破坏 BigInt 规范不变量
-      while (!ks[i].bi.empty() && ks[i].bi.back() == 0) ks[i].bi.pop_back();
+      while (bn && rd_u32le(bp + (size_t)(bn - 1) * 4) == 0) bn--;
+      ks[i].bi_n = bn;
     } else {
       r.bad = true;
       break;
@@ -490,18 +537,14 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
       if (r.bad) break;
     }
   }
-  std::string annot_s;  // 注解源码串
-  CxxGuard<std::string> gannot(vm, &annot_s);
-  bool has_annot = false;
-  if (!r.bad) rstr_opt_std(r, &has_annot, &annot_s);
-  std::string doc_s, qual_s;  // doc、qualname、first_line、nposonly
-  CxxGuard<std::string> gdoc(vm, &doc_s), gqual(vm, &qual_s);
-  bool has_doc = false, has_qual = false;
+  StrView annot, docv, qualv;  // 注解/doc/qualname 均为 body 视图
+  bool has_annot = false, has_doc = false, has_qual = false;
   uint32_t first_line = 0;
   uint8_t nposonly = 0;
   if (!r.bad) {
-    rstr_opt_std(r, &has_doc, &doc_s);
-    if (!r.bad) rstr_opt_std(r, &has_qual, &qual_s);
+    rstr_opt_view(r, &has_annot, &annot);
+    if (!r.bad) rstr_opt_view(r, &has_doc, &docv);
+    if (!r.bad) rstr_opt_view(r, &has_qual, &qualv);
     if (!r.bad) first_line = r.r32();
     if (!r.bad) nposonly = r.r8();  // v12+
   }
@@ -544,7 +587,6 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
     return nullptr;
   if (ncode == 0 || nup == 0) return nullptr;
   if (depth == 0 && (nup != 1 || (flags & PF_GENERATOR))) return nullptr;
-  if (pyl_code_reg_bound(code.data(), ncode) > maxstack) return nullptr;
   for (uint32_t i = 0; i < npn; i++)
     if (!pns[i]) return nullptr;
   for (uint32_t i = 0; i < nkwo; i++)
@@ -586,7 +628,7 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   // 指令级校验：常量/子 proto/upvalue 下标与跳转目标必须落在分配域内。
   // VM 运行时只校验 LOADK/CLOSURE/属性名；upvalue 与跳转目标缺失校验会让畸形 .plc 越界。
   for (uint32_t i = 0; i < ncode; i++) {
-    Instruction inst = code[i];
+    Instruction inst = code_at(i);
     if (i_op(inst) >= OP_COUNT) return nullptr;
     // 寄存器域：任何指令触及的最高寄存器必须落在帧内（畸形 .plc 的 A/B/C 可指向帧外，
     // VM 不做逐指令寄存器校验——越界写会污染相邻帧）。
@@ -620,18 +662,18 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
       }
       case OP_FORITER: case OP_FORLOOP:
         if (i + 2 >= ncode) return nullptr;  // skip-next 后继 JMP 须在指令区内
-        if (i_op(code[i + 1]) != OP_JMP) return nullptr;  // 协议：循环边后继恒为 JMP exit
+        if (i_op(code_at(i + 1)) != OP_JMP) return nullptr;  // 协议：循环边后继恒为 JMP exit
         break;
       case OP_FCMPLT: case OP_FCMPLE: case OP_FCMPGT: case OP_FCMPGE:
       case OP_FCMPEQ: case OP_FCMPNE:
         if (i + 2 >= ncode) return nullptr;
-        if (i_op(code[i + 1]) != OP_JMPF && i_op(code[i + 1]) != OP_JMPT) return nullptr;
+        if (i_op(code_at(i + 1)) != OP_JMPF && i_op(code_at(i + 1)) != OP_JMPT) return nullptr;
         break;
       default: break;
     }
   }
   if (ncode == 0) return nullptr;
-  Op last_op = (Op)i_op(code[ncode - 1]);
+  Op last_op = (Op)i_op(code_at(ncode - 1));
   // TAILCALL 不在白名单：VM 的 TAILCALL 各出口都继续取 pc+1 的下一条指令，末位 TAILCALL
   // 会读到 alloc_proto 多分配但未初始化的 ncode 槽并以堆垃圾分发任意操作码。编译器恒在
   // TAILCALL 之后补 RETURN，故合法字节码不受影响。
@@ -644,29 +686,36 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   p->name = name;
   p->source = source;
   p->module_name = modname;
-  if (has_annot) p->annot = pyl_str_new(vm, annot_s.data(), (uint32_t)annot_s.size(), true);
+  if (has_annot) p->annot = pyl_str_new(vm, annot.p, annot.n, true);
   // v8：文档串不驻留（可能很长、只读）；限定名驻留（短、常比较）
-  if (has_doc) p->doc = pyl_str_new(vm, doc_s.data(), (uint32_t)doc_s.size(), false);
-  if (has_qual) p->qualname = pyl_str_new(vm, qual_s.data(), (uint32_t)qual_s.size(), true);
+  if (has_doc) p->doc = pyl_str_new(vm, docv.p, docv.n, false);
+  if (has_qual) p->qualname = pyl_str_new(vm, qualv.p, qualv.n, true);
   p->first_line = first_line;
   p->nposonly = nposonly;
-  memcpy(p->code, code.data(), (size_t)ncode * sizeof(uint32_t));
-  memcpy(p->lines, lines.data(), (size_t)ncode * sizeof(uint32_t));
+  if (ser_host_le()) {
+    memcpy(p->code, code_bytes, (size_t)ncode * sizeof(uint32_t));
+    memcpy(p->lines, lines_bytes, (size_t)ncode * sizeof(uint32_t));
+  } else {
+    for (uint32_t i = 0; i < ncode; i++) {
+      p->code[i] = code_at(i);
+      p->lines[i] = rd_u32le(lines_bytes + (size_t)i * 4);
+    }
+  }
   for (uint32_t i = 0; i < nk; i++) {
     if (ks[i].tag == 1) p->k[i] = pyl_int(vm, (int64_t)ks[i].u);
     else if (ks[i].tag == 2) p->k[i] = v_dblv(__builtin_bit_cast(double, ks[i].u));
-    else if (ks[i].tag == 3) p->k[i] = v_ptrv(pyl_str_new(vm, ks[i].s.data(), (uint32_t)ks[i].s.size(), true));
+    else if (ks[i].tag == 3) p->k[i] = v_ptrv(pyl_str_new(vm, ks[i].s, ks[i].sl, true));
     else if (ks[i].tag == 6)
-      p->k[i] = v_ptrv(pyl_new_bytes(vm, ks[i].s.data(), (uint32_t)ks[i].s.size()));
+      p->k[i] = v_ptrv(pyl_new_bytes(vm, ks[i].s, ks[i].sl));
     else if (ks[i].tag == 5) p->k[i] = pyl_int(vm, (int64_t)ks[i].u);
     else if (ks[i].tag == 4) {
-      if (ks[i].bi.empty()) {
+      if (ks[i].bi_n == 0) {
         p->k[i] = v_int48(0);
       } else {
-        BigInt* b = (BigInt*)gc_alloc(vm, T_BIGINT, sizeof(BigInt) + ks[i].bi.size() * sizeof(uint32_t));
+        BigInt* b = (BigInt*)gc_alloc(vm, T_BIGINT, sizeof(BigInt) + (size_t)ks[i].bi_n * sizeof(uint32_t));
         b->neg = (uint8_t)ks[i].u;
-        b->len = (uint32_t)ks[i].bi.size();
-        for (uint32_t q = 0; q < b->len; q++) b->limbs[q] = ks[i].bi[q];
+        b->len = ks[i].bi_n;
+        for (uint32_t q = 0; q < b->len; q++) b->limbs[q] = rd_u32le(ks[i].bi + (size_t)q * 4);
         p->k[i] = bi_canonical(vm, b);
       }
     }
@@ -719,8 +768,10 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
   uint32_t pause_d0 = vm.pause_n;
   vm.recover = &dz_jb;
   try {
-  std::vector<uint8_t> body;  // 明文 proto 流
+  std::vector<uint8_t> body;  // 仅密文分支：在 vector 内原地解密（明文直接指向输入）
   CxxGuard<std::vector<uint8_t>> gbody(vm, &body);
+  const uint8_t* body_ptr = nullptr;
+  size_t body_len = 0;
   bool body_ok = true;
   if (is_crypt) {
     if (sz < 20 + 8 + 4) body_ok = false;
@@ -740,29 +791,22 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
         size_t pad_len = ((size_t)plain_len + 7) & ~(size_t)7;
         uint32_t k[4];
         m6_derive(salt, k);
-        uint8_t* plain = (uint8_t*)malloc(pad_len);
-        if (!plain) {
+        body.resize(pad_len);  // 失败走外层收口；不再 malloc→assign 二次拷贝
+        memcpy(body.data(), buf + cipher_off, pad_len);
+        m6_crypt(body.data(), pad_len, k, true);
+        uint32_t crc = crc32_buf(body.data(), plain_len);
+        uint32_t keytag = crc32_buf((const uint8_t*)k, sizeof(k));
+        if ((crc ^ keytag) != tag_stored) {
+          fprintf(vm.errout ? vm.errout : stderr,
+                  "pylua: %s: bytecode integrity check failed (corrupted or tampered)\n", origin);
           body_ok = false;
         } else {
-          memcpy(plain, buf + cipher_off, pad_len);
-          m6_crypt(plain, pad_len, k, true);
-          uint32_t crc = crc32_buf(plain, plain_len);
-          uint32_t keytag = crc32_buf((const uint8_t*)k, sizeof(k));
-          if ((crc ^ keytag) != tag_stored) {
-            free(plain);
-            plain = nullptr;
-            fprintf(vm.errout ? vm.errout : stderr,
-                    "pylua: %s: bytecode integrity check failed (corrupted or tampered)\n", origin);
-            body_ok = false;
-          } else {
-            body.assign(plain, plain + plain_len);
-            free(plain);
-            plain = nullptr;
-          }
+          body_ptr = body.data();
+          body_len = plain_len;  // 尾部 8B 对齐填充不参与解析
         }
       }
     }
-  } else if (is_plain) {  // 明文：proto 流 + 尾 4 字节 CRC
+  } else if (is_plain) {  // 明文：proto 流 + 尾 4 字节 CRC（零拷贝直接指向输入）
     uint32_t crc_stored = 0;
     memcpy(&crc_stored, buf + sz - 4, 4);
     if (crc_stored != crc32_buf(buf + 8, (size_t)sz - 12)) {
@@ -770,17 +814,18 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
               "pylua: %s: bytecode CRC mismatch (corrupted or tampered)\n", origin);
       body_ok = false;
     } else {
-      body.assign(buf + 8, buf + sz - 4);
+      body_ptr = buf + 8;
+      body_len = (size_t)sz - 12;
     }
   } else {
     body_ok = false;
   }
   Proto* p = nullptr;
   if (body_ok) {
-    Reader r{body.data(), body.size(), 0, false};
+    Reader r{body_ptr, body_len, 0, false};
     // 预算：正常缓存的最坏放大≈8×（int 常量 9B 输入 / 72B KEnt），留 24× 余量并设 1GiB 上限；
     // 超支按坏缓存拒收（调用方重编译），不再出现"64MB 缓存要求数 GiB"的分配。
-    uint64_t budget = (uint64_t)body.size() * 24 + 8 * 1024 * 1024;
+    uint64_t budget = (uint64_t)body_len * 24 + 8 * 1024 * 1024;
     r.budget = budget > 1024ull * 1024 * 1024 ? 1024ull * 1024 * 1024 : budget;
     p = deser_proto(vm, r);
   }

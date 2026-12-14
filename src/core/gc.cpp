@@ -1110,11 +1110,17 @@ static void gc_free_dict(VM& vm, GCObject* o) {
   gc_block_free(vm, d->index, ib);
 }
 static void gc_free_proto(VM& vm, GCObject* o) {  Proto* p = (Proto*)o;
-  gc_pf_free(vm, p->code, o); gc_pf_free(vm, p->lines, o); gc_pf_free(vm, p->cols, o);
-  gc_pf_free(vm, p->k, o); gc_pf_free(vm, p->protos, o); gc_pf_free(vm, p->upvals, o);
-  gc_pf_free(vm, p->param_names, o); gc_pf_free(vm, p->kwonly_names, o);
-  gc_pf_free(vm, p->tryb, o); gc_pf_free(vm, p->ics, o); gc_pf_free(vm, p->ic_map, o);
-  gc_pf_free(vm, p->varnames, o); gc_pf_free(vm, p->localvars, o);
+  if (p->arrays) {  // deser 合并块：一次 free，内部指针不单独释放
+    vm.alloc_fn(vm.alloc_ud, p->arrays, 0, 0);
+    p->arrays = nullptr;
+  } else {
+    gc_pf_free(vm, p->code, o); gc_pf_free(vm, p->lines, o);
+    gc_pf_free(vm, p->k, o); gc_pf_free(vm, p->protos, o); gc_pf_free(vm, p->upvals, o);
+    gc_pf_free(vm, p->param_names, o); gc_pf_free(vm, p->kwonly_names, o);
+    gc_pf_free(vm, p->tryb, o);
+    gc_pf_free(vm, p->varnames, o); gc_pf_free(vm, p->localvars, o);
+  }
+  gc_pf_free(vm, p->cols, o); gc_pf_free(vm, p->ics, o); gc_pf_free(vm, p->ic_map, o);
   if (p->mon_data) {
     ProtoMon* pm = (ProtoMon*)p->mon_data;
     if (pm->dis) vm.alloc_fn(vm.alloc_ud, pm->dis, 0, 0);  // DISABLE 位图（懒分配的独立块）
