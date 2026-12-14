@@ -626,9 +626,6 @@ constexpr uint16_t GC_PINNED = mm::OBJ_PINNED;
 constexpr uint16_t GC_EPOCH_SHIFT = mm::OBJ_EPOCH_SHIFT;
 constexpr uint16_t GC_EPOCH_MASK = mm::OBJ_EPOCH_MASK;
 constexpr uint16_t GC_OLD = mm::OBJ_OLD;
-// 旧名兼容：SEEN 语义已由 FINALIZABLE 承担；REM_T1 并入 REMEMBERED。
-constexpr uint16_t GC_SEEN = mm::OBJ_FINALIZABLE;
-constexpr uint16_t GC_REM_T1 = mm::OBJ_REMEMBERED;
 // 8 字节块快扫：任一字节高位即非 ASCII。
 inline bool str_bytes_are_ascii(const char* p, uint32_t n) {
   uint32_t i = 0;

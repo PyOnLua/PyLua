@@ -75,11 +75,11 @@ void* pyl_dylib_open(const char* path, char* errbuf, int errcap) {
     DWORD e = GetLastError();
     const char* msg =
         e == 126 ? "module not found (path or dependency missing)"
-      : e == 127 ? "procedure not found"
       : e == 193 ? "not a valid executable (bitness mismatch?)"
       : nullptr;
-    if (msg) snprintf(errbuf, errcap, "%s", msg);
-    else snprintf(errbuf, errcap, "GetLastError=%lu", (unsigned long)e);
+    if (msg) snprintf(errbuf, errcap, "%s: %s", msg, path);
+    else snprintf(errbuf, errcap, "LoadLibrary failed (GetLastError=%lu): %s",
+                  (unsigned long)e, path);
   }
 #else
   h = dlopen(path, RTLD_NOW | RTLD_LOCAL);

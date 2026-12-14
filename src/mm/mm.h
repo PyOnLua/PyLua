@@ -1,8 +1,8 @@
-// pyl::mm —— 下一代内存管理/GC 子系统（伞头）
+// pyl::mm —— 内存管理/GC 子系统（伞头）
 // ============================================================================
-// src/mm 已编入主内核构建（CMake PYL_SRC 与 build.sh 内核源集都含 src/*.cpp），
-// 但**引擎尚未切换到 mm::Heap**：主引擎只用 ImmixSpace/Allocator/保守扫描，对象
-// 编排仍在 src/core/gc.cpp；mm::Heap 目前仅由 tests/mm_smoke 驱动。
+// src/mm::Heap 是引擎唯一的收集器：src/core/gc.cpp 只做类型注册/根枚举/uid 侧表/
+// payload 池等 facade，gc_minor/gc_full/gc_check 全部转发到 Heap。tests/mm_smoke
+// 只是内核的独立门禁，不再代表“唯一使用者”。
 //
 // 架构一句话：
 //

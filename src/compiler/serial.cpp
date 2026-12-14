@@ -217,12 +217,12 @@ static void ser_proto(Writer& w, Proto* p, bool strip) {
     Str* s = p->kwonly_names ? p->kwonly_names[i] : nullptr;
     w.wstr_opt(s);
   }
-  // v4+ 追加段：注解源码串（null 标志 + str）
-  w.wstr_opt(p->annot);
+  // v4+ 追加段：注解源码串（null 标志 + str）。strip 档同样脱敏。
+  w.wstr_opt(strip ? nullptr : p->annot);
   // v8+ 追加段：doc（null 标志 + str）、qualname（null 标志 + str）、first_line（u32）
-  w.wstr_opt(p->doc);
-  w.wstr_opt(p->qualname);
-  w.w32(p->first_line);
+  w.wstr_opt(strip ? nullptr : p->doc);
+  w.wstr_opt(strip ? nullptr : p->qualname);
+  w.w32(strip ? 0 : p->first_line);
   // v12+ 追加段：nposonly（`/` 之前的仅位置形参数个数，PEP 570）
   w.w8(p->nposonly);
   // v18+ 追加段：局部变量调试信息（唯一名表 + 区间条目）。strip 档整段清零。
