@@ -6,6 +6,7 @@
 #include <vector>
 #include <array>
 #include <string>
+#include <algorithm>
 #include <functional>
 #include <cstring>
 #include <cctype>
@@ -1977,12 +1978,12 @@ static bool re_bounds(VM& vm, uint32_t args_base, int nargs, Dict* kw,
 static bool re_bounds_units(VM& vm, uint32_t args_base, int nargs, Dict* kw, const SubjV& sv,
                             Value subj, const char* who, uint32_t* pos, uint32_t* endpos) {
   SubjV bsv = sv;
-  if (!sv.is_b) bsv.n = pyl_str_cplen((Str*)v_ptr(subj));
+  if (!sv.is_b) bsv.n = pyl_str_cplen_vm(vm, (Str*)v_ptr(subj));
   if (!re_bounds(vm, args_base, nargs, kw, bsv, who, pos, endpos)) return false;
   if (!sv.is_b) {
     Str* s = (Str*)v_ptr(subj);
-    *pos = pyl_str_cp_to_byte(s, *pos);
-    *endpos = pyl_str_cp_to_byte(s, *endpos);
+    *pos = pyl_str_cp_to_byte_vm(vm, s, *pos);
+    *endpos = pyl_str_cp_to_byte_vm(vm, s, *endpos);
   }
   return true;
 }
@@ -2092,14 +2093,20 @@ static uint32_t opt_group_idx(VM& vm, ReMatch* m, uint32_t args_base, int nargs)
   return gi;
 }
 // 对外位置单位：str=码点，bytes=字节（内部 caps 始终是字节偏移，group() 切片仍用字节）。
-static int32_t match_span_unit(ReMatch* m, int32_t b) {
+static int32_t match_span_unit(VM& vm, ReMatch* m, int32_t b) {
   if (b < 0) return -1;
   const Value sv = m->subject;
   if (!(v_is_ptr(sv) && v_ptr(sv)->tt == T_STR)) return b;
   Str* s = (Str*)v_ptr(sv);
-  if ((uint32_t)b > s->len) b = (int32_t)s->len;
+  uint32_t ub = (uint32_t)b > s->len ? s->len : (uint32_t)b;
+  if (s->h.marked & GC_STR_SIDE) {
+    if (const uint32_t* offs = pyl_str_pos_offsets(vm, s)) {
+      uint32_t cplen = pyl_str_cplen_vm(vm, s);
+      return (int32_t)(std::lower_bound(offs, offs + cplen, ub) - offs);
+    }
+  }
   uint32_t i = 0, cp = 0;
-  while (i < (uint32_t)b) {
+  while (i < ub) {
     uint32_t adv = 1;
     (void)pyl_utf8_get((const uint8_t*)s->data + i, s->len - i, &adv);
     i += adv ? adv : 1;
@@ -2110,18 +2117,18 @@ static int32_t match_span_unit(ReMatch* m, int32_t b) {
 static Value mm_start(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
   uint32_t g = opt_group_idx(vm, m, args_base, nargs);
-  return pyl_int(vm, match_span_unit(m, m->spans[2 * g]));
+  return pyl_int(vm, match_span_unit(vm, m, m->spans[2 * g]));
 }
 static Value mm_end(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
   uint32_t g = opt_group_idx(vm, m, args_base, nargs);
-  return pyl_int(vm, match_span_unit(m, m->spans[2 * g + 1]));
+  return pyl_int(vm, match_span_unit(vm, m, m->spans[2 * g + 1]));
 }
 static Value mm_span(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
   uint32_t g = opt_group_idx(vm, m, args_base, nargs);
-  Value kv[2] = {pyl_int(vm, match_span_unit(m, m->spans[2 * g])),
-                 pyl_int(vm, match_span_unit(m, m->spans[2 * g + 1]))};
+  Value kv[2] = {pyl_int(vm, match_span_unit(vm, m, m->spans[2 * g])),
+                 pyl_int(vm, match_span_unit(vm, m, m->spans[2 * g + 1]))};
   return v_ptrv(pyl_new_tuple(vm, kv, 2));
 }
 

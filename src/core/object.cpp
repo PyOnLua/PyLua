@@ -74,26 +74,9 @@ static bool v_is_num(Value v) {
 }
 
 // ---------------- UTF-8 ----
-static uint32_t utf8_decode(const char* p, const char* end, uint32_t* adv) {
-  unsigned char c = (unsigned char)*p;
-  if (c < 0x80) { *adv = 1; return c; }
-  if (c >= 0xF5) { *adv = 1; return 0xFFFD; }  // 越界前导：与 codec.cpp:utf8_get 同口径
-  uint32_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-  if (need == 1 || p + need > end) { *adv = 1; return 0xFFFD; }
-  uint32_t cp = c & (0xFF >> (need + 1));
-  for (uint32_t i = 1; i < need; i++) {
-    unsigned char cc = (unsigned char)p[i];
-    if ((cc & 0xC0) != 0x80) { *adv = 1; return 0xFFFD; }
-    cp = (cp << 6) | (cc & 0x3F);
-  }
-  // 超长/代理项/>U+10FFFF 与 codec.cpp:utf8_get 同口径；仍按整序列前进（计数一致，审计-11 L3）
-  static const uint32_t kMin[5] = {0, 0, 0x80u, 0x800u, 0x10000u};
-  if (cp < kMin[need] || (cp >= 0xD800u && cp <= 0xDFFFu) || cp > 0x10FFFFu) {
-    *adv = need;
-    return 0xFFFD;
-  }
-  *adv = need;
-  return cp;
+// 唯一容错实现见 pyl.h: pyl_utf8_decode_tolerant（与 codec.cpp:utf8_get 共用）。
+static inline uint32_t utf8_decode(const char* p, const char* end, uint32_t* adv) {
+  return pyl_utf8_decode_tolerant(p, end, adv);
 }
 static uint32_t str_cplen_slow(Str* s) {
   if (s->h.marked & GC_ASCII) return s->len;  // 建串时已判位：全 ASCII → 字节数==码点数
@@ -318,6 +301,15 @@ uint32_t pyl_str_cplen_vm(VM& vm, Str* s) {
   abort();
 #endif
   return str_cplen_slow(s);  // release 防御性回退
+}
+
+uint32_t pyl_str_cp_to_byte_vm(VM& vm, Str* s, uint32_t cps) {
+  if (s->h.marked & GC_STR_SIDE) {
+    bool found = false;
+    StrPosEnt* e = str_pos_slot(vm, s, &found);
+    if (found && e && e->offs) return cps < e->cplen ? e->offs[cps] : s->len;
+  }
+  return pyl_str_cp_to_byte(s, cps);
 }
 
 void pyl_str_pos_check(VM& vm) {
@@ -1985,7 +1977,7 @@ bool dict_del(VM& vm, Dict* d, Value k) {
 
 // ---- 字符串键专用变体 ----
 // 探测核：哈希取 k->hash（= pyl_hash(T_STR)；u32str 同文本同哈希）
-static int32_t dict_probe_str(Dict* d, Str* k, uint32_t* slot) {
+static int32_t dict_probe_str(VM& vm, Dict* d, Str* k, uint32_t* slot) {
   if (d->elive == 0) return -1;
   uint32_t j = str_hash_lazy(k) & (d->icap - 1);
   while (d->index[j]) {
@@ -1995,7 +1987,7 @@ static int32_t dict_probe_str(Dict* d, Str* k, uint32_t* slot) {
       if (v_is_ptr(ek)) {
         GCObject* o = v_ptr(ek);
         if ((o->tt == T_STR && str_eq((Str*)o, k)) ||
-            (o->tt == T_U32STR && u32str_eq_str((U32Str*)o, k))) {
+            (o->tt == T_U32STR && u32str_eq_str(vm, (U32Str*)o, k))) {
           *slot = j;
           return (int32_t)ei;
         }
@@ -2008,7 +2000,7 @@ static int32_t dict_probe_str(Dict* d, Str* k, uint32_t* slot) {
 bool dict_get_str(VM& vm, Dict* d, Str* k, Value* out) {
   if (d->generic) return dict_get(vm, d, v_ptrv(k), out);
   uint32_t slot;
-  int32_t ei = dict_probe_str(d, k, &slot);
+  int32_t ei = dict_probe_str(vm, d, k, &slot);
   if (ei < 0) return false;
   *out = d->entries[ei].v;
   return true;
@@ -2016,14 +2008,14 @@ bool dict_get_str(VM& vm, Dict* d, Str* k, Value* out) {
 int32_t dict_find_index_str(VM& vm, Dict* d, Str* k) {
   if (d->generic) return dict_find_index(vm, d, v_ptrv(k));
   uint32_t slot;
-  return dict_probe_str(d, k, &slot);
+  return dict_probe_str(vm, d, k, &slot);
 }
 void dict_set_str(VM& vm, Dict* d, Str* k, Value v) {
   if (d->generic) { dict_set(vm, d, v_ptrv(k), v); return; }
   if (d->ecap == 0) dict_rehash(vm, d, 8);
   dict_guard_tombs(vm, d);  // 本路径落位可复用墓碑、不靠条目数组满来重建——守护尤须在探测之前
   uint32_t slot;
-  int32_t ei = dict_probe_str(d, k, &slot);
+  int32_t ei = dict_probe_str(vm, d, k, &slot);
   Value kv = v_ptrv(k);
   if (ei >= 0) {
     d->entries[ei].v = v;
@@ -2049,7 +2041,7 @@ void dict_set_str(VM& vm, Dict* d, Str* k, Value v) {
 bool dict_del_str(VM& vm, Dict* d, Str* k) {
   if (d->generic) return dict_del(vm, d, v_ptrv(k));
   uint32_t slot = 0;
-  int32_t ei = dict_probe_str(d, k, &slot);
+  int32_t ei = dict_probe_str(vm, d, k, &slot);
   if (ei < 0) return false;
   d->entries[ei].k = VAL_UNDEF;  // 死槽（迭代时跳过；rehash 时压缩）
   d->index[slot] = DICT_TOMB;
@@ -2396,7 +2388,7 @@ bool pyl_eq(VM& vm, Value a, Value b) {
     if (v_is_u32str(a) || v_is_u32str(b)) {
       Value u = v_is_u32str(a) ? a : b, s = v_is_u32str(a) ? b : a;
       if (v_is_ptr(s) && v_ptr(s)->tt == T_STR)
-        return u32str_eq_str((U32Str*)v_ptr(u), (Str*)v_ptr(s));
+        return u32str_eq_str(vm, (U32Str*)v_ptr(u), (Str*)v_ptr(s));
     }
     // dict keys/items 视图与 set/frozenset 跨类型相等（集合语义）
     if (oa->tt == T_DICTVIEW && ((DictView*)oa)->kind != 1 &&

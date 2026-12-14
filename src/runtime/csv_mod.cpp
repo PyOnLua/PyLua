@@ -93,7 +93,7 @@ static uint32_t csv_set_char(VM& vm, Value v, const char* name, bool allow_none)
     pyl_error(vm, EXC_TYPE, "\"%s\" must be string or None, not %s",
               name, pyl_type_name(vm, v));
   Str* s = (Str*)v_ptr(v);
-  if (pyl_str_cplen(s) != 1)
+  if (pyl_str_cplen_vm(vm, s) != 1)
     pyl_error(vm, EXC_TYPE, "\"%s\" must be a 1-character string", name);
   uint32_t adv = 0;
   return pyl_utf8_get((const uint8_t*)s->data, s->len, &adv);

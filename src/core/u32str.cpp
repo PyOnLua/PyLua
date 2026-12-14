@@ -62,7 +62,7 @@ U32Str* pyl_u32str_from_str(VM& vm, Str* s) {
   // 非 ASCII：精确容量仍需一次 cplen 预扫（用 s->len 当上界会 4× 浪费对象内存）；
   // 解码与 hash 合并在一趟里：输入是规范 UTF-8 时直接对原始字节做 FNV（与 finalize 同值），
   // 出现非规范/非法序列（会被解码成 U+FFFD）才回退 finalize 按码点重编码。
-  uint32_t n = pyl_str_cplen(s);
+  uint32_t n = pyl_str_cplen_vm(vm, s);
   U32Str* u = pyl_u32str_alloc(vm, n);
   const uint8_t* p = (const uint8_t*)s->data;
   uint32_t len = s->len, i = 0, w = 0;
@@ -156,7 +156,7 @@ U32Str* pyl_u32str_concat_mix(VM& vm, Value a, Value b) {
   bool u_left = v_is_u32str(a);
   U32Str* u = (U32Str*)v_ptr(u_left ? a : b);
   Str* s = (Str*)v_ptr(u_left ? b : a);
-  uint32_t sn = pyl_str_cplen(s);
+  uint32_t sn = pyl_str_cplen_vm(vm, s);
   uint64_t total = (uint64_t)sn + u->len;
   U32Str* out = pyl_u32str_alloc(vm, total);
   if (u_left) {
@@ -217,12 +217,12 @@ int u32str_cmp(U32Str* a, U32Str* b) {
   return a->len < b->len ? -1 : a->len > b->len ? 1 : 0;
 }
 
-bool u32str_eq_str(U32Str* u, Str* s) {
+bool u32str_eq_str(VM& vm, U32Str* u, Str* s) {
   // hash 先判：u32str 的 hash 与同文本 str 的 UTF-8 字节 hash 同口径，异 hash 必不等，
   // 省掉"首字符就不同"时的整串 cplen 扫描。（非法 UTF-8 上"容错解码后相等"与 hash 本就不一致，
   // 此处以 hash 为准——与 dict/set 跨型键的实际行为一致。）
   if (u->hash != str_hash_lazy(s)) return false;
-  if (u->len != pyl_str_cplen(s)) return false;
+  if (u->len != pyl_str_cplen_vm(vm, s)) return false;
   const uint8_t* p = (const uint8_t*)s->data;
   uint32_t i = 0;
   for (uint32_t k = 0; k < u->len; k++) {
@@ -263,7 +263,7 @@ bool u32str_contains(U32Str* hay, const uint32_t* ne, uint32_t nn) {
 }
 
 bool u32str_contains_strneedle(VM& vm, U32Str* hay, Str* ne) {
-  uint32_t nn = pyl_str_cplen(ne);
+  uint32_t nn = pyl_str_cplen_vm(vm, ne);
   if (nn == 0) return true;
   if (nn > hay->len) return false;
   if (nn <= U32_STACK_CPS) {

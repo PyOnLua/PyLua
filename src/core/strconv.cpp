@@ -23,6 +23,14 @@ static Str* fmt_buf(VM& vm, char* buf, size_t bufsz, const char* fmt, ...) {
   return pyl_str_new(vm, buf, (uint32_t)m, false);
 }
 
+// 按码点精度截断：启用侧表的串直接用 offs[prec]（O(1)），否则回退逐码点扫描。
+static uint32_t str_prec_cut(VM& vm, Str* s, uint32_t prec) {
+  if (s->h.marked & GC_STR_SIDE) {
+    if (const uint32_t* offs = pyl_str_pos_offsets(vm, s)) return offs[prec];
+  }
+  return pyl_str_cp_to_byte(s, prec);
+}
+
 Str* int_to_str(VM& vm, int64_t i) {
   // 整数缓存（str(i) 热点；-16..8191）。
   if (i >= -16 && i <= 8191) {
@@ -390,9 +398,9 @@ Str* format_value(VM& vm, Value v, Str* spec) {
       } else if (prec >= 0 && !is_int && !is_big && v_is_ptr(v) &&
                  (v_ptr(v)->tt == T_STR || v_ptr(v)->tt == T_U32STR)) {
         Str* s = pyl_strvalue(vm, v);
-        uint32_t cpn = pyl_str_cplen(s);
+        uint32_t cpn = pyl_str_cplen_vm(vm, s);
         body = (uint32_t)prec < cpn
-                   ? pyl_str_new(vm, s->data, pyl_str_cp_to_byte(s, (uint32_t)prec), false)
+                   ? pyl_str_new(vm, s->data, str_prec_cut(vm, s, (uint32_t)prec), false)
                    : s;
       } else {
         body = pyl_strvalue(vm, v);
@@ -544,7 +552,7 @@ Str* format_value(VM& vm, Value v, Str* spec) {
 
   // 宽度按码点。width==0 直接返回（无宽度说明符的常见形态不付计数成本）
   if (width <= 0) return body;
-  uint32_t cpn = pyl_str_cplen(body);
+  uint32_t cpn = pyl_str_cplen_vm(vm, body);
   if (width <= (int64_t)cpn) return body;
   StrBuf sb;
   sb.init();
@@ -669,9 +677,10 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
         pyl_error(vm, EXC_TYPE, "not enough arguments for format string");
       Str* s = type == 's' ? pyl_strvalue(vm, av) : pyl_repr(vm, av);
       uint32_t cpn = s->len;
-      if (prec >= 0 || width > 0) cpn = pyl_str_cplen(s);
+      if (prec >= 0 || width > 0) cpn = pyl_str_cplen_vm(vm, s);
       if (prec >= 0 && (uint32_t)prec < cpn) {
-        s = pyl_str_new(vm, s->data, pyl_str_cp_to_byte(s, (uint32_t)prec), false);
+        uint32_t cut = str_prec_cut(vm, s, (uint32_t)prec);
+        s = pyl_str_new(vm, s->data, cut, false);
         cpn = (uint32_t)prec;
       }
       int64_t pad = width - (int64_t)cpn;
@@ -689,7 +698,7 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
         pyl_error(vm, EXC_TYPE, "not enough arguments for format string");
       if (v_is_ptr(av) && v_ptr(av)->tt == T_STR && ((Str*)v_ptr(av))->len >= 1) {
         Str* cs = (Str*)v_ptr(av);
-        if (pyl_str_cplen(cs) != 1)
+        if (pyl_str_cplen_vm(vm, cs) != 1)
           pyl_error(vm, EXC_TYPE, "%%c requires int or single-char str");
         sb.put(vm, cs->data, cs->len);
       } else {

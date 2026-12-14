@@ -116,27 +116,9 @@ static bool enc_lookup(Str* raw, EncSpec* out) {
 }
 
 // ---- UTF-8 辅助（encode 侧快解码；v0.13 台账③容错加固：avail 边界 + 非法→1 字节 U+FFFD，str 不变量破口（如历史 ACP 字节直灌）下消灭串尾 ≤3B 过读，恒前进不挂死）
-static uint32_t utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv) {
-  uint8_t b = p[0];
-  if (b < 0x80) { *adv = 1; return b; }
-  if (b < 0xC0 || b >= 0xF5) { *adv = 1; return 0xFFFD; }  // 孤连续字节 / 越界前导
-  uint32_t need = b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
-  if (need > avail) { *adv = 1; return 0xFFFD; }  // 串尾截断
-  for (uint32_t i = 1; i < need; i++)
-    if ((p[i] & 0xC0) != 0x80) { *adv = 1; return 0xFFFD; }  // 坏续字节
-  uint32_t cpv = need == 2 ? (((uint32_t)b & 0x1F) << 6) | (p[1] & 0x3F)
-       : need == 3 ? (((uint32_t)b & 0x0F) << 12) | (((uint32_t)p[1] & 0x3F) << 6) | (p[2] & 0x3F)
-                   : (((uint32_t)b & 0x07) << 18) | (((uint32_t)p[1] & 0x3F) << 12) |
-                     (((uint32_t)p[2] & 0x3F) << 6) | (p[3] & 0x3F);
-  // 超长编码 / 代理项 / >U+10FFFF：与"非法→U+FFFD"同口径（审计-11 M9）；仍按整序列前进，
-  // 使码点计数与 object.cpp 的 utf8_decode 一致（审计-11 L3）。
-  uint32_t minv = need == 2 ? 0x80u : need == 3 ? 0x800u : 0x10000u;
-  if (cpv < minv || (cpv >= 0xD800u && cpv <= 0xDFFFu) || cpv > 0x10FFFFu) {
-    *adv = need;
-    return 0xFFFD;
-  }
-  *adv = need;
-  return cpv;
+// 与 object.cpp 的 str 码点口径统一走 pyl.h 的 pyl_utf8_decode_tolerant 单一实现。
+static inline uint32_t utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv) {
+  return pyl_utf8_decode_tolerant((const char*)p, (const char*)p + avail, adv);
 }
 // 公共包装（pyl.h 声明；ascii 内建等消费——不动内部 static 面）。
 }  // namespace（匿名）

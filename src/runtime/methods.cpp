@@ -475,26 +475,13 @@ static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(sb.finish(vm, false));
 }
 // ---- find 族支撑：str 码点单位 + start/end 生效 ----
-// 容错步进：与 pyl_str_cplen 共用 pyl_utf8_get 口径（非法/截断 1 字节；越界前导也 1），
+// 容错步进：与 pyl_str_cplen_vm 共用 pyl_utf8_decode_tolerant 口径（非法/截断 1 字节；越界前导也 1），
 // 保证 insert_boundaries/find 的码点计数与步进一致，不会越过串尾。
 static uint32_t sf_utf8_step(const char* p, const char* end) {
   uint32_t adv = 1;
   if (p >= end) return 1;
   (void)pyl_utf8_get((const uint8_t*)p, (uint32_t)(end - p), &adv);
   return adv ? adv : 1;
-}
-static int64_t sf_cplen(Str* s) {
-  // ASCII 快路径（同 object.cpp str_cplen）：无高位字节时字节数即码点数
-  for (uint32_t i = 0; i < s->len; i++)
-    if ((unsigned char)s->data[i] >= 0x80) goto slow;
-  return s->len;
-slow:
-  {
-    int64_t cnt = 0;
-    const char* q = s->data, * e = s->data + s->len;
-    while (q < e) { q += sf_utf8_step(q, e); cnt++; }
-    return cnt;
-  }
 }
 // 码点下标 → 字节偏移（cps 已钳位 ≤ 剩余码点数；from 为起始字节位）
 static uint32_t sf_cp_to_byte(Str* s, uint32_t from, int64_t cps) {
@@ -516,12 +503,22 @@ static int64_t sf_count_cp(const char* p, const char* e) {
 static Value str_insert_boundaries(VM& vm, Str* s, Str* to, int64_t count) {
   int64_t maxc = count < 0 ? INT64_MAX : count;
   if (maxc <= 0 || to->len == 0) return v_ptrv(s);
-  int64_t cps = pyl_str_cplen(s);
+  int64_t cps = pyl_str_cplen_vm(vm, s);
   if (maxc > cps + 1) maxc = cps + 1;
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);  // L3：多路径出口自动摘登记
   sb.put(vm, to->data, to->len);  // 头边界（槽 0；maxc>=1 已保证）
+  if (s->h.marked & GC_STR_SIDE) {
+    if (const uint32_t* offs = pyl_str_pos_offsets(vm, s)) {
+      for (int64_t i = 0; i < cps; i++) {  // 码点 i 之后的槽 = i+1
+        uint32_t b0 = offs[(uint32_t)i], b1 = offs[(uint32_t)i + 1];
+        sb.put(vm, s->data + b0, b1 - b0);
+        if (i + 2 <= maxc) sb.put(vm, to->data, to->len);
+      }
+      return v_ptrv(sb.finish(vm, false));
+    }
+  }
   uint32_t bo = 0;
   const char* e = s->data + s->len;
   for (int64_t i = 0; i < cps; i++) {  // 码点 i 之后的槽 = i+1
@@ -558,14 +555,24 @@ void find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,
   if (e0 > n) e0 = n;
   *st = s0; *en = e0;
 }
-// find 族 / startswith 族窗口取参 + 码点→字节区间。
+// find 族 / startswith 族窗口取参 + 码点→字节区间（启用侧表的串直接查 cplen/offs，O(1)）。
 static void find_window(Str* s, VM& vm, uint32_t args_base, int nargs, const char* who,
                         bool whole_ok, int64_t* st, int64_t* en, uint32_t* bs, uint32_t* be) {
   *st = 0; *en = 0; *bs = 0; *be = s->len;
   if (whole_ok && !MNARG(2) && !MNARG(3)) return;
-  find_window_args(vm, args_base, nargs, sf_cplen(s), who, st, en);
-  *bs = sf_cp_to_byte(s, 0, *st);
-  *be = sf_cp_to_byte(s, *bs, *en - *st);
+  const uint32_t* offs = nullptr;
+  if (s->h.marked & GC_STR_SIDE) offs = pyl_str_pos_offsets(vm, s);
+  int64_t cplen = (int64_t)pyl_str_cplen_vm(vm, s);
+  find_window_args(vm, args_base, nargs, cplen, who, st, en);
+  if (offs) {
+    int64_t stc = *st > cplen ? cplen : *st;
+    int64_t enc = *en > cplen ? cplen : *en;
+    *bs = offs[(uint32_t)stc];
+    *be = (*en >= *st) ? offs[(uint32_t)enc] : *bs;
+  } else {
+    *bs = sf_cp_to_byte(s, 0, *st);
+    *be = sf_cp_to_byte(s, *bs, *en - *st);
+  }
 }
 // startswith/endswith：接受 str 或 tuple（任一命中即真）
 static bool str_prefix_match_w(Str* s, Value arg, bool front, int64_t st, int64_t en,
@@ -670,7 +677,7 @@ static Value m_str_zfill(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* s = as_str(vm, MSELF, "zfill");
   int64_t w;
   if (!v_as_int64(vm, MARG(1), &w)) pyl_error(vm, EXC_TYPE, "zfill width must be int");
-  uint32_t cplen = pyl_str_cplen(s);
+  uint32_t cplen = pyl_str_cplen_vm(vm, s);
   // P1：原 w > 4096 静默返回原串——'9'.zfill(5000) 得 '9'（CPython产出 5000 字符）。
   if (w <= (int64_t)cplen) return v_ptrv(s);
   if (w > (1 << 24)) pyl_error(vm, EXC_VALUE, "width too large (max %d)", 1 << 24);
@@ -694,13 +701,13 @@ static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   uint32_t filln = 1;
   if (MNARG(2)) {
     Str* f = as_str(vm, MARG(2), "ljust");
-    if (pyl_str_cplen(f) != 1)
+    if (pyl_str_cplen_vm(vm, f) != 1)
       pyl_error(vm, EXC_TYPE, "The fill character must be exactly one character long");
     fillp = f->data;
     filln = f->len;
   }
   (void)nargs;
-  uint32_t cplen = pyl_str_cplen(s);
+  uint32_t cplen = pyl_str_cplen_vm(vm, s);
   // P1：同 zfill——w > 4096 静默返回原串改为 16 Mi 域内正确填充、超限报错（对齐 % 路径 PCT_FIELD_MAX 口径）
   if (w <= (int64_t)cplen) return v_ptrv(s);
   if (w > (1 << 24)) pyl_error(vm, EXC_VALUE, "width too large (max %d)", 1 << 24);

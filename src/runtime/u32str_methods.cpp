@@ -27,7 +27,7 @@ struct TArg : RootScope {  // 临时 u32str 的根由本对象的作用域持有
       n = u->len;
     } else if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
       Str* s = (Str*)v_ptr(v);
-      n = pyl_str_cplen(s);
+      n = pyl_str_cplen_vm(vm, s);
       if (n <= U32_STACK_CPS) {
         u32_decode_str(s, sbuf, n);
         p = sbuf;

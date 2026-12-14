@@ -481,7 +481,7 @@ static void test_u32str() {
     Str* back = pyl_u32str_to_str(*vm, u);     // u32str → str（NUL 终止 + hash 同值）
     CHECK(back->len == n && memcmp(back->data, utf8, n) == 0 && back->data[n] == 0 &&
           back->hash == s->hash);
-    CHECK(u32str_eq_str(u, s) && u32str_cmp_str(u, s) == 0);
+    CHECK(u32str_eq_str(*vm, u, s) && u32str_cmp_str(u, s) == 0);
     U32Str* ux = pyl_u32str_concat(*vm, u, pyl_new_u32str(*vm, cps, 1));
     CHECK(ux->len == 6 && u32str_cmp(ux, u) > 0 && u32str_cmp_str(ux, s) > 0);
     CHECK(pyl_u32str_repeat(*vm, u, 3)->len == 15 && pyl_u32str_repeat(*vm, u, 0)->len == 0);
@@ -3962,6 +3962,11 @@ static void test_str_side_table() {
   CHECK(offs != nullptr);
   CHECK(offs[0] == 0 && offs[30] == s->len);
   for (uint32_t i = 0; i <= 30; i++) CHECK(offs[i] == i * 3);
+  CHECK(pyl_str_cp_to_byte_vm(vm, s, 0) == 0);
+  CHECK(pyl_str_cp_to_byte_vm(vm, s, 5) == 15);
+  CHECK(pyl_str_cp_to_byte_vm(vm, s, 30) == s->len);
+  CHECK(pyl_str_cp_to_byte_vm(vm, s, 99) == s->len);
+  CHECK(pyl_str_cp_to_byte_vm(vm, short_s, 3) == 9);  // 未启用回退原扫描
 
   // 64 字节阈值边界（2B/码点构造 63/64/65 字节）
   std::string b63, b64, b65;
@@ -3999,7 +4004,7 @@ static void test_str_side_table() {
     CHECK(vm.str_pos_bytes == 0);
   }
 
-  // 非法 UTF-8：按 utf8_decode 口径（0xF5.. 每字节一个替换码点，adv=1）
+  // 非法 UTF-8：按统一容错解码口径（0xF5.. 每字节一个替换码点，adv=1）
   std::string bad;
   for (int i = 0; i < 70; i++) bad += "\xF5";
   Str* inv = pyl_str_new(vm, bad.data(), (uint32_t)bad.size(), false);
@@ -4008,6 +4013,24 @@ static void test_str_side_table() {
   CHECK(pyl_str_cplen_vm(vm, inv) == 70);
   const uint32_t* io = pyl_str_pos_offsets(vm, inv);
   CHECK(io != nullptr && io[0] == 0 && io[1] == 1 && io[70] == 70);
+
+  // 解码器统一：0xC0/0xC1 前导按 2 字节超长序列处理（与 utf8_decode 同口径，adv=need=2）
+  std::string ov;
+  for (int i = 0; i < 32; i++) ov += "\xC0\x80";
+  Str* ovs = pyl_str_new(vm, ov.data(), (uint32_t)ov.size(), false);
+  uint32_t adv = 0;
+  CHECK(pyl_utf8_get((const uint8_t*)ovs->data, 2, &adv) == 0xFFFD && adv == 2);
+  CHECK(pyl_str_cplen_vm(vm, ovs) == 32);
+  CHECK(pyl_str_cp_to_byte(ovs, 2) == 4);
+  CHECK(pyl_str_pos_enable(vm, ovs));
+  const uint32_t* oo = pyl_str_pos_offsets(vm, ovs);
+  CHECK(oo != nullptr && oo[0] == 0 && oo[1] == 2 && oo[32] == 64);
+  // 0xC0 + 非续字节：坏续字节 adv=1（各计一个替换码点）
+  std::string c0bad = std::string(1, 'a') + std::string(1, (char)0xC0) + std::string(1, 'b');
+  Str* c0s = pyl_str_new(vm, c0bad.data(), (uint32_t)c0bad.size(), false);
+  adv = 0;
+  CHECK(pyl_utf8_get((const uint8_t*)c0s->data + 1, 2, &adv) == 0xFFFD && adv == 1);
+  CHECK(pyl_str_cplen_vm(vm, c0s) == 3);
   pyl_str_pos_check(vm);
 
   vm_destroy(vmp);

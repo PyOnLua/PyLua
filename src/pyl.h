@@ -1145,8 +1145,7 @@ inline Str* pyl_rstr(VM& vm, Rid rid) {
   return s;
 }
 Str*  pyl_str_fmt(VM& vm, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
-// 码点计数 / 码点下标→字节偏移。
-uint32_t pyl_str_cplen(Str* s);
+// 码点下标→字节偏移（无侧表回退路径；码点计数统一走 pyl_str_cplen_vm）。
 uint32_t pyl_str_cp_to_byte(Str* s, uint32_t cps);
 // str 码点位置侧表（_enable_side_table 显式 opt-in；非 ASCII 且 len >= 64 才建表）
 constexpr uint32_t STR_POS_MIN_BYTES = 64;
@@ -1155,6 +1154,7 @@ void   pyl_str_pos_erase(VM& vm, Str* s);        // 死亡删除；不分配、�
 void   pyl_str_pos_clear(VM& vm);                // vm_destroy 整体清空
 const uint32_t* pyl_str_pos_offsets(VM& vm, Str* s);  // 未启用/未找到返回 nullptr
 uint32_t pyl_str_cplen_vm(VM& vm, Str* s);       // 热路径码点计数（启用走侧表，否则慢路径）
+uint32_t pyl_str_cp_to_byte_vm(VM& vm, Str* s, uint32_t cps);  // 码点→字节偏移：启用侧表 O(1)，否则回退
 void   pyl_str_pos_check(VM& vm);                // APICHECK 不变式校验（release 空操作）
 // ---------------- u32str ----
 // UTF-32 码点串：与 str 文本等价（同文本 == / hash 一致），str(u)·u32str(s) 互转
@@ -1172,7 +1172,7 @@ U32Str* pyl_u32str_concat(VM& vm, U32Str* a, U32Str* b);                // u + u
 U32Str* pyl_u32str_concat_mix(VM& vm, Value a, Value b);                // u + s / s + u（提升）
 U32Str* pyl_u32str_repeat(VM& vm, U32Str* u, int64_t n);                // u * n（n ≤ 0 → 空）
 U32Str* pyl_u32str_slice(VM& vm, U32Str* u, int64_t lo, int64_t hi, int64_t st);  // u[lo:hi:st]（已钳位边界）
-bool    u32str_eq_str(U32Str* u, Str* s);                               // 文本等价（零分配：str 侧流式解码）
+bool    u32str_eq_str(VM& vm, U32Str* u, Str* s);                       // 文本等价（零分配：str 侧流式解码）
 int     u32str_cmp(U32Str* a, U32Str* b);                               // 码点序：-1/0/1
 int     u32str_cmp_str(U32Str* u, Str* s);                              // 码点序：-1/0/1
 bool    u32str_contains(U32Str* hay, const uint32_t* ne, uint32_t nn);  // 子串（针 = 码点数组）
@@ -1532,7 +1532,30 @@ const char* pyl_type_name(VM& vm, Value v);                // 临时缓冲，立
 Value pyl_call(VM& vm, Value f, Value* args, uint32_t nargs);      // 通用调用（native/脚本）
 Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw);
 Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env);  // 模块顶层闭包：proto 包 0 号 upvalue=env 的零参函数（eval/exec/REPL 同型）
-uint32_t pyl_utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv);  // 快解码码点（容错：截断/非法→adv=1+U+FFFD；codec.cpp）
+// 容错 UTF-8 解码唯一实现（object.cpp 的 str 码点口径与 codec.cpp 的 pyl_utf8_get 共用）：
+// 非法/截断/坏续字节/孤立续字节/0xF5+ 前导 → U+FFFD 且 adv=1；
+// 超长编码（含 0xC0/0xC1 前导）/代理项/>U+10FFFF → U+FFFD 且 adv=need（按整序列前进）。
+inline uint32_t pyl_utf8_decode_tolerant(const char* p, const char* end, uint32_t* adv) {
+  const unsigned char c = (unsigned char)p[0];
+  if (c < 0x80) { *adv = 1; return c; }
+  if (c >= 0xF5) { *adv = 1; return 0xFFFD; }
+  const uint32_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+  if (need == 1 || p + need > end) { *adv = 1; return 0xFFFD; }
+  uint32_t cp = c & (0xFFu >> (need + 1));
+  for (uint32_t i = 1; i < need; i++) {
+    const unsigned char cc = (unsigned char)p[i];
+    if ((cc & 0xC0) != 0x80) { *adv = 1; return 0xFFFD; }
+    cp = (cp << 6) | (cc & 0x3F);
+  }
+  static const uint32_t kMin[5] = {0, 0, 0x80u, 0x800u, 0x10000u};
+  if (cp < kMin[need] || (cp >= 0xD800u && cp <= 0xDFFFu) || cp > 0x10FFFFu) {
+    *adv = need;
+    return 0xFFFD;
+  }
+  *adv = need;
+  return cp;
+}
+uint32_t pyl_utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv);  // 容错解码包装（codec.cpp；底层同 pyl_utf8_decode_tolerant）
 // 码点 → UTF-8（1-4 字节，返回字节数）。
 inline uint32_t pyl_utf8_enc(char* buf, uint32_t cp) {
   if (cp < 0x80) { buf[0] = (char)cp; return 1; }

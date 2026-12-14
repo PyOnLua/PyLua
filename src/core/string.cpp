@@ -155,26 +155,7 @@ Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
   return s;
 }
 
-// ---------------- 码点计数 / 定位 ----
-// str 填充（zfill/ljust/rjust/center）、strip(chars)、format 宽度/精度、%s/%r 宽度精度的单位底座
-uint32_t pyl_str_cplen(Str* s) {
-  uint32_t n = s->len;
-  const uint8_t* p = (const uint8_t*)s->data;
-  if (s->h.marked & GC_ASCII) return n;  // 建串时已判：全 ASCII → 字节数==码点数
-  uint32_t i = 0;
-  // ASCII 快路径：无高位字节时字节数即码点数（对未标位的串/半建窗仍正确）
-  while (i < n && p[i] < 0x80) i++;
-  if (i == n) return n;
-  uint32_t cnt = i;
-  while (i < n) {
-    uint32_t adv;
-    pyl_utf8_get(p + i, n - i, &adv);
-    i += adv;
-    cnt++;
-  }
-  return cnt;
-}
-
+// ---------------- 码点定位（码点计数统一走 object.cpp 的 pyl_str_cplen_vm） ----
 uint32_t pyl_str_cp_to_byte(Str* s, uint32_t cps) {
   uint32_t n = s->len;
   if (s->h.marked & GC_ASCII) return cps < n ? cps : n;  // 全 ASCII：码点下标==字节偏移

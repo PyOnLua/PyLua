@@ -99,4 +99,77 @@ assert base.replace("中", "X", 2) == ref.replace("中", "X", 2)
 assert base.upper() == ref.upper()
 print("method-ok")
 
+# ---- 侧表消费方：center/ljust/rjust/zfill/format/insert_boundaries 与 find 窗口 ----
+for w in (0, 5, 100, 7005):
+    assert base.center(w) == ref.center(w)
+    assert base.ljust(w, "中") == ref.ljust(w, "中")
+    assert base.rjust(w, "🙂") == ref.rjust(w, "🙂")
+    assert base.zfill(w) == ref.zfill(w)
+assert base.insert_boundaries("X", 10) == ref.insert_boundaries("X", 10)
+print("align-ok")
+
+for spec in ("", "s", ">20", ".10", ">20.10", "^11.7", "<9.3", ".0"):
+    assert format(base, spec) == format(ref, spec), spec
+for f in ("%s", "%20s", "%-20s", "%.10s", "%20.10s", "%-20.10s", "%.0s", "%r"):
+    assert (f % base) == (f % ref), f
+# 长度/非 ASCII 精准截断边界（format 精度上限 512；另用短串覆盖 >= cplen）
+for k in (0, 1, 7, 100, 512):
+    assert format(base, "." + str(k)) == format(ref, "." + str(k))
+    assert ("%." + str(k) + "s") % base == ("%." + str(k) + "s") % ref
+sc = "中文🙂abc" * 10
+rc = "中文🙂abc" * 10
+assert sc._enable_side_table() is True
+assert format(sc, ".70") == format(rc, ".70")
+assert format(sc, ".71") == format(rc, ".71")
+assert format(sc, ".100") == format(rc, ".100")
+assert "%.70s" % sc == "%.70s" % rc
+assert "%.71s" % sc == "%.71s" % rc
+print("format-ok")
+
+patterns = ("中", "🙂", "abc", "中文🙂", "zzz", "")
+windows = ((0, n), (100, 500), (-100, -10), (n + 50, n + 100), (500, 100),
+           (0, 0), (-n - 5, n + 10), (n, n), (1, 2))
+for pat in patterns:
+    for a, b in windows:
+        assert base.find(pat, a, b) == ref.find(pat, a, b), ("find", pat, a, b)
+        assert base.rfind(pat, a, b) == ref.rfind(pat, a, b), ("rfind", pat, a, b)
+        assert base.count(pat, a, b) == ref.count(pat, a, b), ("count", pat, a, b)
+for pat in ("中文", "中文🙂abc", "c", ""):
+    for a, b in windows:
+        assert base.startswith(pat, a, b) == ref.startswith(pat, a, b), ("sw", pat, a, b)
+        assert base.endswith(pat, a, b) == ref.endswith(pat, a, b), ("ew", pat, a, b)
+print("findwin-ok")
+
+# u32str 转换/比较/集合键互通（pyl_str_cplen_vm / u32str_eq_str）
+u = u32str(base)
+assert len(u) == n
+assert str(u) == ref
+assert u == ref and ref == u
+assert hash(u) == hash(ref)
+assert u in {u32str(ref)}
+assert len(u32str("中" * 100)) == 100
+print("u32str-ok")
+
+# 正则 pos/endpos 窗口（re_bounds_units 的码点→字节换算）
+import re
+for pat in ("中", "🙂", "abc"):
+    rp = re.compile(pat)
+    for a, b in ((0, n), (100, 500), (1, 2), (n, n)):
+        m1 = rp.search(base, a, b)
+        m2 = rp.search(ref, a, b)
+        assert (m1 is None) == (m2 is None)
+        if m1 is not None:
+            assert m1.span() == m2.span() and m1.group() == m2.group()
+            assert m1.start() == m2.start() and m1.end() == m2.end()
+rp = re.compile("(中文)(🙂abc)")
+for a, b in ((0, n), (100, 500), (1, 2)):
+    m1 = rp.search(base, a, b)
+    m2 = rp.search(ref, a, b)
+    assert (m1 is None) == (m2 is None)
+    if m1 is not None:
+        assert m1.span() == m2.span()
+        assert m1.span(1) == m2.span(1) and m1.span(2) == m2.span(2)
+        assert m1.groups() == m2.groups()
+print("regex-ok")
+
 print("742 ok")
