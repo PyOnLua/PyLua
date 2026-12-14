@@ -673,6 +673,8 @@ MemView* pyl_new_memview(VM& vm, Value owner) {
     SharedObj* s = (SharedObj*)o;
     if (s->kind == SHARED_KIND_QUEUE)
       pyl_error(vm, EXC_TYPE, "memoryview() does not accept a Queue block; use reserve()/acquire()");
+    if (s->kind == SHARED_KIND_MAP)
+      pyl_error(vm, EXC_TYPE, "memoryview() does not accept a SharedMap block");
     d = s->data;
     n = s->len;
     ro = 0;
@@ -742,6 +744,8 @@ Value pyl_new_shared_view(VM& vm, Value block, uint32_t offset, uint32_t count,
   SharedObj* s = (SharedObj*)v_ptr(block);
   if (s->kind == SHARED_KIND_QUEUE)
     pyl_error(vm, EXC_TYPE, "Queue block view must be obtained via reserve()/acquire()");
+  if (s->kind == SHARED_KIND_MAP)
+    pyl_error(vm, EXC_TYPE, "SharedMap block has no memoryview view");
   uint32_t itemsize = 1;
   uint8_t fmt = 'B';
   if (s->kind == SHARED_KIND_ARRAY) {
@@ -6033,6 +6037,8 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
       }
       case T_SHARED: {
         SharedObj* s = (SharedObj*)o;
+        if (s->kind == SHARED_KIND_MAP)
+          return pyl_thread_shared_map_get(vm, obj, key, VAL_NONE, false);
         if (s->kind == SHARED_KIND_QUEUE)
           pyl_error(vm, EXC_TYPE, "thread_shared.Queue block is not subscriptable");
         uint32_t itemsize = 1;
@@ -6361,6 +6367,10 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
     }
     if (o->tt == T_SHARED) {
       SharedObj* s = (SharedObj*)o;
+      if (s->kind == SHARED_KIND_MAP) {
+        pyl_thread_shared_map_set(vm, obj, key, v);
+        return;
+      }
       if (s->kind == SHARED_KIND_QUEUE)
         pyl_error(vm, EXC_TYPE, "thread_shared.Queue block is not subscriptable");
       LocalPin lpk(vm, key), lpv(vm, v);
@@ -6634,6 +6644,17 @@ void pyl_delitem(VM& vm, Value obj, Value key) {
       }
       pyl_error(vm, EXC_TYPE, "array indices must be integers, not %s", pyl_type_name(vm, key));
     }
+    if (o->tt == T_SHARED) {
+      SharedObj* s = (SharedObj*)o;
+      if (s->kind == SHARED_KIND_MAP) {
+        if (!pyl_thread_shared_map_del(vm, obj, key)) {
+          Str* r = pyl_repr(vm, key);
+          pyl_error(vm, EXC_KEY, "%s", r->data);
+        }
+        return;
+      }
+      pyl_error(vm, EXC_TYPE, "cannot delete from a non-map Block");
+    }
     if (o->tt == T_MEMVIEW)  // 视图不可删元素（CPython memory_ass_sub 同款文案）
       pyl_error(vm, EXC_TYPE, "cannot delete memory");
     if (o->tt == T_DICT) {
@@ -6672,7 +6693,11 @@ bool pyl_truthy(VM& vm, Value v) {
     case T_U32STR: return ((U32Str*)o)->len != 0;
     case T_BYTEARRAY: return ((ByteArray*)o)->size != 0;
     case T_ARRAY: return ((Array*)o)->size != 0;
-    case T_SHARED: return ((SharedObj*)o)->len != 0;
+    case T_SHARED: {
+      SharedObj* s = (SharedObj*)o;
+      if (s->kind == SHARED_KIND_MAP) return pyl_thread_shared_map_count(s) != 0;
+      return s->len != 0;
+    }
     case T_MEMVIEW: {
       MemView* m = (MemView*)o;
       mv_check_live(vm, m);
@@ -6728,7 +6753,11 @@ uint64_t pyl_len(VM& vm, Value v) {
       case T_BYTES: return ((Bytes*)o)->len;      // 字节数（str 为码点数——语义域分离）
       case T_BYTEARRAY: return ((ByteArray*)o)->size;
       case T_ARRAY: return ((Array*)o)->size;
-      case T_SHARED: return ((SharedObj*)o)->len;
+      case T_SHARED: {
+        SharedObj* s = (SharedObj*)o;
+        if (s->kind == SHARED_KIND_MAP) return pyl_thread_shared_map_count(s);
+        return s->len;
+      }
       case T_LIST: return ((List*)o)->size;
       case T_DICT: return ((Dict*)o)->elive;
       case T_TUPLE: return ((Tuple*)o)->len;
@@ -6809,6 +6838,12 @@ bool pyl_contains(VM& vm, Value item, Value container) {
   if (v_is_ptr(container)) {
     GCObject* o = v_ptr(container);
     switch (o->tt) {
+      case T_SHARED: {
+        SharedObj* s = (SharedObj*)o;
+        if (s->kind == SHARED_KIND_MAP)
+          return pyl_thread_shared_map_contains(vm, container, item);
+        break;
+      }
       case T_DICT: {
         Value out;
         return dict_get(vm, (Dict*)o, item, &out);

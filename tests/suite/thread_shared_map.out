@@ -1,0 +1,34 @@
+16 4096 0 map1
+b'world' world None d
+1 True True False
+b'world' b'world'
+b'world' world
+world x
+b'v2' 2
+None
+['k3', 'hello', 'k2']
+['v3', 'world', 'v2']
+[('k3', 'v3'), ('hello', 'world'), ('k2', 'v2')]
+True True
+3 False
+-120 -120 -110
+30000 30000 31000
+100000 100000 100023
+42 42 50
+250 250 4
+65000 65000 464
+4000000000 4000000000 4000000001
+9000000000000000000 9000000000000000000 9000000000000000001
+1.5 1.5 1.75
+2.5 2.5 3.0
+0 9 1.25
+badlen ValueError
+True False 12 False
+keyerror
+0 []
+arena-full MemoryError
+bucket-full MemoryError
+ok True
+map-counter 8000
+map-puts 200 p3_:49 p0_:0
+map-done

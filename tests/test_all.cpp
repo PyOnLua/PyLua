@@ -558,6 +558,74 @@ static void test_thread_shared() {
   mark("[tssh] done\n");
 }
 
+// SharedMap（2026-12-15）：固定桶表 + 共享 Arena + 单锁；str 自动 UTF-8、数值辅助、跨线程 add_i64
+static void test_shared_map() {
+  mark("[tsmap] enter\n");
+  FILE* f = fopen("_tsmap_mod.pyl", "w");
+  if (!f) { CHECK(false); return; }
+  fputs(
+      "import thread_shared\n"
+      "def map_counter(mid, key, rounds):\n"
+      "    m = thread_shared.attach(mid)\n"
+      "    for i in range(rounds):\n"
+      "        m.add_i64(key, 1)\n"
+      "    return rounds\n",
+      f);
+  fclose(f);
+  VM* vm = vm_create();
+  const char* src =
+      "import threads\n"
+      "import thread_shared as ts\n"
+      "m = ts.shared_map(16, 4096, name='cppmap')\n"
+      "assert m.capacity == 16 and m.arena_size == 4096\n"
+      "m.put('a', 'b')\n"
+      "assert m.get('a') == b'b' and m.get_str('a') == 'b'\n"
+      "assert ts.map_get(m, 'a', as_str=True) == 'b'\n"
+      "assert 'a' in m and b'a' in m and 'z' not in m and len(m) == 1\n"
+      "m['k'] = 'v'\n"
+      "assert m['k'] == b'v' and m.size() == 2\n"
+      "del m['k']\n"
+      "assert 'k' not in m\n"
+      "m.store_i8('i8', -5)\n"
+      "assert m.add_i8('i8', 10) == -5 and m.load_i8('i8') == 5\n"
+      "m.store_i16('i16', 300)\n"
+      "assert m.add_i16('i16', -3) == 300 and m.load_i16('i16') == 297\n"
+      "m.store_u32('u32', 4000000000)\n"
+      "assert m.add_u32('u32', 1) == 4000000000 and m.load_u32('u32') == 4000000001\n"
+      "m.store_i64('n', 41)\n"
+      "assert m.add_i64('n', 1) == 41 and m.load_i64('n') == 42\n"
+      "assert ts.map_load_i64(m, 'missing', 7) == 7\n"
+      "m.store_f32('f32', 1.5)\n"
+      "assert m.add_f32('f32', 0.25) == 1.5 and m.load_f32('f32') == 1.75\n"
+      "m.store_f64('f64', 2.5)\n"
+      "assert m.add_f64('f64', 0.5) == 2.5 and m.load_f64('f64') == 3.0\n"
+      "try:\n"
+      "    m.load_i8('n'); raise ValueError('size not checked')\n"
+      "except ValueError:\n"
+      "    pass\n"
+      "k = ts.map_keys(m, True)\n"
+      "assert 'a' in k and len(k) == 7\n"
+      "m2 = ts.attach(ts.id(m))\n"
+      "assert m2.get('a') == b'b'\n"
+      "m.clear()\n"
+      "assert len(m) == 0 and ts.map_keys(m) == []\n"
+      "cm = ts.shared_map(64, 1 << 18)\n"
+      "ws = []\n"
+      "for i in range(4):\n"
+      "    ws.append(threads.spawn('_tsmap_mod.map_counter', args=(ts.id(cm), 'cnt', 2000)))\n"
+      "for t in ws:\n"
+      "    threads.join(t)\n"
+      "assert ts.map_load_i64(cm, 'cnt') == 8000\n"
+      "ts.unlink('cppmap')\n"
+      "print('map-ok')\n";
+  int rc = pyl_run_source(*vm, src, (uint32_t)strlen(src), "<tsmap-test>");
+  CHECK(rc == 0);
+  vm_destroy(vm);
+  pyl_threads_shutdown(true);
+  remove("_tsmap_mod.pyl");
+  mark("[tsmap] done\n");
+}
+
 // u32str（2026-11-24 u32str 轮）：C 层锁死跨类型不变式——同文本 u32str 与 str 的 hash
 // 必须相等（dict 键/set 元素互通的根基；参照串由本测自带的独立 UTF-8 编码器产出，
 // 不依赖被测的 pyl_u32str_to_str——它只是把 hash 抄过去，不能自证）；再在 stress+poison
@@ -5512,6 +5580,7 @@ int main(int argc, char** argv) {
     {"kara", test_bigint_karatsuba},
     {"threads", test_threads_spawn},
     {"thread_shared", test_thread_shared},
+    {"shared_map", test_shared_map},
     {"gc_registry", test_gc_registry},
     {"u32str", test_u32str},
     {"embed_roots", test_embed_roots},

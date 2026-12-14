@@ -37,6 +37,37 @@ constexpr uint32_t TS_QUEUE_CTRL_BYTES = 128;
 constexpr uint32_t TS_QUEUE_SLOT_HDR = 16;
 constexpr uint32_t TS_SLOT_FLAG_ABORTED = 1;
 
+// SharedMap：MapCtrl(64B) + 固定 2^n 桶数组（开放寻址线性探测）+ Arena(bump + free-list)
+constexpr uint32_t TS_MAP_CTRL_BYTES = 64;
+constexpr uint32_t TS_MAP_LOCK_OFF = 0;    // uint32 spinlock
+constexpr uint32_t TS_MAP_COUNT_OFF = 4;   // uint32 entry_count
+constexpr uint32_t TS_MAP_TOMB_OFF = 8;    // uint32 tombstone_count
+constexpr uint32_t TS_MAP_BUMP_OFF = 16;   // uint64 arena_bump（相对 map base 偏移）
+constexpr uint32_t TS_MAP_FREE_OFF = 24;   // uint64 free_head（相对 map base 偏移；0=null）
+constexpr uint32_t TS_MAP_BUCKETS_OFF = 64;
+constexpr uint32_t TS_MAP_BUCKET_SIZE = 32;
+constexpr uint8_t TS_MAP_BUCKET_EMPTY = 0;
+constexpr uint8_t TS_MAP_BUCKET_OCCUPIED = 1;
+constexpr uint8_t TS_MAP_BUCKET_TOMB = 2;
+
+struct TsMapBucket {
+  uint64_t key_off;   // 相对 map base
+  uint64_t val_off;   // 相对 map base
+  uint32_t key_len;
+  uint32_t val_len;
+  uint32_t hash;
+  uint8_t state;      // EMPTY/OCCUPIED/TOMB
+  uint8_t pad[3];
+};
+static_assert(sizeof(TsMapBucket) == TS_MAP_BUCKET_SIZE, "TsMapBucket 须为 32B");
+
+// Arena 块头：size=整块字节数（含 8B 头、8 对齐）；next_free=空闲链下一偏移（0=null）
+struct TsMapBlock {
+  uint32_t size;
+  uint32_t next_free;
+};
+static_assert(sizeof(TsMapBlock) == 8, "TsMapBlock 须为 8B");
+
 }  // namespace pyl
 
 #endif  // PYL_CORE_THREAD_SHARED_H

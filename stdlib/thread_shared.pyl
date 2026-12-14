@@ -127,3 +127,213 @@ def acquire_slot(q, timeout=None):
     """acquire + 包装为 Slot 的便捷路径。"""
     mv, tok = q.acquire(timeout)
     return Slot(q, tok, mv)
+
+
+# ---------------- SharedMap（薄函数层：str 自动 UTF-8 转换；返回值可选 str） ----------------
+def _to_bytes(v):
+    if isinstance(v, str):
+        return v.encode('utf-8')
+    return v
+
+
+def shared_map(capacity=1024, arena_size=1048576, name=None):
+    """创建固定容量共享 Map（桶表 capacity 向上取 2 的幂；arena_size 字节键值区）。"""
+    return _ts.create_map(capacity, arena_size, name)
+
+
+SharedMap = shared_map
+
+
+def map_put(m, key, value):
+    """插入/更新键值；key/value 支持 str（自动 UTF-8 编码为 bytes）或 bytes-like。"""
+    return m.put(_to_bytes(key), _to_bytes(value))
+
+
+def map_set(m, key, value):
+    return map_put(m, key, value)
+
+
+def map_get(m, key, default=None, as_str=False):
+    """按键取值；缺失返回 default。as_str=True 时 bytes 值按 UTF-8 解码为 str。"""
+    v = m.get(_to_bytes(key), default)
+    if as_str and isinstance(v, bytes):
+        return v.decode('utf-8')
+    return v
+
+
+def map_get_str(m, key, default=None):
+    """按键取 str（值按 UTF-8 解码；缺失返回 default）。"""
+    v = m.get(_to_bytes(key))
+    if v is None:
+        return default
+    if isinstance(v, bytes):
+        return v.decode('utf-8')
+    return v
+
+
+def map_delete(m, key):
+    return m.delete(_to_bytes(key))
+
+
+def map_contains(m, key):
+    return m.contains(_to_bytes(key))
+
+
+def map_len(m):
+    return m.size()
+
+
+def map_clear(m):
+    return m.clear()
+
+
+def map_keys(m, as_str=False):
+    ks = m.keys()
+    if not as_str:
+        return ks
+    out = []
+    for k in ks:
+        out.append(k.decode('utf-8'))
+    return out
+
+
+def map_values(m, as_str=False):
+    vs = m.values()
+    if not as_str:
+        return vs
+    out = []
+    for v in vs:
+        out.append(v.decode('utf-8'))
+    return out
+
+
+def map_items(m, as_str=False):
+    its = m.items()
+    if not as_str:
+        return its
+    out = []
+    for k, v in its:
+        out.append((k.decode('utf-8'), v.decode('utf-8')))
+    return out
+
+
+# 数值辅助：固定宽度小端编码（i=有符号、u=无符号、f=IEEE float/double），
+# load 缺失返回 default；store 覆盖写；add 在 Map 锁内解包 + 加 + 回写，返回旧值。
+def map_load_i8(m, key, default=0):
+    return m.load_i8(_to_bytes(key), default)
+
+
+def map_store_i8(m, key, value):
+    return m.store_i8(_to_bytes(key), value)
+
+
+def map_add_i8(m, key, delta=1):
+    return m.add_i8(_to_bytes(key), delta)
+
+
+def map_load_i16(m, key, default=0):
+    return m.load_i16(_to_bytes(key), default)
+
+
+def map_store_i16(m, key, value):
+    return m.store_i16(_to_bytes(key), value)
+
+
+def map_add_i16(m, key, delta=1):
+    return m.add_i16(_to_bytes(key), delta)
+
+
+def map_load_i32(m, key, default=0):
+    return m.load_i32(_to_bytes(key), default)
+
+
+def map_store_i32(m, key, value):
+    return m.store_i32(_to_bytes(key), value)
+
+
+def map_add_i32(m, key, delta=1):
+    return m.add_i32(_to_bytes(key), delta)
+
+
+def map_load_i64(m, key, default=0):
+    return m.load_i64(_to_bytes(key), default)
+
+
+def map_store_i64(m, key, value):
+    return m.store_i64(_to_bytes(key), value)
+
+
+def map_add_i64(m, key, delta=1):
+    return m.add_i64(_to_bytes(key), delta)
+
+
+def map_load_u8(m, key, default=0):
+    return m.load_u8(_to_bytes(key), default)
+
+
+def map_store_u8(m, key, value):
+    return m.store_u8(_to_bytes(key), value)
+
+
+def map_add_u8(m, key, delta=1):
+    return m.add_u8(_to_bytes(key), delta)
+
+
+def map_load_u16(m, key, default=0):
+    return m.load_u16(_to_bytes(key), default)
+
+
+def map_store_u16(m, key, value):
+    return m.store_u16(_to_bytes(key), value)
+
+
+def map_add_u16(m, key, delta=1):
+    return m.add_u16(_to_bytes(key), delta)
+
+
+def map_load_u32(m, key, default=0):
+    return m.load_u32(_to_bytes(key), default)
+
+
+def map_store_u32(m, key, value):
+    return m.store_u32(_to_bytes(key), value)
+
+
+def map_add_u32(m, key, delta=1):
+    return m.add_u32(_to_bytes(key), delta)
+
+
+def map_load_u64(m, key, default=0):
+    return m.load_u64(_to_bytes(key), default)
+
+
+def map_store_u64(m, key, value):
+    return m.store_u64(_to_bytes(key), value)
+
+
+def map_add_u64(m, key, delta=1):
+    return m.add_u64(_to_bytes(key), delta)
+
+
+def map_load_f32(m, key, default=0.0):
+    return m.load_f32(_to_bytes(key), default)
+
+
+def map_store_f32(m, key, value):
+    return m.store_f32(_to_bytes(key), value)
+
+
+def map_add_f32(m, key, delta=1.0):
+    return m.add_f32(_to_bytes(key), delta)
+
+
+def map_load_f64(m, key, default=0.0):
+    return m.load_f64(_to_bytes(key), default)
+
+
+def map_store_f64(m, key, value):
+    return m.store_f64(_to_bytes(key), value)
+
+
+def map_add_f64(m, key, delta=1.0):
+    return m.add_f64(_to_bytes(key), delta)

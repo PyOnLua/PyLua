@@ -1,0 +1,99 @@
+# thread_shared.SharedMap：固定桶表 + 共享 Arena + 单锁；str 自动 UTF-8 转换、薄函数层、数值辅助、并发
+import threads
+import thread_shared as ts
+
+m = ts.shared_map(16, 4096, name='map1')
+print(m.capacity, m.arena_size, len(m), m.name)
+m.put('hello', 'world')
+print(m.get('hello'), m.get_str('hello'), m.get('missing'), m.get_str('missing', 'd'))
+print(len(m), 'hello' in m, b'hello' in m, 'none' in m)
+print(m[b'hello'], m['hello'])
+print(ts.map_get(m, 'hello'), ts.map_get(m, 'hello', as_str=True))
+print(ts.map_get_str(m, 'hello'), ts.map_get_str(m, 'none', 'x'))
+m['k2'] = 'v2'
+print(m['k2'], m.size())
+print(ts.map_put(m, 'k3', b'v3'))
+print(ts.map_keys(m, True))
+print(ts.map_values(m, True))
+print(ts.map_items(m, True))
+m['名字'] = '值'
+print(m.get_str('名字') == '值', ts.map_contains(m, '名字'))
+del m['k3']
+print(len(m), 'k3' in m)
+
+# 数值辅助：i8/i16/i32/i64、u8/u16/u32/u64、f32/f64（load 缺失默认；add 锁内解包回写返回旧值）
+m.store_i8('i8', -120)
+print(ts.map_load_i8(m, 'i8'), ts.map_add_i8(m, 'i8', 10), ts.map_load_i8(m, 'i8'))
+m.store_i16('i16', 30000)
+print(m.load_i16('i16'), m.add_i16('i16', 1000), m.load_i16('i16'))
+m.store_i32('i32', 100000)
+print(ts.map_load_i32(m, 'i32'), ts.map_add_i32(m, 'i32', 23), ts.map_load_i32(m, 'i32'))
+m.store_i64('i64', 42)
+print(m.load_i64('i64'), m.add_i64('i64', 8), m.load_i64('i64'))
+m.store_u8('u8', 250)
+print(m.load_u8('u8'), m.add_u8('u8', 10), m.load_u8('u8'))
+m.store_u16('u16', 65000)
+print(m.load_u16('u16'), m.add_u16('u16', 1000), m.load_u16('u16'))
+m.store_u32('u32', 4000000000)
+print(m.load_u32('u32'), m.add_u32('u32', 1), m.load_u32('u32'))
+m.store_u64('u64', 9000000000000000000)
+print(m.load_u64('u64'), m.add_u64('u64', 1), m.load_u64('u64'))
+m.store_f32('f32', 1.5)
+print(m.load_f32('f32'), m.add_f32('f32', 0.25), m.load_f32('f32'))
+m.store_f64('f64', 2.5)
+print(m.load_f64('f64'), m.add_f64('f64', 0.5), m.load_f64('f64'))
+print(ts.map_load_i8(m, 'missing'), ts.map_load_i8(m, 'missing', 9), ts.map_load_f64(m, 'no', 1.25))
+try:
+    m.load_i8('i64')
+    print('badlen: none')
+except ValueError:
+    print('badlen ValueError')
+
+# 删除 + 再插入（tombstone 复用）；clear 重置 arena
+print(m.delete('hello'), m.delete('hello'), len(m), 'hello' in m)
+try:
+    print(m['hello'])
+except KeyError:
+    print('keyerror')
+m.clear()
+print(len(m), m.keys())
+
+# 容量/arena 上限
+try:
+    small = ts.shared_map(1, 64)
+    small.put('a', 'x' * 100)
+    print('arena-full: none')
+except MemoryError:
+    print('arena-full MemoryError')
+try:
+    bfull = ts.shared_map(1, 1024)
+    bfull.put('a', '1')
+    bfull.put('b', '2')
+    print('bucket-full: none')
+except MemoryError:
+    print('bucket-full MemoryError')
+
+# 命名 open / attach
+m.put('persist', 'ok')
+m2 = ts.open('map1')
+print(m2.get_str('persist'), ts.id(m) == ts.id(m2))
+ts.unlink('map1')
+
+# 并发：4 线程 map.add_i64 计数 + 4 线程并发写不同键
+cm = ts.shared_map(64, 1 << 18)
+ws = []
+for i in range(4):
+    ws.append(threads.spawn('thread_shared_worker.map_counter', args=(ts.id(cm), 'cnt', 2000)))
+for t in ws:
+    threads.join(t)
+print('map-counter', ts.map_load_i64(cm, 'cnt'))
+
+pm = ts.shared_map(256, 1 << 18)
+ps = []
+for i in range(4):
+    ps.append(threads.spawn('thread_shared_worker.map_put_many',
+                            args=(ts.id(pm), 'p' + str(i) + '_', 50)))
+for t in ps:
+    threads.join(t)
+print('map-puts', len(pm), ts.map_get_str(pm, 'p3_49'), ts.map_get_str(pm, 'p0_0'))
+print('map-done')

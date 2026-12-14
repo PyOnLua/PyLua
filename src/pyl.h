@@ -454,7 +454,10 @@ inline int64_t* mv_strides(MemView* m) { return (int64_t*)((char*)m + sizeof(Mem
 struct Channel { GCObject h; int32_t cid; };
 struct ThreadH { GCObject h; int32_t tid; };
 // thread_shared：进程内共享区句柄（GC 对象；数据在 region malloc 内存，GC 只持引用计数）
-enum : uint32_t { SHARED_KIND_BUFFER = 0, SHARED_KIND_ARRAY = 1, SHARED_KIND_QUEUE = 2 };
+enum : uint32_t {
+  SHARED_KIND_BUFFER = 0, SHARED_KIND_ARRAY = 1, SHARED_KIND_QUEUE = 2,
+  SHARED_KIND_MAP = 3
+};
 struct SharedObj {
   GCObject h;
   void* region;    // ThreadSharedRegion*（释放钩子递减引用计数）
@@ -1467,6 +1470,13 @@ void pyl_thread_shared_shutdown(void);                 // 进程退出：置关�
 void rt_register_thread_shared(VM& vm);                // 注册 _thread_shared 原生模块
 void rt_register_thread_shared_methods(VM& vm);        // PK_SHARED 方法表登记
 bool pyl_thread_shared_getattr(VM& vm, SharedObj* s, Str* name, Value* out);  // capacity/slot_size 等
+// SharedMap（thread_shared 轮 SharedMap 扩展）：键/值为 bytes（str 按 UTF-8 自动转换），
+// 所有操作在 region 内单自旋锁下完成；数值辅助在锁内解包/回写。
+uint64_t pyl_thread_shared_map_count(SharedObj* s);    // entry_count（加锁快照）
+Value pyl_thread_shared_map_get(VM& vm, Value block, Value key, Value def, bool has_def);
+void  pyl_thread_shared_map_set(VM& vm, Value block, Value key, Value value);
+bool  pyl_thread_shared_map_del(VM& vm, Value block, Value key);
+bool  pyl_thread_shared_map_contains(VM& vm, Value block, Value key);
 
 uint64_t pyl_hash(VM& vm, Value v);
 // ============ B 轨写回：重入调用族的结果写回收进被调函数 ============

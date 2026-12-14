@@ -33,3 +33,16 @@ def write_buf(bid, pos, payload):
 def read_buf(bid, pos, n):
     b = thread_shared.attach(bid)
     return b.read(pos, n)
+
+def map_counter(mid, key, rounds):
+    m = thread_shared.attach(mid)
+    for i in range(rounds):
+        m.add_i64(key, 1)
+    return rounds
+
+def map_put_many(mid, prefix, n):
+    m = thread_shared.attach(mid)
+    for i in range(n):
+        k = prefix + str(i)
+        m.put(k, prefix + ':' + str(i))
+    return n
