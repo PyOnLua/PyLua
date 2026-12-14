@@ -679,7 +679,18 @@ void Heap::process_weak_slots() {
       *slot = VAL_NONE;
       const bool keep =
           hooks_.on_weak_clear ? hooks_.on_weak_clear(hooks_.user, slot, dead) : false;
-      if (keep) mark_object(obj);  // 回调需要 referent 存活到 drain
+      if (keep) {
+        // 回调需要 referent 存活到 drain。mark_object 只置灰/入灰栈，不会标 Line；
+        // 而 Immix sweep 按 line_mark 判洞，未标线的活对象会被后续分配当洞覆盖。
+        if (young_.owns(obj)) {
+          if (!(obj->marked & OBJ_PINNED)) {
+            obj->marked |= OBJ_PINNED;
+            young_.note_pinned();
+          }
+          young_.mark_lines(obj);
+        }
+        mark_object(obj);
+      }
     }
   }
   weak_slots_.clear();

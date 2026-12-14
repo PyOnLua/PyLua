@@ -1552,7 +1552,7 @@ static Value os_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_os_error(vm, errno, p);
   }
 #else
-  if (remove(path_narrow(p).c_str()) != 0)
+  if (unlink(path_narrow(p).c_str()) != 0)
     pyl_os_error(vm, errno, p);
 #endif
   return VAL_NONE;
@@ -2635,10 +2635,17 @@ static Value os_rmdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* pdir = arg_str(vm, args_base, 0, "rmdir");
   std::error_code ec;
 #ifdef _WIN32
-  if (!fs::remove(fs::path(path_wide(pdir)), ec) || ec)
+  fs::path p(path_wide(pdir));
 #else
-  if (!fs::remove(fs::path(path_narrow(pdir)), ec) || ec)
+  fs::path p(path_narrow(pdir));
 #endif
+  // fs::remove 对“空目录或普通文件”都成功：rmdir 必须先确认目标是目录
+  //（CPython：文件 → NotADirectoryError，符号链接 → ENOTDIR，不跟随）。
+  const fs::file_status st = fs::symlink_status(p, ec);
+  if (ec) pyl_os_error(vm, ec_errno(ec), pdir);
+  if (st.type() == fs::file_type::not_found) pyl_os_error(vm, ENOENT, pdir);
+  if (!fs::is_directory(st)) pyl_os_error(vm, ENOTDIR, pdir);
+  if (!fs::remove(p, ec) || ec)
     pyl_os_error(vm, ec ? ec_errno(ec) : ENOENT, pdir);  // false 且 ec 空 = 不存在 → ENOENT（CPython FileNotFoundError 同）
   return VAL_NONE;
 }

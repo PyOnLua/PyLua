@@ -1490,8 +1490,17 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   }
   rc = g.open_v2(path, &db, flags, NULL);
   if (rc != SQL_OK) {
+    char msgbuf[512];
     const char* msg = db ? g.errmsg(db) : NULL;
     if (!msg) msg = g.errstr ? g.errstr(rc) : "unable to open database file";
+    // sqlite3_errmsg 指向连接内部内存：close_v2 后即失效，必须先拷出。
+    {
+      size_t n = strlen(msg);
+      if (n >= sizeof msgbuf) n = sizeof msgbuf - 1;
+      memcpy(msgbuf, msg, n);
+      msgbuf[n] = 0;
+      msg = msgbuf;
+    }
     if (db) g.close_v2(db);
     raise_cls(api, vm, exc_class_for(rc & 0xff), msg);
     return PYL_UNDEF;

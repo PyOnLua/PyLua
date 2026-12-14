@@ -1,0 +1,26 @@
+# 721: os.rmdir 只删除目录（回归：旧实现 fs::remove 会把普通文件直接删掉）。
+import os
+import tempfile
+
+d = tempfile.mkdtemp(prefix="pyonlua_rmdir_")
+f = os.path.join(d, "victim.txt")
+h = open(f, "w")
+h.write("x")
+h.close()
+
+try:
+    os.rmdir(f)
+    print("rmdir-file: no-error")
+except Exception as e:
+    print("rmdir-file:", type(e).__name__)
+print("file-exists:", os.path.exists(f))
+
+os.remove(f)
+os.rmdir(d)
+print("dir-gone:", not os.path.exists(d))
+
+try:
+    os.rmdir(d)
+    print("rmdir-missing: no-error")
+except Exception as e:
+    print("rmdir-missing:", type(e).__name__)

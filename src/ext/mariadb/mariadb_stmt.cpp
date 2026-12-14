@@ -571,6 +571,11 @@ static pyl_value stmt_fetch_one(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s, i
                                 pyl_value named_cls, pyl_value* perr) {
   int rc;
   *perr = PYL_NONE;
+  if (s->conn->in_fetch) {  // 行构造器重入 fetch_row：语句结果缓冲/行缓冲不可重入
+    madb_raise_builtin(api, vm, "ProgrammingError",
+                       "fetch_row() is not allowed during row construction");
+    return PYL_UNDEF;
+  }
   if (!s->has_result || s->eof) return PYL_NONE;
   rc = g_ma.stmt_fetch(s->stmt);
   if (rc == MADB_STMT_NO_DATA) {
@@ -599,7 +604,10 @@ static pyl_value stmt_fetch_row(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
   out = stmt_fetch_one(api, vm, s, madb_rowtype_arg(api, vm, nargs, 0),
                        nargs >= 2 ? api->arg(vm, 1) : PYL_NONE, &err);
   if (out == PYL_UNDEF) {
-    api->raise_value(vm, err);
+    if (!api->pending(vm)) {
+      if (err != PYL_NONE) api->raise_value(vm, err);
+      else madb_raise_builtin(api, vm, "OperationalError", "fetch_row failed");
+    }
     return PYL_UNDEF;
   }
   return out;
@@ -626,7 +634,10 @@ static pyl_value stmt_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     pyl_value row = stmt_fetch_one(api, vm, s, rowtype, named_cls, &err);
     if (row == PYL_NONE) break;
     if (row == PYL_UNDEF) {
-      api->raise_value(vm, err);
+      if (!api->pending(vm)) {
+        if (err != PYL_NONE) api->raise_value(vm, err);
+        else madb_raise_builtin(api, vm, "OperationalError", "fetch_rows failed");
+      }
       return PYL_UNDEF;
     }
     // list_push 只扩容不产 safepoint；row 从返回到入表之间没有 GC 点，无需逐行挂根。

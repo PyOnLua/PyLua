@@ -32,6 +32,14 @@ static void box_traverse(Heap&, GCObject* obj, SlotVisitor& visitor) {
   visitor.visit(&box->child);
 }
 
+// 弱引用 holder：child 作为弱槽登记（referent 不参与强标记）。
+static void weak_box_traverse(Heap& heap, GCObject* obj, SlotVisitor&) {
+  auto* box = static_cast<Box*>(obj);
+  heap.note_weak_slot(&box->child);
+}
+
+static bool keep_weak_referent(void*, Value*, Value) { return true; }
+
 static Value make_box(Heap& heap, Value child) {
   auto* box = static_cast<Box*>(heap.allocate(1, sizeof(Box)));
   box->child = child;
@@ -402,6 +410,41 @@ int main() {
     assert(heap.stats().minor_count == before + 2);
     assert(g_fin_count == 1);  // GC_FINALIZED 防重复入队
     std::printf("finalizer exception ok\n");
+  }
+
+  // 14b) 弱引用 keep：年轻 referent 被回调保活时必须标 Line——否则 sweep 后
+  // 该 Line 仍是 FREE，后续同尺寸分配会把活对象当洞覆盖。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 64;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);  // 可搬 Box
+    TypeDescriptor wt{};
+    wt.name = "WeakBox";
+    wt.traverse = &weak_box_traverse;
+    wt.flags = kTypeNonMoving | kTypeWeak;
+    heap.register_type(2, wt);
+    HeapHooks hooks{};
+    hooks.on_weak_clear = &keep_weak_referent;
+    heap.set_hooks(hooks);
+
+    Value xv = make_box(heap, v_int48(0x5A5A));
+    GCObject* x = v_ptr(xv);
+    auto* holder = static_cast<Box*>(heap.allocate_old(2, sizeof(Box)));
+    holder->child = xv;
+    Root<Box> rholder(heap, holder);  // old 弱 holder 每轮 minor 被定向 trace
+
+    heap.collect_minor(false);  // x 无强根：keep 回调要求保活
+    assert(x->tt == 1);
+    assert(v_int(static_cast<Box*>(x)->child) == 0x5A5A);
+
+    // 同尺寸大量分配：修复前 x 所在 Block 以 FREE Line 进 recyclable，会被覆盖。
+    for (int i = 0; i < 4096; i++) (void)make_box(heap, v_int48(i));
+    assert(x->tt == 1);
+    assert(v_int(static_cast<Box*>(x)->child) == 0x5A5A);
+    std::printf("weak keep line ok\n");
   }
 
   // 15) OldSpace::allocate 尺寸上限：align_up 不得把 0xFFFFFFF1.. 推到 2^32 后截断为 0。
