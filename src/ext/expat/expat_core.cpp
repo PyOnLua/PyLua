@@ -28,8 +28,8 @@ typedef struct ParseCtx {
   int failed;
 } ParseCtx;
 
-// 解析上下文嵌在插件对象上（堆上）而非 f_parse 的栈帧：回调内 OOM 的异常会越过
-// libexpat 的 C 栈帧，若 userData 指向已返回的栈帧，下次使用解析器即 UAF。
+// 解析上下文嵌在插件对象上（堆上）而非 f_parse 的栈帧：XML_Parse 在 pcall_native
+// 落点内执行，userData 若指向已返回的栈帧，异常收口或下次使用解析器即 UAF。
 typedef struct ParserObj {
   XML_Parser p;
   char* base;
@@ -60,14 +60,25 @@ static int has_handler(ParseCtx* c, const char* name) {
 
 // 回调帧水位：入口记临时句柄水位、出口释放——整次 f_parse 里每事件创建的
 // name/attrs 值不再累积成根（原实现 O(事件数) 句柄直到 Parse 返回才回收）。
-// CB_BEGIN 同时把 c->failed 的短路前置到任何分配之前。
+// CB_BEGIN 同时把 c->failed / pending 的短路前置到任何分配之前：ABI v9 槽不抛
+// （OOM 只登记 pending + 返回哨兵），因此在回调体内发现 pending 也必须停机，
+// 否则会把 PYL_UNDEF 当实参继续分发给脚本。
 #define CB_BEGIN(c)                                     \
   uint32_t _cb_mk = (c)->api->temp_mark((c)->vm);       \
-  if ((c)->failed) {                                    \
+  if ((c)->failed || (c)->api->pending((c)->vm)) {      \
+    (c)->failed = 1;                                    \
+    XML_StopParser((c)->parser, XML_FALSE);             \
     (c)->api->temp_release((c)->vm, _cb_mk);            \
     return;                                             \
   }
-#define CB_END(c) (c)->api->temp_release((c)->vm, _cb_mk)
+#define CB_END(c)                                              \
+  do {                                                         \
+    if ((c)->api->pending((c)->vm)) {                          \
+      (c)->failed = 1;                                         \
+      XML_StopParser((c)->parser, XML_FALSE);                  \
+    }                                                          \
+    (c)->api->temp_release((c)->vm, _cb_mk);                   \
+  } while (0)
 
 static int call_handler(ParseCtx* c, const char* name, const pyl_value* args, int n) {
   pyl_value fn;
@@ -277,8 +288,8 @@ static void XMLCALL cb_xml_decl(void* ud, const XML_Char* version, const XML_Cha
 }
 
 // ElementDecl：model 归回调所有（expat 契约：必须 XML_FreeContentModel）——无条件泄漏
-// 会随 DTD 元素声明数线性增长。内容模型构造含多次分配（new_str/new_list/list_push 可
-// OOM 异常），故经 pcall_native 收回错误后再释放，避免异常越过 expat C 帧（C 帧无 EH 表，必须由 pcall_native 收口）。
+// 会随 DTD 元素声明数线性增长。内容模型构造含多次分配；ABI v9 槽不抛（pending+哨兵），
+// 仍经 pcall_native 兜住任何 C++ 异常后再释放 model，释放不会被跳过。
 typedef struct {
   ParseCtx* c;
   const XML_Char* name;
@@ -301,11 +312,16 @@ static void XMLCALL cb_element_decl(void* ud, const XML_Char* name, XML_Content*
   r.c = c;
   r.name = name;
   r.model = model;
-  if (!c->failed && c->api->pcall_native(c->vm, elem_decl_cb, &r, &e)) {
+  if (!c->failed && !c->api->pending(c->vm) &&
+      c->api->pcall_native(c->vm, elem_decl_cb, &r, &e)) {
     c->failed = 1;
     XML_StopParser(c->parser, XML_FALSE);
   }
   XML_FreeContentModel(c->parser, model);
+  if (c->api->pending(c->vm)) {
+    c->failed = 1;
+    XML_StopParser(c->parser, XML_FALSE);
+  }
   c->api->temp_release(c->vm, mk);
 }
 
@@ -354,7 +370,7 @@ static int XMLCALL cb_external_ref(XML_Parser parser, const XML_Char* context,
   int rc = XML_STATUS_OK;
   if (!c) return XML_STATUS_ERROR;
   mk = c->api->temp_mark(c->vm);
-  if (c->failed) rc = XML_STATUS_ERROR;
+  if (c->failed || c->api->pending(c->vm)) rc = XML_STATUS_ERROR;
   else if (!get_handler(c, "ExternalEntityRef", &fn)) rc = XML_STATUS_OK;
   else {
     a[0] = str_or_none(c, context);
@@ -366,6 +382,10 @@ static int XMLCALL cb_external_ref(XML_Parser parser, const XML_Char* context,
       c->failed = 1;
       rc = XML_STATUS_ERROR;
     }
+  }
+  if (c->api->pending(c->vm)) {
+    c->failed = 1;
+    rc = XML_STATUS_ERROR;
   }
   c->api->temp_release(c->vm, mk);
   return rc;
@@ -539,9 +559,13 @@ static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
     po->in_parse = 0;
     c->handlers = PYL_NONE;        // 不在插件对象里留脚本值（hooks 无 mark 钩子）
     free(copy);
+    // ABI v9 槽不抛：回调体内 OOM 只登记 pending。先于 c->failed/rc 判定返回哨兵，
+    // 让宿主边界把 MemoryError 原样抛出，而不是返回"成功"或伪造 code=-2 结果。
+    if (api->pending(vm)) return PYL_UNDEF;
     if (aborted) {
-      // 回调内异常已越过 libexpat：解析器状态不可信，废弃（handler 深度未复位时
-      // XML_ParserFree 自身 no-op，仅泄漏）并置毒；再原样重抛 OOM/异常。
+      // pcall_native 落点收到异常（非 ABI v9 槽的 C++ 异常等）：解析器状态不可信，
+      // 废弃（handler 深度未复位时 XML_ParserFree 自身 no-op，仅泄漏）并置毒；
+      // 再原样重抛该异常。
       XML_ParserFree(po->p);
       po->p = NULL;
       po->poisoned = 1;
