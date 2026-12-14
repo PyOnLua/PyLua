@@ -519,6 +519,6 @@ pyl_value pyl_module__sqlite3(const pyl_ApiV1* api, pyl_vm* vm, ...);
 
 - `winsqlite3.dll` 是 Windows 系统组件，版本/编译选项随 OS 变化；本轮不保证与 CPython 自带 SQLite 完全同版。后续可在不改 DB-API 层的前提下增加 vendored SQLite 后端。
 - `db`、`debugger` 包已登记 `tools/embed_stdlib.py` 的 `PACKAGES`，可随内嵌构建装载；`_sqlite3.pil` 仍必须外置（单文件 embed 不含 `.pil`）。`email`/`html`/`http`/`urllib`/`xml` 暂不入内嵌表。
-- 不实现回调类扩展（UDF/trace/authorizer），避免 VM 重入与根管理复杂度。
+- 标量 UDF（`create_function`，含 `narg=-1`/`deterministic`）与 `register_converter`/`PARSE_DECLTYPES`/`PARSE_COLNAMES` 已实现（2026-12-14）；聚合函数、窗口函数、collation、trace/authorizer/progress 等其余回调类扩展仍未做，避免 VM 重入与根管理复杂度的其余部分。
 - 不承诺跨数据库的 SQL 方言、事务隔离级别、自增/upsert/JSON/RETURNING 行为一致。
 - 实施当时工作区有父任务未提交的 `logging.pyl`/`unittest.pyl` 与 573/574 测试，DB 实施与提交已按隔离原则处理（历史备注）。

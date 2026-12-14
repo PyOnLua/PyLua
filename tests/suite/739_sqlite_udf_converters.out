@@ -1,0 +1,11 @@
+(42,)
+('a-1-2.5',)
+(42,)
+(1, 'blob', 1.5)
+udf-error: user-defined function raised exception
+(101,)
+[('v', None, None, None, None, None, None), ('s', None, None, None, None, None, None), ('n', None, None, None, None, None, None)]
+(('DEC', b'12'), ('DEC', b'hello'), None)
+[('v', None, None, None, None, None, None), ('plain', None, None, None, None, None, None)]
+(('DEC', b'5'), 7)
+('tuple', 'str')

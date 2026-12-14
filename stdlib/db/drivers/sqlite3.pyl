@@ -8,9 +8,10 @@
 # 偏差（docs/已知问题.md）：
 #   * 仅 qmark（`?`/`?NNN`）与命名（`:name`/`@name`/`$name`）占位符；
 #     不做 `%s` / `%(name)s` 字符串插值；paramstyle == 'qmark'。
-#   * detect_types/check_same_thread/cached_statements 收参不生效（无类型转换器、
-#     单 VM 线程模型；语句每次 finalize）。
-#   * 无 UDF/聚合/窗口/backup/blobopen/serialize/authorizer/trace（P2 边界）。
+#   * detect_types/PARSE_DECLTYPES/PARSE_COLNAMES + register_converter 生效（本轮）；
+#     check_same_thread/cached_statements 仍收参不生效（单 VM 线程模型；语句每次 finalize）。
+#   * create_function（标量 UDF，含 deterministic）已支持；聚合/collation/窗口/backup/
+#     blobopen/serialize/authorizer/trace 仍未做（P2 边界）。
 # ============================================================================
 
 import _sqlite3
@@ -49,9 +50,39 @@ InternalError = dbapi.InternalError
 ProgrammingError = dbapi.ProgrammingError
 NotSupportedError = dbapi.NotSupportedError
 
-# ---- 列解析标志（收参；类型转换器不在本轮范围） ----
+# ---- 列解析标志（PARSE_DECLTYPES/PARSE_COLNAMES 与 register_converter 生效）----
 PARSE_DECLTYPES = 1
 PARSE_COLNAMES = 2
+
+# ---- 类型转换器注册（CPython 语义：键为小写类型名；TEXT 先编码 bytes 再回调）----
+_converters = {}
+
+
+def register_converter(typename, converter):
+    if not callable(converter):
+        raise TypeError('converter must be callable')
+    _converters[str(typename).lower()] = converter
+
+
+def _type_from_decl(decl):
+    """声明类型 → 转换器键：截到空白/'(' 前并小写（CPython pysqlite 同）。"""
+    if not decl:
+        return None
+    n = len(decl)
+    for i in range(n):
+        c = decl[i]
+        if c.isspace() or c == '(':
+            n = i
+            break
+    return decl[:n].lower()
+
+
+def _parse_colname(name):
+    """PARSE_COLNAMES：解析 'col [TYPE]' → (col, TYPE)；无别名返回 (name, None)。"""
+    i = name.find('[')
+    if i > 0 and name.endswith(']'):
+        return name[:i].rstrip(), name[i + 1:-1]
+    return name, None
 
 # ---- 适配器注册（CPython register_adapter 的脚本层等价）----
 # 参数进原生层前按“精确类型”查表转换；默认适配 datetime 族（CPython sqlite3 同）。
@@ -305,28 +336,62 @@ class Cursor(dbapi.CursorBase):
         self.row_factory = connection.row_factory
         self._cur = connection._db.cursor()
         self._closed = False
+        self._col_converters = None  # 每列 converter（PARSE_DECLTYPES/PARSE_COLNAMES）
 
     # ---- 内部 ----
     def _reset_state(self):
         self.description = None
         self.rowcount = -1
+        self._col_converters = None
 
     def _build_description(self):
         names = self._cur.description()
         if not names:
             return None
+        dt = self.connection.detect_types
+        decls = None
+        if (dt & PARSE_DECLTYPES) and hasattr(self._cur, 'decltypes'):
+            decls = self._cur.decltypes()
         out = []
-        for n in names:
-            out.append((n, None, None, None, None, None, None))
+        convs = []
+        for i in range(len(names)):
+            name = names[i]
+            typename = None
+            if dt & PARSE_COLNAMES:
+                name, tn = _parse_colname(name)
+                if tn:
+                    typename = tn.strip().lower()
+            if typename is None and decls is not None and i < len(decls):
+                decl = decls[i]
+                if decl:
+                    typename = _type_from_decl(decl)
+            convs.append(_converters.get(typename) if typename else None)
+            # CPython sqlite3 的 description 第 2 项恒 None（声明类型只用于内部转换器查找）
+            out.append((name, None, None, None, None, None, None))
+        self._col_converters = convs
         return out
 
     def _convert(self, row):
         f = self.connection.text_factory
-        if f is str:
-            return tuple(row)
+        convs = self._col_converters
         out = []
-        for v in row:
-            if isinstance(v, str):
+        for i in range(len(row)):
+            v = row[i]
+            conv = convs[i] if convs is not None and i < len(convs) else None
+            if conv is not None and v is not None:
+                # CPython 3.15：有转换器时一律把列值转成 bytes 再回调（TEXT 用原文；
+                # 数值用其文本表示——SQLite column_blob 语义）；NULL 不回调。
+                if isinstance(v, str):
+                    b = v.encode('utf-8')
+                elif isinstance(v, bytes):
+                    b = v
+                else:
+                    b = str(v).encode('utf-8')
+                out.append(conv(b))
+                continue
+            if f is str:
+                out.append(v)
+            elif isinstance(v, str):
                 out.append(f(v.encode('utf-8')))
             else:
                 out.append(v)
@@ -500,6 +565,12 @@ class Connection(dbapi.ConnectionBase):
         cur = self.cursor()
         cur.executescript(sql)
         return cur
+
+    # ---- UDF / 扩展 ----
+    def create_function(self, name, narg, func, *, deterministic=False):
+        """注册标量 UDF（CPython 3.8+：narg=-1 可变参数，deterministic 关键字）。"""
+        self._check_open()
+        return self._db.create_function(name, narg, func, deterministic)
 
     # ---- 属性 ----
     @property

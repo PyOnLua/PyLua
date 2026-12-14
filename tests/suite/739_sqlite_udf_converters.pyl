@@ -1,0 +1,65 @@
+# sqlite3 UDF（create_function）与类型转换器（register_converter/PARSE_DECLTYPES/COLNAMES）
+import sqlite3
+
+con = sqlite3.connect(":memory:")
+cur = con.cursor()
+con.create_function("add2", 1, lambda x: x + 2)
+cur.execute("select add2(40)")
+print(cur.fetchone())
+
+con.create_function("cat3", -1, lambda *a: "-".join([str(x) for x in a]))
+cur.execute("select cat3('a', 1, 2.5)")
+print(cur.fetchone())
+
+con.create_function("dbl", 1, lambda x: x * 2, deterministic=True)
+cur.execute("select dbl(21)")
+print(cur.fetchone())
+
+con.create_function("ret_none", 0, lambda: None)
+con.create_function("ret_b", 0, lambda: b"ab")
+con.create_function("ret_f", 0, lambda: 1.5)
+cur.execute("select ret_none() is null, typeof(ret_b()), ret_f()")
+print(cur.fetchone())
+
+def boom(x):
+    raise ValueError("x")
+
+con.create_function("boom", 1, boom)
+try:
+    cur.execute("select boom(1)").fetchall()
+    print("MISSING")
+except sqlite3.OperationalError as e:
+    print("udf-error:", e)
+
+con.create_function("add2", 1, lambda x: x + 100)
+cur.execute("select add2(1)")
+print(cur.fetchone())
+
+# 转换器：PARSE_DECLTYPES（DECIMAL 数值列 → bytes；TEXT 列 → bytes；NULL 不回调）
+sqlite3.register_converter("decimal", lambda b: ("DEC", b))
+c2 = sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_DECLTYPES)
+cur2 = c2.cursor()
+cur2.execute("create table t(v decimal(10,2), s decimal, n decimal)")
+cur2.execute("insert into t values (?, ?, ?)", (12, "hello", None))
+cur2.execute("select v, s, n from t")
+print(cur2.description)
+print(cur2.fetchone())
+c2.close()
+
+# PARSE_COLNAMES：列名别名 [TYPE] 被解析并改写
+c3 = sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_COLNAMES)
+cur3 = c3.cursor()
+cur3.execute('select 5 as "v [decimal]", 7 as plain')
+print(cur3.description)
+print(cur3.fetchone())
+c3.close()
+
+# text_factory 与转换器组合：无转换器列仍走 text_factory
+c4 = sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_DECLTYPES)
+cur4 = c4.cursor()
+cur4.execute("create table t(v decimal, s text)")
+cur4.execute("insert into t values (?, ?)", (1, "plain"))
+cur4.execute("select v, s from t")
+cur4.row_factory = lambda cursor, row: tuple([type(x).__name__ for x in row])
+print(cur4.fetchone())
+c4.close()

@@ -41,11 +41,22 @@ typedef void* lib_t;
 // 不包含 sqlite3.h：仅按 C ABI 声明用到的符号（与 ssl_core.cpp 同法）。
 typedef struct sqlite3 sqlite3;
 typedef struct sqlite3_stmt sqlite3_stmt;
+typedef struct sqlite3_context sqlite3_context;
+typedef struct sqlite3_value sqlite3_value;
 typedef void (*sql_destructor)(void*);
 
 #define SQL_OK 0
 #define SQL_ROW 100
 #define SQL_DONE 101
+
+// sqlite3_create_function flags / value types（sqlite3.h 固定值）
+#define SQLITE_UTF8 1
+#define SQLITE_DETERMINISTIC 0x800
+#define SQLV_NULL 5
+#define SQLV_INTEGER 1
+#define SQLV_FLOAT 2
+#define SQLV_TEXT 3
+#define SQLV_BLOB 4
 
 #define SQLITE_INTERNAL 2
 #define SQLITE_PERM 3
@@ -113,6 +124,25 @@ typedef struct SqliteApi {
   int (*busy_timeout)(sqlite3*, int);
   int (*stmt_readonly)(sqlite3_stmt*);
   const char* (*libversion)(void);
+  // v2：UDF / 转换器
+  const char* (*column_decltype)(sqlite3_stmt*, int);
+  int (*create_function_v2)(sqlite3*, const char*, int, int, void*,
+                            void (*)(sqlite3_context*, int, sqlite3_value**),
+                            void (*)(sqlite3_context*, int, sqlite3_value**),
+                            void (*)(sqlite3_context*), void (*)(void*));
+  void* (*user_data)(sqlite3_context*);
+  int (*value_type)(sqlite3_value*);
+  long long (*value_int64)(sqlite3_value*);
+  double (*value_double)(sqlite3_value*);
+  const unsigned char* (*value_text)(sqlite3_value*);
+  const void* (*value_blob)(sqlite3_value*);
+  int (*value_bytes)(sqlite3_value*);
+  void (*result_null)(sqlite3_context*);
+  void (*result_int64)(sqlite3_context*, long long);
+  void (*result_double)(sqlite3_context*, double);
+  void (*result_text)(sqlite3_context*, const char*, int, sql_destructor);
+  void (*result_blob)(sqlite3_context*, const void*, int, sql_destructor);
+  void (*result_error)(sqlite3_context*, const char*, int);
 } SqliteApi;
 
 static SqliteApi g;
@@ -251,6 +281,21 @@ static void api_init(void) {
   SYM(busy_timeout, "sqlite3_busy_timeout");
   SYM(stmt_readonly, "sqlite3_stmt_readonly");
   SYM(libversion, "sqlite3_libversion");
+  SYM(column_decltype, "sqlite3_column_decltype");
+  SYM(create_function_v2, "sqlite3_create_function_v2");
+  SYM(user_data, "sqlite3_user_data");
+  SYM(value_type, "sqlite3_value_type");
+  SYM(value_int64, "sqlite3_value_int64");
+  SYM(value_double, "sqlite3_value_double");
+  SYM(value_text, "sqlite3_value_text");
+  SYM(value_blob, "sqlite3_value_blob");
+  SYM(value_bytes, "sqlite3_value_bytes");
+  SYM(result_null, "sqlite3_result_null");
+  SYM(result_int64, "sqlite3_result_int64");
+  SYM(result_double, "sqlite3_result_double");
+  SYM(result_text, "sqlite3_result_text");
+  SYM(result_blob, "sqlite3_result_blob");
+  SYM(result_error, "sqlite3_result_error");
   if (missing && !missing[0]) missing = NULL;
   if (missing) {
     snprintf(g_err, sizeof g_err, "SQLite symbol missing: %s", missing);
@@ -352,6 +397,7 @@ typedef struct Conn {
   int closed;
   int close_called;
   int last_ext;
+  int finalizing;  // GC free 钩子内关闭：xDestroy 不得触碰 VM API（句柄留给 VM 回收）
 } Conn;
 
 typedef struct Cur {
@@ -1154,6 +1200,21 @@ static pyl_value cur_description(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   return names;
 }
 
+static pyl_value cur_decltypes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                               pyl_kw* kw, void* user) {
+  Cur* cu = (Cur*)user;
+  pyl_value out = api->new_list(vm);
+  (void)ab;
+  (void)nargs;
+  (void)kw;
+  if (!cu->st) return out;
+  for (int i = 0; i < cu->ncols; i++) {
+    const char* d = g.column_decltype(cu->st, i);
+    api->list_push(vm, out, d ? api->new_str(vm, d, strlen(d)) : PYL_NONE);
+  }
+  return out;
+}
+
 static pyl_value cur_rowcount(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                               pyl_kw* kw, void* user) {
   Cur* cu = (Cur*)user;
@@ -1223,6 +1284,7 @@ static pyl_value cur_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const
   if (!strcmp(name, "fetchmany")) return api->new_function(vm, cur_fetchmany, self);
   if (!strcmp(name, "fetchall")) return api->new_function(vm, cur_fetchall, self);
   if (!strcmp(name, "description")) return api->new_function(vm, cur_description, self);
+  if (!strcmp(name, "decltypes")) return api->new_function(vm, cur_decltypes, self);
   if (!strcmp(name, "rowcount")) return api->new_function(vm, cur_rowcount, self);
   if (!strcmp(name, "lastrowid")) return api->new_function(vm, cur_lastrowid, self);
   if (!strcmp(name, "errorcode")) return api->new_function(vm, cur_errorcode, self);
@@ -1389,11 +1451,187 @@ static pyl_value conn_errorname(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
   return api->new_str(vm, name, strlen(name));
 }
 
+// ---------------------------------------------------------------- UDF（create_function）
+// 回调把脚本函数持久句柄化（handle_retain）；xDestroy 在 VM 可用的关闭路径释放，
+// GC free 钩子内的 deferred 关闭只释放 C 结构（finalizing 置位，句柄留 VM 统一回收）。
+typedef struct Udf {
+  pyl_vm* vm;
+  const pyl_ApiV1* api;
+  pyl_value fn;
+  int* finalizing;
+} Udf;
+
+static int udf_arg_to_value(const pyl_ApiV1* api, pyl_vm* vm, sqlite3_value* v,
+                            pyl_value* out) {
+  switch (g.value_type(v)) {
+    case SQLV_INTEGER: *out = api->new_int(vm, (int64_t)g.value_int64(v)); return 0;
+    case SQLV_FLOAT: *out = api->new_float(g.value_double(v)); return 0;
+    case SQLV_TEXT: {
+      const unsigned char* p = g.value_text(v);
+      int n = g.value_bytes(v);
+      *out = api->new_str(vm, (const char*)p, (size_t)(n < 0 ? 0 : n));
+      return 0;
+    }
+    case SQLV_BLOB: {
+      const void* p = g.value_blob(v);
+      int n = g.value_bytes(v);
+      *out = api->new_bytes(vm, p, (size_t)(n < 0 ? 0 : n));
+      return 0;
+    }
+    case SQLV_NULL:
+    default: *out = PYL_NONE; return 0;
+  }
+}
+
+static void udf_result_from(const pyl_ApiV1* api, pyl_vm* vm, sqlite3_context* ctx,
+                            pyl_value r) {
+  int t = api->type(vm, r);
+  switch (t) {
+    case PYL_T_NONE:
+      g.result_null(ctx);
+      return;
+    case PYL_T_BOOL:
+    case PYL_T_INT: {
+      int ok = 0;
+      int64_t iv = api->as_int(vm, r, &ok);
+      if (ok) g.result_int64(ctx, (long long)iv);
+      else g.result_error(ctx, "user-defined function returned unsupported value", -1);
+      return;
+    }
+    case PYL_T_FLOAT: {
+      int ok = 0;
+      double dv = api->as_float(vm, r, &ok);
+      if (ok) g.result_double(ctx, dv);
+      else g.result_error(ctx, "user-defined function returned unsupported value", -1);
+      return;
+    }
+    case PYL_T_STR: {
+      size_t n = 0;
+      const char* p = api->str_data(vm, r, &n);
+      g.result_text(ctx, p ? p : "", (int)n, SQL_TRANSIENT);
+      return;
+    }
+    case PYL_T_BYTES: {
+      size_t n = 0;
+      const void* p = api->bytes_data(vm, r, &n);
+      g.result_blob(ctx, p, (int)n, SQL_TRANSIENT);
+      return;
+    }
+    default:
+      g.result_error(ctx, "user-defined function returned unsupported value", -1);
+      return;
+  }
+}
+
+static void udf_call(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+  Udf* u = (Udf*)g.user_data(ctx);
+  if (!u || !u->vm || u->fn == PYL_UNDEF) {
+    g.result_error(ctx, "user-defined function unavailable", -1);
+    return;
+  }
+  const pyl_ApiV1* api = u->api;
+  pyl_vm* vm = u->vm;
+  uint32_t mk = api->temp_mark(vm);
+  pyl_value small[16];
+  pyl_value* args = small;
+  if (argc > (int)(sizeof(small) / sizeof(small[0]))) {
+    args = (pyl_value*)malloc(sizeof(pyl_value) * (size_t)argc);
+    if (!args) {
+      api->temp_release(vm, mk);
+      g.result_error(ctx, "out of memory", -1);
+      return;
+    }
+  }
+  for (int i = 0; i < argc; i++) udf_arg_to_value(api, vm, argv[i], &args[i]);
+  int err = 0;
+  pyl_value r = api->pcall(vm, u->fn, args, argc, &err);
+  if (!err) udf_result_from(api, vm, ctx, r);
+  else g.result_error(ctx, "user-defined function raised exception", -1);
+  if (args != small) free(args);
+  api->temp_release(vm, mk);
+}
+
+static void udf_destroy(void* p) {
+  Udf* u = (Udf*)p;
+  if (!u) return;
+  if (!(u->finalizing && *u->finalizing)) {
+    if (u->api && u->fn != PYL_UNDEF) u->api->handle_release(u->vm, u->fn);
+  }
+  free(u);
+}
+
+static pyl_value conn_create_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                                      int nargs, pyl_kw* kw, void* user) {
+  Conn* c = (Conn*)user;
+  (void)ab;
+  (void)kw;
+  if (!c->db) {
+    raise_cls(api, vm, "ProgrammingError", "Cannot operate on a closed database.");
+    return PYL_UNDEF;
+  }
+  if (nargs < 3 || nargs > 4) {
+    api->raise_exception(vm, "builtins", "TypeError",
+                         "create_function() takes 3 or 4 arguments");
+    return PYL_UNDEF;
+  }
+  pyl_value namev = api->arg(vm, 0);
+  if (api->type(vm, namev) != PYL_T_STR) {
+    api->raise_exception(vm, "builtins", "TypeError", "function name must be a string");
+    return PYL_UNDEF;
+  }
+  size_t nlen = 0;
+  const char* nsrc = api->str_data(vm, namev, &nlen);
+  if (!nsrc || nlen > 255) {
+    api->raise_exception(vm, "builtins", "ValueError", "function name is too long");
+    return PYL_UNDEF;
+  }
+  char name[256];
+  memcpy(name, nsrc, nlen);
+  name[nlen] = 0;
+  int ok = 0;
+  int64_t na = api->as_int(vm, api->arg(vm, 1), &ok);
+  if (!ok || na < -1 || na > 127) {
+    api->raise_exception(vm, "builtins", "ValueError",
+                         "the number of arguments must be between -1 and 127");
+    return PYL_UNDEF;
+  }
+  pyl_value fnv = api->arg(vm, 2);
+  if (api->type(vm, fnv) == PYL_T_NONE) {
+    api->raise_exception(vm, "builtins", "TypeError", "func must be callable");
+    return PYL_UNDEF;
+  }
+  int det = 0;
+  if (nargs == 4) {
+    int terr = 0;
+    det = api->truth(vm, api->arg(vm, 3), &terr) ? 1 : 0;
+    if (terr) return PYL_UNDEF;
+  }
+  Udf* u = (Udf*)malloc(sizeof(Udf));
+  if (!u) {
+    api->raise_exception(vm, "builtins", "MemoryError", "out of memory");
+    return PYL_UNDEF;
+  }
+  u->vm = vm;
+  u->api = api;
+  u->fn = api->handle_retain(vm, fnv);
+  u->finalizing = &c->finalizing;
+  int rc = g.create_function_v2(c->db, name, (int)na, SQLITE_UTF8 | (det ? SQLITE_DETERMINISTIC : 0),
+                                u, udf_call, NULL, NULL, udf_destroy);
+  if (rc != SQL_OK) {
+    if (u->fn != PYL_UNDEF) api->handle_release(vm, u->fn);
+    free(u);
+    raise_sqlite(api, vm, c, rc);
+    return PYL_UNDEF;
+  }
+  return PYL_NONE;
+}
+
 static pyl_value conn_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const char* name,
                               int* err) {
   if (!strcmp(name, "cursor")) return api->new_function(vm, conn_cursor, self);
   if (!strcmp(name, "close")) return api->new_function(vm, conn_close, self);
   if (!strcmp(name, "exec")) return api->new_function(vm, conn_exec, self);
+  if (!strcmp(name, "create_function")) return api->new_function(vm, conn_create_function, self);
   if (!strcmp(name, "autocommit")) return api->new_function(vm, conn_autocommit, self);
   if (!strcmp(name, "total_changes")) return api->new_function(vm, conn_total_changes, self);
   if (!strcmp(name, "last_insert_rowid")) return api->new_function(vm, conn_last_rowid, self);
@@ -1405,6 +1643,7 @@ static pyl_value conn_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, cons
 
 static void conn_free(void* self) {
   Conn* c = (Conn*)self;
+  c->finalizing = 1;  // free 钩子内 close_v2：xDestroy 不得调用 VM 句柄 API
   conn_do_close(c);   // free 钩子不碰 VM：只让 SQLite 走 deferred 关闭
   conn_release(c);
 }
