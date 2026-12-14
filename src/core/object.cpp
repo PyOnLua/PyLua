@@ -4619,6 +4619,10 @@ Value pyl_code_from_proto(VM& vm, Proto* p) {
   if (p->is_vararg) co_flags |= 0x04;   // CO_VARARGS
   if (p->has_kwargs) co_flags |= 0x08;  // CO_VARKEYWORDS
   if (p->flags & PF_GENERATOR) co_flags |= 0x20;  // CO_GENERATOR
+  if (p->flags & PF_ASYNC) {
+    if (p->flags & PF_ASYNCGEN) co_flags |= 0x200;  // CO_ASYNC_GENERATOR
+    else co_flags |= 0x080;                         // CO_COROUTINE
+  }
   cargs[8] = pyl_int(vm, (int64_t)co_flags);
   cargs[9] = pyl_int(vm, (int64_t)names.size());
   cargs[10] = ltuple;

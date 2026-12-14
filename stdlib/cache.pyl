@@ -1,0 +1,567 @@
+# cache —— Spring 风格缓存注解（@Cacheable / @CachePut / @CacheEvict）
+# 前端纯脚本；store 内核在 _cachestore（内置原生模块）。
+# 设计文档：docs/缓存注解设计_2026-12-09.md
+import weakref
+from functools import wraps
+import _cachestore
+
+_KW_MARK = object()
+_I_MARK = object()
+_UNSET = object()
+_GLOBAL = {}
+_STORE_LIMIT = 1024
+_REG_EPOCH = 0
+_inflight = {}
+
+
+def set_store_limit(n=1024):
+    """全局兜底表软上限：默认 1024；None/0/负数表示不限。"""
+    global _STORE_LIMIT
+    if n is None:
+        _STORE_LIMIT = None
+        return
+    if isinstance(n, bool) or not isinstance(n, int):
+        raise TypeError('store limit must be an int or None')
+    _STORE_LIMIT = None if n <= 0 else n
+
+
+def _norm_maxsize(maxsize):
+    if maxsize is None:
+        return None
+    if isinstance(maxsize, bool) or not isinstance(maxsize, int):
+        raise TypeError('maxsize must be an int or None')
+    if maxsize < 0:
+        return 0
+    return maxsize
+
+
+def _check_pred(fn, name):
+    if fn is None:
+        return
+    if not callable(fn):
+        raise TypeError('%s must be callable or None' % (name,))
+    code = getattr(fn, '__code__', None)
+    if code is not None and (code.co_flags & 0x280):
+        raise TypeError('%s must be a synchronous callable' % (name,))
+
+
+def _flavor(orig):
+    code = getattr(orig, '__code__', None)
+    if code is None:
+        return 'sync'
+    flags = code.co_flags
+    if flags & 0x200:
+        raise TypeError('async generator functions are not supported')
+    if flags & 0x080:
+        return 'async'
+    if flags & 0x020:
+        raise TypeError('generator functions are not supported')
+    return 'sync'
+
+
+def _raw_get(d, name):
+    try:
+        return d[name]
+    except KeyError:
+        return _UNSET
+
+
+def _raw_class_attr(tp, name):
+    mro = getattr(tp, '__mro__', None)
+    if mro is None:
+        mro = (tp,)
+    for klass in mro:
+        d = getattr(klass, '__dict__', None)
+        if d is None:
+            continue
+        v = _raw_get(d, name)
+        if v is not _UNSET:
+            return v
+    return _UNSET
+
+
+def _raw_class_stores(cls):
+    d = getattr(cls, '__dict__', None)
+    if d is None:
+        return None
+    v = _raw_get(d, '__pylua_cache_stores__')
+    if isinstance(v, dict):
+        return v
+    return None
+
+
+def _class_registry(cls):
+    """返回 (registry_dict, ok)。类内注册表优先；不可写/被占用则回退全局。"""
+    d = getattr(cls, '__dict__', None)
+    if d is None:
+        return None, False
+    v = _raw_get(d, '__pylua_cache_stores__')
+    if v is not _UNSET:
+        if isinstance(v, dict):
+            return v, True
+        return None, False
+    nd = {}
+    try:
+        setattr(cls, '__pylua_cache_stores__', nd)
+    except Exception:
+        return None, False
+    return nd, True
+
+
+def _global_make_room():
+    global _REG_EPOCH
+    lim = _STORE_LIMIT
+    if lim is None:
+        return
+    while len(_GLOBAL) >= lim:
+        victim = None
+        for k in list(_GLOBAL.keys()):
+            rec = _GLOBAL[k]
+            if _cachestore.info(rec[0])[3] == 0:
+                victim = k
+                break
+        if victim is None:
+            break
+        del _GLOBAL[victim]
+        _REG_EPOCH = _REG_EPOCH + 1
+
+
+def _resolve_used(owner_ref, rk, store_uid):
+    if owner_ref is None:
+        rec = _GLOBAL.get(rk)
+    elif isinstance(rk, tuple):
+        cls = owner_ref()
+        if cls is None:
+            return None
+        rec = _GLOBAL.get(rk)
+    else:
+        cls = owner_ref()
+        if cls is None:
+            return None
+        stores = _raw_class_stores(cls)
+        if stores is None:
+            return None
+        rec = stores.get(rk)
+    if rec is None:
+        return None
+    if id(rec[0]) != store_uid:
+        return None
+    return rec
+
+
+def _registered(reg, rk, store):
+    rec = reg.get(rk)
+    return rec is not None and rec[0] is store
+
+
+def _owner_class(mode, receiver):
+    if mode == 'method':
+        return type(receiver)
+    if mode == 'classmethod':
+        return receiver
+    return None
+
+
+def _default_key(rest, kwargs):
+    if not kwargs and len(rest) == 1:
+        return rest[0]
+    return rest + (_KW_MARK,) + tuple(kwargs.items())
+
+
+def _classify_mode(wrapper, args):
+    if len(args) == 0:
+        return 'function'
+    first = args[0]
+    tp = first if isinstance(first, type) else type(first)
+    raw = _raw_class_attr(tp, wrapper.__name__)
+    if raw is wrapper:
+        return 'method'
+    if isinstance(raw, classmethod) and raw.__func__ is wrapper:
+        return 'classmethod'
+    if isinstance(raw, staticmethod) and raw.__func__ is wrapper:
+        return 'static'
+    if isinstance(raw, property) and (raw.fget is wrapper or raw.fset is wrapper or
+                                      raw.fdel is wrapper):
+        return 'method'
+    return 'function'
+
+
+def _identity(w):
+    return w
+
+
+def _adapt_target(target):
+    if isinstance(target, property):
+        orig = target.fget
+        if orig is None:
+            raise TypeError('cache decorator cannot wrap a property without fget')
+        def rebuild(w):
+            return target.getter(w)
+        return orig, 'method', rebuild
+    if isinstance(target, classmethod):
+        orig = target.__func__
+        def rebuild(w):
+            return classmethod(w)
+        return orig, 'classmethod', rebuild
+    if isinstance(target, staticmethod):
+        orig = target.__func__
+        def rebuild(w):
+            return staticmethod(w)
+        return orig, 'static', rebuild
+    code = getattr(target, '__code__', None)
+    if callable(target) and code is not None:
+        q = getattr(target, '__qualname__', None)
+        if isinstance(q, str):
+            parts = q.split('.')
+            if len(parts) >= 2 and '.'.join(parts[:-1]).endswith('.<locals>'):
+                return target, 'function', _identity
+        return target, 'auto', _identity
+    raise TypeError('cache decorators require a function, property, classmethod or staticmethod')
+
+
+class _Pending:
+    def __init__(self, event_cls):
+        self._ev = event_cls()
+        self._result = None
+        self._exc = None
+
+    def ok(self, v):
+        self._result = v
+        self._ev.set()
+
+    def fail(self, e):
+        self._exc = e
+        self._ev.set()
+
+    async def wait(self):
+        await self._ev.wait()
+        if self._exc is not None:
+            raise self._exc
+        return self._result
+
+
+def _make(kind, cache, scope, key, maxsize, ttl, all_entries, refresh,
+          condition, unless):
+    if not isinstance(cache, str) or not cache:
+        raise TypeError('cache= must be a non-empty str')
+    if scope != 'c' and scope != 'i':
+        raise ValueError("scope must be 'c' or 'i'")
+    maxsize = _norm_maxsize(maxsize)
+    if key is not None and not callable(key):
+        raise TypeError('key must be callable or None')
+    _check_pred(condition, 'condition')
+    _check_pred(unless, 'unless')
+
+    def deco(target):
+        orig, mode, rebuild = _adapt_target(target)
+        flavor = _flavor(orig)
+        if scope == 'i' and (mode == 'classmethod' or mode == 'static'):
+            raise ValueError("scope='i' requires an instance method")
+        if flavor == 'async':
+            from asyncio import Event as _Event
+
+        _decl_maxsize = maxsize
+        _used = {}
+        _last_owner_key = None
+        _last_epoch = -1
+        _last_store = None
+        _last_reg = None
+        _last_rk = None
+
+        def _register_used(owner_ref, rk, store):
+            sid = id(store)
+            if sid in _used:
+                return
+            for k in list(_used.keys()):
+                er = _used[k][0]
+                if er is not None and er() is None:
+                    del _used[k]
+            _used[sid] = (owner_ref, rk, sid)
+
+        def _resolve_store(cls_owner):
+            global _REG_EPOCH
+            nonlocal _last_owner_key, _last_epoch, _last_store, _last_reg, _last_rk
+            okey = -1 if cls_owner is None else id(cls_owner)
+            if _last_epoch == _REG_EPOCH and _last_owner_key == okey:
+                if _last_store is None:
+                    return None, None, _last_rk
+                st = _last_store()
+                rg = None if _last_reg is None else _last_reg()
+                if st is not None and rg is not None:
+                    return st, rg, _last_rk
+            is_global = False
+            if cls_owner is None:
+                reg = _GLOBAL
+                rk = (0, cache)
+                owner_ref = None
+                is_global = True
+            else:
+                stores, ok = _class_registry(cls_owner)
+                if ok:
+                    reg = stores
+                    rk = cache
+                    owner_ref = weakref.ref(cls_owner)
+                else:
+                    reg = _GLOBAL
+                    rk = (id(cls_owner), cache)
+                    owner_ref = weakref.ref(cls_owner)
+                    is_global = True
+            if kind == 'evict':
+                rec = reg.get(rk)
+                store = None if rec is None else rec[0]
+            else:
+                rec = reg.get(rk)
+                if rec is not None:
+                    if rec[1] != maxsize or rec[2] != ttl:
+                        raise ValueError('cache %r configured with different maxsize/ttl' % (cache,))
+                    store = rec[0]
+                else:
+                    if is_global:
+                        _global_make_room()
+                    store = _cachestore.new(maxsize, ttl)
+                    rec = [store, maxsize, ttl]
+                    reg[rk] = rec
+                    _REG_EPOCH = _REG_EPOCH + 1
+            if store is not None:
+                _register_used(owner_ref, rk, store)
+            _last_owner_key = okey
+            _last_epoch = _REG_EPOCH
+            _last_store = None if store is None else weakref.ref(store)
+            _last_reg = None if reg is None else weakref.ref(reg)
+            _last_rk = rk
+            return store, reg, rk
+
+        if flavor == 'sync':
+            def wrapper(*args, **kwargs):
+                nonlocal mode, _last_owner_key, _last_epoch, _last_store, _last_reg, _last_rk
+                if mode == 'auto':
+                    mode = _classify_mode(wrapper, args)
+                m = mode
+                if scope == 'i' and (m == 'classmethod' or m == 'static'):
+                    raise ValueError("scope='i' requires an instance method")
+                if m == 'method' or m == 'classmethod':
+                    if len(args) > 0:
+                        receiver = args[0]
+                        rest = args[1:]
+                    else:
+                        receiver = None
+                        rest = args
+                else:
+                    receiver = None
+                    rest = args
+                if scope == 'i' and receiver is None:
+                    raise TypeError("scope='i' requires an instance method")
+                if (m == 'method' or m == 'classmethod') and receiver is None:
+                    return orig(*args, **kwargs)
+                if condition is not None and not condition(*args, **kwargs):
+                    return orig(*args, **kwargs)
+                cls_owner = _owner_class(m, receiver)
+                store, reg, rk = _resolve_store(cls_owner)
+                if kind == 'evict' and store is None:
+                    return orig(*args, **kwargs)
+                if kind == 'get' and maxsize == 0:
+                    return orig(*args, **kwargs)
+                k = key(*args, **kwargs) if key is not None else _default_key(rest, kwargs)
+                if scope == 'i':
+                    k = (_I_MARK, id(receiver), k)
+                if kind == 'get':
+                    r = _cachestore.get(store, k, refresh)
+                    if r is not _cachestore.MISS:
+                        return r
+                    v = orig(*args, **kwargs)
+                    if unless is None or not unless(v, *args, **kwargs):
+                        _cachestore.put(store, k, v)
+                    return v
+                if kind == 'put':
+                    v = orig(*args, **kwargs)
+                    if unless is None or not unless(v, *args, **kwargs):
+                        _cachestore.put(store, k, v)
+                    return v
+                v = orig(*args, **kwargs)
+                if all_entries:
+                    _cachestore.evict_all(store)
+                else:
+                    _cachestore.evict(store, k)
+                return v
+        else:
+            async def wrapper(*args, **kwargs):
+                nonlocal mode, _last_owner_key, _last_epoch, _last_store, _last_reg, _last_rk
+                if mode == 'auto':
+                    mode = _classify_mode(wrapper, args)
+                m = mode
+                if scope == 'i' and (m == 'classmethod' or m == 'static'):
+                    raise ValueError("scope='i' requires an instance method")
+                if m == 'method' or m == 'classmethod':
+                    if len(args) > 0:
+                        receiver = args[0]
+                        rest = args[1:]
+                    else:
+                        receiver = None
+                        rest = args
+                else:
+                    receiver = None
+                    rest = args
+                if scope == 'i' and receiver is None:
+                    raise TypeError("scope='i' requires an instance method")
+                if (m == 'method' or m == 'classmethod') and receiver is None:
+                    return await orig(*args, **kwargs)
+                if condition is not None and not condition(*args, **kwargs):
+                    return await orig(*args, **kwargs)
+                cls_owner = _owner_class(m, receiver)
+                store, reg, rk = _resolve_store(cls_owner)
+                if kind == 'evict' and store is None:
+                    return await orig(*args, **kwargs)
+                if kind == 'get' and maxsize == 0:
+                    return await orig(*args, **kwargs)
+                k = key(*args, **kwargs) if key is not None else _default_key(rest, kwargs)
+                if scope == 'i':
+                    k = (_I_MARK, id(receiver), k)
+                if kind == 'get':
+                    pk = (id(store), k)
+                    p = _inflight.get(pk)
+                    if p is not None:
+                        return await p.wait()
+                    r = _cachestore.get(store, k, refresh)
+                    if r is not _cachestore.MISS:
+                        return r
+                    p = _Pending(_Event)
+                    _inflight[pk] = p
+                    try:
+                        v = await orig(*args, **kwargs)
+                        write_ok = (unless is None or not unless(v, *args, **kwargs))
+                        if write_ok and _registered(reg, rk, store):
+                            _cachestore.put(store, k, v)
+                    except BaseException as e:
+                        _inflight.pop(pk, None)
+                        p.fail(e)
+                        raise
+                    _inflight.pop(pk, None)
+                    p.ok(v)
+                    return v
+                if kind == 'put':
+                    v = await orig(*args, **kwargs)
+                    write_ok = (unless is None or not unless(v, *args, **kwargs))
+                    if write_ok and _registered(reg, rk, store):
+                        _cachestore.put(store, k, v)
+                    return v
+                v = await orig(*args, **kwargs)
+                if all_entries:
+                    _cachestore.evict_all(store)
+                else:
+                    _cachestore.evict(store, k)
+                return v
+
+        wraps(orig)(wrapper)
+
+        def cache_info():
+            hits = 0
+            misses = 0
+            currsize = 0
+            found = False
+            ms = _decl_maxsize
+            for entry in list(_used.values()):
+                rec = _resolve_used(entry[0], entry[1], entry[2])
+                if rec is None:
+                    continue
+                info = _cachestore.info(rec[0])
+                hits += info[0]
+                misses += info[1]
+                currsize += info[3]
+                if not found:
+                    m0 = info[2]
+                    ms = None if m0 is None or m0 < 0 else m0
+                    found = True
+            return (hits, misses, ms, currsize)
+
+        def cache_clear():
+            for entry in list(_used.values()):
+                rec = _resolve_used(entry[0], entry[1], entry[2])
+                if rec is not None:
+                    _cachestore.clear(rec[0])
+
+        def cache_purge(limit=64):
+            total = 0
+            for entry in list(_used.values()):
+                rec = _resolve_used(entry[0], entry[1], entry[2])
+                if rec is not None:
+                    total += _cachestore.purge_expired(rec[0], limit)
+            return total
+
+        def cache_drop(cls=None):
+            global _REG_EPOCH
+            changed = False
+            for sid in list(_used.keys()):
+                entry = _used[sid]
+                owner_ref = entry[0]
+                rk = entry[1]
+                store_uid = entry[2]
+                if cls is None:
+                    if owner_ref is None:
+                        rec = _GLOBAL.get(rk)
+                        if rec is not None and id(rec[0]) == store_uid:
+                            del _GLOBAL[rk]
+                            changed = True
+                    else:
+                        owner = owner_ref()
+                        if owner is not None:
+                            if isinstance(rk, tuple):
+                                rec = _GLOBAL.get(rk)
+                                if rec is not None and id(rec[0]) == store_uid:
+                                    del _GLOBAL[rk]
+                                    changed = True
+                            else:
+                                stores = _raw_class_stores(owner)
+                                if stores is not None:
+                                    rec = stores.get(rk)
+                                    if rec is not None and id(rec[0]) == store_uid:
+                                        del stores[rk]
+                                        changed = True
+                    del _used[sid]
+                else:
+                    if owner_ref is None:
+                        continue
+                    owner = owner_ref()
+                    if owner is None:
+                        del _used[sid]
+                        continue
+                    if owner is not cls:
+                        continue
+                    if isinstance(rk, tuple):
+                        rec = _GLOBAL.get(rk)
+                        if rec is not None and id(rec[0]) == store_uid:
+                            del _GLOBAL[rk]
+                            changed = True
+                    else:
+                        stores = _raw_class_stores(owner)
+                        if stores is not None:
+                            rec = stores.get(rk)
+                            if rec is not None and id(rec[0]) == store_uid:
+                                del stores[rk]
+                                changed = True
+                    del _used[sid]
+            if changed:
+                _REG_EPOCH = _REG_EPOCH + 1
+
+        wrapper.cache_info = cache_info
+        wrapper.cache_clear = cache_clear
+        wrapper.cache_purge = cache_purge
+        wrapper.cache_drop = cache_drop
+        return rebuild(wrapper)
+    return deco
+
+
+def Cacheable(cache, scope='c', key=None, maxsize=128, ttl=None, refresh=False,
+              condition=None, unless=None):
+    return _make('get', cache, scope, key, maxsize, ttl, False, refresh,
+                 condition, unless)
+
+
+def CachePut(cache, scope='c', key=None, maxsize=128, ttl=None,
+             condition=None, unless=None):
+    return _make('put', cache, scope, key, maxsize, ttl, False, False,
+                 condition, unless)
+
+
+def CacheEvict(cache, scope='c', key=None, all_entries=False, condition=None):
+    return _make('evict', cache, scope, key, None, None, all_entries, False,
+                 condition, None)

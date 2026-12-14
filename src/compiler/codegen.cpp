@@ -2331,7 +2331,7 @@ struct Codegen {
     child.cur_line = e->line;
     child.cur_col = e->col;
     if (e->kind == NK_Def && e->async_fn)
-      child.flags |= PF_GENERATOR;
+      child.flags |= PF_GENERATOR | PF_ASYNC;
 
     std::set<Str*> bound, gdecl, nldecl;
     std::vector<Str*> order;
@@ -2429,6 +2429,12 @@ struct Codegen {
     bool has_yield = false;
     for (int i = nparams_total; i < (int)e->kids.size(); i++) scan_yield(e->kids[i], has_yield);
     if (has_yield) child.flags |= PF_GENERATOR;
+    if (e->kind == NK_Def && e->async_fn) {
+      bool has_real_yield = false;
+      for (int i = nparams_total; i < (int)e->kids.size(); i++)
+        scan_yield(e->kids[i], has_real_yield, true);  // 忽略 await：仅 yield/yield from 才是 async generator
+      if (has_real_yield) child.flags |= PF_ASYNCGEN;
+    }
 
     int nposonly = 0;  // `/` 之前的位置形参数（它们排在 param_names 最前）
     for (int i = 0; i < nparams_total; i++)

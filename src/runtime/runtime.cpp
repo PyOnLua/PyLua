@@ -2,6 +2,7 @@
 
 #include "../pyl.h"
 #include "../nat_args.h"
+#include "cachestore_mod.h"
 #include <vector>
 #include <string>
 #include <algorithm>
@@ -4473,6 +4474,7 @@ void vm_bootstrap(VM& vm) {
   rt_register_zlib(vm);
   rt_register_decimal_core(vm);
   rt_register_base64_core(vm);   // _base64 模块（编解码内核；base64.pyl 前端懒载）
+  rt_register_cachestore_core(vm);  // _cachestore 模块（缓存注解 store 内核；cache.pyl 前端懒载）
   rt_register_csv(vm);
   rt_register_array_core(vm);
   rt_register_lru(vm);

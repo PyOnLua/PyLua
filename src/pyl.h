@@ -256,7 +256,10 @@ struct Proto {
   void* mon_data;  // 监控本地状态（runtime/monitoring.cpp；懒分配，Proto 释放时回收）
   void* arrays;    // .plc 反序列化合并数组块基址（null=codegen 逐段分配路径；单次 alloc/free）
 };
-enum ProtoFlags : uint32_t { PF_GENERATOR = 1, PF_CLASSBODY = 2, PF_VARARGS = 4 };
+enum ProtoFlags : uint32_t {
+  PF_GENERATOR = 1, PF_CLASSBODY = 2, PF_VARARGS = 4,
+  PF_ASYNC = 8, PF_ASYNCGEN = 16
+};
 // attrs：函数属性字典=__dict__（惰性建；nullptr=从未挂过属性）
 struct Function { GCObject h; Proto* p; Upvalue** upvals; uint8_t nupvals; List* defaults;
                   List* kw_defaults; Dict* attrs; Dict* slots; };  // kw_defaults：仅关键字形参默认值（VAL_NONE=必填）

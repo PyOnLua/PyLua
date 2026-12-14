@@ -1,0 +1,846 @@
+# 746_cache — cache 注解（@Cacheable/@CachePut/@CacheEvict）与 _cachestore 回归。
+import cache
+import _cachestore
+import asyncio
+import gc
+import time
+import weakref
+
+
+def ok(name, cond):
+    if not cond:
+        raise AssertionError(name)
+    print('ok ' + name)
+
+
+def expect_type_error(name, fn):
+    try:
+        fn()
+    except TypeError:
+        print('ok ' + name)
+        return
+    raise AssertionError(name)
+
+
+# ---- 1. scope='c': 类内共享；子类独立 ----
+class U1:
+    calls = 0
+    @cache.Cacheable(cache='u1')
+    def get(self, x):
+        U1.calls += 1
+        return (x, U1.calls)
+
+class U1Sub(U1):
+    pass
+
+a1 = U1()
+b1 = U1()
+r1 = a1.get(1)
+r2 = b1.get(1)
+ok('1a scope c shared', r1 == r2 and U1.calls == 1)
+r3 = U1Sub().get(1)
+ok('1b scope c subclass isolated', U1.calls == 2 and r3 == (1, 2))
+
+# ---- 2. scope='i': 实例独立；与 scope='c' 不撞键 ----
+class U2:
+    calls = 0
+    @cache.Cacheable(cache='u2shared', scope='c')
+    def c(self, x):
+        U2.calls += 1
+        return ('c', x, U2.calls)
+    @cache.Cacheable(cache='u2shared', scope='i')
+    def i(self, x):
+        U2.calls += 1
+        return ('i', x, U2.calls)
+
+a2 = U2()
+b2 = U2()
+c1 = a2.c(5)
+c2 = b2.c(5)
+ok('2a scope c share', c1 == c2 and U2.calls == 1)
+i1 = a2.i(5)
+i2 = a2.i(5)
+i3 = b2.i(5)
+ok('2b scope i instances isolated', U2.calls == 3 and i1 == i2 and i1 != i3)
+ok('2c c/i no collision', c1[0] == 'c' and i1[0] == 'i')
+
+# ---- 3. maxsize LRU ----
+cnt3 = {}
+@cache.Cacheable(cache='u3', maxsize=2)
+def f3(x):
+    cnt3[x] = cnt3.get(x, 0) + 1
+    return x * 10 + cnt3[x]
+
+q = (f3(1), f3(2), f3(1), f3(3), f3(2))
+ok('3 lru evict', cnt3[1] == 1 and cnt3[2] == 2 and cnt3[3] == 1)
+
+# ---- 4. ttl ----
+cnt4 = [0]
+@cache.Cacheable(cache='u4a', ttl=0)
+def f4a(x):
+    cnt4[0] += 1
+    return cnt4[0]
+
+r4a = (f4a(1), f4a(1))
+ok('4a ttl0 expires immediately', r4a == (1, 2))
+
+@cache.Cacheable(cache='u4b')
+def f4b(x):
+    cnt4[0] += 1
+    return cnt4[0]
+r4b = (f4b(1), f4b(1))
+ok('4b ttl none persists', r4b[0] == r4b[1])
+
+cnt4c = [0]
+@cache.Cacheable(cache='u4c', ttl=0.35)
+def f4c(x):
+    cnt4c[0] += 1
+    return cnt4c[0]
+r4c1 = f4c(1)
+time.sleep(0.18)
+r4c2 = f4c(1)
+time.sleep(0.22)
+r4c3 = f4c(1)
+ok('4c refresh false no renewal', r4c1 == 1 and r4c2 == 1 and r4c3 == 2)
+
+cnt4d = [0]
+@cache.Cacheable(cache='u4d', ttl=0.35, refresh=True)
+def f4d(x):
+    cnt4d[0] += 1
+    return cnt4d[0]
+r4d1 = f4d(1)
+time.sleep(0.18)
+r4d2 = f4d(1)
+time.sleep(0.22)
+r4d3 = f4d(1)
+time.sleep(0.40)
+r4d4 = f4d(1)
+ok('4d refresh true slides', r4d1 == 1 and r4d2 == 1 and r4d3 == 1 and r4d4 == 2)
+
+# ---- 5. key ----
+calls5 = [0]
+@cache.Cacheable(cache='u5')
+def f5(*args, **kwargs):
+    calls5[0] += 1
+    return calls5[0]
+
+k1 = f5(1)
+k2 = f5(x=1)
+k3 = f5(1, 2)
+k4 = f5(a=1, b=2)
+k5 = f5(b=2, a=1)
+k6 = f5(a=1, b=2)
+ok('5a default key kinds', (k1, k2, k3, k4, k5, k6) == (1, 2, 3, 4, 5, 4))
+
+calls5k = [0]
+@cache.Cacheable(cache='u5k', key=lambda x, y: x)
+def f5k(x, y):
+    calls5k[0] += 1
+    return x + y
+
+ok('5b key callable', f5k(1, 2) == 3 and f5k(1, 3) == 3 and
+   f5k(2, 2) == 4 and calls5k[0] == 2)
+
+@cache.Cacheable(cache='u5u')
+def f5u(x):
+    return x
+try:
+    f5u([1, 2])
+except TypeError:
+    print('ok 5c unhashable key')
+else:
+    raise AssertionError('5c unhashable key')
+
+# ---- 6. CachePut / CacheEvict ----
+class U6:
+    def __init__(self):
+        self.calls = 0
+    @cache.Cacheable(cache='u6', key=lambda self, uid: uid)
+    def get(self, uid):
+        self.calls += 1
+        return ('db', uid, self.calls)
+    @cache.CachePut(cache='u6', key=lambda self, uid, name: uid)
+    def update(self, uid, name):
+        return ('new', uid, name)
+    @cache.CacheEvict(cache='u6', key=lambda self, uid: uid)
+    def delete(self, uid):
+        return 'del'
+    @cache.CacheEvict(cache='u6', all_entries=True)
+    def clear_all(self):
+        return 'all'
+
+u6 = U6()
+v61 = u6.get(1)
+v62 = u6.get(1)
+ok('6a cacheable hit', v61 == v62 and v61 == ('db', 1, 1) and u6.calls == 1)
+u6.update(1, 'alice')
+v63 = u6.get(1)
+ok('6b cacheput overwrite', v63 == ('new', 1, 'alice') and u6.calls == 1)
+u6.delete(1)
+v64 = u6.get(1)
+ok('6c cacheevict key', v64 == ('db', 1, 2) and u6.calls == 2)
+u6.get(2)
+u6.get(2)
+u6.clear_all()
+v65 = u6.get(2)
+ok('6d cacheevict all_entries', v65[2] == 4 and u6.calls == 4)
+
+class U6b:
+    def __init__(self):
+        self.calls = 0
+    @cache.CacheEvict(cache='u6b', key=lambda self, uid: uid)
+    def drop(self, uid):
+        return 'd'
+    @cache.Cacheable(cache='u6b', maxsize=4)
+    def get(self, uid):
+        self.calls += 1
+        return ('v', uid, self.calls)
+
+u6b = U6b()
+ok('6e evict before cacheable no-op', u6b.drop(1) == 'd')
+r6b1 = u6b.get(1)
+r6b2 = u6b.get(1)
+ok('6f store created without conflict', r6b1 == r6b2 and u6b.calls == 1)
+u6b.drop(1)
+r6b3 = u6b.get(1)
+ok('6g later evict works', r6b3[2] == 2 and u6b.calls == 2)
+
+# ---- 7. property 两种顺序 + setter 驱逐 ----
+class U7a:
+    def __init__(self):
+        self.n = 0
+        self.v = 2
+    @cache.Cacheable(cache='u7a', scope='i')
+    @property
+    def x(self):
+        self.n += 1
+        return self.v * 10
+
+p7a = U7a()
+x71 = p7a.x
+x72 = p7a.x
+ok('7a property outer cacheable', x71 == 20 and x72 == 20 and p7a.n == 1)
+
+class U7b:
+    def __init__(self):
+        self.n = 0
+        self.v = 3
+    @property
+    @cache.Cacheable(cache='u7b', scope='i')
+    def x(self):
+        self.n += 1
+        return self.v * 100
+
+p7b = U7b()
+x73 = p7b.x
+x74 = p7b.x
+ok('7b property inner cacheable', x73 == 300 and x74 == 300 and p7b.n == 1)
+
+class U7c:
+    def __init__(self):
+        self.gets = 0
+        self._v = 1
+    @property
+    @cache.Cacheable(cache='u7c', scope='i', key=lambda self: ())
+    def v(self):
+        self.gets += 1
+        return self._v
+    @v.setter
+    @cache.CacheEvict(cache='u7c', scope='i', key=lambda self, value: ())
+    def v(self, value):
+        self._v = value
+
+p7c = U7c()
+ok('7c getter cached', p7c.v == 1 and p7c.v == 1 and p7c.gets == 1)
+p7c.v = 5
+ok('7d setter evicts', p7c.v == 5 and p7c.gets == 2)
+
+# ---- 8. classmethod / staticmethod 两种顺序 ----
+class U8:
+    calls = 0
+    @classmethod
+    @cache.Cacheable(cache='u8cm1')
+    def cm1(cls, x):
+        U8.calls += 1
+        return (cls.__name__, x, U8.calls)
+    @cache.Cacheable(cache='u8cm2')
+    @classmethod
+    def cm2(cls, x):
+        U8.calls += 1
+        return (cls.__name__, x, U8.calls)
+
+class U8Sub(U8):
+    pass
+
+cm1a = U8.cm1(1)
+cm1b = U8.cm1(1)
+cm1c = U8Sub.cm1(1)
+ok('8a classmethod inner order', cm1a == cm1b and U8.calls == 2 and
+   cm1a[0] == 'U8' and cm1c[0] == 'U8Sub')
+cm2a = U8.cm2(2)
+cm2b = U8.cm2(2)
+cm2c = U8Sub.cm2(2)
+ok('8b classmethod outer order', cm2a == cm2b and U8.calls == 4 and
+   cm2a[0] == 'U8' and cm2c[0] == 'U8Sub')
+
+class U8S:
+    calls = 0
+    @staticmethod
+    @cache.Cacheable(cache='u8sm1')
+    def sm1(x):
+        U8S.calls += 1
+        return x * 2
+    @cache.Cacheable(cache='u8sm2')
+    @staticmethod
+    def sm2(x):
+        U8S.calls += 1
+        return x * 3
+
+s1 = U8S.sm1(1)
+s2 = U8S.sm1(2)
+s3 = U8S.sm1(1)
+ok('8c staticmethod inner order', s1 == 2 and s2 == 4 and s3 == 2 and U8S.calls == 2)
+s4 = U8S.sm2(1)
+s5 = U8S.sm2(2)
+s6 = U8S.sm2(1)
+ok('8d staticmethod outer order', s4 == 3 and s5 == 6 and s6 == 3 and U8S.calls == 4)
+
+# ---- 9. generator / async generator rejected ----
+def gen9(x):
+    yield x
+
+async def agen9(x):
+    yield x
+
+expect_type_error('9a sync generator rejected', lambda: cache.Cacheable(cache='g9a')(gen9))
+expect_type_error('9b async generator rejected', lambda: cache.Cacheable(cache='g9b')(agen9))
+
+# ---- 10. cache_info / cache_clear ----
+cnt10 = [0]
+@cache.Cacheable(cache='u10')
+def f10(x):
+    cnt10[0] += 1
+    return cnt10[0]
+
+f10(1)
+f10(1)
+f10(2)
+ok('10a cache info', f10.cache_info() == (1, 2, 128, 2))
+f10.cache_clear()
+ok('10b cache clear', f10.cache_info() == (0, 0, 128, 0))
+ok('10c recompute after clear', f10(1) == 3 and cnt10[0] == 3)
+
+# ---- 11. _cachestore direct API ----
+st11 = _cachestore.new(2, None)
+ok('11a get miss sentinel', _cachestore.get(st11, 'a') is _cachestore.MISS)
+val11 = [1, 2]
+_cachestore.put(st11, 'a', val11)
+got11 = _cachestore.get(st11, 'a')
+ok('11b hit returns original value', got11 is val11)
+ok('11c direct info', _cachestore.info(st11) == (1, 1, 2, 1))
+
+s0 = _cachestore.new(0, None)
+_cachestore.put(s0, 'x', 5)
+ok('11d maxsize0 no write', _cachestore.get(s0, 'x') is _cachestore.MISS and
+   _cachestore.info(s0)[3] == 0)
+
+s1 = _cachestore.new(None, 0)
+_cachestore.put(s1, 'k', 9)
+ok('11e ttl0 immediate expire', _cachestore.get(s1, 'k') is _cachestore.MISS)
+
+s2 = _cachestore.new(None, None)
+_cachestore.put(s2, 'a', 1)
+_cachestore.put(s2, 'b', 2)
+_cachestore.get(s2, 'a')
+_cachestore.get(s2, 'b')
+ok('11f unbounded info', _cachestore.info(s2) == (2, 0, -1, 2))
+_cachestore.evict_all(s2)
+ok('11g evict_all keeps stats', _cachestore.info(s2) == (2, 0, -1, 0))
+_cachestore.put(s2, 'a', 1)
+_cachestore.get(s2, 'a')
+_cachestore.clear(s2)
+ok('11h clear resets stats', _cachestore.info(s2) == (0, 0, -1, 0))
+
+s3 = _cachestore.new(2, None)
+_cachestore.put(s3, 'a', 1)
+ok('11i evict returns bool', _cachestore.evict(s3, 'a') is True and
+   _cachestore.evict(s3, 'a') is False)
+
+try:
+    _cachestore.get([1, 2, 3, 4, 5, 6, 7, 8, 9], 'a')
+except TypeError:
+    print('ok 11j ordinary list rejected')
+else:
+    raise AssertionError('11j ordinary list rejected')
+
+# ---- 12. purge_expired / cache_purge ----
+sp = _cachestore.new(10, 0)
+_cachestore.put(sp, 'a', 1)
+_cachestore.put(sp, 'b', 2)
+_cachestore.put(sp, 'c', 3)
+p1 = _cachestore.purge_expired(sp, 1)
+p2 = _cachestore.purge_expired(sp, 1)
+p3 = _cachestore.purge_expired(sp, 1)
+ok('12a purge batches', (p1, p2, p3) == (1, 1, 1) and _cachestore.info(sp)[3] == 0)
+ok('12b purge stats unchanged', _cachestore.info(sp)[0] == 0 and _cachestore.info(sp)[1] == 0)
+ok('12c empty store purge 0', _cachestore.purge_expired(sp) == 0)
+
+su = _cachestore.new(10, 1000)
+_cachestore.put(su, 'x', 7)
+ok('12d purge keeps unexpired', _cachestore.purge_expired(su, 64) == 0 and
+   _cachestore.get(su, 'x') == 7)
+
+sl = _cachestore.new(10, 0)
+_cachestore.put(sl, 'a', 1)
+_cachestore.put(sl, 'b', 2)
+_cachestore.put(sl, 'c', 3)
+tot = 0
+while True:
+    r = _cachestore.purge_expired(sl, 2)
+    tot += r
+    if r == 0:
+        break
+ok('12e purge loop clears all', tot == 3 and _cachestore.info(sl)[3] == 0)
+
+class P12:
+    calls = 0
+    @cache.Cacheable(cache='u12', ttl=0)
+    def f(self, x):
+        P12.calls += 1
+        return x
+
+class P12S(P12):
+    pass
+
+P12().f(1)
+P12S().f(1)
+purged = P12.f.cache_purge()
+pi = P12.f.cache_info()
+ok('12f wrapper purge sums stores', purged == 2 and pi == (0, 2, 128, 0))
+
+# ---- 13/14. async single-flight / hit / put / evict ----
+cnt13 = [0]
+@cache.Cacheable(cache='u13')
+async def f13(x):
+    cnt13[0] += 1
+    await asyncio.sleep(0.01)
+    return x * 2
+
+async def m13():
+    return await asyncio.gather(f13(4), f13(4), f13(4))
+
+r13 = asyncio.run(m13())
+ok('13a async single-flight', r13 == [8, 8, 8] and cnt13[0] == 1)
+
+cnt13e = [0]
+@cache.Cacheable(cache='u13e')
+async def f13e(x):
+    cnt13e[0] += 1
+    await asyncio.sleep(0.005)
+    if cnt13e[0] == 1:
+        raise ValueError('first')
+    return x + 100
+
+async def m13e():
+    errs = 0
+    try:
+        await asyncio.gather(f13e(1), f13e(1))
+    except Exception:
+        errs += 1
+    r = await f13e(1)
+    return (errs, r)
+
+r13e = asyncio.run(m13e())
+ok('13b async error no cache retry', r13e == (1, 101) and cnt13e[0] == 2)
+
+cnt14 = [0]
+@cache.Cacheable(cache='u14')
+async def f14(x):
+    cnt14[0] += 1
+    await asyncio.sleep(0.001)
+    return cnt14[0]
+@cache.CachePut(cache='u14', key=lambda x: x)
+async def p14(x):
+    await asyncio.sleep(0.001)
+    return x * 100
+@cache.CacheEvict(cache='u14')
+async def e14(x):
+    await asyncio.sleep(0.001)
+    return 'ev'
+
+async def m14():
+    a = await f14(1)
+    b = await f14(1)
+    await p14(1)
+    c = await f14(1)
+    await e14(1)
+    d = await f14(1)
+    return (a, b, c, d)
+
+r14 = asyncio.run(m14())
+ok('14 async hit/put/evict', r14 == (1, 1, 100, 2) and cnt14[0] == 2)
+
+# ---- 15. async 分类 ----
+class A15:
+    def __init__(self):
+        self.calls = 0
+    cm1n = 0
+    cm2n = 0
+    sm1n = 0
+    sm2n = 0
+    pn = 0
+    @cache.Cacheable(cache='a15m', scope='i')
+    async def m(self, x):
+        self.calls += 1
+        await asyncio.sleep(0.001)
+        return x + self.calls
+    @classmethod
+    @cache.Cacheable(cache='a15cm1')
+    async def cm1(cls, x):
+        A15.cm1n += 1
+        return x + 1
+    @cache.Cacheable(cache='a15cm2')
+    @classmethod
+    async def cm2(cls, x):
+        A15.cm2n += 1
+        return x + 2
+    @staticmethod
+    @cache.Cacheable(cache='a15sm1')
+    async def sm1(x):
+        A15.sm1n += 1
+        return x + 3
+    @cache.Cacheable(cache='a15sm2')
+    @staticmethod
+    async def sm2(x):
+        A15.sm2n += 1
+        return x + 4
+    @property
+    @cache.Cacheable(cache='a15p', scope='i')
+    async def p(self):
+        A15.pn += 1
+        return 77
+    @cache.Cacheable(cache='a15p2', scope='i')
+    @property
+    async def p2(self):
+        return 88
+
+async def m15():
+    a = A15()
+    r1 = await a.m(1)
+    r2 = await a.m(1)
+    ok('15a async method', r1 == r2 == 2 and a.calls == 1)
+    c1 = await A15.cm1(2)
+    c2 = await A15.cm1(2)
+    ok('15b async classmethod inner', c1 == c2 == 3 and A15.cm1n == 1)
+    c3 = await A15.cm2(2)
+    c4 = await A15.cm2(2)
+    ok('15c async classmethod outer', c3 == c4 == 4 and A15.cm2n == 1)
+    s1 = await A15.sm1(5)
+    s2 = await A15.sm1(5)
+    ok('15d async staticmethod inner', s1 == s2 == 8 and A15.sm1n == 1)
+    s3 = await A15.sm2(5)
+    s4 = await A15.sm2(5)
+    ok('15e async staticmethod outer', s3 == s4 == 9 and A15.sm2n == 1)
+    p1 = await a.p
+    p2 = await a.p
+    p3 = await a.p2
+    p4 = await a.p2
+    ok('15f async property', p1 == p2 == 77 and p3 == p4 == 88 and A15.pn == 1)
+
+asyncio.run(m15())
+
+# ---- 16. cache= required ----
+expect_type_error('16a missing cache', lambda: cache.Cacheable())
+expect_type_error('16b None cache', lambda: cache.Cacheable(None))
+expect_type_error('16c nonstr cache', lambda: cache.Cacheable(123))
+expect_type_error('16d empty cache', lambda: cache.Cacheable(''))
+
+class ScopeI:
+    @classmethod
+    @cache.Cacheable(cache='si_cm', scope='i')
+    def cm(cls, x):
+        return x
+
+@cache.Cacheable(cache='si_fn', scope='i')
+def si_fn(x):
+    return x
+
+try:
+    ScopeI.cm(1)
+except ValueError:
+    print('ok 16e inner classmethod scope i ValueError')
+else:
+    raise AssertionError('16e inner classmethod scope i ValueError')
+try:
+    si_fn(1)
+except TypeError:
+    print('ok 16f plain function scope i TypeError')
+else:
+    raise AssertionError('16f plain function scope i TypeError')
+try:
+    cache.Cacheable(cache='si_sm', scope='i')(staticmethod(lambda x: x))
+except ValueError:
+    print('ok 16g outer staticmethod scope i ValueError')
+else:
+    raise AssertionError('16g outer staticmethod scope i ValueError')
+
+# ---- 17. maxsize=0 ----
+cnt17 = [0]
+@cache.Cacheable(cache='u17s', maxsize=0)
+def f17s(x):
+    cnt17[0] += 1
+    return cnt17[0]
+ok('17a sync maxsize0', f17s(1) == 1 and f17s(1) == 2 and
+   f17s.cache_info() == (0, 0, 0, 0))
+
+cnt17a = [0]
+@cache.Cacheable(cache='u17a', maxsize=0)
+async def f17a(x):
+    cnt17a[0] += 1
+    n = cnt17a[0]
+    await asyncio.sleep(0.01)
+    return n
+
+async def m17():
+    return await asyncio.gather(f17a(1), f17a(1), f17a(1), f17a(1))
+
+r17 = asyncio.run(m17())
+ok('17b async maxsize0 no single-flight', sorted(r17) == [1, 2, 3, 4] and
+   cnt17a[0] == 4 and f17a.cache_info()[3] == 0)
+
+# ---- 18. condition ----
+cnt18 = [0]
+@cache.Cacheable(cache='u18', condition=lambda x: x > 0)
+def f18(x):
+    cnt18[0] += 1
+    return x * 10
+ff1 = f18(-1)
+ff2 = f18(-1)
+ok('18a condition false bypass', ff1 == ff2 == -10 and cnt18[0] == 2 and
+   f18.cache_info() == (0, 0, 128, 0))
+tt1 = f18(1)
+tt2 = f18(1)
+ok('18b condition true caches', tt1 == tt2 == 10 and cnt18[0] == 3 and
+   f18.cache_info() == (1, 1, 128, 1))
+
+class C18:
+    def __init__(self):
+        self.v = 0
+        self.allow = False
+        self.inv = 0
+    @cache.Cacheable(cache='u18e', key=lambda self: ())
+    def get(self):
+        self.v += 1
+        return self.v
+    @cache.CacheEvict(cache='u18e', key=lambda self: (), condition=lambda self: self.allow)
+    def invalidate(self):
+        self.inv += 1
+        return 'inv'
+
+c18 = C18()
+g18a = c18.get()
+g18b = c18.get()
+c18.invalidate()
+g18c = c18.get()
+c18.allow = True
+c18.invalidate()
+g18d = c18.get()
+ok('18c evict condition', g18a == g18b == g18c == 1 and g18d == 2 and
+   c18.v == 2 and c18.inv == 2)
+
+# ---- 19. unless ----
+cnt19 = [0]
+@cache.Cacheable(cache='u19', unless=lambda r, x: r is None)
+def f19(x):
+    cnt19[0] += 1
+    if x < 0:
+        return None
+    return x * 2
+n1 = f19(-1)
+n2 = f19(-1)
+b1 = f19(3)
+b2 = f19(3)
+ok('19a unless skips write', n1 is None and n2 is None and b1 == b2 == 6 and cnt19[0] == 3)
+
+@cache.Cacheable(cache='u19p', key=lambda x: x)
+def g19(x):
+    return 'g' + str(x)
+@cache.CachePut(cache='u19p', key=lambda x, v: x, unless=lambda r, x, v: r is None)
+def put19(x, v):
+    return v
+ok('19b cacheput unless', g19(1) == 'g1' and put19(1, 'B') == 'B' and
+   g19(1) == 'B' and put19(1, None) is None and g19(1) == 'B')
+
+# ---- 20. async condition / unless ----
+cnt20c = [0]
+@cache.Cacheable(cache='u20c', condition=lambda x: False)
+async def f20c(x):
+    cnt20c[0] += 1
+    await asyncio.sleep(0.01)
+    return x
+
+async def m20c():
+    return await asyncio.gather(f20c(1), f20c(1), f20c(1))
+
+r20c = asyncio.run(m20c())
+ok('20a async condition false no single-flight', r20c == [1, 1, 1] and
+   cnt20c[0] == 3 and f20c.cache_info()[3] == 0)
+
+cnt20u = [0]
+@cache.Cacheable(cache='u20u', unless=lambda r, x: True)
+async def f20u(x):
+    cnt20u[0] += 1
+    await asyncio.sleep(0.01)
+    return x * 2
+
+async def m20u():
+    return await asyncio.gather(f20u(3), f20u(3))
+
+r20u = asyncio.run(m20u())
+ok('20b async unless single-flight', r20u == [6, 6] and cnt20u[0] == 1 and
+   f20u.cache_info()[3] == 0)
+
+# ---- 21. condition / unless validation ----
+async def bad_cond(x):
+    return True
+async def bad_unless(r):
+    return False
+
+expect_type_error('21a condition noncallable', lambda: cache.Cacheable(cache='c21', condition=123))
+expect_type_error('21b condition async', lambda: cache.Cacheable(cache='c21', condition=bad_cond))
+expect_type_error('21c unless noncallable', lambda: cache.Cacheable(cache='c21', unless=5))
+expect_type_error('21d unless async', lambda: cache.Cacheable(cache='c21', unless=bad_unless))
+expect_type_error('21e evict condition async', lambda: cache.CacheEvict(cache='c21', condition=bad_cond))
+
+# ---- 22. class-internal store lifecycle ----
+gc_count = [0]
+def make_dyn():
+    class Dyn:
+        @cache.Cacheable(cache='dyn22')
+        def f(self, x):
+            gc_count[0] += 1
+            return x + gc_count[0]
+    d = Dyn()
+    r1 = d.f(1)
+    r2 = d.f(1)
+    st = Dyn.__dict__['__pylua_cache_stores__']['dyn22'][0]
+    wc = weakref.ref(Dyn)
+    ws = weakref.ref(st)
+    info = Dyn.f.cache_info()
+    del d
+    return wc, ws, r1, r2, info
+
+w22c, w22s, dr1, dr2, dinfo = make_dyn()
+ok('22a dyn cache', dr1 == dr2 and dinfo[3] == 1)
+gc.collect()
+ok('22b class and store collected', w22c() is None and w22s() is None)
+
+base22 = [0]
+class B22:
+    @cache.Cacheable(cache='sub22')
+    def f(self, x):
+        base22[0] += 1
+        return base22[0]
+class S22(B22):
+    pass
+bb1 = B22().f(1)
+bb2 = B22().f(1)
+ss1 = S22().f(1)
+ss2 = S22().f(1)
+ok('22c subclass own store base unaffected', bb1 == bb2 == 1 and ss1 == ss2 == 2 and
+   base22[0] == 2)
+
+# ---- 23. global soft limit ----
+cache.set_store_limit(2)
+cache._GLOBAL.clear()
+
+def mk_empty(name):
+    @cache.Cacheable(cache=name)
+    def f(x):
+        raise RuntimeError('boom')
+    return f
+
+def call_boom(f):
+    try:
+        f(1)
+    except RuntimeError:
+        pass
+
+le1 = mk_empty('lim_e1')
+le2 = mk_empty('lim_e2')
+le3 = mk_empty('lim_e3')
+call_boom(le1)
+call_boom(le2)
+ok('23a two empty stores', len(cache._GLOBAL) == 2)
+call_boom(le3)
+ok('23b oldest empty evicted', len(cache._GLOBAL) == 2 and
+   (0, 'lim_e1') not in cache._GLOBAL and (0, 'lim_e2') in cache._GLOBAL and
+   (0, 'lim_e3') in cache._GLOBAL)
+
+@cache.Cacheable(cache='lim_g1')
+def lg1(x):
+    return x
+@cache.Cacheable(cache='lim_g2')
+def lg2(x):
+    return x
+@cache.Cacheable(cache='lim_g3')
+def lg3(x):
+    return x
+lg1(1)
+lg2(1)
+lg3(1)
+ok('23c nonempty may exceed limit', len(cache._GLOBAL) == 3)
+cache.set_store_limit(1024)
+
+# ---- 24. cache_drop ----
+class D24:
+    calls = 0
+    @cache.Cacheable(cache='d24', maxsize=4)
+    def f(self, x):
+        D24.calls += 1
+        return x + D24.calls
+    @cache.Cacheable(cache='d24_other')
+    def g(self, x):
+        return x * 10
+
+d24 = D24()
+v1 = d24.f(1)
+v2 = d24.f(1)
+ok('24a cached', v1 == v2 and D24.calls == 1)
+d24.g(2)
+d24.g(2)
+D24.f.cache_drop()
+ok('24b drop resets info', D24.f.cache_info() == (0, 0, 4, 0))
+v3 = d24.f(1)
+ok('24c rebuild on next call', v3 == 3 and D24.calls == 2 and
+   D24.f.cache_info() == (0, 1, 4, 1))
+ok('24d other cache unaffected', d24.g(2) == 20 and D24.g.cache_info()[3] == 1)
+D24.f.cache_drop(D24)
+ok('24e drop with cls filter', D24.f.cache_info() == (0, 0, 4, 0))
+
+# ---- 25. async in-flight cache_drop ----
+cnt25 = [0]
+class E25:
+    @cache.Cacheable(cache='e25')
+    async def f(self, x):
+        cnt25[0] += 1
+        await asyncio.sleep(0.05)
+        return x + 1
+
+async def m25():
+    e = E25()
+    t1 = asyncio.ensure_future(e.f(5))
+    t2 = asyncio.ensure_future(e.f(5))
+    await asyncio.sleep(0.005)
+    E25.f.cache_drop()
+    r = await asyncio.gather(t1, t2)
+    ia = E25.f.cache_info()
+    r2 = await e.f(5)
+    inew = E25.f.cache_info()
+    return r, ia, r2, inew
+
+r25 = asyncio.run(m25())
+ok('25a inflight drop no writeback', r25[0] == [6, 6] and r25[1] == (0, 0, 128, 0))
+ok('25b next call new store', r25[2] == 6 and cnt25[0] == 2 and r25[3] == (0, 1, 128, 1))
+
+print('746_cache done')

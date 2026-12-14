@@ -1,0 +1,93 @@
+ok 1a scope c shared
+ok 1b scope c subclass isolated
+ok 2a scope c share
+ok 2b scope i instances isolated
+ok 2c c/i no collision
+ok 3 lru evict
+ok 4a ttl0 expires immediately
+ok 4b ttl none persists
+ok 4c refresh false no renewal
+ok 4d refresh true slides
+ok 5a default key kinds
+ok 5b key callable
+ok 5c unhashable key
+ok 6a cacheable hit
+ok 6b cacheput overwrite
+ok 6c cacheevict key
+ok 6d cacheevict all_entries
+ok 6e evict before cacheable no-op
+ok 6f store created without conflict
+ok 6g later evict works
+ok 7a property outer cacheable
+ok 7b property inner cacheable
+ok 7c getter cached
+ok 7d setter evicts
+ok 8a classmethod inner order
+ok 8b classmethod outer order
+ok 8c staticmethod inner order
+ok 8d staticmethod outer order
+ok 9a sync generator rejected
+ok 9b async generator rejected
+ok 10a cache info
+ok 10b cache clear
+ok 10c recompute after clear
+ok 11a get miss sentinel
+ok 11b hit returns original value
+ok 11c direct info
+ok 11d maxsize0 no write
+ok 11e ttl0 immediate expire
+ok 11f unbounded info
+ok 11g evict_all keeps stats
+ok 11h clear resets stats
+ok 11i evict returns bool
+ok 11j ordinary list rejected
+ok 12a purge batches
+ok 12b purge stats unchanged
+ok 12c empty store purge 0
+ok 12d purge keeps unexpired
+ok 12e purge loop clears all
+ok 12f wrapper purge sums stores
+ok 13a async single-flight
+ok 13b async error no cache retry
+ok 14 async hit/put/evict
+ok 15a async method
+ok 15b async classmethod inner
+ok 15c async classmethod outer
+ok 15d async staticmethod inner
+ok 15e async staticmethod outer
+ok 15f async property
+ok 16a missing cache
+ok 16b None cache
+ok 16c nonstr cache
+ok 16d empty cache
+ok 16e inner classmethod scope i ValueError
+ok 16f plain function scope i TypeError
+ok 16g outer staticmethod scope i ValueError
+ok 17a sync maxsize0
+ok 17b async maxsize0 no single-flight
+ok 18a condition false bypass
+ok 18b condition true caches
+ok 18c evict condition
+ok 19a unless skips write
+ok 19b cacheput unless
+ok 20a async condition false no single-flight
+ok 20b async unless single-flight
+ok 21a condition noncallable
+ok 21b condition async
+ok 21c unless noncallable
+ok 21d unless async
+ok 21e evict condition async
+ok 22a dyn cache
+ok 22b class and store collected
+ok 22c subclass own store base unaffected
+ok 23a two empty stores
+ok 23b oldest empty evicted
+ok 23c nonempty may exceed limit
+ok 24a cached
+ok 24b drop resets info
+ok 24c rebuild on next call
+ok 24d other cache unaffected
+ok 24e drop with cls filter
+ok 25a inflight drop no writeback
+ok 25b next call new store
+746_cache done

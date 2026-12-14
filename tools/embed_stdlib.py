@@ -34,7 +34,7 @@ EAGER = []                                            # bootstrap 急载序（�
 # 懒载名单（2026-11-23 起 >1 项）：bootstrap 不加载，首次 import 自然探测；embed
 # 构建下经 pyl_import_embedded 回退（threads 另有 natives 注入特判挂点）
 LAZY = [  # 懒加载（首次 import 时；decimal/base64/csv=_decimal/_base64/_csv 原生前端）
-    "threads", "thread_shared", "threading", "ctypes", "locale", "setuptools", "decimal", "base64", "csv",
+    "threads", "thread_shared", "threading", "ctypes", "locale", "setuptools", "decimal", "base64", "cache", "csv",
     "complex", "cmath", "hashlib", "aes_gcm_siv", "hmac", "secrets", "uuid", "struct", "binascii", "quopri", "string", "textwrap", "pprint", "fnmatch", "glob", "shutil", "tempfile", "filecmp", "calendar", "platform", "mimetypes", "numbers", "fractions", "statistics", "reprlib", "difflib", "tomllib", "configparser", "getopt", "optparse", "shlex", "colorsys", "getpass", "sched", "graphlib", "zipapp", "importlib", "pkgutil", "unittest", "doctest",  # 2026-12-03 迁移轮
     "cProfile", "pstats", "re", "os", "ntpath", "posixpath", "random", "time", "json",
     "errno", "stat", "linecache", "traceback", "copy", "copyreg",
