@@ -1,0 +1,8 @@
+span (0, 1) 1
+dot 'é' (0, 1)
+findall ['é'] ['中', '文']
+sub '--'
+plus ['ééé']
+class ['é', '中']
+full True
+bytes 2

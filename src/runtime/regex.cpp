@@ -400,6 +400,28 @@ struct RParser {
     }
     if (c == '*' || c == '+' || c == '?')
       return fail(std::string("nothing to repeat at '") + (char)c + "'");
+    // 非 ASCII 字面量：把整个 UTF-8 序列收成一个非捕获 SEQ，量词/回溯以“字符”为单位。
+    // （逐字节 CHAR 会让 `é+` 只量词到最后一个续字节，并可能切开序列。）
+    if ((unsigned char)c >= 0x80) {
+      const unsigned char uc = (unsigned char)c;
+      const uint32_t need = (uc & 0xE0) == 0xC0 ? 2
+                            : (uc & 0xF0) == 0xE0 ? 3
+                            : (uc & 0xF8) == 0xF0 ? 4 : 0;
+      bool valid = need >= 2 && pos + need <= n;
+      for (uint32_t k = 1; valid && k < need; k++)
+        if (((unsigned char)p[pos + k] & 0xC0) != 0x80) valid = false;
+      if (valid) {
+        RNode seq(RNode::SEQ);
+        for (uint32_t k = 0; k < need; k++) {
+          RNode ch(RNode::CHAR);
+          ch.a = (unsigned char)p[pos + k];
+          seq.kids.push_back(std::move(ch));
+        }
+        pos += need;
+        out = std::move(seq);
+        return true;
+      }
+    }
     pos++;
     out.k = RNode::CHAR;
     out.a = (uint32_t)c;
@@ -1121,10 +1143,19 @@ struct RexCtx {
   bool in_look = false;         // 当前处于前后顾子程序：计入 look_steps 总额
   bool per_start_reset = true;  // 由 search 驱动按 prog->per_start_reset 设置
   bool in_behind = false;       // 变宽后顾子程序：消费字符计入步数（主模式线性扫描不计）
+  bool is_str = false;          // 主串为 str：通配/字符类按 UTF-8 码点消费（bytes 仍按字节）
 };
 
 static bool rex_word(uint8_t c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+// str 主串的“一个字符”步长：ASCII 1 字节，非 ASCII 解码整条 UTF-8 序列（非法→1）。
+static inline uint32_t rex_char_adv(const RexCtx& c, uint32_t sp) {
+  if (!c.is_str || sp >= c.n || (c.s[sp] & 0x80) == 0) return 1;
+  uint32_t adv = 1;
+  (void)pyl_utf8_get(c.s + sp, c.n - sp, &adv);
+  return adv ? adv : 1;
 }
 
 static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp);
@@ -1230,16 +1261,16 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
         continue;
       case R_CLASS:
         if (sp >= c.n || !bm_has(prog.classes[prog.code_x[pc]], c.s[sp])) { c.depth--; return false; }
-        pc++; sp++;
+        pc++; sp += rex_char_adv(c, sp);  // str：字符类命中后消费整个码点
         continue;
       case R_ANY:
         if (sp >= c.n) { c.depth--; return false; }
         if (c.s[sp] == '\n') { c.depth--; return false; }  // S 由解析期分流 R_ANYALL
-        pc++; sp++;
+        pc++; sp += rex_char_adv(c, sp);
         continue;
       case R_ANYALL:
         if (sp >= c.n) { c.depth--; return false; }
-        pc++; sp++;
+        pc++; sp += rex_char_adv(c, sp);
         continue;
       case R_BACKREF: {
         uint32_t arg = prog.code_x[pc];
@@ -1412,6 +1443,7 @@ static bool re_search_from(VM& vm, const RegexProg& prog, const SubjV& s, uint32
   ctx.prog = &prog;
   ctx.caps = caps;
   ctx.per_start_reset = prog.per_start_reset;
+  ctx.is_str = !s.is_b;
   // 主模式总预算对两类都生效：非重置族用累计 steps，直接比较；重置族用 steps_prior 累计。
   ctx.step_total = RE_STEP_LIMIT + RE_STEP_PER_POS_MAIN * (uint64_t)(limit - start + 1);
   // 前后顾总额：零宽/可空模式的主循环每起点重置，但 look 子程序的累计步数不重置，
@@ -1419,6 +1451,10 @@ static bool re_search_from(VM& vm, const RegexProg& prog, const SubjV& s, uint32
   ctx.look_total = RE_STEP_LIMIT + RE_STEP_PER_POS_LOOK * (uint64_t)(limit - start + 1);
   uint32_t pos = start;
   while (pos <= limit) {  // nogc: 执行器不分配 GC 对象（caps 为 C 数组）
+    if (!s.is_b) {  // str 候选起点必须落在码点边界（跳过 UTF-8 续字节）
+      while (pos <= limit && pos < s.n && ((unsigned char)s.p[pos] & 0xC0) == 0x80) pos++;
+      if (pos > limit) return false;
+    }
     if (!anchored) {
       if (plen) {
         int64_t r = strfind::fastsearch(s.p + pos, (int64_t)(s.n - pos), (const char*)prog.prefix.data(),
@@ -1521,6 +1557,7 @@ static Value re_do_match(VM& vm, Regex* re, Value subj, int mode, uint32_t pos, 
     ctx.prog = prog;
     ctx.caps = caps.data();
     ctx.full_anchor = (mode == 2);
+    ctx.is_str = !view.is_b;
     for (uint32_t i = 0; i < caps.size(); i++) caps[i] = -1;
     caps[0] = (int32_t)pos;
     if (rex_exec(ctx, 0, pos))
@@ -1930,13 +1967,28 @@ static bool re_bounds(VM& vm, uint32_t args_base, int nargs, Dict* kw,
   return true;
 }
 
+// pos/endpos 的对外单位：str=码点，bytes=字节。re_bounds 按对外单位钳位后，
+// 匹配器仍用字节偏移，这里统一换算（str 主串的锚点/后顾也按完整主串字节判定）。
+static bool re_bounds_units(VM& vm, uint32_t args_base, int nargs, Dict* kw, const SubjV& sv,
+                            Value subj, const char* who, uint32_t* pos, uint32_t* endpos) {
+  SubjV bsv = sv;
+  if (!sv.is_b) bsv.n = pyl_str_cplen((Str*)v_ptr(subj));
+  if (!re_bounds(vm, args_base, nargs, kw, bsv, who, pos, endpos)) return false;
+  if (!sv.is_b) {
+    Str* s = (Str*)v_ptr(subj);
+    *pos = pyl_str_cp_to_byte(s, *pos);
+    *endpos = pyl_str_cp_to_byte(s, *endpos);
+  }
+  return true;
+}
+
 static Value rm_match(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "match");
   Regex* re = as_regex(vm, MSELF);
   subj_check_mix(vm, re, ARG(1));
   SubjV sv = subj_view(vm, ARG(1), "subject");
   uint32_t p, e;
-  if (!re_bounds(vm, args_base, nargs, kw, sv, "prefixmatch", &p, &e))
+  if (!re_bounds_units(vm, args_base, nargs, kw, sv, ARG(1), "prefixmatch", &p, &e))
     return VAL_NONE;
   return re_do_match(vm, re, ARG(1), 0, p, e);
 }
@@ -1946,7 +1998,7 @@ static Value rm_search(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   subj_check_mix(vm, re, ARG(1));
   SubjV sv = subj_view(vm, ARG(1), "subject");
   uint32_t p, e;
-  if (!re_bounds(vm, args_base, nargs, kw, sv, "search", &p, &e))
+  if (!re_bounds_units(vm, args_base, nargs, kw, sv, ARG(1), "search", &p, &e))
     return VAL_NONE;
   return re_do_match(vm, re, ARG(1), 1, p, e);
 }
@@ -1956,7 +2008,7 @@ static Value rm_fullmatch(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   subj_check_mix(vm, re, ARG(1));
   SubjV sv = subj_view(vm, ARG(1), "subject");
   uint32_t p, e;
-  if (!re_bounds(vm, args_base, nargs, kw, sv, "fullmatch", &p, &e))
+  if (!re_bounds_units(vm, args_base, nargs, kw, sv, ARG(1), "fullmatch", &p, &e))
     return VAL_NONE;
   return re_do_match(vm, re, ARG(1), 2, p, e);
 }
@@ -2034,20 +2086,37 @@ static uint32_t opt_group_idx(VM& vm, ReMatch* m, uint32_t args_base, int nargs)
   match_group_index(vm, m, ARG(1), &gi);
   return gi;
 }
+// 对外位置单位：str=码点，bytes=字节（内部 caps 始终是字节偏移，group() 切片仍用字节）。
+static int32_t match_span_unit(ReMatch* m, int32_t b) {
+  if (b < 0) return -1;
+  const Value sv = m->subject;
+  if (!(v_is_ptr(sv) && v_ptr(sv)->tt == T_STR)) return b;
+  Str* s = (Str*)v_ptr(sv);
+  if ((uint32_t)b > s->len) b = (int32_t)s->len;
+  uint32_t i = 0, cp = 0;
+  while (i < (uint32_t)b) {
+    uint32_t adv = 1;
+    (void)pyl_utf8_get((const uint8_t*)s->data + i, s->len - i, &adv);
+    i += adv ? adv : 1;
+    cp++;
+  }
+  return (int32_t)cp;
+}
 static Value mm_start(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
   uint32_t g = opt_group_idx(vm, m, args_base, nargs);
-  return pyl_int(vm, m->spans[2 * g]);
+  return pyl_int(vm, match_span_unit(m, m->spans[2 * g]));
 }
 static Value mm_end(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
   uint32_t g = opt_group_idx(vm, m, args_base, nargs);
-  return pyl_int(vm, m->spans[2 * g + 1]);
+  return pyl_int(vm, match_span_unit(m, m->spans[2 * g + 1]));
 }
 static Value mm_span(VM& vm, uint32_t args_base, int nargs, Dict*) {
   ReMatch* m = as_match(vm, MSELF);
   uint32_t g = opt_group_idx(vm, m, args_base, nargs);
-  Value kv[2] = {pyl_int(vm, m->spans[2 * g]), pyl_int(vm, m->spans[2 * g + 1])};
+  Value kv[2] = {pyl_int(vm, match_span_unit(m, m->spans[2 * g])),
+                 pyl_int(vm, match_span_unit(m, m->spans[2 * g + 1]))};
   return v_ptrv(pyl_new_tuple(vm, kv, 2));
 }
 
