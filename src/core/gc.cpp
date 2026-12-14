@@ -339,12 +339,15 @@ static void gc_trav_proto(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
   if (p->varnames)
     for (uint32_t i = 0; i < p->nvarnames; i++)
       gc_mark_obj(v, &p->varnames[i]);
-  if (p->ics)  // 内联缓存槽的 val 是 GC 引用（活槽即根；所有 kind 已 uid/稳定键化，不再看 addr）
+  if (p->ics) {  // 内联缓存槽：val 是 GC 引用，但只有"执行侧也认为有效"的条目才算根。
+    // 有效性与执行侧同口径：valid == ic_epoch 且 addr == ic_addr_epoch。缺 addr 校验会
+    // 让搬迁/清扫后已失效的缓存继续钉住对象（滞留），记忆集精确化后更会变成悬垂风险。
     for (uint32_t i = 0; i < p->ic_n; i++) {
       ICSlot& ic = p->ics[i];
-      if (ic.valid != vm.ic_epoch) continue;
+      if (ic.valid != vm.ic_epoch || ic.addr != vm.ic_addr_epoch) continue;
       gc_mark_value(v, &ic.val);
     }
+  }
 }
 // 帧对象：func/code/globals/trace 是脚本引用；ci/co/proto 为裸指针（生命周期由 cache 失效规则保证）
 static void gc_trav_frame(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
@@ -1267,7 +1270,10 @@ static void gc_before_sweep(void* user, bool major) {
     m->owner = VAL_NONE;
     m->released = 1;  // 防 free 钩子二次递减
   };
-  vmp->gc.heap->for_each_object(cb, &ctx);
+  // minor 只清扫年轻代：只遍历 young，避免每轮把整个老年代对象图走一遍；
+  // major 两代都查（仅本轮已判死者）。
+  if (ctx.major) vmp->gc.heap->for_each_object(cb, &ctx);
+  else vmp->gc.heap->for_each_young_object(cb, &ctx);
 }
 static void gc_free_csvreader(VM& vm, GCObject* o) {
   gc_pf_free(vm, ((CsvReader*)o)->field, o);
@@ -1541,7 +1547,9 @@ static void gc_register_heap_types(VM& vm) {
   for (int t = 0; t < (int)T_COUNT; t++) {
     mm::TypeDescriptor d;
     d.name = g_gc_names[t];
-    d.traverse = &gc_traverse_adapter;
+    // 没有 GC 子引用的类型不挂 traverse：minor 的精确记忆集按 traverse 判定
+    // “是否可能有子图”，给 str/bytes 等挂空 adapter 会把每个旧字符串都塞进记忆集。
+    d.traverse = (g_gc_trav[t] == &gc_trav_none) ? nullptr : &gc_traverse_adapter;
     d.free_payload = &gc_free_adapter;
     d.relocate_fixup = &gc_relocate_fixup;
     d.flags = gc_desc_flags((TypeTag)t);
@@ -1672,7 +1680,13 @@ void* gc_alloc_old(VM& vm, TypeTag tt, size_t size) {
 // ===========================================================================
 static void gc_bump_addr_epoch(VM& vm) {
   ++vm.ic_addr_epoch;
-  if (!vm.ic_addr_epoch) vm.ic_addr_epoch = 1;
+  if (!vm.ic_addr_epoch) {
+    // 16 位地址代际回绕：把填充代际（valid）也前推一次，使全部旧槽在执行侧和 GC
+    // 遍历侧同时失效——否则旧的地址键可能与新对象"同代同址"造成假命中。
+    vm.ic_addr_epoch = 1;
+    ++vm.ic_epoch;
+    if (!vm.ic_epoch) vm.ic_epoch = 1;
+  }
 }
 
 static void gc_sync_stats(VM& vm) {
@@ -1796,12 +1810,15 @@ void gc_check(VM& vm) {
   gc_sync_stats(vm);  // 判据用实时字节（gc_due 门控只看 Heap 实时值）
 
   if (h.major_active()) {
+    const mm::Heap::Phase p0 = h.phase();
     if (!h.major_step(gc_major_budget(g))) {
       gc_note_major_end(vm);
       gc_pool_sweep(vm);  // 增量 major 收尾同样归还整类空闲 payload slab
       gc_shrink_suspended_stacks(vm);
     }
-    gc_bump_addr_epoch(vm);
+    // Propagate/Atomic 不搬移、不释放；只有 Sweep（可能释放老对象、地址被复用）
+    // 才需要让地址键 IC 整批失效。少做无效的 IC 清空。
+    if (p0 == mm::Heap::Phase::MajorSweep) gc_bump_addr_epoch(vm);
     g.heap->reset_step_debt();
     gc_sync_stats(vm);
     gc_drain_weak_callbacks(vm);
@@ -1843,13 +1860,15 @@ void gc_check(VM& vm) {
     // 分配债预算在安全点分步推进；major 期间新分配强制进老年代（内核保证）。
     const bool no_move = (g.move_freeze != 0) || (g.exec_depth > 1);
     h.start_major(no_move);
+    gc_bump_addr_epoch(vm);  // start_major 的 STW minor 可能搬移/释放对象
     if (h.major_active()) {
+      const mm::Heap::Phase p0 = h.phase();
       if (!h.major_step(gc_major_budget(g))) {
         gc_note_major_end(vm);
         gc_pool_sweep(vm);
         gc_shrink_suspended_stacks(vm);
       }
-      gc_bump_addr_epoch(vm);
+      if (p0 == mm::Heap::Phase::MajorSweep) gc_bump_addr_epoch(vm);
       h.reset_step_debt();
     }
     g.minor_since_major = 0;
@@ -1868,6 +1887,9 @@ void gc_check(VM& vm) {
     ++g.minor_since_major;
   } else {
     gc_drain_weak_callbacks(vm);
+    // Heap 的终结器 drain 只挂在回收收尾；若上一次 drain 因异常留下队列，这里补排，
+    // 避免 has_pending_finalizers() 让每个安全点都进 gc_check 却永不执行。
+    if (g.heap->has_pending_finalizers()) g.heap->drain_pending_finalizers();
   }
   gc_sync_stats(vm);
   gc_update_thresholds(vm);

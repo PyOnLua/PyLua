@@ -280,14 +280,21 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
               "loadlib: ABI version mismatch in library '%s' (plugin %d, host %d, min %d)",
               path.c_str(), pv, PYL_ABI_VERSION, PYL_ABI_MIN_VERSION);
   // 经 loadlib 同一包装路径调用入口（ExtFn 盒 + 保护调用——入口内 raise 照常上抛）
+  // 先放占位模块：入口执行期间回导同一 .pil 时返回占位而非重跑入口（与 .pyl 先注册后执行同型）。
+  ensure_package(vm, std::string(name->data, name->len).c_str());
   Value entry = pyl_ext_wrap_entry(vm, fn, nullptr, sym.c_str());
   // 传不钉：entry 只作为被调函数传给 pyl_pcall（入口先压栈成根）
   Value out;
   int rc = pyl_pcall(vm, entry, nullptr, 0, &out);
-  if (rc) pyl_throw(vm, out);
-  if (!(v_is_ptr(out) && v_ptr(out)->tt == T_MODULE))
+  if (rc) {
+    dict_del_str(vm, vm.modules, name);  // 失败：撤掉占位，允许下次重试
+    pyl_throw(vm, out);
+  }
+  if (!(v_is_ptr(out) && v_ptr(out)->tt == T_MODULE)) {
+    dict_del_str(vm, vm.modules, name);
     pyl_error(vm, EXC_IMPORT, "entry '%s' of library '%s' did not return a module",
               sym.c_str(), path.c_str());
+  }
   Module* m = (Module*)v_ptr(out);
   dict_set_str(vm, vm.modules, name, out);  // 先挂根（后续 ensure_package 分配的安全点）
   {

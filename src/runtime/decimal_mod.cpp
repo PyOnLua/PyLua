@@ -593,11 +593,14 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
   Value vals[8];
   for (int i = 0; i < 8; i++) vals[i] = VAL_UNDEF;
   for (int i = 0; i < na && i < 8; i++) vals[i] = dm_arg(vm, ab, i);
+  Rooted<Dict*> pkw(vm, kw);  // 8 次查 kw：generic 键 __eq__ 可搬迁字典
   if (kw) {
     for (int i = 0; i < 8; i++) {
       if (vals[i] != VAL_UNDEF) continue;
       Str* kn = pyl_str_c(vm, kNames[i]);
-      dict_get_str(vm, kw, kn, &vals[i]);
+      Dict* k = pkw.get();
+      if (!k) break;
+      dict_get_str(vm, k, kn, &vals[i]);
     }
   }
   Value cv = dec_ctx_new_value(vm);  // 默认 preset + 全键 flags/traps

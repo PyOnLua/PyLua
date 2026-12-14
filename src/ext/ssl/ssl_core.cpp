@@ -434,6 +434,7 @@ static pyl_value ssl_read(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
     pyl_value b;
     if (heap) {
       b = new_bytes_protected(api, vm, buf, (size_t)rc, free, buf);
+      if (api->pending(vm)) return PYL_UNDEF;  // on_fail 已释放 buf，勿二次 free
       free(buf);
     } else {
       b = api->new_bytes(vm, buf, (size_t)rc);  // 栈缓冲：OOM 异常无 C 资源可漏
@@ -568,6 +569,7 @@ static pyl_value ssl_get_peer_cert(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab
         f.der = der;
         f.x = x;
         b = new_bytes_protected(api, vm, der, (size_t)len, cert_der_fail, &f);
+        if (api->pending(vm)) return PYL_UNDEF;  // cert_der_fail 已释放 der + X509
         free(der);
         g.X509_free(x);
         return pair(api, vm, b, 0);
@@ -912,6 +914,7 @@ static pyl_value ctx_wrap_socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     // 先建盒（失败时 new_object_protected 走 s_free，不泄漏 SSL）；盒是句柄（本身是根），
     // 再建返回列表。
     pyl_value obj = new_object_protected(api, vm, &SSL_HOOKS, so, s_free);
+    if (api->pending(vm)) return PYL_UNDEF;  // s_free 已释放 so
     pyl_value l = api->new_list(vm);
     api->list_push(vm, l, obj);
     api->list_push(vm, l, api->new_int(vm, 0));
@@ -965,9 +968,15 @@ static pyl_value f_ctx_new(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
     return PYL_UNDEF;
   }
   co = (CtxObj*)calloc(1, sizeof *co);
-  if (!co) { g.SSL_CTX_free(ctx); api->raise(vm, "_ssl: out of memory"); }
+  if (!co) {
+    g.SSL_CTX_free(ctx);
+    api->raise(vm, "_ssl: out of memory");
+    return PYL_UNDEF;
+  }
   co->ctx = ctx;
-  return new_object_protected(api, vm, &CTX_HOOKS, co, ctx_free);
+  pyl_value box = new_object_protected(api, vm, &CTX_HOOKS, co, ctx_free);
+  if (api->pending(vm)) return PYL_UNDEF;  // ctx_free 已释放 co/ctx
+  return box;
 }
 
 static pyl_value f_available(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
@@ -1009,6 +1018,7 @@ static pyl_value f_rand_bytes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   {
     // 先造 bytes（失败落点 free）；成功后再建列表（句柄本身是根），不泄漏也不悬垂
     pyl_value b = new_bytes_protected(api, vm, buf, (size_t)n, free, buf);
+    if (api->pending(vm)) return PYL_UNDEF;  // on_fail 已释放 buf
     free(buf);
     l = api->new_list(vm);
     api->list_push(vm, l, b);

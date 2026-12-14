@@ -43,7 +43,8 @@ static bool stdlib_is_plz(const std::string& r) {
 static bool trusted_stdlib_root(const std::string& r) {
   if (r.empty()) return false;
 #ifdef _WIN32
-  if (r.size() >= 2 && r[1] == ':') return true;                  // C:\...
+  // C:\... 才算绝对；"C:foo"/"C:." 是盘符相对路径，不得作为可信 stdlib 根。
+  if (r.size() >= 3 && r[1] == ':' && (r[2] == '\\' || r[2] == '/')) return true;
   if (r.size() >= 2 && r[0] == '\\' && r[1] == '\\') return true;  // UNC
   return r[0] == '/' || r[0] == '\\';
 #else

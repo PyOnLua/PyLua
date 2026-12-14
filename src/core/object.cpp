@@ -897,7 +897,7 @@ Value file_readline_value(VM& vm, File* f) {
   if (f->closed || !file_stream(vm, f)) return VAL_UNDEF;
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);
+  SbGuard sbg(vm, sb);
   FILE* fp = file_stream(vm, f);
   if (!file_readline_block(vm, f, sb)) {
     int c;
@@ -2460,6 +2460,12 @@ int pyl_cmp(VM& vm, Value a, Value b, uint8_t cmpop) {
   // 内建载荷：先换成裸值再做数值/字节/字符串快路（类 MRO 上有脚本比较 dunder 时保留实例）
   a = payload_for_order(vm, a, false);
   b = payload_for_order(vm, b, false);
+  // 集合偏序（sort/bisect 走本 4 参入口；运算符路径在 5 参 pyl_cmp 已处理）。
+  if (v_is_ptr(a) && v_is_ptr(b) && v_ptr(a)->tt == T_SET && v_ptr(b)->tt == T_SET) {
+    LocalPin lpa(vm, a), lpb(vm, b);
+    bool sub = pyl_set_subset(vm, a, b), sup = pyl_set_subset(vm, b, a);
+    return (sub && !sup) ? -1 : (sup && !sub) ? 1 : 0;  // 不可比按等序（稳定排序）
+  }
   bool an = v_is_num(a), bn = v_is_num(b);
   if (an && bn) {
     if (v_is_double(a) && v_is_double(b)) {
@@ -3245,12 +3251,21 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
           str_eq(name, pyl_str_c(vm, "__kwdefaults__")) ||
           str_eq(name, pyl_rstr(vm, RID_DICT)) ||
           str_eq(name, pyl_str_c(vm, "__doc__")) || str_eq(name, pyl_str_c(vm, "__qualname__"))) {
-        *out = pyl_getattr(vm, obj, name);
+        *out = pyl_getattr(vm, pfn.get(), name);  // 前面的 dict_get 可重入搬迁：用根槽真相
         return true;
       }
     }
     if (o->tt == T_TYPE) {
       Type* t = (Type*)o;
+      // 元类覆盖 __getattribute__：与 pyl_getattr 同口径（先于默认类字典查找）。
+      Type* mt0 = t->meta ? t->meta : vm.prim_types[PK_TYPE];
+      if (mt0 != vm.prim_types[PK_TYPE]) {
+        Value gf = type_find_attr(vm, mt0, pyl_str_c(vm, "__getattribute__"));
+        if (v_is_ptr(gf) && v_ptr(gf)->tt == T_FUNCTION) {
+          Value gargs[2] = {obj, v_ptrv(name)};
+          return try_call_swallows(vm, gf, gargs, 2, 1, ATTR, out);
+        }
+      }
       if (t->name && str_eq(name, pyl_rstr(vm, RID_NAME))) { *out = v_ptrv(t->name); return true; }
       {
         Value sv;
@@ -3290,6 +3305,15 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         if (str_eq(name, pyl_rstr(vm, RID_MODULE)) && type_is_static(vm, t)) {
           *out = v_ptrv(pyl_str_c(vm, "builtins"));
           return true;
+        }
+        // 元类 __getattr__：默认查找未命中时调用（与 pyl_getattr 同口径）
+        Type* mt = t->meta ? t->meta : vm.prim_types[PK_TYPE];
+        if (mt != vm.prim_types[PK_TYPE]) {
+          Value hf = type_find_attr(vm, mt, pyl_rstr(vm, RID_GETATTR));
+          if (v_is_ptr(hf) && (v_ptr(hf)->tt == T_FUNCTION || v_ptr(hf)->tt == T_NATIVE)) {
+            Value hargs[2] = {obj, v_ptrv(name)};
+            return try_call_swallows(vm, hf, hargs, 2, 1, ATTR, out);
+          }
         }
         return false;
       }
@@ -3970,7 +3994,17 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
           if (w->kind == W_PROPERTY) {
             if (w->a == VAL_NONE) pyl_error(vm, EXC_ATTRIBUTE, "unreadable attribute '%s'", name->data);
             Value args[1] = {po.get()};
-            return pyl_call(vm, w->a, args, 1);
+            Value pr;
+            int prc = pyl_pcall(vm, w->a, args, 1, &pr);
+            if (!prc) return pr;
+            if (!exc_is(vm, pr, EXC_ATTRIBUTE)) pyl_throw(vm, pr);
+            // CPython：property 抛 AttributeError 视同未命中，回落 __getattr__。
+            Value ga = type_find_attr(vm, IN()->type, pyl_rstr(vm, RID_GETATTR));
+            if (ga != VAL_UNDEF) {
+              Value gargs[2] = {po.get(), v_ptrv(name)};
+              return pyl_call(vm, ga, gargs, 2);
+            }
+            pyl_throw(vm, pr);
           }
           // 实例 attrs 先于类上非数据描述符（classmethod/staticmethod；CPython 同）
           if (inst_attr_get(vm, IN(), name, &out)) return out;
@@ -4048,7 +4082,7 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
       if (str_eq(name, pyl_rstr(vm, RID_DICT))) {
         if (!f->attrs) {
           f->attrs = pyl_new_dict(vm);
-          gc_barrier(vm, o, v_ptrv(f->attrs));  // 首建边屏障（同实例 attrs 的 B2）
+          gc_barrier(vm, (GCObject*)f, v_ptrv(f->attrs));  // 首建边屏障（同实例 attrs 的 B2）
         }
         return v_ptrv(f->attrs);
       }
@@ -4063,8 +4097,10 @@ Value pyl_getattr(VM& vm, Value obj, Str* name) {
         return func_slot_value(vm, f, "__annotate__", VAL_NONE);
       if (str_eq(name, pyl_str_c(vm, "__type_params__")))  // PEP 695：带类型参数的 def 才有；其余空元组
         return func_slot_value(vm, f, "__type_params__", v_ptrv(pyl_new_tuple(vm, nullptr, 0)));
-      if (str_eq(name, pyl_str_c(vm, "__annotations__")))
-        return func_annotations(vm, o, f, true);
+      if (str_eq(name, pyl_str_c(vm, "__annotations__"))) {
+        f = (Function*)v_ptr(pfn.get());  // 前面的 slot/str 查找亦可能重入
+        return func_annotations(vm, (GCObject*)f, f, true);
+      }
       if (str_eq(name, pyl_str_c(vm, "__defaults__"))) {  // Phase C：位置形参默认值
         if (!f->defaults || f->defaults->size == 0) return VAL_NONE;
         return v_ptrv(pyl_new_tuple(vm, f->defaults->items, f->defaults->size));
@@ -4930,7 +4966,7 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
     }
     StrBuf sb;
     sb.init();
-    pyl_sb_register(vm, &sb);
+    SbGuard sbg(vm, sb);
     for (uint32_t k = 0; k < scnt; k++) {
       int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
       if (i < 0 || i >= (int64_t)cplen) break;
@@ -5815,6 +5851,9 @@ bool pyl_truthy(VM& vm, Value v) {
     case T_LIST: return ((List*)o)->size != 0;
     case T_DICT: return ((Dict*)o)->elive != 0;
     case T_SET: return ((Set*)o)->items->elive != 0;
+    case T_RANGE: return range_count((Range*)o) != 0;
+    case T_DICTVIEW: return ((DictView*)o)->d->elive != 0;
+    case T_MAPPINGPROXY: return ((MappingProxy*)o)->d->elive != 0;
     case T_TUPLE: return ((Tuple*)o)->len != 0;
     case T_STR: return ((Str*)o)->len != 0;
     case T_BYTES: return ((Bytes*)o)->len != 0;
@@ -5850,8 +5889,16 @@ bool pyl_truthy(VM& vm, Value v) {
       if (f != VAL_UNDEF) {
         Value r = pyl_call(vm, f, &v, 1);  // 传不钉：同上
         int64_t n;
-        if (v_as_int64(vm, r, &n)) return n != 0;
-        return true;
+        if (v_as_int64(vm, r, &n)) {
+          if (n < 0) pyl_error(vm, EXC_VALUE, "__len__() should return >= 0");
+          return n != 0;
+        }
+        if (v_is_bigint(r)) {
+          if (((BigInt*)v_ptr(r))->neg) pyl_error(vm, EXC_VALUE, "__len__() should return >= 0");
+          pyl_error(vm, EXC_OVERFLOW, "cannot fit 'int' into an index-sized integer");
+        }
+        pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer",
+                  pyl_type_name(vm, r));
       }
       return true;
     }

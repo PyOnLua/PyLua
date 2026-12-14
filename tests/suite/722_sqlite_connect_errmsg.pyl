@@ -1,0 +1,15 @@
+# 722: sqlite3 connect 失败路径的 errmsg 生命周期（回归：close_v2 后仍使用连接内部分配的错误串）。
+import os
+import sqlite3
+import tempfile
+
+d = tempfile.mkdtemp(prefix="pyonlua_sqlite_")
+f = os.path.join(d, "not_a_dir")
+h = open(f, "w")
+h.write("x")
+h.close()
+try:
+    sqlite3.connect(os.path.join(f, "x.db"))
+    print("connect: no-error")
+except Exception as e:
+    print("connect:", type(e).__name__, str(e))

@@ -1,0 +1,14 @@
+# 723: str 主串的正则按码点语义（回归：`.`/字符类/字面量量词曾按字节消费，
+# 产出非法 UTF-8 片段且 span 为字节下标）。
+import re
+
+m = re.search("é", "é")
+print("span", m.span(), len(m.group()))
+m2 = re.search(".", "é")
+print("dot", repr(m2.group()), m2.span())
+print("findall", re.findall(".", "é"), re.findall(".", "中文"))
+print("sub", repr(re.sub(".", "-", "中文")))
+print("plus", re.findall("é+", "éééx"))
+print("class", re.findall("[^a]", "é中a"))
+print("full", bool(re.fullmatch(".", "中")))
+print("bytes", len(re.findall(rb".", "é".encode("utf-8"))))

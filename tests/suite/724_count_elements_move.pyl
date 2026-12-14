@@ -1,0 +1,18 @@
+# 724: 容器重入 + native 回调 (__eq__=gc.collect) 触发搬迁后，键/字典指针仍从根槽重取。
+import gc
+from _collections import _count_elements
+
+class K:
+    def __init__(self, v):
+        self.v = v
+    def __hash__(self):
+        return 42
+
+K.__eq__ = gc.collect  # 恒假（None）且以 native 身份在 depth 1 触发 moving GC
+
+d = {}
+d[K(1)] = 0
+xs = [K(1), K(1)]
+_count_elements(d, xs)
+print("len", len(d))
+print("ok")

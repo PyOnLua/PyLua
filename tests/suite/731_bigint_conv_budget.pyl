@@ -1,0 +1,14 @@
+# 731: BigInt 进制/位转换工作量预算（M-31）：正常大数可用，超长串快速报错而非挂起。
+# 正常路径：几十万位的十六进制/二进制仍可转换
+h = int("f" * 3000, 16)
+print(len(hex(h)), hex(h)[:6], hex(h)[-4:])
+x = 1 << 200000
+print(len(bin(x)), x & 1, (x >> 199999))
+print(oct(x >> 199990))
+# 超预算：200k 位十六进制 ≈ 2.7e9 肢操作 > 5e8
+try:
+    int("f" * 200000, 16)
+except OverflowError:
+    print("hex budget ok")
+else:
+    print("no budget")

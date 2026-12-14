@@ -1017,10 +1017,8 @@ extern "C" pyl_value pyl_module__mariadb(const pyl_ApiV1* api, pyl_vm* vm, uint3
     }
   }
   st->inited = 1;
-  {
-    int i;
-    for (i = 0; i < MADB_NCLS; i++) st->cls[i] = PYL_NONE;  // calloc 的 0 不是合法 Value
-  }
+  // 重复 import：旧类型缓存是持久句柄，必须先 release 再整体失效（否则每次重导漏 4 个根）。
+  madb_cls_cache_clear(api, vm);
   api->module_set(vm, m, "available", api->new_function(vm, f_available, NULL));
   api->module_set(vm, m, "libversion", api->new_function(vm, f_libversion, NULL));
   api->module_set(vm, m, "load_error", api->new_function(vm, f_load_error, NULL));

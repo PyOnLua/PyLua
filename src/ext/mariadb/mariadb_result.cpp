@@ -146,6 +146,11 @@ static pyl_value res_fetch_one(const pyl_ApiV1* api, pyl_vm* vm, MadbRes* r, int
   TextCtx ctx;
   pyl_value out;
   *perr = PYL_NONE;
+  if (r->conn->in_fetch) {  // 行构造器重入 fetch_row：库行缓冲只到下一条 fetch 有效（会 UAF）
+    madb_raise_builtin(api, vm, "ProgrammingError",
+                       "fetch_row() is not allowed during row construction");
+    return PYL_UNDEF;
+  }
   if (!r->res) return PYL_NONE;
   row = g_ma.fetch_row(r->res);
   if (!row) {
@@ -182,7 +187,11 @@ static pyl_value res_fetch_row(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
   out = res_fetch_one(api, vm, r, madb_rowtype_arg(api, vm, nargs, 0),
                       nargs >= 2 ? api->arg(vm, 1) : PYL_NONE, &err);
   if (out == PYL_UNDEF) {
-    api->raise_value(vm, err);
+    // 直接 raise 的分支已登记 pending；此时 err 仍是 NONE，不能再 raise_value(None) 覆盖真实错误。
+    if (!api->pending(vm)) {
+      if (err != PYL_NONE) api->raise_value(vm, err);
+      else madb_raise_builtin(api, vm, "OperationalError", "fetch_row failed");
+    }
     return PYL_UNDEF;
   }
   return out;
@@ -209,7 +218,10 @@ static pyl_value res_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
     pyl_value row = res_fetch_one(api, vm, r, rowtype, named_cls, &err);
     if (row == PYL_NONE) break;
     if (row == PYL_UNDEF) {
-      api->raise_value(vm, err);
+      if (!api->pending(vm)) {
+        if (err != PYL_NONE) api->raise_value(vm, err);
+        else madb_raise_builtin(api, vm, "OperationalError", "fetch_rows failed");
+      }
       return PYL_UNDEF;
     }
     // list_push 只扩容不产 safepoint；row 从返回到入表之间没有 GC 点，无需逐行挂根。

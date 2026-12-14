@@ -1,0 +1,5 @@
+# 728: eval/compile(mode='eval') 的行尾注释不被包裹破坏。
+print("eval", eval("1 # note"))
+print("eval2", eval("1 +\n 2"))
+code = compile("3 # tail", "<x>", "eval")
+print("compile", eval(code))

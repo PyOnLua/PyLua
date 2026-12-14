@@ -1,0 +1,41 @@
+# 725: P2a 行为回归——容器真值/集合排序/内建 kw/正则空循环/property 回落 __getattr__/Decimal ±Inf 哈希。
+import os
+import re
+import tempfile
+from _collections import _count_elements
+from decimal import Decimal
+
+print("truthy", bool(range(0)), bool(range(2)), bool({}.keys()), bool({}.items()))
+print("sum", sum([1, 2], start=10), sum([1, 2], 10))
+print("enum", list(enumerate([10, 20], start=5)))
+print("sortset", sorted([{2}, {1}]))
+print("dec-hash", hash(Decimal("-Infinity")) == hash(float("-inf")))
+try:
+    print("re-loop", re.search(r"(?:(?:a?){2})*", "").group(0) == "")
+except Exception as e:
+    print("re-loop-error", type(e).__name__)
+
+class A:
+    @property
+    def x(self):
+        raise AttributeError("nope")
+    def __getattr__(self, n):
+        return 42
+
+print("prop", A().x)
+
+d = tempfile.mkdtemp(prefix="pyonlua_p2a_")
+p = os.path.join(d, "f.txt")
+h = open(p, "w")
+h.write("x")
+h.close()
+g = open(p, mode="r")
+print("open-mode", g.read())
+g.close()
+try:
+    open(p, bogus=1)
+    print("open-bogus no-error")
+except Exception as e:
+    print("open-bogus", type(e).__name__)
+os.remove(p)
+os.rmdir(d)

@@ -1,0 +1,14 @@
+# 727: P3a 回归——Unicode splitlines 与 bytearray/bytes 错误类型。
+print("split", "a\vb\fc\x1cd\x85e\u2028f\u2029g".splitlines())
+try:
+    bytearray().append("x")
+except Exception as e:
+    print("ba-append", type(e).__name__)
+try:
+    bytearray().append(256)
+except Exception as e:
+    print("ba-range", type(e).__name__)
+try:
+    b"abc".find(256)
+except Exception as e:
+    print("find-range", type(e).__name__)

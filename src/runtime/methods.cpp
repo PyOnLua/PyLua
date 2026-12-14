@@ -402,11 +402,16 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Rooted<List*> out(vm, pyl_new_list(vm));
   uint32_t start = 0, i = 0;
   while (i < s->len) {
-    char c = s->data[i];
-    if (c != '\r' && c != '\n') { i++; continue; }
+    uint32_t adv = 1;
+    uint32_t cp = pyl_utf8_get((const uint8_t*)s->data + i, s->len - i, &adv);
+    if (adv == 0) adv = 1;
+    const bool boundary = cp == '\n' || cp == '\r' || cp == 0x0B || cp == 0x0C ||
+                          cp == 0x1C || cp == 0x1D || cp == 0x1E || cp == 0x85 ||
+                          cp == 0x2028 || cp == 0x2029;
+    if (!boundary) { i += adv; continue; }
     uint32_t end = i;
-    uint32_t next = i + 1;
-    if (c == '\r' && next < s->len && s->data[next] == '\n') next++;
+    uint32_t next = i + adv;
+    if (cp == '\r' && next < s->len && s->data[next] == '\n') next++;
     if (keep) {
       StrBuf sb;
       sb.init();
@@ -470,15 +475,13 @@ static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(sb.finish(vm, false));
 }
 // ---- find 族支撑：str 码点单位 + start/end 生效 ----
-// 容错步进：非法/截断 UTF-8 → 1 字节前进（与 object.cpp utf8_decode 同策略，str 不变量破口下恒前进不挂死）
+// 容错步进：与 pyl_str_cplen 共用 pyl_utf8_get 口径（非法/截断 1 字节；越界前导也 1），
+// 保证 insert_boundaries/find 的码点计数与步进一致，不会越过串尾。
 static uint32_t sf_utf8_step(const char* p, const char* end) {
-  unsigned char c = (unsigned char)*p;
-  if (c < 0x80) return 1;
-  uint32_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-  if (need == 1 || p + need > end) return 1;
-  for (uint32_t i = 1; i < need; i++)
-    if (((unsigned char)p[i] & 0xC0) != 0x80) return 1;
-  return need;
+  uint32_t adv = 1;
+  if (p >= end) return 1;
+  (void)pyl_utf8_get((const uint8_t*)p, (uint32_t)(end - p), &adv);
+  return adv ? adv : 1;
 }
 static int64_t sf_cplen(Str* s) {
   // ASCII 快路径（同 object.cpp str_cplen）：无高位字节时字节数即码点数
@@ -2760,10 +2763,10 @@ static void bl_needle(VM& vm, Value v, const char* who,
     if (pyl_buffer_view(vm, v, &p, nlen)) { *nd = p; return; }
   }
   int64_t b;
-  if (v_as_int64(vm, v, &b) && b >= 0 && b <= 255) {
-    *one = (uint8_t)b; *nd = one; *nlen = 1; return;
-  }
-  pyl_error(vm, EXC_TYPE, "%s: expected bytes-like or int in range(256)", who);
+  if (!v_as_int64(vm, v, &b))
+    pyl_error(vm, EXC_TYPE, "%s: expected bytes-like or int", who);
+  if (b < 0 || b > 255) pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
+  *one = (uint8_t)b; *nd = one; *nlen = 1;
 }
 static int64_t bl_find_impl(Value self, const uint8_t* nd, uint32_t nlen,
                             int64_t st, int64_t en, bool rev) {
@@ -3312,8 +3315,10 @@ static Value m_ba_append(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;  // 绑定方法：self=ARG(0)、值=ARG(1)（按索引取参，同 zfill 约定）
   PinGuard pb(vm, MSELF);  // bytearray 可搬：__index__/v_as_int64 可跑用户代码
   int64_t v;
-  if (!v_as_int64(vm, ARG(1), &v) || v < 0 || v > 255)
-    pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
+  if (!v_as_int64(vm, ARG(1), &v))
+    pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer",
+              pyl_type_name(vm, ARG(1)));
+  if (v < 0 || v > 255) pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
   bytearray_push(vm, (ByteArray*)v_ptr(pb.get()), (uint8_t)v);
   return VAL_NONE;
 }
@@ -3339,8 +3344,10 @@ static Value m_ba_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   while (true) {
     if (!ig.next(&out)) break;
     int64_t v;
-    if (!v_as_int64(vm, out, &v) || v < 0 || v > 255)
-      pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
+    if (!v_as_int64(vm, out, &v))
+      pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer",
+                pyl_type_name(vm, out));
+    if (v < 0 || v > 255) pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
     // 接收者可搬：每轮从根槽重取（rebind 只写槽，C 裸指针不会跟着更新）
     bytearray_push(vm, (ByteArray*)v_ptr(pin.get()), (uint8_t)v);
   }

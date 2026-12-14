@@ -610,6 +610,19 @@ static Value rd_seed(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value rd_choice(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
+  // range 快路径：不物化（元素数可到 2^64）；直接按下标取元素
+  if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_RANGE) {
+    Range* r = (Range*)v_ptr(ARG(0));
+    __int128 span = r->step > 0 ? (__int128)r->stop - r->start
+                                : (__int128)r->start - r->stop;
+    if (span <= 0) pyl_error(vm, EXC_INDEX, "choice from empty sequence");
+    unsigned __int128 d = r->step > 0 ? (unsigned __int128)r->step
+                                      : (unsigned __int128)(-(__int128)r->step);
+    unsigned __int128 cnt = ((unsigned __int128)span + d - 1) / d;
+    unsigned __int128 k = (unsigned __int128)rng_next(vm) % cnt;
+    __int128 val = (__int128)r->start + (__int128)r->step * (__int128)k;  // 必落在 [start, stop) 的 i64 域
+    return pyl_int(vm, (int64_t)val);
+  }
   Rooted<List*> l(vm, pyl_new_list(vm));  // L3：物化挂根（同 rd_sample——OOM 构造窗）
   IterGuard ig(vm, ARG(0));
   Value out;
@@ -680,6 +693,42 @@ static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t k;
   if (!v_as_int64(vm, ARG(1), &k) || k < 0)
     pyl_error(vm, EXC_VALUE, "sample: k must be non-negative int");
+  // range 快路径：隐式下标空间上的部分 Fisher-Yates（O(k) 内存/时间），不物化整个种群。
+  // 旧实现 sample(range(10**9), 3) 会先物化十亿元素。种群数超 int64 时仍走物化路径
+  // （该量级本身也只能在 k≈n 时用，物化为不可避免）。
+  if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_RANGE) {
+    Range* r = (Range*)v_ptr(ARG(0));
+    __int128 span = r->step > 0 ? (__int128)r->stop - r->start
+                                : (__int128)r->start - r->stop;
+    unsigned __int128 cnt = 0;
+    if (span > 0) {
+      unsigned __int128 d = r->step > 0 ? (unsigned __int128)r->step
+                                        : (unsigned __int128)(-(__int128)r->step);
+      cnt = ((unsigned __int128)span + d - 1) / d;
+    }
+    if (k > 0 && (unsigned __int128)k > cnt)
+      pyl_error(vm, EXC_VALUE, "sample larger than population");
+    if (cnt <= (unsigned __int128)INT64_MAX) {
+      Rooted<List*> out(vm, pyl_new_list(vm));
+      if (k == 0) return v_ptrv(out.get());
+      int64_t n64 = (int64_t)cnt;
+      Rooted<Dict*> sel(vm, pyl_new_dict(vm));  // 下标 → 实际取用下标（隐式交换）
+      for (int64_t i = 0; i < k; i++) {
+        int64_t j = i + (int64_t)(rng_next(vm) % (uint64_t)(n64 - i));
+        Value kj = pyl_int(vm, j), ki = pyl_int(vm, i);
+        Value vj = kj, vi = ki;
+        dict_get(vm, sel.get(), kj, &vj);  // 未命中时保持 kj（= 下标自身）
+        dict_get(vm, sel.get(), ki, &vi);
+        dict_set(vm, sel.get(), kj, vi);
+        dict_set(vm, sel.get(), ki, vj);
+        int64_t idx = 0;
+        v_as_int64(vm, vj, &idx);
+        __int128 val = (__int128)r->start + (__int128)r->step * (__int128)idx;
+        list_push(vm, out.get(), pyl_int(vm, (int64_t)val));
+      }
+      return v_ptrv(out.get());
+    }
+  }
   Rooted<List*> l(vm, pyl_new_list(vm));  // 物化跨 iternext（可入脚本 __next__ 触发 GC）
   IterGuard ig(vm, ARG(0));
   Value out;
@@ -1352,7 +1401,7 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
     DWORD got;
     StrBuf sb;
     sb.init();
-    pyl_sb_register(vm, &sb);
+    SbGuard sbg(vm, sb);
     while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0)
       sb.put(vm, buf, got);
     Str* _sb_r = sb.finish(vm, false);
@@ -1484,7 +1533,7 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
     ssize_t got;
     StrBuf sb;
     sb.init();
-    pyl_sb_register(vm, &sb);
+    SbGuard sbg(vm, sb);
     while ((got = read(fd, buf, sizeof(buf))) > 0) sb.put(vm, buf, (uint32_t)got);
     Str* _sb_r = sb.finish(vm, false);
     pyl_sb_unregister(vm, &sb);
@@ -1552,7 +1601,7 @@ static Value os_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_os_error(vm, errno, p);
   }
 #else
-  if (remove(path_narrow(p).c_str()) != 0)
+  if (unlink(path_narrow(p).c_str()) != 0)
     pyl_os_error(vm, errno, p);
 #endif
   return VAL_NONE;
@@ -2635,10 +2684,17 @@ static Value os_rmdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* pdir = arg_str(vm, args_base, 0, "rmdir");
   std::error_code ec;
 #ifdef _WIN32
-  if (!fs::remove(fs::path(path_wide(pdir)), ec) || ec)
+  fs::path p(path_wide(pdir));
 #else
-  if (!fs::remove(fs::path(path_narrow(pdir)), ec) || ec)
+  fs::path p(path_narrow(pdir));
 #endif
+  // fs::remove 对“空目录或普通文件”都成功：rmdir 必须先确认目标是目录
+  //（CPython：文件 → NotADirectoryError，符号链接 → ENOTDIR，不跟随）。
+  const fs::file_status st = fs::symlink_status(p, ec);
+  if (ec) pyl_os_error(vm, ec_errno(ec), pdir);
+  if (st.type() == fs::file_type::not_found) pyl_os_error(vm, ENOENT, pdir);
+  if (!fs::is_directory(st)) pyl_os_error(vm, ENOTDIR, pdir);
+  if (!fs::remove(p, ec) || ec)
     pyl_os_error(vm, ec ? ec_errno(ec) : ENOENT, pdir);  // false 且 ec 空 = 不存在 → ENOENT（CPython FileNotFoundError 同）
   return VAL_NONE;
 }

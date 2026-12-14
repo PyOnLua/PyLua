@@ -761,10 +761,16 @@ void aio_close_fd(AioState& st, int fd) {
     EV_SET(&ch[1], fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
     kevent(st.pollfd, ch, 2, nullptr, 0, nullptr);
 #endif
-    st.fires.erase(std::remove_if(st.fires.begin(), st.fires.end(),
-                                  [&](const WatchFire& f) { return f.fd == fd; }),
-                   st.fires.end());
   }
+  // 就绪登记与已排队 fire 必须无条件摘除：oneshot 已把 fd 从 st.fds 移除并留下 fire，
+  // 若只在 fds 命中时清，关闭后仍会执行该 fd 的回调。
+  {
+    auto rit = st.ready.find(fd);
+    if (rit != st.ready.end()) st.ready.erase(rit);
+  }
+  st.fires.erase(std::remove_if(st.fires.begin(), st.fires.end(),
+                                [&](const WatchFire& f) { return f.fd == fd; }),
+                 st.fires.end());
   close(fd);
 #endif
 }

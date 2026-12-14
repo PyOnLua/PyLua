@@ -1,0 +1,9 @@
+# 726: P2 收尾回归——默认型格式精度、.pil 重导入占位。
+import sys
+
+print("fmt", format(1.23456, ".2"), format(1e10, ".3"))
+
+import _sqlite3
+del sys.modules["_sqlite3"]
+import _sqlite3
+print("reimport-ok", hasattr(_sqlite3, "connect"))

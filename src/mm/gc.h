@@ -121,6 +121,9 @@ struct HeapStats {
 // ---------------------------------------------------------------------------
 // Heap
 // ---------------------------------------------------------------------------
+// 终结器 drain 的嵌套上限：__del__ 里再 gc.collect() 会递归进入 drain，必须封顶。
+inline constexpr uint16_t kMaxFinalizerDepth = 32;
+
 class Heap {
  public:
   explicit Heap(const Allocator& alloc = default_allocator(),
@@ -210,22 +213,28 @@ class Heap {
   [[nodiscard]] const Allocator& allocator() const noexcept { return alloc_; }
   [[nodiscard]] HeapStats stats() const;
 
-  // 运行期软配置（不重建 Immix）。
+  // 运行期软配置（不重建 Immix）。minor_threshold 是持久值：collect_minor 不再覆盖。
   void set_minor_threshold(size_t bytes) noexcept {
     minor_threshold_ = bytes ? bytes : (256u * 1024u);
   }
+  [[nodiscard]] size_t minor_threshold() const noexcept { return minor_threshold_; }
   void set_max_blocks(uint32_t n) noexcept { young_.set_max_blocks(n); }
   [[nodiscard]] size_t young_used() const noexcept { return young_.used_bytes(); }
   [[nodiscard]] size_t old_bytes() const noexcept { return old_.bytes(); }
   [[nodiscard]] size_t remembered_count() const noexcept { return remembered_.size(); }
   [[nodiscard]] size_t gray_count() const noexcept { return gray_.size(); }
   [[nodiscard]] bool has_pending_finalizers() const noexcept { return !final_queue_.empty(); }
+  // 立即排空待执行的终结器（引擎在无回收可做的安全点调用，避免 pending 长期空转）。
+  // 回调是用户代码，可重入 GC；队列会先整体挂根。
+  void drain_pending_finalizers() { drain_finalizers(); }
 
   // 不跑终结器地释放全部对象/载荷/空间（VM 销毁顺序：先于 strtab/uid 表拆除）。
   void destroy_all();
   // 遍历全部已分配对象（诊断/统计；不保证顺序）。
   using ObjectFn = void (*)(void* ctx, GCObject* obj);
   void for_each_object(ObjectFn fn, void* ctx) const;
+  // 只遍历年轻代（before_sweep(major=false) 用，避免每轮 minor 扫全堆）。
+  void for_each_young_object(ObjectFn fn, void* ctx) const;
 
   [[nodiscard]] bool is_young(const void* p) const noexcept { return young_.owns(p); }
   [[nodiscard]] bool is_old(const GCObject* o) const noexcept { return hb_is_old(o); }
@@ -262,6 +271,8 @@ class Heap {
   void process_weak_slots();
   void drain_finalizers();
   [[nodiscard]] bool holder_has_young_child(GCObject* holder);
+  // 老年代对象入记忆集（有 traverse 才入；已入集则跳过）。分配/晋升/复活/屏障共用。
+  void register_remembered(GCObject* obj) noexcept;
 
   static void visit_value_cb(void* ctx, Value* slot);
   static void visit_object_cb(void* ctx, GCObject** slot);
@@ -306,6 +317,7 @@ class Heap {
   uint32_t minor_count_ = 0;
   uint32_t major_count_ = 0;
   uint32_t no_gc_depth_ = 0;
+  uint16_t finalizer_depth_ = 0;  // 终结器 drain 嵌套深度（防 __del__ 递归打穿 C 栈）
 };
 
 // ---------------------------------------------------------------------------

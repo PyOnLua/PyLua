@@ -4,8 +4,9 @@
 //
 //   · 信号处理器只做一件事：把原子 interrupted 置 true。
 //     零分配、零锁、零 VM 调用、零非局部跳转。
-//   · VM 字节码循环在安全点调用 Heap::safepoint()；
-//     safepoint 取走标志后走常规错误路径：
+//   · 解释器安全点（gc_check / gc_safepoint / pyl_gc_poll）进入 GC 入口时由
+//     Heap::collect_minor/start_major 调 InterruptSource::take() 取走标志；
+//     随后走常规错误路径：
 //       raise_keyboard_interrupt() -> ErrorState.set_pending()
 //       -> throw PylThrown{} -> C++ 栈展开 -> 脚本 except KeyboardInterrupt
 //

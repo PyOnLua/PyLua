@@ -193,7 +193,12 @@ int abi_handle_same(VM& vm, pyl_value a, pyl_value b) {
 
 uint64_t abi_handle_identity(VM& vm, pyl_value h) {
   Value v = abi_handle_get(vm, h);
-  if (v_is_ptr(v)) return gc_obj_uid(vm, v_ptr(v));
+  if (v_is_ptr(v)) {
+    // 契约：字符串/字节为内容哈希族（同内容同身份），其余为稳定身份号。
+    const uint8_t tt = v_ptr(v)->tt;
+    if (tt == T_STR || tt == T_BYTES || tt == T_U32STR) return pyl_hash(vm, v);
+    return gc_obj_uid(vm, v_ptr(v));
+  }
   return (uint64_t)v;
 }
 

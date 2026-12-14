@@ -1,0 +1,4 @@
+split ['a', 'b', 'c', 'd', 'e', 'f', 'g']
+ba-append TypeError
+ba-range ValueError
+find-range ValueError

@@ -546,7 +546,7 @@ static int bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value param
     const char* pname = g.bind_parameter_name(cu->st, i);
     const char* key;
     size_t klen;
-    char pnamebuf[256];  // pname 指向 stmt 内部内存：getitem 重入 finalize 后即悬垂
+    char pnamebuf[256];  // pname 指向 stmt 内部内存：getitem/gc_poll 重入 finalize 后即悬垂
     pyl_value kv, val;
     int err = 0;
     if (!pname) {
@@ -555,14 +555,14 @@ static int bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value param
                 "Binding %d has no name, but you supplied a dictionary (which has only names).", i);
       return -1;
     }
-    key = pname;
-    // 错误文案用原始参数名（含 : @ $ 前缀）——副本必须在 getitem（可重入 finalize）之前取
+    // 错误文案与绑定键都用副本：gc_poll/getitem（可重入 finalize）之后不得再碰 stmt 内存
     {
       size_t plen = strlen(pname);
       if (plen >= sizeof pnamebuf) plen = sizeof pnamebuf - 1;
       memcpy(pnamebuf, pname, plen);
       pnamebuf[plen] = 0;
     }
+    key = pnamebuf;
     if (*key == ':' || *key == '@' || *key == '$') key++;
     klen = strlen(key);
     if ((i & 1023) == 0) api->gc_poll(vm);  // params 在实参区有根；kv 是句柄（本身即根）
@@ -1490,8 +1490,17 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   }
   rc = g.open_v2(path, &db, flags, NULL);
   if (rc != SQL_OK) {
+    char msgbuf[512];
     const char* msg = db ? g.errmsg(db) : NULL;
     if (!msg) msg = g.errstr ? g.errstr(rc) : "unable to open database file";
+    // sqlite3_errmsg 指向连接内部内存：close_v2 后即失效，必须先拷出。
+    {
+      size_t n = strlen(msg);
+      if (n >= sizeof msgbuf) n = sizeof msgbuf - 1;
+      memcpy(msgbuf, msg, n);
+      msgbuf[n] = 0;
+      msg = msgbuf;
+    }
     if (db) g.close_v2(db);
     raise_cls(api, vm, exc_class_for(rc & 0xff), msg);
     return PYL_UNDEF;

@@ -505,6 +505,7 @@ static pyl_value f_make_buffer(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   }
   b->size = (uint32_t)sz;
   pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
+  if (api->pending(vm)) return PYL_UNDEF;  // on_fail 已释放 b
   // box → new_list → list_push 之间只有分配、无 GC 安全点：建出即入结果列表
   pyl_value out = api->new_list(vm);  // 零间隙交付（规则 a）
   api->list_push(vm, out, box);
@@ -589,6 +590,7 @@ static int make_struct_build(pyl_vm* vm, void* ud) {
   // 建盒失败时 ct_new_obj_protected 会先跑 ct_type_free(t)；先置 owns_t 避免外层二次释放。
   c->owns_t = 1;
   pyl_value box = ct_new_obj_protected(api, vm, &g_type_hooks, c->t, ct_type_free, c->t);
+  if (api->pending(vm)) return -1;  // on_fail 已释放 c->t，勿再解引用
   // box → new_list → list_push 之间只有分配、无 GC 安全点：建出即入结果列表
   pyl_value out = api->new_list(vm);
   api->list_push(vm, out, box);
@@ -704,6 +706,7 @@ static pyl_value f_getfield(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
       }
       {
         pyl_value out = ct_new_str_protected(api, vm, u, un, free, u);
+        if (api->pending(vm)) return PYL_UNDEF;  // on_fail 已释放 u
         free(u);
         return out;
       }
@@ -1223,6 +1226,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     if (stt && --stt->c_call_depth == 0) ct_clo_drain_dead(stt);
     for (int j = 0; j < ncp; j++) free(cp_copies[j]);
     pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
+    if (api->pending(vm)) return PYL_UNDEF;  // on_fail 已释放 b
     // box → new_list → list_push 之间只有分配、无 GC 安全点
     out = api->new_list(vm);
     api->list_push(vm, out, box);
@@ -1257,6 +1261,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
         return PYL_UNDEF;
       }
       pyl_value out = ct_new_str_protected(api, vm, u, un, free, u);
+      if (api->pending(vm)) return PYL_UNDEF;  // on_fail 已释放 u
       free(u);
       return out;
     }
@@ -1309,6 +1314,7 @@ static pyl_value f_make_bytes_box(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   b->data[n] = 0;
   b->size = (uint32_t)n;
   pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
+  if (api->pending(vm)) return PYL_UNDEF;  // on_fail 已释放 b
   // box → new_list → list_push 之间只有分配、无 GC 安全点
   pyl_value out = api->new_list(vm);
   api->list_push(vm, out, box);
@@ -1518,11 +1524,15 @@ static void ct_clo_run(CtClo* c, pyl_value callable, pyl_value wrapper, void* re
           memset(b->data + sz, 0, 8);
           b->size = (uint32_t)sz;
           pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
-          // box → pair → raw 之间只有分配、无 GC 安全点
+          // box → pair → raw 之间只有分配、无 GC 安全点；失败时 on_fail 已释放 b
+          if (api->pending(vm)) {
+            v = PYL_UNDEF;
+          } else {
           pyl_value pair = api->new_list(vm);
           api->list_push(vm, pair, box);
           api->list_push(vm, pair, api->new_int_u64(vm, (uint64_t)(uintptr_t)b->data));
           v = pair;
+          }
         } else {
           free(b);
         }
@@ -1541,7 +1551,7 @@ static void ct_clo_run(CtClo* c, pyl_value callable, pyl_value wrapper, void* re
         char* u = ct_wchar_to_utf8(w, ct_wstrlen(w, 1 << 20), &un);
         if (u) {
           v = ct_new_str_protected(api, vm, u, un, free, u);
-          free(u);
+          if (!api->pending(vm)) free(u);  // 失败时 on_fail 已释放 u
         } else {
           v = PYL_NONE;
         }
@@ -1786,6 +1796,7 @@ static pyl_value f_make_closure(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     }
   }
   pyl_value box = ct_new_obj_protected(api, vm, &g_clo_hooks, c, ct_clo_free, c);
+  if (api->pending(vm)) return PYL_UNDEF;  // on_fail 已释放 c
   // box → new_list → list_push 之间只有分配、无 GC 安全点
   pyl_value out = api->new_list(vm);
   api->list_push(vm, out, box);
@@ -1933,6 +1944,7 @@ static pyl_value f_make_wstr_box(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   b->data = (unsigned char*)w;
   b->size = (uint32_t)(((size_t)need + 1) * sizeof(wchar_t));
   pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
+  if (api->pending(vm)) return PYL_UNDEF;  // on_fail 已释放 b
   // box → new_list → list_push 之间只有分配、无 GC 安全点
   pyl_value out = api->new_list(vm);
   api->list_push(vm, out, box);
@@ -1970,6 +1982,7 @@ static pyl_value f_read_wstr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   }
   {
     pyl_value out = ct_new_str_protected(api, vm, u, un, free, u);
+    if (api->pending(vm)) return PYL_UNDEF;  // on_fail 已释放 u
     free(u);
     return out;
   }

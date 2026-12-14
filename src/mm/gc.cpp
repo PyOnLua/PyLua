@@ -9,14 +9,29 @@
 namespace pyl::mm {
 namespace {
 
+// GC 内部元数据失败/异常的统一出口：半收集状态不可恢复，宁可直接终止。
+[[noreturn]] void gc_metadata_abort(const char* what) {
+  std::fprintf(stderr, "[pyl::mm] FATAL: %s\n",
+               what ? what : "GC metadata failure");
+  std::abort();
+}
+
 template <class T>
 void push_or_abort(std::vector<T>& v, T value) {
   try {
     v.push_back(value);
   } catch (...) {
     // GC 内部元数据扩容失败视为不可恢复：宁可直接终止，也不在半收集状态继续。
-    std::fprintf(stderr, "[pyl::mm] FATAL: out of memory growing GC metadata\n");
-    std::abort();
+    gc_metadata_abort("out of memory growing GC metadata");
+  }
+}
+
+template <class T>
+void reserve_or_abort(std::vector<T>& v, size_t n) {
+  try {
+    v.reserve(n);
+  } catch (...) {
+    gc_metadata_abort("out of memory reserving GC metadata");
   }
 }
 
@@ -92,6 +107,11 @@ void Heap::for_each_object(ObjectFn fn, void* ctx) const {
   old_.for_each_object(fn, ctx);
 }
 
+void Heap::for_each_young_object(ObjectFn fn, void* ctx) const {
+  if (!fn) return;
+  young_.for_each_object(fn, ctx);
+}
+
 // ===========================================================================
 // 类型表
 // ===========================================================================
@@ -110,6 +130,16 @@ const TypeDescriptor& Heap::type_of(TypeTag tt) const noexcept {
 // ===========================================================================
 // 分配
 // ===========================================================================
+// 老年代对象在“出生”时登记进记忆集（有子图才登记）。minor 的精确记忆集不再依赖
+// “每轮把所有老对象重扫一遍”：创建/晋升/复活都从这里入集，minor 时按“是否仍有
+// 幼年子对象”过滤出集。任何老→幼写路径必须经过 write_barrier 重新入集。
+void Heap::register_remembered(GCObject* obj) noexcept {
+  if (!obj || (obj->marked & OBJ_REMEMBERED)) return;
+  if (!type_of(obj->tt).traverse) return;  // str/bytes 等无 GC 子图，不入集
+  obj->marked |= OBJ_REMEMBERED;
+  push_or_abort(remembered_, obj);
+}
+
 GCObject* Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
   if (size < sizeof(GCObject)) size = sizeof(GCObject);
   if (size > 0xFFFFFFFFu) return nullptr;
@@ -117,8 +147,11 @@ GCObject* Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
   if (size > 0xFFFFFFFFu) return nullptr;
 
   const TypeDescriptor& td = type_of(tt);
-  // 增量 major 期间也允许年轻代分配：major 只清扫老年代，新生对象（含 major 窗口内
-  // 新建的）不在本轮待扫链上；老→幼边由写屏障登记，且下一轮 minor 会全量重扫老对象兜底。
+  // 增量 major 期间也允许年轻代分配：major 只清扫老年代，年轻代新对象（含 major
+  // 窗口内新建的）不在本轮待扫链上；老到幼边由写屏障登记（精确记忆集）。
+  // 注意老年代新对象不同：MajorPropagate 窗口内分配的 old 对象会挂在
+  // head_，begin_sweep 会把整个 head_ 摘成待扫链——它们参与本轮清扫，必须由写屏障
+  // 或 atomic 根重扫保活（只有 MajorSweep 窗口内的新 old 才天然豁免）。
   // 强制老年代的只有：非移动/大对象/关闭年轻代（自定义分配器契约）。
   const bool force_old =
       cfg_.disable_young ||
@@ -136,6 +169,7 @@ GCObject* Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
   if (td.flags & kTypeFinalizable) flags |= OBJ_FINALIZABLE;
   obj->marked = flags;
   step_debt_ += size;  // 增量 major 的分配债
+  if (old) register_remembered(obj);  // 出生即老：先入集，首个 minor 再按子图过滤
   return obj;
 }
 
@@ -159,6 +193,7 @@ GCObject* Heap::allocate_old(TypeTag tt, size_t size) {
   if (td.flags & kTypeFinalizable) flags |= OBJ_FINALIZABLE;
   obj->marked = flags;
   step_debt_ += size;
+  register_remembered(obj);
   return obj;
 }
 
@@ -178,6 +213,7 @@ GCObject* Heap::try_allocate_old(TypeTag tt, size_t size) noexcept {
   if (td.flags & kTypeFinalizable) flags |= OBJ_FINALIZABLE;
   obj->marked = flags;
   step_debt_ += size;
+  register_remembered(obj);
   return obj;
 }
 
@@ -410,11 +446,8 @@ GCObject* Heap::evacuate(GCObject* obj) {
   if (promoted) {
     promoted_bytes_ += obj->size;
     push_or_abort(promoted_this_minor_, dst);
-    if (td.traverse) {
-      // 晋升对象可能指向年轻子对象；登记记忆集，下一轮扫描它的槽。
-      dst->marked |= OBJ_REMEMBERED;
-      push_or_abort(remembered_, dst);
-    }
+    // 晋升对象可能指向年轻子对象；先入记忆集，下一轮按“是否仍有幼年子对象”过滤。
+    register_remembered(dst);
   } else {
     moved_bytes_ += obj->size;
   }
@@ -461,8 +494,7 @@ GCObject* Heap::resurrect_finalizer(GCObject* obj) {
   obj->next = dst;
 
   if (td.traverse) {
-    dst->marked |= OBJ_REMEMBERED;
-    push_or_abort(remembered_, dst);
+    register_remembered(dst);  // 复活副本先入集，首个 minor 再按子图过滤
   }
   push_or_abort(promoted_this_minor_, dst);
   push_or_abort(gray_, dst);
@@ -540,32 +572,35 @@ void Heap::trace_remembered() {
   pending.swap(remembered_);
 
   std::vector<GCObject*> keep;
-  keep.reserve(pending.size() + remembered_.size());
+  reserve_or_abort(keep, pending.size() + remembered_.size());
 
   for (GCObject* holder : pending) {
     if (!holder || !(holder->marked & OBJ_REMEMBERED)) continue;
-    // 记忆集目前是“可能含老→幼边的老对象”集合：minor 前的兜底登记会把所有老对象
-    // 纳入一次，结构边（类 dict/mro、模块 globals、半建对象）不经过写屏障也能被追到。
-    // 因此这里不做“无幼年子即出列”的过滤——位只在 major 收尾统一清除，下一轮 minor
-    // 再整批重登。代价是最坏 O(老年代对象数)/minor；逐点补齐结构边屏障后可改为过滤式。
+    // 精确记忆集：老对象在出生/晋升/复活/写屏障时入集；这里扫一次它的槽，
+    // 若扫完已不再持有幼年子对象（被晋升、或本来就没有），立即出集。未来再有
+    // 老→幼写会由 write_barrier 重新入集。
     trace_object(holder);
-    keep.push_back(holder);
+    if (holder_has_young_child(holder)) {
+      push_or_abort(keep, holder);
+    } else {
+      holder->marked &= static_cast<uint16_t>(~OBJ_REMEMBERED);
+    }
   }
 
-  // 本轮晋升过程中新登记的 holder：子对象已经由灰栈处理，下一轮再扫。
-  for (GCObject* holder : remembered_) keep.push_back(holder);
+  // 本轮晋升过程中新登记的 holder：子对象已经由灰栈处理，下一轮再扫/过滤。
+  for (GCObject* holder : remembered_) push_or_abort(keep, holder);
 
   remembered_.swap(keep);
 }
 
 void Heap::filter_remembered() {
   std::vector<GCObject*> keep;
-  keep.reserve(remembered_.size());
+  reserve_or_abort(keep, remembered_.size());
 
   for (GCObject* holder : remembered_) {
     if (!holder) continue;
     if (is_marked_major(holder) && !(holder->marked & OBJ_FORWARDED)) {
-      keep.push_back(holder);
+      push_or_abort(keep, holder);
     } else {
       holder->marked &= static_cast<uint16_t>(~OBJ_REMEMBERED);
     }
@@ -617,6 +652,8 @@ void Heap::resurrect_old_finalizers() {
         OBJ_BLACK | epoch_bits(mark_epoch_) | OBJ_FINALIZABLE | OBJ_FINALIZED);
     push_or_abort(gray_, obj);
     push_or_abort(final_queue_, v_ptrv(obj));
+    // 复活对象可能持有幼年子对象；精确记忆集下必须显式入集（它可能此前已被过滤）。
+    register_remembered(obj);
   }
 }
 
@@ -642,7 +679,18 @@ void Heap::process_weak_slots() {
       *slot = VAL_NONE;
       const bool keep =
           hooks_.on_weak_clear ? hooks_.on_weak_clear(hooks_.user, slot, dead) : false;
-      if (keep) mark_object(obj);  // 回调需要 referent 存活到 drain
+      if (keep) {
+        // 回调需要 referent 存活到 drain。mark_object 只置灰/入灰栈，不会标 Line；
+        // 而 Immix sweep 按 line_mark 判洞，未标线的活对象会被后续分配当洞覆盖。
+        if (young_.owns(obj)) {
+          if (!(obj->marked & OBJ_PINNED)) {
+            obj->marked |= OBJ_PINNED;
+            young_.note_pinned();
+          }
+          young_.mark_lines(obj);
+        }
+        mark_object(obj);
+      }
     }
   }
   weak_slots_.clear();
@@ -650,14 +698,36 @@ void Heap::process_weak_slots() {
 
 void Heap::drain_finalizers() {
   if (final_queue_.empty()) return;
+  // __del__ 内再次 gc.collect() 会嵌套 drain；限制 C 栈递归深度，超限时把队列留在
+  // final_queue_（它是精确根），下一轮收尾继续。
+  if (finalizer_depth_ >= kMaxFinalizerDepth) return;
+  struct DepthGuard {
+    uint16_t& d;
+    explicit DepthGuard(uint16_t& x) : d(x) { ++d; }
+    ~DepthGuard() {
+      if (d) --d;
+    }
+    DepthGuard(const DepthGuard&) = delete;
+    DepthGuard& operator=(const DepthGuard&) = delete;
+  } dg(finalizer_depth_);
 
   // 换出局部队列：回调可重入 GC，GC 入口会清空/重填 final_queue_；直接遍历成员
-  // 会因 vector 变更而失效。每个值在回调期间挂精确根（回调用户代码可触发 GC）。
+  // 会因 vector 变更而失效。整个待执行队列一次性挂精确根——若只钉当前项，其余项只
+  // 活在不受 GC 扫描的局部 vector 里，回调里的 full GC 会把它们当垃圾释放。
   std::vector<Value> queue;
   queue.swap(final_queue_);
+  RootScope scope(*this);
+  try {
+    for (Value v : queue) (void)scope.pin(v);
+  } catch (...) {
+    // 挂根 OOM：尽力放回成员队列（它本身是根），再按原异常上抛。
+    try {
+      for (Value v : queue) final_queue_.push_back(v);
+    } catch (...) {
+    }
+    throw;
+  }
   for (size_t i = 0; i < queue.size(); ++i) {
-    RootScope scope(*this);
-    (void)scope.pin(queue[i]);
     try {
       if (hooks_.on_finalize) hooks_.on_finalize(hooks_.user, queue[i]);
     } catch (...) {
@@ -739,6 +809,22 @@ void Heap::collect_minor(bool promote_all, bool no_move) {
   promote_all_ = promote_all;
   no_move_ = no_move;
   phase_ = Phase::MinorMark;
+  // 异常安全：任何异常（元数据 bad_alloc、插件 free 钩子等）逃出时 GC 已处于
+  // 半收集状态，恢复是不可能的；直接终止，而不是让 in_gc_/phase_ 永久卡死。
+  // 用显式完成标志而不是“phase != Idle”：drain 里的用户代码可能在安全点启动
+  // 一个**新的**增量 major，collect_minor 正常返回时 phase_ 可以是活跃的。
+  bool minor_state_done = false;
+  struct StateGuard {
+    Heap& h;
+    bool& done;
+    StateGuard(Heap& heap, bool& flag) : h(heap), done(flag) {}
+    ~StateGuard() {
+      if (!done)
+        gc_metadata_abort("exception escaped Heap::collect_minor with GC state active");
+    }
+    StateGuard(const StateGuard&) = delete;
+    StateGuard& operator=(const StateGuard&) = delete;
+  } state_guard(*this, minor_state_done);
   mark_epoch_ = static_cast<uint8_t>(mark_epoch_ % 3u + 1u);
   moved_bytes_ = 0;
   promoted_bytes_ = 0;
@@ -762,15 +848,9 @@ void Heap::collect_minor(bool promote_all, bool no_move) {
 
   // 2) 精确根 + 记忆集。
   trace_roots();
-  // 老→幼边兜底登记：结构边（类 dict/mro、模块 globals 等）不保证经过写屏障，
-  // 半建对象也可能在屏障建立前就持有幼年子对象。按 OBJ_REMEMBERED 去重，
-  // 老年代清扫会把幸存者位清掉，因此每个 major 后只需重登一次。
-  for (GCObject* o = old_.head(); o; o = o->next) {
-    if (!(o->marked & OBJ_REMEMBERED)) {
-      o->marked |= OBJ_REMEMBERED;
-      push_or_abort(remembered_, o);
-    }
-  }
+  // 精确记忆集：老对象在出生/晋升/复活/写屏障时已入集，minor 只扫集合内 holder。
+  // 不再每轮把所有老对象重登一遍（原兜底）；结构边/半建对象的首次登记由
+  // “老年代出生即入集”覆盖，运行期改写由各 setter 的 write_barrier 覆盖。
   trace_remembered();
   propagate();
 
@@ -793,10 +873,11 @@ void Heap::collect_minor(bool promote_all, bool no_move) {
   young_.sweep(*this);
 
   // 5) 晋升到老年代的对象：清掉本轮颜色/运行时位，回白并置 OLD。
+  // 保留 OBJ_REMEMBERED：它们刚入记忆集，下一轮 minor 再按“是否有幼年子对象”过滤。
   for (GCObject* obj : promoted_this_minor_) {
     obj->marked &= static_cast<uint16_t>(
-        ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_REMEMBERED |
-          OBJ_COPY_PROMOTE | OBJ_EPOCH_MASK));
+        ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_COPY_PROMOTE |
+          OBJ_EPOCH_MASK));
     obj->marked |= static_cast<uint16_t>(current_white_ | OBJ_OLD | OBJ_AGE_OLD);
   }
   promoted_this_minor_.clear();
@@ -809,8 +890,10 @@ void Heap::collect_minor(bool promote_all, bool no_move) {
   promote_all_ = false;
   no_move_ = false;
   ++minor_count_;
-  minor_threshold_ =
-      cfg_.minor_threshold_bytes ? cfg_.minor_threshold_bytes : (256u * 1024u);
+  minor_state_done = true;  // 本次 minor 状态已复位；此后 drain 可合法重入 GC
+  // 注意：不在这里重置 minor_threshold_——它是运行期软配置（set_minor_threshold），
+  // 每轮回收后由引擎 gc_update_thresholds 重新计算；内核无条件覆盖会让
+  // Heap::safepoint 的判定与引擎策略脱节。
 
   // 6) 终结回调必须在 GC 状态复位之后：回调是用户代码，可分配/触发 GC；
   // 若在 in_gc_/phase 未复位时抛出，GC 会永久卡死（后续回收全部跳过）。
@@ -832,7 +915,11 @@ void Heap::start_major(bool no_move) {
   mark_epoch_ = static_cast<uint8_t>(mark_epoch_ % 3u + 1u);
   gray_.clear();
   phase_ = Phase::MajorPropagate;
-  trace_roots();
+  try {
+    trace_roots();
+  } catch (...) {
+    gc_metadata_abort("exception escaped Heap::start_major with GC state active");
+  }
 }
 
 void Heap::atomic_finish() {
@@ -883,37 +970,42 @@ void Heap::atomic_finish() {
 bool Heap::major_step(size_t budget_bytes) {
   if (phase_ == Phase::Idle) return false;
 
-  if (phase_ == Phase::MajorPropagate) {
-    propagate(budget_bytes);
-    if (!gray_.empty()) return true;
-    phase_ = Phase::MajorAtomic;
-    return true;
+  bool finished = false;
+  try {
+    if (phase_ == Phase::MajorPropagate) {
+      propagate(budget_bytes);
+      if (!gray_.empty()) return true;
+      phase_ = Phase::MajorAtomic;
+      return true;
+    }
+
+    if (phase_ == Phase::MajorAtomic) {
+      atomic_finish();
+      return true;
+    }
+
+    if (phase_ == Phase::MajorSweep) {
+      if (old_.sweep_step(*this, budget_bytes)) return true;
+      old_.finish_sweep();
+      // major 期间 young 只被染色、不被清扫（禁搬基线：存活 young 原址保留）。必须复位
+      // young 颜色：否则下一轮 no-move minor 的 mark_object 遇到陈旧 BLACK 会早退，
+      // 漏标 major 之后新增的子对象，sweep 后留下悬垂引用。
+      young_.clear_marks(current_white_);
+      // 幸存老对象保留 OBJ_REMEMBERED（旧实现每轮全老重登，故在这里统一清位；
+      // 精确记忆集下清位会丢掉“清扫窗口内新登记的老→幼边”，必须保留）。
+      // remembered_ 也保持不变，下一轮 minor 按子图过滤。
+      phase_ = Phase::Idle;
+      in_gc_ = false;
+      ++major_count_;
+      finished = true;
+    }
+  } catch (...) {
+    // 半收集状态不可恢复（元数据 bad_alloc / 插件 free 钩子等）。
+    gc_metadata_abort("exception escaped Heap::major_step with GC state active");
   }
 
-  if (phase_ == Phase::MajorAtomic) {
-    atomic_finish();
-    return true;
-  }
-
-  if (phase_ == Phase::MajorSweep) {
-    if (old_.sweep_step(*this, budget_bytes)) return true;
-    old_.finish_sweep();
-    // major 期间 young 只被染色、不被清扫（禁搬基线：存活 young 原址保留）。必须复位
-    // young 颜色：否则下一轮 no-move minor 的 mark_object 遇到陈旧 BLACK 会早退，
-    // 漏标 major 之后新增的子对象，sweep 后留下悬垂引用。
-    young_.clear_marks(current_white_);
-    // 清扫已把幸存老对象的 OBJ_REMEMBERED 位清掉，但清扫窗口内的写屏障可能又把位置上；
-    // 若只清向量不清位，下一轮 minor 的兜底登记会因"位已在"跳过入列 → 漏扫该 holder
-    // 的幼年子对象。这里统一复位位并丢弃向量，下一轮 minor 重新登记。
-    for (GCObject* o = old_.head(); o; o = o->next) o->marked &= static_cast<uint16_t>(~OBJ_REMEMBERED);
-    remembered_.clear();
-    phase_ = Phase::Idle;
-    in_gc_ = false;
-    ++major_count_;
-    drain_finalizers();
-    return false;
-  }
-
+  // 终结回调在状态复位之后、try 之外：它是用户代码，允许合法抛 PylThrown。
+  if (finished) drain_finalizers();
   return false;
 }
 

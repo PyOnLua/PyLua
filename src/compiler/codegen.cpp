@@ -4374,6 +4374,16 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
     vm.recover = dz_saved;
     vm.gc.freeze--;
     throw;
+  } catch (...) {
+    // 非 PylThrown（词法/解析期 std::bad_alloc 等）：同一收口，绝不让 freeze 永久 +1
+    // 或让 vm.recover 指向已退栈的 jmp_buf。
+    vm.compile_roots_n = 0;
+    pyl_gc_pause_land(vm, pause_d0);
+    pyl_sb_cleanup(vm, &dz_jb);
+    pyl_cxx_cleanup(vm, &dz_jb);
+    vm.recover = dz_saved;
+    vm.gc.freeze--;
+    throw;
   }
 }
 

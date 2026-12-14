@@ -51,7 +51,9 @@ class OldSpace {
   void finish_sweep();
 
   [[nodiscard]] GCObject* head() const noexcept { return head_; }
-  [[nodiscard]] size_t bytes() const noexcept { return bytes_; }
+  // 含增量清扫期尚未处理的待扫链：否则清扫窗口中 old_bytes 会系统性偏低，
+  // 让 old_limit/增长判据与 stats 失真。
+  [[nodiscard]] size_t bytes() const noexcept { return bytes_ + pending_bytes_; }
   [[nodiscard]] bool empty() const noexcept { return head_ == nullptr; }
 
   using ObjectFn = void (*)(void* ctx, GCObject* obj);
@@ -83,6 +85,7 @@ class OldSpace {
   GCObject* sweep_head_ = nullptr;   // 增量清扫：待扫链（head_ 只承接新分配/幸存者）
   GCObject* sweep_cursor_ = nullptr;
   size_t bytes_ = 0;
+  size_t pending_bytes_ = 0;  // sweep_head_ 中尚未决定去留的字节数（增量清扫期）
   std::vector<Range> index_;
   bool index_ready_ = false;
 };

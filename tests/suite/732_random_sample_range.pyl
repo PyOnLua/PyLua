@@ -1,0 +1,17 @@
+# 732: random.sample(range) 不物化（L-18）：大种群只取 k 个。
+import random
+
+random.seed(7)
+s = random.sample(range(10 ** 9), 5)
+print(len(s), len(set(s)), all(0 <= v < 10 ** 9 for v in s))
+
+n = len(range(100, 0, -3))
+s = random.sample(range(100, 0, -3), n)
+print(len(s), len(set(s)), all(v in range(100, 0, -3) for v in s))
+
+print(sorted(random.sample(range(5), 5)) == [0, 1, 2, 3, 4])
+print(random.sample(range(10), 0))
+try:
+    random.sample(range(3), 4)
+except ValueError:
+    print("too many ok")

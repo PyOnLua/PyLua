@@ -380,8 +380,16 @@ Str* format_value(VM& vm, Value v, Str* spec) {
   switch (type) {
     case 0:
     case 's': {
-      if (prec >= 0 && !is_int && !is_big && !v_is_double(v) && v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
-        Str* s = (Str*)v_ptr(v);
+      if (prec >= 0 && !is_int && !is_big && v_is_double(v)) {
+        // 无类型说明但有精度：CPython 按 'g' 使用精度（format(1.23456, '.2') → '1.2'）
+        char nb[64];
+        int nn = snprintf(nb, sizeof nb, "%.*g", (int)prec, v_dbl(v));
+        if (nn < 0) nn = 0;
+        if (nn >= (int)sizeof nb) nn = (int)sizeof nb - 1;
+        body = pyl_str_new(vm, nb, (uint32_t)nn, false);
+      } else if (prec >= 0 && !is_int && !is_big && v_is_ptr(v) &&
+                 (v_ptr(v)->tt == T_STR || v_ptr(v)->tt == T_U32STR)) {
+        Str* s = pyl_strvalue(vm, v);
         uint32_t cpn = pyl_str_cplen(s);
         body = (uint32_t)prec < cpn
                    ? pyl_str_new(vm, s->data, pyl_str_cp_to_byte(s, (uint32_t)prec), false)
@@ -540,7 +548,7 @@ Str* format_value(VM& vm, Value v, Str* spec) {
   if (width <= (int64_t)cpn) return body;
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);
+  SbGuard sbg(vm, sb);
   uint32_t pad = (uint32_t)width - cpn;
   bool right = numeric;  // 整数（含 bigint）与浮点缺省右对齐
   auto putfill = [&](uint32_t cnt) {
@@ -565,7 +573,6 @@ Str* format_value(VM& vm, Value v, Str* spec) {
     putfill(pad);
   }
   Str* _sb_r = sb.finish(vm, false);
-  pyl_sb_unregister(vm, &sb);
   return _sb_r;
 }
 
@@ -613,7 +620,7 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
   }
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);
+  SbGuard sbg(vm, sb);
   uint32_t ai = 0;
   PinGuard pin(vm, rhs);  // 参数源跨 pyl_strvalue/repr（可能执行脚本）挂根
   auto next_arg = [&](Value* out) -> bool {
@@ -780,7 +787,6 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
   if (ai < argc)
     pyl_error(vm, EXC_TYPE, "not all arguments converted during string formatting");
   Str* _sb_r = sb.finish(vm, false);
-  pyl_sb_unregister(vm, &sb);
   return _sb_r;
 }
 

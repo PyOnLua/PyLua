@@ -1,7 +1,7 @@
 # 精确根与显式 Safepoint
 
 > 分支：`newgc`（2026-12-05 起；2026-12-08 复核）
-> 状态：已实现；旧 keep 表与相关水位 API 已删除。插件 ABI 当前为 **v8**（`pyl_value` = 立即数或句柄，句柄即根）。
+> 状态：已实现；旧 keep 表与相关水位 API 已删除。插件 ABI 当前为 **v9**（`pyl_value` = 立即数或句柄，句柄即根）。
 > 相关：[内存管理](内存管理.md) · [技术方案](../技术方案.md) · [字节码规范](字节码规范.md)
 
 ---
@@ -41,7 +41,7 @@ struct Handle { uint32_t idx; Value get(const VM&) const; void set(VM&, Value) c
 ```
 
 - `RootScope`/`PinGuard`/`Rooted<T>`/`IterGuard` 全部改为操作 `Coroutine::roots`。
-- 正常出口析构恢复 `roots_n`；longjmp 落点按 `setjmp` 前快照恢复。
+- 正常出口析构恢复 `roots_n`；C++ 展开落点按进入受保护帧时的快照恢复（`jmp_buf` 仅作 owner 令牌）。
 
 ### 2.3 GC 扫描
 
@@ -75,7 +75,7 @@ GC 轮询折入解释器各重入/分配 handler 尾部的 `gc_safepoint_blocked
 - `.pil` ABI 当前 **v9**（`PYL_ABI_VERSION 9`，共 70 个函数槽）：`pyl_value` 改为“立即数或句柄”，对象值一律经 per-VM 句柄表，**句柄本身即根**、搬迁时就地更新；临时句柄属于当前 native/插件调用帧，跨调用保存用 `handle_retain` / `handle_retain_slot` 升级为持久句柄，`handle_release` 释放；v7 的 `roots_mark/roots_push/roots_release` 已删除。另有 `handle_same` / `handle_identity` / `str_copy` / `bytes_copy`。加载期只按 `pyl_abi_version` 把关（`> 宿主版本` 拒绝），旧 `.pil` 必须按 v9 头重编。
 - 插件分发入口（`ext_trampoline` / `pyl_ext_plugin_call` / `invoke_ext_cb`）不再维护根水位：插件值是句柄（本身即根），临时句柄按调用帧截断。
 - `aio_post` 队列 payload 由 `pyl_aio_mark_posts` 在 GC 标记期枚举（持 `AioWake::m`，回调只 `gc_mark_value`，禁分配/禁 VM API）；drain 弹出时 `invoke_ext_cb` 先把 payload 压栈成根。
-- `src/host/pylua_ext.hpp` 提供插件侧 C++ `IterGuard` 与缓冲/析构守卫（不提供根守卫：插件值是句柄，本身即根）；都不接入宿主 longjmp 清理链。
+- `src/host/pylua_ext.hpp` 提供插件侧 C++ `IterGuard` 与缓冲/析构守卫（不提供根守卫：插件值是句柄，本身即根）；都不接入宿主保护帧清理链。
 - `Engine::gc_poll()` 作为宿主便捷入口。
 
 ### 3.4 静态门禁
@@ -96,7 +96,7 @@ GC 轮询折入解释器各重入/分配 handler 尾部的 `gc_safepoint_blocked
 3. **重入原语自保**：`dict_set`/`pyl_hash`/`pyl_eq` 等内部按需挂根参数；调用方不为“传进去的参数”额外挂根。
 4. **构造器**：`gc_alloc` 不清零；构造期间不得出现 safepoint（不得调用用户代码），或由构造器自行保证 GC 可见字段已初始化。
 5. **协程**：handle 属于创建它的协程；`RootScope` 析构断言 `vm.co == co`；跨协程持久值走 `hold`。
-6. **longjmp**：`pylV_execute`/`pyl_pcall`/`pyl_pcall_native`/`mon_py_resume_guarded`/宿主保护帧在 `setjmp` 前保存 `roots_n`，落点恢复；被抛弃帧的 `RootScope` 不析构也不会泄漏。
+6. **异常展开**：`pylV_execute`/`pyl_pcall`/`pyl_pcall_native`/`mon_py_resume_guarded`/宿主保护帧在进入时保存 `roots_n`，C++ 展开落点恢复；被抛弃帧的 `RootScope` 不析构也不会泄漏。
 
 ---
 
@@ -119,13 +119,13 @@ GC 轮询折入解释器各重入/分配 handler 尾部的 `gc_safepoint_blocked
 - `gc_alloc`/`pyl_new_*` 返回后，若在下一个 safepoint 前没有写入 `stack`/`roots`，对象可能被回收。
 - 长循环 native 代码必须显式 `pyl_gc_poll`；否则内存只增不减（不再有 keep 表的隐式回收窗口）。
 - 旧 `.plc` 若携带 `OP_SAFEPOINT`（旧二进制生成的 v18/v19 缓存）**不能再执行**——该操作码已删除而 `.plc` 版本号未变，加载期检不出；须清掉全部 `.plc` 缓存重新生成。
-- 旧 `.pil`（ABI < 8）不再兼容；插件需按当前 v8 头重新编译，长循环调用 `api->gc_poll`，跨调用保存的对象值改用持久句柄。加载期只按 `pyl_abi_version`（`> 宿主版本` 拒绝）把关，不引入布局签名。
+- 旧 `.pil`（ABI < 9）不再兼容；插件需按当前 v9 头重新编译，长循环调用 `api->gc_poll`，跨调用保存的对象值改用持久句柄。加载期只按 `pyl_abi_version`（`> 宿主版本` 拒绝）把关，不引入布局签名。
 
 ---
 
 ## 7. 迁移记录（2026-12-05 全仓；2026-12-08 复核，细节见 git 历史）
 
-- `src/core/`、`src/runtime/`、`src/vm/`、`src/compiler/`、`src/host/` 与 `src/ext/` 全部外置插件已按新契约迁移/复核；模块入口的 `pin(module)` 全部删除。v8 句柄层落地后，插件持有的对象值一律为句柄（持久化用 `handle_retain_slot`），v7 的 `roots_*` 槽随后删除。
+- `src/core/`、`src/runtime/`、`src/vm/`、`src/compiler/`、`src/host/` 与 `src/ext/` 全部外置插件已按新契约迁移/复核；模块入口的 `pin(module)` 全部删除。v9 句柄层落地后，插件持有的对象值一律为句柄（持久化用 `handle_retain_slot`），v7 的 `roots_*` 槽随后删除。
 - 本轮补的根安全点（现行代码仍在）：`str_format_core` 的 `!r/!s` 产物跨 `format_value`；`pyl_getattr`/`pyl_setattr` 插件分支的 `name` 跨 hook；`__code__` 分支的 `name` 跨 `pyl_code_from_proto`；`type_setattr_default` 的 `name` 跨 `type_slot_write`；`n_generic_base`/`n_class_getitem`/`n_type_or`/`n_type_ror`/`sy_breakpointhook` 的导入名跨 `pyl_import_module`；`m_str_splitlines`/`m_bl_splitlines`/`m_u32_splitlines`/`m_arr_tolist`/`mm_group`/`json_from_yy(ARR)` 的结果容器用 `Rooted`。
 - 审计口径：函数内“分配 + 可重入入口”同时出现时，活值必须显式根化或证明到使用点之间无 safepoint；剩余静态检查报出的项均为“无活值跨 safepoint”的误报（如只把新值作为 `pyl_call` 实参、命中后立即返回、或纯注册/构造窗）。
 
@@ -137,3 +137,4 @@ GC 轮询折入解释器各重入/分配 handler 尾部的 `gc_safepoint_blocked
 2. `./build.sh apicheck`：根水位/LIFO/死区断言。
 3. `PYLUA_GC_STRESS=1` + `PYLUA_GC_POISON=1` 跑套件；重点覆盖：native 分配后回调脚本、生成器切换、异常展开、插件 mark、宿主 hold。
 4. 长循环基准（`bench_gc_churn`/`bench_keep`/`bench_oldfill`）观察峰值内存与暂停。
+

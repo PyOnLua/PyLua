@@ -70,6 +70,7 @@ void OldSpace::begin_sweep() {
   sweep_head_ = head_;
   sweep_cursor_ = sweep_head_;
   head_ = nullptr;
+  pending_bytes_ = bytes_;  // 待扫链总量：bytes() 在清扫期间仍反映真实占用
   bytes_ = 0;  // 重新累计：新分配 + 幸存者
 }
 
@@ -85,11 +86,15 @@ bool OldSpace::sweep_step(Heap& heap, size_t budget_bytes) {
     if (obj == sweep_head_) sweep_head_ = sweep_cursor_;
     obj->next = nullptr;
     scanned += obj->size;
+    if (pending_bytes_ >= obj->size) pending_bytes_ -= obj->size;
+    else pending_bytes_ = 0;
 
     if (heap.is_marked_major(obj)) {
-      // 幸存：保留驻留/哈希/终结等标志，复位颜色/运行时位，统一升 OLD。
+      // 幸存：保留驻留/哈希/终结/**记忆集**等标志，复位颜色/运行时位，统一升 OLD。
+      // OBJ_REMEMBERED 必须保留：精确记忆集依赖“老对象入集”跨 major 延续；
+      // 清位会把清扫窗口内新登记的老→幼边丢掉。
       obj->marked &= static_cast<uint16_t>(
-          ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_REMEMBERED |
+          ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED |
             OBJ_COPY_PROMOTE | OBJ_EPOCH_MASK | OBJ_OLD));
       obj->marked |= static_cast<uint16_t>(heap.current_white() | OBJ_OLD | OBJ_AGE_OLD);
       obj->next = head_;
@@ -108,6 +113,7 @@ bool OldSpace::sweep_step(Heap& heap, size_t budget_bytes) {
 void OldSpace::finish_sweep() {
   sweep_head_ = nullptr;
   sweep_cursor_ = nullptr;
+  pending_bytes_ = 0;
 }
 
 void OldSpace::for_each_object(ObjectFn fn, void* ctx) const {
@@ -142,6 +148,7 @@ void OldSpace::destroy(Heap& heap) {
   sweep_head_ = nullptr;
   sweep_cursor_ = nullptr;
   bytes_ = 0;
+  pending_bytes_ = 0;
 }
 
 }  // namespace pyl::mm

@@ -1,0 +1,9 @@
+truthy False True False False
+sum 13 13
+enum [(5, 10), (6, 20)]
+sortset [{2}, {1}]
+dec-hash True
+re-loop True
+prop 42
+open-mode x
+open-bogus TypeError

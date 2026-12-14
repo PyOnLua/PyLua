@@ -32,6 +32,14 @@ static void box_traverse(Heap&, GCObject* obj, SlotVisitor& visitor) {
   visitor.visit(&box->child);
 }
 
+// 弱引用 holder：child 作为弱槽登记（referent 不参与强标记）。
+static void weak_box_traverse(Heap& heap, GCObject* obj, SlotVisitor&) {
+  auto* box = static_cast<Box*>(obj);
+  heap.note_weak_slot(&box->child);
+}
+
+static bool keep_weak_referent(void*, Value*, Value) { return true; }
+
 static Value make_box(Heap& heap, Value child) {
   auto* box = static_cast<Box*>(heap.allocate(1, sizeof(Box)));
   box->child = child;
@@ -404,6 +412,41 @@ int main() {
     std::printf("finalizer exception ok\n");
   }
 
+  // 14b) 弱引用 keep：年轻 referent 被回调保活时必须标 Line——否则 sweep 后
+  // 该 Line 仍是 FREE，后续同尺寸分配会把活对象当洞覆盖。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 64;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);  // 可搬 Box
+    TypeDescriptor wt{};
+    wt.name = "WeakBox";
+    wt.traverse = &weak_box_traverse;
+    wt.flags = kTypeNonMoving | kTypeWeak;
+    heap.register_type(2, wt);
+    HeapHooks hooks{};
+    hooks.on_weak_clear = &keep_weak_referent;
+    heap.set_hooks(hooks);
+
+    Value xv = make_box(heap, v_int48(0x5A5A));
+    GCObject* x = v_ptr(xv);
+    auto* holder = static_cast<Box*>(heap.allocate_old(2, sizeof(Box)));
+    holder->child = xv;
+    Root<Box> rholder(heap, holder);  // old 弱 holder 每轮 minor 被定向 trace
+
+    heap.collect_minor(false);  // x 无强根：keep 回调要求保活
+    assert(x->tt == 1);
+    assert(v_int(static_cast<Box*>(x)->child) == 0x5A5A);
+
+    // 同尺寸大量分配：修复前 x 所在 Block 以 FREE Line 进 recyclable，会被覆盖。
+    for (int i = 0; i < 4096; i++) (void)make_box(heap, v_int48(i));
+    assert(x->tt == 1);
+    assert(v_int(static_cast<Box*>(x)->child) == 0x5A5A);
+    std::printf("weak keep line ok\n");
+  }
+
   // 15) OldSpace::allocate 尺寸上限：align_up 不得把 0xFFFFFFF1.. 推到 2^32 后截断为 0。
   {
     Allocator alloc = default_allocator();
@@ -561,6 +604,10 @@ int main() {
     heap.major_step(SIZE_MAX);
     heap.major_step(SIZE_MAX);  // 进入 MajorSweep
 
+    // 修复前 begin_sweep 把 bytes_ 清零且漏计待扫链：清扫期 old_bytes() 会掉到 0。
+    // a 还挂在待扫链上未处理，old_bytes() 必须仍包含它。
+    assert(heap.old_bytes() >= sizeof(Box));
+
     auto* late = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
     late->child = VAL_NONE;
     Root<Box> rlate(heap, late);
@@ -715,6 +762,52 @@ int main() {
     assert(heap.stats().young_capacity == 0);
     assert(heap.stats().old_bytes == 0);
     std::printf("destroy_all ok\n");
+  }
+
+  // 28) set_minor_threshold 是持久运行期配置：collect_minor 不得重置回 cfg 默认。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 8;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    heap.set_minor_threshold(123456);
+    heap.collect_minor(false);
+    assert(heap.minor_threshold() == 123456);
+    assert(heap.stats().minor_count == 1);
+    std::printf("minor threshold persistent ok\n");
+  }
+
+  // 29) 精确记忆集：老对象出生即入集；minor 后仍有幼年子对象才保留，否则出集。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 32;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    auto* a = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
+    a->child = VAL_NONE;
+    Root<Box> ra(heap, a);
+    assert(heap.remembered_count() == 1);  // 出生即老 -> 入集
+
+    const Value bv = make_box(heap, VAL_NONE);  // 幼年子对象
+    heap.write_barrier(a, &a->child, bv);       // 老->幼边（A 已在集内）
+    assert(heap.remembered_count() == 1);
+
+    heap.collect_minor(false);  // B 年轻存活；A 仍有幼年子 -> 保留
+    assert(v_is_ptr(a->child) && heap.is_young(v_ptr(a->child)));
+    assert(heap.remembered_count() == 1);
+
+    heap.collect_minor(false);  // B 年龄到 1 -> 晋升；A 出集，晋升副本入集
+    assert(v_is_ptr(a->child) && hb_is_old(v_ptr(a->child)));
+    assert(heap.remembered_count() == 1);
+
+    heap.collect_minor(false);  // 晋升副本无幼年子 -> 出集
+    assert(heap.remembered_count() == 0);
+    assert(v_is_ptr(a->child) && hb_is_old(v_ptr(a->child)));
+    std::printf("precise remembered ok\n");
   }
 
   std::printf("mm smoke: all ok\n");

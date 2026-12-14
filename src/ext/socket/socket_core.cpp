@@ -543,7 +543,10 @@ static pyl_value f_recv(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
     // 栈缓冲没有 needs-free 的堆块：直接 new_bytes（OOM 异常无泄漏）
     pyl_value b = buf == stackbuf ? api->new_bytes(vm, buf, (size_t)got)
                                   : new_bytes_protected(api, vm, buf, (size_t)got, free, buf);
-    if (buf != stackbuf) free(buf);
+    if (buf != stackbuf) {
+      if (api->pending(vm)) return PYL_UNDEF;  // on_fail 已释放 buf
+      free(buf);
+    }
     return pair2(api, vm, b, 0);
   }
 }
@@ -631,7 +634,10 @@ static pyl_value f_recvfrom(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
   {
     pyl_value b = buf == stackbuf ? api->new_bytes(vm, buf, (size_t)got)
                                   : new_bytes_protected(api, vm, buf, (size_t)got, free, buf);
-    if (buf != stackbuf) free(buf);
+    if (buf != stackbuf) {
+      if (api->pending(vm)) return PYL_UNDEF;  // on_fail 已释放 buf
+      free(buf);
+    }
     l = api->new_list(vm);
     api->list_push(vm, l, b);
   }

@@ -13,6 +13,14 @@ constexpr uint32_t BI_BASE = 1000000000u;  // 10^9
 // 超大幂/左移护栏：结果位数估算达此限即入口抛 OverflowError——O(n²) 乘法下 2**10**8 量级是小时级假死且紧密循环不可中断
 constexpr uint64_t BI_MAX_BITS = 100000000ull;  // 1e8 bit ≈ 12.5MB / 三千万位十进制
 
+// 单次进制/位转换的工作量预算（≈肢操作数）。bi_to_bits/bits_to_bi 与非常用进制
+// int(str, base) 都是 O(n²) 紧循环，脚本可用超长串/巨大值让单线程 VM 挂起数分钟；
+// 超预算直接报 OverflowError（CPython 对 int<->str 亦有默认位数上限）。
+constexpr uint64_t BI_CONV_OPS_MAX = 500000000ull;
+[[noreturn]] void bi_conv_too_big(VM& vm) {
+  pyl_error(vm, EXC_OVERFLOW, "integer conversion too large (work budget exceeded)");
+}
+
 uint64_t bi_bitlen(uint64_t x) {  // 位长（入口护栏估算用，每次调用一趟 ≤64 迭代）
   uint64_t n = 0;
   while (x) { n++; x >>= 1; }
@@ -538,6 +546,12 @@ BigInt* bi_from_base(VM& vm, int base, const char* digits, uint32_t n) {
   // 其它进制：逐位 r = r*base + d（乘加均在肢上原位）；按位宽预分配总肢数，扩肢为防御分支
   uint32_t bits = 1;
   while (bits < 31 && ((uint32_t)1 << bits) < (uint32_t)base) bits++;
+  {
+    // 工作量 ≈ n 位 × 平均肢数(m≈n·bits/30)/2；超预算报错而不是让单线程 VM 挂死
+    unsigned __int128 work = (unsigned __int128)n *
+                             (((unsigned __int128)bits * n) / 30 + 2) / 2;
+    if (work > BI_CONV_OPS_MAX) bi_conv_too_big(vm);
+  }
   uint32_t cap = (uint32_t)(((uint64_t)n * bits) / 30 + 2);
   BigInt* r = bi_alloc(vm, cap, false);
   r->len = 0;
@@ -807,11 +821,11 @@ Value big_arith(VM& vm, Op op, BigInt* a, BigInt* b) {
 
 namespace {
 // 2^32 肢转换（实现于下方位运算区；右移位截断复用）
-std::vector<uint32_t> bi_to_bits(const BigInt* b);
+std::vector<uint32_t> bi_to_bits(VM& vm, const BigInt* b);
 BigInt* bits_to_bi(VM& vm, const std::vector<uint32_t>& v);
 // 右移位截断：转 2^32 肢丢低位再转回——省 2^n 幂构造与 Knuth D（两段 O(n²) 紧循环 vs 幂 O(M(n)log n)+除法 O(n·m)）
 BigInt* shift_right_bits(VM& vm, const BigInt* a, uint64_t n) {
-  std::vector<uint32_t> bits = bi_to_bits(a);
+  std::vector<uint32_t> bits = bi_to_bits(vm, a);
   CxxGuard<std::vector<uint32_t>> gbits(vm, &bits);  // bi_alloc/bits_to_bi 可 OOM 长跳
   uint64_t drop = n >> 5, rem = n & 31;
   bool dropped_nonzero = false;  // 被丢位是否非零（负数地板修正依据）
@@ -875,10 +889,14 @@ Value big_shift(VM& vm, BigInt* a, int64_t n, bool left) {
 }
 
 // ---------------- 位运算 ----
-// base 10^9 肢无法直接按位运算 → 转 base 2^32 肢计算后转回（转换 O(n²)，可接受）。
+// base 10^9 肢无法直接按位运算 → 转 base 2^32 肢计算后转回（转换 O(n²)）。
 namespace {
 // 幅度 → base 2^32 小端肢。
-std::vector<uint32_t> bi_to_bits(const BigInt* b) {
+std::vector<uint32_t> bi_to_bits(VM& vm, const BigInt* b) {
+  {
+    uint64_t n = b->len;
+    if (n && (n * n * 30) / 64 > BI_CONV_OPS_MAX) bi_conv_too_big(vm);
+  }
   std::vector<uint32_t> out;
   for (uint32_t i = b->len; i-- > 0;) {
     uint64_t carry = b->limbs[i];
@@ -899,6 +917,10 @@ BigInt* bits_to_bi(VM& vm, const std::vector<uint32_t>& v) {
   if (v.empty()) return bi_alloc(vm, 0, false);
   // 容量上界：每 10^9 肢容 log2(10^9)≈29.9 bit——分母取 29 才安全（曾误用 30，6251 肢越界写 23 肢 → 堆损坏静默 abort）
   uint32_t cap = (uint32_t)(v.size() * 32 / 29 + 2);
+  {
+    uint64_t n = v.size();
+    if (n && (n * n * 32) / 58 > BI_CONV_OPS_MAX) bi_conv_too_big(vm);
+  }
   BigInt* r = bi_alloc(vm, cap, false);
   uint32_t len = 0;
   for (uint32_t k = (uint32_t)v.size(); k-- > 0;) {  // MSB-first 竖式
@@ -950,7 +972,7 @@ static Value big_bitwise(VM& vm, Op op, BigInt* a, BigInt* b) {
   if (an) ma = m_of(a);
   if (bn) mb = m_of(b);
   if (!an && !bn) {
-    std::vector<uint32_t> res = u_bits(bi_to_bits(a), bi_to_bits(b),
+    std::vector<uint32_t> res = u_bits(bi_to_bits(vm, a), bi_to_bits(vm, b),
                                        op == OP_BAND ? 0 : op == OP_BOR ? 1 : 2);
     CxxGuard<std::vector<uint32_t>> gres(vm, &res);  // bits_to_bi 可 OOM 长跳
     return bi_canonical(vm, bits_to_bi(vm, res));
@@ -958,16 +980,16 @@ static Value big_bitwise(VM& vm, Op op, BigInt* a, BigInt* b) {
   if (an && bn) {
     // 实证恒等式（CPython 对拍）：x&y = -(ma|mb)-1
     int sel = op == OP_BAND ? 1 : op == OP_BOR ? 0 : 2;  // AND 用 or-bits、OR 用 and-bits
-    std::vector<uint32_t> u = u_bits(bi_to_bits(ma), bi_to_bits(mb), sel);
+    std::vector<uint32_t> u = u_bits(bi_to_bits(vm, ma), bi_to_bits(vm, mb), sel);
     CxxGuard<std::vector<uint32_t>> gu(vm, &u);
     if (op == OP_BXOR) return bi_canonical(vm, bits_to_bi(vm, u));
     return neg_dec(bi_canonical(vm, bits_to_bi(vm, u)));  // -(u)-1
   }
   BigInt* pos = an ? b : a;
   BigInt* m = an ? ma : mb;
-  std::vector<uint32_t> pb = bi_to_bits(pos);
+  std::vector<uint32_t> pb = bi_to_bits(vm, pos);
   CxxGuard<std::vector<uint32_t>> gpb(vm, &pb);
-  std::vector<uint32_t> mbits = bi_to_bits(m);
+  std::vector<uint32_t> mbits = bi_to_bits(vm, m);
   CxxGuard<std::vector<uint32_t>> gmb(vm, &mbits);
   if (op == OP_BAND) {  // pos & neg = pos - uand(pos, m)
     std::vector<uint32_t> u = u_bits(pb, mbits, 0);
@@ -999,7 +1021,7 @@ Value big_bnot(VM& vm, BigInt* a) {
 Str* bi_to_base_str(VM& vm, BigInt* b, int base) {  // base 16/8/2（%x/%o 与 hex/oct/bin）
   if (b->len == 0) return pyl_str_c(vm, "0");
   const char* HEX = PYL_HEX_LC;
-  std::vector<uint32_t> bits = bi_to_bits(b);
+  std::vector<uint32_t> bits = bi_to_bits(vm, b);
   CxxGuard<std::vector<uint32_t>> gbits(vm, &bits);  // 位串可达 len*4 字节；下方 sb 分配可抛异常
   std::string out;
   CxxGuard<std::string> gout(vm, &out);

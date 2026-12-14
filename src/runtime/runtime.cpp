@@ -1497,7 +1497,8 @@ bool natiter_next(VM& vm, Value self, Value* out) {
         case T_TUPLE: { Tuple* T = (Tuple*)o; if (idx >= (int64_t)T->len) return false; *out = T->items[idx]; return true; }
         case T_BYTES: { Bytes* B = (Bytes*)o; if (idx >= (int64_t)B->len) return false; *out = v_int48(B->data[idx]); return true; }
         case T_BYTEARRAY: { ByteArray* A = (ByteArray*)o; if (idx >= (int64_t)A->size) return false; *out = v_int48(A->data[idx]); return true; }
-        default: return false;  // 构造时只放行四种（见 n_reversed）
+        case T_RANGE: { Range* R = (Range*)o; *out = pyl_int(vm, (int64_t)((__int128)R->start + (__int128)R->step * idx)); return true; }
+        default: return false;  // 构造时只放行上述类型（见 n_reversed）
       }
     }
     default: {  // callable iterator：fn == sentinel 即停（== 走 pyl_eq 全语义）
@@ -2848,13 +2849,15 @@ Value n_count_elements(VM& vm, uint32_t args_base, int nargs, Dict*) {  // 非 s
   Value k;
   while (true) {
     if (!ig.next(&k)) break;
+    LocalPin lpk(vm, k);  // dict_get 的用户 __hash__/__eq__ 可搬迁键：后续从槽重取
     Value cur;
     if (dict_get(vm, pm, k, &cur)) {   // 1 次哈希探询
+      Value kk = lpk.get();
       // int 计数快路径：str/int 键不会重入脚本；一次 find 后原地写 entry（通用路径仍需两次
       // 探测——pyl_arith 的用户 __add__ 可能 rehash/删键，不能合并）。
-      bool simple_key = v_is_int(k) || (v_is_ptr(k) && v_ptr(k)->tt == T_STR);
+      bool simple_key = v_is_int(kk) || (v_is_ptr(kk) && v_ptr(kk)->tt == T_STR);
       if (simple_key && v_is_int(cur) && v_int(cur) < INT64_MAX) {
-        int32_t ei = dict_find_index(vm, pm, k);
+        int32_t ei = dict_find_index(vm, pm, kk);
         if (ei >= 0) {
           pm->entries[ei].v = pyl_int(vm, v_int(cur) + 1);
           pm->version++;  // 内容变更：IC 失效
@@ -2863,9 +2866,9 @@ Value n_count_elements(VM& vm, uint32_t args_base, int nargs, Dict*) {  // 非 s
         }
       }
       scope.set(pin, pyl_arith(vm, OP_ADD, cur, v_int48(1)));  // 值可能是任何数（mapping 累计形态）
-      dict_set(vm, pm, k, scope.get(pin));
+      dict_set(vm, pm, lpk.get(), scope.get(pin));
     } else {
-      dict_set(vm, pm, k, v_int48(1));  // 缺失直接放 1（CPython 缓存 fast_int 1 同义）
+      dict_set(vm, pm, lpk.get(), v_int48(1));  // 缺失直接放 1（CPython 缓存 fast_int 1 同义）
     }
   }
   return v_ptrv(pm.get());  // 返回根槽真相：迭代中键的 __hash__/__eq__ 可搬迁该 dict
@@ -2882,6 +2885,19 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
       case T_TUPLE:     len = (int64_t)((Tuple*)o)->len; break;
       case T_BYTES:     len = (int64_t)((Bytes*)o)->len; break;
       case T_BYTEARRAY: len = (int64_t)((ByteArray*)o)->size; break;
+      case T_RANGE: {  // 惰性：不物化（range 元素数可到 2^64；超 int64 才回落物化路径）
+        Range* r = (Range*)o;
+        __int128 span = r->step > 0 ? (__int128)r->stop - r->start
+                                    : (__int128)r->start - r->stop;
+        if (span <= 0) {
+          len = 0;
+        } else {
+          __int128 d = r->step > 0 ? (__int128)r->step : -(__int128)r->step;
+          __int128 cnt = (span + d - 1) / d;
+          if (cnt <= (__int128)INT64_MAX) len = (int64_t)cnt;
+        }
+        break;
+      }
       default: break;
     }
   }
@@ -2908,12 +2924,28 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(l);
 }
 // enumerate：返回**惰性**迭代器，产出与 CPython 同型（(index, value) 元组）。
-static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NARGC(nargs, 1);
   int64_t start = 0;
-  if (nargs >= 2 && !v_as_int64(vm, ARG(1), &start))
+  Value sv = nargs >= 2 ? ARG(1) : VAL_NONE;
+  if (nargs < 2 && kw) {
+    Value kv;
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "start"), &kv)) sv = kv;
+  }
+  if (sv != VAL_NONE && !v_as_int64(vm, sv, &start))
     pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer",
-              pyl_type_name(vm, ARG(1)));
+              pyl_type_name(vm, sv));
+  if (kw) {
+    for (uint32_t i = 0; i < kw->esize; i++) {
+      Value kk = kw->entries[i].k;
+      if (kk == VAL_UNDEF) continue;
+      if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "keywords must be strings");
+      if (!str_eq((Str*)v_ptr(kk), pyl_str_c(vm, "start")))
+        pyl_error(vm, EXC_TYPE, "enumerate() got an unexpected keyword argument '%s'",
+                  ((Str*)v_ptr(kk))->data);
+    }
+  }
   RootScope s(vm);
   Value it = pyl_getiter(vm, ARG(0));
   s.pin(it);  // getiter 可跑用户 __iter__——建 NatIter 前先挂根
@@ -2989,13 +3021,28 @@ static Value n_max(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return minmax_impl(vm, args_base, nargs, kw, true);
 }
 
-static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NARGC(nargs, 1);
   RootScope scope(vm);
   Value it = pyl_getiter(vm, ARG(0)), v;
   LocalPin lpit(vm, it);  // 迭代器跨元素运算重入自动更新
   // acc 必须压在 getiter 之后取：__iter__ 可触发搬迁 GC，之前缓存的 ARG(1) 会成旧地址。
   Value acc = nargs >= 2 ? ARG(1) : v_int48(0);
+  if (nargs < 2 && kw) {
+    Value kv;
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "start"), &kv)) acc = kv;
+  }
+  if (kw) {
+    for (uint32_t i = 0; i < kw->esize; i++) {
+      Value kk = kw->entries[i].k;
+      if (kk == VAL_UNDEF) continue;
+      if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "keywords must be strings");
+      if (!str_eq((Str*)v_ptr(kk), pyl_str_c(vm, "start")))
+        pyl_error(vm, EXC_TYPE, "sum() got an unexpected keyword argument '%s'",
+                  ((Str*)v_ptr(kk))->data);
+    }
+  }
   RootScope::Slot pin_acc = scope.slot(acc);  // 累加器槽：换值不换槽
   int mode = v_is_int(acc) ? 1 : (v_is_double(acc) ? 2 : 0);
   __int128 is = mode == 1 ? v_int(acc) : 0;
@@ -3367,7 +3414,12 @@ static Proto* eval_src_or_fn(VM& vm, Value srcv, bool eval_mode, const char* chu
     Str* src = (Str*)v_ptr(srcv);
     std::string source(src->data, src->len);
     CxxGuard<std::string> gsource(vm, &source);  // pyl_compile 语法错/编译 OOM 走抛异常
-    if (eval_mode) source = "return (" + source + ")";
+    if (eval_mode) {
+      // 行尾注释需要换行才能不吞右括号；无注释时保持原单行包裹（错误行号/文案与旧golden一致）。
+      const bool tail_comment = !source.empty() && source.back() != '\n' &&
+                                source.find('#') != std::string::npos;
+      source = "return (" + source + (tail_comment ? "\n)" : ")");
+    }
     return pyl_compile(vm, source.data(), (uint32_t)source.size(), chunk, "__main__");
   }
   if (v_is_ptr(srcv) && v_ptr(srcv)->tt == T_FUNCTION) {
@@ -3477,10 +3529,15 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Str* enc_name = nullptr;
   Str* errs_name = nullptr;
   Str* mode_s = pyl_str_c(vm, "r");
-  if (nargs >= 2) {
-    if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
+  Value modev = nargs >= 2 ? ARG(1) : VAL_NONE;
+  if (nargs < 2 && kw) {
+    Value mkv;
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "mode"), &mkv)) modev = mkv;
+  }
+  if (modev != VAL_NONE) {
+    if (!(v_is_ptr(modev) && v_ptr(modev)->tt == T_STR))
       pyl_error(vm, EXC_TYPE, "open() mode must be str");
-    Str* m = (Str*)v_ptr(ARG(1));
+    Str* m = (Str*)v_ptr(modev);
     mode_s = m;
     int has_r = 0, has_w = 0, has_a = 0, has_x = 0, has_plus = 0, has_b = 0, has_t = 0;
     unsigned seen = 0;
@@ -3554,6 +3611,19 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     }
     if (dict_get_str(vm, kw, pyl_str_c(vm, "opener"), &enc) && !v_is_none(enc))
       pyl_error(vm, EXC_TYPE, "opener is not supported");
+    // 未知关键字不得静默：CPython 对拼写错误报 TypeError。
+    for (uint32_t i = 0; i < kw->esize; i++) {
+      Value kk = kw->entries[i].k;
+      if (kk == VAL_UNDEF) continue;
+      if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "keywords must be strings");
+      Str* kn = (Str*)v_ptr(kk);
+      if (!(str_eq(kn, pyl_str_c(vm, "mode")) || str_eq(kn, pyl_str_c(vm, "buffering")) ||
+            str_eq(kn, pyl_str_c(vm, "encoding")) || str_eq(kn, pyl_str_c(vm, "errors")) ||
+            str_eq(kn, pyl_str_c(vm, "newline")) || str_eq(kn, pyl_str_c(vm, "closefd")) ||
+            str_eq(kn, pyl_str_c(vm, "opener"))))
+        pyl_error(vm, EXC_TYPE, "open() got an unexpected keyword argument '%s'", kn->data);
+    }
   }
   bool binary = strchr(mode_c, 'b') != nullptr;
   bool writable = strchr(mode_c, 'w') != nullptr || strchr(mode_c, 'a') != nullptr ||
