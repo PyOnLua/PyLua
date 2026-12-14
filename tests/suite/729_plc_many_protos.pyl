@@ -1,0 +1,32 @@
+# 729: 超过 4096 个嵌套 proto 的模块能从 .plc 缓存载入（M-35；上限与编译期 65535 对齐）。
+import os
+import sys
+import tempfile
+import shutil
+
+d = tempfile.mkdtemp(prefix="plc729_")
+n = 4200
+src = os.path.join(d, "m729.py")
+plc = os.path.join(d, "m729.plc")
+try:
+    f = open(src, "w")
+    f.write("VALUE = %d\n" % n)
+    for i in range(n):
+        f.write("def f%d():\n    return %d\n" % (i, i))
+    f.close()
+    sys.path.insert(0, d)
+    try:
+        import m729
+        assert m729.VALUE == n and m729.f4199() == 4199, "first import"
+        assert os.path.isfile(plc), "plc written"
+        # 藏起源码：第二次导入只能走 .plc（旧 4096 上限会在这里失败）
+        os.rename(src, src + ".bak")
+        sys.modules.pop("m729", None)
+        import m729
+        assert m729.VALUE == n and m729.f4199() == 4199, "plc reload"
+        print("plc many protos ok")
+    finally:
+        sys.modules.pop("m729", None)
+        sys.path.remove(d)
+finally:
+    shutil.rmtree(d, ignore_errors=True)

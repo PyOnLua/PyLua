@@ -4,6 +4,7 @@
 #include "../core/fs_path.h"
 #include <atomic>
 #include <chrono>
+#include <new>
 #include <vector>
 #include <string>
 #include <ctime>
@@ -98,6 +99,15 @@ struct Reader {
   const uint8_t* p;
   size_t n, pos = 0;
   bool bad = false;
+  // 反序列化分配预算（字节）：每字节 tag 可膨胀成约 72 字节的临时 KEnt/数组，
+  // crafted 缓存按输入长度线性放大即可要求数 GiB。所有按声明计数分配的临时容器
+  // 先从此预算扣费，超支即按"坏缓存"拒收（r.bad），避免 malloc 失败前的大块占用。
+  uint64_t budget = 0;
+  bool charge(uint64_t n) {
+    if (n > budget) { bad = true; return false; }
+    budget -= n;
+    return true;
+  }
   size_t rem() const { return pos <= n ? n - pos : 0; }
   uint8_t r8() { return pos < n ? p[pos++] : (bad = true, 0); }
   uint32_t r32() {
@@ -370,12 +380,15 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   if (r.bad) return nullptr;
   uint32_t ncode = r.r32();
   if (r.bad || ncode > 16 * 1024 * 1024 || (size_t)ncode * 8 > r.rem()) return nullptr;
+  if (!r.charge((uint64_t)ncode * 8 + 64)) return nullptr;  // code+lines 两份 4B/指令
   std::vector<uint32_t> code(ncode), lines(ncode);
   CxxGuard<std::vector<uint32_t>> gcode(vm, &code), glines(vm, &lines);
   for (uint32_t i = 0; i < ncode && !r.bad; i++) code[i] = r.r32();
   for (uint32_t i = 0; i < ncode && !r.bad; i++) lines[i] = r.r32();
   uint32_t nk = r.r32();
   if (r.bad || nk > 0x1FFFF || nk > r.rem()) return nullptr;
+  // KEnt 约 72B（tag/u64/两个容器），而输入每项至少 1 字节 tag——按 72B/项预扣
+  if (!r.charge((uint64_t)nk * 72 + 64)) return nullptr;
   struct KEnt { uint8_t tag; uint64_t u; std::string s; std::vector<uint32_t> bi; };
   std::vector<KEnt> ks(nk);
   CxxGuard<std::vector<KEnt>> gks(vm, &ks);
@@ -412,7 +425,10 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   }
   // 嵌套 Proto（流式顺序：先于 upvals）
   uint32_t nprotos = r.r32();
-  if (r.bad || nprotos > 4096 || nprotos > r.rem()) return nullptr;
+  // 与编译器上限对齐（codegen: protos.size() > 0xFFFF 才拒绝；nprotos 为 uint16）——
+  // 4096 会让 4097–65535 个 def/class 的模块永远无法载入自己的缓存。
+  if (r.bad || nprotos > 0xFFFF || nprotos > r.rem()) return nullptr;
+  if (!r.charge((uint64_t)nprotos * 256)) return nullptr;  // Proto 结构 + 数组项
   std::vector<Proto*> children;
   CxxGuard<std::vector<Proto*>> gchildren(vm, &children);
   for (uint32_t i = 0; i < nprotos && !r.bad; i++) {
@@ -423,6 +439,7 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   // upvalue 描述符（临时）
   uint32_t nup = r.r32();
   if (r.bad || nup > 255 || (size_t)nup * 3 > r.rem()) return nullptr;
+  if (!r.charge((uint64_t)nup * 16)) return nullptr;
   struct UEnt { Str* name; uint8_t instack, idx; };
   std::vector<UEnt> us(nup);
   CxxGuard<std::vector<UEnt>> gus(vm, &us);
@@ -435,6 +452,7 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   // 参数名（临时）
   uint32_t npn = r.r32();
   if (r.bad || npn > 255 || npn > r.rem()) return nullptr;
+  if (!r.charge((uint64_t)npn * 8)) return nullptr;
   std::vector<Str*> pns(npn, nullptr);
   CxxGuard<std::vector<Str*>> gpns(vm, &pns);
   for (uint32_t i = 0; i < npn && !r.bad; i++) {
@@ -443,7 +461,8 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   }
   // 异常表（临时）
   uint32_t ntry = r.r32();
-  if (r.bad || ntry > 4096 || (size_t)ntry * 13 > r.rem()) return nullptr;
+  if (r.bad || ntry > 0xFFFF || (size_t)ntry * 13 > r.rem()) return nullptr;
+  if (!r.charge((uint64_t)ntry * 16)) return nullptr;
   std::vector<TryBlock> tbs(ntry);
   CxxGuard<std::vector<TryBlock>> gtbs(vm, &tbs);
   for (uint32_t i = 0; i < ntry && !r.bad; i++) {
@@ -464,6 +483,7 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   if (!r.bad) {  // 仅关键字形参名
     nkwo = r.r32();
     if (r.bad || nkwo > 250 || nkwo > r.rem()) return nullptr;
+    if (!r.charge((uint64_t)nkwo * 8)) return nullptr;
     kwos.resize(nkwo, nullptr);
     for (uint32_t i = 0; i < nkwo && !r.bad; i++) {
       kwos[i] = rstr_opt(vm, r);
@@ -494,6 +514,7 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   if (!r.bad) {
     nvn = r.r32();
     if (r.bad || nvn > 65535 || nvn > r.rem()) return nullptr;
+    if (!r.charge((uint64_t)nvn * 8)) return nullptr;
     vns.resize(nvn, nullptr);
     for (uint32_t i = 0; i < nvn && !r.bad; i++) {
       vns[i] = rstr_opt(vm, r);
@@ -501,6 +522,7 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
     }
     nlv = r.r32();
     if (r.bad || nlv > 65535 || (size_t)nlv * 13 > r.rem()) return nullptr;
+    if (!r.charge((uint64_t)nlv * 24)) return nullptr;
     lvs.resize(nlv);
     for (uint32_t i = 0; i < nlv && !r.bad; i++) {
       uint32_t ni = r.r32();
@@ -756,6 +778,10 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
   Proto* p = nullptr;
   if (body_ok) {
     Reader r{body.data(), body.size(), 0, false};
+    // 预算：正常缓存的最坏放大≈8×（int 常量 9B 输入 / 72B KEnt），留 24× 余量并设 1GiB 上限；
+    // 超支按坏缓存拒收（调用方重编译），不再出现"64MB 缓存要求数 GiB"的分配。
+    uint64_t budget = (uint64_t)body.size() * 24 + 8 * 1024 * 1024;
+    r.budget = budget > 1024ull * 1024 * 1024 ? 1024ull * 1024 * 1024 : budget;
     p = deser_proto(vm, r);
   }
   vm.recover = dz_saved;
@@ -768,6 +794,15 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
     vm.recover = dz_saved;
     vm.gc.freeze--;
     throw;
+  } catch (const std::bad_alloc&) {
+    // crafted 缓存仍可能在预算内触发真实 malloc 失败：按"坏缓存"降级（返回 nullptr →
+    // 调用方重编译覆写），不能把 bad_alloc 原样穿过 import/prelude 的装载路径。
+    pyl_gc_pause_land(vm, pause_d0);
+    pyl_sb_cleanup(vm, &dz_jb);
+    pyl_cxx_cleanup(vm, &dz_jb);
+    vm.recover = dz_saved;
+    vm.gc.freeze--;
+    return nullptr;
   } catch (...) {
     // std::bad_alloc 等非 PylThrown 异常：同样必须收口，否则 vm.recover 悬垂、
     // gc.freeze 永久 +1（此后 GC 全跳过）。
