@@ -542,7 +542,7 @@ void ImmixSpace::sweep(Heap& heap) {
           auto* obj = reinterpret_cast<GCObject*>(reinterpret_cast<uint8_t*>(b) + off);
           obj->marked &= static_cast<uint16_t>(
               ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_REMEMBERED |
-                OBJ_COPY_PROMOTE | OBJ_EPOCH_MASK));
+                OBJ_EPOCH_MASK));
           obj->marked |= heap.current_white();
           live_bytes_ += obj->size;
         }
@@ -592,7 +592,7 @@ void ImmixSpace::sweep(Heap& heap) {
         live_bytes_ += obj->size;
         obj->marked &= static_cast<uint16_t>(
             ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_REMEMBERED |
-              OBJ_COPY_PROMOTE | OBJ_EPOCH_MASK));
+              OBJ_EPOCH_MASK));
         obj->marked |= heap.current_white();
         // 每存活一轮年龄 +1 级（封顶 3）：Heap::evacuate 按 promote_after_minors 读取。
         {
@@ -710,7 +710,7 @@ void ImmixSpace::clear_marks(uint8_t white) noexcept {
         auto* obj = reinterpret_cast<GCObject*>(reinterpret_cast<uint8_t*>(b) + off);
         obj->marked &= static_cast<uint16_t>(
             ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_REMEMBERED |
-              OBJ_COPY_PROMOTE | OBJ_EPOCH_MASK));
+              OBJ_EPOCH_MASK));
         obj->marked |= white;
       }
     }

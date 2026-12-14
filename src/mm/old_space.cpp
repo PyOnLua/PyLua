@@ -95,7 +95,7 @@ bool OldSpace::sweep_step(Heap& heap, size_t budget_bytes) {
       // 清位会把清扫窗口内新登记的老→幼边丢掉。
       obj->marked &= static_cast<uint16_t>(
           ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED |
-            OBJ_COPY_PROMOTE | OBJ_EPOCH_MASK | OBJ_OLD));
+            OBJ_EPOCH_MASK | OBJ_OLD));
       obj->marked |= static_cast<uint16_t>(heap.current_white() | OBJ_OLD | OBJ_AGE_OLD);
       obj->next = head_;
       head_ = obj;

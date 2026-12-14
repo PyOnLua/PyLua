@@ -171,6 +171,13 @@ static_assert(sizeof(TypeTag) == 1, "TypeTag 必须是单字节（与 GCObject::
 // 插件身份键在首次使用时分配，IC 键改用对象地址+搬迁代际。tt 是 TypeTag。
 
 struct Str       { GCObject h; uint32_t hash; uint32_t len; char data[]; };
+// str 码点位置侧表条目（_enable_side_table 显式启用；per-VM 开放寻址表，非 GC 根）
+struct StrPosEnt {
+  Str* s;          // 键：T_STR 不搬迁，地址在存活期内稳定
+  uint64_t uid;    // 建表时的 gc_obj_uid；APICHECK/地址复用防御
+  uint32_t cplen;  // 码点数 == len(s)
+  uint32_t* offs;  // cplen+1 个字节偏移；offs[0]==0，offs[cplen]==s->len
+};
 // 字节串：Str 同型布局（无 NUL 终止）。
 struct Bytes     { GCObject h; uint32_t hash; uint32_t len; char data[]; };
 struct Int64     { GCObject h; int64_t v; };
@@ -639,7 +646,7 @@ struct ProtoMon {
 // 引擎沿用的 GC_* 名字是 OBJ_* 的别名。位义：
 //   0-1 color（WHITE0/WHITE1/GRAY/BLACK）  2-3 age  4 OLD  5 INTERNED
 //   6 FINALIZABLE  7 FINALIZED  8 REMEMBERED  9 HASH_OK  10 ASCII
-//   11 FORWARDED  12 COPY_PROMOTE  13 PINNED  14-15 EPOCH
+//   11 FORWARDED  12 STR_SIDE（str 侧表，持久）  13 PINNED  14-15 EPOCH
 constexpr uint16_t GC_COLOR_MASK = mm::OBJ_COLOR_MASK;
 constexpr uint16_t GC_WHITE0 = mm::OBJ_WHITE0;
 constexpr uint16_t GC_WHITE1 = mm::OBJ_WHITE1;
@@ -657,7 +664,7 @@ constexpr uint16_t GC_REMEMBERED = mm::OBJ_REMEMBERED;
 constexpr uint16_t GC_HASH_OK = mm::OBJ_HASH_OK;
 constexpr uint16_t GC_ASCII = mm::OBJ_ASCII;
 constexpr uint16_t GC_FORWARDED = mm::OBJ_FORWARDED;
-constexpr uint16_t GC_COPY_PROMOTE = mm::OBJ_COPY_PROMOTE;
+constexpr uint16_t GC_STR_SIDE = mm::OBJ_STR_SIDE;
 constexpr uint16_t GC_PINNED = mm::OBJ_PINNED;
 constexpr uint16_t GC_EPOCH_SHIFT = mm::OBJ_EPOCH_SHIFT;
 constexpr uint16_t GC_EPOCH_MASK = mm::OBJ_EPOCH_MASK;
@@ -963,6 +970,13 @@ struct VM {
   // 与 small_cp_strs 同型；pyl_str_new 与 pyl_str_raw 两个创建入口都查此表，避免非规范副本。
   Str* small_char_strs[128];
   uint32_t small_char_strs_hi;
+  // str 码点位置侧表（_enable_side_table 显式启用；表本身与 offs 均经 alloc_fn）。
+  // 非 GC 根：条目在 Str 死亡时由 gc_note_dead 删除；vm_destroy 整体清空。
+  StrPosEnt* str_pos;        // 开放寻址表；nullptr=未分配
+  uint32_t str_pos_cap;      // 2 的幂；0=空
+  uint32_t str_pos_n;        // 活条目数
+  uint32_t str_pos_tomb;     // 墓碑数
+  size_t   str_pos_bytes;    // 所有活条目 offs 数组字节数（payload 记账/统计）
 };
 
 // ---- 核心 API（对象构造 / 值语义） ----
@@ -1134,6 +1148,14 @@ Str*  pyl_str_fmt(VM& vm, const char* fmt, ...) __attribute__((format(printf, 2,
 // 码点计数 / 码点下标→字节偏移。
 uint32_t pyl_str_cplen(Str* s);
 uint32_t pyl_str_cp_to_byte(Str* s, uint32_t cps);
+// str 码点位置侧表（_enable_side_table 显式 opt-in；非 ASCII 且 len >= 64 才建表）
+constexpr uint32_t STR_POS_MIN_BYTES = 64;
+bool   pyl_str_pos_enable(VM& vm, Str* s);       // 幂等；失败抛 MemoryError 不置位
+void   pyl_str_pos_erase(VM& vm, Str* s);        // 死亡删除；不分配、不抛错
+void   pyl_str_pos_clear(VM& vm);                // vm_destroy 整体清空
+const uint32_t* pyl_str_pos_offsets(VM& vm, Str* s);  // 未启用/未找到返回 nullptr
+uint32_t pyl_str_cplen_vm(VM& vm, Str* s);       // 热路径码点计数（启用走侧表，否则慢路径）
+void   pyl_str_pos_check(VM& vm);                // APICHECK 不变式校验（release 空操作）
 // ---------------- u32str ----
 // UTF-32 码点串：与 str 文本等价（同文本 == / hash 一致），str(u)·u32str(s) 互转
 inline bool v_is_u32str(Value v) { return v_is_ptr(v) && v_ptr(v)->tt == T_U32STR; }

@@ -3792,6 +3792,15 @@ static Value m_str_byte_len(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_int(vm, (int64_t)s->len);
 }
 
+// 扩展方法：为该字符串启用码点位置侧表（引擎专有，显式 opt-in）
+static Value m_str_enable_side_table(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base;
+  if (nargs != 1)
+    pyl_error(vm, EXC_TYPE, "_enable_side_table() takes no arguments (%d given)", nargs - 1);
+  Str* s = as_str(vm, MSELF, "_enable_side_table");
+  return pyl_str_pos_enable(vm, s) ? VAL_TRUE : VAL_FALSE;
+}
+
 void rt_register_methods(VM& vm) {
   reg_method(vm, PK_STR, "upper", m_str_upper);
   reg_method(vm, PK_STR, "lower", m_str_lower);
@@ -3831,6 +3840,7 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_STR, "istitle", m_str_istitle);
   reg_method(vm, PK_STR, "format", m_str_format);
   reg_method(vm, PK_STR, "byte_len", m_str_byte_len);  // 扩展：UTF-8 字节数（= s->len）
+  reg_method(vm, PK_STR, "_enable_side_table", m_str_enable_side_table);  // 扩展：幂等启用码点位置侧表
 
   reg_method(vm, PK_LIST, "append", m_list_append);
   reg_method(vm, PK_LIST, "extend", m_list_extend);

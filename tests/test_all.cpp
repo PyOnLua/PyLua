@@ -3929,6 +3929,91 @@ static void test_str_slice_bounds() {
   vm_destroy(vm);
 }
 
+static void test_str_side_table() {
+  mark("[str-side-table] enter\n");
+  CHECK(sizeof(GCObject) == 16);
+  CHECK(offsetof(GCObject, tt) == 12);
+  CHECK(offsetof(GCObject, flags) == 13);
+  CHECK(offsetof(GCObject, marked) == 14);
+  CHECK(sizeof(Str) == 24);
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  auto make_utf8 = [&](int n_cp) {
+    std::string out;
+    for (int i = 0; i < n_cp; i++) out += "\xE4\xB8\xAD";  // 中：3B/码点
+    return pyl_str_new(vm, out.data(), (uint32_t)out.size(), false);
+  };
+  Str* ascii70 = pyl_str_new(vm, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                             70, false);
+  Str* short_s = make_utf8(10);  // 30B < 64
+  Str* s = make_utf8(30);        // 90B / 30 码点
+  CHECK(!pyl_str_pos_enable(vm, ascii70));
+  CHECK(!pyl_str_pos_enable(vm, short_s));
+  CHECK((s->h.marked & GC_STR_SIDE) == 0);
+  CHECK(pyl_str_pos_enable(vm, s));
+  CHECK((s->h.marked & GC_STR_SIDE) != 0);
+  CHECK(vm.str_pos_n == 1);
+  const size_t bytes0 = vm.str_pos_bytes;
+  CHECK(bytes0 == (size_t)(30 + 1) * sizeof(uint32_t));
+  CHECK(pyl_str_pos_enable(vm, s));  // 幂等
+  CHECK(vm.str_pos_n == 1 && vm.str_pos_bytes == bytes0);
+  CHECK(pyl_str_cplen_vm(vm, s) == 30);
+  const uint32_t* offs = pyl_str_pos_offsets(vm, s);
+  CHECK(offs != nullptr);
+  CHECK(offs[0] == 0 && offs[30] == s->len);
+  for (uint32_t i = 0; i <= 30; i++) CHECK(offs[i] == i * 3);
+
+  // 64 字节阈值边界（2B/码点构造 63/64/65 字节）
+  std::string b63, b64, b65;
+  for (int i = 0; i < 31; i++) b63 += "\xC3\xA9";
+  b63 += "a";  // 63B
+  for (int i = 0; i < 32; i++) b64 += "\xC3\xA9";  // 64B
+  b65 = b64 + "a";  // 65B
+  Str* s63 = pyl_str_new(vm, b63.data(), (uint32_t)b63.size(), false);
+  Str* s64 = pyl_str_new(vm, b64.data(), (uint32_t)b64.size(), false);
+  Str* s65 = pyl_str_new(vm, b65.data(), (uint32_t)b65.size(), false);
+  CHECK(!pyl_str_pos_enable(vm, s63));
+  CHECK(pyl_str_pos_enable(vm, s64));
+  CHECK(pyl_str_pos_enable(vm, s65));
+
+  // 存活串跨 full GC：置位与侧表条目保留；未扎根的启用串死亡时条目被删
+  uint32_t pin_s = gc_pin(vm, v_ptrv(s));
+  gc_full(vm);
+  CHECK((s->h.marked & GC_STR_SIDE) != 0);
+  CHECK(pyl_str_cplen_vm(vm, s) == 30);
+  CHECK(pyl_str_pos_offsets(vm, s) != nullptr);
+  CHECK(vm.str_pos_n == 1);
+  CHECK(vm.str_pos_bytes == bytes0);
+  gc_unpin(vm, pin_s);
+  gc_full(vm);
+  CHECK(vm.str_pos_n == 0);
+  CHECK(vm.str_pos_bytes == 0);
+
+  // 地址复用：创建→启用→丢弃→GC，重复 100 次后表/字节计数归零
+  for (int i = 0; i < 100; i++) {
+    Str* t = make_utf8(30 + (i % 5));
+    CHECK(pyl_str_pos_enable(vm, t));
+    CHECK((t->h.marked & GC_STR_SIDE) != 0);
+    gc_full(vm);
+    CHECK(vm.str_pos_n == 0);
+    CHECK(vm.str_pos_bytes == 0);
+  }
+
+  // 非法 UTF-8：按 utf8_decode 口径（0xF5.. 每字节一个替换码点，adv=1）
+  std::string bad;
+  for (int i = 0; i < 70; i++) bad += "\xF5";
+  Str* inv = pyl_str_new(vm, bad.data(), (uint32_t)bad.size(), false);
+  CHECK((inv->h.marked & GC_ASCII) == 0);
+  CHECK(pyl_str_pos_enable(vm, inv));
+  CHECK(pyl_str_cplen_vm(vm, inv) == 70);
+  const uint32_t* io = pyl_str_pos_offsets(vm, inv);
+  CHECK(io != nullptr && io[0] == 0 && io[1] == 1 && io[70] == 70);
+  pyl_str_pos_check(vm);
+
+  vm_destroy(vmp);
+  mark("[str-side-table] done\n");
+}
+
 // 本轮修复回归（C-1/2/4/5/10/18：memoryview 比较/切片、数组切片与重入、多维视图哈希、ctypes 越界）
 static void test_regress_memory() {
   mark("[rg-mem] enter\n");
@@ -5388,6 +5473,7 @@ int main(int argc, char** argv) {
     {"rid_attr_names", test_rid_attr_names},
     {"str_fastsearch", test_str_fastsearch},
     {"str_slice_bounds", test_str_slice_bounds},
+    {"str_side_table", test_str_side_table},
     {"regress_memory", test_regress_memory},
     {"regress_control", test_regress_control},
     {"regress_runtime", test_regress_runtime},

@@ -95,7 +95,7 @@ static uint32_t utf8_decode(const char* p, const char* end, uint32_t* adv) {
   *adv = need;
   return cp;
 }
-static uint32_t str_cplen(Str* s) {
+static uint32_t str_cplen_slow(Str* s) {
   if (s->h.marked & GC_ASCII) return s->len;  // 建串时已判位：全 ASCII → 字节数==码点数
   // ASCII 快路径：无高位字节时字节数即码点数（常见热点）
   uint32_t n = s->len;
@@ -115,6 +115,279 @@ slow:
     }
     return cnt;
   }
+}
+
+// ---------------- str 码点位置侧表（_enable_side_table 显式 opt-in） ----------------
+// 开放寻址表（键 = Str*；空 = nullptr，墓碑 = (Str*)1），模式同 gc uid 侧表。
+// 非 GC 根：条目在 Str 死亡时由 gc_note_dead -> pyl_str_pos_erase 删除；
+// 表与 offs 都经 vm.alloc_fn 分配；offs 计入 vm.gc.payload_bytes。
+static constexpr uintptr_t STR_POS_TOMB = 1;
+static inline uint64_t str_pos_hash(const Str* s) {
+  uint64_t h = (uint64_t)((uintptr_t)s >> 4) * 0x9E3779B97F4A7C15ull;
+  h ^= h >> 29;
+  return h;
+}
+static inline size_t str_pos_offs_bytes(uint32_t cplen) {
+  return ((size_t)cplen + 1) * sizeof(uint32_t);
+}
+static StrPosEnt* str_pos_slot(VM& vm, Str* s, bool* found) {
+  *found = false;
+  if (!vm.str_pos || !vm.str_pos_cap) return nullptr;
+  const uint32_t cap = vm.str_pos_cap;
+  if ((cap & (cap - 1u)) != 0 || cap > (1u << 28)) return nullptr;
+  const uint32_t mask = cap - 1;
+  uint32_t i = (uint32_t)(str_pos_hash(s) & mask);
+  StrPosEnt* tomb = nullptr;
+  for (uint32_t steps = 0; steps < cap; steps++) {
+    StrPosEnt* e = &vm.str_pos[i];
+    if (!e->s) return tomb ? tomb : e;
+    if ((uintptr_t)e->s == STR_POS_TOMB) {
+      if (!tomb) tomb = e;
+    } else if (e->s == s) {
+      *found = true;
+      return e;
+    }
+    i = (i + 1) & mask;
+  }
+  *found = false;
+  return tomb;
+}
+__attribute__((noinline)) static bool str_pos_rehash_to(VM& vm, uint32_t ncap) {
+  StrPosEnt* ne = (StrPosEnt*)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
+                                          (size_t)ncap * sizeof(StrPosEnt));
+  if (!ne) return false;
+  memset(ne, 0, (size_t)ncap * sizeof(StrPosEnt));
+  const uint32_t mask = ncap - 1;
+  for (uint32_t i = 0; i < vm.str_pos_cap; i++) {
+    StrPosEnt& old = vm.str_pos[i];
+    if (!old.s || (uintptr_t)old.s == STR_POS_TOMB) continue;
+    uint32_t j = (uint32_t)(str_pos_hash(old.s) & mask);
+    while (ne[j].s) j = (j + 1) & mask;
+    ne[j] = old;
+  }
+  if (vm.str_pos) {
+    vm.alloc_fn(vm.alloc_ud, vm.str_pos,
+                (size_t)vm.str_pos_cap * sizeof(StrPosEnt), 0);
+  }
+  vm.str_pos = ne;
+  vm.str_pos_cap = ncap;
+  vm.str_pos_tomb = 0;
+  return true;
+}
+// 预留 1 个可插入槽，保证插入阶段不分配、不失败。
+static bool str_pos_make_room(VM& vm, uint32_t add) {
+  const uint64_t used = (uint64_t)vm.str_pos_n + vm.str_pos_tomb + add;
+  if (vm.str_pos_cap && used * 2 <= (uint64_t)vm.str_pos_cap) return true;
+  const uint64_t live = (uint64_t)vm.str_pos_n + add;
+  if (vm.str_pos_cap && vm.str_pos_tomb && live * 2 <= (uint64_t)vm.str_pos_cap)
+    return str_pos_rehash_to(vm, vm.str_pos_cap);  // 墓碑主导：同容量重哈希
+  uint32_t ncap = vm.str_pos_cap ? vm.str_pos_cap : 64;
+  while (live * 2 > (uint64_t)ncap) {
+    if (ncap >= 0x40000000u) return false;
+    ncap *= 2;
+  }
+  if (ncap >= 0x40000000u && live * 2 > (uint64_t)ncap) return false;
+  return str_pos_rehash_to(vm, ncap);
+}
+static bool str_pos_insert(VM& vm, Str* s, uint64_t uid, uint32_t cplen, uint32_t* offs) {
+  bool found = false;
+  StrPosEnt* e = str_pos_slot(vm, s, &found);
+  if (!e) {
+    vm.alloc_fn(vm.alloc_ud, offs, str_pos_offs_bytes(cplen), 0);
+    return false;
+  }
+  if (found) {
+    // 同地址旧条目（理论上死亡时已删；防御地址复用残留）：释放旧 offs 后替换
+    if (e->offs) {
+      const size_t oldb = str_pos_offs_bytes(e->cplen);
+      gc_payload_sub(vm, oldb);
+      if (vm.str_pos_bytes >= oldb) vm.str_pos_bytes -= oldb; else vm.str_pos_bytes = 0;
+      vm.alloc_fn(vm.alloc_ud, e->offs, oldb, 0);
+    }
+    e->uid = uid;
+    e->cplen = cplen;
+    e->offs = offs;
+    return true;
+  }
+  if ((uintptr_t)e->s == STR_POS_TOMB) vm.str_pos_tomb--;
+  e->s = s;
+  e->uid = uid;
+  e->cplen = cplen;
+  e->offs = offs;
+  vm.str_pos_n++;
+  return true;
+}
+
+bool pyl_str_pos_enable(VM& vm, Str* s) {
+  if (!s) return false;
+  if (s->h.marked & GC_STR_SIDE) return true;  // 幂等
+  if (s->h.marked & GC_ASCII) return false;
+  if (s->len < STR_POS_MIN_BYTES) return false;
+  if (str_bytes_are_ascii(s->data, s->len)) return false;
+
+  const uint32_t cplen = str_cplen_slow(s);
+  const size_t bytes = str_pos_offs_bytes(cplen);
+  if (bytes / sizeof(uint32_t) != (size_t)cplen + 1) {
+    vm.gc.oom_pending = 1;
+    pyl_throw_oom(vm, bytes);
+  }
+  const uint64_t uid = gc_obj_uid(vm, (GCObject*)s);
+  if (!str_pos_make_room(vm, 1)) {
+    vm.gc.oom_pending = 1;
+    pyl_throw_oom(vm, sizeof(StrPosEnt));
+  }
+  uint32_t* offs = (uint32_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, bytes);
+  if (!offs) {
+    vm.gc.oom_pending = 1;
+    pyl_throw_oom(vm, bytes);
+  }
+  const char* p = s->data;
+  const char* end = s->data + s->len;
+  for (uint32_t i = 0; i < cplen; i++) {
+    offs[i] = (uint32_t)(p - s->data);
+    uint32_t adv;
+    utf8_decode(p, end, &adv);
+    p += adv;
+  }
+  offs[cplen] = s->len;
+  if (!str_pos_insert(vm, s, uid, cplen, offs)) {
+    vm.gc.oom_pending = 1;
+    pyl_throw_oom(vm, bytes);  // insert 内部已释放 offs；不置位
+  }
+  s->h.marked |= GC_STR_SIDE;
+  gc_payload_add(vm, bytes);
+  vm.str_pos_bytes += bytes;
+  return true;
+}
+
+void pyl_str_pos_erase(VM& vm, Str* s) {
+  if (!vm.str_pos || !vm.str_pos_cap || !s) return;
+  bool found = false;
+  StrPosEnt* e = str_pos_slot(vm, s, &found);
+  if (!found || !e) return;
+  if (e->offs) {
+    const size_t bytes = str_pos_offs_bytes(e->cplen);
+    gc_payload_sub(vm, bytes);
+    if (vm.str_pos_bytes >= bytes) vm.str_pos_bytes -= bytes; else vm.str_pos_bytes = 0;
+    vm.alloc_fn(vm.alloc_ud, e->offs, bytes, 0);
+    e->offs = nullptr;
+  }
+  e->s = (Str*)STR_POS_TOMB;
+  e->uid = 0;
+  e->cplen = 0;
+  if (vm.str_pos_n) vm.str_pos_n--;
+  vm.str_pos_tomb++;
+}
+
+void pyl_str_pos_clear(VM& vm) {
+  if (vm.str_pos) {
+    for (uint32_t i = 0; i < vm.str_pos_cap; i++) {
+      StrPosEnt& e = vm.str_pos[i];
+      if (!e.s || (uintptr_t)e.s == STR_POS_TOMB) continue;
+      if (e.offs) {
+        const size_t bytes = str_pos_offs_bytes(e.cplen);
+        gc_payload_sub(vm, bytes);
+        vm.alloc_fn(vm.alloc_ud, e.offs, bytes, 0);
+        e.offs = nullptr;
+      }
+    }
+    vm.alloc_fn(vm.alloc_ud, vm.str_pos,
+                (size_t)vm.str_pos_cap * sizeof(StrPosEnt), 0);
+  }
+  vm.str_pos = nullptr;
+  vm.str_pos_cap = 0;
+  vm.str_pos_n = 0;
+  vm.str_pos_tomb = 0;
+  vm.str_pos_bytes = 0;
+}
+
+const uint32_t* pyl_str_pos_offsets(VM& vm, Str* s) {
+  if (!s || !(s->h.marked & GC_STR_SIDE)) return nullptr;
+  bool found = false;
+  StrPosEnt* e = str_pos_slot(vm, s, &found);
+  return (found && e) ? e->offs : nullptr;
+}
+
+uint32_t pyl_str_cplen_vm(VM& vm, Str* s) {
+  if (!(s->h.marked & GC_STR_SIDE)) return str_cplen_slow(s);
+  bool found = false;
+  StrPosEnt* e = str_pos_slot(vm, s, &found);
+  if (found && e) return e->cplen;
+#ifdef PYLUA_APICHECK
+  fprintf(stderr, "[apicheck] str_pos: GC_STR_SIDE set but entry missing for %p\n", (void*)s);
+  abort();
+#endif
+  return str_cplen_slow(s);  // release 防御性回退
+}
+
+void pyl_str_pos_check(VM& vm) {
+#ifdef PYLUA_APICHECK
+  auto fail = [](const char* what, const void* p) {
+    fprintf(stderr, "[apicheck] str_pos check failed: %s (%p)\n", what, p);
+    abort();
+  };
+  const uint32_t cap = vm.str_pos_cap;
+  if (!cap) {
+    if (vm.str_pos || vm.str_pos_n || vm.str_pos_tomb || vm.str_pos_bytes)
+      fail("empty table with nonzero state", nullptr);
+    return;
+  }
+  if (!vm.str_pos) fail("cap nonzero but table null", nullptr);
+  if ((cap & (cap - 1u)) != 0 || cap > (1u << 28)) fail("cap not power of two", nullptr);
+  if ((uint64_t)(vm.str_pos_n + vm.str_pos_tomb) * 2 > (uint64_t)cap)
+    fail("load > 50%", nullptr);
+  uint32_t live = 0, tomb = 0;
+  size_t bytes = 0;
+  for (uint32_t i = 0; i < cap; i++) {
+    StrPosEnt& e = vm.str_pos[i];
+    if (!e.s) continue;
+    if ((uintptr_t)e.s == STR_POS_TOMB) { tomb++; continue; }
+    live++;
+    Str* s = e.s;
+    if (s->h.tt != T_STR) fail("entry key not str", s);
+    if (!(s->h.marked & GC_STR_SIDE)) fail("entry key flag clear", s);
+    if (!e.offs) fail("entry offs null", s);
+    if (e.uid == 0) fail("entry uid zero", s);
+    if (e.uid != gc_obj_uid_peek(vm, (GCObject*)s)) fail("entry uid mismatch", s);
+    if (e.cplen != str_cplen_slow(s)) fail("entry cplen mismatch", s);
+    if (e.offs[0] != 0) fail("offs[0] != 0", s);
+    if (e.offs[e.cplen] != s->len) fail("offs[cplen] != len", s);
+    const char* p = s->data, * end = s->data + s->len;
+    for (uint32_t k = 0; k < e.cplen; k++) {
+      uint32_t adv;
+      utf8_decode(p, end, &adv);
+      if (e.offs[k] != (uint32_t)(p - s->data) || e.offs[k + 1] <= e.offs[k] ||
+          e.offs[k + 1] - e.offs[k] != adv)
+        fail("offs invalid / not boundary", s);
+      p += adv;
+    }
+    if (p != end) fail("offs did not cover data", s);
+    bytes += str_pos_offs_bytes(e.cplen);
+  }
+  if (live != vm.str_pos_n) fail("n mismatch", nullptr);
+  if (tomb != vm.str_pos_tomb) fail("tomb mismatch", nullptr);
+  if (bytes != vm.str_pos_bytes) fail("str_pos_bytes mismatch", nullptr);
+  struct CheckCtx { VM* vm; uint32_t flagged; bool bad; };
+  CheckCtx ctx{&vm, 0, false};
+  if (vm.gc.heap) {
+    vm.gc.heap->for_each_object(
+        [](void* p, GCObject* o) {
+          CheckCtx* c = (CheckCtx*)p;
+          if (!o || o->tt != T_STR) return;
+          Str* s = (Str*)o;
+          if (!(s->h.marked & GC_STR_SIDE)) return;
+          c->flagged++;
+          bool found = false;
+          StrPosEnt* e = str_pos_slot(*c->vm, s, &found);
+          if (!found || !e || e->s != s) c->bad = true;
+        },
+        &ctx);
+  }
+  if (ctx.bad) fail("flagged Str without entry", nullptr);
+  if (ctx.flagged != live) fail("flagged count != entries", nullptr);
+#else
+  (void)vm;
+#endif
 }
 
 // ---------------- 容器构造 ----
@@ -3738,9 +4011,16 @@ bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out) {
     case T_STR: {  // 码点索引
       Str* s = (Str*)o;
       if (!v_as_int64(vm, key, &idx)) return false;
-      uint32_t cplen = str_cplen(s);
+      uint32_t cplen = pyl_str_cplen_vm(vm, s);
       if (idx < 0) idx += cplen;
       if (idx < 0 || idx >= (int64_t)cplen) return false;
+      if (s->h.marked & GC_STR_SIDE) {
+        if (const uint32_t* offs = pyl_str_pos_offsets(vm, s)) {
+          uint32_t b0 = offs[(uint32_t)idx], b1 = offs[(uint32_t)idx + 1];
+          *out = v_ptrv(pyl_str_new(vm, s->data + b0, b1 - b0, false));
+          return true;
+        }
+      }
       if (s->h.marked & GC_ASCII) {  // 码点下标==字节偏移：免整串 UTF-8 扫描
         *out = v_ptrv(pyl_str_new(vm, s->data + idx, 1, false));
         return true;
@@ -5216,12 +5496,17 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
   }
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_STR) {
     Str* s = (Str*)v_ptr(obj);
-    uint32_t cplen = str_cplen(s);
+    uint32_t cplen = pyl_str_cplen_vm(vm, s);
     int64_t lo, hi, st;
     slice_bounds(vm, (int64_t)cplen, sl, &lo, &hi, &st);
     if (st == 1) {
       // 连续正向切片：只分配结果（旧版对整串解码并分配 12*len 的偏移表——长串单次切片即巨量内存）
       if (hi <= lo) return v_ptrv(pyl_str_new(vm, "", 0, false));  // b[5:2]：lo>hi 时 hi-lo 为负，直接空串
+      if (s->h.marked & GC_STR_SIDE) {
+        if (const uint32_t* offs = pyl_str_pos_offsets(vm, s))
+          return v_ptrv(pyl_str_new(vm, s->data + offs[(uint32_t)lo],
+                                    offs[(uint32_t)hi] - offs[(uint32_t)lo], false));
+      }
       if (cplen == s->len)  // 纯 ASCII：字节 == 码点，直达
         return v_ptrv(pyl_str_new(vm, s->data + (size_t)lo, (uint32_t)(hi - lo), false));
       const char* p = s->data, * e = s->data + s->len;
@@ -5230,6 +5515,36 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
       const char* b0 = p;
       while (cp < (uint32_t)hi && p < e) { uint32_t adv; utf8_decode(p, e, &adv); p += adv; cp++; }
       return v_ptrv(pyl_str_new(vm, b0, (uint32_t)(p - b0), false));
+    }
+    if (s->h.marked & GC_STR_SIDE) {
+      const uint32_t* offs = pyl_str_pos_offsets(vm, s);
+      if (offs) {
+        uint32_t scnt = slice_count(lo, hi, st);
+        if (!scnt) return v_ptrv(pyl_str_new(vm, "", 0, false));
+        size_t total = 0;
+        for (uint32_t k = 0; k < scnt; k++) {
+          int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
+          if (i < 0 || i >= (int64_t)cplen) break;
+          total += (size_t)(offs[(uint32_t)i + 1] - offs[(uint32_t)i]);
+        }
+        if (total > 0x7FFFFFFFu) pyl_error(vm, EXC_MEMORY, "string too large");
+        if (total == 1 && lo >= 0 && lo < (int64_t)cplen)  // 单字节结果走统一入口：保持 ASCII 单字符常驻单例
+          return v_ptrv(pyl_str_new(vm, s->data + offs[(uint32_t)lo], 1, false));
+        Str* out = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + total + 1);
+        out->hash = 0;
+        out->len = (uint32_t)total;
+        uint32_t w = 0;
+        for (uint32_t k = 0; k < scnt; k++) {
+          int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
+          if (i < 0 || i >= (int64_t)cplen) break;
+          uint32_t b0 = offs[(uint32_t)i], b1 = offs[(uint32_t)i + 1];
+          if (b1 > b0) memcpy(out->data + w, s->data + b0, b1 - b0);
+          w += b1 - b0;
+        }
+        out->data[w] = 0;
+        if (str_bytes_are_ascii(out->data, w)) out->h.marked |= GC_ASCII;
+        return v_ptrv(out);
+      }
     }
     uint32_t scnt = slice_count(lo, hi, st);
     uint32_t cnt = cplen ? cplen : 1;
@@ -5516,10 +5831,16 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
       case T_STR: {
         Str* s = (Str*)o;
         if (v_as_int64(vm, key, &idx)) {
-          uint32_t cplen = str_cplen(s);
+          uint32_t cplen = pyl_str_cplen_vm(vm, s);
           if (idx < 0) idx += cplen;
           if (idx < 0 || idx >= (int64_t)cplen)
             pyl_error(vm, EXC_INDEX, "string index out of range");
+          if (s->h.marked & GC_STR_SIDE) {
+            if (const uint32_t* offs = pyl_str_pos_offsets(vm, s)) {
+              uint32_t b0 = offs[(uint32_t)idx], b1 = offs[(uint32_t)idx + 1];
+              return v_ptrv(pyl_str_new(vm, s->data + b0, b1 - b0, false));
+            }
+          }
           if (s->h.marked & GC_ASCII)  // 码点下标==字节偏移：免整串 UTF-8 扫描
             return v_ptrv(pyl_str_new(vm, s->data + idx, 1, false));
           const char* p = s->data, * e = s->data + s->len;
@@ -6196,7 +6517,7 @@ uint64_t pyl_len(VM& vm, Value v) {
   if (v_is_ptr(v)) {
     GCObject* o = v_ptr(v);
     switch (o->tt) {
-      case T_STR: return str_cplen((Str*)o);
+      case T_STR: return pyl_str_cplen_vm(vm, (Str*)o);
       case T_U32STR: return ((U32Str*)o)->len;
       case T_BYTES: return ((Bytes*)o)->len;      // 字节数（str 为码点数——语义域分离）
       case T_BYTEARRAY: return ((ByteArray*)o)->size;

@@ -1443,8 +1443,11 @@ static uint32_t gc_desc_flags(TypeTag tt) {
 
 static void gc_note_dead(VM& vm, GCObject* o) {
   gc_uid_erase(vm, o);
-  if (o->tt == T_STR && (o->marked & GC_INTERNED))
-    strtab_remove(vm, reinterpret_cast<Str*>(o));
+  if (o->tt == T_STR) {
+    Str* s = reinterpret_cast<Str*>(o);
+    if (o->marked & GC_INTERNED) strtab_remove(vm, s);
+    pyl_str_pos_erase(vm, s);  // 侧表条目随 Str 死亡删除（不分配、不抛错）
+  }
 }
 
 static void gc_relocate_fixup(GCObject* dst, GCObject* src) {
@@ -1777,6 +1780,9 @@ void gc_minor(VM& vm) {
   gc_drain_weak_callbacks(vm);
   gc_pool_sweep(vm);
   gc_shrink_suspended_stacks(vm);
+#ifdef PYLUA_APICHECK
+  pyl_str_pos_check(vm);
+#endif
 }
 
 void gc_full(VM& vm) {
@@ -1800,6 +1806,9 @@ void gc_full(VM& vm) {
   gc_drain_weak_callbacks(vm);
   gc_pool_sweep(vm);
   gc_shrink_suspended_stacks(vm);
+#ifdef PYLUA_APICHECK
+  pyl_str_pos_check(vm);
+#endif
 }
 
 // 增量 major 单步预算：分配债 × stepmul%（下限 256 KiB，避免脚本长时间不分配时
@@ -1927,6 +1936,7 @@ void gc_free_all(VM& vm) {
     vm.gc.heap->destroy_all();
   }
   gc_uid_clear(vm);
+  pyl_str_pos_clear(vm);
   gc_pool_destroy(vm);
 }
 

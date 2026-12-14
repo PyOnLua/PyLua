@@ -434,8 +434,7 @@ GCObject* Heap::evacuate(GCObject* obj) {
 
   const uint16_t keep = static_cast<uint16_t>(
       obj->marked & ~(OBJ_COLOR_MASK | OBJ_AGE_MASK | OBJ_OLD | OBJ_FORWARDED |
-                      OBJ_REMEMBERED | OBJ_COPY_PROMOTE | OBJ_PINNED |
-                      OBJ_EPOCH_MASK));
+                      OBJ_REMEMBERED | OBJ_PINNED | OBJ_EPOCH_MASK));
   uint32_t next_level = age_level + 1u;
   if (next_level > 3u) next_level = 3u;
   const uint16_t next_age = static_cast<uint16_t>(next_level << OBJ_AGE_SHIFT);
@@ -876,8 +875,7 @@ void Heap::collect_minor(bool promote_all, bool no_move) {
   // 保留 OBJ_REMEMBERED：它们刚入记忆集，下一轮 minor 再按“是否有幼年子对象”过滤。
   for (GCObject* obj : promoted_this_minor_) {
     obj->marked &= static_cast<uint16_t>(
-        ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_COPY_PROMOTE |
-          OBJ_EPOCH_MASK));
+        ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_EPOCH_MASK));
     obj->marked |= static_cast<uint16_t>(current_white_ | OBJ_OLD | OBJ_AGE_OLD);
   }
   promoted_this_minor_.clear();

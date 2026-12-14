@@ -103,7 +103,7 @@ print(serialize.loads(serialize.dumps(u32str(''))) == '', repr(serialize.dumps(u
 # 方法表完整性（与 str 的公开方法名集合逐一相等）与 doc 旁表
 names = sorted(n for n in dir(u) if not n.startswith('_'))
 print(len(names), names)
-print(set(n for n in dir(T) if not n.startswith('_')) == set(names), set(dir(u)) - set(dir(T)), set(dir(T)) - set(dir(u)))
+print(set(n for n in dir(T) if not n.startswith('_')) == set(names), set(dir(u)) - set(dir(T)), set(n for n in dir(T) if not n.startswith('_')) - set(names))
 # insert_boundaries（2026-11-28 引擎专有，str/u32str 同语义：≡CPython s.replace('', to, count)）
 for h, t, c in [('a你b', 'X', -1), ('a你b', 'X', 2), ('abc', '+', 0), ('', 'Q', -1),
                 ('你好', '', 5), ('ab', 'XY', 99), ('你', '你', 1)]:

@@ -109,7 +109,7 @@ static_assert(offsetof(GCObject, marked) == 14, "GCObject::marked 偏移不得�
 //   9     HASH_OK      哈希已计算
 //   10    ASCII        str 全 ASCII
 //   11    FORWARDED    年轻代已复制；next 指向新地址
-//   12    COPY_PROMOTE 预留（当前只被清除，未使用）
+//   12    STR_SIDE     该 Str 已启用码点位置侧表（持久位，GC 复位时保留）
 //   13    PINNED       本轮被保守扫描/回退路径钉住，不得搬迁
 //   14-15 EPOCH       增量 major 标记代际（1..3；0=未标记/新对象）
 //
@@ -141,7 +141,7 @@ enum : uint16_t {
   OBJ_HASH_OK = 1u << 9,
   OBJ_ASCII = 1u << 10,
   OBJ_FORWARDED = 1u << 11,
-  OBJ_COPY_PROMOTE = 1u << 12,
+  OBJ_STR_SIDE = 1u << 12,
   OBJ_PINNED = 1u << 13,
 
   OBJ_EPOCH_SHIFT = 14,

@@ -1,0 +1,102 @@
+# 742_str_side_table —— str 码点位置侧表（_enable_side_table）回归
+import gc
+
+
+# ---- 返回语义 / ASCII / 短串 / 空串 / 64 字节边界 ----
+assert "abc"._enable_side_table() is False
+assert ""._enable_side_table() is False
+assert ("中" * 21)._enable_side_table() is False   # 63B
+assert ("中" * 22)._enable_side_table() is True    # 66B
+assert ("中" * 30)._enable_side_table() is True
+
+# 精确 64 字节边界（é 为 2B 码点）
+assert ("é" * 31 + "a")._enable_side_table() is False  # 63B
+assert ("é" * 32)._enable_side_table() is True        # 64B
+assert ("é" * 32 + "a")._enable_side_table() is True  # 65B
+print("enable-ok")
+
+# ---- 索引 / 负下标 / 越界 / 与未启用路径逐码点对拍 ----
+base = "中文🙂abc" * 1000
+ref = "中文🙂abc" * 1000
+n = len(ref)
+assert len(base.encode("utf-8")) > 64
+assert base._enable_side_table() is True
+assert base._enable_side_table() is True  # 幂等
+assert len(base) == n
+for i in range(n):
+    assert base[i] == ref[i]
+assert base[-1] == ref[-1]
+assert base[-n] == ref[0]
+for idx in (0, 1, 2, 3, 4, 5, 6, 7, n - 1):
+    assert base[idx] == ref[idx]
+ok_idx = 0
+for bad in (n, -n - 1, 10 ** 9):
+    try:
+        base[bad]
+        raise AssertionError("expected IndexError")
+    except IndexError:
+        ok_idx += 1
+assert ok_idx == 3
+print("index-ok", n)
+
+# ---- 切片矩阵：含负 a/b/c、越界钳位、空区间、负步长 ----
+bounds = [None, 0, 1, 5, 17, 100, 5000, n - 1, n, n + 7, -1, -7, -n, -n - 1]
+steps = [None, 1, 2, 3, -1, -2, -3]
+cnt = 0
+for a in bounds:
+    for b in bounds:
+        for c in steps:
+            if base[a:b:c] != ref[a:b:c]:
+                raise AssertionError(("slice mismatch", a, b, c))
+            cnt += 1
+assert base[:] == ref[:]
+assert base[::] == ref[::]
+assert base[100:2000:3] == ref[100:2000:3]
+assert base[::-1] == ref[::-1]
+assert base[5:2] == ""
+print("slice-ok", cnt)
+
+# ---- 错误：多余实参 TypeError ----
+try:
+    base._enable_side_table(1)
+    raise AssertionError("expected TypeError")
+except TypeError:
+    pass
+print("argerr-ok")
+
+# ---- str 子类 ----
+class S(str):
+    pass
+sub = S("中文🙂abc" * 100)
+assert sub._enable_side_table() is True
+assert len(sub) == len("中文🙂abc" * 100)
+assert sub[7] == ("中文🙂abc" * 100)[7]
+assert sub[10:500:2] == ("中文🙂abc" * 100)[10:500:2]
+print("subclass-ok")
+
+# ---- GC：存活串跨回收保持；临时串启用后丢弃不崩溃 ----
+for _ in range(3):
+    gc.collect()
+assert len(base) == n
+assert base[0] == ref[0]
+assert base[-1] == ref[-1]
+assert base[100:2000:3] == ref[100:2000:3]
+for k in range(60):
+    tmp = "中🙂" * (40 + k)
+    assert tmp._enable_side_table() is True
+    assert tmp[17] == ("中🙂" * (40 + k))[17]
+    tmp = None
+gc.collect()
+assert base[1234] == ref[1234]
+assert sub[123] == ("中文🙂abc" * 100)[123]
+print("gc-ok")
+
+# ---- 常见字符串方法在启用侧表的串上仍正确 ----
+assert base.find("🙂") == ref.find("🙂")
+assert base.count("中") == ref.count("中")
+assert base.startswith("中文") and base.endswith("abc")
+assert base.replace("中", "X", 2) == ref.replace("中", "X", 2)
+assert base.upper() == ref.upper()
+print("method-ok")
+
+print("742 ok")
