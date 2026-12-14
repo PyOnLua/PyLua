@@ -1,0 +1,31 @@
+import os, subprocess, sys
+
+EXE = os.path.abspath(sys.executable)
+
+def run(args):
+    r = subprocess.run([EXE] + args, capture_output=True)
+    out = r.stdout.decode() if isinstance(r.stdout, bytes) else r.stdout
+    err = r.stderr.decode() if isinstance(r.stderr, bytes) else r.stderr
+    return r.returncode, out, err
+
+for flag in ['-h', '--help']:
+    rc, out, err = run([flag])
+    print(flag, rc, 'usage: pylua' in out, '--version' in out, '--test-suite' in out, err == '')
+
+rc, out, err = run(['--version'])
+lines = out.splitlines()
+pvi = sys.pylua_version_info
+verline = 'PyLua %d.%d.%d' % (pvi[0], pvi[1], pvi[2])
+print('version', rc, len(lines), lines[0] == verline,
+      lines[1].startswith('VM version:'), lines[2].startswith('ABI version:'), err == '')
+
+# 脚本名之后的 -h/--version 属于脚本参数，不触发 CLI 选项
+BASE = 'build/_745_cli'
+if not os.path.exists(BASE):
+    os.mkdir(BASE)
+S = BASE + os.sep + 'args745.py'
+f = open(S, 'w')
+f.write("import sys\nprint(sys.argv[1:])\n")
+f.close()
+rc, out, err = run([S, '--help', '--version'])
+print('script-args', rc, out.strip())

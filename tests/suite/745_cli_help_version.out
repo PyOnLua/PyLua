@@ -1,0 +1,4 @@
+-h 0 True True True True
+--help 0 True True True True
+version 0 3 True True True True
+script-args 0 ['--help', '--version']

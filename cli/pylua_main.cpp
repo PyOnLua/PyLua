@@ -73,6 +73,42 @@ static VM* cli_vm_create() {
   return vm;
 }
 
+static void print_usage(FILE* f) {
+  fputs(
+      "usage: pylua [options] [script.py [args...]]\n"
+      "\n"
+      "Run a PyLua script, inline code, or start the interactive REPL.\n"
+      "\n"
+      "options:\n"
+      "  -h, --help                   show this help message and exit\n"
+      "      --version                show version information and exit\n"
+      "  -c CODE                      execute CODE (following args go to sys.argv)\n"
+      "      --source-encoding ENC    source file encoding (default: UTF-8)\n"
+      "      --pdb                    enter the debugger at the script's first line\n"
+      "      --test-suite DIR         run consistency tests from DIR\n"
+      "      --precompile-imports DIR precompile imported modules in DIR to .plc\n"
+      "\n"
+      "GC options:\n"
+      "      --gc-young=KB            young generation size in KiB (0 disables)\n"
+      "      --gc-fill-pct=N          young fill threshold percentage (1-100)\n"
+      "      --gc-minor-pct=N         minor GC step percentage (1-10000)\n"
+      "      --gc-stepmul-pct=N       GC step multiplier percentage (1-100000)\n"
+      "      --gc-old-limit=KB        old generation soft limit in KiB\n"
+      "      --gc-major-growth-pct=N  major GC heap growth percentage\n"
+      "      --gc-major-minors=N      minimum minor GCs between major GCs\n"
+      "      --gc-major-min-kb=KB     minimum heap growth before major GC\n"
+      "      --gc-young-auto[=0|1]    enable/disable automatic young sizing\n"
+      "\n"
+      "With no script, start the REPL.\n",
+      f);
+}
+
+static void print_version() {
+  printf("PyLua %s\n", PYLUA_VERSION);
+  printf("VM version: %d (plain) / %d (encrypted)\n", PYL_PLC_VER_PLAIN, PYL_PLC_VER_CRYPT);
+  printf("ABI version: %d\n", PYL_ABI_VERSION);
+}
+
 static const char* opt_value(const char* arg, const char* name) {
   size_t n = strlen(name);
   if (strncmp(arg, name, n) != 0 || arg[n] != '=') return nullptr;
@@ -467,7 +503,15 @@ int main(int argc, char** argv) {
     // 脚本名之后的参数归脚本（sys.argv 原样透传），不再解释为解释器选项（2026-11-26，中低危清单：
     // 此前 pylua script.pyl -c "…" 会改去执行 -c 的代码、脚本不跑；--test-suite X 被当成测试目录）
     if (script) break;
-    if (strcmp(argv[i], "--test-suite") == 0 && i + 1 < argc) suite_dir = argv[++i];
+    if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+      print_usage(stdout);
+      return 0;
+    }
+    else if (strcmp(argv[i], "--version") == 0) {
+      print_version();
+      return 0;
+    }
+    else if (strcmp(argv[i], "--test-suite") == 0 && i + 1 < argc) suite_dir = argv[++i];
     else if (strcmp(argv[i], "--test-suite") == 0) {
       fprintf(stderr, "pylua: --test-suite requires a directory\n"); return 2;
     }
