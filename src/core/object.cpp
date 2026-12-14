@@ -2803,9 +2803,10 @@ bool pyl_type_custom_hook(VM& vm, Type* t, Str* name) {
 static void type_refresh_hooks(VM& vm, Type* t) {
   uint32_t ep = vm.type_dict_epoch ? vm.type_dict_epoch : 1u;
   if (t->hook_epoch == ep && t->hook_epoch != 0) return;
-  uint32_t f = t->vm_flags & ~(TF_CUSTOM_SETATTR | TF_CUSTOM_DELATTR);
+  uint32_t f = t->vm_flags & ~(TF_CUSTOM_SETATTR | TF_CUSTOM_DELATTR | TF_CUSTOM_GETATTRIBUTE);
   if (pyl_type_custom_hook(vm, t, pyl_str_c(vm, "__setattr__"))) f |= TF_CUSTOM_SETATTR;
   if (pyl_type_custom_hook(vm, t, pyl_str_c(vm, "__delattr__"))) f |= TF_CUSTOM_DELATTR;
+  if (pyl_type_custom_hook(vm, t, pyl_str_c(vm, "__getattribute__"))) f |= TF_CUSTOM_GETATTRIBUTE;
   t->vm_flags = f;
   t->hook_epoch = ep;
 }
@@ -2816,6 +2817,10 @@ bool pyl_type_has_custom_setattr(VM& vm, Type* t) {
 bool pyl_type_has_custom_delattr(VM& vm, Type* t) {
   type_refresh_hooks(vm, t);
   return (t->vm_flags & TF_CUSTOM_DELATTR) != 0;
+}
+bool pyl_type_has_custom_getattribute(VM& vm, Type* t) {
+  type_refresh_hooks(vm, t);
+  return (t->vm_flags & TF_CUSTOM_GETATTRIBUTE) != 0;
 }
 bool pyl_type_has_finalizer(VM& vm, Type* t) {
   // GC 终结预扫专用：零分配（用 gc.del_str 预解析串），按 del_epoch 随类字典变更刷新。
@@ -3168,6 +3173,9 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
         return robj.raw(nogc);
       };
       Instance* in = IN();
+      // 实例级 __getattribute__ 覆写：所有名字（含 __class__/__dict__）都必须走用户钩子，IC 让路。
+      if (pyl_type_has_custom_getattribute(vm, in->type)) return 3;
+      in = IN();  // 钩子判定可能驻留名字
       if (dunder_name(name, 8) &&
           (str_eq(name, pyl_rstr(vm, RID_CLASS)) || str_eq(name, pyl_rstr(vm, RID_DICT))))
         return 3;  // __class__ / __dict__ 与 pyl_getattr 同序，不走 attrs 遮蔽
@@ -3354,6 +3362,24 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         return robj.raw(nogc);
       };
       Instance* in = IN();
+      // 实例级 __getattribute__：hasattr/三参 getattr 同走用户钩子；AttributeError 视同未命中。
+      if (pyl_type_has_custom_getattribute(vm, in->type)) {
+        Type* owner = nullptr;
+        Value hook = type_find_attr_owner(vm, in->type, pyl_str_c(vm, "__getattribute__"), &owner);
+        if (hook != VAL_UNDEF && owner && owner != vm.object_type) {
+          Value r;
+          Value hargs[2] = {robj.value(), v_ptrv(name)};
+          if (pyl_pcall(vm, hook, hargs, 2, &r) == 0) { *out = r; return true; }
+          if (!exc_is(vm, r, EXC_ATTRIBUTE)) pyl_throw(vm, r);
+          Value ga = type_find_attr(vm, IN()->type, pyl_rstr(vm, RID_GETATTR));
+          if (ga != VAL_UNDEF) {
+            Value gargs[2] = {robj.value(), v_ptrv(name)};
+            return try_call_swallows(vm, ga, gargs, 2, 1, ATTR, out);
+          }
+          return false;
+        }
+      }
+      in = IN();  // 钩子判定可搬迁
       if (dunder_name(name, 9) && str_eq(name, pyl_rstr(vm, RID_CLASS))) { *out = v_ptrv(in->type); return true; }
       if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {  // 实例属性字典（同 pyl_getattr）
         pyl_inst_materialize(vm, robj.value());  // shape 快速模式 → 字典模式（幂等）
@@ -3597,6 +3623,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         }
       }
       if (o->tt == T_BOUND) {  // 绑定方法 / 绑定内建函数的内省属性
+        if (str_eq(name, pyl_rstr(vm, RID_CLASS))) { *out = pyl_type_of(vm, obj); return true; }
         if (str_eq(name, pyl_str_c(vm, "__self__"))) { *out = ((Bound*)o)->self; return true; }
         // __func__ 仅脚本方法（method）有
         if (str_eq(name, pyl_str_c(vm, "__func__")) && v_is_ptr(((Bound*)o)->func) &&
@@ -3604,6 +3631,13 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
           *out = ((Bound*)o)->func;
           return true;
         }
+        // 其余属性转发到被绑定的脚本函数（同 pyl_getattr；__class__/__dict__ 除外）
+        Value fn = ((Bound*)o)->func;
+        if (v_is_ptr(fn) && v_ptr(fn)->tt == T_FUNCTION &&
+            !str_eq(name, pyl_str_c(vm, "__class__")) &&
+            !str_eq(name, pyl_str_c(vm, "__dict__")) &&
+            pyl_trygetattr(vm, fn, name, out))
+          return true;
       }
     }
     // 原生数据属性：与 pyl_getattr 同表（hasattr/3 参 getattr/??. 不得漏）
@@ -4181,7 +4215,7 @@ Value pyl_code_from_proto(VM& vm, Proto* p) {
 
 // pyl_getattr 的实现体：use_getattr=false 时不回落 __getattr__（object.__getattribute__ 默认语义，
 // CPython PyObject_GenericGetAttr 同型；描述符/property 的 AttributeError 原样上抛）。
-static Value pyl_getattr_impl(VM& vm, Value obj, Str* name, bool use_getattr) {
+static Value pyl_getattr_impl(VM& vm, Value obj, Str* name, bool use_getattr, bool use_getattribute) {
   PYL_APICHECK_VALUE(vm, obj, "pyl_getattr.obj");
   // super 代理
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_SUPER)
@@ -4192,6 +4226,28 @@ static Value pyl_getattr_impl(VM& vm, Value obj, Str* name, bool use_getattr) {
       Instance* in = (Instance*)o;
       PinGuard po(vm, obj);  // 实例可搬：每次回调后从根槽重取
       auto IN = [&]() -> Instance* { return (Instance*)v_ptr(po.get()); };
+      // 实例级 __getattribute__（CPython slot_tp_getattro）：先于 __class__/__dict__ 与默认状态机；
+      // object.__getattribute__ 显式调用走 use_getattribute=false，不会再次进入钩子。
+      if (use_getattribute && pyl_type_has_custom_getattribute(vm, in->type)) {
+        Type* owner = nullptr;
+        Value hook = type_find_attr_owner(vm, in->type, pyl_str_c(vm, "__getattribute__"), &owner);
+        if (hook != VAL_UNDEF && owner && owner != vm.object_type) {
+          Value r;
+          Value hargs[2] = {po.get(), v_ptrv(name)};
+          if (pyl_pcall(vm, hook, hargs, 2, &r) == 0) return r;
+          if (!exc_is(vm, r, EXC_ATTRIBUTE)) pyl_throw(vm, r);
+          // 钩子抛 AttributeError：有 __getattr__ 则回落（与默认查找同律）
+          if (use_getattr) {
+            Value ga = type_find_attr(vm, IN()->type, pyl_rstr(vm, RID_GETATTR));
+            if (ga != VAL_UNDEF) {
+              Value gargs[2] = {po.get(), v_ptrv(name)};
+              return pyl_call(vm, ga, gargs, 2);
+            }
+          }
+          pyl_throw(vm, r);
+        }
+      }
+      in = IN();  // 钩子判定/调用可搬迁
       // __class__：类型上的 getset 描述符（CPython 里优先于实例字典）——实例的类型。
       if (dunder_name(name, 9) && str_eq(name, pyl_rstr(vm, RID_CLASS))) return v_ptrv(in->type);
       // __dict__：实例属性字典（CPython 同：恒直返 attrs 字典，不经 __getattr__——typing 的_BaseGenericAlias.__getattr__ 用 `'__origin__' in self.__dict__`，落到 __getattr__ 即无限递归）
@@ -4495,11 +4551,19 @@ static Value pyl_getattr_impl(VM& vm, Value obj, Str* name, bool use_getattr) {
       }
       // 绑定方法的内省属性（typing 轮 3c-2）：__self__ = 绑定的对象（实例 / 类——类方法与元类方法绑定到类）
       if (o->tt == T_BOUND) {
+        if (str_eq(name, pyl_rstr(vm, RID_CLASS))) return pyl_type_of(vm, obj);
         if (str_eq(name, pyl_str_c(vm, "__self__"))) return ((Bound*)o)->self;
         // __func__ 仅脚本方法有（builtin_function_or_method 无——CPython 同；裸 T_NATIVE绕过分发器类型保证会段错误；getattr 与 trygetattr 两路同改）
         if (str_eq(name, pyl_str_c(vm, "__func__")) && v_is_ptr(((Bound*)o)->func) &&
             v_ptr(((Bound*)o)->func)->tt == T_FUNCTION)
           return ((Bound*)o)->func;
+        // 其余属性转发到被绑定的脚本函数（CPython method 对象同型：m.__doc__/__name__/自定义属性）；
+        // __class__/__dict__ 是对象自身机制，不能转发到函数。
+        Value fn = ((Bound*)o)->func;
+        if (v_is_ptr(fn) && v_ptr(fn)->tt == T_FUNCTION &&
+            !str_eq(name, pyl_str_c(vm, "__class__")) &&
+            !str_eq(name, pyl_str_c(vm, "__dict__")))
+          return pyl_getattr(vm, fn, name);
       }
     }
   }
@@ -4547,11 +4611,11 @@ static Value pyl_getattr_impl(VM& vm, Value obj, Str* name, bool use_getattr) {
 }
 
 Value pyl_getattr(VM& vm, Value obj, Str* name) {
-  return pyl_getattr_impl(vm, obj, name, true);
+  return pyl_getattr_impl(vm, obj, name, true, true);
 }
 // object.__getattribute__(obj, name) 的默认语义：完整描述符协议，但不回落 __getattr__。
 Value pyl_getattr_default(VM& vm, Value obj, Str* name) {
-  return pyl_getattr_impl(vm, obj, name, false);
+  return pyl_getattr_impl(vm, obj, name, false, false);
 }
 
 // ---- v0.13 台账轮：native 方法 doc 旁表（裁定：静态 doc 表 + getattr 分支） ----

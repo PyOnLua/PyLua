@@ -1,0 +1,29 @@
+# object.__getstate__ 默认状态（copy-only；不做 pickle）
+class S:
+    pass
+
+s = S()
+s.a = 1
+s.__dict__  # 物化为字典模式
+print(s.__getstate__() is s.__dict__)
+
+class Sh:
+    pass
+
+h = Sh()
+h.a = 1
+h.b = 2
+st = h.__getstate__()
+print(st, st is h.__dict__)
+
+class Empty:
+    pass
+
+print(Empty().__getstate__())
+print(object.__getstate__(1))
+
+class Custom:
+    def __getstate__(self):
+        return {"custom": True}
+
+print(Custom().__getstate__())

@@ -332,6 +332,8 @@ enum VMTypeFlags : uint32_t {
   // 声明式模型类（§5.2）：实例直接字典模式（不建 shape）。建类判定：基类带位、本类字典有
   // 数据描述符值、或定义了 __getattr__；运行期 __dict__ 物化也会升级该位（只影响后续实例）。
   TF_MODEL_LIKE     = 1u << 8,
+  // 实例级 __getattribute__ 覆写：置位后属性读走用户钩子（IC 不缓存；按 hook_epoch 刷新）。
+  TF_CUSTOM_GETATTRIBUTE = 1u << 9,
 };
 // 实例扩展块：内建载荷 / 宿主绑定字段。普通脚本实例不分配（惰性建，指针在 Instance::ext）。
 // 独立于对象本体分配（非 GC 对象）；payload/host_type 由 gc_trav_instance
@@ -1447,6 +1449,7 @@ void     pyl_inst_delattr_generic(VM& vm, Value obj, Str* name);
 bool     pyl_type_custom_hook(VM& vm, Type* t, Str* name);    // MRO 上自定义了具名实例钩子（object 自带原生不算）
 bool     pyl_type_has_custom_setattr(VM& vm, Type* t);
 bool     pyl_type_has_custom_delattr(VM& vm, Type* t);
+bool     pyl_type_has_custom_getattribute(VM& vm, Type* t);  // MRO 上有 object 之外的 __getattribute__
 bool     pyl_type_has_finalizer(VM& vm, Type* t);  // MRO 上有 __del__（GC 终结预扫快判）
 // 通用描述符能力位（TF_HAS_GET/SET/DELETE）：T_WRAPPER 原生三件套 + 脚本类实例（含 property/
 // classmethod/staticmethod 子类）按其类型标志；非描述符返回 0。属性读/写/删路径共用（P4 统一）。

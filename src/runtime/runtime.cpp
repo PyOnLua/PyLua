@@ -866,6 +866,37 @@ static Value n_object_getattribute(VM& vm, uint32_t args_base, int nargs, Dict*)
   return pyl_getattr_default(vm, ARG(0), (Str*)v_ptr(ARG(1)));
 }
 
+// object.__getstate__：copy 协议默认状态（CPython 3.11+ 同型：有 __dict__ 返回该字典，
+// 无状态返回 None）。shape 快速模式按布局生成等值字典，不改变实例存储。
+// 注：__slots__ 完整语义未落地前只返回字典/None；slots 元组随《框架元编程兼容计划》3.3/3.9。
+static Value n_object_getstate(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 1)
+    pyl_error(vm, EXC_TYPE, "object.__getstate__() takes exactly one argument (%d given)", nargs);
+  Value self = ARG(0);
+  if (!v_is_ptr(self) || v_ptr(self)->tt != T_INSTANCE) return VAL_NONE;
+  Instance* in = (Instance*)v_ptr(self);
+  if (in->attrs) return v_ptrv(in->attrs);
+  if (!in->shape) return VAL_NONE;
+  constexpr uint32_t MAXS = 32;  // 与 shape.cpp 的 SHAPE_MAX_SLOTS 对齐
+  Str* keys[MAXS] = {};
+  uint32_t slots[MAXS] = {};
+  uint32_t n = 0;
+  for (Shape* s = in->shape; s && s->key && n < MAXS; s = s->parent) {
+    keys[n] = s->key;
+    slots[n] = s->slot;
+    n++;
+  }
+  Rooted<Dict*> d(vm, pyl_new_dict(vm));
+  for (uint32_t i = n; i > 0; i--) {
+    Value sv = ARG(0);  // 每次分配后按栈槽重取实例
+    Instance* cur = (Instance*)v_ptr(sv);
+    Value v = (cur->slots && slots[i - 1] < inst_cap(cur)) ? cur->slots[slots[i - 1]]
+                                                           : VAL_UNDEF;
+    if (v != VAL_UNDEF) dict_set_str(vm, d.get(), keys[i - 1], v);
+  }
+  return v_ptrv(d.get());
+}
+
 // object.__setattr__(obj, name, value) / object.__delattr__(obj, name)：通用（generic）属性写/删
 // ——CPython slot wrapper 同型。实例落通用路径（绕过自定义钩子——钩子里 super().__setattr__
 // / object.__setattr__(self, ...) 惯用法的落点）；函数/模块等带属性字典的对象与内建 setattr
@@ -4275,6 +4306,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
     {
       static const struct { const char* name; NativeFn fn; } ON[] = {
           {"__getattribute__", n_object_getattribute},
+          {"__getstate__", n_object_getstate},
           {"__setattr__", n_object_setattr}, {"__delattr__", n_object_delattr}};
       for (auto& e : ON) {
         Native* on = (Native*)gc_alloc(*vm, T_NATIVE, sizeof(Native));

@@ -1,0 +1,31 @@
+# T_BOUND 属性转发（方法对象代理到底层函数）
+def f(self):
+    return 1
+
+f.tag = "T"
+f.__doc__ = "doc-text"
+
+class C:
+    m = f
+
+c = C()
+bm = c.m
+print(bm.tag, bm.__doc__, bm.__name__, bm.__self__ is c, bm.__func__ is f)
+
+f.extra = [1, 2]
+print(bm.extra)
+try:
+    bm.missing
+except AttributeError:
+    print("missing-attr")
+
+print(getattr(bm, "missing2", "default"))
+print(bm.__class__ is type(bm))
+try:
+    bm.__dict__
+except AttributeError:
+    print("no method dict")
+
+# 内建函数绑定方法保持原行为
+bm2 = [].append
+print(callable(bm2), bm2.__self__ == [])

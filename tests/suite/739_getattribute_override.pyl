@@ -1,0 +1,50 @@
+# 实例级 __getattribute__ 覆写（P0）
+log = []
+
+class P:
+    def __init__(self):
+        self.x = 1
+    def __getattribute__(self, name):
+        log.append(name)
+        if name == "y":
+            return "hook-y"
+        if name == "bad":
+            raise AttributeError("bad")
+        return object.__getattribute__(self, name)
+    def __getattr__(self, name):
+        return "ga:" + name
+
+p = P()
+print(p.x, p.y, p.bad)
+print(log[:5])
+print(p.__class__ is P, isinstance(p.__dict__, dict))
+print(object.__getattribute__(p, "x"))
+
+class Q(P):
+    def __getattribute__(self, name):
+        if name == "only":
+            return 42
+        return super().__getattribute__(name)
+
+q = Q()
+print(q.only, q.x)
+
+class L:
+    pass
+
+l = L()
+l.v = 1
+print(l.v)
+L.__getattribute__ = lambda self, name: 99 if name == "v" else object.__getattribute__(self, name)
+print(l.v)
+
+class E:
+    def __getattribute__(self, name):
+        raise ValueError("boom")
+
+try:
+    E().x
+except ValueError as e:
+    print("valueerror", e)
+
+print(getattr(p, "bad", "default"), hasattr(p, "bad"))

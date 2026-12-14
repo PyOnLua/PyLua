@@ -224,6 +224,14 @@ struct SerEnc {
           g = gce.f;
         } else {
           g = type_find_attr(vm, in->type, pyl_str_c(vm, "__getstate__"));
+          // object.__getstate__ 是 3.11+ 默认状态方法（copy 用）；serialize 仍按旧口径要求
+          // 类自定义 __getstate__，否则任意实例都会变得可序列化（185 回归）。
+          if (g != VAL_UNDEF) {
+            Value obj_gs;
+            if (dict_get_str(vm, vm.object_type->dict, pyl_str_c(vm, "__getstate__"), &obj_gs) &&
+                g == obj_gs)
+              g = VAL_UNDEF;
+          }
           gce.t = in->type;
           gce.f = g;
         }

@@ -1,0 +1,9 @@
+1 hook-y ga:bad
+['x', 'y', 'bad']
+True True
+1
+42 1
+1
+99
+valueerror boom
+ga:bad True

@@ -3287,7 +3287,8 @@ enter_loop:;
           bool has_ga = type_find_attr(vm, td, pyl_rstr(vm, RID_GETATTR)) != VAL_UNDEF;
           base = vm.co->ci->base;  // pyl_rstr 首用可分配搬迁
           obj = R(i_b(inst));
-          if (!has_ga && v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE &&
+          if (!has_ga && !pyl_type_has_custom_getattribute(vm, td) &&
+              v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE &&
               ((Instance*)v_ptr(obj))->type == td) {
             Value descr, getf, setf, delf;
             uint32_t dk;
