@@ -693,6 +693,42 @@ static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t k;
   if (!v_as_int64(vm, ARG(1), &k) || k < 0)
     pyl_error(vm, EXC_VALUE, "sample: k must be non-negative int");
+  // range 快路径：隐式下标空间上的部分 Fisher-Yates（O(k) 内存/时间），不物化整个种群。
+  // 旧实现 sample(range(10**9), 3) 会先物化十亿元素。种群数超 int64 时仍走物化路径
+  // （该量级本身也只能在 k≈n 时用，物化为不可避免）。
+  if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_RANGE) {
+    Range* r = (Range*)v_ptr(ARG(0));
+    __int128 span = r->step > 0 ? (__int128)r->stop - r->start
+                                : (__int128)r->start - r->stop;
+    unsigned __int128 cnt = 0;
+    if (span > 0) {
+      unsigned __int128 d = r->step > 0 ? (unsigned __int128)r->step
+                                        : (unsigned __int128)(-(__int128)r->step);
+      cnt = ((unsigned __int128)span + d - 1) / d;
+    }
+    if (k > 0 && (unsigned __int128)k > cnt)
+      pyl_error(vm, EXC_VALUE, "sample larger than population");
+    if (cnt <= (unsigned __int128)INT64_MAX) {
+      Rooted<List*> out(vm, pyl_new_list(vm));
+      if (k == 0) return v_ptrv(out.get());
+      int64_t n64 = (int64_t)cnt;
+      Rooted<Dict*> sel(vm, pyl_new_dict(vm));  // 下标 → 实际取用下标（隐式交换）
+      for (int64_t i = 0; i < k; i++) {
+        int64_t j = i + (int64_t)(rng_next(vm) % (uint64_t)(n64 - i));
+        Value kj = pyl_int(vm, j), ki = pyl_int(vm, i);
+        Value vj = kj, vi = ki;
+        dict_get(vm, sel.get(), kj, &vj);  // 未命中时保持 kj（= 下标自身）
+        dict_get(vm, sel.get(), ki, &vi);
+        dict_set(vm, sel.get(), kj, vi);
+        dict_set(vm, sel.get(), ki, vj);
+        int64_t idx = 0;
+        v_as_int64(vm, vj, &idx);
+        __int128 val = (__int128)r->start + (__int128)r->step * (__int128)idx;
+        list_push(vm, out.get(), pyl_int(vm, (int64_t)val));
+      }
+      return v_ptrv(out.get());
+    }
+  }
   Rooted<List*> l(vm, pyl_new_list(vm));  // 物化跨 iternext（可入脚本 __next__ 触发 GC）
   IterGuard ig(vm, ARG(0));
   Value out;
