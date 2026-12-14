@@ -610,6 +610,19 @@ static Value rd_seed(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value rd_choice(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   NA1();
+  // range 快路径：不物化（元素数可到 2^64）；直接按下标取元素
+  if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_RANGE) {
+    Range* r = (Range*)v_ptr(ARG(0));
+    __int128 span = r->step > 0 ? (__int128)r->stop - r->start
+                                : (__int128)r->start - r->stop;
+    if (span <= 0) pyl_error(vm, EXC_INDEX, "choice from empty sequence");
+    unsigned __int128 d = r->step > 0 ? (unsigned __int128)r->step
+                                      : (unsigned __int128)(-(__int128)r->step);
+    unsigned __int128 cnt = ((unsigned __int128)span + d - 1) / d;
+    unsigned __int128 k = (unsigned __int128)rng_next(vm) % cnt;
+    __int128 val = (__int128)r->start + (__int128)r->step * (__int128)k;  // 必落在 [start, stop) 的 i64 域
+    return pyl_int(vm, (int64_t)val);
+  }
   Rooted<List*> l(vm, pyl_new_list(vm));  // L3：物化挂根（同 rd_sample——OOM 构造窗）
   IterGuard ig(vm, ARG(0));
   Value out;

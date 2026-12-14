@@ -1497,7 +1497,8 @@ bool natiter_next(VM& vm, Value self, Value* out) {
         case T_TUPLE: { Tuple* T = (Tuple*)o; if (idx >= (int64_t)T->len) return false; *out = T->items[idx]; return true; }
         case T_BYTES: { Bytes* B = (Bytes*)o; if (idx >= (int64_t)B->len) return false; *out = v_int48(B->data[idx]); return true; }
         case T_BYTEARRAY: { ByteArray* A = (ByteArray*)o; if (idx >= (int64_t)A->size) return false; *out = v_int48(A->data[idx]); return true; }
-        default: return false;  // 构造时只放行四种（见 n_reversed）
+        case T_RANGE: { Range* R = (Range*)o; *out = pyl_int(vm, (int64_t)((__int128)R->start + (__int128)R->step * idx)); return true; }
+        default: return false;  // 构造时只放行上述类型（见 n_reversed）
       }
     }
     default: {  // callable iterator：fn == sentinel 即停（== 走 pyl_eq 全语义）
@@ -2884,6 +2885,19 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
       case T_TUPLE:     len = (int64_t)((Tuple*)o)->len; break;
       case T_BYTES:     len = (int64_t)((Bytes*)o)->len; break;
       case T_BYTEARRAY: len = (int64_t)((ByteArray*)o)->size; break;
+      case T_RANGE: {  // 惰性：不物化（range 元素数可到 2^64；超 int64 才回落物化路径）
+        Range* r = (Range*)o;
+        __int128 span = r->step > 0 ? (__int128)r->stop - r->start
+                                    : (__int128)r->start - r->stop;
+        if (span <= 0) {
+          len = 0;
+        } else {
+          __int128 d = r->step > 0 ? (__int128)r->step : -(__int128)r->step;
+          __int128 cnt = (span + d - 1) / d;
+          if (cnt <= (__int128)INT64_MAX) len = (int64_t)cnt;
+        }
+        break;
+      }
       default: break;
     }
   }
