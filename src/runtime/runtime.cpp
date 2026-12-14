@@ -2910,12 +2910,28 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(l);
 }
 // enumerate：返回**惰性**迭代器，产出与 CPython 同型（(index, value) 元组）。
-static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NARGC(nargs, 1);
   int64_t start = 0;
-  if (nargs >= 2 && !v_as_int64(vm, ARG(1), &start))
+  Value sv = nargs >= 2 ? ARG(1) : VAL_NONE;
+  if (nargs < 2 && kw) {
+    Value kv;
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "start"), &kv)) sv = kv;
+  }
+  if (sv != VAL_NONE && !v_as_int64(vm, sv, &start))
     pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer",
-              pyl_type_name(vm, ARG(1)));
+              pyl_type_name(vm, sv));
+  if (kw) {
+    for (uint32_t i = 0; i < kw->esize; i++) {
+      Value kk = kw->entries[i].k;
+      if (kk == VAL_UNDEF) continue;
+      if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "keywords must be strings");
+      if (!str_eq((Str*)v_ptr(kk), pyl_str_c(vm, "start")))
+        pyl_error(vm, EXC_TYPE, "enumerate() got an unexpected keyword argument '%s'",
+                  ((Str*)v_ptr(kk))->data);
+    }
+  }
   RootScope s(vm);
   Value it = pyl_getiter(vm, ARG(0));
   s.pin(it);  // getiter 可跑用户 __iter__——建 NatIter 前先挂根
@@ -2991,13 +3007,28 @@ static Value n_max(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return minmax_impl(vm, args_base, nargs, kw, true);
 }
 
-static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NARGC(nargs, 1);
   RootScope scope(vm);
   Value it = pyl_getiter(vm, ARG(0)), v;
   LocalPin lpit(vm, it);  // 迭代器跨元素运算重入自动更新
   // acc 必须压在 getiter 之后取：__iter__ 可触发搬迁 GC，之前缓存的 ARG(1) 会成旧地址。
   Value acc = nargs >= 2 ? ARG(1) : v_int48(0);
+  if (nargs < 2 && kw) {
+    Value kv;
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "start"), &kv)) acc = kv;
+  }
+  if (kw) {
+    for (uint32_t i = 0; i < kw->esize; i++) {
+      Value kk = kw->entries[i].k;
+      if (kk == VAL_UNDEF) continue;
+      if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "keywords must be strings");
+      if (!str_eq((Str*)v_ptr(kk), pyl_str_c(vm, "start")))
+        pyl_error(vm, EXC_TYPE, "sum() got an unexpected keyword argument '%s'",
+                  ((Str*)v_ptr(kk))->data);
+    }
+  }
   RootScope::Slot pin_acc = scope.slot(acc);  // 累加器槽：换值不换槽
   int mode = v_is_int(acc) ? 1 : (v_is_double(acc) ? 2 : 0);
   __int128 is = mode == 1 ? v_int(acc) : 0;
@@ -3479,10 +3510,15 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Str* enc_name = nullptr;
   Str* errs_name = nullptr;
   Str* mode_s = pyl_str_c(vm, "r");
-  if (nargs >= 2) {
-    if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
+  Value modev = nargs >= 2 ? ARG(1) : VAL_NONE;
+  if (nargs < 2 && kw) {
+    Value mkv;
+    if (dict_get_str(vm, kw, pyl_str_c(vm, "mode"), &mkv)) modev = mkv;
+  }
+  if (modev != VAL_NONE) {
+    if (!(v_is_ptr(modev) && v_ptr(modev)->tt == T_STR))
       pyl_error(vm, EXC_TYPE, "open() mode must be str");
-    Str* m = (Str*)v_ptr(ARG(1));
+    Str* m = (Str*)v_ptr(modev);
     mode_s = m;
     int has_r = 0, has_w = 0, has_a = 0, has_x = 0, has_plus = 0, has_b = 0, has_t = 0;
     unsigned seen = 0;
@@ -3556,6 +3592,19 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     }
     if (dict_get_str(vm, kw, pyl_str_c(vm, "opener"), &enc) && !v_is_none(enc))
       pyl_error(vm, EXC_TYPE, "opener is not supported");
+    // 未知关键字不得静默：CPython 对拼写错误报 TypeError。
+    for (uint32_t i = 0; i < kw->esize; i++) {
+      Value kk = kw->entries[i].k;
+      if (kk == VAL_UNDEF) continue;
+      if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "keywords must be strings");
+      Str* kn = (Str*)v_ptr(kk);
+      if (!(str_eq(kn, pyl_str_c(vm, "mode")) || str_eq(kn, pyl_str_c(vm, "buffering")) ||
+            str_eq(kn, pyl_str_c(vm, "encoding")) || str_eq(kn, pyl_str_c(vm, "errors")) ||
+            str_eq(kn, pyl_str_c(vm, "newline")) || str_eq(kn, pyl_str_c(vm, "closefd")) ||
+            str_eq(kn, pyl_str_c(vm, "opener"))))
+        pyl_error(vm, EXC_TYPE, "open() got an unexpected keyword argument '%s'", kn->data);
+    }
   }
   bool binary = strchr(mode_c, 'b') != nullptr;
   bool writable = strchr(mode_c, 'w') != nullptr || strchr(mode_c, 'a') != nullptr ||

@@ -810,7 +810,9 @@ struct REmitter {
           if (node_may_be_empty(k)) return true;
         return false;
       case RNode::GROUP: return !n.kids.empty() && node_may_be_empty(n.kids[0]);
-      case RNode::REPEAT: return n.mn == 0;
+      case RNode::REPEAT:
+      // mn==0 可跳过；mn>0 但体可空（如 (?:a?){2}）在星循环里每轮仍可零消费。
+      return n.mn == 0 || (!n.kids.empty() && node_may_be_empty(n.kids[0]));
       default: return true;
     }
   }

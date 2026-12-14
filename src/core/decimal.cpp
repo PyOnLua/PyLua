@@ -664,7 +664,8 @@ uint64_t dec_hash(VM& vm, Decimal* dec) {
     pyl_error(vm, EXC_TYPE, "Cannot hash a signaling NaN value");  // CPython 3.12 同
   if (mpd_isnan(d))
     return dec_mix64((uintptr_t)dec);  // qNaN：恒等式哈希（eq 恒 False——无相等对可冲突）
-  if (mpd_isinfinite(d)) return dec_mix64(0x7FF0000000000000ull);  // pyl_hash(float inf) 同值
+  if (mpd_isinfinite(d))  // 与 pyl_hash(float ±inf) 同位模式（含符号位）
+    return dec_mix64(mpd_sign(d) ? 0xFFF0000000000000ull : 0x7FF0000000000000ull);
   if (mpd_iszero(d)) return dec_mix64(0);
   char* scis = mpd_to_sci(d, 1);
   if (!scis) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");

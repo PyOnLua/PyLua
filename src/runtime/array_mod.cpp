@@ -56,11 +56,14 @@ void arr_reserve(VM& vm, Array* a, uint32_t need_elems) {
   // 导出期任何改变长度的操作都必须拒绝（CPython 契约）；检查须在容量内早退之前。
   if (a->exports)
     pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
-  if (need_elems <= a->cap) return;
   if (need_elems > 0x7FFFFFFFu)
     pyl_error(vm, EXC_OVERFLOW, "array size overflow");
+  if (need_elems <= a->cap) return;
   uint32_t nc = a->cap ? a->cap : 8;
-  while (nc < need_elems) nc *= 2;
+  while (nc < need_elems) {
+    if (nc > 0x3FFFFFFFu) { nc = need_elems; break; }  // 再翻倍会越过 0x7FFFFFFF
+    nc *= 2;
+  }
   size_t isz = k_tcs[a->tc].isz;
   a->data = (uint8_t*)gc_block_grow_checked(vm, a->data, (size_t)a->cap * isz,
                                             (size_t)nc * isz);
@@ -427,12 +430,14 @@ Str* arr_repr(VM& vm, Array* a) {
 Array* arr_concat(VM& vm, Array* a, Array* b) {
   if (a->tc != b->tc)
     pyl_error(vm, EXC_TYPE, "bad argument type for built-in operation");
+  const uint64_t total = (uint64_t)a->size + (uint64_t)b->size;
+  if (total > 0x7FFFFFFFu) pyl_error(vm, EXC_OVERFLOW, "array size overflow");
   Array* r = pyl_new_array(vm, k_tcs[a->tc].code);
-  arr_reserve(vm, r, a->size + b->size);
+  arr_reserve(vm, r, (uint32_t)total);
   uint8_t isz = arr_itemsize(a);
   memcpy(r->data, a->data, (size_t)a->size * isz);
   memcpy(r->data + (size_t)a->size * isz, b->data, (size_t)b->size * isz);
-  r->size = a->size + b->size;
+  r->size = (uint32_t)total;
   return r;
 }
 
