@@ -10,6 +10,16 @@
 #include "host/pylua_ext.h"
 #include <math.h>
 #include <float.h>
+#include <new>
+
+// 插件内部失败统一走 C++ 异常：raise 仍只登记 pending，模块入口单一 catch 返回
+// PYL_UNDEF，公共 C ABI 的“非抛出”契约不变。
+struct ExtFail {};
+#define EXT_FAIL(api, vm, ...) \
+  do {                         \
+    (api)->raise((vm), __VA_ARGS__); \
+    throw ExtFail{};           \
+  } while (0)
 
 #define CM_PI 3.14159265358979323846
 #define CM_P14 (0.25 * CM_PI)
@@ -218,10 +228,8 @@ static pcx c_pow(pcx a, pcx b) {
 static double argf(const pyl_ApiV1* api, pyl_vm* vm, int i) {
   int ok = 0;
   double d = api->as_float(vm, api->arg(vm, i), &ok);
-  if (!ok) {
-    api->raise(vm, "_complex: numeric argument required");
-    return 0.0;  // C 帧正常返回；pending 由 ext 边界重抛
-  }
+  if (!ok)
+    EXT_FAIL(api, vm, "_complex: numeric argument required");
   return d;
 }
 
@@ -233,7 +241,7 @@ static pyl_value ret2(const pyl_ApiV1* api, pyl_vm* vm, pcx v) {
 }
 
 static pyl_value f_abs(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
-                       pyl_kw* kw, void* user) {
+                       pyl_kw* kw, void* user) try {
   (void)ab;
   (void)nargs;
   (void)kw;
@@ -242,10 +250,14 @@ static pyl_value f_abs(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
   z.re = argf(api, vm, 0);
   z.im = argf(api, vm, 1);
   return api->new_float(c_abs(z));
+} catch (const ExtFail&) {
+  return PYL_UNDEF;
+} catch (const std::bad_alloc&) {
+  return api->raise(vm, "_complex: out of memory");
 }
 
 static pyl_value f_phase(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
-                         pyl_kw* kw, void* user) {
+                         pyl_kw* kw, void* user) try {
   (void)ab;
   (void)nargs;
   (void)kw;
@@ -253,10 +265,14 @@ static pyl_value f_phase(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
   double re = argf(api, vm, 0);
   double im = argf(api, vm, 1);
   return api->new_float(atan2(im, re));
+} catch (const ExtFail&) {
+  return PYL_UNDEF;
+} catch (const std::bad_alloc&) {
+  return api->raise(vm, "_complex: out of memory");
 }
 
 static pyl_value f_exp(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
-                       pyl_kw* kw, void* user) {
+                       pyl_kw* kw, void* user) try {
   (void)ab;
   (void)nargs;
   (void)kw;
@@ -265,10 +281,14 @@ static pyl_value f_exp(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
   z.re = argf(api, vm, 0);
   z.im = argf(api, vm, 1);
   return ret2(api, vm, c_exp(z));
+} catch (const ExtFail&) {
+  return PYL_UNDEF;
+} catch (const std::bad_alloc&) {
+  return api->raise(vm, "_complex: out of memory");
 }
 
 static pyl_value f_log(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
-                       pyl_kw* kw, void* user) {
+                       pyl_kw* kw, void* user) try {
   (void)ab;
   (void)nargs;
   (void)kw;
@@ -277,10 +297,14 @@ static pyl_value f_log(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
   z.re = argf(api, vm, 0);
   z.im = argf(api, vm, 1);
   return ret2(api, vm, c_log(z));
+} catch (const ExtFail&) {
+  return PYL_UNDEF;
+} catch (const std::bad_alloc&) {
+  return api->raise(vm, "_complex: out of memory");
 }
 
 static pyl_value f_sqrt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
-                        pyl_kw* kw, void* user) {
+                        pyl_kw* kw, void* user) try {
   (void)ab;
   (void)nargs;
   (void)kw;
@@ -289,10 +313,14 @@ static pyl_value f_sqrt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
   z.re = argf(api, vm, 0);
   z.im = argf(api, vm, 1);
   return ret2(api, vm, c_sqrt(z));
+} catch (const ExtFail&) {
+  return PYL_UNDEF;
+} catch (const std::bad_alloc&) {
+  return api->raise(vm, "_complex: out of memory");
 }
 
 static pyl_value f_pow(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
-                       pyl_kw* kw, void* user) {
+                       pyl_kw* kw, void* user) try {
   (void)ab;
   (void)nargs;
   (void)kw;
@@ -303,6 +331,10 @@ static pyl_value f_pow(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
   b.re = argf(api, vm, 2);
   b.im = argf(api, vm, 3);
   return ret2(api, vm, c_pow(a, b));
+} catch (const ExtFail&) {
+  return PYL_UNDEF;
+} catch (const std::bad_alloc&) {
+  return api->raise(vm, "_complex: out of memory");
 }
 
 // 可选 ABI 版本探测（宿主门：plugin <= host 放行）
@@ -322,6 +354,10 @@ extern "C" pyl_value pyl_module__complex(const pyl_ApiV1* api, pyl_vm* vm, uint3
   api->module_set(vm, m, "sqrt", api->new_function(vm, f_sqrt, NULL));
   api->module_set(vm, m, "pow", api->new_function(vm, f_pow, NULL));
   return m;
+} catch (const ExtFail&) {
+  return PYL_UNDEF;  // pending 已由 EXT_FAIL / raise_value 登记
+} catch (const std::bad_alloc&) {
+  return api->raise(vm, "_complex: out of memory");
 } catch (...) {
   return api->raise(vm, "_complex: C++ exception escaped plugin entry");
 }

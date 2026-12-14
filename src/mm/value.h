@@ -86,9 +86,14 @@ struct GCObject {
   GCObject* next;  // 对象链 / GC 转发地址
   uint32_t size;   // 对象总字节数（含 16 B 头）
   uint8_t tt;      // 类型 id（TypeTag）
+  // 独立对象标志位（8 位，按位分配）。与 marked 的分色/分代位分开，供引擎/内核
+  // 按需登记；未登记位必须保持 0。分配器 memset 清零，搬迁/复制随对象头整体复制。
+  uint8_t flags;
   uint16_t marked;  // 三色/年龄/驻留/转发/epoch 位（单一权威布局，见下）
 };
 static_assert(sizeof(GCObject) == 16, "GCObject 头必须保持 16 B");
+static_assert(offsetof(GCObject, flags) == 13, "GCObject::flags 必须占用原填充字节");
+static_assert(offsetof(GCObject, marked) == 14, "GCObject::marked 偏移不得改变");
 
 // ===========================================================================
 // marked 16 位布局（引擎与 src/mm 单一权威来源）

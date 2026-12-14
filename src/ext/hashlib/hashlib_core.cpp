@@ -15,6 +15,16 @@ extern "C" {
 }
 #include <stdlib.h>
 #include <string.h>
+#include <new>
+
+// 插件内部失败统一走 C++ 异常：raise/raise_value 仍只登记 pending，模块入口单一
+// catch 返回 PYL_UNDEF，公共 C ABI 的“非抛出”契约不变。
+struct ExtFail {};
+#define EXT_FAIL(api, vm, ...) \
+  do {                         \
+    (api)->raise((vm), __VA_ARGS__); \
+    throw ExtFail{};           \
+  } while (0)
 
 enum { ALG_MD5 = 0, ALG_SHA1, ALG_SHA224, ALG_SHA256, ALG_SHA384, ALG_SHA512 };
 
@@ -54,7 +64,7 @@ static pyl_value new_object_protected(const pyl_ApiV1* api, pyl_vm* vm,
   if (api->pcall_native(vm, new_obj_cb, &r, &e)) {
     if (on_fail) on_fail(self);
     api->raise_value(vm, e);
-    return PYL_UNDEF;  // C 帧正常返回；pending 由 ext 边界重抛
+    throw ExtFail{};  // pending 已登记；入口统一返回 PYL_UNDEF
   }
   return r.box;
 }
@@ -102,7 +112,7 @@ static size_t hash_final(HashObj* h, unsigned char* out) {
 }
 
 static pyl_value f_update(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
-                          int nargs, pyl_kw* kw, void* user) {
+                          int nargs, pyl_kw* kw, void* user) try {
   (void)ab;
   (void)kw;
   HashObj* h = (HashObj*)user;
@@ -111,20 +121,21 @@ static pyl_value f_update(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   // 参数个数/类型必须显式校验：缺参或 str/int 会被 bytes_data 报成 (NULL,0)，
   // 静默无操作产出错误摘要（且 memcpy(dst,NULL,0) 是 UB）。
   if (nargs < 1) {
-    api->raise(vm, "update() takes exactly one argument");
-    return PYL_UNDEF;
+    EXT_FAIL(api, vm, "update() takes exactly one argument");
   }
   if (api->type(vm, api->arg(vm, 0)) != PYL_T_BYTES) {
-    api->raise(vm, "update() argument must be bytes-like");
-    return PYL_UNDEF;
+    EXT_FAIL(api, vm, "update() argument must be bytes-like");
   }
   p = api->bytes_data(vm, api->arg(vm, 0), &n);
   if (!p && n) {
-    api->raise(vm, "update(): buffer unavailable");
-    return PYL_UNDEF;
+    EXT_FAIL(api, vm, "update(): buffer unavailable");
   }
   if (n) hash_update(h, p, n);  // 空更新不触碰缓冲
   return PYL_NONE;
+} catch (const ExtFail&) {
+  return PYL_UNDEF;
+} catch (const std::bad_alloc&) {
+  return api->raise(vm, "_hashlib: out of memory");
 }
 
 static pyl_value f_digest(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
@@ -161,18 +172,21 @@ static const pyl_obj_hooks* hooks_for(int alg);
 static void h_free(void* self);
 
 static pyl_value f_copy(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
-                        int nargs, pyl_kw* kw, void* user) {
+                        int nargs, pyl_kw* kw, void* user) try {
   (void)ab;
   (void)nargs;
   (void)kw;
   HashObj* src = (HashObj*)user;
   HashObj* dst = (HashObj*)malloc(sizeof(HashObj));
   if (!dst) {
-    api->raise(vm, "_hashlib: out of memory");
-    return PYL_UNDEF;
+    EXT_FAIL(api, vm, "_hashlib: out of memory");
   }
   *dst = *src;
   return new_object_protected(api, vm, hooks_for(dst->alg), dst, h_free);
+} catch (const ExtFail&) {
+  return PYL_UNDEF;
+} catch (const std::bad_alloc&) {
+  return api->raise(vm, "_hashlib: out of memory");
 }
 
 static pyl_value h_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self,
@@ -206,7 +220,7 @@ static const pyl_obj_hooks HOOKS[6] = {
 static const pyl_obj_hooks* hooks_for(int alg) { return &HOOKS[alg]; }
 
 static pyl_value f_new(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
-                       int nargs, pyl_kw* kw, void* user) {
+                       int nargs, pyl_kw* kw, void* user) try {
   (void)ab;
   (void)nargs;
   (void)kw;
@@ -217,23 +231,24 @@ static pyl_value f_new(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   int alg;
   HashObj* h;
   if (!s || n >= sizeof(name)) {
-    api->raise(vm, "_hashlib: unsupported hash type");
-    return PYL_UNDEF;
+    EXT_FAIL(api, vm, "_hashlib: unsupported hash type");
   }
   memcpy(name, s, n);
   name[n] = '\0';
   alg = alg_from_name(name);
   if (alg < 0) {
-    api->raise(vm, "_hashlib: unsupported hash type '%s'", name);
-    return PYL_UNDEF;
+    EXT_FAIL(api, vm, "_hashlib: unsupported hash type '%s'", name);
   }
   h = (HashObj*)malloc(sizeof(HashObj));
   if (!h) {
-    api->raise(vm, "_hashlib: out of memory");
-    return PYL_UNDEF;
+    EXT_FAIL(api, vm, "_hashlib: out of memory");
   }
   hash_init(h, alg);
   return new_object_protected(api, vm, hooks_for(alg), h, h_free);
+} catch (const ExtFail&) {
+  return PYL_UNDEF;
+} catch (const std::bad_alloc&) {
+  return api->raise(vm, "_hashlib: out of memory");
 }
 
 static pyl_value f_algorithms(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
@@ -261,6 +276,10 @@ extern "C" pyl_value pyl_module__hashlib(const pyl_ApiV1* api, pyl_vm* vm, uint3
   api->module_set(vm, m, "new", api->new_function(vm, f_new, NULL));
   api->module_set(vm, m, "algorithms", api->new_function(vm, f_algorithms, NULL));
   return m;
+} catch (const ExtFail&) {
+  return PYL_UNDEF;  // pending 已由 EXT_FAIL / raise_value 登记
+} catch (const std::bad_alloc&) {
+  return api->raise(vm, "_hashlib: out of memory");
 } catch (...) {
   return api->raise(vm, "_hashlib: C++ exception escaped plugin entry");
 }

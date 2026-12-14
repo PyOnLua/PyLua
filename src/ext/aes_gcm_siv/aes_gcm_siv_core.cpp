@@ -23,6 +23,16 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <new>
+
+// 插件内部失败统一走 C++ 异常：raise/raise_value 仍只登记 pending，模块入口单一
+// catch 返回 PYL_UNDEF，公共 C ABI 的“非抛出”契约不变。
+struct ExtFail {};
+#define EXT_FAIL(api, vm, ...) \
+  do {                         \
+    (api)->raise((vm), __VA_ARGS__); \
+    throw ExtFail{};           \
+  } while (0)
 
 typedef struct {
   struct aes_gcmsiv_ctx ctx;
@@ -33,13 +43,11 @@ typedef struct {
 static void get_bytes(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v,
                       const char* what, const void** p, size_t* n) {
   if (api->type(vm, v) != PYL_T_BYTES) {
-    api->raise(vm, "_aes_gcm_siv: %s must be bytes", what);
-    return;
+    EXT_FAIL(api, vm, "_aes_gcm_siv: %s must be bytes", what);
   }
   *p = api->bytes_data(vm, v, n);
   if (!*p && *n != 0) {
-    api->raise(vm, "_aes_gcm_siv: %s is not a contiguous buffer", what);
-    return;
+    EXT_FAIL(api, vm, "_aes_gcm_siv: %s is not a contiguous buffer", what);
   }
 }
 
@@ -69,20 +77,20 @@ static pyl_value take_bytes(const pyl_ApiV1* api, pyl_vm* vm, void* buf,
   if (api->pcall_native(vm, ret_bytes, &r, &err) != 0) {
     free(buf);
     api->raise_value(vm, err);  // v9：只登记 pending
-    return PYL_UNDEF;
+    throw ExtFail{};
   }
   free(buf);
   return r.out;
 }
 
-static void fail_status(const pyl_ApiV1* api, pyl_vm* vm,
-                        aes_gcmsiv_status_t st) {
+[[noreturn]] static void fail_status(const pyl_ApiV1* api, pyl_vm* vm,
+                                     aes_gcmsiv_status_t st) {
   api->raise(vm, "_aes_gcm_siv: %s", aes_gcmsiv_get_status_code_msg(st));
-  return;
+  throw ExtFail{};
 }
 
 static pyl_value f_encrypt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
-                           int nargs, pyl_kw* kw, void* user) {
+                           int nargs, pyl_kw* kw, void* user) try {
   (void)ab;
   (void)nargs;
   (void)kw;
@@ -96,28 +104,22 @@ static pyl_value f_encrypt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   aes_gcmsiv_status_t st;
 
   get_bytes(api, vm, api->arg(vm, 0), "nonce", &nonce_p, &nonce_n);
-  if (api->pending(vm)) return PYL_UNDEF;
   if (nonce_n != AES_GCMSIV_NONCE_SIZE) {
-    api->raise(vm, "_aes_gcm_siv: nonce must be %d bytes",
-               AES_GCMSIV_NONCE_SIZE);
-    return PYL_UNDEF;
+    EXT_FAIL(api, vm, "_aes_gcm_siv: nonce must be %d bytes",
+             AES_GCMSIV_NONCE_SIZE);
   }
   memcpy(nonce, nonce_p, AES_GCMSIV_NONCE_SIZE);
 
   get_bytes(api, vm, api->arg(vm, 1), "data", &data_p, &data_n);
-  if (api->pending(vm)) return PYL_UNDEF;
   if ((uint64_t)data_n > AES_GCMSIV_MAX_PLAINTEXT_SIZE) {
-    api->raise(vm, "_aes_gcm_siv: plaintext too large");
-    return PYL_UNDEF;
+    EXT_FAIL(api, vm, "_aes_gcm_siv: plaintext too large");
   }
   if (data_n == 0) data_p = NULL;
 
   if (nargs > 2) {
     get_bytes(api, vm, api->arg(vm, 2), "aad", &aad_p, &aad_n);
-    if (api->pending(vm)) return PYL_UNDEF;
     if ((uint64_t)aad_n > AES_GCMSIV_MAX_AAD_SIZE) {
-      api->raise(vm, "_aes_gcm_siv: aad too large");
-      return PYL_UNDEF;
+      EXT_FAIL(api, vm, "_aes_gcm_siv: aad too large");
     }
   }
   if (aad_n == 0) aad_p = NULL;
@@ -130,8 +132,7 @@ static pyl_value f_encrypt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   } else {
     out = (unsigned char*)malloc(out_sz ? out_sz : 1);
     if (!out) {
-      if (!out) api->raise(vm, "_aes_gcm_siv: out of memory");
-      return PYL_UNDEF;
+      EXT_FAIL(api, vm, "_aes_gcm_siv: out of memory");
     }
     heap = 1;
   }
@@ -142,20 +143,22 @@ static pyl_value f_encrypt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                    &written);
   if (st != AES_GCMSIV_SUCCESS) {
     if (heap) free(out);
-    fail_status(api, vm, st);
-    return PYL_UNDEF;
+    fail_status(api, vm, st);  // 抛出 ExtFail
   }
   if (written != out_sz) {  // 仅防御：尺寸契约固定为 plain_sz + 16
     if (heap) free(out);
-    api->raise(vm, "_aes_gcm_siv: unexpected output size");
-    return PYL_UNDEF;
+    EXT_FAIL(api, vm, "_aes_gcm_siv: unexpected output size");
   }
   if (!heap) return api->new_bytes(vm, small, written);
   return take_bytes(api, vm, out, written);
+} catch (const ExtFail&) {
+  return PYL_UNDEF;
+} catch (const std::bad_alloc&) {
+  return api->raise(vm, "_aes_gcm_siv: out of memory");
 }
 
 static pyl_value f_decrypt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
-                           int nargs, pyl_kw* kw, void* user) {
+                           int nargs, pyl_kw* kw, void* user) try {
   (void)ab;
   (void)nargs;
   (void)kw;
@@ -169,28 +172,22 @@ static pyl_value f_decrypt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   aes_gcmsiv_status_t st;
 
   get_bytes(api, vm, api->arg(vm, 0), "nonce", &nonce_p, &nonce_n);
-  if (api->pending(vm)) return PYL_UNDEF;
   if (nonce_n != AES_GCMSIV_NONCE_SIZE) {
-    api->raise(vm, "_aes_gcm_siv: nonce must be %d bytes",
-               AES_GCMSIV_NONCE_SIZE);
-    return PYL_UNDEF;
+    EXT_FAIL(api, vm, "_aes_gcm_siv: nonce must be %d bytes",
+             AES_GCMSIV_NONCE_SIZE);
   }
   memcpy(nonce, nonce_p, AES_GCMSIV_NONCE_SIZE);
 
   get_bytes(api, vm, api->arg(vm, 1), "ciphertext", &ct_p, &ct_n);
-  if (api->pending(vm)) return PYL_UNDEF;
   if (ct_n < AES_GCMSIV_TAG_SIZE) {
-    api->raise(vm, "_aes_gcm_siv: ciphertext shorter than tag");
-    return PYL_UNDEF;
+    EXT_FAIL(api, vm, "_aes_gcm_siv: ciphertext shorter than tag");
   }
   plain_n = ct_n - AES_GCMSIV_TAG_SIZE;
 
   if (nargs > 2) {
     get_bytes(api, vm, api->arg(vm, 2), "aad", &aad_p, &aad_n);
-    if (api->pending(vm)) return PYL_UNDEF;
     if ((uint64_t)aad_n > AES_GCMSIV_MAX_AAD_SIZE) {
-      api->raise(vm, "_aes_gcm_siv: aad too large");
-      return PYL_UNDEF;
+      EXT_FAIL(api, vm, "_aes_gcm_siv: aad too large");
     }
   }
   if (aad_n == 0) aad_p = NULL;
@@ -201,8 +198,7 @@ static pyl_value f_decrypt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   } else {
     plain = (unsigned char*)malloc(plain_n ? plain_n : 1);
     if (!plain) {
-      if (!plain) api->raise(vm, "_aes_gcm_siv: out of memory");
-      return PYL_UNDEF;
+      EXT_FAIL(api, vm, "_aes_gcm_siv: out of memory");
     }
     heap = 1;
   }
@@ -217,16 +213,18 @@ static pyl_value f_decrypt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   }
   if (st != AES_GCMSIV_SUCCESS) {
     if (heap) free(plain);
-    fail_status(api, vm, st);
-    return PYL_UNDEF;
+    fail_status(api, vm, st);  // 抛出 ExtFail
   }
   if (written != plain_n) {  // 仅防御
     if (heap) free(plain);
-    api->raise(vm, "_aes_gcm_siv: unexpected output size");
-    return PYL_UNDEF;
+    EXT_FAIL(api, vm, "_aes_gcm_siv: unexpected output size");
   }
   if (!heap) return api->new_bytes(vm, small, written);
   return take_bytes(api, vm, plain, written);
+} catch (const ExtFail&) {
+  return PYL_UNDEF;
+} catch (const std::bad_alloc&) {
+  return api->raise(vm, "_aes_gcm_siv: out of memory");
 }
 
 static pyl_value h_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self,
@@ -272,13 +270,13 @@ static pyl_value new_object_protected(const pyl_ApiV1* api, pyl_vm* vm,
   if (api->pcall_native(vm, new_obj_cb, &r, &e)) {
     if (on_fail) on_fail(self);
     api->raise_value(vm, e);
-    return 0;
+    throw ExtFail{};  // pending 已登记；入口统一返回 PYL_UNDEF
   }
   return r.box;
 }
 
 static pyl_value f_new(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
-                       int nargs, pyl_kw* kw, void* user) {
+                       int nargs, pyl_kw* kw, void* user) try {
   (void)ab;
   (void)nargs;
   (void)kw;
@@ -289,16 +287,13 @@ static pyl_value f_new(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   aes_gcmsiv_status_t st;
 
   get_bytes(api, vm, api->arg(vm, 0), "key", &key, &key_n);
-  if (api->pending(vm)) return PYL_UNDEF;
   if (key_n != 16 && key_n != 32) {
-    api->raise(vm, "_aes_gcm_siv: key must be 16 or 32 bytes");
-    return PYL_UNDEF;
+    EXT_FAIL(api, vm, "_aes_gcm_siv: key must be 16 or 32 bytes");
   }
 
   o = (AesSivObj*)malloc(sizeof(AesSivObj));
   if (!o) {
-    if (!o) api->raise(vm, "_aes_gcm_siv: out of memory");
-    return PYL_UNDEF;
+    EXT_FAIL(api, vm, "_aes_gcm_siv: out of memory");
   }
   aes_gcmsiv_init(&o->ctx);
   o->key_size = key_n;
@@ -306,10 +301,13 @@ static pyl_value f_new(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   if (st != AES_GCMSIV_SUCCESS) {
     aes_gcmsiv_free(&o->ctx);
     free(o);
-    fail_status(api, vm, st);
-    return PYL_UNDEF;
+    fail_status(api, vm, st);  // 抛出 ExtFail
   }
   return new_object_protected(api, vm, &HOOKS, o, h_free);
+} catch (const ExtFail&) {
+  return PYL_UNDEF;
+} catch (const std::bad_alloc&) {
+  return api->raise(vm, "_aes_gcm_siv: out of memory");
 }
 
 extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }
@@ -324,6 +322,10 @@ extern "C" pyl_value pyl_module__aes_gcm_siv(const pyl_ApiV1* api, pyl_vm* vm,
   pyl_value m = api->new_module(vm, "_aes_gcm_siv");
   api->module_set(vm, m, "new", api->new_function(vm, f_new, NULL));
   return m;
+} catch (const ExtFail&) {
+  return PYL_UNDEF;  // pending 已由 EXT_FAIL / raise_value 登记
+} catch (const std::bad_alloc&) {
+  return api->raise(vm, "_aes_gcm_siv: out of memory");
 } catch (...) {
   return api->raise(vm, "_aes_gcm_siv: C++ exception escaped plugin entry");
 }
