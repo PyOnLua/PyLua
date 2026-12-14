@@ -591,14 +591,16 @@ static pyl_value f_set_base(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
     if (!s) api->raise(vm, "pyexpat: set_base expects str");
     return PYL_UNDEF;
   }
-  free(po->base);
-  po->base = (char*)malloc(n + 1);
-  if (!po->base) {
-    if (!po->base) api->raise(vm, "pyexpat: out of memory");
+  // 先分配新缓冲，成功后再替换：malloc 失败时 expat 内部的 base 不得指向已释放内存。
+  char* nb = (char*)malloc(n + 1);
+  if (!nb) {
+    api->raise(vm, "pyexpat: out of memory");
     return PYL_UNDEF;
   }
-  memcpy(po->base, s, n);
-  po->base[n] = '\0';
+  memcpy(nb, s, n);
+  nb[n] = '\0';
+  free(po->base);
+  po->base = nb;
   XML_SetBase(po->p, po->base);
   return PYL_NONE;
 }

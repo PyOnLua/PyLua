@@ -470,15 +470,13 @@ static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(sb.finish(vm, false));
 }
 // ---- find 族支撑：str 码点单位 + start/end 生效 ----
-// 容错步进：非法/截断 UTF-8 → 1 字节前进（与 object.cpp utf8_decode 同策略，str 不变量破口下恒前进不挂死）
+// 容错步进：与 pyl_str_cplen 共用 pyl_utf8_get 口径（非法/截断 1 字节；越界前导也 1），
+// 保证 insert_boundaries/find 的码点计数与步进一致，不会越过串尾。
 static uint32_t sf_utf8_step(const char* p, const char* end) {
-  unsigned char c = (unsigned char)*p;
-  if (c < 0x80) return 1;
-  uint32_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-  if (need == 1 || p + need > end) return 1;
-  for (uint32_t i = 1; i < need; i++)
-    if (((unsigned char)p[i] & 0xC0) != 0x80) return 1;
-  return need;
+  uint32_t adv = 1;
+  if (p >= end) return 1;
+  (void)pyl_utf8_get((const uint8_t*)p, (uint32_t)(end - p), &adv);
+  return adv ? adv : 1;
 }
 static int64_t sf_cplen(Str* s) {
   // ASCII 快路径（同 object.cpp str_cplen）：无高位字节时字节数即码点数

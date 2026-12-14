@@ -546,7 +546,7 @@ static int bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value param
     const char* pname = g.bind_parameter_name(cu->st, i);
     const char* key;
     size_t klen;
-    char pnamebuf[256];  // pname 指向 stmt 内部内存：getitem 重入 finalize 后即悬垂
+    char pnamebuf[256];  // pname 指向 stmt 内部内存：getitem/gc_poll 重入 finalize 后即悬垂
     pyl_value kv, val;
     int err = 0;
     if (!pname) {
@@ -555,14 +555,14 @@ static int bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value param
                 "Binding %d has no name, but you supplied a dictionary (which has only names).", i);
       return -1;
     }
-    key = pname;
-    // 错误文案用原始参数名（含 : @ $ 前缀）——副本必须在 getitem（可重入 finalize）之前取
+    // 错误文案与绑定键都用副本：gc_poll/getitem（可重入 finalize）之后不得再碰 stmt 内存
     {
       size_t plen = strlen(pname);
       if (plen >= sizeof pnamebuf) plen = sizeof pnamebuf - 1;
       memcpy(pnamebuf, pname, plen);
       pnamebuf[plen] = 0;
     }
+    key = pnamebuf;
     if (*key == ':' || *key == '@' || *key == '$') key++;
     klen = strlen(key);
     if ((i & 1023) == 0) api->gc_poll(vm);  // params 在实参区有根；kv 是句柄（本身即根）
