@@ -3400,7 +3400,12 @@ static Proto* eval_src_or_fn(VM& vm, Value srcv, bool eval_mode, const char* chu
     Str* src = (Str*)v_ptr(srcv);
     std::string source(src->data, src->len);
     CxxGuard<std::string> gsource(vm, &source);  // pyl_compile 语法错/编译 OOM 走抛异常
-    if (eval_mode) source = "return (" + source + ")";
+    if (eval_mode) {
+      // 行尾注释需要换行才能不吞右括号；无注释时保持原单行包裹（错误行号/文案与旧golden一致）。
+      const bool tail_comment = !source.empty() && source.back() != '\n' &&
+                                source.find('#') != std::string::npos;
+      source = "return (" + source + (tail_comment ? "\n)" : ")");
+    }
     return pyl_compile(vm, source.data(), (uint32_t)source.size(), chunk, "__main__");
   }
   if (v_is_ptr(srcv) && v_ptr(srcv)->tt == T_FUNCTION) {
