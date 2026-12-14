@@ -76,6 +76,18 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     vm.ext_nargs = save_n;
     vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
     throw;  // 交给 execute/pcall 的 catch；C 栈帧已完成正常返回
+  } catch (...) {
+    // 非 PylThrown（坏新/自定义异常）：同一收口后转成脚本可见的 PylThrown，不让异常
+    // 继续穿越外层 C 帧；C 侧清理已被栈展开跳过，至少保证 VM/ABI 帧状态一致。
+    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+    abi_frame_release(vm, abi_base);
+    vm.abi_temp_floor = save_abi_floor;
+    vm.ext_self = save_self;
+    vm.ext_args_base = save_base;
+    vm.ext_nargs = save_n;
+    vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
+    if (!vm.err_pending && v_is_ptr(vm.mem_err)) pyl_set_pending_error(vm, vm.mem_err);
+    throw PylThrown{};
   }
   abi_frame_release(vm, abi_base);
   vm.abi_temp_floor = save_abi_floor;
@@ -1122,6 +1134,16 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
     vm.ext_nargs = save_n;
     vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
     throw;
+  } catch (...) {
+    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+    abi_frame_release(vm, abi_base);
+    vm.abi_temp_floor = save_abi_floor;
+    vm.ext_self = save_self;
+    vm.ext_args_base = save_base;
+    vm.ext_nargs = save_n;
+    vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
+    if (!vm.err_pending && v_is_ptr(vm.mem_err)) pyl_set_pending_error(vm, vm.mem_err);
+    throw PylThrown{};
   }
   abi_frame_release(vm, abi_base);
   vm.abi_temp_floor = save_abi_floor;

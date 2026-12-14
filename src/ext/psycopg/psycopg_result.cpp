@@ -262,12 +262,23 @@ static pyl_value res_get_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
                      (long long)start, nr);
     return PYL_UNDEF;
   }
-  if (nargs >= 2) want = pg_req_int(api, vm, 1, "count");
-  if (api->pending(vm)) return PYL_UNDEF;
-  if (want < 0 || start + want > nr) want = nr - start;
+  {
+    pyl_value cv = pg_arg_or_kw(api, vm, 1, "count");
+    if (cv != PYL_UNDEF) {
+      want = pg_is_absent(cv) ? -1 : pg_arg_int(api, vm, cv, "count", 0);
+      if (api->pending(vm)) return PYL_UNDEF;
+    }
+  }
+  if (want < 0 || want > (int64_t)nr - start) want = (int64_t)nr - start;
   nf = res_col_count(r);
   out = api->new_list(vm);
+  uint32_t mk = api->temp_mark(vm);  // 逐行释放临时句柄（out 在水位之前）
+  int64_t nrow = 0;
   for (row = (int)start; row < (int)start + (int)want; row++) {
+    if (!r->res) {  // 上一轮 gc_poll 的 finalizer 可能已 clear()
+      pg_raise_db(api, vm, "ProgrammingError", PG_CLEARED_MSG);
+      return PYL_UNDEF;
+    }
     rowv = api->new_list(vm);
     for (col = 0; col < nf; col++) {
       int len = g_pg.getlength(r->res, row, col);
@@ -278,7 +289,10 @@ static pyl_value res_get_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
                        g_pg.getisnull(r->res, row, col) ? PYL_NONE : api->new_bytes(vm, "", 0));
     }
     api->list_push(vm, out, rowv);
+    api->temp_release(vm, mk);
+    if ((++nrow & 1023) == 0) api->gc_poll(vm);
   }
+  api->temp_release(vm, mk);
   return out;
 }
 
@@ -318,6 +332,7 @@ static pyl_value res_set_attributes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t a
   if (api->pending(vm)) return PYL_UNDEF;
   // 填充期 gc_poll 可跑 finalizer：重入 clear() 会把 r->res 置空
   if (!r->res || r->notice) {
+    setattrs_cleanup(&x);  // 正常返回路径不会触发 pg_guard 清理
     pg_raise_db(api, vm, "ProgrammingError", PG_CLEARED_MSG);
     return PYL_UNDEF;
   }
