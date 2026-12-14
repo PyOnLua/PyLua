@@ -329,6 +329,9 @@ enum VMTypeFlags : uint32_t {
   TF_HAS_SET        = 1u << 5,  // MRO 里有 __set__（数据描述符）
   TF_HAS_DELETE     = 1u << 6,  // MRO 里有 __delete__（数据描述符）
   TF_HAS_SET_NAME   = 1u << 7,  // MRO 里有 __set_name__
+  // 声明式模型类（§5.2）：实例直接字典模式（不建 shape）。建类判定：基类带位、本类字典有
+  // 数据描述符值、或定义了 __getattr__；运行期 __dict__ 物化也会升级该位（只影响后续实例）。
+  TF_MODEL_LIKE     = 1u << 8,
 };
 // 实例扩展块：内建载荷 / 宿主绑定字段。普通脚本实例不分配（惰性建，指针在 Instance::ext）。
 // 独立于对象本体分配（非 GC 对象）；payload/host_type 由 gc_trav_instance
@@ -1445,14 +1448,11 @@ bool     pyl_type_custom_hook(VM& vm, Type* t, Str* name);    // MRO 上自定�
 bool     pyl_type_has_custom_setattr(VM& vm, Type* t);
 bool     pyl_type_has_custom_delattr(VM& vm, Type* t);
 bool     pyl_type_has_finalizer(VM& vm, Type* t);  // MRO 上有 __del__（GC 终结预扫快判）
-// property/classmethod/staticmethod 形态判定（真类型化轮）：T_WRAPPER 或三类型的脚本子类
-// 实例（载荷 Wrapper）——类属性分派/属性写 IC 放行按此归一
-bool     pyl_is_descr_obj(VM& vm, Value v);
-// 通用描述符能力位（TF_HAS_GET/SET/DELETE）：T_WRAPPER 原生三件套 + 脚本类实例按其类型标志；
-// 非描述符返回 0。属性读/写/删路径共用（property 子类实例由 descr_as_wrapper 归一后仍走旧特判）。
+// 通用描述符能力位（TF_HAS_GET/SET/DELETE）：T_WRAPPER 原生三件套 + 脚本类实例（含 property/
+// classmethod/staticmethod 子类）按其类型标志；非描述符返回 0。属性读/写/删路径共用（P4 统一）。
 uint32_t pyl_descr_kind(VM& vm, Value v);
-// 取/填 (owner type, name) 的描述符目标缓存：脚本描述符返回 true 并给出 descr/get_fn/kind 位；
-// 非描述符/原生三件套（P4 前仍走旧特判）返回 false。缓存按 vm.type_dict_epoch 失效。
+// 取/填 (owner type, name) 的描述符目标缓存：描述符返回 true 并给出 descr/get_fn/kind 位；
+// 非描述符返回 false。缓存按 vm.type_dict_epoch 失效。
 bool     pyl_descr_cache_get(VM& vm, Type* t, Str* name, Value* descr, Value* get_fn,
                              Value* set_fn, Value* del_fn, uint32_t* kind);
 // 已取得 __set__ 目标的数据描述符写（SETFIELD kind13 热路径；异常原样上抛）

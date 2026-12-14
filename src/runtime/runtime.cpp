@@ -2503,6 +2503,26 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     }
   }
   scope.pin(v_ptrv(t));  // 新类挂根——下方可能跑用户脚本（__init_subclass__、元类钩子）
+  // TF_MODEL_LIKE（设计稿 §5.2）：声明式模型类实例直接字典模式（不建 shape）。
+  // 判定：基类带位 / 本类字典存在数据描述符值（TF_HAS_SET）/ 定义了 __getattr__。
+  {
+    bool model_like = false;
+    for (uint32_t i = 1; i < t->nmro && !model_like; i++)
+      if (t->mro[i]->vm_flags & TF_MODEL_LIKE) model_like = true;
+    if (!model_like && t->dict) {
+      PinGuard pmd(vm, v_ptrv(t->dict));  // pyl_descr_kind 刷新可能驻留名字：字典可搬
+      for (uint32_t i = 0;; i++) {
+        Dict* md = (Dict*)v_ptr(pmd.get());
+        if (!md->entries || i >= md->esize) break;
+        Entry& e = md->entries[i];
+        if (e.k == VAL_UNDEF || !v_is_ptr(e.v)) continue;
+        if (pyl_descr_kind(vm, e.v) & TF_HAS_SET) { model_like = true; break; }
+      }
+    }
+    if (!model_like && type_find_attr(vm, t, pyl_rstr(vm, RID_GETATTR)) != VAL_UNDEF)
+      model_like = true;
+    if (model_like) t->vm_flags |= TF_MODEL_LIKE;
+  }
   {  // 类体带 __annotate__（PEP 649）：所属对象 = 这个类
     Value af;
     if (dict_get_str(vm, D(), pyl_str_c(vm, "__annotate__"), &af) && v_is_ptr(af) &&

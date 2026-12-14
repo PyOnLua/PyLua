@@ -72,6 +72,9 @@ void pyl_inst_materialize(VM& vm, Value obj) {
   if (!v_is_ptr(obj) || v_ptr(obj)->tt != T_INSTANCE) return;
   Instance* in = (Instance*)v_ptr(obj);
   if (in->attrs) return;
+  // 运行期升级（§5.2）：实例一旦走字典模式（__dict__/vars()/动态名/超限），该类型后续实例
+  // 直接字典模式；已物化实例保持正确性（不再参与 shape 布局）。
+  in->type->vm_flags |= TF_MODEL_LIKE;
   Dict* d = pyl_new_dict(vm);
   if (in->shape) {
     Shape* chain[SHAPE_MAX_SLOTS] = {};

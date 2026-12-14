@@ -1,0 +1,10 @@
+child-p True
+base-p ('cm', 'Child')
+('cm', 'Child') ('cm', 'Child') ('sm', 3) ('sm', 4)
+override True
+cm-override cm-override
+sm-override sm-override
+fb:x
+1 True None False
+True False
+override

@@ -1,0 +1,57 @@
+# TF_MODEL_LIKE 存储策略（§5.2）：声明式模型/描述符类实例直接字典模式
+class Col:
+    def __init__(self, key):
+        self.key = key
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        return obj.__dict__.get(self.key)
+    def __set__(self, obj, v):
+        obj.__dict__[self.key] = v
+
+class Model:
+    name = Col("name")
+
+m = Model()
+d0 = m.__dict__          # 首个 __dict__ 访问：空字典（不建 shape）
+print(d0)
+m.name = "a"             # 数据描述符写进实例字典
+m.extra = 1              # 普通名也直接进字典
+print(m.__dict__ is d0, m.__dict__, m.name)
+
+# 删除描述符后，同名实例字典值可见
+del Model.name
+print(m.name)
+
+# 继承模型类：子类无自有描述符也保持字典模式
+class Sub(Model):
+    pass
+s = Sub()
+s.x = 1
+print(s.__dict__, Sub.__dict__ is not None)
+
+# __getattr__ 类同样走字典模式
+class Hook:
+    def __init__(self):
+        self.a = 1
+    def __getattr__(self, name):
+        return "hook:" + name
+
+h = Hook()
+print(h.a, h.missing, h.__dict__)
+
+# 运行期升级：普通 shape 实例经 __dict__ 物化 → 类型升级；既有值与后续实例字典语义
+class Plain:
+    pass
+
+p = Plain()
+p.x = 1
+p.y = 2
+pd = p.__dict__          # 物化（升级 Plain）
+print(pd, p.x, p.y)
+q = Plain()
+q.z = 3
+qd = q.__dict__
+print(qd is q.__dict__, qd, q.z)
+p.w = 4
+print(p.__dict__ is pd, p.__dict__)

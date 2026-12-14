@@ -1,0 +1,8 @@
+{}
+True {'name': 'a', 'extra': 1} a
+a
+{'x': 1} True
+1 hook:missing {'a': 1}
+{'x': 1, 'y': 2} 1 2
+True {'z': 3} 3
+True {'x': 1, 'y': 2, 'w': 4}

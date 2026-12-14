@@ -1,0 +1,78 @@
+# P4 统一：property/classmethod/staticmethod 走统一描述符协议（含子类覆写与 super）
+class Base:
+    @property
+    def p(self):
+        return "base-p"
+    @classmethod
+    def cm(cls):
+        return ("cm", cls.__name__)
+    @staticmethod
+    def sm(x):
+        return ("sm", x)
+
+class Child(Base):
+    @property
+    def p(self):
+        return "child-p"
+    def super_p(self):
+        return super().p
+    def super_cm(self):
+        return super().cm()
+
+c = Child()
+print(c.p, isinstance(Child.p, property))
+print(c.super_p(), c.super_cm())
+print(Child.cm(), c.cm(), Child.sm(3), c.sm(4))
+
+class MyProp(property):
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        return "override"
+
+class Over:
+    x = MyProp(lambda s: "native")
+
+o = Over()
+print(o.x, isinstance(Over.x, MyProp))
+
+class MyCM(classmethod):
+    def __get__(self, obj, owner):
+        return "cm-override"
+
+class O2:
+    m = MyCM(lambda cls: "native-cm")
+
+print(O2().m, O2.m)
+
+class MySM(staticmethod):
+    def __get__(self, obj, owner):
+        return "sm-override"
+
+class O3:
+    s = MySM(lambda: "native-sm")
+
+print(O3().s, O3.s)
+
+# property 无 getter：__get__ 抛 AttributeError → 实例访问回落 __getattr__
+class FB:
+    x = property()
+    def __getattr__(self, name):
+        return "fb:" + name
+
+f = FB()
+print(f.x)
+
+# getset 字段仍为原生载荷直读（不绑定）
+p = property(lambda s: 1, lambda s, v: None)
+print(p.fget(None), p.fset is not None, p.fdel, p.__isabstractmethod__)
+print(classmethod(lambda cls: 1).__func__ is not None,
+      staticmethod(lambda: 1).__isabstractmethod__)
+
+# 数据描述符优先于实例字典（property 子类）
+class Hold:
+    v = MyProp(lambda s: "native")
+    def __init__(self):
+        self.__dict__["v"] = "instance"
+
+print(Hold().v)
