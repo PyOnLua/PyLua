@@ -306,6 +306,21 @@ static int run_suite(const char* dir) {
 }
 
 // ---------------- REPL ----------------
+// weakref.finalize 的 atexit 语义：进程正常退出前运行仍存活且 atexit=True 的 finalizer。
+// 仅在 weakref 模块已装载时调用；异常由保护调用收口，不影响退出码。
+static void cli_atexit_body(VM& vm, void*) {
+  Module* wm = pyl_import_module(vm, pyl_str_c(vm, "weakref"));
+  if (!wm || !wm->globals) return;
+  Value f;
+  if (!dict_get_str(vm, wm->globals, pyl_str_c(vm, "_run_exitfuncs"), &f)) return;
+  if (!v_is_ptr(f)) return;
+  pyl_call(vm, f, nullptr, 0);
+}
+static void cli_run_atexit(VM* vm) {
+  Value exc = VAL_NONE;
+  if (pyl_pcall_native(*vm, cli_atexit_body, nullptr, &exc) != 0)
+    fprintf(stderr, "pylua: atexit handler failed: %s\n", pyl_type_name(*vm, exc));
+}
 static int repl() {
   VM* vm = cli_vm_create();
   // 版本接 PYLUA_VERSION 单一来源（pyl.h）；连字符用 ASCII——em-dash 的 UTF-8 字节
@@ -359,12 +374,14 @@ static int repl() {
     pyl_run_source_env(*vm, run.data(), (uint32_t)run.size(), "<repl>", env);
     if (vm->exit_requested) {  // sys.exit/quit/exit：未捕获 SystemExit 结束 REPL
       int rc = vm->exit_code;
+      cli_run_atexit(vm);
       vm_destroy(vm);
       pyl_threads_shutdown(true);
       return rc;
     }
     buf.clear();
   }
+  cli_run_atexit(vm);
   vm_destroy(vm);
   pyl_threads_shutdown(true);  // 非守护线程 join（对齐 -c/脚本路径，CPython REPL 退出语义）
   return 0;
@@ -547,6 +564,7 @@ int main(int argc, char** argv) {
     }
     if (use_pdb) cli_enable_pdb(vm);
     int rc = pyl_run_source(*vm, inline_code, (uint32_t)strlen(inline_code), "<cmd>");
+    cli_run_atexit(vm);
     vm_destroy(vm);
     pyl_threads_shutdown(true);  // 非守护线程 join（CPython 退出语义）
     return rc;
@@ -617,6 +635,7 @@ int main(int argc, char** argv) {
         free(src);
       }
     }
+    cli_run_atexit(vm);
     vm_destroy(vm);
     pyl_threads_shutdown(true);  // 非守护线程 join（CPython 退出语义）
     return rc;

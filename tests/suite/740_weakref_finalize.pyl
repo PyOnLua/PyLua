@@ -1,0 +1,49 @@
+# weakref.finalize：alive/peek/detach/GC 回调/atexit 逆序/atexit=False
+import weakref
+import gc
+
+log = []
+
+class A:
+    pass
+
+a = A()
+f = weakref.finalize(a, lambda: log.append(1))
+print(f.alive)
+del f
+del a
+gc.collect()
+print(log)
+
+a = A()
+f = weakref.finalize(a, lambda: log.append(2))
+print(f.peek()[1] is not None, f.peek()[0] is a, f.alive)
+t = f.detach()
+print(t[0] is a, t[1] is not None, t[2], t[3], f.alive)
+del a
+gc.collect()
+print(log)
+
+a = A()
+f = weakref.finalize(a, lambda: log.append(3))
+del a
+gc.collect()
+print(log, f.alive, f.peek(), f.detach())
+
+order = []
+class B:
+    pass
+
+b1 = B()
+b2 = B()
+f1 = weakref.finalize(b1, lambda v, **kw: order.append(("f1", v, kw.get("k"))), 1, k=2)
+f2 = weakref.finalize(b2, lambda v, **kw: order.append(("f2", v, kw.get("k"))), 3, k=4)
+weakref._run_exitfuncs()
+print(order, f1.alive, f2.alive)
+
+# _shutdown 后不再执行新 finalizer（CPython 同）
+c = A()
+f3 = weakref.finalize(c, lambda: order.append("late"))
+del c
+gc.collect()
+print(f3.alive, order)

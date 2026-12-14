@@ -361,6 +361,121 @@ weakref.WeakKeyDictionary = _WKD
 del _WKRef
 del _WKD
 
+# weakref.finalize（2026-12-14）：CPython 同型设计——finalize 对象无状态、仅作注册表键；
+# 状态（弱引用/函数/参数/atexit/序号）在 _Info 中，因此 del f 后 finalizer 仍存活（注册表强持）。
+# 弱引用回调就是 finalize 实例本身（__call__ 忽略回调实参）。
+class finalize:
+    _registry = {}
+    _shutdown = False
+    _index = [0]
+
+    class _Info:
+        pass
+
+    def __init__(self, obj, func, *args, **kwargs):
+        info = self._Info()
+        info.weakref = weakref.ref(obj, self)
+        info.func = func
+        info.args = args
+        info.kwargs = kwargs or None
+        info.atexit = True
+        cls = type(self)
+        info.index = cls._index[0]
+        cls._index[0] = info.index + 1
+        cls._registry[self] = info
+
+    def __call__(self, _=None):
+        cls = type(self)
+        info = cls._registry.pop(self, None)
+        if info is not None and not cls._shutdown:
+            try:
+                return info.func(*info.args, **(info.kwargs or {}))
+            except Exception as e:
+                # CPython 语义：finalizer 异常打印后吞掉（不让 GC 回调通道炸掉）
+                try:
+                    import sys
+                    sys.stderr.write('Exception ignored in: %r\n' % (self,))
+                    sys.stderr.write(type(e).__name__ + ': ' + str(e) + '\n')
+                except Exception:
+                    pass
+                return None
+
+    def detach(self):
+        cls = type(self)
+        info = cls._registry.get(self)
+        obj = info.weakref() if info is not None else None
+        if obj is not None and cls._registry.pop(self, None) is not None:
+            return (obj, info.func, info.args, info.kwargs or {})
+
+    def peek(self):
+        info = type(self)._registry.get(self)
+        obj = info.weakref() if info is not None else None
+        if obj is not None:
+            return (obj, info.func, info.args, info.kwargs or {})
+
+    @property
+    def alive(self):
+        return self in type(self)._registry
+
+    @property
+    def atexit(self):
+        info = type(self)._registry.get(self)
+        return bool(info) and info.atexit
+
+    @atexit.setter
+    def atexit(self, value):
+        info = type(self)._registry.get(self)
+        if info is not None:
+            info.atexit = bool(value)
+
+    def __repr__(self):
+        cls = type(self)
+        info = cls._registry.get(self)
+        obj = info.weakref() if info is not None else None
+        if obj is None:
+            return '<finalize object at 0x%x; dead>' % (id(self),)
+        return '<finalize object at 0x%x; for %r at 0x%x>' % (
+            id(self), type(obj).__name__, id(obj))
+
+    @classmethod
+    def _select_for_exit(cls):
+        L = [(f, i) for (f, i) in cls._registry.items() if i.atexit]
+        L.sort(key=lambda item: item[1].index)
+        return [f for (f, i) in L]
+
+    @classmethod
+    def _exitfunc(cls):
+        reenable_gc = False
+        try:
+            if cls._registry:
+                import gc
+                if gc.isenabled():
+                    reenable_gc = True
+                    gc.disable()
+                while True:
+                    pending = cls._select_for_exit()
+                    if not pending:
+                        break
+                    f = pending.pop()  # 逆创建序
+                    try:
+                        f()
+                    except Exception as e:
+                        try:
+                            import sys
+                            sys.stderr.write('Exception ignored in: %r\n' % (f,))
+                            sys.stderr.write(type(e).__name__ + ': ' + str(e) + '\n')
+                        except Exception:
+                            pass
+        finally:
+            cls._shutdown = True
+            if reenable_gc:
+                import gc
+                gc.enable()
+
+weakref.finalize = finalize
+weakref._run_exitfuncs = finalize._exitfunc
+del finalize
+
 # Ellipsis 单例（2026-11-22）：`...` 词法脱糖为名 Ellipsis（parser P_DOT3 → NK_Name）
 # 类型名 ellipsis（CPython 3.15 的叫法；3.13/3.14 叫 EllipsisType）
 class ellipsis:
