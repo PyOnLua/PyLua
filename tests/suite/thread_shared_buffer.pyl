@@ -1,0 +1,92 @@
+# thread_shared.Buffer / Array：定长字节区、类型数组、零拷贝 memoryview、原子操作、命名与越界
+import gc
+import thread_shared as ts
+
+b = ts.buffer(64, name='tbuf')
+print(len(b), b.name)
+b.write(0, b'hello')
+print(b.read(0, 5), b[0], b[1])
+b[1] = 65
+print(bytes(b.view(0, 5)))
+print(bytes(b[0:5]))
+
+m = memoryview(b)
+m[0] = 72
+print(b.read(0, 5))
+s = b[0:5]
+s[4] = 33
+print(b.read(0, 5))
+ro = b.view(0, 5, True)
+try:
+    ro[0] = 1
+    print('ro-write: none')
+except TypeError as e:
+    print('ro-write blocked')
+b.fill(7)
+print(b.read(0, 4))
+
+b.store_i64(8, 42)
+print(b.load_i64(8), b.add_i64(8, 8), b.load_i64(8))
+print(b.cas_i64(8, 50, 7), b.exchange_i64(8, 99), b.load_i64(8))
+b.store_i32(16, -5)
+print(b.load_i32(16))
+b.store_f64(24, 1.5)
+print(b.load_f64(24))
+try:
+    b.load_i64(9)
+    print('misalign: none')
+except ValueError:
+    print('misalign ValueError')
+try:
+    b.load_i64(60)
+    print('oob: none')
+except ValueError:
+    print('oob ValueError')
+
+a = ts.array('q', 4, name='tarr')
+a.store(0, 10)
+a.store(1, -3)
+print(len(a), a.typecode, a.itemsize, a.load(0), a.add(0, 5), a.load(0))
+print(a.cas(0, 15, 20), a.cas(0, 15, 9), a.load(0), a[1])
+a[2] = 123
+print(a[2], a.load(2))
+av = a[0:2]
+print(av.tobytes())
+try:
+    a.add(2, 1)
+except Exception as e:
+    print('add-ok')
+print(a.load(2))
+
+# 切片反向（负步长）视图
+bb = ts.buffer(4)
+bb.write(0, b'abcd')
+print(bb[::-1].tobytes(), bb[3:0:-2].tobytes())
+
+# owner 保活：只留 memoryview，Block 句柄被 GC 回收后视图仍可读
+v = memoryview(b)
+b = None
+gc.collect()
+gc.collect()
+print(v[0], bytes(v[0:5]))
+
+# 命名 open / id / attach / unlink
+b2 = ts.open('tbuf')
+print(len(b2))
+b3 = ts.attach(ts.id(b2))
+print(len(b3))
+ts.unlink('tbuf')
+try:
+    ts.open('tbuf')
+    print('missing-name: none')
+except ValueError:
+    print('missing-name ValueError')
+
+# 类型检查：write 拒绝 str
+try:
+    b2.write(0, 'text')
+    print('str-write: none')
+except TypeError:
+    print('str-write TypeError')
+
+print('buffer-done')

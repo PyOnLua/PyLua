@@ -1,0 +1,129 @@
+# thread_shared — 进程内多 VM 线程共享数据结构（脚本前端；原生核 _thread_shared）。
+# 设计见 docs/线程共享数据结构.md：Buffer / Array / Queue，数据在 GC 堆外，memoryview 零拷贝。
+
+import _thread_shared as _ts
+
+class Full(Exception):
+    """队列已满（保留异常类型；超时路径按文档抛 TimeoutError）。"""
+
+class Empty(Exception):
+    """队列为空（保留异常类型；超时路径按文档抛 TimeoutError）。"""
+
+
+def buffer(size, name=None):
+    """创建定长字节区（size 字节）；可选 name 注册到进程级名字表。"""
+    return _ts.create_buffer(size, name)
+
+
+def array(typecode, count, name=None):
+    """创建定长类型数组（型码 b B h H i I l L q Q f d）。"""
+    return _ts.create_array(typecode, count, name)
+
+
+def queue(capacity, slot_size, name=None):
+    """创建有界 MPMC 无锁队列（capacity 向上取 2 的幂；单槽 slot_size 字节）。"""
+    return _ts.create_queue(capacity, slot_size, name)
+
+
+def open(name):
+    """按名字打开已注册共享区，返回新句柄（引用计数 +1）。"""
+    return _ts.open(name)
+
+
+def attach(region_id):
+    """按进程内 id 打开匿名共享区（跨线程经 threads.spawn 参数传 id）。"""
+    return _ts.attach(region_id)
+
+
+def id(block):
+    """返回共享区进程内唯一 id（int，可跨线程传递）。"""
+    return _ts.region_id(block)
+
+
+def unlink(name):
+    """删除名字引用（已有句柄继续有效；引用归零释放共享区）。"""
+    return _ts.unlink(name)
+
+
+class Slot:
+    """Queue 槽位生命周期封装：view()/commit(n)/abort()/release() + 上下文管理。"""
+
+    def __init__(self, block, token, mv=None):
+        self.block = block
+        self.token = token
+        self._mv = mv
+        self._state = block._token_state(token)  # 1=reserved(tx) 2=ready(acquired rx)
+        if self._state == 0:
+            raise ValueError('invalid queue token')
+        self._done = False
+
+    def view(self):
+        if self._done:
+            raise ValueError('slot already finished')
+        if self._mv is None:
+            self._mv = self.block._slot_view(self.token)
+        return self._mv
+
+    def _finish(self):
+        self._done = True
+        if self._mv is not None:
+            try:
+                self._mv.release()
+            except Exception:
+                pass
+            self._mv = None
+
+    def commit(self, n):
+        if self._done:
+            raise ValueError('slot already finished')
+        self.block.commit(self.token, n)
+        self._finish()
+
+    def abort(self):
+        if self._done:
+            raise ValueError('slot already finished')
+        self.block.abort(self.token)
+        self._finish()
+
+    def release(self):
+        if self._done:
+            raise ValueError('slot already finished')
+        self.block.release(self.token)
+        self._finish()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if not self._done:
+            try:
+                if self._state == 2:
+                    self.release()
+                else:
+                    self.abort()
+            except Exception:
+                self._finish()
+        return False
+
+    def __del__(self):
+        if not self._done:
+            try:
+                if self._state == 2:
+                    self.block.release(self.token)
+                else:
+                    self.block.abort(self.token)
+            except Exception:
+                pass
+            self._done = True
+
+
+def reserve_slot(q, timeout=None):
+    """reserve + 包装为 Slot 的便捷路径。"""
+    mv, tok = q.reserve(timeout)
+    return Slot(q, tok, mv)
+
+
+def acquire_slot(q, timeout=None):
+    """acquire + 包装为 Slot 的便捷路径。"""
+    mv, tok = q.acquire(timeout)
+    return Slot(q, tok, mv)

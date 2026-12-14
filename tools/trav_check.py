@@ -89,6 +89,7 @@ TAG_STRUCT = {
     "T_U32STR": "U32Str",
     "T_ARRAY": "Array",  # 2026-11-28 批次3b：数据面 raw 字节（uint8_t* 非托管）——trav_none 同 ByteArray,
     "T_LRU": "LruCache",  # 2026-11-28 批次5B-B8：fn/map/槽位 key·val（gc_trav_lru）
+    "T_SHARED": "SharedObj",  # thread_shared 轮：region 数据在 GC 堆外，句柄无 GC 子引用（trav_none）
 }
 
 # 有意不 traverse 的 (结构体, 字段) → 理由。新增豁免必须写理由（复核用）。

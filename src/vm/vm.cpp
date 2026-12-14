@@ -1937,7 +1937,7 @@ static Value mv_ctor(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     }
     return v_ptrv(m);
   }
-  if (v_is_byteslike(a0) || (v_is_ptr(a0) && v_ptr(a0)->tt == T_ARRAY))
+  if (v_is_byteslike(a0) || (v_is_ptr(a0) && (v_ptr(a0)->tt == T_ARRAY || v_ptr(a0)->tt == T_SHARED)))
     return v_ptrv(pyl_new_memview(vm, a0));
   pyl_error(vm, EXC_TYPE, "memoryview: a bytes-like object is required, not '%s'",
             pyl_type_name(vm, a0));

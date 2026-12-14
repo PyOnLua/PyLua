@@ -1,0 +1,16 @@
+4 16 0 True False
+1 False False
+b'abc' 0
+16
+5 b'hello'
+b'ok'
+True
+put-timeout TimeoutError
+recv-timeout TimeoutError
+b'data'
+b'hi'
+b''
+1 8
+held-put TimeoutError
+b'cd'
+queue-done

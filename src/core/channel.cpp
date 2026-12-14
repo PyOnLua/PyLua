@@ -939,6 +939,7 @@ void pyl_threads_note_vm_destroy(VM& vm) {
 }
 
 void pyl_threads_shutdown(bool join_all) {
+  pyl_thread_shared_shutdown();  // 置关闭标志：唤醒阻塞在 queue reserve/acquire 的线程
   std::vector<ThreadImpl*> ts;
   std::vector<ChanImpl*> cs;
   { std::lock_guard<std::mutex> g(g_m);

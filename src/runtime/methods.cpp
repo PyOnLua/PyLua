@@ -4006,6 +4006,8 @@ void rt_register_methods(VM& vm) {
 
   // u32str 方法表
   rt_register_u32str_methods(vm);
+  // thread_shared Block 方法表（thread_shared.cpp）
+  rt_register_thread_shared_methods(vm);
   // 内建继承（含标量 str/bytes/bytearray/int/float）：须在所有方法表登记完之后
   rt_register_payload_types(vm);
 }

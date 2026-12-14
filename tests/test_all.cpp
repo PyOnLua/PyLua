@@ -447,6 +447,117 @@ static void test_threads_spawn() {
   remove("_thtest_mod.pyl");
 }
 
+// thread_shared（2026-12-15）：共享 region（Buffer/Array/Queue）、零拷贝 memoryview、
+// 原子计数与 MPMC 队列、命名/引用计数/owner 保活。
+static void test_thread_shared() {
+  mark("[tssh] enter\n");
+  FILE* f = fopen("_tssh_mod.pyl", "w");
+  if (!f) { CHECK(false); return; }
+  fputs(
+      "import thread_shared\n"
+      "def counter(bid, rounds):\n"
+      "    b = thread_shared.attach(bid)\n"
+      "    for i in range(rounds):\n"
+      "        b.add_i64(0, 1)\n"
+      "    return rounds\n"
+      "def producer(qid, n, tag):\n"
+      "    q = thread_shared.attach(qid)\n"
+      "    for i in range(n):\n"
+      "        q.put(bytes((tag, i & 255)))\n"
+      "    return n\n"
+      "def consumer(qid, n):\n"
+      "    q = thread_shared.attach(qid)\n"
+      "    total = 0\n"
+      "    for i in range(n):\n"
+      "        d = q.recv(10.0)\n"
+      "        if len(d) != 2:\n"
+      "            raise ValueError('bad msg')\n"
+      "        total = total + d[0] * 256 + d[1]\n"
+      "    return total\n"
+      "def write_buf(bid, pos, payload):\n"
+      "    b = thread_shared.attach(bid)\n"
+      "    b.write(pos, payload)\n"
+      "    return len(payload)\n"
+      "def read_buf(bid, pos, n):\n"
+      "    return thread_shared.attach(bid).read(pos, n)\n",
+      f);
+  fclose(f);
+  VM* vm = vm_create();
+  const char* src =
+      "import gc, threads\n"
+      "import thread_shared as ts\n"
+      "b = ts.buffer(64, name='cppbuf')\n"
+      "assert len(b) == 64 and b.name == 'cppbuf'\n"
+      "b.write(0, b'hello')\n"
+      "assert b.read(0, 5) == b'hello' and b[0] == 104\n"
+      "v = memoryview(b)\n"
+      "b = None\n"
+      "gc.collect(); gc.collect()\n"
+      "assert v[0] == 104 and bytes(v[0:5]) == b'hello'\n"
+      "b2 = ts.open('cppbuf')\n"
+      "b3 = ts.attach(ts.id(b2))\n"
+      "ts.unlink('cppbuf')\n"
+      "assert len(b2) == 64 and len(b3) == 64\n"
+      "try:\n"
+      "    ts.open('cppbuf'); raise ValueError('name still open')\n"
+      "except ValueError:\n"
+      "    pass\n"
+      "b2.store_i64(8, 41)\n"
+      "assert b2.add_i64(8, 1) == 41 and b3.load_i64(8) == 42\n"
+      "a = ts.array('i', 4)\n"
+      "a.store(0, 7)\n"
+      "assert a.load(0) == 7 and a.add(0, 3) == 7 and a.cas(0, 10, 1) and a.load(0) == 1\n"
+      "q = ts.queue(2, 8)\n"
+      "q.put(b'ab')\n"
+      "mv, tok = q.reserve()\n"
+      "q.abort(tok)\n"
+      "assert q.recv() == b'ab'\n"
+      "q.put(b'xy')\n"
+      "mv2, tok2 = q.acquire()\n"
+      "assert bytes(mv2) == b'xy'\n"
+      "q.release(tok2)\n"
+      "try:\n"
+      "    ts.queue(1, 8).recv(timeout=0.01); raise ValueError('no timeout')\n"
+      "except TimeoutError:\n"
+      "    pass\n"
+      "cb = ts.buffer(16)\n"
+      "ws = []\n"
+      "for i in range(4):\n"
+      "    ws.append(threads.spawn('_tssh_mod.counter', args=(ts.id(cb), 2000)))\n"
+      "for t in ws:\n"
+      "    threads.join(t)\n"
+      "assert cb.load_i64(0) == 8000\n"
+      "mq = ts.queue(128, 16)\n"
+      "ps = []\n"
+      "cs = []\n"
+      "for i in range(4):\n"
+      "    ps.append(threads.spawn('_tssh_mod.producer', args=(ts.id(mq), 200, i + 1)))\n"
+      "for i in range(4):\n"
+      "    cs.append(threads.spawn('_tssh_mod.consumer', args=(ts.id(mq), 200)))\n"
+      "for t in ps:\n"
+      "    threads.join(t)\n"
+      "tot = 0\n"
+      "for t in cs:\n"
+      "    tot = tot + threads.join(t)\n"
+      "exp = 0\n"
+      "for tag in range(1, 5):\n"
+      "    for i in range(200):\n"
+      "        exp = exp + tag * 256 + (i & 255)\n"
+      "assert tot == exp\n"
+      "sb = ts.buffer(32)\n"
+      "t = threads.spawn('_tssh_mod.write_buf', args=(ts.id(sb), 4, b'worker'))\n"
+      "assert threads.join(t) == 6 and bytes(sb.view(4, 6)) == b'worker'\n"
+      "t2 = threads.spawn('_tssh_mod.read_buf', args=(ts.id(sb), 4, 6))\n"
+      "assert threads.join(t2) == b'worker'\n"
+      "print('tssh-ok')\n";
+  int rc = pyl_run_source(*vm, src, (uint32_t)strlen(src), "<tssh-test>");
+  CHECK(rc == 0);
+  vm_destroy(vm);
+  pyl_threads_shutdown(true);
+  remove("_tssh_mod.pyl");
+  mark("[tssh] done\n");
+}
+
 // u32str（2026-11-24 u32str 轮）：C 层锁死跨类型不变式——同文本 u32str 与 str 的 hash
 // 必须相等（dict 键/set 元素互通的根基；参照串由本测自带的独立 UTF-8 编码器产出，
 // 不依赖被测的 pyl_u32str_to_str——它只是把 hash 抄过去，不能自证）；再在 stress+poison
@@ -5400,6 +5511,7 @@ int main(int argc, char** argv) {
     {"codec_tables", test_codec_tables},
     {"kara", test_bigint_karatsuba},
     {"threads", test_threads_spawn},
+    {"thread_shared", test_thread_shared},
     {"gc_registry", test_gc_registry},
     {"u32str", test_u32str},
     {"embed_roots", test_embed_roots},

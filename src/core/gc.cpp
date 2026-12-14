@@ -1292,6 +1292,13 @@ static void gc_before_sweep(void* user, bool major) {
   if (ctx.major) vmp->gc.heap->for_each_object(cb, &ctx);
   else vmp->gc.heap->for_each_young_object(cb, &ctx);
 }
+static void gc_free_shared(VM&, GCObject* o) {
+  SharedObj* s = (SharedObj*)o;
+  if (s->region) {
+    pyl_thread_shared_region_release(s->region);
+    s->region = nullptr;
+  }
+}
 static void gc_free_csvreader(VM& vm, GCObject* o) {
   gc_pf_free(vm, ((CsvReader*)o)->field, o);
 }
@@ -1552,6 +1559,7 @@ static void gc_register_builtins_static() {
   gc_register_type(T_FRAME, "frame", gc_trav_frame, gc_free_none);
   gc_register_type(T_MONITOR, "monitoring", gc_trav_monitor, gc_free_monitor);
   gc_register_type(T_SHAPE, "shape", gc_trav_shape, gc_free_shape);
+  gc_register_type(T_SHARED, "shared", gc_trav_none, gc_free_shared);
 }
 
 static void gc_ensure_registry() {

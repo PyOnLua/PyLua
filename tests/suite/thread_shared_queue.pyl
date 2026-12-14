@@ -1,0 +1,75 @@
+# thread_shared.Queue：有界 MPMC 环单线程语义（put/recv、reserve/commit/abort、acquire/release、Slot、超时）
+import gc
+import thread_shared as ts
+
+q = ts.queue(3, 16)
+print(q.capacity, q.slot_size, q.qsize(), q.empty(), q.full())
+q.put(b'abc')
+print(q.qsize(), q.empty(), q.full())
+print(q.recv(), q.qsize())
+
+# reserve/commit 零拷贝发送 + acquire/release 零拷贝接收
+mv, tok = q.reserve()
+print(len(mv))
+mv[:5] = b'hello'
+q.commit(tok, 5)
+mv2, tok2 = q.acquire()
+print(len(mv2), bytes(mv2))
+q.release(tok2)
+
+# abort：tombstone 被消费者跳过
+mv, tok = q.reserve()
+mv[:3] = b'bad'
+q.abort(tok)
+q.put(b'ok')
+print(q.recv())
+
+# 满/空超时
+for i in range(4):
+    q.put(b'12345678')
+print(q.full())
+try:
+    q.put(b'x', timeout=0.02)
+    print('put-timeout: none')
+except TimeoutError:
+    print('put-timeout TimeoutError')
+q2 = ts.queue(2, 8)
+try:
+    q2.recv(timeout=0.02)
+    print('recv-timeout: none')
+except TimeoutError:
+    print('recv-timeout TimeoutError')
+for i in range(4):
+    q.recv()
+
+# Slot 封装 + 上下文管理
+s = ts.reserve_slot(q)
+s.view()[:4] = b'data'
+s.commit(4)
+sl = ts.acquire_slot(q)
+print(bytes(sl.view()))
+sl.release()
+with ts.reserve_slot(q) as slot:
+    slot.view()[:2] = b'hi'
+    slot.commit(2)
+print(q.recv())
+
+# 零长度消息
+q.put(b'')
+print(repr(q.recv()))
+
+# capacity=1：acquire 持有槽位期间生产者必须等待（不得覆盖未 release 的槽）
+q1 = ts.queue(1, 8)
+print(q1.capacity, q1.slot_size)
+q1.put(b'ab')
+hmv, htok = q1.acquire()
+try:
+    q1.put(b'cd', timeout=0.02)
+    print('held-put: none')
+except TimeoutError:
+    print('held-put TimeoutError')
+q1.release(htok)
+q1.put(b'cd')
+print(q1.recv())
+
+print('queue-done')

@@ -4174,11 +4174,12 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->prim_types[PK_ARRAY] = new_prim_type(*vm, "array", PK_ARRAY);
   vm->prim_types[PK_LRU] = new_prim_type(*vm, "_lru_cache_wrapper", PK_LRU);
   vm->prim_types[PK_FRAME] = new_prim_type(*vm, "frame", PK_FRAME);  // 调试帧对象
+  vm->prim_types[PK_SHARED] = new_prim_type(*vm, "Block", PK_SHARED);  // thread_shared 句柄
   // 带所属模块的内建类型（CPython：repr 是 <class 're.Pattern'>、__module__ 是 're'）
   static const struct { PrimKind k; const char* mod; } OWNED[] = {
       {PK_REGEX, "re"},         {PK_REMATCH, "re"},         {PK_DECIMAL, "decimal"},
       {PK_DECCTX, "decimal"},   {PK_WEAKREF, "weakref"},    {PK_CSVDIALECT, "_csv"},
-      {PK_CSVREADER, "_csv"},   {PK_CSVWRITER, "_csv"}};
+      {PK_CSVREADER, "_csv"},   {PK_CSVWRITER, "_csv"},     {PK_SHARED, "thread_shared"}};
   for (const auto& e : OWNED)
     dict_set_str(*vm, vm->prim_types[e.k]->dict, pyl_str_c(*vm, "__module__"),
                  v_ptrv(pyl_str_c(*vm, e.mod)));
@@ -4251,6 +4252,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
           {PK_SUPER, 21762},        {PK_WEAKREF, 23810},       {PK_METHOD, 22914},
           {PK_MEMVIEW, 20770},
           {PK_ARRAY, 22304},
+          {PK_SHARED, 20770},
           {PK_MAP, 546050},         {PK_FILTER, 546050},       {PK_ZIP, 546050},
           {PK_CALLABLEITER, 545154},
       };

@@ -1,0 +1,6 @@
+counter 8000
+mpmc 1200 True
+written 6 b'worker'
+readback b'worker'
+visible b'A\x00\x00\x00wo'
+atomic-done

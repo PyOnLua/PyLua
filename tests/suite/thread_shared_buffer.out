@@ -1,0 +1,26 @@
+64 tbuf
+b'hello' 104 101
+b'hAllo'
+b'hAllo'
+b'HAllo'
+b'HAll!'
+ro-write blocked
+b'\x07\x07\x07\x07'
+42 42 50
+True 7 99
+-5
+1.5
+misalign ValueError
+oob ValueError
+4 q 8 10 10 15
+True False 20 -3
+123 123
+b'\x14\x00\x00\x00\x00\x00\x00\x00\xfd\xff\xff\xff\xff\xff\xff\xff'
+124
+b'dcba' b'db'
+7 b'\x07\x07\x07\x07\x07'
+64
+64
+missing-name ValueError
+str-write TypeError
+buffer-done

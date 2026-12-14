@@ -3672,7 +3672,7 @@ void rt_register_stdlib(VM& vm) {
   {  // sys.stdlib_module_names：已提供 + 常见 CPython 标准库名（frozenset；接口探测用）
     static const char* NAMES[] = {
         "builtins", "sys", "math", "json", "gc", "serialize", "weakref", "zlib", "array",
-        "threads", "ctypes", "locale", "setuptools", "decimal", "base64", "csv", "cmath", "cProfile",
+        "threads", "thread_shared", "ctypes", "locale", "setuptools", "decimal", "base64", "csv", "cmath", "cProfile",
         "pstats", "re", "os", "ntpath", "posixpath", "random", "time", "genericpath",
         "annotationlib", "functools", "asyncio", "itertools", "contextlib", "dataclasses",
         "enum", "heapq", "bisect", "operator", "collections", "codecs", "datetime",
@@ -3877,6 +3877,7 @@ void rt_register_stdlib(VM& vm) {
 
   rt_register_zip(vm);
   rt_register_monitoring(vm);  // 调试体系：sys.monitoring / sys._getframe / settrace 桥
+  rt_register_thread_shared(vm);  // _thread_shared 原生核（脚本前端 stdlib/thread_shared.pyl）
 }
 
 }  // namespace pyl

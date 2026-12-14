@@ -669,6 +669,17 @@ MemView* pyl_new_memview(VM& vm, Value owner) {
     ro = 0;
     itemsize = arr_itemsize(a);
     fmt = (uint8_t)arr_typecode_char(a);
+  } else if (o->tt == T_SHARED) {
+    SharedObj* s = (SharedObj*)o;
+    if (s->kind == SHARED_KIND_QUEUE)
+      pyl_error(vm, EXC_TYPE, "memoryview() does not accept a Queue block; use reserve()/acquire()");
+    d = s->data;
+    n = s->len;
+    ro = 0;
+    if (s->kind == SHARED_KIND_ARRAY) {
+      itemsize = mv_itemsize_of(s->tc);
+      fmt = s->tc;
+    }
   } else {
     ByteArray* b = (ByteArray*)o;
     d = b->data;
@@ -695,6 +706,66 @@ MemView* pyl_new_memview(VM& vm, Value owner) {
   if (o->tt == T_BYTEARRAY) ((ByteArray*)o)->exports++;
   else if (o->tt == T_ARRAY) ((Array*)o)->exports++;
   return m;
+}
+
+// thread_shared：memoryview 零拷贝视图（owner=SharedObj 保活；region 定长不搬不移）
+static Value shared_make_view(VM& vm, Value block, const uint8_t* data, uint32_t count,
+                              uint32_t itemsize, uint8_t fmt, int64_t step, uint8_t readonly) {
+  __int128 sst = (__int128)step * (__int128)itemsize;
+  if (sst > INT64_MAX || sst < INT64_MIN)
+    pyl_error(vm, EXC_OVERFLOW, "thread_shared view stride overflow");
+  MemView* m = (MemView*)gc_alloc(vm, T_MEMVIEW, sizeof(MemView) + 2 * sizeof(int64_t));
+  m->owner = block;
+  gc_barrier(vm, (GCObject*)m, block);
+  m->data = data;
+  m->hash = 0;
+  m->len = count;
+  m->itemsize = itemsize;
+  m->ndim = 1;
+  m->fmt = fmt;
+  m->at_prefix = 0;
+  m->readonly = readonly;
+  m->released = 0;
+  m->hash_ok = 0;
+  int64_t shape[1] = {(int64_t)count};
+  int64_t strides[1] = {(int64_t)sst};
+  m->contig = mv_contig_of(1, itemsize, shape, strides);
+  mv_shape(m)[0] = shape[0];
+  mv_strides(m)[0] = strides[0];
+  return v_ptrv(m);
+}
+
+Value pyl_new_shared_view(VM& vm, Value block, uint32_t offset, uint32_t count,
+                          int64_t step, uint8_t readonly) {
+  if (!(v_is_ptr(block) && v_ptr(block)->tt == T_SHARED))
+    pyl_error(vm, EXC_TYPE, "shared view requires a Block");
+  SharedObj* s = (SharedObj*)v_ptr(block);
+  if (s->kind == SHARED_KIND_QUEUE)
+    pyl_error(vm, EXC_TYPE, "Queue block view must be obtained via reserve()/acquire()");
+  uint32_t itemsize = 1;
+  uint8_t fmt = 'B';
+  if (s->kind == SHARED_KIND_ARRAY) {
+    itemsize = mv_itemsize_of(s->tc);
+    fmt = s->tc;
+  }
+  if (offset > s->len)
+    pyl_error(vm, EXC_VALUE, "shared view range out of bounds");
+  if (count > 0) {
+    if (offset >= s->len) pyl_error(vm, EXC_VALUE, "shared view range out of bounds");
+    __int128 last = (__int128)offset + (__int128)(count - 1) * (__int128)step;
+    if (last < 0 || last >= (__int128)s->len)
+      pyl_error(vm, EXC_VALUE, "shared view range out of bounds");
+  }
+  const uint8_t* data = s->data + (size_t)offset * (size_t)itemsize;
+  return shared_make_view(vm, block, data, count, itemsize, fmt, step, readonly);
+}
+
+Value pyl_new_shared_byte_view(VM& vm, Value block, uint64_t byte_off, uint32_t count,
+                               uint8_t readonly) {
+  if (!(v_is_ptr(block) && v_ptr(block)->tt == T_SHARED))
+    pyl_error(vm, EXC_TYPE, "shared view requires a Block");
+  SharedObj* s = (SharedObj*)v_ptr(block);
+  return shared_make_view(vm, block, s->data + byte_off, count, 1, 'B', 1, readonly);
 }
 
 // 原生格式码 → 元素字节数（Windows x64 LLP64：l/L=4、n/N=8；CPython _struct native_table 同）。
@@ -2932,6 +3003,7 @@ static PrimKind prim_kind(VM& vm, Value v) {
     case T_TUPLE: return PK_TUPLE;
     case T_RANGE: return PK_RANGE;
     case T_ARRAY: return PK_ARRAY;
+    case T_SHARED: return PK_SHARED;
     case T_LRU: return PK_LRU;
     case T_FRAME: return PK_FRAME;
     case T_INT64: return PK_INT;
@@ -3057,6 +3129,7 @@ const char* pyl_type_name(VM& vm, Value v) {
                                        : ((DictView*)o)->kind == 1 ? "dict_values" : "dict_items";
     case T_MAPPINGPROXY: return "mappingproxy";
     case T_MEMVIEW: return "memoryview";  // 本次轮
+    case T_SHARED: return "Block";
     case T_NATITER:
       switch (((NatIter*)o)->kind) {
         case 1: return "map";
@@ -3930,6 +4003,9 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
     }
     if (o->tt == T_MEMVIEW) {  // 数据 getset（本次轮；未命中落方法表）
       if (mv_getset(vm, (MemView*)o, name, out)) return true;
+    }
+    if (o->tt == T_SHARED) {
+      if (pyl_thread_shared_getattr(vm, (SharedObj*)o, name, out)) return true;
     }
     if (o->tt == T_SLICE) {  // start / stop / step（槽位原样存）；其余名落方法表
       Slice* s = (Slice*)o;
@@ -4805,6 +4881,10 @@ static Value pyl_getattr_impl(VM& vm, Value obj, Str* name, bool use_getattr, bo
     if (o->tt == T_MEMVIEW) {  // 数据 getset（本次轮；未命中落方法表——tobytes 等）
       Value gv;
       if (mv_getset(vm, (MemView*)o, name, &gv)) return gv;
+    }
+    if (o->tt == T_SHARED) {
+      Value gv;
+      if (pyl_thread_shared_getattr(vm, (SharedObj*)o, name, &gv)) return gv;
     }
     if (o->tt == T_PLUGIN) {
       PluginObj* po = (PluginObj*)o;
@@ -5951,6 +6031,32 @@ Value pyl_getitem(VM& vm, Value obj, Value key) {
         }
         pyl_error(vm, EXC_TYPE, "array indices must be integers, not %s", pyl_type_name(vm, key));
       }
+      case T_SHARED: {
+        SharedObj* s = (SharedObj*)o;
+        if (s->kind == SHARED_KIND_QUEUE)
+          pyl_error(vm, EXC_TYPE, "thread_shared.Queue block is not subscriptable");
+        uint32_t itemsize = 1;
+        uint8_t fmt = 'B';
+        if (s->kind == SHARED_KIND_ARRAY) {
+          itemsize = mv_itemsize_of(s->tc);
+          fmt = s->tc;
+        }
+        if (v_as_int64(vm, key, &idx)) {
+          if (idx < 0) idx += s->len;
+          if (idx < 0 || idx >= (int64_t)s->len)
+            pyl_error(vm, EXC_INDEX, "shared block index out of range");
+          return mv_unpack_one(vm, s->data + (size_t)idx * itemsize, fmt, itemsize);
+        }
+        if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
+          int64_t lo, hi, st;
+          slice_bounds(vm, (int64_t)s->len, (Slice*)v_ptr(key), &lo, &hi, &st);
+          uint32_t cnt = slice_count(lo, hi, st);
+          uint32_t offset = cnt ? (uint32_t)lo : 0;
+          return pyl_new_shared_view(vm, obj, offset, cnt, st, 0);
+        }
+        pyl_error(vm, EXC_TYPE, "Block indices must be integers or slices, not %s",
+                  pyl_type_name(vm, key));
+      }
       case T_BYTES: case T_BYTEARRAY: {  // 字节级索引：int → 0..255；slice → 同型
         if (v_as_int64(vm, key, &idx)) {
           uint32_t n = v_bl_len(obj);
@@ -6253,6 +6359,49 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
       }
       pyl_error(vm, EXC_TYPE, "array indices must be integers, not %s", pyl_type_name(vm, key));
     }
+    if (o->tt == T_SHARED) {
+      SharedObj* s = (SharedObj*)o;
+      if (s->kind == SHARED_KIND_QUEUE)
+        pyl_error(vm, EXC_TYPE, "thread_shared.Queue block is not subscriptable");
+      LocalPin lpk(vm, key), lpv(vm, v);
+      if (v_as_int64(vm, key, &idx)) {
+        if (idx < 0) idx += s->len;
+        if (idx < 0 || idx >= (int64_t)s->len)
+          pyl_error(vm, EXC_INDEX, "shared block assignment index out of range");
+        if (s->kind == SHARED_KIND_BUFFER) {
+          int64_t val;
+          if (!v_as_int64(vm, v, &val))
+            pyl_error(vm, EXC_TYPE, "an integer is required (got %s)", pyl_type_name(vm, v));
+          if (val < 0 || val > 255)
+            pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
+          s->data[idx] = (uint8_t)val;
+          return;
+        }
+        uint32_t itemsize = mv_itemsize_of(s->tc);
+        mv_pack_one(vm, s->data + (size_t)idx * itemsize, s->tc, itemsize, v);
+        return;
+      }
+      if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE && s->kind == SHARED_KIND_BUFFER) {
+        int64_t lo, hi, st;
+        slice_bounds(vm, (int64_t)s->len, (Slice*)v_ptr(key), &lo, &hi, &st);
+        uint32_t cnt = slice_count(lo, hi, st);
+        const uint8_t* rdata = nullptr;
+        uint32_t rlen = 0;
+        if (!pyl_buffer_view(vm, v, &rdata, &rlen))
+          pyl_error(vm, EXC_TYPE, "a bytes-like object is required, not '%s'",
+                    pyl_type_name(vm, v));
+        if (rlen != cnt)
+          pyl_error(vm, EXC_VALUE, "shared buffer slice assignment size mismatch");
+        if (st == 1)
+          memmove(s->data + lo, rdata, (size_t)cnt);
+        else
+          for (uint32_t i = 0; i < cnt; i++)
+            s->data[lo + (int64_t)i * st] = rdata[i];
+        return;
+      }
+      pyl_error(vm, EXC_TYPE, "'%s' object does not support item assignment",
+                pyl_type_name(vm, obj));
+    }
     if (o->tt == T_DICT) {
       dict_set(vm, (Dict*)o, key, v);
       return;
@@ -6523,6 +6672,7 @@ bool pyl_truthy(VM& vm, Value v) {
     case T_U32STR: return ((U32Str*)o)->len != 0;
     case T_BYTEARRAY: return ((ByteArray*)o)->size != 0;
     case T_ARRAY: return ((Array*)o)->size != 0;
+    case T_SHARED: return ((SharedObj*)o)->len != 0;
     case T_MEMVIEW: {
       MemView* m = (MemView*)o;
       mv_check_live(vm, m);
@@ -6578,6 +6728,7 @@ uint64_t pyl_len(VM& vm, Value v) {
       case T_BYTES: return ((Bytes*)o)->len;      // 字节数（str 为码点数——语义域分离）
       case T_BYTEARRAY: return ((ByteArray*)o)->size;
       case T_ARRAY: return ((Array*)o)->size;
+      case T_SHARED: return ((SharedObj*)o)->len;
       case T_LIST: return ((List*)o)->size;
       case T_DICT: return ((Dict*)o)->elive;
       case T_TUPLE: return ((Tuple*)o)->len;

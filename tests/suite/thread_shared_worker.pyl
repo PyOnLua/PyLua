@@ -1,0 +1,35 @@
+# thread_shared 测试辅助模块（子线程无 print；经 threads.spawn 调用）
+import thread_shared
+
+def counter(bid, rounds):
+    b = thread_shared.attach(bid)
+    for i in range(rounds):
+        b.add_i64(0, 1)
+    return rounds
+
+def producer(qid, n, tag):
+    q = thread_shared.attach(qid)
+    for i in range(n):
+        q.put(bytes((tag, i & 255)))
+    return n
+
+def consumer(qid, n):
+    q = thread_shared.attach(qid)
+    total = 0
+    cnt = 0
+    for i in range(n):
+        d = q.recv(10.0)
+        if len(d) != 2:
+            raise ValueError('bad message length')
+        total = total + d[0] * 256 + d[1]
+        cnt = cnt + 1
+    return cnt * 1000000 + total
+
+def write_buf(bid, pos, payload):
+    b = thread_shared.attach(bid)
+    b.write(pos, payload)
+    return len(payload)
+
+def read_buf(bid, pos, n):
+    b = thread_shared.attach(bid)
+    return b.read(pos, n)

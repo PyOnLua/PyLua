@@ -1,0 +1,44 @@
+# thread_shared 跨 VM 线程：原子计数、4P/4C 队列 MPMC、共享字节零拷贝可见
+import threads
+import thread_shared as ts
+
+# 原子计数：4 线程 × 2000
+b = ts.buffer(64)
+ts_workers = []
+for i in range(4):
+    ts_workers.append(threads.spawn('thread_shared_worker.counter', args=(ts.id(b), 2000)))
+for t in ts_workers:
+    threads.join(t)
+print('counter', b.load_i64(0))
+
+# 4P/4C MPMC：每生产者 300 条、每消费者 300 条
+q = ts.queue(256, 16)
+ps = []
+cs = []
+for i in range(4):
+    ps.append(threads.spawn('thread_shared_worker.producer', args=(ts.id(q), 300, i + 1)))
+for i in range(4):
+    cs.append(threads.spawn('thread_shared_worker.consumer', args=(ts.id(q), 300)))
+for t in ps:
+    threads.join(t)
+tot = 0
+cnt = 0
+for t in cs:
+    r = threads.join(t)
+    cnt = cnt + r // 1000000
+    tot = tot + r % 1000000
+expected = 0
+for tag in range(1, 5):
+    for i in range(300):
+        expected = expected + tag * 256 + (i & 255)
+print('mpmc', cnt, tot == expected)
+
+# 共享字节区：子线程序列化写，父线程读零拷贝视图
+buf = ts.buffer(32)
+t = threads.spawn('thread_shared_worker.write_buf', args=(ts.id(buf), 4, b'worker'))
+print('written', threads.join(t), bytes(buf.view(4, 6)))
+t2 = threads.spawn('thread_shared_worker.read_buf', args=(ts.id(buf), 4, 6))
+print('readback', bytes(threads.join(t2)))
+buf[0] = 65
+print('visible', bytes(buf.view(0, 6)))
+print('atomic-done')

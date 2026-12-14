@@ -162,6 +162,7 @@ enum TypeTag : uint8_t {
   T_FRAME,    // 调试帧对象（调试体系轮，尾部追加；runtime/monitoring.cpp）
   T_MONITOR,  // sys.monitoring 状态（调试体系轮，尾部追加；懒建于 vm.mon）
   T_SHAPE,    // 对象布局 shape/hidden class（item 2，尾部追加）：不可变、可共享、GC 对象
+  T_SHARED,   // 线程共享区句柄（thread_shared 轮，尾部追加）：只持 region 引用，数据在 GC 堆外；非移动、无 traverse
   T_COUNT
 };
 static_assert(sizeof(TypeTag) == 1, "TypeTag 必须是单字节（与 GCObject::tt 一致）");
@@ -452,6 +453,19 @@ inline int64_t* mv_strides(MemView* m) { return (int64_t*)((char*)m + sizeof(Mem
 // threads 模块：句柄式 GC 对象
 struct Channel { GCObject h; int32_t cid; };
 struct ThreadH { GCObject h; int32_t tid; };
+// thread_shared：进程内共享区句柄（GC 对象；数据在 region malloc 内存，GC 只持引用计数）
+enum : uint32_t { SHARED_KIND_BUFFER = 0, SHARED_KIND_ARRAY = 1, SHARED_KIND_QUEUE = 2 };
+struct SharedObj {
+  GCObject h;
+  void* region;    // ThreadSharedRegion*（释放钩子递减引用计数）
+  uint8_t* data;   // 数据区基址（Buffer/Array 元素区；Queue=QueueCtrl 起点；region 定长，地址恒稳定）
+  uint64_t off;    // data 相对 region 基址的字节偏移
+  uint32_t len;    // Buffer=字节数；Array=元素数；Queue=容量
+  uint32_t kind;   // SHARED_KIND_*
+  uint8_t tc;      // Array 型码字符（Buffer/Queue 恒 'B'）
+  uint8_t flags;   // 保留
+  uint16_t pad;
+};
 // weakref：referent 为弱语义——不入 trav/不参与 barrier（不保活）
 struct WeakRef  { GCObject h; Value referent; Value callback; WeakRef* prev; WeakRef* next; };
 // 二进制扩展库对象：句柄式——self 指向插件 malloc 的纯 C 状态。
@@ -523,6 +537,7 @@ enum PrimKind : uint8_t {
   PK_ARRAY,
   PK_LRU,
   PK_FRAME,    // 帧对象（调试体系轮，尾部追加）
+  PK_SHARED,   // thread_shared.Block（thread_shared 轮，尾部追加；方法表 thread_shared.cpp）
   PK_MAX
 };
 
@@ -1439,6 +1454,20 @@ Value mv_derive(VM& vm, MemView* m, const uint8_t* data, uint32_t len, uint8_t r
 // 消费端统一解包（bytes|bytearray|memoryview → 数据指针+字节数）
 bool pyl_buffer_view(VM& vm, Value v, const uint8_t** data, uint32_t* len);
 
+// ---------------- thread_shared（进程内共享区 + memoryview 零拷贝视图） ----------------
+// 共享区句柄视图构造（object.cpp 实现）：offset/count 以元素为单位（Buffer itemsize=1；
+// Array 按型码），step 为元素步长；Queue 拒绝（只能经 reserve/acquire 取槽视图）。
+Value pyl_new_shared_view(VM& vm, Value block, uint32_t offset, uint32_t count,
+                          int64_t step, uint8_t readonly);
+// 字节偏移视图（Queue 槽视图用；相对 block->data 的字节偏移，itemsize=1/'B'）
+Value pyl_new_shared_byte_view(VM& vm, Value block, uint64_t byte_off, uint32_t count,
+                               uint8_t readonly);
+void pyl_thread_shared_region_release(void* region);   // 句柄回收：refs--，归零释放 region
+void pyl_thread_shared_shutdown(void);                 // 进程退出：置关闭标志，唤醒等待者
+void rt_register_thread_shared(VM& vm);                // 注册 _thread_shared 原生模块
+void rt_register_thread_shared_methods(VM& vm);        // PK_SHARED 方法表登记
+bool pyl_thread_shared_getattr(VM& vm, SharedObj* s, Str* name, Value* out);  // capacity/slot_size 等
+
 uint64_t pyl_hash(VM& vm, Value v);
 // ============ B 轨写回：重入调用族的结果写回收进被调函数 ============
 // 背景：元方法/property/__iter__ 等用户代码重入可触发 stack_grow 搬栈——调用方的缓存 base（解释器循环唯一内部指针）跨调用即陈旧。
@@ -2100,6 +2129,7 @@ struct RootScope {
   PYL_KEEP_NONMOVING(Native)
   PYL_KEEP_NONMOVING(Upvalue)
   PYL_KEEP_NONMOVING(LruCache)
+  PYL_KEEP_NONMOVING(SharedObj)
 #undef PYL_KEEP_NONMOVING
 };
 

@@ -254,6 +254,14 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
                  ? pyl_str_fmt(vm, "<released memory at 0x%llx>", (unsigned long long)(uintptr_t)o)
                  : pyl_str_fmt(vm, "<memory at 0x%llx>", (unsigned long long)(uintptr_t)o);
     }
+    case T_SHARED: {
+      SharedObj* s = (SharedObj*)o;
+      if (s->kind == SHARED_KIND_BUFFER)
+        return pyl_str_fmt(vm, "<thread_shared.Buffer len=%u>", s->len);
+      if (s->kind == SHARED_KIND_ARRAY)
+        return pyl_str_fmt(vm, "<thread_shared.Array len=%u>", s->len);
+      return pyl_str_fmt(vm, "<thread_shared.Queue capacity=%u>", s->len);
+    }
     case T_MAPPINGPROXY: {  // mappingproxy({...})
       MappingProxy* mp = (MappingProxy*)o;
       Value dv = v_ptrv(mp->d);
