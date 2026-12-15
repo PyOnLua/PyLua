@@ -62,10 +62,8 @@ void dec_free_mpd(void* p) {
   List* lst = pyl_new_list(vm);
   Rooted<List*> rl(vm, lst);
   list_push(vm, lst, cls);
-  Value a1[1] = {v_ptrv(lst)};
-  Tuple* t = pyl_new_tuple(vm, a1, 1);
-  Rooted<Tuple*> rt(vm, t);
-  Value cargs[1] = {v_ptrv(t)};
+  // CPython 异常 args = ([信号类],)：列表作为唯一位置实参，不能再包一层 tuple
+  Value cargs[1] = {v_ptrv(lst)};
   Value inst = pyl_call(vm, cls, cargs, 1);
   pyl_throw(vm, inst);
 }
@@ -204,10 +202,11 @@ Value dec_from_cstr_exact(VM& vm, const char* s) {
   } hold;
   hold.p = m;
   CxxGuard<MpdHold> gh(vm, &hold);
-  // 前后空白剥除（CPython 构造器语义；内部空白仍语法错）
-  while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
+  // 前后空白剥除（CPython 构造器语义；内部空白仍语法错）——ASCII 空白含 \f/\v
+  while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == '\f' || *s == '\v') s++;
   const char* e = s + strlen(s);
-  while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\n' || e[-1] == '\r')) e--;
+  while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\n' || e[-1] == '\r' ||
+                   e[-1] == '\f' || e[-1] == '\v')) e--;
   std::string stripped(s, (size_t)(e - s));
   CxxGuard<std::string> gstripped(vm, &stripped);
   mpd_qset_string_exact(m, stripped.c_str(), &status);
@@ -777,10 +776,8 @@ bool dec_truthy(Decimal* dec) {
 
 Value dec_to_int(VM& vm, Decimal* dec) {
   mpd_t* d = dec_ptr(v_ptrv(dec));
-  if (mpd_isnan(d)) {
-    dec_signal_check(vm, nullptr, MPD_Invalid_operation);
+  if (mpd_isnan(d))  // CPython：qNaN/sNaN 均 ValueError（不发 InvalidOperation 信号）
     pyl_error(vm, EXC_VALUE, "cannot convert NaN to integer");
-  }
   if (mpd_isinfinite(d))
     pyl_error(vm, EXC_OVERFLOW, "cannot convert Infinity to integer");
   char* scis = mpd_to_sci(d, 1);
@@ -794,6 +791,8 @@ Value dec_to_int(VM& vm, Decimal* dec) {
 
 double dec_to_double(VM& vm, Decimal* dec) {
   mpd_t* d = dec_ptr(v_ptrv(dec));
+  if (mpd_issnan(d))  // CPython：sNaN 转 float 抛 ValueError
+    pyl_error(vm, EXC_VALUE, "cannot convert signaling NaN to float");
   if (mpd_isnan(d)) return std::numeric_limits<double>::quiet_NaN();
   if (mpd_isinfinite(d)) return mpd_sign(d) ? -HUGE_VAL : HUGE_VAL;
   // 直接走 mpd_to_sci + locale 无关解析
@@ -814,7 +813,10 @@ Value dec_unary(VM& vm, Op op, Value a) {
   mpd_context_t mc = dec_mpdctx(c);
   mpd_t* r = dec_mpd_new_checked(vm);
   uint32_t status = 0;
-  if (op == OP_SUB) mpd_qcopy_negate(r, dec_ptr(a), &status);  // 符号翻转（不舍入）
+  if (op == OP_SUB) {  // 符号翻转（不舍入）；sNaN 一元负号同 CPython 发 InvalidOperation
+    if (mpd_issnan(dec_ptr(a))) status |= MPD_Invalid_operation;
+    mpd_qcopy_negate(r, dec_ptr(a), &status);
+  }
   else if (op == OP_ADD) mpd_qplus(r, dec_ptr(a), &mc, &status);  // +d 施 context 舍入
   else {
     mpd_del(r);

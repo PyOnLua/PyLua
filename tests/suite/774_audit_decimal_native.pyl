@@ -1,0 +1,35 @@
+# 774 — 审核-15 decimal MEDIUM/LOW：sNaN 一元负号、NaN int/float 异常、空白剥除、
+# numbers.Number 注册、异常 args 单层结构。
+import decimal
+from decimal import Decimal
+import numbers
+
+ok = []
+for label, fn in (
+        ('plus-snan', lambda: +Decimal('sNaN')),
+        ('minus-snan', lambda: -Decimal('sNaN')),
+        ('int-nan', lambda: int(Decimal('NaN'))),
+        ('int-snan', lambda: int(Decimal('sNaN'))),
+        ('float-snan', lambda: float(Decimal('sNaN')))):
+    try:
+        fn()
+        ok.append(label + ':none')
+    except Exception as e:
+        ok.append(label + ':' + type(e).__name__)
+print('exceptions', ok)
+assert ok == ['plus-snan:InvalidOperation', 'minus-snan:InvalidOperation',
+              'int-nan:ValueError', 'int-snan:ValueError', 'float-snan:ValueError']
+
+print('qnan-float', str(float(Decimal('NaN'))))
+print('strip', Decimal('\f1\v'), Decimal(' \t\r\n1 \f\v'))
+print('number', isinstance(Decimal(1), numbers.Number))
+
+try:
+    Decimal(1) / Decimal(0)
+except decimal.DivisionByZero as e:
+    arg0 = e.args[0]
+    args_ok = (len(e.args) == 1 and isinstance(arg0, list) and
+               len(arg0) == 1 and arg0[0] is decimal.DivisionByZero)
+print('args-single', args_ok)
+assert args_ok
+print('774 done')

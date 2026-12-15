@@ -269,6 +269,12 @@ def _format_decimal(self, spec):
 _decimal._set_format_hook(_format_decimal)
 
 # ---------------- 门面 ----------------
+try:
+    import numbers as _numbers
+    _numbers.Number.register(Decimal)
+except Exception:
+    pass
+
 HAVE_THREADS = True
 
 def _test():

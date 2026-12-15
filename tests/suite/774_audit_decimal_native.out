@@ -1,0 +1,6 @@
+exceptions ['plus-snan:InvalidOperation', 'minus-snan:InvalidOperation', 'int-nan:ValueError', 'int-snan:ValueError', 'float-snan:ValueError']
+qnan-float nan
+strip 1 1
+number True
+args-single True
+774 done
