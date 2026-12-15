@@ -1,0 +1,8 @@
+unary-plus True
+unary-plus-bad ["str:bad operand type for unary +: 'str'", "NoneType:bad operand type for unary +: 'NoneType'"]
+bare-raise ['ValueError:v', 'RuntimeError:No active exception to reraise', 'RuntimeError:No active exception to reraise', 'ValueError:o', 'ValueError:o5', 'RuntimeError:No active exception to reraise']
+fstring-line True
+break-continue-clean True
+pep526 True
+class-load-name True
+770 done

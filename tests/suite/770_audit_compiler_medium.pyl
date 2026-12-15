@@ -1,0 +1,187 @@
+# 770 — 审核-15 编译器/VM MEDIUM：
+#   一元 + 语义、裸 raise 运行期活跃异常、f-string 表达式行号、
+#   break/continue 临时寄存器清理、PEP 526 属性/下标注解、类体 LOAD_NAME 回落。
+import weakref
+import gc
+from decimal import Decimal
+
+class Pos:
+    def __pos__(self):
+        return 'P'
+
+class NotImpl:
+    def __pos__(self):
+        return NotImplemented
+
+plus_ok = (+True == 1 and type(+True).__name__ == 'int' and +False == 0 and
+           +5 == 5 and +1.5 == 1.5 and +Pos() == 'P' and
+           +Decimal('1.5') == Decimal('1.5') and +NotImpl() is NotImplemented)
+print('unary-plus', plus_ok)
+assert plus_ok
+
+bad = []
+for v in ('abc', None):
+    try:
+        +v
+        bad.append('noerr')
+    except TypeError as e:
+        bad.append(type(v).__name__ + ':' + str(e))
+print('unary-plus-bad', bad)
+assert bad == ["str:bad operand type for unary +: 'str'",
+               "NoneType:bad operand type for unary +: 'NoneType'"]
+
+def f_finally_active():
+    try:
+        raise ValueError('v')
+    finally:
+        raise
+
+def f_finally_none():
+    try:
+        pass
+    finally:
+        raise
+
+class CM:
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+
+def f_with_none():
+    with CM():
+        raise
+
+def f_with_in_except():
+    try:
+        raise ValueError('o')
+    except ValueError:
+        with CM():
+            raise
+
+def inner_raise():
+    raise
+
+def f_nested():
+    try:
+        raise ValueError('o5')
+    except ValueError:
+        inner_raise()
+
+def f_after_except():
+    try:
+        raise ValueError('x')
+    except ValueError:
+        pass
+    raise
+
+def catch_type(fn):
+    try:
+        fn()
+        return 'none'
+    except Exception as e:
+        return type(e).__name__ + ':' + str(e)
+
+br = [catch_type(f_finally_active), catch_type(f_finally_none),
+      catch_type(f_with_none), catch_type(f_with_in_except),
+      catch_type(f_nested), catch_type(f_after_except)]
+print('bare-raise', br)
+assert br == ['ValueError:v', 'RuntimeError:No active exception to reraise',
+              'RuntimeError:No active exception to reraise', 'ValueError:o',
+              'ValueError:o5', 'RuntimeError:No active exception to reraise']
+
+# f-string 表达式行号（掉到 line 1 视为失败）
+def f_fstr_line():
+    x = 1
+    y = f"{1/0}"
+try:
+    f_fstr_line()
+    tb = ''
+except ZeroDivisionError as e:
+    tb = str(e.__traceback__)
+line_ok = 'line 1,' not in tb and 'line 96' in tb
+print('fstring-line', line_ok)
+assert line_ok
+
+# break/continue 跳转前的临时槽清理（with 正常路径退出返回值不得钉住对象）
+refs_b = []
+class Box:
+    pass
+class MgrB:
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        b = Box()
+        refs_b.append(weakref.ref(b))
+        return b
+
+def fb():
+    for i in range(1):
+        with MgrB():
+            break
+    gc.collect()
+    return refs_b[0]() is None
+
+refs_c = []
+class MgrC:
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        b = Box()
+        refs_c.append(weakref.ref(b))
+        return b
+
+def fc():
+    n = 0
+    while n < 1:
+        n += 1
+        with MgrC():
+            continue
+    gc.collect()
+    return refs_c[0]() is None
+
+clear_ok = fb() and fc()
+print('break-continue-clean', clear_ok)
+assert clear_ok
+
+# PEP 526 属性/下标注解
+class O:
+    pass
+o = O()
+o.x: int = 5
+d = {}
+d['k']: str = 'v'
+a = [0]
+a[0]: float = 2.5
+side = []
+def getobj():
+    side.append(1)
+    return O()
+getobj().missing: int
+class EA:
+    v: int = 1
+    O.flag: str = 's'
+p526_ok = (o.x == 5 and d == {'k': 'v'} and a == [2.5] and len(side) == 1 and
+           EA.__annotations__ == {'v': int})
+print('pep526', p526_ok)
+assert p526_ok
+
+# 类体 LOAD_NAME：尚未赋值的类局部名回退全局（含合成 __module__ = __name__）
+class C2:
+    __name__ = 'X2'
+    x = __name__
+
+gvar = 'G'
+class C3:
+    y = gvar
+    gvar = 'L'
+
+class C4:
+    a = 5
+    b = a
+
+cb_ok = (C2.x == 'X2' and C2.__name__ == 'C2' and C3.y == 'G' and
+         C3.gvar == 'L' and C4.b == 5)
+print('class-load-name', cb_ok)
+assert cb_ok
+print('770 done')

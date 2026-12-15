@@ -143,6 +143,8 @@ struct FnState {
   std::vector<LocalVar> extra_locals;
   std::set<Str*> bound;
   std::set<Str*> global_decl, nonlocal_decl;
+  // 类体已赋值局部名（类体 LOAD_NAME 语义：类命名空间未赋值的局部名回退全局/闭包）
+  std::set<Str*> class_assigned;
   bool is_class_body = false;
   bool ann_thunk = false;
   bool tp_wrapper = false;
@@ -307,6 +309,11 @@ struct Codegen {
         collect_bound(n->a, bound, gdecl, nldecl, order);
         return;
       case NK_Ann:  // x: T [= v]（PEP 526）：带值才绑定名；注解式与值式按普通表达式下钻
+        if (!n->kids.empty()) {  // 属性/下标注解目标：不绑定名，仅下钻目标/右值表达式
+          collect_bound(n->kids[0], bound, gdecl, nldecl, order);
+          collect_bound(n->b, bound, gdecl, nldecl, order);
+          return;
+        }
         if (n->b && !bound.count(n->str)) { bound.insert(n->str); order.push_back(n->str); }
         collect_bound(n->a, bound, gdecl, nldecl, order);
         collect_bound(n->b, bound, gdecl, nldecl, order);
@@ -502,10 +509,19 @@ struct Codegen {
   }
 
   struct Res { enum K { LOCAL, UPVAL, GLOBAL } k; int idx; };
-  Res resolve(FnState* fs, Str* name) {
+  Res resolve(FnState* fs, Str* name, bool writing = false) {
     if (fs->global_decl.count(name)) return {Res::GLOBAL, 0};
     LocalVar* lv = fs->find_local(name);
-    if (lv) return {Res::LOCAL, lv->reg};
+    if (lv) {
+      if (!fs->is_class_body || writing || fs->class_assigned.count(name))
+        return {Res::LOCAL, lv->reg};
+      // 类体 LOAD_NAME：尚未赋值的类局部名先查外层闭包/全局/内建（CPython LOAD_NAME/LOAD_CLASSDEREF）
+      if (fs->prev) {
+        int ui = capture_upval(fs, name);
+        if (ui >= 0) return {Res::UPVAL, ui};
+      }
+      return {Res::GLOBAL, 0};
+    }
     if (fs->prev) {
       int ui = capture_upval(fs, name);
       if (ui >= 0) return {Res::UPVAL, ui};
@@ -698,7 +714,10 @@ struct Codegen {
         }
         int a = exp(fs, e->a);
         if (err.msg.size()) return 0;
-        if (e->op == P_PLUS) return a;
+        if (e->op == P_PLUS) {  // 一元正号：OP_NEG k=1（不能恒等折叠：+True→1、+str→TypeError、__pos__）
+          fs->emit(mk_iABCk(OP_NEG, a, a, 0, 1));
+          return a;
+        }
         Op op = e->op == P_MINUS ? OP_NEG : e->op == P_BNOT ? OP_BNOT : OP_NOT;
         fs->emit(mk_iABC(op, a, a, 0));
         return a;
@@ -1032,7 +1051,12 @@ struct Codegen {
         return true;
       case NK_UnaryOp: {
         Value v;
-        if (n->op == P_PLUS) return fold_const(n->a, out, depth + 1);
+        if (n->op == P_PLUS) {  // +True→int(1)；数值保原值；str/bytes 不折（运行期 TypeError）
+          if (!fold_const(n->a, &v, depth + 1)) return false;
+          if (v_is_bool(v)) { *out = pyl_int(vm, v == VAL_TRUE ? 1 : 0); return true; }
+          if (v_is_int(v) || v_is_double(v)) { *out = v; return true; }
+          return false;
+        }
         if (n->op != P_MINUS && n->op != P_BNOT) return false;  // not 字面量折叠留给比较链
         if (!fold_const(n->a, &v, depth + 1)) return false;
         if (v_is_double(v)) {
@@ -1517,6 +1541,7 @@ struct Codegen {
       body.pop_back();
     Lexer lex(vm, body.data(), (uint32_t)body.size(), chunkname);
     CxxGuard<Lexer> glex(vm, &lex);
+    lex.line = line ? line : 1;  // 子表达式行号继承 f-string 所在行（否则诊断掉到 line 1）
     std::vector<Token> toks = lex.run();
     CxxGuard<std::vector<Token>> gtoks(vm, &toks);
     if (lex.err.msg.size()) {
@@ -2148,6 +2173,28 @@ struct Codegen {
 
   // 注解语句（PEP 526 / 649）。
   void gen_ann_stmt(FnState* fs, Node* n) {
+    if (!n->kids.empty()) {
+      // 属性/下标注解赋值：带值等价普通赋值；无值只求值目标的基对象/下标（不执行最终 getattr/getitem），
+      // 注解表达式不求值也不进 __annotations__（CPython 3.15 同）。
+      Node* t = n->kids[0];
+      if (n->b) {
+        int v = exp(fs, n->b);
+        if (err.msg.size()) return;
+        store_target(fs, t, v);
+        return;
+      }
+      if (t->kind == NK_Attribute) {
+        exp(fs, t->a);
+      } else if (t->kind == NK_Subscript) {
+        exp(fs, t->a);
+        if (!err.msg.size() && t->b) {
+          if (t->b->kind == NK_Slice) gen_slice_value(fs, t->b);
+          else exp(fs, t->b);
+        }
+      }
+      if (err.msg.size()) return;
+      return;
+    }
     if (n->b) {
       Node nm{};
       nm.kind = NK_Name;
@@ -2983,9 +3030,12 @@ struct Codegen {
 
   // ============ 赋值目标 ============
   void store_name(FnState* fs, Node* e, int val_reg) {
-    Res r = resolve(fs, e->str);
+    Res r = resolve(fs, e->str, true);
     switch (r.k) {
-      case Res::LOCAL: fs->emit(mk_iABC(OP_MOVE, r.idx, val_reg, 0)); break;
+      case Res::LOCAL:
+        if (fs->is_class_body) fs->class_assigned.insert(e->str);
+        fs->emit(mk_iABC(OP_MOVE, r.idx, val_reg, 0));
+        break;
       case Res::UPVAL: fs->emit(mk_iABC(OP_SETUPVAL, val_reg, r.idx + 1, 0)); break;
       case Res::GLOBAL: fs->emit(mk_iABx(OP_SETGLOBAL, val_reg, fs->kstr(e->str))); break;
     }
@@ -3596,6 +3646,11 @@ struct Codegen {
         if (fs->loops.empty()) { *fs->err = {n->line, "'break' outside loop"}; return; }
         emit_finally_chain(fs, loop_finally_from(fs));
         if (err.msg.size()) return;
+        {  // 跳转前的临时寄存器清理：内联 finally/with 退出可能留下结果临时槽，不清会被帧钉住
+          int top = fs->nregs.session;
+          if (top > base_nregs) fs->emit(mk_iABC(OP_LOADNIL, base_nregs, top - base_nregs, 0));
+          fs->nregs = base_nregs;
+        }
         fs->loops.back().break_pcs.push_back(fs->emit(mk_iJ(OP_JMP, 0)));
         return;
       }
@@ -3603,6 +3658,11 @@ struct Codegen {
         if (fs->loops.empty()) { *fs->err = {n->line, "'continue' outside loop"}; return; }
         emit_finally_chain(fs, loop_finally_from(fs));  // 同 break：只退本循环内的层
         if (err.msg.size()) return;
+        {  // 同 break：清 finally 内联产生的临时槽后再跳回循环头
+          int top = fs->nregs.session;
+          if (top > base_nregs) fs->emit(mk_iABC(OP_LOADNIL, base_nregs, top - base_nregs, 0));
+          fs->nregs = base_nregs;
+        }
         fs->emit(mk_iJ(OP_JMP, (int32_t)(fs->loops.back().cont_pc - fs->here() - 1)));
         return;
       }
@@ -3693,8 +3753,9 @@ struct Codegen {
       }
       case NK_Raise: {
         if (!n->a) {
-          if (fs->exc_regs.empty()) { *fs->err = {n->line, "'raise' outside except block"}; return; }
-          fs->emit(mk_iABC(OP_RERAISE, fs->exc_regs.back(), 0, 0));
+          // 裸 raise：RERAISE k=1 由运行期取当前活跃异常（except / 异常传播中的 finally / 被调函数
+          // 均可重抛；无活跃异常则 RuntimeError——CPython 同，不再编译期拒绝）。
+          fs->emit(mk_iABCk(OP_RERAISE, 0, 0, 0, 1));
           return;
         }
         int r = exp(fs, n->a);
@@ -3740,10 +3801,11 @@ struct Codegen {
         return;
       case NK_Del: {
         if (n->a->kind == NK_Name) {
-          Res r = resolve(fs, n->a->str);
+          Res r = resolve(fs, n->a->str, true);
           // 局部名写 VAL_UNDEF（不是 None）：调度循环的 chk_def 在后续任何读取点抛
           // "local variable referenced before assignment"；先自读一次让重复 del 也报错（审计-11 L5）。
           if (r.k == Res::LOCAL) {
+            if (fs->is_class_body) fs->class_assigned.erase(n->a->str);
             fs->emit(mk_iABC(OP_MOVE, r.idx, r.idx, 0));  // k=0：UNDEF 即 chk_def
             fs->emit(mk_iABx(OP_LOADK, r.idx, fs->kconst(VAL_UNDEF)));
           }

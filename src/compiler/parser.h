@@ -416,6 +416,26 @@ struct Parser {
     }
     Node* lhs = stmt_is_assignment() ? parse_target_list() : parse_exprlist();
     if (!lhs) return nullptr;
+    if (at_op(P_COLON)) {
+      // PEP 526：属性/下标注解赋值（`obj.x: T [= v]` / `obj[k]: T [= v]`）。
+      // 目标须为单个 attribute/subscript；注解表达式不进入 __annotations__，也不求值。
+      if (lhs->kind != NK_Attribute && lhs->kind != NK_Subscript) {
+        err = {cur().line, "illegal target for annotation"};
+        return nullptr;
+      }
+      advance();  // ':'
+      Node* ann = parse_expr();
+      if (!ann) return nullptr;
+      Node* a = nd(NK_Ann);
+      a->line = lhs->line;
+      a->kids.push_back(lhs);
+      if (at_op(P_ASSIGN)) {
+        advance();
+        a->b = parse_expr();
+        if (!a->b) return nullptr;
+      }
+      return a;
+    }
     if (at_op(P_ASSIGN)) {
       Node* n = nd(NK_Assign);
       n->kids.push_back(lhs);

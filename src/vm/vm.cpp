@@ -1342,6 +1342,22 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
 
 Value pyl_unary(VM& vm, Op op, Value a) {
   chk_def(vm, a);
+  if (op == OP_ADD) {  // 一元正号（OP_NEG k=1）：+True→int 1、数值/Decimal 原值、__pos__
+    if (v_is_bool(a)) return pyl_int(vm, a == VAL_TRUE ? 1 : 0);
+    if (v_is_int(a)) return a;
+    int64_t i;
+    if (v_as_int64(vm, a, &i)) return pyl_int(vm, i);
+    if (v_is_bigint(a)) return a;
+    if (v_is_double(a)) return a;
+    if (v_is_decimal(a)) return dec_unary(vm, OP_ADD, a);
+    if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {
+      Instance* in = (Instance*)v_ptr(a);
+      Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__pos__"));
+      if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION)
+        return pyl_call(vm, f, &a, 1);  // 同 __neg__：NotImplemented 原样返回
+    }
+    pyl_error(vm, EXC_TYPE, "bad operand type for unary +: '%s'", pyl_type_name(vm, a));
+  }
   if (op == OP_NEG) {
     if (v_is_int(a)) return pyl_int(vm, -v_int(a));
     int64_t i;
@@ -4771,7 +4787,7 @@ enter_loop:;
       else            pyl_arith(vm, OP_POW, base[i_b(inst)], base[i_c(inst)], _a);
 
       } VM_BREAK();
-    VM_CASE(NEG) { pyl_unary(vm, OP_NEG, base[i_b(inst)], i_a(inst));  } VM_BREAK();  // B 轨 dst
+    VM_CASE(NEG) { pyl_unary(vm, i_k(inst) ? OP_ADD : OP_NEG, base[i_b(inst)], i_a(inst));  } VM_BREAK();  // B 轨 dst；k=1 一元 +
     VM_CASE(BAND) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       if (i_k(inst)) pyl_arith_inplace(vm, OP_BAND, base[i_b(inst)], base[i_c(inst)], _a);
       else            pyl_arith(vm, OP_BAND, base[i_b(inst)], base[i_c(inst)], _a);
@@ -5258,9 +5274,16 @@ enter_loop:;
       pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
     }
     VM_CASE(RERAISE) {
-      Value ev = R(i_a(inst));
-      chk_def(vm, ev);  // 裸 raise 的异常寄存器可能未初始化
       vm.mon_reraise = 1;  // 调试：落点按 RERAISE 事件分发（而非 RAISE）
+      Value ev;
+      if (i_k(inst)) {
+        // 裸 raise：运行期取当前活跃异常（当前帧或调用链上 except/finally 处理中的异常）
+        ev = find_active_exc(vm);
+        if (ev == VAL_NONE) pyl_error(vm, EXC_RUNTIME, "No active exception to reraise");
+      } else {
+        ev = R(i_a(inst));
+        chk_def(vm, ev);  // 异常寄存器可能未初始化
+      }
       pyl_throw(vm, ev);
     }
 
