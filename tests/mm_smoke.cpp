@@ -67,6 +67,37 @@ static Value throwing_make_exception(void*, ExceptionKind, const char*) {
   throw PylThrown{};
 }
 
+// M-01 回归：drain_finalizers 队列项须从 RootScope 槽位每轮重取；前序 __del__ 触发
+// 嵌套 GC 搬迁后续项时，不能再拿旧 Value。用可失败分配器迫使 resurrect_finalizer
+// 走 young 回退分支（未被晋升、可被嵌套 minor 搬迁）。
+struct M01AllocState {
+  bool fail = false;
+};
+struct M01FinState {
+  Heap* heap = nullptr;
+  M01AllocState* alloc = nullptr;
+  int calls = 0;
+  bool saw_forwarded = false;
+  bool saw_young = false;
+};
+static void* m01_alloc_fn(void* ud, void* ptr, size_t osize, size_t nsize) {
+  M01AllocState* st = static_cast<M01AllocState*>(ud);
+  if (nsize > 0 && st->fail) return nullptr;
+  static Allocator base = default_allocator();
+  return base.fn(base.ud, ptr, osize, nsize);
+}
+static void m01_finalize(void* user, Value v) {
+  M01FinState* st = static_cast<M01FinState*>(user);
+  st->calls++;
+  GCObject* o = v_is_ptr(v) ? v_ptr(v) : nullptr;
+  if (o && (o->marked & OBJ_FORWARDED)) st->saw_forwarded = true;
+  if (st->calls == 1 && o && st->heap->is_young(o)) st->saw_young = true;
+  if (st->calls == 1) {
+    st->alloc->fail = false;
+    st->heap->collect_minor(false);  // 嵌套 GC：搬迁仍待终结的年轻对象
+  }
+}
+
 int main() {
   TypeDescriptor td{};
   td.name = "Box";
@@ -777,6 +808,38 @@ int main() {
     assert(heap.minor_threshold() == 123456);
     assert(heap.stats().minor_count == 1);
     std::printf("minor threshold persistent ok\n");
+  }
+
+  // 29a) M-01：终结器队列跨重入搬迁不得使用旧 Value。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 4;
+    cfg.max_blocks = 64;
+    cfg.conservative_stack = false;
+    M01AllocState ast{false};
+    Allocator alloc;
+    alloc.fn = &m01_alloc_fn;
+    alloc.ud = &ast;
+    Heap heap(alloc, cfg);
+    TypeDescriptor fmt = td;
+    fmt.flags = kTypeMovable | kTypeFinalizable;
+    heap.register_type(1, fmt);
+    M01FinState fst;
+    fst.heap = &heap;
+    fst.alloc = &ast;
+    HeapHooks hooks;
+    hooks.on_finalize = &m01_finalize;
+    // on_finalize 的 user 指针需要在 heap.set_hooks 前填好 user
+    hooks.user = &fst;
+    heap.set_hooks(hooks);
+    (void)make_box(heap, VAL_NONE);
+    (void)make_box(heap, VAL_NONE);
+    ast.fail = true;  // 老年代分配失败 -> resurrect_finalizer 保留在 young
+    heap.collect_minor(false);
+    assert(fst.calls == 2);
+    assert(fst.saw_young);       // 确认走了 resurrect 的 young 回退分支
+    assert(!fst.saw_forwarded);  // 续项不得拿到已转发旧地址
+    std::printf("finalizer queue relocation ok\n");
   }
 
   // 29) 精确记忆集：老对象出生即入集；minor 后仍有幼年子对象才保留，否则出集。

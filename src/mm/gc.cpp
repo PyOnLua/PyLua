@@ -713,26 +713,36 @@ void Heap::drain_finalizers() {
   // 换出局部队列：回调可重入 GC，GC 入口会清空/重填 final_queue_；直接遍历成员
   // 会因 vector 变更而失效。整个待执行队列一次性挂精确根——若只钉当前项，其余项只
   // 活在不受 GC 扫描的局部 vector 里，回调里的 full GC 会把它们当垃圾释放。
+  // 审计-15 M-01：队列项不能直接读局部 vector 的旧 Value——OOM 回退的年轻终结器
+  // 未被晋升，前序 __del__ 触发的嵌套 GC 会搬迁它，RootScope 槽位才会被 GC 回写。
   std::vector<Value> queue;
   queue.swap(final_queue_);
   RootScope scope(*this);
+  const uint32_t root_base = scope.watermark();
+  size_t pinned = 0;
   try {
-    for (Value v : queue) (void)scope.pin(v);
+    for (Value v : queue) {
+      (void)scope.pin(v);
+      pinned++;
+    }
   } catch (...) {
     // 挂根 OOM：尽力放回成员队列（它本身是根），再按原异常上抛。
     try {
-      for (Value v : queue) final_queue_.push_back(v);
+      for (size_t i = 0; i < queue.size(); ++i)
+        final_queue_.push_back(i < pinned ? scope.get(root_base + (uint32_t)i) : queue[i]);
     } catch (...) {
     }
     throw;
   }
   for (size_t i = 0; i < queue.size(); ++i) {
     try {
-      if (hooks_.on_finalize) hooks_.on_finalize(hooks_.user, queue[i]);
+      if (hooks_.on_finalize)
+        hooks_.on_finalize(hooks_.user, scope.get(root_base + (uint32_t)i));
     } catch (...) {
       // 回调失败：剩余终结器放回队列，下一次安全点继续；原异常照常上抛。
       try {
-        for (size_t j = i + 1; j < queue.size(); ++j) final_queue_.push_back(queue[j]);
+        for (size_t j = i + 1; j < queue.size(); ++j)
+          final_queue_.push_back(scope.get(root_base + (uint32_t)j));
       } catch (...) {
       }
       throw;
