@@ -30,13 +30,71 @@ constexpr uint32_t RE_PROG_MAX = 1'000'000;
 using Bitmap = std::array<uint8_t, 32>;
 static void bm_add(Bitmap& b, uint8_t c) { b[c >> 3] |= (uint8_t)(1u << (c & 7)); }
 static bool bm_has(const Bitmap& b, uint8_t c) { return (b[c >> 3] >> (c & 7)) & 1u; }
+static void bm_fill(Bitmap& b) {
+  for (int i = 0; i < 32; i++) b[i] = 0xFF;
+}
+
+// 审计-15 H-28/H-30：str 模式字符类按 Unicode 码点区间表示（bytes 模式继续用 256 位图）。
+using CPRange = std::pair<uint32_t, uint32_t>;
+using CPRanges = std::vector<CPRange>;
+static void cp_ranges_normalize(CPRanges& v) {
+  if (v.empty()) return;
+  std::sort(v.begin(), v.end());
+  size_t w = 0;
+  for (size_t i = 0; i < v.size(); i++) {
+    CPRange r = v[i];
+    if (w > 0 && r.first <= v[w - 1].second + 1 && v[w - 1].second != 0xFFFFFFFFu) {
+      if (r.second > v[w - 1].second) v[w - 1].second = r.second;
+    } else {
+      v[w++] = r;
+    }
+  }
+  v.resize(w);
+}
+static void cp_ranges_complement(CPRanges& v) {
+  cp_ranges_normalize(v);
+  CPRanges out;
+  uint32_t next = 0;
+  for (const CPRange& r : v) {
+    if (next < r.first) out.push_back({next, r.first - 1});
+    if (r.second >= 0x10FFFFu) {
+      next = 0x110000u;
+      break;
+    }
+    next = r.second + 1;
+  }
+  if (next <= 0x10FFFFu) out.push_back({next, 0x10FFFFu});
+  v.swap(out);
+}
+static bool cp_ranges_has(const CPRanges& v, uint32_t cp) {
+  size_t lo = 0, hi = v.size();
+  while (lo < hi) {
+    size_t mid = (lo + hi) >> 1;
+    if (cp < v[mid].first) hi = mid;
+    else if (cp > v[mid].second) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+// 由码点区间生成首字节候选位图：含非 ASCII 时置全集（安全退化，has_first_set 自动关闭）。
+static void bm_from_cp_ranges(const CPRanges& rs, Bitmap& bm) {
+  bm = Bitmap{};
+  for (const CPRange& r : rs) {
+    if (r.second > 127) {
+      bm_fill(bm);
+      return;
+    }
+    for (uint32_t c = r.first; c <= r.second; c++) bm_add(bm, (uint8_t)c);
+  }
+}
 
 // ---------------- AST ----
 struct RNode {
   enum K : uint8_t { CHAR, CLASS, ANY, SEQ, ALT, GROUP, REPEAT, BOL, EOL, BOI, EOI, EOI_NL, WB, NWB,
                      BACKREF, LOOK, COND } k;
-  uint32_t a = 0;                       // CHAR: 字节；GROUP/BACKREF/COND: 组号；LOOK: 种类位（1负向 2后顾）
-  Bitmap bm{};                          // CLASS
+  uint32_t a = 0;                       // CHAR: 字节/码点；GROUP/BACKREF/COND: 组号；LOOK: 种类位（1负向 2后顾）
+  Bitmap bm{};                          // CLASS（bytes 位图 / str 首字节保守集合）
+  CPRanges ranges;                      // CLASS（str 模式码点区间；已归一，否定已取补）
   std::vector<RNode> kids;              // SEQ: 串联；ALT: 分支；GROUP/REPEAT/LOOK: 单子
   uint32_t mn = 0, mx = 0xFFFFFFFFu;    // REPEAT
   bool lazy = false;
@@ -48,6 +106,8 @@ struct RegexProg {
   std::vector<uint8_t> code_op;
   std::vector<uint32_t> code_x, code_y;
   std::vector<Bitmap> classes;
+  std::vector<CPRanges> class_ranges;   // 与 classes 同索引；非空 = str 模式按码点区间匹配
+  bool is_bytes_pattern = true;         // 模式是 bytes：字符类/点号按字节而非码点
   std::vector<RegexProg> subs;          // 前后顾子程序（共享组编号空间与 caps）
   std::vector<std::pair<std::string, uint32_t>> names;  // 命名组 名→组号
   uint32_t ngroups = 0;
@@ -138,8 +198,10 @@ struct RParser {
   std::string err;
   std::vector<std::pair<std::string, uint32_t>> names;  // 命名组
   Bitmap pre_d{}, pre_w{}, pre_s{};
+  bool is_bytes = true;
 
-  RParser(const char* pat, uint32_t len, uint32_t fl) : p(pat), n(len), flags(fl) {
+  RParser(const char* pat, uint32_t len, uint32_t fl, bool bytes_pattern)
+      : p(pat), n(len), flags(fl), is_bytes(bytes_pattern) {
     bool ps_err = false;
     std::string ps_msg;
     cur_flags = prescan_inline_flags(pat, len, fl, &ps_err, &ps_msg);
@@ -161,6 +223,27 @@ struct RParser {
     bm_add(bm, (uint8_t)toupper((unsigned char)nd.a));
     nd.k = RNode::CLASS;
     nd.bm = bm;
+    if (!is_bytes) {
+      nd.ranges.clear();
+      nd.ranges.push_back({nd.a, nd.a});
+      nd.ranges.push_back({(uint32_t)tolower((unsigned char)nd.a),
+                           (uint32_t)tolower((unsigned char)nd.a)});
+      nd.ranges.push_back({(uint32_t)toupper((unsigned char)nd.a),
+                           (uint32_t)toupper((unsigned char)nd.a)});
+      cp_ranges_normalize(nd.ranges);
+    }
+  }
+  void make_char_node(RNode& out, uint32_t cp) {
+    if (is_bytes || cp < 0x80) {
+      out.k = RNode::CHAR;
+      out.a = cp;
+      return;
+    }
+    out.k = RNode::CLASS;
+    out.ranges.clear();
+    out.ranges.push_back({cp, cp});
+    out.bm = Bitmap{};
+    bm_from_cp_ranges(out.ranges, out.bm);
   }
 
   bool fail(const std::string& m) {
@@ -396,14 +479,24 @@ struct RParser {
     if (c == '\\') {
       pos++;
       if (!parse_escape(out, false)) return false;
+      if (out.k == RNode::CHAR && !is_bytes && out.a >= 0x80) make_char_node(out, out.a);
       if (out.k == RNode::CHAR) fold_char_node(out);  // \xNN 等转义与普通字面量同受 re.I 折叠
       return true;
     }
     if (c == '*' || c == '+' || c == '?')
       return fail(std::string("nothing to repeat at '") + (char)c + "'");
-    // 非 ASCII 字面量：把整个 UTF-8 序列收成一个非捕获 SEQ，量词/回溯以“字符”为单位。
-    // （逐字节 CHAR 会让 `é+` 只量词到最后一个续字节，并可能切开序列。）
+    // 非 ASCII 字面量（str 模式）：收成单码点字符类原子，量词/回溯以码点为单位。
+    if ((unsigned char)c >= 0x80 && !is_bytes) {
+      uint32_t adv = 1;
+      uint32_t cp = pyl_utf8_decode_tolerant(p + pos, p + n, &adv);
+      if (adv >= 2) {
+        make_char_node(out, cp);
+        pos += adv;
+        return true;
+      }
+    }
     if ((unsigned char)c >= 0x80) {
+      // bytes 模式等其它情况：保留逐字节匹配语义。
       const unsigned char uc = (unsigned char)c;
       const uint32_t need = (uc & 0xE0) == 0xC0 ? 2
                             : (uc & 0xF0) == 0xE0 ? 3
@@ -492,6 +585,16 @@ struct RParser {
     pos++;
     auto preset = [&](const Bitmap& base, bool neg) -> bool {
       out.k = RNode::CLASS;
+      if (!is_bytes) {
+        CPRanges rs;
+        for (int c = 0; c < 256; c++)
+          if (bm_has(base, (uint8_t)c)) rs.push_back({(uint32_t)c, (uint32_t)c});
+        if (neg) cp_ranges_complement(rs);
+        else cp_ranges_normalize(rs);
+        out.ranges = rs;
+        bm_from_cp_ranges(rs, out.bm);
+        return true;
+      }
       Bitmap bm = base;
       if (neg) {
         Bitmap nb{};
@@ -621,8 +724,112 @@ struct RParser {
     return true;
   }
 
+  bool parse_class_unicode(RNode& out) {  // str 模式：按 Unicode 码点/区间解析字符类
+    CPRanges rs;
+    bool neg = eat('^');
+    bool any = false;
+    auto add_range = [&](uint32_t lo, uint32_t hi) {
+      if (lo <= hi) rs.push_back({lo, hi});
+    };
+    while (true) {
+      int c = peekc();
+      if (c == -1) return fail("unterminated character set");
+      if (c == ']') {
+        if (!any) {
+          pos++;
+          add_range(']', ']');
+          any = true;
+          continue;
+        }
+        pos++;
+        break;
+      }
+      if (c == '[' && peekc(1) == ':') {
+        uint32_t save = pos;
+        pos += 2;
+        bool pneg = eat('^');
+        std::string name;
+        while (peekc() != -1 && peekc() != ':' && name.size() < 10)
+          name.push_back((char)p[pos++]);
+        if (peekc() == ':' && peekc(1) == ']' && !name.empty()) {
+          pos += 2;
+          Bitmap pb{};
+          if (!posix_bitmap(name, pb)) return fail("unknown POSIX class [:name:]");
+          CPRanges prs;
+          for (int x = 0; x < 256; x++)
+            if (bm_has(pb, (uint8_t)x)) prs.push_back({(uint32_t)x, (uint32_t)x});
+          if (pneg) cp_ranges_complement(prs); else cp_ranges_normalize(prs);
+          for (auto& r : prs) rs.push_back(r);
+          any = true;
+          continue;
+        }
+        pos = save;
+      }
+      uint32_t lo;
+      if (c == '\\') {
+        pos++;
+        RNode tmp;
+        if (!parse_escape(tmp, true)) return false;
+        if (tmp.k == RNode::CLASS) {
+          for (auto& r : tmp.ranges) rs.push_back(r);
+          any = true;
+          if (peekc() == '-' && peekc(1) != ']' && peekc(1) != -1)
+            return fail("bad character range");
+          continue;
+        }
+        lo = tmp.a;
+      } else {
+        uint32_t adv = 1;
+        lo = pyl_utf8_decode_tolerant(p + pos, p + n, &adv);
+        if (!adv) adv = 1;
+        pos += adv;
+      }
+      any = true;
+      if (peekc() == '-' && peekc(1) != ']' && peekc(1) != -1) {
+        pos++;
+        uint32_t hi;
+        int c2 = peekc();
+        if (c2 == '\\') {
+          pos++;
+          RNode tmp2;
+          if (!parse_escape(tmp2, true)) return false;
+          if (tmp2.k != RNode::CHAR) return fail("bad escape in range");
+          hi = tmp2.a;
+        } else {
+          uint32_t adv = 1;
+          hi = pyl_utf8_decode_tolerant(p + pos, p + n, &adv);
+          if (!adv) adv = 1;
+          pos += adv;
+        }
+        if (hi < lo) return fail("bad character range");
+        add_range(lo, hi);
+      } else {
+        add_range(lo, lo);
+      }
+    }
+    if (!any) return fail("empty character set");
+    cp_ranges_normalize(rs);
+    if (cur_flags & RE_I) {
+      CPRanges add;
+      for (uint32_t cc = 0; cc < 128; cc++) {
+        if (!cp_ranges_has(rs, cc)) continue;
+        add.push_back({cc, cc});
+        add.push_back({(uint32_t)tolower((int)cc), (uint32_t)tolower((int)cc)});
+        add.push_back({(uint32_t)toupper((int)cc), (uint32_t)toupper((int)cc)});
+      }
+      for (auto& r : add) rs.push_back(r);
+      cp_ranges_normalize(rs);
+    }
+    if (neg) cp_ranges_complement(rs);
+    out.ranges = rs;
+    out.bm = Bitmap{};
+    bm_from_cp_ranges(rs, out.bm);
+    return true;
+  }
+
   bool parse_class(RNode& out) {  // '[' 已消费
     out.k = RNode::CLASS;
+    if (!is_bytes) return parse_class_unicode(out);
     Bitmap bm{};
     bool neg = eat('^');
     bool any = false;
@@ -723,16 +930,21 @@ struct RParser {
   }
 };
 
-// 节点是否定长（所有匹配消费相同字节数）；是则写 *out
-static bool node_fixed_len(const RNode& n, uint32_t* out) {
+// 节点是否定长（所有匹配消费相同字节数）；是则写 *out。
+// str 模式的字符类/点号按码点消费（1–4 字节），不能按固定 1 字节直算后顾起点。
+static bool node_fixed_len(const RNode& n, uint32_t* out, bool bytes_pattern) {
   switch (n.k) {
-    case RNode::CHAR: case RNode::CLASS: case RNode::ANY: *out = 1; return true;
+    case RNode::CHAR: *out = 1; return true;
+    case RNode::CLASS: case RNode::ANY:
+      if (!bytes_pattern) return false;
+      *out = 1;
+      return true;
     case RNode::BACKREF: case RNode::COND: return false;
     case RNode::SEQ: {
       uint64_t s = 0;
       for (const RNode& k : n.kids) {
         uint32_t v = 0;
-        if (!node_fixed_len(k, &v)) return false;
+        if (!node_fixed_len(k, &v, bytes_pattern)) return false;
         s += v;
         if (s > 0xFFFFFFu) return false;
       }
@@ -742,21 +954,21 @@ static bool node_fixed_len(const RNode& n, uint32_t* out) {
     case RNode::ALT: {
       if (n.kids.empty()) { *out = 0; return true; }
       uint32_t v0 = 0;
-      if (!node_fixed_len(n.kids[0], &v0)) return false;
+      if (!node_fixed_len(n.kids[0], &v0, bytes_pattern)) return false;
       for (size_t i = 1; i < n.kids.size(); i++) {
         uint32_t v = 0;
-        if (!node_fixed_len(n.kids[i], &v) || v != v0) return false;
+        if (!node_fixed_len(n.kids[i], &v, bytes_pattern) || v != v0) return false;
       }
       *out = v0;
       return true;
     }
     case RNode::GROUP:
       if (n.kids.empty()) { *out = 0; return true; }
-      return node_fixed_len(n.kids[0], out);
+      return node_fixed_len(n.kids[0], out, bytes_pattern);
     case RNode::REPEAT: {
       if (n.mx == 0xFFFFFFFFu || n.mn != n.mx) return false;
       uint32_t c = 0;
-      if (!node_fixed_len(n.kids[0], &c)) return false;
+      if (!node_fixed_len(n.kids[0], &c, bytes_pattern)) return false;
       uint64_t s = (uint64_t)c * n.mn;
       if (s > 0xFFFFFFu) return false;
       *out = (uint32_t)s;
@@ -827,8 +1039,10 @@ struct REmitter {
         Bitmap one{};
         bm_add(one, (uint8_t)child.a);
         prog.classes.push_back(one);
+        prog.class_ranges.push_back(CPRanges{});
       } else {
         prog.classes.push_back(child.bm);
+        prog.class_ranges.push_back(child.ranges);
       }
       x = ((uint32_t)prog.classes.size() - 1) << 2;
     }
@@ -847,6 +1061,7 @@ struct REmitter {
         return;
       case RNode::CLASS:
         prog.classes.push_back(nd.bm);
+        prog.class_ranges.push_back(nd.ranges);
         emit(R_CLASS, (uint32_t)prog.classes.size() - 1);
         return;
       case RNode::ANY:
@@ -858,6 +1073,7 @@ struct REmitter {
       case RNode::LOOK: {  // 前后顾 → 独立子程序（共享组编号/caps）
         RegexProg sub;
         sub.flags = prog.flags;
+        sub.is_bytes_pattern = prog.is_bytes_pattern;
         sub.ngroups = prog.ngroups;
         REmitter se(sub);
         se.node(nd.kids[0]);
@@ -870,7 +1086,7 @@ struct REmitter {
         prog.subs.push_back(std::move(sub));
         {
           uint32_t fl = 0;
-          if (node_fixed_len(nd.kids[0], &fl)) {
+          if (node_fixed_len(nd.kids[0], &fl, prog.is_bytes_pattern)) {
             prog.subs.back().is_fixed = true;
             prog.subs.back().fixed_len = fl;
           }
@@ -1050,9 +1266,6 @@ static bool collect_prefix(const RNode& n, std::vector<uint8_t>& out) {
   }
 }
 // 首字节候选集：并入 set；返回"本节点是否可能零宽"（为零宽时后继的首字节也是候选）。反向引用 / 点号置全集（等同无信息）
-static void bm_fill(Bitmap& b) {
-  for (int i = 0; i < 32; i++) b[i] = 0xFF;
-}
 static bool first_set_walk(const RNode& n, Bitmap& set) {
   switch (n.k) {
     case RNode::CHAR:
@@ -1161,6 +1374,23 @@ static inline uint32_t rex_char_adv(const RexCtx& c, uint32_t sp) {
   return adv ? adv : 1;
 }
 
+// 单字符类匹配：str 按解码后的码点与 ranges 比较（并给出消费字节步长）；
+// bytes 按字节位图比较，步长恒 1。sp 必须 < c.n（调用方保证）。
+static inline bool re_class_match_at(const RegexProg& prog, uint32_t ci, const RexCtx& c,
+                                     uint32_t sp, uint32_t* adv_out) {
+  if (c.is_str) {
+    uint32_t adv = 1;
+    uint32_t cp = pyl_utf8_decode_tolerant((const char*)c.s + sp, (const char*)c.s + c.n, &adv);
+    if (!adv) adv = 1;
+    *adv_out = adv;
+    const CPRanges& rs = prog.class_ranges[ci];
+    if (!rs.empty()) return cp_ranges_has(rs, cp);
+    return cp <= 255 && bm_has(prog.classes[ci], (uint8_t)cp);
+  }
+  *adv_out = 1;
+  return bm_has(prog.classes[ci], c.s[sp]);
+}
+
 static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp);
 
 // 前后顾：原先两个 512 项的快照数组长在 rex_exec 的栈帧里
@@ -1241,7 +1471,114 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
   return m != neg;
 }
 
-static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
+// R_REP 拆出独立函数：避免每次 rex_exec 递归帧都带 vector/CxxGuard（长 (ab)+ 4000+ 层
+// 递归会因帧膨胀撞 OS 栈）。bytes 路径保持原逐字节公式，无容器。
+__attribute__((noinline)) static bool rex_rep_bytes(RexCtx& c, uint32_t pc, uint32_t sp,
+                                                   const RegexProg& prog) {
+  const uint32_t x = prog.code_x[pc];
+  const uint32_t y = prog.code_y[pc];
+  const uint32_t kind = x & 3;
+  const uint32_t ci = x >> 2;
+  uint32_t p = sp;
+  while (p < c.n) {
+    uint8_t ch = c.s[p];
+    if (kind == 0) { if (!bm_has(prog.classes[ci], ch)) break; }
+    else if (kind == 1 && ch == '\n') break;
+    p++;
+  }
+  const uint32_t kmax = p - sp;
+  if (c.in_behind) c.steps += kmax;
+  const uint32_t g = y & 0xFFFFu;
+  const int32_t old0 = g ? c.caps[2 * g] : 0, old1 = g ? c.caps[2 * g + 1] : 0;
+  const bool lazy = (y & (1u << 16)) != 0;
+  const bool mand = (y & (1u << 17)) != 0;
+  const bool whole = (y & (1u << 19)) != 0;
+  const bool zero_sets_empty = (y & (1u << 18)) != 0;
+  for (uint32_t t = 0; t <= kmax; t++) {  // nogc: 执行器不分配 GC 对象（caps 为 C 数组）
+    const uint32_t k = lazy ? t : kmax - t;
+    if (g) {
+      if (k > 0) {
+        if (whole) {
+          c.caps[2 * g] = mand ? old0 : (int32_t)sp;
+          c.caps[2 * g + 1] = (int32_t)(sp + k);
+        } else {
+          c.caps[2 * g] = (int32_t)(sp + k - 1);
+          c.caps[2 * g + 1] = (int32_t)(sp + k);
+        }
+      } else if (zero_sets_empty) {
+        c.caps[2 * g] = (int32_t)sp;
+        c.caps[2 * g + 1] = (int32_t)sp;
+      } else {
+        c.caps[2 * g] = old0;
+        c.caps[2 * g + 1] = old1;
+      }
+    }
+    if (rex_exec(c, pc + 1, sp + k)) return true;
+  }
+  if (g) { c.caps[2 * g] = old0; c.caps[2 * g + 1] = old1; }
+  return false;
+}
+
+__attribute__((noinline)) static bool rex_rep_str(RexCtx& c, uint32_t pc, uint32_t sp,
+                                                  const RegexProg& prog) {
+  const uint32_t x = prog.code_x[pc];
+  const uint32_t y = prog.code_y[pc];
+  const uint32_t kind = x & 3;
+  const uint32_t ci = x >> 2;
+  std::vector<uint32_t> bounds;
+  CxxGuard<std::vector<uint32_t>> gbounds(*c.vm, &bounds);
+  bounds.push_back(sp);
+  uint32_t p = sp;
+  while (p < c.n) {
+    uint32_t adv = 1;
+    bool ok = true;
+    if (kind == 0) {
+      ok = re_class_match_at(prog, ci, c, p, &adv);
+    } else if (kind == 1) {
+      if (c.s[p] == '\n') ok = false;
+      else adv = rex_char_adv(c, p);
+    } else {
+      adv = rex_char_adv(c, p);
+    }
+    if (!ok) break;
+    p += adv;
+    bounds.push_back(p);
+  }
+  const uint32_t kmax = (uint32_t)bounds.size() - 1;
+  if (c.in_behind) c.steps += kmax;
+  const uint32_t g = y & 0xFFFFu;
+  const int32_t old0 = g ? c.caps[2 * g] : 0, old1 = g ? c.caps[2 * g + 1] : 0;
+  const bool lazy = (y & (1u << 16)) != 0;
+  const bool mand = (y & (1u << 17)) != 0;
+  const bool whole = (y & (1u << 19)) != 0;
+  const bool zero_sets_empty = (y & (1u << 18)) != 0;
+  for (uint32_t t = 0; t <= kmax; t++) {  // nogc: 执行器不分配 GC 对象（caps 为 C 数组）
+    const uint32_t k = lazy ? t : kmax - t;
+    const uint32_t end_sp = bounds[k];
+    if (g) {
+      if (k > 0) {
+        if (whole) {
+          c.caps[2 * g] = mand ? old0 : (int32_t)sp;
+          c.caps[2 * g + 1] = (int32_t)end_sp;
+        } else {
+          c.caps[2 * g] = (int32_t)bounds[k - 1];
+          c.caps[2 * g + 1] = (int32_t)end_sp;
+        }
+      } else if (zero_sets_empty) {
+        c.caps[2 * g] = (int32_t)sp;
+        c.caps[2 * g + 1] = (int32_t)sp;
+      } else {
+        c.caps[2 * g] = old0;
+        c.caps[2 * g + 1] = old1;
+      }
+    }
+    if (rex_exec(c, pc + 1, end_sp)) return true;
+  }
+  if (g) { c.caps[2 * g] = old0; c.caps[2 * g + 1] = old1; }
+  return false;
+}
+
+__attribute__((noinline)) static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
   // 单起点上限（steps 自 step_base 起算）+ 总预算：
   // 主模式总预算按 RE_STEP_PER_POS_MAIN 给每个候选起点留出足够回溯（a*b 这类二次回溯
   // 不被误报）；零宽/可空模式每起点重开单起点预算时用 steps_prior 累计，仍受总额约束。
@@ -1262,10 +1599,13 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
         if (sp >= c.n || c.s[sp] != prog.code_x[pc]) { c.depth--; return false; }
         pc++; sp++;
         continue;
-      case R_CLASS:
-        if (sp >= c.n || !bm_has(prog.classes[prog.code_x[pc]], c.s[sp])) { c.depth--; return false; }
-        pc++; sp += rex_char_adv(c, sp);  // str：字符类命中后消费整个码点
+      case R_CLASS: {
+        if (sp >= c.n) { c.depth--; return false; }
+        uint32_t adv = 1;
+        if (!re_class_match_at(prog, prog.code_x[pc], c, sp, &adv)) { c.depth--; return false; }
+        pc++; sp += adv;  // str：按码点区间匹配并消费整个码点
         continue;
+      }
       case R_ANY:
         if (sp >= c.n) { c.depth--; return false; }
         if (c.s[sp] == '\n') { c.depth--; return false; }  // S 由解析期分流 R_ANYALL
@@ -1363,43 +1703,9 @@ static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t sp) {
       }
       case R_REP: {
         // 单字符原子的 *：先一口气吃满，再按贪婪 / 惰性序逐个起点尝试后继。
-        const uint32_t x = prog.code_x[pc];
-        const uint32_t y = prog.code_y[pc];
-        const uint32_t kind = x & 3;
-        uint32_t kmax = 0;
-        while (sp + kmax < c.n) {
-          uint8_t ch = c.s[sp + kmax];
-          if (kind == 0) { if (!bm_has(prog.classes[x >> 2], ch)) break; }
-          else if (kind == 1 && ch == '\n') break;  // 任意非换行（S 由解析期分流）
-        kmax++;
-      }
-      if (c.in_behind) c.steps += kmax;  // 变宽后顾的消费字符计入预算（主模式线性扫描不计）
-      // 主模式的普通 1MB 线性匹配不能因消费字符撞上 RE_STEP_LIMIT。
-        // 外层捕获组（0 = 无）。
-        const uint32_t g = y & 0xFFFFu;
-        const int32_t old0 = g ? c.caps[2 * g] : 0, old1 = g ? c.caps[2 * g + 1] : 0;
-        for (uint32_t t = 0; t <= kmax; t++) {  // nogc: 执行器不分配 GC 对象（caps 为 C 数组）
-          const uint32_t k = (y & (1u << 16)) ? t : kmax - t;  // 惰性：短优先；贪婪：长优先
-          if (g) {
-            if (k > 0) {
-              // 组包着量词：整段 [起点, sp+k)——有强制份（(a+)）时起点是那一份的起点 sp-1
-              const bool whole = (y & (1u << 19)) != 0;
-              const bool mand = (y & (1u << 17)) != 0;
-              c.caps[2 * g] = (int32_t)(whole ? (mand ? sp - 1 : sp) : sp + k - 1);
-              c.caps[2 * g + 1] = (int32_t)(sp + k);
-            } else if (y & (1u << 18)) {
-              c.caps[2 * g] = (int32_t)sp;
-              c.caps[2 * g + 1] = (int32_t)sp;
-            } else {
-              c.caps[2 * g] = old0;
-              c.caps[2 * g + 1] = old1;
-            }
-          }
-          if (rex_exec(c, pc + 1, sp + k)) { c.depth--; return true; }
-        }
-        if (g) { c.caps[2 * g] = old0; c.caps[2 * g + 1] = old1; }  // 整体失败：组捕获复原
+        bool r = c.is_str ? rex_rep_str(c, pc, sp, prog) : rex_rep_bytes(c, pc, sp, prog);
         c.depth--;
-        return false;
+        return r;
       }
       case R_MATCH:
         if (c.full_anchor && sp != c.n) {  // fullmatch：未到尾即拒绝本路径，继续回溯
@@ -1469,6 +1775,10 @@ static bool re_search_from(VM& vm, const RegexProg& prog, const SubjV& s, uint32
         while (pos <= limit && !bm_has(prog.first_set, (uint8_t)s.p[pos])) pos++;
         if (pos > limit) return false;
       }
+    }
+    if (!s.is_b) {  // H-30：快速扫描后也必须是码点边界（拒绝续字节起始匹配）
+      while (pos <= limit && pos < s.n && ((unsigned char)s.p[pos] & 0xC0) == 0x80) pos++;
+      if (pos > limit) return false;
     }
     for (uint32_t i = 0; i < 2 * (prog.ngroups + 1); i++) caps[i] = -1;
     caps[0] = (int32_t)pos;
@@ -2188,7 +2498,7 @@ void re_free_prog(void* prog) { delete (RegexProg*)prog; }
 // 编译 + 失败抛 re.error（供模块函数与 re_arg_pattern 复用；非 static 供内部前向引用）v0.11
 Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
   SubjV pv = subj_view(vm, pat, "pattern");
-  RParser parser(pv.p, pv.n, flags);
+  RParser parser(pv.p, pv.n, flags, pv.is_b);
   CxxGuard<RParser> gparser(vm, &parser);
   RNode ast;
   CxxGuard<RNode> gast(vm, &ast);
@@ -2213,6 +2523,7 @@ Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
   RegexProg* prog = new RegexProg();
   po.p = prog;
   prog->flags = parser.cur_flags;  // 含内联全局标志
+  prog->is_bytes_pattern = pv.is_b;
   prog->ngroups = parser.ngroups;
   prog->names = parser.names;
   REmitter em(*prog);

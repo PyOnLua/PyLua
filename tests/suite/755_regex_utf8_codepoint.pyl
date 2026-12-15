@@ -1,0 +1,36 @@
+# 755 — 审核-15 H-28/H-30：str 正则按 UTF-8 码点匹配
+# 覆盖捕获/量词不切续字节、字符类按码点区间、拒绝续字节起始、str 后顾、
+# 非 ASCII 转义码点、bytes 模式保持按字节语义。
+import re
+
+e = 'é'
+zh = '中'
+wen = '文'
+copy = '©'
+
+m = re.search(r'(.+)', e + e)
+print('group1', len(m.group(1)), m.group(1).byte_len(), m.span(1), m.span(), m.group(1) == e + e)
+
+m2 = re.match(r'(.)*', e + e)
+print('star', len(m2.group(1)), m2.group(1) == e, m2.span(1), m2.span())
+
+print('findall', re.findall(r'(.)', e + e) == [e, e], re.findall(r'(.+)', e + e) == [e + e])
+
+print('class', re.search('[' + e + ']', copy) is None,
+      re.search('[' + e + ']', e) is not None)
+print('range', re.findall('[一-龥]', 'a' + zh + 'b' + wen) == [zh, wen])
+print('neg', re.findall(r'[^a]', e + zh + 'a') == [e, zh])
+print('sub', re.sub(r'.', '-', e + zh) == '--')
+
+m3 = re.search('(' + e + '+)', e + e + 'x')
+print('plus2', m3.group(1) == e + e, m3.span(1) == (0, 2))
+
+print('full', re.fullmatch(r'.{2}', e + zh).span() == (0, 2))
+print('lb', re.search(r'(?<=.)b', e + 'b').span() == (1, 2))
+print('esc', re.match(r'\xe9', e) is not None)
+
+print('bytes', len(re.findall(rb'.', e.encode('utf-8'))) == 2,
+      re.search(rb'[\xe9]', b'\xe9') is not None)
+print('i', re.findall(r'[a-z]+', 'AbC', re.I) == ['AbC'])
+print('dotall', re.search(r'(?s)(.)*', e + e).span() == (0, 2))
+print('done')
