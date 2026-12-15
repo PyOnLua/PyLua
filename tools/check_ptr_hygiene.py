@@ -110,7 +110,7 @@ def strip_comment(ln):
 
 def check_file(path):
     p1, p3, p4, p2 = [], [], [], []
-    raw = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    raw = path.read_text(encoding="utf-8").splitlines()  # 严格 UTF-8（H-17 fail-closed）
     st = [False]
     lines = [strip_code(r, st) for r in raw]  # 统一剥离注释/字符串后再分析
     spans = function_spans(lines)
@@ -134,6 +134,8 @@ def check_file(path):
                 if not name or name == "this":
                     continue
                 c0 = strip_code(lines[i])
+                if "~" in lines[i]:
+                    continue  # 单行内联析构体（析构在执行点晚于文本位置，不可按线性后续判悬垂）
                 opens, closes = c0.count("{"), c0.count("}")
                 same_line_block = opens > 0 and closes > 0
                 blk = depth_before[i] + (1 if same_line_block else 0)
@@ -155,7 +157,8 @@ def check_file(path):
                 for j in range(i + 1, b + 1):
                     l2 = strip_code(lines[j])
                     if NULLIFY_RE.match(l2) and name in l2.split("=")[0]:
-                        cleared = True
+                        if not used:
+                            cleared = True  # 释放后未使用即置空：不是 P1
                         break
                     if re.search(r"\b" + re.escape(name) + r"\b", l2):
                         inside = j < exit_j
@@ -163,7 +166,8 @@ def check_file(path):
                             cleared = True  # 块外代码不被释放路径支配
                             break
                         if re.search(r"\b" + re.escape(name) + r"\b\s*=[^=]", l2):
-                            cleared = True  # 换持（重新赋值）
+                            if not used:
+                                cleared = True  # 使用前换持（重新赋值）
                             break
                         used = True
                 if used and not cleared:
@@ -218,8 +222,13 @@ def main():
     total_fail = 0
     files = sorted(p for p in (ROOT / "src").rglob("*") if p.suffix in (".cpp", ".h"))
     for f in files:
-        p1, p3, p4, p2 = check_file(f)
         rel = f.relative_to(ROOT)
+        try:
+            p1, p3, p4, p2 = check_file(f)
+        except UnicodeDecodeError as ex:
+            print(f"P1 {rel}:0 无法按 UTF-8 读取源文件：{ex}")
+            total_fail += 1
+            continue
         for ln, name, code in p1:
             print(f"P1 {rel}:{ln} 悬垂/双删风险：释放 '{name}' 后未置空仍被引用 | {code}")
         for ln, name, code in p3:

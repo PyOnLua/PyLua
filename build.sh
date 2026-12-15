@@ -99,12 +99,17 @@ if [ "$MODE" = "check" ]; then  # 静态检查档（2026-11-23 计划 L4）：�
   # 2026-12-08：期望串改用 chr() 码点拼（-c 实参保持纯 ASCII）——Git-Bash **脚本** 派生
   # 子进程时 argv 已是 UTF-8，CLI 的 ACP→UTF-8 再转一次会二次编码（`-c` 交互派生路径不
   # 会）；门禁要测的是 env 通道，不该被 -c 实参的宿主差异带偏（详见 实施记录 已知问题）。
-  if [ -x build/pylua ]; then
-    if ! PYLUA_CHK_CN='路径值测试' build/pylua -c "import os; v=os.getenv('PYLUA_CHK_CN'); e=chr(0x8def)+chr(0x5f84)+chr(0x503c)+chr(0x6d4b)+chr(0x8bd5); assert v == e, 'getenv ACP->UTF-8 转码失效: %r' % (v,)" 2>/dev/null; then
-      echo "FAIL: getenv 中文 env 转码门禁" >&2; exit 1
-    fi
-    echo "== check: getenv 中文转码 PASS =="
+  PYLUA_CHK_BIN=""
+  if [ -x build/pylua ]; then PYLUA_CHK_BIN=build/pylua
+  elif [ -x build/pylua.exe ]; then PYLUA_CHK_BIN=build/pylua.exe
+  else
+    echo "FAIL: getenv 门禁缺少可执行 build/pylua(.exe)" >&2
+    exit 1
   fi
+  if ! PYLUA_CHK_CN='路径值测试' "$PYLUA_CHK_BIN" -c "import os; v=os.getenv('PYLUA_CHK_CN'); e=chr(0x8def)+chr(0x5f84)+chr(0x503c)+chr(0x6d4b)+chr(0x8bd5); assert v == e, 'getenv ACP->UTF-8 转码失效: %r' % (v,)" 2>/dev/null; then
+    echo "FAIL: getenv 中文 env 转码门禁" >&2; exit 1
+  fi
+  echo "== check: getenv 中文转码 PASS =="
   exit 0
 fi
 # M1 新轨：内核统一启用 C++ 异常，pyl_throw 走 PylThrown（不再提供旧 longjmp 运行档）。
@@ -584,9 +589,19 @@ EOF
 DEMO_STATIC=""
 if [ "$MINGW" = 1 ]; then DEMO_STATIC="-static-libgcc -static-libstdc++"; fi
 for demo in embed_demo stlconv_demo trycall_demo asyncio_embed_demo asyncio_host_demo vmcycle_demo apiguard_demo; do
-  $CXX $CORE_CXXFLAGS $INC -o "build/$demo" "examples/$demo.cpp" \
-      build/libpylua.a $MIM_LIB $NET_LIBS $DEMO_STATIC
-  "./build/$demo" | grep -q "OK" && echo "example $demo: OK"
+  if ! $CXX $CORE_CXXFLAGS $INC -o "build/$demo" "examples/$demo.cpp" \
+      build/libpylua.a $MIM_LIB $NET_LIBS $DEMO_STATIC; then
+    echo "FAIL: example $demo compile" >&2
+    exit 1
+  fi
+  demo_rc=0
+  demo_out=$("./build/$demo" 2>&1) || demo_rc=$?
+  if [ "$demo_rc" -ne 0 ] || ! printf '%s\n' "$demo_out" | grep -q "OK"; then
+    echo "FAIL: example $demo run (rc=$demo_rc)" >&2
+    printf '%s\n' "$demo_out" >&2
+    exit 1
+  fi
+  echo "example $demo: OK"
 done
 
 # ---- 二进制扩展库测试插件（loadlib，v0.12）：suite 272 + tests/ext 门禁共用 ----

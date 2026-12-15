@@ -78,6 +78,7 @@ def _host_complete(tok, value, is_exc):
 _main_task = None
 def _start():
     global _main_task
+    asyncio.get_event_loop()          # 初始化默认循环后再 create_task（宿主逐帧驱动）
     _main_task = asyncio.create_task(main())
     return True
 
@@ -116,9 +117,19 @@ async def main():
     return a + '|' + b + '|' + str(g) + '|' + note
 )PY";
 
-  eng.run_source(MAIN);
-  eng.run_source(BRIDGE);
-  eng.call<bool>("_start");
+  if (eng.run_source(MAIN) != 0) {
+    fprintf(stderr, "MAIN run failed: %s\n", eng.last_error().c_str());
+    return 1;
+  }
+  if (eng.run_source(BRIDGE) != 0) {
+    fprintf(stderr, "BRIDGE run failed: %s\n", eng.last_error().c_str());
+    return 1;
+  }
+  bool started = false;
+  if (!eng.try_call<bool>(&started, "_start") || !started) {
+    fprintf(stderr, "_start failed: %s\n", eng.last_error().c_str());
+    return 1;
+  }
 
   // 3) 宿主主循环：逐帧 drain 完成 → 注入 → 泵；空转帧歇 1ms（等在飞 job）
   bool done = false;

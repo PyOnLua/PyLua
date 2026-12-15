@@ -9,7 +9,7 @@
 namespace pyl::mm {
 namespace {
 
-// GC ÄÚ²¿ÔªÊı¾İÊ§°Ü/Òì³£µÄÍ³Ò»³ö¿Ú£º°ëÊÕ¼¯×´Ì¬²»¿É»Ö¸´£¬Äş¿ÉÖ±½ÓÖÕÖ¹¡£
+// GC å†…éƒ¨å…ƒæ•°æ®å¤±è´¥/å¼‚å¸¸çš„ç»Ÿä¸€å‡ºå£ï¼šåŠæ”¶é›†çŠ¶æ€ä¸å¯æ¢å¤ï¼Œå®å¯ç›´æ¥ç»ˆæ­¢ã€‚
 [[noreturn]] void gc_metadata_abort(const char* what) {
   std::fprintf(stderr, "[pyl::mm] FATAL: %s\n",
                what ? what : "GC metadata failure");
@@ -21,7 +21,7 @@ void push_or_abort(std::vector<T>& v, T value) {
   try {
     v.push_back(value);
   } catch (...) {
-    // GC ÄÚ²¿ÔªÊı¾İÀ©ÈİÊ§°ÜÊÓÎª²»¿É»Ö¸´£ºÄş¿ÉÖ±½ÓÖÕÖ¹£¬Ò²²»ÔÚ°ëÊÕ¼¯×´Ì¬¼ÌĞø¡£
+    // GC å†…éƒ¨å…ƒæ•°æ®æ‰©å®¹å¤±è´¥è§†ä¸ºä¸å¯æ¢å¤ï¼šå®å¯ç›´æ¥ç»ˆæ­¢ï¼Œä¹Ÿä¸åœ¨åŠæ”¶é›†çŠ¶æ€ç»§ç»­ã€‚
     gc_metadata_abort("out of memory growing GC metadata");
   }
 }
@@ -66,7 +66,7 @@ inline bool is_black(const GCObject* o) noexcept {
 }  // namespace
 
 // ===========================================================================
-// ¹¹Ôì / Ïú»Ù
+// æ„é€  / é”€æ¯
 // ===========================================================================
 Heap::Heap(const Allocator& alloc, const HeapConfig& cfg)
     : alloc_(alloc.valid() ? alloc : default_allocator()), cfg_(cfg) {
@@ -94,7 +94,7 @@ Heap::~Heap() { destroy_all(); }
 void Heap::destroy_all() {
   if (destroyed_) return;
   destroyed_ = true;
-  // ÏÈÊÍ·ÅËùÓĞ¶ÔÏóµÄ×ÔÓĞÔØºÉ£¨ĞèÒª type_table_£©£¬ÔÙÊÍ·Å Immix Çø¶ÎÓë¸ù²Û¡£
+  // å…ˆé‡Šæ”¾æ‰€æœ‰å¯¹è±¡çš„è‡ªæœ‰è½½è·ï¼ˆéœ€è¦ type_table_ï¼‰ï¼Œå†é‡Šæ”¾ Immix åŒºæ®µä¸æ ¹æ§½ã€‚
   young_.for_each_object(&Heap::destroy_young_cb, this);
   old_.destroy(*this);
   young_.destroy();
@@ -113,7 +113,7 @@ void Heap::for_each_young_object(ObjectFn fn, void* ctx) const {
 }
 
 // ===========================================================================
-// ÀàĞÍ±í
+// ç±»å‹è¡¨
 // ===========================================================================
 void Heap::register_type(TypeTag tt, const TypeDescriptor& desc) noexcept {
   if (tt >= kTypeCount) return;
@@ -128,14 +128,14 @@ const TypeDescriptor& Heap::type_of(TypeTag tt) const noexcept {
 }
 
 // ===========================================================================
-// ·ÖÅä
+// åˆ†é…
 // ===========================================================================
-// ÀÏÄê´ú¶ÔÏóÔÚ¡°³öÉú¡±Ê±µÇ¼Ç½ø¼ÇÒä¼¯£¨ÓĞ×ÓÍ¼²ÅµÇ¼Ç£©¡£minor µÄ¾«È·¼ÇÒä¼¯²»ÔÙÒÀÀµ
-// ¡°Ã¿ÂÖ°ÑËùÓĞÀÏ¶ÔÏóÖØÉ¨Ò»±é¡±£º´´½¨/½úÉı/¸´»î¶¼´ÓÕâÀïÈë¼¯£¬minor Ê±°´¡°ÊÇ·ñÈÔÓĞ
-// Ó×Äê×Ó¶ÔÏó¡±¹ıÂË³ö¼¯¡£ÈÎºÎÀÏ¡úÓ×Ğ´Â·¾¶±ØĞë¾­¹ı write_barrier ÖØĞÂÈë¼¯¡£
+// è€å¹´ä»£å¯¹è±¡åœ¨â€œå‡ºç”Ÿâ€æ—¶ç™»è®°è¿›è®°å¿†é›†ï¼ˆæœ‰å­å›¾æ‰ç™»è®°ï¼‰ã€‚minor çš„ç²¾ç¡®è®°å¿†é›†ä¸å†ä¾èµ–
+// â€œæ¯è½®æŠŠæ‰€æœ‰è€å¯¹è±¡é‡æ‰«ä¸€éâ€ï¼šåˆ›å»º/æ™‹å‡/å¤æ´»éƒ½ä»è¿™é‡Œå…¥é›†ï¼Œminor æ—¶æŒ‰â€œæ˜¯å¦ä»æœ‰
+// å¹¼å¹´å­å¯¹è±¡â€è¿‡æ»¤å‡ºé›†ã€‚ä»»ä½•è€â†’å¹¼å†™è·¯å¾„å¿…é¡»ç»è¿‡ write_barrier é‡æ–°å…¥é›†ã€‚
 void Heap::register_remembered(GCObject* obj) noexcept {
   if (!obj || (obj->marked & OBJ_REMEMBERED)) return;
-  if (!type_of(obj->tt).traverse) return;  // str/bytes µÈÎŞ GC ×ÓÍ¼£¬²»Èë¼¯
+  if (!type_of(obj->tt).traverse) return;  // str/bytes ç­‰æ—  GC å­å›¾ï¼Œä¸å…¥é›†
   obj->marked |= OBJ_REMEMBERED;
   push_or_abort(remembered_, obj);
 }
@@ -147,12 +147,12 @@ GCObject* Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
   if (size > 0xFFFFFFFFu) return nullptr;
 
   const TypeDescriptor& td = type_of(tt);
-  // ÔöÁ¿ major ÆÚ¼äÒ²ÔÊĞíÄêÇá´ú·ÖÅä£ºmajor Ö»ÇåÉ¨ÀÏÄê´ú£¬ÄêÇá´úĞÂ¶ÔÏó£¨º¬ major
-  // ´°¿ÚÄÚĞÂ½¨µÄ£©²»ÔÚ±¾ÂÖ´ıÉ¨Á´ÉÏ£»ÀÏµ½Ó×±ßÓÉĞ´ÆÁÕÏµÇ¼Ç£¨¾«È·¼ÇÒä¼¯£©¡£
-  // ×¢ÒâÀÏÄê´úĞÂ¶ÔÏó²»Í¬£ºMajorPropagate ´°¿ÚÄÚ·ÖÅäµÄ old ¶ÔÏó»á¹ÒÔÚ
-  // head_£¬begin_sweep »á°ÑÕû¸ö head_ Õª³É´ıÉ¨Á´¡ª¡ªËüÃÇ²ÎÓë±¾ÂÖÇåÉ¨£¬±ØĞëÓÉĞ´ÆÁÕÏ
-  // »ò atomic ¸ùÖØÉ¨±£»î£¨Ö»ÓĞ MajorSweep ´°¿ÚÄÚµÄĞÂ old ²ÅÌìÈ»»íÃâ£©¡£
-  // Ç¿ÖÆÀÏÄê´úµÄÖ»ÓĞ£º·ÇÒÆ¶¯/´ó¶ÔÏó/¹Ø±ÕÄêÇá´ú£¨×Ô¶¨Òå·ÖÅäÆ÷ÆõÔ¼£©¡£
+  // å¢é‡ major æœŸé—´ä¹Ÿå…è®¸å¹´è½»ä»£åˆ†é…ï¼šmajor åªæ¸…æ‰«è€å¹´ä»£ï¼Œå¹´è½»ä»£æ–°å¯¹è±¡ï¼ˆå« major
+  // çª—å£å†…æ–°å»ºçš„ï¼‰ä¸åœ¨æœ¬è½®å¾…æ‰«é“¾ä¸Šï¼›è€åˆ°å¹¼è¾¹ç”±å†™å±éšœç™»è®°ï¼ˆç²¾ç¡®è®°å¿†é›†ï¼‰ã€‚
+  // æ³¨æ„è€å¹´ä»£æ–°å¯¹è±¡ä¸åŒï¼šMajorPropagate çª—å£å†…åˆ†é…çš„ old å¯¹è±¡ä¼šæŒ‚åœ¨
+  // head_ï¼Œbegin_sweep ä¼šæŠŠæ•´ä¸ª head_ æ‘˜æˆå¾…æ‰«é“¾â€”â€”å®ƒä»¬å‚ä¸æœ¬è½®æ¸…æ‰«ï¼Œå¿…é¡»ç”±å†™å±éšœ
+  // æˆ– atomic æ ¹é‡æ‰«ä¿æ´»ï¼ˆåªæœ‰ MajorSweep çª—å£å†…çš„æ–° old æ‰å¤©ç„¶è±å…ï¼‰ã€‚
+  // å¼ºåˆ¶è€å¹´ä»£çš„åªæœ‰ï¼šéç§»åŠ¨/å¤§å¯¹è±¡/å…³é—­å¹´è½»ä»£ï¼ˆè‡ªå®šä¹‰åˆ†é…å™¨å¥‘çº¦ï¼‰ã€‚
   const bool force_old =
       cfg_.disable_young ||
       (td.flags & (kTypeNonMoving | kTypeLargeOnly)) != 0 ||
@@ -168,8 +168,8 @@ GCObject* Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
       current_white_ | (old ? (OBJ_OLD | OBJ_AGE_OLD) : OBJ_AGE_NEW));
   if (td.flags & kTypeFinalizable) flags |= OBJ_FINALIZABLE;
   obj->marked = flags;
-  step_debt_ += size;  // ÔöÁ¿ major µÄ·ÖÅäÕ®
-  if (old) register_remembered(obj);  // ³öÉú¼´ÀÏ£ºÏÈÈë¼¯£¬Ê×¸ö minor ÔÙ°´×ÓÍ¼¹ıÂË
+  step_debt_ += size;  // å¢é‡ major çš„åˆ†é…å€º
+  if (old) register_remembered(obj);  // å‡ºç”Ÿå³è€ï¼šå…ˆå…¥é›†ï¼Œé¦–ä¸ª minor å†æŒ‰å­å›¾è¿‡æ»¤
   return obj;
 }
 
@@ -218,7 +218,7 @@ GCObject* Heap::try_allocate_old(TypeTag tt, size_t size) noexcept {
 }
 
 // ===========================================================================
-// ¸ù
+// æ ¹
 // ===========================================================================
 uint32_t Heap::push_root(Value v) {
   const uint32_t idx = roots_.push(v);
@@ -237,7 +237,7 @@ void Heap::add_conservative_range(void* lo, void* hi) {
 }
 
 // ===========================================================================
-// ´íÎó
+// é”™è¯¯
 // ===========================================================================
 Value Heap::make_exception(ExceptionKind kind, const char* message) {
   if (hooks_.make_exception) {
@@ -271,7 +271,7 @@ void Heap::assert_gc_allowed(const char* site) const {
 }
 
 // ===========================================================================
-// ±ê¼Ç / °áÇ¨£¨ÈıÉ« + epoch£©
+// æ ‡è®° / æ¬è¿ï¼ˆä¸‰è‰² + epochï¼‰
 // ===========================================================================
 bool Heap::is_marked_major(const GCObject* o) const noexcept {
   return o && hb_color(o) == OBJ_BLACK &&
@@ -288,7 +288,7 @@ void Heap::revive_in_sweep(GCObject* obj) noexcept {
 void Heap::mark_object(GCObject* obj) {
   if (!obj) return;
   const bool major = phase_ == Phase::MajorPropagate || phase_ == Phase::MajorAtomic;
-  if (!major && in_minor_ && hb_is_old(obj)) return;  // ·Ö´ú minor£ºOLD ×ÓÍ¼²»×·
+  if (!major && in_minor_ && hb_is_old(obj)) return;  // åˆ†ä»£ minorï¼šOLD å­å›¾ä¸è¿½
   if (is_gray(obj)) return;
   if (is_black(obj)) {
     if (!major || (obj->marked & OBJ_EPOCH_MASK) == epoch_bits(mark_epoch_)) return;
@@ -323,7 +323,7 @@ void Heap::mark_value(Value* slot) {
     return;
   }
 
-  // ÀÏÄê´ú£ºminor ²»±ê¼Ç£»major Õı³£±ê¼Ç¡£
+  // è€å¹´ä»£ï¼šminor ä¸æ ‡è®°ï¼›major æ­£å¸¸æ ‡è®°ã€‚
   if (phase_ == Phase::MinorMark && hb_is_old(obj)) return;
   mark_object(obj);
 }
@@ -357,8 +357,8 @@ void Heap::note_weak_slot(Value* slot) {
 
 bool Heap::try_pin_conservative(uintptr_t word) noexcept {
   if (word == 0) return false;
-  // Õ»ÉÏ¼È¿ÉÄÜÊÇÂãµØÖ·£¬Ò²¿ÉÄÜÊÇ NaN-boxed Value£¨TAG_PTR£©¡£ÒıÇæ²àÆõÔ¼ÒªÇó
-  // Value ¾Ö²¿ÏÔÊ½¹Ò¸ù£¬cfg_.conservative_unpack_values=false Ê±Ö»ÈÏÂãµØÖ·¡£
+  // æ ˆä¸Šæ—¢å¯èƒ½æ˜¯è£¸åœ°å€ï¼Œä¹Ÿå¯èƒ½æ˜¯ NaN-boxed Valueï¼ˆTAG_PTRï¼‰ã€‚å¼•æ“ä¾§å¥‘çº¦è¦æ±‚
+  // Value å±€éƒ¨æ˜¾å¼æŒ‚æ ¹ï¼Œcfg_.conservative_unpack_values=false æ—¶åªè®¤è£¸åœ°å€ã€‚
   const void* p;
   if (cfg_.conservative_unpack_values && v_is_ptr(static_cast<Value>(word))) {
     p = static_cast<const void*>(v_ptr(static_cast<Value>(word)));
@@ -375,11 +375,11 @@ bool Heap::try_pin_conservative(uintptr_t word) noexcept {
       young_.note_pinned();
     }
     young_.mark_lines(obj);
-    mark_object(obj);  // push_or_abort£º²»»áÅ×
+    mark_object(obj);  // push_or_abortï¼šä¸ä¼šæŠ›
     return true;
   }
 
-  // ÀÏÄê´ú·ÇÒÆ¶¯£ºMajorAtomic ½×¶Î°ÑÕ»ÉÏÃüÖĞµÄ¶ÔÏó±ê»î¼´¿É£¨²»°á¡¢ÎŞĞè pin£©¡£
+  // è€å¹´ä»£éç§»åŠ¨ï¼šMajorAtomic é˜¶æ®µæŠŠæ ˆä¸Šå‘½ä¸­çš„å¯¹è±¡æ ‡æ´»å³å¯ï¼ˆä¸æ¬ã€æ— éœ€ pinï¼‰ã€‚
   if (phase_ == Phase::MajorAtomic) {
     if (GCObject* obj = old_.object_start_for(p)) {
       mark_object(obj);
@@ -397,7 +397,7 @@ GCObject* Heap::evacuate(GCObject* obj) {
   }
   if (obj->marked & OBJ_FORWARDED) return static_cast<GCObject*>(obj->next);
 
-  // ·ÀÓù£ºÒÑ¾­ÔÚ°áÇ¨Ä¿±ê¿éÀïµÄ¶ÔÏó£¨±¾ÂÖÒÑÍê³É¸´ÖÆ£©¾ø²»ÄÜÔÙ¸´ÖÆÒ»´Î¡£
+  // é˜²å¾¡ï¼šå·²ç»åœ¨æ¬è¿ç›®æ ‡å—é‡Œçš„å¯¹è±¡ï¼ˆæœ¬è½®å·²å®Œæˆå¤åˆ¶ï¼‰ç»ä¸èƒ½å†å¤åˆ¶ä¸€æ¬¡ã€‚
   ImmixBlock* blk = young_.block_of(obj);
   if (blk && (blk->flags & kBlockEvac)) {
     young_.mark_lines(obj);
@@ -405,7 +405,7 @@ GCObject* Heap::evacuate(GCObject* obj) {
   }
 
   const TypeDescriptor& td = type_of(obj->tt);
-  // promote_after_minors=N£ºµÚ N ´Î minor Ê±½úÉı£¨ÄêÁä¼¶ = N-1£¬1..3 ·â¶¥£©¡£
+  // promote_after_minors=Nï¼šç¬¬ N æ¬¡ minor æ—¶æ™‹å‡ï¼ˆå¹´é¾„çº§ = N-1ï¼Œ1..3 å°é¡¶ï¼‰ã€‚
   uint32_t need_age = cfg_.promote_after_minors > 1 ? cfg_.promote_after_minors - 1u : 0u;
   if (need_age > 3u) need_age = 3u;
   const uint32_t age_level =
@@ -418,7 +418,7 @@ GCObject* Heap::evacuate(GCObject* obj) {
   if (!dst && !promote) dst = old_.allocate(obj->tt, obj->size);
 
   if (!dst) {
-    // to-space/ÀÏÄê´ú¶¼Âú£ºÍË»¯ÎªÔ­µØ¶¤×¡¡£ÕıÈ·ĞÔÓÅÏÈ£¬ÏÂÒ»ÂÖÔÙ°á¡£
+    // to-space/è€å¹´ä»£éƒ½æ»¡ï¼šé€€åŒ–ä¸ºåŸåœ°é’‰ä½ã€‚æ­£ç¡®æ€§ä¼˜å…ˆï¼Œä¸‹ä¸€è½®å†æ¬ã€‚
     obj->marked |= OBJ_PINNED;
     young_.mark_lines(obj);
     young_.note_pinned();
@@ -426,8 +426,8 @@ GCObject* Heap::evacuate(GCObject* obj) {
   }
 
   const bool promoted = hb_is_old(dst);
-  // OldSpace::allocate Í¨¹ı obj->next Í·²å½øÀÏÄê´úµ¥Á´£»memcpy »á¸²¸Ç¸ÃÁ´Ö¸Õë£¬
-  // ²»±£´æ/»Ö¸´»á°Ñ dst Ö®Ç°µÄÈ«²¿ÀÏÄê´ú¶ÔÏó´ÓÁ´ÉÏ½Ø¶Ï£¨ÓÀ¾ÃĞ¹Â©ÇÒ sweep ²»¿É¼û£©¡£
+  // OldSpace::allocate é€šè¿‡ obj->next å¤´æ’è¿›è€å¹´ä»£å•é“¾ï¼›memcpy ä¼šè¦†ç›–è¯¥é“¾æŒ‡é’ˆï¼Œ
+  // ä¸ä¿å­˜/æ¢å¤ä¼šæŠŠ dst ä¹‹å‰çš„å…¨éƒ¨è€å¹´ä»£å¯¹è±¡ä»é“¾ä¸Šæˆªæ–­ï¼ˆæ°¸ä¹…æ³„æ¼ä¸” sweep ä¸å¯è§ï¼‰ã€‚
   GCObject* const old_link = promoted ? dst->next : nullptr;
   std::memcpy(dst, obj, obj->size);
   dst->next = old_link;
@@ -445,7 +445,7 @@ GCObject* Heap::evacuate(GCObject* obj) {
   if (promoted) {
     promoted_bytes_ += obj->size;
     push_or_abort(promoted_this_minor_, dst);
-    // ½úÉı¶ÔÏó¿ÉÄÜÖ¸ÏòÄêÇá×Ó¶ÔÏó£»ÏÈÈë¼ÇÒä¼¯£¬ÏÂÒ»ÂÖ°´¡°ÊÇ·ñÈÔÓĞÓ×Äê×Ó¶ÔÏó¡±¹ıÂË¡£
+    // æ™‹å‡å¯¹è±¡å¯èƒ½æŒ‡å‘å¹´è½»å­å¯¹è±¡ï¼›å…ˆå…¥è®°å¿†é›†ï¼Œä¸‹ä¸€è½®æŒ‰â€œæ˜¯å¦ä»æœ‰å¹¼å¹´å­å¯¹è±¡â€è¿‡æ»¤ã€‚
     register_remembered(dst);
   } else {
     moved_bytes_ += obj->size;
@@ -468,7 +468,7 @@ GCObject* Heap::resurrect_finalizer(GCObject* obj) {
   GCObject* dst = old_.allocate(obj->tt, obj->size);
 
   if (!dst) {
-    // ÀÏÄê´ú·ÖÅäÊ§°Ü£ºÔ­µØ¶¤×¡±£»î£¬¶ÓÁĞÈÔµÇ¼Ç£¨µ÷ÓÃ·½±ØĞë¾¡¿ì¹Ò¸ù£©¡£
+    // è€å¹´ä»£åˆ†é…å¤±è´¥ï¼šåŸåœ°é’‰ä½ä¿æ´»ï¼Œé˜Ÿåˆ—ä»ç™»è®°ï¼ˆè°ƒç”¨æ–¹å¿…é¡»å°½å¿«æŒ‚æ ¹ï¼‰ã€‚
     obj->marked |= OBJ_PINNED | OBJ_FINALIZABLE | OBJ_FINALIZED;
     young_.mark_lines(obj);
     young_.note_pinned();
@@ -493,7 +493,7 @@ GCObject* Heap::resurrect_finalizer(GCObject* obj) {
   obj->next = dst;
 
   if (td.traverse) {
-    register_remembered(dst);  // ¸´»î¸±±¾ÏÈÈë¼¯£¬Ê×¸ö minor ÔÙ°´×ÓÍ¼¹ıÂË
+    register_remembered(dst);  // å¤æ´»å‰¯æœ¬å…ˆå…¥é›†ï¼Œé¦–ä¸ª minor å†æŒ‰å­å›¾è¿‡æ»¤
   }
   push_or_abort(promoted_this_minor_, dst);
   push_or_abort(gray_, dst);
@@ -502,7 +502,7 @@ GCObject* Heap::resurrect_finalizer(GCObject* obj) {
 }
 
 // ===========================================================================
-// ±éÀú
+// éå†
 // ===========================================================================
 void Heap::visit_value_cb(void* ctx, Value* slot) {
   static_cast<Heap*>(ctx)->mark_value(slot);
@@ -521,10 +521,10 @@ void Heap::trace_roots() {
     if (slot) mark_value(slot);
   }
 
-  // ¹ÒÆğÒì³£ÊÇ GC ¸ù£¨Òì³£ÊµÀı¿ÉÄÜÊÇÄêÇá´ú¶ÔÏó£©¡£
+  // æŒ‚èµ·å¼‚å¸¸æ˜¯ GC æ ¹ï¼ˆå¼‚å¸¸å®ä¾‹å¯èƒ½æ˜¯å¹´è½»ä»£å¯¹è±¡ï¼‰ã€‚
   if (errors_.has_pending()) mark_value(errors_.pending_slot());
 
-  // ´ı drain µÄÖÕ½áÆ÷Öµ£º»Øµ÷Å×´íºó»á¿ç»ØÊÕ±£Áô£¬±ØĞë×÷Îª¸ù¡£
+  // å¾… drain çš„ç»ˆç»“å™¨å€¼ï¼šå›è°ƒæŠ›é”™åä¼šè·¨å›æ”¶ä¿ç•™ï¼Œå¿…é¡»ä½œä¸ºæ ¹ã€‚
   for (Value& v : final_queue_) mark_value(&v);
 
   if (hooks_.trace_extra_roots) {
@@ -565,8 +565,8 @@ bool Heap::holder_has_young_child(GCObject* holder) {
 }
 
 void Heap::trace_remembered() {
-  // trace_object() ¿ÉÄÜÒò½úÉı°ÑĞÂ holder ×·¼Ó½ø remembered_£»
-  // ÏÈ°Ñ¾É¼¯ºÏ»»³ö£¬±ÜÃâ±éÀú vector Ê± realloc Ôì³Éµü´úÆ÷Ê§Ğ§¡£
+  // trace_object() å¯èƒ½å› æ™‹å‡æŠŠæ–° holder è¿½åŠ è¿› remembered_ï¼›
+  // å…ˆæŠŠæ—§é›†åˆæ¢å‡ºï¼Œé¿å…éå† vector æ—¶ realloc é€ æˆè¿­ä»£å™¨å¤±æ•ˆã€‚
   std::vector<GCObject*> pending;
   pending.swap(remembered_);
 
@@ -575,9 +575,9 @@ void Heap::trace_remembered() {
 
   for (GCObject* holder : pending) {
     if (!holder || !(holder->marked & OBJ_REMEMBERED)) continue;
-    // ¾«È·¼ÇÒä¼¯£ºÀÏ¶ÔÏóÔÚ³öÉú/½úÉı/¸´»î/Ğ´ÆÁÕÏÊ±Èë¼¯£»ÕâÀïÉ¨Ò»´ÎËüµÄ²Û£¬
-    // ÈôÉ¨ÍêÒÑ²»ÔÙ³ÖÓĞÓ×Äê×Ó¶ÔÏó£¨±»½úÉı¡¢»ò±¾À´¾ÍÃ»ÓĞ£©£¬Á¢¼´³ö¼¯¡£Î´À´ÔÙÓĞ
-    // ÀÏ¡úÓ×Ğ´»áÓÉ write_barrier ÖØĞÂÈë¼¯¡£
+    // ç²¾ç¡®è®°å¿†é›†ï¼šè€å¯¹è±¡åœ¨å‡ºç”Ÿ/æ™‹å‡/å¤æ´»/å†™å±éšœæ—¶å…¥é›†ï¼›è¿™é‡Œæ‰«ä¸€æ¬¡å®ƒçš„æ§½ï¼Œ
+    // è‹¥æ‰«å®Œå·²ä¸å†æŒæœ‰å¹¼å¹´å­å¯¹è±¡ï¼ˆè¢«æ™‹å‡ã€æˆ–æœ¬æ¥å°±æ²¡æœ‰ï¼‰ï¼Œç«‹å³å‡ºé›†ã€‚æœªæ¥å†æœ‰
+    // è€â†’å¹¼å†™ä¼šç”± write_barrier é‡æ–°å…¥é›†ã€‚
     trace_object(holder);
     if (holder_has_young_child(holder)) {
       push_or_abort(keep, holder);
@@ -586,7 +586,7 @@ void Heap::trace_remembered() {
     }
   }
 
-  // ±¾ÂÖ½úÉı¹ı³ÌÖĞĞÂµÇ¼ÇµÄ holder£º×Ó¶ÔÏóÒÑ¾­ÓÉ»ÒÕ»´¦Àí£¬ÏÂÒ»ÂÖÔÙÉ¨/¹ıÂË¡£
+  // æœ¬è½®æ™‹å‡è¿‡ç¨‹ä¸­æ–°ç™»è®°çš„ holderï¼šå­å¯¹è±¡å·²ç»ç”±ç°æ ˆå¤„ç†ï¼Œä¸‹ä¸€è½®å†æ‰«/è¿‡æ»¤ã€‚
   for (GCObject* holder : remembered_) push_or_abort(keep, holder);
 
   remembered_.swap(keep);
@@ -611,7 +611,7 @@ void Heap::finalizer_scan_cb(void* ctx, GCObject* obj) {
   auto* heap = static_cast<Heap*>(ctx);
   if (!obj) return;
   if (obj->marked & (OBJ_FORWARDED | OBJ_FINALIZED)) return;
-  if (is_black(obj)) return;  // minor ´æ»î
+  if (is_black(obj)) return;  // minor å­˜æ´»
 
   const TypeDescriptor& td = heap->type_of(obj->tt);
   bool fin = (obj->marked & OBJ_FINALIZABLE) || (td.flags & kTypeFinalizable);
@@ -651,7 +651,7 @@ void Heap::resurrect_old_finalizers() {
         OBJ_BLACK | epoch_bits(mark_epoch_) | OBJ_FINALIZABLE | OBJ_FINALIZED);
     push_or_abort(gray_, obj);
     push_or_abort(final_queue_, v_ptrv(obj));
-    // ¸´»î¶ÔÏó¿ÉÄÜ³ÖÓĞÓ×Äê×Ó¶ÔÏó£»¾«È·¼ÇÒä¼¯ÏÂ±ØĞëÏÔÊ½Èë¼¯£¨Ëü¿ÉÄÜ´ËÇ°ÒÑ±»¹ıÂË£©¡£
+    // å¤æ´»å¯¹è±¡å¯èƒ½æŒæœ‰å¹¼å¹´å­å¯¹è±¡ï¼›ç²¾ç¡®è®°å¿†é›†ä¸‹å¿…é¡»æ˜¾å¼å…¥é›†ï¼ˆå®ƒå¯èƒ½æ­¤å‰å·²è¢«è¿‡æ»¤ï¼‰ã€‚
     register_remembered(obj);
   }
 }
@@ -679,8 +679,8 @@ void Heap::process_weak_slots() {
       const bool keep =
           hooks_.on_weak_clear ? hooks_.on_weak_clear(hooks_.user, slot, dead) : false;
       if (keep) {
-        // »Øµ÷ĞèÒª referent ´æ»îµ½ drain¡£mark_object Ö»ÖÃ»Ò/Èë»ÒÕ»£¬²»»á±ê Line£»
-        // ¶ø Immix sweep °´ line_mark ÅĞ¶´£¬Î´±êÏßµÄ»î¶ÔÏó»á±»ºóĞø·ÖÅäµ±¶´¸²¸Ç¡£
+        // å›è°ƒéœ€è¦ referent å­˜æ´»åˆ° drainã€‚mark_object åªç½®ç°/å…¥ç°æ ˆï¼Œä¸ä¼šæ ‡ Lineï¼›
+        // è€Œ Immix sweep æŒ‰ line_mark åˆ¤æ´ï¼Œæœªæ ‡çº¿çš„æ´»å¯¹è±¡ä¼šè¢«åç»­åˆ†é…å½“æ´è¦†ç›–ã€‚
         if (young_.owns(obj)) {
           if (!(obj->marked & OBJ_PINNED)) {
             obj->marked |= OBJ_PINNED;
@@ -697,8 +697,8 @@ void Heap::process_weak_slots() {
 
 void Heap::drain_finalizers() {
   if (final_queue_.empty()) return;
-  // __del__ ÄÚÔÙ´Î gc.collect() »áÇ¶Ì× drain£»ÏŞÖÆ C Õ»µİ¹éÉî¶È£¬³¬ÏŞÊ±°Ñ¶ÓÁĞÁôÔÚ
-  // final_queue_£¨ËüÊÇ¾«È·¸ù£©£¬ÏÂÒ»ÂÖÊÕÎ²¼ÌĞø¡£
+  // __del__ å†…å†æ¬¡ gc.collect() ä¼šåµŒå¥— drainï¼›é™åˆ¶ C æ ˆé€’å½’æ·±åº¦ï¼Œè¶…é™æ—¶æŠŠé˜Ÿåˆ—ç•™åœ¨
+  // final_queue_ï¼ˆå®ƒæ˜¯ç²¾ç¡®æ ¹ï¼‰ï¼Œä¸‹ä¸€è½®æ”¶å°¾ç»§ç»­ã€‚
   if (finalizer_depth_ >= kMaxFinalizerDepth) return;
   struct DepthGuard {
     uint16_t& d;
@@ -710,11 +710,11 @@ void Heap::drain_finalizers() {
     DepthGuard& operator=(const DepthGuard&) = delete;
   } dg(finalizer_depth_);
 
-  // »»³ö¾Ö²¿¶ÓÁĞ£º»Øµ÷¿ÉÖØÈë GC£¬GC Èë¿Ú»áÇå¿Õ/ÖØÌî final_queue_£»Ö±½Ó±éÀú³ÉÔ±
-  // »áÒò vector ±ä¸ü¶øÊ§Ğ§¡£Õû¸ö´ıÖ´ĞĞ¶ÓÁĞÒ»´ÎĞÔ¹Ò¾«È·¸ù¡ª¡ªÈôÖ»¶¤µ±Ç°Ïî£¬ÆäÓàÏîÖ»
-  // »îÔÚ²»ÊÜ GC É¨ÃèµÄ¾Ö²¿ vector Àï£¬»Øµ÷ÀïµÄ full GC »á°ÑËüÃÇµ±À¬»øÊÍ·Å¡£
-  // Éó¼Æ-15 M-01£º¶ÓÁĞÏî²»ÄÜÖ±½Ó¶Á¾Ö²¿ vector µÄ¾É Value¡ª¡ªOOM »ØÍËµÄÄêÇáÖÕ½áÆ÷
-  // Î´±»½úÉı£¬Ç°Ğò __del__ ´¥·¢µÄÇ¶Ì× GC »á°áÇ¨Ëü£¬RootScope ²ÛÎ»²Å»á±» GC »ØĞ´¡£
+  // æ¢å‡ºå±€éƒ¨é˜Ÿåˆ—ï¼šå›è°ƒå¯é‡å…¥ GCï¼ŒGC å…¥å£ä¼šæ¸…ç©º/é‡å¡« final_queue_ï¼›ç›´æ¥éå†æˆå‘˜
+  // ä¼šå›  vector å˜æ›´è€Œå¤±æ•ˆã€‚æ•´ä¸ªå¾…æ‰§è¡Œé˜Ÿåˆ—ä¸€æ¬¡æ€§æŒ‚ç²¾ç¡®æ ¹â€”â€”è‹¥åªé’‰å½“å‰é¡¹ï¼Œå…¶ä½™é¡¹åª
+  // æ´»åœ¨ä¸å— GC æ‰«æçš„å±€éƒ¨ vector é‡Œï¼Œå›è°ƒé‡Œçš„ full GC ä¼šæŠŠå®ƒä»¬å½“åƒåœ¾é‡Šæ”¾ã€‚
+  // å®¡è®¡-15 M-01ï¼šé˜Ÿåˆ—é¡¹ä¸èƒ½ç›´æ¥è¯»å±€éƒ¨ vector çš„æ—§ Valueâ€”â€”OOM å›é€€çš„å¹´è½»ç»ˆç»“å™¨
+  // æœªè¢«æ™‹å‡ï¼Œå‰åº __del__ è§¦å‘çš„åµŒå¥— GC ä¼šæ¬è¿å®ƒï¼ŒRootScope æ§½ä½æ‰ä¼šè¢« GC å›å†™ã€‚
   std::vector<Value> queue;
   queue.swap(final_queue_);
   RootScope scope(*this);
@@ -726,7 +726,7 @@ void Heap::drain_finalizers() {
       pinned++;
     }
   } catch (...) {
-    // ¹Ò¸ù OOM£º¾¡Á¦·Å»Ø³ÉÔ±¶ÓÁĞ£¨Ëü±¾ÉíÊÇ¸ù£©£¬ÔÙ°´Ô­Òì³£ÉÏÅ×¡£
+    // æŒ‚æ ¹ OOMï¼šå°½åŠ›æ”¾å›æˆå‘˜é˜Ÿåˆ—ï¼ˆå®ƒæœ¬èº«æ˜¯æ ¹ï¼‰ï¼Œå†æŒ‰åŸå¼‚å¸¸ä¸ŠæŠ›ã€‚
     try {
       for (size_t i = 0; i < queue.size(); ++i)
         final_queue_.push_back(i < pinned ? scope.get(root_base + (uint32_t)i) : queue[i]);
@@ -739,7 +739,7 @@ void Heap::drain_finalizers() {
       if (hooks_.on_finalize)
         hooks_.on_finalize(hooks_.user, scope.get(root_base + (uint32_t)i));
     } catch (...) {
-      // »Øµ÷Ê§°Ü£ºÊ£ÓàÖÕ½áÆ÷·Å»Ø¶ÓÁĞ£¬ÏÂÒ»´Î°²È«µã¼ÌĞø£»Ô­Òì³£ÕÕ³£ÉÏÅ×¡£
+      // å›è°ƒå¤±è´¥ï¼šå‰©ä½™ç»ˆç»“å™¨æ”¾å›é˜Ÿåˆ—ï¼Œä¸‹ä¸€æ¬¡å®‰å…¨ç‚¹ç»§ç»­ï¼›åŸå¼‚å¸¸ç…§å¸¸ä¸ŠæŠ›ã€‚
       try {
         for (size_t j = i + 1; j < queue.size(); ++j)
           final_queue_.push_back(scope.get(root_base + (uint32_t)j));
@@ -751,7 +751,7 @@ void Heap::drain_finalizers() {
 }
 
 // ===========================================================================
-// Ğ´ÆÁÕÏ
+// å†™å±éšœ
 // ===========================================================================
 void Heap::write_barrier(GCObject* holder, Value* slot, Value value) {
   if (slot) *slot = value;
@@ -763,7 +763,7 @@ void Heap::write_barrier_value(GCObject* holder, Value value) {
   GCObject* child = v_ptr(value);
   if (!child) return;
 
-  // ÔöÁ¿ major£ººÚ¶ÔÏóĞ´Èë±¾ÂÖ°×¶ÔÏó ¡ú ÖÃ»Ò£¨Steele ¸üĞÂÆÁÕÏ£©¡£
+  // å¢é‡ majorï¼šé»‘å¯¹è±¡å†™å…¥æœ¬è½®ç™½å¯¹è±¡ â†’ ç½®ç°ï¼ˆSteele æ›´æ–°å±éšœï¼‰ã€‚
   if (phase_ == Phase::MajorPropagate || phase_ == Phase::MajorAtomic) {
     if (holder && is_black(holder) &&
         (holder->marked & OBJ_EPOCH_MASK) == epoch_bits(mark_epoch_) &&
@@ -772,7 +772,7 @@ void Heap::write_barrier_value(GCObject* holder, Value value) {
     }
   }
 
-  // ·Ö´ú£ºÀÏ holder Ğ´ÈëÄêÇá child ¡ú ¼ÇÒä¼¯¡£
+  // åˆ†ä»£ï¼šè€ holder å†™å…¥å¹´è½» child â†’ è®°å¿†é›†ã€‚
   if (!holder || !hb_is_old(holder)) return;
   if (!young_.owns(child)) return;
   if (holder->marked & OBJ_REMEMBERED) return;
@@ -788,12 +788,12 @@ void Heap::write_barrier_holder(GCObject* holder) {
 }
 
 // ===========================================================================
-// ÊÕ¼¯
+// æ”¶é›†
 // ===========================================================================
 void Heap::safepoint() {
   assert_gc_allowed("safepoint");
 
-  // Ctrl+C£ºĞÅºÅ´¦ÀíÆ÷Ö»ÖÃÎ»£»ÕâÀï×ß³£¹æ´íÎóÂ·¾¶£¨PylThrown£©¡£
+  // Ctrl+Cï¼šä¿¡å·å¤„ç†å™¨åªç½®ä½ï¼›è¿™é‡Œèµ°å¸¸è§„é”™è¯¯è·¯å¾„ï¼ˆPylThrownï¼‰ã€‚
   if (InterruptSource::take()) raise_keyboard_interrupt();
 
   if (phase_ != Phase::Idle) {
@@ -818,10 +818,10 @@ void Heap::collect_minor(bool promote_all, bool no_move) {
   promote_all_ = promote_all;
   no_move_ = no_move;
   phase_ = Phase::MinorMark;
-  // Òì³£°²È«£ºÈÎºÎÒì³££¨ÔªÊı¾İ bad_alloc¡¢²å¼ş free ¹³×ÓµÈ£©ÌÓ³öÊ± GC ÒÑ´¦ÓÚ
-  // °ëÊÕ¼¯×´Ì¬£¬»Ö¸´ÊÇ²»¿ÉÄÜµÄ£»Ö±½ÓÖÕÖ¹£¬¶ø²»ÊÇÈÃ in_gc_/phase_ ÓÀ¾Ã¿¨ËÀ¡£
-  // ÓÃÏÔÊ½Íê³É±êÖ¾¶ø²»ÊÇ¡°phase != Idle¡±£ºdrain ÀïµÄÓÃ»§´úÂë¿ÉÄÜÔÚ°²È«µãÆô¶¯
-  // Ò»¸ö**ĞÂµÄ**ÔöÁ¿ major£¬collect_minor Õı³£·µ»ØÊ± phase_ ¿ÉÒÔÊÇ»îÔ¾µÄ¡£
+  // å¼‚å¸¸å®‰å…¨ï¼šä»»ä½•å¼‚å¸¸ï¼ˆå…ƒæ•°æ® bad_allocã€æ’ä»¶ free é’©å­ç­‰ï¼‰é€ƒå‡ºæ—¶ GC å·²å¤„äº
+  // åŠæ”¶é›†çŠ¶æ€ï¼Œæ¢å¤æ˜¯ä¸å¯èƒ½çš„ï¼›ç›´æ¥ç»ˆæ­¢ï¼Œè€Œä¸æ˜¯è®© in_gc_/phase_ æ°¸ä¹…å¡æ­»ã€‚
+  // ç”¨æ˜¾å¼å®Œæˆæ ‡å¿—è€Œä¸æ˜¯â€œphase != Idleâ€ï¼šdrain é‡Œçš„ç”¨æˆ·ä»£ç å¯èƒ½åœ¨å®‰å…¨ç‚¹å¯åŠ¨
+  // ä¸€ä¸ª**æ–°çš„**å¢é‡ majorï¼Œcollect_minor æ­£å¸¸è¿”å›æ—¶ phase_ å¯ä»¥æ˜¯æ´»è·ƒçš„ã€‚
   bool minor_state_done = false;
   struct StateGuard {
     Heap& h;
@@ -844,36 +844,36 @@ void Heap::collect_minor(bool promote_all, bool no_move) {
 
   young_.begin_collection();
 
-  // ½û°áÂÖ£º±¾ÂÖËùÓĞ young ¶ÔÏóÔ­Ö·±£Áô£¬ÕÕ³£±ê¼Ç/ÇåÉ¨£¬½ö²»¸´ÖÆ¡£
+  // ç¦æ¬è½®ï¼šæœ¬è½®æ‰€æœ‰ young å¯¹è±¡åŸå€ä¿ç•™ï¼Œç…§å¸¸æ ‡è®°/æ¸…æ‰«ï¼Œä»…ä¸å¤åˆ¶ã€‚
   if (no_move_) {
     young_.for_each_collect_object(&Heap::pin_all_cb, this);
   }
 
-  // 1) ±£ÊØ¸ù£ºC Õ» + ¼Ä´æÆ÷ + ×¢²áÇø¼ä¡£Ö» Pin£¬²»¸ÄĞ´ C Õ»¡£
+  // 1) ä¿å®ˆæ ¹ï¼šC æ ˆ + å¯„å­˜å™¨ + æ³¨å†ŒåŒºé—´ã€‚åª Pinï¼Œä¸æ”¹å†™ C æ ˆã€‚
   if (cfg_.conservative_stack) conservative_pin_current_stack(*this);
   for (const ConservativeRange& r : conservative_ranges_) {
     conservative_pin_range(*this, r.lo, r.hi);
   }
 
-  // 2) ¾«È·¸ù + ¼ÇÒä¼¯¡£
+  // 2) ç²¾ç¡®æ ¹ + è®°å¿†é›†ã€‚
   trace_roots();
-  // ¾«È·¼ÇÒä¼¯£ºÀÏ¶ÔÏóÔÚ³öÉú/½úÉı/¸´»î/Ğ´ÆÁÕÏÊ±ÒÑÈë¼¯£¬minor Ö»É¨¼¯ºÏÄÚ holder¡£
-  // ²»ÔÙÃ¿ÂÖ°ÑËùÓĞÀÏ¶ÔÏóÖØµÇÒ»±é£¨Ô­¶µµ×£©£»½á¹¹±ß/°ë½¨¶ÔÏóµÄÊ×´ÎµÇ¼ÇÓÉ
-  // ¡°ÀÏÄê´ú³öÉú¼´Èë¼¯¡±¸²¸Ç£¬ÔËĞĞÆÚ¸ÄĞ´ÓÉ¸÷ setter µÄ write_barrier ¸²¸Ç¡£
+  // ç²¾ç¡®è®°å¿†é›†ï¼šè€å¯¹è±¡åœ¨å‡ºç”Ÿ/æ™‹å‡/å¤æ´»/å†™å±éšœæ—¶å·²å…¥é›†ï¼Œminor åªæ‰«é›†åˆå†… holderã€‚
+  // ä¸å†æ¯è½®æŠŠæ‰€æœ‰è€å¯¹è±¡é‡ç™»ä¸€éï¼ˆåŸå…œåº•ï¼‰ï¼›ç»“æ„è¾¹/åŠå»ºå¯¹è±¡çš„é¦–æ¬¡ç™»è®°ç”±
+  // â€œè€å¹´ä»£å‡ºç”Ÿå³å…¥é›†â€è¦†ç›–ï¼Œè¿è¡ŒæœŸæ”¹å†™ç”±å„ setter çš„ write_barrier è¦†ç›–ã€‚
   trace_remembered();
   propagate();
 
-  // 3) ÖÕ½áÆ÷¸´»î£¨Î´¿É´ïÇÒ FINALIZABLE£©¡£
+  // 3) ç»ˆç»“å™¨å¤æ´»ï¼ˆæœªå¯è¾¾ä¸” FINALIZABLEï¼‰ã€‚
   young_.for_each_collect_object(&Heap::finalizer_scan_cb, this);
   propagate();
 
-  // 3b) ÀÏÄê´úÈõÒıÓÃ¶ÔÏó£ºminor ²»±ê¼Ç OLD ×ÓÍ¼£¬µ«ÆäÈõ²Û±ØĞëÃ¿ÂÖÖØĞÂµÇ¼Ç¡£
+  // 3b) è€å¹´ä»£å¼±å¼•ç”¨å¯¹è±¡ï¼šminor ä¸æ ‡è®° OLD å­å›¾ï¼Œä½†å…¶å¼±æ§½å¿…é¡»æ¯è½®é‡æ–°ç™»è®°ã€‚
   for (GCObject* o = old_.head(); o; o = o->next) {
     const TypeDescriptor& td = type_of(o->tt);
     if ((td.flags & kTypeWeak) && td.traverse) trace_object(o);
   }
 
-  // 4) ÈõÒıÓÃ / ÇåÉ¨£¨´ø»Øµ÷µÄ referent ÒÑ±»ÖÃ»Ò£ºÏÈ´«²¥ÔÙÉ¨£©¡£
+  // 4) å¼±å¼•ç”¨ / æ¸…æ‰«ï¼ˆå¸¦å›è°ƒçš„ referent å·²è¢«ç½®ç°ï¼šå…ˆä¼ æ’­å†æ‰«ï¼‰ã€‚
   while (!weak_slots_.empty()) {
     process_weak_slots();
     propagate();
@@ -881,8 +881,8 @@ void Heap::collect_minor(bool promote_all, bool no_move) {
   if (hooks_.before_sweep) hooks_.before_sweep(hooks_.user, false);
   young_.sweep(*this);
 
-  // 5) ½úÉıµ½ÀÏÄê´úµÄ¶ÔÏó£ºÇåµô±¾ÂÖÑÕÉ«/ÔËĞĞÊ±Î»£¬»Ø°×²¢ÖÃ OLD¡£
-  // ±£Áô OBJ_REMEMBERED£ºËüÃÇ¸ÕÈë¼ÇÒä¼¯£¬ÏÂÒ»ÂÖ minor ÔÙ°´¡°ÊÇ·ñÓĞÓ×Äê×Ó¶ÔÏó¡±¹ıÂË¡£
+  // 5) æ™‹å‡åˆ°è€å¹´ä»£çš„å¯¹è±¡ï¼šæ¸…æ‰æœ¬è½®é¢œè‰²/è¿è¡Œæ—¶ä½ï¼Œå›ç™½å¹¶ç½® OLDã€‚
+  // ä¿ç•™ OBJ_REMEMBEREDï¼šå®ƒä»¬åˆšå…¥è®°å¿†é›†ï¼Œä¸‹ä¸€è½® minor å†æŒ‰â€œæ˜¯å¦æœ‰å¹¼å¹´å­å¯¹è±¡â€è¿‡æ»¤ã€‚
   for (GCObject* obj : promoted_this_minor_) {
     obj->marked &= static_cast<uint16_t>(
         ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_EPOCH_MASK));
@@ -898,13 +898,13 @@ void Heap::collect_minor(bool promote_all, bool no_move) {
   promote_all_ = false;
   no_move_ = false;
   ++minor_count_;
-  minor_state_done = true;  // ±¾´Î minor ×´Ì¬ÒÑ¸´Î»£»´Ëºó drain ¿ÉºÏ·¨ÖØÈë GC
-  // ×¢Òâ£º²»ÔÚÕâÀïÖØÖÃ minor_threshold_¡ª¡ªËüÊÇÔËĞĞÆÚÈíÅäÖÃ£¨set_minor_threshold£©£¬
-  // Ã¿ÂÖ»ØÊÕºóÓÉÒıÇæ gc_update_thresholds ÖØĞÂ¼ÆËã£»ÄÚºËÎŞÌõ¼ş¸²¸Ç»áÈÃ
-  // Heap::safepoint µÄÅĞ¶¨ÓëÒıÇæ²ßÂÔÍÑ½Ú¡£
+  minor_state_done = true;  // æœ¬æ¬¡ minor çŠ¶æ€å·²å¤ä½ï¼›æ­¤å drain å¯åˆæ³•é‡å…¥ GC
+  // æ³¨æ„ï¼šä¸åœ¨è¿™é‡Œé‡ç½® minor_threshold_â€”â€”å®ƒæ˜¯è¿è¡ŒæœŸè½¯é…ç½®ï¼ˆset_minor_thresholdï¼‰ï¼Œ
+  // æ¯è½®å›æ”¶åç”±å¼•æ“ gc_update_thresholds é‡æ–°è®¡ç®—ï¼›å†…æ ¸æ— æ¡ä»¶è¦†ç›–ä¼šè®©
+  // Heap::safepoint çš„åˆ¤å®šä¸å¼•æ“ç­–ç•¥è„±èŠ‚ã€‚
 
-  // 6) ÖÕ½á»Øµ÷±ØĞëÔÚ GC ×´Ì¬¸´Î»Ö®ºó£º»Øµ÷ÊÇÓÃ»§´úÂë£¬¿É·ÖÅä/´¥·¢ GC£»
-  // ÈôÔÚ in_gc_/phase Î´¸´Î»Ê±Å×³ö£¬GC »áÓÀ¾Ã¿¨ËÀ£¨ºóĞø»ØÊÕÈ«²¿Ìø¹ı£©¡£
+  // 6) ç»ˆç»“å›è°ƒå¿…é¡»åœ¨ GC çŠ¶æ€å¤ä½ä¹‹åï¼šå›è°ƒæ˜¯ç”¨æˆ·ä»£ç ï¼Œå¯åˆ†é…/è§¦å‘ GCï¼›
+  // è‹¥åœ¨ in_gc_/phase æœªå¤ä½æ—¶æŠ›å‡ºï¼ŒGC ä¼šæ°¸ä¹…å¡æ­»ï¼ˆåç»­å›æ”¶å…¨éƒ¨è·³è¿‡ï¼‰ã€‚
   drain_finalizers();
 }
 
@@ -913,13 +913,13 @@ void Heap::start_major(bool no_move) {
   assert_gc_allowed("start_major");
   if (InterruptSource::take()) raise_keyboard_interrupt();
 
-  // major ÆÚ¼ä²»·ÖÅä young£ºÈë¿ÚÏÈ°ÑÏÖ´æ young ÊÕ¿Ú£¨¿Õ young Ò²ËãÒ»´Î minor£¬
-  // Óë¾ÉÒıÇæ¡°full Ç°±Ø×ö full minor¡±µÄ¼ÆÊı/ÓïÒåÒ»ÖÂ£©¡£
+  // major æœŸé—´ä¸åˆ†é… youngï¼šå…¥å£å…ˆæŠŠç°å­˜ young æ”¶å£ï¼ˆç©º young ä¹Ÿç®—ä¸€æ¬¡ minorï¼Œ
+  // ä¸æ—§å¼•æ“â€œfull å‰å¿…åš full minorâ€çš„è®¡æ•°/è¯­ä¹‰ä¸€è‡´ï¼‰ã€‚
   collect_minor(true, no_move);
   if (phase_ != Phase::Idle) return;
 
   in_gc_ = true;
-  // ĞÂ major ÖÜÆÚ£ºepoch µİÔö£¬¾ÉÖÜÆÚµÄºÚ/»ÒÒ»ÂÉÊÓÎªÎ´±ê¼Ç£»²»ĞèÒª O(heap) ÑÕÉ«¸´Î»¡£
+  // æ–° major å‘¨æœŸï¼šepoch é€’å¢ï¼Œæ—§å‘¨æœŸçš„é»‘/ç°ä¸€å¾‹è§†ä¸ºæœªæ ‡è®°ï¼›ä¸éœ€è¦ O(heap) é¢œè‰²å¤ä½ã€‚
   mark_epoch_ = static_cast<uint8_t>(mark_epoch_ % 3u + 1u);
   gray_.clear();
   phase_ = Phase::MajorPropagate;
@@ -931,7 +931,7 @@ void Heap::start_major(bool no_move) {
 }
 
 void Heap::atomic_finish() {
-  // Ô­×ÓÊÕÎ²£ºÖØÉ¨¾«È·¸ù + ±£ÊØ C Õ» + ¼ÇÒä¼¯£¬ÅÅ¿Õ»Ò¡£
+  // åŸå­æ”¶å°¾ï¼šé‡æ‰«ç²¾ç¡®æ ¹ + ä¿å®ˆ C æ ˆ + è®°å¿†é›†ï¼Œæ’ç©ºç°ã€‚
   if (cfg_.conservative_stack) {
     old_.prepare_conservative_index();
     conservative_pin_current_stack(*this);
@@ -942,24 +942,24 @@ void Heap::atomic_finish() {
 
   trace_roots();
   propagate();
-  // ÔöÁ¿´°¿Ú¶µµ×£¨¶¨Ïò£©£º½âÊÍÆ÷/Ğ­³Ì×´Ì¬»ú¶Ô Coroutine µÄÕ»²Û¡¢gen_* µÈ×Ö¶ÎÊÇÖ±½ÓĞ´Èë£¬
-  // ²»¾­¹ı write_barrier£»¶øÔ­×Ó¸ùÖØÉ¨Ö»ÖØÉ¨¸ù²Û£¬ÒÑ±êºÚ holder µÄ×ÓÍ¼²»»áÖØÉ¨¡£¹Ê½ö¶Ô
-  // ÉùÃ÷ÁË kTypeRetraceAtomic µÄÀàĞÍ£¨Ğ­³Ì£©Ç¿ÖÆÖØÉ¨¡£ÆäÓàÈİÆ÷/ÊµÀı/ÀàµÈĞ´Â·¾¶Í³Ò»×ß
-  // gc_barrier£¨Steele£©£¬¾­Éó¼Æ£¨È«Á¿ tests/suite/Ñ¹Á¦¸ºÔØ£©²»ÔÙĞèÒªÈ«¶Ñ»î¶ÔÏóÖØÉ¨¡£
+  // å¢é‡çª—å£å…œåº•ï¼ˆå®šå‘ï¼‰ï¼šè§£é‡Šå™¨/åç¨‹çŠ¶æ€æœºå¯¹ Coroutine çš„æ ˆæ§½ã€gen_* ç­‰å­—æ®µæ˜¯ç›´æ¥å†™å…¥ï¼Œ
+  // ä¸ç»è¿‡ write_barrierï¼›è€ŒåŸå­æ ¹é‡æ‰«åªé‡æ‰«æ ¹æ§½ï¼Œå·²æ ‡é»‘ holder çš„å­å›¾ä¸ä¼šé‡æ‰«ã€‚æ•…ä»…å¯¹
+  // å£°æ˜äº† kTypeRetraceAtomic çš„ç±»å‹ï¼ˆåç¨‹ï¼‰å¼ºåˆ¶é‡æ‰«ã€‚å…¶ä½™å®¹å™¨/å®ä¾‹/ç±»ç­‰å†™è·¯å¾„ç»Ÿä¸€èµ°
+  // gc_barrierï¼ˆSteeleï¼‰ï¼Œç»å®¡è®¡ï¼ˆå…¨é‡ tests/suite/å‹åŠ›è´Ÿè½½ï¼‰ä¸å†éœ€è¦å…¨å †æ´»å¯¹è±¡é‡æ‰«ã€‚
   for (GCObject* o = old_.head(); o; o = o->next)
     if (is_marked_major(o) && (type_of(o->tt).flags & kTypeRetraceAtomic)) trace_object(o);
   propagate();
-  // ¿É´ï×ÓÍ¼ÒÑÈ«²¿±êºÚºó·­°×£º´Ëºó current_white ²ÅÊÇ±¾ÂÖËÀÉ«¡£
+  // å¯è¾¾å­å›¾å·²å…¨éƒ¨æ ‡é»‘åç¿»ç™½ï¼šæ­¤å current_white æ‰æ˜¯æœ¬è½®æ­»è‰²ã€‚
   current_white_ ^= 1;
 
-  // ¢Ù ÏÈÅĞËÀÇåÈõÒıÓÃ£º´Ë¿ÌÉĞÎ´¸´»îÈÎºÎÖÕ½áÆ÷£¬ÓïÒåÒÑËÀµÄĞ­³Ì/ÊµÀıµÄÈõÒıÓÃ°´ CPython
-  //    ¿Ú¾¶Á¢¼´Çå¿Õ£¨·ñÔò¹ÒÆğÉú³ÉÆ÷Òò"´ıÖ´ĞĞ finally"±»¸´»î£¬weakref »áÍíÒ»ÂÖ£©¡£
+  // â‘  å…ˆåˆ¤æ­»æ¸…å¼±å¼•ç”¨ï¼šæ­¤åˆ»å°šæœªå¤æ´»ä»»ä½•ç»ˆç»“å™¨ï¼Œè¯­ä¹‰å·²æ­»çš„åç¨‹/å®ä¾‹çš„å¼±å¼•ç”¨æŒ‰ CPython
+  //    å£å¾„ç«‹å³æ¸…ç©ºï¼ˆå¦åˆ™æŒ‚èµ·ç”Ÿæˆå™¨å› "å¾…æ‰§è¡Œ finally"è¢«å¤æ´»ï¼Œweakref ä¼šæ™šä¸€è½®ï¼‰ã€‚
   while (!weak_slots_.empty()) {
     process_weak_slots();
     propagate();
   }
-  // ¢Ú ÖÕ½áÆ÷¸´»î£º¸´»î×ÓÍ¼ÀïµÄ weakref ÒªÏÈ±»±éÀúµÇ¼Ç£¨334£º¸´»îÊµÀı×ÓÍ¼ÄÚµÄÈõ²Û±ØĞë
-  //    ÔÚÆä referent ±»ÇåÉ¨Ç°Çå¿Õ£©£¬ÔÙÅÜÒ»ÂÖÈõ´¦ÀíÊÕÁ²¡£
+  // â‘¡ ç»ˆç»“å™¨å¤æ´»ï¼šå¤æ´»å­å›¾é‡Œçš„ weakref è¦å…ˆè¢«éå†ç™»è®°ï¼ˆ334ï¼šå¤æ´»å®ä¾‹å­å›¾å†…çš„å¼±æ§½å¿…é¡»
+  //    åœ¨å…¶ referent è¢«æ¸…æ‰«å‰æ¸…ç©ºï¼‰ï¼Œå†è·‘ä¸€è½®å¼±å¤„ç†æ”¶æ•›ã€‚
   resurrect_old_finalizers();
   propagate();
   while (!weak_slots_.empty()) {
@@ -968,9 +968,9 @@ void Heap::atomic_finish() {
   }
   filter_remembered();
 
-  // ÀÏÄê´úÇåÉ¨Ç°Í¬Ñù¸øÒıÇæÒ»´Î´¦ÀíËÀÍö¶ÔÏó¸±×÷ÓÃµÄ´°¿Ú£¨MemView exports µÈ£©¡£
+  // è€å¹´ä»£æ¸…æ‰«å‰åŒæ ·ç»™å¼•æ“ä¸€æ¬¡å¤„ç†æ­»äº¡å¯¹è±¡å‰¯ä½œç”¨çš„çª—å£ï¼ˆMemView exports ç­‰ï¼‰ã€‚
   if (hooks_.before_sweep) hooks_.before_sweep(hooks_.user, true);
-  // Ô­×ÓÊÕÎ²Íê³Éºó½øÈë¿ÉĞøÉ¨£ºhead_ Õªµ½´ıÉ¨Á´£¬ĞÂ·ÖÅäÖ»½ø head_¡£
+  // åŸå­æ”¶å°¾å®Œæˆåè¿›å…¥å¯ç»­æ‰«ï¼šhead_ æ‘˜åˆ°å¾…æ‰«é“¾ï¼Œæ–°åˆ†é…åªè¿› head_ã€‚
   old_.begin_sweep();
   phase_ = Phase::MajorSweep;
 }
@@ -995,24 +995,24 @@ bool Heap::major_step(size_t budget_bytes) {
     if (phase_ == Phase::MajorSweep) {
       if (old_.sweep_step(*this, budget_bytes)) return true;
       old_.finish_sweep();
-      // major ÆÚ¼ä young Ö»±»È¾É«¡¢²»±»ÇåÉ¨£¨½û°á»ùÏß£º´æ»î young Ô­Ö·±£Áô£©¡£±ØĞë¸´Î»
-      // young ÑÕÉ«£º·ñÔòÏÂÒ»ÂÖ no-move minor µÄ mark_object Óöµ½³Â¾É BLACK »áÔçÍË£¬
-      // Â©±ê major Ö®ºóĞÂÔöµÄ×Ó¶ÔÏó£¬sweep ºóÁôÏÂĞü´¹ÒıÓÃ¡£
+      // major æœŸé—´ young åªè¢«æŸ“è‰²ã€ä¸è¢«æ¸…æ‰«ï¼ˆç¦æ¬åŸºçº¿ï¼šå­˜æ´» young åŸå€ä¿ç•™ï¼‰ã€‚å¿…é¡»å¤ä½
+      // young é¢œè‰²ï¼šå¦åˆ™ä¸‹ä¸€è½® no-move minor çš„ mark_object é‡åˆ°é™ˆæ—§ BLACK ä¼šæ—©é€€ï¼Œ
+      // æ¼æ ‡ major ä¹‹åæ–°å¢çš„å­å¯¹è±¡ï¼Œsweep åç•™ä¸‹æ‚¬å‚å¼•ç”¨ã€‚
       young_.clear_marks(current_white_);
-      // ĞÒ´æÀÏ¶ÔÏó±£Áô OBJ_REMEMBERED£¨¾ÉÊµÏÖÃ¿ÂÖÈ«ÀÏÖØµÇ£¬¹ÊÔÚÕâÀïÍ³Ò»ÇåÎ»£»
-      // ¾«È·¼ÇÒä¼¯ÏÂÇåÎ»»á¶ªµô¡°ÇåÉ¨´°¿ÚÄÚĞÂµÇ¼ÇµÄÀÏ¡úÓ×±ß¡±£¬±ØĞë±£Áô£©¡£
-      // remembered_ Ò²±£³Ö²»±ä£¬ÏÂÒ»ÂÖ minor °´×ÓÍ¼¹ıÂË¡£
+      // å¹¸å­˜è€å¯¹è±¡ä¿ç•™ OBJ_REMEMBEREDï¼ˆæ—§å®ç°æ¯è½®å…¨è€é‡ç™»ï¼Œæ•…åœ¨è¿™é‡Œç»Ÿä¸€æ¸…ä½ï¼›
+      // ç²¾ç¡®è®°å¿†é›†ä¸‹æ¸…ä½ä¼šä¸¢æ‰â€œæ¸…æ‰«çª—å£å†…æ–°ç™»è®°çš„è€â†’å¹¼è¾¹â€ï¼Œå¿…é¡»ä¿ç•™ï¼‰ã€‚
+      // remembered_ ä¹Ÿä¿æŒä¸å˜ï¼Œä¸‹ä¸€è½® minor æŒ‰å­å›¾è¿‡æ»¤ã€‚
       phase_ = Phase::Idle;
       in_gc_ = false;
       ++major_count_;
       finished = true;
     }
   } catch (...) {
-    // °ëÊÕ¼¯×´Ì¬²»¿É»Ö¸´£¨ÔªÊı¾İ bad_alloc / ²å¼ş free ¹³×ÓµÈ£©¡£
+    // åŠæ”¶é›†çŠ¶æ€ä¸å¯æ¢å¤ï¼ˆå…ƒæ•°æ® bad_alloc / æ’ä»¶ free é’©å­ç­‰ï¼‰ã€‚
     gc_metadata_abort("exception escaped Heap::major_step with GC state active");
   }
 
-  // ÖÕ½á»Øµ÷ÔÚ×´Ì¬¸´Î»Ö®ºó¡¢try Ö®Íâ£ºËüÊÇÓÃ»§´úÂë£¬ÔÊĞíºÏ·¨Å× PylThrown¡£
+  // ç»ˆç»“å›è°ƒåœ¨çŠ¶æ€å¤ä½ä¹‹åã€try ä¹‹å¤–ï¼šå®ƒæ˜¯ç”¨æˆ·ä»£ç ï¼Œå…è®¸åˆæ³•æŠ› PylThrownã€‚
   if (finished) drain_finalizers();
   return false;
 }
@@ -1028,7 +1028,7 @@ void Heap::collect_full() {
 }
 
 // ===========================================================================
-// Í³¼Æ
+// ç»Ÿè®¡
 // ===========================================================================
 HeapStats Heap::stats() const {
   const ImmixSpace::Stats ys = young_.stats();

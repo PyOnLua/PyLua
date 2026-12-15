@@ -18,8 +18,22 @@
 // ============================================================================
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 
 #include "mm/mm.h"
+
+// H-16：Release（NDEBUG）下 cassert 为空操作，mm_smoke 关键检查不得失效。
+#if defined(NDEBUG)
+#undef assert
+#define assert(cond)                                                              \
+  do {                                                                            \
+    if (!(cond)) {                                                                \
+      std::fprintf(stderr, "mm_smoke assertion failed: %s:%d: %s\n", __FILE__,   \
+                   __LINE__, #cond);                                              \
+      std::abort();                                                               \
+    }                                                                             \
+  } while (0)
+#endif
 
 using namespace pyl::mm;
 

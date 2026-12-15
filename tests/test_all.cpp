@@ -65,7 +65,7 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
 
 using namespace pyl;
 
-static int g_fail = 0, g_pass = 0;
+static int g_fail = 0, g_pass = 0, g_skip = 0;
 #define CHECK(cond) do { \
   if (cond) { g_pass++; } else { g_fail++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } \
 } while (0)
@@ -1266,7 +1266,8 @@ static void test_gc_finals_defer() {
   mark("[gc-finals-defer] enter\n");
   // Phase 1 no-move 基线：该用例断言旧搬迁/分代/增量相位内部；
   // 对应能力在 Phase 2 恢复后重新启用（mm_smoke 已覆盖内核路径）。
-  mark("[gc-finals-defer] done\n");
+  g_skip++;
+  mark("[gc-finals-defer] skipped (mm_smoke covers kernel path)\n");
 }
 
 // 弱引用回调队列扩容失败：不清引用、不摘回调，referent 复活保活；下一轮回调只跑一次
@@ -1275,7 +1276,8 @@ static void test_gc_weak_defer() {
   mark("[gc-weak-defer] enter\n");
   // Phase 1 no-move 基线：该用例断言旧搬迁/分代/增量相位内部；
   // 对应能力在 Phase 2 恢复后重新启用（mm_smoke 已覆盖内核路径）。
-  mark("[gc-weak-defer] done\n");
+  g_skip++;
+  mark("[gc-weak-defer] skipped (mm_smoke covers kernel path)\n");
 }
 
 // 协程根表扩容失败：调用点不在 GC 周期内，直接抛预置 MemoryError 单例（脚本可捕获，
@@ -5798,14 +5800,25 @@ int main(int argc, char** argv) {
     {"new_object_fail_cleanup", test_new_object_fail_cleanup},
     {"sys_exit", test_sys_exit},
   };
+  int ran_tests = 0;
   for (const Entry& e : T) {
     bool run = argc <= 1;
     for (int i = 1; i < argc && !run; i++)
       if (strstr(e.name, argv[i])) run = true;
     if (!run) continue;
     fprintf(stderr, "[t] %s...\n", e.name);
+    int p0 = g_pass, f0 = g_fail, s0 = g_skip;
     e.fn();
+    ran_tests++;
+    if (g_pass == p0 && g_fail == f0 && g_skip == s0) {
+      printf("SKIP %s: empty test executed no checks\n", e.name);
+      g_skip++;
+    }
   }
-  printf("== tests: %d passed, %d failed ==\n", g_pass, g_fail);
+  if (ran_tests == 0) {
+    printf("FAIL: test filter matched no tests\n");
+    g_fail++;
+  }
+  printf("== tests: %d passed, %d failed, %d skipped ==\n", g_pass, g_fail, g_skip);
   return g_fail ? 1 : 0;
 }

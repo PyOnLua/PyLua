@@ -77,11 +77,13 @@ def find_scope(lines, idx):
 
 
 def check_file(path: Path, fails):
+    rel = path.relative_to(ROOT)
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except Exception:
+    except Exception as ex:
+        # 非 UTF-8 不能静默跳过（审计-15 H-17 fail-closed）
+        fails.append(f"{rel}:0: 无法按 UTF-8 读取源文件：{ex}")
         return
-    rel = path.relative_to(ROOT)
     for i, ln in enumerate(lines):
         if KEEP_RE.search(ln):
             fails.append(f"{rel}:{i+1}: RootScope::keep 已删除——改用 pin()/slot()/keep_nonmoving()")
@@ -123,12 +125,19 @@ def check_file(path: Path, fails):
 
 
 def diff_added_lines():
-    """当前工作区 vs HEAD 的新增行：{relpath: set(line)}；git 不可用返回 None。"""
+    """当前工作区 vs HEAD（含 staged+unstaged）的新增行：{relpath: set(line)}；
+    未跟踪文件全量纳入；git 不可用返回 None（调用方 fail-closed）。"""
     try:
+        # 与 HEAD 比较含 staged+unstaged；旧 blob 可能是历史编码，仅解析 diff 头/行号，
+        # 用 replace 解码输出不影响行号；被检查的源文件本身仍严格 UTF-8。
         out = subprocess.check_output(
-            ["git", "diff", "--unified=0", "--", "src"],
-            cwd=str(ROOT), stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
-        )
+            ["git", "diff", "HEAD", "--unified=0", "--", "src"],
+            cwd=str(ROOT), stderr=subprocess.DEVNULL,
+        ).decode("utf-8", errors="replace")
+        untracked = subprocess.check_output(
+            ["git", "ls-files", "--others", "--exclude-standard", "--", "src"],
+            cwd=str(ROOT), stderr=subprocess.DEVNULL,
+        ).decode("utf-8", errors="replace")
     except Exception:
         return None
     added = {}
@@ -145,6 +154,16 @@ def diff_added_lines():
             n = int(m.group(2) or "1")
             for x in range(start, start + n):
                 added[cur].add(x)
+    for rel in untracked.splitlines():
+        rel = rel.strip().replace("\\", "/")
+        if not rel:
+            continue
+        fp = ROOT / rel
+        try:
+            count = len(fp.read_text(encoding="utf-8").splitlines())
+        except Exception:
+            count = 1
+        added.setdefault(rel, set()).update(range(1, count + 1))
     return added
 
 
@@ -152,11 +171,14 @@ def main():
     strict = "--strict" in sys.argv
     diff_only = "--diff" in sys.argv
     added = diff_added_lines() if diff_only else None
+    if diff_only and added is None:
+        print("== pin_check: FAIL (git diff unavailable) ==")
+        return 1
     files = sorted(list(SRC.rglob("*.cpp")) + list(SRC.rglob("*.h")))
     fails = []
     for f in files:
         check_file(f, fails)
-    hard = [x for x in fails if "RootScope::keep 已删除" in x]
+    hard = [x for x in fails if "RootScope::keep 已删除" in x or "无法按 UTF-8" in x]
     if diff_only and added is not None:
         # 只把“新增行”上的 P1/L1 视为门禁失败；旧存量仅统计。
         def is_new(msg):

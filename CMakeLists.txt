@@ -36,6 +36,7 @@ if(NOT YY_GOT_C STREQUAL YY_SHA_C OR NOT YY_GOT_H STREQUAL YY_SHA_H)
 endif()
 add_library(yyjson STATIC ${YY_DIR}/yyjson.c)
 target_include_directories(yyjson PUBLIC ${YY_DIR})
+set_target_properties(yyjson PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # ---- miniz 3.1.2（third_party 两文件直接检入：配置期 SHA256 锁定）----
 # zlib/gzip/zipfile 模块底座 + .plz（zip 归档）import 通道（third_party/miniz/README.md）
@@ -49,6 +50,7 @@ if(NOT MZ_C_GOT STREQUAL "e2c1aeb66eef9191d8c3feb164db2def2335a61d039bf04ed849f6
 endif()
 add_library(miniz STATIC ${MZ_C})
 target_include_directories(miniz PUBLIC ${CMAKE_SOURCE_DIR}/third_party/miniz)
+set_target_properties(miniz PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # ---- 可选：mimalloc 3.7.2 全进程分配器覆盖（third_party vendored；默认 OFF）----
 # 独立静态库 mimalloc_override：上游单 TU（mi_* 实现）+ 适配 TU（malloc/free/new/delete
@@ -90,7 +92,12 @@ add_library(libmpdec STATIC ${MPD_SRC})
 # 🔴 PRIVATE：libmpdec 内部头 io.h 与 CRT <io.h> 同名——目录不得进全局 include 路径
 #（消费方 core/decimal* 经相对路径引 mpdecimal.h）
 target_include_directories(libmpdec PRIVATE ${MPD_DIR})
-target_compile_options(libmpdec PRIVATE -std=c99 -DNDEBUG)
+set_target_properties(libmpdec PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(MSVC)
+  target_compile_options(libmpdec PRIVATE /DNDEBUG)
+else()
+  target_compile_options(libmpdec PRIVATE -std=c99 -DNDEBUG)
+endif()
 target_compile_definitions(libmpdec PRIVATE CONFIG_64)
 if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   target_compile_definitions(libmpdec PRIVATE ASM)
@@ -172,6 +179,12 @@ add_library(pylua_shared SHARED ${PYL_SRC})
 pyl_mimalloc_force_include(pylua_shared)
 target_include_directories(pylua_shared PUBLIC src)
 target_link_libraries(pylua_shared PRIVATE yyjson miniz libmpdec)
+if(NOT WIN32)
+  target_link_libraries(pylua_shared PRIVATE Threads::Threads)
+endif()
+if(WIN32)
+  target_link_libraries(pylua_shared PRIVATE ws2_32)
+endif()
 if(PYL_USE_MIMALLOC)
   target_link_libraries(pylua_shared PRIVATE mimalloc_override)
 endif()
@@ -184,9 +197,6 @@ if(MSVC)
 else()
   target_compile_options(pylua_shared PRIVATE -fexceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter)
   target_compile_definitions(pylua_shared PUBLIC PYLUA_CPP_THROW=1)
-  if(WIN32)
-    target_link_libraries(pylua_shared PRIVATE ws2_32)
-  endif()
 endif()
 
 # 嵌入示例（v0.13 门禁；build.sh 亦编译运行）
@@ -210,7 +220,11 @@ set_target_properties(testext PROPERTIES PREFIX "" SUFFIX ".pil"
 # C++ 插件门禁：pylua_ext.hpp 薄封装 + getiter/iternext 槽（build.sh 同产物）
 add_library(testcxx MODULE tests/ext/testcxx.cpp)
 target_include_directories(testcxx PRIVATE src)
-target_compile_options(testcxx PRIVATE -fno-exceptions -fno-rtti)
+if(MSVC)
+  target_compile_options(testcxx PRIVATE /GR- /EHsc)
+else()
+  target_compile_options(testcxx PRIVATE -fno-exceptions -fno-rtti)
+endif()
 set_target_properties(testcxx PROPERTIES PREFIX "" SUFFIX ".pil"
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})

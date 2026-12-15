@@ -804,7 +804,7 @@ def _delegated_recovers(text, callee, fname_short, _depth=0, _seen=None):
     body = _fn_body_named(text, callee)
     if not body and fname_short in R21_CROSS_FILE_FROM and callee in R21_DELEGATE_FILE:
         try:
-            ext = (ROOT / R21_DELEGATE_FILE[callee]).read_text(encoding="utf-8", errors="replace")
+            ext = (ROOT / R21_DELEGATE_FILE[callee]).read_text(encoding="utf-8")
             body = _fn_body_named(ext, callee)
         except OSError:
             body = ""
@@ -854,7 +854,7 @@ def check_pause_landings():
     for sub in R21_SCAN:
         d = ROOT / sub
         for p in sorted(d.glob("*.cpp")) + sorted(d.glob("*.h")):
-            hits, seen = pause_landing_hits(p.read_text(encoding="utf-8", errors="replace"), p.name)
+            hits, seen = pause_landing_hits(p.read_text(encoding="utf-8"), p.name)
             total += seen
             rel = p.relative_to(ROOT).as_posix()
             fails.extend(f"[R21 setjmp 落点未恢复 GcPause] {rel} {h}" for h in hits)
@@ -904,7 +904,7 @@ def check_local_setjmp_recover():
     for sub in R21_SCAN:
         d = ROOT / sub
         for p in sorted(d.glob("*.cpp")) + sorted(d.glob("*.h")):
-            hits, seen = local_setjmp_recover_hits(p.read_text(encoding="utf-8", errors="replace"), p.name)
+            hits, seen = local_setjmp_recover_hits(p.read_text(encoding="utf-8"), p.name)
             total += seen
             rel = p.relative_to(ROOT).as_posix()
             fails.extend(f"[R22 本地 setjmp 未走 pyl_land_recover] {rel} {h}" for h in hits)
@@ -961,7 +961,7 @@ def check_native_nargs():
     for sub in R23_SCAN:
         d = ROOT / sub
         for p in sorted(d.glob("*.cpp")):
-            hits, seen = native_nargs_hits(p.read_text(encoding="utf-8", errors="replace"), p.name)
+            hits, seen = native_nargs_hits(p.read_text(encoding="utf-8"), p.name)
             total += seen
             rel = p.relative_to(ROOT).as_posix()
             fails.extend(f"[R23 native 缺 nargs 校验] {rel} {h}" for h in hits)
@@ -972,8 +972,8 @@ def check_native_nargs():
 
 
 def main():
-    h_text = strip_comments(PYL_H.read_text(encoding="utf-8", errors="replace"))
-    gc_text = GC_CPP.read_text(encoding="utf-8", errors="replace")
+    h_text = strip_comments(PYL_H.read_text(encoding="utf-8"))
+    gc_text = GC_CPP.read_text(encoding="utf-8")
 
     structs = parse_managed_structs(h_text)
     managed = set(structs)
@@ -1022,8 +1022,8 @@ def main():
     for sub in ("core", "runtime", "vm", "host"):
         d = ROOT / "src" / sub
         for p in sorted(d.glob("*.cpp")) + sorted(d.glob("*.h")):
-            src_files.append((str(p), p.read_text(encoding="utf-8", errors="replace")))
-    src_files.append((str(PYL_H), PYL_H.read_text(encoding="utf-8", errors="replace")))
+            src_files.append((str(p), p.read_text(encoding="utf-8")))
+    src_files.append((str(PYL_H), PYL_H.read_text(encoding="utf-8")))
 
     print("\n---- 防再发检查（R5 _tmp 构造窗/R7 StrBuf/R8 OP 裸 base 写"
           "/R9 _tmp 元组实参窗/R10 unpin 后使用/R11 半建窗）----")
