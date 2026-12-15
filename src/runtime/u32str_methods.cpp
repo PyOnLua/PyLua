@@ -2,6 +2,7 @@
 
 #include "../pyl.h"
 #include "../nat_args.h"
+#include <algorithm>
 #include <vector>
 
 namespace pyl {
@@ -141,15 +142,37 @@ static U32Str* u32_map_case(VM& vm, const uint32_t* p, uint32_t n, int mode) {
 }
 
 // ---- strip 家族：mode 1=左 2=右 3=两侧；chars 缺省为 ASCII 空白集 ----
-static Value u32_strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
-  U32Str* u = as_u32(vm, MSELF, "strip");
+static Value u32_strip_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, int mode) {
+  const char* who = mode == 3 ? "strip" : mode == 1 ? "lstrip" : "rstrip";
+  if (nargs - 1 > 1)
+    pyl_error(vm, EXC_TYPE, "%s expected at most 1 argument, got %d", who, nargs - 1);
+  if (kw && kw->elive)
+    pyl_error(vm, EXC_TYPE, "%s() takes no keyword arguments", who);
+  as_u32(vm, MSELF, "strip");
+  PinGuard pu(vm, MSELF);  // TArg 转换可能分配搬迁：按根槽重取 self
+  U32Str* u = (U32Str*)v_ptr(pu.get());
   uint32_t b = 0, e = u->len;
   if (MNARG(1) && MARG(1) != VAL_NONE) {
     TArg set(vm, MARG(1), "strip");
+    u = (U32Str*)v_ptr(pu.get());
+    e = u->len;
+    uint32_t small[64];
+    std::vector<uint32_t> large;
+    const uint32_t* sorted = nullptr;
+    uint32_t nset = 0;
+    if (set.n <= 64) {
+      for (uint32_t i = 0; i < set.n; i++) small[i] = set.p[i];
+      std::sort(small, small + set.n);
+      sorted = small;
+      nset = set.n;
+    } else {
+      large.assign(set.p, set.p + set.n);
+      std::sort(large.begin(), large.end());
+      sorted = large.data();
+      nset = (uint32_t)large.size();
+    }
     auto inset = [&](uint32_t cp) {
-      for (uint32_t i = 0; i < set.n; i++)
-        if (set.p[i] == cp) return true;
-      return false;
+      return std::binary_search(sorted, sorted + nset, cp);
     };
     if (mode & 1) while (b < e && inset(u->data[b])) b++;
     if (mode & 2) while (e > b && inset(u->data[e - 1])) e--;
@@ -157,17 +180,16 @@ static Value u32_strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
     if (mode & 1) while (b < e && u32_isws(u->data[b])) b++;
     if (mode & 2) while (e > b && u32_isws(u->data[e - 1])) e--;
   }
-  (void)nargs;
   return v_ptrv(pyl_new_u32str(vm, u->data + b, e - b));
 }
-static Value m_u32_strip(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  return u32_strip_impl(vm, args_base, nargs, 3);
+static Value m_u32_strip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  return u32_strip_impl(vm, args_base, nargs, kw, 3);
 }
-static Value m_u32_lstrip(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  return u32_strip_impl(vm, args_base, nargs, 1);
+static Value m_u32_lstrip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  return u32_strip_impl(vm, args_base, nargs, kw, 1);
 }
-static Value m_u32_rstrip(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  return u32_strip_impl(vm, args_base, nargs, 2);
+static Value m_u32_rstrip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  return u32_strip_impl(vm, args_base, nargs, kw, 2);
 }
 
 // ---- split 家族（str 同语义：sep 版带 maxsplit；空白版 ASCII 空白集） ----

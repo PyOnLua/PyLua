@@ -1,0 +1,110 @@
+# 787 — 审核-15 剩余 LOW/PERF：strip 字符集查找、__set_name__ special lookup、
+#       _cachestore MISS 哨兵缓存、serialize __getstate__ 缓存 epoch 失效
+import time
+import serialize
+
+# 1. str / u32str strip(chars) 字符集查找不再 O(|s|·|chars|)，大小两路都正确
+assert 'xxabcxx'.strip('x') == 'abc'
+assert 'xyabyx'.lstrip('xy') == 'abyx'
+assert 'xyabyx'.rstrip('xy') == 'xyab'
+big = 'a' * 50000 + 'b' + 'a' * 10
+t0 = time.time()
+r = big.strip('a' * 50000)
+assert r == 'b' and (time.time() - t0) < 3.0
+assert u32str('xxabcxx').strip('x') == u32str('abc')
+assert u32str('a' * 300 + 'b').strip('a' * 300) == u32str('b')
+for fn in (lambda: u32str('abc').strip('a', 'b'),
+           lambda: u32str('abc').strip(chars='a')):
+    try:
+        fn()
+        raise AssertionError('u32str.strip validation missing')
+    except TypeError:
+        pass
+print('strip ok')
+
+# 2. __set_name__ 与 CPython _PyObject_LookupSpecial 同型：
+#    普通函数绑定 self；staticmethod/classmethod/自定义描述符按 __get__ 绑定；
+#    类对象值按元类查找；实例字典里的 __set_name__ 不参与。
+log = []
+class D1:
+    def __set_name__(self, owner, name):
+        log.append(('normal', owner.__name__, name))
+class S2:
+    @staticmethod
+    def __set_name__(owner, name):
+        log.append(('static', owner.__name__, name))
+class C3:
+    @classmethod
+    def __set_name__(cls, owner, name):
+        log.append(('class', cls.__name__, owner.__name__, name))
+class Binder:
+    def __get__(self, obj, objtype):
+        def f(owner, name):
+            log.append(('binder', owner.__name__, name))
+        return f
+class D4:
+    __set_name__ = Binder()
+class Meta(type):
+    def __set_name__(self, owner, name):
+        log.append(('meta', self.__name__, owner.__name__, name))
+class D5(metaclass=Meta):
+    pass
+class Outer:
+    a = D1()
+    b = D1()
+    c = S2()
+    d = C3()
+    e = D4()
+    f = D5
+print('setname', log)
+
+class D7:
+    pass
+d7 = D7()
+d7.__set_name__ = lambda owner, name: log.append(('BAD', owner, name))
+class Holder:
+    x = d7
+assert not any(x[0] == 'BAD' for x in log)
+
+class BadSN:
+    __set_name__ = 'not-callable'
+try:
+    class OuterBad:
+        z = BadSN()
+    raise AssertionError('non-callable __set_name__ accepted')
+except TypeError:
+    pass
+print('setname ok')
+
+# 3. _cachestore MISS 哨兵仍是同一驻留对象
+import _cachestore
+st = _cachestore.new(8)
+v = _cachestore.get(st, 'missing')
+assert v is _cachestore.MISS and v == _cachestore.MISS
+print('cachestore miss ok')
+
+# 4. serialize __getstate__ 按类型缓存随 type_dict_epoch 失效
+def mut_new_gs(self):
+    return [self.v + 100]
+class Mut:
+    def __init__(self, v=0):
+        self.v = v
+    def __getstate__(self):
+        Mut.__getstate__ = mut_new_gs
+        return [self.v]
+    def __setstate__(self, st):
+        self.v = st[0]
+m1, m2 = Mut(1), Mut(2)
+r1, r2 = serialize.loads(serialize.dumps([m1, m2]), {'Mut': Mut})
+assert (r1.v, r2.v) == (1, 102), (r1.v, r2.v)
+print('getstate epoch ok')
+
+# 5. 共享字节视图（Queue reserve/acquire）边界校验不影响正常路径
+import thread_shared as ts
+q = ts.queue(4, 8)
+q.put(b'abc')
+mv, tok = q.acquire()
+assert bytes(mv) == b'abc' and len(mv) == 3
+q.release(tok)
+print('queue view ok')
+print('787 done')

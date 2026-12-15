@@ -2,6 +2,7 @@
 
 #include "../pyl.h"
 #include "strfind.h"
+#include "thread_shared.h"
 #include <vector>
 #ifdef _WIN32
 #include <io.h>           // _write（诊断输出）
@@ -769,7 +770,12 @@ Value pyl_new_shared_byte_view(VM& vm, Value block, uint64_t byte_off, uint32_t 
   if (!(v_is_ptr(block) && v_ptr(block)->tt == T_SHARED))
     pyl_error(vm, EXC_TYPE, "shared view requires a Block");
   SharedObj* s = (SharedObj*)v_ptr(block);
-  return shared_make_view(vm, block, s->data + byte_off, count, 1, 'B', 1, readonly);
+  if (!s->region) pyl_error(vm, EXC_VALUE, "shared block is detached");
+  ThreadSharedRegion* r = (ThreadSharedRegion*)s->region;
+  if (r->magic != TS_REGION_MAGIC) pyl_error(vm, EXC_VALUE, "shared block is detached");
+  if (byte_off > r->data_bytes || (uint64_t)count > r->data_bytes - byte_off)
+    pyl_error(vm, EXC_VALUE, "shared view range out of bounds");
+  return shared_make_view(vm, block, s->data + (size_t)byte_off, count, 1, 'B', 1, readonly);
 }
 
 // 原生格式码 → 元素字节数（Windows x64 LLP64：l/L=4、n/N=8；CPython _struct native_table 同）。
@@ -3473,6 +3479,29 @@ static int descr_get_call(VM& vm, Value descr, Value obj, Value objtype, Value* 
   if (!exc_is(vm, r, EXC_ATTRIBUTE)) pyl_throw(vm, r);
   *exc = r;
   return -1;
+}
+
+Value pyl_lookup_special(VM& vm, Value self, Str* name) {
+  PinGuard pself(vm, self);
+  PinGuard pname(vm, v_ptrv(name));
+  Value tv = pyl_type_of(vm, pself.get());
+  if (!(v_is_ptr(tv) && v_ptr(tv)->tt == T_TYPE)) return VAL_UNDEF;
+  PinGuard ptv(vm, tv);
+  Value raw = type_find_attr(vm, (Type*)v_ptr(ptv.get()), (Str*)v_ptr(pname.get()));
+  if (raw == VAL_UNDEF) return VAL_UNDEF;
+  PinGuard praw(vm, raw);
+  Value rv = praw.get();
+  if (v_is_ptr(rv) && v_ptr(rv)->tt == T_FUNCTION)
+    return bind_method(vm, pself.get(), rv);
+  uint32_t dk = pyl_descr_kind(vm, rv);
+  if (dk & TF_HAS_GET) {
+    Value out = VAL_UNDEF, exc = VAL_UNDEF;
+    int rc = descr_get_call(vm, praw.get(), pself.get(), ptv.get(), &out, &exc);
+    if (rc > 0) return out;
+    if (rc < 0) pyl_throw(vm, exc);
+    return praw.get();
+  }
+  return praw.get();
 }
 
 static void descr_set_call(VM& vm, Value descr, Value obj, Value v) {

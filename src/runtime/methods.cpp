@@ -3,6 +3,7 @@
 #include "../pyl.h"
 #include "../nat_args.h"
 #include "../core/strfind.h"
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -232,15 +233,35 @@ static Str* strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   uint32_t b = 0, e = s->len;
   if (MNARG(1) && MARG(1) != VAL_NONE) {
     Str* set = as_str(vm, MARG(1), "strip");
-    auto inset = [&](uint32_t cp) {
-      const char* q = set->data, * qe = q + set->len;
-      while (q < qe) {
-        uint32_t adv;
-        uint32_t c = uc_dec(q, qe, &adv);
-        if (c == cp) return true;
-        q += adv;
+    // 字符集一次解码并排序后二分查找，避免逐字符线性扫描（O(|s|·|chars|) 病态）。
+    uint32_t small[64];
+    std::vector<uint32_t> large;
+    uint32_t nsmall = 0;
+    const char* q = set->data, * qe = q + set->len;
+    while (q < qe) {
+      uint32_t adv;
+      uint32_t c = uc_dec(q, qe, &adv);
+      q += adv;
+      if (nsmall < 64) {
+        small[nsmall++] = c;
+      } else {
+        if (large.empty()) large.assign(small, small + nsmall);
+        large.push_back(c);
       }
-      return false;
+    }
+    const uint32_t* sorted = nullptr;
+    size_t nset = 0;
+    if (large.empty()) {
+      std::sort(small, small + nsmall);
+      sorted = small;
+      nset = nsmall;
+    } else {
+      std::sort(large.begin(), large.end());
+      sorted = large.data();
+      nset = large.size();
+    }
+    auto inset = [&](uint32_t cp) {
+      return std::binary_search(sorted, sorted + nset, cp);
     };
     // 左：整序列前进（uc_dec 恒 adv≥1，不挂死）；右：先回退到末码点起点（续字节逆聚，上限 4——非法序列下与正向步进同样"恒前进"）
     if (mode & 1)

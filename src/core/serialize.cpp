@@ -178,7 +178,7 @@ static bool ser_bi_as_i64(const BigInt* b, int64_t* out) {
 
 // ---------------- 编码器 ----------------
 struct SerEnc {
-  struct TypeHookEnt { Type* t = nullptr; Value f = VAL_UNDEF; };
+  struct TypeHookEnt { Type* t = nullptr; Value f = VAL_UNDEF; uint32_t epoch = 0; };
   VM& vm;
   StrBuf sb;
   MemoTable memo;            // 指针 → memo 序号
@@ -426,7 +426,8 @@ struct SerEnc {
         Type* typ = in->type;
         TypeHookEnt& gce = gs_cache[((uintptr_t)typ >> 4) & 3];  // 同类实例密集：省重复 MRO 查找
         Value g;
-        if (gce.t == typ) {
+        uint32_t gs_ep = vm.type_dict_epoch;
+        if (gs_ep && gce.t == typ && gce.epoch == gs_ep) {
           g = gce.f;
         } else {
           g = type_find_attr(vm, typ, pyl_str_c(vm, "__getstate__"));
@@ -438,8 +439,11 @@ struct SerEnc {
                 g == obj_gs)
               g = VAL_UNDEF;
           }
-          gce.t = typ;
-          gce.f = g;
+          if (gs_ep) {  // epoch 0 = 启动窗：类字典仍在直写，不缓存
+            gce.t = typ;
+            gce.f = g;
+            gce.epoch = gs_ep;
+          }
         }
         if (g == VAL_UNDEF) { depth--; fail_type("instance"); }
         // 先查 memo，再登记“正在序列化”，最后才调用 __getstate__：state 内含 self 时

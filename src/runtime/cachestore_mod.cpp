@@ -14,7 +14,6 @@ namespace pyl {
 namespace {
 
 static const char CS_MAGIC[] = "__pylua_cachestore_magic_v1__";
-static const char CS_MISS[] = "__pylua_cachestore_MISS_sentinel_v1__";
 
 enum {
   CS_MAP = 0,
@@ -144,7 +143,7 @@ static bool cs_ttl_of(VM& vm, List* st, double* out) {
   return true;
 }
 
-static Value cs_miss(VM& vm) { return v_ptrv(pyl_str_c(vm, CS_MISS)); }
+static Value cs_miss(VM& vm) { return v_ptrv(pyl_rstr(vm, RID_CS_MISS)); }
 
 static void cs_inc(VM& vm, RootScope& rs, RootScope::Slot s_store, int field) {
   List* st = (List*)v_ptr(rs.get(s_store));
@@ -587,7 +586,7 @@ void rt_register_cachestore_core(VM& vm) {
   cs_mod_fn(vm, m, "purge_expired", cs_purge_expired);
   cs_mod_fn(vm, m, "info", cs_info);
   dict_set_str(vm, m->globals, pyl_str_c(vm, "MISS"),
-               v_ptrv(pyl_str_c(vm, CS_MISS)));
+               v_ptrv(pyl_rstr(vm, RID_CS_MISS)));
 }
 
 }  // namespace pyl

@@ -1,0 +1,7 @@
+strip ok
+setname [('normal', 'Outer', 'a'), ('normal', 'Outer', 'b'), ('static', 'Outer', 'c'), ('class', 'C3', 'Outer', 'd'), ('binder', 'Outer', 'e'), ('meta', 'D5', 'Outer', 'f')]
+setname ok
+cachestore miss ok
+getstate epoch ok
+queue view ok
+787 done

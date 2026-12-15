@@ -868,6 +868,7 @@ enum Rid : uint8_t {
   RID_IAND, RID_IOR, RID_IXOR, RID_ILSHIFT, RID_IRSHIFT,
   // 少量高频"非协议"名字（追加在尾部：既有编号不变）
   RID_FORMAT, RID_TRACEBACK, RID_NAME, RID_MODULE, RID_INDEX,
+  RID_CS_MISS,
   RID_COUNT
 };
 
@@ -1554,6 +1555,9 @@ bool     pyl_descr_cache_get(VM& vm, Type* t, Str* name, Value* descr, Value* ge
                              Value* set_fn, Value* del_fn, uint32_t* kind);
 // 已取得 __set__ 目标的数据描述符写（SETFIELD kind13 热路径；异常原样上抛）
 void     pyl_descr_set_call_fn(VM& vm, Value descr, Value fn, Value obj, Value v);
+// CPython _PyObject_LookupSpecial 同型：沿 type(self) 的 MRO 查 name（不看实例字典），
+// 结果按描述符/普通函数绑定到 self；未命中返回 VAL_UNDEF。用于 __set_name__ 等类创建钩子。
+Value    pyl_lookup_special(VM& vm, Value self, Str* name);
 // 三描述符构造（prim_type_call PK_PROPERTY/PK_CLASSMETHOD/PK_STATICMETHOD 承接；pk 取 PrimKind）
 Value    pyl_descr_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw, uint8_t pk);
 int      pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw);  // IC 消费：1=方法 2=值 3=慢路径（自身不重入）

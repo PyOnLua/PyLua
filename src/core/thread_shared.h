@@ -1,5 +1,5 @@
 // thread_shared.h — 进程内共享区内部布局与常量（thread_shared 轮）。
-// 仅 thread_shared.cpp 包含；对引擎其余部分只经 pyl.h 的 Block/SharedObj 与函数声明交互。
+// 仅 thread_shared.cpp 与 object.cpp（共享视图边界校验）包含；其余只经 pyl.h 交互。
 #ifndef PYL_CORE_THREAD_SHARED_H
 #define PYL_CORE_THREAD_SHARED_H
 

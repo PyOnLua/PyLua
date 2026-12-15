@@ -2704,20 +2704,21 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       Dict* cd = (Dict*)v_ptr(pcd.get());
       if (!cd->entries || i >= cd->esize) break;
       Entry& e = cd->entries[i];
-      if (e.k == VAL_UNDEF || !v_is_ptr(e.v) || v_ptr(e.v)->tt != T_INSTANCE) continue;
-      Type* vt = ((Instance*)v_ptr(e.v))->type;
-      if (type_find_attr(vm, vt, ksn) == VAL_UNDEF) continue;  // 类字典非 generic：无重入
+      if (e.k == VAL_UNDEF || !v_is_ptr(e.v)) continue;
+      Value tv = pyl_type_of(vm, e.v);
+      if (!(v_is_ptr(tv) && v_ptr(tv)->tt == T_TYPE)) continue;
+      if (type_find_attr(vm, (Type*)v_ptr(tv), ksn) == VAL_UNDEF) continue;  // 类字典非 generic：无重入
       nslots.push_back(scope.slot(e.k));   // 名字挂根：回调删键后仍保活/更新
       vslots.push_back(scope.slot(e.v));  // 值可搬：回调前按根槽取现地址
     }
     for (size_t i = 0; i < nslots.size(); i++) {
-      Value nm = scope.get(nslots[i]);
       Value val = scope.get(vslots[i]);  // 值可搬：按根槽取现地址
-      Value fn = type_find_attr(vm, ((Instance*)v_ptr(val))->type, ksn);
+      Value fn = pyl_lookup_special(vm, val, ksn);
       if (fn == VAL_UNDEF) continue;  // 快照后被改掉（防御）
-      PinGuard pv(vm, val), pf(vm, fn);
-      Value args[3] = {pv.get(), v_ptrv(t), nm};  // 显式传 self（不构造 T_BOUND）
-      pyl_call(vm, pf.get(), args, 3);  // 异常原样上抛（CPython 3.12 前口径）
+      PinGuard pf(vm, fn);
+      Value nm = scope.get(nslots[i]);
+      Value args[2] = {v_ptrv(t), nm};  // __set_name__(owner, name)；self 已由 special lookup 绑定
+      pyl_call(vm, pf.get(), args, 2);  // 异常原样上抛（CPython 3.12 前口径）
     }
   }
   // ② __init_subclass__：沿新类的 MRO（跳过自身）取第一个自带者——隐式类方法，以 (cls, **kwds)调用
