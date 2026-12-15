@@ -61,7 +61,7 @@ namespace {
 enum AioOp : uint8_t { OP_CONNECT, OP_READ, OP_WRITE, OP_ACCEPT };
 
 struct AioEvent {
-  int token;
+  int64_t token;
   int status;  // 0 ok / 1 eof / 2 err / 3 读就绪 / 4 写就绪（v6）
   std::string payload;
 };
@@ -231,11 +231,11 @@ bool aio_init(AioState& st) {
   return true;
 }
 
-void ev_push(AioState& st, int token, int status, std::string payload) {
+void ev_push(AioState& st, int64_t token, int status, std::string payload) {
   st.events.push_back({token, status, std::move(payload)});
 }
 
-void err_push(AioState& st, int token, const char* msg) { ev_push(st, token, 2, msg); }
+void err_push(AioState& st, int64_t token, const char* msg) { ev_push(st, token, 2, msg); }
 
 // ---------------- socket 基础 ----
 int sock_create(AioState& st) {
@@ -396,7 +396,7 @@ void posix_ready_emit(AioState& st, const std::vector<std::pair<int, bool>>& rea
       if (!(v[i].mask & bit)) { i++; continue; }
       // 回调登记 → 交给 poll_take 在循环线程执行；无回调 → 事件进脚本队列
       if (v[i].cb) st.fires.push_back({v[i].cb, v[i].cb_user, v[i].token, v[i].owner, r.first, bit, v[i].owner_obj});
-      else ev_push(st, (int)v[i].token, status, "");
+      else ev_push(st, v[i].token, status, "");
       // 移除规则：显式 ONESHOT；无回调登记默认 one-shot（脚本 add_reader 会置 LEVEL）
       bool oneshot = (v[i].flags & PYL_AIO_ONESHOT) || (!v[i].cb && !(v[i].flags & PYL_AIO_LEVEL));
       if (oneshot) { v.erase(v.begin() + (long)i); dropped = true; }
@@ -516,7 +516,7 @@ bool win_poll_ready(AioState& st, int timeout_ms) {
     if (re & POLLNVAL) {  // 句柄失效：摘除登记（有回调的先给一次 wake，非回调发错误事件）
       for (const ReadyWatch& r : it->second) {
         if (r.cb) st.fires.push_back({r.cb, r.cb_user, r.token, r.owner, keys[i], r.mask, r.owner_obj});
-        else ev_push(st, (int)r.token, 2, "invalid socket");
+        else ev_push(st, r.token, 2, "invalid socket");
       }
       st.ready.erase(it);
       any = true;
@@ -531,13 +531,13 @@ bool win_poll_ready(AioState& st, int timeout_ms) {
       bool oneshot = (r.flags & PYL_AIO_ONESHOT) || (!r.cb && !(r.flags & PYL_AIO_LEVEL));
       if (rd && (r.mask & PYL_AIO_READ)) {
         if (r.cb) st.fires.push_back({r.cb, r.cb_user, r.token, r.owner, keys[i], PYL_AIO_READ, r.owner_obj});
-        else ev_push(st, (int)r.token, 3, "");
+        else ev_push(st, r.token, 3, "");
         any = true;
         if (oneshot) { it->second.erase(it->second.begin() + (long)j); continue; }
       }
       if (wr && (r.mask & PYL_AIO_WRITE)) {
         if (r.cb) st.fires.push_back({r.cb, r.cb_user, r.token, r.owner, keys[i], PYL_AIO_WRITE, r.owner_obj});
-        else ev_push(st, (int)r.token, 4, "");
+        else ev_push(st, r.token, 4, "");
         any = true;
         if (oneshot) { it->second.erase(it->second.begin() + (long)j); continue; }
       }

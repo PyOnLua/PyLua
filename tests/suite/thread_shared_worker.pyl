@@ -46,3 +46,27 @@ def map_put_many(mid, prefix, n):
         k = prefix + str(i)
         m.put(k, prefix + ':' + str(i))
     return n
+
+def race_release(qid, tok, gid):
+    q = thread_shared.attach(qid)
+    g = thread_shared.attach(gid)
+    g.add_i64(8, 1)
+    while g.load_i64(0) == 0:
+        pass
+    try:
+        q.release(tok)
+        return 1
+    except ValueError:
+        return 0
+
+def race_commit(qid, tok, gid, n):
+    q = thread_shared.attach(qid)
+    g = thread_shared.attach(gid)
+    g.add_i64(8, 1)
+    while g.load_i64(0) == 0:
+        pass
+    try:
+        q.commit(tok, n)
+        return 1
+    except ValueError:
+        return 0

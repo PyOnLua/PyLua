@@ -14,6 +14,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace pyl {
 
@@ -232,6 +233,7 @@ static bool ts_tc_ok(char c) {
 //   HELD 与 READY 同值（3p+1 < 3(p+cap) 恒成立，cap>=1），release 置下一轮 FREE = 3(p+cap)
 static inline uint64_t ts_seq_free(uint64_t pos) { return 3ull * pos; }
 static inline uint64_t ts_seq_ready(uint64_t pos) { return 3ull * pos + 1ull; }
+static inline uint64_t ts_seq_committing(uint64_t pos) { return 3ull * pos + 2ull; }
 static inline uint8_t* ts_q_enq_ptr(SharedObj* s) { return s->data + TS_QUEUE_ENQ_OFF; }
 static inline uint8_t* ts_q_deq_ptr(SharedObj* s) { return s->data + TS_QUEUE_DEQ_OFF; }
 static inline uint8_t* ts_q_slot(SharedObj* s, ThreadSharedRegion* r, uint64_t pos) {
@@ -276,7 +278,10 @@ static int ts_q_acquire_try(SharedObj* s, ThreadSharedRegion* r, uint64_t* out_p
                                    std::memory_order_relaxed)) {
         uint32_t fl = *reinterpret_cast<uint32_t*>(slot + 12);
         if (fl & TS_SLOT_FLAG_ABORTED) {
-          seq.store(ts_seq_free(pos + r->cap), std::memory_order_release);
+          std::atomic_ref<uint64_t> seq_ab(*reinterpret_cast<uint64_t*>(slot));
+          uint64_t exp = ts_seq_ready(pos);
+          seq_ab.compare_exchange_strong(exp, ts_seq_free(pos + r->cap),
+                                         std::memory_order_acq_rel);
           pos = pos + 1;
           continue;
         }
@@ -286,7 +291,7 @@ static int ts_q_acquire_try(SharedObj* s, ThreadSharedRegion* r, uint64_t* out_p
         *out_len = len;
         return 0;
       }
-    } else if (sv < ts_seq_ready(pos)) {
+    } else if (sv == ts_seq_committing(pos) || sv < ts_seq_ready(pos)) {
       return 1;
     } else {
       pos = deq.load(std::memory_order_relaxed);
@@ -299,10 +304,17 @@ static bool ts_q_commit_pos(SharedObj* s, ThreadSharedRegion* r, uint64_t pos, u
   if (!aborted && len > r->slot_size) return false;
   uint8_t* slot = ts_q_slot(s, r, pos);
   std::atomic_ref<uint64_t> seq(*reinterpret_cast<uint64_t*>(slot));
-  if (seq.load(std::memory_order_acquire) != ts_seq_free(pos)) return false;  // 非 reserved 状态
+  // 用 CAS FREE -> COMMITTING 抢占槽：重复/并发 commit 同 token 只有一个能写头并发布。
+  uint64_t exp = ts_seq_free(pos);
+  if (!seq.compare_exchange_strong(exp, ts_seq_committing(pos), std::memory_order_acq_rel,
+                                   std::memory_order_acquire))
+    return false;
   uint64_t enq = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(ts_q_enq_ptr(s)))
                      .load(std::memory_order_acquire);
-  if (enq <= pos) return false;
+  if (enq <= pos) {
+    seq.store(ts_seq_free(pos), std::memory_order_release);
+    return false;
+  }
   *reinterpret_cast<uint32_t*>(slot + 8) = aborted ? 0u : len;
   *reinterpret_cast<uint32_t*>(slot + 12) = aborted ? TS_SLOT_FLAG_ABORTED : 0u;
   seq.store(ts_seq_ready(pos), std::memory_order_release);
@@ -312,12 +324,13 @@ static bool ts_q_commit_pos(SharedObj* s, ThreadSharedRegion* r, uint64_t pos, u
 static bool ts_q_release_pos(SharedObj* s, ThreadSharedRegion* r, uint64_t pos) {
   uint8_t* slot = ts_q_slot(s, r, pos);
   std::atomic_ref<uint64_t> seq(*reinterpret_cast<uint64_t*>(slot));
-  if (seq.load(std::memory_order_acquire) != ts_seq_ready(pos)) return false;
   uint64_t dq = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(ts_q_deq_ptr(s)))
                     .load(std::memory_order_acquire);
   if (dq <= pos) return false;  // 尚未被 acquire 认领
-  seq.store(ts_seq_free(pos + r->cap), std::memory_order_release);
-  return true;
+  // CAS READY -> FREE：重复/并发 release 同 token 只有一个能释放，避免第二次把已复用槽的新 seq 覆盖。
+  uint64_t exp = ts_seq_ready(pos);
+  return seq.compare_exchange_strong(exp, ts_seq_free(pos + r->cap), std::memory_order_acq_rel,
+                                     std::memory_order_acquire);
 }
 
 struct TsSlotGuard {
@@ -1886,22 +1899,32 @@ static Value ts_map_list_impl(VM& vm, uint32_t args_base, int nargs, uint8_t whi
   SharedObj* s = ts_self_obj(vm, who, SHARED_KIND_MAP);
   ThreadSharedRegion* r = ts_region_of(s);
   uint32_t cap = r->elem_count;
+  // 锁内只拷贝原生字节快照；GC 对象分配全部移到锁外，避免持锁触发 GC/终结器重入
+  std::vector<std::pair<std::string, std::string>> snap;
+  {
+    TsMapLock lk(s->data);
+    for (uint32_t i = 0; i < cap; i++) {
+      TsMapBucket* b = ts_map_bucket(s, i);
+      if (b->state != TS_MAP_BUCKET_OCCUPIED) continue;
+      std::string k((const char*)s->data + b->key_off, b->key_len);
+      std::string v;
+      if (which != 0) v.assign((const char*)s->data + b->val_off, b->val_len);
+      snap.emplace_back(std::move(k), std::move(v));
+    }
+  }
   List* out = pyl_new_list(vm);
-  TsMapLock lk(s->data);
-  for (uint32_t i = 0; i < cap; i++) {
-    TsMapBucket* b = ts_map_bucket(s, i);
-    if (b->state != TS_MAP_BUCKET_OCCUPIED) continue;
+  for (auto& kv : snap) {
     if (which == 0) {
-      Bytes* kb = pyl_new_bytes(vm, s->data + b->key_off, b->key_len);
+      Bytes* kb = pyl_new_bytes(vm, kv.first.data(), (uint32_t)kv.first.size());
       list_push(vm, out, v_ptrv(kb));
     } else if (which == 1) {
-      Bytes* vb = pyl_new_bytes(vm, s->data + b->val_off, b->val_len);
+      Bytes* vb = pyl_new_bytes(vm, kv.second.data(), (uint32_t)kv.second.size());
       list_push(vm, out, v_ptrv(vb));
     } else {
-      Bytes* kb = pyl_new_bytes(vm, s->data + b->key_off, b->key_len);
-      Bytes* vb = pyl_new_bytes(vm, s->data + b->val_off, b->val_len);
-      Value kv[2] = {v_ptrv(kb), v_ptrv(vb)};
-      Tuple* t = pyl_new_tuple(vm, kv, 2);
+      Bytes* kb = pyl_new_bytes(vm, kv.first.data(), (uint32_t)kv.first.size());
+      Bytes* vb = pyl_new_bytes(vm, kv.second.data(), (uint32_t)kv.second.size());
+      Value kv2[2] = {v_ptrv(kb), v_ptrv(vb)};
+      Tuple* t = pyl_new_tuple(vm, kv2, 2);
       list_push(vm, out, v_ptrv(t));
     }
   }
@@ -1990,20 +2013,23 @@ Value pyl_thread_shared_map_get(VM& vm, Value block, Value key, Value def, bool 
   uint32_t kl = 0;
   ts_map_bytes_arg(vm, key, &kp, &kl, "get", "key");
   bool found = false;
-  Value out = VAL_NONE;
+  std::string val;
   {
     TsMapLock lk(s->data);
     TsMapBucket* b = ts_map_find_locked(s, kp, kl, ts_map_hash(kp, kl));
     if (b) {
       found = true;
-      Bytes* by = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + b->val_len);
-      by->len = b->val_len;
-      by->hash = 0;
-      if (b->val_len) memcpy(by->data, s->data + b->val_off, b->val_len);
-      out = v_ptrv(by);
+      val.assign((const char*)s->data + b->val_off, b->val_len);
     }
   }
-  if (found) return out;
+  if (found) {
+    // GC 分配放在锁外：避免持锁期间触发 GC/终结器重入共享表
+    Bytes* by = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (uint32_t)val.size());
+    by->len = (uint32_t)val.size();
+    by->hash = 0;
+    if (!val.empty()) memcpy(by->data, val.data(), val.size());
+    return v_ptrv(by);
+  }
   if (!has_def) {
     Str* r = pyl_repr(vm, key);
     pyl_error(vm, EXC_KEY, "%s", r->data);
