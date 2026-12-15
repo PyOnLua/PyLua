@@ -143,26 +143,30 @@ def starmap(func, it):
     for args in it:
         yield func(*args)
 def product(*its, repeat=1):
-    """笛卡尔积（各输入物化为池，递归展开）。"""
+    """笛卡尔积（各输入物化为池，迭代里程表展开——不递归，任意因子数安全）。"""
     if repeat < 0:
         raise ValueError('repeat argument cannot be negative')
     if repeat != 1:
         its = its * repeat
     pools = [list(p) for p in its]
-    if not pools:
+    n = len(pools)
+    if n == 0:
         yield ()
         return
-    def walk(idx, prefix):
-        if idx == len(pools):
-            yield tuple(prefix)
+    if any(len(p) == 0 for p in pools):
+        return
+    idx = [0] * n
+    while True:
+        yield tuple([pools[i][idx[i]] for i in range(n)])
+        i = n - 1
+        while i >= 0:
+            idx[i] += 1
+            if idx[i] < len(pools[i]):
+                break
+            idx[i] = 0
+            i -= 1
+        if i < 0:
             return
-        for x in pools[idx]:
-            prefix.append(x)
-            for r in walk(idx + 1, prefix):
-                yield r
-            prefix.pop()
-    for r in walk(0, []):
-        yield r
 
 # ---- 2026-11-22 借鉴轮 B 补件 ----
 def permutations(it, r=None):

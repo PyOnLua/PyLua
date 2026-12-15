@@ -3466,6 +3466,96 @@ static void test_host_engine_foreign_exc() {
   mark("[hostfx] done\n");
 }
 
+// 审核-15 H-09/H-10/H-13/H-08：异步宿主落点清 pending；const char* 实参保活；
+// 陈旧句柄回调转抛而非返回 None；x_pcall_kw 前置失败/陈旧句柄返回错误码并清 pending。
+static std::string g_cstr_seen;
+static pyl_value stale_handle_cb(const pyl_ApiV1*, pyl_vm*, uint32_t, int, pyl_kw*, void* user) {
+  return *(pyl_value*)user;
+}
+static void test_host_async_cstr_abi() {
+  mark("[hostac] enter\n");
+  {
+    pylua::Engine eng;
+    CHECK(eng.run_source(
+              "async def boom():\n"
+              "    raise ValueError('aboom')\n"
+              "async def okv():\n"
+              "    return 11\n") == 0);
+    bool threw = false;
+    try {
+      (void)eng.call_async<int>("boom");
+    } catch (...) {
+      threw = true;
+    }
+    CHECK(threw);
+    CHECK(eng.call_async<int>("okv") == 11);  // H-09：失败后不得重放旧 pending
+    CHECK(eng.call_async<int>("okv") == 11);
+  }
+  {
+    pylua::Engine eng;
+    g_cstr_seen.clear();
+    eng.def_fn("take_cstr", [](const char* a, const char* b) -> int {
+      g_cstr_seen = std::string(a ? a : "NULL") + "|" + std::string(b ? b : "NULL");
+      return (int)g_cstr_seen.size();
+    });
+    CHECK(eng.run_source(
+              "import gc\n"
+              "class A:\n"
+              "    def __str__(self):\n"
+              "        return 'first'\n"
+              "class B:\n"
+              "    def __str__(self):\n"
+              "        for _ in range(4):\n"
+              "            gc.collect()\n"
+              "            junk = ['x' * 32 for _ in range(200)]\n"
+              "        return 'second'\n"
+              "def go():\n"
+              "    return take_cstr(A(), B())\n") == 0);
+    CHECK(eng.call<int>("go") > 0);
+    CHECK(g_cstr_seen == "first|second");
+  }
+  {
+    // H-13：ext_trampoline 返回陈旧句柄必须转抛异常
+    pylua::Engine eng;
+    VM& vm = eng.raw();
+    pyl_value stale = pyl_ext_api_v1.new_list((pyl_vm*)(void*)&vm);
+    abi_frame_release(vm, 0);
+    Value fnv = pyl_ext_wrap_entry(vm, (void*)stale_handle_cb, &stale, "stale_ret");
+    dict_set_str(vm, vm.builtins, pyl_str_c(vm, "stale_ret"), fnv);
+    CHECK(eng.run_source(
+              "def probe():\n"
+              "    try:\n"
+              "        stale_ret()\n"
+              "    except Exception:\n"
+              "        return 1\n"
+              "    return 0\n"
+              "res = probe()\n") == 0);
+    Value res = eng.global("res");
+    CHECK(v_is_int(res) && v_int(res) == 1);
+    CHECK(vm.err_pending == 0);
+  }
+  {
+    // H-08：x_pcall_kw 前置校验/陈旧句柄失败都返回错误码且不残留 pending
+    pylua::Engine eng;
+    VM& vm = eng.raw();
+    CHECK(eng.run_source("def add(a, b):\n    return a + b\n") == 0);
+    Value f = eng.global("add");
+    const pyl_ApiV1* api = &pyl_ext_api_v1;
+    pyl_vm* pv = (pyl_vm*)(void*)&vm;
+    int err = 0;
+    pyl_value badkw = api->new_int(pv, 5);
+    pyl_value r = api->pcall_kw(pv, f, nullptr, 0, badkw, &err);
+    CHECK(err == 1 && r == PYL_NONE);
+    pyl_value stale = api->new_list(pv);
+    abi_frame_release(vm, 0);
+    err = 0;
+    (void)api->pcall_kw(pv, stale, nullptr, 0, PYL_NONE, &err);
+    CHECK(err == 1);
+    CHECK(vm.err_pending == 0);
+  }
+  mark("[hostac] done\n");
+}
+
 // CRITICAL C3：CxxGuard 必须在落点/vm.recover 之后注册——OOM 异常展开后清理链不得残留
 // 属于本层已退栈对象的守卫（旧实现会把 ~std::string 留给外层在死栈上执行）。
 static void test_cxx_guard_oom_order() {
@@ -5667,6 +5757,7 @@ int main(int argc, char** argv) {
     {"gc_freeze_throttle", test_gc_freeze_throttle},
     {"gc_drain_freeze_raii", test_gc_drain_freeze_raii},
     {"host_engine_foreign_exc", test_host_engine_foreign_exc},
+    {"host_async_cstr_abi", test_host_async_cstr_abi},
     {"cxx_guard_oom_order", test_cxx_guard_oom_order},
     {"abi_temp_floor", test_abi_temp_floor},
     {"abi_handle_refcount", test_abi_handle_refcount},

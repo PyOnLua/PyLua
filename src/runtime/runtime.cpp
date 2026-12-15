@@ -225,10 +225,16 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   FILE* out = vm.out;
   File* outf = nullptr;
   PinGuard poutf(vm, VAL_NONE);  // 跨 pyl_strvalue(__str__) 保活 outf
+  // H-11：多次 kw 查询前钉住字典并在每次查询时从根槽重取（generic 键 __hash__/__eq__ 可重入搬迁）。
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
   bool flush = false;
-  if (kw) {
+  if (KW()) {
     Value v;
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "sep"), &v)) {
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "sep"), &v)) {
       if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
         sep = (Str*)v_ptr(v);
         rsep.rebind(sep);
@@ -236,7 +242,7 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         pyl_error(vm, EXC_TYPE, "sep must be None or a string, not %s", pyl_type_name(vm, v));
       }
     }
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "end"), &v)) {
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "end"), &v)) {
       if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
         end = (Str*)v_ptr(v);
         rend.rebind(end);
@@ -244,7 +250,7 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         pyl_error(vm, EXC_TYPE, "end must be None or a string, not %s", pyl_type_name(vm, v));
       }
     }
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "file"), &v)) {
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "file"), &v)) {
       if (v_is_ptr(v) && v_ptr(v)->tt == T_FILE) {
         outf = (File*)v_ptr(v);
         poutf.rebind(v);
@@ -254,7 +260,7 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       }
       else if (!v_is_none(v)) pyl_error(vm, EXC_TYPE, "file must be a file object");
     }
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "flush"), &v)) flush = pyl_truthy(vm, v);
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "flush"), &v)) flush = pyl_truthy(vm, v);
   }
   auto put = [&](Str* s) {  // enc==null（含 sys 流）快路径与旧行为逐字节一致
     if (outf) {
@@ -1124,10 +1130,18 @@ static double round_float(double x, int nd) {
 
 static Value n_round(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NARGC(nargs, 1);
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
   Value x = ARG(0);
   Value ndv = VAL_NONE;
   if (nargs >= 2) ndv = ARG(1);
-  else if (kw) dict_get_str(vm, kw, pyl_str_c(vm, "ndigits"), &ndv);
+  else if (KW()) {
+    dict_get_str(vm, KW(), pyl_str_c(vm, "ndigits"), &ndv);
+    x = ARG(0);  // kw 查询可重入搬迁：按栈槽重取
+  }
   if (v_is_decimal(x)) {
     int64_t dnd = 0;
     bool dhas = ndv != VAL_NONE;
@@ -3020,18 +3034,24 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // enumerate：返回**惰性**迭代器，产出与 CPython 同型（(index, value) 元组）。
 static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NARGC(nargs, 1);
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
   int64_t start = 0;
   Value sv = nargs >= 2 ? ARG(1) : VAL_NONE;
-  if (nargs < 2 && kw) {
+  if (nargs < 2 && KW()) {
     Value kv;
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "start"), &kv)) sv = kv;
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "start"), &kv)) sv = kv;
   }
   if (sv != VAL_NONE && !v_as_int64(vm, sv, &start))
     pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer",
               pyl_type_name(vm, sv));
-  if (kw) {
-    for (uint32_t i = 0; i < kw->esize; i++) {
-      Value kk = kw->entries[i].k;
+  if (KW()) {
+    for (uint32_t i = 0; i < KW()->esize; i++) {
+      Dict* kwc = KW();
+      Value kk = kwc->entries[i].k;
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "keywords must be strings");
@@ -3049,18 +3069,25 @@ static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value minmax_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool is_max) {
   const char* fname = is_max ? "max" : "min";
   if (nargs == 0) pyl_error(vm, EXC_TYPE, "%s expected at least 1 argument", fname);
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
+  RootScope scope(vm);
   Value keyf = VAL_NONE;
-  Value defv = VAL_NONE;
+  LocalPin lpkeyf(vm, keyf);  // key 回调/迭代搬迁后自动更新（kw 查询前就建根）
+  RootScope::Slot pin_def = scope.slot(VAL_NONE);  // default：getiter/iternext 后仍要返回
   bool has_def = false;
-  if (kw) {
+  if (KW()) {
     Value v;
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "key"), &v)) keyf = v;
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "default"), &v)) { defv = v; has_def = true; }
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "key"), &v)) keyf = v;
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "default"), &v)) {
+      scope.set(pin_def, v);
+      has_def = true;
+    }
   }
   bool has_key = keyf != VAL_NONE;
-  RootScope scope(vm);
-  LocalPin lpkeyf(vm, keyf);  // key 回调/迭代搬迁后自动更新
-  RootScope::Slot pin_def = scope.slot(has_def ? defv : VAL_NONE);  // default：getiter/iternext 后仍要返回
   RootScope::Slot pin_best = scope.slot(VAL_NONE);  // 当前最优槽：换值不换槽
   RootScope::Slot pin_kbest = scope.slot(VAL_NONE); // 最优的键（无 key 时即 best）
   RootScope::Slot pin_v = scope.slot(VAL_NONE);     // 当前元素槽：跨 pyl_cmp / key 调用重入保活
@@ -3118,17 +3145,23 @@ static Value n_max(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NARGC(nargs, 1);
   RootScope scope(vm);
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
   Value it = pyl_getiter(vm, ARG(0)), v;
   LocalPin lpit(vm, it);  // 迭代器跨元素运算重入自动更新
   // acc 必须压在 getiter 之后取：__iter__ 可触发搬迁 GC，之前缓存的 ARG(1) 会成旧地址。
   Value acc = nargs >= 2 ? ARG(1) : v_int48(0);
-  if (nargs < 2 && kw) {
+  if (nargs < 2 && KW()) {
     Value kv;
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "start"), &kv)) acc = kv;
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "start"), &kv)) acc = kv;
   }
-  if (kw) {
-    for (uint32_t i = 0; i < kw->esize; i++) {
-      Value kk = kw->entries[i].k;
+  if (KW()) {
+    for (uint32_t i = 0; i < KW()->esize; i++) {
+      Dict* kwc = KW();
+      Value kk = kwc->entries[i].k;
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "keywords must be strings");
@@ -3613,6 +3646,11 @@ Value sy_breakpointhook(VM& vm, uint32_t, int, Dict*) {
 // open(path, mode='r')：mode 支持 r/w/a + 可选 b/+（'x' 暂不支持）
 static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NARGC(nargs, 1);
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "open() expects file path str");
   Str* path = (Str*)v_ptr(ARG(0));
@@ -3620,19 +3658,20 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (memchr(path->data, '\0', path->len))
     pyl_error(vm, EXC_VALUE, "open(): embedded null character in path");
   char mode_c[8] = "r";
-  Str* enc_name = nullptr;
-  Str* errs_name = nullptr;
-  Str* mode_s = pyl_str_c(vm, "r");
+  Value enc_v = VAL_NONE, errs_v = VAL_NONE;
+  LocalPin lpe(vm, enc_v), lpr(vm, errs_v);  // kw 重入期间保活编码/错误名串
+  Value mode_v = v_ptrv(pyl_str_c(vm, "r"));
+  LocalPin lpm(vm, mode_v);
   Value modev = nargs >= 2 ? ARG(1) : VAL_NONE;
-  if (nargs < 2 && kw) {
+  if (nargs < 2 && KW()) {
     Value mkv;
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "mode"), &mkv)) modev = mkv;
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "mode"), &mkv)) modev = mkv;
   }
   if (modev != VAL_NONE) {
     if (!(v_is_ptr(modev) && v_ptr(modev)->tt == T_STR))
       pyl_error(vm, EXC_TYPE, "open() mode must be str");
     Str* m = (Str*)v_ptr(modev);
-    mode_s = m;
+    mode_v = modev;
     int has_r = 0, has_w = 0, has_a = 0, has_x = 0, has_plus = 0, has_b = 0, has_t = 0;
     unsigned seen = 0;
     for (uint32_t i = 0; i < m->len; i++) {
@@ -3663,32 +3702,32 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     *p = 0;
   }
   bool nl_empty = false;
-  if (kw) {
+  if (KW()) {
     Value enc;
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "encoding"), &enc)) {
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "encoding"), &enc)) {
       if (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR) {
         Str* e = (Str*)v_ptr(enc);
         // 先查二进制模式：utf-8 快路径也不能绕过（CPython 对任何 encoding=str 都报）
         if (strchr(mode_c, 'b'))
           pyl_error(vm, EXC_VALUE, "binary mode doesn't take an 'encoding' argument");
         if (str_eq(e, pyl_str_c(vm, "utf-8")) || str_eq(e, pyl_str_c(vm, "utf8"))) {
-          enc_name = nullptr;
+          enc_v = VAL_NONE;
         } else {
-          enc_name = e;
+          enc_v = enc;
         }
       } else if (!v_is_none(enc)) {
         pyl_error(vm, EXC_TYPE, "open() encoding must be str or None");
       }
     }
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "errors"), &enc)) {
-      if (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR) errs_name = (Str*)v_ptr(enc);
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "errors"), &enc)) {
+      if (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR) errs_v = enc;
       else if (!v_is_none(enc)) pyl_error(vm, EXC_TYPE, "open() errors must be str or None");
     }
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "buffering"), &enc)) {
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "buffering"), &enc)) {
       if (!v_is_none(enc) && !v_is_int(enc) && !v_is_ptr(enc))
         pyl_error(vm, EXC_TYPE, "buffering must be int or None");
     }
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "newline"), &enc)) {
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "newline"), &enc)) {
       if (!(v_is_none(enc) || (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR)))
         pyl_error(vm, EXC_TYPE, "newline must be str or None");
       else if (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR) {
@@ -3699,15 +3738,16 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         nl_empty = nl->len == 0;
       }
     }
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "closefd"), &enc)) {
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "closefd"), &enc)) {
       if (enc == VAL_FALSE)
         pyl_error(vm, EXC_VALUE, "can't use a file path and closefd=False");
     }
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "opener"), &enc) && !v_is_none(enc))
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "opener"), &enc) && !v_is_none(enc))
       pyl_error(vm, EXC_TYPE, "opener is not supported");
     // 未知关键字不得静默：CPython 对拼写错误报 TypeError。
-    for (uint32_t i = 0; i < kw->esize; i++) {
-      Value kk = kw->entries[i].k;
+    for (uint32_t i = 0; i < KW()->esize; i++) {
+      Dict* kwc = KW();
+      Value kk = kwc->entries[i].k;
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "keywords must be strings");
@@ -3785,7 +3825,10 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   } fhold;
   fhold.f = fp;
   CxxGuard<FileHold> gfile(vm, &fhold);
-  File* fr = pyl_new_file(vm, fp, writable, binary, enc_name, errs_name, path, mode_s);
+  File* fr = pyl_new_file(vm, fp, writable, binary,
+                          v_is_ptr(enc_v) ? (Str*)v_ptr(enc_v) : nullptr,
+                          v_is_ptr(errs_v) ? (Str*)v_ptr(errs_v) : nullptr, path,
+                          (Str*)v_ptr(mode_v));
   fhold.f = nullptr;  // 所有权移交 File（GC 回收时 fclose）
   return v_ptrv(fr);
 }
@@ -3888,7 +3931,9 @@ static Value n_type_subclasses(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 static Value n_hash_slot(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "__hash__() requires an argument");
-  return pyl_int(vm, (int64_t)pyl_hash(vm, ARG(0)));
+  // object.__hash__ 是身份哈希入口：不能经 pyl_hash 回派 __hash__（否则
+  // `def __hash__(self): return object.__hash__(self)` 无限递归，H-06）。
+  return pyl_int(vm, (int64_t)pyl_identity_hash(vm, ARG(0)));
 }
 static Value n_call_slot(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "__call__() requires an argument");

@@ -70,7 +70,8 @@ template <> struct Conv<const char*> {
     if (!v) return PYL_NONE;  // 空指针 → None（此前 strlen(NULL) 直接崩，审计-11 L7）
     return v_ptrv(pyl_str_new(vm, v, (uint32_t)strlen(v), false));
   }
-  // 🔴出借指针契约：返回的 data 指针仅在下一次可能分配/重入脚本（pyl_call/ dict_set/pyl_strvalue 等）之前有效——任何此类调用后旧指针须重取
+  // 🔴出借指针契约：返回的 data 指针仅在下一次可能分配/重入脚本（pyl_call/ dict_set/pyl_strvalue 等）之前有效——任何此类调用后旧指针须重取。
+  // HostCallArgs 经 HostArgSlot 立即拷入 std::string 保活（H-10）；直接调用 Conv<const char*>::from 的代码须自行遵循此契约。
   static const char* from(VM& vm, Value v) { return pyl_strvalue(vm, v)->data; }
 };
 // 非 const 字符数组/指针实参：const Args& 绑定时字面量推导为 char[N]，decay 后落到这里
@@ -291,6 +292,43 @@ struct PinnedCallArgs {
   PinnedCallArgs& operator=(const PinnedCallArgs&) = delete;
 };
 
+// H-10：HostCallArgs 的 const char*/char* 实参拷贝到 std::string 保活。
+// Conv<const char*>::from 借用的数据指针依赖原 Str 存活；顺序转换后续实参时
+// 用户 __str__/GC 可使先前临时串失效。持有副本后，调用期指针始终指向本对象的缓冲。
+struct HostCStrArg {
+  std::string s;
+  operator const char*() const { return s.c_str(); }
+};
+struct HostMutCStrArg {
+  std::string s;
+  operator char*() { return s.data(); }
+};
+template <typename A, typename Bare = std::decay_t<A>>
+struct HostArgSlot {
+  using type = Bare;
+  static type convert(VM& vm, Value v) { return Conv<A>::from(vm, v); }
+};
+template <typename A>
+struct HostArgSlot<A, const char*> {
+  using type = HostCStrArg;
+  static type convert(VM& vm, Value v) {
+    const char* p = Conv<A>::from(vm, v);
+    HostCStrArg r;
+    if (p) r.s = p;
+    return r;
+  }
+};
+template <typename A>
+struct HostArgSlot<A, char*> {
+  using type = HostMutCStrArg;
+  static type convert(VM& vm, Value v) {
+    const char* p = Conv<A>::from(vm, v);
+    HostMutCStrArg r;
+    if (p) r.s = p;
+    return r;
+  }
+};
+
 // 宿主桥实参：逐个转换、逐个登记析构。原先在同一条调用表达式里连转全部实参
 // （f(Conv<Args>::from(...)...)），任一后续实参转换失败（类型不符的 TypeError 或
 // OOM）即 pyl_error 长跳——已转换实参（std::string/vector/map 等）的析构被跳过，
@@ -301,7 +339,7 @@ struct HostCallArgs {
   // 存 optional<衰变类型>：形参可能是 const T&（Conv<const T&> 剥壳后返回 T），引用不能放
   // tuple；Arg 也未必可默认构造（宿主自定义类型），用 optional 的空态占位。
   template <typename A>
-  using Slot = std::optional<std::decay_t<A>>;
+  using Slot = std::optional<typename HostArgSlot<A>::type>;
   using Tup = std::tuple<Slot<Args>...>;
   VM& vm;
   Tup tup{};
@@ -322,7 +360,7 @@ struct HostCallArgs {
   void conv(Value v) {
     using A = std::tuple_element_t<I, std::tuple<Args...>>;  // 原形参类型（供 Conv 选特化）
     using S = Slot<A>;
-    std::get<I>(tup).emplace(Conv<A>::from(vm, v));
+    std::get<I>(tup).emplace(HostArgSlot<A>::convert(vm, v));
     if constexpr (!std::is_trivially_destructible_v<S>) {
       cl[nreg].fn = &slot_dtor<S>;
       cl[nreg].p = (void*)&std::get<I>(tup);
@@ -868,21 +906,48 @@ class Engine {
   }
   template <typename Ret, typename... Args>
   Ret call_async_of(const char* module, const char* fn, Args... args) {
-    Value runf = asyncio_run_fn();
-    if (runf == VAL_NONE)
-      pyl_error(*vm_, EXC_IMPORT, "asyncio module unavailable (call_async)");
-    PinGuard prun(*vm_, runf);
-    Value f = global_of(module, fn);
-    if (f == VAL_NONE)
-      pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
-    PinGuard fpin(*vm_, f);  // 同 call_of：封送/绑定期间保活 callable
-    PinnedCallArgs<Args...> pa(*vm_, args...);
-    Value coro = pyl_call(*vm_, fpin.get(), pa.data(), (uint32_t)sizeof...(Args));
-    if (!v_is_ptr(coro) || v_ptr(coro)->tt != T_COROUTINE)
-      pyl_error(*vm_, EXC_TYPE, "'%s.%s' is not an async function", module, fn);
-    Value r = pyl_call(*vm_, prun.get(), &coro, 1);  // 传不钉：coro 入口压栈成根
-    PinGuard rpin(*vm_, r);  // 转换期间钉住返回值（同 call_of）
-    return Conv<Ret>::from(*vm_, r);
+    // H-09：与同步 call_of 共用落点/恢复逻辑——脚本异常或返回值转换失败必须收口并清
+    // err_pending，否则同一 Engine 的下一次调用会把旧 vm.err 当注入异常重放。
+    VM& vm = *vm_;
+    jmp_buf jb;  // owner 令牌（仅地址比较）
+    jmp_buf* volatile saved = vm.recover;
+    Coroutine* volatile entry_co = vm.co;
+    CallInfo* volatile entry_ci = vm.co->ci;
+    uint32_t volatile entry_top = vm.co->stack_top;
+    uint32_t volatile entry_roots_n = vm.co->roots_n;
+    uint32_t volatile pause_d0 = vm.pause_n;
+    uint32_t volatile localpin_n0 = vm.local_pin_n;
+    vm.recover = &jb;
+    try {
+      Value runf = asyncio_run_fn();
+      if (runf == VAL_NONE)
+        pyl_error(vm, EXC_IMPORT, "asyncio module unavailable (call_async)");
+      PinGuard prun(vm, runf);
+      Value f = global_of(module, fn);
+      if (f == VAL_NONE)
+        pyl_error(vm, EXC_NAME, "function '%s.%s' not found", module, fn);
+      PinGuard fpin(vm, f);  // 同 call_of：封送/绑定期间保活 callable
+      PinnedCallArgs<Args...> pa(vm, args...);
+      Value coro = pyl_call(vm, fpin.get(), pa.data(), (uint32_t)sizeof...(Args));
+      if (!v_is_ptr(coro) || v_ptr(coro)->tt != T_COROUTINE)
+        pyl_error(vm, EXC_TYPE, "'%s.%s' is not an async function", module, fn);
+      Value r = pyl_call(vm, prun.get(), &coro, 1);  // 传不钉：coro 入口压栈成根
+      PinGuard rpin(vm, r);  // 转换期间钉住返回值（同 call_of）
+      Ret out = Conv<Ret>::from(vm, r);
+      vm.recover = saved;
+      vm.err_pending = 0;
+      return out;
+    } catch (const PylYield&) {  // 协程载体不是错误：收口后原样上抛
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                       localpin_n0);
+      vm.err_pending = 0;
+      throw;
+    } catch (...) {
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                       localpin_n0);
+      vm.err_pending = 0;
+      throw;
+    }
   }
   // 受保护版本：协程异常/非 async 函数/无 asyncio 返回 false（last_error 带回描述）
   template <typename Ret, typename... Args>

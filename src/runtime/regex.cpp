@@ -1654,10 +1654,16 @@ static uint32_t opt_flags(VM& vm, uint32_t args_base, int nargs, Dict* kw, int i
 
 // ---- 模块形实现——不对外注册，Pattern 方法 rm_* 与 stdlib/re.pyl 前端经此复用
 static Value rn_compile(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
-  if (nargs < 1 || !((v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR) ||
-                     v_is_byteslike(ARG(0))))
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
+  uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 1);
+  Value pat = nargs >= 1 ? ARG(0) : VAL_NONE;
+  if (nargs < 1 || !((v_is_ptr(pat) && v_ptr(pat)->tt == T_STR) || v_is_byteslike(pat)))
     pyl_error(vm, EXC_TYPE, "re.compile(pattern, flags=0) expects str or bytes");
-  return re_compile_wrapped(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 1));
+  return re_compile_wrapped(vm, pat, flags);
 }
 // 实参个数下限：模块级入口与 Pattern 方法此前不设防——re.search("ab") / re.search / pat.search 把调用方寄存器的残留当成模式和主串
 static void need_args(VM& vm, int nargs, int n, const char* who) {
@@ -1667,8 +1673,15 @@ static void need_args(VM& vm, int nargs, int n, const char* who) {
 }
 static Value rn_match(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "match");
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
+  uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 2);
+  Value pat = ARG(0);  // flags 的 kw 查询可重入搬迁：之后按当前栈槽重取
   RootScope s(vm);
-  Value rev = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 2));
+  Value rev = re_arg_pattern(vm, pat, flags);
   LocalPin lpre(vm, rev);
   Regex* re = (Regex*)v_ptr(rev);
   subj_check_mix(vm, re, ARG(1));
@@ -1677,8 +1690,15 @@ static Value rn_match(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "findall");
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
+  uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 2);
+  Value pat = ARG(0);
   RootScope s(vm);
-  Value rev = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 2));
+  Value rev = re_arg_pattern(vm, pat, flags);
   LocalPin lpre(vm, rev);
   Regex* re = (Regex*)v_ptr(rev);
   subj_check_mix(vm, re, ARG(1));
@@ -1714,8 +1734,15 @@ static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "finditer");
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
+  uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 2);
+  Value pat = ARG(0);
   RootScope s(vm);  // re / out / Match 槽统一由作用域回收
-  Value rev = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 2));
+  Value rev = re_arg_pattern(vm, pat, flags);
   LocalPin lpre(vm, rev);
   Regex* re = (Regex*)v_ptr(rev);
   subj_check_mix(vm, re, ARG(1));
@@ -1735,8 +1762,15 @@ static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 // sub(pattern, repl, string, count=0)
 static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 3, "sub");
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
+  uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 4);
+  Value pat = ARG(0);
   RootScope s(vm);  // re / subj / Match 槽统一由作用域回收
-  Value rev = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 4));
+  Value rev = re_arg_pattern(vm, pat, flags);
   LocalPin lpre(vm, rev);
   Regex* re = (Regex*)v_ptr(rev);
   Value repl = ARG(1);
@@ -1746,7 +1780,7 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (!fn_repl) subj_check_mix(vm, re, repl);  // 字面 repl 须与 pattern 同型
   Value subj = ARG(2);
   LocalPin lpsubj(vm, subj);
-  int64_t count = opt_int(vm, args_base, nargs, kw, 3, "count");
+  int64_t count = opt_int(vm, args_base, nargs, KW(), 3, "count");
   SubjV sv = subj_view(vm, subj, "subject");
   // 主题是 bytearray 且替换是回调
   if (fn_repl && v_is_ptr(subj) && v_ptr(subj)->tt == T_BYTEARRAY) {
@@ -1874,14 +1908,21 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "split");
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
+  uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 3);
+  Value pat = ARG(0);
   RootScope s(vm);  // re / out / 临时项槽统一由作用域回收
-  Value rev = re_arg_pattern(vm, ARG(0), opt_flags(vm, args_base, nargs, kw, 3));
+  Value rev = re_arg_pattern(vm, pat, flags);
   LocalPin lpre(vm, rev);
   Regex* re = (Regex*)v_ptr(rev);
   subj_check_mix(vm, re, ARG(1));
   Value subj = ARG(1);
   LocalPin lpsubj(vm, subj);
-  int64_t maxsplit = opt_int(vm, args_base, nargs, kw, 2, "maxsplit");
+  int64_t maxsplit = opt_int(vm, args_base, nargs, KW(), 2, "maxsplit");
   SubjV sv = subj_view(vm, subj, "subject");
   List* out = pyl_new_list(vm);
   s.pin(v_ptrv(out));

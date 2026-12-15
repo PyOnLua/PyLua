@@ -1651,22 +1651,30 @@ static Value mv_tolist_rec(VM& vm, MemView* m, int dim, const uint8_t* base) {
   return v_ptrv(l);
 }
 static Value m_mv_tobytes(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
-  MemView* m = (MemView*)v_ptr(MSELF);
-  mv_check_live(vm, m);
+  PinGuard pm(vm, MSELF);
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
   bool fortran = false;
   Value ov = VAL_UNDEF;
-  if (nargs >= 2) ov = MARG(1);
-  if (kw && kw->elive) {
+  bool has_kw_order = false;
+  if (KW() && KW()->elive) {
     Value kv;
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "order"), &kv)) {
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "order"), &kv)) {
       if (nargs >= 2)
         pyl_error(vm, EXC_TYPE, "argument for memoryview.tobytes() given by name and position");
       ov = kv;
+      has_kw_order = true;
     }
   }
   if (nargs >= 3)
     pyl_error(vm, EXC_TYPE, "tobytes() takes at most 2 arguments (%d given)", nargs);
-  if (nargs >= 2 || (kw && kw->elive && ov != VAL_UNDEF)) {
+  if (nargs >= 2) ov = MARG(1);  // kw 查询后可重入搬迁：按栈槽重取
+  MemView* m = (MemView*)v_ptr(pm.get());
+  mv_check_live(vm, m);
+  if (nargs >= 2 || has_kw_order) {
     if (v_is_none(ov)) {
       fortran = false;
     } else if (v_is_ptr(ov) && v_ptr(ov)->tt == T_STR) {
@@ -1679,6 +1687,8 @@ static Value m_mv_tobytes(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
                 pyl_type_name(vm, ov));
     }
   }
+  m = (MemView*)v_ptr(pm.get());
+  mv_check_live(vm, m);
   return v_ptrv(mv_to_bytes_flat(vm, m, fortran));
 }
 static Value m_mv_tolist(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -1868,6 +1878,7 @@ static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   Value fv = nargs >= 2 ? MARG(1) : VAL_UNDEF;
   if (!shp_from_kw && nargs >= 3) shp = MARG(2);
+  m = (MemView*)v_ptr(pm.get());  // kw 查询可重入搬迁：重取视图指针
   if (fv == VAL_UNDEF)
     pyl_error(vm, EXC_TYPE, "cast() missing required argument 'format' (pos 1)");
   // 格式串：str；剥离一个前导 '@'；余下须单字符原生码
@@ -1906,11 +1917,11 @@ static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   } else {
     if (!(v_is_ptr(shp) && (v_ptr(shp)->tt == T_LIST || v_ptr(shp)->tt == T_TUPLE)))
       pyl_error(vm, EXC_TYPE, "shape must be a list or a tuple");
-    // shape 自身也可搬：__index__ 回调前先钉住，后续 items 访问用稳定地址。
+    // shape 自身也可搬：__index__/__hash__ 重入前先钉住，后续 items 访问一律从根槽重取。
     PinGuard pshp(vm, shp);
-    const bool shp_list = v_ptr(shp)->tt == T_LIST;
-    const uint32_t nsh = shp_list ? ((List*)v_ptr(shp))->size
-                                  : ((Tuple*)v_ptr(shp))->len;
+    const bool shp_list = v_ptr(pshp.get())->tt == T_LIST;
+    const uint32_t nsh = shp_list ? ((List*)v_ptr(pshp.get()))->size
+                                  : ((Tuple*)v_ptr(pshp.get()))->len;
     if (nsh > 64)
       pyl_error(vm, EXC_VALUE, "memoryview: number of dimensions must not exceed 64");
     if (m->ndim != 1 && nsh != 1)
@@ -1919,12 +1930,13 @@ static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     uint64_t prod = 1;
     for (uint32_t i = 0; i < nsh; i++) {
       // __index__ 可重入并缩容 list（tuple 不可变）：每轮按当前长度校验。
-      const uint32_t cur_n = shp_list ? ((List*)v_ptr(shp))->size
-                                      : ((Tuple*)v_ptr(shp))->len;
+      Value shpv = pshp.get();
+      const uint32_t cur_n = shp_list ? ((List*)v_ptr(shpv))->size
+                                      : ((Tuple*)v_ptr(shpv))->len;
       if (cur_n != nsh)
         pyl_error(vm, EXC_VALUE, "memoryview.cast(): shape changed size during cast");
-      Value e = shp_list ? ((List*)v_ptr(shp))->items[i]
-                         : ((Tuple*)v_ptr(shp))->items[i];
+      Value e = shp_list ? ((List*)v_ptr(shpv))->items[i]
+                         : ((Tuple*)v_ptr(shpv))->items[i];
       int64_t v;
       if (!v_as_int64(vm, e, &v))
         pyl_error(vm, EXC_TYPE, "memoryview.cast(): elements of shape must be integers");
@@ -2712,39 +2724,60 @@ static Value m_file_truncate(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // ---------------- bytes / bytearray ----
-// encode/decode 公共取参：encoding/errors 位置 + kw 双通道
+// encode/decode 公共取参：encoding/errors 位置 + kw 双通道。输出 Value（调用方须挂根跨编码/解码）。
 void codec_args(VM& vm, uint32_t args_base, int nargs, Dict* kw,
-                Str* self_name, Str** enc, Str** errs) {
-  *enc = pyl_str_c(vm, "utf-8");
-  *errs = pyl_str_c(vm, "strict");
+                Str* self_name, Value* enc, Value* errs) {
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
+  Value encv = v_ptrv(pyl_str_c(vm, "utf-8"));
+  Value errsv = v_ptrv(pyl_str_c(vm, "strict"));
+  PinGuard penc(vm, encv), perrs(vm, errsv);
   Value v;
   if (MNARG(1)) {
-    if (!v_is_ptr(v = MARG(1)) || v_ptr(v)->tt != T_STR)
+    v = MARG(1);
+    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
       pyl_error(vm, EXC_TYPE, "%s() encoding must be str", self_name->data);
-    *enc = (Str*)v_ptr(v);
+    penc.rebind(v);
   }
   if (MNARG(2)) {
-    if (!v_is_ptr(v = MARG(2)) || v_ptr(v)->tt != T_STR)
+    v = MARG(2);
+    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
       pyl_error(vm, EXC_TYPE, "%s() errors must be str", self_name->data);
-    *errs = (Str*)v_ptr(v);
+    perrs.rebind(v);
   }
-  if (kw) {
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "encoding"), &v) && !v_is_none(v))
-      *enc = as_str(vm, v, self_name->data);
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "errors"), &v) && !v_is_none(v))
-      *errs = as_str(vm, v, self_name->data);
+  if (KW()) {
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "encoding"), &v) && !v_is_none(v)) {
+      if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "%s() encoding must be str", self_name->data);
+      penc.rebind(v);
+    }
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "errors"), &v) && !v_is_none(v)) {
+      if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "%s() errors must be str", self_name->data);
+      perrs.rebind(v);
+    }
   }
+  *enc = penc.get();
+  *errs = perrs.get();
 }
 static Value m_str_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
-  Str *enc, *errs;
-  codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "encode"), &enc, &errs);
-  return v_ptrv(pyl_codec_encode(vm, as_str(vm, MSELF, "encode"), enc, errs));
+  Value encv, errsv;
+  codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "encode"), &encv, &errsv);
+  PinGuard penc(vm, encv), perrs(vm, errsv);
+  Value self = MSELF;
+  return v_ptrv(pyl_codec_encode(vm, as_str(vm, self, "encode"),
+                                 (Str*)v_ptr(penc.get()), (Str*)v_ptr(perrs.get())));
 }
 static Value m_bl_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
-  Str *enc, *errs;
-  codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "decode"), &enc, &errs);
+  Value encv, errsv;
+  codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "decode"), &encv, &errsv);
+  PinGuard penc(vm, encv), perrs(vm, errsv);
   Value self = MSELF;  // bytes|bytearray（方法表分发已保证）
-  return v_ptrv(pyl_codec_decode(vm, v_bl_data(self), v_bl_len(self), enc, errs));
+  return v_ptrv(pyl_codec_decode(vm, v_bl_data(self), v_bl_len(self),
+                                 (Str*)v_ptr(penc.get()), (Str*)v_ptr(perrs.get())));
 }
 static Value m_bl_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
@@ -3187,19 +3220,25 @@ static Value m_int_bit_length(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // int.to_bytes(length=1, byteorder='big', *, signed=False)
 static Value m_int_to_bytes(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "to_bytes() takes at most 3 arguments (%d given)", nargs - 1);
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
   Value lengthv = VAL_UNDEF, byteorderv = VAL_UNDEF, signedv = VAL_UNDEF, kv;
+  LocalPin lplen(vm, lengthv), lpbo(vm, byteorderv), lpsign(vm, signedv);
   if (nargs >= 2) lengthv = ARG(1);
   if (nargs >= 3) byteorderv = ARG(2);
-  if (kw) {
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "length"), &kv)) {
+  if (KW()) {
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "length"), &kv)) {
       if (lengthv != VAL_UNDEF) pyl_error(vm, EXC_TYPE, "to_bytes() got multiple values for argument 'length'");
       lengthv = kv;
     }
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "byteorder"), &kv)) {
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "byteorder"), &kv)) {
       if (byteorderv != VAL_UNDEF) pyl_error(vm, EXC_TYPE, "to_bytes() got multiple values for argument 'byteorder'");
       byteorderv = kv;
     }
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "signed"), &kv)) signedv = kv;
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "signed"), &kv)) signedv = kv;
   }
   int64_t length = 1;
   if (lengthv != VAL_UNDEF) {
@@ -3254,14 +3293,20 @@ static Value m_int_to_bytes(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value m_int_from_bytes(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "from_bytes() missing required argument 'bytes' (pos 1)");
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "from_bytes() takes at most 2 arguments (%d given)", nargs - 1);
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
   Value datav = ARG(1), byteorderv = VAL_UNDEF, signedv = VAL_UNDEF, kv;
+  LocalPin lpdata(vm, datav), lpbo(vm, byteorderv), lpsign(vm, signedv);
   if (nargs >= 3) byteorderv = ARG(2);
-  if (kw) {
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "byteorder"), &kv)) {
+  if (KW()) {
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "byteorder"), &kv)) {
       if (byteorderv != VAL_UNDEF) pyl_error(vm, EXC_TYPE, "from_bytes() got multiple values for argument 'byteorder'");
       byteorderv = kv;
     }
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "signed"), &kv)) signedv = kv;
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "signed"), &kv)) signedv = kv;
   }
   bool little = byteorderv != VAL_UNDEF ? int_byteorder_little(vm, byteorderv, "from_bytes") : false;
   bool signed_ = signedv != VAL_UNDEF && v_truthy_raw(signedv);

@@ -1,9 +1,9 @@
 api ok
 magic RecursionError
-meta RecursionError
+meta ok 1
 descr RecursionError
-hash RecursionError
-product RecursionError
+hash ok
+product ok
 deep 3000
 frame RecursionError
 ctx ValueError

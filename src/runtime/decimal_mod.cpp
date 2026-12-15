@@ -401,6 +401,11 @@ static Value dm_to_eng_string(VM& vm, uint32_t ab, int na, Dict* kw) {
 static Value dm_quantize(VM& vm, uint32_t ab, int na, Dict* kw) {
   Value self = dm_self(vm, ab);
   RootScope scope(vm);  // 操作数的根进作用域
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
   if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");
   DecCtx* c = nullptr;
@@ -408,8 +413,8 @@ static Value dm_quantize(VM& vm, uint32_t ab, int na, Dict* kw) {
   if (na > 2 && v_is_decctx(dm_arg(vm, ab, 2))) {
     c = dec_as_ctx(dm_arg(vm, ab, 2));  // legacy 位置 context
   } else {
-    rounding = opt_rounding(vm, ab, na, kw, 2);
-    c = opt_ctx(vm, ab, na, kw, 3);
+    rounding = opt_rounding(vm, ab, na, KW(), 2);
+    c = opt_ctx(vm, ab, na, KW(), 3);
   }
   mpd_context_t mc = dec_mpdctx(c);
   if (rounding >= 0) mc.round = (uint8_t)rounding;
@@ -422,13 +427,18 @@ static Value dm_quantize(VM& vm, uint32_t ab, int na, Dict* kw) {
 // to_integral_value(rounding=None, context=None)（无信号；rounding 缺省=ctx 舍入；legacy：位置 Context 直认）
 static Value dm_to_integral_value(VM& vm, uint32_t ab, int na, Dict* kw) {
   Value self = dm_self(vm, ab);
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
   DecCtx* c = nullptr;
   int rounding = -1;
   if (na > 1 && v_is_decctx(dm_arg(vm, ab, 1))) {
     c = dec_as_ctx(dm_arg(vm, ab, 1));
   } else {
-    rounding = opt_rounding(vm, ab, na, kw, 1);
-    c = opt_ctx(vm, ab, na, kw, 2);
+    rounding = opt_rounding(vm, ab, na, KW(), 1);
+    c = opt_ctx(vm, ab, na, KW(), 2);
   }
   mpd_context_t mc = dec_mpdctx(c);
   if (rounding >= 0) mc.round = (uint8_t)rounding;
@@ -441,13 +451,18 @@ static Value dm_to_integral_value(VM& vm, uint32_t ab, int na, Dict* kw) {
 // to_integral_exact(rounding=None, context=None)（信号 Inexact/Rounded）
 static Value dm_to_integral_exact(VM& vm, uint32_t ab, int na, Dict* kw) {
   Value self = dm_self(vm, ab);
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
   DecCtx* c = nullptr;
   int rounding = -1;
   if (na > 1 && v_is_decctx(dm_arg(vm, ab, 1))) {
     c = dec_as_ctx(dm_arg(vm, ab, 1));
   } else {
-    rounding = opt_rounding(vm, ab, na, kw, 1);
-    c = opt_ctx(vm, ab, na, kw, 2);
+    rounding = opt_rounding(vm, ab, na, KW(), 1);
+    c = opt_ctx(vm, ab, na, KW(), 2);
   }
   mpd_context_t mc = dec_mpdctx(c);
   if (rounding >= 0) mc.round = (uint8_t)rounding;
@@ -590,34 +605,36 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
   static const char* kNames[8] = {
     "prec", "rounding", "Emin", "Emax", "capitals", "clamp", "flags", "traps",
   };
-  Value vals[8];
-  for (int i = 0; i < 8; i++) vals[i] = VAL_UNDEF;
-  for (int i = 0; i < na && i < 8; i++) vals[i] = dm_arg(vm, ab, i);
-  Rooted<Dict*> pkw(vm, kw);  // 8 次查 kw：generic 键 __eq__ 可搬迁字典
-  if (kw) {
+  RootScope scope(vm);
+  RootScope::Slot vs[8];
+  for (int i = 0; i < 8; i++) vs[i] = scope.slot(VAL_UNDEF);
+  for (int i = 0; i < na && i < 8; i++) scope.set(vs[i], dm_arg(vm, ab, i));
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);  // 8 次查 kw：generic 键 __eq__ 可搬迁字典
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
+  if (KW()) {
     for (int i = 0; i < 8; i++) {
-      if (vals[i] != VAL_UNDEF) continue;
+      if (scope.get(vs[i]) != VAL_UNDEF) continue;
       Str* kn = pyl_str_c(vm, kNames[i]);
-      Dict* k = pkw.get();
-      if (!k) break;
-      dict_get_str(vm, k, kn, &vals[i]);
+      Value v;
+      if (dict_get_str(vm, KW(), kn, &v)) scope.set(vs[i], v);
     }
   }
   Value cv = dec_ctx_new_value(vm);  // 默认 preset + 全键 flags/traps
   // T_DECCTX 结构非移动：挂根保活即可，返回值不须按搬迁槽重取。
-  RootScope scope(vm);
-  scope.pin(cv);
-  PinGuard pf6(vm, vals[6]), pf7(vm, vals[7]);
-  DecCtx* c = dec_as_ctx(cv);
+  RootScope::Slot cvslot = scope.slot(cv);
+  DecCtx* c = dec_as_ctx(scope.get(cvslot));
   // 标量六字段（kNames[0..5]：prec/rounding/Emin/Emax/capitals/clamp）——校验+赋值与 setattr 同口径单一实身
   for (int i = 0; i < 6; i++) {  // nogc: 每轮只做校验赋值，本轮不产出对象
-    Value fv = vals[i];
+    Value fv = scope.get(vs[i]);
     if (fv == VAL_UNDEF || v_is_none(fv)) continue;
     dec_ctx_set_scalar(vm, c, kNames[i], fv);
   }
   // flags/traps：从给定 dict 拷入（键=信号类）
   for (int fi = 6; fi <= 7; fi++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
-    Value fv = fi == 6 ? pf6.get() : pf7.get();
+    Value fv = scope.get(vs[fi]);
     if (fv == VAL_UNDEF || v_is_none(fv)) continue;
     if (!(v_is_ptr(fv) && v_ptr(fv)->tt == T_DICT))
       pyl_error(vm, EXC_TYPE, "'%s' must be a dict (signal -> bool)", kNames[fi]);
@@ -632,7 +649,7 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
                src->entries[e].v == VAL_TRUE ? VAL_TRUE : VAL_FALSE);
     }
   }
-  return cv;
+  return scope.get(cvslot);
 }
 
 // round(d[, n])：无 n → to_integral_value(HALF_EVEN)

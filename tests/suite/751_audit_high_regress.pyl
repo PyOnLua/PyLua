@@ -1,0 +1,60 @@
+# 751 — 审核-15 HIGH 修复回归：F-06/F-07/H-06 在 747；此处覆盖 H-11 根纪律触及的
+# 函数在关键字参数/用户回调/GC 重入路径上的功能行为不退化。
+import gc
+import math
+import re
+import zlib
+from decimal import Decimal, Context, ROUND_HALF_UP
+import weakref
+
+# math / round / min / max / sum / enumerate 关键字路径
+assert math.isclose(1.0, 1.0 + 1e-12, rel_tol=1e-9, abs_tol=0.0)
+assert math.prod([1, 2, 3], start=10) == 60
+assert sum([1, 2, 3], start=10) == 16
+assert list(enumerate('ab', start=5)) == [(5, 'a'), (6, 'b')]
+assert min([3, 1, 2], key=lambda x: -x, default=0) == 3
+assert max([], default=9) == 9
+assert round(3.14159, ndigits=2) == 3.14
+assert min([], default=7) == 7
+
+# codec_args / int.to_bytes / from_bytes / memoryview
+s = 'h\u00e9llo'
+assert s.encode(encoding='utf-8', errors='strict') == b'h\xc3\xa9llo'
+assert b'h\xc3\xa9llo'.decode(encoding='utf-8', errors='strict') == s
+assert (255).to_bytes(length=2, byteorder='big', signed=False) == b'\x00\xff'
+assert int.from_bytes(b'\xff', byteorder='big', signed=True) == -1
+mv = memoryview(bytearray(b'abcd'))
+assert mv.tobytes(order='C') == b'abcd'
+assert mv.cast('B', [2, 2]).tolist() == [[97, 98], [99, 100]]
+
+# regex opt_flags/opt_int（顺序两次 kw 查询）
+assert re.findall(r'(\d+)', 'a12b34', flags=0) == ['12', '34']
+assert re.sub(r'a', 'X', 'aaa', count=2, flags=0) == 'XXa'
+assert re.split(r',', 'a,b,c', maxsplit=1, flags=0) == ['a', 'b,c']
+
+# zlib zn_compress（两次 z_opt_int）
+z = zlib.compress(b'hello' * 10, level=6, wbits=15)
+assert zlib.decompress(z, wbits=15) == b'hello' * 10
+
+# decimal opt_rounding + opt_ctx 顺序查询、Context 构造多参（vals[]）
+assert str(Decimal('1.235').quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)) == '1.24'
+c = Context(prec=12, rounding=ROUND_HALF_UP, Emin=-999, Emax=999, capitals=1, clamp=0)
+assert c.prec == 12 and c.Emin == -999 and c.Emax == 999
+assert str(Decimal('1.235').to_integral_value(rounding=ROUND_HALF_UP)) == '1'
+
+# weakref.ref 关键字回调 + 用户 __str__ 回调内 GC（H-10 相邻脚本路径）
+seen = []
+class Obj:
+    pass
+o = Obj()
+r = weakref.ref(o, callback=lambda x: seen.append('gone'))
+del o
+gc.collect()
+assert seen == ['gone']
+
+class S:
+    def __str__(self):
+        gc.collect()
+        return 'strval'
+assert str(S()) == 'strval'
+print('ok')

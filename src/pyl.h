@@ -1224,7 +1224,7 @@ void    find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,
 int64_t arg_maxsplit(VM& vm, uint32_t args_base, int nargs, int which);
 // encode/decode 公共取参：encoding/errors 位置 + kw 双通道（methods.cpp；str/u32str/bytes 共用）
 void    codec_args(VM& vm, uint32_t args_base, int nargs, Dict* kw,
-                   Str* self_name, Str** enc, Str** errs);
+                   Str* self_name, Value* enc, Value* errs);
 inline uint32_t str_hash(const char* p, uint32_t n) {
   uint64_t h = 1469598103934665603ull;
   for (uint32_t i = 0; i < n; i++) { h ^= (uint8_t)p[i]; h *= 1099511628211ull; }
@@ -1489,6 +1489,8 @@ bool  pyl_thread_shared_map_del(VM& vm, Value block, Value key);
 bool  pyl_thread_shared_map_contains(VM& vm, Value block, Value key);
 
 uint64_t pyl_hash(VM& vm, Value v);
+// object.__hash__ 的身份哈希：指针对象取稳定身份号，立即数走纯值哈希；不经过 __hash__ 分派。
+uint64_t pyl_identity_hash(VM& vm, Value v);
 // ============ B 轨写回：重入调用族的结果写回收进被调函数 ============
 // 背景：元方法/property/__iter__ 等用户代码重入可触发 stack_grow 搬栈——调用方的缓存 base（解释器循环唯一内部指针）跨调用即陈旧。
 #define PYL_NO_SLOT 0xFFFFFFFFu

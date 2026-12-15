@@ -736,8 +736,10 @@ static Value m_u32_format(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return v_ptrv(pyl_u32str_from_str(vm, r));
 }
 static Value m_u32_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
-  Str *enc, *errs;
-  codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "encode"), &enc, &errs);
+  Value encv, errsv;
+  codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "encode"), &encv, &errsv);
+  PinGuard penc(vm, encv), perrs(vm, errsv);
+  Str* enc = (Str*)v_ptr(penc.get());
   U32Str* u = as_u32(vm, MSELF, "encode");
   if (pyl_codec_is_utf8(enc)) {
     // 编码名归一为 UTF-8：码点直写 bytes，省掉"先 to_str 再整串拷贝"的中间 Str
@@ -750,7 +752,8 @@ static Value m_u32_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     return v_ptrv(b);
   }
   Str* s = pyl_u32str_to_str(vm, u);
-  return v_ptrv(pyl_codec_encode(vm, s, enc, errs));
+  return v_ptrv(pyl_codec_encode(vm, s, (Str*)v_ptr(penc.get()),
+                                 (Str*)v_ptr(perrs.get())));
 }
 
 // 扩展方法：文本的 UTF-8 字节数（len() 给码点数；u32str 侧现算，不缓存）

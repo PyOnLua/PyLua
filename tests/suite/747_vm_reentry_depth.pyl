@@ -20,17 +20,15 @@ try:
 except RecursionError:
     print("magic RecursionError")
 
-# 3) 元类 __getattribute__ 无限递归
+# 3) 元类 __getattribute__ 委托 object.__getattribute__（F-06）：绕过元类钩子，不再无限递归
 class Meta(type):
     def __getattribute__(cls, name):
         return object.__getattribute__(cls, name)
 class Guarded(metaclass=Meta):
     x = 1
-try:
-    Guarded.x
-    print("meta no-exc")
-except RecursionError:
-    print("meta RecursionError")
+assert Guarded.x == 1
+assert object.__getattribute__(Guarded, 'x') == 1
+print("meta ok", Guarded.x)
 
 # 4) 描述符 __get__ 自递归
 class Desc:
@@ -45,22 +43,40 @@ try:
 except RecursionError:
     print("descr RecursionError")
 
-# 5) object.__hash__ 递归分派
+# 5) object.__hash__（H-06）：身份哈希，不再回派用户 __hash__
 class H:
     def __hash__(self):
         return object.__hash__(self)
-try:
-    hash(H())
-    print("hash no-exc")
-except RecursionError:
-    print("hash RecursionError")
+h = H()
+assert isinstance(hash(h), int)
+assert isinstance(object.__hash__(h), int)
+class Plain:
+    pass
+p = Plain()
+assert hash(p) == object.__hash__(p)
+class HUser:
+    def __hash__(self):
+        return 77
+assert isinstance(hash(HUser()), int) and hash(HUser()) != 0
+class HBoom:
+    def __hash__(self):
+        raise RuntimeError('must not dispatch')
+assert isinstance(object.__hash__(HBoom()), int)
+print("hash ok")
 
-# 6) 递归生成器链（itertools.product 多因子）——VM 栈溢出守卫转 RecursionError
-try:
-    next(itertools.product([0, 1], repeat=1100))
-    print("product no-exc")
-except RecursionError:
-    print("product RecursionError")
+# 6) itertools.product 多因子（F-07）：迭代里程表，不得栈溢出
+r = next(itertools.product([0, 1], repeat=1100))
+assert len(r) == 1100 and r[0] == 0 and r[-1] == 0
+assert next(itertools.product([0, 1], repeat=1100))[-1] == 0
+r2 = next(itertools.product(*([[0]] * 1050)))
+assert len(r2) == 1050
+if list(itertools.product([1, 2], [3, 4])) != [(1, 3), (1, 4), (2, 3), (2, 4)]:
+    raise AssertionError('product cartesian mismatch')
+if list(itertools.product([1, 2], repeat=0)) != [()]:
+    raise AssertionError('product repeat=0 mismatch')
+if list(itertools.product([1, 2], [])) != []:
+    raise AssertionError('product empty pool mismatch')
+print("product ok")
 
 # 7) 深纯 Python 递归 <= 帧硬上限可完成；超限抛 RecursionError
 def count(n):

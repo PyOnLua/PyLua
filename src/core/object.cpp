@@ -2257,6 +2257,13 @@ static inline CmpDepthGuard cmp_depth_enter(VM& vm) {
 }
 
 // 备注键的哈希（实例 / 元组 / frozenset / decimal——可能跑用户代码）
+// object.__hash__ 槽入口：身份哈希（CPython PyObject_GenericHash 同型），绝不回派用户 __hash__。
+uint64_t pyl_identity_hash(VM& vm, Value v) {
+  PYL_APICHECK_VALUE(vm, v, "pyl_identity_hash");
+  if (!v_is_ptr(v)) return hash_plain(vm, v);
+  return mix64(gc_obj_uid(vm, v_ptr(v)));
+}
+
 uint64_t pyl_hash(VM& vm, Value v) {
   PYL_APICHECK_VALUE(vm, v, "pyl_hash");
   if (!v_is_ptr(v)) return hash_plain(vm, v);
@@ -4878,10 +4885,12 @@ static Value pyl_getattr_impl(VM& vm, Value obj, Str* name, bool use_getattr, bo
       if (str_eq(name, pyl_str_c(vm, "itemsize"))) return pyl_int(vm, arr_itemsize(a));
     }
     if (o->tt == T_TYPE) {
-      // 元类覆盖了 __getattribute__：以它为准（CPython：C.x 调 type(C).__getattribute__(C, x)）
+      // 元类覆盖了 __getattribute__：以它为准（CPython：C.x 调 type(C).__getattribute__(C, x)）。
+      // object.__getattribute__(C, x) 是默认查找语义（use_getattribute=false），必须绕过元类钩子；
+      // 否则元类钩子内调 object.__getattribute__ 会再次进入钩子形成无限递归（F-06）。
       Type* t = (Type*)o;
       Type* mt = t->meta ? t->meta : vm.prim_types[PK_TYPE];
-      if (mt != vm.prim_types[PK_TYPE]) {
+      if (use_getattribute && mt != vm.prim_types[PK_TYPE]) {
         Value gf = type_find_attr(vm, mt, pyl_str_c(vm, "__getattribute__"));
         if (v_is_ptr(gf) && v_ptr(gf)->tt == T_FUNCTION) {
           Value gargs[2] = {obj, v_ptrv(name)};

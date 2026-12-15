@@ -367,12 +367,17 @@ static Value mm_ulp(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value mm_isclose(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NA2();
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
   double x = argd(vm, args_base, 0), y = argd(vm, args_base, 1);
   double rel = 1e-09, abst = 0.0;
   if (nargs >= 3) rel = argd(vm, args_base, 2);
   if (nargs >= 4) abst = argd(vm, args_base, 3);
-  mm_kw_double(vm, kw, "rel_tol", &rel);
-  mm_kw_double(vm, kw, "abs_tol", &abst);
+  if (KW()) mm_kw_double(vm, KW(), "rel_tol", &rel);
+  if (KW()) mm_kw_double(vm, KW(), "abs_tol", &abst);
   if (rel < 0.0 || abst < 0.0) pyl_error(vm, EXC_VALUE, "tolerances must be non-negative");
   if (x == y) return VAL_TRUE;
   if (std::isinf(x) || std::isinf(y)) return VAL_FALSE;
@@ -442,11 +447,17 @@ static Value mm_fsum(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value mm_prod(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NA1();
+  RootScope scope(vm);
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
+  RootScope::Slot sacc = scope.slot(VAL_NONE);
   Value start = pyl_int(vm, 1);
   if (nargs >= 2) start = ARG(1);
-  else mm_kw_value(vm, kw, "start", &start);
-  RootScope scope(vm);
-  RootScope::Slot sacc = scope.slot(start);  // 先钉：getiter 可跑 __iter__（搬迁 GC）
+  else if (KW()) mm_kw_value(vm, KW(), "start", &start);
+  scope.set(sacc, start);  // 先钉：getiter 可跑 __iter__（搬迁 GC）
   RootScope::Slot sit = scope.slot(pyl_getiter(vm, ARG(0)));
   Value v;
   while (true) {
@@ -1027,15 +1038,19 @@ void pyl_set_argv(VM& vm, int argc, char** argv) {
 static Value wk_ref(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NA1();
   Value target = ARG(0);
+  LocalPin lptarget(vm, target);  // kw 查询可重入搬迁目标
   if (!v_is_ptr(target))
     pyl_error(vm, EXC_TYPE, "cannot create weak reference to '%s' object",
               pyl_type_name(vm, target));
   // kw 解析（"callback" 键查找）放在 w 创建之前：w 从分配到挂链之间只填字段，不穿插分配
   Value cb = VAL_NONE;
+  LocalPin lpcb(vm, cb);
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
   if (nargs >= 2 && !v_is_none(ARG(1))) cb = ARG(1);
-  if (kw) {
+  if (v_is_ptr(pkw.get()) && v_ptr(pkw.get())->tt == T_DICT) {
+    Dict* kwc = (Dict*)v_ptr(pkw.get());
     Value k;
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "callback"), &k) && !v_is_none(k))
+    if (dict_get_str(vm, kwc, pyl_str_c(vm, "callback"), &k) && !v_is_none(k))
       cb = k;
   }
   WeakRef* w = (WeakRef*)gc_alloc(vm, T_WEAKREF, sizeof(WeakRef));
@@ -2728,6 +2743,11 @@ static Value os_rename(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // ---------------- os：Phase A 文件系统/熵源面 ----------------
 static Value os_makedirs(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NA1();
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
   Str* pdir = arg_str(vm, args_base, 0, "makedirs");
   int64_t mode = 0777;
   bool exist_ok = false;
@@ -2736,13 +2756,13 @@ static Value os_makedirs(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       pyl_error(vm, EXC_TYPE, "makedirs: mode must be int, not %s", pyl_type_name(vm, ARG(1)));
   }
   if (nargs >= 3) exist_ok = v_truthy_raw(ARG(2));
-  if (kw) {
+  if (KW()) {
     Value kv;
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "mode"), &kv) && !v_is_none(kv)) {
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "mode"), &kv) && !v_is_none(kv)) {
       if (!v_as_int64(vm, kv, &mode))
         pyl_error(vm, EXC_TYPE, "makedirs: mode must be int, not %s", pyl_type_name(vm, kv));
     }
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "exist_ok"), &kv)) exist_ok = v_truthy_raw(kv);
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "exist_ok"), &kv)) exist_ok = v_truthy_raw(kv);
   }
 #ifdef _WIN32
   fs::path fp(path_wide(pdir));

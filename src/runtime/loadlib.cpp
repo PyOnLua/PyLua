@@ -34,6 +34,16 @@ inline VM& as_vm(pyl_vm* v) { return *(VM*)(void*)v; }
 static inline Value hval(VM& vm, pyl_value h);
 static inline pyl_value hret(VM& vm, Value v);
 
+// H-12：ABI 槽调用脚本期间的 ext_self 保存/恢复（异常展开也恢复）。
+struct ExtSelfGuard {
+  VM& vm;
+  PluginObj* save;
+  explicit ExtSelfGuard(VM& v) : vm(v), save(v.ext_self) {}
+  ~ExtSelfGuard() { vm.ext_self = save; }
+  ExtSelfGuard(const ExtSelfGuard&) = delete;
+  ExtSelfGuard& operator=(const ExtSelfGuard&) = delete;
+};
+
 // ---- trampoline：T_NATIVE.fn 壳 → 插件 pyl_cfun_t ----
 Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // P0：插件回调桥入口深度守卫（在保存/改写 ext_* 帧上下文之前检查；异常时无半改状态）。
@@ -70,6 +80,8 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // 边界 B：C 帧已正常返回；若 C 侧只挂起而未抛，这里重抛。
   if (vm.err_pending) throw PylThrown{};
   r = hval(vm, rh);
+  // H-13：返回句柄陈旧时 hval 只登记 pending 并给 None——不得当作成功值返回，转抛到本层 catch。
+  if (vm.err_pending) throw PylThrown{};
   } catch (const PylThrown&) {
     pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
     abi_frame_release(vm, abi_base);
@@ -172,22 +184,27 @@ static Native* make_thunk(VM& vm, NativeFn fn) {
 // 保护执行 thunk(a[0..n])：rc=0 out=结果
 static void abi_oom_pending(VM& vm);  // 定义在构造段；prot_call 需要 ABI 边界收口
 static pyl_value prot_call(VM& vm, NativeFn thunk, const Value* a, int n, int* rc) {
-  if (n < 0 || n > 3) {
-    *rc = 1;
-    return pyl_make_exc(vm, EXC_RUNTIME, "ext api: too many protected-call arguments");
-  }
-  Native* t = make_thunk(vm, thunk);
-  Value out;
-  PluginObj* saved_self = vm.ext_self;  // 保护调用只是探测失败：不得废掉外层插件帧的 self
+  *rc = 1;
   try {
-    *rc = pyl_pcall(vm, v_ptrv(t), (Value*)a, (uint32_t)n, &out);
+    if (n < 0 || n > 3)
+      return pyl_make_exc(vm, EXC_RUNTIME, "ext api: too many protected-call arguments");
+    Native* t = make_thunk(vm, thunk);
+    Value out = VAL_NONE;
+    ExtSelfGuard esg(vm);  // 保护调用只是探测失败/重入：不得废掉外层插件帧的 self
+    try {
+      *rc = pyl_pcall(vm, v_ptrv(t), (Value*)a, (uint32_t)n, &out);
+    } catch (...) {
+      abi_oom_pending(vm);
+      *rc = 1;
+      out = VAL_NONE;
+    }
+    return out;
   } catch (...) {
+    // 构造 thunk/错误对象本身的异常也不得穿过 C ABI 边界（H-07）。
     abi_oom_pending(vm);
     *rc = 1;
-    out = VAL_NONE;
+    return vm.err_pending ? vm.err : VAL_NONE;  // 内部契约返回原始 Value（由调用方 api_ret）
   }
-  vm.ext_self = saved_self;
-  return out;
 }
 
 // ================= pyl_ApiV1 实现 =================
@@ -453,6 +470,7 @@ static pyl_value x_new_object(pyl_vm* v, const pyl_obj_hooks* hooks, void* self)
     abi_slot_error(vm, EXC_VALUE, "new_object: bad hooks table");
     return PYL_UNDEF;
   }
+  ExtSelfGuard esg(vm);
   try {
   PluginObj* po = (PluginObj*)gc_alloc(vm, T_PLUGIN, sizeof(PluginObj));
   po->hooks = hooks;
@@ -570,60 +588,92 @@ static void x_barrier(pyl_vm* v, pyl_value val) {
 static pyl_value x_getiter(pyl_vm* v, pyl_value val, int* err) {
   VM& vm = as_vm(v);
   if (err) *err = 0;
-  int rc;
-  Value x = hval(vm, val);
-  Value out = prot_call(vm, t_getiter, &x, 1, &rc);
-  if (rc) {
-    if (err) *err = 1;  // 不可迭代 / __iter__ 抛错：统一按探测失败（同 trygetitem 全吞语义）
+  try {
+    int rc;
+    Value x = hval(vm, val);
+    Value out = prot_call(vm, t_getiter, &x, 1, &rc);
+    if (rc) {
+      if (err) *err = 1;  // 不可迭代 / __iter__ 抛错：统一按探测失败（同 trygetitem 全吞语义）
+      return PYL_NONE;
+    }
+    return api_ret(vm, out);
+  } catch (...) {
+    if (!vm.err_pending) abi_oom_pending(vm);
+    if (err) *err = 1;
     return PYL_NONE;
   }
-  return api_ret(vm, out);
 }
 static int x_iternext(pyl_vm* v, pyl_value it, pyl_value* out, int* err) {
   VM& vm = as_vm(v);
   if (err) *err = 0;
   if (!out) { if (err) *err = 1; return -1; }
-  int rc;
-  Value itv = hval(vm, it);
-  Value r = prot_call(vm, t_iternext, &itv, 1, &rc);
-  if (rc) {
-    *out = api_ret(vm, r);  // 异常对象
+  try {
+    int rc;
+    Value itv = hval(vm, it);
+    Value r = prot_call(vm, t_iternext, &itv, 1, &rc);
+    if (rc) {
+      *out = api_ret(vm, r);  // 异常对象
+      if (err) *err = 1;
+      return -1;
+    }
+    if (r == VAL_UNDEF) {  // 耗尽
+      *out = PYL_NONE;
+      return 0;
+    }
+    *out = api_ret(vm, r);
+    return 1;
+  } catch (...) {
+    if (!vm.err_pending) abi_oom_pending(vm);
+    *out = PYL_NONE;
     if (err) *err = 1;
     return -1;
   }
-  if (r == VAL_UNDEF) {  // 耗尽
-    *out = PYL_NONE;
-    return 0;
-  }
-  *out = api_ret(vm, r);
-  return 1;
 }
 
 // ---- v6：asyncio 事件桥 ----
 static int x_aio_watch(pyl_vm* v, void* owner, int fd, uint32_t mask, int64_t token,
                        uint32_t flags) {
-  return pyl_aio_watch(as_vm(v), owner, fd, mask, token, flags);
+  VM& vm = as_vm(v);
+  try { return pyl_aio_watch(vm, owner, fd, mask, token, flags); }
+  catch (...) { abi_oom_pending(vm); return -1; }
 }
 static int x_aio_watch_cb(pyl_vm* v, void* owner, int fd, uint32_t mask, int64_t token,
                           uint32_t flags, pyl_cfun_t fn, void* user) {
   VM& vm = as_vm(v);
-  PluginObj* owner_obj = (vm.ext_self && owner && vm.ext_self->self == owner) ? vm.ext_self : nullptr;
-  return pyl_aio_watch_cb(vm, owner, fd, mask, token, flags, fn, user, owner_obj);
+  try {
+    PluginObj* owner_obj =
+        (vm.ext_self && owner && vm.ext_self->self == owner) ? vm.ext_self : nullptr;
+    return pyl_aio_watch_cb(vm, owner, fd, mask, token, flags, fn, user, owner_obj);
+  } catch (...) { abi_oom_pending(vm); return -1; }
 }
 static int x_aio_unwatch(pyl_vm* v, void* owner, int fd, uint32_t mask, int64_t token) {
-  return pyl_aio_unwatch(as_vm(v), owner, fd, mask, token);
+  VM& vm = as_vm(v);
+  try { return pyl_aio_unwatch(vm, owner, fd, mask, token); }
+  catch (...) { abi_oom_pending(vm); return -1; }
 }
-static void* x_aio_warm(pyl_vm* v) { return pyl_aio_warm(as_vm(v)); }
-static int x_aio_wake(void* h) { return pyl_aio_wake(h) ? 1 : 0; }
+static void* x_aio_warm(pyl_vm* v) {
+  VM& vm = as_vm(v);
+  try { return pyl_aio_warm(vm); }
+  catch (...) { abi_oom_pending(vm); return nullptr; }
+}
+static int x_aio_wake(void* h) {
+  try { return pyl_aio_wake(h) ? 1 : 0; }
+  catch (...) { return 0; }
+}
 static void x_aio_wake_ref(void* h) { pyl_aio_wake_ref(h); }
 static void x_aio_wake_unref(void* h) { pyl_aio_wake_unref(h); }
 static int x_aio_post(void* h, void* owner, pyl_cfun_t fn, void* user, pyl_value payload,
                       uint32_t flags) {
-  return pyl_aio_post(h, owner, fn, user, payload, flags);
+  try { return pyl_aio_post(h, owner, fn, user, payload, flags); }
+  catch (...) { return 0; }
 }
 static int x_aio_running(pyl_vm* v) { return pyl_aio_running(as_vm(v)); }
 // v7：插件长循环显式 safepoint 轮询
-static void x_gc_poll(pyl_vm* v) { pyl_gc_poll(as_vm(v)); }
+static void x_gc_poll(pyl_vm* v) {
+  VM& vm = as_vm(v);
+  try { pyl_gc_poll(vm); }
+  catch (...) { abi_oom_pending(vm); }
+}
 
 // ---- v6：通用 8 槽 ----
 static pyl_value x_self_value(pyl_vm* v) {
@@ -662,50 +712,57 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
   VM& vm = as_vm(v);
   if (err) *err = 0;
   if (n < 0 || (n && !args)) { if (err) *err = 1; return PYL_NONE; }
-  Dict* kw = nullptr;
-  Value kwv = hval(vm, kwdict);
-  // 必须先于 entry_roots_n 快照构造：落点恢复水位后，守卫槽仍在有效区间内。
-  PinGuard pkw(vm, kwv);
-  // kwdict 校验必须放在 vm.recover = &jb 之前：早期 return 若跳过 saved 恢复，
-  // vm.recover 会悬垂指向本函数已销毁的栈上 jmp_buf。
-  if (kwdict != PYL_NONE) {
-    if (!v_is_ptr(kwv) || v_ptr(kwv)->tt != T_DICT) { if (err) *err = 1; return PYL_NONE; }
-    kw = (Dict*)v_ptr(kwv);
-  }
-
-  jmp_buf jb;
-  jmp_buf* volatile saved = vm.recover;
-  Coroutine* volatile co0 = vm.co;
-  CallInfo* volatile ci0 = vm.co->ci;
-  uint32_t volatile top0 = vm.co->stack_top;
-  uint32_t volatile entry_roots_n = vm.co->roots_n;
-  uint32_t volatile pause_d0 = vm.pause_n;
-  uint32_t volatile localpin_n0 = vm.local_pin_n;
-  PluginObj* saved_self = vm.ext_self;  // 失败/成功都恢复：探测式 pcall 不属于被抛弃帧
-  vm.recover = &jb;  // owner 令牌（仅地址比较）
+  ExtSelfGuard esg(vm);  // 失败/成功都恢复：探测式 pcall 不属于被抛弃帧
+  // H-08：PinGuard/hval 自身也可能 OOM 抛错（gc_pin 扩容），整个槽最外层纳入异常边界。
   try {
-  std::vector<Value> av((size_t)(n > 0 ? n : 0));
-  CxxGuard<std::vector<Value>> gav(vm, &av);
-  for (int i = 0; i < n; i++) av[(size_t)i] = hval(vm, args[i]);
-  Value fnv = hval(vm, fn);
-  kw = v_is_ptr(pkw.get()) ? (Dict*)v_ptr(pkw.get()) : nullptr;
-  Value out = pyl_call_kw(vm, fnv, n ? av.data() : nullptr, (uint32_t)n, kw);
-  if (vm.err_pending) throw PylThrown{};  // 错误码版 raise：非抛出投递在边界统一转抛
-  vm.recover = saved;
-  vm.ext_self = saved_self;
-  return api_ret(vm, out);
-  } catch (const PylThrown&) {
-    // PinGuard/CxxGuard 已在栈展开时析构；落点只收口 VM 状态。
-    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
-    vm.ext_self = saved_self;
-    Value e = vm.err;
-    vm.err_pending = 0;
-    if (err) *err = 1;
-    return api_ret(vm, e);
+    Dict* kw = nullptr;
+    Value kwv = hval(vm, kwdict);
+    if (vm.err_pending) { if (err) *err = 1; return PYL_NONE; }
+    // 必须先于 entry_roots_n 快照构造：落点恢复水位后，守卫槽仍在有效区间内。
+    PinGuard pkw(vm, kwv);
+    // kwdict 校验必须放在 vm.recover = &jb 之前：早期 return 若跳过 saved 恢复，
+    // vm.recover 会悬垂指向本函数已销毁的栈上 jmp_buf。
+    if (kwdict != PYL_NONE) {
+      if (!v_is_ptr(kwv) || v_ptr(kwv)->tt != T_DICT) { if (err) *err = 1; return PYL_NONE; }
+      kw = (Dict*)v_ptr(kwv);
+    }
+
+    jmp_buf jb;
+    jmp_buf* volatile saved = vm.recover;
+    Coroutine* volatile co0 = vm.co;
+    CallInfo* volatile ci0 = vm.co->ci;
+    uint32_t volatile top0 = vm.co->stack_top;
+    uint32_t volatile entry_roots_n = vm.co->roots_n;
+    uint32_t volatile pause_d0 = vm.pause_n;
+    uint32_t volatile localpin_n0 = vm.local_pin_n;
+    vm.recover = &jb;  // owner 令牌（仅地址比较）
+    try {
+      std::vector<Value> av((size_t)(n > 0 ? n : 0));
+      CxxGuard<std::vector<Value>> gav(vm, &av);
+      for (int i = 0; i < n; i++) av[(size_t)i] = hval(vm, args[i]);
+      Value fnv = hval(vm, fn);
+      if (vm.err_pending) throw PylThrown{};
+      kw = v_is_ptr(pkw.get()) ? (Dict*)v_ptr(pkw.get()) : nullptr;
+      Value out = pyl_call_kw(vm, fnv, n ? av.data() : nullptr, (uint32_t)n, kw);
+      if (vm.err_pending) throw PylThrown{};  // 错误码版 raise：非抛出投递在边界统一转抛
+      vm.recover = saved;
+      return api_ret(vm, out);
+    } catch (const PylThrown&) {
+      // PinGuard/CxxGuard 已在栈展开时析构；落点只收口 VM 状态。
+      pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+      vm.err_pending = 0;
+      Value e = vm.err;
+      if (err) *err = 1;
+      return api_ret(vm, e);
+    } catch (...) {
+      // bad_alloc/外来异常同样不得穿过 C ABI；先收口 VM/根/帧水位，再转 MemoryError。
+      pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+      if (!vm.err_pending) abi_oom_pending(vm);
+      if (err) *err = 1;
+      return api_ret(vm, vm.err);
+    }
   } catch (...) {
-    // bad_alloc/外来异常同样不得穿过 C ABI；先收口 VM/根/帧水位，再转 MemoryError。
-    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
-    vm.ext_self = saved_self;
+    // 外层：kw 解码/PinGuard 构造（gc_pin 扩容 OOM）等前置段失败；vm.recover 尚未改写。
     if (!vm.err_pending) abi_oom_pending(vm);
     if (err) *err = 1;
     return api_ret(vm, vm.err);
@@ -758,9 +815,12 @@ static int x_isinstance(pyl_vm* v, pyl_value val, pyl_value cls, int* err) {
     }
     Value args[2] = {hval(vm, val), hval(vm, cls)};
     Value out;
-    if (pyl_pcall(vm, fn, args, 2, &out)) {  // 0 ok / 1 err
-      if (err) *err = 1;
-      return -1;
+    {
+      ExtSelfGuard esg(vm);
+      if (pyl_pcall(vm, fn, args, 2, &out)) {  // 0 ok / 1 err
+        if (err) *err = 1;
+        return -1;
+      }
     }
     return out == VAL_TRUE ? 1 : 0;
   } catch (...) {
@@ -895,12 +955,18 @@ static int x_setattr(pyl_vm* v, pyl_value obj, const char* name, pyl_value val,
 static int x_setitem(pyl_vm* v, pyl_value obj, pyl_value key, pyl_value val,
                      int* err) {
   VM& vm = as_vm(v);
-  Value a[3] = {hval(vm, obj), hval(vm, key), hval(vm, val)};
-  int rc;
-  Value out = prot_call(vm, t_setitem, a, 3, &rc);
-  if (err) *err = rc;
-  (void)out;
-  return rc ? -1 : 0;
+  try {
+    Value a[3] = {hval(vm, obj), hval(vm, key), hval(vm, val)};
+    int rc;
+    Value out = prot_call(vm, t_setitem, a, 3, &rc);
+    if (err) *err = rc;
+    (void)out;
+    return rc ? -1 : 0;
+  } catch (...) {
+    if (!vm.err_pending) abi_oom_pending(vm);
+    if (err) *err = 1;
+    return -1;
+  }
 }
 
 // —— 读侧（指针有效期至下次 api 调用）
@@ -915,23 +981,29 @@ static const char* x_str_data(pyl_vm* v, pyl_value val, size_t* n) {
 }
 static const void* x_bytes_data(pyl_vm* v, pyl_value val, size_t* n) {
   VM& vm = as_vm(v);
-  Value x = hval(vm, val);
-  if (n) *n = 0;
-  if (v_is_byteslike(x)) {
-    if (n) *n = v_bl_len(x);
-    return v_bl_data(x);
+  try {
+    Value x = hval(vm, val);
+    if (n) *n = 0;
+    if (v_is_byteslike(x)) {
+      if (n) *n = v_bl_len(x);
+      return v_bl_data(x);
+    }
+    // memoryview 轮：视图同收。
+    if (v_is_memview(x)) {
+      MemView* m = (MemView*)v_ptr(x);
+      if (m->released || !(m->contig & 1)) return nullptr;  // 契约：出错返回 nullptr，不得让异常从插件 C 帧展开（C 帧无 EH 表）
+      const uint8_t* p = nullptr;  // R12
+      uint32_t ln;
+      if (!pyl_buffer_view(vm, x, &p, &ln)) return nullptr;
+      if (n) *n = ln;
+      return p;
+    }
+    return nullptr;
+  } catch (...) {
+    if (n) *n = 0;
+    if (!vm.err_pending) abi_oom_pending(vm);
+    return nullptr;
   }
-  // memoryview 轮：视图同收。
-  if (v_is_memview(x)) {
-    MemView* m = (MemView*)v_ptr(x);
-    if (m->released || !(m->contig & 1)) return nullptr;  // 契约：出错返回 nullptr，不得让异常从插件 C 帧展开（C 帧无 EH 表）
-    const uint8_t* p = nullptr;  // R12
-    uint32_t ln;
-    if (!pyl_buffer_view(vm, x, &p, &ln)) return nullptr;
-    if (n) *n = ln;
-    return p;
-  }
-  return nullptr;
 }
 static int64_t x_as_int(pyl_vm* v, pyl_value val, int* ok) {
   VM& vm = as_vm(v);
@@ -1005,35 +1077,52 @@ static pyl_value x_getattr(pyl_vm* v, pyl_value obj, const char* name, int* err)
 static pyl_value x_getitem(pyl_vm* v, pyl_value obj, pyl_value key, int* err) {
   VM& vm = as_vm(v);
   if (err) *err = 0;
-  Value a[2] = {hval(vm, obj), hval(vm, key)};
-  int rc;
-  pyl_value out = prot_call(vm, t_getitem, a, 2, &rc);
-  if (rc && err) *err = 1;
-  return api_ret(vm, out);
+  try {
+    Value a[2] = {hval(vm, obj), hval(vm, key)};
+    int rc;
+    pyl_value out = prot_call(vm, t_getitem, a, 2, &rc);
+    if (rc && err) *err = 1;
+    return api_ret(vm, out);
+  } catch (...) {
+    if (!vm.err_pending) abi_oom_pending(vm);
+    if (err) *err = 1;
+    return PYL_UNDEF;
+  }
 }
 
 // —— 调用与抛错
 static pyl_value x_pcall(pyl_vm* v, pyl_value fn, const pyl_value* args, int n,
                          int* err) {
   VM& vm = as_vm(v);
+  if (err) *err = 0;
   if (n < 0 || n > 4096) { if (err) *err = 1; return PYL_NONE; }
   if (n && !args) { if (err) *err = 1; return PYL_NONE; }
-  std::vector<Value> av((size_t)n);
-  CxxGuard<std::vector<Value>> gav(vm, &av);
-  for (int i = 0; i < n; i++) av[(size_t)i] = hval(vm, args[i]);
-  Value f = hval(vm, fn);
-  Value out;
-  PluginObj* saved_self = vm.ext_self;
-  int rc = 1;
+  ExtSelfGuard esg(vm);
   try {
-    rc = pyl_pcall(vm, f, n ? av.data() : nullptr, (uint32_t)n, &out);
+    std::vector<Value> av((size_t)n);
+    CxxGuard<std::vector<Value>> gav(vm, &av);
+    for (int i = 0; i < n; i++) av[(size_t)i] = hval(vm, args[i]);
+    Value f = hval(vm, fn);
+    if (vm.err_pending) {
+      if (err) *err = 1;
+      return api_ret(vm, vm.err);
+    }
+    Value out;
+    int rc = 1;
+    try {
+      rc = pyl_pcall(vm, f, n ? av.data() : nullptr, (uint32_t)n, &out);
+    } catch (...) {
+      abi_oom_pending(vm);
+      out = VAL_NONE;
+    }
+    if (err) *err = rc;
+    return api_ret(vm, out);
   } catch (...) {
-    abi_oom_pending(vm);
-    out = VAL_NONE;
+    // H-07：vector 分配/hval 异常也不得穿过 C ABI。
+    if (!vm.err_pending) abi_oom_pending(vm);
+    if (err) *err = 1;
+    return api_ret(vm, vm.err);
   }
-  vm.ext_self = saved_self;
-  if (err) *err = rc;
-  return api_ret(vm, out);
 }
 // v3：受保护原生调用。fn 是插件侧 C 回调，整段运行在 pyl_pcall_native 的 catch 落点内，
 // 使 new_*/list_push/getitem 等可能 OOM 异常的调用不会穿透外部 C/libffi 栈帧。
@@ -1189,7 +1278,10 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   pyl_value rh = hk->call(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, args_base, nargs,
                           (pyl_kw*)kw, po->self);
   if (vm.err_pending) throw PylThrown{};
-  r = hval(vm, rh);  } catch (const PylThrown&) {
+  r = hval(vm, rh);
+  // H-13：陈旧句柄在 hval 中只登记 pending——必须转抛，不能以 None 成功返回。
+  if (vm.err_pending) throw PylThrown{};
+  } catch (const PylThrown&) {
     pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;
