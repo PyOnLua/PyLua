@@ -383,6 +383,15 @@ class ZipFile:
             raise ValueError('Empty filename.')
         if not arcname:
             return base
+        # 已存在的路径分量若是指向 base 外的符号链接/junction，拒绝写出（防越界写）
+        base_real = os.path.normcase(os.path.realpath(base))
+        cur = base
+        for _part in arcname.split('/'):
+            cur = os.path.join(cur, _part)
+            if os.path.islink(cur):
+                rp = os.path.normcase(os.path.realpath(cur))
+                if not (rp == base_real or rp.startswith(base_real + os.sep)):
+                    raise ValueError('Attempted path traversal via symlink: %s' % info.filename)
         target = os.path.join(base, arcname.replace('/', os.sep))
         if info.is_dir():
             _makedirs(target)

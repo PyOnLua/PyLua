@@ -333,9 +333,14 @@ class TimedRotatingFileHandler(FileHandler):
         self.backupCount = backupCount
         self.utc = utc
         self.atTime = atTime
-        seconds = {'S': 1, 'M': 60, 'H': 3600, 'D': 86400, 'W': 604800}.get(self.when)
-        if seconds is None and not self.when.startswith('W') and self.when != 'MIDNIGHT':
-            raise ValueError('Invalid rollover interval specified: %s' % (when,))
+        if self.when.startswith('W'):
+            if len(self.when) != 2 or self.when[1] not in '0123456':
+                raise ValueError('Invalid rollover interval specified: %s' % (when,))
+            seconds = 604800
+        else:
+            seconds = {'S': 1, 'M': 60, 'H': 3600, 'D': 86400}.get(self.when)
+            if seconds is None and self.when != 'MIDNIGHT':
+                raise ValueError('Invalid rollover interval specified: %s' % (when,))
         self._interval = seconds if seconds is not None else 86400
         self.rolloverAt = self._compute_next(time.time())
 
@@ -343,7 +348,14 @@ class TimedRotatingFileHandler(FileHandler):
         if self.when == 'MIDNIGHT':
             return (int(now) // 86400 + 1) * 86400
         if self.when.startswith('W'):
-            return int(now) + self._interval
+            now_i = int(now)
+            t = time.gmtime(now_i) if self.utc else time.localtime(now_i)
+            target = int(self.when[1])  # W0=Monday .. W6=Sunday (logging 口径)
+            days = (target - t.tm_wday) % 7
+            if days == 0:
+                days = 7
+            days += 7 * (self.interval - 1)
+            return (now_i // 86400 + days) * 86400
         return int(now) + self._interval * self.interval
 
     def shouldRollover(self, record):

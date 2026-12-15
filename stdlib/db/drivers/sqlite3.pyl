@@ -59,9 +59,11 @@ _converters = {}
 
 
 def register_converter(typename, converter):
+    if not isinstance(typename, str):
+        raise TypeError('typename must be str, not ' + type(typename).__name__)
     if not callable(converter):
         raise TypeError('converter must be callable')
-    _converters[str(typename).lower()] = converter
+    _converters[typename.lower()] = converter
 
 
 def _type_from_decl(decl):
@@ -143,7 +145,7 @@ def complete_statement(sql):
     last = ''
     while i < n:
         c = sql[i]
-        if c == "'" or c == '"':
+        if c == "'" or c == '"' or c == '`':
             q = c
             i += 1
             while i < n:
@@ -155,6 +157,11 @@ def complete_statement(sql):
                     break
                 i += 1
             last = q
+            continue
+        if c == '[':
+            j = sql.find(']', i + 1)
+            i = n if j < 0 else j + 1
+            last = ']'
             continue
         if c == '-' and i + 1 < n and sql[i + 1] == '-':
             j = sql.find('\n', i + 2)
@@ -231,14 +238,20 @@ class Row(dbapi.ext.RowBase):
     def __init__(self, cursor, row):
         self._row = tuple(row)
         keys = {}
+        names = []
         desc = cursor.description
         if desc is not None:
             for i in range(len(desc)):
-                keys[desc[i][0].lower()] = i
+                nm = desc[i][0]
+                names.append(nm)
+                low = nm.lower()
+                if low not in keys:
+                    keys[low] = i
         self._keys = keys
+        self._names = names
 
     def keys(self):
-        return list(self._keys.keys())
+        return list(self._names)
 
     def __len__(self):
         return len(self._row)
@@ -419,7 +432,7 @@ class Cursor(dbapi.CursorBase):
             raise TypeError('execute() argument 1 must be str, not ' + type(sql).__name__)
         self._reset_state()
         begin = self.connection._begin_sql()
-        dml_only = 1 if self.connection._autocommit is LEGACY_TRANSACTION_CONTROL else 0
+        dml_only = 1 if self.connection._autocommit == LEGACY_TRANSACTION_CONTROL else 0
         meta = self._cur.execute(sql, _norm_params(params), begin, dml_only)
         self.description = self._build_description()
         if meta[0]:

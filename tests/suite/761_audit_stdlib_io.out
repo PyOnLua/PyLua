@@ -1,0 +1,9 @@
+environ-ior True
+path-abs True
+path-touch True
+gzip-newline True
+zip-symlink True
+sqlite-script True True True
+argparse-ns True
+logging-w True True
+761 done

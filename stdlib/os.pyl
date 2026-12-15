@@ -69,6 +69,10 @@ class _Environ(dict):
         for k in kw:
             self[k] = kw[k]
 
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
     def copy(self):
         return dict(self)
 

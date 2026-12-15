@@ -228,7 +228,7 @@ class Path:
         return self._s.replace(os.sep, '/')
 
     def is_absolute(self):
-        return bool(self._abs or self._drive)
+        return bool(self._abs)
 
     @property
     def suffixes(self):
@@ -311,7 +311,10 @@ class Path:
         if not self.is_absolute():
             raise ValueError('relative path can\'t be converted to a URI')
         from urllib.parse import quote
-        return 'file://' + quote(self.as_posix(), safe='/')
+        s = self.as_posix()
+        if self._drive and not s.startswith('/'):
+            return 'file:///' + quote(s, safe='/:')
+        return 'file://' + quote(s, safe='/')
 
     def readlink(self):
         if not hasattr(os, 'readlink'):
@@ -367,9 +370,14 @@ class Path:
         if os.path.exists(self._s):
             if not exist_ok:
                 raise FileExistsError("File exists: '%s'" % str(self))
+            os.utime(self._s, None)
             return
         f = open(self._s, 'a')
         f.close()
+        try:
+            os.chmod(self._s, mode)
+        except (AttributeError, OSError):
+            pass
 
     def open(self, mode='r', buffering=-1, encoding=None, errors=None,
              newline=None):

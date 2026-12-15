@@ -1,0 +1,128 @@
+# 761 — 审核-15 MEDIUM 标准库 IO/系统/脚本前端回归
+import os
+import time
+import gzip
+import zipfile
+import sqlite3
+import argparse
+import logging
+from pathlib import Path
+
+# ---- os.environ |= 同步进程环境 ----
+env_key = 'PYLUA_AUDIT15_IOR'
+try:
+    os.environ[env_key] = ''
+except Exception:
+    pass
+os.environ |= {env_key: 'syncval'}
+ior_ok = os.getenv(env_key) == 'syncval'
+del os.environ[env_key]
+print('environ-ior', ior_ok)
+assert ior_ok
+
+# ---- Path.is_absolute / as_uri / touch ----
+abs_ok = True
+if os.name == 'nt':
+    abs_ok = (not Path('C:foo').is_absolute()) and Path('C:/foo').is_absolute()
+    p = Path('C:/tmp/a b')
+    abs_ok = abs_ok and p.as_uri().startswith('file:///C:/tmp/')
+print('path-abs', abs_ok)
+assert abs_ok
+
+base = os.path.join('build', '_761_io')
+if not os.path.exists(base):
+    os.mkdir(base)
+fp = os.path.join(base, 't.txt')
+f = open(fp, 'w'); f.write('x'); f.close()
+os.utime(fp, (1000.0, 1000.0))
+st0 = os.stat(fp)
+Path(fp).touch()
+st1 = os.stat(fp)
+touch_ok = st1.st_mtime != 1000
+print('path-touch', touch_ok)
+assert touch_ok
+
+# ---- gzip newline ----
+gz = os.path.join(base, 'nl.gz')
+with gzip.open(gz, 'wb') as w:
+    w.write(b'a\rb\nc\n')
+with gzip.open(gz, 'rt', newline='\n') as r:
+    l1 = r.readline()
+with gzip.open(gz, 'rt') as r:
+    all_txt = r.read()
+gz_ok = l1 == 'a\rb\n' and all_txt == 'a\nb\nc\n'
+print('gzip-newline', gz_ok)
+assert gz_ok
+
+# ---- zipfile 提取经由外指 symlink 拒绝 ----
+sym_ok = True
+zpath = os.path.join(base, 's.zip')
+outdir = os.path.join(base, 'out')
+outside = os.path.join(base, 'outside')
+for d in (outdir, outside):
+    if not os.path.exists(d):
+        os.mkdir(d)
+if hasattr(os, 'symlink'):
+    link = os.path.join(outdir, 'sub')
+    try:
+        os.symlink(outside, link)
+        with zipfile.ZipFile(zpath, 'w') as z:
+            z.writestr('sub/evil.txt', b'x')
+        try:
+            with zipfile.ZipFile(zpath, 'r') as z:
+                z.extract('sub/evil.txt', outdir)
+            sym_ok = False
+        except Exception:
+            sym_ok = os.path.exists(os.path.join(outside, 'evil.txt')) == False
+    except OSError:
+        sym_ok = True
+print('zip-symlink', sym_ok)
+assert sym_ok
+
+# ---- sqlite 脚本前端 ----
+cs_ok = (sqlite3.complete_statement('select [a;b] from t;') and
+         sqlite3.complete_statement('select `a;b`;') and
+         not sqlite3.complete_statement('select 1'))
+conv_bad = False
+try:
+    sqlite3.register_converter(123, lambda b: b)
+except TypeError:
+    conv_bad = True
+con = sqlite3.connect(':memory:')
+con.row_factory = sqlite3.Row
+cur = con.cursor()
+cur.execute('select 1 as x, 2 as x')
+row = cur.fetchone()
+row_ok = row.keys() == ['x', 'x'] and row['x'] == 1 and row[1] == 2
+con.close()
+print('sqlite-script', cs_ok, conv_bad, row_ok)
+assert cs_ok and conv_bad and row_ok
+
+# ---- argparse 不覆盖已有 namespace 属性 ----
+ap = argparse.ArgumentParser()
+ap.add_argument('--x', default='dflt')
+ns = argparse.Namespace()
+ns.x = 'keep'
+ap.parse_args([], namespace=ns)
+ns_ok = ns.x == 'keep'
+print('argparse-ns', ns_ok)
+assert ns_ok
+
+# ---- logging TimedRotating W 校验/周期 ----
+lg = os.path.join(base, 't.log')
+w7_bad = False
+try:
+    logging.TimedRotatingFileHandler(lg, when='W7')
+except ValueError:
+    w7_bad = True
+h = logging.TimedRotatingFileHandler(lg, when='W1')
+w_ok = h.rolloverAt > int(time.time())
+print('logging-w', w7_bad, w_ok)
+assert w7_bad and w_ok
+
+for n in os.listdir(base):
+    try:
+        os.remove(os.path.join(base, n))
+    except OSError:
+        pass
+print('761 done')

@@ -227,15 +227,18 @@ class GzipFile(_GzReadMixin):
 
 
 class _GzTextReader(_GzReadMixin):
-    def __init__(self, path, encoding='utf-8', errors=None):
+    def __init__(self, path, encoding='utf-8', errors=None, newline=None):
         self.name = path
         self.closed = False
         self.mode = 'rt'
         r = GzipFile(path, 'rb')
         try:
-            self._buf = io.StringIO(r.read().decode(encoding or 'utf-8', errors or 'strict'))
+            raw = r.read()
         finally:
             r.close()
+        self._buf = io.TextIOWrapper(io.BytesIO(raw), encoding or 'utf-8',
+                                     errors or 'strict', newline=newline)
+        self.newline = newline
 
     def close(self):
         self._buf.close()
@@ -251,9 +254,10 @@ class _GzTextReader(_GzReadMixin):
 
 class _GzTextWriter:
     def __init__(self, path, encoding='utf-8', compresslevel=_COMPRESS_LEVEL_TRADEOFF,
-                 errors=None, mode='wt'):
+                 errors=None, mode='wt', newline=None):
         self.name = path
         self.mode = mode
+        self.newline = newline
         self._w = GzipFile(path, mode.replace('t', 'b'), compresslevel)
         self._enc = encoding or 'utf-8'
         self._errors = errors or 'strict'
@@ -269,6 +273,12 @@ class _GzTextWriter:
         return False
 
     def write(self, s):
+        if self.newline == '\r\n':
+            s = s.replace('\n', '\r\n')
+        elif self.newline == '\r':
+            s = s.replace('\n', '\r')
+        elif self.newline is None:
+            s = s.replace('\n', os.linesep)
         self._w.write(s.encode(self._enc, self._errors))
         self.closed = self._w.closed
         return len(s)
@@ -302,8 +312,8 @@ def open(path, mode='rb', compresslevel=_COMPRESS_LEVEL_TRADEOFF, encoding=None,
     if text:
         gz_mode = mode.replace('t', '') or 'rb'
         if 'r' in gz_mode:
-            return _GzTextReader(path, encoding, errors)
-        return _GzTextWriter(path, encoding, compresslevel, errors, mode)
+            return _GzTextReader(path, encoding, errors, newline)
+        return _GzTextWriter(path, encoding, compresslevel, errors, mode, newline)
     if mode == 'rb':
         return GzipFile(path, 'rb', compresslevel)
     if mode == 'wb':
