@@ -581,7 +581,7 @@ db/、debugger/、email/、http/、urllib/、xml/ 等包）。放置两法：
 EMBED_GEN_FLAGS=--plc-only 纯字节码无明文源码形态）。.inc 存在本身不生效——
 普通构建恒纯文件装载（prelude.cpp 宏守卫）。
 
-注意：内核 -fno-exceptions -fno-rtti；宿主 C++ 异常不得穿越 pyl_* 边界。
+注意：内核 -fexceptions -fno-rtti（内部错误经 PylThrown 展开）；宿主 C++ 异常不得穿越 pyl_* 边界。
 MSVC 暂不支持（存量不兼容）；限 GCC/Clang（MinGW-w64 验证）。
 EOF
 
