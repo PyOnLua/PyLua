@@ -1586,6 +1586,18 @@ bool natiter_next(VM& vm, Value self, Value* out) {
         default: return false;  // 构造时只放行上述类型（见 n_reversed）
       }
     }
+    case 7: {  // reversed(range) 惰性（元素数 > int64）：aux=当前值，strict=done
+      if (IT()->strict) return false;
+      Range* R = (Range*)v_ptr(ITS()[0]);
+      int64_t cur = IT()->aux;
+      __int128 nxt = (__int128)cur - (__int128)R->step;
+      if (R->step > 0 ? nxt < (__int128)R->start : nxt > (__int128)R->start)
+        IT()->strict = 1;
+      else
+        IT()->aux = (int64_t)nxt;
+      *out = pyl_int(vm, cur);
+      return true;
+    }
     default: {  // callable iterator：fn == sentinel 即停（== 走 pyl_eq 全语义）
       Value d0 = VAL_NONE;
       Value r;
@@ -3034,7 +3046,7 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
       case T_TUPLE:     len = (int64_t)((Tuple*)o)->len; break;
       case T_BYTES:     len = (int64_t)((Bytes*)o)->len; break;
       case T_BYTEARRAY: len = (int64_t)((ByteArray*)o)->size; break;
-      case T_RANGE: {  // 惰性：不物化（range 元素数可到 2^64；超 int64 才回落物化路径）
+      case T_RANGE: {  // 惰性：不物化（range 元素数可到 2^64；超 int64 用 kind7 惰性倒数）
         Range* r = (Range*)o;
         __int128 span = r->step > 0 ? (__int128)r->stop - r->start
                                     : (__int128)r->start - r->stop;
@@ -3043,7 +3055,14 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
         } else {
           __int128 d = r->step > 0 ? (__int128)r->step : -(__int128)r->step;
           __int128 cnt = (span + d - 1) / d;
-          if (cnt <= (__int128)INT64_MAX) len = (int64_t)cnt;
+          if (cnt <= (__int128)INT64_MAX) {
+            len = (int64_t)cnt;
+          } else {
+            __int128 last = (__int128)r->start + (__int128)r->step * (cnt - 1);
+            RootScope s(vm);
+            s.pin(src);
+            return nat_make(vm, 7, 0, VAL_NONE, VAL_NONE, 1, &src, (int64_t)last);
+          }
         }
         break;
       }

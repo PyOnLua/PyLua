@@ -436,7 +436,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
         case 2: return pyl_str_new(vm, "<filter object>", 15, false);
         case 3: return pyl_str_new(vm, "<zip object>", 12, false);
         case 5: return pyl_str_new(vm, "<enumerate object>", 18, false);
-        case 6: return pyl_str_new(vm, "<reversed object>", 17, false);
+        case 6: case 7: return pyl_str_new(vm, "<reversed object>", 17, false);
         default: return pyl_str_new(vm, "<callable_iterator object>", 26, false);
       }
     }

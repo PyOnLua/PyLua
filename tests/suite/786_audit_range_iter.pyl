@@ -1,0 +1,28 @@
+# 786 — 审核-15 剩余：random.sample 巨 range k=0 不物化、reversed(range) 超 int64 元素数惰性
+import random
+import time
+
+def etype(fn):
+    try:
+        fn()
+        return 'ok'
+    except Exception as e:
+        return type(e).__name__
+
+t0 = time.time()
+r = etype(lambda: random.sample(range(-5 * 10 ** 18, 5 * 10 ** 18), 0))
+assert r == 'OverflowError' and (time.time() - t0) < 2.0
+print('sample0', r)
+
+big = range(-5 * 10 ** 18, 5 * 10 ** 18)
+rr = reversed(big)
+assert next(rr) == 4999999999999999999
+assert next(rr) == 4999999999999999998
+assert next(rr) == 4999999999999999997
+rd = reversed(range(4 * 10 ** 18, -4 * 10 ** 18, -1))
+assert next(rd) == -3999999999999999999
+assert next(rd) == -3999999999999999998
+assert list(reversed(range(5))) == [4, 3, 2, 1, 0]
+assert list(reversed(range(10, 0, -3))) == [1, 4, 7, 10]
+print('rev-range', next(rr), next(rd))
+print('786 done')

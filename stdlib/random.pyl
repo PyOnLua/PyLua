@@ -117,6 +117,8 @@ class Random:
 
     def sample(self, population, k):
         "Return a k length list of unique elements chosen from the population."
+        if k == 0:
+            return []  # CPython: 0 项不触发 len/物化（range 巨计数也不挂起）
         n = len(population)
         if not 0 <= k <= n:
             raise ValueError('Sample larger than population or is negative')

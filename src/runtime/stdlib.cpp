@@ -717,8 +717,7 @@ static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!v_as_int64(vm, ARG(1), &k) || k < 0)
     pyl_error(vm, EXC_VALUE, "sample: k must be non-negative int");
   // range 快路径：隐式下标空间上的部分 Fisher-Yates（O(k) 内存/时间），不物化整个种群。
-  // 旧实现 sample(range(10**9), 3) 会先物化十亿元素。种群数超 int64 时仍走物化路径
-  // （该量级本身也只能在 k≈n 时用，物化为不可避免）。
+  // 种群数超 int64 与 CPython 同：先算 len(population) 抛 OverflowError，不再回落物化挂死。
   if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_RANGE) {
     Range* r = (Range*)v_ptr(ARG(0));
     __int128 span = r->step > 0 ? (__int128)r->stop - r->start
@@ -729,6 +728,8 @@ static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Dict*) {
                                         : (unsigned __int128)(-(__int128)r->step);
       cnt = ((unsigned __int128)span + d - 1) / d;
     }
+    if (cnt > (unsigned __int128)INT64_MAX)
+      pyl_error(vm, EXC_OVERFLOW, "Python int too large to convert to C ssize_t");
     if (k > 0 && (unsigned __int128)k > cnt)
       pyl_error(vm, EXC_VALUE, "sample larger than population");
     if (cnt <= (unsigned __int128)INT64_MAX) {

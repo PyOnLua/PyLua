@@ -3170,7 +3170,7 @@ const char* pyl_type_name(VM& vm, Value v) {
         case 2: return "filter";
         case 3: return "zip";
         case 5: return "enumerate";
-        case 6: return "reversed";
+        case 6: case 7: return "reversed";
         default: return "callable_iterator";
       }
     default: return "object";
