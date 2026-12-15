@@ -1,0 +1,89 @@
+# 771 — 审核-15 编译器/运行时 MEDIUM：async 推导与异步生成器协议
+import asyncio
+
+async def agen(n):
+    for i in range(n):
+        yield i
+
+async def double(x):
+    return x * 2
+
+async def agen_await():
+    for i in range(2):
+        await asyncio.sleep(0)
+        yield i
+
+async def agen_try():
+    try:
+        yield 1
+    except ValueError:
+        yield 99
+
+async def agen_ignore_close():
+    try:
+        yield 1
+    except GeneratorExit:
+        yield 2
+
+async def agen_boom():
+    yield 1
+    raise ValueError('boom')
+
+async def main():
+    out = []
+    async for x in agen(3):
+        out.append(x)
+    print('async-for', out)
+
+    ag = agen(2)
+    print('aiter-self', ag.__aiter__() is ag)
+    print('anext-asend', await ag.__anext__(), await ag.asend(None))
+    stop_ok = False
+    try:
+        await ag.__anext__()
+    except StopAsyncIteration:
+        stop_ok = True
+    print('stop', stop_ok)
+
+    ag2 = agen(10)
+    print('first', await ag2.__anext__())
+    await ag2.aclose()
+    closed_ok = False
+    try:
+        await ag2.__anext__()
+    except StopAsyncIteration:
+        closed_ok = True
+    print('aclose', closed_ok)
+
+    ag3 = agen_try()
+    print('athrow', await ag3.__anext__(), await ag3.athrow(ValueError))
+
+    ag4 = agen_ignore_close()
+    print('ignore1', await ag4.__anext__())
+    ig_ok = False
+    try:
+        await ag4.aclose()
+    except RuntimeError as e:
+        ig_ok = str(e) == 'async generator ignored GeneratorExit'
+    print('aclose-ignore', ig_ok)
+
+    ag5 = agen_boom()
+    print('boom1', await ag5.__anext__())
+    boom_ok = False
+    try:
+        await ag5.__anext__()
+    except ValueError as e:
+        boom_ok = str(e) == 'boom'
+    print('boom2', boom_ok)
+
+    print('list-await', [await double(x) for x in [1, 2, 3]])
+    print('list-async-for', [x async for x in agen(3)])
+    print('list-filter', [x * 2 async for x in agen(3) if x != 1])
+    print('dict-comp', {x: x * x async for x in agen(3)})
+    print('set-comp', sorted({x async for x in agen(3)}))
+    print('await-gen', [x async for x in agen_await()])
+    g = (x async for x in agen(2))
+    print('genexpr', [x async for x in g])
+    return out
+
+print('main', asyncio.run(main()))

@@ -145,6 +145,7 @@ struct FnState {
   std::set<Str*> global_decl, nonlocal_decl;
   // 类体已赋值局部名（类体 LOAD_NAME 语义：类命名空间未赋值的局部名回退全局/闭包）
   std::set<Str*> class_assigned;
+  bool async_gen = false;  // async def + yield：用户 yield 需打 __agv__ 标记（路线 A）
   bool is_class_body = false;
   bool ann_thunk = false;
   bool tp_wrapper = false;
@@ -998,6 +999,18 @@ struct Codegen {
           if (err.msg.size()) return 0;
         } else {
           fs->emit(mk_iABC(OP_LOADNIL, dst, 0, 0));
+        }
+        if (fs->async_gen) {
+          // 路线 A：异步生成器用户 yield 打 __agv__ 标记；泵协程剥壳/转发 await 挂起
+          int f = fs->reg();
+          fs->nregs = f + 2;
+          fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__agv__"))));
+          fs->emit(mk_iABC(OP_MOVE, f + 1, dst, 0));
+          fs->emit(mk_iABC(OP_CALL, f, 2, 0));
+          fs->emit(mk_iABC(OP_YIELD, f, 0, 0));
+          fs->emit(mk_iABC(OP_RESUMEVAL, dst, 0, 0));
+          fs->nregs = f + 1;
+          return dst;
         }
         fs->emit(mk_iABC(OP_YIELD, dst, 0, 0));
         fs->emit(mk_iABC(OP_RESUMEVAL, dst, 0, 0));
@@ -2389,6 +2402,13 @@ struct Codegen {
     child.cur_col = e->col;
     if (e->kind == NK_Def && e->async_fn)
       child.flags |= PF_GENERATOR | PF_ASYNC;
+    if (e->kind == NK_Def && e->async_fn) {  // 提前判定 async generator：函数体 yield 需打标记
+      for (int i = nparams_total; i < (int)e->kids.size(); i++) {
+        bool hy = false;
+        scan_yield(e->kids[i], hy, true);  // 忽略 await：只有真实 yield 才是异步生成器
+        if (hy) { child.async_gen = true; child.flags |= PF_ASYNCGEN; break; }
+      }
+    }
 
     std::set<Str*> bound, gdecl, nldecl;
     std::vector<Str*> order;
@@ -2721,27 +2741,45 @@ struct Codegen {
   }
 
   // ============ 推导式 ============
-  bool compr_node_fallback(Node* n, int depth = 0) {
+  bool compr_node_fallback(Node* n, int depth = 0, bool allow_await = false) {
     if (!n) return false;
     if (depth > 64) return true;
     switch (n->kind) {
-      case NK_Yield: case NK_Walrus: case NK_Lambda: case NK_Def: case NK_Class:
+      case NK_Yield:
+        if (allow_await && n->op == 2) return false;  // async 语境：await 可内联编译
+        return true;
+      case NK_Walrus: case NK_Lambda: case NK_Def: case NK_Class:
         return true;
       case NK_Comp:
         if (n->star) return true;  // 内嵌生成器表达式创建逃逸协程闭包
         break;                     // list/set/dict 嵌套推导式继续递归，防其内含 lambda/生成器
       case NK_FStr: {  // f-string 子表达式是源码串：解析后同口径判定
         bool fb = false;
-        for_each_fstr_sub(n, [&](Node* sub) { if (compr_node_fallback(sub, depth + 1)) fb = true; });
+        for_each_fstr_sub(n, [&](Node* sub) { if (compr_node_fallback(sub, depth + 1, allow_await)) fb = true; });
         return fb;
       }
       default: break;
     }
-    if (compr_node_fallback(n->a, depth + 1) || compr_node_fallback(n->b, depth + 1) ||
-        compr_node_fallback(n->c, depth + 1) || compr_node_fallback(n->d, depth + 1))
+    if (compr_node_fallback(n->a, depth + 1, allow_await) ||
+        compr_node_fallback(n->b, depth + 1, allow_await) ||
+        compr_node_fallback(n->c, depth + 1, allow_await) ||
+        compr_node_fallback(n->d, depth + 1, allow_await))
       return true;
     for (Node* k : n->kids)
-      if (compr_node_fallback(k, depth + 1)) return true;
+      if (compr_node_fallback(k, depth + 1, allow_await)) return true;
+    return false;
+  }
+  // 推导式是否含 async for 子句或 await 表达式（决定内联/闭包协程化及 async generator 化）
+  bool compr_has_async(Node* n, int depth = 0) {
+    if (!n || depth > 64) return false;
+    if (n->kind == NK_Yield && n->op == 2) return true;
+    if (n->kind == NK_CompFor && n->async_stmt) return true;
+    if (n->kind == NK_Def || n->kind == NK_Class || n->kind == NK_Lambda) return false;
+    if (compr_has_async(n->a, depth + 1) || compr_has_async(n->b, depth + 1) ||
+        compr_has_async(n->c, depth + 1) || compr_has_async(n->d, depth + 1))
+      return true;
+    for (Node* k : n->kids)
+      if (compr_has_async(k, depth + 1)) return true;
     return false;
   }
   static bool compr_pure_name_target(Node* t, bool in_seq = false) {
@@ -2775,11 +2813,11 @@ struct Codegen {
       if (expr_uses_any_of(k, names, depth + 1)) return true;
     return false;
   }
-  bool compr_scope_fallback(Node* e) {
+  bool compr_scope_fallback(Node* e, bool allow_await = false) {
     if (e->kids.empty() || e->kids[0]->kind != NK_CompFor) return true;
-    if (compr_node_fallback(e->a)) return true;
+    if (compr_node_fallback(e->a, 0, allow_await)) return true;
     for (Node* cl : e->kids)
-      if (compr_node_fallback(cl)) return true;
+      if (compr_node_fallback(cl, 0, allow_await)) return true;
     // 前向引用检查（[y for x in [1,2] for y in y] 等）
     std::set<Str*> all_targets;
     std::vector<Str*> tmp_ord;
@@ -2875,7 +2913,14 @@ struct Codegen {
   int gen_compr(FnState* fs, Node* e) {
     bool is_gen = e->star;
     bool is_dict = e->paren_tuple;
-    if (!is_gen && !fs->is_class_body && fs->compr_depth < 2 && !compr_scope_fallback(e))
+    bool has_async = compr_has_async(e);
+    bool async_ctx = (fs->flags & PF_ASYNC) != 0;
+    if (has_async && !async_ctx) {
+      *fs->err = {e->line, "asynchronous comprehension outside of an asynchronous function"};
+      return 0;
+    }
+    if (!is_gen && !fs->is_class_body && fs->compr_depth < 2 &&
+        !compr_scope_fallback(e, async_ctx))
       return gen_compr_inline(fs, e, is_dict);
     if (e->kids.empty() || e->kids[0]->kind != NK_CompFor) {
       *fs->err = {e->line, "internal: invalid comprehension"};
@@ -2930,10 +2975,15 @@ struct Codegen {
     child.nregs = src0 + 3;
     int val0 = child.reg();
     child.emit(mk_iABC(OP_MOVE, src0, 0, 0));
+    if (is_gen) {
+      child.flags |= PF_GENERATOR;
+      if (has_async) { child.flags |= PF_ASYNC | PF_ASYNCGEN; child.async_gen = true; }
+    } else if (has_async) {
+      child.flags |= PF_GENERATOR | PF_ASYNC;  // 闭包协程：外层 await 取回结果
+    }
     compr_loops(&child, e, 0, acc, src0, val0);
     if (err.msg.size()) return 0;
     child.emit(mk_iABC(OP_RETURN, acc, 0, 0));
-    if (is_gen) child.flags |= PF_GENERATOR;
     std::vector<Str*> comp_params = {p0};
     std::vector<Str*> no_kwonly;
     Proto* p = finish_proto(&child, nm, 1, nullptr, nullptr, comp_params, no_kwonly);
@@ -2942,6 +2992,11 @@ struct Codegen {
     fs->emit(mk_iABx(OP_CLOSURE, dst, (int)fs->protos.size() - 1));
     if (fs->nregs < dst + 2) fs->nregs = dst + 2;
     fs->emit(mk_iABC(OP_CALL, dst, 2, 0));
+    if (has_async && !is_gen) {
+      int ad = fs->reg();
+      dst = gen_await_to(fs, ad, dst);
+      if (err.msg.size()) return 0;
+    }
     fs->nregs = dst + 1;
     return dst;
   }
@@ -2960,8 +3015,19 @@ struct Codegen {
       if (e->star) {  // 生成器：yield 元素
         int r = exp(fs, e->a);
         if (err.msg.size()) return;
-        fs->emit(mk_iABC(OP_YIELD, r, 0, 0));
-        fs->emit(mk_iABC(OP_RESUMEVAL, r, 0, 0));
+        if (fs->async_gen) {  // 异步生成器表达式：元素同样打 __agv__ 标记
+          int w = fs->reg();
+          fs->nregs = w + 2;
+          fs->emit(mk_iABx(OP_GETGLOBAL, w, fs->kstr(fs->intern_c("__agv__"))));
+          fs->emit(mk_iABC(OP_MOVE, w + 1, r, 0));
+          fs->emit(mk_iABC(OP_CALL, w, 2, 0));
+          fs->emit(mk_iABC(OP_YIELD, w, 0, 0));
+          fs->emit(mk_iABC(OP_RESUMEVAL, r, 0, 0));
+          fs->nregs = w + 1;
+        } else {
+          fs->emit(mk_iABC(OP_YIELD, r, 0, 0));
+          fs->emit(mk_iABC(OP_RESUMEVAL, r, 0, 0));
+        }
         fs->flags |= PF_GENERATOR;
       } else if (e->paren_tuple) {  // dict comp
         Node* pr = e->a;
@@ -2995,6 +3061,58 @@ struct Codegen {
       fs->cur_line = cl->line;
       fs->cur_col = cl->col;
       bool use_pre = (ci == 0 && pre_src >= 0);
+      if (cl->async_stmt) {
+        // async for 子句：it = obj.__aiter__(); 循环 await it.__anext__()（StopAsyncIteration 结束）
+        int src;
+        if (use_pre) {
+          src = pre_src;
+        } else {
+          src = exp(fs, cl->b);
+          if (err.msg.size()) return;
+        }
+        int it = fs->reg();
+        fs->kname_op(OP_GETFIELD, it, src, fs->intern_c("__aiter__"));
+        fs->emit(mk_iABC(OP_CALL, it, 1, 0));
+        int val = fs->reg();
+        uint8_t adep = (uint8_t)(val + 1 > (int)fs->locals.size() ? val + 1
+                                                                  : fs->locals.size());
+        uint32_t head = fs->here();
+        fs->tryb.push_back({head, 0, 0, adep, 0});
+        size_t tb_idx = fs->tryb.size() - 1;
+        int f = fs->reg();
+        fs->kname_op(OP_GETFIELD, f, it, fs->intern_c("__anext__"));
+        fs->emit(mk_iABC(OP_CALL, f, 1, 0));
+        int ad = fs->reg();
+        f = gen_await_to(fs, ad, f);
+        if (err.msg.size()) return;
+        uint32_t end = fs->here();
+        fs->emit(mk_iABC(OP_MOVE, val, f, 0));
+        store_target(fs, cl->a, val);
+        if (err.msg.size()) return;
+        fs->nregs = adep + 1;
+        compr_loops(fs, e, ci + 1, acc);
+        if (err.msg.size()) return;
+        fs->emit(mk_iJ(OP_JMP, (int32_t)(head - fs->here() - 1)));
+        uint32_t handler = fs->here();
+        {
+          int m = fs->reg();
+          fs->nregs = m + 3;
+          fs->emit(mk_iABx(OP_GETGLOBAL, m, fs->kstr(fs->intern_c("__exc_match__"))));
+          fs->emit(mk_iABx(OP_GETGLOBAL, m + 1,
+                           fs->kstr(fs->intern_c("StopAsyncIteration"))));
+          fs->emit(mk_iABC(OP_MOVE, m + 2, adep, 0));
+          fs->emit(mk_iABC(OP_CALL, m, 3, 0));
+          uint32_t jdone = fs->emit(mk_iAsBx(OP_JMPT, m, 0));
+          fs->emit(mk_iABC(OP_RERAISE, adep, 0, 0));
+          fs->set_sbx(jdone, OP_JMPT, m, (int32_t)(fs->here() - jdone - 1));
+          fs->nregs = m + 1;
+        }
+        fs->tryb[tb_idx].end = end;
+        fs->tryb[tb_idx].handler = handler;
+        fs->tryb[tb_idx].hend = fs->here();
+        if (!use_pre) fs->nregs = src;
+        return;
+      }
       int src, val;
       if (use_pre) {
         src = pre_src;

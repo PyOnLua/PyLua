@@ -1856,7 +1856,7 @@ struct Parser {
             if (seen_kw) { err = {cur().line, "positional argument follows keyword argument"}; return nullptr; }
             Node* arg = parse_expr();
             if (!arg) return nullptr;
-            if (at_kw(KW_FOR) && !arg->unpack && !arg->dstar) {
+            if ((at_kw(KW_FOR) || at_kw(KW_ASYNC)) && !arg->unpack && !arg->dstar) {
               arg = parse_compr(arg, true, false, false);  // 生成器作实参：'
               if (!arg) return nullptr;
             }
@@ -2097,7 +2097,7 @@ struct Parser {
               if (!expect_op(P_RP, "')'")) return nullptr;
               return tup;
             }
-            if (at_kw(KW_FOR)) {
+            if (at_kw(KW_FOR) || at_kw(KW_ASYNC)) {
               if (first->unpack) {
                 err = {cur().line, "iterable unpacking cannot be used in comprehension"};
                 return nullptr;
@@ -2207,11 +2207,11 @@ struct Parser {
     }
     Node* first = parse_display_elem();
     if (!first) return nullptr;
-    if (first->unpack && at_kw(KW_FOR)) {
+    if (first->unpack && (at_kw(KW_FOR) || at_kw(KW_ASYNC))) {
       err = {cur().line, "iterable unpacking cannot be used in comprehension"};
       return nullptr;
     }
-    if (at_kw(KW_FOR)) return parse_compr(first, false);
+    if (at_kw(KW_FOR) || at_kw(KW_ASYNC)) return parse_compr(first, false);
     Node* n = nd(NK_ListE);
     n->kids.push_back(first);
     while (at_op(P_COMMA)) {
@@ -2271,7 +2271,7 @@ struct Parser {
       advance();
       Node* v = parse_expr();
       if (!v) return nullptr;
-      if (at_kw(KW_FOR)) {
+      if (at_kw(KW_FOR) || at_kw(KW_ASYNC)) {
         Node* pair = nd(NK_Pair);
         pair->a = k;
         pair->b = v;
@@ -2309,11 +2309,11 @@ struct Parser {
       return n;
     }
     // set 路径：{expr, ...} / {expr for ...} / {*x, ...}（星号元素=集合解包）
-    if (k->unpack && at_kw(KW_FOR)) {
+    if (k->unpack && (at_kw(KW_FOR) || at_kw(KW_ASYNC))) {
       err = {cur().line, "iterable unpacking cannot be used in comprehension"};
       return nullptr;
     }
-    if (at_kw(KW_FOR)) return parse_compr(k, false, false, true, true);
+    if (at_kw(KW_FOR) || at_kw(KW_ASYNC)) return parse_compr(k, false, false, true, true);
     Node* n = nd(NK_SetE);
     n->kids.push_back(k);
     while (at_op(P_COMMA)) {
@@ -2336,9 +2336,16 @@ struct Parser {
     n->star = generator;
     n->paren_tuple = is_dict;
     n->setlike = is_set;
-    while (at_kw(KW_FOR)) {
+    while (true) {
+      bool is_async = false;
+      if (at_kw(KW_ASYNC)) { advance(); is_async = true; }
+      if (!at_kw(KW_FOR)) {
+        if (is_async) { err = {cur().line, "expected 'for' after 'async'"}; return nullptr; }
+        break;
+      }
       advance();
       Node* cf = nd(NK_CompFor);
+      cf->async_stmt = is_async;
       cf->a = parse_target_list();
       if (!cf->a) return nullptr;
       if (!at_kw(KW_IN)) { err = {cur().line, "expected 'in'"}; return nullptr; }

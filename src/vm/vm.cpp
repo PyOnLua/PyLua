@@ -2396,6 +2396,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
         // la 到被 g->gen_args 接住之前只有 push/pyl_new_coroutine_tmp 的分配——不是 GC 点
         for (uint32_t i = 0; i < nargs; i++) list_push(vm, la, co->stack[func_idx + 1 + i]);
         Coroutine* g = pyl_new_coroutine_tmp(vm, f, la);
+        g->asyncgen = (fn->p->flags & PF_ASYNCGEN) ? 1 : 0;
         if (kw) {
           // 首帧 bind_args 消费——曾整体丢掉致 await a2(1, y=2) 的 y 落默认参
           stack_grow(vm, g, la->size + 3);
@@ -4466,6 +4467,7 @@ enter_loop:;
           // la 到被 g->gen_args 接住之前只有分配——不是 GC 点（precall 生成器分支同型）
           for (uint32_t i = 0; i < nargs; i++) list_push(vm, la, co->stack[fi + 1 + i]);
           Coroutine* g = pyl_new_coroutine_tmp(vm, fv, la);
+          g->asyncgen = (((Function*)fo)->p->flags & PF_ASYNCGEN) ? 1 : 0;
           if (kw) {
             stack_grow(vm, g, la->size + 3);
             for (uint32_t i = 0; i <= la->size; i++) g->stack[i] = VAL_NONE;
@@ -5625,6 +5627,7 @@ Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, List* args) {
   co->yield_value = VAL_NONE;
   co->pending_exc = VAL_NONE;
   co->err_flag = 0;
+  co->asyncgen = 0;
   co->may_young = 1;  // 新建：字段/栈可能持有幼年引用，先按"需要扫描"处理
   gc_track_coroutine(vm, (GCObject*)co);
   return co;

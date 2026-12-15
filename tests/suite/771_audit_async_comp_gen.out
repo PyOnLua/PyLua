@@ -1,0 +1,19 @@
+async-for [0, 1, 2]
+aiter-self True
+anext-asend 0 1
+stop True
+first 0
+aclose True
+athrow 1 99
+ignore1 1
+aclose-ignore True
+boom1 1
+boom2 True
+list-await [2, 4, 6]
+list-async-for [0, 1, 2]
+list-filter [0, 4]
+dict-comp {0: 0, 1: 1, 2: 4}
+set-comp [0, 1, 2]
+await-gen [0, 1]
+genexpr [0, 1]
+main [0, 1, 2]

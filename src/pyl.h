@@ -627,6 +627,7 @@ struct Coroutine {
   // P1-4：挂起协程栈是否需要重扫（minor 期）。仅对 SUSPENDED/CO_NEW 生效：
   // resume 置 1，minor 栈扫描后按扫描结果清零；gen_*/roots 等小字段每轮照扫，不作判据。
   uint8_t may_young;
+  uint8_t asyncgen;  // 1 = async generator（PF_ASYNCGEN）：协程对象提供 __aiter__/__anext__/asend/athrow/aclose
 };
 
 // ---- 调试体系：监控事件 / 帧对象 ----

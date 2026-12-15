@@ -2175,6 +2175,97 @@ static Value m_gen_throw(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return r;  // 耗尽时返回 return 值；调用方用 __co_alive 判定是否已结束
 }
 
+// ---- async generator 协议方法（route A：泵协程见 _prelude __agen_*_pump）----
+static Coroutine* as_asyncgen(VM& vm, Value self, const char* who) {
+  if (!(v_is_ptr(self) && v_ptr(self)->tt == T_COROUTINE))
+    pyl_error(vm, EXC_TYPE, "%s: expected async generator", who);
+  Coroutine* co = (Coroutine*)v_ptr(self);
+  if (!co->asyncgen)
+    pyl_error(vm, EXC_ATTRIBUTE, "'generator' object has no attribute '%s'", who);
+  return co;
+}
+static Value agen_call_helper(VM& vm, const char* name, Value* args, int nargs) {
+  Value fn;
+  if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, name), &fn) ||
+      !(v_is_ptr(fn) && v_ptr(fn)->tt == T_FUNCTION))
+    pyl_error(vm, EXC_RUNTIME, "async generator helper missing: %s", name);
+  LocalPin lpf(vm, fn);
+  return pyl_call(vm, lpf.get(), args, nargs);
+}
+static bool agen_is_exc_inst(VM& vm, Value v) {
+  if (!(v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE)) return false;
+  Type* base = vm.exc_types[EXC_BASE];
+  if (!base) return false;
+  Instance* in = (Instance*)v_ptr(v);
+  for (uint32_t i = 0; i < in->type->nmro; i++)
+    if (in->type->mro[i] == base) return true;
+  return false;
+}
+static bool agen_is_exc_class(VM& vm, Value v) {
+  if (!(v_is_ptr(v) && v_ptr(v)->tt == T_TYPE)) return false;
+  Type* base = vm.exc_types[EXC_BASE];
+  if (!base) return false;
+  Type* t = (Type*)v_ptr(v);
+  for (uint32_t i = 0; i < t->nmro; i++)
+    if (t->mro[i] == base) return true;
+  return false;
+}
+static Value m_agen_aiter(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  (void)args_base;
+  if (nargs != 1) pyl_error(vm, EXC_TYPE, "__aiter__() takes no arguments");
+  Coroutine* co = as_asyncgen(vm, MSELF, "__aiter__");
+  return v_ptrv(co);
+}
+static Value m_agen_anext(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 1) pyl_error(vm, EXC_TYPE, "__anext__() takes no arguments");
+  Coroutine* co = as_asyncgen(vm, MSELF, "__anext__");
+  Value args[2] = {v_ptrv(co), VAL_NONE};
+  return agen_call_helper(vm, "__agen_send_pump", args, 2);
+}
+static Value m_agen_asend(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MNEED(1, "asend");
+  Coroutine* co = as_asyncgen(vm, MSELF, "asend");
+  Value v = MARG(1);
+  if (co->status == CO_NEW && !v_is_none(v))
+    pyl_error(vm, EXC_TYPE, "can't send non-None value to a just-started async generator");
+  LocalPin lpv(vm, v);
+  Value args[2] = {v_ptrv(co), lpv.get()};
+  return agen_call_helper(vm, "__agen_send_pump", args, 2);
+}
+static Value m_agen_athrow(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  MNEED(1, "athrow");
+  Coroutine* co = as_asyncgen(vm, MSELF, "athrow");
+  Value typ = MARG(1);
+  Value val = MNARG(2) ? MARG(2) : VAL_NONE;
+  Value exc;
+  if (agen_is_exc_class(vm, typ)) {
+    if (v_is_none(val)) {
+      exc = pyl_call(vm, typ, nullptr, 0);
+    } else if (agen_is_exc_inst(vm, val)) {
+      exc = val;
+    } else {
+      LocalPin lpv(vm, val);
+      Value args[1] = {lpv.get()};
+      exc = pyl_call(vm, typ, args, 1);
+    }
+  } else if (agen_is_exc_inst(vm, typ)) {
+    exc = typ;
+  } else {
+    pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
+  }
+  if (!agen_is_exc_inst(vm, exc))
+    pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
+  LocalPin lpe(vm, exc);
+  Value args[2] = {v_ptrv(co), lpe.get()};
+  return agen_call_helper(vm, "__agen_athrow_pump", args, 2);
+}
+static Value m_agen_aclose(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  if (nargs != 1) pyl_error(vm, EXC_TYPE, "aclose() takes no arguments");
+  Coroutine* co = as_asyncgen(vm, MSELF, "aclose");
+  Value args[1] = {v_ptrv(co)};
+  return agen_call_helper(vm, "__agen_aclose_pump", args, 1);
+}
+
 // ---------------- set ----
 static Set* as_set(VM& vm, Value v, const char* who) {
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_SET))
@@ -3974,6 +4065,11 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_GENERATOR, "send", m_gen_send);
   reg_method(vm, PK_GENERATOR, "close", m_gen_close);
   reg_method(vm, PK_GENERATOR, "throw", m_gen_throw);
+  reg_method(vm, PK_GENERATOR, "__aiter__", m_agen_aiter);
+  reg_method(vm, PK_GENERATOR, "__anext__", m_agen_anext);
+  reg_method(vm, PK_GENERATOR, "asend", m_agen_asend);
+  reg_method(vm, PK_GENERATOR, "athrow", m_agen_athrow);
+  reg_method(vm, PK_GENERATOR, "aclose", m_agen_aclose);
 
   reg_method(vm, PK_SET, "add", m_set_add);
   reg_method(vm, PK_SET, "remove", m_set_remove);

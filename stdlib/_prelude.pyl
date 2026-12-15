@@ -880,6 +880,52 @@ async def anext(it, default=_ANEXT_DEFAULT):
             return default
         raise
 
+# ---- async generator 运行时协议（路线 A：用户 yield 值打 __agv__ 标记，泵协程剥壳/转发）----
+# 异步生成器函数体的 yield 由 codegen 包成 __AsyncGenValue；__anext__/asend 返回的泵协程
+# 驱动底层协程：遇到标记 → 解包返回；遇到 await 挂起 → 原样 yield 转发；底层结束 → StopAsyncIteration。
+class __AsyncGenValue:
+    __slots__ = ('value',)
+    def __init__(self, value):
+        self.value = value
+def __agv__(value):
+    return __AsyncGenValue(value)
+def __agen_send_pump(ag, value):
+    v = value
+    while True:
+        if not __co_alive(ag):
+            raise StopAsyncIteration
+        r = ag.send(v)
+        if not __co_alive(ag):
+            raise StopAsyncIteration
+        if isinstance(r, __AsyncGenValue):
+            return r.value
+        v = yield r
+def __agen_athrow_pump(ag, exc):
+    if not __co_alive(ag):
+        raise exc
+    r = ag.throw(exc)
+    while True:
+        if not __co_alive(ag):
+            raise StopAsyncIteration
+        if isinstance(r, __AsyncGenValue):
+            return r.value
+        v = yield r
+        r = ag.send(v)
+def __agen_aclose_pump(ag):
+    try:
+        if not __co_alive(ag):
+            return None
+        r = ag.throw(GeneratorExit())
+        while True:
+            if not __co_alive(ag):
+                return None
+            if isinstance(r, __AsyncGenValue):
+                raise RuntimeError('async generator ignored GeneratorExit')
+            v = yield r
+            r = ag.send(v)
+    except (GeneratorExit, StopAsyncIteration):
+        return None
+
 # NotImplemented 单例（2026-11-26）：二元/比较 dunder 返回它 = 本侧未实现——VM（v_is_notimpl；
 # rt_run_prelude 把本实例取回 vm.not_impl）据此回落对侧反射/恒等比较（CPython 同型）。
 # bool 为真（实例缺省），repr 为 NotImplemented
