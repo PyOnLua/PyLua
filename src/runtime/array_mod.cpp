@@ -444,7 +444,8 @@ Array* arr_concat(VM& vm, Array* a, Array* b) {
 Array* arr_repeat(VM& vm, Array* a, int64_t n) {
   if (n < 0) n = 0;
   Array* r = pyl_new_array(vm, k_tcs[a->tc].code);
-  if (a->size && (uint64_t)n > 0x7FFFFFFFu / a->size)
+  if (a->size == 0 || n == 0) return r;  // 空数组/零次：避免按 n 次零长 memcpy 空转（如 *10**12 挂起）
+  if ((uint64_t)n > 0x7FFFFFFFu / a->size)
     pyl_error(vm, EXC_OVERFLOW, "array size overflow");
   uint64_t total = (uint64_t)a->size * (uint64_t)n;
   if (total > 0x7FFFFFFFu) pyl_error(vm, EXC_OVERFLOW, "array size overflow");

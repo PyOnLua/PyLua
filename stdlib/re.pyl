@@ -174,13 +174,18 @@ def sub(pattern, repl, string, count=0, flags=0):
 
 def subn(pattern, repl, string, count=0, flags=0):
     "Return a 2-tuple containing (new_string, number)."
-    if count < 0:
-        return string, 0  # CPython 3.15：负数视为零次替换（0 才是全部）
     pat = _compile(pattern, flags)
-    n = len(pat.findall(_base_str(string)))
+    s = _base_str(string)
+    r = _base_str(repl)
+    if count < 0:
+        # CPython 3.15：负数视为零次替换（0 才是全部），但 pattern/repl/string 仍须先校验
+        if not callable(r) and not isinstance(r, (str, bytes)):
+            raise TypeError("expected string or bytes-like object, got '%s'" % type(r).__name__)
+        return pat.sub(r, s, count), 0
+    n = len(pat.findall(s))
     if count and n > count:
         n = count
-    return _compile(pattern, flags).sub(_base_str(repl), _base_str(string), count), n
+    return pat.sub(r, s, count), n
 
 
 def split(pattern, string, maxsplit=0, flags=0):

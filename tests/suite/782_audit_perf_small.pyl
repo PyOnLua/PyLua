@@ -1,0 +1,42 @@
+# 782 — 审核-15 剩余：array 空数组大倍数不挂起、re.subn(count<0) 仍校验参数、
+# BigInt bit_length 肢估算快速路径精确性
+import array
+import re
+
+
+def etype(fn):
+    try:
+        fn()
+        return 'ok'
+    except Exception as e:
+        return type(e).__name__
+
+
+# array 空数组乘巨大倍数应立刻返回空
+a = array.array('i')
+b = a * (10 ** 12)
+assert len(b) == 0
+c = array.array('i', [1, 2])
+assert (c * 3).tolist() == [1, 2, 1, 2, 1, 2]
+assert len(c * 0) == 0
+print('array-empty', len(b), len(c * 3))
+
+# re.subn 负 count：不替换，但 pattern/repl/string 仍需校验
+assert re.subn('a', 'b', 'aaaa', count=-1) == ('aaaa', 0)
+assert etype(lambda: re.subn('(', 'b', 'x', count=-1)) != 'ok'
+assert etype(lambda: re.subn('a', 1, 'x', count=-1)) == 'TypeError'
+assert etype(lambda: re.subn('a', 'b', 1, count=-1)) == 'TypeError'
+print('subn-neg', re.subn('a', 'b', 'aaaa', count=-1))
+
+# BigInt bit_length：小值 + 2 的幂边界 + 非边界大值 + 负数
+assert (0).bit_length() == 0
+assert (1).bit_length() == 1
+assert (-1).bit_length() == 1
+for k in (30, 63, 64, 100, 1000, 10000, 100000):
+    x = 1 << k
+    assert x.bit_length() == k + 1, k
+    assert (x - 1).bit_length() == k, k
+    assert (-x).bit_length() == k + 1, k
+assert (10 ** 100000).bit_length() > 300000
+print('bitlen', (1 << 100000).bit_length(), ((1 << 100000) - 1).bit_length())
+print('782 done')
