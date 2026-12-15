@@ -1,0 +1,71 @@
+# 764 — 审核-15 MEDIUM 标准库余项回归
+from collections import defaultdict, deque
+import dataclasses
+import string
+from decimal import localcontext, Decimal, getcontext
+
+# defaultdict
+d = defaultdict(list, {'a': [1]})
+d['b'].append(2)
+cp = d.copy()
+dd_ok = (d['a'] == [1] and d['b'] == [2] and cp['a'] == [1] and
+         d == {'a': [1], 'b': [2]} and d.setdefault('a', [9]) == [1] and
+         repr(d).startswith('defaultdict('))
+d.update({'c': [3]})
+k, v = d.popitem()
+dd_ok = dd_ok and k == 'c' and v == [3]
+print('defaultdict', dd_ok)
+assert dd_ok
+
+# deque.reverse
+dq = deque([1, 2, 3])
+dq.reverse()
+deq_ok = list(dq) == [3, 2, 1]
+print('deque', deq_ok)
+assert deq_ok
+
+# dataclasses asdict/astuple deepcopy + factories
+class Inner:
+    def __init__(self):
+        self.v = [1]
+
+@dataclasses.dataclass
+class D:
+    x: object
+    y: list
+
+d = D(Inner(), [1, 2])
+a = dataclasses.asdict(d)
+dc_ok = (a['x'] is not d.x and a['x'].v is not d.x.v and a['y'] is not d.y)
+lf = dataclasses.asdict(d, dict_factory=list)
+tf = dataclasses.astuple(d, tuple_factory=list)
+dc_ok = dc_ok and isinstance(lf, list) and isinstance(tf, list)
+print('dataclasses', dc_ok)
+assert dc_ok
+
+# string.Formatter parse/!a
+F = string.Formatter()
+p1 = list(F.parse('{x}'))
+p2 = list(F.parse('a{x}b'))
+ascii_ok = F.format('{0!a}', 'é') == ascii('é')
+nest_bad = False
+try:
+    list(F.parse('{a{b}}'))
+except ValueError:
+    nest_bad = True
+st_ok = len(p1) == 1 and len(p2) == 2 and ascii_ok and nest_bad
+print('string', st_ok)
+assert st_ok
+
+# decimal localcontext kwargs / 校验
+with localcontext(prec=5) as c:
+    ok_ctx = c.prec == 5 and str(Decimal(1) / Decimal(3)) == '0.33333'
+lc_bad = False
+try:
+    localcontext(nope=1)
+except TypeError:
+    lc_bad = True
+dec_ok = ok_ctx and lc_bad and getcontext().prec == 28
+print('decimal', dec_ok)
+assert dec_ok
+print('764 done')

@@ -245,29 +245,32 @@ def _dataclass_impl(cls, do_init, do_repr, do_eq, do_order, frozen, slots, kw_on
 
 # ---- asdict / astuple（递归下钻；容器类型保持不变——CPython 同：astuple 只把 dataclass 本身转成
 # tuple，字段里的 list 仍是 list、dict 仍是 dict（键值各自递归）；list/tuple 元素递归，其余原样）----
-def _deep(v, tup):
+def _deep(v, tup, dict_factory=dict, tuple_factory=tuple):
     if hasattr(v, '__dataclass_fields__'):
-        return astuple(v) if tup else asdict(v)
+        if tup:
+            return astuple(v, tuple_factory=tuple_factory)
+        return asdict(v, dict_factory=dict_factory)
     if isinstance(v, list):
-        return [_deep(x, tup) for x in v]
+        return [_deep(x, tup, dict_factory, tuple_factory) for x in v]
     if isinstance(v, tuple):
-        return tuple(_deep(x, tup) for x in v)
+        return tuple_factory([_deep(x, tup, dict_factory, tuple_factory) for x in v])
     if isinstance(v, dict):
         if tup:
-            return {_deep(k, True): _deep(x, True) for k, x in v.items()}
-        return {k: _deep(x, tup) for k, x in v.items()}
-    return v
+            return {_deep(k, True, dict_factory, tuple_factory): _deep(x, True, dict_factory, tuple_factory)
+                    for k, x in v.items()}
+        return dict_factory([(k, _deep(x, tup, dict_factory, tuple_factory)) for k, x in v.items()])
+    import copy as _copy
+    return _copy.deepcopy(v)
 
-def asdict(obj):
+def asdict(obj, *, dict_factory=dict):
     """dataclass 实例 → 递归 dict（嵌套 dataclass/list/tuple/dict 下钻）。"""
-    out = {}
-    for f in obj.__dataclass_fields__:
-        out[f] = _deep(getattr(obj, f), False)
-    return out
+    items = [(f, _deep(getattr(obj, f), False, dict_factory)) for f in obj.__dataclass_fields__]
+    return dict_factory(items)
 
-def astuple(obj):
+def astuple(obj, *, tuple_factory=tuple):
     """dataclass 实例 → 递归 tuple（嵌套 dataclass 转 tuple；list/dict/tuple 的元素递归，容器类型不变）。"""
-    return tuple(_deep(getattr(obj, f), True) for f in obj.__dataclass_fields__)
+    return tuple_factory([_deep(getattr(obj, f), True, tuple_factory=tuple_factory)
+                          for f in obj.__dataclass_fields__])
 
 # ---- from_json：注解驱动的重建（层2）----
 def _ann_inner(t):

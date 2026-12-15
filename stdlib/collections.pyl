@@ -109,9 +109,11 @@ class Counter:
     def __repr__(self):
         return 'Counter(' + repr(self._d) + ')'
 class defaultdict:
-    def __init__(self, factory=None):  # 无参构造不再必炸（缺键 KeyError，CPython 同）
+    def __init__(self, factory=None, mapping=None):  # 无参构造不再必炸（缺键 KeyError，CPython 同）
         self.default_factory = factory  # 公开属性名（CPython 同名）
         self._d = {}
+        if mapping is not None:
+            self.update(mapping)
     def __getitem__(self, k):
         if k not in self._d:
             missing = getattr(type(self), '__missing__', None)
@@ -144,6 +146,38 @@ class defaultdict:
         return self._d.values()
     def pop(self, *args):
         return self._d.pop(*args)
+    def popitem(self):
+        return self._d.popitem()
+    def update(self, other=None, **kw):
+        if other is not None:
+            if hasattr(other, 'keys'):
+                for k in other.keys():
+                    self._d[k] = other[k]
+            else:
+                for k, v in other:
+                    self._d[k] = v
+        for k in kw:
+            self._d[k] = kw[k]
+    def setdefault(self, k, d=None):
+        if k in self._d:
+            return self._d[k]
+        self._d[k] = d
+        return d
+    def copy(self):
+        c = defaultdict(self.default_factory)
+        c._d = dict(self._d)
+        return c
+    def __eq__(self, other):
+        if isinstance(other, defaultdict):
+            return self._d == other._d
+        if isinstance(other, dict):
+            return self._d == other
+        return NotImplemented
+    def __ne__(self, other):
+        r = self.__eq__(other)
+        return r if r is NotImplemented else not r
+    def __repr__(self):
+        return 'defaultdict(%r, %r)' % (self.default_factory, self._d)
 class deque:
     # C13：头索引实现——popleft 推进 _h，头部有空位（_h>0）时 appendleft 直接落空位。
     # 2026-11-28 批次5A-A7：_h==0（无空位）时一次预留一段头部空位（半长、至少 8 个）再落位
@@ -214,6 +248,9 @@ class deque:
         n = n % len(self._q)
         if n:
             self._q = self._q[-n:] + self._q[:-n]
+    def reverse(self):
+        self._live()
+        self._q.reverse()
     def clear(self):
         self._q = []
         self._h = 0

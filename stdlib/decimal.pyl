@@ -59,10 +59,17 @@ class _LocalCM:
         setcontext(self._saved)
         return False
 
-def localcontext(ctx=None):
-    # ctx 缺省 → 当前 context 拷贝；显式 ctx → 直接设为当前（CPython _pydecimal 同型）
+def localcontext(ctx=None, **kwargs):
+    # ctx 缺省 → 当前 context 拷贝；显式 ctx → 直接设为当前（CPython _pydecimal 同型）；
+    # kwargs 覆盖副本上的对应属性（属性不存在报 TypeError）。
     if ctx is None:
         ctx = getcontext().copy()
+    elif kwargs:
+        ctx = ctx.copy()
+    for k in kwargs:
+        if not hasattr(ctx, k):
+            raise TypeError("'%s' is an invalid keyword argument for localcontext()" % (k,))
+        setattr(ctx, k, kwargs[k])
     return _LocalCM(ctx)
 
 # ---------------- __format__ 引擎（脚本层；数值渲染原生 _decimal._fmt） ----------------

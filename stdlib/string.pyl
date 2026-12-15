@@ -265,7 +265,7 @@ class Formatter:
         if conversion == 'r':
             return repr(value)
         if conversion == 'a':
-            return repr(value)
+            return ascii(value)
         raise ValueError('Unknown conversion specifier ' + conversion)
 
     def format_field(self, value, format_spec):
@@ -292,6 +292,8 @@ class Formatter:
                     i = i + 2
                 else:
                     field, i = cls._parse_field(fmt, i + 1)
+                    if '{' in field:
+                        raise ValueError("Nested replacement fields are not allowed")
                     conv = None
                     spec = ''
                     if i < n and fmt[i] == '!':
@@ -315,7 +317,9 @@ class Formatter:
             else:
                 literal.append(ch)
                 i = i + 1
-        out.append((''.join(literal), None, None, None))
+        tail = ''.join(literal)
+        if tail or not out:
+            out.append((tail, None, None, None))
         return out
 
     @classmethod
