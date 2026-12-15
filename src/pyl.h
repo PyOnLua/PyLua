@@ -2064,19 +2064,20 @@ struct PinGuard {
 // fresh 容器/对象临时根：T 为 GCObject 派生类型指针（List*/Dict*/Set*/…）
 template <typename T>
 struct Rooted {
-  VM& vm; uint32_t slot;
+  VM& vm; Coroutine* co; uint32_t slot;
  private:
   T obj;  // 缓存：仅供本类内部调试读取；唯一真相是槽（get/operator*）
  public:
-  Rooted(VM& vm_, T o) : vm(vm_), slot(gc_pin(vm_, v_ptrv(o))), obj(o) {}
-  ~Rooted() { gc_unpin(vm, slot); }
+  Rooted(VM& vm_, T o) : vm(vm_), co(vm_.co), slot(gc_pin(vm_, v_ptrv(o))), obj(o) {}
+  // 跨 pyl_resume/协程切换后仍按创建时的协程槽位解引用与回收（不再读 vm.co）
+  ~Rooted() { gc_unpin_at(co, slot); }
   Rooted(const Rooted&) = delete;
   Rooted& operator=(const Rooted&) = delete;
   // 搬迁 GC：根槽才是真相；每次解引用都从槽重取。obj 缓存已私有化。
-  [[nodiscard]] T get() const { return (T)v_ptr(vm.co->roots[slot]); }
+  [[nodiscard]] T get() const { return (T)v_ptr(co->roots[slot]); }
   operator T() const { return get(); }
   T operator->() const { return get(); }
-  void rebind(T o2) { obj = o2; vm.co->roots[slot] = v_ptrv(o2); }  // 换持（旧值交 GC）
+  void rebind(T o2) { obj = o2; co->roots[slot] = v_ptrv(o2); }  // 换持（旧值交 GC）
 };
 // 迭代器+当前元素双根（元素 pin 咽喉点化后保留为纵深防御）：next 命中即刷新元素槽
 struct IterGuard {
@@ -2109,7 +2110,13 @@ struct SbGuard {
 };
 // RootScope 水位：roots 数组的精确上界。批量 pin 一次性回收，LIFO 配对。
 inline uint32_t gc_pin_frame(VM& vm) { return vm.co->roots_n; }
-inline void gc_unpin_frame(VM& vm, uint32_t frame) { vm.co->roots_n = frame; }
+inline void gc_unpin_frame(VM& vm, uint32_t frame) {
+  Coroutine* co = vm.co;
+  // 水位只能回收、不能回抬；截断时清空 [frame, roots_n) 防陈旧 Value 留槽。
+  if (frame >= co->roots_n) return;
+  for (uint32_t i = frame; i < co->roots_n; i++) co->roots[i] = VAL_NONE;
+  co->roots_n = frame;
+}
 
 // ============ 作用域根（精确根）============
 // native/host 的唯一临时根机制：所有跨 safepoint 的活值必须进入 roots[0, roots_n)。
@@ -2126,7 +2133,11 @@ struct RootScope {
       abort();
     }
 #endif
-    co->roots_n = wm;
+    uint32_t n = co->roots_n;
+    if (n > wm) {
+      for (uint32_t i = wm; i < n; i++) co->roots[i] = VAL_NONE;
+      co->roots_n = wm;
+    }
   }
   RootScope(const RootScope&) = delete;
   RootScope& operator=(const RootScope&) = delete;
@@ -2245,17 +2256,19 @@ class Handle;
 template <class T>
 class Root {
  public:
-  Root(VM& vm, T* obj) : vm_(&vm), idx_(gc_pin(vm, v_ptrv(obj))) {}
-  explicit Root(VM& vm, Value v) : vm_(&vm), idx_(gc_pin(vm, v)) {}
+  Root(VM& vm, T* obj)
+      : vm_(&vm), co_(vm.co), idx_(gc_pin(vm, v_ptrv(obj))) {}
+  explicit Root(VM& vm, Value v)
+      : vm_(&vm), co_(vm.co), idx_(gc_pin(vm, v)) {}
   ~Root() {
-    if (vm_ && idx_ != 0xFFFFFFFFu) gc_unpin_at(vm_->co, idx_);
+    if (co_ && idx_ != 0xFFFFFFFFu) gc_unpin_at(co_, idx_);
   }
   Root(const Root&) = delete;
   Root& operator=(const Root&) = delete;
 
   [[nodiscard]] Handle<T> handle() const;
-  [[nodiscard]] Value value() const { return vm_->co->roots[idx_]; }
-  void set(Value v) { vm_->co->roots[idx_] = v; }
+  [[nodiscard]] Value value() const { return co_->roots[idx_]; }
+  void set(Value v) { co_->roots[idx_] = v; }
   void set(T* p) { set(v_ptrv(p)); }
   // 裸指针只能凭 NoGCGuard 取出；每次调用都从根槽重读最新地址。
   [[nodiscard]] T* raw(const NoGCGuard&) const {
@@ -2266,27 +2279,28 @@ class Root {
   template <class U>
   friend class Handle;
   VM* vm_;
+  Coroutine* co_;
   uint32_t idx_;
 };
 
-// Handle<T>：Root 的只读索引视图；只能由 Root<T> 构造。
+// Handle<T>：Root 的只读索引视图；只能由 Root<T> 构造（绑定创建时协程槽）。
 template <class T>
 class Handle {
  public:
-  Handle(const Root<T>& r) : vm_(r.vm_), idx_(r.idx_) {}
+  Handle(const Root<T>& r) : co_(r.co_), idx_(r.idx_) {}
   Handle(const Handle&) = default;
   Handle& operator=(const Handle&) = default;
 
   Handle(T*) = delete;
   Handle& operator=(T*) = delete;
 
-  [[nodiscard]] Value value() const { return vm_->co->roots[idx_]; }
+  [[nodiscard]] Value value() const { return co_->roots[idx_]; }
   [[nodiscard]] T* raw(const NoGCGuard&) const {
     return reinterpret_cast<T*>(v_ptr(value()));
   }
 
  private:
-  VM* vm_;
+  Coroutine* co_;
   uint32_t idx_;
 };
 

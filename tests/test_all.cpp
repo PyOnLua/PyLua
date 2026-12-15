@@ -1671,6 +1671,8 @@ static void kt_oom_fn(VM& vm, void* ud) {
 static void test_typed_roots() {
   mark("[troot] enter\n");
   VM* vm = vm_create();
+  Coroutine* co = vm->co;
+  uint32_t base = co->roots_n;
   Value lv = v_ptrv(pyl_new_list(*vm));
   {
     Root<List> r(*vm, (List*)v_ptr(lv));
@@ -1698,6 +1700,33 @@ static void test_typed_roots() {
     CHECK(h.value() == l2);
   }
   CHECK(vm->no_gc_depth == 0);
+  // M-06/M-07：Root/Rooted 析构按创建时协程槽回收并清槽；gc_unpin_frame 不得回抬水位。
+  CHECK(co->roots_n == base);
+  if (base < co->roots_cap) CHECK(co->roots[base] == VAL_NONE);
+  {
+    uint32_t f = gc_pin_frame(*vm);
+    gc_pin(*vm, v_ptrv(pyl_new_list(*vm)));
+    CHECK(co->roots_n == f + 1);
+    gc_unpin_frame(*vm, f);
+    CHECK(co->roots_n == f);
+    if (f < co->roots_cap) CHECK(co->roots[f] == VAL_NONE);
+    gc_unpin_frame(*vm, f + 7);  // 陈旧上界不得抬高 roots_n
+    CHECK(co->roots_n == f);
+    {
+      RootScope rs(*vm);
+      rs.pin(v_ptrv(pyl_new_list(*vm)));
+      CHECK(co->roots_n == f + 1);
+    }
+    CHECK(co->roots_n == f);
+    if (f < co->roots_cap) CHECK(co->roots[f] == VAL_NONE);
+    {
+      Rooted<List*> rr(*vm, pyl_new_list(*vm));
+      CHECK(rr.get() != nullptr);
+      CHECK(co->roots_n == f + 1);
+    }
+    CHECK(co->roots_n == f);
+    if (f < co->roots_cap) CHECK(co->roots[f] == VAL_NONE);
+  }
   // Root<Dict>：字典跨 GC 保活 + 内容可读（容器类搬移的典型路径）
   {
     Dict* d = pyl_new_dict(*vm);
@@ -3321,6 +3350,69 @@ static void test_gc_weakref_multi_minor() {
   // Phase 1 no-move 基线：该用例断言旧搬迁/分代/增量相位内部；
   // 对应能力在 Phase 2 恢复后重新启用（mm_smoke 已覆盖内核路径）。
   mark("[gc-weakref-multi-minor] done\n");
+}
+
+// 审核-15 §6.12：weak_pending 扩容失败时 gc_on_weak_clear 必须清 callback 且不保持
+// referent 复活（旧实现返回 true 且留下陈旧 callback，回调永不执行）。
+static mm::AllocFn g_weak_oom_orig = nullptr;
+static void* g_weak_oom_fail_ptr = nullptr;
+static bool g_weak_oom_hit = false;
+static void* weak_oom_alloc(void* ud, void* p, size_t os, size_t ns) {
+  if (p && p == g_weak_oom_fail_ptr) {
+    g_weak_oom_hit = true;
+    return nullptr;
+  }
+  return g_weak_oom_orig(ud, p, os, ns);
+}
+static void test_gc_weak_clear_oom() {
+  mark("[gc-weak-clear-oom] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  Dict* env = pyl_new_dict(vm);
+  uint32_t p_env = gc_pin(vm, v_ptrv(env));
+  const char* src =
+      "import weakref\n"
+      "class B:\n"
+      "    pass\n"
+      "def make():\n"
+      "    b = B()\n"
+      "    return weakref.ref(b, lambda r: None)\n"
+      "w = make()\n";
+  CHECK(pyl_run_source_env(vm, src, (uint32_t)strlen(src), "<weakoom>", env) == 0);
+  // 预置一个已满小队列，使 weak_pending_push 进入 gc_arr_grow；临时失败该次 realloc。
+  Value* dummy = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, 2 * sizeof(Value));
+  CHECK(dummy != nullptr);
+  dummy[0] = VAL_NONE;
+  dummy[1] = VAL_NONE;
+  Value* old_q = vm.weak_pending;
+  uint32_t old_n = vm.weak_pending_n;
+  uint32_t old_cap = vm.weak_pending_cap;
+  vm.weak_pending = dummy;
+  vm.weak_pending_n = 1;
+  vm.weak_pending_cap = 1;
+  g_weak_oom_orig = vm.alloc_fn;
+  g_weak_oom_fail_ptr = dummy;
+  g_weak_oom_hit = false;
+  vm.alloc_fn = &weak_oom_alloc;
+  gc_full(vm);
+  vm.alloc_fn = g_weak_oom_orig;
+  CHECK(g_weak_oom_hit);
+  env = (Dict*)v_ptr(vm.co->roots[p_env]);
+  Value wv = VAL_NONE;
+  CHECK(dict_get_str(vm, env, pyl_str_c(vm, "w"), &wv));
+  CHECK(v_is_ptr(wv) && v_ptr(wv)->tt == T_WEAKREF);
+  if (v_is_ptr(wv) && v_ptr(wv)->tt == T_WEAKREF) {
+    WeakRef* w = (WeakRef*)v_ptr(wv);
+    CHECK(w->callback == VAL_NONE);
+    CHECK(w->referent == VAL_NONE);
+  }
+  vm.alloc_fn(vm.alloc_ud, dummy, 2 * sizeof(Value), 0);
+  vm.weak_pending = old_q;
+  vm.weak_pending_n = old_n;
+  vm.weak_pending_cap = old_cap;
+  gc_unpin(vm, p_env);
+  vm_destroy(vmp);
+  mark("[gc-weak-clear-oom] done\n");
 }
 
 // MEDIUM M11：顶层 nonlocal / 形参与 global·nonlocal 冲突 / 无外层绑定的 nonlocal /
@@ -5753,6 +5845,7 @@ int main(int argc, char** argv) {
     {"gc_sweep_alloc_barrier", test_gc_sweep_alloc_barrier},
     {"gc_major_freeze_rem", test_gc_major_freeze_rem},
     {"gc_weakref_multi_minor", test_gc_weakref_multi_minor},
+    {"gc_weak_clear_oom", test_gc_weak_clear_oom},
     {"audit11_compiler_scope", test_audit11_compiler_scope},
     {"gc_atomic_may_young", test_gc_atomic_may_young},
     {"gc_destroy_mid_sweep_view", test_gc_destroy_mid_sweep_view},

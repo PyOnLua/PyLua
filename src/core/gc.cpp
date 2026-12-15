@@ -1641,7 +1641,13 @@ static bool gc_on_weak_clear(void* user, Value* slot, Value dead) {
   auto* w = reinterpret_cast<WeakRef*>(reinterpret_cast<char*>(slot) -
                                        offsetof(WeakRef, referent));
   if (w->callback == VAL_NONE) return false;
-  if (weak_pending_push(vm, w->callback, dead)) w->callback = VAL_NONE;
+  if (!weak_pending_push(vm, w->callback, dead)) {
+    // 入队扩容失败（OOM）：丢弃回调并清槽，避免陈旧 callback 留在弱引用上、
+    // 又因返回 true 白保活 referent 一轮（回调已不可能执行）。
+    w->callback = VAL_NONE;
+    return false;
+  }
+  w->callback = VAL_NONE;
   // 回调要读 referent（如 obj.v）：必须保活到 drain。
   return true;
 }
@@ -1779,6 +1785,7 @@ static void gc_note_major_end(VM& vm) {
 }
 
 void gc_minor(VM& vm) {
+  gc_assert_allowed(vm, "gc_minor");
   GC& g = vm.gc;
   if (!g.heap || g.freeze || g.user_pause) return;
   if (!g.del_str && !g.oom_pending) g.del_str = pyl_str_c(vm, "__del__");
@@ -1800,6 +1807,7 @@ void gc_minor(VM& vm) {
 }
 
 void gc_full(VM& vm) {
+  gc_assert_allowed(vm, "gc_full");
   GC& g = vm.gc;
   // 显式 gc.collect() 不受 gc.disable 影响（CPython 口径）；只认编译期/临界段冻结。
   if (!g.heap || g.freeze) return;
@@ -1837,6 +1845,7 @@ static size_t gc_major_budget(const GC& g) {
 }
 
 void gc_check(VM& vm) {
+  gc_assert_allowed(vm, "gc_check");
   GC& g = vm.gc;
   if (!g.heap || g.freeze || g.user_pause) return;
   if (!g.del_str && !g.oom_pending) g.del_str = pyl_str_c(vm, "__del__");
@@ -2070,6 +2079,7 @@ void pyl_gc_set_young_auto(VM& vm, bool on) { vm.gc.young_auto = on ? 1 : 0; }
 
 // 显式 safepoint / pyl_gc_poll 的入口在 pyl.h 内联（gc_due 门控）；此处只保留 native 轮询语义。
 void pyl_gc_poll(VM& vm) {
+  gc_assert_allowed(vm, "pyl_gc_poll");
   gc_safepoint(vm);
 }
 
