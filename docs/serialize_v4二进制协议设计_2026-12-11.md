@@ -1,6 +1,6 @@
 # serialize v4 二进制协议设计（2026-12-11）
 
-> 状态：设计定稿，待实施。本文是 `src/core/serialize.cpp` 从文本协议切换为二进制 v4 的实施依据。
+> 状态：已实施（2026-12-15，`src/core/serialize.cpp` 为二进制 v4：`dumps()` 返回 bytes、`loads()` 只收 bytes/bytearray、首字节 0x04；回归用例 743/744；旧 v2/v3 文本载荷不再兼容）。
 > 关联文档：`docs/序列化优化.md`（性能瓶颈与优化建议）、`docs/标准库说明.md`（用户可见模块说明）。
 
 ## 1. 背景与决策
