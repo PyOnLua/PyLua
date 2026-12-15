@@ -471,8 +471,9 @@ static pyl_value x_new_object(pyl_vm* v, const pyl_obj_hooks* hooks, void* self)
     return PYL_UNDEF;
   }
   ExtSelfGuard esg(vm);
+  PluginObj* po = nullptr;
   try {
-  PluginObj* po = (PluginObj*)gc_alloc(vm, T_PLUGIN, sizeof(PluginObj));
+  po = (PluginObj*)gc_alloc(vm, T_PLUGIN, sizeof(PluginObj));
   po->hooks = hooks;
   po->self = self;
   po->type = nullptr;
@@ -496,6 +497,13 @@ static pyl_value x_new_object(pyl_vm* v, const pyl_obj_hooks* hooks, void* self)
   }
   return w.out;
   } catch (...) {
+    // 审计-15 H-20：RootScope::pin 等构造窗 OOM 时 po 已写好 hooks/self，必须清空字段，
+    // 否则插件收到错误已 on_fail 释放 self，GC sweep 再经 hooks->free 二次释放。
+    if (po) {
+      po->hooks = nullptr;
+      po->self = nullptr;
+      po->type = nullptr;
+    }
     abi_oom_pending(vm);
     return PYL_UNDEF;
   }

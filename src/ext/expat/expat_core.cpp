@@ -44,9 +44,25 @@ static int get_handler(ParseCtx* c, const char* name, pyl_value* out) {
   int err = 0;
   const pyl_ApiV1* api = c->api;
   pyl_vm* vm = c->vm;
+  // H-22：回调参数构造或查找期间的 OOM/pending 必须停机，不能被后续 getitem/pcall 吞掉。
+  if (c->failed || api->pending(vm)) {
+    c->failed = 1;
+    XML_StopParser(c->parser, XML_FALSE);
+    return 0;
+  }
   // dict 查找（str 键）无用户代码 / 无 GC 安全点：key 与结果都不需挂根
   pyl_value key = api->new_str(vm, name, strlen(name));
+  if (api->pending(vm)) {
+    c->failed = 1;
+    XML_StopParser(c->parser, XML_FALSE);
+    return 0;
+  }
   pyl_value v = api->getitem(vm, c->handlers, key, &err);
+  if (api->pending(vm)) {
+    c->failed = 1;
+    XML_StopParser(c->parser, XML_FALSE);
+    return 0;
+  }
   if (err) return 0;
   if (v == PYL_NONE || v == PYL_UNDEF) return 0;
   *out = v;
@@ -88,9 +104,14 @@ static int call_handler(ParseCtx* c, const char* name, const pyl_value* args, in
   pyl_vm* vm = c->vm;
   // pcall 入口把 fn/实参压栈成根，无需逐个挂根
   int found = get_handler(c, name, &fn);
+  if (api->pending(vm)) {
+    c->failed = 1;
+    XML_StopParser(c->parser, XML_FALSE);
+    return 0;
+  }
   if (found) api->pcall(vm, fn, args, n, &err);
   if (!found) return 0;
-  if (err) {
+  if (err || api->pending(vm)) {
     c->failed = 1;
     XML_StopParser(c->parser, XML_FALSE);
     return 0;
@@ -316,6 +337,7 @@ static void XMLCALL cb_element_decl(void* ud, const XML_Char* name, XML_Content*
       c->api->pcall_native(c->vm, elem_decl_cb, &r, &e)) {
     c->failed = 1;
     XML_StopParser(c->parser, XML_FALSE);
+    if (e != PYL_NONE && e != PYL_UNDEF) c->api->raise_value(c->vm, e);
   }
   XML_FreeContentModel(c->parser, model);
   if (c->api->pending(c->vm)) {
@@ -562,9 +584,14 @@ static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
     po->in_parse = 0;
     c->handlers = PYL_NONE;        // 不在插件对象里留脚本值（hooks 无 mark 钩子）
     free(copy);
-    // ABI v9 槽不抛：回调体内 OOM 只登记 pending。先于 c->failed/rc 判定返回哨兵，
-    // 让宿主边界把 MemoryError 原样抛出，而不是返回"成功"或伪造 code=-2 结果。
-    if (api->pending(vm)) return PYL_UNDEF;
+    // ABI v9 槽不抛：回调体内 OOM 只登记 pending。解析器状态已不可信：先置毒并释放
+    // （H-21：此前 pending 分支直接返回，poisoned 保持 0 且解析器泄漏）。
+    if (api->pending(vm)) {
+      XML_ParserFree(po->p);
+      po->p = NULL;
+      po->poisoned = 1;
+      return PYL_UNDEF;
+    }
     if (aborted) {
       // pcall_native 落点收到异常（非 ABI v9 槽的 C++ 异常等）：解析器状态不可信，
       // 废弃（handler 深度未复位时 XML_ParserFree 自身 no-op，仅泄漏）并置毒；
