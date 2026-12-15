@@ -1,0 +1,12 @@
+meta-data-priority meta-data
+meta-nondata class-y meta-nondata
+meta-getattribute-fallback mget:zz mget:zz True
+object-getattribute-no-fallback True
+descr-attrerr-fallback fallback:d fallback:d True
+object-getattribute-descr True
+meta-data-attrerr-fallback mfallback:m mfallback:m True
+meta-getattr-raise False D
+meta-property prop:CP
+class-basic True
+isabstractmethod True
+768 done

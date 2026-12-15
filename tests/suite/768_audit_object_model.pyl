@@ -1,0 +1,149 @@
+# 768 — 审核-15 对象模型/描述符 MEDIUM：
+#   元类数据描述符优先于类字典；元类 __getattribute__ AttributeError 回落 __getattr__；
+#   类描述符 __get__ AttributeError 回落元类 __getattr__；descr_field_get __isabstractmethod__。
+
+class D:
+    def __get__(self, obj, objtype=None):
+        return 'meta-data'
+    def __set__(self, obj, val):
+        pass
+
+class M(type):
+    x = D()
+
+class C(metaclass=M):
+    x = 'class-val'
+
+r1 = C.x
+print('meta-data-priority', r1)
+assert r1 == 'meta-data'
+
+class ND:
+    def __get__(self, obj, objtype=None):
+        return 'meta-nondata'
+
+class M2(type):
+    y = ND()
+
+class C2(metaclass=M2):
+    y = 'class-y'
+
+class C2b(metaclass=M2):
+    pass
+
+r2 = C2.y
+r3 = C2b.y
+print('meta-nondata', r2, r3)
+assert r2 == 'class-y' and r3 == 'meta-nondata'
+
+class M3(type):
+    def __getattribute__(cls, name):
+        raise AttributeError(name)
+    def __getattr__(cls, name):
+        return 'mget:' + name
+
+class C3(metaclass=M3):
+    pass
+
+r4 = C3.zz
+r5 = getattr(C3, 'zz', 'd')
+r6 = hasattr(C3, 'zz')
+print('meta-getattribute-fallback', r4, r5, r6)
+assert r4 == 'mget:zz' and r5 == 'mget:zz' and r6
+
+no_fb = False
+try:
+    object.__getattribute__(C3, 'zz')
+except AttributeError:
+    no_fb = True
+print('object-getattribute-no-fallback', no_fb)
+assert no_fb
+
+class D2:
+    def __get__(self, obj, objtype=None):
+        raise AttributeError('boom')
+
+class M4(type):
+    d = D2()
+    def __getattr__(cls, name):
+        return 'fallback:' + name
+
+class C4(metaclass=M4):
+    pass
+
+r7 = C4.d
+r8 = getattr(C4, 'd', 'def')
+r9 = hasattr(C4, 'd')
+print('descr-attrerr-fallback', r7, r8, r9)
+assert r7 == 'fallback:d' and r8 == 'fallback:d' and r9
+
+obj_raised = False
+try:
+    object.__getattribute__(C4, 'd')
+except AttributeError:
+    obj_raised = True
+print('object-getattribute-descr', obj_raised)
+assert obj_raised
+
+class MD2:
+    def __get__(self, obj, objtype=None):
+        raise AttributeError('meta-boom')
+    def __set__(self, obj, val):
+        pass
+
+class M5(type):
+    m = MD2()
+    def __getattr__(cls, name):
+        return 'mfallback:' + name
+
+class C5(metaclass=M5):
+    pass
+
+r10 = C5.m
+r11 = getattr(C5, 'm', 'def')
+r12 = hasattr(C5, 'm')
+print('meta-data-attrerr-fallback', r10, r11, r12)
+assert r10 == 'mfallback:m' and r11 == 'mfallback:m' and r12
+
+class M6(type):
+    def __getattr__(cls, name):
+        raise AttributeError('none:' + name)
+
+class C6(metaclass=M6):
+    pass
+
+r13 = hasattr(C6, 'no')
+r14 = getattr(C6, 'no', 'D')
+print('meta-getattr-raise', r13, r14)
+assert not r13 and r14 == 'D'
+
+class MP(type):
+    @property
+    def p(cls):
+        return 'prop:' + cls.__name__
+
+class CP(metaclass=MP):
+    p = 'class-p'
+
+r15 = CP.p
+print('meta-property', r15)
+assert r15 == 'prop:CP'
+
+# 类对象基础属性不受影响
+class Plain:
+    pass
+p_ok = Plain.__class__ is type and Plain.__name__ == 'Plain' and Plain.__dict__ is not None
+print('class-basic', p_ok)
+assert p_ok
+
+# __isabstractmethod__ 读取仍正常（含非数据类属性）
+class AbsBase:
+    pass
+def af():
+    pass
+af.__isabstractmethod__ = True
+pr = property(af)
+ab_ok = pr.__isabstractmethod__ is True
+print('isabstractmethod', ab_ok)
+assert ab_ok
+print('768 done')

@@ -3338,27 +3338,36 @@ static Value descr_native_payload(VM& vm, Value obj) {
 
 // getset 字段读取（CPython property.fget/fset/fdel/__doc__、classmethod/staticmethod.__func__、
 // 三者 __isabstractmethod__）：原生载荷直读，不绑定（数据描述符语义）。
+// 载荷 T_WRAPPER 可搬且函数 attrs 可为 generic 字典：键 __hash__/__eq__ 可重入搬迁，
+// 跨 dict_get_str 不得复用入口裸 Wrapper*（每次从 PinGuard 重取）。
 static bool descr_field_get(VM& vm, Value obj, Str* name, Value* out) {
-  Value wv = descr_native_payload(vm, obj);
+  PinGuard pobj(vm, obj);
+  Value wv = descr_native_payload(vm, pobj.get());
   if (wv == VAL_UNDEF) return false;
-  Wrapper* w = (Wrapper*)v_ptr(wv);
-  if (w->kind == W_PROPERTY) {
-    if (str_eq(name, pyl_str_c(vm, "fget"))) { *out = w->a; return true; }
-    if (str_eq(name, pyl_str_c(vm, "fset"))) { *out = w->b; return true; }
-    if (str_eq(name, pyl_str_c(vm, "fdel"))) { *out = w->c; return true; }
-    if (str_eq(name, pyl_str_c(vm, "__doc__"))) { *out = w->d; return true; }
+  PinGuard pw(vm, wv);
+  auto W = [&]() -> Wrapper* { return (Wrapper*)v_ptr(pw.get()); };
+  if (W()->kind == W_PROPERTY) {
+    if (str_eq(name, pyl_str_c(vm, "fget"))) { *out = W()->a; return true; }
+    if (str_eq(name, pyl_str_c(vm, "fset"))) { *out = W()->b; return true; }
+    if (str_eq(name, pyl_str_c(vm, "fdel"))) { *out = W()->c; return true; }
+    if (str_eq(name, pyl_str_c(vm, "__doc__"))) { *out = W()->d; return true; }
   } else if (str_eq(name, pyl_str_c(vm, "__func__"))) {
-    *out = w->a;
+    *out = W()->a;
     return true;
   }
   if (str_eq(name, pyl_str_c(vm, "__isabstractmethod__"))) {
-    int ncheck = w->kind == W_PROPERTY ? 3 : 1;
+    Str* abl = pyl_str_c(vm, "__isabstractmethod__");  // 先驻留：分配后可搬迁 Wrapper
+    int ncheck = W()->kind == W_PROPERTY ? 3 : 1;
     for (int i = 0; i < ncheck; i++) {  // nogc: 只产出布尔，本轮不产根
-      Value f = i == 0 ? w->a : i == 1 ? w->b : w->c;
+      Value f = i == 0 ? W()->a : i == 1 ? W()->b : W()->c;
       if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION && ((Function*)v_ptr(f))->attrs) {
+        LocalPin lpf(vm, f);
+        Function* fn = (Function*)v_ptr(lpf.get());
         Value av;
-        if (dict_get_str(vm, ((Function*)v_ptr(f))->attrs, pyl_str_c(vm, "__isabstractmethod__"),
-                         &av) && v_truthy_raw(av)) { *out = VAL_TRUE; return true; }
+        if (dict_get_str(vm, fn->attrs, abl, &av) && v_truthy_raw(av)) {
+          *out = VAL_TRUE;
+          return true;
+        }
       }
     }
     *out = VAL_FALSE;
@@ -3562,6 +3571,29 @@ static bool descr_class_get(VM& vm, Value cv, Value obj, Value objtype, Value* o
   if (rc < 0) pyl_throw(vm, exc);
   *out = pcv.get();
   return true;
+}
+
+// 元类数据描述符优先（CPython type_getattro 第一阶段）：类对象属性查找先看
+// type(C) 的 MRO 上是否有数据描述符（__set__/__delete__），有则先于 C 自身类字典调用。
+// 返回 1=*out 已产出；-1=__get__ 抛 AttributeError（*exc 带异常）；0=无数据描述符。
+static int meta_data_descr_get(VM& vm, Type* t, Value obj, Str* name, Value* out, Value* exc) {
+  Type* mt = t->meta;
+  if (!mt || mt == t || mt == vm.prim_types[PK_TYPE]) return 0;
+  Value mv = type_find_attr(vm, mt, name);
+  if (mv == VAL_UNDEF || !v_is_ptr(mv)) return 0;
+  LocalPin lpmv(vm, mv);
+  uint32_t dk = pyl_descr_kind(vm, lpmv.get());
+  if (!(dk & (TF_HAS_SET | TF_HAS_DELETE))) return 0;
+  if (!(dk & TF_HAS_GET)) {  // 仅 __set__/__delete__：描述符对象本身
+    *out = lpmv.get();
+    return 1;
+  }
+  Value mtype_v = v_ptrv(mt);
+  int rc = descr_get_call(vm, lpmv.get(), obj, mtype_v, out, exc);
+  if (rc > 0) return 1;
+  if (rc < 0) return -1;
+  *out = lpmv.get();  // HAS_GET 与 __get__ 不一致（并发修改类字典的防御）
+  return 1;
 }
 
 // 属性解析产物（内联缓存消费，技术方案 §5.3）
@@ -3951,13 +3983,27 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
     }
     if (o->tt == T_TYPE) {
       Type* t = (Type*)o;
+      auto meta_getattr_swallow = [&](Value* res) -> bool {
+        Type* mt = t->meta ? t->meta : vm.prim_types[PK_TYPE];
+        if (mt == vm.prim_types[PK_TYPE]) return false;
+        Value hf = type_find_attr(vm, mt, pyl_rstr(vm, RID_GETATTR));
+        if (v_is_ptr(hf) && (v_ptr(hf)->tt == T_FUNCTION || v_ptr(hf)->tt == T_NATIVE)) {
+          Value hargs[2] = {obj, v_ptrv(name)};
+          return try_call_swallows(vm, hf, hargs, 2, 1, ATTR, res);
+        }
+        return false;
+      };
       // 元类覆盖 __getattribute__：与 pyl_getattr 同口径（先于默认类字典查找）。
+      // AttributeError 回落元类 __getattr__（CPython slot_tp_getattro_hook）。
       Type* mt0 = t->meta ? t->meta : vm.prim_types[PK_TYPE];
       if (mt0 != vm.prim_types[PK_TYPE]) {
         Value gf = type_find_attr(vm, mt0, pyl_str_c(vm, "__getattribute__"));
         if (v_is_ptr(gf) && v_ptr(gf)->tt == T_FUNCTION) {
           Value gargs[2] = {obj, v_ptrv(name)};
-          return try_call_swallows(vm, gf, gargs, 2, 1, ATTR, out);
+          Value r;
+          if (pyl_pcall(vm, gf, gargs, 2, &r) == 0) { *out = r; return true; }
+          if (!exc_is(vm, r, EXC_ATTRIBUTE)) pyl_throw(vm, r);
+          return meta_getattr_swallow(out);
         }
       }
       if (t->name && str_eq(name, pyl_rstr(vm, RID_NAME))) { *out = v_ptrv(t->name); return true; }
@@ -3965,12 +4011,19 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         Value sv;
         if (type_getset_attr(vm, t, name, &sv)) { *out = sv; return true; }
       }
+      // 元类数据描述符优先于类自身字典（CPython type_getattro）
+      {
+        Value mout, mex;
+        int mrc = meta_data_descr_get(vm, t, obj, name, &mout, &mex);
+        if (mrc > 0) { *out = mout; return true; }
+        if (mrc < 0) return meta_getattr_swallow(out);
+      }
       Value cv = type_find_attr(vm, t, name);
       if (cv == VAL_UNDEF && t->meta && t->meta != t) {
         // 类自身 MRO 未命中：回落到元类的 MRO（同 pyl_getattr——普通方法绑定到类，元类上的 classmethod 绑定到元类自己）
         Value mv = type_find_attr(vm, t->meta, name);
         if (mv != VAL_UNDEF) {
-          // 通用描述符：元类属性以 (C, meta) 调 __get__；AttributeError 视同未命中
+          // 通用描述符：元类属性以 (C, meta) 调 __get__；AttributeError 回落元类 __getattr__
           if (v_is_ptr(mv)) {
             LocalPin lpmv(vm, mv);
             uint32_t dk = pyl_descr_kind(vm, lpmv.get());
@@ -3979,7 +4032,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
                 Value exc;
                 int rc = descr_get_call(vm, lpmv.get(), obj, v_ptrv(t->meta), out, &exc);
                 if (rc > 0) return true;
-                if (rc < 0) return false;
+                if (rc < 0) return meta_getattr_swallow(out);
               }
               *out = lpmv.get();
               return true;
@@ -4004,17 +4057,9 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
           return true;
         }
         // 元类 __getattr__：默认查找未命中时调用（与 pyl_getattr 同口径）
-        Type* mt = t->meta ? t->meta : vm.prim_types[PK_TYPE];
-        if (mt != vm.prim_types[PK_TYPE]) {
-          Value hf = type_find_attr(vm, mt, pyl_rstr(vm, RID_GETATTR));
-          if (v_is_ptr(hf) && (v_ptr(hf)->tt == T_FUNCTION || v_ptr(hf)->tt == T_NATIVE)) {
-            Value hargs[2] = {obj, v_ptrv(name)};
-            return try_call_swallows(vm, hf, hargs, 2, 1, ATTR, out);
-          }
-        }
-        return false;
+        return meta_getattr_swallow(out);
       }
-      // 通用描述符：C.x 以 (None, C) 调 __get__；AttributeError 视同未命中（三参 getattr 语义）
+      // 通用描述符：C.x 以 (None, C) 调 __get__；AttributeError 回落元类 __getattr__（三参 getattr 语义）
       if (v_is_ptr(cv)) {
         LocalPin pcv(vm, cv);
         uint32_t dk = pyl_descr_kind(vm, pcv.get());
@@ -4023,9 +4068,9 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
             Value exc;
             int rc = descr_get_call(vm, pcv.get(), VAL_NONE, obj, out, &exc);
             if (rc > 0) return true;
-            if (rc < 0) return false;
+            if (rc < 0) return meta_getattr_swallow(out);
           }
-          *out = pcv.get();  // 数据描述符无 __get__：对象本身
+          *out = pcv.get();
           return true;
         }
         cv = pcv.get();
@@ -4567,6 +4612,12 @@ Value type_getattr_default(VM& vm, Value obj, Str* name) {
         Value sv;
         if (type_getset_attr(vm, t, name, &sv)) return sv;
       }
+      {  // 元类数据描述符优先于类自身字典（CPython type_getattro）
+        Value mv, mex;
+        int mrc = meta_data_descr_get(vm, t, obj, name, &mv, &mex);
+        if (mrc > 0) return mv;
+        if (mrc < 0) pyl_throw(vm, mex);
+      }
       Value cv = type_find_attr(vm, t, name);
       if (cv != VAL_UNDEF) {
         LocalPin lpcv(vm, cv);  // 描述符 __get__ 可重入搬迁
@@ -4900,7 +4951,16 @@ static Value pyl_getattr_impl(VM& vm, Value obj, Str* name, bool use_getattr, bo
         Value gf = type_find_attr(vm, mt, pyl_str_c(vm, "__getattribute__"));
         if (v_is_ptr(gf) && v_ptr(gf)->tt == T_FUNCTION) {
           Value gargs[2] = {obj, v_ptrv(name)};
-          return pyl_call(vm, gf, gargs, 2);
+          Value r;
+          if (pyl_pcall(vm, gf, gargs, 2, &r) == 0) return r;
+          if (!exc_is(vm, r, EXC_ATTRIBUTE)) pyl_throw(vm, r);
+          // 元类 __getattribute__ 抛 AttributeError：回落元类 __getattr__（CPython slot_tp_getattro_hook）
+          Value hf = use_getattr ? type_find_attr(vm, mt, pyl_rstr(vm, RID_GETATTR)) : VAL_UNDEF;
+          if (v_is_ptr(hf) && (v_ptr(hf)->tt == T_FUNCTION || v_ptr(hf)->tt == T_NATIVE)) {
+            Value hargs[2] = {obj, v_ptrv(name)};
+            return pyl_call(vm, hf, hargs, 2);
+          }
+          pyl_throw(vm, r);
         }
         // 元类覆盖了 __getattr__：默认查找未命中（AttributeError）时才调它——同实例的 __getattr__。
         // object.__getattribute__ 默认语义不回落 __getattr__。
