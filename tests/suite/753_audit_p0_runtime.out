@@ -1,0 +1,14 @@
+serialize invalid utf8: True
+serialize overlong utf8: True
+csv nonstr kw: True
+recv none: None
+recv false: False
+try empty: None
+try false: False
+closed recv: True
+arecv none/false/closed: (None, False, 'Closed')
+bad-first call then ok: 3
+super first: 9 10
+alias: 11
+outer: 102
+753 done

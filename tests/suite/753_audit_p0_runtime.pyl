@@ -1,0 +1,137 @@
+# 753 — 审核-15 P0 runtime 回归：
+#   H-25 serialize.loads 拒绝非法 UTF-8 字符串载荷
+#   H-29 csv 非 str 关键字键不得强转解引用
+#   H-44 threads channel 收发/唤醒状态包装（None/False 业务值不撞哨兵）
+#   H-45 cache 装饰器分类不永久缓存、按 MRO 识别子类重写/super/别名/外层装饰
+import asyncio
+import csv
+import serialize
+import threads
+import cache
+from functools import wraps
+
+# ---- H-25 ----
+b = bytearray(serialize.dumps('A'))
+b[len(b) - 1] = 0xFF
+try:
+    serialize.loads(b)
+    bad = False
+except ValueError:
+    bad = True
+print('serialize invalid utf8:', bad)
+assert bad
+overlong = bytearray([4, 6, 2, 0xC0, 0xAF])
+try:
+    serialize.loads(overlong)
+    bad2 = False
+except ValueError:
+    bad2 = True
+print('serialize overlong utf8:', bad2)
+assert bad2
+assert serialize.loads(serialize.dumps('h\u00e9llo')) == 'h\u00e9llo'
+
+# ---- H-29 ----
+try:
+    csv.reader([], **{1: 2})
+    bad = False
+except TypeError:
+    bad = True
+print('csv nonstr kw:', bad)
+assert bad
+assert list(csv.reader(['a,b'])) == [['a', 'b']]
+
+# ---- H-44 ----
+ch = threads.channel()
+threads.send(ch, None)
+print('recv none:', threads.recv(ch))
+threads.send(ch, False)
+print('recv false:', threads.recv(ch))
+print('try empty:', threads.try_recv(ch))
+threads.send(ch, False)
+print('try false:', threads.try_recv(ch))
+threads.close(ch)
+try:
+    threads.recv(ch)
+    closed = False
+except threads.Closed:
+    closed = True
+print('closed recv:', closed)
+assert closed
+assert threads.try_recv(ch) is None
+
+
+async def m44():
+    c = threads.channel()
+    threads.send(c, None)
+    a = await threads.arecv(c)
+    threads.send(c, False)
+    b = await threads.arecv(c)
+    threads.close(c)
+    try:
+        await threads.arecv(c)
+        e = None
+    except threads.Closed:
+        e = 'Closed'
+    return a, b, e
+
+
+print('arecv none/false/closed:', asyncio.run(m44()))
+
+# ---- H-45 ----
+class C45:
+    @cache.Cacheable(cache='c45a', scope='i')
+    def f(self, x):
+        return x
+
+
+try:
+    C45.f()
+    failed = False
+except TypeError:
+    failed = True
+assert failed
+print('bad-first call then ok:', C45().f(3))
+
+
+class Base45:
+    @cache.Cacheable(cache='c45b', scope='i')
+    def f(self, x):
+        return x * 2
+
+
+class Sub45(Base45):
+    def f(self, x):
+        return super().f(x) + 1
+
+
+print('super first:', Sub45().f(4), Base45().f(5))
+
+
+@cache.Cacheable(cache='c45c', scope='i')
+def alias_fn(self, x):
+    return x + 10
+
+
+class Aliased45:
+    g = alias_fn
+
+
+print('alias:', Aliased45().g(1))
+
+
+def outer45(fn):
+    @wraps(fn)
+    def w(*args, **kwargs):
+        return fn(*args, **kwargs) + 100
+    return w
+
+
+class Outer45:
+    @outer45
+    @cache.Cacheable(cache='c45d', scope='i')
+    def f(self, x):
+        return x
+
+
+print('outer:', Outer45().f(2))
+print('753 done')

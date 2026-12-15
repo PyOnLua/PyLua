@@ -758,12 +758,17 @@ static Value n_recv_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
       else rc = 2;
     }
   }
+  // 审计-15 H-44：统一返回 (status, payload) 包装，业务值 None/False 不再与
+  // EOF/超时哨兵重合。status: 0=消息 1=关闭 2=超时。
   if (rc == 0) {
     g_chan_cv.notify_all();
-    return pyl_ser_loads_buf(vm, payload.p ? payload.p : "", payload.n, nullptr);
+    Value got = pyl_ser_loads_buf(vm, payload.p ? payload.p : "", payload.n, nullptr);
+    PinGuard pg(vm, got);
+    Value items[2] = {pyl_int(vm, 0), pg.get()};
+    return v_ptrv(pyl_new_tuple(vm, items, 2));
   }
-  if (rc == 1) return VAL_NONE;
-  return VAL_FALSE;
+  Value items[2] = {pyl_int(vm, rc == 1 ? 1 : 2), VAL_NONE};
+  return v_ptrv(pyl_new_tuple(vm, items, 2));
 }
 
 // __th_result_ser(t) → None(未结束) | (True, 解码结果) | (False, 异常文本)
@@ -795,8 +800,12 @@ static Value n_result_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
   return v_ptrv(tp);
 }
 
-// __th_watch_ser(obj)：channel 有消息直接解码；EOF 返回 False；已登记返回 None；
-// thread 已结束返回 (ok, 解码结果或异常文本)
+// __th_watch_ser(obj)：统一返回 (status, payload)：
+//   status 0=channel 消息（payload=解码值）
+//   status 1=channel 已关闭
+//   status 2=仍在等待
+//   status 3=thread 已结束（payload=(ok, 结果或异常文本)）
+// 审计-15 H-44：业务值 None/False 不再与 EOF/等待/关闭哨兵重合。
 static Value n_watch_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
   TNARG(1);
   Value obj = TARG(0);
@@ -820,10 +829,13 @@ static Value n_watch_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
     }
     if (rc == 0) {
       g_chan_cv.notify_all();
-      return pyl_ser_loads_buf(vm, payload.p ? payload.p : "", payload.n, nullptr);
+      Value got = pyl_ser_loads_buf(vm, payload.p ? payload.p : "", payload.n, nullptr);
+      PinGuard pg(vm, got);
+      Value items[2] = {pyl_int(vm, 0), pg.get()};
+      return v_ptrv(pyl_new_tuple(vm, items, 2));
     }
-    if (rc == 1) return VAL_FALSE;
-    return VAL_NONE;
+    Value items[2] = {pyl_int(vm, rc == 1 ? 1 : 2), VAL_NONE};
+    return v_ptrv(pyl_new_tuple(vm, items, 2));
   }
   int tid = ((ThreadH*)v_ptr(obj))->tid;
   bool ok = false, have = false;
@@ -835,14 +847,19 @@ static Value n_watch_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
     if (t && t->done) { ok = t->ok; payload.assign(t->text, t->len); have = true; }
     else if (t) wake_add(t->wait_wakes, wake);
   }
-  if (!have) return VAL_NONE;
+  if (!have) {
+    Value items[2] = {pyl_int(vm, 2), VAL_NONE};
+    return v_ptrv(pyl_new_tuple(vm, items, 2));
+  }
   Value v;
   if (ok) v = pyl_ser_loads_buf(vm, payload.data(), (uint32_t)payload.size(), nullptr);
   else v = v_ptrv(pyl_str_new(vm, payload.data(), (uint32_t)payload.size(), false));
   PinGuard pv(vm, v);
-  Value items[2] = {ok ? VAL_TRUE : VAL_FALSE, v};
-  Tuple* tp = pyl_new_tuple(vm, items, 2);
-  return v_ptrv(tp);
+  Value inner[2] = {ok ? VAL_TRUE : VAL_FALSE, pv.get()};
+  Tuple* itp = pyl_new_tuple(vm, inner, 2);
+  PinGuard pit(vm, v_ptrv(itp));
+  Value items[2] = {pyl_int(vm, 3), pit.get()};
+  return v_ptrv(pyl_new_tuple(vm, items, 2));
 }
 
 // __th_call(f, list)：以列表元素为实参调用 f（子线程目标函数调用展开——避开编译期星号调用，见 prelude THREADS_SRC 注释）

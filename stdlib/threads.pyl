@@ -35,17 +35,17 @@ def send(ch, v, timeout=None):
 def recv(ch, timeout=None):
     """阻塞接收一个值；关闭抛 Closed、超时抛 RuntimeError。"""
     ms = _to_ms(timeout)
-    r = __th_recv_ser(ch, ms)
-    if r is None:
+    st, r = __th_recv_ser(ch, ms)
+    if st == 1:
         raise Closed('channel closed')
-    if r is False:
+    if st == 2:
         raise RuntimeError('recv timeout')
     return r
 
 def try_recv(ch):
     """非阻塞接收：无消息/关闭/超时皆返回 None。"""
-    r = __th_recv_ser(ch, 0)
-    if r is None or r is False:
+    st, r = __th_recv_ser(ch, 0)
+    if st != 0:
         return None
     return r
 
@@ -108,12 +108,12 @@ def _drain():
             if not ent:
                 _WATCH.pop(obj, None)
                 break
-            r = __th_watch_ser(obj)
-            if r is None:
+            st, r = __th_watch_ser(obj)
+            if st == 2:
                 break
             fut, kind = _peek(ent)
             if kind == 'c':
-                if r is False:
+                if st == 1:
                     exc = Closed('channel closed')
                     _WATCH.pop(obj, None)
                     for f, k in ent:
@@ -149,11 +149,14 @@ def arecv(ch):
     """await 接收：channel 有消息或关闭（threads.Closed）时恢复（返回 Future）。
     就绪即关闭/失败同样返回已置异常的 Future——同步 raise 会在 gather() 建任务前炸穿调用方。"""
     # FIFO：已有等待者时不得走快路径抢消息，否则后来的 arecv 会截走先注册者的消息
-    r = None if ch in _WATCH else __th_watch_ser(ch)
+    st = 2
+    r = None
+    if ch not in _WATCH:
+        st, r = __th_watch_ser(ch)
     fut = asyncio.get_event_loop().create_future()
-    if r is None:
+    if st == 2:
         _WATCH.setdefault(ch, collections.deque()).append((fut, 'c'))
-    elif r is False:
+    elif st == 1:
         fut.set_exception(Closed('channel closed'))
     else:
         fut.set_result(r)
@@ -161,9 +164,9 @@ def arecv(ch):
 
 def ajoin(t):
     """await 等待线程结束并返回其结果（返回 Future；失败以 RuntimeError 传播）。"""
-    r = __th_watch_ser(t)
+    st, r = __th_watch_ser(t)
     fut = asyncio.get_event_loop().create_future()
-    if r is None:
+    if st == 2:
         _WATCH.setdefault(t, collections.deque()).append((fut, 't'))
     elif not r[0]:
         fut.set_exception(RuntimeError('thread failed: ' + r[1]))

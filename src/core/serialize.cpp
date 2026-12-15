@@ -471,6 +471,30 @@ struct SerEnc {
 };
 
 // ---------------- 解码器（前缀文法递归下降） ----
+// 审计-15 H-25：ST_STR 载荷须是合法 UTF-8（核心 str 不变量）。
+static bool utf8_valid_payload(const uint8_t* p, uint32_t n) {
+  uint32_t i = 0;
+  while (i < n) {
+    uint8_t c = p[i];
+    if (c < 0x80) { i++; continue; }
+    uint32_t need, cp;
+    if (c >= 0xC2 && c <= 0xDF) { need = 1; cp = c & 0x1Fu; }
+    else if (c >= 0xE0 && c <= 0xEF) { need = 2; cp = c & 0x0Fu; }
+    else if (c >= 0xF0 && c <= 0xF4) { need = 3; cp = c & 0x07u; }
+    else return false;
+    if ((uint64_t)need >= (uint64_t)(n - i)) return false;
+    for (uint32_t k = 1; k <= need; k++) {
+      uint8_t b = p[i + k];
+      if ((b & 0xC0) != 0x80) return false;
+      cp = (cp << 6) | (b & 0x3Fu);
+    }
+    if (need == 2 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) return false;
+    if (need == 3 && (cp < 0x10000 || cp > 0x10FFFF)) return false;
+    i += need + 1;
+  }
+  return true;
+}
+
 struct SerDec {
   // 一个载荷内同类实例密集：类解析与 __setstate__ 各做小缓存（命中按字节/指针全等校验）
   struct ClsEnt { uint32_t mat = 0, mlen = 0, qat = 0, qlen = 0; Value cls = VAL_UNDEF; };
@@ -684,6 +708,7 @@ struct SerDec {
       case ST_STR: {
         uint32_t ln = len32();
         const char* p = s + i;
+        if (!utf8_valid_payload((const uint8_t*)p, ln)) fail("invalid UTF-8 in string");
         i += ln;
         r = v_ptrv(pyl_str_new(vm, p, ln, false));
         break;

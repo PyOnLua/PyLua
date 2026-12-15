@@ -113,6 +113,9 @@ static void csv_kw_check(VM& vm, Dict* kw, const char* fn) {
   for (uint32_t i = 0; i < kw->esize; i++) {
     Entry& e = kw->entries[i];
     if (e.k == VAL_UNDEF) continue;
+    // 审计-15 H-29：非 str 关键字键不得强转 Str* 解引用。
+    if (!(v_is_ptr(e.k) && v_ptr(e.k)->tt == T_STR))
+      pyl_error(vm, EXC_TYPE, "%s() keywords must be strings", fn);
     Str* k = (Str*)v_ptr(e.k);
     bool ok = false;
     for (int j = 0; kAllow[j]; j++)
@@ -132,6 +135,7 @@ static bool csv_kw_has(const char* name, Dict* kw) {
   for (uint32_t i = 0; i < kw->esize; i++) {
     Entry& e = kw->entries[i];
     if (e.k == VAL_UNDEF) continue;
+    if (!(v_is_ptr(e.k) && v_ptr(e.k)->tt == T_STR)) continue;  // H-29：非 str 键跳过
     Str* k = (Str*)v_ptr(e.k);
     if (k->len == n && memcmp(k->data, name, n) == 0) return true;
   }

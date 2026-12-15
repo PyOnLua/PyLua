@@ -7,10 +7,12 @@ import threads
 import time
 ch = threads.channel()
 t = threads.spawn('374_wake_mod.sender', channels=(ch,))
-print('registered:', threads.__th_watch_ser(ch))
+st0, _v0 = threads.__th_watch_ser(ch)
+print('registered:', st0 == 2)
 t0 = time.monotonic()
 ev = __aio_poll_take(5000)
 dt = time.monotonic() - t0
 print('woken early:', dt < 2, 'events:', len(ev))
-print('got:', threads.__th_watch_ser(ch))
+st1, v1 = threads.__th_watch_ser(ch)
+print('got:', st1, v1)
 print('join:', threads.join(t))

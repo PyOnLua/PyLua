@@ -168,21 +168,61 @@ def _default_key(rest, kwargs):
     return rest + (_KW_MARK,) + tuple(kwargs.items())
 
 
+def _holds_wrapper(v, wrapper):
+    """判断类字典原始条目 v 是否绑定/包裹 wrapper（含 __func__/fget/__wrapped__ 链）。"""
+    for _ in range(16):
+        if v is wrapper:
+            return True
+        if isinstance(v, property):
+            return (v.fget is wrapper or v.fset is wrapper or v.fdel is wrapper)
+        if isinstance(v, classmethod) or isinstance(v, staticmethod):
+            v = v.__func__
+            continue
+        w = getattr(v, '__wrapped__', None)
+        if w is None or w is v:
+            return False
+        v = w
+    return False
+
+
 def _classify_mode(wrapper, args):
+    """按接收者 MRO 识别 wrapper 的绑定模式；不在闭包永久缓存（审计-15 H-45）。"""
     if len(args) == 0:
         return 'function'
     first = args[0]
     tp = first if isinstance(first, type) else type(first)
-    raw = _raw_class_attr(tp, wrapper.__name__)
-    if raw is wrapper:
-        return 'method'
-    if isinstance(raw, classmethod) and raw.__func__ is wrapper:
-        return 'classmethod'
-    if isinstance(raw, staticmethod) and raw.__func__ is wrapper:
-        return 'static'
-    if isinstance(raw, property) and (raw.fget is wrapper or raw.fset is wrapper or
-                                      raw.fdel is wrapper):
-        return 'method'
+    mro = getattr(tp, '__mro__', None)
+    if mro is None:
+        mro = (tp,)
+    name = getattr(wrapper, '__name__', None)
+    # 先按属性名在整条 MRO 上找（子类重写不影响：Base 里的 wrapper 仍能命中）
+    if name is not None:
+        for klass in mro:
+            d = getattr(klass, '__dict__', None)
+            if d is None:
+                continue
+            v = _raw_get(d, name)
+            if v is _UNSET or not _holds_wrapper(v, wrapper):
+                continue
+            if isinstance(v, classmethod):
+                return 'classmethod'
+            if isinstance(v, staticmethod):
+                return 'static'
+            return 'method'
+    # 别名/外层装饰器/属性名不同：扫 MRO 各类字典全部条目
+    for klass in mro:
+        d = getattr(klass, '__dict__', None)
+        if d is None:
+            continue
+        for k in d:
+            v = d[k]
+            if not _holds_wrapper(v, wrapper):
+                continue
+            if isinstance(v, classmethod):
+                return 'classmethod'
+            if isinstance(v, staticmethod):
+                return 'static'
+            return 'method'
     return 'function'
 
 
@@ -333,10 +373,8 @@ def _make(kind, cache, scope, key, maxsize, ttl, all_entries, refresh,
 
         if flavor == 'sync':
             def wrapper(*args, **kwargs):
-                nonlocal mode, _last_owner_key, _last_epoch, _last_store, _last_reg, _last_rk
-                if mode == 'auto':
-                    mode = _classify_mode(wrapper, args)
-                m = mode
+                nonlocal _last_owner_key, _last_epoch, _last_store, _last_reg, _last_rk
+                m = _classify_mode(wrapper, args) if mode == 'auto' else mode
                 if scope == 'i' and (m == 'classmethod' or m == 'static'):
                     raise ValueError("scope='i' requires an instance method")
                 if m == 'method' or m == 'classmethod':
@@ -385,10 +423,8 @@ def _make(kind, cache, scope, key, maxsize, ttl, all_entries, refresh,
                 return v
         else:
             async def wrapper(*args, **kwargs):
-                nonlocal mode, _last_owner_key, _last_epoch, _last_store, _last_reg, _last_rk
-                if mode == 'auto':
-                    mode = _classify_mode(wrapper, args)
-                m = mode
+                nonlocal _last_owner_key, _last_epoch, _last_store, _last_reg, _last_rk
+                m = _classify_mode(wrapper, args) if mode == 'auto' else mode
                 if scope == 'i' and (m == 'classmethod' or m == 'static'):
                     raise ValueError("scope='i' requires an instance method")
                 if m == 'method' or m == 'classmethod':
