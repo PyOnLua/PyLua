@@ -211,17 +211,17 @@ class FileFinder:
         base = fullname.rpartition('.')[2]
         for loader, suffixes in self.loader_details:
             for suffix in suffixes:
-                file = os.path.join(self.path, base + suffix)
-                if os.path.isfile(file):
-                    spec = ModuleSpec(fullname, loader(fullname, file), origin=file)
-                    spec._set_fileattr = True
-                    return spec
                 init = os.path.join(self.path, base, '__init__' + suffix)
                 if os.path.isfile(init):
                     spec = ModuleSpec(fullname, loader(fullname, init),
                                       origin=init, is_package=True)
                     spec._set_fileattr = True
                     spec.submodule_search_locations = [os.path.join(self.path, base)]
+                    return spec
+                file = os.path.join(self.path, base + suffix)
+                if os.path.isfile(file):
+                    spec = ModuleSpec(fullname, loader(fullname, file), origin=file)
+                    spec._set_fileattr = True
                     return spec
         return None
 

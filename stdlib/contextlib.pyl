@@ -41,41 +41,56 @@ class AbstractAsyncContextManager:
 
 
 class _GeneratorContextManager(ContextDecorator):
-    def __init__(self, gen):
-        self._gen = gen
+    def __init__(self, func, args, kwds):
+        self._func = func
+        self._args = args
+        self._kwds = kwds
+        self._gen = None
+    def _recreate_cm(self):
+        return _GeneratorContextManager(self._func, self._args, self._kwds)
     def __enter__(self):
+        self._gen = self._func(*self._args, **self._kwds)
         try:
             return next(self._gen)
         except StopIteration:
             raise RuntimeError("generator didn't yield")
     def __exit__(self, et, ev, tb):
+        gen = self._gen
         if et is None:
             try:
-                next(self._gen)
+                next(gen)
             except StopIteration:
                 return False
-            raise RuntimeError("generator didn't stop")
+            try:
+                gen.close()
+            finally:
+                raise RuntimeError("generator didn't stop")
         # 异常路径：把异常注入生成器——生成器吞掉并正常收尾 → 抑制（True）；
         # 原样重抛 → 不抑制；抛出新异常 → 上抛（CPython 同型三态）
         try:
-            self._gen.throw(ev)
+            gen.throw(ev)
         except StopIteration as exc:
             return exc is not ev
         except BaseException as e:
             if e is ev:
                 return False
+            if __co_alive(gen):
+                gen.close()
             raise
-        if not __co_alive(self._gen):
+        if not __co_alive(gen):
             return True  # 生成器捕获异常后正常返回 → 抑制
-        raise RuntimeError("generator didn't stop after throw()")
+        try:
+            gen.close()
+        finally:
+            raise RuntimeError("generator didn't stop after throw()")
 
 def contextmanager(fn):
     @_functools.wraps(fn)
     def wrapper(*a, **kw):
-        return _GeneratorContextManager(fn(*a, **kw))
+        return _GeneratorContextManager(fn, a, kw)
     return wrapper
 
-class suppress:
+class suppress(AbstractContextManager):
     """with suppress(FileNotFoundError): os.remove(p) —— 指定异常静默。"""
     def __init__(self, *excs):
         self._excs = excs
@@ -99,7 +114,7 @@ class closing:
         self.thing.close()
         return False
 
-class nullcontext:
+class nullcontext(AbstractContextManager):
     """with nullcontext(result): —— 直通占位（条件上下文的默认值）。"""
     def __init__(self, enter_result=None):
         self._r = enter_result
@@ -121,7 +136,8 @@ class ExitStack:
         else:
             co = getattr(x, '__code__', None)
             ac = getattr(co, 'co_argcount', 3) if co is not None else 3
-            self._cbs.append((0 if ac == 0 else 2, x))
+            va = bool(getattr(co, 'co_flags', 0) & 0x04) if co is not None else False
+            self._cbs.append((0 if (ac == 0 and not va) else 2, x))
         self._args.append(((), {}))
         return x
     def callback(self, cb, *a, **kw):
@@ -171,6 +187,13 @@ class ExitStack:
         return received and suppressed
     def close(self):
         self.__exit__(None, None, None)
+    def pop_all(self):
+        new = ExitStack()
+        new._cbs = self._cbs
+        new._args = self._args
+        self._cbs = []
+        self._args = []
+        return new
 
 
 @contextmanager

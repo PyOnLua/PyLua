@@ -2027,7 +2027,9 @@ class _ProtocolMeta(ABCMeta):
 
     def __subclasscheck__(cls, other):
         if cls is Protocol:
-            return type.__subclasscheck__(cls, other)
+            if not isinstance(other, type):
+                raise TypeError('issubclass() arg 1 must be a class')
+            return cls in getattr(other, '__mro__', ())
         if (
             getattr(cls, '_is_protocol', False)
             and not _allow_reckless_class_checks()
@@ -2065,7 +2067,7 @@ class _ProtocolMeta(ABCMeta):
         # We need this method for situations where attributes are
         # assigned in __init__.
         if cls is Protocol:
-            return type.__instancecheck__(cls, instance)
+            return cls in getattr(type(instance), '__mro__', ())
         if not getattr(cls, "_is_protocol", False):
             # i.e., it's a concrete subclass of a protocol
             return _abc_instancecheck(cls, instance)

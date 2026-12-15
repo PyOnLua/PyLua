@@ -44,6 +44,8 @@ def _caller(stacklevel):
 def warn(message, category=UserWarning, stacklevel=1):
     if isinstance(message, Warning):
         category = type(message)
+    elif not isinstance(category, type) or not issubclass(category, Warning):
+        raise TypeError("category must be a Warning subclass")
     action = _match(None, category)
     if action == 'ignore':
         return
@@ -59,7 +61,7 @@ def warn(message, category=UserWarning, stacklevel=1):
         _record_log.append(WarningMessage(message, category, filename, lineno,
                                           None, None))
         return
-    print(formatwarning(message, category, filename, lineno), file=sys.stderr, end='')
+    showwarning(message, category, filename, lineno)
 
 
 def _deprecated(name, message='{name!r} is deprecated and slated for removal in Python {remove}', *,

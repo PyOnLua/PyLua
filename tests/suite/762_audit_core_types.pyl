@@ -1,0 +1,127 @@
+# 762 — 审核-15 MEDIUM 标准库核心类型回归
+import warnings
+import difflib
+import contextlib
+import copy
+import copyreg
+import fractions
+import typing
+import os
+
+# warnings.warn 走可替换 showwarning + 类别校验
+seen = []
+orig_show = warnings.showwarning
+def _cap(message, category, filename, lineno, file=None, line=None):
+    seen.append((str(message), category))
+warnings.showwarning = _cap
+warnings.simplefilter('always')
+warnings.warn('hello-warn', UserWarning)
+warnings.showwarning = orig_show
+warn_ok = seen and seen[0][0] == 'hello-warn' and seen[0][1] is UserWarning
+bad_cat = False
+try:
+    warnings.warn('x', 123)
+except TypeError:
+    bad_cat = True
+print('warnings', warn_ok, bad_cat)
+assert warn_ok and bad_cat
+
+# difflib IS_LINE_JUNK
+print('difflib', difflib.IS_LINE_JUNK(''), difflib.IS_LINE_JUNK('  #  \n'),
+      difflib.IS_LINE_JUNK('##'), difflib.IS_LINE_JUNK('hello'))
+assert difflib.IS_LINE_JUNK('') and difflib.IS_LINE_JUNK('  #  \n')
+assert not difflib.IS_LINE_JUNK('##') and not difflib.IS_LINE_JUNK('hello')
+
+# contextlib：contextmanager 可重用 + 异常退出关闭生成器
+closed = []
+@contextlib.contextmanager
+def cm(v):
+    try:
+        yield v
+    finally:
+        closed.append(v)
+
+with cm(1) as a:
+    pass
+with cm(2) as b:
+    pass
+reuse_ok = (a, b) == (1, 2) and closed == [1, 2]
+@contextlib.contextmanager
+def cm2():
+    try:
+        yield 1
+    finally:
+        closed.append('e')
+try:
+    with cm2():
+        raise ValueError('boom')
+except ValueError:
+    pass
+close_ok = 'e' in closed
+
+args_seen = []
+st = contextlib.ExitStack()
+def _cb(*args):
+    args_seen.append(args)
+st.push(_cb)
+st.close()
+star_ok = args_seen == [(None, None, None)]
+st2 = contextlib.ExitStack()
+st2.callback(lambda: None)
+st3 = st2.pop_all()
+pop_ok = len(st2._cbs) == 0 and len(st3._cbs) == 1
+st3.close()
+inh_ok = (isinstance(contextlib.suppress(ValueError), contextlib.AbstractContextManager) and
+          isinstance(contextlib.nullcontext(), contextlib.AbstractContextManager))
+print('contextlib', reuse_ok, close_ok, star_ok, pop_ok, inh_ok)
+assert reuse_ok and close_ok and star_ok and pop_ok and inh_ok
+
+# typing.Protocol 名义检查不再 AttributeError
+p_ok = False
+try:
+    r1 = issubclass(list, typing.Protocol)
+    r2 = isinstance(1, typing.Protocol)
+    p_ok = isinstance(r1, bool) and isinstance(r2, bool)
+except AttributeError:
+    p_ok = False
+print('protocol', p_ok)
+assert p_ok
+
+# copy.copy copyreg 归约保留 state
+class _C:
+    def __init__(self):
+        self.x = 0
+        self.y = 0
+copyreg.dispatch_table[_C] = lambda o: (_C, (), {'x': 5, 'y': 6})
+_cc = copy.copy(_C())
+cp_ok = _cc.x == 5 and _cc.y == 6
+print('copy-state', cp_ok)
+assert cp_ok
+
+# fractions 下划线一致
+f_ok = (fractions.Fraction('1_000') == 1000 and
+        fractions.Fraction('1_000/2_000') == fractions.Fraction(1, 2))
+f_bad = False
+try:
+    fractions.Fraction('1__0')
+except ValueError:
+    f_bad = True
+print('fractions', f_ok, f_bad)
+assert f_ok and f_bad
+
+# importlib FileFinder 包目录优先于同名模块文件
+import importlib
+BASE = os.path.join('build', '_762_imp')
+if not os.path.exists(BASE):
+    os.mkdir(BASE)
+pkgd = os.path.join(BASE, 'dualpkg')
+if not os.path.exists(pkgd):
+    os.mkdir(pkgd)
+f = open(os.path.join(BASE, 'dualpkg.pyl'), 'w'); f.write('V=1\n'); f.close()
+f = open(os.path.join(pkgd, '__init__.pyl'), 'w'); f.write('V=2\n'); f.close()
+ff = importlib.FileFinder(BASE, (importlib.SourceFileLoader, importlib.SOURCE_SUFFIXES))
+sp = ff.find_spec('dualpkg')
+imp_ok = sp is not None and sp.submodule_search_locations is not None
+print('importlib', imp_ok)
+assert imp_ok
+print('762 done')

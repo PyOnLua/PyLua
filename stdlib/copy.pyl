@@ -95,7 +95,18 @@ def copy(x):
     reductor = dispatch_table.get(cls)
     if reductor is not None:
         rv = reductor(x)
-        return rv[0](*rv[1])
+        y = rv[0](*rv[1])
+        if len(rv) > 2 and rv[2] is not None:
+            state = rv[2]
+            if hasattr(y, '__setstate__'):
+                y.__setstate__(state)
+            elif isinstance(state, dict):
+                _copy_attrs(x, y)
+                yd = getattr(y, '__dict__', None)
+                if yd is not None:
+                    for k in state:
+                        yd[k] = state[k]
+        return y
     if (isinstance(x, list) or isinstance(x, dict) or isinstance(x, set) or
             isinstance(x, tuple) or isinstance(x, bytearray)):
         return _copy_container_sub(x, cls)

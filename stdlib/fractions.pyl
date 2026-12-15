@@ -44,6 +44,13 @@ def _parse_decimal(s):
     elif t[0] == '-':
         sign = -1
         t = t[1:]
+    if '_' in t:
+        for i in range(len(t)):
+            if t[i] == '_':
+                if (i == 0 or i + 1 >= len(t) or
+                        not t[i - 1].isdigit() or not t[i + 1].isdigit()):
+                    raise ValueError("Invalid literal for Fraction: %r" % (s,))
+        t = t.replace('_', '')
     low = t.lower()
     exp = 0
     if 'e' in low:
