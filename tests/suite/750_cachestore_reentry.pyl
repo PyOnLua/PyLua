@@ -1,0 +1,28 @@
+# 750 — _cachestore：key 的 __hash__/__eq__ 在原生更新窗口内重入同一 store
+# 必须被拒绝；map 与 LRU 链在 put/get/evict 后保持一致。
+import _cachestore
+
+store = _cachestore.new(8, None)
+
+class Key:
+    def __init__(self):
+        self.probes = 0
+    def __hash__(self):
+        self.probes += 1
+        if self.probes == 1:
+            try:
+                _cachestore.get(store, "other")
+                print("reentry MISSING")
+            except RuntimeError:
+                print("reentry rejected")
+        return 12345
+    def __eq__(self, other):
+        return self is other
+
+k = Key()
+_cachestore.put(store, k, "v")
+print("value", _cachestore.get(store, k))
+print("size", _cachestore.info(store)[3])
+_cachestore.evict(store, k)
+print("size-after-evict", _cachestore.info(store)[3])
+print("done")

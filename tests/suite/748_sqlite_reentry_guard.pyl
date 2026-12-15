@@ -1,0 +1,68 @@
+# 748 — SQLite 原生操作忙状态：UDF 内 close/execute/reset/create_function 必须
+# 立即抛 ProgrammingError，不得 finalize 正在 step 的语句或关闭活动连接。
+import sqlite3
+
+con = sqlite3.connect(":memory:")
+cur = con.cursor()
+
+def reject_conn_close():
+    try:
+        con.close()
+    except sqlite3.ProgrammingError:
+        print("conn-close rejected")
+    return 1
+
+def reject_cur_close():
+    try:
+        cur.close()
+    except sqlite3.ProgrammingError:
+        print("cur-close rejected")
+    return 1
+
+def reject_cur_execute():
+    try:
+        cur.execute("select 123")
+    except sqlite3.ProgrammingError:
+        print("cur-execute rejected")
+    return 1
+
+def reject_cur_fetch():
+    try:
+        cur.fetchone()
+    except sqlite3.ProgrammingError:
+        print("cur-fetch rejected")
+    return 1
+
+def reject_create_function():
+    try:
+        con.create_function("late", 0, lambda: 1)
+    except sqlite3.ProgrammingError:
+        print("create-function rejected")
+    return 1
+
+con.create_function("f_conn_close", 0, reject_conn_close)
+cur.execute("select f_conn_close()")
+print(cur.fetchone())
+
+con.create_function("f_cur_close", 0, reject_cur_close)
+cur.execute("select f_cur_close()")
+print(cur.fetchone())
+
+con.create_function("f_cur_execute", 0, reject_cur_execute)
+cur.execute("select f_cur_execute()")
+print(cur.fetchone())
+
+con.create_function("f_cur_fetch", 0, reject_cur_fetch)
+cur.execute("select f_cur_fetch()")
+print(cur.fetchone())
+
+con.create_function("f_create_function", 0, reject_create_function)
+cur.execute("select f_create_function()")
+print(cur.fetchone())
+
+# 忙窗口结束后，同一对象仍可正常使用；显式 close 仍然生效。
+cur.execute("select 42")
+print(cur.fetchone())
+cur.close()
+con.close()
+print("done")

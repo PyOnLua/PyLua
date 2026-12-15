@@ -1,0 +1,7 @@
+getstate-calls 1
+self-ref True calls 1
+list-mutation rejected
+dict-mutation rejected
+set-mutation rejected
+True
+done

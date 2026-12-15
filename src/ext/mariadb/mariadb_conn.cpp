@@ -31,16 +31,24 @@ static void conn_invalidate_stmts(MadbConn* c) {
   }
 }
 
+// 连接级破坏性入口的忙校验：行构造/执行/取行期间禁止 close/reset/reconnect 等。
+static int conn_check_idle(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c, const char* who) {
+  if (c->in_fetch || c->active) {
+    madb_raise_db(api, vm, "ProgrammingError",
+                  "%s is not allowed during an active connection operation", who);
+    return 0;
+  }
+  return 1;
+}
+
 // ---- 方法 ----
 
 static pyl_value conn_close(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                             pyl_kw* kw, void* user) {
   MadbConn* c = (MadbConn*)user;
   MADB_UNUSED(ab, nargs, kw);
-  if (c->in_fetch) {
-    madb_raise_db(api, vm, "ProgrammingError", "connection cannot be closed during row fetch");
-    return PYL_UNDEF;
-  }
+  if (!conn_check_idle(api, vm, c, "close()")) return PYL_UNDEF;
+  MadbActiveGuard active(c);
   madb_conn_close(c);
   return PYL_NONE;
 }
@@ -51,6 +59,8 @@ static pyl_value conn_ping(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   MADB_UNUSED(ab, nargs, kw);
   madb_check_conn(api, vm, c);
   if (api->pending(vm)) return PYL_UNDEF;
+  if (!conn_check_idle(api, vm, c, "ping()")) return PYL_UNDEF;
+  MadbActiveGuard active(c);
   if (g_ma.ping(c->db)) {
     madb_raise_err(api, vm, c->db, NULL);
     return PYL_UNDEF;
@@ -66,6 +76,8 @@ static pyl_value conn_reconnect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
   MADB_UNUSED(ab, nargs, kw);
   madb_check_conn(api, vm, c);
   if (api->pending(vm)) return PYL_UNDEF;
+  if (!conn_check_idle(api, vm, c, "reconnect()")) return PYL_UNDEF;
+  MadbActiveGuard active(c);
   g_ma.get_option(c->db, MADB_OPT_RECONNECT, &old);
   g_ma.optionsv(c->db, MADB_OPT_RECONNECT, &one);
   if (g_ma.reconnect(c->db)) {
@@ -85,6 +97,8 @@ static pyl_value conn_reset(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
   MADB_UNUSED(ab, nargs, kw);
   madb_check_conn(api, vm, c);
   if (api->pending(vm)) return PYL_UNDEF;
+  if (!conn_check_idle(api, vm, c, "reset()")) return PYL_UNDEF;
+  MadbActiveGuard active(c);
   madb_conn_clear_pending(c);
   if (g_ma.reset_connection(c->db)) {
     madb_raise_err(api, vm, c->db, NULL);
@@ -144,6 +158,8 @@ static pyl_value conn_change_user(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   (void)kw;
   madb_check_conn(api, vm, c);
   if (api->pending(vm)) return PYL_UNDEF;
+  if (!conn_check_idle(api, vm, c, "change_user()")) return PYL_UNDEF;
+  MadbActiveGuard active(c);
   memset(&x, 0, sizeof x);
   x.api = api;
   x.vm = vm;
@@ -168,6 +184,8 @@ static pyl_value conn_kill(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   (void)kw;
   madb_check_conn(api, vm, c);
   if (api->pending(vm)) return PYL_UNDEF;
+  if (!conn_check_idle(api, vm, c, "kill()")) return PYL_UNDEF;
+  MadbActiveGuard active(c);
   if (nargs >= 1) id = api->as_int(vm, api->arg(vm, 0), &ok);
   if (!ok || id < 0 || id > 0xFFFFFFFFLL) {
     madb_raise_builtin(api, vm, "TypeError", "kill() argument must be an integer");
@@ -187,6 +205,8 @@ static pyl_value conn_dump_debug_info(const pyl_ApiV1* api, pyl_vm* vm, uint32_t
   MADB_UNUSED(ab, nargs, kw);
   madb_check_conn(api, vm, c);
   if (api->pending(vm)) return PYL_UNDEF;
+  if (!conn_check_idle(api, vm, c, "dump_debug_info()")) return PYL_UNDEF;
+  MadbActiveGuard active(c);
   madb_conn_clear_pending(c);
   if (g_ma.dump_debug_info(c->db)) {
     madb_raise_err(api, vm, c->db, NULL);
@@ -323,7 +343,10 @@ static SqlCtx sql_ctx(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c, int nargs, 
 // query(sql, buffered) → 结果对象；prepare(sql, cursor) → 语句对象
 static pyl_value conn_query(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                             pyl_kw* kw, void* user) {
-  SqlCtx x = sql_ctx(api, vm, (MadbConn*)user, nargs, 0);
+  MadbConn* c = (MadbConn*)user;
+  if (!conn_check_idle(api, vm, c, "query()")) return PYL_UNDEF;
+  MadbActiveGuard active(c);
+  SqlCtx x = sql_ctx(api, vm, c, nargs, 0);
   if (api->pending(vm)) return PYL_UNDEF;
   (void)ab;
   (void)nargs;
@@ -336,7 +359,10 @@ static pyl_value conn_query(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
 
 static pyl_value conn_prepare(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                               pyl_kw* kw, void* user) {
-  SqlCtx x = sql_ctx(api, vm, (MadbConn*)user, nargs, 1);
+  MadbConn* c = (MadbConn*)user;
+  if (!conn_check_idle(api, vm, c, "prepare()")) return PYL_UNDEF;
+  MadbActiveGuard active(c);
+  SqlCtx x = sql_ctx(api, vm, c, nargs, 1);
   if (api->pending(vm)) return PYL_UNDEF;
   (void)ab;
   (void)nargs;
@@ -355,6 +381,8 @@ static pyl_value conn_commit(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   MADB_UNUSED(ab, nargs, kw);
   madb_check_conn(api, vm, c);
   if (api->pending(vm)) return PYL_UNDEF;
+  if (!conn_check_idle(api, vm, c, "commit()")) return PYL_UNDEF;
+  MadbActiveGuard active(c);
   madb_conn_clear_pending(c);
   if (g_ma.commit(c->db)) {
     madb_raise_err(api, vm, c->db, NULL);
@@ -369,6 +397,8 @@ static pyl_value conn_rollback(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
   MADB_UNUSED(ab, nargs, kw);
   madb_check_conn(api, vm, c);
   if (api->pending(vm)) return PYL_UNDEF;
+  if (!conn_check_idle(api, vm, c, "rollback()")) return PYL_UNDEF;
+  MadbActiveGuard active(c);
   madb_conn_clear_pending(c);
   if (g_ma.rollback(c->db)) {
     madb_raise_err(api, vm, c->db, NULL);
@@ -388,6 +418,8 @@ static pyl_value conn_select_db(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
   (void)kw;
   madb_check_conn(api, vm, c);
   if (api->pending(vm)) return PYL_UNDEF;
+  if (!conn_check_idle(api, vm, c, "select_db()")) return PYL_UNDEF;
+  MadbActiveGuard active(c);
   db = madb_arg_strdup(api, vm, api->arg(vm, 0), "select_db() argument 1");
   if (api->pending(vm)) return PYL_UNDEF;
   madb_conn_clear_pending(c);
@@ -410,6 +442,8 @@ static pyl_value conn_set_character_set(const pyl_ApiV1* api, pyl_vm* vm, uint32
   (void)kw;
   madb_check_conn(api, vm, c);
   if (api->pending(vm)) return PYL_UNDEF;
+  if (!conn_check_idle(api, vm, c, "set_character_set()")) return PYL_UNDEF;
+  MadbActiveGuard active(c);
   cs = madb_arg_strdup(api, vm, api->arg(vm, 0), "set_character_set() argument 1");
   if (api->pending(vm)) return PYL_UNDEF;
   madb_conn_clear_pending(c);
@@ -432,6 +466,8 @@ static pyl_value conn_set_autocommit(const pyl_ApiV1* api, pyl_vm* vm, uint32_t 
   (void)kw;
   madb_check_conn(api, vm, c);
   if (api->pending(vm)) return PYL_UNDEF;
+  if (!conn_check_idle(api, vm, c, "set_autocommit()")) return PYL_UNDEF;
+  MadbActiveGuard active(c);
   madb_conn_clear_pending(c);
   on = api->truth(vm, api->arg(vm, 0), &err) ? 1 : 0;
   madb_check_conn(api, vm, c);  // truth 可跑 __bool__：期间 close() 会把 db 置空
@@ -453,8 +489,10 @@ static pyl_value conn_set_auto_reconnect(const pyl_ApiV1* api, pyl_vm* vm, uint3
   (void)kw;
   madb_check_conn(api, vm, c);
   if (api->pending(vm)) return PYL_UNDEF;
+  if (!conn_check_idle(api, vm, c, "set_auto_reconnect()")) return PYL_UNDEF;
+  MadbActiveGuard active(c);
   on = api->truth(vm, api->arg(vm, 0), &err) ? 1 : 0;
-  madb_check_conn(api, vm, c);  // truth 可跑 __bool__：期间 close() 会把 db 置空
+  madb_check_conn(api, vm, c);  // truth 可跑 __bool__：期间 close() 会被 active 拒绝
   if (api->pending(vm)) return PYL_UNDEF;
   g_ma.optionsv(c->db, MADB_OPT_RECONNECT, &on);
   return PYL_NONE;

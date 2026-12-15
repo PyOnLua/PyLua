@@ -361,9 +361,16 @@ struct SerEnc {
         if (memoed()) break;
         memo_put();  // 先注册后编子元素（循环引用闭合）
         List* l = (List*)o;
+        uint32_t cnt = l->size;
         sb.putc1(vm, (char)ST_LIST);
-        put_len(l->size);
-        for (uint32_t i = 0; i < l->size; i++) enc(l->items[i]);  // nogc: 入口已 gc.freeze，窗内不发生回收
+        put_len(cnt);
+        for (uint32_t i = 0; i < cnt; i++) {
+          if (i >= l->size) break;  // 子对象 __getstate__ 可能缩小容器：不越界读
+          enc(l->items[i]);  // nogc: 入口已 gc.freeze，窗内不发生回收
+        }
+        // 头部的 count 必须与实写元素数一致；回调改尺寸则整条流作废，不能输出畸形包。
+        if (l->size != cnt)
+          pyl_error(vm, EXC_RUNTIME, "serialize: list changed size during serialization");
         break;
       }
       case T_TUPLE: {  // 不作 memo 根（不可变）
@@ -377,14 +384,20 @@ struct SerEnc {
         if (memoed()) break;
         memo_put();
         Dict* d = (Dict*)o;
+        uint32_t cnt = d->elive;
         sb.putc1(vm, (char)ST_DICT);
-        put_len(d->elive);
-        for (uint32_t i = 0; i < d->esize; i++) {  // nogc: 入口已 gc.freeze，窗内不发生回收
-          if (d->entries[i].k == VAL_UNDEF) continue;
+        put_len(cnt);
+        uint32_t seen = 0, i = 0;
+        while (seen < cnt && i < d->esize) {
+          if (d->entries[i].k == VAL_UNDEF) { i++; continue; }
           Value ek = d->entries[i].k, ev = d->entries[i].v;
           enc(ek);
-          enc(ev);
+          enc(ev);  // 两个值先复制；子对象回调可 rehash/改尺寸，下一轮重新取 entries
+          seen++;
+          i++;
         }
+        if (seen != cnt || d->elive != cnt)
+          pyl_error(vm, EXC_RUNTIME, "serialize: dict changed size during serialization");
         break;
       }
       case T_SET: {  // set/frozenset 共用 T_SET（frozen 位分流；frozenset 不作根）
@@ -393,22 +406,30 @@ struct SerEnc {
           if (memoed()) break;
           memo_put();
         }
+        uint32_t cnt = s->items->elive;
         sb.putc1(vm, (char)(s->frozen ? ST_FROZENSET : ST_SET));
-        put_len(s->items->elive);
-        for (uint32_t i = 0; i < s->items->esize; i++) {  // nogc: 入口已 gc.freeze，窗内不发生回收
-          if (s->items->entries[i].k == VAL_UNDEF) continue;
-          enc(s->items->entries[i].k);
+        put_len(cnt);
+        uint32_t seen = 0, i = 0;
+        while (seen < cnt && i < s->items->esize) {
+          if (s->items->entries[i].k == VAL_UNDEF) { i++; continue; }
+          Value ek = s->items->entries[i].k;
+          enc(ek);
+          seen++;
+          i++;
         }
+        if (seen != cnt || s->items->elive != cnt)
+          pyl_error(vm, EXC_RUNTIME, "serialize: set changed size during serialization");
         break;
       }
       case T_INSTANCE: {
         Instance* in = (Instance*)o;
-        TypeHookEnt& gce = gs_cache[((uintptr_t)in->type >> 4) & 3];  // 同类实例密集：省重复 MRO 查找
+        Type* typ = in->type;
+        TypeHookEnt& gce = gs_cache[((uintptr_t)typ >> 4) & 3];  // 同类实例密集：省重复 MRO 查找
         Value g;
-        if (gce.t == in->type) {
+        if (gce.t == typ) {
           g = gce.f;
         } else {
-          g = type_find_attr(vm, in->type, pyl_str_c(vm, "__getstate__"));
+          g = type_find_attr(vm, typ, pyl_str_c(vm, "__getstate__"));
           // object.__getstate__ 是 3.11+ 默认状态方法（copy 用）；serialize 仍按旧口径要求
           // 类自定义 __getstate__，否则任意实例都会变得可序列化（185 回归）。
           if (g != VAL_UNDEF) {
@@ -417,18 +438,22 @@ struct SerEnc {
                 g == obj_gs)
               g = VAL_UNDEF;
           }
-          gce.t = in->type;
+          gce.t = typ;
           gce.f = g;
         }
         if (g == VAL_UNDEF) { depth--; fail_type("instance"); }
-        // state 先求值，后注册 memo，再输出标记（脚本版同序：state 内含 self 可回引）
+        // 先查 memo，再登记“正在序列化”，最后才调用 __getstate__：state 内含 self 时
+        // 子编码必须命中 memo 回引；且同一对象不会被重复调用 __getstate__（有副作用）。
+        Str *mod = nullptr, *qn = nullptr;
+        if (!type_qual_parts(vm, typ, &mod, &qn)) {
+          depth--;
+          fail_type("instance without __module__");
+        }
+        if (memoed()) break;
+        memo_put();
         Value self = v;  // op 槽持 v（守卫化后免读回）
         Value state = pyl_call(vm, g, &self, 1);  // 未绑定：显式传 self
         [[maybe_unused]] PinGuard spg(vm, v_is_ptr(state) ? state : VAL_NONE);  // state 递归编期间保活
-        if (memoed()) break;
-        memo_put();
-        Str *mod = nullptr, *qn = nullptr;
-        if (!type_qual_parts(vm, in->type, &mod, &qn)) { depth--; fail_type("instance without __module__"); }
         sb.putc1(vm, (char)ST_INSTANCE);
         put_len(mod->len);
         put_raw(mod->data, mod->len);

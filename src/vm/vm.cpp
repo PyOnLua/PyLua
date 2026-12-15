@@ -274,12 +274,12 @@ static void exc_link(VM& vm, Value exc, const char* key, Value val) {
   Instance* in = (Instance*)v_ptr(exc);
   // shape 快速模式：先物化（args 等槽值并入字典），再挂属性；不可只建空 attrs
   pyl_inst_materialize(vm, exc);
-  // 键是驻留串：走字符串键变体（不跑用户代码）。原"参数位窗口"的 pin 随 emergency回收移除而失去理由——分配点不是 GC 点
-  dict_set_str(vm, in->attrs, pyl_str_c(vm, key), val);
+  // 键是驻留串：generic attrs 也只走 str 键直接探测，避免用户 __hash__/__eq__ 重入。
+  dict_set_str_internal(vm, in->attrs, pyl_str_c(vm, key), val);
 }
 static bool exc_linked(VM& vm, Value exc, const char* key) {
   Value d;
-  return pyl_inst_attr_get(vm, exc, pyl_str_c(vm, key), &d);
+  return pyl_inst_attr_get_internal(vm, exc, pyl_str_c(vm, key), &d);
 }
 // PEP 479：StopIteration 逃出生成器/协程帧 → RuntimeError（原异常挂 __cause__/__context__）。
 // 旧版内联 resume 直接原样上抛，而 list() 走 pyl_resume 时又被 pyl_iternext 当耗尽吞掉——两条消费路径行为不一致。
@@ -2600,15 +2600,18 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
           // 捕获即快照回溯文本挂 __traceback__（str 形态——与 CPython traceback对象不同，已知差异）
           if (v_is_ptr(vm.err) && v_ptr(vm.err)->tt == T_INSTANCE && vm.tb.len > 0 &&
               vm.err != vm.mem_err) {
-            Instance* ein = (Instance*)v_ptr(vm.err);
             uint32_t tl = vm.tb.len;
             vm.tb.putc1(vm, '\0');
             // shape 快速模式：__traceback__ 是普通实例属性——物化后再挂（不可只建空 attrs，
             // 否则 attrs 与 shape/slots 双存，args 等槽值会不可见）
             pyl_inst_materialize(vm, vm.err);
-            // 参数位窗口：嵌套构造的先求值产物无根（strtab 非根）——先建值串并钉住，key 串到 dict_set 入口间零分配
+            // 物化可分配/搬迁：重新从 vm.err 取实例；内部 str 键写不跑用户 __hash__/__eq__。
+            Instance* ein = v_is_ptr(vm.err) && v_ptr(vm.err)->tt == T_INSTANCE
+                                ? (Instance*)v_ptr(vm.err)
+                                : nullptr;
             Value tv = v_ptrv(pyl_str_new(vm, vm.tb.p, tl, false));
-            dict_set_str(vm, ein->attrs, pyl_rstr(vm, RID_TRACEBACK), tv);
+            if (ein && ein->attrs)
+              dict_set_str_internal(vm, ein->attrs, pyl_rstr(vm, RID_TRACEBACK), tv);
           }
           vm.err_pending = 0;
           vm.tb.len = 0;  // 被捕获：丢弃已收集回溯
@@ -5813,13 +5816,14 @@ static void print_exc_chain(VM& vm, Value exc, const char* final_frames, int dep
   if (in && in->attrs) {
     Value cause = VAL_NONE, ctx = VAL_NONE, sup = VAL_FALSE;
     LocalPin pcause(vm, cause), pctx(vm, ctx), psup(vm, sup);
-    // 异常 attrs 可能是 generic 字典：每次 dict_get_str 都可能跑用户 __eq__/GC 并搬迁
-    // 异常实例与其字段；每步后从根槽重取 in/attrs，cause/ctx/sup 由 LocalPin 随 GC 更新。
-    dict_get_str(vm, in->attrs, pyl_str_c(vm, "__cause__"), &cause);
+    // 异常 attrs 可能是 generic 字典：内部读按 str 键直接探测，不跑用户 __eq__/__hash__；
+    // 仍每步从根槽重取 in/attrs（前面的元数据读取/字符串驻留可分配搬迁）。
+    dict_get_str_internal(vm, in->attrs, pyl_str_c(vm, "__cause__"), &cause);
     in = current_instance();
-    if (in && in->attrs) dict_get_str(vm, in->attrs, pyl_str_c(vm, "__context__"), &ctx);
+    if (in && in->attrs) dict_get_str_internal(vm, in->attrs, pyl_str_c(vm, "__context__"), &ctx);
     in = current_instance();
-    if (in && in->attrs) dict_get_str(vm, in->attrs, pyl_str_c(vm, "__suppress_context__"), &sup);
+    if (in && in->attrs)
+      dict_get_str_internal(vm, in->attrs, pyl_str_c(vm, "__suppress_context__"), &sup);
     const Value ecur = pe.get();
     if (cause != VAL_NONE && cause != ecur) {
       next = pcause.get();
@@ -5839,7 +5843,7 @@ static void print_exc_chain(VM& vm, Value exc, const char* final_frames, int dep
   } else if (v_is_ptr(exc) && v_ptr(exc)->tt == T_INSTANCE) {
     Instance* in2 = (Instance*)v_ptr(exc);  // 递归打印期间 exc 可能搬迁：重取
     Value tbv;
-    if (in2->attrs && dict_get_str(vm, in2->attrs, pyl_rstr(vm, RID_TRACEBACK), &tbv) &&
+    if (in2->attrs && dict_get_str_internal(vm, in2->attrs, pyl_rstr(vm, RID_TRACEBACK), &tbv) &&
         v_is_ptr(tbv) && v_ptr(tbv)->tt == T_STR) {
       Str* s = (Str*)v_ptr(tbv);
       fwrite(s->data, 1, s->len, vm.errout);

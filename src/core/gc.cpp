@@ -1374,7 +1374,7 @@ static void gc_drain_queue(VM& vm, Value** queue, uint32_t* qn, uint32_t* qcap, 
   // 窗外先备好栈容量：栈只增不减，备好后窗内每轮 pcall 调用帧恒走快路径
   stack_ensure(vm, vm.co, vm.co->stack_top + 2);
   struct FreezeGuard {
-    uint8_t* freeze = nullptr;
+    uint64_t* freeze = nullptr;
     explicit FreezeGuard(GC& g_) : freeze(&g_.freeze) { ++*freeze; }
     ~FreezeGuard() { if (*freeze) --*freeze; }
     FreezeGuard(const FreezeGuard&) = delete;

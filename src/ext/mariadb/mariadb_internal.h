@@ -56,6 +56,7 @@ typedef struct MadbConn {
   int refs;
   int closed;
   int in_fetch;           // 行构造中（脚本构造器 Decimal/日期可重入）：禁止释放行缓冲/关闭连接
+  int active;             // 进行中的原生操作数：期间禁止 close/reset/reconnect 等破坏性命令
   struct MadbRes* res;    // 存活的结果对象链（侵入式双向，便于 O(1) 摘除）
   struct MadbStmt* stmt;  // 存活的语句对象链
 } MadbConn;
@@ -88,6 +89,7 @@ typedef struct MadbStmt {
   MadbConn* conn;
   madb_stmt* stmt;  // NULL = 已关闭或已失效
   int dead;         // 连接 close/reconnect/reset 之后：不再可用
+  int busy;         // execute/fetch 原生窗口重入计数（close/next_result/再 execute 拒绝）
   int executed, has_result, stored, eof, cursor;
   MadbField* fields;
   unsigned int nfields;
@@ -191,3 +193,20 @@ void madb_stmt_invalidate(MadbStmt* s);
 extern const pyl_obj_hooks MADB_STMT_HOOKS;
 
 extern const pyl_obj_hooks MADB_CONN_HOOKS;
+
+// 原生操作窗口守卫：只防同一对象的重入，不是线程锁；脚本可重入期间由调用方
+// 在每个重入点后重新校验 stmt/dead/db，不得继续使用旧句柄。
+struct MadbActiveGuard {
+  MadbConn* c;
+  explicit MadbActiveGuard(MadbConn* conn) : c(conn) { c->active++; }
+  ~MadbActiveGuard() { if (c->active) c->active--; }
+  MadbActiveGuard(const MadbActiveGuard&) = delete;
+  MadbActiveGuard& operator=(const MadbActiveGuard&) = delete;
+};
+struct MadbStmtBusyGuard {
+  MadbStmt* s;
+  explicit MadbStmtBusyGuard(MadbStmt* st) : s(st) { s->busy++; }
+  ~MadbStmtBusyGuard() { if (s->busy) s->busy--; }
+  MadbStmtBusyGuard(const MadbStmtBusyGuard&) = delete;
+  MadbStmtBusyGuard& operator=(const MadbStmtBusyGuard&) = delete;
+};

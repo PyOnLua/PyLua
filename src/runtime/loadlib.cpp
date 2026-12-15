@@ -224,9 +224,14 @@ static int x_nargs(pyl_vm* v) { return as_vm(v).ext_nargs; }
 static pyl_value x_kwarg(pyl_vm* v, const char* name) {
   VM& vm = as_vm(v);
   if (!vm.ext_kw || !name) return PYL_UNDEF;
-  Value out;
-  if (dict_get_str(vm, vm.ext_kw, pyl_str_c(vm, name), &out)) return hret(vm, out);
-  return PYL_UNDEF;
+  try {
+    Value out;
+    if (dict_get_str(vm, vm.ext_kw, pyl_str_c(vm, name), &out)) return hret(vm, out);
+    return PYL_UNDEF;
+  } catch (...) {
+    if (!vm.err_pending) abi_oom_pending(vm);
+    return PYL_UNDEF;
+  }
 }
 
 // —— 类型与判定
@@ -264,7 +269,14 @@ static int x_truth(pyl_vm* v, pyl_value val, int* err) {
     const pyl_obj_hooks* hk = po->hooks;
     if (!hk || !PYL_OBJ_HAS(hk, len) || !hk->len) return 1;
     int lerr = 0;
-    int64_t ln = pyl_ext_hook_len(vm, po, &lerr);
+    int64_t ln;
+    try {
+      ln = pyl_ext_hook_len(vm, po, &lerr);
+    } catch (...) {
+      if (!vm.err_pending) abi_oom_pending(vm);
+      if (err) *err = 1;
+      return 0;
+    }
     if (lerr) { if (err) *err = 1; return 0; }
     return ln != 0;
   }
@@ -533,14 +545,21 @@ static pyl_value x_new_exception(pyl_vm* v, const char* module, const char* cls,
                                  const char* msg, int* err) {
   VM& vm = as_vm(v);
   if (err) *err = 0;
-  Value c;
-  if (!ext_lookup_exc(vm, module, cls, &c)) {
+  try {
+    Value c;
+    if (!ext_lookup_exc(vm, module, cls, &c)) {
+      if (err) *err = 1;
+      return PYL_NONE;
+    }
+    if (!msg) msg = "";
+    Value args[1] = {v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false))};
+    return api_ret(vm, pyl_call(vm, c, args, 1));  // 异常类 __init__ 的错误直接上抛
+  } catch (...) {
+    // C ABI 槽不得抛：保留脚本异常 pending；外来/OOM 转 MemoryError。
+    if (!vm.err_pending) abi_oom_pending(vm);
     if (err) *err = 1;
-    return PYL_NONE;
+    return PYL_UNDEF;
   }
-  if (!msg) msg = "";
-  Value args[1] = {v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false))};
-  return api_ret(vm, pyl_call(vm, c, args, 1));  // 异常类 __init__ 的错误直接上抛（构造失败不返回元组）
 }
 static void x_barrier(pyl_vm* v, pyl_value val) {
   VM& vm = as_vm(v);
@@ -615,22 +634,28 @@ static pyl_value x_find_global(pyl_vm* v, const char* module, const char* name, 
   VM& vm = as_vm(v);
   if (err) *err = 0;
   if (!name || !*name) { if (err) *err = 1; return PYL_NONE; }
-  Dict* scope = vm.builtins;
-  if (module && *module && strcmp(module, "builtins") != 0) {
-    Value mv;
-    if (!dict_get_str(vm, vm.modules, pyl_str_c(vm, module), &mv)) {
+  try {
+    Dict* scope = vm.builtins;
+    if (module && *module && strcmp(module, "builtins") != 0) {
+      Value mv;
+      if (!dict_get_str(vm, vm.modules, pyl_str_c(vm, module), &mv)) {
+        if (err) *err = 1;
+        return PYL_NONE;
+      }
+      if (!v_is_ptr(mv) || v_ptr(mv)->tt != T_MODULE) { if (err) *err = 1; return PYL_NONE; }
+      scope = ((Module*)v_ptr(mv))->globals;
+    }
+    Value out;
+    if (!scope || !dict_get_str(vm, scope, pyl_str_c(vm, name), &out)) {
       if (err) *err = 1;
       return PYL_NONE;
     }
-    if (!v_is_ptr(mv) || v_ptr(mv)->tt != T_MODULE) { if (err) *err = 1; return PYL_NONE; }
-    scope = ((Module*)v_ptr(mv))->globals;
-  }
-  Value out;
-  if (!scope || !dict_get_str(vm, scope, pyl_str_c(vm, name), &out)) {
+    return api_ret(vm, out);
+  } catch (...) {
+    if (!vm.err_pending) abi_oom_pending(vm);
     if (err) *err = 1;
-    return PYL_NONE;
+    return PYL_UNDEF;
   }
-  return api_ret(vm, out);
 }
 static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int n,
                             pyl_value kwdict, int* err) {
@@ -677,25 +702,37 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
     vm.err_pending = 0;
     if (err) *err = 1;
     return api_ret(vm, e);
+  } catch (...) {
+    // bad_alloc/外来异常同样不得穿过 C ABI；先收口 VM/根/帧水位，再转 MemoryError。
+    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+    vm.ext_self = saved_self;
+    if (!vm.err_pending) abi_oom_pending(vm);
+    if (err) *err = 1;
+    return api_ret(vm, vm.err);
   }
 }
 static pyl_value x_kwargs(pyl_vm* v) {
   VM& vm = as_vm(v);
   if (!vm.ext_kw) return PYL_NONE;
-  Value outv = v_ptrv(pyl_new_dict(vm));
-  LocalPin lpout(vm, outv);
-  Value dictv = v_ptrv(vm.ext_kw);
-  LocalPin lpdict(vm, dictv);
-  Value it = pyl_getiter(vm, dictv);
-  LocalPin lpit(vm, it);
-  Value k;
-  while (pyl_iternext(vm, it, &k)) {
-    LocalPin lpk(vm, k);
-    Value val = pyl_getitem(vm, dictv, k);
-    LocalPin lpval(vm, val);
-    dict_set(vm, (Dict*)v_ptr(outv), k, val);
+  try {
+    Value outv = v_ptrv(pyl_new_dict(vm));
+    LocalPin lpout(vm, outv);
+    Value dictv = v_ptrv(vm.ext_kw);
+    LocalPin lpdict(vm, dictv);
+    Value it = pyl_getiter(vm, dictv);
+    LocalPin lpit(vm, it);
+    Value k;
+    while (pyl_iternext(vm, it, &k)) {
+      LocalPin lpk(vm, k);
+      Value val = pyl_getitem(vm, dictv, k);
+      LocalPin lpval(vm, val);
+      dict_set(vm, (Dict*)v_ptr(outv), k, val);
+    }
+    return api_ret(vm, outv);
+  } catch (...) {
+    if (!vm.err_pending) abi_oom_pending(vm);
+    return PYL_UNDEF;
   }
-  return api_ret(vm, outv);
 }
 // repr 走保护式（可执行用户代码）
 static Value t_repr(VM& vm, uint32_t ab, int, Dict*) {
@@ -713,18 +750,24 @@ static pyl_value x_repr_value(pyl_vm* v, pyl_value val, int* err) {
 static int x_isinstance(pyl_vm* v, pyl_value val, pyl_value cls, int* err) {
   VM& vm = as_vm(v);
   if (err) *err = 0;
-  Value fn;
-  if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, "isinstance"), &fn)) {
+  try {
+    Value fn;
+    if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, "isinstance"), &fn)) {
+      if (err) *err = 1;
+      return -1;
+    }
+    Value args[2] = {hval(vm, val), hval(vm, cls)};
+    Value out;
+    if (pyl_pcall(vm, fn, args, 2, &out)) {  // 0 ok / 1 err
+      if (err) *err = 1;
+      return -1;
+    }
+    return out == VAL_TRUE ? 1 : 0;
+  } catch (...) {
+    if (!vm.err_pending) abi_oom_pending(vm);
     if (err) *err = 1;
     return -1;
   }
-  Value args[2] = {hval(vm, val), hval(vm, cls)};
-  Value out;
-  if (pyl_pcall(vm, fn, args, 2, &out)) {  // 0 ok / 1 err
-    if (err) *err = 1;
-    return -1;
-  }
-  return out == VAL_TRUE ? 1 : 0;
 }
 static int x_plugin_self(pyl_vm* v, pyl_value val, const pyl_obj_hooks* hooks, void** out) {
   if (!out) return 0;
@@ -835,13 +878,19 @@ static int x_setattr(pyl_vm* v, pyl_value obj, const char* name, pyl_value val,
                      int* err) {
   VM& vm = as_vm(v);
   if (!name || !*name) { if (err) *err = 1; return -1; }
-  Value a[3] = {hval(vm, obj), v_ptrv(pyl_str_new(vm, name, (uint32_t)strlen(name), false)),
-                hval(vm, val)};
-  int rc;
-  Value out = prot_call(vm, t_setattr, a, 3, &rc);
-  if (err) *err = rc;
-  (void)out;
-  return rc ? -1 : 0;
+  try {
+    Value a[3] = {hval(vm, obj), v_ptrv(pyl_str_new(vm, name, (uint32_t)strlen(name), false)),
+                  hval(vm, val)};
+    int rc;
+    Value out = prot_call(vm, t_setattr, a, 3, &rc);
+    if (err) *err = rc;
+    (void)out;
+    return rc ? -1 : 0;
+  } catch (...) {
+    if (!vm.err_pending) abi_oom_pending(vm);
+    if (err) *err = 1;
+    return -1;
+  }
 }
 static int x_setitem(pyl_vm* v, pyl_value obj, pyl_value key, pyl_value val,
                      int* err) {
@@ -940,12 +989,18 @@ static pyl_value x_getattr(pyl_vm* v, pyl_value obj, const char* name, int* err)
   VM& vm = as_vm(v);
   if (err) *err = 0;
   if (!name || !*name) { if (err) *err = 1; return PYL_NONE; }
-  Value a[2] = {hval(vm, obj),
-                v_ptrv(pyl_str_new(vm, name, (uint32_t)strlen(name), false))};
-  int rc;
-  Value out = prot_call(vm, t_getattr, a, 2, &rc);
-  if (rc && err) *err = 1;
-  return api_ret(vm, out);
+  try {
+    Value a[2] = {hval(vm, obj),
+                  v_ptrv(pyl_str_new(vm, name, (uint32_t)strlen(name), false))};
+    int rc;
+    Value out = prot_call(vm, t_getattr, a, 2, &rc);
+    if (rc && err) *err = 1;
+    return api_ret(vm, out);
+  } catch (...) {
+    if (!vm.err_pending) abi_oom_pending(vm);
+    if (err) *err = 1;
+    return PYL_UNDEF;
+  }
 }
 static pyl_value x_getitem(pyl_vm* v, pyl_value obj, pyl_value key, int* err) {
   VM& vm = as_vm(v);
@@ -1030,8 +1085,12 @@ static pyl_value x_raise(pyl_vm* v, const char* fmt, ...) {
 }
 static pyl_value x_raise_value(pyl_vm* v, pyl_value exc) {
   VM& vm = as_vm(v);
-  Value e = hval(vm, exc);
-  if (!vm.err_pending) pyl_set_pending_error(vm, e);  // 陈旧句柄不覆盖既有的 pending
+  try {
+    Value e = hval(vm, exc);
+    if (!vm.err_pending) pyl_set_pending_error(vm, e);  // 陈旧句柄不覆盖既有的 pending
+  } catch (...) {
+    if (!vm.err_pending) abi_oom_pending(vm);
+  }
   return PYL_UNDEF;
 }
 static int x_pending(pyl_vm* v) { return as_vm(v).err_pending ? 1 : 0; }

@@ -146,11 +146,12 @@ static pyl_value res_fetch_one(const pyl_ApiV1* api, pyl_vm* vm, MadbRes* r, int
   TextCtx ctx;
   pyl_value out;
   *perr = PYL_NONE;
-  if (r->conn->in_fetch) {  // 行构造器重入 fetch_row：库行缓冲只到下一条 fetch 有效（会 UAF）
+  if (r->conn->in_fetch || r->conn->active) {  // 行构造器重入 fetch_row：库行缓冲只到下一条 fetch 有效（会 UAF）
     madb_raise_builtin(api, vm, "ProgrammingError",
-                       "fetch_row() is not allowed during row construction");
+                       "fetch_row() is not allowed during an active connection operation");
     return PYL_UNDEF;
   }
+  MadbActiveGuard active(r->conn);
   if (!r->res) return PYL_NONE;
   row = g_ma.fetch_row(r->res);
   if (!row) {
@@ -271,10 +272,12 @@ static pyl_value res_next_result(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     madb_raise_db(api, vm, "ProgrammingError", "Connection not open");
     return PYL_UNDEF;
   }
-  if (r->conn->in_fetch) {
-    madb_raise_db(api, vm, "ProgrammingError", "next_result() is not allowed during row fetch");
+  if (r->conn->in_fetch || r->conn->active) {
+    madb_raise_db(api, vm, "ProgrammingError",
+                  "next_result() is not allowed during an active connection operation");
     return PYL_UNDEF;
   }
+  MadbActiveGuard active(r->conn);
   if (!g_ma.more_results(r->conn->db)) return PYL_FALSE;
   madb_res_release(r);  // 上一个结果集（非缓冲的先读尽，连接才回到可收包状态）
   rc = g_ma.next_result(r->conn->db);
@@ -306,10 +309,12 @@ static pyl_value res_close(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   (void)ab;
   (void)nargs;
   (void)kw;
-  if (r->conn->in_fetch) {
-    madb_raise_db(api, vm, "ProgrammingError", "result cannot be closed during row fetch");
+  if (r->conn->in_fetch || r->conn->active) {
+    madb_raise_db(api, vm, "ProgrammingError",
+                  "result cannot be closed during an active connection operation");
     return PYL_UNDEF;
   }
+  MadbActiveGuard active(r->conn);
   if (r->conn->db && !r->conn->closed) {
     madb_res_release(r);
     madb_conn_drain_more(r->conn);

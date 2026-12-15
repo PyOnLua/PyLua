@@ -349,6 +349,13 @@ static pyl_value stmt_execute(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   (void)kw;
   stmt_check(api, vm, s);
   if (api->pending(vm)) return PYL_UNDEF;
+  if (s->busy || s->conn->in_fetch || s->conn->active) {
+    madb_raise_db(api, vm, "ProgrammingError",
+                  "Recursive use of prepared statement is not allowed");
+    return PYL_UNDEF;
+  }
+  MadbStmtBusyGuard busy(s);
+  MadbActiveGuard active(s->conn);
   // 同连接不得有待决结果（含本语句上一次的结果），否则库直接报 CR_COMMANDS_OUT_OF_SYNC
   madb_conn_clear_pending(s->conn);
   params = nargs >= 1 ? api->arg(vm, 0) : PYL_NONE;
@@ -371,14 +378,30 @@ static pyl_value stmt_execute(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
     for (i = 0; i < n; i++) {
       pyl_value v;
       if ((i & 1023) == 0) api->gc_poll(vm);  // getitem 造保护 thunk；params 在实参区有根
+      if (s->dead || !s->stmt || s->conn->closed || !s->conn->db) {
+        madb_raise_db(api, vm, "ProgrammingError", "Prepared statement is closed");
+        return PYL_UNDEF;
+      }
       v = api->getitem(vm, params, api->new_int(vm, i), &err);
       if (err) {
         madb_raise_builtin(api, vm, "TypeError", "mariadb: cannot read parameter %d", i);
         return PYL_UNDEF;
       }
+      if (s->dead || !s->stmt || s->conn->closed || !s->conn->db) {
+        madb_raise_db(api, vm, "ProgrammingError", "Prepared statement is closed");
+        return PYL_UNDEF;
+      }
       bind_param(api, vm, s, (unsigned int)i, v);
       if (api->pending(vm)) return PYL_UNDEF;
+      if (s->dead || !s->stmt || s->conn->closed || !s->conn->db) {
+        madb_raise_db(api, vm, "ProgrammingError", "Prepared statement is closed");
+        return PYL_UNDEF;
+      }
       api->temp_release(vm, mk);
+    }
+    if (s->dead || !s->stmt || s->conn->closed || !s->conn->db) {
+      madb_raise_db(api, vm, "ProgrammingError", "Prepared statement is closed");
+      return PYL_UNDEF;
     }
     if (g_ma.stmt_bind_param(s->stmt, s->pbind)) {
       madb_raise_err(api, vm, NULL, s->stmt);
@@ -571,9 +594,15 @@ static pyl_value stmt_fetch_one(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s, i
                                 pyl_value named_cls, pyl_value* perr) {
   int rc;
   *perr = PYL_NONE;
-  if (s->conn->in_fetch) {  // 行构造器重入 fetch_row：语句结果缓冲/行缓冲不可重入
+  if (s->busy || s->conn->in_fetch || s->conn->active) {
     madb_raise_builtin(api, vm, "ProgrammingError",
-                       "fetch_row() is not allowed during row construction");
+                       "fetch_row() is not allowed during an active statement operation");
+    return PYL_UNDEF;
+  }
+  MadbStmtBusyGuard busy(s);
+  MadbActiveGuard active(s->conn);
+  if (s->dead || !s->stmt) {
+    madb_raise_db(api, vm, "ProgrammingError", "Prepared statement is closed");
     return PYL_UNDEF;
   }
   if (!s->has_result || s->eof) return PYL_NONE;
@@ -664,6 +693,11 @@ static pyl_value stmt_next_result(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     madb_raise_db(api, vm, "ProgrammingError", "Connection not open");
     return PYL_UNDEF;
   }
+  if (s->busy || s->conn->active) {
+    madb_raise_db(api, vm, "ProgrammingError",
+                  "next_result() is not allowed during an active statement operation");
+    return PYL_UNDEF;
+  }
   if (s->conn->in_fetch) {
     madb_raise_db(api, vm, "ProgrammingError", "next_result() is not allowed during row fetch");
     return PYL_UNDEF;
@@ -725,8 +759,9 @@ static pyl_value stmt_close(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
   (void)ab;
   (void)nargs;
   (void)kw;
-  if (s->conn->in_fetch) {
-    madb_raise_db(api, vm, "ProgrammingError", "statement cannot be closed during row fetch");
+  if (s->busy || s->conn->in_fetch || s->conn->active) {
+    madb_raise_db(api, vm, "ProgrammingError",
+                  "statement cannot be closed during an active connection operation");
     return PYL_UNDEF;
   }
   stmt_close_lib(s);

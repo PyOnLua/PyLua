@@ -787,7 +787,7 @@ struct GC {
   uint8_t resize_reason;         // GcResizeReason
   uint32_t resize_count;         // 手动配置生效次数
   // ================= 开关 / 错误 / 根 =================
-  uint8_t freeze;                // >0：编译期/临界段禁 GC
+  uint64_t freeze;               // >0：编译期/临界段禁 GC（64 位，嵌套计数不回绕）
   uint8_t user_pause;            // gc.disable 嵌套计数
   uint8_t stress;                // 每次安全点做完整回收（压测）
   uint8_t oom_pending;           // OOM 补救标记
@@ -1340,6 +1340,9 @@ void    dict_clear(VM& vm, Dict* d);  // 清空：释放条目块与索引表（
 void    dict_del_at(VM& vm, Dict* d, uint32_t ei);  // 按条目下标删（不重入；ei 须是当前活条目）
 // 字符串键专用变体：键恒为 Str*
 bool     dict_get_str(VM& vm, Dict* d, Str* k, Value* out);
+// VM 内部元数据专用：generic 表也按 str 键直接探测，不执行用户 __hash__/__eq__。
+bool     dict_get_str_internal(VM& vm, Dict* d, Str* k, Value* out);
+void     dict_set_str_internal(VM& vm, Dict* d, Str* k, Value v);
 bool     dict_get_str_join_view(VM& vm, Dict* d, const char* a, uint32_t an, char sep,
                                 const char* b, uint32_t bn, Value* out);  // 无临时 Str 查找 a<sep>b
 bool     dict_get_str_view(VM& vm, Dict* d, const char* p, uint32_t n, Value* out);  // 无临时 Str 查找 p
@@ -1510,6 +1513,7 @@ Shape*   shape_child(VM& vm, Shape* base, Str* key, uint32_t* slot_out);  // 转
 int32_t  shape_find_slot(Shape* s, Str* name);         // 沿父链查键 → 槽下标；-1=无
 void     pyl_inst_materialize(VM& vm, Value obj);      // 快速模式 → 字典模式（幂等；含 barrier）
 bool     pyl_inst_attr_get(VM& vm, Value obj, Str* name, Value* out);  // 实例自有属性（attrs 或 shape 槽）
+bool     pyl_inst_attr_get_internal(VM& vm, Value obj, Str* name, Value* out);  // 元数据读：不跑用户键回调
 // type.__getattribute__ / __setattr__ 对类对象的默认实现（typing 轮 3c-4）
 Value    type_getattr_default(VM& vm, Value cls, Str* name);
 void     type_setattr_default(VM& vm, Value cls, Str* name, Value v);

@@ -1,0 +1,12 @@
+conn-close rejected
+(1,)
+cur-close rejected
+(1,)
+cur-execute rejected
+(1,)
+cur-fetch rejected
+(1,)
+create-function rejected
+(1,)
+(42,)
+done

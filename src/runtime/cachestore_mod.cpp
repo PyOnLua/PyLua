@@ -26,7 +26,8 @@ enum {
   CS_TTL = 6,
   CS_MAGIC_F = 7,
   CS_SCAN = 8,
-  CS_NFIELDS = 9
+  CS_BUSY = 9,   // 内部事务标志：原生操作窗口内拒绝同一 store 的脚本重入
+  CS_NFIELDS = 10
 };
 
 enum {
@@ -52,6 +53,31 @@ static double cs_now() {
 static void cs_set(VM& vm, List* l, uint32_t i, Value v) {
   l->items[i] = v;
   gc_barrier(vm, (GCObject*)l, v);
+}
+
+// 原生临界段标记：只在 store 的 list 槽里写立即数，不分配、不回调。嵌套入口看到
+// CS_BUSY 直接报错；RAII 从根槽重取 store（dict key __hash__/__eq__ 可触发搬迁）。
+struct CsBusyGuard {
+  VM& vm;
+  RootScope& rs;
+  RootScope::Slot s_store;
+  CsBusyGuard(VM& v, RootScope& r, RootScope::Slot s) : vm(v), rs(r), s_store(s) {
+    List* st = (List*)v_ptr(rs.get(s_store));
+    cs_set(vm, st, CS_BUSY, VAL_TRUE);
+  }
+  ~CsBusyGuard() {
+    Value sv = rs.get(s_store);
+    if (v_is_ptr(sv) && v_ptr(sv)->tt == T_LIST) {
+      List* st = (List*)v_ptr(sv);
+      if (st->size == CS_NFIELDS) cs_set(vm, st, CS_BUSY, VAL_FALSE);
+    }
+  }
+  CsBusyGuard(const CsBusyGuard&) = delete;
+  CsBusyGuard& operator=(const CsBusyGuard&) = delete;
+};
+static void cs_check_idle(VM& vm, List* st, const char* who) {
+  if (st->items[CS_BUSY] == VAL_TRUE)
+    pyl_error(vm, EXC_RUNTIME, "cachestore: reentrant %s() during native update", who);
 }
 
 static bool cs_is_magic(Value v) {
@@ -156,11 +182,14 @@ static void cs_drop_node(VM& vm, RootScope& rs, RootScope::Slot s_store,
   List* node = cs_as_node(vm, rs.get(s_node));
   if (!node) return;
   rs.set(s_tmpkey, node->items[ND_KEY]);
-  cs_unlink(vm, st, node);
-  st = (List*)v_ptr(rs.get(s_store));
+  // 先完成只可能重入/抛错的 map 删除；成功后再摘链（摘链只做立即数写，不回调）。
+  // 反过来先摘链再 dict_del，会让 key 的 __hash__/__eq__ 观察到 map 有、链表无的状态。
   Value mapv = st->items[CS_MAP];
   if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT)
     dict_del(vm, (Dict*)v_ptr(mapv), rs.get(s_tmpkey));
+  st = (List*)v_ptr(rs.get(s_store));
+  node = cs_as_node(vm, rs.get(s_node));
+  if (node) cs_unlink(vm, st, node);
   st = (List*)v_ptr(rs.get(s_store));
   cs_set(vm, st, CS_SCAN, pyl_int(vm, 0));
 }
@@ -217,6 +246,7 @@ static Value cs_new(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   list_push(vm, (List*)v_ptr(rs.get(s_st)), rs.get(s_ttl));
   list_push(vm, (List*)v_ptr(rs.get(s_st)), rs.get(s_magic));
   list_push(vm, (List*)v_ptr(rs.get(s_st)), rs.get(s_zero));  // scan_pos
+  list_push(vm, (List*)v_ptr(rs.get(s_st)), VAL_FALSE);       // busy
   return rs.get(s_st);
 }
 
@@ -228,9 +258,12 @@ static Value cs_get(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   auto s_key = rs.slot(ARG(1));
   auto s_node = rs.slot(VAL_NONE);
   auto s_tmp = rs.slot(VAL_NONE);
+  List* st = cs_as_store(vm, rs.get(s_store), "get");
+  cs_check_idle(vm, st, "get");
+  CsBusyGuard busy(vm, rs, s_store);
   bool refresh = false;
   if (nargs >= 3) refresh = pyl_truthy(vm, ARG(2));
-  List* st = cs_as_store(vm, rs.get(s_store), "get");
+  st = cs_as_store(vm, rs.get(s_store), "get");
   Value mapv = st->items[CS_MAP];
   if (!v_is_ptr(mapv) || v_ptr(mapv)->tt != T_DICT)
     pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt store");
@@ -284,6 +317,9 @@ static Value cs_put(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   auto s_node = rs.slot(VAL_NONE);
   auto s_tmp = rs.slot(VAL_NONE);
   List* st = cs_as_store(vm, rs.get(s_store), "put");
+  cs_check_idle(vm, st, "put");
+  CsBusyGuard busy(vm, rs, s_store);
+  st = cs_as_store(vm, rs.get(s_store), "put");
   int64_t maxsize = cs_int_field(vm, st, CS_MAXSIZE);
   if (maxsize == 0) return VAL_NONE;
   double ttl = 0.0;
@@ -321,17 +357,20 @@ static Value cs_put(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (!victim) break;
     Value vkey = victim->items[ND_KEY];
     LocalPin lpkey(vm, vkey);
-    cs_unlink(vm, st, victim);
-    st = cs_as_store(vm, rs.get(s_store), "put");
+    // map 删除可能跑 key 的 __hash__/__eq__；先删 map，成功后再摘链。
     mapv = st->items[CS_MAP];
     if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT)
       dict_del(vm, (Dict*)v_ptr(mapv), lpkey.get());
+    st = cs_as_store(vm, rs.get(s_store), "put");
+    victim = cs_as_node(vm, rs.get(s_tmp));
+    if (victim) cs_unlink(vm, st, victim);
     st = cs_as_store(vm, rs.get(s_store), "put");
     cs_set(vm, st, CS_SCAN, pyl_int(vm, 0));
     if (++guard > 0x3FFFFFFFu) break;
   }
   // 建节点并挂尾
   List* node = pyl_new_list_tmp(vm);
+  [[maybe_unused]] PinGuard pnode(vm, v_ptrv(node));  // R5：dict_set 的 key 回调可重入/搬迁
   rs.set(s_node, v_ptrv(node));
   for (int i = 0; i < ND_NFIELDS; i++)
     list_push(vm, (List*)v_ptr(rs.get(s_node)), VAL_NONE);
@@ -344,33 +383,15 @@ static Value cs_put(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   st = cs_as_store(vm, rs.get(s_store), "put");
   nd = cs_as_node(vm, rs.get(s_node));
   if (!nd) pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt node");
-  cs_link_tail(vm, st, nd);
-  st = cs_as_store(vm, rs.get(s_store), "put");
+  // 先完成可能回调/抛错的 map 插入，再挂链。dict_set 成功后挂链只做立即数写；
+  // 失败时节点未入链表，随根槽释放即可，不会留下“链表有、map 无”的孤儿。
   mapv = st->items[CS_MAP];
   if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT)
     dict_set(vm, (Dict*)v_ptr(mapv), rs.get(s_key), rs.get(s_node));
-  // 重入后一致性检查：map 与链表的登记必须一致
-  st = cs_as_store(vm, rs.get(s_store), "put");
-  mapv = st->items[CS_MAP];
-  Value cur;
-  bool mapped = false;
-  if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT)
-    mapped = dict_get(vm, (Dict*)v_ptr(mapv), rs.get(s_key), &cur) &&
-             cur == rs.get(s_node);
   st = cs_as_store(vm, rs.get(s_store), "put");
   nd = cs_as_node(vm, rs.get(s_node));
-  if (nd) {
-    Value ndv = rs.get(s_node);
-    bool linked = (st->items[CS_HEAD] == ndv || st->items[CS_TAIL] == ndv ||
-                   nd->items[ND_PREV] != VAL_NONE || nd->items[ND_NEXT] != VAL_NONE);
-    if (linked && !mapped) {
-      cs_unlink(vm, st, nd);
-    } else if (mapped && !linked) {
-      mapv = st->items[CS_MAP];
-      if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT)
-        dict_del(vm, (Dict*)v_ptr(mapv), rs.get(s_key));
-    }
-  }
+  if (!nd) pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt node");
+  cs_link_tail(vm, st, nd);
   st = cs_as_store(vm, rs.get(s_store), "put");
   cs_set(vm, st, CS_SCAN, pyl_int(vm, 0));
   return VAL_NONE;
@@ -384,6 +405,9 @@ static Value cs_evict(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   auto s_key = rs.slot(ARG(1));
   auto s_node = rs.slot(VAL_NONE);
   List* st = cs_as_store(vm, rs.get(s_store), "evict");
+  cs_check_idle(vm, st, "evict");
+  CsBusyGuard busy(vm, rs, s_store);
+  st = cs_as_store(vm, rs.get(s_store), "evict");
   Value mapv = st->items[CS_MAP];
   if (!v_is_ptr(mapv) || v_ptr(mapv)->tt != T_DICT)
     pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt store");
@@ -394,11 +418,13 @@ static Value cs_evict(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   rs.set(s_node, nodev);
   List* node = cs_as_node(vm, rs.get(s_node));
   if (!node) return VAL_FALSE;
-  cs_unlink(vm, st, node);
-  st = cs_as_store(vm, rs.get(s_store), "evict");
+  // 先删 map，再摘链（同 cs_drop_node）。
   mapv = st->items[CS_MAP];
   if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT)
     dict_del(vm, (Dict*)v_ptr(mapv), rs.get(s_key));
+  st = cs_as_store(vm, rs.get(s_store), "evict");
+  node = cs_as_node(vm, rs.get(s_node));
+  if (node) cs_unlink(vm, st, node);
   st = cs_as_store(vm, rs.get(s_store), "evict");
   cs_set(vm, st, CS_SCAN, pyl_int(vm, 0));
   return VAL_TRUE;
@@ -407,7 +433,12 @@ static Value cs_evict(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value cs_evict_all(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   cs_no_kw(vm, kw, "evict_all");
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "cachestore: evict_all() takes 1 argument");
-  List* st = cs_as_store(vm, ARG(0), "evict_all");
+  RootScope rs(vm);
+  auto s_store = rs.slot(ARG(0));
+  List* st = cs_as_store(vm, rs.get(s_store), "evict_all");
+  cs_check_idle(vm, st, "evict_all");
+  CsBusyGuard busy(vm, rs, s_store);
+  st = cs_as_store(vm, rs.get(s_store), "evict_all");
   cs_clear_entries(vm, st);
   return VAL_NONE;
 }
@@ -415,7 +446,12 @@ static Value cs_evict_all(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value cs_clear(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   cs_no_kw(vm, kw, "clear");
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "cachestore: clear() takes 1 argument");
-  List* st = cs_as_store(vm, ARG(0), "clear");
+  RootScope rs(vm);
+  auto s_store = rs.slot(ARG(0));
+  List* st = cs_as_store(vm, rs.get(s_store), "clear");
+  cs_check_idle(vm, st, "clear");
+  CsBusyGuard busy(vm, rs, s_store);
+  st = cs_as_store(vm, rs.get(s_store), "clear");
   cs_clear_entries(vm, st);
   cs_set(vm, st, CS_HITS, pyl_int(vm, 0));
   cs_set(vm, st, CS_MISSES, pyl_int(vm, 0));
@@ -434,6 +470,9 @@ static Value cs_purge_expired(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   RootScope rs(vm);
   auto s_store = rs.slot(ARG(0));
   List* st = cs_as_store(vm, rs.get(s_store), "purge_expired");
+  cs_check_idle(vm, st, "purge_expired");
+  CsBusyGuard busy(vm, rs, s_store);
+  st = cs_as_store(vm, rs.get(s_store), "purge_expired");
   Value mapv = st->items[CS_MAP];
   if (!v_is_ptr(mapv) || v_ptr(mapv)->tt != T_DICT)
     pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt store");
@@ -459,8 +498,9 @@ static Value cs_purge_expired(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       if (node) {
         double exp = cs_expire_of(vm, node);
         if (exp >= 0.0 && now >= exp) {
-          cs_unlink(vm, st, node);
+          // 先按条目下标删 map（不回调），再摘链；dict_del_at 只改 map，st/node 仍有效。
           dict_del_at(vm, map, (uint32_t)pos);
+          cs_unlink(vm, st, node);
           removed++;
           st = cs_as_store(vm, rs.get(s_store), "purge_expired");
           mapv = st->items[CS_MAP];

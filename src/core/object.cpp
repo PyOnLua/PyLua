@@ -2090,6 +2090,15 @@ bool dict_get_str(VM& vm, Dict* d, Str* k, Value* out) {
   *out = d->entries[ei].v;
   return true;
 }
+// VM 内部元数据/属性读：即使表因用户塞入非 str 键而置 generic，也只按 str 键探测，
+// 不走 dict_get_slow 的 __hash__/__eq__。异常 __context__/__traceback__ 等路径必须用它。
+bool dict_get_str_internal(VM& vm, Dict* d, Str* k, Value* out) {
+  uint32_t slot;
+  int32_t ei = dict_probe_str(vm, d, k, &slot);
+  if (ei < 0) return false;
+  *out = d->entries[ei].v;
+  return true;
+}
 // 无临时 Str 的字符串键查找：按 <a><sep><b> 字节流直接 FNV 探测（sep 插入由 has_sep 控制）。
 // 只匹配 T_STR 键（类注册表/显式 classes 表键均为 Str；U32Str 键不在该调用域）。
 static bool dict_probe_str_parts(Dict* d, const char* a, uint32_t an, bool has_sep, char sep,
@@ -2149,8 +2158,7 @@ int32_t dict_find_index_str(VM& vm, Dict* d, Str* k) {
   uint32_t slot;
   return dict_probe_str(vm, d, k, &slot);
 }
-void dict_set_str(VM& vm, Dict* d, Str* k, Value v) {
-  if (d->generic) { dict_set(vm, d, v_ptrv(k), v); return; }
+static void dict_set_str_impl(VM& vm, Dict* d, Str* k, Value v) {
   if (d->ecap == 0) dict_rehash(vm, d, 8);
   dict_guard_tombs(vm, d);  // 本路径落位可复用墓碑、不靠条目数组满来重建——守护尤须在探测之前
   uint32_t slot;
@@ -2176,6 +2184,15 @@ void dict_set_str(VM& vm, Dict* d, Str* k, Value v) {
   d->version++;
   gc_barrier(vm, (GCObject*)d, kv);
   gc_barrier(vm, (GCObject*)d, v);
+}
+void dict_set_str(VM& vm, Dict* d, Str* k, Value v) {
+  if (d->generic) { dict_set(vm, d, v_ptrv(k), v); return; }
+  dict_set_str_impl(vm, d, k, v);
+}
+// 内部 str 键写：generic 表也只走字符串探测/落位，不调用用户 __hash__/__eq__。
+// 仅用于 VM 自有的内部属性（异常 __context__/__traceback__、类元数据等）。
+void dict_set_str_internal(VM& vm, Dict* d, Str* k, Value v) {
+  dict_set_str_impl(vm, d, k, v);
 }
 bool dict_del_str(VM& vm, Dict* d, Str* k) {
   if (d->generic) return dict_del(vm, d, v_ptrv(k));
@@ -3571,6 +3588,19 @@ static bool inst_attr_get(VM& vm, Instance* in, Str* name, Value* out) {
 bool pyl_inst_attr_get(VM& vm, Value obj, Str* name, Value* out) {
   if (!v_is_ptr(obj) || v_ptr(obj)->tt != T_INSTANCE) return false;
   return inst_attr_get(vm, (Instance*)v_ptr(obj), name, out);
+}
+// 内部元数据读：attrs 只按 str 键探测，不跑用户 __hash__/__eq__（异常打印/链接专用）。
+bool pyl_inst_attr_get_internal(VM& vm, Value obj, Str* name, Value* out) {
+  if (!v_is_ptr(obj) || v_ptr(obj)->tt != T_INSTANCE) return false;
+  Instance* in = (Instance*)v_ptr(obj);
+  if (in->attrs) return dict_get_str_internal(vm, in->attrs, name, out);
+  if (!in->shape) return false;
+  int32_t sl = shape_find_slot(in->shape, name);
+  if (sl < 0) return false;
+  Value v = (in->slots && (uint32_t)sl < inst_cap(in)) ? in->slots[sl] : VAL_UNDEF;
+  if (v == VAL_UNDEF) return false;
+  *out = v;
+  return true;
 }
 
 int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {

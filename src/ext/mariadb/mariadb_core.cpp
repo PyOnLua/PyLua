@@ -384,14 +384,21 @@ void madb_raise_db(const pyl_ApiV1* api, pyl_vm* vm, const char* cls, const char
 void madb_raise_errno(const pyl_ApiV1* api, pyl_vm* vm, unsigned int e, const char* ss,
                       const char* msg) {
   const char* cls = exc_class_for(e);
+  // 错误文本/状态指向库内部缓冲，new_exception 会调用脚本异常类构造器（可重入 close）：
+  // 进入任何脚本回调前先复制，后续只读栈副本。
+  char msgbuf[512], ssbuf[16];
+  snprintf(msgbuf, sizeof msgbuf, "%s", msg ? msg : "unknown error");
+  snprintf(ssbuf, sizeof ssbuf, "%s", ss ? ss : "HY000");
+  const char* msg0 = msgbuf;
+  const char* ss0 = ssbuf;
   int err = 0;
-  pyl_value exc = api->new_exception(vm, MADB_EXC_MODULE, cls, msg, &err);
+  pyl_value exc = api->new_exception(vm, MADB_EXC_MODULE, cls, msg0, &err);
   if (!err) {
     int e2 = 0;
     // 异常实例与属性值在 setattr 序列期间只存在于 C 局部：句柄本身是根，无需额外保活
     pyl_value ve = api->new_int(vm, (int64_t)e);
-    pyl_value vmsg = api->new_str(vm, msg, strlen(msg));
-    pyl_value vss = api->new_str(vm, ss, strlen(ss));
+    pyl_value vmsg = api->new_str(vm, msg0, strlen(msg0));
+    pyl_value vss = api->new_str(vm, ss0, strlen(ss0));
     pyl_value items[2];
     pyl_value vargs;
     items[0] = ve;
@@ -404,7 +411,7 @@ void madb_raise_errno(const pyl_ApiV1* api, pyl_vm* vm, unsigned int e, const ch
     api->raise_value(vm, exc);
     return;
   }
-  api->raise_exception(vm, MADB_EXC_MODULE, cls, msg);
+  api->raise_exception(vm, MADB_EXC_MODULE, cls, msg0);
   return;
 }
 

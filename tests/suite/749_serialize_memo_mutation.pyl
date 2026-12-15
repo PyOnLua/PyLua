@@ -1,0 +1,71 @@
+# 749 — serialize：实例在 __getstate__ 前预约 memo；容器子对象回调改尺寸时
+# 头部 count 与实际输出不一致必须中止，不能产出畸形流。
+import serialize
+
+# ① T_INSTANCE 先 memo 再调 __getstate__：state 内含 self 不应无限递归，
+#    同一对象只调用一次 __getstate__。
+class Node:
+    def __init__(self):
+        self.calls = 0
+    def __getstate__(self):
+        self.calls += 1
+        return [self, self.calls]
+    def __setstate__(self, st):
+        self.ref = st[0]
+        self.calls = st[1]
+
+n = Node()
+s = serialize.dumps(n)
+print("getstate-calls", n.calls)
+r = serialize.loads(s, {'Node': Node})
+print("self-ref", r.ref is r, "calls", r.calls)
+
+# ② list 尺寸变化
+box = []
+class ListMut:
+    def __getstate__(self):
+        box.append(99)
+        return 1
+
+box.append(ListMut())
+try:
+    serialize.dumps(box)
+    print("list-mutation MISSING")
+except RuntimeError:
+    print("list-mutation rejected")
+
+# ③ dict 尺寸变化
+d = {}
+class DictMut:
+    def __getstate__(self):
+        d['extra'] = 1
+        return 1
+
+d['m'] = DictMut()
+try:
+    serialize.dumps(d)
+    print("dict-mutation MISSING")
+except RuntimeError:
+    print("dict-mutation rejected")
+
+# ④ set 尺寸变化（键的 __getstate__ 在编码键时执行）
+sset = set()
+class SetMut:
+    def __hash__(self):
+        return 7
+    def __eq__(self, other):
+        return self is other
+    def __getstate__(self):
+        sset.add("extra")
+        return 1
+
+sset.add(SetMut())
+try:
+    serialize.dumps(sset)
+    print("set-mutation MISSING")
+except RuntimeError:
+    print("set-mutation rejected")
+
+# ⑤ 失败后编码器状态可复用
+print(serialize.loads(serialize.dumps([1, 2])) == [1, 2])
+print("done")
