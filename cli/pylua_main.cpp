@@ -446,6 +446,7 @@ static void cli_enable_pdb(VM* vm) {
 
 int main(int argc, char** argv) {
   setvbuf(stderr, nullptr, _IONBF, 0);  // 崩溃前诊断不因缓冲丢失
+  try {
 #ifdef _WIN32
   // -c 实参 ANSI→UTF-8（2026-11-23）：Windows CRT 给 main 的是 ACP（如 cp936）编码
   // argv，而 -c 代码串与其后程序实参属 str 域（VM 恒 UTF-8）——不转则中文按 GBK
@@ -503,7 +504,11 @@ int main(int argc, char** argv) {
     // 脚本名之后的参数归脚本（sys.argv 原样透传），不再解释为解释器选项（2026-11-26，中低危清单：
     // 此前 pylua script.pyl -c "…" 会改去执行 -c 的代码、脚本不跑；--test-suite X 被当成测试目录）
     if (script) break;
-    if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+    if (strcmp(argv[i], "--") == 0) {
+      if (i + 1 < argc) { script = argv[i + 1]; script_idx = i + 1; }
+      break;
+    }
+    else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
       print_usage(stdout);
       return 0;
     }
@@ -594,7 +599,14 @@ int main(int argc, char** argv) {
       fprintf(stderr, "pylua: unknown GC option %s\n", argv[i]);
       return 2;
     }
-    else if (!script && strncmp(argv[i], "-", 1) != 0) { script = argv[i]; script_idx = i; }
+    else if (!script) {
+      if (argv[i][0] == '-' && argv[i][1] != '\0') {
+        fprintf(stderr, "pylua: unknown option %s\n", argv[i]);
+        return 2;
+      }
+      script = argv[i];
+      script_idx = i;
+    }
   }
   if (precompile_imports_arg) return precompile_imports(precompile_imports_arg);
   if (suite_dir) return run_suite(suite_dir);
@@ -620,6 +632,11 @@ int main(int argc, char** argv) {
     // v0.12：sys.argv = 脚本路径 + 其后全部参数（原样透传，脚本自有 -x/--flag 生效）
     pyl_set_argv(*vm, argc - script_idx, argv + script_idx);
     if (use_pdb) cli_enable_pdb(vm);
+    // 脚本目录入 import 查找序（sys.path[0]；per-VM）——源码与 .plc 两种形态一致
+    {
+      std::string dir = script_dir_of(script);
+      if (!dir.empty()) pyl_set_script_dir(*vm, dir.c_str());
+    }
     // argv 已统一转为 UTF-8，直接作为诊断名（chunkname / traceback / co_filename）
     const char* script_name = script;
     int rc;
@@ -638,11 +655,6 @@ int main(int argc, char** argv) {
         fprintf(stderr, "pylua: cannot open %s\n", script);
         vm_destroy(vm);
         return 2;
-      }
-      // 脚本目录入 import 查找序（sys.path[0]；per-VM）
-      {
-        std::string dir = script_dir_of(script);
-        if (!dir.empty()) pyl_set_script_dir(*vm, dir.c_str());
       }
       if (src_encoding) {  // v0.11：源文件按指定编码解码为内部 UTF-8 后再编译
         // 解码可能抛错（未知编码 / 非法字节）。此刻没有 execute 帧、vm.recover 为空——直接抛会
@@ -685,4 +697,17 @@ int main(int argc, char** argv) {
     return rc;
   }
   return repl();
+  } catch (const PylThrown&) {
+    fprintf(stderr, "pylua: unhandled VM exception\n");
+    return 1;
+  } catch (const std::bad_alloc&) {
+    fprintf(stderr, "pylua: out of memory\n");
+    return 1;
+  } catch (const std::exception& e) {
+    fprintf(stderr, "pylua: internal error: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    fprintf(stderr, "pylua: internal error\n");
+    return 1;
+  }
 }

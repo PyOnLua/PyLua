@@ -25,9 +25,13 @@ def dumps(obj, *, skipkeys=False, ensure_ascii=True, check_circular=True,
                    check_circular=check_circular, allow_nan=allow_nan,
                    sort_keys=sort_keys, indent=indent, separators=separators,
                    default=default, **kw).encode(obj)
+    if kw:
+        k = next(iter(kw.keys()))
+        raise TypeError("dumps() got an unexpected keyword argument '%s'" % (k,))
     return _dumps(obj, default=default, indent=indent,
                   ensure_ascii=ensure_ascii, sort_keys=sort_keys,
-                  separators=separators, allow_nan=allow_nan)
+                  separators=separators, allow_nan=allow_nan,
+                  skipkeys=skipkeys, check_circular=check_circular)
 
 
 def _walk_hook(obj, object_hook, object_pairs_hook):

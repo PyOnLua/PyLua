@@ -1,0 +1,94 @@
+# 760 — 审核-15 MEDIUM 运行时/CLI/内建参数回归
+import os
+import sys
+import json
+import math
+import subprocess
+
+# ---- os.getenv default / NUL ----
+def _env_missing():
+    key = 'PYLUA_AUDIT15_MISSING_VAR_XYZ'
+    # 确保确实未设置
+    if os.getenv(key, None) is not None:
+        return True
+    return os.getenv(key, 'DEF') == 'DEF'
+env_default_ok = _env_missing()
+env_nul_ok = False
+try:
+    os.getenv('A\x00B')
+except ValueError:
+    env_nul_ok = True
+stat_nul_ok = False
+try:
+    os.chdir('A\x00B')
+except ValueError:
+    stat_nul_ok = True
+print('arg-os', env_default_ok, env_nul_ok, stat_nul_ok)
+assert env_default_ok and env_nul_ok and stat_nul_ok
+
+# ---- enumerate/sum/open 参数 ----
+def _raises(fn, exc):
+    try:
+        fn()
+        return False
+    except exc:
+        return True
+
+e_none = _raises(lambda: enumerate([], None), TypeError)
+e_dup = _raises(lambda: enumerate([], 1, start=2), TypeError)
+s_dup = _raises(lambda: sum([1], 0, start=2), TypeError)
+o_none = _raises(lambda: open('x', None), TypeError)
+o_dup = _raises(lambda: open('x', 'r', mode='w'), TypeError)
+print('args', e_none, e_dup, s_dup, o_none, o_dup)
+assert e_none and e_dup and s_dup and o_none and o_dup
+
+# ---- 未知/重复关键字 ----
+def _kw_sink():
+    pass
+p_bad = _raises(lambda: print('x', bad=1), TypeError)
+r_bad = _raises(lambda: round(1.5, bad=1), TypeError)
+r_dup = _raises(lambda: round(1.5, 1, ndigits=2), TypeError)
+m_bad = _raises(lambda: math.isclose(1, 1, bad=1), TypeError)
+ma_bad = _raises(lambda: os.makedirs('_760_nodir', bad=1), TypeError)
+j_bad = _raises(lambda: json.dumps({}, bad=1), TypeError)
+l_bad = _raises(lambda: [1].sort(1), TypeError)
+l_kw = _raises(lambda: [1].sort(bad=1), TypeError)
+du_bad = _raises(lambda: {}.update({}, {}), TypeError)
+print('kw', p_bad, r_bad, r_dup, m_bad, ma_bad, j_bad, l_bad, l_kw, du_bad)
+assert p_bad and r_bad and r_dup and m_bad and ma_bad and j_bad and l_bad and l_kw and du_bad
+
+# ---- json skipkeys / check_circular ----
+sk = json.dumps({1: 'a', (2, 3): 'b'}, skipkeys=True)
+sk_ok = sk == '{"1":"a"}'
+cyc = []
+cyc.append(cyc)
+cyc_err = _raises(lambda: json.dumps(cyc), ValueError)
+cyc_nocheck = json.dumps({'a': [1, 2]}, check_circular=False) == '{"a":[1,2]}'
+print('json', sk_ok, cyc_err, cyc_nocheck)
+assert sk_ok and cyc_err and cyc_nocheck
+
+# ---- CLI 未知选项 / -- / .plc script_dir ----
+EXE = os.path.abspath(sys.executable)
+r = subprocess.run(EXE + ' --no-such-option-760', capture_output=True)
+cli_unknown = r.returncode == 2
+r2 = subprocess.run(EXE + ' -- -not-a-file-760', capture_output=True)
+err = r2.stderr.decode() if isinstance(r2.stderr, bytes) else r2.stderr
+cli_dashdash = r2.returncode == 2 and 'cannot open -not-a-file-760' in err
+
+BASE = os.path.join('build', '_760_plc')
+if not os.path.exists(BASE):
+    os.mkdir(BASE)
+modp = os.path.join(BASE, 'm760.pyl')
+mainp = os.path.join(BASE, 'main760.pyl')
+plcp = os.path.join(BASE, 'main760.plc')
+f = open(modp, 'w'); f.write('X = 7\n'); f.close()
+f = open(mainp, 'w'); f.write('import m760\nprint(m760.X)\n'); f.close()
+EXE_DIR = os.path.dirname(EXE)
+PYLUAC = os.path.join(EXE_DIR, 'pyluac' + ('.exe' if os.sep == '\\' else ''))
+rc = subprocess.run(PYLUAC + ' -o ' + plcp + ' ' + mainp, capture_output=True)
+r3 = subprocess.run(EXE + ' ' + plcp, capture_output=True)
+out = r3.stdout.decode() if isinstance(r3.stdout, bytes) else r3.stdout
+plc_dir_ok = rc.returncode == 0 and r3.returncode == 0 and out.strip() == '7'
+print('cli', cli_unknown, cli_dashdash, plc_dir_ok)
+assert cli_unknown and cli_dashdash and plc_dir_ok
+print('760 done')

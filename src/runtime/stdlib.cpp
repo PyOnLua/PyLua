@@ -376,8 +376,20 @@ static Value mm_isclose(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   double rel = 1e-09, abst = 0.0;
   if (nargs >= 3) rel = argd(vm, args_base, 2);
   if (nargs >= 4) abst = argd(vm, args_base, 3);
-  if (KW()) mm_kw_double(vm, KW(), "rel_tol", &rel);
-  if (KW()) mm_kw_double(vm, KW(), "abs_tol", &abst);
+  if (KW()) {
+    mm_kw_double(vm, KW(), "rel_tol", &rel);
+    mm_kw_double(vm, KW(), "abs_tol", &abst);
+    for (uint32_t i = 0; i < KW()->esize; i++) {
+      Dict* kwc = KW();
+      Value kk = kwc->entries[i].k;
+      if (kk == VAL_UNDEF) continue;
+      if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "keywords must be strings");
+      Str* kn = (Str*)v_ptr(kk);
+      if (!(str_eq(kn, pyl_str_c(vm, "rel_tol")) || str_eq(kn, pyl_str_c(vm, "abs_tol"))))
+        pyl_error(vm, EXC_TYPE, "isclose() got an unexpected keyword argument '%s'", kn->data);
+    }
+  }
   if (rel < 0.0 || abst < 0.0) pyl_error(vm, EXC_VALUE, "tolerances must be non-negative");
   if (x == y) return VAL_TRUE;
   if (std::isinf(x) || std::isinf(y)) return VAL_FALSE;
@@ -1127,20 +1139,23 @@ static Value pf_counts(VM& vm, uint32_t, int, Dict*) {
 
 // ---------------- os（最小集） ----
 static Value os_getenv(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
-  NA1();
+  if (nargs < 1 || nargs > 2)
+    pyl_error(vm, EXC_TYPE, "getenv() takes 1 or 2 arguments (%d given)", nargs);
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "getenv expects str");
   Str* name = (Str*)v_ptr(ARG(0));
+  if (memchr(name->data, '\0', name->len))
+    pyl_error(vm, EXC_VALUE, "getenv(): embedded null character in name");
+  Value dflt = nargs >= 2 ? ARG(1) : VAL_NONE;
 #ifdef _WIN32
   wchar_t* wn = pyl_u8_to_wide(name->data, name->len);
-  if (!wn) return VAL_NONE;
+  if (!wn) return dflt;
   const wchar_t* wv = _wgetenv(wn);
   free(wn);
   wn = nullptr;  // R12：规范 §8 释放后置空
-  if (!wv) return VAL_NONE;
+  if (!wv) return dflt;
   char* v = pyl_wide_to_u8(wv, (uint32_t)wcslen(wv));
-  if (!v) return VAL_NONE;
+  if (!v) return dflt;
   RawBufOwner vo;
   vo.p = v;
   CxxGuard<RawBufOwner> gvo(vm, &vo);  // pyl_str_new OOM 异常时释放（审计-11 H15）
@@ -1152,7 +1167,7 @@ static Value os_getenv(VM& vm, uint32_t args_base, int nargs, Dict*) {
 #else
   // POSIX：preferred 编码（UTF-8 locale 直通；否则尽力转码——编码驱动边界层）
   const char* v = getenv(name->data);
-  if (!v) return VAL_NONE;
+  if (!v) return dflt;
   if (pyl_boundary_is_utf8()) return v_ptrv(pyl_str_new(vm, v, (uint32_t)strlen(v), false));
   char* u = pyl_boundary_to_u8(v, strlen(v));
   RawBufOwner uo;
@@ -1627,6 +1642,8 @@ static Value os_chdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "chdir expects str");
   Str* p = (Str*)v_ptr(ARG(0));
+  if (memchr(p->data, '\0', p->len))
+    pyl_error(vm, EXC_VALUE, "chdir(): embedded null character in path");
 #ifdef _WIN32
   if (_wchdir(path_wide(p).c_str()) != 0)
 #else
@@ -1641,6 +1658,8 @@ static Value os_raw_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "stat expects str");
   Str* p = (Str*)v_ptr(ARG(0));
+  if (memchr(p->data, '\0', p->len))
+    pyl_error(vm, EXC_VALUE, "stat(): embedded null character in path");
 #ifdef _WIN32
   struct _stat64 st;
   if (_wstat64(path_wide(p).c_str(), &st) != 0)
@@ -1665,6 +1684,8 @@ static Value os_utime(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "utime expects str path");
   Str* p = (Str*)v_ptr(ARG(0));
+  if (memchr(p->data, '\0', p->len))
+    pyl_error(vm, EXC_VALUE, "utime(): embedded null character in path");
 #ifdef _WIN32
   struct _utimbuf buf, *bp = nullptr;
 #else
@@ -1795,6 +1816,8 @@ struct JCtx {
   bool has_default = false;
   bool sort_keys = false;
   bool allow_nan = true;              // CPython：默认输出 NaN/Infinity；False 则 ValueError
+  bool skipkeys = false;
+  bool check_circular = true;
   std::unordered_set<uint64_t> active;  // 递归在栈容器 uid（循环检测；地址跨搬不稳定）
 };
 static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int depth, JCtx& ctx) {
@@ -1835,9 +1858,9 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
       break;
     }
     case T_LIST: case T_TUPLE: {
-      if (ctx.active.count(gc_obj_uid(vm, o)))
+      if (ctx.check_circular && ctx.active.count(gc_obj_uid(vm, o)))
         pyl_error(vm, EXC_VALUE, "Circular reference detected");
-      if (o->tt == T_LIST) ctx.active.insert(gc_obj_uid(vm, o));
+      if (o->tt == T_LIST && ctx.check_circular) ctx.active.insert(gc_obj_uid(vm, o));
       out = yyjson_mut_arr(doc);
       // list/tuple 本体会随递归搬迁：每轮从 pin 槽重取 v/o，items/size 不缓存跨轮。
       for (uint32_t k = 0;; k++) {
@@ -1857,15 +1880,15 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
         }
         yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, e, depth + 1, ctx));
       }
-      { GCObject* o2 = v_ptr(v); if (o2 && o2->tt == T_LIST) ctx.active.erase(gc_obj_uid(vm, o2)); }
+      { GCObject* o2 = v_ptr(v); if (o2 && o2->tt == T_LIST && ctx.check_circular) ctx.active.erase(gc_obj_uid(vm, o2)); }
       break;
     }
     case T_DICT: {
       GCObject* od = v_ptr(v);
       if (!od || od->tt != T_DICT) break;
-      if (ctx.active.count(gc_obj_uid(vm, od)))  // ② 循环引用（同 list）
+      if (ctx.check_circular && ctx.active.count(gc_obj_uid(vm, od)))  // ② 循环引用（同 list）
         pyl_error(vm, EXC_VALUE, "Circular reference detected");
-      ctx.active.insert(gc_obj_uid(vm, od));
+      if (ctx.check_circular) ctx.active.insert(gc_obj_uid(vm, od));
       out = yyjson_mut_obj(doc);
       if (!ctx.sort_keys) {
         for (uint32_t k = 0;; k++) {
@@ -1875,6 +1898,12 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
           if (k >= d->esize) break;
           Value kv0 = d->entries[k].k;  // 位级先拷贝：strvalue 重入（用户 __str__）可
           if (kv0 == VAL_UNDEF) continue;  // rehash/增删——重入后 entries 下标 k 不可信
+          if (!((v_is_ptr(kv0) && v_ptr(kv0)->tt == T_STR) || v_is_int(kv0) ||
+                v_is_double(kv0) || v_is_bool(kv0) || v_is_none(kv0))) {
+            if (ctx.skipkeys) continue;
+            pyl_error(vm, EXC_TYPE, "keys must be str, int, float, bool or None, not %s",
+                      pyl_type_name(vm, kv0));
+          }
           LocalPin kpin(vm, kv0);  // 键随搬迁自动更新
           Str* ks = pyl_strvalue(vm, kv0);  // 键 str 化（可重入脚本）
           yyjson_mut_val* kv = yyjson_mut_strncpy(doc, ks->data, ks->len);
@@ -1902,6 +1931,12 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
           if (k >= dcur->esize) break;
           Value kv0 = dcur->entries[k].k;  // 位级先拷贝（同上：重入后下标失效）
           if (kv0 == VAL_UNDEF) continue;
+          if (!((v_is_ptr(kv0) && v_ptr(kv0)->tt == T_STR) || v_is_int(kv0) ||
+                v_is_double(kv0) || v_is_bool(kv0) || v_is_none(kv0))) {
+            if (ctx.skipkeys) continue;
+            pyl_error(vm, EXC_TYPE, "keys must be str, int, float, bool or None, not %s",
+                      pyl_type_name(vm, kv0));
+          }
           RootScope::Slot ks0 = scope.slot(kv0);  // 原键先钉（重入可删键+GC）
           Str* ks = pyl_strvalue(vm, kv0);
           scope.pin(v_ptrv(ks));
@@ -1922,7 +1957,7 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
           yyjson_mut_obj_add(out, key, vv);
         }
       }
-      { GCObject* oc = v_ptr(v); if (oc && oc->tt == T_DICT) ctx.active.erase(gc_obj_uid(vm, oc)); }
+      { GCObject* oc = v_ptr(v); if (oc && oc->tt == T_DICT && ctx.check_circular) ctx.active.erase(gc_obj_uid(vm, oc)); }
       break;
     }
     default: {
@@ -2031,6 +2066,23 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       ctx.sort_keys = true;
     if (dict_get_str(vm, KWD(), pyl_str_c(vm, "allow_nan"), &v) && !v_truthy_raw(v))
       ctx.allow_nan = false;
+    if (dict_get_str(vm, KWD(), pyl_str_c(vm, "skipkeys"), &v)) ctx.skipkeys = v_truthy_raw(v);
+    if (dict_get_str(vm, KWD(), pyl_str_c(vm, "check_circular"), &v))
+      ctx.check_circular = v_truthy_raw(v);
+    for (uint32_t i = 0; i < KWD()->esize; i++) {
+      Dict* kwc = KWD();
+      Value kk = kwc->entries[i].k;
+      if (kk == VAL_UNDEF) continue;
+      if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "keywords must be strings");
+      Str* kn = (Str*)v_ptr(kk);
+      if (!(str_eq(kn, pyl_str_c(vm, "separators")) || str_eq(kn, pyl_str_c(vm, "default")) ||
+            str_eq(kn, pyl_str_c(vm, "indent")) || str_eq(kn, pyl_str_c(vm, "ensure_ascii")) ||
+            str_eq(kn, pyl_str_c(vm, "sort_keys")) || str_eq(kn, pyl_str_c(vm, "allow_nan")) ||
+            str_eq(kn, pyl_str_c(vm, "skipkeys")) ||
+            str_eq(kn, pyl_str_c(vm, "check_circular"))))
+        pyl_error(vm, EXC_TYPE, "dumps() got an unexpected keyword argument '%s'", kn->data);
+    }
   } else {
     wflg |= YYJSON_WRITE_ESCAPE_UNICODE;
   }
@@ -2107,6 +2159,16 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (dp_txt) (alc.free)(alc.ctx, dp_txt);
     std::unordered_set<uint64_t>().swap(ctx.active);
     throw;
+  } catch (...) {
+    pyl_land_recover(vm, &dp_jb, dp_saved, dp_co, dp_ci, dp_top, entry_roots_n, pause_d0,
+                     localpin_n0);
+    if (dp_doc) yyjson_mut_doc_free(dp_doc);
+    if (dp_txt) (alc.free)(alc.ctx, dp_txt);
+    std::unordered_set<uint64_t>().swap(ctx.active);
+    if (!vm.err_pending)
+      pyl_set_pending_error(vm, v_is_ptr(vm.mem_err) ? vm.mem_err
+                                                     : pyl_make_exc(vm, EXC_MEMORY, "out of memory"));
+    throw PylThrown{};
   }
 }
 
@@ -2162,6 +2224,14 @@ static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
                      localpin_n0);
     yyjson_doc_free(doc);
     throw;
+  } catch (...) {
+    pyl_land_recover(vm, &ld_jb, ld_saved, ld_co, ld_ci, ld_top, entry_roots_n, pause_d0,
+                     localpin_n0);
+    yyjson_doc_free(doc);
+    if (!vm.err_pending)
+      pyl_set_pending_error(vm, v_is_ptr(vm.mem_err) ? vm.mem_err
+                                                     : pyl_make_exc(vm, EXC_MEMORY, "out of memory"));
+    throw PylThrown{};
   }
 }
 
@@ -2767,10 +2837,24 @@ static Value os_makedirs(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (KW()) {
     Value kv;
     if (dict_get_str(vm, KW(), pyl_str_c(vm, "mode"), &kv) && !v_is_none(kv)) {
+      if (nargs >= 2) pyl_error(vm, EXC_TYPE, "makedirs() got multiple values for argument 'mode'");
       if (!v_as_int64(vm, kv, &mode))
         pyl_error(vm, EXC_TYPE, "makedirs: mode must be int, not %s", pyl_type_name(vm, kv));
     }
-    if (dict_get_str(vm, KW(), pyl_str_c(vm, "exist_ok"), &kv)) exist_ok = v_truthy_raw(kv);
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "exist_ok"), &kv)) {
+      if (nargs >= 3) pyl_error(vm, EXC_TYPE, "makedirs() got multiple values for argument 'exist_ok'");
+      exist_ok = v_truthy_raw(kv);
+    }
+    for (uint32_t i = 0; i < KW()->esize; i++) {
+      Dict* kwc = KW();
+      Value kk = kwc->entries[i].k;
+      if (kk == VAL_UNDEF) continue;
+      if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "keywords must be strings");
+      Str* kn = (Str*)v_ptr(kk);
+      if (!(str_eq(kn, pyl_str_c(vm, "mode")) || str_eq(kn, pyl_str_c(vm, "exist_ok"))))
+        pyl_error(vm, EXC_TYPE, "makedirs() got an unexpected keyword argument '%s'", kn->data);
+    }
   }
 #ifdef _WIN32
   fs::path fp(path_wide(pdir));

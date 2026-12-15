@@ -281,17 +281,22 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
               path.c_str(), pv, PYL_ABI_VERSION, PYL_ABI_MIN_VERSION);
   // 经 loadlib 同一包装路径调用入口（ExtFn 盒 + 保护调用——入口内 raise 照常上抛）
   // 先放占位模块：入口执行期间回导同一 .pil 时返回占位而非重跑入口（与 .pyl 先注册后执行同型）。
-  ensure_package(vm, std::string(name->data, name->len).c_str());
+  Module* ph = ensure_package(vm, std::string(name->data, name->len).c_str());
   Value entry = pyl_ext_wrap_entry(vm, fn, nullptr, sym.c_str());
   // 传不钉：entry 只作为被调函数传给 pyl_pcall（入口先压栈成根）
   Value out;
   int rc = pyl_pcall(vm, entry, nullptr, 0, &out);
+  auto rollback_ph = [&]() {
+    Value cur;
+    if (dict_get_str(vm, vm.modules, name, &cur) && cur == v_ptrv(ph))
+      dict_del_str(vm, vm.modules, name);
+  };
   if (rc) {
-    dict_del_str(vm, vm.modules, name);  // 失败：撤掉占位，允许下次重试
+    rollback_ph();  // 失败：仅撤掉仍是占位模块的项，允许下次重试
     pyl_throw(vm, out);
   }
   if (!(v_is_ptr(out) && v_ptr(out)->tt == T_MODULE)) {
-    dict_del_str(vm, vm.modules, name);
+    rollback_ph();
     pyl_error(vm, EXC_IMPORT, "entry '%s' of library '%s' did not return a module",
               sym.c_str(), path.c_str());
   }
@@ -507,6 +512,19 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
     if (pm && dict_get_str(vm, pm->globals, pseg, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
       dict_del_str(vm, pm->globals, pseg);
     throw;
+  } catch (...) {
+    // 非 PylThrown（std::bad_alloc 等）：同样恢复落点、清半初始化模块，再以 pending 收口。
+    pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                     localpin_n0);
+    Value cur;
+    if (dict_get_str(vm, vm.modules, name, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
+      dict_del_str(vm, vm.modules, name);
+    if (pm && dict_get_str(vm, pm->globals, pseg, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
+      dict_del_str(vm, pm->globals, pseg);
+    if (!vm.err_pending)
+      pyl_set_pending_error(vm, v_is_ptr(vm.mem_err) ? vm.mem_err
+                                                     : pyl_make_exc(vm, EXC_MEMORY, "out of memory"));
+    throw PylThrown{};
   }
 }
 
@@ -657,6 +675,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
             q = nullptr;  // 来源不一致（同茎 .pyl/.py 共用 .plc——非本源码所出）→ 视同陈旧
           if (q) {  // 坏 .plc 自愈：deser 失败 → q=null → 落回重编译覆写
             q->module_name = pyl_str_new(vm, mn.data(), (uint32_t)mn.size(), false);
+            gc_barrier(vm, (GCObject*)q, v_ptrv(q->module_name));  // 清扫期 Proto 为 OLD、module_name 可为幼年
             p = q;
           }
         }
@@ -726,6 +745,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
         CxxGuard<std::string> gmn2(vm, &mn);
         if (pkg) mn.push_back('.');
         p->module_name = pyl_str_new(vm, mn.data(), (uint32_t)mn.size(), false);
+        gc_barrier(vm, (GCObject*)p, v_ptrv(p->module_name));  // 清扫期 Proto 为 OLD、module_name 可为幼年
         std::string pkgdir;
         CxxGuard<std::string> gpkg2(vm, &pkgdir);
         if (pkg) pkgdir = cand.substr(0, cand.size() - strlen("/__init__.plc"));

@@ -1186,7 +1186,7 @@ static Value m_list_reverse(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
-  (void)nargs;
+  if (nargs > 1) pyl_error(vm, EXC_TYPE, "sort() takes no positional arguments");
   List* l = as_list(vm, MSELF, "sort");
   bool reverse = false;
   Value keyf = VAL_NONE;
@@ -1200,6 +1200,16 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (dict_get_str(vm, (Dict*)v_ptr(vm.co->roots[pkw]), pyl_str_c(vm, "reverse"), &v))
       reverse = pyl_truthy(vm, v);
     if (dict_get_str(vm, (Dict*)v_ptr(vm.co->roots[pkw]), pyl_str_c(vm, "key"), &v)) keyf = v;
+    for (uint32_t i = 0; i < ((Dict*)v_ptr(vm.co->roots[pkw]))->esize; i++) {
+      Dict* kwc = (Dict*)v_ptr(vm.co->roots[pkw]);
+      Value kk = kwc->entries[i].k;
+      if (kk == VAL_UNDEF) continue;
+      if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "keywords must be strings");
+      Str* kn = (Str*)v_ptr(kk);
+      if (!(str_eq(kn, pyl_str_c(vm, "key")) || str_eq(kn, pyl_str_c(vm, "reverse"))))
+        pyl_error(vm, EXC_TYPE, "sort() got an unexpected keyword argument '%s'", kn->data);
+    }
     l = (List*)v_ptr(vm.co->roots[pself]);
     vm.co->roots_n = roots0;  // 解开临时根；keyf 到下一处 gc_pin 之间无重入
   }
@@ -1454,6 +1464,9 @@ static Value m_dict_setdefault(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pv.get();
 }
 static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  if (MNARG(2))
+    pyl_error(vm, EXC_TYPE, "update() takes at most 1 positional argument (%d given)",
+              nargs - 1);
   as_dict(vm, MSELF, "update");       // 类型校验
   PinGuard pd(vm, MSELF);             // 目标 dict 跨键 __hash__ 重入：每轮从槽重取
   auto D = [&]() -> Dict* { return (Dict*)v_ptr(pd.get()); };

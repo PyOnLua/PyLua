@@ -261,6 +261,17 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       else if (!v_is_none(v)) pyl_error(vm, EXC_TYPE, "file must be a file object");
     }
     if (dict_get_str(vm, KW(), pyl_str_c(vm, "flush"), &v)) flush = pyl_truthy(vm, v);
+    for (uint32_t i = 0; i < KW()->esize; i++) {
+      Dict* kwc = KW();
+      Value kk = kwc->entries[i].k;
+      if (kk == VAL_UNDEF) continue;
+      if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "keywords must be strings");
+      Str* kn = (Str*)v_ptr(kk);
+      if (!(str_eq(kn, pyl_str_c(vm, "sep")) || str_eq(kn, pyl_str_c(vm, "end")) ||
+            str_eq(kn, pyl_str_c(vm, "file")) || str_eq(kn, pyl_str_c(vm, "flush"))))
+        pyl_error(vm, EXC_TYPE, "print() got an unexpected keyword argument '%s'", kn->data);
+    }
   }
   auto put = [&](Str* s) {  // enc==null（含 sys 流）快路径与旧行为逐字节一致
     if (outf) {
@@ -1138,8 +1149,22 @@ static Value n_round(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Value x = ARG(0);
   Value ndv = VAL_NONE;
   if (nargs >= 2) ndv = ARG(1);
-  else if (KW()) {
-    dict_get_str(vm, KW(), pyl_str_c(vm, "ndigits"), &ndv);
+  if (KW()) {
+    Value ndkw;
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "ndigits"), &ndkw)) {
+      if (nargs >= 2) pyl_error(vm, EXC_TYPE, "round() got multiple values for argument 'ndigits'");
+      ndv = ndkw;
+    }
+    for (uint32_t i = 0; i < KW()->esize; i++) {
+      Dict* kwc = KW();
+      Value kk = kwc->entries[i].k;
+      if (kk == VAL_UNDEF) continue;
+      if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "keywords must be strings");
+      if (!str_eq((Str*)v_ptr(kk), pyl_str_c(vm, "ndigits")))
+        pyl_error(vm, EXC_TYPE, "round() got an unexpected keyword argument '%s'",
+                  ((Str*)v_ptr(kk))->data);
+    }
     x = ARG(0);  // kw 查询可重入搬迁：按栈槽重取
   }
   if (v_is_decimal(x)) {
@@ -3050,21 +3075,18 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // enumerate：返回**惰性**迭代器，产出与 CPython 同型（(index, value) 元组）。
 static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NARGC(nargs, 1);
+  if (nargs > 2) pyl_error(vm, EXC_TYPE, "enumerate() takes at most 2 arguments (%d given)", nargs);
   PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
   auto KW = [&]() -> Dict* {
     Value kv = pkw.get();
     return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
   };
   int64_t start = 0;
+  bool have_sv = nargs >= 2;
   Value sv = nargs >= 2 ? ARG(1) : VAL_NONE;
-  if (nargs < 2 && KW()) {
-    Value kv;
-    if (dict_get_str(vm, KW(), pyl_str_c(vm, "start"), &kv)) sv = kv;
-  }
-  if (sv != VAL_NONE && !v_as_int64(vm, sv, &start))
-    pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer",
-              pyl_type_name(vm, sv));
   if (KW()) {
+    Value kv;
+    bool kw_start = dict_get_str(vm, KW(), pyl_str_c(vm, "start"), &kv);
     for (uint32_t i = 0; i < KW()->esize; i++) {
       Dict* kwc = KW();
       Value kk = kwc->entries[i].k;
@@ -3075,7 +3097,15 @@ static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         pyl_error(vm, EXC_TYPE, "enumerate() got an unexpected keyword argument '%s'",
                   ((Str*)v_ptr(kk))->data);
     }
+    if (kw_start) {
+      if (have_sv) pyl_error(vm, EXC_TYPE, "enumerate() got multiple values for argument 'start'");
+      sv = kv;
+      have_sv = true;
+    }
   }
+  if (have_sv && !v_as_int64(vm, sv, &start))
+    pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer",
+              pyl_type_name(vm, sv));
   RootScope s(vm);
   Value it = pyl_getiter(vm, ARG(0));
   s.pin(it);  // getiter 可跑用户 __iter__——建 NatIter 前先挂根
@@ -3101,6 +3131,16 @@ static Value minmax_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool i
     if (dict_get_str(vm, KW(), pyl_str_c(vm, "default"), &v)) {
       scope.set(pin_def, v);
       has_def = true;
+    }
+    for (uint32_t i = 0; i < KW()->esize; i++) {
+      Dict* kwc = KW();
+      Value kk = kwc->entries[i].k;
+      if (kk == VAL_UNDEF) continue;
+      if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "keywords must be strings");
+      Str* kn = (Str*)v_ptr(kk);
+      if (!(str_eq(kn, pyl_str_c(vm, "key")) || str_eq(kn, pyl_str_c(vm, "default"))))
+        pyl_error(vm, EXC_TYPE, "%s() got an unexpected keyword argument '%s'", fname, kn->data);
     }
   }
   bool has_key = keyf != VAL_NONE;
@@ -3170,11 +3210,9 @@ static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   LocalPin lpit(vm, it);  // 迭代器跨元素运算重入自动更新
   // acc 必须压在 getiter 之后取：__iter__ 可触发搬迁 GC，之前缓存的 ARG(1) 会成旧地址。
   Value acc = nargs >= 2 ? ARG(1) : v_int48(0);
-  if (nargs < 2 && KW()) {
-    Value kv;
-    if (dict_get_str(vm, KW(), pyl_str_c(vm, "start"), &kv)) acc = kv;
-  }
   if (KW()) {
+    Value kv;
+    bool kw_start = dict_get_str(vm, KW(), pyl_str_c(vm, "start"), &kv);
     for (uint32_t i = 0; i < KW()->esize; i++) {
       Dict* kwc = KW();
       Value kk = kwc->entries[i].k;
@@ -3184,6 +3222,10 @@ static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       if (!str_eq((Str*)v_ptr(kk), pyl_str_c(vm, "start")))
         pyl_error(vm, EXC_TYPE, "sum() got an unexpected keyword argument '%s'",
                   ((Str*)v_ptr(kk))->data);
+    }
+    if (kw_start) {
+      if (nargs >= 2) pyl_error(vm, EXC_TYPE, "sum() got multiple values for argument 'start'");
+      acc = kv;
     }
   }
   RootScope::Slot pin_acc = scope.slot(acc);  // 累加器槽：换值不换槽
@@ -3678,12 +3720,17 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   LocalPin lpe(vm, enc_v), lpr(vm, errs_v);  // kw 重入期间保活编码/错误名串
   Value mode_v = v_ptrv(pyl_str_c(vm, "r"));
   LocalPin lpm(vm, mode_v);
+  bool have_mode = nargs >= 2;
   Value modev = nargs >= 2 ? ARG(1) : VAL_NONE;
-  if (nargs < 2 && KW()) {
+  if (KW()) {
     Value mkv;
-    if (dict_get_str(vm, KW(), pyl_str_c(vm, "mode"), &mkv)) modev = mkv;
+    if (dict_get_str(vm, KW(), pyl_str_c(vm, "mode"), &mkv)) {
+      if (have_mode) pyl_error(vm, EXC_TYPE, "open() got multiple values for argument 'mode'");
+      modev = mkv;
+      have_mode = true;
+    }
   }
-  if (modev != VAL_NONE) {
+  if (have_mode) {
     if (!(v_is_ptr(modev) && v_ptr(modev)->tt == T_STR))
       pyl_error(vm, EXC_TYPE, "open() mode must be str");
     Str* m = (Str*)v_ptr(modev);

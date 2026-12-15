@@ -306,11 +306,21 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
   dict_set_str(vm, vm.modules, m->name, v_ptrv(m));  // 注册先于执行（循环导入）
   struct StdModRollback {
     VM* vm = nullptr;
+    Module* m = nullptr;
     Str* name = nullptr;
+    Module* parent = nullptr;
+    Str* pseg = nullptr;
     ~StdModRollback() {
-      if (vm && name) dict_del_str(*vm, vm->modules, name);
+      if (!vm || !m) return;
+      Value cur;
+      if (name && dict_get_str(*vm, vm->modules, name, &cur) &&
+          v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
+        dict_del_str(*vm, vm->modules, name);
+      if (parent && pseg && dict_get_str(*vm, parent->globals, pseg, &cur) &&
+          v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
+        dict_del_str(*vm, parent->globals, pseg);
     }
-  } mod_rb{&vm, m->name};
+  } mod_rb{&vm, m, m->name, nullptr, nullptr};
   CxxGuard<StdModRollback> gmod(vm, &mod_rb);
   {  // 父包挂接：a.b 加载后包 a 获得属性 b（与 import.cpp exec_module_proto 同型）
     std::string full(name);
@@ -327,6 +337,8 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
         Str* ps = pyl_str_c(vm, seg.c_str());
         if (ps) {
           scope.pin(v_ptrv(ps));
+          mod_rb.parent = (Module*)v_ptr(pv);
+          mod_rb.pseg = ps;
           pyl_setattr(vm, pv, ps, v_ptrv(m));
         }
       }
