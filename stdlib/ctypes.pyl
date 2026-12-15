@@ -22,6 +22,8 @@ _K_VOID, _K_I8, _K_U8, _K_I16, _K_U16, _K_I32, _K_U32 = 0, 1, 2, 3, 4, 5, 6
 _K_I64, _K_U64, _K_F32, _K_F64, _K_PTR, _K_CP = 7, 8, 9, 10, 11, 12
 _K_WCHAR, _K_WCP = 13, 14
 _TADDR_MIN = 0x10000
+_array_cache = {}   # (elem, n) → 数组类型（CPython 类型缓存语义：同参复用同型）
+_ptr_cache = {}     # t → POINTER(t)
 
 
 class ArgumentError(Exception):
@@ -168,7 +170,13 @@ c_float = _mk_simple("c_float", _K_F32, 4)
 c_double = _mk_simple("c_double", _K_F64, 8)
 c_size_t = _mk_simple("c_size_t", _K_U64, 8)
 c_ssize_t = _mk_simple("c_ssize_t", _K_I64, 8)
-c_void_p = _mk_simple("c_void_p", _K_PTR, 8)
+
+
+def _voidp_out(v):
+    return None if v is None or v == 0 else v
+
+
+c_void_p = _mk_simple("c_void_p", _K_PTR, 8, None, _voidp_out)
 # CPython 定宽别名族
 c_int8 = c_byte
 c_uint8 = c_ubyte
@@ -368,8 +376,19 @@ def _ensure_layout(cls):
         if len(ent) == 2:
             fname, ft = ent
             fbits = 0
+            is_bitfield = False
         else:
             fname, ft, fbits = ent
+            is_bitfield = True
+        if is_bitfield:
+            if not isinstance(fbits, int) or isinstance(fbits, bool):
+                raise TypeError("bit width must be an integer")
+            if getattr(ft, "_kind_", None) not in (_K_I8, _K_U8, _K_I16, _K_U16,
+                                                    _K_I32, _K_U32, _K_I64, _K_U64):
+                raise TypeError("bit fields not allowed for type " +
+                                getattr(ft, "__name__", str(ft)))
+            if fbits <= 0 or fbits > ft._size_ * 8:
+                raise ValueError("number of bits invalid for bit field")
         if fbits:
             # 位域：存储单元 = 字段类型尺寸（同尺寸单元跨符号共享——C/GCC 语义；
             # 有符号位仅在读写解释层生效）。单元放不下或尺寸变 → 新单元。
@@ -846,6 +865,10 @@ def _mk_array(elem, n):
         raise ValueError("array length must be positive")
     if n > (1 << 20):
         raise ValueError("array too large")
+    key = (elem, n)
+    cached = _array_cache.get(key)
+    if cached is not None:
+        return cached
     lay = _resolve_layout(elem)
     if lay is not None:
         esize, ealign, espec = lay["size"], lay["align"], lay["taddr"]
@@ -862,6 +885,7 @@ def _mk_array(elem, n):
     _build_type(cls, {"size": size, "align": ealign, "names": [], "finfo": {},
                       "kinds": kinds, "offs": offs, "fields": [], "all": [],
                       "declared": None, "union": False})
+    _array_cache[key] = cls
     return cls
 
 
@@ -958,10 +982,14 @@ class _Pointer(_CData):
 
 
 def POINTER(t):
-    lay = getattr(t, "_layout_", None)
+    cached = _ptr_cache.get(t)
+    if cached is not None:
+        return cached
     name = "LP_" + (t.__name__ or "void")
     ns = {"_ref_cls_": t, "__module__": "ctypes"}
-    return type(name, (_Pointer,), ns)
+    cls = type(name, (_Pointer,), ns)
+    _ptr_cache[t] = cls
+    return cls
 
 
 class c_void_p_ptr(_Pointer):
@@ -1042,6 +1070,7 @@ class _FuncPtr(object):
         self._name = name
         self._argtypes = ()
         self.restype = c_int  # CPython 默认：c_int
+        self.errcheck = None
         # 固定参/返回值 spec 缓存（B2）：argtypes/restype 常在创建后被整体重绑，
         # 元组不可变重绑必换对象——用对象同一性判缓存失效
         self._ats_key = None
@@ -1086,7 +1115,10 @@ class _FuncPtr(object):
                 nfixed = len(ats)
             norm.append(_norm_arg(spec, a))
         out = _ctypes.call_function(self._addr, specs, self._rspec, norm, nfixed)
-        return _wrap_ret(self.restype, out)
+        res = _wrap_ret(self.restype, out)
+        if self.errcheck is not None:
+            res = self.errcheck(res, self, args)
+        return res
 
 
 def _spec_of(t):

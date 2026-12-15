@@ -1,0 +1,6 @@
+cache True True True
+voidp None 5 None
+bf 1 5 20
+bitfield-errors ['ValueError', 'ValueError', 'TypeError']
+errcheck 14
+778 done

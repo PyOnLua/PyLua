@@ -1,0 +1,45 @@
+# 778 — 审核-15 MEDIUM：ctypes 类型缓存、c_void_p NULL→None、位域校验、errcheck。
+import ctypes
+from ctypes import (Structure, c_int, c_ubyte, c_float, c_void_p, c_char_p,
+                    CDLL)
+
+print('cache', ctypes.POINTER(c_int) is ctypes.POINTER(c_int),
+      (c_int * 3) is (c_int * 3),
+      ctypes.POINTER(c_int * 3) is ctypes.POINTER(c_int * 3))
+print('voidp', c_void_p().value, c_void_p(5).value, c_void_p(None).value)
+assert c_void_p().value is None and c_void_p(5).value == 5
+assert ctypes.POINTER(c_int) is ctypes.POINTER(c_int)
+assert (c_int * 3) is (c_int * 3)
+
+class BF(Structure):
+    _fields_ = [('a', c_ubyte, 3), ('b', c_ubyte, 5)]
+b = BF()
+b.a = 5
+b.b = 20
+print('bf', ctypes.sizeof(BF), b.a, b.b)
+assert b.a == 5 and b.b == 20
+
+class Bad1(Structure):
+    _fields_ = [('x', c_int, 0)]
+class Bad2(Structure):
+    _fields_ = [('x', c_int, 33)]
+class Bad3(Structure):
+    _fields_ = [('x', c_float, 3)]
+errs = []
+for cls in (Bad1, Bad2, Bad3):
+    try:
+        ctypes.sizeof(cls)
+        errs.append('NOERR')
+    except Exception as e:
+        errs.append(type(e).__name__)
+print('bitfield-errors', errs)
+assert errs == ['ValueError', 'ValueError', 'TypeError']
+
+lib = CDLL('build/Lib/ctypes_demo.dll')
+f = lib.add_i32
+f.argtypes = [c_int, c_int]
+f.restype = c_int
+f.errcheck = lambda res, func, args: res * 2
+print('errcheck', f(3, 4))
+assert f(3, 4) == 14
+print('778 done')
