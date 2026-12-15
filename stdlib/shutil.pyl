@@ -195,6 +195,9 @@ def rmtree(path, ignore_errors=False, onerror=None):
             except OSError as e2:
                 _err(os.rmdir, p, e2)
 
+    # 审计-15 F-05：先规范化掉尾随分隔符——Windows junction/符号链接带尾随
+    # 分隔符时 islink 会判假，随后 isdir 进入目标递归删光。
+    path = os.path.normpath(path)
     # CPython：入口即拒绝符号链接，绝不进入链接目标。
     if os.path.islink(path):
         raise OSError("Cannot call rmtree on a symbolic link")

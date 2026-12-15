@@ -1,0 +1,6 @@
+pathlib replace ok
+os.replace ok
+zipfile append ok
+rmtree trailing junction: True True
+pyexpat bad arg raised: True
+752 done

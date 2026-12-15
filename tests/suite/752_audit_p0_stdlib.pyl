@@ -1,0 +1,118 @@
+# 752 — 审核-15 P0 stdlib/扩展回归：
+#   F-03 pathlib.Path.replace / os.replace 原子覆盖
+#   F-04 zipfile 追加模式临时文件原子替换、失败不截断原包
+#   F-05 shutil.rmtree 尾随分隔符 junction 不得进入目标
+#   H-19 pyexpat.parse 首参类型错误不得被吞
+import os
+import shutil
+import tempfile
+import zipfile
+import pathlib
+import pyexpat
+
+tmp = tempfile.mkdtemp(prefix='pylua_a15_p0_')
+
+
+def path(name):
+    return os.path.join(tmp, name)
+
+
+# ---- F-03 pathlib.Path.replace ----
+p1 = path('r1.txt')
+p2 = path('r2.txt')
+f = open(p1, 'w')
+f.write('one')
+f.close()
+f = open(p2, 'w')
+f.write('two')
+f.close()
+pathlib.Path(p1).replace(p1)  # 同路径不得丢失源文件
+assert os.path.exists(p1) and open(p1).read() == 'one'
+pathlib.Path(p1).replace(pathlib.Path(p2))
+assert (not os.path.exists(p1)) and open(p2).read() == 'one'
+print('pathlib replace ok')
+p3 = path('r3.txt')
+f = open(p3, 'w')
+f.write('three')
+f.close()
+os.replace(p2, p3)
+assert (not os.path.exists(p2)) and open(p3).read() == 'one'
+print('os.replace ok')
+
+# ---- F-04 zipfile append 原子替换 ----
+zp = path('a.zip')
+with zipfile.ZipFile(zp, 'w') as z:
+    z.writestr('a.txt', b'AAA')
+    z.writestr('b.txt', b'BBB')
+with zipfile.ZipFile(zp, 'a') as z:
+    z.writestr('c.txt', b'CCC')
+with zipfile.ZipFile(zp, 'r') as z:
+    assert z.namelist() == ['a.txt', 'b.txt', 'c.txt']
+    assert z.read('a.txt') == b'AAA' and z.read('c.txt') == b'CCC'
+
+# 模拟追加重写失败（第二次 _zip_call 即首个 __zipw_add）：原包必须原样保留，临时文件清理干净
+orig_call = zipfile._zip_call
+_call_n = [0]
+
+
+def guarded_call(fn, *a):
+    _call_n[0] += 1
+    if _call_n[0] == 2:
+        raise RuntimeError('boom')
+    return orig_call(fn, *a)
+
+
+zipfile._zip_call = guarded_call
+try:
+    try:
+        zipfile.ZipFile(zp, 'a')
+        raised = False
+    except RuntimeError:
+        raised = True
+    assert raised
+finally:
+    zipfile._zip_call = orig_call
+with zipfile.ZipFile(zp, 'r') as z:
+    assert z.namelist() == ['a.txt', 'b.txt', 'c.txt']
+    assert z.read('a.txt') == b'AAA' and z.read('b.txt') == b'BBB'
+assert [n for n in os.listdir(tmp) if '.tmp.' in n] == []
+print('zipfile append ok')
+
+# ---- F-05 rmtree 尾随分隔符 junction ----
+if os.name == 'nt':
+    base = path('jbase')
+    target = os.path.join(base, 'target')
+    link = os.path.join(base, 'link')
+    os.makedirs(target)
+    f = open(os.path.join(target, 'keep.txt'), 'w')
+    f.write('keep')
+    f.close()
+    rc = os.system('cmd /c mklink /J "' + link + '" "' + target + '" >nul')
+    if rc == 0:
+        assert os.islink(link) and os.islink(link + os.sep)
+        try:
+            shutil.rmtree(link + os.sep)
+            rejected = False
+        except OSError:
+            rejected = True
+        kept = os.path.exists(os.path.join(target, 'keep.txt'))
+        os.rmdir(link)
+        print('rmtree trailing junction:', rejected, kept)
+        assert rejected and kept
+    else:
+        print('rmtree trailing junction: SKIP')
+else:
+    print('rmtree trailing junction: SKIP (non-nt)')
+
+# ---- H-19 pyexpat.parse 类型错误 ----
+p = pyexpat.new_parser()
+try:
+    p.parse(123, 1, {}, 0, 0)
+    bad = False
+except Exception:
+    bad = True
+print('pyexpat bad arg raised:', bad)
+assert bad
+
+shutil.rmtree(tmp, ignore_errors=True)
+print('752 done')

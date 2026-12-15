@@ -7,7 +7,7 @@ import sys
 import _os
 
 from _os import (getenv, sep, system, remove, getcwd, listdir, mkdir, rmdir,
-                 rename, getpid, chdir, utime, environ, name, pathsep,
+                 rename, replace, getpid, chdir, utime, environ, name, pathsep,
                  curdir, pardir, SEEK_SET, SEEK_CUR, SEEK_END, islink,
                  makedirs, chmod, access, strerror, cpu_count,
                  urandom, F_OK, X_OK, W_OK, R_OK, putenv, unsetenv,

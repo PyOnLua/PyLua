@@ -2714,10 +2714,10 @@ static Value os_rmdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_os_error(vm, ec ? ec_errno(ec) : ENOENT, pdir);  // false 且 ec 空 = 不存在 → ENOENT（CPython FileNotFoundError 同）
   return VAL_NONE;
 }
-static Value os_rename(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_rename_impl(VM& vm, uint32_t args_base, int nargs, const char* who) {
   NA2();
-  Str* sa = arg_str(vm, args_base, 0, "rename");
-  Str* sb = arg_str(vm, args_base, 1, "rename");
+  Str* sa = arg_str(vm, args_base, 0, who);
+  Str* sb = arg_str(vm, args_base, 1, who);
   std::error_code ec;
 #ifdef _WIN32
   fs::path a(path_wide(sa)), b(path_wide(sb));
@@ -2737,8 +2737,16 @@ static Value os_rename(VM& vm, uint32_t args_base, int nargs, Dict*) {
   CxxGuard<fs::path> ga(vm, &a), gb(vm, &b);
   fs::rename(a, b, ec);
 #endif
-  if (ec) pyl_os_error(vm, ec_errno(ec), arg_str(vm, args_base, 0, "rename"));
+  if (ec) pyl_os_error(vm, ec_errno(ec), arg_str(vm, args_base, 0, who));
   return VAL_NONE;
+}
+static Value os_rename(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  return os_rename_impl(vm, args_base, nargs, "rename");
+}
+// os.replace：原子覆盖目标（与 os.rename 同底座；std::filesystem::rename 在 Windows 走
+// MOVEFILE_REPLACE_EXISTING、POSIX 走 rename(2)）。审计-15 F-03：pathlib.Path.replace 用。
+static Value os_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
+  return os_rename_impl(vm, args_base, nargs, "replace");
 }
 // ---------------- os：Phase A 文件系统/熵源面 ----------------
 static Value os_makedirs(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
@@ -3395,8 +3403,16 @@ static Value os_islink(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // （实测恒 false）：直接按 reparse tag 判定。符号链接与联接点算链接；
   // 云端占位符等其他 reparse 点不算，避免改变普通文件语义。
   fs::path p = osp_path(arg_str(vm, args_base, 0, "islink"));
+  std::wstring w = p.wstring();
+  // 审计-15 F-05：尾随分隔符会让 FindFirstFileW 落到目标目录（junction/符号链接
+  // 判假），先剥离尾随分隔符（保留盘符根与裸 UNC 根）。
+  while (w.size() > 1 && (w.back() == L'\\' || w.back() == L'/')) {
+    if (w.size() == 3 && w[1] == L':') break;
+    if (w.size() == 2 && w[0] == L'\\' && w[1] == L'\\') break;
+    w.pop_back();
+  }
   WIN32_FIND_DATAW fd;
-  HANDLE h = FindFirstFileW(p.wstring().c_str(), &fd);
+  HANDLE h = FindFirstFileW(w.c_str(), &fd);
   if (h == INVALID_HANDLE_VALUE) return VAL_FALSE;
   FindClose(h);
   if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return VAL_FALSE;
@@ -3406,9 +3422,9 @@ static Value os_islink(VM& vm, uint32_t args_base, int nargs, Dict*) {
              : VAL_FALSE;
 #else
   std::error_code ec;
-  return fs::is_symlink(osp_path(arg_str(vm, args_base, 0, "islink")), ec)
-             ? VAL_TRUE
-             : VAL_FALSE;
+  std::string s = osp_path(arg_str(vm, args_base, 0, "islink")).string();
+  while (s.size() > 1 && s.back() == '/') s.pop_back();
+  return fs::is_symlink(fs::path(s), ec) ? VAL_TRUE : VAL_FALSE;
 #endif
 }
 
@@ -3744,6 +3760,7 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, os, "mkdir", os_mkdir);
   mod_fn(vm, os, "rmdir", os_rmdir);
   mod_fn(vm, os, "rename", os_rename);
+  mod_fn(vm, os, "replace", os_replace);
   mod_fn(vm, os, "makedirs", os_makedirs);
   mod_fn(vm, os, "realpath", os_realpath);
   mod_fn(vm, os, "chmod", os_chmod);

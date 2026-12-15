@@ -489,7 +489,10 @@ static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
   t = api->type(vm, api->arg(vm, 0));
   if (t == PYL_T_STR) data = api->str_data(vm, api->arg(vm, 0), &len);
   else if (t == PYL_T_BYTES) data = (const char*)api->bytes_data(vm, api->arg(vm, 0), &len);
-  else api->raise(vm, "pyexpat: Parse() argument must be str or bytes");
+  else {
+    api->raise(vm, "pyexpat: Parse() argument must be str or bytes");
+    return PYL_UNDEF;  // 审计-15 H-19：缺 return 会继续解析空输入并吞掉 pending
+  }
   if (!data) {
     if (len != 0) {
       if (len != 0) api->raise(vm, "pyexpat: bad input buffer");

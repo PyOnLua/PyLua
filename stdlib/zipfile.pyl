@@ -200,6 +200,7 @@ class ZipFile:
         self._compression = compression  # write()/writestr() 缺省压缩方法
         self.compresslevel = compresslevel
         self._closed = False
+        self._replace_to = None
         self._names = []
         self._infos = {}
         self._list = []
@@ -215,18 +216,42 @@ class ZipFile:
         elif mode == 'a':
             if os.path.exists(path) and os.path.getsize(path) > 0:
                 rows = _zip_call(__zip_stat, path)
-                saved = []
-                for i, r in enumerate(rows):
-                    name, method, crc, csize, usize, dt = r
-                    data = _zip_call(__zip_read_at, path, i)
-                    if data is None:
-                        raise BadZipFile("zip: missing entry %r" % (name,))
-                    saved.append((name, method, dt, data))
-                # 底座写态只能新建归档：先完整读入，再按原顺序重写 + 续写。
-                _zip_call(__zipw_begin, path)
-                for name, method, dt, data in saved:
-                    lvl = 0 if method == ZIP_STORED else 6
-                    _zip_call(__zipw_add, path, name, data, lvl, _zip_mtime(dt))
+                # 审计-15 F-04：追加模式写到同目录临时文件，close() 全部成功后再
+                # os.replace 原子覆盖原包；重写/写入异常不得截断原包。
+                tmp = path + '.tmp.' + str(os.getpid())
+                n = 1
+                while os.path.exists(tmp):
+                    n += 1
+                    tmp = path + '.tmp.' + str(os.getpid()) + '.' + str(n)
+                self._p = tmp
+                self._replace_to = path
+                began = False
+                try:
+                    _zip_call(__zipw_begin, tmp)
+                    began = True
+                    for i, r in enumerate(rows):
+                        name, method, crc, csize, usize, dt = r
+                        data = _zip_call(__zip_read_at, path, i)
+                        if data is None:
+                            raise BadZipFile("zip: missing entry %r" % (name,))
+                        lvl = 0 if method == ZIP_STORED else 6
+                        _zip_call(__zipw_add, tmp, name, data, lvl, _zip_mtime(dt))
+                except BaseException:
+                    if began:
+                        try:
+                            __zipw_end(tmp)
+                        except BaseException:
+                            pass
+                    try:
+                        os.remove(tmp)
+                    except BaseException:
+                        pass
+                    __zip_close(path)
+                    self._p = path
+                    self._replace_to = None
+                    self._closed = True  # 构造失败：阻止 __del__ 再关闭
+                    raise
+                __zip_close(path)
                 self._load_rows(rows)
             else:
                 _zip_call(__zipw_begin, path)
@@ -418,6 +443,18 @@ class ZipFile:
             __zip_close(self._p)  # 释放常开读者（Windows 持句柄不可删/改文件）
         else:
             _zip_call(__zipw_end, self._p)
+            if self._replace_to is not None:
+                target = self._replace_to
+                try:
+                    os.replace(self._p, target)
+                except BaseException:
+                    try:
+                        os.remove(self._p)
+                    except BaseException:
+                        pass
+                    raise
+                self._p = target
+                self._replace_to = None
 
     def __enter__(self):
         return self

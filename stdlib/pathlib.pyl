@@ -360,12 +360,8 @@ class Path:
         return os.rename(self._s, str(target))
 
     def replace(self, target):
-        t = str(target)
-        try:
-            os.remove(t)
-        except OSError:
-            pass
-        return os.rename(self._s, t)
+        # 原子覆盖目标：不得先删目标（同路径会丢源文件，跨卷失败会丢目标）
+        return os.replace(self._s, str(target))
 
     def touch(self, mode=0o666, exist_ok=True):
         if os.path.exists(self._s):
