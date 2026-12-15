@@ -238,6 +238,12 @@ class Heap {
 
   [[nodiscard]] bool is_young(const void* p) const noexcept { return young_.owns(p); }
   [[nodiscard]] bool is_old(const GCObject* o) const noexcept { return hb_is_old(o); }
+  // APICHECK：年轻代指针须是 Immix 当前分配位图里的对象起点（非内部指针/陈旧地址）。
+  // 老年代非搬移，此处不做线性全链验证（避免 APICHECK 期 O(n) 每次 API 调用）。
+  [[nodiscard]] bool is_valid_object_pointer(const void* p) const noexcept {
+    if (!young_.owns(p)) return true;
+    return young_.object_start_for(p) == p;
+  }
 
   // APICHECK：NoGCGuard 计数。
   void enter_no_gc() noexcept {

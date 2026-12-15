@@ -1993,16 +1993,20 @@ void gc_note_instance_finalizable(VM& vm, GCObject* o) {
 }
 
 void gc_apicheck_value(VM& vm, Value v, const char* where, const void* slot) {
-  if (!vm.gc.move_check) return;
+  (void)slot;
   if (!v_is_ptr(v)) return;
   GCObject* o = v_ptr(v);
   if (!o) {
     std::fprintf(stderr, "[apicheck] %s: null pointer Value\n", where);
     std::abort();
   }
-  if (vm.gc.heap && vm.gc.heap->is_young(o)) {
-    // 年轻对象在当前 arena 内即为有效起始；死地址无法从外部验证，留给法证阶段。
-    (void)slot;
+  if ((reinterpret_cast<uintptr_t>(o) & (alignof(GCObject) - 1)) != 0) {
+    std::fprintf(stderr, "[apicheck] %s: misaligned pointer Value %p\n", where, (void*)o);
+    std::abort();
+  }
+  if (vm.gc.heap && !vm.gc.heap->is_valid_object_pointer(o)) {
+    std::fprintf(stderr, "[apicheck] %s: stale/interior young pointer %p\n", where, (void*)o);
+    std::abort();
   }
 }
 
