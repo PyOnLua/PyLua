@@ -824,7 +824,7 @@ class MimeParameters(TokenList):
                             param.defects.append(errors.UndecodableBytesDefect())
                 value_parts.append(value)
             value = ''.join(value_parts)
-            yield name, value
+            yield (name, value)
 
     def __str__(self):
         params = []
@@ -909,7 +909,7 @@ class Terminal(str):
     syntactic_break = True
 
     def __new__(cls, value, token_type):
-        self = super().__new__(cls, value)
+        self = str.__new__(cls, value)  # 本仓内建子类 super().__new__ 不可用；直接调 str.__new__
         self.token_type = token_type
         self.defects = []
         return self
@@ -1026,10 +1026,11 @@ _non_extended_attribute_end_matcher = re.compile(r"[^{}]+".format(
 def _validate_xtext(xtext):
     """If input token contains ASCII non-printables, register a defect."""
 
-    non_printables = _non_printable_finder(xtext)
+    text = str(xtext)  # TokenList/ValueTerminal 是 str 子类：本仓 regex 只收精确 str/bytes
+    non_printables = _non_printable_finder(text)
     if non_printables:
         xtext.defects.append(errors.NonPrintableDefect(non_printables))
-    if utils._has_surrogates(xtext):
+    if utils._has_surrogates(text):
         xtext.defects.append(errors.UndecodableBytesDefect(
             "Non-ASCII characters found in header token"))
 

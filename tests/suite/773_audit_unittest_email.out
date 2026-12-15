@@ -1,0 +1,17 @@
+custom-failure 1 0
+setup-assert 1 0
+suite-order ['setupA', 'a', 'teardownA', 'setupB', 'b', 'teardownB']
+magic-child True True
+assert-bogus AttributeError
+mock-open-lines ['a\n', 'b\n', 'c']
+mock-open-iter ['x\n', 'y']
+object-missing AttributeError
+object-create 2
+object-restored False
+patch-dict-decorator {'a': 1, 'b': 2} {'a': 1}
+list-type AssertionError
+tuple-type AssertionError
+decoded 'Content-Type: multipart/mixed\nMIME-Version: 1.0\n\nhello\n[Non-text (application/octet-stream) part of message omitted, filename x.bin]\n'
+decoded2 'Content-Type: multipart/mixed\nMIME-Version: 1.0\n\nhello\n[application/octet-stream|x.bin|[no encoding]]\n'
+header _ContentTypeHeader frozendict({'charset': 'utf-8'}) utf-8 True
+773 done

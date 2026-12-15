@@ -465,6 +465,34 @@ class BytesGenerator(Generator):
 
 _FMT = '[Non-text (%(type)s) part of message omitted, filename %(filename)s]'
 
+def _format_mapping(fmt, mapping):
+    # 本仓 % 运算符尚不支持 mapping 右操作数（%(name)s）；按 '%(key)X' 子集展开
+    out = []
+    i = 0
+    n = len(fmt)
+    while i < n:
+        c = fmt[i]
+        if c == '%' and i + 1 < n:
+            d = fmt[i + 1]
+            if d == '%':
+                out.append('%')
+                i += 2
+                continue
+            if d == '(':
+                j = fmt.find(')', i + 2)
+                if j >= 0 and j + 1 < n:
+                    key = fmt[i + 2:j]
+                    if key not in mapping:
+                        raise KeyError(key)
+                    conv = fmt[j + 1]
+                    v = mapping[key]
+                    out.append(repr(v) if conv == 'r' else str(v))
+                    i = j + 2
+                    continue
+        out.append(c)
+        i += 1
+    return ''.join(out)
+
 class DecodedGenerator(Generator):
     """Generates a text representation of a message.
 
@@ -505,12 +533,12 @@ class DecodedGenerator(Generator):
         for part in msg.walk():
             maintype = part.get_content_maintype()
             if maintype == 'text':
-                print(part.get_payload(decode=False), file=self)
+                self.write(part.get_payload(decode=False) + '\n')
             elif maintype == 'multipart':
                 # Just skip this
                 pass
             else:
-                print(self._fmt % {
+                self.write(_format_mapping(self._fmt, {
                     'type'       : part.get_content_type(),
                     'maintype'   : part.get_content_maintype(),
                     'subtype'    : part.get_content_subtype(),
@@ -519,7 +547,7 @@ class DecodedGenerator(Generator):
                                             '[no description]'),
                     'encoding'   : part.get('Content-Transfer-Encoding',
                                             '[no encoding]'),
-                    }, file=self)
+                    }) + '\n')
 
 
 # Helper used by Generator._make_boundary

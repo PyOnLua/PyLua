@@ -1,0 +1,120 @@
+# 773 — 审核-15 stdlib MEDIUM：unittest 运行器/断言/Mock/patch/mock_open 与 email
+# DecodedGenerator/headerregistry.params/frozendict。
+import io
+import unittest
+from unittest import mock
+
+class MyFail(Exception):
+    pass
+
+class TC(unittest.TestCase):
+    failureException = MyFail
+    def test_custom_fail(self):
+        raise MyFail('custom')
+
+class TC2(unittest.TestCase):
+    def setUp(self):
+        assert False, 'setup assert'
+    def test_x(self):
+        pass
+
+res = unittest.TestResult()
+TC('test_custom_fail').run(res)
+print('custom-failure', len(res.failures), len(res.errors))
+res2 = unittest.TestResult()
+TC2('test_x').run(res2)
+print('setup-assert', len(res2.failures), len(res2.errors))
+
+log = []
+class SA(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        log.append('setupA')
+    @classmethod
+    def tearDownClass(cls):
+        log.append('teardownA')
+    def test_a(self):
+        log.append('a')
+
+class SB(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        log.append('setupB')
+    @classmethod
+    def tearDownClass(cls):
+        log.append('teardownB')
+    def test_b(self):
+        log.append('b')
+
+unittest.TestSuite([SA('test_a'), SB('test_b')]).run(unittest.TestResult())
+print('suite-order', log)
+
+m = mock.MagicMock()
+m.foo(1)
+print('magic-child', isinstance(m.bar, mock.MagicMock),
+      isinstance(m.return_value, mock.MagicMock))
+m.assert_has_calls([mock.call.foo(1)])
+m.foo.assert_any_call(1)
+try:
+    m.assert_bogus()
+    print('assert-bogus NOERR')
+except AttributeError:
+    print('assert-bogus AttributeError')
+
+mo = mock.mock_open(read_data='a\nb\nc')
+with mo() as fh:
+    print('mock-open-lines', fh.readlines())
+mo2 = mock.mock_open(read_data='x\ny')
+with mo2() as fh:
+    print('mock-open-iter', list(fh))
+
+class Obj:
+    a = 1
+
+try:
+    with mock.patch.object(Obj, 'missing', 2):
+        print('object-missing NOERR')
+except AttributeError:
+    print('object-missing AttributeError')
+with mock.patch.object(Obj, 'missing', 2, create=True):
+    print('object-create', Obj.missing)
+print('object-restored', hasattr(Obj, 'missing'))
+
+d = {'a': 1}
+@mock.patch.dict(d, {'b': 2})
+def fdict():
+    return dict(d)
+print('patch-dict-decorator', fdict(), d)
+
+tc = unittest.TestCase('runTest')
+for kind, fn in (('list', lambda: tc.assertListEqual((1, 2), (1, 2))),
+                 ('tuple', lambda: tc.assertTupleEqual([1, 2], [1, 2]))):
+    try:
+        fn()
+        print(kind + '-type NOERR')
+    except AssertionError:
+        print(kind + '-type AssertionError')
+
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.mime.base import MIMEBase
+from email.generator import DecodedGenerator
+from email.headerregistry import HeaderRegistry
+
+msg = MIMEMultipart()
+msg.attach(MIMEText('hello', 'plain'))
+part = MIMEBase('application', 'octet-stream')
+part.set_payload('rawdata')
+part.set_param('name', 'x.bin')
+msg.attach(part)
+buf = io.StringIO()
+DecodedGenerator(buf).flatten(msg)
+print('decoded', repr(buf.getvalue()))
+buf2 = io.StringIO()
+DecodedGenerator(buf2, fmt='[%(type)s|%(filename)s|%(encoding)s]').flatten(msg)
+print('decoded2', repr(buf2.getvalue()))
+
+h = HeaderRegistry()('Content-Type', 'text/plain; charset="utf-8"')
+print('header', type(h).__name__, h.params, h.params['charset'],
+      h.params == {'charset': 'utf-8'})
+print('773 done')

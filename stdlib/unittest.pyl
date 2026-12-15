@@ -237,21 +237,33 @@ class TestCase:
             getattr(method, '__unittest_expecting_failure__', False))
         setup_ok = False
         try:
-            self.setUp()
-            setup_ok = True
-            method()
-        except SkipTest as e:
-            result.addSkip(self, str(e))
-        except AssertionError as e:
-            if expecting_failure:
-                result.addExpectedFailure(self, sys.exc_info())
-            else:
+            try:
+                self.setUp()
+            except SkipTest as e:
+                result.addSkip(self, str(e))
+                return result
+            except self.failureException:
+                # setUp 的失败断言算 failure（且不因 expectedFailure 标记改判 expectedFailure）
                 result.addFailure(self, sys.exc_info())
-        except Exception:
-            result.addError(self, sys.exc_info())
-        else:
-            if expecting_failure:
-                result.addUnexpectedSuccess(self)
+                return result
+            except Exception:
+                result.addError(self, sys.exc_info())
+                return result
+            setup_ok = True
+            try:
+                method()
+            except SkipTest as e:
+                result.addSkip(self, str(e))
+            except self.failureException:
+                if expecting_failure:
+                    result.addExpectedFailure(self, sys.exc_info())
+                else:
+                    result.addFailure(self, sys.exc_info())
+            except Exception:
+                result.addError(self, sys.exc_info())
+            else:
+                if expecting_failure:
+                    result.addUnexpectedSuccess(self)
         finally:
             if setup_ok:  # CPython：setUp 失败/跳过时不调 tearDown，但 cleanup 照跑
                 try:
@@ -441,10 +453,10 @@ class TestCase:
             self.fail(self._formatMessage(msg, '%r != %r' % (set1, set2)))
 
     def assertListEqual(self, list1, list2, msg=None):
-        self.assertSequenceEqual(list1, list2, msg)
+        self.assertSequenceEqual(list1, list2, msg, list)
 
     def assertTupleEqual(self, tuple1, tuple2, msg=None):
-        self.assertSequenceEqual(tuple1, tuple2, msg)
+        self.assertSequenceEqual(tuple1, tuple2, msg, tuple)
 
     def assertIsSubclass(self, cls, class_or_tuple, msg=None):
         if not issubclass(cls, class_or_tuple):
@@ -459,7 +471,15 @@ class TestCase:
     def assertMultiLineEqual(self, first, second, msg=None):
         self.assertEqual(first, second, msg)
 
-    def assertSequenceEqual(self, seq1, seq2, msg=None):
+    def assertSequenceEqual(self, seq1, seq2, msg=None, seq_type=None):
+        if seq_type is not None:
+            nm = seq_type.__name__
+            if not isinstance(seq1, seq_type):
+                self.fail(self._formatMessage(msg, 'First sequence is not a %s: %r' %
+                                              (nm, seq1)))
+            if not isinstance(seq2, seq_type):
+                self.fail(self._formatMessage(msg, 'Second sequence is not a %s: %r' %
+                                              (nm, seq2)))
         if list(seq1) != list(seq2):
             self.fail(self._formatMessage(msg, '%r != %r' % (seq1, seq2)))
 
@@ -562,31 +582,9 @@ class TestSuite:
         if result is None:
             result = TestResult()
         current = None
-        classes = []
         setup_failed = False
-        for test in self._tests:
-            if result.shouldStop:
-                break
-            cls = type(test) if isinstance(test, TestCase) else None
-            if cls is not None and cls is not current:
-                current = cls
-                setup_failed = False
-                fn = getattr(cls, 'setUpClass', None)
-                if fn is not None:
-                    try:
-                        fn()
-                        classes.append(cls)
-                    except Exception:
-                        result.addError(_ErrorHolder('setUpClass (%s)'
-                                                     % (cls.__name__,)),
-                                        sys.exc_info())
-                        setup_failed = True
-                else:
-                    classes.append(cls)
-            if setup_failed:
-                continue  # CPython：setUpClass 失败后该类用例全部跳过
-            test(result)
-        for cls in classes:
+
+        def _teardown_class(cls):
             fn = getattr(cls, 'tearDownClass', None)
             if fn is not None:
                 try:
@@ -595,6 +593,30 @@ class TestSuite:
                     result.addError(_ErrorHolder('tearDownClass (%s)'
                                                  % (cls.__name__,)),
                                     sys.exc_info())
+
+        for test in self._tests:
+            if result.shouldStop:
+                break
+            cls = type(test) if isinstance(test, TestCase) else None
+            if cls is not None and cls is not current:
+                if current is not None and not setup_failed:
+                    _teardown_class(current)
+                current = cls
+                setup_failed = False
+                fn = getattr(cls, 'setUpClass', None)
+                if fn is not None:
+                    try:
+                        fn()
+                    except Exception:
+                        result.addError(_ErrorHolder('setUpClass (%s)'
+                                                     % (cls.__name__,)),
+                                        sys.exc_info())
+                        setup_failed = True
+            if setup_failed:
+                continue  # CPython：setUpClass 失败后该类用例全部跳过
+            test(result)
+        if current is not None and not setup_failed:
+            _teardown_class(current)
         return result
 
     def __call__(self, result=None):
@@ -900,7 +922,7 @@ class Mock:
     def _get_child(self, name):
         ch = self._mock_children.get(name)
         if ch is None:
-            ch = Mock()
+            ch = type(self)()  # MagicMock 子对象同型（CPython 同型）
             ch._mock_name = name
             ch._mock_parent = self
             self._mock_children[name] = ch
@@ -911,12 +933,15 @@ class Mock:
                                                  'call_args', 'call_args_list',
                                                  'method_calls', 'mock_calls'):
             raise AttributeError(name)
+        # 未知断言函数不得静默退化成可调用子 Mock（CPython unsafe guard）
+        if name.startswith('assert'):
+            raise AttributeError(name)
         return self._get_child(name)
 
     @property
     def return_value(self):
         if self._mock_return_value is _DEFAULT:
-            self._mock_return_value = Mock()
+            self._mock_return_value = type(self)()
         return self._mock_return_value
 
     @return_value.setter
@@ -939,6 +964,7 @@ class Mock:
         c = _Call('', args, kwargs)
         self.call_args = c
         self.call_args_list.append(c)
+        self.mock_calls.append(_Call('', args, kwargs))
         if self._mock_parent is not None:
             name = self._mock_name or ''
             self._mock_parent.method_calls.append(_Call(name, args, kwargs))
@@ -994,17 +1020,24 @@ class Mock:
         self.assert_called_with(*args, **kwargs)
 
     def assert_has_calls(self, calls, any_order=False):
+        expected = list(calls)
+        seq = self.mock_calls  # 含子调用链（CPython mock_calls 同型）
         if any_order:
-            for c in calls:
-                if c not in self.call_args_list:
+            for c in expected:
+                if c not in seq:
                     raise AssertionError('Expected call %r not found' % (c,))
             return
         i = 0
-        for c in self.call_args_list:
-            if i < len(calls) and c == calls[i]:
+        for c in seq:
+            if i < len(expected) and c == expected[i]:
                 i += 1
-        if i != len(calls):
+        if i != len(expected):
             raise AssertionError('Expected calls %r not found in order' % (calls,))
+
+    def assert_any_call(self, *args, **kwargs):
+        want = _Call('', args, kwargs)
+        if want not in self.call_args_list:
+            raise AssertionError('Expected call %r not found' % (want,))
 
     def reset_mock(self, visited=None):
         self.called = False
@@ -1053,16 +1086,23 @@ class MagicMock(Mock):
 
 
 class _Patch:
-    def __init__(self, obj, attr, new=_DEFAULT, kwargs=None):
+    def __init__(self, obj, attr, new=_DEFAULT, kwargs=None, create=False):
         self.obj = obj
         self.attr = attr
         self.new = new
         self.kwargs = kwargs or {}
+        self.create = create
         self.original = _DEFAULT
         self.temp = None
 
     def __enter__(self):
-        self.original = getattr(self.obj, self.attr, _DEFAULT)
+        if self.create:
+            self.original = getattr(self.obj, self.attr, _DEFAULT)
+        else:
+            if not hasattr(self.obj, self.attr):
+                raise AttributeError('%r does not have the attribute %r' %
+                                     (self.obj, self.attr))
+            self.original = getattr(self.obj, self.attr)
         self.temp = MagicMock(**self.kwargs) if self.new is _DEFAULT else self.new
         setattr(self.obj, self.attr, self.temp)
         return self.temp
@@ -1114,12 +1154,14 @@ def _resolve(target):
 
 
 def patch(target, new=_DEFAULT, **kwargs):
+    create = kwargs.pop('create', False)
     obj, attr = _resolve(target)
-    return _Patch(obj, attr, new, kwargs)
+    return _Patch(obj, attr, new, kwargs, create)
 
 
 def _patch_object(obj, attribute, new=_DEFAULT, **kwargs):
-    return _Patch(obj, attribute, new, kwargs)
+    create = kwargs.pop('create', False)
+    return _Patch(obj, attribute, new, kwargs, create)
 
 
 class _PatchDict:
@@ -1141,6 +1183,18 @@ class _PatchDict:
         self.mapping.update(self.original)
         return False
 
+    def start(self):
+        return self.__enter__()
+
+    def stop(self):
+        return self.__exit__(None, None, None)
+
+    def __call__(self, func):
+        def wrapper(*args, **kwargs):
+            with self:
+                return func(*args, **kwargs)
+        return wrapper
+
 
 def _patch_dict(mapping, values=None, clear=False):
     return _PatchDict(mapping, values, clear)
@@ -1159,20 +1213,68 @@ class _MockOpenHandle(MagicMock):
     def __exit__(self, *exc):
         return False
 
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        line = self.readline()
+        if line == '':
+            raise StopIteration
+        return line
+
 
 def mock_open(read_data=''):
     handle = _MockOpenHandle()
     state = [read_data]
 
-    def _read(*args, **kwargs):
-        if state[0]:
-            data = state[0]
+    def _consume(size=-1):
+        data = state[0]
+        if not data:
+            return ''
+        if size is None or size < 0:
             state[0] = ''
             return data
-        return ''
+        chunk = data[:size]
+        state[0] = data[size:]
+        return chunk
+
+    def _read(*args, **kwargs):
+        if args:
+            return _consume(args[0])
+        return _consume()
+
+    def _readline(size=-1):
+        data = state[0]
+        if not data:
+            return ''
+        nl = data.find('\n')
+        if nl < 0:
+            part = data
+            state[0] = ''
+        else:
+            part = data[:nl + 1]
+            state[0] = data[nl + 1:]
+        if size is not None and size >= 0 and len(part) > size:
+            state[0] = part[size:] + state[0]
+            part = part[:size]
+        return part
+
+    def _readlines(hint=-1):
+        lines = []
+        total = 0
+        while True:
+            line = _readline()
+            if line == '':
+                break
+            lines.append(line)
+            total += len(line)
+            if hint is not None and hint >= 0 and total >= hint:
+                break
+        return lines
 
     handle.read.side_effect = _read
-    handle.readline.side_effect = _read
+    handle.readline.side_effect = _readline
+    handle.readlines.side_effect = _readlines
     m = MagicMock()
     m.return_value = handle
     return m
