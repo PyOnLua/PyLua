@@ -23,6 +23,16 @@
 
 namespace pyl {
 
+// 实例特殊属性名：__class__ / __dict__ 在 pyl_getattr/pyl_lookup_attr 慢路径恒走
+// 类型对象/实例字典语义（先于类字典描述符）；kind12 描述符 IC 必须同样排除，否则
+// 命中后绕过特殊语义（无分配，供热路径使用）。
+static inline bool vm_is_special_inst_attr(const Str* n) {
+  if (!n) return false;
+  if (n->len == 9) return memcmp(n->data, "__class__", 9) == 0;
+  if (n->len == 8) return memcmp(n->data, "__dict__", 8) == 0;
+  return false;
+}
+
 // P0：C 栈余量检查——优先查询当前线程栈边界（Windows/Linux），避免写死 1MB/2MB/8MB
 // 栈大小导致误报或漏报；无查询接口时回退到 vm_create 记录的锚点 + 保守预算。
 bool pyl_c_stack_over_budget(const VM& vm) {
@@ -3170,8 +3180,8 @@ enter_loop:;
         // epoch 相同即条目仍有效；name 校验防直接映射冲突。
         DescrCacheEntry* ce =
             &in12->type->descr_cache[str_hash_lazy(name) & (TYPE_DESCR_CACHE_SLOTS - 1)];
-        if (!gen12 && ce->name == name && ce->epoch == vm.type_dict_epoch &&
-            (ce->kind & TF_HAS_GET)) {
+        if (!gen12 && !vm_is_special_inst_attr(name) && ce->name == name &&
+            ce->epoch == vm.type_dict_epoch && (ce->kind & TF_HAS_GET)) {
           bool data12 = (ce->kind & (TF_HAS_SET | TF_HAS_DELETE)) != 0;
           if (data12 || inst_attrs_miss_str(vm, obj, name)) {
             Value args[3] = {ce->descr, obj, v_ptrv(in12->type)};
@@ -3340,10 +3350,11 @@ enter_loop:;
         bool filled = false;
         if (!gen_now && v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) {
           Type* td = ((Instance*)v_ptr(obj))->type;
+          bool special_attr = vm_is_special_inst_attr(name);
           bool has_ga = type_find_attr(vm, td, pyl_rstr(vm, RID_GETATTR)) != VAL_UNDEF;
           base = vm.co->ci->base;  // pyl_rstr 首用可分配搬迁
           obj = R(i_b(inst));
-          if (!has_ga && !pyl_type_has_custom_getattribute(vm, td) &&
+          if (!special_attr && !has_ga && !pyl_type_has_custom_getattribute(vm, td) &&
               v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE &&
               ((Instance*)v_ptr(obj))->type == td) {
             Value descr, getf, setf, delf;

@@ -1,0 +1,48 @@
+# 769 — 审核-15 VM kind12 描述符 IC 不绕过 __class__/__dict__ 特殊语义。
+
+class GD:
+    def __get__(self, obj, owner=None):
+        return 'GD-get'
+    def __set__(self, obj, val):
+        pass
+
+class DC:
+    __dict__ = GD()
+
+d = DC()
+acc = None
+for i in range(2000):
+    acc = d.__dict__
+ok1 = isinstance(acc, dict) and acc is d.__dict__
+print('dict-special', ok1)
+assert ok1
+
+class Fake:
+    pass
+
+class PC:
+    @property
+    def __class__(self):
+        return Fake
+
+pc = PC()
+acc2 = None
+for i in range(2000):
+    acc2 = pc.__class__
+ok2 = acc2 is PC
+print('class-special', ok2)
+assert ok2
+
+# 普通脚本描述符 IC 仍生效
+class D:
+    def __get__(self, obj, owner):
+        return 'd'
+class C:
+    x = D()
+c = C()
+acc3 = None
+for i in range(2000):
+    acc3 = c.x
+print('normal-descr', acc3)
+assert acc3 == 'd'
+print('769 done')
