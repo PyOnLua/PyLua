@@ -1612,7 +1612,8 @@ inline uint32_t pyl_utf8_decode_tolerant(const char* p, const char* end, uint32_
   if (c < 0x80) { *adv = 1; return c; }
   if (c >= 0xF5) { *adv = 1; return 0xFFFD; }
   const uint32_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-  if (need == 1 || p + need > end) { *adv = 1; return 0xFFFD; }
+  const size_t avail = end > p ? (size_t)(end - p) : 0;
+  if (need == 1 || avail < need) { *adv = 1; return 0xFFFD; }
   uint32_t cp = c & (0xFFu >> (need + 1));
   for (uint32_t i = 1; i < need; i++) {
     const unsigned char cc = (unsigned char)p[i];

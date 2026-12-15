@@ -728,7 +728,8 @@ struct SerDec {
         U32Str* u = pyl_u32str_alloc(vm, cnt);
         for (uint32_t k = 0; k < cnt; k++) {
           uint64_t cp = uleb64();
-          if (cp > 0x10FFFFull) fail("bad codepoint");
+          if (cp > 0x10FFFFull || (cp >= 0xD800ull && cp <= 0xDFFFull))
+            fail("bad codepoint");
           u->data[k] = (uint32_t)cp;
         }
         pyl_u32str_finalize(u, cnt);

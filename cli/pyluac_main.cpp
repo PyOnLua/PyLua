@@ -9,6 +9,23 @@
 
 using namespace pyl;
 
+static void print_usage(FILE* f) {
+  fprintf(f,
+          "usage: pyluac [options] file.pyl|file.py\n"
+          "  -d, --dump                   dump bytecode\n"
+          "      --plain                  emit plain .plc (debug)\n"
+          "      --strip                  strip source names/line info\n"
+          "  -o, --output FILE            write .plc to FILE\n"
+          "  -h, --help                   show this help message and exit\n"
+          "      --version                show version information and exit\n");
+}
+
+static void print_version() {
+  printf("PyLua %s (pyluac)\n", PYLUA_VERSION);
+  printf("VM version: %d\n", PYL_PLC_VER_PLAIN);
+  printf("ABI version: %d\n", PYL_ABI_VERSION);
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
   std::vector<std::string> u8_args((size_t)argc);
@@ -30,21 +47,33 @@ int main(int argc, char** argv) {
   bool dump = false;
   bool plain = false;
   bool strip = false;
+  bool help = false;
+  bool version = false;
+  bool end_opts = false;
   for (int i = 1; i < argc; i++) {
-    if ((strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--dump") == 0)) dump = true;
-    else if (strcmp(argv[i], "--plain") == 0) plain = true;  // 输出明文 .plc（调试）
-    else if (strcmp(argv[i], "--strip") == 0) strip = true;  // 脱敏：去源名/行号（推荐搭配加密）
-    else if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) {
+    if (!end_opts && strcmp(argv[i], "--") == 0) { end_opts = true; continue; }
+    if (!end_opts && (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0)) help = true;
+    else if (!end_opts && strcmp(argv[i], "--version") == 0) version = true;
+    else if (!end_opts && (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--dump") == 0)) dump = true;
+    else if (!end_opts && strcmp(argv[i], "--plain") == 0) plain = true;  // 输出明文 .plc（调试）
+    else if (!end_opts && strcmp(argv[i], "--strip") == 0) strip = true;  // 脱敏：去源名/行号（推荐搭配加密）
+    else if (!end_opts && (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0)) {
       if (i + 1 >= argc) {
         fprintf(stderr, "pyluac: %s requires an output path\n", argv[i]);
         return 2;
       }
       out = argv[++i];  // 末尾裸 -o 不再被当成输入文件名（审计-11 L9）
     }
+    else if (!end_opts && argv[i][0] == '-' && argv[i][1] != 0) {
+      fprintf(stderr, "pyluac: unknown option %s\n", argv[i]);
+      return 2;
+    }
     else file = argv[i];
   }
+  if (help) { print_usage(stdout); return 0; }
+  if (version) { print_version(); return 0; }
   if (!file) {
-    fprintf(stderr, "usage: pyluac [-d] [--plain] [--strip] [-o out.plc] file.pyl|file.py\n");
+    print_usage(stderr);
     return 2;
   }
   // 整文件读入唯一实身 = pyl_read_file（判空口径 2026-11-26 高危 37 同款）；

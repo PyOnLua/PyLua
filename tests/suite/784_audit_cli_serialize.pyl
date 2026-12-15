@@ -1,0 +1,46 @@
+# 784 — 审核-15 剩余 LOW：pyluac help/version/未知选项、serialize ST_U32STR 拒绝代理区
+import os
+import subprocess
+import sys
+import serialize
+
+
+def etype(fn):
+    try:
+        fn()
+        return 'ok'
+    except Exception as e:
+        return type(e).__name__
+
+
+EXE = os.path.abspath(sys.executable)
+PYLUAC = os.path.join(os.path.dirname(EXE), 'pyluac.exe' if os.name == 'nt' else 'pyluac')
+
+
+def run(args):
+    r = subprocess.run([PYLUAC] + args, capture_output=True)
+    out = r.stdout.decode() if isinstance(r.stdout, bytes) else r.stdout
+    err = r.stderr.decode() if isinstance(r.stderr, bytes) else r.stderr
+    return r.returncode, out, err
+
+
+rc, out, err = run(['-h'])
+assert rc == 0 and 'usage: pyluac' in out and '--version' in out and err == ''
+rc2, out2, err2 = run(['--help'])
+assert rc2 == 0 and 'usage: pyluac' in out2 and err2 == ''
+rc3, out3, err3 = run(['--version'])
+lines = out3.splitlines()
+assert rc3 == 0 and len(lines) >= 3 and lines[0].startswith('PyLua ') and \
+    lines[1].startswith('VM version:') and lines[2].startswith('ABI version:') and err3 == ''
+rc4, out4, err4 = run(['--bogus'])
+assert rc4 == 2 and 'unknown option' in err4
+rc5, out5, err5 = run([])
+assert rc5 == 2 and 'usage: pyluac' in err5
+print('pyluac', rc, rc2, rc3, rc4, rc5)
+
+# U32Str 序列化 payload：count=1, codepoint=0xD800 (uleb 0x80 0xB0 0x03) 应被拒绝
+bad = b'\x04\x08\x01\x80\xb0\x03'
+assert etype(lambda: serialize.loads(bad)) != 'ok'
+assert str(serialize.loads(b'\x04\x08\x01A')) == 'A'
+print('ser-u32sur', etype(lambda: serialize.loads(bad)))
+print('784 done')
