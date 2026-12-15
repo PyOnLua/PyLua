@@ -2442,6 +2442,13 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
         }
       }
     }
+    if (v_is_ptr(orig_bases_v)) {
+      // H-46：自定义元类收到的是已解析 bases；把原始基类 (Generic[T] 等别名) 注入命名空间，
+      // 让 type.__new__ 生成 __orig_bases__，typing 的 _generic_init_subclass 才能收集参数。
+      Value have;
+      if (!dict_get_str(vm, D(), pyl_str_c(vm, "__orig_bases__"), &have))
+        dict_set_str(vm, D(), pyl_str_c(vm, "__orig_bases__"), orig_bases_v);
+    }
     if (newf != VAL_UNDEF) {
       // 实参 (meta, name, bases, ns) 压在 VM 栈上——跨钩子调用期间栈槽即根
       Value cargs[4] = {v_ptrv(meta), v_ptrv(name), bases_v, dict_v};
@@ -2457,6 +2464,13 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
     // 只覆盖 __init__：🔴不得重入 pyl_create_class_call
     scope.pin(initf);
     pending_initf = initf;
+  }
+  // H-47：CPython 建类规则——本类字典定义 __eq__ 但未定义 __hash__ ⇒ 自动置 __hash__=None。
+  {
+    Value hv;
+    if (dict_get_str(vm, D(), pyl_str_c(vm, "__eq__"), &hv) &&
+        !dict_get_str(vm, D(), pyl_str_c(vm, "__hash__"), &hv))
+      dict_set_str(vm, D(), pyl_str_c(vm, "__hash__"), VAL_NONE);
   }
   uint32_t nmros = B()->len;
   // object 根类注入：零基类视作继承 object——自定义类 MRO 尾恒 object（与 prim 类型 mro 尾接配套；显式 class A(object) 走同一通路）
@@ -2644,9 +2658,10 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
   {
     Str* ksn = pyl_str_c(vm, "__set_name__");
     PinGuard pcd(vm, v_ptrv(D()));  // 类字典可搬：快照期间每次按根槽重取
-    std::vector<Value> names;
+    // H-40：名字（类字典键）也在回调可删键后被 GC 回收/复用，必须与值一样挂根槽。
+    std::vector<RootScope::Slot> nslots;
     std::vector<RootScope::Slot> vslots;
-    CxxGuard<std::vector<Value>> gnames(vm, &names);
+    CxxGuard<std::vector<RootScope::Slot>> gnames(vm, &nslots);
     CxxGuard<std::vector<RootScope::Slot>> gslots(vm, &vslots);
     for (uint32_t i = 0;; i++) {
       Dict* cd = (Dict*)v_ptr(pcd.get());
@@ -2655,15 +2670,16 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw, 
       if (e.k == VAL_UNDEF || !v_is_ptr(e.v) || v_ptr(e.v)->tt != T_INSTANCE) continue;
       Type* vt = ((Instance*)v_ptr(e.v))->type;
       if (type_find_attr(vm, vt, ksn) == VAL_UNDEF) continue;  // 类字典非 generic：无重入
-      names.push_back(e.k);           // Str 非搬：名字指针跨回调稳定
+      nslots.push_back(scope.slot(e.k));   // 名字挂根：回调删键后仍保活/更新
       vslots.push_back(scope.slot(e.v));  // 值可搬：回调前按根槽取现地址
     }
-    for (size_t i = 0; i < names.size(); i++) {
+    for (size_t i = 0; i < nslots.size(); i++) {
+      Value nm = scope.get(nslots[i]);
       Value val = scope.get(vslots[i]);  // 值可搬：按根槽取现地址
       Value fn = type_find_attr(vm, ((Instance*)v_ptr(val))->type, ksn);
       if (fn == VAL_UNDEF) continue;  // 快照后被改掉（防御）
       PinGuard pv(vm, val), pf(vm, fn);
-      Value args[3] = {pv.get(), v_ptrv(t), names[i]};  // 显式传 self（不构造 T_BOUND）
+      Value args[3] = {pv.get(), v_ptrv(t), nm};  // 显式传 self（不构造 T_BOUND）
       pyl_call(vm, pf.get(), args, 3);  // 异常原样上抛（CPython 3.12 前口径）
     }
   }

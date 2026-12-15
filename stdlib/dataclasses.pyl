@@ -164,6 +164,9 @@ def _dataclass_impl(cls, do_init, do_repr, do_eq, do_order, frozen, slots, kw_on
                 setter(self, f, d)
             else:
                 raise TypeError(_nm + '() missing required argument: ' + repr(f))
+        post_init = getattr(self, '__post_init__', None)
+        if post_init is not None:
+            post_init()
 
     def __repr__(self):
         parts = []

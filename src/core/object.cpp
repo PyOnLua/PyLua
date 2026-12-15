@@ -996,7 +996,7 @@ bool pyl_buffer_view(VM& vm, Value v, const uint8_t** data, uint32_t* len) {
   }
   if (tt == T_MEMVIEW) {
     MemView* m = (MemView*)v_ptr(v);
-    if (m->released)
+    if (mv_is_released(m))
       pyl_error(vm, EXC_VALUE, "operation forbidden on released memoryview object");
     if (!(m->contig & 1))
       pyl_error(vm, EXC_BUFFER, "memoryview: underlying buffer is not C-contiguous");
@@ -1020,7 +1020,7 @@ bool pyl_buffer_view(VM& vm, Value v, const uint8_t** data, uint32_t* len) {
 // ---------------- memoryview 咽喉点共用（本次轮） ----
 static inline MemView* mv_of(Value v) { return (MemView*)v_ptr(v); }
 void mv_check_live(VM& vm, MemView* m) {  // 非 static：methods.cpp 方法族共用（pyl.h 声明）
-  if (m->released)
+  if (mv_is_released(m))
     pyl_error(vm, EXC_VALUE, "operation forbidden on released memoryview object");
 }
 // CPython init_flags 同型：0 维=全置（含标量位）
@@ -1047,9 +1047,15 @@ uint8_t mv_contig_of(uint8_t ndim, uint32_t itemsize, const int64_t* shape,
 Value mv_derive(VM& vm, MemView* m, const uint8_t* data, uint32_t len, uint8_t readonly,
                        const int64_t* shape, const int64_t* strides) {
   MemView* nm = (MemView*)gc_alloc(vm, T_MEMVIEW, sizeof(MemView) + 2 * sizeof(int64_t) * m->ndim);
-  nm->owner = m->owner;
+  // H-37：Queue 槽视图及链上派生视图的 owner 指向父视图（父 release 后整链失效）；
+  // 普通 bytes/bytearray/array/shared 非 Queue 视图保持直接 owner 基对象。
+  bool chain = v_is_ptr(m->owner) &&
+               (v_ptr(m->owner)->tt == T_MEMVIEW ||
+                (v_ptr(m->owner)->tt == T_SHARED &&
+                 ((SharedObj*)v_ptr(m->owner))->kind == SHARED_KIND_QUEUE));
+  nm->owner = chain ? v_ptrv(m) : m->owner;
   // 派生视图可能以 OLD 出生（GCS_SWEEP/禁搬窗）：owner 为幼年时须入记忆集（审计-11 C2）
-  gc_barrier(vm, (GCObject*)nm, m->owner);
+  gc_barrier(vm, (GCObject*)nm, nm->owner);
   nm->data = data;
   nm->hash = 0;
   nm->len = len;
@@ -1154,7 +1160,7 @@ static bool mv_eq_buffer(VM& vm, MemView* x, Value other) {
 }
 // 数据属性 getset 读（obj/nbytes/itemsize/format/readonly/ndim/shape/strides/suboffsets/ c_contiguous/f_contiguous/contiguous）：命中写 *out 返回 true；未命中 false（落方法表）。released 后一律 ValueError（CPython getset 前置 CHECK_RELEASED 同款；pyl_trygetattr 的吞错名单只有 AttributeError，ValueError 自然上抛——hasattr 行为同 CPython）
 static bool mv_getset(VM& vm, MemView* m, Str* name, Value* out) {
-  if (m->released)
+  if (mv_is_released(m))
     pyl_error(vm, EXC_VALUE, "operation forbidden on released memoryview object");
   if (str_eq(name, pyl_str_c(vm, "obj"))) { *out = m->owner; return true; }
   if (str_eq(name, pyl_str_c(vm, "nbytes"))) {
@@ -2570,12 +2576,12 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       if (oa->tt == T_MEMVIEW || ob->tt == T_MEMVIEW) {
         if (oa->tt == T_MEMVIEW && ob->tt == T_MEMVIEW) {
           MemView* x = (MemView*)oa, * y = (MemView*)ob;
-          if (x->released || y->released) return a == b;  // 恒等（CPython 同）
+          if (mv_is_released(x) || mv_is_released(y)) return a == b;  // 恒等（CPython 同）
           return mv_eq_impl(vm, x, y);
         }
         MemView* x = oa->tt == T_MEMVIEW ? (MemView*)oa : (MemView*)ob;
         Value other = oa->tt == T_MEMVIEW ? b : a;
-        if (x->released) return false;
+        if (mv_is_released(x)) return false;
         // 视图只与 bytes/bytearray 按内容比较；其余类型回落反射（旧版未校验即按 ByteArray 解包 → 越界读/崩溃）
         if (v_is_byteslike(other)) return mv_eq_buffer(vm, x, other);
         return try_eq_one(b, a);
@@ -2592,7 +2598,7 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       return bytes_content_eq(a, b);  // 跨型已在上文 556 行处理，cmp 侧本就覆盖
     case T_MEMVIEW: {  // 视图×视图（released 恒等——CPython 同）
       MemView* x = (MemView*)oa, * y = (MemView*)ob;
-      if (x->released || y->released) return a == b;
+      if (mv_is_released(x) || mv_is_released(y)) return a == b;
       return mv_eq_impl(vm, x, y);
     }
     case T_RANGE: {
@@ -4238,7 +4244,7 @@ bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out) {
     }
     case T_MEMVIEW: {
       MemView* m = (MemView*)o;
-      if (m->released || m->ndim != 1) return false;
+      if (mv_is_released(m) || m->ndim != 1) return false;
       if (!v_as_int64(vm, key, &idx)) return false;
       int64_t n = mv_shape(m)[0];
       if (idx < 0) idx += n;

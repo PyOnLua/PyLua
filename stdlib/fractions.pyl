@@ -124,19 +124,21 @@ class Fraction(numbers.Rational):
                 raise TypeError("argument should be a string or a Rational instance")
         else:
             if isinstance(numerator, int):
-                n = numerator
+                a_n, a_d = numerator, 1
             elif isinstance(numerator, numbers.Rational):
-                n = numerator.numerator
+                a_n, a_d = numerator.numerator, numerator.denominator
             else:
                 raise TypeError("both arguments should be Rational instances")
             if isinstance(denominator, int):
-                d = denominator
+                b_n, b_d = denominator, 1
             elif isinstance(denominator, numbers.Rational):
-                d = denominator.denominator
+                b_n, b_d = denominator.numerator, denominator.denominator
             else:
                 raise TypeError("both arguments should be Rational instances")
-            if d == 0:
+            if b_n == 0:
                 raise ZeroDivisionError('Fraction(%s, 0)' % (numerator,))
+            n = a_n * b_d
+            d = a_d * b_n
         n, d = _normalize(n, d)
         self._n = n
         self._d = d

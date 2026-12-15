@@ -1879,7 +1879,7 @@ static Value bytes_ctor(VM& vm, bool mut, uint32_t args_base, Value a0, int narg
   if (v_is_memview(a0)) {
     // memoryview 轮：bytes/bytearray 对视图跨步也收——C 序拉平拷贝
     MemView* mv = (MemView*)v_ptr(a0);
-    if (mv->released)
+    if (mv_is_released(mv))
       pyl_error(vm, EXC_VALUE, "operation forbidden on released memoryview object");
     uint32_t n = mv->len * mv->itemsize;
     if (mv->contig & 1) {
@@ -1962,7 +1962,7 @@ static Value mv_ctor(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     pyl_error(vm, EXC_TYPE, "memoryview() missing required argument 'object' (pos 1)");
   if (v_is_memview(a0)) {
     MemView* src = (MemView*)v_ptr(a0);
-    if (src->released)
+    if (mv_is_released(src))
       pyl_error(vm, EXC_VALUE, "operation forbidden on released memoryview object");
     MemView* m = (MemView*)gc_alloc(vm, T_MEMVIEW,
                                     sizeof(MemView) + 2 * sizeof(int64_t) * src->ndim);
@@ -5838,10 +5838,11 @@ static void print_exc_chain(VM& vm, Value exc, const char* final_frames, int dep
     fprintf(vm.errout, "\n%s\n\n", sep);
   }
   fprintf(vm.errout, "Traceback (most recent call last):\n");
+  const Value ev2 = pe.get();  // H-54：递归打印/用户回调后 exc 可能已搬迁，须从根槽重取
   if (final_frames) {
     fputs(final_frames, vm.errout);
-  } else if (v_is_ptr(exc) && v_ptr(exc)->tt == T_INSTANCE) {
-    Instance* in2 = (Instance*)v_ptr(exc);  // 递归打印期间 exc 可能搬迁：重取
+  } else if (v_is_ptr(ev2) && v_ptr(ev2)->tt == T_INSTANCE) {
+    Instance* in2 = (Instance*)v_ptr(ev2);
     Value tbv;
     if (in2->attrs && dict_get_str_internal(vm, in2->attrs, pyl_rstr(vm, RID_TRACEBACK), &tbv) &&
         v_is_ptr(tbv) && v_ptr(tbv)->tt == T_STR) {
@@ -5849,8 +5850,9 @@ static void print_exc_chain(VM& vm, Value exc, const char* final_frames, int dep
       fwrite(s->data, 1, s->len, vm.errout);
     }
   }
-  Str* msg = pyl_strvalue(vm, exc);
-  fprintf(vm.errout, "%s: %s\n", pyl_type_name(vm, exc), msg ? msg->data : "");
+  const Value ev3 = pe.get();
+  Str* msg = pyl_strvalue(vm, ev3);
+  fprintf(vm.errout, "%s: %s\n", pyl_type_name(vm, pe.get()), msg ? msg->data : "");
 }
 
 struct PrintExcArgs { Value exc; const char* frames; };

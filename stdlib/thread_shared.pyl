@@ -109,12 +109,11 @@ class Slot:
         if not self._done:
             try:
                 if self._state == 2:
-                    self.block.release(self.token)
+                    self.release()
                 else:
-                    self.block.abort(self.token)
+                    self.abort()
             except Exception:
-                pass
-            self._done = True
+                self._finish()
 
 
 def reserve_slot(q, timeout=None):

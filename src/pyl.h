@@ -453,6 +453,17 @@ struct MemView {
 };
 inline int64_t* mv_shape(MemView* m) { return (int64_t*)((char*)m + sizeof(MemView)); }
 inline int64_t* mv_strides(MemView* m) { return (int64_t*)((char*)m + sizeof(MemView)) + m->ndim; }
+// H-37：共享队列槽视图的派生视图沿 owner 链指向父视图；父视图 release 后整条链失效。
+inline bool mv_is_released(MemView* m) {
+  while (m) {
+    if (m->released) return true;
+    if (v_is_ptr(m->owner) && v_ptr(m->owner)->tt == T_MEMVIEW)
+      m = (MemView*)v_ptr(m->owner);
+    else
+      return false;
+  }
+  return false;
+}
 // threads 模块：句柄式 GC 对象
 struct Channel { GCObject h; int32_t cid; };
 struct ThreadH { GCObject h; int32_t tid; };

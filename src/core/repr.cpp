@@ -250,7 +250,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     }
     case T_MEMVIEW: {
       MemView* mv = (MemView*)o;
-      return mv->released
+      return mv_is_released(mv)
                  ? pyl_str_fmt(vm, "<released memory at 0x%llx>", (unsigned long long)(uintptr_t)o)
                  : pyl_str_fmt(vm, "<memory at 0x%llx>", (unsigned long long)(uintptr_t)o);
     }

@@ -216,6 +216,8 @@ Value dec_from_cstr_exact(VM& vm, const char* s) {
     pyl_error(vm, EXC_VALUE, "Invalid literal for Decimal: '%s'", stripped.c_str());
   if (status & MPD_Malloc_error)
     pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
+  // H-39：巨指数/越界不是静默 NaN——按 decimal 信号置 flag/默认陷阱 raise InvalidOperation。
+  if (status & MPD_Invalid_operation) dec_signal_check(vm, nullptr, status);
   hold.p = nullptr;  // 所有权移交 dec_wrap（其内部另有 RAII 兜底）
   return dec_wrap(vm, m);
 }
@@ -700,37 +702,31 @@ uint64_t dec_hash(VM& vm, Decimal* dec) {
     }
     return dec_hash_int_spec(p.digits, p.exp10, p.neg);
   }
+  // H-36：若该 Decimal 的值恰等于某个 double 的精确十进制展开（Decimal(float) 等），
+  // 用正确舍入的十进制→double 反查并直接走引擎 float 哈希，保证 d==f ⇒ hash 相等。
+  {
+    std::string lit;
+    lit.reserve(p.digits.size() + 32);
+    if (p.neg) lit.push_back('-');
+    lit += p.digits;
+    lit.push_back('e');
+    lit += std::to_string((long long)p.exp10);
+    double dv = 0.0;
+    if (str_to_double_l10n(lit.c_str(), &dv) && dv != 0.0 && dv == dv &&
+        dv != HUGE_VAL && dv != -HUGE_VAL) {
+      Value back = dec_from_double_exact(vm, dv);
+      PinGuard pback(vm, back);
+      if (v_is_decimal(pback.get())) {
+        uint32_t st = 0;
+        int cr = mpd_qcmp(dec_ptr(pback.get()), d, &st);
+        if (cr == 0) return pyl_hash(vm, v_dblv(dv));
+      }
+    }
+  }
   int64_t k = -p.exp10;
   std::string digs = p.digits;
   CxxGuard<std::string> gdigs(vm, &digs);
   while (k > 0 && digs.size() > 1 && digs.back() == '0') { digs.pop_back(); k--; }
-  {
-    int64_t k2 = k;
-    std::string d2 = digs;
-    CxxGuard<std::string> gd2(vm, &d2);
-    while (d2.size() > 308 && k2 > 0) { d2.pop_back(); k2--; }
-    if (d2.size() <= 308) {
-      DecParsed q2 = p;
-      CxxGuard<std::string> gq2(vm, &q2.digits);
-      q2.digits = d2;
-      BigInt* num = dec_bi_from_parsed(vm, q2, true);
-      Rooted<BigInt*> rn(vm, num);
-      double dn = bi_to_double(vm, num);
-      double dv = k2 <= 308 ? dn / pow(10.0, (double)k2) : dn * pow(10.0, (double)(-k2));
-      if (dv != 0.0 && dv == dv && dv != HUGE_VAL && dv != -HUGE_VAL) {
-        Value back = dec_from_double_exact(vm, dv);
-        uint32_t st = 0;
-        int cr = mpd_qcmp(dec_ptr(back), d, &st);
-        if (cr == 0) {  // 与 float 哈希一致（object.cpp pyl_hash T_DOUBLE 分支同式）
-          double dd = dv;
-          if (dd == 0.0) dd = 0.0;
-          if (fabs(dd) < 4e18 && dd == (double)(int64_t)dd)
-            return dec_mix64((uint64_t)(int64_t)dd);
-          return dec_mix64(__builtin_bit_cast(uint64_t, dd) & ~0x8000000000000000ull);
-        }
-      }
-    }
-  }
   uint64_t h = 1469598103934665603ull ^ (uint64_t)(p.neg ? 1 : 0);
   for (size_t i = 0; i < digs.size(); i++) {
     h ^= (uint8_t)digs[i];

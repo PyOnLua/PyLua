@@ -930,6 +930,8 @@ class Mock:
     @side_effect.setter
     def side_effect(self, value):
         self._mock_side_effect = value
+        self._mock_side_effect_iter = None
+        self._mock_side_effect_src = None
 
     def __call__(self, *args, **kwargs):
         self.called = True
@@ -951,8 +953,19 @@ class Mock:
         if se is not None:
             if isinstance(se, BaseException):
                 raise se
+            if isinstance(se, type) and issubclass(se, BaseException):
+                raise se(*args, **kwargs)
             if callable(se):
                 r = se(*args, **kwargs)
+                if r is not _DEFAULT:
+                    return r
+            else:
+                it = getattr(self, '_mock_side_effect_iter', None)
+                if it is None or getattr(self, '_mock_side_effect_src', None) is not se:
+                    it = iter(se)
+                    self._mock_side_effect_iter = it
+                    self._mock_side_effect_src = se
+                r = next(it)
                 if r is not _DEFAULT:
                     return r
         return self.return_value
@@ -1079,8 +1092,25 @@ class _Patch:
 
 def _resolve(target):
     import importlib
-    modname, attr = target.rsplit('.', 1)
-    return importlib.import_module(modname), attr
+    parts = target.split('.')
+    if len(parts) < 2:
+        raise ValueError('target must be a dotted path: %r' % (target,))
+    mod = None
+    split = 0
+    for i in range(len(parts) - 1, 0, -1):
+        try:
+            mod = importlib.import_module('.'.join(parts[:i]))
+            split = i
+            break
+        except ImportError:
+            continue
+    if mod is None:
+        mod = importlib.import_module(parts[0])
+        split = 1
+    obj = mod
+    for p in parts[split:-1]:
+        obj = getattr(obj, p)
+    return obj, parts[-1]
 
 
 def patch(target, new=_DEFAULT, **kwargs):

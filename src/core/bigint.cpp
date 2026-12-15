@@ -444,6 +444,12 @@ Bytes* bi_mag_bytes(VM& vm, BigInt* b) {
 // 肢容量按 8n/29+2（1e9 的位宽 < 30）留足；不规范化负号（调用方按需置）。
 BigInt* bi_from_mag_bytes(VM& vm, const uint8_t* p, uint32_t n, bool little) {
   if (n == 0) return bi_alloc(vm, 0, false);
+  // H-38：逐字节乘 256 是 O(n²)；超预算直接报错，防超大 bytes 把线程挂死。
+  {
+    uint64_t limbs = ((uint64_t)n * 8) / 29 + 2;
+    if ((uint64_t)n > 1 && (uint64_t)n * limbs / 2 > BI_CONV_OPS_MAX)
+      bi_conv_too_big(vm);
+  }
   uint64_t cap64 = ((uint64_t)n * 8) / 29 + 2;
   if (cap64 > 0xFFFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "int too large");
   uint32_t cap = (uint32_t)cap64;
@@ -473,6 +479,12 @@ BigInt* bi_from_mag_bytes(VM& vm, const uint8_t* p, uint32_t n, bool little) {
 bool bi_fill_be(VM& vm, BigInt* b, uint8_t* out, uint32_t length) {
   memset(out, 0, length);
   if (b->len == 0) return true;
+  // H-38：逐字节除法 O(bytes×limbs)；按实际需要处理的字节数做预算（尾零填充提前返回）。
+  {
+    uint64_t need_bytes = (uint64_t)b->len * 30 / 8 + 1;
+    uint64_t loops = length < need_bytes ? (uint64_t)length : need_bytes;
+    if (loops * (uint64_t)b->len > BI_CONV_OPS_MAX) bi_conv_too_big(vm);
+  }
   std::vector<uint32_t> mag(b->limbs, b->limbs + b->len);
   CxxGuard<std::vector<uint32_t>> gm(vm, &mag);
   for (uint32_t k = 0; k < length; k++) {

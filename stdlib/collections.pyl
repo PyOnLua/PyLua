@@ -341,8 +341,17 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
         return out
 
     def __init__(self, *vals, **kw):
-        for f, v in zip(fl, _gather(vals, kw)):
-            setattr(self, f, v)
+        _gather(vals, kw)  # 校验参数；字段值存于 tuple 载荷
+    def __setattr__(self, name, value):
+        cls = type(self)
+        if name in cls._fields or cls.__dict__.get('_namedtuple_strict', False):
+            raise AttributeError("can't set attribute")
+        object.__setattr__(self, name, value)
+    def __delattr__(self, name):
+        cls = type(self)
+        if name in cls._fields or cls.__dict__.get('_namedtuple_strict', False):
+            raise AttributeError("can't delete attribute")
+        object.__delattr__(self, name)
     def __repr__(self):
         parts = []
         for f in fl:
@@ -387,6 +396,8 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
     for i in range(len(fl) - ndef, len(fl)):
         field_defaults[fl[i]] = defaults[i - (len(fl) - ndef)]
     ns = {'__init__': __init__, '__new__': __new__, '__repr__': __repr__, '__eq__': __eq__,
+          '__hash__': tuple.__hash__, '__setattr__': __setattr__, '__delattr__': __delattr__,
+          '__slots__': (), '_namedtuple_strict': True,
           '_fields': tuple(fl), '_asdict': _asdict,
           '_field_defaults': field_defaults,
           '__match_args__': tuple(fl),
@@ -395,6 +406,8 @@ def namedtuple(name, fields, *, rename=False, defaults=None, module=None):
           '_replace': _replace,
           '__replace__': _replace,
           '_make': classmethod(lambda cls, it: cls(*list(it)))}
+    for _i, _f in enumerate(fl):
+        ns[_f] = property((lambda idx: (lambda self: tuple.__getitem__(self, idx)))(_i))
     if module is not None:
         ns['__module__'] = module
     return __create_class__(name, (tuple,), ns)

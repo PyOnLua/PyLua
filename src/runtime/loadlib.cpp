@@ -999,7 +999,7 @@ static const void* x_bytes_data(pyl_vm* v, pyl_value val, size_t* n) {
     // memoryview 轮：视图同收。
     if (v_is_memview(x)) {
       MemView* m = (MemView*)v_ptr(x);
-      if (m->released || !(m->contig & 1)) return nullptr;  // 契约：出错返回 nullptr，不得让异常从插件 C 帧展开（C 帧无 EH 表）
+      if (mv_is_released(m) || !(m->contig & 1)) return nullptr;  // 契约：出错返回 nullptr，不得让异常从插件 C 帧展开（C 帧无 EH 表）
       const uint8_t* p = nullptr;  // R12
       uint32_t ln;
       if (!pyl_buffer_view(vm, x, &p, &ln)) return nullptr;

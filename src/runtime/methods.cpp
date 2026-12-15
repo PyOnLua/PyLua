@@ -1968,7 +1968,12 @@ static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   mv_check_live(vm, m);
   // 建结果视图（ndim 可能变——内联构造，不用 mv_derive）
   MemView* r = (MemView*)gc_alloc(vm, T_MEMVIEW, sizeof(MemView) + 2 * sizeof(int64_t) * ndim);
-  r->owner = m->owner;
+  // H-37：Queue 槽视图派生链指向父视图（父 release 后整链失效）
+  bool chain = v_is_ptr(m->owner) &&
+               (v_ptr(m->owner)->tt == T_MEMVIEW ||
+                (v_ptr(m->owner)->tt == T_SHARED &&
+                 ((SharedObj*)v_ptr(m->owner))->kind == SHARED_KIND_QUEUE));
+  r->owner = chain ? v_ptrv(m) : m->owner;
   // OLD 视图出生（GCS_SWEEP/禁搬窗）→ 幼年 owner 须入记忆集（审计-11 C2）
   gc_barrier(vm, (GCObject*)r, r->owner);
   r->data = m->data;

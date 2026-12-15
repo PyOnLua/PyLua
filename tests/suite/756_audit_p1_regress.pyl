@@ -1,0 +1,218 @@
+# 756 — 审核-15 P1 回归：
+#   H-36 Decimal-float 哈希一致 / H-37 队列槽视图失效 / H-38 int bytes 预算
+#   H-39 Decimal 巨指数异常 / H-40 __set_name__ 名字保活 / H-46..H-52 stdlib 核心
+#   H-54 traceback 打印期间异常对象搬迁
+import gc
+import sys
+import abc
+import collections
+import dataclasses
+import fractions
+import thread_shared as ts
+import types
+import typing
+import unittest
+from decimal import Decimal, InvalidOperation
+from typing import Generic, Protocol, TypeVar
+
+# ---- H-36 ----
+ok_h36 = True
+for f in [1e-300, 1e-100, 1e-40, 2.0 ** -100, 5e-324, 0.5, 1.5, 1e15, 1e20]:
+    d = Decimal(f)
+    if not (d == f and hash(d) == hash(f) and {f: 'v'}.get(d) == 'v'):
+        ok_h36 = False
+print('h36', ok_h36)
+assert ok_h36
+
+# ---- H-39 ----
+try:
+    Decimal('1E+99999999999999999999')
+    huge_ok = False
+except InvalidOperation:
+    huge_ok = True
+print('h39', huge_ok)
+assert huge_ok
+
+# ---- H-38 ----
+try:
+    int.from_bytes(b'\x01' * 70000, 'big')
+    fb_ok = False
+except OverflowError:
+    fb_ok = True
+try:
+    ((1 << (8 * 70000)) - 1).to_bytes(70000, 'big')
+    tb_ok = False
+except OverflowError:
+    tb_ok = True
+print('h38', fb_ok, tb_ok)
+assert fb_ok and tb_ok
+
+# ---- H-37 ----
+q = ts.queue(2, 8)
+s = ts.reserve_slot(q)
+v = s.view()
+v[:4] = b'ABCD'
+sub = v[:4]
+s.abort()
+bad = 0
+for obj in (v, sub):
+    try:
+        obj[0]
+    except ValueError:
+        bad += 1
+assert bad == 2
+
+q2 = ts.queue(2, 8)
+s2 = ts.reserve_slot(q2)
+s2.view()[:4] = b'1234'
+s2.commit(4)
+a = ts.acquire_slot(q2)
+av = a.view()
+asub = av[:8]
+a.release()
+try:
+    asub[0]
+    rel_ok = False
+except ValueError:
+    rel_ok = True
+assert rel_ok
+
+q3 = ts.queue(1, 8)
+s3 = ts.reserve_slot(q3)
+v3 = s3.view()
+v3[:2] = b'HI'
+del s3
+gc.collect()
+try:
+    v3[0]
+    del_ok = False
+except ValueError:
+    del_ok = True
+print('h37', bad == 2, rel_ok, del_ok)
+assert del_ok
+
+# ---- H-40 ----
+seen = []
+junk = []
+
+
+class D:
+    def __set_name__(self, owner, name):
+        seen.append(name)
+        if name == 'key A #':
+            delattr(owner, 'key B #')
+            delattr(owner, 'key C #')
+            for i in range(200):
+                junk.append('x' * 16 + str(i))
+            gc.collect()
+
+
+C = type('C', (), {'key A #': D(), 'key B #': D(), 'key C #': D()})
+print('h40', sorted(seen) == ['key A #', 'key B #', 'key C #'])
+assert sorted(seen) == ['key A #', 'key B #', 'key C #']
+
+# ---- H-46 ----
+T = TypeVar('T')
+
+
+class GA(abc.ABC, Generic[T]):
+    pass
+
+
+class GP(Protocol[T]):
+    pass
+
+
+h46 = len(GA.__parameters__) == 1 and len(GP.__parameters__) == 1
+_ = GP[int]
+print('h46', h46)
+assert h46
+
+# ---- H-47 ----
+class EqOnly:
+    def __eq__(self, other):
+        return False
+
+
+try:
+    hash(EqOnly())
+    eq_unhash = False
+except TypeError:
+    eq_unhash = True
+unhash = eq_unhash
+for obj in [collections.deque([1]), collections.Counter(), collections.ChainMap(),
+            types.SimpleNamespace()]:
+    try:
+        hash(obj)
+        unhash = False
+    except TypeError:
+        pass
+P = collections.namedtuple('P', 'a b')
+p = P(1, 2)
+h47 = unhash and hash(p) == hash((1, 2))
+print('h47', h47)
+assert h47
+
+# ---- H-48 ----
+f48 = (str(fractions.Fraction(2, fractions.Fraction(3, 4))) == '8/3' and
+       str(fractions.Fraction(fractions.Fraction(1, 2),
+                              fractions.Fraction(3, 2))) == '1/3')
+print('h48', f48)
+assert f48
+
+# ---- H-49 ----
+imm = 0
+for act in ('set', 'new'):
+    try:
+        if act == 'set':
+            p.a = 9
+        else:
+            p.z = 1
+    except AttributeError:
+        imm += 1
+h49 = imm == 2 and (p.a, p.b) == (1, 2) and p == (1, 2) and hash(p) == hash((1, 2))
+print('h49', h49)
+assert h49
+
+
+# ---- H-50 ----
+@dataclasses.dataclass
+class DC:
+    x: int
+
+    def __post_init__(self):
+        self.x = self.x * 2
+
+
+print('h50', DC(3).x)
+assert DC(3).x == 6
+
+# ---- H-51 ----
+m = unittest.mock.Mock(side_effect=[1, 2])
+s51 = (m(), m()) == (1, 2)
+m2 = unittest.mock.Mock(side_effect=ValueError)
+try:
+    m2()
+    e51 = False
+except ValueError:
+    e51 = True
+print('h51', s51, e51)
+assert s51 and e51
+
+
+# ---- H-52 ----
+with unittest.mock.patch('fractions.Fraction.from_float', return_value=123):
+    r52 = fractions.Fraction.from_float(1.5)
+print('h52', r52)
+assert r52 == 123
+
+# ---- H-54：异常对象在 __str__ 内搬迁后 traceback 打印仍正确 ----
+import os
+import subprocess
+child = os.path.join(os.path.dirname(__file__), 'pyl_756_h54_child.py')
+r = subprocess.run([sys.executable, child], capture_output=True)
+err = r.stderr
+h54 = r.returncode != 0 and 'Weird: moved' in err and "KeyError: 'inner'" in err
+print('h54', h54)
+assert h54
+print('756 done')
