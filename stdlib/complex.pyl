@@ -180,6 +180,21 @@ class complex:
                 self._re = c._re
                 self._im = c._im
                 return
+            ff = getattr(real, '__float__', None)
+            if ff is not None:
+                v = ff()
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    raise TypeError("__float__ returned non-float (type " +
+                                    type(v).__name__ + ")")
+                self._re = float(v)
+                self._im = 0.0
+                return
+            try:
+                self._re = float(real)  # Decimal 等原生数值类型（情态同 __float__）
+                self._im = 0.0
+                return
+            except (TypeError, ValueError):
+                pass
             raise TypeError("complex() first argument must be a string or a number, not '" +
                             type(real).__name__ + "'")
         if isinstance(real, str):
@@ -345,10 +360,34 @@ def _coerce(x):
 
 
 def _real_operand(x, which):
+    if isinstance(x, str):
+        raise TypeError("complex() argument '" + which +
+                        "' must be a real number, not 'str'")
     if isinstance(x, complex):
         return x._re, x._im, True
     if isinstance(x, (int, float)):
         return float(x), 0.0, False
+    f = getattr(x, '__float__', None)
+    if f is None:
+        f = getattr(x, '__complex__', None)
+        if f is not None:
+            c = f()
+            if not isinstance(c, complex):
+                raise TypeError("__complex__ returned non-complex (type " +
+                                type(c).__name__ + ")")
+            if c._im != 0.0:
+                raise TypeError("complex() argument '" + which +
+                                "' must be a real number, not '" + type(x).__name__ + "'")
+            return c._re, 0.0, False
+    if f is not None:
+        v = f()
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise TypeError("__float__ returned non-float (type " + type(v).__name__ + ")")
+        return float(v), 0.0, False
+    try:
+        return float(x), 0.0, False  # Decimal 等原生数值
+    except (TypeError, ValueError):
+        pass
     raise TypeError("complex() argument '" + which +
                     "' must be a real number, not '" + type(x).__name__ + "'")
 

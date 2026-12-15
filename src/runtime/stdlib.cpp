@@ -2505,9 +2505,44 @@ static Value tm_seq(VM& vm, const struct tm* t) {
   return v_ptrv(pyl_new_tuple(vm, a, 9));
 }
 // 线程安全的时间拆分：localtime/gmtime 返回进程级静态缓冲，threads 模块下各线程并发调用会互踩
+#ifdef _WIN32
+// Windows CRT localtime_s/gmtime_s 拒收负 timestamp；按 CPython _PyTime_windows_filetime
+// 走 FILETIME（1601 起 100ns）→ SYSTEMTIME → 本地时区规则，支持 1970 前历史日期。
+static bool tm_split_windows_neg(time_t tt, bool local, struct tm* out) {
+  const ULONGLONG SECS_BETWEEN_EPOCHS = 11644473600ULL;
+  if (tt < -(time_t)SECS_BETWEEN_EPOCHS) return false;
+  ULONGLONG ticks = ((ULONGLONG)tt + SECS_BETWEEN_EPOCHS) * 10000000ULL;
+  FILETIME ft;
+  ft.dwLowDateTime = (DWORD)ticks;
+  ft.dwHighDateTime = (DWORD)(ticks >> 32);
+  SYSTEMTIME sutc, sres;
+  if (!FileTimeToSystemTime(&ft, &sutc)) return false;
+  if (local) {
+    if (!SystemTimeToTzSpecificLocalTime(nullptr, &sutc, &sres)) return false;
+  } else {
+    sres = sutc;
+  }
+  static const int cum[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+  int y = sres.wYear;
+  bool leap = (y % 4 == 0) && ((y % 100 != 0) || (y % 400 == 0));
+  int yday = cum[sres.wMonth - 1] + (int)sres.wDay;
+  if (leap && sres.wMonth > 2) yday++;
+  out->tm_year = (int)sres.wYear - 1900;
+  out->tm_mon = (int)sres.wMonth - 1;
+  out->tm_mday = (int)sres.wDay;
+  out->tm_hour = (int)sres.wHour;
+  out->tm_min = (int)sres.wMinute;
+  out->tm_sec = (int)sres.wSecond;
+  out->tm_wday = (int)sres.wDayOfWeek;
+  out->tm_yday = yday - 1;  // CRT tm_yday 为 0 基（tm_seq 再 +1 成 struct_time 口径）
+  out->tm_isdst = local ? -1 : 0;
+  return true;
+}
+#endif
 static bool tm_split(time_t tt, bool local, struct tm* out) {
 #ifdef _WIN32
-  return local ? localtime_s(out, &tt) == 0 : gmtime_s(out, &tt) == 0;
+  if (tt >= 0) return local ? localtime_s(out, &tt) == 0 : gmtime_s(out, &tt) == 0;
+  return tm_split_windows_neg(tt, local, out);
 #else
   return local ? localtime_r(&tt, out) != nullptr : gmtime_r(&tt, out) != nullptr;
 #endif

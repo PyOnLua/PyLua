@@ -1,0 +1,73 @@
+# 776 — 审核-15 MEDIUM：datetime 只读属性/负时间戳本地时间、cmath 溢出/rect/acosh/isclose、
+# complex __float__/Decimal/函数式解析。
+import time
+import datetime
+import cmath
+from decimal import Decimal
+from fractions import Fraction
+try:
+    import complex as _cm
+    C = _cm.complex
+except ImportError:
+    C = complex
+
+lt = time.localtime(-1)
+gt = time.gmtime(-1)
+dneg = datetime.datetime.fromtimestamp(-1)
+print('neg-time', lt.tm_year in (1969, 1970), gt.tm_year, gt.tm_mon, gt.tm_mday,
+      (dneg.year, dneg.month, dneg.day, dneg.hour, dneg.minute, dneg.second) ==
+      (lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec))
+
+d = datetime.date(2020, 1, 2)
+t = datetime.time(1, 2, 3)
+dt = datetime.datetime(2020, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+errs = []
+for o, a in ((d, 'year'), (d, 'month'), (d, 'day'), (t, 'hour'), (t, 'tzinfo'),
+             (dt, 'year'), (dt, 'minute'), (dt, 'tzinfo'), (dt, 'fold')):
+    try:
+        setattr(o, a, 9)
+        errs.append('NOERR')
+    except AttributeError:
+        errs.append('AE')
+print('immutable', errs == ['AE'] * 9)
+h = hash(dt)
+try:
+    dt.year = 1999
+except AttributeError:
+    pass
+print('hash-stable', hash(dt) == h, dt.year == 2020)
+
+print('complex-parse', C('1_000+2_000j'), C('1_0.5'))
+print('complex-conv', C(Decimal('1.5')), C(Fraction(1, 2)),
+      C(Decimal('1.5'), Decimal('2.5')))
+
+class F:
+    def __float__(self):
+        return 2.5
+
+class Cc:
+    def __complex__(self):
+        return C(3, 4)
+
+print('complex-dunder', C(F()), C(Cc()))
+
+def cerr(fn):
+    try:
+        fn()
+        return 'ok'
+    except Exception as e:
+        return type(e).__name__
+
+print('cmath-overflow', cerr(lambda: cmath.cosh(1000)),
+      cerr(lambda: cmath.sinh(1000)), cerr(lambda: cmath.exp(1000)),
+      cerr(lambda: cmath.log(2, 1)), cerr(lambda: cmath.rect(1, float('inf'))))
+print('cmath-rect', cmath.rect(float('inf'), 0), cmath.rect(-float('inf'), 0),
+      cmath.rect(float('nan'), 0), cmath.rect(float('inf'), 1),
+      cmath.rect(0, float('inf')))
+print('cmath-isclose', cmath.isclose(C(float('nan'), 0), C(float('nan'), 0)),
+      cmath.isclose(C(float('inf'), 0), C(float('inf'), 0)),
+      cmath.isclose(C(float('inf'), 0), C(-float('inf'), 0)),
+      cmath.isclose(C(1, 1), C(1.000000001, 1)),
+      cerr(lambda: cmath.isclose(1, 1, rel_tol=-1)))
+print('cmath-acosh', cmath.acosh(0.5), cmath.acosh(2))
+print('776 done')

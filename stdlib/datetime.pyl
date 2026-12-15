@@ -505,9 +505,18 @@ class date:
     """公历日期（CPython date 子集/同形）。"""
     def __init__(self, year, month, day):
         _check_date(year, month, day)
-        self.year = year
-        self.month = month
-        self.day = day
+        self._year = year
+        self._month = month
+        self._day = day
+    @property
+    def year(self):
+        return self._year
+    @property
+    def month(self):
+        return self._month
+    @property
+    def day(self):
+        return self._day
     @classmethod
     def today(cls):
         return cls.fromtimestamp(_time.time())
@@ -614,12 +623,30 @@ class time:
         _check_tz(tzinfo)
         if fold != 0 and fold != 1:
             raise ValueError('fold must be either 0 or 1')
-        self.hour = hour
-        self.minute = minute
-        self.second = second
-        self.microsecond = microsecond
-        self.tzinfo = tzinfo
-        self.fold = fold
+        self._hour = hour
+        self._minute = minute
+        self._second = second
+        self._microsecond = microsecond
+        self._tzinfo = tzinfo
+        self._fold = fold
+    @property
+    def hour(self):
+        return self._hour
+    @property
+    def minute(self):
+        return self._minute
+    @property
+    def second(self):
+        return self._second
+    @property
+    def microsecond(self):
+        return self._microsecond
+    @property
+    def tzinfo(self):
+        return self._tzinfo
+    @property
+    def fold(self):
+        return self._fold
     @classmethod
     def fromisoformat(cls, s):
         if not isinstance(s, str):
@@ -720,12 +747,30 @@ class datetime(date):
         _check_tz(tzinfo)
         if fold != 0 and fold != 1:
             raise ValueError('fold must be either 0 or 1')
-        self.hour = hour
-        self.minute = minute
-        self.second = second
-        self.microsecond = microsecond
-        self.tzinfo = tzinfo
-        self.fold = fold
+        self._hour = hour
+        self._minute = minute
+        self._second = second
+        self._microsecond = microsecond
+        self._tzinfo = tzinfo
+        self._fold = fold
+    @property
+    def hour(self):
+        return self._hour
+    @property
+    def minute(self):
+        return self._minute
+    @property
+    def second(self):
+        return self._second
+    @property
+    def microsecond(self):
+        return self._microsecond
+    @property
+    def tzinfo(self):
+        return self._tzinfo
+    @property
+    def fold(self):
+        return self._fold
     # ---------- 换算核心 ----------
     def _total_us(self):
         days = _days_from_civil(self.year, self.month, self.day)
@@ -772,14 +817,6 @@ class datetime(date):
             whole = whole - 1
             mus = mus + 1000000
         if tz is None:
-            if whole < 0:
-                lt0 = _time.localtime(0)
-                off = ((_days_from_civil(lt0['year'], lt0['month'], lt0['day'])
-                        - _days_from_civil(1970, 1, 1)) * 86400
-                       + lt0['hour'] * 3600 + lt0['minute'] * 60 + lt0['second'])
-                days, rem = divmod(whole + off, 86400)
-                y, mo, d = _civil_from_days(days)
-                return cls(y, mo, d, rem // 3600, (rem // 60) % 60, rem % 60, mus, None)
             lt = _time.localtime(whole)
             return cls(lt['year'], lt['month'], lt['day'], lt['hour'],
                        lt['minute'], lt['second'], mus, None)

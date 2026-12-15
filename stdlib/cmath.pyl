@@ -7,6 +7,7 @@
 # ============================================================================
 import _complex as _k
 import complex as _cmod
+import math as _math
 
 _C = _cmod.complex
 
@@ -42,8 +43,20 @@ def _isfinite(x):
     return x == x and x != inf and x != -inf
 
 
+def _is_nan(x):
+    return x != x
+
+
+def _is_inf(x):
+    return x == inf or x == -inf
+
+
 def _expc(c):
-    return _mk(_k.exp(c.real, c.imag))
+    r = _k.exp(c.real, c.imag)
+    if ((r[0] == inf or r[0] == -inf or r[1] == inf or r[1] == -inf) and
+            _isfinite(c.real) and _isfinite(c.imag)):
+        raise OverflowError("math range error")
+    return _mk(r)
 
 
 def exp(z):
@@ -62,7 +75,10 @@ def log(z, base=None):
     r = _mk(_k.log(c.real, c.imag))
     if base is None:
         return r
-    return r / log(base)
+    b = _c(base)
+    if b.real == 1.0 and b.imag == 0.0:
+        raise ValueError("math domain error")
+    return r / log(b)
 
 
 def log10(z):
@@ -85,8 +101,41 @@ def polar(z):
 
 
 def rect(r, phi):
-    e2 = _expc(_C(0.0, float(phi)))
-    return _C(r * e2.real, r * e2.imag)
+    r = float(r)
+    phi = float(phi)
+    if not _isfinite(r) or not _isfinite(phi):
+        # CPython cmath_rect_impl 特殊值表语义
+        if _is_inf(r) and _isfinite(phi):
+            if phi != 0.0:
+                cs = _math.cos(phi)
+                sn = _math.sin(phi)
+                if r > 0:
+                    re = _math.copysign(inf, cs)
+                    im = _math.copysign(inf, sn)
+                else:
+                    re = -_math.copysign(inf, cs)
+                    im = -_math.copysign(inf, sn)
+                return _C(re, im)
+            return _C(r, _math.copysign(0.0, r) * (1.0 if phi >= 0.0 else -1.0))
+        if _is_inf(phi):
+            if r == 0.0:
+                return _C(0.0, 0.0)
+            if _is_nan(r):
+                return _C(nan, nan)
+            raise ValueError("math domain error")
+        if _is_nan(r):
+            if phi == 0.0:
+                return _C(nan, phi)
+            return _C(nan, nan)
+        # phi is NaN
+        if r == 0.0:
+            return _C(0.0, 0.0)
+        if _is_inf(r):
+            return _C(inf, nan)
+        return _C(nan, nan)
+    if phi == 0.0:
+        return _C(r, r * phi)
+    return _C(r * _math.cos(phi), r * _math.sin(phi))
 
 
 def _pos_zero(x):
@@ -184,7 +233,13 @@ def atan(z):
 
 def acosh(z):
     c = _c(z)
-    return log(c + sqrt(c + _C(1.0, 0.0)) * sqrt(c - _C(1.0, 0.0)))
+    if abs(c.real) > 1e308 or abs(c.imag) > 1e308:
+        return _C(_math.log(_math.hypot(c.real / 2.0, c.imag / 2.0)) + _LN2 * 2.0,
+                  _math.atan2(c.imag, c.real))
+    s1 = sqrt(_C(c.real - 1.0, c.imag))
+    s2 = sqrt(_C(c.real + 1.0, c.imag))
+    return _C(_math.asinh(s1.real * s2.real + s1.imag * s2.imag),
+              2.0 * _math.atan2(s1.imag, s2.real))
 
 
 def asinh(z):
@@ -220,7 +275,13 @@ def isnan(z):
 
 
 def isclose(a, b, *, rel_tol=1e-09, abs_tol=0.0):
+    if rel_tol < 0.0 or abs_tol < 0.0 or rel_tol != rel_tol or abs_tol != abs_tol:
+        raise ValueError("tolerances must be non-negative")
     ca = _c(a)
     cb = _c(b)
+    if ca == cb:
+        return True
+    if not isfinite(ca) or not isfinite(cb):
+        return False
     d = abs(ca - cb)
     return (d <= rel_tol * abs(cb) or d <= rel_tol * abs(ca) or d <= abs_tol)

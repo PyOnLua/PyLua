@@ -1,0 +1,11 @@
+neg-time True 1969 12 31 True
+immutable True
+hash-stable True True
+complex-parse (1000+2000j) (10.5+0j)
+complex-conv (1.5+0j) (0.5+0j) (1.5+2.5j)
+complex-dunder (2.5+0j) (3+4j)
+cmath-overflow OverflowError OverflowError OverflowError ValueError ValueError
+cmath-rect (inf+0j) (-inf-0j) (nan+0j) (inf+infj) 0j
+cmath-isclose False True False True ValueError
+cmath-acosh 1.0471975511965979j (1.3169578969248166+0j)
+776 done
