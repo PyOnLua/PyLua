@@ -1791,8 +1791,7 @@ void gc_minor(VM& vm) {
   if (!g.del_str && !g.oom_pending) g.del_str = pyl_str_c(vm, "__del__");
   // Phase 2：Immix 复制式年轻代恢复搬迁；MoveFreeze/嵌套执行（原生回调重入）仍禁搬。
   const bool no_move = (g.move_freeze != 0) || (g.exec_depth > 1);
-  g.heap->collect_minor(false, no_move);
-  gc_bump_addr_epoch(vm);
+  if (g.heap->collect_minor(false, no_move)) gc_bump_addr_epoch(vm);
   gc_sync_stats(vm);
   // 增长基线随每次回收刷新（旧口径：grows 判据比较"上次回收后的存活量"）。
   g.live_bytes_last_major = g.total_bytes;

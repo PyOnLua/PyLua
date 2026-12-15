@@ -808,8 +808,8 @@ void Heap::safepoint() {
   if (threshold_hit || fill_hit) collect_minor(false);
 }
 
-void Heap::collect_minor(bool promote_all, bool no_move) {
-  if (in_gc_ || phase_ != Phase::Idle) return;
+bool Heap::collect_minor(bool promote_all, bool no_move) {
+  if (in_gc_ || phase_ != Phase::Idle) return false;
   assert_gc_allowed("collect_minor");
   if (InterruptSource::take()) raise_keyboard_interrupt();
 
@@ -906,6 +906,7 @@ void Heap::collect_minor(bool promote_all, bool no_move) {
   // 6) 终结回调必须在 GC 状态复位之后：回调是用户代码，可分配/触发 GC；
   // 若在 in_gc_/phase 未复位时抛出，GC 会永久卡死（后续回收全部跳过）。
   drain_finalizers();
+  return true;
 }
 
 void Heap::start_major(bool no_move) {

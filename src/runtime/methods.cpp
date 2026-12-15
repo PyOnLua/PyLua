@@ -4169,6 +4169,144 @@ static Value m_str_enable_side_table(VM& vm, uint32_t args_base, int nargs, Dict
   return pyl_str_pos_enable(vm, s) ? VAL_TRUE : VAL_FALSE;
 }
 
+// str.maketrans(x[, y[, z]]) / str.translate(table)：与 CPython 同口径的码点转换表。
+static uint32_t str_maketrans_key_cp(VM& vm, Value k) {
+  if (v_is_ptr(k) && v_ptr(k)->tt == T_STR) {
+    Str* s = (Str*)v_ptr(k);
+    if (pyl_str_cplen_vm(vm, s) != 1)
+      pyl_error(vm, EXC_VALUE, "character mapping key must be a single character");
+    const uint8_t* p = (const uint8_t*)s->data;
+    uint32_t adv = 1;
+    return pyl_utf8_get(p, s->len, &adv);
+  }
+  int64_t iv = 0;
+  if (!v_as_int64(vm, k, &iv) || iv < 0 || iv > 0x10FFFF)
+    pyl_error(vm, EXC_TYPE, "character mapping key must be an integer or a single character");
+  return (uint32_t)iv;
+}
+
+static Value m_str_maketrans(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  str_no_kw(vm, kw, "maketrans");
+  if (nargs < 1 || nargs > 3)
+    pyl_error(vm, EXC_TYPE, "maketrans expected 1 to 3 arguments, got %d", nargs);
+  Rooted<Dict*> out(vm, pyl_new_dict(vm));
+  if (nargs == 1) {
+    Value src = ARG(0);
+    if (!(v_is_ptr(src) && v_ptr(src)->tt == T_DICT))
+      pyl_error(vm, EXC_TYPE, "maketrans() argument must be a dict");
+    LocalPin psrc(vm, src);
+    Dict* d = (Dict*)v_ptr(psrc.get());
+    if (d->generic)
+      pyl_error(vm, EXC_TYPE, "maketrans() argument must be a dict");
+    for (uint32_t i = 0; i < d->esize; i++) {
+      Entry& e = d->entries[i];
+      if (e.k == VAL_UNDEF) continue;
+      uint32_t cp = str_maketrans_key_cp(vm, e.k);
+      Value vv = e.v;
+      if (v_is_ptr(vv) && v_ptr(vv)->tt == T_STR) {
+        // 字符串值保留（UTF-8 文本）
+      } else if (v_is_none(vv)) {
+        // 删除映射
+      } else if (!v_is_int_kind(vm, vv)) {
+        pyl_error(vm, EXC_TYPE, "character mapping must return integer, None or str");
+      }
+      dict_set(vm, out, pyl_int(vm, (int64_t)cp), vv);
+    }
+    return v_ptrv(out.get());
+  }
+  Value xv = ARG(0), yv = ARG(1);
+  LocalPin px(vm, xv), py(vm, yv);
+  if (!(v_is_ptr(px.get()) && v_ptr(px.get())->tt == T_STR) ||
+      !(v_is_ptr(py.get()) && v_ptr(py.get())->tt == T_STR))
+    pyl_error(vm, EXC_TYPE, "maketrans arguments must be str");
+  std::vector<uint32_t> xc, yc;
+  auto decode_cps = [&](Str* s, std::vector<uint32_t>& out) {
+    const uint8_t* p = (const uint8_t*)s->data;
+    uint32_t i = 0;
+    while (i < s->len) {
+      uint32_t adv = 1;
+      out.push_back(pyl_utf8_get(p + i, s->len - i, &adv));
+      i += adv ? adv : 1;
+    }
+  };
+  decode_cps((Str*)v_ptr(px.get()), xc);
+  decode_cps((Str*)v_ptr(py.get()), yc);
+  if (xc.size() != yc.size())
+    pyl_error(vm, EXC_VALUE, "the first two maketrans arguments must have equal length");
+  for (size_t i = 0; i < xc.size(); i++)
+    dict_set(vm, out, pyl_int(vm, (int64_t)xc[i]), pyl_int(vm, (int64_t)yc[i]));
+  if (nargs == 3) {
+    Value zv = ARG(2);
+    LocalPin pz(vm, zv);
+    if (!(v_is_ptr(pz.get()) && v_ptr(pz.get())->tt == T_STR))
+      pyl_error(vm, EXC_TYPE, "maketrans arguments must be str");
+    std::vector<uint32_t> zc;
+    decode_cps((Str*)v_ptr(pz.get()), zc);
+    for (uint32_t cp : zc) dict_set(vm, out, pyl_int(vm, (int64_t)cp), VAL_NONE);
+  }
+  return v_ptrv(out.get());
+}
+
+static Value m_str_translate(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  if (nargs != 2)
+    pyl_error(vm, EXC_TYPE, "translate() takes exactly one argument (%d given)", nargs - 1);
+  str_no_kw(vm, kw, "translate");
+  Value selfv = MSELF, tablev = MARG(1);
+  LocalPin ps(vm, selfv), pt(vm, tablev);
+  if (!(v_is_ptr(pt.get()) && v_ptr(pt.get())->tt == T_DICT))
+    pyl_error(vm, EXC_TYPE, "translate() argument must be a dict");
+  Str* s = (Str*)v_ptr(ps.get());
+  StrBuf sb;
+  sb.init();
+  SbGuard sbg(vm, sb);
+  uint32_t i = 0;
+  while (i < s->len) {
+    uint32_t adv = 1;
+    uint32_t cp = pyl_utf8_get((const uint8_t*)s->data + i, s->len - i, &adv);
+    if (!adv) adv = 1;
+    Dict* td = (Dict*)v_ptr(pt.get());
+    Value tv = VAL_UNDEF;
+    bool found = !td->generic && dict_get(vm, td, pyl_int(vm, (int64_t)cp), &tv);
+    if (!found) {
+      sb.put(vm, s->data + i, adv);
+      i += adv;
+      continue;
+    }
+    if (v_is_none(tv)) {
+      // 删除此字符
+    } else if (v_is_ptr(tv) && v_ptr(tv)->tt == T_STR) {
+      Str* r = (Str*)v_ptr(tv);
+      sb.put(vm, r->data, r->len);
+    } else {
+      int64_t ocp = 0;
+      if (!v_as_int64(vm, tv, &ocp) || ocp < 0 || ocp > 0x10FFFF)
+        pyl_error(vm, EXC_VALUE, "character mapping must be in range(0x110000)");
+      char ub[4];
+      uint32_t n = pyl_utf8_enc(ub, (uint32_t)ocp);
+      sb.put(vm, ub, n);
+    }
+    i += adv;
+  }
+  return v_ptrv(sb.finish(vm, false));
+}
+
+static void reg_static_native(VM& vm, Type* t, const char* name, NativeFn fn) {
+  Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
+  n->name = nullptr;
+  n->owner = VAL_NONE;
+  n->name = pyl_str_c(vm, name);
+  n->fn = fn;
+  n->user = nullptr;
+  n->user_free = nullptr;
+  Wrapper* w = (Wrapper*)gc_alloc(vm, T_WRAPPER, sizeof(Wrapper));
+  w->kind = W_STATICMETHOD;
+  w->a = v_ptrv(n);
+  w->b = VAL_NONE;
+  w->c = VAL_NONE;
+  w->d = VAL_NONE;
+  dict_set_str(vm, t->dict, n->name, v_ptrv(w));
+}
+
 void rt_register_methods(VM& vm) {
   reg_method(vm, PK_STR, "upper", m_str_upper);
   reg_method(vm, PK_STR, "lower", m_str_lower);
@@ -4207,6 +4345,8 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_STR, "islower", m_str_islower);
   reg_method(vm, PK_STR, "istitle", m_str_istitle);
   reg_method(vm, PK_STR, "format", m_str_format);
+  reg_method(vm, PK_STR, "translate", m_str_translate);
+  reg_static_native(vm, vm.prim_types[PK_STR], "maketrans", m_str_maketrans);
   reg_method(vm, PK_STR, "byte_len", m_str_byte_len);  // 扩展：UTF-8 字节数（= s->len）
   reg_method(vm, PK_STR, "_enable_side_table", m_str_enable_side_table);  // 扩展：幂等启用码点位置侧表
 
@@ -4327,9 +4467,9 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_BYTEARRAY, "join", m_bl_join);
   reg_method(vm, PK_BYTEARRAY, "append", m_ba_append);
   reg_method(vm, PK_BYTEARRAY, "extend", m_ba_extend);
-  // bytes.fromhex / bytearray.fromhex：类方法形态（挂类型 dict，非实例方法表）
-  pyl_reg_native(vm, vm.prim_types[PK_BYTES]->dict, "fromhex", m_bytes_fromhex);
-  pyl_reg_native(vm, vm.prim_types[PK_BYTEARRAY]->dict, "fromhex", m_bytearray_fromhex);
+  // bytes.fromhex / bytearray.fromhex：静态方法形态（类/实例访问均不绑定 self）
+  reg_static_native(vm, vm.prim_types[PK_BYTES], "fromhex", m_bytes_fromhex);
+  reg_static_native(vm, vm.prim_types[PK_BYTEARRAY], "fromhex", m_bytearray_fromhex);
   // int 数值/字节原语（Phase A）：bool 是 int 子类但方法表按 prim_kind 精确查，两表同挂
   reg_method(vm, PK_INT, "bit_length", m_int_bit_length);
   reg_method(vm, PK_INT, "to_bytes", m_int_to_bytes);

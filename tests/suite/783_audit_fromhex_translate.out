@@ -1,0 +1,3 @@
+fromhex b'AB' bytearray(b'AB')
+translate xyc ZZc
+783 done

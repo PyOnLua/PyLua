@@ -165,7 +165,7 @@ class Heap {
   enum class Phase : uint8_t { Idle, MinorMark, MajorPropagate, MajorAtomic, MajorSweep };
 
   void safepoint();
-  void collect_minor(bool promote_all = false, bool no_move = false);
+  bool collect_minor(bool promote_all = false, bool no_move = false);
   void collect_full();
   void start_major(bool no_move = false);
   bool major_step(size_t budget_bytes);

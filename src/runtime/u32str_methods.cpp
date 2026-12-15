@@ -2,6 +2,7 @@
 
 #include "../pyl.h"
 #include "../nat_args.h"
+#include <vector>
 
 namespace pyl {
 
@@ -766,6 +767,49 @@ static Value m_u32_byte_len(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_int(vm, (int64_t)u32str_utf8_byte_len(u));
 }
 
+// str.translate 的码点版：table 为 dict（int→int/str/None），产物保持 u32str
+static Value m_u32_translate(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  if (kw && kw->elive)
+    pyl_error(vm, EXC_TYPE, "translate() takes no keyword arguments");
+  if (nargs != 2)
+    pyl_error(vm, EXC_TYPE, "translate() takes exactly one argument (%d given)", nargs - 1);
+  Value selfv = MSELF, tv = MARG(1);
+  LocalPin ps(vm, selfv), pt(vm, tv);
+  if (!(v_is_ptr(pt.get()) && v_ptr(pt.get())->tt == T_DICT))
+    pyl_error(vm, EXC_TYPE, "translate() argument must be a dict");
+  U32Str* u = (U32Str*)v_ptr(ps.get());
+  std::vector<uint32_t> out;
+  CxxGuard<std::vector<uint32_t>> gout(vm, &out);
+  out.reserve(u->len);
+  for (uint32_t i = 0; i < u->len; i++) {
+    uint32_t cp = u->data[i];
+    Dict* td = (Dict*)v_ptr(pt.get());
+    Value mv = VAL_UNDEF;
+    bool found = !td->generic && dict_get(vm, td, pyl_int(vm, (int64_t)cp), &mv);
+    if (!found) {
+      out.push_back(cp);
+      continue;
+    }
+    if (v_is_none(mv)) continue;
+    if (v_is_ptr(mv) && v_ptr(mv)->tt == T_STR) {
+      Str* r = (Str*)v_ptr(mv);
+      const uint8_t* p = (const uint8_t*)r->data;
+      uint32_t j = 0;
+      while (j < r->len) {
+        uint32_t adv = 1;
+        out.push_back(pyl_utf8_get(p + j, r->len - j, &adv));
+        j += adv ? adv : 1;
+      }
+      continue;
+    }
+    int64_t ocp = 0;
+    if (!v_as_int64(vm, mv, &ocp) || ocp < 0 || ocp > 0x10FFFF)
+      pyl_error(vm, EXC_VALUE, "character mapping must be in range(0x110000)");
+    out.push_back((uint32_t)ocp);
+  }
+  return v_ptrv(pyl_new_u32str(vm, out.data(), (uint32_t)out.size()));
+}
+
 // ---- 方法表登记（rt_register_methods 尾部调用；形参名/顺序与 str 逐项对应） ----
 void rt_register_u32str_methods(VM& vm) {
   reg_method(vm, PK_U32STR, "upper", m_u32_upper);
@@ -806,8 +850,14 @@ void rt_register_u32str_methods(VM& vm) {
   reg_method(vm, PK_U32STR, "islower", m_u32_islower);
   reg_method(vm, PK_U32STR, "istitle", m_u32_istitle);
   reg_method(vm, PK_U32STR, "format", m_u32_format);
+  reg_method(vm, PK_U32STR, "translate", m_u32_translate);
   reg_method(vm, PK_U32STR, "encode", m_u32_encode);  // → bytes（str.encode 同形）
   reg_method(vm, PK_U32STR, "byte_len", m_u32_byte_len);  // 扩展：UTF-8 字节数（现算）
+  {  // maketrans 与 str 共用同一静态表构造器（纯输入输出，不依赖 self 类型）
+    Value sm;
+    if (dict_get_str(vm, vm.prim_types[PK_STR]->dict, pyl_str_c(vm, "maketrans"), &sm))
+      dict_set_str(vm, vm.prim_types[PK_U32STR]->dict, pyl_str_c(vm, "maketrans"), sm);
+  }
 }
 
 }  // namespace pyl

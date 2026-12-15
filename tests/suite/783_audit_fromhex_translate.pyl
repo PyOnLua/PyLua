@@ -1,0 +1,42 @@
+# 783 — 审核-15 剩余 LOW：bytes/bytearray.fromhex 类/实例访问、str.translate/maketrans，
+# GC minor 跳过时不 bump 地址代际（脚本侧只做常规回归）
+def etype(fn):
+    try:
+        fn()
+        return 'ok'
+    except Exception as e:
+        return type(e).__name__
+
+# fromhex：类与实例两种访问都工作
+assert bytes.fromhex('41') == b'A'
+assert b''.fromhex('4142') == b'AB'
+assert bytes.fromhex('41 42') == b'AB'
+assert bytearray.fromhex('4142') == bytearray(b'AB')
+assert bytearray(b'').fromhex('41') == bytearray(b'A')
+assert etype(lambda: bytes.fromhex('4')) == 'ValueError'
+print('fromhex', b''.fromhex('4142'), bytearray(b'').fromhex('4142'))
+
+# str.translate / maketrans
+t1 = str.maketrans('ab', 'xy')
+assert t1 == {97: 120, 98: 121}
+assert 'abc'.translate(t1) == 'xyc'
+assert 'abc'.translate(str.maketrans('ab', 'xy', 'c')) == 'xy'
+t2 = str.maketrans({'a': 'ZZ', '-': None, 98: 99})
+assert 'a-b'.translate(t2) == 'ZZc'
+assert 'abc'.translate('abc'.maketrans({'a': 'Q'})) == 'Qbc'
+assert etype(lambda: str.maketrans('ab', 'x')) == 'ValueError'
+assert etype(lambda: 'abc'.translate(None)) == 'TypeError'
+assert etype(lambda: 'abc'.translate(str.maketrans({'a': object()}))) == 'TypeError'
+assert str(u32str('abc').translate(str.maketrans('ab', 'xy', 'c'))) == 'xy'
+assert str(u32str('a-b').translate(u32str.maketrans({'a': 'ZZ', '-': None}))) == 'ZZb'
+print('translate', 'abc'.translate(t1), 'a-b'.translate(t2))
+
+# GC 生命周期回归：多次分配/回收后引用与缓存仍一致
+import gc
+vals = []
+for i in range(200):
+    s = ('k' + str(i)) * 3
+    vals.append({s: i})
+gc.collect()
+assert len(vals) == 200 and vals[7][('k' + str(7)) * 3] == 7
+print('783 done')
