@@ -105,7 +105,7 @@ static void print_usage(FILE* f) {
 
 static void print_version() {
   printf("PyLua %s\n", PYLUA_VERSION);
-  printf("VM version: %d (plain) / %d (encrypted)\n", PYL_PLC_VER_PLAIN, PYL_PLC_VER_CRYPT);
+  printf("VM version: %d\n", PYL_PLC_VER_PLAIN);
   printf("ABI version: %d\n", PYL_ABI_VERSION);
 }
 
