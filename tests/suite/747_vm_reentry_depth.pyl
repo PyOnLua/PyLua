@@ -1,0 +1,110 @@
+# 747_vm_reentry_depth — P0 内核 VM 重入/调用深度守卫（RecursionError，不得崩溃）
+import itertools
+import sys
+
+# 1) 异常类型/API：RecursionError 为 RuntimeError 子类；sys 上限读写行为保持
+assert issubclass(RecursionError, RuntimeError)
+assert sys.getrecursionlimit() == 1000
+sys.setrecursionlimit(2000)
+assert sys.getrecursionlimit() == 2000
+sys.setrecursionlimit(1000)
+print("api ok")
+
+# 2) 魔术方法自递归：深度守卫抛 RecursionError
+class Add:
+    def __add__(self, other):
+        return self + other
+try:
+    Add() + Add()
+    print("magic no-exc")
+except RecursionError:
+    print("magic RecursionError")
+
+# 3) 元类 __getattribute__ 无限递归
+class Meta(type):
+    def __getattribute__(cls, name):
+        return object.__getattribute__(cls, name)
+class Guarded(metaclass=Meta):
+    x = 1
+try:
+    Guarded.x
+    print("meta no-exc")
+except RecursionError:
+    print("meta RecursionError")
+
+# 4) 描述符 __get__ 自递归
+class Desc:
+    def __get__(self, obj, owner):
+        v = self.__get__(obj, owner)  # 赋值避免被编译为 TAILCALL 帧复用（此处要测递归深度）
+        return v
+class Holder:
+    d = Desc()
+try:
+    Holder().d
+    print("descr no-exc")
+except RecursionError:
+    print("descr RecursionError")
+
+# 5) object.__hash__ 递归分派
+class H:
+    def __hash__(self):
+        return object.__hash__(self)
+try:
+    hash(H())
+    print("hash no-exc")
+except RecursionError:
+    print("hash RecursionError")
+
+# 6) 递归生成器链（itertools.product 多因子）——VM 栈溢出守卫转 RecursionError
+try:
+    next(itertools.product([0, 1], repeat=1100))
+    print("product no-exc")
+except RecursionError:
+    print("product RecursionError")
+
+# 7) 深纯 Python 递归 <= 帧硬上限可完成；超限抛 RecursionError
+def count(n):
+    if n == 0:
+        return 0
+    return count(n - 1) + 1
+print("deep", count(3000))
+
+def inf(n):
+    return 1 + inf(n + 1)
+try:
+    inf(0)
+    print("frame no-exc")
+except RecursionError:
+    print("frame RecursionError")
+
+# 8) 异常 __dict__ 非 str 碰撞键触发 __context__ 挂接重入（F-08）：转 RecursionError
+def mix64(x):
+    x &= 0xFFFFFFFFFFFFFFFF
+    x ^= x >> 30
+    x = (x * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    x ^= x >> 27
+    x = (x * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    x ^= x >> 31
+    return x
+target = hash("__context__") & 255
+kint = 0
+for i in range(100000):
+    if (mix64(i) & 255) == target:
+        kint = i
+        break
+class Evil:
+    def __hash__(self):
+        return kint
+    def __eq__(self, other):
+        return False
+e = ValueError("orig")
+e.__dict__[Evil()] = 1
+try:
+    raise e
+    print("ctx no-exc")
+except ValueError:
+    print("ctx ValueError")
+except RecursionError:
+    print("ctx RecursionError")
+
+print("done")

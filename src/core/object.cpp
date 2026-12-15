@@ -3408,6 +3408,7 @@ bool pyl_descr_cache_get(VM& vm, Type* t, Str* name, Value* descr_out, Value* ge
 // 调 __get__(descr, obj, objtype)：1=已取值（*out）；0=无 __get__；-1=抛 AttributeError（*exc），
 // 其余异常原样上抛。显式传 self，避免构造 T_BOUND；descr 可搬 → PinGuard + 调用后按槽重取。
 static int descr_get_call(VM& vm, Value descr, Value obj, Value objtype, Value* out, Value* exc) {
+  ReentryGuard reentry_guard(vm, "descr_get_call");
   PinGuard pd(vm, descr);
   Value fn = descr_dunder(vm, pd.get(), "__get__");
   if (fn == VAL_UNDEF) return 0;
@@ -3424,6 +3425,7 @@ static int descr_get_call(VM& vm, Value descr, Value obj, Value objtype, Value* 
 }
 
 static void descr_set_call(VM& vm, Value descr, Value obj, Value v) {
+  ReentryGuard reentry_guard(vm, "descr_set_call");
   PinGuard pd(vm, descr);
   Value fn = descr_dunder(vm, pd.get(), "__set__");
   if (fn == VAL_UNDEF) pyl_error(vm, EXC_ATTRIBUTE, "__set__");
@@ -3434,18 +3436,21 @@ static void descr_set_call(VM& vm, Value descr, Value obj, Value v) {
 
 // 已从 Type.descr_cache 取到 __set__/__delete__ 目标的快速入口（省一次类字典查找）。
 void pyl_descr_set_call_fn(VM& vm, Value descr, Value fn, Value obj, Value v) {
+  ReentryGuard reentry_guard(vm, "pyl_descr_set_call_fn");
   PinGuard pd(vm, descr), pf(vm, fn), pv(vm, v);
   Value args[3] = {pd.get(), obj, pv.get()};
   pyl_call(vm, pf.get(), args, 3);
 }
 
 static void descr_del_call_fn(VM& vm, Value descr, Value fn, Value obj) {
+  ReentryGuard reentry_guard(vm, "descr_del_call_fn");
   PinGuard pd(vm, descr), pf(vm, fn);
   Value args[2] = {pd.get(), obj};
   pyl_call(vm, pf.get(), args, 2);
 }
 
 static void descr_del_call(VM& vm, Value descr, Value obj) {
+  ReentryGuard reentry_guard(vm, "descr_del_call");
   PinGuard pd(vm, descr);
   Value fn = descr_dunder(vm, pd.get(), "__delete__");
   if (fn == VAL_UNDEF) pyl_error(vm, EXC_ATTRIBUTE, "__delete__");
@@ -4044,9 +4049,15 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         Value fn = ((Bound*)o)->func;
         if (v_is_ptr(fn) && v_ptr(fn)->tt == T_FUNCTION &&
             !str_eq(name, pyl_str_c(vm, "__class__")) &&
-            !str_eq(name, pyl_str_c(vm, "__dict__")) &&
-            pyl_trygetattr(vm, fn, name, out))
-          return true;
+            !str_eq(name, pyl_str_c(vm, "__dict__"))) {
+          // P0/H-41：内层 pyl_trygetattr 可经函数 attrs 的 generic __eq__ 重入并搬迁 Bound；
+          // obj 挂 LocalPin 随 GC 更新，返回后重取 o，禁止继续使用入口裸指针。
+          LocalPin pobj(vm, obj);
+          bool ok = pyl_trygetattr(vm, fn, name, out);
+          obj = pobj.get();
+          o = v_ptr(obj);
+          if (ok) return true;
+        }
       }
     }
     // 原生数据属性：与 pyl_getattr 同表（hasattr/3 参 getattr/??. 不得漏）

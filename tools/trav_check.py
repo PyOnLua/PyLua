@@ -688,8 +688,12 @@ def check_vm_op_bare_base(files_text):
 # 2026-12-08：PYL_APICHECK_* / pyl_apicheck_* 不计重入——它们是断言/校验，release 下是空宏，
 # APICHECK 下只读状态（不分配、不跑用户代码、不推进 reentry_seq），前序里出现属误报。
 R18_ENTRIES = [
-    ("pyl_call_kw", re.compile(r"\bstack_raise_top\s*\("), {"stack_grow"}),
-    ("pyl_resume", re.compile(r"co->resume_arg\s*=\s*arg\b"), {"pyl_error", "pyl_make_exc"}),
+    # P0 深度守卫构造器：只改 vm.call_depth/reentry_depth（超限在自增前经 pyl_error 抛出），
+    # 不分配/不跑用户代码，故可与 stack_grow 同列于成根前白名单。
+    ("pyl_call_kw", re.compile(r"\bstack_raise_top\s*\("),
+     {"stack_grow", "call_depth_guard", "reentry_guard"}),
+    ("pyl_resume", re.compile(r"co->resume_arg\s*=\s*arg\b"),
+     {"pyl_error", "pyl_make_exc", "call_depth_guard", "reentry_guard"}),
 ]
 R18_CXX_KEYWORDS = {"if", "for", "while", "switch", "sizeof", "return", "else", "do"}
 R18_APICHECK_RE = re.compile(r"^(?:PYL_APICHECK_|pyl_apicheck_)")

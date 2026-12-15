@@ -3994,8 +3994,10 @@ void rt_register_core(VM& vm) {
 
 // ---------------- 生命周期 ----
 VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc_ud_param) {
+  char stack_base_anchor = 0;
   VM* vm = (VM*)calloc(1, sizeof(VM));
   if (!vm) return nullptr;
+  vm->c_stack_base = (uintptr_t)&stack_base_anchor;  // P0：C 栈余量检查锚点（深调用在栈增长方向上远离此地址）
   gc_registry_init();  // 类型注册表一次性初始化（此后分配热路径不再逐次查 magic static）
   vm->alloc_fn = alloc_fn_param ? alloc_fn_param : default_alloc;
   // 默认分配器时 ud 强制指回 vm（default_alloc 的 NTH 注入按 VM 计数需要；宿主自定义 alloc_fn 的 ud 语义不变——旧默认分配器本就忽略 ud，无人依赖）
@@ -4013,7 +4015,9 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->gc.next_uid = 1;             // 稳定身份号从 1 起（0 未使用）
   vm->oom_size = 0;
   vm->rng_state = 0x9E3779B97F4A7C15ull;  // random 内核初值（per-VM）
-  vm->recursion_limit = 1000;              // CPython 默认值
+  vm->recursion_limit = 1000;              // CPython 默认值（Python 帧深度上限）
+  vm->call_depth = 0;
+  vm->reentry_depth = 0;
   vm->last_exc = VAL_NONE;                 // VM 由 calloc 清零，VAL_NONE 须显式
   vm->gc.freeze = 0;
   vm->gc.pool_off = alloc_fn_param != nullptr ? 1 : 0;

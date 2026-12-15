@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""reentry_ptr_check.py — P0 内核 VM 重入裸指针静态检查。
+
+背景（2026-12-15 审核 P0）：
+  多个 native 入口持有可移动 GC 对象裸指针（Dict*/List*/Instance*/Bound*/Function* 等），
+  在跨过一次"可重入调用"（dict_get/dict_set/pyl_call*/pyl_pcall*/pyl_resume/gc_poll/
+  pyl_hash/pyl_eq/gc_safepoint_blocked）之后仍直接解引用 → 调用内可跑用户 __hash__/__eq__/
+  脚本并触发移动 GC，旧地址悬垂（UAF）。
+
+规则（关键词/作用域启发式，基线零误报优先）：
+  - 只扫描内核 VM + 宿主插件回调桥的三个关键文件：
+        src/vm/vm.cpp、src/core/object.cpp、src/runtime/loadlib.cpp
+  - 变量集合 = 函数形参/函数体内声明的可移动 GC 指针类型
+        Dict/List/Tuple/Set/Instance/Bound/Function/Bytes/ByteArray（排除非移动 Str/Type/
+        Proto/Module/Coroutine 等）；
+  - 若变量在可重入调用后（同一块/同一分支内）被 `v->`、`v[i]` 或 `v_ptr(v)` 解引用，
+    且期间没有重新赋值、LocalPin/PinGuard/Rooted 或 scope.pin/slot/gc_pin 刷新 → 报；
+  - 忽略函数签名行、`return <可重入调用>` 行（直接返回不再有后续解引用）、
+    `else`/`case`/`default` 分支边界；`*_plain` 与 `dict_del_int_no_rehash` 是已证明
+    键不可重入的纯快路径（见 object.cpp 注释），整体豁免。
+
+用法：
+  python -X utf8 tools/reentry_ptr_check.py
+退出码：0=PASS；1=发现疑似裸指针跨重入路径。
+"""
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCAN_FILES = [
+    ROOT / "src" / "vm" / "vm.cpp",
+    ROOT / "src" / "core" / "object.cpp",
+    ROOT / "src" / "runtime" / "loadlib.cpp",
+]
+
+# 可移动 GC 指针类型（非移动类型不在此：Str/Type/Proto/Module/Coroutine/Upvalue/...）。
+MOV = r"(?:Dict|List|Tuple|Set|Instance|Bound|Function|Bytes|ByteArray)"
+DECL_RE = re.compile(rf"\b{MOV}\s*\*\s*&?\s*([A-Za-z_]\w*)")
+# dict_find_index_str 在 !generic 时是纯 memcmp 快路径，调用点均先判 generic，
+# 不列入可重入触发集合（generic 分支走 dict_get/set/del 会另行命中）。
+REENTRY_RE = re.compile(
+    r"\b(?:dict_(?:get|set|del)\w*|"
+    r"pyl_call(?:_kw)?|pyl_pcall(?:_native)?|pyl_resume|gc_poll|pyl_gc_poll|"
+    r"pyl_hash|pyl_eq|gc_safepoint_blocked)\s*\("
+)
+CTRL_RE = re.compile(
+    r"^\s*(?:if|for|while|switch|else|do|try|catch|namespace|extern|struct|enum)\b"
+)
+WHITELIST_FUNCS = {
+    # 仅处理 dict_key_plain(k) 为真的不可重入键（无非 str 实例键，pyl_hash/pyl_eq 不跑用户代码）
+    "dict_get_plain",
+    "dict_upsert_plain",
+    "dict_find_index_plain",
+    "dict_del_plain",
+    "dict_del_int_no_rehash",
+}
+
+
+def split_functions(text):
+    """函数块切分：[(header, body, start_line)]（body 首行=header）。"""
+    funcs, depth, buf, header, start = [], 0, None, None, 0
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if buf is None:
+            opens = line.count("{") - line.count("}")
+            if (opens > 0 and "(" in line and ")" in line
+                    and not CTRL_RE.match(line) and not line.rstrip().endswith(";")):
+                buf, header, start, depth = [line], line, lineno, opens
+                continue
+        else:
+            buf.append(line)
+            depth += line.count("{") - line.count("}")
+            if depth <= 0:
+                funcs.append((header, "\n".join(buf), start))
+                buf, depth = None, 0
+    return funcs
+
+
+def fn_name(header):
+    m = re.search(r"([A-Za-z_]\w*)\s*\([^;{}]*\)\s*$", header.split("{")[0])
+    return m.group(1) if m else "?"
+
+
+def refreshed(var, code):
+    """变量本轮是否被重新赋值/挂根（足以让后续使用重新取得搬迁后地址）。"""
+    if re.search(rf"\b{re.escape(var)}\s*=(?!=)", code):
+        return True
+    if re.search(rf"\b(?:LocalPin|PinGuard|Rooted)\b[^;]*\b{re.escape(var)}\b", code):
+        return True
+    if re.search(rf"\b(?:scope|rs)\.(?:pin|slot)\s*\([^)]*\b{re.escape(var)}\b", code):
+        return True
+    if re.search(rf"gc_pin\s*\([^)]*\b{re.escape(var)}\b", code):
+        return True
+    return False
+
+
+def scan_file(path):
+    hits = []
+    text = path.read_text(encoding="utf-8", errors="replace")
+    rel = path.relative_to(ROOT)
+    for header, body, start in split_functions(text):
+        fname = fn_name(header)
+        if fname in WHITELIST_FUNCS:
+            continue
+        hdr = header.split("{")[0]
+        pm = re.search(r"\(([^)]*)\)", hdr)
+        vars_ = set()
+        if pm:
+            vars_.update(m.group(1) for m in DECL_RE.finditer(pm.group(1)))
+        lines = body.splitlines()
+        active = {}  # var -> (reentry_line_idx, block_depth)
+        depth = 0
+        for i, ln in enumerate(lines):
+            code = ln.split("//")[0].strip()
+            # 分支边界：else/case/default 是互斥路径，不能把上分支的重入带到下分支。
+            if re.match(r"^(?:case\b|default\s*:)", code) or re.match(r"^}?\s*else\b", code):
+                active.clear()
+            newdepth = depth + code.count("{") - code.count("}")
+            if active:
+                for v in [v for v, (_, bd) in active.items() if bd > max(newdepth, 0)]:
+                    active.pop(v, None)
+            if i == 0 or not code:  # 函数签名行 / 空行
+                depth = max(newdepth, 0)
+                continue
+            if "// nopin" in ln or "// pinlocal" in ln or "// nonmoving" in ln:
+                depth = max(newdepth, 0)
+                continue
+            for dm in DECL_RE.finditer(code):
+                vars_.add(dm.group(1))
+            for v in list(vars_):
+                if refreshed(v, code):
+                    active.pop(v, None)
+            # `return reentry(...)` / `if (cond) return reentry(...)` 结束后无后续解引用；不置活跃。
+            is_return = bool(re.search(r"\breturn\b", code))
+            if REENTRY_RE.search(code) and not is_return:
+                for v in vars_:
+                    active.setdefault(v, (i, depth))
+            else:
+                for v in list(active):
+                    if (re.search(rf"\b{re.escape(v)}\s*->", code)
+                            or re.search(rf"v_ptr\s*\(\s*{re.escape(v)}\s*\)", code)
+                            or re.search(rf"\b{re.escape(v)}\s*\[", code)):
+                        hits.append(
+                            f"{rel}:{start + i}: {fname}: '{v}' 在重入调用（L{start + active[v][0]}）"
+                            f"之后仍直接使用——需 LocalPin/PinGuard/重新赋值后重取"
+                        )
+                        active.pop(v, None)
+            depth = max(newdepth, 0)
+    return hits
+
+
+def main():
+    fails = []
+    for f in SCAN_FILES:
+        if not f.exists():
+            fails.append(f"缺少扫描文件：{f}")
+            continue
+        fails.extend(scan_file(f))
+    if fails:
+        print("reentry_ptr_check: FAIL")
+        for x in fails:
+            print("  🔴", x)
+        return 1
+    print(f"reentry_ptr_check: PASS ({len(SCAN_FILES)} kernel files, 0 findings)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

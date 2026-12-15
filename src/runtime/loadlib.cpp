@@ -36,6 +36,9 @@ static inline pyl_value hret(VM& vm, Value v);
 
 // ---- trampoline：T_NATIVE.fn 壳 → 插件 pyl_cfun_t ----
 Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  // P0：插件回调桥入口深度守卫（在保存/改写 ext_* 帧上下文之前检查；异常时无半改状态）。
+  CallDepthGuard call_depth_guard(vm, "ext_trampoline");
+  ReentryGuard reentry_guard(vm, "ext_trampoline");
   Native* n = (Native*)v_ptr(vm.co->stack[args_base - 1]);  // 被调槽（调用约定）
   ExtFn* e = (ExtFn*)n->user;
   uint32_t volatile save_base = vm.ext_args_base;
@@ -1098,6 +1101,8 @@ void pyl_vm_state_destroy(VM& vm) {
 // ABI v5：插件对象 __call__ 钩子分发。与 ext_trampoline 同型——设置 ext 帧上下文供
 // api->arg/nargs/kwarg 读取；钩子内抛错（异常）经本地落点恢复上下文后重抛。
 Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, Dict* kw) {
+  CallDepthGuard call_depth_guard(vm, "pyl_ext_plugin_call");
+  ReentryGuard reentry_guard(vm, "pyl_ext_plugin_call");
   const pyl_obj_hooks* hk = po->hooks;
   uint32_t volatile save_base = vm.ext_args_base;
   int32_t  volatile save_n = vm.ext_nargs;

@@ -211,6 +211,7 @@ void rt_run_prelude(VM& vm) {
     {EXC_BLOCKINGIO, "BlockingIOError"},     {EXC_TIMEOUT, "TimeoutError"},
     {EXC_EOF, "EOFError"},
     {EXC_SYSTEMEXIT, "SystemExit"},
+    {EXC_RECURSION, "RecursionError"},  // P0：深度/重入/栈预算守卫
   };
   for (auto& e : EXC_MAP) {
     Value v;

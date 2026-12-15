@@ -561,6 +561,7 @@ enum ExcKind : uint8_t {
   EXC_CONNABORTED, EXC_CONNREFUSED, EXC_BLOCKINGIO, EXC_TIMEOUT,
   EXC_EOF,       // EOFError（input() 空读）
   EXC_SYSTEMEXIT, // SystemExit（sys.exit/quit/exit 抛出；顶层转退出码）
+  EXC_RECURSION, // RecursionError（P0 调用/重入深度与 C 栈预算守卫）
   EXC_KIND_COUNT
 };
 
@@ -947,7 +948,10 @@ struct VM {
   // ---- per-VM 状态 ----
   uint64_t rng_state;   // random 内核状态（xorshift64*；每 VM 独立）
   void* ext_states;     // 插件私有状态链（.pil 经 api->vm_state_get/set；vm_destroy 释放）
-  uint32_t recursion_limit;  // sys.get/setrecursionlimit（记录用；栈上限仍由 PYL_MAX_STACK 把守）
+  uint32_t recursion_limit;  // sys.get/setrecursionlimit（API 记录值；安全上限由 PYL_MAX_FRAME_DEPTH/入口守卫把守）
+  uint32_t call_depth;       // P0：CallDepthGuard 当前嵌套深度（C++ 调用入口/回调桥）
+  uint32_t reentry_depth;    // P0：ReentryGuard 当前重入嵌套深度
+  uintptr_t c_stack_base;    // P0：vm_create 记录的 C 栈锚点（C 栈余量检查）
   Value last_exc;            // 最近一次被捕获的异常（sys.exc_info / traceback 现状快照）
   int exit_code;             // 未捕获 SystemExit 的退出码（pyl_run_function 设置）
   uint8_t exit_requested;    // 1 = 本次顶层运行因未捕获 SystemExit 结束（REPL 据此退出）
@@ -2175,6 +2179,47 @@ inline void gc_assert_allowed(VM& vm, const char* site) {
   (void)site;
 #endif
 }
+
+// ============ P0：重入/调用深度守卫（RAII）============
+// 两层硬上限相互独立：
+//   CallDepthGuard —— C++ 调用入口嵌套（pyl_call_kw/pyl_resume/插件桥）；异常展开自动递减。
+//   ReentryGuard   —— native/脚本重入深度别名（描述符/魔术/插件回调越界）；同样 RAII。
+// 另附独立 C 栈余量检查：Python 帧递归走 VM 栈（push_pyframe 按 PYL_MAX_FRAME_DEPTH），
+// 但任何经 C++ 调用链展开的重入都必须先过 C 栈余量守卫，避免在 OS 栈上先撞墙。
+constexpr uint32_t PYL_MAX_CALL_DEPTH = 512;
+constexpr uint32_t PYL_MAX_REENTRY_DEPTH = 512;
+constexpr uint32_t PYL_MAX_FRAME_DEPTH = 10000;  // 纯 Python 帧硬上限（VM 栈另由 PYL_MAX_STACK 把守）
+constexpr uintptr_t PYL_C_STACK_MARGIN = 256u * 1024u;  // 距当前线程栈底至少保留的 C 栈字节数
+constexpr uintptr_t PYL_C_STACK_BUDGET = 512u * 1024u;  // 平台无线程栈边界查询时的锚点回退预算
+bool pyl_c_stack_over_budget(const VM& vm);
+
+struct CallDepthGuard {
+  VM& vm;
+  bool armed;
+  CallDepthGuard(VM& vm_, const char* site) : vm(vm_), armed(false) {
+    if (vm.call_depth >= PYL_MAX_CALL_DEPTH || pyl_c_stack_over_budget(vm))
+      pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded (%s)", site);
+    vm.call_depth++;
+    armed = true;
+  }
+  ~CallDepthGuard() { if (armed && vm.call_depth) vm.call_depth--; }
+  CallDepthGuard(const CallDepthGuard&) = delete;
+  CallDepthGuard& operator=(const CallDepthGuard&) = delete;
+};
+
+struct ReentryGuard {
+  VM& vm;
+  bool armed;
+  ReentryGuard(VM& vm_, const char* site) : vm(vm_), armed(false) {
+    if (vm.reentry_depth >= PYL_MAX_REENTRY_DEPTH || pyl_c_stack_over_budget(vm))
+      pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded in reentry (%s)", site);
+    vm.reentry_depth++;
+    armed = true;
+  }
+  ~ReentryGuard() { if (armed && vm.reentry_depth) vm.reentry_depth--; }
+  ReentryGuard(const ReentryGuard&) = delete;
+  ReentryGuard& operator=(const ReentryGuard&) = delete;
+};
 
 template <class T>
 class Handle;

@@ -15,10 +15,45 @@
 #else
 #include <sys/mman.h>     // mmap/mprotect（预留虚拟地址栈，item 6）
 #include <unistd.h>
+#if defined(__linux__)
+#include <pthread.h>      // pthread_getattr_np（P0 C 栈余量检查）
+#endif
 #define _write write
 #endif
 
 namespace pyl {
+
+// P0：C 栈余量检查——优先查询当前线程栈边界（Windows/Linux），避免写死 1MB/2MB/8MB
+// 栈大小导致误报或漏报；无查询接口时回退到 vm_create 记录的锚点 + 保守预算。
+bool pyl_c_stack_over_budget(const VM& vm) {
+  volatile char anchor = 0;
+  uintptr_t cur = (uintptr_t)&anchor;
+  uintptr_t low = 0, high = 0;
+#ifdef _WIN32
+  ULONG_PTR lo = 0, hi = 0;
+  GetCurrentThreadStackLimits(&lo, &hi);
+  low = (uintptr_t)lo;
+  high = (uintptr_t)hi;
+#elif defined(__linux__)
+  pthread_attr_t attr;
+  if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+    void* base = nullptr;
+    size_t sz = 0;
+    if (pthread_attr_getstack(&attr, &base, &sz) == 0 && base && sz) {
+      low = (uintptr_t)base;
+      high = low + sz;
+    }
+    pthread_attr_destroy(&attr);
+  }
+#endif
+  if (low && high && cur >= low && cur < high) {
+    // 支持平台栈向低地址增长；距离栈底不足 PYL_C_STACK_MARGIN 视为预算耗尽。
+    return (cur - low) < PYL_C_STACK_MARGIN;
+  }
+  if (!vm.c_stack_base) return false;
+  uintptr_t used = vm.c_stack_base > cur ? vm.c_stack_base - cur : cur - vm.c_stack_base;
+  return used > PYL_C_STACK_BUDGET;
+}
 
 // 指令体内直接 safepoint：ABI v8 起 native/插件值经句柄或精确根持有，搬迁不再全局禁止。
 static inline void gc_safepoint_blocked(VM& vm) { gc_safepoint(vm); }
@@ -433,6 +468,7 @@ static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
     default: break;
   }
   if (idx < 0) return VAL_UNDEF;
+  ReentryGuard reentry_guard(vm, "dunder_arith");
   // 重入窗口：下列 pyl_call 会执行脚本 __add__/__radd__…，闭包可改写捕获的局部（也就是
   // 调用方持有 a/b 的栈槽）并触发 GC。a/b 只作为 C 局部继续使用，必须在整个回落链上钉住。
   LocalPin pa(vm, a), pb(vm, b);
@@ -1460,7 +1496,7 @@ static void stack_poison_old(VM& vm, Value* old, uint32_t oldsz) {
 static void stack_grow(VM& vm, Coroutine* co, uint32_t need) {
   if (need <= co->stacksize) return;
   if (need > PYL_MAX_STACK)
-    pyl_error(vm, EXC_RUNTIME, "maximum recursion depth exceeded (stack overflow)");
+    pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded (stack overflow)");
   uint32_t nsz = co->stacksize;
   while (nsz < need) nsz *= 2;
   if (nsz > PYL_MAX_STACK) nsz = PYL_MAX_STACK;
@@ -1571,6 +1607,20 @@ static void close_upvals_from(VM& vm, Value* from) {
 enum { PRE_NATIVE_DONE = 0, PRE_PY_FRAME = 1 };
 static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Dict* kw,
                         bool init_ret = false);
+
+// P0：活跃 Python 帧数 = 当前协程 ci 链上非 base_ci 帧数（含已挂起但尚未弹出的生成器帧）。
+// 每次 push 前 +1 检查 PYL_MAX_FRAME_DEPTH；纯 Python 内联调用不消耗 C 栈，也必须受此上限约束。
+static inline uint32_t co_active_frame_count(const Coroutine* co) {
+  uint32_t n = 0;
+  for (const CallInfo* c = co->ci; c && c != &co->base_ci; c = c->prev) n++;
+  return n;
+}
+static inline void check_frame_push_depth(VM& vm, Coroutine* co, const char* site) {
+  if (co_active_frame_count(co) + 1 > PYL_MAX_FRAME_DEPTH)
+    pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded (%s)", site);
+  if (pyl_c_stack_over_budget(vm))
+    pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded (C stack budget, %s)", site);
+}
 
 // 参数绑定：positional/defaults/*args/**kwargs/仅关键字（Python 语义）帧布局契约
 static void missing_names(char* buf, size_t cap, const char* const* names, uint32_t n) {
@@ -1775,6 +1825,7 @@ static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs,
                         bool init_ret) {
   Coroutine* co = vm.co;
   Proto* p = fn->p;
+  check_frame_push_depth(vm, co, "push_pyframe");
   stack_grow(vm, co, func_idx + 1 + p->maxstack);
   CallInfo* ci = ci_alloc(vm);
   ci->func = co->stack + func_idx;
@@ -2263,7 +2314,9 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Dict
 // hops：precall 内部转发（T_BOUND 插 self / wrapper 解包 / 元类 __call__ / 实例 __call__）的递归层数
 static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t hops = 0) {
   if (hops > 1000)
-    pyl_error(vm, EXC_RUNTIME, "maximum recursion depth exceeded while calling a Python object");
+    pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded while calling a Python object");
+  CallDepthGuard call_depth_guard(vm, "precall");
+  ReentryGuard reentry_guard(vm, "precall");
   Coroutine* co = vm.co;
   stack_grow(vm, co, func_idx + nargs + 2 + 64);
   // 参数区必须计入 stack_top
@@ -5246,6 +5299,11 @@ enter_loop:;
       pyl_error(vm, EXC_RUNTIME, "invalid opcode %d", (int)op);
     }  // switch
 #endif
+    } catch (const PylYield&) {
+      // 协程正常让出：不是错误，不得落入下方非 PylThrown 收口（否则 yield 变 MemoryError）。
+      // YIELD 指令已在 throw 前写好 co->pc/ci/status 并恢复 vm.recover=saved_recover；
+      // 此处原样转交给 pyl_resume 的 PylYield catch 处理。
+      throw;
     } catch (const PylThrown&) {
       // C++ 栈展开已析构 CxxGuard/StrBuf/LocalPin/GcPause；这里只做 VM 状态收口。
       // 保留旧落点的清理调用：对已注销/已摘链的对象是幂等的，对尚无 RAII 的裸登记是兜底。
@@ -5279,6 +5337,27 @@ enter_loop:;
       vm.err_pending = 1;
       pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
       return vm.err;
+    } catch (...) {
+      // P0：非 PylThrown（std::bad_alloc/foreign）不得带着已销毁的本层 rec 逃出。
+      // 与 PylThrown 未处理分支同口径收口全局状态，再转成 PylThrown(MemoryError) 交给外层落点。
+      pyl_localpin_land(vm, localpin_n0);
+      pyl_gc_pause_land(vm, pause_depth0);
+      if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
+      pyl_sb_cleanup(vm, &rec);
+      pyl_cxx_cleanup(vm, &rec);
+      if (vm.co == entry_co) vm.co->roots_n = roots_n0;
+      else if (vm.inl_top && vm.inl_top->gen == vm.co)
+        vm.co->roots_n = vm.inl_top->gen_roots_n0;
+      vm.inl_n = inl_n0;
+      vm.inl_top = inl_top0;
+      vm.resume_top = resume_top0;
+      vm.recover = saved_recover;
+      if (!vm.err_pending) {
+        vm.err = v_is_ptr(vm.mem_err) ? vm.mem_err : VAL_NONE;
+        vm.err_pending = 1;
+      }
+      pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
+      throw PylThrown{};
     }
   }  // for
 #undef R
@@ -5287,6 +5366,25 @@ enter_loop:;
 #undef VM_CASE
 #undef VM_BREAK
 }
+
+// P0：native/exec 深度 RAII（异常展开自动恢复，替代手写 catch 递减）
+struct CallExecDepthGuard {
+  VM& vm;
+  explicit CallExecDepthGuard(VM& vm_) : vm(vm_) { vm.native_depth++; vm.gc.exec_depth++; }
+  ~CallExecDepthGuard() {
+    if (vm.gc.exec_depth) vm.gc.exec_depth--;
+    if (vm.native_depth) vm.native_depth--;
+  }
+  CallExecDepthGuard(const CallExecDepthGuard&) = delete;
+  CallExecDepthGuard& operator=(const CallExecDepthGuard&) = delete;
+};
+struct ExecDepthGuard {
+  VM& vm;
+  explicit ExecDepthGuard(VM& vm_) : vm(vm_) { vm.gc.exec_depth++; }
+  ~ExecDepthGuard() { if (vm.gc.exec_depth) vm.gc.exec_depth--; }
+  ExecDepthGuard(const ExecDepthGuard&) = delete;
+  ExecDepthGuard& operator=(const ExecDepthGuard&) = delete;
+};
 
 // ---- 通用调用入口 ----
 // 精确根：pyl_call_kw 的返回值在返回后【不再被 VM 保活】。调用方若要在下一个 safepoint
@@ -5301,6 +5399,8 @@ Value pyl_call(VM& vm, Value f, Value* args, uint32_t nargs) {
 
 Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
   PYL_APICHECK_VALUE(vm, f, "pyl_call_kw.f");
+  CallDepthGuard call_depth_guard(vm, "pyl_call_kw");
+  ReentryGuard reentry_guard(vm, "pyl_call_kw");
   Coroutine* co = vm.co;
   uint32_t top = co->stack_top;
   // 「传不钉」契约：从进入本函数到下方 stack_raise_top 之间不得有任何重入（脚本执行/GC）——f 与全部实参在那之后才成根。
@@ -5326,19 +5426,10 @@ Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw) {
   Value r;
   int pr = precall(vm, top, nargs, kw);
   if (pr == PRE_PY_FRAME) {
-    vm.native_depth++;
-    vm.gc.exec_depth++;
     // pylV_execute 正常路径把 PylThrown 收口为返回值；只有回溯诊断等极端路径会再抛。
-    // 计数必须在异常路径也回退，否则 native/exec 深度永久漂移。
-    try {
-      r = pylV_execute(vm, co->ci->proto->code, entry);
-    } catch (...) {
-      vm.gc.exec_depth--;
-      vm.native_depth--;
-      throw;
-    }
-    vm.gc.exec_depth--;
-    vm.native_depth--;
+    // 计数由 RAII 在异常路径也回退，否则 native/exec 深度永久漂移。
+    CallExecDepthGuard exec_guard(vm);
+    r = pylV_execute(vm, co->ci->proto->code, entry);
   } else {
     r = co->stack[top];
   }
@@ -5365,7 +5456,9 @@ __attribute__((noinline)) void pyl_land_recover(VM& vm, jmp_buf* jb, jmp_buf* sa
   // （如 f_parse 内的 pcall_native），截断会把外层仍存活的临时句柄作废。各自帧在正常返回
   // 时释放；异常抛弃的帧由最外层插件入口/宿主 pcall 收口。
   vm.recover = saved;
-  vm.ext_self = nullptr;        // v6：被抛弃的插件分发上下文不得残留（self_value 的失效保证）
+  // P0/H-12：不在此清空 vm.ext_self——被捕获的引擎内部 pyl_pcall（钩子/描述符/排序回调）
+  // 不应破坏外层插件帧的 self 上下文；真正抛弃插件帧时由 ext_trampoline/pyl_ext_plugin_call
+  // 的 catch 恢复各自保存的 save_self。
   if (vm.co == entry_co) {  // 防御：协程切换病理下不动（resume 侧自管）
     Coroutine* co = vm.co;
     co->roots_n = entry_roots_n;  // 精确根：被抛弃帧里的 RootScope 全部作废
@@ -5396,6 +5489,8 @@ __attribute__((noinline)) static int pcall_land(VM& vm, jmp_buf* jb, jmp_buf* sa
 }
 
 int pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out) {
+  CallDepthGuard call_depth_guard(vm, "pyl_pcall");
+  ReentryGuard reentry_guard(vm, "pyl_pcall");
   gc_assert_allowed(vm, "pyl_pcall");
   PYL_APICHECK_VALUE(vm, f, "pyl_pcall.f");
   jmp_buf jb;
@@ -5433,6 +5528,8 @@ int pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out) {
 
 // 原生保护调用：在 pyl_pcall 同款落点下运行一段原生序列 fn(vm, ud)
 int pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out) {
+  CallDepthGuard call_depth_guard(vm, "pyl_pcall_native");
+  ReentryGuard reentry_guard(vm, "pyl_pcall_native");
   gc_assert_allowed(vm, "pyl_pcall_native");
   jmp_buf jb;
   jmp_buf* volatile saved = vm.recover;
@@ -5536,6 +5633,9 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     *errored = true;
     return pyl_make_exc(vm, EXC_STOPITER, "");
   }
+  // P0：在切换协程/挂恢复帧之前先过深度守卫；失败抛出时本函数尚未改任何全局状态。
+  CallDepthGuard call_depth_guard(vm, "pyl_resume");
+  ReentryGuard reentry_guard(vm, "pyl_resume");
   co->may_young = 1;  // 即将运行：挂起期跳扫标记作废
   // 【2026-11-22 结构化退役】gc_resume_touch 删除
   ResumeFrame rf;
@@ -5608,18 +5708,20 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     push_pyframe(vm, 0, fn, n, kw);
     co->yield_value = VAL_NONE;
     vm.recover = saved_recover_resume;
-    vm.gc.exec_depth++;
-    r = pylV_execute(vm, co->ci->proto->code, &co->base_ci);
-    vm.gc.exec_depth--;
+    {
+      ExecDepthGuard exec_guard(vm);
+      r = pylV_execute(vm, co->ci->proto->code, &co->base_ci);
+    }
   } else {
     // 调试：生成器恢复（帧已存在且已启动）→ PY_RESUME（加本地落点守卫，防异常跳过 rf 弹栈）
     if (__builtin_expect(vm.mon_any != 0, 0) && co->ci && co->ci->proto && ci_started(co->ci)) {
       if (!mon_py_resume_guarded(vm, co->ci))
         return co_die_exit(vm, co, &rf, vm.err, true, errored);
     }
-    vm.gc.exec_depth++;
-    r = pylV_execute(vm, co->pc, &co->base_ci);
-    vm.gc.exec_depth--;
+    {
+      ExecDepthGuard exec_guard(vm);
+      r = pylV_execute(vm, co->pc, &co->base_ci);
+    }
   }
   if (vm.err_pending)  // 未捕获错误经生成器边界向恢复者传播
     return co_die_exit(vm, co, &rf, vm.err, true, errored);
@@ -5643,7 +5745,6 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     pyl_gc_pause_land(vm, pause_depth_resume);
     if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
     vm.recover = saved_recover_resume;
-    vm.ext_self = nullptr;
     while (co->ci != &co->base_ci) {
       CallInfo* bad = co->ci;
       if (vm.mon_frames) mon_frame_pop(vm, bad);  // nogc: 仅 dict 查找/删除
@@ -5659,6 +5760,33 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     vm.co = rf.caller;
     *errored = true;
     return co_die_exit(vm, co, &rf, vm.err, true, errored);
+  } catch (...) {
+    // P0：非 PylThrown（std::bad_alloc/外来异常）也必须走同一恢复路径；否则 rf 已退栈
+    // 但 vm.resume_top/vm.co/vm.recover 仍指向它或旧 recover 令牌，生成器状态损坏。
+    vm.gc.exec_depth = exec_d0;
+    pyl_localpin_land(vm, localpin_n0);
+    pyl_gc_pause_land(vm, pause_depth_resume);
+    if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
+    vm.recover = saved_recover_resume;
+    while (co->ci != &co->base_ci) {
+      CallInfo* bad = co->ci;
+      if (vm.mon_frames) mon_frame_pop(vm, bad);  // nogc: 仅 dict 查找/删除
+      close_upvals_from(vm, bad->base);
+      co->ci = bad->prev;
+      co->ci->next = nullptr;
+      stack_shrink_top(co, (uint32_t)(bad->func - co->stack));
+      ci_free(vm, bad);
+    }
+    co->roots_n = co_roots_n0;
+    rf.caller->roots_n = rf.roots_n0;
+    vm.resume_top = rf.prev;
+    vm.co = rf.caller;
+    if (!vm.err_pending) {
+      vm.err = v_is_ptr(vm.mem_err) ? vm.mem_err : VAL_NONE;
+      vm.err_pending = 1;
+    }
+    *errored = true;
+    return co_die_exit(vm, co, &rf, vm.err, true, errored);
   }
 }
 
@@ -5666,8 +5794,10 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
 // raise-from：链式回溯——旧段（cause/context）先打、终段最后（CPython同序）
 static void print_exc_chain(VM& vm, Value exc, const char* final_frames, int depth) {
   LocalPin pe(vm, exc);  // 跨递归打印 cause/context 与 pyl_strvalue(__str__) 保活并更新 exc
-  Instance* in = v_is_ptr(exc) && v_ptr(exc)->tt == T_INSTANCE ? (Instance*)v_ptr(exc)
-                                                               : nullptr;
+  auto current_instance = [&]() -> Instance* {
+    Value ev = pe.get();
+    return v_is_ptr(ev) && v_ptr(ev)->tt == T_INSTANCE ? (Instance*)v_ptr(ev) : nullptr;
+  };
   // 预置 OOM 单例：直接打固定文案
   if (v_is_ptr(vm.mem_err) && exc == vm.mem_err) {
     fprintf(vm.errout, "Traceback (most recent call last):\n");
@@ -5677,22 +5807,30 @@ static void print_exc_chain(VM& vm, Value exc, const char* final_frames, int dep
     return;
   }
   Value next = VAL_NONE;
+  LocalPin pnext(vm, next);
   const char* sep = nullptr;
+  Instance* in = current_instance();
   if (in && in->attrs) {
     Value cause = VAL_NONE, ctx = VAL_NONE, sup = VAL_FALSE;
+    LocalPin pcause(vm, cause), pctx(vm, ctx), psup(vm, sup);
+    // 异常 attrs 可能是 generic 字典：每次 dict_get_str 都可能跑用户 __eq__/GC 并搬迁
+    // 异常实例与其字段；每步后从根槽重取 in/attrs，cause/ctx/sup 由 LocalPin 随 GC 更新。
     dict_get_str(vm, in->attrs, pyl_str_c(vm, "__cause__"), &cause);
-    dict_get_str(vm, in->attrs, pyl_str_c(vm, "__context__"), &ctx);
-    dict_get_str(vm, in->attrs, pyl_str_c(vm, "__suppress_context__"), &sup);
-    if (cause != VAL_NONE && cause != exc) {
-      next = cause;
+    in = current_instance();
+    if (in && in->attrs) dict_get_str(vm, in->attrs, pyl_str_c(vm, "__context__"), &ctx);
+    in = current_instance();
+    if (in && in->attrs) dict_get_str(vm, in->attrs, pyl_str_c(vm, "__suppress_context__"), &sup);
+    const Value ecur = pe.get();
+    if (cause != VAL_NONE && cause != ecur) {
+      next = pcause.get();
       sep = "The above exception was the direct cause of the following exception:";
-    } else if (sup != VAL_TRUE && ctx != VAL_NONE && ctx != exc) {
-      next = ctx;
+    } else if (sup != VAL_TRUE && ctx != VAL_NONE && ctx != ecur) {
+      next = pctx.get();
       sep = "During handling of the above exception, another exception occurred:";
     }
   }
   if (next != VAL_NONE && depth < 16) {
-    print_exc_chain(vm, next, nullptr, depth + 1);
+    print_exc_chain(vm, pnext.get(), nullptr, depth + 1);
     fprintf(vm.errout, "\n%s\n\n", sep);
   }
   fprintf(vm.errout, "Traceback (most recent call last):\n");
@@ -5811,30 +5949,38 @@ Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env) {
 }
 
 static void register_main_module(VM& vm, Dict* env) {
+  RootScope scope(vm);
+  auto es = scope.slot(v_ptrv(env));
+  auto ENV = [&]() -> Dict* { return (Dict*)v_ptr(scope.get(es)); };
   Str* kmain = pyl_str_c(vm, "__main__");
   Value nm = VAL_UNDEF;
-  if (!dict_get_str(vm, env, pyl_str_c(vm, "__name__"), &nm) || nm != v_ptrv(kmain))
+  if (!dict_get_str(vm, ENV(), pyl_str_c(vm, "__name__"), &nm) || nm != v_ptrv(kmain))
     return;  // 不是主脚本环境（宿主自带的 env 另有模块名）
   Value cur = VAL_UNDEF;
   if (dict_get_str(vm, vm.modules, kmain, &cur) && v_is_ptr(cur) && v_ptr(cur)->tt == T_MODULE &&
-      ((Module*)v_ptr(cur))->globals == env)
+      ((Module*)v_ptr(cur))->globals == ENV())
     return;
   // 构造到登记之间只有分配——不是 GC 点；字段先清（gc_alloc 不清零，半建对象被回收扫到时不读垃圾）
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
+  Dict* e = ENV();
   m->name = nullptr;
   m->globals = nullptr;
   m->name = kmain;
-  m->globals = env;
+  m->globals = e;
   gc_barrier(vm, (GCObject*)m, v_ptrv(m->name));  // 清扫期 Module 出生即 OLD、name 可为幼年 Str
-  gc_barrier(vm, (GCObject*)m, v_ptrv(env));  // 清扫期 Module 出生即 OLD、env 可为幼年
+  gc_barrier(vm, (GCObject*)m, v_ptrv(ENV()));  // 清扫期 Module 出生即 OLD、env 可为幼年
   dict_set_str(vm, vm.modules, kmain, v_ptrv(m));  // 登记（m 转 modules 生根）
 }
 
 // 脚本文件入口的 __file__ 注入：file 非空 → 绝对路径写入 env（每次调用按 file 覆写；file 为空不设）
 static void set_main_file(VM& vm, Dict* env, const char* file) {
   if (!file || !*file) return;
-  Str* f = pyl_str_abs_path(vm, file);  // nopin: 到写入之间无 GC 点（dict_set_str 不重入）
-  dict_set_str(vm, env, pyl_str_c(vm, "__file__"), v_ptrv(f));
+  RootScope scope(vm);
+  auto es = scope.slot(v_ptrv(env));
+  Str* f = pyl_str_abs_path(vm, file);  // 可分配/重入：env 从根槽重取，结果串先成根再写
+  if (!f) return;
+  auto fs = scope.slot(v_ptrv(f));
+  dict_set_str(vm, (Dict*)v_ptr(scope.get(es)), pyl_str_c(vm, "__file__"), scope.get(fs));
 }
 
 // 执行已编译 Proto（.plc 加载路径；env 为 NULL 时新建模块环境）
@@ -5850,6 +5996,7 @@ int pyl_run_proto(VM& vm, Proto* p, Dict* env, const char* file) {
   auto es = scope.slot(v_ptrv(env));
   env = (Dict*)v_ptr(scope.get(es));
   set_main_file(vm, env, file);
+  env = (Dict*)v_ptr(scope.get(es));
   register_main_module(vm, env);
   env = (Dict*)v_ptr(scope.get(es));
   return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
@@ -5870,6 +6017,7 @@ int pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkn
     dict_set_str(vm, env, pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
   env = (Dict*)v_ptr(scope.get(es));
   set_main_file(vm, env, file);
+  env = (Dict*)v_ptr(scope.get(es));
   register_main_module(vm, env);
   env = (Dict*)v_ptr(scope.get(es));
   return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
@@ -5885,10 +6033,14 @@ int pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname,
   RootScope scope(vm);
   scope.pin(v_ptrv(p));
   Dict* env = pyl_new_dict(vm);
-  scope.pin(v_ptrv(env));
+  auto es = scope.slot(v_ptrv(env));
+  env = (Dict*)v_ptr(scope.get(es));
   dict_set_str(vm, env, pyl_str_c(vm, "__name__"), v_ptrv(pyl_str_c(vm, "__main__")));
+  env = (Dict*)v_ptr(scope.get(es));
   set_main_file(vm, env, file);
+  env = (Dict*)v_ptr(scope.get(es));
   register_main_module(vm, env);
+  env = (Dict*)v_ptr(scope.get(es));
   return pyl_run_function(vm, pyl_make_module_fn(vm, p, env));
 }
 int pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname) {

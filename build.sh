@@ -76,6 +76,11 @@ if [ "$MODE" = "check" ]; then  # 静态检查档（2026-11-23 计划 L4）：�
   # 直接使用只对“本 diff 新增行”门禁，存量由 --strict 单独清零。
   python -X utf8 tools/pin_check.py --diff || exit 1
   echo "== check: pin_check PASS =="
+  # P0 重入裸指针门禁（2026-12-15）：内核 VM 入口持有的可搬 GC 指针不得跨
+  # dict_get/dict_set/dict_del/pyl_call*/pyl_pcall*/pyl_resume/gc_poll/pyl_hash/pyl_eq
+  # 后仍无刷新地解引用（vm.cpp/object.cpp/loadlib.cpp 三个关键文件）。
+  python -X utf8 tools/reentry_ptr_check.py || exit 1
+  echo "== check: reentry_ptr_check PASS =="
   # safepoint 白名单（newvm 精确根轮）：gc_check 只许在 gc.cpp；gc_safepoint 只许
   # 在 gc.cpp / vm.cpp（重入/分配 handler 尾部、调用点、回边 poll）；native 长循环用 pyl_gc_poll。
   python -X utf8 tools/safepoint_check.py || exit 1
