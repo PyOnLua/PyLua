@@ -1,0 +1,102 @@
+# 779 — 审核-15 thread_shared：共享名 NUL、u64 BigInt、native 关键字/default、
+# SharedMap 同键覆盖复用 arena（不再因覆盖翻倍扣减）
+import thread_shared as ts
+
+# 名称含 NUL 拒绝
+try:
+    ts.buffer(8, name='a\x00b')
+    nul_ok = False
+except ValueError:
+    nul_ok = True
+print('nul', nul_ok)
+assert nul_ok
+
+# u64 BigInt 域
+m = ts.shared_map(16, 1024)
+big = (1 << 64) - 1
+m.store_u64(b'u', big)
+assert m.load_u64(b'u') == big
+assert m.add_u64(b'u', 1) == big
+assert m.load_u64(b'u') == 0
+m.store_u64(b'u2', 1)
+assert m.add_u64(b'u2', 1 << 63) == 1
+assert m.load_u64(b'u2') == (1 << 63) + 1
+assert m.load_u64(b'none', default=(1 << 63) + 3) == (1 << 63) + 3
+m.store_u64(b'u3', value=(1 << 64) - 2)
+assert m.load_u64(b'u3') == (1 << 64) - 2
+assert m.add_u64(b'u3', delta=(1 << 63)) == (1 << 64) - 2
+assert m.load_u64(b'u3') == (1 << 63) - 2
+
+for badv in (-1, 1 << 64):
+    try:
+        m.store_u64(b'bad', badv)
+        raise AssertionError('range check missing')
+    except ValueError:
+        pass
+print('u64', m.load_u64(b'u'), m.load_u64(b'u2'), m.load_u64(b'u3'))
+
+# native 关键字参数 + 未知关键字拒绝
+assert m.get(b'missing', default=b'D') == b'D'
+assert m.get_str(b'missing', default='D') == 'D'
+assert m.load_i64(b'missing', default=77) == 77
+assert m.load_f64(b'missing', default=1.25) == 1.25
+m.store_i64(b'i', value=5)
+assert m.add_i64(b'i', delta=7) == 5
+assert m.load_i64(b'i') == 12
+errs = 0
+for call in (
+    lambda: m.get(b'x', bogus=1),
+    lambda: m.get_str(b'x', bogus=1),
+    lambda: m.load_i64(b'x', bogus=1),
+    lambda: m.store_i64(b'x', bogus=1),
+    lambda: m.add_i64(b'x', bogus=1),
+    lambda: m.load_i64(b'x', 1, default=2),
+    lambda: m.store_i64(b'x', 1, value=2),
+    lambda: m.add_i64(b'x', 1, delta=2),
+    lambda: m.store_i64(b'x'),
+):
+    try:
+        call()
+    except TypeError:
+        errs += 1
+assert errs == 9
+b = ts.buffer(8)
+try:
+    b.view(0, offset=1)
+    raise AssertionError('dup view kw')
+except TypeError:
+    pass
+try:
+    b.view(foo=1)
+    raise AssertionError('unknown view kw')
+except TypeError:
+    pass
+q = ts.queue(2, 8)
+for call in (lambda: q.reserve(bogus=1), lambda: q.recv(bogus=1),
+             lambda: q.acquire(bogus=1), lambda: q.put(b'x', bogus=1)):
+    try:
+        call()
+        raise AssertionError('unknown queue kw accepted')
+    except TypeError:
+        pass
+v, tok = q.reserve(timeout=0.01)
+q.abort(tok)
+print('kw', errs, m.load_i64(b'i'))
+
+# SharedMap 同键覆盖：arena 足够容纳一次插入时，重复覆盖不应继续吃 arena
+small = ts.shared_map(4, 64)
+for i in range(20):
+    small.put(b'k', b'y' * 32)
+assert small.get(b'k') == b'y' * 32
+small.put(b'k', b'z' * 5)
+assert small.get(b'k') == b'z' * 5
+small.put(b'k', b'w' * 20)
+assert small.get(b'k') == b'w' * 20
+try:
+    small.put(b'k', b'L' * 50)
+    raise AssertionError('arena overflow accepted')
+except MemoryError:
+    pass
+assert small.get(b'k') == b'w' * 20
+print('overwrite', small.get(b'k') == b'w' * 20)
+print('779 done')

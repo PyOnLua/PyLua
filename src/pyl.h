@@ -1493,6 +1493,7 @@ void pyl_thread_shared_region_release(void* region);   // 句柄回收：refs--�
 void pyl_thread_shared_shutdown(void);                 // 进程退出：置关闭标志，唤醒等待者
 void rt_register_thread_shared(VM& vm);                // 注册 _thread_shared 原生模块
 void rt_register_thread_shared_methods(VM& vm);        // PK_SHARED 方法表登记
+void pyl_thread_shared_clear_shutdown(void);           // 全部线程 join 后清除关闭标志（新 VM 周期）
 bool pyl_thread_shared_getattr(VM& vm, SharedObj* s, Str* name, Value* out);  // capacity/slot_size 等
 // SharedMap（thread_shared 轮 SharedMap 扩展）：键/值为 bytes（str 按 UTF-8 自动转换），
 // 所有操作在 region 内单自旋锁下完成；数值辅助在锁内解包/回写。

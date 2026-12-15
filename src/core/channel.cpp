@@ -970,14 +970,19 @@ void pyl_threads_shutdown(bool join_all) {
     g_chans.clear(); }
   g_chan_cv.notify_all();
   g_thread_cv.notify_all();
+  bool any_detached = false;
   for (ThreadImpl* t : ts) {
     if (thread_joinable_impl(t)) {
       if (join_all && !t->daemon) thread_join_impl(t);  // nogc: 原生线程 join，不执行脚本/GC
-      else thread_detach_impl(t);                       // nogc: 原生线程 detach
+      else { thread_detach_impl(t); any_detached = true; }  // nogc: 原生线程 detach
     }
     // ThreadImpl 不释放：daemon 完成路径可能仍在读（seized 已挡住状态写，但指针本身需存活至线程退出）——shutdown 后一次性泄漏（进程退出场景，量级=线程数）
   }
-  for (ChanImpl* c : cs) delete c;  // 线程已 join/detach，无阻塞中的收发方触碰
+  for (ChanImpl* c : cs) {
+    delete c;
+    c = nullptr;
+  }  // 线程已 join/detach，无阻塞中的收发方触碰
+  if (join_all && !any_detached) pyl_thread_shared_clear_shutdown();
 }
 
 // natives 注入 threads 模块（模块由 prelude THREADS_SRC 建立；PYLUA_NO_PRELUDE 时跳过）
