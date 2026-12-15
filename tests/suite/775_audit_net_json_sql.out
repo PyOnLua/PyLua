@@ -1,0 +1,14 @@
+ssl-want ['SSLWantReadError', 'SSLWantWriteError']
+nfkc ['ValueError', 'ValueError', 'ValueError', 'ok']
+sql-cmd True True True 1 1
+sql-bytes bytes True bytes True
+uri-types str 123 str 456 str 789 3307 1.5 True
+json-hook ValueError:
+json-num JSONDecodeError:1 JSONDecodeError:1 JSONDecodeError:0
+json-pairs [('a', 1), ('a', 2)]
+json-strict a
+b JSONDecodeError:2
+json-decoder-nan nan -inf
+json-raw ({'a': 1}, 7) {'a': 1} JSONDecodeError:0 JSONDecodeError:1
+json-bom JSONDecodeError:0 {'a': 1}
+775 done

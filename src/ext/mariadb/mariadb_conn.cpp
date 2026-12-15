@@ -329,9 +329,26 @@ static SqlCtx sql_ctx(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c, int nargs, 
   x.c = c;
   madb_check_conn(api, vm, c);
   if (api->pending(vm)) return (SqlCtx){0};
-  x.sql = madb_arg_strdup_len(api, vm, api->arg(vm, 0), is_prepare ? "prepare() argument 1"
-                                                                   : "query() argument 1",
-                              &x.sqllen);
+  {
+    const char* argn = is_prepare ? "prepare() argument 1" : "query() argument 1";
+    pyl_value v = api->arg(vm, 0);
+    int t = api->type(vm, v);
+    if (t != PYL_T_STR && t != PYL_T_BYTES) {
+      madb_raise_builtin(api, vm, "TypeError", "%s must be str or bytes", argn);
+      return (SqlCtx){0};
+    }
+    size_t n = 0;
+    const void* s = t == PYL_T_STR ? (const void*)api->str_data(vm, v, &n)
+                                   : (const void*)api->bytes_data(vm, v, &n);
+    x.sql = (char*)malloc(n + 1);
+    if (!x.sql) {
+      madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+      return (SqlCtx){0};
+    }
+    memcpy(x.sql, s ? s : "", n);
+    x.sql[n] = 0;
+    x.sqllen = n;
+  }
   if (api->pending(vm)) return (SqlCtx){0};
   if (nargs >= 2) {
     int64_t v = api->as_int(vm, api->arg(vm, 1), &ok);

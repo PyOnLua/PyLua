@@ -309,8 +309,12 @@ class SSLSocket(_socket.socket):
 
     def _ssl_wait(self, status):
         if status == SSL_ERROR_WANT_READ:
+            if self._timeout == 0:
+                raise SSLWantReadError('The operation did not complete (read)')
             self._wait(False)
         elif status == SSL_ERROR_WANT_WRITE:
+            if self._timeout == 0:
+                raise SSLWantWriteError('The operation did not complete (write)')
             self._wait(True)
         else:
             return False

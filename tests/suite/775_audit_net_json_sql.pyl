@@ -1,0 +1,93 @@
+# 775 — 审核-15 MEDIUM：ssl 非阻塞 WANT 错误、urllib NFKC 回退、
+# mariadb _sql 解析/URI/bytes 文本协议、json 钩子/strict/BOM/raw_decode。
+import ssl
+import json
+from urllib.parse import urlsplit
+from db.drivers.mariadb._sql import (parse_statement, parse_uri,
+                                     substitute_parameters, SQL_UPDATE, SQL_OTHER)
+
+class FakeSSL:
+    def read(self, n):
+        return (None, ssl.SSL_ERROR_WANT_READ, 0)
+    def write(self, data):
+        return (0, ssl.SSL_ERROR_WANT_WRITE, 0)
+
+s = ssl.SSLSocket.__new__(ssl.SSLSocket)
+s._sslobj = FakeSSL()
+s._context = None
+s._timeout = 0.0
+s.suppress_ragged_eofs = True
+r = []
+for fn in (lambda: s.read(1), lambda: s.write(b'x')):
+    try:
+        fn()
+        r.append('NOERR')
+    except Exception as e:
+        r.append(type(e).__name__)
+print('ssl-want', r)
+assert r == ['SSLWantReadError', 'SSLWantWriteError']
+
+def nfkc(ch):
+    try:
+        urlsplit('http://ex' + ch + 'ample.com/path')
+        return 'ok'
+    except ValueError:
+        return 'ValueError'
+
+print('nfkc', [nfkc(c) for c in ('\u2100', '\uff0f', '\uff20', '\u2044')])
+assert [nfkc(c) for c in ('\u2100', '\uff0f', '\uff20', '\u2044')] == \
+       ['ValueError', 'ValueError', 'ValueError', 'ok']
+
+p1 = parse_statement("  -- c\nUPDATE t SET a=1")
+p2 = parse_statement("   \t\n UPDATE t SET a=1")
+p3 = parse_statement("  /* c */ INSERT INTO t VALUES (1)")
+bs = chr(92)
+p4 = parse_statement("SELECT '" + 'a' + bs + bs + "', ?")
+p5 = parse_statement("SELECT '" + bs + "'' , ?")
+print('sql-cmd', p1.command == SQL_UPDATE, p2.command == SQL_UPDATE,
+      p3.command != SQL_OTHER, p4.paramcount, p5.paramcount)
+assert p1.command == SQL_UPDATE and p2.command == SQL_UPDATE
+assert p4.paramcount == 1 and p5.paramcount == 1
+
+def esc(v):
+    return v
+
+res = substitute_parameters("SELECT ?", parse_statement("SELECT ?").paramlist,
+                            [b'\x00\xff'], esc)
+res2 = substitute_parameters("SELECT ?, ?", parse_statement("SELECT ?, ?").paramlist,
+                             [b'ab', 'cd'], esc)
+print('sql-bytes', type(res).__name__, res == b"SELECT '\x00\xff'",
+      type(res2).__name__, res2 == b"SELECT 'ab', 'cd'")
+assert res == b"SELECT '\x00\xff'" and res2 == b"SELECT 'ab', 'cd'"
+
+u = parse_uri('mariadb://u:p@h/db?user=123&password=456&database=789&port=3307&x=1.5&autocommit=on')
+print('uri-types', type(u['user']).__name__, u['user'],
+      type(u['password']).__name__, u['password'],
+      type(u['database']).__name__, u['database'],
+      u['port'], u['x'], u['autocommit'])
+assert u['user'] == '123' and u['password'] == '456' and u['database'] == '789'
+assert u['port'] == 3307 and u['x'] == 1.5 and u['autocommit'] is True
+
+def jerr(fn):
+    try:
+        r = fn()
+        return 'ok:' + repr(r)
+    except Exception as e:
+        return type(e).__name__ + ':' + str(getattr(e, 'pos', ''))
+
+print('json-hook', jerr(lambda: json.loads('1', parse_int=lambda x: (_ for _ in ()).throw(ValueError('u')))))
+print('json-num', jerr(lambda: json.loads('01', parse_int=int)),
+      jerr(lambda: json.loads('1.', parse_float=float)),
+      jerr(lambda: json.loads('.5', parse_float=float)))
+print('json-pairs', json.loads('{"a":1,"a":2}', object_pairs_hook=list))
+print('json-strict', json.JSONDecoder(strict=False).decode('"a\nb"'),
+      jerr(lambda: json.JSONDecoder(strict=True).decode('"a\nb"')))
+print('json-decoder-nan', str(json.JSONDecoder().decode('NaN')),
+      str(json.JSONDecoder().decode('-Infinity')))
+print('json-raw', json.JSONDecoder().raw_decode('{"a":1} trailing'),
+      json.JSONDecoder().raw_decode('xx {"a":1}', 3)[0],
+      jerr(lambda: json.JSONDecoder().raw_decode('   ')),
+      jerr(lambda: json.JSONDecoder().raw_decode('{bad} rest')))
+print('json-bom', jerr(lambda: json.loads('\ufeff{}')),
+      json.loads(b'\xef\xbb\xbf{"a":1}'))
+print('775 done')

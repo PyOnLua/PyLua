@@ -76,6 +76,7 @@ def parse_statement(statement, server_version=0):
     out = []
     offset = 0            # 已输出的字符数 = 占位符在改写后语句里的位置
     in_literal = ''       # 当前所在的引号（' " `）；空串 = 不在字面量里
+    lit_esc = False       # 字面量内上一字符是未配对的反斜杠（奇偶转义正确性）
     lastchar = ''
     in_comment = False    # /* ... */ 内（不生效的版本注释也算）
     comment_eol = False   # # 或 -- 到行尾的注释内
@@ -111,14 +112,20 @@ def parse_statement(statement, server_version=0):
             continue
         if in_literal:
             emit(c)
-            if c == in_literal and (in_literal == '`' or lastchar != '\\'):
+            if in_literal != '`' and lit_esc:
+                lit_esc = False
+            elif in_literal != '`' and c == '\\':
+                lit_esc = True
+            elif c == in_literal:
                 in_literal = ''
+                lit_esc = False
             lastchar = c
             i += 1
             continue
         # ---- 此起：不在注释里，也不在字面量里 ----
         if c == "'" or c == '"' or c == '`':
             in_literal = c
+            lit_esc = False
         elif c == '/' and nxt == '*':
             emit('/*')
             i += 2
@@ -190,8 +197,8 @@ def parse_statement(statement, server_version=0):
                     lastchar = '?'
                     i = vend + 2
                     continue
-        # ---- 命令类型：只在首个被检视的位置判定（上游 check_keyword：其后须是空白）----
-        if p.command == SQL_NONE:
+        # ---- 命令类型：首个非空白字符判定（前导空白/注释不得提前判成 SQL_OTHER）----
+        if p.command == SQL_NONE and not c.isspace():
             for kw, klen, cmd in _BINARY_COMMANDS:
                 if _keyword_at(statement, i, n, kw, klen):
                     p.command = cmd
@@ -257,9 +264,15 @@ def format_param(val, escape_string):
     if isinstance(val, datetime.timedelta):
         return "'" + format_timedelta(val) + "'"
     if isinstance(val, (bytes, bytearray)):
-        return "'" + escape_string(bytes(val).decode('latin1')) + "'"
+        esc = escape_string(bytes(val))
+        if isinstance(esc, (bytes, bytearray)):
+            return b"'" + bytes(esc) + b"'"
+        return "'" + esc + "'"
     if isinstance(val, memoryview):
-        return "'" + escape_string(val.tobytes().decode('latin1')) + "'"
+        esc = escape_string(val.tobytes())
+        if isinstance(esc, (bytes, bytearray)):
+            return b"'" + bytes(esc) + b"'"
+        return "'" + esc + "'"
     return "'" + escape_string(str(val)) + "'"
 
 
@@ -278,6 +291,19 @@ def substitute_parameters(sql, paramlist, values, escape_string):
         last = ofs
     parts.append(sql[:last])
     parts.reverse()
+    has_bytes = False
+    for p in parts:
+        if isinstance(p, (bytes, bytearray)):
+            has_bytes = True
+            break
+    if has_bytes:
+        out = []
+        for p in parts:
+            if isinstance(p, (bytes, bytearray)):
+                out.append(bytes(p))
+            else:
+                out.append(p.encode('utf-8'))
+        return b''.join(out)
     return ''.join(parts)
 
 
@@ -354,6 +380,11 @@ def parse_uri(uri):
         path = path[1:]
     if path:
         kw['database'] = _urlparse.unquote(path)
-    for key in _urlparse.parse_qs(sp.query):
-        kw[key] = _uri_value(_urlparse.parse_qs(sp.query)[key][0])
+    text_keys = ('user', 'password', 'database', 'host', 'unix_socket')
+    for key, vals in _urlparse.parse_qs(sp.query).items():
+        val = vals[0]
+        if key in text_keys:
+            kw[key] = val
+        else:
+            kw[key] = _uri_value(val)
     return kw

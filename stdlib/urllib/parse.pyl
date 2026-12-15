@@ -505,22 +505,38 @@ def _splitnetloc(url, start=0):
             delim = min(delim, wdelim)     # use earliest delim position
     return url[start:delim], url[delim:]   # return (domain, rest)
 
+# BMP 中 NFKC 会引入 URL 分隔符 '/?#@:' 的兼容字符（CPython unicodedata 对拍枚举；
+# 本仓无 unicodedata 时用此表做等价混淆检查）。
+_NFKC_DELIM_MAP = {
+    '\u2047': '??', '\u2048': '?!', '\u2049': '!?',
+    '\u2100': 'a/c', '\u2101': 'a/s', '\u2105': 'c/o', '\u2106': 'c/u',
+    '\u2a74': '::=',
+    '\ufe13': ':', '\ufe16': '?', '\ufe55': ':', '\ufe56': '?',
+    '\ufe5f': '#', '\ufe6b': '@',
+    '\uff03': '#', '\uff0f': '/', '\uff1a': ':', '\uff1f': '?', '\uff20': '@',
+}
+
+def _nfkc_delim_fallback(n):
+    out = []
+    for c in n:
+        r = _NFKC_DELIM_MAP.get(c)
+        out.append(r if r is not None else c)
+    return ''.join(out)
+
 def _checknetloc(netloc):
     if not netloc or _is_ascii(netloc):
         return
     # looking for characters like \u2100 that expand to 'a/c'
     # IDNA uses NFKC equivalence, so normalize for this check
-    try:
-        import unicodedata
-    except ImportError:
-        # 本仓未移植 unicodedata：跳过 NFKC 混淆检查（宁可放行，也不能让
-        # 非 ASCII 主机名的 urlsplit 直接 ImportError）。
-        return
     n = netloc.replace('@', '')   # ignore characters already included
     n = n.replace(':', '')        # but not the surrounding text
     n = n.replace('#', '')
     n = n.replace('?', '')
-    netloc2 = unicodedata.normalize('NFKC', n)
+    try:
+        import unicodedata
+        netloc2 = unicodedata.normalize('NFKC', n)
+    except ImportError:
+        netloc2 = _nfkc_delim_fallback(n)
     if n == netloc2:
         return
     for c in '/?#@:':
