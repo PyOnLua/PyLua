@@ -1062,7 +1062,10 @@ extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 static pyl_value type_of(const pyl_ApiV1* api, pyl_vm* vm, const pyl_obj_hooks* hooks) {
   int err = 0;
   pyl_value probe = pg_new_object(api, vm, hooks, NULL, NULL);
-  pyl_value t = api->getattr(vm, probe, "__class__", &err);
+  pyl_value t;
+  if (api->pending(vm) || probe == PYL_UNDEF) return PYL_UNDEF;
+  t = api->getattr(vm, probe, "__class__", &err);
+  if (api->pending(vm)) return PYL_UNDEF;
   return err ? PYL_NONE : t;
 }
 
@@ -1086,10 +1089,18 @@ extern "C" pyl_value pyl_module__psycopg(const pyl_ApiV1* api, pyl_vm* vm, uint3
   api->module_set(vm, m, "escape_string", api->new_function(vm, f_escape_string, NULL));
   api->module_set(vm, m, "escape_bytea", api->new_function(vm, f_escape_bytea, NULL));
   api->module_set(vm, m, "unescape_bytea", api->new_function(vm, f_unescape_bytea, NULL));
-  api->module_set(vm, m, "PGconn", type_of(api, vm, &PG_CONN_HOOKS));
-  api->module_set(vm, m, "PGresult", type_of(api, vm, &PG_RES_HOOKS));
-  api->module_set(vm, m, "PGcancel", type_of(api, vm, &PG_CANCEL_HOOKS));
-  api->module_set(vm, m, "PGcancelConn", type_of(api, vm, &PG_CANCEL_CONN_HOOKS));
+  {
+    const pyl_obj_hooks* hs[4] = {&PG_CONN_HOOKS, &PG_RES_HOOKS, &PG_CANCEL_HOOKS,
+                                  &PG_CANCEL_CONN_HOOKS};
+    const char* names[4] = {"PGconn", "PGresult", "PGcancel", "PGcancelConn"};
+    int i;
+    for (i = 0; i < 4; i++) {
+      pyl_value tv = type_of(api, vm, hs[i]);
+      if (api->pending(vm) || tv == PYL_UNDEF) return PYL_UNDEF;
+      api->module_set(vm, m, names[i], tv);
+      if (api->pending(vm)) return PYL_UNDEF;
+    }
+  }
   return m;
 } catch (...) {
   return api->raise(vm, "_psycopg: C++ exception escaped plugin entry");

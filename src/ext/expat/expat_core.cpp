@@ -157,19 +157,28 @@ static void XMLCALL cb_start(void* ud, const XML_Char* name, const XML_Char** at
   int i, n = 0;
   CB_BEGIN(c);
   namev = api->new_str(vm, name, strlen(name));
-  for (i = 0; atts && atts[i]; i += 2) n++;
+  if (atts) {
+    if (c->specified) {
+      // expat 按槽位计数（偶数值 = 属性个数×2）；仅报告文档中显式出现的属性
+      n = XML_GetSpecifiedAttributeCount(c->parser);
+      if (n < 0) n = 0;
+    } else {
+      for (i = 0; atts[i]; i += 2) n++;
+      n *= 2;
+    }
+  }
   if (c->ordered) {
     attrs = api->new_list(vm);
-    for (i = 0; i < n; i++) {
-      api->list_push(vm, attrs, api->new_str(vm, atts[i * 2], strlen(atts[i * 2])));
-      api->list_push(vm, attrs, api->new_str(vm, atts[i * 2 + 1], strlen(atts[i * 2 + 1])));
+    for (i = 0; i < n; i += 2) {
+      api->list_push(vm, attrs, api->new_str(vm, atts[i], strlen(atts[i])));
+      api->list_push(vm, attrs, api->new_str(vm, atts[i + 1], strlen(atts[i + 1])));
     }
   } else {
     attrs = api->new_dict(vm);
-    for (i = 0; i < n; i++)
+    for (i = 0; i < n; i += 2)
       api->dict_set(vm, attrs,
-                    api->new_str(vm, atts[i * 2], strlen(atts[i * 2])),
-                    api->new_str(vm, atts[i * 2 + 1], strlen(atts[i * 2 + 1])));
+                    api->new_str(vm, atts[i], strlen(atts[i])),
+                    api->new_str(vm, atts[i + 1], strlen(atts[i + 1])));
   }
   args[0] = namev;
   args[1] = attrs;
@@ -399,10 +408,23 @@ static int XMLCALL cb_external_ref(XML_Parser parser, const XML_Char* context,
     a[1] = str_or_none(c, base);
     a[2] = str_or_none(c, sysid);
     a[3] = str_or_none(c, pubid);
-    c->api->pcall(c->vm, fn, a, 4, &err);
-    if (err) {
-      c->failed = 1;
-      rc = XML_STATUS_ERROR;
+    {
+      pyl_value rv = c->api->pcall(c->vm, fn, a, 4, &err);
+      if (err) {
+        c->failed = 1;
+        rc = XML_STATUS_ERROR;
+      } else {
+        int terr = 0;
+        int tr = c->api->truth(c->vm, rv, &terr);
+        if (terr) {
+          c->failed = 1;
+          rc = XML_STATUS_ERROR;
+        } else if (!tr) {
+          // CPython pyexpat：ExternalEntityRefHandler 返回假值即中止解析
+          c->failed = 1;
+          rc = XML_STATUS_ERROR;
+        }
+      }
     }
   }
   if (c->api->pending(c->vm)) {
@@ -653,9 +675,13 @@ static pyl_value f_set_base(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
   }
   memcpy(nb, s, n);
   nb[n] = '\0';
+  if (XML_SetBase(po->p, nb) != XML_STATUS_OK) {
+    free(nb);
+    api->raise(vm, "pyexpat: set_base failed");
+    return PYL_UNDEF;
+  }
   free(po->base);
   po->base = nb;
-  XML_SetBase(po->p, po->base);
   return PYL_NONE;
 }
 
@@ -817,7 +843,11 @@ static pyl_value f_new_parser(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
     if (api->type(vm, api->arg(vm, 0)) == PYL_T_STR) {
       size_t n = 0;
       const char* s = api->str_data(vm, api->arg(vm, 0), &n);
-      if (s && n < sizeof enc) { memcpy(enc, s, n); enc[n] = 0; encp = enc; }
+      if (n > 0 && (!s || n >= sizeof enc || memchr(s, '\0', n) != NULL)) {
+        api->raise(vm, "pyexpat: invalid encoding name");
+        return PYL_UNDEF;
+      }
+      if (n > 0) { memcpy(enc, s, n); enc[n] = 0; encp = enc; }
     } else if (api->type(vm, api->arg(vm, 0)) != PYL_T_NONE) {
       api->raise(vm, "pyexpat: encoding must be str or None");
       return PYL_UNDEF;
@@ -827,8 +857,9 @@ static pyl_value f_new_parser(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
     if (api->type(vm, api->arg(vm, 1)) == PYL_T_STR) {
       size_t n = 0;
       const char* s = api->str_data(vm, api->arg(vm, 1), &n);
-      if (!s || n != 1) {
-        if (!s || n != 1) api->raise(vm, "pyexpat: namespace_separator must be one char");
+      if (!s || n != 1 || s[0] == '\0') {
+        if (!s || n != 1 || s[0] == '\0')
+          api->raise(vm, "pyexpat: namespace_separator must be one char");
         return PYL_UNDEF;
       }
       sep[0] = s[0];

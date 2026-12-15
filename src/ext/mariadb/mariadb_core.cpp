@@ -322,7 +322,9 @@ pyl_value madb_type_cls(const pyl_ApiV1* api, pyl_vm* vm, const char* attr) {
     return PYL_NONE;
   }
   if (st && idx >= 0) {
-    st->cls[idx] = api->handle_retain(vm, v);  // 临时句柄 → 持久句柄（跨调用有效）
+    pyl_value hv = api->handle_retain(vm, v);  // 临时句柄 → 持久句柄（跨调用有效）
+    if (api->pending(vm) || hv == PYL_UNDEF) return PYL_UNDEF;
+    st->cls[idx] = hv;
     st->cls_state[idx] = 1;
     return st->cls[idx];
   }
@@ -569,6 +571,7 @@ void madb_res_release(MadbRes* r) {
   }
   g_ma.free_result(r->res);
   r->res = NULL;
+  r->gen++;
 }
 
 // 丢弃一条查询的后续结果集（多语句/存储过程），让连接回到可发命令状态。
@@ -900,14 +903,24 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
           flag |= (unsigned long)v;
         break;
       }
-      case CO_AUTOCOMMIT:
+      case CO_AUTOCOMMIT: {
+        int tr;
         if (t != PYL_T_BOOL && t != PYL_T_INT) {  // 不跑 __bool__：脚本重入会在本函数内异常
           snprintf(ebuf, sizeof ebuf, "connect(): '%s' must be an integer/bool", nbuf);
           break;
         }
-        autocommit = api->truth(vm, val, &err) ? 1 : 0;
+        err = 0;
+        tr = api->truth(vm, val, &err);
+        if (err) {
+          free_all(carg, 5);
+          free_all(sopts, (int)(sizeof sopts / sizeof sopts[0]));
+          g_ma.close(mysql);
+          return PYL_UNDEF;
+        }
+        autocommit = tr ? 1 : 0;
         have_auto = 1;
         break;
+      }
       case CO_UINT:
       case CO_BOOL:
       case CO_SIZE: {
@@ -960,13 +973,23 @@ static pyl_value f_connect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
         g_ma.optionsv(mysql, o->opt, s);
         break;
       }
-      case CO_COMPRESS:
+      case CO_COMPRESS: {
+        int tr;
         if (t != PYL_T_BOOL && t != PYL_T_INT) {
           snprintf(ebuf, sizeof ebuf, "connect(): '%s' must be an integer/bool", nbuf);
           break;
         }
-        if (api->truth(vm, val, &err)) g_ma.optionsv(mysql, MADB_OPT_COMPRESS, NULL);
+        err = 0;
+        tr = api->truth(vm, val, &err);
+        if (err) {
+          free_all(carg, 5);
+          free_all(sopts, (int)(sizeof sopts / sizeof sopts[0]));
+          g_ma.close(mysql);
+          return PYL_UNDEF;
+        }
+        if (tr) g_ma.optionsv(mysql, MADB_OPT_COMPRESS, NULL);
         break;
+      }
     }
   }
   if (ebuf[0]) {

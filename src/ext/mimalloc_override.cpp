@@ -18,9 +18,63 @@
 // 独立编译不继承覆盖。POSIX 下 glibc 的 malloc 可被符号插入，回落路径正常不触发。
 
 #include <mimalloc.h>
-#include <mimalloc-new-delete.h>   // 全局 operator new/delete（仅此一个 TU 引入）
 
 #include <cstddef>
+#include <new>
+
+// 全局 operator new/delete（仅此一个 TU 定义）。不用上游 mimalloc-new-delete.h：
+// 其 operator new 直接调用 C 版 mi_new —— 在 C 编译的 static.c 里 OOM 会 abort()；
+// 这里显式检查 mi_malloc* 返回 NULL 并抛 std::bad_alloc，满足 C++ new 契约。
+void* operator new(std::size_t n) {
+  void* p = mi_malloc(n ? n : 1);
+  if (!p) throw std::bad_alloc();
+  return p;
+}
+void* operator new[](std::size_t n) {
+  void* p = mi_malloc(n ? n : 1);
+  if (!p) throw std::bad_alloc();
+  return p;
+}
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
+  return mi_malloc(n ? n : 1);
+}
+void* operator new[](std::size_t n, const std::nothrow_t&) noexcept {
+  return mi_malloc(n ? n : 1);
+}
+void* operator new(std::size_t n, std::align_val_t al) {
+  void* p = mi_malloc_aligned(n ? n : 1, static_cast<std::size_t>(al));
+  if (!p) throw std::bad_alloc();
+  return p;
+}
+void* operator new[](std::size_t n, std::align_val_t al) {
+  void* p = mi_malloc_aligned(n ? n : 1, static_cast<std::size_t>(al));
+  if (!p) throw std::bad_alloc();
+  return p;
+}
+void* operator new(std::size_t n, std::align_val_t al, const std::nothrow_t&) noexcept {
+  return mi_malloc_aligned(n ? n : 1, static_cast<std::size_t>(al));
+}
+void* operator new[](std::size_t n, std::align_val_t al, const std::nothrow_t&) noexcept {
+  return mi_malloc_aligned(n ? n : 1, static_cast<std::size_t>(al));
+}
+void operator delete(void* p) noexcept { mi_free(p); }
+void operator delete[](void* p) noexcept { mi_free(p); }
+void operator delete(void* p, std::size_t) noexcept { mi_free(p); }
+void operator delete[](void* p, std::size_t) noexcept { mi_free(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { mi_free(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { mi_free(p); }
+void operator delete(void* p, std::align_val_t al) noexcept {
+  mi_free_aligned(p, static_cast<std::size_t>(al));
+}
+void operator delete[](void* p, std::align_val_t al) noexcept {
+  mi_free_aligned(p, static_cast<std::size_t>(al));
+}
+void operator delete(void* p, std::size_t, std::align_val_t al) noexcept {
+  mi_free_aligned(p, static_cast<std::size_t>(al));
+}
+void operator delete[](void* p, std::size_t, std::align_val_t al) noexcept {
+  mi_free_aligned(p, static_cast<std::size_t>(al));
+}
 
 #if defined(_WIN32)
 #include <windows.h>

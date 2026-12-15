@@ -1,0 +1,112 @@
+# 759 — 审核-15 MEDIUM 扩展回归：
+#   sqlite3 UDF None 删除/非 callable 拒绝/空 bytearray 返回 blob、
+#   hashlib 空假值 data 校验与原生 NUL、expat specified_attributes/ExternalEntityRefHandler、
+#   complex 大指数 __pow__ 顺序。
+import sqlite3
+import hashlib
+import _hashlib
+import xml.parsers.expat as expat
+import complex as cmod
+
+# ---- sqlite3 ----
+con = sqlite3.connect(":memory:")
+cur = con.cursor()
+con.create_function("eb", 0, lambda: bytearray())
+cur.execute("select eb() is null, typeof(eb()), length(eb())")
+r = cur.fetchone()
+eb_ok = r == (0, 'blob', 0)
+
+con.create_function("add2", 1, lambda x: x + 2)
+cur.execute("select add2(1)")
+v1 = cur.fetchone()
+cur.close()
+cur = con.cursor()
+con.create_function("add2", 1, None)
+try:
+    cur.execute("select add2(1)").fetchone()
+    del_ok = False
+except sqlite3.OperationalError:
+    del_ok = True
+cur.close()
+cur = con.cursor()
+
+con.create_function("dd", 1, lambda x: x + 1, deterministic=True)
+cur.close()
+cur = con.cursor()
+con.create_function("dd", 1, None)
+try:
+    cur.execute("select dd(1)").fetchone()
+    del_det_ok = False
+except sqlite3.OperationalError:
+    del_det_ok = True
+cur.close()
+cur = con.cursor()
+
+bad_callable = False
+try:
+    con.create_function("bad", 1, 123)
+except TypeError:
+    bad_callable = True
+con.close()
+print('sqlite', eb_ok, v1 == (3,), del_ok, del_det_ok, bad_callable)
+assert eb_ok and v1 == (3,) and del_ok and del_det_ok and bad_callable
+
+# ---- hashlib ----
+h_str = False
+try:
+    hashlib.new('sha256', '')
+except TypeError:
+    h_str = True
+h_none = False
+try:
+    hashlib.new('sha256', None)
+except TypeError:
+    h_none = True
+h_nul = False
+try:
+    _hashlib.new('md5\x00x')
+except Exception:
+    h_nul = True
+h_empty = hashlib.new('sha256', b'').digest() == hashlib.sha256().digest()
+print('hashlib', h_str, h_none, h_nul, h_empty)
+assert h_str and h_none and h_nul and h_empty
+
+# ---- expat ----
+xml = (b'<!DOCTYPE r [<!ELEMENT r EMPTY><!ATTLIST r a CDATA "d" b CDATA #IMPLIED>]'
+       b'><r b="x"/>')
+
+p = expat.ParserCreate()
+seen0 = []
+p.StartElementHandler = lambda name, attrs: seen0.append(attrs)
+p.Parse(xml, True)
+
+p2 = expat.ParserCreate()
+seen1 = []
+p2.specified_attributes = 1
+p2.StartElementHandler = lambda name, attrs: seen1.append(attrs)
+p2.Parse(xml, True)
+spec_ok = ('a' in seen0[0] and 'b' in seen0[0] and
+           'a' not in seen1[0] and 'b' in seen1[0])
+
+p3 = expat.ParserCreate()
+p3.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_ALWAYS)
+p3.ExternalEntityRefHandler = lambda context, base, sysid, pubid: 0
+try:
+    p3.Parse(b'<!DOCTYPE r [<!ENTITY e SYSTEM "x.txt">]><r>&e;</r>', True)
+    ext_ok = False
+except expat.ExpatError:
+    ext_ok = True
+
+bad_enc = False
+try:
+    expat.ParserCreate('x' * 100)
+except Exception:
+    bad_enc = True
+print('expat', spec_ok, ext_ok, bad_enc)
+assert spec_ok and ext_ok and bad_enc
+
+# ---- complex ----
+r = cmod.complex(0.5, 0.5) ** 1e30
+print('complex', type(r).__name__)
+assert isinstance(r, cmod.complex)
+print('759 done')

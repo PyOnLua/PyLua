@@ -81,6 +81,7 @@ typedef struct MadbRes {
   unsigned int warnings, server_status;
   char* info;
   int unbuffered, eof;
+  uint64_t gen;  // 结果集身份代际：fetch 循环跨 gc_poll 校验，防重入换结果/清空混读
   struct MadbRes *next, *prev;
 } MadbRes;
 
@@ -89,6 +90,7 @@ typedef struct MadbStmt {
   MadbConn* conn;
   madb_stmt* stmt;  // NULL = 已关闭或已失效
   int dead;         // 连接 close/reconnect/reset 之后：不再可用
+  uint64_t gen;     // 语句身份代际：fetch 循环跨 gc_poll 校验，防重入换语句/结果混读
   int busy;         // execute/fetch 原生窗口重入计数（close/next_result/再 execute 拒绝）
   int executed, has_result, stored, eof, cursor;
   MadbField* fields;

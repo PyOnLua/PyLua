@@ -78,6 +78,7 @@ static pyl_value conn_reconnect(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
   if (api->pending(vm)) return PYL_UNDEF;
   if (!conn_check_idle(api, vm, c, "reconnect()")) return PYL_UNDEF;
   MadbActiveGuard active(c);
+  madb_conn_clear_pending(c);  // 未读尽的结果集必须先释放，库才允许 reconnect
   g_ma.get_option(c->db, MADB_OPT_RECONNECT, &old);
   g_ma.optionsv(c->db, MADB_OPT_RECONNECT, &one);
   if (g_ma.reconnect(c->db)) {

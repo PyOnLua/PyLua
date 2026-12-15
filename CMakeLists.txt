@@ -72,12 +72,17 @@ if(PYL_USE_MIMALLOC)
   target_include_directories(mimalloc_override PUBLIC ${MIM_DIR}/include)
   target_compile_definitions(mimalloc_override PUBLIC PYL_USE_MIMALLOC=1)
   target_compile_definitions(mimalloc_override PRIVATE NDEBUG)
+  set_target_properties(mimalloc_override PROPERTIES POSITION_INDEPENDENT_CODE ON)
   if(NOT MSVC)
     target_compile_options(mimalloc_override PRIVATE -w)
   endif()
 endif()
 # 仓内可重编译源码经上游 mimalloc-override.h 宏改写；插件 MODULE 目标不加强制 include。
 function(pyl_mimalloc_force_include tgt)
+  if(PYL_USE_MIMALLOC)
+    target_include_directories(${tgt} PRIVATE
+      ${CMAKE_SOURCE_DIR}/third_party/mimalloc/include)
+  endif()
   if(PYL_USE_MIMALLOC AND NOT MSVC)
     target_compile_options(${tgt} PRIVATE
       -include ${CMAKE_SOURCE_DIR}/src/ext/mimalloc_force_include.h)

@@ -59,6 +59,7 @@ static void capture_err(madb_mysql* db, unsigned int* e, char* msg, size_t msgca
 // 取出当前结果集并拷贝列元数据。失败（取结果或拷贝出错）返回 0 并不留底层句柄。
 static int res_load_fields(MadbRes* r) {
   unsigned int nf = g_ma.field_count(r->conn->db);
+  r->gen++;
   madb_field* f;
   madb_fields_free(r->fields);
   r->fields = NULL;
@@ -213,8 +214,10 @@ static pyl_value res_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
   rowtype = madb_rowtype_arg(api, vm, nargs, 1);
   named_cls = nargs >= 3 ? api->arg(vm, 2) : PYL_NONE;
   list = api->new_list(vm);
+  if (api->pending(vm)) return PYL_UNDEF;
   uint32_t mk = api->temp_mark(vm);  // 每行结束释放该行的临时句柄（list 在水位之前）
   int64_t nrow = 0;
+  uint64_t gen0 = r->gen;
   while (n < 0 || n > 0) {
     pyl_value row = res_fetch_one(api, vm, r, rowtype, named_cls, &err);
     if (row == PYL_NONE) break;
@@ -226,9 +229,15 @@ static pyl_value res_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
       return PYL_UNDEF;
     }
     // list_push 只扩容不产 safepoint；row 从返回到入表之间没有 GC 点，无需逐行挂根。
-    api->list_push(vm, list, row);
+    if (api->list_push(vm, list, row) != 0) return PYL_UNDEF;
     api->temp_release(vm, mk);
-    if ((++nrow & 1023) == 0) api->gc_poll(vm);
+    if ((++nrow & 1023) == 0) {
+      api->gc_poll(vm);
+      if (r->gen != gen0 || !r->res || !r->conn || r->conn->closed) {
+        madb_raise_db(api, vm, "ProgrammingError", "result changed during fetch_rows()");
+        return PYL_UNDEF;
+      }
+    }
     if (n > 0) n--;
   }
   return list;

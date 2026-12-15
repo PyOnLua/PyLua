@@ -55,6 +55,7 @@ class _Hash:
 
 def new(name, data=b'', **kwargs):
     name = _check_name(name)
+    _check_data(data)
     h = _Hash(_hashlib.new(name))
     if data:
         h.update(data)

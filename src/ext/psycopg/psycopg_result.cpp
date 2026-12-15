@@ -100,10 +100,12 @@ static int res_arg_index(const pyl_ApiV1* api, pyl_vm* vm, int i, const char* ar
 
 // 描述项第 k 项 → 整数（越界截断成 int，同 ctypes 的 c_int）
 static int desc_int(const pyl_ApiV1* api, pyl_vm* vm, pyl_value d, int idx, int k) {
-  pyl_value v = api->getitem(vm, d, api->new_int(vm, k), NULL);
+  int err = 0;
   int ok = 0;
   int64_t x;
-  if (v == PYL_UNDEF) {
+  pyl_value v = api->getitem(vm, d, api->new_int(vm, k), &err);
+  if (api->pending(vm)) return -1;
+  if (err || v == PYL_UNDEF) {
     pg_raise_builtin(api, vm, "TypeError", "descriptions[%d][%d] is missing", idx, k);
     return -1;
   }
@@ -146,14 +148,28 @@ static int setattrs_fill_cb(pyl_vm* vm, void* ud) {
     int64_t len;
     int err = 0;
     if ((i & 255) == 0) api->gc_poll(vm);  // x->descs 在实参区有根；当前项是句柄（本身即根）
-    d = api->getitem(vm, x->descs, api->new_int(vm, i), NULL);
-    len = api->len(vm, d, &err);
-    if (d == PYL_UNDEF || err || len != 7) {
+    d = api->getitem(vm, x->descs, api->new_int(vm, i), &err);
+    if (api->pending(vm)) return -1;
+    if (err || d == PYL_UNDEF) {
       pg_raise_builtin(api, vm, "TypeError", "descriptions[%d] must be a sequence of 7 items", i);
       return -1;
     }
-    x->names[i] =
-        (char*)pg_bytes_dup(api, vm, api->getitem(vm, d, api->new_int(vm, 0), NULL), "name", NULL);
+    len = api->len(vm, d, &err);
+    if (api->pending(vm)) return -1;
+    if (err || len != 7) {
+      pg_raise_builtin(api, vm, "TypeError", "descriptions[%d] must be a sequence of 7 items", i);
+      return -1;
+    }
+    {
+      pyl_value nv = api->getitem(vm, d, api->new_int(vm, 0), &err);
+      if (api->pending(vm)) return -1;
+      if (err || nv == PYL_UNDEF) {
+        pg_raise_builtin(api, vm, "TypeError", "descriptions[%d] name is missing", i);
+        return -1;
+      }
+      x->names[i] = (char*)pg_bytes_dup(api, vm, nv, "name", NULL);
+      if (api->pending(vm) || !x->names[i]) return -1;
+    }
     x->atts[i].name = (char*)x->names[i];
     x->atts[i].tableid = (lpq_oid)desc_int(api, vm, d, i, 1);
     if (api->pending(vm)) return -1;
@@ -272,6 +288,7 @@ static pyl_value res_get_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   if (want < 0 || want > (int64_t)nr - start) want = (int64_t)nr - start;
   nf = res_col_count(r);
   out = api->new_list(vm);
+  if (api->pending(vm)) return PYL_UNDEF;
   uint32_t mk = api->temp_mark(vm);  // 逐行释放临时句柄（out 在水位之前）
   int64_t nrow = 0;
   for (row = (int)start; row < (int)start + (int)want; row++) {
@@ -280,17 +297,22 @@ static pyl_value res_get_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
       return PYL_UNDEF;
     }
     rowv = api->new_list(vm);
+    if (api->pending(vm)) return PYL_UNDEF;
     for (col = 0; col < nf; col++) {
       int len = g_pg.getlength(r->res, row, col);
+      pyl_value cell;
       if (len)
-        api->list_push(vm, rowv, api->new_bytes(vm, g_pg.getvalue(r->res, row, col), (size_t)len));
+        cell = api->new_bytes(vm, g_pg.getvalue(r->res, row, col), (size_t)len);
       else
-        api->list_push(vm, rowv,
-                       g_pg.getisnull(r->res, row, col) ? PYL_NONE : api->new_bytes(vm, "", 0));
+        cell = g_pg.getisnull(r->res, row, col) ? PYL_NONE : api->new_bytes(vm, "", 0);
+      if (api->pending(vm) || api->list_push(vm, rowv, cell) != 0) return PYL_UNDEF;
     }
-    api->list_push(vm, out, rowv);
+    if (api->list_push(vm, out, rowv) != 0) return PYL_UNDEF;
     api->temp_release(vm, mk);
-    if ((++nrow & 1023) == 0) api->gc_poll(vm);
+    if ((++nrow & 1023) == 0) {
+      api->gc_poll(vm);
+      if (api->pending(vm)) return PYL_UNDEF;
+    }
   }
   api->temp_release(vm, mk);
   return out;

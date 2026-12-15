@@ -69,7 +69,7 @@ pyl_value madb_call_ctor(const pyl_ApiV1* api, pyl_vm* vm, const char* attr,
   pyl_value cls = madb_type_cls(api, vm, attr);
   int err = 0;
   pyl_value v;
-  if (cls == PYL_NONE) return PYL_UNDEF;
+  if (cls == PYL_NONE || cls == PYL_UNDEF || api->pending(vm)) return PYL_UNDEF;
   v = api->pcall(vm, cls, args, n, &err);
   return err ? PYL_UNDEF : v;
 }
@@ -128,8 +128,10 @@ pyl_value madb_value_time(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* f,
   switch (f->type) {
     case MADB_TYPE_DATE: {
       int64_t a[3] = {tm->year, tm->month, tm->day};
+      pyl_value tc;
       if (!tm->year && !tm->month && !tm->day) return PYL_NONE;  // 0000-00-00
-      if (madb_type_cls(api, vm, "_t_date") == PYL_NONE) return PYL_UNDEF;
+      tc = madb_type_cls(api, vm, "_t_date");
+      if (tc == PYL_NONE || tc == PYL_UNDEF || api->pending(vm)) return PYL_UNDEF;
       v = ctor_ints(api, vm, "_t_date", a, 3);
       break;
     }
@@ -137,8 +139,10 @@ pyl_value madb_value_time(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* f,
     case MADB_TYPE_TIMESTAMP: {
       int64_t a[7] = {tm->year, tm->month, tm->day, tm->hour, tm->minute, tm->second,
                       (int64_t)tm->second_part};
+      pyl_value tc;
       if (!tm->year && !tm->month && !tm->day) return PYL_NONE;
-      if (madb_type_cls(api, vm, "_t_datetime") == PYL_NONE) return PYL_UNDEF;
+      tc = madb_type_cls(api, vm, "_t_datetime");
+      if (tc == PYL_NONE || tc == PYL_UNDEF || api->pending(vm)) return PYL_UNDEF;
       v = ctor_ints(api, vm, "_t_datetime", a, 7);
       break;
     }

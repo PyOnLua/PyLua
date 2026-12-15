@@ -230,7 +230,7 @@ static pyl_value f_new(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   char name[16];
   int alg;
   HashObj* h;
-  if (!s || n >= sizeof(name)) {
+  if (!s || n >= sizeof(name) || (n > 0 && memchr(s, '\0', n) != NULL)) {
     EXT_FAIL(api, vm, "_hashlib: unsupported hash type");
   }
   memcpy(name, s, n);

@@ -318,7 +318,8 @@ class complex:
             return complex(0.0, 0.0)
         # complex_pow 的小整数快速路径（c_powi，|n| <= 100）——保证 z**2 等
         # 结果与 CPython 逐位一致，而非走极坐标公式。
-        if o._im == 0.0 and _isfinite(o._re) and o._re == int(o._re) and abs(o._re) <= 100.0:
+        if (o._im == 0.0 and _isfinite(o._re) and abs(o._re) <= 100.0 and
+                o._re == int(o._re)):
             return _powi(self, int(o._re))
         import _complex
         r = _complex.pow(self._re, self._im, o._re, o._im)

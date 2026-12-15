@@ -306,6 +306,8 @@ struct pyl_ApiV1 {
   int       (*handle_retain_slot)(pyl_vm*, pyl_value*);
   // 释放一份持久所有权；refs 归零才真正回收槽并推进代际。
   // 临时句柄无需释放（帧返回自动作废；release 临时句柄安全且无副作用）。
+  // 例外：handle_release 只改句柄表元数据（不分配、不触发 GC），允许在对象 free 钩子中
+  // 调用以归还持久所有权；free 钩子内仍禁止调用其余 VM api。
   void      (*handle_release)(pyl_vm*, pyl_value);
   // 解码后比较对象身份（跨搬迁有效）；不是句柄位比较。
   int       (*handle_same)(pyl_vm*, pyl_value, pyl_value);

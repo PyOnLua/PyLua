@@ -22,7 +22,7 @@
 static void stmt_free(void* self);
 static void stmt_load_result(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s);
 
-void madb_stmt_invalidate(MadbStmt* s) { s->dead = 1; }
+void madb_stmt_invalidate(MadbStmt* s) { s->dead = 1; s->gen++; }
 
 static void stmt_check(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s) {
   if (s->dead || !s->stmt) {
@@ -49,6 +49,7 @@ static void stmt_release_result(MadbStmt* s) {
   s->has_result = 0;
   s->stored = 0;
   s->eof = 1;
+  s->gen++;
 }
 
 // 结果哑绑定：按当前列数重建数组（列数变化时），每列只挂 is_null/length
@@ -251,6 +252,7 @@ static void stmt_fail_prepare(const pyl_ApiV1* api, pyl_vm* vm, madb_stmt* st) {
 // 二次调用必是 double-free/UAF。
 static void stmt_close_lib(MadbStmt* s) {
   if (!s->stmt) return;
+  s->gen++;
   if (!s->conn->closed && s->conn->db) {
     if (s->has_result && g_ma.stmt_free_result(s->stmt) != 0)
       madb_conn_clear_pending(s->conn);  // 别的语句占着连接：清掉再关（close 本身只一次）
@@ -425,6 +427,7 @@ static pyl_value stmt_execute(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
 // 装载当前结果集：拷贝列元数据 + 结果哑绑定 + mysql_stmt_bind_result（失败即抛错）
 static void stmt_load_result(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s) {
   unsigned int nf = g_ma.stmt_field_count(s->stmt);
+  s->gen++;
   madb_field* f = g_ma.stmt_fetch_fields(s->stmt);
   madb_fields_free(s->fields);
   s->fields = NULL;
@@ -657,8 +660,10 @@ static pyl_value stmt_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   rowtype = madb_rowtype_arg(api, vm, nargs, 1);
   named_cls = nargs >= 3 ? api->arg(vm, 2) : PYL_NONE;
   list = api->new_list(vm);
+  if (api->pending(vm)) return PYL_UNDEF;
   uint32_t mk = api->temp_mark(vm);  // 每行结束释放该行的临时句柄（list 在水位之前）
   int64_t nrow = 0;
+  uint64_t gen0 = s->gen;
   while (n < 0 || n > 0) {
     pyl_value row = stmt_fetch_one(api, vm, s, rowtype, named_cls, &err);
     if (row == PYL_NONE) break;
@@ -670,9 +675,15 @@ static pyl_value stmt_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
       return PYL_UNDEF;
     }
     // list_push 只扩容不产 safepoint；row 从返回到入表之间没有 GC 点，无需逐行挂根。
-    api->list_push(vm, list, row);
+    if (api->list_push(vm, list, row) != 0) return PYL_UNDEF;
     api->temp_release(vm, mk);
-    if ((++nrow & 1023) == 0) api->gc_poll(vm);
+    if ((++nrow & 1023) == 0) {
+      api->gc_poll(vm);
+      if (s->gen != gen0 || s->dead || !s->stmt || !s->conn || s->conn->closed) {
+        madb_raise_db(api, vm, "ProgrammingError", "statement changed during fetch_rows()");
+        return PYL_UNDEF;
+      }
+    }
     if (n > 0) n--;
   }
   return list;

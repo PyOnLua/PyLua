@@ -340,6 +340,11 @@ static pyl_value run_params(const pyl_ApiV1* api, pyl_vm* vm, PgConn* c, int pre
   q.prepared = prepared;
   pg_guard(api, vm, fill_params_cb, &q, query_cleanup);
   if (api->pending(vm)) return PYL_UNDEF;
+  // 参数转换回调可重入 close()：libpq 调用前重验连接仍有效。
+  if (!conn_live(api, vm, c)) {
+    query_cleanup(&q);
+    return PYL_UNDEF;
+  }
   if (send) {
     ok = prepared ? g_pg.send_query_prepared(c->conn, q.s[0], q.p.n,
                                              (const char* const*)q.p.values, q.p.lengths,
@@ -820,10 +825,11 @@ static pyl_value conn_get_copy_data(const pyl_ApiV1* api, pyl_vm* vm, uint32_t a
   char* buffer = NULL;
   pyl_value items[2];
   int nbytes;
+  int async_;
   PG_UNUSED(ab, nargs, kw);
-  nbytes = g_pg.get_copy_data(c->conn, &buffer,
-                              (int)pg_arg_int(api, vm, pg_arg_or_kw(api, vm, 0, "async_"),
-                                              "async_", 0));
+  async_ = (int)pg_arg_int(api, vm, pg_arg_or_kw(api, vm, 0, "async_"), "async_", 0);
+  if (api->pending(vm)) return PYL_UNDEF;
+  nbytes = g_pg.get_copy_data(c->conn, &buffer, async_);
   if (nbytes == -2) {
     char emsg[384];
     capture_conn_error(c, emsg, sizeof emsg);
@@ -1020,7 +1026,8 @@ static int conn_setattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const char
     // 交接值是临时句柄：先就地升级为持久句柄（OOM 时 *slot 仍是旧值，不会半替换），
     // 再替换并释放旧槽。旧顺序（先 release 再 retain）在 retain 抛 OOM 时会丢句柄。
     pyl_value nh = pg_is_absent(v) ? PYL_NONE : v;
-    api->handle_retain_slot(vm, &nh);  // 非句柄/已是持久句柄时原样返回
+    int hr = api->handle_retain_slot(vm, &nh);  // 非句柄/已是持久句柄时原样返回
+    if (hr < 0 || api->pending(vm)) return -1;
     api->handle_release(vm, *slot);
     *slot = nh;
     return 0;
