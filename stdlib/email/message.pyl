@@ -107,16 +107,32 @@ def _unquotevalue(value):
         return utils.unquote(value)
 
 
+def _strip_uu_ws(line):
+    chars = b' \t\r\n\f'
+    a = 0
+    b = len(line)
+    while a < b and line[a] in chars:
+        a += 1
+    while b > a and line[b - 1] in chars:
+        b -= 1
+    return line[a:b]
+
+
 def _decode_uu(encoded):
     """Decode uuencoded data."""
     decoded_lines = []
     encoded_lines_iter = iter(encoded.splitlines())
     for line in encoded_lines_iter:
         if line.startswith(b"begin "):
-            mode, _, path = line.removeprefix(b"begin ").partition(b" ")
+            rest = line[6:]
+            sp = rest.find(b" ")
+            if sp < 0:
+                mode = rest
+            else:
+                mode = rest[:sp]
             try:
-                int(mode, base=8)
-            except ValueError:
+                int(mode.decode('ascii'), 8)
+            except (ValueError, UnicodeError):
                 continue
             else:
                 break
@@ -125,7 +141,7 @@ def _decode_uu(encoded):
     for line in encoded_lines_iter:
         if not line:
             raise ValueError("Truncated input")
-        elif line.strip(b' \t\r\n\f') == b'end':
+        elif _strip_uu_ws(line) == b'end':
             break
         try:
             decoded_line = binascii.a2b_uu(line)

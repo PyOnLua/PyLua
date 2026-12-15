@@ -93,11 +93,19 @@ def inv(a): return ~a                 # invert 的别名
 def getitem(ob, k): return ob[k]
 def call(ob, *a, **kw): return ob(*a, **kw)
 def length_hint(ob, default=0):
-    # __length_hint__ 未实现：只有 len() 一档，取不到给 default（CPython 同型回落）
     try:
-        return len(ob)
-    except TypeError:
-        return default
+        h = ob.__length_hint__
+    except AttributeError:
+        try:
+            return len(ob)
+        except TypeError:
+            return default
+    v = h()
+    if not isinstance(v, int):
+        raise TypeError('__length_hint__ must return an integer')
+    if v < 0:
+        raise ValueError('__length_hint__ must return a non-negative integer')
+    return v
 def setitem(ob, k, v):
     ob[k] = v
 def delitem(ob, k):

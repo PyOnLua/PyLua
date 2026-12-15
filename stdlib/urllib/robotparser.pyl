@@ -78,7 +78,10 @@ class RobotFileParser:
                 self.disallow_all = True
             err.close()
         else:
-            raw = f.read()
+            try:
+                raw = f.read()
+            finally:
+                f.close()
             self.parse(raw.decode("utf-8", "surrogateescape").splitlines())
 
     def _add_entry(self, entry):

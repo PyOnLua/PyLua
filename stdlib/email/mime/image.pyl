@@ -100,7 +100,7 @@ def _rgb(h):
 def _pbm(h):
     """PBM (portable bitmap)"""
     if len(h) >= 3 and \
-            h[0] == ord(b'P') and h[1] in b'14' and h[2] in b' \t\n\r':
+            h[0] == 80 and h[1] in b'14' and h[2] in b' \t\n\r':
         return 'pbm'
 
 
@@ -108,7 +108,7 @@ def _pbm(h):
 def _pgm(h):
     """PGM (portable graymap)"""
     if len(h) >= 3 and \
-            h[0] == ord(b'P') and h[1] in b'25' and h[2] in b' \t\n\r':
+            h[0] == 80 and h[1] in b'25' and h[2] in b' \t\n\r':
         return 'pgm'
 
 
@@ -116,7 +116,7 @@ def _pgm(h):
 def _ppm(h):
     """PPM (portable pixmap)"""
     if len(h) >= 3 and \
-            h[0] == ord(b'P') and h[1] in b'36' and h[2] in b' \t\n\r':
+            h[0] == 80 and h[1] in b'36' and h[2] in b' \t\n\r':
         return 'ppm'
 
 

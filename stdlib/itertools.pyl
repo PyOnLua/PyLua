@@ -22,7 +22,9 @@ class chain:
                 yield x
     @classmethod
     def from_iterable(cls, it):
-        return (x for seq in it for x in seq)
+        obj = cls()
+        obj._gen = (x for seq in it for x in seq)
+        return obj
 def islice(it, *args):
     """迭代器切片：islice(it, stop) / (it, start, stop[, step])。"""
     n = len(args)

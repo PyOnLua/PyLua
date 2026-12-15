@@ -147,10 +147,14 @@ def extend_path(path, name):
 
 def resolve_name(name):
     """pkgutil.resolve_name：'pkg.mod:attr.sub' → 对象（CPython 同型）。"""
-    if '::' in name:
+    if not isinstance(name, str):
+        raise TypeError('name must be a string')
+    if name.count(':') > 1:
         raise ValueError('invalid format: %r' % (name,))
     if ':' in name:
         pkg, attr = name.split(':', 1)
+        if not attr:
+            raise ValueError('invalid format: %r' % (name,))
     else:
         pkg, attr = name, None
     if not pkg:

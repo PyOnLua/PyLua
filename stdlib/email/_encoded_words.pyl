@@ -86,11 +86,21 @@ _q_byte_map = _QByteMap()
 # In headers spaces are mapped to '_'.
 _q_byte_map[ord(' ')] = '_'
 
+def _q_for(x):
+    v = _q_byte_map.get(x)
+    if v is None:
+        if x in _QByteMap.safe:
+            v = chr(x)
+        else:
+            v = "={:02X}".format(x)
+        _q_byte_map[x] = v
+    return v
+
 def encode_q(bstring):
-    return ''.join(_q_byte_map[x] for x in bstring)
+    return ''.join(_q_for(x) for x in bstring)
 
 def len_q(bstring):
-    return sum(len(_q_byte_map[x]) for x in bstring)
+    return sum(len(_q_for(x)) for x in bstring)
 
 
 #

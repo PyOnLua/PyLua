@@ -40,12 +40,12 @@ class BaseSelector:
         return key
 
     def modify(self, fileobj, events, data=None):
+        if (events & (EVENT_READ | EVENT_WRITE)) == 0:
+            raise ValueError('Invalid events: ' + repr(events))
         try:
             key = self.unregister(fileobj)
         except KeyError:
             raise KeyError('fd is not registered')
-        if (events & (EVENT_READ | EVENT_WRITE)) == 0:
-            raise ValueError('Invalid events: ' + repr(events))
         nk = SelectorKey(key.fileobj, key.fd, events, data)
         self._fd_to_key[key.fd] = nk
         return nk

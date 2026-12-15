@@ -89,6 +89,8 @@ def harmonic_mean(data, weights=None):
                 raise StatisticsError('harmonic_mean only defined for positive values')
             if x == 0:
                 return 0.0
+        if len(vals) == 1:
+            return vals[0]
         return len(vals) / math.fsum([1.0 / x for x in vals])
     ws = list(weights)
     if len(vals) != len(ws):

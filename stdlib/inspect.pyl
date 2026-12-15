@@ -108,7 +108,20 @@ def cleandoc(doc):
     """对齐 CPython inspect.cleandoc：去首行后缩进、首尾空行。"""
     if doc is None:
         return ''
-    lines = doc.expandtabs() if hasattr(doc, 'expandtabs') else doc
+    if '\t' in doc:
+        out = []
+        col = 0
+        for ch in doc:
+            if ch == '\t':
+                n = 8 - (col % 8)
+                out.append(' ' * n)
+                col += n
+            else:
+                out.append(ch)
+                col = 0 if ch == '\n' or ch == '\r' else col + 1
+        lines = ''.join(out)
+    else:
+        lines = doc
     if not lines:
         return ''
     # 去首行之后的最小公共缩进
@@ -169,6 +182,12 @@ class Parameter:
     empty = _sentinel
 
     def __init__(self, name, kind, *, default=_sentinel, annotation=_sentinel):
+        if kind not in (_ParameterKind.POSITIONAL_ONLY,
+                        _ParameterKind.POSITIONAL_OR_KEYWORD,
+                        _ParameterKind.VAR_POSITIONAL,
+                        _ParameterKind.KEYWORD_ONLY,
+                        _ParameterKind.VAR_KEYWORD):
+            raise ValueError('invalid parameter kind: %r' % (kind,))
         self.name = name
         self.kind = kind
         self.default = default
@@ -417,6 +436,27 @@ def _signature_from_function(fn, skip_first=False):
 
 def signature(obj, *, follow_wrapped=True):
     """返回可调用对象的 Signature；native 可调用回退 (*args, **kwargs)。"""
+    try:
+        import functools as _ft
+        if isinstance(obj, _ft.partial):
+            base = signature(obj.func)
+            nbound = len(obj.args)
+            kw = obj.keywords or {}
+            params = []
+            skipped = 0
+            for p in base.parameters.values():
+                if p.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD):
+                    if skipped < nbound:
+                        skipped += 1
+                        continue
+                elif p.kind == Parameter.VAR_POSITIONAL and skipped < nbound:
+                    skipped = nbound
+                if p.name in kw:
+                    continue
+                params.append(p)
+            return base.replace(parameters=params)
+    except ImportError:
+        pass
     if isclass(obj):
         init = getattr(obj, '__init__', None)
         if init is not None and isfunction(init):

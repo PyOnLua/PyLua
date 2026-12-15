@@ -1,0 +1,79 @@
+# 763 — 审核-15 P3 LOW 脚本/网络/邮件/XML 回归
+import itertools
+import statistics
+import operator
+import inspect
+import functools
+import pkgutil
+import threads
+from email._encoded_words import encode_q, len_q
+import email.message as _em
+from email.mime.image import MIMEImage
+import xml.utils as xu
+
+# threads 负 timeout
+t_ok = threads._to_ms(-1.5) == 0 and threads._to_ms(None) == -1 and threads._to_ms(0.5) == 500
+print('threads-ms', t_ok)
+assert t_ok
+
+# itertools.chain.from_iterable 返回 chain
+ci = itertools.chain.from_iterable([[1, 2], [3]])
+c_ok = isinstance(ci, itertools.chain) and list(ci) == [1, 2, 3]
+print('chain', c_ok)
+assert c_ok
+
+# statistics.harmonic_mean 单元素保留原值
+h = statistics.harmonic_mean([5])
+hm_ok = h == 5 and isinstance(h, int)
+print('harmonic', hm_ok)
+assert hm_ok
+
+# operator.length_hint 使用 __length_hint__
+class LH:
+    def __length_hint__(self):
+        return 7
+lh_ok = operator.length_hint(LH(), 0) == 7
+print('length_hint', lh_ok)
+assert lh_ok
+
+# inspect.cleandoc 展开 tab / Parameter kind / signature partial
+cd = inspect.cleandoc('\n\tx\n\t\ty')
+cleandoc_ok = '\t' not in cd and cd.endswith('y')
+pk_bad = False
+try:
+    inspect.Parameter('x', 99)
+except ValueError:
+    pk_bad = True
+def _pf(a, b, c=1):
+    return a + b + c
+s1 = inspect.signature(functools.partial(_pf, 1))
+names = list(s1.parameters.keys())
+part_ok = names == ['b', 'c']
+print('inspect', cleandoc_ok, pk_bad, part_ok)
+assert cleandoc_ok and pk_bad and part_ok
+
+# pkgutil.resolve_name 非法冒号
+pr_bad = True
+for bad in ('a:b:c', 'os:', '::'):
+    try:
+        pkgutil.resolve_name(bad)
+        pr_bad = False
+    except ValueError:
+        pass
+pr_ok = pr_bad and pkgutil.resolve_name('os.path:join') is __import__('os.path', fromlist=['join']).join
+print('pkgutil', pr_ok)
+assert pr_ok
+
+# email encode_q / _decode_uu / MIMEImage pbm
+eq_ok = encode_q(b'A B') == 'A_B' and encode_q(b'\x80') == '=80' and len_q(b'\x80') == 3
+du_ok = _em._decode_uu(b'begin 644 f\nend\n') == b''
+img = MIMEImage(b'P1\n1 1\n0\n')
+img_ok = img.get_content_type() == 'image/pbm'
+print('email', eq_ok, du_ok, img_ok)
+assert eq_ok and du_ok and img_ok
+
+# xml.utils.is_valid_name 不再 re.error
+x_ok = xu.is_valid_name('a:b') and not xu.is_valid_name('1a')
+print('xmlutils', x_ok)
+assert x_ok
+print('763 done')
