@@ -87,20 +87,32 @@ static bool cs_is_magic(Value v) {
          memcmp(s->data, CS_MAGIC, s->len) == 0;
 }
 
+static bool cs_is_node_val(Value v) {
+  return v_is_ptr(v) && v_ptr(v)->tt == T_LIST &&
+         ((List*)v_ptr(v))->size == ND_NFIELDS;
+}
+
 static List* cs_as_store(VM& vm, Value v, const char* who) {
   if (v_is_ptr(v) && v_ptr(v)->tt == T_LIST) {
     List* l = (List*)v_ptr(v);
-    if (l->size == CS_NFIELDS && cs_is_magic(l->items[CS_MAGIC_F])) return l;
+    if (l->size == CS_NFIELDS && cs_is_magic(l->items[CS_MAGIC_F])) {
+      Value mapv = l->items[CS_MAP];
+      Value headv = l->items[CS_HEAD];
+      Value tailv = l->items[CS_TAIL];
+      if (!v_is_ptr(mapv) || v_ptr(mapv)->tt != T_DICT ||
+          (!v_is_none(headv) && !cs_is_node_val(headv)) ||
+          (!v_is_none(tailv) && !cs_is_node_val(tailv))) {
+        pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt store");
+      }
+      return l;
+    }
   }
   pyl_error(vm, EXC_TYPE, "cachestore: %s expects a cache store", who);
 }
 
 static List* cs_as_node(VM& vm, Value v) {
   (void)vm;
-  if (v_is_ptr(v) && v_ptr(v)->tt == T_LIST) {
-    List* l = (List*)v_ptr(v);
-    if (l->size == ND_NFIELDS) return l;
-  }
+  if (cs_is_node_val(v)) return (List*)v_ptr(v);
   return nullptr;
 }
 
@@ -145,14 +157,18 @@ static void cs_inc(VM& vm, RootScope& rs, RootScope::Slot s_store, int field) {
 static void cs_unlink(VM& vm, List* st, List* node) {
   Value prevv = node->items[ND_PREV];
   Value nextv = node->items[ND_NEXT];
-  if (v_is_ptr(prevv) && v_ptr(prevv)->tt == T_LIST)
-    cs_set(vm, (List*)v_ptr(prevv), ND_NEXT, nextv);
-  else
+  if (!v_is_none(prevv) && !cs_is_node_val(prevv))
+    pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt link");
+  if (!v_is_none(nextv) && !cs_is_node_val(nextv))
+    pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt link");
+  if (v_is_none(prevv))
     cs_set(vm, st, CS_HEAD, nextv);
-  if (v_is_ptr(nextv) && v_ptr(nextv)->tt == T_LIST)
-    cs_set(vm, (List*)v_ptr(nextv), ND_PREV, prevv);
   else
+    cs_set(vm, (List*)v_ptr(prevv), ND_NEXT, nextv);
+  if (v_is_none(nextv))
     cs_set(vm, st, CS_TAIL, prevv);
+  else
+    cs_set(vm, (List*)v_ptr(nextv), ND_PREV, prevv);
   cs_set(vm, node, ND_PREV, VAL_NONE);
   cs_set(vm, node, ND_NEXT, VAL_NONE);
 }
@@ -160,12 +176,14 @@ static void cs_unlink(VM& vm, List* st, List* node) {
 static void cs_link_tail(VM& vm, List* st, List* node) {
   Value nodev = v_ptrv(node);
   Value tailv = st->items[CS_TAIL];
+  if (!v_is_none(tailv) && !cs_is_node_val(tailv))
+    pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt link");
   cs_set(vm, node, ND_PREV, tailv);
   cs_set(vm, node, ND_NEXT, VAL_NONE);
-  if (v_is_ptr(tailv) && v_ptr(tailv)->tt == T_LIST)
-    cs_set(vm, (List*)v_ptr(tailv), ND_NEXT, nodev);
-  else
+  if (v_is_none(tailv))
     cs_set(vm, st, CS_HEAD, nodev);
+  else
+    cs_set(vm, (List*)v_ptr(tailv), ND_NEXT, nodev);
   cs_set(vm, st, CS_TAIL, nodev);
 }
 
@@ -197,9 +215,13 @@ static void cs_drop_node(VM& vm, RootScope& rs, RootScope::Slot s_store,
 static void cs_clear_entries(VM& vm, List* st) {
   Value cur = st->items[CS_HEAD];
   uint32_t guard = 0;
-  while (v_is_ptr(cur) && v_ptr(cur)->tt == T_LIST) {
+  while (!v_is_none(cur)) {
+    if (!cs_is_node_val(cur))
+      pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt node");
     List* n = (List*)v_ptr(cur);
     Value nxt = n->items[ND_NEXT];
+    if (!v_is_none(nxt) && !cs_is_node_val(nxt))
+      pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt link");
     cs_set(vm, n, ND_PREV, VAL_NONE);
     cs_set(vm, n, ND_NEXT, VAL_NONE);
     cur = nxt;

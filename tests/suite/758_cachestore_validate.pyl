@@ -1,0 +1,58 @@
+# 758 — _cachestore 结构校验（防私有模块直接传入伪造 list 节点越界写）
+import _cachestore
+
+ok = []
+
+st = _cachestore.new(10)
+_cachestore.put(st, 'k', 'v')
+ok.append(_cachestore.get(st, 'k') == 'v')
+
+# 短尾节点：旧实现 cs_link_tail 会写 items[4] 越界
+st[2] = [0, 0, 0, 0]
+try:
+    _cachestore.put(st, 'x', 'y')
+    ok.append(False)
+except RuntimeError:
+    ok.append(True)
+
+# 短头节点：旧实现 cs_clear_entries 读 items[4] 越界
+st2 = _cachestore.new(10)
+st2[1] = [0]
+try:
+    _cachestore.clear(st2)
+    ok.append(False)
+except RuntimeError:
+    ok.append(True)
+
+# 非法 next 链接：旧实现 cs_unlink 写短 list 的 ND_PREV 越界
+st3 = _cachestore.new(10)
+_cachestore.put(st3, 'a', 1)
+_cachestore.put(st3, 'b', 2)
+node = st3[0]['a']
+node[4] = [0, 0, 0]
+try:
+    _cachestore.get(st3, 'a', True)
+    ok.append(False)
+except RuntimeError:
+    ok.append(True)
+
+# 非法 store 字段类型
+st4 = _cachestore.new(10)
+st4[0] = []
+try:
+    _cachestore.info(st4)
+    ok.append(False)
+except RuntimeError:
+    ok.append(True)
+
+st5 = _cachestore.new(10)
+st5[1] = 42
+try:
+    _cachestore.put(st5, 'z', 1)
+    ok.append(False)
+except RuntimeError:
+    ok.append(True)
+
+print('cachestore-validate', ok)
+assert all(ok)
+print('758 done')
