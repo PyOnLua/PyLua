@@ -1,0 +1,26 @@
+# 765 — 审核-15 cache TTL 校验 / CacheEvict(all_entries) 不求值 key
+import cache
+
+nan_ttl_ok = False
+try:
+    cache.Cacheable(cache='a15_nan', ttl=float('nan'))
+except ValueError:
+    nan_ttl_ok = True
+neg_ttl_ok = False
+try:
+    cache.Cacheable(cache='a15_neg', ttl=-1)
+except ValueError:
+    neg_ttl_ok = True
+print('ttl', nan_ttl_ok, neg_ttl_ok)
+assert nan_ttl_ok and neg_ttl_ok
+
+key_calls = []
+@cache.CacheEvict(cache='a15_ev', all_entries=True,
+                  key=lambda *a, **k: key_calls.append(1))
+def touch_ev(x):
+    return x + 1
+r = touch_ev(2)
+ev_ok = r == 3 and key_calls == []
+print('evict-all-key', ev_ok)
+assert ev_ok
+print('765 done')

@@ -287,6 +287,10 @@ def _make(kind, cache, scope, key, maxsize, ttl, all_entries, refresh,
     if scope != 'c' and scope != 'i':
         raise ValueError("scope must be 'c' or 'i'")
     maxsize = _norm_maxsize(maxsize)
+    if ttl is not None:
+        if (isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or
+                ttl != ttl or ttl < 0):
+            raise ValueError('ttl must be a non-negative number or None')
     if key is not None and not callable(key):
         raise TypeError('key must be callable or None')
     _check_pred(condition, 'condition')
@@ -399,9 +403,12 @@ def _make(kind, cache, scope, key, maxsize, ttl, all_entries, refresh,
                     return orig(*args, **kwargs)
                 if kind == 'get' and maxsize == 0:
                     return orig(*args, **kwargs)
-                k = key(*args, **kwargs) if key is not None else _default_key(rest, kwargs)
-                if scope == 'i':
-                    k = (_I_MARK, id(receiver), k)
+                if kind == 'evict' and all_entries:
+                    k = None
+                else:
+                    k = key(*args, **kwargs) if key is not None else _default_key(rest, kwargs)
+                    if scope == 'i':
+                        k = (_I_MARK, id(receiver), k)
                 if kind == 'get':
                     r = _cachestore.get(store, k, refresh)
                     if r is not _cachestore.MISS:
@@ -449,9 +456,12 @@ def _make(kind, cache, scope, key, maxsize, ttl, all_entries, refresh,
                     return await orig(*args, **kwargs)
                 if kind == 'get' and maxsize == 0:
                     return await orig(*args, **kwargs)
-                k = key(*args, **kwargs) if key is not None else _default_key(rest, kwargs)
-                if scope == 'i':
-                    k = (_I_MARK, id(receiver), k)
+                if kind == 'evict' and all_entries:
+                    k = None
+                else:
+                    k = key(*args, **kwargs) if key is not None else _default_key(rest, kwargs)
+                    if scope == 'i':
+                        k = (_I_MARK, id(receiver), k)
                 if kind == 'get':
                     pk = (id(store), k)
                     p = _inflight.get(pk)

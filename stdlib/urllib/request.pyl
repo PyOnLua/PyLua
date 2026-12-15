@@ -736,8 +736,9 @@ class HTTPRedirectHandler(BaseHandler):
         visited[newurl] = visited.get(newurl, 0) + 1
 
         # Don't close the fp until we are sure that we won't use it
-        # with HTTPError.
-        fp.read()
+        # with HTTPError. 丢弃重定向响应体时分块读取，避免无界单次读入内存。
+        while fp.read(65536):
+            pass
         fp.close()
 
         return self.parent.open(new, timeout=req.timeout)
