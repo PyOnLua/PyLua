@@ -1108,7 +1108,9 @@ bool wake_post_locked(AioWake* w) {
   if (w->wake_wfd < 0) return false;
   char c = 1;
   ssize_t n = write(w->wake_wfd, &c, 1);
-  return n == 1;  // EAGAIN（管道满）= 已有未取唤醒，语义达成
+  if (n == 1) return true;
+  // EAGAIN/EWOULDBLOCK（管道满）= 已有未取唤醒，语义达成（原返回 false 被当投递失败）
+  return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
 #endif
 }
 

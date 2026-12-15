@@ -3411,9 +3411,21 @@ bool pyl_descr_cache_get(VM& vm, Type* t, Str* name, Value* descr_out, Value* ge
     return true;
   }
   Value cv = type_find_attr(vm, t, name);
-  if (!v_is_ptr(cv)) return false;
-  uint32_t dk = pyl_descr_kind(vm, cv);
-  if (!dk) return false;
+  uint32_t dk = v_is_ptr(cv) ? pyl_descr_kind(vm, cv) : 0;
+  if (!v_is_ptr(cv) || !dk) {
+    // 负缓存：当前 epoch 内该类无此描述符；类字典变更会递增 type_dict_epoch 使槽失效
+    if (ep) {
+      ce->name = name;
+      ce->descr = VAL_UNDEF;
+      ce->get_fn = VAL_UNDEF;
+      ce->set_fn = VAL_UNDEF;
+      ce->del_fn = VAL_UNDEF;
+      ce->epoch = ep;
+      ce->kind = 0;
+      gc_barrier(vm, (GCObject*)t, v_ptrv(name));
+    }
+    return false;
+  }
   cv = type_find_attr(vm, t, name);  // 能力位刷新可能驻留名字：按现地址重取
   if (!v_is_ptr(cv)) return false;
   LocalPin pcv(vm, cv);

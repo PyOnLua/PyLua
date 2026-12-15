@@ -1,0 +1,16 @@
+# 785 — 审核-15 剩余 PERF：描述符缓存负项随 type_dict_epoch 失效（缺失属性缓存后
+# 动态挂描述符/删除描述符仍即时生效）
+class A:
+    pass
+
+a = A()
+for i in range(20):
+    assert not hasattr(a, 'x')
+A.x = property(lambda self: 42)
+assert a.x == 42
+del A.x
+assert not hasattr(a, 'x')
+A.x = property(lambda self: 7)
+assert a.x == 7
+print('negcache', a.x)
+print('785 done')
