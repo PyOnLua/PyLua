@@ -73,6 +73,10 @@ U32Str* pyl_u32str_from_str(VM& vm, Str* s) {
     uint32_t cp = pyl_utf8_get(p + i, len - i, &adv);
     uint32_t cl = cp < 0x80 ? 1u : cp < 0x800 ? 2u : cp < 0x10000 ? 3u : 4u;
     if (cl != adv) canonical = false;
+    // 非法 3 字节序列（超长/代理项）容错解码为 U+FFFD 且 adv=3，长度比较抓不到；
+    // 只有真正的 EF BF BD 才允许沿用原始字节 hash，否则回退按码点重编码。
+    if (cp == 0xFFFD && !(adv == 3 && p[i] == 0xEF && p[i + 1] == 0xBF && p[i + 2] == 0xBD))
+      canonical = false;
     if (canonical)
       for (uint32_t k = 0; k < adv; k++) { h ^= p[i + k]; h *= 1099511628211ull; }
     u->data[w++] = cp;

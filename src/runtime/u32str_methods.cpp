@@ -199,10 +199,8 @@ static void u32_split_ws(VM& vm, List* out, const uint32_t* s, uint32_t n, int64
     if (i >= n) break;
     uint32_t st = i;
     if (maxsplit >= 0 && cuts >= maxsplit) {
-      // 已达切分上限：余段整体入列（内部空白保留，去尾空白）——str 同
-      uint32_t end = n;
-      while (end > st && u32_isws(s[end - 1])) end--;
-      if (end > st) list_push(vm, out, v_ptrv(pyl_new_u32str(vm, s + st, end - st)));
+      // 已达切分上限：余段整体入列（保留内部与尾部空白）——CPython str.split(None, max)
+      if (n > st) list_push(vm, out, v_ptrv(pyl_new_u32str(vm, s + st, n - st)));
       return;
     }
     while (i < n && !u32_isws(s[i])) i++;
@@ -272,6 +270,11 @@ static Value m_u32_rsplit(VM& vm, uint32_t args_base, int nargs, Dict*) {
   else u32_rsplit_sep(vm, out, u->data, u->len, sep.p, sep.n, maxsplit);
   return v_ptrv(out);
 }
+static inline bool u32_islinebreak(uint32_t cp) {
+  return cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f' || cp == 0x1c ||
+         cp == 0x1d || cp == 0x1e || cp == 0x85 || cp == 0x2028 || cp == 0x2029;
+}
+
 static Value m_u32_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   U32Str* u = as_u32(vm, MSELF, "splitlines");
   bool keep = MNARG(1) && pyl_truthy(vm, MARG(1));
@@ -280,7 +283,7 @@ static Value m_u32_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   bool any = false;  // 当前行缓冲非空（str 版判 sb.len——末尾无内容不产空行）
   for (uint32_t i = 0; i < n; i++) {
     uint32_t c = u->data[i];
-    if (c == '\r' || c == '\n') {
+    if (u32_islinebreak(c)) {
       uint32_t next = i + 1;
       if (c == '\r' && next < n && u->data[next] == '\n') next++;
       uint32_t line_end = keep ? next : i;

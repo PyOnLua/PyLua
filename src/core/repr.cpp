@@ -6,22 +6,37 @@ namespace pyl {
 
 static Str* repr_impl(VM& vm, Value v, int depth);
 
+static bool uni_is_cf(uint32_t cp) {
+  static const uint32_t kCf[][2] = {
+      {0xAD, 0xAD},     {0x600, 0x605},   {0x61C, 0x61C},   {0x6DD, 0x6DD},
+      {0x70F, 0x70F},   {0x890, 0x891},   {0x8E2, 0x8E2},   {0x180E, 0x180E},
+      {0x200B, 0x200F}, {0x202A, 0x202E}, {0x2060, 0x2064}, {0x2066, 0x206F},
+      {0xFEFF, 0xFEFF}, {0xFFF9, 0xFFFB}, {0x110BD, 0x110BD}, {0x110CD, 0x110CD},
+      {0x13430, 0x1343F}, {0x1BCA0, 0x1BCA3}, {0x1D173, 0x1D17A},
+      {0xE0001, 0xE0001}, {0xE0020, 0xE007F},
+  };
+  for (const auto& r : kCf)
+    if (cp >= r[0] && cp <= r[1]) return true;
+  return false;
+}
+
 // Unicode 可打印性近似（CPython str_repr 的 Py_UNICODE_ISPRINTABLE）：
 // 只转义 Cc/Cf/Cs/Co/Cn/Zl/Zp/Zs（空格例外）。本仓无完整 Unicode 类别表，
-// 这里覆盖控制字符、格式字符、代理、私用区、非字符与常见空白分隔符；
+// 这里覆盖控制字符、格式字符（完整 Cf 区间表）、代理、私用区、非字符与常见空白分隔符；
 // 其余非 ASCII（字母/汉字/emoji）按可打印直书。
 static bool uni_printable(uint32_t cp) {
   if (cp < 0x7F) return cp >= 0x20;
   if (cp <= 0x9F) return false;                  // C1 控制
-  if (cp == 0xA0 || cp == 0xAD) return false;    // NBSP / soft hyphen（Zs/Cf）
+  if (cp == 0xA0) return false;                  // NBSP（Zs）
+  if (uni_is_cf(cp)) return false;               // 格式字符（Cf）
   if (cp == 0x1680) return false;
-  if (cp >= 0x2000 && cp <= 0x200F) return false;  // 各类空格 + ZW 系列
-  if (cp >= 0x2028 && cp <= 0x202F) return false;  // Zl/Zp/空格/双向控制
-  if (cp >= 0x205F && cp <= 0x2064) return false;
-  if (cp >= 0x2066 && cp <= 0x206F) return false;
-  if (cp == 0x3000 || cp == 0xFEFF) return false;
+  if (cp >= 0x2000 && cp <= 0x200A) return false;  // 各类空格
+  if (cp >= 0x2028 && cp <= 0x2029) return false;  // Zl/Zp
+  if (cp == 0x202F || cp == 0x205F || cp == 0x3000) return false;  // Zs
   if (cp >= 0xD800 && cp <= 0xDFFF) return false;  // 代理
-  if (cp >= 0xE000 && cp <= 0xF8FF) return false;  // 私用区
+  if (cp >= 0xE000 && cp <= 0xF8FF) return false;  // 私用区 BMP
+  if (cp >= 0xF0000 && cp <= 0xFFFFD) return false;  // 私用区平面 15
+  if (cp >= 0x100000 && cp <= 0x10FFFD) return false;  // 私用区平面 16
   if (cp >= 0xFDD0 && cp <= 0xFDEF) return false;  // 非字符
   if ((cp & 0xFFFE) == 0xFFFE) return false;       // 每平面末两位非字符
   return true;
@@ -56,9 +71,19 @@ static Str* str_escape(VM& vm, Str* s) {
       continue;
     }
     uint32_t adv = 1, cp = pyl_utf8_get((const uint8_t*)s->data + i, s->len - i, &adv);
-    if (cp == 0xFFFD && adv == 1) {  // 非法 UTF-8（str 不变量破口）：按原字节转义，不伪造成 U+FFFD
-      sb.printfmt(vm, "\\x%02x", c);
-      i++;
+    bool valid_fffd = adv == 3 && c == 0xEF && (unsigned char)s->data[i + 1] == 0xBF &&
+                      (unsigned char)s->data[i + 2] == 0xBD;
+    if (cp == 0xFFFD && !valid_fffd) {  // 非法 UTF-8（str 不变量破口）
+      if (adv == 3 && c == 0xED) {  // WTF-8 代理（chr(0xD800..0xDFFF)）：按 \uXXXX 转义
+        uint32_t scp = ((c & 0x0Fu) << 12) |
+                       (((unsigned char)s->data[i + 1] & 0x3Fu) << 6) |
+                       ((unsigned char)s->data[i + 2] & 0x3Fu);
+        sb.printfmt(vm, "\\u%04x", scp);
+        i += adv;
+        continue;
+      }
+      for (uint32_t k = 0; k < adv; k++) sb.printfmt(vm, "\\x%02x", (unsigned char)s->data[i + k]);
+      i += adv;
       continue;
     }
     i += adv;

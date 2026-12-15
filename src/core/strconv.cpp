@@ -630,11 +630,18 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
   sb.init();
   SbGuard sbg(vm, sb);
   uint32_t ai = 0;
+  bool map_used = false;
   PinGuard pin(vm, rhs);  // 参数源跨 pyl_strvalue/repr（可能执行脚本）挂根
   auto next_arg = [&](Value* out) -> bool {
     if (ai >= argc) return false;
     *out = is_tuple ? ((Tuple*)v_ptr(pin.get()))->items[ai++] : single[ai++];
     return true;
+  };
+  auto map_arg = [&](const std::string& key, Value* out) {
+    Value kv = v_ptrv(pyl_str_new(vm, key.data(), (uint32_t)key.size(), false));
+    LocalPin pk(vm, kv);
+    Value mv = pin.get();
+    *out = pyl_getitem(vm, mv, kv);
   };
   for (uint32_t i = 0; i < fmt->len; i++) {
     char c = fmt->data[i];
@@ -642,6 +649,31 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
     i++;
     if (i >= fmt->len) pyl_error(vm, EXC_VALUE, "incomplete format");
     if (fmt->data[i] == '%') { sb.putc1(vm, '%'); continue; }
+    // 映射键 %(name)...：括号内允许嵌套括号，按配平找闭括号
+    bool map_key = false;
+    std::string mkey;
+    CxxGuard<std::string> gmkey(vm, &mkey);
+    if (i < fmt->len && fmt->data[i] == '(') {
+      uint32_t j = i + 1;
+      int depth = 1;
+      while (j < fmt->len) {
+        char kc = fmt->data[j];
+        if (kc == '(') {
+          depth++;
+          mkey.push_back(kc);
+        } else if (kc == ')') {
+          depth--;
+          if (depth == 0) break;
+          mkey.push_back(kc);
+        } else {
+          mkey.push_back(kc);
+        }
+        j++;
+      }
+      if (depth != 0) pyl_error(vm, EXC_VALUE, "incomplete format key");
+      map_key = true;
+      i = j + 1;
+    }
     // 一个转换说明一轮：strvalue / repr 的产物写完 sb 即放；不放在循环体顶部，免得每个字面字符都付一次
     // 解析 [[flags]width[.prec]]type
     bool left = false, plus = false, space = false, zero = false;
@@ -673,8 +705,12 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
     char type = fmt->data[i];
     Value av;
     if (type == 's' || type == 'r') {
-      if (!next_arg(&av))
+      if (map_key) {
+        map_used = true;
+        map_arg(mkey, &av);
+      } else if (!next_arg(&av)) {
         pyl_error(vm, EXC_TYPE, "not enough arguments for format string");
+      }
       Str* s = type == 's' ? pyl_strvalue(vm, av) : pyl_repr(vm, av);
       uint32_t cpn = s->len;
       if (prec >= 0 || width > 0) cpn = pyl_str_cplen_vm(vm, s);
@@ -694,8 +730,12 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
       continue;
     }
     if (type == 'c') {
-      if (!next_arg(&av))
+      if (map_key) {
+        map_used = true;
+        map_arg(mkey, &av);
+      } else if (!next_arg(&av)) {
         pyl_error(vm, EXC_TYPE, "not enough arguments for format string");
+      }
       if (v_is_ptr(av) && v_ptr(av)->tt == T_STR && ((Str*)v_ptr(av))->len >= 1) {
         Str* cs = (Str*)v_ptr(av);
         if (pyl_str_cplen_vm(vm, cs) != 1)
@@ -715,8 +755,12 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
       continue;
     }
     // 数值类
-    if (!next_arg(&av))
+    if (map_key) {
+      map_used = true;
+      map_arg(mkey, &av);
+    } else if (!next_arg(&av)) {
       pyl_error(vm, EXC_TYPE, "not enough arguments for format string");
+    }
     if (v_is_decimal(av)) {
       if (type == 'd' || type == 'i' || type == 'u' || type == 'x' || type == 'X' || type == 'o')
         av = dec_to_int(vm, (Decimal*)v_ptr(av));
@@ -793,7 +837,7 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
     fix_locale_decimal(out, (size_t)n);  // 小数点按 CPython 口径恒为 '.'
     sb.put(vm, out, (uint32_t)n);
   }
-  if (ai < argc)
+  if (!map_used && ai < argc)
     pyl_error(vm, EXC_TYPE, "not all arguments converted during string formatting");
   Str* _sb_r = sb.finish(vm, false);
   return _sb_r;

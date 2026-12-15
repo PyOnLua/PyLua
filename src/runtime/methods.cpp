@@ -139,14 +139,66 @@ static Str* str_map_case(VM& vm, Str* s, int mode) {
   return sb.finish(vm, false);
 }
 
-static Value m_str_upper(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
+static void str_no_kw(VM& vm, Dict* kw, const char* who) {
+  if (!kw || !kw->elive) return;
+  for (uint32_t i = 0; i < kw->esize; i++) {
+    Entry& e = kw->entries[i];
+    if (v_is_ptr(e.k) && v_ptr(e.k)->tt == T_STR) {
+      Str* ks = (Str*)v_ptr(e.k);
+      pyl_error(vm, EXC_TYPE, "%s() got an unexpected keyword argument '%.*s'", who,
+                (int)ks->len, ks->data);
+    }
+  }
+  pyl_error(vm, EXC_TYPE, "%s() takes no keyword arguments", who);
+}
+static void str_noargs(VM& vm, uint32_t args_base, int nargs, Dict* kw, const char* who) {
+  (void)args_base;
+  if (nargs != 1) pyl_error(vm, EXC_TYPE, "%s() takes no arguments (%d given)", who, nargs - 1);
+  str_no_kw(vm, kw, who);
+}
+static void str_maxargs(VM& vm, uint32_t args_base, int nargs, int maxargs, Dict* kw,
+                        const char* who) {
+  (void)args_base;
+  if (nargs - 1 > maxargs)
+    pyl_error(vm, EXC_TYPE, "%s() takes at most %d argument%s (%d given)", who, maxargs,
+              maxargs == 1 ? "" : "s", nargs - 1);
+  str_no_kw(vm, kw, who);
+}
+static Value str_kw_get(VM& vm, Dict* kw, const char* key) {
+  Value out = VAL_UNDEF;
+  if (kw && kw->elive && dict_get_str(vm, kw, pyl_str_c(vm, key), &out)) return out;
+  return VAL_UNDEF;
+}
+static void str_kw_reject_other(VM& vm, Dict* kw, const char* k1, const char* k2,
+                                const char* who) {
+  if (!kw || !kw->elive) return;
+  size_t l1 = k1 ? strlen(k1) : 0, l2 = k2 ? strlen(k2) : 0;
+  for (uint32_t i = 0; i < kw->esize; i++) {
+    Entry& e = kw->entries[i];
+    if (!v_is_ptr(e.k) || v_ptr(e.k)->tt != T_STR) continue;
+    Str* ks = (Str*)v_ptr(e.k);
+    bool ok = (l1 && ks->len == l1 && memcmp(ks->data, k1, l1) == 0) ||
+              (l2 && ks->len == l2 && memcmp(ks->data, k2, l2) == 0);
+    if (!ok)
+      pyl_error(vm, EXC_TYPE, "%s() got an unexpected keyword argument '%.*s'", who,
+                (int)ks->len, ks->data);
+  }
+}
+static int64_t str_maxsplit_val(VM& vm, Value v) {
+  int64_t m = 0;
+  if (v_as_int64(vm, v, &m)) return m;
+  if (v_is_bigint(v)) return ((BigInt*)v_ptr(v))->neg ? INT64_MIN : INT64_MAX;
+  pyl_error(vm, EXC_TYPE, "maxsplit must be int, not %s", pyl_type_name(vm, v));
+  return -1;
+}
+static Value m_str_upper(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  str_noargs(vm, args_base, nargs, kw, "upper");
   Str* s = as_str(vm, MSELF, "upper");
   return v_ptrv(str_map_case(vm, s, 0));
 }
 // isidentifier（A2，互操作规范审计轮）
-static Value m_str_isidentifier(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)args_base; (void)nargs;
+static Value m_str_isidentifier(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  str_noargs(vm, args_base, nargs, kw, "isidentifier");
   Str* s = as_str(vm, MSELF, "isidentifier");
   if (s->len == 0) return VAL_FALSE;
   uint32_t i = 0;
@@ -165,12 +217,16 @@ static Value m_str_isidentifier(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return VAL_TRUE;
 }
-static Value m_str_lower(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
+static Value m_str_lower(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  str_noargs(vm, args_base, nargs, kw, "lower");
   Str* s = as_str(vm, MSELF, "lower");
   return v_ptrv(str_map_case(vm, s, 1));
 }
 static Str* strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
+  if (nargs > 2) {
+    const char* who = mode == 3 ? "strip" : mode == 1 ? "lstrip" : "rstrip";
+    pyl_error(vm, EXC_TYPE, "%s expected at most 1 argument, got %d", who, nargs - 1);
+  }
   Str* s = as_str(vm, MSELF, "strip");
   uint32_t b = 0, e = s->len;
   if (MNARG(1) && MARG(1) != VAL_NONE) {
@@ -214,13 +270,16 @@ static Str* strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   (void)nargs;
   return pyl_str_new(vm, s->data + b, e - b, false);
 }
-static Value m_str_strip(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_strip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  str_no_kw(vm, kw, "strip");
   return v_ptrv(strip_impl(vm, args_base, nargs, 3));
 }
-static Value m_str_lstrip(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_lstrip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  str_no_kw(vm, kw, "lstrip");
   return v_ptrv(strip_impl(vm, args_base, nargs, 1));
 }
-static Value m_str_rstrip(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_rstrip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  str_no_kw(vm, kw, "rstrip");
   return v_ptrv(strip_impl(vm, args_base, nargs, 2));
 }
 // 分隔符切分（sep 版）带 maxsplit：-1 = 不限；达上限后余段整体入列
@@ -267,14 +326,7 @@ static void split_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
   }
 }
 int64_t arg_maxsplit(VM& vm, uint32_t args_base, int nargs, int which) {
-  if (nargs > which) {
-    int64_t m;
-    if (v_as_int64(vm, ARG(which), &m)) return m;
-    // 超出 i64 的 BigInt：按"不限"钳制（CPython 接受任意大 maxsplit）；其余类型 TypeError
-    if (v_is_bigint(ARG(which)))
-      return ((BigInt*)v_ptr(ARG(which)))->neg ? INT64_MIN : INT64_MAX;
-    pyl_error(vm, EXC_TYPE, "maxsplit must be int, not %s", pyl_type_name(vm, ARG(which)));
-  }
+  if (nargs > which) return str_maxsplit_val(vm, ARG(which));
   return -1;
 }
 // split/rsplit 受限预置：只有给出 maxsplit 时结果上限才可估；仍钳到 64 槽，避免
@@ -333,12 +385,28 @@ static void rsplit_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
   }
   for (int64_t k = (int64_t)toks->size - 1; k >= 0; k--) list_push(vm, out, toks->items[k]);
 }
-static Value m_str_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  const char* who = "split";
+  if (nargs > 3) pyl_error(vm, EXC_TYPE, "split() takes at most 2 arguments (%d given)", nargs - 1);
+  Value sepv = MNARG(1) ? MARG(1) : VAL_UNDEF;
+  Value maxv = MNARG(2) ? MARG(2) : VAL_UNDEF;
+  str_kw_reject_other(vm, kw, "sep", "maxsplit", who);
+  Value kv = str_kw_get(vm, kw, "sep");
+  if (kv != VAL_UNDEF) {
+    if (sepv != VAL_UNDEF) pyl_error(vm, EXC_TYPE, "split() got multiple values for argument 'sep'");
+    sepv = kv;
+  }
+  kv = str_kw_get(vm, kw, "maxsplit");
+  if (kv != VAL_UNDEF) {
+    if (maxv != VAL_UNDEF)
+      pyl_error(vm, EXC_TYPE, "split() got multiple values for argument 'maxsplit'");
+    maxv = kv;
+  }
   Str* s = as_str(vm, MSELF, "split");
   List* out = pyl_new_list(vm);
   Str* sep = nullptr;
-  if (MNARG(1) && MARG(1) != VAL_NONE) sep = as_str(vm, MARG(1), "split");
-  int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
+  if (sepv != VAL_UNDEF && sepv != VAL_NONE) sep = as_str(vm, sepv, "split");
+  int64_t maxsplit = maxv != VAL_UNDEF ? str_maxsplit_val(vm, maxv) : -1;
   if (uint32_t hint = split_reserve_hint(maxsplit)) list_reserve(vm, out, hint);
   if (!sep || sep->len == 0) {
     if (sep && sep->len == 0) pyl_error(vm, EXC_VALUE, "empty separator");
@@ -348,21 +416,39 @@ static Value m_str_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
   split_by_sep(vm, out, s, sep, maxsplit);
   return v_ptrv(out);
 }
-static Value m_str_rsplit(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_rsplit(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  if (nargs > 3)
+    pyl_error(vm, EXC_TYPE, "rsplit() takes at most 2 arguments (%d given)", nargs - 1);
+  Value sepv = MNARG(1) ? MARG(1) : VAL_UNDEF;
+  Value maxv = MNARG(2) ? MARG(2) : VAL_UNDEF;
+  str_kw_reject_other(vm, kw, "sep", "maxsplit", "rsplit");
+  Value kv = str_kw_get(vm, kw, "sep");
+  if (kv != VAL_UNDEF) {
+    if (sepv != VAL_UNDEF)
+      pyl_error(vm, EXC_TYPE, "rsplit() got multiple values for argument 'sep'");
+    sepv = kv;
+  }
+  kv = str_kw_get(vm, kw, "maxsplit");
+  if (kv != VAL_UNDEF) {
+    if (maxv != VAL_UNDEF)
+      pyl_error(vm, EXC_TYPE, "rsplit() got multiple values for argument 'maxsplit'");
+    maxv = kv;
+  }
   Str* s = as_str(vm, MSELF, "rsplit");
   List* out = pyl_new_list(vm);
   Str* sep = nullptr;
-  if (MNARG(1) && MARG(1) != VAL_NONE) sep = as_str(vm, MARG(1), "rsplit");
-  int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
+  if (sepv != VAL_UNDEF && sepv != VAL_NONE) sep = as_str(vm, sepv, "rsplit");
+  int64_t maxsplit = maxv != VAL_UNDEF ? str_maxsplit_val(vm, maxv) : -1;
   if (uint32_t hint = split_reserve_hint(maxsplit)) list_reserve(vm, out, hint);
   if (!sep) { rsplit_ws(vm, out, s, maxsplit); return v_ptrv(out); }
   if (sep->len == 0) pyl_error(vm, EXC_VALUE, "empty separator");
   rsplit_by_sep(vm, out, s, sep, maxsplit);
   return v_ptrv(out);
 }
-static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   MNEED(1, "join");
-  (void)nargs;
+  if (nargs != 2) pyl_error(vm, EXC_TYPE, "join() takes exactly one argument (%d given)", nargs - 1);
+  str_no_kw(vm, kw, "join");
   Str* s = as_str(vm, MSELF, "join");
   IterGuard ig(vm, MARG(1));  // L3：迭代器+元素双根
   Rooted<List*> parts(vm, pyl_new_list(vm));
@@ -396,9 +482,19 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  if (nargs > 2)
+    pyl_error(vm, EXC_TYPE, "splitlines() takes at most 1 argument (%d given)", nargs - 1);
+  Value keepv = MNARG(1) ? MARG(1) : VAL_UNDEF;
+  str_kw_reject_other(vm, kw, "keepends", nullptr, "splitlines");
+  Value kv = str_kw_get(vm, kw, "keepends");
+  if (kv != VAL_UNDEF) {
+    if (keepv != VAL_UNDEF)
+      pyl_error(vm, EXC_TYPE, "splitlines() got multiple values for argument 'keepends'");
+    keepv = kv;
+  }
   Str* s = as_str(vm, MSELF, "splitlines");
-  bool keep = MNARG(1) && pyl_truthy(vm, MARG(1));
+  bool keep = keepv != VAL_UNDEF && pyl_truthy(vm, keepv);
   Rooted<List*> out(vm, pyl_new_list(vm));
   uint32_t start = 0, i = 0;
   while (i < s->len) {
@@ -429,14 +525,23 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
     list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + start, s->len - start, false)));
   return v_ptrv(out);
 }
-static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   MNEED(2, "replace");
+  if (nargs > 4) pyl_error(vm, EXC_TYPE, "replace() takes at most 3 arguments (%d given)", nargs - 1);
+  str_kw_reject_other(vm, kw, "count", nullptr, "replace");
+  Value countv = MNARG(3) ? MARG(3) : VAL_UNDEF;
+  Value kv = str_kw_get(vm, kw, "count");
+  if (kv != VAL_UNDEF) {
+    if (countv != VAL_UNDEF)
+      pyl_error(vm, EXC_TYPE, "replace() got multiple values for argument 'count'");
+    countv = kv;
+  }
   Str* s = as_str(vm, MSELF, "replace");
   Str* from = as_str(vm, MARG(1), "replace");
   Str* to = as_str(vm, MARG(2), "replace");
   int64_t count = -1;
-  if (MNARG(3)) {
-    if (!v_as_int64(vm, MARG(3), &count)) pyl_error(vm, EXC_TYPE, "replace count must be int");
+  if (countv != VAL_UNDEF) {
+    if (!v_as_int64(vm, countv, &count)) pyl_error(vm, EXC_TYPE, "replace count must be int");
   }
   // 🔴 引擎有意分歧：空 from 返回原串，不随 CPython 的"每个码点边界（含两端）插 to"（'abc'.replace('','X')='XaXbXcX'）
   if (from->len == 0) return v_ptrv(s);
@@ -541,6 +646,8 @@ static Value m_str_insert_boundaries(VM& vm, uint32_t args_base, int nargs, Dict
 // find 族 start/end 取参 + 切片钳位（n=主单位长度：str 码点 / bytes 字节 / u32str 码点）
 void find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,
                       const char* who, int64_t* st, int64_t* en) {
+  if (nargs > 4)
+    pyl_error(vm, EXC_TYPE, "%s expected at most 3 arguments, got %d", who, nargs - 1);
   int64_t s0 = 0, e0 = n;
   if (MNARG(2)) {
     if (!v_as_int64(vm, MARG(2), &s0)) pyl_error(vm, EXC_TYPE, "%s: start must be int", who);
@@ -584,8 +691,9 @@ static bool str_prefix_match_w(Str* s, Value arg, bool front, int64_t st, int64_
   return front ? memcmp(s->data + bs, p->data, p->len) == 0
                : memcmp(s->data + be - p->len, p->data, p->len) == 0;
 }
-static Value m_str_startswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_startswith(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   MNEED(1, "startswith");
+  str_no_kw(vm, kw, "startswith");
   Str* s = as_str(vm, MSELF, "startswith");
   Value a = MARG(1);
   int64_t st, en; uint32_t bs, be;
@@ -601,8 +709,9 @@ static Value m_str_startswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
   as_str(vm, a, "startswith");  // 非 str 且非 tuple → TypeError
   return str_prefix_match_w(s, a, true, st, en, bs, be) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_str_endswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_endswith(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   MNEED(1, "endswith");
+  str_no_kw(vm, kw, "endswith");
   Str* s = as_str(vm, MSELF, "endswith");
   Value a = MARG(1);
   int64_t st, en; uint32_t bs, be;
@@ -618,18 +727,22 @@ static Value m_str_endswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
   as_str(vm, a, "endswith");
   return str_prefix_match_w(s, a, false, st, en, bs, be) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_str_removeprefix(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_removeprefix(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   MNEED(1, "removeprefix");
-  (void)nargs;
+  if (nargs != 2)
+    pyl_error(vm, EXC_TYPE, "removeprefix() takes exactly one argument (%d given)", nargs - 1);
+  str_no_kw(vm, kw, "removeprefix");
   Str* s = as_str(vm, MSELF, "removeprefix");
   Str* p = as_str(vm, MARG(1), "removeprefix");
   if (p->len <= s->len && memcmp(s->data, p->data, p->len) == 0)
     return v_ptrv(pyl_str_new(vm, s->data + p->len, s->len - p->len, false));
   return v_ptrv(s);
 }
-static Value m_str_removesuffix(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_removesuffix(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   MNEED(1, "removesuffix");
-  (void)nargs;
+  if (nargs != 2)
+    pyl_error(vm, EXC_TYPE, "removesuffix() takes exactly one argument (%d given)", nargs - 1);
+  str_no_kw(vm, kw, "removesuffix");
   Str* s = as_str(vm, MSELF, "removesuffix");
   Str* p = as_str(vm, MARG(1), "removesuffix");
   if (p->len <= s->len && memcmp(s->data + s->len - p->len, p->data, p->len) == 0)
@@ -640,7 +753,7 @@ static Value m_str_removesuffix(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value str_partition_impl(VM& vm, uint32_t args_base, int nargs, bool rev) {
   const char* who = rev ? "rpartition" : "partition";
   MNEED(1, who);
-  (void)nargs;
+  if (nargs != 2) pyl_error(vm, EXC_TYPE, "%s() takes exactly one argument (%d given)", who, nargs - 1);
   Str* s = as_str(vm, MSELF, who);
   Str* sep = as_str(vm, MARG(1), who);
   if (sep->len == 0) pyl_error(vm, EXC_VALUE, "empty separator");
@@ -664,16 +777,19 @@ static Value str_partition_impl(VM& vm, uint32_t args_base, int nargs, bool rev)
                     v_ptrv(pyl_str_new(vm, c, cn, false))};
   return v_ptrv(pyl_new_tuple(vm, parts, 3));
 }
-static Value m_str_partition(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_partition(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  str_no_kw(vm, kw, "partition");
   return str_partition_impl(vm, args_base, nargs, false);
 }
-static Value m_str_rpartition(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_rpartition(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  str_no_kw(vm, kw, "rpartition");
   return str_partition_impl(vm, args_base, nargs, true);
 }
 // 填充对齐家族
-static Value m_str_zfill(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_zfill(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   MNEED(1, "zfill");
-  (void)nargs;
+  if (nargs != 2) pyl_error(vm, EXC_TYPE, "zfill() takes exactly one argument (%d given)", nargs - 1);
+  str_no_kw(vm, kw, "zfill");
   Str* s = as_str(vm, MSELF, "zfill");
   int64_t w;
   if (!v_as_int64(vm, MARG(1), &w)) pyl_error(vm, EXC_TYPE, "zfill width must be int");
@@ -693,6 +809,9 @@ static Value m_str_zfill(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   MNEED(1, mode == 0 ? "ljust" : mode == 1 ? "rjust" : "center");
+  if (nargs > 3)
+    pyl_error(vm, EXC_TYPE, "%s expected at most 2 arguments, got %d",
+              mode == 0 ? "ljust" : mode == 1 ? "rjust" : "center", nargs - 1);
   // mode: 0 ljust（右补）1 rjust（左补）2 center
   Str* s = as_str(vm, MSELF, "ljust");
   int64_t w;
@@ -733,18 +852,21 @@ static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-static Value m_str_ljust(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_ljust(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  str_no_kw(vm, kw, "ljust");
   return just_impl(vm, args_base, nargs, 0);
 }
-static Value m_str_rjust(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_rjust(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  str_no_kw(vm, kw, "rjust");
   return just_impl(vm, args_base, nargs, 1);
 }
-static Value m_str_center(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_center(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  str_no_kw(vm, kw, "center");
   return just_impl(vm, args_base, nargs, 2);
 }
 // 大小写变换与判定（ASCII 语义；非 ASCII 字节原样）
-static Value m_str_title(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
+static Value m_str_title(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  str_noargs(vm, args_base, nargs, kw, "title");
   Str* s = as_str(vm, MSELF, "title");   // 无则 upper
   StrBuf sb;
   sb.init();
@@ -771,8 +893,8 @@ static Value m_str_title(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-static Value m_str_capitalize(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
+static Value m_str_capitalize(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  str_noargs(vm, args_base, nargs, kw, "capitalize");
   Str* s = as_str(vm, MSELF, "capitalize");
   if (s->len == 0) return v_ptrv(pyl_str_new(vm, "", 0, false));
   StrBuf sb;
@@ -795,8 +917,8 @@ static Value m_str_capitalize(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-static Value m_str_swapcase(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)nargs;
+static Value m_str_swapcase(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  str_noargs(vm, args_base, nargs, kw, "swapcase");
   Str* s = as_str(vm, MSELF, "swapcase");
   StrBuf sb;
   sb.init();
@@ -827,7 +949,12 @@ static Value m_str_swapcase(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 // is* 判定
 static Value m_str_isXX(VM& vm, uint32_t args_base, int nargs, Dict*, int which) {
-  (void)nargs;
+  if (nargs != 1) {
+    static const char* const names[] = {"isdigit", "isalpha", "isalnum", "isspace",
+                                        "isupper", "islower", "istitle", "istitle"};
+    int idx = (which >= 0 && which <= 7) ? which : 0;
+    pyl_error(vm, EXC_TYPE, "%s() takes no arguments (%d given)", names[idx], nargs - 1);
+  }
   Str* s = as_str(vm, MSELF, "isdigit");
   if (s->len == 0) return VAL_FALSE;
   if (which >= 4) {   // 4=isupper 5=islower 7=istitle：码点级
@@ -880,13 +1007,13 @@ static Value m_str_isXX(VM& vm, uint32_t args_base, int nargs, Dict*, int which)
   }
   return ok ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_str_isdigit(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 0); }
-static Value m_str_isalpha(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 1); }
-static Value m_str_isalnum(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 2); }
-static Value m_str_isspace(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 3); }
-static Value m_str_isupper(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 4); }
-static Value m_str_istitle(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 7); }
-static Value m_str_islower(VM& vm, uint32_t args_base, int nargs, Dict*) { return m_str_isXX(vm, args_base, nargs, nullptr, 5); }
+static Value m_str_isdigit(VM& vm, uint32_t args_base, int nargs, Dict* kw) { str_no_kw(vm, kw, "isdigit"); return m_str_isXX(vm, args_base, nargs, nullptr, 0); }
+static Value m_str_isalpha(VM& vm, uint32_t args_base, int nargs, Dict* kw) { str_no_kw(vm, kw, "isalpha"); return m_str_isXX(vm, args_base, nargs, nullptr, 1); }
+static Value m_str_isalnum(VM& vm, uint32_t args_base, int nargs, Dict* kw) { str_no_kw(vm, kw, "isalnum"); return m_str_isXX(vm, args_base, nargs, nullptr, 2); }
+static Value m_str_isspace(VM& vm, uint32_t args_base, int nargs, Dict* kw) { str_no_kw(vm, kw, "isspace"); return m_str_isXX(vm, args_base, nargs, nullptr, 3); }
+static Value m_str_isupper(VM& vm, uint32_t args_base, int nargs, Dict* kw) { str_no_kw(vm, kw, "isupper"); return m_str_isXX(vm, args_base, nargs, nullptr, 4); }
+static Value m_str_istitle(VM& vm, uint32_t args_base, int nargs, Dict* kw) { str_no_kw(vm, kw, "istitle"); return m_str_isXX(vm, args_base, nargs, nullptr, 7); }
+static Value m_str_islower(VM& vm, uint32_t args_base, int nargs, Dict* kw) { str_no_kw(vm, kw, "islower"); return m_str_isXX(vm, args_base, nargs, nullptr, 5); }
 static int64_t str_find_impl(Str* s, Str* sub, int64_t st, int64_t en, uint32_t bs, uint32_t be,
                              bool rev) {
   if (sub->len == 0) {
@@ -901,34 +1028,41 @@ static int64_t str_find_impl(Str* s, Str* sub, int64_t st, int64_t en, uint32_t 
   if (r < 0) return -1;
   return st + sf_count_cp(s->data + bs, s->data + bs + r);
 }
-static Value m_str_find(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_find(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   MNEED(1, "find");
+  str_no_kw(vm, kw, "find");
   Str* s = as_str(vm, MSELF, "find");
   Str* sub = as_str(vm, MARG(1), "find");
   int64_t st, en; uint32_t bs, be;
   find_window(s, vm, args_base, nargs, "find", sub->len != 0, &st, &en, &bs, &be);
   return pyl_int(vm, str_find_impl(s, sub, st, en, bs, be, false));
 }
-static Value m_str_rfind(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_rfind(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   MNEED(1, "rfind");
+  str_no_kw(vm, kw, "rfind");
   Str* s = as_str(vm, MSELF, "rfind");
   Str* sub = as_str(vm, MARG(1), "rfind");
   int64_t st, en; uint32_t bs, be;
   find_window(s, vm, args_base, nargs, "rfind", sub->len != 0, &st, &en, &bs, &be);
   return pyl_int(vm, str_find_impl(s, sub, st, en, bs, be, true));
 }
-static Value m_str_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_index(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  MNEED(1, "index");
+  str_no_kw(vm, kw, "index");
   Value r = m_str_find(vm, args_base, nargs, nullptr);
   if (v_int(r) < 0) pyl_error(vm, EXC_VALUE, "substring not found");
   return r;
 }
-static Value m_str_rindex(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_rindex(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  MNEED(1, "rindex");
+  str_no_kw(vm, kw, "rindex");
   Value r = m_str_rfind(vm, args_base, nargs, nullptr);
   if (v_int(r) < 0) pyl_error(vm, EXC_VALUE, "substring not found");
   return r;
 }
-static Value m_str_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_count(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   MNEED(1, "count");
+  str_no_kw(vm, kw, "count");
   Str* s = as_str(vm, MSELF, "count");
   Str* sub = as_str(vm, MARG(1), "count");
   int64_t st, en; uint32_t bs, be;
@@ -986,28 +1120,68 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Dict*
         }
       }
       if (j >= s->len) pyl_error(vm, EXC_VALUE, "unmatched '{' in format");
+      // 字段名：arg_name ('.' attribute_name | '[' element_index ']')*
+      size_t kp0 = 0;
+      while (kp0 < key.size() && key[kp0] != '.' && key[kp0] != '[') kp0++;
+      std::string base = key.substr(0, kp0);
       Value v = VAL_NONE;
-      if (key.empty()) {
+      if (base.empty()) {
         if (*auto_idx >= nargs) pyl_error(vm, EXC_INDEX, "Replacement index out of range");
         v = ARG((*auto_idx)++);
       } else {
-        bool digit = !key.empty();
-        for (char c : key)
+        bool digit = !base.empty();
+        for (char c : base)
           if (c < '0' || c > '9') digit = false;
         if (digit) {
           errno = 0;
-          int64_t idx = strtoll(key.c_str(), nullptr, 10);  // 用户索引 0 基 → ARG(idx+1)（ARG0 为 self）
+          int64_t idx = strtoll(base.c_str(), nullptr, 10);  // 用户索引 0 基 → ARG(idx+1)（ARG0 为 self）
           if (errno == ERANGE || idx < 0 || idx >= nargs - 1)
             pyl_error(vm, EXC_INDEX, "Replacement index out of range");
           v = ARG((uint32_t)idx + 1);
         } else {
           Dict* kwd = v_is_ptr(pkw.get()) ? (Dict*)v_ptr(pkw.get()) : nullptr;
-          if (!kwd || !dict_get_str(vm, kwd, pyl_str_new(vm, key.data(), (uint32_t)key.size(), true), &v))
-            pyl_error(vm, EXC_KEY, "'%s'", key.c_str());
+          if (!kwd || !dict_get_str(vm, kwd, pyl_str_new(vm, base.data(), (uint32_t)base.size(), true), &v))
+            pyl_error(vm, EXC_KEY, "'%s'", base.c_str());
         }
       }
         // 转换符先于说明串应用（CPython：format(repr(v), spec)——!r 后接对齐说明串作用于repr 串）。
         LocalPin pv(vm, v);  // v 可能是 repr/str 产物，跨 format_value(__format__ 可重入) 自动更新
+        // 属性/下标访问链（CPython 3.15 同形：属性名到下一个 . 或 [；[digits] 视为整数下标，否则字符串键）
+        while (kp0 < key.size()) {
+          if (key[kp0] == '.') {
+            kp0++;
+            size_t b = kp0;
+            while (kp0 < key.size() && key[kp0] != '.' && key[kp0] != '[') kp0++;
+            if (kp0 == b) pyl_error(vm, EXC_VALUE, "Empty attribute in format string");
+            Str* attr = pyl_str_new(vm, key.data() + b, (uint32_t)(kp0 - b), false);
+            PinGuard pattr(vm, v_ptrv(attr));
+            v = pyl_getattr(vm, v, attr);
+          } else if (key[kp0] == '[') {
+            kp0++;
+            size_t b = kp0;
+            while (kp0 < key.size() && key[kp0] != ']') kp0++;
+            if (kp0 >= key.size()) pyl_error(vm, EXC_VALUE, "Missing ']' in format string");
+            size_t len_idx = kp0 - b;
+            kp0++;
+            if (len_idx == 0) pyl_error(vm, EXC_VALUE, "Empty attribute in format string");
+            bool all_digits = true;
+            for (size_t q = b; q < b + len_idx; q++)
+              if (key[q] < '0' || key[q] > '9') all_digits = false;
+            Value idxv;
+            if (all_digits) {
+              errno = 0;
+              int64_t idx = strtoll(key.c_str() + b, nullptr, 10);
+              if (errno == ERANGE) pyl_error(vm, EXC_OVERFLOW, "format index too large");
+              idxv = pyl_int(vm, idx);
+            } else {
+              idxv = v_ptrv(pyl_str_new(vm, key.data() + b, (uint32_t)len_idx, false));
+            }
+            LocalPin pidx(vm, idxv);
+            v = pyl_getitem(vm, v, idxv);
+          } else {
+            break;
+          }
+        }
         if (conv) {
           if (conv == 'r') {
             v = v_ptrv(pyl_repr(vm, v));
@@ -3957,8 +4131,8 @@ static void rt_register_payload_types(VM& vm) {
 }
 
 // 扩展方法：文本的 UTF-8 字节数（len() 给码点数；str 内部即 UTF-8，故等于 s->len）
-static Value m_str_byte_len(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  (void)args_base; (void)nargs;
+static Value m_str_byte_len(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  str_noargs(vm, args_base, nargs, kw, "byte_len");
   Str* s = as_str(vm, MSELF, "byte_len");
   return pyl_int(vm, (int64_t)s->len);
 }

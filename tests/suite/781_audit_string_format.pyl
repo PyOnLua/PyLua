@@ -1,0 +1,81 @@
+# 781 — 审核-15 剩余 LOW：u32str 行界/空白切分/非法序列 hash，str.format 属性/下标，
+# %(name) 映射格式，repr 代理/Cf/补充私用区转义，str 方法多参/未知 kw 校验
+def etype(fn):
+    try:
+        fn()
+        return 'ok'
+    except Exception as e:
+        return type(e).__name__
+
+# u32str：全行界 + keepends + 空白切分保留余段尾空白
+u = u32str('a\vb\fc\x1cd\x1de\x1ef\x85g\u2028h\u2029i')
+assert [str(x) for x in u.splitlines()] == ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']
+assert [str(x) for x in u32str('a\u2028b\r\nc').splitlines(True)] == ['a\u2028', 'b\r\n', 'c']
+assert [str(x) for x in u32str(' a b  c  ').split(None, 1)] == ['a', 'b  c  ']
+assert [str(x) for x in u32str(' a b  c  ').rsplit(None, 1)] == [' a b', 'c']
+print('u32-lines', len(u.splitlines()))
+
+# u32str 非法 3 字节（WTF-8 代理）转码后 canonical hash 与 U+FFFD 对象一致
+uv = u32str(chr(0xd800))
+fv = u32str(chr(0xfffd))
+assert uv == fv and hash(uv) == hash(fv) and uv in {fv} and fv in {uv}
+print('u32-hash', uv == fv, hash(uv) == hash(fv))
+
+# str.format：属性/下标链与错误
+class X:
+    a = 5
+assert '{0.a}-{1[2]}'.format(X(), [1, 2, 3]) == '5-3'
+assert '{x.y}'.format(x=type('Y', (), {'y': 9})()) == '9'
+assert '{0[k]}'.format({'k': 'v'}) == 'v'
+assert etype(lambda: '{0.}'.format(1)) == 'ValueError'
+assert etype(lambda: '{0[1}'.format([1])) == 'ValueError'
+print('format-attr', '{0.a}-{1[2]}'.format(X(), [1, 2, 3]))
+
+# % 映射格式
+assert '%(a)5s|%(d)04d' % {'a': 'hi', 'd': 7} == '   hi|0007'
+assert '%(a(b))s' % {'a(b)': 'N'} == 'N'
+assert etype(lambda: '%(z)s' % {'a': 1}) == 'KeyError'
+assert etype(lambda: '%(a' % {'a': 1}) == 'ValueError'
+print('percent-map', '%(a)5s|%(d)04d' % {'a': 'hi', 'd': 7})
+
+# repr：代理转义、Cf 区间、补充私用区
+assert repr(chr(0xd800)) == "'\\ud800'"
+assert repr(chr(0x61c)) == "'\\u061c'"
+assert repr(chr(0x1d173)) == "'\\U0001d173'"
+assert repr(chr(0xf0000)) == "'\\U000f0000'"
+assert repr('\ufffd') == "'\ufffd'"
+print('repr', repr(chr(0xd800)), repr(chr(0x61c)))
+
+# str 方法参数校验 + split/rsplit/splitlines/replace 关键字
+assert 'axb'.split(sep='x') == ['a', 'b']
+assert 'a b c'.split(maxsplit=1) == ['a', 'b c']
+assert 'aXbXc'.rsplit('X', maxsplit=1) == ['aXb', 'c']
+assert 'a\nb'.splitlines(keepends=True) == ['a\n', 'b']
+assert 'aaa'.replace('a', 'x', count=1) == 'xaa'
+errs = 0
+for call in (
+    lambda: 'abc'.upper(1),
+    lambda: 'abc'.upper(x=1),
+    lambda: 'abc'.islower(1),
+    lambda: 'abc'.strip('a', 'b'),
+    lambda: 'abc'.strip(chars='a'),
+    lambda: 'a b c'.split(' ', 1, 2),
+    lambda: 'a b'.split(' ', sep=' '),
+    lambda: 'a b'.split(foo=1),
+    lambda: 'a\nb'.splitlines(1, 2),
+    lambda: 'abc'.center(5, ' ', 'x'),
+    lambda: 'abc'.center(5, fillchar='-'),
+    lambda: 'abc'.removeprefix('a', 'b'),
+    lambda: 'abc'.zfill(3, 1),
+    lambda: 'abc'.find('a', 0, 3, 4),
+    lambda: 'abc'.find('a', start=0),
+    lambda: 'abc'.startswith('a', start=0),
+    lambda: ','.join(['a'], ['b']),
+    lambda: ','.join(iterable=['a']),
+    lambda: 'abc'.replace('a', 'b', 1, 2),
+):
+    if etype(call) == 'TypeError':
+        errs += 1
+print('str-args', errs)
+assert errs == 19
+print('781 done')
