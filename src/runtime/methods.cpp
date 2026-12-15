@@ -2144,6 +2144,12 @@ static Value m_gen_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
       pyl_error(vm, EXC_RUNTIME, "generator ignored GeneratorExit");
   } else if (co->status == CO_NEW) {
     co->status = CO_DEAD;
+    co->roots_n = 0;
+    co->gen_func = VAL_NONE;  // 未启动 close 同样释放 Function/参数表
+    co->gen_args = nullptr;
+    co->yield_value = VAL_NONE;
+    co->pending_exc = VAL_NONE;
+    co->resume_arg = VAL_NONE;
   }
   return VAL_NONE;
 }

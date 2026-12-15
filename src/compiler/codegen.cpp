@@ -1761,7 +1761,8 @@ struct Codegen {
           fs->nregs = f + 1;
         } else if (part.conv == 's' || part.conv == 'a' ||
                    (part.conv == 0 && part.spec.empty())) {
-          // 无转换且无规格 → str；!a → ascii()（非 ASCII 转义，不能走 OP_TOSTR）
+          // 无转换且无规格 → format(v, '')（调用 __format__，不能直接 OP_TOSTR）；
+          // !a → ascii()（非 ASCII 转义，不能走 OP_TOSTR）
           if (part.conv == 'a') {
             int f = fs->reg();
             if (err.msg.size()) return 0;
@@ -1775,6 +1776,15 @@ struct Codegen {
             int f = fs->reg();
             if (err.msg.size()) return 0;
             fs->emit(mk_iABC(OP_TOREPR, f, v, 0));  // {y=} 自文档：repr
+            v = f;
+            fs->nregs = f + 1;
+          } else if (part.conv == 0) {
+            int f = fs->reg();
+            if (err.msg.size()) return 0;
+            if (!tmp_need(f, 2)) return 0;
+            fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("format"))));
+            fs->emit(mk_iABC(OP_MOVE, f + 1, v, 0));
+            fs->emit(mk_iABC(OP_CALL, f, 2, 0));
             v = f;
             fs->nregs = f + 1;
           } else {

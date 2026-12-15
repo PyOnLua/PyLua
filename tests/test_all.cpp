@@ -4499,7 +4499,7 @@ static void test_bytecode_audit_bounds() {
 
   // H-1: 篡改 .plc 中 OP_TOSTR 的 B 操作数越过 maxstack，pyl_deserialize_buf 须拒绝
   {
-    const char* src = "def f(x):\n    return f'{x}'\n";
+    const char* src = "def f(x):\n    return f'{x!s}'\n";  // !s 走 OP_TOSTR（默认转换走 format/__format__）
     Proto* p = pyl_compile(*vm, src, (uint32_t)strlen(src), "<tostr_plc>", "m");
     CHECK(p != nullptr && p->nprotos >= 1);
     if (p && p->nprotos >= 1) {

@@ -1,0 +1,51 @@
+# 767 — 审核-15 内核小项：vars 走 __getattribute__、f-string 默认 __format__、
+# 死亡协程清理 gen_func/gen_args。
+import weakref
+import gc
+
+class F:
+    def __str__(self):
+        return 'S'
+    def __format__(self, spec):
+        return 'F:' + spec
+
+s1 = f"{F()}"
+s2 = f"{F():}"
+s3 = f"{F()!s}"
+ff_ok = s1 == 'F:' and s2 == 'F:' and s3 == 'S'
+print('fstring-format', ff_ok, s1, s3)
+assert ff_ok
+
+class V:
+    def __init__(self):
+        self.a = 1
+    def __getattribute__(self, name):
+        if name == '__dict__':
+            return {'custom': 9}
+        return object.__getattribute__(self, name)
+
+v_ok = vars(V()) == {'custom': 9}
+class W:
+    def __init__(self):
+        self.x = 5
+v_ok = v_ok and vars(W()) == {'x': 5}
+print('vars-getattribute', v_ok)
+assert v_ok
+
+def _make_dead_gen():
+    def inner():
+        yield 1
+    w = weakref.ref(inner)
+    g = inner()
+    try:
+        g.close()
+    except BaseException:
+        pass
+    return w, g
+
+w, g = _make_dead_gen()
+gc.collect()
+coro_ok = w() is None
+print('dead-gen-func', coro_ok)
+assert coro_ok
+print('767 done')

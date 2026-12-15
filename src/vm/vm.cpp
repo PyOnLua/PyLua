@@ -5611,6 +5611,8 @@ static Value co_die_exit(VM& vm, Coroutine* co, ResumeFrame* rf,
   co->yield_value = VAL_NONE;
   co->pending_exc = VAL_NONE;
   co->resume_arg = VAL_NONE;
+  co->gen_func = VAL_NONE;  // 死亡协程不再钉住 Function/参数表
+  co->gen_args = nullptr;
   *errored = err;
   if (err) val = gen_stopiter_to_runtime(vm, val);  // PEP 479：生成器体内逃出的 StopIteration
   return val;  // 未根返回值：调用方必须立即写入扫描区/RootScope

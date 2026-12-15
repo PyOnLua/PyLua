@@ -3456,9 +3456,11 @@ static Value n_vars(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (v_is_ptr(v)) {
     GCObject* o = v_ptr(v);
     if (o->tt == T_INSTANCE) {
-      Instance* in = (Instance*)o;
-      pyl_inst_materialize(vm, v);  // vars() 返回真字典：shape 快速模式先物化
-      return v_ptrv(in->attrs);
+      // 经正常属性协议取 __dict__：尊重实例/类的 __getattribute__ 与 __dict__ 覆盖
+      Value dv = pyl_getattr(vm, v, pyl_str_c(vm, "__dict__"));
+      if (!(v_is_ptr(dv) && v_ptr(dv)->tt == T_DICT))
+        pyl_error(vm, EXC_TYPE, "vars() argument must have __dict__");
+      return dv;
     }
     if (o->tt == T_MODULE) return v_ptrv(((Module*)o)->globals);
     if (o->tt == T_TYPE) {
