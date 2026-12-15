@@ -83,10 +83,20 @@ class xid(tuple):
             raise ProgrammingError('Maximum length of transaction_id exceeded.')
         if len(branch_qualifier) > _MAX_TPC_XID_SIZE:
             raise ProgrammingError('Maximum length of branch_qualifier exceeded.')
+        # H-27：XA 语句按字符串字面量拼接；拒绝引号/反斜杠/分号/NUL/换行，防注入
+        for part in (transaction_id, branch_qualifier):
+            for ch in part:
+                if ch in "'\\;\x00\r\n":
+                    raise ProgrammingError('xid contains illegal character %r' % (ch,))
         if format_id == 0:
             format_id = 1
         # PyOnLua：内建子类里 super().__new__ 不可用，直接走 tuple.__new__
         return tuple.__new__(cls, (format_id, transaction_id, branch_qualifier))
+
+
+def _xa_stmt(conn, prefix, xid):
+    return "%s '%s','%s',%s" % (prefix, conn.escape_string(str(xid[1])),
+                                conn.escape_string(str(xid[2])), xid[0])
 
 
 _Xid = xid
@@ -345,7 +355,7 @@ class Connection():
         if type(xid).__name__ != 'xid':
             raise ProgrammingError('argument 1 must be xid not %s' % type(xid).__name__)
         try:
-            self._cmd("XA BEGIN '%s','%s',%s" % (xid[1], xid[2], xid[0]))
+            self._cmd(_xa_stmt(self, 'XA BEGIN', xid))
         except Exception:
             self._tpc_reset()
             raise
@@ -369,8 +379,8 @@ class Connection():
             raise ProgrammingError('argument 1 must be xid not %s' % type(xid).__name__)
         try:
             if self.tpc_state < TPC_STATE.PREPARE:
-                self._cmd("XA END '%s','%s',%s" % (xid[1], xid[2], xid[0]))
-            stmt = "XA COMMIT '%s','%s',%s" % (xid[1], xid[2], xid[0])
+                self._cmd(_xa_stmt(self, 'XA END', xid))
+            stmt = _xa_stmt(self, 'XA COMMIT', xid)
             if self.tpc_state < TPC_STATE.PREPARE:
                 stmt = stmt + ' ONE PHASE'
             self._cmd(stmt)
@@ -388,8 +398,8 @@ class Connection():
             raise ProgrammingError('Transaction is already in prepared state.')
         xid = self._xid
         try:
-            self._cmd("XA END '%s','%s',%s" % (xid[1], xid[2], xid[0]))
-            self._cmd("XA PREPARE '%s','%s',%s" % (xid[1], xid[2], xid[0]))
+            self._cmd(_xa_stmt(self, 'XA END', xid))
+            self._cmd(_xa_stmt(self, 'XA PREPARE', xid))
         except Exception:
             self._tpc_reset()
             raise
@@ -406,8 +416,8 @@ class Connection():
             xid = self._xid
         try:
             if self.tpc_state < TPC_STATE.PREPARE:
-                self._cmd("XA END '%s','%s',%s" % (xid[1], xid[2], xid[0]))
-            self._cmd("XA ROLLBACK '%s','%s',%s" % (xid[1], xid[2], xid[0]))
+                self._cmd(_xa_stmt(self, 'XA END', xid))
+            self._cmd(_xa_stmt(self, 'XA ROLLBACK', xid))
         except Exception:
             self._tpc_reset()
             raise
@@ -437,7 +447,9 @@ class Connection():
     @database.setter
     def database(self, schema):
         self._check_closed()
-        self._cmd('USE %s' % str(schema))
+        # H-27：标识符用反引号引用并转义内嵌反引号，禁止 multi_statements 注入
+        ident = str(schema).replace('`', '``')
+        self._cmd('USE `%s`' % ident)
 
     @property
     def user(self):

@@ -662,8 +662,16 @@ class HTTPRedirectHandler(BaseHandler):
         newurl = newurl.replace(' ', '%20')
 
         CONTENT_HEADERS = ("content-length", "content-type")
+        drop = set(CONTENT_HEADERS)
+        # H-34：跨源重定向剥离敏感头，Host 由新请求重算
+        old_parts = urlsplit(req.full_url)
+        new_parts = urlsplit(newurl)
+        old_origin = (old_parts.scheme.lower(), old_parts.netloc.lower())
+        new_origin = (new_parts.scheme.lower(), new_parts.netloc.lower())
+        if old_origin != new_origin:
+            drop.update(("authorization", "cookie", "host"))
         newheaders = {k: v for k, v in req.headers.items()
-                      if k.lower() not in CONTENT_HEADERS}
+                      if k.lower() not in drop}
         return Request(newurl,
                        method="HEAD" if m == "HEAD" else "GET",
                        headers=newheaders,

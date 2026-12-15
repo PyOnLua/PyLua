@@ -1,0 +1,250 @@
+# 754 — 审核-15 P0 MariaDB/HTTP 回归：
+#   H-26 prepared 游标 executemany/callproc 必须重建 _stmt，不复用旧 SQL
+#   H-27 xid 校验/转义与 USE 标识符引用
+#   H-31 HTTPSServer/_make_server 可用且接受后 TLS 包装
+#   H-32 IPv6 Host 不去调用 bytes.partition
+#   H-33 冲突 Content-Length / transfer-encoding token 解析
+#   H-34 跨源重定向剥离 Authorization/Cookie/Host
+#   H-35 chunked readinto 在无 readinto 的 fp 上回填
+import io
+import os
+import http.client
+import http.server
+import urllib.request
+import mariadb
+
+# ---- H-26/H-27 MariaDB 离线假连接 ----
+
+
+class FakeRes:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def field_count(self):
+        return 0
+
+    def affected_rows(self):
+        return self.conn.affected
+
+    def insert_id(self):
+        return 0
+
+    def warning_count(self):
+        return 0
+
+    def server_status(self):
+        return 2
+
+    def description(self):
+        return None
+
+    def metadata(self):
+        return None
+
+    def next_result(self):
+        return False
+
+    def close(self):
+        pass
+
+
+class FakeStmt(FakeRes):
+    def __init__(self, conn, sql):
+        FakeRes.__init__(self, conn)
+        self.sql = sql
+
+    def execute(self, params):
+        self.conn.log.append(('execute', self.sql, list(params)))
+
+    def close(self):
+        self.conn.log.append(('stmt_close', self.sql))
+
+
+class FakeConn:
+    thread_id = 1
+    auto_reconnect = False
+    server_version = 101104
+    _closed = False
+    _converter = None
+
+    def __init__(self):
+        self._conn = self
+        self.log = []
+        self.affected = 1
+
+    def _check_closed(self):
+        pass
+
+    def escape_string(self, s):
+        return s.replace("'", "\\'")
+
+    def query(self, sql, buffered):
+        self.log.append(('query', sql))
+        return FakeRes(self)
+
+    def prepare(self, sql, cursor):
+        self.log.append(('prepare', sql))
+        return FakeStmt(self, sql)
+
+
+fc = FakeConn()
+cur = mariadb.Cursor(fc, prepared=True)
+cur.execute('INSERT INTO t VALUES (?)', (1,))
+cur.executemany('INSERT INTO u VALUES (?)', [(2,), (3,)])
+cur.callproc('sp1', (4,))
+prepares = [e[1] for e in fc.log if e[0] == 'prepare']
+execs = [(e[1], e[2]) for e in fc.log if e[0] == 'execute']
+print('mariadb prepares:', len(prepares) >= 3)
+print('mariadb execs:', execs[-4:])
+assert len(prepares) >= 3
+assert execs[-1] == ('CALL sp1(?)', [4])
+assert execs[-2] == ('INSERT INTO u VALUES (?)', [3])
+assert execs[-3] == ('INSERT INTO u VALUES (?)', [2])
+# 直接 execute 仍按上游兼容忽略新文本
+cur.execute('ignored text', (9,))
+assert cur.statement == 'CALL sp1(?)'
+cur.close()
+
+# xid 注入字符被拒绝
+try:
+    mariadb.Connection.xid(1, "g'; DROP", 'b')
+    xid_bad = False
+except mariadb.ProgrammingError:
+    xid_bad = True
+print('mariadb xid reject:', xid_bad)
+assert xid_bad
+
+# Connection.database 使用反引号引用
+conn = object.__new__(mariadb.Connection)
+conn._closed = False
+conn._pending = None
+conn._conn = FakeConn()
+conn.database = 'x; DROP TABLE y'
+print('mariadb use:', conn._conn.log[-1][1])
+assert 'USE `x; DROP TABLE y`' in conn._conn.log[-1][1]
+
+
+# ---- H-32 ----
+assert http.client._strip_ipv6_iface(b'[fe80::1%25eth0]') == b'[fe80::1]'
+assert http.client._strip_ipv6_iface(b'[::1]') == b'[::1]'
+print('ipv6 strip ok')
+
+
+# ---- H-33 / H-35 ----
+class FakeSock:
+    def __init__(self, data):
+        self.data = data
+
+    def makefile(self, mode, *args):
+        return io.BytesIO(self.data)
+
+    def close(self):
+        pass
+
+
+class NoReadinto:
+    def __init__(self, data):
+        self._b = io.BytesIO(data)
+
+    def read(self, n=-1):
+        return self._b.read(n)
+
+    def readline(self, n=-1):
+        return self._b.readline(n)
+
+    def close(self):
+        pass
+
+
+def resp_for(data):
+    r = http.client.HTTPResponse(FakeSock(data))
+    r.begin()
+    return r
+
+
+try:
+    resp_for(b'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 100\r\n\r\nhello')
+    cl_bad = False
+except http.client.HTTPException:
+    cl_bad = True
+print('conflicting content-length:', cl_bad)
+assert cl_bad
+
+r = resp_for(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n'
+             b'5\r\nhello\r\n0\r\n\r\n')
+te_body = r.read()
+print('te tokens chunked:', r.chunked, te_body)
+assert r.chunked and te_body == b'hello'
+
+try:
+    resp_for(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n')
+    te_bad = False
+except http.client.HTTPException:
+    te_bad = True
+print('te chunked non-final:', te_bad)
+assert te_bad
+
+# chunked readinto 在无 readinto 的 fp 上可用（H-35）
+class NoReadintoSock:
+    def __init__(self, data):
+        self.data = data
+
+    def makefile(self, mode, *args):
+        return NoReadinto(self.data)
+
+    def close(self):
+        pass
+
+
+r = http.client.HTTPResponse(NoReadintoSock(
+    b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n'
+    b'5\r\nhello\r\n0\r\n\r\n'))
+r.begin()
+buf = bytearray(8)
+n = r.readinto(buf)
+print('chunked readinto:', n, bytes(buf[:n]))
+assert n == 5 and bytes(buf[:n]) == b'hello'
+
+
+# ---- H-34 ----
+req = urllib.request.Request(
+    'http://a.example/x',
+    headers={'Authorization': 'Bearer secret', 'Cookie': 'sid=1',
+             'Host': 'a.example', 'X-Ok': '1'})
+h = urllib.request.HTTPRedirectHandler()
+same = h.redirect_request(req, None, 302, 'Found', {}, 'http://a.example/y')
+cross = h.redirect_request(req, None, 302, 'Found', {}, 'http://b.example/y')
+print('same-origin headers:', sorted(same.headers.keys()))
+print('cross-origin headers:', sorted(cross.headers.keys()))
+assert 'Authorization' in same.headers and 'Cookie' in same.headers
+assert 'Authorization' not in cross.headers and 'Cookie' not in cross.headers
+assert 'Host' not in cross.headers and 'X-ok' in cross.headers
+
+# ---- H-31 HTTPS 服务器 ----
+BASE = os.path.join(os.path.dirname(__file__), '..', 'data', 'ssl')
+CERT = os.path.join(BASE, 'server.pem')
+KEY = os.path.join(BASE, 'server.key')
+CA = os.path.join(BASE, 'ca.pem')
+
+# _make_server(tls_cert=...) 默认 ThreadingHTTPServer 必须自动切到 HTTPS 版本
+srv = http.server._make_server(port=0, bind='127.0.0.1', tls_cert=CERT, tls_key=KEY)
+print('make_server tls:', isinstance(srv, http.server.HTTPSServer))
+assert isinstance(srv, http.server.HTTPSServer)
+srv.server_close()
+
+import ssl
+import threads
+
+ch = threads.channel(4)
+t = threads.spawn('pyl_754_https_srv.serve_thread', channels=[ch])
+port = threads.recv(ch)
+ctx = ssl.create_default_context(cafile=CA)
+c = http.client.HTTPSConnection('127.0.0.1', port, context=ctx, timeout=5)
+c.request('GET', '/x')
+resp = c.getresponse()
+body = resp.read()
+print('https server:', resp.status, body)
+assert resp.status == 200 and body == b'tls-ok'
+c.close()
+print('server join:', threads.join(t))
+print('754 done')

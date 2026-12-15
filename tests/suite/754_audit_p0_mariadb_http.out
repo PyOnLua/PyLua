@@ -1,0 +1,15 @@
+mariadb prepares: True
+mariadb execs: [('INSERT INTO t VALUES (?)', [1]), ('INSERT INTO u VALUES (?)', [2]), ('INSERT INTO u VALUES (?)', [3]), ('CALL sp1(?)', [4])]
+mariadb xid reject: True
+mariadb use: USE `x; DROP TABLE y`
+ipv6 strip ok
+conflicting content-length: True
+te tokens chunked: True b'hello'
+te chunked non-final: True
+chunked readinto: 5 b'hello'
+same-origin headers: ['Authorization', 'Cookie', 'Host', 'X-ok']
+cross-origin headers: ['X-ok']
+make_server tls: True
+https server: 200 b'tls-ok'
+server join: served
+754 done

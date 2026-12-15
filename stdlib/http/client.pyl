@@ -186,10 +186,12 @@ def _encode(data, name='data'):
 
 def _strip_ipv6_iface(enc_name: bytes) -> bytes:
     """Remove interface scope from IPv6 address."""
-    enc_name, percent, _ = enc_name.partition(b"%")
-    if percent:
-        assert enc_name.startswith(b'['), enc_name
-        enc_name += b']'
+    # H-32：bytes 无 partition，按字节找 '%' 等价的实现。
+    i = enc_name.find(b"%")
+    if i >= 0:
+        head = enc_name[:i]
+        assert head.startswith(b'['), head
+        enc_name = head + b']'
     return enc_name
 
 class HTTPMessage(email.message.Message):
@@ -378,8 +380,23 @@ class HTTPResponse(io.BufferedIOBase):
                 print("header:", hdr + ":", val)
 
         # are we using the chunked-style of transfer encoding?
-        tr_enc = self.headers.get("transfer-encoding")
-        if tr_enc and tr_enc.lower() == "chunked":
+        # H-33：TE 按 token 解析（支持 "gzip, chunked"），chunked 必须是最后一个
+        # 且只能出现一次；重复冲突 Content-Length 必须报错。
+        te_vals = self.headers.get_all("transfer-encoding") or []
+        te_tokens = []
+        for tv in te_vals:
+            for tok in str(tv).split(','):
+                tok = tok.strip().lower()
+                if tok:
+                    te_tokens.append(tok)
+        has_te = len(te_tokens) > 0
+        chunked_count = 0
+        for tok in te_tokens:
+            if tok == 'chunked':
+                chunked_count += 1
+        if chunked_count > 0 and (chunked_count != 1 or te_tokens[-1] != 'chunked'):
+            raise HTTPException("Invalid Transfer-Encoding header")
+        if chunked_count == 1:
             self.chunked = True
             self.chunk_left = None
         else:
@@ -389,19 +406,32 @@ class HTTPResponse(io.BufferedIOBase):
         self.will_close = self._check_close()
 
         # do we have a Content-Length?
-        # NOTE: RFC 2616, S4.4, #3 says we ignore this if tr_enc is "chunked"
+        # NOTE: RFC 2616, S4.4, #3 says we ignore this if tr_enc is present
         self.length = None
-        length = self.headers.get("content-length")
-        if length and not self.chunked:
-            try:
-                self.length = int(length)
-            except ValueError:
-                self.length = None
-            else:
-                if self.length < 0:  # ignore nonsensical negative lengths
-                    self.length = None
-        else:
-            self.length = None
+        if not self.chunked and not has_te:
+            first_len = None
+            bad_cl = False
+            cl_vals = self.headers.get_all("content-length") or []
+            for cv in cl_vals:
+                for part in str(cv).split(','):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    try:
+                        n = int(part)
+                    except ValueError:
+                        bad_cl = True
+                        break
+                    if n < 0:  # ignore nonsensical negative lengths
+                        continue
+                    if first_len is None:
+                        first_len = n
+                    elif n != first_len:
+                        raise HTTPException("Conflicting Content-Length headers")
+                if bad_cl:
+                    break
+            if first_len is not None and not bad_cl:
+                self.length = first_len
 
         # does the body have a fixed length? (of zero)
         if (status == NO_CONTENT or status == NOT_MODIFIED or
@@ -707,7 +737,14 @@ class HTTPResponse(io.BufferedIOBase):
     def _safe_readinto(self, b):
         """Same as _safe_read, but for reading into a buffer."""
         amt = len(b)
-        n = self.fp.readinto(b)
+        try:
+            n = self.fp.readinto(b)
+        except AttributeError:
+            # H-35：脚本层 BufferedReader 无 readinto，用 read 回填。
+            data = self.fp.read(amt)
+            n = len(data)
+            if n:
+                b[:n] = data
         if n < amt:
             raise IncompleteRead(bytes(b[:n]), amt-n)
         return n

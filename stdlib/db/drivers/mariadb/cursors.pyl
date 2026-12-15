@@ -103,6 +103,7 @@ class Cursor:
         self._text = True
         self._thread_id = connection.thread_id
         self._stmt = None       # prepared=True 时跨多次 execute 复用的预编译语句
+        self._stmt_sql = None   # 对应 _stmt 的 SQL（换语句时须失效重建，H-26）
         self._res = None        # 当前结果源：原生结果对象或预编译语句
         self._reset()
 
@@ -237,6 +238,7 @@ class Cursor:
                                       1 if self._cursor_type == CURSOR.READ_ONLY else 0)
             if self._prepared:
                 self._stmt = stmt
+                self._stmt_sql = self.statement
         self._res = stmt
         stmt.execute(params)
 
@@ -265,6 +267,16 @@ class Cursor:
             self.statement = self._parseinfo.statement
             self.paramcount = self._parseinfo.paramcount
             self._command = self._parseinfo.command
+            # H-26：解析到新语句（含 _reset 后的 executemany/callproc）时，
+            # 旧 _stmt 若对应不同 SQL 必须关闭失效，否则新参数会执行旧语句。
+            if self._prepared and self._stmt is not None and self._stmt_sql != self.statement:
+                old = self._stmt
+                self._stmt = None
+                self._stmt_sql = None
+                if self._res is old:
+                    self._res = None
+                if not conn._closed:
+                    old.close()
         self._description = None
         self._metadata = None
         data = data or ()
@@ -365,6 +377,7 @@ class Cursor:
                 self._prepared = False
                 stmt = self._stmt
                 self._stmt = None
+                self._stmt_sql = None
                 if stmt is not None:
                     if self._res is stmt:
                         self._res = None
@@ -401,6 +414,7 @@ class Cursor:
         self._release()      # 预编译语句若正是当前结果源，_release 不会关它
         stmt = self._stmt
         self._stmt = None
+        self._stmt_sql = None
         if stmt is not None and not self._connection._closed:
             stmt.close()
         self._closed = True
