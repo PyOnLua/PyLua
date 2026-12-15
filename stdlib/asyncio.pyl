@@ -30,17 +30,23 @@ def _stop_value(e):
 
 # ---------- events.py：Handle / TimerHandle（回调抽象；cancel 后静默跳过）----------
 class Handle:
-    def __init__(self, callback, args, loop):
+    def __init__(self, callback, args, loop, context=None):
         self._callback = callback
         self._args = args
         self._loop = loop
         self._cancelled = False
         self._when = None          # TimerHandle 置到期时刻（epoch 秒）
+        # CPython：Handle 在调度时捕获当前 context，执行时切回（回调间互不污染）
+        self._context = context if context is not None else contextvars.copy_context()
     def cancel(self):
         self._cancelled = True
     def _run(self):
         if not self._cancelled:
-            self._callback(*self._args)
+            old = contextvars._swap(self._context)
+            try:
+                self._callback(*self._args)
+            finally:
+                contextvars._restore(old)
 
 # ---------- futures.py：Future（loop-attached；完成回调经 loop.call_soon 派发）----------
 class Future:
@@ -77,11 +83,13 @@ class Future:
         if not self._done:
             raise RuntimeError('future not done')
         return self._exc
-    def add_done_callback(self, fn):
+    def add_done_callback(self, fn, *, context=None):
+        if context is None:
+            context = contextvars.copy_context()
         if self._done:
-            self._loop.call_soon(fn, self)
+            self._loop.call_soon(fn, self, context=context)
         else:
-            self._callbacks.append(fn)
+            self._callbacks.append((fn, context))
     def cancel(self):
         """PENDING -> CANCELLED（_exc 持 CancelledError 实例）；已 done 返回 False。
         set_result/set_exception 的 already-done 防御天然拦截取消后的写入"""
@@ -98,8 +106,8 @@ class Future:
         # C13：整批换出（原 pop(0) 逐个——每回调 O(n)）
         cbs = self._callbacks
         self._callbacks = []
-        for fn in cbs:
-            self._loop.call_soon(fn, self)
+        for fn, ctx in cbs:
+            self._loop.call_soon(fn, self, context=ctx)
     def __await__(self):
         yield self                    # 挂起：Task.__step 收到本 Future
         return self.result()          # 恢复：await 表达式值（异常在此抛出）
@@ -257,20 +265,20 @@ class _EventLoop:
         return time.time()
     def create_future(self):
         return Future(loop=self)
-    def _call_soon(self, callback, args):
-        h = Handle(callback, args, self)
+    def _call_soon(self, callback, args, context=None):
+        h = Handle(callback, args, self, context)
         self._ready.append(h)
         return h
     def _compact_ready(self):
         if self._ri > 32 and self._ri * 2 >= len(self._ready):
             self._ready = self._ready[self._ri:]
             self._ri = 0
-    def call_soon(self, callback, *args):
-        return self._call_soon(callback, args)  # CPython：返回可 cancel() 的 Handle
-    def call_later(self, delay, callback, *args):
-        return self.call_at(self.time() + delay, callback, *args)
-    def call_at(self, when, callback, *args):
-        h = Handle(callback, args, self)
+    def call_soon(self, callback, *args, context=None):
+        return self._call_soon(callback, args, context)  # CPython：返回可 cancel() 的 Handle
+    def call_later(self, delay, callback, *args, context=None):
+        return self.call_at(self.time() + delay, callback, *args, context=context)
+    def call_at(self, when, callback, *args, context=None):
+        h = Handle(callback, args, self, context)
         h._when = when
         # 最小堆：旧版有序 list 的二分+insert 是 O(n) 搬移
         self._timer_seq = self._timer_seq + 1
@@ -450,14 +458,13 @@ def run(coro):
             for t in list(loop._tasks):
                 if not t.done():
                     t.cancel()
+            # 关闭阶段不等待残余 call_later（可能远未来）定时器：只清空 ready 队列
+            # 让被取消任务的 finally 跑完；定时器句柄统一取消丢弃。
+            for ent in loop._scheduled:
+                ent[2].cancel()
+            loop._scheduled.clear()
             for _ in range(1000):
-                has_ready = loop._ri < len(loop._ready)
-                has_timer = False
-                for ent in loop._scheduled:
-                    if not ent[2]._cancelled:
-                        has_timer = True
-                        break
-                if not (has_ready or has_timer):
+                if loop._ri >= len(loop._ready):
                     break
                 loop._run_once()
         finally:
@@ -568,6 +575,15 @@ class Semaphore:
     def locked(self):
         return self._value == 0
 
+    def _wake_next(self):
+        while self._waiters:
+            fut = self._waiters.pop(0)
+            if not fut.done():
+                fut._sem_granted = True
+                fut.set_result(True)
+                return True
+        return False
+
     async def acquire(self):
         while self._value <= 0:
             fut = get_event_loop().create_future()
@@ -576,19 +592,21 @@ class Semaphore:
                 await fut
             except CancelledError:
                 if getattr(fut, '_sem_granted', False):
-                    self.release()
+                    # 许可已交接给本等待者但尚未扣减：不重复 release()（那会抬高
+                    # _value），直接把同一许可转交下一个等待者（无则留在 _value）。
+                    self._wake_next()
+                else:
+                    try:
+                        self._waiters.remove(fut)
+                    except ValueError:
+                        pass
                 raise
         self._value -= 1
         return True
 
     def release(self):
         self._value += 1
-        while self._waiters:
-            fut = self._waiters.pop(0)
-            if not fut.done():
-                fut._sem_granted = True
-                fut.set_result(True)
-                return
+        self._wake_next()
 
     async def __aenter__(self):
         await self.acquire()

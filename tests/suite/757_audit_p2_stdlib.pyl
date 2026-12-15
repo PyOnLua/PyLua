@@ -1,0 +1,205 @@
+# 757 — 审核-15 P2 脚本层回归：
+#   contextvars default/跨 Context reset、asyncio context/run 定时器/Semaphore 取消、
+#   threads 解码异常隔离、functools.singledispatch 注解注册、sqlite3 转换器/列名、
+#   io.TextIOWrapper newline/tell/seek、datetime tzinfo fromutc 协议。
+import asyncio
+import collections
+import contextvars
+import datetime as dt
+import functools
+import io
+import sqlite3
+import threads
+
+# ---- contextvars ----
+cv = contextvars.ContextVar('cv', default=1)
+assert cv.get() == 1
+assert cv.get(2) == 2
+cv2 = contextvars.ContextVar('cv2')
+tok2 = cv2.set('x')
+assert cv2.get() == 'x'
+ctx = contextvars.copy_context()
+cross_ok = False
+try:
+    ctx.run(cv2.reset, tok2)
+except ValueError:
+    cross_ok = True
+assert cross_ok
+assert cv2.get() == 'x'
+cv2.reset(tok2)
+print('contextvars', cross_ok, cv.get(2))
+
+# ---- asyncio context / timers / semaphore ----
+hl = contextvars.ContextVar('hl')
+
+def _sched_cb(out):
+    out.append(hl.get())
+
+async def _main_aio():
+    loop = asyncio.get_event_loop()
+    out = []
+    hl.set('A')
+    loop.call_soon(_sched_cb, out)
+    hl.set('B')
+    await asyncio.sleep(0)
+    fut = loop.create_future()
+    hl.set('R')
+    fut.add_done_callback(lambda f: out.append(hl.get()))
+    hl.set('S')
+    fut.set_result(1)
+    await asyncio.sleep(0)
+    return out
+
+out_aio = asyncio.run(_main_aio())
+print('aio-ctx', out_aio)
+assert out_aio == ['A', 'R']
+
+sem_res = []
+
+async def _aio_run_extra():
+    import time
+    async def _sleepy():
+        loop = asyncio.get_event_loop()
+        loop.call_later(2.0, lambda: None)
+        return 7
+    t0 = time.monotonic()
+    r = await _sleepy()
+    sem = asyncio.Semaphore(0)
+    async def _wait():
+        await sem.acquire()
+    t = asyncio.create_task(_wait())
+    await asyncio.sleep(0)
+    sem.release()
+    t.cancel()
+    await asyncio.sleep(0)
+    sem_res.append((r, sem._value))
+    return t0
+
+t0 = asyncio.run(_aio_run_extra())
+import time as _time
+elapsed = _time.monotonic() - t0
+print('aio-run', sem_res)
+assert sem_res == [(7, 1)]
+assert elapsed < 1.0
+
+# ---- threads 异常隔离 ----
+loop_t = asyncio.new_event_loop()
+
+fut = loop_t.create_future()
+threads._WATCH[12345] = collections.deque([(fut, 'c')])
+threads._drain()
+drain_ok = fut.done() and isinstance(fut.exception(), TypeError)
+assert drain_ok
+
+f2 = threads.arecv(12345)
+arecv_ok = f2.done() and isinstance(f2.exception(), TypeError)
+assert arecv_ok
+
+f3 = threads.ajoin(12345)
+ajoin_ok = f3.done() and isinstance(f3.exception(), TypeError)
+assert ajoin_ok
+print('threads-drain', drain_ok, arecv_ok, ajoin_ok)
+
+# ---- functools.singledispatch 无参 @register 注解注册 ----
+@functools.singledispatch
+def _sd(x):
+    return 'default'
+
+@_sd.register
+def _sd_int(x: int):
+    return 'int'
+
+@_sd.register(str)
+def _sd_str(x):
+    return 'str'
+
+print('singledispatch', _sd(1), _sd('a'), _sd(1.5))
+assert (_sd(1), _sd('a'), _sd(1.5)) == ('int', 'str', 'default')
+
+# ---- sqlite3 PARSE_COLNAMES / 回退 DECLTYPES / 转换器异常不吞后续行 ----
+def _dec(b):
+    return ('DEC', b)
+
+sqlite3.register_converter('decimal', _dec)
+con = sqlite3.connect(':memory:', detect_types=sqlite3.PARSE_COLNAMES)
+cur = con.cursor()
+cur.execute('select 5 as "v [decimal] tail"')
+n1 = cur.description[0][0]
+r1 = cur.fetchone()
+assert n1 == 'v' and r1[0][0] == 'DEC'
+con.close()
+
+con = sqlite3.connect(':memory:', detect_types=sqlite3.PARSE_COLNAMES | sqlite3.PARSE_DECLTYPES)
+cur = con.cursor()
+cur.execute('create table t(v decimal)')
+cur.execute('insert into t values (7)')
+cur.execute('select v as "x [unknown]" from t')
+r2 = cur.fetchone()
+assert r2[0][0] == 'DEC'
+con.close()
+
+def _pick(b):
+    if b == b'2':
+        raise ValueError('bad row')
+    return int(b.decode())
+
+sqlite3.register_converter('pick', _pick)
+con = sqlite3.connect(':memory:', detect_types=sqlite3.PARSE_DECLTYPES)
+cur = con.cursor()
+cur.execute('create table p(v pick)')
+cur.execute('insert into p values (1), (2), (3)')
+cur.execute('select v from p')
+first = cur.fetchone()
+try:
+    cur.fetchmany(3)
+    raised = False
+except ValueError:
+    raised = True
+after = cur.fetchone()
+assert first == (1,) and raised and after == (3,)
+con.close()
+print('sqlite', n1, r1[0][0] == 'DEC', r2[0][0] == 'DEC', raised, after == (3,))
+
+# ---- io.TextIOWrapper newline / tell / seek ----
+t = io.TextIOWrapper(io.BytesIO(b'a\rb\nc\n'), newline='\n')
+lines = [t.readline(), t.readline(), t.readline()]
+assert lines == ['a\rb\n', 'c\n', '']
+t = io.TextIOWrapper(io.BytesIO(b'a\rb\rc'), newline='\r')
+assert t.readlines() == ['a\r', 'b\r', 'c']
+
+b = io.BytesIO(b'h\xc3\xa9llo\nworld\n')
+t = io.TextIOWrapper(b, encoding='utf-8')
+assert t.read(2) == 'h\xe9'
+pos = t.tell()
+assert pos == 3
+t.seek(pos)
+assert t.read() == 'llo\nworld\n'
+
+t = io.TextIOWrapper(io.BytesIO(b'\r\nb'), encoding='utf-8')
+assert t.read(1) == '\n'
+assert t.tell() == 2
+t.seek(2)
+assert t.read() == 'b'
+print('io-text', pos, lines, 'ok')
+
+# ---- datetime tzinfo fromutc 协议 ----
+class MyTZ(dt.tzinfo):
+    def utcoffset(self, d):
+        if d is None:
+            raise RuntimeError('dt required')
+        return dt.timedelta(hours=2)
+    def dst(self, d):
+        return None
+    def tzname(self, d):
+        return 'M'
+
+mtz = MyTZ()
+d = dt.datetime.fromtimestamp(0, mtz)
+assert d.hour == 2 and d.tzinfo is mtz
+d2 = d + dt.timedelta(hours=1)
+assert d2.hour == 3 and d2.tzinfo is mtz
+assert int(d.timestamp()) == 0
+d3 = d.astimezone(dt.timezone.utc)
+assert d3.hour == 0
+print('datetime-tz', d.hour, d2.hour, int(d.timestamp()), d3.hour)
+print('757 done')

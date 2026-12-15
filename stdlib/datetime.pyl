@@ -86,6 +86,12 @@ def _tz_offset_us(tz, dt=None):
     off = tz.utcoffset(dt)
     if off is None:
         return 0
+    if not isinstance(off, timedelta):
+        raise TypeError('utcoffset() must return None or timedelta, not ' +
+                        type(off).__name__)
+    if off._us <= -_US_DAY or off._us >= _US_DAY:
+        raise ValueError('utcoffset() must be strictly between '
+                         '-timedelta(hours=24) and timedelta(hours=24)')
     return off._us
 
 
@@ -730,12 +736,20 @@ class datetime(date):
         return us
     @staticmethod
     def _from_total_us(us, tz):
-        if tz is not None:
-            us = us + _tz_offset_us(tz, None)
         days, rem = divmod(us, _US_DAY)
         y, m, d = _civil_from_days(days)
         secs, mus = divmod(rem, 1000000)
-        return datetime(y, m, d, secs // 3600, (secs // 60) % 60, secs % 60, mus, tz)
+        base = datetime(y, m, d, secs // 3600, (secs // 60) % 60, secs % 60, mus, tz)
+        if tz is None:
+            return base
+        return tz.fromutc(base)
+    @staticmethod
+    def _from_wall_us(us, tz, fold=0):
+        days, rem = divmod(us, _US_DAY)
+        y, m, d = _civil_from_days(days)
+        secs, mus = divmod(rem, 1000000)
+        return datetime(y, m, d, secs // 3600, (secs // 60) % 60, secs % 60,
+                        mus, tz, fold=fold)
     # ---------- 类方法构造 ----------
     @classmethod
     def now(cls, tz=None):
@@ -769,12 +783,13 @@ class datetime(date):
             lt = _time.localtime(whole)
             return cls(lt['year'], lt['month'], lt['day'], lt['hour'],
                        lt['minute'], lt['second'], mus, None)
-        off = _tz_offset_us(tz, None)
-        us = whole * 1000000 + mus + off
-        days, rem = divmod(us, _US_DAY)
+        # 先把时间戳当 UTC 建 aware 基准，再按 tzinfo.fromutc 协议换到本地时区
+        # （自定义 tzinfo 可覆写 fromutc，utcoffset 也能拿到 dt 而非 None）。
+        days, rem = divmod(whole * 1000000 + mus, _US_DAY)
         y, mo, d = _civil_from_days(days)
         secs, mus2 = divmod(rem, 1000000)
-        return cls(y, mo, d, secs // 3600, (secs // 60) % 60, secs % 60, mus2, tz)
+        base = cls(y, mo, d, secs // 3600, (secs // 60) % 60, secs % 60, mus2, tz)
+        return tz.fromutc(base)
     @classmethod
     def combine(cls, d, t, tzinfo=None):
         if not isinstance(d, date):
@@ -839,7 +854,16 @@ class datetime(date):
     def utcoffset(self):
         if self.tzinfo is None:
             return None
-        return self.tzinfo.utcoffset(self)
+        off = self.tzinfo.utcoffset(self)
+        if off is None:
+            return None
+        if not isinstance(off, timedelta):
+            raise TypeError('utcoffset() must return None or timedelta, not ' +
+                            type(off).__name__)
+        if off._us <= -_US_DAY or off._us >= _US_DAY:
+            raise ValueError('utcoffset() must be strictly between '
+                             '-timedelta(hours=24) and timedelta(hours=24)')
+        return off
     def dst(self):
         if self.tzinfo is None:
             return None
@@ -877,17 +901,22 @@ class datetime(date):
         else:
             ts = self._total_us() / 1000000
         return datetime.fromtimestamp(ts, tz)
+    def _wall_us(self):
+        days = _days_from_civil(self.year, self.month, self.day)
+        return (days * 86400 + self.hour * 3600 + self.minute * 60 +
+                self.second) * 1000000 + self.microsecond
     def __add__(self, other):
         if isinstance(other, timedelta):
-            return datetime._from_total_us(self._total_us() + other._us,
-                                           self.tzinfo)
+            # CPython：datetime ± timedelta 是墙钟字段运算，不改 tzinfo/不查偏移
+            return datetime._from_wall_us(self._wall_us() + other._us,
+                                          self.tzinfo, self.fold)
         return NotImplemented
     def __radd__(self, other):
         return self.__add__(other)
     def __sub__(self, other):
         if isinstance(other, timedelta):
-            return datetime._from_total_us(self._total_us() - other._us,
-                                           self.tzinfo)
+            return datetime._from_wall_us(self._wall_us() - other._us,
+                                          self.tzinfo, self.fold)
         if isinstance(other, datetime):
             if (self.tzinfo is None) != (other.tzinfo is None):
                 raise TypeError("can't subtract offset-naive and offset-aware datetimes")

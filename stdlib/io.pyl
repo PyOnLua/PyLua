@@ -404,6 +404,8 @@ class TextIOWrapper(TextIOBase):
     def _enc(self, s):
         if self.newline == '\r\n':
             s = s.replace('\n', '\r\n')
+        elif self.newline == '\r':
+            s = s.replace('\n', '\r')
         elif self.newline is None:
             s = s.replace('\n', os.linesep)
         return s.encode(self.encoding, self.errors)
@@ -447,27 +449,55 @@ class TextIOWrapper(TextIOBase):
         # 块边界落在 CRLF 中间：本块把 \r 翻成 \n，下一块开头的 \n 丢弃
         if self.newline is None and s.endswith('\r') and (self._buf or not self._eof):
             s = s[:-1] + '\n'
-            self._skip_lf = True
+            if self._buf.startswith('\n'):
+                self._buf = self._buf[1:]
+            else:
+                self._skip_lf = True
         return self._tr(s)
 
     def readline(self, size=-1):
         self._chk()
         self._consume_pending_lf()
         while True:
+            n = len(self._buf)
+            nl = self.newline
             k = -1
-            for i in range(len(self._buf)):
-                c = self._buf[i]
-                if c == '\n' or c == '\r':
-                    k = i
-                    break
-            if k >= 0:
-                end = k + 1
-                if self._buf[k] == '\r' and k + 1 < len(self._buf):
-                    if self._buf[k + 1] == '\n':
-                        end = k + 2
-                elif self._buf[k] == '\r' and k + 1 >= len(self._buf) and not self._eof:
-                    if self._more():
-                        continue  # \r 可能被下一块以 \n 续接
+            end = -1
+            incomplete = False
+            if nl == '\n':
+                k = self._buf.find('\n')
+                if k >= 0:
+                    end = k + 1
+            elif nl == '\r':
+                k = self._buf.find('\r')
+                if k >= 0:
+                    end = k + 1
+            elif nl == '\r\n':
+                k = self._buf.find('\r\n')
+                if k >= 0:
+                    end = k + 2
+                elif n > 0 and self._buf[n - 1] == '\r' and not self._eof:
+                    incomplete = True
+            else:
+                # newline=None/''：通用换行识别 \n / \r / \r\n
+                for i in range(n):
+                    c = self._buf[i]
+                    if c == '\n':
+                        k = i
+                        end = i + 1
+                        break
+                    if c == '\r':
+                        if i + 1 < n:
+                            k = i
+                            end = i + 2 if self._buf[i + 1] == '\n' else i + 1
+                            break
+                        if not self._eof:
+                            incomplete = True
+                        else:
+                            k = i
+                            end = i + 1
+                        break
+            if end >= 0:
                 line = self._buf[:end]
                 self._buf = self._buf[end:]
                 if size is not None and size >= 0 and len(line) > size:
@@ -478,6 +508,9 @@ class TextIOWrapper(TextIOBase):
                     line = line[:-1] + '\n'
                     self._skip_lf = True
                 return self._tr(line)
+            if incomplete:
+                self._more()
+                continue
             if not self._more():
                 line = self._buf
                 self._buf = ''
@@ -518,14 +551,22 @@ class TextIOWrapper(TextIOBase):
 
     def seek(self, pos, whence=0):
         self._chk()
+        if whence == 1:
+            pos = self.tell() + pos
+            whence = 0
         r = self.buffer.seek(pos, whence)
         self._buf = ''    # 丢弃解码缓冲/EOF：seek(0) 后必须能重新读到内容
         self._eof = False
+        self._skip_lf = False
         return r
 
     def tell(self):
         self._chk()
-        return self.buffer.tell()
+        pos = self.buffer.tell()
+        if self._buf:
+            # 回退已预读但尚未交给调用方的解码文本对应字节数
+            pos = pos - len(self._buf.encode(self.encoding, self.errors))
+        return pos
 
     def fileno(self):
         return self.buffer.fileno()

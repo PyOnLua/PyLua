@@ -1,0 +1,9 @@
+contextvars True 2
+aio-ctx ['A', 'R']
+aio-run [(7, 1)]
+threads-drain True True True
+singledispatch int str default
+sqlite v True True True True
+io-text 3 ['a\rb\n', 'c\n', ''] ok
+datetime-tz 2 3 0 0
+757 done

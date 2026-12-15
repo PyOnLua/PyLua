@@ -108,7 +108,16 @@ def _drain():
             if not ent:
                 _WATCH.pop(obj, None)
                 break
-            st, r = __th_watch_ser(obj)
+            try:
+                st, r = __th_watch_ser(obj)
+            except BaseException as e:
+                # 原生解码/序列化异常不得逸出事件循环：交给失效等待者，摘除登记。
+                ent = _WATCH.pop(obj, None)
+                if ent:
+                    for f, k in ent:
+                        if not f.done():
+                            f.set_exception(e)
+                break
             if st == 2:
                 break
             fut, kind = _peek(ent)
@@ -149,11 +158,15 @@ def arecv(ch):
     """await 接收：channel 有消息或关闭（threads.Closed）时恢复（返回 Future）。
     就绪即关闭/失败同样返回已置异常的 Future——同步 raise 会在 gather() 建任务前炸穿调用方。"""
     # FIFO：已有等待者时不得走快路径抢消息，否则后来的 arecv 会截走先注册者的消息
+    fut = asyncio.get_event_loop().create_future()
     st = 2
     r = None
     if ch not in _WATCH:
-        st, r = __th_watch_ser(ch)
-    fut = asyncio.get_event_loop().create_future()
+        try:
+            st, r = __th_watch_ser(ch)
+        except BaseException as e:
+            fut.set_exception(e)
+            return fut
     if st == 2:
         _WATCH.setdefault(ch, collections.deque()).append((fut, 'c'))
     elif st == 1:
@@ -164,8 +177,12 @@ def arecv(ch):
 
 def ajoin(t):
     """await 等待线程结束并返回其结果（返回 Future；失败以 RuntimeError 传播）。"""
-    st, r = __th_watch_ser(t)
     fut = asyncio.get_event_loop().create_future()
+    try:
+        st, r = __th_watch_ser(t)
+    except BaseException as e:
+        fut.set_exception(e)
+        return fut
     if st == 2:
         _WATCH.setdefault(t, collections.deque()).append((fut, 't'))
     elif not r[0]:

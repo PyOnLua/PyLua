@@ -202,13 +202,31 @@ class _Dispatch:
             return self(obj, *a, **kw)
         return bound
     def register(self, cls, impl=None):
-        def deco(f):
-            self.registry[cls] = f
-            return f
-        if impl is None:
+        if impl is not None:
+            self.registry[cls] = impl
+            return impl
+        if isinstance(cls, type):
+            def deco(f):
+                self.registry[cls] = f
+                return f
             return deco
-        self.registry[cls] = impl
-        return impl
+        # 无参 @f.register：cls 实为待注册函数，按首参数类型注解取注册类型。
+        f = cls
+        ann = getattr(f, '__annotations__', None)
+        if not isinstance(ann, dict) or not ann:
+            raise TypeError('Invalid first argument to register. '
+                            'Expected a type or a function with type annotations')
+        code = getattr(f, '__code__', None)
+        if code is not None and getattr(code, 'co_varnames', None):
+            argname = code.co_varnames[0]
+        else:
+            argname = next(iter(ann))
+        if argname not in ann:
+            raise TypeError('Invalid first argument to register: '
+                            'no annotation for first parameter %r' % (argname,))
+        tp = ann[argname]
+        self.registry[tp] = f
+        return f
 
 def singledispatch(func):
     """泛型多分派（CLOS→Python 化身）：沿 MRO 与 ABC 虚拟子类回退。"""

@@ -51,10 +51,10 @@ class ContextVar:
         d = ctx._data
         if self in d:
             return d[self]
-        if self._default is not _MISSING:
-            return self._default
         if default is not _MISSING:
             return default
+        if self._default is not _MISSING:
+            return self._default
         raise LookupError(self)
 
     def set(self, value):
@@ -71,6 +71,8 @@ class ContextVar:
             raise ValueError('Token was created by a different ContextVar')
         if token._used:
             raise RuntimeError('Token has already been used once')
+        if token._context is not _current:
+            raise ValueError('Token was created in a different Context')
         token._used = True
         d = token._context._data
         if token._missing:
