@@ -42,9 +42,25 @@ class Template:
     delimiter = '$'
     idpattern = r'(?a:[_a-z][_a-z0-9]*)'
     braceidpattern = None
+    _DEFAULT_IDPATTERN = r'(?a:[_a-z][_a-z0-9]*)'
 
     def __init__(self, template):
         self.template = template
+
+    def _valid_name(self, name, brace=False):
+        pat = self.braceidpattern if (brace and self.braceidpattern is not None) else self.idpattern
+        if pat == self._DEFAULT_IDPATTERN:
+            if not name:
+                return False
+            for k in range(len(name)):
+                if k == 0:
+                    if not _is_id_start(name[k]):
+                        return False
+                elif not _is_id_char(name[k]):
+                    return False
+            return True
+        import re as _re
+        return _re.fullmatch(pat, name) is not None and len(name) > 0
 
     def _scan(self, s):
         # 返回 [(kind, value, original)]，kind: 'lit' / 'name'
@@ -52,44 +68,78 @@ class Template:
         lit = []
         i = 0
         n = len(s)
+        d = self.delimiter
+        dl = len(d)
+        fast = (d == '$' and self.idpattern == self._DEFAULT_IDPATTERN and
+                self.braceidpattern is None)
         while i < n:
             ch = s[i]
-            if ch != '$':
+            if fast:
+                if ch != '$':
+                    lit.append(ch)
+                    i = i + 1
+                    continue
+                if i + 1 < n and s[i + 1] == '$':
+                    lit.append('$')
+                    i = i + 2
+                    continue
+                if i + 1 < n and s[i + 1] == '{':
+                    j = s.find('}', i + 2)
+                    if j < 0:
+                        raise ValueError('Invalid placeholder in string')
+                    name = s[i + 2:j]
+                    if not self._valid_name(name, True):
+                        raise ValueError('Invalid placeholder in string')
+                    if lit:
+                        parts.append(('lit', ''.join(lit), ''.join(lit)))
+                        lit = []
+                    parts.append(('name', name, s[i:j + 1]))
+                    i = j + 1
+                    continue
+                if i + 1 < n and _is_id_start(s[i + 1]):
+                    j = i + 1
+                    while j < n and _is_id_char(s[j]):
+                        j = j + 1
+                    if lit:
+                        parts.append(('lit', ''.join(lit), ''.join(lit)))
+                        lit = []
+                    parts.append(('name', s[i + 1:j], s[i:j]))
+                    i = j
+                    continue
+                raise ValueError('Invalid placeholder in string')
+            # 非默认 delimiter/idpattern：按子类属性扫描
+            if not s.startswith(d, i):
                 lit.append(ch)
                 i = i + 1
                 continue
-            if i + 1 < n and s[i + 1] == '$':
-                lit.append('$')
-                i = i + 2
+            if s.startswith(d + d, i):
+                lit.append(d)
+                i = i + 2 * dl
                 continue
-            if i + 1 < n and s[i + 1] == '{':
-                j = s.find('}', i + 2)
+            if s.startswith(d + '{', i):
+                j = s.find('}', i + dl + 1)
                 if j < 0:
                     raise ValueError('Invalid placeholder in string')
-                name = s[i + 2:j]
-                if not name:
+                name = s[i + dl + 1:j]
+                if not self._valid_name(name, True):
                     raise ValueError('Invalid placeholder in string')
-                for k in range(len(name)):
-                    if k == 0:
-                        if not _is_id_start(name[k]):
-                            raise ValueError('Invalid placeholder in string')
-                    elif not _is_id_char(name[k]):
-                        raise ValueError('Invalid placeholder in string')
                 if lit:
                     parts.append(('lit', ''.join(lit), ''.join(lit)))
                     lit = []
                 parts.append(('name', name, s[i:j + 1]))
                 i = j + 1
                 continue
-            if i + 1 < n and _is_id_start(s[i + 1]):
-                j = i + 1
-                while j < n and _is_id_char(s[j]):
-                    j = j + 1
+            matched = 0
+            for e in range(n, i + dl, -1):
+                if self._valid_name(s[i + dl:e], False):
+                    matched = e - i - dl
+                    break
+            if matched > 0:
                 if lit:
                     parts.append(('lit', ''.join(lit), ''.join(lit)))
                     lit = []
-                parts.append(('name', s[i + 1:j], s[i:j]))
-                i = j
+                parts.append(('name', s[i + dl:i + dl + matched], s[i:i + dl + matched]))
+                i = i + dl + matched
                 continue
             raise ValueError('Invalid placeholder in string')
         if lit:

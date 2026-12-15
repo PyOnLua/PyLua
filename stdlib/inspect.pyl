@@ -321,7 +321,8 @@ class Signature:
                       and p.name not in kwargs):
                     raise TypeError('missing a required argument: %r' % (p.name,))
             elif p.kind == Parameter.VAR_POSITIONAL:
-                bound[p.name] = tuple(args[pos:])
+                if pos < len(args):
+                    bound[p.name] = tuple(args[pos:])
                 pos = len(args)
             elif p.kind == Parameter.KEYWORD_ONLY:
                 if p.name in kwargs:
@@ -333,7 +334,8 @@ class Signature:
         if pos < len(args):
             raise TypeError('too many positional arguments')
         if varkw is not None:
-            bound[varkw] = dict(kwargs)
+            if kwargs:
+                bound[varkw] = dict(kwargs)
         elif kwargs:
             name = next(iter(kwargs))
             raise TypeError('got an unexpected keyword argument %r' % (name,))

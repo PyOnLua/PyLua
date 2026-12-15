@@ -20,6 +20,10 @@ from _decimal import (Decimal, Context, getcontext, setcontext,
                        ROUND_05UP, ROUND_TRUNC,
                        MAX_PREC, MAX_EMAX, MIN_EMIN, MIN_ETINY)
 
+DefaultContext = Context()
+BasicContext = Context(prec=9, rounding=ROUND_HALF_UP)
+ExtendedContext = Context(prec=9, rounding=ROUND_HALF_EVEN)
+
 # ---------------- 异常层级（CPython 同构——多继承支持 C3） ----------------
 class DecimalException(ArithmeticError):
     pass
@@ -198,14 +202,23 @@ def _format_decimal(self, spec):
     p = _parse_spec(spec)
     typ = p['type']
     if _is_special(self):
-        # 特值：NaN/Infinity——精度/类型/零旗标忽略（CPython 对拍：' -Infinity'）；
-        # 默认右对齐（数值语义）
+        # 特值：NaN/Infinity——精度忽略；符号/百分号保留（CPython：'+NaN'、' -Infinity'、'NaN%'）
         if self.is_nan():
-            body = 'sNaN' if self.is_snan() else 'NaN'
+            raw = 'sNaN' if self.is_snan() else 'NaN'
             if typ in ('n',):
-                body = body.lower()
+                raw = raw.lower()
         else:
-            body = 'Infinity' if not self.is_signed() else '-Infinity'
+            raw = 'Infinity'
+        if self.is_signed():
+            body = '-' + raw
+        elif p['sign'] == '+':
+            body = '+' + raw
+        elif p['sign'] == ' ':
+            body = ' ' + raw
+        else:
+            body = raw
+        if typ == '%':
+            body = body + '%'
         return _pad(body, p, self.is_signed(), default_align='>')
     isneg = self.is_signed()
     if typ == '':

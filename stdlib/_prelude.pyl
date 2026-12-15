@@ -388,17 +388,7 @@ class finalize:
         cls = type(self)
         info = cls._registry.pop(self, None)
         if info is not None and not cls._shutdown:
-            try:
-                return info.func(*info.args, **(info.kwargs or {}))
-            except Exception as e:
-                # CPython 语义：finalizer 异常打印后吞掉（不让 GC 回调通道炸掉）
-                try:
-                    import sys
-                    sys.stderr.write('Exception ignored in: %r\n' % (self,))
-                    sys.stderr.write(type(e).__name__ + ': ' + str(e) + '\n')
-                except Exception:
-                    pass
-                return None
+            return info.func(*info.args, **(info.kwargs or {}))
 
     def detach(self):
         cls = type(self)

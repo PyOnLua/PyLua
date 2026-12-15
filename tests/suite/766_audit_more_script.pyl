@@ -1,0 +1,65 @@
+# 766 — 审核-15 余项脚本回归（finalize/inspect/Counter/Template/decimal）
+import weakref
+import inspect
+from collections import Counter
+import string
+import decimal
+from decimal import Decimal
+
+# weakref.finalize 直接调用异常不吞
+class _Obj:
+    pass
+_o = _Obj()
+def _boom():
+    raise ValueError('fin-exc')
+f = weakref.finalize(_o, _boom)
+fin_ok = False
+try:
+    f()
+except ValueError:
+    fin_ok = True
+print('finalize-exc', fin_ok)
+assert fin_ok
+
+# inspect bind_partial 不塞空 *args/**kwargs
+def _fn(a, *args, **kw):
+    pass
+sig = inspect.signature(_fn)
+b0 = sig.bind_partial()
+b1 = sig.bind_partial(1)
+ins_ok = (b0.arguments == {} and b1.arguments == {'a': 1} and
+          sig.bind(1, 2, k=3).kwargs == {'k': 3})
+print('inspect-bind', ins_ok)
+assert ins_ok
+
+# Counter __pos__/__neg__/原地算术
+c = Counter({'a': 2, 'b': -1})
+p = Counter.__pos__(c)
+n = Counter.__neg__(c)
+c += Counter({'a': 1, 'c': 3})
+ctr_ok = (p == {'a': 2} and n == {'b': 1} and c == {'a': 3, 'c': 3})
+print('counter', ctr_ok)
+assert ctr_ok
+
+# Template 子类 delimiter / idpattern
+class T1(string.Template):
+    delimiter = '%'
+t_ok = T1('a %x %%').substitute(x=7) == 'a 7 %'
+class T2(string.Template):
+    idpattern = r'[a-z]+'
+t_ok = t_ok and T2('$abc').substitute(abc=2) == '2'
+print('template', t_ok)
+assert t_ok
+
+# Decimal 特殊值格式与导出
+d_ok = (format(Decimal('NaN'), '+') == '+NaN' and
+        format(Decimal('-NaN'), '+') == '-NaN' and
+        format(Decimal('Infinity'), ' ') == ' Infinity' and
+        format(Decimal('Infinity'), '.2%') == 'Infinity%' and
+        format(Decimal('-Infinity'), '.2%') == '-Infinity%' and
+        decimal.DefaultContext.prec == 28 and
+        decimal.BasicContext.prec == 9 and
+        decimal.ExtendedContext.prec == 9)
+print('decimal-more', d_ok)
+assert d_ok
+print('766 done')

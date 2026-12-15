@@ -72,10 +72,40 @@ class Counter:
     def __ne__(self, other):
         return not self.__eq__(other)
     # ---- 2026-11-22 借鉴轮 B 补件：算术/集合族（值 ≤0 不入结果——CPython 语义）----
+    def __pos__(self):
+        out = Counter()
+        for k in self._d:
+            v = self._d[k]
+            if v > 0:
+                out._d[k] = v
+        return out
+    def __neg__(self):
+        out = Counter()
+        for k in self._d:
+            v = self._d[k]
+            if v < 0:
+                out._d[k] = -v
+        return out
     def __add__(self, other):
         return _ctr_merge(self, other, 'both', '+')
     def __sub__(self, other):
         return _ctr_merge(self, other, 'left', '-')
+    def __iadd__(self, other):
+        r = self.__add__(other)
+        self._d = r._d
+        return self
+    def __isub__(self, other):
+        r = self.__sub__(other)
+        self._d = r._d
+        return self
+    def __iand__(self, other):
+        r = self.__and__(other)
+        self._d = r._d
+        return self
+    def __ior__(self, other):
+        r = self.__or__(other)
+        self._d = r._d
+        return self
     def __and__(self, other):
         out = Counter()
         for k in self.keys():
