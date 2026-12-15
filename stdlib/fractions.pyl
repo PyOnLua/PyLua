@@ -395,7 +395,7 @@ class Fraction(numbers.Rational):
 
     def __pow__(self, exponent, modulo=None):
         if modulo is not None:
-            raise TypeError('Fraction.__pow__() takes 2 arguments')
+            return NotImplemented
         if isinstance(exponent, int):
             k = exponent
             if k == 0:
@@ -403,23 +403,37 @@ class Fraction(numbers.Rational):
             if k < 0:
                 if self._n == 0:
                     raise ZeroDivisionError('Fraction division by zero')
-                return Fraction(self._d ** (-k), self._n ** (-k))
+                if self._n > 0:
+                    return Fraction(self._d ** (-k), self._n ** (-k))
+                return Fraction((-self._d) ** (-k), (-self._n) ** (-k))
             return Fraction(self._n ** k, self._d ** k)
         if isinstance(exponent, numbers.Rational):
             e = Fraction._as_frac(exponent)
-            if e is not None and e._d == 1:
+            if e is None:
+                return NotImplemented
+            if e._d == 1:
                 return self.__pow__(e._n)
+            # 分数指数：结果一般无理 → float（CPython 同型）
+            return float(self) ** float(e)
         if isinstance(exponent, float):
+            return float(self) ** exponent
+        if isinstance(exponent, complex):
             return float(self) ** exponent
         return NotImplemented
 
     def __rpow__(self, base, modulo=None):
         if modulo is not None:
-            raise TypeError('Fraction.__rpow__() takes 2 arguments')
+            return NotImplemented
+        if self._d == 1 and self._n >= 0:
+            return base ** self._n
         o = Fraction._as_frac(base)
         if o is not None:
             return o.__pow__(self)
+        if self._d == 1:
+            return base ** self._n
         if isinstance(base, float):
+            return base ** float(self)
+        if isinstance(base, complex):
             return base ** float(self)
         return NotImplemented
 

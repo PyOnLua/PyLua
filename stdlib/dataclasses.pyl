@@ -35,9 +35,9 @@ MISSING = _MISSING_TYPE()
 
 class field:
     """字段描述标记（类体占位）：default / default_factory / init / repr /
-    compare / kw_only / metadata。"""
+    compare / kw_only / metadata。kw_only 缺省=MISSING（由所在类的 kw_only 决定）。"""
     def __init__(self, default=MISSING, default_factory=MISSING, *, init=True,
-                 repr=True, compare=True, kw_only=False, metadata=None):
+                 repr=True, compare=True, kw_only=MISSING, metadata=None):
         self.default = default
         self.default_factory = default_factory
         self.init = init
@@ -63,21 +63,55 @@ def dataclass(cls=None, *, init=True, repr=True, eq=True, order=False,
 
 
 def _dataclass_impl(cls, do_init, do_repr, do_eq, do_order, frozen, slots, kw_only):
+    if do_order and not do_eq:
+        raise ValueError('eq must be true if order is true')
     ann = {}
+    kw_only_map = {}
+    has_dataclass_bases = False
+    any_frozen_base = False
+    all_frozen_bases = None
     for base in reversed(cls.__mro__):
         if base is cls:
             bann = _cls_annotations(base)
+            is_self = True
+            base_kw_default = kw_only
         elif hasattr(base, '__dataclass_fields__'):
             bann = _cls_annotations(base)
+            is_self = False
+            has_dataclass_bases = True
+            base_frozen = getattr(base, '__dataclass_frozen__', False)
+            any_frozen_base = any_frozen_base or base_frozen
+            if all_frozen_bases is None:
+                all_frozen_bases = True
+            all_frozen_bases = all_frozen_bases and base_frozen
+            base_kw_map = getattr(base, '__dataclass_kw_only_map__', {})
         else:
             continue
         for k in bann:
             ann[k] = bann[k]
+            if is_self:
+                try:
+                    mk = cls.__dict__[k]
+                except KeyError:
+                    mk = MISSING
+                if isinstance(mk, field) and mk.kw_only is not MISSING:
+                    kw_only_map[k] = bool(mk.kw_only)
+                else:
+                    kw_only_map[k] = bool(base_kw_default)
+            else:
+                kw_only_map[k] = bool(base_kw_map.get(k, False))
+    if has_dataclass_bases:
+        if any_frozen_base and not frozen:
+            raise TypeError('cannot inherit non-frozen dataclass from a frozen one')
+        if all_frozen_bases is False and frozen:
+            raise TypeError('cannot inherit frozen dataclass from a non-frozen one')
     fields = list(ann.keys())
     if not fields:
         raise ValueError(cls.__name__ + ': dataclass requires annotated fields')
     _REGISTRY[cls.__name__] = cls
     cls.__dataclass_fields__ = fields
+    cls.__dataclass_frozen__ = bool(frozen)
+    cls.__dataclass_kw_only_map__ = kw_only_map
     _nm = cls.__name__
 
     def _marker(f):
@@ -91,7 +125,7 @@ def _dataclass_impl(cls, do_init, do_repr, do_eq, do_order, frozen, slots, kw_on
     for f in fields:
         if not _fopt(f, 'init', True):
             continue
-        if kw_only or _fopt(f, 'kw_only', False):
+        if kw_only_map.get(f, False):
             continue
         pos_fields.append(f)
     cls.__match_args__ = tuple(pos_fields)

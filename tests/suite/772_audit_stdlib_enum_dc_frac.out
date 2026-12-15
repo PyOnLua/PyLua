@@ -1,0 +1,23 @@
+enum-str [<F.RED: 1>, <F.GREEN: 2>, <F.BLUE: 3>] 2
+enum-pairs [<G.R: 1>, <G.G: 2>] 1
+enum-map [<H.R: 1>, <H.G: 2>] 1
+enum-start [('X', 5), ('Y', 6)]
+enum-sub-base [<K.X: 1>, <K.Y: 2>] True
+intenum-func [<IE.A: 1>, <IE.B: 2>] 2
+strenum-func [<SE.A: 'a'>, <SE.B: 'b'>] True
+dup TypeError 'A' already defined as 1
+enum-empty []
+enum-module __main__
+enum-qual Q2
+unhash True ['A', 'C'] True True True
+int-ops False True 3 1 3 2 0 -2 (1, 0) 001
+str-ops xx <ST.X: 'xx'> xx 2 xxz zxx xxxx x True ['x', 'x'] True False
+dc-kw ('a',) B(a=10, b=20) B(a=10, b=2)
+dc-kw2 ('b', 'c') E(a=1, b=1, c=2) E(a=1, b=2, c=3)
+dc-frozen-inherit cannot inherit non-frozen dataclass from a frozen one
+dc-frozen-inherit2 cannot inherit frozen dataclass from a non-frozen one
+dc-frozen-ok 1 2
+dc-order eq must be true if order is true
+frac 1000 1/2 0.6666666666666666 16/81 0.6666666666666666 2.0 2.8284271247461903
+frac-rpow 9/4 -8
+772 done

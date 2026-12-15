@@ -20,9 +20,40 @@ def auto():
     return _auto_sentinel
 
 
+def _hashable(v):
+    try:
+        hash(v)
+        return True
+    except TypeError:
+        return False
+
+
 class EnumMeta(type):
     # 成员值反查（Color(1)）+ 成员透传（Color.RED is Color.RED 自然成立——单例）
     def __call__(cls, value, *args, **kwds):
+        if not cls._member_map_:
+            # 函数式 API：Enum('Color', 'RED GREEN') / Enum('Color', [...]) /
+            # Enum('Color', {'R': 1}) / Enum('Color', [('R', 1)], start=...)
+            names = None
+            have_names = False
+            if args:
+                names = args[0]
+                have_names = True
+                if len(args) > 1:
+                    raise TypeError('Enum() takes at most 2 positional arguments (%d given)' %
+                                    (len(args) + 1))
+            if 'names' in kwds:
+                if have_names:
+                    raise TypeError("Enum() got multiple values for argument 'names'")
+                names = kwds.pop('names')
+                have_names = True
+            if not have_names:
+                if 'type' not in kwds or kwds['type'] is None:
+                    raise TypeError(
+                        "%s has no members; specify `names=()` if you meant to create a new, empty, enum"
+                        % cls)
+                names = ()
+            return cls._create_(value, names, **kwds)
         if isinstance(value, cls):
             return value
         if not args and not kwds:
@@ -30,7 +61,12 @@ class EnumMeta(type):
                 if value in cls._value2member_map_:
                     return cls._value2member_map_[value]
             except TypeError:
-                pass  # 不可哈希值（CPython 同：走 _missing_ 再 ValueError）
+                pass
+            if not _hashable(value):
+                # 不可哈希值：线性比较（CPython 同型）
+                for n in cls._member_names_:
+                    if cls._member_map_[n]._value_ == value:
+                        return cls._member_map_[n]
             m = cls._missing_(value)
             if m is not None:
                 return m
@@ -45,6 +81,9 @@ class EnumMeta(type):
     def __iter__(cls):  # 仅规范成员（别名排除——CPython _member_names_ 同型）
         return iter([cls._member_map_[n] for n in cls._member_names_])
 
+    def __reversed__(cls):
+        return iter([cls._member_map_[n] for n in reversed(cls._member_names_)])
+
     def __len__(cls):
         return len(cls._member_names_)
 
@@ -52,9 +91,15 @@ class EnumMeta(type):
         if isinstance(member, cls):
             return member._name_ in cls._member_map_
         try:
-            return member in cls._value2member_map_  # 按值（CPython 3.12 实测：1 in X → True）
+            if member in cls._value2member_map_:  # 按值（CPython 3.12 实测：1 in X → True）
+                return True
         except TypeError:
-            return False
+            pass
+        if not _hashable(member):
+            for n in cls._member_names_:
+                if cls._member_map_[n]._value_ == member:
+                    return True
+        return False
 
     def __repr__(cls):
         return '<enum %r>' % cls.__name__
@@ -89,6 +134,83 @@ class Enum(metaclass=EnumMeta):
     @classmethod
     def _missing_(cls, value):
         return None  # 值缺位兜底（Flag 覆写做位复合）
+
+    @classmethod
+    def _create_(cls, class_name, names, **kwds):
+        # 函数式 API 建类（CPython EnumMeta._create_ 同型）：字符串/名字序列自动编号，
+        # 映射或 (name, value) 序列直接取值；类体经 type() 走元类建类钩子做成员转换。
+        if not isinstance(class_name, str):
+            raise TypeError('Enum class name must be str, not %s' % type(class_name).__name__)
+        module = kwds.pop('module', None)
+        qualname = kwds.pop('qualname', None)
+        mixin = kwds.pop('type', None)
+        start = kwds.pop('start', 1)
+        kwds.pop('boundary', None)
+        if kwds:
+            for k in kwds:
+                raise TypeError("Enum() got an unexpected keyword argument %r" % k)
+        if names is None:
+            names = ()
+        pairs = []
+        if isinstance(names, str):
+            for nm in names.replace(',', ' ').split():
+                if not isinstance(nm, str):
+                    raise TypeError('Invalid enum member name: %r' % (nm,))
+                pairs.append(nm)
+            auto_names = True
+        else:
+            seq = list(names)
+            if seq and isinstance(seq[0], str):
+                # 名字列表：逐项生成值；也兼容 mapping.items() 形态? 映射走下面
+                if hasattr(names, 'items'):
+                    pairs = list(names.items())
+                    auto_names = False
+                else:
+                    pairs = seq
+                    auto_names = True
+            elif hasattr(names, 'items'):
+                pairs = list(names.items())
+                auto_names = False
+            else:
+                pairs = seq
+                auto_names = False
+        if auto_names:
+            values_pairs = []
+            last_values = []
+            for count, nm in enumerate(pairs):
+                v = cls._generate_next_value_(nm, start, count, last_values)
+                last_values.append(v)
+                values_pairs.append((nm, v))
+            pairs = values_pairs
+        else:
+            for item in pairs:
+                if not (isinstance(item, tuple) and len(item) == 2):
+                    raise TypeError('Invalid enum member: %r' % (item,))
+        ns = {}
+        if module is not None:
+            ns['__module__'] = module
+        if qualname is not None:
+            ns['__qualname__'] = qualname
+        for nm, val in pairs:
+            if nm in ns:
+                raise TypeError("%r already defined as %r" % (nm, ns[nm]))
+            ns[nm] = val
+        if mixin is not None:
+            bases = (mixin, cls)
+        else:
+            bases = (cls,)
+        newcls = type(class_name, bases, ns)
+        if module is None:
+            try:
+                import sys as _sys
+                _fn = getattr(_sys, '_getframemodulename', None)
+                if _fn is not None:
+                    _mn = _fn(2)
+                    if _mn is not None:
+                        newcls.__module__ = _mn
+            except Exception:
+                pass
+        return newcls
 
     @property
     def name(self):
@@ -135,7 +257,13 @@ class Enum(metaclass=EnumMeta):
                 if v in cls._value2member_map_:
                     alias = cls._value2member_map_[v]
             except TypeError:
-                pass  # 不可哈希值恒为规范成员
+                pass
+            if alias is None and not _hashable(v):
+                # 不可哈希值：线性等值查别名（CPython 同型；如两个相等的 list 值折叠为别名）
+                for n in cls._member_names_:
+                    if cls._member_map_[n]._value_ == v:
+                        alias = cls._member_map_[n]
+                        break
             type.__setattr__(cls, k, obj if alias is None else alias)  # 直写绕开成员拦截
             cls._member_map_[k] = obj if alias is None else alias
             if alias is None:
@@ -160,9 +288,13 @@ class IntEnum(Enum):
         return self._value_
 
     def __eq__(self, other):
+        if isinstance(other, IntEnum):
+            return self._value_ == other._value_
         return self._value_ == other
 
     def __ne__(self, other):
+        if isinstance(other, IntEnum):
+            return self._value_ != other._value_
         return self._value_ != other
 
     def __lt__(self, other):
@@ -244,6 +376,56 @@ class IntEnum(Enum):
     def __index__(self):
         return self._value_
 
+    def __bool__(self):
+        return bool(self._value_)
+
+    def __invert__(self):
+        return ~self._value_
+
+    def __and__(self, other):
+        return self._value_ & IntEnum._iv(other)
+
+    def __rand__(self, other):
+        return IntEnum._iv(other) & self._value_
+
+    def __or__(self, other):
+        return self._value_ | IntEnum._iv(other)
+
+    def __ror__(self, other):
+        return IntEnum._iv(other) | self._value_
+
+    def __xor__(self, other):
+        return self._value_ ^ IntEnum._iv(other)
+
+    def __rxor__(self, other):
+        return IntEnum._iv(other) ^ self._value_
+
+    def __lshift__(self, other):
+        return self._value_ << IntEnum._iv(other)
+
+    def __rlshift__(self, other):
+        return IntEnum._iv(other) << self._value_
+
+    def __rshift__(self, other):
+        return self._value_ >> IntEnum._iv(other)
+
+    def __rrshift__(self, other):
+        return IntEnum._iv(other) >> self._value_
+
+    def __divmod__(self, other):
+        return divmod(self._value_, IntEnum._iv(other))
+
+    def __rdivmod__(self, other):
+        return divmod(IntEnum._iv(other), self._value_)
+
+    def __format__(self, spec):
+        return format(self._value_, spec)
+
+    def __round__(self, ndigits=None):
+        if ndigits is None:
+            return round(self._value_)
+        return round(self._value_, ndigits)
+
     def __hash__(self):
         return hash(self._value_)  # 🔴本引擎哈希域偏差：脚本哈希经 mix64 再散列且裸 int 哈希
                                    # 非恒等——hash(成员) ≠ hash(1)（CPython 相等），{1: 'x'}[成员]
@@ -251,17 +433,58 @@ class IntEnum(Enum):
 
 
 class StrEnum(Enum):
+    @staticmethod
+    def _generate_next_value_(name, start, count, last_values):
+        return name.lower()  # CPython StrEnum auto/函数式 API 值 = 小写成员名
+
     def __str__(self):
         return str(self._value_)  # CPython 3.12：str 成员即值
 
     def __eq__(self, other):
+        if isinstance(other, StrEnum):
+            return self._value_ == other._value_
         return self._value_ == other  # SE.A == 'apple'（CPython str 语义同型）
 
     def __ne__(self, other):
+        if isinstance(other, StrEnum):
+            return self._value_ != other._value_
         return self._value_ != other
 
     def __hash__(self):
         return hash(self._value_)  # 同 IntEnum.__hash__ 的哈希域偏差记档
+
+    def __len__(self):
+        return len(self._value_)
+
+    def __getitem__(self, idx):
+        return self._value_[idx]
+
+    def __iter__(self):
+        return iter(self._value_)
+
+    def __contains__(self, item):
+        return item in self._value_
+
+    def __add__(self, other):
+        return self._value_ + (other._value_ if isinstance(other, StrEnum) else other)
+
+    def __radd__(self, other):
+        return (other._value_ if isinstance(other, StrEnum) else other) + self._value_
+
+    def __mul__(self, other):
+        return self._value_ * other
+
+    def __rmul__(self, other):
+        return other * self._value_
+
+    def __mod__(self, other):
+        return self._value_ % other
+
+    def __rmod__(self, other):
+        return other % self._value_
+
+    def __format__(self, spec):
+        return format(self._value_, spec)
 
 
 class Flag(Enum):
