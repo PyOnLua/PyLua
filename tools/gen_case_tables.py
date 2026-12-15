@@ -34,6 +34,13 @@ for c in range(MAX):
 assert max(list(upper_pairs) + list(lower_pairs) + list(title_pairs) +
            list(upper_full) + list(lower_full) + list(title_full)) < MAX, "范围封顶失效"
 
+# XID_Start / XID_Continue（str.isidentifier 语义；全 Unicode 0x80..0x10FFFF）
+id_start_f, id_cont_f = [], []
+for c in range(0x80, 0x110000):
+    ch = chr(c)
+    id_start_f.append(ch.isidentifier())
+    id_cont_f.append(('a' + ch).isidentifier())
+
 def seg_delta(pairs):
     """连续 cp 且同 delta → 段；其余例外"""
     segs, exc = [], []
@@ -53,14 +60,14 @@ def seg_delta(pairs):
             i += 1
     return segs, exc
 
-def seg_flags(flags):
+def seg_flags(flags, base=0):
     segs = []
     start = None
     for i, f in enumerate(flags):
         if f and start is None: start = i
         elif not f and start is not None:
-            segs.append((start, i - start)); start = None
-    if start is not None: segs.append((start, len(flags) - start))
+            segs.append((base + start, i - start)); start = None
+    if start is not None: segs.append((base + start, len(flags) - start))
     return segs
 
 us, ue = seg_delta(upper_pairs)
@@ -70,6 +77,8 @@ iup = seg_flags(isupper_f)
 ilo = seg_flags(islower_f)
 iti = seg_flags(istitle_f)
 ica = seg_flags(cased_f)
+ids = seg_flags(id_start_f, 0x80)
+idc = seg_flags(id_cont_f, 0x80)
 
 def emit_pairs(name, segs, exc):
     out = []
@@ -115,9 +124,13 @@ for name, mp in (("uni_upper", upper_full), ("uni_lower", lower_full), ("uni_tit
 for name, segs in (("uni_isupper", iup), ("uni_islower", ilo), ("uni_istitle", iti), ("uni_cased", ica)):
     lsout, sz = emit_flag(name, segs)
     lines += lsout + [""]; total += sz
+for name, segs in (("uni_id_start", ids), ("uni_id_cont", idc)):
+    lsout, sz = emit_flag(name, segs)
+    lines += lsout + [""]; total += sz
 
 io.open("src/core/case_tables.inc", "w", encoding="utf-8", newline="\n").write("\n".join(lines) + "\n")
 print("written src/core/case_tables.inc  ~%d bytes data; segs: upper=%d(+%d exc,%d full) "
-      "lower=%d(+%d,%d) title=%d(+%d,%d) flags: up=%d lo=%d ti=%d cased=%d"
+      "lower=%d(+%d,%d) title=%d(+%d,%d) flags: up=%d lo=%d ti=%d cased=%d id_start=%d id_cont=%d"
       % (total, len(us), len(ue), len(upper_full), len(ls), len(le), len(lower_full),
-         len(ts), len(te), len(title_full), len(iup), len(ilo), len(iti), len(ica)))
+         len(ts), len(te), len(title_full), len(iup), len(ilo), len(iti), len(ica),
+         len(ids), len(idc)))

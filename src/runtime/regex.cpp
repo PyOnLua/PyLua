@@ -1172,7 +1172,7 @@ struct REmitter {
             }
           }
           // 体可能零宽匹配的循环（(|a)*、(a|)*、(a?)*）：加"空迭代即停"保护。
-          const bool may_empty = node_may_be_empty(child) && nloops < 64;
+          const bool may_empty = node_may_be_empty(child) && nloops < 256;
           const uint32_t lid = may_empty ? nloops++ : 0;
           uint32_t sp = emit(R_SPLIT);
           if (!ok) return;
@@ -1350,7 +1350,7 @@ struct RexCtx {
   uint32_t depth = 0;
   uint32_t look_depth = 0;  // 嵌套前后顾层数（见 rex_look）
   bool full_anchor = false;
-  int32_t loop_sp[64] = {};  // R_MARK：每个"体可能为空"的循环本轮迭代的入口位置（按循环号）
+  int32_t loop_sp[256] = {};  // R_MARK：每个"体可能为空"的循环本轮迭代的入口位置（按循环号）
   uint64_t step_base = 0;
   uint64_t step_total = UINT64_MAX;
   uint64_t steps_prior = 0;   // per_start_reset：已结束起点的累计步数（总预算用）
@@ -1648,7 +1648,7 @@ __attribute__((noinline)) static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t 
         pc = prog.code_y[pc];
         continue;
       case R_MARK: {  // 循环入口位置：回溯时必须恢复旧值，否则内层迭代改写 loop_sp 后回溯进空分支
-        const uint32_t id = prog.code_x[pc] & 63u;
+        const uint32_t id = prog.code_x[pc] & 255u;
         const int32_t old = c.loop_sp[id];
         c.loop_sp[id] = (int32_t)sp;
         if (rex_exec(c, pc + 1, sp)) { c.depth--; return true; }
@@ -1658,7 +1658,7 @@ __attribute__((noinline)) static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t 
       }
       case R_PROGRESS:  // 体跑完位置没动：这一轮是空迭代——循环到此为止，从出口继续
         // 空匹配终止循环且算成功，这一轮体里的捕获保留
-        if (c.loop_sp[prog.code_x[pc] & 63u] == (int32_t)sp) { pc = prog.code_y[pc]; continue; }
+        if (c.loop_sp[prog.code_x[pc] & 255u] == (int32_t)sp) { pc = prog.code_y[pc]; continue; }
         pc++;
         continue;
       case R_JMP: pc = prog.code_x[pc]; continue;

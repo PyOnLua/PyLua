@@ -1,0 +1,5 @@
+zlib-wbits True
+regex-empty-loops a
+unicode True
+a-dot True False False
+777 done

@@ -1,0 +1,32 @@
+# 777 — 审核-15 MEDIUM：zlib 9..14 wbits、regex 空循环保护槽 >64、
+# str.isidentifier XID_Start/Continue 与 Lt 大小写判定。
+import zlib
+import re
+
+d = b'hello world' * 50
+ok = True
+for wb in list(range(9, 15)) + list(range(-14, -8)):
+    c = zlib.compress(d, 6, wb)
+    if zlib.decompress(c, wb) != d:
+        ok = False
+print('zlib-wbits', ok)
+assert ok
+
+pat = '(a?)*' * 100
+r = re.search(pat, 'a')
+print('regex-empty-loops', r.group(0) if r else None)
+assert r is not None and r.group(0) == 'a'
+
+chars = ['α', 'Α', 'ǅ', 'ß', 'İ', '·', '²', '😀', '℘', 'Ⅷ', '＿']
+rows = [(c.isidentifier(), c.isupper(), c.islower(), c.istitle()) for c in chars]
+expect = [(True, False, True, False), (True, True, False, True),
+          (True, False, False, True), (True, False, True, False),
+          (True, True, False, True), (False, False, False, False),
+          (False, False, False, False), (False, False, False, False),
+          (True, False, False, False), (True, True, False, True),
+          (False, False, False, False)]
+print('unicode', rows == expect)
+assert rows == expect
+print('a-dot', 'a·'.isidentifier(), 'a²'.isidentifier(), 'a😀'.isidentifier())
+assert 'a·'.isidentifier() and not 'a²'.isidentifier() and not 'a😀'.isidentifier()
+print('777 done')

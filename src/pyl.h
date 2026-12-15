@@ -1388,6 +1388,8 @@ bool pyl_uni_case_isupper(uint32_t cp);
 bool pyl_uni_case_islower(uint32_t cp);
 bool pyl_uni_case_istitle(uint32_t cp);
 bool pyl_uni_case_cased(uint32_t cp);
+bool pyl_uni_id_start(uint32_t cp);     // XID_Start（非 ASCII；str.isidentifier 首字符）
+bool pyl_uni_id_continue(uint32_t cp);  // XID_Continue（非 ASCII；后续字符）
 
 // ---------------- bytes / bytearray ----
 Bytes*     pyl_new_bytes(VM& vm, const void* p, uint32_t n);

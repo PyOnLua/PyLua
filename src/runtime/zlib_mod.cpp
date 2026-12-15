@@ -284,8 +284,11 @@ static Value zn_decompress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (wbits >= 25 && wbits <= 31) {
     z_gzip_decompress(vm, d, dn, out);
   } else if ((wbits >= 9 && wbits <= 15) || (wbits >= -15 && wbits <= -9)) {
-    // 注：底座不强制窗口上限（wbits<15 的流 CPython 报错、PyLua 可解——观察项记档）
-    z_inflate_stream(vm, d, dn, (int)wbits, out, nullptr);
+    // miniz 仅接受满窗口 15/-15；CPython 允许 9..14 窗口（更小窗口流用 15 窗口可解）
+    int iwb = (int)wbits;
+    if (iwb > 0 && iwb < 15) iwb = 15;
+    if (iwb < 0 && iwb > -15) iwb = -15;
+    z_inflate_stream(vm, d, dn, iwb, out, nullptr);
   } else {
     zthrow(vm, "invalid wbits value %lld", (long long)wbits);  // CPython 亦 zlib.error
   }

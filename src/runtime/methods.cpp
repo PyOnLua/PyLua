@@ -68,12 +68,8 @@ Native* pyl_reg_native(VM& vm, Dict* target, const char* name, NativeFn fn, void
 
 // ---------------- str ---------------- ---- Unicode 大小写：码点级 utf8 工具 + 映射底座
 static uint32_t uc_dec(const char* p, const char* end, uint32_t* adv) {
-  unsigned char b = (unsigned char)*p;
-  if (b < 0x80) { *adv = 1; return b; }
-  if ((b & 0xE0) == 0xC0 && end - p >= 2) { *adv = 2; return ((b & 0x1F) << 6) | (p[1] & 0x3F); }
-  if ((b & 0xF0) == 0xE0 && end - p >= 3) { *adv = 3; return ((b & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F); }
-  if ((b & 0xF8) == 0xF0 && end - p >= 4) { *adv = 4; return ((b & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F); }
-  *adv = 1; return 0xFFFD;
+  // 统一走容错解码器：非法/截断/坏续字节/超长编码口径与 len/index 完全相同
+  return pyl_utf8_decode_tolerant(p, end, adv);
 }
 // mode：0=upper 1=lower 2=title 专属回落 upper（title 词首：title 映射优先，无则 upper）
 static void case_put(VM& vm, StrBuf& sb, uint32_t cp, int mode) {
@@ -158,8 +154,12 @@ static Value m_str_isidentifier(VM& vm, uint32_t args_base, int nargs, Dict*) {
   while (i < s->len) {
     uint32_t adv;
     uint32_t cp = uc_dec(s->data + i, e, &adv);
-    bool ok = (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || cp == '_' ||
-              (cp >= 0x80) || (i > 0 && cp >= '0' && cp <= '9');
+    bool ok;
+    if (cp < 0x80)
+      ok = (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || cp == '_' ||
+           (i > 0 && cp >= '0' && cp <= '9');
+    else
+      ok = (i == 0) ? pyl_uni_id_start(cp) : pyl_uni_id_continue(cp);
     if (!ok) return VAL_FALSE;
     i += adv;
   }
@@ -490,12 +490,12 @@ static uint32_t sf_cp_to_byte(Str* s, uint32_t from, int64_t cps) {
   while (cps > 0 && bo < s->len) { bo += sf_utf8_step(s->data + bo, e); cps--; }
   return bo;
 }
-// 字节区间内码点数（UTF-8 续字节 0b10xxxxxx 不计）：字节级 fastsearch 命中偏移→ 码点下标的折算（一遍、分支弱依赖）
+// 字节区间内码点数：按容错解码步进（与 len/index/find 码点口径一致，非法序列不再按续字节粗判）
 static int64_t sf_count_cp(const char* p, const char* e) {
   int64_t cps = 0;
   while (p < e) {
-    if (((unsigned char)*p & 0xC0) != 0x80) cps++;
-    p++;
+    p += sf_utf8_step(p, e);
+    cps++;
   }
   return cps;
 }
@@ -831,7 +831,7 @@ static Value m_str_isXX(VM& vm, uint32_t args_base, int nargs, Dict*, int which)
   Str* s = as_str(vm, MSELF, "isdigit");
   if (s->len == 0) return VAL_FALSE;
   if (which >= 4) {   // 4=isupper 5=islower 7=istitle：码点级
-    bool any_cased = false, ok = true;
+    bool any_cased = false, any_up = false, any_low = false, ok = true;
     const char* p = s->data;
     const char* e = p + s->len;
     bool prev_cased = false;
@@ -842,6 +842,8 @@ static Value m_str_isXX(VM& vm, uint32_t args_base, int nargs, Dict*, int which)
       bool low = pyl_uni_case_islower(cp);
       bool cased = pyl_uni_case_cased(cp);
       if (cased) any_cased = true;
+      if (up) any_up = true;
+      if (low) any_low = true;
       if (which == 4) ok = !low;                       // 不得出现小写
       else if (which == 5) ok = !up;                   // 不得出现大写
       else {                                           // istitle：词首 upper/Lt，词内 lower
@@ -856,6 +858,8 @@ static Value m_str_isXX(VM& vm, uint32_t args_base, int nargs, Dict*, int which)
       p += adv;
     }
     if (!any_cased) return VAL_FALSE;  // 无大小写字符 → False
+    if (which == 4 && !any_up) return VAL_FALSE;   // 仅 Lt 等无 Lu：isupper False
+    if (which == 5 && !any_low) return VAL_FALSE;
     return ok ? VAL_TRUE : VAL_FALSE;
   }
   bool ok = true;

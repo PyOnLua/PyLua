@@ -123,5 +123,11 @@ bool pyl_uni_case_istitle(uint32_t cp) {
 bool pyl_uni_case_cased(uint32_t cp) {
   return flag_lookup(uni_cased_segs, sizeof uni_cased_segs / sizeof uni_cased_segs[0], cp);
 }
+bool pyl_uni_id_start(uint32_t cp) {
+  return flag_lookup(uni_id_start_segs, sizeof uni_id_start_segs / sizeof uni_id_start_segs[0], cp);
+}
+bool pyl_uni_id_continue(uint32_t cp) {
+  return flag_lookup(uni_id_cont_segs, sizeof uni_id_cont_segs / sizeof uni_id_cont_segs[0], cp);
+}
 
 }  // namespace pyl
