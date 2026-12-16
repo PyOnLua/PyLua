@@ -1,6 +1,6 @@
 // badlayout.c — ABI 版本门禁负例（loadlib 拒绝新于宿主的插件）。
-// v7 布局无签名（§2.2 裁定不引入）；能探测的只有版本号：pyl_abi_version 返回 999 > 宿主 7
-// 时 loadlib 必须在 dlsym 入口之后、包装 Native 之前报 ImportError。
+// pyl_abi_version 返回 999（高于宿主当前 ABI v9）时，loadlib 必须在 dlsym 入口之后、
+// 包装 Native 之前报 ImportError（不依赖布局签名）。
 #include "host/pylua_ext.h"
 
 int pyl_abi_version(void) { return 999; }

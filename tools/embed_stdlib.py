@@ -28,6 +28,21 @@ STDLIB = os.path.join(ROOT, "stdlib")
 PRELUDE_CPP = os.path.join(ROOT, "src", "runtime", "prelude.cpp")
 INC_OUT = os.path.join(ROOT, "src", "runtime", "prelude_src.inc")
 
+
+def atomic_write(path, data):
+    """同目录临时文件 + os.replace：生成失败时不留下半截产物。"""
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
 # 模块清单（脚本标准库全部懒载——2026-11-26 起 bootstrap 不急载任何脚本模块）
 PRELUDE = "_prelude"                                  # builtins 异常类层级（非模块）
 EAGER = []                                            # bootstrap 急载序（已清空；prelude.cpp rt_run_script_modules 为空函数）
@@ -213,8 +228,7 @@ def cmd_extract(_args):
         # EOL 归一（CRLF→LF）：prelude.cpp 为 CRLF——raw 形态内容带 \r；编译器对两
         # 种 EOL 均容忍（原内嵌 blob 即 CRLF 运行），仓库裁定 .pyl 统一 LF
         text = text.replace(b"\r\n", b"\n")
-        with open(path, "wb") as f:
-            f.write(text)
+        atomic_write(path, text)
         print(f"  {fname + '.pyl':22s} {len(text):7d} B  ({form}, {const})")
     print(f"extract OK: {len(blobs)} 段 → stdlib/（往返校验全过）")
 
@@ -343,8 +357,7 @@ def cmd_gen(args):
       b"    }\n"
       b"  return 0;\n"
       b"}\n")
-    with open(INC_OUT, "wb") as f:
-        f.write(bytes(out))
+    atomic_write(INC_OUT, bytes(out))
     src_n = sum(1 for e in entries if e[1] == "SRC")
     plc_n = len(entries) - src_n
     print(f"gen OK: {INC_OUT}（SRC×{src_n} + PLC×{plc_n}，共 {len(entries)} 条）")

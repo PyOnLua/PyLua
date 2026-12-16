@@ -66,8 +66,17 @@ def main(argv):
     for name in sorted(cr, key=lambda k: (cr[k], k)):
         lines.append("%s = %d" % (name, cr[name]))
     lines.append("")
-    with open(OUT, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(lines))
+    tmp = OUT + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines))
+        os.replace(tmp, OUT)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
     print("gen_mariadb_err: wrote %s (ER=%d, CR=%d)" % (OUT, len(er), len(cr)))
     return 0
 

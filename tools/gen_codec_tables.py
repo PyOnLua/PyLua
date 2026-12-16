@@ -20,7 +20,7 @@ def enum_2byte(enc):
             s = bytes([b]).decode(enc)
             if len(s) == 1:
                 fwd1[b - 0x80] = ord(s)
-        except Exception:
+        except UnicodeDecodeError:
             pass
     for a in range(0x80, 0x100):
         for c in range(0x00, 0x100):
@@ -31,7 +31,7 @@ def enum_2byte(enc):
                     if u > 0xFFFF:
                         raise RuntimeError(f"{enc}: BMP 外双字节 0x{a:02X}{c:02X}")
                     m2[(a, c)] = u
-            except Exception:
+            except UnicodeDecodeError:
                 pass
     return fwd1, m2
 
@@ -64,7 +64,7 @@ def enum_gb18030_quad():
             b = chr(cp).encode('gb18030')
             if len(b) == 4:
                 pairs[b4_val(b)] = cp
-        except Exception:
+        except UnicodeEncodeError:
             pass
     # 抽验往返
     for v, cp in list(pairs.items())[:1000]:
@@ -162,8 +162,17 @@ def main():
                     'total': len(lins) * 12 + len(irr) * 16}
     print(f'gb18030 quad: total={len(quad)} ranges={len(lins)} irregular={len(irr)}',
           file=sys.stderr)
-    with open(out_path, 'w', encoding='utf-8', newline='\n') as f:
-        f.write(''.join(parts))
+    tmp_path = out_path + '.tmp'
+    try:
+        with open(tmp_path, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(''.join(parts))
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
     grand = sum(s['total'] for s in sizes.values())
     for k, s in sizes.items():
         print(f"{k}: {s['total']/1024:.1f}KB", file=sys.stderr)

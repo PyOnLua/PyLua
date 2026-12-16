@@ -3,7 +3,7 @@
 # 产物：src/core/case_tables.inc（vendored 提交仓库——codec_tables.inc 同型先例）
 # 运行：python tools/gen_case_tables.py（在仓库根）
 # 范围：0..0x2FFFF（有 case 语义的最大码点为 Adlam 0x1E943——断言封顶）
-import unicodedata, io
+import unicodedata, io, os
 
 MAX = 0x30000
 
@@ -128,7 +128,18 @@ for name, segs in (("uni_id_start", ids), ("uni_id_cont", idc)):
     lsout, sz = emit_flag(name, segs)
     lines += lsout + [""]; total += sz
 
-io.open("src/core/case_tables.inc", "w", encoding="utf-8", newline="\n").write("\n".join(lines) + "\n")
+out_path = "src/core/case_tables.inc"
+tmp_path = out_path + ".tmp"
+try:
+    with io.open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp_path, out_path)
+except BaseException:
+    try:
+        os.remove(tmp_path)
+    except OSError:
+        pass
+    raise
 print("written src/core/case_tables.inc  ~%d bytes data; segs: upper=%d(+%d exc,%d full) "
       "lower=%d(+%d,%d) title=%d(+%d,%d) flags: up=%d lo=%d ti=%d cased=%d id_start=%d id_cont=%d"
       % (total, len(us), len(ue), len(upper_full), len(ls), len(le), len(lower_full),

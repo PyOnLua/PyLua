@@ -15,12 +15,20 @@
 // 避免 dllimport 警告与跨 TU 覆盖不一致。
 //
 // 生效边界：静态链接的模块（可执行/静态库/libstdc++）；系统 DLL 内部自洽；插件 .pil
-// 独立编译不继承覆盖。POSIX 下 glibc 的 malloc 可被符号插入，回落路径正常不触发。
+// 独立编译不继承覆盖。POSIX/glibc 下 malloc 可被符号插入；外来指针经 __libc_free/
+// __libc_realloc 回落（非 glibc 平台无安全回落入口时宁可泄漏也不跨堆释放）。
+// 已知边界：Windows 若进程内混用 msvcrt 与 ucrtbase 两个 CRT 堆，foreign 指针无法
+// 可靠判别归属（crt_alloc 按编译期 CRT 顺序取首个模块），此限制记入 docs/已知问题.md。
 
 #include <mimalloc.h>
 
 #include <cstddef>
 #include <new>
+
+#if !defined(_WIN32) && defined(__GLIBC__)
+extern "C" void __libc_free(void*);
+extern "C" void* __libc_realloc(void*, std::size_t);
+#endif
 
 // 全局 operator new/delete（仅此一个 TU 定义）。不用上游 mimalloc-new-delete.h：
 // 其 operator new 直接调用 C 版 mi_new —— 在 C 编译的 static.c 里 OOM 会 abort()；
@@ -125,6 +133,8 @@ void* realloc(void* p, std::size_t n) {
 #if defined(_WIN32)
   const CrtAlloc& crt = crt_alloc();
   if (crt.realloc_fn) return crt.realloc_fn(p, n);
+#elif defined(__GLIBC__)
+  return __libc_realloc(p, n);
 #endif
   return nullptr;  // 外来指针且无 CRT 回落入口：保持不崩溃（正常路径不出现）
 }
@@ -135,8 +145,10 @@ void free(void* p) {
 #if defined(_WIN32)
   const CrtAlloc& crt = crt_alloc();
   if (crt.free_fn) crt.free_fn(p);
+#elif defined(__GLIBC__)
+  __libc_free(p);
 #endif
-  // 外来指针回落 CRT；无回落入口时宁可泄漏也不交给 mi_free（避免跨堆崩溃）
+  // 外来指针回落 CRT/libc；无回落入口时宁可泄漏也不交给 mi_free（避免跨堆崩溃）
 }
 
 char* strdup(const char* s) { return mi_strdup(s); }
