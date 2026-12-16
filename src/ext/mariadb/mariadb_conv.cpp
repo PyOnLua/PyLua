@@ -420,9 +420,12 @@ static int desc_build_cb(pyl_vm* vm, void* ud) {
   unsigned int i;
   // desc_col 只做 new_*，无 pcall/getitem/gc_poll，构造期没有 GC 点；列元组由 d->cols
   // 暂存到外层 new_tuple 消费，不需要逐列挂根。
-  for (i = 0; i < d->n; i++)
+  for (i = 0; i < d->n; i++) {
     d->cols[i] = desc_col(api, vm, &d->fields[i], d->mbmaxlen);
+    if (api->pending(vm) || d->cols[i] == PYL_UNDEF) return -1;
+  }
   d->out = api->new_tuple(vm, d->cols, d->n);
+  if (api->pending(vm) || d->out == PYL_UNDEF) return -1;
   return 0;
 }
 
@@ -498,11 +501,14 @@ static int col_build_cb(pyl_vm* vm, void* ud) {
   const pyl_ApiV1* api = r->api;
   unsigned int i;
   // new_str/new_int 无重入，new_tuple 一次消费全部暂存值——无需挂根。
-  for (i = 0; i < r->n; i++)
+  for (i = 0; i < r->n; i++) {
     r->v[i] = r->is_str ? api->new_str(vm, field_str(&r->fields[i], r->which),
                                        strlen(field_str(&r->fields[i], r->which)))
                         : api->new_int(vm, field_int(&r->fields[i], r->which));
+    if (api->pending(vm) || r->v[i] == PYL_UNDEF) return -1;
+  }
   r->out = api->new_tuple(vm, r->v, r->n);
+  if (api->pending(vm) || r->out == PYL_UNDEF) return -1;
   return 0;
 }
 
@@ -546,11 +552,15 @@ pyl_value madb_metadata(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* field
   int i;
   if (!n || !fields) return PYL_NONE;
   d = api->new_dict(vm);
+  if (api->pending(vm) || d == PYL_UNDEF) return PYL_UNDEF;
   for (i = 0; i < 13; i++) {
     pyl_value t = col_tuple(api, vm, fields, n, i, i < 6);  // 前 6 项是字符串
+    if (api->pending(vm) || t == PYL_UNDEF) return PYL_UNDEF;
     pyl_value k = api->new_str(vm, keys[i], strlen(keys[i]));
+    if (api->pending(vm) || k == PYL_UNDEF) return PYL_UNDEF;
     // t/k 由 x_dict_set 在其执行期间自行保活；入 d 后经字典可达。
     api->dict_set(vm, d, k, t);
+    if (api->pending(vm)) return PYL_UNDEF;
   }
   return d;
 }
@@ -590,9 +600,11 @@ static int row_build_cb(pyl_vm* vm, void* ud) {
   unsigned int i;
   for (i = 0; i < r->n; i++) {
     r->v[i] = r->fn(r->api, vm, &r->fields[i], i, r->fn_ud);
+    if (api->pending(vm) || r->v[i] == PYL_UNDEF) return -1;
   }
   r->out = madb_assemble_row(r->api, vm, r->fields, r->n, r->v, r->rowtype, r->named_cls,
                              r->perr);
+  if (api->pending(vm)) return -1;
   return 0;
 }
 

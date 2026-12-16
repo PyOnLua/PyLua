@@ -35,6 +35,7 @@ typedef struct x509_name_st PSSL_X509_NAME;
 typedef struct asn1_string_st ASN1_TIME;
 typedef struct bio_st BIO;
 typedef struct ssl_cipher_st SSL_CIPHER;
+typedef struct x509_verify_param_st X509_VERIFY_PARAM;
 
 #define SSL_ERROR_NONE 0
 #define SSL_ERROR_SSL 1
@@ -78,6 +79,8 @@ typedef struct SslApi {
   int (*SSL_set_fd)(SSL*, int);
   long (*SSL_ctrl)(SSL*, int, long, void*);
   int (*SSL_set1_host)(SSL*, const char*);
+  X509_VERIFY_PARAM* (*SSL_get0_param)(SSL*);
+  int (*X509_VERIFY_PARAM_set1_ip_asc)(X509_VERIFY_PARAM*, const char*);
   int (*SSL_connect)(SSL*);
   int (*SSL_accept)(SSL*);
   int (*SSL_do_handshake)(SSL*);
@@ -246,6 +249,8 @@ static void api_init(void) {
   SYM(SSL_set_fd, "SSL_set_fd");
   SYM(SSL_ctrl, "SSL_ctrl");
   SYM(SSL_set1_host, "SSL_set1_host");
+  SYM(SSL_get0_param, "SSL_get0_param");
+  SYM(X509_VERIFY_PARAM_set1_ip_asc, "X509_VERIFY_PARAM_set1_ip_asc");
   SYM(SSL_connect, "SSL_connect");
   SYM(SSL_accept, "SSL_accept");
   SYM(SSL_do_handshake, "SSL_do_handshake");
@@ -388,6 +393,69 @@ static int int_arg(const pyl_ApiV1* api, pyl_vm* vm, int i, int64_t* out) {
   *out = api->as_int(vm, api->arg(vm, i), &ok);
   return ok;
 }
+
+// 主机名是否为 IP 字面量（IPv4 点分十进制 / 含冒号的 IPv6）：IP 字面量不得发送 SNI，
+// 证书校验应走 X509_VERIFY_PARAM_set1_ip_asc 而非主机名匹配。
+static int host_is_ip_literal(const char* host) {
+  const char* p;
+  int part;
+  if (!host || !*host) return 0;
+  if (strchr(host, ':')) return 1;  // IPv6（含方括号形态）
+  p = host;
+  for (part = 0; part < 4; part++) {
+    int val = 0, nd = 0;
+    if (part) {
+      if (*p != '.') return 0;
+      p++;
+    }
+    if (*p < '0' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9') {
+      if (++nd > 3) return 0;
+      val = val * 10 + (*p - '0');
+      if (val > 255) return 0;
+      p++;
+    }
+    if (!nd) return 0;
+  }
+  return *p == 0;
+}
+
+#ifdef _WIN32
+// Windows 系统存储中的证书是否可用于服务器认证（未被禁用且 EKU 含 serverAuth/任意用途）。
+// CertGetEnhancedKeyUsage 空集且 GetLastError()==S_OK 表示已禁用/无有效用途，须跳过。
+static int win_cert_server_auth_ok(PCCERT_CONTEXT c) {
+  DWORD sz = 0;
+  DWORD gle = 0;
+  CERT_ENHKEY_USAGE* u;
+  BOOL ok;
+  int allow = 0;
+  SetLastError(0);
+  if (!CertGetEnhancedKeyUsage(c, 0, NULL, &sz)) return 0;
+  if (sz < sizeof(CERT_ENHKEY_USAGE)) return 0;
+  u = (CERT_ENHKEY_USAGE*)malloc(sz);
+  if (!u) return 0;
+  SetLastError(0);
+  ok = CertGetEnhancedKeyUsage(c, 0, u, &sz);
+  gle = GetLastError();
+  if (ok) {
+    if (u->cUsageIdentifier == 0) {
+      allow = (gle == CRYPT_E_NOT_FOUND);  // 无 EKU 扩展=不限用途；S_OK 空集=已禁用
+    } else {
+      for (DWORD i = 0; i < u->cUsageIdentifier; i++) {
+        const char* oid = u->rgpszUsageIdentifier[i];
+        if (oid && (!strcmp(oid, szOID_PKIX_KP_SERVER_AUTH) ||
+                    !strcmp(oid, szOID_ANY_APPLICATION_POLICY) ||
+                    !strcmp(oid, "2.5.29.37.0"))) {  // anyExtendedKeyUsage
+          allow = 1;
+          break;
+        }
+      }
+    }
+  }
+  free(u);
+  return allow;
+}
+#endif
 
 // ---------------------------------------------------------------- SSL 对象方法
 
@@ -741,6 +809,8 @@ static pyl_value ctx_load_default_certs(const pyl_ApiV1* api, pyl_vm* vm, uint32
       PCCERT_CONTEXT c = NULL;
       if (!h) continue;
       while ((c = CertEnumCertificatesInStore(h, c)) != NULL) {
+        // 过滤已禁用/非 ServerAuth 证书（ROOT/CA 存储可能含禁用 CTL 项或无关用途 EKU）。
+        if (!win_cert_server_auth_ok(c)) continue;
         const unsigned char* p = c->pbCertEncoded;
         X509* x = g.d2i_X509(NULL, &p, (long)c->cbCertEncoded);
         if (x) {
@@ -879,7 +949,10 @@ static pyl_value ctx_wrap_socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   }
   {
     int64_t chk = 0;
-    int_arg(api, vm, 3, &chk);
+    if (!int_arg(api, vm, 3, &chk)) {
+      api->raise(vm, "_ssl: wrap_socket check_hostname must be int");
+      return PYL_UNDEF;
+    }
     check_host = (int)chk;
   }
   if (!server_side && check_host && !host[0]) {
@@ -901,16 +974,35 @@ static pyl_value ctx_wrap_socket(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     return PYL_UNDEF;
   }
   if (!server_side && host[0]) {
-    if (g.SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name,
-                   (void*)host) != 1) {
-      g.SSL_free(ssl);
-      api->raise(vm, "_ssl: cannot set SNI hostname");
-      return PYL_UNDEF;
-    }
-    if (check_host && g.SSL_set1_host(ssl, host) != 1) {
-      g.SSL_free(ssl);
-      api->raise(vm, "_ssl: cannot set hostname for verification");
-      return PYL_UNDEF;
+    if (!host_is_ip_literal(host)) {
+      if (g.SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name,
+                     (void*)host) != 1) {
+        g.SSL_free(ssl);
+        api->raise(vm, "_ssl: cannot set SNI hostname");
+        return PYL_UNDEF;
+      }
+      if (check_host && g.SSL_set1_host(ssl, host) != 1) {
+        g.SSL_free(ssl);
+        api->raise(vm, "_ssl: cannot set hostname for verification");
+        return PYL_UNDEF;
+      }
+    } else if (check_host) {
+      // IP 字面量：不发 SNI（RFC 6066 禁止），改用 IP 地址校验证书。
+      char ipbuf[256];
+      const char* iph = host;
+      size_t hl = strlen(host);
+      if (hl >= 2 && host[0] == '[' && host[hl - 1] == ']' && hl - 2 < sizeof ipbuf) {
+        memcpy(ipbuf, host + 1, hl - 2);
+        ipbuf[hl - 2] = 0;
+        iph = ipbuf;
+      }
+      X509_VERIFY_PARAM* param = g.SSL_get0_param ? g.SSL_get0_param(ssl) : NULL;
+      if (!param || !g.X509_VERIFY_PARAM_set1_ip_asc ||
+          g.X509_VERIFY_PARAM_set1_ip_asc(param, iph) != 1) {
+        g.SSL_free(ssl);
+        api->raise(vm, "_ssl: cannot set IP address for verification");
+        return PYL_UNDEF;
+      }
     }
   }
   so = (SslObj*)calloc(1, sizeof *so);

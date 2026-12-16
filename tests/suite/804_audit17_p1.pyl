@@ -1,0 +1,53 @@
+# 804 — 审核-17 P1（安全边界 / DoS / 静默正确性破坏）回归：
+#   serialize 嵌套容器累计预分配预算；regex 嵌套 LOOK 指令总量上限；
+#   object.__new__ 实例终结器登记；ssl check_hostname 参数校验与 IP 字面量校验证书。
+import re
+import gc
+import serialize
+import _ssl
+
+# serialize：嵌套 tuple 声明叠乘不再触发放大分配
+p = b'\x04' + (b'\x0e' + bytes([0xa8, 0x46])) * 4000
+try:
+    serialize.loads(p)
+    print('ser-budget NOERR')
+except ValueError as e:
+    print('ser-budget', 'allocation budget exceeded' in str(e))
+print('ser-rt', serialize.loads(serialize.dumps({'a': [1, 2, (3, 4)]})) == {'a': [1, 2, (3, 4)]})
+
+# regex：主程序小但嵌套 LOOK 子程序巨大时受共享指令上限约束
+try:
+    re.compile(r'(?:a(?=a{100000})){10000}')
+    print('re-budget NOERR')
+except Exception as e:
+    print('re-budget', 'too large' in str(e))
+print('re-look', bool(re.compile(r'a(?=b)b').fullmatch('ab')))
+
+# object.__new__ / super().__new__ 实例须登记终结器
+ev = []
+class F:
+    def __new__(cls):
+        return super().__new__(cls)
+    def __del__(self):
+        ev.append('del')
+f = F()
+del f
+gc.collect()
+print('final', ev)
+
+# ssl：check_hostname 参数非 int 必须报错；IP 字面量 wrap 走 IP 校验且不发 SNI
+if _ssl.available():
+    ctx = _ssl.ctx_new(0)
+    try:
+        ctx.wrap_socket(-1, 0, '127.0.0.1', 'bad')
+        print('sslbad NOERR')
+    except Exception:
+        print('sslbad raise')
+    r = ctx.wrap_socket(-1, 0, '127.0.0.1', 1)
+    print('sslip', type(r).__name__, len(r), r[1])
+    print('sslcerts', ctx.load_default_certs()[0] in (0, 1))
+else:
+    print('sslbad skip')
+    print('sslip skip')
+    print('sslcerts skip')
+print('804 done')

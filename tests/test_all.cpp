@@ -6828,6 +6828,29 @@ static void test_audit15_strip_and_header() {
     CHECK(!contains("<strip-src-path>"));
     CHECK(!contains("stripmod"));
   }
+  // --strip 装饰器类：类体首条语句 x = 大整数不得被 parse_statement 误当 __firstlineno__ 覆写
+  {
+    const char* dsrc =
+        "def deco(c):\n"
+        "    return c\n"
+        "@deco\n"
+        "class D:\n"
+        "    x = 42424242424242\n";
+    Proto* dp = pyl_compile(vm, dsrc, (uint32_t)strlen(dsrc), "<strip-deco>", "stripd", false, true);
+    CHECK(dp != nullptr);
+    if (dp) {
+      bool found = false;
+      std::function<void(Proto*)> scan_int = [&](Proto* q) {
+        for (uint32_t i = 0; i < q->nk; i++) {
+          Value v = q->k[i];
+          if (v_is_int(v) && v_int(v) == 42424242424242LL) found = true;
+        }
+        for (uint32_t i = 0; i < q->nprotos; i++) scan_int(q->protos[i]);
+      };
+      scan_int(dp);
+      CHECK(found);
+    }
+  }
   // 头字段按 little-endian 解码（大端主机同口径；手造字节独立于 host memcpy）
   uint8_t hdr[8] = {'P', 'y', 'L', 0, (uint8_t)PYL_PLC_VER_PLAIN, 0, 0, 0};
   CHECK(pyl_plc_version(hdr, sizeof hdr) == PYL_PLC_VER_PLAIN);

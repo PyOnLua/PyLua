@@ -1470,6 +1470,12 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
     DWORD inherit_n = 0;
     auto add_handle = [&](HANDLE h) {
       if (!h || h == INVALID_HANDLE_VALUE) return;
+      // 句柄列表只允许可继承的真实句柄：未设 HANDLE_FLAG_INHERIT 的 std 句柄与控制台
+      // 伪句柄会让 CreateProcessW 报 ERROR_INVALID_PARAMETER。
+      DWORD info = 0;
+      if (!GetHandleInformation(h, &info) || !(info & HANDLE_FLAG_INHERIT)) return;
+      DWORD cmode = 0;
+      if (GetConsoleMode(h, &cmode)) return;  // 控制台句柄由子进程共享父控制台，不入白名单
       for (DWORD k = 0; k < inherit_n; k++)
         if (inherit_list[k] == h) return;
       inherit_list[inherit_n++] = h;
@@ -1496,6 +1502,10 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
     rc = (int64_t)code;
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
+  } else {
+    DWORD e = GetLastError();
+    pyl_error(vm, EXC_IO, "subprocess: CreateProcessW failed (GetLastError=%lu)",
+              (unsigned long)e);
   }
   auto readback = [&](HANDLE h) {  // 读回临时文件（句柄以读写打开，seek 0 重读）
     SetFilePointer(h, 0, nullptr, FILE_BEGIN);

@@ -1801,9 +1801,12 @@ void gc_minor(VM& vm) {
   // 失败/抛错路径也不会跳过（审计-16 C3）。
   (void)g.heap->collect_minor(false, no_move);
   gc_sync_stats(vm);
-  // 增长基线随每次回收刷新（旧口径：grows 判据比较"上次回收后的存活量"）。
-  g.live_bytes_last_major = g.total_bytes;
-  g.live_payload_last_major = g.payload_bytes;
+  // 增长基线仅由 gc_note_major_end() 更新（并在初始为 0 时建档）：每次 minor 覆写会把
+  // 持续晋升到老年代的垃圾/循环引用不断抬进基线，使 major_growth_pct 永不触发。
+  if (g.live_bytes_last_major == 0 && g.live_payload_last_major == 0) {
+    g.live_bytes_last_major = g.total_bytes;
+    g.live_payload_last_major = g.payload_bytes;
+  }
   gc_update_thresholds(vm);
   gc_drain_weak_callbacks(vm);
   gc_pool_sweep(vm);

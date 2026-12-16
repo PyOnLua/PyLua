@@ -208,9 +208,13 @@ struct Parser {
       if (!decos.empty()) {
         // 首行号（函数的 co_firstlineno、类的 __firstlineno__）记首个装饰器所在行（CPython 3.9+ 同）。
         target->deco_line = decos[0]->line;
-        if (target->kind == NK_Class && target->c && target->c->kids.size() > 1) {
+        if (!strip_meta && target->kind == NK_Class && target->c && target->c->kids.size() > 1) {
           Node* fa = target->c->kids[1];
-          if (fa->kind == NK_Assign && fa->a && fa->a->kind == NK_Num) fa->a->ival = (int64_t)target->deco_line;
+          if (fa->kind == NK_Assign && fa->a && fa->a->kind == NK_Num && fa->a->op == 0 &&
+              fa->kids.size() == 1 && fa->kids[0] && fa->kids[0]->kind == NK_Name &&
+              fa->kids[0]->str &&
+              str_eq(fa->kids[0]->str, pyl_str_c(vm, "__firstlineno__")))
+            fa->a->ival = (int64_t)target->deco_line;
         }
       }
       Str* tname = target->str;  // 包装前捕获 def/class 名

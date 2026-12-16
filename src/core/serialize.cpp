@@ -507,11 +507,15 @@ struct SerDec {
   VM& vm;
   const char* s;
   uint32_t n, i = 0;
+  // 全会话累计预分配预算：各层容器各自按剩余输入收紧仍可叠乘放大（512 层递归 × 输入量级），
+  // 统一预算把 total 预分配字节限制在线性于载荷大小的范围内（gc.freeze 期间防 4096× 放大）。
+  uint64_t alloc_budget;
   std::vector<Value> refs;
   ClsEnt cls_cache[8];
   HookEnt ss_cache[4];
 
-  SerDec(VM& v, const char* ss, uint32_t nn) : vm(v), s(ss), n(nn) {}
+  SerDec(VM& v, const char* ss, uint32_t nn)
+      : vm(v), s(ss), n(nn), alloc_budget((uint64_t)nn * 64ull + 4096ull) {}
 
   static uint64_t fnv1a(const char* p, uint32_t n, uint64_t h) {
     for (uint32_t k = 0; k < n; k++) {
@@ -567,6 +571,10 @@ struct SerDec {
     uint32_t c = uleb32();
     if (c > n - i) fail("count overflows input");
     return c;
+  }
+  void charge_alloc(uint64_t bytes) {
+    if (bytes > alloc_budget) fail("allocation budget exceeded");
+    alloc_budget -= bytes;
   }
   void check_version() {
     if (n == 0) fail("unexpected end");
@@ -695,6 +703,7 @@ struct SerDec {
         uint32_t cnt = count_le_rem();  // 每肢至少 1 字节
         if ((uint64_t)cnt * 4 > 0xFFFFFFFFull - sizeof(BigInt))
           fail("bigint too large");
+        charge_alloc((uint64_t)cnt * 4);
         BigInt* b = (BigInt*)gc_alloc(vm, T_BIGINT, sizeof(BigInt) + (size_t)cnt * 4);
         b->len = 0;  // 半建窗防御：gc_alloc 不清零
         b->neg = 0;
@@ -740,6 +749,7 @@ struct SerDec {
       case ST_U32STR: {
         uint32_t cnt = count_le_rem();
         if (cnt > 0x0FFFFFFFu) fail("u32str too large");
+        charge_alloc((uint64_t)cnt * 4);
         U32Str* u = pyl_u32str_alloc(vm, cnt);
         for (uint32_t k = 0; k < cnt; k++) {
           uint64_t cp = uleb64();
@@ -772,6 +782,7 @@ struct SerDec {
         uint32_t cnt = uleb32();
         if (cnt > 0x7FFFFFFFu) fail("count overflows input");
         if ((uint64_t)cnt * cw > (uint64_t)(n - i)) fail("count overflows input");
+        charge_alloc((uint64_t)cnt * 8u);
         Array* a = pyl_new_array(vm, tc);
         PinGuard pa(vm, v_ptrv(a));
         uint8_t isz = arr_itemsize(a);
@@ -848,7 +859,9 @@ struct SerDec {
         [[maybe_unused]] PinGuard p(vm, v_ptrv(l));  // L3 守卫化：子元素递归期间保活
         // 预分配按剩余字节上限收紧（每槽 8B，最小元素编码 1B；恶意声明仅放大至输入量级）
         uint64_t afford = (uint64_t)(n - i) / 8 + 16;
-        list_reserve(vm, l, cnt > afford ? (uint32_t)afford : cnt);
+        uint32_t pre = cnt > afford ? (uint32_t)afford : cnt;
+        charge_alloc((uint64_t)pre * sizeof(Value));
+        list_reserve(vm, l, pre);
         refs.push_back(v_ptrv(l));
         for (uint32_t k = 0; k < cnt; k++) {  // nogc: 入口已 gc.freeze，窗内不发生回收
           Value x = dec(classes);
@@ -859,6 +872,8 @@ struct SerDec {
       }
       case ST_TUPLE: {  // 不作 refs 根
         uint32_t cnt = count_le_rem();
+        // 受限预分配：累计预算挡住嵌套容器每层按剩余输入量级声明的乘性放大。
+        charge_alloc((uint64_t)cnt * sizeof(Value));
         Tuple* t = pyl_new_tuple_n(vm, cnt);
         PinGuard p(vm, v_ptrv(t));  // 子元素递归期间保活
         for (uint32_t k = 0; k < cnt; k++) t->items[k] = dec(classes);
@@ -876,7 +891,9 @@ struct SerDec {
         // 预分配按剩余字节上限再收紧（每项原生 16B+索引且容量按 2 倍对齐；generic 另加备注，
         // 恶意极小项数声明不再放大数十倍）
         uint64_t afford = (uint64_t)(n - i) / 24 + 16;
-        dict_reserve(vm, d, cnt > afford ? (uint32_t)afford : cnt);
+        uint32_t pre = cnt > afford ? (uint32_t)afford : cnt;
+        charge_alloc((uint64_t)pre * 32u);
+        dict_reserve(vm, d, pre);
         refs.push_back(v_ptrv(d));
         for (uint32_t k = 0; k < cnt; k++) {  // nogc: 入口已 gc.freeze，窗内不发生回收
           Value key = dec(classes);
@@ -892,7 +909,9 @@ struct SerDec {
         Set* st = pyl_new_set(vm, frozen);
         [[maybe_unused]] PinGuard p(vm, v_ptrv(st));  // L3 守卫化：同 ST_LIST
         uint64_t afford = (uint64_t)(n - i) / 24 + 16;
-        dict_reserve(vm, st->items, cnt > afford ? (uint32_t)afford : cnt);
+        uint32_t pre = cnt > afford ? (uint32_t)afford : cnt;
+        charge_alloc((uint64_t)pre * 32u);
+        dict_reserve(vm, st->items, pre);
         if (!frozen) refs.push_back(v_ptrv(st));  // frozenset 不作根
         for (uint32_t k = 0; k < cnt; k++) {  // nogc: 入口已 gc.freeze，窗内不发生回收
           Value x = dec(classes);

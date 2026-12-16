@@ -1028,13 +1028,18 @@ static bool node_max_len(const RNode& n, uint32_t* out, bool bytes_pattern) {
 // ---------------- 发射 ----
 struct REmitter {
   RegexProg& prog;
+  // 指令上限为整个正则（含所有嵌套 LOOK 子程序）共享的累计计数：子 REmitter 复用根计数，
+  // 防止 (?:a(?=a{100000})){10000} 这类结构只检查各子程序局部大小而整体爆炸。
+  uint32_t local_total = 0;
+  uint32_t* total = &local_total;
   std::vector<uint32_t> pending_jmps;
   bool ok = true;
   std::string err;
   explicit REmitter(RegexProg& p) : prog(p) {}
+  REmitter(RegexProg& p, uint32_t& shared_total) : prog(p), total(&shared_total) {}
   uint32_t emit(ROp op, uint32_t x = 0, uint32_t y = 0) {
-    // P1：{m,n} 逐份展开的总量门
-    if (ok && prog.code_op.size() >= RE_PROG_MAX) {
+    // P1：{m,n} 逐份展开 / 嵌套 LOOK 的总量门
+    if (ok && (*total >= RE_PROG_MAX || prog.code_op.size() >= RE_PROG_MAX)) {
       err = "regex program too large";
       ok = false;
     }
@@ -1042,6 +1047,7 @@ struct REmitter {
     prog.code_op.push_back((uint8_t)op);
     prog.code_x.push_back(x);
     prog.code_y.push_back(y);
+    (*total)++;
     return (uint32_t)prog.code_op.size() - 1;
   }
   // 单个字符原子：字符类 / 单个字符 / 点号（点号按作用域 DOTALL 分流）
@@ -1122,7 +1128,7 @@ struct REmitter {
         sub.flags = prog.flags;
         sub.is_bytes_pattern = prog.is_bytes_pattern;
         sub.ngroups = prog.ngroups;
-        REmitter se(sub);
+        REmitter se(sub, *total);
         se.node(nd.kids[0]);
         se.emit(R_MATCH);
         if (!se.ok) {  // 子程序越界 → 传播（半成品 sub 直接弃置，不入 subs）

@@ -60,9 +60,10 @@ void* pyl_dylib_open(const char* path, char* errbuf, int errcap) {
 #ifdef _WIN32
   {
     // 宽转换唯一通道（pyl_u8_to_wide，堆分配——不再受 1024 栈缓冲上限）。
-    // 非法 UTF-8 = 宿主 ACP 路径（argv 直传）：回退 ACP 宽转换，否则中文 DLL 路径报"path too long"（审计-11 L4）。
-    wchar_t* w = pyl_u8_to_wide(path, (uint32_t)strlen(path));
-    if (!w && !fs_u8_valid(path)) w = pyl_acp_to_wide(path);
+    // 非法 UTF-8 = 宿主 ACP 路径（argv 直传）：先按 fs_u8_valid 分流走 ACP 宽转换；
+    // pyl_u8_to_wide 对非法 UTF-8 可能返回非空替换串，不能靠 !w 进入回退。
+    wchar_t* w = fs_u8_valid(path) ? pyl_u8_to_wide(path, (uint32_t)strlen(path))
+                                   : pyl_acp_to_wide(path);
     if (!w) {
       if (errbuf && errcap > 0) snprintf(errbuf, errcap, "cannot convert library path encoding");
       return nullptr;
