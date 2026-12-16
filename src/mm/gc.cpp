@@ -280,6 +280,10 @@ bool Heap::is_marked_major(const GCObject* o) const noexcept {
 
 void Heap::revive_in_sweep(GCObject* obj) noexcept {
   if (!obj || phase_ != Phase::MajorSweep) return;
+  // 已在 head_ 上的幸存/清扫期新建对象本轮按 current_white_ 白保存，天然豁免清扫；
+  // 已是本轮黑的对象也无需改写。只有待扫链上的旧白死候选需要盖本轮黑标记。
+  // 无条件标黑会把白对象写成"旧纪元黑"，下一轮 major 被写屏障/弱处理误当活对象（审计-16 C2）。
+  if (hb_color(obj) == current_white_ || is_marked_major(obj)) return;
   obj->marked = static_cast<uint16_t>(
       (obj->marked & static_cast<uint16_t>(~(OBJ_COLOR_MASK | OBJ_EPOCH_MASK))) |
       OBJ_BLACK | epoch_bits(mark_epoch_));
@@ -287,9 +291,15 @@ void Heap::revive_in_sweep(GCObject* obj) noexcept {
 
 void Heap::mark_object(GCObject* obj) {
   if (!obj) return;
+  // 只有标记期（minor mark / 增量 major propagate+atomic）才能置灰入队列。
+  // Idle 无收集上下文；MajorSweep 已过标记期，此时置灰的对象不会被传播，跨轮留下
+  // 旧灰节点（审计-16 C1）。
+  if (phase_ == Phase::Idle || phase_ == Phase::MajorSweep) return;
   const bool major = phase_ == Phase::MajorPropagate || phase_ == Phase::MajorAtomic;
   if (!major && in_minor_ && hb_is_old(obj)) return;  // 分代 minor：OLD 子图不追
-  if (is_gray(obj)) return;
+  if (is_gray(obj) &&
+      (!major || (obj->marked & OBJ_EPOCH_MASK) == epoch_bits(mark_epoch_)))
+    return;
   if (is_black(obj)) {
     if (!major || (obj->marked & OBJ_EPOCH_MASK) == epoch_bits(mark_epoch_)) return;
   }
@@ -670,7 +680,7 @@ void Heap::process_weak_slots() {
       continue;
     }
 
-    bool alive = is_black(obj);
+    bool alive = phase_ == Phase::MinorMark ? is_black(obj) : is_marked_major(obj);
     if (!alive && phase_ == Phase::MinorMark && hb_is_old(obj)) alive = true;
 
     if (!alive) {
@@ -763,11 +773,12 @@ void Heap::write_barrier_value(GCObject* holder, Value value) {
   GCObject* child = v_ptr(value);
   if (!child) return;
 
-  // 增量 major：黑对象写入本轮白对象 → 置灰（Steele 更新屏障）。
+  // 增量 major：黑对象写入本轮未标记对象 → 置灰（Steele 更新屏障）。
+  // 判据用 is_marked_major：旧纪元黑（revive 残留）不是本轮已标黑，必须补标（审计-16 C2）。
   if (phase_ == Phase::MajorPropagate || phase_ == Phase::MajorAtomic) {
     if (holder && is_black(holder) &&
         (holder->marked & OBJ_EPOCH_MASK) == epoch_bits(mark_epoch_) &&
-        hb_color(child) == current_white_) {
+        !is_marked_major(child)) {
       mark_object(child);
     }
   }
@@ -905,6 +916,8 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
 
   // 6) 终结回调必须在 GC 状态复位之后：回调是用户代码，可分配/触发 GC；
   // 若在 in_gc_/phase 未复位时抛出，GC 会永久卡死（后续回收全部跳过）。
+  // 地址键代际必须在回调前推进：清扫/搬迁已完成，回调可能抛错跳过引擎侧后置收尾（审计-16 C3）。
+  if (hooks_.on_collection_end) hooks_.on_collection_end(hooks_.user, false);
   drain_finalizers();
   return true;
 }
@@ -1014,7 +1027,11 @@ bool Heap::major_step(size_t budget_bytes) {
   }
 
   // 终结回调在状态复位之后、try 之外：它是用户代码，允许合法抛 PylThrown。
-  if (finished) drain_finalizers();
+  // 地址键代际必须在回调前推进（清扫已释放/复用老对象地址；审计-16 C3）。
+  if (finished) {
+    if (hooks_.on_collection_end) hooks_.on_collection_end(hooks_.user, true);
+    drain_finalizers();
+  }
   return false;
 }
 

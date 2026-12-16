@@ -875,12 +875,10 @@ static Value seq_repeat(VM& vm, Value a, int64_t n) {
       Str* s = (Str*)o;
       StrBuf sb;
       sb.init();
-      pyl_sb_register(vm, &sb);  // P1-2：同 T_STR 拼接——OOM 窗登记
+      SbGuard sbg(vm, sb);       // P1-2：OOM/非 PylThrown 异常出口都摘链并释放
       sb.need(vm, (uint32_t)total);  // 最终长度已知：一次预置，免逐次 put 扩容
       for (int64_t i = 0; i < n; i++) sb.put(vm, s->data, s->len);
-      Value r = v_ptrv(sb.finish(vm, false));
-      pyl_sb_unregister(vm, &sb);
-      return r;
+      return v_ptrv(sb.finish(vm, false));
     }
     case T_U32STR:  // 总量界检在 repeat 内
       return v_ptrv(pyl_u32str_repeat(vm, (U32Str*)o, n));
@@ -1004,13 +1002,11 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
         }
         StrBuf sb;
         sb.init();
-        pyl_sb_register(vm, &sb);  // P1-2：put 仅 OOM 窗可抛——登记后异常出口兜底
-        sb.need(vm, total);        // 最终长度已知：一次预置，免 put 增量扩容/拷贝
+        SbGuard sbg(vm, sb);  // P1-2：OOM/非 PylThrown 异常出口兜底
+        sb.need(vm, total);   // 最终长度已知：一次预置，免 put 增量扩容/拷贝
         sb.put(vm, x->data, x->len);
         sb.put(vm, y->data, y->len);
-        Value r = v_ptrv(sb.finish(vm, false));
-        pyl_sb_unregister(vm, &sb);
-        return r;
+        return v_ptrv(sb.finish(vm, false));
       }
       case T_U32STR:
         return v_ptrv(pyl_u32str_concat(vm, (U32Str*)v_ptr(a), (U32Str*)v_ptr(b)));
@@ -2583,6 +2579,42 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Dict* kw, uint32_t
   }
 }
 
+// 异常逃出 execute 时，把本轮内联 resume 打开的生成器逐层关闭并切回入口协程。
+// 只关闭停在 stop_top 之上的层：stop_top 及以下属于外层 execute，由外层帧回溯处理。
+static void unwind_inline_resumes_to(VM& vm, InlineResume* stop_top, uint32_t stop_n,
+                                     ResumeFrame* stop_resume_top, Coroutine* entry_co,
+                                     Value exc) {
+  while (vm.inl_top && vm.inl_top != stop_top) {
+    InlineResume* ir = vm.inl_top;
+    Coroutine* gen = ir->gen;
+    if (gen) {
+      gen->status = CO_DEAD;
+      gen->roots_n = 0;
+      gen->err_flag = 1;
+      gen->yield_value = exc;
+      gc_barrier(vm, (GCObject*)gen, gen->yield_value);
+      gen->pending_exc = VAL_NONE;
+      gen->resume_arg = VAL_NONE;
+      gen->gen_func = VAL_NONE;
+      gen->gen_args = nullptr;
+    }
+    vm.inl_n = vm.inl_n ? vm.inl_n - 1u : 0u;
+    vm.inl_top = ir->prev;
+    vm.resume_top = ir->rf.prev;
+    Coroutine* caller = gen ? gen->prev : ir->rf.caller;
+    if (caller) {
+      caller->status = CO_RUNNING;
+      caller->roots_n = ir->rf.roots_n0;
+      vm.co = caller;
+    }
+  }
+  // 兜底回入口水位（unwind_find 中途抛错时计数/顶部指针可能已部分推进）
+  vm.inl_top = stop_top;
+  vm.inl_n = stop_n;
+  vm.resume_top = stop_resume_top;
+  if (entry_co && vm.co != entry_co) vm.co = entry_co;
+}
+
 // ---- 异常回溯：查零开销异常表；命中返回 true 并设置入口状态 ----
 static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** base_io,
                         Proto** proto_io, Instruction** pc_io) {
@@ -2595,12 +2627,12 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
     if (ci == &vm.co->base_ci && vm.inl_top && vm.inl_top->gen == vm.co) {
       InlineResume* ir = vm.inl_top;
       Coroutine* gen = vm.co;
-      vm.err = gen_stopiter_to_runtime(vm, vm.err);  // PEP 479：内联路径同 pyl_resume 口径
+      Coroutine* caller = gen->prev;
+      // 先完成协程回切与状态复位（不可抛），再做可分配的 PEP 479 转换：转换抛错
+      // （如 OOM）时协程/内联栈已一致，不会留下 CO_RUNNING 的悬滞生成器（审计-16 C4）。
       gen->status = CO_DEAD;
       gen->roots_n = 0;
       gen->err_flag = 1;
-      gen->yield_value = vm.err;
-      gc_barrier(vm, (GCObject*)gen, gen->yield_value);
       gen->pending_exc = VAL_NONE;
       gen->resume_arg = VAL_NONE;
       gen->gen_func = VAL_NONE;
@@ -2608,10 +2640,14 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
       vm.inl_n--;
       vm.inl_top = ir->prev;
       vm.resume_top = ir->rf.prev;
-      Coroutine* caller = gen->prev;
-      caller->status = CO_RUNNING;
-      vm.co = caller;
-      caller->roots_n = ir->rf.roots_n0;
+      if (caller) {
+        caller->status = CO_RUNNING;
+        caller->roots_n = ir->rf.roots_n0;
+        vm.co = caller;
+      }
+      vm.err = gen_stopiter_to_runtime(vm, vm.err);  // PEP 479：内联路径同 pyl_resume 口径
+      gen->yield_value = vm.err;
+      gc_barrier(vm, (GCObject*)gen, gen->yield_value);
       continue;  // 回到循环顶部：ci 取调用方当前帧，继续 unwind
     }
     Proto* p = ci->proto;
@@ -2850,6 +2886,8 @@ static Value pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       vm.err_pending = 1;
     }
     if (handled) { goto enter_loop; }
+    unwind_inline_resumes_to(vm, inl_top0, inl_n0, resume_top0, entry_co, vm.err);
+    if (vm.co == entry_co) entry_co->roots_n = roots_n0;
     vm.recover = saved_recover;
     pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
     return vm.err;
@@ -4926,7 +4964,7 @@ enter_loop:;
       }
       StrBuf sb;
       sb.init();
-      pyl_sb_register(vm, &sb);  // P1-2：迭代中 pyl_strvalue 经 __str__ 可抛
+      SbGuard sbg(vm, sb);  // P1-2：迭代中 pyl_strvalue 经 __str__ 可抛（含非 PylThrown）
       for (uint32_t r = i_b(inst); r <= i_c(inst); r++) {
         Value rv = vm.co->ci->base[r];  // B 轨：逐项经恒稳 ci 重取（__str__ 可重入搬栈）
         chk_def(vm, rv);
@@ -4934,7 +4972,6 @@ enter_loop:;
         sb.put(vm, s->data, s->len);
       }
       Value sv = v_ptrv(sb.finish(vm, false));
-      pyl_sb_unregister(vm, &sb);
       vm.co->ci->base[i_a(inst)] = sv;  // B 轨：写回经恒稳 ci
       gc_safepoint_blocked(vm);
       VM_BREAK();
@@ -5387,9 +5424,8 @@ enter_loop:;
         ext = 0;  // 处理器入口：EXTEND 累积作废
         continue;
       }
-      vm.inl_n = inl_n0;
-      vm.inl_top = inl_top0;
-      vm.resume_top = resume_top0;
+      unwind_inline_resumes_to(vm, inl_top0, inl_n0, resume_top0, entry_co, vm.err);
+      if (vm.co == entry_co) entry_co->roots_n = roots_n0;
       vm.recover = saved_recover;
       vm.err_pending = 1;
       pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
@@ -5405,14 +5441,13 @@ enter_loop:;
       if (vm.co == entry_co) vm.co->roots_n = roots_n0;
       else if (vm.inl_top && vm.inl_top->gen == vm.co)
         vm.co->roots_n = vm.inl_top->gen_roots_n0;
-      vm.inl_n = inl_n0;
-      vm.inl_top = inl_top0;
-      vm.resume_top = resume_top0;
-      vm.recover = saved_recover;
       if (!vm.err_pending) {
         vm.err = v_is_ptr(vm.mem_err) ? vm.mem_err : VAL_NONE;
         vm.err_pending = 1;
       }
+      unwind_inline_resumes_to(vm, inl_top0, inl_n0, resume_top0, entry_co, vm.err);
+      if (vm.co == entry_co) entry_co->roots_n = roots_n0;
+      vm.recover = saved_recover;
       pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
       throw PylThrown{};
     }

@@ -98,6 +98,11 @@ struct HeapHooks {
   // 跨对象副作用（如死亡 MemView 归还 owner 的导出计数）。major=false 只查年轻代
   // （老年代本轮不清扫），major=true 两代都查（仅本轮已判死者）。
   void (*before_sweep)(void* user, bool major) = nullptr;
+
+  // 收集收尾回调（GC 状态已复位、终结器 drain 之前；禁止分配/执行脚本/抛错）。
+  // 引擎在此让地址键 IC 整批失效：清扫/搬迁已释放或复用地址，而随后 drain 会执行
+  // 用户代码，必须在进入用户代码前完成代际推进（审计-16 C3）。
+  void (*on_collection_end)(void* user, bool major) = nullptr;
 };
 
 struct HeapStats {

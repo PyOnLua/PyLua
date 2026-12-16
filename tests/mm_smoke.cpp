@@ -81,6 +81,21 @@ static Value throwing_make_exception(void*, ExceptionKind, const char*) {
   throw PylThrown{};
 }
 
+// 审核-16 C3：on_collection_end 必须在终结器回调之前推进（回调抛错也不得跳过）。
+struct Audit16EndState {
+  int log[4] = {};
+  int n = 0;
+};
+static void audit16_on_collection_end(void* user, bool major) {
+  auto* st = static_cast<Audit16EndState*>(user);
+  if (st->n < 4) st->log[st->n++] = major ? 2 : 1;
+}
+static void audit16_on_finalize(void* user, Value) {
+  auto* st = static_cast<Audit16EndState*>(user);
+  if (st->n < 4) st->log[st->n++] = 3;
+  throw PylThrown{};
+}
+
 // M-01 回归：drain_finalizers 队列项须从 RootScope 槽位每轮重取；前序 __del__ 触发
 // 嵌套 GC 搬迁后续项时，不能再拿旧 Value。用可失败分配器迫使 resurrect_finalizer
 // 走 young 回退分支（未被晋升、可被嵌套 minor 搬迁）。
@@ -885,6 +900,136 @@ int main() {
     assert(heap.remembered_count() == 0);
     assert(v_is_ptr(a->child) && hb_is_old(v_ptr(a->child)));
     std::printf("precise remembered ok\n");
+  }
+
+  // 30) 审核-16 C1/C2：清扫期不得置灰/无条件标黑；旧纪元黑不得骗过写屏障/弱处理。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 4;
+    cfg.max_blocks = 64;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    TypeDescriptor weak_td = td;
+    weak_td.name = "WeakBox";
+    weak_td.traverse = &weak_box_traverse;
+    heap.register_type(1, td);
+    heap.register_type(2, weak_td);
+
+    // -- C1：MajorSweep 期 mark_object 不在标记上下文，必须 no-op（不得留下旧灰）。
+    Box* holder1 = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
+    holder1->child = VAL_NONE;
+    Root<Box> r1(heap, holder1);
+    heap.start_major(false);
+    for (int i = 0; i < 16 && heap.phase() != Heap::Phase::MajorSweep; i++)
+      (void)heap.major_step(SIZE_MAX);
+    assert(heap.phase() == Heap::Phase::MajorSweep);
+    Box* late = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
+    late->child = VAL_NONE;
+    assert(hb_color(late) == heap.current_white());
+    heap.mark_object(late);  // 旧实现：置 OBJ_GRAY 入灰栈，跨轮残留
+    assert(hb_color(late) == heap.current_white());
+
+    // -- C2a：revive_in_sweep 对 head_ 上白对象/已黑对象跳过（不得盖旧纪元黑）。
+    Box* late2 = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
+    late2->child = VAL_NONE;
+    const uint16_t m0 = late2->marked;
+    heap.revive_in_sweep(late2);
+    assert(late2->marked == m0);
+    Box* stale_black = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
+    stale_black->child = VAL_NONE;
+    stale_black->marked = OBJ_BLACK | OBJ_OLD;  // 旧纪元黑（epoch=0）
+    heap.revive_in_sweep(stale_black);
+    assert(hb_color(stale_black) == OBJ_BLACK);
+
+    while (heap.phase() != Heap::Phase::Idle) (void)heap.major_step(SIZE_MAX);
+
+    // -- C2b：MajorAtomic 写屏障对旧纪元黑子对象必须补标（is_marked_major 判据）。
+    Heap heap2(default_allocator(), cfg);
+    heap2.register_type(1, td);
+    Box* holder2 = static_cast<Box*>(heap2.allocate_old(1, sizeof(Box)));
+    holder2->child = VAL_NONE;
+    Root<Box> r2(heap2, holder2);
+    heap2.start_major(false);
+    (void)heap2.major_step(SIZE_MAX);  // propagate → MajorAtomic
+    assert(heap2.phase() == Heap::Phase::MajorAtomic);
+    assert(heap2.is_marked_major(reinterpret_cast<GCObject*>(holder2)));
+    Box* child2 = static_cast<Box*>(heap2.allocate_old(1, sizeof(Box)));
+    child2->child = VAL_NONE;
+    child2->marked = OBJ_BLACK;  // 旧纪元黑
+    heap2.write_barrier_value(reinterpret_cast<GCObject*>(holder2), v_ptrv(child2));
+    assert(hb_color(child2) == OBJ_GRAY);
+
+    // -- C2c：MajorAtomic 弱处理按 epoch 判活：旧纪元黑 referent 须被清槽。
+    Heap heap3(default_allocator(), cfg);
+    heap3.register_type(1, td);
+    heap3.register_type(2, weak_td);
+    Box* wb = static_cast<Box*>(heap3.allocate_old(2, sizeof(Box)));
+    Box* stale = static_cast<Box*>(heap3.allocate_old(1, sizeof(Box)));
+    stale->child = VAL_NONE;
+    stale->marked = OBJ_BLACK | OBJ_OLD;  // 旧纪元黑
+    wb->child = v_ptrv(stale);
+    Root<Box> r3(heap3, wb);
+    heap3.start_major(false);
+    while (heap3.phase() != Heap::Phase::Idle) (void)heap3.major_step(SIZE_MAX);
+    assert(wb->child == VAL_NONE);  // 旧实现 is_black 误判存活
+    std::printf("audit16 mark/revive/barrier/weak epoch ok\n");
+  }
+
+  // 31) 审核-16 C3：on_collection_end 在 drain 之前触发（终结器抛错也不跳过）。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 4;
+    cfg.max_blocks = 64;
+    cfg.conservative_stack = false;
+    TypeDescriptor fmt = td;
+    fmt.flags = kTypeMovable | kTypeFinalizable;
+
+    Audit16EndState st_minor;
+    {
+      Heap heap(default_allocator(), cfg);
+      heap.register_type(1, fmt);
+      HeapHooks hooks;
+      hooks.user = &st_minor;
+      hooks.on_collection_end = &audit16_on_collection_end;
+      hooks.on_finalize = &audit16_on_finalize;
+      heap.set_hooks(hooks);
+      (void)make_box(heap, VAL_NONE);  // 年轻代不可达可终结对象
+      bool threw = false;
+      try {
+        heap.collect_minor(false);
+      } catch (const PylThrown&) {
+        threw = true;
+      }
+      assert(threw);
+      assert(heap.stats().minor_count == 1);
+    }
+    assert(st_minor.n == 2 && st_minor.log[0] == 1 && st_minor.log[1] == 3);
+
+    Audit16EndState st_major;
+    {
+      Heap heap(default_allocator(), cfg);
+      heap.register_type(1, fmt);
+      HeapHooks hooks;
+      hooks.user = &st_major;
+      hooks.on_collection_end = &audit16_on_collection_end;
+      hooks.on_finalize = &audit16_on_finalize;
+      heap.set_hooks(hooks);
+      Box* b = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
+      b->child = VAL_NONE;  // 老年代不可达可终结对象
+      heap.start_major(false);
+      bool threw = false;
+      try {
+        while (heap.major_step(SIZE_MAX)) {
+        }
+      } catch (const PylThrown&) {
+        threw = true;
+      }
+      assert(threw);
+      assert(heap.phase() == Heap::Phase::Idle);
+    }
+    assert(st_major.n == 3 && st_major.log[0] == 1 && st_major.log[1] == 2 &&
+           st_major.log[2] == 3);  // start_major 内 full-minor 一次 + major 收尾一次
+    std::printf("audit16 collection-end hook order ok\n");
   }
 
   std::printf("mm smoke: all ok\n");

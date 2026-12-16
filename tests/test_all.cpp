@@ -3652,6 +3652,73 @@ static void test_host_async_cstr_abi() {
 
 // CRITICAL C3：CxxGuard 必须在落点/vm.recover 之后注册——OOM 异常展开后清理链不得残留
 // 属于本层已退栈对象的守卫（旧实现会把 ~std::string 留给外层在死栈上执行）。
+// 审核-16 Critical C4/C6：非 PylThrown 在“内联 resume 的生成器”内抛出时须逐层关闭并
+// 恢复入口协程；C ABI 槽内用户回调抛错须经落点收口且不得污染后续调用。
+static void test_audit16_critical() {
+  mark("[audit16-crit] enter\n");
+  {
+    // C4：FORITER 内联恢复生成器期间 native 抛 bad_alloc（旧路径遗留 vm.co=生成器、
+    // 入口协程 CO_NORMAL 悬滞；异常后同一 VM 的内联生成器消费必须仍正常）。
+    pylua::Engine eng;
+    eng.def_native("boom_ba16", +[](VM&, uint32_t, int, Dict*) -> Value { throw std::bad_alloc(); });
+    CHECK(eng.run_source(
+              "def _g_ba16():\n"
+              "    yield 1\n"
+              "    boom_ba16()\n"
+              "def _drive_ba16():\n"
+              "    g = _g_ba16()\n"
+              "    next(g)\n"
+              "    for x in g:\n"
+              "        pass\n"
+              "def _probe_ba16():\n"
+              "    return 42\n"
+              "def _g_ok16():\n"
+              "    yield 5\n"
+              "    yield 6\n"
+              "def _consume_ok16():\n"
+              "    g = _g_ok16()\n"
+              "    next(g)\n"
+              "    s = 0\n"
+              "    for x in g:\n"
+              "        s += x\n"
+              "    return s\n") == 0);
+    int out = 0;
+    CHECK(!eng.try_call<int>(&out, "_drive_ba16"));
+    CHECK(eng.last_error().find("MemoryError") != std::string::npos);
+    CHECK(eng.call<int>("_probe_ba16") == 42);
+    CHECK(eng.call<int>("_consume_ok16") == 6);
+  }
+  {
+    // C6：C ABI new_set 内元素 __hash__ 抛脚本异常；槽返回哨兵、pending 保留真实异常，
+    // 且 VM 帧/栈/根水位已恢复（后续 run/call 正常）。
+    pylua::Engine eng;
+    VM& vm = eng.raw();
+    CHECK(eng.run_source(
+              "class _BadHash16:\n"
+              "    def __hash__(self):\n"
+              "        raise ValueError('hashboom16')\n"
+              "h16 = _BadHash16()\n"
+              "def after_bad_set16():\n"
+              "    return 3\n") == 0);
+    const pyl_ApiV1* api = &pyl_ext_api_v1;
+    pyl_vm* pv = (pyl_vm*)(void*)&vm;
+    uint32_t fm = abi_frame_mark(vm);
+    Value hv = eng.global("h16");
+    pyl_value items[1] = {abi_handle_temp(vm, hv)};
+    pyl_value r = api->new_set(pv, items, 1, 0);
+    CHECK(r == PYL_UNDEF);
+    CHECK(vm.err_pending != 0);
+    CHECK(vm.err != VAL_NONE);
+    CHECK(api->pending(pv) == 1);
+    // 宿主 ABI 边界消费 pending 后 VM 仍可继续执行。
+    vm.err_pending = 0;
+    vm.err = VAL_NONE;
+    abi_frame_release(vm, fm);
+    CHECK(eng.call<int>("after_bad_set16") == 3);
+  }
+  mark("[audit16-crit] done\n");
+}
+
 static void test_cxx_guard_oom_order() {
   mark("[cxxorder] enter\n");
   FailNth fn;
@@ -5928,6 +5995,7 @@ int main(int argc, char** argv) {
     {"gc_drain_freeze_raii", test_gc_drain_freeze_raii},
     {"host_engine_foreign_exc", test_host_engine_foreign_exc},
     {"host_async_cstr_abi", test_host_async_cstr_abi},
+    {"audit16_critical", test_audit16_critical},
     {"cxx_guard_oom_order", test_cxx_guard_oom_order},
     {"abi_temp_floor", test_abi_temp_floor},
     {"abi_handle_refcount", test_abi_handle_refcount},

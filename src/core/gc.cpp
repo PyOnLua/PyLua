@@ -1670,6 +1670,11 @@ static void gc_trace_extra_roots(void* user, mm::SlotVisitor&) {
   gc_mark_roots(*static_cast<VM*>(user), false);
 }
 
+static void gc_bump_addr_epoch(VM& vm);
+static void gc_on_collection_end(void* user, bool) {
+  gc_bump_addr_epoch(*static_cast<VM*>(user));
+}
+
 static void gc_install_hooks(VM& vm) {
   if (!vm.gc.heap) return;
   mm::HeapHooks h;
@@ -1681,6 +1686,7 @@ static void gc_install_hooks(VM& vm) {
   h.on_weak_clear = &gc_on_weak_clear;
   h.is_finalizable = &gc_is_finalizable;
   h.before_sweep = &gc_before_sweep;
+  h.on_collection_end = &gc_on_collection_end;
   vm.gc.heap->set_hooks(h);
 }
 
@@ -1793,7 +1799,9 @@ void gc_minor(VM& vm) {
   if (!g.del_str && !g.oom_pending) g.del_str = pyl_str_c(vm, "__del__");
   // Phase 2：Immix 复制式年轻代恢复搬迁；MoveFreeze/嵌套执行（原生回调重入）仍禁搬。
   const bool no_move = (g.move_freeze != 0) || (g.exec_depth > 1);
-  if (g.heap->collect_minor(false, no_move)) gc_bump_addr_epoch(vm);
+  // 地址键代际推进入 Heap::on_collection_end 钩子（清扫/搬迁完成后、终结器 drain 之前），
+  // 失败/抛错路径也不会跳过（审计-16 C3）。
+  (void)g.heap->collect_minor(false, no_move);
   gc_sync_stats(vm);
   // 增长基线随每次回收刷新（旧口径：grows 判据比较"上次回收后的存活量"）。
   g.live_bytes_last_major = g.total_bytes;
@@ -1823,7 +1831,7 @@ void gc_full(VM& vm) {
   if (g.heap->phase() == mm::Heap::Phase::Idle) g.heap->start_major(no_move);
   while (g.heap->major_step(SIZE_MAX)) {
   }
-  gc_bump_addr_epoch(vm);
+  // 地址键代际已由 Heap 收尾钩子推进（清扫完成即推进，终结器异常也不会漏；审计-16 C3）。
   g.oom_pending = 0;
   gc_note_major_end(vm);
   gc_drain_weak_callbacks(vm);
@@ -1855,14 +1863,16 @@ void gc_check(VM& vm) {
 
   if (h.major_active()) {
     const mm::Heap::Phase p0 = h.phase();
-    if (!h.major_step(gc_major_budget(g))) {
+    const bool more = h.major_step(gc_major_budget(g));
+    if (!more) {
       gc_note_major_end(vm);
       gc_pool_sweep(vm);  // 增量 major 收尾同样归还整类空闲 payload slab
       gc_shrink_suspended_stacks(vm);
     }
     // Propagate/Atomic 不搬移、不释放；只有 Sweep（可能释放老对象、地址被复用）
-    // 才需要让地址键 IC 整批失效。少做无效的 IC 清空。
-    if (p0 == mm::Heap::Phase::MajorSweep) gc_bump_addr_epoch(vm);
+    // 才需要让地址键 IC 整批失效。周期收尾那次由 Heap::on_collection_end 钩子推进
+    // （早于 drain_finalizers）；mid-sweep 每步仍在此推进，避免释放地址被复用。
+    if (p0 == mm::Heap::Phase::MajorSweep && more) gc_bump_addr_epoch(vm);
     g.heap->reset_step_debt();
     gc_sync_stats(vm);
     gc_drain_weak_callbacks(vm);
@@ -1903,16 +1913,16 @@ void gc_check(VM& vm) {
     // Phase 2：启动增量 major（入口先做一轮 STW full-minor 收口 young），随后按
     // 分配债预算在安全点分步推进；major 期间新分配强制进老年代（内核保证）。
     const bool no_move = (g.move_freeze != 0) || (g.exec_depth > 1);
-    h.start_major(no_move);
-    gc_bump_addr_epoch(vm);  // start_major 的 STW minor 可能搬移/释放对象
+    h.start_major(no_move);  // 内部 full-minor 的地址代际推进由 on_collection_end 钩子负责
     if (h.major_active()) {
       const mm::Heap::Phase p0 = h.phase();
-      if (!h.major_step(gc_major_budget(g))) {
+      const bool more = h.major_step(gc_major_budget(g));
+      if (!more) {
         gc_note_major_end(vm);
         gc_pool_sweep(vm);
         gc_shrink_suspended_stacks(vm);
       }
-      if (p0 == mm::Heap::Phase::MajorSweep) gc_bump_addr_epoch(vm);
+      if (p0 == mm::Heap::Phase::MajorSweep && more) gc_bump_addr_epoch(vm);
       h.reset_step_debt();
     }
     g.minor_since_major = 0;
@@ -1978,10 +1988,13 @@ void gc_barrier_slow(VM& vm, GCObject* holder, GCObject*) {
   if (vm.gc.heap) vm.gc.heap->write_barrier_holder(holder);
 }
 
-// v5 插件 barrier 槽：插件把脚本值写入 self 后调用。增量 major 期间把新值置灰。
+// v5 插件 barrier 槽：插件把脚本值写入 self 后调用。增量 major 标记期把新值置灰；
+// 清扫期已过标记阶段，置灰既不会被传播又会跨轮残留旧灰（审计-16 C1），故仅标记期生效。
 void gc_barrier_value(VM& vm, Value v) {
   if (!v_is_ptr(v) || !vm.gc.heap) return;
-  if (vm.gc.heap->major_active()) vm.gc.heap->mark_object(v_ptr(v));
+  const mm::Heap::Phase p = vm.gc.heap->phase();
+  if (p == mm::Heap::Phase::MajorPropagate || p == mm::Heap::Phase::MajorAtomic)
+    vm.gc.heap->mark_object(v_ptr(v));
 }
 
 void gc_note_instance_finalizable(VM& vm, GCObject* o) {

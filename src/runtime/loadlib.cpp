@@ -244,6 +244,37 @@ static inline pyl_value hret(VM& vm, Value v) {
 static const char* x_str_data(pyl_vm*, pyl_value, size_t*);
 static const void* x_bytes_data(pyl_vm*, pyl_value, size_t*);
 
+// C ABI 槽边界：槽内可能调用会执行用户代码/抛 PylThrown 的内核原语（dict_get_str 的
+// generic 键哈希、dict_set、pyl_call、getiter/iternext 等）。对齐 x_pcall_kw 建立
+// jmp_buf + pyl_land_recover 落点，异常收口 VM 帧/根/暂停栈水位后再登记 pending，
+// 不得把半损坏状态留给后续槽调用（审计-16 C6）。
+struct AbiSlotGuard {
+  VM& vm;
+  jmp_buf jb;
+  jmp_buf* saved_recover;
+  Coroutine* co0;
+  CallInfo* ci0;
+  uint32_t top0, roots0, pause0, localpin0, mon_cb0;
+  bool active = true;
+  explicit AbiSlotGuard(VM& v)
+      : vm(v), saved_recover(v.recover), co0(v.co), ci0(v.co->ci),
+        top0(v.co->stack_top), roots0(v.co->roots_n), pause0(v.pause_n),
+        localpin0(v.local_pin_n), mon_cb0(v.mon ? v.mon->in_cb_mask : 0) {
+    vm.recover = &jb;
+  }
+  ~AbiSlotGuard() {
+    if (active) vm.recover = saved_recover;
+  }
+  AbiSlotGuard(const AbiSlotGuard&) = delete;
+  AbiSlotGuard& operator=(const AbiSlotGuard&) = delete;
+  void land() noexcept {
+    if (!active) return;
+    if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
+    pyl_land_recover(vm, &jb, saved_recover, co0, ci0, top0, roots0, pause0, localpin0);
+    active = false;
+  }
+};
+
 // —— 实参（仅在本函数/入口调用内有效；实参区在协程栈上有根）
 static pyl_value x_arg(pyl_vm* v, int i) {
   VM& vm = as_vm(v);
@@ -254,11 +285,13 @@ static int x_nargs(pyl_vm* v) { return as_vm(v).ext_nargs; }
 static pyl_value x_kwarg(pyl_vm* v, const char* name) {
   VM& vm = as_vm(v);
   if (!vm.ext_kw || !name) return PYL_UNDEF;
+  AbiSlotGuard guard(vm);
   try {
     Value out;
     if (dict_get_str(vm, vm.ext_kw, pyl_str_c(vm, name), &out)) return hret(vm, out);
     return PYL_UNDEF;
   } catch (...) {
+    guard.land();
     if (!vm.err_pending) abi_oom_pending(vm);
     return PYL_UNDEF;
   }
@@ -545,6 +578,7 @@ static pyl_value x_new_set(pyl_vm* v, const pyl_value* items, uint32_t n, int fr
     abi_slot_error(vm, EXC_VALUE, "new_set: null items");
     return PYL_UNDEF;
   }
+  AbiSlotGuard guard(vm);
   try {
     Value sv = v_ptrv(pyl_new_set(vm, frozen != 0));
     LocalPin lps(vm, sv);  // 元素入表可跑 __hash__/__eq__（重入分配 + GC）
@@ -558,7 +592,8 @@ static pyl_value x_new_set(pyl_vm* v, const pyl_value* items, uint32_t n, int fr
     }
     return api_ret(vm, sv);
   } catch (...) {
-    abi_oom_pending(vm);
+    guard.land();
+    if (!vm.err_pending) abi_oom_pending(vm);
     return PYL_UNDEF;
   }
 }
@@ -584,6 +619,7 @@ static pyl_value x_new_exception(pyl_vm* v, const char* module, const char* cls,
                                  const char* msg, int* err) {
   VM& vm = as_vm(v);
   if (err) *err = 0;
+  AbiSlotGuard guard(vm);
   try {
     Value c;
     if (!ext_lookup_exc(vm, module, cls, &c)) {
@@ -594,7 +630,8 @@ static pyl_value x_new_exception(pyl_vm* v, const char* module, const char* cls,
     Value args[1] = {v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false))};
     return api_ret(vm, pyl_call(vm, c, args, 1));  // 异常类 __init__ 的错误直接上抛
   } catch (...) {
-    // C ABI 槽不得抛：保留脚本异常 pending；外来/OOM 转 MemoryError。
+    // C ABI 槽不得抛：收口 VM 状态后保留脚本异常 pending；外来/OOM 转 MemoryError。
+    guard.land();
     if (!vm.err_pending) abi_oom_pending(vm);
     if (err) *err = 1;
     return PYL_UNDEF;
@@ -792,6 +829,7 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
 static pyl_value x_kwargs(pyl_vm* v) {
   VM& vm = as_vm(v);
   if (!vm.ext_kw) return PYL_NONE;
+  AbiSlotGuard guard(vm);
   try {
     Value outv = v_ptrv(pyl_new_dict(vm));
     LocalPin lpout(vm, outv);
@@ -808,6 +846,7 @@ static pyl_value x_kwargs(pyl_vm* v) {
     }
     return api_ret(vm, outv);
   } catch (...) {
+    guard.land();
     if (!vm.err_pending) abi_oom_pending(vm);
     return PYL_UNDEF;
   }
@@ -924,13 +963,15 @@ static int x_dict_set(pyl_vm* v, pyl_value d, pyl_value k, pyl_value val) {
     return -1;
   }
   // 插件实参可能仅存插件 C 局部：d/k/val 跨 dict_set 内部的重入（实例键 __hash__/__eq__）保活——内核原语不承诺替调用方保活实参，这里必须留根
+  AbiSlotGuard guard(vm);
   try {
     PinGuard p1(vm, dv);
     PinGuard p2(vm, kv);
     PinGuard p3(vm, vv);
     dict_set(vm, (Dict*)v_ptr(dv), kv, vv);
   } catch (...) {
-    abi_oom_pending(vm);
+    guard.land();
+    if (!vm.err_pending) abi_oom_pending(vm);
     return -1;
   }
   return 0;
@@ -1208,6 +1249,7 @@ static pyl_value x_raise_exception(pyl_vm* v, const char* module, const char* cl
                                    const char* msg) {
   VM& vm = as_vm(v);
   if (!msg) msg = "";
+  AbiSlotGuard guard(vm);
   try {
     Value c;
     if (!ext_lookup_exc(vm, module, cls, &c)) {  // 查找失败回落 RuntimeError(msg)
@@ -1218,7 +1260,8 @@ static pyl_value x_raise_exception(pyl_vm* v, const char* module, const char* cl
     Value inst = pyl_call(vm, c, args, 1);
     pyl_set_pending_error(vm, inst);
   } catch (...) {
-    abi_oom_pending(vm);
+    guard.land();
+    if (!vm.err_pending) abi_oom_pending(vm);
   }
   return PYL_UNDEF;
 }
