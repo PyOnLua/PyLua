@@ -5,7 +5,8 @@
 #   + 嵌入示例门禁（examples/*.cpp 编译运行）
 # 用法：./build.sh [release|debug|apicheck|trace|check|mm|mm-apicheck] [embed]（embed = 内嵌标准库，见下方「内嵌标准库」段）
 # 依赖：yyjson 0.13.0 + miniz 3.1.2 + libmpdec 2.5.1（vendored，构建期校验；见 third_party/*/README.md）
-# 可选：MIMALLOC=1 编 mimalloc 3.7.2 为独立覆盖库并链接（全进程 malloc/free + C++ new/delete）
+# 分配器：release 默认编 mimalloc 3.7.2 为独立覆盖库并链接（全进程 malloc/free + C++ new/delete）；
+# MIMALLOC=0 关闭，其它档位默认关闭、MIMALLOC=1 可显式开启
 # 可选：PIL=all 强制重生成全部 .pil；PIL=_ctypes,testext 只强制点名目标（逗号分隔、无空格）。
 #       默认增量：已存在的 .pil 直接跳过（不比较时间戳）——改了 src/ext/ 或 ABI 头后须点名重建
 # （libuv 曾于 v0.7 引入、v0.8.1 移除——asyncio 为纯脚本无栈实现，无外部 I/O 依赖）
@@ -21,10 +22,13 @@ CXX="${CXX:-g++}"
 CC_="${CC:-gcc}"
 MODE="${1:-release}"   # release | debug | apicheck | trace | check | mm | mm-apicheck
 EMBED="${2:-}"         # embed = 内嵌标准库；缺省空 = 纯文件装载（缺省形态）
-MIMALLOC="${MIMALLOC:-0}"  # 1 = 启用 mimalloc 3.7.2 全进程分配器覆盖（third_party/mimalloc）
+# release 默认启用 mimalloc；显式 MIMALLOC=0/1 覆盖默认；其它档位默认 0
+if [ -z "${MIMALLOC:-}" ]; then
+  if [ "$MODE" = "release" ]; then MIMALLOC=1; else MIMALLOC=0; fi
+fi  # 1 = 启用 mimalloc 3.7.2 全进程分配器覆盖（third_party/mimalloc）
 case "$MIMALLOC" in
   0|1) ;;
-  *) echo "usage: MIMALLOC=0|1 ./build.sh [release|debug|apicheck|trace|check|mm|mm-apicheck] [embed]" >&2; exit 1 ;;
+  *) echo "usage: MIMALLOC=0|1 ./build.sh [release|debug|apicheck|trace|check|mm|mm-apicheck] [embed]（release 默认 1，其它默认 0）" >&2; exit 1 ;;
 esac
 case "$MODE" in
   release|debug|apicheck|trace|check|mm|mm-apicheck) ;;
