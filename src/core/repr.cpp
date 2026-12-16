@@ -465,11 +465,20 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       return mon_frame_repr(vm, (FrameObj*)o);
     case T_REGEX: {
       Regex* re = (Regex*)o;
-      // pattern 为 Value——repr 恒 str 形态（bytes 取其字节）
-      if (v_is_ptr(re->pattern) && v_ptr(re->pattern)->tt == T_STR)
-        return pyl_str_fmt(vm, "re.compile('%s')", ((Str*)v_ptr(re->pattern))->data);
-      return pyl_str_fmt(vm, "re.compile(b'%.*s')",
-                         v_bl_len(re->pattern), (const char*)v_bl_data(re->pattern));
+      // pattern 为 Value——按 repr 规则转义（避免裸拷贝引号/控制字符/非法 UTF-8；M10）
+      StrBuf sb;
+      sb.init();
+      SbGuard sbg(vm, sb);
+      sb.put(vm, "re.compile(", 11);
+      if (v_is_ptr(re->pattern) && v_ptr(re->pattern)->tt == T_STR) {
+        Str* es = str_escape(vm, (Str*)v_ptr(re->pattern));
+        sb.put(vm, es->data, es->len);
+      } else {
+        Str* es = bytes_escape(vm, (const uint8_t*)v_bl_data(re->pattern), v_bl_len(re->pattern));
+        sb.put(vm, es->data, es->len);
+      }
+      sb.putc1(vm, ')');
+      return sb.finish(vm, false);
     }
     case T_CHANNEL:
       return pyl_str_fmt(vm, "<Channel id=%d>", ((Channel*)o)->cid);
@@ -485,9 +494,12 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       PluginObj* po = (PluginObj*)o;
       const pyl_obj_hooks* hk = po->hooks;
       if (hk && PYL_OBJ_HAS(hk, repr) && hk->repr) {  // v5：插件 repr 钩子
+        PinGuard ppo(vm, v);  // 钩子可重入 GC/搬迁，后读 hooks/type 须用根槽（M10）
         int err = 0;
         Value r = pyl_ext_hook_repr(vm, po, &err);
         if (!err && v_is_ptr(r) && v_ptr(r)->tt == T_STR) return (Str*)v_ptr(r);
+        po = (PluginObj*)v_ptr(ppo.get());
+        hk = po->hooks;
       }
       const char* tn = hk && hk->type_name ? hk->type_name
                         : (po->type && po->type->name ? po->type->name->data : "plugin");
@@ -506,9 +518,23 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
         if (s1 < s0) s1 = s0;
         if ((uint32_t)s1 > slen) s1 = (int32_t)slen;
       }
-      return pyl_str_fmt(vm, "<re.Match object; span=(%d, %d), match='%.*s'>",
-                         m->spans[0], m->spans[1],
-                         p ? (int)(s1 - s0) : 0, p ? p + s0 : "");
+      // 匹配片段按 repr 规则转义（str 非法字节/bytes 非 ASCII 均安全，不破坏 Str 不变量；M10）
+      StrBuf sb;
+      sb.init();
+      SbGuard sbg(vm, sb);
+      sb.printfmt(vm, "<re.Match object; span=(%d, %d), match=", m->spans[0], m->spans[1]);
+      if (!p || s1 <= s0) {
+        sb.put(vm, is_bl ? "b''" : "''", is_bl ? 3 : 2);
+      } else if (is_bl) {
+        Str* es = bytes_escape(vm, (const uint8_t*)(p + s0), (uint32_t)(s1 - s0));
+        sb.put(vm, es->data, es->len);
+      } else {
+        Str* raw = pyl_str_new(vm, p + s0, (uint32_t)(s1 - s0), false);
+        Str* es = str_escape(vm, raw);
+        sb.put(vm, es->data, es->len);
+      }
+      sb.putc1(vm, '>');
+      return sb.finish(vm, false);
     }
     case T_SET: {
       GCObject* o0 = v_ptr(v);

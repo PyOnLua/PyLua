@@ -43,7 +43,8 @@ typedef struct x509_verify_param_st X509_VERIFY_PARAM;
 #define SSL_ERROR_WANT_WRITE 3
 #define SSL_ERROR_SYSCALL 5
 #define SSL_ERROR_ZERO_RETURN 6
-#define SSL_ERROR_EOF 8
+// OpenSSL 3 中 8 = SSL_ERROR_WANT_ACCEPT（不是 EOF；L11 修正宏冲突）
+#define SSL_ERROR_WANT_ACCEPT 8
 
 #define SSL_VERIFY_NONE 0
 #define SSL_VERIFY_PEER 1
@@ -312,6 +313,7 @@ static pyl_value pair_msg(const pyl_ApiV1* api, pyl_vm* vm, int ok) {
   const char* msg = g.ok ? "" : g.err;
   api->list_push(vm, l, api->new_int(vm, ok));
   api->list_push(vm, l, api->new_str(vm, msg, strlen(msg)));
+  if (g.ERR_clear_error) g.ERR_clear_error();  // 不遗留 OpenSSL 错误队列（M22）
   return l;
 }
 
@@ -634,7 +636,12 @@ static pyl_value ssl_get_peer_cert(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab
       if (der) {
         CertDerFail f;
         pyl_value b;
-        g.i2d_X509(x, &p);
+        int n2 = g.i2d_X509(x, &p);
+        if (n2 != len) {  // 第二次编码失败/长度变化：不得返回未初始化堆内存（M22）
+          free(der);
+          g.X509_free(x);
+          return pair(api, vm, PYL_NONE, 1);
+        }
         f.der = der;
         f.x = x;
         b = new_bytes_protected(api, vm, der, (size_t)len, cert_der_fail, &f);
@@ -873,9 +880,16 @@ static pyl_value ctx_set_ciphers(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   }
   if (!g.ok) return pair_msg(api, vm, 0);
   g.ERR_clear_error();
-  ok = g.SSL_CTX_set_cipher_list(((CtxObj*)user)->ctx, buf) == 1;
-  if (ok && g.SSL_CTX_set_ciphersuites)
-    g.SSL_CTX_set_ciphersuites(((CtxObj*)user)->ctx, buf);
+  // TLS 1.3 套件只能经 set_ciphersuites 设置；纯 TLS1.3 套件串时 set_cipher_list 会失败，
+  // 旧实现因此把合法配置当失败并遗留错误队列（M22）
+  {
+    int ok12 = g.SSL_CTX_set_cipher_list(((CtxObj*)user)->ctx, buf) == 1;
+    int ok13 = 0;
+    if (g.SSL_CTX_set_ciphersuites)
+      ok13 = g.SSL_CTX_set_ciphersuites(((CtxObj*)user)->ctx, buf) == 1;
+    ok = ok12 || ok13;
+    g.ERR_clear_error();
+  }
   return pair_msg(api, vm, ok);
 }
 

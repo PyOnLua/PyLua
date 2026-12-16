@@ -76,6 +76,13 @@ static int last_err(void) { return errno; }
 #endif
 
 static sock_t as_sock(int64_t fd) { return (sock_t)(intptr_t)fd; }
+static int sock_einval(void) {
+#ifdef _WIN32
+  return WSAEINVAL;
+#else
+  return EINVAL;
+#endif
+}
 
 // ---- fd → family 登记表 ----
 // Windows 上对未 bind 的 socket 调 getsockname 不可靠（可能失败 → 误判 AF_INET），
@@ -174,7 +181,10 @@ static int copy_text(const pyl_ApiV1* api, pyl_vm* vm, int i, char* out, size_t 
   if (t == PYL_T_STR) p = api->str_data(vm, v, &n);
   else if (t == PYL_T_BYTES) p = (const char*)api->bytes_data(vm, v, &n);
   else return -1;
-  if (!p) return -1;
+  if (!p) {  // 空 bytes/bytearray 的指针可为 NULL（M23）
+    if (n > 0) return -1;
+    p = "";
+  }
   if (n >= cap || memchr(p, 0, n)) return -1;  // 内嵌 NUL 拒绝（避免 C 串截断别名）
   memcpy(out, p, n);
   out[n] = '\0';
@@ -493,10 +503,18 @@ static pyl_value f_send(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
   }
   fd = req_int(api, vm, 0);
   if (SOCK_PENDING()) return PYL_UNDEF;
-  p = (const char*)api->bytes_data(vm, api->arg(vm, 1), &n);
-  if (!p) {
-    api->raise(vm, "_socket.send expects bytes");
-    return PYL_UNDEF;
+  {
+    pyl_value dv = api->arg(vm, 1);
+    if (api->type(vm, dv) != PYL_T_BYTES) {
+      api->raise(vm, "_socket.send expects bytes");
+      return PYL_UNDEF;
+    }
+    p = (const char*)api->bytes_data(vm, dv, &n);
+    if (!p && n > 0) {
+      api->raise(vm, "_socket.send expects bytes");
+      return PYL_UNDEF;
+    }
+    if (!p) p = "";
   }
 #ifdef _WIN32
   sent = send(as_sock(fd), p, n > (size_t)INT_MAX ? INT_MAX : (int)n, 0);
@@ -567,10 +585,18 @@ static pyl_value f_sendto(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nar
   }
   fd = req_int(api, vm, 0);
   if (SOCK_PENDING()) return PYL_UNDEF;
-  p = (const char*)api->bytes_data(vm, api->arg(vm, 1), &n);
-  if (!p) {
-    api->raise(vm, "_socket.sendto expects bytes");
-    return PYL_UNDEF;
+  {
+    pyl_value dv = api->arg(vm, 1);
+    if (api->type(vm, dv) != PYL_T_BYTES) {
+      api->raise(vm, "_socket.sendto expects bytes");
+      return PYL_UNDEF;
+    }
+    p = (const char*)api->bytes_data(vm, dv, &n);
+    if (!p && n > 0) {
+      api->raise(vm, "_socket.sendto expects bytes");
+      return PYL_UNDEF;
+    }
+    if (!p) p = "";
   }
   if (copy_text(api, vm, 2, host, sizeof host) < 0) {
     api->raise(vm, "_socket: bad host");
@@ -711,10 +737,11 @@ static pyl_value f_setsockopt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   if (api->type(vm, api->arg(vm, 3)) == PYL_T_BYTES) {
     size_t n = 0;
     const char* p = (const char*)api->bytes_data(vm, api->arg(vm, 3), &n);
-    if (!p) {
+    if (!p && n > 0) {
       api->raise(vm, "_socket.setsockopt: bad value");
       return PYL_UNDEF;
     }
+    if (!p) p = "";
     if (setsockopt(as_sock(fd), (int)level, (int)opt, p, (socklen_t)n) != 0)
       return pair2(api, vm, PYL_NONE, last_err());
   } else {
@@ -863,7 +890,7 @@ static pyl_value f_getaddrinfo(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
   hints.ai_flags = (int)flags;
   {
     int rc = getaddrinfo(host[0] ? host : NULL, port[0] ? port : NULL, &hints, &res);
-    if (rc != 0 || !res) return pair2(api, vm, PYL_NONE, rc ? rc : EINVAL);
+    if (rc != 0 || !res) return pair2(api, vm, PYL_NONE, rc ? rc : sock_einval());
   }
   {
     GaiReq r;
@@ -910,12 +937,15 @@ static pyl_value f_gethostbyname(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   hints.ai_socktype = SOCK_STREAM;
   {
     int rc = getaddrinfo(host, NULL, &hints, &res);
-    if (rc != 0 || !res) return pair2(api, vm, PYL_NONE, rc ? rc : EINVAL);
+    if (rc != 0 || !res) return pair2(api, vm, PYL_NONE, rc ? rc : sock_einval());
   }
-  if (getnameinfo(res->ai_addr, res->ai_addrlen, num, (PYL_GNI_LEN_T)sizeof num, NULL, 0,
-                  NI_NUMERICHOST) != 0) {
-    freeaddrinfo(res);
-    return pair2(api, vm, PYL_NONE, last_err());
+  {
+    int grc = getnameinfo(res->ai_addr, res->ai_addrlen, num, (PYL_GNI_LEN_T)sizeof num, NULL, 0,
+                          NI_NUMERICHOST);
+    if (grc != 0) {
+      freeaddrinfo(res);
+      return pair2(api, vm, PYL_NONE, grc);  // 不得丢弃 getnameinfo 的 EAI_* 返回码（M25）
+    }
   }
   freeaddrinfo(res);
   return pair2(api, vm, api->new_str(vm, num, strlen(num)), 0);
@@ -940,7 +970,7 @@ static pyl_value f_gethostbyaddr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   hints.ai_flags = AI_NUMERICHOST;
   {
     int rc = getaddrinfo(addr, NULL, &hints, &res);
-    if (rc != 0 || !res) return pair2(api, vm, PYL_NONE, rc ? rc : EINVAL);
+    if (rc != 0 || !res) return pair2(api, vm, PYL_NONE, rc ? rc : sock_einval());
   }
   {
     int grc = getnameinfo(res->ai_addr, res->ai_addrlen, name,
@@ -1005,10 +1035,18 @@ static pyl_value f_inet_ntop(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   }
   family = req_int(api, vm, 0);
   if (SOCK_PENDING()) return PYL_UNDEF;
-  p = api->bytes_data(vm, api->arg(vm, 1), &n);
-  if (!p) {
-    api->raise(vm, "_socket.inet_ntop expects bytes");
-    return PYL_UNDEF;
+  {
+    pyl_value dv = api->arg(vm, 1);
+    if (api->type(vm, dv) != PYL_T_BYTES) {
+      api->raise(vm, "_socket.inet_ntop expects bytes");
+      return PYL_UNDEF;
+    }
+    p = api->bytes_data(vm, dv, &n);
+    if (!p && n > 0) {
+      api->raise(vm, "_socket.inet_ntop expects bytes");
+      return PYL_UNDEF;
+    }
+    if (!p) p = "";
   }
   // inet_ntop 按地址族固定读 4/16 字节：长度不足会越界读堆
   if (family == AF_INET) {
@@ -1187,7 +1225,14 @@ static pyl_value f_error_string(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
   if (e < 0) {
     snprintf(buf, sizeof buf, "%s", gai_strerror((int)e));
   } else {
-    snprintf(buf, sizeof buf, "%s", strerror((int)e));
+    // 线程安全 strerror_r（M23：全局 strerror 返回静态缓冲）
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+    const char* m = strerror_r((int)e, buf, sizeof buf);
+    if (m && m != buf) snprintf(buf, sizeof buf, "%s", m);
+#else
+    if (strerror_r((int)e, buf, sizeof buf) != 0)
+      snprintf(buf, sizeof buf, "Unknown error %lld", (long long)e);
+#endif
   }
 #endif
   return api->new_str(vm, buf, strlen(buf));

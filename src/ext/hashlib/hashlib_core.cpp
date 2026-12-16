@@ -310,6 +310,17 @@ static pyl_value f_pbkdf2_hmac(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   const unsigned char* salt = (const unsigned char*)saltp;
   unsigned char kbuf[128], ipad[128], opad[128];
   unsigned char idig[64], udig[64], tdig[64], counter[4];
+  // 敏感中间量（密钥/派生密钥/IPAD/OPAD）作用域结束或异常展开时清零（M22）
+  struct WipeBuf {
+    void* p;
+    size_t n;
+    ~WipeBuf() {
+      volatile unsigned char* vp = (volatile unsigned char*)p;
+      while (n--) *vp++ = 0;
+    }
+  } w_kbuf{kbuf, sizeof kbuf}, w_ipad{ipad, sizeof ipad}, w_opad{opad, sizeof opad},
+    w_idig{idig, sizeof idig}, w_udig{udig, sizeof udig}, w_tdig{tdig, sizeof tdig},
+    w_counter{counter, sizeof counter};
   int blk = ALG_BLOCK_SIZE[alg];
   int hlen = ALG_DIGEST_SIZE[alg];
   HashObj inner_base, outer_base;
@@ -341,6 +352,7 @@ static pyl_value f_pbkdf2_hmac(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   size_t need = (size_t)dklen;
   unsigned char* outbuf = (unsigned char*)malloc(need);
   if (!outbuf) EXT_FAIL(api, vm, "_hashlib: out of memory");
+  WipeBuf w_out{outbuf, need};
   size_t produced = 0;
   uint64_t block_index = 1;
   while (produced < need) {
@@ -373,6 +385,12 @@ static pyl_value f_pbkdf2_hmac(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     block_index++;
   }
   pyl_value res = api->new_bytes(vm, outbuf, need);
+  {
+    volatile unsigned char* vp = (volatile unsigned char*)outbuf;
+    for (size_t k = 0; k < need; k++) vp[k] = 0;
+  }
+  w_out.p = outbuf = NULL;
+  w_out.n = 0;
   free(outbuf);
   return res;
 } catch (const ExtFail&) {

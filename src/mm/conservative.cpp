@@ -168,8 +168,12 @@ void conservative_pin_range(Heap& heap, void* lo, void* hi) noexcept {
   cur = (cur + align - 1u) & ~(align - 1u);
 
   for (; cur + align <= end; cur += align) {
+    // no_sanitize_address 下避免调用 libc memcpy：ASan 拦截器会把对未知栈区的
+    // 直接访问误报为 stack-buffer-overflow；逐字节 volatile 读取保持原语义。
     uintptr_t word = 0;
-    std::memcpy(&word, reinterpret_cast<const void*>(cur), sizeof(word));
+    const volatile unsigned char* p = reinterpret_cast<const volatile unsigned char*>(cur);
+    for (size_t b = 0; b < sizeof(word); ++b)
+      word |= static_cast<uintptr_t>(p[b]) << (8u * b);
     if (word != 0) (void)heap.try_pin_conservative(word);
   }
 }

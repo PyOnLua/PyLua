@@ -216,10 +216,18 @@ static Value mm_factorial(VM& vm, uint32_t args_base, int nargs, Dict*) {
 static Value mm_hypot(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // 先按最大绝对值缩放再平方求和：朴素的 d*d 在 1e200 时先溢出为 inf。
   double mx = 0;
+  double nan_v = 0.0;
+  bool has_nan = false;
   for (int i = 0; i < nargs; i++) {
-    double d = fabs(argd(vm, args_base, i));
+    double raw = argd(vm, args_base, i);
+    if (raw != raw) {
+      has_nan = true;
+      nan_v = raw;
+    }
+    double d = fabs(raw);
     if (d > mx) mx = d;
   }
+  if (has_nan && mx != HUGE_VAL) return v_dblv(nan_v);  // 任一参数 NaN → NaN；inf 优先（M16）
   if (mx == 0.0) return v_dblv(0.0);
   if (mx == HUGE_VAL) return v_dblv(HUGE_VAL);
   double s = 0;
@@ -2934,9 +2942,13 @@ static void tm_from_seq(VM& vm, Value v, struct tm* t) {
     if (a[i] < (int64_t)INT_MIN || a[i] > (int64_t)INT_MAX)
       pyl_error(vm, EXC_OVERFLOW, "time field out of range");
   if (a[0] < (int64_t)INT_MIN + 1900) pyl_error(vm, EXC_OVERFLOW, "year out of range");
+  if (a[1] < (int64_t)INT_MIN + 1) pyl_error(vm, EXC_OVERFLOW, "month out of range");
+  if (n >= 8 && a[7] < (int64_t)INT_MIN + 1)
+    pyl_error(vm, EXC_OVERFLOW, "day of year out of range");
   memset(t, 0, sizeof(*t));
-  t->tm_year = (int)a[0] - 1900;
-  t->tm_mon = (int)a[1] - 1;
+  // 全部在 int64 中完成再收窄：避免 INT_MIN - 1 等有符号溢出 UB（M16）
+  t->tm_year = (int)(a[0] - 1900);
+  t->tm_mon = (int)(a[1] - 1);
   t->tm_mday = (int)a[2];
   t->tm_hour = (int)a[3];
   t->tm_min = (int)a[4];
@@ -2950,7 +2962,7 @@ static void tm_from_seq(VM& vm, Value v, struct tm* t) {
   } else {
     t->tm_wday = 0;  // 缺省：C 周日（与 memset 等价，显式写出）
   }
-  if (n >= 8) t->tm_yday = (int)a[7] - 1;
+  if (n >= 8) t->tm_yday = (int)(a[7] - 1);
   t->tm_isdst = n >= 9 ? (int)a[8] : -1;  // 缺省 DST 未知 → libc 按本地规则判定
 }
 // CPython timemodule.c checktm 同型：strftime 前校验各字段。CRT 会按这些下标直接索引

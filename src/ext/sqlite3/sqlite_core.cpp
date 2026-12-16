@@ -800,23 +800,31 @@ static int bind_all(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value params)
 
 // ---------------------------------------------------------------- SQL 文本工具
 
-static int tail_has_sql(const char* s) {
-  while (s && *s) {
-    unsigned char c = (unsigned char)*s;
+// 按显式长度扫描（SQL 文本可含嵌入 NUL；str_data 不保证 NUL 结尾；M20）
+static const char* sql_find2(const char* s, size_t n, const char* pat) {
+  if (n < 2) return NULL;
+  for (size_t i = 0; i + 2 <= n; i++)
+    if (s[i] == pat[0] && s[i + 1] == pat[1]) return s + i;
+  return NULL;
+}
+static int tail_has_sql(const char* s, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    unsigned char c = (unsigned char)s[i];
     if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
-      s++;
+      i++;
       continue;
     }
-    if (s[0] == '-' && s[1] == '-') {
-      const char* nl = strchr(s, '\n');
+    if (c == '-' && i + 1 < n && s[i + 1] == '-') {
+      const char* nl = (const char*)memchr(s + i + 2, '\n', n - (i + 2));
       if (!nl) return 0;
-      s = nl + 1;
+      i = (size_t)(nl - s) + 1;
       continue;
     }
-    if (s[0] == '/' && s[1] == '*') {
-      const char* end = strstr(s + 2, "*/");
+    if (c == '/' && i + 1 < n && s[i + 1] == '*') {
+      const char* end = sql_find2(s + i + 2, n - (i + 2), "*/");
       if (!end) return 0;
-      s = end + 2;
+      i = (size_t)(end - s) + 2;
       continue;
     }
     return 1;
@@ -832,46 +840,47 @@ static int is_alnum_(unsigned char c) {
   return is_alpha_(c) || (c >= '0' && c <= '9');
 }
 
-static int kw_at(const char* s, const char* kw) {
+static int kw_at_n(const char* s, size_t n, const char* kw) {
   size_t i;
   for (i = 0; kw[i]; i++) {
+    if (i >= n) return 0;
     unsigned char a = (unsigned char)s[i];
     unsigned char b = (unsigned char)kw[i];
     if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + 32);
     if (a != b) return 0;
   }
-  return !is_alnum_((unsigned char)s[i]);
+  return i >= n || !is_alnum_((unsigned char)s[i]);
 }
 
 // 设计 §5.4：按 CPython 3.15.2 同款判定（Modules/_sqlite/statement.c 的 lstrip_sql +
 // 首关键字 INSERT/UPDATE/DELETE/REPLACE）。注意基线不用 stmt_readonly：WITH…INSERT
 // 在 CPython 里也是 rowcount=-1 且不开隐式事务（3.15.2 实测）。
-static int sql_is_dml(const char* s) {
-  while (s && *s) {
-    unsigned char c = (unsigned char)*s;
+static int sql_is_dml(const char* s, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    unsigned char c = (unsigned char)s[i];
     if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
-      s++;
+      i++;
       continue;
     }
-    if (s[0] == '-' && s[1] == '-') {
-      const char* nl = strchr(s, '\n');
+    if (c == '-' && i + 1 < n && s[i + 1] == '-') {
+      const char* nl = (const char*)memchr(s + i + 2, '\n', n - (i + 2));
       if (!nl) return 0;
-      s = nl + 1;
+      i = (size_t)(nl - s) + 1;
       continue;
     }
-    if (s[0] == '/' && s[1] == '*') {
-      const char* end = strstr(s + 2, "*/");
+    if (c == '/' && i + 1 < n && s[i + 1] == '*') {
+      const char* end = sql_find2(s + i + 2, n - (i + 2), "*/");
       if (!end) return 0;
-      s = end + 2;
+      i = (size_t)(end - s) + 2;
       continue;
     }
-    if (s[0] == '(') {  // 极少数以括号开头的语句：不判 DML
-      return 0;
-    }
+    if (c == '(') return 0;  // 极少数以括号开头的语句：不判 DML
     break;
   }
-  if (!s) return 0;
-  return kw_at(s, "insert") || kw_at(s, "update") || kw_at(s, "delete") || kw_at(s, "replace");
+  if (i >= n) return 0;
+  return kw_at_n(s + i, n - i, "insert") || kw_at_n(s + i, n - i, "update") ||
+         kw_at_n(s + i, n - i, "delete") || kw_at_n(s + i, n - i, "replace");
 }
 
 // 执行一条（或多条）完整 SQL：BEGIN/COMMIT/ROLLBACK/DDL/executescript 用
@@ -888,8 +897,9 @@ static int exec_sql(sqlite3* db, const char* sql, int nbytes) {
       return rc;
     }
     if (st) {
-      rc = g.step(st);
-      if (rc == SQL_ROW || rc == SQL_DONE) rc = SQL_OK;
+      // 多行语句须消费到 DONE，不能只 step 一次（M20）
+      do { rc = g.step(st); } while (rc == SQL_ROW);
+      if (rc == SQL_DONE) rc = SQL_OK;
       g.finalize(st);
       if (rc != SQL_OK) return rc;
     }
@@ -943,7 +953,8 @@ static pyl_value make_row(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu) {
         v = PYL_NONE;
         break;
     }
-    api->list_push(vm, row, v);
+    if (api->pending(vm) || v == PYL_UNDEF) return PYL_UNDEF;
+    if (api->list_push(vm, row, v) != 0 || api->pending(vm)) return PYL_UNDEF;
   }
   return row;
 }
@@ -967,6 +978,7 @@ static int step_into_row(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value* o
   }
   if (rc == SQL_ROW) {
     *out = make_row(api, vm, cu);
+    if (api->pending(vm) || *out == PYL_UNDEF) return -2;
     return 1;
   }
   if (rc == SQL_DONE) {
@@ -1034,7 +1046,7 @@ static pyl_value cur_execute(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
     raise_sqlite(api, vm, cu->conn, rc);
     return PYL_UNDEF;
   }
-  if (tail && tail_has_sql(tail)) {
+  if (tail && tail < sql + sqllen && tail_has_sql(tail, (size_t)(sql + sqllen - tail))) {
     if (st) g.finalize(st);
     raise_prog(api, vm, "You can only execute one statement at a time.");
     return PYL_UNDEF;
@@ -1048,7 +1060,7 @@ static pyl_value cur_execute(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
   cur_set_stmt(cu, st);
   sqlite3_stmt* st0 = cu->st;
   uint64_t gen0 = cu->st_gen;
-  cu->is_dml = sql_is_dml(sql);
+  cu->is_dml = sql_is_dml(sql, sqllen);
   cu->ncols = g.column_count(st);
 
   if (bind_all(api, vm, cu, params) < 0) return PYL_UNDEF;
@@ -1064,6 +1076,7 @@ static pyl_value cur_execute(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int 
     if (bsql && blen > 0 && g.get_autocommit(cu->conn->db) && (!dml || cu->is_dml)) {
       rc = exec_sql(cu->conn->db, bsql, (int)blen);
       if (rc != SQL_OK) {
+        if (cur_state_same(cu, st0, gen0)) cur_finalize_stmt(cu);  // 清掉已挂目标语句（M20）
         raise_sqlite(api, vm, cu->conn, rc);
         return PYL_UNDEF;
       }
@@ -1154,14 +1167,14 @@ static pyl_value cur_executemany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     raise_sqlite(api, vm, cu->conn, rc);
     return PYL_UNDEF;
   }
-  if (tail && tail_has_sql(tail)) {
+  if (tail && tail < sql + sqllen && tail_has_sql(tail, (size_t)(sql + sqllen - tail))) {
     if (st) g.finalize(st);
     raise_prog(api, vm, "You can only execute one statement at a time.");
     return PYL_UNDEF;
   }
   if (!st) return api->new_int(vm, 0);
   cur_set_stmt(cu, st);
-  cu->is_dml = sql_is_dml(sql);
+  cu->is_dml = sql_is_dml(sql, sqllen);
   cu->ncols = g.column_count(st);
   if (!cu->is_dml) {
     cur_finalize_stmt(cu);
@@ -1177,6 +1190,7 @@ static pyl_value cur_executemany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     if (bsql && blen > 0 && g.get_autocommit(cu->conn->db)) {
       rc = exec_sql(cu->conn->db, bsql, (int)blen);
       if (rc != SQL_OK) {
+        cur_finalize_stmt(cu);  // 清掉已挂目标语句（M20）
         raise_sqlite(api, vm, cu->conn, rc);
         return PYL_UNDEF;
       }
@@ -1262,7 +1276,7 @@ static pyl_value cur_fetchone(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
     int err_rc = 0;
     int r = step_into_row(api, vm, cu, &out, &err_rc);
     if (r < 0) {
-      if (api->pending(vm)) return PYL_UNDEF;
+      if (r == -2 || api->pending(vm)) return PYL_UNDEF;
       raise_sqlite(api, vm, cu->conn, err_rc);
       return PYL_UNDEF;
     }
@@ -1302,7 +1316,7 @@ static pyl_value cur_fetchmany(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
       }
       r = step_into_row(api, vm, cu, &row, &err_rc);
       if (r < 0) {
-        if (api->pending(vm)) return PYL_UNDEF;
+        if (r == -2 || api->pending(vm)) return PYL_UNDEF;
         raise_sqlite(api, vm, cu->conn, err_rc);
         return PYL_UNDEF;
       }
@@ -1348,7 +1362,7 @@ static pyl_value cur_fetchall(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
       }
       r = step_into_row(api, vm, cu, &row, &err_rc);
       if (r < 0) {
-        if (api->pending(vm)) return PYL_UNDEF;
+        if (r == -2 || api->pending(vm)) return PYL_UNDEF;
         raise_sqlite(api, vm, cu->conn, err_rc);
         return PYL_UNDEF;
       }
@@ -1658,13 +1672,23 @@ static int udf_arg_to_value(const pyl_ApiV1* api, pyl_vm* vm, sqlite3_value* v,
     case SQLV_TEXT: {
       const unsigned char* p = g.value_text(v);
       int n = g.value_bytes(v);
-      *out = api->new_str(vm, p ? (const char*)p : "", (size_t)(n < 0 ? 0 : n));
+      if (n < 0) n = 0;
+      if (!p && n > 0) {  // 不得以空串字面量配非零长度越界读（M20）
+        raise_builtin(api, vm, "MemoryError", "out of memory");
+        return -1;
+      }
+      *out = api->new_str(vm, p ? (const char*)p : "", (size_t)n);
       return 0;
     }
     case SQLV_BLOB: {
       const void* p = g.value_blob(v);
       int n = g.value_bytes(v);
-      *out = api->new_bytes(vm, p ? p : "", (size_t)(n < 0 ? 0 : n));
+      if (n < 0) n = 0;
+      if (!p && n > 0) {
+        raise_builtin(api, vm, "MemoryError", "out of memory");
+        return -1;
+      }
+      *out = api->new_bytes(vm, p ? p : "", (size_t)n);
       return 0;
     }
     case SQLV_NULL:
@@ -1741,8 +1765,7 @@ static void udf_call(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
     }
   }
   for (int i = 0; i < argc; i++) {
-    udf_arg_to_value(api, vm, argv[i], &args[i]);
-    if (api->pending(vm)) {
+    if (udf_arg_to_value(api, vm, argv[i], &args[i]) < 0 || api->pending(vm)) {
       if (args != small) free(args);
       api->temp_release(vm, mk);
       g.result_error(ctx, "out of memory", -1);

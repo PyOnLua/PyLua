@@ -645,8 +645,9 @@ struct SerDec {
     uint32_t ver = classes ? classes->version : 0;
     ClsEnt& e = cls_cache[h & 7];
     // classes 字典可在构造器/__setstate__ 重入中被改写：版本变化即失效重查（L11）
+    // 缓存键按字节内容匹配（不同实例的模块/限定名偏移不同也应命中；M13）
     if (e.cls != VAL_UNDEF && e.dict == classes && e.ver == ver &&
-        e.mlen == ml && e.qlen == ql && e.mat == mat && e.qat == qat &&
+        e.mlen == ml && e.qlen == ql &&
         memcmp(s + e.mat, s + mat, ml) == 0 && memcmp(s + e.qat, s + qat, ql) == 0)
       return e.cls;
     Value cls = find_class(classes, s + mat, ml, s + qat, ql);

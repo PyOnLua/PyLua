@@ -110,9 +110,12 @@ struct Parser {
       Node* s = parse_statement();
       if (!s) return nullptr;
       // from __future__ import annotations（PEP 563）：其后全模块的注解恒为源码串（见 ann_node）
+      // names 为 (name, alias) 成对布局：只认导入名本身，`import x as annotations` 不启用（L4）
       if (s->kind == NK_ImportFrom && s->str && str_eq(s->str, pyl_str_c(vm, "__future__"))) {
-        for (Str* fn : s->names)
+        for (size_t i = 0; i + 1 < s->names.size(); i += 2) {
+          Str* fn = s->names[i];
           if (fn && str_eq(fn, pyl_str_c(vm, "annotations"))) future_annotations = true;
+        }
       }
       m->kids.push_back(s);
     }
@@ -1555,7 +1558,15 @@ struct Parser {
   Node* parse_exprlist() {
     Node* first = parse_star_or_postfix_expr();
     if (!first) return nullptr;
-    if (!at_op(P_COMMA)) return first;
+    if (!at_op(P_COMMA)) {
+      // 裸星号表达式（return *x / a = *x / f"{*x}"）须拒绝（M8）；(*x,) / [*x] 等
+      // 元组/列表显示走 display 元素路径（unpack 标志），不受此限。
+      if (first->unpack) {  // 仅星号解包节点（NK_Comp.star 是生成器表达式标志，不在此列）
+        err = {first->line, "can't use starred expression here"};
+        return nullptr;
+      }
+      return first;
+    }
     Node* t = nd(NK_TupleE);
     t->kids.push_back(first);
     while (at_op(P_COMMA)) {

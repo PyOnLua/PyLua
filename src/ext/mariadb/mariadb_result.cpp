@@ -148,8 +148,8 @@ static pyl_value res_fetch_one(const pyl_ApiV1* api, pyl_vm* vm, MadbRes* r, int
   pyl_value out;
   *perr = PYL_NONE;
   if (r->conn->in_fetch || r->conn->active) {  // 行构造器重入 fetch_row：库行缓冲只到下一条 fetch 有效（会 UAF）
-    madb_raise_builtin(api, vm, "ProgrammingError",
-                       "fetch_row() is not allowed during an active connection operation");
+    madb_raise_db(api, vm, "ProgrammingError",
+                  "fetch_row() is not allowed during an active connection operation");
     return PYL_UNDEF;
   }
   MadbActiveGuard active(r->conn);
@@ -192,7 +192,7 @@ static pyl_value res_fetch_row(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
     // 直接 raise 的分支已登记 pending；此时 err 仍是 NONE，不能再 raise_value(None) 覆盖真实错误。
     if (!api->pending(vm)) {
       if (err != PYL_NONE) api->raise_value(vm, err);
-      else madb_raise_builtin(api, vm, "OperationalError", "fetch_row failed");
+      else madb_raise_db(api, vm, "OperationalError", "fetch_row failed");
     }
     return PYL_UNDEF;
   }
@@ -224,7 +224,7 @@ static pyl_value res_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
     if (row == PYL_UNDEF) {
       if (!api->pending(vm)) {
         if (err != PYL_NONE) api->raise_value(vm, err);
-        else madb_raise_builtin(api, vm, "OperationalError", "fetch_rows failed");
+        else madb_raise_db(api, vm, "OperationalError", "fetch_rows failed");
       }
       return PYL_UNDEF;
     }

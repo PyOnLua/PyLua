@@ -623,6 +623,7 @@ struct CtorBox {
   Engine* eng;
   Type* owner;
 };
+inline void free_ctor_box(void* p) { free(p); }
 
 // 成员函数桥
 template <typename T, typename Ret, typename... Args>
@@ -789,9 +790,11 @@ class Engine {
 
   Value global(const char* name) { return global_of("__main__", name); }
   Value global_of(const char* module, const char* name) {
+    if (!vm_ || !module || !name) return VAL_NONE;  // 防御空指针（M23）
     Dict* d = nullptr;
     if (strcmp(module, "__main__") == 0) d = env();
     else {
+      if (!vm_->modules) return VAL_NONE;
       Value m;
       // 普通 str 键表走无临时 Str 的字节视图探测（免每次调用驻留查找/分配）；
       // generic 表含任意键 __eq__ 语义，回退原路径。
@@ -803,6 +806,7 @@ class Engine {
       if (!(v_is_ptr(m) && v_ptr(m)->tt == T_MODULE)) return VAL_NONE;
       d = ((Module*)v_ptr(m))->globals;
     }
+    if (!d) return VAL_NONE;
     Value out;
     bool hit = d->generic
                    ? dict_get_str(*vm_, d, pyl_str_c(*vm_, name), &out)
@@ -1160,10 +1164,19 @@ class Engine {
           return VAL_NONE;
         });
       };
-      eng_.reserve_keep_raw(1);  // 先预留：后续 push_back 不再分配
-      void* box = new CtorBox{&eng_, type()};
-      eng_.keep_member_box(box);
-      eng_.reg_on(type()->dict, "__init__", thunk, box);
+      // CtorBox 由 __init__ Native 的 user_free 释放（随类/VM 生命周期回收），
+      // 不再登记到 Engine::keep_raw_ 留到 Engine 析构才释放（M23）
+      CtorBox* box = (CtorBox*)malloc(sizeof(CtorBox));
+      if (!box) pyl_error(*eng_.vm_, EXC_MEMORY, "out of memory");
+      box->eng = &eng_;
+      box->owner = type();
+      try {
+        eng_.reg_on(type()->dict, "__init__", thunk, box, free_ctor_box);
+      } catch (...) {
+        free(box);
+        box = nullptr;
+        throw;
+      }
       return *this;
     }
 
@@ -1255,13 +1268,14 @@ class Engine {
   void own_obj(T* p) {
     objects_.push_back(std::shared_ptr<void>(p, [](void* q) { delete (T*)q; }));
   }
-  void reg_on(Dict* d, const char* name, NativeFn fn, void* user) {
+  void reg_on(Dict* d, const char* name, NativeFn fn, void* user,
+              void (*user_free)(void*) = nullptr) {
     // 到入 d 之间只有分配——不是 GC 点，无需挂根；字段先清（gc_alloc 不清零）
     Native* n = (Native*)gc_alloc(*vm_, T_NATIVE, sizeof(Native));
     n->name = nullptr;
     n->fn = nullptr;
     n->user = nullptr;
-    n->user_free = nullptr;  // 宿主盒由 Engine 统一释放
+    n->user_free = user_free;  // nullptr = 宿主盒由 Engine 统一释放；非空由 Native 释放（M23）
     n->owner = VAL_NONE;     // gc_alloc 不清零：gc_trav_native 会读取该槽
     n->name = pyl_str_c(*vm_, name);
     n->fn = fn;

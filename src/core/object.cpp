@@ -3553,6 +3553,7 @@ static int descr_instance_get(VM& vm, Value obj, Str* name, Value cv, Value* out
                               bool use_getattr) {
   if (!v_is_ptr(cv)) return 0;
   PinGuard pobj(vm, obj);
+  PinGuard pname(vm, v_ptrv(name));  // 慢路径跨回调未挂根 name 可被 Major GC 回收（L3）
   LocalPin pcv(vm, cv);  // pyl_descr_kind 首次刷新可能驻留名字（分配搬迁）：先钉住
   uint32_t dk = pyl_descr_kind(vm, pcv.get());
   if (!dk) return 0;
@@ -3877,6 +3878,7 @@ static bool try_call_swallows(VM& vm, Value f, Value* args, uint32_t nargs,
 static Value module_annotations(VM& vm, Module* m);  // 定义在后（注解模型一节）
 
 bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
+  PinGuard pname(vm, v_ptrv(name));  // 慢路径跨回调未挂根 name 可被 Major GC 回收（L3）
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_FRAME) {
     if (mon_frame_getattr(vm, (FrameObj*)v_ptr(obj), name, out)) return true;
     return false;
@@ -4796,6 +4798,7 @@ Value pyl_code_from_proto(VM& vm, Proto* p) {
 // CPython PyObject_GenericGetAttr 同型；描述符/property 的 AttributeError 原样上抛）。
 static Value pyl_getattr_impl(VM& vm, Value obj, Str* name, bool use_getattr, bool use_getattribute) {
   PYL_APICHECK_VALUE(vm, obj, "pyl_getattr.obj");
+  PinGuard pname(vm, v_ptrv(name));  // 慢路径跨回调未挂根 name 可被 Major GC 回收（L3）
   // super 代理
   if (v_is_ptr(obj) && v_ptr(obj)->tt == T_SUPER)
     return super_getattr(vm, (Super*)v_ptr(obj), name);
@@ -6590,9 +6593,12 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
           pyl_error(vm, EXC_VALUE, "shared buffer slice assignment size mismatch");
         if (st == 1)
           memmove(s->data + lo, rdata, (size_t)cnt);
-        else
+        else {
+          // 非单位步长时源/目标可重叠（如 buf[::-1] = buf.view()）：先拷快照再写入（M6）
+          std::vector<uint8_t> snap(rdata, rdata + cnt);
           for (uint32_t i = 0; i < cnt; i++)
-            s->data[lo + (int64_t)i * st] = rdata[i];
+            s->data[lo + (int64_t)i * st] = snap[i];
+        }
         return;
       }
       pyl_error(vm, EXC_TYPE, "'%s' object does not support item assignment",

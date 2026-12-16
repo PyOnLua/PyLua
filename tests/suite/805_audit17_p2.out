@@ -1,0 +1,23 @@
+re-lb True True
+re-lb2 True 2
+star 3
+gen 6
+fspec (3, '  0')
+future-alias int 5
+future-real str x
+hypot nan inf
+dec ok
+pow -1.0 1.0
+bigint-budget ok
+codec ok
+cpx ok
+rrepr re.compile("a'b")
+mrepr <re.Match object; span=(0, 1), match=b'\xff'>
+gthrow StopIteration
+shared [3, 2, 1, 0]
+sql (2,) [7, 8]
+ct-empty True
+sk-empty True
+prof True
+ssl-cipher True
+805 done

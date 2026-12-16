@@ -660,6 +660,7 @@ void madb_conn_clear_pending(MadbConn* c) {
     s->has_result = 0;
     s->stored = 0;
     s->eof = 1;
+    s->gen++;  // 状态已变：fetch 循环跨 gc_poll 的代际校验须失效（M21）
   }
 }
 

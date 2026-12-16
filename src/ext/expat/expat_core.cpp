@@ -590,6 +590,10 @@ static pyl_value f_parse(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int narg
   // 先注册本次事件集合（可分配/OOM），再置 in_parse/UserData：注册期异常不得把
   // 解析器留在"递归解析中"状态或留下指向已返回栈帧的 userData。
   apply_handlers(po->p, c);
+  if (api->pending(vm)) {  // 注册期 OOM：不得继续解析（M23）
+    free(copy);
+    return PYL_UNDEF;
+  }
   po->in_parse = 1;
   XML_SetUserData(po->p, c);
   {
@@ -725,7 +729,7 @@ static pyl_value f_set_return_ns_triplet(const pyl_ApiV1* api, pyl_vm* vm,
   int ok = 0, on = 0;
   (void)ab; (void)kw;
   parser_live(api, vm, po);
-  if (api->pending(vm)) return 0;
+  if (api->pending(vm)) return PYL_UNDEF;  // 失败须返回 PYL_UNDEF 而非 0（L11）
   if (nargs >= 1) on = (int)api->as_int(vm, api->arg(vm, 0), &ok);
   XML_SetReturnNSTriplet(po->p, on ? 1 : 0);
   return api->new_int(vm, 1);

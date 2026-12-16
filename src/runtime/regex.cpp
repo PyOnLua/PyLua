@@ -1417,6 +1417,7 @@ struct RexCtx {
   bool in_look = false;         // 当前处于前后顾子程序：计入 look_steps 总额
   bool per_start_reset = true;  // 由 search 驱动按 prog->per_start_reset 设置
   bool in_behind = false;       // 变宽后顾子程序：消费字符计入步数（主模式线性扫描不计）
+  int32_t end_require = -1;     // 后顾：子匹配必须恰好结束在此位置（支持变宽回溯；M17）
   bool is_str = false;          // 主串为 str：通配/字符类按 UTF-8 码点消费（bytes 仍按字节）
 };
 
@@ -1489,6 +1490,7 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
   // 单起点预算（392/368 用例冻结的语义）已足够；若把后顾也计入总额，n=400 的
   // 正常用例会被误报。前瞻套后顾时仍算前瞻子树。
   sc.in_look = c.in_look || !behind;
+  sc.end_require = -1;  // 嵌套断言独立验收（同 full_anchor 重置）
   if (!behind) {
     sc.steps = c.steps; sc.depth = c.depth;
     m = rex_exec(sc, 0, sp);
@@ -1514,6 +1516,7 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
       for (uint32_t i = 0; i < ncap; i++) snap2.p[i] = c.caps[i];
       sc.steps = c.steps; sc.depth = c.depth; sc.look_steps = c.look_steps;
       sc.in_behind = true;
+      sc.end_require = (int32_t)sp;  // 必须回溯到恰好在 sp 结束的匹配（M17）
       // 步数预算每次尝试后无条件写回
       bool hit = rex_exec(sc, 0, st);
       c.steps = sc.steps; c.look_steps = sc.look_steps;
@@ -1770,6 +1773,10 @@ __attribute__((noinline)) static bool rex_exec(RexCtx& c, uint32_t pc, uint32_t 
       }
       case R_MATCH:
         if (c.full_anchor && sp != c.n) {  // fullmatch：未到尾即拒绝本路径，继续回溯
+          c.depth--;
+          return false;
+        }
+        if (c.end_require >= 0 && sp != (uint32_t)c.end_require) {  // 后顾：结束位置不符须继续回溯
           c.depth--;
           return false;
         }

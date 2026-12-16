@@ -440,7 +440,10 @@ pyl_value madb_description(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* fi
   if (!n || !fields) return PYL_NONE;
   if (n > 64) {
     cols = (pyl_value*)malloc((size_t)n * sizeof(pyl_value));
-    if (!cols) return PYL_NONE;
+    if (!cols) {  // OOM 不得静默返回 None（L11）
+      madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+      return PYL_UNDEF;
+    }
     heap = 1;
   }
   d.api = api;

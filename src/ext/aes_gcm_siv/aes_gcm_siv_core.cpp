@@ -65,6 +65,12 @@ static int ret_bytes(pyl_vm* vm, void* ud) {
   return 0;
 }
 
+// 敏感缓冲清零（volatile 防优化消除；M22）
+static void secure_zero(void* p, size_t n) {
+  volatile unsigned char* vp = (volatile unsigned char*)p;
+  while (n--) *vp++ = 0;
+}
+
 // 把 malloc 缓冲交给脚本（拷贝语义）；成功后释放缓冲，OOM 也先释放再重抛。
 static pyl_value take_bytes(const pyl_ApiV1* api, pyl_vm* vm, void* buf,
                             size_t n) {
@@ -75,10 +81,12 @@ static pyl_value take_bytes(const pyl_ApiV1* api, pyl_vm* vm, void* buf,
   r.n = n;
   r.out = PYL_NONE;
   if (api->pcall_native(vm, ret_bytes, &r, &err) != 0) {
+    secure_zero(buf, n);
     free(buf);
     api->raise_value(vm, err);  // v9：只登记 pending
     throw ExtFail{};
   }
+  secure_zero(buf, n);
   free(buf);
   return r.out;
 }
@@ -208,18 +216,25 @@ static pyl_value f_decrypt(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                                     (const uint8_t*)aad_p, aad_n, plain,
                                     plain_n, &written);
   if (st == AES_GCMSIV_INVALID_TAG) {
+    secure_zero(plain, plain_n);
     if (heap) free(plain);
     return PYL_NONE;  // 前端转成 InvalidTag
   }
   if (st != AES_GCMSIV_SUCCESS) {
+    secure_zero(plain, plain_n);
     if (heap) free(plain);
     fail_status(api, vm, st);  // 抛出 ExtFail
   }
   if (written != plain_n) {  // 仅防御
+    secure_zero(plain, plain_n);
     if (heap) free(plain);
     EXT_FAIL(api, vm, "_aes_gcm_siv: unexpected output size");
   }
-  if (!heap) return api->new_bytes(vm, small, written);
+  if (!heap) {
+    pyl_value res = api->new_bytes(vm, small, written);
+    secure_zero(small, sizeof small);
+    return res;
+  }
   return take_bytes(api, vm, plain, written);
 } catch (const ExtFail&) {
   return PYL_UNDEF;

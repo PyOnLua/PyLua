@@ -447,6 +447,11 @@ static void stmt_load_result(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s) {
     return;
   }
   if (g_ma.stmt_bind_result(s->stmt, s->rbind)) {
+    // 绑定失败后结果集不可用：不得遗留 has_result=1（M21）
+    stmt_release_result(s);
+    madb_fields_free(s->fields);
+    s->fields = NULL;
+    s->nfields = 0;
     madb_raise_err(api, vm, NULL, s->stmt);
     return;
   }
@@ -598,8 +603,8 @@ static pyl_value stmt_fetch_one(const pyl_ApiV1* api, pyl_vm* vm, MadbStmt* s, i
   int rc;
   *perr = PYL_NONE;
   if (s->busy || s->conn->in_fetch || s->conn->active) {
-    madb_raise_builtin(api, vm, "ProgrammingError",
-                       "fetch_row() is not allowed during an active statement operation");
+    madb_raise_db(api, vm, "ProgrammingError",
+                  "fetch_row() is not allowed during an active statement operation");
     return PYL_UNDEF;
   }
   MadbStmtBusyGuard busy(s);
@@ -638,7 +643,7 @@ static pyl_value stmt_fetch_row(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, i
   if (out == PYL_UNDEF) {
     if (!api->pending(vm)) {
       if (err != PYL_NONE) api->raise_value(vm, err);
-      else madb_raise_builtin(api, vm, "OperationalError", "fetch_row failed");
+      else madb_raise_db(api, vm, "OperationalError", "fetch_row failed");
     }
     return PYL_UNDEF;
   }
@@ -670,7 +675,7 @@ static pyl_value stmt_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     if (row == PYL_UNDEF) {
       if (!api->pending(vm)) {
         if (err != PYL_NONE) api->raise_value(vm, err);
-        else madb_raise_builtin(api, vm, "OperationalError", "fetch_rows failed");
+        else madb_raise_db(api, vm, "OperationalError", "fetch_rows failed");
       }
       return PYL_UNDEF;
     }

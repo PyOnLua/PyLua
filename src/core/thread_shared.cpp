@@ -612,25 +612,30 @@ static Value n_ts_unlink(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* ns = ts_need_str(vm, TSARG(0), "unlink");
   if (ns->len > 95) pyl_error(vm, EXC_VALUE, "shared region name too long (max 95 bytes)");
   ThreadSharedRegion* freed = nullptr;
+  bool not_found = false;
   {
     TsRegistry& reg = ts_reg();
     std::lock_guard<std::mutex> lk(reg.mu);
     auto it = reg.by_name.find(std::string(ns->data, ns->len));
-    if (it == reg.by_name.end())
-      pyl_error(vm, EXC_VALUE, "unknown shared region name");
-    ThreadSharedRegion* r = it->second;
-    reg.by_name.erase(it);
-    if (r) {
-      if (r->magic == TS_REGION_MAGIC && r->refs > 0) {
-        r->refs--;
-        if (r->refs == 0) {
-          reg.by_id.erase(r->id);
-          r->magic = 0;
-          freed = r;
+    if (it == reg.by_name.end()) {
+      // 不得在持锁期间 pyl_error：异常构造/终结器可能重入共享区 API 造成自死锁（M5）
+      not_found = true;
+    } else {
+      ThreadSharedRegion* r = it->second;
+      reg.by_name.erase(it);
+      if (r) {
+        if (r->magic == TS_REGION_MAGIC && r->refs > 0) {
+          r->refs--;
+          if (r->refs == 0) {
+            reg.by_id.erase(r->id);
+            r->magic = 0;
+            freed = r;
+          }
         }
       }
     }
   }
+  if (not_found) pyl_error(vm, EXC_VALUE, "unknown shared region name");
   if (freed) ts_free_region(freed);
   return VAL_NONE;
 }

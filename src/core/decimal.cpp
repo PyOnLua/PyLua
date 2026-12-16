@@ -222,7 +222,8 @@ Value dec_from_cstr_exact(VM& vm, const char* s) {
     while (k > p && ((unsigned char)*k & 0xC0) == 0x80) k--;
     uint32_t adv = 1;
     uint32_t cp = pyl_utf8_decode_tolerant(k, e, &adv);
-    if (!is_ws(cp)) break;
+    // 尾部含非法 UTF-8 续字节时 adv 不能覆盖整段（如 "1 \x80"）：不得把坏字节当空白吞掉（L6）
+    if (!is_ws(cp) || adv != (uint32_t)(e - k)) break;
     e = k;
   }
   std::string stripped(p, (size_t)(e - p));

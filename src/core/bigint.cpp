@@ -418,6 +418,8 @@ bool bi_as_u64(BigInt* b, uint64_t* out) {
 // 1e9 < 2^30：每肢最多 4 字节，reserve 按 4*len 估上界。
 Bytes* bi_mag_bytes(VM& vm, BigInt* b) {
   if (b->len == 0) return pyl_new_bytes(vm, nullptr, 0);
+  // 输出约 4*len 字节，每字节遍历全部肢体 → O(len²)；超预算直接报 OverflowError（M12）
+  if ((uint64_t)b->len * (uint64_t)b->len * 4ull > BI_CONV_OPS_MAX) bi_conv_too_big(vm);
   std::vector<uint32_t> mag(b->limbs, b->limbs + b->len);
   CxxGuard<std::vector<uint32_t>> gm(vm, &mag);
   std::vector<uint8_t> le;  // 低位在前，出口反转
@@ -807,7 +809,9 @@ Value big_arith(VM& vm, Op op, BigInt* a, BigInt* b) {
         // 指数超出 int64：特殊底数直接短路；负指数按 CPython 转浮点幂（巨幅下溢 0.0 / ±1→1.0）
         if (b->neg) {
           if (a_small && base == 0) pyl_error(vm, EXC_ZERODIV, "zero to a negative power");
-          if (a_small && (base == 1 || base == -1)) return v_dblv(1.0);
+          if (a_small && base == 1) return v_dblv(1.0);
+          if (a_small && base == -1)  // (-1)**(-odd_bigint) = -1.0（L7）
+            return v_dblv((b->len && (b->limbs[0] & 1)) ? -1.0 : 1.0);
           return v_dblv(0.0);
         }
         if (a_small) {

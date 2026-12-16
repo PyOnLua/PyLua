@@ -289,6 +289,7 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
     dict_set_str(vm, m->globals, k, vv);
   };
   m->name = pyl_str_c(vm, name);
+  if (m->name) gc_barrier(vm, (GCObject*)m, v_ptrv(m->name));  // Module 出生即 OLD、name 可为幼年（L10）
   m->globals = pyl_new_dict(vm);
   gc_barrier(vm, (GCObject*)m, v_ptrv(m->globals));  // 清扫期 Module 出生即 OLD
   setg("__name__", v_ptrv(m->name));

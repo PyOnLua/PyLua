@@ -349,7 +349,10 @@ static SqlCtx sql_ctx(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c, int nargs, 
     x.sql[n] = 0;
     x.sqllen = n;
   }
-  if (api->pending(vm)) return (SqlCtx){0};
+  if (api->pending(vm)) {
+    free(x.sql);  // 错误路径不得泄漏已分配 SQL 缓冲（M21）
+    return (SqlCtx){0};
+  }
   if (nargs >= 2) {
     int64_t v = api->as_int(vm, api->arg(vm, 1), &ok);
     x.flag = ok ? (v != 0) : (api->truth(vm, api->arg(vm, 1), &ok) ? 1 : 0);
@@ -365,12 +368,18 @@ static pyl_value conn_query(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int n
   if (!conn_check_idle(api, vm, c, "query()")) return PYL_UNDEF;
   MadbActiveGuard active(c);
   SqlCtx x = sql_ctx(api, vm, c, nargs, 0);
-  if (api->pending(vm)) return PYL_UNDEF;
+  if (api->pending(vm)) {
+    sql_cleanup(&x);
+    return PYL_UNDEF;
+  }
   (void)ab;
   (void)nargs;
   (void)kw;
   madb_guard(api, vm, sql_cb, &x, sql_cleanup);
-  if (api->pending(vm)) return PYL_UNDEF;
+  if (api->pending(vm)) {
+    sql_cleanup(&x);
+    return PYL_UNDEF;
+  }
   sql_cleanup(&x);  // 成功路径同样释放（guard 只在抛错落点清）
   return x.out;
 }
@@ -381,12 +390,18 @@ static pyl_value conn_prepare(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int
   if (!conn_check_idle(api, vm, c, "prepare()")) return PYL_UNDEF;
   MadbActiveGuard active(c);
   SqlCtx x = sql_ctx(api, vm, c, nargs, 1);
-  if (api->pending(vm)) return PYL_UNDEF;
+  if (api->pending(vm)) {
+    sql_cleanup(&x);
+    return PYL_UNDEF;
+  }
   (void)ab;
   (void)nargs;
   (void)kw;
   madb_guard(api, vm, sql_cb, &x, sql_cleanup);
-  if (api->pending(vm)) return PYL_UNDEF;
+  if (api->pending(vm)) {
+    sql_cleanup(&x);
+    return PYL_UNDEF;
+  }
   sql_cleanup(&x);  // 成功路径同样释放（guard 只在抛错落点清）
   return x.out;
 }

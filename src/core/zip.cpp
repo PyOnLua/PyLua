@@ -188,6 +188,31 @@ static Str* z_arg_str(VM& vm, Value v, const char* who) {
   return s;
 }
 
+// ZIP 文件名 → 合法 UTF-8 Str：非法字节按 U+FFFD 替换，保持 Str 不变量（M11）
+static Str* zip_name_str(VM& vm, const char* raw) {
+  uint32_t n = (uint32_t)strlen(raw);
+  uint32_t i = 0;
+  while (i < n && (unsigned char)raw[i] < 0x80) i++;
+  if (i == n) return pyl_str_new(vm, raw, n, false);
+  StrBuf sb;
+  sb.init();
+  SbGuard sbg(vm, sb);
+  i = 0;
+  while (i < n) {
+    uint32_t adv = 1;
+    uint32_t cp = pyl_utf8_decode_tolerant(raw + i, raw + n, &adv);
+    if (cp < 0x80) {
+      sb.putc1(vm, (char)cp);
+    } else {
+      char enc[4];
+      uint32_t m = pyl_utf8_enc(enc, cp);
+      sb.put(vm, enc, m);
+    }
+    i += adv ? adv : 1;
+  }
+  return sb.finish(vm, false);
+}
+
 // __zip_stat(path) → [(name, method, crc, csize, usize, (y,m,d,H,M,S)), ...]（mtime 在 C 侧 localtime 展开——脚本层免历法换算）。文件缺失/非 zip → ValueError
 static Value zn_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "__zip_stat expects (path)");
@@ -215,7 +240,9 @@ static Value zn_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
     Value dt[6] = { pyl_int(vm, lt->tm_year + 1900), pyl_int(vm, lt->tm_mon + 1),
                     pyl_int(vm, lt->tm_mday),      pyl_int(vm, lt->tm_hour),
                     pyl_int(vm, lt->tm_min),       pyl_int(vm, lt->tm_sec) };
-    Value fn = v_ptrv(pyl_str_new(vm, st.m_filename, (uint32_t)strlen(st.m_filename), false));
+    if (st.m_comp_size > (mz_uint64)INT64_MAX || st.m_uncomp_size > (mz_uint64)INT64_MAX)
+      pyl_error(vm, EXC_OVERFLOW, "zip: entry '%s' size too large", st.m_filename);
+    Value fn = v_ptrv(zip_name_str(vm, st.m_filename));
     Value dtv = v_ptrv(pyl_new_tuple(vm, dt, 6));
     Value items[6] = {
         fn,

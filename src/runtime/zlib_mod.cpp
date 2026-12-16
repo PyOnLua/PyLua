@@ -83,32 +83,39 @@ static void z_inflate_stream(VM& vm, const uint8_t* src, size_t n, int wbits,
       limit = Z_OUT_MAX - outer_out->size();
   }
   bool done = false;
-  while (!done) {  // nogc: 解压循环不产 GC 对象，zthrow 只在出错路径
-    zs.next_out = (mz_uint8*)buf;
-    zs.avail_out = sizeof(buf);
-    int rc = mz_inflate(&zs, MZ_NO_FLUSH);
-    size_t produced = sizeof(buf) - zs.avail_out;
-    if (out.size() > limit || produced > limit - out.size()) {
-      mz_inflateEnd(&zs);
-      cleanup();
-      zthrow(vm, "decompressed data too large (limit %llu bytes)", (unsigned long long)Z_OUT_MAX);
-    }
-    out.append(buf, produced);
-    if (rc == MZ_STREAM_END) {
-      done = true;
-    } else if (rc == MZ_OK) {
-      if (zs.avail_out == 0) continue;        // 缓冲满：继续扩
-      if (zs.avail_in == 0) {                 // 输入耗尽仍非 STREAM_END：截断
+  try {
+    while (!done) {  // nogc: 解压循环不产 GC 对象，zthrow 只在出错路径
+      zs.next_out = (mz_uint8*)buf;
+      zs.avail_out = sizeof(buf);
+      int rc = mz_inflate(&zs, MZ_NO_FLUSH);
+      size_t produced = sizeof(buf) - zs.avail_out;
+      if (out.size() > limit || produced > limit - out.size()) {
         mz_inflateEnd(&zs);
         cleanup();
-        zthrow(vm, "invalid or truncated data");
+        zthrow(vm, "decompressed data too large (limit %llu bytes)", (unsigned long long)Z_OUT_MAX);
       }
-      continue;
-    } else {
-      mz_inflateEnd(&zs);
-      cleanup();
-      zthrow(vm, "invalid or corrupted data (inflate rc=%d)", rc);
+      out.append(buf, produced);
+      if (rc == MZ_STREAM_END) {
+        done = true;
+      } else if (rc == MZ_OK) {
+        if (zs.avail_out == 0) continue;        // 缓冲满：继续扩
+        if (zs.avail_in == 0) {                 // 输入耗尽仍非 STREAM_END：截断
+          mz_inflateEnd(&zs);
+          cleanup();
+          zthrow(vm, "invalid or truncated data");
+        }
+        continue;
+      } else {
+        mz_inflateEnd(&zs);
+        cleanup();
+        zthrow(vm, "invalid or corrupted data (inflate rc=%d)", rc);
+      }
     }
+  } catch (...) {
+    // out.append 抛 std::bad_alloc 时也须释放 mz_stream 与已分配输出（M19）
+    mz_inflateEnd(&zs);
+    cleanup();
+    throw;
   }
   size_t used = n - zs.avail_in;  // inflateEnd 前取值（尾部定位用）
   mz_inflateEnd(&zs);
@@ -196,7 +203,12 @@ static void z_raw_deflate_f(VM& vm, const uint8_t* d, uint32_t dn, mz_uint flags
     if (!buf) pyl_error(vm, EXC_VALUE, "zlib: out of memory");
     size_t got = tdefl_compress_mem_to_mem(buf, cap, d, dn, (int)flags);
     if (got > 0) {
-      out.assign((const char*)buf, got);
+      try {
+        out.assign((const char*)buf, got);
+      } catch (...) {
+        free(buf);  // std::bad_alloc 路径不得泄漏压缩缓冲（M19）
+        throw;
+      }
       free(buf);
       return;
     }

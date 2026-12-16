@@ -1454,6 +1454,13 @@ int pyl_net_connect(const char* host, int port) {
   }
   return fd;
 }
+static inline bool net_is_eintr() {
+#ifdef _WIN32
+  return WSAGetLastError() == WSAEINTR;
+#else
+  return errno == EINTR;
+#endif
+}
 int pyl_net_send(int fd, const char* data, uint32_t len) {
 #ifdef _WIN32
   const int send_flags = 0;
@@ -1466,7 +1473,10 @@ int pyl_net_send(int fd, const char* data, uint32_t len) {
     // Windows send 的 len 是 int：分块 <= INT_MAX，避免 uint32 隐式截断成负值（M26）
     uint32_t remain = len - off;
     int chunk = (int)(remain > 0x7FFFFFFFu ? 0x7FFFFFFFu : remain);
-    int n = (int)send(NET_SOCK(fd), data + off, chunk, send_flags);
+    int n;
+    do {
+      n = (int)send(NET_SOCK(fd), data + off, chunk, send_flags);
+    } while (n < 0 && net_is_eintr());
     if (n < 0) return total > 0 ? (int)total : -1;
     if (n == 0) break;
     total += n;
@@ -1477,7 +1487,10 @@ int pyl_net_send(int fd, const char* data, uint32_t len) {
 }
 int pyl_net_recv(int fd, char* buf, int maxlen) {
   if (maxlen <= 0) return -1;  // (size_t)负值会变成巨型长度（审计-11 L4）
-  int n = (int)recv(NET_SOCK(fd), buf, (size_t)maxlen, 0);
+  int n;
+  do {
+    n = (int)recv(NET_SOCK(fd), buf, (size_t)maxlen, 0);
+  } while (n < 0 && net_is_eintr());
   return n < 0 ? -1 : n;  // 0 = 对端有序关闭（脚本层产 b''）
 }
 void pyl_net_close(int fd) { net_close_fd(fd); }
@@ -1500,7 +1513,10 @@ int pyl_net_listen(const char* host, int port, int* out_port) {
   return fd;
 }
 int pyl_net_accept(int lfd) {
-  int fd = (int)accept(NET_SOCK(lfd), nullptr, nullptr);
+  int fd;
+  do {
+    fd = (int)accept(NET_SOCK(lfd), nullptr, nullptr);
+  } while (fd < 0 && net_is_eintr());
 #ifdef SO_NOSIGPIPE
   if (fd >= 0) {
     int nosig = 1;

@@ -1403,13 +1403,11 @@ static Str* base_prefixed(VM& vm, Str* digits, const char* pfx) {
   bool neg = digits->len > 0 && digits->data[0] == '-';
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);
+  SbGuard sbg(vm, sb);  // 异常长跳自动反注册并释放缓冲（M14）
   if (neg) sb.putc1(vm, '-');
   sb.put(vm, pfx, 2);
   sb.put(vm, digits->data + (neg ? 1 : 0), digits->len - (neg ? 1 : 0));
-  Str* _sb_r = sb.finish(vm, false);
-  pyl_sb_unregister(vm, &sb);
-  return _sb_r;
+  return sb.finish(vm, false);
 }
 static Value n_base_conv(VM& vm, Value v, int base, const char* pfx) {
   int64_t i;
@@ -2085,8 +2083,17 @@ static Value n_type_call(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
               pyl_type_name(vm, cls));
   for (int i = 1; i < nargs; i++) vm.co->stack[args_base + i - 1] = ARG(i);
   // 这一跳是分派的终点：标记"对 cls 的下一次调用不再分派给元类 __call__"，precall 读到即清空。
+  // 兜底：pyl_call_kw 在消费标记前抛异常（深度/重入/OOM）时不得把标记残留到下一次调用（M15）。
   vm.meta_call_skip = cls;
-  return pyl_call_kw(vm, cls, vm.co->stack + args_base, (uint32_t)(nargs - 1), kw);
+  Value call_out;
+  try {
+    call_out = pyl_call_kw(vm, cls, vm.co->stack + args_base, (uint32_t)(nargs - 1), kw);
+  } catch (...) {
+    vm.meta_call_skip = VAL_UNDEF;
+    throw;
+  }
+  vm.meta_call_skip = VAL_UNDEF;
+  return call_out;
 }
 
 // type.__getattribute__(cls, name) / type.__setattr__(cls, name, value) 的默认实现
@@ -2137,19 +2144,15 @@ static Value n_input(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);
+  SbGuard sbg(vm, sb);  // 异常长跳自动反注册并释放缓冲（M14）
   FILE* in = vm.in ? vm.in : stdin;
   int c = EOF;
   bool any = false;
   while ((c = fgetc(in)) != EOF && c != '\n') { sb.putc1(vm, (char)c); any = true; }
-  if (c == EOF && !any) {  // CPython：半个字符都没读到即 EOF 才抛；读到部分行照常返回
-    pyl_sb_unregister(vm, &sb);
-    sb.free_buf(vm);
+  if (c == EOF && !any)  // CPython：半个字符都没读到即 EOF 才抛；读到部分行照常返回
     pyl_error(vm, EXC_EOF, "EOF when reading a line");
-  }
   if (sb.len > 0 && sb.p[sb.len - 1] == '\r') sb.len--;
   Value _sb_r = v_ptrv(sb.finish(vm, false));
-  pyl_sb_unregister(vm, &sb);
   return _sb_r;
 }
 
@@ -3599,7 +3602,7 @@ static Value n_ascii(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Str* r = pyl_repr(vm, ARG(0));
   StrBuf sb;
   sb.init();
-  pyl_sb_register(vm, &sb);
+  SbGuard sbg(vm, sb);  // 异常长跳自动反注册并释放缓冲（M14）
   uint32_t i = 0;
   while (i < r->len) {
     uint32_t adv;
@@ -3616,7 +3619,6 @@ static Value n_ascii(VM& vm, uint32_t args_base, int nargs, Dict*) {
     i += adv;
   }
   Value _sb_r = v_ptrv(sb.finish(vm, false));
-  pyl_sb_unregister(vm, &sb);
   return _sb_r;
 }
 

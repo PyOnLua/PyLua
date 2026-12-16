@@ -1,0 +1,119 @@
+# 805 — 审核-17 P2（中低危与边界健壮性）回归：
+#   regex 变宽后顾结束锚回溯 / 裸星号表达式拒绝且生成器不受影响 / f-string 格式说明作用域 /
+#   from __future__ 别名不开启 annotations / tm_from_seq 溢出 / math.hypot(NaN) /
+#   Decimal 尾部非法 UTF-8 / (-1)**负大奇数 / 编码名内嵌 NUL / complex 0 负幂 /
+#   regex/Match repr 转义 / 未启动生成器 throw(StopIteration) / 共享缓冲反向切片重叠 /
+#   sqlite exec_sql 多行消费 / ctypes/socket 空 bytearray / profile c_return 回调参数 /
+#   ssl TLS1.3 套件设置
+import re
+import math
+import sys
+import subprocess
+import decimal
+import sqlite3
+from complex import complex as C
+import thread_shared as ts
+import _ctypes
+import _socket
+import _ssl
+
+print('re-lb', bool(re.search(r'(?<=a|ab)c', 'abc')), bool(re.search(r'(?<=a|ab)c', 'ac')))
+print('re-lb2', bool(re.search(r'(?<=a+)a', 'aaa')), re.search(r'(?<=a|ab)c', 'abc').start())
+
+ok = 0
+for src in ('x = *a', '(*a)', "f'{*a}'"):
+    r = subprocess.run([sys.executable, '-c', src], capture_output=True)
+    if r.returncode != 0 and 'starred' in r.stderr:
+        ok += 1
+print('star', ok)
+print('gen', sum(x * 2 for x in [1, 2]))
+
+def fs_spec():
+    x = 0
+    s = f"{x:{(w := 3)}}"
+    return w, s
+print('fspec', fs_spec())
+
+ns = {}
+exec("from __future__ import division as annotations\nx = 5\ndef f(a: x): pass\n", ns)
+print('future-alias', type(ns['f'].__annotations__['a']).__name__, ns['f'].__annotations__['a'])
+ns2 = {}
+exec("from __future__ import annotations\nx = 5\ndef f(a: x): pass\n", ns2)
+print('future-real', type(ns2['f'].__annotations__['a']).__name__, ns2['f'].__annotations__['a'])
+
+print('hypot', math.hypot(float('nan'), 3.0), math.hypot(float('inf'), float('nan')))
+
+try:
+    decimal.Decimal('1 \x80')
+    print('dec NOERR')
+except ValueError:
+    print('dec ok')
+
+print('pow', (-1) ** (-(10**20 + 1)), (-1) ** (-(10**20)))
+try:
+    (1 << 400000).to_bytes(50000, 'big')
+    print('bigint-budget NOERR')
+except OverflowError:
+    print('bigint-budget ok')
+
+try:
+    b'x'.decode('utf-8\x00')
+    print('codec NOERR')
+except LookupError:
+    print('codec ok')
+
+try:
+    C(0, 0) ** -1
+    print('cpx NOERR')
+except ZeroDivisionError:
+    print('cpx ok')
+
+print('rrepr', repr(re.compile("a'b")))
+print('mrepr', repr(re.match(b'.', b'\xff')))
+
+g = (x for x in [1])
+try:
+    g.throw(StopIteration())
+    print('gthrow NOERR')
+except StopIteration:
+    print('gthrow StopIteration')
+
+b = ts.buffer(4, name='audit17_p2')
+for i in range(4):
+    b[i] = i
+b[::-1] = b.view()
+print('shared', [b[i] for i in range(4)])
+ts.unlink('audit17_p2')
+
+con = sqlite3.connect(':memory:')
+seen = []
+def uf(x):
+    seen.append(x)
+    return x
+con.create_function('uf', 1, uf)
+con.executescript('CREATE TABLE t(x); INSERT INTO t VALUES (1); INSERT INTO t VALUES (2);')
+con.executescript('SELECT uf(7) UNION ALL SELECT uf(8);')
+print('sql', con.execute('SELECT count(*) FROM t').fetchone(), seen)
+con.close()
+
+print('ct-empty', _ctypes.write_bytes(0, 0, bytearray()) is None)
+r = _socket.send(-1, bytearray())
+print('sk-empty', isinstance(r, list) and r[0] is None)
+
+ev = []
+def prof(frame, event, arg):
+    if event in ('c_call', 'c_return'):
+        ev.append((event, type(arg).__name__))
+sys.setprofile(prof)
+def pc():
+    return len([1, 2])
+pc()
+sys.setprofile(None)
+print('prof', any(e == 'c_return' and t == 'builtin_function_or_method' for e, t in ev))
+
+if _ssl.available():
+    ctx = _ssl.ctx_new(0)
+    print('ssl-cipher', ctx.set_ciphers('TLS_AES_256_GCM_SHA384')[0] == 1)
+else:
+    print('ssl-cipher skip')
+print('805 done')

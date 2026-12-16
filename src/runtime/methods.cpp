@@ -44,6 +44,7 @@ Native* pyl_reg_native(VM& vm, Dict* target, const char* name, NativeFn fn, void
   n->name = nullptr;
   n->owner = VAL_NONE;
   n->name = pyl_str_c(vm, name);
+  if (n->name) gc_barrier(vm, (GCObject*)n, v_ptrv(n->name));  // Native 出生即 OLD、name 可为幼年（L10）
   n->fn = fn;
   n->user = user;
   n->user_free = nullptr;

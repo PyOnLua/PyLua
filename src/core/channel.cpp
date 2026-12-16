@@ -359,14 +359,18 @@ static Value n_channel(VM& vm, uint32_t ab, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "channel cap must be int");
   Channel* ch = (Channel*)gc_alloc(vm, T_CHANNEL, sizeof(Channel));
   ch->cid = 0;  // 先分配再加锁，防 gc_alloc OOM 泄漏 ChanImpl 及与 n_wrap 的竞态
+  int cid = -1;
   { std::lock_guard<std::mutex> g(g_m);
-    int cid = alloc_next_id_locked();
-    if (cid < 0) pyl_error(vm, EXC_RUNTIME, "channel id table full");
-    ChanImpl* c = new ChanImpl();
-    c->cap = (size_t)(cap > 0 ? cap : 0);
-    c->refs = 1;
-    g_chans[cid] = c;
-    ch->cid = cid; }
+    cid = alloc_next_id_locked();
+    if (cid >= 0) {
+      ChanImpl* c = new ChanImpl();
+      c->cap = (size_t)(cap > 0 ? cap : 0);
+      c->refs = 1;
+      g_chans[cid] = c;
+      ch->cid = cid;
+    } }
+  // 不得在持锁期间 pyl_error（M5）：异常构造/终结器可能重入通道 API 自死锁
+  if (cid < 0) pyl_error(vm, EXC_RUNTIME, "channel id table full");
   return v_ptrv(ch);
 }
 
@@ -550,44 +554,48 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
                                     std::string(qual->data, qual->len),
                                     args_ser_copy,
                                     std::string(sd), cids, nullptr};
+  bool id_full = false;
   { std::lock_guard<std::mutex> g(g_m);
     tid = alloc_next_id_locked();
     if (tid < 0) {
+      // 不得在持锁期间 pyl_error（M5）；出锁后统一报错与清理
+      id_full = true;
       delete st;
       st = nullptr;
-      pyl_error(vm, EXC_RUNTIME, "thread id table full");
-    }
-    ti = new ThreadImpl();
-    ti->daemon = daemon;
-    st->ti = ti;
-    g_threads[tid] = ti;
-    // 写端生命周期绑定 + 在途 cid 引用预留
-    std::vector<std::pair<int, bool>> prev_ever;  // 失败回滚：恢复 ever_bound（防误判 EOF）
-    prev_ever.reserve(cids.size());
-    for (int cid : cids)
-      if (ChanImpl* c = chan_find(cid)) {
-        prev_ever.push_back({cid, c->ever_bound});
-        c->refs++; c->writers++; c->ever_bound = true;
-      }
-    if (!thread_create(ti, st)) {
-      spawn_fail = true;
-      st = nullptr;  // thread_create 已释放
-      // 回滚：写端计数/引用/绑定标记与注册表项（旧版创建失败后 writers 永久锁死）
-      for (auto it = prev_ever.rbegin(); it != prev_ever.rend(); ++it)
-        if (ChanImpl* c = chan_find(it->first)) {
-          if (c->writers > 0) c->writers--;
-          if (c->refs > 0) c->refs--;
-          c->ever_bound = it->second;
-        }
-      g_threads.erase(tid);
-      delete ti;
-      ti = nullptr;
     } else {
-      ti->started = true;
-      // 引用计数 = 2：线程自持 1 + 交付给 th 的句柄 1
-      ti->refs = 2;
+      ti = new ThreadImpl();
+      ti->daemon = daemon;
+      st->ti = ti;
+      g_threads[tid] = ti;
+      // 写端生命周期绑定 + 在途 cid 引用预留
+      std::vector<std::pair<int, bool>> prev_ever;  // 失败回滚：恢复 ever_bound（防误判 EOF）
+      prev_ever.reserve(cids.size());
+      for (int cid : cids)
+        if (ChanImpl* c = chan_find(cid)) {
+          prev_ever.push_back({cid, c->ever_bound});
+          c->refs++; c->writers++; c->ever_bound = true;
+        }
+      if (!thread_create(ti, st)) {
+        spawn_fail = true;
+        st = nullptr;  // thread_create 已释放
+        // 回滚：写端计数/引用/绑定标记与注册表项（旧版创建失败后 writers 永久锁死）
+        for (auto it = prev_ever.rbegin(); it != prev_ever.rend(); ++it)
+          if (ChanImpl* c = chan_find(it->first)) {
+            if (c->writers > 0) c->writers--;
+            if (c->refs > 0) c->refs--;
+            c->ever_bound = it->second;
+          }
+        g_threads.erase(tid);
+        delete ti;
+        ti = nullptr;
+      } else {
+        ti->started = true;
+        // 引用计数 = 2：线程自持 1 + 交付给 th 的句柄 1
+        ti->refs = 2;
+      }
     }
   }
+  if (id_full) pyl_error(vm, EXC_RUNTIME, "thread id table full");
   if (spawn_fail) pyl_error(vm, EXC_RUNTIME, "cannot start thread");
   th->tid = tid;
   return v_ptrv(th);

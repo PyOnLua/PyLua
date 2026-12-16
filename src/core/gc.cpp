@@ -29,9 +29,14 @@ void re_free_prog(void* prog);  // regex.cpp：释放编译产物（gc_free_rege
 #define gc_registry_abort_forensic(...) gc_registry_abort()
 
 // GC 内部数组扩容（冷路径；弱回调队列等使用）：容量倍增，走 vm.alloc_fn。
-__attribute__((noinline)) static void* gc_arr_grow(VM& vm, void* arr, uint32_t cap,
-                                                   uint32_t* ncap_out, size_t elemsz,
-                                                   uint32_t seed) {
+#if defined(_MSC_VER)
+#define PYL_GC_NOINLINE __declspec(noinline)
+#else
+#define PYL_GC_NOINLINE __attribute__((noinline))
+#endif
+PYL_GC_NOINLINE static void* gc_arr_grow(VM& vm, void* arr, uint32_t cap,
+                                         uint32_t* ncap_out, size_t elemsz,
+                                         uint32_t seed) {
   if (cap >= 0x40000000u) return nullptr;
   uint32_t ncap = cap ? cap * 2 : seed;
   void* q = vm.alloc_fn(vm.alloc_ud, arr, (size_t)cap * elemsz, (size_t)ncap * elemsz);
@@ -1902,9 +1907,10 @@ void gc_check(VM& vm) {
   const uint32_t gp = g.major_growth_pct ? g.major_growth_pct : 200;
   const size_t base_live = g.live_bytes_last_major + g.live_payload_last_major;
   // 基线未建立（首次回收前）不做增长判定：否则任何分配都会命中 2×0。
-  const bool grows =
-      base_live != 0 &&
-      (__int128)(g.total_bytes + g.payload_bytes) * 100 > (__int128)base_live * gp;
+  // 用 long double 做溢出安全比较（MSVC 无 __int128；M3）
+  const bool grows = base_live != 0 &&
+                     (long double)(g.total_bytes + g.payload_bytes) * 100.0L >
+                         (long double)base_live * (long double)gp;
   const bool major_due =
       over_limit ||
       grows ||

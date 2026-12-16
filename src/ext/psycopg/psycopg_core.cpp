@@ -495,6 +495,10 @@ unsigned char* pg_bytes_dup(const pyl_ApiV1* api, pyl_vm* vm, pyl_value v, const
   size_t n = 0;
   const void* p = pg_buffer_ptr(api, vm, v, argname, &n);
   if (api->pending(vm)) return NULL;
+  if (n && memchr(p, 0, n)) {  // libpq C 串契约：内嵌 NUL 会静默截断（L11）
+    pg_raise_builtin(api, vm, "ValueError", "embedded null character");
+    return NULL;
+  }
   unsigned char* out = (unsigned char*)malloc(n + 1);
   if (!out) {
     pg_raise_builtin(api, vm, "MemoryError", "out of memory");

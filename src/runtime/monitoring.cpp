@@ -672,6 +672,10 @@ bool mon_instruction_head(VM& vm, Proto* p, CallInfo* ci, uint32_t off) {
     if (active & (mon_bit(MEV_PY_START) | mon_bit(MEV_PY_RESUME))) {
       mon_py_start(vm, ci, false);
       ran = true;
+      // 回调可动态开启 LINE/INSTRUCTION：后续判定须重读最新掩码（M18）
+      m = vm.mon;
+      if (!m) return ran;
+      active = m->active;
     }
   }
   // LINE：行号变化才发（CallInfo.last_line 记录已分发行）
@@ -681,6 +685,8 @@ bool mon_instruction_head(VM& vm, Proto* p, CallInfo* ci, uint32_t off) {
       ci->last_line = line;
       Value second = pyl_int(vm, (int64_t)line);
       ran |= mon_dispatch(vm, MEV_LINE, p, ci, second, nullptr, 0, off, true);
+      m = vm.mon;
+      active = m ? m->active : 0;
     }
   }
   // INSTRUCTION
@@ -733,6 +739,20 @@ bool mon_branch_event(VM& vm, Proto* p, uint32_t off, uint32_t dest, bool uncond
   return mon_dispatch(vm, ev, p, vm.co->ci, second, extra, 1, off, true);
 }
 
+// 监控回调异常时恢复 vm.err/err_pending 的 RAII 守卫（不弹帧；M18）
+struct MonErrRestoreGuard {
+  VM& vm;
+  PinGuard& pexc;
+  uint8_t ep;
+  MonErrRestoreGuard(VM& vm_, PinGuard& pexc_, uint8_t ep_) : vm(vm_), pexc(pexc_), ep(ep_) {}
+  ~MonErrRestoreGuard() {
+    vm.err = pexc.get();
+    vm.err_pending = ep;
+  }
+  MonErrRestoreGuard(const MonErrRestoreGuard&) = delete;
+  MonErrRestoreGuard& operator=(const MonErrRestoreGuard&) = delete;
+};
+
 void mon_raise_landing(VM& vm) {
   MonitorState* m = vm.mon;
   if (!m || !m->active) return;
@@ -746,6 +766,7 @@ void mon_raise_landing(VM& vm) {
   PinGuard pexc(vm, exc);
   // pyl_throw 置了 err_pending：分发回调前暂清（否则回调调用入口会立即把原异常再上抛）
   uint8_t ep = vm.err_pending;
+  MonErrRestoreGuard err_guard(vm, pexc, ep);
   vm.err_pending = 0;
   Value extra[1] = {exc};
   Value second = pyl_int(vm, (int64_t)off);
@@ -753,8 +774,6 @@ void mon_raise_landing(VM& vm) {
   vm.mon_reraise = 0;
   vm.mon_throw = 0;
   mon_dispatch(vm, ev, p, ci, second, extra, 1, off, false);
-  vm.err = pexc.get();  // 吞掉回调异常：保留原异常继续回溯
-  vm.err_pending = ep;
 }
 
 // 守卫确保 mon_dispatch 抛错（OOM/PylThrown）也恢复原异常/挂起标志并弹出帧缓存，
@@ -802,10 +821,11 @@ void mon_exception_handled(VM& vm, CallInfo* ci, uint32_t off) {
   // 回调里抛出的异常（prop=false 被吞）会覆盖 vm.err——当前正在"处理"的原异常须原样保留
   Value saved_err = vm.err;
   PinGuard pe(vm, saved_err);
+  uint8_t ep = vm.err_pending;
+  MonErrRestoreGuard err_guard(vm, pe, ep);
   Value extra[1] = {saved_err};
   Value second = pyl_int(vm, (int64_t)off);
   mon_dispatch(vm, MEV_EXCEPTION_HANDLED, p, ci, second, extra, 1, off, false);
-  vm.err = pe.get();
 }
 
 void mon_stop_iteration(VM& vm, Proto* p, uint32_t off, Value value) {
@@ -850,7 +870,7 @@ Value mon_native_call(VM& vm, NativeFn fn, uint32_t args_base, int nargs, Dict* 
     pyl_throw(vm, pout.get());
   }
   PinGuard pres(vm, c.result);
-  Value extra[1] = {c.result};
+  Value extra[1] = {callable};  // 与 C_RAISE / sys.setprofile 一致：传 C 可调用对象而非返回值（L9）
   Value second = pyl_int(vm, (int64_t)off);
   mon_dispatch(vm, MEV_C_RETURN, p, vm.co->ci, second, extra, 1, off, false);
   return pres.get();

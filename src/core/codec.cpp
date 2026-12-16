@@ -100,6 +100,9 @@ static void put_charref(StrBuf& sb, VM& vm, uint32_t cp) {
 
 // 归一名 → 查别名表
 static bool enc_lookup(Str* raw, EncSpec* out) {
+  // 内嵌 NUL 的编码名不得被 C 字符串比较静默截断匹配（L8）
+  for (uint32_t i = 0; i < raw->len; i++)
+    if (raw->data[i] == '\0') return false;
   char buf[32];
   norm_name(raw, buf, sizeof buf);
   for (auto& a : ENC_ALIASES)

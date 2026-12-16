@@ -78,7 +78,8 @@ Heap::Heap(const Allocator& alloc, const HeapConfig& cfg)
       cfg_.minor_threshold_bytes ? cfg_.minor_threshold_bytes : (256u * 1024u);
 
   roots_.init(&alloc_, 64);
-  young_.init(&alloc_, cfg_.initial_blocks ? cfg_.initial_blocks : 8u,
+  young_.init(&alloc_,
+              cfg_.initial_blocks ? cfg_.initial_blocks : (cfg_.disable_young ? 1u : 8u),
               cfg_.max_blocks ? cfg_.max_blocks : 4096u, cfg_.chunk_bytes);
   old_.init(&alloc_);
 
@@ -475,7 +476,7 @@ GCObject* Heap::resurrect_finalizer(GCObject* obj) {
   if (!obj || (obj->marked & (OBJ_FORWARDED | OBJ_FINALIZED))) return obj;
 
   const TypeDescriptor& td = type_of(obj->tt);
-  GCObject* dst = old_.allocate(obj->tt, obj->size);
+  GCObject* dst = no_move_ ? nullptr : old_.allocate(obj->tt, obj->size);
 
   if (!dst) {
     // 老年代分配失败：原地钉住保活，队列仍登记（调用方必须尽快挂根）。
@@ -891,6 +892,7 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
     const TypeDescriptor& td = type_of(o->tt);
     if ((td.flags & kTypeWeak) && td.traverse) trace_object(o);
   }
+  propagate();  // 老年代 WeakRef 追踪产出的灰对象须在弱槽处理前完成标记
 
   // 4) 弱引用先按“不可达即清”处理（复活终结器之前，与 atomic_finish 同序；M1）。
   while (!weak_slots_.empty()) {

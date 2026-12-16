@@ -330,6 +330,10 @@ static pyl_value f_pow(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
   a.im = argf(api, vm, 1);
   b.re = argf(api, vm, 2);
   b.im = argf(api, vm, 3);
+  if (a.re == 0.0 && a.im == 0.0 && b.re < 0.0) {  // (0+0j) 的负实数幂：ZeroDivisionError（M23）
+    api->raise_exception(vm, "builtins", "ZeroDivisionError", "0j to a negative power");
+    return PYL_UNDEF;
+  }
   return ret2(api, vm, c_pow(a, b));
 } catch (const ExtFail&) {
   return PYL_UNDEF;

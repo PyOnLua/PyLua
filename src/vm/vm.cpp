@@ -5750,7 +5750,7 @@ Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, List* args) {
 }
 // 生成器/协程死亡出口公共体（pyl_resume 四处：未启动 throw 注入 / 首帧 bind_args错误 / 未捕获错误传播 / 正常耗尽）
 static Value co_die_exit(VM& vm, Coroutine* co, ResumeFrame* rf,
-                         Value val, bool err, bool* errored) {
+                         Value val, bool err, bool* errored, bool pep479 = true) {
   // 先恢复协程/恢复链状态再执行可分配的 PEP 479 转换，避免 OOM 异常 遗留悬垂 resume_top 栈指针
   co->status = CO_DEAD;
   co->active_frames = 0;
@@ -5768,7 +5768,7 @@ static Value co_die_exit(VM& vm, Coroutine* co, ResumeFrame* rf,
   co->gen_func = VAL_NONE;  // 死亡协程不再钉住 Function/参数表
   co->gen_args = nullptr;
   *errored = err;
-  if (err) val = gen_stopiter_to_runtime(vm, val);  // PEP 479：生成器体内逃出的 StopIteration
+  if (err && pep479) val = gen_stopiter_to_runtime(vm, val);  // PEP 479：生成器体内逃出的 StopIteration
   return val;  // 未根返回值：调用方必须立即写入扫描区/RootScope
 }
 
@@ -5845,7 +5845,8 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
       co->gen_func = VAL_NONE;
       co->gen_args = nullptr;
       stack_shrink_top(co, 0);
-      return co_die_exit(vm, co, &rf, vm.err, true, errored);
+      // 未启动生成器（CO_NEW）收到 throw：异常从未在帧内执行中逃出，不适用 PEP 479 转换（L1）
+      return co_die_exit(vm, co, &rf, vm.err, true, errored, false);
     }
     // 首启 bind_args/默认值 thunk 窗口：jb 仅作清理 owner 令牌；异常由外层 PylThrown catch 收口。
     vm.recover = &jb;

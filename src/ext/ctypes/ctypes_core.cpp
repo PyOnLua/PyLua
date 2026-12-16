@@ -927,16 +927,22 @@ static pyl_value f_write_bytes(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   int64_t off = ct_arg_int(api, vm, 1, "write_bytes");
   if (api->pending(vm)) return PYL_UNDEF;
   size_t n = 0;
-  const void* p = api->bytes_data(vm, api->arg(vm, 2), &n);
-  if (!p) {
+  pyl_value bv = api->arg(vm, 2);
+  if (api->type(vm, bv) != PYL_T_BYTES) {
     api->raise(vm, "write_bytes: expected bytes");
     return PYL_UNDEF;
   }
+  const void* p = api->bytes_data(vm, bv, &n);
+  if (!p && n > 0) {  // 空 bytes/bytearray 的指针可为 NULL（M23）
+    api->raise(vm, "write_bytes: expected bytes");
+    return PYL_UNDEF;
+  }
+  if (!p) p = "";
   if (n > 0 && addr == 0) {
     api->raise(vm, "write_bytes: null address");
     return PYL_UNDEF;
   }
-  memcpy((unsigned char*)(uintptr_t)addr + off, p, n);
+  if (n) memcpy((unsigned char*)(uintptr_t)addr + off, p, n);
   return PYL_NONE;
 }
 
@@ -1126,8 +1132,15 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
         av[i] = scratch[i];
       } else {
         size_t bn = 0;
-        const void* bp = api->bytes_data(vm, a, &bn);
-        if (bp) {
+        const void* bp = NULL;
+        int is_buf = api->type(vm, a) == PYL_T_BYTES;  // 空 bytearray/b'' 也是合法缓冲（M23）
+        if (is_buf) {
+          bp = api->bytes_data(vm, a, &bn);
+          if (!bp && bn > 0)
+            CT_CALL_ARG_FAIL("call_function: pointer arg %u expects bytes/int/None", i);
+          if (!bp) bp = "";
+        }
+        if (is_buf) {
           unsigned char* c;
           if (bn + 1 <= sizeof(cp_short[0])) {
             c = cp_short[i];  // 短字节串：栈缓冲（按实参下标独占，无需登记释放）
@@ -1136,7 +1149,7 @@ static pyl_value f_call_function(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
             if (!c) CT_CALL_FAIL("call_function: out of memory");
             cp_copies[ncp++] = c;
           }
-          memcpy(c, bp, bn);
+          if (bn) memcpy(c, bp, bn);
           c[bn] = 0;
           *(uintptr_t*)scratch[i] = (uintptr_t)c;
           av[i] = scratch[i];
@@ -1294,11 +1307,17 @@ static pyl_value f_make_bytes_box(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     return PYL_UNDEF;
   }
   size_t n = 0;
-  const void* p = api->bytes_data(vm, api->arg(vm, 0), &n);
-  if (!p) {
+  pyl_value bv = api->arg(vm, 0);
+  if (api->type(vm, bv) != PYL_T_BYTES) {  // 空 bytearray/b'' 亦为合法缓冲（M23）
     api->raise(vm, "make_bytes_box: expected bytes");
     return PYL_UNDEF;
   }
+  const void* p = api->bytes_data(vm, bv, &n);
+  if (!p && n > 0) {
+    api->raise(vm, "make_bytes_box: expected bytes");
+    return PYL_UNDEF;
+  }
+  if (!p) p = "";
   CtBuf* b = (CtBuf*)malloc(sizeof(CtBuf));
   if (!b) {
     api->raise(vm, "make_bytes_box: out of memory");
@@ -1310,7 +1329,7 @@ static pyl_value f_make_bytes_box(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
     api->raise(vm, "make_bytes_box: out of memory");
     return PYL_UNDEF;
   }
-  memcpy(b->data, p, n);
+  if (n) memcpy(b->data, p, n);
   b->data[n] = 0;
   b->size = (uint32_t)n;
   pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);

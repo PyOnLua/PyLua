@@ -277,10 +277,74 @@ struct Codegen {
   }
   template <class F>
   void for_each_fstr_sub(Node* e, F&& f) {
+    // 格式说明（spec）内也可嵌套 {...} 子表达式（如 f"{x:{width}.{prec}}"）：
+    // 作用域分析须同样下钻，否则其中海象泄漏/推导式/await 检查全部绕过（M9）。
+    auto scan_spec = [&](auto&& self, const std::string& sp) -> void {
+      size_t i = 0;
+      while (i < sp.size()) {
+        char c = sp[i];
+        if (c == '{') {
+          if (i + 1 < sp.size() && sp[i + 1] == '{') { i += 2; continue; }
+          size_t j = i + 1;
+          std::string expr;
+          int depth = 0;
+          char quote = 0;
+          bool esc = false;
+          while (j < sp.size()) {
+            char d = sp[j];
+            if (quote) {
+              expr.push_back(d);
+              if (esc) esc = false;
+              else if (d == '\\') esc = true;
+              else if (d == quote) quote = 0;
+              j++;
+              continue;
+            }
+            if (d == '\'' || d == '"') { quote = d; expr.push_back(d); j++; continue; }
+            if (d == '(' || d == '[' || d == '{') { depth++; expr.push_back(d); j++; continue; }
+            if (d == ')' || d == ']') { if (depth > 0) depth--; expr.push_back(d); j++; continue; }
+            if (d == '}' && depth == 0) break;
+            if (depth == 0 && (d == '!' || d == ':')) break;
+            expr.push_back(d);
+            j++;
+          }
+          if (!expr.empty()) {
+            Node* sub = parse_subexpr(expr, e->line);
+            if (sub) f(sub);
+          }
+          // 跳过转换符与嵌套规格（嵌套规格递归扫描）
+          if (j < sp.size() && sp[j] == '!') { j++; if (j < sp.size()) j++; }
+          std::string nested;
+          if (j < sp.size() && sp[j] == ':') {
+            j++;
+            int sdepth = 0;
+            while (j < sp.size()) {
+              char d = sp[j];
+              if (d == '{') { sdepth++; nested.push_back(d); j++; continue; }
+              if (d == '}') {
+                if (sdepth == 0) break;
+                sdepth--; nested.push_back(d); j++;
+                continue;
+              }
+              nested.push_back(d);
+              j++;
+            }
+          }
+          if (!nested.empty()) self(self, nested);
+          if (j < sp.size() && sp[j] == '}') j++;
+          i = j;
+          continue;
+        }
+        if (c == '}' && i + 1 < sp.size() && sp[i + 1] == '}') { i += 2; continue; }
+        i++;
+      }
+    };
     for (FStrPart& part : e->fparts) {
-      if (part.expr.empty()) continue;
-      Node* sub = parse_fstr_part(part, e->line);
-      if (sub) f(sub);
+      if (!part.expr.empty()) {
+        Node* sub = parse_fstr_part(part, e->line);
+        if (sub) f(sub);
+      }
+      if (!part.spec.empty()) scan_spec(scan_spec, part.spec);
     }
   }
   // 推导式内的海象目标绑定到**包含作用域**（PEP 572）：只收集 NK_Walrus 目标，
@@ -4684,17 +4748,18 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
 // 语法错误诊断：line[:col] + 源码行回显 + 脱字符（col=0 时只出行号）
 static void syn_diag(VM& vm, const char* src, uint32_t srclen, const char* chunk,
                      uint32_t line, uint32_t col, const std::string& msg) {
+  FILE* out = vm.errout ? vm.errout : stderr;  // errout 未初始化时不得把 nullptr 传给 fprintf（L5）
   if (col)
-    fprintf(vm.errout, "  File \"%s\", line %u, col %u\n", chunk, line, col);
+    fprintf(out, "  File \"%s\", line %u, col %u\n", chunk, line, col);
   else
-    fprintf(vm.errout, "  File \"%s\", line %u\n", chunk, line);
+    fprintf(out, "  File \"%s\", line %u\n", chunk, line);
   char lbuf[220];
   if (line > 0 && pyl_diag_extract_line(src, srclen, line, lbuf, sizeof(lbuf))) {
     uint32_t pad = col ? col - 1 : 0;
     if (pad > 199) pad = 199;
-    fprintf(vm.errout, "    %s\n    %*s^\n", lbuf, (int)pad, "");
+    fprintf(out, "    %s\n    %*s^\n", lbuf, (int)pad, "");
   }
-  fprintf(vm.errout, "    SyntaxError: %s\n", msg.c_str());
+  fprintf(out, "    SyntaxError: %s\n", msg.c_str());
 }
 
 Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* modname,
