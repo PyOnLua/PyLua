@@ -1294,19 +1294,16 @@ struct ScratchMem {
     vm_ = &vm;
     if (bytes <= sizeof(inline_buf)) return inline_buf;
     sb.init();
-    pyl_sb_register(vm, &sb);
     heap = true;
     sb.need(vm, (uint32_t)bytes);
     return sb.p;
   }
   void release(VM& vm) {
     if (!heap) return;
-    pyl_sb_unregister(vm, &sb);
     sb.free_buf(vm);
     heap = false;
   }
-  // 正常出口自动摘除登记：漏 release 会让 active_sbs 留下指向已销毁栈帧的悬垂项。
-  // StrBuf 无 RAII 析构——异常路径由 pyl_sb_cleanup(owner) 统一摘除/释放。
+  // 正常出口/异常展开统一由析构释放缓冲（free_buf 幂等）。
   ~ScratchMem() { if (vm_) release(*vm_); }
 };
 // 个数上限：暂存数组以 uint32 计容量，封顶 2^24 个（单个数组 ≤ 128MB）
@@ -4621,8 +4618,6 @@ void vm_destroy(VM* vm) {
   vm->strtab = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->gc.co_roots, 0, 0);
   vm->gc.co_roots = nullptr;
-  vm->alloc_fn(vm->alloc_ud, vm->pauses, 0, 0);
-  vm->pauses = nullptr;
   free(vm->diag_cache_buf);  // 诊断回显缓存（malloc 缓冲）
   {
      // 帧进了 free_cis；脚本执行中被销毁则链上还挂着帧——下面只释放 free_cis，这一段泄漏

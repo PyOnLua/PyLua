@@ -61,8 +61,6 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   vm.ext_kw = kw;
   if (v_is_ptr(n->owner) && v_ptr(n->owner)->tt == T_PLUGIN)
     vm.ext_self = (PluginObj*)v_ptr(n->owner);
-  jmp_buf jb;
-  jmp_buf* volatile saved = vm.recover;
   Coroutine* volatile co0 = vm.co;
   CallInfo* volatile ci0 = vm.co->ci;
   uint32_t volatile top0 = vm.co->stack_top;
@@ -71,7 +69,6 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t abi_base = abi_frame_mark(vm);
   uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  vm.recover = &jb;  // owner 令牌（仅地址比较）
   vm.abi_temp_floor = abi_base;
   Value r = VAL_NONE;
   try {
@@ -83,7 +80,7 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // H-13：返回句柄陈旧时 hval 只登记 pending 并给 None——不得当作成功值返回，转抛到本层 catch。
   if (vm.err_pending) throw PylThrown{};
   } catch (const PylThrown&) {
-    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+    pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;
     vm.ext_self = save_self;
@@ -94,7 +91,7 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   } catch (...) {
     // 非 PylThrown（坏新/自定义异常）：同一收口后转成脚本可见的 PylThrown，不让异常
     // 继续穿越外层 C 帧；C 侧清理已被栈展开跳过，至少保证 VM/ABI 帧状态一致。
-    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+    pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;
     vm.ext_self = save_self;
@@ -106,7 +103,6 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   abi_frame_release(vm, abi_base);
   vm.abi_temp_floor = save_abi_floor;
-  vm.recover = saved;
   vm.ext_self = save_self;
   vm.ext_args_base = save_base;
   vm.ext_nargs = save_n;
@@ -240,32 +236,25 @@ static const char* x_str_data(pyl_vm*, pyl_value, size_t*);
 static const void* x_bytes_data(pyl_vm*, pyl_value, size_t*);
 
 // C ABI 槽边界：槽内可能调用会执行用户代码/抛 PylThrown 的内核原语（dict_get_str 的
-// generic 键哈希、dict_set、pyl_call、getiter/iternext 等）。对齐 x_pcall_kw 建立
-// jmp_buf + pyl_land_recover 落点，异常收口 VM 帧/根/暂停栈水位后再登记 pending，
-// 不得把半损坏状态留给后续槽调用（审计-16 C6）。
+// generic 键哈希、dict_set、pyl_call、getiter/iternext 等）。建立 pyl_land_recover
+// 落点，异常收口 VM 帧/根水位后再登记 pending，不得把半损坏状态留给后续槽调用（审计-16 C6）。
 struct AbiSlotGuard {
   VM& vm;
-  jmp_buf jb;
-  jmp_buf* saved_recover;
   Coroutine* co0;
   CallInfo* ci0;
   uint32_t top0, roots0, pause0, localpin0, mon_cb0;
   bool active = true;
   explicit AbiSlotGuard(VM& v)
-      : vm(v), saved_recover(v.recover), co0(v.co), ci0(v.co->ci),
+      : vm(v), co0(v.co), ci0(v.co->ci),
         top0(v.co->stack_top), roots0(v.co->roots_n), pause0(v.pause_n),
-        localpin0(v.local_pin_n), mon_cb0(v.mon ? v.mon->in_cb_mask : 0) {
-    vm.recover = &jb;
-  }
-  ~AbiSlotGuard() {
-    if (active) vm.recover = saved_recover;
-  }
+        localpin0(v.local_pin_n), mon_cb0(v.mon ? v.mon->in_cb_mask : 0) {}
+  ~AbiSlotGuard() = default;
   AbiSlotGuard(const AbiSlotGuard&) = delete;
   AbiSlotGuard& operator=(const AbiSlotGuard&) = delete;
   void land() noexcept {
     if (!active) return;
     if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
-    pyl_land_recover(vm, &jb, saved_recover, co0, ci0, top0, roots0, pause0, localpin0);
+    pyl_land_recover(vm, co0, ci0, top0, roots0, pause0, localpin0);
     active = false;
   }
 };
@@ -791,49 +780,42 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
     if (vm.err_pending) { if (err) *err = 1; return PYL_NONE; }
     // 必须先于 entry_roots_n 快照构造：落点恢复水位后，守卫槽仍在有效区间内。
     PinGuard pkw(vm, kwv);
-    // kwdict 校验必须放在 vm.recover = &jb 之前：早期 return 若跳过 saved 恢复，
-    // vm.recover 会悬垂指向本函数已销毁的栈上 jmp_buf。
     if (kwdict != PYL_NONE) {
       if (!v_is_ptr(kwv) || v_ptr(kwv)->tt != T_DICT) { if (err) *err = 1; return PYL_NONE; }
       kw = (Dict*)v_ptr(kwv);
     }
 
-    jmp_buf jb;
-    jmp_buf* volatile saved = vm.recover;
     Coroutine* volatile co0 = vm.co;
     CallInfo* volatile ci0 = vm.co->ci;
     uint32_t volatile top0 = vm.co->stack_top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
     uint32_t volatile localpin_n0 = vm.local_pin_n;
-    vm.recover = &jb;  // owner 令牌（仅地址比较）
     try {
       std::vector<Value> av((size_t)(n > 0 ? n : 0));
-      CxxGuard<std::vector<Value>> gav(vm, &av);
       for (int i = 0; i < n; i++) av[(size_t)i] = hval(vm, args[i]);
       Value fnv = hval(vm, fn);
       if (vm.err_pending) throw PylThrown{};
       kw = v_is_ptr(pkw.get()) ? (Dict*)v_ptr(pkw.get()) : nullptr;
       Value out = pyl_call_kw(vm, fnv, n ? av.data() : nullptr, (uint32_t)n, kw);
       if (vm.err_pending) throw PylThrown{};  // 错误码版 raise：非抛出投递在边界统一转抛
-      vm.recover = saved;
       return api_ret(vm, out);
     } catch (const PylThrown&) {
-      // PinGuard/CxxGuard 已在栈展开时析构；落点只收口 VM 状态。
-      pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+      // PinGuard 已在栈展开时析构；落点只收口 VM 状态。
+      pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
       vm.err_pending = 0;
       Value e = vm.err;
       if (err) *err = 1;
       return api_ret(vm, e);
     } catch (...) {
       // bad_alloc/外来异常同样不得穿过 C ABI；先收口 VM/根/帧水位，再转 MemoryError。
-      pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+      pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
       if (!vm.err_pending) abi_oom_pending(vm);
       if (err) *err = 1;
       return api_ret(vm, vm.err);
     }
   } catch (...) {
-    // 外层：kw 解码/PinGuard 构造（gc_pin 扩容 OOM）等前置段失败；vm.recover 尚未改写。
+    // 外层：kw 解码/PinGuard 构造（gc_pin 扩容 OOM）等前置段失败。
     if (!vm.err_pending) abi_oom_pending(vm);
     if (err) *err = 1;
     return api_ret(vm, vm.err);
@@ -1362,8 +1344,6 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   vm.ext_nargs = nargs;
   vm.ext_kw = kw;
   vm.ext_self = po;
-  jmp_buf jb;
-  jmp_buf* volatile saved = vm.recover;
   Coroutine* volatile co0 = vm.co;
   CallInfo* volatile ci0 = vm.co->ci;
   uint32_t volatile top0 = vm.co->stack_top;
@@ -1372,7 +1352,6 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   uint32_t abi_base = abi_frame_mark(vm);
   uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  vm.recover = &jb;  // owner 令牌（仅地址比较）
   vm.abi_temp_floor = abi_base;
   Value r = VAL_NONE;
   try {
@@ -1383,7 +1362,7 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   // H-13：陈旧句柄在 hval 中只登记 pending——必须转抛，不能以 None 成功返回。
   if (vm.err_pending) throw PylThrown{};
   } catch (const PylThrown&) {
-    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+    pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;
     vm.ext_self = save_self;
@@ -1392,7 +1371,7 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
     vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
     throw;
   } catch (...) {
-    pyl_land_recover(vm, &jb, saved, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+    pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;
     vm.ext_self = save_self;
@@ -1405,7 +1384,6 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   abi_frame_release(vm, abi_base);
   vm.abi_temp_floor = save_abi_floor;
   vm.ext_self = save_self;
-  vm.recover = saved;
   vm.ext_args_base = save_base;
   vm.ext_nargs = save_n;
   vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
@@ -1420,17 +1398,10 @@ struct HookFrame {
   uint32_t base;
   uint32_t save_floor;
   bool active;
-  JmpCleanup jc;
-  static void on_jmp(void* p, VM&) { static_cast<HookFrame*>(p)->finish(); }
   HookFrame(VM& v, PluginObj* po)
       : vm(v), save_self(v.ext_self), base(abi_frame_mark(v)), save_floor(v.abi_temp_floor), active(true) {
     v.ext_self = po;
     v.abi_temp_floor = base;
-    jc.fn = &on_jmp;
-    jc.p = this;
-    jc.owner = nullptr;
-    jc.next = nullptr;
-    pyl_cxx_register(v, &jc);
   }
   void finish() {
     if (!active) return;
@@ -1439,10 +1410,7 @@ struct HookFrame {
     vm.abi_temp_floor = save_floor;
     vm.ext_self = save_self;
   }
-  ~HookFrame() {
-    pyl_cxx_unregister(vm, &jc);
-    finish();
-  }
+  ~HookFrame() { finish(); }
   HookFrame(const HookFrame&) = delete;
   HookFrame& operator=(const HookFrame&) = delete;
 };

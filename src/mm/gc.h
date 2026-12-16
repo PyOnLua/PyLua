@@ -203,6 +203,8 @@ class Heap {
   void mark_object_slot(GCObject** slot);
   void mark_object(GCObject* obj);
   void note_weak_slot(Value* slot);
+  // 老年代对象释放通知（OldSpace sweep/destroy 调用；维护弱类型对象独立链表，避免 minor 扫全老年代）
+  void note_old_object_freed(GCObject* obj) noexcept;
 
   // ---- 错误 ----
   [[nodiscard]] ErrorState& errors() noexcept { return errors_; }
@@ -284,6 +286,8 @@ class Heap {
   [[nodiscard]] bool holder_has_young_child(GCObject* holder);
   // 老年代对象入记忆集（有 traverse 才入；已入集则跳过）。分配/晋升/复活/屏障共用。
   void register_remembered(GCObject* obj) noexcept;
+  // 老年代弱类型对象（kTypeWeak）登记：minor 只重扫此表，不再遍历整条老年代链。
+  void register_old_weak(GCObject* obj) noexcept;
 
   static void visit_value_cb(void* ctx, Value* slot);
   static void visit_object_cb(void* ctx, GCObject** slot);
@@ -306,6 +310,7 @@ class Heap {
   std::vector<GCObject*> remembered_;
   std::vector<GCObject*> promoted_this_minor_;
   std::vector<Value*> weak_slots_;
+  std::vector<GCObject*> old_weak_;   // 老年代 kTypeWeak 对象（minor 弱槽重扫的独立集合）
   std::vector<Value> final_queue_;
 
   ErrorState errors_;

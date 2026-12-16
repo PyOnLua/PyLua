@@ -508,19 +508,16 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
   Value it = VAL_NONE;
   LocalPin lp_seq(vm, seq);
   {
-    jmp_buf jb;  // owner 令牌（仅地址比较）
-    jmp_buf* volatile saved = vm.recover;
     Coroutine* volatile entry_co = vm.co;
     CallInfo* volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->stack_top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
     uint32_t volatile localpin_n0 = vm.local_pin_n;
-    vm.recover = &jb;
     try {
     it = pyl_getiter(vm, seq);
     } catch (const PylThrown&) {
-      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+      pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
                        localpin_n0);
       if (exc_is(vm, vm.err, EXC_TYPE)) {
         vm.err = VAL_NONE;
@@ -529,12 +526,11 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
       }
       throw;
     } catch (...) {
-      // L20：非 PylThrown（bad_alloc 等）也必须恢复落点/recover，避免悬垂 jmp_buf
-      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+      // L20：非 PylThrown（bad_alloc 等）也必须恢复落点
+      pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
                        localpin_n0);
       throw;
     }
-    vm.recover = saved;
   }
   PinGuard ipin(vm, it);  // 迭代器建即钉（容器源=现造 T_ITER）——早于 StrBuf 登记与 IterGuard 构造
 

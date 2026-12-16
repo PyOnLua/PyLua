@@ -1734,44 +1734,33 @@ static void gc_bump_addr_epoch(VM& vm) {
   }
 }
 
-static void gc_sync_stats(VM& vm) {
-  GC& g = vm.gc;
-  if (!g.heap) return;
-  const mm::HeapStats s = g.heap->stats();
-  g.young_used = s.young_used;
-  g.young_cap = s.young_capacity;
-  g.old_bytes = s.old_bytes;
-  g.total_bytes = s.young_used + s.old_bytes;  // 对象字节（载荷另计：payload_bytes）
-  g.minor_count = s.minor_count;
-  g.major_count = s.major_count;
-  g.step_debt = g.heap->step_debt();
-  switch (g.heap->phase()) {
-    case mm::Heap::Phase::Idle: g.phase = GCS_PAUSE; break;
-    case mm::Heap::Phase::MinorMark: g.phase = GCS_PAUSE; break;
-    case mm::Heap::Phase::MajorPropagate: g.phase = GCS_PROPAGATE; break;
-    case mm::Heap::Phase::MajorAtomic: g.phase = GCS_ATOMIC; break;
-    case mm::Heap::Phase::MajorSweep: g.phase = GCS_SWEEP; break;
-  }
+static inline size_t gc_real_young(const GC& g) {
+  return g.heap ? g.heap->young_used() : 0;
 }
+static inline size_t gc_real_old(const GC& g) {
+  return g.heap ? g.heap->old_bytes() : 0;
+}
+static inline size_t gc_real_total(const GC& g) { return gc_real_young(g) + gc_real_old(g); }
 
 void gc_update_thresholds(VM& vm) {
   GC& g = vm.gc;
   if (!g.heap) return;
-  gc_sync_stats(vm);
+  const mm::HeapStats hs = g.heap->stats();
   // minor 触发线（旧口径）：total_bytes × minor_frac_pct%（下限 256 KiB）。
   // 禁搬基线不晋升：存活 young 会留在年轻代，阈值必须高于 2×存活量，否则“刚收完仍超线”
   // 会让每个安全点都重跑 minor（boom 类长活集用例退化为死循环）。
   {
     uint32_t pct = g.minor_frac_pct ? g.minor_frac_pct : 25;
-    size_t live_floor = g.young_used * 2;
-    size_t th = g.total_bytes / 100u * pct;
+    size_t live_floor = hs.young_used * 2;
+    size_t th = gc_real_total(g) / 100u * pct;
     if (th < live_floor) th = live_floor;
     if (th < 256u * 1024u) th = 256u * 1024u;
     g.minor_threshold = th;
   }
   g.heap->set_minor_threshold(g.minor_threshold);
-  g.young_trigger =
-      g.young_cap ? (g.young_cap * (g.young_fill_pct ? g.young_fill_pct : 90u)) / 100u : 0;
+  g.young_trigger = hs.young_capacity
+                        ? (hs.young_capacity * (g.young_fill_pct ? g.young_fill_pct : 90u)) / 100u
+                        : 0;
   if (g.young_trigger < g.minor_threshold) g.young_trigger = g.minor_threshold;
   // payload 触发线（旧口径）：以外置载荷当前量为基（+pct%），随每次阈值重算滚动；
   // 固定 1 MiB 会让大载荷程序每个安全点都判定到期。
@@ -1788,10 +1777,9 @@ static void gc_note_major_end(VM& vm) {
   GC& g = vm.gc;
   g.minor_since_major = 0;
   g.heap->reset_step_debt();
-  gc_sync_stats(vm);
   // 基线必须含年轻代存活量（与 minor 收尾同口径）：只记老年代会让"major 刚结束"就被
   // 增长判据误判成 2× 超限，进而在每个安全点反复触发全量回收。
-  g.live_bytes_last_major = g.total_bytes;
+  g.live_bytes_last_major = gc_real_total(g);
   g.live_payload_last_major = g.payload_bytes;
 }
 
@@ -1805,11 +1793,10 @@ void gc_minor(VM& vm) {
   // 地址键代际推进入 Heap::on_collection_end 钩子（清扫/搬迁完成后、终结器 drain 之前），
   // 失败/抛错路径也不会跳过（审计-16 C3）。
   (void)g.heap->collect_minor(false, no_move);
-  gc_sync_stats(vm);
   // 增长基线仅由 gc_note_major_end() 更新（并在初始为 0 时建档）：每次 minor 覆写会把
   // 持续晋升到老年代的垃圾/循环引用不断抬进基线，使 major_growth_pct 永不触发。
   if (g.live_bytes_last_major == 0 && g.live_payload_last_major == 0) {
-    g.live_bytes_last_major = g.total_bytes;
+    g.live_bytes_last_major = gc_real_total(g);
     g.live_payload_last_major = g.payload_bytes;
   }
   gc_update_thresholds(vm);
@@ -1851,7 +1838,8 @@ void gc_full(VM& vm) {
 // 增量 major 单步预算：分配债 × stepmul%（下限 256 KiB，避免脚本长时间不分配时
 // 每安全点只啃一丁点导致周期拖长；上限即债本身，分配越快周期越短）。
 static size_t gc_major_budget(const GC& g) {
-  size_t debt = g.step_debt ? g.step_debt : (256u * 1024u);
+  const size_t real_debt = g.heap ? g.heap->step_debt() : 0;
+  size_t debt = real_debt ? real_debt : (256u * 1024u);
   if (debt < 256u * 1024u) debt = 256u * 1024u;
   uint32_t sm = g.stepmul_pct ? g.stepmul_pct : 50;
   size_t b = debt / 100u * sm + 1024u;
@@ -1869,7 +1857,6 @@ void gc_check(VM& vm) {
   if (!g.heap || g.freeze || g.user_pause) return;
   if (!g.del_str && !g.oom_pending) g.del_str = pyl_str_c(vm, "__del__");
   mm::Heap& h = *g.heap;
-  gc_sync_stats(vm);  // 判据用实时字节（gc_due 门控只看 Heap 实时值）
 
   if (h.major_active()) {
     const mm::Heap::Phase p0 = h.phase();
@@ -1884,7 +1871,6 @@ void gc_check(VM& vm) {
     // （早于 drain_finalizers）；mid-sweep 每步仍在此推进，避免释放地址被复用。
     if (p0 == mm::Heap::Phase::MajorSweep && more) gc_bump_addr_epoch(vm);
     g.heap->reset_step_debt();
-    gc_sync_stats(vm);
     gc_drain_weak_callbacks(vm);
     return;
   }
@@ -1894,28 +1880,29 @@ void gc_check(VM& vm) {
     return;
   }
 
+  const size_t old_real = h.old_bytes();
+  const size_t total_real = h.young_used() + old_real;
   // 老年代软上限：命中后 disarm，回落到 7/8 以下再 arm——避免"刚收完仍超限"
   // 在每个安全点反复触发全量回收。
   if (g.old_limit_bytes) {
     const size_t rearm = g.old_limit_bytes - g.old_limit_bytes / 8u;
-    if (!g.old_limit_armed && g.old_bytes <= rearm) g.old_limit_armed = 1;
+    if (!g.old_limit_armed && old_real <= rearm) g.old_limit_armed = 1;
   }
   // major 判据（旧口径）：软上限命中，或 (总字节+载荷) 相对上次 major 存活量增长超过 growth%。
   const bool over_limit =
-      g.old_limit_bytes && g.old_limit_armed &&
-      (g.old_bytes >= g.old_limit_bytes || h.old_bytes() >= g.old_limit_bytes);
+      g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes;
   const uint32_t gp = g.major_growth_pct ? g.major_growth_pct : 200;
   const size_t base_live = g.live_bytes_last_major + g.live_payload_last_major;
   // 基线未建立（首次回收前）不做增长判定：否则任何分配都会命中 2×0。
   // 用 long double 做溢出安全比较（MSVC 无 __int128；M3）
   const bool grows = base_live != 0 &&
-                     (long double)(g.total_bytes + g.payload_bytes) * 100.0L >
+                     (long double)(total_real + g.payload_bytes) * 100.0L >
                          (long double)base_live * (long double)gp;
   const bool major_due =
       over_limit ||
       grows ||
       (g.major_min_minors && g.minor_since_major >= g.major_min_minors &&
-       g.total_bytes >= g.major_min_bytes);
+       total_real >= g.major_min_bytes);
   if (major_due) {
     if (over_limit) {
       ++g.old_limit_hits;
@@ -1937,7 +1924,6 @@ void gc_check(VM& vm) {
       h.reset_step_debt();
     }
     g.minor_since_major = 0;
-    gc_sync_stats(vm);
     gc_update_thresholds(vm);
     return;
   }
@@ -1956,7 +1942,6 @@ void gc_check(VM& vm) {
     // 避免 has_pending_finalizers() 让每个安全点都进 gc_check 却永不执行。
     if (g.heap->has_pending_finalizers()) g.heap->drain_pending_finalizers();
   }
-  gc_sync_stats(vm);
   gc_update_thresholds(vm);
 }
 
@@ -2077,7 +2062,7 @@ bool pyl_gc_set_young(VM& vm, size_t bytes) {
 size_t pyl_gc_get_young(const VM& vm) {
   // requested 优先（软配置口径：请求值原样回读；实际 Immix 容量见 stats young_cap_effective）。
   if (vm.gc.young_target) return vm.gc.young_target;
-  return vm.gc.young_cap ? vm.gc.young_cap : vm.gc.young_target;
+  return vm.gc.heap ? vm.gc.heap->stats().young_capacity : 0;
 }
 
 void pyl_gc_set_young_fill(VM& vm, uint32_t pct) {
@@ -2137,41 +2122,6 @@ void pyl_gc_disable(VM& vm) { if (vm.gc.user_pause != 0xFF) vm.gc.user_pause++; 
 void pyl_gc_enable(VM& vm) { if (vm.gc.user_pause) vm.gc.user_pause--; }
 bool pyl_gc_is_disabled(const VM& vm) { return vm.gc.user_pause != 0; }
 
-// ---- 禁 GC 守卫的登记栈 ----
-// 登记项放在 VM 自己的数组里，不放守卫对象里：catch 落点恢复时只读这里，不读已经被抛弃的栈帧。
-uint32_t pyl_gc_pause_enter(VM& vm) {
-  if (vm.pause_n == vm.pause_cap) {
-    uint32_t ncap = vm.pause_cap ? vm.pause_cap * 2 : 16;
-    vm.pauses = (GcPauseRec*)pyl_realloc_checked(vm, vm.pauses,
-        (size_t)vm.pause_cap * sizeof(GcPauseRec), (size_t)ncap * sizeof(GcPauseRec));
-    vm.pause_cap = ncap;
-  }
-  GcPauseRec& r = vm.pauses[vm.pause_n];
-  r.owner = vm.recover;
-  r.pause0 = vm.gc.user_pause;
-  if (vm.gc.user_pause != 0xFF) vm.gc.user_pause++;
-  return vm.pause_n++;
-}
-void pyl_gc_pause_leave(VM& vm, uint32_t idx) {
-#ifdef PYLUA_APICHECK
-  if (idx + 1 != vm.pause_n) {  // 守卫只能按栈序出栈：被拷贝、构造在堆上，或某个落点多弹 / 少弹
-    fprintf(stderr, "[apicheck] GcPause 析构: 登记下标 %u 不是栈顶 %u\n", idx, vm.pause_n);
-    abort();
-  }
-#endif
-  if (idx < vm.pause_n) {
-    vm.gc.user_pause = (uint8_t)vm.pauses[idx].pause0;
-    vm.pause_n = idx;
-  }
-}
-void pyl_gc_pause_land(VM& vm, uint32_t depth) {
-  if (vm.pause_n > depth) {
-    // 被弹的最外层那项入栈前的计数 = 落点所在帧进入守卫之前的计数
-    vm.gc.user_pause = (uint8_t)vm.pauses[depth].pause0;
-    vm.pause_n = depth;
-  }
-}
-
 // vm_create 调用：构造 Heap、注册类型、装 hooks。
 void gc_heap_create(VM& vm, size_t immix_chunk_bytes) {
   mm::HeapConfig cfg;
@@ -2192,7 +2142,6 @@ void gc_heap_create(VM& vm, size_t immix_chunk_bytes) {
   gc_install_hooks(vm);
   // __del__ 预解析必须在用户代码之前完成：OOM 失败窗内的回收入口不得再分配。
   vm.gc.del_str = pyl_str_c(vm, "__del__");
-  gc_sync_stats(vm);
   gc_update_thresholds(vm);
 }
 

@@ -186,6 +186,7 @@ struct SerEnc {
   int depth = 0;
 
   explicit SerEnc(VM& v) : vm(v) { sb.init(); }
+  ~SerEnc() { sb.free_buf(vm); }
 
   [[noreturn]] void fail_type(const char* t) {
     // 【审计 P1 2026-11-22】freeze/缓冲清理统一交入口 catch 落地（pyl_sb_cleanup + freeze--）：此处散点解冻与落地并存会双重递减
@@ -948,41 +949,29 @@ static Dict* ser_registry(VM& vm);  // 定义见下
 Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "dumps() takes exactly one argument");
   vm.gc.freeze++;
-  // 【审计 P1 2026-11-22】__getstate__ 可抛用户异常
+  // 【审计 P1 2026-11-22】__getstate__ 可抛用户异常；缓冲由 SerEnc 析构释放。
   SerEnc e(vm);
-  jmp_buf dz_jb;  // owner 令牌（仅地址比较）
-  jmp_buf* volatile dz_saved = vm.recover;
   Coroutine* volatile dz_co = vm.co;
   CallInfo* volatile dz_ci = vm.co->ci;
   uint32_t volatile dz_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  vm.recover = &dz_jb;
   try {
-  {
-    pyl_sb_register(vm, &e.sb);
     e.sb.putc1(vm, (char)0x04);  // v4 版本字节
     e.enc(SR_ARG(0));
-    Bytes* out = pyl_new_bytes(vm, e.sb.p, e.sb.len);  // 登记期分配：OOM 落地经 sb_cleanup 回收
-    pyl_sb_unregister(vm, &e.sb);
+    Bytes* out = pyl_new_bytes(vm, e.sb.p, e.sb.len);
     e.sb.free_buf(vm);
     vm.gc.freeze--;
-    vm.recover = dz_saved;
     return v_ptrv(out);
-  }
   } catch (const PylThrown&) {
-    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
-                     localpin_n0);
+    pyl_land_recover(vm, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0, localpin_n0);
     vm.gc.freeze--;
-    e.memo.release();
     throw;
   } catch (...) {
-    // 非 PylThrown（std::bad_alloc 等）：同一收口，避免 freeze/recover/缓冲泄漏。
-    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
-                     localpin_n0);
+    // 非 PylThrown（std::bad_alloc 等）：同一收口，避免 freeze 泄漏。
+    pyl_land_recover(vm, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0, localpin_n0);
     vm.gc.freeze--;
-    e.memo.release();
     throw;
   }
 }
@@ -993,43 +982,31 @@ bool pyl_ser_dumps_buf(VM& vm, Value v, char** out_p, uint32_t* out_n) {
   if (out_n) *out_n = 0;
   vm.gc.freeze++;
   SerEnc e(vm);
-  jmp_buf dz_jb;
-  jmp_buf* volatile dz_saved = vm.recover;
   Coroutine* volatile dz_co = vm.co;
   CallInfo* volatile dz_ci = vm.co->ci;
   uint32_t volatile dz_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  vm.recover = &dz_jb;
   try {
-  {
-    pyl_sb_register(vm, &e.sb);
     e.sb.putc1(vm, (char)0x04);
     e.enc(v);
     uint32_t len = e.sb.len;
     char* buf = (char*)malloc(len ? len : 1);  // 调用方 free
     if (!buf) pyl_throw_oom(vm, len);
     if (len) memcpy(buf, e.sb.p, len);
-    pyl_sb_unregister(vm, &e.sb);
     e.sb.free_buf(vm);
     vm.gc.freeze--;
-    vm.recover = dz_saved;
     if (out_p) *out_p = buf;
     if (out_n) *out_n = len;
     return true;
-  }
   } catch (const PylThrown&) {
-    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
-                     localpin_n0);
+    pyl_land_recover(vm, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0, localpin_n0);
     vm.gc.freeze--;
-    e.memo.release();
     throw;
   } catch (...) {
-    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
-                     localpin_n0);
+    pyl_land_recover(vm, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0, localpin_n0);
     vm.gc.freeze--;
-    e.memo.release();
     throw;
   }
 }
@@ -1082,32 +1059,26 @@ Value pyl_ser_registry(VM& vm, uint32_t, int, Dict*) {
 static Value ser_decode(VM& vm, const char* data, uint32_t len, Dict* classes, Value pin) {
   SerDec d(vm, data, len);
   vm.gc.freeze++;
-  jmp_buf dz_jb;
-  jmp_buf* volatile dz_saved = vm.recover;
   Coroutine* volatile dz_co = vm.co;
   CallInfo* volatile dz_ci = vm.co->ci;
   uint32_t volatile dz_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  vm.recover = &dz_jb;
   try {
   [[maybe_unused]] PinGuard spg(vm, pin);  // L3 守卫化：解码期间保活输入缓冲宿主（异常残留=一帧过度保活，自愈）
   d.check_version();
   Value r = d.dec(classes);
   if (d.i != d.n) d.fail("trailing data");
   vm.gc.freeze--;
-  vm.recover = dz_saved;
   return r;
   } catch (const PylThrown&) {
-    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
-                     localpin_n0);
+    pyl_land_recover(vm, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0, localpin_n0);
     vm.gc.freeze--;
     std::vector<Value>().swap(d.refs);
     throw;
   } catch (...) {
-    pyl_land_recover(vm, &dz_jb, dz_saved, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0,
-                     localpin_n0);
+    pyl_land_recover(vm, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0, localpin_n0);
     vm.gc.freeze--;
     std::vector<Value>().swap(d.refs);
     throw;

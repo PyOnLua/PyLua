@@ -9,12 +9,10 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
-#include <csetjmp>
 #include <cstdarg>
 #include <cmath>
 
-// 新轨：内核不再使用非局部跳转。`jmp_buf` 仅作为“受保护帧 owner 令牌”的
-// 地址类型保留（清理登记只比较指针，不实际跳转）。
+// 内核彻底零非局部跳转：错误统一走 C++ 异常展开，确定性清理全部由标准 RAII 析构完成。
 
 #include "host/pylua_ext.h"
 #include "mm/value.h"   // 值层单一来源（与 src/mm 共用一份定义）
@@ -27,17 +25,6 @@ namespace mm { class ImmixSpace; struct Allocator; }  // src/mm 内存管理内�
 
 // C++ 异常控制流载体：异常对象只存 VM::err；PylThrown 无载荷。
 using mm::PylThrown;
-// 协程 yield：从字节码循环抛到 pyl_resume 的专用载具。
-struct PylYield {};
-
-// 落点清理项：C++ 容器/OS 句柄的确定性清理——按 owner jmp_buf 登记，
-// 落点统一执行 fn（析构/close/free）。正常出口由 CxxGuard 析构注销（不重复执行）。
-struct JmpCleanup {
-  void (*fn)(void* p, VM& vm);
-  void* p;
-  jmp_buf* owner;
-  JmpCleanup* next;
-};
 
 // ---- §3 值与内存表示：NaN-Boxing（技术方案 §3.1） ----
 // 单一来源：src/mm/value.h（引擎与 src/mm 共用 Value/box/单例/取值器/GCObject 头）。
@@ -765,18 +752,14 @@ struct GC {
   struct UidEnt { GCObject* o; uint64_t uid; };
   UidEnt* uids; uint32_t uids_cap; uint32_t uids_n; uint32_t uids_tomb;
   uint64_t next_uid;             // 稳定身份号（id()/identity hash）：单调递增，跨搬迁不变
-  // ================= 策略 / 统计（facade 维护；外部仍读） =================
+  // ================= 策略 / 统计（单一事实源：字节/次数/阶段直读 mm::Heap；facade 只留策略） =================
   size_t payload_bytes;          // 容器外置块活字节估算
   size_t payload_peak;
   size_t payload_trigger;        // payload 触发线
   size_t live_payload_last_major;
   size_t minor_threshold;        // minor 触发线（Heap young_used 比较）
   size_t young_trigger;          // Immix 填充触发线
-  size_t young_used;             // Immix 当前分配字节（安全点快照）
-  size_t young_cap;              // Immix 预算字节
   size_t young_target;           // 配置目标预算
-  size_t old_bytes;              // 老年代当前字节（含未清扫垃圾）
-  size_t total_bytes;            // young + old
   size_t live_bytes_last_major;
   size_t old_limit_bytes;        // 0=自动（max(8MiB, 2*live_old)）
   uint32_t old_limit_hits;
@@ -787,13 +770,9 @@ struct GC {
   size_t major_min_bytes;        // 默认 1 MiB
   uint32_t stepmul_pct;          // 增量 major 步进预算倍率
   uint32_t minor_frac_pct;       // minor 触发线 = total_bytes * pct%（下限 256KiB）
-  uint32_t minor_count;          // 累计 minor 次数
-  uint32_t major_count;          // 累计 major 次数
   uint32_t minor_since_major;    // 上次 major 之后的 minor 次数
   uint32_t co_scanned;           // 协程栈扫描次数（诊断）
   uint32_t co_skipped;           // 挂起且无幼年引用的协程跳扫次数（诊断）
-  uint8_t phase;                 // 镜像 Heap::Phase：0 Idle / 1 Minor / 2 Prop / 3 Atomic / 4 Sweep
-  size_t step_debt;              // 增量 major 分配债
   // young 配置面（mm::Heap 固定 Immix 容量，运行时只能限制增长上限；
   // requested/effective 分开暴露，auto 已退役但保留占位字段）
   uint8_t young_auto;            // 占位：自动调参已退役（写入后原样读回）
@@ -823,12 +802,9 @@ struct GC {
 // 字符串构建器（先于 VM 声明；VM 持有 traceback 缓冲）P1-2
 struct StrBuf {
   char* p; uint32_t len, cap;
-  StrBuf* next_active;   // 活动登记链（未登记= nullptr）
-  jmp_buf* owner;        // 登记时的 vm.recover——清理只认本层
   // 不抛错扩容：nofail=1 时 need 直接走 alloc_fn，失败只置 failed、put/putc1 丢弃写入——绝不 pyl_error。
   uint8_t nofail, failed;
-  void init() { p = nullptr; len = cap = 0; next_active = nullptr; owner = nullptr;
-                nofail = failed = 0; }
+  void init() { p = nullptr; len = cap = 0; nofail = failed = 0; }
   void need(VM& vm, uint32_t n);
   void put(VM& vm, const char* s, uint32_t n);
   void putc1(VM& vm, char c);
@@ -838,8 +814,8 @@ struct StrBuf {
 };
 
 struct ResumeFrame {
-  jmp_buf jb; ResumeFrame* prev; uint32_t native_depth;
-  Coroutine* co; Coroutine* caller;   // 恢复者上下文：落点 pyl_land_recover 读取
+  ResumeFrame* prev; uint32_t native_depth;
+  Coroutine* co; Coroutine* caller;   // 恢复者上下文：死亡/异常出口读取
   // 精确根水位：恢复者协程的 roots_n，进入受保护调用前写入；落点恢复。
   uint32_t roots_n0;
 };
@@ -854,8 +830,7 @@ struct InlineResume {
   uint32_t gen_roots_n0;   // 生成器进入内联时的 roots_n：yield/耗尽时收口
 };
 
-// 禁 GC 守卫的登记项：记"入栈时的计数"与登记时的恢复点（只用于诊断）。
-struct GcPauseRec { jmp_buf* owner; uint32_t pause0; };
+// 禁 GC 守卫：RAII 自身保存进入时的计数并在析构恢复（嵌套按栈序），VM 只保留活动深度计数。
 
 enum Rid : uint8_t {
   RID_EQ, RID_NE, RID_LT, RID_LE, RID_GT, RID_GE,
@@ -896,7 +871,6 @@ struct VM {
   Upvalue* open_upvals;
   // 错误通道
   Value err; uint8_t err_pending;
-  jmp_buf* recover;              // pylD_throw 目标（execute 内）
   // 世界
   Dict* builtins;
   Dict* modules;
@@ -938,8 +912,6 @@ struct VM {
   char scratch[2][96];           // 类型名等临时缓冲
   uint8_t scratch_i;
   StrBuf tb;                     // traceback 收集缓冲
-  StrBuf* active_sbs;         // P1-2：活动 StrBuf 登记链头（异常出口确定性清理）
-  JmpCleanup* cxx_cleanups;   // H14：C++ 容器/OS 句柄落点确定性清理链
   // 诊断回显缓存（unwind 首帧源码行；同文件反复报错免重复 IO——vm_destroy 释放）
   Str* diag_cache_path;
   char* diag_cache_buf;
@@ -955,8 +927,8 @@ struct VM {
   // （native PinGuard/RootScope 根槽）。GC 只在显式 safepoint 触发（见 gc_safepoint/pyl_gc_poll）。
   // 元类 __call__ 默认实现的一次性跳过标记（typing 轮 3c）
   Value meta_call_skip;        // VAL_UNDEF = 无标记
-  // 禁 GC 守卫的登记栈：pauses[0, pause_n)，栈顶是最近进入的守卫。按需分配（第一次 GcPause 才分配），走 vm.alloc_fn（vm_destroy 释放）
-  GcPauseRec* pauses; uint32_t pause_n, pause_cap;
+  // 活动 GcPause 守卫嵌套深度（诊断/APICHECK 出口断言；计数由 RAII 守卫自身维护）
+  uint32_t pause_n;
   uint32_t no_gc_depth;  // NoGCGuard 嵌套深度（APICHECK 断言用；Release 不增不减）
   // NotImplemented 单例
   Value not_impl;
@@ -1092,26 +1064,24 @@ inline bool gc_due(VM& vm) {
   // Ctrl+C 必须能打断紧循环/GC 冻结区：中断标志优先于 freeze/user_pause 门控。
   if (mm::InterruptSource::peek()) return true;
   if (g.freeze || g.user_pause || !g.heap) return false;
-  if (g.heap->major_active()) return true;
-  if (g.heap->young_used() > g.minor_threshold) return true;
-  if (g.young_used > g.minor_threshold) return true;
-  if (g.young_trigger && g.young_used >= g.young_trigger) return true;
+  mm::Heap& h = *g.heap;
+  if (h.major_active()) return true;
+  const size_t yu = h.young_used();
+  if (yu > g.minor_threshold) return true;
+  if (g.young_trigger && yu >= g.young_trigger) return true;
   if (g.payload_bytes > g.payload_trigger) return true;
   if (g.stress || g.oom_pending) return true;
-  const size_t old_real = g.heap->old_bytes();
-  if (g.old_limit_bytes && g.old_limit_armed &&
-      (g.old_bytes >= g.old_limit_bytes || old_real >= g.old_limit_bytes))
+  const size_t old_real = h.old_bytes();
+  if (g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes)
     return true;
-  if (g.heap->has_pending_finalizers() || vm.weak_pending_n || vm.prof) return true;
+  if (h.has_pending_finalizers() || vm.weak_pending_n || vm.prof) return true;
   if (g.major_min_minors && g.minor_since_major >= g.major_min_minors &&
-      (g.old_bytes >= g.major_min_bytes || old_real >= g.major_min_bytes))
+      old_real >= g.major_min_bytes)
     return true;
-  // major 增长快判（2× 近似；精确 growth_pct 在 gc_check 里按 __int128 复算）。
-  // 必须读 Heap 实时字节：g.total_bytes/old_bytes 只在 gc_check 内刷新，作为门控依据
-  // 会形成"不回收→不刷新→不触发"的死锁（老年代大对象/字符串增长尤其明显）。
-  // 首次检查（基线未建立）用当前量建档，避免启动期任何分配都命中 2×0。
+  // major 增长快判（2× 近似；精确 growth_pct 在 gc_check 里按 long double 复算）。
+  // 字节一律读 Heap 实时值（单一事实源）；首次检查（基线未建立）用当前量建档。
   {
-    const size_t cur = g.heap->young_used() + g.heap->old_bytes() + g.payload_bytes;
+    const size_t cur = yu + old_real + g.payload_bytes;
     const size_t live = g.live_bytes_last_major + g.live_payload_last_major;
     if (live == 0) {
       // cur 含 payload；与 live_bytes_last_major+live_payload_last_major 口径保持一致（L1）。
@@ -1570,10 +1540,10 @@ int      pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw);  // IC 消�
 int      pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out);  // 0 ok / 1 err(out=exc)
 // 原生保护调用：pyl_pcall 同款落点下运行 fn(vm, ud)——fn 内抛错（分配失败/脚本异常上抛）被本层接住，*out=异常值、返回 1
 int      pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out);
-// 落点收口：供宿主侧"自带保护帧、落点后继续执行"的调用复用 pcall 的全套恢复动作
-// （GcPause 作废 / StrBuf 清理 / recover 复原 / roots_n 收口 / 弹半压帧 / 收缩栈顶）。
+// 落点收口：供宿主侧"自带保护帧、落点后继续执行"的调用复用 pcall 的状态恢复动作
+// （roots_n 收口 / 弹半压帧 / 收缩栈顶；RAII 资源已由 C++ 展开析构）。
 // 不消费 vm.err。快照在受保护调用之前取，落点之后调用。
-void     pyl_land_recover(VM& vm, jmp_buf* jb, jmp_buf* saved, Coroutine* entry_co,
+void     pyl_land_recover(VM& vm, Coroutine* entry_co,
                           CallInfo* entry_ci, uint32_t entry_top, uint32_t entry_roots_n,
                           uint32_t pause_depth0, uint32_t localpin_n0);
 bool     exc_is(VM& vm, Value exc, ExcKind kind);       // 异常实例是否属于该内建类别
@@ -1671,16 +1641,12 @@ void pyl_set_pending_error(VM& vm, Value exc);  // 非抛出投递（C 插件边
 void pyl_gc_disable(VM& vm);
 void pyl_gc_enable(VM& vm);
 bool pyl_gc_is_disabled(const VM& vm);
-// 禁 GC 守卫的登记栈：enter——记当前计数并入栈，计数加一
-uint32_t pyl_gc_pause_enter(VM& vm);
-void     pyl_gc_pause_leave(VM& vm, uint32_t idx);
-void     pyl_gc_pause_land(VM& vm, uint32_t depth);
-// 落点所在帧的出口断言（APICHECK 档）：本层之下不该还有没出栈的守卫——有，就是某个落点漏了 pyl_gc_pause_land，那个 VM 的自动回收会被永久停用
+// 落点所在帧的出口断言（APICHECK 档）：本层之下不该还有没析构的 GcPause 守卫。
 inline void pyl_gc_pause_exit_check(VM& vm, uint32_t depth0, const char* where) {
 #ifdef PYLUA_APICHECK
   if (vm.pause_n != depth0) {
-    fprintf(stderr, "[apicheck] %s: 禁 GC 守卫登记残留（%u 项，进入时 %u）——某个 catch 落点漏了 "
-                    "pyl_gc_pause_land\n", where, vm.pause_n, depth0);
+    fprintf(stderr, "[apicheck] %s: 禁 GC 守卫析构残留（%u 项，进入时 %u）\n",
+            where, vm.pause_n, depth0);
     abort();
   }
 #else
@@ -1903,28 +1869,11 @@ void stack_shrink_memory(VM& vm, Coroutine* co);
 // 预留虚拟地址栈（item 6）：os_out=1 时栈永不搬移（grow=commit）；失败返回 nullptr 由调用方回退 alloc_fn。
 Value* stack_reserve(VM& vm, uint32_t want, uint32_t* size_out, uint8_t* os_out);
 void   stack_release(VM& vm, Value* p, uint32_t size, uint8_t os);
-// P1-2：活动 StrBuf 登记/摘除/出口清理（vm.cpp 实现；owner=登记时vm.recover，清理只认本层——内层 execute 吞错不误清外层半成品）
-void pyl_sb_register(VM& vm, StrBuf* sb);
-void pyl_sb_unregister(VM& vm, StrBuf* sb);
-void pyl_sb_cleanup(VM& vm, jmp_buf* owner);
-// H14：C++ 容器/OS 句柄落点确定性清理（登记项由栈上 CxxGuard 持有）
-void pyl_cxx_register(VM& vm, JmpCleanup* c);
-void pyl_cxx_unregister(VM& vm, JmpCleanup* c);
-void pyl_cxx_cleanup(VM& vm, jmp_buf* owner);
+// CxxGuard：C++ 异常展开已确定性析构栈上局部对象（容器/句柄/RawBufOwner 等），
+// 历史清理链登记已彻底退役。保留同名空类型以兼容既有调用点（零开销）。
 template <typename T>
 struct CxxGuard {
-  VM& vm;
-  T* obj;
-  JmpCleanup c;
-  static void destroy(void* p, VM&) { static_cast<T*>(p)->~T(); }
-  CxxGuard(VM& v, T* o) : vm(v), obj(o) {
-    c.fn = &destroy;
-    c.p = o;
-    c.owner = nullptr;
-    c.next = nullptr;
-    pyl_cxx_register(v, &c);
-  }
-  ~CxxGuard() { pyl_cxx_unregister(vm, &c); }
+  CxxGuard(VM&, T*) {}
   CxxGuard(const CxxGuard&) = delete;
   CxxGuard& operator=(const CxxGuard&) = delete;
 };
@@ -2113,16 +2062,12 @@ struct IterGuard {
   }
   void rebind(Value v) { pelem.rebind(v); }
 };
-// StrBuf 登记守卫：根治"多路径出口漏摘登记"（死栈帧滞留活动链 → 后续cleanup 对其 free_buf = SEGV）。
+// StrBuf 的 RAII 守卫：析构确定性释放缓冲（finish() 已清 p，free_buf 幂等），
+// 正常出口与异常展开都无需手工清理链。
 struct SbGuard {
   VM& vm; StrBuf* sb;
-  SbGuard(VM& vm_, StrBuf& s) : vm(vm_), sb(&s) { pyl_sb_register(vm_, sb); }
-  // 摘链并释放：正常出口 finish() 已清 p（幂等），异常展开（含非 PylThrown）也不会
-  // 留下已退栈的登记节点或泄漏缓冲。
-  ~SbGuard() {
-    pyl_sb_unregister(vm, sb);
-    sb->free_buf(vm);
-  }
+  SbGuard(VM& vm_, StrBuf& s) : vm(vm_), sb(&s) {}
+  ~SbGuard() { sb->free_buf(vm); }
   SbGuard(const SbGuard&) = delete;
   SbGuard& operator=(const SbGuard&) = delete;
 };
@@ -2326,12 +2271,20 @@ template <class T>
 Handle<T> Root<T>::handle() const {
   return Handle<T>(*this);
 }
-// ============ 禁 GC 守卫============
-// 构造把禁 GC 计数加一并登记，析构出栈并把计数恢复成构造时的值。
+// ============ 禁 GC 守卫 ============
+// 构造把禁 GC 计数加一；析构把计数恢复成构造时的值（覆盖窗口内脚本不配对的
+// gc.disable()/enable()）。纯 RAII，异常展开自动恢复。
 struct GcPause {
-  VM& vm; uint32_t idx;
-  explicit GcPause(VM& vm_) : vm(vm_), idx(pyl_gc_pause_enter(vm_)) {}
-  ~GcPause() { pyl_gc_pause_leave(vm, idx); }
+  VM& vm; uint8_t pause0; uint32_t depth0;
+  explicit GcPause(VM& vm_)
+      : vm(vm_), pause0(vm_.gc.user_pause), depth0(vm_.pause_n) {
+    if (vm.gc.user_pause != 0xFF) vm.gc.user_pause++;
+    vm.pause_n++;
+  }
+  ~GcPause() {
+    vm.gc.user_pause = pause0;
+    vm.pause_n = depth0;
+  }
   GcPause(const GcPause&) = delete;
   GcPause& operator=(const GcPause&) = delete;
 };

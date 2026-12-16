@@ -192,89 +192,14 @@ expect("摘根后只跨纯分配（不得报）",
 # R20 对照已退役（2026-12-08）：keep_trim/gc_check_tail 随保活表删除，check_vm_keep_trim
 # 与 R20_ALLOW 一并移除；编号不前移。
 
-# ---------------- R21：每个 setjmp 落点都恢复 GcPause 登记（2026-11-25 禁 GC 守卫轮） ----------------
-# 禁 GC 计数漏恢复一次，那个 VM 的自动回收就永久停用；而 native 的错误走 longjmp，恰好跳过守卫的
-# 析构。常规测试与静态检查都看不出来，所以规则和对照都要有。
-print("R21 setjmp 落点须恢复 GcPause 登记")
+# R21/R22 对照已退役（2026-12-17）：内核彻底移除 setjmp/jmp_buf 双轨残留，
+# GcPause 与资源清理全部走 C++ RAII 析构；原规则已无判定对象（编号不前移）。
 
-
-def r21(body, fname="x.cpp", pre="", fn="f"):
-    text = pre + f"int {fn}(VM& vm) {{\n" + body + "\n}\n"
-    return tc.pause_landing_hits(text, fname)
-
-
-GOOD = ("  jmp_buf jb; jmp_buf* volatile saved = vm.recover;\n"
-        "  uint32_t pause_d0 = vm.pause_n;\n"
-        "  if (setjmp(jb)) { pyl_gc_pause_land(vm, pause_d0); vm.recover = saved; }\n"
-        "  vm.recover = &jb;")
-expect("合规（记栈深 + 落点恢复；不得报）", r21(GOOD), ([], 1))
-expect("带 setjmp、没有落点恢复（须报）",
-       [len(r21("  if (setjmp(jb)) { vm.recover = saved; }")[0])], [1])
-expect("有落点恢复、没记栈深（须报）",
-       any("没有记栈深" in h for h in r21(GOOD.replace("  uint32_t pause_d0 = vm.pause_n;\n", ""))[0]), True)
-expect("栈深记在 setjmp 之后（须报）",
-       any("没有记栈深" in h for h in r21(
-           "  if (setjmp(jb)) { pyl_gc_pause_land(vm, pause_d0); }\n  uint32_t pause_d0 = vm.pause_n;")[0]), True)
-expect("恢复只出现在注释里（须报）",
-       len(r21(GOOD.replace("    pyl_gc_pause_land(vm, pause_d0);",
-                            "    // pyl_gc_pause_land(vm, pause_d0);").replace(
-                                "pyl_gc_pause_land(vm, pause_d0); vm.recover", "// pyl_gc_pause_land(vm, pause_d0); vm.recover"))[0]), 1)
-expect("没有 setjmp 的函数不判（不得报）", r21("  uint32_t x = vm.pause_n;"), ([], 0))
-TWO = ("  if (setjmp(rf.jb)) { return y; }\n"      # 生成器 yield 的落点：不是异常落点
-       "  uint32_t pause_d0 = vm.pause_n;\n"
-       "  if (setjmp(jb)) { pyl_gc_pause_land(vm, pause_d0); return e; }")
-expect("一个函数两个 setjmp：只看恢复之前最近那个（不得报）", r21(TWO), ([], 1))
-DELEGATE = ("__attribute__((noinline)) static int pcall_land(VM& vm, jmp_buf* jb,\n"
-            "                                                uint32_t pause_depth0) {\n"
-            "  pyl_gc_pause_land(vm, pause_depth0);\n  return 1;\n}\n")
-CALLER = "  if (setjmp(jb)) return pcall_land(vm, &jb, 0);\n"
-expect("恢复委托给共用落点函数、被委托方确有恢复（不得报）",
-       r21(CALLER, fname="vm.cpp", pre=DELEGATE, fn="pyl_pcall"), ([], 1))
-expect("恢复委托给共用落点函数、被委托方没有恢复（须报）",
-       len(r21(CALLER, fname="vm.cpp", fn="pyl_pcall",
-               pre=DELEGATE.replace("  pyl_gc_pause_land(vm, pause_depth0);\n", ""))[0]), 1)
-expect("委托名单以外的函数不享受委托（须报）",
-       len(r21(CALLER, fname="vm.cpp", pre=DELEGATE, fn="someone_else")[0]), 1)
-# 2026-11-26：pcall 的收口动作抽成 pyl_land_recover，委托链可以传递、也可以跨文件
-CHAIN = ("__attribute__((noinline)) void pyl_land_recover(VM& vm, jmp_buf* jb,\n"
-         "                                               uint32_t pause_depth0) {\n"
-         "  pyl_gc_pause_land(vm, pause_depth0);\n}\n"
-         "__attribute__((noinline)) static int pcall_land(VM& vm, jmp_buf* jb) {\n"
-         "  pyl_land_recover(vm, jb, 0);\n  return 1;\n}\n")
-expect("委托可以传递：pyl_pcall → pcall_land → pyl_land_recover（不得报）",
-       r21(CALLER, fname="vm.cpp", pre=CHAIN, fn="pyl_pcall"), ([], 1))
-expect("传递链末端没有恢复（须报）",
-       len(r21(CALLER, fname="vm.cpp", fn="pyl_pcall",
-               pre=CHAIN.replace("  pyl_gc_pause_land(vm, pause_depth0);\n", ""))[0]), 1)
-expect("链上函数不在当前文件、也不在跨文件名单（须报）",
-       len(r21(CALLER, fname="vm.cpp", fn="guarded_from")[0]), 1)
-expect("跨文件委托：guarded_from → vm.cpp 的 pyl_land_recover（不得报）",
-       r21(CALLER.replace("pcall_land", "pyl_land_recover"), fname="pylua_api.h",
-           fn="guarded_from"), ([], 1))
-expect("CLI 装载期致命锚（落点后进程退出；不得报）",
-       r21("  if (setjmp(fatal_jb)) { return 1; }", fname="pylua_main.cpp"), ([], 1))
-expect("真实源码零命中（不得报）", tc.check_pause_landings(), [])
-
-# ---------------- R22：本地 setjmp 统一走 pyl_land_recover（2026-11-26 第二轮审计） ----------------
-print("R22 本地 setjmp 统一走 pyl_land_recover")
-
-
-def r22(body, fname="x.cpp", fn="my_native"):
-    text = f"int {fn}(VM& vm) {{\n" + body + "\n}\n"
-    return tc.local_setjmp_recover_hits(text, fname)
-
-
-expect("合规（调 pyl_land_recover；不得报）",
-       r22("  if (setjmp(jb)) { pyl_land_recover(vm, &jb, s, co, ci, t, hc, p0); }"), ([], 1))
-expect("合规（调 pcall_land；不得报）",
-       r22("  if (setjmp(jb)) return pcall_land(vm, &jb, s, co, ci, t, hc, p0);"), ([], 1))
-expect("本地 setjmp 手写恢复未走 pyl_land_recover（须报）",
-       len(r22("  if (setjmp(jb)) { pyl_gc_pause_land(vm, p0); vm.recover = s; }")[0]), 1)
-expect("pyl_land_recover 只在注释里（须报）",
-       len(r22("  if (setjmp(jb)) { // pyl_land_recover(vm, ...);\n    vm.recover = s; }")[0]), 1)
-expect("允许豁免的执行器/编译器函数（不得报）",
-       r22("  if (setjmp(jb)) { vm.recover = s; }", fname="vm.cpp", fn="pylV_execute"), ([], 1))
-expect("真实源码零命中（不得报）", tc.check_local_setjmp_recover(), [])
+print("R21/R22 已退役：源码零 setjmp 落点、RAII 清理")
+expect("vm.cpp 无 setjmp 残留",
+       "setjmp(" in (tc.ROOT / "src" / "vm" / "vm.cpp").read_text(encoding="utf-8"), False)
+expect("pyl.h 无 jmp_buf 残留",
+       "jmp_buf" in (tc.ROOT / "src" / "pyl.h").read_text(encoding="utf-8"), False)
 
 # ---------------- R23：native 函数下标读参须做 nargs 最小实参校验（2026-11-26 第二轮审计） ----------------
 print("R23 native 下标读参须做 nargs 校验")

@@ -101,10 +101,11 @@ bool OldSpace::sweep_step(Heap& heap, size_t budget_bytes) {
       head_ = obj;
       bytes_ += obj->size;
     } else {
+      heap.note_old_object_freed(obj);
       const TypeDescriptor& td = types[obj->tt < kTypeCount ? obj->tt : 0];
       if (td.free_payload) td.free_payload(heap, obj);
-      const size_t size = obj->size;
-      alloc_->free(obj, size);
+      const size_t obj_size = obj->size;
+      alloc_->free(obj, obj_size);
     }
   }
   return sweep_cursor_ != nullptr;

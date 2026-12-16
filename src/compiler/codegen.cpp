@@ -4699,47 +4699,27 @@ bool pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkna
   Parser::depth = 0;  // 上次编译若被 OOM 异常打断
   vm.gc.freeze++;
   // 【审计 P2 2026-11-22】OOM 异常 先解冻再重抛（同 pyl_compile；词法驻留分配）
-  jmp_buf dz_jb;  // 本层清理 owner 令牌（仅地址比较）
-  jmp_buf* volatile dz_saved = vm.recover;
-  uint32_t pause_d0 = vm.pause_n;
-  vm.recover = &dz_jb;
   try {
-  // CxxGuard 必须在 vm.recover 之后构造，保证清理/展开 owner 一致。
   SrcNewlineNorm norm(src, len);
-  CxxGuard<SrcNewlineNorm> gnorm(vm, &norm);
   Lexer lex(vm, src, len, chunkname ? chunkname : "<string>");
-  CxxGuard<Lexer> glex(vm, &lex);
   std::vector<Token> toks = lex.run();
-  CxxGuard<std::vector<Token>> gtoks(vm, &toks);
   bool ok = !toks.empty() && lex.err.msg.empty();
   if (ok) {
     NodeArena arena;
-    CxxGuard<NodeArena> garena(vm, &arena);
     Parser ps(vm, std::move(toks), arena, chunkname);
-    CxxGuard<Parser> gps(vm, &ps);
     Node* mod = ps.parse_module();
     ok = mod != nullptr && ps.err.msg.empty() &&
          mod->kids.size() == 1 && mod->kids[0]->kind == NK_ExprStmt;
   }
   vm.gc.freeze--;
-  vm.recover = dz_saved;
   return ok;
   } catch (const PylThrown&) {
     vm.compile_roots_n = 0;
-    pyl_gc_pause_land(vm, pause_d0);
-    pyl_sb_cleanup(vm, &dz_jb);
-    pyl_cxx_cleanup(vm, &dz_jb);
-    vm.recover = dz_saved;
     vm.gc.freeze--;
     throw;
   } catch (...) {
     // 非 PylThrown（词法/解析期 std::bad_alloc 等）：同一收口，绝不让 freeze 永久 +1
-    // 或让 vm.recover 指向已退栈的 jmp_buf。
     vm.compile_roots_n = 0;
-    pyl_gc_pause_land(vm, pause_d0);
-    pyl_sb_cleanup(vm, &dz_jb);
-    pyl_cxx_cleanup(vm, &dz_jb);
-    vm.recover = dz_saved;
     vm.gc.freeze--;
     throw;
   }
@@ -4770,34 +4750,23 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
   vm.compile_roots_n = 0;
   vm.gc.freeze++;
   // 【审计 P2 2026-11-22】编译期唯一异常 源=OOM MemoryError：曾跳过 freeze--→ 该 VM 永久禁 GC（无界增长）。
-  jmp_buf dz_jb;  // 本层清理 owner 令牌（仅地址比较）
-  jmp_buf* volatile dz_saved = vm.recover;
-  uint32_t pause_d0 = vm.pause_n;
-  vm.recover = &dz_jb;
   try {
-  SrcNewlineNorm norm(src, len);  // 置于 owner 之后：异常展开时由 CxxGuard 释放其 std::string
-  CxxGuard<SrcNewlineNorm> gnorm(vm, &norm);
+  SrcNewlineNorm norm(src, len);
   Lexer lex(vm, src, len, chunk);
-  CxxGuard<Lexer> glex(vm, &lex);
   std::vector<Token> toks = lex.run();
-  CxxGuard<std::vector<Token>> gtoks(vm, &toks);
   if (lex.err.msg.size()) {
     vm.gc.freeze--;
-    vm.recover = dz_saved;
     syn_diag(vm, src, len, chunk, lex.err.line,
              lex.err_col ? lex.err_col : lex.tok_col(), lex.err.msg);
     return nullptr;
   }
   NodeArena arena;
-  CxxGuard<NodeArena> garena(vm, &arena);
   Parser ps(vm, std::move(toks), arena, chunkname, src, len, allow_top_return, strip);
-  CxxGuard<Parser> gps(vm, &ps);
   Node* mod = ps.parse_module();
   // 吞错族根治——子解析失败但语句节点非空返回（如 return *）时 err 已置位
   if (!mod || ps.err.msg.size()) {
     vm.compile_roots_n = 0;
     vm.gc.freeze--;
-    vm.recover = dz_saved;
     // 列取失败点 token（错误路径即时返回，ps.p 即停在该 token）
     uint32_t pcol = 0;
     if (!ps.toks.empty())
@@ -4806,34 +4775,23 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
     return nullptr;
   }
   Codegen cg(vm, arena, chunk);
-  CxxGuard<Codegen> gcg(vm, &cg);
   Proto* p = cg.compile_toplevel(mod, modname ? modname : "__main__");
   if (!p || cg.err.msg.size()) {
     vm.compile_roots_n = 0;
     vm.gc.freeze--;
-    vm.recover = dz_saved;
     syn_diag(vm, src, len, chunk, cg.err.line, 0, cg.err.msg);  // codegen 错误仅行号
     return nullptr;
   }
   vm.compile_roots_n = 0;
   vm.gc.freeze--;
-  vm.recover = dz_saved;
   return p;
   } catch (const PylThrown&) {
     vm.compile_roots_n = 0;
-    pyl_gc_pause_land(vm, pause_d0);
-    pyl_sb_cleanup(vm, &dz_jb);
-    pyl_cxx_cleanup(vm, &dz_jb);
-    vm.recover = dz_saved;
     vm.gc.freeze--;
     throw;
   } catch (...) {
     // 非 PylThrown：同一收口（编译期 std::bad_alloc 曾使 gc.freeze 永久 +1）。
     vm.compile_roots_n = 0;
-    pyl_gc_pause_land(vm, pause_d0);
-    pyl_sb_cleanup(vm, &dz_jb);
-    pyl_cxx_cleanup(vm, &dz_jb);
-    vm.recover = dz_saved;
     vm.gc.freeze--;
     throw;
   }

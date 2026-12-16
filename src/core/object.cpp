@@ -1270,13 +1270,11 @@ Value file_readline_value(VM& vm, File* f) {
   }
   if (sb.len == 0) {
     sb.free_buf(vm);
-    pyl_sb_unregister(vm, &sb);
     return VAL_UNDEF;
   }
   if (f->binary) {
     Bytes* b = pyl_new_bytes(vm, sb.p, sb.len);
     sb.free_buf(vm);
-    pyl_sb_unregister(vm, &sb);
     return v_ptrv(b);
   }
   if (f->enc) {
@@ -1285,11 +1283,9 @@ Value file_readline_value(VM& vm, File* f) {
                                "(use read() instead)", (int)f->enc->len, f->enc->data);
     Str* s = pyl_codec_decode(vm, (const uint8_t*)sb.p, sb.len, f->enc, f->errs);
     sb.free_buf(vm);
-    pyl_sb_unregister(vm, &sb);
     return v_ptrv(s);
   }
   Value r = v_ptrv(sb.finish(vm, false));
-  pyl_sb_unregister(vm, &sb);
   return r;
 }
 
@@ -4878,7 +4874,7 @@ static Value pyl_getattr_impl(VM& vm, Value obj, Str* name, bool use_getattr, bo
         char tb[160];
         int tn = snprintf(tb, sizeof(tb),
                           "[attr] miss: gc#%u inst=%p type=%p(%s) dict=%p elive=%u name=%s\n",
-                          vm.gc.minor_count, (void*)in, (void*)in->type,
+                          vm.gc.heap ? vm.gc.heap->stats().minor_count : 0u, (void*)in, (void*)in->type,
                           in->type && in->type->name ? in->type->name->data : "?",
                           (void*)in->type->dict,
                           in->type->dict ? in->type->dict->elive : 0u, name->data);
@@ -5779,14 +5775,15 @@ static uint32_t slice_count(int64_t lo, int64_t hi, int64_t st) {
   return (uint32_t)(((uint64_t)(lo - hi) - 1) / ast + 1);
 }
 
-// slice_container 的 UTF-8 偏移表属主：登记到异常清理链。JmpCleanup::fn 收到 VM&，
-// 经 vm.alloc_fn 释放（兼容自定义分配器；需 VM 引用的 CxxGuard 载体则触发 R12 门禁）
+// slice_container 的 UTF-8 偏移表属主：栈上 RAII 析构确定性释放（经 vm.alloc_fn，兼容自定义分配器）
 struct bslab_release_guard {
-  JmpCleanup c{};
+  VM& vm; char* p;
+  bslab_release_guard(VM& v, char* q) : vm(v), p(q) {}
+  ~bslab_release_guard() { if (p) vm.alloc_fn(vm.alloc_ud, p, 0, 0); }
+  void release() { p = nullptr; }
+  bslab_release_guard(const bslab_release_guard&) = delete;
+  bslab_release_guard& operator=(const bslab_release_guard&) = delete;
 };
-static void bslab_release(void* q, VM& vm) {
-  if (q) vm.alloc_fn(vm.alloc_ud, q, 0, 0);
-}
 
 static Value slice_container(VM& vm, Value obj, Slice* sl) {
   // 切片边界转换会跑 __index__：期间 obj 不得搬迁（items/n 在下面按值使用）
@@ -5879,11 +5876,8 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
     uint32_t cnt = cplen ? cplen : 1;
     size_t blk_bytes = (size_t)cnt * (sizeof(const char*) + sizeof(uint32_t));
     char* blk = (char*)pyl_realloc_checked(vm, nullptr, 0, blk_bytes);
-    // 下方 sb.put/finish 可 OOM 长跳：偏移表须有属主（释放经 vm.alloc_fn，兼容自定义分配器）
-    bslab_release_guard bguard{};
-    bguard.c.fn = bslab_release;
-    bguard.c.p = blk;
-    pyl_cxx_register(vm, &bguard.c);
+    // 下方 sb.put/finish 可 OOM：偏移表由 RAII 属主确定性释放（经 vm.alloc_fn，兼容自定义分配器）
+    bslab_release_guard bguard(vm, blk);
     const char** offs = (const char**)blk;
     uint32_t* advs = (uint32_t*)(blk + (size_t)cnt * sizeof(const char*));
     const char* p = s->data, * e = s->data + s->len;
@@ -5903,10 +5897,9 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
       sb.put(vm, offs[i], advs[i]);
     }
     Value r = v_ptrv(sb.finish(vm, false));
-    pyl_sb_unregister(vm, &sb);
     vm.alloc_fn(vm.alloc_ud, blk, blk_bytes, 0);
-    blk = nullptr;  // 释放后置空
-    pyl_cxx_unregister(vm, &bguard.c);  // 正常出口摘除登记（不重复释放）
+    blk = nullptr;
+    bguard.release();  // 已手工释放，析构不再二次释放
     return r;
   }
   Value* items = nullptr;  // R12：规范 §8 创建即 nullptr

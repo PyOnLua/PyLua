@@ -87,6 +87,7 @@ Heap::Heap(const Allocator& alloc, const HeapConfig& cfg)
   remembered_.reserve(256);
   promoted_this_minor_.reserve(256);
   weak_slots_.reserve(64);
+  old_weak_.reserve(64);
   final_queue_.reserve(64);
 }
 
@@ -98,6 +99,7 @@ void Heap::destroy_all() {
   // 先释放所有对象的自有载荷（需要 type_table_），再释放 Immix 区段与根槽。
   young_.for_each_object(&Heap::destroy_young_cb, this);
   old_.destroy(*this);
+  old_weak_.clear();
   young_.destroy();
   roots_.destroy();
 }
@@ -141,6 +143,26 @@ void Heap::register_remembered(GCObject* obj) noexcept {
   push_or_abort(remembered_, obj);
 }
 
+void Heap::register_old_weak(GCObject* obj) noexcept {
+  if (!obj) return;
+  const TypeDescriptor& td = type_of(obj->tt);
+  if (!(td.flags & kTypeWeak) || !td.traverse) return;
+  push_or_abort(old_weak_, obj);
+}
+
+void Heap::note_old_object_freed(GCObject* obj) noexcept {
+  if (!obj || old_weak_.empty()) return;
+  const TypeDescriptor& td = type_of(obj->tt);
+  if (!(td.flags & kTypeWeak)) return;
+  for (size_t i = 0; i < old_weak_.size(); ++i) {
+    if (old_weak_[i] == obj) {
+      old_weak_[i] = old_weak_.back();
+      old_weak_.pop_back();
+      return;
+    }
+  }
+}
+
 GCObject* Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
   if (size < sizeof(GCObject)) size = sizeof(GCObject);
   if (size > 0xFFFFFFFFu) return nullptr;
@@ -170,7 +192,10 @@ GCObject* Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
   if (td.flags & kTypeFinalizable) flags |= OBJ_FINALIZABLE;
   obj->marked = flags;
   step_debt_ += size;  // 增量 major 的分配债
-  if (old) register_remembered(obj);  // 出生即老：先入集，首个 minor 再按子图过滤
+  if (old) {
+    register_remembered(obj);  // 出生即老：先入集，首个 minor 再按子图过滤
+    register_old_weak(obj);
+  }
   return obj;
 }
 
@@ -195,6 +220,7 @@ GCObject* Heap::allocate_old(TypeTag tt, size_t size) {
   obj->marked = flags;
   step_debt_ += size;
   register_remembered(obj);
+  register_old_weak(obj);
   return obj;
 }
 
@@ -215,6 +241,7 @@ GCObject* Heap::try_allocate_old(TypeTag tt, size_t size) noexcept {
   obj->marked = flags;
   step_debt_ += size;
   register_remembered(obj);
+  register_old_weak(obj);
   return obj;
 }
 
@@ -458,6 +485,7 @@ GCObject* Heap::evacuate(GCObject* obj) {
     push_or_abort(promoted_this_minor_, dst);
     // 晋升对象可能指向年轻子对象；先入记忆集，下一轮按“是否仍有幼年子对象”过滤。
     register_remembered(dst);
+    register_old_weak(dst);
   } else {
     moved_bytes_ += obj->size;
   }
@@ -506,6 +534,7 @@ GCObject* Heap::resurrect_finalizer(GCObject* obj) {
   if (td.traverse) {
     register_remembered(dst);  // 复活副本先入集，首个 minor 再按子图过滤
   }
+  register_old_weak(dst);
   push_or_abort(promoted_this_minor_, dst);
   push_or_abort(gray_, dst);
   push_or_abort(final_queue_, v_ptrv(dst));
@@ -888,7 +917,8 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
   propagate();
 
   // 3) 老年代弱引用对象：minor 不标记 OLD 子图，但其弱槽必须每轮重新登记。
-  for (GCObject* o = old_.head(); o; o = o->next) {
+  //    独立 old_weak_ 集合维护（出生即老/晋升/复活登记，清扫释放摘除）——避免 O(old) 扫描。
+  for (GCObject* o : old_weak_) {
     const TypeDescriptor& td = type_of(o->tt);
     if ((td.flags & kTypeWeak) && td.traverse) trace_object(o);
   }

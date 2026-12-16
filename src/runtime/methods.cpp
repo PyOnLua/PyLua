@@ -1474,8 +1474,6 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // 搬迁：本算法全程持裸 List*/缓冲指针；调用期只收集不搬迁（回调里的 gc.collect 仍回收，
   // 元素/缓冲全部经 GC 托管 List 可达），两路出口在下方统一撤销。
   vm.gc.move_freeze++;
-  jmp_buf sort_jb;
-  jmp_buf* volatile saved_recover = vm.recover;
   Coroutine* volatile entry_co = vm.co;
   CallInfo* volatile entry_ci = vm.co->ci;
   uint32_t volatile entry_top = vm.co->stack_top;
@@ -1483,7 +1481,6 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Value pending_exc = VAL_NONE;
   uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  vm.recover = &sort_jb;
   try {
     // key 直接写进缓冲 List：keys_l 可能在回调触发的 minor 中晋升为老年代，写入后补写屏障。
     for (uint32_t i = 0; i < sz; i++) {
@@ -1622,15 +1619,14 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (l->size != sz) pyl_error(vm, EXC_VALUE, "list modified during sort");
     memcpy(l->items, items, sz * sizeof(Value));  // 写回（l->items 现取：全程未跨用户代码缓存）
     for (uint32_t i = 0; i < sz; i++) gc_barrier(vm, (GCObject*)l, l->items[i]);
-    vm.recover = saved_recover;
     } catch (const PylThrown&) {
-      pyl_land_recover(vm, &sort_jb, saved_recover, entry_co, entry_ci, entry_top,
+      pyl_land_recover(vm, entry_co, entry_ci, entry_top,
                        entry_roots_n, pause_d0, localpin_n0);
       pending_exc = vm.err;
     } catch (...) {
       // 非 PylThrown（OOM 的 bad_alloc 等）：收口后原样上抛；禁搬计数与根水位仍要撤销，
       // 否则 move_freeze 永久>0（此后所有 minor 都退化为禁搬轮，与 H1 叠加成永久空转）
-      pyl_land_recover(vm, &sort_jb, saved_recover, entry_co, entry_ci, entry_top,
+      pyl_land_recover(vm, entry_co, entry_ci, entry_top,
                        entry_roots_n, pause_d0, localpin_n0);
       vm.gc.move_freeze--;
       gc_unpin_frame(vm, pf);

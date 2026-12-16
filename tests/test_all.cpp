@@ -990,9 +990,9 @@ static void test_bigint_oom() {
   fa.fail = 0;
   CHECK(vm->gc.freeze == 0);
   // 之后 GC 仍然工作（泄漏形态下 gc.collect 为 no-op）
-  uint32_t before = vm->gc.minor_count;
+  uint32_t before = vm->gc.heap ? vm->gc.heap->stats().minor_count : 0;
   gc_full(*vm);
-  CHECK(vm->gc.minor_count >= before + 1);
+  CHECK((vm->gc.heap ? vm->gc.heap->stats().minor_count : 0) >= before + 1);
   vm_destroy(vm);
   mark("[bo] done\n");
 }
@@ -1132,10 +1132,10 @@ static void test_oom_pending_gc() {
   fa.fail = 0;
   CHECK(out == vm->mem_err);
   CHECK(vm->gc.oom_pending == 1);
-  uint32_t before = vm->gc.minor_count;
+  uint32_t before = vm->gc.heap ? vm->gc.heap->stats().minor_count : 0;
   CHECK(run("x = len([1, 2, 3])\nassert x == 3\n") == 0);  // 调用尾安全点消费
   CHECK(vm->gc.oom_pending == 0);
-  CHECK(vm->gc.minor_count > before);  // 补了一次全量回收
+  CHECK((vm->gc.heap ? vm->gc.heap->stats().minor_count : 0) > before);  // 补了一次全量回收
   vm_destroy(vm);
   mark("[op] done\n");
 }
@@ -2029,7 +2029,7 @@ static void test_gc_pause() {
     int64_t mask = -1;
     CHECK(v_as_int64(evm, m, &mask) && mask == 1023);
     if (mask != 1023) fprintf(stderr, "[gpause] script mask = %lld (expected 1023)\n", (long long)mask);
-    CHECK(evm.pause_cap >= 128);  // deep(70) 让登记栈扩了容
+    CHECK(evm.pause_n == 0);
 
     // 宿主：pcall 落点
     Value f_raise = VAL_NONE, out = VAL_NONE, args[1] = {eng.global("boom")};
@@ -2052,20 +2052,17 @@ static void test_gc_pause() {
     for (int i = 0; i < 300; i++) pyl_gc_enable(evm);
     CHECK(evm.gc.user_pause == 0);
   }
-  // 登记栈数组第一次分配失败：抛预置 MemoryError，不留半截状态；之后可用
+  // 纯 RAII 守卫不分配：首个分配即可失败的环境下构造/析构守卫仍成功并恢复计数
   {
     FailAlloc fa; fa.fail = 0;
     VM* vm = vm_create(fa_alloc, &fa);
-    CHECK(vm->pauses == nullptr && vm->pause_n == 0 && vm->pause_cap == 0);
+    CHECK(vm->pause_n == 0);
     fa.fail = 1;
     Value out = VAL_NONE;
     int rc = pyl_pcall_native(*vm, gp_one, nullptr, &out);
     fa.fail = 0;
-    CHECK(rc == 1);
-    CHECK(v_is_ptr(out) && v_ptr(out) == v_ptr(vm->mem_err));
-    CHECK(vm->pause_n == 0 && vm->pause_cap == 0 && vm->gc.user_pause == 0);
-    rc = pyl_pcall_native(*vm, gp_one, nullptr, &out);
-    CHECK(rc == 0 && vm->pause_n == 0 && vm->pause_cap == 16 && vm->gc.user_pause == 0);
+    CHECK(rc == 0 && v_is_none(out));
+    CHECK(vm->pause_n == 0 && vm->gc.user_pause == 0);
     vm_destroy(vm);
   }
   mark("[gpause] done\n");
@@ -3509,26 +3506,26 @@ static void test_gc_drain_freeze_raii() {
     CHECK(vm.weak_pending_n == 0 && vm.weak_pending == nullptr);
     gc_unpin(vm, p_cb);
     gc_minor(vm);  // GC 仍可用
-    CHECK(vm.gc.phase == GCS_PAUSE);
+    CHECK(vm.gc.heap && vm.gc.heap->phase() == mm::Heap::Phase::Idle);
   }
   vm_destroy(vmp);
   mark("[drainfreeze] done\n");
 }
 
 // 审核-14 E2/E3/E4：Engine 受保护入口对非 PylThrown 异常收口成失败（MemoryError/描述），
-// PylYield 原样上抛；import asyncio 失败保留真实原因。
+// PylThrown 原样上抛；import asyncio 失败保留真实原因。
 static void test_host_engine_foreign_exc() {
   mark("[hostfx] enter\n");
   pylua::Engine eng;
   VM& vm = eng.raw();
-  bool yield_passed = false;
+  bool thrown_passed = false;
   try {
-    pylua::host_try_call(vm, []() -> Value { throw PylYield{}; });
-  } catch (const PylYield&) {
-    yield_passed = true;
+    pylua::host_try_call(vm, []() -> Value { throw PylThrown{}; });
+  } catch (const PylThrown&) {
+    thrown_passed = true;
   } catch (...) {
   }
-  CHECK(yield_passed);  // E4：修复前被包成 RuntimeError
+  CHECK(thrown_passed);  // VM 控制流异常原样上抛（不被包成 RuntimeError）
   // E2：native 抛 bad_alloc → try_call 返回 false 且 last_error 是 MemoryError，VM 仍可用
   eng.def_native("boom", +[](VM&, uint32_t, int, Dict*) -> Value { throw std::bad_alloc(); });
   CHECK(eng.run_source("def call_boom():\n    return boom()\n") == 0);
@@ -3771,10 +3768,11 @@ static void test_audit16_high() {
               "        total += len(s)\n"
               "    return total\n") == 0);
     const uint32_t hits0 = vm.gc.old_limit_hits;
-    const uint32_t major0 = vm.gc.major_count;
+    const uint32_t major0 = vm.gc.heap ? vm.gc.heap->stats().major_count : 0;
     pyl_gc_set_old_limit(vm, 512u * 1024u);
     CHECK(eng.call<int>("alloc_loop16") == 6400000);
-    CHECK(vm.gc.old_limit_hits > hits0 || vm.gc.major_count > major0);
+    CHECK(vm.gc.old_limit_hits > hits0 ||
+          (vm.gc.heap && vm.gc.heap->stats().major_count > major0));
     pyl_gc_set_old_limit(vm, 0);
   }
   {
@@ -4518,39 +4516,18 @@ static void test_cxx_guard_oom_order() {
   VM& vm = *vmp;
   CHECK(pyl_repl_is_expr(vm, "zz_audit11_unique_name + 1",
                          (uint32_t)strlen("zz_audit11_unique_name + 1"), "<cexp>"));  // 正常路径
-  jmp_buf jb;
-  jmp_buf* volatile saved = vm.recover;
   volatile bool caught = false;
-#if defined(PYLUA_CPP_THROW)
-  // cppthrow 档：pyl_repl_is_expr 内部把 OOM 转成 PylThrown；测试侧按 C++ 异常接住。
+  // 编译窗首个分配（未驻留标识符的 Str）即失败 → OOM 转成 PylThrown；C++ 展开由析构收口。
   try {
-    vm.recover = &jb;
     fn.count = 0;
     fn.fail_at = 1;
     (void)pyl_repl_is_expr(vm, "zz_audit11_oom_only_name + 1",
                            (uint32_t)strlen("zz_audit11_oom_only_name + 1"), "<cexp>");
-    vm.recover = saved;
   } catch (const PylThrown&) {
     caught = true;
-    vm.recover = saved;
   }
-#else
-  if (setjmp(jb) == 0) {
-    vm.recover = &jb;
-    fn.count = 0;
-    fn.fail_at = 1;  // 编译窗首个分配（未驻留标识符的 Str）即失败 → OOM 异常
-    (void)pyl_repl_is_expr(vm, "zz_audit11_oom_only_name + 1",
-                           (uint32_t)strlen("zz_audit11_oom_only_name + 1"), "<cexp>");
-    vm.recover = saved;
-  } else {
-    caught = true;
-    vm.recover = saved;
-  }
-#endif
   CHECK(caught);
-  CHECK(vm.recover == saved);
-  CHECK(vm.gc.freeze == 0);
-  CHECK(vm.cxx_cleanups == nullptr);  // C3：本层守卫已由本层落点清理（残留即死栈析构隐患）
+  CHECK(vm.gc.freeze == 0);  // 异常路径 freeze 不得永久 +1
   CHECK(pyl_repl_is_expr(vm, "2*3", 3, "<cexp>"));  // OOM 后仍可用
   vm_destroy(vmp);
   mark("[cxxorder] done\n");

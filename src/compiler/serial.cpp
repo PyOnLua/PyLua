@@ -772,17 +772,10 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
   // 只接受当前版本（v18 明文 / v19 加密）；更早或更新的版本一律拒收（缓存按陈旧处理、重编译覆写）。
   const bool is_crypt = (ver == PYL_PLC_VER_CRYPT);
   const bool is_plain = (ver == PYL_PLC_VER_PLAIN);
-  // 【审计-11 C3】body 与其 CxxGuard 必须在 落点/vm.recover 之后构造：此前注册的守卫
-  // owner 是外层落点，本层 OOM 异常 既不清理它、外层又会析构已退栈的局部（UAF）。
   // freeze 提前到落点前：正文解密/CRC 不分配 GC 对象，仅使后续反序列化处于冻结窗。
   vm.gc.freeze++;
-  jmp_buf dz_jb;  // 本层清理 owner 令牌（仅地址比较）
-  jmp_buf* volatile dz_saved = vm.recover;
-  uint32_t pause_d0 = vm.pause_n;
-  vm.recover = &dz_jb;
   try {
   std::vector<uint8_t> body;  // 仅密文分支：在 vector 内原地解密（明文直接指向输入）
-  CxxGuard<std::vector<uint8_t>> gbody(vm, &body);
   const uint8_t* body_ptr = nullptr;
   size_t body_len = 0;
   bool body_ok = true;
@@ -838,15 +831,10 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
     r.budget = budget > 1024ull * 1024 * 1024 ? 1024ull * 1024 * 1024 : budget;
     p = deser_proto(vm, r);
   }
-  vm.recover = dz_saved;
   vm.gc.freeze--;
   return p;
   } catch (const PylThrown&) {
     bool is_oom = v_is_ptr(vm.mem_err) && vm.err == vm.mem_err;
-    pyl_gc_pause_land(vm, pause_d0);
-    pyl_sb_cleanup(vm, &dz_jb);
-    pyl_cxx_cleanup(vm, &dz_jb);
-    vm.recover = dz_saved;
     vm.gc.freeze--;
     if (is_oom) {  // .plc 反序列化 OOM 与 bad_alloc 同口径降级为坏缓存，不向装载路径重抛
       vm.err_pending = 0;
@@ -856,19 +844,10 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
   } catch (const std::bad_alloc&) {
     // crafted 缓存仍可能在预算内触发真实 malloc 失败：按"坏缓存"降级（返回 nullptr →
     // 调用方重编译覆写），不能把 bad_alloc 原样穿过 import/prelude 的装载路径。
-    pyl_gc_pause_land(vm, pause_d0);
-    pyl_sb_cleanup(vm, &dz_jb);
-    pyl_cxx_cleanup(vm, &dz_jb);
-    vm.recover = dz_saved;
     vm.gc.freeze--;
     return nullptr;
   } catch (...) {
-    // std::bad_alloc 等非 PylThrown 异常：同样必须收口，否则 vm.recover 悬垂、
-    // gc.freeze 永久 +1（此后 GC 全跳过）。
-    pyl_gc_pause_land(vm, pause_d0);
-    pyl_sb_cleanup(vm, &dz_jb);
-    pyl_cxx_cleanup(vm, &dz_jb);
-    vm.recover = dz_saved;
+    // std::bad_alloc 等非 PylThrown 异常：同样必须收口，否则 gc.freeze 永久 +1。
     vm.gc.freeze--;
     throw;
   }
@@ -886,29 +865,25 @@ Proto* pyl_deserialize(VM& vm, const char* path) {
   size_t rd = fread(buf, 1, (size_t)sz, f);
   fclose(f);
   if (rd != (size_t)sz) { free(buf); return nullptr; }
-  jmp_buf jb;
-  jmp_buf* volatile saved = vm.recover;
   Coroutine* volatile entry_co = vm.co;
   CallInfo* volatile entry_ci = vm.co->ci;
   uint32_t volatile entry_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
-  uint32_t volatile pause_d0 = vm.pause_n;  // GcPause 登记栈水位
+  uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  vm.recover = &jb;  // owner 令牌（仅地址比较）
   try {
   Proto* p = pyl_deserialize_buf(vm, buf, (size_t)sz, path);
-  vm.recover = saved;
   free(buf);
   buf = nullptr;  // R12：规范 §8 释放后置空
   return p;
   } catch (const PylThrown&) {
-    pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+    pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
                      localpin_n0);
     free(buf);
     buf = nullptr;
     throw;
   } catch (...) {
-    pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+    pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
                      localpin_n0);
     free(buf);
     buf = nullptr;

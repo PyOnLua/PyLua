@@ -2354,11 +2354,9 @@ static Value rn_escape(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (sv.is_b) {
     Bytes* b = pyl_new_bytes(vm, sb.p, sb.len);
     sb.free_buf(vm);
-    pyl_sb_unregister(vm, &sb);  // bytes 分支提前 return——先摘登记
     return v_ptrv(b);
   }
   Value _sb_r = v_ptrv(sb.finish(vm, false));
-  pyl_sb_unregister(vm, &sb);
   return _sb_r;
 }
 

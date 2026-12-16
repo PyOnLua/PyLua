@@ -1525,7 +1525,6 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
     while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0)
       sb.put(vm, buf, got);
     Str* _sb_r = sb.finish(vm, false);
-    pyl_sb_unregister(vm, &sb);
     return _sb_r;
   };
   // 先读回并关闭句柄/删临时文件，再做解码——解码可抛（异常跳过后续 CloseHandle/DeleteFile）；
@@ -1670,7 +1669,6 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
     SbGuard sbg(vm, sb);
     while ((got = read(fd, buf, sizeof(buf))) > 0) sb.put(vm, buf, (uint32_t)got);
     Str* _sb_r = sb.finish(vm, false);
-    pyl_sb_unregister(vm, &sb);
     return _sb_r;
   };
   // out/errv 仅存 C 局部直到元组构造；其间只有读回/解码/关句柄（不跑用户代码）——没有GC 点，无需 pin。
@@ -2437,8 +2435,6 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   yyjson_mut_doc* doc = yyjson_mut_doc_new(&alc);
   if (!doc) pyl_error(vm, EXC_MEMORY, "json: out of memory");
   // 实参 ARG(0) 在协程栈上本就是根
-  jmp_buf dp_jb;  // owner 令牌（仅地址比较）
-  jmp_buf* volatile dp_saved = vm.recover;
   Coroutine* volatile dp_co = vm.co;
   CallInfo* volatile dp_ci = vm.co->ci;
   uint32_t volatile dp_top = vm.co->stack_top;
@@ -2447,7 +2443,6 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   uint32_t volatile localpin_n0 = vm.local_pin_n;
   yyjson_mut_doc* volatile dp_doc = doc;
   char* volatile dp_txt = nullptr;
-  vm.recover = &dp_jb;
   try {
   yyjson_mut_val* root = (!ctx.sort_keys && json_plain_tree(vm, ARG(0)))
                              ? json_to_yy_iter(vm, doc, ARG(0), ctx)
@@ -2491,25 +2486,23 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (out.size() > 0x7FFFFFFFu)
       pyl_error(vm, EXC_MEMORY, "json: output too large");
     Str* so = pyl_str_new(vm, out.data(), (uint32_t)out.size(), false);
-    vm.recover = dp_saved;
     dp_txt = nullptr;
     (alc.free)(alc.ctx, txt);
     return v_ptrv(so);
   }
   Str* out = pyl_str_raw(vm, txt, (uint32_t)len);
-  vm.recover = dp_saved;
   dp_txt = nullptr;
   (alc.free)(alc.ctx, txt);
   return v_ptrv(out);
   } catch (const PylThrown&) {
-    pyl_land_recover(vm, &dp_jb, dp_saved, dp_co, dp_ci, dp_top, entry_roots_n, pause_d0,
+    pyl_land_recover(vm, dp_co, dp_ci, dp_top, entry_roots_n, pause_d0,
                      localpin_n0);
     if (dp_doc) yyjson_mut_doc_free(dp_doc);
     if (dp_txt) (alc.free)(alc.ctx, dp_txt);
     std::unordered_set<uint64_t>().swap(ctx.active);
     throw;
   } catch (...) {
-    pyl_land_recover(vm, &dp_jb, dp_saved, dp_co, dp_ci, dp_top, entry_roots_n, pause_d0,
+    pyl_land_recover(vm, dp_co, dp_ci, dp_top, entry_roots_n, pause_d0,
                      localpin_n0);
     if (dp_doc) yyjson_mut_doc_free(dp_doc);
     if (dp_txt) (alc.free)(alc.ctx, dp_txt);
@@ -2554,27 +2547,23 @@ static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
       pyl_error(vm, EXC_MEMORY, "json: out of memory");
     pyl_error(vm, EXC_VALUE, "json: %s at position %u", err.msg, (unsigned)err.pos);
   }
-  jmp_buf ld_jb;  // owner 令牌（仅地址比较）
-  jmp_buf* volatile ld_saved = vm.recover;
   Coroutine* volatile ld_co = vm.co;
   CallInfo* volatile ld_ci = vm.co->ci;
   uint32_t volatile ld_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;
   uint32_t volatile localpin_n0 = vm.local_pin_n;
-  vm.recover = &ld_jb;
   try {
   Value r = json_from_yy(vm, yyjson_doc_get_root(doc));
-  vm.recover = ld_saved;
   yyjson_doc_free(doc);
   return r;
   } catch (const PylThrown&) {
-    pyl_land_recover(vm, &ld_jb, ld_saved, ld_co, ld_ci, ld_top, entry_roots_n, pause_d0,
+    pyl_land_recover(vm, ld_co, ld_ci, ld_top, entry_roots_n, pause_d0,
                      localpin_n0);
     yyjson_doc_free(doc);
     throw;
   } catch (...) {
-    pyl_land_recover(vm, &ld_jb, ld_saved, ld_co, ld_ci, ld_top, entry_roots_n, pause_d0,
+    pyl_land_recover(vm, ld_co, ld_ci, ld_top, entry_roots_n, pause_d0,
                      localpin_n0);
     yyjson_doc_free(doc);
     if (!vm.err_pending)
@@ -2626,7 +2615,8 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
     };
     g.heap->for_each_object(cb, &cnt);
   }
-  dict_set_str(vm, d, pyl_str_c(vm, "objects_bytes"), pyl_int(vm, (int64_t)g.total_bytes));
+  dict_set_str(vm, d, pyl_str_c(vm, "objects_bytes"),
+               pyl_int(vm, (int64_t)(hs.young_used + hs.old_bytes)));
   dict_set_str(vm, d, pyl_str_c(vm, "payload_bytes"), pyl_int(vm, (int64_t)g.payload_bytes));
   dict_set_str(vm, d, pyl_str_c(vm, "payload_peak"), pyl_int(vm, (int64_t)g.payload_peak));
   dict_set_str(vm, d, pyl_str_c(vm, "objects"), pyl_int(vm, cnt.total));
@@ -2695,7 +2685,18 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
   dict_set_str(vm, d, pyl_str_c(vm, "live_bytes_last_major"),
                pyl_int(vm, (int64_t)g.live_bytes_last_major));
   dict_set_str(vm, d, pyl_str_c(vm, "large_obj_max"), pyl_int(vm, 8192));
-  dict_set_str(vm, d, pyl_str_c(vm, "phase"), pyl_int(vm, g.phase));
+  {
+    uint8_t phase_code = GCS_PAUSE;
+    if (g.heap) {
+      switch (g.heap->phase()) {
+        case mm::Heap::Phase::Idle: case mm::Heap::Phase::MinorMark: phase_code = GCS_PAUSE; break;
+        case mm::Heap::Phase::MajorPropagate: phase_code = GCS_PROPAGATE; break;
+        case mm::Heap::Phase::MajorAtomic: phase_code = GCS_ATOMIC; break;
+        case mm::Heap::Phase::MajorSweep: phase_code = GCS_SWEEP; break;
+      }
+    }
+    dict_set_str(vm, d, pyl_str_c(vm, "phase"), pyl_int(vm, phase_code));
+  }
   dict_set_str(vm, d, pyl_str_c(vm, "gray"),
                pyl_int(vm, (int64_t)(g.heap ? g.heap->gray_count() : 0)));
   dict_set_str(vm, d, pyl_str_c(vm, "roots"), pyl_int(vm, vm.co->roots_n));
