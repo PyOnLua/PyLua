@@ -644,6 +644,7 @@ static int bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value param
     const char* pname;
     const char* key;
     size_t klen;
+    uint32_t tmark = api->temp_mark(vm);  // 本参的临时句柄（kv/val）绑定后即释放
     char stackbuf[256];
     char* pnamebuf = stackbuf;  // 超长参数名动态分配：pname 指向 stmt 内存，重入 finalize 后悬垂
     pyl_value kv, val;
@@ -715,6 +716,7 @@ static int bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value param
       return -1;
     }
     if (pnamebuf != stackbuf) free(pnamebuf);
+    api->temp_release(vm, tmark);
   }
   return 0;
 }
@@ -743,6 +745,7 @@ static int bind_positional(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value 
     return -1;
   }
   for (i = 0; i < nbind; i++) {
+    uint32_t tmark = api->temp_mark(vm);  // 本参的 key/v 句柄绑定后释放
     pyl_value key = api->new_int(vm, i);
     pyl_value v;
     if ((i & 1023) == 0) {
@@ -767,6 +770,7 @@ static int bind_positional(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value 
       raise_prog(api, vm, "Cannot operate on a closed cursor.");
       return -1;
     }
+    api->temp_release(vm, tmark);
   }
   return 0;
 }

@@ -1492,9 +1492,12 @@ static void ct_clo_bind(ffi_cif* cif, void* ret, void** args, void* ud) {
   pyl_vm* vm = c->vm;
   CtCloRunCtx cx = {c, ret, args};
   pyl_value exc = PYL_NONE;
+  // 回调封送产生的临时句柄按本次回调释放（qsort 等长循环不累积到外层插件入口）。
+  uint32_t tmk = c->api->temp_mark(vm);
   c->active++;
   int rc = c->api->pcall_native(vm, ct_clo_run_protected, &cx, &exc);
   c->active--;
+  c->api->temp_release(vm, tmk);
   if (c->dead) {  // 回调期间盒已被回收：ffi_call 窗内延迟，窗口结束统一释放
     ct_clo_maybe_dispose(c);
     return;

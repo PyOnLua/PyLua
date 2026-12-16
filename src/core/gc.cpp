@@ -735,6 +735,8 @@ static void gc_mark_roots(VM& vm, bool minor) {
   gc_mark_obj(vm, &vm.empty_tuple);  // 空元组单例（old 出生；major 需根）
   gc_mark_obj(vm, &vm.ext_self);
   gc_mark_obj(vm, &vm.ext_kw);
+  for (uint32_t i = 0; i < vm.ext_thunk_n; i++)
+    gc_mark_value(vm, &vm.ext_thunks[i]);
   for (int i = 0; i < EXC_KIND_COUNT; i++)
     gc_mark_obj(vm, &vm.exc_types[i]);
   // decimal：当前 Context + 脚本注册的信号类（calloc 零值非 VAL_NONE——守卫式判 T_DECCTX/T_TYPE，未初始化即跳过）

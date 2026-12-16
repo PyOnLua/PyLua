@@ -953,6 +953,9 @@ struct VM {
   // （native PinGuard/RootScope 根槽）。GC 只在显式 safepoint 触发（见 gc_safepoint/pyl_gc_poll）。
   // 元类 __call__ 默认实现的一次性跳过标记（typing 轮 3c）
   Value meta_call_skip;        // VAL_UNDEF = 无标记
+  // 插件保护调用 thunk 缓存（按 NativeFn 复用，避免每次 prot_call 分配 Native/驻留名）
+  Value ext_thunks[12];
+  uint8_t ext_thunk_n;
   // 禁 GC 守卫的登记栈：pauses[0, pause_n)，栈顶是最近进入的守卫。按需分配（第一次 GcPause 才分配），走 vm.alloc_fn（vm_destroy 释放）
   GcPauseRec* pauses; uint32_t pause_n, pause_cap;
   uint32_t no_gc_depth;  // NoGCGuard 嵌套深度（APICHECK 断言用；Release 不增不减）

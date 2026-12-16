@@ -176,8 +176,21 @@ static Native* make_thunk(VM& vm, NativeFn fn) {
   n->owner = VAL_NONE;
   n->name = pyl_str_c(vm, "__ext_thunk__");
   n->fn = fn;
-  n->user = nullptr;
+  n->user = (void*)fn;  // 缓存键（thunk 不暴露给脚本）
   n->user_free = nullptr;
+  return n;
+}
+static Native* prot_thunk(VM& vm, NativeFn fn) {
+  for (uint32_t i = 0; i < vm.ext_thunk_n; i++) {
+    Value v = vm.ext_thunks[i];
+    if (v_is_ptr(v) && v_ptr(v)->tt == T_NATIVE) {
+      Native* n = (Native*)v_ptr(v);
+      if (n->fn == fn && n->user == (void*)fn) return n;
+    }
+  }
+  Native* n = make_thunk(vm, fn);
+  if (vm.ext_thunk_n < (uint8_t)(sizeof(vm.ext_thunks) / sizeof(vm.ext_thunks[0])))
+    vm.ext_thunks[vm.ext_thunk_n++] = v_ptrv(n);
   return n;
 }
 
@@ -188,7 +201,7 @@ static pyl_value prot_call(VM& vm, NativeFn thunk, const Value* a, int n, int* r
   try {
     if (n < 0 || n > 3)
       return pyl_make_exc(vm, EXC_RUNTIME, "ext api: too many protected-call arguments");
-    Native* t = make_thunk(vm, thunk);
+    Native* t = prot_thunk(vm, thunk);
     Value out = VAL_NONE;
     ExtSelfGuard esg(vm);  // 保护调用只是探测失败/重入：不得废掉外层插件帧的 self
     try {

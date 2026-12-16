@@ -1,0 +1,36 @@
+# 795 — 审核-15 PERF/LOW：ctypes 回调与 sqlite 批量绑定逐轮释放临时句柄（正确性冒烟）
+import ctypes
+from ctypes import CFUNCTYPE, c_int, c_void_p, c_size_t
+import _ctypes
+import sqlite3
+
+# 1. ctypes 回调反复触发（qsort 200 项，回调内多次 API new_* 临时句柄）
+MSVCRT = ctypes.CDLL('msvcrt.dll')
+qs = MSVCRT.qsort
+qs.argtypes = [c_void_p, c_size_t, c_size_t, CFUNCTYPE(c_int, c_void_p, c_void_p)]
+qs.restype = None
+N = 200
+Arr = c_int * N
+arr = Arr()
+for i in range(N):
+    arr[i] = (i * 37) % N
+def asc(pa, pb):
+    return _ctypes.getfield(pa, 0, 5) - _ctypes.getfield(pb, 0, 5)
+qs(arr._addr, N, 4, CFUNCTYPE(c_int, c_void_p, c_void_p)(asc))
+assert list(arr) == list(range(N))
+print('ctypes callback loop ok')
+
+# 2. sqlite 位置参数/命名参数长参数表
+con = sqlite3.connect(':memory:')
+ph = ['?'] * 200
+cur = con.execute('select ' + ' + '.join(ph), tuple(range(200)))
+assert cur.fetchone() == (sum(range(200)),)
+names = ['p%d' % i for i in range(120)]
+sql = 'select ' + ' + '.join(':' + n for n in names)
+params = {}
+for i, n in enumerate(names):
+    params[n] = i
+assert con.execute(sql, params).fetchone() == (sum(range(120)),)
+con.close()
+print('sqlite bind loops ok')
+print('795 done')
