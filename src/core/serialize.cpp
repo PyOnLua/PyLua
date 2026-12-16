@@ -835,7 +835,9 @@ struct SerDec {
         uint32_t cnt = count_le_rem();
         List* l = pyl_new_list(vm);
         [[maybe_unused]] PinGuard p(vm, v_ptrv(l));  // L3 守卫化：子元素递归期间保活
-        list_reserve(vm, l, cnt);
+        // 预分配按剩余字节上限收紧（每槽 8B，最小元素编码 1B；恶意声明仅放大至输入量级）
+        uint64_t afford = (uint64_t)(n - i) / 8 + 16;
+        list_reserve(vm, l, cnt > afford ? (uint32_t)afford : cnt);
         refs.push_back(v_ptrv(l));
         for (uint32_t k = 0; k < cnt; k++) {  // nogc: 入口已 gc.freeze，窗内不发生回收
           Value x = dec(classes);
@@ -860,8 +862,9 @@ struct SerDec {
         if ((uint64_t)cnt * 2 > (uint64_t)(n - i)) fail("count overflows input");
         Dict* d = pyl_new_dict(vm);
         [[maybe_unused]] PinGuard p(vm, v_ptrv(d));  // L3 守卫化：同 ST_LIST
-        // 预分配按剩余字节上限再收紧（每项原生 16B+索引，恶意极小项数声明会放大数十倍）
-        uint64_t afford = (uint64_t)(n - i) / 16 + 16;
+        // 预分配按剩余字节上限再收紧（每项原生 16B+索引且容量按 2 倍对齐；generic 另加备注，
+        // 恶意极小项数声明不再放大数十倍）
+        uint64_t afford = (uint64_t)(n - i) / 24 + 16;
         dict_reserve(vm, d, cnt > afford ? (uint32_t)afford : cnt);
         refs.push_back(v_ptrv(d));
         for (uint32_t k = 0; k < cnt; k++) {  // nogc: 入口已 gc.freeze，窗内不发生回收
@@ -877,7 +880,7 @@ struct SerDec {
         uint32_t cnt = count_le_rem();
         Set* st = pyl_new_set(vm, frozen);
         [[maybe_unused]] PinGuard p(vm, v_ptrv(st));  // L3 守卫化：同 ST_LIST
-        uint64_t afford = (uint64_t)(n - i) / 16 + 16;
+        uint64_t afford = (uint64_t)(n - i) / 24 + 16;
         dict_reserve(vm, st->items, cnt > afford ? (uint32_t)afford : cnt);
         if (!frozen) refs.push_back(v_ptrv(st));  // frozenset 不作根
         for (uint32_t k = 0; k < cnt; k++) {  // nogc: 入口已 gc.freeze，窗内不发生回收

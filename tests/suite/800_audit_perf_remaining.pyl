@@ -1,0 +1,93 @@
+# 800 — 审核-15 剩余 PERF：re 后顾窗口/UTF-8 边界/默认 bounds、difflib 非递归 _fancy_replace、
+#        serialize 预分配收紧后的正确性、property/数据描述符类 shape 语义
+import re
+import difflib
+import serialize
+
+# 1. re 变宽后顾按码点边界与最大长度窗口（旧版从续字节起点可误匹配）
+p = re.compile('(?<=..)')
+assert p.search('中') is None
+m = p.search('中a')
+assert m is not None and m.span() == (2, 2)
+assert re.search('(?<=a|bc)', 'xbc').start() == 3
+assert re.search('(?<=a|bc)', 'ab').start() == 1
+assert re.search('(?<=ab|中)', '中').start() == 1
+print('re lookbehind ok')
+
+# 默认 pos/endpos 快路径与 Match 位置换算
+m = re.match('ab', 'abcdef')
+assert m.span() == (0, 2) and m.start() == 0 and m.end() == 2
+m = re.search('中', 'a中b')
+assert m.span() == (1, 2) and m.group() == '中'
+pat = re.compile('[a-z]+')
+s = 'abc,' * 1000
+ms = list(pat.finditer(s))
+assert len(ms) == 1000
+assert ms[999].start() == 3996 and ms[999].end() == 3999
+assert ms[0].span() == (0, 3)
+print('re span ok')
+
+# 2. difflib._fancy_replace：非递归窗口化；无相似行时整块 plain replace，不递归爆栈
+d = difflib.Differ()
+a = ['x%d\n' % i for i in range(40)]
+b = ['y%d\n' % i for i in range(40)]
+out = list(d.compare(a, b))
+assert len(out) == 80, len(out)
+out_plain = list(d.compare(['abcdef\n'], ['ghijkl\n']))
+assert out_plain == ['- abcdef\n', '+ ghijkl\n'], repr(out_plain)
+out2 = list(d.compare(['abcdefghij\n', 'same\n'], ['abcdegfij\n', 'diff\n']))
+print(repr(out2))
+print('difflib ok')
+
+# 3. serialize 收紧预分配后，大容器仍能按需增长并完整往返
+big_list = [None] * 1500
+assert serialize.loads(serialize.dumps(big_list)) == big_list
+big_dict = {i: i for i in range(1500)}
+assert serialize.loads(serialize.dumps(big_dict)) == big_dict
+big_set = set(range(1200))
+assert serialize.loads(serialize.dumps(big_set)) == big_set
+print('serialize ok')
+
+# 4. property / 数据描述符类仍按 shape 存储但语义与字典模式一致
+class P:
+    def __init__(self):
+        self._x = 1
+    @property
+    def x(self):
+        return self._x
+    @x.setter
+    def x(self, v):
+        self._x = v
+
+p1 = P()
+assert p1.x == 1
+p1.x = 5
+assert p1.x == 5 and p1._x == 5
+p2 = P()
+p2.y = 9
+P.z = property(lambda self: 42)
+assert p2.z == 42 and p2.y == 9
+try:
+    p2.z = 1
+    raise AssertionError('readonly property set')
+except AttributeError:
+    pass
+
+class D:
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        return obj.__dict__.get('_v')
+    def __set__(self, obj, v):
+        obj.__dict__['_v'] = v
+
+class M:
+    v = D()
+    def __init__(self):
+        self.a = 1
+
+mm = M()
+mm.v = 7
+assert mm.v == 7 and mm.a == 1
+print('property shape ok')
+print('800 done')

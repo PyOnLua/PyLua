@@ -119,6 +119,8 @@ struct RegexProg {
   bool literal = false;            // 整个模式是纯字面量且无捕获组：search 免进匹配器
   uint32_t fixed_len = 0;          // 定长模式：每次匹配消费的字节数（is_fixed）
   bool is_fixed = false;           // 后顾据此直算唯一起点，免逐位置枚举 O(n²)
+  uint32_t max_len = 0;            // 变宽后顾的最大消费字节数上界（has_max_len 时有效）
+  bool has_max_len = false;        // 无界（反向引用/条件组/开放量词）时为 false
   // 预算模式：false = 搜索总额预算（无零宽结构的模式，单起点成本有界）
   bool per_start_reset = true;
 };
@@ -978,6 +980,51 @@ static bool node_fixed_len(const RNode& n, uint32_t* out, bool bytes_pattern) {
   }
 }
 
+// 节点最大消费字节数上界（仅用于变宽后顾起点窗口收紧；无法确定返回 false）。
+static bool node_max_len(const RNode& n, uint32_t* out, bool bytes_pattern) {
+  switch (n.k) {
+    case RNode::CHAR: *out = 1; return true;
+    case RNode::CLASS: case RNode::ANY:
+      *out = bytes_pattern ? 1u : 4u;  // str 模式按码点消费：UTF-8 最多 4 字节
+      return true;
+    case RNode::BACKREF: case RNode::COND: return false;
+    case RNode::SEQ: {
+      uint64_t s = 0;
+      for (const RNode& k : n.kids) {
+        uint32_t v = 0;
+        if (!node_max_len(k, &v, bytes_pattern)) return false;
+        s += v;
+        if (s > 0xFFFFFFu) return false;
+      }
+      *out = (uint32_t)s;
+      return true;
+    }
+    case RNode::ALT: {
+      uint32_t m = 0;
+      for (const RNode& k : n.kids) {
+        uint32_t v = 0;
+        if (!node_max_len(k, &v, bytes_pattern)) return false;
+        if (v > m) m = v;
+      }
+      *out = m;
+      return true;
+    }
+    case RNode::GROUP:
+      if (n.kids.empty()) { *out = 0; return true; }
+      return node_max_len(n.kids[0], out, bytes_pattern);
+    case RNode::REPEAT: {
+      if (n.mx == 0xFFFFFFFFu) return false;
+      uint32_t c = 0;
+      if (!n.kids.empty() && !node_max_len(n.kids[0], &c, bytes_pattern)) return false;
+      uint64_t s = (uint64_t)c * n.mx;
+      if (s > 0xFFFFFFu) return false;
+      *out = (uint32_t)s;
+      return true;
+    }
+    default: *out = 0; return true;  // 锚点/前后顾：零宽
+  }
+}
+
 // ---------------- 发射 ----
 struct REmitter {
   RegexProg& prog;
@@ -1089,6 +1136,11 @@ struct REmitter {
           if (node_fixed_len(nd.kids[0], &fl, prog.is_bytes_pattern)) {
             prog.subs.back().is_fixed = true;
             prog.subs.back().fixed_len = fl;
+            prog.subs.back().has_max_len = true;
+            prog.subs.back().max_len = fl;
+          } else if (node_max_len(nd.kids[0], &fl, prog.is_bytes_pattern)) {
+            prog.subs.back().has_max_len = true;
+            prog.subs.back().max_len = fl;
           }
         }
         emit(R_LOOK, (uint32_t)prog.subs.size() - 1, nd.a);
@@ -1437,7 +1489,7 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
     c.steps = sc.steps;
   } else {
     // 后顾：定长子模式唯一起点 sp-len（旧版每个位置枚举并拷贝 caps → O(n²)）；
-    // 变宽后顾为本引擎扩展，仍需逐位置尝试。
+    // 变宽后顾按最大长度上界收窄起点窗口（无界时仍逐位置），str 模式跳过 UTF-8 续字节起点。
     uint32_t st_begin = 0, st_end = sp;
     if (sub.is_fixed) {
       if ((uint32_t)sp >= sub.fixed_len) {
@@ -1446,8 +1498,11 @@ static bool rex_look(RexCtx& c, uint32_t pc, uint32_t sp) {
         st_begin = 1;
         st_end = 0;  // 空区间：不可能匹配
       }
+    } else if (sub.has_max_len && sub.max_len < sp) {
+      st_begin = sp - sub.max_len;
     }
     for (uint32_t st = st_begin; st <= st_end && !m; st++) {  // nogc: 执行器不分配 GC 对象（caps 为 C 数组）
+      if (c.is_str && st > 0 && st < c.n && ((c.s[st] & 0xC0) == 0x80)) continue;
       int32_t snap2_inl[8];
       LookSnap snap2(*c.vm, ncap, snap2_inl);
       for (uint32_t i = 0; i < ncap; i++) snap2.p[i] = c.caps[i];
@@ -2338,6 +2393,12 @@ static bool re_bounds(VM& vm, uint32_t args_base, int nargs, Dict* kw,
 // 匹配器仍用字节偏移，这里统一换算（str 主串的锚点/后顾也按完整主串字节判定）。
 static bool re_bounds_units(VM& vm, uint32_t args_base, int nargs, Dict* kw, const SubjV& sv,
                             Value subj, const char* who, uint32_t* pos, uint32_t* endpos) {
+  // 默认 pos=0/endpos=len：str 主串免整串码点计数与两次码点→字节换算（长非 ASCII 热路径）
+  if (nargs <= 2 && (!kw || kw->elive == 0)) {
+    *pos = 0;
+    *endpos = sv.n;
+    return true;
+  }
   SubjV bsv = sv;
   if (!sv.is_b) bsv.n = pyl_str_cplen_vm(vm, (Str*)v_ptr(subj));
   if (!re_bounds(vm, args_base, nargs, kw, bsv, who, pos, endpos)) return false;
@@ -2463,6 +2524,7 @@ static int32_t match_span_unit(VM& vm, ReMatch* m, int32_t b) {
   if (!(v_is_ptr(sv) && v_ptr(sv)->tt == T_STR)) return b;
   Str* s = (Str*)v_ptr(sv);
   uint32_t ub = (uint32_t)b > s->len ? s->len : (uint32_t)b;
+  if (s->h.marked & GC_ASCII) return (int32_t)ub;  // 全 ASCII：码点下标==字节偏移（免 O(offset) 扫描）
   if (s->h.marked & GC_STR_SIDE) {
     if (const uint32_t* offs = pyl_str_pos_offsets(vm, s)) {
       uint32_t cplen = pyl_str_cplen_vm(vm, s);

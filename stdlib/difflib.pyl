@@ -351,41 +351,47 @@ class Differ:
             yield line
 
     def _fancy_replace(self, a, alo, ahi, b, blo, bhi):
-        best_ratio = 0.74
-        cutoff = 0.75
+        # CPython 3.15 同型：WINDOW 邻域选相似行 + 逐个同步点输出，非全局递归
+        # （旧版对每个替换块做全矩阵并递归，路径病态时递归深/立方耗时，见 gh-119105）。
+        cutoff = 0.74999
         cruncher = SequenceMatcher(self.charjunk)
+        crqr = cruncher.real_quick_ratio
+        cqr = cruncher.quick_ratio
+        cr = cruncher.ratio
+        WINDOW = 10
+        best_i = best_j = None
+        dump_i, dump_j = alo, blo  # smallest indices not yet resolved
         for j in range(blo, bhi):
-            bj = b[j]
-            cruncher.set_seq2(bj)
-            for i in range(alo, ahi):
-                ai = a[i]
-                if ai == bj:
-                    if best_ratio < 1.0:
-                        best_ratio = 1.0
-                        best_i = i
-                        best_j = j
-                else:
-                    cruncher.set_seq1(ai)
-                    if (cruncher.real_quick_ratio() > best_ratio and
-                            cruncher.quick_ratio() > best_ratio and
-                            cruncher.ratio() > best_ratio):
-                        best_ratio = cruncher.ratio()
-                        best_i = i
-                        best_j = j
-        if best_ratio < cutoff:
-            yield from self._plain_replace(a, alo, ahi, b, blo, bhi)
-            return
-        yield from self._fancy_helper(a, alo, best_i, b, blo, best_j)
-        aelt = a[best_i]
-        belt = b[best_j]
-        if aelt != belt:
-            yield from self._qformat(aelt, belt)
-        yield from self._fancy_helper(a, best_i + 1, ahi, b, best_j + 1, bhi)
+            cruncher.set_seq2(b[j])
+            aequiv = alo + (j - blo)
+            ilo = max(aequiv - WINDOW, dump_i)
+            ihi = min(aequiv + WINDOW + 1, ahi)
+            if ilo >= ihi:
+                break
+            best_ratio = cutoff
+            for i in range(ilo, ihi):
+                cruncher.set_seq1(a[i])
+                if crqr() <= best_ratio or cqr() <= best_ratio:
+                    continue
+                ratio = cr()
+                if ratio > best_ratio:
+                    best_i, best_j, best_ratio = i, j, ratio
+            if best_i is None:
+                continue
+            yield from self._fancy_helper(a, dump_i, best_i, b, dump_j, best_j)
+            aelt, belt = a[best_i], b[best_j]
+            if aelt != belt:
+                yield from self._qformat(aelt, belt)
+            else:
+                yield '  ' + aelt
+            dump_i, dump_j = best_i + 1, best_j + 1
+            best_i = best_j = None
+        yield from self._fancy_helper(a, dump_i, ahi, b, dump_j, bhi)
 
     def _fancy_helper(self, a, alo, ahi, b, blo, bhi):
         if alo < ahi:
             if blo < bhi:
-                yield from self._fancy_replace(a, alo, ahi, b, blo, bhi)
+                yield from self._plain_replace(a, alo, ahi, b, blo, bhi)
             else:
                 yield from self._dump('- ', a, alo, ahi)
         elif blo < bhi:

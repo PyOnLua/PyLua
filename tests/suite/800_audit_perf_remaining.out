@@ -1,0 +1,7 @@
+re lookbehind ok
+re span ok
+['- abcdefghij\n', '+ abcdegfij\n', '- same\n', '+ diff\n']
+difflib ok
+serialize ok
+property shape ok
+800 done
