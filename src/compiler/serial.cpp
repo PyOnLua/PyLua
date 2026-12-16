@@ -73,16 +73,25 @@ static void m6_crypt(uint8_t* buf, size_t n, uint32_t k[4], bool decrypt) {
 
 struct Writer {
   std::vector<uint8_t> b;
+  void wbytes(const void* p, size_t n) {
+    if (!n) return;
+    size_t old = b.size();
+    b.resize(old + n);
+    memcpy(b.data() + old, p, n);
+  }
   void w8(uint8_t v) { b.push_back(v); }
   void w32(uint32_t v) {
-    for (int i = 0; i < 4; i++) w8((uint8_t)(v >> (i * 8)));
+    uint8_t t[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
+    wbytes(t, 4);
   }
   void w64(uint64_t v) {
-    for (int i = 0; i < 8; i++) w8((uint8_t)(v >> (i * 8)));
+    uint8_t t[8] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24),
+                    (uint8_t)(v >> 32), (uint8_t)(v >> 40), (uint8_t)(v >> 48), (uint8_t)(v >> 56)};
+    wbytes(t, 8);
   }
   void wstr(const char* p, uint32_t n) {
     w32(n);
-    for (uint32_t i = 0; i < n; i++) w8((uint8_t)p[i]);
+    wbytes(p, n);
   }
   // 可空 Str*（序列化侧样板：null 标志字节 + 长度前缀串）
   void wstr_opt(Str* s) {
@@ -270,38 +279,38 @@ static void ser_proto(Writer& w, Proto* p, bool strip) {
 bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain, bool strip) {
   (void)vm;
   Writer w;
-  w.b.push_back('P'); w.b.push_back('y'); w.b.push_back('L'); w.b.push_back(0);
+  w.b.reserve(256);
+  static const uint8_t magic[4] = {'P', 'y', 'L', 0};
+  w.wbytes(magic, 4);
   w.w32(plain ? PYL_PLC_VER_PLAIN : PYL_PLC_VER_CRYPT);
+  if (!plain) {  // 预留 plain_len(4) + salt(8)：直接在最终缓冲写，避免 body/out 多次整块拷贝
+    w.w32(0);
+    w.w64(0);
+  }
   size_t body_off = w.b.size();  // body 起点（proto 流）
   ser_proto(w, p, strip);
-  std::vector<uint8_t> out;
-  out.insert(out.end(), w.b.begin(), w.b.begin() + body_off);  // 头部直拷
   if (plain) {
-    out.insert(out.end(), w.b.begin() + body_off, w.b.end());
     uint32_t crc = crc32_buf(w.b.data() + body_off, w.b.size() - body_off);
-    for (int i = 0; i < 4; i++) out.push_back((uint8_t)(crc >> (i * 8)));
+    w.w32(crc);
   } else {
     uint32_t plain_len = (uint32_t)(w.b.size() - body_off);
+    uint32_t crc = crc32_buf(w.b.data() + body_off, plain_len);
     uint64_t salt = m6_make_salt();
     uint32_t k[4];
     m6_derive(salt, k);
+    for (int i = 0; i < 4; i++) w.b[8 + i] = (uint8_t)(plain_len >> (i * 8));
+    for (int i = 0; i < 8; i++) w.b[12 + i] = (uint8_t)(salt >> (i * 8));
     size_t pad_len = (plain_len + 7) & ~(size_t)7;
-    std::vector<uint8_t> body(pad_len, 0);
-    memcpy(body.data(), w.b.data() + body_off, plain_len);
-    m6_crypt(body.data(), pad_len, k, false);
-    for (int i = 0; i < 4; i++) out.push_back((uint8_t)(plain_len >> (i * 8)));
-    for (int i = 0; i < 8; i++) out.push_back((uint8_t)(salt >> (i * 8)));
-    out.insert(out.end(), body.begin(), body.end());
-    uint32_t crc = crc32_buf(w.b.data() + body_off, plain_len);
+    w.b.resize(body_off + pad_len, 0);
+    m6_crypt(w.b.data() + body_off, pad_len, k, false);  // 原地加密，零额外 body 拷贝
     uint32_t keytag = crc32_buf((const uint8_t*)k, sizeof(k));
-    uint32_t tag = crc ^ keytag;
-    for (int i = 0; i < 4; i++) out.push_back((uint8_t)(tag >> (i * 8)));
+    w.w32(crc ^ keytag);
   }
   FILE* f = fs_fopen(path, "wb");
   if (!f) return false;
-  size_t wr = fwrite(out.data(), 1, out.size(), f);
+  size_t wr = fwrite(w.b.data(), 1, w.b.size(), f);
   fclose(f);
-  return wr == out.size();
+  return wr == w.b.size();
 }
 
 // ---------------- 反序列化 ----

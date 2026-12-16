@@ -283,29 +283,36 @@ static bool rdy_want(const std::vector<ReadyWatch>& v, uint32_t bit) {
   return false;
 }
 
-void fd_rearm(AioState& st, int fd) {
+bool fd_rearm(AioState& st, int fd) {
   FdEntry& e = st.fds[fd];
   bool want_rd = !e.rd.empty() || rdy_want(e.rdy, PYL_AIO_READ);
   bool want_wr = !e.wr.empty() || rdy_want(e.rdy, PYL_AIO_WRITE);
 #if defined(AIO_BACKEND_EPOLL)
-  if (st.pollfd < 0) return;
+  if (st.pollfd < 0) return false;
   struct epoll_event ev;
   memset(&ev, 0, sizeof(ev));
   ev.data.fd = fd;
   if (want_rd) ev.events |= EPOLLIN;
   if (want_wr) ev.events |= EPOLLOUT;
-  epoll_ctl(st.pollfd, EPOLL_CTL_DEL, fd, nullptr);
-  if (ev.events) epoll_ctl(st.pollfd, EPOLL_CTL_ADD, fd, &ev);
+  epoll_ctl(st.pollfd, EPOLL_CTL_DEL, fd, nullptr);  // 未注册返回 ENOENT，属正常
+  if (ev.events && epoll_ctl(st.pollfd, EPOLL_CTL_ADD, fd, &ev) != 0) return false;
+  return true;
 #elif defined(AIO_BACKEND_KQUEUE)
-  if (st.pollfd < 0) return;
+  if (st.pollfd < 0) return false;
   // 两个过滤器分别按当前队列状态 EV_ADD / EV_DELETE 单独提交：某侧清空而另一侧仍有等待者时，也必须撤销已空侧，否则 EVFILT_WRITE 持续就绪致忙等空转
   struct kevent ch;
   EV_SET(&ch, fd, EVFILT_READ, want_rd ? EV_ADD : EV_DELETE, 0, 0, nullptr);
-  kevent(st.pollfd, &ch, 1, nullptr, 0, nullptr);
+  int r1 = kevent(st.pollfd, &ch, 1, nullptr, 0, nullptr);
+  if (want_rd && r1 != 0 && errno != EEXIST) return false;
   EV_SET(&ch, fd, EVFILT_WRITE, want_wr ? EV_ADD : EV_DELETE, 0, 0, nullptr);
-  kevent(st.pollfd, &ch, 1, nullptr, 0, nullptr);
+  int r2 = kevent(st.pollfd, &ch, 1, nullptr, 0, nullptr);
+  if (want_wr && r2 != 0 && errno != EEXIST) return false;
+  return true;
+#else
+  // SELECT 后备：poll 时从 fds 表重建 fd_set，无需注册；越界 fd 无法等待
+  (void)st;
+  return fd >= 0 && fd < FD_SETSIZE;
 #endif
-  // SELECT 后备：poll 时从 fds 表重建 fd_set，无需注册
 }
 
 void watch_attach(AioState& st, Watcher* w) {
@@ -1152,10 +1159,23 @@ int pyl_aio_watch_cb(VM& vm, void* owner, int fd, uint32_t mask, int64_t token,
   if (getsockopt((SOCKET)(intptr_t)fd, SOL_SOCKET, SO_TYPE, (char*)&type, &tl) != 0) return -1;
   st.ready[fd].push_back(r);
 #else
-  // fd 有效性先探一次（已关闭 → -1；epoll_ctl 的失败不能只靠 fd_rearm 吞掉）
+  // fd 有效性先探一次（已关闭 → -1；epoll_ctl/kevent 注册失败必须回滚并报错）
   if (fcntl(fd, F_GETFD) < 0) return -1;
+#if defined(AIO_BACKEND_SELECT)
+  if (fd >= FD_SETSIZE) return -1;  // select fd_set 位图越界不可等待
+#endif
   st.fds[fd].rdy.push_back(r);
-  fd_rearm(st, fd);
+  if (!fd_rearm(st, fd)) {
+    auto it = st.fds.find(fd);
+    if (it != st.fds.end()) {
+      if (!it->second.rdy.empty()) it->second.rdy.pop_back();
+      if (it->second.rd.empty() && it->second.wr.empty() && it->second.rdy.empty())
+        st.fds.erase(it);
+      else
+        (void)fd_rearm(st, fd);  // 恢复已有 watcher 的内核注册
+    }
+    return -1;
+  }
 #endif
   return 0;
 }
@@ -1349,7 +1369,9 @@ void pyl_aio_destroy(VM& vm) {
 #else
   for (auto& kv : st->pending) delete kv.second;  // POSIX 销毁时释放残留 watcher（防泄漏）
   st->pending.clear();
+#if defined(AIO_BACKEND_EPOLL) || defined(AIO_BACKEND_KQUEUE)
   if (st->pollfd >= 0) close(st->pollfd);
+#endif
   if (st->wake_fd >= 0) close(st->wake_fd);
   if (st->wake_wfd >= 0) close(st->wake_wfd);
 #endif

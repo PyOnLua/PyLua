@@ -241,6 +241,7 @@ struct Codegen {
   VM& vm;
   NodeArena& arena;
   NodeArena sub_arena;  // f-string 子表达式解析区：随编译单元析构（thread_local 版会永不释放）
+  std::unordered_map<const std::string*, Node*> fstr_cache;  // FStrPart.expr → 解析一次复用
   const char* chunkname;
   CGError err;
   int compr_counter = 0;
@@ -262,11 +263,18 @@ struct Codegen {
   // f-string 子表达式在 AST 里是源码串（FStrPart::expr），节点树遍历看不到其中的海象/lambda/
   // 生成器——作用域分析须经本入口临时解析后下钻（gen_fstr 仍自行解析；节点落 sub_arena，
   // 随编译单元回收）。解析失败时 parse_subexpr 已置 err、返回 nullptr，调用方跳过即可。
+  Node* parse_fstr_part(const FStrPart& part, uint32_t line) {
+    auto it = fstr_cache.find(&part.expr);
+    if (it != fstr_cache.end()) return it->second;
+    Node* sub = parse_subexpr(part.expr, line);
+    fstr_cache.emplace(&part.expr, sub);
+    return sub;
+  }
   template <class F>
   void for_each_fstr_sub(Node* e, F&& f) {
     for (FStrPart& part : e->fparts) {
       if (part.expr.empty()) continue;
-      Node* sub = parse_subexpr(part.expr, e->line);
+      Node* sub = parse_fstr_part(part, e->line);
       if (sub) f(sub);
     }
   }
@@ -1787,7 +1795,7 @@ struct Codegen {
         cnt++;
       }
       if (part.expr.size()) {
-        Node* sub = parse_subexpr(part.expr, e->line);
+        Node* sub = parse_fstr_part(part, e->line);
         if (!sub) return 0;
         int v = exp(fs, sub);
         if (err.msg.size()) return 0;

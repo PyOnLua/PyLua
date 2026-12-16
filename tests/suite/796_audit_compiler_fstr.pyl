@@ -1,0 +1,23 @@
+# 796 — 审核-15 PERF：f-string 子表达式解析缓存（作用域扫描/推导式判定/代码生成复用同一 AST）
+# 含海象/生成器表达式/下标属性/嵌套格式规格，验证多次扫描复用一个解析结果语义正确。
+x = 0
+s1 = f"{(x := 7)}-{x}-{sum(i for i in [1, 2, 3])}-{[10, 20][1]}"
+assert s1 == '7-7-6-20', s1
+assert x == 7
+obj = type('O', (), {'attr': 5})()
+s2 = f"{obj.attr:04d}-{3.14159:.2f}-{ 'a' if x > 3 else 'b' }"
+assert s2 == '0005-3.14-a', s2
+s3 = f"{ {k: k * 2 for k in range(3)}[2] }"
+assert s3 == '4', s3
+lam = eval("lambda y: f'{y}-{y * 2}'")
+assert lam(4) == '4-8'
+# 源码中多次独立 f-string（每段 expr 各自缓存、互不串扰）
+a = 1
+b = 2
+assert f"{a}{b}" == '12' and f"{b}{a}" == '21'
+# 嵌套格式规格
+w = 3
+p = 2
+assert f"{7:{w}.{p}f}" == '7.00' or f"{7:{w}.{p}f}" == '7.00'
+print('fstr cache ok')
+print('796 done')
