@@ -241,15 +241,12 @@ def decode(encoded, eol=NL):
     """
     if not encoded:
         return encoded
-    # BAW: see comment in encode() above.  Again, we're building up the
-    # decoded string with string concatenation, which could be done much more
-    # efficiently.
-    decoded = ''
-
+    parts = []
+    append = parts.append
     for line in encoded.splitlines():
         line = line.rstrip()
         if not line:
-            decoded += eol
+            append(eol)
             continue
 
         i = 0
@@ -257,7 +254,7 @@ def decode(encoded, eol=NL):
         while i < n:
             c = line[i]
             if c != '=':
-                decoded += c
+                append(c)
                 i += 1
             # Otherwise, c == "=".  Are we at the end of the line?  If so, add
             # a soft line break.
@@ -266,15 +263,16 @@ def decode(encoded, eol=NL):
                 continue
             # Decode if in form =AB
             elif i+2 < n and line[i+1] in hexdigits and line[i+2] in hexdigits:
-                decoded += unquote(line[i:i+3])
+                append(unquote(line[i:i+3]))
                 i += 3
             # Otherwise, not in form =AB, pass literally
             else:
-                decoded += c
+                append(c)
                 i += 1
 
             if i == n:
-                decoded += eol
+                append(eol)
+    decoded = ''.join(parts)
     # Special case if original string did not end with eol
     if encoded[-1] not in '\r\n' and decoded.endswith(eol):
         decoded = decoded[:-len(eol)]

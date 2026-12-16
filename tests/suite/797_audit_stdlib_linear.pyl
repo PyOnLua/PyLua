@@ -1,0 +1,33 @@
+# 797 — 审核-15 PERF：http.cookies 带 pos 匹配（去 O(n²) 切片）、quoprimime.decode 列表拼接
+import time
+from http import cookies
+import email.quoprimime as qp
+
+# 1. cookies：多条/属性/带引号值解析正确，长表线性
+c = cookies.SimpleCookie()
+c.load('a=1; b="x;y"; path=/; c=3')
+assert c['a'].value == '1' and c['b'].value == 'x;y' and c['c'].value == '3'
+parts = []
+for i in range(3000):
+    parts.append('k%d=v%d' % (i, i))
+raw = '; '.join(parts)
+t0 = time.time()
+c2 = cookies.SimpleCookie()
+c2.load(raw)
+dt = time.time() - t0
+assert len(c2) == 3000 and c2['k2999'].value == 'v2999'
+assert dt < 2.0, dt
+print('cookies ok', len(c2))
+
+# 2. quoprimime.decode 正确性与线性拼接
+assert qp.decode('=E9=41\r\n\nB') == '\u00e9A\n\nB'
+assert qp.decode('a=\nb') == 'ab'
+s = 'A' * 20000
+enc = qp.body_encode(s)
+t0 = time.time()
+out = qp.decode(enc.replace('\n', '\r\n'))
+dt = time.time() - t0
+assert out == s, (len(out), len(s))
+assert dt < 2.0, dt
+print('quoprimime ok', len(out))
+print('797 done')

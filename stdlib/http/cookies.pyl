@@ -599,17 +599,16 @@ class BaseCookie(dict):
         # syntactically invalid (this helps avoid some classes of injection
         # attacks).
         while 0 <= i < n:
-            # 本仓 Pattern.match 不收 pos 参数：切掉已消费前缀再匹配
-            match = patt.match(str[i:])
+            match = patt.match(str, i)  # 带 pos 直接匹配，避免每次切片复制剩余串（O(n²)）
             if not match:
                 # No more cookies
                 break
 
             key, value = match.group("key"), match.group("val")
             end = match.end(0)
-            if end <= 0:
+            if end <= i:
                 break
-            i += end
+            i = end
 
             if key[0] == "$":
                 if not morsel_seen:
