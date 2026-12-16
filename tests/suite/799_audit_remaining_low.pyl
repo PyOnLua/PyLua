@@ -1,0 +1,88 @@
+# 799 — 审核-15 剩余 LOW：默认值 thunk 缺必填参数、with 退出行号、cmath.atanh 特殊值、
+#       Decimal Unicode 空白、datetime 内部字段只读
+import cmath
+import datetime
+import decimal
+import traceback
+import complex as _cx
+
+# 1. 默认值 thunk 缺前置必填参数应报 TypeError（不执行 thunk/NameError）
+def f(a, b=a + 1):
+    return b
+assert f(3) == 4
+try:
+    f()
+    raise AssertionError('missing required accepted')
+except TypeError:
+    pass
+print('default-thunk ok')
+
+# 2. with 管理器退出异常归因到 with 行（handler / 正常退出 / return 路径）
+def boom():
+    raise ValueError('x')
+class CM:
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        boom()
+def g():
+    with CM():
+        return 5
+try:
+    with CM():
+        1 / 0
+except ValueError as e:
+    tb = traceback.extract_tb(e.__traceback__)
+    print('with-handler', tb[-1].name, tb[-1].lineno)
+try:
+    with CM():
+        pass
+except ValueError as e:
+    tb = traceback.extract_tb(e.__traceback__)
+    print('with-normal', tb[-1].name, tb[-1].lineno)
+try:
+    g()
+except ValueError as e:
+    tb = traceback.extract_tb(e.__traceback__)
+    gf = [x for x in tb if x.name == 'g'][0]
+    print('with-return', gf.name, gf.lineno)
+
+# 3. cmath.atanh Annex G 特殊值/±1
+for z in (_cx.complex(1, 0), _cx.complex(1, -0.0), _cx.complex(-1, 0), _cx.complex(-1, -0.0)):
+    try:
+        cmath.atanh(z)
+        raise AssertionError('atanh pole accepted')
+    except ValueError:
+        pass
+print('atanh-1', repr(cmath.atanh(_cx.complex(float('inf'), 0))))
+print('atanh-2', repr(cmath.atanh(_cx.complex(float('-inf'), 0))))
+print('atanh-3', repr(cmath.atanh(_cx.complex(0, 2))))
+print('atanh-4', repr(cmath.atanh(_cx.complex(float('nan'), 0))))
+print('atanh-5', repr(cmath.atanh(_cx.complex(2, 0))))
+
+# 4. Decimal Unicode 空白归一
+D = decimal.Decimal
+for s in ('\u00a01', '1\u00a0', '\u20001', '\u30001', '\u20281', '\u20291', '\u205f1',
+          '\u16801', '\x1c1\x1f'):
+    assert D(s) == D(1), repr(s)
+try:
+    D('\u180e1')
+    raise AssertionError('U+180E accepted')
+except ValueError:
+    pass
+print('decimal-ws ok')
+
+# 5. datetime/date/time 内部字段只读（hash 不被改写破坏）
+d = datetime.date(2020, 1, 2)
+t = datetime.time(1, 2, 3)
+dt = datetime.datetime(2020, 1, 2, 3, 4, 5)
+hd = hash(dt)
+for obj, attr in ((d, '_year'), (t, '_hour'), (dt, '_hour'), (dt, '_year')):
+    try:
+        setattr(obj, attr, 1999)
+        raise AssertionError('writable internal field')
+    except AttributeError:
+        pass
+assert hash(dt) == hd and dt.year == 2020
+print('datetime readonly ok')
+print('799 done')

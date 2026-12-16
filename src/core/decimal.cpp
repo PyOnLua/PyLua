@@ -202,12 +202,30 @@ Value dec_from_cstr_exact(VM& vm, const char* s) {
   } hold;
   hold.p = m;
   CxxGuard<MpdHold> gh(vm, &hold);
-  // 前后空白剥除（CPython 构造器语义；内部空白仍语法错）——ASCII 空白含 \f/\v
-  while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == '\f' || *s == '\v') s++;
+  // 前后空白剥除（CPython 构造器语义：按 Unicode 空白归一；内部空白仍语法错）
+  auto is_ws = [](uint32_t c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' ||
+           (c >= 0x1c && c <= 0x1f) || c == 0x85 || c == 0xa0 || c == 0x1680 ||
+           (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 ||
+           c == 0x202f || c == 0x205f || c == 0x3000;
+  };
+  const char* p = s;
   const char* e = s + strlen(s);
-  while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\n' || e[-1] == '\r' ||
-                   e[-1] == '\f' || e[-1] == '\v')) e--;
-  std::string stripped(s, (size_t)(e - s));
+  while (p < e) {
+    uint32_t adv = 1;
+    uint32_t cp = pyl_utf8_decode_tolerant(p, e, &adv);
+    if (!is_ws(cp)) break;
+    p += adv ? adv : 1;
+  }
+  while (e > p) {
+    const char* k = e - 1;
+    while (k > p && ((unsigned char)*k & 0xC0) == 0x80) k--;
+    uint32_t adv = 1;
+    uint32_t cp = pyl_utf8_decode_tolerant(k, e, &adv);
+    if (!is_ws(cp)) break;
+    e = k;
+  }
+  std::string stripped(p, (size_t)(e - p));
   CxxGuard<std::string> gstripped(vm, &stripped);
   mpd_qset_string_exact(m, stripped.c_str(), &status);
   status = dec_map_status(status);

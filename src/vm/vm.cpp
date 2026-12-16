@@ -1782,6 +1782,24 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
       }
     }
   }
+  // 必填位置形参缺失须在默认值 thunk 求值前报 TypeError（否则 thunk 以未绑定形参执行，可能抛 NameError）
+  if (ndef > 0 && params > ndef) {
+    const char* rmiss[256] = {};
+    uint32_t rn = 0;
+    for (uint32_t i = 0; i < params - ndef && rn < 256; i++) {
+      if (co->stack[fb + i] != VAL_UNDEF) continue;
+      const char* pname = "?";
+      if (p->param_names && i < p->nparam_names && p->param_names[i]) pname = p->param_names[i]->data;
+      rmiss[rn++] = pname;
+    }
+    if (rn) {
+      char names[480];
+      missing_names(names, sizeof names, rmiss, rn);
+      pyl_error(vm, EXC_TYPE, "%s() missing %u required positional argument%s: %s",
+                p->qualname ? p->qualname->data : (p->name ? p->name->data : "<function>"),
+                rn, rn == 1 ? "" : "s", names);
+    }
+  }
   // 默认值求值放在 kw 绑定之后：关键字实参覆盖的参数不再多跑默认 thunk，且晚绑定默认可引用按关键字传入的前置形参
   if (ndef > 0) {
     for (uint32_t i = np; i < params; i++) {  // nogc: 每轮至多一个缺省值（形参个数为界），求出的值随即写入栈槽

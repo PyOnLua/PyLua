@@ -91,6 +91,8 @@ struct FinallyCtx {
   bool with_async = false;
   int loop_depth = 0;     // 压栈时的循环嵌套深度（fs->loops.size）：break/continue 只内联本循环内的层
   int try_group = -1;     // 本层收尾所属的 TryGen 组（跳转内联时须把该组当前开放区间切开）
+  uint32_t with_line = 0; // with 管理器退出调用行号（CPython 归 with 语句行，非 body 末行/return 行）
+  uint32_t with_col = 0;
 };
 
 // 寄存器水位：v 当前值，peak 历史高点（maxstack 依据——语句间复位不丢失高点），
@@ -3357,6 +3359,10 @@ struct Codegen {
         if (err.msg.size()) break;
       }
     } else {
+      if (fc.with_line) {
+        fs->cur_line = fc.with_line;
+        fs->cur_col = fc.with_col;
+      }
       // mgr.__exit__(None, None, None)：GETFIELD 已绑定 self，三 None 参数
       int f = fs->reg();
       fs->kname_op(OP_GETFIELD, f, fc.with_local,
@@ -4402,6 +4408,8 @@ struct Codegen {
     fs->emit(mk_iABC(OP_MOVE, wl, mgr, 0));
     // finally 上下文先压栈再编译 body：break/continue/return 内联 exit(None)
     fs->finallies.push_back({nullptr, wl, is_async, (int)fs->loops.size()});
+    fs->finallies.back().with_line = n->line;
+    fs->finallies.back().with_col = n->col;
     fs->try_depth++;
     // val = mgr.__enter__：GETFIELD 绑定 self，无参调用；async → __aenter__ + await
     int f = fs->reg();
@@ -4440,6 +4448,8 @@ struct Codegen {
     uint32_t j_after = fs->emit(mk_iJ(OP_JMP, 0));
     uint32_t handler = fs->here();
     try_group_set_handler(fs, gid, handler);
+    fs->cur_line = n->line;  // handler 的 __exit__/RERAISE 归 with 语句行（CPython 同）
+    fs->cur_col = n->col;
     // handler：__exit__(exc_type, exc_val, None)；真值 → 抑制（本管理器吞掉，外层不再见异常）
     int sup = depth + 1;
     fs->emit(mk_iABC(OP_LOADFALSE, sup, 0, 0));

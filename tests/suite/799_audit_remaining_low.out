@@ -1,0 +1,12 @@
+default-thunk ok
+with-handler <module> 32
+with-normal <module> 38
+with-return g 29
+atanh-1 1.5707963267948966j
+atanh-2 (-0+1.5707963267948966j)
+atanh-3 1.1071487177940904j
+atanh-4 (nan+nanj)
+atanh-5 (0.5493061443340549+1.5707963267948966j)
+decimal-ws ok
+datetime readonly ok
+799 done

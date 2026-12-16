@@ -501,13 +501,23 @@ def _parse_iso_time(s):
     return (h, mi, ss, us, tz)
 
 
+_DT_IMMUTABLE = ('_year', '_month', '_day', '_hour', '_minute', '_second',
+                 '_microsecond', '_tzinfo', '_fold')
+
+def _dt_setattr(self, name, value):
+    if name in _DT_IMMUTABLE:
+        raise AttributeError("attribute '%s' of 'datetime.%s' objects is read-only" %
+                             (name, type(self).__name__))
+    object.__setattr__(self, name, value)
+
 class date:
     """公历日期（CPython date 子集/同形）。"""
+    __setattr__ = _dt_setattr
     def __init__(self, year, month, day):
         _check_date(year, month, day)
-        self._year = year
-        self._month = month
-        self._day = day
+        object.__setattr__(self, '_year', year)
+        object.__setattr__(self, '_month', month)
+        object.__setattr__(self, '_day', day)
     @property
     def year(self):
         return self._year
@@ -617,18 +627,19 @@ class date:
 
 class time:
     """时刻（CPython time 同形；fold 仅存储）。"""
+    __setattr__ = _dt_setattr
     def __init__(self, hour=0, minute=0, second=0, microsecond=0, tzinfo=None,
                  *, fold=0):
         _check_time(hour, minute, second, microsecond)
         _check_tz(tzinfo)
         if fold != 0 and fold != 1:
             raise ValueError('fold must be either 0 or 1')
-        self._hour = hour
-        self._minute = minute
-        self._second = second
-        self._microsecond = microsecond
-        self._tzinfo = tzinfo
-        self._fold = fold
+        object.__setattr__(self, '_hour', hour)
+        object.__setattr__(self, '_minute', minute)
+        object.__setattr__(self, '_second', second)
+        object.__setattr__(self, '_microsecond', microsecond)
+        object.__setattr__(self, '_tzinfo', tzinfo)
+        object.__setattr__(self, '_fold', fold)
     @property
     def hour(self):
         return self._hour
@@ -747,12 +758,12 @@ class datetime(date):
         _check_tz(tzinfo)
         if fold != 0 and fold != 1:
             raise ValueError('fold must be either 0 or 1')
-        self._hour = hour
-        self._minute = minute
-        self._second = second
-        self._microsecond = microsecond
-        self._tzinfo = tzinfo
-        self._fold = fold
+        object.__setattr__(self, '_hour', hour)
+        object.__setattr__(self, '_minute', minute)
+        object.__setattr__(self, '_second', second)
+        object.__setattr__(self, '_microsecond', microsecond)
+        object.__setattr__(self, '_tzinfo', tzinfo)
+        object.__setattr__(self, '_fold', fold)
     @property
     def hour(self):
         return self._hour

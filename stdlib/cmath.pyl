@@ -247,16 +247,49 @@ def asinh(z):
     return log(c + sqrt(c * c + _C(1.0, 0.0)))
 
 
+_ATANH_U = (nan, nan)  # 表中 U 占位（有限×有限组合不会访问特殊表）
+# CPython cmathmodule.c atanh_special_values[7][7]（索引 = special_type(real/imag)）
+_ATANH_SPECIAL = (
+    ((-0.0, -_PI_2), (-0.0, -_PI_2), (-0.0, -_PI_2), (-0.0, _PI_2), (-0.0, _PI_2), (-0.0, _PI_2), (-0.0, nan)),
+    ((-0.0, -_PI_2), _ATANH_U, _ATANH_U, _ATANH_U, _ATANH_U, (-0.0, _PI_2), (nan, nan)),
+    ((-0.0, -_PI_2), _ATANH_U, (-0.0, -0.0), (-0.0, 0.0), _ATANH_U, (-0.0, _PI_2), (-0.0, nan)),
+    ((0.0, -_PI_2), _ATANH_U, (0.0, -0.0), (0.0, 0.0), _ATANH_U, (0.0, _PI_2), (0.0, nan)),
+    ((0.0, -_PI_2), _ATANH_U, _ATANH_U, _ATANH_U, _ATANH_U, (0.0, _PI_2), (nan, nan)),
+    ((0.0, -_PI_2), (0.0, -_PI_2), (0.0, -_PI_2), (0.0, _PI_2), (0.0, _PI_2), (0.0, _PI_2), (0.0, nan)),
+    ((0.0, -_PI_2), (nan, nan), (nan, nan), (nan, nan), (nan, nan), (0.0, _PI_2), (nan, nan)),
+)
+
+def _atanh_sp_type(x):
+    if _isfinite(x):
+        if x != 0.0:
+            return 4 if _math.copysign(1.0, x) > 0 else 1
+        return 3 if _math.copysign(1.0, x) > 0 else 2
+    if _is_nan(x):
+        return 6
+    return 5 if _math.copysign(1.0, x) > 0 else 0
+
 def atanh(z):
     c = _c(z)
-    if c.imag == 0.0 and (c.real > 1.0 or c.real < -1.0):
-        # cmathmodule.c atanh 的实轴 |x|>1 分支：实部 0.5*log(|(1+x)/(1-x)|)，
-        # 虚部 = copysign(pi/2, imag)（+0 → +pi/2，-0 → -pi/2）。
-        r = 0.5 * log(_C(abs((1.0 + c.real) / (1.0 - c.real)), 0.0)).real
-        if repr(c.imag).startswith('-'):
-            return _C(r, -_PI_2)
-        return _C(r, _PI_2)
-    return log((_C(1.0, 0.0) + c) / (_C(1.0, 0.0) - c)) * 0.5
+    if not (_isfinite(c.real) and _isfinite(c.imag)):
+        pair = _ATANH_SPECIAL[_atanh_sp_type(c.real)][_atanh_sp_type(c.imag)]
+        return _C(pair[0], pair[1])
+    # 负实部归约 atanh(z) = -atanh(-z)
+    if c.real < 0.0:
+        n = atanh(_C(-c.real, -c.imag))
+        return _C(-n.real, -n.imag)
+    ay = abs(c.imag)
+    if c.real > 1.3407807929942596e154 or ay > 1.3407807929942596e154:
+        h = _math.hypot(c.real / 2.0, c.imag / 2.0)
+        return _C(c.real / 4.0 / h / h, _math.copysign(_PI_2, c.imag))
+    if c.real == 1.0 and ay < 1.4916681462400413e-154:
+        if ay == 0.0:
+            raise ValueError("math domain error")
+        rre = -_math.log(_math.sqrt(ay) / _math.sqrt(_math.hypot(ay, 2.0)))
+        rim = _math.copysign(_math.atan2(2.0, -ay) / 2.0, c.imag)
+        return _C(rre, rim)
+    rre = _math.log1p(4.0 * c.real / ((1.0 - c.real) * (1.0 - c.real) + ay * ay)) / 4.0
+    rim = -_math.atan2(-2.0 * c.imag, (1.0 - c.real) * (1.0 + c.real) - ay * ay) / 2.0
+    return _C(rre, rim)
 
 
 def isfinite(z):
