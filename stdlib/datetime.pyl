@@ -11,6 +11,8 @@ import functools
 import time as _time
 
 _US_DAY = 86400000 * 1000  # 一日微秒数（int64，精确）
+_TD_MIN_US = -999999999 * _US_DAY              # datetime.timedelta.min（-999999999 天）
+_TD_MAX_US = 1000000000 * _US_DAY - 1          # 999999999 天 23:59:59.999999
 _ORD_EPOCH = 719163        # date(1970, 1, 1).toordinal()
 
 _MON_DAYS = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
@@ -242,6 +244,8 @@ class timedelta:
             elif r < -0.5 or (r == -0.5 and f % 2 != 0):
                 f = f - 1
             us = f
+        if us < _TD_MIN_US or us > _TD_MAX_US:
+            raise OverflowError('days=%d; must have magnitude <= 999999999' % (us // _US_DAY,))
         self._us = us
         self.days = us // _US_DAY
         self.seconds = (us // 1000000) % 86400

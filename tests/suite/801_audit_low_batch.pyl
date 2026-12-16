@@ -1,0 +1,98 @@
+# 801 — 审核-15 LOW：f-string/语法细节、timedelta 范围、hashlib 名称归一、
+#       glob root_dir 绝对形、pathlib 返回/反向 walk、ssl recv_into 参数校验、json raw_decode
+import datetime
+import pathlib
+import glob
+import os
+import json
+import ssl
+
+# 1. 编译器 f-string / lambda 裸 * / 海象元组 / Ellipsis 字面量
+print('fstr-tuple', f'{1, 2}')
+f = lambda *, x=1: x
+print('lambda-star', f(), f(x=5))
+a = 0
+b = 0
+print('walrus-tuple', (a := 1, b := 2))
+Ellipsis = 5
+print('ellipsis', Ellipsis, ... is not 5, type(...).__name__)
+def pm(v):
+    match v:
+        case [a] | [a]:
+            return ('one', a)
+        case [[a]] | [[a]]:
+            return ('nest', a)
+        case [a, 1] | [1, a]:
+            return ('two', a)
+        case _:
+            return ('no',)
+print('match-alt', pm([7]), pm([[8]]), pm([9, 1]), pm([1, 6]))
+
+# 2. timedelta 范围与运算溢出
+td = datetime.timedelta
+for kw in (dict(days=1000000000), dict(microseconds=86400000000000000001),
+           dict(microseconds=-86400000000000000001)):
+    try:
+        td(**kw)
+        print('NOERR')
+    except OverflowError as e:
+        print('td-err', str(e))
+print('td-range', td.max, td.min)
+try:
+    td.max + td.resolution
+    print('NOERR')
+except OverflowError:
+    print('td-add-err')
+
+# 3. hashlib 名称大小写/连字符归一
+import hashlib
+print('hash', hashlib.new('SHA256').name, hashlib.new('Sha-256').name,
+      hashlib.new('MD5').name)
+import _hashlib
+print('hashraw', _hashlib.new('SHA256').name, _hashlib.new('sha-256').name)
+
+# 4. glob root_dir 与绝对 pathname（绝对形保持绝对路径）
+dpath = pathlib.Path('build/tmp_audit_low_801')
+dpath.mkdir(parents=True, exist_ok=True)
+f1 = dpath / 'a.txt'
+f1.write_text('x')
+abs_pat = os.path.join(os.path.abspath(str(dpath)), '*.txt')
+res = glob.glob(abs_pat, root_dir=str(dpath))
+print('glob-abs', len(res), os.path.isabs(res[0]) if res else False,
+      os.path.basename(res[0]) if res else '')
+print('glob-empty-root', len(glob.glob('*.nonexistent_801', root_dir='')) == 0)
+
+# 5. pathlib rename/replace 返回 Path；walk top_down=False 自底向上
+p2 = dpath / 'b.txt'
+r = f1.rename(p2)
+print('pathlib-rename', isinstance(r, pathlib.Path), r.name, p2.exists())
+r2 = p2.replace(p2)
+print('pathlib-replace', isinstance(r2, pathlib.Path), p2.exists())
+sub = dpath / 'sub'
+sub.mkdir(exist_ok=True)
+(sub / 'z').write_text('z')
+print('pathlib-walk', [x[0].name for x in dpath.walk(top_down=False)])
+os.remove(str(sub / 'z'))
+os.rmdir(str(sub))
+os.remove(str(p2))
+os.rmdir(str(dpath))
+
+# 6. ssl.recv_into 参数校验
+s = ssl.SSLSocket.__new__(ssl.SSLSocket)
+for args in ((bytearray(2), 3), (bytearray(2), -1)):
+    try:
+        s.recv_into(args[0], args[1])
+        print('NOERR')
+    except ValueError:
+        print('sslv', 'ValueError')
+
+# 7. json raw_decode 前缀/尾随/错误
+dec = json.JSONDecoder()
+print('raw1', dec.raw_decode('xx {"a":1}', 3))
+print('raw2', dec.raw_decode('{"a":1} tail'))
+for s1 in (' 1', '1.'):
+    try:
+        print('raw3', repr(s1), dec.raw_decode(s1))
+    except Exception as e:
+        print('raw3', repr(s1), type(e).__name__)
+print('801 done')

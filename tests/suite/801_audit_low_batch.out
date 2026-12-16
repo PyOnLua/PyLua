@@ -1,0 +1,24 @@
+fstr-tuple (1, 2)
+lambda-star 1 5
+walrus-tuple (1, 2)
+ellipsis 5 True ellipsis
+match-alt ('one', 7) ('one', [8]) ('two', 9) ('two', 6)
+td-err days=1000000000; must have magnitude <= 999999999
+td-err days=1000000000; must have magnitude <= 999999999
+td-err days=-1000000001; must have magnitude <= 999999999
+td-range 999999999 days, 23:59:59.999999 -999999999 days, 0:00:00
+td-add-err
+hash sha256 sha256 md5
+hashraw sha256 sha256
+glob-abs 1 True a.txt
+glob-empty-root True
+pathlib-rename True b.txt True
+pathlib-replace True True
+pathlib-walk ['sub', 'tmp_audit_low_801']
+sslv ValueError
+sslv ValueError
+raw1 ({'a': 1}, 10)
+raw2 ({'a': 1}, 7)
+raw3 ' 1' JSONDecodeError
+raw3 '1.' (1, 1)
+801 done

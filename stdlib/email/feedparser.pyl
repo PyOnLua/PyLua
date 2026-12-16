@@ -17,6 +17,9 @@ The other advantage of this parser is that it will never raise a parsing
 exception.  Instead, when it finds something unexpected, it adds a 'defect' to
 the current message.  Defects are just instances that live on the message
 object's .defects attribute.
+
+本实现偏差：MIME 嵌套深度超过 500 层时抛 errors.MessageParseError（防本 VM
+递归生成器链栈溢出），而不是无限递归。
 """
 
 __all__ = ['FeedParser', 'BytesFeedParser']

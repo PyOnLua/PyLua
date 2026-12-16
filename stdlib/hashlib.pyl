@@ -17,9 +17,10 @@ algorithms_available = algorithms_guaranteed
 def _check_name(name):
     if not isinstance(name, str):
         raise TypeError('name must be a string')
-    if name.lower() not in _ALGORITHMS:
+    norm = name.lower().replace('-', '').replace('_', '')
+    if norm not in _ALGORITHMS:
         raise ValueError('unsupported hash type ' + name)
-    return name.lower()
+    return norm
 
 
 def _check_data(data):

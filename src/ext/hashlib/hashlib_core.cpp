@@ -70,9 +70,19 @@ static pyl_value new_object_protected(const pyl_ApiV1* api, pyl_vm* vm,
 }
 
 static int alg_from_name(const char* s) {
+  // CPython/OpenSSL 口径：大小写不敏感，并忽略 SHA-256/SHA_256 类分隔符
+  char norm[16];
+  size_t j = 0;
+  for (size_t i = 0; s[i] && j + 1 < sizeof(norm); i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (c == '-' || c == '_') continue;
+    if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+    norm[j++] = (char)c;
+  }
+  norm[j] = '\0';
   int i;
   for (i = 0; i < 6; i++)
-    if (strcmp(s, ALG_NAMES[i]) == 0) return i;
+    if (strcmp(norm, ALG_NAMES[i]) == 0) return i;
   return -1;
 }
 

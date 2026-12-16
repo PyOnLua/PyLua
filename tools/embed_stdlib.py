@@ -3,7 +3,7 @@
 #   extract       一次性迁移：从 prelude.cpp 内嵌 blob 提取 17 段脚本 → stdlib/*.pyl
 #                 （含往返逐字节校验：重编码 ↔ 原文 diff，证明解析无损）
 #   gen [--plc-only]  可选内嵌构建：stdlib/*.pyl|*.plc + PACKAGES 包目录
-#                 → src/runtime/prelude_src.inc（.plc 优先——pyluac -o 产物 v7 加密，
+#                 → src/runtime/prelude_src.inc（.plc 优先——pyluac -o 产物当前版本加密，
 #                  须新鲜 mtime ≥ .pyl，陈旧回退 SRC；--plc-only 缺/陈旧 .plc 即报错）
 #                 包条目用点分名（db、db.dbapi、db.drivers.sqlite3）并带 is_pkg 标记。
 # 形态裁定（2026-11-22）：不再追求单一二进制发行——脚本库以文件为主（bootstrap 从
@@ -307,7 +307,7 @@ def cmd_gen(args):
     w("// prelude_src.inc — 由 tools/embed_stdlib.py gen 生成（勿手改；不检入仓库）。\n".encode())
     w("// 可选内嵌构建专用：缺省不存在 = 纯文件装载（默认；pylua 从 sys.path 找 Lib/）。\n".encode())
     w("// 本文件存在本身不生效：prelude.cpp 须定义 PYLUA_EMBED_STDLIB（./build.sh <mode> embed）才挂接。\n".encode())
-    w("// 条目形态：PLC = pyluac 产 .plc（v7 加密；反序列化装载＜省编译且无明文源）优先于 SRC。\n\n".encode())
+    w("// 条目形态：PLC = pyluac 产 .plc（当前版本加密；反序列化装载＜省编译且无明文源）优先于 SRC。\n\n".encode())
     for name, kind, ident, _is_pkg, path in entries:
         if kind == "SRC":
             text = open(path, "rb").read()

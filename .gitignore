@@ -1,6 +1,6 @@
 # PyOnLua build artifacts
 build/
-build-/
+build-*/
 *.o
 *.obj
 *.exe

@@ -261,6 +261,8 @@ class Path:
         return self.glob('**/' + pattern)
 
     def stat(self, follow_symlinks=True):
+        if not follow_symlinks and hasattr(os, 'lstat'):
+            return os.lstat(self._s)
         return os.stat(self._s)
 
     def is_symlink(self):
@@ -332,9 +334,17 @@ class Path:
         os.link(str(target), self._s)
 
     def walk(self, top_down=True, on_error=None, follow_symlinks=False):
-        for root, dirs, files in os.walk(self._s):
-            if not top_down:
-                dirs.reverse()
+        try:
+            entries = os.walk(self._s)
+        except OSError as e:
+            if on_error is not None:
+                on_error(e)
+                return
+            raise
+        if not top_down:
+            entries = list(entries)
+            entries.reverse()
+        for root, dirs, files in entries:
             yield (Path(root), dirs, files)
 
     def __lt__(self, other):
@@ -360,11 +370,13 @@ class Path:
         os.rmdir(self._s)
 
     def rename(self, target):
-        return os.rename(self._s, str(target))
+        os.rename(self._s, str(target))
+        return Path(target)
 
     def replace(self, target):
         # 原子覆盖目标：不得先删目标（同路径会丢源文件，跨卷失败会丢目标）
-        return os.replace(self._s, str(target))
+        os.replace(self._s, str(target))
+        return Path(target)
 
     def touch(self, mode=0o666, exist_ok=True):
         if os.path.exists(self._s):
