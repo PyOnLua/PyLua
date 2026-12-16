@@ -10,7 +10,16 @@ assert h2 == ('b6b07cb2cebf4ad84468391a543824fccffe0e0769dbe6bddf10a65673c4b648'
               'cfc0641fccbcc4164f1bbfcb1f33f595'), h2
 h3 = hashlib.pbkdf2_hmac('md5', b'password', b'salt', 5, 45).hex()
 assert h3 == 'f544b11e986b964cb26493a77147bd17809e228e04550a62c3a18320fedca26dbc62a2a40a4d3a7956f87f2677', h3
-assert hashlib.pbkdf2_hmac('sha256', b'p', b's', 1, 0) == b''
+for call, et in [
+        (lambda: hashlib.pbkdf2_hmac('sha256', b'p', b's', 1, 0), ValueError),
+        (lambda: hashlib.pbkdf2_hmac('sha256', b'p', b's', 0), ValueError),
+        (lambda: hashlib.pbkdf2_hmac('sha256', b'p', b's', '1'), TypeError),
+        (lambda: hashlib.pbkdf2_hmac('sha256', b'p', b's', 1, '2'), TypeError)]:
+    try:
+        call()
+        raise AssertionError('pbkdf2 accepted bad args')
+    except et:
+        pass
 print('pbkdf2 vectors ok')
 
 t0 = time.time()

@@ -118,13 +118,19 @@ def pbkdf2_hmac(hash_name, password, salt, iterations, dklen=None):
         raise TypeError('password must be bytes or bytearray')
     if not isinstance(salt, (bytes, bytearray)):
         raise TypeError('salt must be bytes or bytearray')
-    if not isinstance(iterations, int) or iterations < 1:
-        raise ValueError('iteration value must be greater than 0')
+    if not isinstance(iterations, int):
+        raise TypeError("'%s' object cannot be interpreted as an integer" %
+                        (type(iterations).__name__,))
+    if iterations < 1:
+        raise ValueError('iteration value must be greater than 0.')
     hlen = _hashlib.new(name).digest_size
     if dklen is None:
         dklen = hlen
-    if not isinstance(dklen, int) or dklen < 0:
-        raise ValueError('dklen must be a non-negative integer')
+    if not isinstance(dklen, int):
+        raise TypeError("'%s' object cannot be interpreted as an integer" %
+                        (type(dklen).__name__,))
+    if dklen <= 0:
+        raise ValueError('key length must be greater than 0.')
     password = bytes(password)
     salt = bytes(salt)
     if dklen == 0:
