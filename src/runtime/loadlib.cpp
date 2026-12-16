@@ -753,6 +753,7 @@ static pyl_value x_find_global(pyl_vm* v, const char* module, const char* name, 
   VM& vm = as_vm(v);
   if (err) *err = 0;
   if (!name || !*name) { if (err) *err = 1; return PYL_NONE; }
+  AbiSlotGuard guard(vm);
   try {
     Dict* scope = vm.builtins;
     if (module && *module && strcmp(module, "builtins") != 0) {
@@ -771,6 +772,7 @@ static pyl_value x_find_global(pyl_vm* v, const char* module, const char* name, 
     }
     return api_ret(vm, out);
   } catch (...) {
+    guard.land();
     if (!vm.err_pending) abi_oom_pending(vm);
     if (err) *err = 1;
     return PYL_UNDEF;
@@ -1006,10 +1008,13 @@ static int x_module_set(pyl_vm* v, pyl_value m, const char* name, pyl_value val)
     abi_slot_error(vm, EXC_TYPE, "module_set: null name");
     return -1;
   }
+  AbiSlotGuard guard(vm);
   try {
-    dict_set_str(vm, ((Module*)v_ptr(mv))->globals, pyl_str_c(vm, name), vv);
+    PinGuard pmv(vm, mv), pvv(vm, vv);
+    dict_set_str(vm, ((Module*)v_ptr(pmv.get()))->globals, pyl_str_c(vm, name), pvv.get());
   } catch (...) {
-    abi_oom_pending(vm);
+    guard.land();
+    if (!vm.err_pending) abi_oom_pending(vm);
     return -1;
   }
   return 0;

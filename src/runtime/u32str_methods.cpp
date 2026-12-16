@@ -829,7 +829,7 @@ static Value m_u32_translate(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   LocalPin ps(vm, selfv), pt(vm, tv);
   if (!(v_is_ptr(pt.get()) && v_ptr(pt.get())->tt == T_DICT))
     pyl_error(vm, EXC_TYPE, "translate() argument must be a dict");
-  U32Str* u = (U32Str*)v_ptr(ps.get());
+  U32Str* u = as_u32(vm, ps.get(), "translate");
   std::vector<uint32_t> out;
   CxxGuard<std::vector<uint32_t>> gout(vm, &out);
   out.reserve(u->len);

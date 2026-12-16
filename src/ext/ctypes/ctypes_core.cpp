@@ -1511,6 +1511,7 @@ static void ct_clo_run(CtClo* c, pyl_value callable, pyl_value wrapper, void* re
   const pyl_ApiV1* api = c->api;
   pyl_vm* vm = c->vm;
   pyl_value raw = api->new_list(vm);
+  if (api->pending(vm) || raw == PYL_UNDEF) return;  // OOM：不把 PYL_UNDEF 当实参传入 pcall
   for (int32_t i = 0; i < c->nfixed_specs; i++) {
     int64_t k = c->aspecs[i];
     void* p = args[i];
@@ -1532,8 +1533,11 @@ static void ct_clo_run(CtClo* c, pyl_value callable, pyl_value wrapper, void* re
             v = PYL_UNDEF;
           } else {
           pyl_value pair = api->new_list(vm);
-          api->list_push(vm, pair, box);
-          api->list_push(vm, pair, api->new_int_u64(vm, (uint64_t)(uintptr_t)b->data));
+          if (api->pending(vm) || pair == PYL_UNDEF) return;
+          if (api->list_push(vm, pair, box) != 0 || api->pending(vm)) return;
+          pyl_value addr = api->new_int_u64(vm, (uint64_t)(uintptr_t)b->data);
+          if (api->pending(vm) || addr == PYL_UNDEF) return;
+          if (api->list_push(vm, pair, addr) != 0 || api->pending(vm)) return;
           v = pair;
           }
         } else {
@@ -1580,8 +1584,10 @@ static void ct_clo_run(CtClo* c, pyl_value callable, pyl_value wrapper, void* re
         default: v = PYL_NONE; break;
       }
     }
-    api->list_push(vm, raw, v);
+    if (api->pending(vm) || v == PYL_UNDEF) return;  // 封送失败：不把 PYL_UNDEF 传入 Python
+    if (api->list_push(vm, raw, v) != 0 || api->pending(vm)) return;
   }
+  if (api->pending(vm)) return;
   pyl_value cargs[2] = {callable, raw};
   int err = 0;
   pyl_value out = api->pcall(vm, wrapper, cargs, 2, &err);
@@ -1668,6 +1674,13 @@ static int clo_root_cb(pyl_vm* vm, void* ud) {
   // 清理该 VM 之前 GC 回收留下的空闲槽位并复用其中之一。注意：这里只清根表条目，
   // 不能把其余空闲槽从 st->clo_free 弹出后丢掉——每轮 GC 释放 N 个闭包就永久损失 N-1 个槽位。
   has_reuse = ct_clo_free_pop(st, &reuse_slot);
+  bool reuse_pending = has_reuse != 0;
+  auto fail = [&]() -> int {
+    if (reuse_pending) ct_clo_free_push(st, reuse_slot);  // 未安装即归还，避免复用槽泄漏
+    if (!api->pending(vm)) api->raise(vm, "ctypes: closure root registration failed");
+    return -1;
+  };
+  if (api->pending(vm)) return fail();
   if (has_reuse && st->clo_free_dirty < st->clo_free_n) {
     // 清掉本轮空闲槽在根表里的旧 callable/wrapper。每槽只清一次（水位推进）：
     // 旧实现每次创建闭包都重清整个 clo_free 列表 → 一次 GC 释放 N 个闭包后
@@ -1675,21 +1688,30 @@ static int clo_root_cb(pyl_vm* vm, void* ud) {
     for (uint32_t i = st->clo_free_dirty; i < st->clo_free_n; i++) {
       uint32_t extra = st->clo_free[i];
       int e2 = 0;
-      api->setitem(vm, clo_roots, api->new_int(vm, (int64_t)extra), PYL_NONE, &e2);
+      pyl_value nk = api->new_int(vm, (int64_t)extra);
+      if (api->pending(vm) || nk == PYL_UNDEF) return fail();
+      api->setitem(vm, clo_roots, nk, PYL_NONE, &e2);
+      if (e2 || api->pending(vm)) return fail();
     }
     st->clo_free_dirty = st->clo_free_n;
   }
   pyl_value pair = api->new_list(vm);
-  api->list_push(vm, pair, r->callable);
-  api->list_push(vm, pair, r->wrapper);
+  if (api->pending(vm) || pair == PYL_UNDEF) return fail();
+  if (api->list_push(vm, pair, r->callable) != 0 || api->pending(vm)) return fail();
+  if (api->list_push(vm, pair, r->wrapper) != 0 || api->pending(vm)) return fail();
   // pair → setitem/list_push 之间无 GC 安全点；clo_roots 本身是模块根
   if (has_reuse) {
     int e2 = 0;
-    api->setitem(vm, clo_roots, api->new_int(vm, (int64_t)reuse_slot), pair, &e2);
+    pyl_value k = api->new_int(vm, (int64_t)reuse_slot);
+    if (api->pending(vm) || k == PYL_UNDEF) return fail();
+    api->setitem(vm, clo_roots, k, pair, &e2);
+    if (e2 || api->pending(vm)) return fail();
     c->root_slot = (int32_t)reuse_slot;
+    reuse_pending = false;
   } else {
     int64_t sz = api->len(vm, clo_roots, NULL);
-    api->list_push(vm, clo_roots, pair);
+    if (api->pending(vm) || sz < 0 || sz > 0x7FFFFFFF) return fail();
+    if (api->list_push(vm, clo_roots, pair) != 0 || api->pending(vm)) return fail();
     c->root_slot = (int32_t)sz;
   }
   return 0;

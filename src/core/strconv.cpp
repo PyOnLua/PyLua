@@ -628,6 +628,7 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);
+  PinGuard pfmt(vm, v_ptrv(fmt));  // fmt 可能仅由 C/原生调用临时构造：跨回调/Major GC 挂根
   uint32_t ai = 0;
   bool map_used = false;
   PinGuard pin(vm, rhs);  // 参数源跨 pyl_strvalue/repr（可能执行脚本）挂根

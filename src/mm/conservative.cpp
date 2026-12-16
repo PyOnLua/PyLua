@@ -51,68 +51,60 @@ StackRange current_thread_stack_range() noexcept {
 #endif
 }
 
-PYL_MM_NOINLINE void* capture_stack_pointer() noexcept {
-#if defined(_MSC_VER) && defined(_M_X64)
-  return _AddressOfReturnAddress();
-#elif defined(__x86_64__)
-  void* sp = nullptr;
-  __asm__ __volatile__("movq %%rsp, %0" : "=r"(sp));
-  return sp;
-#elif defined(__aarch64__)
-  void* sp = nullptr;
-  __asm__ __volatile__("mov %0, sp" : "=r"(sp));
-  return sp;
-#else
-  return __builtin_frame_address(0);
-#endif
-}
-
-PYL_MM_NOINLINE void capture_registers(uintptr_t out[16]) noexcept {
-  if (!out) return;
-  std::memset(out, 0, sizeof(uintptr_t) * 16);
+// 在当前帧存活期间捕获寄存器并以其自身 SP 扫描 [sp, hi)：
+// 本函数为 noinline 非叶（调用 conservative_pin_range），序言会把调用方的
+// callee-saved 寄存器溢出到本帧；若拆成独立叶函数先后捕获，帧弹出后溢出区
+// 低于后续捕获的 SP 会漏扫（CRITICAL 寄存器捕获 UAF）。因此寄存器捕获、SP
+// 获取与栈扫描必须在同一帧内完成，且不做独立 memset 调用（避免额外破坏寄存器态）。
+PYL_MM_NOINLINE void conservative_pin_registers_and_stack(Heap& heap, void* lo, void* hi) noexcept {
+  uintptr_t regs[16] = {};
+  uintptr_t sp = 0;
 
 #if defined(_MSC_VER) && defined(_M_X64)
   CONTEXT ctx;
   RtlCaptureContext(&ctx);
-  out[0] = static_cast<uintptr_t>(ctx.Rax);
-  out[1] = static_cast<uintptr_t>(ctx.Rbx);
-  out[2] = static_cast<uintptr_t>(ctx.Rcx);
-  out[3] = static_cast<uintptr_t>(ctx.Rdx);
-  out[4] = static_cast<uintptr_t>(ctx.Rsi);
-  out[5] = static_cast<uintptr_t>(ctx.Rdi);
-  out[6] = static_cast<uintptr_t>(ctx.Rbp);
-  out[7] = static_cast<uintptr_t>(ctx.Rsp);
-  out[8] = static_cast<uintptr_t>(ctx.R8);
-  out[9] = static_cast<uintptr_t>(ctx.R9);
-  out[10] = static_cast<uintptr_t>(ctx.R10);
-  out[11] = static_cast<uintptr_t>(ctx.R11);
-  out[12] = static_cast<uintptr_t>(ctx.R12);
-  out[13] = static_cast<uintptr_t>(ctx.R13);
-  out[14] = static_cast<uintptr_t>(ctx.R14);
-  out[15] = static_cast<uintptr_t>(ctx.R15);
+  regs[0] = static_cast<uintptr_t>(ctx.Rax);
+  regs[1] = static_cast<uintptr_t>(ctx.Rbx);
+  regs[2] = static_cast<uintptr_t>(ctx.Rcx);
+  regs[3] = static_cast<uintptr_t>(ctx.Rdx);
+  regs[4] = static_cast<uintptr_t>(ctx.Rsi);
+  regs[5] = static_cast<uintptr_t>(ctx.Rdi);
+  regs[6] = static_cast<uintptr_t>(ctx.Rbp);
+  regs[7] = static_cast<uintptr_t>(ctx.Rsp);
+  regs[8] = static_cast<uintptr_t>(ctx.R8);
+  regs[9] = static_cast<uintptr_t>(ctx.R9);
+  regs[10] = static_cast<uintptr_t>(ctx.R10);
+  regs[11] = static_cast<uintptr_t>(ctx.R11);
+  regs[12] = static_cast<uintptr_t>(ctx.R12);
+  regs[13] = static_cast<uintptr_t>(ctx.R13);
+  regs[14] = static_cast<uintptr_t>(ctx.R14);
+  regs[15] = static_cast<uintptr_t>(ctx.R15);
+  sp = static_cast<uintptr_t>(ctx.Rsp);
 #elif defined(_MSC_VER) && defined(_M_ARM64)
   CONTEXT ctx;
   RtlCaptureContext(&ctx);
-  out[0] = static_cast<uintptr_t>(ctx.X[0]);
-  out[1] = static_cast<uintptr_t>(ctx.X[1]);
-  out[2] = static_cast<uintptr_t>(ctx.X[2]);
-  out[3] = static_cast<uintptr_t>(ctx.X[3]);
-  for (int i = 0; i < 10; i++) out[4 + i] = static_cast<uintptr_t>(ctx.X[19 + i]);
-  out[14] = static_cast<uintptr_t>(ctx.Fp);
-  out[15] = static_cast<uintptr_t>(ctx.Lr);
+  regs[0] = static_cast<uintptr_t>(ctx.X[0]);
+  regs[1] = static_cast<uintptr_t>(ctx.X[1]);
+  regs[2] = static_cast<uintptr_t>(ctx.X[2]);
+  regs[3] = static_cast<uintptr_t>(ctx.X[3]);
+  for (int i = 0; i < 10; i++) regs[4 + i] = static_cast<uintptr_t>(ctx.X[19 + i]);
+  regs[14] = static_cast<uintptr_t>(ctx.Fp);
+  regs[15] = static_cast<uintptr_t>(ctx.Lr);
+  sp = static_cast<uintptr_t>(ctx.Sp);
 #elif defined(_MSC_VER) && defined(_M_IX86)
   CONTEXT ctx;
   RtlCaptureContext(&ctx);
-  out[0] = static_cast<uintptr_t>(ctx.Eax);
-  out[1] = static_cast<uintptr_t>(ctx.Ebx);
-  out[2] = static_cast<uintptr_t>(ctx.Ecx);
-  out[3] = static_cast<uintptr_t>(ctx.Edx);
-  out[4] = static_cast<uintptr_t>(ctx.Esi);
-  out[5] = static_cast<uintptr_t>(ctx.Edi);
-  out[6] = static_cast<uintptr_t>(ctx.Ebp);
-  out[7] = static_cast<uintptr_t>(ctx.Esp);
+  regs[0] = static_cast<uintptr_t>(ctx.Eax);
+  regs[1] = static_cast<uintptr_t>(ctx.Ebx);
+  regs[2] = static_cast<uintptr_t>(ctx.Ecx);
+  regs[3] = static_cast<uintptr_t>(ctx.Edx);
+  regs[4] = static_cast<uintptr_t>(ctx.Esi);
+  regs[5] = static_cast<uintptr_t>(ctx.Edi);
+  regs[6] = static_cast<uintptr_t>(ctx.Ebp);
+  regs[7] = static_cast<uintptr_t>(ctx.Esp);
+  sp = static_cast<uintptr_t>(ctx.Esp);
 #elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-  // 只读取寄存器，不修改它们；out 指针用输入约束。
+  // 只读取寄存器，不修改它们；out 指针用输入约束。SP 同帧读取。
   __asm__ __volatile__(
       "movq %%rax, 0(%0)\n\t"
       "movq %%rbx, 8(%0)\n\t"
@@ -131,11 +123,11 @@ PYL_MM_NOINLINE void capture_registers(uintptr_t out[16]) noexcept {
       "movq %%r14, 112(%0)\n\t"
       "movq %%r15, 120(%0)\n\t"
       :
-      : "r"(out)
+      : "r"(regs)
       : "memory");
+  __asm__ __volatile__("movq %%rsp, %0" : "=r"(sp));
 #elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
-  // 参数/返回值寄存器 x0-x3 + 被调用者保存寄存器 x19-x30。栈指针 sp 由
-  // conservative_pin_current_stack 的栈扫描起点覆盖（此处不再单独占槽）。
+  // 参数/返回值寄存器 x0-x3 + 被调用者保存寄存器 x19-x30；SP 同帧读取。
   __asm__ __volatile__(
       "stp x0,  x1,  [%0, #0]\n\t"
       "stp x2,  x3,  [%0, #16]\n\t"
@@ -146,9 +138,24 @@ PYL_MM_NOINLINE void capture_registers(uintptr_t out[16]) noexcept {
       "stp x27, x28, [%0, #96]\n\t"
       "stp x29, x30, [%0, #112]\n\t"
       :
-      : "r"(out)
+      : "r"(regs)
       : "memory");
+  __asm__ __volatile__("mov %0, sp" : "=r"(sp));
+#else
+  sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
 #endif
+
+  for (uintptr_t word : regs) {
+    if (word != 0) (void)heap.try_pin_conservative(word);
+  }
+
+  const uintptr_t lo_i = reinterpret_cast<uintptr_t>(lo);
+  const uintptr_t hi_i = reinterpret_cast<uintptr_t>(hi);
+  if (sp < lo_i || sp >= hi_i) return;
+  conservative_pin_range(heap, reinterpret_cast<void*>(sp), hi);
+  // 阻止尾调用优化：本帧的序言溢出槽必须在扫描时仍存活。
+  volatile uintptr_t keep = sp;
+  (void)keep;
 }
 
 PYL_MM_NO_SANITIZE_ADDRESS
@@ -171,20 +178,8 @@ void conservative_pin_current_stack(Heap& heap) noexcept {
   const StackRange range = current_thread_stack_range();
   if (!range.lo || !range.hi) return;
 
-  uintptr_t regs[16];
-  capture_registers(regs);
-  for (uintptr_t word : regs) {
-    if (word != 0) (void)heap.try_pin_conservative(word);
-  }
-
-  void* sp = capture_stack_pointer();
-  uintptr_t lo = reinterpret_cast<uintptr_t>(range.lo);
-  uintptr_t cur = reinterpret_cast<uintptr_t>(sp);
-  uintptr_t hi = reinterpret_cast<uintptr_t>(range.hi);
-
   // 绝不从可能尚未提交的保护区低界起扫（Windows 栈底保护页会触发访问异常）；越界即放弃本轮。
-  if (cur < lo || cur >= hi) return;
-  conservative_pin_range(heap, reinterpret_cast<void*>(cur), range.hi);
+  conservative_pin_registers_and_stack(heap, range.lo, range.hi);
 }
 
 }  // namespace pyl::mm

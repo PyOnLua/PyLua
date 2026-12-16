@@ -4017,7 +4017,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       if (dunder_name(name, 7) &&
           (str_eq(name, pyl_str_c(vm, "__globals__")) || str_eq(name, pyl_rstr(vm, RID_MODULE)) ||
            str_eq(name, pyl_str_c(vm, "__code__")))) {
-        *out = pyl_getattr(vm, obj, name);  // 数据描述符：先于 __dict__（同 pyl_getattr）
+        *out = pyl_getattr(vm, pfn.get(), name);  // 数据描述符：先于 __dict__（同 pyl_getattr）
         return true;
       }
       if (fn->attrs && dict_get_str(vm, fn->attrs, name, &fav)) { *out = fav; return true; }
@@ -4032,6 +4032,8 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
         *out = pyl_getattr(vm, pfn.get(), name);  // 前面的 dict_get 可重入搬迁：用根槽真相
         return true;
       }
+      // 未命中继续落方法表/prim_kind：同步根槽真相，避免后续使用已搬迁的旧 obj/o。
+      o = v_ptr(obj = pfn.get());  // pinlocal: 赋值同步根槽（非重入后读取旧 obj）
     }
     if (o->tt == T_TYPE) {
       Type* t = (Type*)o;
@@ -4965,6 +4967,8 @@ static Value pyl_getattr_impl(VM& vm, Value obj, Str* name, bool use_getattr, bo
         return any ? v_ptrv(kd) : VAL_NONE;
       }
       }
+      // 未命中继续落方法表/prim_kind：同步根槽真相，避免后续使用已搬迁的旧 obj/o。
+      o = v_ptr(obj = pfn.get());  // pinlocal: 赋值同步根槽（非重入后读取旧 obj）
     }
     if (o->tt == T_FILE) {
       File* f = (File*)o;

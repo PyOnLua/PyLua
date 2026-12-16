@@ -374,6 +374,11 @@ static pyl_value run_prepare(const pyl_ApiV1* api, pyl_vm* vm, PgConn* c, int se
   q.api = api;
   pg_guard(api, vm, fill_prepare_cb, &q, query_cleanup);
   if (api->pending(vm)) return PYL_UNDEF;
+  // 参数转换回调（含 gc_poll）可重入 close()/终结器：libpq 调用前重验连接仍有效。
+  if (!conn_live(api, vm, c)) {
+    query_cleanup(&q);
+    return PYL_UNDEF;
+  }
   if (send)
     ok = g_pg.send_prepare(c->conn, q.s[0], q.s[1], q.ntypes, q.types);
   else

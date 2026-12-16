@@ -1850,6 +1850,7 @@ static Value m_mp_copy(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 // C 序（fortran=true 时列主序）拉平为新 Bytes：tobytes/hex 的公共底座。
 static Bytes* mv_to_bytes_flat(VM& vm, MemView* m, bool fortran) {
   uint64_t total = (uint64_t)m->len * m->itemsize;
+  if (total > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "memoryview: byte length overflow");
   Bytes* out = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)total);
   out->len = (uint32_t)total;
   if (m->len == 0) {
@@ -2147,6 +2148,7 @@ static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (!src_byte && !dst_byte)
     pyl_error(vm, EXC_TYPE, "memoryview: cannot cast between two non-byte formats");
   uint64_t nbytes = (uint64_t)m->len * m->itemsize;
+  if (nbytes > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "memoryview: byte length overflow");
   int64_t shape64[64], strides64[64];
   uint8_t ndim;
   uint32_t dlen;
@@ -2189,6 +2191,8 @@ static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       if (prod > (uint64_t)INT64_MAX / (uint64_t)v)
         pyl_error(vm, EXC_VALUE, "memoryview.cast(): product(shape) > SSIZE_MAX");
       prod *= (uint64_t)v;
+      if (prod > 0x7FFFFFFFull)
+        pyl_error(vm, EXC_OVERFLOW, "memoryview.cast(): product(shape) too large");
       shape64[i] = v;
     }
     // 除法式等值判定（乘法式在 prod 边界仍可回绕）

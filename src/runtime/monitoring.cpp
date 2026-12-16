@@ -273,17 +273,23 @@ Value mon_frame_for(VM& vm, CallInfo* ci, Coroutine* owner) {
   FrameObj* f = (FrameObj*)gc_alloc(vm, T_FRAME, sizeof(FrameObj));
   frame_init(vm, f, co, ci);
   fv = v_ptrv(f);
+  LocalPin lpf(vm, fv);  // mon_code_for 可重入/GC：帧须跨构造保活（返回亦用根槽真相）
   // code 对象构造可能跑 prelude 脚本（code 类 __init__）：先入缓存（防重复），再建 code
-  dict_set(vm, m->frame_cache, k, fv);
+  dict_set(vm, m->frame_cache, k, lpf.get());
   vm.mon_frames = 1;
   vm.mon_any = 1;
   Value code;
+  // 内部构造窗口：mon_code_for 期间禁止监控回调重入删改 frame_cache（经 _getframe/f_back 进入时亦然）。
+  uint32_t cb0 = m->in_cb_mask;
+  m->in_cb_mask = cb0 | 0x80000000u;
   try {
     code = mon_code_for(vm, ci->proto);
+    m->in_cb_mask = cb0;
   } catch (...) {
+    m->in_cb_mask = cb0;
     // mon_code_for 可重入/抛错：回滚缓存项并复位计数，避免遗留坏帧（M35）
     Value cur;
-    if (dict_get(vm, m->frame_cache, k, &cur) && cur == fv)
+    if (dict_get(vm, m->frame_cache, k, &cur) && cur == lpf.get())
       dict_del_int_no_rehash(vm, m->frame_cache, (int64_t)ci_mon_id(ci));
     if (m->frame_cache->elive == 0) {
       vm.mon_frames = 0;
@@ -299,7 +305,7 @@ Value mon_frame_for(VM& vm, CallInfo* ci, Coroutine* owner) {
     f->code = lpcode.get();
     gc_barrier(vm, (GCObject*)f, lpcode.get());
   }
-  return fv;
+  return lpf.get();
 }
 
 Value mon_frame_at_depth(VM& vm, int64_t depth) {

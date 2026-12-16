@@ -1,0 +1,74 @@
+# 803 — 审核-17 P0（内存安全 / UAF / 崩溃）回归：
+#   memoryview(mv) 走 mv_derive 保留只读/链语义；bytes(mv) 跨步展平；
+#   u32str.translate 拒绝非 u32str self；sqlite 连接释放但游标仍存活；
+#   sys._getframe().f_back；异常链 __str__ 内再抛并捕获。
+import ctypes
+import gc
+import sqlite3
+import sys
+
+# memoryview(memoryview) 派生语义与 crate 链
+b = b"abcdef"
+m = memoryview(b)
+assert bytes(memoryview(m)) == b
+assert memoryview(memoryview(m)).readonly
+mr = memoryview(bytearray(b"xyz")).toreadonly()
+mr2 = memoryview(mr)
+try:
+    mr2[0] = 65
+    print("mv-ro NOERR")
+except TypeError:
+    print("mv-ro TypeError")
+c = memoryview(b"abcdef").cast("B", [2, 3])
+assert bytes(memoryview(c)) == b"abcdef"
+
+# bytes(memoryview) 连续/跨步拉平
+ba = bytearray(b"abcdef")
+v = memoryview(ba)[::2]
+print("bytesmv", bytes(v), bytes(bytearray(v)))
+v2 = memoryview(ba)[::-1]
+print("bytesmv-rev", bytes(v2))
+
+# u32str.translate / str % 格式化（__str__ 内 GC）
+print("u32xlate-ok", str(u32str("abc").translate({97: 120})))
+class S:
+    def __str__(self):
+        gc.collect()
+        return "S"
+    def __repr__(self):
+        gc.collect()
+        return "R"
+print("pct", "%s|%r" % (S(), S()))
+
+# sqlite：Connection 包装对象先被释放，但 Cursor 仍存活时必须不关闭 sqlite3*
+con = sqlite3.connect(":memory:")
+cur = con.cursor()
+cur.execute("create table t(x)")
+del con
+gc.collect()
+cur.execute("insert into t values (7)")
+cur.execute("select x from t")
+print("sqlite-cursor", cur.fetchone())
+
+# sys._getframe / f_back 路径
+def owner():
+    f = sys._getframe()
+    return f.f_back.f_code.co_name if f.f_back else None
+print("frame-back", owner())
+
+# 异常链 + __str__ 内层异常（打印阶段不应 UAF）
+class E(Exception):
+    def __str__(self):
+        try:
+            raise ValueError("inner")
+        except ValueError:
+            pass
+        return "E-str"
+try:
+    try:
+        raise KeyError("k")
+    except KeyError:
+        raise RuntimeError("outer") from E()
+except RuntimeError as e:
+    print("exc-chain", type(e.__cause__).__name__, str(e.__cause__))
+print("803 done")

@@ -1872,7 +1872,8 @@ static pyl_value conn_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, cons
 
 static void conn_free(void* self) {
   Conn* c = (Conn*)self;
-  conn_do_close(c);  // xDestroy 在 free 钩子内释放 UDF 持久句柄所有权
+  // 仍有活跃 Cursor（refs > 1）时不关闭 sqlite3*：交给 conn_release，最后一个引用归零
+  // 时再关闭（xDestroy 在 free 钩子内释放 UDF 持久句柄所有权）。
   conn_release(c);
 }
 

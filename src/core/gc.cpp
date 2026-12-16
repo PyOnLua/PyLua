@@ -1967,6 +1967,9 @@ void gc_free_all(VM& vm) {
   // 维护 weak_head）——否则销毁期读写已释放节点 UAF（审计-16 H1）。
   vm.open_upvals = nullptr;
   vm.weak_head = nullptr;
+  // 监控状态若先于 old 协程释放（destroy_all 先 young 后 old），gc_free_coroutine 的
+  // mon_frame_pop_dead 会解引用已释放 frame_cache；先摘掉 vm.mon（帧/缓存随堆销毁）。
+  vm.mon = nullptr;
   // 先断开所有 MemView 的 owner：销毁顺序不保证 owner 晚于视图，free_payload 解引用
   // 已释放 owner 会 UAF（旧 gc_free_all 的 pass0 同型）。
   if (vm.gc.heap) {

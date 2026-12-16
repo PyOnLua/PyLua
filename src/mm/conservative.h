@@ -37,12 +37,6 @@ struct StackRange {
 // 当前线程栈的低/高地址（高地址为栈底方向）。
 [[nodiscard]] StackRange current_thread_stack_range() noexcept;
 
-// 当前栈指针（不读取/不恢复控制流）。
-[[nodiscard]] void* capture_stack_pointer() noexcept;
-
-// 将 16 个通用寄存器写入 out；不使用非局部跳转。noinline 保证调用帧内捕获的是真实寄存器。
-PYL_MM_NOINLINE void capture_registers(uintptr_t out[16]) noexcept;
-
 // 扫描 [lo, hi) 并 Pin 命中的年轻代对象。
 void conservative_pin_range(Heap& heap, void* lo, void* hi) noexcept;
 

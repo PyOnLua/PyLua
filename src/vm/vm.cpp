@@ -3,6 +3,7 @@
 #include "../pyl.h"
 #include <errno.h>
 #include <string.h>  // strerror
+#include <string>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -1978,7 +1979,9 @@ static Value bytes_ctor(VM& vm, bool mut, uint32_t args_base, Value a0, int narg
     MemView* mv = (MemView*)v_ptr(a0);
     if (mv_is_released(mv))
       pyl_error(vm, EXC_VALUE, "operation forbidden on released memoryview object");
-    uint32_t n = mv->len * mv->itemsize;
+    uint64_t total = (uint64_t)mv->len * mv->itemsize;
+    if (total > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "memoryview: byte length overflow");
+    uint32_t n = (uint32_t)total;
     if (mv->contig & 1) {
       if (mut) return v_ptrv(pyl_new_bytearray(vm, mv->data, n));
       return v_ptrv(pyl_new_bytes(vm, mv->data, n));
@@ -2061,29 +2064,9 @@ static Value mv_ctor(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     MemView* src = (MemView*)v_ptr(a0);
     if (mv_is_released(src))
       pyl_error(vm, EXC_VALUE, "operation forbidden on released memoryview object");
-    MemView* m = (MemView*)gc_alloc(vm, T_MEMVIEW,
-                                    sizeof(MemView) + 2 * sizeof(int64_t) * src->ndim);
-    m->owner = src->owner;
-    // 视图可能以 OLD 出生（GCS_SWEEP/禁搬窗）：owner 为幼年 ByteArray/Array 时须入记忆集
-    gc_barrier(vm, (GCObject*)m, m->owner);
-    m->data = src->data;
-    m->hash = 0;
-    m->len = src->len;
-    m->itemsize = src->itemsize;
-    m->ndim = src->ndim;
-    m->fmt = src->fmt;
-    m->at_prefix = src->at_prefix;
-    m->readonly = src->readonly;
-    m->released = 0;
-    m->hash_ok = 0;
-    m->contig = src->contig;
-    memcpy(mv_shape(m), mv_shape(src), sizeof(int64_t) * src->ndim * 2);
-    if (v_is_ptr(src->owner)) {
-      GCObject* own = v_ptr(src->owner);
-      if (own->tt == T_BYTEARRAY) ((ByteArray*)own)->exports++;  // 全字段写完再计数（alloc 失败不锁死）
-      else if (own->tt == T_ARRAY) ((Array*)own)->exports++;
-    }
-    return v_ptrv(m);
+    // 复用 mv_derive：Queue 槽视图及链上派生视图的 owner 必须指向父视图（而非绕过父
+    // released 检查直接共享底层 owner），否则父视图释放后子视图仍可读写已复用槽位。
+    return mv_derive(vm, src, src->data, src->len, src->readonly, mv_shape(src), mv_strides(src));
   }
   if (v_is_byteslike(a0) || (v_is_ptr(a0) && (v_ptr(a0)->tt == T_ARRAY || v_ptr(a0)->tt == T_SHARED)))
     return v_ptrv(pyl_new_memview(vm, a0));
@@ -2645,6 +2628,19 @@ static void unwind_inline_resumes_to(VM& vm, InlineResume* stop_top, uint32_t st
     InlineResume* ir = vm.inl_top;
     Coroutine* gen = ir->gen;
     if (gen) {
+      // 完整展开帧链再标 CO_DEAD：残留 ci/开放 upvalue/栈槽中的幼年引用在后续 Major
+      // 遍历时会指向已释放/搬迁对象（同 pyl_resume catch 收口）。
+      vm.co = gen;  // close_upvals_from 按 vm.co 的栈区间归属
+      while (gen->ci != &gen->base_ci) {
+        CallInfo* bad = gen->ci;
+        if (vm.mon_frames) mon_frame_pop_dead(vm, bad);
+        close_upvals_from(vm, bad->base);
+        gen->ci = bad->prev;
+        if (gen->active_frames) gen->active_frames--;
+        gen->ci->next = nullptr;
+        ci_free(vm, bad);
+      }
+      stack_shrink_top(gen, 0);
       gen->status = CO_DEAD;
       gen->active_frames = 0;
       gen->roots_n = 0;
@@ -6093,12 +6089,18 @@ int pyl_run_function(VM& vm, Value f) {
     return code;
   }
   // StrBuf 不自带终止符，%s 打印前必须补。
+  std::string frames_owned;
   const char* frames = "";
   if (vm.tb.p) {
     uint32_t n = vm.tb.len;
     vm.tb.putc1(vm, '\0');
     if (vm.tb.len == n && n) vm.tb.p[n - 1] = '\0';
-    if (vm.tb.len) frames = vm.tb.p;
+    if (vm.tb.len) {
+      // 递归打印 cause/context 会执行用户 __str__()，内部异常可能 realloc/重置 vm.tb；
+      // 拷贝到独立缓冲，避免 fputs(frames) 读已释放/覆盖的 vm.tb.p（堆 UAF）。
+      frames_owned.assign(vm.tb.p, vm.tb.len);
+      frames = frames_owned.c_str();
+    }
   }
   print_exc_safe(vm, out, frames);
   return 1;
