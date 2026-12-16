@@ -363,18 +363,20 @@ class TimedRotatingFileHandler(FileHandler):
         return time.time() >= self.rolloverAt
 
     def doRollover(self):
-        if self.stream is not None:
-            self.stream.close()
-        t = time.localtime(int(time.time()))
-        if self.when.startswith('W'):
-            suffix = '%04d-%02d-%02d' % (t.tm_year, t.tm_mon, t.tm_mday)
-        else:
-            suffix = '%04d-%02d-%02d_%02d-%02d-%02d' % (
-                t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
-        dst = self._filename + '.' + suffix
-        if os.path.exists(self._filename):
-            os.rename(self._filename, dst)
-        self._reopen()
+        try:
+            if self.stream is not None:
+                self.stream.close()
+            t = time.localtime(int(time.time()))
+            if self.when.startswith('W'):
+                suffix = '%04d-%02d-%02d' % (t.tm_year, t.tm_mon, t.tm_mday)
+            else:
+                suffix = '%04d-%02d-%02d_%02d-%02d-%02d' % (
+                    t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
+            dst = self._filename + '.' + suffix
+            if os.path.exists(self._filename):
+                os.rename(self._filename, dst)
+        finally:
+            self._reopen()  # 轮转失败也不留已关闭流
         self.rolloverAt = self._compute_next(time.time())
         if self.backupCount > 0:
             self._delete_old()

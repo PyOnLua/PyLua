@@ -1,0 +1,83 @@
+# 794 — 审核-15 LOW：strptime %Y/%y 位数与显式星期、TimedRotating 轮转异常保持流、
+#       zipapp 文件型目标异常不留临时文件
+import os
+import shutil
+import tempfile
+import time
+import logging
+import logging.handlers as lh
+import zipapp
+
+# 1. %Y 恰 4 位 / %y 恰 2 位；显式 %a/%w 覆盖计算星期（tm_wday 周一=0）
+assert time.strptime('2020', '%Y').tm_year == 2020
+for s, f in [('5', '%Y'), ('123', '%y')]:
+    try:
+        time.strptime(s, f)
+        raise AssertionError('accepted %r for %s' % (s, f))
+    except ValueError:
+        pass
+assert time.strptime('Mon 2020-01-01', '%a %Y-%m-%d').tm_wday == 0
+assert time.strptime('5 2020-01-01', '%w %Y-%m-%d').tm_wday == 4
+# 无星期指令仍按日期计算（2020-01-01 周三=2）
+assert time.strptime('2020-01-01', '%Y-%m-%d').tm_wday == 2
+print('strptime ok')
+
+# 2. TimedRotatingFileHandler.doRollover 重命名失败后流仍可用
+d = tempfile.mkdtemp()
+p = os.path.join(d, 'r.log')
+h = lh.TimedRotatingFileHandler(p, when='S', interval=1, backupCount=1)
+h.setFormatter(logging.Formatter('%(message)s'))
+r1 = logging.LogRecord('n', logging.INFO, 'f.py', 1, 'first', (), None)
+r2 = logging.LogRecord('n', logging.INFO, 'f.py', 2, 'second', (), None)
+h.emit(r1)
+orig_rename = os.rename
+def boom_rename(a, b):
+    raise OSError('rename failed')
+os.rename = boom_rename
+try:
+    try:
+        h.doRollover()
+        raise AssertionError('rename failure not raised')
+    except OSError:
+        pass
+finally:
+    os.rename = orig_rename
+assert h.stream is not None and not h.stream.closed
+h.emit(r2)
+h.close()
+f = open(p)
+content = f.read()
+f.close()
+assert content == 'first\nsecond\n', repr(content)
+shutil.rmtree(d)
+print('rollover ok')
+
+# 3. zipapp：file-like 目标写入失败时删除临时 .pyz
+d = tempfile.mkdtemp()
+src = os.path.join(d, 'app')
+os.mkdir(src)
+f = open(os.path.join(src, '__main__.py'), 'w')
+f.write('print(1)\n')
+f.close()
+holder = []
+orig_mk = tempfile.mkstemp
+def fake_mkstemp(suffix='', **kw):
+    fd, path = orig_mk(suffix=suffix, dir=d)
+    holder.append(path)
+    return fd, path
+class BadSink:
+    def write(self, b):
+        raise OSError('sink failed')
+tempfile.mkstemp = fake_mkstemp
+try:
+    try:
+        zipapp.create_archive(src, BadSink())
+        raise AssertionError('sink failure not raised')
+    except OSError:
+        pass
+    assert holder and not os.path.exists(holder[0]), (holder, os.listdir(d))
+finally:
+    tempfile.mkstemp = orig_mk
+    shutil.rmtree(d)
+print('zipapp tmp ok')
+print('794 done')

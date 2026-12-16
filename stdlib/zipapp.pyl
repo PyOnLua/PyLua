@@ -193,25 +193,30 @@ def create_archive(source, target=None, interpreter=None, main=None,
         out_path = tmp
     else:
         out_path = str(target)
-    z = zipfile.ZipFile(out_path, 'w', compression=compression)
     try:
-        for full, rel in files:
-            z.write(full, rel)
-        if main_py:
-            z.writestr('__main__.py', main_py.encode('utf-8'))
+        z = zipfile.ZipFile(out_path, 'w', compression=compression)
+        try:
+            for full, rel in files:
+                z.write(full, rel)
+            if main_py:
+                z.writestr('__main__.py', main_py.encode('utf-8'))
+        finally:
+            z.close()
+        if interpreter or target_is_filelike:
+            data = _read_all(out_path)
+            if interpreter:
+                data = b'#!' + interpreter.encode(shebang_encoding) + b'\n' + data
+            _write_all(target, data)
+            if interpreter and not target_is_filelike:
+                os.chmod(str(target), os.stat(str(target)).st_mode | 0o111)
+        else:
+            os.rename(out_path, str(target))
     finally:
-        z.close()
-    if interpreter or target_is_filelike:
-        data = _read_all(out_path)
-        if interpreter:
-            data = b'#!' + interpreter.encode(shebang_encoding) + b'\n' + data
-        _write_all(target, data)
         if tmp is not None:
-            os.remove(tmp)
-        if interpreter and not target_is_filelike:
-            os.chmod(str(target), os.stat(str(target)).st_mode | 0o111)
-    else:
-        os.rename(out_path, str(target))
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 def get_interpreter(archive):

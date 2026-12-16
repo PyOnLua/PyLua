@@ -168,11 +168,11 @@ def _civil_from_days(z):
     return (y + (1 if m <= 2 else 0), m, d)
 
 
-def _take_digits(s, i, maxd):
+def _take_digits(s, i, maxd, exact=False):
     j = i
     while j < len(s) and j - i < maxd and s[j] >= '0' and s[j] <= '9':
         j = j + 1
-    if j == i:
+    if j == i or (exact and j - i != maxd):
         raise ValueError('time data does not match format')
     return int(s[i:j]), j
 
@@ -231,9 +231,9 @@ def _strptime_fields(string, format):
         f = format[j]
         j = j + 1
         if f == 'Y':
-            y, i = _take_digits(string, i, 4)
+            y, i = _take_digits(string, i, 4, True)
         elif f == 'y':
-            v, i = _take_digits(string, i, 2)
+            v, i = _take_digits(string, i, 2, True)
             y = 1900 + v if v >= 69 else 2000 + v
         elif f == 'm':
             mo, i = _take_digits(string, i, 2)
@@ -253,7 +253,8 @@ def _strptime_fields(string, format):
         elif f == 'j':
             yd, i = _take_digits(string, i, 3)
         elif f == 'w':
-            wd, i = _take_digits(string, i, 1)
+            w, i = _take_digits(string, i, 1)
+            wd = 6 if w == 0 else w - 1  # CPython %w（周日=0）→ tm_wday（周一=0）
         elif f == 'f':
             start = i
             while i < len(string) and i - start < 6 and string[i] >= '0' and string[i] <= '9':
@@ -335,7 +336,7 @@ def _strptime_fields(string, format):
         raise ValueError('time data does not match format')
     if hh < 0 or hh > 23 or mm < 0 or mm > 59 or ss < 0 or ss > 61:
         raise ValueError('time data does not match format')
-    return (y, mo, d, hh, mm, ss, us, off, has_tz)
+    return (y, mo, d, hh, mm, ss, us, off, has_tz, wd)
 
 
 def _strptime(string, format):
@@ -343,7 +344,7 @@ def _strptime(string, format):
     y, mo, d = f[0], f[1], f[2]
     hh, mm, ss = f[3], f[4], f[5]
     days = _days_from_civil(y, mo, d)
-    wd = (days + 3) % 7
+    wd = f[9] if f[9] >= 0 else (days + 3) % 7
     yd = days - _days_from_civil(y, 1, 1) + 1
     return struct_time((y, mo, d, hh, mm, ss, wd, yd, -1))
 
