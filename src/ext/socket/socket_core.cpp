@@ -175,7 +175,7 @@ static int copy_text(const pyl_ApiV1* api, pyl_vm* vm, int i, char* out, size_t 
   else if (t == PYL_T_BYTES) p = (const char*)api->bytes_data(vm, v, &n);
   else return -1;
   if (!p) return -1;
-  if (n >= cap) return -1;
+  if (n >= cap || memchr(p, 0, n)) return -1;  // 内嵌 NUL 拒绝（避免 C 串截断别名）
   memcpy(out, p, n);
   out[n] = '\0';
   return (int)n;
@@ -942,11 +942,13 @@ static pyl_value f_gethostbyaddr(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
     int rc = getaddrinfo(addr, NULL, &hints, &res);
     if (rc != 0 || !res) return pair2(api, vm, PYL_NONE, rc ? rc : EINVAL);
   }
-  if (getnameinfo(res->ai_addr, res->ai_addrlen, name, (PYL_GNI_LEN_T)sizeof name, NULL, 0,
-                  NI_NAMEREQD) != 0) {
-    int e = last_err();
-    freeaddrinfo(res);
-    return pair2(api, vm, PYL_NONE, e);
+  {
+    int grc = getnameinfo(res->ai_addr, res->ai_addrlen, name,
+                          (PYL_GNI_LEN_T)sizeof name, NULL, 0, NI_NAMEREQD);
+    if (grc != 0) {
+      freeaddrinfo(res);
+      return pair2(api, vm, PYL_NONE, grc);  // getnameinfo 自身 EAI_* 返回码，非 last_err()
+    }
   }
   freeaddrinfo(res);
   l = api->new_list(vm);

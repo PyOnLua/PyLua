@@ -644,7 +644,8 @@ static int bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value param
     const char* pname;
     const char* key;
     size_t klen;
-    char pnamebuf[256];  // pname 指向 stmt 内部内存：getitem/gc_poll 重入 finalize 后即悬垂
+    char stackbuf[256];
+    char* pnamebuf = stackbuf;  // 超长参数名动态分配：pname 指向 stmt 内存，重入 finalize 后悬垂
     pyl_value kv, val;
     int err = 0;
     if (!cur_state_same(cu, st0, gen0)) {
@@ -661,7 +662,14 @@ static int bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value param
     // 错误文案与绑定键都用副本：gc_poll/getitem（可重入 finalize）之后不得再碰 stmt 内存
     {
       size_t plen = strlen(pname);
-      if (plen >= sizeof pnamebuf) plen = sizeof pnamebuf - 1;
+      if (plen >= sizeof stackbuf) {
+        pnamebuf = (char*)malloc(plen + 1);
+        if (!pnamebuf) {
+          bind_abort(cu);
+          raise_builtin(api, vm, "MemoryError", "out of memory");
+          return -1;
+        }
+      }
       memcpy(pnamebuf, pname, plen);
       pnamebuf[plen] = 0;
     }
@@ -671,12 +679,16 @@ static int bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value param
     if ((i & 1023) == 0) {
       api->gc_poll(vm);  // params 在实参区有根；kv 是句柄（本身即根）
       if (!cur_state_same(cu, st0, gen0)) {
+        if (pnamebuf != stackbuf) free(pnamebuf);
         raise_prog(api, vm, "Cannot operate on a closed cursor.");
         return -1;
       }
     }
     kv = api->new_str(vm, key, klen);
-    if (api->pending(vm)) return -1;
+    if (api->pending(vm)) {
+      if (pnamebuf != stackbuf) free(pnamebuf);
+      return -1;
+    }
     val = api->getitem(vm, params, kv, &err);
     if (err) {
       // 先格式化进栈副本再收语句（finalize 后 pname 失效）
@@ -684,18 +696,25 @@ static int bind_named(const pyl_ApiV1* api, pyl_vm* vm, Cur* cu, pyl_value param
       snprintf(m2, sizeof m2, "You did not supply a value for binding parameter %s.", pnamebuf);
       bind_abort(cu);
       raise_cls(api, vm, "ProgrammingError", m2);
+      if (pnamebuf != stackbuf) free(pnamebuf);
       return -1;
     }
     if (!cur_state_same(cu, st0, gen0)) {
       // 重入 getitem 期间 close()/execute() 已收掉或换掉语句：不能再向旧句柄绑定
+      if (pnamebuf != stackbuf) free(pnamebuf);
       raise_prog(api, vm, "Cannot operate on a closed cursor.");
       return -1;
     }
-    if (bind_value(api, vm, cu, i, val) < 0) return -1;
+    if (bind_value(api, vm, cu, i, val) < 0) {
+      if (pnamebuf != stackbuf) free(pnamebuf);
+      return -1;
+    }
     if (!cur_state_same(cu, st0, gen0)) {
+      if (pnamebuf != stackbuf) free(pnamebuf);
       raise_prog(api, vm, "Cannot operate on a closed cursor.");
       return -1;
     }
+    if (pnamebuf != stackbuf) free(pnamebuf);
   }
   return 0;
 }

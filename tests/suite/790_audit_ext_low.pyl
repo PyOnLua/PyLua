@@ -1,0 +1,51 @@
+# 790 — 审核-15 扩展 LOW：C 串参数内嵌 NUL、socket.sendto 返回值、sqlite 超长参数名
+import _socket
+import _ctypes
+import socket
+import sqlite3
+import ssl
+
+# 1. socket/ctypes/ssl C 串参数拒绝内嵌 NUL（旧实现截断成合法前缀）
+try:
+    _socket.gethostbyname('localhost\x00evil')
+    raise AssertionError('socket NUL accepted')
+except RuntimeError:
+    pass
+try:
+    _ctypes.load_library('x\x00y')
+    raise AssertionError('ctypes load_library NUL accepted')
+except RuntimeError:
+    pass
+try:
+    _ctypes.find_symbol(0, 'a\x00b')
+    raise AssertionError('ctypes find_symbol NUL accepted')
+except RuntimeError:
+    pass
+try:
+    ssl.create_default_context(cafile='a\x00b')
+    raise AssertionError('ssl cafile NUL accepted')
+except RuntimeError:
+    pass
+try:
+    ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_cert_chain('a\x00b')
+    raise AssertionError('ssl cert NUL accepted')
+except RuntimeError:
+    pass
+print('nul ok')
+
+# 2. socket.sendto 返回发送字节数
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(('127.0.0.1', 0))
+n = s.sendto(b'abc', s.getsockname())
+assert n == 3 and type(n) is int
+s.close()
+print('sendto ok')
+
+# 3. sqlite 绑定参数名 > 255 字节不再被截断
+con = sqlite3.connect(':memory:')
+name = 'x' * 300
+cur = con.execute('select :' + name, {name: 7})
+assert cur.fetchone() == (7,)
+con.close()
+print('sqlite longname ok')
+print('790 done')

@@ -408,7 +408,9 @@ class socket:
         self._chk()
         if not isinstance(data, bytes) and not isinstance(data, bytearray):
             data = bytes(data)
-        _check(_socket.sendto(self.fd, data, address[0], str(address[1]))[1])
+        pair = _socket.sendto(self.fd, data, address[0], str(address[1]))
+        _check(pair[1])
+        return pair[0]
 
     def shutdown(self, how):
         self._chk()

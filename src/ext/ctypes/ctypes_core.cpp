@@ -419,7 +419,7 @@ static pyl_value f_load_library(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   }
   size_t n = 0;
   const char* path = api->str_data(vm, api->arg(vm, 0), &n);
-  if (!path || n == 0 || n >= 1000) {
+  if (!path || n == 0 || n >= 1000 || memchr(path, 0, n)) {
     api->raise(vm, "load_library: bad path");
     return PYL_UNDEF;
   }
@@ -463,7 +463,7 @@ static pyl_value f_find_symbol(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   if (api->pending(vm)) return PYL_UNDEF;
   size_t n = 0;
   const char* name = api->str_data(vm, api->arg(vm, 1), &n);
-  if (!name || n == 0 || n >= 256) {
+  if (!name || n == 0 || n >= 256 || memchr(name, 0, n)) {
     api->raise(vm, "find_symbol: bad arguments");
     return PYL_UNDEF;
   }

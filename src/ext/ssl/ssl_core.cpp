@@ -377,6 +377,7 @@ static int text_arg(const pyl_ApiV1* api, pyl_vm* vm, int i, char* out, size_t c
   size_t n = 0;
   const char* s = api->str_data(vm, api->arg(vm, i), &n);
   if (!s || n >= cap) return 0;
+  if (memchr(s, 0, n)) return 0;  // 内嵌 NUL 拒绝（C 串截断别名）
   memcpy(out, s, n);
   out[n] = 0;
   return 1;
@@ -675,8 +676,12 @@ static pyl_value ctx_load_cert(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, in
     return PYL_UNDEF;
   }
   key[0] = 0;
-  if (nargs >= 2 && api->type(vm, api->arg(vm, 1)) == PYL_T_STR)
-    text_arg(api, vm, 1, key, sizeof key);
+  if (nargs >= 2 && api->type(vm, api->arg(vm, 1)) != PYL_T_NONE) {
+    if (!text_arg(api, vm, 1, key, sizeof key)) {
+      api->raise(vm, "_ssl: load_cert_chain(keyfile)");
+      return PYL_UNDEF;
+    }
+  }
   g.ERR_clear_error();
   ok = g.SSL_CTX_use_certificate_chain_file(co->ctx, cert) == 1;
   if (ok) ok = g.SSL_CTX_use_PrivateKey_file(co->ctx, key[0] ? key : cert, 1) == 1;
@@ -692,10 +697,18 @@ static pyl_value ctx_load_verify(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   (void)ab; (void)kw;
   if (!g.ok) return pair_msg(api, vm, 0);
   cafile[0] = capath[0] = 0;
-  if (nargs >= 1 && api->type(vm, api->arg(vm, 0)) == PYL_T_STR)
-    text_arg(api, vm, 0, cafile, sizeof cafile);
-  if (nargs >= 2 && api->type(vm, api->arg(vm, 1)) == PYL_T_STR)
-    text_arg(api, vm, 1, capath, sizeof capath);
+  if (nargs >= 1 && api->type(vm, api->arg(vm, 0)) != PYL_T_NONE) {
+    if (!text_arg(api, vm, 0, cafile, sizeof cafile)) {
+      api->raise(vm, "_ssl: load_verify_locations(cafile)");
+      return PYL_UNDEF;
+    }
+  }
+  if (nargs >= 2 && api->type(vm, api->arg(vm, 1)) != PYL_T_NONE) {
+    if (!text_arg(api, vm, 1, capath, sizeof capath)) {
+      api->raise(vm, "_ssl: load_verify_locations(capath)");
+      return PYL_UNDEF;
+    }
+  }
   g.ERR_clear_error();
   ok = g.SSL_CTX_load_verify_locations(co->ctx, cafile[0] ? cafile : NULL,
                                        capath[0] ? capath : NULL) == 1;
@@ -731,17 +744,16 @@ static pyl_value ctx_load_default_certs(const pyl_ApiV1* api, pyl_vm* vm, uint32
         const unsigned char* p = c->pbCertEncoded;
         X509* x = g.d2i_X509(NULL, &p, (long)c->cbCertEncoded);
         if (x) {
-          g.X509_STORE_add_cert(store, x);
+          if (g.X509_STORE_add_cert(store, x) == 1) added++;
+          else g.ERR_clear_error();
           g.X509_free(x);
-          added++;
         }
       }
       CertCloseStore(h, 0);
     }
   }
 #else
-  g.SSL_CTX_set_default_verify_paths(co->ctx);
-  added = 1;
+  added = g.SSL_CTX_set_default_verify_paths(co->ctx) == 1;
 #endif
   return pair_msg(api, vm, added > 0 ? 1 : 0);
 }
@@ -786,7 +798,7 @@ static pyl_value ctx_set_ciphers(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, 
   int ok = 0;
   (void)ab; (void)kw;
   if (nargs < 1 || !text_arg(api, vm, 0, buf, sizeof buf)) {
-    if (nargs < 1 || !text_arg(api, vm, 0, buf, sizeof buf)) api->raise(vm, "_ssl: ciphers");
+    api->raise(vm, "_ssl: ciphers");
     return PYL_UNDEF;
   }
   if (!g.ok) return pair_msg(api, vm, 0);
