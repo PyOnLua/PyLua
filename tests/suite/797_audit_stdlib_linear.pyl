@@ -30,4 +30,16 @@ dt = time.time() - t0
 assert out == s, (len(out), len(s))
 assert dt < 2.0, dt
 print('quoprimime ok', len(out))
+
+# 3. configparser 长续行值 join 线性化
+import configparser
+cp = configparser.RawConfigParser()
+src = '[s]\nk = v0\n' + '\n'.join('  v%d' % i for i in range(1, 4000)) + '\n'
+t0 = time.time()
+cp.read_string(src)
+dt = time.time() - t0
+v = cp['s']['k']
+assert v.startswith('v0\nv1\n') and v.endswith('v3999')
+assert dt < 2.0, dt
+print('configparser ok', len(v))
 print('797 done')

@@ -346,6 +346,14 @@ class RawConfigParser:
         lineno = 0
         sectname = None
         default_seen = False
+        pending = None  # 当前选项续行片段：结束时一次 join，避免逐行字符串拼接 O(n²)
+
+        def flush_pending():
+            nonlocal pending
+            if pending is not None:
+                cursect[optname] = ''.join(pending)
+                pending = None
+
         line = fp.readline()
         while line:
             lineno = lineno + 1
@@ -357,7 +365,10 @@ class RawConfigParser:
                 # 多行值中的空行：CPython empty_lines_in_values=True 时保留为空行
                 if (self._empty_lines_in_values and cursect is not None
                         and optname and cursect.get(optname) is not None):
-                    cursect[optname] = cursect[optname] + '\n'
+                    if pending is None:
+                        pending = [cursect[optname], '\n']
+                    else:
+                        pending.append('\n')
                 line = fp.readline()
                 continue
             is_comment = False
@@ -374,10 +385,19 @@ class RawConfigParser:
                 value = line.strip()
                 if value:
                     prev = cursect.get(optname)
-                    cursect[optname] = value if not prev else prev + '\n' + value
+                    if pending is None:
+                        if not prev:
+                            cursect[optname] = value
+                            pending = [value]
+                        else:
+                            pending = [prev, '\n', value]
+                    else:
+                        pending.append('\n')
+                        pending.append(value)
                 line = fp.readline()
                 continue
             if stripped[0] == '[' and stripped[-1] == ']':
+                flush_pending()
                 sectname = stripped[1:-1].strip()
                 if sectname == self.default_section:
                     if default_seen and self._strict:
@@ -403,6 +423,7 @@ class RawConfigParser:
                     line = fp.readline()
                     continue
                 raise MissingSectionHeaderError(fpname, lineno, line)
+            flush_pending()
             if self._inline_comment_prefixes:
                 for cp in self._inline_comment_prefixes:
                     pos = line.find(cp)
@@ -433,7 +454,9 @@ class RawConfigParser:
                 cursect[optname] = value
             else:
                 cursect[optname] = value
+            pending = None
             line = fp.readline()
+        flush_pending()
 
     def defaults(self):
         return self._defaults
