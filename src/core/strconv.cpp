@@ -618,12 +618,10 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
   rhs = pyl_payload(vm, rhs, PK_TUPLE);  // tuple 子类实例：按载荷（实例在调用方操作数槽上保活）
   bool is_tuple = false;
   uint32_t argc;
-  Value single[1];
   if (v_is_ptr(rhs) && v_ptr(rhs)->tt == T_TUPLE) {
     is_tuple = true;
     argc = ((Tuple*)v_ptr(rhs))->len;
   } else {
-    single[0] = rhs;
     argc = 1;
   }
   StrBuf sb;
@@ -634,7 +632,9 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
   PinGuard pin(vm, rhs);  // 参数源跨 pyl_strvalue/repr（可能执行脚本）挂根
   auto next_arg = [&](Value* out) -> bool {
     if (ai >= argc) return false;
-    *out = is_tuple ? ((Tuple*)v_ptr(pin.get()))->items[ai++] : single[ai++];
+    // 单参源也每轮从 pin 根槽重取：%s 的 pyl_strvalue 等可触发搬迁 GC，旧副本会失效（H21）。
+    *out = is_tuple ? ((Tuple*)v_ptr(pin.get()))->items[ai++] : pin.get();
+    if (!is_tuple) ai++;
     return true;
   };
   auto map_arg = [&](const std::string& key, Value* out) {

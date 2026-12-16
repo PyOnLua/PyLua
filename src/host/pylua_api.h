@@ -93,7 +93,12 @@ struct Conv<std::vector<T>> {
       // 对对象内部指针调 realloc（堆破坏），且绕过 gc_block_alloc/gc_payload_add/gc_payload_add。
       list_reserve(vm, l, (uint32_t)v.size());
     }
-    for (const T& e : v) list_push(vm, l, Conv<T>::to(vm, e));
+    for (const T& e : v) {
+      // 先求值元素转换（可触发搬迁 GC），再从 Rooted 根槽重取当前 List*：
+      // 延后求值避免 `l` 与 `Conv<T>::to` 的未指定实参求值顺序导致写旧地址（H12）。
+      Value elem = Conv<T>::to(vm, e);
+      list_push(vm, l.get(), elem);
+    }
     return v_ptrv(l);
   }
   static std::vector<T> from(VM& vm, Value v) {
@@ -184,8 +189,10 @@ template <typename A, typename B>
 struct Conv<std::pair<A, B>> {
   static Value to(VM& vm, const std::pair<A, B>& p) {
     Rooted<List*> l(vm, pyl_new_list(vm));  // 元素转换有分配点/可重入——List 挂根后其 items 即根集
-    list_push(vm, l, Conv<A>::to(vm, p.first));
-    list_push(vm, l, Conv<B>::to(vm, p.second));
+    Value a = Conv<A>::to(vm, p.first);
+    list_push(vm, l.get(), a);
+    Value b = Conv<B>::to(vm, p.second);
+    list_push(vm, l.get(), b);
     return v_ptrv(pyl_new_tuple(vm, l->items, l->size));
   }
   static std::pair<A, B> from(VM& vm, Value v) {
@@ -206,10 +213,15 @@ struct Conv<std::pair<A, B>> {
 template <typename... Ts>
 struct Conv<std::tuple<Ts...>> {
   using Holders = std::tuple<std::unique_ptr<std::remove_cv_t<std::remove_reference_t<Ts>>>...>;
+  template <typename T>
+  static void push_one(VM& vm, Rooted<List*>& l, const T& e) {
+    Value elem = Conv<T>::to(vm, e);  // 先转换（可能 GC），再重取根槽当前 List*（H12）
+    list_push(vm, l.get(), elem);
+  }
   template <size_t... I>
   static Value to_impl(VM& vm, const std::tuple<Ts...>& v, std::index_sequence<I...>) {
     Rooted<List*> l(vm, pyl_new_list(vm));  // 同 pair：List 挂根后其 items 即根集
-    int dummy[] = {0, (list_push(vm, l, Conv<Ts>::to(vm, std::get<I>(v))), 0)...};
+    int dummy[] = {0, (push_one<Ts>(vm, l, std::get<I>(v)), 0)...};
     (void)dummy;
     return v_ptrv(pyl_new_tuple(vm, l->items, l->size));
   }

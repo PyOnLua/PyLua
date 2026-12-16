@@ -1147,11 +1147,14 @@ static Value n_round(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
   };
   Value x = ARG(0);
-  Value ndv = VAL_NONE;
-  if (nargs >= 2) ndv = ARG(1);
+  Value ndv = nargs >= 2 ? ARG(1) : VAL_NONE;
+  // kw 查询（generic kw 的 __hash__/__eq__）可重入搬迁：局部参数由 LocalPin 自动更新（H24）。
+  LocalPin lpx(vm, x), lpnd(vm, ndv);
   if (KW()) {
-    Value ndkw;
-    if (dict_get_str(vm, KW(), pyl_str_c(vm, "ndigits"), &ndkw)) {
+    Value ndkw = VAL_UNDEF;
+    LocalPin lpndkw(vm, ndkw);
+    Str* ndkey = pyl_str_c(vm, "ndigits");
+    if (dict_get_str(vm, KW(), ndkey, &ndkw)) {
       if (nargs >= 2) pyl_error(vm, EXC_TYPE, "round() got multiple values for argument 'ndigits'");
       ndv = ndkw;
     }
@@ -3096,9 +3099,12 @@ static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   int64_t start = 0;
   bool have_sv = nargs >= 2;
   Value sv = nargs >= 2 ? ARG(1) : VAL_NONE;
+  LocalPin lpsv(vm, sv);  // kw 查询可重入搬迁：位置实参随 LocalPin 更新（H24）
   if (KW()) {
-    Value kv;
-    bool kw_start = dict_get_str(vm, KW(), pyl_str_c(vm, "start"), &kv);
+    Value kv = VAL_UNDEF;
+    LocalPin lpkv(vm, kv);
+    Str* skey = pyl_str_c(vm, "start");
+    bool kw_start = dict_get_str(vm, KW(), skey, &kv);
     for (uint32_t i = 0; i < KW()->esize; i++) {
       Dict* kwc = KW();
       Value kk = kwc->entries[i].k;
@@ -3222,9 +3228,12 @@ static Value n_sum(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   LocalPin lpit(vm, it);  // 迭代器跨元素运算重入自动更新
   // acc 必须压在 getiter 之后取：__iter__ 可触发搬迁 GC，之前缓存的 ARG(1) 会成旧地址。
   Value acc = nargs >= 2 ? ARG(1) : v_int48(0);
+  LocalPin lpacc(vm, acc);  // kw 查询可重入搬迁：位置实参/累加器随 LocalPin 更新（H24）
   if (KW()) {
-    Value kv;
-    bool kw_start = dict_get_str(vm, KW(), pyl_str_c(vm, "start"), &kv);
+    Value kv = VAL_UNDEF;
+    LocalPin lpkv(vm, kv);
+    Str* skey = pyl_str_c(vm, "start");
+    bool kw_start = dict_get_str(vm, KW(), skey, &kv);
     for (uint32_t i = 0; i < KW()->esize; i++) {
       Dict* kwc = KW();
       Value kk = kwc->entries[i].k;
@@ -3736,9 +3745,12 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   LocalPin lpm(vm, mode_v);
   bool have_mode = nargs >= 2;
   Value modev = nargs >= 2 ? ARG(1) : VAL_NONE;
+  LocalPin lpmodev(vm, modev);  // kw 查询可重入搬迁：位置/关键字 mode 随 LocalPin 更新（H24）
   if (KW()) {
-    Value mkv;
-    if (dict_get_str(vm, KW(), pyl_str_c(vm, "mode"), &mkv)) {
+    Value mkv = VAL_UNDEF;
+    LocalPin lpmkv(vm, mkv);
+    Str* mkey = pyl_str_c(vm, "mode");
+    if (dict_get_str(vm, KW(), mkey, &mkv)) {
       if (have_mode) pyl_error(vm, EXC_TYPE, "open() got multiple values for argument 'mode'");
       modev = mkv;
       have_mode = true;

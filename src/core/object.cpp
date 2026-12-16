@@ -1477,11 +1477,13 @@ static uint64_t hash_plain(VM& vm, Value v) {
   }
 }
 
+// 32 位容量上限：翻倍/`new_ecap*2` 在 >2^30 时回绕成 0 → 死循环（审计-11 M6）。
+// 5.4 亿条目（条目块 ≥4GB）实际必先 OOM；此上限只保证回绕不可达。
+static constexpr uint32_t DICT_MAX_ECAP = 0x20000000u;
+
 // 扩容/压缩：重建条目块与索引表。不跑用户代码（见哈希备注注）；新块建好才释放旧块——分配失败抛错时字典原样
 static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
-  // 32 位容量上限：翻倍/`new_ecap*2` 在 >2^30 时回绕成 0 → 死循环（审计-11 M6）。
-  // 5.4 亿条目（条目块 ≥4GB）实际必先 OOM；此上限只保证回绕不可达。
-  constexpr uint32_t DICT_MAX_ECAP = 0x20000000u;
+  if (new_ecap > DICT_MAX_ECAP) pyl_error(vm, EXC_MEMORY, "dict too large");
   if (d->elive >= DICT_MAX_ECAP) pyl_error(vm, EXC_MEMORY, "dict too large");
   // 容量只需覆盖存活条目（压实后 esize=elive）；按 esize 判会因尾部存活墓碑而多余翻倍
   while (new_ecap <= d->elive) {
@@ -1494,7 +1496,9 @@ static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
   Entry* oe = d->entries;
   uint64_t* om = dict_memo(d);
   uint32_t nicap = 8;
-  while (nicap < new_ecap * 2) nicap <<= 1;
+  // uint64 比较：避免 new_ecap*2 在 uint32 域回绕（H15）
+  const uint64_t nicap_need = (uint64_t)new_ecap * 2;
+  while ((uint64_t)nicap < nicap_need) nicap <<= 1;
   size_t ne_bytes = dict_entries_bytes(new_ecap, d->generic != 0);
   size_t ni_bytes = (size_t)nicap * sizeof(uint32_t);
   Entry* ne = (Entry*)gc_block_alloc(vm, ne_bytes);
@@ -1542,8 +1546,9 @@ static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
 // n 只做上界提示；实际容量按倍增对齐。不跑用户代码（空表/既有条目哈希要么走备注区要么纯哈希）。
 void dict_reserve(VM& vm, Dict* d, uint32_t n) {
   if (n <= d->ecap) return;
+  if (n > DICT_MAX_ECAP) pyl_error(vm, EXC_MEMORY, "dict too large");
   uint32_t cap = d->ecap ? d->ecap : 8;
-  while (cap < n && cap < 0x40000000u) cap *= 2;
+  while (cap < n && cap < DICT_MAX_ECAP) cap *= 2;
   if (cap < n) cap = n;
   dict_rehash(vm, d, cap);
 }
@@ -6679,10 +6684,13 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
                       "memoryview assignment: lvalue and rvalue have different structures");
           if (v_is_ptr(rm->owner) && rm->owner == m->owner) {  // 同基：先物化（防自拷覆盖）。
             // 物化后到拷贝循环之间无收集点（memcpy/报错异常）——无需 pin（R14 核实）
-            Bytes* tb = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)(rm->len * rm->itemsize));
+            uint64_t total = (uint64_t)rm->len * rm->itemsize;
+            if (total > 0xFFFFFFFFull)
+              pyl_error(vm, EXC_OVERFLOW, "memoryview assignment too large");
+            Bytes* tb = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)total);
             for (uint32_t i2 = 0; i2 < rm->len; i2++)
-              memcpy(tb->data + i2 * rm->itemsize, mv_elem1(rm, (int64_t)i2), rm->itemsize);
-            tb->len = rm->len * rm->itemsize;
+              memcpy(tb->data + (size_t)i2 * rm->itemsize, mv_elem1(rm, (int64_t)i2), rm->itemsize);
+            tb->len = (uint32_t)total;
             tb->hash = 0;
             rdata = (const uint8_t*)tb->data;
             rstride = rm->itemsize;  // 物化区按元素紧排：跨步 = itemsize（旧版恒 1 → 多字节型错位读）

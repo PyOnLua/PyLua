@@ -410,15 +410,21 @@ static void rsplit_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
 static Value m_str_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   const char* who = "split";
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "split() takes at most 2 arguments (%d given)", nargs - 1);
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
   Value sepv = MNARG(1) ? MARG(1) : VAL_UNDEF;
   Value maxv = MNARG(2) ? MARG(2) : VAL_UNDEF;
-  str_kw_reject_other(vm, kw, "sep", "maxsplit", who);
-  Value kv = str_kw_get(vm, kw, "sep");
+  LocalPin lpsep(vm, sepv), lpmax(vm, maxv);
+  str_kw_reject_other(vm, KW(), "sep", "maxsplit", who);
+  Value kv = str_kw_get(vm, KW(), "sep");
   if (kv != VAL_UNDEF) {
     if (sepv != VAL_UNDEF) pyl_error(vm, EXC_TYPE, "split() got multiple values for argument 'sep'");
     sepv = kv;
   }
-  kv = str_kw_get(vm, kw, "maxsplit");
+  kv = str_kw_get(vm, KW(), "maxsplit");
   if (kv != VAL_UNDEF) {
     if (maxv != VAL_UNDEF)
       pyl_error(vm, EXC_TYPE, "split() got multiple values for argument 'maxsplit'");
@@ -441,16 +447,22 @@ static Value m_str_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value m_str_rsplit(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs > 3)
     pyl_error(vm, EXC_TYPE, "rsplit() takes at most 2 arguments (%d given)", nargs - 1);
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
   Value sepv = MNARG(1) ? MARG(1) : VAL_UNDEF;
   Value maxv = MNARG(2) ? MARG(2) : VAL_UNDEF;
-  str_kw_reject_other(vm, kw, "sep", "maxsplit", "rsplit");
-  Value kv = str_kw_get(vm, kw, "sep");
+  LocalPin lpsep(vm, sepv), lpmax(vm, maxv);
+  str_kw_reject_other(vm, KW(), "sep", "maxsplit", "rsplit");
+  Value kv = str_kw_get(vm, KW(), "sep");
   if (kv != VAL_UNDEF) {
     if (sepv != VAL_UNDEF)
       pyl_error(vm, EXC_TYPE, "rsplit() got multiple values for argument 'sep'");
     sepv = kv;
   }
-  kv = str_kw_get(vm, kw, "maxsplit");
+  kv = str_kw_get(vm, KW(), "maxsplit");
   if (kv != VAL_UNDEF) {
     if (maxv != VAL_UNDEF)
       pyl_error(vm, EXC_TYPE, "rsplit() got multiple values for argument 'maxsplit'");
@@ -507,9 +519,15 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs > 2)
     pyl_error(vm, EXC_TYPE, "splitlines() takes at most 1 argument (%d given)", nargs - 1);
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
   Value keepv = MNARG(1) ? MARG(1) : VAL_UNDEF;
-  str_kw_reject_other(vm, kw, "keepends", nullptr, "splitlines");
-  Value kv = str_kw_get(vm, kw, "keepends");
+  LocalPin lpkeep(vm, keepv);
+  str_kw_reject_other(vm, KW(), "keepends", nullptr, "splitlines");
+  Value kv = str_kw_get(vm, KW(), "keepends");
   if (kv != VAL_UNDEF) {
     if (keepv != VAL_UNDEF)
       pyl_error(vm, EXC_TYPE, "splitlines() got multiple values for argument 'keepends'");
@@ -550,9 +568,15 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   MNEED(2, "replace");
   if (nargs > 4) pyl_error(vm, EXC_TYPE, "replace() takes at most 3 arguments (%d given)", nargs - 1);
-  str_kw_reject_other(vm, kw, "count", nullptr, "replace");
+  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  auto KW = [&]() -> Dict* {
+    Value kv = pkw.get();
+    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
+  };
+  str_kw_reject_other(vm, KW(), "count", nullptr, "replace");
   Value countv = MNARG(3) ? MARG(3) : VAL_UNDEF;
-  Value kv = str_kw_get(vm, kw, "count");
+  LocalPin lpcount(vm, countv);
+  Value kv = str_kw_get(vm, KW(), "count");
   if (kv != VAL_UNDEF) {
     if (countv != VAL_UNDEF)
       pyl_error(vm, EXC_TYPE, "replace() got multiple values for argument 'count'");

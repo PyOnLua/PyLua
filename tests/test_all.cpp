@@ -3869,6 +3869,292 @@ static void test_audit16_high() {
   mark("[audit16-high] done\n");
 }
 
+// 审核-16 第一批 P0（H12/H14/H15/H16/H19/H21–H27）回归：
+// H12 STL 转 PyLua 参数求值顺序搬迁、H14 IterGuard 双 PinGuard、H15 dict 容量溢出、
+// H16 memoryview 同基切片长度溢出、H19 队列预留态、H21 % 单参重取、
+// H22 监控 unwind 回调抛错收口、H23/H24 kw 重入参数保活、H27 cachestore 重入清空校验。
+// H25 的析构期异常/搬迁路径与 H26 的 Windows crash filter 属 OOM/宿主崩溃路径，
+// 由源码审查与对应 import/安装冒烟覆盖，不做进程级崩溃注入。
+namespace pylua {
+static int g_audit16_conv_gc = 0;
+struct Audit16ConvProbe {
+  int v;
+};
+template <>
+struct Conv<Audit16ConvProbe> {
+  static Value to(VM& vm, const Audit16ConvProbe& e) {
+    if (g_audit16_conv_gc > 0) {
+      --g_audit16_conv_gc;
+      pyl::gc_minor(vm);  // 模拟元素转换触发搬迁 GC
+    }
+    return pyl_int(vm, e.v);
+  }
+  static Audit16ConvProbe from(VM& vm, Value v) {
+    int64_t i = Conv<int64_t>::from(vm, v);
+    return Audit16ConvProbe{(int)i};
+  }
+};
+}  // namespace pylua
+
+static void test_audit16_p0() {
+  mark("[audit16-p0] enter\n");
+  {
+    // H12：vector/pair/tuple 的 Conv 元素转换触发搬迁 GC 后仍须写入根槽当前 List*。
+    pylua::Engine eng;
+    VM& vm = eng.raw();
+    std::vector<pylua::Audit16ConvProbe> vec{{1}, {2}, {3}};
+    pylua::g_audit16_conv_gc = 1;
+    Value rv = pylua::Conv<std::vector<pylua::Audit16ConvProbe>>::to(vm, vec);
+    CHECK(v_is_ptr(rv) && v_ptr(rv)->tt == T_LIST);
+    List* l = (List*)v_ptr(rv);
+    CHECK(l->size == 3);
+    if (l->size == 3) {
+      for (int i = 0; i < 3; i++) {
+        int64_t iv = 0;
+        CHECK(v_as_int64(vm, l->items[i], &iv) && iv == i + 1);
+      }
+    }
+    std::pair<int, pylua::Audit16ConvProbe> pr{7, {8}};
+    pylua::g_audit16_conv_gc = 1;
+    Value pv = pylua::Conv<std::pair<int, pylua::Audit16ConvProbe>>::to(vm, pr);
+    CHECK(v_is_ptr(pv) && v_ptr(pv)->tt == T_TUPLE);
+    Tuple* pt = (Tuple*)v_ptr(pv);
+    CHECK(pt->len == 2);
+    if (pt->len == 2) {
+      int64_t a = 0, b = 0;
+      CHECK(v_as_int64(vm, pt->items[0], &a) && a == 7);
+      CHECK(v_as_int64(vm, pt->items[1], &b) && b == 8);
+    }
+    std::tuple<int, pylua::Audit16ConvProbe, int> tp{1, {2}, 3};
+    pylua::g_audit16_conv_gc = 1;
+    Value tv =
+        pylua::Conv<std::tuple<int, pylua::Audit16ConvProbe, int>>::to(vm, tp);
+    CHECK(v_is_ptr(tv) && v_ptr(tv)->tt == T_TUPLE);
+    Tuple* tt = (Tuple*)v_ptr(tv);
+    CHECK(tt->len == 3);
+    if (tt->len == 3) {
+      int64_t a = 0, b = 0, c = 0;
+      CHECK(v_as_int64(vm, tt->items[0], &a) && a == 1);
+      CHECK(v_as_int64(vm, tt->items[1], &b) && b == 2);
+      CHECK(v_as_int64(vm, tt->items[2], &c) && c == 3);
+    }
+    pylua::g_audit16_conv_gc = 0;
+  }
+  {
+    // H14：IterGuard 两个 PinGuard 根槽随构造/析构配对；迭代器/元素跨搬迁有效。
+    pylua::Engine eng;
+    VM& vm = eng.raw();
+    CHECK(eng.run_source("src16h14 = [11, 22]\n") == 0);
+    Value src = eng.global("src16h14");
+    uint32_t n0 = vm.co->roots_n;
+    {
+      IterGuard ig(vm, src);
+      CHECK(vm.co->roots_n == n0 + 2);
+      gc_minor(vm);
+      Value out = VAL_NONE;
+      CHECK(ig.next(&out));
+      int64_t iv = 0;
+      CHECK(v_as_int64(vm, ig.pelem.get(), &iv) && iv == 11);
+      ig.rebind(pyl_int(vm, 99));
+      CHECK(v_as_int64(vm, ig.pelem.get(), &iv) && iv == 99);
+    }
+    CHECK(vm.co->roots_n == n0);
+  }
+  {
+    // H15：dict_reserve 超过 DICT_MAX_ECAP 拒绝（uint32 回绕/死循环不可达）。
+    pylua::Engine eng;
+    VM& vm = eng.raw();
+    Dict* d = pyl_new_dict(vm);
+    bool threw = false, memerr = false;
+    try {
+      dict_reserve(vm, d, 0x20000001u);
+    } catch (const PylThrown&) {
+      threw = true;
+    }
+    memerr = v_is_ptr(vm.err) && v_ptr(vm.err)->tt == T_INSTANCE &&
+             ((Instance*)v_ptr(vm.err))->type == vm.exc_types[EXC_MEMORY];
+    CHECK(threw && memerr);
+    vm.err_pending = 0;
+    vm.err = VAL_NONE;
+  }
+  {
+    // H16：同基 memoryview 切片赋值 len*itemsize 超 32 位先报 OverflowError（防分配低估越界）。
+    pylua::Engine eng;
+    VM& vm = eng.raw();
+    ByteArray* ba = pyl_new_bytearray(vm, "x", 1);
+    Value ov = v_ptrv(ba);
+    PinGuard pba(vm, ov);
+    Value mv1 = v_ptrv(pyl_new_memview(vm, ov));
+    Value mv2 = v_ptrv(pyl_new_memview(vm, ov));
+    PinGuard p1(vm, mv1), p2(vm, mv2);
+    MemView* m = (MemView*)v_ptr(mv1);
+    MemView* rm = (MemView*)v_ptr(mv2);
+    m->itemsize = 8; m->fmt = 'q'; m->len = 0x20000000u;
+    mv_shape(m)[0] = 0x20000000;
+    mv_strides(m)[0] = 8;
+    rm->itemsize = 8; rm->fmt = 'q'; rm->len = 0x20000000u;
+    mv_shape(rm)[0] = 0x20000000;
+    mv_strides(rm)[0] = 8;
+    Value slv = v_ptrv(pyl_new_slice(vm, VAL_NONE, VAL_NONE, VAL_NONE));
+    PinGuard psl(vm, slv);
+    bool threw = false;
+    try {
+      pyl_setitem(vm, mv1, slv, mv2);
+    } catch (const PylThrown&) {
+      threw = true;
+    }
+    CHECK(threw);
+    CHECK(v_is_ptr(vm.err) && v_ptr(vm.err)->tt == T_INSTANCE &&
+          ((Instance*)v_ptr(vm.err))->type == vm.exc_types[EXC_OVERFLOW]);
+    vm.err_pending = 0;
+    vm.err = VAL_NONE;
+  }
+  {
+    // H19：Queue 槽位引入 RESERVED 态；FREE/已提交未 acquire/已释放 token 的视图与操作受拒。
+    pylua::Engine eng;
+    CHECK(eng.run_source(
+              "import _thread_shared as _ts19\n"
+              "q19 = _ts19.create_queue(2, 8)\n"
+              "assert q19._token_state(0) == 0\n"
+              "bad19 = 0\n"
+              "try:\n"
+              "    q19._slot_view(0)\n"
+              "    bad19 = 1\n"
+              "except ValueError:\n"
+              "    pass\n"
+              "assert bad19 == 0\n"
+              "mv19, tok19 = q19.reserve()\n"
+              "assert q19._token_state(tok19) == 1\n"
+              "mv19[:2] = b'hi'\n"
+              "q19.commit(tok19, 2)\n"
+              "assert q19._token_state(tok19) == 2\n"
+              "try:\n"
+              "    q19._slot_view(tok19)\n"
+              "    bad19 = 1\n"
+              "except ValueError:\n"
+              "    pass\n"
+              "assert bad19 == 0\n"
+              "r19, rt19 = q19.acquire()\n"
+              "assert rt19 == tok19 and bytes(r19) == b'hi'\n"
+              "q19.release(rt19)\n"
+              "assert q19._token_state(tok19) == 0\n"
+              "for call19 in (lambda: q19.commit(tok19, 2), lambda: q19.abort(tok19),\n"
+              "               lambda: q19.release(tok19)):\n"
+              "    try:\n"
+              "        call19()\n"
+              "        raise AssertionError('stale token accepted')\n"
+              "    except ValueError:\n"
+              "        pass\n"
+              "q19.put(b'ok')\n"
+              "assert q19.recv() == b'ok'\n") == 0);
+  }
+  {
+    // H21/H27：% 格式映射查询触发 GC 后单参重取；cachestore 摘链重入清空 store 不越界。
+    pylua::Engine eng;
+    CHECK(eng.run_source(
+              "import gc\n"
+              "class _M21:\n"
+              "    def __getitem__(self, k):\n"
+              "        gc.collect()\n"
+              "        return 'abc'\n"
+              "    def __str__(self):\n"
+              "        return 'MM'\n"
+              "assert ('%(k)s|%s' % _M21()) == 'abc|MM'\n"
+              "import _cachestore\n"
+              "class _CK27:\n"
+              "    def __init__(self, st):\n"
+              "        self.st = st\n"
+              "        self.n = 0\n"
+              "        self.arm = False\n"
+              "    def __hash__(self):\n"
+              "        self.n += 1\n"
+              "        if self.arm and self.n == 2:\n"
+              "            self.st.clear()\n"
+              "        return 5\n"
+              "    def __eq__(self, o):\n"
+              "        return self is o\n"
+              "st27 = _cachestore.new(None, 0)\n"
+              "k27 = _CK27(st27)\n"
+              "_cachestore.put(st27, k27, 'v')\n"
+              "k27.n = 0\n"
+              "k27.arm = True\n"
+              "ok27 = False\n"
+              "try:\n"
+              "    _cachestore.get(st27, k27)\n"
+              "except TypeError:\n"
+              "    ok27 = True\n"
+              "assert ok27 and len(st27) == 0\n") == 0);
+  }
+  {
+    // H23/H24：generic kwargs 查询触发 GC；位置/kw 参数由 LocalPin/kw 重取保活。
+    pylua::Engine eng;
+    CHECK(eng.run_source(
+              "import gc\n"
+              "class _K23:\n"
+              "    def __hash__(self):\n"
+              "        return 9\n"
+              "    def __eq__(self, other):\n"
+              "        gc.collect()\n"
+              "        return False\n"
+              "class _BB23:\n"
+              "    def __bool__(self):\n"
+              "        return True\n"
+              "class _BM23:\n"
+              "    pass\n"
+              "kd23 = {_K23(): 1}\n"
+              "assert 'a\\nb'.splitlines(_BB23(), **kd23) == ['a\\n', 'b']\n"
+              "assert 'a,b'.split(',', 1, **kd23) == ['a', 'b']\n"
+              "assert 'a,b'.rsplit(',', 1, **kd23) == ['a', 'b']\n"
+              "assert 'aXbXc'.replace('X', '-', 1, **kd23) == 'a-bXc'\n"
+              "errs23 = 0\n"
+              "try:\n"
+              "    'abc'.split(None, _BM23(), **kd23)\n"
+              "except TypeError as e:\n"
+              "    errs23 += 1 if 'not _BM23' in str(e) else 0\n"
+              "try:\n"
+              "    'abc'.rsplit(None, _BM23(), **kd23)\n"
+              "except TypeError as e:\n"
+              "    errs23 += 1 if 'not _BM23' in str(e) else 0\n"
+              "try:\n"
+              "    'abc'.replace('a', 'x', _BM23(), **kd23)\n"
+              "except TypeError as e:\n"
+              "    errs23 += 1 if 'count must be int' in str(e) else 0\n"
+              "assert errs23 == 3\n"
+              "try:\n"
+              "    open('_p0_no_such_path', _BM23(), **kd23)\n"
+              "except TypeError as e:\n"
+              "    assert str(e) == 'open() mode must be str'\n"
+              "else:\n"
+              "    raise AssertionError('open bad mode accepted')\n") == 0);
+  }
+  {
+    // H22：PY_UNWIND 回调内 C++ 异常（bad_alloc）也必须弹帧/恢复原异常，后续调用可用。
+    pylua::Engine eng;
+    eng.def_native("boom_ba22", [](VM&, uint32_t, int, Dict*) -> Value {
+      throw std::bad_alloc();
+    });
+    CHECK(eng.run_source(
+              "import sys\n"
+              "mon22 = sys.monitoring\n"
+              "mon22.use_tool_id(0, 'h22')\n"
+              "def _cb22(code, off, exc):\n"
+              "    boom_ba22()\n"
+              "mon22.register_callback(0, mon22.events.PY_UNWIND, _cb22)\n"
+              "mon22.set_events(0, mon22.events.PY_UNWIND)\n"
+              "def _inner22():\n"
+              "    raise ValueError('orig22')\n"
+              "def _outer22():\n"
+              "    _inner22()\n"
+              "def _probe22():\n"
+              "    mon22.set_events(0, 0)\n"
+              "    return 7\n") == 0);
+    int out22 = 0;
+    CHECK(!eng.try_call<int>(&out22, "_outer22"));
+    CHECK(eng.call<int>("_probe22") == 7);
+  }
+  mark("[audit16-p0] done\n");
+}
+
 static void test_cxx_guard_oom_order() {
   mark("[cxxorder] enter\n");
   FailNth fn;
@@ -6308,6 +6594,7 @@ int main(int argc, char** argv) {
     {"host_async_cstr_abi", test_host_async_cstr_abi},
     {"audit16_critical", test_audit16_critical},
     {"audit16_high", test_audit16_high},
+    {"audit16_p0", test_audit16_p0},
     {"cxx_guard_oom_order", test_cxx_guard_oom_order},
     {"abi_temp_floor", test_abi_temp_floor},
     {"abi_handle_refcount", test_abi_handle_refcount},

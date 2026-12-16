@@ -730,6 +730,24 @@ void mon_raise_landing(VM& vm) {
   vm.err_pending = ep;
 }
 
+// 守卫确保 mon_dispatch 抛错（OOM/PylThrown）也恢复原异常/挂起标志并弹出帧缓存，
+// 避免 FrameObj::ci 悬垂与 err 被回调错误替换（H22）。守卫须在 pexc 之后析构。
+struct MonUnwindGuard {
+  VM& vm;
+  CallInfo* ci = nullptr;
+  PinGuard& pexc;
+  uint8_t ep = 0;
+  MonUnwindGuard(VM& vm_, CallInfo* ci_, PinGuard& pexc_, uint8_t ep_)
+      : vm(vm_), ci(ci_), pexc(pexc_), ep(ep_) {}
+  ~MonUnwindGuard() {
+    vm.err = pexc.get();
+    vm.err_pending = ep;
+    try { mon_frame_pop(vm, ci); } catch (...) {}
+  }
+  MonUnwindGuard(const MonUnwindGuard&) = delete;
+  MonUnwindGuard& operator=(const MonUnwindGuard&) = delete;
+};
+
 void mon_unwind_frame(VM& vm, CallInfo* ci) {
   MonitorState* m = vm.mon;
   if (m && m->active && ci && ci->proto && ci != &vm.co->base_ci) {
@@ -737,14 +755,15 @@ void mon_unwind_frame(VM& vm, CallInfo* ci) {
     uint32_t off = 0;
     if (ci->saved_pc && ci->saved_pc > p->code) off = (uint32_t)(ci->saved_pc - p->code) - 1;
     if (off >= p->ncode) off = p->ncode ? p->ncode - 1 : 0;
-    Value extra[1] = {vm.err};
-    PinGuard pexc(vm, extra[0]);
-    Value second = pyl_int(vm, (int64_t)off);
+    Value exc = vm.err;
+    PinGuard pexc(vm, exc);
     uint8_t ep = vm.err_pending;
+    MonUnwindGuard guard(vm, ci, pexc, ep);
     vm.err_pending = 0;
+    Value second = pyl_int(vm, (int64_t)off);
+    Value extra[1] = {pexc.get()};
     mon_dispatch(vm, MEV_PY_UNWIND, p, ci, second, extra, 1, off, false);
-    vm.err = pexc.get();  // 回调异常不替换原异常
-    vm.err_pending = ep;
+    return;  // guard 析构恢复 vm.err/err_pending 并执行 mon_frame_pop
   }
   mon_frame_pop(vm, ci);
 }

@@ -79,11 +79,11 @@ static ThreadSharedRegion* ts_alloc_region(VM& vm, uint32_t kind, uint32_t elem_
     r->name[nl] = 0;
   }
   if (kind == SHARED_KIND_QUEUE) {
-    // Vyukov 环初始 seq：槽 i 为 position i 的 FREE 态（3*i；见 ts_q_* 状态编码）
+    // Vyukov 环初始 seq：槽 i 为 position i 的 FREE 态（4*i；见 ts_q_* 状态编码）
     uint8_t* ctrl = (uint8_t*)r + data_off;
     for (uint32_t i = 0; i < cap; i++) {
       uint8_t* slot = ctrl + TS_QUEUE_CTRL_BYTES + (uint64_t)i * stride;
-      *(uint64_t*)slot = 3ull * (uint64_t)i;
+      *(uint64_t*)slot = 4ull * (uint64_t)i;
     }
   }
   return r;
@@ -227,13 +227,16 @@ static bool ts_tc_ok(char c) {
 }
 
 // ---------------- Queue 无锁算法（Vyukov bounded MPMC） ----------------
-// 槽 seq 编码（值 ×3，使 cap=1 时 READY/HELD 仍严格小于下一轮 FREE）：
-//   FREE(position p)  = 3p      生产者可占用
-//   READY(position p) = 3p+1    已 commit/abort，消费者可认领；acquire 后保持此值直到 release
-//   HELD 与 READY 同值（3p+1 < 3(p+cap) 恒成立，cap>=1），release 置下一轮 FREE = 3(p+cap)
-static inline uint64_t ts_seq_free(uint64_t pos) { return 3ull * pos; }
-static inline uint64_t ts_seq_ready(uint64_t pos) { return 3ull * pos + 1ull; }
-static inline uint64_t ts_seq_committing(uint64_t pos) { return 3ull * pos + 2ull; }
+// 槽 seq 编码（值 ×4，使 cap=1 时各状态仍严格小于下一轮 FREE）：
+//   FREE(position p)       = 4p       生产者可占用
+//   RESERVED(position p)   = 4p+1     reserve 已认领（尚未 commit/abort）
+//   COMMITTING(position p) = 4p+2     commit/abort 正在写槽头并发布
+//   READY(position p)      = 4p+3     已 commit/abort，消费者可认领；acquire 后保持此值直到 release
+// release 置下一轮 FREE = 4(p+cap)（cap>=1 时 4p+3 < 4(p+cap) 恒成立）。
+static inline uint64_t ts_seq_free(uint64_t pos) { return 4ull * pos; }
+static inline uint64_t ts_seq_reserved(uint64_t pos) { return 4ull * pos + 1ull; }
+static inline uint64_t ts_seq_committing(uint64_t pos) { return 4ull * pos + 2ull; }
+static inline uint64_t ts_seq_ready(uint64_t pos) { return 4ull * pos + 3ull; }
 static inline uint8_t* ts_q_enq_ptr(SharedObj* s) { return s->data + TS_QUEUE_ENQ_OFF; }
 static inline uint8_t* ts_q_deq_ptr(SharedObj* s) { return s->data + TS_QUEUE_DEQ_OFF; }
 static inline uint8_t* ts_q_slot(SharedObj* s, ThreadSharedRegion* r, uint64_t pos) {
@@ -253,6 +256,8 @@ static int ts_q_reserve_try(SharedObj* s, ThreadSharedRegion* r, uint64_t* out_p
     if (sv == ts_seq_free(pos)) {
       if (enq.compare_exchange_weak(pos, pos + 1, std::memory_order_acq_rel,
                                    std::memory_order_relaxed)) {
+        // enq 认领成功后立即置 RESERVED：没有预留态的 FREE 槽不可被 commit/abort 抢占（H19）。
+        seq.store(ts_seq_reserved(pos), std::memory_order_release);
         *out_pos = pos;
         return 0;
       }
@@ -291,7 +296,7 @@ static int ts_q_acquire_try(SharedObj* s, ThreadSharedRegion* r, uint64_t* out_p
         *out_len = len;
         return 0;
       }
-    } else if (sv == ts_seq_committing(pos) || sv < ts_seq_ready(pos)) {
+    } else if (sv < ts_seq_ready(pos)) {
       return 1;
     } else {
       pos = deq.load(std::memory_order_relaxed);
@@ -303,18 +308,15 @@ static bool ts_q_commit_pos(SharedObj* s, ThreadSharedRegion* r, uint64_t pos, u
                             bool aborted) {
   if (!aborted && len > r->slot_size) return false;
   uint8_t* slot = ts_q_slot(s, r, pos);
+  std::atomic_ref<uint64_t> enq(*reinterpret_cast<uint64_t*>(ts_q_enq_ptr(s)));
+  // 先校验 token 已被 reserve 推进 enq（对齐 ts_q_release_pos）；未预留的 token 不得触槽。
+  if (enq.load(std::memory_order_acquire) <= pos) return false;
   std::atomic_ref<uint64_t> seq(*reinterpret_cast<uint64_t*>(slot));
-  // 用 CAS FREE -> COMMITTING 抢占槽：重复/并发 commit 同 token 只有一个能写头并发布。
-  uint64_t exp = ts_seq_free(pos);
+  // 只允许 RESERVED -> COMMITTING：FREE/READY/陈旧代际 token 都失败，杜绝 commit 抢占。
+  uint64_t exp = ts_seq_reserved(pos);
   if (!seq.compare_exchange_strong(exp, ts_seq_committing(pos), std::memory_order_acq_rel,
                                    std::memory_order_acquire))
     return false;
-  uint64_t enq = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(ts_q_enq_ptr(s)))
-                     .load(std::memory_order_acquire);
-  if (enq <= pos) {
-    seq.store(ts_seq_free(pos), std::memory_order_release);
-    return false;
-  }
   *reinterpret_cast<uint32_t*>(slot + 8) = aborted ? 0u : len;
   *reinterpret_cast<uint32_t*>(slot + 12) = aborted ? TS_SLOT_FLAG_ABORTED : 0u;
   seq.store(ts_seq_ready(pos), std::memory_order_release);
@@ -1300,7 +1302,8 @@ static Value m_ts_token_state(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint8_t* slot = ts_q_slot(s, r, pos);
   std::atomic_ref<uint64_t> seq(*reinterpret_cast<uint64_t*>(slot));
   uint64_t sv = seq.load(std::memory_order_acquire);
-  if (sv == ts_seq_free(pos)) return pyl_int(vm, 1);   // reserved (tx)
+  if (sv == ts_seq_reserved(pos) || sv == ts_seq_committing(pos))
+    return pyl_int(vm, 1);  // reserved (tx)
   if (sv == ts_seq_ready(pos)) return pyl_int(vm, 2);  // ready/acquired (rx)
   return pyl_int(vm, 0);
 }
@@ -1317,9 +1320,16 @@ static Value m_ts_slot_view(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint64_t idx = pos & (uint64_t)(r->cap - 1);
   uint64_t byte_off = (uint64_t)TS_QUEUE_CTRL_BYTES + idx * (uint64_t)r->stride +
                       (uint64_t)TS_QUEUE_SLOT_HDR;
-  if (sv == ts_seq_free(pos))
+  if (sv == ts_seq_reserved(pos)) {
+    uint64_t enq = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(ts_q_enq_ptr(s)))
+                       .load(std::memory_order_acquire);
+    if (enq <= pos) pyl_error(vm, EXC_VALUE, "invalid or already-finished queue token");
     return pyl_new_shared_byte_view(vm, MSELF, byte_off, r->slot_size, 0);
+  }
   if (sv == ts_seq_ready(pos)) {
+    uint64_t deq = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(ts_q_deq_ptr(s)))
+                       .load(std::memory_order_acquire);
+    if (deq <= pos) pyl_error(vm, EXC_VALUE, "invalid or already-finished queue token");
     uint32_t len = *reinterpret_cast<uint32_t*>(slot + 8);
     if (len > r->slot_size) len = r->slot_size;
     return pyl_new_shared_byte_view(vm, MSELF, byte_off, len, 1);

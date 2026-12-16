@@ -731,7 +731,7 @@ static void inplace_dict_ior(VM& vm, Value a, Value b) {
       Value v;
       if (!dict_get(vm, (Dict*)v_ptr(B()), k, &v)) continue;  // 键 hash/eq 可能搬迁两端
       pv.rebind(v);
-      dict_set(vm, D(), vm.co->roots[ig.pelem], pv.get());
+      dict_set(vm, D(), ig.pelem.get(), pv.get());
     }
     return;
   }

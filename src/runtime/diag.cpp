@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <mutex>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -30,10 +31,16 @@ LPTOP_LEVEL_EXCEPTION_FILTER g_prev_filter = nullptr;
 char g_dump_path[1024];
 bool g_dump_full = false;
 std::once_flag g_install_once;  // 并发调用只安装一次；后到者等待初始化完成
+// 安装期预加载的系统 dbghelp 函数指针：过滤器内不得再 LoadLibrary（loader lock/劫持/竞态）。
+MiniDumpWriteDumpFn g_minidump_write = nullptr;
+// 多线程同时崩溃时只允许一个线程写同一路径转储。
+std::atomic_flag g_dump_busy = ATOMIC_FLAG_INIT;
 
 bool env_truthy(const char* v) { return v && *v && !(v[0] == '0' && v[1] == '\0'); }
 
 LONG WINAPI crash_dump_filter(EXCEPTION_POINTERS* ep) {
+  if (g_dump_busy.test_and_set(std::memory_order_acquire))
+    return g_prev_filter ? g_prev_filter(ep) : EXCEPTION_CONTINUE_SEARCH;
   uintptr_t base = 0;
   HMODULE mod = nullptr;
   if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -46,28 +53,26 @@ LONG WINAPI crash_dump_filter(EXCEPTION_POINTERS* ep) {
           (unsigned long)GetCurrentThreadId(),
           (unsigned long)ep->ExceptionRecord->ExceptionCode,
           (unsigned long long)(base ? addr - base : addr));
-  // 动态载入 dbghelp：不引入链接依赖（静态库/嵌入分发包无需 -ldbghelp）
   bool written = false;
   HANDLE f = CreateFileA(g_dump_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                          FILE_ATTRIBUTE_NORMAL, nullptr);
   if (f != INVALID_HANDLE_VALUE) {
-    if (HMODULE dbg = LoadLibraryA("dbghelp.dll")) {
-      auto fn = (MiniDumpWriteDumpFn)(void*)GetProcAddress(dbg, "MiniDumpWriteDump");
-      if (fn) {
-        MINIDUMP_EXCEPTION_INFORMATION ei{};
-        ei.ThreadId = GetCurrentThreadId();
-        ei.ExceptionPointers = ep;
-        ei.ClientPointers = FALSE;
-        MINIDUMP_TYPE type =
-            (MINIDUMP_TYPE)(MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpWithHandleData);
-        if (g_dump_full) type = (MINIDUMP_TYPE)(type | MiniDumpWithFullMemory);
-        written = fn(GetCurrentProcess(), GetCurrentProcessId(), f, type, &ei, nullptr, nullptr) != 0;
-      }
+    if (g_minidump_write) {
+      MINIDUMP_EXCEPTION_INFORMATION ei{};
+      ei.ThreadId = GetCurrentThreadId();
+      ei.ExceptionPointers = ep;
+      ei.ClientPointers = FALSE;
+      MINIDUMP_TYPE type =
+          (MINIDUMP_TYPE)(MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpWithHandleData);
+      if (g_dump_full) type = (MINIDUMP_TYPE)(type | MiniDumpWithFullMemory);
+      written = g_minidump_write(GetCurrentProcess(), GetCurrentProcessId(), f, type, &ei,
+                                 nullptr, nullptr) != 0;
     }
     CloseHandle(f);
   }
   fprintf(stderr, "[crash-dump] dump %s: %s\n", written ? "written" : "failed", g_dump_path);
   fflush(stderr);
+  g_dump_busy.clear(std::memory_order_release);
   // 保持既有文本法证的输出/返回码不变
   return g_prev_filter ? g_prev_filter(ep) : EXCEPTION_CONTINUE_SEARCH;
 }
@@ -88,6 +93,16 @@ void pyl_install_crash_dump(const char* tag) {
     else
       snprintf(g_dump_path, sizeof g_dump_path, "%s", v);  // 显式路径（ASCII；ANSI API）
     g_dump_full = env_truthy(getenv("PYLUA_CRASH_DUMP_FULL"));
+    // 仅在 System32 搜索路径预加载 dbghelp，防止应用目录同名 DLL 劫持与崩溃处理中
+    // 首次加载的 loader lock 死锁/竞态（H26）。
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800u
+#endif
+    HMODULE dbg = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (dbg) {
+      g_minidump_write = (MiniDumpWriteDumpFn)(void*)GetProcAddress(dbg, "MiniDumpWriteDump");
+      if (!g_minidump_write) FreeLibrary(dbg);  // 无函数指针时不必保留模块
+    }
     g_prev_filter = SetUnhandledExceptionFilter(crash_dump_filter);
   });
 #else

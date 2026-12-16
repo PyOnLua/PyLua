@@ -2093,21 +2093,23 @@ struct Rooted {
   T operator->() const { return get(); }
   void rebind(T o2) { obj = o2; co->roots[slot] = v_ptrv(o2); }  // 换持（旧值交 GC）
 };
-// 迭代器+当前元素双根（元素 pin 咽喉点化后保留为纵深防御）：next 命中即刷新元素槽
+// 迭代器+当前元素双根（元素 pin 咽喉点化后保留为纵深防御）：next 命中即刷新元素槽。
+// 两个 PinGuard 成员各自缓存构造期协程，跨协程切换不污染新协程根槽；第二个 pin OOM 时
+// 已构造成员自动析构回收根槽（H14）。
 struct IterGuard {
-  VM& vm; Value it; uint32_t pit, pelem;
+  VM& vm;
+  PinGuard pit, pelem;
   IterGuard(VM& vm_, Value src)
-      : vm(vm_), it(pyl_getiter(vm_, src)),
-        pit(gc_pin(vm_, it)), pelem(gc_pin(vm_, VAL_NONE)) {}
-  ~IterGuard() { gc_unpin(vm, pelem); gc_unpin(vm, pit); }
+      : vm(vm_), pit(vm_, pyl_getiter(vm_, src)), pelem(vm_, VAL_NONE) {}
   IterGuard(const IterGuard&) = delete;
   IterGuard& operator=(const IterGuard&) = delete;
   bool next(Value* out) {
-    if (!pyl_iternext(vm, vm.co->roots[pit], out)) return false;  // 迭代器可能被搬迁：从根槽重取
-    vm.co->roots[pelem] = *out;
+    Value iv = pit.get();  // 迭代器可能被搬迁：从根槽重取（创建期协程）
+    if (!pyl_iternext(vm, iv, out)) return false;
+    pelem.rebind(*out);  // 当前元素刷新到创建期协程根槽
     return true;
   }
-  void rebind(Value v) { vm.co->roots[pelem] = v; }
+  void rebind(Value v) { pelem.rebind(v); }
 };
 // StrBuf 登记守卫：根治"多路径出口漏摘登记"（死栈帧滞留活动链 → 后续cleanup 对其 free_buf = SEGV）。
 struct SbGuard {

@@ -115,6 +115,21 @@ static List* cs_as_node(VM& vm, Value v) {
   return nullptr;
 }
 
+// node 是否仍挂在 store 的 LRU 链表上（重入清空/篡改链表后防止越界/错链摘除；H27）。
+static bool cs_node_in_store(List* st, List* node) {
+  if (!st || !node || st->size != CS_NFIELDS) return false;
+  Value cur = st->items[CS_HEAD];
+  uint32_t guard = 0;
+  while (!v_is_none(cur)) {
+    if (!cs_is_node_val(cur)) return false;
+    List* n = (List*)v_ptr(cur);
+    if (n == node) return true;
+    cur = n->items[ND_NEXT];
+    if (++guard > 0x3FFFFFFFu) return false;
+  }
+  return false;
+}
+
 static int64_t cs_int_field(VM& vm, List* l, int idx) {
   int64_t iv = 0;
   if (!v_as_int64(vm, l->items[idx], &iv))
@@ -146,10 +161,10 @@ static bool cs_ttl_of(VM& vm, List* st, double* out) {
 static Value cs_miss(VM& vm) { return v_ptrv(pyl_rstr(vm, RID_CS_MISS)); }
 
 static void cs_inc(VM& vm, RootScope& rs, RootScope::Slot s_store, int field) {
-  List* st = (List*)v_ptr(rs.get(s_store));
+  List* st = cs_as_store(vm, rs.get(s_store), "cachestore");
   int64_t n = cs_int_field(vm, st, field);
   Value nv = pyl_int(vm, n + 1);
-  st = (List*)v_ptr(rs.get(s_store));
+  st = cs_as_store(vm, rs.get(s_store), "cachestore");  // 重取并重新校验 store 结构（H27）
   cs_set(vm, st, (uint32_t)field, nv);
 }
 
@@ -195,19 +210,20 @@ static void cs_touch(VM& vm, List* st, List* node) {
 // 摘链并删除单个键（node[0] 为键）。调用方保证 node 已从链上摘下或由本函数摘。
 static void cs_drop_node(VM& vm, RootScope& rs, RootScope::Slot s_store,
                          RootScope::Slot s_node, RootScope::Slot s_tmpkey) {
-  List* st = (List*)v_ptr(rs.get(s_store));
+  List* st = cs_as_store(vm, rs.get(s_store), "get");
   List* node = cs_as_node(vm, rs.get(s_node));
-  if (!node) return;
+  if (!node || !cs_node_in_store(st, node)) return;
   rs.set(s_tmpkey, node->items[ND_KEY]);
   // 先完成只可能重入/抛错的 map 删除；成功后再摘链（摘链只做立即数写，不回调）。
   // 反过来先摘链再 dict_del，会让 key 的 __hash__/__eq__ 观察到 map 有、链表无的状态。
   Value mapv = st->items[CS_MAP];
   if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT)
     dict_del(vm, (Dict*)v_ptr(mapv), rs.get(s_tmpkey));
-  st = (List*)v_ptr(rs.get(s_store));
+  // dict_del 的 __hash__/__eq__ 可重入清空/篡改 store 列表：重取并重新校验（H27）。
+  st = cs_as_store(vm, rs.get(s_store), "get");
   node = cs_as_node(vm, rs.get(s_node));
-  if (node) cs_unlink(vm, st, node);
-  st = (List*)v_ptr(rs.get(s_store));
+  if (node && cs_node_in_store(st, node)) cs_unlink(vm, st, node);
+  st = cs_as_store(vm, rs.get(s_store), "get");
   cs_set(vm, st, CS_SCAN, pyl_int(vm, 0));
 }
 
@@ -387,7 +403,7 @@ static Value cs_put(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       dict_del(vm, (Dict*)v_ptr(mapv), lpkey.get());
     st = cs_as_store(vm, rs.get(s_store), "put");
     victim = cs_as_node(vm, rs.get(s_tmp));
-    if (victim) cs_unlink(vm, st, victim);
+    if (victim && cs_node_in_store(st, victim)) cs_unlink(vm, st, victim);
     st = cs_as_store(vm, rs.get(s_store), "put");
     cs_set(vm, st, CS_SCAN, pyl_int(vm, 0));
     if (++guard > 0x3FFFFFFFu) break;
@@ -449,7 +465,7 @@ static Value cs_evict(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     dict_del(vm, (Dict*)v_ptr(mapv), rs.get(s_key));
   st = cs_as_store(vm, rs.get(s_store), "evict");
   node = cs_as_node(vm, rs.get(s_node));
-  if (node) cs_unlink(vm, st, node);
+  if (node && cs_node_in_store(st, node)) cs_unlink(vm, st, node);
   st = cs_as_store(vm, rs.get(s_store), "evict");
   cs_set(vm, st, CS_SCAN, pyl_int(vm, 0));
   return VAL_TRUE;

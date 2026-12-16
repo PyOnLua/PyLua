@@ -312,19 +312,37 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
     VM* vm = nullptr;
     Module* m = nullptr;
     Str* name = nullptr;
-    Module* parent = nullptr;
+    RootScope* rs = nullptr;
+    RootScope::Slot parent_slot{0};
+    bool has_parent = false;
     Str* pseg = nullptr;
     ~StdModRollback() {
       if (!vm || !m) return;
-      Value cur;
-      if (name && dict_get_str(*vm, vm->modules, name, &cur) &&
-          v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
-        dict_del_str(*vm, vm->modules, name);
-      if (parent && pseg && dict_get_str(*vm, parent->globals, pseg, &cur) &&
-          v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
-        dict_del_str(*vm, parent->globals, pseg);
+      // 析构可能在异常展开期运行：清理失败/重入抛错不得逸出（否则 std::terminate）。
+      try {
+        Value cur;
+        if (name && dict_get_str(*vm, vm->modules, name, &cur) &&
+            v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
+          dict_del_str(*vm, vm->modules, name);
+        if (rs && has_parent && pseg) {
+          // parent 从根槽每次重取（GC 搬迁/回收后裸指针可能失效；H25）。
+          Value pv = rs->get(parent_slot);
+          if (v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE) {
+            Module* parent = (Module*)v_ptr(pv);
+            if (dict_get_str(*vm, parent->globals, pseg, &cur) &&
+                v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
+              dict_del_str(*vm, parent->globals, pseg);
+          }
+        }
+      } catch (...) {
+      }
     }
-  } mod_rb{&vm, m, m->name, nullptr, nullptr};
+  };
+  StdModRollback mod_rb;
+  mod_rb.vm = &vm;
+  mod_rb.m = m;
+  mod_rb.name = m->name;
+  mod_rb.rs = &scope;
   CxxGuard<StdModRollback> gmod(vm, &mod_rb);
   {  // 父包挂接：a.b 加载后包 a 获得属性 b（与 import.cpp exec_module_proto 同型）
     std::string full(name);
@@ -341,9 +359,10 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
         Str* ps = pyl_str_c(vm, seg.c_str());
         if (ps) {
           scope.pin(v_ptrv(ps));
-          mod_rb.parent = (Module*)v_ptr(pv);
+          mod_rb.parent_slot = scope.slot(pv);
+          mod_rb.has_parent = true;
           mod_rb.pseg = ps;
-          pyl_setattr(vm, pv, ps, v_ptrv(m));
+          pyl_setattr(vm, scope.get(mod_rb.parent_slot), ps, v_ptrv(m));
         }
       }
     }
