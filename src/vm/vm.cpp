@@ -73,10 +73,26 @@ static inline void gc_safepoint_blocked(VM& vm) { gc_safepoint(vm); }
 // poll 步进，大步长载荷分配（如 1MB bytearray 循环）会把周期拖长成数倍内存尖峰。
 static inline bool gc_backedge_due(VM& vm) {
   GC& g = vm.gc;
+  // Ctrl+C：信号处理器只置位，回边是紧循环里唯一稳定到达的安全点（审计-16 H6）。
+  if (__builtin_expect(mm::InterruptSource::peek(), 0)) return true;
   if (__builtin_expect(g.phase != GCS_PAUSE, 0)) return true;
   if (__builtin_expect(g.oom_pending || g.stress, 0)) return true;
   if (g.heap && g.heap->young_used() > g.minor_threshold) return true;
   if (g.payload_trigger && g.payload_bytes > g.payload_trigger) return true;
+  // 老年代软上限/增长与 major 周期下限：循环直分配老年代大对象时回边必须能触发
+  // major，不能只靠分配 handler 尾 safepoint（存在无尾 safepoint 的慢路径；审计-16 H7）。
+  if (g.heap) {
+    const size_t old_real = g.heap->old_bytes();
+    if (g.old_limit_bytes && g.old_limit_armed &&
+        (g.old_bytes >= g.old_limit_bytes || old_real >= g.old_limit_bytes))
+      return true;
+    if (g.major_min_minors && g.minor_since_major >= g.major_min_minors &&
+        (g.old_bytes >= g.major_min_bytes || old_real >= g.major_min_bytes))
+      return true;
+    const size_t cur = g.heap->young_used() + old_real + g.payload_bytes;
+    const size_t live = g.live_bytes_last_major + g.live_payload_last_major;
+    if (live != 0 && cur > live && (cur - live) > live) return true;
+  }
   return false;
 }
 
@@ -1696,7 +1712,6 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
     for (uint32_t i = 0; i < np; i++) co->stack[fb + i] = co->stack[func_idx + 1 + i];
     firstfree = params;
   }
-  uint32_t ndef = fn->defaults ? fn->defaults->size : 0;
   for (uint32_t i = np; i < params; i++) co->stack[fb + i] = VAL_UNDEF;
   if (p->has_kwargs) {
     co->stack[fb + firstfree] = v_ptrv(pyl_new_dict(vm));
@@ -1779,52 +1794,89 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, D
     }
   }
   // 必填位置形参缺失须在默认值 thunk 求值前报 TypeError（否则 thunk 以未绑定形参执行，可能抛 NameError）
-  if (ndef > 0 && params > ndef) {
-    const char* rmiss[256] = {};
-    uint32_t rn = 0;
-    for (uint32_t i = 0; i < params - ndef && rn < 256; i++) {
-      if (co->stack[fb + i] != VAL_UNDEF) continue;
-      const char* pname = "?";
-      if (p->param_names && i < p->nparam_names && p->param_names[i]) pname = p->param_names[i]->data;
-      rmiss[rn++] = pname;
-    }
-    if (rn) {
-      char names[480];
-      missing_names(names, sizeof names, rmiss, rn);
-      pyl_error(vm, EXC_TYPE, "%s() missing %u required positional argument%s: %s",
-                p->qualname ? p->qualname->data : (p->name ? p->name->data : "<function>"),
-                rn, rn == 1 ? "" : "s", names);
-    }
-  }
-  // 默认值求值放在 kw 绑定之后：关键字实参覆盖的参数不再多跑默认 thunk，且晚绑定默认可引用按关键字传入的前置形参
-  if (ndef > 0) {
-    for (uint32_t i = np; i < params; i++) {  // nogc: 每轮至多一个缺省值（形参个数为界），求出的值随即写入栈槽
-      if (co->stack[fb + i] != VAL_UNDEF) continue;
-      if (i >= params - ndef) {
-        Value dv = FN()->defaults->items[i - (params - ndef)];  // thunk 搬迁后重取
-        if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)
-          dv = pyl_call(vm, dv, co->stack + fb, i);  // 别名实参：pyl_call_kw delta 校正承接
-        co->stack[fb + i] = dv;  // B 轨：下标写，thunk 重入免疫
+  {
+    Function* fnow = FN();
+    List* defs0 = fnow ? fnow->defaults : nullptr;
+    uint32_t ndef_now0 = defs0 ? defs0->size : 0;
+    uint32_t req = params > ndef_now0 ? params - ndef_now0 : 0;
+    if (req > 0) {
+      const char* rmiss[256] = {};
+      uint32_t rn = 0;
+      for (uint32_t i = 0; i < req && rn < 256; i++) {
+        if (co->stack[fb + i] != VAL_UNDEF) continue;
+        const char* pname = "?";
+        if (p->param_names && i < p->nparam_names && p->param_names[i]) pname = p->param_names[i]->data;
+        rmiss[rn++] = pname;
+      }
+      if (rn) {
+        char names[480];
+        missing_names(names, sizeof names, rmiss, rn);
+        pyl_error(vm, EXC_TYPE, "%s() missing %u required positional argument%s: %s",
+                  p->qualname ? p->qualname->data : (p->name ? p->name->data : "<function>"),
+                  rn, rn == 1 ? "" : "s", names);
       }
     }
   }
-  Function* fnkw = FN();  // 位置默认 thunk 之后重取（函数对象可搬）
-  if (nkw > 0 && fnkw->kw_defaults && fnkw->kw_defaults->size > 0) {
+  // 必填关键字-only 形参缺失也须在 kw 默认值 thunk 求值前报（thunk 不得以未绑定槽执行）。
+  if (nkw > 0) {
+    Function* fnow = FN();
+    List* kd = fnow ? fnow->kw_defaults : nullptr;
+    int64_t m = 0;
     uint32_t kwmask = 0;
-    int64_t m;
-    if (v_as_int64(vm, fnkw->kw_defaults->items[0], &m)) kwmask = (uint32_t)m;
-    uint32_t dpos = 1;
-    for (uint32_t j = 0; j < nkw; j++) {  // nogc: 每轮至多一个缺省值（形参个数为界），求出的值随即写入栈槽
-      if (j < 32 && ((kwmask >> j) & 1u)) {
-        if (co->stack[fb + firstfree + j] == VAL_UNDEF) {
-          Value dv = dpos < FN()->kw_defaults->size ? FN()->kw_defaults->items[dpos] : VAL_NONE;
-          if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)
-            dv = pyl_call(vm, dv, co->stack + fb, params);  // 前缀 = 全部位置形参（已绑定）
-          co->stack[fb + firstfree + j] = dv;  // B 轨：下标写
-        }
-        dpos++;
-      }
+    if (kd && kd->size > 0 && v_as_int64(vm, kd->items[0], &m)) kwmask = (uint32_t)m;
+    const char* kmiss[256] = {};
+    uint32_t kn = 0;
+    for (uint32_t j = 0; j < nkw && kn < 256; j++) {
+      if (co->stack[fb + firstfree + j] != VAL_UNDEF) continue;
+      if (j < 32 && ((kwmask >> j) & 1u)) continue;
+      const char* kname = "?";
+      if (p->kwonly_names && j < p->nkwonly && p->kwonly_names[j])
+        kname = p->kwonly_names[j]->data;
+      kmiss[kn++] = kname;
     }
+    if (kn) {
+      char names[480];
+      missing_names(names, sizeof names, kmiss, kn);
+      pyl_error(vm, EXC_TYPE, "%s() missing %u required keyword-only argument%s: %s",
+                p->qualname ? p->qualname->data : (p->name ? p->name->data : "<function>"),
+                kn, kn == 1 ? "" : "s", names);
+    }
+  }
+  // 默认值求值放在 kw 绑定之后：关键字实参覆盖的参数不再多跑默认 thunk，且晚绑定默认可引用按关键字传入的前置形参。
+  // 每轮重取函数当前 defaults/kw_defaults 指针与长度：thunk 可重入改函数属性/触发搬迁，
+  // 缓存的 ndef/列表指针下一轮可能空解引用或越界（审计-16 H8）。
+  for (uint32_t i = np; i < params; i++) {
+    if (co->stack[fb + i] != VAL_UNDEF) continue;
+    Function* fnow = FN();
+    List* defs = fnow ? fnow->defaults : nullptr;
+    if (!defs) continue;
+    uint32_t ndef_now = defs->size;
+    if (ndef_now == 0) continue;
+    uint32_t start = ndef_now >= params ? 0 : params - ndef_now;
+    if (i < start) continue;
+    uint32_t di = i - start;
+    if (di >= ndef_now) continue;
+    Value dv = defs->items[di];
+    if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)
+      dv = pyl_call(vm, dv, co->stack + fb, i);  // 别名实参：pyl_call_kw delta 校正承接
+    co->stack[fb + i] = dv;  // B 轨：下标写，thunk 重入免疫
+  }
+  for (uint32_t j = 0; j < nkw; j++) {  // 每轮重取 kw_defaults 并防 thunk 改属性后越界
+    Function* fnk = FN();
+    List* kd = fnk ? fnk->kw_defaults : nullptr;
+    if (!kd || kd->size == 0) break;
+    int64_t m = 0;
+    if (!v_as_int64(vm, kd->items[0], &m)) continue;
+    uint32_t kwmask = (uint32_t)m;
+    if (!(j < 32 && ((kwmask >> j) & 1u))) continue;
+    if (co->stack[fb + firstfree + j] != VAL_UNDEF) continue;
+    uint32_t dpos = 1;
+    for (uint32_t q = 0; q < j && q < 32; q++)
+      if ((kwmask >> q) & 1u) dpos++;
+    Value dv = dpos < kd->size ? kd->items[dpos] : VAL_NONE;
+    if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)
+      dv = pyl_call(vm, dv, co->stack + fb, params);  // 前缀 = 全部位置形参（已绑定）
+    co->stack[fb + firstfree + j] = dv;  // B 轨：下标写
   }
   // 必填实参复查（kw 匹配之后——纯 kw 调用的 x 等在此已填；哨兵 VAL_UNDEF = 必填，VAL_NONE 是合法默认值 None）。
   {

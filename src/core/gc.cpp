@@ -1599,7 +1599,7 @@ static Value gc_make_exception(void* user, mm::ExceptionKind kind, const char* m
       case mm::ExceptionKind::TypeError: ek = EXC_TYPE; break;
       case mm::ExceptionKind::ValueError: ek = EXC_VALUE; break;
       case mm::ExceptionKind::MemoryError: ek = EXC_MEMORY; break;
-      case mm::ExceptionKind::KeyboardInterrupt: ek = EXC_INTERRUPT; break;
+      case mm::ExceptionKind::KeyboardInterrupt: ek = EXC_KEYBOARDINT; break;
       case mm::ExceptionKind::SystemExit: ek = EXC_SYSTEMEXIT; break;
       case mm::ExceptionKind::AttributeError: ek = EXC_ATTRIBUTE; break;
       case mm::ExceptionKind::KeyError: ek = EXC_KEY; break;
@@ -1854,6 +1854,10 @@ static size_t gc_major_budget(const GC& g) {
 void gc_check(VM& vm) {
   gc_assert_allowed(vm, "gc_check");
   GC& g = vm.gc;
+  if (mm::InterruptSource::take()) {
+    if (!g.heap) return;
+    g.heap->raise_keyboard_interrupt();  // 置 pending + 抛 PylThrown（即使 freeze/user_pause 也响应）
+  }
   if (!g.heap || g.freeze || g.user_pause) return;
   if (!g.del_str && !g.oom_pending) g.del_str = pyl_str_c(vm, "__del__");
   mm::Heap& h = *g.heap;
@@ -1958,6 +1962,11 @@ void gc_free_payload(VM& vm, GCObject* o) {
 }
 
 void gc_free_all(VM& vm) {
+  // 老化对象 LIFO 释放：Upvalue/Coroutine/WeakRef 的跨对象链可能指向已先释放的对象，
+  // destroy_all 前先断开 VM 侧链（gc_free_coroutine 遍历 open_upvals、gc_free_weakref
+  // 维护 weak_head）——否则销毁期读写已释放节点 UAF（审计-16 H1）。
+  vm.open_upvals = nullptr;
+  vm.weak_head = nullptr;
   // 先断开所有 MemView 的 owner：销毁顺序不保证 owner 晚于视图，free_payload 解引用
   // 已释放 owner 会 UAF（旧 gc_free_all 的 pass0 同型）。
   if (vm.gc.heap) {
@@ -1982,8 +1991,10 @@ void gc_revive_interned_str(VM& vm, Str* s) {
   if (vm.gc.heap) vm.gc.heap->revive_in_sweep(reinterpret_cast<GCObject*>(s));
 }
 
-void gc_barrier_slow(VM& vm, GCObject* holder, GCObject*) {
-  if (vm.gc.heap) vm.gc.heap->write_barrier_holder(holder);
+void gc_barrier_slow(VM& vm, GCObject* holder, GCObject* child) {
+  if (!vm.gc.heap) return;
+  if (child) vm.gc.heap->write_barrier_value(holder, v_ptrv(child));
+  else vm.gc.heap->write_barrier_holder(holder);
 }
 
 // v5 插件 barrier 槽：插件把脚本值写入 self 后调用。增量 major 标记期把新值置灰；

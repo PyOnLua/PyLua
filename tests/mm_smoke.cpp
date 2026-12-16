@@ -1032,6 +1032,91 @@ int main() {
     std::printf("audit16 collection-end hook order ok\n");
   }
 
+  // 32) 审核-16 H2：增量 major 活跃期间 collect_full 不得静默空操作（先收口再整轮回收）。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 4;
+    cfg.max_blocks = 64;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    Root<Box> r(heap, static_cast<Box*>(v_ptr(make_box(heap, VAL_NONE))));
+    heap.start_major(false);
+    (void)heap.major_step(SIZE_MAX);  // Propagate → MajorAtomic
+    assert(heap.phase() == Heap::Phase::MajorAtomic);
+    assert(heap.stats().major_count == 0);
+    heap.collect_full();
+    assert(heap.phase() == Heap::Phase::Idle);
+    assert(heap.stats().major_count == 2);  // 收口在飞周期 + 新一轮完整回收
+    assert(v_is_ptr(r.value()));
+    std::printf("audit16 collect_full active major ok\n");
+  }
+
+  // 33) 审核-16 H3：no_move minor 不得把死对象所在 Line 标 LIVE（洞可复用/块不误判满）。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 1;
+    cfg.max_blocks = 4;
+    cfg.conservative_stack = false;
+    cfg.large_object_threshold = kMaxSmallObjectBytes;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    // 同块满铺：1024 + 30000 + 1744 = 32768；一死一活，死对象覆盖 [8..242] 行。
+    Box* dead = static_cast<Box*>(heap.allocate(1, 30000));
+    dead->child = VAL_NONE;
+    Box* live = static_cast<Box*>(heap.allocate(1, 1744));
+    live->child = VAL_NONE;
+    Root<Box> r(heap, live);
+    heap.collect_minor(false, true);  // no_move
+    assert(heap.stats().blocks_full == 0);
+    assert(heap.stats().blocks_recyclable >= 1);
+    std::printf("audit16 no_move line marks ok\n");
+  }
+
+  // 34) 审核-16 H4：conservative_stack=false 但注册了 conservative_ranges_ 仍须建老年代索引。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 2;
+    cfg.max_blocks = 16;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    Box* old = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
+    old->child = VAL_NONE;
+    Value slot = v_ptrv(old);  // 仅经注册区间可见（栈扫描关闭、无精确根）
+    heap.add_conservative_range(&slot, &slot + 1);
+    const size_t before = heap.stats().old_bytes;
+    assert(before >= sizeof(Box));
+    heap.collect_full();
+    assert(heap.stats().old_bytes >= before);  // 旧实现索引未建 → 老对象被误收
+    (void)slot;
+    std::printf("audit16 conservative range index ok\n");
+  }
+
+  // 35) 审核-16 H5：write_barrier_holder 在增量 major 把已黑 holder 退灰重扫子图。
+  {
+    HeapConfig cfg;
+    cfg.initial_blocks = 4;
+    cfg.max_blocks = 32;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    heap.register_type(1, td);
+    Box* holder = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
+    holder->child = VAL_NONE;
+    Root<Box> r(heap, holder);
+    heap.start_major(false);
+    (void)heap.major_step(SIZE_MAX);  // holder 已黑，进入 MajorAtomic
+    assert(heap.phase() == Heap::Phase::MajorAtomic);
+    assert(heap.is_marked_major(reinterpret_cast<GCObject*>(holder)));
+    Box* child = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
+    child->child = VAL_NONE;
+    holder->child = v_ptrv(child);  // 绕过写屏障直接改写字段
+    heap.write_barrier_holder(reinterpret_cast<GCObject*>(holder));
+    while (heap.phase() != Heap::Phase::Idle) (void)heap.major_step(SIZE_MAX);
+    assert(heap.stats().old_bytes >= 2 * sizeof(Box));  // child 被重扫保活
+    std::printf("audit16 holder barrier ok\n");
+  }
+
   std::printf("mm smoke: all ok\n");
   return 0;
 }

@@ -136,6 +136,9 @@ struct FnState {
   std::vector<TryGen> tryb;
   // 同一 try 语句被跳转内联切开的多个保护区间共享 handler/hend：每个组存 TryGen 下标。
   std::vector<std::vector<size_t>> try_groups;
+  // 当前发射点语义上仍处于保护中的 try 组栈（外→内）：跳转内联收尾链前统一关闭、
+  // 发完整链后按外→内重开，避免收尾体落进内层 try/except（审计-16 H9）。
+  std::vector<size_t> active_try_groups;
   std::vector<Value> k;
   std::vector<Proto*> protos;
   std::vector<UpvalGen> upvals;   // env 固定 0 号
@@ -2792,6 +2795,11 @@ struct Codegen {
     if (n->kind == NK_Yield && n->op == 2) return true;
     if (n->kind == NK_CompFor && n->async_stmt) return true;
     if (n->kind == NK_Def || n->kind == NK_Class || n->kind == NK_Lambda) return false;
+    if (n->kind == NK_FStr) {  // f-string 子表达式在 fparts 中：解析后逐项递归（审计-16 H10）
+      bool fb = false;
+      for_each_fstr_sub(n, [&](Node* sub) { if (compr_has_async(sub, depth + 1)) fb = true; });
+      return fb;
+    }
     if (compr_has_async(n->a, depth + 1) || compr_has_async(n->b, depth + 1) ||
         compr_has_async(n->c, depth + 1) || compr_has_async(n->d, depth + 1))
       return true;
@@ -3339,6 +3347,17 @@ struct Codegen {
       if (idx < fs->tryb.size() && fs->tryb[idx].end == 0) { fs->tryb[idx].end = fs->here(); return; }
     }
   }
+  void try_group_open(FnState* fs, size_t gid) { fs->active_try_groups.push_back(gid); }
+  void try_group_close_active(FnState* fs, size_t gid) {
+    auto& v = fs->active_try_groups;
+    if (!v.empty() && v.back() == gid) {
+      v.pop_back();
+    } else {
+      for (auto it = v.begin(); it != v.end(); ++it)
+        if (*it == gid) { v.erase(it); break; }
+    }
+    try_group_set_end(fs, gid);
+  }
 
   // 发射一层收尾（finally 体 / 管理器 exit）。
   // reopen_out 非空：保护区不在本层立刻重开（由 emit_finally_chain 在整条链发射完后统一重开），
@@ -3391,16 +3410,41 @@ struct Codegen {
   }
 
   // 跳转路径（return / break / continue）内联收尾链：从下标 from 到链尾，由内向外。
-  // 保护区延迟重开：整条链发射完再统一 reopen（见 emit_finally_layer 注释）。
+  // 每层收尾前关闭当前发射点全部内层保护区（含无 finally 的内层 try/except/with），
+  // 直到并含该层自己的 try_group：收尾体不受被放弃的内层 handler 保护，但外层
+  // 仍活动的 try/except 保护域得以保留（收尾抛错由外层的 finally/except 接手）。
+  // 整条链发完按外→内重开（审计-16 H9）。
   void emit_finally_chain(FnState* fs, size_t from = 0) {
     if (from >= fs->finallies.size()) return;
+    std::vector<std::pair<size_t, uint8_t>> closed;
     size_t n = fs->finallies.size();
-    std::vector<std::pair<size_t, uint8_t>> reopen;
     for (size_t i = n; i-- > from;) {
-      emit_finally_layer(fs, i, true, &reopen);
+      const int base = fs->finallies[i].try_group;
+      auto& act = fs->active_try_groups;
+      if (base >= 0) {
+        const size_t bidx = (size_t)base;
+        size_t pos = act.size();
+        for (size_t k = act.size(); k-- > 0;)
+          if (act[k] == bidx) { pos = k; break; }
+        if (pos < act.size()) {
+          while (act.size() > pos) {
+            size_t gid = act.back();
+            act.pop_back();
+            uint8_t d = 0;
+            if (try_group_close(fs, gid, &d)) closed.push_back({gid, d});
+          }
+        } else {
+          uint8_t d = 0;
+          if (try_group_close(fs, bidx, &d)) closed.push_back({bidx, d});
+        }
+      }
+      emit_finally_layer(fs, i, false, nullptr);
       if (err.msg.size()) return;
     }
-    for (const auto& r : reopen) try_group_reopen(fs, r.first, r.second);
+    for (size_t k = closed.size(); k-- > 0;) {
+      try_group_reopen(fs, closed[k].first, closed[k].second);
+      fs->active_try_groups.push_back(closed[k].first);
+    }
   }
   // 当前最内层循环开始以来压入的层 = 链尾连续一段（loop_depth 等于当前循环深度）
   static size_t loop_finally_from(FnState* fs) {
@@ -4307,6 +4351,7 @@ struct Codegen {
     bool has_finally = n->b != nullptr;
     fs->try_depth++;
     size_t body_gid = try_group_new(fs, fs->here(), depth);
+    try_group_open(fs, body_gid);
     if (has_finally) {
       fs->finallies.push_back(
           {n->b, -1, false, (int)fs->loops.size(), (int)body_gid});  // try 体/子句编译期内联可见
@@ -4315,7 +4360,7 @@ struct Codegen {
       stmt(fs, s);
       if (err.msg.size()) return;
     }
-    try_group_set_end(fs, body_gid);
+    try_group_close_active(fs, body_gid);
     uint32_t j_after = fs->emit(mk_iJ(OP_JMP, 0));
     uint32_t handler = fs->here();
     try_group_set_handler(fs, body_gid, handler);
@@ -4324,6 +4369,7 @@ struct Codegen {
     size_t outer_gid = 0;
     if (has_finally) {
       outer_gid = try_group_new(fs, handler, depth);
+      try_group_open(fs, outer_gid);
       fs->finallies.back().try_group = (int)outer_gid;  // 子句内跳转要切外层保护区
     }
     // 依次匹配 handler（临时寄存器从 depth+1 起，异常值常驻 R[depth]）
@@ -4381,7 +4427,7 @@ struct Codegen {
     }
     uint32_t common_exit = fs->here();  // except 子句完成 + else 完成 + 正常路径的公共汇合点
     if (has_finally) {
-      try_group_set_end(fs, outer_gid);       // 外层保护域：handler + else（不含收尾本身）
+      try_group_close_active(fs, outer_gid);  // 外层保护域：handler + else（不含收尾本身）
       emit_finally_last(fs);                  // 正常/子句完成：执行一次
       if (err.msg.size()) return;
       uint32_t j_end = fs->emit(mk_iJ(OP_JMP, 0));
@@ -4438,6 +4484,7 @@ struct Codegen {
     if (fs->nregs < depth + 1) fs->nregs = depth + 1;
     // body（或嵌套的内层管理器）在本管理器 try 区内
     size_t gid = try_group_new(fs, fs->here(), depth);
+    try_group_open(fs, gid);
     fs->finallies.back().try_group = (int)gid;
     if (idx + 1 < n->kids.size()) {
       with_item(fs, n, idx + 1, is_async);
@@ -4449,7 +4496,7 @@ struct Codegen {
         fs->nregs = depth + 1;
       }
     }
-    try_group_set_end(fs, gid);
+    try_group_close_active(fs, gid);
     uint32_t j_after = fs->emit(mk_iJ(OP_JMP, 0));
     uint32_t handler = fs->here();
     try_group_set_handler(fs, gid, handler);

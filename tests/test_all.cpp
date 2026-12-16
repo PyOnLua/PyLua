@@ -3719,6 +3719,156 @@ static void test_audit16_critical() {
   mark("[audit16-crit] done\n");
 }
 
+// 审核-16 High H1/H6/H7/H8/H9/H10：销毁期链清理、SIGINT 紧循环、回边老年代限、
+// default thunk 重入安全、内联 finally/with 不进内层 except、f-string await 推导式。
+static void test_audit16_high() {
+  mark("[audit16-high] enter\n");
+  {
+    // H1：销毁时存在挂起生成器的 open upvalue + weakref 链，gc_free_all 先断链后释放。
+    VM* vmp = vm_create();
+    VM& vm = *vmp;
+    const char* src =
+        "import weakref\n"
+        "def _g16():\n"
+        "    x = 1\n"
+        "    def inner():\n"
+        "        return x\n"
+        "    yield inner\n"
+        "g16 = _g16()\n"
+        "keep16 = next(g16)\n"
+        "class _W16: pass\n"
+        "ws16 = [weakref.ref(_W16()) for _ in range(4)]\n";
+    CHECK(pyl_run_source(vm, src, (uint32_t)strlen(src), "<h1destroy>") == 0);
+    vm_destroy(vmp);  // 旧实现此处读写已释放 Upvalue/WeakRef
+  }
+  {
+    // H6：Ctrl+C 信号标志在紧循环回边可打断并在脚本层捕获。
+    pylua::Engine eng;
+    eng.def_native("arm_intr16", [](VM&, uint32_t, int, Dict*) -> Value {
+      pyl::mm::InterruptSource::request();
+      return VAL_NONE;
+    });
+    CHECK(eng.run_source(
+              "def spin16():\n"
+              "    try:\n"
+              "        arm_intr16()\n"
+              "        while True:\n"
+              "            pass\n"
+              "    except KeyboardInterrupt:\n"
+              "        return 17\n"
+              "    return 0\n") == 0);
+    CHECK(eng.call<int>("spin16") == 17);
+  }
+  {
+    // H7：循环内经 OP_MUL 直分配老年代大字符串，回边须响应 old_limit（不能等硬 OOM）。
+    pylua::Engine eng;
+    VM& vm = eng.raw();
+    CHECK(eng.run_source(
+              "def alloc_loop16():\n"
+              "    total = 0\n"
+              "    for i in range(64):\n"
+              "        s = 'x' * 100000\n"
+              "        total += len(s)\n"
+              "    return total\n") == 0);
+    const uint32_t hits0 = vm.gc.old_limit_hits;
+    const uint32_t major0 = vm.gc.major_count;
+    pyl_gc_set_old_limit(vm, 512u * 1024u);
+    CHECK(eng.call<int>("alloc_loop16") == 6400000);
+    CHECK(vm.gc.old_limit_hits > hits0 || vm.gc.major_count > major0);
+    pyl_gc_set_old_limit(vm, 0);
+  }
+  {
+    // H8：default thunk 重入修改 defaults；必填位置 kw-only 缺失先报且不执行 thunk。
+    pylua::Engine eng;
+    eng.def_native("clear_defaults16", [](VM& vm, uint32_t ab, int nargs, Dict*) -> Value {
+      if (nargs >= 1) {
+        Value v = vm.co->stack[ab];
+        if (v_is_ptr(v) && v_ptr(v)->tt == T_FUNCTION)
+          reinterpret_cast<Function*>(v_ptr(v))->defaults = nullptr;
+      }
+      return VAL_NONE;
+    });
+    CHECK(eng.run_source(
+              "side16 = []\n"
+              "def _boom_def16():\n"
+              "    side16.append(1)\n"
+              "    return 9\n"
+              "def _req16(a, b=_boom_def16()):\n"
+              "    return b\n"
+              "def _req_run16():\n"
+              "    try:\n"
+              "        _req16()\n"
+              "    except TypeError:\n"
+              "        return len(side16)\n"
+              "    return -1\n"
+              "def _mut16(a=clear_defaults16(_mut16), b=2):\n"
+              "    return b\n"
+              "def _mut_run16():\n"
+              "    try:\n"
+              "        _mut16()\n"
+              "    except TypeError:\n"
+              "        return 'ok'\n"
+              "    return 'bad'\n") == 0);
+    CHECK(eng.call<int>("_req_run16") == 0);
+    CHECK(eng.call<std::string>("_mut_run16") == "ok");
+  }
+  {
+    // H9：外层 finally/__exit__ 抛错不得被内层 try/except 捕获。
+    pylua::Engine eng;
+    CHECK(eng.run_source(
+              "class _M16:\n"
+              "    def __enter__(self):\n"
+              "        return self\n"
+              "    def __exit__(self, a, b, c):\n"
+              "        raise ValueError('mexit')\n"
+              "def _h16t():\n"
+              "    try:\n"
+              "        try:\n"
+              "            return 1\n"
+              "        except BaseException:\n"
+              "            return 2\n"
+              "    finally:\n"
+              "        raise ValueError('fin')\n"
+              "def _h16w():\n"
+              "    try:\n"
+              "        with _M16():\n"
+              "            try:\n"
+              "                return 1\n"
+              "            except BaseException:\n"
+              "                return 2\n"
+              "    finally:\n"
+              "        pass\n"
+              "def _run16h():\n"
+              "    out = []\n"
+              "    try:\n"
+              "        _h16t()\n"
+              "        out.append('no:t')\n"
+              "    except ValueError as e:\n"
+              "        out.append('t:' + str(e))\n"
+              "    try:\n"
+              "        _h16w()\n"
+              "        out.append('no:w')\n"
+              "    except ValueError as e:\n"
+              "        out.append('w:' + str(e))\n"
+              "    return '|'.join(out)\n") == 0);
+    CHECK(eng.call<std::string>("_run16h") == "t:fin|w:mexit");
+  }
+  {
+    // H10：推导式 f-string 子表达式中的 await 须被识别并内联到 async 路径。
+    pylua::Engine eng;
+    CHECK(eng.run_source(
+              "import asyncio\n"
+              "async def _a16():\n"
+              "    return 7\n"
+              "async def _r16():\n"
+              "    return [f\"{await _a16()}\" for _ in range(2)]\n"
+              "def _go16():\n"
+              "    return '|'.join(asyncio.run(_r16()))\n") == 0);
+    CHECK(eng.call<std::string>("_go16") == "7|7");
+  }
+  mark("[audit16-high] done\n");
+}
+
 static void test_cxx_guard_oom_order() {
   mark("[cxxorder] enter\n");
   FailNth fn;
@@ -6157,6 +6307,7 @@ int main(int argc, char** argv) {
     {"host_engine_foreign_exc", test_host_engine_foreign_exc},
     {"host_async_cstr_abi", test_host_async_cstr_abi},
     {"audit16_critical", test_audit16_critical},
+    {"audit16_high", test_audit16_high},
     {"cxx_guard_oom_order", test_cxx_guard_oom_order},
     {"abi_temp_floor", test_abi_temp_floor},
     {"abi_handle_refcount", test_abi_handle_refcount},

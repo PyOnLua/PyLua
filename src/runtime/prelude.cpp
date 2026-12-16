@@ -212,6 +212,7 @@ void rt_run_prelude(VM& vm) {
     {EXC_EOF, "EOFError"},
     {EXC_SYSTEMEXIT, "SystemExit"},
     {EXC_RECURSION, "RecursionError"},  // P0：深度/重入/栈预算守卫
+    {EXC_KEYBOARDINT, "KeyboardInterrupt"},  // SIGINT 安全点（独立于 OSError 族 InterruptedError）
   };
   for (auto& e : EXC_MAP) {
     Value v;

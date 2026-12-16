@@ -638,7 +638,9 @@ void Heap::pin_all_cb(void* ctx, GCObject* obj) {
     obj->marked |= OBJ_PINNED;
     heap->young_.note_pinned();
   }
-  heap->young_.mark_lines(obj);
+  // 不得在此 mark_lines：本轮未标黑的死对象也会被整块标 LIVE，sweep 清 alloc_bit 时
+  // 不清 line_mark，半活块被误判满块、洞永久回收不了（审计-16 H3）。存活对象的行标
+  // 在 ImmixSpace::sweep 的 OBJ_BLACK 分支统一补标。
 }
 
 void Heap::destroy_young_cb(void* ctx, GCObject* obj) {
@@ -792,7 +794,15 @@ void Heap::write_barrier_value(GCObject* holder, Value value) {
 }
 
 void Heap::write_barrier_holder(GCObject* holder) {
-  if (!holder || !hb_is_old(holder)) return;
+  if (!holder) return;
+  // 增量 major：holder 已黑且字段被直接改写 → 强制退灰重扫其子图（非仅记忆集）。
+  // 仅写 holder 场景（旧路径慢屏障）此前漏掉本分支，违反三色不变式（审计-16 H5）。
+  if ((phase_ == Phase::MajorPropagate || phase_ == Phase::MajorAtomic) &&
+      is_marked_major(holder)) {
+    holder->marked = static_cast<uint16_t>((holder->marked & ~OBJ_COLOR_MASK) | OBJ_GRAY);
+    push_or_abort(gray_, holder);
+  }
+  if (!hb_is_old(holder)) return;
   if (holder->marked & OBJ_REMEMBERED) return;
   holder->marked |= OBJ_REMEMBERED;
   push_or_abort(remembered_, holder);
@@ -946,9 +956,11 @@ void Heap::start_major(bool no_move) {
 
 void Heap::atomic_finish() {
   // 原子收尾：重扫精确根 + 保守 C 栈 + 记忆集，排空灰。
-  if (cfg_.conservative_stack) {
+  // 外部注册的保守区间与当前栈扫描共用老年代索引：即使 cfg_.conservative_stack=false，
+  // 只要存在 conservative_ranges_ 也必须先建索引，否则 940-942 的扫描恒 miss（审计-16 H4）。
+  if (cfg_.conservative_stack || !conservative_ranges_.empty()) {
     old_.prepare_conservative_index();
-    conservative_pin_current_stack(*this);
+    if (cfg_.conservative_stack) conservative_pin_current_stack(*this);
   }
   for (const ConservativeRange& r : conservative_ranges_) {
     conservative_pin_range(*this, r.lo, r.hi);
@@ -1036,13 +1048,17 @@ bool Heap::major_step(size_t budget_bytes) {
 }
 
 void Heap::collect_full() {
-  if (in_gc_) return;
   assert_gc_allowed("collect_full");
   if (InterruptSource::take()) raise_keyboard_interrupt();
-
-  if (phase_ == Phase::Idle) start_major();
-  while (major_step(SIZE_MAX)) {
+  // 旧版以 in_gc_ 做入口锁，但增量 major 的 in_gc_ 在 start_major 后一直为 true
+  // 直至清扫完成 → 活跃周期内 collect_full 静默空操作（审计-16 H2）。
+  // STW minor 不可从外部重入；增量 major 则先收口当前周期，再重新起一轮完整回收。
+  if (phase_ == Phase::MinorMark) return;
+  if (phase_ != Phase::Idle) {
+    while (phase_ != Phase::Idle) (void)major_step(SIZE_MAX);
   }
+  if (phase_ == Phase::Idle) start_major();
+  while (phase_ != Phase::Idle) (void)major_step(SIZE_MAX);
 }
 
 // ===========================================================================

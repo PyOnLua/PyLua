@@ -590,6 +590,9 @@ void ImmixSpace::sweep(Heap& heap) {
         // pinned 原地存活（或 OOM 回退保留）。pin 只对本轮有效。
         has_live = true;
         live_bytes_ += obj->size;
+        // 重新标存活对象的 Line 为 LIVE：no_move minor 不再在 pin_all_cb 预标全部对象，
+        // 死对象的 Line 必须保持 FREE 以供 block_has_free_line 识别可复用洞（审计-16 H3）。
+        mark_lines(obj);
         obj->marked &= static_cast<uint16_t>(
             ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_REMEMBERED |
               OBJ_EPOCH_MASK));

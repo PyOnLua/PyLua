@@ -573,6 +573,7 @@ enum ExcKind : uint8_t {
   EXC_EOF,       // EOFError（input() 空读）
   EXC_SYSTEMEXIT, // SystemExit（sys.exit/quit/exit 抛出；顶层转退出码）
   EXC_RECURSION, // RecursionError（P0 调用/重入深度与 C 栈预算守卫）
+  EXC_KEYBOARDINT, // KeyboardInterrupt（SIGINT 安全点/catch；勿与 OSError 族 InterruptedError 混用）
   EXC_KIND_COUNT
 };
 
@@ -1087,6 +1088,8 @@ void  gc_check(VM& vm);
 // 只有"确实可能需要回收"时才跨 TU 调用 gc_check；冻结/关键区直接跳过（恢复后下个 safepoint 补）。
 inline bool gc_due(VM& vm) {
   GC& g = vm.gc;
+  // Ctrl+C 必须能打断紧循环/GC 冻结区：中断标志优先于 freeze/user_pause 门控。
+  if (mm::InterruptSource::peek()) return true;
   if (g.freeze || g.user_pause || !g.heap) return false;
   if (g.heap->major_active()) return true;
   if (g.heap->young_used() > g.minor_threshold) return true;
@@ -1094,12 +1097,13 @@ inline bool gc_due(VM& vm) {
   if (g.young_trigger && g.young_used >= g.young_trigger) return true;
   if (g.payload_bytes > g.payload_trigger) return true;
   if (g.stress || g.oom_pending) return true;
+  const size_t old_real = g.heap->old_bytes();
   if (g.old_limit_bytes && g.old_limit_armed &&
-      (g.old_bytes >= g.old_limit_bytes || g.heap->old_bytes() >= g.old_limit_bytes))
+      (g.old_bytes >= g.old_limit_bytes || old_real >= g.old_limit_bytes))
     return true;
   if (g.heap->has_pending_finalizers() || vm.weak_pending_n || vm.prof) return true;
   if (g.major_min_minors && g.minor_since_major >= g.major_min_minors &&
-      g.old_bytes >= g.major_min_bytes)
+      (g.old_bytes >= g.major_min_bytes || old_real >= g.major_min_bytes))
     return true;
   // major 增长快判（2× 近似；精确 growth_pct 在 gc_check 里按 __int128 复算）。
   // 必须读 Heap 实时字节：g.total_bytes/old_bytes 只在 gc_check 内刷新，作为门控依据
