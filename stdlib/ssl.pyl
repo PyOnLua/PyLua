@@ -14,6 +14,22 @@ PROTOCOL_TLS_CLIENT = 0
 PROTOCOL_TLS_SERVER = 2
 PROTOCOL_SSLv23 = PROTOCOL_TLS
 
+
+def _writable_buffer(buffer, who):
+    try:
+        mv = memoryview(buffer)
+    except TypeError:
+        raise TypeError("%s: a bytes-like object is required, not '%s'" %
+                        (who, type(buffer).__name__))
+    if mv.readonly:
+        raise TypeError('%s: buffer is read-only' % (who,))
+    if mv.format != 'B':
+        try:
+            mv = mv.cast('B')
+        except (TypeError, ValueError):
+            raise TypeError('%s: buffer must be a contiguous bytes-like object' % (who,))
+    return mv
+
 CERT_NONE = 0
 CERT_OPTIONAL = 1
 CERT_REQUIRED = 2
@@ -334,11 +350,16 @@ class SSLSocket(_socket.socket):
             raise SSLError(r[1], _err_text(r, 3) or 'handshake failed')
 
     def read(self, len=1024, buffer=None):
-        r = self._ssl_io(self._sslobj.read, len)
+        mv = None
         if buffer is not None:
+            mv = _writable_buffer(buffer, 'read')
+        r = self._ssl_io(self._sslobj.read, len)
+        if mv is not None:
             data = r
             n = len(data)
-            buffer[:n] = data
+            if n > len(mv):
+                raise ValueError('buffer too small for requested bytes')
+            mv[:n] = data
             return n
         return r
 
@@ -369,20 +390,17 @@ class SSLSocket(_socket.socket):
         return self.read(bufsize)
 
     def recv_into(self, buffer, nbytes=0, flags=0):
+        mv = _writable_buffer(buffer, 'recv_into')
         if nbytes < 0:
             raise ValueError('negative buffersize in recv_into')
         if nbytes == 0:
-            nbytes = len(buffer)
-        elif nbytes > len(buffer):
+            nbytes = len(mv)
+        elif nbytes > len(mv):
             raise ValueError('buffer too small for requested bytes')
         data = self.read(nbytes)
         n = len(data)
         if n:
-            try:
-                buffer[:n] = data
-            except Exception:
-                for i in range(n):
-                    buffer[i] = data[i]
+            mv[:n] = data
         return n
 
     def send(self, data, flags=0):

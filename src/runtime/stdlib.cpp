@@ -1750,65 +1750,129 @@ static yyjson_alc yy_alc_of(VM& vm) {
   return alc;
 }
 
-// yyjson 树 → PyLua 值（递归；容器跨子树分配挂根；深度上限防 C 栈溢出）
-static Value json_from_yy(VM& vm, yyjson_val* node, int depth) {
-  if (depth > 1024) pyl_error(vm, EXC_VALUE, "json: too deeply nested");
-  switch (yyjson_get_type(node)) {
-    case YYJSON_TYPE_NULL: return VAL_NONE;
-    case YYJSON_TYPE_BOOL: return yyjson_get_bool(node) ? VAL_TRUE : VAL_FALSE;
-    case YYJSON_TYPE_RAW: {
-      const char* r = yyjson_get_raw(node);
-      size_t rl = yyjson_get_len(node);
-      bool ok;
-      BigInt* b = bi_from_dec(vm, r, (uint32_t)rl, &ok);
-      if (ok) return bi_canonical(vm, b);
-      double d;  // 超界浮点（如 1e999）→ double（inf；CPython 同型）
-      if (str_to_double(r, (uint32_t)rl, &d)) return v_dblv(d);
-      pyl_error(vm, EXC_VALUE, "json: invalid number");
-    }
-    case YYJSON_TYPE_NUM: {
-      switch (yyjson_get_subtype(node)) {
-        case YYJSON_SUBTYPE_UINT: {
-          uint64_t u = yyjson_get_uint(node);
-          if (u <= (uint64_t)INT64_MAX) return pyl_int(vm, (int64_t)u);
-          char buf[24];  // > i64max 的 u64 → bigint
-          snprintf(buf, sizeof(buf), "%llu", (unsigned long long)u);
-          bool ok;
-          BigInt* b = bi_from_dec(vm, buf, (uint32_t)strlen(buf), &ok);
-          return bi_canonical(vm, b);
+// yyjson 树 → PyLua 值（显式栈迭代，不受 C 栈深度限制；转换期不跑用户代码、无 safepoint）
+static Value json_from_yy(VM& vm, yyjson_val* node) {
+  struct FromYYFrame {
+    uint8_t kind = 0;  // 0=待求值节点 1=数组 2=对象
+    yyjson_val* node = nullptr;
+    List* list = nullptr;
+    Dict* dict = nullptr;
+    yyjson_val* arr_next = nullptr;
+    size_t arr_rem = 0;
+    yyjson_obj_iter it{};
+    Str* pending_key = nullptr;
+  };
+  std::vector<FromYYFrame> st;
+  CxxGuard<std::vector<FromYYFrame>> gst(vm, &st);
+  auto prim = [&](yyjson_val* n) -> Value {
+    switch (yyjson_get_type(n)) {
+      case YYJSON_TYPE_NULL: return VAL_NONE;
+      case YYJSON_TYPE_BOOL: return yyjson_get_bool(n) ? VAL_TRUE : VAL_FALSE;
+      case YYJSON_TYPE_RAW: {
+        const char* r = yyjson_get_raw(n);
+        size_t rl = yyjson_get_len(n);
+        bool ok;
+        BigInt* b = bi_from_dec(vm, r, (uint32_t)rl, &ok);
+        if (ok) return bi_canonical(vm, b);
+        double d;  // 超界浮点（如 1e999）→ double（inf；CPython 同型）
+        if (str_to_double(r, (uint32_t)rl, &d)) return v_dblv(d);
+        pyl_error(vm, EXC_VALUE, "json: invalid number");
+      }
+      case YYJSON_TYPE_NUM: {
+        switch (yyjson_get_subtype(n)) {
+          case YYJSON_SUBTYPE_UINT: {
+            uint64_t u = yyjson_get_uint(n);
+            if (u <= (uint64_t)INT64_MAX) return pyl_int(vm, (int64_t)u);
+            char buf[24];  // > i64max 的 u64 → bigint
+            snprintf(buf, sizeof(buf), "%llu", (unsigned long long)u);
+            bool ok;
+            BigInt* b = bi_from_dec(vm, buf, (uint32_t)strlen(buf), &ok);
+            return bi_canonical(vm, b);
+          }
+          case YYJSON_SUBTYPE_SINT: return pyl_int(vm, yyjson_get_sint(n));
+          default: return v_dblv(yyjson_get_real(n));
         }
-        case YYJSON_SUBTYPE_SINT: return pyl_int(vm, yyjson_get_sint(node));
-        default: return v_dblv(yyjson_get_real(node));
       }
+      case YYJSON_TYPE_STR:
+        return v_ptrv(pyl_str_new(vm, yyjson_get_str(n), yyjson_get_len(n), false));
+      default:
+        pyl_error(vm, EXC_VALUE, "json: invalid value");
     }
-    case YYJSON_TYPE_STR:
-      return v_ptrv(pyl_str_new(vm, yyjson_get_str(node), yyjson_get_len(node), false));
-    case YYJSON_TYPE_ARR: {
-      Rooted<List*> l(vm, pyl_new_list(vm));
-      size_t n = yyjson_arr_size(node);
-      yyjson_val* it = yyjson_arr_get_first(node);
-      for (size_t k = 0; k < n && it; k++) {  // nogc: 不跑用户代码；产物即结果，随父容器可达
-        list_push(vm, l, json_from_yy(vm, it, depth + 1));
-        it = unsafe_yyjson_get_next(it);
+  };
+  FromYYFrame root;
+  root.node = node;
+  st.push_back(root);
+  Value ret = VAL_NONE;
+  bool ret_ready = false;
+  while (!st.empty()) {
+    FromYYFrame& fr = st.back();
+    if (fr.kind == 0) {
+      yyjson_val* n = fr.node;
+      int tp = yyjson_get_type(n);
+      if (tp == YYJSON_TYPE_ARR) {
+        List* l = pyl_new_list(vm);
+        st.pop_back();
+        FromYYFrame nf;
+        nf.kind = 1;
+        nf.list = l;
+        nf.arr_next = yyjson_arr_get_first(n);
+        nf.arr_rem = yyjson_arr_size(n);
+        st.push_back(nf);
+        continue;
       }
-      return v_ptrv(l);
-    }
-    case YYJSON_TYPE_OBJ: {
-      Rooted<Dict*> d(vm, pyl_new_dict(vm));
-      yyjson_obj_iter it;
-      yyjson_obj_iter_init(node, &it);
-      yyjson_val* key = nullptr;  // R12：规范 §8 创建即 nullptr
-      while ((key = yyjson_obj_iter_next(&it))) {  // nogc: 不跑用户代码；产物即结果，随父容器可达
-        // 键串跨递归 json_from_yy 保活（守卫形态；原"钉后从槽读回"改为直接持有）
-        Rooted<Str*> rk(vm, pyl_str_new(vm, yyjson_get_str(key), yyjson_get_len(key), false));
-        Value v = json_from_yy(vm, yyjson_obj_iter_get_val(key), depth + 1);
-        dict_set(vm, d, v_ptrv(rk), v);
+      if (tp == YYJSON_TYPE_OBJ) {
+        Dict* d = pyl_new_dict(vm);
+        st.pop_back();
+        FromYYFrame nf;
+        nf.kind = 2;
+        nf.dict = d;
+        yyjson_obj_iter_init(n, &nf.it);
+        st.push_back(nf);
+        continue;
       }
-      return v_ptrv(d);
+      ret = prim(n);
+      st.pop_back();
+      ret_ready = true;
+      continue;
     }
-    default:
-      pyl_error(vm, EXC_VALUE, "json: invalid value");
+    if (fr.kind == 1) {
+      if (ret_ready) {
+        list_push(vm, fr.list, ret);
+        ret_ready = false;
+      }
+      if (!fr.arr_next || fr.arr_rem == 0) {
+        ret = v_ptrv(fr.list);
+        st.pop_back();
+        ret_ready = true;
+        continue;
+      }
+      yyjson_val* child = fr.arr_next;
+      fr.arr_next = unsafe_yyjson_get_next(child);
+      fr.arr_rem--;
+      FromYYFrame cf;
+      cf.node = child;
+      st.push_back(cf);
+      continue;
+    }
+    if (ret_ready) {
+      dict_set(vm, fr.dict, v_ptrv(fr.pending_key), ret);
+      ret_ready = false;
+      fr.pending_key = nullptr;
+    }
+    yyjson_val* key = yyjson_obj_iter_next(&fr.it);
+    if (!key) {
+      ret = v_ptrv(fr.dict);
+      st.pop_back();
+      ret_ready = true;
+      continue;
+    }
+    fr.pending_key = pyl_str_new(vm, yyjson_get_str(key), yyjson_get_len(key), false);
+    yyjson_val* val = yyjson_obj_iter_get_val(key);
+    FromYYFrame cf;
+    cf.node = val;
+    st.push_back(cf);
   }
+  return ret;
 }
 
 // PyLua 值 → yyjson mut 树（全部经拷贝构造：strncpy/rawncpy——doc 为 C 内存，GC 不可见，不得零拷贝引用 GC Str；strvalue/迭代可重入脚本 → 每层 pin）v0.11 dumps 三档：ctx.default= 钩子（不可序列化类型接管）/ 循环引用检测（list/dict，替代静默 null——tuple 不可变不作环根，同 serialize 口径）/ sort_keys。
@@ -1992,6 +2056,179 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
   return out;
 }
 
+// 纯内建对象图判定：可走显式栈迭代编码（不跑用户钩子/不重入，因而无搬迁风险）
+static bool json_plain_tree(VM& vm, Value root) {
+  std::vector<Value> st;
+  std::unordered_set<GCObject*> seen;
+  st.push_back(root);
+  while (!st.empty()) {
+    Value v = st.back();
+    st.pop_back();
+    if (v == VAL_NONE || v == VAL_TRUE || v == VAL_FALSE || v_is_double(v) || v_is_bigint(v))
+      continue;
+    int64_t iv = 0;
+    if (v_as_int64(vm, v, &iv)) continue;
+    if (!v_is_ptr(v)) return false;
+    GCObject* o = v_ptr(v);
+    if (o->tt == T_STR) continue;
+    if (o->tt == T_LIST || o->tt == T_TUPLE) {
+      if (!seen.insert(o).second) return false;  // 共享/环：回退递归路径保持原语义
+      if (o->tt == T_LIST) {
+        List* l = (List*)o;
+        for (uint32_t i = 0; i < l->size; i++) st.push_back(l->items[i]);
+      } else {
+        Tuple* t = (Tuple*)o;
+        for (uint32_t i = 0; i < t->len; i++) st.push_back(t->items[i]);
+      }
+      continue;
+    }
+    if (o->tt == T_DICT) {
+      if (!seen.insert(o).second) return false;
+      Dict* d = (Dict*)o;
+      for (uint32_t i = 0; i < d->esize; i++) {
+        Entry& e = d->entries[i];
+        if (e.k == VAL_UNDEF) continue;
+        Value k = e.k;
+        if (!((v_is_ptr(k) && v_ptr(k)->tt == T_STR) || v_is_int(k) || v_is_double(k) ||
+              v_is_bool(k) || v_is_none(k)))
+          return false;
+        st.push_back(e.v);
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+// 纯内建对象图编码：显式帧栈，支持任意深度（无 1024 递归上限/C 栈风险）
+static yyjson_mut_val* json_to_yy_iter(VM& vm, yyjson_mut_doc* doc, Value root, JCtx& ctx) {
+  struct Frame {
+    uint8_t kind = 0;  // 0=待求值值 1=list/tuple 2=dict
+    Value v = VAL_NONE;
+    yyjson_mut_val* out = nullptr;
+    uint32_t idx = 0;
+    yyjson_mut_val* key = nullptr;
+    uint64_t uid = 0;
+    bool active = false;
+  };
+  std::vector<Frame> st;
+  CxxGuard<std::vector<Frame>> gst(vm, &st);
+  Frame rf;
+  rf.v = root;
+  st.push_back(rf);
+  yyjson_mut_val* retp = nullptr;
+  bool ret_ready = false;
+  while (!st.empty()) {
+    Frame& fr = st.back();
+    if (fr.kind == 0) {
+      Value v = fr.v;
+      if (!v_is_ptr(v)) {
+        retp = json_to_yy(vm, doc, v, 0, ctx);
+        st.pop_back();
+        ret_ready = true;
+        continue;
+      }
+      GCObject* o = v_ptr(v);
+      if (o->tt == T_LIST || o->tt == T_TUPLE) {
+        uint64_t uid = 0;
+        if (ctx.check_circular) {
+          uid = gc_obj_uid(vm, o);
+          if (ctx.active.count(uid))
+            pyl_error(vm, EXC_VALUE, "Circular reference detected");
+        }
+        bool active_added = ctx.check_circular && o->tt == T_LIST;
+        if (active_added) ctx.active.insert(uid);
+        yyjson_mut_val* arr = yyjson_mut_arr(doc);
+        st.pop_back();
+        Frame nf;
+        nf.kind = 1;
+        nf.v = v;
+        nf.out = arr;
+        nf.uid = uid;
+        nf.active = active_added;
+        st.push_back(nf);
+        continue;
+      }
+      if (o->tt == T_DICT) {
+        uint64_t uid = 0;
+        if (ctx.check_circular) {
+          uid = gc_obj_uid(vm, o);
+          if (ctx.active.count(uid))
+            pyl_error(vm, EXC_VALUE, "Circular reference detected");
+          ctx.active.insert(uid);
+        }
+        yyjson_mut_val* obj = yyjson_mut_obj(doc);
+        st.pop_back();
+        Frame nf;
+        nf.kind = 2;
+        nf.v = v;
+        nf.out = obj;
+        nf.uid = uid;
+        nf.active = ctx.check_circular;
+        st.push_back(nf);
+        continue;
+      }
+      retp = json_to_yy(vm, doc, v, 0, ctx);
+      st.pop_back();
+      ret_ready = true;
+      continue;
+    }
+    if (fr.kind == 1) {
+      if (ret_ready) {
+        yyjson_mut_arr_add_val(fr.out, retp);
+        ret_ready = false;
+      }
+      GCObject* o = v_ptr(fr.v);
+      uint32_t n = o->tt == T_LIST ? ((List*)o)->size : ((Tuple*)o)->len;
+      if (fr.idx >= n) {
+        if (fr.active) ctx.active.erase(fr.uid);
+        retp = fr.out;
+        st.pop_back();
+        ret_ready = true;
+        continue;
+      }
+      Value e = o->tt == T_LIST ? ((List*)o)->items[fr.idx] : ((Tuple*)o)->items[fr.idx];
+      fr.idx++;
+      Frame cf;
+      cf.v = e;
+      st.push_back(cf);
+      continue;
+    }
+    if (ret_ready) {
+      yyjson_mut_obj_add(fr.out, fr.key, retp);
+      ret_ready = false;
+      fr.key = nullptr;
+    }
+    GCObject* o = v_ptr(fr.v);
+    Dict* d = (Dict*)o;
+    bool found = false;
+    Value ekey = VAL_NONE, eval = VAL_NONE;
+    while (fr.idx < d->esize) {
+      Entry& e = d->entries[fr.idx++];
+      if (e.k == VAL_UNDEF) continue;
+      ekey = e.k;
+      eval = e.v;
+      found = true;
+      break;
+    }
+    if (!found) {
+      if (fr.active) ctx.active.erase(fr.uid);
+      retp = fr.out;
+      st.pop_back();
+      ret_ready = true;
+      continue;
+    }
+    Str* ks = (v_is_ptr(ekey) && v_ptr(ekey)->tt == T_STR) ? (Str*)v_ptr(ekey)
+                                                          : pyl_strvalue(vm, ekey);
+    fr.key = yyjson_mut_strncpy(doc, ks->data, ks->len);
+    Frame cf;
+    cf.v = eval;
+    st.push_back(cf);
+  }
+  return retp;
+}
+
 // dumps(obj, *, default=None, indent=None, ensure_ascii=True, sort_keys=False) v0.11 三档
 static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NA1();
@@ -2103,7 +2340,9 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   char* volatile dp_txt = nullptr;
   vm.recover = &dp_jb;
   try {
-  yyjson_mut_val* root = json_to_yy(vm, doc, ARG(0), 0, ctx);
+  yyjson_mut_val* root = (!ctx.sort_keys && json_plain_tree(vm, ARG(0)))
+                             ? json_to_yy_iter(vm, doc, ARG(0), ctx)
+                             : json_to_yy(vm, doc, ARG(0), 0, ctx);
   if (!root) pyl_error(vm, EXC_MEMORY, "json: out of memory");
   yyjson_mut_doc_set_root(doc, root);
   size_t len = 0;
@@ -2216,7 +2455,7 @@ static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
   uint32_t volatile localpin_n0 = vm.local_pin_n;
   vm.recover = &ld_jb;
   try {
-  Value r = json_from_yy(vm, yyjson_doc_get_root(doc), 0);
+  Value r = json_from_yy(vm, yyjson_doc_get_root(doc));
   vm.recover = ld_saved;
   yyjson_doc_free(doc);
   return r;

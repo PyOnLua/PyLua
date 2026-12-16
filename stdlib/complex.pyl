@@ -274,7 +274,10 @@ class complex:
 
     def __abs__(self):
         import _complex
-        return _complex.abs(self._re, self._im)
+        r = _complex.abs(self._re, self._im)
+        if _is_inf(r) and _isfinite(self._re) and _isfinite(self._im):
+            raise OverflowError("absolute value too large")
+        return r
 
     def __add__(self, other):
         o = _coerce(other)
@@ -301,8 +304,7 @@ class complex:
         o = _coerce(other)
         if o is NotImplemented:
             return NotImplemented
-        return complex(self._re * o._re - self._im * o._im,
-                       self._re * o._im + self._im * o._re)
+        return _prod(self, o)
 
     def __rmul__(self, other):
         return self.__mul__(other)
@@ -335,12 +337,13 @@ class complex:
         # 结果与 CPython 逐位一致，而非走极坐标公式。
         if (o._im == 0.0 and _isfinite(o._re) and abs(o._re) <= 100.0 and
                 o._re == int(o._re)):
-            return _powi(self, int(o._re))
+            r = _powi(self, int(o._re))
+            if _is_inf(r._re) or _is_inf(r._im):
+                raise OverflowError("complex exponentiation")
+            return r
         import _complex
         r = _complex.pow(self._re, self._im, o._re, o._im)
-        if ((_is_inf(r[0]) or _is_inf(r[1])) and
-                _isfinite(self._re) and _isfinite(self._im) and
-                _isfinite(o._re) and _isfinite(o._im)):
+        if _is_inf(r[0]) or _is_inf(r[1]):
             raise OverflowError("complex exponentiation")
         return complex(r[0], r[1])
 
@@ -392,6 +395,53 @@ def _real_operand(x, which):
                     "' must be a real number, not '" + type(x).__name__ + "'")
 
 
+def _prod(z, w):
+    # _Py_c_prod（含 C11 Annex G.5.1 无穷/溢出恢复）
+    a = z._re
+    b = z._im
+    c = w._re
+    d = w._im
+    ac = a * c
+    bd = b * d
+    ad = a * d
+    bc = b * c
+    rre = ac - bd
+    rim = ad + bc
+    if _is_nan(rre) and _is_nan(rim):
+        import math as _math
+        recalc = False
+        if _is_inf(a) or _is_inf(b):
+            a = _math.copysign(1.0, a) if _is_inf(a) else _math.copysign(0.0, a)
+            b = _math.copysign(1.0, b) if _is_inf(b) else _math.copysign(0.0, b)
+            if _is_nan(c):
+                c = _math.copysign(0.0, c)
+            if _is_nan(d):
+                d = _math.copysign(0.0, d)
+            recalc = True
+        if _is_inf(c) or _is_inf(d):
+            c = _math.copysign(1.0, c) if _is_inf(c) else _math.copysign(0.0, c)
+            d = _math.copysign(1.0, d) if _is_inf(d) else _math.copysign(0.0, d)
+            if _is_nan(a):
+                a = _math.copysign(0.0, a)
+            if _is_nan(b):
+                b = _math.copysign(0.0, b)
+            recalc = True
+        if not recalc and (_is_inf(ac) or _is_inf(bd) or _is_inf(ad) or _is_inf(bc)):
+            if _is_nan(a):
+                a = _math.copysign(0.0, a)
+            if _is_nan(b):
+                b = _math.copysign(0.0, b)
+            if _is_nan(c):
+                c = _math.copysign(0.0, c)
+            if _is_nan(d):
+                d = _math.copysign(0.0, d)
+            recalc = True
+        if recalc:
+            rre = _INF * (a * c - b * d)
+            rim = _INF * (a * d + b * c)
+    return complex(rre, rim)
+
+
 def _quot(a, b):
     # _Py_c_quot（Smith 算法 + C11 Annex G 无穷恢复）
     are = a._re
@@ -416,14 +466,15 @@ def _quot(a, b):
         rre = _NAN
         rim = _NAN
     if _is_nan(rre) and _is_nan(rim):
+        import math as _math
         if ((_is_inf(are) or _is_inf(aim)) and _isfinite(bre) and _isfinite(bim)):
-            x = _sign(are) if _is_inf(are) else 0.0
-            y = _sign(aim) if _is_inf(aim) else 0.0
+            x = _math.copysign(1.0, are) if _is_inf(are) else _math.copysign(0.0, are)
+            y = _math.copysign(1.0, aim) if _is_inf(aim) else _math.copysign(0.0, aim)
             rre = _INF * (x * bre + y * bim)
             rim = _INF * (y * bre - x * bim)
         elif ((_is_inf(bre) or _is_inf(bim)) and _isfinite(are) and _isfinite(aim)):
-            x = _sign(bre) if _is_inf(bre) else 0.0
-            y = _sign(bim) if _is_inf(bim) else 0.0
+            x = _math.copysign(1.0, bre) if _is_inf(bre) else _math.copysign(0.0, bre)
+            y = _math.copysign(1.0, bim) if _is_inf(bim) else _math.copysign(0.0, bim)
             rre = 0.0 * (are * x + aim * y)
             rim = 0.0 * (aim * x - are * y)
     return complex(rre, rim)
@@ -436,9 +487,9 @@ def _powu(x, n):
     mask = 1
     while mask > 0 and n >= mask:
         if n & mask:
-            r = r * p
+            r = _prod(r, p)
         mask = mask << 1
-        p = p * p
+        p = _prod(p, p)
     return r
 
 

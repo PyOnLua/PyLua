@@ -613,19 +613,71 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
       CxxGuard<std::string> gexpr(vm, &expr);  // OOM 异常路径析构保护（审计-11 H14c）
       int depth = 0;
       char instr = 0;
+      bool instr_triple = false;
       bool esc = false;  // 串内反斜杠奇偶追踪（'\\'' 的被转义反斜杠不得再转义引号）
       while (true) {
         int e = peekc();
-        if (e == -1 || e == '\n') { err = {line, "unterminated f-string expression"}; return false; }
+        if (e == -1) { err = {line, "unterminated f-string expression"}; return false; }
         if (instr) {
+          if (esc) {
+            expr.push_back((char)e);
+            if (e == '\n') line++;
+            esc = false;
+            pos++;
+            continue;
+          }
+          if (e == '\\') { esc = true; expr.push_back((char)e); pos++; continue; }
+          if (instr_triple && e == instr && peekc(1) == instr && peekc(2) == instr) {
+            expr.push_back((char)e);
+            expr.push_back((char)e);
+            expr.push_back((char)e);
+            pos += 3;
+            instr = 0;
+            instr_triple = false;
+            continue;
+          }
+          if (e == '\n') {
+            if (!instr_triple) { err = {line, "unterminated f-string expression"}; return false; }
+            line++;
+            expr.push_back((char)e);
+            pos++;
+            continue;
+          }
           expr.push_back((char)e);
-          if (esc) esc = false;              // 前置反斜杠已消费本字符
-          else if (e == '\\') esc = true;
-          else if (e == instr) instr = 0;
+          pos++;
+          if (!instr_triple && e == instr) instr = 0;
+          continue;
+        }
+        if (e == '\'' || e == '"') {
+          instr = (char)e;
+          esc = false;
+          instr_triple = (peekc(1) == e && peekc(2) == e);
+          if (instr_triple) {
+            expr.push_back((char)e);
+            expr.push_back((char)e);
+            expr.push_back((char)e);
+            pos += 3;
+          } else {
+            expr.push_back((char)e);
+            pos++;
+          }
+          continue;
+        }
+        if (e == '#') {  // PEP701：表达式内注释到物理行尾
+          while (true) {
+            int cc = peekc();
+            if (cc == -1) { err = {line, "unterminated f-string expression"}; return false; }
+            if (cc == '\n') break;
+            pos++;
+          }
+          continue;
+        }
+        if (e == '\n') {  // PEP701：表达式可跨行（换行视为空白）
+          line++;
+          expr.push_back(' ');
           pos++;
           continue;
         }
-        if (e == '\'' || e == '"') { instr = (char)e; esc = false; expr.push_back((char)e); pos++; continue; }
         if (e == '(' || e == '[' || e == '{') { depth++; expr.push_back((char)e); pos++; continue; }
         if (e == ')' || e == ']') {
           if (depth == 0) {  // 表达式内无对应开括号：按语法错误报（此前会损害后续深度判定）
@@ -699,20 +751,83 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
         pos++;
         std::string spec;
         CxxGuard<std::string> gspec(vm, &spec);  // OOM 异常路径析构保护（审计-11 H14c）
-        int sdepth = 0;
         while (true) {
           int e = peekc();
-          if (e == -1 || e == '\n') { err = {line, "unterminated f-string spec"}; return false; }
-          if (e == '{') {  // 嵌套 {expr} 规格：整体透传（v1 不展开嵌套表达式）
-            sdepth++;
-            spec.push_back((char)e);
+          if (e == -1) { err = {line, "unterminated f-string spec"}; return false; }
+          if (e == '\n') { line++; spec.push_back('\n'); pos++; continue; }
+          if (e == '{') {  // 嵌套字段：原样保留 {expr} 供 gen_fspec 再解析
+            spec.push_back('{');
             pos++;
+            int ndepth = 1;
+            char ninstr = 0;
+            bool ntriple = false;
+            bool nesc = false;
+            while (ndepth > 0) {
+              int ne = peekc();
+              if (ne == -1) { err = {line, "unterminated f-string spec"}; return false; }
+              if (ninstr) {
+                if (nesc) {
+                  spec.push_back((char)ne);
+                  if (ne == '\n') line++;
+                  nesc = false;
+                  pos++;
+                  continue;
+                }
+                if (ne == '\\') { nesc = true; spec.push_back((char)ne); pos++; continue; }
+                if (ntriple && ne == ninstr && peekc(1) == ninstr && peekc(2) == ninstr) {
+                  spec.push_back((char)ne);
+                  spec.push_back((char)ne);
+                  spec.push_back((char)ne);
+                  pos += 3;
+                  ninstr = 0;
+                  ntriple = false;
+                  continue;
+                }
+                if (ne == '\n') {
+                  if (!ntriple) { err = {line, "unterminated f-string spec"}; return false; }
+                  line++;
+                  spec.push_back((char)ne);
+                  pos++;
+                  continue;
+                }
+                spec.push_back((char)ne);
+                pos++;
+                if (!ntriple && ne == ninstr) ninstr = 0;
+                continue;
+              }
+              if (ne == '\'' || ne == '"') {
+                ninstr = (char)ne;
+                nesc = false;
+                ntriple = (peekc(1) == ne && peekc(2) == ne);
+                if (ntriple) {
+                  spec.push_back((char)ne);
+                  spec.push_back((char)ne);
+                  spec.push_back((char)ne);
+                  pos += 3;
+                } else {
+                  spec.push_back((char)ne);
+                  pos++;
+                }
+                continue;
+              }
+              if (ne == '#') {
+                while (true) {
+                  int cc = peekc();
+                  if (cc == -1) { err = {line, "unterminated f-string spec"}; return false; }
+                  if (cc == '\n') break;
+                  pos++;
+                }
+                continue;
+              }
+              if (ne == '\n') { line++; spec.push_back(' '); pos++; continue; }
+              if (ne == '{') { ndepth++; spec.push_back((char)ne); pos++; continue; }
+              if (ne == '}') { ndepth--; spec.push_back((char)ne); pos++; continue; }
+              spec.push_back((char)ne);
+              pos++;
+            }
             continue;
           }
-          if (e == '}') {
-            if (sdepth > 0) { sdepth--; spec.push_back((char)e); pos++; continue; }
-            break;
-          }
+          if (e == '}') break;
           spec.push_back((char)e);
           pos++;
         }

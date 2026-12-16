@@ -1,0 +1,12 @@
+c-annex (nan+infj) (nan+nanj) (nan+nanj) 0j
+abs OverflowError
+polar OverflowError
+pow OverflowError
+jsondeep 1 True
+jsonshape {'a': [1, {'b': None}, True]}
+sslrecv 2 [97, 98]
+ssl-ro TypeError
+ssl-small ValueError
+ssl-neg ValueError
+chunk-neg ValueError
+802 done

@@ -1,8 +1,8 @@
 # 170: json（yyjson 0.13.0 桥；D9 效率优先）
 # 数据行语义与 CPython 对齐（紧凑分隔符/浮点 repr/int 精确/UTF-16 转义）；
 # 错误消息（yyjson 英文口径）为 PyLua 特有行为——期望手冻。
-# 深度：原 64 层静默截断 null 已改 CPython 对齐（完整输出；>1024 与 loads 同口径
-# ValueError——审核轮"消除静默面"裁定，旧记档随之作废）
+# 深度：原 64 层静默截断 null 已改 CPython 对齐（完整输出；loads/dumps 均显式栈迭代，
+# 支持深层嵌套，不再有 1024 递归上限）
 
 import json
 
@@ -99,7 +99,7 @@ print(e(''))
 print(e('[1 2]'))
 print(e('{"a" 1}'))
 
-# ---- 深度（CPython 对齐：80 层完整输出；>1024 与 loads 同口径报错）----
+# ---- 深度（CPython 对齐：80 层完整输出；1100 层仍可编码/解码）----
 deep = [1]
 for _ in range(80):
     deep = [deep]
@@ -110,8 +110,8 @@ too_deep = [1]
 for _ in range(1100):
     too_deep = [too_deep]
 try:
-    json.dumps(too_deep)
-    print('no-throw')
+    s2 = json.dumps(too_deep)
+    print('deep-ok', s2.count('[') == 1101 and len(json.loads(s2)) == 1)
 except ValueError as ex:
     print('caught', 'too deeply nested' in str(ex))
 

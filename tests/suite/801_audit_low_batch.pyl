@@ -27,6 +27,11 @@ def pm(v):
         case _:
             return ('no',)
 print('match-alt', pm([7]), pm([[8]]), pm([9, 1]), pm([1, 6]))
+print('pep701', f"{1 +
+2}", f"""{
+1  # comment
++ 2
+}""", f"{'a'}", f"{"inner"}", f"{f"{1}"}", f"{ {(1, 2): 3} }")
 
 # 2. timedelta 范围与运算溢出
 td = datetime.timedelta

@@ -605,14 +605,19 @@ class HTTPResponse(io.BufferedIOBase):
             line = line[:i] # strip chunk-extensions
         try:
             try:
-                return int(line, 16)
+                size = int(line, 16)
             except TypeError:
-                return int(line.decode('ascii'), 16)
+                size = int(line.decode('ascii'), 16)
         except ValueError:
             # close the connection as protocol synchronisation is
             # probably lost
             self._close_conn()
             raise
+        if size < 0:
+            # 负块长会让 _safe_read 以负 amt 落到 fp.read(-1) 无界读，按协议错误拒绝
+            self._close_conn()
+            raise ValueError('invalid negative chunk size')
+        return size
 
     def _read_and_discard_trailer(self):
         # read and discard trailer up to the CRLF terminator

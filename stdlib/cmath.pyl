@@ -97,7 +97,10 @@ def phase(z):
 
 def polar(z):
     c = _c(z)
-    return (_k.abs(c.real, c.imag), _k.phase(c.real, c.imag))
+    a = _k.abs(c.real, c.imag)
+    if _is_inf(a) and _isfinite(c.real) and _isfinite(c.imag):
+        raise OverflowError("math range error")
+    return (a, _k.phase(c.real, c.imag))
 
 
 def rect(r, phi):
