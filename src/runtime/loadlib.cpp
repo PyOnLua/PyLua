@@ -137,83 +137,78 @@ Native* make_ext_native(VM& vm, void* fn, void* user, const char* name) {
   return n;
 }
 
-// ---- 保护式执行底座：thunk(a...) 经 pyl_pcall ----
-static Value t_truth(VM& vm, uint32_t ab, int, Dict*) {
-  return pyl_truthy(vm, vm.co->stack[ab]) ? VAL_TRUE : VAL_FALSE;
+// ---- 保护式执行底座：轻量 thunk(a[0..n]) 经 pyl_pcall_native ----
+// 旧版每次经缓存 Native + pyl_pcall/precall 帧；现直接走原生落点，参数挂 RootScope 根槽。
+using ProtFn = Value (*)(VM&, const Value*);
+static Value t_truth(VM& vm, const Value* a) {
+  return pyl_truthy(vm, a[0]) ? VAL_TRUE : VAL_FALSE;
 }
-static Value t_len(VM& vm, uint32_t ab, int, Dict*) {
-  return pyl_int(vm, (int64_t)pyl_len(vm, vm.co->stack[ab]));
+static Value t_len(VM& vm, const Value* a) {
+  return pyl_int(vm, (int64_t)pyl_len(vm, a[0]));
 }
-static Value t_getattr(VM& vm, uint32_t ab, int, Dict*) {
-  return pyl_getattr(vm, vm.co->stack[ab], (Str*)v_ptr(vm.co->stack[ab + 1]));
+static Value t_getattr(VM& vm, const Value* a) {
+  return pyl_getattr(vm, a[0], (Str*)v_ptr(a[1]));
 }
-static Value t_getitem(VM& vm, uint32_t ab, int, Dict*) {
-  return pyl_getitem(vm, vm.co->stack[ab], vm.co->stack[ab + 1]);
+static Value t_getitem(VM& vm, const Value* a) {
+  return pyl_getitem(vm, a[0], a[1]);
 }
-static Value t_setattr(VM& vm, uint32_t ab, int, Dict*) {
-  pyl_setattr(vm, vm.co->stack[ab], (Str*)v_ptr(vm.co->stack[ab + 1]),
-              vm.co->stack[ab + 2]);
+static Value t_setattr(VM& vm, const Value* a) {
+  pyl_setattr(vm, a[0], (Str*)v_ptr(a[1]), a[2]);
   return VAL_NONE;
 }
-static Value t_setitem(VM& vm, uint32_t ab, int, Dict*) {
-  pyl_setitem(vm, vm.co->stack[ab], vm.co->stack[ab + 1], vm.co->stack[ab + 2]);
+static Value t_setitem(VM& vm, const Value* a) {
+  pyl_setitem(vm, a[0], a[1], a[2]);
   return VAL_NONE;
 }
 // v5 迭代：t_iternext 以 VAL_UNDEF 表示耗尽（脚本值不可能是该哨兵）
-static Value t_getiter(VM& vm, uint32_t ab, int, Dict*) {
-  return pyl_getiter(vm, vm.co->stack[ab]);
+static Value t_getiter(VM& vm, const Value* a) {
+  return pyl_getiter(vm, a[0]);
 }
-static Value t_iternext(VM& vm, uint32_t ab, int, Dict*) {
+static Value t_iternext(VM& vm, const Value* a) {
   Value out;
-  if (!pyl_iternext(vm, vm.co->stack[ab], &out)) return VAL_UNDEF;
+  if (!pyl_iternext(vm, a[0], &out)) return VAL_UNDEF;
   return out;
 }
-
-static Native* make_thunk(VM& vm, NativeFn fn) {
-  // B 级：构造窗挂根 + 先清字段（prot_call 注释已知情，thunk 自身补齐）
-  Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
-  n->name = nullptr;
-  n->owner = VAL_NONE;
-  n->name = pyl_str_c(vm, "__ext_thunk__");
-  n->fn = fn;
-  n->user = (void*)fn;  // 缓存键（thunk 不暴露给脚本）
-  n->user_free = nullptr;
-  return n;
-}
-static Native* prot_thunk(VM& vm, NativeFn fn) {
-  for (uint32_t i = 0; i < vm.ext_thunk_n; i++) {
-    Value v = vm.ext_thunks[i];
-    if (v_is_ptr(v) && v_ptr(v)->tt == T_NATIVE) {
-      Native* n = (Native*)v_ptr(v);
-      if (n->fn == fn && n->user == (void*)fn) return n;
-    }
-  }
-  Native* n = make_thunk(vm, fn);
-  if (vm.ext_thunk_n < (uint8_t)(sizeof(vm.ext_thunks) / sizeof(vm.ext_thunks[0])))
-    vm.ext_thunks[vm.ext_thunk_n++] = v_ptrv(n);
-  return n;
+struct ProtCallCtx {
+  ProtFn fn;
+  Value a[3];
+  int n;
+  Value out;
+};
+static void prot_call_adapter(VM& vm, void* ud) {
+  ProtCallCtx* c = (ProtCallCtx*)ud;
+  RootScope rs(vm);
+  RootScope::Slot slots[3] = {};
+  for (int i = 0; i < c->n; i++) slots[i] = rs.slot(c->a[i]);
+  Value av[3];
+  for (int i = 0; i < c->n; i++) av[i] = rs.get(slots[i]);
+  c->out = c->fn(vm, av);
 }
 
 // 保护执行 thunk(a[0..n])：rc=0 out=结果
 static void abi_oom_pending(VM& vm);  // 定义在构造段；prot_call 需要 ABI 边界收口
-static pyl_value prot_call(VM& vm, NativeFn thunk, const Value* a, int n, int* rc) {
+static pyl_value prot_call(VM& vm, ProtFn thunk, const Value* a, int n, int* rc) {
   *rc = 1;
   try {
     if (n < 0 || n > 3)
       return pyl_make_exc(vm, EXC_RUNTIME, "ext api: too many protected-call arguments");
-    Native* t = prot_thunk(vm, thunk);
+    ProtCallCtx pc;
+    pc.fn = thunk;
+    pc.n = n;
+    pc.out = VAL_NONE;
+    for (int i = 0; i < n; i++) pc.a[i] = a[i];
     Value out = VAL_NONE;
     ExtSelfGuard esg(vm);  // 保护调用只是探测失败/重入：不得废掉外层插件帧的 self
     try {
-      *rc = pyl_pcall(vm, v_ptrv(t), (Value*)a, (uint32_t)n, &out);
+      *rc = pyl_pcall_native(vm, prot_call_adapter, &pc, &out);
     } catch (...) {
       abi_oom_pending(vm);
       *rc = 1;
       out = VAL_NONE;
     }
-    return out;
+    return *rc ? out : pc.out;
   } catch (...) {
-    // 构造 thunk/错误对象本身的异常也不得穿过 C ABI 边界（H-07）。
+    // 错误对象构造异常也不得穿过 C ABI 边界（H-07）。
     abi_oom_pending(vm);
     *rc = 1;
     return vm.err_pending ? vm.err : VAL_NONE;  // 内部契约返回原始 Value（由调用方 api_ret）
@@ -852,8 +847,8 @@ static pyl_value x_kwargs(pyl_vm* v) {
   }
 }
 // repr 走保护式（可执行用户代码）
-static Value t_repr(VM& vm, uint32_t ab, int, Dict*) {
-  return v_ptrv(pyl_repr(vm, vm.co->stack[ab]));
+static Value t_repr(VM& vm, const Value* a) {
+  return v_ptrv(pyl_repr(vm, a[0]));
 }
 static pyl_value x_repr_value(pyl_vm* v, pyl_value val, int* err) {
   VM& vm = as_vm(v);

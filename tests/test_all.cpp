@@ -4467,6 +4467,87 @@ static void test_str_side_table() {
   mark("[str-side-table] done\n");
 }
 
+// TF_MODEL_LIKE 不再因 property/数据描述符整类退字典：实例仍走 shape，访问 __dict__ 才物化升级
+static void test_tf_model_property_shape() {
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  Dict* env = pyl_new_dict(vm);
+  uint32_t pe = gc_pin(vm, v_ptrv(env));
+  auto run = [&](const char* s) {
+    env = (Dict*)v_ptr(vm.co->roots[pe]);
+    return pyl_run_source_env(vm, s, (uint32_t)strlen(s), "<modelprop>", env);
+  };
+  auto getenv = [&](const char* name) {
+    env = (Dict*)v_ptr(vm.co->roots[pe]);
+    Value v;
+    CHECK(dict_get_str(vm, env, pyl_str_c(vm, name), &v));
+    return v;
+  };
+  CHECK(run(
+            "class P:\n"
+            "    def __init__(self):\n"
+            "        self._x = 1\n"
+            "    @property\n"
+            "    def x(self):\n"
+            "        return self._x\n"
+            "    @x.setter\n"
+            "    def x(self, v):\n"
+            "        self._x = v\n"
+            "p = P()\n"
+            "p.x = 5\n"
+            "p.y = 2\n"
+            "assert p.x == 5 and p.y == 2\n") == 0);
+  {
+    Value pv = getenv("p");
+    CHECK(v_is_ptr(pv) && v_ptr(pv)->tt == T_INSTANCE);
+    Instance* in = (Instance*)v_ptr(pv);
+    CHECK(in->attrs == nullptr);
+    CHECK(in->shape != nullptr);
+    CHECK((in->type->vm_flags & TF_MODEL_LIKE) == 0);
+  }
+  // 后挂 property 也不强制升级；既有 shape/新实例仍正确
+  CHECK(run(
+            "P.z = property(lambda self: 42)\n"
+            "assert p.z == 42\n"
+            "q = P()\n"
+            "q.w = 3\n"
+            "assert q.w == 3\n") == 0);
+  {
+    Value pv = getenv("p");
+    Instance* in = (Instance*)v_ptr(pv);
+    CHECK(in->attrs == nullptr && in->shape != nullptr);
+    CHECK((in->type->vm_flags & TF_MODEL_LIKE) == 0);
+    Value qv = getenv("q");
+    Instance* qn = (Instance*)v_ptr(qv);
+    CHECK(qn->attrs == nullptr && qn->shape != nullptr);
+  }
+  // __dict__ 访问物化并升级类型（后续实例字典模式）
+  CHECK(run("d = p.__dict__\nassert d == {'_x': 5, 'y': 2}\n") == 0);
+  {
+    Value pv = getenv("p");
+    Instance* in = (Instance*)v_ptr(pv);
+    CHECK(in->attrs != nullptr && in->shape == nullptr);
+    CHECK((in->type->vm_flags & TF_MODEL_LIKE) != 0);
+  }
+  gc_unpin(vm, pe);
+  vm_destroy(vmp);
+}
+
+// Engine::global_of 视图查找快路径/ generic 回退与重绑定语义
+static void test_engine_global_view_lookup() {
+  pylua::Engine eng;
+  CHECK(eng.run_source("def f():\n    return 7\n") == 0);
+  CHECK(eng.call<int>("f") == 7);
+  // 非 str 键使 globals 进入 generic 表：str 函数查找仍必须走 generic 路径命中
+  Dict* d = eng.env();
+  dict_set(eng.raw(), d, pyl_int(eng.raw(), 123), pyl_int(eng.raw(), 456));
+  CHECK(eng.call<int>("f") == 7);
+  CHECK(eng.run_source("def f():\n    return 9\n") == 0);
+  CHECK(eng.call<int>("f") == 9);
+  CHECK(eng.global_of("__main__", "no_such_name") == VAL_NONE);
+  CHECK(eng.global_of("no_such_module", "f") == VAL_NONE);
+}
+
 // 本轮修复回归（C-1/2/4/5/10/18：memoryview 比较/切片、数组切片与重入、多维视图哈希、ctypes 越界）
 static void test_regress_memory() {
   mark("[rg-mem] enter\n");
@@ -6007,6 +6088,8 @@ int main(int argc, char** argv) {
     {"str_fastsearch", test_str_fastsearch},
     {"str_slice_bounds", test_str_slice_bounds},
     {"str_side_table", test_str_side_table},
+    {"tf_model_property_shape", test_tf_model_property_shape},
+    {"engine_global_view_lookup", test_engine_global_view_lookup},
     {"regress_memory", test_regress_memory},
     {"regress_control", test_regress_control},
     {"regress_runtime", test_regress_runtime},

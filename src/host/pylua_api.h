@@ -761,12 +761,21 @@ class Engine {
     if (strcmp(module, "__main__") == 0) d = env();
     else {
       Value m;
-      if (!dict_get_str(*vm_, vm_->modules, pyl_str_c(*vm_, module), &m)) return VAL_NONE;
+      // 普通 str 键表走无临时 Str 的字节视图探测（免每次调用驻留查找/分配）；
+      // generic 表含任意键 __eq__ 语义，回退原路径。
+      bool hit = vm_->modules->generic
+                     ? dict_get_str(*vm_, vm_->modules, pyl_str_c(*vm_, module), &m)
+                     : dict_get_str_view(*vm_, vm_->modules, module,
+                                         (uint32_t)strlen(module), &m);
+      if (!hit) return VAL_NONE;
       if (!(v_is_ptr(m) && v_ptr(m)->tt == T_MODULE)) return VAL_NONE;
       d = ((Module*)v_ptr(m))->globals;
     }
     Value out;
-    if (!dict_get_str(*vm_, d, pyl_str_c(*vm_, name), &out)) return VAL_NONE;
+    bool hit = d->generic
+                   ? dict_get_str(*vm_, d, pyl_str_c(*vm_, name), &out)
+                   : dict_get_str_view(*vm_, d, name, (uint32_t)strlen(name), &out);
+    if (!hit) return VAL_NONE;
     return out;
   }
 

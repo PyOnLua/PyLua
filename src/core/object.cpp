@@ -4634,8 +4634,8 @@ void type_setattr_default(VM& vm, Value obj, Str* name, Value v) {
     return;
   }
   if (type_slot_write(vm, obj, name, v)) return;
-  // 后挂数据描述符：类型升级为模型类（后续实例直接字典模式，§5.2 动态同名/描述符场景）
-  if (pyl_descr_kind(vm, v) & TF_HAS_SET) t->vm_flags |= TF_MODEL_LIKE;
+  // 后挂数据描述符不再强制升级 TF_MODEL_LIKE：mro_stamp/type_dict_epoch 使旧 shape IC 失效，
+  // 读写仍先走数据描述符（与建类判定同理）；实例访问 __dict__ 时才物化升级。
   if (!t->dict) {
     t->dict = pyl_new_dict(vm);
     gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));
