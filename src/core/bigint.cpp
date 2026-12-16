@@ -781,16 +781,10 @@ Value big_arith(VM& vm, Op op, BigInt* a, BigInt* b) {
       if (diff > 36) pyl_error(vm, EXC_OVERFLOW, "int too large to convert to float");
       if (diff >= -37) {
         if (diff >= 9) {
-          // 1e9^diff 自身在 diff>=35 时即溢出成 inf，但先除后乘的结果仍可能有限：
-          // 以 ma/mb 为基数分段乘，逐步检测溢出（审计-11 L4）
+          // diff 单位是 limb（每肢 1e9），须乘 1e9^diff；旧版每轮减 9 只乘一次 1e9，
+          // 结果错位 1e72 且漏检溢出（H18）。逐步乘以便每步检测 inf，diff<=36 已有上限。
           r = ma / mb;
-          int d = diff;
-          while (d >= 9) {
-            r *= 1e9;
-            d -= 9;
-            if (std::isinf(r)) break;
-          }
-          if (d > 0 && !std::isinf(r)) r *= pow(1e9, (double)d);
+          for (int d = 0; d < diff && !std::isinf(r); d++) r *= 1e9;
         } else {
           r = (ma / mb) * pow(1e9, (double)diff);
         }

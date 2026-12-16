@@ -23,6 +23,7 @@
 #include <mimalloc.h>
 
 #include <cstddef>
+#include <cerrno>
 #include <new>
 
 #if !defined(_WIN32) && defined(__GLIBC__)
@@ -153,8 +154,42 @@ void free(void* p) {
 
 char* strdup(const char* s) { return mi_strdup(s); }
 
-// CRT 扩展函数（_strdup/_msize/_aligned_*/aligned_alloc/...）已由 mimalloc-override.h
-// 在编译期宏改写；这里不再导出，避免 MinGW dllimport 冲突与“本 TU 覆盖、其它 TU 仍走
-// CRT”的不一致。
+#if !defined(_WIN32)
+// POSIX 扩展分配入口补全（H13）：未重编译的 libstdc++/第三方静态库可能直接引用这些
+// 符号；缺导出会绕过 mimalloc（或静态库自带旧实现）。外来指针相关入口统一复用本 TU
+// 的 free/realloc 回落逻辑，malloc_usable_size 对非 mimalloc 指针返回 0 而非读越界元数据。
+int posix_memalign(void** p, std::size_t alignment, std::size_t size) {
+  return mi_posix_memalign(p, alignment, size);
+}
+void* aligned_alloc(std::size_t alignment, std::size_t size) {
+  return mi_aligned_alloc(alignment, size);
+}
+void* memalign(std::size_t alignment, std::size_t size) {
+  return mi_memalign(alignment, size);
+}
+void* valloc(std::size_t size) { return mi_valloc(size); }
+void* pvalloc(std::size_t size) { return mi_pvalloc(size); }
+void* reallocarray(void* p, std::size_t count, std::size_t size) {
+  if (count != 0 && size > (std::size_t)-1 / count) {
+    errno = ENOMEM;
+    return nullptr;
+  }
+  return realloc(p, count * size);
+}
+#if defined(__ANDROID__) || defined(__FreeBSD__) || defined(__DragonFly__) || defined(__EMSCRIPTEN__)
+std::size_t malloc_usable_size(const void* p) {
+#else
+std::size_t malloc_usable_size(void* p) {
+#endif
+  if (!p) return 0;
+  if (mi_is_in_heap_region(p)) return mi_malloc_usable_size(p);
+  return 0;  // 外来堆指针不按 mimalloc 元数据读（防越界崩溃）
+}
+void cfree(void* p) { free(p); }  // 兼容旧 alias；foreign 指针也经 free 回落
+#endif  // !_WIN32
+
+// 其他 CRT 扩展函数（_strdup/_msize/_aligned_*/...）在仓内仍由 mimalloc-override.h
+// 编译期宏改写；POSIX 对外符号见上（H13）。这里不再导出 Windows 专有扩展，避免
+// MinGW dllimport 冲突与“本 TU 覆盖、其它 TU 仍走 CRT”的不一致。
 
 }  // extern "C"

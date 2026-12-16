@@ -333,7 +333,7 @@ struct Parser {
     a->ann_src = an.second;  // 字符串字面量：给字符串本身
     if (at_op(P_ASSIGN)) {
       advance();
-      a->b = parse_expr();
+      a->b = at_kw(KW_YIELD) ? parse_yield_expr(true) : parse_expr();
       if (!a->b) return nullptr;
     }
     if (!in_fn_body) ann_stmt_count++;
@@ -341,6 +341,14 @@ struct Parser {
   }
 
   Node* parse_simple_statement() {
+    // 语句级 yield_expr（含 `yield;` / `yield a, b`）：操作数为 exprlist（H11）。
+    if (at_kw(KW_YIELD)) {
+      Node* y = parse_yield_expr(true);
+      if (!y) return nullptr;
+      Node* n = nd(NK_ExprStmt);
+      n->a = y;
+      return n;
+    }
     // 类型别名语句 type X = 值 / type X[T] = 值
     if (at(TK_NAME) && cur().str == pyl_str_c(vm, "type") && peek().kind == TK_NAME &&
         peek(2).kind == TK_OP && (peek(2).op == P_ASSIGN || peek(2).op == P_LB))
@@ -445,7 +453,7 @@ struct Parser {
       a->kids.push_back(lhs);
       if (at_op(P_ASSIGN)) {
         advance();
-        a->b = parse_expr();
+        a->b = at_kw(KW_YIELD) ? parse_yield_expr(true) : parse_expr();
         if (!a->b) return nullptr;
       }
       return a;
@@ -455,7 +463,7 @@ struct Parser {
       n->kids.push_back(lhs);
       while (at_op(P_ASSIGN)) {
         advance();
-        Node* t = parse_exprlist();
+        Node* t = at_kw(KW_YIELD) ? parse_yield_expr(true) : parse_exprlist();
         if (!t) return nullptr;
         if (at_op(P_ASSIGN)) {
           n->kids.push_back(t);
@@ -516,7 +524,7 @@ struct Parser {
       Node* n = nd(NK_AugAssign);
       n->a = lhs;
       n->op = aug;
-      n->b = parse_expr();
+      n->b = at_kw(KW_YIELD) ? parse_yield_expr(true) : parse_expr();
       if (!n->b) return nullptr;
       return n;
     }
@@ -1995,6 +2003,29 @@ struct Parser {
     return s;
   }
 
+  // yield_expr：allow_list=true 用于语句/赋值右值/括号等 CPython 允许裸 yield_expr 的位置，
+  // 其操作数按 star_expressions（exprlist）解析，`yield a, b` 得 Yield((a,b))（H11）；
+  // 其余位置保留单表达式解析，避免把 `f(yield x, y)` 这类需括号的上下文改成合法形态。
+  Node* parse_yield_expr(bool allow_list) {
+    if (!in_func_body) { err = {cur().line, "'yield' outside function"}; return nullptr; }
+    advance();
+    Node* n = nd(NK_Yield);
+    if (at_kw(KW_FROM)) {  // yield from expr：op=1 标记
+      advance();
+      n->op = 1;
+      n->a = parse_expr();
+      if (!n->a) return nullptr;
+      return n;
+    }
+    if (!at(TK_NEWLINE) && !at(TK_EOF) && !at_op(P_RP) && !at_op(P_RB) && !at_op(P_RC) &&
+        !at_op(P_COMMA) && !at_op(P_COLON) && !at_op(P_SEMI) && !at_kw(KW_FOR) &&
+        !at_kw(KW_IF) && !at_kw(KW_ELSE) && !at_kw(KW_IN)) {
+      n->a = allow_list ? parse_exprlist() : parse_expr();
+      if (!n->a) return nullptr;
+    }
+    return n;
+  }
+
   Node* parse_atom() {
     Token& t = cur();
     switch (t.kind) {
@@ -2112,25 +2143,8 @@ struct Parser {
           case KW_FALSE: advance(); return nd(NK_False);
           case KW_NONE: advance(); return nd(NK_None);
           case KW_LAMBDA: return parse_lambda();
-          case KW_YIELD: {
-            if (!in_func_body) { err = {cur().line, "'yield' outside function"}; return nullptr; }
-            advance();
-            Node* n = nd(NK_Yield);
-            if (at_kw(KW_FROM)) {  // yield from expr：op=1 标记
-              advance();
-              n->op = 1;
-              n->a = parse_expr();
-              if (!n->a) return nullptr;
-              return n;
-            }
-            if (!at(TK_NEWLINE) && !at(TK_EOF) && !at_op(P_RP) && !at_op(P_RB) && !at_op(P_RC) &&
-                !at_op(P_COMMA) && !at_op(P_COLON) && !at_kw(KW_FOR) && !at_kw(KW_IF) &&
-                !at_kw(KW_ELSE) && !at_kw(KW_IN)) {
-              n->a = parse_expr();
-              if (!n->a) return nullptr;
-            }
-            return n;
-          }
+          case KW_YIELD:
+            return parse_yield_expr(false);
           case KW_NOT: return parse_not();
           default:
             err = {t.line, "unexpected keyword in expression"};
@@ -2141,6 +2155,13 @@ struct Parser {
         switch (t.op) {
           case P_LP: {
             advance();
+            // 括号内 yield 是 CPython yield_expr 合法位置：操作数按 exprlist 解析（H11）。
+            if (at_kw(KW_YIELD)) {
+              Node* y = parse_yield_expr(true);
+              if (!y) return nullptr;
+              if (!expect_op(P_RP, "')'")) return nullptr;
+              return y;
+            }
             // (a := 1) 与 (a := 1, b := 2) 统一走 display 元素/元组路径
             if (at_op(P_RP)) {
               advance();

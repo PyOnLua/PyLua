@@ -529,9 +529,12 @@ bool win_poll_ready(AioState& st, int timeout_ms) {
       any = true;
       continue;
     }
-    // POLLERR/POLLHUP：按可读处理（真正的错误由插件随后的 recv/send 报出）
-    bool rd = (re & (POLLRDNORM | POLLERR | POLLHUP)) != 0;
-    bool wr = (re & POLLWRNORM) != 0;
+    // POLLERR/POLLHUP：按可读+可写处理（真正的错误由插件随后的 recv/send 报出）。
+    // 只注册 WRITE 的 watcher 遇错误/挂断也必须触发，否则永不摘除且 WSAPoll 每轮立即
+    // 返回错误造成永久挂起+空转（H20；对齐 POSIX epoll 的 bad → rd/wr）。
+    bool bad = (re & (POLLERR | POLLHUP)) != 0;
+    bool rd = bad || (re & POLLRDNORM) != 0;
+    bool wr = bad || (re & POLLWRNORM) != 0;
     if (!rd && !wr) continue;
     for (size_t j = 0; j < it->second.size();) {
       ReadyWatch& r = it->second[j];

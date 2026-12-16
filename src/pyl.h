@@ -422,7 +422,7 @@ struct ByteArray { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; uint3
 // array.array：tc 为型码索引（'b'..'d' 十二型，'u' 弃用不实现——见 array_mod.cpp 表）
 struct Array     { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; uint32_t exports; uint8_t tc; };
 struct LruSlot   { Value key, val; int32_t prev, next; };
-struct LruCache  { GCObject h; Value fn; int64_t maxsize; uint8_t typed;
+struct LruCache  { GCObject h; Value fn; int64_t maxsize; uint8_t typed; uint8_t busy;
                    uint64_t hits, misses; Dict* map; LruSlot* slots;
                    uint32_t cap, count; int32_t head, tail, free_head; };
 // 文件对象（open）：fp 归属本对象

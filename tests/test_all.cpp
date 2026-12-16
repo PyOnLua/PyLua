@@ -4155,6 +4155,191 @@ static void test_audit16_p0() {
   mark("[audit16-p0] done\n");
 }
 
+// 审核-16 第二批 P1（H11/H13/H17/H18/H20/H28）回归：
+// H11 yield 元组/裸 yield/赋值右值；H17 实例 dict 重入删除类属性不得泄漏 VAL_UNDEF；
+// H18 BigInt 真除法量级与溢出；H20 只写 watcher 的 HUP/ERR 就绪；H28 lru_cache 重入保护。
+// H13 为 POSIX 链接期符号覆盖，由 MIMALLOC=1 构建/符号面覆盖（Windows 不编译该分支）。
+static void test_audit16_p1() {
+  mark("[audit16-p1] enter\n");
+  {
+    pylua::Engine eng;
+    CHECK(eng.run_source(
+              "def _g11():\n"
+              "    yield 1, 2\n"
+              "    yield\n"
+              "    return 5\n"
+              "def _w11(g):\n"
+              "    return (yield from g)\n"
+              "w11 = _w11(_g11())\n"
+              "assert next(w11) == (1, 2)\n"
+              "assert next(w11) is None\n"
+              "try:\n"
+              "    next(w11)\n"
+              "    raise AssertionError('missing StopIteration')\n"
+              "except StopIteration:\n"
+              "    pass\n"
+              "def _g11b():\n"
+              "    x = yield 1, 2\n"
+              "    y = yield\n"
+              "    x += yield 3, 4\n"
+              "    return (x, y)\n"
+              "def _w11b():\n"
+              "    return (yield from _g11b())\n"
+              "q11 = _w11b()\n"
+              "assert next(q11) == (1, 2)\n"
+              "assert q11.send(10) is None\n"
+              "assert q11.send(20) == (3, 4)\n"
+              "assert q11.send(30) == (40, 20)\n"
+              "def _g11c():\n"
+              "    yield; return 7\n"
+              "def _w11c():\n"
+              "    return (yield from _g11c())\n"
+              "r11 = _w11c()\n"
+              "assert next(r11) is None\n"
+              "try:\n"
+              "    next(r11)\n"
+              "    raise AssertionError('missing StopIteration2')\n"
+              "except StopIteration:\n"
+              "    pass\n"
+              "def _g11d():\n"
+              "    x = (yield 5, 6)\n"
+              "    return x\n"
+              "def _w11d():\n"
+              "    return (yield from _g11d())\n"
+              "s11 = _w11d()\n"
+              "assert next(s11) == (5, 6)\n"
+              "assert s11.send(33) == 33\n"
+              "def _g11e():\n"
+              "    x: int = yield 7, 8\n"
+              "    return x\n"
+              "def _w11e():\n"
+              "    return (yield from _g11e())\n"
+              "t11 = _w11e()\n"
+              "assert next(t11) == (7, 8)\n"
+              "assert t11.send(77) == 77\n"
+              "def _g11f():\n"
+              "    x = yield\n"
+              "    return x\n"
+              "def _w11f():\n"
+              "    return (yield from _g11f())\n"
+              "u11 = _w11f()\n"
+              "assert next(u11) is None\n"
+              "assert u11.send(44) == 44\n") == 0);
+  }
+  {
+    pylua::Engine eng;
+    CHECK(eng.run_source(
+              "class C17:\n"
+              "    x = 5\n"
+              "c17 = C17()\n"
+              "c17.__dict__\n"
+              "class K17:\n"
+              "    def __hash__(self):\n"
+              "        return 1  # 与 hash('x') 同桶，确保触发 dict_get_slow 比较\n"
+              "    def __eq__(self, other):\n"
+              "        if hasattr(C17, 'x'):\n"
+              "            del C17.x\n"
+              "        return False\n"
+              "c17.__dict__[K17()] = 1\n"
+              "got17 = False\n"
+              "try:\n"
+              "    c17.x\n"
+              "except AttributeError:\n"
+              "    got17 = True\n"
+              "assert got17\n"
+              "class D17:\n"
+              "    x = 5\n"
+              "    def __getattr__(self, name):\n"
+              "        return 'fallback:' + name\n"
+              "d17 = D17()\n"
+              "d17.__dict__\n"
+              "class K17b:\n"
+              "    def __hash__(self):\n"
+              "        return 1\n"
+              "    def __eq__(self, other):\n"
+              "        if hasattr(D17, 'x'):\n"
+              "            del D17.x\n"
+              "        return False\n"
+              "d17.__dict__[K17b()] = 1\n"
+              "assert d17.x == 'fallback:x'\n") == 0);
+  }
+  {
+    pylua::Engine eng;
+    CHECK(eng.run_source(
+              "v18 = (10 ** 300) / 123\n"
+              "assert abs(v18 - 8.130081300813008e297) / 8.130081300813008e297 < 1e-12\n"
+              "assert (-(10 ** 300)) / 123 < 0\n"
+              "ovf18 = False\n"
+              "try:\n"
+              "    (10 ** 309) / 1\n"
+              "except OverflowError:\n"
+              "    ovf18 = True\n"
+              "assert ovf18\n"
+              "assert (10 ** 300) / (10 ** 290) == 1e10\n"
+              "small18 = (10 ** 40) / 3\n"
+              "assert abs(small18 - 3.3333333333333334e39) / 3.3333333333333334e39 < 1e-12\n") == 0);
+  }
+  {
+    pylua::Engine eng;
+    CHECK(eng.run_source(
+              "import socket\n"
+              "a20, b20 = socket.socketpair()\n"
+              "a20.setblocking(False)\n"
+              "b20.setblocking(False)\n"
+              "tok20 = 4242\n"
+              "assert __aio_watch(a20.fileno(), 2, tok20, 0) == 0\n"
+              "b20.close()\n"
+              "evs20 = __aio_poll_take(300)\n"
+              "assert any(e[0] == tok20 for e in evs20)\n"
+              "assert __aio_pending() == 0\n"
+              "a20.close()\n") == 0);
+  }
+  {
+    pylua::Engine eng;
+    CHECK(eng.run_source(
+              "from functools import lru_cache\n"
+              "inner28 = []\n"
+              "class R28:\n"
+              "    def __init__(self, tag, arm=False):\n"
+              "        self.tag = tag\n"
+              "        self.arm = arm\n"
+              "    def __hash__(self):\n"
+              "        return 1\n"
+              "    def __eq__(self, other):\n"
+              "        if self.arm and isinstance(other, R28):\n"
+              "            self.arm = False\n"
+              "            inner28.append(_f28(R28('inner')))\n"
+              "        return self is other\n"
+              "@lru_cache(maxsize=2)\n"
+              "def _f28(a):\n"
+              "    return a.tag\n"
+              "assert _f28(R28('r1', True)) == 'r1'\n"
+              "assert _f28(R28('r2')) == 'r2'\n"
+              "assert _f28(R28('r3')) == 'r3'\n"
+              "assert _f28.cache_info()[3] <= 2\n"
+              "assert inner28 == ['inner']\n"
+              "class C28:\n"
+              "    def __init__(self, tag, arm=False):\n"
+              "        self.tag = tag\n"
+              "        self.arm = arm\n"
+              "    def __hash__(self):\n"
+              "        return 1\n"
+              "    def __eq__(self, other):\n"
+              "        if self.arm and isinstance(other, C28):\n"
+              "            self.arm = False\n"
+              "            _f28b.cache_clear()\n"
+              "        return self is other\n"
+              "@lru_cache(maxsize=1)\n"
+              "def _f28b(a):\n"
+              "    return a.tag\n"
+              "assert _f28b(C28('x', True)) == 'x'\n"
+              "assert _f28b(C28('y')) == 'y'\n"
+              "assert _f28b(C28('z')) == 'z'\n"
+              "assert _f28b.cache_info()[3] <= 1\n") == 0);
+  }
+  mark("[audit16-p1] done\n");
+}
+
 static void test_cxx_guard_oom_order() {
   mark("[cxxorder] enter\n");
   FailNth fn;
@@ -6595,6 +6780,7 @@ int main(int argc, char** argv) {
     {"audit16_critical", test_audit16_critical},
     {"audit16_high", test_audit16_high},
     {"audit16_p0", test_audit16_p0},
+    {"audit16_p1", test_audit16_p1},
     {"cxx_guard_oom_order", test_cxx_guard_oom_order},
     {"abi_temp_floor", test_abi_temp_floor},
     {"abi_handle_refcount", test_abi_handle_refcount},

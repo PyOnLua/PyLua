@@ -3721,14 +3721,18 @@ int pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw) {
       in = IN();
       if (cv != VAL_UNDEF) {
         LocalPin lpcv(vm, cv);  // inst_attr_get 可重入搬迁：cv 随槽更新，未命中回填时不悬垂
-        if (pyl_descr_kind(vm, cv) != 0) return 3;  // property/class/static（含三类型子类实例）
-                                                    // 与脚本通用描述符：慢路径（kind2 值缓存按
-                                                    // tt<<8 键会跨实例串值，且必须走 __get__）
+        if (pyl_descr_kind(vm, lpcv.get()) != 0) return 3;  // property/class/static（含三类型子类实例）
+                                                           // 与脚本通用描述符：慢路径（kind2 值缓存按
+                                                           // tt<<8 键会跨实例串值，且必须走 __get__）
         Value out;
         if (inst_attr_get(vm, in, name, &out)) {
           *raw = out;
           return 2;
         }
+        // inst_attr_get 可重入（generic attrs 键 __eq__）删除类属性：不得缓存/返回已删的旧 cv，
+        // 按未命中交慢路径回落 __getattr__/AttributeError（H17）。
+        cv = type_find_attr(vm, IN()->type, name);
+        if (cv == VAL_UNDEF) return 3;
         if (v_is_ptr(cv) && (v_ptr(cv)->tt == T_FUNCTION || v_ptr(cv)->tt == T_NATIVE ||
                              v_ptr(cv)->tt == T_LRU)) {
           *raw = cv;
@@ -4833,6 +4837,7 @@ static Value pyl_getattr_impl(VM& vm, Value obj, Str* name, bool use_getattr, bo
       }
       Value out;
       Value cv = type_find_attr(vm, in->type, name);
+      bool class_attr_lost = false;
       if (cv != VAL_UNDEF) {
         LocalPin lpcv(vm, cv);  // inst_attr_get 可重入搬迁：类属性值/描述符随根槽更新
         // 通用脚本描述符（ORM 兼容轮）：数据描述符先于实例字典、非数据描述符在后；
@@ -4843,11 +4848,16 @@ static Value pyl_getattr_impl(VM& vm, Value obj, Str* name, bool use_getattr, bo
         // 实例 attrs 先于类方法 bind
         if (inst_attr_get(vm, IN(), name, &out)) return out;
         Value cv2 = type_find_attr(vm, IN()->type, name);
-        if (v_is_ptr(cv2) && (v_ptr(cv2)->tt == T_FUNCTION || v_ptr(cv2)->tt == T_NATIVE))
-          return bind_method(vm, po.get(), cv2);
-        return cv2;
+        if (cv2 != VAL_UNDEF) {
+          if (v_is_ptr(cv2) && (v_ptr(cv2)->tt == T_FUNCTION || v_ptr(cv2)->tt == T_NATIVE))
+            return bind_method(vm, po.get(), cv2);
+          return cv2;
+        }
+        // 重入删除类属性（__eq__/__hash__ 中 del C.x）：不得把 VAL_UNDEF 当属性值返回，
+        // 按未命中继续回落 __getattr__ / AttributeError（H17）。
+        class_attr_lost = true;
       }
-      if (inst_attr_get(vm, IN(), name, &out)) return out;
+      if (!class_attr_lost && inst_attr_get(vm, IN(), name, &out)) return out;
       if (use_getattr) {
         Value ga = type_find_attr(vm, IN()->type, pyl_rstr(vm, RID_GETATTR));
         if (ga != VAL_UNDEF) {
