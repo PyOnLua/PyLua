@@ -91,6 +91,9 @@ enum Op : uint8_t {
   // 解释器在泛型 ADD/SUB/MUL 的 int48 快路径命中时就地改写操作码；类型/界失效即改回
   // 泛型并转慢路径（纯自改写，无侧表、无版本/调试兼容负担）。见 docs/虚拟机架构优化分析 §二.1。
   OP_ADD_II, OP_SUB_II, OP_MUL_II,
+  // 扩展 quickening：浮点算术特化 + list[int] 下标直取（同样运行时自改写、不序列化）
+  OP_ADD_FF, OP_SUB_FF, OP_MUL_FF,
+  OP_GETTABLE_LIST_I,
   OP_COUNT
 };
 
@@ -173,12 +176,18 @@ struct BigInt    { GCObject h; uint32_t len; uint8_t neg; uint32_t limbs[]; };
 struct List      { GCObject h; Value* items; uint32_t size; uint32_t cap;
                    Value inline_items[4]; };  // 小列表内联存储（cap<=4 时 items 指向这里）
 struct Entry     { Value k; Value v; };
+// 小型字典内联初始缓冲：首次 rehash 的 ecap<=4 时直接指向对象内尾区（随年轻代 bump/搬迁,
+// 死亡无需 free_payload）；扩容/变 generic 时外置到堆块。指针在 gc_relocate_fixup 中重定位。
+inline constexpr uint32_t DICT_INLINE_ECAP = 4;
+inline constexpr uint32_t DICT_INLINE_ICAP = 8;
 // generic：1=条目块在 ecap 个条目之后再接 ecap 个 uint64 的哈希备注区（与条目按下标平行），记"备注键"入表时算好的哈希。
 struct Dict      { GCObject h; Entry* entries; uint32_t ecap; uint32_t esize; uint32_t elive;
                    uint32_t head;
                    uint32_t* index; uint32_t icap; uint32_t dead; uint64_t gen; uint32_t version;
                    uint8_t generic;
-                   uint64_t key_bloom; };
+                   uint64_t key_bloom;
+                   Entry inline_entries[DICT_INLINE_ECAP];
+                   uint32_t inline_index[DICT_INLINE_ICAP]; };
 // 64-bit 2-bit bloom mask from 32-bit key hash (for O(1) method-IC negative lookup on Instance::attrs)
 inline uint64_t dict_key_bloom_bit(uint32_t h) {
   return (1ull << (h & 63u)) | (1ull << ((h >> 6) & 63u));
@@ -405,7 +414,9 @@ struct Super    { GCObject h; Type* cls; Value obj; Value bind; };
 // set / frozenset：条目复用 Dict 键空间（值恒 None）；frozen=1 → frozenset（可哈希、禁改）
 struct Set      { GCObject h; Dict* items; uint8_t frozen; };
 // 可变字节数组：data 由 alloc_fn 管理（gc_free_payload 释放；倍增同 list）。
-struct ByteArray { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; uint32_t exports; };
+inline constexpr uint32_t BYTEARRAY_INLINE_CAP = 32;
+struct ByteArray { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; uint32_t exports;
+                   uint8_t inline_data[BYTEARRAY_INLINE_CAP]; };  // 初始小缓冲内联随对象分配
 // array.array：tc 为型码索引（'b'..'d' 十二型，'u' 弃用不实现——见 array_mod.cpp 表）
 struct Array     { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; uint32_t exports; uint8_t tc; };
 struct LruSlot   { Value key, val; int32_t prev, next; };
@@ -859,8 +870,9 @@ struct VM {
   uint8_t mon_frames;        // 帧缓存非空（弹帧失效快判）
   uint8_t mon_any;           // mon_active || mon_frames（调用/返回点合并快判）
   // IC 代际（每次 IC 命中校验）：与 mon 标志同线，避免被 64KiB 级数组挤到远处
-  uint8_t ic_epoch;              // IC 填充代际（0=空；仅 255 回绕时整体清空，搬迁不再变）
-  uint16_t ic_addr_epoch;        // IC 地址键代际：对象搬迁/清扫释放后递增（旧地址键整批失效）
+  uint8_t ic_epoch;              // IC 填充代际（0=空；代际空间耗尽回绕时整体清空）
+  uint16_t ic_addr_epoch;        // 老年代地址键代际（1..0x7FFF；major 清扫释放后递增）
+  uint16_t ic_young_epoch;       // 年轻代地址键代际（1..0x7FFF；minor 搬迁/回收后递增）
   uint32_t type_dict_epoch;
   GC gc;
   // 字符串驻留池
@@ -991,6 +1003,14 @@ struct VM {
   uint32_t str_pos_tomb;     // 墓碑数
   size_t   str_pos_bytes;    // 所有活条目 offs 数组字节数（payload 记账/统计）
 };
+
+// IC 地址键校验：addr 最高位=键对象位于年轻代（比较 ic_young_epoch，minor 失效）；
+// 否则为老年代/非指针键（比较 ic_addr_epoch，仅 major 清扫复用地址时失效）。
+inline bool ic_addr_ok(const VM& vm, const ICSlot& ic) {
+  const uint16_t a = ic.addr;
+  return (a & 0x8000u) ? ((a & 0x7FFFu) == vm.ic_young_epoch)
+                       : (a == vm.ic_addr_epoch);
+}
 
 // ---- 核心 API（对象构造 / 值语义） ----
 // native 函数/插件回调执行期禁止搬迁（计数泄漏只会更保守，安全）。

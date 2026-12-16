@@ -184,6 +184,10 @@ static void ser_proto(Writer& w, Proto* p, bool strip) {
     if (cop == OP_ADD_II) ci = (Instruction)((ci & ~0x7Fu) | OP_ADD);
     else if (cop == OP_SUB_II) ci = (Instruction)((ci & ~0x7Fu) | OP_SUB);
     else if (cop == OP_MUL_II) ci = (Instruction)((ci & ~0x7Fu) | OP_MUL);
+    else if (cop == OP_ADD_FF) ci = (Instruction)((ci & ~0x7Fu) | OP_ADD);
+    else if (cop == OP_SUB_FF) ci = (Instruction)((ci & ~0x7Fu) | OP_SUB);
+    else if (cop == OP_MUL_FF) ci = (Instruction)((ci & ~0x7Fu) | OP_MUL);
+    else if (cop == OP_GETTABLE_LIST_I) ci = (Instruction)((ci & ~0x7Fu) | OP_GETTABLE);
     w.w32(ci);
   }
   for (uint32_t i = 0; i < p->ncode; i++) w.w32(strip ? 0 : p->lines[i]);

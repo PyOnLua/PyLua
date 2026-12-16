@@ -385,8 +385,8 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     }
     case T_TYPE: {
       // 元类覆盖了 __repr__：以它为准（CPython：repr(C) 调 type(C).__repr__(C)）。
-      Type* t = (Type*)o;
-      Type* meta = t->meta ? t->meta : vm.prim_types[PK_TYPE];
+      Type* ty = (Type*)o;
+      Type* meta = ty->meta ? ty->meta : vm.prim_types[PK_TYPE];
       if (meta != vm.prim_types[PK_TYPE]) {
         Value f = type_find_attr(vm, meta, pyl_str_c(vm, "__repr__"));
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
@@ -409,20 +409,20 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
         }
       }
       // CPython 同型：静态（内建）类型只印类名 <class 'int'>
-      const char* nm = t->name ? t->name->data : "?";
+      const char* nm = ty->name ? ty->name->data : "?";
       Value mv, qv;
       const char* mod = nullptr;
-      const char* qual = t->qualname ? t->qualname->data : nm;
-      if (t->dict) {
-        if (dict_get_str(vm, t->dict, pyl_rstr(vm, RID_MODULE), &mv) && v_is_ptr(mv) &&
+      const char* qual = ty->qualname ? ty->qualname->data : nm;
+      if (ty->dict) {
+        if (dict_get_str(vm, ty->dict, pyl_rstr(vm, RID_MODULE), &mv) && v_is_ptr(mv) &&
             v_ptr(mv)->tt == T_STR && ((Str*)v_ptr(mv))->len)
           mod = ((Str*)v_ptr(mv))->data;
-        if (t->prim_kind == 0xFF && t != vm.object_type &&
-            dict_get_str(vm, t->dict, pyl_str_c(vm, "__qualname__"), &qv) && v_is_ptr(qv) &&
+        if (ty->prim_kind == 0xFF && ty != vm.object_type &&
+            dict_get_str(vm, ty->dict, pyl_str_c(vm, "__qualname__"), &qv) && v_is_ptr(qv) &&
             v_ptr(qv)->tt == T_STR)
           qual = ((Str*)v_ptr(qv))->data;
       }
-      if (t->prim_kind != 0xFF || t == vm.object_type) qual = nm;
+      if (ty->prim_kind != 0xFF || ty == vm.object_type) qual = nm;
       if (!mod || strcmp(mod, "builtins") == 0) return pyl_str_fmt(vm, "<class '%s'>", qual);
       return pyl_str_fmt(vm, "<class '%s.%s'>", mod, qual);
     }

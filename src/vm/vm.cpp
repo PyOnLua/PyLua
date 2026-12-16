@@ -131,6 +131,8 @@ static const char* opnames[OP_COUNT] = {
   "ADDI", "SUBI", "MULI", "IADDI", "ISUBI", "IMULI",
   "FORPREP", "FORLOOP",
   "ADD_II", "SUB_II", "MUL_II",
+  "ADD_FF", "SUB_FF", "MUL_FF",
+  "GETTABLE_LIST_I",
 };
 const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
@@ -191,16 +193,19 @@ static ICSlot* ics_alloc(VM& vm, Proto* p) {
   return t;
 }
 // 热路径保持精简（每条带 IC 的指令都取槽），冷路径拆出不内联。
-// 填充标记：valid=填充代际（回绕才清），addr=地址键代际——key1 存对象地址的所有 kind
-// 命中时都必须校验 addr==vm.ic_addr_epoch（搬迁/清扫释放后整批失效，见 gc_bump_move_epoch）。
+// 对象键：key1 = 对象地址 | bit63。bit63 与"非实例 tt 指纹"（小整数）永久区分，避免
+// 指纹撞上地址导致 kind2/4 在非实例上误命中并错误解引用。地址本身不稳定（搬迁/复用）：
+// 年轻代键绑定 ic_young_epoch（minor 失效），老年代键绑定 ic_addr_epoch（仅 major 清扫失效），
+// 命中路径零查表。
+constexpr uintptr_t IC_PTR_BIT = (uintptr_t)1 << 63;
 static inline void ic_fill(VM& vm, ICSlot* ic) {
   ic->valid = vm.ic_epoch;
-  ic->addr = vm.ic_addr_epoch;
+  if ((ic->key1 & IC_PTR_BIT) && vm.gc.heap &&
+      vm.gc.heap->is_young((const void*)(ic->key1 & ~IC_PTR_BIT)))
+    ic->addr = (uint16_t)(0x8000u | vm.ic_young_epoch);
+  else
+    ic->addr = vm.ic_addr_epoch;
 }
-// 对象键：key1 = 对象地址 | bit63。bit63 与"非实例 tt 指纹"（小整数）永久区分，避免
-// 指纹撞上地址导致 kind2/4 在非实例上误命中并错误解引用。地址本身不稳定（搬迁/复用），
-// 由 ic->addr 代际守卫；代际只在"对象可能换地址或地址可能被复用"时递增，命中路径零查表。
-constexpr uintptr_t IC_PTR_BIT = (uintptr_t)1 << 63;
 static inline uintptr_t ic_ptr_key(const GCObject* o) {
   return (uintptr_t)o | IC_PTR_BIT;
 }
@@ -2888,7 +2893,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
 #endif
 
 #ifdef PYL_COMPUTED_GOTO
-  static_assert(OP_COUNT == 87, "sync disp[] and 128-slot padding");
+  static_assert(OP_COUNT == 91, "sync disp[] and 128-slot padding");
 #define BAD8 &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode
   static void* disp[128] = {
     &&L_MOVE, &&L_LOADK, &&L_LOADI, &&L_LOADNIL, &&L_LOADTRUE, &&L_LOADFALSE,
@@ -2917,7 +2922,9 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
     &&L_IADDI, &&L_ISUBI, &&L_IMULI,
     &&L_FORPREP, &&L_FORLOOP,
     &&L_ADD_II, &&L_SUB_II, &&L_MUL_II,
-    BAD8, BAD8, BAD8, BAD8, BAD8, &&bad_opcode,
+    &&L_ADD_FF, &&L_SUB_FF, &&L_MUL_FF,
+    &&L_GETTABLE_LIST_I,
+    BAD8, BAD8, BAD8, BAD8, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode,
   };
 #undef BAD8
 #endif
@@ -3030,7 +3037,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Dict* env = (Dict*)v_ptr(*fn->upvals[0]->slot);
       Str* name = kname(vm, proto, i_bx(inst));
       ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
-      if (env && ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 5 &&
+      if (env && ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 5 &&
           ic->ver1 == env->gen && ic->key1 == ic_ptr_key((GCObject*)env) &&
           ic->key2 == (uintptr_t)name) {
         uint32_t ei = ic->aux;
@@ -3040,7 +3047,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         }
       }
       // IC：env+name+双版本 命中直取（kind3 值缓存——builtins 回退命中的驻留形态）
-      if (env && ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 3 &&
+      if (env && ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 3 &&
           ic->key1 == ic_ptr_key((GCObject*)env) &&
           ic->key2 == (uintptr_t)name && ic->ver1 == env->version &&
           ic->ver2 == vm.builtins->version) {
@@ -3119,7 +3126,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       // kind9：全局写槽缓存（key1=env 地址，key2=name*，ver1=env->gen，aux=entry 下标）。
       // 同键更新不改 gen（仅新键/清墓碑触发 rehash 才 ++）：命中直写 entries[ei].v，
       // version++ 维持 GETGLOBAL kind3（builtins 值缓存）的失效依据。
-      if (env && ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 9 &&
+      if (env && ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 9 &&
           ic->key1 == ic_ptr_key((GCObject*)env) && ic->key2 == (uintptr_t)name &&
           ic->ver1 == env->gen) {
         uint32_t ei = ic->aux;
@@ -3217,7 +3224,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       // kind6/7：shape 布局缓存（item 2 Stage 3）。shape 指针即布局版本：
       //   6 = 该 shape 含此名（val=槽下标，直读 slots）；7 = 不含（val=类属性值，ver2 bit0=方法需绑定）。
       // ver1=mro_stamp：类字典变化（后挂 property/改方法）即失效；实例增删属性 ⇒ shape 指针变 ⇒ 失效。
-      if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch &&
+      if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           (ic->kind == 6 || ic->kind == 7)) {
         Instance* in0 = (Instance*)v_ptr(obj);
@@ -3245,7 +3252,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       // ver1 高 32 位=填表类型字典代际（任何类字典变更整批失效）、低 32 位=mro_stamp；
       // 描述符目标本身在 Type.descr_cache（GC 遍历、随 epoch 失效），不占 IC 槽的 GC 引用。
       if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ic->valid == vm.ic_epoch &&
-          ic->addr == vm.ic_addr_epoch && ic->kind == 12 && ic->key1 == fp_m &&
+          ic_addr_ok(vm, *ic) && ic->kind == 12 && ic->key1 == fp_m &&
           ic->key2 == (uintptr_t)name &&
           (uint32_t)(ic->ver1 >> 32) == vm.type_dict_epoch &&
           (uint32_t)ic->ver1 == (uint32_t)ver_type) {
@@ -3268,7 +3275,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
           }
         }
       }
-      if (!gen_attrs && ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 1 && ic->key1 == fp_m &&
+      if (!gen_attrs && ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 1 && ic->key1 == fp_m &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           ic->ver2 == ver_attrs) {
         // inst_attrs_miss_str 走 generic attrs 的键 __eq__ 可重入：命中与否都要重取 base/obj，
@@ -3288,7 +3295,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         }
       }
       // kind4：entry-index——直访 entries[下标]，天然反映覆写（key1=实例地址，aux=下标）
-      if (ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 4 && ic->key1 == fp_v &&
+      if (ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 4 && ic->key1 == fp_v &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_attrs) {
         Instance* in = (Instance*)v_ptr(obj);
         uint32_t ei = ic->aux;
@@ -3300,7 +3307,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
           }
         }
       }
-      if (!gen_attrs && ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 2 && ic->key1 == fp_v &&
+      if (!gen_attrs && ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 2 && ic->key1 == fp_v &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_attrs) {
         if (inst_attrs_miss_str(vm, obj, name)) {
           base = vm.co->ci->base;
@@ -3659,7 +3666,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         uint64_t ver_gen = ((uint64_t)in->attrs_version << 32) | (uint64_t)(in->attrs ? in->attrs->gen : 0);
         // kind6：shape 槽直写（item 2 Stage 3）。shape 指针+类字典代校验；
         // 自定义 __setattr__/property setter 的排除由回填门槛保证，类上后挂则 mro_stamp 失效。
-        if (ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 6 && ic->key1 == ic_shape_key(in) &&
+        if (ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 6 && ic->key1 == ic_shape_key(in) &&
             ic->key2 == (uintptr_t)name && ic->ver1 == ver_type) {
           uint32_t sl = (uint32_t)ic->val;
           if (!in->attrs && in->slots && sl < inst_cap(in)) {
@@ -3669,7 +3676,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
             continue;  // shape 槽直写：纯存储
           }
         }
-        if (ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 4 &&
+        if (ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 4 &&
             ic->key1 == ic_ptr_key((GCObject*)in) &&
             ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_gen &&
             !(in->attrs && in->attrs->generic)) {  // generic attrs 语义不同/可重入：不直写（M4）
@@ -3687,7 +3694,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
           }
         }
         // kind13：脚本数据描述符写缓存（set_fn 经 Type.descr_cache 直取；类字典变更随 epoch 失效）。
-        if (ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 13 &&
+        if (ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 13 &&
             !vm_is_special_inst_attr(name) &&  // __class__/__dict__ 保留特殊语义（L9）
             ic->key1 == ic_ptr_key((GCObject*)t) && ic->key2 == (uintptr_t)name &&
             (uint32_t)(ic->ver1 >> 32) == vm.type_dict_epoch &&
@@ -3785,6 +3792,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         if (idx < 0 || idx >= (int64_t)l->size)
           pyl_error(vm, EXC_INDEX, "list index out of range");
         R(i_a(inst)) = l->items[idx];
+        *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_GETTABLE_LIST_I);  // 自适应特化
         continue;  // list+int 快路径：纯寄存器/载荷读
       }
       if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
@@ -3794,7 +3802,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         // kind10：dict[str] 读槽缓存（key1=dict 地址，key2=key*，ver1=dict->gen，aux=entry）。
         // 值变更不 bump gen → 命中直读 entries[ei].v 恒为最新；新键/删除/rehash bump gen，
         // 且命中还要求 entries[ei].k 与当前 key 同一对象——结构变动至多退化为未命中。
-        if (ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 10 &&
+        if (ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 10 &&
             ic->key1 == ic_ptr_key((GCObject*)d) && ic->key2 == (uintptr_t)key &&
             ic->ver1 == d->gen) {
           uint32_t ei = ic->aux;
@@ -3831,6 +3839,25 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       pyl_getitem(vm, ov, kv, i_a(inst));  // B 轨 dst
       base = vm.co->ci->base;  // 用户 __getitem__ 可搬栈
       continue;
+    } 
+    VM_CASE(GETTABLE_LIST_I) {
+      uint32_t _a = i_a(inst);
+      Value ov = base[i_b(inst)], kv = base[i_c(inst)];
+      if (v_is_ptr(ov) && v_ptr(ov)->tt == T_LIST && v_is_int(kv)) {
+        List* l = (List*)v_ptr(ov);
+        int64_t idx = v_int(kv);
+        if (idx < 0) idx += l->size;
+        if (idx < 0 || idx >= (int64_t)l->size)
+          pyl_error(vm, EXC_INDEX, "list index out of range");
+        R(_a) = l->items[idx];
+        continue;
+      }
+      *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_GETTABLE);
+      chk_def(vm, R(i_b(inst)));
+      chk_def(vm, R(i_c(inst)));
+      pyl_getitem(vm, ov, kv, _a);
+      base = vm.co->ci->base;
+      continue;
     }
     VM_CASE(SETTABLE) {
       Value ov = R(i_a(inst)), kv = R(i_b(inst)), vv = R(i_c(inst));
@@ -3851,7 +3878,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
         // kind11：dict[str] 写槽缓存（字段同 kind10）。命中直写 + version++（保持 dict
         // 内容版本语义）+ 写屏障；结构变动（gen 变/条目身份不符）走 dict_set 慢路径。
-        if (ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 11 &&
+        if (ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 11 &&
             ic->key1 == ic_ptr_key((GCObject*)d) && ic->key2 == (uintptr_t)key &&
             ic->ver1 == d->gen) {
           uint32_t ei = ic->aux;
@@ -3924,7 +3951,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       }
       // kind6/7：shape 布局缓存（SELF 版）。6=实例槽值（无绑定，self 槽=NOSELF）；
       // 7=类方法（ver2 bit0=1，self=obj）或类值（bit0=0，NOSELF）。
-      if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch &&
+      if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           (ic->kind == 6 || ic->kind == 7)) {
         Instance* in0 = (Instance*)v_ptr(obj);
@@ -3944,7 +3971,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
           }
         }
       }
-      if (!gen_attrs && ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 1 && ic->key1 == fp_m &&
+      if (!gen_attrs && ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 1 && ic->key1 == fp_m &&
           ic->key2 == (uintptr_t)name && ic->ver1 == ver_type &&
           ic->ver2 == ver_attrs) {
         // inst_attrs_miss_str 走 generic attrs 的键 __eq__ 可重入：先重取 obj 再判命中/回填
@@ -4221,7 +4248,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       // CALL 点单态 IC（kind=8）：key1=被调者（BOUND 记内层函数）的地址|bit63，key2=形状。
       // 地址键由 ic_addr_epoch 守卫：回填键必须在 precall 之后按现地址重算（慢路径内联）。
       ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
-      if (ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 8 &&
+      if (ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 8 &&
           v_is_ptr(callee) && !mon_c_events_active(vm)) {
         GCObject* co_ = v_ptr(callee);
         if (ic->key2 == 1 && co_->tt == T_FUNCTION &&
@@ -4319,8 +4346,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       if (pre_rc == PRE_PY_FRAME) {
         ic->key1 = ic_key1; ic->key2 = ic_key2; ic->kind = 8;
         ic->val = VAL_NONE;  // kind8 不持 GC 引用（防止槽从值缓存 kind 切换时滞留）
-        ic->valid = ic_valid ? vm.ic_epoch : 0;
-        ic->addr = ic_valid ? vm.ic_addr_epoch : 0;
+        if (ic_valid) { ic_fill(vm, ic); } else { ic->valid = 0; ic->addr = 0; }
         ci = vm.co->ci;
         base = ci->base;
         proto = ci->proto;
@@ -4330,8 +4356,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       }
       ic->key1 = ic_key1; ic->key2 = ic_key2; ic->kind = 8;
       ic->val = VAL_NONE;
-      ic->valid = ic_valid ? vm.ic_epoch : 0;
-      ic->addr = ic_valid ? vm.ic_addr_epoch : 0;
+      if (ic_valid) { ic_fill(vm, ic); } else { ic->valid = 0; ic->addr = 0; }
       gc_safepoint_blocked(vm);
       VM_BREAK();
     }
@@ -4757,9 +4782,10 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       if (v_is_int(bv) && v_is_int(cv) && i_fits48(v_int(bv) + v_int(cv))) {
         R(_a) = v_int48(v_int(bv) + v_int(cv));
         *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_ADD_II);  // 自适应特化（int48 快路径）
-      } else if (v_is_double(bv) && v_is_double(cv))
+      } else if (v_is_double(bv) && v_is_double(cv)) {
         R(_a) = v_dblv(v_dbl(bv) + v_dbl(cv));
-      else if (i_k(inst)) pyl_arith_inplace(vm, OP_ADD, bv, cv, _a);
+        *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_ADD_FF);  // 浮点特化
+      } else if (i_k(inst)) pyl_arith_inplace(vm, OP_ADD, bv, cv, _a);
       else                pyl_arith(vm, OP_ADD, bv, cv, _a);
 
     } VM_BREAK();
@@ -4768,9 +4794,10 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       if (v_is_int(bv) && v_is_int(cv) && i_fits48(v_int(bv) - v_int(cv))) {
         R(_a) = v_int48(v_int(bv) - v_int(cv));
         *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_SUB_II);
-      } else if (v_is_double(bv) && v_is_double(cv))
+      } else if (v_is_double(bv) && v_is_double(cv)) {
         R(_a) = v_dblv(v_dbl(bv) - v_dbl(cv));
-      else if (i_k(inst)) pyl_arith_inplace(vm, OP_SUB, bv, cv, _a);
+        *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_SUB_FF);
+      } else if (i_k(inst)) pyl_arith_inplace(vm, OP_SUB, bv, cv, _a);
       else                pyl_arith(vm, OP_SUB, bv, cv, _a);
 
     } VM_BREAK();
@@ -4785,6 +4812,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         }
       } else if (v_is_double(bv) && v_is_double(cv)) {
         R(_a) = v_dblv(v_dbl(bv) * v_dbl(cv)); _fast = true;
+        *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_MUL_FF);
       }
       if (!_fast) {
         if (i_k(inst)) pyl_arith_inplace(vm, OP_MUL, bv, cv, _a);
@@ -4826,6 +4854,34 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
           R(_a) = v_int48((int64_t)r); continue;  // 纯寄存器
         }
       }
+      *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_MUL);
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_MUL, bv, cv, _a);
+      else           pyl_arith(vm, OP_MUL, bv, cv, _a);
+      VM_BREAK();
+    }
+    // ---- 浮点特化变体：直接 double 运算，失配原位去特化回泛型 ----
+    VM_CASE(ADD_FF) {
+      uint32_t _a = i_a(inst);
+      Value bv = base[i_b(inst)], cv = base[i_c(inst)];
+      if (v_is_double(bv) && v_is_double(cv)) { R(_a) = v_dblv(v_dbl(bv) + v_dbl(cv)); continue; }
+      *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_ADD);
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_ADD, bv, cv, _a);
+      else           pyl_arith(vm, OP_ADD, bv, cv, _a);
+      VM_BREAK();
+    }
+    VM_CASE(SUB_FF) {
+      uint32_t _a = i_a(inst);
+      Value bv = base[i_b(inst)], cv = base[i_c(inst)];
+      if (v_is_double(bv) && v_is_double(cv)) { R(_a) = v_dblv(v_dbl(bv) - v_dbl(cv)); continue; }
+      *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_SUB);
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_SUB, bv, cv, _a);
+      else           pyl_arith(vm, OP_SUB, bv, cv, _a);
+      VM_BREAK();
+    }
+    VM_CASE(MUL_FF) {
+      uint32_t _a = i_a(inst);
+      Value bv = base[i_b(inst)], cv = base[i_c(inst)];
+      if (v_is_double(bv) && v_is_double(cv)) { R(_a) = v_dblv(v_dbl(bv) * v_dbl(cv)); continue; }
       *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_MUL);
       if (i_k(inst)) pyl_arith_inplace(vm, OP_MUL, bv, cv, _a);
       else           pyl_arith(vm, OP_MUL, bv, cv, _a);

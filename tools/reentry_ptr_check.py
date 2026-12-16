@@ -9,8 +9,8 @@
   脚本并触发移动 GC，旧地址悬垂（UAF）。
 
 规则（关键词/作用域启发式，基线零误报优先）：
-  - 只扫描内核 VM + 宿主插件回调桥的三个关键文件：
-        src/vm/vm.cpp、src/core/object.cpp、src/runtime/loadlib.cpp
+  - 扫描内核核心层全部 C++ 源：src/vm/*.cpp、src/core/*.cpp、src/runtime/*.cpp
+        （2026-12-17 Phase 2 契约门禁扩围：此前仅 vm.cpp/object.cpp/loadlib.cpp）
   - 变量集合 = 函数形参/函数体内声明的可移动 GC 指针类型
         Dict/List/Tuple/Set/Instance/Bound/Function/Bytes/ByteArray（排除非移动 Str/Type/
         Proto/Module/Coroutine 等）；
@@ -29,11 +29,11 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SCAN_FILES = [
-    ROOT / "src" / "vm" / "vm.cpp",
-    ROOT / "src" / "core" / "object.cpp",
-    ROOT / "src" / "runtime" / "loadlib.cpp",
-]
+SCAN_FILES = (
+    sorted((ROOT / "src" / "vm").glob("*.cpp"))
+    + sorted((ROOT / "src" / "core").glob("*.cpp"))
+    + sorted((ROOT / "src" / "runtime").glob("*.cpp"))
+)
 
 # 可移动 GC 指针类型（非移动类型不在此：Str/Type/Proto/Module/Coroutine/Upvalue/...）。
 MOV = r"(?:Dict|List|Tuple|Set|Instance|Bound|Function|Bytes|ByteArray)"

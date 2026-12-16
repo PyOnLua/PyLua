@@ -4185,7 +4185,8 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->meta_call_skip = VAL_UNDEF;  // VM 由 calloc 清零，全零不是 VAL_UNDEF——须显式置"无标记"
   vm->type_dict_epoch = 1;         // 0 保留作 Type::hook_epoch 未初始化哨兵
   vm->ic_epoch = 1;                // ICSlot.valid：0=无效，其余=代际
-  vm->ic_addr_epoch = 1;           // ICSlot.addr：地址键代际（0 保留给"槽未填"）
+  vm->ic_addr_epoch = 1;           // ICSlot.addr 老年代/非指针键代际（0 保留给"槽未填"）
+  vm->ic_young_epoch = 1;          // ICSlot.addr 年轻代键代际（bit15=1 标志）
   vm->gc.next_uid = 1;             // 稳定身份号从 1 起（0 未使用）
   vm->oom_size = 0;
   vm->rng_state = 0x9E3779B97F4A7C15ull;  // random 内核初值（per-VM）

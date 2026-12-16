@@ -81,7 +81,7 @@ Heap::Heap(const Allocator& alloc, const HeapConfig& cfg)
   young_.init(&alloc_,
               cfg_.initial_blocks ? cfg_.initial_blocks : (cfg_.disable_young ? 1u : 8u),
               cfg_.max_blocks ? cfg_.max_blocks : 4096u, cfg_.chunk_bytes);
-  old_.init(&alloc_);
+  old_.init(&alloc_, cfg_.disable_young);
 
   gray_.reserve(1024);
   remembered_.reserve(256);
@@ -464,11 +464,8 @@ GCObject* Heap::evacuate(GCObject* obj) {
   }
 
   const bool promoted = hb_is_old(dst);
-  // OldSpace::allocate 通过 obj->next 头插进老年代单链；memcpy 会覆盖该链指针，
-  // 不保存/恢复会把 dst 之前的全部老年代对象从链上截断（永久泄漏且 sweep 不可见）。
-  GCObject* const old_link = promoted ? dst->next : nullptr;
   std::memcpy(dst, obj, obj->size);
-  dst->next = old_link;
+  dst->next = nullptr;  // 老年代页式分配：next 不作链指针（清掉源对象可能残留的值）
 
   const uint16_t keep = static_cast<uint16_t>(
       obj->marked & ~(OBJ_COLOR_MASK | OBJ_AGE_MASK | OBJ_OLD | OBJ_FORWARDED |
@@ -516,9 +513,8 @@ GCObject* Heap::resurrect_finalizer(GCObject* obj) {
     return obj;
   }
 
-  GCObject* const old_link = dst->next;
   std::memcpy(dst, obj, obj->size);
-  dst->next = old_link;
+  dst->next = nullptr;
   const uint16_t keep = static_cast<uint16_t>(
       obj->marked & ~(OBJ_COLOR_MASK | OBJ_AGE_MASK | OBJ_OLD | OBJ_FORWARDED |
                       OBJ_REMEMBERED | OBJ_PINNED | OBJ_EPOCH_MASK));
@@ -681,14 +677,14 @@ void Heap::destroy_young_cb(void* ctx, GCObject* obj) {
 }
 
 void Heap::resurrect_old_finalizers() {
-  for (GCObject* obj = old_.head(); obj; obj = obj->next) {
-    if (obj->marked & OBJ_FINALIZED) continue;
-    if (is_marked_major(obj)) continue;
+  old_.for_each([this](GCObject* obj) {
+    if (obj->marked & OBJ_FINALIZED) return;
+    if (is_marked_major(obj)) return;
     const TypeDescriptor& td = type_of(obj->tt);
     bool fin = (obj->marked & OBJ_FINALIZABLE) || (td.flags & kTypeFinalizable);
     if (!fin && hooks_.is_finalizable)
       fin = hooks_.is_finalizable(hooks_.user, obj);
-    if (!fin) continue;
+    if (!fin) return;
     // 先清旧颜色/纪元位再置黑（否则旧纪元位与新纪元按位或会留下错误代际；L4）。
     obj->marked = static_cast<uint16_t>(
         (obj->marked & static_cast<uint16_t>(~(OBJ_COLOR_MASK | OBJ_EPOCH_MASK))) |
@@ -697,7 +693,7 @@ void Heap::resurrect_old_finalizers() {
     push_or_abort(final_queue_, v_ptrv(obj));
     // 复活对象可能持有幼年子对象；精确记忆集下必须显式入集（它可能此前已被过滤）。
     register_remembered(obj);
-  }
+  });
 }
 
 void Heap::process_weak_slots() {
@@ -1010,8 +1006,9 @@ void Heap::atomic_finish() {
   // 不经过 write_barrier；而原子根重扫只重扫根槽，已标黑 holder 的子图不会重扫。故仅对
   // 声明了 kTypeRetraceAtomic 的类型（协程）强制重扫。其余容器/实例/类等写路径统一走
   // gc_barrier（Steele），经审计（全量 tests/suite/压力负载）不再需要全堆活对象重扫。
-  for (GCObject* o = old_.head(); o; o = o->next)
+  old_.for_each([this](GCObject* o) {
     if (is_marked_major(o) && (type_of(o->tt).flags & kTypeRetraceAtomic)) trace_object(o);
+  });
   propagate();
   // 可达子图已全部标黑后翻白：此后 current_white 才是本轮死色。
   current_white_ ^= 1;

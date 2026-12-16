@@ -3047,6 +3047,85 @@ static void test_ic_epoch_split() {
   mark("[ic-epoch-split] done\n");
 }
 
+// Quickening 扩展（Phase 2）：浮点算术特化 ADD_FF/SUB_FF/MUL_FF 与 list[int] 下标特化
+// 必须同址自改写并在类型漂移时去特化回泛型（含负下标/越界/非 list 回退）。
+static void test_quickening_ff_list() {
+  mark("[quick] enter\n");
+  pylua::Engine eng;
+  CHECK(eng.run_source(
+            "def add(a, b): return a + b\n"
+            "def sub(a, b): return a - b\n"
+            "def mul(a, b): return a * b\n"
+            "s = 0.0\n"
+            "for i in range(8): s = add(s, 0.5)\n"
+            "assert s == 4.0\n"
+            "assert add(2, 3) == 5 and add(2.5, 0.5) == 3.0\n"
+            "assert sub(1.5, 0.25) == 1.25 and sub(5, 2) == 3\n"
+            "assert mul(1.5, 2.0) == 3.0 and mul(3, 4) == 12\n"
+            "def idx(x, i): return x[i]\n"
+            "xs = [10, 20, 30]\n"
+            "for i in range(8): assert idx(xs, 1) == 20\n"
+            "assert idx(xs, -1) == 30\n"
+            "try:\n"
+            "    idx(xs, 5)\n"
+            "    raise AssertionError('expected IndexError')\n"
+            "except IndexError:\n"
+            "    pass\n"
+            "assert idx({0: 'a'}, 0) == 'a'\n"
+            "try:\n"
+            "    idx(None, 0)\n"
+            "    raise AssertionError('expected TypeError')\n"
+            "except TypeError:\n"
+            "    pass\n"
+            "assert idx(xs, 2) == 30\n") == 0);
+  mark("[quick] done\n");
+}
+
+// Phase 2.3：小 Dict/ByteArray 内联初始缓冲随对象搬迁（relocate_fixup 重定位）；ByteArray
+// 导出 memoryview 前自动外置为稳定堆块，视图 data 不随对象搬迁失效。
+static void test_inline_payload_relocation() {
+  mark("[inlinepay] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  Dict* d = pyl_new_dict(vm);
+  vm.main_co.stack[0] = v_ptrv(d);
+  stack_raise_top(&vm.main_co, 1, 1);
+  Value k = v_ptrv(pyl_str_c(vm, "inline_key"));
+  Value v = pyl_int(vm, 99);
+  dict_set(vm, d, k, v);
+  d = (Dict*)v_ptr(vm.main_co.stack[0]);
+  CHECK(d->entries == d->inline_entries);
+  CHECK(d->index == d->inline_index);
+  gc_minor(vm);
+  d = (Dict*)v_ptr(vm.main_co.stack[0]);
+  CHECK(d->entries == d->inline_entries);
+  CHECK(d->index == d->inline_index);
+  Value got = VAL_NONE;
+  CHECK(dict_get(vm, d, k, &got) && got == v);
+  // 扩容超过内联容量后外置，且内容仍正确
+  for (int i = 0; i < 12; i++) {
+    char kb[32];
+    snprintf(kb, sizeof(kb), "k%d", i);
+    dict_set(vm, d, v_ptrv(pyl_str_c(vm, kb)), pyl_int(vm, i));
+  }
+  d = (Dict*)v_ptr(vm.main_co.stack[0]);
+  CHECK(d->entries != d->inline_entries && d->index != d->inline_index);
+  CHECK(dict_get(vm, d, k, &got) && got == v);
+
+  ByteArray* b = pyl_new_bytearray(vm, "hello", 5);
+  vm.main_co.stack[1] = v_ptrv(b);
+  stack_raise_top(&vm.main_co, 2, 2);
+  CHECK(b->data == b->inline_data);
+  MemView* m = pyl_new_memview(vm, v_ptrv(b));
+  CHECK(b->data != b->inline_data);  // 导出前已外置
+  CHECK(!m->released && m->len == 5 && memcmp(m->data, "hello", 5) == 0);
+  gc_minor(vm);
+  b = (ByteArray*)v_ptr(vm.main_co.stack[1]);
+  CHECK(b->data != b->inline_data && b->size == 5 && memcmp(b->data, "hello", 5) == 0);
+  vm_destroy(vmp);
+  mark("[inlinepay] done\n");
+}
+
 // ================= 2026-12-09 审计-10 FATAL 回归 =================
 
 // VM：T_TYPE 原地 __init__ 帧（CI_INIT_RET）
@@ -3181,7 +3260,7 @@ static void test_gc_uid_table() {
   mark("[uidtab] done\n");
 }
 
-// GC：IC 地址键代际——minor 搬迁与 major 周期推进都必须使地址键整批失效
+// GC：IC 地址键代际——minor 只失效年轻代键（老年代键跨 minor 保留），major 清扫失效老年代键
 static void test_gc_ic_epoch_sweep() {
   mark("[gc-ic-epoch-sweep] enter\n");
   VM* vmp = vm_create();
@@ -3189,19 +3268,34 @@ static void test_gc_ic_epoch_sweep() {
   List* l = pyl_new_list(vm);
   vm.main_co.stack[0] = v_ptrv(l);
   stack_raise_top(&vm.main_co, 1, 1);
-  const uint32_t e0 = vm.ic_addr_epoch;
-  gc_minor(vm);  // 复制式 minor（搬迁→地址键失效）
-  CHECK(vm.ic_addr_epoch != e0);
-  const uint32_t e1 = vm.ic_addr_epoch;
-  gc_full(vm);   // 完整 major 周期收尾
-  CHECK(vm.ic_addr_epoch != e1);
-  // 16 位地址代际回绕：bump 必须同时前推填充代际（valid），让旧槽在执行侧与
-  // GC 遍历侧同时失效，避免旧地址键与新对象"同代同址"假命中。
-  vm.ic_addr_epoch = 0xFFFF;
+  ICSlot young_key{};
+  young_key.valid = vm.ic_epoch;
+  young_key.addr = (uint16_t)(0x8000u | vm.ic_young_epoch);
+  ICSlot old_key{};
+  old_key.valid = vm.ic_epoch;
+  old_key.addr = vm.ic_addr_epoch;
+  CHECK(ic_addr_ok(vm, young_key) && ic_addr_ok(vm, old_key));
+  const uint16_t ye0 = vm.ic_young_epoch;
+  const uint16_t ae0 = vm.ic_addr_epoch;
+  gc_minor(vm);  // 复制式 minor：年轻代键失效；老年代键跨 minor 保留
+  CHECK(vm.ic_young_epoch != ye0);
+  CHECK(vm.ic_addr_epoch == ae0);
+  CHECK(!ic_addr_ok(vm, young_key) && ic_addr_ok(vm, old_key));
+  gc_full(vm);   // 完整 major 周期收尾：老年代地址键失效
+  CHECK(vm.ic_addr_epoch != ae0);
+  CHECK(!ic_addr_ok(vm, old_key));
+  // 15 位代际回绕（bit15 保留给年轻代标志）：bump 必须同时前推填充代际（valid），
+  // 使旧槽在执行侧与 GC 遍历侧同时失效，避免旧地址键与新对象"同代同址"假命中。
+  vm.ic_young_epoch = 0x7FFF;
   const uint8_t ie0 = vm.ic_epoch;
   gc_minor(vm);
-  CHECK(vm.ic_addr_epoch == 1);
+  CHECK(vm.ic_young_epoch == 1);
   CHECK(vm.ic_epoch != ie0);
+  vm.ic_addr_epoch = 0x7FFF;
+  const uint8_t ie1 = vm.ic_epoch;
+  gc_full(vm);
+  CHECK(vm.ic_addr_epoch == 1);
+  CHECK(vm.ic_epoch != ie1);
   vm_destroy(vmp);
   mark("[gc-ic-epoch-sweep] done\n");
 }
@@ -6926,6 +7020,8 @@ int main(int argc, char** argv) {
     {"pool_payload", test_pool_payload},
     {"epoch_attr_cache", test_epoch_attr_cache},
     {"ic_epoch_split", test_ic_epoch_split},
+    {"quickening_ff_list", test_quickening_ff_list},
+    {"inline_payload_relocation", test_inline_payload_relocation},
     {"init_ret", test_init_ret_semantics},
     {"assign_star_target", test_assign_star_target},
     {"gc_sweep_strtab", test_gc_sweep_strtab_revive},

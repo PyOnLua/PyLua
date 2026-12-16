@@ -345,11 +345,10 @@ static void gc_trav_proto(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
     for (uint32_t i = 0; i < p->nvarnames; i++)
       gc_mark_obj(v, &p->varnames[i]);
   if (p->ics) {  // 内联缓存槽：val 是 GC 引用，但只有"执行侧也认为有效"的条目才算根。
-    // 有效性与执行侧同口径：valid == ic_epoch 且 addr == ic_addr_epoch。缺 addr 校验会
-    // 让搬迁/清扫后已失效的缓存继续钉住对象（滞留），记忆集精确化后更会变成悬垂风险。
+    // 有效性与执行侧同口径：valid == ic_epoch 且对应地址代际（年轻/老年代）未失效。
     for (uint32_t i = 0; i < p->ic_n; i++) {
       ICSlot& ic = p->ics[i];
-      if (ic.valid != vm.ic_epoch || ic.addr != vm.ic_addr_epoch) continue;
+      if (ic.valid != vm.ic_epoch || !ic_addr_ok(vm, ic)) continue;
       gc_mark_value(v, &ic.val);
     }
   }
@@ -1106,13 +1105,15 @@ static void gc_free_list(VM& vm, GCObject* o) {
 }
 static void gc_free_dict(VM& vm, GCObject* o) {
   Dict* d = (Dict*)o;
-  size_t eb = d->entries
+  const bool e_inline = d->entries && d->entries == d->inline_entries;
+  const bool i_inline = d->index && d->index == d->inline_index;
+  size_t eb = (d->entries && !e_inline)
                   ? (size_t)d->ecap * (sizeof(Entry) + (d->generic ? sizeof(uint64_t) : 0))
                   : 0;
-  size_t ib = d->index ? (size_t)d->icap * sizeof(uint32_t) : 0;
+  size_t ib = (d->index && !i_inline) ? (size_t)d->icap * sizeof(uint32_t) : 0;
   gc_payload_sub(vm, eb + ib);
-  gc_block_free(vm, d->entries, eb);
-  gc_block_free(vm, d->index, ib);
+  if (!e_inline) gc_block_free(vm, d->entries, eb);
+  if (!i_inline) gc_block_free(vm, d->index, ib);
 }
 static void gc_free_proto(VM& vm, GCObject* o) {  Proto* p = (Proto*)o;
   if (p->arrays) {  // deser 合并块：一次 free，内部指针不单独释放
@@ -1221,8 +1222,10 @@ static void gc_free_decimal(VM&, GCObject* o) {
 }
 static void gc_free_bytearray(VM& vm, GCObject* o) {
   ByteArray* b = (ByteArray*)o;
-  gc_payload_sub(vm, b->cap);
-  gc_block_free(vm, b->data, b->cap);
+  if (b->data && b->data != b->inline_data) {
+    gc_payload_sub(vm, b->cap);
+    gc_block_free(vm, b->data, b->cap);
+  }
 }
 static void gc_free_array(VM& vm, GCObject* o) {
   Array* a = (Array*)o;
@@ -1500,6 +1503,26 @@ static void gc_relocate_fixup(GCObject* dst, GCObject* src) {
         u->slot = &u->closed;
       break;
     }
+    case T_DICT: {
+      Dict* d = reinterpret_cast<Dict*>(dst);
+      if (d->entries == reinterpret_cast<Entry*>(reinterpret_cast<char*>(src) +
+                                                  offsetof(Dict, inline_entries)))
+        d->entries = reinterpret_cast<Entry*>(reinterpret_cast<char*>(dst) +
+                                              offsetof(Dict, inline_entries));
+      if (d->index == reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(src) +
+                                                  offsetof(Dict, inline_index)))
+        d->index = reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(dst) +
+                                               offsetof(Dict, inline_index));
+      break;
+    }
+    case T_BYTEARRAY: {
+      ByteArray* b = reinterpret_cast<ByteArray*>(dst);
+      if (b->data == reinterpret_cast<uint8_t*>(reinterpret_cast<char*>(src) +
+                                                offsetof(ByteArray, inline_data)))
+        b->data = reinterpret_cast<uint8_t*>(reinterpret_cast<char*>(dst) +
+                                             offsetof(ByteArray, inline_data));
+      break;
+    }
     default:
       break;
   }
@@ -1674,8 +1697,11 @@ static void gc_trace_extra_roots(void* user, mm::SlotVisitor&) {
 }
 
 static void gc_bump_addr_epoch(VM& vm);
-static void gc_on_collection_end(void* user, bool) {
-  gc_bump_addr_epoch(*static_cast<VM*>(user));
+static void gc_bump_young_epoch(VM& vm);
+static void gc_on_collection_end(void* user, bool major) {
+  VM& vm = *static_cast<VM*>(user);
+  if (major) gc_bump_addr_epoch(vm);   // 老年代清扫释放/复用地址 → 老年代键槽失效
+  else gc_bump_young_epoch(vm);        // 年轻代回收/搬迁 → 仅年轻代键槽失效（老年代键留存）
 }
 
 static void gc_install_hooks(VM& vm) {
@@ -1725,10 +1751,18 @@ void* gc_alloc_old(VM& vm, TypeTag tt, size_t size) {
 // ===========================================================================
 static void gc_bump_addr_epoch(VM& vm) {
   ++vm.ic_addr_epoch;
-  if (!vm.ic_addr_epoch) {
-    // 16 位地址代际回绕：把填充代际（valid）也前推一次，使全部旧槽在执行侧和 GC
-    // 遍历侧同时失效——否则旧的地址键可能与新对象"同代同址"造成假命中。
+  if (vm.ic_addr_epoch >= 0x8000u) {
+    // 15 位地址代际回绕（bit15 留给年轻代标志）：把填充代际（valid）也前推一次，
+    // 使全部旧槽在执行侧和 GC 遍历侧同时失效——否则旧地址键可能与新对象"同代同址"假命中。
     vm.ic_addr_epoch = 1;
+    ++vm.ic_epoch;
+    if (!vm.ic_epoch) vm.ic_epoch = 1;
+  }
+}
+static void gc_bump_young_epoch(VM& vm) {
+  ++vm.ic_young_epoch;
+  if (vm.ic_young_epoch >= 0x8000u) {
+    vm.ic_young_epoch = 1;
     ++vm.ic_epoch;
     if (!vm.ic_epoch) vm.ic_epoch = 1;
   }

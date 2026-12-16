@@ -2,46 +2,315 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 
 #include "gc.h"
 
 namespace pyl::mm {
 
-void OldSpace::prepare_conservative_index() noexcept {
-  index_.clear();
-  index_ready_ = false;
-  try {
-    auto add = [&](GCObject* head) {
-      for (GCObject* o = head; o; o = o->next)
-        index_.push_back(Range{reinterpret_cast<uintptr_t>(o), o->size, o});
-    };
-    add(head_);
-    add(sweep_head_);  // 增量清扫期：待扫链也可能被精确定位到
-    std::sort(index_.begin(), index_.end(),
-              [](const Range& a, const Range& b) { return a.lo < b.lo; });
-    index_ready_ = !index_.empty();
-  } catch (...) {
-    // 元数据 OOM：保守老年代根不可用，但精确根/标记清扫不受影响。
-    invalidate_index();
-  }
+namespace {
+constexpr uint32_t kClassSizes[kOldNumClasses] = {
+    16,   32,   48,   64,   80,   96,   112,  128,  144,  160,
+    176,  192,  208,  224,  240,  256,  320,  384,  448,  512,
+    640,  768,  896,  1024, 1536, 2048, 3072, 4096,
+};
+static_assert(kClassSizes[kOldNumClasses - 1] == kOldMaxClassBytes,
+              "class table endpoint must match kOldMaxClassBytes");
+static_assert(kOldPageBytes % kOldMaxClassBytes == 0, "page must hold max class");
+}  // namespace
+
+uint32_t OldSpace::class_bytes(uint32_t cid) noexcept {
+  return cid < kOldNumClasses ? kClassSizes[cid] : 0;
 }
 
-GCObject* OldSpace::object_start_for(const void* p) const noexcept {
-  if (!index_ready_ || !p) return nullptr;
-  const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
-  auto it = std::upper_bound(
-      index_.begin(), index_.end(), addr,
-      [](uintptr_t v, const Range& r) { return v < r.lo; });
-  if (it == index_.begin()) return nullptr;
-  --it;
-  if (addr >= it->lo && addr < it->lo + it->size) return it->obj;
+uint32_t OldSpace::class_for_size(size_t size) noexcept {
+  if (size <= 256) return (uint32_t)(size / 16u) - 1u;
+  for (uint32_t i = 16; i < kOldNumClasses; ++i)
+    if (size <= kClassSizes[i]) return i;
+  return kOldNumClasses;
+}
+
+// ===========================================================================
+// 页表（16 KiB 桶 hash，开放寻址 + 墓碑）
+// ===========================================================================
+namespace {
+inline size_t old_map_hash(uintptr_t key, size_t mask) noexcept {
+  return (size_t)((key * 11400714819323198485ull) & mask);
+}
+}  // namespace
+
+OldSpace::OldPage* OldSpace::map_find_for_addr(const void* p) const noexcept {
+  if (page_map_.empty() || !p) return nullptr;
+  const uintptr_t bucket = reinterpret_cast<uintptr_t>(p) >> kOldPageShift;
+  const uintptr_t key = bucket + 1;
+  const size_t mask = page_map_.size() - 1;
+  const uint8_t* cp = static_cast<const uint8_t*>(p);
+  size_t i = old_map_hash(key, mask);
+  for (size_t probe = 0; probe < page_map_.size(); ++probe) {
+    const PageMapEntry& e = page_map_[i];
+    if (e.key == 0) return nullptr;
+    if (e.key == key && e.page) {
+      if (cp >= e.page->base && cp < e.page->base + e.page->capacity) return e.page;
+    }
+    i = (i + 1) & mask;
+  }
   return nullptr;
 }
 
-bool OldSpace::contains(const void* p) const noexcept {
-  return object_start_for(p) != nullptr;
+bool OldSpace::map_grow(size_t ncap) {
+  if (ncap < 64) ncap = 64;
+  // 保持 2 的幂
+  size_t cap = 64;
+  while (cap < ncap) cap <<= 1;
+  std::vector<PageMapEntry> ne;
+  try {
+    ne.assign(cap, PageMapEntry{0, nullptr});
+  } catch (...) {
+    return false;
+  }
+  const size_t mask = cap - 1;
+  size_t used = 0;
+  for (const PageMapEntry& e : page_map_) {
+    if (e.key == 0 || e.key == kMapTomb) continue;
+    size_t i = old_map_hash(e.key, mask);
+    while (ne[i].key != 0) i = (i + 1) & mask;
+    ne[i] = e;
+    ++used;
+  }
+  page_map_.swap(ne);
+  page_map_used_ = used;
+  page_map_tomb_ = 0;
+  return true;
 }
 
+bool OldSpace::map_ensure_room() {
+  if (page_map_.empty()) return map_grow(256);
+  const size_t cap = page_map_.size();
+  if ((page_map_used_ + page_map_tomb_ + 1) * 10 < cap * 7) return true;
+  // 墓碑主导：同容量重哈希整理；否则倍增
+  return map_grow(page_map_used_ * 10 < cap * 4 ? cap : cap * 2);
+}
+
+bool OldSpace::map_insert(uintptr_t key, OldPage* page) {
+  if (!map_ensure_room()) return false;
+  const size_t mask = page_map_.size() - 1;
+  size_t i = old_map_hash(key, mask);
+  size_t first_tomb = SIZE_MAX;
+  for (;;) {
+    PageMapEntry& e = page_map_[i];
+    if (e.key == 0) {
+      size_t slot = first_tomb != SIZE_MAX ? first_tomb : i;
+      if (first_tomb != SIZE_MAX) page_map_tomb_--;
+      page_map_[slot].key = key;
+      page_map_[slot].page = page;
+      page_map_used_++;
+      return true;
+    }
+    if (e.key == key && e.page == page) return true;
+    if (e.key == kMapTomb && first_tomb == SIZE_MAX) first_tomb = i;
+    i = (i + 1) & mask;
+  }
+}
+
+void OldSpace::map_erase_page(uintptr_t key, OldPage* page) noexcept {
+  if (page_map_.empty()) return;
+  const size_t mask = page_map_.size() - 1;
+  size_t i = old_map_hash(key, mask);
+  for (size_t probe = 0; probe < page_map_.size(); ++probe) {
+    PageMapEntry& e = page_map_[i];
+    if (e.key == 0) return;
+    if (e.key == key && e.page == page) {
+      e.key = kMapTomb;
+      e.page = nullptr;
+      page_map_used_--;
+      page_map_tomb_++;
+    }
+    i = (i + 1) & mask;
+  }
+}
+
+void OldSpace::map_clear() noexcept {
+  page_map_.clear();
+  page_map_used_ = 0;
+  page_map_tomb_ = 0;
+}
+
+void OldSpace::erase_page_map(OldPage* pg) noexcept {
+  if (!pg) return;
+  for (uintptr_t k = pg->first_bucket; k <= pg->last_bucket; ++k) {
+    map_erase_page(k, pg);
+    if (k == ~uintptr_t(0)) break;
+  }
+}
+
+// ===========================================================================
+// 空闲链
+// ===========================================================================
+void OldSpace::link_free_list(OldPage* pg) {
+  if (!pg || pg->class_id >= kOldNumClasses || pg->in_free_list) return;
+  const uint32_t cid = pg->class_id;
+  pg->next_free = class_free_head_[cid];
+  class_free_head_[cid] = pg;
+  pg->in_free_list = 1;
+}
+
+void OldSpace::unlink_free_list(OldPage* pg) {
+  if (!pg || !pg->in_free_list || pg->class_id >= kOldNumClasses) return;
+  OldPage** pp = &class_free_head_[pg->class_id];
+  while (*pp) {
+    if (*pp == pg) {
+      *pp = pg->next_free;
+      break;
+    }
+    pp = &(*pp)->next_free;
+  }
+  pg->next_free = nullptr;
+  pg->in_free_list = 0;
+}
+
+// ===========================================================================
+// 页分配
+// ===========================================================================
+OldSpace::OldPage* OldSpace::alloc_small_page(uint32_t cid) {
+  if (!alloc_ || !alloc_->valid()) return nullptr;
+  // 找到仍有未切出页的 Arena
+  while (true) {
+    if (cur_arena_ < arenas_.size() &&
+        arenas_[cur_arena_].pages_used < kOldArenaPages)
+      break;
+    if (cur_arena_ + 1 < arenas_.size()) {
+      cur_arena_++;
+      continue;
+    }
+    // 新 Arena：raw = arena_bytes + page_bytes（手动对齐到 kOldPageBytes）
+    void* raw = alloc_->alloc(kOldArenaBytes + kOldPageBytes);
+    if (!raw) return nullptr;
+    const uintptr_t rb = reinterpret_cast<uintptr_t>(raw);
+    const uintptr_t ab = (rb + kOldPageBytes - 1u) & ~(uintptr_t(kOldPageBytes) - 1u);
+    OldArena a{static_cast<uint8_t*>(raw), reinterpret_cast<uint8_t*>(ab), 0};
+    try {
+      arenas_.push_back(a);
+    } catch (...) {
+      alloc_->free(raw, kOldArenaBytes + kOldPageBytes);
+      return nullptr;
+    }
+    cur_arena_ = static_cast<uint32_t>(arenas_.size() - 1);
+    break;
+  }
+  OldArena& ar = arenas_[cur_arena_];
+  const uint32_t pi = ar.pages_used++;
+  uint8_t* base = ar.base + static_cast<size_t>(pi) * kOldPageBytes;
+
+  OldPage* pg = nullptr;
+  try {
+    pg = new OldPage();
+  } catch (...) {
+    ar.pages_used--;
+    return nullptr;
+  }
+  std::memset(pg, 0, sizeof(OldPage));
+  pg->base = base;
+  pg->raw = nullptr;
+  pg->raw_bytes = 0;
+  pg->capacity = static_cast<uint32_t>(kOldPageBytes);
+  pg->obj_size = kClassSizes[cid];
+  pg->obj_count = pg->capacity / pg->obj_size;
+  pg->alloc_cursor = 0;
+  pg->free_head = static_cast<uint32_t>(kFreeNone);
+  pg->live_count = 0;
+  pg->class_id = static_cast<uint16_t>(cid);
+  pg->in_sweep = 0;
+  pg->in_free_list = 0;
+  pg->pending_free = 0;
+  pg->arena_idx = cur_arena_;
+  pg->arena_page = pi;
+  pg->next_free = nullptr;
+  const uintptr_t b = reinterpret_cast<uintptr_t>(base) >> kOldPageShift;
+  pg->first_bucket = b + 1;
+  pg->last_bucket = b + 1;  // 页 16 KiB 对齐，恰占一个桶
+
+  if (!map_insert(pg->first_bucket, pg)) {
+    delete pg;
+    ar.pages_used--;
+    return nullptr;
+  }
+  try {
+    pages_.push_back(pg);
+  } catch (...) {
+    map_erase_page(pg->first_bucket, pg);
+    delete pg;
+    ar.pages_used--;
+    return nullptr;
+  }
+  return pg;
+}
+
+OldSpace::OldPage* OldSpace::alloc_large_page(size_t size) {
+  if (!alloc_ || !alloc_->valid()) return nullptr;
+  if (size > 0xFFFFFFFFu || size + kObjectAlign > 0xFFFFFFFFu) return nullptr;
+  const size_t raw_bytes = size + kObjectAlign;
+  void* raw = alloc_->alloc(raw_bytes);
+  if (!raw) return nullptr;
+  uint8_t* base = reinterpret_cast<uint8_t*>(
+      (reinterpret_cast<uintptr_t>(raw) + kObjectAlign - 1u) & ~(uintptr_t(kObjectAlign) - 1u));
+
+  OldPage* pg = nullptr;
+  try {
+    pg = new OldPage();
+  } catch (...) {
+    alloc_->free(raw, raw_bytes);
+    return nullptr;
+  }
+  std::memset(pg, 0, sizeof(OldPage));
+  pg->base = base;
+  pg->raw = static_cast<uint8_t*>(raw);
+  pg->raw_bytes = static_cast<uint32_t>(raw_bytes);
+  pg->capacity = static_cast<uint32_t>(size);
+  pg->obj_size = static_cast<uint32_t>(size);
+  pg->obj_count = 1;
+  pg->alloc_cursor = 1;
+  pg->free_head = static_cast<uint32_t>(kFreeNone);
+  pg->live_count = 0;
+  pg->class_id = kOldLargeClass;
+  pg->in_sweep = 0;
+  pg->in_free_list = 0;
+  pg->pending_free = 0;
+  const uintptr_t b0 = reinterpret_cast<uintptr_t>(base) >> kOldPageShift;
+  const uintptr_t b1 = reinterpret_cast<uintptr_t>(base + size - 1) >> kOldPageShift;
+  pg->first_bucket = b0 + 1;
+  pg->last_bucket = b1 + 1;
+
+  uintptr_t inserted_last = pg->first_bucket - 1;
+  bool ok = true;
+  for (uintptr_t k = pg->first_bucket; k <= pg->last_bucket; ++k) {
+    if (!map_insert(k, pg)) {
+      ok = false;
+      break;
+    }
+    inserted_last = k;
+  }
+  if (!ok) {
+    for (uintptr_t k = pg->first_bucket; k <= inserted_last; ++k)
+      map_erase_page(k, pg);
+    alloc_->free(raw, raw_bytes);
+    delete pg;
+    return nullptr;
+  }
+  try {
+    pages_.push_back(pg);
+  } catch (...) {
+    for (uintptr_t k = pg->first_bucket; k <= pg->last_bucket; ++k)
+      map_erase_page(k, pg);
+    alloc_->free(raw, raw_bytes);
+    delete pg;
+    return nullptr;
+  }
+  return pg;
+}
+
+// ===========================================================================
+// 分配 / 查询
+// ===========================================================================
 GCObject* OldSpace::allocate(TypeTag tt, size_t size) {
   if (!alloc_ || !alloc_->valid()) return nullptr;
   if (size < sizeof(GCObject)) size = sizeof(GCObject);
@@ -50,106 +319,282 @@ GCObject* OldSpace::allocate(TypeTag tt, size_t size) {
   // align_up 可能把 0xFFFFFFF1..0xFFFFFFFF 推到 2^32；截断为 0 会破坏 size/free 账目。
   if (size > 0xFFFFFFFFu) return nullptr;
 
-  void* mem = alloc_->alloc(size);
-  if (!mem) return nullptr;
+  if (!direct_alloc_ && size <= kOldMaxClassBytes) {
+    const uint32_t cid = class_for_size(size);
+    if (cid >= kOldNumClasses) return nullptr;
+    OldPage* pg = class_free_head_[cid];
+    if (!pg) {
+      pg = alloc_small_page(cid);
+      if (!pg) return nullptr;
+      link_free_list(pg);
+    }
+    uint32_t idx;
+    if (pg->free_head != kFreeNone) {
+      idx = pg->free_head;
+      pg->free_head = *reinterpret_cast<uint32_t*>(pg->base + static_cast<size_t>(idx) * pg->obj_size);
+    } else {
+      idx = pg->alloc_cursor++;
+    }
+    pg->live_bits[idx >> 6] |= (uint64_t(1) << (idx & 63));
+    pg->live_count++;
+    if (pg->free_head == kFreeNone && pg->alloc_cursor >= pg->obj_count && pg->in_free_list)
+      unlink_free_list(pg);
+    GCObject* obj =
+        reinterpret_cast<GCObject*>(pg->base + static_cast<size_t>(idx) * pg->obj_size);
+    std::memset(obj, 0, size);
+    obj->next = nullptr;
+    obj->size = static_cast<uint32_t>(size);
+    obj->tt = static_cast<uint8_t>(tt);
+    obj->marked = static_cast<uint16_t>(OBJ_OLD | kAgeOld);
+    bytes_ += size;
+    return obj;
+  }
 
-  auto* obj = static_cast<GCObject*>(mem);
+  OldPage* pg = alloc_large_page(size);
+  if (!pg) return nullptr;
+  pg->live_bits[0] = 1;
+  pg->live_count = 1;
+  GCObject* obj = reinterpret_cast<GCObject*>(pg->base);
   std::memset(obj, 0, size);
-  obj->next = head_;
+  obj->next = nullptr;
   obj->size = static_cast<uint32_t>(size);
-  obj->tt = tt;
+  obj->tt = static_cast<uint8_t>(tt);
   obj->marked = static_cast<uint16_t>(OBJ_OLD | kAgeOld);
-
-  head_ = obj;
   bytes_ += size;
   return obj;
 }
 
+GCObject* OldSpace::object_start_for(const void* p) const noexcept {
+  if (!p || page_map_.empty()) return nullptr;
+  OldPage* pg = map_find_for_addr(p);
+  if (!pg) return nullptr;
+  const uint8_t* cp = static_cast<const uint8_t*>(p);
+  if (cp < pg->base || cp >= pg->base + pg->capacity) return nullptr;
+  if (pg->class_id == kOldLargeClass) {
+    return (pg->live_bits[0] & 1u) ? reinterpret_cast<GCObject*>(pg->base) : nullptr;
+  }
+  const size_t off = static_cast<size_t>(cp - pg->base);
+  const uint32_t idx = static_cast<uint32_t>(off / pg->obj_size);
+  if (idx >= pg->obj_count) return nullptr;
+  if (!(pg->live_bits[idx >> 6] & (uint64_t(1) << (idx & 63)))) return nullptr;
+  return reinterpret_cast<GCObject*>(pg->base + static_cast<size_t>(idx) * pg->obj_size);
+}
+
+bool OldSpace::contains(const void* p) const noexcept {
+  return object_start_for(p) != nullptr;
+}
+
+// ===========================================================================
+// 销毁 / 遍历
+// ===========================================================================
+void OldSpace::for_each_object(ObjectFn fn, void* ctx) const {
+  if (!fn) return;
+  for_each([&](GCObject* obj) { fn(ctx, obj); });
+}
+
+void OldSpace::destroy(Heap& heap) {
+  const TypeDescriptor* types = heap.type_table();
+  for (OldPage* pg : pages_) {
+    if (!pg) continue;
+    if (pg->class_id == kOldLargeClass) {
+      if (pg->live_bits[0] & 1u) {
+        GCObject* obj = reinterpret_cast<GCObject*>(pg->base);
+        const TypeDescriptor& td = types[obj->tt < kTypeCount ? obj->tt : 0];
+        if (td.free_payload) td.free_payload(heap, obj);
+      }
+      continue;
+    }
+    for (uint32_t wi = 0; wi < kOldBitWords; ++wi) {
+      uint64_t w = pg->live_bits[wi];
+      while (w) {
+        const uint32_t b = static_cast<uint32_t>(__builtin_ctzll(w));
+        const uint32_t idx = wi * 64u + b;
+        if (idx < pg->obj_count) {
+          GCObject* obj =
+              reinterpret_cast<GCObject*>(pg->base + static_cast<size_t>(idx) * pg->obj_size);
+          const TypeDescriptor& td = types[obj->tt < kTypeCount ? obj->tt : 0];
+          if (td.free_payload) td.free_payload(heap, obj);
+        }
+        w &= w - 1u;
+      }
+    }
+  }
+  for (OldPage* pg : pages_) {
+    if (!pg) continue;
+    if (pg->class_id == kOldLargeClass && pg->raw) alloc_->free(pg->raw, pg->raw_bytes);
+    delete pg;
+  }
+  for (const OldArena& a : arenas_) {
+    if (a.raw) alloc_->free(a.raw, kOldArenaBytes + kOldPageBytes);
+  }
+  for (uint32_t i = 0; i < kOldNumClasses; ++i) class_free_head_[i] = nullptr;
+  arenas_.clear();
+  pages_.clear();
+  sweep_pages_.clear();
+  map_clear();
+  bytes_ = 0;
+  cur_arena_ = 0;
+  sweep_page_idx_ = 0;
+  sweep_slot_ = 0;
+  sweeping_ = false;
+}
+
+// ===========================================================================
+// 标记-清扫 / 增量清扫
+// ===========================================================================
 void OldSpace::begin_sweep() {
-  invalidate_index();
-  sweep_head_ = head_;
-  sweep_cursor_ = sweep_head_;
-  head_ = nullptr;
-  pending_bytes_ = bytes_;  // 待扫链总量：bytes() 在清扫期间仍反映真实占用
-  bytes_ = 0;  // 重新累计：新分配 + 幸存者
+  sweep_pages_ = pages_;  // 可能抛 bad_alloc：由 Heap 元数据异常收口
+  sweeping_ = true;
+  sweep_page_idx_ = 0;
+  sweep_slot_ = 0;
+  for (uint32_t i = 0; i < kOldNumClasses; ++i) class_free_head_[i] = nullptr;
+  for (OldPage* pg : sweep_pages_) {
+    pg->in_sweep = 1;
+    pg->in_free_list = 0;
+    pg->next_free = nullptr;
+  }
 }
 
 bool OldSpace::sweep_step(Heap& heap, size_t budget_bytes) {
+  if (!sweeping_) return false;
   const TypeDescriptor* types = heap.type_table();
   size_t scanned = 0;
-  while (sweep_cursor_) {
-    if (scanned >= budget_bytes && scanned != 0) break;
-    GCObject* obj = sweep_cursor_;
-    sweep_cursor_ = obj->next;
-    // sweep_head_ 必须始终指向待扫链首：已处理节点会被重链到 head_ 或释放，
-    // 若仍留在 sweep_head_ 上，vm_destroy 的 destroy() 会把它二次释放。
-    if (obj == sweep_head_) sweep_head_ = sweep_cursor_;
-    obj->next = nullptr;
-    scanned += obj->size;
-    if (pending_bytes_ >= obj->size) pending_bytes_ -= obj->size;
-    else pending_bytes_ = 0;
-
-    if (heap.is_marked_major(obj)) {
-      // 幸存：保留驻留/哈希/终结/**记忆集**等标志，复位颜色/运行时位，统一升 OLD。
-      // OBJ_REMEMBERED 必须保留：精确记忆集依赖“老对象入集”跨 major 延续；
-      // 清位会把清扫窗口内新登记的老→幼边丢掉。
-      obj->marked &= static_cast<uint16_t>(
-          ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED |
-            OBJ_EPOCH_MASK | OBJ_OLD));
-      obj->marked |= static_cast<uint16_t>(heap.current_white() | OBJ_OLD | OBJ_AGE_OLD);
-      obj->next = head_;
-      head_ = obj;
-      bytes_ += obj->size;
-    } else {
-      heap.note_old_object_freed(obj);
-      const TypeDescriptor& td = types[obj->tt < kTypeCount ? obj->tt : 0];
-      if (td.free_payload) td.free_payload(heap, obj);
-      const size_t obj_size = obj->size;
-      alloc_->free(obj, obj_size);
+  while (sweep_page_idx_ < sweep_pages_.size()) {
+    OldPage* pg = sweep_pages_[sweep_page_idx_];
+    if (!pg || pg->pending_free) {
+      sweep_page_idx_++;
+      sweep_slot_ = 0;
+      continue;
+    }
+    if (pg->class_id == kOldLargeClass) {
+      if (sweep_slot_ == 0 && (pg->live_bits[0] & 1u)) {
+        GCObject* obj = reinterpret_cast<GCObject*>(pg->base);
+        const size_t osz = obj->size;
+        if (budget_bytes != 0 && scanned >= budget_bytes && scanned != 0) return true;
+        scanned += osz;
+        if (!heap.is_marked_major(obj)) {
+          pg->live_bits[0] &= ~uint64_t(1);
+          pg->live_count = 0;
+          bytes_ = (bytes_ >= osz) ? bytes_ - osz : 0;
+          heap.note_old_object_freed(obj);
+          const TypeDescriptor& td = types[obj->tt < kTypeCount ? obj->tt : 0];
+          if (td.free_payload) td.free_payload(heap, obj);
+          pg->pending_free = 1;  // raw 释放延迟到 finish_sweep
+        } else {
+          obj->marked = static_cast<uint16_t>(
+              (obj->marked & static_cast<uint16_t>(
+                                 ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED |
+                                   OBJ_EPOCH_MASK | OBJ_OLD))) |
+              heap.current_white() | OBJ_OLD | OBJ_AGE_OLD);
+        }
+      }
+      sweep_page_idx_++;
+      sweep_slot_ = 0;
+      continue;
+    }
+    bool page_done = false;
+    while (sweep_slot_ < pg->obj_count) {
+      uint32_t word = sweep_slot_ >> 6;
+      uint64_t mask = pg->live_bits[word] & (~uint64_t(0) << (sweep_slot_ & 63));
+      while (!mask) {
+        word++;
+        if (word >= kOldBitWords) break;
+        mask = pg->live_bits[word];
+      }
+      if (!mask) {
+        page_done = true;
+        break;
+      }
+      const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(mask));
+      const uint32_t idx = word * 64u + bit;
+      if (idx >= pg->obj_count) {
+        page_done = true;
+        break;
+      }
+      GCObject* obj =
+          reinterpret_cast<GCObject*>(pg->base + static_cast<size_t>(idx) * pg->obj_size);
+      const size_t osz = obj->size;
+      if (budget_bytes != 0 && scanned >= budget_bytes && scanned != 0) {
+        sweep_slot_ = idx;
+        return true;
+      }
+      scanned += osz;
+      const uint64_t bitmask = uint64_t(1) << (idx & 63);
+      if (!heap.is_marked_major(obj)) {
+        pg->live_bits[idx >> 6] &= ~bitmask;
+        pg->live_count--;
+        bytes_ = (bytes_ >= osz) ? bytes_ - osz : 0;
+        heap.note_old_object_freed(obj);
+        const TypeDescriptor& td = types[obj->tt < kTypeCount ? obj->tt : 0];
+        if (td.free_payload) td.free_payload(heap, obj);
+        // 槽位归还本页空闲链（链指针存槽首 4B；必须在 free_payload 之后写）
+        *reinterpret_cast<uint32_t*>(pg->base + static_cast<size_t>(idx) * pg->obj_size) =
+            pg->free_head;
+        pg->free_head = idx;
+      } else {
+        obj->marked = static_cast<uint16_t>(
+            (obj->marked & static_cast<uint16_t>(
+                               ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED |
+                                 OBJ_EPOCH_MASK | OBJ_OLD))) |
+            heap.current_white() | OBJ_OLD | OBJ_AGE_OLD);
+      }
+      sweep_slot_ = idx + 1;
+    }
+    if (page_done || sweep_slot_ >= pg->obj_count) {
+      sweep_page_idx_++;
+      sweep_slot_ = 0;
     }
   }
-  return sweep_cursor_ != nullptr;
+  return false;
 }
 
 void OldSpace::finish_sweep() {
-  sweep_head_ = nullptr;
-  sweep_cursor_ = nullptr;
-  pending_bytes_ = 0;
-}
-
-void OldSpace::for_each_object(ObjectFn fn, void* ctx) const {
-  if (!fn) return;
-  for (GCObject* o = head_; o; o = o->next) fn(ctx, o);
-  for (GCObject* o = sweep_head_; o; o = o->next) fn(ctx, o);
+  if (!sweeping_) {
+    sweep_pages_.clear();
+    sweep_page_idx_ = 0;
+    sweep_slot_ = 0;
+    return;
+  }
+  bool any_deleted = false;
+  for (OldPage* pg : sweep_pages_) {
+    if (!pg) continue;
+    pg->in_sweep = 0;
+    if (pg->class_id == kOldLargeClass) {
+      if (pg->pending_free == 1) {
+        pg->pending_free = 2;  // 标记待删（raw 在重建 pages_ 后释放）
+        erase_page_map(pg);
+        any_deleted = true;
+      }
+    } else {
+      if (pg->free_head != kFreeNone || pg->alloc_cursor < pg->obj_count) link_free_list(pg);
+    }
+  }
+  if (any_deleted) {
+    std::vector<OldPage*> np;
+    for (OldPage* pg : pages_) {
+      if (!pg || pg->pending_free) continue;
+      np.push_back(pg);
+    }
+    pages_.swap(np);
+    for (OldPage* pg : sweep_pages_) {
+      if (!pg) continue;
+      if (pg->pending_free == 2) {
+        if (pg->raw) alloc_->free(pg->raw, pg->raw_bytes);
+        delete pg;
+      }
+    }
+  }
+  sweep_pages_.clear();
+  sweep_page_idx_ = 0;
+  sweep_slot_ = 0;
+  sweeping_ = false;
 }
 
 void OldSpace::sweep(Heap& heap) {
   begin_sweep();
-  while (sweep_step(heap, SIZE_MAX)) {}
+  while (sweep_step(heap, SIZE_MAX)) {
+  }
   finish_sweep();
-}
-
-void OldSpace::destroy(Heap& heap) {
-  invalidate_index();
-  const TypeDescriptor* types = heap.type_table();
-  auto free_list = [&](GCObject* head) {
-    GCObject* obj = head;
-    while (obj) {
-      GCObject* next = obj->next;
-      const TypeDescriptor& td = types[obj->tt < kTypeCount ? obj->tt : 0];
-      if (td.free_payload) td.free_payload(heap, obj);
-      const size_t size = obj->size;
-      if (alloc_) alloc_->free(obj, size);
-      obj = next;
-    }
-  };
-  free_list(head_);
-  free_list(sweep_head_);
-  head_ = nullptr;
-  sweep_head_ = nullptr;
-  sweep_cursor_ = nullptr;
-  bytes_ = 0;
-  pending_bytes_ = 0;
 }
 
 }  // namespace pyl::mm

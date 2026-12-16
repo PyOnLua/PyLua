@@ -1487,7 +1487,7 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       keys[i] = keyf == VAL_NONE ? items[i] : pyl_call(vm, keyf, &items[i], 1);
       // keys_l 可能在 key 回调触发的 minor 中被晋升：写入年轻 key 须补屏障
       gc_barrier(vm, (GCObject*)keys_l, keys[i]);
-      if (l->size != sz) pyl_error(vm, EXC_VALUE, "list modified during sort");
+      if (l->size != sz) pyl_error(vm, EXC_VALUE, "list modified during sort");  // nonmoving: 本段 MoveFreeze 窗内 l 不搬
     }
     // ---- Timsort 主干：run 检测 + minrun + 二分插入扩展 + run 栈自然归并 ----
     // 。稳定/key 缓存/改动检测协议全保留：dcmp 每次比较后照查尺寸哨兵；等值恒取左（含 NaN c==2 按 0 处理）

@@ -685,6 +685,15 @@ MemView* pyl_new_memview(VM& vm, Value owner) {
     }
   } else {
     ByteArray* b = (ByteArray*)o;
+    if (b->data == b->inline_data) {
+      // 内联缓冲随 ByteArray 搬迁，导出前先外置到稳定堆块（视图 data 指针必须地址恒定）
+      uint32_t nc = b->cap ? b->cap : BYTEARRAY_INLINE_CAP;
+      uint8_t* nb = (uint8_t*)gc_block_alloc_checked(vm, nc);
+      if (b->size) memcpy(nb, b->inline_data, b->size);
+      b->data = nb;
+      b->cap = nc;
+      gc_payload_add(vm, nc);
+    }
     d = b->data;
     n = b->size;
     ro = 0;
@@ -1314,8 +1323,22 @@ Bytes* pyl_bytes_concat(VM& vm, const void* a, uint32_t an,
 void bytearray_reserve(VM& vm, ByteArray* b, uint32_t need) {
   if (need <= b->cap) return;
   if (need > 0x7FFFFFFFu) pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
+  if (!b->data && need <= BYTEARRAY_INLINE_CAP) {
+    b->data = b->inline_data;
+    b->cap = BYTEARRAY_INLINE_CAP;
+    return;
+  }
+  const bool was_inline = b->data && b->data == b->inline_data;
   uint32_t nc = b->cap ? b->cap : 8;
   while (nc < need) nc *= 2;
+  if (was_inline) {
+    uint8_t* nb = (uint8_t*)gc_block_alloc_checked(vm, nc);
+    if (b->size) memcpy(nb, b->inline_data, b->size);
+    b->data = nb;
+    b->cap = nc;
+    gc_payload_add(vm, nc);  // 内联字节不计 payload，外置后计全量
+    return;
+  }
   b->data = (uint8_t*)gc_block_grow_checked(vm, b->data, b->cap, nc);
   gc_payload_add(vm, (size_t)nc - b->cap);
   b->cap = nc;
@@ -1478,6 +1501,12 @@ static uint64_t hash_plain(VM& vm, Value v) {
 static constexpr uint32_t DICT_MAX_ECAP = 0x20000000u;
 
 // 扩容/压缩：重建条目块与索引表。不跑用户代码（见哈希备注注）；新块建好才释放旧块——分配失败抛错时字典原样
+static inline bool dict_entries_inline(const Dict* d) {
+  return d->entries == d->inline_entries;
+}
+static inline bool dict_index_inline(const Dict* d) {
+  return d->index == d->inline_index;
+}
 static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
   if (new_ecap > DICT_MAX_ECAP) pyl_error(vm, EXC_MEMORY, "dict too large");
   if (d->elive >= DICT_MAX_ECAP) pyl_error(vm, EXC_MEMORY, "dict too large");
@@ -1490,32 +1519,45 @@ static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
     new_ecap *= 2;
   }
   Entry* oe = d->entries;
+  const uint32_t old_ecap = d->ecap;
+  const uint32_t old_icap = d->icap;
+  uint32_t* oi = d->index;
+  const bool old_e_inline = oe && oe == d->inline_entries;
+  const bool old_i_inline = oi && oi == d->inline_index;
   uint64_t* om = dict_memo(d);
   uint32_t nicap = 8;
   // uint64 比较：避免 new_ecap*2 在 uint32 域回绕（H15）
   const uint64_t nicap_need = (uint64_t)new_ecap * 2;
   while ((uint64_t)nicap < nicap_need) nicap <<= 1;
-  size_t ne_bytes = dict_entries_bytes(new_ecap, d->generic != 0);
-  size_t ni_bytes = (size_t)nicap * sizeof(uint32_t);
-  Entry* ne = (Entry*)gc_block_alloc(vm, ne_bytes);
-  uint32_t* ni = (uint32_t*)gc_block_alloc(vm, ni_bytes);
-  if (!ne || !ni) {
-    gc_block_free(vm, ne, ne_bytes);
-    gc_block_free(vm, ni, ni_bytes);
-    ne = nullptr;  // R12：规范 §8 释放后置空
-    ni = nullptr;  // R12
-    vm.gc.oom_pending = 1;  // 下一个安全点补一次全量回收（同 pyl_realloc_checked）
-    pyl_throw_oom(vm, ne_bytes);
+  const size_t ne_bytes = dict_entries_bytes(new_ecap, d->generic != 0);
+  const size_t ni_bytes = (size_t)nicap * sizeof(uint32_t);
+  const bool new_inline = !d->generic && new_ecap <= DICT_INLINE_ECAP && nicap <= DICT_INLINE_ICAP;
+  Entry* ne = nullptr;
+  uint32_t* ni = nullptr;
+  if (new_inline) {
+    ne = d->inline_entries;
+    ni = d->inline_index;
+  } else {
+    ne = (Entry*)gc_block_alloc(vm, ne_bytes);
+    ni = (uint32_t*)gc_block_alloc(vm, ni_bytes);
+    if (!ne || !ni) {
+      gc_block_free(vm, ne, ne_bytes);
+      gc_block_free(vm, ni, ni_bytes);
+      ne = nullptr;  // R12：规范 §8 释放后置空
+      ni = nullptr;  // R12
+      vm.gc.oom_pending = 1;  // 下一个安全点补一次全量回收（同 pyl_realloc_checked）
+      pyl_throw_oom(vm, ne_bytes);
+    }
   }
   uint64_t* nm = d->generic ? (uint64_t*)(ne + new_ecap) : nullptr;
   memset(ni, 0, ni_bytes);
   uint32_t n = 0;
   uint64_t kb = 0;
   for (uint32_t i = 0; i < d->esize; i++) {
-    Value k = oe[i].k;
-    if (k == VAL_UNDEF) continue;
-    ne[n] = oe[i];
-    uint64_t h = key_needs_memo(k) ? om[i] : hash_plain(vm, k);
+    Entry ent = oe ? oe[i] : Entry{VAL_UNDEF, VAL_UNDEF};
+    if (ent.k == VAL_UNDEF) continue;
+    ne[n] = ent;
+    uint64_t h = key_needs_memo(ent.k) ? (om ? om[i] : 0) : hash_plain(vm, ent.k);
     kb |= dict_key_bloom_bit((uint32_t)h);
     if (nm) nm[n] = h;
     uint32_t j = (uint32_t)h & (nicap - 1);
@@ -1523,19 +1565,20 @@ static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
     ni[j] = n + 1;
     n++;
   }
-  size_t old_b = dict_entries_bytes(d->ecap, d->generic != 0) +
-                 (size_t)d->icap * sizeof(uint32_t);
-  if (oe) gc_block_free(vm, oe, dict_entries_bytes(d->ecap, d->generic != 0));
+  const size_t old_e_b = (oe && !old_e_inline) ? dict_entries_bytes(old_ecap, d->generic != 0) : 0;
+  const size_t old_i_b = (oi && !old_i_inline) ? (size_t)old_icap * sizeof(uint32_t) : 0;
+  const size_t old_b = old_e_b + old_i_b;
+  if (oe && !old_e_inline && oe != ne) gc_block_free(vm, oe, old_e_b);
+  if (oi && !old_i_inline && oi != ni) gc_block_free(vm, oi, old_i_b);
   oe = nullptr;  // R12：释放后置空（om 是同一块里的备注区，一并作废）
   om = nullptr;
-  if (d->index) gc_block_free(vm, d->index, (size_t)d->icap * sizeof(uint32_t));
   d->entries = ne; d->ecap = new_ecap; d->esize = n; d->elive = n;
   d->index = ni; d->icap = nicap; d->dead = 0;
   d->head = 0;    // 条目已压实：[0, esize) 全存活
   d->key_bloom = kb;
   d->gen++;
   gc_payload_sub(vm, old_b);
-  gc_payload_add(vm, ne_bytes + ni_bytes);
+  gc_payload_add(vm, new_inline ? 0 : (ne_bytes + ni_bytes));
 }
 
 // 预置容量（P0-4：dict/set 字面量已知元素数）：一次分配 entries+index，后续插入不再触发 rehash。
@@ -1550,11 +1593,14 @@ void dict_reserve(VM& vm, Dict* d, uint32_t n) {
 }
 
 void dict_clear(VM& vm, Dict* d) {
-  gc_payload_sub(vm, dict_entries_bytes(d->ecap, d->generic != 0) +
-                        (size_t)d->icap * sizeof(uint32_t));
-  if (d->entries) gc_block_free(vm, d->entries, dict_entries_bytes(d->ecap, d->generic != 0));
+  const bool e_inline = d->entries && dict_entries_inline(d);
+  const bool i_inline = d->index && dict_index_inline(d);
+  const size_t eb = (d->entries && !e_inline) ? dict_entries_bytes(d->ecap, d->generic != 0) : 0;
+  const size_t ib = (d->index && !i_inline) ? (size_t)d->icap * sizeof(uint32_t) : 0;
+  gc_payload_sub(vm, eb + ib);
+  if (d->entries && !e_inline) gc_block_free(vm, d->entries, eb);
   d->entries = nullptr;  // R12：释放后置空
-  if (d->index) gc_block_free(vm, d->index, (size_t)d->icap * sizeof(uint32_t));
+  if (d->index && !i_inline) gc_block_free(vm, d->index, ib);
   d->index = nullptr;
   d->ecap = d->esize = d->elive = d->icap = d->dead = 0;
   d->head = 0;
@@ -1620,13 +1666,15 @@ void dict_del_at(VM& vm, Dict* d, uint32_t ei) {
 // 条目块转成带备注区的布局（既有序量都不是备注键——它们的备注位留 0 不读）。只在分配成功后才改动 d：失败抛错时字典原样
 static void dict_make_generic(VM& vm, Dict* d) {
   size_t ne_bytes = dict_entries_bytes(d->ecap, true);
-  size_t oe_bytes = dict_entries_bytes(d->ecap, false);
+  bool e_inline = d->entries && dict_entries_inline(d);
+  size_t oe_bytes = (d->entries && !e_inline) ? dict_entries_bytes(d->ecap, false) : 0;
   Entry* ne = (Entry*)gc_block_alloc_checked(vm, ne_bytes);
-  memcpy(ne, d->entries, (size_t)d->esize * sizeof(Entry));
-  gc_block_free(vm, d->entries, oe_bytes);
+  if (d->entries && d->esize) memcpy(ne, d->entries, (size_t)d->esize * sizeof(Entry));
+  if (d->entries && !e_inline) gc_block_free(vm, d->entries, oe_bytes);
   d->entries = ne;
   d->generic = 1;
-  gc_payload_add(vm, (size_t)d->ecap * sizeof(uint64_t));  // 备注区新增字节
+  gc_payload_sub(vm, oe_bytes);
+  gc_payload_add(vm, ne_bytes);  // 内联→外置时计全块；外置→外置时净增备注区
 }
 
 // 【审计 P1 2026-11-22·重入防御】pyl_eq 可跑用户 __eq__
@@ -1686,7 +1734,7 @@ bool dict_add_if_absent_slow(VM& vm, Dict* d, Value k, Value v) {
   auto K = [&]() { return rs.get(sk); };
   auto V = [&]() { return rs.get(sv); };
   d = D();
-  if (d->ecap == 0) dict_rehash(vm, d, 8);
+  if (d->ecap == 0) dict_rehash(vm, d, DICT_INLINE_ECAP);
   uint64_t h = pyl_hash(vm, K());
   uint32_t tries = 0;
 
@@ -1696,7 +1744,7 @@ restart:
   d = D();
   k = K();
   v = V();
-  if (d->icap == 0) dict_rehash(vm, d, 8);  // 键的 __hash__ / 探测中的 __eq__ 把表清空了：重建
+  if (d->icap == 0) dict_rehash(vm, d, DICT_INLINE_ECAP);  // 键的 __hash__ / 探测中的 __eq__ 把表清空了：重建
   dict_guard_tombs(vm, d);  // 非空槽将达半表先压缩（墓碑不变式的插入半边）
   const uint64_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动（64 位不截断）
   uint32_t j = (uint32_t)h & (d->icap - 1);
@@ -1753,7 +1801,7 @@ void dict_set_slow(VM& vm, Dict* d, Value k, Value v) {
   auto K = [&]() { return rs.get(sk); };
   auto V = [&]() { return rs.get(sv); };
   d = D();
-  if (d->ecap == 0) dict_rehash(vm, d, 8);
+  if (d->ecap == 0) dict_rehash(vm, d, DICT_INLINE_ECAP);
   uint64_t h = pyl_hash(vm, K());
   uint32_t tries = 0;
 
@@ -1762,7 +1810,7 @@ restart:
   d = D();
   k = K();
   v = V();
-  if (d->icap == 0) dict_rehash(vm, d, 8);  // 键的 __hash__ / 探测中的 __eq__ 把表清空了：重建（空的）索引表
+  if (d->icap == 0) dict_rehash(vm, d, DICT_INLINE_ECAP);  // 键的 __hash__ / 探测中的 __eq__ 把表清空了：重建（空的）索引表
   dict_guard_tombs(vm, d);  // 非空槽将达半表先压缩（墓碑不变式的插入半边，见其头注）
   const uint64_t gen0 = d->gen;  // 探测期间结构是否被 __eq__ 改动（64 位不截断）
   uint32_t j = (uint32_t)h & (d->icap - 1);
@@ -1932,7 +1980,7 @@ static bool dict_get_plain(VM& vm, Dict* d, Value k, Value* out, bool* applied) 
 
 // 插入或覆盖；overwrite=false 时命中不动值（dict_add_if_absent 语义）。返回 true=新插入。
 static bool dict_upsert_plain(VM& vm, Dict* d, Value k, Value v, bool overwrite, bool* applied) {
-  if (d->ecap == 0) dict_rehash(vm, d, 8);
+  if (d->ecap == 0) dict_rehash(vm, d, DICT_INLINE_ECAP);
   dict_guard_tombs(vm, d);
   uint64_t h = pyl_hash(vm, k);
   uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
@@ -2172,7 +2220,7 @@ int32_t dict_find_index_str(VM& vm, Dict* d, Str* k) {
   return dict_probe_str(vm, d, k, &slot);
 }
 static void dict_set_str_impl(VM& vm, Dict* d, Str* k, Value v) {
-  if (d->ecap == 0) dict_rehash(vm, d, 8);
+  if (d->ecap == 0) dict_rehash(vm, d, DICT_INLINE_ECAP);
   dict_guard_tombs(vm, d);  // 本路径落位可复用墓碑、不靠条目数组满来重建——守护尤须在探测之前
   uint32_t slot;
   int32_t ei = dict_probe_str(vm, d, k, &slot);

@@ -251,7 +251,7 @@ static void mon_prune_dead_frames(VM& vm, MonitorState* m) {
   }
   for (int i = 0; i < n; i++) dict_del(vm, d, keys[i]);  // nogc: 整数键、无用户代码、无分配
   if (n) {
-    vm.mon_frames = d->elive ? 1 : 0;
+    vm.mon_frames = d->elive ? 1 : 0;  // nopin: 上句 dict_del 仅整数键（无用户代码/无分配）
     vm.mon_any = (vm.mon_active || vm.mon_frames) ? 1 : 0;
   }
 }
