@@ -124,7 +124,10 @@ class StringIO(_BufferBase):
         _BufferBase.__init__(self)
         if initial_value is None:
             initial_value = ''
-        self._b = str(initial_value)
+        if not isinstance(initial_value, str):
+            raise TypeError('initial_value must be str or None, not %s' %
+                            type(initial_value).__name__)
+        self._b = initial_value
         self._c = []              # 待物化块表（C2）：尾部追加 O(1)，_mat 一次 join
         self._n = len(self._b)    # 逻辑长（_b + ''.join(_c)）
         self._p = 0
@@ -149,23 +152,6 @@ class StringIO(_BufferBase):
         r = self._b[self._p:end]
         self._p = end
         return r
-    def write(self, s):
-        self._chk()
-        s = str(s)
-        if self._p >= self._n:
-            if self._p > self._n:
-                self._c.append('\x00' * (self._p - self._n))
-                self._n = self._p
-            self._c.append(s)
-            self._n = self._n + len(s)
-        else:
-            self._mat()
-            end = self._p + len(s)
-            self._b = self._b[:self._p] + s + self._b[end:]
-            if end > self._n:
-                self._n = end  # 覆盖写越过原尾部：逻辑长必须随之增长（旧版漏更新 → read 截断）
-        self._p = self._p + len(s)
-        return len(s)
     def write(self, s):
         if not isinstance(s, str):
             raise TypeError('string argument expected, got %r' % (type(s).__name__,))

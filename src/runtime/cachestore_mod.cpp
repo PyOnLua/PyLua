@@ -235,6 +235,7 @@ static void cs_clear_entries(VM& vm, List* st) {
 
 static Value cs_new(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   cs_no_kw(vm, kw, "new");
+  if (nargs > 2) pyl_error(vm, EXC_TYPE, "cachestore: new() takes at most 2 arguments");
   int64_t maxsize = -1;
   if (nargs >= 1 && !v_is_none(ARG(0))) {
     if (!v_as_int64(vm, ARG(0), &maxsize))
@@ -274,6 +275,7 @@ static Value cs_new(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value cs_get(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   cs_no_kw(vm, kw, "get");
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "cachestore: get() takes at least 2 arguments");
+  if (nargs > 3) pyl_error(vm, EXC_TYPE, "cachestore: get() takes at most 3 arguments");
   RootScope rs(vm);
   auto s_store = rs.slot(ARG(0));
   auto s_key = rs.slot(ARG(1));
@@ -331,6 +333,7 @@ static Value cs_get(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value cs_put(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   cs_no_kw(vm, kw, "put");
   if (nargs < 3) pyl_error(vm, EXC_TYPE, "cachestore: put() takes at least 3 arguments");
+  if (nargs > 3) pyl_error(vm, EXC_TYPE, "cachestore: put() takes 3 arguments");
   RootScope rs(vm);
   auto s_store = rs.slot(ARG(0));
   auto s_key = rs.slot(ARG(1));
@@ -421,6 +424,7 @@ static Value cs_put(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value cs_evict(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   cs_no_kw(vm, kw, "evict");
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "cachestore: evict() takes at least 2 arguments");
+  if (nargs > 2) pyl_error(vm, EXC_TYPE, "cachestore: evict() takes 2 arguments");
   RootScope rs(vm);
   auto s_store = rs.slot(ARG(0));
   auto s_key = rs.slot(ARG(1));
@@ -453,7 +457,7 @@ static Value cs_evict(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 
 static Value cs_evict_all(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   cs_no_kw(vm, kw, "evict_all");
-  if (nargs < 1) pyl_error(vm, EXC_TYPE, "cachestore: evict_all() takes 1 argument");
+  if (nargs != 1) pyl_error(vm, EXC_TYPE, "cachestore: evict_all() takes 1 argument");
   RootScope rs(vm);
   auto s_store = rs.slot(ARG(0));
   List* st = cs_as_store(vm, rs.get(s_store), "evict_all");
@@ -466,7 +470,7 @@ static Value cs_evict_all(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 
 static Value cs_clear(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   cs_no_kw(vm, kw, "clear");
-  if (nargs < 1) pyl_error(vm, EXC_TYPE, "cachestore: clear() takes 1 argument");
+  if (nargs != 1) pyl_error(vm, EXC_TYPE, "cachestore: clear() takes 1 argument");
   RootScope rs(vm);
   auto s_store = rs.slot(ARG(0));
   List* st = cs_as_store(vm, rs.get(s_store), "clear");
@@ -482,6 +486,7 @@ static Value cs_clear(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 static Value cs_purge_expired(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   cs_no_kw(vm, kw, "purge_expired");
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "cachestore: purge_expired() takes at least 1 argument");
+  if (nargs > 2) pyl_error(vm, EXC_TYPE, "cachestore: purge_expired() takes at most 2 arguments");
   int64_t limit = 64;
   if (nargs >= 2) {
     if (!v_as_int64(vm, ARG(1), &limit))
@@ -551,7 +556,7 @@ static Value cs_purge_expired(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 
 static Value cs_info(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   cs_no_kw(vm, kw, "info");
-  if (nargs < 1) pyl_error(vm, EXC_TYPE, "cachestore: info() takes 1 argument");
+  if (nargs != 1) pyl_error(vm, EXC_TYPE, "cachestore: info() takes 1 argument");
   List* st = cs_as_store(vm, ARG(0), "info");
   int64_t hits = cs_int_field(vm, st, CS_HITS);
   int64_t misses = cs_int_field(vm, st, CS_MISSES);

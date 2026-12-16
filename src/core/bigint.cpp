@@ -601,30 +601,32 @@ BigInt* bi_from_int_literal(VM& vm, const char* s, uint32_t n, int base, bool* o
   auto sp = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; };
   while (b < e && sp(s[b])) b++;
   while (e > b && sp(s[e - 1])) e--;
-  bool neg = false;
+  bool neg = false, after_prefix = false;
   if (b < e && (s[b] == '+' || s[b] == '-')) { neg = s[b] == '-'; b++; }
   if (base == 0) {
     base = 10;
     if (e - b >= 2 && s[b] == '0') {
       char p = (char)(s[b + 1] | 0x20);
-      if (p == 'x') { base = 16; b += 2; }
-      else if (p == 'o') { base = 8; b += 2; }
-      else if (p == 'b') { base = 2; b += 2; }
+      if (p == 'x') { base = 16; b += 2; after_prefix = true; }
+      else if (p == 'o') { base = 8; b += 2; after_prefix = true; }
+      else if (p == 'b') { base = 2; b += 2; after_prefix = true; }
     }
   } else if (base == 16 && e - b >= 2 && s[b] == '0' && (s[b + 1] | 0x20) == 'x') {
-    b += 2;
+    b += 2; after_prefix = true;
   } else if (base == 8 && e - b >= 2 && s[b] == '0' && (s[b + 1] | 0x20) == 'o') {
-    b += 2;
+    b += 2; after_prefix = true;
   } else if (base == 2 && e - b >= 2 && s[b] == '0' && (s[b + 1] | 0x20) == 'b') {
-    b += 2;
+    b += 2; after_prefix = true;
   }
   if (base < 2 || base > 36 || b >= e) return nullptr;
   bool any = false, prev_us = false;
   for (uint32_t i = b; i < e; i++) {
     char c = s[i];
     if (c == '_') {
-      if (!any || prev_us || i + 1 >= e) return nullptr;  // 首/尾/连续下划线非法
+      // PEP 515：前缀后允许一个下划线（0x_ff）；首/尾/连续下划线非法
+      if ((!any && !after_prefix) || prev_us || i + 1 >= e) return nullptr;
       prev_us = true;
+      after_prefix = false;
       continue;
     }
     int d = lit_digit(c);
@@ -704,6 +706,9 @@ int bi_cmp_i64(BigInt* b, int64_t v) {
 
 Value big_pow_i(VM& vm, int64_t base, int64_t exp) {
   if (exp < 0) pyl_error(vm, EXC_VALUE, "negative exponent");
+  if (base == 0) return pyl_int(vm, exp == 0 ? 1 : 0);
+  if (base == 1) return pyl_int(vm, 1);
+  if (base == -1) return pyl_int(vm, (exp & 1) ? -1 : 1);
   // 护栏：结果位数 ≈ bitlen(|base|)×exp
   uint64_t m = base < 0 ? -(uint64_t)base : (uint64_t)base;
   if (m > 1 && (uint64_t)exp >= BI_MAX_BITS / bi_bitlen(m))
@@ -801,15 +806,28 @@ Value big_arith(VM& vm, Op op, BigInt* a, BigInt* b) {
       return bi_canonical(vm, op == OP_IDIV ? q : r);
     }
     case OP_POW: {
+      int64_t base;
+      bool a_small = bi_as_i64_signed(a, &base);
       int64_t e;
-      if (!bi_as_i64_signed(b, &e))
+      if (!bi_as_i64_signed(b, &e)) {
+        // 指数超出 int64：特殊底数直接短路；负指数按 CPython 转浮点幂（巨幅下溢 0.0 / ±1→1.0）
+        if (b->neg) {
+          if (a_small && base == 0) pyl_error(vm, EXC_ZERODIV, "zero to a negative power");
+          if (a_small && (base == 1 || base == -1)) return v_dblv(1.0);
+          return v_dblv(0.0);
+        }
+        if (a_small) {
+          if (base == 0) return pyl_int(vm, 0);
+          if (base == 1) return pyl_int(vm, 1);
+          if (base == -1) return pyl_int(vm, (b->limbs[0] & 1) ? -1 : 1);
+        }
         pyl_error(vm, EXC_OVERFLOW, "exponent too large for big integer power");
+      }
       if (e < 0) {
         if (bi_is_zero(a)) pyl_error(vm, EXC_ZERODIV, "zero to a negative power");
         return v_dblv(pow(bi_to_double(vm, a), (double)e));
       }
-      int64_t base;
-      if (bi_as_i64_signed(a, &base)) return big_pow_i(vm, base, e);
+      if (a_small) return big_pow_i(vm, base, e);
       // bigint 底：重复平方；符号 = 底负且指数奇
       uint64_t bl = 30ull * a->len;  // 结果位数上界估算（每肢 < 2^30）
       if (bl && (uint64_t)e >= BI_MAX_BITS / bl)

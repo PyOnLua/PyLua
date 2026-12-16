@@ -1,0 +1,89 @@
+# 788 — 审核-15 剩余 LOW/PERF：int 前缀下划线、bigint 特殊底数幂、cachestore 参数校验、
+#       StringIO 初始化校验/重复 write 清理、描述符缓存扩容
+import io
+import _cachestore
+
+# 1. int(str, base) 允许前缀后单个下划线（PEP 515），拒绝首/尾/连续下划线
+print('intprefix', int('0x_ff', 0), int('0x_ff', 16), int('0b_101', 0), int('0o_77', 0))
+for s, b in [('0x__ff', 16), ('0x_', 16), ('_0x10', 0), ('0_x10', 0)]:
+    try:
+        int(s, b)
+        raise AssertionError('accepted invalid literal %r' % (s,))
+    except ValueError:
+        pass
+print('intprefix reject ok')
+
+# 2. 底数 0/1/-1 的巨指数幂短路（正指数整数，负指数转浮点；0 的负幂报 ZeroDivisionError）
+assert 1 ** (10 ** 30) == 1 and type(1 ** (10 ** 30)) is int
+assert 0 ** (10 ** 30) == 0
+assert (-1) ** (10 ** 30) == 1
+assert (-1) ** (10 ** 30 + 1) == -1
+assert 1 ** -(10 ** 30) == 1.0 and type(1 ** -(10 ** 30)) is float
+assert (-1) ** -(10 ** 30) == 1.0
+assert 2 ** -(10 ** 30) == 0.0
+try:
+    0 ** -(10 ** 30)
+    raise AssertionError('zero negative exponent accepted')
+except ZeroDivisionError:
+    pass
+assert 0 ** 0 == 1 and 1 ** -3 == 1.0 and (-1) ** -3 == -1.0
+print('powers ok')
+
+# 3. _cachestore 多余参数报 TypeError
+st = _cachestore.new(8)
+for fn in (lambda: _cachestore.new(8, None, 1),
+           lambda: _cachestore.get(st, 'a', True, 1),
+           lambda: _cachestore.put(st, 'a', 1, 2),
+           lambda: _cachestore.evict(st, 'a', 1),
+           lambda: _cachestore.evict_all(st, 1),
+           lambda: _cachestore.clear(st, 1),
+           lambda: _cachestore.purge_expired(st, 1, 2),
+           lambda: _cachestore.info(st, 1)):
+    try:
+        fn()
+        raise AssertionError('cachestore accepted extra arg')
+    except TypeError:
+        pass
+assert _cachestore.get(st, 'a') is _cachestore.MISS
+print('cachestore args ok')
+
+# 4. StringIO initial_value 只收 str/None；实例 write 只收 str；无重复 write 定义
+assert io.StringIO(None).read() == ''
+for x in (123, b'abc'):
+    try:
+        io.StringIO(x)
+        raise AssertionError('StringIO accepted non-str')
+    except TypeError as e:
+        assert 'initial_value must be str or None' in str(e)
+si = io.StringIO()
+si.write('abc')
+try:
+    si.write(1)
+    raise AssertionError('StringIO.write accepted int')
+except TypeError:
+    pass
+si.write('de')
+si.seek(0)
+assert si.read() == 'abcde'
+print('StringIO ok')
+
+# 5. Type.descr_cache 扩到 32 槽：多描述符类正常读写与缓存命中
+class Many:
+    pass
+for i in range(48):
+    def mk(i):
+        def get(self):
+            return i
+        def set(self, v):
+            self._vals[i] = v
+        return property(get, set)
+    setattr(Many, 'p%d' % i, mk(i))
+m = Many()
+m._vals = {}
+for i in range(48):
+    assert getattr(m, 'p%d' % i) == i
+for i in range(48):
+    setattr(m, 'p%d' % i, i * 2)
+assert all(m._vals[i] == i * 2 for i in range(48))
+print('descr cache ok')
+print('788 done')

@@ -291,7 +291,7 @@ struct DescrCacheEntry {
   uint32_t epoch; // 填表时的 vm.type_dict_epoch
   uint32_t kind;  // TF_HAS_GET/SET/DELETE 位（0=空槽）
 };
-constexpr int TYPE_DESCR_CACHE_SLOTS = 8;
+constexpr int TYPE_DESCR_CACHE_SLOTS = 32;  // 32 槽直接映射（原 8 槽在 ORM 多属性低 3 位碰撞时退化）
 // meta：元类（vm_create 收尾统一置 type，脚本类建类时按基类推导；nullptr 只出现在 vm_create建立 type 对象之前的窗口）。
 struct Type     { GCObject h; Str* name; Dict* dict; Type** mro; Type* meta; Type** bases; Str* qualname;
                   uint16_t nmro; uint8_t prim_kind; uint8_t payload_kind; uint32_t tp_flags; uint32_t vm_flags; uint32_t nbases;
