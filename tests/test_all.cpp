@@ -5714,12 +5714,15 @@ static void test_compiler_rejects() {
   mark("[crej] enter\n");
   VM* vm = vm_create();
   const char* s1 = "z = f\"{1, 2}\"";
-  CHECK(pyl_compile(*vm, s1, (uint32_t)strlen(s1), "<crej>", "__main__") == nullptr);
+  CHECK(pyl_compile(*vm, s1, (uint32_t)strlen(s1), "<crej>", "__main__") != nullptr);
   const char* s2 = "z = yield 1";
   CHECK(pyl_compile(*vm, s2, (uint32_t)strlen(s2), "<crej>", "__main__") == nullptr);
-  const char* bad[] = {"x = 1__2", "x = 1_", "x = 0x__1", "x = 1_.0", "x = 1._0", "x = 1e1_"};
+  const char* bad[] = {"x = 1__2", "x = 1_", "x = 0x__1", "x = 1_.0", "x = 1._0", "x = 1e1_",
+                       "z = f\"{}\"", "z = f\"{:>5}\"", "z = f\"{!r}\"",
+                       "f = lambda *: 0", "f = lambda *, : 0"};
   for (const char* s : bad) CHECK(pyl_compile(*vm, s, (uint32_t)strlen(s), "<crej>", "__main__") == nullptr);
-  const char* good[] = {"x = 0x_FF", "x = 1_000", "x = 1_0.0_1", "x = 1e1_0", "x = .5"};
+  const char* good[] = {"x = 0x_FF", "x = 1_000", "x = 1_0.0_1", "x = 1e1_0", "x = .5",
+                        "f = lambda *, x=1: x", "t = (a := 1, b := 2)", "z = f\"{1, 2}\""};
   for (const char* s : good) CHECK(pyl_compile(*vm, s, (uint32_t)strlen(s), "<crej>", "__main__") != nullptr);
   // nonlocal：PEP 695 泛型包装帧（name==nullptr）不得截断外层查找
   const char* ok_tparams =
@@ -5954,6 +5957,12 @@ static void test_audit15_parser_syntax() {
   CHECK(bad("del *a"));
   CHECK(bad("del (*a,)"));
   CHECK(bad("del [*a]"));
+  CHECK(bad("match x:\n    case [1] | [a]: pass"));
+  CHECK(bad("match x:\n    case [a] | [b]: pass"));
+  CHECK(bad("match x:\n    case [a, a]: pass"));
+  CHECK(!bad("match x:\n    case [a] | [a]: pass"));
+  CHECK(!bad("match x:\n    case [[a]] | [[a]]: pass"));
+  CHECK(!bad("match x:\n    case [a, 1] | [1, a]: pass"));
   CHECK(!bad("def f():\n    return 1"));
   CHECK(!bad("def f():\n    yield 1"));
   CHECK(!bad("f = lambda: (yield 1)"));
@@ -5962,6 +5971,76 @@ static void test_audit15_parser_syntax() {
   if (quiet) { vm.errout = err0; fclose(quiet); }
   vm_destroy(vmp);
   mark("[a15syn] done\n");
+}
+
+// 审核-15 LOW：--strip 编译脱敏（docstring/类 __firstlineno__ 不落字节码常量）与大端安全头解码
+static void test_audit15_strip_and_header() {
+  mark("[a15strip] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  const char* src =
+      "\"\"\"MODDOC_SECRET_91\"\"\"\n"
+      "class C:\n"
+      "    \"\"\"CLSDOC_SECRET_92\"\"\"\n"
+      "    def m(self):\n"
+      "        \"\"\"FNDOC_SECRET_93\"\"\"\n"
+      "        return 1\n";
+  Proto* p = pyl_compile(vm, src, (uint32_t)strlen(src), "<strip-src-path>", "stripmod", false, true);
+  CHECK(p != nullptr);
+  if (p) {
+    CHECK(p->doc == nullptr);
+    std::function<bool(Proto*)> scan = [&](Proto* q) -> bool {
+      for (uint32_t i = 0; i < q->nk; i++) {
+        Value v = q->k[i];
+        if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
+          Str* s = (Str*)v_ptr(v);
+          if (s->len >= 13 && (memcmp(s->data, "MODDOC_SECRET", 13) == 0 ||
+                               memcmp(s->data, "CLSDOC_SECRET", 13) == 0 ||
+                               memcmp(s->data, "FNDOC_SECRET", 13) == 0))
+            return false;
+          if (str_is(s, "__firstlineno__") || str_is(s, "__doc__")) return false;
+        }
+      }
+      for (uint32_t i = 0; i < q->nprotos; i++)
+        if (!scan(q->protos[i])) return false;
+      return true;
+    };
+    CHECK(scan(p));
+    const char* path = "build/tmp/_strip_meta.plc";
+    CHECK(pyl_serialize(vm, p, path, true, true));
+    std::vector<uint8_t> raw;
+    FILE* f = fopen(path, "rb");
+    CHECK(f != nullptr);
+    if (f) {
+      fseek(f, 0, SEEK_END);
+      long sz = ftell(f);
+      fseek(f, 0, SEEK_SET);
+      if (sz > 0) {
+        raw.resize((size_t)sz);
+        CHECK(fread(raw.data(), 1, raw.size(), f) == raw.size());
+      }
+      fclose(f);
+      remove(path);
+    }
+    auto contains = [&](const char* needle) {
+      size_t n = strlen(needle);
+      if (raw.size() < n) return false;
+      for (size_t i = 0; i + n <= raw.size(); i++)
+        if (memcmp(raw.data() + i, needle, n) == 0) return true;
+      return false;
+    };
+    CHECK(!contains("MODDOC_SECRET"));
+    CHECK(!contains("CLSDOC_SECRET"));
+    CHECK(!contains("FNDOC_SECRET"));
+    CHECK(!contains("__firstlineno__"));
+    CHECK(!contains("<strip-src-path>"));
+    CHECK(!contains("stripmod"));
+  }
+  // 头字段按 little-endian 解码（大端主机同口径；手造字节独立于 host memcpy）
+  uint8_t hdr[8] = {'P', 'y', 'L', 0, (uint8_t)PYL_PLC_VER_PLAIN, 0, 0, 0};
+  CHECK(pyl_plc_version(hdr, sizeof hdr) == PYL_PLC_VER_PLAIN);
+  vm_destroy(vmp);
+  mark("[a15strip] done\n");
 }
 
 int main(int argc, char** argv) {
@@ -5982,6 +6061,7 @@ int main(int argc, char** argv) {
     {"fib", test_fib_bytecode},
     {"tailcall_generator", test_tailcall_generator},
     {"audit15_parser_syntax", test_audit15_parser_syntax},
+    {"audit15_strip_header", test_audit15_strip_and_header},
     {"strtab_grow", test_strtab_grow},
     {"codec_tables", test_codec_tables},
     {"kara", test_bigint_karatsuba},

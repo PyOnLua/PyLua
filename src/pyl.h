@@ -1723,7 +1723,7 @@ void    pyl_print_exc(VM& vm, Value exc);  // 宿主 / CLI 层：按顶层未捕
 
 // 编译 API（compiler/）
 Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* modname,
-                   bool allow_top_return = false);
+                   bool allow_top_return = false, bool strip = false);
 bool   pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkname);  // REPL：顶层单表达式判定
 void   pyl_dump_proto(Proto* p, FILE* f, int indent);      // 反汇编
 // 字节码寄存器上界：单条指令 / 整段代码触及的最高寄存器 + 1。

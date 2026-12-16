@@ -106,6 +106,11 @@ static inline bool ser_host_le() {
 static inline uint32_t rd_u32le(const uint8_t* p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
+static inline uint64_t rd_u64le(const uint8_t* p) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; i++) v |= (uint64_t)p[i] << (i * 8);
+  return v;
+}
 struct Reader {
   const uint8_t* p;
   size_t n, pos = 0;
@@ -154,7 +159,9 @@ struct Reader {
 };
 
 // ---------------- 序列化 ----
-// strip：脱敏输出（--strip）——source→"<script>"、module_name→"<module>"、行号表清零（保持向量形状，格式版本不变）
+// strip：脱敏输出（--strip）——source→"<script>"、module_name→"<module>"、行号表/annot/doc/qualname/
+// first_line/局部变量调试段清零（保持向量形状，格式版本不变）；docstring 与类 __firstlineno__
+// 赋值由 pyl_compile(..., strip=true) 在编译期排除（--strip 经 pyluac 传入）
 static void ser_proto(Writer& w, Proto* p, bool strip) {
   // 名称/源名/模块名（可空）
   w.wstr_opt(p->name);
@@ -414,7 +421,7 @@ static void rstr_opt_view(Reader& r, bool* has, StrView* out) {
 }
 
 static Proto* deser_proto(VM& vm, Reader& r, int depth) {
-  // 嵌套 Proto 深度上限——crafted 深链可在递归 deser 中打爆 C 栈（仅结构/范围校验，不逐指令校验 op/寄存器/跳转——已知问题记档：畸形 .plc 未定义行为）
+  // 嵌套 Proto 深度上限——crafted 深链可在递归 deser 中打爆 C 栈；逐指令 op/寄存器/跳转校验在 deser_proto 内完成
   // 与 parser.h MAX_NEST 对齐：编译器允许的嵌套深度必须能被序列化/反序列化。
   static constexpr int MAX_PROTO_DEPTH = 250;
   if (depth > MAX_PROTO_DEPTH) return nullptr;
@@ -753,17 +760,14 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
 
 uint32_t pyl_plc_version(const uint8_t* data, size_t sz) {
   if (!data || sz < 8 || memcmp(data, "PyL\0", 4) != 0) return 0;
-  uint32_t ver = 0;
-  memcpy(&ver, data + 4, 4);
-  return ver;
+  return rd_u32le(data + 4);
 }
 
 Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* origin) {
   if (sz < 16 || sz > 64 * 1024 * 1024) return nullptr;
   const uint8_t* buf = data;
   if (memcmp(buf, "PyL\0", 4) != 0) return nullptr;
-  uint32_t ver = 0;
-  memcpy(&ver, buf + 4, 4);
+  uint32_t ver = rd_u32le(buf + 4);  // 头字段恒 little-endian（大端主机不得 host-endian memcpy）
 
   // 只接受当前版本（v18 明文 / v19 加密）；更早或更新的版本一律拒收（缓存按陈旧处理、重编译覆写）。
   const bool is_crypt = (ver == PYL_PLC_VER_CRYPT);
@@ -785,18 +789,15 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
   if (is_crypt) {
     if (sz < 20 + 8 + 4) body_ok = false;
     else {
-      uint32_t plain_len = 0;
-      memcpy(&plain_len, buf + 8, 4);
-      uint64_t salt = 0;
-      memcpy(&salt, buf + 12, 8);
+      uint32_t plain_len = rd_u32le(buf + 8);
+      uint64_t salt = rd_u64le(buf + 12);
       size_t cipher_off = 20;
       // 密文与尾 tag 之间不得有空隙；写成精确相等
       if (plain_len == 0 || plain_len > 64 * 1024 * 1024 ||
           cipher_off + ((size_t)plain_len + 7) / 8 * 8 + 4 != sz) {
         body_ok = false;
       } else {
-        uint32_t tag_stored = 0;
-        memcpy(&tag_stored, buf + sz - 4, 4);
+        uint32_t tag_stored = rd_u32le(buf + sz - 4);
         size_t pad_len = ((size_t)plain_len + 7) & ~(size_t)7;
         uint32_t k[4];
         m6_derive(salt, k);
@@ -816,8 +817,7 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
       }
     }
   } else if (is_plain) {  // 明文：proto 流 + 尾 4 字节 CRC（零拷贝直接指向输入）
-    uint32_t crc_stored = 0;
-    memcpy(&crc_stored, buf + sz - 4, 4);
+    uint32_t crc_stored = rd_u32le(buf + sz - 4);
     if (crc_stored != crc32_buf(buf + 8, (size_t)sz - 12)) {
       fprintf(vm.errout ? vm.errout : stderr,
               "pylua: %s: bytecode CRC mismatch (corrupted or tampered)\n", origin);
@@ -842,11 +842,16 @@ Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* o
   vm.gc.freeze--;
   return p;
   } catch (const PylThrown&) {
+    bool is_oom = v_is_ptr(vm.mem_err) && vm.err == vm.mem_err;
     pyl_gc_pause_land(vm, pause_d0);
     pyl_sb_cleanup(vm, &dz_jb);
     pyl_cxx_cleanup(vm, &dz_jb);
     vm.recover = dz_saved;
     vm.gc.freeze--;
+    if (is_oom) {  // .plc 反序列化 OOM 与 bad_alloc 同口径降级为坏缓存，不向装载路径重抛
+      vm.err_pending = 0;
+      return nullptr;
+    }
     throw;
   } catch (const std::bad_alloc&) {
     // crafted 缓存仍可能在预算内触发真实 malloc 失败：按"坏缓存"降级（返回 nullptr →

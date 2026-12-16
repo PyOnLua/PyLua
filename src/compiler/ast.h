@@ -9,7 +9,7 @@ namespace pyl {
 
 enum NK : uint8_t {
   // 表达式
-  NK_Num, NK_Str, NK_FStr, NK_True, NK_False, NK_None, NK_Name,
+  NK_Num, NK_Str, NK_FStr, NK_True, NK_False, NK_None, NK_Ellipsis, NK_Name,
   NK_BinOp, NK_UnaryOp, NK_BoolOp,        // op: 运算符（Pop 或 KW_AND/KW_OR/KW_NOT）
   NK_Compare,                              // 链式：a<b<c，kids=[a,b,c,...], ops=[op1,op2]
   NK_Call,                                 // a=callee; kids=args; kwnames/kwvals; star/dstar

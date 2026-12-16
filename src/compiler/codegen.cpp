@@ -580,6 +580,11 @@ struct Codegen {
       case NK_True: { int d = fs->reg(); fs->emit(mk_iABC(OP_LOADTRUE, d, 0, 0)); return d; }
       case NK_False: { int d = fs->reg(); fs->emit(mk_iABC(OP_LOADFALSE, d, 0, 0)); return d; }
       case NK_None: { int d = fs->reg(); fs->emit(mk_iABC(OP_LOADNIL, d, 0, 0)); return d; }
+      case NK_Ellipsis: {  // `...` 字面量走内部 builtin 槽，不被同名全局 Ellipsis 遮蔽
+        int d = fs->reg();
+        fs->emit(mk_iABx(OP_GETGLOBAL, d, fs->kstr(fs->intern_c("<ellipsis>"))));
+        return d;
+      }
       case NK_Name: {
         Res r = resolve(fs, e->str);
         int dst = fs->reg();
@@ -1574,7 +1579,7 @@ struct Codegen {
     // 每编译单元独立 arena：析构即释放 f-string 子表达式的 Node 块（旧版 static thread_local 无界泄漏）
     Parser ps(vm, std::move(toks), sub_arena, chunkname);
     CxxGuard<Parser> gps(vm, &ps);
-    Node* n = ps.parse_expr();
+    Node* n = ps.parse_exprlist();  // f"{1, 2}" 允许顶层元组表达式
     if (ps.err.msg.size()) {
       err = {line, "invalid f-string expression: " + ps.err.msg};
       return nullptr;
@@ -4620,7 +4625,7 @@ static void syn_diag(VM& vm, const char* src, uint32_t srclen, const char* chunk
 }
 
 Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* modname,
-                   bool allow_top_return) {
+                   bool allow_top_return, bool strip) {
   Parser::depth = 0;  // 上次编译若被 OOM 异常打断
   const char* chunk = chunkname ? chunkname : "<string>";
   // 【审计 P2 2026-11-22】每次编译复位 compile_roots
@@ -4647,7 +4652,7 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
   }
   NodeArena arena;
   CxxGuard<NodeArena> garena(vm, &arena);
-  Parser ps(vm, std::move(toks), arena, chunkname, src, len, allow_top_return);
+  Parser ps(vm, std::move(toks), arena, chunkname, src, len, allow_top_return, strip);
   CxxGuard<Parser> gps(vm, &ps);
   Node* mod = ps.parse_module();
   // 吞错族根治——子解析失败但语句节点非空返回（如 return *）时 err 已置位

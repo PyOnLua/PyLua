@@ -654,6 +654,16 @@ bool Lexer::lex_fstring_inner(std::vector<FStrPart>& parts, char quote, bool tri
         expr.push_back((char)e);
         pos++;
       }
+      {
+        // 空表达式（f"{}" / f"{:>5}" / f"{!r}" / f"{ }"）必须报语法错误，不能静默产出空串
+        size_t vb = 0, ve = expr.size();
+        while (vb < ve && (expr[vb] == ' ' || expr[vb] == '\t' || expr[vb] == '\r')) vb++;
+        while (ve > vb && (expr[ve - 1] == ' ' || expr[ve - 1] == '\t' || expr[ve - 1] == '\r')) ve--;
+        if (vb == ve) {
+          err = {line, "f-string: empty expression not allowed"};
+          return false;
+        }
+      }
       FStrPart p{};
       p.lit = pyl_str_new(vm, lit.data(), (uint32_t)lit.size(), false);
       lit.clear();

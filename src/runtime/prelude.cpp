@@ -255,11 +255,14 @@ void rt_run_prelude(VM& vm) {
         if (t->mro[m] == base_exc) { is_exc = true; break; }
       if (is_exc) t->tp_flags = 1073763586;
     }
-    // ellipsis：类名在 prelude 里已 del——经 Ellipsis 单例反查其类型
+    // ellipsis：类名在 prelude 里已 del——经 Ellipsis 单例反查其类型；
+    // 另存内部 builtin 槽供 `...` 字面量使用（GETGLOBAL 查找，不惧全局 Ellipsis 遮蔽）。
     Value ev;
-    if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "Ellipsis"), &ev) && v_is_ptr(ev) &&
-        v_ptr(ev)->tt == T_INSTANCE)
-      ((Instance*)v_ptr(ev))->type->tp_flags = 4354;
+    if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "Ellipsis"), &ev)) {
+      if (v_is_ptr(ev) && v_ptr(ev)->tt == T_INSTANCE)
+        ((Instance*)v_ptr(ev))->type->tp_flags = 4354;
+      dict_set_str(vm, vm.builtins, pyl_str_c(vm, "<ellipsis>"), ev);
+    }
   }
   // 预置 MemoryError 单例：分配器失败时零分配直抛（pyl_throw_oom）——现场构造异常在硬 OOM 下再分配即败。
   if (!v_is_ptr(vm.mem_err)) vm.mem_err = pyl_make_exc(vm, EXC_MEMORY, "out of memory");

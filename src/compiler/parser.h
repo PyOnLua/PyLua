@@ -26,13 +26,15 @@ struct Parser {
   bool in_func_body = false;    // return/yield 语法上下文（模块/类体为 false，def/lambda 体内为 true）
   bool in_class_body = false;
   bool allow_top_return = false;  // eval 包装的 `return (expr)` 顶层模块体专用
+  bool strip_meta = false;      // --strip 编译：源码不保留 docstring / 类 __firstlineno__ 赋值
   int ann_stmt_count = 0;       // 模块/类体的注解语句计数（先置 __annotate__ = None 的依据）
   bool future_annotations = false;  // 模块顶部有 from __future__ import annotations（PEP 563）：注解恒为源码串
 
   Parser(VM& v, std::vector<Token> t, NodeArena& ar, const char* name,
-         const char* asrc = nullptr, uint32_t asrc_len = 0, bool top_ret = false)
+         const char* asrc = nullptr, uint32_t asrc_len = 0, bool top_ret = false,
+         bool strip = false)
       : vm(v), toks(std::move(t)), arena(ar), chunkname(name ? name : "<string>"),
-        annot_src(asrc), annot_src_len(asrc_len), allow_top_return(top_ret) {}
+        annot_src(asrc), annot_src_len(asrc_len), allow_top_return(top_ret), strip_meta(strip) {}
 
   Token& cur() { return toks[p]; }
   Token& peek(int n = 1) { return toks[p + n < toks.size() ? p + n : toks.size() - 1]; }
@@ -76,6 +78,10 @@ struct Parser {
     if (kids.size() <= start) return;
     Node* s = kids[start];
     if (s->kind != NK_ExprStmt || !s->a || s->a->kind != NK_Str) return;
+    if (strip_meta) {  // --strip：文档串常量与赋值语句都不落入 .plc
+      kids.erase(kids.begin() + (std::ptrdiff_t)start);
+      return;
+    }
     Node* tgt = nd(NK_Name);
     tgt->str = pyl_str_c(vm, "__doc__");
     tgt->line = s->line;
@@ -92,7 +98,7 @@ struct Parser {
     if (kids.size() <= start) return;
     Node* s = kids[start];
     if (s->kind != NK_ExprStmt || !s->a || s->a->kind != NK_Str) return;
-    fn->doc = s->a->str;
+    if (!strip_meta) fn->doc = s->a->str;
     kids.erase(kids.begin() + (std::ptrdiff_t)start);
   }
 
@@ -892,16 +898,18 @@ struct Parser {
       ma->kids.push_back(mt);
       ma->a = mn;
       n->c->kids.insert(n->c->kids.begin(), ma);
-      // __firstlineno__（3.13+）
-      Node* fa = nd(NK_Assign);
-      Node* ft = nd(NK_Name);
-      ft->str = pyl_str_c(vm, "__firstlineno__");
-      Node* fv = nd(NK_Num);
-      fv->ival = (int64_t)n->line;
-      fv->op = 0;
-      fa->kids.push_back(ft);
-      fa->a = fv;
-      n->c->kids.insert(n->c->kids.begin() + 1, fa);
+      // __firstlineno__（3.13+）；--strip 档不生成其赋值（源行号不泄漏）
+      if (!strip_meta) {
+        Node* fa = nd(NK_Assign);
+        Node* ft = nd(NK_Name);
+        ft->str = pyl_str_c(vm, "__firstlineno__");
+        Node* fv = nd(NK_Num);
+        fv->ival = (int64_t)n->line;
+        fv->op = 0;
+        fa->kids.push_back(ft);
+        fa->a = fv;
+        n->c->kids.insert(n->c->kids.begin() + 1, fa);
+      }
     }
     return n;
   }
@@ -1061,43 +1069,67 @@ struct Parser {
     return w;
   }
 
-  Node* parse_pattern() {
-    std::vector<Str*> caps;
-    CxxGuard<std::vector<Str*>> gcaps(vm, &caps);  // OOM 异常路径析构保护（审计-11 H14c）
-    Node* first = parse_pattern_term(&caps);
-    if (!first) return nullptr;
-    Node* top = first;
-    if (at_op(P_BOR)) {
-      Node* n = nd(NK_PatOr);
-      n->kids.push_back(first);
-      while (at_op(P_BOR)) {
-        advance();
-        caps.clear();  // 新备选：独立捕获集合
-        Node* alt = parse_pattern_term(&caps);
-        if (!alt) return nullptr;
-        n->kids.push_back(alt);
-      }
-      top = n;
-    }
-    return wrap_as_pattern(top, &caps);
+  bool pat_caps_has(const std::vector<Str*>& caps, Str* nm) {
+    for (Str* s : caps)
+      if (s == nm || str_eq(s, nm)) return true;
+    return false;
   }
-  // 嵌套模式（序列元素/分组/类实参/映射值）：支持 |，共享外层集合
-  Node* parse_pattern_nested(std::vector<Str*>* caps) {
-    if (!nest_enter("patterns")) return nullptr;
-    NestGuard ng_pat{depth};
-    Node* first = parse_pattern_term(caps);
+  bool pat_caps_merge(std::vector<Str*>* outer, const std::vector<Str*>& branch, uint32_t line) {
+    for (Str* nm : branch) {
+      if (pat_caps_has(*outer, nm)) {
+        err = {line, "multiple assignments to name '" + std::string(nm->data, nm->len) + "' in pattern"};
+        return false;
+      }
+    }
+    for (Str* nm : branch) outer->push_back(nm);
+    return true;
+  }
+  bool pat_caps_same(const std::vector<Str*>& a, const std::vector<Str*>& b) {
+    if (a.size() != b.size()) return false;
+    for (Str* nm : a)
+      if (!pat_caps_has(b, nm)) return false;
+    return true;
+  }
+  // 解析或模式（p1 | p2）：每个备选独立捕获集合，集合必须一致；捕获并入外层 caps
+  Node* parse_pat_or(std::vector<Str*>* caps) {
+    std::vector<Str*> b0;
+    CxxGuard<std::vector<Str*>> gb0(vm, &b0);
+    Node* first = parse_pattern_term(&b0);
     if (!first) return nullptr;
-    Node* top = first;
-    if (!at_op(P_BOR)) return wrap_as_pattern(top, caps);
+    if (!at_op(P_BOR)) {
+      if (!pat_caps_merge(caps, b0, cur().line)) return nullptr;
+      return first;
+    }
     Node* n = nd(NK_PatOr);
     n->kids.push_back(first);
     while (at_op(P_BOR)) {
       advance();
-      Node* alt = parse_pattern_term(caps);
+      std::vector<Str*> bn;
+      CxxGuard<std::vector<Str*>> gbn(vm, &bn);
+      Node* alt = parse_pattern_term(&bn);
       if (!alt) return nullptr;
+      if (!pat_caps_same(b0, bn)) {
+        err = {alt->line, "alternative patterns bind different names"};
+        return nullptr;
+      }
       n->kids.push_back(alt);
     }
-    top = n;
+    if (!pat_caps_merge(caps, b0, first->line)) return nullptr;
+    return n;
+  }
+  Node* parse_pattern() {
+    std::vector<Str*> caps;
+    CxxGuard<std::vector<Str*>> gcaps(vm, &caps);  // OOM 异常路径析构保护（审计-11 H14c）
+    Node* top = parse_pat_or(&caps);
+    if (!top) return nullptr;
+    return wrap_as_pattern(top, &caps);
+  }
+  // 嵌套模式（序列元素/分组/类实参/映射值）：支持 |，捕获并入外层集合
+  Node* parse_pattern_nested(std::vector<Str*>* caps) {
+    if (!nest_enter("patterns")) return nullptr;
+    NestGuard ng_pat{depth};
+    Node* top = parse_pat_or(caps);
+    if (!top) return nullptr;
     return wrap_as_pattern(top, caps);
   }
   void pat_capture(std::vector<Str*>* caps, Str* name) {
@@ -2109,12 +2141,7 @@ struct Parser {
         switch (t.op) {
           case P_LP: {
             advance();
-            if (at_walrus()) {
-              Node* w = parse_walrus();
-              if (!w) return nullptr;
-              if (!expect_op(P_RP, "')'")) return nullptr;
-              return w;
-            }
+            // (a := 1) 与 (a := 1, b := 2) 统一走 display 元素/元组路径
             if (at_op(P_RP)) {
               advance();
               Node* n = nd(NK_TupleE);
@@ -2155,11 +2182,7 @@ struct Parser {
           case P_LC: return parse_dict_or_comp();
           case P_DOT3:
             advance();
-            {
-              Node* n = nd(NK_Name);
-              n->str = pyl_str_c(vm, "Ellipsis");
-              return n;
-            }
+            return nd(NK_Ellipsis);
           default:
             err = {t.line, "unexpected token in expression"};
             return nullptr;
@@ -2175,10 +2198,21 @@ struct Parser {
     advance();
     Node* n = nd(NK_Lambda);
     bool star_seen = false;  // *args/裸* 之后 → 后续具名参为仅关键字（与 def 同语义）
+    bool bare_star = false;
+    uint32_t bare_star_line = 0;
     while (!at_op(P_COLON) && !at(TK_NEWLINE) && !at(TK_EOF)) {
       if (at_op(P_STAR) || at_op(P_DSTAR)) {
         bool ds = at_op(P_DSTAR);
+        uint32_t sline = cur().line;
         advance();
+        if (!ds && (at_op(P_COMMA) || at_op(P_COLON))) {  // lambda *, x=1: …（裸 *）
+          if (star_seen) { err = {sline, "multiple '*' in parameters"}; return nullptr; }
+          star_seen = true;
+          bare_star = true;
+          bare_star_line = sline;
+          if (at_op(P_COMMA)) { advance(); continue; }
+          break;
+        }
         if (!at(TK_NAME)) { err = {cur().line, "expected parameter name"}; return nullptr; }
         Node* pa = nd(NK_ArgDef);
         pa->str = cur().str;
@@ -2220,6 +2254,12 @@ struct Parser {
       break;
     }
     if (!params_ok(n, n->kids.size())) return nullptr;  // 重名 / 多个 * / 缺省后无缺省（同 def）
+    if (bare_star) {
+      bool any_kw = false;
+      for (Node* pa : n->kids)
+        if (pa->op == 1) { any_kw = true; break; }
+      if (!any_kw) { err = {bare_star_line, "named parameters must follow bare *"}; return nullptr; }
+    }
     if (!expect_op(P_COLON, "':'")) return nullptr;
     bool saved_func = in_func_body;
     in_func_body = true;  // lambda 是函数体：允许 yield 表达式（CPython `lambda: (yield 1)`）

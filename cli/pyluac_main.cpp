@@ -92,7 +92,7 @@ int main(int argc, char** argv) {
   }
 
   VM* vm = vm_create();
-  Proto* p = pyl_compile(*vm, buf, rd, file, "__main__");
+  Proto* p = pyl_compile(*vm, buf, rd, file, "__main__", false, strip);
   if (!p) {
     vm_destroy(vm);
     free(buf);  // 出错路径同样归还源缓冲（审计-11 L9）
