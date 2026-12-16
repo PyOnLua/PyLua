@@ -1036,8 +1036,8 @@ static Value m_str_isspace(VM& vm, uint32_t args_base, int nargs, Dict* kw) { st
 static Value m_str_isupper(VM& vm, uint32_t args_base, int nargs, Dict* kw) { str_no_kw(vm, kw, "isupper"); return m_str_isXX(vm, args_base, nargs, nullptr, 4); }
 static Value m_str_istitle(VM& vm, uint32_t args_base, int nargs, Dict* kw) { str_no_kw(vm, kw, "istitle"); return m_str_isXX(vm, args_base, nargs, nullptr, 7); }
 static Value m_str_islower(VM& vm, uint32_t args_base, int nargs, Dict* kw) { str_no_kw(vm, kw, "islower"); return m_str_isXX(vm, args_base, nargs, nullptr, 5); }
-static int64_t str_find_impl(Str* s, Str* sub, int64_t st, int64_t en, uint32_t bs, uint32_t be,
-                             bool rev) {
+static int64_t str_find_impl(VM& vm, Str* s, Str* sub, int64_t st, int64_t en, uint32_t bs,
+                             uint32_t be, bool rev) {
   if (sub->len == 0) {
     if (en < st) return -1;
     return rev ? en : st;
@@ -1048,6 +1048,13 @@ static int64_t str_find_impl(Str* s, Str* sub, int64_t st, int64_t en, uint32_t 
                                   (int64_t)sub->len, INT64_MAX,
                                   rev ? strfind::FAST_RSEARCH : strfind::FAST_SEARCH);
   if (r < 0) return -1;
+  if (s->h.marked & GC_STR_SIDE) {
+    if (const uint32_t* offs = pyl_str_pos_offsets(vm, s)) {
+      uint32_t cplen = pyl_str_cplen_vm(vm, s);
+      uint32_t target = bs + (uint32_t)r;
+      return (int64_t)(std::lower_bound(offs, offs + cplen + 1, target) - offs);
+    }
+  }
   return st + sf_count_cp(s->data + bs, s->data + bs + r);
 }
 static Value m_str_find(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
@@ -1057,7 +1064,7 @@ static Value m_str_find(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Str* sub = as_str(vm, MARG(1), "find");
   int64_t st, en; uint32_t bs, be;
   find_window(s, vm, args_base, nargs, "find", sub->len != 0, &st, &en, &bs, &be);
-  return pyl_int(vm, str_find_impl(s, sub, st, en, bs, be, false));
+  return pyl_int(vm, str_find_impl(vm, s, sub, st, en, bs, be, false));
 }
 static Value m_str_rfind(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   MNEED(1, "rfind");
@@ -1066,7 +1073,7 @@ static Value m_str_rfind(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Str* sub = as_str(vm, MARG(1), "rfind");
   int64_t st, en; uint32_t bs, be;
   find_window(s, vm, args_base, nargs, "rfind", sub->len != 0, &st, &en, &bs, &be);
-  return pyl_int(vm, str_find_impl(s, sub, st, en, bs, be, true));
+  return pyl_int(vm, str_find_impl(vm, s, sub, st, en, bs, be, true));
 }
 static Value m_str_index(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   MNEED(1, "index");

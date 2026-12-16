@@ -1,0 +1,57 @@
+# 798 — 审核-15 PERF/LOW：re.subn 原生单遍、str 侧表 find 回算、u32str 线性查找/切分/替换、serialize 预分配收紧
+import re
+import serialize
+
+# 1. re.subn 单遍结果/计数（字符串、bytes、callable、count 限制、负数）
+s = 'ab12ab34ab'
+assert re.subn(r'ab', 'X', s) == ('X12X34X', 3)
+assert re.subn(r'ab', 'X', s, 2) == ('X12X34ab', 2)
+assert re.subn(r'ab', 'X', s, 1) == ('X12ab34ab', 1)
+assert re.subn(r'ab', lambda m: m.group(0).upper(), s) == ('AB12AB34AB', 3)
+assert re.subn(b'ab', b'X', b'abab') == (b'XX', 2)
+assert re.subn('x', 'y', 'abc', -1) == ('abc', 0)
+try:
+    re.subn('x', 1, 'abc', -1)
+    raise AssertionError('bad repl accepted')
+except TypeError:
+    pass
+print('re subn ok')
+
+# 2. str 侧表命中后 find/rfind 索引正确（码点单位）
+big = '中' * 40 + 'ab' + '文' * 5
+assert big._enable_side_table() is True
+assert big.find('ab') == 40
+assert big.rfind('ab') == 40
+assert big.find('文') == 42
+assert big.find('ab', 10, 50) == 40
+assert big.rfind('文', 0, 43) == 42
+assert big.count('中') == 40
+print('str side find ok')
+
+# 3. u32str 线性 KMP：find/rfind/count/split/rsplit/replace（含重叠边界与 count）
+u = u32str('abababa')
+assert u.find(u32str('aba')) == 0
+assert u.rfind(u32str('aba')) == 4
+assert u.count(u32str('aba')) == 2
+assert u.count(u32str('b')) == 3
+assert u.replace(u32str('aba'), u32str('X'), 2) == u32str('XbX')
+assert u.replace(u32str('aba'), u32str('X')) == u32str('XbX')
+sp = u.split(u32str('aba'))
+assert len(sp) == 3 and sp[0] == u32str('') and sp[1] == u32str('b') and sp[2] == u32str('')
+rp = u.rsplit(u32str('aba'), 1)
+assert len(rp) == 2 and rp[0] == u32str('abab') and rp[1] == u32str('')
+# 长重复模式（KMP 回溯路径）
+u2 = u32str('a' * 2000 + 'b')
+assert u2.find(u32str('a' * 1000 + 'b')) == 1000
+assert u2.rfind(u32str('a' * 1000 + 'b')) == 1000
+print('u32str kmp ok')
+
+# 4. serialize dict/set 大量条目 roundtrip（预分配收紧不改变语义）
+d = {i: 'v%d' % i for i in range(1500)}
+d2 = serialize.loads(serialize.dumps(d))
+assert len(d2) == 1500 and d2[1499] == 'v1499' and d2[0] == 'v0'
+st = set(range(1200))
+st2 = serialize.loads(serialize.dumps(st))
+assert len(st2) == 1200 and 1199 in st2 and 0 in st2
+print('serialize dict/set ok')
+print('798 done')

@@ -181,11 +181,7 @@ def subn(pattern, repl, string, count=0, flags=0):
         # CPython 3.15：负数视为零次替换（0 才是全部），但 pattern/repl/string 仍须先校验
         if not callable(r) and not isinstance(r, (str, bytes)):
             raise TypeError("expected string or bytes-like object, got '%s'" % type(r).__name__)
-        return pat.sub(r, s, count), 0
-    n = len(pat.findall(s))
-    if count and n > count:
-        n = count
-    return pat.sub(r, s, count), n
+    return pat.subn(r, s, count)
 
 
 def split(pattern, string, maxsplit=0, flags=0):

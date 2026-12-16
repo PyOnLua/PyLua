@@ -192,6 +192,9 @@ static Value m_u32_rstrip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return u32_strip_impl(vm, args_base, nargs, kw, 2);
 }
 
+static int64_t u32_find_core(const uint32_t* s, int64_t st, int64_t en,
+                             const uint32_t* sub, uint32_t sn, bool rev);
+
 // ---- split 家族（str 同语义：sep 版带 maxsplit；空白版 ASCII 空白集） ----
 static void u32_split_sep(VM& vm, List* out, const uint32_t* s, uint32_t n,
                           const uint32_t* sep, uint32_t sn, int64_t maxsplit) {
@@ -202,9 +205,9 @@ static void u32_split_sep(VM& vm, List* out, const uint32_t* s, uint32_t n,
       list_push(vm, out, v_ptrv(pyl_new_u32str(vm, s + start, n - start)));  // 余段整体入列
       return;
     }
-    int64_t found = -1;
-    for (uint32_t i = start; i + sn <= n; i++)
-      if (memcmp(s + i, sep, (size_t)sn * 4) == 0) { found = i; break; }
+    int64_t found = (uint32_t)start + sn <= n
+                        ? u32_find_core(s, start, (int64_t)n, sep, sn, false)
+                        : -1;
     if (found < 0) {
       list_push(vm, out, v_ptrv(pyl_new_u32str(vm, s + start, n - start)));
       return;
@@ -242,9 +245,9 @@ static void u32_rsplit_sep(VM& vm, List* out, const uint32_t* s, uint32_t n,
       if (end >= 0) list_push(vm, rev, v_ptrv(pyl_new_u32str(vm, s, (uint32_t)end)));
       break;
     }
-    int64_t found = -1;
-    for (int64_t i = end - (int64_t)sn; i >= 0; i--)
-      if (memcmp(s + i, sep, (size_t)sn * 4) == 0) { found = i; break; }
+    int64_t found = (end >= (int64_t)sn)
+                        ? u32_find_core(s, 0, end, sep, sn, true)
+                        : -1;
     if (found < 0) {
       list_push(vm, rev, v_ptrv(pyl_new_u32str(vm, s, (uint32_t)end)));
       break;
@@ -392,24 +395,39 @@ static Value m_u32_insert_boundaries(VM& vm, uint32_t args_base, int nargs, Dict
 
 // ---- find 族（全码点单位；窗 [st,en) 由 find_window_args 钳位） ----
 // 空针 = CPython 钳位边界语义：find('')==start / rfind('')==end
+static std::vector<uint32_t> u32_kmp_lps(const uint32_t* p, uint32_t m) {
+  std::vector<uint32_t> lps(m, 0);
+  for (uint32_t i = 1, j = 0; i < m;) {
+    while (j > 0 && p[i] != p[j]) j = lps[j - 1];
+    if (p[i] == p[j]) { j++; lps[i] = j; }
+    i++;
+  }
+  return lps;
+}
 static int64_t u32_find_core(const uint32_t* s, int64_t st, int64_t en,
                              const uint32_t* sub, uint32_t sn, bool rev) {
   if (sn == 0) {
     if (en < st) return -1;
     return rev ? en : st;
   }
-  int64_t last = en - (int64_t)sn;  // 窗短于针 → last < st → 两向循环均不进 → -1
+  if (en - st < (int64_t)sn) return -1;
   if (!rev) {
-    for (int64_t i = st; i <= last; i++) {
-      uint32_t j = 0;
-      while (j < sn && s[i + j] == sub[j]) j++;
-      if (j == sn) return i;
+    std::vector<uint32_t> lps = u32_kmp_lps(sub, sn);
+    uint32_t j = 0;
+    for (int64_t i = st; i < en; i++) {
+      while (j > 0 && s[i] != sub[j]) j = lps[j - 1];
+      if (s[i] == sub[j]) j++;
+      if (j == sn) return i - (int64_t)(sn - 1);
     }
     return -1;
   }
-  for (int64_t i = last; i >= st; i--) {
-    uint32_t j = 0;
-    while (j < sn && s[i + j] == sub[j]) j++;
+  std::vector<uint32_t> rp(sn);
+  for (uint32_t k = 0; k < sn; k++) rp[k] = sub[sn - 1 - k];
+  std::vector<uint32_t> lps = u32_kmp_lps(rp.data(), sn);
+  uint32_t j = 0;
+  for (int64_t i = en - 1; i >= st; i--) {
+    while (j > 0 && s[i] != rp[j]) j = lps[j - 1];
+    if (s[i] == rp[j]) j++;
     if (j == sn) return i;
   }
   return -1;
@@ -449,9 +467,12 @@ static Value m_u32_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (en < st) return pyl_int(vm, 0);
   if (sub.n == 0) return pyl_int(vm, en - st + 1);  // CPython：空针=窗内码点数+1
   int64_t cnt = 0;
-  for (int64_t i = st; i + (int64_t)sub.n <= en;) {
-    if (memcmp(u->data + i, sub.p, (size_t)sub.n * 4) == 0) { cnt++; i += sub.n; }
-    else i++;
+  int64_t pos = st;
+  while (pos + (int64_t)sub.n <= en) {
+    int64_t hit = u32_find_core(u->data, pos, en, sub.p, sub.n, false);
+    if (hit < 0) break;
+    cnt++;
+    pos = hit + sub.n;
   }
   return pyl_int(vm, cnt);
 }
@@ -471,28 +492,37 @@ static Value m_u32_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // 两遍定长：先数命中与输出长度，后填充（左起非重叠、至多 count 次——str 同）
   uint64_t outn = n;
   int64_t hits = 0;
-  for (uint32_t i = 0; i + from.n <= n && (count < 0 || hits < count);) {
-    if (memcmp(s + i, from.p, (size_t)from.n * 4) == 0) {
-      hits++;
-      outn = outn - from.n + to.n;
-      i += from.n;
-    } else {
-      i++;
-    }
+  uint32_t pos = 0;
+  while ((uint64_t)pos + from.n <= (uint64_t)n && (count < 0 || hits < count)) {
+    int64_t found = u32_find_core(s, pos, n, from.p, from.n, false);
+    if (found < 0) break;
+    hits++;
+    outn = outn - from.n + to.n;
+    pos = (uint32_t)found + from.n;
   }
   U32Str* out = pyl_u32str_alloc(vm, outn);
-  uint32_t w = 0;
+  uint32_t w = 0, last = 0;
+  pos = 0;
   int64_t done = 0;
-  for (uint32_t i = 0; i < n;) {
-    if ((count < 0 || done < count) && i + from.n <= n &&
-        memcmp(s + i, from.p, (size_t)from.n * 4) == 0) {
-      if (to.n) memcpy(out->data + w, to.p, (size_t)to.n * 4);
-      w += to.n;
-      i += from.n;
-      done++;
-    } else {
-      out->data[w++] = s[i++];
+  while ((uint64_t)pos + from.n <= (uint64_t)n && (count < 0 || done < count)) {
+    int64_t found = u32_find_core(s, pos, n, from.p, from.n, false);
+    if (found < 0) break;
+    uint32_t h = (uint32_t)found;
+    if (h > last) {
+      memcpy(out->data + w, s + last, (size_t)(h - last) * 4);
+      w += h - last;
     }
+    if (to.n) {
+      memcpy(out->data + w, to.p, (size_t)to.n * 4);
+      w += to.n;
+    }
+    last = h + from.n;
+    pos = last;
+    done++;
+  }
+  if (last < n) {
+    memcpy(out->data + w, s + last, (size_t)(n - last) * 4);
+    w += n - last;
   }
   pyl_u32str_finalize(out, w);
   return v_ptrv(out);

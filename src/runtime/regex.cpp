@@ -2069,9 +2069,9 @@ static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   });
   return v_ptrv(out);
 }
-// sub(pattern, repl, string, count=0)
-static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
-  need_args(vm, nargs, 3, "sub");
+// sub(subn=false) / subn(subn=true)：单次扫描完成替换并统计命中次数
+static Value re_sub_common(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool want_count) {
+  need_args(vm, nargs, 3, want_count ? "subn" : "sub");
   PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
   auto KW = [&]() -> Dict* {
     Value kv = pkw.get();
@@ -2209,12 +2209,22 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     return count <= 0 || done < (uint64_t)count;  // 够数即停：不再找下一个匹配
   });
   if (sv.n > last) sb.put(vm, sv.p + last, sv.n - last);
+  Value res;
   if (sv.is_b) {  // bytes 模式：缓冲直转 bytes
     Bytes* b = pyl_new_bytes(vm, sb.p, sb.len);
     sb.free_buf(vm);
-    return v_ptrv(b);
+    res = v_ptrv(b);
+  } else {
+    res = v_ptrv(sb.finish(vm, false));
   }
-  return v_ptrv(sb.finish(vm, false));
+  if (!want_count) return res;
+  auto sres = s.slot(res);
+  Value cntv = pyl_int(vm, (int64_t)done);
+  Value vals[2] = {s.get(sres), cntv};
+  return v_ptrv(pyl_new_tuple(vm, vals, 2));
+}
+static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  return re_sub_common(vm, args_base, nargs, kw, false);
 }
 static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   need_args(vm, nargs, 2, "split");
@@ -2377,6 +2387,9 @@ static Value rm_finditer(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 static Value rm_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return rn_sub(vm, args_base, nargs, kw);
+}
+static Value rm_subn(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+  return re_sub_common(vm, args_base, nargs, kw, true);
 }
 static Value rm_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return rn_split(vm, args_base, nargs, kw);
@@ -2575,6 +2588,7 @@ void rt_register_re(VM& vm) {
   re_method(vm, PK_REGEX, "findall", rm_findall);
   re_method(vm, PK_REGEX, "finditer", rm_finditer);
   re_method(vm, PK_REGEX, "sub", rm_sub);
+  re_method(vm, PK_REGEX, "subn", rm_subn);
   re_method(vm, PK_REGEX, "split", rm_split);
   re_method(vm, PK_REGEX, "pattern", rm_pattern);
   re_method(vm, PK_REGEX, "groupindex", rm_groupindex);
