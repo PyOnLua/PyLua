@@ -23,13 +23,16 @@ struct Parser {
   const char* annot_src = nullptr;
   uint32_t annot_src_len = 0;
   bool in_fn_body = false;
+  bool in_func_body = false;    // return/yield 语法上下文（模块/类体为 false，def/lambda 体内为 true）
+  bool in_class_body = false;
+  bool allow_top_return = false;  // eval 包装的 `return (expr)` 顶层模块体专用
   int ann_stmt_count = 0;       // 模块/类体的注解语句计数（先置 __annotate__ = None 的依据）
   bool future_annotations = false;  // 模块顶部有 from __future__ import annotations（PEP 563）：注解恒为源码串
 
   Parser(VM& v, std::vector<Token> t, NodeArena& ar, const char* name,
-         const char* asrc = nullptr, uint32_t asrc_len = 0)
+         const char* asrc = nullptr, uint32_t asrc_len = 0, bool top_ret = false)
       : vm(v), toks(std::move(t)), arena(ar), chunkname(name ? name : "<string>"),
-        annot_src(asrc), annot_src_len(asrc_len) {}
+        annot_src(asrc), annot_src_len(asrc_len), allow_top_return(top_ret) {}
 
   Token& cur() { return toks[p]; }
   Token& peek(int n = 1) { return toks[p + n < toks.size() ? p + n : toks.size() - 1]; }
@@ -343,6 +346,10 @@ struct Parser {
     if (at_kw(KW_BREAK)) { advance(); return nd(NK_Break); }
     if (at_kw(KW_CONTINUE)) { advance(); return nd(NK_Continue); }
     if (at_kw(KW_RETURN)) {
+      if (!in_func_body && !(allow_top_return && !in_class_body)) {
+        err = {cur().line, "'return' outside function"};
+        return nullptr;
+      }
       advance();
       Node* n = nd(NK_Return);
       if (at(TK_NEWLINE) || at(TK_EOF) || at_op(P_SEMI)) return n;
@@ -385,6 +392,7 @@ struct Parser {
       advance();
       Node* t = parse_target_list();
       if (!t) return nullptr;  // 目标列取失败即失败（原样返回会让 codegen 解引用空 a）
+      if (target_has_star(t)) { err = {t->line, "cannot delete starred"}; return nullptr; }
       if (t->kind == NK_TupleE) {
         Node* blk = nd(NK_Block);
         blk->line = t->line;
@@ -749,9 +757,12 @@ struct Parser {
     }
     // 形参 / 返回注解已逐个记在节点的 ann / ann_src 上
     bool saved_fn = in_fn_body;
+    bool saved_func = in_func_body;
     in_fn_body = true;  // PEP 526：函数体内裸注解无运行时效应
+    in_func_body = true;  // return/yield 允许
     Node* blk = parse_block();
     in_fn_body = saved_fn;
+    in_func_body = saved_func;
     if (!blk) return nullptr;
     n->ival = (int64_t)n->kids.size();
     n->kids.insert(n->kids.end(), blk->kids.begin(), blk->kids.end());
@@ -856,9 +867,15 @@ struct Parser {
     }
     int saved_ann = ann_stmt_count;
     bool saved_fn = in_fn_body;
+    bool saved_func = in_func_body;
+    bool saved_cls = in_class_body;
     in_fn_body = false;  // 类体：PEP 526 注解生效
+    in_func_body = false;  // 类体不是函数体：return/yield 非法
+    in_class_body = true;
     Node* blk = parse_block();
     in_fn_body = saved_fn;
+    in_func_body = saved_func;
+    in_class_body = saved_cls;
     if (!blk) return nullptr;
     n->c = blk;
     desugar_docstring(n->c->kids, 0);  // 类 docstring → 类属性 __doc__
@@ -1390,6 +1407,14 @@ struct Parser {
     return n;
   }
 
+  static bool target_has_star(Node* n) {
+    if (!n) return false;
+    if (n->star) return true;
+    for (Node* k : n->kids)
+      if (target_has_star(k)) return true;
+    return false;
+  }
+
   Node* parse_target_list() {
     if (!nest_enter("targets")) return nullptr;
     NestGuard ng_tl{depth};
@@ -1830,8 +1855,13 @@ struct Parser {
         Node* n = nd(NK_Call);
         n->a = e;
         bool seen_kw = false;  // 关键字实参后禁普通位置实参
+        bool seen_dstar = false;  // ** 解包后禁位置/星号解包实参
         while (!at_op(P_RP)) {  // 否则 kw 尾置假设被打破 → 静默错位解释
           if (at_op(P_STAR)) {
+            if (seen_dstar) {
+              err = {cur().line, "iterable argument unpacking follows keyword argument unpacking"};
+              return nullptr;
+            }
             advance();
             Node* arg = parse_expr();
             if (!arg) return nullptr;
@@ -1843,8 +1873,12 @@ struct Parser {
             if (!arg) return nullptr;
             arg->dstar = true;
             n->kids.push_back(arg);
+            seen_dstar = true;
           } else if (at(TK_NAME) && peek().kind == TK_OP && peek().op == P_ASSIGN) {
             Str* nm = cur().str;
+            for (Str* prev : n->names) {
+              if (str_eq(prev, nm)) { err = {cur().line, "keyword argument repeated"}; return nullptr; }
+            }
             advance();
             advance();
             Node* val = parse_expr();
@@ -1854,6 +1888,10 @@ struct Parser {
             n->kids.push_back(val);
             seen_kw = true;
           } else {
+            if (seen_dstar) {
+              err = {cur().line, "positional argument follows keyword argument unpacking"};
+              return nullptr;
+            }
             if (seen_kw) { err = {cur().line, "positional argument follows keyword argument"}; return nullptr; }
             Node* arg = parse_expr();
             if (!arg) return nullptr;
@@ -2043,6 +2081,7 @@ struct Parser {
           case KW_NONE: advance(); return nd(NK_None);
           case KW_LAMBDA: return parse_lambda();
           case KW_YIELD: {
+            if (!in_func_body) { err = {cur().line, "'yield' outside function"}; return nullptr; }
             advance();
             Node* n = nd(NK_Yield);
             if (at_kw(KW_FROM)) {  // yield from expr：op=1 标记
@@ -2182,7 +2221,10 @@ struct Parser {
     }
     if (!params_ok(n, n->kids.size())) return nullptr;  // 重名 / 多个 * / 缺省后无缺省（同 def）
     if (!expect_op(P_COLON, "':'")) return nullptr;
+    bool saved_func = in_func_body;
+    in_func_body = true;  // lambda 是函数体：允许 yield 表达式（CPython `lambda: (yield 1)`）
     n->b = parse_expr();
+    in_func_body = saved_func;
     if (!n->b) return nullptr;
     n->ival = (int64_t)n->kids.size();
     return n;

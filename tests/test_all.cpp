@@ -5785,6 +5785,37 @@ static void test_tailcall_generator() {
   mark("[tcg] done\n");
 }
 
+// 审核-15 LOW：模块/类体 return/yield、重复关键字、** 后位置/星号实参、del 星号目标语法检查
+static void test_audit15_parser_syntax() {
+  mark("[a15syn] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  FILE* quiet = tmpfile();
+  FILE* err0 = vm.errout;
+  if (quiet) vm.errout = quiet;
+  auto bad = [&](const char* src) {
+    return pyl_compile(vm, src, (uint32_t)strlen(src), "<a15syn>", "__check__") == nullptr;
+  };
+  CHECK(bad("return 1"));
+  CHECK(bad("class C: return 1"));
+  CHECK(bad("class C:\n    yield 1"));
+  CHECK(bad("def f():\n    f(a=1, a=2)"));
+  CHECK(bad("def f():\n    f(**d, 1)"));
+  CHECK(bad("def f():\n    f(**d, *x)"));
+  CHECK(bad("def f():\n    f(a=1, 2)"));
+  CHECK(bad("del *a"));
+  CHECK(bad("del (*a,)"));
+  CHECK(bad("del [*a]"));
+  CHECK(!bad("def f():\n    return 1"));
+  CHECK(!bad("def f():\n    yield 1"));
+  CHECK(!bad("f = lambda: (yield 1)"));
+  CHECK(!bad("class C:\n    def m(self):\n        return 1"));
+  CHECK(!bad("def f():\n    g(a=1, b=2)\n    g(**d, a=1)\n    g(*xs, a=1)"));
+  if (quiet) { vm.errout = err0; fclose(quiet); }
+  vm_destroy(vmp);
+  mark("[a15syn] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -5802,6 +5833,7 @@ int main(int argc, char** argv) {
     {"containers", test_containers},
     {"fib", test_fib_bytecode},
     {"tailcall_generator", test_tailcall_generator},
+    {"audit15_parser_syntax", test_audit15_parser_syntax},
     {"strtab_grow", test_strtab_grow},
     {"codec_tables", test_codec_tables},
     {"kara", test_bigint_karatsuba},

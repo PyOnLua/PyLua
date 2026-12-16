@@ -3627,7 +3627,7 @@ static Proto* eval_src_or_fn(VM& vm, Value srcv, bool eval_mode, const char* chu
                                 source.find('#') != std::string::npos;
       source = "return (" + source + (tail_comment ? "\n)" : ")");
     }
-    return pyl_compile(vm, source.data(), (uint32_t)source.size(), chunk, "__main__");
+    return pyl_compile(vm, source.data(), (uint32_t)source.size(), chunk, "__main__", eval_mode);
   }
   if (v_is_ptr(srcv) && v_ptr(srcv)->tt == T_FUNCTION) {
     Function* fn = (Function*)v_ptr(srcv);

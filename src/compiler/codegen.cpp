@@ -4601,7 +4601,8 @@ static void syn_diag(VM& vm, const char* src, uint32_t srclen, const char* chunk
   fprintf(vm.errout, "    SyntaxError: %s\n", msg.c_str());
 }
 
-Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* modname) {
+Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* modname,
+                   bool allow_top_return) {
   Parser::depth = 0;  // 上次编译若被 OOM 异常打断
   const char* chunk = chunkname ? chunkname : "<string>";
   // 【审计 P2 2026-11-22】每次编译复位 compile_roots
@@ -4628,7 +4629,7 @@ Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname,
   }
   NodeArena arena;
   CxxGuard<NodeArena> garena(vm, &arena);
-  Parser ps(vm, std::move(toks), arena, chunkname, src, len);
+  Parser ps(vm, std::move(toks), arena, chunkname, src, len, allow_top_return);
   CxxGuard<Parser> gps(vm, &ps);
   Node* mod = ps.parse_module();
   // 吞错族根治——子解析失败但语句节点非空返回（如 return *）时 err 已置位
