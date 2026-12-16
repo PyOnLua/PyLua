@@ -24,6 +24,7 @@ _K_WCHAR, _K_WCP = 13, 14
 _TADDR_MIN = 0x10000
 _array_cache = {}   # (elem, n) → 数组类型（CPython 类型缓存语义：同参复用同型）
 _ptr_cache = {}     # t → POINTER(t)
+_NOARG = object()   # 区分省略实参与显式 None（c_int(None) 应报 TypeError）
 
 
 class ArgumentError(Exception):
@@ -59,12 +60,12 @@ class _CData(object):
         self._addr = a
         self._keep = None
 
-    def __init__(self, value=None, _addr=None, _box=None):
+    def __init__(self, value=_NOARG, _addr=None, _box=None):
         if _addr is not None:
             self._init_view(_addr, _box)
             return
         self._init_alloc(max(self._sizeof_(), 1))
-        if value is not None:
+        if value is not _NOARG:
             self._set_value(value)
 
     @classmethod
@@ -123,15 +124,24 @@ def _bool_out(v):
 
 def _char_in(v):
     if isinstance(v, (bytes, bytearray)):
+        if len(v) != 1:
+            raise TypeError('expected a bytes object of length 1')
         return v[0]
-    v = int(v)
-    if not 0 <= v <= 255:
-        raise TypeError('integer not in range(256)')
-    return v
+    if isinstance(v, int):
+        if not 0 <= v <= 255:
+            raise TypeError('integer not in range(256)')
+        return v
+    raise TypeError('one character bytes, bytearray or integer expected')
 
 
 def _char_out(v):
     return bytes([v & 0xFF])
+
+
+def _float_in(v):
+    if isinstance(v, (int, float)):
+        return float(v)
+    raise TypeError('must be real number, not %s' % (type(v).__name__,))
 
 
 def _int_conv(size, signed):
@@ -141,6 +151,8 @@ def _int_conv(size, signed):
     sign = 1 << (bits - 1)
 
     def conv(v):
+        if not isinstance(v, int):
+            raise TypeError('an integer is required, not %s' % (type(v).__name__,))
         v = int(v) & mask
         if signed and v >= sign:
             v -= (1 << bits)
@@ -166,8 +178,8 @@ else:
     c_ulong = _mk_simple("c_ulong", _K_U32, 4, _int_conv(4, False))
 c_longlong = _mk_simple("c_longlong", _K_I64, 8, _int_conv(8, True))
 c_ulonglong = _mk_simple("c_ulonglong", _K_U64, 8, _int_conv(8, False))
-c_float = _mk_simple("c_float", _K_F32, 4)
-c_double = _mk_simple("c_double", _K_F64, 8)
+c_float = _mk_simple("c_float", _K_F32, 4, _float_in)
+c_double = _mk_simple("c_double", _K_F64, 8, _float_in)
 c_size_t = _mk_simple("c_size_t", _K_U64, 8)
 c_ssize_t = _mk_simple("c_ssize_t", _K_I64, 8)
 
@@ -200,7 +212,9 @@ class c_wchar(_Simple):
             if len(v) != 1:
                 raise TypeError("c_wchar expects a single character")
             return ord(v)
-        return v
+        if isinstance(v, int):
+            return v
+        raise TypeError("c_wchar expects a single character or integer")
 
     @staticmethod
     def _conv_out(v):
@@ -787,6 +801,8 @@ class _Array(_CData, _ArrayTypeMarker):
             n = cls._length_
             if len(items) > n:
                 raise IndexError("array index out of range")
+            if n == 0:
+                return  # 零长数组：无可写元素，避免 size//n 除零
             stride = lay["size"] // n
             _ctypes.setfields_many(self._addr, ec._kind_, stride,
                                    [ec._conv_in(v) for v in items])
@@ -840,6 +856,8 @@ class _Array(_CData, _ArrayTypeMarker):
     def __iter__(self):
         cls = type(self)
         n = cls._length_
+        if n == 0:
+            return
         ec = cls._elem_cls_
         if getattr(ec, "_layout_", None) is None and ec._kind_ in _BULK_KINDS:
             # 标量元素：一次跨界批量读 + 脚本侧 _conv_out（原先每元素一次 getfield）
@@ -861,8 +879,8 @@ def _resolve_layout(t):
 
 
 def _mk_array(elem, n):
-    if n <= 0:
-        raise ValueError("array length must be positive")
+    if n < 0:
+        raise ValueError("Array length must be >= 0, not %d" % (n,))
     if n > (1 << 20):
         raise ValueError("array too large")
     key = (elem, n)
@@ -1430,14 +1448,16 @@ def memset(dst, b, n):
 
 
 def create_string_buffer(init, size=None):
-    if size is None:
-        if isinstance(init, (bytes, bytearray)):
+    if isinstance(init, int):
+        size = init  # CPython：int 形态忽略显式 size，以 init 作为缓冲长度
+        init = None
+    elif isinstance(init, (bytes, bytearray)):
+        if size is None:
             size = len(init) + 1
-        elif isinstance(init, int):
-            size = init
-            init = None
-        else:
-            raise TypeError("create_string_buffer expects bytes or int")
+    else:
+        raise TypeError("create_string_buffer expects bytes or int")
+    if not isinstance(size, int):
+        raise TypeError("size must be an integer")
     cls = _mk_array(c_char, size)
     buf = cls()
     if init is not None:
@@ -1460,17 +1480,17 @@ FUNCFLAG_STDCALL = 0
 def create_unicode_buffer(init, size=None):
     """c_wchar 数组缓冲（CPython 同名：str/单字符/长度三形态）。"""
     wsz = c_wchar._size_
-    if size is None:
-        if isinstance(init, str):
+    if isinstance(init, int):
+        size = init  # CPython：int 形态忽略显式 size
+        init = None
+    elif isinstance(init, str):
+        if size is None:
             ulen = len(init.encode('utf-16-le')) // 2 if wsz == 2 else len(init)
             size = ulen + 1
-        elif isinstance(init, int):
-            size = init
-            init = None
-        else:
-            raise TypeError("create_unicode_buffer expects str or int")
-    elif init is not None and not isinstance(init, str):
-        raise TypeError("create_unicode_buffer expects str when size is given")
+    else:
+        raise TypeError("create_unicode_buffer expects str or int")
+    if not isinstance(size, int):
+        raise TypeError("size must be an integer")
     cls = _mk_array(c_wchar, size)
     buf = cls()
     if init is not None:

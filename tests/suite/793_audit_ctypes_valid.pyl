@@ -1,0 +1,62 @@
+# 793 — 审核-15 LOW：ctypes 标量/数组校验收紧、零长数组、create_string_buffer/unicode 形态
+import ctypes
+
+# 标量校验与 CPython 对齐（不再把 float/str/None 强转成 0）
+assert ctypes.c_int(1).value == 1 and ctypes.c_int(True).value == 1
+for typ, v in [(ctypes.c_int, 1.9), (ctypes.c_int, '5'), (ctypes.c_int, None),
+               (ctypes.c_char, b'ab'), (ctypes.c_char, 'a'), (ctypes.c_char, None),
+               (ctypes.c_double, '1.5'), (ctypes.c_double, None),
+               (ctypes.c_wchar, None)]:
+    try:
+        typ(v)
+        raise AssertionError('accepted %s(%r)' % (typ.__name__, v))
+    except TypeError:
+        pass
+assert ctypes.c_char(b'a').value == b'a'
+assert ctypes.c_char(65).value == b'A'
+assert ctypes.c_double(1).value == 1.0
+assert ctypes.c_int().value == 0 and ctypes.c_double().value == 0.0
+assert ctypes.c_void_p(None).value is None
+print('scalar ok')
+
+# 零长数组：合法、len/sizeof 为 0、迭代为空、写入报错
+for base in (ctypes.c_int, ctypes.c_char):
+    cls = base * 0
+    a = cls()
+    assert len(a) == 0 and ctypes.sizeof(a) == 0 and list(a) == []
+    try:
+        cls(1)
+        raise AssertionError('zero array accepted element')
+    except IndexError:
+        pass
+try:
+    ctypes.c_int * -1
+    raise AssertionError('negative array length accepted')
+except ValueError:
+    pass
+print('array0 ok')
+
+# create_string_buffer / create_unicode_buffer：int 形态忽略显式 size，长度按 init
+b = ctypes.create_string_buffer(5, 10)
+assert len(b) == 5 and ctypes.sizeof(b) == 5
+b0 = ctypes.create_string_buffer(0)
+assert len(b0) == 0
+try:
+    ctypes.create_string_buffer(-1)
+    raise AssertionError('negative buffer accepted')
+except ValueError:
+    pass
+try:
+    ctypes.create_string_buffer(b'abcdef', 3)
+    raise AssertionError('too-long init accepted')
+except ValueError:
+    pass
+u = ctypes.create_unicode_buffer(4, 9)
+assert len(u) == 4 and ctypes.sizeof(u) == 4 * ctypes.sizeof(ctypes.c_wchar)
+try:
+    ctypes.create_unicode_buffer(None)
+    raise AssertionError('unicode None accepted')
+except TypeError:
+    pass
+print('buffers ok')
+print('793 done')
