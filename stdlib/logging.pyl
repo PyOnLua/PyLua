@@ -227,15 +227,16 @@ class FileHandler(StreamHandler):
         Handler.__init__(self)
         self._filename = filename
         self._encoding = encoding
+        self.mode = mode
         if encoding is None:
             self.stream = open(filename, mode)
         else:
             self.stream = open(filename, mode, encoding=encoding)
     def _reopen(self):
         if self._encoding is None:
-            self.stream = open(self._filename, 'a')
+            self.stream = open(self._filename, self.mode)
         else:
-            self.stream = open(self._filename, 'a', encoding=self._encoding)
+            self.stream = open(self._filename, self.mode, encoding=self._encoding)
     def emit(self, record):
         self.stream.write(self.format(record) + '\n')
         self.stream.flush()

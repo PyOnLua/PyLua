@@ -26,6 +26,22 @@ class SectionProxy:
     def name(self):
         return self._name
 
+    def __getattr__(self, attr):
+        if attr.startswith('get') and len(attr) > 3:
+            name = attr[3:]
+            if name in self._parser._converters:
+                conv = self._parser._converters[name]
+                def getter(key, *, raw=False, vars=None, fallback=_UNSET):
+                    try:
+                        v = self._parser.get(self._name, key, raw=raw, vars=vars)
+                    except (NoSectionError, NoOptionError):
+                        if fallback is _UNSET:
+                            raise
+                        return fallback
+                    return conv(v)
+                return getter
+        raise AttributeError(attr)
+
     def __getitem__(self, key):
         return self._parser.get(self._name, key)
 
@@ -261,7 +277,22 @@ class RawConfigParser:
                 self._defaults[self.optionxform(key)] = value
         if converters:
             for name, conv in converters.items():
-                self._converters[name] = conv
+                self._add_converter(name, conv)
+
+    def _add_converter(self, name, conv):
+        if not isinstance(name, str) or name == '':
+            raise ValueError('Incompatible key: %r (type: %s)' %
+                             (name, type(name).__name__))
+        self._converters[name] = conv
+        def getter(section, option, *, raw=False, vars=None, fallback=_UNSET):
+            try:
+                v = self.get(section, option, raw=raw, vars=vars)
+            except (NoSectionError, NoOptionError):
+                if fallback is _UNSET:
+                    raise
+                return fallback
+            return conv(v)
+        setattr(self, 'get' + name, getter)
 
     def optionxform(self, optionstr):
         return optionstr.lower()

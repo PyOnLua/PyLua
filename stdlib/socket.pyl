@@ -107,6 +107,7 @@ class SocketIO:
         self._sock = sock
         self.mode = mode
         self._closed = False
+        self._rbuf = b''
 
     def readable(self):
         return 'r' in self.mode or '+' in self.mode
@@ -130,45 +131,77 @@ class SocketIO:
 
     def read(self, size=-1):
         if size is None or size < 0:
-            out = b''
+            chunks = []
+            if self._rbuf:
+                chunks.append(self._rbuf)
+                self._rbuf = b''
             while True:
                 chunk = self._sock.recv(65536)
                 if not chunk:
-                    return out
-                out = out + chunk
-        else:
-            out = b''
-            while len(out) < size:
-                chunk = self._sock.recv(size - len(out))
-                if not chunk:
                     break
-                out = out + chunk
-            return out
+                chunks.append(chunk)
+            return b''.join(chunks)
+        if size == 0:
+            return b''
+        chunks = []
+        need = size
+        if self._rbuf:
+            take = self._rbuf[:need]
+            self._rbuf = self._rbuf[len(take):]
+            chunks.append(take)
+            need = need - len(take)
+        while need > 0:
+            chunk = self._sock.recv(need)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            need = need - len(chunk)
+        return b''.join(chunks)
 
     def read1(self, size=-1):
-        if size is None or size < 0:
-            return self._sock.recv(65536)
-        return self._sock.recv(size)
+        if size == 0:
+            return b''
+        want = 65536 if size is None or size < 0 else size
+        if self._rbuf:
+            take = self._rbuf[:want]
+            self._rbuf = self._rbuf[len(take):]
+            return take
+        return self._sock.recv(want)
 
     def readinto(self, b):
         if len(b) == 0:
             return 0
-        data = self._sock.recv(len(b))
+        data = self.read(len(b))
         n = len(data)
         b[:n] = data
         return n
 
     def readline(self, size=-1):
-        out = b''
         limit = 65536 if size is None or size < 0 else size
-        while len(out) < limit:
-            ch = self._sock.recv(1)
-            if not ch:
+        if limit <= 0:
+            return b''
+        pieces = []
+        total = 0
+        while total < limit:
+            if not self._rbuf:
+                want = 65536
+                if want > limit - total:
+                    want = limit - total
+                chunk = self._sock.recv(want)
+                if not chunk:
+                    break
+                self._rbuf = chunk
+            idx = self._rbuf.find(b'\n')
+            take = len(self._rbuf) if idx < 0 else idx + 1
+            if total + take > limit:
+                take = limit - total
+            piece = self._rbuf[:take]
+            self._rbuf = self._rbuf[take:]
+            pieces.append(piece)
+            total = total + take
+            if piece.endswith(b'\n'):
                 break
-            out = out + ch
-            if ch == b'\n':
-                break
-        return out
+        return b''.join(pieces)
 
     def write(self, b):
         self._sock.sendall(b)

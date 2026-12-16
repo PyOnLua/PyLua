@@ -1,0 +1,84 @@
+# 791 — 审核-15 剩余标准库：configparser converters、WatchedFileHandler 重开保 mode、SocketIO 缓冲/行读取
+import configparser
+import logging
+import logging.handlers as lh
+import os
+import shutil
+import socket
+import tempfile
+
+# 1. configparser converters 生成 get<Name> 方法（parser 与 SectionProxy 都可用）
+cp = configparser.ConfigParser(converters={
+    'list': lambda x: x.split(','),
+    'upper': lambda x: x.upper(),
+})
+cp.read_string('[s]\na = 1,2,3\nb = hi\n')
+assert cp.getlist('s', 'a') == ['1', '2', '3']
+assert cp.getupper('s', 'b') == 'HI'
+assert cp['s'].getlist('a') == ['1', '2', '3']
+assert cp['s'].getupper('b') == 'HI'
+assert cp.getlist('s', 'missing', fallback=['d']) == ['d']
+try:
+    cp.getlist('s', 'missing')
+    raise AssertionError('missing option accepted')
+except configparser.NoOptionError:
+    pass
+print('configparser ok')
+
+# 2. WatchedFileHandler 重开遵循原 mode（w 截断被外部改写的文件）
+d = tempfile.mkdtemp()
+p = os.path.join(d, 'w.log')
+wh = lh.WatchedFileHandler(p, mode='w')
+wh.setFormatter(logging.Formatter('%(message)s'))
+r1 = logging.LogRecord('n', logging.INFO, 'f.py', 1, 'first', (), None)
+r2 = logging.LogRecord('n', logging.INFO, 'f.py', 2, 'second', (), None)
+wh.emit(r1)
+f = open(p, 'w')
+f.write('EXT\n')
+f.close()
+wh.emit(r2)
+wh.close()
+f = open(p)
+content = f.read()
+f.close()
+assert content == 'second\n', repr(content)
+shutil.rmtree(d)
+print('logging ok')
+
+# 3. SocketIO 跨块 readline/read/read1/readinto（不逐字节 recv，且不丢失越过行尾的缓冲）
+class FakeSock:
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+        self.buf = b''
+    def recv(self, n):
+        if not self.buf:
+            if not self.chunks:
+                return b''
+            self.buf = self.chunks.pop(0)
+        r = self.buf[:n]
+        self.buf = self.buf[n:]
+        return r
+    def sendall(self, b):
+        self.sent = b
+    def fileno(self):
+        return 1
+    def _decref_socketios(self):
+        pass
+
+sk = FakeSock([b'hello\nwor', b'ld\nxyz', b'tail'])
+f = socket.SocketIO(sk, 'rb')
+assert f.readline() == b'hello\n'
+assert f.readline() == b'world\n'
+assert f.read(2) == b'xy'
+assert f.read1(2) == b'z'
+assert f.read() == b'tail'
+f.close()
+
+sk = FakeSock([b'abcdef\ngh'])
+f = socket.SocketIO(sk, 'rb')
+assert f.readline(3) == b'abc'
+buf = bytearray(3)
+assert f.readinto(buf) == 3 and bytes(buf) == b'def'
+assert f.readline() == b'\n'
+print('socketio ok')
+print('791 done')
