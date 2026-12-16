@@ -1139,6 +1139,41 @@ static double round_float(double x, int nd) {
   return copysign(dv, x);
 }
 
+// L17：ndigits 支持任意 BigInt（超 int64 饱和并记 overflow，供 Decimal 路径报 OverflowError）
+static bool round_ndigits_i64(VM& vm, Value ndv, int64_t* out, bool* overflow) {
+  *overflow = false;
+  if (v_as_int64(vm, ndv, out)) return true;
+  if (!v_is_bigint(ndv)) return false;
+  BigInt* b = (BigInt*)v_ptr(ndv);
+  if (b->len == 0) { *out = 0; return true; }
+  Str* s = bi_to_str(vm, b);
+  bool neg = s->len && s->data[0] == '-';
+  uint32_t off = neg ? 1u : 0u;
+  uint32_t digits = s->len - off;
+  if (digits > 19) {
+    *out = neg ? INT64_MIN : INT64_MAX;
+    *overflow = true;
+    return true;
+  }
+  uint64_t mag = 0;
+  for (uint32_t i = 0; i < digits; i++) mag = mag * 10 + (uint64_t)(s->data[off + i] - '0');
+  if (neg) {
+    if (mag > 9223372036854775808ull) {
+      *out = INT64_MIN;
+      *overflow = true;
+    } else {
+      *out = (mag == 9223372036854775808ull) ? INT64_MIN : -(int64_t)mag;
+    }
+  } else {
+    if (mag > (uint64_t)INT64_MAX) {
+      *out = INT64_MAX;
+      *overflow = true;
+    } else {
+      *out = (int64_t)mag;
+    }
+  }
+  return true;
+}
 static Value n_round(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   NARGC(nargs, 1);
   PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
@@ -1170,23 +1205,23 @@ static Value n_round(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     }
     x = ARG(0);  // kw 查询可重入搬迁：按栈槽重取
   }
-  if (v_is_decimal(x)) {
-    int64_t dnd = 0;
-    bool dhas = ndv != VAL_NONE;
-    if (dhas && !v_as_int64(vm, ndv, &dnd))
-      pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, ndv));
-    return dec_round_builtin(vm, x, dnd, dhas);
-  }
-  int64_t nd = 0;
-  if (ndv != VAL_NONE && !v_as_int64(vm, ndv, &nd))
-    pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, ndv));
   bool has_nd = ndv != VAL_NONE;
-  if (v_is_ptr(x) && v_ptr(x)->tt == T_INSTANCE) {  // __round__ 钩子（CPython 首选分派）
+  // L17：__round__ 必须先于 ndigits 类型校验分派，且 ndigits 原样传给钩子
+  if (v_is_ptr(x) && v_ptr(x)->tt == T_INSTANCE) {
     Value f = type_find_attr(vm, ((Instance*)v_ptr(x))->type, pyl_str_c(vm, "__round__"));
     if (f != VAL_UNDEF) {
       Value args[2] = {x, ndv};
       return pyl_call(vm, f, args, has_nd ? 2 : 1);
     }
+  }
+  int64_t nd = 0;
+  bool nd_overflow = false;
+  if (has_nd && !round_ndigits_i64(vm, ndv, &nd, &nd_overflow))
+    pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, ndv));
+  if (v_is_decimal(x)) {
+    if (has_nd && nd_overflow)
+      pyl_error(vm, EXC_OVERFLOW, "Python int too large to convert to C ssize_t");
+    return dec_round_builtin(vm, x, nd, has_nd);
   }
   if (v_is_double(x)) {
     double d = v_dbl(x);
@@ -3813,8 +3848,13 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       else if (!v_is_none(enc)) pyl_error(vm, EXC_TYPE, "open() errors must be str or None");
     }
     if (dict_get_str(vm, KW(), pyl_str_c(vm, "buffering"), &enc)) {
-      if (!v_is_none(enc) && !v_is_int(enc) && !v_is_ptr(enc))
-        pyl_error(vm, EXC_TYPE, "buffering must be int or None");
+      int64_t bval = 0;
+      // L17：buffering 必须是整数（含 bool/Int64）；拒绝任意堆对象/None
+      if (!v_as_int64(vm, enc, &bval))
+        pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer",
+                  pyl_type_name(vm, enc));
+      if (bval < -1)
+        pyl_error(vm, EXC_VALUE, "invalid buffering size");
     }
     if (dict_get_str(vm, KW(), pyl_str_c(vm, "newline"), &enc)) {
       if (!(v_is_none(enc) || (v_is_ptr(enc) && v_ptr(enc)->tt == T_STR)))
@@ -4243,6 +4283,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   vm->main_co.dead_wm = vm->main_co.stacksize;  // 初栈全 NONE——清水位满格
   vm->main_co.base_ci = CallInfo{};
   vm->main_co.ci = &vm->main_co.base_ci;
+  vm->main_co.active_frames = 0;
   vm->main_co.status = CO_RUNNING;
   vm->main_co.prev = nullptr;
   vm->co = &vm->main_co;

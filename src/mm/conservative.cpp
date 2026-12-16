@@ -67,7 +67,7 @@ PYL_MM_NOINLINE void* capture_stack_pointer() noexcept {
 #endif
 }
 
-void capture_registers(uintptr_t out[16]) noexcept {
+PYL_MM_NOINLINE void capture_registers(uintptr_t out[16]) noexcept {
   if (!out) return;
   std::memset(out, 0, sizeof(uintptr_t) * 16);
 
@@ -90,6 +90,27 @@ void capture_registers(uintptr_t out[16]) noexcept {
   out[13] = static_cast<uintptr_t>(ctx.R13);
   out[14] = static_cast<uintptr_t>(ctx.R14);
   out[15] = static_cast<uintptr_t>(ctx.R15);
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+  CONTEXT ctx;
+  RtlCaptureContext(&ctx);
+  out[0] = static_cast<uintptr_t>(ctx.X[0]);
+  out[1] = static_cast<uintptr_t>(ctx.X[1]);
+  out[2] = static_cast<uintptr_t>(ctx.X[2]);
+  out[3] = static_cast<uintptr_t>(ctx.X[3]);
+  for (int i = 0; i < 10; i++) out[4 + i] = static_cast<uintptr_t>(ctx.X[19 + i]);
+  out[14] = static_cast<uintptr_t>(ctx.Fp);
+  out[15] = static_cast<uintptr_t>(ctx.Lr);
+#elif defined(_MSC_VER) && defined(_M_IX86)
+  CONTEXT ctx;
+  RtlCaptureContext(&ctx);
+  out[0] = static_cast<uintptr_t>(ctx.Eax);
+  out[1] = static_cast<uintptr_t>(ctx.Ebx);
+  out[2] = static_cast<uintptr_t>(ctx.Ecx);
+  out[3] = static_cast<uintptr_t>(ctx.Edx);
+  out[4] = static_cast<uintptr_t>(ctx.Esi);
+  out[5] = static_cast<uintptr_t>(ctx.Edi);
+  out[6] = static_cast<uintptr_t>(ctx.Ebp);
+  out[7] = static_cast<uintptr_t>(ctx.Esp);
 #elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
   // 只读取寄存器，不修改它们；out 指针用输入约束。
   __asm__ __volatile__(
@@ -161,8 +182,8 @@ void conservative_pin_current_stack(Heap& heap) noexcept {
   uintptr_t cur = reinterpret_cast<uintptr_t>(sp);
   uintptr_t hi = reinterpret_cast<uintptr_t>(range.hi);
 
-  if (cur < lo) cur = lo;
-  if (cur >= hi) return;
+  // 绝不从可能尚未提交的保护区低界起扫（Windows 栈底保护页会触发访问异常）；越界即放弃本轮。
+  if (cur < lo || cur >= hi) return;
   conservative_pin_range(heap, reinterpret_cast<void*>(cur), range.hi);
 }
 

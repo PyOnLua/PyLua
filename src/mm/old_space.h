@@ -54,7 +54,9 @@ class OldSpace {
   // 含增量清扫期尚未处理的待扫链：否则清扫窗口中 old_bytes 会系统性偏低，
   // 让 old_limit/增长判据与 stats 失真。
   [[nodiscard]] size_t bytes() const noexcept { return bytes_ + pending_bytes_; }
-  [[nodiscard]] bool empty() const noexcept { return head_ == nullptr; }
+  [[nodiscard]] bool empty() const noexcept {
+    return head_ == nullptr && sweep_head_ == nullptr;
+  }
 
   using ObjectFn = void (*)(void* ctx, GCObject* obj);
   // 遍历全部老对象：主链 + 增量清扫期待扫链（诊断/监控状态维护；不保证顺序）。

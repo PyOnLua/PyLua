@@ -2806,6 +2806,15 @@ static void file_check_readable(VM& vm, File* f) {
   file_check_open(vm, f);
   if (!file_is_readable(f)) pyl_error(vm, EXC_IO, "not readable");
 }
+// 写路径统一检查：短写/ferror 必须报 OSError，不能静默丢数据（M34）
+static size_t file_write_checked(VM& vm, FILE* fp, const void* p, size_t n) {
+  size_t w = fwrite(p, 1, n, fp);
+  if (w != n || ferror(fp)) {
+    clearerr(fp);
+    pyl_error(vm, EXC_IO, "write failed");
+  }
+  return w;
+}
 static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
   File* f = as_file(vm, MSELF);
   file_check_readable(vm, f);
@@ -2836,6 +2845,10 @@ static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
       sb.put(vm, buf, (uint32_t)r);
       n -= (int64_t)r;
     }
+  }
+  if (ferror(fp)) {
+    clearerr(fp);
+    pyl_error(vm, EXC_IO, "read failed");
   }
   if (f->binary) {
     Bytes* b = pyl_new_bytes(vm, sb.p, sb.len);
@@ -2888,14 +2901,14 @@ static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
   FILE* fp = file_stream(vm, f);
   file_rbuf_sync(f, fp);  // 读预读残留会让写入落在逻辑位置之后
   if (v_is_byteslike(dv)) {
-    size_t w = fwrite(v_bl_data(dv), 1, v_bl_len(dv), fp);
+    size_t w = file_write_checked(vm, fp, v_bl_data(dv), v_bl_len(dv));
     return pyl_int(vm, (int64_t)w);
   }
   {
     const uint8_t* p = nullptr;  // R12
     uint32_t n;
     if (pyl_buffer_view(vm, dv, &p, &n)) {
-      size_t w = fwrite(p, 1, n, fp);
+      size_t w = file_write_checked(vm, fp, p, n);
       return pyl_int(vm, (int64_t)w);
     }
   }
@@ -2906,10 +2919,10 @@ static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (f->enc) {
     // 构造窗：__str__ 产物 s 无根跨 encode 分配窗——钉住
     Bytes* b = pyl_codec_encode(vm, s, f->enc, f->errs);  // 建议整文件单次 write，文档化差异
-    size_t w2 = fwrite(b->data, 1, b->len, fp);
+    size_t w2 = file_write_checked(vm, fp, b->data, b->len);
     return pyl_int(vm, (int64_t)w2);
   }
-  size_t w = fwrite(s->data, 1, s->len, fp);
+  size_t w = file_write_checked(vm, fp, s->data, s->len);
   return pyl_int(vm, (int64_t)w);
 }
 static Value m_file_writelines(VM& vm, uint32_t args_base, int nargs, Dict*) {
@@ -2926,7 +2939,7 @@ static Value m_file_writelines(VM& vm, uint32_t args_base, int nargs, Dict*) {
       file_check_open(vm, f);
       FILE* fp = file_stream(vm, f);
       file_rbuf_sync(f, fp);
-      fwrite(v_bl_data(out), 1, v_bl_len(out), fp);
+      file_write_checked(vm, fp, v_bl_data(out), v_bl_len(out));
       continue;
     }
     Str* s = pyl_strvalue(vm, out);
@@ -2935,9 +2948,9 @@ static Value m_file_writelines(VM& vm, uint32_t args_base, int nargs, Dict*) {
     file_rbuf_sync(f, fp);  // 同 write：__str__ 期间可能发生 seek/read
     if (f->enc) {
       Bytes* b = pyl_codec_encode(vm, s, f->enc, f->errs);
-      fwrite(b->data, 1, b->len, fp);
+      file_write_checked(vm, fp, b->data, b->len);
     } else {
-      fwrite(s->data, 1, s->len, fp);
+      file_write_checked(vm, fp, s->data, s->len);
     }
   }
   return VAL_NONE;
@@ -2957,7 +2970,11 @@ static Value m_file_flush(VM& vm, uint32_t args_base, int nargs, Dict*) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
-  fflush(file_stream(vm, f));
+  errno = 0;
+  if (fflush(file_stream(vm, f)) != 0) {
+    if (errno) pyl_os_error(vm, errno);
+    pyl_error(vm, EXC_IO, "flush failed");
+  }
   return VAL_NONE;
 }
 // P1：Windows LLP64 的 long 是 32 位
@@ -4248,8 +4265,7 @@ static Value m_str_maketrans(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       pyl_error(vm, EXC_TYPE, "maketrans() argument must be a dict");
     LocalPin psrc(vm, src);
     Dict* d = (Dict*)v_ptr(psrc.get());
-    if (d->generic)
-      pyl_error(vm, EXC_TYPE, "maketrans() argument must be a dict");
+    // Dict::generic 是粘滞标志（曾有非 str 键），不代表当前不可迭代（L14）
     for (uint32_t i = 0; i < d->esize; i++) {
       Entry& e = d->entries[i];
       if (e.k == VAL_UNDEF) continue;
@@ -4318,7 +4334,7 @@ static Value m_str_translate(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (!adv) adv = 1;
     Dict* td = (Dict*)v_ptr(pt.get());
     Value tv = VAL_UNDEF;
-    bool found = !td->generic && dict_get(vm, td, pyl_int(vm, (int64_t)cp), &tv);
+    bool found = dict_get(vm, td, pyl_int(vm, (int64_t)cp), &tv);  // generic 表也查（L14）
     if (!found) {
       sb.put(vm, s->data + i, adv);
       i += adv;

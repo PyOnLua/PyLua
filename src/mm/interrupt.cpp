@@ -1,6 +1,7 @@
 #include "interrupt.h"
 
 #include <atomic>
+#include <mutex>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -39,10 +40,12 @@ std::atomic<bool> g_installed{false};
 struct sigaction g_prev_action;
 bool g_prev_valid = false;
 #endif
+std::mutex g_sig_mu;  // install/uninstall 串行化（g_prev_action 保护；L5）
 
 }  // namespace
 
 void InterruptSource::install() noexcept {
+  std::lock_guard<std::mutex> lk(g_sig_mu);
   bool expected = false;
   if (!g_installed.compare_exchange_strong(expected, true)) return;
 #if defined(_WIN32)
@@ -62,6 +65,7 @@ void InterruptSource::install() noexcept {
 }
 
 void InterruptSource::uninstall() noexcept {
+  std::lock_guard<std::mutex> lk(g_sig_mu);
   if (!g_installed.exchange(false)) return;
 #if defined(_WIN32)
   SetConsoleCtrlHandler(mm_console_ctrl_handler, FALSE);

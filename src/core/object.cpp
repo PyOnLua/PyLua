@@ -2733,6 +2733,8 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       if (va->kind == 1) return a == b;  // CPython：dict_values 不定义 __eq__ → 恒等
       if (!(v_is_ptr(b) && (v_ptr(b)->tt == T_SET || v_ptr(b)->tt == T_DICTVIEW)))
         return false;
+      if (v_ptr(b)->tt == T_DICTVIEW && ((DictView*)v_ptr(b))->kind == 1)
+        return false;  // 右操作数 dict_values：永不与 keys/items 集合相等（M17）
       LocalPin pa(vm, a), pb(vm, b);
       Set* sa = pyl_dictview_as_set(vm, va);
       a = v_ptrv(sa);
@@ -5481,6 +5483,8 @@ void pyl_setattr(VM& vm, Value obj, Str* name, Value v) {
       Instance* in = (Instance*)o;
       // 实例级 __setattr__（CPython slot_tp_setattro 写侧）：按 hook_epoch 缓存 O(1) 判定。
       if (pyl_type_has_custom_setattr(vm, in->type)) {
+        Value namev = v_ptrv(name);
+        LocalPin lpname(vm, namev);  // bind_setattro_hook 可跑用户 __get__/GC（M20）
         Type* owner = nullptr;
         Value hook = type_find_attr_owner(vm, in->type, pyl_str_c(vm, "__setattr__"), &owner);
         if (owner && owner != vm.object_type) {
@@ -5646,6 +5650,8 @@ void pyl_delattr(VM& vm, Value obj, Str* name) {
       Instance* in = (Instance*)o;
       // 实例级 __delattr__（CPython slot_tp_setattro 删侧）：按 hook_epoch 缓存 O(1) 判定
       if (pyl_type_has_custom_delattr(vm, in->type)) {
+        Value namev = v_ptrv(name);
+        LocalPin lpname(vm, namev);  // bind_setattro_hook 可跑用户 __get__/GC（M20）
         Type* owner = nullptr;
         Value hook = type_find_attr_owner(vm, in->type, pyl_str_c(vm, "__delattr__"), &owner);
         if (owner && owner != vm.object_type) {
@@ -7263,8 +7269,14 @@ Value pyl_getiter(VM& vm, Value v) {
         if (f != VAL_UNDEF) {
           // 传不钉：v 只作为实参传出，调用后只看返回值 r——无需 pin（v 仅存调用方 C 局部的宿主直调面同样成立；容器支线零开销）
           Value r = pyl_call(vm, f, &v, 1);
-          if (v_is_ptr(r) && (v_ptr(r)->tt == T_ITER || v_ptr(r)->tt == T_COROUTINE ||
-              (v_ptr(r)->tt == T_INSTANCE))) return r;
+          if (v_is_ptr(r)) {
+            uint8_t rt = v_ptr(r)->tt;
+            // 与 T_TYPE 分支统一迭代器判定（M19）：natiter/file/csvreader/memview 均合法；
+            // T_INSTANCE/T_MEMVIEW 的 __next__ 校验交给 pyl_iternext。
+            if (rt == T_ITER || rt == T_NATITER || rt == T_COROUTINE || rt == T_FILE ||
+                rt == T_CSVREADER || rt == T_INSTANCE || rt == T_MEMVIEW)
+              return r;
+          }
           pyl_error(vm, EXC_TYPE, "__iter__ returned non-iterator of type '%s'", pyl_type_name(vm, r));
         }
         // 无 __iter__ 但有 __next__：自身即迭代器（宽松处理）
@@ -7293,8 +7305,7 @@ Value pyl_getiter(VM& vm, Value v) {
             if (v_is_ptr(r)) {
               uint8_t rt = v_ptr(r)->tt;
               if (rt == T_ITER || rt == T_NATITER || rt == T_COROUTINE || rt == T_FILE ||
-                  rt == T_CSVREADER || rt == T_INSTANCE ||
-                  rt == T_MEMVIEW)  // T_INSTANCE/T_MEMVIEW 的 __next__ 校验交给 pyl_iternext
+                  rt == T_CSVREADER || rt == T_INSTANCE || rt == T_MEMVIEW)
                 ok = true;
             }
             if (ok) return r;

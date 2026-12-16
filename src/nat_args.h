@@ -6,12 +6,13 @@
 #define ARG(i) (vm.co->stack[args_base + (i)])
 #define MSELF ARG(0)          // 绑定方法：self 占 ARG(0)
 #define MARG(n) ARG(n)        // 第一实参即 ARG(1)（MARG(1)）
-#define MNARG(n) ((nargs - 1) >= (n))
+#define MNARG(n) ((nargs) > (int)(n))
 #define MNEED(k, name)                                                     \
   do {                                                                     \
-    if ((nargs - 1) < (k))                                                 \
+    const int _mn_k = (int)(k);                                            \
+    if ((nargs) <= _mn_k)                                                  \
       pyl_error(vm, EXC_TYPE, "%s() takes at least %d argument%s (%d given)", name, \
-                (int)(k), (k) == 1 ? "" : "s", (nargs - 1) < 0 ? 0 : nargs - 1); \
+                _mn_k, _mn_k == 1 ? "" : "s", (nargs) > 0 ? (nargs) - 1 : 0); \
   } while (0)
 
 #endif  // PYL_NAT_ARGS_H

@@ -294,7 +294,9 @@ static pyl_value x_kwarg(pyl_vm* v, const char* name) {
 
 // —— 类型与判定
 static int x_typeof(pyl_vm* v, pyl_value val) {
-  Value x = hval(as_vm(v), val);
+  VM& vm = as_vm(v);
+  Value x = hval(vm, val);
+  if (vm.err_pending) return PYL_T_NONE;  // M36：陈旧句柄错误统一经 pending 传递
   if (x == VAL_NONE) return PYL_T_NONE;
   if (v_is_bool(x)) return PYL_T_BOOL;
   if (v_is_int(x)) return PYL_T_INT;
@@ -321,6 +323,7 @@ static int x_truth(pyl_vm* v, pyl_value val, int* err) {
   VM& vm = as_vm(v);
   Value x = hval(vm, val);
   if (err) *err = 0;
+  if (vm.err_pending) { if (err) *err = 1; return 0; }  // M36
   if (v_is_ptr(x) && v_ptr(x)->tt == T_PLUGIN) {
     // v5：插件对象有 len 钩子 → __len__ 语义；无钩子 → 恒真（v4 行为）
     PluginObj* po = (PluginObj*)v_ptr(x);
@@ -367,8 +370,10 @@ static pyl_value x_new_int_u64(pyl_vm* v, uint64_t u) {  // v2：u64 全正域�
   }
 }
 static uint64_t x_as_int_u64(pyl_vm* v, pyl_value val, int* ok) {  // v2：u64 正域读回
-  Value x = hval(as_vm(v), val);
+  VM& vm = as_vm(v);
+  Value x = hval(vm, val);
   if (ok) *ok = 1;
+  if (vm.err_pending) { if (ok) *ok = 0; return 0; }  // M36
   if (v_is_int(x)) {
     int64_t i = v_int(x);
     if (i < 0) { if (ok) *ok = 0; return 0; }
@@ -560,7 +565,10 @@ static pyl_value x_new_tuple(pyl_vm* v, const pyl_value* items, uint32_t n) {
   try {
     std::vector<Value> vals(n ? n : 1);
     CxxGuard<std::vector<Value>> gvals(vm, &vals);
-    for (uint32_t i = 0; i < n; i++) vals[i] = hval(vm, items[i]);
+    for (uint32_t i = 0; i < n; i++) {
+      vals[i] = hval(vm, items[i]);
+      if (vm.err_pending) throw PylThrown{};  // M36：陈旧句柄不得构造含 None 的元组
+    }
     return api_ret(vm, v_ptrv(pyl_new_tuple(vm, n ? vals.data() : nullptr, n)));
   } catch (...) {
     abi_oom_pending(vm);
@@ -580,7 +588,11 @@ static pyl_value x_new_set(pyl_vm* v, const pyl_value* items, uint32_t n, int fr
     if (n) {
       Value stv = v_ptrv(pyl_new_list(vm));
       LocalPin lpst(vm, stv);
-      for (uint32_t i = 0; i < n; i++) list_push(vm, (List*)v_ptr(stv), hval(vm, items[i]));
+      for (uint32_t i = 0; i < n; i++) {
+        Value iv = hval(vm, items[i]);
+        if (vm.err_pending) throw PylThrown{};  // M36
+        list_push(vm, (List*)v_ptr(stv), iv);
+      }
       for (uint32_t i = 0; i < ((List*)v_ptr(stv))->size; i++) {
         dict_set(vm, ((Set*)v_ptr(sv))->items, ((List*)v_ptr(stv))->items[i], VAL_NONE);
       }
@@ -634,7 +646,9 @@ static pyl_value x_new_exception(pyl_vm* v, const char* module, const char* cls,
 }
 static void x_barrier(pyl_vm* v, pyl_value val) {
   VM& vm = as_vm(v);
-  gc_barrier_value(vm, hval(vm, val));
+  Value x = hval(vm, val);
+  if (vm.err_pending) return;  // M36
+  gc_barrier_value(vm, x);
 }
 
 // v5 迭代协议（保护式）：getiter 不可迭代 → *err=1；iternext 出错 → -1 + *err=1（*out=异常）
@@ -644,6 +658,7 @@ static pyl_value x_getiter(pyl_vm* v, pyl_value val, int* err) {
   try {
     int rc;
     Value x = hval(vm, val);
+    if (vm.err_pending) { if (err) *err = 1; return PYL_NONE; }  // M36
     Value out = prot_call(vm, t_getiter, &x, 1, &rc);
     if (rc) {
       if (err) *err = 1;  // 不可迭代 / __iter__ 抛错：统一按探测失败（同 trygetitem 全吞语义）
@@ -663,6 +678,7 @@ static int x_iternext(pyl_vm* v, pyl_value it, pyl_value* out, int* err) {
   try {
     int rc;
     Value itv = hval(vm, it);
+    if (vm.err_pending) { *out = PYL_NONE; if (err) *err = 1; return -1; }  // M36
     Value r = prot_call(vm, t_iternext, &itv, 1, &rc);
     if (rc) {
       *out = api_ret(vm, r);  // 异常对象
@@ -855,6 +871,7 @@ static pyl_value x_repr_value(pyl_vm* v, pyl_value val, int* err) {
   if (err) *err = 0;
   int rc;
   Value x = hval(vm, val);
+  if (vm.err_pending) { if (err) *err = 1; return PYL_NONE; }  // M36
   Value out = prot_call(vm, t_repr, &x, 1, &rc);
   if (rc) { if (err) *err = 1; return PYL_NONE; }
   return api_ret(vm, out);
@@ -868,7 +885,9 @@ static int x_isinstance(pyl_vm* v, pyl_value val, pyl_value cls, int* err) {
       if (err) *err = 1;
       return -1;
     }
-    Value args[2] = {hval(vm, val), hval(vm, cls)};
+    Value av = hval(vm, val), cv = hval(vm, cls);
+    if (vm.err_pending) { if (err) *err = 1; return -1; }  // M36
+    Value args[2] = {av, cv};
     Value out;
     {
       ExtSelfGuard esg(vm);
@@ -887,7 +906,9 @@ static int x_isinstance(pyl_vm* v, pyl_value val, pyl_value cls, int* err) {
 static int x_plugin_self(pyl_vm* v, pyl_value val, const pyl_obj_hooks* hooks, void** out) {
   if (!out) return 0;
   *out = nullptr;
-  Value x = hval(as_vm(v), val);
+  VM& vm = as_vm(v);
+  Value x = hval(vm, val);
+  if (vm.err_pending) return 0;  // M36
   if (!v_is_ptr(x) || v_ptr(x)->tt != T_PLUGIN) return 0;
   PluginObj* po = (PluginObj*)v_ptr(x);
   if (!hooks || po->hooks != hooks) return 0;
@@ -896,7 +917,9 @@ static int x_plugin_self(pyl_vm* v, pyl_value val, const pyl_obj_hooks* hooks, v
 }
 static const char* x_type_name(pyl_vm* v, pyl_value val) {
   VM& vm = as_vm(v);
-  return pyl_type_name(vm, hval(vm, val));
+  Value x = hval(vm, val);
+  if (vm.err_pending) return "None";  // M36
+  return pyl_type_name(vm, x);
 }
 static pyl_value x_handle_retain(pyl_vm* v, pyl_value h) {
   try { return abi_handle_retain(as_vm(v), h); }
@@ -996,8 +1019,9 @@ static int x_setattr(pyl_vm* v, pyl_value obj, const char* name, pyl_value val,
   VM& vm = as_vm(v);
   if (!name || !*name) { if (err) *err = 1; return -1; }
   try {
-    Value a[3] = {hval(vm, obj), v_ptrv(pyl_str_new(vm, name, (uint32_t)strlen(name), false)),
-                  hval(vm, val)};
+    Value av = hval(vm, obj), vv = hval(vm, val);
+    if (vm.err_pending) { if (err) *err = 1; return -1; }  // M36
+    Value a[3] = {av, v_ptrv(pyl_str_new(vm, name, (uint32_t)strlen(name), false)), vv};
     int rc;
     Value out = prot_call(vm, t_setattr, a, 3, &rc);
     if (err) *err = rc;
@@ -1013,7 +1037,9 @@ static int x_setitem(pyl_vm* v, pyl_value obj, pyl_value key, pyl_value val,
                      int* err) {
   VM& vm = as_vm(v);
   try {
-    Value a[3] = {hval(vm, obj), hval(vm, key), hval(vm, val)};
+    Value ov = hval(vm, obj), kv = hval(vm, key), vv = hval(vm, val);
+    if (vm.err_pending) { if (err) *err = 1; return -1; }  // M36
+    Value a[3] = {ov, kv, vv};
     int rc;
     Value out = prot_call(vm, t_setitem, a, 3, &rc);
     if (err) *err = rc;
@@ -1031,6 +1057,7 @@ static const char* x_str_data(pyl_vm* v, pyl_value val, size_t* n) {
   VM& vm = as_vm(v);
   Value x = hval(vm, val);
   if (n) *n = 0;
+  if (vm.err_pending) return nullptr;  // M36
   if (!(v_is_ptr(x) && v_ptr(x)->tt == T_STR)) return nullptr;
   Str* s = (Str*)v_ptr(x);
   if (n) *n = s->len;  // 字节数口径（len 是字符数口径——头注双口径警告）
@@ -1041,6 +1068,7 @@ static const void* x_bytes_data(pyl_vm* v, pyl_value val, size_t* n) {
   try {
     Value x = hval(vm, val);
     if (n) *n = 0;
+    if (vm.err_pending) return nullptr;  // M36
     if (v_is_byteslike(x)) {
       if (n) *n = v_bl_len(x);
       return v_bl_data(x);
@@ -1065,6 +1093,7 @@ static const void* x_bytes_data(pyl_vm* v, pyl_value val, size_t* n) {
 static int64_t x_as_int(pyl_vm* v, pyl_value val, int* ok) {
   VM& vm = as_vm(v);
   Value x = hval(vm, val);
+  if (vm.err_pending) { if (ok) *ok = 0; return 0; }  // M36
   int64_t out = 0;
   if (v_as_int64(vm, x, &out)) {  // int48/bool/Int64；BigInt 恒 false
     if (ok) *ok = 1;
@@ -1075,7 +1104,9 @@ static int64_t x_as_int(pyl_vm* v, pyl_value val, int* ok) {
 }
 static double x_as_float(pyl_vm* v, pyl_value val, int* ok) {
   if (ok) *ok = 1;
-  Value x = hval(as_vm(v), val);
+  VM& vm = as_vm(v);
+  Value x = hval(vm, val);
+  if (vm.err_pending) { if (ok) *ok = 0; return 0.0; }  // M36
   if (v_is_double(x)) return v_dbl(x);
   if (v_is_int(x)) return (double)v_int(x);
   if (v_is_bool(x)) return x == VAL_TRUE ? 1.0 : 0.0;
@@ -1087,6 +1118,7 @@ static int64_t x_len(pyl_vm* v, pyl_value val, int* err) {
   VM& vm = as_vm(v);
   Value x = hval(vm, val);
   if (err) *err = 0;
+  if (vm.err_pending) { if (err) *err = 1; return -1; }  // M36
   if (v_is_ptr(x)) {
     switch (v_ptr(x)->tt) {  // 内建定长类型：直读（永不抛错、不执行脚本）
       case T_STR: case T_BYTES: case T_BYTEARRAY: case T_LIST: case T_DICT:
@@ -1104,8 +1136,9 @@ static int64_t x_len(pyl_vm* v, pyl_value val, int* err) {
 // v8 同版本表尾追加：文本 UTF-8 字节数（str O(1)；u32str 现算）；其它类型 *err=1、返回 -1（同 len 的错误口径）
 static int64_t x_byte_len(pyl_vm* v, pyl_value val, int* err) {
   VM& vm = as_vm(v);
-  Value x = hval(vm, val);
   if (err) *err = 0;
+  Value x = hval(vm, val);
+  if (vm.err_pending) { if (err) *err = 1; return -1; }  // M36
   if (v_is_ptr(x)) {
     if (v_ptr(x)->tt == T_STR) return (int64_t)((Str*)v_ptr(x))->len;
     if (v_ptr(x)->tt == T_U32STR)
@@ -1119,7 +1152,9 @@ static pyl_value x_getattr(pyl_vm* v, pyl_value obj, const char* name, int* err)
   if (err) *err = 0;
   if (!name || !*name) { if (err) *err = 1; return PYL_NONE; }
   try {
-    Value a[2] = {hval(vm, obj),
+    Value ov = hval(vm, obj);
+    if (vm.err_pending) { if (err) *err = 1; return PYL_UNDEF; }  // M36
+    Value a[2] = {ov,
                   v_ptrv(pyl_str_new(vm, name, (uint32_t)strlen(name), false))};
     int rc;
     Value out = prot_call(vm, t_getattr, a, 2, &rc);
@@ -1135,7 +1170,9 @@ static pyl_value x_getitem(pyl_vm* v, pyl_value obj, pyl_value key, int* err) {
   VM& vm = as_vm(v);
   if (err) *err = 0;
   try {
-    Value a[2] = {hval(vm, obj), hval(vm, key)};
+    Value ov = hval(vm, obj), kv = hval(vm, key);
+    if (vm.err_pending) { if (err) *err = 1; return PYL_UNDEF; }  // M36
+    Value a[2] = {ov, kv};
     int rc;
     pyl_value out = prot_call(vm, t_getitem, a, 2, &rc);
     if (rc && err) *err = 1;

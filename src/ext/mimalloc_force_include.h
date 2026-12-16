@@ -15,9 +15,17 @@
 #include <wchar.h>
 #elif defined(__linux__)
 #include <malloc.h>
+#elif defined(__APPLE__)
+#include <malloc/malloc.h>  // macOS malloc_usable_size 等声明（M12）
 #endif
 
 #include <mimalloc-override.h>
+
+#ifdef __cplusplus
+// C++ 标准库的 std::aligned_alloc 等会被函数式宏改写破坏（M12）：
+// C++ TU 撤销该宏；普通 aligned_alloc 调用按链接期覆盖符号解析。
+#undef aligned_alloc
+#endif
 
 // 标准五个符号保留给全局适配 TU：
 // - free/realloc：仓内代码可能释放 CRT 私有堆返回的指针（_getcwd/_fullpath/系统库回调），

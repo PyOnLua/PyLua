@@ -528,6 +528,11 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
         csv_throw(vm, "iterable expected, not %s", pyl_type_name(vm, seq));
       }
       throw;
+    } catch (...) {
+      // L20：非 PylThrown（bad_alloc 等）也必须恢复落点/recover，避免悬垂 jmp_buf
+      pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
+                       localpin_n0);
+      throw;
     }
     vm.recover = saved;
   }

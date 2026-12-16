@@ -308,7 +308,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       DictView* dv = (DictView*)o;
       PinGuard pself(vm, v);  // 保活视图及底层 d，防元素 __repr__ 清外层容器并 GC
       if (!repr_active_push(o))  // 同 set：活跃路径环检测防指数展开
-        return pyl_str_new(vm, "dict_view(...)", 15, false);
+        return pyl_str_new(vm, "dict_view(...)", 14, false);  // 字面量长 14（M18）
       ReprActivePop rap;
       PinGuard pe(vm, VAL_NONE);
       const char* head = dv->kind == 0 ? "dict_keys([" : dv->kind == 1 ? "dict_values([" : "dict_items([";

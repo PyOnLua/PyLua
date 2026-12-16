@@ -58,6 +58,8 @@ template <> struct Conv<bool> {
 };
 template <> struct Conv<std::string> {
   static Value to(VM& vm, const std::string& v) {
+    if (v.size() > 0xFFFFFFFFull)  // Str.len 为 uint32：不得静默截断（L3）
+      pyl_error(vm, EXC_OVERFLOW, "string too large");
     return v_ptrv(pyl_str_new(vm, v.data(), (uint32_t)v.size(), false));
   }
   static std::string from(VM& vm, Value v) {
@@ -68,7 +70,9 @@ template <> struct Conv<std::string> {
 template <> struct Conv<const char*> {
   static Value to(VM& vm, const char* v) {
     if (!v) return PYL_NONE;  // 空指针 → None（此前 strlen(NULL) 直接崩，审计-11 L7）
-    return v_ptrv(pyl_str_new(vm, v, (uint32_t)strlen(v), false));
+    const size_t n = strlen(v);
+    if (n > 0xFFFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "string too large");  // L3
+    return v_ptrv(pyl_str_new(vm, v, (uint32_t)n, false));
   }
   // 🔴出借指针契约：返回的 data 指针仅在下一次可能分配/重入脚本（pyl_call/ dict_set/pyl_strvalue 等）之前有效——任何此类调用后旧指针须重取。
   // HostCallArgs 经 HostArgSlot 立即拷入 std::string 保活（H-10）；直接调用 Conv<const char*>::from 的代码须自行遵循此契约。
@@ -77,6 +81,9 @@ template <> struct Conv<const char*> {
 // 非 const 字符数组/指针实参：const Args& 绑定时字面量推导为 char[N]，decay 后落到这里
 template <> struct Conv<char*> {
   static Value to(VM& vm, const char* v) { return Conv<const char*>::to(vm, v); }
+  // HostArgSlot<A,char*> 走 Conv<A>::from（M16）：宿主可写字符串由 HostMutCStrArg 拷贝，
+  // 不直接改写脚本串内存。
+  static const char* from(VM& vm, Value v) { return Conv<const char*>::from(vm, v); }
 };
 
 // ---------------- STL 容器族（模板递归 → 任意嵌套） ----
@@ -737,6 +744,10 @@ class Engine {
 
   // ---------------- 脚本执行 ----
   int run_file(const char* path) {
+    if (!path) {  // L3：宿主空指针不得传入 fopen/打印
+      set_error("run_file: null path");
+      return 2;
+    }
     std::string src;
     {
       FILE* f = fopen(path, "rb");
@@ -764,7 +775,16 @@ class Engine {
     return pyl_run_source_env(*vm_, src.data(), (uint32_t)src.size(), path, env(), path);
   }
   int run_source(const char* src) {
-    return pyl_run_source_env(*vm_, src, (uint32_t)strlen(src), "<embed>", env());
+    if (!src) {  // L3：空指针与 uint32 长度溢出守卫
+      set_error("run_source: null source");
+      return 2;
+    }
+    const size_t n = strlen(src);
+    if (n > 0xFFFFFFFFull) {
+      set_error("run_source: source too large");
+      return 2;
+    }
+    return pyl_run_source_env(*vm_, src, (uint32_t)n, "<embed>", env());
   }
 
   Value global(const char* name) { return global_of("__main__", name); }
@@ -888,9 +908,9 @@ class Engine {
       pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
                        localpin_n0);
       Value errv = vm.err;
-      PinGuard perr(vm, errv);
+      LocalPin perr(vm, errv);  // 不分配根槽，catch 内不得再抛 OOM（M13）
       vm.err_pending = 0;
-      set_error_from_exc(vm, errv);
+      set_error_from_exc(vm, perr.get());
       return false;
     } catch (const PylYield&) {
       // 协程载体不是错误：收口后原样上抛（本层不消费）
@@ -1030,9 +1050,9 @@ class Engine {
       pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
                        localpin_n0);
       Value errv = vm.err;
-      PinGuard perr(vm, errv);
+      LocalPin perr(vm, errv);  // 同 try_call：catch 内零分配根（M13）
       vm.err_pending = 0;
-      set_error_from_exc(vm, errv);
+      set_error_from_exc(vm, perr.get());
       return false;
     } catch (const PylYield&) {
       pyl_land_recover(vm, &jb, saved, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
@@ -1187,6 +1207,7 @@ class Engine {
       w->c = VAL_NONE;    // 无 fdel（gc_alloc 不清零：四槽逐一写全）
       w->d = VAL_NONE;    // 无 doc
       dict_set_str(*eng_.vm_, type()->dict, pyl_str_c(*eng_.vm_, fname), v_ptrv(w));
+      eng_.vm_->type_dict_epoch++;  // 类字典变更：使旧属性/描述符 IC 失效（M14）
       return *this;
     }
 
@@ -1246,6 +1267,7 @@ class Engine {
     n->fn = fn;
     n->user = user;
     dict_set_str(*vm_, d, n->name, v_ptrv(n));
+    vm_->type_dict_epoch++;  // 类字典变更：使旧描述符/属性缓存失效（M14）
   }
   // 成员盒（平凡析构）登记：Engine 析构统一 operator delete
   void keep_member_box(void* p) { keep_raw_.push_back(p); }

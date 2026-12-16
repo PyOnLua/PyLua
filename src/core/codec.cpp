@@ -871,7 +871,8 @@ static Str* win_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t cp, Str* e
     if (wn2 <= 0) {
       if (em == ERR_STRICT) { sb.free_buf(vm); codec_err(vm, EXC_UNICODE_DEC, encName, "decode byte", i); }
       if (em == ERR_REPLACE) utf8_put(sb, vm, 0xFFFD);
-      i += seqlen;
+      // 解码失败按 1 字节推进（不得跳整段 seqlen 吞掉后续合法尾字节；M21）
+      i += 1;
       continue;
     }
     for (int j = 0; j < wn2; j++) {

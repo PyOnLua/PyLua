@@ -255,7 +255,27 @@ static Module* ensure_package(VM& vm, const char* pkgname) {
   return m;
 }
 
+// 模块名安全校验（M38）：仅允许点分、非空段；拒绝内嵌 NUL、路径分隔符（/ \）与控制字符，
+// 防止 \0 截断路径后缀校验或 `..\`/`a/b` 逃出 sys.path 根与绕过父包先行初始化。
+static void validate_import_name(VM& vm, Str* name) {
+  uint32_t n = name->len;
+  if (n == 0) pyl_error(vm, EXC_IMPORT, "invalid module name: empty name");
+  uint32_t seg = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)name->data[i];
+    if (c == 0 || c == '/' || c == '\\' || c < 0x20 || c == 0x7f)
+      pyl_error(vm, EXC_IMPORT, "invalid module name");
+    if (c == '.') {
+      if (seg == 0) pyl_error(vm, EXC_IMPORT, "invalid module name: empty component");
+      seg = 0;
+    } else {
+      seg++;
+    }
+  }
+  if (seg == 0) pyl_error(vm, EXC_IMPORT, "invalid module name: empty component");
+}
 static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
+  validate_import_name(vm, name);
   // name 是 Str（不搬）但可被回收：入口 pcall（插件初始化可跑脚本）后仍要用它注册/拼父包名
   Value nv = v_ptrv(name);
   LocalPin lpn(vm, nv);
@@ -529,6 +549,7 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
 }
 
 Module* pyl_import_module(VM& vm, Str* name) {
+  validate_import_name(vm, name);
   // name 是 Str（不搬）但可被回收：编译/反序列化/父包递归/模块体执行都是 GC 点；入口即钉
   Value nv = v_ptrv(name);
   LocalPin lpn(vm, nv);

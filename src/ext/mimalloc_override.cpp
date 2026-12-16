@@ -84,6 +84,13 @@ void operator delete(void* p, std::size_t, std::align_val_t al) noexcept {
 void operator delete[](void* p, std::size_t, std::align_val_t al) noexcept {
   mi_free_aligned(p, static_cast<std::size_t>(al));
 }
+// C++17 对齐 nothrow placement delete（M11）
+void operator delete(void* p, std::align_val_t al, const std::nothrow_t&) noexcept {
+  mi_free_aligned(p, static_cast<std::size_t>(al));
+}
+void operator delete[](void* p, std::align_val_t al, const std::nothrow_t&) noexcept {
+  mi_free_aligned(p, static_cast<std::size_t>(al));
+}
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -105,9 +112,13 @@ const CrtAlloc& crt_alloc() {
   static const CrtAlloc fns = [] {
     CrtAlloc r;
 #if defined(__MINGW32__) && !defined(_UCRT)
-    const char* names[2] = {"msvcrt.dll", "ucrtbase.dll"};
+    // msvcrt 链为默认；把调试 CRT 也纳入回落候选（M11）。
+    const char* names[4] = {"msvcrt.dll", "msvcrtd.dll", "ucrtbase.dll", "ucrtbased.dll"};
+#elif defined(_DEBUG) || defined(_CRT_DEBUG)
+    // MSVC Debug CRT：优先调试运行库（外来指针可能来自 ucrtbased 私有堆）。
+    const char* names[4] = {"ucrtbased.dll", "ucrtbase.dll", "msvcrtd.dll", "msvcrt.dll"};
 #else
-    const char* names[2] = {"ucrtbase.dll", "msvcrt.dll"};
+    const char* names[4] = {"ucrtbase.dll", "msvcrt.dll", "ucrtbased.dll", "msvcrtd.dll"};
 #endif
     for (const char* n : names) {
       HMODULE m = GetModuleHandleA(n);

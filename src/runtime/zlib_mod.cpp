@@ -74,17 +74,26 @@ static void z_inflate_stream(VM& vm, const uint8_t* src, size_t n, int wbits,
   zs.next_in = const_cast<mz_uint8*>(src);
   zs.avail_in = (mz_uint32)n;
   char buf[65536];
+  // 多成员 gzip：每成员共享外层剩余预算（M40）——避免 peak 叠加到 2×Z_OUT_MAX
+  size_t limit = Z_OUT_MAX;
+  if (outer_out) {
+    if (outer_out->size() > Z_OUT_MAX)
+      limit = 0;
+    else
+      limit = Z_OUT_MAX - outer_out->size();
+  }
   bool done = false;
   while (!done) {  // nogc: 解压循环不产 GC 对象，zthrow 只在出错路径
     zs.next_out = (mz_uint8*)buf;
     zs.avail_out = sizeof(buf);
     int rc = mz_inflate(&zs, MZ_NO_FLUSH);
-    out.append(buf, sizeof(buf) - zs.avail_out);
-    if (out.size() > Z_OUT_MAX) {
+    size_t produced = sizeof(buf) - zs.avail_out;
+    if (out.size() > limit || produced > limit - out.size()) {
       mz_inflateEnd(&zs);
       cleanup();
       zthrow(vm, "decompressed data too large (limit %llu bytes)", (unsigned long long)Z_OUT_MAX);
     }
+    out.append(buf, produced);
     if (rc == MZ_STREAM_END) {
       done = true;
     } else if (rc == MZ_OK) {
@@ -108,6 +117,8 @@ static void z_inflate_stream(VM& vm, const uint8_t* src, size_t n, int wbits,
 
 // gzip 多成员解压（wbits=31 通道）：逐成员头解析 + raw inflate + CRC32/ISIZE 尾校验
 static void z_gzip_decompress(VM& vm, const uint8_t* src, size_t n, std::string& out) {
+  if (n == 0)  // zlib.decompress(b'', 31) / gzip 成员容器：空输入视为截断流（M40；gzip.decompress 外层放行）
+    zthrow(vm, "incomplete or truncated stream");
   auto fail_hdr = [&](const char* msg) {
     std::string().swap(out);
     zthrow(vm, "%s", msg);
@@ -164,7 +175,7 @@ static void z_gzip_decompress(VM& vm, const uint8_t* src, size_t n, std::string&
     if (crc != (uint32_t)mz_crc32(0, (const mz_uint8*)body.data(), body.size()))
       fail("CRC check failed");
     if (isize != (uint32_t)body.size()) fail("length check failed");
-    if (out.size() + body.size() > Z_OUT_MAX) {
+    if (out.size() > Z_OUT_MAX || body.size() > Z_OUT_MAX - out.size()) {
       std::string().swap(body);
       std::string().swap(out);
       zthrow(vm, "decompressed data too large (limit %llu bytes)", (unsigned long long)Z_OUT_MAX);

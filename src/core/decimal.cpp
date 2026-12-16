@@ -360,17 +360,16 @@ Value dec_construct(VM& vm, Value arg, DecCtx* use_ctx) {
       if (v_is_ptr(ev) && v_ptr(ev)->tt == T_STR) {  // 'F'/'n'/'N' 特值形态（CPython 精确匹配）
         Str* es = (Str*)v_ptr(ev);
         const char kind = es->len == 1 ? es->data[0] : 0;
-        mpd_t* m = dec_mpd_new_checked(vm);
-        if (kind == 'n') mpd_set_qnan(m);
-        else if (kind == 'N') mpd_set_snan(m);  // 大写 N = signaling NaN（CPython 同）
-        else if (kind == 'F') mpd_set_infinity(m);
-        else {
-          mpd_del(m);
+        if (kind != 'n' && kind != 'N' && kind != 'F')
           pyl_error(vm, EXC_VALUE,
                     "string argument in the third position must be 'F', 'n' or 'N'");
-        }
-        mpd_set_sign(m, (uint8_t)sign);
-        return dec_wrap(vm, m);
+        // NaN/sNaN 保留 payload digits（L13）：mpd_qset_string_exact 直接解析 NaN123/sNaN123
+        std::string special = sign ? "-" : "";
+        if (kind == 'n') special += "NaN" + ds;
+        else if (kind == 'N') special += "sNaN" + ds;
+        else special += "Infinity";
+        CxxGuard<std::string> gsp(vm, &special);
+        return dec_from_cstr_exact(vm, special.c_str());
       }
       int64_t ex = 0;
       if (!v_as_int64(vm, ev, &ex))
@@ -831,9 +830,8 @@ Value dec_unary(VM& vm, Op op, Value a) {
   mpd_context_t mc = dec_mpdctx(c);
   mpd_t* r = dec_mpd_new_checked(vm);
   uint32_t status = 0;
-  if (op == OP_SUB) {  // 符号翻转（不舍入）；sNaN 一元负号同 CPython 发 InvalidOperation
-    if (mpd_issnan(dec_ptr(a))) status |= MPD_Invalid_operation;
-    mpd_qcopy_negate(r, dec_ptr(a), &status);
+  if (op == OP_SUB) {  // 一元负号须走 context 舍入/负零规范化/sNaN 信号（M24）
+    mpd_qminus(r, dec_ptr(a), &mc, &status);
   }
   else if (op == OP_ADD) mpd_qplus(r, dec_ptr(a), &mc, &status);  // +d 施 context 舍入
   else {

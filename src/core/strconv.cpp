@@ -394,6 +394,7 @@ Str* format_value(VM& vm, Value v, Str* spec) {
         int nn = snprintf(nb, sizeof nb, "%.*g", (int)prec, v_dbl(v));
         if (nn < 0) nn = 0;
         if (nn >= (int)sizeof nb) nn = (int)sizeof nb - 1;
+        fix_locale_decimal(nb, (size_t)nn);  // L12：无类型码浮点同样按 '.' 输出
         body = pyl_str_new(vm, nb, (uint32_t)nn, false);
       } else if (prec >= 0 && !is_int && !is_big && v_is_ptr(v) &&
                  (v_ptr(v)->tt == T_STR || v_ptr(v)->tt == T_U32STR)) {

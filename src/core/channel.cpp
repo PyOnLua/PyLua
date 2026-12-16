@@ -93,7 +93,21 @@ std::condition_variable g_chan_cv;    // channel 收发唤醒（send/recv/close 
 std::condition_variable g_thread_cv;  // join 等待（线程完成通知）
 std::map<int, ChanImpl*> g_chans;
 std::map<int, ThreadImpl*> g_threads;
-int g_next_id = 1;
+uint64_t g_next_id = 1;
+
+// 调用方须持 g_m：正 int 域回绕分配并跳过在用 cid/tid，防 INT_MAX 自增溢出 UB/撞号（M27）
+static int alloc_next_id_locked() {
+  for (uint64_t tries = 0; tries < 0x7FFFFFFFull; tries++) {
+    uint64_t cand = g_next_id++;
+    if (cand > 0x7FFFFFFFull) {
+      g_next_id = 1;
+      cand = 1;
+    }
+    int id = (int)cand;
+    if (!g_chans.count(id) && !g_threads.count(id)) return id;
+  }
+  return -1;
+}
 
 ChanImpl* chan_find(int cid) {
   auto it = g_chans.find(cid);
@@ -346,7 +360,8 @@ static Value n_channel(VM& vm, uint32_t ab, int nargs, Dict*) {
   Channel* ch = (Channel*)gc_alloc(vm, T_CHANNEL, sizeof(Channel));
   ch->cid = 0;  // 先分配再加锁，防 gc_alloc OOM 泄漏 ChanImpl 及与 n_wrap 的竞态
   { std::lock_guard<std::mutex> g(g_m);
-    int cid = g_next_id++;
+    int cid = alloc_next_id_locked();
+    if (cid < 0) pyl_error(vm, EXC_RUNTIME, "channel id table full");
     ChanImpl* c = new ChanImpl();
     c->cap = (size_t)(cap > 0 ? cap : 0);
     c->refs = 1;
@@ -536,7 +551,12 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
                                     args_ser_copy,
                                     std::string(sd), cids, nullptr};
   { std::lock_guard<std::mutex> g(g_m);
-    tid = g_next_id++;
+    tid = alloc_next_id_locked();
+    if (tid < 0) {
+      delete st;
+      st = nullptr;
+      pyl_error(vm, EXC_RUNTIME, "thread id table full");
+    }
     ti = new ThreadImpl();
     ti->daemon = daemon;
     st->ti = ti;

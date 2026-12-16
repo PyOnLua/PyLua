@@ -646,7 +646,7 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
       if (!src->entries || e >= src->esize) break;
       if (src->entries[e].k == VAL_UNDEF) continue;
       dict_set(vm, fi == 6 ? c->flags : c->traps, src->entries[e].k,
-               src->entries[e].v == VAL_TRUE ? VAL_TRUE : VAL_FALSE);
+               v_truthy_raw(src->entries[e].v) ? VAL_TRUE : VAL_FALSE);
     }
   }
   return scope.get(cvslot);
@@ -846,7 +846,7 @@ static Value cm_copy(VM& vm, uint32_t ab, int, Dict*) {
       if (!from->entries || e >= from->esize) break;
       if (from->entries[e].k == VAL_UNDEF) continue;
       dict_set(vm, fi == 0 ? c->flags : c->traps, from->entries[e].k,
-               from->entries[e].v == VAL_TRUE ? VAL_TRUE : VAL_FALSE);
+               v_truthy_raw(from->entries[e].v) ? VAL_TRUE : VAL_FALSE);
     }
   }
   return cv;
@@ -1021,7 +1021,7 @@ static Value mf_copy_context(VM& vm, uint32_t ab, int na, Dict*) {
       if (!from->entries || e >= from->esize) break;
       if (from->entries[e].k == VAL_UNDEF) continue;
       dict_set(vm, fi == 0 ? c->flags : c->traps, from->entries[e].k,
-               from->entries[e].v == VAL_TRUE ? VAL_TRUE : VAL_FALSE);
+               v_truthy_raw(from->entries[e].v) ? VAL_TRUE : VAL_FALSE);
     }
   }
   return cv;

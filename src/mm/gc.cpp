@@ -659,7 +659,9 @@ void Heap::resurrect_old_finalizers() {
     if (!fin && hooks_.is_finalizable)
       fin = hooks_.is_finalizable(hooks_.user, obj);
     if (!fin) continue;
-    obj->marked |= static_cast<uint16_t>(
+    // 先清旧颜色/纪元位再置黑（否则旧纪元位与新纪元按位或会留下错误代际；L4）。
+    obj->marked = static_cast<uint16_t>(
+        (obj->marked & static_cast<uint16_t>(~(OBJ_COLOR_MASK | OBJ_EPOCH_MASK))) |
         OBJ_BLACK | epoch_bits(mark_epoch_) | OBJ_FINALIZABLE | OBJ_FINALIZED);
     push_or_abort(gray_, obj);
     push_or_abort(final_queue_, v_ptrv(obj));
@@ -884,17 +886,21 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
   trace_remembered();
   propagate();
 
-  // 3) 终结器复活（未可达且 FINALIZABLE）。
-  young_.for_each_collect_object(&Heap::finalizer_scan_cb, this);
-  propagate();
-
-  // 3b) 老年代弱引用对象：minor 不标记 OLD 子图，但其弱槽必须每轮重新登记。
+  // 3) 老年代弱引用对象：minor 不标记 OLD 子图，但其弱槽必须每轮重新登记。
   for (GCObject* o = old_.head(); o; o = o->next) {
     const TypeDescriptor& td = type_of(o->tt);
     if ((td.flags & kTypeWeak) && td.traverse) trace_object(o);
   }
 
-  // 4) 弱引用 / 清扫（带回调的 referent 已被置灰：先传播再扫）。
+  // 4) 弱引用先按“不可达即清”处理（复活终结器之前，与 atomic_finish 同序；M1）。
+  while (!weak_slots_.empty()) {
+    process_weak_slots();
+    propagate();
+  }
+
+  // 5) 终结器复活（未可达且 FINALIZABLE）：复活子图内的 weakref 随后再登记收敛。
+  young_.for_each_collect_object(&Heap::finalizer_scan_cb, this);
+  propagate();
   while (!weak_slots_.empty()) {
     process_weak_slots();
     propagate();
@@ -1003,6 +1009,7 @@ void Heap::atomic_finish() {
 
 bool Heap::major_step(size_t budget_bytes) {
   if (phase_ == Phase::Idle) return false;
+  assert_gc_allowed("major_step");
 
   bool finished = false;
   try {

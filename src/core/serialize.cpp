@@ -501,8 +501,9 @@ static bool utf8_valid_payload(const uint8_t* p, uint32_t n) {
 
 struct SerDec {
   // 一个载荷内同类实例密集：类解析与 __setstate__ 各做小缓存（命中按字节/指针全等校验）
-  struct ClsEnt { uint32_t mat = 0, mlen = 0, qat = 0, qlen = 0; Value cls = VAL_UNDEF; };
-  struct HookEnt { Type* t = nullptr; Value f = VAL_UNDEF; };
+  struct ClsEnt { uint32_t mat = 0, mlen = 0, qat = 0, qlen = 0; Value cls = VAL_UNDEF;
+                 Dict* dict = nullptr; uint32_t ver = 0; };
+  struct HookEnt { Type* t = nullptr; Value f = VAL_UNDEF; uint32_t epoch = 0; };
   VM& vm;
   const char* s;
   uint32_t n, i = 0;
@@ -633,8 +634,11 @@ struct SerDec {
   // 类解析缓存：同一载荷里同类实例只做一次线性查找（字节全等校验，槽位按 hash 选）
   Value class_at(Dict* classes, uint32_t mat, uint32_t ml, uint32_t qat, uint32_t ql) {
     uint64_t h = fnv1a(s + qat, ql, fnv1a(s + mat, ml, 1469598103934665603ull));
+    uint32_t ver = classes ? classes->version : 0;
     ClsEnt& e = cls_cache[h & 7];
-    if (e.cls != VAL_UNDEF && e.mlen == ml && e.qlen == ql &&
+    // classes 字典可在构造器/__setstate__ 重入中被改写：版本变化即失效重查（L11）
+    if (e.cls != VAL_UNDEF && e.dict == classes && e.ver == ver &&
+        e.mlen == ml && e.qlen == ql && e.mat == mat && e.qat == qat &&
         memcmp(s + e.mat, s + mat, ml) == 0 && memcmp(s + e.qat, s + qat, ql) == 0)
       return e.cls;
     Value cls = find_class(classes, s + mat, ml, s + qat, ql);
@@ -643,14 +647,21 @@ struct SerDec {
     e.qat = qat;
     e.qlen = ql;
     e.cls = cls;
+    e.dict = classes;
+    e.ver = ver;
     return cls;
   }
   Value setstate_of(Type* t) {
+    uint32_t ep = vm.type_dict_epoch;
     HookEnt& e = ss_cache[((uintptr_t)t >> 4) & 3];
-    if (e.t == t) return e.f;
+    // 类字典 epoch 变化：__setstate__ 可能被改写/删除，必须重查（L11）
+    if (ep && e.epoch == ep && e.t == t) return e.f;
     Value f = type_find_attr(vm, t, pyl_str_c(vm, "__setstate__"));
-    e.t = t;
-    e.f = f;
+    if (ep) {
+      e.t = t;
+      e.f = f;
+      e.epoch = ep;
+    }
     return f;
   }
   // 无参构造 → 入 refs → 解 state → __setstate__

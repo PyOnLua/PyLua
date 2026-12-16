@@ -615,6 +615,7 @@ struct Coroutine {
   // Handle 是槽下标（不随扩容失效）。GC 只扫描这段与 stack[0, stack_top)。
   Value* roots; uint32_t roots_n, roots_cap;
   CallInfo base_ci; CallInfo* ci;
+  uint32_t active_frames;             // 缓存 ci 链活跃帧数（push/pop 维护；M6）
   Instruction* pc;                    // 挂起时恢复点
   CoStatus status;
   Value yield_value;                  // resume 的返回值 / 错误值
@@ -1113,7 +1114,8 @@ inline bool gc_due(VM& vm) {
     const size_t cur = g.heap->young_used() + g.heap->old_bytes() + g.payload_bytes;
     const size_t live = g.live_bytes_last_major + g.live_payload_last_major;
     if (live == 0) {
-      g.live_bytes_last_major = cur;
+      // cur 含 payload；与 live_bytes_last_major+live_payload_last_major 口径保持一致（L1）。
+      g.live_bytes_last_major = cur >= g.payload_bytes ? cur - g.payload_bytes : 0;
       g.live_payload_last_major = g.payload_bytes;
     } else if (cur > live && (cur - live) > live) {
       return true;

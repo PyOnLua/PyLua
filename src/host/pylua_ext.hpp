@@ -52,16 +52,19 @@ class IterGuard {
 
   // true = 产出（*out 有效）；false = 耗尽；出错重新抛出
   bool next(Value* out) {
-    if (!ok_) return false;
+    if (!ok_ || !out) return false;  // 空 out 不得解引用（M15）
     // 长循环里逐轮产生的临时句柄会存活到帧返回（累积成根）——每轮先截回水位释放上一轮
     // 产物（审计-11 L7）。契约：上一次 next() 的 *out 在下一次 next() 后失效；本守卫之后
     // 调用方自行取得的临时句柄也会一并释放，需要跨轮保留时先 handle_retain。
     api_->temp_release(vm_, tmark_);
     int err = 0;
+    *out = PYL_NONE;
     int r = api_->iternext(vm_, it_, out, &err);
     if (r < 0) {
-      api_->raise_value(vm_, *out);  // v9：只登记 pending
-      return false;                  // 调用方随后用 api->pending(vm) 早退
+      // iternext 出错：正常错误带异常对象；OOM/内部错误可能只置 pending 而 *out=PYL_NONE。
+      // 不得用 PYL_NONE 覆盖已有 pending（M15）。
+      if (*out != PYL_NONE) api_->raise_value(vm_, *out);
+      return false;
     }
     return r != 0;
   }

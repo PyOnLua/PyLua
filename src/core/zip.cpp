@@ -18,6 +18,7 @@
 #include <process.h>
 #define ZIP_GETPID _getpid
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #define ZIP_GETPID getpid
@@ -443,26 +444,58 @@ static bool zip_entry_name_ok(const char* entry) {
   }
 }
 
-// 复用前核对：已存在的缓存文件必须与归档内容逐位一致（大小 + CRC32）。
-static bool zip_cached_file_ok(const fs::path& dest, uint32_t len, uint32_t crc) {
-  FILE* f = fs_fopen_path(dest, "rb");  // 宽字符直开（免 .string() 按 ACP 编码）
+// 复用前核对：已存在的缓存文件必须与归档内容逐字节一致（不再只比 CRC32；M28）。
+// POSIX 以 O_NOFOLLOW 打开并 fstat 校验普通文件/属主，避免跟随符号链接或被他人替换。
+static bool zip_cached_file_ok(const fs::path& dest, const char* expect, uint32_t len) {
+  FILE* f = nullptr;
+#ifndef _WIN32
+  std::string dp = dest.string();
+  int flags = O_RDONLY;
+#ifdef O_NOFOLLOW
+  flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+  flags |= O_CLOEXEC;
+#endif
+  int fd = open(dp.c_str(), flags);
+  if (fd < 0) return false;
+  struct stat sb;
+  if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_uid != geteuid() ||
+      sb.st_size != (off_t)len) {
+    close(fd);
+    return false;
+  }
+  f = fdopen(fd, "rb");
+  if (!f) {
+    close(fd);
+    return false;
+  }
+#else
+  std::error_code lec;
+  fs::file_status st = fs::symlink_status(dest, lec);
+  if (lec || fs::is_symlink(st) || !fs::is_regular_file(st)) return false;
+  f = fs_fopen_path(dest, "rb");
   if (!f) return false;
-  uint64_t total = 0;
-  mz_ulong c = 0;
-  bool err = false;
+#endif
+  bool ok = true;
+  uint32_t off = 0;
   unsigned char buf[16384];
-  for (;;) {
-    size_t n = fread(buf, 1, sizeof(buf), f);
-    if (n == 0) {
-      err = ferror(f) != 0;
+  while (off < len) {
+    size_t want = sizeof(buf);
+    if ((uint64_t)want > (uint64_t)(len - off)) want = (size_t)(len - off);
+    size_t n = fread(buf, 1, want, f);
+    if (n != want || memcmp(buf, expect + off, n) != 0) {
+      ok = false;
       break;
     }
-    c = mz_crc32(c, buf, n);
-    total += (uint64_t)n;
-    if (total > len) break;
+    off += (uint32_t)n;
+  }
+  if (ok) {
+    int extra = fgetc(f);
+    if (extra != EOF || ferror(f)) ok = false;  // 文件不得比预期长/读错
   }
   fclose(f);
-  return !err && total == (uint64_t)len && (uint32_t)c == crc;
+  return ok;
 }
 
 // .pil-in-.plz：条目解包到缓存目录，返回真实路径（malloc；调用方 free）。
@@ -509,10 +542,16 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
   fs::path dest = dir / base_name;
   CxxGuard<fs::path> gdir(vm, &dir), gdest(vm, &dest);
 #ifndef _WIN32
-  auto cache_dir_safe = [&](const fs::path& d) -> bool {
+  auto cache_dir_owned = [&](const fs::path& d) -> bool {
     std::string dp = d.string();
     struct stat sb;
     return lstat(dp.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode) && sb.st_uid == geteuid();
+  };
+  auto cache_dir_safe = [&](const fs::path& d) -> bool {
+    std::string dp = d.string();
+    struct stat sb;
+    return lstat(dp.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode) && sb.st_uid == geteuid() &&
+           (sb.st_mode & 0777) == 0700;
   };
   // 默认父目录同样校验属主/非符号链接并收紧到 0700：仅校验叶子目录不足以阻止
   // “父目录被他人持有 → 整目录替换后再 dlopen”的劫持（审计-11 H12）。
@@ -525,7 +564,7 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
       CxxGuard<std::string> gds(vm, &ds);
       pyl_error(vm, EXC_IMPORT, "zip: cannot create cache dir '%s'", ds.c_str());
     }
-    if (!cache_dir_safe(fs_path_of(base))) {
+    if (!cache_dir_owned(fs_path_of(base))) {
       free(data);
       data = nullptr;
       std::string ds = fs_path_u8(fs_path_of(base));
@@ -534,7 +573,7 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
     }
     std::error_code pec0;
     fs::permissions(fs_path_of(base), fs::perms::owner_all, pec0);
-    if (pec0) {
+    if (pec0 || !cache_dir_safe(fs_path_of(base))) {  // chmod 后重新 lstat 校验
       free(data);
       data = nullptr;
       std::string ds = fs_path_u8(fs_path_of(base));
@@ -547,9 +586,7 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
 #ifndef _WIN32
       cache_dir_safe(dir) &&
 #endif
-      zip_cached_file_ok(dest, len, content_crc)) {
-    free(data);
-    data = nullptr;  // R12：规范 §8 释放后置空
+      zip_cached_file_ok(dest, data, len)) {
   } else {
     fs::create_directories(dir, ec);
     if (ec) {
@@ -561,7 +598,7 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
 #ifndef _WIN32
     // 多用户主机：目录名可预测，他人预建或符号链接目录不往里写（写进去的文件事后可被换掉）
     {
-      if (!cache_dir_safe(dir)) {
+      if (!cache_dir_owned(dir)) {
         free(data);
         std::string ds = fs_path_u8(dir);
         CxxGuard<std::string> gds(vm, &ds);
@@ -569,7 +606,7 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
       }
       std::error_code pec;
       fs::permissions(dir, fs::perms::owner_all, pec);
-      if (pec) {
+      if (pec || !cache_dir_safe(dir)) {  // chmod 后重新 lstat 复核 0700
         free(data);
         std::string ds = fs_path_u8(dir);
         CxxGuard<std::string> gds(vm, &ds);
@@ -593,26 +630,30 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
       size_t wr = fwrite(data, 1, len, f);
       int c_rc = fclose(f);
       f = nullptr;  // R12：规范 §8 释放后置空
-      free(data);
-      data = nullptr;  // R12：规范 §8 释放后置空
       if (wr != (size_t)len || c_rc != 0) {
         std::error_code rec;
         fs::remove(tmpf, rec);
+        free(data);
+        data = nullptr;
         pyl_error(vm, EXC_IMPORT, "zip: short write '%s'", tp.c_str());
       }
     }
     fs::rename(tmpf, dest, ec);
     if (ec) {
-      // 竞态：他进程已落同名 → 内容核对通过即复用；对不上（被占住换不掉的异种文件）不得交给加载器
+      // 竞态：他进程已落同名 → 内容逐字节核对通过即复用；对不上不得交给加载器
       std::error_code rec;
       fs::remove(tmpf, rec);
-      if (!zip_cached_file_ok(dest, len, content_crc)) {
+      if (!zip_cached_file_ok(dest, data, len)) {
+        free(data);
+        data = nullptr;
         std::string ds = fs_path_u8(dest);
         CxxGuard<std::string> gds(vm, &ds);
         pyl_error(vm, EXC_IMPORT, "zip: cannot place '%s'", ds.c_str());
       }
     }
   }
+  free(data);
+  data = nullptr;  // R12：规范 §8 释放后置空
   std::string out = fs_path_u8(dest);
   return strdup(out.c_str());
 }

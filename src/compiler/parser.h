@@ -284,24 +284,41 @@ struct Parser {
   // LHS 语境判定：本逻辑行深度 0 处有 '=' / 增强赋值 → 目标语境（parse_target_list 支持嵌套星号解包目标）
   bool stmt_is_assignment() {
     int depth = 0;
+    int lam_depth[64];
+    int lam_n = 0;
     for (size_t i = p; i < toks.size(); i++) {
       const Token& t = toks[i];
       if (t.kind == TK_NEWLINE || t.kind == TK_EOF || t.kind == TK_DEDENT) break;
+      if (t.kind == TK_KEYWORD && t.kw == KW_LAMBDA) {
+        if (depth == 0 && lam_n < 64) lam_depth[lam_n++] = depth;  // lambda 形参段：跳过其默认值 '='（M8）
+        continue;
+      }
       if (t.kind != TK_OP) continue;
-      if (t.op == P_LP || t.op == P_LB || t.op == P_LC) depth++;
-      else if (t.op == P_RP || t.op == P_RB || t.op == P_RC) {
+      if (t.op == P_LP || t.op == P_LB || t.op == P_LC) {
+        depth++;
+        continue;
+      }
+      if (t.op == P_RP || t.op == P_RB || t.op == P_RC) {
         if (depth) depth--;
-      } else if (depth == 0) {
-        if (t.op == P_ASSIGN) return true;
-        if (t.op == P_SEMI) break;
-        switch (t.op) {
-          case P_AUG_PLUS: case P_AUG_MINUS: case P_AUG_STAR: case P_AUG_DIV:
-          case P_AUG_DSLASH: case P_AUG_MOD: case P_AUG_POW: case P_AUG_AND:
-          case P_AUG_OR: case P_AUG_XOR: case P_AUG_SHL: case P_AUG_SHR:
-          case P_AUG_AT:
-            return true;
-          default: break;
+        continue;
+      }
+      if (depth != 0) continue;
+      if (lam_n > 0 && lam_depth[lam_n - 1] == 0) {
+        if (t.op == P_COLON) {  // lambda 形参列表结束
+          lam_n--;
+          continue;
         }
+        if (t.op == P_ASSIGN) continue;  // lambda 形参默认值
+      }
+      if (t.op == P_ASSIGN) return true;
+      if (t.op == P_SEMI) break;
+      switch (t.op) {
+        case P_AUG_PLUS: case P_AUG_MINUS: case P_AUG_STAR: case P_AUG_DIV:
+        case P_AUG_DSLASH: case P_AUG_MOD: case P_AUG_POW: case P_AUG_AND:
+        case P_AUG_OR: case P_AUG_XOR: case P_AUG_SHL: case P_AUG_SHR:
+        case P_AUG_AT:
+          return true;
+        default: break;
       }
     }
     return false;

@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <mutex>
+#include <system_error>
 #include <unordered_set>
 #include <unordered_map>
 #include <filesystem>
@@ -506,6 +508,14 @@ static Value mm_sumprod(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return scope.get(sa);
 }
+static uint64_t gcd_u128(uint64_t a, uint64_t b) {
+  while (b) {
+    uint64_t t = a % b;
+    a = b;
+    b = t;
+  }
+  return a;
+}
 static Value mm_comb(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA2();
   int64_t n, k;
@@ -518,9 +528,12 @@ static Value mm_comb(VM& vm, uint32_t args_base, int nargs, Dict*) {
   unsigned __int128 r = 1;
   for (int64_t i = 1; i <= k; i++) {
     uint64_t num = (uint64_t)(n - k + i);
-    if (r > (unsigned __int128)INT64_MAX / num)
+    // 乘后再除：中间 r*num 可超 INT64_MAX 而最终结果不超（math.comb(66,33)；L18）
+    if (r > (~(unsigned __int128)0) / num)
       pyl_error(vm, EXC_OVERFLOW, "math.comb: result too large");
     r = r * num / (uint64_t)i;
+    if (r > (unsigned __int128)0xFFFFFFFFFFFFFFFFull)
+      pyl_error(vm, EXC_OVERFLOW, "math.comb: result too large");
   }
   return int_u64_val(vm, (uint64_t)r);
 }
@@ -1307,6 +1320,10 @@ static Value sub_spawn(VM& vm, uint32_t args_base, int nargs, Dict*) {
       if (!(v_is_ptr(e) && v_ptr(e)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "__sub_spawn env entries must be str");
       Str* s = (Str*)v_ptr(e);
+      // 环境条目必须是 KEY=VALUE：拒绝空串、内嵌 NUL、空键与缺等号（M31）
+      const void* eq = s->len ? memchr(s->data, '=', s->len) : nullptr;
+      if (s->len == 0 || memchr(s->data, '\0', s->len) || !eq || eq == (const void*)s->data)
+        pyl_error(vm, EXC_VALUE, "__sub_spawn env entry must be 'KEY=VALUE'");
       se.entries.emplace_back(s->data, s->len);
     }
     envp = &se;
@@ -1330,6 +1347,15 @@ struct SpawnTmp {
       DeleteFileW(path);
       path[0] = 0;
     }
+  }
+};
+// PROC_THREAD_ATTRIBUTE_HANDLE_LIST 资源属主（M31）：异常路径经 CxxGuard 释放
+struct SubAttrListHold {
+  LPPROC_THREAD_ATTRIBUTE_LIST p = nullptr;
+  bool init = false;
+  ~SubAttrListHold() {
+    if (init) DeleteProcThreadAttributeList(p);
+    if (p) free(p);
   }
 };
 
@@ -1363,17 +1389,19 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
   SpawnTmp oo, oe;  // stdout / stderr 重定向（R12：句柄创建即 INVALID_HANDLE_VALUE）
   CxxGuard<SpawnTmp> goo(vm, &oo), goe(vm, &oe);
   SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-  if (useo) {  // 可继承临时文件句柄（捕获读回 / 丢弃即弃）
+  if (useo) {  // 可继承临时文件句柄（捕获读回 / 丢弃即弃）；创建失败必须报错（M31）
     wchar_t dir[MAX_PATH];
-    if (GetTempPathW(MAX_PATH, dir) && GetTempFileNameW(dir, L"pl", 0, oo.path))
-      oo.h = CreateFileW(oo.path, GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ, &sa,
-                         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (!GetTempPathW(MAX_PATH, dir) || !GetTempFileNameW(dir, L"pl", 0, oo.path) ||
+        (oo.h = CreateFileW(oo.path, GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ, &sa,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)) == INVALID_HANDLE_VALUE)
+      pyl_error(vm, EXC_IO, "subprocess: cannot create temporary stdout file");
   }
   if (usee) {
     wchar_t dir[MAX_PATH];
-    if (GetTempPathW(MAX_PATH, dir) && GetTempFileNameW(dir, L"pl", 0, oe.path))
-      oe.h = CreateFileW(oe.path, GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ, &sa,
-                         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (!GetTempPathW(MAX_PATH, dir) || !GetTempFileNameW(dir, L"pl", 0, oe.path) ||
+        (oe.h = CreateFileW(oe.path, GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ, &sa,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)) == INVALID_HANDLE_VALUE)
+      pyl_error(vm, EXC_IO, "subprocess: cannot create temporary stderr file");
   }
   STARTUPINFOW si;
   PROCESS_INFORMATION pi;
@@ -1418,8 +1446,50 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
     env_ptr = (LPVOID)envblock.data();
   }
   int64_t rc = -1;
-  if (CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, flags,
-                     env_ptr, nullptr, &si, &pi)) {
+  // 无重定向不继承任何句柄；有重定向时用句柄白名单只继承显式标准句柄（M31）
+  BOOL inherit = use_handles ? TRUE : FALSE;
+  STARTUPINFOEXW siEx;
+  memset(&siEx, 0, sizeof(siEx));
+  STARTUPINFOW* psi = &si;
+  SubAttrListHold attr;
+  CxxGuard<SubAttrListHold> gattr(vm, &attr);
+  DWORD cp_flags = flags;
+  if (use_handles) {
+    SIZE_T asz = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &asz);
+    if (!asz) pyl_error(vm, EXC_RUNTIME, "subprocess: attribute list size failed");
+    attr.p = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(asz);
+    if (!attr.p) {
+      vm.gc.oom_pending = 1;
+      pyl_throw_oom(vm, asz);
+    }
+    if (!InitializeProcThreadAttributeList(attr.p, 1, 0, &asz))
+      pyl_error(vm, EXC_RUNTIME, "subprocess: attribute list init failed");
+    attr.init = true;
+    HANDLE inherit_list[5];
+    DWORD inherit_n = 0;
+    auto add_handle = [&](HANDLE h) {
+      if (!h || h == INVALID_HANDLE_VALUE) return;
+      for (DWORD k = 0; k < inherit_n; k++)
+        if (inherit_list[k] == h) return;
+      inherit_list[inherit_n++] = h;
+    };
+    add_handle(si.hStdInput);
+    add_handle(si.hStdOutput);
+    add_handle(si.hStdError);
+    add_handle(oo.h);
+    add_handle(oe.h);
+    if (!UpdateProcThreadAttribute(attr.p, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit_list,
+                                   inherit_n * sizeof(HANDLE), nullptr, nullptr))
+      pyl_error(vm, EXC_RUNTIME, "subprocess: handle list setup failed");
+    siEx.StartupInfo = si;
+    siEx.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+    siEx.lpAttributeList = attr.p;
+    psi = &siEx.StartupInfo;
+    cp_flags |= EXTENDED_STARTUPINFO_PRESENT;
+  }
+  if (CreateProcessW(nullptr, line.data(), nullptr, nullptr, inherit, cp_flags,
+                     env_ptr, nullptr, psi, &pi)) {
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);
@@ -1488,6 +1558,18 @@ static Value pyl_spawn_run(VM& vm, Str*, int64_t, Str*, Str*, const SpawnEnv*) {
 #include <errno.h>
 // spawn 重定向临时文件属主（Windows 版 SpawnTmp 同型）：readfd 内 OOM 异常时经清理链善后
 // （关 fd + 删临时文件）。正常出口手动关闭/删除后把成员复位，析构即无事可做
+// 重定向临时 fd 必须 >=3：若父进程 stdin/stdout/stderr 有已关闭者，mkstemp 可能拿到 0/1/2，
+// 子进程先 dup2 一侧会覆写另一侧仍要 dup2 的 fd（L18）；F_DUPFD 抬到 >=3 后再重定向。
+static bool spawn_fd_ge3(int* fdp) {
+  if (*fdp < 0) return false;
+  while (*fdp < 3) {
+    int nf = fcntl(*fdp, F_DUPFD, 3);
+    if (nf < 0) return false;
+    close(*fdp);
+    *fdp = nf;
+  }
+  return true;
+}
 struct SpawnTmp {
   int fd = -1;
   char path[64] = "";
@@ -1513,11 +1595,13 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
     snprintf(oo.path, sizeof(oo.path), "/tmp/pylua_sub_XXXXXX");
     oo.fd = mkstemp(oo.path);
     if (oo.fd < 0) { oo.path[0] = 0; pyl_os_error(vm, errno); }  // guard 负责关另一侧/清路径
+    if (!spawn_fd_ge3(&oo.fd)) { int e = errno; pyl_os_error(vm, e); }
   }
   if (usee) {
     snprintf(oe.path, sizeof(oe.path), "/tmp/pylua_sub_XXXXXX");
     oe.fd = mkstemp(oe.path);
     if (oe.fd < 0) { oe.path[0] = 0; pyl_os_error(vm, errno); }
+    if (!spawn_fd_ge3(&oe.fd)) { int e = errno; pyl_os_error(vm, e); }
   }
   // env= 整体替换：envp 必须在 fork 前构造——fork 后子进程不得再分配（多线程下 malloc 锁
   // 可死锁；审计-11 H15）。字符串本体在 fork 的 COW 副本里，子进程只填指针数组。
@@ -1885,31 +1969,38 @@ struct JCtx {
   bool check_circular = true;
   std::unordered_set<uint64_t> active;  // 递归在栈容器 uid（循环检测；地址跨搬不稳定）
 };
+static yyjson_mut_val* jy_chk(VM& vm, yyjson_mut_val* v) {
+  if (!v) pyl_error(vm, EXC_MEMORY, "json: out of memory");  // M32：嵌套节点 OOM 必须显式报错
+  return v;
+}
+static void jy_ok(VM& vm, bool ok) {
+  if (!ok) pyl_error(vm, EXC_MEMORY, "json: out of memory");
+}
 static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int depth, JCtx& ctx) {
   if (depth > 1024) pyl_error(vm, EXC_VALUE, "json: too deeply nested");
-  if (v == VAL_NONE) return yyjson_mut_null(doc);
-  if (v == VAL_TRUE) return yyjson_mut_true(doc);
-  if (v == VAL_FALSE) return yyjson_mut_false(doc);
+  if (v == VAL_NONE) return jy_chk(vm, yyjson_mut_null(doc));
+  if (v == VAL_TRUE) return jy_chk(vm, yyjson_mut_true(doc));
+  if (v == VAL_FALSE) return jy_chk(vm, yyjson_mut_false(doc));
   if (v_is_double(v)) {
     double d = v_dbl(v);
     if (d != d || d == HUGE_VAL || d == -HUGE_VAL) {
       if (!ctx.allow_nan)
         pyl_error(vm, EXC_VALUE, "Out of range float values are not JSON compliant");
       const char* lit = (d != d) ? "NaN" : (d == HUGE_VAL ? "Infinity" : "-Infinity");
-      return yyjson_mut_rawncpy(doc, lit, strlen(lit));
+      return jy_chk(vm, yyjson_mut_rawncpy(doc, lit, strlen(lit)));
     }
     Str* r = dbl_repr(vm, d);  // 沿用既有浮点口径（非 yyjson dtoa）
-    yyjson_mut_val* out = yyjson_mut_rawncpy(doc, r->data, r->len);
+    yyjson_mut_val* out = jy_chk(vm, yyjson_mut_rawncpy(doc, r->data, r->len));
     return out;
   }
   int64_t i;
-  if (v_as_int64(vm, v, &i)) return yyjson_mut_int(doc, i);  // int48 + Int64 全域
+  if (v_as_int64(vm, v, &i)) return jy_chk(vm, yyjson_mut_int(doc, i));  // int48 + Int64 全域
   if (v_is_bigint(v)) {
     Str* r = bi_to_str(vm, (BigInt*)v_ptr(v));
-    yyjson_mut_val* out = yyjson_mut_rawncpy(doc, r->data, r->len);
+    yyjson_mut_val* out = jy_chk(vm, yyjson_mut_rawncpy(doc, r->data, r->len));
     return out;
   }
-  if (!v_is_ptr(v)) return yyjson_mut_null(doc);
+  if (!v_is_ptr(v)) return jy_chk(vm, yyjson_mut_null(doc));
   // dict / list / tuple 子类实例：按载荷编码（CPython：json 把它们当作裸容器）。
   PinGuard pins(vm, v);  // pinlocal: 原 owner 由 pins 保活；下方 v 改为 payload 并由 LocalPin 更新
   v = pyl_payload(vm, v, 0xFF);
@@ -1919,14 +2010,14 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
   switch (o->tt) {
     case T_STR: {
       Str* s = (Str*)o;
-      out = yyjson_mut_strncpy(doc, s->data, s->len);
+      out = jy_chk(vm, yyjson_mut_strncpy(doc, s->data, s->len));
       break;
     }
     case T_LIST: case T_TUPLE: {
       if (ctx.check_circular && ctx.active.count(gc_obj_uid(vm, o)))
         pyl_error(vm, EXC_VALUE, "Circular reference detected");
       if (o->tt == T_LIST && ctx.check_circular) ctx.active.insert(gc_obj_uid(vm, o));
-      out = yyjson_mut_arr(doc);
+      out = jy_chk(vm, yyjson_mut_arr(doc));
       // list/tuple 本体会随递归搬迁：每轮从 pin 槽重取 v/o，items/size 不缓存跨轮。
       for (uint32_t k = 0;; k++) {
         GCObject* o2 = v_ptr(v);
@@ -1943,7 +2034,7 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
         } else {
           break;
         }
-        yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, e, depth + 1, ctx));
+        jy_ok(vm, yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, e, depth + 1, ctx)));
       }
       { GCObject* o2 = v_ptr(v); if (o2 && o2->tt == T_LIST && ctx.check_circular) ctx.active.erase(gc_obj_uid(vm, o2)); }
       break;
@@ -1954,7 +2045,7 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
       if (ctx.check_circular && ctx.active.count(gc_obj_uid(vm, od)))  // ② 循环引用（同 list）
         pyl_error(vm, EXC_VALUE, "Circular reference detected");
       if (ctx.check_circular) ctx.active.insert(gc_obj_uid(vm, od));
-      out = yyjson_mut_obj(doc);
+      out = jy_chk(vm, yyjson_mut_obj(doc));
       if (!ctx.sort_keys) {
         for (uint32_t k = 0;; k++) {
           GCObject* oc = v_ptr(v);
@@ -1971,14 +2062,14 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
           }
           LocalPin kpin(vm, kv0);  // 键随搬迁自动更新
           Str* ks = pyl_strvalue(vm, kv0);  // 键 str 化（可重入脚本）
-          yyjson_mut_val* kv = yyjson_mut_strncpy(doc, ks->data, ks->len);
+          yyjson_mut_val* kv = jy_chk(vm, yyjson_mut_strncpy(doc, ks->data, ks->len));
           // 值经 dict_get 重取（键对象位级不变=同键，取现值位；键被重入删除 → 跳过——dict_get 重验+restart 同型，CPython 迭代中增删的宽松近似）
           Value cur;
           GCObject* oc2 = v_ptr(v);
           if (!oc2 || oc2->tt != T_DICT) break;
           bool live = dict_get(vm, (Dict*)oc2, kv0, &cur);
           yyjson_mut_val* vv = live ? json_to_yy(vm, doc, cur, depth + 1, ctx) : nullptr;
-          if (vv) yyjson_mut_obj_add(out, kv, vv);
+          if (vv) jy_ok(vm, yyjson_mut_obj_add(out, kv, vv));
         }
       } else {  // ③ sort_keys：键 str 化后按字典序。
         RootScope scope(vm);
@@ -2017,9 +2108,9 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
           if (!oc || oc->tt != T_DICT) break;
           Value cur;
           if (!dict_get(vm, (Dict*)oc, scope.get(e2.key), &cur)) continue;  // 键被重入删除 → 跳过
-          yyjson_mut_val* key = yyjson_mut_strncpy(doc, e2.k->data, e2.k->len);
+          yyjson_mut_val* key = jy_chk(vm, yyjson_mut_strncpy(doc, e2.k->data, e2.k->len));
           yyjson_mut_val* vv = json_to_yy(vm, doc, cur, depth + 1, ctx);
-          yyjson_mut_obj_add(out, key, vv);
+          jy_ok(vm, yyjson_mut_obj_add(out, key, vv));
         }
       }
       { GCObject* oc = v_ptr(v); if (oc && oc->tt == T_DICT && ctx.check_circular) ctx.active.erase(gc_obj_uid(vm, oc)); }
@@ -2139,7 +2230,7 @@ static yyjson_mut_val* json_to_yy_iter(VM& vm, yyjson_mut_doc* doc, Value root, 
         }
         bool active_added = ctx.check_circular && o->tt == T_LIST;
         if (active_added) ctx.active.insert(uid);
-        yyjson_mut_val* arr = yyjson_mut_arr(doc);
+        yyjson_mut_val* arr = jy_chk(vm, yyjson_mut_arr(doc));
         st.pop_back();
         Frame nf;
         nf.kind = 1;
@@ -2158,7 +2249,7 @@ static yyjson_mut_val* json_to_yy_iter(VM& vm, yyjson_mut_doc* doc, Value root, 
             pyl_error(vm, EXC_VALUE, "Circular reference detected");
           ctx.active.insert(uid);
         }
-        yyjson_mut_val* obj = yyjson_mut_obj(doc);
+        yyjson_mut_val* obj = jy_chk(vm, yyjson_mut_obj(doc));
         st.pop_back();
         Frame nf;
         nf.kind = 2;
@@ -2176,7 +2267,7 @@ static yyjson_mut_val* json_to_yy_iter(VM& vm, yyjson_mut_doc* doc, Value root, 
     }
     if (fr.kind == 1) {
       if (ret_ready) {
-        yyjson_mut_arr_add_val(fr.out, retp);
+        jy_ok(vm, yyjson_mut_arr_add_val(fr.out, retp));
         ret_ready = false;
       }
       GCObject* o = v_ptr(fr.v);
@@ -2196,7 +2287,7 @@ static yyjson_mut_val* json_to_yy_iter(VM& vm, yyjson_mut_doc* doc, Value root, 
       continue;
     }
     if (ret_ready) {
-      yyjson_mut_obj_add(fr.out, fr.key, retp);
+      jy_ok(vm, yyjson_mut_obj_add(fr.out, fr.key, retp));
       ret_ready = false;
       fr.key = nullptr;
     }
@@ -2221,7 +2312,7 @@ static yyjson_mut_val* json_to_yy_iter(VM& vm, yyjson_mut_doc* doc, Value root, 
     }
     Str* ks = (v_is_ptr(ekey) && v_ptr(ekey)->tt == T_STR) ? (Str*)v_ptr(ekey)
                                                           : pyl_strvalue(vm, ekey);
-    fr.key = yyjson_mut_strncpy(doc, ks->data, ks->len);
+    fr.key = jy_chk(vm, yyjson_mut_strncpy(doc, ks->data, ks->len));
     Frame cf;
     cf.v = eval;
     st.push_back(cf);
@@ -2879,11 +2970,27 @@ static Value tm_mktime(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // 调用窗口极短，其它线程即使撞上非法参数也只会得到 errno 而非终止。
 static void pyl_iph_silent(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, uintptr_t) {}
 // fd 原语的 CRT 调用同样可能因无效 fd/mode/flags 触发 IPH：短窗抑制后再报 errno。
+#if defined(_MSC_VER)
+// MSVC 有线程局部入口：不干扰其他线程（M29）
 struct IphGuard {
   _invalid_parameter_handler old;
-  IphGuard() : old(_set_invalid_parameter_handler(pyl_iph_silent)) {}
-  ~IphGuard() { _set_invalid_parameter_handler(old); }
+  IphGuard() : old(_set_thread_local_invalid_parameter_handler(pyl_iph_silent)) {}
+  ~IphGuard() { _set_thread_local_invalid_parameter_handler(old); }
+  IphGuard(const IphGuard&) = delete;
+  IphGuard& operator=(const IphGuard&) = delete;
 };
+#else
+// MinGW 无 _set_thread_local_*：以互斥串行化进程级 handler 替换，异常路径析构恢复（M29）
+static std::mutex g_iph_mu;
+struct IphGuard {
+  std::unique_lock<std::mutex> lk;
+  _invalid_parameter_handler old;
+  IphGuard() : lk(g_iph_mu), old(_set_invalid_parameter_handler(pyl_iph_silent)) {}
+  ~IphGuard() { _set_invalid_parameter_handler(old); }
+  IphGuard(const IphGuard&) = delete;
+  IphGuard& operator=(const IphGuard&) = delete;
+};
+#endif
 #endif
 static Value tm_strftime(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA1();
@@ -2908,7 +3015,7 @@ static Value tm_strftime(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_VALUE, "strftime() requires year in [1; 9999]");
 #endif
 #ifdef _WIN32
-  _invalid_parameter_handler old_iph = _set_invalid_parameter_handler(pyl_iph_silent);
+  IphGuard iph;  // RAII：任何异常出口都恢复旧 handler（M29）
 #endif
   // 输出缓冲动态扩容（CPython time_strftime1 同型）：固定 1024 在合法长输出下会失败。
   std::vector<char> buf;
@@ -2929,9 +3036,6 @@ static Value tm_strftime(VM& vm, uint32_t args_base, int nargs, Dict*) {
     outlen = r;  // 0 且无 EINVAL：格式产生空结果（CPython 返回空串）
     break;
   }
-#ifdef _WIN32
-  _set_invalid_parameter_handler(old_iph);
-#endif
   if (bad_fmt) pyl_error(vm, EXC_VALUE, "Invalid format string");
   return v_ptrv(pyl_str_new(vm, buf.data(), (uint32_t)outlen, false));
 }
@@ -3217,9 +3321,10 @@ static Value os_strerror(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t e;
   if (!v_as_int64(vm, ARG(0), &e))
     pyl_error(vm, EXC_TYPE, "strerror: errno must be int, not %s", pyl_type_name(vm, ARG(0)));
-  const char* s = strerror((int)e);
-  if (!s) s = "Unknown error";
-  return v_ptrv(pyl_str_new(vm, s, (uint32_t)strlen(s), false));
+  // 线程安全：POSIX strerror() 返回共享静态缓冲（L15）；generic_category::message 内部用 strerror_r
+  std::string msg = std::error_code((int)e, std::generic_category()).message();
+  if (msg.empty()) msg = "Unknown error";
+  return v_ptrv(pyl_str_new(vm, msg.data(), (uint32_t)msg.size(), false));
 }
 static Value os_cpu_count(VM& vm, uint32_t, int, Dict*) {
   unsigned n = std::thread::hardware_concurrency();
@@ -3286,6 +3391,10 @@ static Value os_open_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "open() flags must be int");
   if (nargs >= 3 && !v_as_int64(vm, ARG(2), &mode))
     pyl_error(vm, EXC_TYPE, "open() mode must be int");
+  if (flags < INT_MIN || flags > INT_MAX)
+    pyl_error(vm, EXC_OVERFLOW, "open() flags out of range");
+  if (mode < 0 || mode > INT_MAX)
+    pyl_error(vm, EXC_OVERFLOW, "open() mode out of range");
   int fd;
 #ifdef _WIN32
   int fl = (int)flags;
@@ -3305,6 +3414,7 @@ static Value os_close_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   NA1();
   int64_t fd;
   if (!v_as_int64(vm, ARG(0), &fd)) pyl_error(vm, EXC_TYPE, "close() fd must be int");
+  if (fd < INT_MIN || fd > INT_MAX) pyl_error(vm, EXC_OVERFLOW, "close() fd out of range");
 #ifdef _WIN32
   int r;
   { IphGuard iph; r = _close((int)fd); }
@@ -3319,6 +3429,7 @@ static Value os_read_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t fd, n;
   if (!v_as_int64(vm, ARG(0), &fd) || !v_as_int64(vm, ARG(1), &n) || n < 0)
     pyl_error(vm, EXC_TYPE, "read() expects fd and non-negative n");
+  if (fd < INT_MIN || fd > INT_MAX) pyl_error(vm, EXC_OVERFLOW, "read() fd out of range");
   if (n > 0x7FFFFFF0ll) pyl_error(vm, EXC_OVERFLOW, "read() size too large");
   std::string buf((size_t)n, '\0');
   CxxGuard<std::string> gbak(vm, &buf);
@@ -3336,6 +3447,7 @@ static Value os_write_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t fd;
   if (!v_as_int64(vm, ARG(0), &fd))
     pyl_error(vm, EXC_TYPE, "write() fd must be int");
+  if (fd < INT_MIN || fd > INT_MAX) pyl_error(vm, EXC_OVERFLOW, "write() fd out of range");
   if (!v_is_byteslike(ARG(1)))
     pyl_error(vm, EXC_TYPE, "write() argument must be bytes-like");
   uint32_t n = v_bl_len(ARG(1));
@@ -3355,6 +3467,7 @@ static Value os_lseek_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "lseek() expects fd and offset");
   if (nargs >= 3 && !v_as_int64(vm, ARG(2), &whence))
     pyl_error(vm, EXC_TYPE, "lseek() whence must be int");
+  if (fd < INT_MIN || fd > INT_MAX) pyl_error(vm, EXC_OVERFLOW, "lseek() fd out of range");
   // whence 只有三个合法值：CRT 对越界 whence 走 invalid-parameter（审计-11 C7）
   if (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END)
     pyl_error(vm, EXC_VALUE, "lseek() whence must be 0, 1, or 2");
@@ -3371,6 +3484,7 @@ static Value os_fdopen_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t fd;
   if (nargs < 1 || !v_as_int64(vm, ARG(0), &fd))
     pyl_error(vm, EXC_TYPE, "fdopen() expects an int fd");
+  if (fd < INT_MIN || fd > INT_MAX) pyl_error(vm, EXC_OVERFLOW, "fdopen() fd out of range");
   Str* mode_s = pyl_str_c(vm, "r");
   if (nargs >= 2) {
     if (!(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_STR))
@@ -3411,13 +3525,7 @@ static Value os_fdopen_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
 #endif
   if (!fp) {
     const int saved_errno = errno;
-#ifdef _WIN32
-    // UCRT 的 _close 对无效 fd 会触发 invalid-parameter handler（默认终止进程）；
-    // 与 _fdopen 同用 IphGuard 包裹，并保留 _fdopen 的 errno 供报错。
-    { IphGuard iph; _close((int)fd); }
-#else
-    close((int)fd);
-#endif
+    // fdopen 失败时不关闭调用方的 fd：fd 所有权仍归调用方（M30）
     pyl_os_error(vm, saved_errno, nullptr);
   }
   struct FileHold { FILE* fp = nullptr; ~FileHold() { if (fp) fclose(fp); } };
@@ -3763,6 +3871,8 @@ static Value os_islink(VM& vm, uint32_t args_base, int nargs, Dict*) {
   // 云端占位符等其他 reparse 点不算，避免改变普通文件语义。
   fs::path p = osp_path(arg_str(vm, args_base, 0, "islink"));
   std::wstring w = p.wstring();
+  // Windows 文件名不允许通配符：FindFirstFileW 会按通配展开导致误报（M33）
+  if (w.find_first_of(L"*?") != std::wstring::npos) return VAL_FALSE;
   // 审计-15 F-05：尾随分隔符会让 FindFirstFileW 落到目标目录（junction/符号链接
   // 判假），先剥离尾随分隔符（保留盘符根与裸 UNC 根）。
   while (w.size() > 1 && (w.back() == L'\\' || w.back() == L'/')) {

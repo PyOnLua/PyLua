@@ -44,18 +44,25 @@ bool pyl_c_stack_over_budget(const VM& vm) {
   GetCurrentThreadStackLimits(&lo, &hi);
   low = (uintptr_t)lo;
   high = (uintptr_t)hi;
-#elif defined(__linux__)
-  pthread_attr_t attr;
-  if (pthread_getattr_np(pthread_self(), &attr) == 0) {
-    void* base = nullptr;
-    size_t sz = 0;
-    if (pthread_attr_getstack(&attr, &base, &sz) == 0 && base && sz) {
-      low = (uintptr_t)base;
-      high = low + sz;
+  #elif defined(__linux__)
+    static thread_local uintptr_t t_lo = 0, t_hi = 0;
+    static thread_local bool t_init = false;
+    if (!t_init) {
+      t_init = true;
+      pthread_attr_t attr;
+      if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+        void* base = nullptr;
+        size_t sz = 0;
+        if (pthread_attr_getstack(&attr, &base, &sz) == 0 && base && sz) {
+          t_lo = (uintptr_t)base;
+          t_hi = t_lo + sz;
+        }
+        pthread_attr_destroy(&attr);
+      }
     }
-    pthread_attr_destroy(&attr);
-  }
-#endif
+    low = t_lo;
+    high = t_hi;
+  #endif
   if (low && high && cur >= low && cur < high) {
     // 支持平台栈向低地址增长；距离栈底不足 PYL_C_STACK_MARGIN 视为预算耗尽。
     return (cur - low) < PYL_C_STACK_MARGIN;
@@ -1648,13 +1655,10 @@ static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs,
 
 // P0：活跃 Python 帧数 = 当前协程 ci 链上非 base_ci 帧数（含已挂起但尚未弹出的生成器帧）。
 // 每次 push 前 +1 检查 PYL_MAX_FRAME_DEPTH；纯 Python 内联调用不消耗 C 栈，也必须受此上限约束。
-static inline uint32_t co_active_frame_count(const Coroutine* co) {
-  uint32_t n = 0;
-  for (const CallInfo* c = co->ci; c && c != &co->base_ci; c = c->prev) n++;
-  return n;
-}
+// 计数缓存于 Coroutine::active_frames，避免深递归每次 O(depth) 遍历（M6）。
+static inline uint32_t co_active_frame_count(const Coroutine* co) { return co->active_frames; }
 static inline void check_frame_push_depth(VM& vm, Coroutine* co, const char* site) {
-  if (co_active_frame_count(co) + 1 > PYL_MAX_FRAME_DEPTH)
+  if (co->active_frames >= PYL_MAX_FRAME_DEPTH)
     pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded (%s)", site);
   if (pyl_c_stack_over_budget(vm))
     pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded (C stack budget, %s)", site);
@@ -1928,6 +1932,7 @@ static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs,
   ci->prev = co->ci;
   co->ci->next = ci;
   co->ci = ci;
+  co->active_frames++;
   ci->frame_top = func_idx + 1 + p->maxstack;
   ci->entry_top = co->stack_top;  // 压帧前顶（precall 已保证 ≥ func+nargs+2：调用区完整入根）
   // 调试元数据清零（last_line+mon_id 相邻，一次 8 字节写；PY_START 在首条指令头惰性分发）
@@ -2641,6 +2646,7 @@ static void unwind_inline_resumes_to(VM& vm, InlineResume* stop_top, uint32_t st
     Coroutine* gen = ir->gen;
     if (gen) {
       gen->status = CO_DEAD;
+      gen->active_frames = 0;
       gen->roots_n = 0;
       gen->err_flag = 1;
       gen->yield_value = exc;
@@ -2683,6 +2689,7 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
       // 先完成协程回切与状态复位（不可抛），再做可分配的 PEP 479 转换：转换抛错
       // （如 OOM）时协程/内联栈已一致，不会留下 CO_RUNNING 的悬滞生成器（审计-16 C4）。
       gen->status = CO_DEAD;
+      gen->active_frames = 0;
       gen->roots_n = 0;
       gen->err_flag = 1;
       gen->pending_exc = VAL_NONE;
@@ -2796,6 +2803,7 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
     mon_unwind_frame(vm, ci);  // 调试：PY_UNWIND + 帧缓存失效（须在归还 CallInfo 之前）
     close_upvals_from(vm, ci->base);
     vm.co->ci = ci->prev;
+    if (vm.co->active_frames) vm.co->active_frames--;
     vm.co->ci->next = nullptr;
     stack_shrink_top(vm.co, (vm.co->ci == &vm.co->base_ci)
                                 ? (uint32_t)(ci->func - vm.co->stack)
@@ -2861,6 +2869,7 @@ static inline Str* kname(VM& vm, Proto* p, uint32_t idx) {
 static inline bool inl_resume_begin(VM& vm, Coroutine* g, Instruction* pc_at, uint8_t reg,
                                     InlineResume** ir_out) {
   if (g->status != CO_SUSPENDED || !g->pc || g->pending_exc != VAL_NONE) return false;
+  if (g->asyncgen) return false;  // async generator 走完整 pyl_resume（L10）
   if (vm.inl_n >= (uint32_t)(sizeof(vm.inl_pool) / sizeof(vm.inl_pool[0]))) return false;
   if (g->gen_func != VAL_NONE) return false;  // 首帧（懒启动未消费）留原嵌套路径
   // 与 pyl_resume 同一条不变式：即将运行 ⇒ 挂起期"无需扫描"的标记作废。内联 resume 绕过
@@ -3720,7 +3729,8 @@ enter_loop:;
         }
         if (ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 4 &&
             ic->key1 == ic_ptr_key((GCObject*)in) &&
-            ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_gen) {
+            ic->key2 == (uintptr_t)name && ic->ver1 == ver_type && ic->ver2 == ver_gen &&
+            !(in->attrs && in->attrs->generic)) {  // generic attrs 语义不同/可重入：不直写（M4）
           uint32_t ei = ic->aux;
           // 同 GETFIELD：下标须在活区内（地址复用后陈旧下标越界写）
           if (in->attrs && ei < in->attrs->esize) {
@@ -3736,6 +3746,7 @@ enter_loop:;
         }
         // kind13：脚本数据描述符写缓存（set_fn 经 Type.descr_cache 直取；类字典变更随 epoch 失效）。
         if (ic->valid == vm.ic_epoch && ic->addr == vm.ic_addr_epoch && ic->kind == 13 &&
+            !vm_is_special_inst_attr(name) &&  // __class__/__dict__ 保留特殊语义（L9）
             ic->key1 == ic_ptr_key((GCObject*)t) && ic->key2 == (uintptr_t)name &&
             (uint32_t)(ic->ver1 >> 32) == vm.type_dict_epoch &&
             (uint32_t)ic->ver1 == (uint32_t)ver_type) {
@@ -3775,7 +3786,7 @@ enter_loop:;
             }
           }
         }
-        if (in->attrs && in->attrs->esize <= 0xFFFF) {
+        if (in->attrs && !in->attrs->generic && in->attrs->esize <= 0xFFFF) {
           Value ta = type_find_attr(vm, in->type, name);
           if (!str_eq(name, pyl_rstr(vm, RID_DICT)) &&
               !str_eq(name, pyl_rstr(vm, RID_CLASS)) &&  // __class__ 赋值走 pyl_setattr 的换类型语义
@@ -3797,7 +3808,7 @@ enter_loop:;
           }
         }
         // kind13 回填：脚本数据描述符 + 无自定义 __setattr__（直调 setter 不得绕过钩子）。
-        if (!pyl_type_has_custom_setattr(vm, in->type)) {
+        if (!pyl_type_has_custom_setattr(vm, in->type) && !vm_is_special_inst_attr(name)) {
           Value descr, gfn, sfn, dfn;
           uint32_t dk;
           if (pyl_descr_cache_get(vm, in->type, name, &descr, &gfn, &sfn, &dfn, &dk) &&
@@ -4632,6 +4643,7 @@ enter_loop:;
       }
       Coroutine* co = vm.co;
       co->ci = done->prev;
+      if (co->active_frames) co->active_frames--;
       co->ci->next = nullptr;
       // 先收缩清死区（result 已提入局部；func 槽在清区内），后写回返回值——若先写后清会把刚落位的返回值清成 None（pyl_call 读回 None）。
       stack_shrink_top(co, (co->ci == &co->base_ci)
@@ -4656,6 +4668,7 @@ enter_loop:;
       if (co->ci == &co->base_ci && vm.inl_top && vm.inl_top->gen == co) {
         InlineResume* ir = vm.inl_top;
         co->status = CO_DEAD;
+        co->active_frames = 0;
         co->err_flag = 0;
         co->yield_value = VAL_NONE;
         co->pending_exc = VAL_NONE;
@@ -5611,6 +5624,7 @@ __attribute__((noinline)) void pyl_land_recover(VM& vm, jmp_buf* jb, jmp_buf* sa
       if (vm.mon_frames) mon_frame_pop(vm, bad);  // nogc: 仅 dict 查找/删除，不执行脚本、不入根
       close_upvals_from(vm, bad->base);
       co->ci = bad->prev;
+      if (co->active_frames) co->active_frames--;
       co->ci->next = nullptr;
       ci_free(vm, bad);
     }
@@ -5720,6 +5734,7 @@ Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, List* args) {
   co->dead_wm = co->stacksize;  // 全 NONE——清水位满格（reserve 的 commit 段/回退块均已清零）
   co->base_ci = CallInfo{};
   co->ci = &co->base_ci;
+  co->active_frames = 0;
   co->pc = nullptr;
   co->status = CO_NEW;
   co->gen_func = func;
@@ -5742,6 +5757,7 @@ static Value co_die_exit(VM& vm, Coroutine* co, ResumeFrame* rf,
                          Value val, bool err, bool* errored) {
   // 先恢复协程/恢复链状态再执行可分配的 PEP 479 转换，避免 OOM 异常 遗留悬垂 resume_top 栈指针
   co->status = CO_DEAD;
+  co->active_frames = 0;
   co->roots_n = 0;  // 死亡协程的 RootScope 全部作废
   co->err_flag = err ? 1 : 0;
   if (err) vm.err_pending = 0;
@@ -5812,6 +5828,9 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   jmp_buf* const saved_recover_resume = vm.recover;
   uint32_t const pause_depth_resume = vm.pause_n;
   uint32_t const mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
+  // 首帧 bind_args/默认值 thunk 窗口：jb 作清理 owner 令牌；catch 需同步清理登记的 StrBuf/Cxx。
+  jmp_buf jb;
+  bool first_win = false;
   // 新轨：yield/异常统一走 C++ 展开，不再依赖 setjmp；PylYield 与 PylThrown 分别收口。
   try {
 
@@ -5833,8 +5852,8 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
       return co_die_exit(vm, co, &rf, vm.err, true, errored);
     }
     // 首启 bind_args/默认值 thunk 窗口：jb 仅作清理 owner 令牌；异常由外层 PylThrown catch 收口。
-    jmp_buf jb;
     vm.recover = &jb;
+    first_win = true;
     List* la = co->gen_args;
     uint32_t n = la ? la->size : 0;
     stack_grow(vm, co, n + 2 + 64);
@@ -5855,6 +5874,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     push_pyframe(vm, 0, fn, n, kw);
     co->yield_value = VAL_NONE;
     vm.recover = saved_recover_resume;
+    first_win = false;
     {
       ExecDepthGuard exec_guard(vm);
       r = pylV_execute(vm, co->ci->proto->code, &co->base_ci);
@@ -5886,7 +5906,12 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     *errored = co->err_flag != 0;
     return co->yield_value;
   } catch (const PylThrown&) {
-    // 异常在生成器内部/首帧求值中抛出：先恢复协程归属与半压帧，再按生成器错误出口返回。
+    // 异常在生成器内部/首帧求值中抛出：先清理首帧窗登记，再恢复协程归属与半压帧。
+    if (first_win) {
+      pyl_sb_cleanup(vm, &jb);
+      pyl_cxx_cleanup(vm, &jb);
+      first_win = false;
+    }
     vm.gc.exec_depth = exec_d0;
     pyl_localpin_land(vm, localpin_n0);
     pyl_gc_pause_land(vm, pause_depth_resume);
@@ -5897,10 +5922,12 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
       if (vm.mon_frames) mon_frame_pop(vm, bad);  // nogc: 仅 dict 查找/删除
       close_upvals_from(vm, bad->base);
       co->ci = bad->prev;
+      if (co->active_frames) co->active_frames--;
       co->ci->next = nullptr;
       stack_shrink_top(co, (uint32_t)(bad->func - co->stack));
       ci_free(vm, bad);
     }
+    co->active_frames = 0;
     co->roots_n = co_roots_n0;
     rf.caller->roots_n = rf.roots_n0;
     vm.resume_top = rf.prev;
@@ -5910,6 +5937,11 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   } catch (...) {
     // P0：非 PylThrown（std::bad_alloc/外来异常）也必须走同一恢复路径；否则 rf 已退栈
     // 但 vm.resume_top/vm.co/vm.recover 仍指向它或旧 recover 令牌，生成器状态损坏。
+    if (first_win) {
+      pyl_sb_cleanup(vm, &jb);
+      pyl_cxx_cleanup(vm, &jb);
+      first_win = false;
+    }
     vm.gc.exec_depth = exec_d0;
     pyl_localpin_land(vm, localpin_n0);
     pyl_gc_pause_land(vm, pause_depth_resume);
@@ -5920,10 +5952,12 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
       if (vm.mon_frames) mon_frame_pop(vm, bad);  // nogc: 仅 dict 查找/删除
       close_upvals_from(vm, bad->base);
       co->ci = bad->prev;
+      if (co->active_frames) co->active_frames--;
       co->ci->next = nullptr;
       stack_shrink_top(co, (uint32_t)(bad->func - co->stack));
       ci_free(vm, bad);
     }
+    co->active_frames = 0;
     co->roots_n = co_roots_n0;
     rf.caller->roots_n = rf.roots_n0;
     vm.resume_top = rf.prev;

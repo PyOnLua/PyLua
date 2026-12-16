@@ -833,13 +833,19 @@ static Value m_u32_translate(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   std::vector<uint32_t> out;
   CxxGuard<std::vector<uint32_t>> gout(vm, &out);
   out.reserve(u->len);
+  auto push_cp = [&](uint32_t cp) {
+    if (out.size() > 0xFFFFFFFFull)
+      pyl_error(vm, EXC_OVERFLOW, "translate: result too large");
+    out.push_back(cp);
+  };
   for (uint32_t i = 0; i < u->len; i++) {
     uint32_t cp = u->data[i];
     Dict* td = (Dict*)v_ptr(pt.get());
     Value mv = VAL_UNDEF;
-    bool found = !td->generic && dict_get(vm, td, pyl_int(vm, (int64_t)cp), &mv);
+    // 统一走 dict_get（generic 映射表同样查表；M39）
+    bool found = dict_get(vm, td, pyl_int(vm, (int64_t)cp), &mv);
     if (!found) {
-      out.push_back(cp);
+      push_cp(cp);
       continue;
     }
     if (v_is_none(mv)) continue;
@@ -849,16 +855,23 @@ static Value m_u32_translate(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       uint32_t j = 0;
       while (j < r->len) {
         uint32_t adv = 1;
-        out.push_back(pyl_utf8_get(p + j, r->len - j, &adv));
+        push_cp(pyl_utf8_get(p + j, r->len - j, &adv));
         j += adv ? adv : 1;
       }
+      continue;
+    }
+    if (v_is_ptr(mv) && v_ptr(mv)->tt == T_U32STR) {
+      U32Str* r = (U32Str*)v_ptr(mv);
+      for (uint32_t j = 0; j < r->len; j++) push_cp(r->data[j]);
       continue;
     }
     int64_t ocp = 0;
     if (!v_as_int64(vm, mv, &ocp) || ocp < 0 || ocp > 0x10FFFF)
       pyl_error(vm, EXC_VALUE, "character mapping must be in range(0x110000)");
-    out.push_back((uint32_t)ocp);
+    push_cp((uint32_t)ocp);
   }
+  if (out.size() > 0xFFFFFFFFull)
+    pyl_error(vm, EXC_OVERFLOW, "translate: result too large");
   return v_ptrv(pyl_new_u32str(vm, out.data(), (uint32_t)out.size()));
 }
 

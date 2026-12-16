@@ -1460,8 +1460,20 @@ int pyl_net_send(int fd, const char* data, uint32_t len) {
 #else
   const int send_flags = MSG_NOSIGNAL;  // 对端已关：返回 -1 / EPIPE，不由 SIGPIPE 杀进程
 #endif
-  int n = (int)send(NET_SOCK(fd), data, len, send_flags);
-  return n < 0 ? -1 : n;  // 阻塞 fd：n==0 罕见（len 0），照实上报
+  int64_t total = 0;
+  uint32_t off = 0;
+  while (off < len) {
+    // Windows send 的 len 是 int：分块 <= INT_MAX，避免 uint32 隐式截断成负值（M26）
+    uint32_t remain = len - off;
+    int chunk = (int)(remain > 0x7FFFFFFFu ? 0x7FFFFFFFu : remain);
+    int n = (int)send(NET_SOCK(fd), data + off, chunk, send_flags);
+    if (n < 0) return total > 0 ? (int)total : -1;
+    if (n == 0) break;
+    total += n;
+    off += (uint32_t)n;
+    if (total >= 0x7FFFFFFFll) break;
+  }
+  return (int)total;
 }
 int pyl_net_recv(int fd, char* buf, int maxlen) {
   if (maxlen <= 0) return -1;  // (size_t)负值会变成巨型长度（审计-11 L4）

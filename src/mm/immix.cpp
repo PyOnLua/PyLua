@@ -359,8 +359,9 @@ GCObject* ImmixSpace::allocate_in(ImmixBlock* b, TypeTag tt, size_t size) {
 
 GCObject* ImmixSpace::allocate(TypeTag tt, size_t size) {
   if (size < sizeof(GCObject)) size = sizeof(GCObject);
+  if (size > kMaxSmallObjectBytes || size > SIZE_MAX - (kObjectAlign - 1u)) return nullptr;
   size = align_up(size, kObjectAlign);
-  if (size > kMaxSmallObjectBytes) return nullptr;
+  if (size > kMaxSmallObjectBytes) return nullptr;  // 对齐后仍不得越过上限（防回绕；M2）
 
   const uint32_t need_lines =
       static_cast<uint32_t>((size + kLineBytes - 1u) / kLineBytes);
@@ -410,8 +411,9 @@ GCObject* ImmixSpace::allocate(TypeTag tt, size_t size) {
 
 GCObject* ImmixSpace::allocate_evac(TypeTag tt, size_t size) {
   if (size < sizeof(GCObject)) size = sizeof(GCObject);
+  if (size > kMaxSmallObjectBytes || size > SIZE_MAX - (kObjectAlign - 1u)) return nullptr;
   size = align_up(size, kObjectAlign);
-  if (size > kMaxSmallObjectBytes) return nullptr;
+  if (size > kMaxSmallObjectBytes) return nullptr;  // 对齐后复查（M2）
 
   for (;;) {
     if (!evac_current_) {

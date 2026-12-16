@@ -207,10 +207,12 @@ static Value m_arr_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
       pyl_error(vm, EXC_TYPE, "can only extend with array of same kind");
     uint32_t n = o->size;  // a.extend(a)：arr_reserve 可能搬移 a->data，o->data 随之悬垂——先记尺寸
     arr_reserve_add(vm, A(), n);
-    const uint8_t* s = (o == A()) ? A()->data : o->data;  // 自扩展：源取搬移后的新指针
-    memcpy(A()->data + (size_t)A()->size * arr_itemsize(A()), s,
-           (size_t)n * arr_itemsize(o));
-    A()->size += n;
+    if (n) {  // L19：空数组 data 可为空，禁止 memcpy(nullptr,...,0)
+      const uint8_t* s = (o == A()) ? A()->data : o->data;  // 自扩展：源取搬移后的新指针
+      memcpy(A()->data + (size_t)A()->size * arr_itemsize(A()), s,
+             (size_t)n * arr_itemsize(o));
+      A()->size += n;
+    }
     return VAL_NONE;
   }
   IterGuard ig(vm, src);  // 任意可迭代：逐元素 append（__iter__ 可重入——守卫化）
@@ -435,8 +437,8 @@ Array* arr_concat(VM& vm, Array* a, Array* b) {
   Array* r = pyl_new_array(vm, k_tcs[a->tc].code);
   arr_reserve(vm, r, (uint32_t)total);
   uint8_t isz = arr_itemsize(a);
-  memcpy(r->data, a->data, (size_t)a->size * isz);
-  memcpy(r->data + (size_t)a->size * isz, b->data, (size_t)b->size * isz);
+  if (a->size) memcpy(r->data, a->data, (size_t)a->size * isz);  // L19：空数组不传空指针给 memcpy
+  if (b->size) memcpy(r->data + (size_t)a->size * isz, b->data, (size_t)b->size * isz);
   r->size = (uint32_t)total;
   return r;
 }
@@ -498,7 +500,7 @@ Value array_ctor(VM& vm, uint32_t args_base, int nargs, Dict*) {
       if (bn % d.isz != 0)
         pyl_error(vm, EXC_VALUE, "bytes length not a multiple of item size");
       arr_reserve(vm, a, bn / d.isz);
-      memcpy(a->data, bd, bn);
+      if (bn) memcpy(a->data, bd, bn);  // L19
       a->size = bn / d.isz;
     } else if (!v_is_none(init)) {
       IterGuard ig(vm, init);  // 任意可迭代（list/generator/range 等：逐元素）

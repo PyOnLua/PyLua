@@ -71,6 +71,8 @@ def compress(data, compresslevel=_COMPRESS_LEVEL_TRADEOFF, *, mtime=0):
 def decompress(data):
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError('gzip.decompress expects bytes')
+    if len(data) == 0:
+        return b''
     try:
         return zlib.decompress(data, 31)
     except (zlib.error, ValueError) as e:

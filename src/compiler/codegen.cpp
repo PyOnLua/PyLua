@@ -370,13 +370,18 @@ struct Codegen {
         return;
       case NK_For:
         bind_name(n->a);
+        collect_bound(n->a, bound, gdecl, nldecl, order);  // 目标下标/属性内海象（M7）
         collect_bound(n->b, bound, gdecl, nldecl, order);
         for (Node* s : n->kids) collect_bound(s, bound, gdecl, nldecl, order);
         collect_bound(n->c, bound, gdecl, nldecl, order);
         return;
-      case NK_Def: case NK_Class:
+      case NK_Def:
         if (!bound.count(n->str)) { bound.insert(n->str); order.push_back(n->str); }
         return;  // 不进入嵌套作用域
+      case NK_Class:
+        if (!bound.count(n->str)) { bound.insert(n->str); order.push_back(n->str); }
+        for (Node* k : n->kids) collect_bound(k, bound, gdecl, nldecl, order);  // 基类/关键字实参（M7）
+        return;  // 类体是独立作用域，不遍历 n->c
       case NK_Global:
         for (Node* s : n->kids) gdecl.insert(s->str);
         return;
@@ -412,6 +417,7 @@ struct Codegen {
       case NK_Try:
         for (Node* s : n->kids) collect_bound(s, bound, gdecl, nldecl, order);
         for (Node* h = n->a; h; h = h->d) {
+          if (h->a) collect_bound(h->a, bound, gdecl, nldecl, order);  // except 类型表达式内海象（M7）
           if (h->str && !bound.count(h->str)) { bound.insert(h->str); order.push_back(h->str); }
           for (Node* s : h->kids) collect_bound(s, bound, gdecl, nldecl, order);
         }
@@ -2639,6 +2645,18 @@ struct Codegen {
     child.bound = bound;
     child.global_decl = gdecl;
     child.nonlocal_decl = nldecl;
+    // 类体 nonlocal 必须在编译期存在外层函数局部绑定（M10；跳过类体作用域）。
+    for (Str* s : nldecl) {
+      bool found = false;
+      for (FnState* p = fs; p && p->prev && !found; p = p->prev) {
+        if (p->is_class_body) continue;
+        found = p->find_local(s) != nullptr;
+      }
+      if (!found) {
+        err = {e->line, "no binding found for nonlocal declaration"};
+        return 0;
+      }
+    }
     for (Str* s : order) {
       // global/nonlocal 声明名不得成为局部寄存器
       if (gdecl.count(s) || nldecl.count(s)) continue;
@@ -4229,7 +4247,9 @@ struct Codegen {
           keys = fs->reg();
           fs->emit(mk_iABC(OP_NEWLIST, keys, 0, 0));
         }
+        const int pm_loop_base = fs->nregs;  // 每项临时寄存器水位复位（防逐个元素泄漏；L8）
         for (size_t i = 0; i < pat->kids.size(); i++) {
+          fs->nregs = pm_loop_base;
           Node* pair = pat->kids[i];
           int k = exp(fs, pair->a);  // 键常量（str/int[大整数]/bool/None；-int 一元）
           if (err.msg.size()) return;
@@ -4241,13 +4261,14 @@ struct Codegen {
           fs->emit(mk_iABC(OP_GETTABLE, v, f, k));
           gen_pattern(fs, pair->b, v, fails);
           if (err.msg.size()) return;
-          fs->nregs = v + 1;
         }
+        fs->nregs = pm_loop_base;
         if (has_rest) {  // rest = __match_rest(源 dict, 排除键)
           Node* rest = pat->b;  // NK_Name（dstar 标记；_ 不绑定）
           bool wildcard = rest->str->len == 1 && rest->str->data[0] == '_';
           if (!wildcard) {
             int g = fs->reg();
+            fs->nregs = g + 3;  // 预留 g+1/g+2 实参槽（maxstack 峰值；L8）
             fs->emit(mk_iABx(OP_GETGLOBAL, g, fs->kstr(fs->intern_c("__match_rest"))));
             fs->emit(mk_iABC(OP_MOVE, g + 1, f, 0));
             fs->emit(mk_iABC(OP_MOVE, g + 2, keys, 0));
@@ -4274,23 +4295,29 @@ struct Codegen {
           fs->kname_op(OP_GETFIELD, ma, cls, fs->intern_c("__match_args__"));
         }
         size_t total = pat->names.size() + (size_t)npos;
+        const int cp_loop_base = fs->nregs;  // 每项临时寄存器水位复位（L8）
         for (size_t i = 0; i < total; i++) {
+          fs->nregs = cp_loop_base;
           int a, g = -1;
           if (i < (size_t)npos) {  // 属性名经 __match_posattr（越界 TypeError，CPython 形态）
             g = fs->reg();       // 先占名值槽，再开 __match_attr 帧防重叠
+            fs->nregs = g + 5;   // 预留实参槽 g+1..g+4（maxstack 峰值）
             fs->emit(mk_iABx(OP_GETGLOBAL, g, fs->kstr(fs->intern_c("__match_posattr"))));
             fs->emit(mk_iABC(OP_MOVE, g + 1, cls, 0));
             fs->emit(mk_iABC(OP_MOVE, g + 2, ma, 0));
             load_int(fs, g + 3, (int64_t)i);
             load_int(fs, g + 4, (int64_t)npos);
             fs->emit(mk_iABC(OP_CALL, g, 5, 0));
+            fs->nregs = g + 1;   // 结果在 g，实参位释放
           }
           a = fs->reg();
+          fs->nregs = a + 3;  // 实参 a+1/a+2（maxstack 峰值）
           fs->emit(mk_iABx(OP_GETGLOBAL, a, fs->kstr(fs->intern_c("__match_attr"))));
           fs->emit(mk_iABC(OP_MOVE, a + 1, vreg, 0));
           if (g >= 0) fs->emit(mk_iABC(OP_MOVE, a + 2, g, 0));
           else fs->emit(mk_iABx(OP_LOADK, a + 2, fs->kstr(pat->names[i - npos])));
           fs->emit(mk_iABC(OP_CALL, a, 3, 0));
+          fs->nregs = a + 1;
           int s = fs->reg();
           fs->emit(mk_iABx(OP_LOADK, s, fs->kstr(fs->intern_c("@__match_missing__"))));
           int r = fs->reg();
@@ -4298,7 +4325,6 @@ struct Codegen {
           fails->push_back(fs->emit(mk_iAsBx(OP_JMPT, r, 0)));
           gen_pattern(fs, pat->kids[i], a, fails);
           if (err.msg.size()) return;
-          fs->nregs = r + 1;
         }
         fs->nregs = vreg + 1;
         return;

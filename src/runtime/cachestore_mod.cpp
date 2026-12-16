@@ -523,9 +523,9 @@ static Value cs_purge_expired(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Value* entries0 = (Value*)((Dict*)v_ptr(mapv))->entries;
   uint32_t esize0 = ((Dict*)v_ptr(mapv))->esize;
   uint32_t removed = 0;
-  uint32_t checked = 0;
+  int64_t checked = 0;
   double now = cs_now();
-  while (checked < (uint32_t)limit) {
+  while (checked < limit) {  // L20：limit 保持 64 位比较，不截断为 uint32_t
     st = cs_as_store(vm, rs.get(s_store), "purge_expired");
     mapv = st->items[CS_MAP];
     if (!v_is_ptr(mapv) || v_ptr(mapv)->tt != T_DICT) break;

@@ -1000,10 +1000,28 @@ static Value m_ts_arr_add(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t idx = ts_arr_index(vm, s, ARG(1), "add");
   if (s->tc == 'f' || s->tc == 'd')
     pyl_error(vm, EXC_TYPE, "add() is only supported for integer typecodes");
+  uint64_t udelta = 0;
   int64_t delta = 0;
-  if (!v_as_int64(vm, ARG(2), &delta))
+  if (s->tc == 'Q') {  // u64 域：允许 BigInt/>=2^63 值（M22）
+    Value dv = ARG(2);
+    if (v_is_bigint(dv)) {
+      if (!bi_as_u64((BigInt*)v_ptr(dv), &udelta))
+        pyl_error(vm, EXC_VALUE, "add() delta out of range for typecode 'Q'");
+    } else {
+      if (!v_as_int64(vm, dv, &delta))
+        pyl_error(vm, EXC_TYPE, "add() delta must be an integer");
+      if (delta < 0) pyl_error(vm, EXC_VALUE, "add() delta out of range for typecode 'Q'");
+      udelta = (uint64_t)delta;
+    }
+  } else if (!v_as_int64(vm, ARG(2), &delta)) {
     pyl_error(vm, EXC_TYPE, "add() delta must be an integer");
+  }
   uint8_t* p = s->data + (size_t)idx * mv_itemsize_of(s->tc);
+  if (s->tc == 'Q') {
+    uint64_t old = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(p))
+                       .fetch_add(udelta, std::memory_order_seq_cst);
+    return old <= (uint64_t)INT64_MAX ? pyl_int(vm, (int64_t)old) : v_ptrv(bi_from_u64(vm, old));
+  }
   switch (s->tc) {
     TS_ADD_CASE('b', int8_t, -128, 127, return pyl_int(vm, (int64_t)old))
     TS_ADD_CASE('B', uint8_t, 0, 255, return pyl_int(vm, (int64_t)old))
@@ -1030,12 +1048,8 @@ static Value m_ts_arr_add(VM& vm, uint32_t args_base, int nargs, Dict*) {
                         .fetch_add(delta, std::memory_order_seq_cst);
       return pyl_int(vm, old);
     }
-    case 'Q': {
-      if (delta < 0) pyl_error(vm, EXC_VALUE, "value out of range for typecode 'Q'");
-      uint64_t old = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(p))
-                         .fetch_add((uint64_t)delta, std::memory_order_seq_cst);
-      return old <= (uint64_t)INT64_MAX ? pyl_int(vm, (int64_t)old) : v_ptrv(bi_from_u64(vm, old));
-    }
+    case 'Q':  // 已在上方 uint64 分支处理（M22）
+      pyl_error(vm, EXC_NOT_IMPL, "unsupported array typecode");
     default:
       pyl_error(vm, EXC_NOT_IMPL, "unsupported array typecode");
   }
@@ -1071,10 +1085,31 @@ static Value m_ts_arr_cas(VM& vm, uint32_t args_base, int nargs, Dict*) {
   int64_t idx = ts_arr_index(vm, s, ARG(1), "cas");
   if (s->tc == 'f' || s->tc == 'd')
     pyl_error(vm, EXC_TYPE, "cas() is only supported for integer typecodes");
+  uint8_t* p = s->data + (size_t)idx * mv_itemsize_of(s->tc);
+  if (s->tc == 'Q') {  // u64 域：允许 BigInt/>=2^63 值（M22）
+    uint64_t uold = 0, unew = 0;
+    Value a2 = ARG(2), a3 = ARG(3);
+    auto parse_u64 = [&](Value v, uint64_t* out) {
+      if (v_is_bigint(v)) {
+        if (!bi_as_u64((BigInt*)v_ptr(v), out))
+          pyl_error(vm, EXC_VALUE, "cas() values out of range for typecode 'Q'");
+        return;
+      }
+      int64_t x = 0;
+      if (!v_as_int64(vm, v, &x)) pyl_error(vm, EXC_TYPE, "cas() values must be integers");
+      if (x < 0) pyl_error(vm, EXC_VALUE, "cas() values out of range for typecode 'Q'");
+      *out = (uint64_t)x;
+    };
+    parse_u64(a2, &uold);
+    parse_u64(a3, &unew);
+    uint64_t exp = uold;
+    bool ok = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(p))
+                  .compare_exchange_strong(exp, unew, std::memory_order_seq_cst);
+    return ok ? VAL_TRUE : VAL_FALSE;
+  }
   int64_t oldv = 0, newv = 0;
   if (!v_as_int64(vm, ARG(2), &oldv) || !v_as_int64(vm, ARG(3), &newv))
     pyl_error(vm, EXC_TYPE, "cas() values must be integers");
-  uint8_t* p = s->data + (size_t)idx * mv_itemsize_of(s->tc);
   switch (s->tc) {
     TS_CAS_SIGNED_CASE('b', int8_t, -128, 127)
     TS_CAS_UCASE('B', uint8_t, 255)
@@ -1085,7 +1120,7 @@ static Value m_ts_arr_cas(VM& vm, uint32_t args_base, int nargs, Dict*) {
     TS_CAS_SIGNED_CASE('l', int32_t, INT32_MIN, INT32_MAX)
     TS_CAS_UCASE('L', uint32_t, UINT32_MAX)
     TS_CAS_SIGNED_CASE('q', int64_t, INT64_MIN, INT64_MAX)
-    TS_CAS_UCASE('Q', uint64_t, UINT64_MAX)
+    case 'Q':  // 已在上方 uint64 分支处理（M22）
     default:
       pyl_error(vm, EXC_NOT_IMPL, "unsupported array typecode");
   }
@@ -1299,6 +1334,9 @@ static Value m_ts_token_state(VM& vm, uint32_t args_base, int nargs, Dict*) {
   SharedObj* s = ts_self_obj(vm, "_token_state", SHARED_KIND_QUEUE);
   ThreadSharedRegion* r = ts_region_of(s);
   uint64_t pos = ts_parse_token(vm, ARG(1), "_token_state");
+  uint64_t enq = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(ts_q_enq_ptr(s)))
+                     .load(std::memory_order_acquire);
+  if (pos >= enq) return pyl_int(vm, 0);  // 未预留/未来 token 不得探测槽状态（M23）
   uint8_t* slot = ts_q_slot(s, r, pos);
   std::atomic_ref<uint64_t> seq(*reinterpret_cast<uint64_t*>(slot));
   uint64_t sv = seq.load(std::memory_order_acquire);

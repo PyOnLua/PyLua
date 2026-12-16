@@ -183,6 +183,7 @@ static void frame_init(VM& vm, FrameObj* f, Coroutine* owner, CallInfo* ci) {
   if (v_is_ptr(f->func)) gc_barrier(vm, (GCObject*)f, f->func);
   if (v_is_ptr(f->globals)) gc_barrier(vm, (GCObject*)f, f->globals);
   f->trace = VAL_NONE;
+  f->code = VAL_NONE;  // mon_code_for 抛错前不得以浮点零 0.0 占位（M35）
   f->trace_lines = 1;
   f->trace_opcodes = 0;
   f->dead = 0;
@@ -276,8 +277,28 @@ Value mon_frame_for(VM& vm, CallInfo* ci, Coroutine* owner) {
   dict_set(vm, m->frame_cache, k, fv);
   vm.mon_frames = 1;
   vm.mon_any = 1;
-  f->code = mon_code_for(vm, ci->proto);
-  gc_barrier(vm, (GCObject*)f, f->code);
+  Value code;
+  try {
+    code = mon_code_for(vm, ci->proto);
+  } catch (...) {
+    // mon_code_for 可重入/抛错：回滚缓存项并复位计数，避免遗留坏帧（M35）
+    Value cur;
+    if (dict_get(vm, m->frame_cache, k, &cur) && cur == fv)
+      dict_del_int_no_rehash(vm, m->frame_cache, (int64_t)ci_mon_id(ci));
+    if (m->frame_cache->elive == 0) {
+      vm.mon_frames = 0;
+      vm.mon_any = vm.mon_active ? 1 : 0;
+    }
+    throw;
+  }
+  LocalPin lpcode(vm, code);
+  Value cur;
+  FrameObj* f2 = nullptr;
+  if (dict_get(vm, m->frame_cache, k, &cur)) f2 = as_frame(cur);
+  if (f2 == f) {  // 缓存项仍指原帧才回填（回调可删改缓存）
+    f->code = lpcode.get();
+    gc_barrier(vm, (GCObject*)f, lpcode.get());
+  }
   return fv;
 }
 
@@ -979,6 +1000,14 @@ static Value mo_register_callback(VM& vm, uint32_t ab, int nargs, Dict*) {
     pyl_error(vm, EXC_VALUE, "invalid event %lld", (long long)mask);
   int e = __builtin_ctzll((unsigned long long)mask);
   Value fn = nargs >= 3 ? vm.co->stack[ab + 2] : VAL_NONE;
+  if (e == MEV_BRANCH) {
+    // 伪事件 BRANCH 同时登记左右分支（L16）：set_events 规范化后按 LEFT/RIGHT 分发
+    m->cbs[t][MEV_BRANCH_LEFT] = fn;
+    gc_barrier(vm, (GCObject*)m, fn);
+    m->cbs[t][MEV_BRANCH_RIGHT] = fn;
+    gc_barrier(vm, (GCObject*)m, fn);
+    return VAL_NONE;
+  }
   m->cbs[t][e] = fn;
   gc_barrier(vm, (GCObject*)m, fn);
   return VAL_NONE;

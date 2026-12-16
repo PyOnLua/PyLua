@@ -30,7 +30,11 @@
 #define PYL_MM_LIKELY(x) (x)
 #define PYL_MM_UNLIKELY(x) (x)
 #define PYL_MM_NOINLINE __declspec(noinline)
+#if defined(_MSC_VER)
+#define PYL_MM_NO_SANITIZE_ADDRESS __declspec(no_sanitize_address)
+#else
 #define PYL_MM_NO_SANITIZE_ADDRESS
+#endif
 #endif
 
 namespace pyl::mm {
