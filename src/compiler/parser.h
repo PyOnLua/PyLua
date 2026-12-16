@@ -864,6 +864,7 @@ struct Parser {
     desugar_docstring(n->c->kids, 0);  // 类 docstring → 类属性 __doc__
     if (ann_stmt_count > saved_ann)  // 类体含注解语句：先置 __annotate__ = None（仍是 None 时建类会摘掉它）
       n->c->kids.insert(n->c->kids.begin(), mk_annotate_none());
+    ann_stmt_count = saved_ann;  // 类体注解计数不泄漏到外层（模块不应因类带注解而生成 __annotate__）
     // __module__：CPython 编译器在类体最前面生成 __module__ = __name__（读所在模块的全局名；落类字典、排第一）。
     {
       Node* ma = nd(NK_Assign);

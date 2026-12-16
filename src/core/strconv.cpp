@@ -390,7 +390,7 @@ Str* format_value(VM& vm, Value v, Str* spec) {
     case 's': {
       if (prec >= 0 && !is_int && !is_big && v_is_double(v)) {
         // 无类型说明但有精度：CPython 按 'g' 使用精度（format(1.23456, '.2') → '1.2'）
-        char nb[64];
+        char nb[1024];  // 精度上限 512：为符号/小数点/指数留余量，避免旧 64B 截断
         int nn = snprintf(nb, sizeof nb, "%.*g", (int)prec, v_dbl(v));
         if (nn < 0) nn = 0;
         if (nn >= (int)sizeof nb) nn = (int)sizeof nb - 1;

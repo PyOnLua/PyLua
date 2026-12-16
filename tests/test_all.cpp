@@ -5743,6 +5743,48 @@ static void test_plc_fuzz() {
   mark("[plcfuzz] done\n");
 }
 
+// 审核-15 LOW：生成器/协程内不得生成 TAILCALL（普通函数仍应保留尾调用优化）
+static bool audit_proto_has_tail(Proto* p) {
+  for (uint32_t i = 0; i < p->ncode; i++)
+    if ((Op)(p->code[i] & 0x7F) == OP_TAILCALL) return true;
+  return false;
+}
+static void test_tailcall_generator() {
+  mark("[tcg] enter\n");
+  VM* vm = vm_create();
+  const char* src =
+      "def f(x):\n"
+      "    return x\n"
+      "\n"
+      "def g():\n"
+      "    yield 1\n"
+      "    return f(2)\n"
+      "\n"
+      "def h():\n"
+      "    return f(3)\n";
+  Proto* p = pyl_compile(*vm, src, (uint32_t)strlen(src), "<tcg>", "m");
+  CHECK(p != nullptr);
+  if (p) {
+    bool saw_g = false, saw_h = false;
+    for (uint32_t i = 0; i < p->nprotos; i++) {
+      Proto* q = p->protos[i];
+      if (!q->name || q->name->len != 1) continue;
+      if (q->name->data[0] == 'g') {
+        saw_g = true;
+        CHECK((q->flags & PF_GENERATOR) != 0);
+        CHECK(!audit_proto_has_tail(q));
+      } else if (q->name->data[0] == 'h') {
+        saw_h = true;
+        CHECK((q->flags & PF_GENERATOR) == 0);
+        CHECK(audit_proto_has_tail(q));
+      }
+    }
+    CHECK(saw_g && saw_h);
+  }
+  vm_destroy(vm);
+  mark("[tcg] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -5759,6 +5801,7 @@ int main(int argc, char** argv) {
     {"value", test_value},
     {"containers", test_containers},
     {"fib", test_fib_bytecode},
+    {"tailcall_generator", test_tailcall_generator},
     {"strtab_grow", test_strtab_grow},
     {"codec_tables", test_codec_tables},
     {"kara", test_bigint_karatsuba},

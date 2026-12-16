@@ -2489,6 +2489,11 @@ struct Codegen {
     child.nregs = (int)child.locals.size();
     if (child.locals.size() > 250) { *fs->err = {e->line, "too many local variables"}; return 0; }  // 防 reg uint8 回绕
 
+    // 生成器判定须在生成函数体前完成：return f() 的尾调用改写依赖 PF_GENERATOR
+    // （生成器/协程内不得生成 TAILCALL，否则复用帧破坏 yield 恢复）。
+    bool has_yield = false;
+    for (int i = nparams_total; i < (int)e->kids.size(); i++) scan_yield(e->kids[i], has_yield);
+    if (has_yield) child.flags |= PF_GENERATOR;
     if (e->kind == NK_Lambda) {
       int r = exp(&child, e->b);
       if (err.msg.size()) return 0;
@@ -2503,9 +2508,6 @@ struct Codegen {
       child.emit(mk_iABC(OP_LOADNIL, nr, 0, 0));
       child.emit(mk_iABC(OP_RETURN, nr, 0, 0));
     }
-    bool has_yield = false;
-    for (int i = nparams_total; i < (int)e->kids.size(); i++) scan_yield(e->kids[i], has_yield);
-    if (has_yield) child.flags |= PF_GENERATOR;
     if (e->kind == NK_Def && e->async_fn) {
       bool has_real_yield = false;
       for (int i = nparams_total; i < (int)e->kids.size(); i++)
@@ -3741,7 +3743,7 @@ struct Codegen {
       case NK_Return: {
         int r;
         bool tail_cand = n->a && n->a->kind == NK_Call && fs->finallies.empty() &&
-                         fs->try_depth == 0;
+                         fs->try_depth == 0 && !(fs->flags & PF_GENERATOR);
         if (n->a) {
           r = exp(fs, n->a);
           if (err.msg.size()) return;

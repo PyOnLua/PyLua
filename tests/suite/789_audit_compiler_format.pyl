@@ -1,0 +1,45 @@
+# 789 — 审核-15 LOW/MEDIUM：类体注解不泄漏模块 __annotate__、默认浮点精度不截断、生成器内 return 调用
+# 1. 类体注解计数不泄漏：模块没有注解语句时不应生成 __annotate__ = None
+assert '__annotate__' not in globals()
+class C1:
+    x: int
+assert '__annotate__' not in globals()
+class Outer:
+    class Inner:
+        y: int
+    z = 1
+assert '__annotate__' not in globals()
+assert '__annotate__' not in Outer.__dict__
+assert C1.__annotations__ == {'x': int}
+assert Outer.Inner.__annotations__ == {'y': int}
+print('annot-ok')
+
+# 2. format(x, '.N') 默认型（g）高精度输出不被 64B 截断
+exp80 = '7.888609052210118054117285652827862296732064351090230047702789306640625e-31'
+assert format(2.0 ** -100, '.80') == exp80
+assert format(2.0 ** -100, '.20') == '7.8886090522101180541e-31'
+print('format-ok')
+
+# 3. 生成器 return f() 正常完成（不再生成 TAILCALL）
+def two(x):
+    return x * 2
+def gen():
+    yield 1
+    return two(21)
+g = gen()
+assert next(g) == 1
+try:
+    next(g)
+    raise AssertionError('generator did not stop')
+except StopIteration:
+    pass
+def gen2():
+    return two(5)
+    yield 1
+try:
+    next(gen2())
+    raise AssertionError('gen2 did not stop')
+except StopIteration:
+    pass
+print('gen-ok')
+print('789 done')
