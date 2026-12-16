@@ -251,6 +251,126 @@ static pyl_value f_new(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
   return api->raise(vm, "_hashlib: out of memory");
 }
 
+// PBKDF2-HMAC（RFC 8018）：ipad/opad 基态预计算后每轮 HMAC 仅做两次哈希拷贝+更新，
+// 避免脚本层每迭代新建 HashObj/做密钥填充与字节异或（原实现约慢 90x）。
+static pyl_value f_pbkdf2_hmac(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
+                               int nargs, pyl_kw* kw, void* user) try {
+  (void)ab;
+  (void)kw;
+  (void)user;
+  size_t nlen = 0, klen = 0, slen = 0;
+  const char* namep;
+  const void* keyp;
+  const void* saltp;
+  char name[16];
+  int alg;
+  int64_t iterations = 0, dklen = 0;
+  int ok = 0;
+  if (nargs != 5) {
+    EXT_FAIL(api, vm, "_hashlib.pbkdf2_hmac expects 5 arguments");
+  }
+  namep = api->str_data(vm, api->arg(vm, 0), &nlen);
+  if (!namep || nlen >= sizeof(name) || (nlen > 0 && memchr(namep, '\0', nlen) != NULL)) {
+    EXT_FAIL(api, vm, "_hashlib: unsupported hash type");
+  }
+  memcpy(name, namep, nlen);
+  name[nlen] = '\0';
+  alg = alg_from_name(name);
+  if (alg < 0) EXT_FAIL(api, vm, "_hashlib: unsupported hash type '%s'", name);
+  if (api->type(vm, api->arg(vm, 1)) != PYL_T_BYTES ||
+      api->type(vm, api->arg(vm, 2)) != PYL_T_BYTES) {
+    EXT_FAIL(api, vm, "_hashlib.pbkdf2_hmac expects bytes password/salt");
+  }
+  keyp = api->bytes_data(vm, api->arg(vm, 1), &klen);
+  saltp = api->bytes_data(vm, api->arg(vm, 2), &slen);
+  if ((!keyp && klen) || (!saltp && slen)) {
+    EXT_FAIL(api, vm, "_hashlib.pbkdf2_hmac: buffer unavailable");
+  }
+  iterations = api->as_int(vm, api->arg(vm, 3), &ok);
+  if (!ok || iterations < 1) {
+    EXT_FAIL(api, vm, "_hashlib.pbkdf2_hmac: invalid iterations");
+  }
+  dklen = api->as_int(vm, api->arg(vm, 4), &ok);
+  if (!ok || dklen < 0) {
+    EXT_FAIL(api, vm, "_hashlib.pbkdf2_hmac: invalid dklen");
+  }
+  if (dklen == 0) return api->new_bytes(vm, "", 0);
+
+  const unsigned char* key = (const unsigned char*)keyp;
+  const unsigned char* salt = (const unsigned char*)saltp;
+  unsigned char kbuf[128], ipad[128], opad[128];
+  unsigned char idig[64], udig[64], tdig[64], counter[4];
+  int blk = ALG_BLOCK_SIZE[alg];
+  int hlen = ALG_DIGEST_SIZE[alg];
+  HashObj inner_base, outer_base;
+  if (klen > (size_t)blk) {
+    HashObj kh;
+    hash_init(&kh, alg);
+    hash_update(&kh, key, klen);
+    hash_final(&kh, kbuf);
+    if (hlen < blk) memset(kbuf + hlen, 0, (size_t)(blk - hlen));
+  } else {
+    if (klen) memcpy(kbuf, key, klen);
+    if (klen < (size_t)blk) memset(kbuf + klen, 0, (size_t)blk - klen);
+  }
+  {
+    int i;
+    for (i = 0; i < blk; i++) {
+      ipad[i] = (unsigned char)(kbuf[i] ^ 0x36);
+      opad[i] = (unsigned char)(kbuf[i] ^ 0x5c);
+    }
+  }
+  hash_init(&inner_base, alg);
+  hash_update(&inner_base, ipad, (size_t)blk);
+  hash_init(&outer_base, alg);
+  hash_update(&outer_base, opad, (size_t)blk);
+
+  if ((uint64_t)dklen > (uint64_t)SIZE_MAX) {
+    EXT_FAIL(api, vm, "_hashlib.pbkdf2_hmac: dklen too large");
+  }
+  size_t need = (size_t)dklen;
+  unsigned char* outbuf = (unsigned char*)malloc(need);
+  if (!outbuf) EXT_FAIL(api, vm, "_hashlib: out of memory");
+  size_t produced = 0;
+  uint64_t block_index = 1;
+  while (produced < need) {
+    HashObj ih = inner_base;
+    HashObj oh = outer_base;
+    if (slen) hash_update(&ih, salt, slen);
+    counter[0] = (unsigned char)(block_index >> 24);
+    counter[1] = (unsigned char)(block_index >> 16);
+    counter[2] = (unsigned char)(block_index >> 8);
+    counter[3] = (unsigned char)(block_index);
+    hash_update(&ih, counter, 4);
+    hash_final(&ih, idig);
+    hash_update(&oh, idig, (size_t)hlen);
+    hash_final(&oh, udig);
+    memcpy(tdig, udig, (size_t)hlen);
+    for (int64_t j = 1; j < iterations; j++) {
+      int k;
+      ih = inner_base;
+      hash_update(&ih, udig, (size_t)hlen);
+      hash_final(&ih, idig);
+      oh = outer_base;
+      hash_update(&oh, idig, (size_t)hlen);
+      hash_final(&oh, udig);
+      for (k = 0; k < hlen; k++) tdig[k] ^= udig[k];
+    }
+    size_t take = need - produced;
+    if (take > (size_t)hlen) take = (size_t)hlen;
+    memcpy(outbuf + produced, tdig, take);
+    produced += take;
+    block_index++;
+  }
+  pyl_value res = api->new_bytes(vm, outbuf, need);
+  free(outbuf);
+  return res;
+} catch (const ExtFail&) {
+  return PYL_UNDEF;
+} catch (const std::bad_alloc&) {
+  return api->raise(vm, "_hashlib: out of memory");
+}
+
 static pyl_value f_algorithms(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab,
                               int nargs, pyl_kw* kw, void* user) {
   (void)ab;
@@ -274,6 +394,7 @@ extern "C" pyl_value pyl_module__hashlib(const pyl_ApiV1* api, pyl_vm* vm, uint3
   (void)user;
   pyl_value m = api->new_module(vm, "_hashlib");
   api->module_set(vm, m, "new", api->new_function(vm, f_new, NULL));
+  api->module_set(vm, m, "pbkdf2_hmac", api->new_function(vm, f_pbkdf2_hmac, NULL));
   api->module_set(vm, m, "algorithms", api->new_function(vm, f_algorithms, NULL));
   return m;
 } catch (const ExtFail&) {
