@@ -35,11 +35,12 @@ static Dict* as_dict(VM& vm, Value v, const char* who) {
 
 // 方法表登记
 void reg_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
-  pyl_reg_native(vm, vm.method_tables[k], name, fn);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, vm.method_tables[k]), name, fn);
 }
 
 // 建 Native 并登记进任意 Dict 的唯一实身
-Native* pyl_reg_native(VM& vm, Dict* target, const char* name, NativeFn fn, void* user) {
+Native* pyl_reg_native(VM& vm, Handle<Dict> htarget, const char* name, NativeFn fn, void* user) {
+  Rooted<Dict*> target(vm, htarget.value());
   Native* n = (Native*)gc_alloc(vm, T_NATIVE, sizeof(Native));
   n->name = nullptr;
   n->owner = VAL_NONE;
@@ -48,7 +49,7 @@ Native* pyl_reg_native(VM& vm, Dict* target, const char* name, NativeFn fn, void
   n->fn = fn;
   n->user = user;
   n->user_free = nullptr;
-  dict_set_str(vm, target, n->name, v_ptrv(n));
+  dict_set_str(vm, ::pyl::root_arg(vm, target), n->name, v_ptrv(n));
   return n;  // n 已由 target 生根
 }
 
@@ -57,9 +58,9 @@ Native* pyl_reg_native(VM& vm, Dict* target, const char* name, NativeFn fn, void
                                        const char* fallback_fmt, const char* msg,
                                        const char* exc_msg) {
   Value mv, c;
-  if (dict_get_str(vm, vm.modules, pyl_str_c(vm, mod), &mv) && v_is_ptr(mv) &&
+  if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, mod), &mv) && v_is_ptr(mv) &&
       v_ptr(mv)->tt == T_MODULE &&
-      dict_get_str(vm, ((Module*)v_ptr(mv))->globals, pyl_str_c(vm, cls), &c) &&
+      dict_get_str(vm, ::pyl::root_arg(vm, ((Module*)v_ptr(mv))->globals), pyl_str_c(vm, cls), &c) &&
       v_is_ptr(c) && v_ptr(c)->tt == T_TYPE) {
     const char* m = exc_msg ? exc_msg : msg;
     Value args[1] = {v_ptrv(pyl_str_new(vm, m, (uint32_t)strlen(m), false))};
@@ -142,7 +143,7 @@ static Str* str_map_case(VM& vm, Str* s, int mode) {
   return sb.finish(vm, false);
 }
 
-static void str_no_kw(VM& vm, Dict* kw, const char* who) {
+static void str_no_kw(VM& vm, Handle<Dict> kw, const char* who) {
   if (!kw || !kw->elive) return;
   for (uint32_t i = 0; i < kw->esize; i++) {
     Entry& e = kw->entries[i];
@@ -154,12 +155,12 @@ static void str_no_kw(VM& vm, Dict* kw, const char* who) {
   }
   pyl_error(vm, EXC_TYPE, "%s() takes no keyword arguments", who);
 }
-static void str_noargs(VM& vm, uint32_t args_base, int nargs, Dict* kw, const char* who) {
+static void str_noargs(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw, const char* who) {
   (void)args_base;
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "%s() takes no arguments (%d given)", who, nargs - 1);
   str_no_kw(vm, kw, who);
 }
-static void str_maxargs(VM& vm, uint32_t args_base, int nargs, int maxargs, Dict* kw,
+static void str_maxargs(VM& vm, uint32_t args_base, int nargs, int maxargs, Handle<Dict> kw,
                         const char* who) {
   (void)args_base;
   if (nargs - 1 > maxargs)
@@ -167,12 +168,12 @@ static void str_maxargs(VM& vm, uint32_t args_base, int nargs, int maxargs, Dict
               maxargs == 1 ? "" : "s", nargs - 1);
   str_no_kw(vm, kw, who);
 }
-static Value str_kw_get(VM& vm, Dict* kw, const char* key) {
+static Value str_kw_get(VM& vm, Handle<Dict> kw, const char* key) {
   Value out = VAL_UNDEF;
-  if (kw && kw->elive && dict_get_str(vm, kw, pyl_str_c(vm, key), &out)) return out;
+  if (kw && kw->elive && dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, key), &out)) return out;
   return VAL_UNDEF;
 }
-static void str_kw_reject_other(VM& vm, Dict* kw, const char* k1, const char* k2,
+static void str_kw_reject_other(VM& vm, Handle<Dict> kw, const char* k1, const char* k2,
                                 const char* who) {
   if (!kw || !kw->elive) return;
   size_t l1 = k1 ? strlen(k1) : 0, l2 = k2 ? strlen(k2) : 0;
@@ -194,13 +195,13 @@ static int64_t str_maxsplit_val(VM& vm, Value v) {
   pyl_error(vm, EXC_TYPE, "maxsplit must be int, not %s", pyl_type_name(vm, v));
   return -1;
 }
-static Value m_str_upper(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_upper(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_noargs(vm, args_base, nargs, kw, "upper");
   Str* s = as_str(vm, MSELF, "upper");
   return v_ptrv(str_map_case(vm, s, 0));
 }
 // isidentifier（A2，互操作规范审计轮）
-static Value m_str_isidentifier(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_isidentifier(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_noargs(vm, args_base, nargs, kw, "isidentifier");
   Str* s = as_str(vm, MSELF, "isidentifier");
   if (s->len == 0) return VAL_FALSE;
@@ -220,7 +221,7 @@ static Value m_str_isidentifier(VM& vm, uint32_t args_base, int nargs, Dict* kw)
   }
   return VAL_TRUE;
 }
-static Value m_str_lower(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_lower(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_noargs(vm, args_base, nargs, kw, "lower");
   Str* s = as_str(vm, MSELF, "lower");
   return v_ptrv(str_map_case(vm, s, 1));
@@ -293,15 +294,15 @@ static Str* strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   (void)nargs;
   return pyl_str_new(vm, s->data + b, e - b, false);
 }
-static Value m_str_strip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_strip(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_no_kw(vm, kw, "strip");
   return v_ptrv(strip_impl(vm, args_base, nargs, 3));
 }
-static Value m_str_lstrip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_lstrip(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_no_kw(vm, kw, "lstrip");
   return v_ptrv(strip_impl(vm, args_base, nargs, 1));
 }
-static Value m_str_rstrip(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_rstrip(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_no_kw(vm, kw, "rstrip");
   return v_ptrv(strip_impl(vm, args_base, nargs, 2));
 }
@@ -408,14 +409,11 @@ static void rsplit_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
   }
   for (int64_t k = (int64_t)toks->size - 1; k >= 0; k--) list_push(vm, out, toks->items[k]);
 }
-static Value m_str_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_split(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   const char* who = "split";
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "split() takes at most 2 arguments (%d given)", nargs - 1);
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   Value sepv = MNARG(1) ? MARG(1) : VAL_UNDEF;
   Value maxv = MNARG(2) ? MARG(2) : VAL_UNDEF;
   LocalPin lpsep(vm, sepv), lpmax(vm, maxv);
@@ -445,14 +443,11 @@ static Value m_str_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   split_by_sep(vm, out, s, sep, maxsplit);
   return v_ptrv(out);
 }
-static Value m_str_rsplit(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_rsplit(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs > 3)
     pyl_error(vm, EXC_TYPE, "rsplit() takes at most 2 arguments (%d given)", nargs - 1);
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   Value sepv = MNARG(1) ? MARG(1) : VAL_UNDEF;
   Value maxv = MNARG(2) ? MARG(2) : VAL_UNDEF;
   LocalPin lpsep(vm, sepv), lpmax(vm, maxv);
@@ -480,7 +475,7 @@ static Value m_str_rsplit(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   rsplit_by_sep(vm, out, s, sep, maxsplit);
   return v_ptrv(out);
 }
-static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   MNEED(1, "join");
   if (nargs != 2) pyl_error(vm, EXC_TYPE, "join() takes exactly one argument (%d given)", nargs - 1);
   str_no_kw(vm, kw, "join");
@@ -517,14 +512,11 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs > 2)
     pyl_error(vm, EXC_TYPE, "splitlines() takes at most 1 argument (%d given)", nargs - 1);
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   Value keepv = MNARG(1) ? MARG(1) : VAL_UNDEF;
   LocalPin lpkeep(vm, keepv);
   str_kw_reject_other(vm, KW(), "keepends", nullptr, "splitlines");
@@ -566,14 +558,11 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + start, s->len - start, false)));
   return v_ptrv(out);
 }
-static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   MNEED(2, "replace");
   if (nargs > 4) pyl_error(vm, EXC_TYPE, "replace() takes at most 3 arguments (%d given)", nargs - 1);
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   str_kw_reject_other(vm, KW(), "count", nullptr, "replace");
   Value countv = MNARG(3) ? MARG(3) : VAL_UNDEF;
   LocalPin lpcount(vm, countv);
@@ -681,7 +670,7 @@ static Value str_insert_boundaries(VM& vm, Str* s, Str* to, int64_t count) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-static Value m_str_insert_boundaries(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_insert_boundaries(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "insert_boundaries");
   Str* s = as_str(vm, MSELF, "insert_boundaries");
   Str* to = as_str(vm, MARG(1), "insert_boundaries");
@@ -738,7 +727,7 @@ static bool str_prefix_match_w(Str* s, Value arg, bool front, int64_t st, int64_
   return front ? memcmp(s->data + bs, p->data, p->len) == 0
                : memcmp(s->data + be - p->len, p->data, p->len) == 0;
 }
-static Value m_str_startswith(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_startswith(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   MNEED(1, "startswith");
   str_no_kw(vm, kw, "startswith");
   Str* s = as_str(vm, MSELF, "startswith");
@@ -756,7 +745,7 @@ static Value m_str_startswith(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   as_str(vm, a, "startswith");  // 非 str 且非 tuple → TypeError
   return str_prefix_match_w(s, a, true, st, en, bs, be) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_str_endswith(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_endswith(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   MNEED(1, "endswith");
   str_no_kw(vm, kw, "endswith");
   Str* s = as_str(vm, MSELF, "endswith");
@@ -774,7 +763,7 @@ static Value m_str_endswith(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   as_str(vm, a, "endswith");
   return str_prefix_match_w(s, a, false, st, en, bs, be) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_str_removeprefix(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_removeprefix(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   MNEED(1, "removeprefix");
   if (nargs != 2)
     pyl_error(vm, EXC_TYPE, "removeprefix() takes exactly one argument (%d given)", nargs - 1);
@@ -785,7 +774,7 @@ static Value m_str_removeprefix(VM& vm, uint32_t args_base, int nargs, Dict* kw)
     return v_ptrv(pyl_str_new(vm, s->data + p->len, s->len - p->len, false));
   return v_ptrv(s);
 }
-static Value m_str_removesuffix(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_removesuffix(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   MNEED(1, "removesuffix");
   if (nargs != 2)
     pyl_error(vm, EXC_TYPE, "removesuffix() takes exactly one argument (%d given)", nargs - 1);
@@ -824,16 +813,16 @@ static Value str_partition_impl(VM& vm, uint32_t args_base, int nargs, bool rev)
                     v_ptrv(pyl_str_new(vm, c, cn, false))};
   return v_ptrv(pyl_new_tuple(vm, parts, 3));
 }
-static Value m_str_partition(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_partition(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_no_kw(vm, kw, "partition");
   return str_partition_impl(vm, args_base, nargs, false);
 }
-static Value m_str_rpartition(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_rpartition(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_no_kw(vm, kw, "rpartition");
   return str_partition_impl(vm, args_base, nargs, true);
 }
 // 填充对齐家族
-static Value m_str_zfill(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_zfill(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   MNEED(1, "zfill");
   if (nargs != 2) pyl_error(vm, EXC_TYPE, "zfill() takes exactly one argument (%d given)", nargs - 1);
   str_no_kw(vm, kw, "zfill");
@@ -899,20 +888,20 @@ static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-static Value m_str_ljust(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_ljust(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_no_kw(vm, kw, "ljust");
   return just_impl(vm, args_base, nargs, 0);
 }
-static Value m_str_rjust(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_rjust(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_no_kw(vm, kw, "rjust");
   return just_impl(vm, args_base, nargs, 1);
 }
-static Value m_str_center(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_center(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_no_kw(vm, kw, "center");
   return just_impl(vm, args_base, nargs, 2);
 }
 // 大小写变换与判定（ASCII 语义；非 ASCII 字节原样）
-static Value m_str_title(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_title(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_noargs(vm, args_base, nargs, kw, "title");
   Str* s = as_str(vm, MSELF, "title");   // 无则 upper
   StrBuf sb;
@@ -940,7 +929,7 @@ static Value m_str_title(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-static Value m_str_capitalize(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_capitalize(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_noargs(vm, args_base, nargs, kw, "capitalize");
   Str* s = as_str(vm, MSELF, "capitalize");
   if (s->len == 0) return v_ptrv(pyl_str_new(vm, "", 0, false));
@@ -964,7 +953,7 @@ static Value m_str_capitalize(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-static Value m_str_swapcase(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_swapcase(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_noargs(vm, args_base, nargs, kw, "swapcase");
   Str* s = as_str(vm, MSELF, "swapcase");
   StrBuf sb;
@@ -1054,13 +1043,13 @@ static Value m_str_isXX(VM& vm, uint32_t args_base, int nargs, Dict*, int which)
   }
   return ok ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_str_isdigit(VM& vm, uint32_t args_base, int nargs, Dict* kw) { str_no_kw(vm, kw, "isdigit"); return m_str_isXX(vm, args_base, nargs, nullptr, 0); }
-static Value m_str_isalpha(VM& vm, uint32_t args_base, int nargs, Dict* kw) { str_no_kw(vm, kw, "isalpha"); return m_str_isXX(vm, args_base, nargs, nullptr, 1); }
-static Value m_str_isalnum(VM& vm, uint32_t args_base, int nargs, Dict* kw) { str_no_kw(vm, kw, "isalnum"); return m_str_isXX(vm, args_base, nargs, nullptr, 2); }
-static Value m_str_isspace(VM& vm, uint32_t args_base, int nargs, Dict* kw) { str_no_kw(vm, kw, "isspace"); return m_str_isXX(vm, args_base, nargs, nullptr, 3); }
-static Value m_str_isupper(VM& vm, uint32_t args_base, int nargs, Dict* kw) { str_no_kw(vm, kw, "isupper"); return m_str_isXX(vm, args_base, nargs, nullptr, 4); }
-static Value m_str_istitle(VM& vm, uint32_t args_base, int nargs, Dict* kw) { str_no_kw(vm, kw, "istitle"); return m_str_isXX(vm, args_base, nargs, nullptr, 7); }
-static Value m_str_islower(VM& vm, uint32_t args_base, int nargs, Dict* kw) { str_no_kw(vm, kw, "islower"); return m_str_isXX(vm, args_base, nargs, nullptr, 5); }
+static Value m_str_isdigit(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) { str_no_kw(vm, kw, "isdigit"); return m_str_isXX(vm, args_base, nargs, nullptr, 0); }
+static Value m_str_isalpha(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) { str_no_kw(vm, kw, "isalpha"); return m_str_isXX(vm, args_base, nargs, nullptr, 1); }
+static Value m_str_isalnum(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) { str_no_kw(vm, kw, "isalnum"); return m_str_isXX(vm, args_base, nargs, nullptr, 2); }
+static Value m_str_isspace(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) { str_no_kw(vm, kw, "isspace"); return m_str_isXX(vm, args_base, nargs, nullptr, 3); }
+static Value m_str_isupper(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) { str_no_kw(vm, kw, "isupper"); return m_str_isXX(vm, args_base, nargs, nullptr, 4); }
+static Value m_str_istitle(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) { str_no_kw(vm, kw, "istitle"); return m_str_isXX(vm, args_base, nargs, nullptr, 7); }
+static Value m_str_islower(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) { str_no_kw(vm, kw, "islower"); return m_str_isXX(vm, args_base, nargs, nullptr, 5); }
 static int64_t str_find_impl(VM& vm, Str* s, Str* sub, int64_t st, int64_t en, uint32_t bs,
                              uint32_t be, bool rev) {
   if (sub->len == 0) {
@@ -1082,7 +1071,7 @@ static int64_t str_find_impl(VM& vm, Str* s, Str* sub, int64_t st, int64_t en, u
   }
   return st + sf_count_cp(s->data + bs, s->data + bs + r);
 }
-static Value m_str_find(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_find(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   MNEED(1, "find");
   str_no_kw(vm, kw, "find");
   Str* s = as_str(vm, MSELF, "find");
@@ -1091,7 +1080,7 @@ static Value m_str_find(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   find_window(s, vm, args_base, nargs, "find", sub->len != 0, &st, &en, &bs, &be);
   return pyl_int(vm, str_find_impl(vm, s, sub, st, en, bs, be, false));
 }
-static Value m_str_rfind(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_rfind(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   MNEED(1, "rfind");
   str_no_kw(vm, kw, "rfind");
   Str* s = as_str(vm, MSELF, "rfind");
@@ -1100,21 +1089,21 @@ static Value m_str_rfind(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   find_window(s, vm, args_base, nargs, "rfind", sub->len != 0, &st, &en, &bs, &be);
   return pyl_int(vm, str_find_impl(vm, s, sub, st, en, bs, be, true));
 }
-static Value m_str_index(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_index(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   MNEED(1, "index");
   str_no_kw(vm, kw, "index");
-  Value r = m_str_find(vm, args_base, nargs, nullptr);
+  Value r = m_str_find(vm, args_base, nargs, Handle<Dict>());
   if (v_int(r) < 0) pyl_error(vm, EXC_VALUE, "substring not found");
   return r;
 }
-static Value m_str_rindex(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_rindex(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   MNEED(1, "rindex");
   str_no_kw(vm, kw, "rindex");
-  Value r = m_str_rfind(vm, args_base, nargs, nullptr);
+  Value r = m_str_rfind(vm, args_base, nargs, Handle<Dict>());
   if (v_int(r) < 0) pyl_error(vm, EXC_VALUE, "substring not found");
   return r;
 }
-static Value m_str_count(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_count(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   MNEED(1, "count");
   str_no_kw(vm, kw, "count");
   Str* s = as_str(vm, MSELF, "count");
@@ -1129,9 +1118,9 @@ static Value m_str_count(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 // str.format 核心。ARG(0)=self，实参自 1 起。depth：规格递归展开层数（CPython
 // _vformat 的 recursion_depth 同型；depth>=2 时再出现替换字段即报错）。
-static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw,
+static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Handle<Dict> kw,
                             int* auto_idx, int depth) {
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  PinGuard pkw(vm, kw.value());
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);
@@ -1194,7 +1183,7 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Dict*
           v = ARG((uint32_t)idx + 1);
         } else {
           Dict* kwd = v_is_ptr(pkw.get()) ? (Dict*)v_ptr(pkw.get()) : nullptr;
-          if (!kwd || !dict_get_str(vm, kwd, pyl_str_new(vm, base.data(), (uint32_t)base.size(), true), &v))
+          if (!kwd || !dict_get_str(vm, ::pyl::root_arg(vm, kwd), pyl_str_new(vm, base.data(), (uint32_t)base.size(), true), &v))
             pyl_error(vm, EXC_KEY, "'%s'", base.c_str());
         }
       }
@@ -1241,7 +1230,7 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Dict*
             v = v_ptrv(pyl_repr(vm, v));
           } else {
             Value cfn;
-            if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, conv == 's' ? "str" : "ascii"), &cfn))
+            if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, conv == 's' ? "str" : "ascii"), &cfn))
               pyl_error(vm, EXC_NAME, "name '%s' is not defined", conv == 's' ? "str" : "ascii");
             Value cargs[1] = {v};
             v = pyl_call(vm, cfn, cargs, 1);
@@ -1251,8 +1240,7 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Dict*
         Rooted<Str*> spec_s(vm, pyl_str_new(vm, spec.data(), (uint32_t)spec.size(), false));
         if (spec.find('{') != std::string::npos) {
           // 嵌套规格：先把 spec 自身按同一组实参/自动编号展开，再拿结果格式化主值
-          Dict* kwd = v_is_ptr(pkw.get()) ? (Dict*)v_ptr(pkw.get()) : nullptr;
-          spec_s.rebind(str_format_core(vm, spec_s, args_base, nargs, kwd, auto_idx, depth + 1));
+          spec_s.rebind(str_format_core(vm, spec_s, args_base, nargs, kw, auto_idx, depth + 1));
         }
         Str* sv = format_value(vm, v, spec_s);
         sb.put(vm, sv->data, sv->len);
@@ -1269,22 +1257,22 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Dict*
   return sb.finish(vm, false);
 }
 
-Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Dict* kw) {
+Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Handle<Dict> kw) {
   int auto_idx = 1;  // ARG(0)=self
   return str_format_core(vm, s, args_base, nargs, kw, &auto_idx, 0);
 }
-static Value m_str_format(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_format(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   return v_ptrv(str_format_impl(vm, as_str(vm, MSELF, "format"), args_base, nargs, kw));
 }
 
 // ---------------- list ----
-static Value m_list_append(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_list_append(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "append");
   (void)nargs;
   list_push(vm, as_list(vm, MSELF, "append"), MARG(1));
   return VAL_NONE;
 }
-static Value m_list_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_list_extend(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "extend");
   (void)nargs;
   List* l = as_list(vm, MSELF, "extend");
@@ -1308,7 +1296,7 @@ static void list_make_room(VM& vm, List* l) {
     list_reserve(vm, l, nc);
   }
 }
-static Value m_list_insert(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_list_insert(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(2, "insert");
   (void)nargs;
   List* l = as_list(vm, MSELF, "insert");
@@ -1325,7 +1313,7 @@ static Value m_list_insert(VM& vm, uint32_t args_base, int nargs, Dict*) {
   gc_barrier(vm, (GCObject*)l, MARG(2));
   return VAL_NONE;
 }
-static Value m_list_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_list_pop(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   List* l = as_list(vm, MSELF, "pop");
   int64_t idx = l->size - 1;
   if (MNARG(1) && !v_as_int64(vm, MARG(1), &idx)) pyl_error(vm, EXC_TYPE, "pop index must be int");
@@ -1339,7 +1327,7 @@ static Value m_list_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
   l->size--;
   return r;
 }
-static Value m_list_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_list_index(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "index");
   List* l = as_list(vm, MSELF, "index");
   int64_t st = 0, en = (int64_t)l->size;
@@ -1370,7 +1358,7 @@ static Value m_list_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   pyl_error(vm, EXC_VALUE, "value not in list");
 }
-static Value m_list_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_list_count(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "count");
   (void)nargs;
   List* l = as_list(vm, MSELF, "count");
@@ -1385,7 +1373,7 @@ static Value m_list_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return pyl_int(vm, c);
 }
-static Value m_list_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_list_remove(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "remove");
   (void)nargs;
   List* l = as_list(vm, MSELF, "remove");
@@ -1405,7 +1393,7 @@ static Value m_list_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   pyl_error(vm, EXC_VALUE, "list.remove(x): x not in list");
 }
-static Value m_list_reverse(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_list_reverse(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   List* l = as_list(vm, MSELF, "reverse");
   if (l->size > 1) {  // 空表 j=size-1 会无符号下溢
@@ -1417,7 +1405,7 @@ static Value m_list_reverse(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return VAL_NONE;
 }
-static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs > 1) pyl_error(vm, EXC_TYPE, "sort() takes no positional arguments");
   List* l = as_list(vm, MSELF, "sort");
   bool reverse = false;
@@ -1426,14 +1414,13 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     // kw 与 self 都在解析期间可能被搬走（reverse 的真值判定可跑 __bool__）：裸指针/裸 Value
     // 不能跨该点使用，一律经根槽重取。
     uint32_t roots0 = vm.co->roots_n;
-    uint32_t pkw = gc_pin(vm, v_ptrv(kw));
     uint32_t pself = gc_pin(vm, MSELF);
     Value v;
-    if (dict_get_str(vm, (Dict*)v_ptr(vm.co->roots[pkw]), pyl_str_c(vm, "reverse"), &v))
+    if (dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "reverse"), &v))
       reverse = pyl_truthy(vm, v);
-    if (dict_get_str(vm, (Dict*)v_ptr(vm.co->roots[pkw]), pyl_str_c(vm, "key"), &v)) keyf = v;
-    for (uint32_t i = 0; i < ((Dict*)v_ptr(vm.co->roots[pkw]))->esize; i++) {
-      Dict* kwc = (Dict*)v_ptr(vm.co->roots[pkw]);
+    if (dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "key"), &v)) keyf = v;
+    for (uint32_t i = 0; i < kw->esize; i++) {
+      Dict* kwc = kw.operator->();
       Value kk = kwc->entries[i].k;
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
@@ -1637,13 +1624,13 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (pending_exc != VAL_NONE) pyl_throw(vm, pending_exc);
   return VAL_NONE;
 }
-static Value m_list_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_list_clear(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   List* l = as_list(vm, MSELF, "clear");
   l->size = 0;
   return VAL_NONE;
 }
-static Value m_list_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_list_copy(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   List* l = as_list(vm, MSELF, "copy");
   List* out = pyl_new_list(vm);
@@ -1657,51 +1644,49 @@ static Value m_list_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // ---------------- dict ----
-static Value m_dict_get(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_dict_get(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "get");
   Dict* d = as_dict(vm, MSELF, "get");
   Value out;
-  if (dict_get(vm, d, MARG(1), &out)) return out;
+  if (dict_get(vm, ::pyl::root_arg(vm, d), MARG(1), &out)) return out;
   return MNARG(2) ? MARG(2) : VAL_NONE;
 }
-static Value m_dict_keys(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_dict_keys(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "keys");
   return v_ptrv(pyl_new_dictview(vm, d, 0));
 }
-static Value m_dict_values(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_dict_values(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "values");
   return v_ptrv(pyl_new_dictview(vm, d, 1));
 }
-static Value m_dict_items(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_dict_items(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "items");
   return v_ptrv(pyl_new_dictview(vm, d, 2));
 }
-static Value m_dict_setdefault(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_dict_setdefault(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "setdefault");
   as_dict(vm, MSELF, "setdefault");  // 类型校验
   PinGuard pd(vm, MSELF);            // 键 __hash__/__eq__ 重入：dict 与键/默认值都可能搬迁
   PinGuard pk(vm, MARG(1));
   Value out;
-  if (dict_get(vm, (Dict*)v_ptr(pd.get()), pk.get(), &out)) return out;
+  if (dict_get(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(pd.get())), pk.get(), &out)) return out;
   Value def = MNARG(2) ? MARG(2) : VAL_NONE;
   PinGuard pv(vm, def);
-  dict_set(vm, (Dict*)v_ptr(pd.get()), pk.get(), pv.get());
+  dict_set(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(pd.get())), pk.get(), pv.get());
   return pv.get();
 }
-static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (MNARG(2))
     pyl_error(vm, EXC_TYPE, "update() takes at most 1 positional argument (%d given)",
               nargs - 1);
   as_dict(vm, MSELF, "update");       // 类型校验
   PinGuard pd(vm, MSELF);             // 目标 dict 跨键 __hash__ 重入：每轮从槽重取
   auto D = [&]() -> Dict* { return (Dict*)v_ptr(pd.get()); };
-  // kw 在位置实参处理期间也可能被搬走（dict_set 跑键 __hash__/__eq__）：整函数持根槽，
-  // 关键字分支一律从槽重取（旧版在 if (MNARG(1)) 之后才 pin，拿到的是旧地址）。
-  Value kwv = kw ? v_ptrv(kw) : VAL_NONE;
-  LocalPin lpk(vm, kwv);
+  // kw 在位置实参处理期间也可能被搬走（dict_set 跑键 __hash__/__eq__）：Handle 槽随 GC 更新，
+  // 关键字分支每轮从槽重取。
   if (MNARG(1)) {  // 位置实参（映射/键值对序列）在前，关键字实参后应用（CPython dict.update 同序）
   Value src_v = MARG(1);
   // mappingproxy（类 __dict__ 视图）是映射：按底层字典（视图留在实参槽上保活）
@@ -1716,7 +1701,7 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       Value k = src->entries[i].k, v = src->entries[i].v;
       PinGuard pk(vm, k);  // 只作 dict_set 调用窗的存活根：同行实参，调用后不再读
       PinGuard pv(vm, v);
-      dict_set(vm, D(), k, v);
+      dict_set(vm, ::pyl::root_arg(vm, D()), k, v);
     }
   } else {
     IterGuard ig(vm, MARG(1));  // L3：fresh T_ITER/当前对跨 dict_set 重入双根
@@ -1727,12 +1712,12 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         Tuple* t = (Tuple*)v_ptr(kv);
         Value kt = t->items[0], vt = t->items[1];
         PinGuard pkt(vm, kt), pvt(vm, vt);
-        dict_set(vm, D(), pkt.get(), pvt.get());
+        dict_set(vm, ::pyl::root_arg(vm, D()), pkt.get(), pvt.get());
       } else if (v_is_ptr(kv) && v_ptr(kv)->tt == T_LIST && ((List*)v_ptr(kv))->size == 2) {
         List* lst = (List*)v_ptr(kv);
         Value kl = lst->items[0], vl = lst->items[1];
         PinGuard pkl(vm, kl), pvl(vm, vl);
-        dict_set(vm, D(), pkl.get(), pvl.get());
+        dict_set(vm, ::pyl::root_arg(vm, D()), pkl.get(), pvl.get());
       } else {
         IterGuard ig2(vm, kv);
         Value k = VAL_UNDEF, v = VAL_UNDEF, extra;
@@ -1744,58 +1729,58 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         PinGuard pv(vm, v);
         if (ig2.next(&extra))
           pyl_error(vm, EXC_VALUE, "dictionary update sequence element has length > 2; 2 is required");
-        dict_set(vm, D(), pk.get(), pv.get());  // 取 v/extra 的迭代重入后从槽重取
+        dict_set(vm, ::pyl::root_arg(vm, D()), pk.get(), pv.get());  // 取 v/extra 的迭代重入后从槽重取
       }
     }
   }
   }  // MNARG(1) 位置实参分支收口
   // 关键字实参：与上面映射分支同款防重入（dict_set 跑键 __hash__/__eq__ 期间用户代码可改写 kw——逐条按位拷出钉住；遍历一律 esize）
-  if (kwv != VAL_NONE) {
-    for (uint32_t i = 0; i < ((Dict*)v_ptr(kwv))->esize; i++) {
-      Dict* kwc = (Dict*)v_ptr(kwv);
+  if (kw) {
+    for (uint32_t i = 0; i < kw->esize; i++) {
+      Dict* kwc = kw.operator->();
       if (kwc->entries[i].k == VAL_UNDEF) continue;
       Value k = kwc->entries[i].k, v = kwc->entries[i].v;
       PinGuard pk(vm, k);
       PinGuard pv(vm, v);
-      dict_set(vm, D(), k, v);
+      dict_set(vm, ::pyl::root_arg(vm, D()), k, v);
     }
   }
   return VAL_NONE;
 }
-static Value m_dict_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_dict_pop(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "pop");
   Dict* d = as_dict(vm, MSELF, "pop");
   // 定位一次、按当时的下标删：原先 dict_get 取出值后 dict_del重新查找
-  int32_t ei = dict_find_index(vm, d, MARG(1));  // 本函数唯一一次用户代码
+  int32_t ei = dict_find_index(vm, ::pyl::root_arg(vm, d), MARG(1));  // 本函数唯一一次用户代码
   if (ei >= 0) {
     d = as_dict(vm, MSELF, "pop");  // v8：__hash__/__eq__ 可能搬走 self
     Value vv = d->entries[ei].v;
-    dict_del_at(vm, d, (uint32_t)ei);
+    dict_del_at(vm, ::pyl::root_arg(vm, d), (uint32_t)ei);
     return vv;
   }
   if (MNARG(2)) return MARG(2);
   Str* r = pyl_repr(vm, MARG(1));
   pyl_error(vm, EXC_KEY, "%s", r->data);
 }
-static Value m_dict_popitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_dict_popitem(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "popitem");
   for (int64_t i = (int64_t)d->esize - 1; i >= 0; i--) {  // nogc: 按下标删 + 建元组，全程不跑用户代码
     if (d->entries[i].k == VAL_UNDEF) continue;
     Value kv[2] = {d->entries[i].k, d->entries[i].v};
     // 按下标删，不再跑键的 __hash__（同 m_dict_pop）
-    dict_del_at(vm, d, (uint32_t)i);
+    dict_del_at(vm, ::pyl::root_arg(vm, d), (uint32_t)i);
     return v_ptrv(pyl_new_tuple(vm, kv, 2));
   }
   pyl_error(vm, EXC_KEY, "popitem(): dictionary is empty");
 }
-static Value m_dict_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_dict_clear(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   Dict* d = as_dict(vm, MSELF, "clear");
-  dict_clear(vm, d);
+  dict_clear(vm, ::pyl::root_arg(vm, d));
   return VAL_NONE;
 }
-static Value m_dict_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_dict_copy(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   Value sv = MSELF;
   as_dict(vm, sv, "copy");  // 类型校验
@@ -1808,7 +1793,7 @@ static Value m_dict_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
     Value k = d->entries[i].k, v = d->entries[i].v;
     PinGuard pk(vm, k);
     PinGuard pv(vm, v);
-    dict_set(vm, out, k, v);
+    dict_set(vm, ::pyl::root_arg(vm, out), k, v);
   }
   return v_ptrv(out.get());
 }
@@ -1821,25 +1806,25 @@ static Dict* mp_self_dict(VM& vm, Value s) {
   return ((MappingProxy*)v_ptr(s))->d;
 }
 // 把 self 槽换成底层字典后调 dict 方法 fn。
-static Value mp_forward(VM& vm, uint32_t args_base, int nargs, Dict* kw,
-                       Value (*fn)(VM&, uint32_t, int, Dict*)) {
+static Value mp_forward(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
+                       Value (*fn)(VM&, uint32_t, int, Handle<Dict>)) {
   Dict* d = mp_self_dict(vm, MSELF);
   vm.co->stack[args_base] = v_ptrv(d);
   return fn(vm, args_base, nargs, kw);
 }
-static Value m_mp_get(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_mp_get(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   return mp_forward(vm, args_base, nargs, kw, m_dict_get);
 }
-static Value m_mp_keys(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_mp_keys(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   return mp_forward(vm, args_base, nargs, kw, m_dict_keys);
 }
-static Value m_mp_values(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_mp_values(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   return mp_forward(vm, args_base, nargs, kw, m_dict_values);
 }
-static Value m_mp_items(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_mp_items(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   return mp_forward(vm, args_base, nargs, kw, m_dict_items);
 }
-static Value m_mp_copy(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_mp_copy(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   return mp_forward(vm, args_base, nargs, kw, m_dict_copy);
 }
 
@@ -1892,19 +1877,16 @@ static Value mv_tolist_rec(VM& vm, MemView* m, int dim, const uint8_t* base) {
   }
   return v_ptrv(l);
 }
-static Value m_mv_tobytes(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_mv_tobytes(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   PinGuard pm(vm, MSELF);
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   bool fortran = false;
   Value ov = VAL_UNDEF;
   bool has_kw_order = false;
   if (KW() && KW()->elive) {
     Value kv;
-    if (dict_get_str(vm, KW(), pyl_str_c(vm, "order"), &kv)) {
+    if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "order"), &kv)) {
       if (nargs >= 2)
         pyl_error(vm, EXC_TYPE, "argument for memoryview.tobytes() given by name and position");
       ov = kv;
@@ -1933,7 +1915,7 @@ static Value m_mv_tobytes(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   mv_check_live(vm, m);
   return v_ptrv(mv_to_bytes_flat(vm, m, fortran));
 }
-static Value m_mv_tolist(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_mv_tolist(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   MemView* m = (MemView*)v_ptr(MSELF);
   mv_check_live(vm, m);
@@ -1941,7 +1923,7 @@ static Value m_mv_tolist(VM& vm, uint32_t args_base, int nargs, Dict*) {
     return mv_unpack_one(vm, m->data, m->fmt, m->itemsize);
   return mv_tolist_rec(vm, m, 0, m->data);
 }
-static Value m_mv_release(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_mv_release(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   MemView* m = (MemView*)v_ptr(MSELF);
   if (!m->released) {  // 幂等（CPython 同）；归还基对象导出计数
@@ -1957,49 +1939,49 @@ static Value m_mv_release(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return VAL_NONE;
 }
-static Value m_mv_toreadonly(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_mv_toreadonly(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   MemView* m = (MemView*)v_ptr(MSELF);
   mv_check_live(vm, m);
   // 同几何派生、readonly 置 1（两侧独立可 release——各持一份导出）
   return mv_derive(vm, m, m->data, m->len, 1, mv_shape(m), mv_strides(m));
 }
-static Value m_mv_enter(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_mv_enter(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   MemView* m = (MemView*)v_ptr(MSELF);
   mv_check_live(vm, m);
   return MSELF;
 }
-static Value m_mv_exit(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  return m_mv_release(vm, args_base, nargs, nullptr);
+static Value m_mv_exit(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
+  return m_mv_release(vm, args_base, nargs, Handle<Dict>());
 }
 // 显式 dunder 属性访问的包装（m.__len__ 等；协议运算走 object.cpp 咽喉点不经方法表）
-static Value m_mv_dunder_len(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_mv_dunder_len(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   return pyl_int(vm, (int64_t)pyl_len(vm, MSELF));
 }
-static Value m_mv_dunder_getitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_mv_dunder_getitem(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "__getitem__");
   return pyl_getitem(vm, MSELF, MARG(1));
 }
-static Value m_mv_dunder_setitem(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_mv_dunder_setitem(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(2, "__setitem__");
   pyl_setitem(vm, MSELF, MARG(1), MARG(2));
   return VAL_NONE;
 }
-static Value m_mv_dunder_iter(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_mv_dunder_iter(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   return pyl_getiter(vm, MSELF);
 }
-static Value m_mv_dunder_eq(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_mv_dunder_eq(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "__eq__");
   return pyl_eq(vm, MSELF, MARG(1)) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_mv_dunder_ne(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_mv_dunder_ne(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "__ne__");
   return pyl_ne(vm, MSELF, MARG(1)) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_mv_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_mv_count(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "count");
   MemView* m = (MemView*)v_ptr(MSELF);
   mv_check_live(vm, m);
@@ -2017,7 +1999,7 @@ static Value m_mv_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return pyl_int(vm, hit);
 }
-static Value m_mv_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_mv_index(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "index");
   MemView* m = (MemView*)v_ptr(MSELF);
   mv_check_live(vm, m);
@@ -2052,7 +2034,7 @@ static Value m_mv_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   pyl_error(vm, EXC_VALUE, "memoryview.index(x): x not found");
 }
 // hex(sep=None, bytes_per_sep=1)：非连续先 C 序拉平（CPython 同）
-static Value m_mv_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_mv_hex(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MemView* m = (MemView*)v_ptr(MSELF);
   mv_check_live(vm, m);
   Value sepv = VAL_UNDEF;
@@ -2099,19 +2081,19 @@ static Value m_mv_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(sb.finish(vm, false));
 }
 // cast(format[, shape])：新视图共享基（self 不动）。
-static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   MemView* m = (MemView*)v_ptr(MSELF);
   mv_check_live(vm, m);
   // self/kw 均可能是可搬对象；下方解析 format/shape 的 v_as_int64 可跑用户 __index__，
   // 触发搬迁 GC。先钉住，保证裸指针在整段解析期间稳定。
   PinGuard pm(vm, MSELF);
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  PinGuard pkw(vm, kw.value());
   // 关键字 dict 查询自身可重入（__hash__/__eq__）：查询后再从栈槽/关键字值取形参。
   Value shp = VAL_UNDEF;
   bool shp_from_kw = false;
   if (kw && kw->elive) {
     Value kv;
-    if (dict_get_str(vm, kw, pyl_str_c(vm, "shape"), &kv)) {
+    if (dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "shape"), &kv)) {
       if (nargs >= 3)
         pyl_error(vm, EXC_TYPE, "argument for memoryview.cast() given by name and position");
       shp = kv;
@@ -2246,7 +2228,7 @@ static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 
 // ---------------- tuple / generator ----
-static Value m_tuple_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_tuple_index(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "index");
   Tuple* t = (Tuple*)v_ptr(MSELF);
   int64_t st = 0, en = (int64_t)t->len;
@@ -2273,7 +2255,7 @@ static Value m_tuple_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   pyl_error(vm, EXC_VALUE, "tuple.index(x): x not in tuple");
 }
-static Value m_tuple_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_tuple_count(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "count");
   (void)nargs;
   int64_t c = 0;
@@ -2286,7 +2268,7 @@ static Value m_tuple_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // 生成器辅助：从 builtins 取 GeneratorExit 类并构造实例
 static Value make_genexit(VM& vm) {
   Value cls;
-  if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, "GeneratorExit"), &cls) ||
+  if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "GeneratorExit"), &cls) ||
       !(v_is_ptr(cls) && v_ptr(cls)->tt == T_TYPE))
     pyl_error(vm, EXC_RUNTIME, "GeneratorExit class missing");
   return pyl_call(vm, cls, nullptr, 0);
@@ -2294,21 +2276,21 @@ static Value make_genexit(VM& vm) {
 static bool exc_is_genexit(VM& vm, Value exc) {
   if (!(v_is_ptr(exc) && v_ptr(exc)->tt == T_INSTANCE)) return false;
   Value cls;
-  if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, "GeneratorExit"), &cls)) return false;
+  if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "GeneratorExit"), &cls)) return false;
   Instance* in = (Instance*)v_ptr(exc);
   for (uint32_t i = 0; i < in->type->nmro; i++)
     if (in->type->mro[i] == (Type*)v_ptr(cls)) return true;
   return false;
 }
 // dict 视图 isdisjoint：物化为 set 后判交集空（keys/items；values 视图无此方法——CPython 同为 AttributeError）
-static Value m_dv_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_dv_isdisjoint(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 2) pyl_error(vm, EXC_TYPE, "isdisjoint() takes exactly one argument");
   DictView* v = (DictView*)v_ptr(MSELF);
   if (v->kind == 1)
     pyl_error(vm, EXC_ATTRIBUTE, "'dict_values' object has no attribute 'isdisjoint'");
   RootScope scope(vm);
   scope.pin(v_ptrv(v));
-  Set* s = pyl_dictview_as_set(vm, v);   // 物化（返回前挂根，pyl.h 契约）
+  Set* s = pyl_dictview_as_set(vm, ::pyl::root_arg(vm, v));   // 物化（返回前挂根，pyl.h 契约）
   // set 可搬：后面的 getiter/contains 都跑用户代码；sv 必须是槽真相而不是裸 Value 快照
   RootScope::Slot sv = scope.slot(v_ptrv(s));
   bool dis = true;
@@ -2322,7 +2304,7 @@ static Value m_dv_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return dis ? VAL_TRUE : VAL_FALSE;
 }
 
-static Value m_gen_send(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_gen_send(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (!(v_is_ptr(MSELF) && v_ptr(MSELF)->tt == T_COROUTINE))
     pyl_error(vm, EXC_TYPE, "send: expected generator");
   Coroutine* co = (Coroutine*)v_ptr(MSELF);
@@ -2359,7 +2341,7 @@ void pyl_gen_close_for_gc(VM& vm, Coroutine* co) {
   }
 }
 
-static Value m_gen_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_gen_close(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (!(v_is_ptr(MSELF) && v_ptr(MSELF)->tt == T_COROUTINE))
     pyl_error(vm, EXC_TYPE, "close: expected generator");
   Coroutine* co = (Coroutine*)v_ptr(MSELF);
@@ -2385,7 +2367,7 @@ static Value m_gen_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return VAL_NONE;
 }
-static Value m_gen_throw(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_gen_throw(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "throw");
   if (!(v_is_ptr(MSELF) && v_ptr(MSELF)->tt == T_COROUTINE))
     pyl_error(vm, EXC_TYPE, "throw: expected generator");
@@ -2418,7 +2400,7 @@ static Coroutine* as_asyncgen(VM& vm, Value self, const char* who) {
 }
 static Value agen_call_helper(VM& vm, const char* name, Value* args, int nargs) {
   Value fn;
-  if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, name), &fn) ||
+  if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, name), &fn) ||
       !(v_is_ptr(fn) && v_ptr(fn)->tt == T_FUNCTION))
     pyl_error(vm, EXC_RUNTIME, "async generator helper missing: %s", name);
   LocalPin lpf(vm, fn);
@@ -2442,19 +2424,19 @@ static bool agen_is_exc_class(VM& vm, Value v) {
     if (t->mro[i] == base) return true;
   return false;
 }
-static Value m_agen_aiter(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_agen_aiter(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base;
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "__aiter__() takes no arguments");
   Coroutine* co = as_asyncgen(vm, MSELF, "__aiter__");
   return v_ptrv(co);
 }
-static Value m_agen_anext(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_agen_anext(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "__anext__() takes no arguments");
   Coroutine* co = as_asyncgen(vm, MSELF, "__anext__");
   Value args[2] = {v_ptrv(co), VAL_NONE};
   return agen_call_helper(vm, "__agen_send_pump", args, 2);
 }
-static Value m_agen_asend(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_agen_asend(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "asend");
   Coroutine* co = as_asyncgen(vm, MSELF, "asend");
   Value v = MARG(1);
@@ -2464,7 +2446,7 @@ static Value m_agen_asend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value args[2] = {v_ptrv(co), lpv.get()};
   return agen_call_helper(vm, "__agen_send_pump", args, 2);
 }
-static Value m_agen_athrow(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_agen_athrow(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "athrow");
   Coroutine* co = as_asyncgen(vm, MSELF, "athrow");
   Value typ = MARG(1);
@@ -2491,7 +2473,7 @@ static Value m_agen_athrow(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value args[2] = {v_ptrv(co), lpe.get()};
   return agen_call_helper(vm, "__agen_athrow_pump", args, 2);
 }
-static Value m_agen_aclose(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_agen_aclose(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "aclose() takes no arguments");
   Coroutine* co = as_asyncgen(vm, MSELF, "aclose");
   Value args[1] = {v_ptrv(co)};
@@ -2508,34 +2490,34 @@ static void set_check_mutable(VM& vm, Set* s, const char* who) {
   if (s->frozen)
     pyl_error(vm, EXC_ATTRIBUTE, "'frozenset' object has no attribute '%s'", who);
 }
-static Value m_set_add(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_set_add(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "add");
   (void)nargs;
   Set* s = as_set(vm, MSELF, "add");
   set_check_mutable(vm, s, "add");
-  set_add(vm, s, MARG(1));
+  set_add(vm, ::pyl::root_arg(vm, s), MARG(1));
   return VAL_NONE;
 }
-static Value m_set_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_set_remove(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "remove");
   (void)nargs;
   Set* s = as_set(vm, MSELF, "remove");
   set_check_mutable(vm, s, "remove");
-  if (!dict_del(vm, s->items, MARG(1))) {
+  if (!dict_del(vm, ::pyl::root_arg(vm, s->items), MARG(1))) {
     Str* r = pyl_repr(vm, MARG(1));
     pyl_error(vm, EXC_KEY, "%s", r->data);
   }
   return VAL_NONE;
 }
-static Value m_set_discard(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_set_discard(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "discard");
   (void)nargs;
   Set* s = as_set(vm, MSELF, "discard");
   set_check_mutable(vm, s, "discard");
-  dict_del(vm, s->items, MARG(1));
+  dict_del(vm, ::pyl::root_arg(vm, s->items), MARG(1));
   return VAL_NONE;
 }
-static Value m_set_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_set_pop(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   Set* s = as_set(vm, MSELF, "pop");
   set_check_mutable(vm, s, "pop");
@@ -2545,20 +2527,20 @@ static Value m_set_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
     Value k = it->entries[i].k;
     if (k == VAL_UNDEF) continue;
     // 按下标删，不重入（同 m_dict_pop）
-    dict_del_at(vm, it, i);
+    dict_del_at(vm, ::pyl::root_arg(vm, it), i);
     return k;
   }
   pyl_error(vm, EXC_KEY, "'pop from an empty set'");
 }
-static Value m_set_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_set_clear(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   Set* s = as_set(vm, MSELF, "clear");
   set_check_mutable(vm, s, "clear");
-  dict_clear(vm, s->items);
+  dict_clear(vm, ::pyl::root_arg(vm, s->items));
   return VAL_NONE;
 }
 static Set* set_copy_of(VM& vm, Value sv);  // 定义在"产新集合族"段
-static Value m_set_copy(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_set_copy(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   Value sv = MSELF;
   return v_ptrv(set_copy_of(vm, sv));
@@ -2573,7 +2555,7 @@ static void set_absorb(VM& vm, Value sv, Value itv) {
   Value out;
   while (true) {
     if (!ig.next(&out)) break;
-    dict_set(vm, ((Set*)v_ptr(sv))->items, out, VAL_NONE);  // 目标可能被上一轮搬迁：每轮重取
+    dict_set(vm, ::pyl::root_arg(vm, ((Set*)v_ptr(sv))->items), out, VAL_NONE);  // 目标可能被上一轮搬迁：每轮重取
   }
 }
 // 非 set 参数物化为临时集合（交集/差集/比较族接受任意可迭代，CPython 语义）。
@@ -2583,7 +2565,7 @@ static Value coerce_setarg(VM& vm, Value v) {
   set_absorb(vm, v_ptrv(t.get()), v);
   return v_ptrv(t.get());
 }
-static Value m_set_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_set_update(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MoveFreeze mf(vm);
   CxxGuard<MoveFreeze> gmf(vm, &mf);
   Value sv = MSELF;
@@ -2607,13 +2589,13 @@ static void set_drop_update(VM& vm, Value sv, Value arg, bool drop_if_in_o) {
     if (k == VAL_UNDEF) continue;
     // 钉住 k 再查 o：dict_get 跑键的 __hash__ / __eq__，用户代码期间 s 可能被清空，之后 list_push 进 drop 的就是已释放的键
     PinGuard pk(vm, k);
-    if (dict_get(vm, ((Set*)v_ptr(ov))->items, k, &vo) == drop_if_in_o)
+    if (dict_get(vm, ::pyl::root_arg(vm, ((Set*)v_ptr(ov))->items), k, &vo) == drop_if_in_o)
       list_push(vm, drop, pk.get());
   }
   for (uint32_t i = 0; i < drop->size; i++)
-    dict_del(vm, ((Set*)v_ptr(sv))->items, drop->items[i]);
+    dict_del(vm, ::pyl::root_arg(vm, ((Set*)v_ptr(sv))->items), drop->items[i]);
 }
-static Value m_set_intersection_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_set_intersection_update(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MoveFreeze mf(vm);
   CxxGuard<MoveFreeze> gmf(vm, &mf);
   Value sv = MSELF;
@@ -2622,7 +2604,7 @@ static Value m_set_intersection_update(VM& vm, uint32_t args_base, int nargs, Di
   for (int a = 1; a < nargs; a++) set_drop_update(vm, sv, ARG(a), false);
   return VAL_NONE;
 }
-static Value m_set_difference_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_set_difference_update(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MoveFreeze mf(vm);
   CxxGuard<MoveFreeze> gmf(vm, &mf);
   Value sv = MSELF;
@@ -2631,7 +2613,7 @@ static Value m_set_difference_update(VM& vm, uint32_t args_base, int nargs, Dict
   for (int a = 1; a < nargs; a++) set_drop_update(vm, sv, ARG(a), true);
   return VAL_NONE;
 }
-static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "symdiff_update");
   MoveFreeze mf(vm);
   CxxGuard<MoveFreeze> gmf(vm, &mf);
@@ -2649,19 +2631,19 @@ static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Dict*) 
     Value k = s->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
     PinGuard pk(vm, k);  // 钉住 k 再查 o（同 intersection_update）
-    if (dict_get(vm, ((Set*)v_ptr(ov))->items, k, &vo)) list_push(vm, drop, pk.get());
+    if (dict_get(vm, ::pyl::root_arg(vm, ((Set*)v_ptr(ov))->items), k, &vo)) list_push(vm, drop, pk.get());
   }
   for (uint32_t i = 0; i < ((Set*)v_ptr(ov))->items->esize; i++) {
     Set* o = (Set*)v_ptr(ov);
     Value k = o->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
     PinGuard pk(vm, k);
-    if (!dict_get(vm, ((Set*)v_ptr(sv))->items, k, &vo)) list_push(vm, add, pk.get());
+    if (!dict_get(vm, ::pyl::root_arg(vm, ((Set*)v_ptr(sv))->items), k, &vo)) list_push(vm, add, pk.get());
   }
   for (uint32_t i = 0; i < drop->size; i++)
-    dict_del(vm, ((Set*)v_ptr(sv))->items, drop->items[i]);
+    dict_del(vm, ::pyl::root_arg(vm, ((Set*)v_ptr(sv))->items), drop->items[i]);
   for (uint32_t i = 0; i < add->size; i++)
-    dict_set(vm, ((Set*)v_ptr(sv))->items, add->items[i], VAL_NONE);
+    dict_set(vm, ::pyl::root_arg(vm, ((Set*)v_ptr(sv))->items), add->items[i], VAL_NONE);
   return VAL_NONE;
 }
 // 产新集合族（frozen 随 receiver）
@@ -2675,18 +2657,18 @@ static Set* set_copy_of(VM& vm, Value sv) {
     Value k = s->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
     PinGuard pk(vm, k);
-    dict_set(vm, out->items, k, VAL_NONE);
+    dict_set(vm, ::pyl::root_arg(vm, out->items), k, VAL_NONE);
   }
   return out;
 }
-static Value m_set_union(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_set_union(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   Value sv = MSELF;
   LocalPin lps(vm, sv);
   Rooted<Set*> acc(vm, set_copy_of(vm, sv));
   for (int a = 1; a < nargs; a++) set_absorb(vm, v_ptrv(acc.get()), ARG(a));
   return v_ptrv(acc.get());
 }
-static Value m_set_intersection(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_set_intersection(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   Value sv = MSELF;
   LocalPin lps(vm, sv);
   Rooted<Set*> racc(vm, set_copy_of(vm, sv));  // L3：acc 跨轮持续挂根（rebind 换持旧值交 GC）
@@ -2700,14 +2682,14 @@ static Value m_set_intersection(VM& vm, uint32_t args_base, int nargs, Dict*) {
       Value k = accp->items->entries[i].k;
       if (k == VAL_UNDEF) continue;
       PinGuard pk(vm, k);  // 钉住 k 跨 dict_get + dict_set（两者的 __hash__ / __eq__ 都可能改 acc）
-      if (dict_get(vm, ((Set*)v_ptr(ov))->items, k, &vo))
-        dict_set(vm, rna->items, pk.get(), VAL_NONE);
+      if (dict_get(vm, ::pyl::root_arg(vm, ((Set*)v_ptr(ov))->items), k, &vo))
+        dict_set(vm, ::pyl::root_arg(vm, rna->items), pk.get(), VAL_NONE);
     }
     racc.rebind(rna.get());  // 换持后 na 由 racc 护（旧 acc 交 GC）
   }
   return v_ptrv(racc.get());
 }
-static Value m_set_difference(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_set_difference(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   Value sv = MSELF;
   LocalPin lps(vm, sv);
   Rooted<Set*> drops(vm, pyl_new_set(vm, false));  // L3：构造窗挂根
@@ -2719,7 +2701,7 @@ static Value m_set_difference(VM& vm, uint32_t args_base, int nargs, Dict*) {
       Value k = o->items->entries[i].k;
       if (k == VAL_UNDEF) continue;
       PinGuard pk(vm, k);  // 同 m_set_copy
-      dict_set(vm, drops->items, k, VAL_NONE);
+      dict_set(vm, ::pyl::root_arg(vm, drops->items), k, VAL_NONE);
     }
   }
   Value vo;
@@ -2729,11 +2711,11 @@ static Value m_set_difference(VM& vm, uint32_t args_base, int nargs, Dict*) {
     Value k = s->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
     PinGuard pk(vm, k);  // 钉住 k 跨 dict_get + dict_set
-    if (!dict_get(vm, drops->items, k, &vo)) dict_set(vm, out->items, pk.get(), VAL_NONE);
+    if (!dict_get(vm, ::pyl::root_arg(vm, drops->items), k, &vo)) dict_set(vm, ::pyl::root_arg(vm, out->items), pk.get(), VAL_NONE);
   }
   return v_ptrv(out.get());
 }
-static Value m_set_symdiff(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_set_symdiff(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "symdiff");
   (void)nargs;
   Value sv = MSELF;
@@ -2757,11 +2739,11 @@ static bool set_all_in(VM& vm, Value av, Value bv, bool want_in) {
     Value k = a->items->entries[i].k;
     if (k == VAL_UNDEF) continue;
     scope.set(pk, k);
-    if (dict_get(vm, b->items, k, &vo) != want_in) return false;
+    if (dict_get(vm, ::pyl::root_arg(vm, b->items), k, &vo) != want_in) return false;
   }
   return true;
 }
-static Value m_set_issubset(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_set_issubset(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "issubset");
   (void)nargs;
   Value sv = MSELF;
@@ -2770,7 +2752,7 @@ static Value m_set_issubset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   LocalPin lpo(vm, ov);
   return set_all_in(vm, sv, ov, true) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_set_issuperset(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_set_issuperset(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "issuperset");
   (void)nargs;
   Value sv = MSELF;
@@ -2779,7 +2761,7 @@ static Value m_set_issuperset(VM& vm, uint32_t args_base, int nargs, Dict*) {
   LocalPin lpo(vm, ov);
   return set_all_in(vm, ov, sv, true) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_set_isdisjoint(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_set_isdisjoint(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "isdisjoint");
   (void)nargs;
   Value sv = MSELF;
@@ -2816,7 +2798,7 @@ static size_t file_write_checked(VM& vm, FILE* fp, const void* p, size_t n) {
   }
   return w;
 }
-static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   File* f = as_file(vm, MSELF);
   file_check_readable(vm, f);
   int64_t n = -1;
@@ -2863,7 +2845,7 @@ static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(sb.finish(vm, false));
 }
-static Value m_file_readline(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_readline(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_readable(vm, f);
@@ -2874,7 +2856,7 @@ static Value m_file_readline(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return line;
 }
-static Value m_file_readlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_readlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_readable(vm, f);
@@ -2892,7 +2874,7 @@ static void file_rbuf_sync(File* f, FILE* fp) {
   f->rbuf_len = f->rbuf_pos = 0;
   (void)file_seek64(fp, -pending, SEEK_CUR);
 }
-static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "write");
   (void)nargs;
   File* f = as_file(vm, MSELF);
@@ -2926,7 +2908,7 @@ static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
   size_t w = file_write_checked(vm, fp, s->data, s->len);
   return pyl_int(vm, (int64_t)w);
 }
-static Value m_file_writelines(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_writelines(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "writelines");
   (void)nargs;
   File* f = as_file(vm, MSELF);
@@ -2956,7 +2938,7 @@ static Value m_file_writelines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return VAL_NONE;
 }
-static Value m_file_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_close(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   if (f->std) return VAL_NONE;
@@ -2967,7 +2949,7 @@ static Value m_file_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return VAL_NONE;
 }
-static Value m_file_flush(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_flush(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
@@ -2993,7 +2975,7 @@ static int64_t file_tell64(FILE* fp) {
   return (int64_t)ftello(fp);
 #endif
 }
-static Value m_file_seek(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_seek(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "seek");
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
@@ -3012,7 +2994,7 @@ static Value m_file_seek(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_os_error(vm, errno);
   return pyl_int(vm, file_tell64(fp));
 }
-static Value m_file_tell(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_tell(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
@@ -3021,18 +3003,18 @@ static Value m_file_tell(VM& vm, uint32_t args_base, int nargs, Dict*) {
                         ? (int64_t)(f->rbuf_len - f->rbuf_pos) : 0;
   return pyl_int(vm, file_tell64(file_stream(vm, f)) - pending);
 }
-static Value m_file_enter(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_enter(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   return MSELF;
 }
-static Value m_file_exit(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  return m_file_close(vm, args_base, nargs, nullptr);
+static Value m_file_exit(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
+  return m_file_close(vm, args_base, nargs, Handle<Dict>());
 }
 
 // ---------------- v0.12：IOBase 方法补全 ----
-static Value m_file_fileno(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_fileno(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
@@ -3040,32 +3022,32 @@ static Value m_file_fileno(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!s) pyl_error(vm, EXC_IO, "fileno: no underlying stream");
   return pyl_int(vm, (int64_t)_fileno(s));
 }
-static Value m_file_readable(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_readable(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   return file_is_readable(f) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_file_writable(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_writable(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   return f->writable ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_file_seekable(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_seekable(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   return (f->fp != nullptr) ? VAL_TRUE : VAL_FALSE;  // std 流（fp 恒空）不可 seek
 }
-static Value m_file_isatty(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_isatty(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   FILE* s = file_stream(vm, f);
   return (s && _isatty(_fileno(s))) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_file_truncate(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_file_truncate(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   File* f = as_file(vm, MSELF);
   file_check_open(vm, f);
   if (!f->writable) pyl_error(vm, EXC_IO, "truncate: file not writable");
@@ -3089,13 +3071,10 @@ static Value m_file_truncate(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // ---------------- bytes / bytearray ----
 // encode/decode 公共取参：encoding/errors 位置 + kw 双通道。输出 Value（调用方须挂根跨编码/解码）。
-void codec_args(VM& vm, uint32_t args_base, int nargs, Dict* kw,
+void codec_args(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
                 Str* self_name, Value* enc, Value* errs) {
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   Value encv = v_ptrv(pyl_str_c(vm, "utf-8"));
   Value errsv = v_ptrv(pyl_str_c(vm, "strict"));
   PinGuard penc(vm, encv), perrs(vm, errsv);
@@ -3113,12 +3092,12 @@ void codec_args(VM& vm, uint32_t args_base, int nargs, Dict* kw,
     perrs.rebind(v);
   }
   if (KW()) {
-    if (dict_get_str(vm, KW(), pyl_str_c(vm, "encoding"), &v) && !v_is_none(v)) {
+    if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "encoding"), &v) && !v_is_none(v)) {
       if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "%s() encoding must be str", self_name->data);
       penc.rebind(v);
     }
-    if (dict_get_str(vm, KW(), pyl_str_c(vm, "errors"), &v) && !v_is_none(v)) {
+    if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "errors"), &v) && !v_is_none(v)) {
       if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "%s() errors must be str", self_name->data);
       perrs.rebind(v);
@@ -3127,7 +3106,7 @@ void codec_args(VM& vm, uint32_t args_base, int nargs, Dict* kw,
   *enc = penc.get();
   *errs = perrs.get();
 }
-static Value m_str_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_encode(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   Value encv, errsv;
   codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "encode"), &encv, &errsv);
   PinGuard penc(vm, encv), perrs(vm, errsv);
@@ -3135,7 +3114,7 @@ static Value m_str_encode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return v_ptrv(pyl_codec_encode(vm, as_str(vm, self, "encode"),
                                  (Str*)v_ptr(penc.get()), (Str*)v_ptr(perrs.get())));
 }
-static Value m_bl_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_bl_decode(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   Value encv, errsv;
   codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "decode"), &encv, &errsv);
   PinGuard penc(vm, encv), perrs(vm, errsv);
@@ -3143,7 +3122,7 @@ static Value m_bl_decode(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return v_ptrv(pyl_codec_decode(vm, v_bl_data(self), v_bl_len(self),
                                  (Str*)v_ptr(penc.get()), (Str*)v_ptr(perrs.get())));
 }
-static Value m_bl_hex(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bl_hex(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   Value self = MSELF;
   const char* H = PYL_HEX_LC;
@@ -3184,7 +3163,7 @@ static int64_t bl_find_impl(Value self, const uint8_t* nd, uint32_t nlen,
                                   rev ? strfind::FAST_RSEARCH : strfind::FAST_SEARCH);
   return r < 0 ? -1 : r + st;
 }
-static Value m_bl_find(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bl_find(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "find");
   Value self = MSELF;
   uint8_t one; const uint8_t* nd; uint32_t nlen;
@@ -3193,7 +3172,7 @@ static Value m_bl_find(VM& vm, uint32_t args_base, int nargs, Dict*) {
   find_window_args(vm, args_base, nargs, (int64_t)v_bl_len(self), "find", &st, &en);
   return pyl_int(vm, bl_find_impl(self, nd, nlen, st, en, false));
 }
-static Value m_bl_rfind(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bl_rfind(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "rfind");
   Value self = MSELF;
   uint8_t one; const uint8_t* nd; uint32_t nlen;
@@ -3202,17 +3181,17 @@ static Value m_bl_rfind(VM& vm, uint32_t args_base, int nargs, Dict*) {
   find_window_args(vm, args_base, nargs, (int64_t)v_bl_len(self), "rfind", &st, &en);
   return pyl_int(vm, bl_find_impl(self, nd, nlen, st, en, true));
 }
-static Value m_bl_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  Value r = m_bl_find(vm, args_base, nargs, nullptr);
+static Value m_bl_index(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
+  Value r = m_bl_find(vm, args_base, nargs, Handle<Dict>());
   if (v_int(r) < 0) pyl_error(vm, EXC_VALUE, "substring not found");
   return r;
 }
-static Value m_bl_rindex(VM& vm, uint32_t args_base, int nargs, Dict*) {
-  Value r = m_bl_rfind(vm, args_base, nargs, nullptr);
+static Value m_bl_rindex(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
+  Value r = m_bl_rfind(vm, args_base, nargs, Handle<Dict>());
   if (v_int(r) < 0) pyl_error(vm, EXC_VALUE, "substring not found");
   return r;
 }
-static Value m_bl_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bl_count(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "count");
   Value self = MSELF;
   uint8_t one; const uint8_t* nd; uint32_t nlen;
@@ -3240,7 +3219,7 @@ static void bl_push(VM& vm, ByteArray* b, Value v) {
   if (n) memcpy(b->data + b->size, v_bl_data(v), n);
   b->size += n;
 }
-static Value m_bl_upper(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bl_upper(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base; (void)nargs;
   Value self = MSELF;
   ByteArray* b = pyl_new_bytearray(vm, v_bl_data(self), v_bl_len(self));
@@ -3249,7 +3228,7 @@ static Value m_bl_upper(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(b);
   return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
 }
-static Value m_bl_lower(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bl_lower(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base; (void)nargs;
   Value self = MSELF;
   ByteArray* b = pyl_new_bytearray(vm, v_bl_data(self), v_bl_len(self));
@@ -3258,7 +3237,7 @@ static Value m_bl_lower(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(b);
   return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
 }
-static Value m_bl_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bl_replace(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(2, "replace");
   Value self = MSELF;
   uint8_t o1, n1; const uint8_t* od; const uint8_t* nd; uint32_t olen, nlen;
@@ -3310,7 +3289,7 @@ static Value m_bl_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(b);
   return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
 }
-static Value m_bl_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bl_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "join");
   (void)nargs;
   Value self = MSELF;
@@ -3382,13 +3361,13 @@ static Value bl_startswith_impl(VM& vm, uint32_t args_base, int nargs, bool fron
               who, pyl_type_name(vm, a));
   return bl_prefix_match(self, a, front, st, en) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_bl_startswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bl_startswith(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   return bl_startswith_impl(vm, args_base, nargs, true);
 }
-static Value m_bl_endswith(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bl_endswith(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   return bl_startswith_impl(vm, args_base, nargs, false);
 }
-static Value m_bl_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bl_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   Value self = MSELF;
   LocalPin lpself(vm, self);  // bytearray 可搬：__bool__ 里可能被搬走（不只是缓冲搬迁）
   // 先求 keep：__bool__ 是脚本，可能 extend/缩容同一 bytearray 使缓冲搬迁；
@@ -3423,7 +3402,7 @@ static Value m_bl_splitlines(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(out);
 }
 
-static Value m_bl_split(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bl_split(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   Value self = MSELF;
   LocalPin lpself(vm, self);  // bytearray 可搬：arg_maxsplit 的 __index__ 可搬走接收者
   int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
@@ -3528,7 +3507,7 @@ static void fromhex_arg(VM& vm, Value v, const uint8_t** p, uint32_t* n, Value* 
             pyl_type_name(vm, v));
 }
 // bytes.fromhex('6162') → b'ab'（注册进 bytes 类型 dict——类方法形态）
-static Value m_bytes_fromhex(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bytes_fromhex(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "fromhex() takes exactly one argument");
   const uint8_t* p = nullptr;
   uint32_t n = 0;
@@ -3540,7 +3519,7 @@ static Value m_bytes_fromhex(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
 }
 // bytearray.fromhex('6162') → bytearray(b'ab')（Phase A 内建字节原语）
-static Value m_bytearray_fromhex(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_bytearray_fromhex(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "fromhex() takes exactly one argument");
   const uint8_t* p = nullptr;
   uint32_t n = 0;
@@ -3561,7 +3540,7 @@ static bool int_byteorder_little(VM& vm, Value v, const char* who) {
   if (s->len == 3 && memcmp(s->data, "big", 3) == 0) return false;
   pyl_error(vm, EXC_VALUE, "byteorder must be either 'little' or 'big'");
 }
-static Value m_int_bit_length(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_int_bit_length(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base;
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "bit_length() takes no arguments (%d given)", nargs - 1);
   Value self = MSELF;
@@ -3604,27 +3583,24 @@ static Value m_int_bit_length(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_int(vm, bits);
 }
 // int.to_bytes(length=1, byteorder='big', *, signed=False)
-static Value m_int_to_bytes(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_int_to_bytes(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "to_bytes() takes at most 3 arguments (%d given)", nargs - 1);
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   Value lengthv = VAL_UNDEF, byteorderv = VAL_UNDEF, signedv = VAL_UNDEF, kv;
   LocalPin lplen(vm, lengthv), lpbo(vm, byteorderv), lpsign(vm, signedv);
   if (nargs >= 2) lengthv = ARG(1);
   if (nargs >= 3) byteorderv = ARG(2);
   if (KW()) {
-    if (dict_get_str(vm, KW(), pyl_str_c(vm, "length"), &kv)) {
+    if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "length"), &kv)) {
       if (lengthv != VAL_UNDEF) pyl_error(vm, EXC_TYPE, "to_bytes() got multiple values for argument 'length'");
       lengthv = kv;
     }
-    if (dict_get_str(vm, KW(), pyl_str_c(vm, "byteorder"), &kv)) {
+    if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "byteorder"), &kv)) {
       if (byteorderv != VAL_UNDEF) pyl_error(vm, EXC_TYPE, "to_bytes() got multiple values for argument 'byteorder'");
       byteorderv = kv;
     }
-    if (dict_get_str(vm, KW(), pyl_str_c(vm, "signed"), &kv)) signedv = kv;
+    if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "signed"), &kv)) signedv = kv;
   }
   int64_t length = 1;
   if (lengthv != VAL_UNDEF) {
@@ -3676,23 +3652,20 @@ static Value m_int_to_bytes(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return v_ptrv(out);
 }
 // int.from_bytes(bytes, byteorder='big', *, signed=False)（W_CLASSMETHOD：ARG(0)=cls）
-static Value m_int_from_bytes(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_int_from_bytes(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "from_bytes() missing required argument 'bytes' (pos 1)");
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "from_bytes() takes at most 2 arguments (%d given)", nargs - 1);
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   Value datav = ARG(1), byteorderv = VAL_UNDEF, signedv = VAL_UNDEF, kv;
   LocalPin lpdata(vm, datav), lpbo(vm, byteorderv), lpsign(vm, signedv);
   if (nargs >= 3) byteorderv = ARG(2);
   if (KW()) {
-    if (dict_get_str(vm, KW(), pyl_str_c(vm, "byteorder"), &kv)) {
+    if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "byteorder"), &kv)) {
       if (byteorderv != VAL_UNDEF) pyl_error(vm, EXC_TYPE, "from_bytes() got multiple values for argument 'byteorder'");
       byteorderv = kv;
     }
-    if (dict_get_str(vm, KW(), pyl_str_c(vm, "signed"), &kv)) signedv = kv;
+    if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "signed"), &kv)) signedv = kv;
   }
   bool little = byteorderv != VAL_UNDEF ? int_byteorder_little(vm, byteorderv, "from_bytes") : false;
   bool signed_ = signedv != VAL_UNDEF && v_truthy_raw(signedv);
@@ -3748,7 +3721,7 @@ static Value m_int_from_bytes(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   return r;
 }
-static Value m_ba_append(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ba_append(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "append");
   (void)nargs;  // 绑定方法：self=ARG(0)、值=ARG(1)（按索引取参，同 zfill 约定）
   PinGuard pb(vm, MSELF);  // bytearray 可搬：__index__/v_as_int64 可跑用户代码
@@ -3760,7 +3733,7 @@ static Value m_ba_append(VM& vm, uint32_t args_base, int nargs, Dict*) {
   bytearray_push(vm, (ByteArray*)v_ptr(pb.get()), (uint8_t)v);
   return VAL_NONE;
 }
-static Value m_ba_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ba_extend(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "extend");
   (void)nargs;
   ByteArray* b = (ByteArray*)v_ptr(MSELF);
@@ -3887,7 +3860,7 @@ static Value payload_new(VM& vm, const SlotDesc* sd, uint32_t args_base, int nar
 }
 
 // __init__(self, *args, **kw)
-static Value payload_init_fill(VM& vm, const SlotDesc* sd, uint32_t args_base, int nargs, Dict* kw) {
+static Value payload_init_fill(VM& vm, const SlotDesc* sd, uint32_t args_base, int nargs, Handle<Dict> kw) {
   Value p = payload_self(vm, ARG(0), sd->kind, "__init__");
   if (nargs == 1 && !kw) return VAL_NONE;
   PinGuard pp(vm, p);
@@ -3901,7 +3874,7 @@ static Value payload_init_fill(VM& vm, const SlotDesc* sd, uint32_t args_base, i
       Value k = src->entries[i].k, v = src->entries[i].v;
       PinGuard pk(vm, k);  // 只作 dict_set 调用窗的存活根：同行实参，调用后不再读
       PinGuard pv(vm, v);
-      dict_set(vm, (Dict*)v_ptr(pp.get()), k, v);
+      dict_set(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(pp.get())), k, v);
     }
   } else if (sd->kind == PK_LIST) {
     for (uint32_t i = 0; i < ((List*)v_ptr(pt.get()))->size; i++) {  // list_push 不重入；每轮重取仅防缓冲扩容期外部搬迁
@@ -3914,13 +3887,13 @@ static Value payload_init_fill(VM& vm, const SlotDesc* sd, uint32_t args_base, i
       if (src->items->entries[i].k == VAL_UNDEF) continue;
       Value k = src->items->entries[i].k;
       PinGuard pk(vm, k);
-      set_add(vm, (Set*)v_ptr(pp.get()), k);
+      set_add(vm, ::pyl::root_arg(vm, (Set*)v_ptr(pp.get())), k);
     }
   }
   return VAL_NONE;
 }
 
-static Value slot_forward(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value slot_forward(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   Value cv = vm.co->stack[args_base - 1];  // 被调槽（调用约定）
   if (!v_is_ptr(cv) || v_ptr(cv)->tt != T_NATIVE || ((Native*)v_ptr(cv))->fn != slot_forward)
     pyl_error(vm, EXC_RUNTIME, "internal: slot forwarder called without itself in the callee slot");
@@ -3997,7 +3970,7 @@ static Value slot_forward(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 
 // 方法表方法的蹦床（类字典里的 append / get / …）：self 换成载荷后转调真身（按名从方法表取）。
-static Value method_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value method_trampoline(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   Value cv = vm.co->stack[args_base - 1];  // 被调槽（调用约定）
   if (!v_is_ptr(cv) || v_ptr(cv)->tt != T_NATIVE || ((Native*)v_ptr(cv))->fn != method_trampoline)
     pyl_error(vm, EXC_RUNTIME, "internal: method trampoline called without itself in the callee slot");
@@ -4009,7 +3982,7 @@ static Value method_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) 
   Value self = ARG(0);
   Value p = payload_self(vm, self, kind, nm);
   Value mv = VAL_UNDEF;
-  if (!dict_get_str(vm, vm.method_tables[kind], n->name, &mv) || !v_is_ptr(mv) ||
+  if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.method_tables[kind]), n->name, &mv) || !v_is_ptr(mv) ||
       v_ptr(mv)->tt != T_NATIVE)
     pyl_error(vm, EXC_TYPE, "descriptor '%s' of '%s' object is not bound", nm, payload_owner(vm, kind));
   PinGuard pi(vm, self);
@@ -4019,7 +3992,7 @@ static Value method_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) 
 
 // slice.indices(length) → (start, stop, step)：钳位规约复用 object.cpp slice_bounds（Unpack+Adjust 等价）；
 // length 须非负 int（None/float/BigInt 拒收——CPython 文案同源，BigInt 为文档化偏差）
-static Value m_slice_indices(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_slice_indices(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 2)
     pyl_error(vm, EXC_TYPE, "slice.indices() takes exactly one argument (%d given)",
               nargs < 1 ? 0 : nargs - 1);
@@ -4033,11 +4006,11 @@ static Value m_slice_indices(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, MARG(1)));
   if (len < 0)
     pyl_error(vm, EXC_VALUE, "length should not be negative");
-  return pyl_slice_indices(vm, (Slice*)v_ptr(MSELF), len);
+  return pyl_slice_indices(vm, ::pyl::root_arg(vm, (Slice*)v_ptr(MSELF)), len);
 }
 
 // dict.fromkeys(iterable, value=None)：类方法（挂类字典的 classmethod 包装）
-static Value m_dict_fromkeys(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_dict_fromkeys(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 2)
     pyl_error(vm, EXC_TYPE, "fromkeys expected at least 1 argument, got %d", nargs - 1 < 0 ? 0 : nargs - 1);
   Value fill = nargs >= 3 ? ARG(2) : VAL_NONE;
@@ -4050,7 +4023,7 @@ static Value m_dict_fromkeys(VM& vm, uint32_t args_base, int nargs, Dict*) {
   while (true) {
     if (!ig.next(&k)) break;
     PinGuard pk(vm, k);
-    if (is_base) dict_set(vm, (Dict*)v_ptr(obj), pk.get(), pf.get());
+    if (is_base) dict_set(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(obj)), pk.get(), pf.get());
     else pyl_setitem(vm, obj, pk.get(), pf.get());
   }
   return obj;
@@ -4155,7 +4128,7 @@ static void rt_register_payload_types(VM& vm) {
       SLOT(PK_FLOAT, FW_ARITH, OP_MOD, "__mod__"), SLOT(PK_FLOAT, FW_RARITH, OP_MOD, "__rmod__"),
       SLOT(PK_FLOAT, FW_ARITH, OP_POW, "__pow__"), SLOT(PK_FLOAT, FW_RARITH, OP_POW, "__rpow__")};
   for (const SlotDesc& sd : SLOTS)
-    pyl_reg_native(vm, vm.prim_types[sd.kind]->dict, sd.name, slot_forward, (void*)&sd);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, vm.prim_types[sd.kind]->dict), sd.name, slot_forward, (void*)&sd);
   // u32str 与 str 的 dunder 面保持一致（u32str 不可继承，只为 dir() 集合相等；
   // 槽位本身经 payload_self 也支持裸 u32str）
   static const SlotDesc U32_SLOTS[] = {
@@ -4169,12 +4142,12 @@ static void rt_register_payload_types(VM& vm) {
       SLOT(PK_U32STR, FW_ARITH, OP_ADD, "__add__"), SLOT(PK_U32STR, FW_RARITH, OP_ADD, "__radd__"),
       SLOT(PK_U32STR, FW_ARITH, OP_MUL, "__mul__"), SLOT(PK_U32STR, FW_RARITH, OP_MUL, "__rmul__")};
   for (const SlotDesc& sd : U32_SLOTS)
-    pyl_reg_native(vm, vm.prim_types[PK_U32STR]->dict, sd.name, slot_forward, (void*)&sd);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, vm.prim_types[PK_U32STR]->dict), sd.name, slot_forward, (void*)&sd);
 #undef SLOT
   // dict / list / set 不可哈希（CPython：类型上的 __hash__ 是 None）
   static const PrimKind NO_HASH[] = {PK_DICT, PK_LIST, PK_SET};
   for (PrimKind k : NO_HASH)
-    dict_set_str(vm, vm.prim_types[k]->dict, pyl_str_c(vm, "__hash__"), VAL_NONE);
+    dict_set_str(vm, ::pyl::root_arg(vm, vm.prim_types[k]->dict), pyl_str_c(vm, "__hash__"), VAL_NONE);
   // frozenset 的只读方法族 + __hash__（可哈希）——kind 复用 PK_SET（frozenset 与 set 同种类，但不可继承）
   static const SlotDesc FSET[] = {
       {FW_LEN, PK_SET, 0, "__len__"}, {FW_CONTAINS, PK_SET, 0, "__contains__"},
@@ -4187,7 +4160,7 @@ static void rt_register_payload_types(VM& vm) {
       {FW_ARITH, PK_SET, OP_SUB, "__sub__"}, {FW_RARITH, PK_SET, OP_SUB, "__rsub__"},
       {FW_ARITH, PK_SET, OP_BXOR, "__xor__"}, {FW_RARITH, PK_SET, OP_BXOR, "__rxor__"}};
   for (const SlotDesc& sd : FSET)
-    pyl_reg_native(vm, vm.frozenset_type->dict, sd.name, slot_forward, (void*)&sd);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, vm.frozenset_type->dict), sd.name, slot_forward, (void*)&sd);
   // 方法表里的每个方法一个蹦床
   static const PrimKind KINDS[] = {PK_DICT, PK_LIST, PK_TUPLE, PK_SET,
                                     PK_STR, PK_BYTES, PK_BYTEARRAY, PK_INT, PK_FLOAT};
@@ -4202,7 +4175,7 @@ static void rt_register_payload_types(VM& vm) {
       n->fn = method_trampoline;
       n->user = (void*)(uintptr_t)((uint8_t)k + 1);
       n->user_free = nullptr;
-      dict_set_str(vm, vm.prim_types[k]->dict, n->name, v_ptrv(n));
+      dict_set_str(vm, ::pyl::root_arg(vm, vm.prim_types[k]->dict), n->name, v_ptrv(n));
     }
   }
   {  // dict.fromkeys：类方法
@@ -4219,19 +4192,19 @@ static void rt_register_payload_types(VM& vm) {
     w->b = VAL_NONE;
     w->c = VAL_NONE;  // gc_alloc 不清零：四槽逐一写全（真类型化轮扩槽）
     w->d = VAL_NONE;
-    dict_set_str(vm, vm.prim_types[PK_DICT]->dict, n->name, v_ptrv(w));
+    dict_set_str(vm, ::pyl::root_arg(vm, vm.prim_types[PK_DICT]->dict), n->name, v_ptrv(w));
   }
 }
 
 // 扩展方法：文本的 UTF-8 字节数（len() 给码点数；str 内部即 UTF-8，故等于 s->len）
-static Value m_str_byte_len(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_byte_len(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_noargs(vm, args_base, nargs, kw, "byte_len");
   Str* s = as_str(vm, MSELF, "byte_len");
   return pyl_int(vm, (int64_t)s->len);
 }
 
 // 扩展方法：为该字符串启用码点位置侧表（引擎专有，显式 opt-in）
-static Value m_str_enable_side_table(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_str_enable_side_table(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base;
   if (nargs != 1)
     pyl_error(vm, EXC_TYPE, "_enable_side_table() takes no arguments (%d given)", nargs - 1);
@@ -4255,7 +4228,7 @@ static uint32_t str_maketrans_key_cp(VM& vm, Value k) {
   return (uint32_t)iv;
 }
 
-static Value m_str_maketrans(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_maketrans(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_no_kw(vm, kw, "maketrans");
   if (nargs < 1 || nargs > 3)
     pyl_error(vm, EXC_TYPE, "maketrans expected 1 to 3 arguments, got %d", nargs);
@@ -4279,7 +4252,7 @@ static Value m_str_maketrans(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       } else if (!v_is_int_kind(vm, vv)) {
         pyl_error(vm, EXC_TYPE, "character mapping must return integer, None or str");
       }
-      dict_set(vm, out, pyl_int(vm, (int64_t)cp), vv);
+      dict_set(vm, ::pyl::root_arg(vm, out), pyl_int(vm, (int64_t)cp), vv);
     }
     return v_ptrv(out.get());
   }
@@ -4303,7 +4276,7 @@ static Value m_str_maketrans(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (xc.size() != yc.size())
     pyl_error(vm, EXC_VALUE, "the first two maketrans arguments must have equal length");
   for (size_t i = 0; i < xc.size(); i++)
-    dict_set(vm, out, pyl_int(vm, (int64_t)xc[i]), pyl_int(vm, (int64_t)yc[i]));
+    dict_set(vm, ::pyl::root_arg(vm, out), pyl_int(vm, (int64_t)xc[i]), pyl_int(vm, (int64_t)yc[i]));
   if (nargs == 3) {
     Value zv = ARG(2);
     LocalPin pz(vm, zv);
@@ -4311,12 +4284,12 @@ static Value m_str_maketrans(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       pyl_error(vm, EXC_TYPE, "maketrans arguments must be str");
     std::vector<uint32_t> zc;
     decode_cps((Str*)v_ptr(pz.get()), zc);
-    for (uint32_t cp : zc) dict_set(vm, out, pyl_int(vm, (int64_t)cp), VAL_NONE);
+    for (uint32_t cp : zc) dict_set(vm, ::pyl::root_arg(vm, out), pyl_int(vm, (int64_t)cp), VAL_NONE);
   }
   return v_ptrv(out.get());
 }
 
-static Value m_str_translate(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_str_translate(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs != 2)
     pyl_error(vm, EXC_TYPE, "translate() takes exactly one argument (%d given)", nargs - 1);
   str_no_kw(vm, kw, "translate");
@@ -4335,7 +4308,7 @@ static Value m_str_translate(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     if (!adv) adv = 1;
     Dict* td = (Dict*)v_ptr(pt.get());
     Value tv = VAL_UNDEF;
-    bool found = dict_get(vm, td, pyl_int(vm, (int64_t)cp), &tv);  // generic 表也查（L14）
+    bool found = dict_get(vm, ::pyl::root_arg(vm, td), pyl_int(vm, (int64_t)cp), &tv);  // generic 表也查（L14）
     if (!found) {
       sb.put(vm, s->data + i, adv);
       i += adv;
@@ -4373,7 +4346,7 @@ static void reg_static_native(VM& vm, Type* t, const char* name, NativeFn fn) {
   w->b = VAL_NONE;
   w->c = VAL_NONE;
   w->d = VAL_NONE;
-  dict_set_str(vm, t->dict, n->name, v_ptrv(w));
+  dict_set_str(vm, ::pyl::root_arg(vm, t->dict), n->name, v_ptrv(w));
 }
 
 void rt_register_methods(VM& vm) {
@@ -4499,7 +4472,7 @@ void rt_register_methods(VM& vm) {
   reg_method(vm, PK_SET, "issuperset", m_set_issuperset);
   reg_method(vm, PK_SET, "isdisjoint", m_set_isdisjoint);
   reg_method(vm, PK_SLICE, "indices", m_slice_indices);  // slice 一等类型化轮
-  pyl_reg_native(vm, vm.prim_types[PK_SLICE]->dict, "indices", m_slice_indices);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, vm.prim_types[PK_SLICE]->dict), "indices", m_slice_indices);
   // 内建继承：槽位转发器 + 方法蹦床挂进 dict / list / tuple / set 的类字典（须在上面四种方法表登记完之后——蹦床按名从方法表取真身）
 
   reg_method(vm, PK_STR, "encode", m_str_encode);
@@ -4558,8 +4531,8 @@ void rt_register_methods(VM& vm) {
     w->b = VAL_NONE;
     w->c = VAL_NONE;
     w->d = VAL_NONE;
-    dict_set_str(vm, vm.prim_types[PK_INT]->dict, n->name, v_ptrv(w));
-    dict_set_str(vm, vm.prim_types[PK_BOOL]->dict, n->name, v_ptrv(w));
+    dict_set_str(vm, ::pyl::root_arg(vm, vm.prim_types[PK_INT]->dict), n->name, v_ptrv(w));
+    dict_set_str(vm, ::pyl::root_arg(vm, vm.prim_types[PK_BOOL]->dict), n->name, v_ptrv(w));
   }
   reg_method(vm, PK_FILE, "read", m_file_read);
   reg_method(vm, PK_FILE, "readline", m_file_readline);

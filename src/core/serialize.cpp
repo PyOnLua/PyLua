@@ -19,7 +19,7 @@ namespace {
 static bool type_qual_parts(VM& vm, Type* t, Str** mod, Str** qn) {
   if (!t || !t->dict) return false;
   Value mv;
-  if (!dict_get_str(vm, t->dict, pyl_str_c(vm, "__module__"), &mv)) return false;
+  if (!dict_get_str(vm, ::pyl::root_arg(vm, t->dict), pyl_str_c(vm, "__module__"), &mv)) return false;
   if (!v_is_ptr(mv) || v_ptr(mv)->tt != T_STR) return false;
   Str* m = (Str*)v_ptr(mv);
   Str* q = t->qualname ? t->qualname : t->name;
@@ -436,7 +436,7 @@ struct SerEnc {
           // 类自定义 __getstate__，否则任意实例都会变得可序列化（185 回归）。
           if (g != VAL_UNDEF) {
             Value obj_gs;
-            if (dict_get_str(vm, vm.object_type->dict, pyl_str_c(vm, "__getstate__"), &obj_gs) &&
+            if (dict_get_str(vm, ::pyl::root_arg(vm, vm.object_type->dict), pyl_str_c(vm, "__getstate__"), &obj_gs) &&
                 g == obj_gs)
               g = VAL_UNDEF;
           }
@@ -611,7 +611,7 @@ struct SerDec {
     return false;
   }
   // 键以 '.'+qn 结尾的唯一项：跨 VM（模块名不同）的同名类解析；多命中按歧义报错，不再猜
-  Value suffix_class(Dict* d, const char* qn, uint32_t ql) {
+  Value suffix_class(Handle<Dict> d, const char* qn, uint32_t ql) {
     Value hit = VAL_UNDEF;
     uint32_t nhit = 0;
     for (uint32_t k = 0; k < d->esize; k++) {
@@ -631,23 +631,24 @@ struct SerDec {
   }
   // v3 解析序：限定键 → 裸 qualname 键（显式 classes 表，如 threads 的模块类收集）→ 唯一后缀
   // 限定键与裸键走 O(1) 无临时 Str 查找；唯一后缀仅 miss 冷路径线性扫描。
-  Value find_class(Dict* d, const char* mod, uint32_t ml, const char* qn, uint32_t ql) {
+  Value find_class(Handle<Dict> d, const char* mod, uint32_t ml, const char* qn, uint32_t ql) {
     if (!d) fail("unknown class %.*s.%.*s", cap_len(ml), mod, cap_len(ql), qn);
     Value out;
-    if (dict_get_str_join_view(vm, d, mod, ml, '.', qn, ql, &out)) return as_class(out);
-    if (dict_get_str_view(vm, d, qn, ql, &out)) return as_class(out);
+    if (dict_get_str_join_view(vm, ::pyl::root_arg(vm, d), mod, ml, '.', qn, ql, &out)) return as_class(out);
+    if (dict_get_str_view(vm, ::pyl::root_arg(vm, d), qn, ql, &out)) return as_class(out);
     out = suffix_class(d, qn, ql);
     if (out != VAL_UNDEF) return out;
     fail("unknown class %.*s.%.*s", cap_len(ml), mod, cap_len(ql), qn);
   }
   // 类解析缓存：同一载荷里同类实例只做一次线性查找（字节全等校验，槽位按 hash 选）
-  Value class_at(Dict* classes, uint32_t mat, uint32_t ml, uint32_t qat, uint32_t ql) {
+  Value class_at(Handle<Dict> classes, uint32_t mat, uint32_t ml, uint32_t qat, uint32_t ql) {
+    Rooted<Dict*> cr(vm, classes.value());
     uint64_t h = fnv1a(s + qat, ql, fnv1a(s + mat, ml, 1469598103934665603ull));
-    uint32_t ver = classes ? classes->version : 0;
+    uint32_t ver = cr ? cr->version : 0;
     ClsEnt& e = cls_cache[h & 7];
     // classes 字典可在构造器/__setstate__ 重入中被改写：版本变化即失效重查（L11）
     // 缓存键按字节内容匹配（不同实例的模块/限定名偏移不同也应命中；M13）
-    if (e.cls != VAL_UNDEF && e.dict == classes && e.ver == ver &&
+    if (e.cls != VAL_UNDEF && e.dict == cr.get() && e.ver == ver &&
         e.mlen == ml && e.qlen == ql &&
         memcmp(s + e.mat, s + mat, ml) == 0 && memcmp(s + e.qat, s + qat, ql) == 0)
       return e.cls;
@@ -657,7 +658,7 @@ struct SerDec {
     e.qat = qat;
     e.qlen = ql;
     e.cls = cls;
-    e.dict = classes;
+    e.dict = cr.get();
     e.ver = ver;
     return cls;
   }
@@ -675,7 +676,7 @@ struct SerDec {
     return f;
   }
   // 无参构造 → 入 refs → 解 state → __setstate__
-  Value make_instance(Dict* classes, Value cls) {
+  Value make_instance(Handle<Dict> classes, Value cls) {
     // loads 入口已 gc.freeze：cls（T_TYPE，非移动）与 ctor 产物 obj 在解码窗内都不会被回收/搬迁。
     Value obj = pyl_call(vm, cls, nullptr, 0);
     refs.push_back(obj);            // 先入 refs 后 setstate（循环引用）
@@ -690,7 +691,7 @@ struct SerDec {
   }
 
   int depth = 0;
-  Value dec(Dict* classes) {
+  Value dec(Handle<Dict> classes) {
     if (++depth > 512) fail("too deep");
     uint8_t tag = byte();
     Value r;
@@ -895,12 +896,12 @@ struct SerDec {
         uint64_t afford = (uint64_t)(n - i) / 24 + 16;
         uint32_t pre = cnt > afford ? (uint32_t)afford : cnt;
         charge_alloc((uint64_t)pre * 32u);
-        dict_reserve(vm, d, pre);
+        dict_reserve(vm, ::pyl::root_arg(vm, d), pre);
         refs.push_back(v_ptrv(d));
         for (uint32_t k = 0; k < cnt; k++) {  // nogc: 入口已 gc.freeze，窗内不发生回收
           Value key = dec(classes);
           Value val = dec(classes);
-          dict_set(vm, d, key, val);
+          dict_set(vm, ::pyl::root_arg(vm, d), key, val);
         }
         r = v_ptrv(d);
         break;
@@ -913,11 +914,11 @@ struct SerDec {
         uint64_t afford = (uint64_t)(n - i) / 24 + 16;
         uint32_t pre = cnt > afford ? (uint32_t)afford : cnt;
         charge_alloc((uint64_t)pre * 32u);
-        dict_reserve(vm, st->items, pre);
+        dict_reserve(vm, ::pyl::root_arg(vm, st->items), pre);
         if (!frozen) refs.push_back(v_ptrv(st));  // frozenset 不作根
         for (uint32_t k = 0; k < cnt; k++) {  // nogc: 入口已 gc.freeze，窗内不发生回收
           Value x = dec(classes);
-          dict_set(vm, st->items, x, VAL_NONE);
+          dict_set(vm, ::pyl::root_arg(vm, st->items), x, VAL_NONE);
         }
         r = v_ptrv(st);
         break;
@@ -946,7 +947,7 @@ struct SerDec {
 
 static Dict* ser_registry(VM& vm);  // 定义见下
 
-Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict*) {
+Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "dumps() takes exactly one argument");
   vm.gc.freeze++;
   // 【审计 P1 2026-11-22】__getstate__ 可抛用户异常；缓冲由 SerEnc 析构释放。
@@ -1014,15 +1015,15 @@ bool pyl_ser_dumps_buf(VM& vm, Value v, char** out_p, uint32_t* out_n) {
 // ---- VM 级全局注册表（键 = <__module__>.<__qualname__>；不支持裸名键） ----
 static Dict* ser_registry(VM& vm) {
   Value v;
-  if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__ser_reg"), &v) &&
+  if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__ser_reg"), &v) &&
       v_is_ptr(v) && v_ptr(v)->tt == T_DICT)
     return (Dict*)v_ptr(v);
   Dict* d = pyl_new_dict(vm);
-  dict_set_str(vm, vm.builtins, pyl_str_c(vm, "__ser_reg"), v_ptrv(d));
+  dict_set_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__ser_reg"), v_ptrv(d));
   return d;
 }
 
-Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Dict*) {
+Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "register() takes at least 1 argument");
   // 注册表是普通 Dict（可搬）：跨多次注册调用用 Rooted 挂根（审计-11 H9）
   Rooted<Dict*> reg(vm, ser_registry(vm));
@@ -1042,21 +1043,21 @@ Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Dict*) {
     kbuf.append(qn->data, qn->len);
     Str* key = pyl_str_new(vm, kbuf.data(), (uint32_t)kbuf.size(), false);
     Value old;
-    if (dict_get_str(vm, reg.get(), key, &old)) {
+    if (dict_get_str(vm, ::pyl::root_arg(vm, reg.get()), key, &old)) {
       if (old == c) continue;  // 同一类重复登记 = 幂等
       pyl_error(vm, EXC_VALUE, "duplicate class registration: %.*s", (int)key->len, key->data);
     }
-    dict_set_str(vm, reg.get(), key, c);
+    dict_set_str(vm, ::pyl::root_arg(vm, reg.get()), key, c);
   }
   return VAL_NONE;
 }
 
-Value pyl_ser_registry(VM& vm, uint32_t, int, Dict*) {
+Value pyl_ser_registry(VM& vm, uint32_t, int, Handle<Dict>) {
   return v_ptrv(ser_registry(vm));  // 只读约定（调用方勿改）
 }
 
 // 解码公共实现：data 指向 bytes/bytearray 或调用方 own-buffer；pin 为持有该缓冲的 GC 值（裸缓冲传 VAL_NONE）。
-static Value ser_decode(VM& vm, const char* data, uint32_t len, Dict* classes, Value pin) {
+static Value ser_decode(VM& vm, const char* data, uint32_t len, Handle<Dict> classes, Value pin) {
   SerDec d(vm, data, len);
   vm.gc.freeze++;
   Coroutine* volatile dz_co = vm.co;
@@ -1085,7 +1086,7 @@ static Value ser_decode(VM& vm, const char* data, uint32_t len, Dict* classes, V
   }
 }
 
-Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
+Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 1 || nargs > 2) pyl_error(vm, EXC_TYPE, "loads() takes 1 or 2 arguments");
   Value sv = SR_ARG(0);
   if (!v_is_ptr(sv) || !(v_ptr(sv)->tt == T_BYTES || v_ptr(sv)->tt == T_BYTEARRAY))
@@ -1105,14 +1106,14 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
     std::string copy;
     if (len) copy.assign(data, len);
     CxxGuard<std::string> gc(vm, &copy);
-    return ser_decode(vm, len ? copy.data() : "", len, classes, sv);
+    return ser_decode(vm, len ? copy.data() : "", len, ::pyl::root_arg<Dict>(vm, classes), sv);
   }
-  return ser_decode(vm, data, len, classes, sv);
+  return ser_decode(vm, data, len, ::pyl::root_arg<Dict>(vm, classes), sv);
 }
 
-Value pyl_ser_loads_buf(VM& vm, const char* p, uint32_t n, Dict* classes) {
-  if (!classes) classes = ser_registry(vm);
-  return ser_decode(vm, p, n, classes, VAL_NONE);
+Value pyl_ser_loads_buf(VM& vm, const char* p, uint32_t n, Handle<Dict> classes) {
+  Root<Dict> reg(vm, classes ? classes.value() : v_ptrv(ser_registry(vm)));
+  return ser_decode(vm, p, n, reg, VAL_NONE);
 }
 
 }  // namespace pyl

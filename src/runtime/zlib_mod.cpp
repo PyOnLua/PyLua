@@ -37,7 +37,7 @@ static void z_arg_bytes(VM& vm, Value v, const uint8_t** d, uint32_t* n, const c
 }
 
 // kw 覆盖（位置参缺省时查同名 kw；js_dumps 惯用法）
-static void z_opt_int(VM& vm, Dict* kw, int64_t* out, int nargs, int pos_slot,
+static void z_opt_int(VM& vm, Handle<Dict> kw, int64_t* out, int nargs, int pos_slot,
                       uint32_t args_base, const char* name, int64_t dflt) {
   *out = dflt;
   if (nargs > pos_slot) {
@@ -46,11 +46,9 @@ static void z_opt_int(VM& vm, Dict* kw, int64_t* out, int nargs, int pos_slot,
     return;
   }
   if (kw) {
-    // z_opt_int 会被同一调用连续使用多次；kw 是裸 Dict*，前一次 dict_get_str 的
-    // 用户 __eq__ 可搬迁字典——每次从根槽重取。
-    Rooted<Dict*> pkw(vm, kw);
+    // z_opt_int 会被同一调用连续使用多次；Handle 槽随 GC 自动更新。
     Value v;
-    if (dict_get_str(vm, pkw.get(), pyl_str_c(vm, name), &v)) {
+    if (dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), &v)) {
       if (!v_as_int64(vm, v, out))
         pyl_error(vm, EXC_TYPE, "zlib: '%s' must be int", name);
     }
@@ -219,14 +217,11 @@ static void z_raw_deflate_f(VM& vm, const uint8_t* d, uint32_t dn, mz_uint flags
 }
 
 // compress(data, level=-1, wbits=15)
-static Value zn_compress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value zn_compress(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs < 1)
     pyl_error(vm, EXC_TYPE, "zlib.compress(data, level=-1, wbits=15)");
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   int64_t level = -1, wbits = 15;
   z_opt_int(vm, KW(), &level, nargs, 1, args_base, "level", -1);
   z_opt_int(vm, KW(), &wbits, nargs, 2, args_base, "wbits", 15);
@@ -284,14 +279,11 @@ static Value zn_compress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 
 // decompress(data, wbits=15)：15/-15 单流；31=gzip 多成员；47=首字节嗅探
-static Value zn_decompress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value zn_decompress(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs < 1)
     pyl_error(vm, EXC_TYPE, "zlib.decompress(data, wbits=15)");
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   int64_t wbits = 15;
   z_opt_int(vm, KW(), &wbits, nargs, 1, args_base, "wbits", 15);
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
@@ -320,13 +312,10 @@ static Value zn_decompress(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 
 // crc32(data, value=0) / adler32(data, value=1)——数值与 CPython 恒等
-static Value zn_crc32(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value zn_crc32(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "zlib.crc32(data, value=0)");
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   int64_t v = 0;
   z_opt_int(vm, KW(), &v, nargs, 1, args_base, "value", 0);
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
@@ -335,13 +324,10 @@ static Value zn_crc32(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return pyl_int(vm, (int64_t)(uint32_t)mz_crc32((mz_ulong)(uint32_t)v, d, dn));
 }
 
-static Value zn_adler32(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value zn_adler32(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "zlib.adler32(data, value=1)");
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   int64_t v = 1;
   z_opt_int(vm, KW(), &v, nargs, 1, args_base, "value", 1);
   const uint8_t* d = nullptr;  // R12：规范 §8 创建即 nullptr
@@ -351,7 +337,7 @@ static Value zn_adler32(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 
 static void z_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
-  pyl_reg_native(vm, m->globals, name, fn);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), name, fn);
 }
 
 }  // namespace
@@ -363,14 +349,14 @@ void rt_register_zlib(VM& vm) {
   // zlib.error（继承 Exception；压缩/解压失败抛其实例——仿 re.error）
   {
     Value cc;
-    if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__create_class__"), &cc) &&
+    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__create_class__"), &cc) &&
         vm.exc_types[EXC_EXCEPTION]) {
       Value bases[1] = {v_ptrv(vm.exc_types[EXC_EXCEPTION])};
       Value args[3] = {v_ptrv(pyl_str_c(vm, "error")),
                        v_ptrv(pyl_new_tuple(vm, bases, 1)),
                        v_ptrv(pyl_new_dict(vm))};
       Value cls = pyl_call(vm, cc, args, 3);  // 实参在 pyl_call 入口复制入栈即成根
-      dict_set_str(vm, m->globals, pyl_str_c(vm, "error"), cls);
+      dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "error"), cls);
     }
   }
 
@@ -379,7 +365,7 @@ void rt_register_zlib(VM& vm) {
   z_mod_fn(vm, m, "crc32", zn_crc32);
   z_mod_fn(vm, m, "adler32", zn_adler32);
   // 底座是 miniz（非官方 zlib）——版本串如实上报，quirk 记档
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "ZLIB_VERSION"), v_ptrv(pyl_str_c(vm, "3.1.2")));
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "ZLIB_VERSION"), v_ptrv(pyl_str_c(vm, "3.1.2")));
 }
 
 }  // namespace pyl

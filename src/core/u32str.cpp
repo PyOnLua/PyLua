@@ -309,7 +309,7 @@ bool u32str_in_str(Str* hay, U32Str* ne) {
 
 // ---------------- 构造器承接 ----
 // u32str → 空
-Value u32str_ctor(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+Value u32str_ctor(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (kw && kw->elive)
     pyl_error(vm, EXC_TYPE, "u32str() takes no keyword arguments");
   if (nargs == 0) return v_ptrv(pyl_new_u32str(vm, nullptr, 0));

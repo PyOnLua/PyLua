@@ -139,11 +139,11 @@ Value mon_code_for(VM& vm, Proto* p) {
   Value k = ptr_key(vm, p);
   LocalPin lpk(vm, k);  // code 构造可跑 prelude 脚本/GC：T_INT64 键须跨重入保活并更新
   Value cv;
-  if (dict_get(vm, m->code_cache, lpk.get(), &cv)) {
+  if (dict_get(vm, ::pyl::root_arg(vm, m->code_cache), lpk.get(), &cv)) {
     if (code_proto(cv) == p) return cv;  // 地址复用校验：payload 指向同一 Proto 才算命中
   }
   cv = pyl_code_from_proto(vm, p);
-  dict_set(vm, m->code_cache, lpk.get(), cv);
+  dict_set(vm, ::pyl::root_arg(vm, m->code_cache), lpk.get(), cv);
   return cv;
 }
 
@@ -249,7 +249,7 @@ static void mon_prune_dead_frames(VM& vm, MonitorState* m) {
     }
     if (dead) keys[n++] = k;
   }
-  for (int i = 0; i < n; i++) dict_del(vm, d, keys[i]);  // nogc: 整数键、无用户代码、无分配
+  for (int i = 0; i < n; i++) dict_del(vm, ::pyl::root_arg(vm, d), keys[i]);  // nogc: 整数键、无用户代码、无分配
   if (n) {
     vm.mon_frames = d->elive ? 1 : 0;  // nopin: 上句 dict_del 仅整数键（无用户代码/无分配）
     vm.mon_any = (vm.mon_active || vm.mon_frames) ? 1 : 0;
@@ -269,13 +269,13 @@ Value mon_frame_for(VM& vm, CallInfo* ci, Coroutine* owner) {
   mon_prune_dead_frames(vm, m);
   Value k = pyl_int(vm, (int64_t)ci_mon_id(ci));
   Value fv;
-  if (dict_get(vm, m->frame_cache, k, &fv)) return fv;
+  if (dict_get(vm, ::pyl::root_arg(vm, m->frame_cache), k, &fv)) return fv;
   FrameObj* f = (FrameObj*)gc_alloc(vm, T_FRAME, sizeof(FrameObj));
   frame_init(vm, f, co, ci);
   fv = v_ptrv(f);
   LocalPin lpf(vm, fv);  // mon_code_for 可重入/GC：帧须跨构造保活（返回亦用根槽真相）
   // code 对象构造可能跑 prelude 脚本（code 类 __init__）：先入缓存（防重复），再建 code
-  dict_set(vm, m->frame_cache, k, lpf.get());
+  dict_set(vm, ::pyl::root_arg(vm, m->frame_cache), k, lpf.get());
   vm.mon_frames = 1;
   vm.mon_any = 1;
   Value code;
@@ -289,8 +289,8 @@ Value mon_frame_for(VM& vm, CallInfo* ci, Coroutine* owner) {
     m->in_cb_mask = cb0;
     // mon_code_for 可重入/抛错：回滚缓存项并复位计数，避免遗留坏帧（M35）
     Value cur;
-    if (dict_get(vm, m->frame_cache, k, &cur) && cur == lpf.get())
-      dict_del_int_no_rehash(vm, m->frame_cache, (int64_t)ci_mon_id(ci));
+    if (dict_get(vm, ::pyl::root_arg(vm, m->frame_cache), k, &cur) && cur == lpf.get())
+      dict_del_int_no_rehash(vm, ::pyl::root_arg(vm, m->frame_cache), (int64_t)ci_mon_id(ci));
     if (m->frame_cache->elive == 0) {
       vm.mon_frames = 0;
       vm.mon_any = vm.mon_active ? 1 : 0;
@@ -300,7 +300,7 @@ Value mon_frame_for(VM& vm, CallInfo* ci, Coroutine* owner) {
   LocalPin lpcode(vm, code);
   Value cur;
   FrameObj* f2 = nullptr;
-  if (dict_get(vm, m->frame_cache, k, &cur)) f2 = as_frame(cur);
+  if (dict_get(vm, ::pyl::root_arg(vm, m->frame_cache), k, &cur)) f2 = as_frame(cur);
   if (f2 == f) {  // 缓存项仍指原帧才回填（回调可删改缓存）
     f->code = lpcode.get();
     gc_barrier(vm, (GCObject*)f, lpcode.get());
@@ -330,7 +330,7 @@ void mon_frame_pop(VM& vm, CallInfo* ci) {
   if (!m || !m->frame_cache || !ci || ci_mon_id(ci) == 0) return;
   Value k = pyl_int(vm, (int64_t)ci_mon_id(ci));
   Value fv;
-  if (!dict_get(vm, m->frame_cache, k, &fv)) return;
+  if (!dict_get(vm, ::pyl::root_arg(vm, m->frame_cache), k, &fv)) return;
   FrameObj* f = as_frame(fv);
   if (f) {
     frame_sync(vm, f);  // 保留最终行号快照
@@ -339,7 +339,7 @@ void mon_frame_pop(VM& vm, CallInfo* ci) {
     f->co = 0;
     f->proto = nullptr;
   }
-  dict_del(vm, m->frame_cache, k);
+  dict_del(vm, ::pyl::root_arg(vm, m->frame_cache), k);
   if (m->frame_cache->elive == 0) {
     vm.mon_frames = 0;
     vm.mon_any = vm.mon_active;
@@ -354,7 +354,7 @@ void mon_frame_pop_dead(VM& vm, CallInfo* ci) {
   if (!m || !m->frame_cache || !ci || ci_mon_id(ci) == 0) return;
   Value k = pyl_int(vm, (int64_t)ci_mon_id(ci));
   Value fv;
-  if (!dict_get(vm, m->frame_cache, k, &fv)) return;
+  if (!dict_get(vm, ::pyl::root_arg(vm, m->frame_cache), k, &fv)) return;
   FrameObj* f = as_frame(fv);
   if (f) {
     frame_sync(vm, f);  // 保留最终行号快照
@@ -363,7 +363,7 @@ void mon_frame_pop_dead(VM& vm, CallInfo* ci) {
     f->co = 0;
     f->proto = nullptr;
   }
-  dict_del_int_no_rehash(vm, m->frame_cache, (int64_t)ci_mon_id(ci));
+  dict_del_int_no_rehash(vm, ::pyl::root_arg(vm, m->frame_cache), (int64_t)ci_mon_id(ci));
   if (m->frame_cache->elive == 0) {
     vm.mon_frames = 0;
     vm.mon_any = vm.mon_active;
@@ -383,7 +383,7 @@ static Value frame_locals(VM& vm, FrameObj* f) {
   if (!p->varnames || !p->localvars) {  // 旧 .plc / --strip：退化为仅形参
     for (uint32_t i = 0; i < p->nparam_names && i < p->maxstack; i++) {
       Value v = f->ci->base[i];
-      if (v != VAL_UNDEF) dict_set_str(vm, d, p->param_names[i], v);
+      if (v != VAL_UNDEF) dict_set_str(vm, ::pyl::root_arg(vm, d), p->param_names[i], v);
     }
     return v_ptrv(d);
   }
@@ -395,7 +395,7 @@ static Value frame_locals(VM& vm, FrameObj* f) {
     if (lv.reg >= p->maxstack) continue;
     Value v = f->ci->base[lv.reg];
     if (v == VAL_UNDEF) continue;
-    dict_set_str(vm, d, p->varnames[lv.name], v);
+    dict_set_str(vm, ::pyl::root_arg(vm, d), p->varnames[lv.name], v);
   }
   return v_ptrv(d);
 }
@@ -850,14 +850,14 @@ struct MonNativeCall {
   NativeFn fn;
   uint32_t args_base;
   int nargs;
-  Dict* kw;
+  Handle<Dict> kw;
   Value result;
 };
 static void mon_native_shim(VM& vm, void* ud) {
   MonNativeCall* c = (MonNativeCall*)ud;
   c->result = c->fn(vm, c->args_base, c->nargs, c->kw);
 }
-Value mon_native_call(VM& vm, NativeFn fn, uint32_t args_base, int nargs, Dict* kw,
+Value mon_native_call(VM& vm, NativeFn fn, uint32_t args_base, int nargs, Handle<Dict> kw,
                       Value callable, Proto* p, uint32_t off) {
   LocalPin lp_cal(vm, callable);
   MonNativeCall c{fn, args_base, nargs, kw, VAL_NONE};
@@ -959,7 +959,7 @@ static int64_t mon_norm_event_set(VM& vm, int64_t mask) {
   return mask;
 }
 
-static Value mo_use_tool(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value mo_use_tool(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "use_tool_id"));
   Value nv = nargs >= 2 ? vm.co->stack[ab + 1] : VAL_NONE;
   if (!v_is_ptr(nv) || v_ptr(nv)->tt != T_STR)
@@ -970,7 +970,7 @@ static Value mo_use_tool(VM& vm, uint32_t ab, int nargs, Dict*) {
   gc_barrier(vm, (GCObject*)m, nv);
   return VAL_NONE;
 }
-static Value mo_free_tool(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value mo_free_tool(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "free_tool_id"));
   MonitorState* m = mon_used(vm, t);
   m->names[t] = VAL_NONE;
@@ -980,12 +980,12 @@ static Value mo_free_tool(VM& vm, uint32_t ab, int nargs, Dict*) {
   mon_recompute_active(vm, m);
   return VAL_NONE;
 }
-static Value mo_get_tool(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value mo_get_tool(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "get_tool"));
   MonitorState* m = mon_state(vm);
   return v_is_ptr(m->names[t]) ? m->names[t] : VAL_NONE;
 }
-static Value mo_clear_tool(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value mo_clear_tool(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "clear_tool_id"));
   MonitorState* m = mon_used(vm, t);
   m->events[t] = 0;
@@ -994,13 +994,13 @@ static Value mo_clear_tool(VM& vm, uint32_t ab, int nargs, Dict*) {
   mon_recompute_active(vm, m);
   return VAL_NONE;
 }
-static Value mo_get_events(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value mo_get_events(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "get_events"));
   MonitorState* m = mon_used(vm, t);
   int64_t cr = (1ll << MEV_C_RETURN) | (1ll << MEV_C_RAISE);
   return pyl_int(vm, (int64_t)(m->events[t] & ~cr));  // 可见事件集不含 C 附加位（CPython 同）
 }
-static Value mo_set_events(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value mo_set_events(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "set_events"));
   MonitorState* m = mon_used(vm, t);
   int64_t mask = 0;
@@ -1015,7 +1015,7 @@ static Value mo_set_events(VM& vm, uint32_t ab, int nargs, Dict*) {
   mon_recompute_active(vm, m);
   return VAL_NONE;
 }
-static Value mo_register_callback(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value mo_register_callback(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "register_callback"));
   MonitorState* m = mon_used(vm, t);
   // CPython：第二个参数是事件位值（events.PY_START 等），不是下标
@@ -1038,7 +1038,7 @@ static Value mo_register_callback(VM& vm, uint32_t ab, int nargs, Dict*) {
   gc_barrier(vm, (GCObject*)m, fn);
   return VAL_NONE;
 }
-static Value mo_get_local_events(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value mo_get_local_events(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "get_local_events"));
   (void)mon_used(vm, t);
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "get_local_events() missing code argument");
@@ -1048,7 +1048,7 @@ static Value mo_get_local_events(VM& vm, uint32_t ab, int nargs, Dict*) {
   int64_t cr = (1ll << MEV_C_RETURN) | (1ll << MEV_C_RAISE);
   return pyl_int(vm, (int64_t)((pm ? pm->local[t] : 0) & ~cr));
 }
-static Value mo_set_local_events(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value mo_set_local_events(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "set_local_events"));
   MonitorState* m = mon_used(vm, t);
   if (nargs < 3) pyl_error(vm, EXC_TYPE, "set_local_events() missing arguments");
@@ -1068,7 +1068,7 @@ static Value mo_set_local_events(VM& vm, uint32_t ab, int nargs, Dict*) {
   mon_recompute_active(vm, m);
   return VAL_NONE;
 }
-static Value mo_restart_events(VM& vm, uint32_t, int, Dict*) {
+static Value mo_restart_events(VM& vm, uint32_t, int, Handle<Dict>) {
   // 清空所有 Proto 的 DISABLE 状态（两条 GC 链都走；此时不执行脚本）
   for_each_proto_gc(vm, [&](Proto* p) {
     ProtoMon* pm = (ProtoMon*)p->mon_data;
@@ -1078,12 +1078,12 @@ static Value mo_restart_events(VM& vm, uint32_t, int, Dict*) {
   });
   return VAL_NONE;
 }
-static Value mo_get_tool_name(VM& vm, uint32_t ab, int nargs, Dict*) {
-  return mo_get_tool(vm, ab, nargs, nullptr);
+static Value mo_get_tool_name(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
+  return mo_get_tool(vm, ab, nargs, Handle<Dict>());
 }
 
 // sys.settrace / setprofile
-static Value sy_settrace(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value sy_settrace(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   MonitorState* m = mon_state(vm);
   Value fn = nargs >= 1 ? vm.co->stack[ab] : VAL_NONE;
   if (v_is_none(fn)) {
@@ -1100,11 +1100,11 @@ static Value sy_settrace(VM& vm, uint32_t ab, int nargs, Dict*) {
   mon_recompute_active(vm, m);
   return VAL_NONE;
 }
-static Value sy_gettrace(VM& vm, uint32_t, int, Dict*) {
+static Value sy_gettrace(VM& vm, uint32_t, int, Handle<Dict>) {
   MonitorState* m = mon_state(vm);
   return v_is_ptr(m->trace_cb) ? m->trace_cb : VAL_NONE;
 }
-static Value sy_setprofile(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value sy_setprofile(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   MonitorState* m = mon_state(vm);
   Value fn = nargs >= 1 ? vm.co->stack[ab] : VAL_NONE;
   if (v_is_none(fn)) {
@@ -1123,13 +1123,13 @@ static Value sy_setprofile(VM& vm, uint32_t ab, int nargs, Dict*) {
   mon_recompute_active(vm, m);
   return VAL_NONE;
 }
-static Value sy_getprofile(VM& vm, uint32_t, int, Dict*) {
+static Value sy_getprofile(VM& vm, uint32_t, int, Handle<Dict>) {
   MonitorState* m = mon_state(vm);
   return v_is_ptr(m->profile_cb) ? m->profile_cb : VAL_NONE;
 }
 
 // sys._getframe / _current_frames
-static Value sy_getframe(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value sy_getframe(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   int64_t depth = 0;
   if (nargs >= 1) {
     Value d = vm.co->stack[ab];
@@ -1140,20 +1140,20 @@ static Value sy_getframe(VM& vm, uint32_t ab, int nargs, Dict*) {
   if (!v_is_ptr(fv)) pyl_error(vm, EXC_VALUE, "_getframe(): call stack is not deep enough");
   return fv;
 }
-static Value sy_current_frames(VM& vm, uint32_t, int, Dict*) {
+static Value sy_current_frames(VM& vm, uint32_t, int, Handle<Dict>) {
   Value fv = mon_frame_at_depth(vm, 0);
   Dict* d = pyl_new_dict(vm);  // nogc: dict_set 无用户代码/safepoint
-  dict_set(vm, d, pyl_int(vm, 0), fv);
+  dict_set(vm, ::pyl::root_arg(vm, d), pyl_int(vm, 0), fv);
   return v_ptrv(d);
 }
 
 // ---------------- 注册 ----------------
 static void mon_fn(VM& vm, Module* mod, const char* name, NativeFn fn) {
-  pyl_reg_native(vm, mod->globals, name, fn);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, mod->globals), name, fn);
 }
 void rt_register_monitoring(VM& vm) {
   Value sv;
-  if (!dict_get_str(vm, vm.modules, pyl_str_c(vm, "sys"), &sv) || !v_is_ptr(sv) ||
+  if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &sv) || !v_is_ptr(sv) ||
       v_ptr(sv)->tt != T_MODULE)
     return;
   Module* sys = (Module*)v_ptr(sv);
@@ -1167,7 +1167,7 @@ void rt_register_monitoring(VM& vm) {
   mon->name = pyl_str_c(vm, "sys.monitoring");
   mon->globals = pyl_new_dict(vm);
   gc_barrier(vm, (GCObject*)mon, v_ptrv(mon->globals));  // 清扫期 Module 出生即 OLD
-  dict_set_str(vm, sys->globals, pyl_str_c(vm, "monitoring"), v_ptrv(mon));
+  dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "monitoring"), v_ptrv(mon));
   mon_fn(vm, mon, "use_tool_id", mo_use_tool);
   mon_fn(vm, mon, "free_tool_id", mo_free_tool);
   mon_fn(vm, mon, "get_tool", mo_get_tool);
@@ -1179,12 +1179,12 @@ void rt_register_monitoring(VM& vm) {
   mon_fn(vm, mon, "register_callback", mo_register_callback);
   mon_fn(vm, mon, "restart_events", mo_restart_events);
   mon_fn(vm, mon, "get_tool_name", mo_get_tool_name);
-  dict_set_str(vm, mon->globals, pyl_str_c(vm, "DEBUGGER_ID"), pyl_int(vm, 0));
-  dict_set_str(vm, mon->globals, pyl_str_c(vm, "COVERAGE_ID"), pyl_int(vm, 1));
-  dict_set_str(vm, mon->globals, pyl_str_c(vm, "PROFILER_ID"), pyl_int(vm, 2));
-  dict_set_str(vm, mon->globals, pyl_str_c(vm, "OPTIMIZER_ID"), pyl_int(vm, 5));
-  dict_set_str(vm, mon->globals, pyl_str_c(vm, "MISSING"), m->missing);
-  dict_set_str(vm, mon->globals, pyl_str_c(vm, "DISABLE"), m->disable);
+  dict_set_str(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "DEBUGGER_ID"), pyl_int(vm, 0));
+  dict_set_str(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "COVERAGE_ID"), pyl_int(vm, 1));
+  dict_set_str(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "PROFILER_ID"), pyl_int(vm, 2));
+  dict_set_str(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "OPTIMIZER_ID"), pyl_int(vm, 5));
+  dict_set_str(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "MISSING"), m->missing);
+  dict_set_str(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "DISABLE"), m->disable);
   // events 命名空间
   {
     Module* ev = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
@@ -1192,14 +1192,14 @@ void rt_register_monitoring(VM& vm) {
     ev->name = pyl_str_c(vm, "sys.monitoring.events");
     ev->globals = pyl_new_dict(vm);
     gc_barrier(vm, (GCObject*)ev, v_ptrv(ev->globals));  // 同上：清扫期 Module 出生即 OLD
-    dict_set_str(vm, mon->globals, pyl_str_c(vm, "events"), v_ptrv(ev));
+    dict_set_str(vm, ::pyl::root_arg(vm, mon->globals), pyl_str_c(vm, "events"), v_ptrv(ev));
     static const char* N[MON_EV_COUNT] = {
         "PY_START", "PY_RESUME", "PY_RETURN", "PY_YIELD", "CALL", "LINE",
         "INSTRUCTION", "JUMP", "BRANCH_LEFT", "BRANCH_RIGHT", "STOP_ITERATION",
         "RAISE", "EXCEPTION_HANDLED", "PY_UNWIND", "PY_THROW", "RERAISE",
         "C_RETURN", "C_RAISE", "BRANCH"};
     for (int e = 0; e < MON_EV_COUNT; e++)
-      dict_set_str(vm, ev->globals, pyl_str_c(vm, N[e]), pyl_int(vm, (int64_t)mon_bit((MonEvent)e)));
+      dict_set_str(vm, ::pyl::root_arg(vm, ev->globals), pyl_str_c(vm, N[e]), pyl_int(vm, (int64_t)mon_bit((MonEvent)e)));
   }
   // sys 接口
   mon_fn(vm, sys, "_getframe", sy_getframe);

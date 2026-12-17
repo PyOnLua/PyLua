@@ -83,7 +83,7 @@ void pyl_inst_materialize(VM& vm, Value obj) {
     for (uint32_t i = n; i > 0; i--) {
       Shape* s = chain[i - 1];
       Value v = (in->slots && s->slot < inst_cap(in)) ? in->slots[s->slot] : VAL_UNDEF;
-      if (v != VAL_UNDEF) dict_set_str(vm, d, s->key, v);  // nokeep: 纯字符串键插入，不跑用户代码、不是 GC 点
+      if (v != VAL_UNDEF) dict_set_str(vm, ::pyl::root_arg(vm, d), s->key, v);  // nokeep: 纯字符串键插入，不跑用户代码、不是 GC 点
     }
   }
   if (in->slots && !inst_slots_inline(in)) {  // 内联槽随对象本体，不单独释放

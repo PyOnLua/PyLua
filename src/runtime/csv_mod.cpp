@@ -42,7 +42,7 @@ static bool csv_is_numeric(Value v) {
 
 static Dict* csv_globals(VM& vm) {
   Value mv = VAL_NONE;
-  if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "_csv"), &mv) &&
+  if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "_csv"), &mv) &&
       v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE)
     return ((Module*)v_ptr(mv))->globals;
   return nullptr;
@@ -51,7 +51,7 @@ static Dict* csv_globals(VM& vm) {
 static Dict* csv_registry(VM& vm) {
   Dict* g = csv_globals(vm);
   Value v = VAL_NONE;
-  if (g && dict_get_str(vm, g, pyl_str_c(vm, "_dialects"), &v) &&
+  if (g && dict_get_str(vm, ::pyl::root_arg(vm, g), pyl_str_c(vm, "_dialects"), &v) &&
       v_is_ptr(v) && v_ptr(v)->tt == T_DICT)
     return (Dict*)v_ptr(v);
   return nullptr;
@@ -60,7 +60,7 @@ static Dict* csv_registry(VM& vm) {
 static int64_t csv_field_limit(VM& vm) {
   Dict* g = csv_globals(vm);
   Value v = VAL_NONE;
-  if (g && dict_get_str(vm, g, pyl_str_c(vm, "#field_limit"), &v)) {
+  if (g && dict_get_str(vm, ::pyl::root_arg(vm, g), pyl_str_c(vm, "#field_limit"), &v)) {
     int64_t n = kCsvLimitDefault;
     if (v_as_int64(vm, v, &n)) return n;
   }
@@ -105,7 +105,7 @@ static bool csv_set_bool(VM& vm, Value v, bool dflt) {
 }
 
 // 未知 kw 检查（native 侧不代为校验——文案对齐 PyArg "unexpected keyword"）
-static void csv_kw_check(VM& vm, Dict* kw, const char* fn) {
+static void csv_kw_check(VM& vm, Handle<Dict> kw, const char* fn) {
   if (!kw) return;
   static const char* kAllow[] = {"dialect", "delimiter", "doublequote", "escapechar",
                                  "lineterminator", "quotechar", "quoting",
@@ -129,7 +129,7 @@ static void csv_kw_check(VM& vm, Dict* kw, const char* fn) {
   }
 }
 
-static bool csv_kw_has(const char* name, Dict* kw) {
+static bool csv_kw_has(const char* name, Handle<Dict> kw) {
   if (!kw) return false;
   uint32_t n = (uint32_t)strlen(name);
   for (uint32_t i = 0; i < kw->esize; i++) {
@@ -142,13 +142,13 @@ static bool csv_kw_has(const char* name, Dict* kw) {
   return false;
 }
 
-static bool csv_kw_get(VM& vm, Dict* kw, const char* name, Value* out) {
+static bool csv_kw_get(VM& vm, Handle<Dict> kw, const char* name, Value* out) {
   *out = VAL_UNDEF;
   if (!kw) return false;
-  return dict_get_str(vm, kw, pyl_str_c(vm, name), out);
+  return dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), out);
 }
 
-static bool csv_kw_any_of_eight(Dict* kw) {
+static bool csv_kw_any_of_eight(Handle<Dict> kw) {
   static const char* kEight[] = {"delimiter", "doublequote", "escapechar", "lineterminator",
                                  "quotechar", "quoting", "skipinitialspace", "strict", nullptr};
   for (int i = 0; kEight[i]; i++)
@@ -161,22 +161,19 @@ static Value csv_base_resolve(VM& vm, Value base) {
   if (v_is_ptr(base) && v_ptr(base)->tt == T_STR) {
     Dict* reg = csv_registry(vm);
     Value dv = VAL_NONE;
-    if (!reg || !dict_get_str(vm, reg, (Str*)v_ptr(base), &dv)) csv_throw(vm, "unknown dialect");
+    if (!reg || !dict_get_str(vm, ::pyl::root_arg(vm, reg), (Str*)v_ptr(base), &dv)) csv_throw(vm, "unknown dialect");
     return dv;
   }
   return base;
 }
 
 // core：base（VAL_UNDEF=纯默认）+ kw 八名覆盖 → 新建 CsvDialect。
-static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
+static Value csv_make_dialect(VM& vm, Value base, Handle<Dict> kw) {
   if (v_is_ptr(base) && v_ptr(base)->tt == T_CSVDIALECT && !csv_kw_any_of_eight(kw))
     return base;
   base = csv_base_resolve(vm, base);
   LocalPin lp_base(vm, base);
-  // kw 本身可变：取值循环里 pyl_str_c/属性读取可触发 GC，按 Value 根自动更新
-  Value kwv = kw ? v_ptrv(kw) : VAL_NONE;
-  LocalPin lp_kw(vm, kwv);
-  auto KWD = [&]() -> Dict* { return v_is_ptr(kwv) ? (Dict*)v_ptr(kwv) : nullptr; };
+  // kw 经 Handle 槽自动更新（取值循环里的属性读取可触发 GC）
 
   // 取值序：kw 覆盖 > base 属性（trygetattr）> 内置默认（CPython DIALECT_GETATTR 同序）
   // 只用槽保存，不留裸 Value 数组：后面的属性读取/真值判定可跑用户代码并搬迁前面取到的值，
@@ -190,7 +187,7 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
   auto V = [&](int i) -> Value { return scope.get(vs[i]); };
   for (int i = 0; i < 8; i++) {  // nogc: 至多 8 轮（参数个数，表增长以 8 为界）；取到的值立即进槽
     Value got = VAL_UNDEF;
-    if (csv_kw_get(vm, KWD(), kNames[i], &got) && got != VAL_UNDEF) from_kw[i] = true;
+    if (csv_kw_get(vm, kw, kNames[i], &got) && got != VAL_UNDEF) from_kw[i] = true;
     if (!from_kw[i] && base != VAL_UNDEF) {
       Value tmp = VAL_NONE;
       got = VAL_UNDEF;
@@ -249,7 +246,7 @@ static Value csv_make_dialect(VM& vm, Value base, Dict* kw) {
 
 // reader/writer/Dialect/register_dialect 共用入口
 static Value csv_resolve_dialect(VM& vm, uint32_t args_base, int nargs, int dial_slot,
-                                 Dict* kw, bool has_dial, bool dflt_excel) {
+                                 Handle<Dict> kw, bool has_dial, bool dflt_excel) {
   csv_kw_check(vm, kw, "dialect");
   Value base = VAL_UNDEF;
   if (has_dial) {
@@ -585,7 +582,7 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
 
 // ---------------- 模块函数 ----
 
-static Value csv_reader_fn(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value csv_reader_fn(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "reader() expects an iterable");
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "reader() takes at most 2 arguments");
   Value dialv = csv_resolve_dialect(vm, args_base, nargs, 1, kw, nargs > 1, true);
@@ -630,7 +627,7 @@ static bool csv_is_callable(VM& vm, Value v) {
   }
 }
 
-static Value csv_writer_fn(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value csv_writer_fn(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "writer() expects a file-like object");
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "writer() takes at most 2 arguments");
   Value dialv = csv_resolve_dialect(vm, args_base, nargs, 1, kw, nargs > 1, true);
@@ -651,7 +648,7 @@ static Value csv_writer_fn(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return v_ptrv(w);
 }
 
-static Value csv_register_dialect_fn(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value csv_register_dialect_fn(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs < 1 || nargs > 2)
     pyl_error(vm, EXC_TYPE, "register_dialect() takes 1 or 2 arguments");
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
@@ -672,26 +669,26 @@ static Value csv_register_dialect_fn(VM& vm, uint32_t args_base, int nargs, Dict
   // 自定义构造产物是 T_CSVDIALECT（非移动）：挂根保活即可，入表不须槽重取。
   RootScope scope(vm);
   CsvDialect* dial = scope.keep_nonmoving(v_is_ptr(dv) ? (CsvDialect*)v_ptr(dv) : nullptr);
-  dict_set(vm, reg, ARG(0), dial ? v_ptrv(dial) : VAL_NONE);
+  dict_set(vm, ::pyl::root_arg(vm, reg), ARG(0), dial ? v_ptrv(dial) : VAL_NONE);
   return VAL_NONE;
 }
 
-static Value csv_unregister_dialect_fn(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value csv_unregister_dialect_fn(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "unregister_dialect() takes 1 argument");
   Dict* reg = csv_registry(vm);
-  if (!reg || !dict_del(vm, reg, ARG(0))) csv_throw(vm, "unknown dialect");
+  if (!reg || !dict_del(vm, ::pyl::root_arg(vm, reg), ARG(0))) csv_throw(vm, "unknown dialect");
   return VAL_NONE;
 }
 
-static Value csv_get_dialect_fn(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value csv_get_dialect_fn(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "get_dialect() takes 1 argument");
   Dict* reg = csv_registry(vm);
   Value dv = VAL_NONE;
-  if (!reg || !dict_get(vm, reg, ARG(0), &dv)) csv_throw(vm, "unknown dialect");
+  if (!reg || !dict_get(vm, ::pyl::root_arg(vm, reg), ARG(0), &dv)) csv_throw(vm, "unknown dialect");
   return dv;
 }
 
-static Value csv_list_dialects_fn(VM& vm, uint32_t, int, Dict*) {
+static Value csv_list_dialects_fn(VM& vm, uint32_t, int, Handle<Dict>) {
   List* out = pyl_new_list(vm);
   Dict* reg = csv_registry(vm);
   if (reg) {
@@ -704,7 +701,7 @@ static Value csv_list_dialects_fn(VM& vm, uint32_t, int, Dict*) {
   return v_ptrv(out);
 }
 
-static Value csv_field_size_limit_fn(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value csv_field_size_limit_fn(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (kw && kw->elive) pyl_error(vm, EXC_TYPE, "field_size_limit() takes no keyword arguments");
   if (nargs > 1) pyl_error(vm, EXC_TYPE, "field_size_limit() takes at most 1 argument");
   int64_t old = csv_field_limit(vm);
@@ -714,20 +711,20 @@ static Value csv_field_size_limit_fn(VM& vm, uint32_t args_base, int nargs, Dict
       pyl_error(vm, EXC_TYPE, "limit must be an integer");
     Dict* g = csv_globals(vm);
     if (!g) pyl_error(vm, EXC_RUNTIME, "_csv module not registered");
-    dict_set_str(vm, g, pyl_str_c(vm, "#field_limit"), pyl_int(vm, n));
+    dict_set_str(vm, ::pyl::root_arg(vm, g), pyl_str_c(vm, "#field_limit"), pyl_int(vm, n));
   }
   return pyl_int(vm, old);
 }
 
 // ---------------- 方法（PK_CSVWRITER） ----
 
-static Value csv_w_writerow(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value csv_w_writerow(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (kw && kw->elive) pyl_error(vm, EXC_TYPE, "writerow() takes no keyword arguments");
   if (nargs != 2) pyl_error(vm, EXC_TYPE, "writerow() takes exactly one argument");
   return csv_writerow_val(vm, ARG(0), ARG(1));
 }
 
-static Value csv_w_writerows(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value csv_w_writerows(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (kw && kw->elive) pyl_error(vm, EXC_TYPE, "writerows() takes no keyword arguments");
   if (nargs != 2) pyl_error(vm, EXC_TYPE, "writerows() takes exactly one argument");
   IterGuard ig(vm, ARG(1));  // 外层行迭代（行元素槽跨 writerow 重入钉住）
@@ -741,7 +738,7 @@ static Value csv_w_writerows(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 
 // ---------------- 注册 ----
 static void csv_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
-  pyl_reg_native(vm, m->globals, name, fn);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), name, fn);
 }
 
 static void csv_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
@@ -753,7 +750,7 @@ static void csv_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
 // ================= 对外面（pyl.h 声明；object.cpp/vm.cpp 咽喉点委托） =================
 
 // Dialect 构造（vm.cpp prim_type_call PK_CSVDIALECT 分发）
-Value csv_dialect_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+Value csv_dialect_construct(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   return csv_resolve_dialect(vm, args_base, nargs, 0, kw, nargs >= 1, false);
 }
 
@@ -844,32 +841,32 @@ void rt_register_csv(VM& vm) {
     {"QUOTE_NONE", 3}, {"QUOTE_STRINGS", 4}, {"QUOTE_NOTNULL", 5},
   };
   for (auto& q : kQuotes)
-    dict_set_str(vm, m->globals, pyl_str_c(vm, q.n), pyl_int(vm, q.v));
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "__version__"),
+    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, q.n), pyl_int(vm, q.v));
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__version__"),
            v_ptrv(pyl_str_c(vm, "1.0")));
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "__doc__"),
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__doc__"),
            v_ptrv(pyl_str_c(vm, "CSV parsing and writing (PEP 305 interface)")));
 
   // 类型对象（vm_create 已建 prim_types）
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "Dialect"),
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "Dialect"),
            v_ptrv(vm.prim_types[PK_CSVDIALECT]));
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "Reader"),
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "Reader"),
            v_ptrv(vm.prim_types[PK_CSVREADER]));
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "Writer"),
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "Writer"),
            v_ptrv(vm.prim_types[PK_CSVWRITER]));
 
   // 注册表 + 字段上限（隐藏键：# 前缀非标识符——属性语法不可达）
   Dict* reg = pyl_new_dict(vm);
   Rooted<Dict*> rreg(vm, reg);  // 建即钉：下一行 dict_set 的键实参 pyl_str_c 仍会分配
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "_dialects"), v_ptrv(reg));
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "#field_limit"),
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "_dialects"), v_ptrv(reg));
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "#field_limit"),
            pyl_int(vm, kCsvLimitDefault));
 
   // _csv.Error（继承 Exception；解析/写出失败抛其实例——re.error/zlib.error 同型）
   {
     Value cc = VAL_NONE;
     Str* kcc = pyl_str_c(vm, "__create_class__");
-    if (dict_get_str(vm, vm.builtins, kcc, &cc) && vm.exc_types[EXC_EXCEPTION]) {
+    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), kcc, &cc) && vm.exc_types[EXC_EXCEPTION]) {
       Value bases[1] = {v_ptrv(vm.exc_types[EXC_EXCEPTION])};
       Value args[3];
       // 实参到 pyl_call 入口复制入栈之间只有分配——不是 GC 点，无需挂根（传不钉）
@@ -877,7 +874,7 @@ void rt_register_csv(VM& vm) {
       args[1] = v_ptrv(pyl_new_tuple(vm, bases, 1));
       args[2] = v_ptrv(pyl_new_dict(vm));
       Value cls = pyl_call(vm, cc, args, 3);
-      dict_set_str(vm, m->globals, pyl_str_c(vm, "Error"), cls);
+      dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "Error"), cls);
     }
   }
 

@@ -45,7 +45,7 @@ struct ExtSelfGuard {
 };
 
 // ---- trampoline：T_NATIVE.fn 壳 → 插件 pyl_cfun_t ----
-Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   // P0：插件回调桥入口深度守卫（在保存/改写 ext_* 帧上下文之前检查；异常时无半改状态）。
   CallDepthGuard call_depth_guard(vm, "ext_trampoline");
   ReentryGuard reentry_guard(vm, "ext_trampoline");
@@ -58,7 +58,8 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   PluginObj* volatile save_self = vm.ext_self;
   vm.ext_args_base = args_base;
   vm.ext_nargs = nargs;
-  vm.ext_kw = kw;
+  Dict* kwp = kw ? (Dict*)v_ptr(kw.value()) : nullptr;
+  vm.ext_kw = kwp;
   if (v_is_ptr(n->owner) && v_ptr(n->owner)->tt == T_PLUGIN)
     vm.ext_self = (PluginObj*)v_ptr(n->owner);
   Coroutine* volatile co0 = vm.co;
@@ -73,7 +74,7 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Value r = VAL_NONE;
   try {
   pyl_value rh = ((pyl_cfun_t)e->fn)(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm,
-                                     args_base, nargs, (pyl_kw*)kw, e->user);
+                                     args_base, nargs, (pyl_kw*)kwp, e->user);
   // 边界 B：C 帧已正常返回；若 C 侧只挂起而未抛，这里重抛。
   if (vm.err_pending) throw PylThrown{};
   r = hval(vm, rh);
@@ -272,7 +273,7 @@ static pyl_value x_kwarg(pyl_vm* v, const char* name) {
   AbiSlotGuard guard(vm);
   try {
     Value out;
-    if (dict_get_str(vm, vm.ext_kw, pyl_str_c(vm, name), &out)) return hret(vm, out);
+    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.ext_kw), pyl_str_c(vm, name), &out)) return hret(vm, out);
     return PYL_UNDEF;
   } catch (...) {
     guard.land();
@@ -452,7 +453,7 @@ static pyl_value x_new_module(pyl_vm* v, const char* name) {
     m->name = pyl_str_c(vm, name ? name : "plugin");
     m->globals = pyl_new_dict(vm);
     gc_barrier(vm, (GCObject*)m, v_ptrv(m->globals));  // 清扫期 Module 出生即 OLD、globals 可为幼年
-    dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), v_ptrv(m->name));
+    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__name__"), v_ptrv(m->name));
     return api_ret(vm, v_ptrv(m));
   } catch (...) {
     abi_oom_pending(vm);
@@ -583,7 +584,7 @@ static pyl_value x_new_set(pyl_vm* v, const pyl_value* items, uint32_t n, int fr
         list_push(vm, (List*)v_ptr(stv), iv);
       }
       for (uint32_t i = 0; i < ((List*)v_ptr(stv))->size; i++) {
-        dict_set(vm, ((Set*)v_ptr(sv))->items, ((List*)v_ptr(stv))->items[i], VAL_NONE);
+        dict_set(vm, ::pyl::root_arg(vm, ((Set*)v_ptr(sv))->items), ((List*)v_ptr(stv))->items[i], VAL_NONE);
       }
     }
     return api_ret(vm, sv);
@@ -599,14 +600,14 @@ static bool ext_lookup_exc(VM& vm, const char* module, const char* cls, Value* o
   Dict* scope = vm.builtins;
   if (module && *module && strcmp(module, "builtins") != 0) {
     Value mv;
-    if (!dict_get_str(vm, vm.modules, pyl_str_c(vm, module), &mv)) return false;
+    if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, module), &mv)) return false;
     if (!v_is_ptr(mv) || v_ptr(mv)->tt != T_MODULE) return false;
     scope = ((Module*)v_ptr(mv))->globals;
     if (!scope) return false;
   }
   if (!scope) return false;
   Value c;
-  if (!dict_get_str(vm, scope, pyl_str_c(vm, cls), &c)) return false;
+  if (!dict_get_str(vm, ::pyl::root_arg(vm, scope), pyl_str_c(vm, cls), &c)) return false;
   if (!v_is_ptr(c) || v_ptr(c)->tt != T_TYPE) return false;
   *out = c;
   return true;
@@ -747,7 +748,7 @@ static pyl_value x_find_global(pyl_vm* v, const char* module, const char* name, 
     Dict* scope = vm.builtins;
     if (module && *module && strcmp(module, "builtins") != 0) {
       Value mv;
-      if (!dict_get_str(vm, vm.modules, pyl_str_c(vm, module), &mv)) {
+      if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, module), &mv)) {
         if (err) *err = 1;
         return PYL_NONE;
       }
@@ -755,7 +756,7 @@ static pyl_value x_find_global(pyl_vm* v, const char* module, const char* name, 
       scope = ((Module*)v_ptr(mv))->globals;
     }
     Value out;
-    if (!scope || !dict_get_str(vm, scope, pyl_str_c(vm, name), &out)) {
+    if (!scope || !dict_get_str(vm, ::pyl::root_arg(vm, scope), pyl_str_c(vm, name), &out)) {
       if (err) *err = 1;
       return PYL_NONE;
     }
@@ -775,14 +776,12 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
   ExtSelfGuard esg(vm);  // 失败/成功都恢复：探测式 pcall 不属于被抛弃帧
   // H-08：PinGuard/hval 自身也可能 OOM 抛错（gc_pin 扩容），整个槽最外层纳入异常边界。
   try {
-    Dict* kw = nullptr;
     Value kwv = hval(vm, kwdict);
     if (vm.err_pending) { if (err) *err = 1; return PYL_NONE; }
     // 必须先于 entry_roots_n 快照构造：落点恢复水位后，守卫槽仍在有效区间内。
-    PinGuard pkw(vm, kwv);
+    Root<Dict> kwr(vm, kwv);
     if (kwdict != PYL_NONE) {
       if (!v_is_ptr(kwv) || v_ptr(kwv)->tt != T_DICT) { if (err) *err = 1; return PYL_NONE; }
-      kw = (Dict*)v_ptr(kwv);
     }
 
     Coroutine* volatile co0 = vm.co;
@@ -796,8 +795,7 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
       for (int i = 0; i < n; i++) av[(size_t)i] = hval(vm, args[i]);
       Value fnv = hval(vm, fn);
       if (vm.err_pending) throw PylThrown{};
-      kw = v_is_ptr(pkw.get()) ? (Dict*)v_ptr(pkw.get()) : nullptr;
-      Value out = pyl_call_kw(vm, fnv, n ? av.data() : nullptr, (uint32_t)n, kw);
+      Value out = pyl_call_kw(vm, fnv, n ? av.data() : nullptr, (uint32_t)n, kwr.handle());
       if (vm.err_pending) throw PylThrown{};  // 错误码版 raise：非抛出投递在边界统一转抛
       return api_ret(vm, out);
     } catch (const PylThrown&) {
@@ -837,7 +835,7 @@ static pyl_value x_kwargs(pyl_vm* v) {
       LocalPin lpk(vm, k);
       Value val = pyl_getitem(vm, dictv, k);
       LocalPin lpval(vm, val);
-      dict_set(vm, (Dict*)v_ptr(outv), k, val);
+      dict_set(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(outv)), k, val);
     }
     return api_ret(vm, outv);
   } catch (...) {
@@ -865,7 +863,7 @@ static int x_isinstance(pyl_vm* v, pyl_value val, pyl_value cls, int* err) {
   if (err) *err = 0;
   try {
     Value fn;
-    if (!dict_get_str(vm, vm.builtins, pyl_str_c(vm, "isinstance"), &fn)) {
+    if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "isinstance"), &fn)) {
       if (err) *err = 1;
       return -1;
     }
@@ -970,7 +968,7 @@ static int x_dict_set(pyl_vm* v, pyl_value d, pyl_value k, pyl_value val) {
     PinGuard p1(vm, dv);
     PinGuard p2(vm, kv);
     PinGuard p3(vm, vv);
-    dict_set(vm, (Dict*)v_ptr(dv), kv, vv);
+    dict_set(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(dv)), kv, vv);
   } catch (...) {
     guard.land();
     if (!vm.err_pending) abi_oom_pending(vm);
@@ -993,7 +991,7 @@ static int x_module_set(pyl_vm* v, pyl_value m, const char* name, pyl_value val)
   AbiSlotGuard guard(vm);
   try {
     PinGuard pmv(vm, mv), pvv(vm, vv);
-    dict_set_str(vm, ((Module*)v_ptr(pmv.get()))->globals, pyl_str_c(vm, name), pvv.get());
+    dict_set_str(vm, ::pyl::root_arg(vm, ((Module*)v_ptr(pmv.get()))->globals), pyl_str_c(vm, name), pvv.get());
   } catch (...) {
     guard.land();
     if (!vm.err_pending) abi_oom_pending(vm);
@@ -1331,7 +1329,7 @@ void pyl_vm_state_destroy(VM& vm) {
 
 // ABI v5：插件对象 __call__ 钩子分发。与 ext_trampoline 同型——设置 ext 帧上下文供
 // api->arg/nargs/kwarg 读取；钩子内抛错（异常）经本地落点恢复上下文后重抛。
-Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, Dict* kw) {
+Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, Handle<Dict> kw) {
   CallDepthGuard call_depth_guard(vm, "pyl_ext_plugin_call");
   ReentryGuard reentry_guard(vm, "pyl_ext_plugin_call");
   const pyl_obj_hooks* hk = po->hooks;
@@ -1342,7 +1340,8 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   PluginObj* volatile save_self = vm.ext_self;
   vm.ext_args_base = args_base;
   vm.ext_nargs = nargs;
-  vm.ext_kw = kw;
+  Dict* kwp = kw ? (Dict*)v_ptr(kw.value()) : nullptr;
+  vm.ext_kw = kwp;
   vm.ext_self = po;
   Coroutine* volatile co0 = vm.co;
   CallInfo* volatile ci0 = vm.co->ci;
@@ -1356,7 +1355,7 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   Value r = VAL_NONE;
   try {
   pyl_value rh = hk->call(&pyl_ext_api_v1, (pyl_vm*)(void*)&vm, args_base, nargs,
-                          (pyl_kw*)kw, po->self);
+                          (pyl_kw*)kwp, po->self);
   if (vm.err_pending) throw PylThrown{};
   r = hval(vm, rh);
   // H-13：陈旧句柄在 hval 中只登记 pending——必须转抛，不能以 None 成功返回。
@@ -1522,7 +1521,7 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
 
 // ---- loadlib(path, symbol) 内建 ----
 // f = loadlib("x.pil", "pyl_module_x") → 可调用（调用执行入口）loadlib("x.pil", "*")                → 仅加载链接，返回 True（Lua 语义）
-static Value n_loadlib(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_loadlib(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 2 ||
       !(v_is_ptr(vm.co->stack[args_base]) && v_ptr(vm.co->stack[args_base])->tt == T_STR) ||
       !(v_is_ptr(vm.co->stack[args_base + 1]) && v_ptr(vm.co->stack[args_base + 1])->tt == T_STR))
@@ -1563,13 +1562,13 @@ Value native_register_module(VM& vm, const char* modname) {
   m->name = pyl_str_c(vm, modname);
   m->globals = pyl_new_dict(vm);
   gc_barrier(vm, (GCObject*)m, v_ptrv(m->globals));  // 清扫期 Module 出生即 OLD、globals 可为幼年
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), v_ptrv(m->name));
-  dict_set_str(vm, vm.modules, m->name, v_ptrv(m));
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__name__"), v_ptrv(m->name));
+  dict_set_str(vm, ::pyl::root_arg(vm, vm.modules), m->name, v_ptrv(m));
   return v_ptrv(m);
 }
 
 void rt_register_loadlib(VM& vm) {
-  pyl_reg_native(vm, vm.builtins, "loadlib", n_loadlib);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, vm.builtins), "loadlib", n_loadlib);
 }
 
 }  // namespace pyl

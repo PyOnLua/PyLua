@@ -132,14 +132,14 @@ static void ts_handle_fill(SharedObj* s, ThreadSharedRegion* r) {
 // ---------------- 参数辅助 ----------------
 #define TSARG(i) (vm.co->stack[args_base + (i)])
 
-static Value ts_get_kw(VM& vm, Dict* kw, const char* key) {
+static Value ts_get_kw(VM& vm, Handle<Dict> kw, const char* key) {
   if (!kw || kw->elive == 0) return VAL_UNDEF;
   Value out = VAL_UNDEF;
-  if (dict_get_str(vm, kw, pyl_str_c(vm, key), &out)) return out;
+  if (dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, key), &out)) return out;
   return VAL_UNDEF;
 }
 
-static void ts_apply_kw(VM& vm, Value* slot, Dict* kw, const char* key, const char* who) {
+static void ts_apply_kw(VM& vm, Value* slot, Handle<Dict> kw, const char* key, const char* who) {
   Value kv = ts_get_kw(vm, kw, key);
   if (kv != VAL_UNDEF) {
     if (*slot != VAL_UNDEF)
@@ -149,7 +149,7 @@ static void ts_apply_kw(VM& vm, Value* slot, Dict* kw, const char* key, const ch
 }
 
 // 只接受一个关键字参数的调用点：未知键报 TypeError，不允许静默忽略
-static void ts_apply_one_kw(VM& vm, Value* slot, Dict* kw, const char* key, const char* who) {
+static void ts_apply_one_kw(VM& vm, Value* slot, Handle<Dict> kw, const char* key, const char* who) {
   if (kw && kw->elive) {
     size_t klen = strlen(key);
     for (uint32_t i = 0; i < kw->esize; i++) {
@@ -164,7 +164,7 @@ static void ts_apply_one_kw(VM& vm, Value* slot, Dict* kw, const char* key, cons
   ts_apply_kw(vm, slot, kw, key, who);
 }
 
-static void ts_reject_other_kw(VM& vm, Dict* kw, const char* const* keys, size_t nkeys,
+static void ts_reject_other_kw(VM& vm, Handle<Dict> kw, const char* const* keys, size_t nkeys,
                                const char* who) {
   if (!kw || !kw->elive) return;
   for (uint32_t i = 0; i < kw->esize; i++) {
@@ -411,20 +411,20 @@ static bool ts_self_is_map(VM& vm, uint32_t args_base, int nargs) {
 }
 
 // SharedMap 数值辅助（定义见后；Buffer 同名方法按 self.kind 分派到此处）
-static Value ts_map_num_load_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw,
+static Value ts_map_num_load_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
                                   uint32_t width, uint8_t kind, const char* who);
-static Value ts_map_num_store_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw,
+static Value ts_map_num_store_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
                                    uint32_t width, uint8_t kind, const char* who);
-static Value ts_map_num_add_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw,
+static Value ts_map_num_add_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
                                  uint32_t width, uint8_t kind, const char* who);
-static Value m_ts_map_put(VM& vm, uint32_t args_base, int nargs, Dict* kw);
+static Value m_ts_map_put(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 
 static inline ThreadSharedRegion* ts_region_of(SharedObj* s) {
   return (ThreadSharedRegion*)s->region;
 }
 
 // ---------------- 原生工厂 ----------------
-static Value n_ts_create_buffer(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value n_ts_create_buffer(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs < 1)
     pyl_error(vm, EXC_TYPE, "create_buffer() missing required argument 'size'");
   if (nargs > 2)
@@ -449,7 +449,7 @@ static Value n_ts_create_buffer(VM& vm, uint32_t args_base, int nargs, Dict* kw)
   return v_ptrv(s);
 }
 
-static Value n_ts_create_array(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value n_ts_create_array(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs < 2)
     pyl_error(vm, EXC_TYPE, "create_array() missing required arguments");
   if (nargs > 3)
@@ -479,7 +479,7 @@ static Value n_ts_create_array(VM& vm, uint32_t args_base, int nargs, Dict* kw) 
   return v_ptrv(s);
 }
 
-static Value n_ts_create_queue(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value n_ts_create_queue(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs < 2)
     pyl_error(vm, EXC_TYPE, "create_queue() missing required arguments");
   if (nargs > 3)
@@ -514,7 +514,7 @@ static Value n_ts_create_queue(VM& vm, uint32_t args_base, int nargs, Dict* kw) 
   return v_ptrv(s);
 }
 
-static Value n_ts_create_map(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value n_ts_create_map(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs < 2)
     pyl_error(vm, EXC_TYPE, "create_map() missing required arguments");
   if (nargs > 3)
@@ -550,7 +550,7 @@ static Value n_ts_create_map(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return v_ptrv(s);
 }
 
-static Value n_ts_open(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_ts_open(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "open() takes exactly 1 argument");
   Str* ns = ts_need_str(vm, TSARG(0), "open");
   if (ns->len > 95) pyl_error(vm, EXC_VALUE, "shared region name too long (max 95 bytes)");
@@ -572,7 +572,7 @@ static Value n_ts_open(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(s);
 }
 
-static Value n_ts_attach(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_ts_attach(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "attach() takes exactly 1 argument");
   int64_t id = 0;
   if (!v_as_int64(vm, TSARG(0), &id))
@@ -596,7 +596,7 @@ static Value n_ts_attach(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(s);
 }
 
-static Value n_ts_region_id(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_ts_region_id(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "region_id() takes exactly 1 argument");
   Value bv = TSARG(0);
   if (!(v_is_ptr(bv) && v_ptr(bv)->tt == T_SHARED))
@@ -607,7 +607,7 @@ static Value n_ts_region_id(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_int(vm, (int64_t)r->id);
 }
 
-static Value n_ts_unlink(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_ts_unlink(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "unlink() takes exactly 1 argument");
   Str* ns = ts_need_str(vm, TSARG(0), "unlink");
   if (ns->len > 95) pyl_error(vm, EXC_VALUE, "shared region name too long (max 95 bytes)");
@@ -641,7 +641,7 @@ static Value n_ts_unlink(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // ---------------- Buffer/Array/Queue 方法 ----------------
-static Value m_ts_view(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_ts_view(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   const char* who = "view";
   if (nargs > 4) pyl_error(vm, EXC_TYPE, "view() takes at most 3 arguments (%d given)", nargs - 1);
   Value ov = VAL_UNDEF, lv = VAL_UNDEF, rv = VAL_UNDEF;
@@ -675,7 +675,7 @@ static Value m_ts_view(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return pyl_new_shared_view(vm, MSELF, (uint32_t)off, (uint32_t)len, 1, ro ? 1 : 0);
 }
 
-static Value m_ts_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_read(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(2, "read");
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "read() takes 2 arguments (%d given)", nargs - 1);
   SharedObj* s = ts_self_obj(vm, "read", SHARED_KIND_BUFFER);
@@ -688,7 +688,7 @@ static Value m_ts_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(pyl_new_bytes(vm, s->data + off, (uint32_t)len));
 }
 
-static Value m_ts_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_write(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(2, "write");
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "write() takes 2 arguments (%d given)", nargs - 1);
   SharedObj* s = ts_self_obj(vm, "write", SHARED_KIND_BUFFER);
@@ -704,7 +704,7 @@ static Value m_ts_write(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-static Value m_ts_fill(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_fill(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "fill");
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "fill() takes 1 argument (%d given)", nargs - 1);
   SharedObj* s = ts_self_obj(vm, "fill", SHARED_KIND_BUFFER);
@@ -728,7 +728,7 @@ static uint8_t* ts_buf_ptr(VM& vm, SharedObj* s, Value offv, uint32_t width, uin
   return s->data + off;
 }
 
-static Value m_ts_load_i64(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_ts_load_i64(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (ts_self_is_map(vm, args_base, nargs))
     return ts_map_num_load_impl(vm, args_base, nargs, kw, 8, 0, "load_i64");
   MNEED(1, "load_i64");
@@ -740,7 +740,7 @@ static Value m_ts_load_i64(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return pyl_int(vm, v);
 }
 
-static Value m_ts_load_i32(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_ts_load_i32(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (ts_self_is_map(vm, args_base, nargs))
     return ts_map_num_load_impl(vm, args_base, nargs, kw, 4, 0, "load_i32");
   MNEED(1, "load_i32");
@@ -752,7 +752,7 @@ static Value m_ts_load_i32(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return pyl_int(vm, (int64_t)v);
 }
 
-static Value m_ts_load_f64(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_ts_load_f64(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (ts_self_is_map(vm, args_base, nargs))
     return ts_map_num_load_impl(vm, args_base, nargs, kw, 8, 2, "load_f64");
   MNEED(1, "load_f64");
@@ -766,7 +766,7 @@ static Value m_ts_load_f64(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return pyl_float(vm, d);
 }
 
-static Value m_ts_store_i64(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_ts_store_i64(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (ts_self_is_map(vm, args_base, nargs))
     return ts_map_num_store_impl(vm, args_base, nargs, kw, 8, 0, "store_i64");
   MNEED(2, "store_i64");
@@ -780,7 +780,7 @@ static Value m_ts_store_i64(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return VAL_NONE;
 }
 
-static Value m_ts_store_i32(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_ts_store_i32(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (ts_self_is_map(vm, args_base, nargs))
     return ts_map_num_store_impl(vm, args_base, nargs, kw, 4, 0, "store_i32");
   MNEED(2, "store_i32");
@@ -797,7 +797,7 @@ static Value m_ts_store_i32(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return VAL_NONE;
 }
 
-static Value m_ts_store_f64(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_ts_store_f64(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (ts_self_is_map(vm, args_base, nargs))
     return ts_map_num_store_impl(vm, args_base, nargs, kw, 8, 2, "store_f64");
   MNEED(2, "store_f64");
@@ -814,7 +814,7 @@ static Value m_ts_store_f64(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return VAL_NONE;
 }
 
-static Value m_ts_add_i64(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_ts_add_i64(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (ts_self_is_map(vm, args_base, nargs))
     return ts_map_num_add_impl(vm, args_base, nargs, kw, 8, 0, "add_i64");
   MNEED(2, "add_i64");
@@ -829,7 +829,7 @@ static Value m_ts_add_i64(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return pyl_int(vm, old);
 }
 
-static Value m_ts_cas_i64(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_cas_i64(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(3, "cas_i64");
   if (nargs > 4) pyl_error(vm, EXC_TYPE, "cas_i64() takes 3 arguments (%d given)", nargs - 1);
   SharedObj* s = ts_self_obj(vm, "cas_i64", SHARED_KIND_BUFFER);
@@ -843,7 +843,7 @@ static Value m_ts_cas_i64(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return ok ? VAL_TRUE : VAL_FALSE;
 }
 
-static Value m_ts_exchange_i64(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_exchange_i64(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(2, "exchange_i64");
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "exchange_i64() takes 2 arguments (%d given)", nargs - 1);
   SharedObj* s = ts_self_obj(vm, "exchange_i64", SHARED_KIND_BUFFER);
@@ -867,7 +867,7 @@ static int64_t ts_arr_index(VM& vm, SharedObj* s, Value v, const char* who) {
   return idx;
 }
 
-static Value m_ts_arr_load(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_arr_load(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "load");
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "load() takes 1 argument (%d given)", nargs - 1);
   SharedObj* s = ts_self_obj(vm, "load", SHARED_KIND_ARRAY);
@@ -915,7 +915,7 @@ static Value m_ts_arr_load(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
 }
 
-static Value m_ts_arr_store(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_arr_store(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(2, "store");
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "store() takes 2 arguments (%d given)", nargs - 1);
   SharedObj* s = ts_self_obj(vm, "store", SHARED_KIND_ARRAY);
@@ -998,7 +998,7 @@ static Value m_ts_arr_store(VM& vm, uint32_t args_base, int nargs, Dict*) {
     OUTEXPR;                                                                 \
   }
 
-static Value m_ts_arr_add(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_arr_add(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(2, "add");
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "add() takes 2 arguments (%d given)", nargs - 1);
   SharedObj* s = ts_self_obj(vm, "add", SHARED_KIND_ARRAY);
@@ -1083,7 +1083,7 @@ static Value m_ts_arr_add(VM& vm, uint32_t args_base, int nargs, Dict*) {
     return ok ? VAL_TRUE : VAL_FALSE;                                        \
   }
 
-static Value m_ts_arr_cas(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_arr_cas(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(3, "cas");
   if (nargs > 4) pyl_error(vm, EXC_TYPE, "cas() takes 3 arguments (%d given)", nargs - 1);
   SharedObj* s = ts_self_obj(vm, "cas", SHARED_KIND_ARRAY);
@@ -1151,7 +1151,7 @@ static uint64_t ts_parse_token(VM& vm, Value v, const char* who) {
   return (uint64_t)t;
 }
 
-static Value m_ts_reserve(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_ts_reserve(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   const char* who = "reserve";
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "reserve() takes at most 1 argument (%d given)", nargs - 1);
   Value tv = nargs >= 2 ? ARG(1) : VAL_UNDEF;
@@ -1174,7 +1174,7 @@ static Value m_ts_reserve(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return out;
 }
 
-static Value m_ts_acquire(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_ts_acquire(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   const char* who = "acquire";
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "acquire() takes at most 1 argument (%d given)", nargs - 1);
   Value tv = nargs >= 2 ? ARG(1) : VAL_UNDEF;
@@ -1198,7 +1198,7 @@ static Value m_ts_acquire(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return out;
 }
 
-static Value m_ts_commit(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_commit(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(2, "commit");
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "commit() takes 2 arguments (%d given)", nargs - 1);
   SharedObj* s = ts_self_obj(vm, "commit", SHARED_KIND_QUEUE);
@@ -1214,7 +1214,7 @@ static Value m_ts_commit(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-static Value m_ts_abort(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_abort(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "abort");
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "abort() takes 1 argument (%d given)", nargs - 1);
   SharedObj* s = ts_self_obj(vm, "abort", SHARED_KIND_QUEUE);
@@ -1225,7 +1225,7 @@ static Value m_ts_abort(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-static Value m_ts_release(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_release(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "release");
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "release() takes 1 argument (%d given)", nargs - 1);
   SharedObj* s = ts_self_obj(vm, "release", SHARED_KIND_QUEUE);
@@ -1236,7 +1236,7 @@ static Value m_ts_release(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-static Value m_ts_put(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_ts_put(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (ts_self_is_map(vm, args_base, nargs)) return m_ts_map_put(vm, args_base, nargs, kw);
   const char* who = "put";
   MNEED(1, who);
@@ -1270,7 +1270,7 @@ static Value m_ts_put(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return VAL_NONE;
 }
 
-static Value m_ts_recv(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_ts_recv(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   const char* who = "recv";
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "recv() takes at most 1 argument (%d given)", nargs - 1);
   Value tv = nargs >= 2 ? ARG(1) : VAL_UNDEF;
@@ -1303,7 +1303,7 @@ static void ts_q_counts(SharedObj* s, ThreadSharedRegion* r, uint64_t* out_n) {
   *out_n = n;
 }
 
-static Value m_ts_qsize(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_qsize(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base;
   if (nargs > 1) pyl_error(vm, EXC_TYPE, "qsize() takes no arguments");
   SharedObj* s = ts_self_obj(vm, "qsize", SHARED_KIND_QUEUE);
@@ -1313,7 +1313,7 @@ static Value m_ts_qsize(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_int(vm, (int64_t)n);
 }
 
-static Value m_ts_empty(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_empty(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base;
   if (nargs > 1) pyl_error(vm, EXC_TYPE, "empty() takes no arguments");
   SharedObj* s = ts_self_obj(vm, "empty", SHARED_KIND_QUEUE);
@@ -1323,7 +1323,7 @@ static Value m_ts_empty(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return n == 0 ? VAL_TRUE : VAL_FALSE;
 }
 
-static Value m_ts_full(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_full(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base;
   if (nargs > 1) pyl_error(vm, EXC_TYPE, "full() takes no arguments");
   SharedObj* s = ts_self_obj(vm, "full", SHARED_KIND_QUEUE);
@@ -1333,7 +1333,7 @@ static Value m_ts_full(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return n >= r->cap ? VAL_TRUE : VAL_FALSE;
 }
 
-static Value m_ts_token_state(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_token_state(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "_token_state");
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "_token_state() takes 1 argument");
   SharedObj* s = ts_self_obj(vm, "_token_state", SHARED_KIND_QUEUE);
@@ -1351,7 +1351,7 @@ static Value m_ts_token_state(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_int(vm, 0);
 }
 
-static Value m_ts_slot_view(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_slot_view(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "_slot_view");
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "_slot_view() takes 1 argument");
   SharedObj* s = ts_self_obj(vm, "_slot_view", SHARED_KIND_QUEUE);
@@ -1676,7 +1676,7 @@ static uint64_t ts_u64_arg(VM& vm, Value v, const char* who, const char* what) {
   return (uint64_t)x;
 }
 
-static Value ts_map_num_load_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw,
+static Value ts_map_num_load_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
                                   uint32_t width, uint8_t kind, const char* who) {
   MNEED(1, who);
   if (nargs > 3)
@@ -1736,7 +1736,7 @@ static Value ts_map_num_load_impl(VM& vm, uint32_t args_base, int nargs, Dict* k
   return pyl_int(vm, (int64_t)u);
 }
 
-static Value ts_map_num_store_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw,
+static Value ts_map_num_store_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
                                    uint32_t width, uint8_t kind, const char* who) {
   MNEED(1, who);
   if (nargs > 3)
@@ -1787,7 +1787,7 @@ static Value ts_map_num_store_impl(VM& vm, uint32_t args_base, int nargs, Dict* 
   return VAL_NONE;
 }
 
-static Value ts_map_num_add_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw,
+static Value ts_map_num_add_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
                                  uint32_t width, uint8_t kind, const char* who) {
   MNEED(1, who);
   if (nargs > 3)
@@ -1872,7 +1872,7 @@ static Value ts_map_num_add_impl(VM& vm, uint32_t args_base, int nargs, Dict* kw
 }
 
 // ---------------- SharedMap natives ----------------
-static Value m_ts_map_put(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_map_put(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(2, "put");
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "put() takes 2 arguments (%d given)", nargs - 1);
   SharedObj* s = ts_self_obj(vm, "put", SHARED_KIND_MAP);
@@ -1892,7 +1892,7 @@ static Value m_ts_map_put(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-static Value m_ts_map_get(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_ts_map_get(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   MNEED(1, "get");
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "get() takes at most 2 arguments (%d given)", nargs - 1);
   Value def = nargs >= 3 ? ARG(2) : VAL_UNDEF;
@@ -1901,7 +1901,7 @@ static Value m_ts_map_get(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return pyl_thread_shared_map_get(vm, MSELF, ARG(1), def, true);
 }
 
-static Value m_ts_map_get_str(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value m_ts_map_get_str(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   MNEED(1, "get_str");
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "get_str() takes at most 2 arguments (%d given)", nargs - 1);
   Value def = nargs >= 3 ? ARG(2) : VAL_UNDEF;
@@ -1917,19 +1917,19 @@ static Value m_ts_map_get_str(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return r;
 }
 
-static Value m_ts_map_delete(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_map_delete(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "delete");
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "delete() takes 1 argument (%d given)", nargs - 1);
   return pyl_thread_shared_map_del(vm, MSELF, ARG(1)) ? VAL_TRUE : VAL_FALSE;
 }
 
-static Value m_ts_map_contains(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_map_contains(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "contains");
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "contains() takes 1 argument (%d given)", nargs - 1);
   return pyl_thread_shared_map_contains(vm, MSELF, ARG(1)) ? VAL_TRUE : VAL_FALSE;
 }
 
-static Value m_ts_map_size(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_map_size(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base;
   if (nargs > 1) pyl_error(vm, EXC_TYPE, "size() takes no arguments");
   SharedObj* s = ts_self_obj(vm, "size", SHARED_KIND_MAP);
@@ -1937,7 +1937,7 @@ static Value m_ts_map_size(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_int(vm, (int64_t)n);
 }
 
-static Value m_ts_map_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_map_clear(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base;
   if (nargs > 1) pyl_error(vm, EXC_TYPE, "clear() takes no arguments");
   SharedObj* s = ts_self_obj(vm, "clear", SHARED_KIND_MAP);
@@ -1984,27 +1984,27 @@ static Value ts_map_list_impl(VM& vm, uint32_t args_base, int nargs, uint8_t whi
   return v_ptrv(out);
 }
 
-static Value m_ts_map_keys(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_map_keys(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs > 1) pyl_error(vm, EXC_TYPE, "keys() takes no arguments");
   return ts_map_list_impl(vm, args_base, nargs, 0, "keys");
 }
-static Value m_ts_map_values(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_map_values(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs > 1) pyl_error(vm, EXC_TYPE, "values() takes no arguments");
   return ts_map_list_impl(vm, args_base, nargs, 1, "values");
 }
-static Value m_ts_map_items(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_ts_map_items(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs > 1) pyl_error(vm, EXC_TYPE, "items() takes no arguments");
   return ts_map_list_impl(vm, args_base, nargs, 2, "items");
 }
 
 #define TS_MAP_NUM_FUNCS(TAG, WIDTH, KIND)                                              \
-  static Value m_ts_map_load_##TAG(VM& vm, uint32_t ab, int nargs, Dict* kw) {          \
+  static Value m_ts_map_load_##TAG(VM& vm, uint32_t ab, int nargs, Handle<Dict> kw) {          \
     return ts_map_num_load_impl(vm, ab, nargs, kw, (WIDTH), (KIND), "load_" #TAG);      \
   }                                                                                     \
-  static Value m_ts_map_store_##TAG(VM& vm, uint32_t ab, int nargs, Dict* kw) {         \
+  static Value m_ts_map_store_##TAG(VM& vm, uint32_t ab, int nargs, Handle<Dict> kw) {         \
     return ts_map_num_store_impl(vm, ab, nargs, kw, (WIDTH), (KIND), "store_" #TAG);    \
   }                                                                                     \
-  static Value m_ts_map_add_##TAG(VM& vm, uint32_t ab, int nargs, Dict* kw) {           \
+  static Value m_ts_map_add_##TAG(VM& vm, uint32_t ab, int nargs, Handle<Dict> kw) {           \
     return ts_map_num_add_impl(vm, ab, nargs, kw, (WIDTH), (KIND), "add_" #TAG);        \
   }
 
@@ -2184,14 +2184,14 @@ void rt_register_thread_shared(VM& vm) {
   // 关闭标志的复位在 pyl_threads_shutdown 完成 join 后执行（见 channel.cpp），
   // 不在每个新 VM 注册期无条件复位，避免与并发 shutdown/运行中的线程竞态。
   Module* m = (Module*)v_ptr(native_register_module(vm, "_thread_shared"));
-  pyl_reg_native(vm, m->globals, "create_buffer", n_ts_create_buffer);
-  pyl_reg_native(vm, m->globals, "create_array", n_ts_create_array);
-  pyl_reg_native(vm, m->globals, "create_queue", n_ts_create_queue);
-  pyl_reg_native(vm, m->globals, "create_map", n_ts_create_map);
-  pyl_reg_native(vm, m->globals, "open", n_ts_open);
-  pyl_reg_native(vm, m->globals, "attach", n_ts_attach);
-  pyl_reg_native(vm, m->globals, "region_id", n_ts_region_id);
-  pyl_reg_native(vm, m->globals, "unlink", n_ts_unlink);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_buffer", n_ts_create_buffer);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_array", n_ts_create_array);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_queue", n_ts_create_queue);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_map", n_ts_create_map);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "open", n_ts_open);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "attach", n_ts_attach);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "region_id", n_ts_region_id);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "unlink", n_ts_unlink);
 }
 
 void rt_register_thread_shared_methods(VM& vm) {

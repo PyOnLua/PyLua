@@ -368,7 +368,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       return sb.finish(vm, false);
     }
     case T_ARRAY:
-      return arr_repr(vm, (Array*)o);
+      return arr_repr(vm, ::pyl::root_arg<Array>(vm, (Array*)o));
     case T_FUNCTION: {
       Function* f = (Function*)o;
       return pyl_str_fmt(vm, "<function %s at %p>", f->p->name ? f->p->name->data : "<lambda>", (void*)o);
@@ -398,7 +398,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
             Str* mname = mn ? mn : pyl_str_c(vm, "?");
             Str* qn = mname;
             Value qv;
-            if (meta->dict && dict_get_str(vm, meta->dict, pyl_str_c(vm, "__qualname__"), &qv) &&
+            if (meta->dict && dict_get_str(vm, ::pyl::root_arg(vm, meta->dict), pyl_str_c(vm, "__qualname__"), &qv) &&
                 v_is_ptr(qv) && v_ptr(qv)->tt == T_STR)
               qn = (Str*)v_ptr(qv);
             else if (meta->qualname) qn = meta->qualname;
@@ -414,11 +414,11 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       const char* mod = nullptr;
       const char* qual = ty->qualname ? ty->qualname->data : nm;
       if (ty->dict) {
-        if (dict_get_str(vm, ty->dict, pyl_rstr(vm, RID_MODULE), &mv) && v_is_ptr(mv) &&
+        if (dict_get_str(vm, ::pyl::root_arg(vm, ty->dict), pyl_rstr(vm, RID_MODULE), &mv) && v_is_ptr(mv) &&
             v_ptr(mv)->tt == T_STR && ((Str*)v_ptr(mv))->len)
           mod = ((Str*)v_ptr(mv))->data;
         if (ty->prim_kind == 0xFF && ty != vm.object_type &&
-            dict_get_str(vm, ty->dict, pyl_str_c(vm, "__qualname__"), &qv) && v_is_ptr(qv) &&
+            dict_get_str(vm, ::pyl::root_arg(vm, ty->dict), pyl_str_c(vm, "__qualname__"), &qv) && v_is_ptr(qv) &&
             v_ptr(qv)->tt == T_STR)
           qual = ((Str*)v_ptr(qv))->data;
       }

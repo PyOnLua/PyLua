@@ -2019,24 +2019,21 @@ static Value re_arg_pattern(VM& vm, Value v, uint32_t flags) {
     return re_compile_wrapped(vm, v, flags);
   pyl_error(vm, EXC_TYPE, "re pattern must be str, bytes or compiled pattern");
 }
-static int64_t opt_int(VM& vm, uint32_t args_base, int nargs, Dict* kw, int idx, const char* name) {
+static int64_t opt_int(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw, int idx, const char* name) {
   int64_t v = 0;
   if (nargs > idx) return v_as_int64(vm, vm.co->stack[args_base + idx], &v) ? v : 0;
   Value kv;
-  if (kw && dict_get_str(vm, kw, pyl_str_c(vm, name), &kv) && v_as_int64(vm, kv, &v)) return v;
+  if (kw && dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), &kv) && v_as_int64(vm, kv, &v)) return v;
   return 0;
 }
-static uint32_t opt_flags(VM& vm, uint32_t args_base, int nargs, Dict* kw, int idx) {
+static uint32_t opt_flags(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw, int idx) {
   return (uint32_t)opt_int(vm, args_base, nargs, kw, idx, "flags");
 }
 
 // ---- 模块形实现——不对外注册，Pattern 方法 rm_* 与 stdlib/re.pyl 前端经此复用
-static Value rn_compile(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+static Value rn_compile(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 1);
   Value pat = nargs >= 1 ? ARG(0) : VAL_NONE;
   if (nargs < 1 || !((v_is_ptr(pat) && v_ptr(pat)->tt == T_STR) || v_is_byteslike(pat)))
@@ -2049,13 +2046,10 @@ static void need_args(VM& vm, int nargs, int n, const char* who) {
     pyl_error(vm, EXC_TYPE, "%s() missing required argument%s (%d given, need %d)", who,
               n - 1 == 1 ? "" : "s", nargs < 0 ? 0 : nargs, n);
 }
-static Value rn_match(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value rn_match(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   need_args(vm, nargs, 2, "match");
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 2);
   Value pat = ARG(0);  // flags 的 kw 查询可重入搬迁：之后按当前栈槽重取
   RootScope s(vm);
@@ -2066,13 +2060,10 @@ static Value rn_match(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   SubjV sv = subj_view(vm, ARG(1), "subject");
   return re_do_match(vm, re, ARG(1), 0, 0, sv.n);
 }
-static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   need_args(vm, nargs, 2, "findall");
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 2);
   Value pat = ARG(0);
   RootScope s(vm);
@@ -2110,13 +2101,10 @@ static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   });
   return v_ptrv(out);
 }
-static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   need_args(vm, nargs, 2, "finditer");
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 2);
   Value pat = ARG(0);
   RootScope s(vm);  // re / out / Match 槽统一由作用域回收
@@ -2138,13 +2126,10 @@ static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return v_ptrv(out);
 }
 // sub(subn=false) / subn(subn=true)：单次扫描完成替换并统计命中次数
-static Value re_sub_common(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool want_count) {
+static Value re_sub_common(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw, bool want_count) {
   need_args(vm, nargs, 3, want_count ? "subn" : "sub");
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 4);
   Value pat = ARG(0);
   RootScope s(vm);  // re / subj / Match 槽统一由作用域回收
@@ -2291,16 +2276,13 @@ static Value re_sub_common(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool
   Value vals[2] = {s.get(sres), cntv};
   return v_ptrv(pyl_new_tuple(vm, vals, 2));
 }
-static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   return re_sub_common(vm, args_base, nargs, kw, false);
 }
-static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value rn_split(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   need_args(vm, nargs, 2, "split");
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 3);
   Value pat = ARG(0);
   RootScope s(vm);  // re / out / 临时项槽统一由作用域回收
@@ -2338,7 +2320,7 @@ static Value rn_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   list_push(vm, out, tail);
   return v_ptrv(out);
 }
-static Value rn_escape(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rn_escape(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 1 || !((v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR) ||
                      v_is_byteslike(ARG(0))))
     pyl_error(vm, EXC_TYPE, "re.escape expects str or bytes");
@@ -2364,12 +2346,11 @@ static Value rn_escape(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // Pattern.match/search/fullmatch 的可选 pos/endpos（位置参数或关键字）。
 // 语义对齐 CPython：pos<0 钳到 0；endpos<0 或 pos>endpos/len → 无匹配；
 // endpos>len 钳到 len；锚点/后顾仍按完整主串判定。
-static bool re_bounds(VM& vm, uint32_t args_base, int nargs, Dict* kw,
+static bool re_bounds(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
                       const SubjV& sv, const char* who, uint32_t* pos, uint32_t* endpos) {
   if (nargs > 4)
     pyl_error(vm, EXC_TYPE, "%s() takes at most 3 arguments (%d given)", who, nargs - 1);
-  // pos/endpos 两次查 kw：generic 键的 __eq__ 可搬迁字典，每次从根槽重取。
-  Rooted<Dict*> pkw(vm, kw);
+  // pos/endpos 两次查 kw：generic 键的 __eq__ 可搬迁字典，Handle 槽随 GC 更新。
   int64_t p = 0, e = (int64_t)sv.n;
   bool has_end = false;
   auto rd = [&](int idx, const char* name, int64_t* out) -> bool {
@@ -2379,8 +2360,7 @@ static bool re_bounds(VM& vm, uint32_t args_base, int nargs, Dict* kw,
       return true;
     }
     Value kv;
-    Dict* k = pkw.get();
-    if (k && dict_get_str(vm, k, pyl_str_c(vm, name), &kv)) {
+    if (kw && dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), &kv)) {
       if (!v_as_int64(vm, kv, out))
         pyl_error(vm, EXC_TYPE, "%s must be an integer", name);
       return true;
@@ -2402,7 +2382,7 @@ static bool re_bounds(VM& vm, uint32_t args_base, int nargs, Dict* kw,
 
 // pos/endpos 的对外单位：str=码点，bytes=字节。re_bounds 按对外单位钳位后，
 // 匹配器仍用字节偏移，这里统一换算（str 主串的锚点/后顾也按完整主串字节判定）。
-static bool re_bounds_units(VM& vm, uint32_t args_base, int nargs, Dict* kw, const SubjV& sv,
+static bool re_bounds_units(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw, const SubjV& sv,
                             Value subj, const char* who, uint32_t* pos, uint32_t* endpos) {
   // 默认 pos=0/endpos=len：str 主串免整串码点计数与两次码点→字节换算（长非 ASCII 热路径）
   if (nargs <= 2 && (!kw || kw->elive == 0)) {
@@ -2421,7 +2401,7 @@ static bool re_bounds_units(VM& vm, uint32_t args_base, int nargs, Dict* kw, con
   return true;
 }
 
-static Value rm_match(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value rm_match(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   need_args(vm, nargs, 2, "match");
   Regex* re = as_regex(vm, MSELF);
   subj_check_mix(vm, re, ARG(1));
@@ -2431,7 +2411,7 @@ static Value rm_match(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     return VAL_NONE;
   return re_do_match(vm, re, ARG(1), 0, p, e);
 }
-static Value rm_search(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value rm_search(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   need_args(vm, nargs, 2, "search");
   Regex* re = as_regex(vm, MSELF);
   subj_check_mix(vm, re, ARG(1));
@@ -2441,7 +2421,7 @@ static Value rm_search(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     return VAL_NONE;
   return re_do_match(vm, re, ARG(1), 1, p, e);
 }
-static Value rm_fullmatch(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value rm_fullmatch(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   need_args(vm, nargs, 2, "fullmatch");
   Regex* re = as_regex(vm, MSELF);
   subj_check_mix(vm, re, ARG(1));
@@ -2451,39 +2431,39 @@ static Value rm_fullmatch(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     return VAL_NONE;
   return re_do_match(vm, re, ARG(1), 2, p, e);
 }
-static Value rm_findall(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value rm_findall(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   return rn_findall(vm, args_base, nargs, kw);
 }
-static Value rm_finditer(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value rm_finditer(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   return rn_finditer(vm, args_base, nargs, kw);
 }
-static Value rm_sub(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value rm_sub(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   return rn_sub(vm, args_base, nargs, kw);
 }
-static Value rm_subn(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value rm_subn(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   return re_sub_common(vm, args_base, nargs, kw, true);
 }
-static Value rm_split(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value rm_split(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   return rn_split(vm, args_base, nargs, kw);
 }
 // Pattern.groupindex → {名: 组号}（方法形——CPython 为属性，见语言规范 §9a）Pattern.pattern
-static Value rm_pattern(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rm_pattern(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   return as_regex(vm, MSELF)->pattern;
 }
-static Value rm_groupindex(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rm_groupindex(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   Regex* re = as_regex(vm, MSELF);
   const RegexProg* prog = (const RegexProg*)re->prog;
   Dict* d = pyl_new_dict(vm);
   for (auto& np : prog->names) {
     Str* name = pyl_str_new(vm, np.first.data(), (uint32_t)np.first.size(), true);
-    dict_set_str(vm, d, name, pyl_int(vm, (int64_t)np.second));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), name, pyl_int(vm, (int64_t)np.second));
   }
   return v_ptrv(d);
 }
 
 // ---- Match 方法 ----
-static Value mm_group(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_group(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   ReMatch* m = as_match(vm, MSELF);
   if (nargs <= 2) {  // 无索引（=0）或单索引（int/命名）→ 字符串
     uint32_t g = 0;
@@ -2502,18 +2482,18 @@ static Value mm_group(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_ptrv(pyl_new_tuple(vm, t->items, t->size));
 }
-static Value mm_groupdict(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_groupdict(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   ReMatch* m = as_match(vm, MSELF);
   const RegexProg* prog = (const RegexProg*)m->re->prog;
   Dict* d = pyl_new_dict(vm);
   for (auto& np : prog->names) {
     Str* name = pyl_str_new(vm, np.first.data(), (uint32_t)np.first.size(), true);
     Value gs = match_group_val(vm, m, np.second);
-    dict_set_str(vm, d, name, gs == VAL_UNDEF ? VAL_NONE : gs);
+    dict_set_str(vm, ::pyl::root_arg(vm, d), name, gs == VAL_UNDEF ? VAL_NONE : gs);
   }
   return v_ptrv(d);
 }
-static Value mm_groups(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_groups(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   ReMatch* m = as_match(vm, MSELF);
   List* t = pyl_new_list(vm);
   for (uint32_t g = 1; g <= m->ngrp; g++) {
@@ -2551,17 +2531,17 @@ static int32_t match_span_unit(VM& vm, ReMatch* m, int32_t b) {
   }
   return (int32_t)cp;
 }
-static Value mm_start(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_start(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   ReMatch* m = as_match(vm, MSELF);
   uint32_t g = opt_group_idx(vm, m, args_base, nargs);
   return pyl_int(vm, match_span_unit(vm, m, m->spans[2 * g]));
 }
-static Value mm_end(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_end(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   ReMatch* m = as_match(vm, MSELF);
   uint32_t g = opt_group_idx(vm, m, args_base, nargs);
   return pyl_int(vm, match_span_unit(vm, m, m->spans[2 * g + 1]));
 }
-static Value mm_span(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_span(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   ReMatch* m = as_match(vm, MSELF);
   uint32_t g = opt_group_idx(vm, m, args_base, nargs);
   Value kv[2] = {pyl_int(vm, match_span_unit(vm, m, m->spans[2 * g])),
@@ -2570,7 +2550,7 @@ static Value mm_span(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 static void re_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
-  pyl_reg_native(vm, m->globals, name, fn);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), name, fn);
 }
 static void re_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
   reg_method(vm, k, name, fn);  // 唯一实身（methods.cpp）
@@ -2635,25 +2615,25 @@ void rt_register_re(VM& vm) {
   // re.error（继承 Exception；编译错误抛其实例）
   {
     Value cc;
-    if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__create_class__"), &cc) &&
+    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__create_class__"), &cc) &&
         vm.exc_types[EXC_EXCEPTION]) {
       Value args[3] = {v_ptrv(pyl_str_c(vm, "error")),
                        v_ptrv(pyl_new_tuple(vm, (Value[]){v_ptrv(vm.exc_types[EXC_EXCEPTION])}, 1)),
                        v_ptrv(pyl_new_dict(vm))};
       Value cls = pyl_call(vm, cc, args, 3);
-      dict_set_str(vm, m->globals, pyl_str_c(vm, "error"), cls);
+      dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "error"), cls);
     }
   }
 
   // 模块名 _re（单下划线=原生内核）：只挂编译、转义与 error 类
   re_mod_fn(vm, m, "compile", rn_compile);
   re_mod_fn(vm, m, "escape", rn_escape);
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "I"), pyl_int(vm, RE_I));
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "IGNORECASE"), pyl_int(vm, RE_I));
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "S"), pyl_int(vm, RE_S));
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "DOTALL"), pyl_int(vm, RE_S));
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "M"), pyl_int(vm, RE_M));
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "MULTILINE"), pyl_int(vm, RE_M));
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "I"), pyl_int(vm, RE_I));
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "IGNORECASE"), pyl_int(vm, RE_I));
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "S"), pyl_int(vm, RE_S));
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "DOTALL"), pyl_int(vm, RE_S));
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "M"), pyl_int(vm, RE_M));
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "MULTILINE"), pyl_int(vm, RE_M));
 
   re_method(vm, PK_REGEX, "match", rm_match);
   re_method(vm, PK_REGEX, "search", rm_search);

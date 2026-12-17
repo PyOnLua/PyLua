@@ -159,13 +159,16 @@ void arr_set_elem(VM& vm, Array* a, uint32_t i, Value v) {
   arr_encode_elem(vm, a->tc, a->data + (size_t)i * k_tcs[a->tc].isz, v);
 }
 
-bool arr_elem_eq(VM& vm, Array* a, uint32_t i, Value v) {
+bool arr_elem_eq(VM& vm, Handle<Array> ha, uint32_t i, Value v) {
+  Rooted<Array*> a(vm, ha.value());
   // == 按元素值（跨型码等值语义的底座：元素装箱后 pyl_eq——int/double 数值等值）
   return pyl_eq(vm, arr_get_elem(vm, a, i), v);
 }
 
-bool arr_eq(VM& vm, Array* a, Array* b) {
-  if (a == b) return true;
+bool arr_eq(VM& vm, Handle<Array> ha, Handle<Array> hb) {
+  Rooted<Array*> a(vm, ha.value());
+  Rooted<Array*> b(vm, hb.value());
+  if (a.get() == b.get()) return true;
   if (a->size != b->size) return false;
   for (uint32_t i = 0; i < a->size; i++) {
     if (i >= a->size || i >= b->size) return false;  // pyl_eq 可跑用户 __eq__ 并缩容任一表
@@ -178,7 +181,7 @@ namespace {
 
 // ---- 方法（MSELF=Array*） ----
 
-static Value m_arr_append(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_arr_append(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "append");
   PinGuard pa(vm, MSELF);  // array 可搬：arr_encode 走 v_as_int64/v_as_double（__index__ 是 GC 点）
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
@@ -196,7 +199,7 @@ static void arr_reserve_add(VM& vm, Array* a, uint32_t add) {
   arr_reserve(vm, a, (uint32_t)need);
 }
 
-static Value m_arr_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_arr_extend(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "extend");
   PinGuard pa(vm, MSELF);  // array 可搬：迭代/编码回调里会跑 GC
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
@@ -226,14 +229,14 @@ static Value m_arr_extend(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-static Value m_arr_tobytes(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_arr_tobytes(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   Array* a = (Array*)v_ptr(MSELF);
   uint64_t nb = (uint64_t)a->size * arr_itemsize(a);
   if (nb > 0xFFFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "array tobytes too large");
   return v_ptrv(pyl_new_bytes(vm, a->data, (uint32_t)nb));
 }
 
-static Value m_arr_frombytes(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_arr_frombytes(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "frombytes");
   PinGuard pa(vm, MSELF);  // array 可搬：pyl_buffer_view 可跑用户代码
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
@@ -251,7 +254,7 @@ static Value m_arr_frombytes(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-static Value m_arr_fromlist(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_arr_fromlist(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "fromlist");
   PinGuard pa(vm, MSELF);  // array 可搬：迭代/编码回调里会跑 GC
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
@@ -266,7 +269,7 @@ static Value m_arr_fromlist(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-static Value m_arr_tolist(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_arr_tolist(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   Array* a = (Array*)v_ptr(MSELF);
   Rooted<List*> l(vm, pyl_new_list(vm));  // 精确根：结果列表跨逐元素装箱存活
   for (uint32_t i = 0; i < a->size; i++) {
@@ -275,18 +278,18 @@ static Value m_arr_tolist(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(l);
 }
 
-static Value m_arr_count(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_arr_count(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "count");
   PinGuard pa(vm, MSELF);  // array 可搬：arr_elem_eq → pyl_eq 可跑用户 __eq__
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   uint32_t c = 0;
   for (uint32_t i = 0; i < A()->size; i++) {
-    if (arr_elem_eq(vm, A(), i, MARG(1))) c++;
+    if (arr_elem_eq(vm, ::pyl::root_arg<Array>(vm, A()), i, MARG(1))) c++;
   }
   return pyl_int(vm, (int64_t)c);
 }
 
-static Value m_arr_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_arr_index(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "index");
   PinGuard pa(vm, MSELF);  // array 可搬：v_as_int64 / __eq__ 都是 GC 点
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
@@ -307,13 +310,13 @@ static Value m_arr_index(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   for (int64_t i = st; i < en; i++) {
     if (i < 0 || (uint32_t)i >= A()->size) break;  // __eq__ 重入缩容：边界已失效
-    if (arr_elem_eq(vm, A(), (uint32_t)i, MARG(1))) return pyl_int(vm, i);
+    if (arr_elem_eq(vm, ::pyl::root_arg<Array>(vm, A()), (uint32_t)i, MARG(1))) return pyl_int(vm, i);
   }
   pyl_error(vm, EXC_VALUE, "array.index(x): x not in array");
   return VAL_NONE;
 }
 
-static Value m_arr_insert(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_arr_insert(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(2, "insert");
   PinGuard pa(vm, MSELF);  // array 可搬：__index__ / arr_encode_elem 都是 GC 点
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
@@ -336,7 +339,7 @@ static Value m_arr_insert(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-static Value m_arr_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_arr_pop(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   PinGuard pa(vm, MSELF);  // array 可搬：v_as_int64 可跑 __index__
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   if (A()->exports) pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
@@ -357,13 +360,13 @@ static Value m_arr_pop(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return out;
 }
 
-static Value m_arr_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_arr_remove(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "remove");
   PinGuard pa(vm, MSELF);  // array 可搬：arr_elem_eq → pyl_eq 可跑用户 __eq__
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   if (A()->exports) pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
   for (uint32_t i = 0; i < A()->size; i++) {
-    if (arr_elem_eq(vm, A(), i, MARG(1))) {
+    if (arr_elem_eq(vm, ::pyl::root_arg<Array>(vm, A()), i, MARG(1))) {
       if (i >= A()->size) break;  // __eq__ 重入缩容：目标元素已被移走
       // __eq__ 可重入建 memoryview(a) 导出缓冲：缩容前复核（与入口检查同律）
       if (A()->exports) pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
@@ -378,7 +381,7 @@ static Value m_arr_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-static Value m_arr_reverse(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_arr_reverse(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   Array* a = (Array*)v_ptr(MSELF);
   if (a->size < 2) return VAL_NONE;  // 空/单元素：旧版 a->size-1 无符号下溢 → 越界读写
   uint8_t isz = arr_itemsize(a);
@@ -391,7 +394,7 @@ static Value m_arr_reverse(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-static Value m_arr_buffer_info(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_arr_buffer_info(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   Array* a = (Array*)v_ptr(MSELF);
   // CPython 3.12 实测：(address, length) 二元组（3.15 同型——非 dict）
   Value kv[2] = {pyl_len_val(vm, (uint64_t)(uintptr_t)a->data), pyl_int(vm, (int64_t)a->size)};
@@ -399,11 +402,11 @@ static Value m_arr_buffer_info(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // typecode / itemsize 只读属性
-static Value m_arr_typecode(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_arr_typecode(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   Array* a = (Array*)v_ptr(MSELF);
   return v_ptrv(pyl_str_new(vm, &k_tcs[a->tc].code, 1, true));
 }
-static Value m_arr_itemsize(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_arr_itemsize(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   Array* a = (Array*)v_ptr(MSELF);
   return pyl_int(vm, arr_itemsize(a));
 }
@@ -411,7 +414,8 @@ static Value m_arr_itemsize(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }  // namespace
 
 // repr / 拼接 / 重复（object.cpp pyl_repr/pyl_arith 调用）
-Str* arr_repr(VM& vm, Array* a) {
+Str* arr_repr(VM& vm, Handle<Array> ha) {
+  Rooted<Array*> a(vm, ha.value());
   std::string s = "array('";
   CxxGuard<std::string> gs(vm, &s);  // 元素 __repr__ 可重入/抛错；累积串可达 MB 级
   s.push_back(k_tcs[a->tc].code);
@@ -482,7 +486,7 @@ Array* arr_slice(VM& vm, Array* a, int64_t lo, int64_t hi, int64_t st) {
 namespace {
 
 // 构造：array(typecode[, initializer])——prim_type_call PK_ARRAY 分支转发
-Value array_ctor(VM& vm, uint32_t args_base, int nargs, Dict*) {
+Value array_ctor(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "array() takes at least 1 argument (0 given)");
   Value tcv = ARG(0);
   if (!(v_is_ptr(tcv) && v_ptr(tcv)->tt == T_STR && ((Str*)v_ptr(tcv))->len == 1))
@@ -536,16 +540,16 @@ void rt_register_array_core(VM& vm) {
   // typecode/itemsize 是数据属性（object.cpp lookup/getattr 双路拦截），不作方法登记
 
   Module* m = (Module*)v_ptr(native_register_module(vm, "array"));
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "array"), v_ptrv(vm.prim_types[PK_ARRAY]));
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "typecodes"),
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "array"), v_ptrv(vm.prim_types[PK_ARRAY]));
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "typecodes"),
                v_ptrv(pyl_str_new(vm, "bBhHiIlLqQfd", 12, true)));
 }
 
 // prim_type_call PK_ARRAY 分支转发（vm.cpp）
-Value arr_type_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+Value arr_type_construct(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (kw && kw->elive)
     pyl_error(vm, EXC_TYPE, "array() takes no keyword arguments");
-  return array_ctor(vm, args_base, nargs, nullptr);
+  return array_ctor(vm, args_base, nargs, Handle<Dict>());
 }
 
 }  // namespace pyl

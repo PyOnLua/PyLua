@@ -134,7 +134,7 @@ static Value map_conv_to(VM& vm, const M& m) {
     PinGuard kpin(vm, kvv);  // 键的短根：键转完到 dict_set 之间隔着值的转换（可跑脚本）
     Value vv = Conv<typename M::mapped_type>::to(vm, kv.second);
     PinGuard vpin(vm, vv);   // dict_set 内先跑键的 __hash__（可触发 GC），值此时还不是任何容器的元素
-    dict_set(vm, d, kpin.get(), vpin.get());
+    dict_set(vm, ::pyl::root_arg(vm, d), kpin.get(), vpin.get());
   }
   return v_ptrv(d);
 }
@@ -409,7 +409,7 @@ static Value invoke_free_void(VM& vm, uint32_t ab, void (*f)(Args...),
 }
 
 // 宿主桥的实参校验：各 Thunk 原先一律 (void)nargs 之后按sizeof...(Args) 读 stack[ab+I]
-static inline void check_host_args(VM& vm, Native* self, int nargs, size_t want, Dict* kw) {
+static inline void check_host_args(VM& vm, Native* self, int nargs, size_t want, Handle<Dict> kw) {
   const char* nm = self->name ? self->name->data : "native function";
   if (kw && kw->elive)
     pyl_error(vm, EXC_TYPE, "%s() takes no keyword arguments", nm);
@@ -521,7 +521,7 @@ struct Thunk;
 
 template <typename Ret, typename... Args>
 struct Thunk<Ret(Args...)> {
-  static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
+  static Value call(VM& vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
     check_host_args(vm, self, nargs, sizeof...(Args), kw);
     return host_try_call(vm, [&]() {
@@ -532,7 +532,7 @@ struct Thunk<Ret(Args...)> {
 };
 template <typename... Args>
 struct Thunk<void(Args...)> {
-  static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
+  static Value call(VM& vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
     check_host_args(vm, self, nargs, sizeof...(Args), kw);
     return host_try_call(vm, [&]() {
@@ -546,7 +546,7 @@ struct Thunk<void(Args...)> {
 template <typename Ret, typename... Args>
 struct Thunk<std::function<Ret(Args...)>> {
   using Fn = std::function<Ret(Args...)>;
-  static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
+  static Value call(VM& vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
     check_host_args(vm, self, nargs, sizeof...(Args), kw);
     Fn* f = (Fn*)self->user;
@@ -566,7 +566,7 @@ struct Thunk<std::function<Ret(Args...)>> {
 template <typename... Args>
 struct Thunk<std::function<void(Args...)>> {
   using Fn = std::function<void(Args...)>;
-  static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
+  static Value call(VM& vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
     check_host_args(vm, self, nargs, sizeof...(Args), kw);
     Fn* f = (Fn*)self->user;
@@ -605,7 +605,7 @@ inline void free_ctor_box(void* p) { free(p); }
 // 成员函数桥
 template <typename T, typename Ret, typename... Args>
 struct MemberThunk {
-  static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
+  static Value call(VM& vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
     check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);  // 鍚?self
     auto* mb = (MemberBox<Ret (T::*)(Args...)>*)self->user;
@@ -618,7 +618,7 @@ struct MemberThunk {
 };
 template <typename T, typename... Args>
 struct MemberThunk<T, void, Args...> {
-  static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
+  static Value call(VM& vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
     check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);
     auto* mb = (MemberBox<void (T::*)(Args...)>*)self->user;
@@ -631,7 +631,7 @@ struct MemberThunk<T, void, Args...> {
 };
 template <typename T, typename Ret, typename... Args>
 struct MemberThunkC {
-  static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
+  static Value call(VM& vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
     check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);
     auto* mb = (MemberBox<Ret (T::*)(Args...) const>*)self->user;
@@ -644,7 +644,7 @@ struct MemberThunkC {
 };
 template <typename T, typename... Args>
 struct MemberThunkC<T, void, Args...> {
-  static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
+  static Value call(VM& vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
     check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);
     auto* mb = (MemberBox<void (T::*)(Args...) const>*)self->user;
@@ -659,7 +659,7 @@ struct MemberThunkC<T, void, Args...> {
 // 字段 getter 桥
 template <typename T, typename F>
 struct FieldThunk {
-  static Value call(VM& vm, uint32_t ab, int nargs, Dict* kw) {
+  static Value call(VM& vm, uint32_t ab, int nargs, Handle<Dict> kw) {
     Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
     check_host_args(vm, self, nargs, 1, kw);  // 浠?self
     auto* mb = (MemberBox<F T::*>*)self->user;
@@ -688,14 +688,14 @@ class Engine {
     if (!env_) {
       // 构造到入 env_ 之间只有分配——不是 GC 点，无需挂根
       Dict* d = pyl_new_dict_old(*vm_);  // 非移动：Engine 长期缓存裸 Dict*
-      dict_set_str(*vm_, d, pyl_str_c(*vm_, "__name__"),
+      dict_set_str(*vm_, ::pyl::root_arg(*vm_, d), pyl_str_c(*vm_, "__name__"),
                v_ptrv(pyl_str_c(*vm_, "__main__")));
       Module* m = (Module*)gc_alloc(*vm_, T_MODULE, sizeof(Module));
       m->name = nullptr;  // 字段先清（gc_alloc 不清零）
       m->globals = nullptr;
       m->name = pyl_str_c(*vm_, "__main__");
       m->globals = d;
-      dict_set_str(*vm_, vm_->modules, m->name, v_ptrv(m));
+      dict_set_str(*vm_, ::pyl::root_arg(*vm_, vm_->modules), m->name, v_ptrv(m));
       env_ = d;  // 全部可抛点之后才缓存：中途 OOM 长跳时缓存不指向未挂根的 dict
     }
     return env_;
@@ -750,7 +750,7 @@ class Engine {
     }
     CxxGuard<std::string> gsrc(*vm_, &src);  // 编译/执行 OOM 异常时释放源缓冲
     // __file__ = 脚本文件绝对路径（run_source 则不定义——与 CLI / CPython 同）
-    return pyl_run_source_env(*vm_, src.data(), (uint32_t)src.size(), path, env(), path);
+    return pyl_run_source_env(*vm_, src.data(), (uint32_t)src.size(), path, ::pyl::root_arg<Dict>(*vm_, env()), path);
   }
   int run_source(const char* src) {
     if (!src) {  // L3：空指针与 uint32 长度溢出守卫
@@ -762,7 +762,7 @@ class Engine {
       set_error("run_source: source too large");
       return 2;
     }
-    return pyl_run_source_env(*vm_, src, (uint32_t)n, "<embed>", env());
+    return pyl_run_source_env(*vm_, src, (uint32_t)n, "<embed>", ::pyl::root_arg<Dict>(*vm_, env()));
   }
 
   Value global(const char* name) { return global_of("__main__", name); }
@@ -776,8 +776,8 @@ class Engine {
       // 普通 str 键表走无临时 Str 的字节视图探测（免每次调用驻留查找/分配）；
       // generic 表含任意键 __eq__ 语义，回退原路径。
       bool hit = vm_->modules->generic
-                     ? dict_get_str(*vm_, vm_->modules, pyl_str_c(*vm_, module), &m)
-                     : dict_get_str_view(*vm_, vm_->modules, module,
+                     ? dict_get_str(*vm_, ::pyl::root_arg(*vm_, vm_->modules), pyl_str_c(*vm_, module), &m)
+                     : dict_get_str_view(*vm_, ::pyl::root_arg(*vm_, vm_->modules), module,
                                          (uint32_t)strlen(module), &m);
       if (!hit) return VAL_NONE;
       if (!(v_is_ptr(m) && v_ptr(m)->tt == T_MODULE)) return VAL_NONE;
@@ -786,8 +786,8 @@ class Engine {
     if (!d) return VAL_NONE;
     Value out;
     bool hit = d->generic
-                   ? dict_get_str(*vm_, d, pyl_str_c(*vm_, name), &out)
-                   : dict_get_str_view(*vm_, d, name, (uint32_t)strlen(name), &out);
+                   ? dict_get_str(*vm_, ::pyl::root_arg(*vm_, d), pyl_str_c(*vm_, name), &out)
+                   : dict_get_str_view(*vm_, ::pyl::root_arg(*vm_, d), name, (uint32_t)strlen(name), &out);
     if (!hit) return VAL_NONE;
     return out;
   }
@@ -1053,7 +1053,7 @@ class Engine {
    public:
     ClassBinder(Engine& e, const char* name) : eng_(e) {
       Value cc;
-      if (!dict_get_str(*e.vm_, e.vm_->builtins, pyl_str_c(*e.vm_, "__create_class__"), &cc))
+      if (!dict_get_str(*e.vm_, ::pyl::root_arg(*e.vm_, e.vm_->builtins), pyl_str_c(*e.vm_, "__create_class__"), &cc))
         pyl_error(*e.vm_, EXC_RUNTIME, "__create_class__ missing");
       Value args[3] = {v_ptrv(pyl_str_c(*e.vm_, name)),
                        v_ptrv(pyl_new_tuple(*e.vm_, nullptr, 0)),
@@ -1063,14 +1063,14 @@ class Engine {
       // 不缓存 Type::dict：类型字典是可搬 T_DICT，def_class() 与后续 .def()/.ctor() 之间
       // 若发生 GC，缓存的裸 Dict* 即悬垂。统一经 type()->dict 现取（Type 本身不搬）。
       // 娉ㄥ唽杩?builtins 骞剁粡鎸佷箙鏍硅〃淇濇椿
-      dict_set_str(*e.vm_, e.vm_->builtins, pyl_str_c(*e.vm_, name), cls_);
+      dict_set_str(*e.vm_, ::pyl::root_arg(*e.vm_, e.vm_->builtins), pyl_str_c(*e.vm_, name), cls_);
       e.hold(cls_);
     }
     Type* type() const { return (Type*)v_ptr(cls_); }
 
     template <typename... Args>
     ClassBinder& ctor() {
-      auto thunk = +[](VM& vm, uint32_t ab, int nargs, Dict* kw) -> Value {
+      auto thunk = +[](VM& vm, uint32_t ab, int nargs, Handle<Dict> kw) -> Value {
         Native* self = (Native*)v_ptr(vm.co->stack[ab - 1]);
         check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);  // self + 构造实参
         CtorBox* cb = (CtorBox*)self->user;
@@ -1157,7 +1157,7 @@ class Engine {
       w->b = VAL_NONE;    // 无 setter
       w->c = VAL_NONE;    // 无 fdel（gc_alloc 不清零：四槽逐一写全）
       w->d = VAL_NONE;    // 无 doc
-      dict_set_str(*eng_.vm_, type()->dict, pyl_str_c(*eng_.vm_, fname), v_ptrv(w));
+      dict_set_str(*eng_.vm_, ::pyl::root_arg(*eng_.vm_, type()->dict), pyl_str_c(*eng_.vm_, fname), v_ptrv(w));
       eng_.vm_->type_dict_epoch++;  // 类字典变更：使旧属性/描述符 IC 失效（M14）
       return *this;
     }
@@ -1182,8 +1182,8 @@ class Engine {
       m->globals = nullptr;
       m->name = pyl_str_c(*vm_, "__embed_roots__");
       m->globals = pyl_new_dict_old(*vm_);  // 非移动：Engine 长期缓存裸 Dict*
-      dict_set_str(*vm_, m->globals, m->name, v_ptrv(m->name));
-      dict_set_str(*vm_, vm_->modules, m->name, v_ptrv(m));
+      dict_set_str(*vm_, ::pyl::root_arg(*vm_, m->globals), m->name, v_ptrv(m->name));
+      dict_set_str(*vm_, ::pyl::root_arg(*vm_, vm_->modules), m->name, v_ptrv(m));
       roots_ = m->globals;  // 全部可抛点之后才缓存（同 env()）
     }
     return roots_;
@@ -1191,13 +1191,13 @@ class Engine {
   int64_t hold(Value v) {
     // roots 鎳掑缓涓庢暣鏁伴敭鐨?dict_set 閮藉彧鏈夊垎閰嶁€斺€斿叆琛ㄥ墠鏃犻渶涓存椂鏍?
     int64_t h = roots_next_++;
-    dict_set(*vm_, roots(), pyl_int(*vm_, h), v);
+    dict_set(*vm_, ::pyl::root_arg(*vm_, roots()), pyl_int(*vm_, h), v);
     return h;
   }
-  bool release(int64_t h) { return dict_del(*vm_, roots(), pyl_int(*vm_, h)); }
+  bool release(int64_t h) { return dict_del(*vm_, ::pyl::root_arg(*vm_, roots()), pyl_int(*vm_, h)); }
   Value held(int64_t h) {
     Value out;
-    if (!dict_get(*vm_, roots(), pyl_int(*vm_, h), &out)) return VAL_NONE;
+    if (!dict_get(*vm_, ::pyl::root_arg(*vm_, roots()), pyl_int(*vm_, h), &out)) return VAL_NONE;
     return out;
   }
 
@@ -1218,7 +1218,7 @@ class Engine {
     n->name = pyl_str_c(*vm_, name);
     n->fn = fn;
     n->user = user;
-    dict_set_str(*vm_, d, n->name, v_ptrv(n));
+    dict_set_str(*vm_, ::pyl::root_arg(*vm_, d), n->name, v_ptrv(n));
     vm_->type_dict_epoch++;  // 类字典变更：使旧描述符/属性缓存失效（M14）
   }
   // 成员盒（平凡析构）登记：Engine 析构统一 operator delete
@@ -1312,10 +1312,10 @@ class Engine {
   // 取 asyncio.run
   Value asyncio_run_fn() {
     Value m;
-    if (!dict_get_str(*vm_, vm_->modules, pyl_str_c(*vm_, "asyncio"), &m) ||
+    if (!dict_get_str(*vm_, ::pyl::root_arg(*vm_, vm_->modules), pyl_str_c(*vm_, "asyncio"), &m) ||
         !(v_is_ptr(m) && v_ptr(m)->tt == T_MODULE)) {
       Value imp;
-      if (!dict_get_str(*vm_, vm_->builtins, pyl_str_c(*vm_, "__import__"), &imp))
+      if (!dict_get_str(*vm_, ::pyl::root_arg(*vm_, vm_->builtins), pyl_str_c(*vm_, "__import__"), &imp))
         return VAL_NONE;
       Value name = v_ptrv(pyl_str_c(*vm_, "asyncio"));
       PinGuard pname(*vm_, name);  // 跨 pyl_pcall 保活实参（同下方 prun）
@@ -1332,7 +1332,7 @@ class Engine {
       m = r;  // 导入成功即已登记 vm.modules（常驻根）
     }
     Value fn;
-    if (!dict_get_str(*vm_, ((Module*)v_ptr(m))->globals,
+    if (!dict_get_str(*vm_, ::pyl::root_arg(*vm_, ((Module*)v_ptr(m))->globals),
                   pyl_str_c(*vm_, "run"), &fn))
       return VAL_NONE;
     return fn;

@@ -56,6 +56,9 @@ struct Type;
 struct Shape;
 struct LocalPin;
 struct PinNode;
+template <class T> class Handle;
+template <class T> class Root;
+template <class T> struct Rooted;
 
 // ---- §6.1 指令编码：op(7) A(8) k(1) B(8) C(8)，Lua 5.4 同型 ----
 using Instruction = uint32_t;
@@ -259,7 +262,7 @@ enum ProtoFlags : uint32_t {
 // attrs：函数属性字典=__dict__（惰性建；nullptr=从未挂过属性）
 struct Function { GCObject h; Proto* p; Upvalue** upvals; uint8_t nupvals; List* defaults;
                   List* kw_defaults; Dict* attrs; Dict* slots; };  // kw_defaults：仅关键字形参默认值（VAL_NONE=必填）
-using NativeFn = Value (*)(VM& vm, uint32_t args_base, int nargs, Dict* kw);  // 索引式栈参数 + 关键字参数
+using NativeFn = Value (*)(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);  // 索引式栈参数 + 关键字参数
 // user：宿主绑定层桥接载荷；user_free 非空表示 user 归本对象所有（GC 回收时调用，loadlib 的 ExtFn 用）
 struct Native   { GCObject h; Str* name; NativeFn fn; void* user; void (*user_free)(void*); Value owner; };
 struct Bound    { GCObject h; Value self; Value func; };
@@ -1216,23 +1219,23 @@ bool    u32str_in_str(Str* hay, U32Str* ne);                            // u in 
 // str → 码点数组解码（容错，同 from_str 口径；cap 为槽位数，返回写入个数，不越界）
 uint32_t u32_decode_str(Str* s, uint32_t* out, uint32_t cap);
 constexpr uint32_t U32_STACK_CPS = 64;  // 文本实参归一的栈缓冲容量（码点）：超长 str 实参落临时对象
-Value   u32str_ctor(VM& vm, uint32_t args_base, int nargs, Dict* kw);   // u32str(...) 构造承接
+Value   u32str_ctor(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);   // u32str(...) 构造承接
 void    rt_register_u32str_methods(VM& vm);                             // 方法表（runtime/u32str_methods.cpp）
 void    reg_method(VM& vm, PrimKind k, const char* name, NativeFn fn);  // 方法表登记（methods.cpp）
 // 建.Native 并登记进任意 Dict（builtins/模块 globals/类字典…）
-Native* pyl_reg_native(VM& vm, Dict* target, const char* name, NativeFn fn, void* user = nullptr);
+Native* pyl_reg_native(VM& vm, Handle<Dict> target, const char* name, NativeFn fn, void* user = nullptr);
 // 抛模块级异常类实例：类从 vm.modules[mod].globals[cls] 取，调用 cls(msg) 后 pyl_throw
 [[noreturn]] void pyl_throw_module_exc(VM& vm, const char* mod, const char* cls,
                                        const char* fallback_fmt, const char* msg,
                                        const char* exc_msg = nullptr);
 // str.format 核心（methods.cpp；u32str.format 经 to_str 复用同一语法）
-Str*    str_format_impl(VM& vm, Str* fmt, uint32_t args_base, int nargs, Dict* kw);
+Str*    str_format_impl(VM& vm, Str* fmt, uint32_t args_base, int nargs, Handle<Dict> kw);
 // find 族 start/end 取参 + 切片钳位（n = 主单位长度）
 void    find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,
                          const char* who, int64_t* st, int64_t* en);
 int64_t arg_maxsplit(VM& vm, uint32_t args_base, int nargs, int which);
 // encode/decode 公共取参：encoding/errors 位置 + kw 双通道（methods.cpp；str/u32str/bytes 共用）
-void    codec_args(VM& vm, uint32_t args_base, int nargs, Dict* kw,
+void    codec_args(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
                    Str* self_name, Value* enc, Value* errs);
 inline uint32_t str_hash(const char* p, uint32_t n) {
   uint64_t h = 1469598103934665603ull;
@@ -1324,7 +1327,7 @@ Value  dec_divmod(VM& vm, Value a, Value b);  // divmod（(q,r) Python 符号；
 // Context 属性拦截（object.cpp get/setattr 咽喉点）+ 构造器（prim_type_call 分发）
 bool   dec_ctx_getattr(VM& vm, DecCtx* c, Str* name, Value* out);
 void   dec_ctx_setattr(VM& vm, DecCtx* c, Str* name, Value v);
-Value  dec_ctx_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw);
+Value  dec_ctx_construct(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 Value  dec_round_builtin(VM& vm, Value d, int64_t nd, bool has_nd);
 
 // 容器构造：全部返回【未根】对象；调用方必须立即写回栈槽/容器，或显式 Rooted/PinGuard 后再跨 safepoint。
@@ -1338,36 +1341,36 @@ Tuple*  pyl_new_tuple_n(VM& vm, uint32_t n);  // 半建元组：len=0 分配，�
 Dict*   pyl_new_dict(VM& vm);
 Dict*   pyl_new_dict_tmp(VM& vm);
 Dict*   pyl_new_dict_old(VM& vm);  // 直接落老年代（非移动）：宿主/引擎长期裸 Dict* 缓存
-bool    dict_get(VM& vm, Dict* d, Value k, Value* out);
-void    dict_reserve(VM& vm, Dict* d, uint32_t n);  // 预置容量（字面量/kwargs 已知条目数）
-int32_t dict_find_index(VM& vm, Dict* d, Value k);
-void    dict_set(VM& vm, Dict* d, Value k, Value v);   // 覆盖或插入（保序）
+bool    dict_get(VM& vm, Handle<Dict> d, Value k, Value* out);
+void    dict_reserve(VM& vm, Handle<Dict> d, uint32_t n);  // 预置容量（字面量/kwargs 已知条目数）
+int32_t dict_find_index(VM& vm, Handle<Dict> d, Value k);
+void    dict_set(VM& vm, Handle<Dict> d, Value k, Value v);   // 覆盖或插入（保序）
 // 查找即插入：单趟探测——未命中插入并返回 true，命中返回 false 且值不动。
-bool    dict_add_if_absent(VM& vm, Dict* d, Value k, Value v);
-bool    dict_del(VM& vm, Dict* d, Value k);
-void    dict_clear(VM& vm, Dict* d);  // 清空：释放条目块与索引表（不跑用户代码、不分配）
-void    dict_del_at(VM& vm, Dict* d, uint32_t ei);  // 按条目下标删（不重入；ei 须是当前活条目）
+bool    dict_add_if_absent(VM& vm, Handle<Dict> d, Value k, Value v);
+bool    dict_del(VM& vm, Handle<Dict> d, Value k);
+void    dict_clear(VM& vm, Handle<Dict> d);  // 清空：释放条目块与索引表（不跑用户代码、不分配）
+void    dict_del_at(VM& vm, Handle<Dict> d, uint32_t ei);  // 按条目下标删（不重入；ei 须是当前活条目）
 // 字符串键专用变体：键恒为 Str*
-bool     dict_get_str(VM& vm, Dict* d, Str* k, Value* out);
+bool     dict_get_str(VM& vm, Handle<Dict> d, Str* k, Value* out);
 // VM 内部元数据专用：generic 表也按 str 键直接探测，不执行用户 __hash__/__eq__。
-bool     dict_get_str_internal(VM& vm, Dict* d, Str* k, Value* out);
-void     dict_set_str_internal(VM& vm, Dict* d, Str* k, Value v);
-bool     dict_get_str_join_view(VM& vm, Dict* d, const char* a, uint32_t an, char sep,
+bool     dict_get_str_internal(VM& vm, Handle<Dict> d, Str* k, Value* out);
+void     dict_set_str_internal(VM& vm, Handle<Dict> d, Str* k, Value v);
+bool     dict_get_str_join_view(VM& vm, Handle<Dict> d, const char* a, uint32_t an, char sep,
                                 const char* b, uint32_t bn, Value* out);  // 无临时 Str 查找 a<sep>b
-bool     dict_get_str_view(VM& vm, Dict* d, const char* p, uint32_t n, Value* out);  // 无临时 Str 查找 p
-void     dict_set_str(VM& vm, Dict* d, Str* k, Value v);
-bool     dict_del_str(VM& vm, Dict* d, Str* k);
+bool     dict_get_str_view(VM& vm, Handle<Dict> d, const char* p, uint32_t n, Value* out);  // 无临时 Str 查找 p
+void     dict_set_str(VM& vm, Handle<Dict> d, Str* k, Value v);
+bool     dict_del_str(VM& vm, Handle<Dict> d, Str* k);
 // 清扫/析构路径专用：删 int 键且不做删除后整理（不 rehash、不分配、不抛错）。
-bool     dict_del_int_no_rehash(VM& vm, Dict* d, int64_t k);
-int32_t  dict_find_index_str(VM& vm, Dict* d, Str* k);
+bool     dict_del_int_no_rehash(VM& vm, Handle<Dict> d, int64_t k);
+int32_t  dict_find_index_str(VM& vm, Handle<Dict> d, Str* k);
 Range*  pyl_new_range(VM& vm, int64_t a, int64_t b, int64_t step);
 Slice*  pyl_new_slice(VM& vm, Value start, Value stop, Value step);
-Value   pyl_slice_indices(VM& vm, Slice* s, int64_t len);  // slice.indices(length)（CPython AdjustIndices 同型）
+Value   pyl_slice_indices(VM& vm, Handle<Slice> s, int64_t len);  // slice.indices(length)（CPython AdjustIndices 同型）
 Set*    pyl_new_set(VM& vm, bool frozen);
 Set*    pyl_new_set_tmp(VM& vm, bool frozen);
-bool    set_add(VM& vm, Set* s, Value v);      // 已存在返回 false
-bool    set_has(VM& vm, Set* s, Value v);
-bool    set_add_str(VM& vm, Set* s, Str* k);   // 已存在返回 false
+bool    set_add(VM& vm, Handle<Set> s, Value v);      // 已存在返回 false
+bool    set_has(VM& vm, Handle<Set> s, Value v);
+bool    set_add_str(VM& vm, Handle<Set> s, Str* k);   // 已存在返回 false
 File*   pyl_new_file(VM& vm, FILE* fp, bool writable, bool binary = false,
                     Str* enc = nullptr, Str* errs = nullptr,
                     Str* name = nullptr, Str* mode_s = nullptr);
@@ -1427,15 +1430,15 @@ void        arr_set_elem(VM& vm, Array* a, uint32_t i, Value v);
 uint8_t     arr_itemsize(const Array* a);
 char        arr_typecode_char(const Array* a);
 void        arr_reserve(VM& vm, Array* a, uint32_t need_elems);
-bool        arr_eq(VM& vm, Array* a, Array* b);
-bool        arr_elem_eq(VM& vm, Array* a, uint32_t i, Value v);
-Str*        arr_repr(VM& vm, Array* a);
+bool        arr_eq(VM& vm, Handle<Array> a, Handle<Array> b);
+bool        arr_elem_eq(VM& vm, Handle<Array> a, uint32_t i, Value v);
+Str*        arr_repr(VM& vm, Handle<Array> a);
 Array*      arr_concat(VM& vm, Array* a, Array* b);
 Array*      arr_repeat(VM& vm, Array* a, int64_t n);
 Array*      arr_slice(VM& vm, Array* a, int64_t lo, int64_t hi, int64_t st);
-Value       arr_type_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw);
+Value       arr_type_construct(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 void        rt_register_array_core(VM& vm);   // array 模块（runtime/array_mod.cpp）
-Value       lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw);
+Value       lru_call(VM& vm, uint32_t func_idx, int nargs, Handle<Dict> kw);
 void        rt_register_lru(VM& vm);          // lru_cache 内核（runtime/lru_mod.cpp）
 void    bytearray_reserve(VM& vm, ByteArray* b, uint32_t need);
 void    bytearray_push(VM& vm, ByteArray* b, uint8_t c);
@@ -1457,7 +1460,7 @@ inline uint32_t v_bl_len(Value v) {
 }
 DictView* pyl_new_dictview(VM& vm, Dict* d, uint8_t kind);  // 0 keys/1 values/2 items
 MappingProxy* pyl_new_mappingproxy(VM& vm, Dict* d);         // 类 __dict__ 的只读视图
-Set*    pyl_dictview_as_set(VM& vm, DictView* v);           // keys/items 物化（调用方挂根）
+Set*    pyl_dictview_as_set(VM& vm, Handle<DictView> v);           // keys/items 物化（调用方挂根）
 // ---------------- memoryview ----
 // 1 维 'B' 视图：owner=bytes（只读）|bytearray（可写，导出计数 +1）。调用方保证 owner 已挂根
 MemView* pyl_new_memview(VM& vm, Value owner);
@@ -1555,7 +1558,7 @@ void     pyl_descr_set_call_fn(VM& vm, Value descr, Value fn, Value obj, Value v
 // 结果按描述符/普通函数绑定到 self；未命中返回 VAL_UNDEF。用于 __set_name__ 等类创建钩子。
 Value    pyl_lookup_special(VM& vm, Value self, Str* name);
 // 三描述符构造（prim_type_call PK_PROPERTY/PK_CLASSMETHOD/PK_STATICMETHOD 承接；pk 取 PrimKind）
-Value    pyl_descr_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw, uint8_t pk);
+Value    pyl_descr_construct(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw, uint8_t pk);
 int      pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw);  // IC 消费：1=方法 2=值 3=慢路径（自身不重入）
 int      pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out);  // 0 ok / 1 err(out=exc)
 // 原生保护调用：pyl_pcall 同款落点下运行 fn(vm, ud)——fn 内抛错（分配失败/脚本异常上抛）被本层接住，*out=异常值、返回 1
@@ -1602,8 +1605,8 @@ Str*  pyl_strvalue(VM& vm, Value v);                       // str
 const char* pyl_type_name(VM& vm, Value v);                // 临时缓冲，立即使用
 
 Value pyl_call(VM& vm, Value f, Value* args, uint32_t nargs);      // 通用调用（native/脚本）
-Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Dict* kw);
-Value pyl_make_module_fn(VM& vm, Proto* p, Dict* env);  // 模块顶层闭包：proto 包 0 号 upvalue=env 的零参函数（eval/exec/REPL 同型）
+Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Handle<Dict> kw);
+Value pyl_make_module_fn(VM& vm, Proto* p, Handle<Dict> env);  // 模块顶层闭包：proto 包 0 号 upvalue=env 的零参函数（eval/exec/REPL 同型）
 // 容错 UTF-8 解码唯一实现（object.cpp 的 str 码点口径与 codec.cpp 的 pyl_utf8_get 共用）：
 // 非法/截断/坏续字节/孤立续字节/0xF5+ 前导 → U+FFFD 且 adv=1；
 // 超长编码（含 0xC0/0xC1 前导）/代理项/>U+10FFFF → U+FFFD 且 adv=need（按整序列前进）。
@@ -1649,9 +1652,9 @@ inline int pyl_hexval(int c) {  // 字符→值；非法返回 -1
   return -1;
 }
 Value pyl_type_of(VM& vm, Value v);
-Value pyl_create_class_call(VM& vm, uint32_t args_base, int nargs, Dict* kw = nullptr);  // type(name, bases, dict, **kwds) 三参建类（__create_class__ 同体；可重入）
+Value pyl_create_class_call(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);  // type(name, bases, dict, **kwds) 三参建类（__create_class__ 同体；可重入）
 // 调用元类 = 建类：meta 是被直接调用的元类（M('C',, {})）——它的身份参与元类推导，新类的元类即它
-Value pyl_create_class_as(VM& vm, Value meta, uint32_t args_base, int nargs, Dict* kw = nullptr);
+Value pyl_create_class_as(VM& vm, Value meta, uint32_t args_base, int nargs, Handle<Dict> kw);
 [[noreturn]] void pyl_throw(VM& vm, Value exc);
 void pyl_set_pending_error(VM& vm, Value exc);  // 非抛出投递（C 插件边界用）
 [[noreturn]] void pyl_error(VM& vm, ExcKind kind, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
@@ -1678,7 +1681,7 @@ Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg);
 // OSError 带 errno 抛出
 [[noreturn]] void pyl_os_error(VM& vm, int eno, Str* filename = nullptr);
 Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored);
-Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, List* args);
+Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, Handle<List> args);
 void pyl_gen_close_for_gc(VM& vm, Coroutine* co);  // GC 终结：执行 finally（静默吞异常）
 Value pyl_arith(VM& vm, Op op, Value a, Value b);
 Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b);
@@ -1703,14 +1706,14 @@ Str*   pyl_str_abs_path(VM& vm, const char* path);
 bool   pyl_diag_extract_line(const char* buf, uint32_t len, uint32_t line,
                              char* out, uint32_t outcap);
 int     pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname);
-int     pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Dict* env);  // REPL 持久 env
-int     pyl_run_proto(VM& vm, Proto* p, Dict* env);  // 执行已编译 Proto（.plc）
+int     pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Handle<Dict> env);  // REPL 持久 env
+int     pyl_run_proto(VM& vm, Proto* p, Handle<Dict> env);  // 执行已编译 Proto（.plc）
 // 脚本文件入口（同上三者的重载）：另把 file 的绝对路径写入执行环境的 __file__（每次调用按 file 覆写）。
 // 无 file 的重载不定义 __file__——-c / REPL / 宿主 run_source 语义（CPython 同）
 int     pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* file);
-int     pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Dict* env,
+int     pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Handle<Dict> env,
                            const char* file);
-int     pyl_run_proto(VM& vm, Proto* p, Dict* env, const char* file);
+int     pyl_run_proto(VM& vm, Proto* p, Handle<Dict> env, const char* file);
 void    pyl_print_exc(VM& vm, Value exc);  // 宿主 / CLI 层：按顶层未捕获异常的格式打印已捕获的异常（须在保护调用下）
 
 // 编译 API（compiler/）
@@ -1740,7 +1743,7 @@ int    pyl_aio_send(VM& vm, int fd, const char* data, uint32_t len); // → toke
 int    pyl_aio_accept(VM& vm, int lfd);                              // → token
 void   pyl_aio_close(VM& vm, int fd);
 size_t pyl_aio_pending(VM& vm);
-void   pyl_aio_poll_take(VM& vm, int timeout_ms, List* out);  // poll+取事件（tuple 列表）
+void   pyl_aio_poll_take(VM& vm, int timeout_ms, Handle<List> out);  // poll+取事件（tuple 列表）
 // 跨线程唤醒：warm=登记等待前置（owner 线程，保证唤醒通道就绪）
 void*  pyl_aio_warm(VM& vm);
 void*  pyl_aio_wake_handle(VM& vm);  // 本 VM 的唤醒句柄；未 warm 过返回 nullptr
@@ -1782,7 +1785,7 @@ void pyl_run_threads_module(VM& vm);       // threads 懒加载（首次 import 
 void rt_register_core(VM& vm);
 void rt_register_methods(VM& vm);
 void rt_register_stdlib(VM& vm);
-Value sy_breakpointhook(VM& vm, uint32_t args_base, int nargs, Dict* kw);  // breakpoint() 默认钩子
+Value sy_breakpointhook(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);  // breakpoint() 默认钩子
 
 // ---- 调试体系（runtime/monitoring.cpp） ----
 void rt_register_monitoring(VM& vm);          // sys.monitoring / sys._getframe 等
@@ -1799,7 +1802,7 @@ void mon_unwind_frame(VM& vm, CallInfo* ci);  // 帧被异常弹出：PY_UNWIND 
 void mon_exception_handled(VM& vm, CallInfo* ci, uint32_t off);
 void mon_stop_iteration(VM& vm, Proto* p, uint32_t off, Value value);  // FORITER/FORLOOP 耗尽
 bool mon_c_events_active(VM& vm);             // C_RETURN/C_RAISE 活跃（IC 让路）
-Value mon_native_call(VM& vm, NativeFn fn, uint32_t args_base, int nargs, Dict* kw,
+Value mon_native_call(VM& vm, NativeFn fn, uint32_t args_base, int nargs, Handle<Dict> kw,
                       Value callable, Proto* p, uint32_t off);
 void mon_frame_pop(VM& vm, CallInfo* ci);     // 正常弹帧：移出帧缓存并失效
 void mon_frame_pop_dead(VM& vm, CallInfo* ci);  // 协程回收路径：失效缓存项但不 rehash 字典
@@ -1812,13 +1815,13 @@ bool mon_frame_setattr(VM& vm, FrameObj* f, Str* name, Value v);
 Str* mon_frame_repr(VM& vm, FrameObj* f);
 // 函数 __code__ 载体（object.cpp；monitoring 的 Code 缓存复用同一构造）
 Value pyl_code_from_proto(VM& vm, Proto* p);
-Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw);
-Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Dict* kw);
-Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Dict* kw);
-Value pyl_ser_registry(VM& vm, uint32_t args_base, int nargs, Dict* kw);
+Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+Value pyl_ser_registry(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 // 内部字节入口（不进脚本 API）：编码缓冲所有权交调用方（malloc/free）；loads 直接解析外部字节。
 bool pyl_ser_dumps_buf(VM& vm, Value v, char** p, uint32_t* n);
-Value pyl_ser_loads_buf(VM& vm, const char* p, uint32_t n, Dict* classes);
+Value pyl_ser_loads_buf(VM& vm, const char* p, uint32_t n, Handle<Dict> classes);
 void rt_register_re(VM& vm);        // re 模块（regex.cpp）
 void*   pyl_dylib_open(const char* path, char* errbuf, int errcap);  // → LibCtx；失败 nullptr+errbuf
 void*   pyl_dylib_sym(void* lib, const char* sym);                   // → 符号地址；失败 nullptr
@@ -1836,7 +1839,7 @@ Type* pyl_plugin_type(VM& vm, const pyl_obj_hooks* hooks);   // 懒建/命中 pe
 void  pyl_plugin_types_destroy(VM& vm);                     // vm_destroy：释放缓存节点（Type 随 GC）
 void  gc_barrier_value(VM& vm, Value v);                    // 插件 barrier 槽：增量 major 把新值置灰
 // 插件 __call__ 钩子分发：设置/恢复 ext 帧上下文，异常在本地保护帧恢复后重抛（vm.cpp precall）
-Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, Dict* kw);
+Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, Handle<Dict> kw);
 // ABI v8 钩子桥：内部 Value ↔ 句柄转换、临时帧建立/回收、ext_self 设置/恢复。
 Value pyl_ext_hook_getattr(VM& vm, PluginObj* po, Str* name, int* err);
 int   pyl_ext_hook_setattr(VM& vm, PluginObj* po, Str* name, Value v);
@@ -1856,7 +1859,7 @@ void  rt_register_decimal_core(VM& vm);  // _decimal 模块（decimal 核心原�
 void  rt_register_base64_core(VM& vm);
 void  rt_register_csv(VM& vm);           // _csv 模块（csv 解析/写出内核；runtime/csv_mod.cpp；前端 stdlib/csv.pyl）
 // _csv 对象面（csv_mod.cpp；core/vm 经此委托，状态机不外泄）
-Value csv_dialect_construct(VM& vm, uint32_t args_base, int nargs, Dict* kw);
+Value csv_dialect_construct(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 bool  csv_dialect_getattr(VM& vm, CsvDialect* d, Str* name, Value* out);
 bool  csv_reader_next(VM& vm, Value reader, Value* out);   // false=耗尽；错误经 pyl_error/csv_throw 上抛
 void rt_run_prelude(VM& vm);
@@ -2053,7 +2056,9 @@ struct Rooted {
  private:
   T obj;  // 缓存：仅供本类内部调试读取；唯一真相是槽（get/operator*）
  public:
-  Rooted(VM& vm_, T o) : vm(vm_), co(vm_.co), slot(gc_pin(vm_, v_ptrv(o))), obj(o) {}
+  Rooted(VM& vm_, T o) : vm(vm_), co(vm_.co), slot(gc_pin(vm_, o ? v_ptrv(o) : VAL_NONE)), obj(o) {}
+  // 从 Value 建立（允许 VAL_NONE/null 槽：get() 返回 nullptr）
+  Rooted(VM& vm_, Value v) : vm(vm_), co(vm_.co), slot(gc_pin(vm_, v)), obj((T)v_ptr(v)) {}
   // 跨 pyl_resume/协程切换后仍按创建时的协程槽位解引用与回收（不再读 vm.co）
   ~Rooted() { gc_unpin_at(co, slot); }
   Rooted(const Rooted&) = delete;
@@ -2062,6 +2067,7 @@ struct Rooted {
   [[nodiscard]] T get() const { return (T)v_ptr(co->roots[slot]); }
   operator T() const { return get(); }
   T operator->() const { return get(); }
+  explicit operator bool() const { return get() != nullptr; }
   void rebind(T o2) { obj = o2; co->roots[slot] = v_ptrv(o2); }  // 换持（旧值交 GC）
 };
 // 迭代器+当前元素双根（元素 pin 咽喉点化后保留为纵深防御）：next 命中即刷新元素槽。
@@ -2240,9 +2246,10 @@ template <class T>
 class Root {
  public:
   Root(VM& vm, T* obj)
-      : vm_(&vm), co_(vm.co), idx_(gc_pin(vm, v_ptrv(obj))) {}
+      : vm_(&vm), co_(vm.co), idx_(obj ? gc_pin(vm, v_ptrv(obj)) : 0xFFFFFFFFu) {}
   explicit Root(VM& vm, Value v)
-      : vm_(&vm), co_(vm.co), idx_(gc_pin(vm, v)) {}
+      : vm_(&vm), co_(vm.co),
+        idx_(v_is_ptr(v) || v != VAL_NONE ? gc_pin(vm, v) : 0xFFFFFFFFu) {}
   ~Root() {
     if (co_ && idx_ != 0xFFFFFFFFu) gc_unpin_at(co_, idx_);
   }
@@ -2250,12 +2257,23 @@ class Root {
   Root& operator=(const Root&) = delete;
 
   [[nodiscard]] Handle<T> handle() const;
-  [[nodiscard]] Value value() const { return co_->roots[idx_]; }
-  void set(Value v) { co_->roots[idx_] = v; }
-  void set(T* p) { set(v_ptrv(p)); }
+  [[nodiscard]] Value value() const {
+    return (co_ && idx_ != 0xFFFFFFFFu) ? co_->roots[idx_] : VAL_NONE;
+  }
+  // 空根（VAL_NONE）首次写入非 None 值时懒分配槽：调用点可无开销地声明可空 kw 根。
+  void set(Value v) {
+    if (idx_ == 0xFFFFFFFFu) {
+      if (v == VAL_NONE) return;
+      if (vm_) idx_ = gc_pin(*vm_, v);
+    } else {
+      co_->roots[idx_] = v;
+    }
+  }
+  void set(T* p) { set(p ? v_ptrv(p) : VAL_NONE); }
   // 裸指针只能凭 NoGCGuard 取出；每次调用都从根槽重读最新地址。
   [[nodiscard]] T* raw(const NoGCGuard&) const {
-    return reinterpret_cast<T*>(v_ptr(value()));
+    Value v = value();
+    return (v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T*>(v_ptr(v)) : nullptr;
   }
 
  private:
@@ -2267,19 +2285,37 @@ class Root {
 };
 
 // Handle<T>：Root 的只读索引视图；只能由 Root<T> 构造（绑定创建时协程槽）。
+// 支持空句柄（co_=nullptr，value()=VAL_NONE）用于可选参数（如 native 的 kw）：
+// operator bool 以“槽内是否为对象指针”判定；raw 对空/非指针返回 nullptr。
 template <class T>
 class Handle {
  public:
+  Handle() : co_(nullptr), idx_(0xFFFFFFFFu) {}
   Handle(const Root<T>& r) : co_(r.co_), idx_(r.idx_) {}
+  template <class U>
+  Handle(const Rooted<U*>& r) : co_(r.co), idx_(r.slot) {}
   Handle(const Handle&) = default;
   Handle& operator=(const Handle&) = default;
 
   Handle(T*) = delete;
   Handle& operator=(T*) = delete;
 
-  [[nodiscard]] Value value() const { return co_->roots[idx_]; }
+  [[nodiscard]] Value value() const {
+    return (co_ && idx_ != 0xFFFFFFFFu) ? co_->roots[idx_] : VAL_NONE;
+  }
+  [[nodiscard]] explicit operator bool() const {
+    Value v = value();
+    return v_is_ptr(v) && v_ptr(v) != nullptr;
+  }
+  [[nodiscard]] bool is_none() const { return !static_cast<bool>(*this); }
   [[nodiscard]] T* raw(const NoGCGuard&) const {
-    return reinterpret_cast<T*>(v_ptr(value()));
+    Value v = value();
+    return (v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T*>(v_ptr(v)) : nullptr;
+  }
+  // 便捷读访问：每次 -> 都从根槽重取最新地址（不持有跨语句裸指针；只用于即刻成员访问）。
+  [[nodiscard]] T* operator->() const noexcept {
+    Value v = value();
+    return (v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T*>(v_ptr(v)) : nullptr;
   }
 
  private:
@@ -2290,6 +2326,28 @@ class Handle {
 template <class T>
 Handle<T> Root<T>::handle() const {
   return Handle<T>(*this);
+}
+// 显式根桥：把裸可移动指针/已有 Handle 接入 Handle<T> 参数（裸指针返回临时 Root<T>，
+// 生命周期覆盖整条调用表达式；Handle 原样透传不额外占槽）。直接传裸指针到 Handle 仍编译报错。
+template <class T>
+inline Root<T> root_arg(VM& vm, T* p) {
+  return Root<T>(vm, p);
+}
+template <class T>
+inline Root<T> root_arg(VM& vm, std::nullptr_t) {
+  return Root<T>(vm, static_cast<T*>(nullptr));
+}
+template <class T>
+inline Handle<T> root_arg(VM&, Handle<T> h) {
+  return h;
+}
+template <class T>
+inline Handle<T> root_arg(VM&, const Root<T>& r) {
+  return r.handle();
+}
+template <class U>
+inline Handle<U> root_arg(VM&, const Rooted<U*>& r) {
+  return Handle<U>(r);
 }
 // ============ 禁 GC 守卫 ============
 // 构造把禁 GC 计数加一；析构把计数恢复成构造时的值（覆盖窗口内脚本不配对的

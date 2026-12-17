@@ -348,7 +348,7 @@ static void cli_atexit_body(VM& vm, void*) {
   Module* wm = pyl_import_module(vm, pyl_str_c(vm, "weakref"));
   if (!wm || !wm->globals) return;
   Value f;
-  if (!dict_get_str(vm, wm->globals, pyl_str_c(vm, "_run_exitfuncs"), &f)) return;
+  if (!dict_get_str(vm, ::pyl::root_arg(vm, wm->globals), pyl_str_c(vm, "_run_exitfuncs"), &f)) return;
   if (!v_is_ptr(f)) return;
   pyl_call(vm, f, nullptr, 0);
 }
@@ -407,7 +407,7 @@ static int repl() {
     const std::string& run = is_expr ? wrapped : buf;
     if (getenv("PYLUA_REPL_DEBUG"))
       fprintf(stderr, "[repl] buf=[%s] is_expr=%d\n", buf.c_str(), (int)is_expr);
-    pyl_run_source_env(*vm, run.data(), (uint32_t)run.size(), "<repl>", env);
+    pyl_run_source_env(*vm, run.data(), (uint32_t)run.size(), "<repl>", ::pyl::root_arg<Dict>(*vm, env));
     if (vm->exit_requested) {  // sys.exit/quit/exit：未捕获 SystemExit 结束 REPL
       int rc = vm->exit_code;
       cli_run_atexit(vm);
@@ -428,7 +428,7 @@ static void cli_enable_pdb_body(VM& vm, void*) {
   Module* pm = pyl_import_module(vm, pyl_str_c(vm, "pdb"));
   if (!pm) return;
   Value cls;
-  if (!dict_get_str(vm, pm->globals, pyl_str_c(vm, "Pdb"), &cls)) return;
+  if (!dict_get_str(vm, ::pyl::root_arg(vm, pm->globals), pyl_str_c(vm, "Pdb"), &cls)) return;
   Value inst = pyl_call(vm, cls, nullptr, 0);
   uint32_t pin = gc_pin(vm, inst);
   Value st;
@@ -647,7 +647,7 @@ int main(int argc, char** argv) {
         vm_destroy(vm);
         return 2;
       }
-      rc = pyl_run_proto(*vm, p, nullptr, script_file_str(script));  // __file__ = .plc 绝对路径（进程退出即回收）
+      rc = pyl_run_proto(*vm, p, ::pyl::root_arg<Dict>(*vm, nullptr), script_file_str(script));  // __file__ = .plc 绝对路径（进程退出即回收）
     } else {
       uint32_t len = 0;
       char* src = read_file(script, &len);

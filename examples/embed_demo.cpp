@@ -67,7 +67,7 @@ int main() {
   Value back = eng.held(h);
   Dict* dd = (Dict*)v_ptr(back);
   Value n;
-  dict_get(eng.raw(), dd, v_ptrv(pyl_str_c(eng.raw(), "n")), &n);
+  dict_get(eng.raw(), ::pyl::root_arg(eng.raw(), dd), v_ptrv(pyl_str_c(eng.raw(), "n")), &n);
   int64_t nv = 0;
   v_as_int64(eng.raw(), n, &nv);
   printf("held dict n = %lld\n", (long long)nv);

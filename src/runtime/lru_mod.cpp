@@ -40,7 +40,7 @@ void lru_link_tail(LruCache* c, int32_t s) {
 }
 
 // 键构造（调用方用 PinGuard 挂根——跨 map 插入的分配窗）
-Value lru_make_key(VM& vm, uint32_t args_base, int nargs, Dict* kw, bool typed) {
+Value lru_make_key(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw, bool typed) {
   uint32_t nkw = (kw && kw->elive) ? kw->elive : 0;
   uint32_t extra = typed ? (uint32_t)nargs + nkw : 0;  // CPython：args 与 kw 值的类型都入键
   uint32_t klen = (uint32_t)nargs + (nkw ? 1 + 2 * nkw : 0) + extra;
@@ -116,12 +116,9 @@ struct LruBusy {
 };
 
 // precall 的 T_LRU 分派目标：func_idx 槽 = wrapper（栈根），实参自 func_idx+1
-Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
+Value lru_call(VM& vm, uint32_t func_idx, int nargs, Handle<Dict> kw) {
   LruCache* c = (LruCache*)v_ptr(vm.co->stack[func_idx]);
-  Value kwv = kw ? v_ptrv(kw) : VAL_NONE;
-  LocalPin lpkw(vm, kwv);
   auto call_fn = [&]() -> Value {
-    kw = v_is_ptr(kwv) ? (Dict*)v_ptr(kwv) : nullptr;
     return pyl_call_kw(vm, c->fn, vm.co->stack + func_idx + 1, (uint32_t)nargs, kw);
   };
   // 重入（用户键 hash/eq 回调内再次调用同一缓存）：绕过缓存，不得在内部增删窗口里
@@ -132,7 +129,7 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
   {
     LruBusy bz(c);
     Value out;
-    if (dict_get(vm, c->map, key, &out)) {
+    if (dict_get(vm, ::pyl::root_arg(vm, c->map), key, &out)) {
       int64_t slot = -1;
       // 键相等由 dict_get 语义比较保证（命中键可为不同但相等的元组）；槽还必须仍有效
       // （重入 cache_clear 后 key 清空为 UNDEF，不能按复用槽返回旧值）。
@@ -155,7 +152,7 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
     // 递归重入同键：内层调用已把同键槽位写入 map；外层再插会覆盖槽下标，
     // 旧槽滞留链表（count 失真、淘汰链损坏）。检测到即直接返回外层结果。
     Value exist;
-    if (dict_get(vm, c->map, key, &exist)) return r;
+    if (dict_get(vm, ::pyl::root_arg(vm, c->map), key, &exist)) return r;
   }
   // 淘汰（有界且满）：先删 map，重入返回后校验 victim 槽仍归原 key 才摘链归还空槽。
   // 期间用户键 __hash__/__eq__ 可调 cache_clear()；校验失败（槽已清空/复用）时不得动链。
@@ -166,7 +163,7 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
     Value vkey = c->slots[victim].key;
     if (vkey == VAL_UNDEF) break;  // 损坏链：避免死循环
     PinGuard pvkey(vm, vkey);
-    dict_del(vm, c->map, pvkey.get());
+    dict_del(vm, ::pyl::root_arg(vm, c->map), pvkey.get());
     if ((uint32_t)victim >= c->cap || c->slots[victim].key != pvkey.get()) break;
     lru_unlink(c, victim);
     c->slots[victim].key = c->slots[victim].val = VAL_UNDEF;
@@ -178,7 +175,7 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
   }
   {
     Value exist;
-    if (dict_get(vm, c->map, key, &exist)) return r;
+    if (dict_get(vm, ::pyl::root_arg(vm, c->map), key, &exist)) return r;
   }
   // 取空槽（无则扩容）
   int32_t slot = c->free_head;
@@ -198,15 +195,15 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
   // 槽位数组不被 GC 遍历持有者单独登记：老年代缓存写幼年键/值须补写屏障（否则下轮 minor 误收）
   gc_barrier(vm, (GCObject*)c, key);
   gc_barrier(vm, (GCObject*)c, r);
-  dict_set(vm, c->map, key, v_int48(slot));  // 槽下标恒 < 2^31；先入 map 再连链防 dict_set 内重入 cache_clear() 毁链
+  dict_set(vm, ::pyl::root_arg(vm, c->map), key, v_int48(slot));  // 槽下标恒 < 2^31；先入 map 再连链防 dict_set 内重入 cache_clear() 毁链
   rb.c = nullptr;
   if ((uint32_t)slot >= c->cap || c->slots[slot].key != key) {
     // 插入期间用户键 __eq__ 执行了 cache_clear()/整表重排：槽已清空或被别的键复用。
     // 若放任 map 里的 key→slot，后续同键查找会读到复用槽的新键值（审计-11 H16）。
     // 撤销本次 map 项（仍持有同一 slot 下标时才删），保持"miss 但结果正确"。
     Value cur;
-    if (dict_get(vm, c->map, key, &cur) && cur == v_int48(slot))
-      dict_del(vm, c->map, key);
+    if (dict_get(vm, ::pyl::root_arg(vm, c->map), key, &cur) && cur == v_int48(slot))
+      dict_del(vm, ::pyl::root_arg(vm, c->map), key);
     return r;
   }
   if (c->slots[slot].key == key && c->slots[slot].prev == -1 && c->slots[slot].next == -1 &&
@@ -218,7 +215,7 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Dict* kw) {
 }
 
 // ---- 模块工厂：_functools.lru_cache(fn, maxsize=128, typed=False) ----
-static Value n_lru_make(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value n_lru_make(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "lru_cache expects a function");
   int64_t maxsize = 128;
   if (nargs >= 2) {
@@ -246,7 +243,7 @@ static Value n_lru_make(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return v_ptrv(c);
 }
 
-static Value m_lru_cache_info(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_lru_cache_info(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base;
   (void)nargs;
   LruCache* c = (LruCache*)v_ptr(MSELF);
@@ -257,11 +254,11 @@ static Value m_lru_cache_info(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(pyl_new_tuple(vm, kv, 4));
 }
 
-static Value m_lru_cache_clear(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value m_lru_cache_clear(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base;
   (void)nargs;
   LruCache* c = (LruCache*)v_ptr(MSELF);
-  dict_clear(vm, c->map);
+  dict_clear(vm, ::pyl::root_arg(vm, c->map));
   for (uint32_t i = 0; i < c->cap; i++) {  // 全槽归还 free 链
     c->slots[i].key = c->slots[i].val = VAL_UNDEF;
     c->slots[i].prev = -1;
@@ -279,9 +276,9 @@ void rt_register_lru(VM& vm) {
   reg_method(vm, PK_LRU, "cache_clear", m_lru_cache_clear);
   // 类型对象在 runtime.cpp 建（new_prim_type 是那里的 static）
   Value fmv;
-  if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "_functools"), &fmv) && v_is_ptr(fmv) &&
+  if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "_functools"), &fmv) && v_is_ptr(fmv) &&
       v_ptr(fmv)->tt == T_MODULE)
-    pyl_reg_native(vm, ((Module*)v_ptr(fmv))->globals, "lru_cache", n_lru_make);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, ((Module*)v_ptr(fmv))->globals), "lru_cache", n_lru_make);
 }
 
 }  // namespace pyl

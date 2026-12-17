@@ -47,13 +47,13 @@ static const char* dec_round_name(int mode) {
 }
 
 // 可选 context 参（位置 pos 或 kw "context"；None/缺省 → 当前 ctx）
-DecCtx* opt_ctx(VM& vm, uint32_t ab, int na, Dict* kw, int pos) {
+DecCtx* opt_ctx(VM& vm, uint32_t ab, int na, Handle<Dict> kw, int pos) {
   Value cv;
   bool has = false;
   if (na > pos) { cv = dm_arg(vm, ab, pos); has = true; }
   else if (kw) {
     Str* kn = pyl_str_c(vm, "context");
-    has = dict_get_str(vm, kw, kn, &cv);
+    has = dict_get_str(vm, ::pyl::root_arg(vm, kw), kn, &cv);
   }
   if (!has || v_is_none(cv)) return dec_ctx_current(vm);
   if (!v_is_decctx(cv))
@@ -62,13 +62,13 @@ DecCtx* opt_ctx(VM& vm, uint32_t ab, int na, Dict* kw, int pos) {
 }
 
 // 可选 rounding 参（ROUND_* 字符串名或 int；None/缺省 → -1 = 不覆写）
-int opt_rounding(VM& vm, uint32_t ab, int na, Dict* kw, int pos) {
+int opt_rounding(VM& vm, uint32_t ab, int na, Handle<Dict> kw, int pos) {
   Value rv;
   bool has = false;
   if (na > pos) { rv = dm_arg(vm, ab, pos); has = true; }
   else if (kw) {
     Str* kn = pyl_str_c(vm, "rounding");
-    has = dict_get_str(vm, kw, kn, &rv);
+    has = dict_get_str(vm, ::pyl::root_arg(vm, kw), kn, &rv);
   }
   if (!has || v_is_none(rv)) return -1;
   int m = dec_round_from_value(vm, rv);
@@ -119,7 +119,7 @@ OpSlots dm_ops(VM& vm, RootScope& scope, uint32_t ab, int na, int count, bool al
 
 // ---------------- SHAPE A：一元 + 可选 ctx ----
 #define DM_UNARY(NAME, MPCALL)                                                  \
-  static Value dm_##NAME(VM& vm, uint32_t ab, int na, Dict* kw) {               \
+  static Value dm_##NAME(VM& vm, uint32_t ab, int na, Handle<Dict> kw) {               \
     Value self = dm_self(vm, ab);                                               \
     DecCtx* c = opt_ctx(vm, ab, na, kw, 1);                                     \
     mpd_context_t mc = dec_mpdctx(c);                                           \
@@ -151,7 +151,7 @@ DM_UNARY(apply,    mpd_qplus(r, dec_ptr(self), &mc, &st))  // 旧名别名
 
 // ---------------- SHAPE B：二元 + 可选 ctx ----
 #define DM_BIN(NAME, MPCALL)                                                   \
-  static Value dm_##NAME(VM& vm, uint32_t ab, int na, Dict* kw) {              \
+  static Value dm_##NAME(VM& vm, uint32_t ab, int na, Handle<Dict> kw) {              \
     Value self = dm_self(vm, ab);                                              \
     RootScope scope(vm); /* 操作数的根进作用域 */                                       \
     OpSlots s = dm_ops(vm, scope, ab, na, 1, false);                           \
@@ -179,7 +179,7 @@ DM_BIN(shift,        mpd_qshift(r, dec_ptr(self), s.m[0], &mc, &st))
 DM_BIN(scaleb,       mpd_qscaleb(r, dec_ptr(self), s.m[0], &mc, &st))
 
 // copy_sign（无 ctx 参——信号不产生）
-static Value dm_copy_sign(VM& vm, uint32_t ab, int na, Dict*) {
+static Value dm_copy_sign(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   Value self = dm_self(vm, ab);
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
@@ -195,7 +195,7 @@ static Value dm_copy_sign(VM& vm, uint32_t ab, int na, Dict*) {
 DM_UNARY(logical_invert, mpd_qinvert(r, dec_ptr(self), &mc, &st))
 
 // compare（→ int -1/0/1；qNaN 安静返回 NaN，sNaN 信号 InvalidOperation）
-static Value dm_compare(VM& vm, uint32_t ab, int na, Dict* kw) {
+static Value dm_compare(VM& vm, uint32_t ab, int na, Handle<Dict> kw) {
   Value self = dm_self(vm, ab);
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, true);  // float 允许（比较精确）
@@ -227,15 +227,15 @@ static Value dm_compare_total_impl(VM& vm, uint32_t ab, int na, bool mag) {
   mpd_del(res);
   return pyl_int(vm, (int64_t)cr);
 }
-static Value dm_compare_total(VM& vm, uint32_t ab, int na, Dict*) {
+static Value dm_compare_total(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   return dm_compare_total_impl(vm, ab, na, false);
 }
-static Value dm_compare_total_mag(VM& vm, uint32_t ab, int na, Dict*) {
+static Value dm_compare_total_mag(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   return dm_compare_total_impl(vm, ab, na, true);
 }
 
 // compare_signal（→ int；NaN 恒信号）
-static Value dm_compare_signal(VM& vm, uint32_t ab, int na, Dict* kw) {
+static Value dm_compare_signal(VM& vm, uint32_t ab, int na, Handle<Dict> kw) {
   Value self = dm_self(vm, ab);
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, true);
@@ -257,7 +257,7 @@ static Value dm_compare_signal(VM& vm, uint32_t ab, int na, Dict* kw) {
 
 // ---------------- SHAPE C：谓词 ----
 #define DM_PRED(NAME, COND)                                  \
-  static Value dm_##NAME(VM& vm, uint32_t ab, int, Dict*) {  \
+  static Value dm_##NAME(VM& vm, uint32_t ab, int, Handle<Dict>) {  \
     Value self = dm_self(vm, ab);                            \
     return COND ? VAL_TRUE : VAL_FALSE;                      \
   }
@@ -272,7 +272,7 @@ DM_PRED(is_snan,      mpd_issnan(dec_ptr(self)))
 DM_PRED(is_zero,      mpd_iszero(dec_ptr(self)))
 DM_PRED(is_integer,   mpd_isinteger(dec_ptr(self)))
 
-static Value dm_is_subnormal(VM& vm, uint32_t ab, int na, Dict* kw) {
+static Value dm_is_subnormal(VM& vm, uint32_t ab, int na, Handle<Dict> kw) {
   Value self = dm_self(vm, ab);
   DecCtx* c = opt_ctx(vm, ab, na, kw, 1);
   mpd_context_t mc = dec_mpdctx(c);
@@ -280,14 +280,14 @@ static Value dm_is_subnormal(VM& vm, uint32_t ab, int na, Dict* kw) {
 }
 
 // ---------------- SHAPE D：杂项 ----
-static Value dm_adjusted(VM& vm, uint32_t ab, int, Dict*) {
+static Value dm_adjusted(VM& vm, uint32_t ab, int, Handle<Dict>) {
   return pyl_int(vm, mpd_adjexp(dec_ptr(dm_self(vm, ab))));
 }
 
-static Value dm_radix(VM& vm, uint32_t, int, Dict*) { return pyl_int(vm, 10); }
+static Value dm_radix(VM& vm, uint32_t, int, Handle<Dict>) { return pyl_int(vm, 10); }
 
 // as_tuple：(sign, digits 元组, exponent)（NaN/Inf：exponent 为 'n'/'F'——CPython 同型；差异：无 DecimalTuple 具名元组形态，文档记档）
-static Value dm_as_tuple(VM& vm, uint32_t ab, int, Dict*) {
+static Value dm_as_tuple(VM& vm, uint32_t ab, int, Handle<Dict>) {
   Value self = dm_self(vm, ab);
   mpd_t* d = dec_ptr(self);
   Tuple* t = nullptr;
@@ -316,7 +316,7 @@ static Value dm_as_tuple(VM& vm, uint32_t ab, int, Dict*) {
 }
 
 // as_integer_ratio
-static Value dm_as_integer_ratio(VM& vm, uint32_t ab, int, Dict*) {
+static Value dm_as_integer_ratio(VM& vm, uint32_t ab, int, Handle<Dict>) {
   Value self = dm_self(vm, ab);
   mpd_t* d = dec_ptr(self);
   if (mpd_isspecial(d))
@@ -377,7 +377,7 @@ static Value dm_as_integer_ratio(VM& vm, uint32_t ab, int, Dict*) {
 }
 
 // number_class（→ str：'+Normal' 等；mpd_class 直出）
-static Value dm_number_class(VM& vm, uint32_t ab, int na, Dict* kw) {
+static Value dm_number_class(VM& vm, uint32_t ab, int na, Handle<Dict> kw) {
   Value self = dm_self(vm, ab);
   DecCtx* c = opt_ctx(vm, ab, na, kw, 1);
   mpd_context_t mc = dec_mpdctx(c);
@@ -386,7 +386,7 @@ static Value dm_number_class(VM& vm, uint32_t ab, int na, Dict* kw) {
 }
 
 // to_eng_string / str 形态
-static Value dm_to_eng_string(VM& vm, uint32_t ab, int na, Dict* kw) {
+static Value dm_to_eng_string(VM& vm, uint32_t ab, int na, Handle<Dict> kw) {
   Value self = dm_self(vm, ab);
   DecCtx* c = opt_ctx(vm, ab, na, kw, 1);
   char* s = mpd_to_eng(dec_ptr(self), c->capitals);
@@ -398,14 +398,9 @@ static Value dm_to_eng_string(VM& vm, uint32_t ab, int na, Dict* kw) {
 }
 
 // quantize(exp[, rounding[, context]])——legacy 兼容：第二位参为 Context 时直接作 ctx（CPython _decimal 同型）
-static Value dm_quantize(VM& vm, uint32_t ab, int na, Dict* kw) {
+static Value dm_quantize(VM& vm, uint32_t ab, int na, Handle<Dict> kw) {
   Value self = dm_self(vm, ab);
   RootScope scope(vm);  // 操作数的根进作用域
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
   if (s.n < 1) pyl_error(vm, EXC_TYPE, "missing required argument");
   DecCtx* c = nullptr;
@@ -413,8 +408,8 @@ static Value dm_quantize(VM& vm, uint32_t ab, int na, Dict* kw) {
   if (na > 2 && v_is_decctx(dm_arg(vm, ab, 2))) {
     c = dec_as_ctx(dm_arg(vm, ab, 2));  // legacy 位置 context
   } else {
-    rounding = opt_rounding(vm, ab, na, KW(), 2);
-    c = opt_ctx(vm, ab, na, KW(), 3);
+    rounding = opt_rounding(vm, ab, na, kw, 2);
+    c = opt_ctx(vm, ab, na, kw, 3);
   }
   mpd_context_t mc = dec_mpdctx(c);
   if (rounding >= 0) mc.round = (uint8_t)rounding;
@@ -425,20 +420,15 @@ static Value dm_quantize(VM& vm, uint32_t ab, int na, Dict* kw) {
 }
 
 // to_integral_value(rounding=None, context=None)（无信号；rounding 缺省=ctx 舍入；legacy：位置 Context 直认）
-static Value dm_to_integral_value(VM& vm, uint32_t ab, int na, Dict* kw) {
+static Value dm_to_integral_value(VM& vm, uint32_t ab, int na, Handle<Dict> kw) {
   Value self = dm_self(vm, ab);
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
   DecCtx* c = nullptr;
   int rounding = -1;
   if (na > 1 && v_is_decctx(dm_arg(vm, ab, 1))) {
     c = dec_as_ctx(dm_arg(vm, ab, 1));
   } else {
-    rounding = opt_rounding(vm, ab, na, KW(), 1);
-    c = opt_ctx(vm, ab, na, KW(), 2);
+    rounding = opt_rounding(vm, ab, na, kw, 1);
+    c = opt_ctx(vm, ab, na, kw, 2);
   }
   mpd_context_t mc = dec_mpdctx(c);
   if (rounding >= 0) mc.round = (uint8_t)rounding;
@@ -449,20 +439,15 @@ static Value dm_to_integral_value(VM& vm, uint32_t ab, int na, Dict* kw) {
 }
 
 // to_integral_exact(rounding=None, context=None)（信号 Inexact/Rounded）
-static Value dm_to_integral_exact(VM& vm, uint32_t ab, int na, Dict* kw) {
+static Value dm_to_integral_exact(VM& vm, uint32_t ab, int na, Handle<Dict> kw) {
   Value self = dm_self(vm, ab);
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
   DecCtx* c = nullptr;
   int rounding = -1;
   if (na > 1 && v_is_decctx(dm_arg(vm, ab, 1))) {
     c = dec_as_ctx(dm_arg(vm, ab, 1));
   } else {
-    rounding = opt_rounding(vm, ab, na, KW(), 1);
-    c = opt_ctx(vm, ab, na, KW(), 2);
+    rounding = opt_rounding(vm, ab, na, kw, 1);
+    c = opt_ctx(vm, ab, na, kw, 2);
   }
   mpd_context_t mc = dec_mpdctx(c);
   if (rounding >= 0) mc.round = (uint8_t)rounding;
@@ -473,12 +458,12 @@ static Value dm_to_integral_exact(VM& vm, uint32_t ab, int na, Dict* kw) {
 }
 
 // to_integral = to_integral_value（CPython 兼容别名）
-static Value dm_to_integral(VM& vm, uint32_t ab, int na, Dict* kw) {
+static Value dm_to_integral(VM& vm, uint32_t ab, int na, Handle<Dict> kw) {
   return dm_to_integral_value(vm, ab, na, kw);
 }
 
 // fma(other, third[, context])
-static Value dm_fma(VM& vm, uint32_t ab, int na, Dict* kw) {
+static Value dm_fma(VM& vm, uint32_t ab, int na, Handle<Dict> kw) {
   Value self = dm_self(vm, ab);
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 2, false);
@@ -493,7 +478,7 @@ static Value dm_fma(VM& vm, uint32_t ab, int na, Dict* kw) {
 }
 
 // 拷贝（共享 mpd 不安全——值拷贝）
-static Value dm_copy(VM& vm, uint32_t ab, int, Dict*) {
+static Value dm_copy(VM& vm, uint32_t ab, int, Handle<Dict>) {
   Value self = dm_self(vm, ab);
   mpd_t* r = dec_mpd_new_checked(vm);
   uint32_t st = 0;
@@ -502,7 +487,7 @@ static Value dm_copy(VM& vm, uint32_t ab, int, Dict*) {
 }
 
 // from_float（类方法：W_CLASSMETHOD 包装，arg 0 = cls，arg 1 = v）
-static Value dm_from_float(VM& vm, uint32_t ab, int na, Dict*) {
+static Value dm_from_float(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   if (na != 2)
     pyl_error(vm, EXC_TYPE, "from_float() takes exactly one argument (%d given)", na > 0 ? na - 1 : 0);
   Value v = dm_arg(vm, ab, 1);
@@ -601,7 +586,7 @@ void dec_ctx_setattr(VM& vm, DecCtx* c, Str* name, Value v) {
 }
 
 // Context 构造器：Context(prec=None, rounding=None, Emin=None, Emax=None, capitals=None, clamp=None, flags=None, traps=None)
-Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
+Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Handle<Dict> kw) {
   static const char* kNames[8] = {
     "prec", "rounding", "Emin", "Emax", "capitals", "clamp", "flags", "traps",
   };
@@ -609,17 +594,12 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
   RootScope::Slot vs[8];
   for (int i = 0; i < 8; i++) vs[i] = scope.slot(VAL_UNDEF);
   for (int i = 0; i < na && i < 8; i++) scope.set(vs[i], dm_arg(vm, ab, i));
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);  // 8 次查 kw：generic 键 __eq__ 可搬迁字典
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
-  if (KW()) {
+  if (kw) {  // 8 次查 kw：Handle 槽随 GC 自动更新
     for (int i = 0; i < 8; i++) {
       if (scope.get(vs[i]) != VAL_UNDEF) continue;
       Str* kn = pyl_str_c(vm, kNames[i]);
       Value v;
-      if (dict_get_str(vm, KW(), kn, &v)) scope.set(vs[i], v);
+      if (dict_get_str(vm, ::pyl::root_arg(vm, kw), kn, &v)) scope.set(vs[i], v);
     }
   }
   Value cv = dec_ctx_new_value(vm);  // 默认 preset + 全键 flags/traps
@@ -645,7 +625,7 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Dict* kw) {
       Dict* src = (Dict*)v_ptr(ps.get());
       if (!src->entries || e >= src->esize) break;
       if (src->entries[e].k == VAL_UNDEF) continue;
-      dict_set(vm, fi == 6 ? c->flags : c->traps, src->entries[e].k,
+      dict_set(vm, ::pyl::root_arg(vm, fi == 6 ? c->flags : c->traps), src->entries[e].k,
                v_truthy_raw(src->entries[e].v) ? VAL_TRUE : VAL_FALSE);  // nopin: src 每轮循环先声明；实参求值在 dict_set 前完成
     }
   }
@@ -689,7 +669,7 @@ Value cm_self(VM& vm, uint32_t ab) { return vm.co->stack[ab]; }
 
 // ctx 内建操作：x（+y（+z））→ Decimal（信号计入 ctx 自身）
 #define CM_OP1(NAME, MPCALL)                                        \
-  static Value cm_##NAME(VM& vm, uint32_t ab, int na, Dict*) {      \
+  static Value cm_##NAME(VM& vm, uint32_t ab, int na, Handle<Dict>) {      \
     DecCtx* c = dec_as_ctx(cm_self(vm, ab));                        \
     RootScope scope(vm); /* 操作数的根进作用域 */                            \
     OpSlots s = dm_ops(vm, scope, ab, na, 1, false);                \
@@ -702,7 +682,7 @@ Value cm_self(VM& vm, uint32_t ab) { return vm.co->stack[ab]; }
     return dm_finish(vm, c, r, st);                                 \
   }
 #define CM_OP2(NAME, MPCALL)                                        \
-  static Value cm_##NAME(VM& vm, uint32_t ab, int na, Dict*) {      \
+  static Value cm_##NAME(VM& vm, uint32_t ab, int na, Handle<Dict>) {      \
     DecCtx* c = dec_as_ctx(cm_self(vm, ab));                        \
     RootScope scope(vm); /* 操作数的根进作用域 */                            \
     OpSlots s = dm_ops(vm, scope, ab, na, 2, false);                \
@@ -750,7 +730,7 @@ CM_OP2(c_logical_and, mpd_qand(r, s.m[0], s.m[1], &mc, &st))
 CM_OP2(c_logical_or,  mpd_qor(r, s.m[0], s.m[1], &mc, &st))
 CM_OP2(c_logical_xor, mpd_qxor(r, s.m[0], s.m[1], &mc, &st))
 
-static Value cm_power(VM& vm, uint32_t ab, int na, Dict*) {
+static Value cm_power(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 3, false);
@@ -770,7 +750,7 @@ static Value cm_power(VM& vm, uint32_t ab, int na, Dict*) {
   return dm_finish(vm, c, r, st);
 }
 
-static Value cm_fma(VM& vm, uint32_t ab, int na, Dict*) {
+static Value cm_fma(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 3, false);
@@ -782,7 +762,7 @@ static Value cm_fma(VM& vm, uint32_t ab, int na, Dict*) {
   return dm_finish(vm, c, r, st);
 }
 
-static Value cm_divmod(VM& vm, uint32_t ab, int na, Dict*) {
+static Value cm_divmod(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 2, false);
@@ -824,10 +804,10 @@ static Value cm_ceilfloor(VM& vm, uint32_t ab, int na, bool ceil) {
   Value iv = dec_to_int(vm, (Decimal*)v_ptr(rv));
   return iv;
 }
-static Value cm_ceil(VM& vm, uint32_t ab, int na, Dict*) { return cm_ceilfloor(vm, ab, na, true); }
-static Value cm_floor(VM& vm, uint32_t ab, int na, Dict*) { return cm_ceilfloor(vm, ab, na, false); }
+static Value cm_ceil(VM& vm, uint32_t ab, int na, Handle<Dict>) { return cm_ceilfloor(vm, ab, na, true); }
+static Value cm_floor(VM& vm, uint32_t ab, int na, Handle<Dict>) { return cm_ceilfloor(vm, ab, na, false); }
 
-static Value cm_copy(VM& vm, uint32_t ab, int, Dict*) {
+static Value cm_copy(VM& vm, uint32_t ab, int, Handle<Dict>) {
   DecCtx* src = dec_as_ctx(cm_self(vm, ab));
   Value cv = dec_ctx_new_value(vm);
   DecCtx* c = dec_as_ctx(cv);
@@ -845,14 +825,14 @@ static Value cm_copy(VM& vm, uint32_t ab, int, Dict*) {
       Dict* from = (Dict*)v_ptr(pf.get());
       if (!from->entries || e >= from->esize) break;
       if (from->entries[e].k == VAL_UNDEF) continue;
-      dict_set(vm, fi == 0 ? c->flags : c->traps, from->entries[e].k,
+      dict_set(vm, ::pyl::root_arg(vm, fi == 0 ? c->flags : c->traps), from->entries[e].k,
                v_truthy_raw(from->entries[e].v) ? VAL_TRUE : VAL_FALSE);  // nopin: from 每轮先取 pf.get()；实参求值在 dict_set 前
     }
   }
   return cv;
 }
 
-static Value cm_clear_flags(VM& vm, uint32_t ab, int, Dict*) {
+static Value cm_clear_flags(VM& vm, uint32_t ab, int, Handle<Dict>) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   if (c->flags) {
     Dict* d = c->flags;
@@ -862,7 +842,7 @@ static Value cm_clear_flags(VM& vm, uint32_t ab, int, Dict*) {
   return VAL_NONE;
 }
 
-static Value cm_clear_traps(VM& vm, uint32_t ab, int, Dict*) {
+static Value cm_clear_traps(VM& vm, uint32_t ab, int, Handle<Dict>) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   if (c->traps) {
     Dict* d = c->traps;
@@ -872,7 +852,7 @@ static Value cm_clear_traps(VM& vm, uint32_t ab, int, Dict*) {
   return VAL_NONE;
 }
 
-static Value cm_create_decimal(VM& vm, uint32_t ab, int na, Dict*) {
+static Value cm_create_decimal(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   if (na < 2) pyl_error(vm, EXC_TYPE, "create_decimal() takes 1 argument");
   Value v = dm_arg(vm, ab, 1);
@@ -887,7 +867,7 @@ static Value cm_create_decimal(VM& vm, uint32_t ab, int na, Dict*) {
   return dm_finish(vm, c, rr, st);
 }
 
-static Value cm_create_decimal_from_float(VM& vm, uint32_t ab, int na, Dict*) {
+static Value cm_create_decimal_from_float(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   if (na < 2 || !v_is_double(dm_arg(vm, ab, 1)))
     pyl_error(vm, EXC_TYPE, "create_decimal_from_float() takes one float argument");
@@ -900,16 +880,16 @@ static Value cm_create_decimal_from_float(VM& vm, uint32_t ab, int na, Dict*) {
 }
 
 // Etiny/Etop
-static Value cm_Etiny(VM& vm, uint32_t ab, int, Dict*) {
+static Value cm_Etiny(VM& vm, uint32_t ab, int, Handle<Dict>) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   return pyl_int(vm, c->emin - (c->prec - 1));
 }
-static Value cm_Etop(VM& vm, uint32_t ab, int, Dict*) {
+static Value cm_Etop(VM& vm, uint32_t ab, int, Handle<Dict>) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   return pyl_int(vm, c->emax - (c->prec - 1));
 }
 
-static Value cm_same_quantum(VM& vm, uint32_t ab, int na, Dict*) {
+static Value cm_same_quantum(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   (void)c;
   RootScope scope(vm);  // 操作数的根进作用域
@@ -920,7 +900,7 @@ static Value cm_same_quantum(VM& vm, uint32_t ab, int na, Dict*) {
 }
 
 // d.same_quantum(other)（CPython Decimal 方法）
-static Value dm_same_quantum(VM& vm, uint32_t ab, int na, Dict*) {
+static Value dm_same_quantum(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   Value self = dm_self(vm, ab);
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
@@ -930,7 +910,7 @@ static Value dm_same_quantum(VM& vm, uint32_t ab, int na, Dict*) {
 }
 
 // to_sci_string/to_eng_string（capitals 随 ctx）
-static Value cm_to_sci_string(VM& vm, uint32_t ab, int na, Dict*) {
+static Value cm_to_sci_string(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
@@ -942,7 +922,7 @@ static Value cm_to_sci_string(VM& vm, uint32_t ab, int na, Dict*) {
   mpd_free(str);
   return v_ptrv(pyl_str_new(vm, r.data(), (uint32_t)r.size(), false));
 }
-static Value cm_to_eng_string(VM& vm, uint32_t ab, int na, Dict*) {
+static Value cm_to_eng_string(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
@@ -955,7 +935,7 @@ static Value cm_to_eng_string(VM& vm, uint32_t ab, int na, Dict*) {
   return v_ptrv(pyl_str_new(vm, r.data(), (uint32_t)r.size(), false));
 }
 
-static Value cm_number_class(VM& vm, uint32_t ab, int na, Dict*) {
+static Value cm_number_class(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   RootScope scope(vm);  // 操作数的根进作用域
   OpSlots s = dm_ops(vm, scope, ab, na, 1, false);
@@ -966,7 +946,7 @@ static Value cm_number_class(VM& vm, uint32_t ab, int na, Dict*) {
 }
 
 // with 语句：__enter__（暂存旧当前 → self 设为当前）/__exit__（恢复）
-static Value cm_enter(VM& vm, uint32_t ab, int, Dict*) {
+static Value cm_enter(VM& vm, uint32_t ab, int, Handle<Dict>) {
   Value self = cm_self(vm, ab);
   DecCtx* c = dec_as_ctx(self);
   c->saved = v_is_decctx(vm.dec_ctx) ? vm.dec_ctx : VAL_NONE;
@@ -974,7 +954,7 @@ static Value cm_enter(VM& vm, uint32_t ab, int, Dict*) {
   vm.dec_ctx = self;
   return self;
 }
-static Value cm_exit(VM& vm, uint32_t ab, int, Dict*) {
+static Value cm_exit(VM& vm, uint32_t ab, int, Handle<Dict>) {
   DecCtx* c = dec_as_ctx(cm_self(vm, ab));
   if (c->saved != VAL_NONE && v_is_decctx(c->saved)) vm.dec_ctx = c->saved;
   return VAL_FALSE;
@@ -985,22 +965,22 @@ static Value cm_exit(VM& vm, uint32_t ab, int, Dict*) {
 // ---------------- 模块函数 ----
 namespace {
 
-static Value mf_getcontext(VM& vm, uint32_t, int, Dict*) {
+static Value mf_getcontext(VM& vm, uint32_t, int, Handle<Dict>) {
   return v_ptrv(dec_ctx_current(vm));
 }
 
-static Value mf_setcontext(VM& vm, uint32_t ab, int na, Dict*) {
+static Value mf_setcontext(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   if (na != 1) pyl_error(vm, EXC_TYPE, "setcontext() takes 1 argument");
   dec_ctx_set_current(vm, dm_arg(vm, ab, 0));
   return VAL_NONE;
 }
 
-static Value mf_getdefaultcontext(VM& vm, uint32_t, int, Dict*) {
+static Value mf_getdefaultcontext(VM& vm, uint32_t, int, Handle<Dict>) {
   // CPython 无此名（default 即 preset）——供脚本 localcontext 用
   return dec_ctx_new_value(vm);
 }
 
-static Value mf_copy_context(VM& vm, uint32_t ab, int na, Dict*) {
+static Value mf_copy_context(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   if (na != 1 || !v_is_decctx(dm_arg(vm, ab, 0)))
     pyl_error(vm, EXC_TYPE, "copy_context() takes 1 Context argument");
   // 复用 cm_copy 形态
@@ -1020,7 +1000,7 @@ static Value mf_copy_context(VM& vm, uint32_t ab, int na, Dict*) {
       Dict* from = (Dict*)v_ptr(pf.get());
       if (!from->entries || e >= from->esize) break;
       if (from->entries[e].k == VAL_UNDEF) continue;
-      dict_set(vm, fi == 0 ? c->flags : c->traps, from->entries[e].k,
+      dict_set(vm, ::pyl::root_arg(vm, fi == 0 ? c->flags : c->traps), from->entries[e].k,
                v_truthy_raw(from->entries[e].v) ? VAL_TRUE : VAL_FALSE);  // nopin: from 每轮先取 pf.get()；实参求值在 dict_set 前
     }
   }
@@ -1028,7 +1008,7 @@ static Value mf_copy_context(VM& vm, uint32_t ab, int na, Dict*) {
 }
 
 // _use_exceptions(Clamped, InvalidOperation, DivisionByZero, Inexact, Rounded, Subnormal, Overflow, Underflow, FloatOperation)
-static Value mf_use_exceptions(VM& vm, uint32_t ab, int na, Dict*) {
+static Value mf_use_exceptions(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   if (na != 9)
     pyl_error(vm, EXC_TYPE, "_use_exceptions() takes 9 signal classes");
   for (int i = 0; i < 9; i++) {
@@ -1042,17 +1022,17 @@ static Value mf_use_exceptions(VM& vm, uint32_t ab, int na, Dict*) {
 }
 
 // _set_format_hook(fn)：脚本 __format__ 引擎挂入 prim 类型 dict（strconv.cpp 取）
-static Value mf_set_format_hook(VM& vm, uint32_t ab, int na, Dict*) {
+static Value mf_set_format_hook(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   if (na != 1) pyl_error(vm, EXC_TYPE, "_set_format_hook() takes 1 argument");
   Value fn = dm_arg(vm, ab, 0);
   Type* t = vm.prim_types[PK_DECIMAL];
   if (!t || !t->dict) pyl_error(vm, EXC_RUNTIME, "Decimal type not initialized");
-  dict_set_str(vm, t->dict, pyl_rstr(vm, RID_FORMAT), fn);
+  dict_set_str(vm, ::pyl::root_arg(vm, t->dict), pyl_rstr(vm, RID_FORMAT), fn);
   return VAL_NONE;
 }
 
 // _sci(d[, capitals]) / _eng(d[, capitals])：sci/eng 形态（脚本 format 引擎用）
-static Value mf_sci(VM& vm, uint32_t ab, int na, Dict*) {
+static Value mf_sci(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   if (na < 1 || !v_is_decimal(dm_arg(vm, ab, 0)))
     pyl_error(vm, EXC_TYPE, "_sci() takes a Decimal");
   int caps = 1;
@@ -1067,7 +1047,7 @@ static Value mf_sci(VM& vm, uint32_t ab, int na, Dict*) {
   mpd_free(s);
   return v_ptrv(pyl_str_new(vm, r.data(), (uint32_t)r.size(), false));
 }
-static Value mf_eng(VM& vm, uint32_t ab, int na, Dict*) {
+static Value mf_eng(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   if (na < 1 || !v_is_decimal(dm_arg(vm, ab, 0)))
     pyl_error(vm, EXC_TYPE, "_eng() takes a Decimal");
   int caps = 1;
@@ -1084,7 +1064,7 @@ static Value mf_eng(VM& vm, uint32_t ab, int na, Dict*) {
 }
 
 // _fmt(d, fmtstr)：mpd_qformat 原语（printf 型 spec——脚本组装 ".2f" 等传入）。
-static Value mf_fmt(VM& vm, uint32_t ab, int na, Dict*) {
+static Value mf_fmt(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   if (na < 2 || !v_is_decimal(dm_arg(vm, ab, 0)) ||
       !(v_is_ptr(dm_arg(vm, ab, 1)) && v_ptr(dm_arg(vm, ab, 1))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "_fmt() takes a Decimal and a format string");
@@ -1104,7 +1084,7 @@ static Value mf_fmt(VM& vm, uint32_t ab, int na, Dict*) {
 }
 
 void dm_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
-  pyl_reg_native(vm, m->globals, name, fn);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), name, fn);
 }
 
 void dm_method(VM& vm, PrimKind k, const char* name, NativeFn fn) {
@@ -1124,23 +1104,23 @@ void rt_register_decimal_core(VM& vm) {
   Module* m = (Module*)v_ptr(native_register_module(vm, "_decimal"));
 
   // Decimal/Context 类型对象（prim_types——type(d)/isinstance/构造器同源）
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "Decimal"),
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "Decimal"),
            v_ptrv(vm.prim_types[PK_DECIMAL]));
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "Context"),
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "Context"),
            v_ptrv(vm.prim_types[PK_DECCTX]));
 
   // ROUND_*（= mpd 舍入模式序数；ctx.rounding 同域）ROUND_*：字符串常量（CPython decimal.py 传统形态——名字即值）
   for (auto& r : kRoundModes)
-    dict_set_str(vm, m->globals, pyl_str_c(vm, r.name), v_ptrv(pyl_str_c(vm, r.name)));
+    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, r.name), v_ptrv(pyl_str_c(vm, r.name)));
 
   // 上界常量（bigint 域）
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "MAX_PREC"),
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "MAX_PREC"),
            bigconst(vm, "999999999999999999"));
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "MAX_EMAX"),
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "MAX_EMAX"),
            bigconst(vm, "999999999999999999"));
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "MIN_EMIN"),
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "MIN_EMIN"),
            bigconst(vm, "-999999999999999999"));
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "MIN_ETINY"),
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "MIN_ETINY"),
            bigconst(vm, "-1999999999999999997"));
 
   // 模块函数
@@ -1227,7 +1207,7 @@ void rt_register_decimal_core(VM& vm) {
     w->b = VAL_NONE;
     w->c = VAL_NONE;
     w->d = VAL_NONE;
-    dict_set_str(vm, vm.prim_types[PK_DECIMAL]->dict, n->name, v_ptrv(w));
+    dict_set_str(vm, ::pyl::root_arg(vm, vm.prim_types[PK_DECIMAL]->dict), n->name, v_ptrv(w));
   }
 }
 

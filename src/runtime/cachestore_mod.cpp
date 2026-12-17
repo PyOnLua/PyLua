@@ -38,7 +38,7 @@ enum {
   ND_NFIELDS = 5
 };
 
-static void cs_no_kw(VM& vm, Dict* kw, const char* who) {
+static void cs_no_kw(VM& vm, Handle<Dict> kw, const char* who) {
   if (kw && kw->elive)
     pyl_error(vm, EXC_TYPE, "cachestore: %s() takes no keyword arguments", who);
 }
@@ -130,7 +130,8 @@ static bool cs_node_in_store(List* st, List* node) {
   return false;
 }
 
-static int64_t cs_int_field(VM& vm, List* l, int idx) {
+static int64_t cs_int_field(VM& vm, Handle<List> hl, int idx) {
+  Rooted<List*> l(vm, hl.value());
   int64_t iv = 0;
   if (!v_as_int64(vm, l->items[idx], &iv))
     pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt store field");
@@ -162,7 +163,7 @@ static Value cs_miss(VM& vm) { return v_ptrv(pyl_rstr(vm, RID_CS_MISS)); }
 
 static void cs_inc(VM& vm, RootScope& rs, RootScope::Slot s_store, int field) {
   List* st = cs_as_store(vm, rs.get(s_store), "cachestore");
-  int64_t n = cs_int_field(vm, st, field);
+  int64_t n = cs_int_field(vm, ::pyl::root_arg<List>(vm, st), field);
   Value nv = pyl_int(vm, n + 1);
   st = cs_as_store(vm, rs.get(s_store), "cachestore");  // 重取并重新校验 store 结构（H27）
   cs_set(vm, st, (uint32_t)field, nv);
@@ -218,7 +219,7 @@ static void cs_drop_node(VM& vm, RootScope& rs, RootScope::Slot s_store,
   // 反过来先摘链再 dict_del，会让 key 的 __hash__/__eq__ 观察到 map 有、链表无的状态。
   Value mapv = st->items[CS_MAP];
   if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT)
-    dict_del(vm, (Dict*)v_ptr(mapv), rs.get(s_tmpkey));
+    dict_del(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(mapv)), rs.get(s_tmpkey));
   // dict_del 的 __hash__/__eq__ 可重入清空/篡改 store 列表：重取并重新校验（H27）。
   st = cs_as_store(vm, rs.get(s_store), "get");
   node = cs_as_node(vm, rs.get(s_node));
@@ -245,11 +246,11 @@ static void cs_clear_entries(VM& vm, List* st) {
   cs_set(vm, st, CS_HEAD, VAL_NONE);
   cs_set(vm, st, CS_TAIL, VAL_NONE);
   Value mapv = st->items[CS_MAP];
-  if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT) dict_clear(vm, (Dict*)v_ptr(mapv));
+  if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT) dict_clear(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(mapv)));
   cs_set(vm, st, CS_SCAN, pyl_int(vm, 0));
 }
 
-static Value cs_new(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value cs_new(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   cs_no_kw(vm, kw, "new");
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "cachestore: new() takes at most 2 arguments");
   int64_t maxsize = -1;
@@ -288,7 +289,7 @@ static Value cs_new(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return rs.get(s_st);
 }
 
-static Value cs_get(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value cs_get(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   cs_no_kw(vm, kw, "get");
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "cachestore: get() takes at least 2 arguments");
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "cachestore: get() takes at most 3 arguments");
@@ -307,7 +308,7 @@ static Value cs_get(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (!v_is_ptr(mapv) || v_ptr(mapv)->tt != T_DICT)
     pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt store");
   Value nodev;
-  bool hit = dict_get(vm, (Dict*)v_ptr(mapv), rs.get(s_key), &nodev);
+  bool hit = dict_get(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(mapv)), rs.get(s_key), &nodev);
   st = cs_as_store(vm, rs.get(s_store), "get");
   if (!hit) {
     cs_inc(vm, rs, s_store, CS_MISSES);
@@ -346,7 +347,7 @@ static Value cs_get(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return node ? node->items[ND_VAL] : VAL_NONE;
 }
 
-static Value cs_put(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value cs_put(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   cs_no_kw(vm, kw, "put");
   if (nargs < 3) pyl_error(vm, EXC_TYPE, "cachestore: put() takes at least 3 arguments");
   if (nargs > 3) pyl_error(vm, EXC_TYPE, "cachestore: put() takes 3 arguments");
@@ -360,7 +361,7 @@ static Value cs_put(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   cs_check_idle(vm, st, "put");
   CsBusyGuard busy(vm, rs, s_store);
   st = cs_as_store(vm, rs.get(s_store), "put");
-  int64_t maxsize = cs_int_field(vm, st, CS_MAXSIZE);
+  int64_t maxsize = cs_int_field(vm, ::pyl::root_arg<List>(vm, st), CS_MAXSIZE);
   if (maxsize == 0) return VAL_NONE;
   double ttl = 0.0;
   bool has_ttl = cs_ttl_of(vm, st, &ttl);
@@ -368,7 +369,7 @@ static Value cs_put(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (!v_is_ptr(mapv) || v_ptr(mapv)->tt != T_DICT)
     pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt store");
   Value existing;
-  bool hit = dict_get(vm, (Dict*)v_ptr(mapv), rs.get(s_key), &existing);
+  bool hit = dict_get(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(mapv)), rs.get(s_key), &existing);
   st = cs_as_store(vm, rs.get(s_store), "put");
   if (hit) {
     rs.set(s_node, existing);
@@ -400,7 +401,7 @@ static Value cs_put(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     // map 删除可能跑 key 的 __hash__/__eq__；先删 map，成功后再摘链。
     mapv = st->items[CS_MAP];
     if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT)
-      dict_del(vm, (Dict*)v_ptr(mapv), lpkey.get());
+      dict_del(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(mapv)), lpkey.get());
     st = cs_as_store(vm, rs.get(s_store), "put");
     victim = cs_as_node(vm, rs.get(s_tmp));
     if (victim && cs_node_in_store(st, victim)) cs_unlink(vm, st, victim);
@@ -427,7 +428,7 @@ static Value cs_put(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // 失败时节点未入链表，随根槽释放即可，不会留下“链表有、map 无”的孤儿。
   mapv = st->items[CS_MAP];
   if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT)
-    dict_set(vm, (Dict*)v_ptr(mapv), rs.get(s_key), rs.get(s_node));
+    dict_set(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(mapv)), rs.get(s_key), rs.get(s_node));
   st = cs_as_store(vm, rs.get(s_store), "put");
   nd = cs_as_node(vm, rs.get(s_node));
   if (!nd) pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt node");
@@ -437,7 +438,7 @@ static Value cs_put(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return VAL_NONE;
 }
 
-static Value cs_evict(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value cs_evict(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   cs_no_kw(vm, kw, "evict");
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "cachestore: evict() takes at least 2 arguments");
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "cachestore: evict() takes 2 arguments");
@@ -453,7 +454,7 @@ static Value cs_evict(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (!v_is_ptr(mapv) || v_ptr(mapv)->tt != T_DICT)
     pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt store");
   Value nodev;
-  bool hit = dict_get(vm, (Dict*)v_ptr(mapv), rs.get(s_key), &nodev);
+  bool hit = dict_get(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(mapv)), rs.get(s_key), &nodev);
   st = cs_as_store(vm, rs.get(s_store), "evict");
   if (!hit) return VAL_FALSE;
   rs.set(s_node, nodev);
@@ -462,7 +463,7 @@ static Value cs_evict(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // 先删 map，再摘链（同 cs_drop_node）。
   mapv = st->items[CS_MAP];
   if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT)
-    dict_del(vm, (Dict*)v_ptr(mapv), rs.get(s_key));
+    dict_del(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(mapv)), rs.get(s_key));
   st = cs_as_store(vm, rs.get(s_store), "evict");
   node = cs_as_node(vm, rs.get(s_node));
   if (node && cs_node_in_store(st, node)) cs_unlink(vm, st, node);
@@ -471,7 +472,7 @@ static Value cs_evict(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return VAL_TRUE;
 }
 
-static Value cs_evict_all(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value cs_evict_all(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   cs_no_kw(vm, kw, "evict_all");
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "cachestore: evict_all() takes 1 argument");
   RootScope rs(vm);
@@ -484,7 +485,7 @@ static Value cs_evict_all(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return VAL_NONE;
 }
 
-static Value cs_clear(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value cs_clear(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   cs_no_kw(vm, kw, "clear");
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "cachestore: clear() takes 1 argument");
   RootScope rs(vm);
@@ -499,7 +500,7 @@ static Value cs_clear(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return VAL_NONE;
 }
 
-static Value cs_purge_expired(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value cs_purge_expired(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   cs_no_kw(vm, kw, "purge_expired");
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "cachestore: purge_expired() takes at least 1 argument");
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "cachestore: purge_expired() takes at most 2 arguments");
@@ -518,7 +519,7 @@ static Value cs_purge_expired(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Value mapv = st->items[CS_MAP];
   if (!v_is_ptr(mapv) || v_ptr(mapv)->tt != T_DICT)
     pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt store");
-  int64_t pos = cs_int_field(vm, st, CS_SCAN);
+  int64_t pos = cs_int_field(vm, ::pyl::root_arg<List>(vm, st), CS_SCAN);
   if (pos < 0) pos = 0;
   Value* entries0 = (Value*)((Dict*)v_ptr(mapv))->entries;
   uint32_t esize0 = ((Dict*)v_ptr(mapv))->esize;
@@ -541,7 +542,7 @@ static Value cs_purge_expired(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
         double exp = cs_expire_of(vm, node);
         if (exp >= 0.0 && now >= exp) {
           // 先按条目下标删 map（不回调），再摘链；dict_del_at 只改 map，st/node 仍有效。
-          dict_del_at(vm, map, (uint32_t)pos);
+          dict_del_at(vm, ::pyl::root_arg(vm, map), (uint32_t)pos);
           cs_unlink(vm, st, node);
           removed++;
           st = cs_as_store(vm, rs.get(s_store), "purge_expired");
@@ -570,13 +571,13 @@ static Value cs_purge_expired(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   return pyl_int(vm, (int64_t)removed);
 }
 
-static Value cs_info(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value cs_info(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   cs_no_kw(vm, kw, "info");
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "cachestore: info() takes 1 argument");
   List* st = cs_as_store(vm, ARG(0), "info");
-  int64_t hits = cs_int_field(vm, st, CS_HITS);
-  int64_t misses = cs_int_field(vm, st, CS_MISSES);
-  int64_t maxsize = cs_int_field(vm, st, CS_MAXSIZE);
+  int64_t hits = cs_int_field(vm, ::pyl::root_arg<List>(vm, st), CS_HITS);
+  int64_t misses = cs_int_field(vm, ::pyl::root_arg<List>(vm, st), CS_MISSES);
+  int64_t maxsize = cs_int_field(vm, ::pyl::root_arg<List>(vm, st), CS_MAXSIZE);
   int64_t currsize = 0;
   Value mapv = st->items[CS_MAP];
   if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT)
@@ -591,7 +592,7 @@ static Value cs_info(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 }
 
 static void cs_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
-  pyl_reg_native(vm, m->globals, name, fn);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), name, fn);
 }
 
 }  // namespace
@@ -606,7 +607,7 @@ void rt_register_cachestore_core(VM& vm) {
   cs_mod_fn(vm, m, "clear", cs_clear);
   cs_mod_fn(vm, m, "purge_expired", cs_purge_expired);
   cs_mod_fn(vm, m, "info", cs_info);
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "MISS"),
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "MISS"),
                v_ptrv(pyl_rstr(vm, RID_CS_MISS)));
 }
 

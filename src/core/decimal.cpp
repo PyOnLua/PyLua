@@ -79,10 +79,10 @@ void dec_signal_check(VM& vm, DecCtx* c, uint32_t status) {
     if (!c) { c = dec_ctx_current(vm); pc.rebind(v_ptrv(c)); }
     if (c->flags) {
       // cls 是 Type：结构非移动，且 vm.dec_exc[] 每轮都被 GC 扫描——无需临时根。
-      dict_set(vm, c->flags, cls, VAL_TRUE);
+      dict_set(vm, ::pyl::root_arg(vm, c->flags), cls, VAL_TRUE);
     }
     Value tv;
-    if (c->traps && dict_get(vm, c->traps, cls, &tv) && tv == VAL_TRUE)
+    if (c->traps && dict_get(vm, ::pyl::root_arg(vm, c->traps), cls, &tv) && tv == VAL_TRUE)
       dec_raise(vm, i);
   }
 }
@@ -112,8 +112,8 @@ void dec_ctx_build_sets(VM& vm, DecCtx* c) {
     Value cls = dec_exc_cls(vm, kSigDictOrder[i]);
     if (cls == VAL_UNDEF) continue;  // 未注册（bootstrap 期）——_use_exceptions 补
     // cls 是 Type（非移动，vm.dec_exc 恒根）：跨 dict_set 无需 pin。
-    dict_set(vm, c->flags, cls, VAL_FALSE);
-    dict_set(vm, c->traps, cls, VAL_FALSE);
+    dict_set(vm, ::pyl::root_arg(vm, c->flags), cls, VAL_FALSE);
+    dict_set(vm, ::pyl::root_arg(vm, c->traps), cls, VAL_FALSE);
   }
 }
 
@@ -123,7 +123,7 @@ void dec_ctx_default_traps(VM& vm, DecCtx* c) {
     Value cls = dec_exc_cls(vm, kDef[i]);
     if (cls == VAL_UNDEF || !c->traps) continue;
     // cls 是 Type（非移动，vm.dec_exc 恒根）：无需 pin。
-    dict_set(vm, c->traps, cls, VAL_TRUE);
+    dict_set(vm, ::pyl::root_arg(vm, c->traps), cls, VAL_TRUE);
   }
 }
 

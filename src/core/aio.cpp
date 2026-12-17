@@ -1041,8 +1041,8 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
 }
 
 // poll + 取事件（转脚本 list[tuple(token,status,payload)]；GC pin 由调用方管理）payload
-void pyl_aio_poll_take(VM& vm, int timeout_ms, List* out) {
-  Value outv = v_ptrv(out);
+void pyl_aio_poll_take(VM& vm, int timeout_ms, Handle<List> hout) {
+  Value outv = hout.value();
   LocalPin lp_out(vm, outv);
   AioState& st = *aio_get(vm);
   aio_poll(st, timeout_ms);

@@ -177,9 +177,9 @@ static void worker_run(VM& vm, void* ud) {
   pyl_run_threads_module(vm);
   Value th_main = VAL_NONE;
   Value mv;
-  if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "threads"), &mv) &&
+  if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "threads"), &mv) &&
       v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE)
-    dict_get_str(vm, ((Module*)v_ptr(mv))->globals, pyl_str_c(vm, "__th_main"), &th_main);
+    dict_get_str(vm, ::pyl::root_arg(vm, ((Module*)v_ptr(mv))->globals), pyl_str_c(vm, "__th_main"), &th_main);
   if (!(v_is_ptr(th_main) && v_ptr(th_main)->tt == T_FUNCTION)) {
     c.fixed = "threads module unavailable in child VM";
     return;
@@ -353,7 +353,7 @@ static void thread_join_impl(ThreadImpl* t) {
 #endif
 
 // ---------------- natives（__th_ 前缀；threads 模块注入） ----
-static Value n_channel(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value n_channel(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   int64_t cap = 0;
   if (nargs >= 1 && !v_as_int64(vm, TARG(0), &cap))
     pyl_error(vm, EXC_TYPE, "channel cap must be int");
@@ -374,7 +374,7 @@ static Value n_channel(VM& vm, uint32_t ab, int nargs, Dict*) {
   return v_ptrv(ch);
 }
 
-static Value n_wrap(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value n_wrap(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   TNARG(1);
   int64_t cid;
   if (!v_as_int64(vm, TARG(0), &cid)) pyl_error(vm, EXC_TYPE, "wrap expects int cid");
@@ -392,7 +392,7 @@ static inline std::chrono::steady_clock::time_point safe_deadline_ms(int64_t tms
 }
 
 // send(ch, payload_str, timeout_ms)：True=入队；False=已关闭；超时 → RuntimeError
-static Value n_send(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value n_send(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   TNARG(2);
   Value chv = TARG(0);
   if (!(v_is_ptr(chv) && v_ptr(chv)->tt == T_CHANNEL))
@@ -448,7 +448,7 @@ static Value n_send(VM& vm, uint32_t ab, int nargs, Dict*) {
 }
 
 // recv(ch, timeout_ms)：str=消息；None=关闭且空（EOF）；False=超时
-static Value n_recv(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value n_recv(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   TNARG(1);
   Value chv = TARG(0);
   if (!(v_is_ptr(chv) && v_ptr(chv)->tt == T_CHANNEL))
@@ -489,7 +489,7 @@ static Value n_recv(VM& vm, uint32_t ab, int nargs, Dict*) {
 }
 
 // 关闭：send 拒绝；recv 排空存量后 EOF；唤醒全部等待者
-static Value n_close(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value n_close(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   TNARG(1);
   Value chv = TARG(0);
   if (!(v_is_ptr(chv) && v_ptr(chv)->tt == T_CHANNEL))
@@ -507,7 +507,7 @@ static Value n_close(VM& vm, uint32_t ab, int nargs, Dict*) {
 }
 
 // spawn(mod, qual, args_ser, channels_list, daemon) → T_THREAD
-static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value n_spawn(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   TNARG(5);
   Str *mod = nullptr, *qual = nullptr;
   const char* args_data = nullptr;
@@ -602,7 +602,7 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Dict*) {
 }
 
 // join(t, timeout_ms) → 是否已结束（阻塞等待）
-static Value n_join(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value n_join(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   TNARG(1);
   Value tv = TARG(0);
   if (!(v_is_ptr(tv) && v_ptr(tv)->tt == T_THREAD))
@@ -630,7 +630,7 @@ static Value n_join(VM& vm, uint32_t ab, int nargs, Dict*) {
   return done ? VAL_TRUE : VAL_FALSE;
 }
 
-static Value n_alive(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value n_alive(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   TNARG(1);
   Value tv = TARG(0);
   if (!(v_is_ptr(tv) && v_ptr(tv)->tt == T_THREAD))
@@ -642,7 +642,7 @@ static Value n_alive(VM& vm, uint32_t ab, int nargs, Dict*) {
 }
 
 // result(t) → None(未结束) | (True, 结果编码 str) | (False, 异常文本 str)
-static Value n_result(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value n_result(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   TNARG(1);
   Value tv = TARG(0);
   if (!(v_is_ptr(tv) && v_ptr(tv)->tt == T_THREAD))
@@ -662,7 +662,7 @@ static Value n_result(VM& vm, uint32_t ab, int nargs, Dict*) {
 }
 
 // watch(obj)（arecv/ajoin 登记入口；单参数兼容 Channel/Thread）
-static Value n_watch(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value n_watch(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   TNARG(1);
   Value obj = TARG(0);
   if (!(v_is_ptr(obj) && (v_ptr(obj)->tt == T_CHANNEL || v_ptr(obj)->tt == T_THREAD)))
@@ -704,7 +704,7 @@ static Value n_watch(VM& vm, uint32_t ab, int nargs, Dict*) {
 }
 
 // __th_send_ser(ch, value, timeout_ms)：v4 编码后直接入队（owned 字节缓冲）
-static Value n_send_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value n_send_ser(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   TNARG(2);
   Value chv = TARG(0);
   if (!(v_is_ptr(chv) && v_ptr(chv)->tt == T_CHANNEL))
@@ -754,7 +754,7 @@ static Value n_send_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
 }
 
 // __th_recv_ser(ch, timeout_ms)：取消息并直接 v4 解码；None=EOF，False=超时
-static Value n_recv_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value n_recv_ser(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   TNARG(1);
   Value chv = TARG(0);
   if (!(v_is_ptr(chv) && v_ptr(chv)->tt == T_CHANNEL))
@@ -790,7 +790,7 @@ static Value n_recv_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
   // EOF/超时哨兵重合。status: 0=消息 1=关闭 2=超时。
   if (rc == 0) {
     g_chan_cv.notify_all();
-    Value got = pyl_ser_loads_buf(vm, payload.p ? payload.p : "", payload.n, nullptr);
+    Value got = pyl_ser_loads_buf(vm, payload.p ? payload.p : "", payload.n, ::pyl::root_arg<Dict>(vm, nullptr));
     PinGuard pg(vm, got);
     Value items[2] = {pyl_int(vm, 0), pg.get()};
     return v_ptrv(pyl_new_tuple(vm, items, 2));
@@ -800,7 +800,7 @@ static Value n_recv_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
 }
 
 // __th_result_ser(t) → None(未结束) | (True, 解码结果) | (False, 异常文本)
-static Value n_result_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value n_result_ser(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   TNARG(1);
   Value tv = TARG(0);
   if (!(v_is_ptr(tv) && v_ptr(tv)->tt == T_THREAD))
@@ -820,7 +820,7 @@ static Value n_result_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
   }
   if (!done) return VAL_NONE;
   Value v;
-  if (ok) v = pyl_ser_loads_buf(vm, payload.data(), (uint32_t)payload.size(), nullptr);
+  if (ok) v = pyl_ser_loads_buf(vm, payload.data(), (uint32_t)payload.size(), ::pyl::root_arg<Dict>(vm, nullptr));
   else v = v_ptrv(pyl_str_new(vm, payload.data(), (uint32_t)payload.size(), false));
   PinGuard pv(vm, v);
   Value items[2] = {ok ? VAL_TRUE : VAL_FALSE, v};
@@ -834,7 +834,7 @@ static Value n_result_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
 //   status 2=仍在等待
 //   status 3=thread 已结束（payload=(ok, 结果或异常文本)）
 // 审计-15 H-44：业务值 None/False 不再与 EOF/等待/关闭哨兵重合。
-static Value n_watch_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value n_watch_ser(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   TNARG(1);
   Value obj = TARG(0);
   if (!(v_is_ptr(obj) && (v_ptr(obj)->tt == T_CHANNEL || v_ptr(obj)->tt == T_THREAD)))
@@ -857,7 +857,7 @@ static Value n_watch_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
     }
     if (rc == 0) {
       g_chan_cv.notify_all();
-      Value got = pyl_ser_loads_buf(vm, payload.p ? payload.p : "", payload.n, nullptr);
+      Value got = pyl_ser_loads_buf(vm, payload.p ? payload.p : "", payload.n, ::pyl::root_arg<Dict>(vm, nullptr));
       PinGuard pg(vm, got);
       Value items[2] = {pyl_int(vm, 0), pg.get()};
       return v_ptrv(pyl_new_tuple(vm, items, 2));
@@ -880,7 +880,7 @@ static Value n_watch_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
     return v_ptrv(pyl_new_tuple(vm, items, 2));
   }
   Value v;
-  if (ok) v = pyl_ser_loads_buf(vm, payload.data(), (uint32_t)payload.size(), nullptr);
+  if (ok) v = pyl_ser_loads_buf(vm, payload.data(), (uint32_t)payload.size(), ::pyl::root_arg<Dict>(vm, nullptr));
   else v = v_ptrv(pyl_str_new(vm, payload.data(), (uint32_t)payload.size(), false));
   PinGuard pv(vm, v);
   Value inner[2] = {ok ? VAL_TRUE : VAL_FALSE, pv.get()};
@@ -891,7 +891,7 @@ static Value n_watch_ser(VM& vm, uint32_t ab, int nargs, Dict*) {
 }
 
 // __th_call(f, list)：以列表元素为实参调用 f（子线程目标函数调用展开——避开编译期星号调用，见 prelude THREADS_SRC 注释）
-static Value n_call(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value n_call(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   TNARG(2);
   Value f = TARG(0), lv = TARG(1);
   if (!(v_is_ptr(lv) && v_ptr(lv)->tt == T_LIST))
@@ -901,7 +901,7 @@ static Value n_call(VM& vm, uint32_t ab, int nargs, Dict*) {
 }
 
 // __th_mod_classes(m) → {类名: 类}
-static Value n_mod_classes(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value n_mod_classes(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   TNARG(1);
   Value mv = TARG(0);
   if (!(v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE))
@@ -918,13 +918,13 @@ static Value n_mod_classes(VM& vm, uint32_t ab, int nargs, Dict*) {
     const Value ev = g->entries[i].v;
     if (ek == VAL_UNDEF || ev == VAL_UNDEF) continue;
     if (v_is_ptr(ev) && v_ptr(ev)->tt == T_TYPE)
-      dict_set(vm, out, ek, ev);
+      dict_set(vm, ::pyl::root_arg(vm, out), ek, ev);
   }
   return v_ptrv(out);
 }
 
 // __th_wrap_list(cids) → [Channel 句柄...]（__th_main 的接线展开 native 化——同上，压缩 bootstrap 末模块编译足迹）
-static Value n_wrap_list(VM& vm, uint32_t ab, int nargs, Dict*) {
+static Value n_wrap_list(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   TNARG(1);
   Value lv = TARG(0);
   if (!(v_is_ptr(lv) && v_ptr(lv)->tt == T_LIST))
@@ -1016,7 +1016,7 @@ void pyl_threads_shutdown(bool join_all) {
 // natives 注入 threads 模块（模块由 prelude THREADS_SRC 建立；PYLUA_NO_PRELUDE 时跳过）
 void rt_register_threads(VM& vm) {
   Value mv;
-  if (!dict_get_str(vm, vm.modules, pyl_str_c(vm, "threads"), &mv) ||
+  if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "threads"), &mv) ||
       !v_is_ptr(mv) || v_ptr(mv)->tt != T_MODULE)
     return;
   Module* m = (Module*)v_ptr(mv);
@@ -1032,7 +1032,7 @@ void rt_register_threads(VM& vm) {
       {"__th_watch_ser", n_watch_ser}, {"__th_result_ser", n_result_ser},
   };
   for (auto& e : FNS)
-    pyl_reg_native(vm, m->globals, e.name, e.fn);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), e.name, e.fn);
 }
 
 }  // namespace pyl

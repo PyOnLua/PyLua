@@ -39,13 +39,13 @@ static Module* new_module(VM& vm, const char* name) {
   return (Module*)v_ptr(native_register_module(vm, name));
 }
 static void mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
-  pyl_reg_native(vm, m->globals, name, fn);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), name, fn);
 }
 static void mod_num(VM& vm, Module* m, const char* name, double v) {
   // 先界检后转换：inf/nan 直接 (int64_t) 是 UB（math.inf 常量会走到这里）
   bool as_int = v >= -9.2e18 && v <= 9.2e18 && v == (double)(int64_t)v;
   Value val = as_int ? pyl_int(vm, (int64_t)v) : v_dblv(v);
-  dict_set_str(vm, m->globals, pyl_str_c(vm, name), val);
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, name), val);
 }
 
 // fs error_code → generic errno
@@ -66,7 +66,7 @@ static double argd(VM& vm, uint32_t args_base, int i) {
 }
 
 #define MATH1(NAME, EXPR)                                                    \
-  static Value mm_##NAME(VM& vm, uint32_t args_base, int nargs, Dict*) {     \
+  static Value mm_##NAME(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {     \
     NA1();                                                                    \
     double x = argd(vm, args_base, 0);                                        \
     (void)x;                                                                  \
@@ -74,7 +74,7 @@ static double argd(VM& vm, uint32_t args_base, int i) {
   }
 // 有限输入溢出到 inf → OverflowError（CPython math 同型）
 #define MATH1_OVF(NAME, EXPR)                                                \
-  static Value mm_##NAME(VM& vm, uint32_t args_base, int nargs, Dict*) {     \
+  static Value mm_##NAME(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {     \
     NA1();                                                                    \
     double x = argd(vm, args_base, 0);                                        \
     double y = EXPR;                                                          \
@@ -83,7 +83,7 @@ static double argd(VM& vm, uint32_t args_base, int i) {
     return v_dblv(y);                                                         \
   }
 #define MATH1_DOM(NAME, EXPR, CHK, MSG)                                     \
-  static Value mm_##NAME(VM& vm, uint32_t args_base, int nargs, Dict*) {     \
+  static Value mm_##NAME(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {     \
     NA1();                                                                    \
     double x = argd(vm, args_base, 0);                                        \
     if (CHK) pyl_error(vm, EXC_VALUE, MSG);                                   \
@@ -98,7 +98,7 @@ MATH1_DOM(log2, log2(x), x <= 0, "math domain error")
 MATH1_DOM(log10, log10(x), x <= 0, "math domain error")
 // floor/ceil 返回 int。inf → OverflowError、nan → ValueError（CPython 同）；超 i64 域升 bigint
 #define MATH1_INT(NAME, FN)                                                      \
-  static Value mm_##NAME(VM& vm, uint32_t args_base, int nargs, Dict*) {                \
+  static Value mm_##NAME(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {                \
     NA1();                                                                       \
     double x = argd(vm, args_base, 0);                                           \
     if (x != x) pyl_error(vm, EXC_VALUE, "cannot convert float NaN to integer"); \
@@ -117,11 +117,11 @@ MATH1(fabs, fabs(x))
 MATH1_DOM(asin, asin(x), x < -1.0 || x > 1.0, "math domain error")
 MATH1_DOM(acos, acos(x), x < -1.0 || x > 1.0, "math domain error")
 MATH1(atan, atan(x))
-static Value mm_atan2(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_atan2(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA2();
   return v_dblv(atan2(argd(vm, args_base, 0), argd(vm, args_base, 1)));
 }
-static Value mm_pow(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_pow(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA2();
   double x = argd(vm, args_base, 0), y = argd(vm, args_base, 1);
   if (x == 0.0 && y < 0.0) pyl_error(vm, EXC_VALUE, "math domain error");
@@ -160,7 +160,7 @@ static Value int_u128_val(VM& vm, unsigned __int128 m) {
   r = pyl_arith(vm, OP_ADD, r, v_ptrv(bi_from_u64(vm, (uint64_t)m)));
   return r;
 }
-static Value mm_gcd(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_gcd(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   uint64_t r = 0;
   for (int i = 0; i < nargs; i++) {
     int64_t v;
@@ -169,7 +169,7 @@ static Value mm_gcd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return int_u64_val(vm, r);
 }
-static Value mm_lcm(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_lcm(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   unsigned __int128 r = 1;  // 最小公倍数的绝对值：每个实数 ≤ 2^63，乘积可超 64 位
   for (int i = 0; i < nargs; i++) {
     int64_t v;
@@ -183,7 +183,7 @@ static Value mm_lcm(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return int_u128_val(vm, r);
 }
-static Value mm_isqrt(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_isqrt(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   int64_t v;
   if (!v_as_int64(vm, ARG(0), &v)) pyl_error(vm, EXC_TYPE, "isqrt expects int");
@@ -194,7 +194,7 @@ static Value mm_isqrt(VM& vm, uint32_t args_base, int nargs, Dict*) {
   while (r + 1 <= v / (r + 1)) r++;
   return pyl_int(vm, r);
 }
-static Value mm_factorial(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_factorial(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   int64_t v;
   if (!v_as_int64(vm, ARG(0), &v)) pyl_error(vm, EXC_TYPE, "factorial expects int");
@@ -213,7 +213,7 @@ static Value mm_factorial(VM& vm, uint32_t args_base, int nargs, Dict*) {
   for (int64_t i = 2; i <= v; i++) r *= i;
   return pyl_int(vm, r);
 }
-static Value mm_hypot(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_hypot(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   // 先按最大绝对值缩放再平方求和：朴素的 d*d 在 1e200 时先溢出为 inf。
   double mx = 0;
   double nan_v = 0.0;
@@ -237,19 +237,19 @@ static Value mm_hypot(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_dblv(mx * sqrt(s));
 }
-static Value mm_fmod(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_fmod(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA2();
   return v_dblv(fmod(argd(vm, args_base, 0), argd(vm, args_base, 1)));
 }
-static Value mm_isnan(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_isnan(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   return (v_is_double(ARG(0)) && v_dbl(ARG(0)) != v_dbl(ARG(0))) ? VAL_TRUE : VAL_FALSE;
 }
-static Value mm_isinf(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_isinf(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   return (v_is_double(ARG(0)) && (v_dbl(ARG(0)) == HUGE_VAL || v_dbl(ARG(0)) == -HUGE_VAL)) ? VAL_TRUE : VAL_FALSE;
 }
-static Value mm_isfinite(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_isfinite(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   Value a = ARG(0);
   if (v_is_double(a)) {
@@ -261,21 +261,21 @@ static Value mm_isfinite(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // ---- 2026-12-03：CPython 3.15 math 完整面补齐（不要求逐位全兼容） ----
-static bool mm_kw_double(VM& vm, Dict* kw, const char* name, double* out) {
+static bool mm_kw_double(VM& vm, Handle<Dict> kw, const char* name, double* out) {
   if (!kw) return false;
   Value v;
-  if (!dict_get_str(vm, kw, pyl_str_c(vm, name), &v)) return false;
+  if (!dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), &v)) return false;
   if (!v_as_double_chk(vm, v, out))
     pyl_error(vm, EXC_TYPE, "%s must be real number, not %s", name,
               pyl_type_name(vm, v));
   return true;
 }
-static bool mm_kw_value(VM& vm, Dict* kw, const char* name, Value* out) {
+static bool mm_kw_value(VM& vm, Handle<Dict> kw, const char* name, Value* out) {
   if (!kw) return false;
-  return dict_get_str(vm, kw, pyl_str_c(vm, name), out);
+  return dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), out);
 }
 
-static Value mm_log(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_log(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   double x = argd(vm, args_base, 0);
   if (x <= 0) pyl_error(vm, EXC_VALUE, "math domain error");
@@ -304,11 +304,11 @@ MATH1_OVF(exp2, std::exp2(x))
 MATH1_OVF(expm1, std::expm1(x))
 MATH1_INT(trunc, std::trunc)
 
-static Value mm_copysign(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_copysign(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA2();
   return v_dblv(std::copysign(argd(vm, args_base, 0), argd(vm, args_base, 1)));
 }
-static Value mm_ldexp(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_ldexp(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA2();
   double x = argd(vm, args_base, 0);
   int64_t n;
@@ -318,17 +318,17 @@ static Value mm_ldexp(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (std::isinf(y) && std::isfinite(x)) pyl_error(vm, EXC_OVERFLOW, "math range error");
   return v_dblv(y);
 }
-static Value mm_nextafter(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_nextafter(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA2();
   return v_dblv(std::nextafter(argd(vm, args_base, 0), argd(vm, args_base, 1)));
 }
-static Value mm_remainder(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_remainder(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA2();
   double x = argd(vm, args_base, 0), y = argd(vm, args_base, 1);
   if (y == 0.0) pyl_error(vm, EXC_VALUE, "math domain error");
   return v_dblv(std::remainder(x, y));
 }
-static Value mm_fma(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_fma(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 3) pyl_error(vm, EXC_TYPE, "fma() takes exactly 3 arguments");
   double x = argd(vm, args_base, 0), y = argd(vm, args_base, 1), z = argd(vm, args_base, 2);
   double r = std::fma(x, y, z);
@@ -336,7 +336,7 @@ static Value mm_fma(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_error(vm, EXC_OVERFLOW, "math range error");
   return v_dblv(r);
 }
-static Value mm_gamma(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_gamma(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   double x = argd(vm, args_base, 0);
   if (x == 0.0 || (x < 0.0 && std::floor(x) == x))
@@ -345,28 +345,28 @@ static Value mm_gamma(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (std::isinf(y) && std::isfinite(x)) pyl_error(vm, EXC_OVERFLOW, "math range error");
   return v_dblv(y);
 }
-static Value mm_lgamma(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_lgamma(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   double x = argd(vm, args_base, 0);
   if (x == 0.0 || (x < 0.0 && std::floor(x) == x))
     pyl_error(vm, EXC_VALUE, "math domain error");
   return v_dblv(std::lgamma(x));
 }
-static Value mm_frexp(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_frexp(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   int e = 0;
   double m = std::frexp(argd(vm, args_base, 0), &e);
   Value items[2] = {v_dblv(m), pyl_int(vm, e)};
   return v_ptrv(pyl_new_tuple(vm, items, 2));
 }
-static Value mm_modf(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_modf(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   double ip = 0.0;
   double fp = std::modf(argd(vm, args_base, 0), &ip);
   Value items[2] = {v_dblv(fp), v_dblv(ip)};
   return v_ptrv(pyl_new_tuple(vm, items, 2));
 }
-static Value mm_ulp(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_ulp(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   double x = argd(vm, args_base, 0);
   if (std::isnan(x)) return v_dblv(x);
@@ -375,13 +375,10 @@ static Value mm_ulp(VM& vm, uint32_t args_base, int nargs, Dict*) {
   double ax = std::fabs(x);
   return v_dblv(std::nextafter(ax, HUGE_VAL) - ax);
 }
-static Value mm_isclose(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value mm_isclose(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   NA2();
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   double x = argd(vm, args_base, 0), y = argd(vm, args_base, 1);
   double rel = 1e-09, abst = 0.0;
   if (nargs >= 3) rel = argd(vm, args_base, 2);
@@ -390,7 +387,7 @@ static Value mm_isclose(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
     mm_kw_double(vm, KW(), "rel_tol", &rel);
     mm_kw_double(vm, KW(), "abs_tol", &abst);
     for (uint32_t i = 0; i < KW()->esize; i++) {
-      Dict* kwc = KW();
+      Dict* kwc = KW().operator->();
       Value kk = kwc->entries[i].k;
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
@@ -408,7 +405,7 @@ static Value mm_isclose(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (diff <= std::fabs(rel) * std::fmax(std::fabs(x), std::fabs(y))) return VAL_TRUE;
   return diff <= abst ? VAL_TRUE : VAL_FALSE;
 }
-static Value mm_dist(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_dist(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA2();
   RootScope scope(vm);
   // 迭代器与元素都经根槽持有：pyl_iternext 会跑用户 __next__，可搬类型会被重定位
@@ -436,7 +433,7 @@ static Value mm_dist(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return v_dblv(acc);
 }
-static Value mm_fsum(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_fsum(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   RootScope scope(vm);
   Value it = pyl_getiter(vm, ARG(0));
@@ -467,14 +464,11 @@ static Value mm_fsum(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (neg_inf) return v_dblv(-HUGE_VAL);
   return v_dblv(sum + c);
 }
-static Value mm_prod(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value mm_prod(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   NA1();
   RootScope scope(vm);
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   RootScope::Slot sacc = scope.slot(VAL_NONE);
   Value start = pyl_int(vm, 1);
   if (nargs >= 2) start = ARG(1);
@@ -490,7 +484,7 @@ static Value mm_prod(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
   return scope.get(sacc);
 }
-static Value mm_sumprod(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_sumprod(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA2();
   RootScope scope(vm);
   RootScope::Slot si1 = scope.slot(pyl_getiter(vm, ARG(0)));
@@ -524,7 +518,7 @@ static uint64_t gcd_u128(uint64_t a, uint64_t b) {
   }
   return a;
 }
-static Value mm_comb(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_comb(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA2();
   int64_t n, k;
   if (!v_as_int64(vm, ARG(0), &n)) pyl_error(vm, EXC_TYPE, "comb() arguments must be integers");
@@ -545,7 +539,7 @@ static Value mm_comb(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return int_u64_val(vm, (uint64_t)r);
 }
-static Value mm_perm(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value mm_perm(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA2();
   int64_t n, k;
   if (!v_as_int64(vm, ARG(0), &n)) pyl_error(vm, EXC_TYPE, "perm() arguments must be integers");
@@ -578,14 +572,14 @@ static double now_sec() {
   return (double)tv.tv_sec + (double)tv.tv_usec / 1e6;
 #endif
 }
-static Value tm_time(VM& vm, uint32_t args_base, int nargs, Dict*) { (void)vm; (void)args_base; (void)nargs; return v_dblv(now_sec()); }
-static Value tm_time_ns(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value tm_time(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) { (void)vm; (void)args_base; (void)nargs; return v_dblv(now_sec()); }
+static Value tm_time_ns(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base; (void)nargs;
   using namespace std::chrono;
   auto ns = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
   return pyl_int(vm, (int64_t)ns);
 }
-static Value tm_sleep(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value tm_sleep(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   double sec = argd(vm, args_base, 0);
   if (!(sec >= 0.0)) sec = 0.0;
@@ -602,8 +596,8 @@ static Value tm_sleep(VM& vm, uint32_t args_base, int nargs, Dict*) {
 #endif
   return VAL_NONE;
 }
-static Value tm_clock(VM& vm, uint32_t args_base, int nargs, Dict*) { (void)args_base; (void)nargs; return v_dblv((double)clock() / CLOCKS_PER_SEC); }
-static Value tm_monotonic(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value tm_clock(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) { (void)args_base; (void)nargs; return v_dblv((double)clock() / CLOCKS_PER_SEC); }
+static Value tm_monotonic(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)vm; (void)args_base; (void)nargs;
   using namespace std::chrono;
   return v_dblv(duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count());
@@ -617,11 +611,11 @@ static uint64_t rng_next(VM& vm) {
   vm.rng_state ^= vm.rng_state >> 27;
   return vm.rng_state * 0x2545F4914F6CDD1Dull;
 }
-static Value rd_random(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rd_random(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)vm; (void)args_base; (void)nargs;
   return v_dblv((double)(rng_next(vm) >> 11) / (double)(1ull << 53));
 }
-static Value rd_randint(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rd_randint(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA2();
   int64_t lo, hi;
   if (!v_as_int64(vm, ARG(0), &lo) || !v_as_int64(vm, ARG(1), &hi))
@@ -631,7 +625,7 @@ static Value rd_randint(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (span == 0) return pyl_int(vm, (int64_t)rng_next(vm));
   return pyl_int(vm, (int64_t)((uint64_t)lo + rng_next(vm) % span));
 }
-static Value rd_seed(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rd_seed(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs >= 1) {
     int64_t s;
     if (v_as_int64(vm, ARG(0), &s)) {
@@ -651,7 +645,7 @@ static Value rd_seed(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return VAL_NONE;
 }
-static Value rd_choice(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rd_choice(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   // range 快路径：不物化（元素数可到 2^64）；直接按下标取元素
@@ -677,7 +671,7 @@ static Value rd_choice(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (l->size == 0) pyl_error(vm, EXC_INDEX, "choice from empty sequence");
   return l->items[rng_next(vm) % l->size];
 }
-static Value rd_shuffle(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rd_shuffle(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_LIST))
@@ -695,7 +689,7 @@ static Value rd_shuffle(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // ---- v0.12 补全：randrange / uniform / sample / getrandbits（xorshift64* 同源） ----
 // randrange(stop) / randrange(start, stop[, step])：CPython 语义（空区间 ValueError）
-static Value rd_randrange(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rd_randrange(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   int64_t start = 0, stop = 0, step = 1;
   if (nargs == 1) {
     if (!v_as_int64(vm, ARG(0), &stop)) pyl_error(vm, EXC_TYPE, "randrange expects ints");
@@ -724,14 +718,14 @@ static Value rd_randrange(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_int(vm, (int64_t)val);
 }
 // uniform(a, b)：[a, b) 均匀浮点（int 实参自动升 float）
-static Value rd_uniform(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rd_uniform(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA2();
   double a = argd(vm, args_base, 0), b = argd(vm, args_base, 1);
   double r = (double)(rng_next(vm) >> 11) / (double)(1ull << 53);
   return v_dblv(a + (b - a) * r);
 }
 // sample(pop, k)：k 个不重复样本（部分 Fisher-Yates，前 k 位即样本）
-static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA2();
   int64_t k;
@@ -762,10 +756,10 @@ static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Dict*) {
         int64_t j = i + (int64_t)(rng_next(vm) % (uint64_t)(n64 - i));
         Value kj = pyl_int(vm, j), ki = pyl_int(vm, i);
         Value vj = kj, vi = ki;
-        dict_get(vm, sel.get(), kj, &vj);  // 未命中时保持 kj（= 下标自身）
-        dict_get(vm, sel.get(), ki, &vi);
-        dict_set(vm, sel.get(), kj, vi);
-        dict_set(vm, sel.get(), ki, vj);
+        dict_get(vm, ::pyl::root_arg(vm, sel.get()), kj, &vj);  // 未命中时保持 kj（= 下标自身）
+        dict_get(vm, ::pyl::root_arg(vm, sel.get()), ki, &vi);
+        dict_set(vm, ::pyl::root_arg(vm, sel.get()), kj, vi);
+        dict_set(vm, ::pyl::root_arg(vm, sel.get()), ki, vj);
         int64_t idx = 0;
         v_as_int64(vm, vj, &idx);
         __int128 val = (__int128)r->start + (__int128)r->step * (__int128)idx;
@@ -793,14 +787,14 @@ static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(l);
 }
 // getrandbits(k)：k∈[1,63]（无符号 64 位需 BigInt，暂不提供——上限 63 避符号位）
-static Value rd_getrandbits(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rd_getrandbits(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   int64_t k;
   if (!v_as_int64(vm, ARG(0), &k) || k < 1 || k > 63)
     pyl_error(vm, EXC_VALUE, "getrandbits: k must be in 1..63");
   return pyl_int(vm, (int64_t)(rng_next(vm) >> (64 - k)));
 }
-static Value rd_randbytes(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value rd_randbytes(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   int64_t n;
   if (!v_as_int64(vm, ARG(0), &n) || n < 0)
@@ -820,17 +814,17 @@ static Value rd_randbytes(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // ---------------- sys ----
-static Value sy_exit(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value sy_exit(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   // 抛出 SystemExit（可捕获）；未捕获时由 pyl_run_function 转成进程退出码。
   Value* ap = nargs >= 1 ? &vm.co->stack[args_base] : nullptr;
   pyl_throw_system_exit(vm, ap, nargs >= 1 ? 1u : 0u);
 }
 
 // sys.audit：CPython 审计钩子；本仓无钩子，接口桩（http.client 等调用）
-static Value sy_audit(VM&, uint32_t, int, Dict*) { return VAL_NONE; }
+static Value sy_audit(VM&, uint32_t, int, Handle<Dict>) { return VAL_NONE; }
 
 // sys._getframemodulename(depth)：走 Frame 实现（f_globals['__name__']；越界/无帧仍返回 None）
-static Value sy_getframemodulename(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value sy_getframemodulename(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs > 1)
     pyl_error(vm, EXC_TYPE, "_getframemodulename() takes at most 1 argument (%d given)", nargs);
   int64_t depth = 0;
@@ -845,14 +839,14 @@ static Value sy_getframemodulename(VM& vm, uint32_t args_base, int nargs, Dict*)
   if (!mon_frame_getattr(vm, (FrameObj*)v_ptr(fv), pyl_str_c(vm, "f_globals"), &gv)) return VAL_NONE;
   if (v_is_ptr(gv) && v_ptr(gv)->tt == T_DICT) {
     Value mn;
-    if (dict_get_str(vm, (Dict*)v_ptr(gv), pyl_str_c(vm, "__name__"), &mn)) return mn;
+    if (dict_get_str(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(gv)), pyl_str_c(vm, "__name__"), &mn)) return mn;
   }
   return VAL_NONE;
 }
 
 // sys._getframeinfo(depth=0) → (filename, lineno, funcname, module)
 // Phase C 扩展（非 CPython API）；调试体系轮起走 Frame 实现，输出口径不变。
-static Value sy_getframeinfo(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value sy_getframeinfo(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs > 1)
     pyl_error(vm, EXC_TYPE, "_getframeinfo() takes at most 1 argument (%d given)", nargs);
   int64_t depth = 0;
@@ -878,12 +872,12 @@ static Value sy_getframeinfo(VM& vm, uint32_t args_base, int nargs, Dict*) {
   Value mn = VAL_NONE;
   if (mon_frame_getattr(vm, f, pyl_str_c(vm, "f_globals"), &gv) && v_is_ptr(gv) &&
       v_ptr(gv)->tt == T_DICT)
-    dict_get_str(vm, (Dict*)v_ptr(gv), pyl_str_c(vm, "__name__"), &mn);
+    dict_get_str(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(gv)), pyl_str_c(vm, "__name__"), &mn);
   vals[3] = mn;
   return v_ptrv(pyl_new_tuple(vm, vals, 4));
 }
 
-static Value sy_getsizeof(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value sy_getsizeof(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "getsizeof() requires an argument");
   Value v = vm.co->stack[args_base];
   if (!v_is_ptr(v)) return pyl_int(vm, 8);
@@ -901,22 +895,22 @@ static Value sy_getsizeof(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return pyl_int(vm, sz);
 }
-static Value sy_getdefaultencoding(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value sy_getdefaultencoding(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)vm; (void)args_base; (void)nargs;
   return v_ptrv(pyl_str_c(vm, "utf-8"));  // str 恒 UTF-8（语言不变量）
 }
 // ---- Phase A：sys 运行时元信息面 ----
-static Value sy_intern(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value sy_intern(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "intern() argument must be str, not %s", pyl_type_name(vm, ARG(0)));
   Str* s = (Str*)v_ptr(ARG(0));
   return v_ptrv(pyl_str_new(vm, s->data, s->len, true));  // 同串表复用；非驻留长串分配驻留副本
 }
-static Value sy_getrecursionlimit(VM& vm, uint32_t, int, Dict*) {
+static Value sy_getrecursionlimit(VM& vm, uint32_t, int, Handle<Dict>) {
   return pyl_int(vm, (int64_t)vm.recursion_limit);
 }
-static Value sy_setrecursionlimit(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value sy_setrecursionlimit(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   int64_t n;
   if (!v_as_int64(vm, ARG(0), &n))
@@ -926,7 +920,7 @@ static Value sy_setrecursionlimit(VM& vm, uint32_t args_base, int nargs, Dict*) 
   vm.recursion_limit = (uint32_t)n;  // 记录用：实际栈上限仍由 PYL_MAX_STACK 把守（见已知问题）
   return VAL_NONE;
 }
-static Value sy_exc_info(VM& vm, uint32_t, int, Dict*) {
+static Value sy_exc_info(VM& vm, uint32_t, int, Handle<Dict>) {
   Value t = VAL_NONE, v = VAL_NONE, tb = VAL_NONE;
   Value e = vm.last_exc;
   if (v_is_ptr(e) && v_ptr(e)->tt == T_INSTANCE) {
@@ -934,7 +928,7 @@ static Value sy_exc_info(VM& vm, uint32_t, int, Dict*) {
     t = v_ptrv(in->type);
     v = e;
     Value tv;
-    if (in->attrs && dict_get_str_internal(vm, in->attrs, pyl_rstr(vm, RID_TRACEBACK), &tv))
+    if (in->attrs && dict_get_str_internal(vm, ::pyl::root_arg(vm, in->attrs), pyl_rstr(vm, RID_TRACEBACK), &tv))
       tb = tv;
   } else if (e != VAL_NONE) {
     v = e;
@@ -942,16 +936,16 @@ static Value sy_exc_info(VM& vm, uint32_t, int, Dict*) {
   Value a[3] = {t, v, tb};
   return v_ptrv(pyl_new_tuple(vm, a, 3));
 }
-static Value sy_exception(VM& vm, uint32_t, int, Dict*) {  // Python 3.11+
+static Value sy_exception(VM& vm, uint32_t, int, Handle<Dict>) {  // Python 3.11+
   return vm.last_exc == VAL_NONE ? VAL_NONE : vm.last_exc;
 }
-static Value sy_getrefcount(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value sy_getrefcount(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   (void)args_base;
   return pyl_int(vm, 1);  // GC 引擎无引用计数；接口桩（见已知问题）
 }
 
-static Value loc_getpreferredencoding(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value loc_getpreferredencoding(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base; (void)nargs;  // 容忍可选哑参（CPython do_setlocale 形参，忽略）
   return v_ptrv(pyl_str_c(vm, pyl_preferred_encoding()));
 }
@@ -1003,17 +997,17 @@ static bool init_venv_impl(VM& vm, const char* root) {
     }
   // 落 sys：prefix 重设 + path 查重后插在 "." 之前（script_dir 首位不动）
   Value sv;
-  if (!dict_get_str(vm, vm.modules, pyl_str_c(vm, "sys"), &sv) ||
+  if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &sv) ||
       !v_is_ptr(sv) || v_ptr(sv)->tt != T_MODULE)
     return false;
   Module* sys = (Module*)v_ptr(sv);
   Str* root_s = pyl_str_new(vm, root, (uint32_t)strlen(root), false);
-  dict_set_str(vm, sys->globals, pyl_str_c(vm, "prefix"), v_ptrv(root_s));
+  dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "prefix"), v_ptrv(root_s));
   if (!home.empty())
-    dict_set_str(vm, sys->globals, pyl_str_c(vm, "base_prefix"),
+    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "base_prefix"),
              v_ptrv(pyl_str_new(vm, home.data(), (uint32_t)home.size(), false)));
   Value pv;
-  if (dict_get_str(vm, sys->globals, pyl_str_c(vm, "path"), &pv) &&
+  if (dict_get_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "path"), &pv) &&
       v_is_ptr(pv) && v_ptr(pv)->tt == T_LIST) {
     List* path = (List*)v_ptr(pv);
     uint32_t dot_at = path->size;  // "." 位置（无则尾）
@@ -1039,7 +1033,7 @@ static bool init_venv_impl(VM& vm, const char* root) {
   }
   return true;
 }
-static Value sys_init_venv(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value sys_init_venv(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "_init_venv expects str path");
@@ -1053,12 +1047,12 @@ static Value sys_init_venv(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 void pyl_set_argv(VM& vm, int argc, char** argv) {
   Value v;
-  if (!dict_get_str(vm, vm.modules, pyl_str_c(vm, "sys"), &v) ||
+  if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &v) ||
       !v_is_ptr(v) || v_ptr(v)->tt != T_MODULE)
     return;
   Dict* g = ((Module*)v_ptr(v))->globals;
   Value av;
-  if (!dict_get_str(vm, g, pyl_str_c(vm, "argv"), &av) ||
+  if (!dict_get_str(vm, ::pyl::root_arg(vm, g), pyl_str_c(vm, "argv"), &av) ||
       !v_is_ptr(av) || v_ptr(av)->tt != T_LIST)
     return;
   List* l = (List*)v_ptr(av);
@@ -1069,7 +1063,7 @@ void pyl_set_argv(VM& vm, int argc, char** argv) {
 
 // ---- weakref：ref(obj[, callback]) ----
 // 仅堆对象可弱引用（标量无堆身份）
-static Value wk_ref(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value wk_ref(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   NA1();
   Value target = ARG(0);
   LocalPin lptarget(vm, target);  // kw 查询可重入搬迁目标
@@ -1079,12 +1073,12 @@ static Value wk_ref(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   // kw 解析（"callback" 键查找）放在 w 创建之前：w 从分配到挂链之间只填字段，不穿插分配
   Value cb = VAL_NONE;
   LocalPin lpcb(vm, cb);
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
+  PinGuard pkw(vm, kw.value());
   if (nargs >= 2 && !v_is_none(ARG(1))) cb = ARG(1);
   if (v_is_ptr(pkw.get()) && v_ptr(pkw.get())->tt == T_DICT) {
     Dict* kwc = (Dict*)v_ptr(pkw.get());
     Value k;
-    if (dict_get_str(vm, kwc, pyl_str_c(vm, "callback"), &k) && !v_is_none(k))
+    if (dict_get_str(vm, ::pyl::root_arg(vm, kwc), pyl_str_c(vm, "callback"), &k) && !v_is_none(k))
       cb = k;
   }
   WeakRef* w = (WeakRef*)gc_alloc(vm, T_WEAKREF, sizeof(WeakRef));
@@ -1128,18 +1122,18 @@ void prof_destroy(VM& vm) {
   delete (ProfState*)vm.prof;
   vm.prof = nullptr;
 }
-static Value pf_enable(VM& vm, uint32_t, int, Dict*) {
+static Value pf_enable(VM& vm, uint32_t, int, Handle<Dict>) {
   ProfState* p = prof_get(vm, true);
   p->enabled = true;
   p->countdown = 1;  // 首样本即采
   return VAL_NONE;
 }
-static Value pf_disable(VM& vm, uint32_t, int, Dict*) {
+static Value pf_disable(VM& vm, uint32_t, int, Handle<Dict>) {
   ProfState* p = prof_get(vm, false);
   if (p) p->enabled = false;
   return VAL_NONE;
 }
-static Value pf_reset(VM& vm, uint32_t, int, Dict*) {
+static Value pf_reset(VM& vm, uint32_t, int, Handle<Dict>) {
   ProfState* p = prof_get(vm, false);
   if (p) {
     p->counts.clear();
@@ -1147,12 +1141,12 @@ static Value pf_reset(VM& vm, uint32_t, int, Dict*) {
   }
   return VAL_NONE;
 }
-static Value pf_counts(VM& vm, uint32_t, int, Dict*) {
+static Value pf_counts(VM& vm, uint32_t, int, Handle<Dict>) {
   ProfState* p = prof_get(vm, false);
   Dict* d = pyl_new_dict(vm);
   if (p)
     for (auto& kv : p->counts)
-      dict_set_str(vm, d, pyl_str_new(vm, kv.first.data(), (uint32_t)kv.first.size(), false),
+      dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_new(vm, kv.first.data(), (uint32_t)kv.first.size(), false),
                pyl_int(vm, (int64_t)kv.second));
   return v_ptrv(d);
 }
@@ -1160,7 +1154,7 @@ static Value pf_counts(VM& vm, uint32_t, int, Dict*) {
 // print_stats 在脚本前端（stdlib/cProfile.pyl）——报表是展示逻辑，不占原生。
 
 // ---------------- os（最小集） ----
-static Value os_getenv(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_getenv(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 1 || nargs > 2)
     pyl_error(vm, EXC_TYPE, "getenv() takes 1 or 2 arguments (%d given)", nargs);
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
@@ -1202,7 +1196,7 @@ static Value os_getenv(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return r;
 #endif
 }
-static Value os_putenv(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_putenv(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA2();
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR) ||
@@ -1236,7 +1230,7 @@ static Value os_putenv(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-static Value os_unsetenv(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_unsetenv(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
@@ -1263,7 +1257,7 @@ static Value os_unsetenv(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!ok) pyl_error(vm, EXC_VALUE, "unsetenv failed");
   return VAL_NONE;
 }
-static Value os_sep(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_sep(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)vm; (void)args_base; (void)nargs;
 #ifdef _WIN32
   return v_ptrv(pyl_str_new(vm, "\\", 1, true));
@@ -1282,7 +1276,7 @@ struct SpawnEnv {
 static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc = nullptr,
                            Str* errs = nullptr, const SpawnEnv* env = nullptr);
 
-static Value os_system(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_system(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
@@ -1294,7 +1288,7 @@ static Value os_system(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // subprocess 底座（prelude SUBPROCESS_SRC 经 builtins 注入调用）v0.11
-static Value sub_spawn(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value sub_spawn(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA2();
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "__sub_spawn expects (str, int)");
@@ -1713,7 +1707,7 @@ static std::wstring path_wide(Str* p);
 #else
 static std::string path_narrow(Str* p);
 #endif
-static Value os_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_remove(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
@@ -1738,7 +1732,7 @@ static Value os_remove(VM& vm, uint32_t args_base, int nargs, Dict*) {
 #endif
   return VAL_NONE;
 }
-static Value os_chdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_chdir(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs; NA1();
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "chdir expects str");
@@ -1754,7 +1748,7 @@ static Value os_chdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return VAL_NONE;
 }
 
-static Value os_raw_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_raw_stat(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs; NA1();
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "stat expects str");
@@ -1780,7 +1774,7 @@ static Value os_raw_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(pyl_new_tuple(vm, t, 10));
 }
 
-static Value os_utime(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_utime(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs; NA1();
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "utime expects str path");
@@ -1955,7 +1949,7 @@ static Value json_from_yy(VM& vm, yyjson_val* node) {
       continue;
     }
     if (ret_ready) {
-      dict_set(vm, fr.dict, v_ptrv(fr.pending_key), ret);
+      dict_set(vm, ::pyl::root_arg(vm, fr.dict), v_ptrv(fr.pending_key), ret);
       ret_ready = false;
       fr.pending_key = nullptr;
     }
@@ -2083,7 +2077,7 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
           Value cur;
           GCObject* oc2 = v_ptr(v);
           if (!oc2 || oc2->tt != T_DICT) break;
-          bool live = dict_get(vm, (Dict*)oc2, kv0, &cur);
+          bool live = dict_get(vm, ::pyl::root_arg(vm, (Dict*)oc2), kv0, &cur);
           yyjson_mut_val* vv = live ? json_to_yy(vm, doc, cur, depth + 1, ctx) : nullptr;
           if (vv) jy_ok(vm, yyjson_mut_obj_add(out, kv, vv));
         }
@@ -2123,7 +2117,7 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
           GCObject* oc = v_ptr(v);
           if (!oc || oc->tt != T_DICT) break;
           Value cur;
-          if (!dict_get(vm, (Dict*)oc, scope.get(e2.key), &cur)) continue;  // 键被重入删除 → 跳过
+          if (!dict_get(vm, ::pyl::root_arg(vm, (Dict*)oc), scope.get(e2.key), &cur)) continue;  // 键被重入删除 → 跳过
           yyjson_mut_val* key = jy_chk(vm, yyjson_mut_strncpy(doc, e2.k->data, e2.k->len));
           yyjson_mut_val* vv = json_to_yy(vm, doc, cur, depth + 1, ctx);
           jy_ok(vm, yyjson_mut_obj_add(out, key, vv));
@@ -2337,7 +2331,7 @@ static yyjson_mut_val* json_to_yy_iter(VM& vm, yyjson_mut_doc* doc, Value root, 
 }
 
 // dumps(obj, *, default=None, indent=None, ensure_ascii=True, sort_keys=False) v0.11 三档
-static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   NA1();
   JCtx ctx;
   // default 回调存在 JCtx 结构里：pdef 只保活、不更新这份副本。T_FUNCTION/T_BOUND 可搬，
@@ -2350,11 +2344,9 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   Str* sep_item = nullptr;
   Str* sep_key = nullptr;
   if (kw) {
-    Value kwv = v_ptrv(kw);
-    LocalPin lp_kw(vm, kwv);  // kw 可在任一 dict_get_str 的用户 __eq__ 里被搬迁
-    auto KWD = [&]() -> Dict* { return (Dict*)v_ptr(kwv); };
+    auto KWD = [&]() -> Handle<Dict> { return kw; };
     Value v;
-    if (dict_get_str(vm, KWD(), pyl_str_c(vm, "separators"), &v) && !v_is_none(v)) {
+    if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "separators"), &v) && !v_is_none(v)) {
       uint32_t n = 0;
       Value* items = nullptr;
       if (v_is_ptr(v) && v_ptr(v)->tt == T_TUPLE) {
@@ -2375,7 +2367,7 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       psep_item.rebind(items[0]);
       psep_key.rebind(items[1]);
     }
-    if (dict_get_str(vm, KWD(), pyl_str_c(vm, "default"), &v) && !v_is_none(v)) {
+    if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "default"), &v) && !v_is_none(v)) {
       bool ok = false;
       if (v_is_ptr(v)) {
         switch (v_ptr(v)->tt) {
@@ -2394,28 +2386,28 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
       ctx.has_default = true;
       pdef.rebind(v);
     }
-    if (dict_get_str(vm, KWD(), pyl_str_c(vm, "indent"), &v) && !v_is_none(v)) {
+    if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "indent"), &v) && !v_is_none(v)) {
       int64_t n;
       if (!v_as_int64(vm, v, &n) || (n != 2 && n != 4))
         pyl_error(vm, EXC_VALUE, "indent must be None, 2 or 4 (yyjson flag form)");
       wflg |= n == 2 ? YYJSON_WRITE_PRETTY_TWO_SPACES : YYJSON_WRITE_PRETTY;
     }
-    if (dict_get_str(vm, KWD(), pyl_str_c(vm, "ensure_ascii"), &v)) {
+    if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "ensure_ascii"), &v)) {
       // CPython 收 bool；此处宽松收 truthy——False/None 即关转义
       if (!v_truthy_raw(v)) wflg &= ~yyjson_write_flag(YYJSON_WRITE_ESCAPE_UNICODE);
       else wflg |= YYJSON_WRITE_ESCAPE_UNICODE;
     } else {
       wflg |= YYJSON_WRITE_ESCAPE_UNICODE;  // 默认 True（既有 UTF-16 转义口径）
     }
-    if (dict_get_str(vm, KWD(), pyl_str_c(vm, "sort_keys"), &v) && v_truthy_raw(v))
+    if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "sort_keys"), &v) && v_truthy_raw(v))
       ctx.sort_keys = true;
-    if (dict_get_str(vm, KWD(), pyl_str_c(vm, "allow_nan"), &v) && !v_truthy_raw(v))
+    if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "allow_nan"), &v) && !v_truthy_raw(v))
       ctx.allow_nan = false;
-    if (dict_get_str(vm, KWD(), pyl_str_c(vm, "skipkeys"), &v)) ctx.skipkeys = v_truthy_raw(v);
-    if (dict_get_str(vm, KWD(), pyl_str_c(vm, "check_circular"), &v))
+    if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "skipkeys"), &v)) ctx.skipkeys = v_truthy_raw(v);
+    if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "check_circular"), &v))
       ctx.check_circular = v_truthy_raw(v);
     for (uint32_t i = 0; i < KWD()->esize; i++) {
-      Dict* kwc = KWD();
+      Dict* kwc = KWD().operator->();
       Value kk = kwc->entries[i].k;
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
@@ -2514,7 +2506,7 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   }
 }
 
-static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value js_loads(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   Str* s = nullptr;  // R12：规范 §8 创建即 nullptr
@@ -2575,7 +2567,7 @@ static Value js_loads(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // ---------------- gc 模块 ----
 
-static Value gc_collect(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_collect(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base; (void)nargs;
   gc_full(vm);
   return VAL_NONE;
@@ -2600,8 +2592,9 @@ static const char* gc_resize_reason_str(uint8_t r) {
     default: return "unknown";
   }
 }
-static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base; (void)nargs;
+  uint32_t roots_now = vm.co->roots_n;  // 入口快照：不把本函数 root_arg 临时根计入
   Dict* d = pyl_new_dict(vm);
   GC& g = vm.gc;
   mm::HeapStats hs{};
@@ -2615,38 +2608,38 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
     };
     g.heap->for_each_object(cb, &cnt);
   }
-  dict_set_str(vm, d, pyl_str_c(vm, "objects_bytes"),
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "objects_bytes"),
                pyl_int(vm, (int64_t)(hs.young_used + hs.old_bytes)));
-  dict_set_str(vm, d, pyl_str_c(vm, "payload_bytes"), pyl_int(vm, (int64_t)g.payload_bytes));
-  dict_set_str(vm, d, pyl_str_c(vm, "payload_peak"), pyl_int(vm, (int64_t)g.payload_peak));
-  dict_set_str(vm, d, pyl_str_c(vm, "objects"), pyl_int(vm, cnt.total));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_used"), pyl_int(vm, (int64_t)hs.young_used));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "payload_bytes"), pyl_int(vm, (int64_t)g.payload_bytes));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "payload_peak"), pyl_int(vm, (int64_t)g.payload_peak));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "objects"), pyl_int(vm, cnt.total));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_used"), pyl_int(vm, (int64_t)hs.young_used));
   // young_cap：配置预算（requested 优先）；kernel 实际 Immix 容量另见 young_cap_effective。
-  dict_set_str(vm, d, pyl_str_c(vm, "young_cap"),
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_cap"),
                pyl_int(vm, (int64_t)(g.young_target ? g.young_target : hs.young_capacity)));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_cap_effective"),
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_cap_effective"),
                pyl_int(vm, (int64_t)hs.young_capacity));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_objects"), pyl_int(vm, cnt.young));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_requested"),
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_objects"), pyl_int(vm, cnt.young));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_requested"),
                pyl_int(vm, (int64_t)(g.young_target ? g.young_target : g.minor_threshold)));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_peak"), pyl_int(vm, (int64_t)hs.young_capacity));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_auto"), g.young_auto ? VAL_TRUE : VAL_FALSE);
-  dict_set_str(vm, d, pyl_str_c(vm, "resize_status"),
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_peak"), pyl_int(vm, (int64_t)hs.young_capacity));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_auto"), g.young_auto ? VAL_TRUE : VAL_FALSE);
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "resize_status"),
                v_ptrv(pyl_str_c(vm, gc_resize_status_str(g.resize_status))));
-  dict_set_str(vm, d, pyl_str_c(vm, "last_resize_reason"),
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "last_resize_reason"),
                v_ptrv(pyl_str_c(vm, gc_resize_reason_str(g.resize_reason))));
-  dict_set_str(vm, d, pyl_str_c(vm, "resize_count"), pyl_int(vm, g.resize_count));
-  dict_set_str(vm, d, pyl_str_c(vm, "survivor_bytes"), pyl_int(vm, (int64_t)hs.promoted_bytes));
-  dict_set_str(vm, d, pyl_str_c(vm, "old_bytes"), pyl_int(vm, (int64_t)hs.old_bytes));
-  dict_set_str(vm, d, pyl_str_c(vm, "old_limit"), pyl_int(vm, (int64_t)g.old_limit_bytes));
-  dict_set_str(vm, d, pyl_str_c(vm, "old_limit_hits"), pyl_int(vm, g.old_limit_hits));
-  dict_set_str(vm, d, pyl_str_c(vm, "minor_frac_pct"),
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "resize_count"), pyl_int(vm, g.resize_count));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "survivor_bytes"), pyl_int(vm, (int64_t)hs.promoted_bytes));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "old_bytes"), pyl_int(vm, (int64_t)hs.old_bytes));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "old_limit"), pyl_int(vm, (int64_t)g.old_limit_bytes));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "old_limit_hits"), pyl_int(vm, g.old_limit_hits));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "minor_frac_pct"),
                pyl_int(vm, g.minor_frac_pct ? g.minor_frac_pct : 25));
-  dict_set_str(vm, d, pyl_str_c(vm, "minor_count"), pyl_int(vm, hs.minor_count));
-  dict_set_str(vm, d, pyl_str_c(vm, "major_count"), pyl_int(vm, hs.major_count));
-  dict_set_str(vm, d, pyl_str_c(vm, "moved"), pyl_int(vm, (int64_t)hs.moved_bytes));
-  dict_set_str(vm, d, pyl_str_c(vm, "promoted"), pyl_int(vm, (int64_t)hs.promoted_bytes));
-  dict_set_str(vm, d, pyl_str_c(vm, "remembered"),
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "minor_count"), pyl_int(vm, hs.minor_count));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "major_count"), pyl_int(vm, hs.major_count));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "moved"), pyl_int(vm, (int64_t)hs.moved_bytes));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "promoted"), pyl_int(vm, (int64_t)hs.promoted_bytes));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "remembered"),
                pyl_int(vm, (int64_t)(g.heap ? g.heap->remembered_count() : 0)));
   {
     uint32_t pool_out = 0, pool_slabs = 0;
@@ -2655,36 +2648,36 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
       pool_out += pc.outstanding;
       for (GcPoolSlab* s = pc.slabs; s; s = s->next) pool_slabs++;
     }
-    dict_set_str(vm, d, pyl_str_c(vm, "pool_outstanding"), pyl_int(vm, pool_out));
-    dict_set_str(vm, d, pyl_str_c(vm, "pool_slabs"), pyl_int(vm, pool_slabs));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "pool_outstanding"), pyl_int(vm, pool_out));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "pool_slabs"), pyl_int(vm, pool_slabs));
   }
-  dict_set_str(vm, d, pyl_str_c(vm, "co_scanned"), pyl_int(vm, g.co_scanned));
-  dict_set_str(vm, d, pyl_str_c(vm, "co_skipped"), pyl_int(vm, g.co_skipped));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "co_scanned"), pyl_int(vm, g.co_scanned));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "co_skipped"), pyl_int(vm, g.co_skipped));
   {
     size_t co_bytes = 0;
     for (uint32_t i = 0; i < g.co_roots_n; i++) {
       Coroutine* co = (Coroutine*)g.co_roots[i];
       co_bytes += (size_t)co->stacksize * sizeof(Value);
     }
-    dict_set_str(vm, d, pyl_str_c(vm, "co_stack_bytes"), pyl_int(vm, (int64_t)co_bytes));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "co_stack_bytes"), pyl_int(vm, (int64_t)co_bytes));
   }
-  dict_set_str(vm, d, pyl_str_c(vm, "minor_threshold"), pyl_int(vm, (int64_t)g.minor_threshold));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_trigger"), pyl_int(vm, (int64_t)g.young_trigger));
-  dict_set_str(vm, d, pyl_str_c(vm, "stepmul_pct"),
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "minor_threshold"), pyl_int(vm, (int64_t)g.minor_threshold));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_trigger"), pyl_int(vm, (int64_t)g.young_trigger));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "stepmul_pct"),
                pyl_int(vm, g.stepmul_pct ? g.stepmul_pct : 50));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_fill_pct"),
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_fill_pct"),
                pyl_int(vm, g.young_fill_pct ? g.young_fill_pct : 90));
-  dict_set_str(vm, d, pyl_str_c(vm, "young_threshold"), pyl_int(vm, (int64_t)g.minor_threshold));
-  dict_set_str(vm, d, pyl_str_c(vm, "major_growth_pct"),
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_threshold"), pyl_int(vm, (int64_t)g.minor_threshold));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "major_growth_pct"),
                pyl_int(vm, g.major_growth_pct ? g.major_growth_pct : 200));
-  dict_set_str(vm, d, pyl_str_c(vm, "major_min_minors"),
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "major_min_minors"),
                pyl_int(vm, g.major_min_minors ? g.major_min_minors : 16));
-  dict_set_str(vm, d, pyl_str_c(vm, "major_min_bytes"),
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "major_min_bytes"),
                pyl_int(vm, (int64_t)(g.major_min_bytes ? g.major_min_bytes : (1024 * 1024))));
-  dict_set_str(vm, d, pyl_str_c(vm, "minor_since_major"), pyl_int(vm, g.minor_since_major));
-  dict_set_str(vm, d, pyl_str_c(vm, "live_bytes_last_major"),
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "minor_since_major"), pyl_int(vm, g.minor_since_major));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "live_bytes_last_major"),
                pyl_int(vm, (int64_t)g.live_bytes_last_major));
-  dict_set_str(vm, d, pyl_str_c(vm, "large_obj_max"), pyl_int(vm, 8192));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "large_obj_max"), pyl_int(vm, 8192));
   {
     uint8_t phase_code = GCS_PAUSE;
     if (g.heap) {
@@ -2695,40 +2688,40 @@ static Value gc_stats(VM& vm, uint32_t args_base, int nargs, Dict*) {
         case mm::Heap::Phase::MajorSweep: phase_code = GCS_SWEEP; break;
       }
     }
-    dict_set_str(vm, d, pyl_str_c(vm, "phase"), pyl_int(vm, phase_code));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "phase"), pyl_int(vm, phase_code));
   }
-  dict_set_str(vm, d, pyl_str_c(vm, "gray"),
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "gray"),
                pyl_int(vm, (int64_t)(g.heap ? g.heap->gray_count() : 0)));
-  dict_set_str(vm, d, pyl_str_c(vm, "roots"), pyl_int(vm, vm.co->roots_n));
+  dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "roots"), pyl_int(vm, roots_now));
   return v_ptrv(d);
 }
 
-static Value gc_stress_on(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_stress_on(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base; (void)nargs;
   vm.gc.stress = 1;
   return VAL_NONE;
 }
-static Value gc_stress_off(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_stress_off(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base; (void)nargs;
   vm.gc.stress = 0;
   return VAL_NONE;
 }
 // 关键区禁 GC：CPython gc.disable/enable/isenabled 同名同口径——禁用期不自动回收，显式 gc.collect 仍执行
-static Value gc_disable(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_disable(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base; (void)nargs;
   pyl_gc_disable(vm);
   return VAL_NONE;
 }
-static Value gc_enable(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_enable(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base; (void)nargs;
   pyl_gc_enable(vm);
   return VAL_NONE;
 }
-static Value gc_isenabled(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_isenabled(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base; (void)nargs;
   return pyl_gc_is_disabled(vm) ? VAL_FALSE : VAL_TRUE;
 }
-static Value gc_set_threshold(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_set_threshold(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs >= 1) {
     int64_t a = 0;
     if (!v_as_int64(vm, vm.co->stack[args_base], &a))
@@ -2748,13 +2741,13 @@ static Value gc_set_threshold(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   return VAL_NONE;
 }
-static Value gc_get_threshold(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_get_threshold(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base; (void)nargs;
   Value vals[2] = {pyl_int(vm, vm.gc.minor_frac_pct ? vm.gc.minor_frac_pct : 25),
                    pyl_int(vm, vm.gc.stepmul_pct ? vm.gc.stepmul_pct : 50)};
   return v_ptrv(pyl_new_tuple(vm, vals, 2));
 }
-static Value gc_set_young(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_set_young(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "set_young() missing required argument");
   int64_t a = 0;
   if (!v_as_int64(vm, vm.co->stack[args_base], &a))
@@ -2765,11 +2758,11 @@ static Value gc_set_young(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!pyl_gc_set_young(vm, (size_t)a)) pyl_throw_oom(vm, (size_t)a);
   return VAL_NONE;
 }
-static Value gc_get_young(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_get_young(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base; (void)nargs;
   return pyl_int(vm, (int64_t)pyl_gc_get_young(vm));
 }
-static Value gc_set_young_fill(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_set_young_fill(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "set_young_fill() missing required argument");
   int64_t a = 0;
   if (!v_as_int64(vm, vm.co->stack[args_base], &a))
@@ -2778,11 +2771,11 @@ static Value gc_set_young_fill(VM& vm, uint32_t args_base, int nargs, Dict*) {
   pyl_gc_set_young_fill(vm, (uint32_t)a);
   return VAL_NONE;
 }
-static Value gc_get_young_fill(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_get_young_fill(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base; (void)nargs;
   return pyl_int(vm, vm.gc.young_fill_pct ? vm.gc.young_fill_pct : 90);
 }
-static Value gc_set_old_limit(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_set_old_limit(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "set_old_limit() missing required argument");
   int64_t a = 0;
   if (!v_as_int64(vm, vm.co->stack[args_base], &a))
@@ -2791,11 +2784,11 @@ static Value gc_set_old_limit(VM& vm, uint32_t args_base, int nargs, Dict*) {
   pyl_gc_set_old_limit(vm, (size_t)a);
   return VAL_NONE;
 }
-static Value gc_get_old_limit(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_get_old_limit(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base; (void)nargs;
   return pyl_int(vm, (int64_t)vm.gc.old_limit_bytes);
 }
-static Value gc_set_major_threshold(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_set_major_threshold(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "set_major_threshold() missing growth percent");
   int64_t g = 0, mm = 0, mb = 0;
   if (!v_as_int64(vm, vm.co->stack[args_base], &g))
@@ -2820,7 +2813,7 @@ static Value gc_set_major_threshold(VM& vm, uint32_t args_base, int nargs, Dict*
   pyl_gc_set_major_policy(vm, (uint32_t)g, cur_mm, cur_mb);
   return VAL_NONE;
 }
-static Value gc_get_major_threshold(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_get_major_threshold(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base; (void)nargs;
   Value vals[3] = {pyl_int(vm, vm.gc.major_growth_pct ? vm.gc.major_growth_pct : 200),
                    pyl_int(vm, vm.gc.major_min_minors ? vm.gc.major_min_minors : 16),
@@ -2828,12 +2821,12 @@ static Value gc_get_major_threshold(VM& vm, uint32_t args_base, int nargs, Dict*
                                                                : (1024 * 1024)))};
   return v_ptrv(pyl_new_tuple(vm, vals, 3));
 }
-static Value gc_set_young_auto(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_set_young_auto(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "set_young_auto() missing required argument");
   pyl_gc_set_young_auto(vm, pyl_truthy(vm, vm.co->stack[args_base]));
   return VAL_NONE;
 }
-static Value gc_get_young_auto(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value gc_get_young_auto(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)args_base; (void)nargs;
   return vm.gc.young_auto ? VAL_TRUE : VAL_FALSE;  // 占位：自动调参已退役，写入原样读回
 }
@@ -2897,7 +2890,7 @@ static bool tm_split(time_t tt, bool local, struct tm* out) {
   return local ? localtime_r(&tt, out) != nullptr : gmtime_r(&tt, out) != nullptr;
 #endif
 }
-static Value tm_localtime(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value tm_localtime(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   time_t tt = time(nullptr);
   if (nargs >= 1) {
     int64_t ts;
@@ -2908,7 +2901,7 @@ static Value tm_localtime(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (!tm_split(tt, true, &tmbuf)) pyl_error(vm, EXC_VALUE, "timestamp out of range");
   return tm_seq(vm, &tmbuf);
 }
-static Value tm_gmtime(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value tm_gmtime(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   time_t tt = time(nullptr);
   if (nargs >= 1) {
     int64_t ts;
@@ -2981,7 +2974,7 @@ static void tm_check_fields(VM& vm, struct tm* buf) {
   if (buf->tm_yday == -1) buf->tm_yday = 0;
   else if (buf->tm_yday < 0 || buf->tm_yday > 365) pyl_error(vm, EXC_VALUE, "day of year out of range");
 }
-static Value tm_mktime(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value tm_mktime(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   struct tm t;
   tm_from_seq(vm, ARG(0), &t);
@@ -3015,7 +3008,7 @@ struct IphGuard {
 };
 #endif
 #endif
-static Value tm_strftime(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value tm_strftime(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "strftime() argument 1 must be str, not %s", pyl_type_name(vm, ARG(0)));
@@ -3117,7 +3110,7 @@ static std::string narrow_result_u8(const std::string& s) {
   return s;
 }
 #endif
-static Value os_getcwd(VM& vm, uint32_t, int, Dict*) {
+static Value os_getcwd(VM& vm, uint32_t, int, Handle<Dict>) {
   std::error_code ec;
 #ifdef _WIN32
   std::string s = wide_result_u8(fs::current_path(ec).wstring());
@@ -3128,7 +3121,7 @@ static Value os_getcwd(VM& vm, uint32_t, int, Dict*) {
   if (ec) pyl_os_error(vm, ec_errno(ec));
   return v_ptrv(pyl_str_new(vm, s.data(), (uint32_t)s.size(), false));
 }
-static Value os_listdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_listdir(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   Str* dirarg = nargs >= 1 ? arg_str(vm, args_base, 0, "listdir") : nullptr;
   std::error_code ec;
 #ifdef _WIN32
@@ -3153,7 +3146,7 @@ static Value os_listdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
   for (auto& n : names) list_push(vm, l, v_ptrv(pyl_str_new(vm, n.data(), (uint32_t)n.size(), false)));
   return v_ptrv(l);
 }
-static Value os_mkdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_mkdir(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   Str* pdir = arg_str(vm, args_base, 0, "mkdir");
@@ -3166,7 +3159,7 @@ static Value os_mkdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_os_error(vm, ec ? ec_errno(ec) : EEXIST, pdir);  // 返回 false 且 ec 空 = 已存在 → EEXIST（CPython 同）
   return VAL_NONE;
 }
-static Value os_rmdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_rmdir(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   Str* pdir = arg_str(vm, args_base, 0, "rmdir");
@@ -3212,22 +3205,19 @@ static Value os_rename_impl(VM& vm, uint32_t args_base, int nargs, const char* w
   if (ec) pyl_os_error(vm, ec_errno(ec), arg_str(vm, args_base, 0, who));
   return VAL_NONE;
 }
-static Value os_rename(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_rename(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   return os_rename_impl(vm, args_base, nargs, "rename");
 }
 // os.replace：原子覆盖目标（与 os.rename 同底座；std::filesystem::rename 在 Windows 走
 // MOVEFILE_REPLACE_EXISTING、POSIX 走 rename(2)）。审计-15 F-03：pathlib.Path.replace 用。
-static Value os_replace(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_replace(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   return os_rename_impl(vm, args_base, nargs, "replace");
 }
 // ---------------- os：Phase A 文件系统/熵源面 ----------------
-static Value os_makedirs(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
+static Value os_makedirs(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   NA1();
-  PinGuard pkw(vm, kw ? v_ptrv(kw) : VAL_NONE);
-  auto KW = [&]() -> Dict* {
-    Value kv = pkw.get();
-    return v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT ? (Dict*)v_ptr(kv) : nullptr;
-  };
+  PinGuard pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
   Str* pdir = arg_str(vm, args_base, 0, "makedirs");
   int64_t mode = 0777;
   bool exist_ok = false;
@@ -3238,17 +3228,17 @@ static Value os_makedirs(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
   if (nargs >= 3) exist_ok = v_truthy_raw(ARG(2));
   if (KW()) {
     Value kv;
-    if (dict_get_str(vm, KW(), pyl_str_c(vm, "mode"), &kv) && !v_is_none(kv)) {
+    if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "mode"), &kv) && !v_is_none(kv)) {
       if (nargs >= 2) pyl_error(vm, EXC_TYPE, "makedirs() got multiple values for argument 'mode'");
       if (!v_as_int64(vm, kv, &mode))
         pyl_error(vm, EXC_TYPE, "makedirs: mode must be int, not %s", pyl_type_name(vm, kv));
     }
-    if (dict_get_str(vm, KW(), pyl_str_c(vm, "exist_ok"), &kv)) {
+    if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "exist_ok"), &kv)) {
       if (nargs >= 3) pyl_error(vm, EXC_TYPE, "makedirs() got multiple values for argument 'exist_ok'");
       exist_ok = v_truthy_raw(kv);
     }
     for (uint32_t i = 0; i < KW()->esize; i++) {
-      Dict* kwc = KW();
+      Dict* kwc = KW().operator->();
       Value kk = kwc->entries[i].k;
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
@@ -3278,7 +3268,7 @@ static Value os_makedirs(VM& vm, uint32_t args_base, int nargs, Dict* kw) {
 #endif
   return VAL_NONE;
 }
-static Value os_realpath(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_realpath(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   Str* p = arg_str(vm, args_base, 0, "realpath");
@@ -3304,7 +3294,7 @@ static Value os_realpath(VM& vm, uint32_t args_base, int nargs, Dict*) {
   CxxGuard<std::string> gs(vm, &s);
   return v_ptrv(pyl_str_new(vm, s.data(), (uint32_t)s.size(), false));
 }
-static Value os_chmod(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_chmod(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA2();
   Str* p = arg_str(vm, args_base, 0, "chmod");
@@ -3319,7 +3309,7 @@ static Value os_chmod(VM& vm, uint32_t args_base, int nargs, Dict*) {
     pyl_os_error(vm, errno, p);
   return VAL_NONE;
 }
-static Value os_access(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_access(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA2();
   Str* p = arg_str(vm, args_base, 0, "access");
@@ -3338,7 +3328,7 @@ static Value os_access(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return ::access(path_narrow(p).c_str(), (int)mode) == 0 ? VAL_TRUE : VAL_FALSE;
 #endif
 }
-static Value os_strerror(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_strerror(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   int64_t e;
@@ -3349,7 +3339,7 @@ static Value os_strerror(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (msg.empty()) msg = "Unknown error";
   return v_ptrv(pyl_str_new(vm, msg.data(), (uint32_t)msg.size(), false));
 }
-static Value os_cpu_count(VM& vm, uint32_t, int, Dict*) {
+static Value os_cpu_count(VM& vm, uint32_t, int, Handle<Dict>) {
   unsigned n = std::thread::hardware_concurrency();
   return n ? pyl_int(vm, (int64_t)n) : VAL_NONE;
 }
@@ -3386,7 +3376,7 @@ static bool os_random_fill(uint8_t* p, uint32_t n) {
   return true;
 #endif
 }
-static Value os_urandom(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_urandom(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   int64_t n;
@@ -3401,7 +3391,7 @@ static Value os_urandom(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(b);
 }
 // ---- fd 原语（tempfile.mkstemp / os.fdopen 底座） ----
-static Value os_open_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_open_fd(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "open() missing required argument 'flags'");
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "open() expects file path str");
@@ -3433,7 +3423,7 @@ static Value os_open_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (fd < 0) pyl_os_error(vm, errno, path);
   return pyl_int(vm, fd);
 }
-static Value os_close_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_close_fd(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   int64_t fd;
   if (!v_as_int64(vm, ARG(0), &fd)) pyl_error(vm, EXC_TYPE, "close() fd must be int");
@@ -3447,7 +3437,7 @@ static Value os_close_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
 #endif
   return VAL_NONE;
 }
-static Value os_read_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_read_fd(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "read() missing required argument 'n'");
   int64_t fd, n;
   if (!v_as_int64(vm, ARG(0), &fd) || !v_as_int64(vm, ARG(1), &n) || n < 0)
@@ -3465,7 +3455,7 @@ static Value os_read_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (r < 0) pyl_os_error(vm, errno, nullptr);
   return v_ptrv(pyl_new_bytes(vm, buf.data(), (uint32_t)r));
 }
-static Value os_write_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_write_fd(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "write() missing required argument 'data'");
   int64_t fd;
   if (!v_as_int64(vm, ARG(0), &fd))
@@ -3484,7 +3474,7 @@ static Value os_write_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (r < 0) pyl_os_error(vm, errno, nullptr);
   return pyl_int(vm, (int64_t)r);
 }
-static Value os_lseek_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_lseek_fd(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   int64_t fd, off, whence = 0;
   if (nargs < 2 || !v_as_int64(vm, ARG(0), &fd) || !v_as_int64(vm, ARG(1), &off))
     pyl_error(vm, EXC_TYPE, "lseek() expects fd and offset");
@@ -3503,7 +3493,7 @@ static Value os_lseek_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (r < 0) pyl_os_error(vm, errno, nullptr);
   return pyl_int(vm, (int64_t)r);
 }
-static Value os_fdopen_fd(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_fdopen_fd(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   int64_t fd;
   if (nargs < 1 || !v_as_int64(vm, ARG(0), &fd))
     pyl_error(vm, EXC_TYPE, "fdopen() expects an int fd");
@@ -3570,19 +3560,19 @@ static bool osp_exists_impl(VM& vm, uint32_t args_base, const char* who) {
   std::error_code ec;
   return fs::exists(osp_path(arg_str(vm, args_base, 0, who)), ec);
 }
-static Value osp_exists(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value osp_exists(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   return osp_exists_impl(vm, args_base, "exists") ? VAL_TRUE : VAL_FALSE;
 }
-static Value osp_isfile(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value osp_isfile(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   std::error_code ec;
   fs::path p = osp_path(arg_str(vm, args_base, 0, "isfile"));
   return (fs::exists(p, ec) && fs::is_regular_file(p, ec)) ? VAL_TRUE : VAL_FALSE;
 }
-static Value osp_isdir(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value osp_isdir(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   std::error_code ec;
@@ -3632,7 +3622,7 @@ static void osp_splitroot_win(const char* p, uint32_t n, std::string& drv, std::
   tail.assign(p, n);
 }
 #endif
-static Value osp_join(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value osp_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
 #ifdef _WIN32
   std::string drv, root, body;
@@ -3727,7 +3717,7 @@ static void osp_tail(Str* p, std::string& prefix, std::string& tail) {
   }
 #endif
 }
-static Value osp_basename(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value osp_basename(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   std::string prefix, tail;
@@ -3738,7 +3728,7 @@ static Value osp_basename(VM& vm, uint32_t args_base, int nargs, Dict*) {
   CxxGuard<std::string> gout(vm, &out);
   return v_ptrv(pyl_str_new(vm, out.data(), (uint32_t)out.size(), false));
 }
-static Value osp_dirname(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value osp_dirname(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   std::string prefix, tail;
@@ -3752,7 +3742,7 @@ static Value osp_dirname(VM& vm, uint32_t args_base, int nargs, Dict*) {
   CxxGuard<std::string> gout(vm, &out);
   return v_ptrv(pyl_str_new(vm, out.data(), (uint32_t)out.size(), false));
 }
-static Value osp_splitext(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value osp_splitext(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   Str* p = arg_str(vm, args_base, 0, "splitext");
@@ -3778,7 +3768,7 @@ static Value osp_splitext(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(pyl_new_tuple(vm, items, 2));
 }
 
-static Value osp_abspath(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value osp_abspath(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   std::error_code ec;
@@ -3813,7 +3803,7 @@ static Value osp_abspath(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return v_ptrv(pyl_str_new(vm, s.data(), (uint32_t)s.size(), false));
 }
 
-static Value osp_getsize(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value osp_getsize(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   std::error_code ec;
@@ -3822,7 +3812,7 @@ static Value osp_getsize(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_int(vm, (int64_t)sz);
 }
 // ---- v0.12 补全：getpid / environ 快照 / walk / abspath / 常量 ----
-static Value os_getpid(VM& vm, uint32_t, int, Dict*) {
+static Value os_getpid(VM& vm, uint32_t, int, Handle<Dict>) {
 #ifdef _WIN32
   return pyl_int(vm, (int64_t)GetCurrentProcessId());
 #else
@@ -3858,7 +3848,7 @@ static Dict* make_environ(VM& vm) {
         Str* v = pyl_str_new(vm, vo.p ? vo.p : "", vo.p ? (uint32_t)strlen(vo.p) : 0, false);
         free(vo.p);
         vo.p = nullptr;
-        dict_set_str(vm, d, k, v_ptrv(v));
+        dict_set_str(vm, ::pyl::root_arg(vm, d), k, v_ptrv(v));
       }
     }
     FreeEnvironmentStringsW(env);
@@ -3878,14 +3868,14 @@ static Dict* make_environ(VM& vm) {
       Str* v = pyl_str_new(vm, fv, (uint32_t)(ro.p ? strlen(ro.p) : rn), false);
       free(ro.p);
       ro.p = nullptr;
-      dict_set_str(vm, d, k, v_ptrv(v));
+      dict_set_str(vm, ::pyl::root_arg(vm, d), k, v_ptrv(v));
     }
   }
 #endif
   return d;
 }
 
-static Value os_islink(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value os_islink(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
 #ifdef _WIN32
@@ -3941,8 +3931,8 @@ static std::string current_exe_dir() {
   return ".";
 }
 
-Value n_reduce(VM& vm, uint32_t args_base, int nargs, Dict* kw);  // runtime.cpp：挂 _functools.reduce
-Value n_count_elements(VM& vm, uint32_t args_base, int nargs, Dict* kw);
+Value n_reduce(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);  // runtime.cpp：挂 _functools.reduce
+Value n_count_elements(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 
 void rt_register_stdlib(VM& vm) {
   Module* math = new_module(vm, "math");
@@ -4072,60 +4062,60 @@ void rt_register_stdlib(VM& vm) {
     }
     list_push(vm, path, v_ptrv(pyl_str_c(vm, "/usr/lib/pylua" PYLUA_VERSION)));
 #endif
-    dict_set_str(vm, sys->globals, pyl_str_c(vm, "path"), v_ptrv(path));
+    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "path"), v_ptrv(path));
   }
   {  // NTH 存量案：argv 裸表跨键首现分配窗
     List* av = pyl_new_list(vm);
-    dict_set_str(vm, sys->globals, pyl_str_c(vm, "argv"), v_ptrv(av));
+    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "argv"), v_ptrv(av));
   }
   {
      // vm.out/vm.errout——suite 捕获重定向兼容；禁 close，print(file=)/write 可用
     File* so = pyl_new_file(vm, nullptr, true, false, nullptr, nullptr,
                             pyl_str_c(vm, "stdout"), pyl_str_c(vm, "w"));
     so->std = 1;
-    dict_set_str(vm, sys->globals, pyl_str_c(vm, "stdout"), v_ptrv(so));
+    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "stdout"), v_ptrv(so));
     File* se = pyl_new_file(vm, nullptr, true, false, nullptr, nullptr,
                             pyl_str_c(vm, "stderr"), pyl_str_c(vm, "w"));
     se->std = 2;
-    dict_set_str(vm, sys->globals, pyl_str_c(vm, "stderr"), v_ptrv(se));
+    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "stderr"), v_ptrv(se));
   }
   {
     File* si = pyl_new_file(vm, nullptr, false, false, nullptr, nullptr,
                             pyl_str_c(vm, "stdin"), pyl_str_c(vm, "r"));
     si->std = 3;
-    dict_set_str(vm, sys->globals, pyl_str_c(vm, "stdin"), v_ptrv(si));
+    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "stdin"), v_ptrv(si));
   }
-  dict_set_str(vm, sys->globals, pyl_str_c(vm, "modules"), v_ptrv(vm.modules));
+  dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "modules"), v_ptrv(vm.modules));
   {  // NTH 存量案：值串裸跨 "version" 键首现分配窗
     Str* vs = pyl_str_c(vm, "3.15.2 (PyOnLua v" PYLUA_VERSION ")");
-    dict_set_str(vm, sys->globals, pyl_str_c(vm, "version"), v_ptrv(vs));
+    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "version"), v_ptrv(vs));
   }
   {
     Str* fin = pyl_str_c(vm, "final");
     Value vi5[5] = { pyl_int(vm, 3), pyl_int(vm, 15), pyl_int(vm, 2),
                      v_ptrv(fin), pyl_int(vm, 0) };
     Tuple* vi = pyl_new_tuple(vm, vi5, 5);
-    dict_set_str(vm, sys->globals, pyl_str_c(vm, "version_info"), v_ptrv(vi));
+    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "version_info"), v_ptrv(vi));
   }
   {  // sys.pylua_version_info
     int vmaj = 0, vmin = 0, vpat = 0;
     std::sscanf(PYLUA_VERSION, "%d.%d.%d", &vmaj, &vmin, &vpat);
     Value pv3[3] = { pyl_int(vm, vmaj), pyl_int(vm, vmin), pyl_int(vm, vpat) };
     Tuple* pv = pyl_new_tuple(vm, pv3, 3);
-    dict_set_str(vm, sys->globals, pyl_str_c(vm, "pylua_version_info"), v_ptrv(pv));
+    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "pylua_version_info"), v_ptrv(pv));
   }
 #ifdef _WIN32
-  dict_set_str(vm, sys->globals, pyl_str_c(vm, "platform"), v_ptrv(pyl_str_c(vm, "win32")));
+  dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "platform"), v_ptrv(pyl_str_c(vm, "win32")));
 #else
-  dict_set_str(vm, sys->globals, pyl_str_c(vm, "platform"), v_ptrv(pyl_str_c(vm, "linux")));
+  dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "platform"), v_ptrv(pyl_str_c(vm, "linux")));
 #endif
   // maxsize 超 int48 走堆 Int64（pyl_int 分配）——到挂根之间只有分配，不是 GC 点
-  dict_set_str(vm, sys->globals, pyl_str_c(vm, "maxsize"),
+  dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "maxsize"),
                pyl_int(vm, (int64_t)9223372036854775807LL));
   {
     uint16_t bo = 1;
     bool little = *(const uint8_t*)&bo == 1;  // 运行期检测（跨平台不硬编）
-    dict_set_str(vm, sys->globals, pyl_str_c(vm, "byteorder"),
+    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "byteorder"),
                  v_ptrv(pyl_str_c(vm, little ? "little" : "big")));
   }
   {
@@ -4137,9 +4127,9 @@ void rt_register_stdlib(VM& vm) {
 #endif
     if (n > 0 && n < sizeof exe) {
       Str* ex = pyl_str_new(vm, exe, (uint32_t)n, false);
-      dict_set_str(vm, sys->globals, pyl_str_c(vm, "executable"), v_ptrv(ex));
+      dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "executable"), v_ptrv(ex));
     } else {
-      dict_set_str(vm, sys->globals, pyl_str_c(vm, "executable"),
+      dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "executable"),
                v_ptrv(pyl_str_c(vm, "pylua")));
     }
   }
@@ -4157,9 +4147,9 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, sys, "getrefcount", sy_getrefcount);
   mod_fn(vm, sys, "exc_info", sy_exc_info);
   mod_fn(vm, sys, "exception", sy_exception);
-  dict_set_str(vm, sys->globals, pyl_str_c(vm, "hexversion"), pyl_int(vm, 0x030F02F0));
-  dict_set_str(vm, sys->globals, pyl_str_c(vm, "dont_write_bytecode"), pyl_int(vm, 0));
-  dict_set_str(vm, sys->globals, pyl_str_c(vm, "path_importer_cache"), v_ptrv(pyl_new_dict(vm)));
+  dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "hexversion"), pyl_int(vm, 0x030F02F0));
+  dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "dont_write_bytecode"), pyl_int(vm, 0));
+  dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "path_importer_cache"), v_ptrv(pyl_new_dict(vm)));
   {  // sys.implementation：CPython SimpleNamespace 形状（模块对象承载属性；不注册进 sys.modules）
     Module* imp = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
     imp->name = nullptr;
@@ -4167,18 +4157,18 @@ void rt_register_stdlib(VM& vm) {
     imp->name = pyl_str_c(vm, "sys.implementation");
     imp->globals = pyl_new_dict(vm);
     gc_barrier(vm, (GCObject*)imp, v_ptrv(imp->globals));  // 清扫期 Module 出生即 OLD
-    dict_set_str(vm, imp->globals, pyl_str_c(vm, "name"), v_ptrv(pyl_str_c(vm, "cpython")));
-    dict_set_str(vm, imp->globals, pyl_str_c(vm, "cache_tag"), v_ptrv(pyl_str_c(vm, "cpython-315")));
+    dict_set_str(vm, ::pyl::root_arg(vm, imp->globals), pyl_str_c(vm, "name"), v_ptrv(pyl_str_c(vm, "cpython")));
+    dict_set_str(vm, ::pyl::root_arg(vm, imp->globals), pyl_str_c(vm, "cache_tag"), v_ptrv(pyl_str_c(vm, "cpython-315")));
     Value iv[5] = {pyl_int(vm, 3), pyl_int(vm, 15), pyl_int(vm, 2),
                    v_ptrv(pyl_str_c(vm, "final")), pyl_int(vm, 0)};
-    dict_set_str(vm, imp->globals, pyl_str_c(vm, "version"), v_ptrv(pyl_new_tuple(vm, iv, 5)));
-    dict_set_str(vm, imp->globals, pyl_str_c(vm, "hexversion"), pyl_int(vm, 0x030F02F0));
+    dict_set_str(vm, ::pyl::root_arg(vm, imp->globals), pyl_str_c(vm, "version"), v_ptrv(pyl_new_tuple(vm, iv, 5)));
+    dict_set_str(vm, ::pyl::root_arg(vm, imp->globals), pyl_str_c(vm, "hexversion"), pyl_int(vm, 0x030F02F0));
 #ifdef _WIN32
-    dict_set_str(vm, imp->globals, pyl_str_c(vm, "_multiarch"), v_ptrv(pyl_str_c(vm, "win_amd64")));
+    dict_set_str(vm, ::pyl::root_arg(vm, imp->globals), pyl_str_c(vm, "_multiarch"), v_ptrv(pyl_str_c(vm, "win_amd64")));
 #else
-    dict_set_str(vm, imp->globals, pyl_str_c(vm, "_multiarch"), v_ptrv(pyl_str_c(vm, "")));
+    dict_set_str(vm, ::pyl::root_arg(vm, imp->globals), pyl_str_c(vm, "_multiarch"), v_ptrv(pyl_str_c(vm, "")));
 #endif
-    dict_set_str(vm, sys->globals, pyl_str_c(vm, "implementation"), v_ptrv(imp));
+    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "implementation"), v_ptrv(imp));
   }
   {  // sys.flags：属性只读快照（引擎按模块对象承载；动态字段与 CPython 同名）
     Module* fl = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
@@ -4192,11 +4182,11 @@ void rt_register_stdlib(VM& vm) {
         "ignore_environment", "verbose", "bytes_warning", "quiet", "isolated",
         "dev_mode", "utf8_mode", "safe_path"};
     for (const char* f : ZERO_FLAGS)
-      dict_set_str(vm, fl->globals, pyl_str_c(vm, f), pyl_int(vm, 0));
-    dict_set_str(vm, fl->globals, pyl_str_c(vm, "dont_write_bytecode"), pyl_int(vm, 0));
-    dict_set_str(vm, fl->globals, pyl_str_c(vm, "hash_randomization"), pyl_int(vm, 1));
-    dict_set_str(vm, fl->globals, pyl_str_c(vm, "int_max_str_digits"), pyl_int(vm, 4300));
-    dict_set_str(vm, sys->globals, pyl_str_c(vm, "flags"), v_ptrv(fl));
+      dict_set_str(vm, ::pyl::root_arg(vm, fl->globals), pyl_str_c(vm, f), pyl_int(vm, 0));
+    dict_set_str(vm, ::pyl::root_arg(vm, fl->globals), pyl_str_c(vm, "dont_write_bytecode"), pyl_int(vm, 0));
+    dict_set_str(vm, ::pyl::root_arg(vm, fl->globals), pyl_str_c(vm, "hash_randomization"), pyl_int(vm, 1));
+    dict_set_str(vm, ::pyl::root_arg(vm, fl->globals), pyl_str_c(vm, "int_max_str_digits"), pyl_int(vm, 4300));
+    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "flags"), v_ptrv(fl));
   }
   {  // sys.stdlib_module_names：已提供 + 常见 CPython 标准库名（frozenset；接口探测用）
     static const char* NAMES[] = {
@@ -4217,18 +4207,18 @@ void rt_register_stdlib(VM& vm) {
         "dbm", "shelve", "bz2", "lzma", "tarfile", "ssl", "urllib", "http", "email", "xml",
         "tkinter", "turtle", "curses", "venv", "pip", "ensurepip"};
     Set* rs = pyl_new_set(vm, false);  // nogc: rs 未根，但 set_add_str 不重入、循环内无 safepoint
-    for (const char* nm : NAMES) set_add_str(vm, rs, pyl_str_c(vm, nm));
+    for (const char* nm : NAMES) set_add_str(vm, ::pyl::root_arg(vm, rs), pyl_str_c(vm, nm));
     Set* sset = rs;
     sset->frozen = 1;  // 填充后冻结（set_add_str 拒绝写入冻结表）
-    dict_set_str(vm, sys->globals, pyl_str_c(vm, "stdlib_module_names"), v_ptrv((Set*)rs));
+    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "stdlib_module_names"), v_ptrv((Set*)rs));
   }
   {
     std::string exe_dir = current_exe_dir();
     Str* dir_s = pyl_str_new(vm, exe_dir.data(), (uint32_t)exe_dir.size(), false);
     // dir_s 只在下面三条 dict_set_str 里使用——其间只有分配，无需挂根
-    dict_set_str(vm, sys->globals, pyl_str_c(vm, "prefix"), v_ptrv(dir_s));
-    dict_set_str(vm, sys->globals, pyl_str_c(vm, "base_prefix"), v_ptrv(dir_s));
-    dict_set_str(vm, sys->globals, pyl_str_c(vm, "exec_prefix"), v_ptrv(dir_s));
+    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "prefix"), v_ptrv(dir_s));
+    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "base_prefix"), v_ptrv(dir_s));
+    dict_set_str(vm, ::pyl::root_arg(vm, sys->globals), pyl_str_c(vm, "exec_prefix"), v_ptrv(dir_s));
     const char* venv_env = getenv("PYLUAVENV");  // 显式指定 → 否则 exe 目录 pyvenv.cfg
     if (venv_env && *venv_env)
       init_venv_impl(vm, venv_env);
@@ -4242,8 +4232,8 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, os, "putenv", os_putenv);
   mod_fn(vm, os, "unsetenv", os_unsetenv);
   {
-    Value sep = os_sep(vm, 0, 0, nullptr);
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "sep"), sep);
+    Value sep = os_sep(vm, 0, 0, Handle<Dict>());
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "sep"), sep);
   }
   mod_fn(vm, os, "system", os_system);
   mod_fn(vm, os, "remove", os_remove);
@@ -4267,10 +4257,10 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, os, "lseek", os_lseek_fd);
   mod_fn(vm, os, "fdopen", os_fdopen_fd);
   {
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "F_OK"), pyl_int(vm, 0));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "X_OK"), pyl_int(vm, 1));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "W_OK"), pyl_int(vm, 2));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "R_OK"), pyl_int(vm, 4));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "F_OK"), pyl_int(vm, 0));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "X_OK"), pyl_int(vm, 1));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "W_OK"), pyl_int(vm, 2));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "R_OK"), pyl_int(vm, 4));
   }
   mod_fn(vm, os, "getpid", os_getpid);
   mod_fn(vm, os, "islink", os_islink);
@@ -4278,41 +4268,41 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, os, "_os_stat", os_raw_stat);
   mod_fn(vm, os, "utime", os_utime);
   {
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "SEEK_SET"), pyl_int(vm, 0));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "SEEK_CUR"), pyl_int(vm, 1));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "SEEK_END"), pyl_int(vm, 2));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "SEEK_SET"), pyl_int(vm, 0));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "SEEK_CUR"), pyl_int(vm, 1));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "SEEK_END"), pyl_int(vm, 2));
 #ifdef _WIN32
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_RDONLY"), pyl_int(vm, _O_RDONLY));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_WRONLY"), pyl_int(vm, _O_WRONLY));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_RDWR"), pyl_int(vm, _O_RDWR));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_APPEND"), pyl_int(vm, _O_APPEND));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_CREAT"), pyl_int(vm, _O_CREAT));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_TRUNC"), pyl_int(vm, _O_TRUNC));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_EXCL"), pyl_int(vm, _O_EXCL));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_BINARY"), pyl_int(vm, _O_BINARY));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_TEXT"), pyl_int(vm, _O_TEXT));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_RDONLY"), pyl_int(vm, _O_RDONLY));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_WRONLY"), pyl_int(vm, _O_WRONLY));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_RDWR"), pyl_int(vm, _O_RDWR));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_APPEND"), pyl_int(vm, _O_APPEND));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_CREAT"), pyl_int(vm, _O_CREAT));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_TRUNC"), pyl_int(vm, _O_TRUNC));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_EXCL"), pyl_int(vm, _O_EXCL));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_BINARY"), pyl_int(vm, _O_BINARY));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_TEXT"), pyl_int(vm, _O_TEXT));
 #else
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_RDONLY"), pyl_int(vm, O_RDONLY));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_WRONLY"), pyl_int(vm, O_WRONLY));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_RDWR"), pyl_int(vm, O_RDWR));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_APPEND"), pyl_int(vm, O_APPEND));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_CREAT"), pyl_int(vm, O_CREAT));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_TRUNC"), pyl_int(vm, O_TRUNC));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_EXCL"), pyl_int(vm, O_EXCL));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_BINARY"), pyl_int(vm, 0));
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "O_TEXT"), pyl_int(vm, 0));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_RDONLY"), pyl_int(vm, O_RDONLY));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_WRONLY"), pyl_int(vm, O_WRONLY));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_RDWR"), pyl_int(vm, O_RDWR));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_APPEND"), pyl_int(vm, O_APPEND));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_CREAT"), pyl_int(vm, O_CREAT));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_TRUNC"), pyl_int(vm, O_TRUNC));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_EXCL"), pyl_int(vm, O_EXCL));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_BINARY"), pyl_int(vm, 0));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "O_TEXT"), pyl_int(vm, 0));
 #endif
   }
-  dict_set_str(vm, os->globals, pyl_str_c(vm, "environ"), v_ptrv(make_environ(vm)));
+  dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "environ"), v_ptrv(make_environ(vm)));
 #ifdef _WIN32
-  dict_set_str(vm, os->globals, pyl_str_c(vm, "name"), v_ptrv(pyl_str_new(vm, "nt", 2, true)));
-  dict_set_str(vm, os->globals, pyl_str_c(vm, "pathsep"), v_ptrv(pyl_str_new(vm, ";", 1, true)));
+  dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "name"), v_ptrv(pyl_str_new(vm, "nt", 2, true)));
+  dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "pathsep"), v_ptrv(pyl_str_new(vm, ";", 1, true)));
 #else
-  dict_set_str(vm, os->globals, pyl_str_c(vm, "name"), v_ptrv(pyl_str_new(vm, "posix", 5, true)));
-  dict_set_str(vm, os->globals, pyl_str_c(vm, "pathsep"), v_ptrv(pyl_str_new(vm, ":", 1, true)));
+  dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "name"), v_ptrv(pyl_str_new(vm, "posix", 5, true)));
+  dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "pathsep"), v_ptrv(pyl_str_new(vm, ":", 1, true)));
 #endif
-  dict_set_str(vm, os->globals, pyl_str_c(vm, "curdir"), v_ptrv(pyl_str_new(vm, ".", 1, true)));
-  dict_set_str(vm, os->globals, pyl_str_c(vm, "pardir"), v_ptrv(pyl_str_new(vm, "..", 2, true)));
+  dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "curdir"), v_ptrv(pyl_str_new(vm, ".", 1, true)));
+  dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "pardir"), v_ptrv(pyl_str_new(vm, "..", 2, true)));
   {  // os.path：Module 子对象（挂 os 模块 globals）
     Module* osp = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
     // 不经 new_module（不进 modules 注册）：挂进 os->globals 之前只有分配（mod_fn 登记全是不重入的构造）——不是 GC 点，无需挂根
@@ -4321,7 +4311,7 @@ void rt_register_stdlib(VM& vm) {
     osp->name = pyl_str_c(vm, "_os.path");
     osp->globals = pyl_new_dict(vm);
     gc_barrier(vm, (GCObject*)osp, v_ptrv(osp->globals));  // 清扫期 Module 出生即 OLD
-    dict_set_str(vm, osp->globals, pyl_str_c(vm, "__name__"), v_ptrv(osp->name));
+    dict_set_str(vm, ::pyl::root_arg(vm, osp->globals), pyl_str_c(vm, "__name__"), v_ptrv(osp->name));
     // 热小函数（join/basename/dirname/splitext/abspath）与访问文件系统的谓词都在此
     mod_fn(vm, osp, "exists", osp_exists);
     mod_fn(vm, osp, "isfile", osp_isfile);
@@ -4332,7 +4322,7 @@ void rt_register_stdlib(VM& vm) {
     mod_fn(vm, osp, "splitext", osp_splitext);
     mod_fn(vm, osp, "getsize", osp_getsize);
     mod_fn(vm, osp, "abspath", osp_abspath);
-    dict_set_str(vm, os->globals, pyl_str_c(vm, "path"), v_ptrv(osp));
+    dict_set_str(vm, ::pyl::root_arg(vm, os->globals), pyl_str_c(vm, "path"), v_ptrv(osp));
   }
 
   // _json：原生内核（Phase A json 拆分——dump/load/Encoder/Decoder 在 stdlib/json.pyl）
@@ -4341,7 +4331,7 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, json, "loads", js_loads);
 
   // subprocess 底座入 builtins
-  pyl_reg_native(vm, vm.builtins, "__sub_spawn", sub_spawn);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, vm.builtins), "__sub_spawn", sub_spawn);
 
   {
     Module* sm = new_module(vm, "serialize");

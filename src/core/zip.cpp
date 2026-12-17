@@ -214,7 +214,7 @@ static Str* zip_name_str(VM& vm, const char* raw) {
 }
 
 // __zip_stat(path) → [(name, method, crc, csize, usize, (y,m,d,H,M,S)), ...]（mtime 在 C 侧 localtime 展开——脚本层免历法换算）。文件缺失/非 zip → ValueError
-static Value zn_stat(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value zn_stat(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "__zip_stat expects (path)");
   Str* p = z_arg_str(vm, ARG(0), "__zip_stat");
   bool corrupt = false;
@@ -290,7 +290,7 @@ static Value read_entry_at(VM& vm, mz_zip_archive* arc, const char* zip_path, in
 }
 
 // __zip_read(path, name) → bytes | None（条目缺失）
-static Value zn_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value zn_read(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 2) pyl_error(vm, EXC_TYPE, "__zip_read expects (path, name)");
   Str* p = z_arg_str(vm, ARG(0), "__zip_read");
   Str* e = z_arg_str(vm, ARG(1), "__zip_read");
@@ -305,7 +305,7 @@ static Value zn_read(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // __zip_read_at(path, index) → bytes | None（越界/缺失）。重复条目按出现在中央
 // 目录中的位置精确读取（按名重查只能拿到 miniz 选中的那一个）。
-static Value zn_read_at(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value zn_read_at(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 2) pyl_error(vm, EXC_TYPE, "__zip_read_at expects (path, index)");
   Str* p = z_arg_str(vm, ARG(0), "__zip_read_at");
   int64_t idx = 0;
@@ -319,7 +319,7 @@ static Value zn_read_at(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // __zipw_begin(path) → True。已开写/建失败 → ValueError
-static Value zn_wbegin(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value zn_wbegin(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "__zipw_begin expects (path)");
   Str* p = z_arg_str(vm, ARG(0), "__zipw_begin");
   ZipState* zs = zstate(vm);
@@ -347,7 +347,7 @@ static Value zn_wbegin(VM& vm, uint32_t args_base, int nargs, Dict*) {
 
 // __zipw_add(path, name, data, level[, mtime]) → True。level 0=stored，1..9=deflate；
 // mtime 缺省 None 时由 miniz 取当前时间，给出时按 unix 秒写入条目（ZipInfo.date_time）。
-static Value zn_wadd(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value zn_wadd(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 4 || nargs > 5)
     pyl_error(vm, EXC_TYPE, "__zipw_add expects (path, name, data, level[, mtime])");
   Str* p = z_arg_str(vm, ARG(0), "__zipw_add");
@@ -383,7 +383,7 @@ static Value zn_wadd(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // __zipw_end(path) → True（finalize + 落盘中央目录）
-static Value zn_wend(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value zn_wend(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "__zipw_end expects (path)");
   Str* p = z_arg_str(vm, ARG(0), "__zipw_end");
   ZipState* zs = zstate(vm);
@@ -405,7 +405,7 @@ static Value zn_wend(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 // __zip_close(path)：释放该归档的常开读者（ZipFile.close 调用——Windows 下持句柄不可删/改文件；未打开则静默）。
-static Value zn_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value zn_close(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "__zip_close expects (path)");
   Str* p = z_arg_str(vm, ARG(0), "__zip_close");
   ZipState* zs = zstate(vm);
@@ -418,7 +418,7 @@ static Value zn_close(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 static void z_reg_native(VM& vm, const char* name, NativeFn fn) {
-  pyl_reg_native(vm, vm.builtins, name, fn);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, vm.builtins), name, fn);
 }
 
 }  // namespace

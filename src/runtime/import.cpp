@@ -31,11 +31,11 @@ void pyl_set_script_dir(VM& vm, const char* dir) {
   free(vm.script_dir);
   vm.script_dir = d;
   Value sv;
-  if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "sys"), &sv) &&
+  if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &sv) &&
       v_is_ptr(sv) && v_ptr(sv)->tt == T_MODULE) {
     Module* sm = (Module*)v_ptr(sv);
     Value pv;
-    if (dict_get_str(vm, sm->globals, pyl_str_c(vm, "path"), &pv) &&
+    if (dict_get_str(vm, ::pyl::root_arg(vm, sm->globals), pyl_str_c(vm, "path"), &pv) &&
         v_is_ptr(pv) && v_ptr(pv)->tt == T_LIST) {
       List* path = (List*)v_ptr(pv);
       Str* ds = pyl_str_new(vm, d, (uint32_t)n, false);
@@ -53,12 +53,12 @@ void pyl_set_script_dir(VM& vm, const char* dir) {
 void pyl_add_path(VM& vm, const char* dir) {
   if (!dir || !*dir) return;
   Value sv;
-  if (!dict_get_str(vm, vm.modules, pyl_str_c(vm, "sys"), &sv) ||
+  if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &sv) ||
       !v_is_ptr(sv) || v_ptr(sv)->tt != T_MODULE)
     return;
   Value pv;
   Module* sm = (Module*)v_ptr(sv);
-  if (!dict_get_str(vm, sm->globals, pyl_str_c(vm, "path"), &pv) ||
+  if (!dict_get_str(vm, ::pyl::root_arg(vm, sm->globals), pyl_str_c(vm, "path"), &pv) ||
       !v_is_ptr(pv) || v_ptr(pv)->tt != T_LIST)
     return;
   List* path = (List*)v_ptr(pv);
@@ -241,7 +241,7 @@ Str* pyl_str_abs_path(VM& vm, const char* path) {
 static Module* ensure_package(VM& vm, const char* pkgname) {
   Str* key = pyl_str_c(vm, pkgname);
   Value cached;
-  if (dict_get_str(vm, vm.modules, key, &cached) &&
+  if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), key, &cached) &&
       v_is_ptr(cached) && v_ptr(cached)->tt == T_MODULE)
     return (Module*)v_ptr(cached);
   Module* m = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
@@ -250,8 +250,8 @@ static Module* ensure_package(VM& vm, const char* pkgname) {
   m->name = key;
   m->globals = pyl_new_dict(vm);
   gc_barrier(vm, (GCObject*)m, v_ptrv(m->globals));  // 清扫窗口：Module 为 OLD、globals 可为幼年
-  dict_set_str(vm, m->globals, pyl_str_c(vm, "__name__"), v_ptrv(key));
-  dict_set_str(vm, vm.modules, key, v_ptrv(m));
+  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__name__"), v_ptrv(key));
+  dict_set_str(vm, ::pyl::root_arg(vm, vm.modules), key, v_ptrv(m));
   return m;
 }
 
@@ -308,8 +308,8 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
   int rc = pyl_pcall(vm, entry, nullptr, 0, &out);
   auto rollback_ph = [&]() {
     Value cur;
-    if (dict_get_str(vm, vm.modules, name, &cur) && cur == v_ptrv(ph))
-      dict_del_str(vm, vm.modules, name);
+    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), name, &cur) && cur == v_ptrv(ph))
+      dict_del_str(vm, ::pyl::root_arg(vm, vm.modules), name);
   };
   if (rc) {
     rollback_ph();  // 失败：仅撤掉仍是占位模块的项，允许下次重试
@@ -321,14 +321,14 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
               sym.c_str(), path.c_str());
   }
   Module* m = (Module*)v_ptr(out);
-  dict_set_str(vm, vm.modules, name, out);  // 先挂根（后续 ensure_package 分配的安全点）
+  dict_set_str(vm, ::pyl::root_arg(vm, vm.modules), name, out);  // 先挂根（后续 ensure_package 分配的安全点）
   {
     // __file__ = 插件库路径（CPython 扩展模块同型；.plz 内条目为解包缓存的真实路径）；入口自设的不覆盖
     Value have;
-    if (!dict_get_str(vm, m->globals, pyl_str_c(vm, "__file__"), &have)) {
+    if (!dict_get_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__file__"), &have)) {
       Str* pf = pyl_str_abs_path(vm, path.c_str());  // nopin: 到写入之间无 GC 点（dict_set_str 不重入）
       if (!pf) pf = pyl_str_c(vm, path.c_str());
-      dict_set_str(vm, m->globals, pyl_str_c(vm, "__file__"), v_ptrv(pf));
+      dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__file__"), v_ptrv(pf));
     }
   }
   {
@@ -452,13 +452,13 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   auto setg = [&](const char* kn, Value vv) {  // 临时键进作用域
     Str* k = pyl_str_c(vm, kn);
     scope.pin(v_ptrv(k));
-    dict_set_str(vm, m->globals, k, vv);
+    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), k, vv);
   };
   m->name = name;
   m->globals = pyl_new_dict(vm);
   gc_barrier(vm, (GCObject*)m, v_ptrv(m->globals));  // 同上：清扫期 Module 出生即 OLD
   setg("__name__", v_ptrv(name));
-  dict_set_str(vm, vm.modules, name, v_ptrv(m));  // 注册先于执行（循环导入）
+  dict_set_str(vm, ::pyl::root_arg(vm, vm.modules), name, v_ptrv(m));  // 注册先于执行（循环导入）
   if (file) {
     Str* f = pyl_str_abs_path(vm, file);  // __file__：绝对路径（CPython 3.9+ 同语义）
     if (f) {
@@ -523,20 +523,20 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
     pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
                      localpin_n0);
     Value cur;
-    if (dict_get_str(vm, vm.modules, name, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
-      dict_del_str(vm, vm.modules, name);
-    if (pm && dict_get_str(vm, pm->globals, pseg, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
-      dict_del_str(vm, pm->globals, pseg);
+    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), name, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
+      dict_del_str(vm, ::pyl::root_arg(vm, vm.modules), name);
+    if (pm && dict_get_str(vm, ::pyl::root_arg(vm, pm->globals), pseg, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
+      dict_del_str(vm, ::pyl::root_arg(vm, pm->globals), pseg);
     throw;
   } catch (...) {
     // 非 PylThrown（std::bad_alloc 等）：同样恢复落点、清半初始化模块，再以 pending 收口。
     pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
                      localpin_n0);
     Value cur;
-    if (dict_get_str(vm, vm.modules, name, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
-      dict_del_str(vm, vm.modules, name);
-    if (pm && dict_get_str(vm, pm->globals, pseg, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
-      dict_del_str(vm, pm->globals, pseg);
+    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), name, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
+      dict_del_str(vm, ::pyl::root_arg(vm, vm.modules), name);
+    if (pm && dict_get_str(vm, ::pyl::root_arg(vm, pm->globals), pseg, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
+      dict_del_str(vm, ::pyl::root_arg(vm, pm->globals), pseg);
     if (!vm.err_pending)
       pyl_set_pending_error(vm, v_is_ptr(vm.mem_err) ? vm.mem_err
                                                      : pyl_make_exc(vm, EXC_MEMORY, "out of memory"));
@@ -551,7 +551,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
   LocalPin lpn(vm, nv);
   // 缓存命中
   Value cached;
-  if (dict_get_str(vm, vm.modules, name, &cached) &&
+  if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), name, &cached) &&
       v_is_ptr(cached) && v_ptr(cached)->tt == T_MODULE)
     return (Module*)v_ptr(cached);
 
@@ -561,7 +561,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
   if (name->len == 7 && memcmp(name->data, "threads", 7) == 0) {
     pyl_run_threads_module(vm);
     Value tv;
-    if (dict_get_str(vm, vm.modules, name, &tv) &&
+    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), name, &tv) &&
         v_is_ptr(tv) && v_ptr(tv)->tt == T_MODULE)
       return (Module*)v_ptr(tv);
   }
@@ -572,11 +572,11 @@ Module* pyl_import_module(VM& vm, Str* name) {
   CxxGuard<std::vector<std::string>> groots(vm, &roots);
   {
     Value sv;
-    if (dict_get_str(vm, vm.modules, pyl_str_c(vm, "sys"), &sv) &&
+    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &sv) &&
         v_is_ptr(sv) && v_ptr(sv)->tt == T_MODULE) {
       Value pv;
       Module* sm = (Module*)v_ptr(sv);
-      if (dict_get_str(vm, sm->globals, pyl_str_c(vm, "path"), &pv) &&
+      if (dict_get_str(vm, ::pyl::root_arg(vm, sm->globals), pyl_str_c(vm, "path"), &pv) &&
           v_is_ptr(pv) && v_ptr(pv)->tt == T_LIST) {
         List* path = (List*)v_ptr(pv);
         for (uint32_t i = 0; i < path->size; i++) {
@@ -604,7 +604,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
       Str* pkey = pyl_str_new(vm, parent.data(), (uint32_t)parent.size(), false);
       PinGuard pp(vm, v_ptrv(pkey));  // 递归内多分配点，钉住父名
       Value pv;
-      bool cached = dict_get_str(vm, vm.modules, pkey, &pv) &&
+      bool cached = dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pkey, &pv) &&
                     v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE;
       std::string rel = dots_to_rel(parent.data(), (uint32_t)parent.size());
       CxxGuard<std::string> grel(vm, &rel);
@@ -627,12 +627,12 @@ Module* pyl_import_module(VM& vm, Str* name) {
     if (dot != std::string::npos && dot > 0 && dot + 1 < full.size()) {
       Str* parent = pyl_str_new(vm, full.data(), (uint32_t)dot, false);
       Value pv;
-      if (dict_get_str(vm, vm.modules, parent, &pv) &&
+      if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), parent, &pv) &&
           v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE) {
         Str* seg = pyl_str_new(vm, full.c_str() + dot + 1,
                                (uint32_t)(full.size() - dot - 1), false);
         Value sub;
-        if (dict_get_str(vm, ((Module*)v_ptr(pv))->globals, seg, &sub) &&
+        if (dict_get_str(vm, ::pyl::root_arg(vm, ((Module*)v_ptr(pv))->globals), seg, &sub) &&
             v_is_ptr(sub) && v_ptr(sub)->tt == T_MODULE)
           return (Module*)v_ptr(sub);
       }
@@ -820,9 +820,9 @@ static void frame_module(VM& vm, std::string& mod, bool& is_pkg) {
       if (v_is_ptr(ev) && v_ptr(ev)->tt == T_DICT) {
         Dict* env = (Dict*)v_ptr(ev);
         Value nv;
-        if (dict_get_str(vm, env, k_name, &nv) && v_is_ptr(nv) && v_ptr(nv)->tt == T_STR)
+        if (dict_get_str(vm, ::pyl::root_arg(vm, env), k_name, &nv) && v_is_ptr(nv) && v_ptr(nv)->tt == T_STR)
           mod.assign(((Str*)v_ptr(nv))->data, ((Str*)v_ptr(nv))->len);
-        is_pkg = dict_get_str(vm, env, k_path, &nv);
+        is_pkg = dict_get_str(vm, ::pyl::root_arg(vm, env), k_path, &nv);
       }
     }
   }
@@ -867,7 +867,7 @@ Str* pyl_resolve_import(VM& vm, Str* name) {
 }
 
 // 相对 from . import x（rest 空）：先试导入子模块 base.x；不存在则回落包属性 x
-static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 2 || !(v_is_ptr(vm.co->stack[args_base]) && v_ptr(vm.co->stack[args_base])->tt == T_STR) ||
       !(v_is_ptr(vm.co->stack[args_base + 1]) && v_ptr(vm.co->stack[args_base + 1])->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "__import_rel__ expects (str, str)");
@@ -884,7 +884,7 @@ static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Dict*) {
   scope.pin(v_ptrv(full));
   // 尝试一：full 作模块导入（失败/非模块 → 回落）
   Value fnv;
-  if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__import__"), &fnv)) {
+  if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__import__"), &fnv)) {
     Value args[1] = {v_ptrv(full)};
     Value out;
     int rc = pyl_pcall(vm, fnv, args, 1, &out);
@@ -900,11 +900,11 @@ static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Dict*) {
   scope.pin(v_ptrv(base));
   Module* bm = nullptr;
   Value bmv;
-  if (dict_get_str(vm, vm.modules, base, &bmv) && v_is_ptr(bmv) && v_ptr(bmv)->tt == T_MODULE) {
+  if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), base, &bmv) && v_is_ptr(bmv) && v_ptr(bmv)->tt == T_MODULE) {
     bm = (Module*)v_ptr(bmv);
   } else {
     Value fnv2;
-    if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__import__"), &fnv2)) {
+    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__import__"), &fnv2)) {
       Value bargs[1] = {v_ptrv(base)};
       int rc2 = pyl_pcall(vm, fnv2, bargs, 1, &bmv);
       if (rc2 == 0 && v_is_ptr(bmv) && v_ptr(bmv)->tt == T_MODULE)
@@ -917,7 +917,7 @@ static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Dict*) {
   return pyl_getattr(vm, v_ptrv(bm), item);
 }
 
-static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_import(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 1 || !(v_is_ptr(vm.co->stack[args_base]) && v_ptr(vm.co->stack[args_base])->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "__import__ expects module name");
   Str* name = pyl_resolve_import(vm, (Str*)v_ptr(vm.co->stack[args_base]));
@@ -926,7 +926,7 @@ static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (str_eq(name, pyl_str_c(vm, "__future__"))) {
     // future 特性不逐项区分
     Value fv;
-    if (dict_get_str(vm, vm.modules, name, &fv)) return fv;  // 缓存同对象
+    if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), name, &fv)) return fv;  // 缓存同对象
     Module* fm = (Module*)gc_alloc(vm, T_MODULE, sizeof(Module));
     fm->name = nullptr;
     fm->globals = nullptr;
@@ -938,8 +938,8 @@ static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
       "generator_stop", "nested_scopes", "generators", "with_statement",
       "absolute_import", "barry_as_FLUFL" };
     for (const char* fl : FLAGS)
-      dict_set_str(vm, fm->globals, pyl_str_c(vm, fl), VAL_TRUE);
-    dict_set_str(vm, vm.modules, name, v_ptrv(fm));
+      dict_set_str(vm, ::pyl::root_arg(vm, fm->globals), pyl_str_c(vm, fl), VAL_TRUE);
+    dict_set_str(vm, ::pyl::root_arg(vm, vm.modules), name, v_ptrv(fm));
     return v_ptrv(fm);
   }
   return v_ptrv(pyl_import_module(vm, name));
@@ -948,7 +948,7 @@ static Value n_import(VM& vm, uint32_t args_base, int nargs, Dict*) {
 // __import_from__(module, modname, name)：`from modname import name` 的取值（CPython IMPORT_FROM
 // 同型）——先取模块属性；属性缺失且模块为包（带 __path__）时回退导入子模块 modname.name。
 // modname 为相对名时按当前帧定基（与 __import__ 同口径）。
-static Value n_import_from(VM& vm, uint32_t args_base, int nargs, Dict*) {
+static Value n_import_from(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 3 || !(v_is_ptr(vm.co->stack[args_base]) && v_ptr(vm.co->stack[args_base])->tt == T_MODULE) ||
       !(v_is_ptr(vm.co->stack[args_base + 1]) && v_ptr(vm.co->stack[args_base + 1])->tt == T_STR) ||
       !(v_is_ptr(vm.co->stack[args_base + 2]) && v_ptr(vm.co->stack[args_base + 2])->tt == T_STR))
@@ -960,7 +960,7 @@ static Value n_import_from(VM& vm, uint32_t args_base, int nargs, Dict*) {
   if (pyl_trygetattr(vm, mv, name, &out)) return out;
   Module* m = (Module*)v_ptr(mv);
   Value pv;
-  if (!dict_get_str(vm, m->globals, pyl_str_c(vm, "__path__"), &pv))
+  if (!dict_get_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "__path__"), &pv))
     pyl_getattr(vm, mv, name);  // 非包：原样抛模块的 AttributeError
   // 包的子模块：交给 __import__（完整导入协议——父包先行/缓存/循环导入），受保护调用。
   // 相对名定基的新串只在本块内拷字节（无 GC 点），无需钉
@@ -973,7 +973,7 @@ static Value n_import_from(VM& vm, uint32_t args_base, int nargs, Dict*) {
   }
   CxxGuard<std::string> gfull(vm, &full);
   Value fnv;
-  if (dict_get_str(vm, vm.builtins, pyl_str_c(vm, "__import__"), &fnv)) {
+  if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__import__"), &fnv)) {
     Str* fs = pyl_str_new(vm, full.data(), (uint32_t)full.size(), false);
     PinGuard pf(vm, v_ptrv(fs));  // 跨 pyl_pcall（子模块体执行）
     Value args[1] = {v_ptrv(fs)};
@@ -988,9 +988,9 @@ static Value n_import_from(VM& vm, uint32_t args_base, int nargs, Dict*) {
 }
 
 void rt_register_import(VM& vm) {
-  pyl_reg_native(vm, vm.builtins, "__import__", n_import);
-  pyl_reg_native(vm, vm.builtins, "__import_rel__", n_import_rel);
-  pyl_reg_native(vm, vm.builtins, "__import_from__", n_import_from);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, vm.builtins), "__import__", n_import);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, vm.builtins), "__import_rel__", n_import_rel);
+  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, vm.builtins), "__import_from__", n_import_from);
 }
 
 }  // namespace pyl
