@@ -855,13 +855,27 @@ struct ResumeFrame {
   uint32_t roots_n0;
 };
 
-// 内联 resume 边界：for/FORITER 消费**已启动**的纯脚本生成器时
+// 内联 resume 边界：for/FORITER 与 CALL 边界的 send()/next()/await 消费**已启动**的纯脚本生成器时
+enum PyResumeKind : uint8_t {
+  PY_RESUME_NONE = 0,
+  PY_RESUME_SEND,
+  PY_RESUME_NEXT,
+  PY_RESUME_THROW,
+  PY_RESUME_CLOSE,
+};
+NativeFn pyl_gen_send_fn();
+NativeFn pyl_gen_close_fn();
+NativeFn pyl_gen_throw_fn();
+PyResumeKind pyl_resume_native_kind(NativeFn fn);
+
 struct InlineResume {
   InlineResume* prev;      // 外层内联（嵌套 for 消费生成器 LIFO）
   ResumeFrame rf;          // 伪 ResumeFrame：jb 不用，仅 native_depth/co/caller/roots 语义
   Coroutine* gen;          // 被内联的生成器
-  Instruction* caller_pc;  // 调用方 FORITER/FORLOOP 执行时的 pc（已指向紧随的 JMP exit）
-  uint8_t reg;             // 调用方接收槽（命中写 R[reg]）
+  Instruction* caller_pc;  // FORITER：紧随的 JMP exit；CALL：CALL 下一指令
+  uint8_t reg;             // 调用方接收槽（FORITER 循环变量 / CALL 目标寄存器）
+  uint8_t mode;            // 0=FORITER（两出口跳过 JMP）、1=CALL（统一续 caller_pc）
+  uint8_t op;              // CALL 模式：PyResumeKind（SEND/NEXT；决定耗尽语义）
   uint32_t gen_roots_n0;   // 生成器进入内联时的 roots_n：yield/耗尽时收口
 };
 
@@ -971,6 +985,7 @@ struct VM {
   // ---- per-VM 状态 ----
   uint64_t rng_state;   // random 内核状态（xorshift64*；每 VM 独立）
   uint64_t throw_count; // 诊断计数：pyl_throw 调用次数（W2b 回归：API 边界不重复抛）
+  uint64_t inl_call_count; // 诊断计数：CALL 边界内联协程恢复次数（W5a 回归）
   void* ext_states;     // 插件私有状态链（.pil 经 api->vm_state_get/set；vm_destroy 释放）
   uint32_t recursion_limit;  // sys.get/setrecursionlimit（API 记录值；安全上限由 PYL_MAX_FRAME_DEPTH/入口守卫把守）
   uint32_t call_depth;       // P0：CallDepthGuard 当前嵌套深度（C++ 调用入口/回调桥）

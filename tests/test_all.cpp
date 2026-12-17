@@ -3498,6 +3498,77 @@ static void test_lazy_traceback() {
   mark("[lazy-tb] done\n");
 }
 
+// W5a：CALL 边界内联协程恢复覆盖 send()/next()/yield-from(await)（不递归 pylV_execute）。
+static void test_inline_coroutine_resume() {
+  mark("[inflcoro] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  Dict* env = pyl_new_dict(vm);
+  uint32_t p_env = gc_pin(vm, v_ptrv(env));
+  const char* src =
+      "import sys\n"
+      "sends = []\n"
+      "def g():\n"
+      "    v = yield 1\n"
+      "    sends.append(v)\n"
+      "    return v + 1\n"
+      "it = g()\n"
+      "n1 = next(it)\n"
+      "r = it.send(41)\n"
+      "def h():\n"
+      "    yield 10\n"
+      "    yield 20\n"
+      "    return 30\n"
+      "it2 = h()\n"
+      "a = next(it2)\n"
+      "b = next(it2)\n"
+      "dead = False\n"
+      "try:\n"
+      "    next(it2)\n"
+      "except StopIteration:\n"
+      "    dead = True\n"
+      "def inner():\n"
+      "    yield 5\n"
+      "    return 7\n"
+      "def outer():\n"
+      "    rr = yield from inner()\n"
+      "    res.append(rr)\n"
+      "    return rr\n"
+      "res = []\n"
+      "o = outer()\n"
+      "x = next(o)\n"
+      "dead2 = False\n"
+      "try:\n"
+      "    next(o)\n"
+      "except StopIteration:\n"
+      "    dead2 = True\n"
+      "def badg():\n"
+      "    yield 1\n"
+      "    raise ValueError('boom')\n"
+      "bg = badg()\n"
+      "next(bg)\n"
+      "def caller():\n"
+      "    try:\n"
+      "        next(bg)\n"
+      "    except ValueError:\n"
+      "        t = sys.exc_info()[2]\n"
+      "        return ('badg' in t and 'caller' in t)\n"
+      "    return False\n"
+      "tb_ok = caller()\n"
+      "ok = (n1 == 1 and r == 42 and sends == [41] and a == 10 and b == 20 and\n"
+      "      dead and x == 5 and dead2 and res == [7] and tb_ok)\n";
+  CHECK(pyl_run_source_env(vm, src, (uint32_t)strlen(src), "<inflcoro>",
+                           ::pyl::root_arg<Dict>(vm, env)) == 0);
+  env = (Dict*)v_ptr(vm.co->roots[p_env]);
+  Value v;
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "ok"), &v));
+  CHECK(v == VAL_TRUE);
+  CHECK(vm.inl_call_count >= 3);  // send(41) + next(h) + yield-from 续跑等
+  gc_unpin(vm, p_env);
+  vm_destroy(vmp);
+  mark("[inflcoro] done\n");
+}
+
 // W3：Quickening 饱和计数——连续 4 次才特化；失配去优化累计 4 次后饱和永久泛型（防 ping-pong）。
 static void test_quickening_saturation() {
   mark("[quicksat] enter\n");
@@ -7352,6 +7423,7 @@ int main(int argc, char** argv) {
     {"gc_finalizer_reentrant", test_gc_finalizer_reentrant_collect},
     {"gc_old_finalizable_list", test_gc_old_finalizable_list},
     {"lazy_traceback", test_lazy_traceback},
+    {"inline_coroutine_resume", test_inline_coroutine_resume},
     {"quickening_saturation", test_quickening_saturation},
     {"iternext_no_double_throw", test_iternext_no_double_throw},
     {"conv_vector_inline", test_conv_vector_inline},

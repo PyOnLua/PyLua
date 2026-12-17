@@ -1654,6 +1654,14 @@ static Value n_next(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs >= 2) return ARG(1);  // next(it, default)
   pyl_throw(vm, pyl_make_exc(vm, EXC_STOPITER, ""));
 }
+PyResumeKind pyl_resume_native_kind(NativeFn fn) {
+  if (!fn) return PY_RESUME_NONE;
+  if (fn == &n_next) return PY_RESUME_NEXT;
+  if (fn == pyl_gen_send_fn()) return PY_RESUME_SEND;
+  if (fn == pyl_gen_throw_fn()) return PY_RESUME_THROW;
+  if (fn == pyl_gen_close_fn()) return PY_RESUME_CLOSE;
+  return PY_RESUME_NONE;
+}
 
 static Value n_callable(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NARGC(nargs, 1);

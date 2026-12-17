@@ -2387,6 +2387,10 @@ static Value m_gen_throw(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (errored) pyl_throw(vm, r);
   return r;  // 耗尽时返回 return 值；调用方用 __co_alive 判定是否已结束
 }
+// 内联协程恢复识别：把生成器恢复原生函数暴露给 VM CALL 边界探针（指针比较，防用户同名覆写）。
+NativeFn pyl_gen_send_fn() { return &m_gen_send; }
+NativeFn pyl_gen_close_fn() { return &m_gen_close; }
+NativeFn pyl_gen_throw_fn() { return &m_gen_throw; }
 
 // ---- async generator 协议方法（route A：泵协程见 _prelude __agen_*_pump）----
 static Coroutine* as_asyncgen(VM& vm, Value self, const char* who) {
