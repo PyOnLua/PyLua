@@ -136,7 +136,7 @@ void BlockArena::reclaim_empty_chunks(ImmixBlock*& all_head, ImmixBlock*& free_h
   }
   const bool any_reclaimed = (reclaim_list != nullptr);
   if (any_reclaimed) {
-    auto in_reclaimed = [reclaim_list](const ImmixBlock* b) noexcept {
+    auto in_reclaimed = [reclaim_list, &in_chunk](const ImmixBlock* b) noexcept {
       for (Chunk* rc = reclaim_list; rc; rc = rc->next) {
         if (in_chunk(rc, b)) return true;
       }
