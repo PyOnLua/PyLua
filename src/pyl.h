@@ -810,6 +810,7 @@ struct GC {
   uint16_t move_freeze;          // MoveFreeze：本轮 minor 只回收不搬迁
   uint32_t weak_drain_depth;     // 弱引用回调 drain 嵌套深度（防重入打穿 C 栈）
   uint32_t memview_count;        // 活跃 T_MEMVIEW 计数（0 时跳过 before_sweep 扫描）
+  size_t major_trigger_bytes;    // 预计算的 major 增长触发总字节（cur >= major_trigger_bytes）
   GCObject** co_roots; uint32_t co_roots_n; uint32_t co_roots_cap;
   Str* del_str;                  // "__del__" 预解析缓存（根扫描挂根）
   GcPoolClass pool[GC_POOL_CLASSES];  // payload size-class 池（calloc 零初始化=空池）
@@ -1099,19 +1100,24 @@ inline bool gc_due(VM& vm) {
     return true;
   if (h.has_pending_finalizers() || vm.weak_pending_n) return true;
   if (g.major_min_minors && g.minor_since_major >= g.major_min_minors &&
-      old_real >= g.major_min_bytes)
+      (yu + old_real) >= g.major_min_bytes)
     return true;
-  // major 增长快判（2× 近似；精确 growth_pct 在 gc_check 里按 long double 复算）。
-  // 字节一律读 Heap 实时值（单一事实源）；首次检查（基线未建立）用当前量建档。
+  // major 增长快判：与 gc_check() 共享预计算阈值 major_trigger_bytes（cur >= major_trigger_bytes）。
   {
     const size_t cur = yu + old_real + g.payload_bytes;
-    const size_t live = g.live_bytes_last_major + g.live_payload_last_major;
-    if (live == 0) {
-      // cur 含 payload；与 live_bytes_last_major+live_payload_last_major 口径保持一致（L1）。
-      g.live_bytes_last_major = cur >= g.payload_bytes ? cur - g.payload_bytes : 0;
-      g.live_payload_last_major = g.payload_bytes;
-    } else if (cur > live && (cur - live) > live) {
-      return true;
+    if (g.major_trigger_bytes) {
+      if (cur >= g.major_trigger_bytes) return true;
+    } else {
+      const size_t live = g.live_bytes_last_major + g.live_payload_last_major;
+      if (live == 0) {
+        g.live_bytes_last_major = yu + old_real;
+        g.live_payload_last_major = g.payload_bytes;
+        if (cur > 0) {
+          const uint32_t gp = g.major_growth_pct ? g.major_growth_pct : 200;
+          long double th = (long double)cur * (long double)gp / 100.0L;
+          g.major_trigger_bytes = th >= (long double)SIZE_MAX ? SIZE_MAX : (size_t)th + 1u;
+        }
+      }
     }
   }
   return false;

@@ -286,7 +286,6 @@ class Heap {
   void atomic_finish();
   void process_weak_slots();
   void drain_finalizers();
-  [[nodiscard]] bool holder_has_young_child(GCObject* holder);
   // 老年代对象入记忆集（有 traverse 才入；已入集则跳过）。分配/晋升/复活/屏障共用。
   void register_remembered(GCObject* obj) noexcept;
   // 老年代弱类型对象（kTypeWeak）登记：minor 只重扫此表，不再遍历整条老年代链。

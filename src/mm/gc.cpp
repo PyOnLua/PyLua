@@ -35,23 +35,6 @@ void reserve_or_abort(std::vector<T>& v, size_t n) {
   }
 }
 
-struct YoungCheckCtx {
-  Heap* heap;
-  bool found;
-};
-
-void young_check_value(void* ctx, Value* slot) {
-  auto* c = static_cast<YoungCheckCtx*>(ctx);
-  if (!slot || !v_is_ptr(*slot)) return;
-  if (c->heap->is_young(v_ptr(*slot))) c->found = true;
-}
-
-void young_check_object(void* ctx, GCObject** slot) {
-  auto* c = static_cast<YoungCheckCtx*>(ctx);
-  if (!slot || !*slot) return;
-  if (c->heap->is_young(*slot)) c->found = true;
-}
-
 inline uint16_t epoch_bits(uint8_t epoch) noexcept {
   return static_cast<uint16_t>((epoch & 3u) << OBJ_EPOCH_SHIFT);
 }
@@ -581,17 +564,6 @@ void Heap::propagate(size_t budget_bytes) {
     scanned += obj->size;
     trace_object(obj);
   }
-}
-
-bool Heap::holder_has_young_child(GCObject* holder) {
-  if (!holder) return false;
-  const TypeDescriptor& td = type_of(holder->tt);
-  if (!td.traverse) return false;
-
-  YoungCheckCtx ctx{this, false};
-  SlotVisitor visitor{&ctx, &young_check_value, &young_check_object};
-  td.traverse(*this, holder, visitor);
-  return ctx.found;
 }
 
 void Heap::trace_remembered() {

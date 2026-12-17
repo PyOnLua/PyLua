@@ -504,7 +504,10 @@ static void gc_rescan_coroutines_minor(VM& vm) {
   for (uint32_t i = 0; i < g.co_roots_n; i++) {
     Coroutine* co = (Coroutine*)g.co_roots[i];
     if (!co || co == &vm.main_co) continue;
-    if (co->status == CO_DEAD) continue;
+    if (co->status == CO_DEAD) {
+      if (v_is_ptr(co->yield_value)) gc_mark_value(vm, &co->yield_value);
+      continue;
+    }
     const bool parked = co->status == CO_SUSPENDED || co->status == CO_NEW;
     bool young = false;
     // 跳扫只针对"大块且稳定"的栈：挂起且上次扫描确认栈内无幼年引用时不再重扫。
@@ -1071,16 +1074,9 @@ static void gc_free_coroutine(VM& vm, GCObject* o) {
   if (vm.mon) {
     for (CallInfo* c = co->base_ci.next; c; c = c->next) mon_frame_pop_dead(vm, c);
   }
-  // 先关闭本协程栈上的所有 open upvalue：栈即将释放，若闭包仍存活，其 slot 会变成悬挂指针。
-  while (Upvalue* u = co->open_upvals) {
-    co->open_upvals = u->next_open;
-    if (u->slot) {
-      u->closed = *u->slot;
-      gc_barrier(vm, (GCObject*)u, u->closed);
-    }
-    u->slot = &u->closed;
-    u->next_open = nullptr;
-  }
+  // 先断开本协程栈上的 open upvalue 指针（存活 Upvalue 已在 gc_before_sweep 闭合；
+  // 不可在此遍历已释放/已清扫的死亡 Upvalue，否则会写坏空闲槽或把死对象塞进 remembered_）。
+  co->open_upvals = nullptr;
   if (co->stack_os) stack_release(vm, co->stack, co->stacksize, 1);
   else gc_pf_free(vm, co->stack, o);
   gc_pf_free(vm, co->roots, o);
@@ -1177,7 +1173,29 @@ static void gc_free_memview(VM& vm, GCObject* o) {
 // 必须早于 sweep：否则视图先被释放后，free 钩子读 owner 槽可能是 from-space 地址。
 static void gc_before_sweep(void* user, bool major) {
   VM* vmp = static_cast<VM*>(user);
-  if (!vmp || !vmp->gc.heap || vmp->gc.memview_count == 0) return;
+  if (!vmp || !vmp->gc.heap) return;
+  if (major) {
+    // MajorSweep 开始前：为本轮判死的协程闭合其仍存活的 open upvalue（仅触碰已标记存活的 Upvalue，
+    // 绝不在 sweep_step 中解引用可能已清扫释放的死 Upvalue）。
+    for (uint32_t i = 0; i < vmp->gc.co_roots_n; i++) {
+      Coroutine* co = (Coroutine*)vmp->gc.co_roots[i];
+      if (!co || vmp->gc.heap->is_marked_major((GCObject*)co)) continue;
+      Upvalue* u = co->open_upvals;
+      co->open_upvals = nullptr;
+      while (u) {
+        if (!vmp->gc.heap->is_marked_major((GCObject*)u)) break;
+        Upvalue* nxt = u->next_open;
+        if (u->slot) {
+          u->closed = *u->slot;
+          gc_barrier(*vmp, (GCObject*)u, u->closed);
+        }
+        u->slot = &u->closed;
+        u->next_open = nullptr;
+        u = nxt;
+      }
+    }
+  }
+  if (vmp->gc.memview_count == 0) return;
   struct Ctx {
     VM* vm = nullptr;
     bool major = false;
@@ -1273,41 +1291,6 @@ static bool weak_pending_push(VM& vm, Value cb, Value ref) {
 }
 
 // ===== 弱回调 drain / 协程登记 =====
-// drain 公共骨架（weak 回调 / __del__ 终结器同型）
-// 计数与队列块都走 RAII：回调经 pyl_pcall，非 PylThrown（系统 OOM 的 std::bad_alloc 等）会
-// 穿出本函数——旧实现此时 gc.freeze 永不复位（此后 GC 全跳过）且队列块泄漏（审核-14 H2）。
-template <typename Body>
-static void gc_drain_queue(VM& vm, Value** queue, uint32_t* qn, uint32_t* qcap, Body body) {
-  // 窗外先备好栈容量：栈只增不减，备好后窗内每轮 pcall 调用帧恒走快路径
-  stack_ensure(vm, vm.co, vm.co->stack_top + 2);
-  struct FreezeGuard {
-    uint64_t* freeze = nullptr;
-    explicit FreezeGuard(GC& g_) : freeze(&g_.freeze) { ++*freeze; }
-    ~FreezeGuard() { if (*freeze) --*freeze; }
-    FreezeGuard(const FreezeGuard&) = delete;
-    FreezeGuard& operator=(const FreezeGuard&) = delete;
-  } fg(vm.gc);
-  uint32_t n = *qn;
-  Value* q = *queue;
-  struct QGuard {
-    VM* vmp = nullptr;
-    Value* p = nullptr;
-    QGuard(VM& v, Value* q) : vmp(&v), p(q) {}
-    ~QGuard() {
-      if (p) vmp->alloc_fn(vmp->alloc_ud, p, 0, 0);
-    }
-    QGuard(const QGuard&) = delete;
-    QGuard& operator=(const QGuard&) = delete;
-  } qg(vm, q);
-  *qn = 0;  // 先清零计数防重入双跑；drain 中新入队（不可能——freeze 屏蔽）转下轮
-  *queue = nullptr;
-  *qcap = 0;
-  for (uint32_t i = 0; i < n; i++) body(vm, q, i);
-  vm.alloc_fn(vm.alloc_ud, q, 0, 0);
-  q = nullptr;
-  qg.p = nullptr;
-}
-
 // drain（gc_check / gc_full 入口）：cb(referent)。
 // 使用 mm::RootScope 批量钉住队列项（同 Heap::drain_finalizers），不冻结 GC，避免回调内大量分配 OOM。
 void gc_drain_weak_callbacks(VM& vm) {
@@ -1323,26 +1306,37 @@ void gc_drain_weak_callbacks(VM& vm) {
 
   stack_ensure(vm, vm.co, vm.co->stack_top + 2);
   uint32_t n = vm.weak_pending_n;
+  uint32_t cap = vm.weak_pending_cap;
+  size_t qbytes = (size_t)cap * 2 * sizeof(Value);
   Value* q = vm.weak_pending;
   struct QGuard {
     VM* vmp = nullptr;
     Value* p = nullptr;
-    QGuard(VM& v, Value* qp) : vmp(&v), p(qp) {}
-    ~QGuard() { if (p) vmp->alloc_fn(vmp->alloc_ud, p, 0, 0); }
+    size_t bytes = 0;
+    QGuard(VM& v, Value* qp, size_t b) : vmp(&v), p(qp), bytes(b) {}
+    ~QGuard() { if (p) vmp->alloc_fn(vmp->alloc_ud, p, bytes, 0); }
     QGuard(const QGuard&) = delete;
     QGuard& operator=(const QGuard&) = delete;
-  } qg(vm, q);
+  } qg(vm, q, qbytes);
   vm.weak_pending_n = 0;
   vm.weak_pending = nullptr;
   vm.weak_pending_cap = 0;
 
   mm::RootScope scope(*vm.gc.heap);
   const uint32_t root_base = scope.watermark();
-  for (uint32_t i = 0; i < n; i++) {
-    (void)scope.pin(q[i * 2]);
-    (void)scope.pin(q[i * 2 + 1]);
+  try {
+    for (uint32_t i = 0; i < n; i++) {
+      (void)scope.pin(q[i * 2]);
+      (void)scope.pin(q[i * 2 + 1]);
+    }
+  } catch (...) {
+    vm.weak_pending = q;
+    vm.weak_pending_n = n;
+    vm.weak_pending_cap = cap;
+    qg.p = nullptr;
+    throw;
   }
-  vm.alloc_fn(vm.alloc_ud, q, 0, 0);
+  vm.alloc_fn(vm.alloc_ud, q, qbytes, 0);
   q = nullptr;
   qg.p = nullptr;
 
@@ -1723,6 +1717,16 @@ static inline size_t gc_real_old(const GC& g) {
 }
 static inline size_t gc_real_total(const GC& g) { return gc_real_young(g) + gc_real_old(g); }
 
+static void gc_update_major_trigger(GC& g) {
+  const size_t base_live = g.live_bytes_last_major + g.live_payload_last_major;
+  if (base_live == 0) {
+    g.major_trigger_bytes = 0;
+    return;
+  }
+  const uint32_t gp = g.major_growth_pct ? g.major_growth_pct : 200;
+  long double th = (long double)base_live * (long double)gp / 100.0L;
+  g.major_trigger_bytes = th >= (long double)SIZE_MAX ? SIZE_MAX : (size_t)th + 1u;
+}
 void gc_update_thresholds(VM& vm) {
   GC& g = vm.gc;
   if (!g.heap) return;
@@ -1752,6 +1756,7 @@ void gc_update_thresholds(VM& vm) {
     g.payload_trigger = (size_t)pt;
   }
   // old_limit 只由用户/env 设置（0=不启用该触发线）；armed 由 gc_check 的命中/回落逻辑维护。
+  gc_update_major_trigger(g);
 }
 
 static void gc_note_major_end(VM& vm) {
@@ -1762,6 +1767,7 @@ static void gc_note_major_end(VM& vm) {
   // 增长判据误判成 2× 超限，进而在每个安全点反复触发全量回收。
   g.live_bytes_last_major = gc_real_total(g);
   g.live_payload_last_major = g.payload_bytes;
+  gc_update_major_trigger(g);
 }
 
 void gc_minor(VM& vm) {
@@ -2071,6 +2077,7 @@ void pyl_gc_set_major_policy(VM& vm, uint32_t growth_pct, uint32_t min_minors,
   vm.gc.major_growth_pct = growth_pct ? growth_pct : 200;
   vm.gc.major_min_minors = min_minors;
   vm.gc.major_min_bytes = min_bytes;
+  gc_update_major_trigger(vm.gc);
 }
 
 void pyl_gc_get_major_policy(const VM& vm, uint32_t* growth_pct, uint32_t* min_minors,
