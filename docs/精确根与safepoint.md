@@ -33,15 +33,16 @@ struct Coroutine {
 - `roots[0, roots_n)`：`Handle` 是槽下标（数组扩容不失效）；GC 与解释器栈同等扫描。
 - 根区归属协程：`pyl_resume`/内联 resume 切换 `vm.co` 时根区随协程走；跨协程持有值必须 `Engine::hold`。
 
-### 2.2 Handle 与 RootScope
+### 2.2 Handle、Root 与 RootScope
 
 ```cpp
-struct Handle { uint32_t idx; Value get(const VM&) const; void set(VM&, Value) const; };
-// RootScope：构造记 roots_n 水位，析构/收口截回该水位（LIFO）
+// Root<T>：占一个精确根槽（Coroutine::roots[idx_]），析构退回。
+// Handle<T>：Root<T>/Rooted<T*> 的只读索引视图；仅凭 NoGCGuard 经 raw(ng) 取裸指针。
+// RootScope：构造记 roots_n 水位，析构/异常落点截回该水位（LIFO）。
 ```
 
-- `RootScope`/`PinGuard`/`Rooted<T>`/`IterGuard` 全部改为操作 `Coroutine::roots`。
-- 正常出口析构恢复 `roots_n`；C++ 展开落点按进入受保护帧时的快照恢复（`jmp_buf` 仅作 owner 令牌）。
+- `Root<T>`/`Handle<T>`/`RootScope`/`PinGuard`/`LocalPin`/`Rooted<T>`/`IterGuard` 全部基于 `Coroutine::roots`（或线程局部 pin 链）实现精确根管理。
+- 正常出口与 C++ 异常展开均由标准 C++ RAII 自动析构恢复局部资源与根槽；`pylV_execute`/`pyl_pcall` 等落点同时按进入时的快照兜底恢复 `roots_n` 与 `local_pins`（已不再使用 `jmp_buf` / `JmpCleanup`）。
 
 ### 2.3 GC 扫描
 
