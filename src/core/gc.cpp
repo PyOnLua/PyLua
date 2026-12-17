@@ -90,7 +90,7 @@ static GC::UidEnt* gc_uid_slot(VM& vm, GCObject* o, bool* found) {
   GC& g = vm.gc;
   if (!g.uids || !g.uids_cap) { *found = false; return nullptr; }
   // 侧表容量必须是 2 的幂；异常值视为表已损坏，交由调用方重建/跳过。
-  if ((g.uids_cap & (g.uids_cap - 1u)) != 0 || g.uids_cap > (1u << 28)) {
+  if ((g.uids_cap & (g.uids_cap - 1u)) != 0 || g.uids_cap > (1u << 30)) {
     *found = false;
     return nullptr;
   }
@@ -1194,8 +1194,11 @@ static void gc_before_sweep(void* user, bool major) {
     Upvalue* u = co->open_upvals;
     co->open_upvals = nullptr;
     while (u) {
-      if (!vmp->gc.heap->is_marked_major((GCObject*)u)) break;
       Upvalue* nxt = u->next_open;
+      if (!vmp->gc.heap->is_marked_major((GCObject*)u)) {
+        u = nxt;
+        continue;
+      }
       if (u->slot) {
         u->closed = *u->slot;
         gc_barrier(*vmp, (GCObject*)u, u->closed);
@@ -1343,13 +1346,33 @@ void gc_drain_weak_callbacks(VM& vm) {
   q = nullptr;
   qg.p = nullptr;
 
-  for (uint32_t i = 0; i < n; i++) {
-    Value cb = scope.get(root_base + i * 2);
-    Value ref = scope.get(root_base + i * 2 + 1);
+  uint32_t cur_idx = 0;
+  bool done = false;
+  struct WeakResumeGuard {
+    VM& v;
+    mm::RootScope& sc;
+    uint32_t base;
+    uint32_t total;
+    uint32_t& idx;
+    bool& finished;
+    ~WeakResumeGuard() {
+      if (finished) return;
+      for (uint32_t j = idx + 1; j < total; j++) {
+        (void)weak_pending_push(v, sc.get(base + j * 2), sc.get(base + j * 2 + 1));
+      }
+    }
+    WeakResumeGuard(const WeakResumeGuard&) = delete;
+    WeakResumeGuard& operator=(const WeakResumeGuard&) = delete;
+  } wrg{vm, scope, root_base, n, cur_idx, done};
+
+  for (; cur_idx < n; cur_idx++) {
+    Value cb = scope.get(root_base + cur_idx * 2);
+    Value ref = scope.get(root_base + cur_idx * 2 + 1);
     if (!v_is_ptr(cb) || v_ptr(cb)->tt >= T_COUNT) continue;  // [隔离D2] 僵尸cb跳过
     Value out;
     pyl_pcall(vm, cb, &ref, 1, &out);
   }
+  done = true;
 }
 
 // ---- v0.12 P1/P2/P4 新入口 ----
@@ -1572,6 +1595,7 @@ static void gc_dirty_visit_instance(mm::Heap&, GCObject* o, mm::SlotVisitor& v, 
   if (start >= n) return;
   uint32_t end = start + 64u;
   if (end > n) end = n;
+  if (in->attrs) v.visit_object(v.ctx, (GCObject**)&in->attrs);
   for (uint32_t i = start; i < end; i++) v.visit(&in->slots[i]);
 }
 
@@ -1689,10 +1713,18 @@ static void gc_trace_extra_roots(void* user, mm::SlotVisitor&) {
 
 static void gc_bump_addr_epoch(VM& vm);
 static void gc_bump_young_epoch(VM& vm);
+static void gc_note_major_end(VM& vm);
 static void gc_on_collection_end(void* user, bool major) {
   VM& vm = *static_cast<VM*>(user);
-  if (major) gc_bump_addr_epoch(vm);   // 老年代清扫释放/复用地址 → 老年代键槽失效
-  else gc_bump_young_epoch(vm);        // 年轻代回收/搬迁 → 仅年轻代键槽失效（老年代键留存）
+  if (major) {
+    gc_bump_addr_epoch(vm);   // 老年代清扫释放/复用地址 → 老年代键槽失效
+    vm.gc.oom_pending = 0;
+    gc_note_major_end(vm);    // 先于 drain_finalizers 收口本周期：避免 __del__ 抛错或重入污染新周期
+    gc_pool_sweep(vm);
+    gc_shrink_suspended_stacks(vm);
+  } else {
+    gc_bump_young_epoch(vm);  // 年轻代回收/搬迁 → 仅年轻代键槽失效（老年代键留存）
+  }
 }
 
 static void gc_retrace_atomic(void* user) {
@@ -1875,6 +1907,7 @@ static void gc_note_major_end(VM& vm) {
     vm.alloc_fn(vm.alloc_ud, excess, sizeof(CallInfo), 0);
     excess = nxt;
   }
+  gc_update_thresholds(vm);
 }
 
 void gc_minor(VM& vm) {
@@ -1925,12 +1958,9 @@ void gc_full(VM& vm) {
   if (g.heap->phase() == mm::Heap::Phase::Idle) g.heap->start_major(no_move);
   while (g.heap->major_step(SIZE_MAX)) {
   }
-  // 地址键代际已由 Heap 收尾钩子推进（清扫完成即推进，终结器异常也不会漏；审计-16 C3）。
-  g.oom_pending = 0;
-  gc_note_major_end(vm);
+  // 地址键代际、gc_note_major_end、pool_sweep 与栈收缩已由 on_collection_end(true) 钩子
+  // 在 drain_finalizers 之前完成（__del__ 抛错或开启新周期均不会漏掉或错算）。
   gc_drain_weak_callbacks(vm);
-  gc_pool_sweep(vm);
-  gc_shrink_suspended_stacks(vm);
 #ifdef PYLUA_APICHECK
   pyl_str_pos_check(vm);
 #endif
@@ -1971,16 +2001,11 @@ void gc_check(VM& vm) {
     if (h.major_active()) {
       const mm::Heap::Phase p0 = h.phase();
       const bool more = h.major_step(gc_major_budget(g));
-      if (!more) {
-        gc_note_major_end(vm);
-        gc_pool_sweep(vm);  // 增量 major 收尾同样归还整类空闲 payload slab
-        gc_shrink_suspended_stacks(vm);
-      }
       // Propagate/Atomic 不搬移、不释放；只有 Sweep（可能释放老对象、地址被复用）
       // 才需要让地址键 IC 整批失效。周期收尾那次由 Heap::on_collection_end 钩子推进
       // （早于 drain_finalizers）；mid-sweep 每步仍在此推进，避免释放地址被复用。
       if (p0 == mm::Heap::Phase::MajorSweep && more) gc_bump_addr_epoch(vm);
-      g.heap->reset_step_debt();
+      if (more) g.heap->reset_step_debt();
       gc_drain_weak_callbacks(vm);
     }
     return;
@@ -2026,13 +2051,8 @@ void gc_check(VM& vm) {
     if (h.major_active()) {
       const mm::Heap::Phase p0 = h.phase();
       const bool more = h.major_step(gc_major_budget(g));
-      if (!more) {
-        gc_note_major_end(vm);
-        gc_pool_sweep(vm);
-        gc_shrink_suspended_stacks(vm);
-      }
       if (p0 == mm::Heap::Phase::MajorSweep && more) gc_bump_addr_epoch(vm);
-      h.reset_step_debt();
+      if (more) h.reset_step_debt();
     }
     g.minor_since_major = 0;
     gc_update_thresholds(vm);

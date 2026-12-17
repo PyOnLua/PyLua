@@ -473,7 +473,7 @@ bool Heap::try_pin_conservative(uintptr_t word) noexcept {
     GCObject* obj = young_.object_start_for(p);
     if (!obj) return false;
 
-    if (!(obj->marked & OBJ_PINNED)) {
+    if (phase_ == Phase::MinorMark && !(obj->marked & OBJ_PINNED)) {
       obj->marked |= OBJ_PINNED;
       young_.note_pinned();
     }
@@ -1000,13 +1000,13 @@ bool Heap::peek_interrupt() const noexcept {
 }
 
 bool Heap::take_interrupt() noexcept {
-  const uint64_t ep = InterruptSource::epoch();
   const bool legacy = InterruptSource::take();
-  if (ep != seen_interrupt_epoch_) {
+  const uint32_t ep = InterruptSource::epoch();
+  if (ep != seen_interrupt_epoch_ || legacy) {
     seen_interrupt_epoch_ = ep;
     return true;
   }
-  return legacy;
+  return false;
 }
 
 void Heap::safepoint() {
@@ -1089,6 +1089,12 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
   promoted_this_minor_.clear();
   weak_slots_.clear();
 
+  // MajorPropagate / MajorSweep 期间嵌套 minor：young 对象可能带有 major 期间染上的
+  // OBJ_BLACK（含 revive_in_sweep），必须先清回 current_white_，否则未搬移 young 会因
+  // is_black() 早退漏标新增子对象（UAF），不可达陈旧黑对象也会被误留。
+  if (saved_phase != Phase::Idle) {
+    young_.clear_marks(current_white_);
+  }
   young_.begin_collection();
 
   // 禁搬轮：本轮所有 young 对象原址保留，照常标记/清扫，仅不复制。
@@ -1322,7 +1328,7 @@ bool Heap::major_step(size_t budget_bytes) {
 
 void Heap::collect_full() {
   assert_gc_allowed("collect_full");
-  if (InterruptSource::take()) raise_keyboard_interrupt();
+  if (take_interrupt()) raise_keyboard_interrupt();
   // 旧版以 in_gc_ 做入口锁，但增量 major 的 in_gc_ 在 start_major 后一直为 true
   // 直至清扫完成 → 活跃周期内 collect_full 静默空操作（审计-16 H2）。
   // STW minor 不可从外部重入；增量 major 则先收口当前周期，再重新起一轮完整回收。

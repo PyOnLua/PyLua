@@ -14,10 +14,12 @@ namespace pyl::mm {
 namespace {
 
 std::atomic<bool> g_interrupted{false};
-std::atomic<uint64_t> g_interrupt_epoch{0};
+std::atomic<uint32_t> g_interrupt_epoch{0};
 
 static_assert(std::atomic<bool>::is_always_lock_free,
               "interrupted 标志必须无锁，才能安全用于信号处理器");
+static_assert(std::atomic<uint32_t>::is_always_lock_free,
+              "interrupt epoch 必须无锁，才能安全用于信号处理器");
 
 #if defined(_WIN32)
 BOOL WINAPI mm_console_ctrl_handler(DWORD type) noexcept {
@@ -100,7 +102,7 @@ bool InterruptSource::peek() noexcept {
   return g_interrupted.load(std::memory_order_acquire);
 }
 
-uint64_t InterruptSource::epoch() noexcept {
+uint32_t InterruptSource::epoch() noexcept {
   return g_interrupt_epoch.load(std::memory_order_acquire);
 }
 

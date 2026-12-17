@@ -3370,18 +3370,60 @@ bool pyl_type_has_custom_getattribute(VM& vm, Type* t) {
   type_refresh_hooks(vm, t);
   return (t->vm_flags & TF_CUSTOM_GETATTRIBUTE) != 0;
 }
+static bool dict_has_str_readonly(const Dict* d, Str* name, uint32_t kh) {
+  if (!d || d->elive == 0 || !d->entries) return false;
+  if (!d->generic && d->index && d->icap > 0) {
+    uint32_t mask = d->icap - 1;
+    uint32_t j = kh & mask;
+    while (d->index[j]) {
+      if (d->index[j] != DICT_TOMB) {
+        const Entry& e = d->entries[d->index[j] - 1];
+        if (v_is_ptr(e.k) && v_ptr(e.k)->tt == T_STR) {
+          Str* key = (Str*)v_ptr(e.k);
+          if (key == name ||
+              (key->len == name->len && str_hash_lazy(key) == kh &&
+               (name->len == 0 || memcmp(key->data, name->data, name->len) == 0))) {
+            return e.v != VAL_UNDEF;
+          }
+        }
+      }
+      j = (j + 1) & mask;
+    }
+    return false;
+  }
+  for (uint32_t i = 0; i < d->esize; i++) {
+    const Entry& e = d->entries[i];
+    if (e.k == VAL_UNDEF || e.v == VAL_UNDEF) continue;
+    if (v_is_ptr(e.k) && v_ptr(e.k)->tt == T_STR) {
+      Str* key = (Str*)v_ptr(e.k);
+      if (key == name ||
+          (key->len == name->len && str_hash_lazy(key) == kh &&
+           (name->len == 0 || memcmp(key->data, name->data, name->len) == 0))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 bool pyl_type_has_finalizer(VM& vm, Type* t) {
-  // GC 终结预扫专用：零分配（用 gc.del_str 预解析串），按 del_epoch 随类字典变更刷新。
+  // GC 终结预扫专用：零分配、零加根、零写屏障（不触碰 attr_cache 与 root_arg）。
   // 必须在 GC 入口 gc_ensure_del_str 之后调用（gc_minor/gc_full/gc_check 均先确保）。
   uint32_t ep = vm.type_dict_epoch ? vm.type_dict_epoch : 1u;
   if (t->del_epoch == ep && t->del_epoch != 0)
     return (t->vm_flags & TF_HAS_DEL) != 0;
   uint32_t f = t->vm_flags & ~TF_HAS_DEL;
-  Value del = VAL_UNDEF;
   if (vm.gc.del_str) {
+    uint32_t kh = str_hash_lazy(vm.gc.del_str);
     Type* owner = nullptr;
-    del = type_find_attr_owner(vm, t, vm.gc.del_str, &owner);
-    if (del != VAL_UNDEF && owner && owner != vm.object_type) f |= TF_HAS_DEL;
+    for (uint32_t i = 0; i < t->nmro; i++) {
+      Type* mt = t->mro[i];
+      if (!mt) continue;
+      if (dict_has_str_readonly(mt->dict, vm.gc.del_str, kh)) {
+        owner = mt;
+        break;
+      }
+    }
+    if (owner && owner != vm.object_type) f |= TF_HAS_DEL;
   }
   t->vm_flags = f;
   t->del_epoch = ep;

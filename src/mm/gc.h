@@ -368,7 +368,7 @@ class Heap {
   uint64_t dirty_chunk_scans_ = 0;
   uint32_t no_gc_depth_ = 0;
   uint16_t finalizer_depth_ = 0;  // 终结器 drain 嵌套深度（防 __del__ 递归打穿 C 栈）
-  uint64_t seen_interrupt_epoch_ = 0;
+  uint32_t seen_interrupt_epoch_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -437,6 +437,7 @@ class Root {
   [[nodiscard]] T* raw(const NoGCGuard&) const noexcept {
     return static_cast<T*>(v_ptr(value()));
   }
+  T* raw(NoGCGuard&&) const = delete;
 
   [[nodiscard]] RootStack* roots_ptr() const noexcept {
     return heap_ ? &heap_->roots() : nullptr;
@@ -490,6 +491,7 @@ class Handle {
   [[nodiscard]] T* raw(const NoGCGuard&) const noexcept {
     return static_cast<T*>(v_ptr(value()));
   }
+  T* raw(NoGCGuard&&) const = delete;
 
   [[nodiscard]] uint32_t index() const noexcept { return idx_; }
 
