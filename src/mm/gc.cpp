@@ -1015,7 +1015,8 @@ void Heap::write_barrier_impl(GCObject* holder, Value value, int64_t chunk) {
   if (hb_is_old(child)) return;
   const TypeDescriptor& td = type_of(holder->tt);
   if (td.flags & kTypeRetraceAtomic) return;
-  if (!(holder->marked & OBJ_REMEMBERED)) {
+  const bool newly_remembered = !(holder->marked & OBJ_REMEMBERED);
+  if (newly_remembered) {
     if (!td.traverse) return;
     holder->marked |= OBJ_REMEMBERED;
     try {
@@ -1025,12 +1026,10 @@ void Heap::write_barrier_impl(GCObject* holder, Value value, int64_t chunk) {
       return;
     }
   }
-  if (dirty_eligible(holder)) {
-    if (chunk < 0) dirty_mark_all(holder);  // 无槽位信息：保守全容器标脏
+  if ((holder->flags & OBJ_FLAG_DIRTY_TRACKED) ||
+      (newly_remembered && dirty_eligible(holder))) {
+    if (chunk < 0 || newly_remembered) dirty_mark_all(holder);  // 首次入集或无槽位信息：全容器标脏
     else dirty_mark_chunk(holder, (uint32_t)chunk);
-  } else if (holder->flags & OBJ_FLAG_DIRTY_TRACKED) {
-    dirty_chunks_.erase(holder);
-    holder->flags &= static_cast<uint8_t>(~OBJ_FLAG_DIRTY_TRACKED);
   }
 }
 

@@ -484,6 +484,65 @@ static Value seq_repeat(VM& vm, Value a, int64_t n) {
 
 Value pyl_arith(VM& vm, Op op, Value a, Value b) {
   chk_def(vm, a); chk_def(vm, b);
+  // 数值快路径前置：避开 ~15 个字符串/容器/集合特判分支
+  if (v_is_int(a) && v_is_int(b)) {
+    int64_t x = v_int(a), y = v_int(b);
+    switch (op) {
+      case OP_ADD:  return pyl_int(vm, x + y);
+      case OP_SUB:  return pyl_int(vm, x - y);
+      case OP_DIV:
+        if (y == 0) pyl_error(vm, EXC_ZERODIV, "division by zero");
+        return v_dblv((double)x / (double)y);
+      case OP_IDIV: {
+        if (y == 0) pyl_error(vm, EXC_ZERODIV, "integer division or modulo by zero");
+        int64_t q = x / y, r = x % y;
+        if (r != 0 && ((r < 0) != (y < 0))) q--;
+        return pyl_int(vm, q);
+      }
+      case OP_MOD: {
+        if (y == 0) pyl_error(vm, EXC_ZERODIV, "integer division or modulo by zero");
+        int64_t r = x % y;
+        if (r != 0 && ((r < 0) != (y < 0))) r += y;
+        return pyl_int(vm, r);
+      }
+      case OP_BAND: return v_int48(x & y);
+      case OP_BOR:  return v_int48(x | y);
+      case OP_BXOR: return v_int48(x ^ y);
+      case OP_SHL:
+        if (y < 0) pyl_error(vm, EXC_VALUE, "negative shift count");
+        if (y < 48) {
+          __int128 r = (__int128)x << y;
+          if (r >= -(__int128)(1ll << 47) && r < (__int128)(1ll << 47))
+            return v_int48((int64_t)r);
+        }
+        break;
+      case OP_SHR:
+        if (y < 0) pyl_error(vm, EXC_VALUE, "negative shift count");
+        if (y >= 48) return v_int48(x < 0 ? -1 : 0);
+        return v_int48(x >> y);
+      default: break;
+    }
+  } else if (v_is_double(a) && v_is_double(b)) {
+    double x = v_dbl(a), y = v_dbl(b);
+    switch (op) {
+      case OP_ADD: return v_dblv(x + y);
+      case OP_SUB: return v_dblv(x - y);
+      case OP_MUL: return v_dblv(x * y);
+      case OP_DIV:
+        if (y == 0.0) pyl_error(vm, EXC_ZERODIV, "float division by zero");
+        return v_dblv(x / y);
+      case OP_IDIV:
+        if (y == 0.0) pyl_error(vm, EXC_ZERODIV, "float floor division by zero");
+        return v_dblv(floor(x / y));
+      case OP_MOD: {
+        if (y == 0.0) pyl_error(vm, EXC_ZERODIV, "float modulo");
+        double r = fmod(x, y);
+        if (r != 0.0 && ((r < 0) != (y < 0))) r += y;
+        return v_dblv(r);
+      }
+      default: break;
+    }
+  }
   // "fmt % args"：printf 风格格式化（Python % 运算符）
   if (op == OP_MOD && v_is_ptr(a) && v_ptr(a)->tt == T_STR)
     return v_ptrv(str_percent_format(vm, (Str*)v_ptr(a), b));

@@ -122,21 +122,30 @@ void BlockArena::reclaim_empty_chunks(ImmixBlock*& all_head, ImmixBlock*& free_h
   if (nchunks <= 1) return;
 
   Chunk** cp = &chunks_;
-  bool any_reclaimed = false;
+  Chunk* reclaim_list = nullptr;
   while (*cp && nchunks > 1) {
     Chunk* c = *cp;
     if (!chunk_all_free(c)) {
       cp = &c->next;
       continue;
     }
-    any_reclaimed = true;
     nchunks--;
     *cp = c->next;
-
-    // 从 free_head 与 all_head 摘除属于该 Chunk 的所有 Block。
+    c->next = reclaim_list;
+    reclaim_list = c;
+  }
+  const bool any_reclaimed = (reclaim_list != nullptr);
+  if (any_reclaimed) {
+    auto in_reclaimed = [reclaim_list](const ImmixBlock* b) noexcept {
+      for (Chunk* rc = reclaim_list; rc; rc = rc->next) {
+        if (in_chunk(rc, b)) return true;
+      }
+      return false;
+    };
+    // 单趟从 free_head 与 all_head 摘除属于所有待回收 Chunk 的 Block（O(blocks)）。
     ImmixBlock** fp = &free_head;
     while (*fp) {
-      if (in_chunk(c, *fp)) {
+      if (in_reclaimed(*fp)) {
         *fp = (*fp)->list_next;
       } else {
         fp = &(*fp)->list_next;
@@ -144,16 +153,20 @@ void BlockArena::reclaim_empty_chunks(ImmixBlock*& all_head, ImmixBlock*& free_h
     }
     ImmixBlock** ap = &all_head;
     while (*ap) {
-      if (in_chunk(c, *ap)) {
+      if (in_reclaimed(*ap)) {
         *ap = (*ap)->all_next;
       } else {
         ap = &(*ap)->all_next;
       }
     }
-    const uint32_t nb = static_cast<uint32_t>(c->bytes / kBlockBytes);
-    total_blocks = (total_blocks >= nb) ? (total_blocks - nb) : 0;
-    alloc_->free(c->raw, c->bytes + kBlockBytes);
-    alloc_->free(c, sizeof(Chunk));
+    while (reclaim_list) {
+      Chunk* c = reclaim_list;
+      reclaim_list = c->next;
+      const uint32_t nb = static_cast<uint32_t>(c->bytes / kBlockBytes);
+      total_blocks = (total_blocks >= nb) ? (total_blocks - nb) : 0;
+      alloc_->free(c->raw, c->bytes + kBlockBytes);
+      alloc_->free(c, sizeof(Chunk));
+    }
   }
   if (any_reclaimed) {
     last_hit_ = nullptr;
