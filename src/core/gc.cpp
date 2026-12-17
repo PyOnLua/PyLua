@@ -1823,8 +1823,9 @@ void gc_minor(VM& vm) {
     // del_str 就绪前构造的旧实例可能未置 OBJ_FINALIZABLE/未入候选表；补登记一次。
     g.heap->scan_old_finalizable_candidates();
   }
-  // Phase 2：Immix 复制式年轻代恢复搬迁；MoveFreeze/嵌套执行（原生回调重入）仍禁搬。
-  const bool no_move = (g.move_freeze != 0) || (g.exec_depth > 1);
+  // Phase 2：Immix 复制式年轻代恢复搬迁；仅显式 MoveFreeze 禁搬（exec_depth 嵌套禁搬迁已移除；
+  // 重入窗精确根审计见 W4/W5b；PYLUA_GC_FORCE_MOVE 调试开关保留同口径）。
+  const bool no_move = (g.move_freeze != 0);
   // 地址键代际推进入 Heap::on_collection_end 钩子（清扫/搬迁完成后、终结器 drain 之前），
   // 失败/抛错路径也不会跳过（审计-16 C3）。
   (void)g.heap->collect_minor(false, no_move);
@@ -1851,7 +1852,7 @@ void gc_full(VM& vm) {
     g.del_str = pyl_str_c(vm, "__del__");
     g.heap->scan_old_finalizable_candidates();
   }
-  const bool no_move = (g.move_freeze != 0) || (g.exec_depth > 1);
+  const bool no_move = (g.move_freeze != 0);
   // 有在飞的增量周期：先收口（它的 atomic 可能早于本次删除/写入），再重新起一轮
   // 完整标记清扫——显式回收必须看到调用点的可达性（旧引擎同口径）。
   if (g.heap->phase() != mm::Heap::Phase::Idle) {
@@ -1949,7 +1950,7 @@ void gc_check(VM& vm) {
     }
     // Phase 2：启动增量 major（入口先做一轮 STW full-minor 收口 young），随后按
     // 分配债预算在安全点分步推进；major 期间新分配仍走 allocate_impl 默认路径。
-    const bool no_move = (g.move_freeze != 0) || (g.exec_depth > 1);
+    const bool no_move = (g.move_freeze != 0);
     h.start_major(no_move);  // 内部 full-minor 的地址代际推进由 on_collection_end 钩子负责
     if (h.major_active()) {
       const mm::Heap::Phase p0 = h.phase();

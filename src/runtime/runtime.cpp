@@ -4223,7 +4223,9 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   const char* stress = getenv("PYLUA_GC_STRESS");
   vm->gc.stress = (stress && stress[0] == '1') ? 1 : 0;
   const char* move_check = getenv("PYLUA_GC_MOVE_CHECK");
-  vm->gc.move_check = (move_check && move_check[0] == '1') ? 1 : 0;
+  const char* force_move = getenv("PYLUA_GC_FORCE_MOVE");
+  vm->gc.move_check = ((move_check && move_check[0] == '1') ||
+                       (force_move && force_move[0] == '1')) ? 1 : 0;
   gc_heap_create(*vm, immix_chunk_bytes);
   {
     const char* hard = getenv("PYLUA_ALLOC_FAIL_HARD");
