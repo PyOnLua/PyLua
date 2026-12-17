@@ -41,10 +41,17 @@ bool pyl_c_stack_over_budget(const VM& vm) {
   uintptr_t cur = (uintptr_t)&anchor;
   uintptr_t low = 0, high = 0;
 #ifdef _WIN32
-  ULONG_PTR lo = 0, hi = 0;
-  GetCurrentThreadStackLimits(&lo, &hi);
-  low = (uintptr_t)lo;
-  high = (uintptr_t)hi;
+  static thread_local uintptr_t t_lo = 0, t_hi = 0;
+  static thread_local bool t_init = false;
+  if (!t_init) {
+    t_init = true;
+    ULONG_PTR lo = 0, hi = 0;
+    GetCurrentThreadStackLimits(&lo, &hi);
+    t_lo = (uintptr_t)lo;
+    t_hi = (uintptr_t)hi;
+  }
+  low = t_lo;
+  high = t_hi;
   #elif defined(__linux__)
     static thread_local uintptr_t t_lo = 0, t_hi = 0;
     static thread_local bool t_init = false;
@@ -1554,7 +1561,7 @@ static CallInfo* ci_alloc(VM& vm) {
     vm.free_cis = ci->next;
     return ci;
   }
-  CallInfo* ci = (CallInfo*)malloc(sizeof(CallInfo));
+  CallInfo* ci = (CallInfo*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sizeof(CallInfo));
   if (!ci) pyl_throw_oom(vm, sizeof(CallInfo));
   return ci;
 }
@@ -1612,8 +1619,6 @@ static inline uint32_t co_active_frame_count(const Coroutine* co) { return co->a
 static inline void check_frame_push_depth(VM& vm, Coroutine* co, const char* site) {
   if (co->active_frames >= PYL_MAX_FRAME_DEPTH)
     pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded (%s)", site);
-  if (pyl_c_stack_over_budget(vm))
-    pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded (C stack budget, %s)", site);
 }
 
 // 参数绑定：positional/defaults/*args/**kwargs/仅关键字（Python 语义）帧布局契约
@@ -3240,9 +3245,10 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
 #endif
       uint32_t kx = (ext << 8) | i_c(inst); ext = 0;  // EXTEND 高位拼低 8 位；随即清零
       Str* name = kname(vm, proto, kx);
-      // 指纹：kind1(方法)=类型级（与实例无关）；kind2(值)=实例级（值随实例/时间变化）
-      uintptr_t fp_m, fp_v;
+      uintptr_t fp_m = 0, fp_v = 0;
       uint64_t ver_type = 0, ver_attrs = 0;
+      ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+      if (ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic)) {
       if (v_is_ptr(obj)) {
         GCObject* o = v_ptr(obj);
         if (o->tt == T_INSTANCE) {
@@ -3263,7 +3269,6 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       } else {
         fp_m = fp_v = (((uintptr_t)vtag(obj) + 1) << 40) | 2;
       }
-      ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
       // generic 实例字典的键 __eq__ 可重入用户代码（搬迁 GC + 搬栈 + 可递归执行同一 PC 覆写
       // 本条 IC）：kind1/2 的命中校验 inst_attrs_miss_str 构建在其上，命中后 ic->val 已可能是
       // 递归写入的 kind6 槽号（类型混淆）。generic 时直接绕过 kind1/2，慢路径也不回填
@@ -3366,6 +3371,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
           R(i_a(inst)) = ic->val;
           continue;
         }
+      }
       }
       // 上方 inst_attrs_miss_str（generic attrs）可能已重入搬迁：寄存器槽是 obj 的唯一真相
       base = vm.co->ci->base;
@@ -3996,8 +4002,10 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       chk_def(vm, obj);
       uint32_t kx = (ext << 8) | i_c(inst); ext = 0;
       Str* name = kname(vm, proto, kx);
-      uintptr_t fp_m;
+      uintptr_t fp_m = 0;
       uint64_t ver_type = 0, ver_attrs = 0;
+      ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
+      if (ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic)) {
       if (v_is_ptr(obj)) {
         GCObject* o = v_ptr(obj);
         if (o->tt == T_INSTANCE) {
@@ -4015,7 +4023,6 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       } else {
         fp_m = (((uintptr_t)vtag(obj) + 1) << 40) | 2;
       }
-      ICSlot* ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
       // generic attrs：inst_attrs_miss_str 的键 __eq__ 可重入并递归覆写本条 IC（kind6 槽号
       // 可被后续当作 Value 使用）——与 GETFIELD 同门控（审计-11 H6）。
       bool gen_attrs = false;
@@ -4057,6 +4064,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
           R(i_a(inst) + 1) = obj;   // self 就位
           continue;
         }
+      }
       }
       // 上方判断链可能已重入搬迁；进入慢路径前把 base/obj 重取到现态
       base = vm.co->ci->base;
@@ -4327,7 +4335,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
           v_is_ptr(callee) && !mon_c_events_active(vm)) {
         GCObject* co_ = v_ptr(callee);
         if (ic->key2 == 1 && co_->tt == T_FUNCTION &&
-            ic->key1 == ic_ptr_key(co_)) {
+            ic->key1 == ic_ptr_key((const GCObject*)((Function*)co_)->p)) {
           Function* fn = (Function*)co_;
           if (!(fn->p->flags & PF_GENERATOR)) {
             if (push_pyframe(vm, fi, fn, nargs, Handle<Dict>()) == PRE_PY_FRAME) {
@@ -4353,10 +4361,9 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
           Bound* b = (Bound*)co_;
           if (v_is_ptr(b->func)) {
             GCObject* f2 = v_ptr(b->func);
-            if (ic->key1 != ic_ptr_key(f2)) {
-              // 内层函数已换：继续走慢路径
-            } else if (ic->key2 == 3 && f2->tt == T_FUNCTION &&
-                       !(((Function*)f2)->p->flags & PF_GENERATOR)) {
+            if (ic->key2 == 3 && f2->tt == T_FUNCTION &&
+                ic->key1 == ic_ptr_key((const GCObject*)((Function*)f2)->p) &&
+                !(((Function*)f2)->p->flags & PF_GENERATOR)) {
               stack_grow(vm, vm.co, fi + nargs + 3 + 64);
               // 先抬升再写实参区：原先 memmove 先于抬升
               if (vm.co->stack_top < fi + nargs + 3)
@@ -4371,7 +4378,8 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
               }
               gc_safepoint_blocked(vm);
               VM_BREAK();
-            } else if (ic->key2 == 4 && f2->tt == T_NATIVE) {
+            } else if (ic->key2 == 4 && f2->tt == T_NATIVE &&
+                       ic->key1 == ic_ptr_key(f2)) {
               stack_grow(vm, vm.co, fi + nargs + 3 + 64);
               if (vm.co->stack_top < fi + nargs + 3)
                 stack_raise_top(vm.co, fi + nargs + 3, fi + nargs + 2);
@@ -4404,13 +4412,13 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         if (v_is_ptr(callee_now)) {
           GCObject* c2 = v_ptr(callee_now);
           if (c2->tt == T_FUNCTION && !(((Function*)c2)->p->flags & PF_GENERATOR)) {
-            ic_key1 = ic_ptr_key(c2); ic_key2 = 1; ic_valid = 1;
+            ic_key1 = ic_ptr_key((const GCObject*)((Function*)c2)->p); ic_key2 = 1; ic_valid = 1;
           } else if (c2->tt == T_NATIVE) {
             ic_key1 = ic_ptr_key(c2); ic_key2 = 2; ic_valid = 1;
           } else if (c2->tt == T_BOUND && v_is_ptr(((Bound*)c2)->func)) {
             GCObject* f2 = v_ptr(((Bound*)c2)->func);
             if (f2->tt == T_FUNCTION && !(((Function*)f2)->p->flags & PF_GENERATOR)) {
-              ic_key1 = ic_ptr_key(f2); ic_key2 = 3; ic_valid = 1;
+              ic_key1 = ic_ptr_key((const GCObject*)((Function*)f2)->p); ic_key2 = 3; ic_valid = 1;
             } else if (f2->tt == T_NATIVE) {
               ic_key1 = ic_ptr_key(f2); ic_key2 = 4; ic_valid = 1;
             }

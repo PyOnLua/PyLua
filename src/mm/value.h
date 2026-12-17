@@ -91,6 +91,7 @@ struct GCObject {
   uint8_t flags;
   uint16_t marked;  // 三色/年龄/驻留/转发/epoch 位（单一权威布局，见下）
 };
+inline constexpr uint8_t OBJ_FLAG_HAS_UID = 0x01u;
 static_assert(sizeof(GCObject) == 16, "GCObject 头必须保持 16 B");
 static_assert(offsetof(GCObject, flags) == 13, "GCObject::flags 必须占用原填充字节");
 static_assert(offsetof(GCObject, marked) == 14, "GCObject::marked 偏移不得改变");

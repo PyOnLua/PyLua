@@ -809,6 +809,7 @@ struct GC {
   uint16_t exec_depth;           // pylV_execute 嵌套深度（>1 禁搬）
   uint16_t move_freeze;          // MoveFreeze：本轮 minor 只回收不搬迁
   uint32_t weak_drain_depth;     // 弱引用回调 drain 嵌套深度（防重入打穿 C 栈）
+  uint32_t memview_count;        // 活跃 T_MEMVIEW 计数（0 时跳过 before_sweep 扫描）
   GCObject** co_roots; uint32_t co_roots_n; uint32_t co_roots_cap;
   Str* del_str;                  // "__del__" 预解析缓存（根扫描挂根）
   GcPoolClass pool[GC_POOL_CLASSES];  // payload size-class 池（calloc 零初始化=空池）
@@ -1068,7 +1069,7 @@ inline bool gc_is_young_object(VM& vm, GCObject* o) {
 }
 inline void gc_barrier(VM& vm, GCObject* holder, Value v) {        // 容器写入屏障（内联快判）
   if (!v_is_ptr(v) || !holder || !vm.gc.heap) return;
-  if (!(holder->marked & mm::OBJ_OLD) && !vm.gc.heap->major_active()) return;
+  if (!(holder->marked & mm::OBJ_OLD) && !vm.gc.heap->major_marking()) return;
   vm.gc.heap->write_barrier_value(holder, v);
 }
 // payload 字节记账（P0-2）：分配/释放点成对调用；释放按已知块大小扣减，负值夹到 0（防漂移下溢）。

@@ -175,12 +175,13 @@ static void gc_uid_insert_raw(VM& vm, GCObject* o, uint64_t uid) {
   if ((uintptr_t)e->o == GC_UID_TOMB) g.uids_tomb--;
   e->o = o;
   e->uid = uid;
+  o->flags |= mm::OBJ_FLAG_HAS_UID;
   g.uids_n++;
 }
-// 搬迁改键：把 from 的 uid 转给新地址 to（无登记则无操作，快路径只看 uids_n）
+// 搬迁改键：把 from 的 uid 转给新地址 to（无登记则无操作，快路径只看 OBJ_FLAG_HAS_UID）
 static void gc_uid_move(VM& vm, GCObject* from, GCObject* to) {
   GC& g = vm.gc;
-  if (!g.uids_n) return;
+  if (!g.uids_n || !from || !(from->flags & mm::OBJ_FLAG_HAS_UID)) return;
   bool found = false;
   GC::UidEnt* e = gc_uid_slot(vm, from, &found);
   if (!found) return;
@@ -193,7 +194,7 @@ static void gc_uid_move(VM& vm, GCObject* from, GCObject* to) {
 // 释放删除（幂等；未登记对象短路）
 static void gc_uid_erase(VM& vm, GCObject* o) {
   GC& g = vm.gc;
-  if (!g.uids_n) return;
+  if (!g.uids_n || !o || !(o->flags & mm::OBJ_FLAG_HAS_UID)) return;
   bool found = false;
   GC::UidEnt* e = gc_uid_slot(vm, o, &found);
   if (!found) return;
@@ -252,6 +253,7 @@ uint64_t gc_obj_uid(VM& vm, GCObject* o) {
   if ((uintptr_t)e->o == GC_UID_TOMB) g.uids_tomb--;
   e->o = o;
   e->uid = ++g.next_uid;
+  o->flags |= mm::OBJ_FLAG_HAS_UID;
   g.uids_n++;
   return e->uid;
 }
@@ -1255,6 +1257,7 @@ static void gc_free_lru(VM& vm, GCObject* o) {
 }
 // memoryview（本次轮）：归还基对象的导出计数。
 static void gc_free_memview(VM& vm, GCObject* o) {
+  if (vm.gc.memview_count) vm.gc.memview_count--;
   MemView* m = (MemView*)o;
   // 已显式 release 的视图在 m_mv_release 里递减过 exports 并清了 owner/data
   if (m->released || !v_is_ptr(m->owner)) return;
@@ -1271,7 +1274,7 @@ static void gc_free_memview(VM& vm, GCObject* o) {
 // 必须早于 sweep：否则视图先被释放后，free 钩子读 owner 槽可能是 from-space 地址。
 static void gc_before_sweep(void* user, bool major) {
   VM* vmp = static_cast<VM*>(user);
-  if (!vmp || !vmp->gc.heap) return;
+  if (!vmp || !vmp->gc.heap || vmp->gc.memview_count == 0) return;
   struct Ctx {
     VM* vm = nullptr;
     bool major = false;
@@ -1641,7 +1644,10 @@ static void gc_register_heap_types(VM& vm) {
     // “是否可能有子图”，给 str/bytes 等挂空 adapter 会把每个旧字符串都塞进记忆集。
     d.traverse = (g_gc_trav[t] == &gc_trav_none) ? nullptr : &gc_traverse_adapter;
     d.free_payload = &gc_free_adapter;
-    d.relocate_fixup = &gc_relocate_fixup;
+    d.relocate_fixup = (t == T_LIST || t == T_DICT || t == T_INSTANCE ||
+                        t == T_FUNCTION || t == T_BYTEARRAY)
+                           ? &gc_relocate_fixup
+                           : nullptr;
     d.flags = gc_desc_flags((TypeTag)t);
     vm.gc.heap->register_type((mm::TypeTag)t, d);
   }
@@ -1764,6 +1770,7 @@ void* gc_alloc(VM& vm, TypeTag tt, size_t size) {
     vm.gc.oom_size = size;
     pyl_throw_oom(vm, size);  // 旧契约：失败直抛预置 MemoryError（调用点不查 null）
   }
+  if (tt == T_MEMVIEW) vm.gc.memview_count++;
   return o;
 }
 

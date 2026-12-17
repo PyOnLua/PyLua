@@ -138,7 +138,9 @@ const TypeDescriptor& Heap::type_of(TypeTag tt) const noexcept {
 // 幼年子对象”过滤出集。任何老→幼写路径必须经过 write_barrier 重新入集。
 void Heap::register_remembered(GCObject* obj) noexcept {
   if (!obj || (obj->marked & OBJ_REMEMBERED)) return;
-  if (!type_of(obj->tt).traverse) return;  // str/bytes 等无 GC 子图，不入集
+  const TypeDescriptor& td = type_of(obj->tt);
+  if (!td.traverse) return;  // str/bytes 等无 GC 子图，不入集
+  if (td.flags & kTypeRetraceAtomic) return;  // 协程由 gc_rescan_coroutines_minor 统一扫描
   obj->marked |= OBJ_REMEMBERED;
   push_or_abort(remembered_, obj);
 }
@@ -601,13 +603,38 @@ void Heap::trace_remembered() {
   std::vector<GCObject*> keep;
   reserve_or_abort(keep, pending.size() + remembered_.size());
 
+  struct TraceRemCtx {
+    Heap* heap;
+    bool has_young;
+  };
+  auto visit_rem_val = [](void* p, Value* slot) noexcept {
+    if (!slot) return;
+    TraceRemCtx* ctx = static_cast<TraceRemCtx*>(p);
+    ctx->heap->mark_value(slot);
+    if (!ctx->has_young && v_is_ptr(*slot)) {
+      GCObject* child = v_ptr(*slot);
+      if (child && !hb_is_old(child)) ctx->has_young = true;
+    }
+  };
+  auto visit_rem_obj = [](void* p, GCObject** slot) noexcept {
+    if (!slot) return;
+    TraceRemCtx* ctx = static_cast<TraceRemCtx*>(p);
+    ctx->heap->mark_object_slot(slot);
+    if (!ctx->has_young && *slot && !hb_is_old(*slot)) ctx->has_young = true;
+  };
+
   for (GCObject* holder : pending) {
     if (!holder || !(holder->marked & OBJ_REMEMBERED)) continue;
-    // 精确记忆集：老对象在出生/晋升/复活/写屏障时入集；这里扫一次它的槽，
-    // 若扫完已不再持有幼年子对象（被晋升、或本来就没有），立即出集。未来再有
-    // 老→幼写会由 write_barrier 重新入集。
-    trace_object(holder);
-    if (holder_has_young_child(holder)) {
+    // 单趟精确记忆集：遍历槽位同时标/搬并检测是否仍持有幼年子对象，避免双倍遍历。
+    const TypeDescriptor& td = type_of(holder->tt);
+    if (!td.traverse) {
+      holder->marked &= static_cast<uint16_t>(~OBJ_REMEMBERED);
+      continue;
+    }
+    TraceRemCtx ctx{this, false};
+    SlotVisitor visitor{&ctx, visit_rem_val, visit_rem_obj};
+    td.traverse(*this, holder, visitor);
+    if (ctx.has_young) {
       push_or_abort(keep, holder);
     } else {
       holder->marked &= static_cast<uint16_t>(~OBJ_REMEMBERED);
@@ -805,10 +832,11 @@ void Heap::write_barrier_value(GCObject* holder, Value value) {
     }
   }
 
-  // 分代：老 holder 写入年轻 child → 记忆集。
+  // 分代：老 holder 写入年轻 child → 记忆集（kTypeRetraceAtomic 由协程重扫负责）。
   if (!holder || !hb_is_old(holder)) return;
   if (hb_is_old(child)) return;
   if (holder->marked & OBJ_REMEMBERED) return;
+  if (type_of(holder->tt).flags & kTypeRetraceAtomic) return;
   holder->marked |= OBJ_REMEMBERED;
   push_or_abort(remembered_, holder);
 }
@@ -824,6 +852,7 @@ void Heap::write_barrier_holder(GCObject* holder) {
   }
   if (!hb_is_old(holder)) return;
   if (holder->marked & OBJ_REMEMBERED) return;
+  if (type_of(holder->tt).flags & kTypeRetraceAtomic) return;
   holder->marked |= OBJ_REMEMBERED;
   push_or_abort(remembered_, holder);
 }

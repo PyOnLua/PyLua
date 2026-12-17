@@ -175,6 +175,9 @@ class Heap {
   void start_major(bool no_move = false);
   bool major_step(size_t budget_bytes);
   [[nodiscard]] bool major_active() const noexcept { return phase_ != Phase::Idle; }
+  [[nodiscard]] bool major_marking() const noexcept {
+    return phase_ == Phase::MajorPropagate || phase_ == Phase::MajorAtomic;
+  }
   [[nodiscard]] Phase phase() const noexcept { return phase_; }
   [[nodiscard]] uint8_t current_white() const noexcept { return current_white_; }
   [[nodiscard]] uint8_t mark_epoch() const noexcept { return mark_epoch_; }

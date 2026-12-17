@@ -422,9 +422,6 @@ GCObject* ImmixSpace::allocate_evac(TypeTag tt, size_t size) {
     }
     if (evac_current_->cursor + size <= evac_current_->limit) {
       GCObject* obj = allocate_in(evac_current_, tt, size);
-      if (!obj) return nullptr;
-      // 搬迁目标是存活对象；line_mark 立即标 LIVE，sweep 不再重复判断。
-      mark_lines(obj);
       return obj;
     }
     evac_current_ = nullptr;  // 满块留在 all 链，finish_collection 分类

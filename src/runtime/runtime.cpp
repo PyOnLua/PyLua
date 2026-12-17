@@ -4598,14 +4598,14 @@ void vm_destroy(VM* vm) {
     vm->main_co.base_ci.next = nullptr;
     while (c) {
       CallInfo* n = c->next;
-      free(c);
+      vm->alloc_fn(vm->alloc_ud, c, sizeof(CallInfo), 0);
       c = n;
     }
   }
   while (vm->free_cis) {
     CallInfo* c = vm->free_cis;
     vm->free_cis = c->next;
-    free(c);
+    vm->alloc_fn(vm->alloc_ud, c, sizeof(CallInfo), 0);
   }
   vm->tb.free_buf(*vm);
   free(vm);

@@ -188,15 +188,31 @@ OldSpace::OldPage* OldSpace::alloc_small_page(uint32_t cid) {
     pg->pending_free = 0;
     return pg;
   }
-  // 找到仍有未切出页的 Arena
+  // 找到仍有未切出页或已回收的空 Arena 槽
+  uint32_t empty_slot = UINT32_MAX;
   while (true) {
-    if (cur_arena_ < arenas_.size() &&
-        arenas_[cur_arena_].pages_used < kOldArenaPages)
-      break;
+    if (cur_arena_ < arenas_.size()) {
+      if (arenas_[cur_arena_].raw == nullptr) {
+        empty_slot = cur_arena_;
+        break;
+      }
+      if (arenas_[cur_arena_].pages_used < kOldArenaPages) break;
+    }
     if (cur_arena_ + 1 < arenas_.size()) {
       cur_arena_++;
       continue;
     }
+    for (uint32_t i = 0; i < arenas_.size(); ++i) {
+      if (arenas_[i].raw == nullptr || arenas_[i].pages_used < kOldArenaPages) {
+        cur_arena_ = i;
+        break;
+      }
+    }
+    if (cur_arena_ < arenas_.size() && arenas_[cur_arena_].raw == nullptr) {
+      empty_slot = cur_arena_;
+      break;
+    }
+    if (cur_arena_ < arenas_.size() && arenas_[cur_arena_].pages_used < kOldArenaPages) break;
     // 新 Arena：raw = arena_bytes + page_bytes（手动对齐到 kOldPageBytes）
     void* raw = alloc_->alloc(kOldArenaBytes + kOldPageBytes);
     if (!raw) return nullptr;
@@ -211,6 +227,13 @@ OldSpace::OldPage* OldSpace::alloc_small_page(uint32_t cid) {
     }
     cur_arena_ = static_cast<uint32_t>(arenas_.size() - 1);
     break;
+  }
+  if (empty_slot != UINT32_MAX) {
+    void* raw = alloc_->alloc(kOldArenaBytes + kOldPageBytes);
+    if (!raw) return nullptr;
+    const uintptr_t rb = reinterpret_cast<uintptr_t>(raw);
+    const uintptr_t ab = (rb + kOldPageBytes - 1u) & ~(uintptr_t(kOldPageBytes) - 1u);
+    arenas_[empty_slot] = {static_cast<uint8_t*>(raw), reinterpret_cast<uint8_t*>(ab), 0};
   }
   OldArena& ar = arenas_[cur_arena_];
   const uint32_t pi = ar.pages_used++;
@@ -599,11 +622,83 @@ void OldSpace::finish_sweep() {
         std::remove_if(pages_.begin(), pages_.end(),
                        [](OldPage* p) { return !p || p->pending_free; }),
         pages_.end());
-    for (OldPage* pg : sweep_pages_) {
+    for (OldPage*& pg : sweep_pages_) {
       if (!pg) continue;
       if (pg->pending_free == 2) {
         if (pg->raw) alloc_->free(pg->raw, pg->raw_bytes);
         delete pg;
+        pg = nullptr;
+      }
+    }
+  }
+  // 回收完全空闲的小页 Arena（至少保留 1 个活动 Arena）
+  if (arenas_.size() > 1) {
+    size_t live_arenas = 0;
+    for (const OldArena& ar : arenas_) {
+      if (ar.raw) live_arenas++;
+    }
+    if (live_arenas > 1) {
+      std::vector<uint32_t> empty_cnt(arenas_.size(), 0);
+      for (OldPage* pg : pages_) {
+        if (!pg || pg->pending_free || pg->class_id == kOldLargeClass) continue;
+        if (pg->live_count == 0 && !pg->in_free_list && !pg->in_sweep &&
+            pg->arena_idx < arenas_.size() && arenas_[pg->arena_idx].raw) {
+          empty_cnt[pg->arena_idx]++;
+        }
+      }
+      bool reclaimed = false;
+      for (size_t ai = 0; ai < arenas_.size() && live_arenas > 1; ++ai) {
+        if (!arenas_[ai].raw || arenas_[ai].pages_used != kOldArenaPages ||
+            empty_cnt[ai] != kOldArenaPages)
+          continue;
+        reclaimed = true;
+        live_arenas--;
+        for (OldPage* pg : pages_) {
+          if (!pg || pg->pending_free || pg->class_id == kOldLargeClass) continue;
+          if (pg->arena_idx == ai) {
+            pg->pending_free = 3;
+            erase_page_map(pg);
+          }
+        }
+      }
+      if (reclaimed) {
+        OldPage** fp_tail = &free_page_head_;
+        while (*fp_tail) {
+          if ((*fp_tail)->pending_free == 3) {
+            *fp_tail = (*fp_tail)->next_free;
+          } else {
+            fp_tail = &(*fp_tail)->next_free;
+          }
+        }
+        std::vector<OldPage*> to_delete;
+        for (OldPage* pg : pages_) {
+          if (pg && pg->pending_free == 3) to_delete.push_back(pg);
+        }
+        pages_.erase(
+            std::remove_if(pages_.begin(), pages_.end(),
+                           [](OldPage* p) { return !p || p->pending_free == 3; }),
+            pages_.end());
+        for (OldPage*& dead_pg : to_delete) {
+          delete dead_pg;
+          dead_pg = nullptr;
+        }
+        for (size_t ai = 0; ai < arenas_.size(); ++ai) {
+          if (!arenas_[ai].raw || arenas_[ai].pages_used != kOldArenaPages ||
+              empty_cnt[ai] != kOldArenaPages)
+            continue;
+          bool still_has_page = false;
+          for (OldPage* pg : pages_) {
+            if (pg && pg->class_id != kOldLargeClass && pg->arena_idx == ai) {
+              still_has_page = true;
+              break;
+            }
+          }
+          if (!still_has_page) {
+            alloc_->free(arenas_[ai].raw, kOldArenaBytes + kOldPageBytes);
+            arenas_[ai] = {nullptr, nullptr, 0};
+            if (cur_arena_ == ai) cur_arena_ = 0;
+          }
+        }
       }
     }
   }
