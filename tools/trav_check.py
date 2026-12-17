@@ -200,8 +200,8 @@ STORE_CALLEES = ("dict_set", "list_push", "set_add")
 
 # 函数级豁免 (函数名, 文件名) → 理由。新增必须写理由（复核用）。
 FUNC_WHITELIST = {
-    ("vm_create", "runtime.cpp"): "bootstrap 全程 gc.freeze（GC 不可达，无构造窗）",
-    ("vm_destroy", "runtime.cpp"): "关停路径：gc_free_all 前无用户代码重入",
+    ("vm_create", "rt_lifecycle.cpp"): "bootstrap 全程 gc.freeze（GC 不可达，无构造窗）",
+    ("vm_destroy", "rt_lifecycle.cpp"): "关停路径：gc_free_all 前无用户代码重入",
 }
 
 # 2026-11-25 保活表轮：同名构造函数（pyl_new_list 等）与 gc_alloc 创建即入保活表，跨重入
