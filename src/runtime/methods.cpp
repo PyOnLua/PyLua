@@ -2397,6 +2397,8 @@ static Value m_gen_throw(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 NativeFn pyl_gen_send_fn() { return &m_gen_send; }
 NativeFn pyl_gen_close_fn() { return &m_gen_close; }
 NativeFn pyl_gen_throw_fn() { return &m_gen_throw; }
+Value pyl_genexit_new(VM& vm) { return make_genexit(vm); }
+bool pyl_exc_is_genexit(VM& vm, Value exc) { return exc_is_genexit(vm, exc); }
 
 // ---- async generator 协议方法（route A：泵协程见 _prelude __agen_*_pump）----
 static Coroutine* as_asyncgen(VM& vm, Value self, const char* who) {

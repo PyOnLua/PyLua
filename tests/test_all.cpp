@@ -3790,6 +3790,125 @@ static void test_inline_coroutine_resume() {
   CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "ok"), &v));
   CHECK(v == VAL_TRUE);
   CHECK(vm.inl_call_count >= 3);  // send(41) + next(h) + yield-from 续跑等
+  uint64_t c0 = vm.inl_call_count;
+  const char* src2 =
+      "def gf():\n"
+      "    v = yield 1\n"
+      "    return v + 1\n"
+      "gfi = gf()\n"
+      "ff1 = next(gfi)\n"
+      "ff2 = gfi.send(9)\n"
+      "def gv():\n"
+      "    try:\n"
+      "        yield 1\n"
+      "    except ValueError:\n"
+      "        yield 77\n"
+      "tvi = gv()\n"
+      "next(tvi)\n"
+      "tv = tvi.throw(ValueError('e'))\n"
+      "def gdead():\n"
+      "    try:\n"
+      "        yield 1\n"
+      "    except ValueError:\n"
+      "        return\n"
+      "gdi = gdead()\n"
+      "next(gdi)\n"
+      "gdi.throw(ValueError('e'))\n"
+      "dead3 = not __co_alive(gdi)\n"
+      "def gert():\n"
+      "    yield 1\n"
+      "def cei():\n"
+      "    try:\n"
+      "        gei.throw(ValueError('inj'))\n"
+      "    except ValueError:\n"
+      "        t = sys.exc_info()[2]\n"
+      "        return ('gert' in t and 'cei' in t)\n"
+      "    return False\n"
+      "gei = gert()\n"
+      "next(gei)\n"
+      "tb2 = cei()\n"
+      "forv = []\n"
+      "def fgen():\n"
+      "    yield 4\n"
+      "    yield 5\n"
+      "for z in fgen():\n"
+      "    forv.append(z)\n"
+      "def gcl():\n"
+      "    yield 1\n"
+      "    yield 2\n"
+      "gcli = gcl()\n"
+      "next(gcli)\n"
+      "cl1 = gcli.close()\n"
+      "cl_dead = not __co_alive(gcli)\n"
+      "fin = []\n"
+      "def gfin():\n"
+      "    try:\n"
+      "        yield 1\n"
+      "    finally:\n"
+      "        fin.append(1)\n"
+      "gfini = gfin()\n"
+      "next(gfini)\n"
+      "gfini.close()\n"
+      "cl_fin = (fin == [1] and not __co_alive(gfini))\n"
+      "def gcatch():\n"
+      "    try:\n"
+      "        yield 1\n"
+      "    except GeneratorExit:\n"
+      "        return\n"
+      "gcati = gcatch()\n"
+      "next(gcati)\n"
+      "cl2 = gcati.close()\n"
+      "cl_catch = (cl2 is None and not __co_alive(gcati))\n"
+      "def gign():\n"
+      "    try:\n"
+      "        yield 1\n"
+      "    except GeneratorExit:\n"
+      "        yield 2\n"
+      "gigni = gign()\n"
+      "next(gigni)\n"
+      "cl_ign = False\n"
+      "try:\n"
+      "    gigni.close()\n"
+      "except RuntimeError as ex:\n"
+      "    cl_ign = (str(ex) == 'generator ignored GeneratorExit')\n"
+      "def gerr():\n"
+      "    try:\n"
+      "        yield 1\n"
+      "    finally:\n"
+      "        raise ValueError('clerr')\n"
+      "gerri = gerr()\n"
+      "next(gerri)\n"
+      "cl_err = False\n"
+      "try:\n"
+      "    gerri.close()\n"
+      "except ValueError as ex:\n"
+      "    cl_err = (str(ex) == 'clerr')\n"
+      "ok2 = (ff1 == 1 and ff2 == 10 and tv == 77 and dead3 and tb2 and forv == [4, 5]\n"
+      "       and cl1 is None and cl_dead and cl_fin and cl_catch and cl_ign and cl_err)\n";
+  CHECK(pyl_run_source_env(vm, src2, (uint32_t)strlen(src2), "<inflcoro2>",
+                           ::pyl::root_arg<Dict>(vm, env)) == 0);
+  env = (Dict*)v_ptr(vm.co->roots[p_env]);
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "ok2"), &v));
+  CHECK(v == VAL_TRUE);
+  CHECK(vm.inl_call_count >= c0 + 8);  // 首帧 next/send + throw 注入/恢复
+  uint64_t c1 = vm.inl_call_count;
+  const char* src3 =
+      "clean3 = []\n"
+      "def gc3():\n"
+      "    try:\n"
+      "        yield 1\n"
+      "    finally:\n"
+      "        clean3.append(1)\n"
+      "gc3i = gc3()\n"
+      "n3 = next(gc3i)\n"
+      "r3 = gc3i.close()\n"
+      "ok3 = (n3 == 1 and r3 is None and clean3 == [1] and not __co_alive(gc3i))\n";
+  CHECK(pyl_run_source_env(vm, src3, (uint32_t)strlen(src3), "<inflcoro3>",
+                           ::pyl::root_arg<Dict>(vm, env)) == 0);
+  env = (Dict*)v_ptr(vm.co->roots[p_env]);
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "ok3"), &v));
+  CHECK(v == VAL_TRUE);
+  CHECK(vm.inl_call_count >= c1 + 2);  // next 首帧 + close 注入均走内联
   gc_unpin(vm, p_env);
   vm_destroy(vmp);
   mark("[inflcoro] done\n");

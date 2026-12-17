@@ -855,7 +855,7 @@ struct ResumeFrame {
   uint32_t roots_n0;
 };
 
-// 内联 resume 边界：for/FORITER 与 CALL 边界的 send()/next()/await 消费**已启动**的纯脚本生成器时
+// 内联 resume 边界：for/FORITER 与 CALL 边界的 send()/next()/await/throw/close 消费纯脚本生成器时
 enum PyResumeKind : uint8_t {
   PY_RESUME_NONE = 0,
   PY_RESUME_SEND,
@@ -867,6 +867,8 @@ NativeFn pyl_gen_send_fn();
 NativeFn pyl_gen_close_fn();
 NativeFn pyl_gen_throw_fn();
 PyResumeKind pyl_resume_native_kind(NativeFn fn);
+Value pyl_genexit_new(VM& vm);
+bool pyl_exc_is_genexit(VM& vm, Value exc);
 
 struct InlineResume {
   InlineResume* prev;      // 外层内联（嵌套 for 消费生成器 LIFO）
