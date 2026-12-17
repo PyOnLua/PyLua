@@ -3498,6 +3498,113 @@ static void test_lazy_traceback() {
   mark("[lazy-tb] done\n");
 }
 
+// W3：Quickening 饱和计数——连续 4 次才特化；失配去优化累计 4 次后饱和永久泛型（防 ping-pong）。
+static void test_quickening_saturation() {
+  mark("[quicksat] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  Dict* env = pyl_new_dict(vm);
+  uint32_t p_env = gc_pin(vm, v_ptrv(env));
+  const char* src =
+      "def addi(a, b):\n"
+      "    return a + b\n"
+      "def iaddv(a, b):\n"
+      "    a += b\n"
+      "    return a\n";
+  CHECK(pyl_run_source_env(vm, src, (uint32_t)strlen(src), "<quicksat>",
+                           ::pyl::root_arg<Dict>(vm, env)) == 0);
+  env = (Dict*)v_ptr(vm.co->roots[p_env]);
+  Value fn_add = VAL_NONE, fn_iadd = VAL_NONE;
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "addi"), &fn_add));
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "iaddv"), &fn_iadd));
+  {
+  RootScope scope(vm);
+  auto s_add = scope.slot(fn_add), s_iadd = scope.slot(fn_iadd);
+  auto find_add = [](Proto* p) -> int {
+    for (uint32_t i = 0; i < p->ncode; i++) {
+      Op op = (Op)i_op(p->code[i]);
+      if (op == OP_ADD || op == OP_ADD_II || op == OP_ADD_FF) return (int)i;
+    }
+    return -1;
+  };
+  Proto* pa = ((Function*)v_ptr(scope.get(s_add)))->p;
+  const int ai = find_add(pa);
+  CHECK(ai >= 0);
+  auto op_idx = [](Proto* p, int idx) { return (Op)i_op(p->code[idx]); };
+  const Value vi1 = pyl_int(vm, 1), vi2 = pyl_int(vm, 2);
+  const Value vf1 = pyl_float(vm, 1.5), vf2 = pyl_float(vm, 2.5);
+  auto call2 = [&](Value f, Value a, Value b) {
+    Value args[2] = {a, b};
+    return pyl_call(vm, f, args, 2);
+  };
+  for (int i = 0; i < 3; i++) {
+    Value r = call2(scope.get(s_add), vi1, vi2);
+    CHECK(v_is_int(r) && v_int(r) == 3);
+  }
+  CHECK(op_idx(pa, ai) == OP_ADD);  // 阈值前不特化
+  {
+    Value r = call2(scope.get(s_add), vi1, vi2);
+    CHECK(v_is_int(r) && v_int(r) == 3);
+  }
+  CHECK(op_idx(pa, ai) == OP_ADD_II);
+  for (int i = 0; i < 5; i++) {
+    Value r = call2(scope.get(s_add), vf1, vf2);
+    CHECK(v_is_double(r) && v_dbl(r) == 4.0);
+  }
+  CHECK(op_idx(pa, ai) == OP_ADD_FF);
+  for (int i = 0; i < 5; i++) {
+    Value r = call2(scope.get(s_add), vi1, vi2);
+    CHECK(v_is_int(r) && v_int(r) == 3);
+  }
+  CHECK(op_idx(pa, ai) == OP_ADD_II);
+  for (int i = 0; i < 5; i++) {
+    Value r = call2(scope.get(s_add), vf1, vf2);
+    CHECK(v_is_double(r) && v_dbl(r) == 4.0);
+  }
+  CHECK(op_idx(pa, ai) == OP_ADD_FF);
+  {
+    Value r = call2(scope.get(s_add), vi1, vi2);  // 第 4 次失配 → 饱和
+    CHECK(v_is_int(r) && v_int(r) == 3);
+  }
+  CHECK(op_idx(pa, ai) == OP_ADD);
+  for (int i = 0; i < 8; i++) {
+    Value r = call2(scope.get(s_add), vi1, vi2);
+    CHECK(v_is_int(r) && v_int(r) == 3);
+  }
+  CHECK(op_idx(pa, ai) == OP_ADD);  // 饱和后不再翻转
+
+  // k 位（+= 原地）在特化/去特化/饱和过程中保留，语义正确。
+  Proto* pi = ((Function*)v_ptr(scope.get(s_iadd)))->p;
+  int ii = -1;
+  for (uint32_t i = 0; i < pi->ncode; i++) {
+    Op op = (Op)i_op(pi->code[i]);
+    if ((op == OP_ADD || op == OP_ADD_II || op == OP_ADD_FF) && i_k(pi->code[i])) {
+      ii = (int)i;
+      break;
+    }
+  }
+  CHECK(ii >= 0);
+  for (int i = 0; i < 6; i++) {
+    Value r = call2(scope.get(s_iadd), vi1, vi2);
+    CHECK(v_is_int(r) && v_int(r) == 3);
+    CHECK(i_k(pi->code[ii]) == 1);
+  }
+  for (int i = 0; i < 6; i++) {
+    Value r = call2(scope.get(s_iadd), vf1, vf2);
+    CHECK(v_is_double(r) && v_dbl(r) == 4.0);
+    CHECK(i_k(pi->code[ii]) == 1);
+  }
+  for (int i = 0; i < 8; i++) {
+    Value r = call2(scope.get(s_iadd), vi1, vi2);
+    CHECK(v_is_int(r) && v_int(r) == 3);
+    CHECK(i_k(pi->code[ii]) == 1);
+  }
+  }
+  gc_unpin(vm, p_env);
+  vm_destroy(vmp);
+  mark("[quicksat] done\n");
+}
+
 // W2b：pyl_call_status/pyl_iternext_status 不再让 pcall/iternext 内层二次 throw。
 static void test_iternext_no_double_throw() {
   mark("[iterthrow] enter\n");
@@ -7245,6 +7352,7 @@ int main(int argc, char** argv) {
     {"gc_finalizer_reentrant", test_gc_finalizer_reentrant_collect},
     {"gc_old_finalizable_list", test_gc_old_finalizable_list},
     {"lazy_traceback", test_lazy_traceback},
+    {"quickening_saturation", test_quickening_saturation},
     {"iternext_no_double_throw", test_iternext_no_double_throw},
     {"conv_vector_inline", test_conv_vector_inline},
     {"gc_sweep_barrier", test_gc_sweep_barrier},

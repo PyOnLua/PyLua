@@ -163,6 +163,56 @@ bool pyl_diag_extract_line(const char* buf, uint32_t len, uint32_t line,
   return true;
 }
 
+// 自适应特化饱和状态（Proto::quick_state 每指令 1B；热命中路径不触碰，仅慢侧调用）：
+// bits0-2 连续命中计数，bits3-5 去优化计数，bit6 饱和，bit7 最近类型（0=int/list-int,1=float）。
+// 语义：泛型连续 N 次同类型成功才特化；特化失配转泛型并累计去优化；M 次后置饱和，永久泛型。
+static constexpr uint8_t QS_HIT_MASK = 0x07u;
+static constexpr uint8_t QS_DEOPT_SHIFT = 3u;
+static constexpr uint8_t QS_DEOPT_MASK = 0x38u;
+static constexpr uint8_t QS_SAT = 0x40u;
+static constexpr uint8_t QS_KIND = 0x80u;
+static constexpr uint8_t QS_HIT_THRESHOLD = 4u;
+static constexpr uint8_t QS_DEOPT_THRESHOLD = 4u;
+static PYL_MM_NOINLINE void quicken_maybe_specialize(VM& vm, Proto* p, uint32_t pcidx,
+                                                     Instruction inst, Op spec_op, uint8_t kind) {
+  if (!p || pcidx >= p->ncode) return;
+  uint8_t* qs = p->quick_state;
+  if (!qs) {
+    qs = (uint8_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (size_t)p->ncode);
+    if (!qs) return;  // 元数据 OOM：保持泛型，下次再试
+    memset(qs, 0, (size_t)p->ncode);
+    p->quick_state = qs;
+    p->quick_cap = p->ncode;
+  } else if (pcidx >= p->quick_cap) {
+    return;
+  }
+  uint8_t st = qs[pcidx];
+  if (st & QS_SAT) return;
+  const uint8_t kbit = kind ? QS_KIND : 0u;
+  uint8_t hit = st & QS_HIT_MASK;
+  if ((st & QS_KIND) != kbit) hit = 0;  // 类型切换：重新累计连续命中
+  if (hit < QS_HIT_MASK) ++hit;
+  if (hit >= QS_HIT_THRESHOLD) {
+    p->code[pcidx] = (Instruction)((inst & ~0x7Fu) | spec_op);
+    hit = 0;  // 特化后失配回泛型需重新累计
+  }
+  qs[pcidx] = (uint8_t)((st & (QS_DEOPT_MASK | QS_SAT)) | kbit | hit);
+}
+static PYL_MM_NOINLINE void quicken_deopt(VM& vm, Proto* p, uint32_t pcidx,
+                                          Instruction inst, Op generic_op) {
+  if (p && pcidx < p->ncode)
+    p->code[pcidx] = (Instruction)((inst & ~0x7Fu) | generic_op);
+  if (!p) return;
+  uint8_t* qs = p->quick_state;
+  if (!qs || pcidx >= p->quick_cap) return;
+  uint8_t st = qs[pcidx];
+  uint8_t de = (st & QS_DEOPT_MASK) >> QS_DEOPT_SHIFT;
+  if (de < 7) ++de;
+  st = (uint8_t)((st & QS_KIND) | (de << QS_DEOPT_SHIFT));
+  if (de >= QS_DEOPT_THRESHOLD) st |= QS_SAT;
+  qs[pcidx] = st;  // hit 归零
+}
+
 // ---------------- 内联缓存（技术方案 §5.3） ----
 // IC 指令白名单：与 ics_at 的调用点一一对应（GETGLOBAL/SETGLOBAL/GETFIELD/SETFIELD/
 // GETTABLE/SETTABLE/SELF/CALL）。其余指令（MOVE/LOADI/算术/跳转…）不分配槽——
@@ -3948,7 +3998,8 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         if (idx < 0 || idx >= (int64_t)l->size)
           pyl_error(vm, EXC_INDEX, "list index out of range");
         R(i_a(inst)) = l->items[idx];
-        *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_GETTABLE_LIST_I);  // 自适应特化
+        quicken_maybe_specialize(vm, proto, (uint32_t)(pc - 1 - proto->code), inst,
+                                 OP_GETTABLE_LIST_I, 0);
         continue;  // list+int 快路径：纯寄存器/载荷读
       }
       if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
@@ -4008,7 +4059,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         R(_a) = l->items[idx];
         DISPATCH_NEXT();
       }
-      *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_GETTABLE);
+      quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_GETTABLE);
       chk_def(vm, R(i_b(inst)));
       chk_def(vm, R(i_c(inst)));
       pyl_getitem(vm, ov, kv, _a);
@@ -4026,7 +4077,8 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
           pyl_error(vm, EXC_INDEX, "list assignment index out of range");
         l->items[idx] = vv;
         gc_barrier(vm, (GCObject*)l, vv);
-        *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_SETTABLE_LIST_I);
+        quicken_maybe_specialize(vm, proto, (uint32_t)(pc - 1 - proto->code), inst,
+                                 OP_SETTABLE_LIST_I, 0);
         DISPATCH_NEXT();  // list+int 快路径：纯寄存器/载荷写
       }
       if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
@@ -4087,7 +4139,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         gc_barrier(vm, (GCObject*)l, vv);
         DISPATCH_NEXT();
       }
-      *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_SETTABLE);
+      quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_SETTABLE);
       chk_def(vm, ov);
       chk_def(vm, kv);
       pyl_setitem(vm, ov, kv, vv);
@@ -4922,10 +4974,10 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
       if (v_is_int(bv) && v_is_int(cv) && i_fits48(v_int(bv) + v_int(cv))) {
         R(_a) = v_int48(v_int(bv) + v_int(cv));
-        *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_ADD_II);  // 自适应特化（int48 快路径）
+        quicken_maybe_specialize(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_ADD_II, 0);
       } else if (v_is_double(bv) && v_is_double(cv)) {
         R(_a) = v_dblv(v_dbl(bv) + v_dbl(cv));
-        *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_ADD_FF);  // 浮点特化
+        quicken_maybe_specialize(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_ADD_FF, 1);
       } else if (i_k(inst)) pyl_arith_inplace(vm, OP_ADD, bv, cv, _a);
       else                pyl_arith(vm, OP_ADD, bv, cv, _a);
 
@@ -4934,10 +4986,10 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
       if (v_is_int(bv) && v_is_int(cv) && i_fits48(v_int(bv) - v_int(cv))) {
         R(_a) = v_int48(v_int(bv) - v_int(cv));
-        *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_SUB_II);
+        quicken_maybe_specialize(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_SUB_II, 0);
       } else if (v_is_double(bv) && v_is_double(cv)) {
         R(_a) = v_dblv(v_dbl(bv) - v_dbl(cv));
-        *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_SUB_FF);
+        quicken_maybe_specialize(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_SUB_FF, 1);
       } else if (i_k(inst)) pyl_arith_inplace(vm, OP_SUB, bv, cv, _a);
       else                pyl_arith(vm, OP_SUB, bv, cv, _a);
 
@@ -4949,11 +5001,11 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         __int128 r = (__int128)v_int(bv) * v_int(cv);  // 两 int48 积可达 ~2^94：128 位判界，界外回落
         if (r >= -(__int128)(1ll << 47) && r < (__int128)(1ll << 47)) {
           R(_a) = v_int48((int64_t)r); _fast = true;
-          *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_MUL_II);
+          quicken_maybe_specialize(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_MUL_II, 0);
         }
       } else if (v_is_double(bv) && v_is_double(cv)) {
         R(_a) = v_dblv(v_dbl(bv) * v_dbl(cv)); _fast = true;
-        *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_MUL_FF);
+        quicken_maybe_specialize(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_MUL_FF, 1);
       }
       if (!_fast) {
         if (i_k(inst)) pyl_arith_inplace(vm, OP_MUL, bv, cv, _a);
@@ -4969,7 +5021,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         int64_t r = v_int(bv) + v_int(cv);  // 两 int48 之和恒在 i64 域
         if (i_fits48(r)) { R(_a) = v_int48(r); DISPATCH_NEXT(); }  // 纯寄存器：无需重载 ci/base/proto
       }
-      *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_ADD);
+      quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_ADD);
       if (i_k(inst)) pyl_arith_inplace(vm, OP_ADD, bv, cv, _a);
       else           pyl_arith(vm, OP_ADD, bv, cv, _a);
       VM_BREAK();
@@ -4981,7 +5033,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         int64_t r = v_int(bv) - v_int(cv);
         if (i_fits48(r)) { R(_a) = v_int48(r); DISPATCH_NEXT(); }  // 纯寄存器：无需重载 ci/base/proto
       }
-      *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_SUB);
+      quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_SUB);
       if (i_k(inst)) pyl_arith_inplace(vm, OP_SUB, bv, cv, _a);
       else           pyl_arith(vm, OP_SUB, bv, cv, _a);
       VM_BREAK();
@@ -4995,7 +5047,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
           R(_a) = v_int48((int64_t)r); DISPATCH_NEXT();  // 纯寄存器
         }
       }
-      *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_MUL);
+      quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_MUL);
       if (i_k(inst)) pyl_arith_inplace(vm, OP_MUL, bv, cv, _a);
       else           pyl_arith(vm, OP_MUL, bv, cv, _a);
       VM_BREAK();
@@ -5005,7 +5057,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       uint32_t _a = i_a(inst);
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
       if (v_is_double(bv) && v_is_double(cv)) { R(_a) = v_dblv(v_dbl(bv) + v_dbl(cv)); DISPATCH_NEXT(); }
-      *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_ADD);
+      quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_ADD);
       if (i_k(inst)) pyl_arith_inplace(vm, OP_ADD, bv, cv, _a);
       else           pyl_arith(vm, OP_ADD, bv, cv, _a);
       VM_BREAK();
@@ -5014,7 +5066,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       uint32_t _a = i_a(inst);
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
       if (v_is_double(bv) && v_is_double(cv)) { R(_a) = v_dblv(v_dbl(bv) - v_dbl(cv)); DISPATCH_NEXT(); }
-      *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_SUB);
+      quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_SUB);
       if (i_k(inst)) pyl_arith_inplace(vm, OP_SUB, bv, cv, _a);
       else           pyl_arith(vm, OP_SUB, bv, cv, _a);
       VM_BREAK();
@@ -5023,7 +5075,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       uint32_t _a = i_a(inst);
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
       if (v_is_double(bv) && v_is_double(cv)) { R(_a) = v_dblv(v_dbl(bv) * v_dbl(cv)); DISPATCH_NEXT(); }
-      *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_MUL);
+      quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_MUL);
       if (i_k(inst)) pyl_arith_inplace(vm, OP_MUL, bv, cv, _a);
       else           pyl_arith(vm, OP_MUL, bv, cv, _a);
       VM_BREAK();

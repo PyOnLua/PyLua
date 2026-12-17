@@ -255,6 +255,9 @@ struct Proto {
   ProtoLocalVar* localvars; uint16_t nlocalvars;
   void* mon_data;  // 监控本地状态（runtime/monitoring.cpp；懒分配，Proto 释放时回收）
   void* arrays;    // .plc 反序列化合并数组块基址（null=codegen 逐段分配路径；单次 alloc/free）
+  // 自适应特化计数/饱和侧表（懒建；1B/指令；运行时状态不进 .plc）
+  uint8_t* quick_state;
+  uint32_t quick_cap;
 };
 enum ProtoFlags : uint32_t {
   PF_GENERATOR = 1, PF_CLASSBODY = 2, PF_VARARGS = 4,

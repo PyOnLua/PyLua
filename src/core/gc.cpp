@@ -1049,6 +1049,7 @@ static void gc_free_proto(VM& vm, GCObject* o) {  Proto* p = (Proto*)o;
     gc_pf_free(vm, p->varnames, o); gc_pf_free(vm, p->localvars, o);
   }
   gc_pf_free(vm, p->cols, o); gc_pf_free(vm, p->ics, o); gc_pf_free(vm, p->ic_map, o);
+  gc_pf_free(vm, p->quick_state, o);
   if (p->mon_data) {
     ProtoMon* pm = (ProtoMon*)p->mon_data;
     if (pm->dis) vm.alloc_fn(vm.alloc_ud, pm->dis, 0, 0);  // DISABLE 位图（懒分配的独立块）
