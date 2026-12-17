@@ -41,7 +41,7 @@ struct Coroutine {
 // RootScope：构造记 roots_n 水位，析构/异常落点截回该水位（LIFO）。
 ```
 
-- `Root<T>`/`Handle<T>`/`RootScope`/`PinGuard`/`LocalPin`/`Rooted<T>`/`IterGuard` 全部基于 `Coroutine::roots`（或线程局部 pin 链）实现精确根管理。
+- `Root<T>`/`Handle<T>`/`RootScope`/`PinGuard`/`LocalPin`/`Rooted<T>`/`IterGuard` 全部基于 `Coroutine::roots`（或线程局部 pin 链）实现精确根管理；`pyl::NoGCGuard` 在 `APICHECK` 下同步维护 `vm.no_gc_depth` 与 `mm::Heap::enter_no_gc`/`leave_no_gc`。
 - 正常出口与 C++ 异常展开均由标准 C++ RAII 自动析构恢复局部资源与根槽；`pylV_execute`/`pyl_pcall` 等落点同时按进入时的快照兜底恢复 `roots_n` 与 `local_pins`（已不再使用 `jmp_buf` / `JmpCleanup`）。
 
 ### 2.3 GC 扫描
@@ -51,7 +51,7 @@ struct Coroutine {
 1. `main_co.stack` / `main_co.roots`；
 2. `vm.co` 及 `co->prev` 链的每个协程的 `stack`/`roots`；
 3. 可达协程对象（`gc_trav_coroutine`）的 `stack`/`roots`；
-4. 全局根、open upvalue、weak/final 队列、插件 mark 钩子；
+4. 全局根、per-`Coroutine` `open_upvals`（`main_co.open_upvals` 在 `gc_mark_roots` 扫描，其余协程在 `gc_trav_coroutine` 扫描）、weak/final 队列、插件 mark 钩子；
 5. 不再扫描 keep 表。
 
 ---
@@ -62,7 +62,7 @@ struct Coroutine {
 
 - 独立指令 `OP_SAFEPOINT` 已删除（当前 `OP_COUNT` = 87）：
 GC 轮询折入解释器各重入/分配 handler 尾部的 `gc_safepoint_blocked`（`CALL`/`CALL_LIST`/`TAILCALL`/`NEWLIST`/`NEWTUPLE`/`NEWDICT`/`NEWSET`/`LIST_APPEND`/`DICT_INSERT`/`SET_INSERT`/`CLOSURE`/`CONCAT`），每实例一次。
-- **回边 poll** 是 `JMP(back)` / `FORLOOP` 的指令属性：解释器只在 `gc_due(vm)` 为真时调 `gc_safepoint`——判定用 GC 侧缓存的 `minor_threshold`/`young_trigger`（`Heap::young_used()`、增量周期、stress/OOM、终结队列、老年代软上限等），热路径不重算阈值。
+- **回边 poll** 是 `JMP(back)` / `JMPF(back)` / `JMPT(back)` / `FORLOOP` 的指令属性：解释器只在 `gc_due(vm)` 为真时调 `gc_safepoint`——判定用 GC 侧缓存的 `minor_threshold`/`young_trigger`（`Heap::young_used()`、增量周期、stress/OOM、终结队列、老年代软上限等），热路径不重算阈值。
 
 ### 3.2 解释器
 
