@@ -96,6 +96,8 @@ inline constexpr uint8_t OBJ_FLAG_HAS_UID = 0x01u;
 inline constexpr uint8_t OBJ_FLAG_OLD_FINALIZABLE = 0x02u;
 // 地址永久固定位（侧表键/C 裸指针借用的可搬对象）：minor 不搬迁，视为永久 Pinned。
 inline constexpr uint8_t OBJ_FLAG_FIXED = 0x04u;
+// 大容器已在 Heap::dirty_chunks_ 中建表（避免小对象老→幼写每次查表 erase）。
+inline constexpr uint8_t OBJ_FLAG_DIRTY_TRACKED = 0x08u;
 static_assert(sizeof(GCObject) == 16, "GCObject 头必须保持 16 B");
 static_assert(offsetof(GCObject, flags) == 13, "GCObject::flags 必须占用原填充字节");
 static_assert(offsetof(GCObject, marked) == 14, "GCObject::marked 偏移不得改变");

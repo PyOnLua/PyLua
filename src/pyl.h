@@ -825,6 +825,7 @@ struct GC {
   uint16_t exec_depth;           // pylV_execute 嵌套深度（>1 禁搬）
   uint16_t move_freeze;          // MoveFreeze：本轮 minor 只回收不搬迁
   uint32_t weak_drain_depth;     // 弱引用回调 drain 嵌套深度（防重入打穿 C 栈）
+  uint32_t major_poll_tick;      // 增量 major 无分配空转时的降频计数
   GCObject** memviews;           // 活跃非移动 T_MEMVIEW 列表（O(k) before_sweep）
   uint32_t memviews_n, memviews_cap;
   size_t major_trigger_bytes;    // 预计算的 major 增长触发总字节（cur >= major_trigger_bytes）
@@ -1104,12 +1105,18 @@ inline bool gc_is_young_object(VM& vm, GCObject* o) {
 }
 inline void gc_barrier(VM& vm, GCObject* holder, Value v) {        // 容器写入屏障（内联快判）
   if (!v_is_ptr(v) || !holder || !vm.gc.heap) return;
-  if (!(holder->marked & mm::OBJ_OLD) && !vm.gc.heap->major_marking()) return;
+  GCObject* child = v_ptr(v);
+  if (!child) return;
+  const bool marking = vm.gc.heap->major_marking();
+  if (!marking && (!(holder->marked & mm::OBJ_OLD) || (child->marked & mm::OBJ_OLD))) return;
   vm.gc.heap->write_barrier_value(holder, v);
 }
 inline void gc_barrier_chunk(VM& vm, GCObject* holder, uint32_t chunk, Value v) {
   if (!v_is_ptr(v) || !holder || !vm.gc.heap) return;
-  if (!(holder->marked & mm::OBJ_OLD) && !vm.gc.heap->major_marking()) return;
+  GCObject* child = v_ptr(v);
+  if (!child) return;
+  const bool marking = vm.gc.heap->major_marking();
+  if (!marking && (!(holder->marked & mm::OBJ_OLD) || (child->marked & mm::OBJ_OLD))) return;
   vm.gc.heap->write_barrier_dirty_chunk(holder, chunk, v);
 }
 // 整容器结构变更（重排/移位/批量复制）后调用：大容器全块标脏并记入记忆集。
@@ -1138,7 +1145,12 @@ inline bool gc_due(VM& vm) {
   if (g.heap ? g.heap->peek_interrupt() : mm::InterruptSource::peek()) return true;
   if (g.freeze || g.user_pause || !g.heap) return false;
   mm::Heap& h = *g.heap;
-  if (h.major_active()) return true;
+  if (h.major_active()) {
+    if (h.step_debt() > 0 || (++g.major_poll_tick & 63u) == 0) return true;
+    const size_t yu_m = h.young_used();
+    if (yu_m > g.minor_threshold || (g.young_trigger && yu_m >= g.young_trigger)) return true;
+    return false;
+  }
   const size_t yu = h.young_used();
   if (yu > g.minor_threshold) return true;
   if (g.young_trigger && yu >= g.young_trigger) return true;
@@ -2192,8 +2204,9 @@ struct CallDepthGuard {
 struct ReentryGuard {
   VM& vm;
   bool armed;
-  ReentryGuard(VM& vm_, const char* site) : vm(vm_), armed(false) {
-    if (vm.reentry_depth >= PYL_MAX_REENTRY_DEPTH || pyl_c_stack_over_budget(vm))
+  ReentryGuard(VM& vm_, const char* site, bool check_c_stack = true) : vm(vm_), armed(false) {
+    if (vm.reentry_depth >= PYL_MAX_REENTRY_DEPTH ||
+        (check_c_stack && pyl_c_stack_over_budget(vm)))
       pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded in reentry (%s)", site);
     vm.reentry_depth++;
     armed = true;

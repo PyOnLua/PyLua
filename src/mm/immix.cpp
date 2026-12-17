@@ -235,6 +235,7 @@ void ImmixSpace::destroy() {
   recyclable_head_ = nullptr;
   evac_free_head_ = nullptr;
   current_ = nullptr;
+  overflow_ = nullptr;
   evac_current_ = nullptr;
   block_count_ = 0;
   max_blocks_ = 0;
@@ -423,9 +424,11 @@ GCObject* ImmixSpace::allocate_in(ImmixBlock* b, TypeTag tt, size_t size) {
   obj->tt = tt;
   obj->marked = kAgeNew;
 
-  // mutator 分配同样要把占用 Line 标 LIVE：否则 bump 洞耗尽后 find_hole 会把
-  // 这些 Line 当 FREE 再分配一次，原地覆盖存活对象（洞边界必须真实）。
-  mark_lines(obj);
+  // 已知所属块与偏移，直接标 LIVE 行，免去 mark_lines() 的两次 BlockArena 查表。
+  const uint32_t first_line = off / static_cast<uint32_t>(kLineBytes);
+  const uint32_t last_line =
+      (off + static_cast<uint32_t>(size) - 1u) / static_cast<uint32_t>(kLineBytes);
+  for (uint32_t l = first_line; l <= last_line; ++l) b->line_mark[l] = kLineLive;
 
   used_bytes_ += size;
   return obj;
@@ -472,6 +475,31 @@ GCObject* ImmixSpace::allocate(TypeTag tt, size_t size) {
         current_->limit = (start + run) * static_cast<uint32_t>(kLineBytes);
         current_->search_line = start + run;
         continue;
+      }
+    }
+
+    // 中等/大对象（>= 1 KiB）在当前块放不下时改走 overflow_ 块，避免过早报废 current_ 里的剩余小洞。
+    if (need_lines >= 8 && current_->search_line < kLinesPerBlock) {
+      for (;;) {
+        if (!overflow_) {
+          overflow_ = acquire_block();
+          if (!overflow_) break;
+        }
+        if (overflow_->cursor + size <= overflow_->limit) {
+          return allocate_in(overflow_, tt, size);
+        }
+        const uint32_t oline = overflow_->cursor / static_cast<uint32_t>(kLineBytes);
+        if (oline > overflow_->search_line) overflow_->search_line = oline;
+        uint32_t ostart = 0, orun = 0;
+        if (find_hole(overflow_, need_lines, &ostart, &orun)) {
+          overflow_->cursor = ostart * static_cast<uint32_t>(kLineBytes);
+          overflow_->limit = (ostart + orun) * static_cast<uint32_t>(kLineBytes);
+          overflow_->search_line = ostart + orun;
+          continue;
+        }
+        overflow_->flags = kBlockFull;
+        overflow_->list_next = nullptr;
+        overflow_ = nullptr;
       }
     }
 
@@ -572,6 +600,7 @@ void ImmixSpace::begin_collection() {
   live_bytes_ = 0;
   pinned_objects_ = 0;
   current_ = nullptr;
+  overflow_ = nullptr;
   evac_current_ = nullptr;
   collecting_ = true;
 
@@ -652,9 +681,13 @@ void ImmixSpace::sweep(Heap& heap) {
         }
 
         if (hb_color(obj) != OBJ_BLACK) {
-          // 真死对象：释放外置载荷。
+          // 真死对象：仅在有外置载荷、内部指针侧表（如 Str）或 uid 侧表登记时调用 free_payload。
           const TypeDescriptor& td = types[obj->tt < kTypeCount ? obj->tt : 0];
-          if (td.free_payload) td.free_payload(heap, obj);
+          if (td.free_payload &&
+              ((td.flags & (kTypeHasPayload | kTypeHasInteriorPointers)) ||
+               (obj->flags & OBJ_FLAG_HAS_UID))) {
+            td.free_payload(heap, obj);
+          }
           block_clear_alloc_bit(b, off);
           if (used_bytes_ >= obj->size) used_bytes_ -= obj->size;
           continue;
@@ -701,6 +734,7 @@ void ImmixSpace::sweep(Heap& heap) {
 
 void ImmixSpace::finish_collection() {
   current_ = nullptr;
+  overflow_ = nullptr;
   evac_current_ = nullptr;
   evac_free_head_ = nullptr;
   collecting_ = false;

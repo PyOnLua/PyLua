@@ -157,9 +157,11 @@ void Heap::dirty_mark_all(GCObject* obj) {
     bits.assign(words, ~uint64_t{0});
     const uint32_t rem = chunks & 63u;
     if (rem) bits[words - 1] = (uint64_t{1} << rem) - 1u;
+    obj->flags |= OBJ_FLAG_DIRTY_TRACKED;
   } catch (...) {
     // 脏块元数据 OOM：擦除条目，trace_remembered 自动回退全表扫描（不 abort 宿主）。
     dirty_chunks_.erase(obj);
+    obj->flags &= static_cast<uint8_t>(~OBJ_FLAG_DIRTY_TRACKED);
   }
 }
 
@@ -181,6 +183,7 @@ void Heap::dirty_mark_chunk(GCObject* obj, uint32_t chunk) {
     if (chunk < chunks) bits[chunk >> 6] |= (uint64_t{1} << (chunk & 63u));
   } catch (...) {
     dirty_chunks_.erase(it);
+    obj->flags &= static_cast<uint8_t>(~OBJ_FLAG_DIRTY_TRACKED);
   }
 }
 
@@ -742,6 +745,7 @@ void Heap::trace_remembered() {
         // 容器已缩到阈值以下（或清空）：撤掉脏块表，退回全量 traverse（不能直接清 remembered，
         // 小容器里仍可能持有幼年子对象）。
         dirty_chunks_.erase(dit);
+        holder->flags &= static_cast<uint8_t>(~OBJ_FLAG_DIRTY_TRACKED);
       } else {
         std::vector<uint64_t>& bits = dit->second;
         const size_t need = (chunks + 63u) / 64u;
@@ -1008,8 +1012,9 @@ void Heap::write_barrier_impl(GCObject* holder, Value value, int64_t chunk) {
   if (dirty_eligible(holder)) {
     if (chunk < 0) dirty_mark_all(holder);  // 无槽位信息：保守全容器标脏
     else dirty_mark_chunk(holder, (uint32_t)chunk);
-  } else {
+  } else if (holder->flags & OBJ_FLAG_DIRTY_TRACKED) {
     dirty_chunks_.erase(holder);
+    holder->flags &= static_cast<uint8_t>(~OBJ_FLAG_DIRTY_TRACKED);
   }
 }
 
@@ -1036,7 +1041,10 @@ void Heap::write_barrier_holder(GCObject* holder) {
     }
   }
   if (dirty_eligible(holder)) dirty_mark_all(holder);
-  else dirty_chunks_.erase(holder);
+  else if (holder->flags & OBJ_FLAG_DIRTY_TRACKED) {
+    dirty_chunks_.erase(holder);
+    holder->flags &= static_cast<uint8_t>(~OBJ_FLAG_DIRTY_TRACKED);
+  }
 }
 
 // ===========================================================================

@@ -1949,7 +1949,6 @@ void gc_minor(VM& vm) {
   }
   gc_update_thresholds(vm);
   gc_drain_weak_callbacks(vm);
-  gc_pool_sweep(vm);
 #ifdef PYLUA_APICHECK
   pyl_str_pos_check(vm);
 #endif

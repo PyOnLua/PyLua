@@ -202,6 +202,7 @@ class ImmixSpace {
   ImmixBlock* recyclable_head_ = nullptr;
   ImmixBlock* evac_free_head_ = nullptr;  // GC 期间可用于搬迁的空块
   ImmixBlock* current_ = nullptr;
+  ImmixBlock* overflow_ = nullptr;
   ImmixBlock* evac_current_ = nullptr;
   uint32_t block_count_ = 0;
   uint32_t max_blocks_ = 0;
