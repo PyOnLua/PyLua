@@ -763,7 +763,6 @@ struct Codegen {
         // 右嵌套 a+(b+c) 不展平（回退/异常语义随结合方向变化）。≥3 个操作数才有收益。
         if (e->op == P_PLUS && fs->nregs < 250) {
           std::vector<Node*> rev;
-          CxxGuard<std::vector<Node*>> grev(vm, &rev);
           Node* cur = e;
           while (cur->kind == NK_BinOp && cur->op == P_PLUS && cur->a && cur->b) {
             rev.push_back(cur->b);
@@ -846,7 +845,6 @@ struct Codegen {
         }
         int dst = fs->reg();
         std::vector<uint32_t> false_js;
-        CxxGuard<std::vector<uint32_t>> gfalse(vm, &false_js);  // OOM 异常路径析构保护（审计-11 H14c）
         for (size_t i = 0; i < e->ops.size(); i++) {
           int right = exp(fs, e->kids[i]);
           if (err.msg.size()) return 0;
@@ -1637,21 +1635,17 @@ struct Codegen {
   Node* parse_subexpr(const std::string& src, uint32_t line) {
     size_t b = src.find_first_not_of(" \t\r\n");
     std::string body = b == std::string::npos ? std::string() : src.substr(b);
-    CxxGuard<std::string> gbody(vm, &body);
     while (!body.empty() && (body.back() == ' ' || body.back() == '\t' || body.back() == '\r' || body.back() == '\n'))
       body.pop_back();
     Lexer lex(vm, body.data(), (uint32_t)body.size(), chunkname);
-    CxxGuard<Lexer> glex(vm, &lex);
     lex.line = line ? line : 1;  // 子表达式行号继承 f-string 所在行（否则诊断掉到 line 1）
     std::vector<Token> toks = lex.run();
-    CxxGuard<std::vector<Token>> gtoks(vm, &toks);
     if (lex.err.msg.size()) {
       err = {line, "invalid f-string expression: " + lex.err.msg};
       return nullptr;
     }
     // 每编译单元独立 arena：析构即释放 f-string 子表达式的 Node 块（旧版 static thread_local 无界泄漏）
     Parser ps(vm, std::move(toks), sub_arena, chunkname);
-    CxxGuard<Parser> gps(vm, &ps);
     Node* n = ps.parse_exprlist();  // f"{1, 2}" 允许顶层元组表达式
     if (ps.err.msg.size()) {
       err = {line, "invalid f-string expression: " + ps.err.msg};
@@ -1686,7 +1680,6 @@ struct Codegen {
     };
     int cnt = 0;
     std::string lit;
-    CxxGuard<std::string> glit(vm, &lit);
     auto flush = [&]() {
       if (lit.empty()) return;
       if (start + cnt >= 250) { *fs->err = {line, "format spec too complex"}; lit.clear(); return; }
@@ -1705,7 +1698,6 @@ struct Codegen {
         if (err.msg.size()) return 0;
         size_t j = i + 1;
         std::string expr;
-        CxxGuard<std::string> gexpr(vm, &expr);
         int depth = 0;
         char quote = 0;
         bool esc = false;
@@ -1755,7 +1747,6 @@ struct Codegen {
           j += 2;
         }
         std::string nested;
-        CxxGuard<std::string> gnested(vm, &nested);
         bool has_colon = false;
         if (j < spec.size() && spec[j] == ':') {
           has_colon = true;
@@ -2100,8 +2091,6 @@ struct Codegen {
     {
       std::vector<Str*> vnames;
       std::vector<ProtoLocalVar> lvs;
-      CxxGuard<std::vector<Str*>> gvn(vm, &vnames);   // OOM 异常路径析构保护（审计-11 H14c）
-      CxxGuard<std::vector<ProtoLocalVar>> glv(vm, &lvs);
       auto add_local = [&](const LocalVar& lv) {
         if (!lv.name || lv.name->len == 0 || lv.name->data[0] == '@') return;
         uint32_t vi = 0xFFFFFFFFu;
@@ -2172,7 +2161,6 @@ struct Codegen {
   // 默认值 thunk：默认表达式编译为闭包
   int gen_dflt_thunk(FnState* fs, Node* body, const std::vector<Str*>& prefix, bool ann_thunk = false) {
     FnState child(fs->vm);
-    CxxGuard<FnState> gfn(fs->vm, &child);
     child.prev = fs;
     child.err = &err;
     child.chunkname = fs->chunkname;
@@ -2408,7 +2396,6 @@ struct Codegen {
   // 带类型参数的 def / class（def f[T](…) / class C[T]:）
   int gen_with_tparams(FnState* fs, Node* e, bool bind_name) {
     FnState w(fs->vm);
-    CxxGuard<FnState> gfw(fs->vm, &w);
     if (!gen_tp_scope(fs, e, w)) return 0;
     int v = e->kind == NK_Def ? gen_def(&w, e, false) : gen_class(&w, e, false);
     if (err.msg.size()) return 0;
@@ -2444,7 +2431,6 @@ struct Codegen {
       return f;
     }
     FnState w(fs->vm);
-    CxxGuard<FnState> gfw(fs->vm, &w);
     if (!gen_tp_scope(fs, n, w)) return 0;
     int f = w.reg();
     w.emit(mk_iABx(OP_GETGLOBAL, f, w.kstr(w.intern_c("__type_alias__"))));
@@ -2465,7 +2451,6 @@ struct Codegen {
     Node* vararg = nullptr, * kwarg = nullptr;
     int npos = 0;
     std::vector<Node*> kwonlys;  // 仅关键字形参（帧布局：pos → *args → **kw → kwonly）
-    CxxGuard<std::vector<Node*>> gkwonly(vm, &kwonlys);  // OOM 异常路径析构保护（审计-11 H14c）
     for (int i = 0; i < nparams_total; i++) {
       Node* pa = e->kids[i];
       if (pa->star) vararg = pa;
@@ -2478,7 +2463,6 @@ struct Codegen {
       *fs->err = {e->line, "too many parameters"}; return 0;
     }
     FnState child(fs->vm);
-    CxxGuard<FnState> gfn(fs->vm, &child);
     child.prev = fs;
     child.err = &err;
     child.chunkname = fs->chunkname;
@@ -2501,15 +2485,10 @@ struct Codegen {
     std::set<Str*> bound, gdecl, nldecl;
     std::vector<Str*> order;
     // OOM 异常路径的局部容器析构由栈展开执行，CxxGuard 仅做幂等兜底（审计-11 H14c）
-    CxxGuard<std::set<Str*>> gbound(vm, &bound);
-    CxxGuard<std::set<Str*>> ggdecl(vm, &gdecl);
-    CxxGuard<std::set<Str*>> gnldecl(vm, &nldecl);
-    CxxGuard<std::vector<Str*>> gorder(vm, &order);
     for (int i = nparams_total; i < (int)e->kids.size(); i++)
       collect_bound(e->kids[i], bound, gdecl, nldecl, order);
 
     std::vector<Str*> param_names;
-    CxxGuard<std::vector<Str*>> gpnames(vm, &param_names);
     for (int i = 0; i < nparams_total; i++) {
       Node* pa = e->kids[i];
       if (!pa->star && !pa->dstar && pa->op != 1) {
@@ -2519,7 +2498,6 @@ struct Codegen {
       }
     }
     std::vector<Str*> kwonly_names;
-    CxxGuard<std::vector<Str*>> gkwnames(vm, &kwonly_names);  // OOM 异常路径析构保护（审计-11 H14c）
     if (vararg) {
       child.locals.push_back({vararg->str, (uint8_t)child.locals.size(), false});
       bound.erase(vararg->str);
@@ -2629,7 +2607,6 @@ struct Codegen {
         if (pa->op == 1) break;
         if (pa->b) {
           std::vector<Str*> prefix(param_names.begin(), param_names.begin() + i);
-          CxxGuard<std::vector<Str*>> gprefix(vm, &prefix);  // gen_dflt_value 可 OOM 异常（审计-11 H14c）
           int r = gen_dflt_value(fs, pa->b, prefix);
           if (err.msg.size()) return 0;
           fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));
@@ -2693,7 +2670,6 @@ struct Codegen {
     if (!e->tparams.empty() && !fs->tp_wrapper) return gen_with_tparams(fs, e, bind_name);  // class C[T]
     // 类体 proto
     FnState child(fs->vm);
-    CxxGuard<FnState> gfn(fs->vm, &child);
     child.prev = fs;
     child.err = &err;
     child.chunkname = fs->chunkname;
@@ -2969,15 +2945,10 @@ struct Codegen {
     std::set<Str*> seen_targets;
     std::vector<Str*> ungdecl;  // 临时摘除 global_decl 的目标名（循环后恢复全局性）
     // OOM 异常路径的局部容器析构由栈展开执行，CxxGuard 仅做幂等兜底（审计-11 H14c）
-    CxxGuard<std::vector<Node*>> gtargets(vm, &targets);
-    CxxGuard<std::set<Str*>> gseen(vm, &seen_targets);
-    CxxGuard<std::vector<Str*>> gung(vm, &ungdecl);
     size_t locals_base = fs->locals.size();
     int first_target_reg = fs->nregs;
     std::set<Str*> b1;
     std::vector<Str*> o1;
-    CxxGuard<std::set<Str*>> gb1(vm, &b1);
-    CxxGuard<std::vector<Str*>> go1(vm, &o1);
     for (Node* t : targets) {
       o1.clear();
       b1.clear();
@@ -3040,7 +3011,6 @@ struct Codegen {
     char nm[32];
     snprintf(nm, sizeof(nm), "<compr%d>", compr_counter++);
     FnState child(fs->vm);
-    CxxGuard<FnState> gfn(fs->vm, &child);
     child.prev = fs;
     child.err = &err;
     child.chunkname = fs->chunkname;
@@ -3053,16 +3023,12 @@ struct Codegen {
     child.locals.push_back({p0, 0, false});
     child.locals.push_back({fs->intern_c("@acc"), 1, false});
     std::vector<Node*> targets;
-    CxxGuard<std::vector<Node*>> gtargets2(vm, &targets);  // OOM 异常路径析构保护（审计-11 H14c）
     for (Node* cl : e->kids)
       if (cl->kind == NK_CompFor) collect_targets(cl->a, targets);
     std::set<Str*> seen_t;
-    CxxGuard<std::set<Str*>> gseent(vm, &seen_t);
     for (Node* t : targets) {
       std::set<Str*> b1;
       std::vector<Str*> o1;
-      CxxGuard<std::set<Str*>> gb12(vm, &b1);
-      CxxGuard<std::vector<Str*>> go12(vm, &o1);
       bind_name_into(t, b1, o1);  // 目标名直接收集（collect_bound 不处理表达式节点）
       for (Str* s : o1) {
         if (!seen_t.insert(s).second) continue;
@@ -4403,11 +4369,9 @@ struct Codegen {
     exp_to(fs, n->a, vreg);
     if (err.msg.size()) return;
     std::vector<uint32_t> exits;
-    CxxGuard<std::vector<uint32_t>> gexits(vm, &exits);  // OOM 异常路径析构保护（审计-11 H14c）
     for (size_t ci = 0; ci < n->kids.size(); ci++) {
       Node* cs = n->kids[ci];
       std::vector<uint32_t> fails;
-      CxxGuard<std::vector<uint32_t>> gfails(vm, &fails);
       gen_pattern(fs, cs->a, vreg, &fails);
       if (err.msg.size()) return;
       if (cs->b) {  // 守卫：失败 → 下一 case
@@ -4634,7 +4598,6 @@ struct Codegen {
   // ============ 顶层 ============
   Proto* compile_toplevel(Node* mod, const char* modname) {
     FnState fs(vm);
-    CxxGuard<FnState> gfs(vm, &fs);
     fs.err = &err;
     fs.chunkname = chunkname;
     fs.source = pyl_str_c(vm, chunkname);

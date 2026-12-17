@@ -1894,16 +1894,8 @@ void stack_shrink_memory(VM& vm, Coroutine* co);
 // 预留虚拟地址栈（item 6）：os_out=1 时栈永不搬移（grow=commit）；失败返回 nullptr 由调用方回退 alloc_fn。
 Value* stack_reserve(VM& vm, uint32_t want, uint32_t* size_out, uint8_t* os_out);
 void   stack_release(VM& vm, Value* p, uint32_t size, uint8_t os);
-// CxxGuard：C++ 异常展开已确定性析构栈上局部对象（容器/句柄/RawBufOwner 等），
-// 历史清理链登记已彻底退役。保留同名空类型以兼容既有调用点（零开销）。
-template <typename T>
-struct CxxGuard {
-  CxxGuard(VM&, T*) {}
-  CxxGuard(const CxxGuard&) = delete;
-  CxxGuard& operator=(const CxxGuard&) = delete;
-};
 // 裸 malloc/calloc 缓冲属主（pyl_read_file / pyl_zip_read_entry / pyl_zip_extract 等的返回值）：
-// 配 CxxGuard<RawBufOwner> 使用；正常出口必须先 free 再置空 p，否则清理链二次释放。
+// 依赖标准 C++ RAII（~RawBufOwner()）在异常展开/作用域退出时确定性释放；正常出口必须先 free 再置空 p。
 struct RawBufOwner {
   char* p = nullptr;
   ~RawBufOwner() { free(p); }

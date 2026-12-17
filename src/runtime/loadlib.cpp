@@ -119,7 +119,6 @@ Native* make_ext_native(VM& vm, void* fn, void* user, const char* name) {
   if (!e) pyl_error(vm, EXC_RUNTIME, "loadlib: out of memory");
   RawBufOwner eowner;  // 下方 gc_alloc/pyl_str_c 可 OOM 长跳：盒须有属主
   eowner.p = (char*)e;
-  CxxGuard<RawBufOwner> geowner(vm, &eowner);
   e->fn = fn;
   e->user = user;
   // 先清字段（gc_alloc 不清零）；到挂根之间只有分配——不是 GC 点，无需挂根
@@ -554,7 +553,6 @@ static pyl_value x_new_tuple(pyl_vm* v, const pyl_value* items, uint32_t n) {
   }
   try {
     std::vector<Value> vals(n ? n : 1);
-    CxxGuard<std::vector<Value>> gvals(vm, &vals);
     for (uint32_t i = 0; i < n; i++) {
       vals[i] = hval(vm, items[i]);
       if (vm.err_pending) throw PylThrown{};  // M36：陈旧句柄不得构造含 None 的元组
@@ -1179,7 +1177,6 @@ static pyl_value x_pcall(pyl_vm* v, pyl_value fn, const pyl_value* args, int n,
   ExtSelfGuard esg(vm);
   try {
     std::vector<Value> av((size_t)n);
-    CxxGuard<std::vector<Value>> gav(vm, &av);
     for (int i = 0; i < n; i++) av[(size_t)i] = hval(vm, args[i]);
     Value f = hval(vm, fn);
     if (vm.err_pending) {

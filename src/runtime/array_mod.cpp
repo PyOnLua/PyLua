@@ -417,7 +417,6 @@ static Value m_arr_itemsize(VM& vm, uint32_t args_base, int nargs, Handle<Dict>)
 Str* arr_repr(VM& vm, Handle<Array> ha) {
   Rooted<Array*> a(vm, ha.value());
   std::string s = "array('";
-  CxxGuard<std::string> gs(vm, &s);  // 元素 __repr__ 可重入/抛错；累积串可达 MB 级
   s.push_back(k_tcs[a->tc].code);
   if (a->size == 0) {
     s += "')";  // 空数组无列表部（CPython：repr(array('d')) == "array('d')"）

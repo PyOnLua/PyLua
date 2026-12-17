@@ -1013,7 +1013,6 @@ struct ShallowProbe {
 };
 static void shallow_guard_chain(VM& vm, int depth) {
   ShallowProbe p;
-  CxxGuard<ShallowProbe> g(vm, &p);
   if (depth > 0) shallow_guard_chain(vm, depth - 1);
   else pyl_error(vm, EXC_RUNTIME, "shallow-guard boom");
 }

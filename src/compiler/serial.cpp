@@ -458,7 +458,6 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
     uint32_t bi_n;
   };
   std::vector<KEnt> ks(nk);
-  CxxGuard<std::vector<KEnt>> gks(vm, &ks);
   for (uint32_t i = 0; i < nk && !r.bad; i++) {
     ks[i].tag = r.r8();
     if (ks[i].tag == 1 || ks[i].tag == 2 || ks[i].tag == 5) ks[i].u = r.r64();
@@ -498,7 +497,6 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   if (r.bad || nprotos > 0xFFFF || nprotos > r.rem()) return nullptr;
   if (!r.charge((uint64_t)nprotos * 256)) return nullptr;  // Proto 结构 + 数组项
   std::vector<Proto*> children;
-  CxxGuard<std::vector<Proto*>> gchildren(vm, &children);
   for (uint32_t i = 0; i < nprotos && !r.bad; i++) {
     Proto* c = deser_proto(vm, r, depth + 1);
     if (!c) return nullptr;
@@ -510,7 +508,6 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   if (!r.charge((uint64_t)nup * 16)) return nullptr;
   struct UEnt { Str* name; uint8_t instack, idx; };
   std::vector<UEnt> us(nup);
-  CxxGuard<std::vector<UEnt>> gus(vm, &us);
   for (uint32_t i = 0; i < nup && !r.bad; i++) {
     us[i].name = rstr_opt(vm, r);
     if (r.bad) break;
@@ -522,7 +519,6 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   if (r.bad || npn > 255 || npn > r.rem()) return nullptr;
   if (!r.charge((uint64_t)npn * 8)) return nullptr;
   std::vector<Str*> pns(npn, nullptr);
-  CxxGuard<std::vector<Str*>> gpns(vm, &pns);
   for (uint32_t i = 0; i < npn && !r.bad; i++) {
     pns[i] = rstr_opt(vm, r);
     if (r.bad) break;
@@ -532,7 +528,6 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   if (r.bad || ntry > 0xFFFF || (size_t)ntry * 13 > r.rem()) return nullptr;
   if (!r.charge((uint64_t)ntry * 16)) return nullptr;
   std::vector<TryBlock> tbs(ntry);
-  CxxGuard<std::vector<TryBlock>> gtbs(vm, &tbs);
   for (uint32_t i = 0; i < ntry && !r.bad; i++) {
     tbs[i].start = r.r32();
     tbs[i].end = r.r32();
@@ -547,7 +542,6 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   uint32_t flags = r.r32();
   uint32_t nkwo = 0;
   std::vector<Str*> kwos;
-  CxxGuard<std::vector<Str*>> gkwos(vm, &kwos);
   if (!r.bad) {  // 仅关键字形参名
     nkwo = r.r32();
     if (r.bad || nkwo > 250 || nkwo > r.rem()) return nullptr;
@@ -571,9 +565,7 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   }
   // 局部变量调试信息（唯一名表 + 区间条目）
   std::vector<Str*> vns;
-  CxxGuard<std::vector<Str*>> gvns(vm, &vns);
   std::vector<ProtoLocalVar> lvs;
-  CxxGuard<std::vector<ProtoLocalVar>> glvs(vm, &lvs);
   uint32_t nvn = 0, nlv = 0;
   if (!r.bad) {
     nvn = r.r32();

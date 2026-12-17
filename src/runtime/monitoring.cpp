@@ -517,7 +517,6 @@ static bool mon_dispatch(VM& vm, MonEvent ev, Proto* p, CallInfo* ci,
     }
     if (!code_ready) {
       MonMaskGuard mg{m, 0x80000000u};
-      CxxGuard<MonMaskGuard> gmg(vm, &mg);
       m->in_cb_mask |= 0x80000000u;
       codev = mon_code_for(vm, p);
       code_ready = true;
@@ -529,7 +528,6 @@ static bool mon_dispatch(VM& vm, MonEvent ev, Proto* p, CallInfo* ci,
       Value fv = VAL_NONE;
       {
         MonMaskGuard mg{m, 0x80000000u};
-        CxxGuard<MonMaskGuard> gmg(vm, &mg);
         m->in_cb_mask |= 0x80000000u;
         fv = mon_frame_for(vm, ci);
       }
@@ -571,7 +569,6 @@ static bool mon_dispatch(VM& vm, MonEvent ev, Proto* p, CallInfo* ci,
       int rc = 0;
       {
         MonMaskGuard mg{m, 0x80000000u | (1u << t)};
-        CxxGuard<MonMaskGuard> gmg(vm, &mg);
         m->in_cb_mask |= 0x80000000u | (1u << t);
         rc = pyl_pcall(vm, fn, args, n, &out);
       }
@@ -590,7 +587,6 @@ static bool mon_dispatch(VM& vm, MonEvent ev, Proto* p, CallInfo* ci,
       Value fv = VAL_NONE;
       {
         MonMaskGuard mg{m, 0x80000000u};
-        CxxGuard<MonMaskGuard> gmg(vm, &mg);
         m->in_cb_mask |= 0x80000000u;
         fv = mon_frame_for(vm, ci);
       }
@@ -623,7 +619,6 @@ static bool mon_dispatch(VM& vm, MonEvent ev, Proto* p, CallInfo* ci,
       int rc = 0;
       {
         MonMaskGuard mg{m, 0x80000000u | (1u << t)};
-        CxxGuard<MonMaskGuard> gmg(vm, &mg);
         m->in_cb_mask |= 0x80000000u | (1u << t);
         rc = pyl_pcall(vm, m->profile_cb, args, n, &out);
       }
@@ -643,7 +638,6 @@ static bool mon_dispatch(VM& vm, MonEvent ev, Proto* p, CallInfo* ci,
     int rc = 0;
     {
       MonMaskGuard mg{m, 0x80000000u | (1u << t)};
-      CxxGuard<MonMaskGuard> gmg(vm, &mg);
       m->in_cb_mask |= 0x80000000u | (1u << t);
       rc = pyl_pcall(vm, m->cbs[t][ev], args, n, &out);
     }

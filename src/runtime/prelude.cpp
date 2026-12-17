@@ -80,14 +80,11 @@ static void stdlib_roots(VM& vm, std::vector<std::string>& roots) {
 static Proto* probe_stdlib_file(VM& vm, const char* stem, const char* chunk, const char* modname,
                                 std::string* file) {
   std::vector<std::string> roots;
-  CxxGuard<std::vector<std::string>> groots(vm, &roots);  // 下方编译/反序列化可抛异常
   stdlib_roots(vm, roots);
   RawBufOwner bo;
-  CxxGuard<RawBufOwner> gbo(vm, &bo);  // 编译/反序列化 OOM 异常时释放探测缓冲
   const char* exts[2] = {".pyl", ".plc"};
   for (const char* ext : exts) {  // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
     std::string ent = std::string(stem) + ext;
-    CxxGuard<std::string> gent(vm, &ent);
     for (auto& r : roots) {  // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
       bool z = stdlib_is_plz(r);
       uint32_t len = 0;
@@ -297,11 +294,9 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
     // 内嵌包无磁盘目录：__path__ 只作“包识别”标记（n_import_from/frame_module/pkgutil），
     // 子模块仍经内嵌表按点分名装载，不做目录枚举。
     std::string rel(name);
-    CxxGuard<std::string> grel(vm, &rel);  // 后续 pyl_str_c/setg 可 OOM 长跳：超 SSO 缓冲须释放
     for (char& c : rel)
       if (c == '.') c = '/';
     std::string pdir = "<embedded>/" + rel;
-    CxxGuard<std::string> gpdir(vm, &pdir);
     Str* pd = pyl_str_c(vm, pdir.c_str());
     if (pd) {
       scope.pin(v_ptrv(pd));
@@ -344,16 +339,12 @@ static Module* exec_std_module(VM& vm, const char* name, Proto* p, const char* f
   mod_rb.m = m;
   mod_rb.name = m->name;
   mod_rb.rs = &scope;
-  CxxGuard<StdModRollback> gmod(vm, &mod_rb);
   {  // 父包挂接：a.b 加载后包 a 获得属性 b（与 import.cpp exec_module_proto 同型）
     std::string full(name);
-    CxxGuard<std::string> gfull(vm, &full);
     size_t dot = full.rfind('.');
     if (dot != std::string::npos && dot > 0) {
       std::string parent = full.substr(0, dot);
-      CxxGuard<std::string> gparent(vm, &parent);
       std::string seg = full.substr(dot + 1);
-      CxxGuard<std::string> gseg(vm, &seg);
       Value pv;
       if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, parent.c_str()), &pv) &&
           v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE) {
@@ -406,7 +397,6 @@ static Module* run_script_module(VM& vm, const char* name) {
   char chunk[64];
   snprintf(chunk, sizeof(chunk), "<std:%s>", name);
   std::string file;  // 文件形态标准库模块的命中路径（内嵌形态保持为空）
-  CxxGuard<std::string> gfile(vm, &file);  // 编译/反序列化可 OOM 异常
   Proto* p = resolve_std_proto(vm, name, chunk, name, &file);
   if (!p) return nullptr;
   return exec_std_module(vm, name, p, file.empty() ? nullptr : file.c_str());
@@ -424,9 +414,7 @@ Module* pyl_import_embedded(VM& vm, const char* stem) {
       return (Module*)v_ptr(cached);
   }
   std::string full(stem);
-  CxxGuard<std::string> gfull(vm, &full);  // 下方反序列化/编译可抛异常
   std::string parent;
-  CxxGuard<std::string> gparent(vm, &parent);
   size_t dot = full.rfind('.');
   if (dot != std::string::npos && dot > 0) {
     // 父包先行：import.cpp 的父包回退可能直接传 db.drivers（祖父包尚未导入）
@@ -448,7 +436,6 @@ Module* pyl_import_embedded(VM& vm, const char* stem) {
   snprintf(chunk, sizeof chunk, "<std:%s>", stem);
   // 包与文件包一致：module_name 加尾点（相对导入定基/包识别）
   std::string mn = full;
-  CxxGuard<std::string> gmn(vm, &mn);
   if (is_pkg) mn.push_back('.');
   if (kind == 2) {
     Proto* q = pyl_deserialize_buf(vm, eplc, eplen, chunk);

@@ -952,12 +952,10 @@ static Value loc_getpreferredencoding(VM& vm, uint32_t args_base, int nargs, Han
 
 static bool init_venv_impl(VM& vm, const char* root) {
   std::string cfg_path = std::string(root) + "/pyvenv.cfg";
-  CxxGuard<std::string> gcfg(vm, &cfg_path);  // 下方 sys 落表会分配/触发 GC（OOM 异常）
   uint32_t len = 0;
   char* txt = pyl_read_file(cfg_path.c_str(), &len);
   if (!txt) return false;  // 非 venv 目录——静默（启动探测的常态路径）
   std::string home;
-  CxxGuard<std::string> ghome(vm, &home);
   bool include_system = false;
   {
     std::string body(txt, len);
@@ -983,7 +981,6 @@ static bool init_venv_impl(VM& vm, const char* root) {
   namespace fs = std::filesystem;
   const char* TAILS[2] = {"Lib/site-packages", "lib/site-packages"};
   std::vector<std::string> adds;
-  CxxGuard<std::vector<std::string>> gadds(vm, &adds);
   // 每 root 只取首个命中形态：大小写不敏感 FS（Win）下 Lib/ 与 lib/ 同目录，多形态同命中会把同一 site-packages 加两遍（字面查重拦不住大小写异形）
   std::error_code fec;
   for (const char* t : TAILS) {
@@ -1039,7 +1036,6 @@ static Value sys_init_venv(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) 
     pyl_error(vm, EXC_TYPE, "_init_venv expects str path");
   Str* root = (Str*)v_ptr(ARG(0));
   std::string r(root->data, root->len);
-  CxxGuard<std::string> gr(vm, &r);  // init_venv_impl 落表分配可抛异常
   if (!init_venv_impl(vm, r.c_str()))
     pyl_error(vm, EXC_VALUE, "_init_venv: no pyvenv.cfg under '%s'", r.c_str());
   return VAL_NONE;
@@ -1174,7 +1170,6 @@ static Value os_getenv(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (!v) return dflt;
   RawBufOwner vo;
   vo.p = v;
-  CxxGuard<RawBufOwner> gvo(vm, &vo);  // pyl_str_new OOM 异常时释放（审计-11 H15）
   Value r = v_ptrv(pyl_str_new(vm, v, (uint32_t)strlen(v), false));
   free(v);
   v = nullptr;
@@ -1188,7 +1183,6 @@ static Value os_getenv(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   char* u = pyl_boundary_to_u8(v, strlen(v));
   RawBufOwner uo;
   uo.p = u;
-  CxxGuard<RawBufOwner> guo(vm, &uo);  // pyl_str_new OOM 异常时释放（审计-11 H15）
   Value r = v_ptrv(pyl_str_new(vm, u ? u : v, (uint32_t)strlen(u ? u : v), false));
   free(u);
   u = nullptr;
@@ -1310,7 +1304,6 @@ static Value sub_spawn(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
     errs = (Str*)v_ptr(ARG(3));
   }
   SpawnEnv se;
-  CxxGuard<SpawnEnv> gse(vm, &se);
   const SpawnEnv* envp = nullptr;
   if (nargs >= 5 && !v_is_none(ARG(4))) {
     if (!(v_is_ptr(ARG(4)) && v_ptr(ARG(4))->tt == T_LIST))
@@ -1381,7 +1374,6 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
   } else {
     line = L"cmd.exe /c ";
   }
-  CxxGuard<std::wstring> gline(vm, &line);
   size_t plen = line.size();
   line.resize(plen + (size_t)wn - 1);
   if (MultiByteToWideChar(CP_UTF8, 0, cmd->data, (int)cmd->len + 1,
@@ -1389,7 +1381,6 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
     pyl_error(vm, EXC_VALUE, "subprocess: command contains invalid UTF-8");
   bool useo = (mode & (1 | 8)) != 0, usee = (mode & (2 | 16)) != 0;
   SpawnTmp oo, oe;  // stdout / stderr 重定向（R12：句柄创建即 INVALID_HANDLE_VALUE）
-  CxxGuard<SpawnTmp> goo(vm, &oo), goe(vm, &oe);
   SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
   if (useo) {  // 可继承临时文件句柄（捕获读回 / 丢弃即弃）；创建失败必须报错（M31）
     wchar_t dir[MAX_PATH];
@@ -1424,12 +1415,10 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
   flags |= CREATE_UNICODE_ENVIRONMENT;
   // env 给出时整体替换环境块（"K=V\0...\0\0"）；CxxGuard 管内存，含转换失败路径。
   std::wstring envblock;
-  CxxGuard<std::wstring> genv(vm, &envblock);
   LPVOID env_ptr = nullptr;
   if (env && env->set) {
     // CreateProcessW 要求环境块按名称（不区分大小写）排序。
     std::vector<std::wstring> evs;
-    CxxGuard<std::vector<std::wstring>> gevs(vm, &evs);
     for (const std::string& e : env->entries) {
       wchar_t* we = pyl_u8_to_wide(e.data(), (uint32_t)e.size());
       if (!we) pyl_error(vm, EXC_VALUE, "subprocess: bad environment entry");
@@ -1454,7 +1443,6 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
   memset(&siEx, 0, sizeof(siEx));
   STARTUPINFOW* psi = &si;
   SubAttrListHold attr;
-  CxxGuard<SubAttrListHold> gattr(vm, &attr);
   DWORD cp_flags = flags;
   if (use_handles) {
     SIZE_T asz = 0;
@@ -1601,7 +1589,6 @@ static Value pyl_spawn_run(VM& vm, Str* cmd, int64_t mode, Str* enc, Str* errs,
     pyl_error(vm, EXC_VALUE, "embedded null character in command");
   bool useo = (mode & (1 | 8)) != 0, usee = (mode & (2 | 16)) != 0;
   SpawnTmp oo, oe;  // stdout / stderr 重定向
-  CxxGuard<SpawnTmp> goo(vm, &oo), goe(vm, &oe);
   if (useo) {
     snprintf(oo.path, sizeof(oo.path), "/tmp/pylua_sub_XXXXXX");
     oo.fd = mkstemp(oo.path);
@@ -1717,7 +1704,6 @@ static Value os_remove(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
     pyl_error(vm, EXC_VALUE, "remove(): embedded null character in path");
 #ifdef _WIN32
   std::wstring wp = path_wide(p);
-  CxxGuard<std::wstring> gwp(vm, &wp);
   if (_wremove(wp.c_str()) != 0) {
     // Windows：句柄未关闭时删除可能失败，仅权限/占用失败时触发一次 gc_full 重试
     if (errno == EACCES || errno == EBUSY || errno == EPERM) {
@@ -1857,7 +1843,6 @@ static Value json_from_yy(VM& vm, yyjson_val* node) {
     Str* pending_key = nullptr;
   };
   std::vector<FromYYFrame> st;
-  CxxGuard<std::vector<FromYYFrame>> gst(vm, &st);
   auto prim = [&](yyjson_val* n) -> Value {
     switch (yyjson_get_type(n)) {
       case YYJSON_TYPE_NULL: return VAL_NONE;
@@ -2085,7 +2070,6 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
         RootScope scope(vm);
         struct KV { Str* k; RootScope::Slot key; };
         std::vector<KV> kvs;
-        CxxGuard<std::vector<KV>> gkvs(vm, &kvs);  // 值递归/strvalue 重入可抛异常
         {
           GCObject* oc = v_ptr(v);
           kvs.reserve(oc && oc->tt == T_DICT ? ((Dict*)oc)->elive : 0);
@@ -2214,7 +2198,6 @@ static yyjson_mut_val* json_to_yy_iter(VM& vm, yyjson_mut_doc* doc, Value root, 
     bool active = false;
   };
   std::vector<Frame> st;
-  CxxGuard<std::vector<Frame>> gst(vm, &st);
   Frame rf;
   rf.v = root;
   st.push_back(rf);
@@ -2455,7 +2438,6 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     // yyjson 不提供自定义分隔符：在字符串外把结构逗号/冒号替换成 separators。
     // 冒号后的既有空格（PRETTY 形态 ": "）先吞掉，再写 key_sep；逗号后的换行/缩进保留。
     std::string out;
-    CxxGuard<std::string> gout(vm, &out);
     out.reserve(len + 16);
     bool instr = false, esc = false;
     for (size_t i = 0; i < len; i++) {
@@ -3017,7 +2999,6 @@ static Value tm_strftime(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   // 内嵌 NUL：CRT 只看 C 串，整串语义被静默截断——拒绝（审计-11 C6）
   if (memchr(fmt->data, '\0', fmt->len)) pyl_error(vm, EXC_VALUE, "embedded null character");
   std::string fs(fmt->data, fmt->len);
-  CxxGuard<std::string> gfs(vm, &fs);
   struct tm t;
   if (nargs >= 2) {
     tm_from_seq(vm, ARG(1), &t);
@@ -3036,7 +3017,6 @@ static Value tm_strftime(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 #endif
   // 输出缓冲动态扩容（CPython time_strftime1 同型）：固定 1024 在合法长输出下会失败。
   std::vector<char> buf;
-  CxxGuard<std::vector<char>> gbuf(vm, &buf);
   size_t grow_lim = 256 * (fs.size() ? fs.size() : 1);
   if (grow_lim > (size_t)(16u << 20)) grow_lim = (size_t)(16u << 20);
   size_t cap = 1024, outlen = 0;
@@ -3118,7 +3098,6 @@ static Value os_getcwd(VM& vm, uint32_t, int, Handle<Dict>) {
 #else
   std::string s = narrow_result_u8(fs::current_path(ec).string());
 #endif
-  CxxGuard<std::string> gs(vm, &s);  // 后续 pyl_os_error / pyl_str_new 可抛异常
   if (ec) pyl_os_error(vm, ec_errno(ec));
   return v_ptrv(pyl_str_new(vm, s.data(), (uint32_t)s.size(), false));
 }
@@ -3130,11 +3109,9 @@ static Value os_listdir(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 #else
   fs::path fp = dirarg ? fs::path(path_narrow(dirarg)) : fs::path(".");
 #endif
-  CxxGuard<fs::path> gfp(vm, &fp);
   if (!fs::is_directory(fp, ec)) pyl_os_error(vm, ec ? ec_errno(ec) : ENOTDIR, dirarg);
   Rooted<List*> l(vm, pyl_new_list(vm));
   std::vector<std::string> names;  // 目录句柄存活期间不产生 GC 对象 → 先收集再入表
-  CxxGuard<std::vector<std::string>> gnames(vm, &names);  // 入表分配可抛异常（名单可达 MB 级）
   for (fs::directory_iterator it(fp, ec), end; !ec && it != end; it.increment(ec)) {  // nogc: 只做路径转码并建串，建出的串随即入列表
 #ifdef _WIN32
     names.push_back(wide_result_u8(it->path().filename().wstring()));
@@ -3187,7 +3164,6 @@ static Value os_rename_impl(VM& vm, uint32_t args_base, int nargs, const char* w
   std::error_code ec;
 #ifdef _WIN32
   fs::path a(path_wide(sa)), b(path_wide(sb));
-  CxxGuard<fs::path> ga(vm, &a), gb(vm, &b);
   fs::rename(a, b, ec);
   if (ec) {
     int err = ec_errno(ec);
@@ -3200,7 +3176,6 @@ static Value os_rename_impl(VM& vm, uint32_t args_base, int nargs, const char* w
   }
 #else
   fs::path a(path_narrow(sa)), b(path_narrow(sb));
-  CxxGuard<fs::path> ga(vm, &a), gb(vm, &b);
   fs::rename(a, b, ec);
 #endif
   if (ec) pyl_os_error(vm, ec_errno(ec), arg_str(vm, args_base, 0, who));
@@ -3254,7 +3229,6 @@ static Value os_makedirs(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw)
 #else
   fs::path fp(path_narrow(pdir));
 #endif
-  CxxGuard<fs::path> gfp(vm, &fp);
   std::error_code ec;
   bool created = fs::create_directories(fp, ec);
   if (ec) pyl_os_error(vm, ec_errno(ec), pdir);
@@ -3278,10 +3252,8 @@ static Value os_realpath(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 #else
   fs::path fp(path_narrow(p));
 #endif
-  CxxGuard<fs::path> gfp(vm, &fp);
   std::error_code ec;
   fs::path rp = fs::weakly_canonical(fp, ec);
-  CxxGuard<fs::path> grp(vm, &rp);  // pyl_str_new OOM 异常时勿泄漏其内部串（审计-11 H15）
   if (ec) {  // 不存在路径：退到 absolute（CPython strict=False 同口径：不解析尾段符号链接）
     ec.clear();
     rp = fs::absolute(fp, ec);
@@ -3292,7 +3264,6 @@ static Value os_realpath(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 #else
   std::string s = narrow_result_u8(rp.string());
 #endif
-  CxxGuard<std::string> gs(vm, &s);
   return v_ptrv(pyl_str_new(vm, s.data(), (uint32_t)s.size(), false));
 }
 static Value os_chmod(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -3446,7 +3417,6 @@ static Value os_read_fd(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (fd < INT_MIN || fd > INT_MAX) pyl_error(vm, EXC_OVERFLOW, "read() fd out of range");
   if (n > 0x7FFFFFF0ll) pyl_error(vm, EXC_OVERFLOW, "read() size too large");
   std::string buf((size_t)n, '\0');
-  CxxGuard<std::string> gbak(vm, &buf);
 #ifdef _WIN32
   int r;
   { IphGuard iph; r = _read((int)fd, buf.data(), (unsigned)n); }
@@ -3544,7 +3514,6 @@ static Value os_fdopen_fd(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   }
   struct FileHold { FILE* fp = nullptr; ~FileHold() { if (fp) fclose(fp); } };
   FileHold fh{fp};
-  CxxGuard<FileHold> gfh(vm, &fh);
   Value fv = v_ptrv(pyl_new_file(vm, fp, writable, binary, nullptr, nullptr, nullptr, mode_s));
   fh.fp = nullptr;
   return fv;
@@ -3627,7 +3596,6 @@ static Value osp_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
 #ifdef _WIN32
   std::string drv, root, body;
-  CxxGuard<std::string> gdrv(vm, &drv), groot(vm, &root), gbody(vm, &body);
   auto same_drive = [](const std::string& a, const std::string& b) {
     if (a.size() != b.size()) return false;
     for (size_t q = 0; q < a.size(); q++)
@@ -3662,7 +3630,6 @@ static Value osp_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
     body += pt;
   }
   std::string out = drv;  // 余部非空、无根、盘符不以冒号或分隔符结尾（UNC 头）→ 中间补一个分隔符
-  CxxGuard<std::string> gout(vm, &out);
   if (!body.empty() && root.empty() && !drv.empty() && drv.back() != ':' && drv.back() != '/' &&
       drv.back() != '\\')
     out += '\\';
@@ -3670,11 +3637,9 @@ static Value osp_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   out += body;
 #else
   std::string body;
-  CxxGuard<std::string> gbody(vm, &body);
   for (int i = 0; i < nargs; i++) {
     Str* part = arg_str(vm, args_base, i, "join");
     std::string piece;
-    CxxGuard<std::string> gpiece(vm, &piece);
     piece.assign(part->data, part->len);
     if (i == 0) {
       body = piece;
@@ -3685,7 +3650,6 @@ static Value osp_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
     else body += "/" + piece;
   }
   std::string out = body;
-  CxxGuard<std::string> gout(vm, &out);
 #endif
   return v_ptrv(pyl_str_new(vm, out.data(), (uint32_t)out.size(), false));
 }
@@ -3722,25 +3686,20 @@ static Value osp_basename(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   std::string prefix, tail;
-  CxxGuard<std::string> gpre(vm, &prefix), gtail(vm, &tail);
   osp_tail(arg_str(vm, args_base, 0, "basename"), prefix, tail);
   size_t i = tail.find_last_of(OSP_SEPS);
   std::string out = i == std::string::npos ? tail : tail.substr(i + 1);
-  CxxGuard<std::string> gout(vm, &out);
   return v_ptrv(pyl_str_new(vm, out.data(), (uint32_t)out.size(), false));
 }
 static Value osp_dirname(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   NA1();
   std::string prefix, tail;
-  CxxGuard<std::string> gpre(vm, &prefix), gtail(vm, &tail);
   osp_tail(arg_str(vm, args_base, 0, "dirname"), prefix, tail);
   size_t i = tail.find_last_of(OSP_SEPS);
   std::string head = i == std::string::npos ? std::string() : tail.substr(0, i);
-  CxxGuard<std::string> ghead(vm, &head);
   while (!head.empty() && osp_issep(head.back())) head.pop_back();
   std::string out = prefix + head;
-  CxxGuard<std::string> gout(vm, &out);
   return v_ptrv(pyl_str_new(vm, out.data(), (uint32_t)out.size(), false));
 }
 static Value osp_splitext(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -3775,10 +3734,8 @@ static Value osp_abspath(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   std::error_code ec;
   Str* in = arg_str(vm, args_base, 0, "abspath");
   fs::path p = fs::absolute(osp_path(in->len ? in : pyl_str_c(vm, ".")), ec).lexically_normal();
-  CxxGuard<fs::path> gp(vm, &p);
 #ifdef _WIN32
   std::string s = wide_result_u8(p.wstring());
-  CxxGuard<std::string> gs(vm, &s);
   // CPython ntpath.abspath 输出反斜杠：lexically_normal 产出的 '/' 统一改写
   for (auto& ch : s)
     if (ch == '/') ch = '\\';
@@ -3798,7 +3755,6 @@ static Value osp_abspath(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   while (s.size() > rootlen && s.back() == '\\') s.pop_back();
 #else
   std::string s = narrow_result_u8(p.string());
-  CxxGuard<std::string> gs(vm, &s);
   while (s.size() > 1 && s.back() == '/') s.pop_back();
 #endif
   return v_ptrv(pyl_str_new(vm, s.data(), (uint32_t)s.size(), false));
@@ -3832,7 +3788,6 @@ static Dict* make_environ(VM& vm) {
       p = nullptr;
     }
   } eb;
-  CxxGuard<EnvBlock> geb(vm, &eb);  // pyl_str_new OOM 异常时释放环境块（审计-11 H15）
   eb.p = GetEnvironmentStringsW();
   LPWCH env = eb.p;
   if (env) {
@@ -3840,7 +3795,6 @@ static Dict* make_environ(VM& vm) {
       wchar_t* eq = wcschr(p, L'=');
       if (eq && eq != p) {  // 跳过 Windows 兼容层以 '=' 开头的伪条目
         RawBufOwner ko, vo;
-        CxxGuard<RawBufOwner> gko(vm, &ko), gvo2(vm, &vo);
         ko.p = pyl_wide_to_u8(p, (uint32_t)(eq - p));
         Str* k = pyl_str_new(vm, ko.p ? ko.p : "", ko.p ? (uint32_t)strlen(ko.p) : 0, false);
         free(ko.p);
@@ -3863,7 +3817,6 @@ static Dict* make_environ(VM& vm) {
       const char* rv = eq + 1;
       size_t rn = strlen(rv);
       RawBufOwner ro;
-      CxxGuard<RawBufOwner> gro(vm, &ro);  // pyl_str_new OOM 异常时释放（审计-11 H15）
       ro.p = pyl_boundary_is_utf8() ? nullptr : pyl_boundary_to_u8(rv, rn);
       const char* fv = ro.p ? ro.p : rv;
       Str* v = pyl_str_new(vm, fv, (uint32_t)(ro.p ? strlen(ro.p) : rn), false);

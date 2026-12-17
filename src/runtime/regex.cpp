@@ -1461,9 +1461,9 @@ constexpr uint32_t RE_LOOK_LIMIT = 100;
 // 子程序 pyl_error 长跳时不会泄漏。
 struct LookSnap {
   std::vector<int32_t> v;
-  CxxGuard<std::vector<int32_t>> g;
   int32_t* p;
-  LookSnap(VM& vm, uint32_t ncap, int32_t* inl) : g(vm, &v), p(inl) {
+  LookSnap(VM& vm, uint32_t ncap, int32_t* inl) : p(inl) {
+    (void)vm;
     if (ncap > 8) {  // 栈内只留 8 槽：组数多时堆分配，避免每层 4KB 快照叠爆线程栈（审计-11 M14）
       v.assign(ncap, 0);
       p = v.data();
@@ -1590,7 +1590,6 @@ __attribute__((noinline)) static bool rex_rep_str(RexCtx& c, uint32_t pc, uint32
   const uint32_t kind = x & 3;
   const uint32_t ci = x >> 2;
   std::vector<uint32_t> bounds;
-  CxxGuard<std::vector<uint32_t>> gbounds(*c.vm, &bounds);
   bounds.push_back(sp);
   uint32_t p = sp;
   while (p < c.n) {
@@ -1927,7 +1926,6 @@ static Value re_do_match(VM& vm, Regex* re, Value subj, int mode, uint32_t pos, 
   if (pos > endpos || pos > sv.n) return VAL_NONE;
   SubjV view{sv.p, endpos, sv.is_b};
   std::vector<int32_t> caps(2 * (prog->ngroups + 1));
-  CxxGuard<std::vector<int32_t>> gcaps(vm, &caps);
   bool ok = false;
   if (view.n - pos < prog->min_len) return VAL_NONE;
   if (mode == 0 || mode == 2) {
@@ -1955,7 +1953,6 @@ template <typename F>
 static void re_iter_all(VM& vm, Regex* re, const SubjV& sv, const F& fn) {
   const RegexProg* prog = (const RegexProg*)re->prog;
   std::vector<int32_t> caps(2 * (prog->ngroups + 1));
-  CxxGuard<std::vector<int32_t>> gcaps(vm, &caps);
   uint32_t pos = 0;
   while (pos <= sv.n) {
     // 一个匹配一轮——回调里建的 Match 对象与回调产物由调用方 RootScope 槽在轮末覆盖/释放
@@ -2565,13 +2562,10 @@ void re_free_prog(void* prog) { delete (RegexProg*)prog; }
 Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
   SubjV pv = subj_view(vm, pat, "pattern");
   RParser parser(pv.p, pv.n, flags, pv.is_b);
-  CxxGuard<RParser> gparser(vm, &parser);
   RNode ast;
-  CxxGuard<RNode> gast(vm, &ast);
   // 解析失败 / 发射越界的统一报错口（公共实身 pyl_throw_module_exc；bytes 模式错误消息不带原文——回落消息恒不带 pattern 上下文，故 exc_msg 显式分传）
   auto throw_re_error = [&](const std::string& msg) {
     std::string m = msg;
-    CxxGuard<std::string> gm(vm, &m);
     if (!pv.is_b) m += " in pattern: " + std::string(pv.p, pv.n);
     pyl_throw_module_exc(vm, "_re", "error", "invalid regex: %s", msg.c_str(), m.c_str());
   };
@@ -2585,7 +2579,6 @@ Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
     RegexProg* p = nullptr;
     ~ProgOwner() { delete p; }
   } po;
-  CxxGuard<ProgOwner> gpo(vm, &po);
   RegexProg* prog = new RegexProg();
   po.p = prog;
   prog->flags = parser.cur_flags;  // 含内联全局标志
@@ -2593,7 +2586,6 @@ Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
   prog->ngroups = parser.ngroups;
   prog->names = parser.names;
   REmitter em(*prog);
-  CxxGuard<REmitter> gem(vm, &em);  // pending_jmps/err 随异常出口释放
   em.node(ast);
   em.emit(R_MATCH);
   if (!em.ok) {  // 发射总量越界（RE_PROG_MAX）：半成品 prog 由 ProgOwner 在异常出口释放

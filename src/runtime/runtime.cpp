@@ -670,7 +670,6 @@ static Value sock_recv(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
       !v_as_int64(vm, vm.co->stack[ab + 1], &n) || n < 1 || n > 64 * 1024 * 1024)
     pyl_error(vm, EXC_TYPE, "recv expects (fd, size 1..64M)");
   std::vector<char> buf((size_t)n);
-  CxxGuard<std::vector<char>> gbuf(vm, &buf);  // pyl_new_bytes 可 OOM 长跳：缓冲须有属主
   int r = pyl_net_recv((int)fd, buf.data(), (int)n);
   if (r < 0) pyl_error(vm, EXC_IO, "recv failed");
   return v_ptrv(pyl_new_bytes(vm, buf.data(), (uint32_t)(r > 0 ? r : 0)));
@@ -1246,7 +1245,6 @@ static Value n_round(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     Str* s = bi_to_str(vm, (BigInt*)v_ptr(x));
     uint32_t off = (s->len && s->data[0] == '-') ? 1u : 0u;
     std::string digits(s->data + off, s->len - off);
-    CxxGuard<std::string> gdigits(vm, &digits);  // bi_from_dec 可 OOM 长跳
     round_dec_intstr(digits, nd < -1000000000 ? 1000000000 : -nd);
     if (digits == "0") return pyl_int(vm, 0);
     if (off) digits.insert(digits.begin(), '-');
@@ -2573,7 +2571,6 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dic
     Type** p;
     ~MergedBuf() { if (p) vm->alloc_fn(vm->alloc_ud, p, 0, 0); }
   } mb{&vm, merged};
-  CxxGuard<MergedBuf> gmb(vm, &mb);
   scratch.release(vm);  // 三张表已消费完
   if (!merged && nmros > 0)
     pyl_error(vm, EXC_TYPE, "Cannot create a consistent method resolution order (MRO) for class '%s'", name->data);
@@ -2721,8 +2718,6 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dic
     // H-40：名字（类字典键）也在回调可删键后被 GC 回收/复用，必须与值一样挂根槽。
     std::vector<RootScope::Slot> nslots;
     std::vector<RootScope::Slot> vslots;
-    CxxGuard<std::vector<RootScope::Slot>> gnames(vm, &nslots);
-    CxxGuard<std::vector<RootScope::Slot>> gslots(vm, &vslots);
     for (uint32_t i = 0;; i++) {
       Dict* cd = (Dict*)v_ptr(pcd.get());
       if (!cd->entries || i >= cd->esize) break;
@@ -3539,7 +3534,6 @@ static Value n_dir(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs != 1) pyl_error(vm, EXC_TYPE, "dir() takes exactly 1 argument (no-argument form unsupported: no locals to enumerate)");
   Value v = ARG(0);
   std::vector<Value> ks;
-  CxxGuard<std::vector<Value>> gks(vm, &ks);  // pyl_new_list/list_push 可 OOM 长跳
   if (v_is_ptr(v)) {
     GCObject* o = v_ptr(v);
     if (o->tt == T_INSTANCE) {
@@ -3640,7 +3634,6 @@ static Proto* eval_src_or_fn(VM& vm, Value srcv, bool eval_mode, const char* chu
   if (v_is_ptr(srcv) && v_ptr(srcv)->tt == T_STR) {
     Str* src = (Str*)v_ptr(srcv);
     std::string source(src->data, src->len);
-    CxxGuard<std::string> gsource(vm, &source);  // pyl_compile 语法错/编译 OOM 走抛异常
     if (eval_mode) {
       // 行尾注释需要换行才能不吞右括号；无注释时保持原单行包裹（错误行号/文案与旧golden一致）。
       const bool tail_comment = !source.empty() && source.back() != '\n' &&
@@ -3879,7 +3872,6 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   FILE* fp = nullptr;  // R12：规范 §8 创建即 nullptr
 #ifdef _WIN32
   std::wstring wpath;
-  CxxGuard<std::wstring> gwpath(vm, &wpath);  // 后续 _wopen/pyl_os_error 可长跳：宽路径缓冲须登记
   if (wchar_t* wt = pyl_u8_to_wide(path->data, path->len)) {
     wpath.assign(wt, wcslen(wt));
     free(wt);
@@ -3934,7 +3926,6 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     }
   } fhold;
   fhold.f = fp;
-  CxxGuard<FileHold> gfile(vm, &fhold);
   File* fr = pyl_new_file(vm, fp, writable, binary,
                           v_is_ptr(enc_v) ? (Str*)v_ptr(enc_v) : nullptr,
                           v_is_ptr(errs_v) ? (Str*)v_ptr(errs_v) : nullptr, path,

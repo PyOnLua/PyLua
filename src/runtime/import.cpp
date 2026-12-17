@@ -228,7 +228,6 @@ Str* pyl_str_abs_path(VM& vm, const char* path) {
   char* a = pyl_abs_path(path);
   if (!a) return nullptr;
   RawBufOwner bo;  // pyl_str_new 可 OOM 异常：缓冲经清理链释放
-  CxxGuard<RawBufOwner> gbo(vm, &bo);
   bo.p = a;
   Str* s = pyl_str_new(vm, a, (uint32_t)strlen(a), false);
   free(a);
@@ -285,7 +284,6 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
     pyl_error(vm, EXC_IMPORT, "loadlib: could not load library '%s': %s",
               path.c_str(), errbuf[0] ? errbuf : "unknown error");
   std::string sym = "pyl_module_";
-  CxxGuard<std::string> gsym(vm, &sym);  // 符号探测/入口执行失败异常
   for (uint32_t i = 0; i < name->len; i++)
     sym.push_back(name->data[i] == '.' ? '_' : name->data[i]);
   void* fn = pyl_dylib_sym(lib, sym.c_str());
@@ -334,12 +332,10 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
   {
     // 父包挂接：与 .pyl 路径同待遇（import a.b 绑定 a 的语义基础）
     std::string full(name->data, name->len);
-    CxxGuard<std::string> gfull(vm, &full);  // ensure_package 递归导入可抛异常
     size_t dot = full.rfind('.');
     if (dot != std::string::npos) {
       std::string parent = full.substr(0, dot);
       std::string seg = full.substr(dot + 1);
-      CxxGuard<std::string> gparent(vm, &parent), gseg(vm, &seg);
       Module* pm = ensure_package(vm, parent.c_str());
       pyl_setattr(vm, v_ptrv(pm), pyl_str_c(vm, seg.c_str()), out);
     }
@@ -371,7 +367,6 @@ static const char* const SRC_EXTS[] = {".pyl", ".py"};
 static bool module_locatable(VM& vm, const std::vector<std::string>& roots, const std::string& rel) {
   std::vector<std::string> cands = { rel + ".pyl", rel + ".py", rel + ".plc", rel + ".pil",
                                    rel + "/__init__.pyl", rel + "/__init__.py", rel + "/__init__.plc" };
-  CxxGuard<std::vector<std::string>> gcands(vm, &cands);
   for (auto& r : roots) {  // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
     bool z = is_plz_root(r);
     for (const auto& c : cands) {  // nogc: zip 查找不跑用户代码（分类器保守判重入）
@@ -478,11 +473,9 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   {
     // 父包挂接：a.b 加载后，包 a 获得 attr b（import a.b 绑定 a 的语义基础）
     std::string full(name->data, name->len);
-    CxxGuard<std::string> gfull3(vm, &full);  // ensure_package 递归导入/pyl_setattr 可抛异常
     size_t dot = full.rfind('.');
     if (dot != std::string::npos) {
       std::string parent = full.substr(0, dot);
-      CxxGuard<std::string> gparent3(vm, &parent);
       pseg = pyl_str_c(vm, full.substr(dot + 1).c_str());
       scope.pin(v_ptrv(pseg));
       pm = ensure_package(vm, parent.c_str());
@@ -567,9 +560,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
   }
 
   std::string rel = dots_to_rel(name->data, name->len);
-  CxxGuard<std::string> grel(vm, &rel);
   std::vector<std::string> roots;
-  CxxGuard<std::vector<std::string>> groots(vm, &roots);
   {
     Value sv;
     if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pyl_str_c(vm, "sys"), &sv) &&
@@ -596,18 +587,15 @@ Module* pyl_import_module(VM& vm, Str* name) {
   // 父包先行：import a.b 先真导入 a——a/__init__ 得以先于子模块执行
   {
     std::string full(name->data, name->len);
-    CxxGuard<std::string> gfull(vm, &full);
     size_t dot = full.rfind('.');
     if (dot != std::string::npos && dot > 0) {
       std::string parent = full.substr(0, dot);
-      CxxGuard<std::string> gparent(vm, &parent);
       Str* pkey = pyl_str_new(vm, parent.data(), (uint32_t)parent.size(), false);
       PinGuard pp(vm, v_ptrv(pkey));  // 递归内多分配点，钉住父名
       Value pv;
       bool cached = dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pkey, &pv) &&
                     v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE;
       std::string rel = dots_to_rel(parent.data(), (uint32_t)parent.size());
-      CxxGuard<std::string> grel(vm, &rel);
       if (!cached && module_locatable(vm, roots, rel))
         pyl_import_module(vm, pkey);
       else if (!cached) {
@@ -622,7 +610,6 @@ Module* pyl_import_module(VM& vm, Str* name) {
   // 父段为已入表模块且其属性即子模块（os.path、os.ntpath 这类脚本前端挂接的子模块，以及 native 子模块）→ 直接返回。
   {
     std::string full(name->data, name->len);
-    CxxGuard<std::string> gfull2(vm, &full);
     size_t dot = full.rfind('.');
     if (dot != std::string::npos && dot > 0 && dot + 1 < full.size()) {
       Str* parent = pyl_str_new(vm, full.data(), (uint32_t)dot, false);
@@ -642,16 +629,13 @@ Module* pyl_import_module(VM& vm, Str* name) {
   // 七步探测：① a/__init__.pyl（目录包源码）② a.pyl 源码（源码优先——开发树不被旧 .plc 遮蔽）③ a/__init__.py（目录包源码，Python 兼容后缀）④ a.py 源码（Python 兼容后缀）⑤ a/__init__.plc（目录包字节码）⑥ a.plc 字节码（无 __pycache__ 式新鲜度校验——分发者保证内容；坏版本/CRC已由反序列化校验拒绝，stderr 注记后按未命中继续，不遮蔽后续 root）⑦ a.pil 二进制扩展（无包形态；.plz 内条目经解包缓存目录转真实路径）
   char* src = nullptr;
   RawBufOwner srco;
-  CxxGuard<RawBufOwner> gsrco(vm, &srco);  // 编译 OOM 异常时缓冲仍要被释放
   uint32_t len = 0;
   std::string found;
-  CxxGuard<std::string> gfound(vm, &found);
   bool is_pkg = false;
   bool from_archive = false;
   for (const char* ext : SRC_EXTS) {  // ①-④ 源码：两后缀 × 两形态 // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
     for (int form = 0; form < 2 && !src; form++) {  // 0=目录包（包优先） 1=模块文件 // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
       std::string ent = form == 0 ? rel + "/__init__" + ext : rel + ext;
-      CxxGuard<std::string> gent(vm, &ent);  // zip 读取/解包失败可抛
       for (auto& r : roots) {  // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
         from_archive = is_plz_root(r);
         src = from_archive
@@ -665,11 +649,9 @@ Module* pyl_import_module(VM& vm, Str* name) {
   if (src) {
     // 包的 module_name 加尾点（"demo."）
     std::string mn(name->data, name->len);
-    CxxGuard<std::string> gmn(vm, &mn);
     if (is_pkg) mn.push_back('.');
     Proto* p = nullptr;
     std::string plc_path = from_archive ? std::string() : plc_neighbor_of(found);
-    CxxGuard<std::string> gplc(vm, &plc_path);
     std::error_code e1, e2;
     if (!from_archive && !plc_path.empty() && fs::is_regular_file(fs_path_of(plc_path), e1)) {
       auto tp = fs::last_write_time(fs_path_of(plc_path), e1);   // .plc mtime
@@ -678,7 +660,6 @@ Module* pyl_import_module(VM& vm, Str* name) {
         uint32_t blen = 0;
         char* bc = read_file(plc_path.c_str(), &blen);
         RawBufOwner bco;
-        CxxGuard<RawBufOwner> gbco(vm, &bco);  // 反序列化 OOM 异常时释放
         if (bc) {
           bco.p = bc;
           // 版本不是当前 v18/v19 的缓存（旧二进制所留）→ 视同陈旧，重编译覆写
@@ -713,7 +694,6 @@ Module* pyl_import_module(VM& vm, Str* name) {
       if (!from_archive && !plc_path.empty() && plc_cache_enabled()) {
         size_t sl = found.find_last_of("/\\");
         std::string dir = sl == std::string::npos ? std::string(".") : found.substr(0, sl);
-        CxxGuard<std::string> gdir(vm, &dir);
         if (!plc_dir_remembered_bad(dir)) {
           bool ok = pyl_serialize(vm, p, plc_path.c_str(), false, false);  // v7 加密，保行号
           if (!ok) plc_remember_bad(dir);  // 只读目录/权限——记住，不再反复试
@@ -725,7 +705,6 @@ Module* pyl_import_module(VM& vm, Str* name) {
       srco.p = nullptr;
     }
     std::string pkgdir;
-    CxxGuard<std::string> gpkg(vm, &pkgdir);
     if (is_pkg) {  // __path__ = 目录包根（按末个 '/' 截断——.pyl/.py 两后缀通吃）
       size_t sl = found.rfind('/');
       pkgdir = sl == std::string::npos ? std::string(".") : found.substr(0, sl);
@@ -738,17 +717,14 @@ Module* pyl_import_module(VM& vm, Str* name) {
     for (int f = 0; f < 2; f++) {  // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
       bool pkg = f == 0;
       std::string ent = rel + suffixes[f];
-      CxxGuard<std::string> gent(vm, &ent);
       for (auto& r : roots) {  // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
         std::string cand = r + "/" + ent;
-        CxxGuard<std::string> gcand(vm, &cand);
         uint32_t blen = 0;
         char* bc = is_plz_root(r)
                        ? pyl_zip_read_entry(vm, r.c_str(), ent.c_str(), &blen)
                        : read_file(cand.c_str(), &blen);
         if (!bc) continue;
         RawBufOwner bco2;
-        CxxGuard<RawBufOwner> gbco2(vm, &bco2);  // 反序列化 OOM 异常时释放
         bco2.p = bc;
         Proto* p = pyl_deserialize_buf(vm, (const uint8_t*)bc, blen, cand.c_str());
         free(bc);
@@ -759,12 +735,10 @@ Module* pyl_import_module(VM& vm, Str* name) {
         PinGuard pq(vm, v_ptrv(p));
         // module_name 重锚：pyluac 恒盖 "__main__"——导入语境须还原为模块名（包加尾点），否则 .plc 内相对导入错解到顶层
         std::string mn(name->data, name->len);
-        CxxGuard<std::string> gmn2(vm, &mn);
         if (pkg) mn.push_back('.');
         p->module_name = pyl_str_new(vm, mn.data(), (uint32_t)mn.size(), false);
         gc_barrier(vm, (GCObject*)p, v_ptrv(p->module_name));  // 清扫期 Proto 为 OLD、module_name 可为幼年
         std::string pkgdir;
-        CxxGuard<std::string> gpkg2(vm, &pkgdir);
         if (pkg) pkgdir = cand.substr(0, cand.size() - strlen("/__init__.plc"));
         return exec_module_proto(vm, name, p, cand.c_str(),
                                  pkg ? pkgdir.c_str() : nullptr);
@@ -773,15 +747,12 @@ Module* pyl_import_module(VM& vm, Str* name) {
   }
   for (auto& r : roots) {  // ⑦ 二进制扩展 // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
     std::string cand = r + "/" + rel + ".pil";
-    CxxGuard<std::string> gcand2(vm, &cand);
     if (is_plz_root(r)) {
       std::string ent = rel + ".pil";
-      CxxGuard<std::string> gent2(vm, &ent);
       if (!pyl_zip_locate(vm, r.c_str(), ent.c_str())) continue;
       char* real = pyl_zip_extract(vm, r.c_str(), ent.c_str());  // R12：规范 §8——判空后使用
       if (!real) continue;  // 解包失败（校验不过 / 写盘失败）：换下一个根，不拿空指针建串
       std::string keep(real);
-      CxxGuard<std::string> gkeep(vm, &keep);
       free(real);
       real = nullptr;  // R12：规范 §8 释放后置空
       return import_pil_module(vm, name, keep);
@@ -795,7 +766,6 @@ Module* pyl_import_module(VM& vm, Str* name) {
   // 父包先行逻辑经内嵌通道导入，子模块按点分名命中内嵌表。
   {
     std::string emb_name(name->data, name->len);  // Str 数据不保证 NUL 结尾
-    CxxGuard<std::string> gemb(vm, &emb_name);    // 编译/反序列化可抛异常
     Module* em = pyl_import_embedded(vm, emb_name.c_str());
     if (em) return em;
   }
@@ -836,7 +806,6 @@ Str* pyl_resolve_import(VM& vm, Str* name) {
   int level = 0;
   while (level < (int)name->len && name->data[level] == '.') level++;
   std::string m, base, rest, full;
-  CxxGuard<std::string> gm(vm, &m), gbase(vm, &base), grest(vm, &rest), gfull(vm, &full);
   bool is_pkg = false;
   frame_module(vm, m, is_pkg);
   if (!m.empty() && m.back() == '.') {  // Proto 形态的包名带尾点（"pkg."）
@@ -877,7 +846,6 @@ static Value n_import_rel(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   scope.pin(v_ptrv(item));
   // full = dots + item → 绝对名
   std::string di(dots->data, dots->len);
-  CxxGuard<std::string> gdi(vm, &di);
   di.append(item->data, item->len);
   Str* rel = pyl_str_new(vm, di.data(), (uint32_t)di.size(), false);
   Str* full = pyl_resolve_import(vm, rel);
@@ -971,7 +939,6 @@ static Value n_import_from(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) 
     full += '.';
     full.append(name->data, name->len);
   }
-  CxxGuard<std::string> gfull(vm, &full);
   Value fnv;
   if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__import__"), &fnv)) {
     Str* fs = pyl_str_new(vm, full.data(), (uint32_t)full.size(), false);

@@ -3075,8 +3075,8 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       for (uint32_t i = 0; i < cnt; i++) base[a + i] = VAL_NONE;
       DISPATCH_NEXT();
     }
-    VM_CASE(LOADTRUE) R(i_a(inst)) = VAL_TRUE; continue;
-    VM_CASE(LOADFALSE) R(i_a(inst)) = VAL_FALSE; continue;
+    VM_CASE(LOADTRUE) R(i_a(inst)) = VAL_TRUE; DISPATCH_NEXT();
+    VM_CASE(LOADFALSE) R(i_a(inst)) = VAL_FALSE; DISPATCH_NEXT();
 
     VM_CASE(GETGLOBAL) {
       Function* fn = (Function*)v_ptr(*ci->func);
@@ -3089,7 +3089,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         uint32_t ei = ic->aux;
         if (env->entries && ei < env->esize && env->entries[ei].k == v_ptrv(name)) {
           R(i_a(inst)) = env->entries[ei].v;
-          continue;  // IC 命中：纯寄存器读，无重入
+          DISPATCH_NEXT();  // IC 命中：纯寄存器读，无重入
         }
       }
       // IC：env+name+双版本 命中直取（kind3 值缓存——builtins 回退命中的驻留形态）
@@ -3098,7 +3098,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
           ic->key2 == (uintptr_t)name && ic->ver1 == env->version &&
           ic->ver2 == vm.builtins->version) {
         R(i_a(inst)) = ic->val;
-        continue;  // 同上
+        DISPATCH_NEXT();  // 同上
       }
       Value out;
       // globals 为 generic 时 dict_find_index_str 会重入键 __eq__（可清空/缩容/rehash env），
@@ -3278,7 +3278,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
           if (ic->kind == 6) {
             uint32_t sl = (uint32_t)ic->val;
             Value sv = (in0->slots && sl < inst_cap(in0)) ? in0->slots[sl] : VAL_UNDEF;
-            if (sv != VAL_UNDEF) { R(i_a(inst)) = sv; continue; }  // 纯寄存器
+            if (sv != VAL_UNDEF) { R(i_a(inst)) = sv; DISPATCH_NEXT(); }  // 纯寄存器
           } else if (ic->ver2 & 1) {
             Bound* b = (Bound*)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));
             b->self = obj;
@@ -3287,10 +3287,10 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
             gc_barrier(vm, (GCObject*)b, b->self);
             gc_barrier(vm, (GCObject*)b, b->func);
             vm.co->ci->base[i_a(inst)] = v_ptrv(b);
-            continue;  // gc_alloc_tmp 不触发 GC
+            DISPATCH_NEXT();  // gc_alloc_tmp 不触发 GC
           } else {
             R(i_a(inst)) = ic->val;
-            continue;
+            DISPATCH_NEXT();
           }
         }
       }
@@ -3549,8 +3549,8 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       } else {
         base[i_c(inst)] = VAL_FALSE;
       }
-      if (reentered) base = vm.co->ci->base;  // 回调/__lt__ 后栈基址可能变
-      continue;
+      if (reentered) { VM_BREAK(); }  // 回调/__lt__ 后栈基址/监控分发表可能变
+      DISPATCH_NEXT();
     }
     VM_CASE(FCMPLE) {
       Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
@@ -3573,8 +3573,8 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       } else {
         base[i_c(inst)] = VAL_FALSE;
       }
-      if (reentered) base = vm.co->ci->base;
-      continue;
+      if (reentered) { VM_BREAK(); }
+      DISPATCH_NEXT();
     }
     VM_CASE(FCMPGT) {
       Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
@@ -3597,8 +3597,8 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       } else {
         base[i_c(inst)] = VAL_FALSE;
       }
-      if (reentered) base = vm.co->ci->base;
-      continue;
+      if (reentered) { VM_BREAK(); }
+      DISPATCH_NEXT();
     }
     VM_CASE(FCMPGE) {
       Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
@@ -3621,8 +3621,8 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       } else {
         base[i_c(inst)] = VAL_FALSE;
       }
-      if (reentered) base = vm.co->ci->base;
-      continue;
+      if (reentered) { VM_BREAK(); }
+      DISPATCH_NEXT();
     }
     VM_CASE(FCMPEQ) {
       Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
@@ -3645,8 +3645,8 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       } else {
         base[i_c(inst)] = VAL_FALSE;
       }
-      if (reentered) base = vm.co->ci->base;
-      continue;
+      if (reentered) { VM_BREAK(); }
+      DISPATCH_NEXT();
     }
     VM_CASE(FCMPNE) {
       Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
@@ -3669,8 +3669,8 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       } else {
         base[i_c(inst)] = VAL_FALSE;
       }
-      if (reentered) base = vm.co->ci->base;
-      continue;
+      if (reentered) { VM_BREAK(); }
+      DISPATCH_NEXT();
     }
     VM_CASE(TOSTR) {
       Value v = R(i_b(inst));
@@ -3934,7 +3934,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
             d->entries[ei].v = vv;
             d->version++;
             gc_barrier(vm, (GCObject*)d, vv);
-            continue;
+            DISPATCH_NEXT();
           }
         }
         pyl_setitem(vm, ov, kv, vv);
@@ -4030,12 +4030,12 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
             if (sv != VAL_UNDEF) {
               R(i_a(inst)) = sv;
               R(i_a(inst) + 1) = VAL_NOSELF;
-              continue;  // shape 槽直读
+              DISPATCH_NEXT();  // shape 槽直读
             }
           } else {
             R(i_a(inst)) = ic->val;
             R(i_a(inst) + 1) = (ic->ver2 & 1) ? obj : VAL_NOSELF;
-            continue;
+            DISPATCH_NEXT();
           }
         }
       }
@@ -4745,7 +4745,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         R(_a) = v_dblv(v_dbl(bv) + (double)imm);
         done = true;
       }
-      if (done) {  continue; }  // 快路径纯寄存器（慢路径才可能重入）
+      if (done) { DISPATCH_NEXT(); }  // 快路径纯寄存器（慢路径才可能重入）
       Value iv = v_int48(imm);  // 慢路径右操作数（±65535 恒在 int48 域）
       pyl_arith(vm, OP_ADD, bv, iv, _a);  // 🔴k 位在 iAsBx 中=立即数 bit0
 
@@ -4763,7 +4763,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         R(_a) = v_dblv(v_dbl(bv) - (double)imm);
         done = true;
       }
-      if (done) {  continue; }  // 快路径纯寄存器（慢路径才可能重入）
+      if (done) { DISPATCH_NEXT(); }  // 快路径纯寄存器（慢路径才可能重入）
       Value iv = v_int48(imm);
       pyl_arith(vm, OP_SUB, bv, iv, _a);  // 🔴k 位不可读（同 ADDI）——原位走 ISUBI
 
@@ -4787,7 +4787,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         R(_a) = v_dblv(v_dbl(bv) * (double)imm);
         done = true;
       }
-      if (done) {  continue; }  // 快路径纯寄存器（慢路径才可能重入）
+      if (done) { DISPATCH_NEXT(); }  // 快路径纯寄存器（慢路径才可能重入）
       Value iv = v_int48(imm);
       pyl_arith(vm, OP_MUL, bv, iv, _a);  // 🔴k 位不可读（同 ADDI）——原位走 IMULI
 
@@ -4800,10 +4800,10 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value iv = v_int48(i_sbx(inst));
       if (v_is_int(bv)) {
         __int128 rr = (__int128)v_int(bv) + i_sbx(inst);
-        if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr);  continue; }  // 纯寄存器，无重入
+        if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr); DISPATCH_NEXT(); }  // 纯寄存器，无重入
       } else if (v_is_double(bv)) {
         R(_a) = v_dblv(v_dbl(bv) + (double)i_sbx(inst));
-         continue;
+        DISPATCH_NEXT();
       }
       pyl_arith_inplace(vm, OP_ADD, bv, iv, _a);
 
@@ -4815,10 +4815,10 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value iv = v_int48(i_sbx(inst));
       if (v_is_int(bv)) {
         __int128 rr = (__int128)v_int(bv) - i_sbx(inst);
-        if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr);  continue; }  // 纯寄存器，无重入
+        if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr); DISPATCH_NEXT(); }  // 纯寄存器，无重入
       } else if (v_is_double(bv)) {
         R(_a) = v_dblv(v_dbl(bv) - (double)i_sbx(inst));
-         continue;
+        DISPATCH_NEXT();
       }
       pyl_arith_inplace(vm, OP_SUB, bv, iv, _a);
 
@@ -4835,11 +4835,11 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         unsigned __int128 ui = imm < 0 ? (unsigned __int128)(-imm) : (unsigned __int128)imm;
         if (x == 0 || imm == 0 || ux * ui <= (1ull << 62)) {
           __int128 rr = (__int128)x * imm;
-          if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr);  continue; }  // 纯寄存器，无重入
+          if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr); DISPATCH_NEXT(); }  // 纯寄存器，无重入
         }
       } else if (v_is_double(bv)) {
         R(_a) = v_dblv(v_dbl(bv) * (double)i_sbx(inst));
-         continue;
+        DISPATCH_NEXT();
       }
       pyl_arith_inplace(vm, OP_MUL, bv, iv, _a);
 

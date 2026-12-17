@@ -158,7 +158,6 @@ static void* extract_entry(VM& vm, mz_zip_archive* arc, const char* zip_path,
   if (st.m_comp_size == 0 && st.m_uncomp_size > 0)
     pyl_error(vm, ek, "zip: entry '%s' in '%s' has no compressed data", entry, zip_path);
   ZipDynBuf db;
-  CxxGuard<ZipDynBuf> gdb(vm, &db);
   if (!mz_zip_reader_extract_to_callback(arc, (mz_uint)idx, zip_dyn_write, &db, 0))
     pyl_error(vm, ek, "zip: extract failed for '%s' in '%s' (%s)", entry, zip_path,
               mz_zip_get_error_string(mz_zip_get_last_error(arc)));
@@ -276,7 +275,6 @@ static Value read_entry_at(VM& vm, mz_zip_archive* arc, const char* zip_path, in
   if (st.m_comp_size == 0 && st.m_uncomp_size > 0)
     pyl_error(vm, EXC_VALUE, "zip: entry '%s' in '%s' has no compressed data", st.m_filename, zip_path);
   ZipDynBuf db;
-  CxxGuard<ZipDynBuf> gdb(vm, &db);
   if (!mz_zip_reader_extract_to_callback(arc, (mz_uint)idx, zip_dyn_write, &db, 0))
     pyl_error(vm, EXC_VALUE, "zip: extract failed for '%s' in '%s' (%s)", st.m_filename, zip_path,
               mz_zip_get_error_string(mz_zip_get_last_error(arc)));
@@ -539,7 +537,6 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
 
   const char* env = getenv("PYLUAPLZCACHE");
   std::string base;
-  CxxGuard<std::string> gbase(vm, &base);
   bool base_is_default = !(env && *env);
   if (!base_is_default) base = env;
   else {
@@ -555,7 +552,6 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
 #endif
   }
   std::string key = std::string(zip_path) + "|" + entry;
-  CxxGuard<std::string> gkey(vm, &key);
   uint32_t content_crc = (uint32_t)mz_crc32(0, (const mz_uint8*)data, len);
   char sub[48];
   snprintf(sub, sizeof(sub), "%08x-%08x-%x",
@@ -567,7 +563,6 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
   std::error_code ec;
   fs::path dir = fs_path_of(base) / sub;  // base 来自 getenv（ACP 字节；%TEMP% 可含非 ASCII 用户名）
   fs::path dest = dir / base_name;
-  CxxGuard<fs::path> gdir(vm, &dir), gdest(vm, &dest);
 #ifndef _WIN32
   auto cache_dir_owned = [&](const fs::path& d) -> bool {
     std::string dp = d.string();
@@ -588,14 +583,12 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
       free(data);
       data = nullptr;
       std::string ds = fs_path_u8(fs_path_of(base));
-      CxxGuard<std::string> gds(vm, &ds);
       pyl_error(vm, EXC_IMPORT, "zip: cannot create cache dir '%s'", ds.c_str());
     }
     if (!cache_dir_owned(fs_path_of(base))) {
       free(data);
       data = nullptr;
       std::string ds = fs_path_u8(fs_path_of(base));
-      CxxGuard<std::string> gds(vm, &ds);
       pyl_error(vm, EXC_IMPORT, "zip: unsafe cache dir '%s'", ds.c_str());
     }
     std::error_code pec0;
@@ -604,7 +597,6 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
       free(data);
       data = nullptr;
       std::string ds = fs_path_u8(fs_path_of(base));
-      CxxGuard<std::string> gds(vm, &ds);
       pyl_error(vm, EXC_IMPORT, "zip: cannot protect cache dir '%s'", ds.c_str());
     }
   }
@@ -619,7 +611,6 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
     if (ec) {
       free(data);
       std::string ds = fs_path_u8(dir);
-      CxxGuard<std::string> gds(vm, &ds);
       pyl_error(vm, EXC_IMPORT, "zip: cannot create cache dir '%s'", ds.c_str());
     }
 #ifndef _WIN32
@@ -628,7 +619,6 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
       if (!cache_dir_owned(dir)) {
         free(data);
         std::string ds = fs_path_u8(dir);
-        CxxGuard<std::string> gds(vm, &ds);
         pyl_error(vm, EXC_IMPORT, "zip: unsafe cache dir '%s'", ds.c_str());
       }
       std::error_code pec;
@@ -636,19 +626,16 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
       if (pec || !cache_dir_safe(dir)) {  // chmod 后重新 lstat 复核 0700
         free(data);
         std::string ds = fs_path_u8(dir);
-        CxxGuard<std::string> gds(vm, &ds);
         pyl_error(vm, EXC_IMPORT, "zip: cannot protect cache dir '%s'", ds.c_str());
       }
     }
 #endif
     fs::path tmpf = dest;
-    CxxGuard<fs::path> gtmpf(vm, &tmpf);
     static std::atomic<uint64_t> tmp_seq{0};
     tmpf += ".tmp" + std::to_string((unsigned)ZIP_GETPID()) + "_" +
             std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
     {
       std::string tp = fs_path_u8(tmpf);
-      CxxGuard<std::string> gtp(vm, &tp);
       FILE* f = fs_fopen_path(tmpf, "wb");
       if (!f) {
         free(data);
@@ -674,7 +661,6 @@ char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry) {
         free(data);
         data = nullptr;
         std::string ds = fs_path_u8(dest);
-        CxxGuard<std::string> gds(vm, &ds);
         pyl_error(vm, EXC_IMPORT, "zip: cannot place '%s'", ds.c_str());
       }
     }

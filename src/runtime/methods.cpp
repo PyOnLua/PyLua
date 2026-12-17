@@ -1132,7 +1132,6 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Handl
       // 一个占位符一轮——format_value（可经 __format__ 跑用户代码）的说明串与产物在分支结束时放掉
       uint32_t j = i + 1;
       std::string key, spec;
-      CxxGuard<std::string> gkey(vm, &key), gspec(vm, &spec);  // 异常路径析构（H14）
       char conv = 0;
       while (j < s->len && s->data[j] != '}' && s->data[j] != ':' && s->data[j] != '!') {
         key.push_back(s->data[j]);
@@ -2549,7 +2548,6 @@ static Value m_set_copy(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 static void set_absorb(VM& vm, Value sv, Value itv) {
   // 目标集合可能是 C 局部新建（coerce/union）：Value 用 LocalPin 跨迭代挂根并随搬迁更新
   MoveFreeze mf(vm);
-  CxxGuard<MoveFreeze> gmf(vm, &mf);  // 迭代 __next__ 里可 GC
   LocalPin lps(vm, sv);
   IterGuard ig(vm, itv);
   Value out;
@@ -2567,7 +2565,6 @@ static Value coerce_setarg(VM& vm, Value v) {
 }
 static Value m_set_update(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MoveFreeze mf(vm);
-  CxxGuard<MoveFreeze> gmf(vm, &mf);
   Value sv = MSELF;
   LocalPin lps(vm, sv);
   set_check_mutable(vm, (Set*)v_ptr(sv), "update");
@@ -2577,7 +2574,6 @@ static Value m_set_update(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 // update 族的"按谓词删元素"公共体：drop_if_in_o=true 差集（在 o 中→删）、false 交集补（不在 o 中→删）。
 static void set_drop_update(VM& vm, Value sv, Value arg, bool drop_if_in_o) {
   MoveFreeze mf(vm);
-  CxxGuard<MoveFreeze> gmf(vm, &mf);
   LocalPin lps(vm, sv);
   Value ov = coerce_setarg(vm, arg);
   LocalPin lpo(vm, ov);
@@ -2597,7 +2593,6 @@ static void set_drop_update(VM& vm, Value sv, Value arg, bool drop_if_in_o) {
 }
 static Value m_set_intersection_update(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MoveFreeze mf(vm);
-  CxxGuard<MoveFreeze> gmf(vm, &mf);
   Value sv = MSELF;
   LocalPin lps(vm, sv);
   set_check_mutable(vm, (Set*)v_ptr(sv), "intersection_update");
@@ -2606,7 +2601,6 @@ static Value m_set_intersection_update(VM& vm, uint32_t args_base, int nargs, Ha
 }
 static Value m_set_difference_update(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MoveFreeze mf(vm);
-  CxxGuard<MoveFreeze> gmf(vm, &mf);
   Value sv = MSELF;
   LocalPin lps(vm, sv);
   set_check_mutable(vm, (Set*)v_ptr(sv), "difference_update");
@@ -2616,7 +2610,6 @@ static Value m_set_difference_update(VM& vm, uint32_t args_base, int nargs, Hand
 static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "symdiff_update");
   MoveFreeze mf(vm);
-  CxxGuard<MoveFreeze> gmf(vm, &mf);
   Value sv = MSELF;
   LocalPin lps(vm, sv);
   set_check_mutable(vm, (Set*)v_ptr(sv), "symmetric_difference_update");
@@ -2649,7 +2642,6 @@ static Value m_set_symdiff_update(VM& vm, uint32_t args_base, int nargs, Handle<
 // 产新集合族（frozen 随 receiver）
 static Set* set_copy_of(VM& vm, Value sv) {
   MoveFreeze mf(vm);
-  CxxGuard<MoveFreeze> gmf(vm, &mf);
   LocalPin lps(vm, sv);
   Rooted<Set*> out(vm, pyl_new_set(vm, ((Set*)v_ptr(sv))->frozen != 0));  // L3：构造窗挂根
   for (uint32_t i = 0; i < ((Set*)v_ptr(sv))->items->esize; i++) {
@@ -2727,7 +2719,6 @@ static Value m_set_symdiff(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) 
 // 谓词公共体：遍历 a 的元素查 b——want_in=true 要求全部在（子集/超集）、false要求全部不在（不相交）
 static bool set_all_in(VM& vm, Value av, Value bv, bool want_in) {
   MoveFreeze mf(vm);
-  CxxGuard<MoveFreeze> gmf(vm, &mf);
   LocalPin lpa(vm, av), lpb(vm, bv);
   RootScope scope(vm);
   RootScope::Slot pk = scope.slot(VAL_NONE);
@@ -3688,7 +3679,6 @@ static Value m_int_from_bytes(VM& vm, uint32_t args_base, int nargs, Handle<Dict
   PinGuard pg(vm, pinv);
   bool neg = false;
   std::vector<uint8_t> comp;
-  CxxGuard<std::vector<uint8_t>> gcv(vm, &comp);
   if (signed_ && n > 0 && (p[little ? n - 1 : 0] & 0x80)) {  // 最高位为 1：二补码负数
     neg = true;
     comp.assign(p, p + n);

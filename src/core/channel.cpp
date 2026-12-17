@@ -531,7 +531,6 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
     pyl_error(vm, EXC_TYPE, "spawn channels must be a list");
   List* chs = (List*)v_ptr(chl);
   std::vector<int> cids;
-  CxxGuard<std::vector<int>> gcids(vm, &cids);  // 下方 gc_alloc/启动失败 pyl_error 可抛异常
   for (uint32_t i = 0; i < chs->size; i++) {
     Value v = chs->items[i];
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_CHANNEL))
@@ -542,7 +541,6 @@ static Value n_spawn(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   const char* sd = vm.script_dir ? vm.script_dir : "";
   // 先拷贝实参字节（bytearray 可搬且数据可能被重分配；后续 gc_alloc 前没有 VM 回调，此处安全）
   std::string args_ser_copy(args_data, args_len);
-  CxxGuard<std::string> gargs(vm, &args_ser_copy);
   // 前置分配 ThreadH：避免启线程后再分配 OOM 导致 ThreadImpl 永久泄漏
   ThreadH* th = (ThreadH*)gc_alloc(vm, T_THREAD, sizeof(ThreadH));
   th->tid = 0;
@@ -649,7 +647,6 @@ static Value n_result(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
     pyl_error(vm, EXC_TYPE, "result expects a thread");
   int tid = ((ThreadH*)v_ptr(tv))->tid;
   bool ok; std::string payload;
-  CxxGuard<std::string> gpayload2(vm, &payload);  // 结果文本跨 pyl_str_new/pyl_new_tuple
   { std::lock_guard<std::mutex> g(g_m);
     ThreadImpl* t = thread_find(tid);
     if (!t || !t->done) return VAL_NONE;
@@ -691,7 +688,6 @@ static Value n_watch(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   int tid = ((ThreadH*)v_ptr(obj))->tid;
   bool ok = false, have = false;
   std::string payload;
-  CxxGuard<std::string> gpayload3(vm, &payload);
   { std::lock_guard<std::mutex> g(g_m);
     ThreadImpl* t = thread_find(tid);
     if (t && t->done) { ok = t->ok; payload.assign(t->text, t->len); have = true; }
@@ -808,7 +804,6 @@ static Value n_result_ser(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   int tid = ((ThreadH*)v_ptr(tv))->tid;
   bool done = false, ok = false;
   std::string payload;
-  CxxGuard<std::string> gpayload(vm, &payload);
   {
     std::lock_guard<std::mutex> g(g_m);
     ThreadImpl* t = thread_find(tid);
@@ -868,7 +863,6 @@ static Value n_watch_ser(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   int tid = ((ThreadH*)v_ptr(obj))->tid;
   bool ok = false, have = false;
   std::string payload;
-  CxxGuard<std::string> gpayload(vm, &payload);
   {
     std::lock_guard<std::mutex> g(g_m);
     ThreadImpl* t = thread_find(tid);

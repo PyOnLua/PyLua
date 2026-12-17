@@ -191,7 +191,6 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Handle<Dict> kw) {
   c->slots[slot].val = r;
   uint64_t key_uid = v_is_ptr(key) ? gc_obj_uid(vm, v_ptr(key)) : 0;
   LruSlotRollback rb{c, &vm, slot, key_uid};
-  CxxGuard<LruSlotRollback> grb(vm, &rb);
   // 槽位数组不被 GC 遍历持有者单独登记：老年代缓存写幼年键/值须补写屏障（否则下轮 minor 误收）
   gc_barrier(vm, (GCObject*)c, key);
   gc_barrier(vm, (GCObject*)c, r);

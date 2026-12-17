@@ -237,14 +237,12 @@ static Value zn_compress(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw)
   bool gz = wbits >= 25;                 // gzip 容器
   int lvl = level < 0 ? MZ_DEFAULT_LEVEL : (int)level;
   std::string out;
-  CxxGuard<std::string> gout(vm, &out);  // pyl_new_bytes OOM 异常（输出可达输入规模）
   if (wbits == 15) {
     mz_ulong cap = mz_compressBound(dn);
     uint8_t* buf = (uint8_t*)malloc(cap ? (size_t)cap : 1);
     if (!buf) pyl_error(vm, EXC_VALUE, "zlib: out of memory");
     RawBufOwner rb;  // pyl_new_bytes 可 OOM 长跳：缓冲须有属主
     rb.p = (char*)buf;
-    CxxGuard<RawBufOwner> grb(vm, &rb);
     mz_ulong ol = cap;
     int rc = mz_compress2(buf, &ol, d, dn, lvl);
     if (rc != MZ_OK) zthrow(vm, "compress failed (rc=%d)", rc);  // rb 负责 free
@@ -261,7 +259,6 @@ static Value zn_compress(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw)
   if (gz) {  // gzip 容器（RFC 1952；FLG=0、mtime=0、OS=255）
     uint32_t crc = (uint32_t)mz_crc32(0, d, dn);
     std::string gz;
-    CxxGuard<std::string> ggz(vm, &gz);  // swap 后 out 持有本缓冲；gz 侧为旧 out（同样需属主）
     gz.push_back((char)0x1f);
     gz.push_back((char)0x8b);
     gz.push_back((char)8);
@@ -295,7 +292,6 @@ static Value zn_decompress(VM& vm, uint32_t args_base, int nargs, Handle<Dict> k
   }
   if (wbits == 0) wbits = 15;  // zlib 语义：0=按头（对齐结果）
   std::string out;
-  CxxGuard<std::string> gout2(vm, &out);  // 解压产物可 256MB；pyl_new_bytes OOM 异常
   if (wbits >= 25 && wbits <= 31) {
     z_gzip_decompress(vm, d, dn, out);
   } else if ((wbits >= 9 && wbits <= 15) || (wbits >= -15 && wbits <= -9)) {

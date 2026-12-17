@@ -831,7 +831,6 @@ static Value m_u32_translate(VM& vm, uint32_t args_base, int nargs, Handle<Dict>
     pyl_error(vm, EXC_TYPE, "translate() argument must be a dict");
   U32Str* u = as_u32(vm, ps.get(), "translate");
   std::vector<uint32_t> out;
-  CxxGuard<std::vector<uint32_t>> gout(vm, &out);
   out.reserve(u->len);
   auto push_cp = [&](uint32_t cp) {
     if (out.size() > 0xFFFFFFFFull)

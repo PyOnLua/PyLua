@@ -114,11 +114,9 @@ struct Conv<std::vector<T>> {
     List* l = (List*)v_ptr(v);
     RootScope scope(vm);
     std::vector<RootScope::Slot> slots;
-    CxxGuard<std::vector<RootScope::Slot>> gslots(vm, &slots);
     slots.reserve(l->size);
     for (uint32_t i = 0; i < l->size; i++) slots.push_back(scope.slot(l->items[i]));
     std::vector<T> out;
-    CxxGuard<std::vector<T>> gout(vm, &out);
     out.reserve(slots.size());
     for (RootScope::Slot s : slots) out.push_back(Conv<T>::from(vm, scope.get(s)));
     return out;
@@ -146,7 +144,6 @@ static M map_conv_from(VM& vm, Value v) {
   // 键值先成对拷进局部数组并挂根，再转换（同 Conv<vector>::from）：键的转换可重入脚本，其间原字典可能被改写或回收——之后不再读 d 的内部结构
   RootScope scope(vm);
   std::vector<RootScope::Slot> kvs;
-  CxxGuard<std::vector<RootScope::Slot>> gkvs(vm, &kvs);
   kvs.reserve((size_t)d->elive * 2);
   for (uint32_t i = 0; i < d->esize; i++) {
     Value k = d->entries[i].k;
@@ -155,13 +152,11 @@ static M map_conv_from(VM& vm, Value v) {
     kvs.push_back(scope.slot(d->entries[i].v));
   }
   M out;
-  CxxGuard<M> gout(vm, &out);
   using K = typename M::key_type;
   using V = typename M::mapped_type;
   for (size_t i = 0; i + 1 < kvs.size(); i += 2) {
     // 键值顺序转换、各自成句：先转好的键挂 CxxGuard——值转换失败（异常展开）时不泄漏
     std::remove_cv_t<std::remove_reference_t<K>> k = Conv<K>::from(vm, scope.get(kvs[i]));
-    CxxGuard<std::remove_cv_t<std::remove_reference_t<K>>> gk(vm, &k);
     std::remove_cv_t<std::remove_reference_t<V>> v = Conv<V>::from(vm, scope.get(kvs[i + 1]));
     out.emplace(std::move(k), std::move(v));
   }
@@ -212,7 +207,6 @@ struct Conv<std::pair<A, B>> {
     using DA = std::remove_cv_t<std::remove_reference_t<A>>;
     using DB = std::remove_cv_t<std::remove_reference_t<B>>;
     DA a = Conv<A>::from(vm, ((Tuple*)v_ptr(pt.get()))->items[0]);
-    CxxGuard<DA> ga(vm, &a);
     DB b = Conv<B>::from(vm, ((Tuple*)v_ptr(pt.get()))->items[1]);
     return {a, b};
   }
@@ -249,7 +243,6 @@ struct Conv<std::tuple<Ts...>> {
   static std::tuple<Ts...> from_impl(VM& vm, const PinGuard& pt, std::index_sequence<I...>) {
     // 已转换的成员由 unique_ptr 持有、整体挂 CxxGuard：后续成员转换失败时经清理链释放
     Holders ptrs;
-    CxxGuard<Holders> gptrs(vm, &ptrs);
     int order[] = {0, from_one<I>(vm, pt, ptrs)..., 0};  // 花括号初始化列表保证从左到右
     (void)order;
     return std::tuple<Ts...>(std::move(*std::get<I>(ptrs))...);
@@ -382,7 +375,6 @@ static Value host_conv_ret(VM& vm, Fn&& fn) {
   using DR = std::remove_cv_t<std::remove_reference_t<Ret>>;
   DR res = fn();
   if constexpr (!std::is_trivially_destructible_v<DR>) {
-    CxxGuard<DR> gres(vm, &res);
     return Conv<Ret>::to(vm, res);
   } else {
     return Conv<Ret>::to(vm, res);
@@ -748,7 +740,6 @@ class Engine {
       size_t rd = fread(src.data(), 1, (size_t)sz, f);
       src.resize(rd);
     }
-    CxxGuard<std::string> gsrc(*vm_, &src);  // 编译/执行 OOM 异常时释放源缓冲
     // __file__ = 脚本文件绝对路径（run_source 则不定义——与 CLI / CPython 同）
     return pyl_run_source_env(*vm_, src.data(), (uint32_t)src.size(), path, ::pyl::root_arg<Dict>(*vm_, env()), path);
   }

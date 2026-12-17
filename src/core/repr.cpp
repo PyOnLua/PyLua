@@ -588,7 +588,6 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
 Str* pyl_repr(VM& vm, Value v) {
   PYL_APICHECK_VALUE(vm, v, "pyl_repr");
   ReprActiveScope scope;  // 异常展开经过 repr 时由守卫恢复活跃路径水位（审计-11 H10）
-  CxxGuard<ReprActiveScope> gscope(vm, &scope);
   return repr_impl(vm, v, 0);
 }
 
@@ -615,7 +614,6 @@ Str* pyl_strvalue(VM& vm, Value v) {
     }
   }
   ReprActiveScope scope;  // 异常展开经过 repr 时由守卫恢复活跃路径水位（审计-11 H10）
-  CxxGuard<ReprActiveScope> gscope(vm, &scope);
   return repr_impl(vm, v, 0);
 }
 

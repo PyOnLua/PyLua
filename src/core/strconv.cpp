@@ -421,7 +421,6 @@ Str* format_value(VM& vm, Value v, Str* spec) {
         Str* s0 = bi_to_base_str(vm, bi, type == 'b' ? 2 : type == 'o' ? 8 : 16);
         if (type == 'X') {
           std::string up(s0->data, s0->len);
-          CxxGuard<std::string> gup(vm, &up);
           for (auto& ch : up)
             if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
           body = pyl_str_new(vm, up.data(), (uint32_t)up.size(), false);
@@ -517,7 +516,6 @@ Str* format_value(VM& vm, Value v, Str* spec) {
       dend++;
     }
     std::string P, D(body->data + s0, dend - s0), R(body->data + dend, body->len - dend);
-    CxxGuard<std::string> gP(vm, &P), gD(vm, &D), gR(vm, &R);
     if (s0) P = "-";
     else if (sign == '+') P = "+";
     else if (sign == ' ') P = " ";
@@ -546,7 +544,6 @@ Str* format_value(VM& vm, Value v, Str* spec) {
       D.swap(G);
     }
     std::string all = P + D + R;
-    CxxGuard<std::string> gall(vm, &all);
     body = pyl_str_new(vm, all.data(), (uint32_t)all.size(), false);
     split = (uint32_t)P.size();
   }
@@ -654,7 +651,6 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
     // 映射键 %(name)...：括号内允许嵌套括号，按配平找闭括号
     bool map_key = false;
     std::string mkey;
-    CxxGuard<std::string> gmkey(vm, &mkey);
     if (i < fmt->len && fmt->data[i] == '(') {
       uint32_t j = i + 1;
       int depth = 1;
@@ -826,7 +822,6 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
     if (need < 0) need = 0;
     char buf[512];
     std::vector<char> big;
-    CxxGuard<std::vector<char>> gbig(vm, &big);
     char* out = buf;
     size_t outsz = sizeof(buf);
     if (need >= (int)sizeof(buf)) {

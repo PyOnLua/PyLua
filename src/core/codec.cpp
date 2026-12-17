@@ -479,9 +479,7 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
     pyl_error(vm, EXC_MEMORY, "out of memory (win path transcode)");
   }
   RawPtrOwner ow{w};
-  CxxGuard<RawPtrOwner> g_w(vm, &ow);
   RawPtrOwner ou8{u8s};
-  CxxGuard<RawPtrOwner> g_u8(vm, &ou8);
   int wn = 0;
   for (uint32_t p = 0; p < s->len;) {
     uint32_t adv = 0;
@@ -526,11 +524,8 @@ static Bytes* win_encode(VM& vm, Str* s, uint32_t cp, Str* encName, ErrMode em) 
   wchar_t* w2 = nullptr;    // ignore：紧凑后的可映射码点
   char* run = nullptr;      // 段转换的结果
   RawPtrOwner owhole{nullptr};
-  CxxGuard<RawPtrOwner> g_whole(vm, &owhole);
   RawPtrOwner ow2{nullptr};
-  CxxGuard<RawPtrOwner> g_w2(vm, &ow2);
   RawPtrOwner orun{nullptr};
-  CxxGuard<RawPtrOwner> g_run(vm, &orun);
   auto fail_enc = [&](int i) {  // 严格模式的异常（位置 = 该码点的起始字节；先取出再释放）
     uint32_t at = u8s[i];
     owhole.p = nullptr;
@@ -712,7 +707,6 @@ static Str* win_stateful_decode(VM& vm, const uint8_t* p, uint32_t n, uint32_t c
     }
     if (rc == 1 && emit) {
       RawPtrOwner ow{w};
-      CxxGuard<RawPtrOwner> g_w(vm, &ow);
       for (int k = 0; k < wn; k++) {
         uint32_t cpv = (uint32_t)w[k];
         if (w[k] >= 0xD800 && w[k] <= 0xDBFF && k + 1 < wn && w[k + 1] >= 0xDC00 &&
@@ -925,7 +919,6 @@ static Bytes* iconv_encode(VM& vm, Str* s, const char* enc, Str* encName, ErrMod
   }
   if (cd == (iconv_t)-1) return nullptr;
   IconvAuto ia{cd};
-  CxxGuard<IconvAuto> giai(vm, &ia);
   StrBuf sb;
   sb.init();
   SbGuard gsb(vm, sb);  // put/收尾分配可 OOM 长跳：登记兜底（长跳时 free_buf）
@@ -996,7 +989,6 @@ static Str* iconv_decode(VM& vm, const uint8_t* p, uint32_t n, const char* enc,
   }
   if (cd == (iconv_t)-1) return nullptr;
   IconvAuto ia{cd};
-  CxxGuard<IconvAuto> giai(vm, &ia);
   StrBuf sb;
   sb.init();
   SbGuard gsb(vm, sb);  // put/收尾分配可 OOM 长跳：登记兜底（长跳时 free_buf）

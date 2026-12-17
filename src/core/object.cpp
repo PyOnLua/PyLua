@@ -2367,7 +2367,6 @@ uint64_t pyl_hash(VM& vm, Value v) {
       Tuple* t = (Tuple*)o;
       if (!t->hash_ok) {
         CmpDepthGuard dg = cmp_depth_enter(vm);
-        CxxGuard<CmpDepthGuard> gdg(vm, &dg);
         PinGuard pt(vm, v);  // 嵌套元组元素 __hash__ 可能清空外层容器并 GC（元组也可能被搬迁）
         uint64_t h = 1469598103934665603ull;
         for (uint32_t i = 0;; i++) {  // nogc: 逐元素递归求哈希，只产出整数
@@ -2413,7 +2412,6 @@ uint64_t pyl_hash(VM& vm, Value v) {
       if (!s->frozen)
         pyl_error(vm, EXC_TYPE, "unhashable type: 'set'");  // frozenset 可哈希（元素无序和）
       CmpDepthGuard dg = cmp_depth_enter(vm);
-      CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       PinGuard ps(vm, v);  // 嵌套 frozenset 元素 __hash__ 可能清空外层容器并 GC（集合也可能被搬迁）
       uint64_t h = 0;
       for (uint32_t i = 0;; i++) {  // nogc: 逐元素递归求哈希，只产出整数
@@ -2455,7 +2453,6 @@ uint64_t pyl_hash(VM& vm, Value v) {
     }
     case T_SLICE: {  // 三分量哈希（CPython 3.12+ 可哈希；槽位任意值——分量可能跑用户 __hash__）
       CmpDepthGuard dg = cmp_depth_enter(vm);
-      CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       LocalPin ps(vm, v);  // 分量 __hash__ 可能清空持有容器并 GC
       uint64_t h = 1469598103934665603ull;
       for (int i = 0; i < 3; i++) {  // nogc: 逐分量递归求哈希，只产出整数（tuple 同型 FNV）
@@ -2698,7 +2695,6 @@ bool pyl_eq(VM& vm, Value a, Value b) {
                      // 非 slice 恒 False——槽位任意值，分量相等可跑用户 __eq__）
       if (ob->tt != T_SLICE) return false;
       CmpDepthGuard dg = cmp_depth_enter(vm);
-      CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       Slice* x = (Slice*)oa, * y = (Slice*)ob;
       LocalPin pa(vm, a), pb(vm, b);
       auto SX = [&]() -> Slice* { return (Slice*)v_ptr(pa.get()); };
@@ -2718,7 +2714,6 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       List* la = (List*)oa, * lb = (List*)ob;
       if (la->size != lb->size) return false;
       CmpDepthGuard dg = cmp_depth_enter(vm);
-      CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       PinGuard pa(vm, a), pb(vm, b);
       PinGuard pea(vm, VAL_NONE), peb(vm, VAL_NONE);
       for (uint32_t i = 0;; i++) {  // nogc: 每轮只产出布尔（pyl_eq），本轮不产根
@@ -2739,7 +2734,6 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       Tuple* ta = (Tuple*)oa, * tb = (Tuple*)ob;
       if (ta->len != tb->len) return false;
       CmpDepthGuard dg = cmp_depth_enter(vm);
-      CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       PinGuard pa(vm, a), pb(vm, b);
       for (uint32_t i = 0;; i++) {  // nogc: 同上
         ta = (Tuple*)v_ptr(pa.get());
@@ -2753,7 +2747,6 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       Dict* da = (Dict*)oa, * db = (Dict*)ob;
       if (da->elive != db->elive) return false;
       CmpDepthGuard dg = cmp_depth_enter(vm);
-      CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       PinGuard pa(vm, a), pb(vm, b);
       PinGuard pk(vm, VAL_NONE), pv(vm, VAL_NONE), po(vm, VAL_NONE);
       for (uint32_t i = 0;; i++) {  // nogc: 逐元素比较，只取布尔结果
@@ -2792,7 +2785,6 @@ bool pyl_eq(VM& vm, Value a, Value b) {
       Set* sa = (Set*)oa, * sb = (Set*)ob;
       if (sa->items->elive != sb->items->elive) return false;
       CmpDepthGuard dg = cmp_depth_enter(vm);
-      CxxGuard<CmpDepthGuard> gdg(vm, &dg);
       PinGuard pa(vm, a), pb(vm, b);
       PinGuard pk(vm, VAL_NONE);
       Value out;
@@ -2859,7 +2851,6 @@ static inline Value payload_for_order(VM& vm, Value v, bool sets) {
 // a ⊆ b（集合偏序；裸集合与 set 子类共用）。
 bool pyl_set_subset(VM& vm, Value a, Value b) {
   CmpDepthGuard dg = cmp_depth_enter(vm);
-  CxxGuard<CmpDepthGuard> gdg(vm, &dg);
   PinGuard pa(vm, a), pb(vm, b), pk(vm, VAL_NONE);
   Value vo;
   for (uint32_t i = 0;; i++) {  // nogc: 每轮只调 dict_get，本轮不产出对象
@@ -3055,7 +3046,6 @@ int pyl_cmp(VM& vm, Value a, Value b, uint8_t cmpop) {
       case T_U32STR: return u32str_cmp((U32Str*)v_ptr(a), (U32Str*)v_ptr(b));
       case T_LIST: case T_TUPLE: {
         CmpDepthGuard dg = cmp_depth_enter(vm);
-        CxxGuard<CmpDepthGuard> gdg(vm, &dg);
         // 按各自的类型取长度与元素（tuple 不可变；list 每轮重取）
         auto len_of = [](Value v) -> uint32_t {
           return v_ptr(v)->tt == T_LIST ? ((List*)v_ptr(v))->size : ((Tuple*)v_ptr(v))->len;
@@ -3081,7 +3071,6 @@ int pyl_cmp(VM& vm, Value a, Value b, uint8_t cmpop) {
       case T_SLICE: {  // (start, stop, step) 分量元组字典序（CPython slice_richcompare 打包元组同型；
                        // 分量可跑用户 __eq__/比较 dunder——先拷出钉住）
         CmpDepthGuard dg = cmp_depth_enter(vm);
-        CxxGuard<CmpDepthGuard> gdg(vm, &dg);
         LocalPin pa(vm, a), pb(vm, b);
         for (int i = 0; i < 3; i++) {  // nogc: 逐分量比较，只取结果
           Slice* sa = (Slice*)v_ptr(a), * sb = (Slice*)v_ptr(b);
@@ -4608,7 +4597,6 @@ static bool type_getset_attr(VM& vm, Type* t, Str* name, Value* out) {
   bool is_base = str_eq(name, pyl_str_c(vm, "__base__"));
   if (!is_mro && !is_bases && !is_base) return false;
   std::vector<Value> vs;
-  CxxGuard<std::vector<Value>> gvs(vm, &vs);
   if (is_mro) {
     for (uint32_t i = 0; i < t->nmro; i++) vs.push_back(v_ptrv(t->mro[i]));
   } else if (t->bases && t->nbases) {
@@ -4814,7 +4802,6 @@ Value pyl_code_from_proto(VM& vm, Proto* p) {
   // co_varnames：形参 → 仅关键字 → *args → **kwargs → 其余局部（CPython 顺序）
   std::vector<Value> names;
   std::vector<Value> runs;
-  CxxGuard<std::vector<Value>> gnames(vm, &names), gruns(vm, &runs);
   if (p->varnames && p->nvarnames) {
     uint32_t i = 0;
     for (; i < p->nparam_names && i < p->nvarnames; i++) names.push_back(v_ptrv(p->varnames[i]));
@@ -5877,7 +5864,6 @@ struct bslab_release_guard {
 static Value slice_container(VM& vm, Value obj, Slice* sl) {
   // 切片边界转换会跑 __index__：期间 obj 不得搬迁（items/n 在下面按值使用）
   MoveFreeze mf(vm);
-  CxxGuard<MoveFreeze> gmf(vm, &mf);
   if (v_is_byteslike(obj)) {  // 字节级切片（无码点表）→ 同型返回；先计数一次分配
     uint32_t n = v_bl_len(obj);
     int64_t lo, hi, st;
@@ -6018,7 +6004,6 @@ static Value slice_container(VM& vm, Value obj, Slice* sl) {
 static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
   // 跨迭代/切片转换的裸指针窗口：本段只收集不搬迁（值物化与 __index__ 都可能 GC）
   MoveFreeze mf(vm);
-  CxxGuard<MoveFreeze> gmf(vm, &mf);
   // sl 可能只被宿主的临时 Value 持有：迭代器回调里 gc.collect() 仍可回收（MoveFreeze 只禁
   // 搬迁不禁回收），故挂根；同族 bytearray_assign_slice / arr_assign_slice_impl 同款。
   Rooted<Slice*> rsl(vm, sl);
@@ -6069,7 +6054,6 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
 
 static void list_del_slice(VM& vm, List* l, Slice* sl) {
   MoveFreeze mf(vm);  // slice_bounds 的 __index__ 可能 GC：本段只收集不搬迁
-  CxxGuard<MoveFreeze> gmf(vm, &mf);
   int64_t lo, hi, st;
   slice_bounds(vm, (int64_t)l->size, ::pyl::root_arg(vm, sl), &lo, &hi, &st);
   uint32_t n = l->size;

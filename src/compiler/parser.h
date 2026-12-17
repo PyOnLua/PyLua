@@ -184,7 +184,6 @@ struct Parser {
   Node* parse_statement() {
     if (at_op(P_AT)) {  // 装饰器
       std::vector<Node*> decos;
-      CxxGuard<std::vector<Node*>> gdecos(vm, &decos);  // OOM 异常路径析构保护（审计-11 H14c）
       while (at_op(P_AT)) {
         advance();
         Node* d = parse_expr();
@@ -1125,7 +1124,6 @@ struct Parser {
   // 解析或模式（p1 | p2）：每个备选独立捕获集合，集合必须一致；捕获并入外层 caps
   Node* parse_pat_or(std::vector<Str*>* caps) {
     std::vector<Str*> b0;
-    CxxGuard<std::vector<Str*>> gb0(vm, &b0);
     Node* first = parse_pattern_term(&b0);
     if (!first) return nullptr;
     if (!at_op(P_BOR)) {
@@ -1137,7 +1135,6 @@ struct Parser {
     while (at_op(P_BOR)) {
       advance();
       std::vector<Str*> bn;
-      CxxGuard<std::vector<Str*>> gbn(vm, &bn);
       Node* alt = parse_pattern_term(&bn);
       if (!alt) return nullptr;
       if (!pat_caps_same(b0, bn)) {
@@ -1151,7 +1148,6 @@ struct Parser {
   }
   Node* parse_pattern() {
     std::vector<Str*> caps;
-    CxxGuard<std::vector<Str*>> gcaps(vm, &caps);  // OOM 异常路径析构保护（审计-11 H14c）
     Node* top = parse_pat_or(&caps);
     if (!top) return nullptr;
     return wrap_as_pattern(top, &caps);
@@ -1378,7 +1374,6 @@ struct Parser {
         Str* seg = cur().str;
         advance();
         std::string dotted(im->str->data, im->str->len);
-        CxxGuard<std::string> gdotted(vm, &dotted);  // OOM 异常路径析构保护（审计-11 H14c）
         dotted.push_back('.');
         dotted.append(seg->data, seg->len);
         im->str = pyl_str_new(vm, dotted.data(), (uint32_t)dotted.size(), true);
@@ -1406,7 +1401,6 @@ struct Parser {
     }
     n->op = level;  // 相对层级（0 = 绝对）
     std::string mod;
-    CxxGuard<std::string> gmod(vm, &mod);  // OOM 异常路径析构保护（审计-11 H14c）
     if (at(TK_NAME)) {
       mod = cur().str->data;
       advance();
@@ -1425,7 +1419,6 @@ struct Parser {
     // n->str：相对 → "."×level + rest；绝对 → 原名
     if (level) {
       std::string rel(level, '.');
-      CxxGuard<std::string> grel(vm, &rel);  // OOM 异常路径析构保护（审计-11 H14c）
       rel += mod;
       n->str = pyl_str_new(vm, rel.data(), (uint32_t)rel.size(), true);
     } else {
@@ -1723,8 +1716,6 @@ struct Parser {
     if (!first) return nullptr;
     std::vector<int> ops;
     std::vector<Node*> vals;
-    CxxGuard<std::vector<int>> gops(vm, &ops);       // OOM 异常路径析构保护（审计-11 H14c）
-    CxxGuard<std::vector<Node*>> gvals(vm, &vals);
     vals.push_back(first);
     while (true) {
       int op = 0;
@@ -2082,7 +2073,6 @@ struct Parser {
         bool is_fstr = (t.kind == TK_FSTRING);
         bool byts = (t.kind == TK_STRING && t.byts != 0);
         std::vector<FStrPart> parts;
-        CxxGuard<std::vector<FStrPart>> gparts(vm, &parts);
         Str* s = nullptr;  // 纯 str 拼接结果（is_fstr == false 时用）
         StrBuf cat;        // 相邻普通串累积缓冲（循环外复用——旧版每步新建并复制全前缀 O(N²)）
         cat.init();

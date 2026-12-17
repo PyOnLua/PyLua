@@ -1037,7 +1037,6 @@ Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (!type_qual_parts(vm, t, &mod, &qn))
       pyl_error(vm, EXC_TYPE, "register: class has no __module__/__qualname__");
     std::string kbuf;               // 异常 安全：落点析构由 CxxGuard 登记
-    CxxGuard<std::string> gk(vm, &kbuf);
     kbuf.append(mod->data, mod->len);
     kbuf.push_back('.');
     kbuf.append(qn->data, qn->len);
@@ -1105,7 +1104,6 @@ Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
     // bytearray 可被 __setstate__ 用户代码修改/重分配（可搬且 data 会 realloc），先拷贝一份稳定输入
     std::string copy;
     if (len) copy.assign(data, len);
-    CxxGuard<std::string> gc(vm, &copy);
     return ser_decode(vm, len ? copy.data() : "", len, ::pyl::root_arg<Dict>(vm, classes), sv);
   }
   return ser_decode(vm, data, len, ::pyl::root_arg<Dict>(vm, classes), sv);
