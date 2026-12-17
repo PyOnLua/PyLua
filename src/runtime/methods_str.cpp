@@ -1,0 +1,1254 @@
+// methods_str.cpp — str 内建方法与 Unicode 大小写/查找支撑
+
+#include "methods_internal.h"
+
+namespace pyl {
+
+// ---------------- str ---------------- ---- Unicode 大小写：码点级 utf8 工具 + 映射底座
+static uint32_t uc_dec(const char* p, const char* end, uint32_t* adv) {
+  // 统一走容错解码器：非法/截断/坏续字节/超长编码口径与 len/index 完全相同
+  return pyl_utf8_decode_tolerant(p, end, adv);
+}
+// mode：0=upper 1=lower 2=title 专属回落 upper（title 词首：title 映射优先，无则 upper）
+static void case_put(VM& vm, StrBuf& sb, uint32_t cp, int mode) {
+  uint32_t fl;
+  if (mode == 0) {
+    const char* fs = pyl_uni_upper_full(cp, &fl);
+    if (fs) { sb.put(vm, fs, fl); return; }
+  } else if (mode == 1) {
+    const char* fs = pyl_uni_lower_full(cp, &fl);
+    if (fs) { sb.put(vm, fs, fl); return; }
+  } else {
+    const char* fs = pyl_uni_title_full(cp, &fl);
+    if (fs) { sb.put(vm, fs, fl); return; }
+    uint32_t t = pyl_uni_title1(cp);
+    if (t != 0xFFFFFFFF) {
+      char b[4]; uint32_t n = pyl_utf8_enc(b, t); sb.put(vm, b, n); return;
+    }
+    const char* fu = pyl_uni_upper_full(cp, &fl);
+    if (fu) { sb.put(vm, fu, fl); return; }
+  }
+  uint32_t m = mode == 1 ? pyl_uni_lower1(cp) : pyl_uni_upper1(cp);
+  char b[4];
+  uint32_t n = pyl_utf8_enc(b, m);
+  sb.put(vm, b, n);
+}
+// 向后是否还有 cased 字符（final sigma 判定：Unicode 语义=跳过 Case_Ignorable 后首个字符 cased 才算——遇非 ignorable 非 cased（如空格）即停；近似跳组合记号0x300-0x36F 区，更偏门 ignorable 记档不处理）
+static bool has_cased_after(const char* p, const char* e) {
+  while (p < e) {
+    uint32_t adv;
+    uint32_t cp = uc_dec(p, e, &adv);
+    if (pyl_uni_case_cased(cp)) return true;
+    if (!(cp >= 0x300 && cp <= 0x36F)) return false;   // 非 ignorable：停
+    p += adv;
+  }
+  return false;
+}
+
+// 上下文敏感 lower（final sigma 归一入口）：p/adv 定位当前字符、e 串尾
+static void case_put_lower_ctx(VM& vm, StrBuf& sb, uint32_t cp, const char* p,
+                               uint32_t adv, const char* e, bool prev_cased) {
+  if (cp == 0x3A3) {
+    char b[4];
+    uint32_t n = pyl_utf8_enc(b, (prev_cased && !has_cased_after(p + adv, e)) ? 0x3C2 : 0x3C3);
+    sb.put(vm, b, n);
+    return;
+  }
+  case_put(vm, sb, cp, 1);
+}
+
+static Str* str_map_case(VM& vm, Str* s, int mode) {
+  StrBuf sb;
+  sb.init();
+  SbGuard sbg(vm, sb);
+  const char* p = s->data;
+  const char* e = p + s->len;
+  bool prev_cased = false;
+  while (p < e) {
+    uint32_t adv;
+    uint32_t cp = uc_dec(p, e, &adv);
+    if (mode == 1)
+      case_put_lower_ctx(vm, sb, cp, p, adv, e, prev_cased);
+    else
+      case_put(vm, sb, cp, mode);
+    if (!(cp >= 0x300 && cp <= 0x36F)) prev_cased = pyl_uni_case_cased(cp);
+    p += adv;
+  }
+  return sb.finish(vm, false);
+}
+
+void str_no_kw(VM& vm, Handle<Dict> kw, const char* who) {
+  if (!kw || !kw->elive) return;
+  for (uint32_t i = 0; i < kw->esize; i++) {
+    Entry& e = kw->entries[i];
+    if (v_is_ptr(e.k) && v_ptr(e.k)->tt == T_STR) {
+      Str* ks = (Str*)v_ptr(e.k);
+      pyl_error(vm, EXC_TYPE, "%s() got an unexpected keyword argument '%.*s'", who,
+                (int)ks->len, ks->data);
+    }
+  }
+  pyl_error(vm, EXC_TYPE, "%s() takes no keyword arguments", who);
+}
+void str_noargs(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw, const char* who) {
+  (void)args_base;
+  if (nargs != 1) pyl_error(vm, EXC_TYPE, "%s() takes no arguments (%d given)", who, nargs - 1);
+  str_no_kw(vm, kw, who);
+}
+static void str_maxargs(VM& vm, uint32_t args_base, int nargs, int maxargs, Handle<Dict> kw,
+                        const char* who) {
+  (void)args_base;
+  if (nargs - 1 > maxargs)
+    pyl_error(vm, EXC_TYPE, "%s() takes at most %d argument%s (%d given)", who, maxargs,
+              maxargs == 1 ? "" : "s", nargs - 1);
+  str_no_kw(vm, kw, who);
+}
+static Value str_kw_get(VM& vm, Handle<Dict> kw, const char* key) {
+  Value out = VAL_UNDEF;
+  if (kw && kw->elive && dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, key), &out)) return out;
+  return VAL_UNDEF;
+}
+static void str_kw_reject_other(VM& vm, Handle<Dict> kw, const char* k1, const char* k2,
+                                const char* who) {
+  if (!kw || !kw->elive) return;
+  size_t l1 = k1 ? strlen(k1) : 0, l2 = k2 ? strlen(k2) : 0;
+  for (uint32_t i = 0; i < kw->esize; i++) {
+    Entry& e = kw->entries[i];
+    if (!v_is_ptr(e.k) || v_ptr(e.k)->tt != T_STR) continue;
+    Str* ks = (Str*)v_ptr(e.k);
+    bool ok = (l1 && ks->len == l1 && memcmp(ks->data, k1, l1) == 0) ||
+              (l2 && ks->len == l2 && memcmp(ks->data, k2, l2) == 0);
+    if (!ok)
+      pyl_error(vm, EXC_TYPE, "%s() got an unexpected keyword argument '%.*s'", who,
+                (int)ks->len, ks->data);
+  }
+}
+static int64_t str_maxsplit_val(VM& vm, Value v) {
+  int64_t m = 0;
+  if (v_as_int64(vm, v, &m)) return m;
+  if (v_is_bigint(v)) return ((BigInt*)v_ptr(v))->neg ? INT64_MIN : INT64_MAX;
+  pyl_error(vm, EXC_TYPE, "maxsplit must be int, not %s", pyl_type_name(vm, v));
+  return -1;
+}
+static Value m_str_upper(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  str_noargs(vm, args_base, nargs, kw, "upper");
+  Str* s = methods_as_str(vm, MSELF, "upper");
+  return v_ptrv(str_map_case(vm, s, 0));
+}
+// isidentifier（A2，互操作规范审计轮）
+static Value m_str_isidentifier(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  str_noargs(vm, args_base, nargs, kw, "isidentifier");
+  Str* s = methods_as_str(vm, MSELF, "isidentifier");
+  if (s->len == 0) return VAL_FALSE;
+  uint32_t i = 0;
+  const char* e = s->data + s->len;
+  while (i < s->len) {
+    uint32_t adv;
+    uint32_t cp = uc_dec(s->data + i, e, &adv);
+    bool ok;
+    if (cp < 0x80)
+      ok = (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || cp == '_' ||
+           (i > 0 && cp >= '0' && cp <= '9');
+    else
+      ok = (i == 0) ? pyl_uni_id_start(cp) : pyl_uni_id_continue(cp);
+    if (!ok) return VAL_FALSE;
+    i += adv;
+  }
+  return VAL_TRUE;
+}
+static Value m_str_lower(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  str_noargs(vm, args_base, nargs, kw, "lower");
+  Str* s = methods_as_str(vm, MSELF, "lower");
+  return v_ptrv(str_map_case(vm, s, 1));
+}
+static Str* strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
+  if (nargs > 2) {
+    const char* who = mode == 3 ? "strip" : mode == 1 ? "lstrip" : "rstrip";
+    pyl_error(vm, EXC_TYPE, "%s expected at most 1 argument, got %d", who, nargs - 1);
+  }
+  Str* s = methods_as_str(vm, MSELF, "strip");
+  uint32_t b = 0, e = s->len;
+  if (MNARG(1) && MARG(1) != VAL_NONE) {
+    Str* set = methods_as_str(vm, MARG(1), "strip");
+    // 字符集一次解码并排序后二分查找，避免逐字符线性扫描（O(|s|·|chars|) 病态）。
+    uint32_t small[64];
+    std::vector<uint32_t> large;
+    uint32_t nsmall = 0;
+    const char* q = set->data, * qe = q + set->len;
+    while (q < qe) {
+      uint32_t adv;
+      uint32_t c = uc_dec(q, qe, &adv);
+      q += adv;
+      if (nsmall < 64) {
+        small[nsmall++] = c;
+      } else {
+        if (large.empty()) large.assign(small, small + nsmall);
+        large.push_back(c);
+      }
+    }
+    const uint32_t* sorted = nullptr;
+    size_t nset = 0;
+    if (large.empty()) {
+      std::sort(small, small + nsmall);
+      sorted = small;
+      nset = nsmall;
+    } else {
+      std::sort(large.begin(), large.end());
+      sorted = large.data();
+      nset = large.size();
+    }
+    auto inset = [&](uint32_t cp) {
+      return std::binary_search(sorted, sorted + nset, cp);
+    };
+    // 左：整序列前进（uc_dec 恒 adv≥1，不挂死）；右：先回退到末码点起点（续字节逆聚，上限 4——非法序列下与正向步进同样"恒前进"）
+    if (mode & 1)
+      while (b < e) {
+        uint32_t adv;
+        uint32_t cp = uc_dec(s->data + b, s->data + e, &adv);
+        if (!inset(cp)) break;
+        b += adv;
+      }
+    if (mode & 2)
+      while (e > b) {
+        // 末码点起点：自 e-1 起逆聚续字节（k ≤ 4），首个非续字节即首字节
+        int64_t k = 1;
+        while (k < 4 && (int64_t)e - k > (int64_t)b &&
+               ((unsigned char)s->data[e - k] & 0xC0) == 0x80)
+          k++;
+        uint32_t st = e - (uint32_t)k, adv;
+        uint32_t cp = uc_dec(s->data + st, s->data + e, &adv);
+        if (!inset(cp)) break;
+        e = st;
+      }
+  } else {
+    auto isws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+                                    c == '\v' || c == '\f'; };
+    if (mode & 1) while (b < e && isws(s->data[b])) b++;
+    if (mode & 2) while (e > b && isws(s->data[e - 1])) e--;
+  }
+  (void)nargs;
+  return pyl_str_new(vm, s->data + b, e - b, false);
+}
+static Value m_str_strip(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  str_no_kw(vm, kw, "strip");
+  return v_ptrv(strip_impl(vm, args_base, nargs, 3));
+}
+static Value m_str_lstrip(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  str_no_kw(vm, kw, "lstrip");
+  return v_ptrv(strip_impl(vm, args_base, nargs, 1));
+}
+static Value m_str_rstrip(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  str_no_kw(vm, kw, "rstrip");
+  return v_ptrv(strip_impl(vm, args_base, nargs, 2));
+}
+// 分隔符切分（sep 版）带 maxsplit：-1 = 不限；达上限后余段整体入列
+static void split_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit) {
+  uint32_t start = 0;
+  int64_t cuts = 0;
+  while (true) {
+    if (maxsplit >= 0 && cuts >= maxsplit) {
+      if (start <= s->len)
+        list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + start, s->len - start, false)));
+      return;
+    }
+    int64_t found = strfind::fastsearch(s->data + start, (int64_t)s->len - (int64_t)start,
+                                        sep->data, (int64_t)sep->len, INT64_MAX,
+                                        strfind::FAST_SEARCH);
+    if (found >= 0) found += start;
+    if (found < 0) {
+      list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + start, s->len - start, false)));
+      return;
+    }
+    list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + start, (uint32_t)found - start, false)));
+    start = (uint32_t)found + sep->len;
+    cuts++;
+  }
+}
+static void split_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
+  auto isws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+                                  c == '\v' || c == '\f'; };
+  uint32_t i = 0;
+  int64_t cuts = 0;
+  while (i < s->len) {
+    while (i < s->len && isws(s->data[i])) i++;
+    if (i >= s->len) break;
+    uint32_t st = i;
+    if (maxsplit >= 0 && cuts >= maxsplit) {
+      // CPython：余段只去前导空白，尾部空白保留（'a b   '.split(None,1) → ['a','b   ']）
+      if (st < s->len)
+        list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + st, s->len - st, false)));
+      return;
+    }
+    while (i < s->len && !isws(s->data[i])) i++;
+    list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + st, i - st, false)));
+    cuts++;
+  }
+}
+int64_t arg_maxsplit(VM& vm, uint32_t args_base, int nargs, int which) {
+  if (nargs > which) return str_maxsplit_val(vm, ARG(which));
+  return -1;
+}
+// split/rsplit 受限预置：只有给出 maxsplit 时结果上限才可估；仍钳到 64 槽，避免
+// “大串 + 单字节 sep”按 s->len 估算造成巨量预留。maxsplit<0（不限）不预置。
+static uint32_t split_reserve_hint(int64_t maxsplit) {
+  if (maxsplit < 0) return 0;
+  uint64_t n = (uint64_t)maxsplit + 1;
+  return n > 64 ? 64 : (uint32_t)n;
+}
+static void rsplit_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit) {
+  // 从右切：逆序收集，达上限后头部余段入列，最后整体反转
+  List* rev = pyl_new_list(vm);
+  if (uint32_t hint = split_reserve_hint(maxsplit)) list_reserve(vm, rev, hint);
+  int64_t end = (int64_t)s->len;
+  int64_t cuts = 0;
+  while (true) {
+    if (maxsplit >= 0 && cuts >= maxsplit) {
+      if (end >= 0)
+        list_push(vm, rev, v_ptrv(pyl_str_new(vm, s->data, (uint32_t)end, false)));
+      break;
+    }
+    int64_t found = -1;
+    if (end >= (int64_t)sep->len)
+      found = strfind::fastsearch(s->data, end, sep->data, (int64_t)sep->len,
+                                  INT64_MAX, strfind::FAST_RSEARCH);
+    if (found < 0) {
+      list_push(vm, rev, v_ptrv(pyl_str_new(vm, s->data, (uint32_t)end, false)));
+      break;
+    }
+    list_push(vm, rev, v_ptrv(pyl_str_new(vm, s->data + found + (int64_t)sep->len,
+                                          (uint32_t)(end - found - (int64_t)sep->len), false)));
+    end = found;
+    cuts++;
+  }
+  for (int64_t i = (int64_t)rev->size - 1; i >= 0; i--) list_push(vm, out, rev->items[i]);
+}
+static void rsplit_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
+  auto isws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+                                  c == '\v' || c == '\f'; };
+  // 从右取 token（逆序收集，最后反转）；达到上限后余段 = s[0..en) 整体
+  List* toks = pyl_new_list(vm);
+  if (uint32_t hint = split_reserve_hint(maxsplit)) list_reserve(vm, toks, hint);
+  int64_t i = (int64_t)s->len;
+  int64_t cuts = 0;
+  while (i > 0) {
+    while (i > 0 && isws(s->data[i - 1])) i--;
+    if (i <= 0) break;
+    int64_t en = i;
+    while (i > 0 && !isws(s->data[i - 1])) i--;
+    if (maxsplit >= 0 && cuts == maxsplit) {
+      list_push(vm, toks, v_ptrv(pyl_str_new(vm, s->data, (uint32_t)en, false)));  // 头部余段
+      break;
+    }
+    list_push(vm, toks, v_ptrv(pyl_str_new(vm, s->data + i, (uint32_t)(en - i), false)));
+    cuts++;
+  }
+  for (int64_t k = (int64_t)toks->size - 1; k >= 0; k--) list_push(vm, out, toks->items[k]);
+}
+static Value m_str_split(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  const char* who = "split";
+  if (nargs > 3) pyl_error(vm, EXC_TYPE, "split() takes at most 2 arguments (%d given)", nargs - 1);
+  Root<Value> pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
+  Value sepv = MNARG(1) ? MARG(1) : VAL_UNDEF;
+  Value maxv = MNARG(2) ? MARG(2) : VAL_UNDEF;
+  Root<Value> lpsep(RootLocalTag{}, vm, sepv), lpmax(RootLocalTag{}, vm, maxv);
+  str_kw_reject_other(vm, KW(), "sep", "maxsplit", who);
+  Value kv = str_kw_get(vm, KW(), "sep");
+  if (kv != VAL_UNDEF) {
+    if (sepv != VAL_UNDEF) pyl_error(vm, EXC_TYPE, "split() got multiple values for argument 'sep'");
+    sepv = kv;
+  }
+  kv = str_kw_get(vm, KW(), "maxsplit");
+  if (kv != VAL_UNDEF) {
+    if (maxv != VAL_UNDEF)
+      pyl_error(vm, EXC_TYPE, "split() got multiple values for argument 'maxsplit'");
+    maxv = kv;
+  }
+  Str* s = methods_as_str(vm, MSELF, "split");
+  List* out = pyl_new_list(vm);
+  Str* sep = nullptr;
+  if (sepv != VAL_UNDEF && sepv != VAL_NONE) sep = methods_as_str(vm, sepv, "split");
+  int64_t maxsplit = maxv != VAL_UNDEF ? str_maxsplit_val(vm, maxv) : -1;
+  if (uint32_t hint = split_reserve_hint(maxsplit)) list_reserve(vm, out, hint);
+  if (!sep || sep->len == 0) {
+    if (sep && sep->len == 0) pyl_error(vm, EXC_VALUE, "empty separator");
+    split_ws(vm, out, s, maxsplit);
+    return v_ptrv(out);
+  }
+  split_by_sep(vm, out, s, sep, maxsplit);
+  return v_ptrv(out);
+}
+static Value m_str_rsplit(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  if (nargs > 3)
+    pyl_error(vm, EXC_TYPE, "rsplit() takes at most 2 arguments (%d given)", nargs - 1);
+  Root<Value> pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
+  Value sepv = MNARG(1) ? MARG(1) : VAL_UNDEF;
+  Value maxv = MNARG(2) ? MARG(2) : VAL_UNDEF;
+  Root<Value> lpsep(RootLocalTag{}, vm, sepv), lpmax(RootLocalTag{}, vm, maxv);
+  str_kw_reject_other(vm, KW(), "sep", "maxsplit", "rsplit");
+  Value kv = str_kw_get(vm, KW(), "sep");
+  if (kv != VAL_UNDEF) {
+    if (sepv != VAL_UNDEF)
+      pyl_error(vm, EXC_TYPE, "rsplit() got multiple values for argument 'sep'");
+    sepv = kv;
+  }
+  kv = str_kw_get(vm, KW(), "maxsplit");
+  if (kv != VAL_UNDEF) {
+    if (maxv != VAL_UNDEF)
+      pyl_error(vm, EXC_TYPE, "rsplit() got multiple values for argument 'maxsplit'");
+    maxv = kv;
+  }
+  Str* s = methods_as_str(vm, MSELF, "rsplit");
+  List* out = pyl_new_list(vm);
+  Str* sep = nullptr;
+  if (sepv != VAL_UNDEF && sepv != VAL_NONE) sep = methods_as_str(vm, sepv, "rsplit");
+  int64_t maxsplit = maxv != VAL_UNDEF ? str_maxsplit_val(vm, maxv) : -1;
+  if (uint32_t hint = split_reserve_hint(maxsplit)) list_reserve(vm, out, hint);
+  if (!sep) { rsplit_ws(vm, out, s, maxsplit); return v_ptrv(out); }
+  if (sep->len == 0) pyl_error(vm, EXC_VALUE, "empty separator");
+  rsplit_by_sep(vm, out, s, sep, maxsplit);
+  return v_ptrv(out);
+}
+static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  MNEED(1, "join");
+  if (nargs != 2) pyl_error(vm, EXC_TYPE, "join() takes exactly one argument (%d given)", nargs - 1);
+  str_no_kw(vm, kw, "join");
+  Root<Str> ps(vm, methods_as_str(vm, MSELF, "join"));
+  IterGuard ig(vm, MARG(1));  // L3：迭代器+元素双根
+  Root<List> parts(vm, pyl_new_list(vm));
+  uint64_t total = 0;
+  bool first = true;
+  Value out;
+  while (true) {
+    if (!ig.next(&out)) break;
+    bool is_str = v_is_ptr(out) &&
+                  (v_ptr(out)->tt == T_STR ||
+                   (v_ptr(out)->tt == T_INSTANCE &&
+                    ((Instance*)v_ptr(out))->type->payload_kind == PK_STR));
+    if (!is_str)
+      pyl_error(vm, EXC_TYPE, "sequence item %u: expected str instance, %s found",
+                parts->size, pyl_type_name(vm, out));
+    Str* piece = pyl_strvalue(vm, out);
+    list_push(vm, parts, v_ptrv(piece));
+    Str* s = ps.get();
+    if (!first && s->len) total += s->len;
+    first = false;
+    total += piece->len;
+  }
+  if (total > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "join result too large");
+  StrBuf sb;
+  sb.init();
+  SbGuard sbg(vm, sb);
+  sb.need(vm, (uint32_t)total);  // 单次预置——后续 put 均为纯拷贝
+  Str* s = ps.get();
+  for (uint32_t i = 0; i < parts->size; i++) {
+    Str* piece = (Str*)v_ptr(parts->items[i]);
+    if (i && s->len) sb.put(vm, s->data, s->len);
+    sb.put(vm, piece->data, piece->len);
+  }
+  return v_ptrv(sb.finish(vm, false));
+}
+static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  if (nargs > 2)
+    pyl_error(vm, EXC_TYPE, "splitlines() takes at most 1 argument (%d given)", nargs - 1);
+  Root<Value> pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
+  Value keepv = MNARG(1) ? MARG(1) : VAL_UNDEF;
+  Root<Value> lpkeep(RootLocalTag{}, vm, keepv);
+  str_kw_reject_other(vm, KW(), "keepends", nullptr, "splitlines");
+  Value kv = str_kw_get(vm, KW(), "keepends");
+  if (kv != VAL_UNDEF) {
+    if (keepv != VAL_UNDEF)
+      pyl_error(vm, EXC_TYPE, "splitlines() got multiple values for argument 'keepends'");
+    keepv = kv;
+  }
+  Root<Str> ps(vm, methods_as_str(vm, MSELF, "splitlines"));
+  bool keep = keepv != VAL_UNDEF && pyl_truthy(vm, keepv);
+  Root<List> out(vm, pyl_new_list(vm));
+  Str* s = ps.get();
+  uint32_t start = 0, i = 0;
+  while (i < s->len) {
+    uint32_t adv = 1;
+    uint32_t cp = pyl_utf8_get((const uint8_t*)s->data + i, s->len - i, &adv);
+    if (adv == 0) adv = 1;
+    const bool boundary = cp == '\n' || cp == '\r' || cp == 0x0B || cp == 0x0C ||
+                          cp == 0x1C || cp == 0x1D || cp == 0x1E || cp == 0x85 ||
+                          cp == 0x2028 || cp == 0x2029;
+    if (!boundary) { i += adv; continue; }
+    uint32_t end = i;
+    uint32_t next = i + adv;
+    if (cp == '\r' && next < s->len && s->data[next] == '\n') next++;
+    if (keep) {
+      StrBuf sb;
+      sb.init();
+      SbGuard sbg(vm, sb);
+      sb.put(vm, s->data + start, end - start);
+      sb.put(vm, s->data + i, next - i);  // 原行终止符（CRLF 两字节）
+      list_push(vm, out, v_ptrv(sb.finish(vm, false)));
+    } else {
+      list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + start, end - start, false)));
+    }
+    s = ps.get();
+    start = next;
+    i = next;
+  }
+  if (start < s->len)
+    list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + start, s->len - start, false)));
+  return v_ptrv(out);
+}
+static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  MNEED(2, "replace");
+  if (nargs > 4) pyl_error(vm, EXC_TYPE, "replace() takes at most 3 arguments (%d given)", nargs - 1);
+  Root<Value> pkw(vm, kw.value());
+  auto KW = [&]() -> Handle<Dict> { return kw; };
+  str_kw_reject_other(vm, KW(), "count", nullptr, "replace");
+  Value countv = MNARG(3) ? MARG(3) : VAL_UNDEF;
+  Root<Value> lpcount(RootLocalTag{}, vm, countv);
+  Value kv = str_kw_get(vm, KW(), "count");
+  if (kv != VAL_UNDEF) {
+    if (countv != VAL_UNDEF)
+      pyl_error(vm, EXC_TYPE, "replace() got multiple values for argument 'count'");
+    countv = kv;
+  }
+  Str* s = methods_as_str(vm, MSELF, "replace");
+  Str* from = methods_as_str(vm, MARG(1), "replace");
+  Str* to = methods_as_str(vm, MARG(2), "replace");
+  int64_t count = -1;
+  if (countv != VAL_UNDEF) {
+    if (!v_as_int64(vm, countv, &count)) pyl_error(vm, EXC_TYPE, "replace count must be int");
+  }
+  // 🔴 引擎有意分歧：空 from 返回原串，不随 CPython 的"每个码点边界（含两端）插 to"（'abc'.replace('','X')='XaXbXcX'）
+  if (from->len == 0) return v_ptrv(s);
+  int64_t maxcount = count < 0 ? INT64_MAX : count;
+  int64_t matches = strfind::fastsearch(s->data, (int64_t)s->len, from->data,
+                                        (int64_t)from->len, maxcount,
+                                        strfind::FAST_COUNT);
+  if (matches <= 0) return v_ptrv(s);
+  // 最终长度 = len + matches*(to_len-from_len)：一次预置，避免 StrBuf 逐次 put 扩容拷贝。
+  // 收缩型（to 更短）也不下溢：非重叠匹配消耗的 from 前缀总量不超过 len。
+  int64_t delta = (int64_t)to->len - (int64_t)from->len;
+  uint64_t total;
+  if (delta >= 0) {
+    total = (uint64_t)s->len + (uint64_t)matches * (uint64_t)delta;
+    if (total > 0x7FFFFFFFu)
+      pyl_error(vm, EXC_OVERFLOW, "replace result too large");
+  } else {
+    uint64_t shrink = (uint64_t)matches * (uint64_t)(-delta);
+    total = shrink >= s->len ? 0 : (uint64_t)s->len - shrink;
+  }
+  StrBuf sb;
+  sb.init();
+  SbGuard sbg(vm, sb);
+  sb.need(vm, (uint32_t)total);
+  uint32_t i = 0;
+  for (int64_t done = 0; done < matches; done++) {
+    int64_t hit = strfind::fastsearch(s->data + i, (int64_t)s->len - (int64_t)i,
+                                      from->data, (int64_t)from->len, INT64_MAX,
+                                      strfind::FAST_SEARCH);
+    int64_t b = i + hit;  // matches>0 保证命中（两模式非重叠推进一致）
+    sb.put(vm, s->data + i, (uint32_t)(b - i));
+    sb.put(vm, to->data, to->len);
+    i = (uint32_t)(b + from->len);
+  }
+  sb.put(vm, s->data + i, s->len - i);
+  return v_ptrv(sb.finish(vm, false));
+}
+// ---- find 族支撑：str 码点单位 + start/end 生效 ----
+// 容错步进：与 pyl_str_cplen_vm 共用 pyl_utf8_decode_tolerant 口径（非法/截断 1 字节；越界前导也 1），
+// 保证 insert_boundaries/find 的码点计数与步进一致，不会越过串尾。
+static uint32_t sf_utf8_step(const char* p, const char* end) {
+  uint32_t adv = 1;
+  if (p >= end) return 1;
+  (void)pyl_utf8_get((const uint8_t*)p, (uint32_t)(end - p), &adv);
+  return adv ? adv : 1;
+}
+// 码点下标 → 字节偏移（cps 已钳位 ≤ 剩余码点数；from 为起始字节位）
+static uint32_t sf_cp_to_byte(Str* s, uint32_t from, int64_t cps) {
+  uint32_t bo = from;
+  const char* e = s->data + s->len;
+  while (cps > 0 && bo < s->len) { bo += sf_utf8_step(s->data + bo, e); cps--; }
+  return bo;
+}
+// 字节区间内码点数：按容错解码步进（与 len/index/find 码点口径一致，非法序列不再按续字节粗判）
+static int64_t sf_count_cp(const char* p, const char* e) {
+  int64_t cps = 0;
+  while (p < e) {
+    p += sf_utf8_step(p, e);
+    cps++;
+  }
+  return cps;
+}
+// insert_boundaries 核心：每个码点边界（含两端，共 cps+1 槽）插 to，count 限插点数（负=全插、0=原串返回）。
+static Value str_insert_boundaries(VM& vm, Str* s, Str* to, int64_t count) {
+  int64_t maxc = count < 0 ? INT64_MAX : count;
+  if (maxc <= 0 || to->len == 0) return v_ptrv(s);
+  int64_t cps = pyl_str_cplen_vm(vm, s);
+  if (maxc > cps + 1) maxc = cps + 1;
+  StrBuf sb;
+  sb.init();
+  SbGuard sbg(vm, sb);  // L3：多路径出口自动摘登记
+  sb.put(vm, to->data, to->len);  // 头边界（槽 0；maxc>=1 已保证）
+  if (s->h.marked & GC_STR_SIDE) {
+    if (const uint32_t* offs = pyl_str_pos_offsets(vm, s)) {
+      for (int64_t i = 0; i < cps; i++) {  // 码点 i 之后的槽 = i+1
+        uint32_t b0 = offs[(uint32_t)i], b1 = offs[(uint32_t)i + 1];
+        sb.put(vm, s->data + b0, b1 - b0);
+        if (i + 2 <= maxc) sb.put(vm, to->data, to->len);
+      }
+      return v_ptrv(sb.finish(vm, false));
+    }
+  }
+  uint32_t bo = 0;
+  const char* e = s->data + s->len;
+  for (int64_t i = 0; i < cps; i++) {  // 码点 i 之后的槽 = i+1
+    uint32_t step = sf_utf8_step(s->data + bo, e);
+    sb.put(vm, s->data + bo, step);
+    bo += step;
+    if (i + 2 <= maxc) sb.put(vm, to->data, to->len);
+  }
+  return v_ptrv(sb.finish(vm, false));
+}
+static Value m_str_insert_boundaries(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
+  MNEED(1, "insert_boundaries");
+  Str* s = methods_as_str(vm, MSELF, "insert_boundaries");
+  Str* to = methods_as_str(vm, MARG(1), "insert_boundaries");
+  int64_t count = -1;
+  if (MNARG(2) && !v_as_int64(vm, MARG(2), &count))
+    pyl_error(vm, EXC_TYPE, "insert_boundaries: count must be int");
+  return str_insert_boundaries(vm, s, to, count);
+}
+// find 族 start/end 取参 + 切片钳位（n=主单位长度：str 码点 / bytes 字节 / u32str 码点）
+void find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,
+                      const char* who, int64_t* st, int64_t* en) {
+  if (nargs > 4)
+    pyl_error(vm, EXC_TYPE, "%s expected at most 3 arguments, got %d", who, nargs - 1);
+  int64_t s0 = 0, e0 = n;
+  if (MNARG(2)) {
+    if (!v_as_int64(vm, MARG(2), &s0)) pyl_error(vm, EXC_TYPE, "%s: start must be int", who);
+  }
+  if (MNARG(3)) {
+    if (!v_as_int64(vm, MARG(3), &e0)) pyl_error(vm, EXC_TYPE, "%s: end must be int", who);
+  }
+  if (s0 < 0) s0 += n;
+  if (e0 < 0) e0 += n;
+  if (s0 < 0) s0 = 0;
+  if (e0 < 0) e0 = 0;
+  if (e0 > n) e0 = n;
+  *st = s0; *en = e0;
+}
+// find 族 / startswith 族窗口取参 + 码点→字节区间（启用侧表的串直接查 cplen/offs，O(1)）。
+static void find_window(Str* s, VM& vm, uint32_t args_base, int nargs, const char* who,
+                        bool whole_ok, int64_t* st, int64_t* en, uint32_t* bs, uint32_t* be) {
+  *st = 0; *en = 0; *bs = 0; *be = s->len;
+  if (whole_ok && !MNARG(2) && !MNARG(3)) return;
+  const uint32_t* offs = nullptr;
+  if (s->h.marked & GC_STR_SIDE) offs = pyl_str_pos_offsets(vm, s);
+  int64_t cplen = (int64_t)pyl_str_cplen_vm(vm, s);
+  find_window_args(vm, args_base, nargs, cplen, who, st, en);
+  if (offs) {
+    int64_t stc = *st > cplen ? cplen : *st;
+    int64_t enc = *en > cplen ? cplen : *en;
+    *bs = offs[(uint32_t)stc];
+    *be = (*en >= *st) ? offs[(uint32_t)enc] : *bs;
+  } else {
+    *bs = sf_cp_to_byte(s, 0, *st);
+    *be = sf_cp_to_byte(s, *bs, *en - *st);
+  }
+}
+// startswith/endswith：接受 str 或 tuple（任一命中即真）
+static bool str_prefix_match_w(Str* s, Value arg, bool front, int64_t st, int64_t en,
+                               uint32_t bs, uint32_t be) {
+  if (en < st) return false;
+  if (!(v_is_ptr(arg) && v_ptr(arg)->tt == T_STR)) return false;
+  Str* p = (Str*)v_ptr(arg);
+  if ((int64_t)p->len > (int64_t)(be - bs)) return false;
+  return front ? memcmp(s->data + bs, p->data, p->len) == 0
+               : memcmp(s->data + be - p->len, p->data, p->len) == 0;
+}
+static Value m_str_startswith(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  MNEED(1, "startswith");
+  str_no_kw(vm, kw, "startswith");
+  Str* s = methods_as_str(vm, MSELF, "startswith");
+  Value a = MARG(1);
+  int64_t st, en; uint32_t bs, be;
+  find_window(s, vm, args_base, nargs, "startswith", true, &st, &en, &bs, &be);
+  if (v_is_ptr(a) && v_ptr(a)->tt == T_TUPLE) {
+    Tuple* tp = (Tuple*)v_ptr(a);
+    for (uint32_t i = 0; i < tp->len; i++) {
+      methods_as_str(vm, tp->items[i], "startswith");
+      if (str_prefix_match_w(s, tp->items[i], true, st, en, bs, be)) return VAL_TRUE;
+    }
+    return VAL_FALSE;
+  }
+  methods_as_str(vm, a, "startswith");  // 非 str 且非 tuple → TypeError
+  return str_prefix_match_w(s, a, true, st, en, bs, be) ? VAL_TRUE : VAL_FALSE;
+}
+static Value m_str_endswith(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  MNEED(1, "endswith");
+  str_no_kw(vm, kw, "endswith");
+  Str* s = methods_as_str(vm, MSELF, "endswith");
+  Value a = MARG(1);
+  int64_t st, en; uint32_t bs, be;
+  find_window(s, vm, args_base, nargs, "endswith", true, &st, &en, &bs, &be);
+  if (v_is_ptr(a) && v_ptr(a)->tt == T_TUPLE) {
+    Tuple* tp = (Tuple*)v_ptr(a);
+    for (uint32_t i = 0; i < tp->len; i++) {
+      methods_as_str(vm, tp->items[i], "endswith");
+      if (str_prefix_match_w(s, tp->items[i], false, st, en, bs, be)) return VAL_TRUE;
+    }
+    return VAL_FALSE;
+  }
+  methods_as_str(vm, a, "endswith");
+  return str_prefix_match_w(s, a, false, st, en, bs, be) ? VAL_TRUE : VAL_FALSE;
+}
+static Value m_str_removeprefix(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  MNEED(1, "removeprefix");
+  if (nargs != 2)
+    pyl_error(vm, EXC_TYPE, "removeprefix() takes exactly one argument (%d given)", nargs - 1);
+  str_no_kw(vm, kw, "removeprefix");
+  Str* s = methods_as_str(vm, MSELF, "removeprefix");
+  Str* p = methods_as_str(vm, MARG(1), "removeprefix");
+  if (p->len <= s->len && memcmp(s->data, p->data, p->len) == 0)
+    return v_ptrv(pyl_str_new(vm, s->data + p->len, s->len - p->len, false));
+  return v_ptrv(s);
+}
+static Value m_str_removesuffix(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  MNEED(1, "removesuffix");
+  if (nargs != 2)
+    pyl_error(vm, EXC_TYPE, "removesuffix() takes exactly one argument (%d given)", nargs - 1);
+  str_no_kw(vm, kw, "removesuffix");
+  Str* s = methods_as_str(vm, MSELF, "removesuffix");
+  Str* p = methods_as_str(vm, MARG(1), "removesuffix");
+  if (p->len <= s->len && memcmp(s->data + s->len - p->len, p->data, p->len) == 0)
+    return v_ptrv(pyl_str_new(vm, s->data, s->len - p->len, false));
+  return v_ptrv(s);
+}
+// partition/rpartition 公共体（u32_partition_impl 同型参数化）：rev=true 自右向左找分隔符
+static Value str_partition_impl(VM& vm, uint32_t args_base, int nargs, bool rev) {
+  const char* who = rev ? "rpartition" : "partition";
+  MNEED(1, who);
+  if (nargs != 2) pyl_error(vm, EXC_TYPE, "%s() takes exactly one argument (%d given)", who, nargs - 1);
+  Str* s = methods_as_str(vm, MSELF, who);
+  Str* sep = methods_as_str(vm, MARG(1), who);
+  if (sep->len == 0) pyl_error(vm, EXC_VALUE, "empty separator");
+  int64_t found = strfind::fastsearch(s->data, (int64_t)s->len, sep->data,
+                                      (int64_t)sep->len, INT64_MAX,
+                                      rev ? strfind::FAST_RSEARCH : strfind::FAST_SEARCH);
+  const char* a = "";  // 空段基址（pyl_str_new(vm, "", 0) 同型）
+  const char* b = "";
+  const char* c = "";
+  uint32_t an = 0, bn = 0, cn = 0;
+  if (found < 0) {
+    if (rev) { c = s->data; cn = s->len; } else { a = s->data; an = s->len; }
+  } else {
+    a = s->data; an = (uint32_t)found;
+    b = sep->data; bn = sep->len;
+    c = s->data + found + sep->len; cn = s->len - (uint32_t)found - sep->len;
+  }
+  // 构造窗：三 fresh 切片互为无根窗（后建者分配点可收先建者）
+  Value parts[3] = {v_ptrv(pyl_str_new(vm, a, an, false)),
+                    v_ptrv(pyl_str_new(vm, b, bn, false)),
+                    v_ptrv(pyl_str_new(vm, c, cn, false))};
+  return v_ptrv(pyl_new_tuple(vm, parts, 3));
+}
+static Value m_str_partition(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  str_no_kw(vm, kw, "partition");
+  return str_partition_impl(vm, args_base, nargs, false);
+}
+static Value m_str_rpartition(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  str_no_kw(vm, kw, "rpartition");
+  return str_partition_impl(vm, args_base, nargs, true);
+}
+// 填充对齐家族
+static Value m_str_zfill(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  MNEED(1, "zfill");
+  if (nargs != 2) pyl_error(vm, EXC_TYPE, "zfill() takes exactly one argument (%d given)", nargs - 1);
+  str_no_kw(vm, kw, "zfill");
+  Str* s = methods_as_str(vm, MSELF, "zfill");
+  int64_t w;
+  if (!v_as_int64(vm, MARG(1), &w)) pyl_error(vm, EXC_TYPE, "zfill width must be int");
+  uint32_t cplen = pyl_str_cplen_vm(vm, s);
+  // P1：原 w > 4096 静默返回原串——'9'.zfill(5000) 得 '9'（CPython产出 5000 字符）。
+  if (w <= (int64_t)cplen) return v_ptrv(s);
+  if (w > (1 << 24)) pyl_error(vm, EXC_VALUE, "width too large (max %d)", 1 << 24);
+  bool neg = s->len > 0 && (s->data[0] == '-' || s->data[0] == '+');
+  char sign = neg ? s->data[0] : 0;
+  StrBuf sb;
+  sb.init();
+  SbGuard sbg(vm, sb);
+  if (sign) sb.putc1(vm, sign);
+  for (int64_t i = 0; i < w - (int64_t)cplen; i++) sb.putc1(vm, '0');
+  sb.put(vm, s->data + (neg ? 1 : 0), s->len - (neg ? 1 : 0));
+  return v_ptrv(sb.finish(vm, false));
+}
+static Value just_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
+  MNEED(1, mode == 0 ? "ljust" : mode == 1 ? "rjust" : "center");
+  if (nargs > 3)
+    pyl_error(vm, EXC_TYPE, "%s expected at most 2 arguments, got %d",
+              mode == 0 ? "ljust" : mode == 1 ? "rjust" : "center", nargs - 1);
+  // mode: 0 ljust（右补）1 rjust（左补）2 center
+  Str* s = methods_as_str(vm, MSELF, "ljust");
+  int64_t w;
+  if (!v_as_int64(vm, MARG(1), &w)) pyl_error(vm, EXC_TYPE, "width must be int");
+  const char* fillp = " ";
+  uint32_t filln = 1;
+  if (MNARG(2)) {
+    Str* f = methods_as_str(vm, MARG(2), "ljust");
+    if (pyl_str_cplen_vm(vm, f) != 1)
+      pyl_error(vm, EXC_TYPE, "The fill character must be exactly one character long");
+    fillp = f->data;
+    filln = f->len;
+  }
+  (void)nargs;
+  uint32_t cplen = pyl_str_cplen_vm(vm, s);
+  // P1：同 zfill——w > 4096 静默返回原串改为 16 Mi 域内正确填充、超限报错（对齐 % 路径 PCT_FIELD_MAX 口径）
+  if (w <= (int64_t)cplen) return v_ptrv(s);
+  if (w > (1 << 24)) pyl_error(vm, EXC_VALUE, "width too large (max %d)", 1 << 24);
+  StrBuf sb;
+  sb.init();
+  SbGuard sbg(vm, sb);
+  int64_t pad = w - (int64_t)cplen;
+  auto putfill = [&](int64_t n) {
+    for (int64_t i = 0; i < n; i++) sb.put(vm, fillp, filln);
+  };
+  if (mode == 0) {
+    sb.put(vm, s->data, s->len);
+    putfill(pad);
+  } else if (mode == 1) {
+    putfill(pad);
+    sb.put(vm, s->data, s->len);
+  } else {
+    // 左补位 = pad/2 + (pad & width & 1)
+    int64_t left = pad / 2 + (pad & w & 1);
+    putfill(left);
+    sb.put(vm, s->data, s->len);
+    putfill(pad - left);
+  }
+  return v_ptrv(sb.finish(vm, false));
+}
+static Value m_str_ljust(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  str_no_kw(vm, kw, "ljust");
+  return just_impl(vm, args_base, nargs, 0);
+}
+static Value m_str_rjust(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  str_no_kw(vm, kw, "rjust");
+  return just_impl(vm, args_base, nargs, 1);
+}
+static Value m_str_center(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  str_no_kw(vm, kw, "center");
+  return just_impl(vm, args_base, nargs, 2);
+}
+// 大小写变换与判定（ASCII 语义；非 ASCII 字节原样）
+static Value m_str_title(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  str_noargs(vm, args_base, nargs, kw, "title");
+  Str* s = methods_as_str(vm, MSELF, "title");   // 无则 upper
+  StrBuf sb;
+  sb.init();
+  SbGuard sbg(vm, sb);
+  const char* p = s->data;
+  const char* e = p + s->len;
+  bool prev_cased = false;
+  while (p < e) {
+    uint32_t adv;
+    uint32_t cp = uc_dec(p, e, &adv);
+    if (pyl_uni_case_cased(cp)) {
+      if (prev_cased)
+        case_put_lower_ctx(vm, sb, cp, p, adv, e, true);
+      else
+        case_put(vm, sb, cp, 2);
+      prev_cased = true;
+    } else {
+      char b[4];
+      uint32_t n = pyl_utf8_enc(b, cp);
+      sb.put(vm, b, n);
+      prev_cased = false;
+    }
+    p += adv;
+  }
+  return v_ptrv(sb.finish(vm, false));
+}
+static Value m_str_capitalize(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  str_noargs(vm, args_base, nargs, kw, "capitalize");
+  Str* s = methods_as_str(vm, MSELF, "capitalize");
+  if (s->len == 0) return v_ptrv(pyl_str_new(vm, "", 0, false));
+  StrBuf sb;
+  sb.init();
+  SbGuard sbg(vm, sb);
+  const char* p = s->data;
+  const char* e = p + s->len;
+  bool first = true;
+  bool prev_cased = false;
+  while (p < e) {
+    uint32_t adv;
+    uint32_t cp = uc_dec(p, e, &adv);
+    if (first)
+      case_put(vm, sb, cp, 2);   // 首字符 titlecase（CPython 语义）
+    else
+      case_put_lower_ctx(vm, sb, cp, p, adv, e, prev_cased);
+    if (!(cp >= 0x300 && cp <= 0x36F)) prev_cased = pyl_uni_case_cased(cp);
+    first = false;
+    p += adv;
+  }
+  return v_ptrv(sb.finish(vm, false));
+}
+static Value m_str_swapcase(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  str_noargs(vm, args_base, nargs, kw, "swapcase");
+  Str* s = methods_as_str(vm, MSELF, "swapcase");
+  StrBuf sb;
+  sb.init();
+  SbGuard sbg(vm, sb);
+  const char* p = s->data;
+  const char* e = p + s->len;
+  bool prev_cased = false;
+  while (p < e) {
+    uint32_t adv;
+    uint32_t cp = uc_dec(p, e, &adv);
+    if (pyl_uni_case_isupper(cp))
+      case_put_lower_ctx(vm, sb, cp, p, adv, e, prev_cased);   // Σ final 语境同
+    else if (pyl_uni_case_istitle(cp)) {   // Lt（ǅ 等）：swap 语义保持原样
+      char b[4];
+      uint32_t n = pyl_utf8_enc(b, cp);
+      sb.put(vm, b, n);
+    } else if (pyl_uni_case_cased(cp)) {
+      case_put(vm, sb, cp, 0);
+    } else {
+      char b[4];
+      uint32_t n = pyl_utf8_enc(b, cp);
+      sb.put(vm, b, n);
+    }
+    if (!(cp >= 0x300 && cp <= 0x36F)) prev_cased = pyl_uni_case_cased(cp);
+    p += adv;
+  }
+  return v_ptrv(sb.finish(vm, false));
+}
+// is* 判定
+static Value m_str_isXX(VM& vm, uint32_t args_base, int nargs, Dict*, int which) {
+  if (nargs != 1) {
+    static const char* const names[] = {"isdigit", "isalpha", "isalnum", "isspace",
+                                        "isupper", "islower", "istitle", "istitle"};
+    int idx = (which >= 0 && which <= 7) ? which : 0;
+    pyl_error(vm, EXC_TYPE, "%s() takes no arguments (%d given)", names[idx], nargs - 1);
+  }
+  Str* s = methods_as_str(vm, MSELF, "isdigit");
+  if (s->len == 0) return VAL_FALSE;
+  if (which >= 4) {   // 4=isupper 5=islower 7=istitle：码点级
+    bool any_cased = false, any_up = false, any_low = false, ok = true;
+    const char* p = s->data;
+    const char* e = p + s->len;
+    bool prev_cased = false;
+    while (p < e && ok) {
+      uint32_t adv;
+      uint32_t cp = uc_dec(p, e, &adv);
+      bool up = pyl_uni_case_isupper(cp);
+      bool low = pyl_uni_case_islower(cp);
+      bool cased = pyl_uni_case_cased(cp);
+      if (cased) any_cased = true;
+      if (up) any_up = true;
+      if (low) any_low = true;
+      if (which == 4) ok = !low;                       // 不得出现小写
+      else if (which == 5) ok = !up;                   // 不得出现大写
+      else {                                           // istitle：词首 upper/Lt，词内 lower
+        if (cased) {
+          bool head = (up || pyl_uni_case_istitle(cp));
+          ok = prev_cased ? low : head;
+          prev_cased = true;
+        } else {
+          prev_cased = false;
+        }
+      }
+      p += adv;
+    }
+    if (!any_cased) return VAL_FALSE;  // 无大小写字符 → False
+    if (which == 4 && !any_up) return VAL_FALSE;   // 仅 Lt 等无 Lu：isupper False
+    if (which == 5 && !any_low) return VAL_FALSE;
+    return ok ? VAL_TRUE : VAL_FALSE;
+  }
+  bool ok = true;
+  for (uint32_t i = 0; i < s->len && ok; i++) {
+    unsigned char c = (unsigned char)s->data[i];
+    bool dig = c >= '0' && c <= '9';
+    bool low = c >= 'a' && c <= 'z';
+    bool up = c >= 'A' && c <= 'Z';
+    bool alpha = low || up;
+    bool ws = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+    switch (which) {
+      case 0: ok = dig; break;           // isdigit
+      case 1: ok = alpha; break;         // isalpha
+      case 2: ok = dig || alpha; break;  // isalnum
+      case 3: ok = ws; break;            // isspace
+      default: ok = false;
+    }
+  }
+  return ok ? VAL_TRUE : VAL_FALSE;
+}
+static Value m_str_isdigit(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) { str_no_kw(vm, kw, "isdigit"); return m_str_isXX(vm, args_base, nargs, nullptr, 0); }
+static Value m_str_isalpha(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) { str_no_kw(vm, kw, "isalpha"); return m_str_isXX(vm, args_base, nargs, nullptr, 1); }
+static Value m_str_isalnum(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) { str_no_kw(vm, kw, "isalnum"); return m_str_isXX(vm, args_base, nargs, nullptr, 2); }
+static Value m_str_isspace(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) { str_no_kw(vm, kw, "isspace"); return m_str_isXX(vm, args_base, nargs, nullptr, 3); }
+static Value m_str_isupper(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) { str_no_kw(vm, kw, "isupper"); return m_str_isXX(vm, args_base, nargs, nullptr, 4); }
+static Value m_str_istitle(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) { str_no_kw(vm, kw, "istitle"); return m_str_isXX(vm, args_base, nargs, nullptr, 7); }
+static Value m_str_islower(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) { str_no_kw(vm, kw, "islower"); return m_str_isXX(vm, args_base, nargs, nullptr, 5); }
+static int64_t str_find_impl(VM& vm, Str* s, Str* sub, int64_t st, int64_t en, uint32_t bs,
+                             uint32_t be, bool rev) {
+  if (sub->len == 0) {
+    if (en < st) return -1;
+    return rev ? en : st;
+  }
+  // 窗空（原判 en<=st：en<=st 时 find_window 的 be 必等于 bs；窗口越过串尾同理）
+  if (be <= bs) return -1;
+  int64_t r = strfind::fastsearch(s->data + bs, (int64_t)(be - bs), sub->data,
+                                  (int64_t)sub->len, INT64_MAX,
+                                  rev ? strfind::FAST_RSEARCH : strfind::FAST_SEARCH);
+  if (r < 0) return -1;
+  if (s->h.marked & GC_STR_SIDE) {
+    if (const uint32_t* offs = pyl_str_pos_offsets(vm, s)) {
+      uint32_t cplen = pyl_str_cplen_vm(vm, s);
+      uint32_t target = bs + (uint32_t)r;
+      return (int64_t)(std::lower_bound(offs, offs + cplen + 1, target) - offs);
+    }
+  }
+  return st + sf_count_cp(s->data + bs, s->data + bs + r);
+}
+static Value m_str_find(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  MNEED(1, "find");
+  str_no_kw(vm, kw, "find");
+  Str* s = methods_as_str(vm, MSELF, "find");
+  Str* sub = methods_as_str(vm, MARG(1), "find");
+  int64_t st, en; uint32_t bs, be;
+  find_window(s, vm, args_base, nargs, "find", sub->len != 0, &st, &en, &bs, &be);
+  return pyl_int(vm, str_find_impl(vm, s, sub, st, en, bs, be, false));
+}
+static Value m_str_rfind(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  MNEED(1, "rfind");
+  str_no_kw(vm, kw, "rfind");
+  Str* s = methods_as_str(vm, MSELF, "rfind");
+  Str* sub = methods_as_str(vm, MARG(1), "rfind");
+  int64_t st, en; uint32_t bs, be;
+  find_window(s, vm, args_base, nargs, "rfind", sub->len != 0, &st, &en, &bs, &be);
+  return pyl_int(vm, str_find_impl(vm, s, sub, st, en, bs, be, true));
+}
+static Value m_str_index(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  MNEED(1, "index");
+  str_no_kw(vm, kw, "index");
+  Value r = m_str_find(vm, args_base, nargs, Handle<Dict>());
+  if (v_int(r) < 0) pyl_error(vm, EXC_VALUE, "substring not found");
+  return r;
+}
+static Value m_str_rindex(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  MNEED(1, "rindex");
+  str_no_kw(vm, kw, "rindex");
+  Value r = m_str_rfind(vm, args_base, nargs, Handle<Dict>());
+  if (v_int(r) < 0) pyl_error(vm, EXC_VALUE, "substring not found");
+  return r;
+}
+static Value m_str_count(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  MNEED(1, "count");
+  str_no_kw(vm, kw, "count");
+  Str* s = methods_as_str(vm, MSELF, "count");
+  Str* sub = methods_as_str(vm, MARG(1), "count");
+  int64_t st, en; uint32_t bs, be;
+  find_window(s, vm, args_base, nargs, "count", sub->len != 0, &st, &en, &bs, &be);
+  if (en < st) return pyl_int(vm, 0);
+  if (sub->len == 0) return pyl_int(vm, en - st + 1);  // CPython：空针=窗内码点数+1
+  int64_t r = strfind::fastsearch(s->data + bs, (int64_t)(be - bs), sub->data,
+                                  (int64_t)sub->len, INT64_MAX, strfind::FAST_COUNT);
+  return pyl_int(vm, r < 0 ? 0 : r);
+}
+// str.format 核心。ARG(0)=self，实参自 1 起。depth：规格递归展开层数（CPython
+// _vformat 的 recursion_depth 同型；depth>=2 时再出现替换字段即报错）。
+static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Handle<Dict> kw,
+                            int* auto_idx, int depth) {
+  Root<Str> ps(vm, s);
+  Root<Value> pkw(vm, kw.value());
+  StrBuf sb;
+  sb.init();
+  SbGuard sbg(vm, sb);
+  uint32_t i = 0;
+  while (i < (s = ps.get())->len) {
+    if (s->data[i] == '{') {
+      if (i + 1 < s->len && s->data[i + 1] == '{') { sb.putc1(vm, '{'); i += 2; continue; }
+      if (depth >= 2) pyl_error(vm, EXC_VALUE, "Max string recursion exceeded");
+      // 一个占位符一轮——format_value（可经 __format__ 跑用户代码）的说明串与产物在分支结束时放掉
+      uint32_t j = i + 1;
+      std::string key, spec;
+      char conv = 0;
+      while (j < s->len && s->data[j] != '}' && s->data[j] != ':' && s->data[j] != '!') {
+        key.push_back(s->data[j]);
+        j++;
+      }
+      if (j < s->len && s->data[j] == '!') {
+        if (j + 1 >= s->len || s->data[j + 1] == '}' || s->data[j + 1] == ':')
+          pyl_error(vm, EXC_VALUE, "unmatched '{' in format spec");
+        if (s->data[j + 1] != 'r' && s->data[j + 1] != 's' && s->data[j + 1] != 'a')
+          pyl_error(vm, EXC_VALUE, "Unknown conversion specifier %c", s->data[j + 1]);
+        conv = (char)s->data[j + 1];
+        j += 2;
+        if (j >= s->len || (s->data[j] != '}' && s->data[j] != ':'))
+          pyl_error(vm, EXC_VALUE, "expected ':' after conversion specifier");
+      }
+      if (j < s->len && s->data[j] == ':') {
+        j++;
+        int sdepth = 0;  // 嵌套规格：{w}/{0:{1}} 的括号配平
+        while (j < s->len) {
+          char ch = s->data[j];
+          if (ch == '{') { sdepth++; spec.push_back(ch); j++; continue; }
+          if (ch == '}') {
+            if (sdepth == 0) break;
+            sdepth--; spec.push_back(ch); j++; continue;
+          }
+          spec.push_back(ch);
+          j++;
+        }
+      }
+      if (j >= s->len) pyl_error(vm, EXC_VALUE, "unmatched '{' in format");
+      // 字段名：arg_name ('.' attribute_name | '[' element_index ']')*
+      size_t kp0 = 0;
+      while (kp0 < key.size() && key[kp0] != '.' && key[kp0] != '[') kp0++;
+      std::string base = key.substr(0, kp0);
+      Value v = VAL_NONE;
+      if (base.empty()) {
+        if (*auto_idx >= nargs) pyl_error(vm, EXC_INDEX, "Replacement index out of range");
+        v = ARG((*auto_idx)++);
+      } else {
+        bool digit = !base.empty();
+        for (char c : base)
+          if (c < '0' || c > '9') digit = false;
+        if (digit) {
+          errno = 0;
+          int64_t idx = strtoll(base.c_str(), nullptr, 10);  // 用户索引 0 基 → ARG(idx+1)（ARG0 为 self）
+          if (errno == ERANGE || idx < 0 || idx >= nargs - 1)
+            pyl_error(vm, EXC_INDEX, "Replacement index out of range");
+          v = ARG((uint32_t)idx + 1);
+        } else {
+          Dict* kwd = v_is_ptr(pkw.get()) ? (Dict*)v_ptr(pkw.get()) : nullptr;
+          if (!kwd || !dict_get_str(vm, ::pyl::root_arg(vm, kwd), pyl_str_new(vm, base.data(), (uint32_t)base.size(), true), &v))
+            pyl_error(vm, EXC_KEY, "'%s'", base.c_str());
+        }
+      }
+        // 转换符先于说明串应用（CPython：format(repr(v), spec)——!r 后接对齐说明串作用于repr 串）。
+        Root<Value> pv(RootLocalTag{}, vm, v);  // v 可能是 repr/str 产物，跨 format_value(__format__ 可重入) 自动更新
+        // 属性/下标访问链（CPython 3.15 同形：属性名到下一个 . 或 [；[digits] 视为整数下标，否则字符串键）
+        while (kp0 < key.size()) {
+          if (key[kp0] == '.') {
+            kp0++;
+            size_t b = kp0;
+            while (kp0 < key.size() && key[kp0] != '.' && key[kp0] != '[') kp0++;
+            if (kp0 == b) pyl_error(vm, EXC_VALUE, "Empty attribute in format string");
+            Str* attr = pyl_str_new(vm, key.data() + b, (uint32_t)(kp0 - b), false);
+            Root<Value> pattr(vm, v_ptrv(attr));
+            v = pyl_getattr(vm, v, attr);
+          } else if (key[kp0] == '[') {
+            kp0++;
+            size_t b = kp0;
+            while (kp0 < key.size() && key[kp0] != ']') kp0++;
+            if (kp0 >= key.size()) pyl_error(vm, EXC_VALUE, "Missing ']' in format string");
+            size_t len_idx = kp0 - b;
+            kp0++;
+            if (len_idx == 0) pyl_error(vm, EXC_VALUE, "Empty attribute in format string");
+            bool all_digits = true;
+            for (size_t q = b; q < b + len_idx; q++)
+              if (key[q] < '0' || key[q] > '9') all_digits = false;
+            Value idxv;
+            if (all_digits) {
+              errno = 0;
+              int64_t idx = strtoll(key.c_str() + b, nullptr, 10);
+              if (errno == ERANGE) pyl_error(vm, EXC_OVERFLOW, "format index too large");
+              idxv = pyl_int(vm, idx);
+            } else {
+              idxv = v_ptrv(pyl_str_new(vm, key.data() + b, (uint32_t)len_idx, false));
+            }
+            Root<Value> pidx(RootLocalTag{}, vm, idxv);
+            v = pyl_getitem(vm, v, idxv);
+          } else {
+            break;
+          }
+        }
+        if (conv) {
+          if (conv == 'r') {
+            v = v_ptrv(pyl_repr(vm, v));
+          } else {
+            Value cfn;
+            if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, conv == 's' ? "str" : "ascii"), &cfn))
+              pyl_error(vm, EXC_NAME, "name '%s' is not defined", conv == 's' ? "str" : "ascii");
+            Value cargs[1] = {v};
+            v = pyl_call(vm, cfn, cargs, 1);
+          }
+        }
+        // 说明串与格式化产物都要跨 format_value（可经 __format__ 钩子跑用户代码——GC点）保活
+        Root<Str> spec_s(vm, pyl_str_new(vm, spec.data(), (uint32_t)spec.size(), false));
+        if (spec.find('{') != std::string::npos) {
+          // 嵌套规格：先把 spec 自身按同一组实参/自动编号展开，再拿结果格式化主值
+          spec_s.rebind(str_format_core(vm, spec_s, args_base, nargs, kw, auto_idx, depth + 1));
+        }
+        Str* sv = format_value(vm, v, spec_s);
+        sb.put(vm, sv->data, sv->len);
+      i = j + 1;
+      continue;
+    }
+    if (s->data[i] == '}') {
+      if (i + 1 < s->len && s->data[i + 1] == '}') { sb.putc1(vm, '}'); i += 2; continue; }
+      pyl_error(vm, EXC_VALUE, "Single '}' encountered in format string");
+    }
+    sb.putc1(vm, s->data[i]);
+    i++;
+  }
+  return sb.finish(vm, false);
+}
+
+Str* str_format_impl(VM& vm, Str* s, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  int auto_idx = 1;  // ARG(0)=self
+  return str_format_core(vm, s, args_base, nargs, kw, &auto_idx, 0);
+}
+static Value m_str_format(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+  return v_ptrv(str_format_impl(vm, methods_as_str(vm, MSELF, "format"), args_base, nargs, kw));
+}
+
+
+void methods_reg_str(VM& vm) {
+  reg_method(vm, PK_STR, "upper", m_str_upper);
+  reg_method(vm, PK_STR, "lower", m_str_lower);
+  reg_method(vm, PK_STR, "strip", m_str_strip);
+  reg_method(vm, PK_STR, "lstrip", m_str_lstrip);
+  reg_method(vm, PK_STR, "rstrip", m_str_rstrip);
+  reg_method(vm, PK_STR, "split", m_str_split);
+  reg_method(vm, PK_STR, "rsplit", m_str_rsplit);
+  reg_method(vm, PK_STR, "splitlines", m_str_splitlines);
+  reg_method(vm, PK_STR, "join", m_str_join);
+  reg_method(vm, PK_STR, "find", m_str_find);
+  reg_method(vm, PK_STR, "rfind", m_str_rfind);
+  reg_method(vm, PK_STR, "index", m_str_index);
+  reg_method(vm, PK_STR, "rindex", m_str_rindex);
+  reg_method(vm, PK_STR, "replace", m_str_replace);
+  reg_method(vm, PK_STR, "insert_boundaries", m_str_insert_boundaries);  // 引擎专有：≡CPython s.replace('', to, count)
+  reg_method(vm, PK_STR, "startswith", m_str_startswith);
+  reg_method(vm, PK_STR, "endswith", m_str_endswith);
+  reg_method(vm, PK_STR, "removeprefix", m_str_removeprefix);
+  reg_method(vm, PK_STR, "removesuffix", m_str_removesuffix);
+  reg_method(vm, PK_STR, "partition", m_str_partition);
+  reg_method(vm, PK_STR, "rpartition", m_str_rpartition);
+  reg_method(vm, PK_STR, "count", m_str_count);
+  reg_method(vm, PK_STR, "zfill", m_str_zfill);
+  reg_method(vm, PK_STR, "ljust", m_str_ljust);
+  reg_method(vm, PK_STR, "rjust", m_str_rjust);
+  reg_method(vm, PK_STR, "center", m_str_center);
+  reg_method(vm, PK_STR, "title", m_str_title);
+  reg_method(vm, PK_STR, "capitalize", m_str_capitalize);
+  reg_method(vm, PK_STR, "swapcase", m_str_swapcase);
+  reg_method(vm, PK_STR, "isdigit", m_str_isdigit);
+  reg_method(vm, PK_STR, "isalpha", m_str_isalpha);
+  reg_method(vm, PK_STR, "isalnum", m_str_isalnum);
+  reg_method(vm, PK_STR, "isspace", m_str_isspace);
+  reg_method(vm, PK_STR, "isupper", m_str_isupper);
+  reg_method(vm, PK_STR, "islower", m_str_islower);
+  reg_method(vm, PK_STR, "istitle", m_str_istitle);
+  reg_method(vm, PK_STR, "format", m_str_format);
+  reg_method(vm, PK_STR, "translate", m_str_translate);
+  reg_static_native(vm, vm.prim_types[PK_STR], "maketrans", m_str_maketrans);
+  reg_method(vm, PK_STR, "byte_len", m_str_byte_len);  // 扩展：UTF-8 字节数（= s->len）
+  reg_method(vm, PK_STR, "_enable_side_table", m_str_enable_side_table);  // 扩展：幂等启用码点位置侧表
+
+  reg_method(vm, PK_STR, "encode", m_str_encode);
+  reg_method(vm, PK_STR, "isidentifier", m_str_isidentifier);
+}
+
+}  // namespace pyl
