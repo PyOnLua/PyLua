@@ -869,8 +869,8 @@ def check_pause_landings():
 R22_ALLOW = {
     ("vm.cpp", "pylV_execute"): "主调度循环自带完整异常分派与恢复",
     ("vm.cpp", "pyl_resume"): "协程恢复器自带双 setjmp（yield/异常）与完整栈/host_calls 恢复",
-    ("codegen.cpp", "pyl_compile"): "纯编译期落点，不执行用户脚本",
-    ("codegen.cpp", "pyl_repl_is_expr"): "纯编译期落点，不执行用户脚本",
+    ("cg_driver.cpp", "pyl_compile"): "纯编译期落点，不执行用户脚本",
+    ("cg_driver.cpp", "pyl_repl_is_expr"): "纯编译期落点，不执行用户脚本",
     ("serial.cpp", "pyl_deserialize_buf"): "内部反序列化辅助，不执行用户脚本",
 }
 R22_MIN_FUNCTIONS = 16
