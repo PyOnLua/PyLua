@@ -229,7 +229,7 @@ void Heap::scan_old_finalizable_candidates() {
 void Heap::note_old_object_freed(GCObject* obj) noexcept {
   // 死老年代对象已在 atomic_finish() 进入 begin_sweep() 前按候选表压缩摘除；
   // 同步清理大容器脏块表条目（避免槽位复用后命中旧 holder 键）。
-  if (obj) dirty_chunks_.erase(obj);
+  if (obj && (obj->flags & OBJ_FLAG_DIRTY_TRACKED)) dirty_chunks_.erase(obj);
 }
 
 GCObject* Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
@@ -430,6 +430,13 @@ void Heap::mark_value(Value* slot) {
   GCObject* obj = v_ptr(v);
   if (!obj) return;
 
+  // 老年代：minor 不标记；major 正常标记（先判 OBJ_OLD 避免高频 young_.owns 查表）。
+  if (hb_is_old(obj)) {
+    if (phase_ == Phase::MinorMark) return;
+    mark_object(obj);
+    return;
+  }
+
   if (young_.owns(obj)) {
     if (obj->marked & OBJ_FORWARDED) {
       *slot = v_ptrv(obj->next);
@@ -445,14 +452,18 @@ void Heap::mark_value(Value* slot) {
     return;
   }
 
-  // 老年代：minor 不标记；major 正常标记。
-  if (phase_ == Phase::MinorMark && hb_is_old(obj)) return;
   mark_object(obj);
 }
 
 void Heap::mark_object_slot(GCObject** slot) {
   if (!slot || !*slot) return;
   GCObject* obj = *slot;
+
+  if (hb_is_old(obj)) {
+    if (phase_ == Phase::MinorMark) return;
+    mark_object(obj);
+    return;
+  }
 
   if (young_.owns(obj)) {
     if (obj->marked & OBJ_FORWARDED) {
@@ -469,7 +480,6 @@ void Heap::mark_object_slot(GCObject** slot) {
     return;
   }
 
-  if (phase_ == Phase::MinorMark && hb_is_old(obj)) return;
   mark_object(obj);
 }
 
@@ -762,10 +772,11 @@ void Heap::trace_remembered(bool in_major_sweep) {
         bool any_young = false;
         for (size_t wi = 0; wi < bits.size(); ++wi) {
           uint64_t w = bits[wi];
-          for (uint32_t b = 0; b < 64 && w; ++b) {
-            if (!(w & (uint64_t{1} << b))) continue;
-            w &= ~(uint64_t{1} << b);
-            bits[wi] &= ~(uint64_t{1} << b);
+          while (w) {
+            const uint32_t b = static_cast<uint32_t>(__builtin_ctzll(w));
+            w &= w - 1u;
+            const uint64_t bit = uint64_t{1} << b;
+            bits[wi] &= ~bit;
             const uint32_t chunk = (uint32_t)(wi * 64 + b);
             if (chunk >= chunks) continue;
             TraceRemCtx cctx{this, false};
@@ -773,7 +784,7 @@ void Heap::trace_remembered(bool in_major_sweep) {
             td.dirty_visit_chunk(*this, holder, cvisitor, chunk);
             dirty_chunk_scans_++;
             if (cctx.has_young) {
-              bits[wi] |= (uint64_t{1} << b);
+              bits[wi] |= bit;
               any_young = true;
             }
           }

@@ -701,7 +701,13 @@ void ImmixSpace::sweep(Heap& heap) {
         live_bytes_ += obj->size;
         // 重新标存活对象的 Line 为 LIVE：no_move minor 不再在 pin_all_cb 预标全部对象，
         // 死对象的 Line 必须保持 FREE 以供 block_has_free_line 识别可复用洞（审计-16 H3）。
-        mark_lines(obj);
+        const uint32_t first_line = off / static_cast<uint32_t>(kLineBytes);
+        const size_t end = static_cast<size_t>(off) + obj->size;
+        if (end > 0) {
+          uint32_t last_line = static_cast<uint32_t>((end - 1u) / kLineBytes);
+          if (last_line >= kLinesPerBlock) last_line = static_cast<uint32_t>(kLinesPerBlock - 1);
+          for (uint32_t l = first_line; l <= last_line; ++l) b->line_mark[l] = kLineLive;
+        }
         obj->marked &= static_cast<uint16_t>(
             ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_REMEMBERED |
               OBJ_EPOCH_MASK));

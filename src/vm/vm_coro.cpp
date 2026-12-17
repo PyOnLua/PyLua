@@ -138,7 +138,7 @@ static void stack_poison_old(VM& vm, Value* old, uint32_t oldsz) {
   (void)vm; (void)old; (void)oldsz;
 }
 
-void stack_grow(VM& vm, Coroutine* co, uint32_t need) {
+void stack_grow_slow(VM& vm, Coroutine* co, uint32_t need) {
   if (need <= co->stacksize) return;
   if (need > PYL_MAX_STACK)
     pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded (stack overflow)");
@@ -196,19 +196,10 @@ void stack_shrink_memory(VM& vm, Coroutine* co) {
   if (co->dead_wm > nsz) co->dead_wm = nsz;  // 清水位夹紧（截断段恒 NONE，不变式保持）
 }
 
-CallInfo* ci_alloc(VM& vm) {
-  if (vm.free_cis) {
-    CallInfo* ci = vm.free_cis;
-    vm.free_cis = ci->next;
-    return ci;
-  }
+CallInfo* ci_alloc_slow(VM& vm) {
   CallInfo* ci = (CallInfo*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sizeof(CallInfo));
   if (!ci) pyl_throw_oom(vm, sizeof(CallInfo));
   return ci;
-}
-void ci_free(VM& vm, CallInfo* ci) {
-  ci->next = vm.free_cis;
-  vm.free_cis = ci;
 }
 
 Upvalue* find_open_upval(VM& vm, uint32_t slot_idx) {

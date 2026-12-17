@@ -77,12 +77,27 @@ struct ExecDepthGuard {
 };
 
 // ---- vm_coro.cpp ----
-void stack_grow(VM& vm, Coroutine* co, uint32_t need);
+void stack_grow_slow(VM& vm, Coroutine* co, uint32_t need);
+inline void stack_grow(VM& vm, Coroutine* co, uint32_t need) {
+  if (__builtin_expect(need <= co->stacksize, 1)) return;
+  stack_grow_slow(vm, co, need);
+}
 void stack_release(VM& vm, Value* p, uint32_t size, uint8_t os);
 void stack_ensure(VM& vm, Coroutine* co, uint32_t need);
 void stack_shrink_memory(VM& vm, Coroutine* co);
-CallInfo* ci_alloc(VM& vm);
-void ci_free(VM& vm, CallInfo* ci);
+CallInfo* ci_alloc_slow(VM& vm);
+inline CallInfo* ci_alloc(VM& vm) {
+  CallInfo* ci = vm.free_cis;
+  if (__builtin_expect(ci != nullptr, 1)) {
+    vm.free_cis = ci->next;
+    return ci;
+  }
+  return ci_alloc_slow(vm);
+}
+inline void ci_free(VM& vm, CallInfo* ci) {
+  ci->next = vm.free_cis;
+  vm.free_cis = ci;
+}
 Upvalue* find_open_upval(VM& vm, uint32_t slot_idx);
 void close_upvals_from(VM& vm, Value* from);
 Value find_active_exc(VM& vm);
