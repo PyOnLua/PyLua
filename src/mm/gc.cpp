@@ -493,7 +493,7 @@ bool Heap::try_pin_conservative(uintptr_t word) noexcept {
     GCObject* obj = young_.object_start_for(p);
     if (!obj) return false;
 
-    if (phase_ == Phase::MinorMark && !(obj->marked & OBJ_PINNED)) {
+    if ((phase_ == Phase::MinorMark || phase_ == Phase::Idle) && !(obj->marked & OBJ_PINNED)) {
       obj->marked |= OBJ_PINNED;
       young_.note_pinned();
     }
@@ -710,20 +710,30 @@ void Heap::trace_remembered() {
 
   if (remembered_overflow_) {
     remembered_overflow_ = false;
-    old_.for_each_object([this, visit_rem_val, visit_rem_obj, &keep](GCObject* holder) {
-      if (!holder) return;
-      const TypeDescriptor& td = type_of(holder->tt);
-      if (!td.traverse || (td.flags & kTypeRetraceAtomic)) return;
-      TraceRemCtx ctx{this, false};
-      SlotVisitor visitor{&ctx, visit_rem_val, visit_rem_obj};
-      td.traverse(*this, holder, visitor);
-      if (ctx.has_young) {
-        holder->marked |= OBJ_REMEMBERED;
-        push_or_abort(keep, holder);
-      } else {
-        holder->marked &= static_cast<uint16_t>(~OBJ_REMEMBERED);
-      }
-    });
+    struct OverflowCtx {
+      Heap* heap;
+      void (*v_val)(void*, Value*) noexcept;
+      void (*v_obj)(void*, GCObject**) noexcept;
+      std::vector<GCObject*>* keep;
+    } octx{this, visit_rem_val, visit_rem_obj, &keep};
+    old_.for_each_object(
+        [](void* p, GCObject* holder) {
+          if (!holder) return;
+          auto* oc = static_cast<OverflowCtx*>(p);
+          Heap* h = oc->heap;
+          const TypeDescriptor& td = h->type_of(holder->tt);
+          if (!td.traverse || (td.flags & kTypeRetraceAtomic)) return;
+          TraceRemCtx ctx{h, false};
+          SlotVisitor visitor{&ctx, oc->v_val, oc->v_obj};
+          td.traverse(*h, holder, visitor);
+          if (ctx.has_young) {
+            holder->marked |= OBJ_REMEMBERED;
+            push_or_abort(*oc->keep, holder);
+          } else {
+            holder->marked &= static_cast<uint16_t>(~OBJ_REMEMBERED);
+          }
+        },
+        &octx);
     remembered_.swap(keep);
     return;
   }

@@ -323,7 +323,7 @@ static void inl_resume_prepare_first_frame(VM& vm, Coroutine* g) {
   g->pc = g->ci->proto->code;
 }
 
-inline bool inl_resume_begin(VM& vm, Coroutine* g, Instruction* pc_at, uint8_t reg,
+bool inl_resume_begin(VM& vm, Coroutine* g, Instruction* pc_at, uint8_t reg,
                                     uint8_t mode, uint8_t op, Value arg, InlineResume** ir_out) {
   const bool first = (g->status == CO_NEW && g->gen_func != VAL_NONE);
   if (first) {
@@ -408,7 +408,7 @@ bool inl_try_close_generator(VM& vm, Value selfv, Instruction* pc_at, uint8_t re
 }
 
 // 内联 resume 切回（生成器 yield / 耗尽 / 异常三种出口共用）。
-inline void inl_resume_end(VM& vm, InlineResume* ir, bool has_value, Value v) {
+void inl_resume_end(VM& vm, InlineResume* ir, bool has_value, Value v) {
   Coroutine* g = ir->gen;
   vm.inl_n--;
   vm.inl_top = ir->prev;

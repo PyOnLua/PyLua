@@ -137,17 +137,17 @@ import trav_check as tc
 bad18 = ("Value pyl_call_status(VM& vm, Value f) {\n  gc_check(vm);\n  stack_grow(vm, co, 1);\n"
          "  stack_raise_top(co, 1, 1);\n}\n")
 expect("实参成根前多一个 gc_check（须报）",
-       len(tc.check_call_entry_prologue([("x/vm/vm.cpp", bad18)])), 1)
+       len(tc.check_call_entry_prologue([("x/vm/vm_call.cpp", bad18)])), 1)
 gone18 = "Value pyl_call_status(VM& vm) {\n  return v;\n}\n"
 expect("锚点行缺失（须报——fail-closed）",
-       len(tc.check_call_entry_prologue([("x/vm/vm.cpp", gone18)])), 1)
+       len(tc.check_call_entry_prologue([("x/vm/vm_call.cpp", gone18)])), 1)
 good18 = ("Value pyl_call_status(VM& vm, Value f) {\n  Coroutine* co = vm.co;\n"
           "  stack_grow(vm, co, 1);\n  stack_raise_top(co, 1, 1);\n}\n")
-expect("合规前序（不得报）", tc.check_call_entry_prologue([("x/vm/vm.cpp", good18)]), [])
+expect("合规前序（不得报）", tc.check_call_entry_prologue([("x/vm/vm_call.cpp", good18)]), [])
 bad_resume = ("Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {\n"
               "  gc_full(vm);\n  co->resume_arg = arg;\n}\n")
 expect("pyl_resume 成根前多一个 gc_full（须报）",
-       len(tc.check_call_entry_prologue([("x/vm/vm.cpp", bad_resume)])), 1)
+       len(tc.check_call_entry_prologue([("x/vm/vm_coro.cpp", bad_resume)])), 1)
 
 # ---------------- 2026-11-25 保活表轮：R5/R9/R11 改口径后的对照（R19 已退役） ----------------
 # 「创建即入表」之后，R5 / R9 的判定对象从"一切 fresh 值"收窄为"不入表的 _tmp 产物"，
@@ -196,8 +196,8 @@ expect("摘根后只跨纯分配（不得报）",
 # GcPause 与资源清理全部走 C++ RAII 析构；原规则已无判定对象（编号不前移）。
 
 print("R21/R22 已退役：源码零 setjmp 落点、RAII 清理")
-expect("vm.cpp 无 setjmp 残留",
-       "setjmp(" in (tc.ROOT / "src" / "vm" / "vm.cpp").read_text(encoding="utf-8"), False)
+expect("vm_exec.cpp 无 setjmp 残留",
+       "setjmp(" in (tc.ROOT / "src" / "vm" / "vm_exec.cpp").read_text(encoding="utf-8"), False)
 expect("pyl.h 无 jmp_buf 残留",
        "jmp_buf" in (tc.ROOT / "src" / "pyl.h").read_text(encoding="utf-8"), False)
 

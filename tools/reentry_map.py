@@ -742,7 +742,7 @@ def check_pins():
 RAW_PIN_RE = re.compile(r"\bgc_(?:un)?pin(?:_frame)?\s*\(")
 RAW_PIN_ALLOW = {
     ("methods.cpp", "m_list_sort"): "本地 setjmp 且落点后继续执行——禁 RAII，手工水位",
-    ("vm.cpp", "pylV_execute"): "调度循环 OP 体禁 RAII（NEWDICT 的 crafted .plc 分支）",
+    ("vm_exec.cpp", "pylV_execute"): "调度循环 OP 体禁 RAII（NEWDICT 的 crafted .plc 分支）",
 }
 PIN_ANCHOR = "// ---------------- GC pin"
 

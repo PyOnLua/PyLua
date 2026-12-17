@@ -660,7 +660,7 @@ def check_vm_op_bare_base(files_text):
     """R8：pylV_execute 内 `R(..) =` 左值同行含重入调用（注释行除外）。"""
     fails = []
     for path, text in files_text:
-        if not path.replace("\\", "/").endswith("vm/vm.cpp"):
+        if not path.replace("\\", "/").endswith("vm/vm_exec.cpp"):
             continue
         for header, body in split_functions(text):
             if "pylV_execute" not in header:
@@ -698,7 +698,8 @@ def check_call_entry_prologue(files_text):
     """R18：调用入口在实参成根之前不得调用白名单以外的任何函数。"""
     fails = []
     for path, text in files_text:
-        if not path.replace("\\", "/").endswith("vm/vm.cpp"):
+        if not (path.replace("\\", "/").endswith("vm/vm_call.cpp") or
+                path.replace("\\", "/").endswith("vm/vm_coro.cpp")):
             continue
         for header, body in split_functions(text):
             name = fn_name_of(header)
@@ -762,7 +763,7 @@ R21_DELEGATE = {
 # 收窄到具体文件，合成文本的对照用例才不会被真实源码"接力"救成假阴性
 #（serial.cpp：pyl_deserialize 的本地落点；import.cpp：exec_module_proto 的本地落点，2026-11-26）
 R21_CROSS_FILE_FROM = {"pylua_api.h", "serial.cpp", "import.cpp", "methods.cpp", "stdlib.cpp", "csv_mod.cpp", "serialize.cpp", "loadlib.cpp"}
-R21_DELEGATE_FILE = {"pyl_land_recover": "src/vm/vm.cpp"}
+R21_DELEGATE_FILE = {"pyl_land_recover": "src/vm/vm_call.cpp"}
 R21_DELEGATE_MAX_DEPTH = 4
 R21_MIN_FUNCTIONS = 16
 R21_DEPTH_RE = re.compile(r"=\s*vm\.pause_n\s*;")

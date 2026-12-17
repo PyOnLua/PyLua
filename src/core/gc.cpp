@@ -1363,21 +1363,23 @@ void gc_drain_weak_callbacks(VM& vm) {
   uint32_t cur_idx = 0;
   bool done = false;
   struct WeakResumeGuard {
-    VM& v;
-    mm::RootScope& sc;
-    uint32_t base;
-    uint32_t total;
-    uint32_t& idx;
-    bool& finished;
+    VM* v = nullptr;
+    mm::RootScope* sc = nullptr;
+    uint32_t base = 0;
+    uint32_t total = 0;
+    uint32_t* idx = nullptr;
+    bool* finished = nullptr;
+    WeakResumeGuard(VM* vp, mm::RootScope* sp, uint32_t b, uint32_t t, uint32_t* ip, bool* fp)
+        : v(vp), sc(sp), base(b), total(t), idx(ip), finished(fp) {}
     ~WeakResumeGuard() {
-      if (finished) return;
-      for (uint32_t j = idx + 1; j < total; j++) {
-        (void)weak_pending_push(v, sc.get(base + j * 2), sc.get(base + j * 2 + 1));
+      if (!finished || *finished || !v || !sc || !idx) return;
+      for (uint32_t j = *idx + 1; j < total; j++) {
+        (void)weak_pending_push(*v, sc->get(base + j * 2), sc->get(base + j * 2 + 1));
       }
     }
     WeakResumeGuard(const WeakResumeGuard&) = delete;
     WeakResumeGuard& operator=(const WeakResumeGuard&) = delete;
-  } wrg{vm, scope, root_base, n, cur_idx, done};
+  } wrg(&vm, &scope, root_base, n, &cur_idx, &done);
 
   for (; cur_idx < n; cur_idx++) {
     Value cb = scope.get(root_base + cur_idx * 2);

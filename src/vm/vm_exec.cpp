@@ -2074,6 +2074,7 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
           stack_shrink_top(co, co->ci->frame_top);
         // native 已消费 kw：kwr 随作用域/栈展开自动摘链
         gc_safepoint_blocked(vm);
+        SYNC();
         continue;
       }
       if (fo->tt == T_FUNCTION && !((((Function*)fo)->p->flags) & PF_GENERATOR)) {
@@ -2089,6 +2090,7 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
             continue;
           }
           gc_safepoint_blocked(vm);
+          SYNC();
           continue;
         }
         // T_TYPE 原地 __init__ 帧（CI_INIT_RET）不可复用尾调用帧：帧复用会把 self 槽覆盖成
@@ -2172,6 +2174,7 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         co->stack[fi] = r;
         // 调用已消费 kw：kwr 随作用域/栈展开自动摘链
         gc_safepoint_blocked(vm);
+        SYNC();
         continue;  // 下条 RETURN 收尾
       }
     }
