@@ -494,6 +494,7 @@ void OldSpace::begin_sweep() {
     }
     pg->in_sweep = 1;
     pg->in_free_list = 0;
+    pg->deferred_relink = 0;
     pg->next_free = nullptr;
     sweep_pages_.push_back(pg);
   }
@@ -589,17 +590,10 @@ bool OldSpace::sweep_step(Heap& heap, size_t budget_bytes) {
       sweep_slot_ = idx + 1;
     }
     if (page_done || sweep_slot_ >= pg->obj_count) {
-      // 该小页清扫完毕，立即归还空闲链供增量清扫期间后续分配复用。
+      // 该小页清扫完毕：先清除 in_sweep（保证 trace_remembered / finalizer 不误判存活对象），
+      // 延迟到 finish_sweep 再归还空闲链，避免增量清扫途中复用旧槽导致 IC 须每步失效。
       pg->in_sweep = 0;
-      if (pg->live_count == 0) {
-        pg->alloc_cursor = 0;
-        pg->free_head = static_cast<uint32_t>(kFreeNone);
-        pg->in_free_list = 0;
-        pg->next_free = free_page_head_;
-        free_page_head_ = pg;
-      } else if (pg->free_head != kFreeNone || pg->alloc_cursor < pg->obj_count) {
-        link_free_list(pg);
-      }
+      pg->deferred_relink = 1;
       sweep_page_idx_++;
       sweep_slot_ = 0;
     }
@@ -624,8 +618,9 @@ void OldSpace::finish_sweep() {
         erase_page_map(pg);
         any_deleted = true;
       }
-    } else if (pg->in_sweep) {
+    } else if (pg->in_sweep || pg->deferred_relink) {
       pg->in_sweep = 0;
+      pg->deferred_relink = 0;
       if (pg->live_count == 0) {
         pg->alloc_cursor = 0;
         pg->free_head = static_cast<uint32_t>(kFreeNone);

@@ -1119,13 +1119,11 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
   assert_gc_allowed("collect_minor");
   if (take_interrupt()) raise_keyboard_interrupt();
 
-  // MajorPropagate 期间先抽干增量灰栈：保证进入 minor 时无 major 灰项指向即将搬迁的年轻对象。
-  // 后续 minor 结束后把 young 幸存者与晋升对象重新置灰入 major 灰栈，major 继续传播其子图。
-  if (saved_phase == Phase::MajorPropagate) propagate(SIZE_MAX);
-
   const bool saved_in_gc = in_gc_;
   std::vector<Value*> saved_weak;
   if (saved_phase != Phase::Idle) saved_weak.swap(weak_slots_);
+  std::vector<GCObject*> saved_gray;
+  if (saved_phase == Phase::MajorPropagate) saved_gray.swap(gray_);
 
   in_gc_ = true;
   in_minor_ = true;
@@ -1232,6 +1230,9 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
   // 颜色与 epoch 已被清除；重新置灰并压入 major 灰栈，由 major_step 继续传播其子图
   // （旧子对象保活 + 晋升对象进入随后的 old begin_sweep 快照前获得本轮 major 标记）。
   if (saved_phase == Phase::MajorPropagate) {
+    for (GCObject* obj : saved_gray) {
+      if (obj && hb_is_old(obj)) push_or_abort(gray_, obj);
+    }
     for (GCObject* obj : promoted_this_minor_) {
       if (obj) mark_object(obj);
     }

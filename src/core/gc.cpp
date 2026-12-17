@@ -522,6 +522,7 @@ static void gc_rescan_coroutines_minor(VM& vm) {
     if (!co || co == &vm.main_co) continue;
     if (co->status == CO_DEAD) {
       if (v_is_ptr(co->yield_value)) gc_mark_value(vm, &co->yield_value);
+      if (co->open_upvals) gc_mark_obj(vm, (GCObject**)&co->open_upvals);
       continue;
     }
     const bool parked = co->status == CO_SUSPENDED || co->status == CO_NEW;
@@ -2016,12 +2017,7 @@ void gc_check(VM& vm) {
       gc_minor(vm);  // 增量 major 期间回收年轻代（含 minor 侧收尾/阈值更新）
     }
     if (h.major_active()) {
-      const mm::Heap::Phase p0 = h.phase();
       const bool more = h.major_step(gc_major_budget(g));
-      // Propagate/Atomic 不搬移、不释放；只有 Sweep（可能释放老对象、地址被复用）
-      // 才需要让地址键 IC 整批失效。周期收尾那次由 Heap::on_collection_end 钩子推进
-      // （早于 drain_finalizers）；mid-sweep 每步仍在此推进，避免释放地址被复用。
-      if (p0 == mm::Heap::Phase::MajorSweep && more) gc_bump_addr_epoch(vm);
       if (more) g.heap->reset_step_debt();
       gc_drain_weak_callbacks(vm);
     }
@@ -2066,9 +2062,7 @@ void gc_check(VM& vm) {
     const bool no_move = (g.move_freeze != 0);
     h.start_major(no_move);  // 内部 full-minor 的地址代际推进由 on_collection_end 钩子负责
     if (h.major_active()) {
-      const mm::Heap::Phase p0 = h.phase();
       const bool more = h.major_step(gc_major_budget(g));
-      if (p0 == mm::Heap::Phase::MajorSweep && more) gc_bump_addr_epoch(vm);
       if (more) h.reset_step_debt();
     }
     g.minor_since_major = 0;

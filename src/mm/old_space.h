@@ -158,6 +158,7 @@ class OldSpace {
     uint8_t in_sweep;
     uint8_t in_free_list;
     uint8_t pending_free;  // 大对象页清扫判死，待 finish_sweep 释放
+    uint8_t deferred_relink;  // 增量清扫已扫完的小页，延迟到 finish_sweep 归还空闲链
     uint32_t arena_idx;    // 小页所属 Arena 下标
     uint32_t arena_page;   // 小页在 Arena 内的页号
     uint64_t live_bits[kOldBitWords];
