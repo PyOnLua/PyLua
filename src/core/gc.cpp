@@ -408,23 +408,36 @@ static void gc_trav_type(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
   // M-4：子类弱引用表——强标 List 与 WeakRef 对象本身（WeakRef.trav 不追 referent，弱语义保持：死子类可回收）
   gc_mark_obj(v, &t->subclasses_wrefs);
   gc_mark_obj(v, &t->shape_root);  // 布局根（item 2）
-  // per-Type 属性缓存：name/value/owner 都是 GC 引用（负缓存 value VAL_UNDEF 非指针；槽本身按值内联）
+  // per-Type 属性缓存：仅当前代际有效；陈旧项直接清空，避免 pin 住已死 Str*/Type*。
   for (int i = 0; i < TYPE_ATTR_CACHE_SLOTS; i++) {
     TypeAttrCacheEntry& ce = t->attr_cache[i];
-    gc_mark_obj(v, &ce.name);
-    // 值可能指向已搬迁对象：只有当前代际的缓存项才是有效 GC 引用。
-    if (ce.epoch == vm.type_dict_epoch) gc_mark_value(v, &ce.value);
-    gc_mark_obj(v, &ce.owner);
+    if (ce.epoch != 0 && ce.epoch == vm.type_dict_epoch) {
+      gc_mark_obj(v, &ce.name);
+      gc_mark_value(v, &ce.value);
+      gc_mark_obj(v, &ce.owner);
+    } else if (ce.epoch != 0 || ce.name || ce.owner || ce.value != VAL_UNDEF) {
+      ce.name = nullptr;
+      ce.value = VAL_UNDEF;
+      ce.owner = nullptr;
+      ce.epoch = 0;
+    }
   }
-  // 描述符目标缓存：同口径——仅当代 Value 可遍历（陈旧项是搬迁前地址，遍历即 UAF）
+  // 描述符目标缓存：同口径——失效槽位直接清空。
   for (int i = 0; i < TYPE_DESCR_CACHE_SLOTS; i++) {
     DescrCacheEntry& de = t->descr_cache[i];
-    gc_mark_obj(v, &de.name);
     if (de.epoch != 0 && de.epoch == vm.type_dict_epoch) {
+      gc_mark_obj(v, &de.name);
       gc_mark_value(v, &de.descr);
       gc_mark_value(v, &de.get_fn);
       gc_mark_value(v, &de.set_fn);
       gc_mark_value(v, &de.del_fn);
+    } else if (de.epoch != 0 || de.name) {
+      de.name = nullptr;
+      de.descr = VAL_UNDEF;
+      de.get_fn = VAL_UNDEF;
+      de.set_fn = VAL_UNDEF;
+      de.del_fn = VAL_UNDEF;
+      de.epoch = 0;
     }
   }
 }
@@ -743,6 +756,7 @@ static uint32_t gc_pool_sorted_pos(const GcPoolClass& pc, const void* mem) {
 }
 static bool gc_pool_sorted_add(VM& vm, GcPoolClass& pc, GcPoolSlab* s) {
   if (pc.sorted_n == pc.sorted_cap) {
+    if (pc.sorted_cap >= 0x40000000u) return false;
     uint32_t ncap = pc.sorted_cap ? pc.sorted_cap * 2 : 8;
     void* q = vm.alloc_fn(vm.alloc_ud, pc.sorted,
                           (size_t)pc.sorted_cap * sizeof(GcPoolSlab*),
@@ -1380,6 +1394,8 @@ void gc_drain_weak_callbacks(VM& vm) {
 void gc_track_coroutine(VM& vm, GCObject* co) {
   GC& g = vm.gc;
   if (g.co_roots_n == g.co_roots_cap) {
+    if (g.co_roots_cap >= 0x40000000u)
+      pyl_throw_oom(vm, (size_t)g.co_roots_cap * sizeof(GCObject*));
     uint32_t ncap = g.co_roots_cap ? g.co_roots_cap * 2 : 16;
     g.co_roots = (GCObject**)pyl_realloc_checked(vm, g.co_roots,
         (size_t)g.co_roots_cap * sizeof(GCObject*), (size_t)ncap * sizeof(GCObject*));

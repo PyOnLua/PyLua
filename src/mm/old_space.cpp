@@ -239,10 +239,8 @@ OldSpace::OldPage* OldSpace::alloc_small_page(uint32_t cid) {
   const uint32_t pi = ar.pages_used++;
   uint8_t* base = ar.base + static_cast<size_t>(pi) * kOldPageBytes;
 
-  OldPage* pg = nullptr;
-  try {
-    pg = new OldPage();
-  } catch (...) {
+  OldPage* pg = static_cast<OldPage*>(alloc_->alloc(sizeof(OldPage)));
+  if (!pg) {
     ar.pages_used--;
     return nullptr;
   }
@@ -268,7 +266,8 @@ OldSpace::OldPage* OldSpace::alloc_small_page(uint32_t cid) {
   pg->last_bucket = b + 1;  // 页 16 KiB 对齐，恰占一个桶
 
   if (!map_insert(pg->first_bucket, pg)) {
-    delete pg;
+    alloc_->free(pg, sizeof(OldPage));
+    pg = nullptr;
     ar.pages_used--;
     return nullptr;
   }
@@ -276,7 +275,8 @@ OldSpace::OldPage* OldSpace::alloc_small_page(uint32_t cid) {
     pages_.push_back(pg);
   } catch (...) {
     map_erase_page(pg->first_bucket, pg);
-    delete pg;
+    alloc_->free(pg, sizeof(OldPage));
+    pg = nullptr;
     ar.pages_used--;
     return nullptr;
   }
@@ -292,10 +292,8 @@ OldSpace::OldPage* OldSpace::alloc_large_page(size_t size) {
   uint8_t* base = reinterpret_cast<uint8_t*>(
       (reinterpret_cast<uintptr_t>(raw) + kObjectAlign - 1u) & ~(uintptr_t(kObjectAlign) - 1u));
 
-  OldPage* pg = nullptr;
-  try {
-    pg = new OldPage();
-  } catch (...) {
+  OldPage* pg = static_cast<OldPage*>(alloc_->alloc(sizeof(OldPage)));
+  if (!pg) {
     alloc_->free(raw, raw_bytes);
     return nullptr;
   }
@@ -331,7 +329,8 @@ OldSpace::OldPage* OldSpace::alloc_large_page(size_t size) {
     for (uintptr_t k = pg->first_bucket; k <= inserted_last; ++k)
       map_erase_page(k, pg);
     alloc_->free(raw, raw_bytes);
-    delete pg;
+    alloc_->free(pg, sizeof(OldPage));
+    pg = nullptr;
     return nullptr;
   }
   try {
@@ -340,7 +339,8 @@ OldSpace::OldPage* OldSpace::alloc_large_page(size_t size) {
     for (uintptr_t k = pg->first_bucket; k <= pg->last_bucket; ++k)
       map_erase_page(k, pg);
     alloc_->free(raw, raw_bytes);
-    delete pg;
+    alloc_->free(pg, sizeof(OldPage));
+    pg = nullptr;
     return nullptr;
   }
   return pg;
@@ -460,7 +460,7 @@ void OldSpace::destroy(Heap& heap) {
   for (OldPage* pg : pages_) {
     if (!pg) continue;
     if (pg->class_id == kOldLargeClass && pg->raw) alloc_->free(pg->raw, pg->raw_bytes);
-    delete pg;
+    alloc_->free(pg, sizeof(OldPage));
   }
   for (const OldArena& a : arenas_) {
     if (a.raw) alloc_->free(a.raw, kOldArenaBytes + kOldPageBytes);
@@ -646,7 +646,7 @@ void OldSpace::finish_sweep() {
       if (!pg) continue;
       if (pg->pending_free == 2) {
         if (pg->raw) alloc_->free(pg->raw, pg->raw_bytes);
-        delete pg;
+        alloc_->free(pg, sizeof(OldPage));
         pg = nullptr;
       }
     }
@@ -697,7 +697,7 @@ void OldSpace::finish_sweep() {
           OldPage* pg = pages_[i];
           if (!pg || pg->pending_free == 3) {
             if (pg) {
-              delete pg;
+              alloc_->free(pg, sizeof(OldPage));
               pg = nullptr;
             }
           } else {

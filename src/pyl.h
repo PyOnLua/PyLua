@@ -1147,27 +1147,15 @@ inline bool gc_due(VM& vm) {
   const size_t old_real = h.old_bytes();
   if (g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes)
     return true;
-  if (h.has_pending_finalizers() || vm.weak_pending_n) return true;
+  if (h.can_drain_finalizers() ||
+      (vm.weak_pending_n && vm.gc.weak_drain_depth < 32)) return true;
   if (g.major_min_minors && g.minor_since_major >= g.major_min_minors &&
       (yu + old_real) >= g.major_min_bytes)
     return true;
-  // major 增长快判：与 gc_check() 共享预计算阈值 major_trigger_bytes（cur >= major_trigger_bytes）。
-  {
+  // major 增长快判：与 gc_check() 共享预计算阈值 major_trigger_bytes（只读，不在此处改写状态）。
+  if (g.major_trigger_bytes) {
     const size_t cur = yu + old_real + g.payload_bytes;
-    if (g.major_trigger_bytes) {
-      if (cur >= g.major_trigger_bytes) return true;
-    } else {
-      const size_t live = g.live_bytes_last_major + g.live_payload_last_major;
-      if (live == 0) {
-        g.live_bytes_last_major = yu + old_real;
-        g.live_payload_last_major = g.payload_bytes;
-        if (cur > 0) {
-          const uint32_t gp = g.major_growth_pct ? g.major_growth_pct : 200;
-          long double th = (long double)cur * (long double)gp / 100.0L;
-          g.major_trigger_bytes = th >= (long double)SIZE_MAX ? SIZE_MAX : (size_t)th + 1u;
-        }
-      }
-    }
+    if (cur >= g.major_trigger_bytes) return true;
   }
   return false;
 }
@@ -1992,6 +1980,8 @@ inline void stack_raise_top(Coroutine* co, uint32_t new_top, uint32_t cleared_fr
 inline uint32_t gc_pin(VM& vm, Value v) {
   Coroutine* co = vm.co;
   if (co->roots_n == co->roots_cap) {
+    if (co->roots_cap >= 0x40000000u)
+      pyl_throw_oom(vm, (size_t)co->roots_cap * sizeof(Value));
     uint32_t nc = co->roots_cap ? co->roots_cap * 2 : 64;
     co->roots = (Value*)pyl_realloc_checked(vm, co->roots,
         (size_t)co->roots_cap * sizeof(Value), (size_t)nc * sizeof(Value));

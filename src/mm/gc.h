@@ -167,6 +167,7 @@ class Heap {
 
   void add_global_root(Value* slot);
   void add_conservative_range(void* lo, void* hi);
+  void remove_conservative_range(const void* lo, const void* hi) noexcept;
 
   // ---- 安全点 / 收集 ----
   // 三色协议 + 增量 major：
@@ -251,6 +252,9 @@ class Heap {
   [[nodiscard]] size_t remembered_count() const noexcept { return remembered_.size(); }
   [[nodiscard]] size_t gray_count() const noexcept { return gray_.size(); }
   [[nodiscard]] bool has_pending_finalizers() const noexcept { return !final_queue_.empty(); }
+  [[nodiscard]] bool can_drain_finalizers() const noexcept {
+    return !final_queue_.empty() && finalizer_depth_ < 32;
+  }
   // 立即排空待执行的终结器（引擎在无回收可做的安全点调用，避免 pending 长期空转）。
   // 回调是用户代码，可重入 GC；队列会先整体挂根。
   void drain_pending_finalizers() { drain_finalizers(); }
@@ -355,6 +359,7 @@ class Heap {
   bool in_minor_ = false;
   bool no_move_ = false;
   bool destroyed_ = false;
+  bool remembered_overflow_ = false;
 
   uint8_t current_white_ = 0;  // 0/1；本轮死色（白位翻转）
   uint8_t mark_epoch_ = 0;     // 1..3；增量 major 标记代际

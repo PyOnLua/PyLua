@@ -91,24 +91,25 @@ static inline bool gc_backedge_due(VM& vm) {
   // Ctrl+C：信号处理器只置位，回边是紧循环里唯一稳定到达的安全点（审计-16 H6）。
   if (__builtin_expect(g.heap ? g.heap->peek_interrupt() : mm::InterruptSource::peek(), 0))
     return true;
-  if (__builtin_expect(g.heap && g.heap->major_active(), 0)) return true;
+  if (__builtin_expect(g.freeze || g.user_pause || !g.heap, 0)) return false;
+  mm::Heap& h = *g.heap;
+  if (__builtin_expect(h.major_active(), 0)) return true;
   if (__builtin_expect(g.oom_pending || g.stress, 0)) return true;
-  if (g.heap && g.heap->young_used() > g.minor_threshold) return true;
+  const size_t yu = h.young_used();
+  if (yu > g.minor_threshold) return true;
+  if (g.young_trigger && yu >= g.young_trigger) return true;
   if (g.payload_trigger && g.payload_bytes > g.payload_trigger) return true;
-  // 老年代软上限/增长与 major 周期下限：循环直分配老年代大对象时回边必须能触发
-  // major，不能只靠分配 handler 尾 safepoint（存在无尾 safepoint 的慢路径；审计-16 H7）。
-  if (g.heap) {
-    mm::Heap& h = *g.heap;
-    const size_t old_real = h.old_bytes();
-    if (g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes)
-      return true;
-    if (g.major_min_minors && g.minor_since_major >= g.major_min_minors &&
-        old_real >= g.major_min_bytes)
-      return true;
-    const size_t cur = h.young_used() + old_real + g.payload_bytes;
-    const size_t live = g.live_bytes_last_major + g.live_payload_last_major;
-    if (live != 0 && cur > live && (cur - live) > live) return true;
-  }
+  if (h.can_drain_finalizers() ||
+      (vm.weak_pending_n && g.weak_drain_depth < 32))
+    return true;
+  const size_t old_real = h.old_bytes();
+  if (g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes)
+    return true;
+  if (g.major_min_minors && g.minor_since_major >= g.major_min_minors &&
+      (yu + old_real) >= g.major_min_bytes)
+    return true;
+  if (g.major_trigger_bytes && (yu + old_real + g.payload_bytes) >= g.major_trigger_bytes)
+    return true;
   return false;
 }
 

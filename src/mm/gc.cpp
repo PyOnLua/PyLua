@@ -129,7 +129,12 @@ void Heap::register_remembered(GCObject* obj) noexcept {
   if (!td.traverse) return;  // str/bytes 等无 GC 子图，不入集
   if (td.flags & kTypeRetraceAtomic) return;  // 协程由 gc_rescan_coroutines_minor 统一扫描
   obj->marked |= OBJ_REMEMBERED;
-  push_or_abort(remembered_, obj);
+  try {
+    remembered_.push_back(obj);
+  } catch (...) {
+    remembered_overflow_ = true;
+    return;
+  }
   // 大容器：首次入集全块标脏（全表扫描一轮后转为按 dirty chunk 精确扫描）。
   if (dirty_eligible(obj)) dirty_mark_all(obj);
 }
@@ -153,7 +158,8 @@ void Heap::dirty_mark_all(GCObject* obj) {
     const uint32_t rem = chunks & 63u;
     if (rem) bits[words - 1] = (uint64_t{1} << rem) - 1u;
   } catch (...) {
-    gc_metadata_abort("out of memory growing dirty chunk table");
+    // 脏块元数据 OOM：擦除条目，trace_remembered 自动回退全表扫描（不 abort 宿主）。
+    dirty_chunks_.erase(obj);
   }
 }
 
@@ -174,7 +180,7 @@ void Heap::dirty_mark_chunk(GCObject* obj, uint32_t chunk) {
     if (bits.size() < need) bits.resize(need, ~uint64_t{0});
     if (chunk < chunks) bits[chunk >> 6] |= (uint64_t{1} << (chunk & 63u));
   } catch (...) {
-    gc_metadata_abort("out of memory growing dirty chunk bits");
+    dirty_chunks_.erase(it);
   }
 }
 
@@ -325,6 +331,17 @@ void Heap::add_global_root(Value* slot) {
 void Heap::add_conservative_range(void* lo, void* hi) {
   if (!lo || !hi || lo >= hi) return;
   push_or_abort(conservative_ranges_, ConservativeRange{lo, hi});
+}
+
+void Heap::remove_conservative_range(const void* lo, const void* hi) noexcept {
+  for (size_t i = conservative_ranges_.size(); i > 0; --i) {
+    const ConservativeRange& r = conservative_ranges_[i - 1];
+    if (r.lo == lo && r.hi == hi) {
+      conservative_ranges_[i - 1] = conservative_ranges_.back();
+      conservative_ranges_.pop_back();
+      return;
+    }
+  }
 }
 
 // ===========================================================================
@@ -688,6 +705,26 @@ void Heap::trace_remembered() {
     if (!ctx->has_young && *slot && !hb_is_old(*slot)) ctx->has_young = true;
   };
 
+  if (remembered_overflow_) {
+    remembered_overflow_ = false;
+    old_.for_each_object([this, visit_rem_val, visit_rem_obj, &keep](GCObject* holder) {
+      if (!holder) return;
+      const TypeDescriptor& td = type_of(holder->tt);
+      if (!td.traverse || (td.flags & kTypeRetraceAtomic)) return;
+      TraceRemCtx ctx{this, false};
+      SlotVisitor visitor{&ctx, visit_rem_val, visit_rem_obj};
+      td.traverse(*this, holder, visitor);
+      if (ctx.has_young) {
+        holder->marked |= OBJ_REMEMBERED;
+        push_or_abort(keep, holder);
+      } else {
+        holder->marked &= static_cast<uint16_t>(~OBJ_REMEMBERED);
+      }
+    });
+    remembered_.swap(keep);
+    return;
+  }
+
   for (GCObject* holder : pending) {
     if (!holder || !(holder->marked & OBJ_REMEMBERED)) continue;
     // 单趟精确记忆集：遍历槽位同时标/搬并检测是否仍持有幼年子对象，避免双倍遍历。
@@ -961,7 +998,12 @@ void Heap::write_barrier_impl(GCObject* holder, Value value, int64_t chunk) {
   if (!(holder->marked & OBJ_REMEMBERED)) {
     if (!td.traverse) return;
     holder->marked |= OBJ_REMEMBERED;
-    push_or_abort(remembered_, holder);
+    try {
+      remembered_.push_back(holder);
+    } catch (...) {
+      remembered_overflow_ = true;
+      return;
+    }
   }
   if (dirty_eligible(holder)) {
     if (chunk < 0) dirty_mark_all(holder);  // 无槽位信息：保守全容器标脏
@@ -986,7 +1028,12 @@ void Heap::write_barrier_holder(GCObject* holder) {
   if (!(holder->marked & OBJ_REMEMBERED)) {
     if (!td.traverse) return;
     holder->marked |= OBJ_REMEMBERED;
-    push_or_abort(remembered_, holder);
+    try {
+      remembered_.push_back(holder);
+    } catch (...) {
+      remembered_overflow_ = true;
+      return;
+    }
   }
   if (dirty_eligible(holder)) dirty_mark_all(holder);
   else dirty_chunks_.erase(holder);
