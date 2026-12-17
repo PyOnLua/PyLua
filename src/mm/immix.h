@@ -78,6 +78,9 @@ class BlockArena {
     return static_cast<uint32_t>(chunk_bytes_ / kBlockBytes);
   }
   [[nodiscard]] size_t chunk_bytes() const noexcept { return chunk_bytes_; }
+  // 回收整块全部为空闲 Block 的 Chunk（至少保留 1 个 Chunk）。
+  void reclaim_empty_chunks(ImmixBlock*& all_head, ImmixBlock*& free_head,
+                            uint32_t& total_blocks) noexcept;
 
  private:
   struct Chunk {

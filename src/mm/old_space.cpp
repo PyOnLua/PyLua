@@ -482,17 +482,24 @@ void OldSpace::destroy(Heap& heap) {
 // 标记-清扫 / 增量清扫
 // ===========================================================================
 void OldSpace::begin_sweep() {
-  sweep_pages_ = pages_;  // 可能抛 bad_alloc：由 Heap 元数据异常收口
-  sweeping_ = true;
-  sweep_page_idx_ = 0;
-  sweep_slot_ = 0;
+  sweep_pages_.clear();
+  sweep_pages_.reserve(pages_.size());
   for (uint32_t i = 0; i < kOldNumClasses; ++i) class_free_head_[i] = nullptr;
-  free_page_head_ = nullptr;
-  for (OldPage* pg : sweep_pages_) {
+  // 保留原本已完全空闲的页在 free_page_head_，清扫窗口内可立即复用（避免被迫开新页/新 Arena）。
+  for (OldPage* pg : pages_) {
+    if (!pg) continue;
+    if (pg->class_id != kOldLargeClass && pg->live_count == 0 && !pg->in_free_list) {
+      pg->in_sweep = 0;
+      continue;
+    }
     pg->in_sweep = 1;
     pg->in_free_list = 0;
     pg->next_free = nullptr;
+    sweep_pages_.push_back(pg);
   }
+  sweeping_ = true;
+  sweep_page_idx_ = 0;
+  sweep_slot_ = 0;
 }
 
 bool OldSpace::sweep_step(Heap& heap, size_t budget_bytes) {
@@ -528,6 +535,7 @@ bool OldSpace::sweep_step(Heap& heap, size_t budget_bytes) {
               heap.current_white() | OBJ_OLD | OBJ_AGE_OLD);
         }
       }
+      pg->in_sweep = 0;
       sweep_page_idx_++;
       sweep_slot_ = 0;
       continue;
@@ -581,6 +589,17 @@ bool OldSpace::sweep_step(Heap& heap, size_t budget_bytes) {
       sweep_slot_ = idx + 1;
     }
     if (page_done || sweep_slot_ >= pg->obj_count) {
+      // 该小页清扫完毕，立即归还空闲链供增量清扫期间后续分配复用。
+      pg->in_sweep = 0;
+      if (pg->live_count == 0) {
+        pg->alloc_cursor = 0;
+        pg->free_head = static_cast<uint32_t>(kFreeNone);
+        pg->in_free_list = 0;
+        pg->next_free = free_page_head_;
+        free_page_head_ = pg;
+      } else if (pg->free_head != kFreeNone || pg->alloc_cursor < pg->obj_count) {
+        link_free_list(pg);
+      }
       sweep_page_idx_++;
       sweep_slot_ = 0;
     }
@@ -598,14 +617,15 @@ void OldSpace::finish_sweep() {
   bool any_deleted = false;
   for (OldPage* pg : sweep_pages_) {
     if (!pg) continue;
-    pg->in_sweep = 0;
     if (pg->class_id == kOldLargeClass) {
+      pg->in_sweep = 0;
       if (pg->pending_free == 1) {
         pg->pending_free = 2;  // 标记待删（raw 在重建 pages_ 后释放）
         erase_page_map(pg);
         any_deleted = true;
       }
-    } else {
+    } else if (pg->in_sweep) {
+      pg->in_sweep = 0;
       if (pg->live_count == 0) {
         pg->alloc_cursor = 0;
         pg->free_head = static_cast<uint32_t>(kFreeNone);
@@ -631,7 +651,7 @@ void OldSpace::finish_sweep() {
       }
     }
   }
-  // 回收完全空闲的小页 Arena（至少保留 1 个活动 Arena）
+  // O(P + A) 回收完全空闲的小页 Arena（含部分切出但已全空的 Arena，至少保留 1 个活动 Arena）
   if (arenas_.size() > 1) {
     size_t live_arenas = 0;
     for (const OldArena& ar : arenas_) {
@@ -646,22 +666,24 @@ void OldSpace::finish_sweep() {
           empty_cnt[pg->arena_idx]++;
         }
       }
+      std::vector<uint8_t> reclaim_arena(arenas_.size(), 0);
       bool reclaimed = false;
       for (size_t ai = 0; ai < arenas_.size() && live_arenas > 1; ++ai) {
-        if (!arenas_[ai].raw || arenas_[ai].pages_used != kOldArenaPages ||
-            empty_cnt[ai] != kOldArenaPages)
+        if (!arenas_[ai].raw || arenas_[ai].pages_used == 0 ||
+            empty_cnt[ai] != arenas_[ai].pages_used)
           continue;
+        reclaim_arena[ai] = 1;
         reclaimed = true;
         live_arenas--;
+      }
+      if (reclaimed) {
         for (OldPage* pg : pages_) {
           if (!pg || pg->pending_free || pg->class_id == kOldLargeClass) continue;
-          if (pg->arena_idx == ai) {
+          if (pg->arena_idx < arenas_.size() && reclaim_arena[pg->arena_idx]) {
             pg->pending_free = 3;
             erase_page_map(pg);
           }
         }
-      }
-      if (reclaimed) {
         OldPage** fp_tail = &free_page_head_;
         while (*fp_tail) {
           if ((*fp_tail)->pending_free == 3) {
@@ -670,30 +692,21 @@ void OldSpace::finish_sweep() {
             fp_tail = &(*fp_tail)->next_free;
           }
         }
-        std::vector<OldPage*> to_delete;
-        for (OldPage* pg : pages_) {
-          if (pg && pg->pending_free == 3) to_delete.push_back(pg);
-        }
-        pages_.erase(
-            std::remove_if(pages_.begin(), pages_.end(),
-                           [](OldPage* p) { return !p || p->pending_free == 3; }),
-            pages_.end());
-        for (OldPage*& dead_pg : to_delete) {
-          delete dead_pg;
-          dead_pg = nullptr;
-        }
-        for (size_t ai = 0; ai < arenas_.size(); ++ai) {
-          if (!arenas_[ai].raw || arenas_[ai].pages_used != kOldArenaPages ||
-              empty_cnt[ai] != kOldArenaPages)
-            continue;
-          bool still_has_page = false;
-          for (OldPage* pg : pages_) {
-            if (pg && pg->class_id != kOldLargeClass && pg->arena_idx == ai) {
-              still_has_page = true;
-              break;
+        size_t keep = 0;
+        for (size_t i = 0; i < pages_.size(); ++i) {
+          OldPage* pg = pages_[i];
+          if (!pg || pg->pending_free == 3) {
+            if (pg) {
+              delete pg;
+              pg = nullptr;
             }
+          } else {
+            pages_[keep++] = pg;
           }
-          if (!still_has_page) {
+        }
+        pages_.resize(keep);
+        for (size_t ai = 0; ai < arenas_.size(); ++ai) {
+          if (reclaim_arena[ai]) {
             alloc_->free(arenas_[ai].raw, kOldArenaBytes + kOldPageBytes);
             arenas_[ai] = {nullptr, nullptr, 0};
             if (cur_arena_ == ai) cur_arena_ = 0;

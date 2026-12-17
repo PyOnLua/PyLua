@@ -103,6 +103,9 @@ struct HeapHooks {
   // 引擎在此让地址键 IC 整批失效：清扫/搬迁已释放或复用地址，而随后 drain 会执行
   // 用户代码，必须在进入用户代码前完成代际推进（审计-16 C3）。
   void (*on_collection_end)(void* user, bool major) = nullptr;
+
+  // 原子收尾阶段重扫 kTypeRetraceAtomic 对象（如协程）；未提供时退化为全老年代遍历。
+  void (*retrace_atomic)(void* user) = nullptr;
 };
 
 struct HeapStats {
@@ -205,6 +208,7 @@ class Heap {
   void mark_value(Value* slot);
   void mark_object_slot(GCObject** slot);
   void mark_object(GCObject* obj);
+  void retrace_object(GCObject* obj) { trace_object(obj); }
   void note_weak_slot(Value* slot);
   // 老年代对象释放通知（OldSpace sweep/destroy 调用；维护弱类型对象独立链表，避免 minor 扫全老年代）
   void note_old_object_freed(GCObject* obj) noexcept;

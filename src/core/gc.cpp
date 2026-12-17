@@ -1154,9 +1154,14 @@ static void gc_free_lru(VM& vm, GCObject* o) {
     gc_block_free(vm, c->slots, (size_t)c->cap * sizeof(LruSlot));
   }
 }
-// memoryview（本次轮）：归还基对象的导出计数。
+// memoryview（本次轮）：归还基对象的导出计数，并从活跃 memviews 列表摘除。
 static void gc_free_memview(VM& vm, GCObject* o) {
-  if (vm.gc.memview_count) vm.gc.memview_count--;
+  for (uint32_t i = 0; i < vm.gc.memviews_n; i++) {
+    if (vm.gc.memviews[i] == o) {
+      vm.gc.memviews[i] = vm.gc.memviews[--vm.gc.memviews_n];
+      break;
+    }
+  }
   MemView* m = (MemView*)o;
   // 已显式 release 的视图在 m_mv_release 里递减过 exports 并清了 owner/data
   if (m->released || !v_is_ptr(m->owner)) return;
@@ -1170,59 +1175,50 @@ static void gc_free_memview(VM& vm, GCObject* o) {
 }
 
 // 清扫前：死亡 MemView 归还 owner 的导出计数（内核不认识这种跨对象副作用）。
-// 必须早于 sweep：否则视图先被释放后，free 钩子读 owner 槽可能是 from-space 地址。
+// T_MEMVIEW 为非移动老年代对象，minor 不会回收它；仅 major 清扫前按 O(memviews_n) 扫描。
 static void gc_before_sweep(void* user, bool major) {
   VM* vmp = static_cast<VM*>(user);
-  if (!vmp || !vmp->gc.heap) return;
-  if (major) {
-    // MajorSweep 开始前：为本轮判死的协程闭合其仍存活的 open upvalue（仅触碰已标记存活的 Upvalue，
-    // 绝不在 sweep_step 中解引用可能已清扫释放的死 Upvalue）。
-    for (uint32_t i = 0; i < vmp->gc.co_roots_n; i++) {
-      Coroutine* co = (Coroutine*)vmp->gc.co_roots[i];
-      if (!co || vmp->gc.heap->is_marked_major((GCObject*)co)) continue;
-      Upvalue* u = co->open_upvals;
-      co->open_upvals = nullptr;
-      while (u) {
-        if (!vmp->gc.heap->is_marked_major((GCObject*)u)) break;
-        Upvalue* nxt = u->next_open;
-        if (u->slot) {
-          u->closed = *u->slot;
-          gc_barrier(*vmp, (GCObject*)u, u->closed);
-        }
-        u->slot = &u->closed;
-        u->next_open = nullptr;
-        u = nxt;
+  if (!vmp || !vmp->gc.heap || !major) return;
+  // MajorSweep 开始前：为本轮判死的协程闭合其仍存活的 open upvalue（仅触碰已标记存活的 Upvalue，
+  // 绝不在 sweep_step 中解引用可能已清扫释放的死 Upvalue）。
+  for (uint32_t i = 0; i < vmp->gc.co_roots_n; i++) {
+    Coroutine* co = (Coroutine*)vmp->gc.co_roots[i];
+    if (!co || vmp->gc.heap->is_marked_major((GCObject*)co)) continue;
+    Upvalue* u = co->open_upvals;
+    co->open_upvals = nullptr;
+    while (u) {
+      if (!vmp->gc.heap->is_marked_major((GCObject*)u)) break;
+      Upvalue* nxt = u->next_open;
+      if (u->slot) {
+        u->closed = *u->slot;
+        gc_barrier(*vmp, (GCObject*)u, u->closed);
       }
+      u->slot = &u->closed;
+      u->next_open = nullptr;
+      u = nxt;
     }
   }
-  if (vmp->gc.memview_count == 0) return;
-  struct Ctx {
-    VM* vm = nullptr;
-    bool major = false;
-  } ctx{vmp, major};
-  auto cb = [](void* p, GCObject* o) {
-    Ctx& c = *static_cast<Ctx*>(p);
-    if (!o || o->tt != T_MEMVIEW) return;
-    if (o->marked & mm::OBJ_FORWARDED) return;  // 已搬：存活视图的 owner 已由 visitor 写回
-    const bool young = c.vm->gc.heap->is_young(o);
-    const bool alive = young ? ((o->marked & mm::OBJ_COLOR_MASK) == mm::OBJ_BLACK)
-                             : (c.major ? c.vm->gc.heap->is_marked_major(o) : true);
-    if (alive) return;
-    MemView* m = (MemView*)o;
-    if (m->released || !v_is_ptr(m->owner)) return;
-    GCObject* own = v_ptr(m->owner);
-    if (own && (own->marked & mm::OBJ_FORWARDED)) own = static_cast<GCObject*>(own->next);
-    if (own) {
-      if (own->tt == T_BYTEARRAY) ((ByteArray*)own)->exports--;
-      else if (own->tt == T_ARRAY) ((Array*)own)->exports--;
+  uint32_t keep = 0;
+  for (uint32_t i = 0; i < vmp->gc.memviews_n; i++) {
+    GCObject* o = vmp->gc.memviews[i];
+    if (!o) continue;
+    if (vmp->gc.heap->is_marked_major(o)) {
+      vmp->gc.memviews[keep++] = o;
+      continue;
     }
-    m->owner = VAL_NONE;
-    m->released = 1;  // 防 free 钩子二次递减
-  };
-  // minor 只清扫年轻代：只遍历 young，避免每轮把整个老年代对象图走一遍；
-  // major 两代都查（仅本轮已判死者）。
-  if (ctx.major) vmp->gc.heap->for_each_object(cb, &ctx);
-  else vmp->gc.heap->for_each_young_object(cb, &ctx);
+    MemView* m = (MemView*)o;
+    if (!m->released && v_is_ptr(m->owner)) {
+      GCObject* own = v_ptr(m->owner);
+      if (own && (own->marked & mm::OBJ_FORWARDED)) own = static_cast<GCObject*>(own->next);
+      if (own) {
+        if (own->tt == T_BYTEARRAY) ((ByteArray*)own)->exports--;
+        else if (own->tt == T_ARRAY) ((Array*)own)->exports--;
+      }
+      m->owner = VAL_NONE;
+      m->released = 1;  // 防 free 钩子二次递减
+    }
+  }
+  vmp->gc.memviews_n = keep;
 }
 static void gc_free_shared(VM&, GCObject* o) {
   SharedObj* s = (SharedObj*)o;
@@ -1371,7 +1367,7 @@ static bool gc_type_movable(TypeTag tt) {
     case T_BIGINT: case T_INT64: case T_DICT: case T_TUPLE: case T_LIST:
     case T_SET: case T_INSTANCE: case T_RANGE: case T_SLICE: case T_ITER:
     case T_NATITER: case T_SUPER: case T_DICTVIEW: case T_MAPPINGPROXY:
-    case T_BYTEARRAY: case T_ARRAY: case T_MEMVIEW: case T_FUNCTION:
+    case T_BYTEARRAY: case T_ARRAY: case T_FUNCTION:
     case T_BOUND: case T_WRAPPER:
       return true;
     default:
@@ -1629,6 +1625,20 @@ static void gc_on_collection_end(void* user, bool major) {
   else gc_bump_young_epoch(vm);        // 年轻代回收/搬迁 → 仅年轻代键槽失效（老年代键留存）
 }
 
+static void gc_retrace_atomic(void* user) {
+  VM& vm = *static_cast<VM*>(user);
+  if (!vm.gc.heap) return;
+  if (vm.gc.heap->is_marked_major((GCObject*)&vm.main_co)) {
+    vm.gc.heap->retrace_object((GCObject*)&vm.main_co);
+  }
+  for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
+    GCObject* co = vm.gc.co_roots[i];
+    if (co && vm.gc.heap->is_marked_major(co)) {
+      vm.gc.heap->retrace_object(co);
+    }
+  }
+}
+
 static void gc_install_hooks(VM& vm) {
   if (!vm.gc.heap) return;
   mm::HeapHooks h;
@@ -1641,6 +1651,7 @@ static void gc_install_hooks(VM& vm) {
   h.is_finalizable = &gc_is_finalizable;
   h.before_sweep = &gc_before_sweep;
   h.on_collection_end = &gc_on_collection_end;
+  h.retrace_atomic = &gc_retrace_atomic;
   vm.gc.heap->set_hooks(h);
 }
 
@@ -1649,13 +1660,25 @@ static void gc_install_hooks(VM& vm) {
 // ===========================================================================
 void* gc_alloc(VM& vm, TypeTag tt, size_t size) {
   if (!vm.gc.heap) return nullptr;
+  if (tt == T_MEMVIEW && vm.gc.memviews_n == vm.gc.memviews_cap) {
+    uint32_t nc = 0;
+    GCObject** np = (GCObject**)gc_arr_grow(vm, vm.gc.memviews, vm.gc.memviews_cap, &nc,
+                                            sizeof(GCObject*), 16);
+    if (!np) {
+      vm.gc.oom_pending = 1;
+      vm.gc.oom_size = size;
+      pyl_throw_oom(vm, size);
+    }
+    vm.gc.memviews = np;
+    vm.gc.memviews_cap = nc;
+  }
   GCObject* o = vm.gc.heap->try_allocate((mm::TypeTag)tt, size);
   if (!o) {
     vm.gc.oom_pending = 1;
     vm.gc.oom_size = size;
     pyl_throw_oom(vm, size);  // 旧契约：失败直抛预置 MemoryError（调用点不查 null）
   }
-  if (tt == T_MEMVIEW) vm.gc.memview_count++;
+  if (tt == T_MEMVIEW) vm.gc.memviews[vm.gc.memviews_n++] = o;
   return o;
 }
 
@@ -1768,6 +1791,20 @@ static void gc_note_major_end(VM& vm) {
   g.live_bytes_last_major = gc_real_total(g);
   g.live_payload_last_major = g.payload_bytes;
   gc_update_major_trigger(g);
+  // 裁剪空闲 CallInfo 池至上限 128，避免高并发峰值后永久滞留。
+  uint32_t keep = 0;
+  CallInfo** link = &vm.free_cis;
+  while (*link && keep < 128) {
+    link = &(*link)->next;
+    keep++;
+  }
+  CallInfo* excess = *link;
+  *link = nullptr;
+  while (excess) {
+    CallInfo* nxt = excess->next;
+    vm.alloc_fn(vm.alloc_ud, excess, sizeof(CallInfo), 0);
+    excess = nxt;
+  }
 }
 
 void gc_minor(VM& vm) {
@@ -1789,7 +1826,6 @@ void gc_minor(VM& vm) {
   gc_update_thresholds(vm);
   gc_drain_weak_callbacks(vm);
   gc_pool_sweep(vm);
-  gc_shrink_suspended_stacks(vm);
 #ifdef PYLUA_APICHECK
   pyl_str_pos_check(vm);
 #endif
@@ -1816,7 +1852,6 @@ void gc_full(VM& vm) {
   gc_note_major_end(vm);
   gc_drain_weak_callbacks(vm);
   gc_pool_sweep(vm);
-  gc_shrink_suspended_stacks(vm);
 #ifdef PYLUA_APICHECK
   pyl_str_pos_check(vm);
 #endif

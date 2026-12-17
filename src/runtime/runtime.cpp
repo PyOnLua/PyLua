@@ -4586,6 +4586,13 @@ void vm_destroy(VM* vm) {
   vm->strtab = nullptr;
   vm->alloc_fn(vm->alloc_ud, vm->gc.co_roots, 0, 0);
   vm->gc.co_roots = nullptr;
+  if (vm->gc.memviews) {
+    vm->alloc_fn(vm->alloc_ud, vm->gc.memviews,
+                 (size_t)vm->gc.memviews_cap * sizeof(GCObject*), 0);
+    vm->gc.memviews = nullptr;
+    vm->gc.memviews_n = 0;
+    vm->gc.memviews_cap = 0;
+  }
   free(vm->diag_cache_buf);  // 诊断回显缓存（malloc 缓冲）
   {
      // 帧进了 free_cis；脚本执行中被销毁则链上还挂着帧——下面只释放 free_cis，这一段泄漏

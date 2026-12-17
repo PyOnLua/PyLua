@@ -809,7 +809,8 @@ struct GC {
   uint16_t exec_depth;           // pylV_execute 嵌套深度（>1 禁搬）
   uint16_t move_freeze;          // MoveFreeze：本轮 minor 只回收不搬迁
   uint32_t weak_drain_depth;     // 弱引用回调 drain 嵌套深度（防重入打穿 C 栈）
-  uint32_t memview_count;        // 活跃 T_MEMVIEW 计数（0 时跳过 before_sweep 扫描）
+  GCObject** memviews;           // 活跃非移动 T_MEMVIEW 列表（O(k) before_sweep）
+  uint32_t memviews_n, memviews_cap;
   size_t major_trigger_bytes;    // 预计算的 major 增长触发总字节（cur >= major_trigger_bytes）
   GCObject** co_roots; uint32_t co_roots_n; uint32_t co_roots_cap;
   Str* del_str;                  // "__del__" 预解析缓存（根扫描挂根）

@@ -100,6 +100,80 @@ uint8_t* BlockArena::new_chunk(size_t want_bytes) {
   return base;
 }
 
+void BlockArena::reclaim_empty_chunks(ImmixBlock*& all_head, ImmixBlock*& free_head,
+                                      uint32_t& total_blocks) noexcept {
+  if (!alloc_ || !chunks_ || !chunks_->next) return;
+  auto chunk_all_free = [](const Chunk* c) noexcept -> bool {
+    for (size_t off = 0; off < c->bytes; off += kBlockBytes) {
+      const auto* b = reinterpret_cast<const ImmixBlock*>(c->base + off);
+      if (b->flags != kBlockFree) return false;
+    }
+    return true;
+  };
+  auto in_chunk = [](const Chunk* c, const void* p) noexcept -> bool {
+    const auto addr = reinterpret_cast<uintptr_t>(p);
+    const auto lo = reinterpret_cast<uintptr_t>(c->base);
+    return addr >= lo && addr < lo + c->bytes;
+  };
+
+  // 先统计 Chunk 总数，确保至少保留 1 个 Chunk。
+  size_t nchunks = 0;
+  for (Chunk* c = chunks_; c; c = c->next) nchunks++;
+  if (nchunks <= 1) return;
+
+  Chunk** cp = &chunks_;
+  bool any_reclaimed = false;
+  while (*cp && nchunks > 1) {
+    Chunk* c = *cp;
+    if (!chunk_all_free(c)) {
+      cp = &c->next;
+      continue;
+    }
+    any_reclaimed = true;
+    nchunks--;
+    *cp = c->next;
+
+    // 从 free_head 与 all_head 摘除属于该 Chunk 的所有 Block。
+    ImmixBlock** fp = &free_head;
+    while (*fp) {
+      if (in_chunk(c, *fp)) {
+        *fp = (*fp)->list_next;
+      } else {
+        fp = &(*fp)->list_next;
+      }
+    }
+    ImmixBlock** ap = &all_head;
+    while (*ap) {
+      if (in_chunk(c, *ap)) {
+        *ap = (*ap)->all_next;
+      } else {
+        ap = &(*ap)->all_next;
+      }
+    }
+    const uint32_t nb = static_cast<uint32_t>(c->bytes / kBlockBytes);
+    total_blocks = (total_blocks >= nb) ? (total_blocks - nb) : 0;
+    alloc_->free(c->raw, c->bytes + kBlockBytes);
+    alloc_->free(c, sizeof(Chunk));
+  }
+  if (any_reclaimed) {
+    last_hit_ = nullptr;
+    uintptr_t nlo = 0, nhi = 0;
+    for (Chunk* c = chunks_; c; c = c->next) {
+      const uintptr_t clo = reinterpret_cast<uintptr_t>(c->base);
+      const uintptr_t chi = clo + c->bytes;
+      if (nlo == 0 && nhi == 0) {
+        nlo = clo;
+        nhi = chi;
+      } else {
+        if (clo < nlo) nlo = clo;
+        if (chi > nhi) nhi = chi;
+      }
+    }
+    lo_ = nlo;
+    hi_ = nhi;
+  }
+}
+
 bool BlockArena::owns(const void* p) const noexcept {
   const auto addr = reinterpret_cast<uintptr_t>(p);
   if (addr < lo_ || addr >= hi_) return false;
@@ -622,6 +696,7 @@ void ImmixSpace::sweep(Heap& heap) {
       }
     }
   }
+  arena_.reclaim_empty_chunks(all_head_, free_head_, block_count_);
 }
 
 void ImmixSpace::finish_collection() {

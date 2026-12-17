@@ -997,13 +997,15 @@ void Heap::atomic_finish() {
 
   trace_roots();
   propagate();
-  // 增量窗口兜底（定向）：解释器/协程状态机对 Coroutine 的栈槽、gen_* 等字段是直接写入，
-  // 不经过 write_barrier；而原子根重扫只重扫根槽，已标黑 holder 的子图不会重扫。故仅对
-  // 声明了 kTypeRetraceAtomic 的类型（协程）强制重扫。其余容器/实例/类等写路径统一走
-  // gc_barrier（Steele），经审计（全量 tests/suite/压力负载）不再需要全堆活对象重扫。
-  old_.for_each([this](GCObject* o) {
-    if (is_marked_major(o) && (type_of(o->tt).flags & kTypeRetraceAtomic)) trace_object(o);
-  });
+  // 增量窗口兜底（定向）：优先经钩子遍历协程表重扫 kTypeRetraceAtomic（T_COROUTINE），
+  // 避免每次 major atomic 遍历整条老年代。
+  if (hooks_.retrace_atomic) {
+    hooks_.retrace_atomic(hooks_.user);
+  } else {
+    old_.for_each([this](GCObject* o) {
+      if (is_marked_major(o) && (type_of(o->tt).flags & kTypeRetraceAtomic)) trace_object(o);
+    });
+  }
   propagate();
   // 可达子图已全部标黑后翻白：此后 current_white 才是本轮死色。
   current_white_ ^= 1;
