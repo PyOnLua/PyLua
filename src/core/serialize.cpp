@@ -458,7 +458,7 @@ struct SerEnc {
         memo_put();
         Value self = v;  // op 槽持 v（守卫化后免读回）
         Value state = pyl_call(vm, g, &self, 1);  // 未绑定：显式传 self
-        [[maybe_unused]] PinGuard spg(vm, v_is_ptr(state) ? state : VAL_NONE);  // state 递归编期间保活
+        [[maybe_unused]] Root<Value> spg(vm, v_is_ptr(state) ? state : VAL_NONE);  // state 递归编期间保活
         sb.putc1(vm, (char)ST_INSTANCE);
         put_len(mod->len);
         put_raw(mod->data, mod->len);
@@ -642,7 +642,7 @@ struct SerDec {
   }
   // 类解析缓存：同一载荷里同类实例只做一次线性查找（字节全等校验，槽位按 hash 选）
   Value class_at(Handle<Dict> classes, uint32_t mat, uint32_t ml, uint32_t qat, uint32_t ql) {
-    Rooted<Dict*> cr(vm, classes.value());
+    Root<Dict> cr(vm, classes.value());
     uint64_t h = fnv1a(s + qat, ql, fnv1a(s + mat, ml, 1469598103934665603ull));
     uint32_t ver = cr ? cr->version : 0;
     ClsEnt& e = cls_cache[h & 7];
@@ -745,7 +745,7 @@ struct SerDec {
         const char* p = s + i;
         i += ln;
         Str* ds = pyl_str_new(vm, p, ln, false);
-        PinGuard dp(vm, v_ptrv(ds));  // 构造窗保活
+        Root<Value> dp(vm, v_ptrv(ds));  // 构造窗保活
         r = dec_construct(vm, v_ptrv(ds), nullptr);
         break;
       }
@@ -787,7 +787,7 @@ struct SerDec {
         if ((uint64_t)cnt * cw > (uint64_t)(n - i)) fail("count overflows input");
         charge_alloc((uint64_t)cnt * 8u);
         Array* a = pyl_new_array(vm, tc);
-        PinGuard pa(vm, v_ptrv(a));
+        Root<Value> pa(vm, v_ptrv(a));
         uint8_t isz = arr_itemsize(a);
         if (cnt) {
           arr_reserve(vm, a, cnt);
@@ -859,7 +859,7 @@ struct SerDec {
       case ST_LIST: {
         uint32_t cnt = count_le_rem();
         List* l = pyl_new_list(vm);
-        [[maybe_unused]] PinGuard p(vm, v_ptrv(l));  // L3 守卫化：子元素递归期间保活
+        [[maybe_unused]] Root<Value> p(vm, v_ptrv(l));  // L3 守卫化：子元素递归期间保活
         // 预分配按剩余字节上限收紧（每槽 8B，最小元素编码 1B；恶意声明仅放大至输入量级）
         uint64_t afford = (uint64_t)(n - i) / 8 + 16;
         uint32_t pre = cnt > afford ? (uint32_t)afford : cnt;
@@ -878,7 +878,7 @@ struct SerDec {
         // 受限预分配：累计预算挡住嵌套容器每层按剩余输入量级声明的乘性放大。
         charge_alloc((uint64_t)cnt * sizeof(Value));
         Tuple* t = pyl_new_tuple_n(vm, cnt);
-        PinGuard p(vm, v_ptrv(t));  // 子元素递归期间保活
+        Root<Value> p(vm, v_ptrv(t));  // 子元素递归期间保活
         for (uint32_t k = 0; k < cnt; k++) t->items[k] = dec(classes);
         t->len = cnt;
         if (cnt && !gc_is_young_object(vm, (GCObject*)t))
@@ -890,7 +890,7 @@ struct SerDec {
         uint32_t cnt = uleb32();
         if ((uint64_t)cnt * 2 > (uint64_t)(n - i)) fail("count overflows input");
         Dict* d = pyl_new_dict(vm);
-        [[maybe_unused]] PinGuard p(vm, v_ptrv(d));  // L3 守卫化：同 ST_LIST
+        [[maybe_unused]] Root<Value> p(vm, v_ptrv(d));  // L3 守卫化：同 ST_LIST
         // 预分配按剩余字节上限再收紧（每项原生 16B+索引且容量按 2 倍对齐；generic 另加备注，
         // 恶意极小项数声明不再放大数十倍）
         uint64_t afford = (uint64_t)(n - i) / 24 + 16;
@@ -910,7 +910,7 @@ struct SerDec {
         bool frozen = tag == ST_FROZENSET;
         uint32_t cnt = count_le_rem();
         Set* st = pyl_new_set(vm, frozen);
-        [[maybe_unused]] PinGuard p(vm, v_ptrv(st));  // L3 守卫化：同 ST_LIST
+        [[maybe_unused]] Root<Value> p(vm, v_ptrv(st));  // L3 守卫化：同 ST_LIST
         uint64_t afford = (uint64_t)(n - i) / 24 + 16;
         uint32_t pre = cnt > afford ? (uint32_t)afford : cnt;
         charge_alloc((uint64_t)pre * 32u);
@@ -957,7 +957,7 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   uint32_t volatile dz_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;
-  uint32_t volatile localpin_n0 = vm.local_pin_n;
+  uint32_t volatile addr_root_n0 = vm.addr_root_n;
   try {
     e.sb.putc1(vm, (char)0x04);  // v4 版本字节
     e.enc(SR_ARG(0));
@@ -966,12 +966,12 @@ Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
     vm.gc.freeze--;
     return v_ptrv(out);
   } catch (const PylThrown&) {
-    pyl_land_recover(vm, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0, localpin_n0);
+    pyl_land_recover(vm, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0, addr_root_n0);
     vm.gc.freeze--;
     throw;
   } catch (...) {
     // 非 PylThrown（std::bad_alloc 等）：同一收口，避免 freeze 泄漏。
-    pyl_land_recover(vm, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0, localpin_n0);
+    pyl_land_recover(vm, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0, addr_root_n0);
     vm.gc.freeze--;
     throw;
   }
@@ -988,7 +988,7 @@ bool pyl_ser_dumps_buf(VM& vm, Value v, char** out_p, uint32_t* out_n) {
   uint32_t volatile dz_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;
-  uint32_t volatile localpin_n0 = vm.local_pin_n;
+  uint32_t volatile addr_root_n0 = vm.addr_root_n;
   try {
     e.sb.putc1(vm, (char)0x04);
     e.enc(v);
@@ -1002,11 +1002,11 @@ bool pyl_ser_dumps_buf(VM& vm, Value v, char** out_p, uint32_t* out_n) {
     if (out_n) *out_n = len;
     return true;
   } catch (const PylThrown&) {
-    pyl_land_recover(vm, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0, localpin_n0);
+    pyl_land_recover(vm, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0, addr_root_n0);
     vm.gc.freeze--;
     throw;
   } catch (...) {
-    pyl_land_recover(vm, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0, localpin_n0);
+    pyl_land_recover(vm, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0, addr_root_n0);
     vm.gc.freeze--;
     throw;
   }
@@ -1026,7 +1026,7 @@ static Dict* ser_registry(VM& vm) {
 Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "register() takes at least 1 argument");
   // 注册表是普通 Dict（可搬）：跨多次注册调用用 Rooted 挂根（审计-11 H9）
-  Rooted<Dict*> reg(vm, ser_registry(vm));
+  Root<Dict> reg(vm, ser_registry(vm));
   for (int i = 0; i < nargs; i++) {
     Value c = SR_ARG(i);
     if (!v_is_ptr(c) || v_ptr(c)->tt != T_TYPE)
@@ -1064,21 +1064,21 @@ static Value ser_decode(VM& vm, const char* data, uint32_t len, Handle<Dict> cla
   uint32_t volatile dz_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;
-  uint32_t volatile localpin_n0 = vm.local_pin_n;
+  uint32_t volatile addr_root_n0 = vm.addr_root_n;
   try {
-  [[maybe_unused]] PinGuard spg(vm, pin);  // L3 守卫化：解码期间保活输入缓冲宿主（异常残留=一帧过度保活，自愈）
+  [[maybe_unused]] Root<Value> spg(vm, pin);  // L3 守卫化：解码期间保活输入缓冲宿主（异常残留=一帧过度保活，自愈）
   d.check_version();
   Value r = d.dec(classes);
   if (d.i != d.n) d.fail("trailing data");
   vm.gc.freeze--;
   return r;
   } catch (const PylThrown&) {
-    pyl_land_recover(vm, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0, localpin_n0);
+    pyl_land_recover(vm, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0, addr_root_n0);
     vm.gc.freeze--;
     std::vector<Value>().swap(d.refs);
     throw;
   } catch (...) {
-    pyl_land_recover(vm, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0, localpin_n0);
+    pyl_land_recover(vm, dz_co, dz_ci, dz_top, entry_roots_n, pause_d0, addr_root_n0);
     vm.gc.freeze--;
     std::vector<Value>().swap(d.refs);
     throw;

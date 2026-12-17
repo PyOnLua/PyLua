@@ -86,7 +86,9 @@ def refreshed(var, code):
     """变量本轮是否被重新赋值/挂根（足以让后续使用重新取得搬迁后地址）。"""
     if re.search(rf"\b{re.escape(var)}\s*=(?!=)", code):
         return True
-    if re.search(rf"\b(?:LocalPin|PinGuard|Rooted)\b[^;]*\b{re.escape(var)}\b", code):
+    if re.search(rf"\bRoot\s*<[^;]+>\b[^;]*\b{re.escape(var)}\b", code):
+        return True
+    if re.search(rf"\bRootLocalTag\b[^;]*\b{re.escape(var)}\b", code):
         return True
     if re.search(rf"\b(?:scope|rs)\.(?:pin|slot)\s*\([^)]*\b{re.escape(var)}\b", code):
         return True
@@ -143,7 +145,7 @@ def scan_file(path):
                             or re.search(rf"\b{re.escape(v)}\s*\[", code)):
                         hits.append(
                             f"{rel}:{start + i}: {fname}: '{v}' 在重入调用（L{start + active[v][0]}）"
-                            f"之后仍直接使用——需 LocalPin/PinGuard/重新赋值后重取"
+                            f"之后仍直接使用——需 Root 守卫/重新赋值后重取"
                         )
                         active.pop(v, None)
             depth = max(newdepth, 0)

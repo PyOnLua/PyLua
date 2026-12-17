@@ -137,7 +137,7 @@ Value mon_code_for(VM& vm, Proto* p) {
   if (!p) return VAL_NONE;
   MonitorState* m = mon_state(vm);
   Value k = ptr_key(vm, p);
-  LocalPin lpk(vm, k);  // code 构造可跑 prelude 脚本/GC：T_INT64 键须跨重入保活并更新
+  Root<Value> lpk(RootLocalTag{}, vm, k);  // code 构造可跑 prelude 脚本/GC：T_INT64 键须跨重入保活并更新
   Value cv;
   if (dict_get(vm, ::pyl::root_arg(vm, m->code_cache), lpk.get(), &cv)) {
     if (code_proto(cv) == p) return cv;  // 地址复用校验：payload 指向同一 Proto 才算命中
@@ -273,7 +273,7 @@ Value mon_frame_for(VM& vm, CallInfo* ci, Coroutine* owner) {
   FrameObj* f = (FrameObj*)gc_alloc(vm, T_FRAME, sizeof(FrameObj));
   frame_init(vm, f, co, ci);
   fv = v_ptrv(f);
-  LocalPin lpf(vm, fv);  // mon_code_for 可重入/GC：帧须跨构造保活（返回亦用根槽真相）
+  Root<Value> lpf(RootLocalTag{}, vm, fv);  // mon_code_for 可重入/GC：帧须跨构造保活（返回亦用根槽真相）
   // code 对象构造可能跑 prelude 脚本（code 类 __init__）：先入缓存（防重复），再建 code
   dict_set(vm, ::pyl::root_arg(vm, m->frame_cache), k, lpf.get());
   vm.mon_frames = 1;
@@ -297,7 +297,7 @@ Value mon_frame_for(VM& vm, CallInfo* ci, Coroutine* owner) {
     }
     throw;
   }
-  LocalPin lpcode(vm, code);
+  Root<Value> lpcode(RootLocalTag{}, vm, code);
   Value cur;
   FrameObj* f2 = nullptr;
   if (dict_get(vm, ::pyl::root_arg(vm, m->frame_cache), k, &cur)) f2 = as_frame(cur);
@@ -483,14 +483,14 @@ static bool mon_dispatch(VM& vm, MonEvent ev, Proto* p, CallInfo* ci,
   if (m->in_cb_mask & 0x80000000u) return false;  // 内部构造窗口
   bool ran = false;
   Value codev = VAL_NONE;
-  LocalPin lp_code(vm, codev);
-  LocalPin lp_sec(vm, second);
+  Root<Value> lp_code(RootLocalTag{}, vm, codev);
+  Root<Value> lp_sec(RootLocalTag{}, vm, second);
   int nx = nextra < 4 ? nextra : 4;
   Value e0 = nx > 0 ? extra[0] : VAL_NONE;
   Value e1 = nx > 1 ? extra[1] : VAL_NONE;
   Value e2 = nx > 2 ? extra[2] : VAL_NONE;
   Value e3 = nx > 3 ? extra[3] : VAL_NONE;
-  LocalPin lp_e0(vm, e0), lp_e1(vm, e1), lp_e2(vm, e2), lp_e3(vm, e3);
+  Root<Value> lp_e0(RootLocalTag{}, vm, e0), lp_e1(RootLocalTag{}, vm, e1), lp_e2(RootLocalTag{}, vm, e2), lp_e3(RootLocalTag{}, vm, e3);
   struct MonMaskGuard {
     MonitorState* m = nullptr;
     uint32_t bits = 0;
@@ -736,9 +736,9 @@ bool mon_branch_event(VM& vm, Proto* p, uint32_t off, uint32_t dest, bool uncond
 // 监控回调异常时恢复 vm.err/err_pending 的 RAII 守卫（不弹帧；M18）
 struct MonErrRestoreGuard {
   VM& vm;
-  PinGuard& pexc;
+  Root<Value>& pexc;
   uint8_t ep;
-  MonErrRestoreGuard(VM& vm_, PinGuard& pexc_, uint8_t ep_) : vm(vm_), pexc(pexc_), ep(ep_) {}
+  MonErrRestoreGuard(VM& vm_, Root<Value>& pexc_, uint8_t ep_) : vm(vm_), pexc(pexc_), ep(ep_) {}
   ~MonErrRestoreGuard() {
     vm.err = pexc.get();
     vm.err_pending = ep;
@@ -757,7 +757,7 @@ void mon_raise_landing(VM& vm) {
   if (ci->saved_pc && ci->saved_pc > p->code) off = (uint32_t)(ci->saved_pc - p->code) - 1;
   if (off >= p->ncode) off = p->ncode ? p->ncode - 1 : 0;
   Value exc = vm.err;
-  PinGuard pexc(vm, exc);
+  Root<Value> pexc(vm, exc);
   // pyl_throw 置了 err_pending：分发回调前暂清（否则回调调用入口会立即把原异常再上抛）
   uint8_t ep = vm.err_pending;
   MonErrRestoreGuard err_guard(vm, pexc, ep);
@@ -775,9 +775,9 @@ void mon_raise_landing(VM& vm) {
 struct MonUnwindGuard {
   VM& vm;
   CallInfo* ci = nullptr;
-  PinGuard& pexc;
+  Root<Value>& pexc;
   uint8_t ep = 0;
-  MonUnwindGuard(VM& vm_, CallInfo* ci_, PinGuard& pexc_, uint8_t ep_)
+  MonUnwindGuard(VM& vm_, CallInfo* ci_, Root<Value>& pexc_, uint8_t ep_)
       : vm(vm_), ci(ci_), pexc(pexc_), ep(ep_) {}
   ~MonUnwindGuard() {
     vm.err = pexc.get();
@@ -796,7 +796,7 @@ void mon_unwind_frame(VM& vm, CallInfo* ci) {
     if (ci->saved_pc && ci->saved_pc > p->code) off = (uint32_t)(ci->saved_pc - p->code) - 1;
     if (off >= p->ncode) off = p->ncode ? p->ncode - 1 : 0;
     Value exc = vm.err;
-    PinGuard pexc(vm, exc);
+    Root<Value> pexc(vm, exc);
     uint8_t ep = vm.err_pending;
     MonUnwindGuard guard(vm, ci, pexc, ep);
     vm.err_pending = 0;
@@ -814,7 +814,7 @@ void mon_exception_handled(VM& vm, CallInfo* ci, uint32_t off) {
   Proto* p = ci->proto;
   // 回调里抛出的异常（prop=false 被吞）会覆盖 vm.err——当前正在"处理"的原异常须原样保留
   Value saved_err = vm.err;
-  PinGuard pe(vm, saved_err);
+  Root<Value> pe(vm, saved_err);
   uint8_t ep = vm.err_pending;
   MonErrRestoreGuard err_guard(vm, pe, ep);
   Value extra[1] = {saved_err};
@@ -826,7 +826,7 @@ void mon_stop_iteration(VM& vm, Proto* p, uint32_t off, Value value) {
   MonitorState* m = vm.mon;
   if (!m || !m->active || !p) return;
   // 分支事件会跑用户回调（可搬迁/回收）：value 是形参局部，需自动搬迁根
-  LocalPin lv(vm, value);
+  Root<Value> lv(RootLocalTag{}, vm, value);
   // 同一个耗尽出口也是循环条件分支（落向后继 JMP 的 exit 方向）
   mon_branch_event(vm, p, off, off + 1, false);
   Value extra[1] = {value};
@@ -853,17 +853,17 @@ static void mon_native_shim(VM& vm, void* ud) {
 }
 Value mon_native_call(VM& vm, NativeFn fn, uint32_t args_base, int nargs, Handle<Dict> kw,
                       Value callable, Proto* p, uint32_t off) {
-  LocalPin lp_cal(vm, callable);
+  Root<Value> lp_cal(RootLocalTag{}, vm, callable);
   MonNativeCall c{fn, args_base, nargs, kw, VAL_NONE};
   Value out = VAL_NONE;
   if (pyl_pcall_native(vm, mon_native_shim, &c, &out)) {
-    PinGuard pout(vm, out);
+    Root<Value> pout(vm, out);
     Value extra[1] = {callable};
     Value second = pyl_int(vm, (int64_t)off);
     mon_dispatch(vm, MEV_C_RAISE, p, vm.co->ci, second, extra, 1, off, false);
     pyl_throw(vm, pout.get());
   }
-  PinGuard pres(vm, c.result);
+  Root<Value> pres(vm, c.result);
   Value extra[1] = {callable};  // 与 C_RAISE / sys.setprofile 一致：传 C 可调用对象而非返回值（L9）
   Value second = pyl_int(vm, (int64_t)off);
   mon_dispatch(vm, MEV_C_RETURN, p, vm.co->ci, second, extra, 1, off, false);

@@ -220,7 +220,7 @@ static void z_raw_deflate_f(VM& vm, const uint8_t* d, uint32_t dn, mz_uint flags
 static Value zn_compress(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs < 1)
     pyl_error(vm, EXC_TYPE, "zlib.compress(data, level=-1, wbits=15)");
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   int64_t level = -1, wbits = 15;
   z_opt_int(vm, KW(), &level, nargs, 1, args_base, "level", -1);
@@ -279,7 +279,7 @@ static Value zn_compress(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw)
 static Value zn_decompress(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs < 1)
     pyl_error(vm, EXC_TYPE, "zlib.decompress(data, wbits=15)");
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   int64_t wbits = 15;
   z_opt_int(vm, KW(), &wbits, nargs, 1, args_base, "wbits", 15);
@@ -310,7 +310,7 @@ static Value zn_decompress(VM& vm, uint32_t args_base, int nargs, Handle<Dict> k
 // crc32(data, value=0) / adler32(data, value=1)——数值与 CPython 恒等
 static Value zn_crc32(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "zlib.crc32(data, value=0)");
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   int64_t v = 0;
   z_opt_int(vm, KW(), &v, nargs, 1, args_base, "value", 0);
@@ -322,7 +322,7 @@ static Value zn_crc32(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
 
 static Value zn_adler32(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs < 1) pyl_error(vm, EXC_TYPE, "zlib.adler32(data, value=1)");
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   int64_t v = 1;
   z_opt_int(vm, KW(), &v, nargs, 1, args_base, "value", 1);

@@ -82,7 +82,7 @@ inline constexpr uint8_t kLineLive = 1;
 // Value 指针只编码低 48 位。
 inline constexpr uint64_t kMaxValueAddress = (1ull << 48);
 
-// RootStack 分配失败时返回的哨兵下标（kNoSlot 定义在 value.h，与引擎 PinGuard 共用）。
+// RootStack 分配失败时返回的哨兵下标（kNoSlot 定义在 value.h，与引擎 Root<Value> 共用）。
 inline constexpr uint32_t kNoRootIndex = kNoSlot;
 
 static_assert((kBlockBytes % kLineBytes) == 0, "Block 必须由整数条 Line 组成");

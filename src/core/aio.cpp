@@ -991,7 +991,7 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
   uint32_t volatile save_base = vm.ext_args_base;
   int32_t volatile save_n = vm.ext_nargs;
   Value save_kw_v = vm.ext_kw ? v_ptrv(vm.ext_kw) : VAL_NONE;
-  LocalPin lp_skw(vm, save_kw_v);
+  Root<Value> lp_skw(RootLocalTag{}, vm, save_kw_v);
   PluginObj* volatile save_self = vm.ext_self;
   vm.ext_args_base = ab;
   vm.ext_nargs = 1;
@@ -1004,7 +1004,7 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
   uint32_t volatile save_abi_floor = vm.abi_temp_floor;
   uint32_t abi_base = abi_frame_mark(vm);
   uint32_t volatile pause_d0 = vm.pause_n;
-  uint32_t volatile localpin_n0 = vm.local_pin_n;
+  uint32_t volatile addr_root_n0 = vm.addr_root_n;
   vm.abi_temp_floor = abi_base;
   try {
   {
@@ -1021,7 +1021,7 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
     if (vm.err_pending) throw PylThrown{};
   }
   } catch (const PylThrown&) {
-    pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+    pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, addr_root_n0);
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;
     vm.ext_self = save_self;
@@ -1043,7 +1043,7 @@ static void invoke_ext_cb(VM& vm, pyl_cfun_t fn, void* user, pyl_value payload,
 // poll + 取事件（转脚本 list[tuple(token,status,payload)]；GC pin 由调用方管理）payload
 void pyl_aio_poll_take(VM& vm, int timeout_ms, Handle<List> hout) {
   Value outv = hout.value();
-  LocalPin lp_out(vm, outv);
+  Root<Value> lp_out(RootLocalTag{}, vm, outv);
   AioState& st = *aio_get(vm);
   aio_poll(st, timeout_ms);
   // v6：先执行就绪回调（aio_watch_cb）——回调里可能继续 aio_post/调脚本回调
@@ -1051,7 +1051,7 @@ void pyl_aio_poll_take(VM& vm, int timeout_ms, Handle<List> hout) {
     WatchFire f = st.fires.front();
     st.fires.pop_front();
     if (f.owner_obj) {
-      PinGuard pown(vm, v_ptrv(f.owner_obj));
+      Root<Value> pown(vm, v_ptrv(f.owner_obj));
       invoke_ext_cb(vm, f.fn, f.user, pyl_int(vm, f.token), f.owner_obj);
     } else {
       invoke_ext_cb(vm, f.fn, f.user, pyl_int(vm, f.token), nullptr);

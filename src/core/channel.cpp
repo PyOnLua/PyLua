@@ -194,7 +194,7 @@ static void worker_run(VM& vm, void* ud) {
   // 传不钉：argv 只作为实参传出（pyl_call 入口先压栈成根）——无需 pin
   Value out = pyl_call(vm, th_main, argv, 4);  // 异常直接上抛（落点在外层 thread_body）
   // 结果必须是 v4 编码 bytes（__th_main 返回 serialize.dumps(...)）。
-  PinGuard pout(vm, out);
+  Root<Value> pout(vm, out);
   if (!v_is_ptr(out) || v_ptr(out)->tt != T_BYTES) {
     c.fixed = "thread result is not bytes";
     c.ok = false;
@@ -208,7 +208,7 @@ static void worker_run(VM& vm, void* ud) {
 // 异常转文本：str(异常实例)。__str__ 可再抛，由外层落点接住
 static void worker_str(VM& vm, void* ud) {
   WorkerCtx& c = *(WorkerCtx*)ud;
-  PinGuard p(vm, c.exc);
+  Root<Value> p(vm, c.exc);
   c.text = pyl_strvalue(vm, c.exc);
 }
 
@@ -787,7 +787,7 @@ static Value n_recv_ser(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   if (rc == 0) {
     g_chan_cv.notify_all();
     Value got = pyl_ser_loads_buf(vm, payload.p ? payload.p : "", payload.n, ::pyl::root_arg<Dict>(vm, nullptr));
-    PinGuard pg(vm, got);
+    Root<Value> pg(vm, got);
     Value items[2] = {pyl_int(vm, 0), pg.get()};
     return v_ptrv(pyl_new_tuple(vm, items, 2));
   }
@@ -817,7 +817,7 @@ static Value n_result_ser(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   Value v;
   if (ok) v = pyl_ser_loads_buf(vm, payload.data(), (uint32_t)payload.size(), ::pyl::root_arg<Dict>(vm, nullptr));
   else v = v_ptrv(pyl_str_new(vm, payload.data(), (uint32_t)payload.size(), false));
-  PinGuard pv(vm, v);
+  Root<Value> pv(vm, v);
   Value items[2] = {ok ? VAL_TRUE : VAL_FALSE, v};
   Tuple* tp = pyl_new_tuple(vm, items, 2);
   return v_ptrv(tp);
@@ -853,7 +853,7 @@ static Value n_watch_ser(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (rc == 0) {
       g_chan_cv.notify_all();
       Value got = pyl_ser_loads_buf(vm, payload.p ? payload.p : "", payload.n, ::pyl::root_arg<Dict>(vm, nullptr));
-      PinGuard pg(vm, got);
+      Root<Value> pg(vm, got);
       Value items[2] = {pyl_int(vm, 0), pg.get()};
       return v_ptrv(pyl_new_tuple(vm, items, 2));
     }
@@ -876,10 +876,10 @@ static Value n_watch_ser(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   Value v;
   if (ok) v = pyl_ser_loads_buf(vm, payload.data(), (uint32_t)payload.size(), ::pyl::root_arg<Dict>(vm, nullptr));
   else v = v_ptrv(pyl_str_new(vm, payload.data(), (uint32_t)payload.size(), false));
-  PinGuard pv(vm, v);
+  Root<Value> pv(vm, v);
   Value inner[2] = {ok ? VAL_TRUE : VAL_FALSE, pv.get()};
   Tuple* itp = pyl_new_tuple(vm, inner, 2);
-  PinGuard pit(vm, v_ptrv(itp));
+  Root<Value> pit(vm, v_ptrv(itp));
   Value items[2] = {pyl_int(vm, 3), pit.get()};
   return v_ptrv(pyl_new_tuple(vm, items, 2));
 }
@@ -901,8 +901,8 @@ static Value n_mod_classes(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   if (!(v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE))
     pyl_error(vm, EXC_TYPE, "__th_mod_classes expects module");
   Module* m = (Module*)v_ptr(mv);
-  Rooted<Module*> pm(vm, m);              // 非 str 全局键的 __hash__/__eq__ 可重入并搬迁模块
-  Rooted<Dict*> out(vm, pyl_new_dict(vm));  // 构造窗：dict_set 实例键重入
+  Root<Module> pm(vm, m);              // 非 str 全局键的 __hash__/__eq__ 可重入并搬迁模块
+  Root<Dict> out(vm, pyl_new_dict(vm));  // 构造窗：dict_set 实例键重入
   for (uint32_t i = 0;; i++) {
     m = pm.get();
     Dict* g = m->globals;
@@ -924,7 +924,7 @@ static Value n_wrap_list(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   if (!(v_is_ptr(lv) && v_ptr(lv)->tt == T_LIST))
     pyl_error(vm, EXC_TYPE, "__th_wrap_list expects a list");
   List* src = (List*)v_ptr(lv);
-  Rooted<List*> out(vm, pyl_new_list(vm));
+  Root<List> out(vm, pyl_new_list(vm));
   for (uint32_t i = 0; i < src->size; i++) {  // nogc: 每轮建出的句柄随即 list_push 进结果，个数等于列表长度
     int64_t cid;
     if (!v_as_int64(vm, src->items[i], &cid))

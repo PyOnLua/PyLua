@@ -199,10 +199,10 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       return sb.finish(vm, false);
     }
     case T_LIST: {
-      LocalPin pself(vm, v);  // 元素 __repr__ 可能清空外层容器并触发 GC：v 自动更新
+      Root<Value> pself(RootLocalTag{}, vm, v);  // 元素 __repr__ 可能清空外层容器并触发 GC：v 自动更新
       if (!repr_active_push(o)) return pyl_str_new(vm, "[...]", 5, true);
       ReprActivePop rap;
-      PinGuard pe(vm, VAL_NONE);
+      Root<Value> pe(vm, VAL_NONE);
       StrBuf sb;
       sb.init();
       SbGuard sbg(vm, sb);
@@ -222,7 +222,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       return sb.finish(vm, false);
     }
     case T_TUPLE: {
-      LocalPin pself(vm, v);  // 元素 __repr__ 可重入 GC：v 自动更新
+      Root<Value> pself(RootLocalTag{}, vm, v);  // 元素 __repr__ 可重入 GC：v 自动更新
       if (!repr_active_push(o)) return pyl_str_new(vm, "(...)", 5, true);
       ReprActivePop rap;
       StrBuf sb;
@@ -246,7 +246,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       return sb.finish(vm, false);
     }
     case T_DICT: {
-      PinGuard pself(vm, v);  // 嵌套字典：元素 __repr__ 可能清空外层容器并触发 GC
+      Root<Value> pself(vm, v);  // 嵌套字典：元素 __repr__ 可能清空外层容器并触发 GC
       if (!repr_active_push(o)) return pyl_str_new(vm, "{...}", 5, true);
       ReprActivePop rap;
       StrBuf sb;
@@ -261,9 +261,9 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
         if (!first) sb.put(vm, ", ", 2);
         first = false;
         Value kv = d->entries[i].k, vv = d->entries[i].v;
-        PinGuard rk(vm, kv), rv(vm, vv);
+        Root<Value> rk(vm, kv), rv(vm, vv);
         Str* k = repr_impl(vm, kv, depth + 1);
-        PinGuard rks(vm, v_ptrv(k));  // k 跨下方第二个 repr_impl 递归（可跑用户 __repr__）保活
+        Root<Value> rks(vm, v_ptrv(k));  // k 跨下方第二个 repr_impl 递归（可跑用户 __repr__）保活
         sb.put(vm, k->data, k->len);
         sb.put(vm, ": ", 2);
         Str* val = repr_impl(vm, rv.get(), depth + 1);
@@ -293,8 +293,8 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     case T_MAPPINGPROXY: {  // mappingproxy({...})
       MappingProxy* mp = (MappingProxy*)o;
       Value dv = v_ptrv(mp->d);
-      PinGuard pself(vm, v);  // 保活视图及底层 d：下面 repr_impl(字典) 会重入（元素的 __repr__）
-      PinGuard pd(vm, dv);
+      Root<Value> pself(vm, v);  // 保活视图及底层 d：下面 repr_impl(字典) 会重入（元素的 __repr__）
+      Root<Value> pd(vm, dv);
       Str* inner = repr_impl(vm, dv, depth);  // 字典 repr 自带 "{'k': v, ...}"，深度沿用（替换外层）
       StrBuf sb;
       sb.init();
@@ -306,11 +306,11 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
     }
     case T_DICTVIEW: {
       DictView* dv = (DictView*)o;
-      PinGuard pself(vm, v);  // 保活视图及底层 d，防元素 __repr__ 清外层容器并 GC
+      Root<Value> pself(vm, v);  // 保活视图及底层 d，防元素 __repr__ 清外层容器并 GC
       if (!repr_active_push(o))  // 同 set：活跃路径环检测防指数展开
         return pyl_str_new(vm, "dict_view(...)", 14, false);  // 字面量长 14（M18）
       ReprActivePop rap;
-      PinGuard pe(vm, VAL_NONE);
+      Root<Value> pe(vm, VAL_NONE);
       const char* head = dv->kind == 0 ? "dict_keys([" : dv->kind == 1 ? "dict_values([" : "dict_items([";
       StrBuf sb;
       sb.init();
@@ -355,7 +355,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       StrBuf sb;
       sb.init();
       SbGuard sbg(vm, sb);  // 分量 repr 可跑用户 __repr__（可长跳）
-      PinGuard ps(vm, v);   // 用户 __repr__ 期间 slice 自身保活
+      Root<Value> ps(vm, v);   // 用户 __repr__ 期间 slice 自身保活
       sb.put(vm, "slice(", 6);
       for (int i = 0; i < 3; i++) {  // nogc: slice 已 pin（三分量可达）；每轮 repr_impl 产物直接入 sb，无 fresh 悬挂
         if (i) sb.put(vm, ", ", 2);
@@ -391,7 +391,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
         Value f = type_find_attr(vm, meta, pyl_str_c(vm, "__repr__"));
         if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION) {
           Value r = pyl_call(vm, f, &v, 1);
-          PinGuard pr(vm, r);  // 用户 __repr__ 结果须跨错误分支的重入/异常构造保活（审计-11 H9）
+          Root<Value> pr(vm, r);  // 用户 __repr__ 结果须跨错误分支的重入/异常构造保活（审计-11 H9）
           // 返回值须是 str（CPython：__repr__ must return a str, not int）
           if (!(v_is_ptr(pr.get()) && v_ptr(pr.get())->tt == T_STR)) {
             Str* mn = meta->name ? meta->name : nullptr;
@@ -449,7 +449,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       StrBuf sb;
       sb.init();
       SbGuard sbg(vm, sb);  // 内层 repr 可跑用户 __repr__（可长跳）
-      PinGuard pw(vm, v);   // 期间 wrapper 自身保活
+      Root<Value> pw(vm, v);   // 期间 wrapper 自身保活
       sb.put(vm, head, (uint32_t)(w->kind == W_CLASSMETHOD ? 13 : 14));
       Str* inner = repr_impl(vm, w->a, depth + 1);
       sb.put(vm, inner->data, inner->len);
@@ -494,7 +494,7 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       PluginObj* po = (PluginObj*)o;
       const pyl_obj_hooks* hk = po->hooks;
       if (hk && PYL_OBJ_HAS(hk, repr) && hk->repr) {  // v5：插件 repr 钩子
-        PinGuard ppo(vm, v);  // 钩子可重入 GC/搬迁，后读 hooks/type 须用根槽（M10）
+        Root<Value> ppo(vm, v);  // 钩子可重入 GC/搬迁，后读 hooks/type 须用根槽（M10）
         int err = 0;
         Value r = pyl_ext_hook_repr(vm, po, &err);
         if (!err && v_is_ptr(r) && v_ptr(r)->tt == T_STR) return (Str*)v_ptr(r);
@@ -542,12 +542,12 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
       bool frozen = s0->frozen != 0;
       if (s0->items && s0->items->elive == 0)
         return pyl_str_new(vm, frozen ? "frozenset()" : "set()", frozen ? 11 : 5, false);
-      LocalPin pself(vm, v);  // 元素 __repr__ 可能清空外层容器并触发 GC：v 自动更新
+      Root<Value> pself(RootLocalTag{}, vm, v);  // 元素 __repr__ 可能清空外层容器并触发 GC：v 自动更新
       if (!repr_active_push(o0))  // 活跃路径环检测：多元素自引用会指数展开
         return pyl_str_new(vm, frozen ? "frozenset(...)" : "set(...)",
                            frozen ? 14 : 8, false);
       ReprActivePop rap;
-      PinGuard pe(vm, VAL_NONE);
+      Root<Value> pe(vm, VAL_NONE);
       StrBuf sb;
       sb.init();
       SbGuard sbg(vm, sb);

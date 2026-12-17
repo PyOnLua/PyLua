@@ -2029,7 +2029,7 @@ static uint32_t opt_flags(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw
 
 // ---- 模块形实现——不对外注册，Pattern 方法 rm_* 与 stdlib/re.pyl 前端经此复用
 static Value rn_compile(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 1);
   Value pat = nargs >= 1 ? ARG(0) : VAL_NONE;
@@ -2045,13 +2045,13 @@ static void need_args(VM& vm, int nargs, int n, const char* who) {
 }
 static Value rn_match(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   need_args(vm, nargs, 2, "match");
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 2);
   Value pat = ARG(0);  // flags 的 kw 查询可重入搬迁：之后按当前栈槽重取
   RootScope s(vm);
   Value rev = re_arg_pattern(vm, pat, flags);
-  LocalPin lpre(vm, rev);
+  Root<Value> lpre(RootLocalTag{}, vm, rev);
   Regex* re = (Regex*)v_ptr(rev);
   subj_check_mix(vm, re, ARG(1));
   SubjV sv = subj_view(vm, ARG(1), "subject");
@@ -2059,13 +2059,13 @@ static Value rn_match(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
 }
 static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   need_args(vm, nargs, 2, "findall");
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 2);
   Value pat = ARG(0);
   RootScope s(vm);
   Value rev = re_arg_pattern(vm, pat, flags);
-  LocalPin lpre(vm, rev);
+  Root<Value> lpre(RootLocalTag{}, vm, rev);
   Regex* re = (Regex*)v_ptr(rev);
   subj_check_mix(vm, re, ARG(1));
   Value subj = ARG(1);
@@ -2100,13 +2100,13 @@ static Value rn_findall(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
 }
 static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   need_args(vm, nargs, 2, "finditer");
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 2);
   Value pat = ARG(0);
   RootScope s(vm);  // re / out / Match 槽统一由作用域回收
   Value rev = re_arg_pattern(vm, pat, flags);
-  LocalPin lpre(vm, rev);
+  Root<Value> lpre(RootLocalTag{}, vm, rev);
   Regex* re = (Regex*)v_ptr(rev);
   subj_check_mix(vm, re, ARG(1));
   Value subj = ARG(1);
@@ -2125,21 +2125,21 @@ static Value rn_finditer(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw)
 // sub(subn=false) / subn(subn=true)：单次扫描完成替换并统计命中次数
 static Value re_sub_common(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw, bool want_count) {
   need_args(vm, nargs, 3, want_count ? "subn" : "sub");
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 4);
   Value pat = ARG(0);
   RootScope s(vm);  // re / subj / Match 槽统一由作用域回收
   Value rev = re_arg_pattern(vm, pat, flags);
-  LocalPin lpre(vm, rev);
+  Root<Value> lpre(RootLocalTag{}, vm, rev);
   Regex* re = (Regex*)v_ptr(rev);
   Value repl = ARG(1);
-  LocalPin lprepl(vm, repl);  // 回调可搬（T_FUNCTION/T_BOUND）：每轮 pyl_call 用更新后的局部
+  Root<Value> lprepl(RootLocalTag{}, vm, repl);  // 回调可搬（T_FUNCTION/T_BOUND）：每轮 pyl_call 用更新后的局部
   bool fn_repl = !((v_is_ptr(repl) && v_ptr(repl)->tt == T_STR) || v_is_byteslike(repl));
   subj_check_mix(vm, re, ARG(2));
   if (!fn_repl) subj_check_mix(vm, re, repl);  // 字面 repl 须与 pattern 同型
   Value subj = ARG(2);
-  LocalPin lpsubj(vm, subj);
+  Root<Value> lpsubj(RootLocalTag{}, vm, subj);
   int64_t count = opt_int(vm, args_base, nargs, KW(), 3, "count");
   SubjV sv = subj_view(vm, subj, "subject");
   // 主题是 bytearray 且替换是回调
@@ -2278,17 +2278,17 @@ static Value rn_sub(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
 }
 static Value rn_split(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   need_args(vm, nargs, 2, "split");
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   uint32_t flags = opt_flags(vm, args_base, nargs, KW(), 3);
   Value pat = ARG(0);
   RootScope s(vm);  // re / out / 临时项槽统一由作用域回收
   Value rev = re_arg_pattern(vm, pat, flags);
-  LocalPin lpre(vm, rev);
+  Root<Value> lpre(RootLocalTag{}, vm, rev);
   Regex* re = (Regex*)v_ptr(rev);
   subj_check_mix(vm, re, ARG(1));
   Value subj = ARG(1);
-  LocalPin lpsubj(vm, subj);
+  Root<Value> lpsubj(RootLocalTag{}, vm, subj);
   int64_t maxsplit = opt_int(vm, args_base, nargs, KW(), 2, "maxsplit");
   SubjV sv = subj_view(vm, subj, "subject");
   List* out = pyl_new_list(vm);
@@ -2469,7 +2469,7 @@ static Value mm_group(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
     return gv == VAL_UNDEF ? VAL_NONE : gv;
   }
   // 多索引 → tuple
-  Rooted<List*> t(vm, pyl_new_list(vm));
+  Root<List> t(vm, pyl_new_list(vm));
   for (int i = 1; i < nargs; i++) {
     uint32_t gi;
     if (!match_group_index(vm, m, ARG(i), &gi)) return VAL_NONE;
@@ -2574,7 +2574,7 @@ Value re_compile_wrapped(VM& vm, Value pat, uint32_t flags) {
   Regex* re = (Regex*)gc_alloc(vm, T_REGEX, sizeof(Regex));
   re->pattern = VAL_NONE;  // 先清字段（trav 安全）
   re->prog = nullptr;
-  Rooted<Regex*> rre(vm, re);
+  Root<Regex> rre(vm, re);
   struct ProgOwner {
     RegexProg* p = nullptr;
     ~ProgOwner() { delete p; }

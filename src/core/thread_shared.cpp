@@ -1138,7 +1138,7 @@ static Value m_ts_arr_cas(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 
 // ---------------- Queue 方法 ----------------
 static Value ts_make_slot_tuple(VM& vm, Value mv, uint64_t pos) {
-  PinGuard pmv(vm, mv);
+  Root<Value> pmv(vm, mv);
   Value items[2] = {mv, pyl_int(vm, (int64_t)pos)};
   return v_ptrv(pyl_new_tuple(vm, items, 2));
 }

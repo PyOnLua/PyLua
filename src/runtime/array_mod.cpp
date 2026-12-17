@@ -160,14 +160,14 @@ void arr_set_elem(VM& vm, Array* a, uint32_t i, Value v) {
 }
 
 bool arr_elem_eq(VM& vm, Handle<Array> ha, uint32_t i, Value v) {
-  Rooted<Array*> a(vm, ha.value());
+  Root<Array> a(vm, ha.value());
   // == 按元素值（跨型码等值语义的底座：元素装箱后 pyl_eq——int/double 数值等值）
   return pyl_eq(vm, arr_get_elem(vm, a, i), v);
 }
 
 bool arr_eq(VM& vm, Handle<Array> ha, Handle<Array> hb) {
-  Rooted<Array*> a(vm, ha.value());
-  Rooted<Array*> b(vm, hb.value());
+  Root<Array> a(vm, ha.value());
+  Root<Array> b(vm, hb.value());
   if (a.get() == b.get()) return true;
   if (a->size != b->size) return false;
   for (uint32_t i = 0; i < a->size; i++) {
@@ -183,7 +183,7 @@ namespace {
 
 static Value m_arr_append(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "append");
-  PinGuard pa(vm, MSELF);  // array 可搬：arr_encode 走 v_as_int64/v_as_double（__index__ 是 GC 点）
+  Root<Value> pa(vm, MSELF);  // array 可搬：arr_encode 走 v_as_int64/v_as_double（__index__ 是 GC 点）
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   arr_reserve(vm, A(), A()->size + 1);
   arr_set_elem(vm, A(), A()->size, MARG(1));
@@ -201,7 +201,7 @@ static void arr_reserve_add(VM& vm, Array* a, uint32_t add) {
 
 static Value m_arr_extend(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "extend");
-  PinGuard pa(vm, MSELF);  // array 可搬：迭代/编码回调里会跑 GC
+  Root<Value> pa(vm, MSELF);  // array 可搬：迭代/编码回调里会跑 GC
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   Value src = MARG(1);
   if (v_is_ptr(src) && v_ptr(src)->tt == T_ARRAY) {
@@ -238,7 +238,7 @@ static Value m_arr_tobytes(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) 
 
 static Value m_arr_frombytes(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "frombytes");
-  PinGuard pa(vm, MSELF);  // array 可搬：pyl_buffer_view 可跑用户代码
+  Root<Value> pa(vm, MSELF);  // array 可搬：pyl_buffer_view 可跑用户代码
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   const uint8_t* d = nullptr;  // R12：创建即 nullptr（pyl_buffer_view 出参填充）
   uint32_t n = 0;
@@ -256,7 +256,7 @@ static Value m_arr_frombytes(VM& vm, uint32_t args_base, int nargs, Handle<Dict>
 
 static Value m_arr_fromlist(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "fromlist");
-  PinGuard pa(vm, MSELF);  // array 可搬：迭代/编码回调里会跑 GC
+  Root<Value> pa(vm, MSELF);  // array 可搬：迭代/编码回调里会跑 GC
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   IterGuard ig(vm, MARG(1));
   Value out;
@@ -271,7 +271,7 @@ static Value m_arr_fromlist(VM& vm, uint32_t args_base, int nargs, Handle<Dict>)
 
 static Value m_arr_tolist(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   Array* a = (Array*)v_ptr(MSELF);
-  Rooted<List*> l(vm, pyl_new_list(vm));  // 精确根：结果列表跨逐元素装箱存活
+  Root<List> l(vm, pyl_new_list(vm));  // 精确根：结果列表跨逐元素装箱存活
   for (uint32_t i = 0; i < a->size; i++) {
     list_push(vm, l, arr_get_elem(vm, a, i));
   }
@@ -280,7 +280,7 @@ static Value m_arr_tolist(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 
 static Value m_arr_count(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "count");
-  PinGuard pa(vm, MSELF);  // array 可搬：arr_elem_eq → pyl_eq 可跑用户 __eq__
+  Root<Value> pa(vm, MSELF);  // array 可搬：arr_elem_eq → pyl_eq 可跑用户 __eq__
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   uint32_t c = 0;
   for (uint32_t i = 0; i < A()->size; i++) {
@@ -291,7 +291,7 @@ static Value m_arr_count(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 
 static Value m_arr_index(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "index");
-  PinGuard pa(vm, MSELF);  // array 可搬：v_as_int64 / __eq__ 都是 GC 点
+  Root<Value> pa(vm, MSELF);  // array 可搬：v_as_int64 / __eq__ 都是 GC 点
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   int64_t st = 0, en = (int64_t)A()->size;
   if (MNARG(2)) {
@@ -318,7 +318,7 @@ static Value m_arr_index(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 
 static Value m_arr_insert(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(2, "insert");
-  PinGuard pa(vm, MSELF);  // array 可搬：__index__ / arr_encode_elem 都是 GC 点
+  Root<Value> pa(vm, MSELF);  // array 可搬：__index__ / arr_encode_elem 都是 GC 点
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   int64_t i;
   if (!v_as_int64(vm, MARG(1), &i))
@@ -340,7 +340,7 @@ static Value m_arr_insert(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 }
 
 static Value m_arr_pop(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  PinGuard pa(vm, MSELF);  // array 可搬：v_as_int64 可跑 __index__
+  Root<Value> pa(vm, MSELF);  // array 可搬：v_as_int64 可跑 __index__
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   if (A()->exports) pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
   if (A()->size == 0) pyl_error(vm, EXC_INDEX, "pop from empty array");
@@ -362,7 +362,7 @@ static Value m_arr_pop(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 
 static Value m_arr_remove(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "remove");
-  PinGuard pa(vm, MSELF);  // array 可搬：arr_elem_eq → pyl_eq 可跑用户 __eq__
+  Root<Value> pa(vm, MSELF);  // array 可搬：arr_elem_eq → pyl_eq 可跑用户 __eq__
   auto A = [&]() -> Array* { return (Array*)v_ptr(pa.get()); };
   if (A()->exports) pyl_error(vm, EXC_BUFFER, "Existing exports of data: object cannot be re-sized");
   for (uint32_t i = 0; i < A()->size; i++) {
@@ -415,7 +415,7 @@ static Value m_arr_itemsize(VM& vm, uint32_t args_base, int nargs, Handle<Dict>)
 
 // repr / 拼接 / 重复（object.cpp pyl_repr/pyl_arith 调用）
 Str* arr_repr(VM& vm, Handle<Array> ha) {
-  Rooted<Array*> a(vm, ha.value());
+  Root<Array> a(vm, ha.value());
   std::string s = "array('";
   s.push_back(k_tcs[a->tc].code);
   if (a->size == 0) {
@@ -491,7 +491,7 @@ Value array_ctor(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (!(v_is_ptr(tcv) && v_ptr(tcv)->tt == T_STR && ((Str*)v_ptr(tcv))->len == 1))
     pyl_error(vm, EXC_TYPE, "array() argument 1 must be a unicode character, not %s",
               pyl_type_name(vm, tcv));
-  Rooted<Array*> a(vm, pyl_new_array(vm, ((Str*)v_ptr(tcv))->data[0]));
+  Root<Array> a(vm, pyl_new_array(vm, ((Str*)v_ptr(tcv))->data[0]));
   if (nargs >= 2) {
     Value init = ARG(1);
     if (v_is_ptr(init) && v_ptr(init)->tt == T_BYTES && a->size == 0) {

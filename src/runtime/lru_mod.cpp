@@ -39,7 +39,7 @@ void lru_link_tail(LruCache* c, int32_t s) {
   c->tail = s;
 }
 
-// 键构造（调用方用 PinGuard 挂根——跨 map 插入的分配窗）
+// 键构造（调用方用 Root<Value> 挂根——跨 map 插入的分配窗）
 Value lru_make_key(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw, bool typed) {
   uint32_t nkw = (kw && kw->elive) ? kw->elive : 0;
   uint32_t extra = typed ? (uint32_t)nargs + nkw : 0;  // CPython：args 与 kw 值的类型都入键
@@ -125,7 +125,7 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Handle<Dict> kw) {
   // 改写 map/slots/链表；外层键回调返回后仍按自身校验结果收敛。
   if (c->busy) return call_fn();
   Value key = lru_make_key(vm, func_idx + 1, nargs, kw, c->typed != 0);
-  LocalPin lpkey(vm, key);        // 键元组跨 map 插入/用户 __hash__ 重入自动更新
+  Root<Value> lpkey(RootLocalTag{}, vm, key);        // 键元组跨 map 插入/用户 __hash__ 重入自动更新
   {
     LruBusy bz(c);
     Value out;
@@ -146,7 +146,7 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Handle<Dict> kw) {
   if (c->maxsize == 0)  // maxsize=0：CPython 不缓存任何结果（旧版总会留下 1 项）
     return call_fn();
   Value r = call_fn();
-  LocalPin lpr(vm, r);  // 结果跨下方 map 插入/淘汰重入自动更新
+  Root<Value> lpr(RootLocalTag{}, vm, r);  // 结果跨下方 map 插入/淘汰重入自动更新
   LruBusy bz(c);
   {
     // 递归重入同键：内层调用已把同键槽位写入 map；外层再插会覆盖槽下标，
@@ -162,7 +162,7 @@ Value lru_call(VM& vm, uint32_t func_idx, int nargs, Handle<Dict> kw) {
     if ((uint32_t)victim >= c->cap) break;
     Value vkey = c->slots[victim].key;
     if (vkey == VAL_UNDEF) break;  // 损坏链：避免死循环
-    PinGuard pvkey(vm, vkey);
+    Root<Value> pvkey(vm, vkey);
     dict_del(vm, ::pyl::root_arg(vm, c->map), pvkey.get());
     if ((uint32_t)victim >= c->cap || c->slots[victim].key != pvkey.get()) break;
     lru_unlink(c, victim);

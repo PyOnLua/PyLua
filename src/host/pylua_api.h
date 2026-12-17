@@ -91,7 +91,7 @@ template <> struct Conv<char*> {
 template <typename T>
 struct Conv<std::vector<T>> {
   static Value to(VM& vm, const std::vector<T>& v) {
-    Rooted<List*> l(vm, pyl_new_list(vm));  // 容器跨填装保活
+    Root<List> l(vm, pyl_new_list(vm));  // 容器跨填装保活
     if (v.size() > 0x3FFFFFFFu)  // cap/size 为 uint32：静默截断会把元素丢出活区
       pyl_error(vm, EXC_OVERFLOW, "vector too large for list");
     if (!v.empty()) {
@@ -126,12 +126,12 @@ struct Conv<std::vector<T>> {
 // map/unordered_map 共用一对辅助（key_type/mapped_type 提取）
 template <typename M>
 static Value map_conv_to(VM& vm, const M& m) {
-  Rooted<Dict*> d(vm, pyl_new_dict(vm));  // 容器跨填装保活
+  Root<Dict> d(vm, pyl_new_dict(vm));  // 容器跨填装保活
   for (const auto& kv : m) {
     Value kvv = Conv<typename M::key_type>::to(vm, kv.first);
-    PinGuard kpin(vm, kvv);  // 键的短根：键转完到 dict_set 之间隔着值的转换（可跑脚本）
+    Root<Value> kpin(vm, kvv);  // 键的短根：键转完到 dict_set 之间隔着值的转换（可跑脚本）
     Value vv = Conv<typename M::mapped_type>::to(vm, kv.second);
-    PinGuard vpin(vm, vv);   // dict_set 内先跑键的 __hash__（可触发 GC），值此时还不是任何容器的元素
+    Root<Value> vpin(vm, vv);   // dict_set 内先跑键的 __hash__（可触发 GC），值此时还不是任何容器的元素
     dict_set(vm, ::pyl::root_arg(vm, d), kpin.get(), vpin.get());
   }
   return v_ptrv(d);
@@ -190,7 +190,7 @@ struct Conv<std::optional<T>> {
 template <typename A, typename B>
 struct Conv<std::pair<A, B>> {
   static Value to(VM& vm, const std::pair<A, B>& p) {
-    Rooted<List*> l(vm, pyl_new_list(vm));  // 元素转换有分配点/可重入——List 挂根后其 items 即根集
+    Root<List> l(vm, pyl_new_list(vm));  // 元素转换有分配点/可重入——List 挂根后其 items 即根集
     Value a = Conv<A>::to(vm, p.first);
     list_push(vm, l.get(), a);
     Value b = Conv<B>::to(vm, p.second);
@@ -200,7 +200,7 @@ struct Conv<std::pair<A, B>> {
   static std::pair<A, B> from(VM& vm, Value v) {
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_TUPLE))
       pyl_error(vm, EXC_TYPE, "expected tuple");
-    PinGuard pt(vm, v);  // 元素转换可重入脚本触发 GC，须保活外层 Tuple
+    Root<Value> pt(vm, v);  // 元素转换可重入脚本触发 GC，须保活外层 Tuple
     Tuple* t = (Tuple*)v_ptr(v);
     if (t->len != 2) pyl_error(vm, EXC_TYPE, "expected 2-tuple, got %u elements", t->len);
     // 两成员顺序求值：先转好的成员挂 CxxGuard——第二个成员转换失败（异常）时不泄漏
@@ -215,13 +215,13 @@ template <typename... Ts>
 struct Conv<std::tuple<Ts...>> {
   using Holders = std::tuple<std::unique_ptr<std::remove_cv_t<std::remove_reference_t<Ts>>>...>;
   template <typename T>
-  static void push_one(VM& vm, Rooted<List*>& l, const T& e) {
+  static void push_one(VM& vm, Root<List>& l, const T& e) {
     Value elem = Conv<T>::to(vm, e);  // 先转换（可能 GC），再重取根槽当前 List*（H12）
     list_push(vm, l.get(), elem);
   }
   template <size_t... I>
   static Value to_impl(VM& vm, const std::tuple<Ts...>& v, std::index_sequence<I...>) {
-    Rooted<List*> l(vm, pyl_new_list(vm));  // 同 pair：List 挂根后其 items 即根集
+    Root<List> l(vm, pyl_new_list(vm));  // 同 pair：List 挂根后其 items 即根集
     int dummy[] = {0, (push_one<Ts>(vm, l, std::get<I>(v)), 0)...};
     (void)dummy;
     return v_ptrv(pyl_new_tuple(vm, l->items, l->size));
@@ -232,7 +232,7 @@ struct Conv<std::tuple<Ts...>> {
   // 单个成员的转换与持有各自成句：转换产生的临时对象在语句末析构。若多个成员挤在同一条表达式里，
   // 先前成员的临时要等整条表达式结束才析构——后续成员转换失败（异常展开）时即泄漏
   template <size_t I>
-  static int from_one(VM& vm, const PinGuard& pt, Holders& ptrs) {
+  static int from_one(VM& vm, const Root<Value>& pt, Holders& ptrs) {
     using T = std::tuple_element_t<I, std::tuple<Ts...>>;
     std::get<I>(ptrs) =
         std::make_unique<std::remove_cv_t<std::remove_reference_t<T>>>(
@@ -240,7 +240,7 @@ struct Conv<std::tuple<Ts...>> {
     return 0;
   }
   template <size_t... I>
-  static std::tuple<Ts...> from_impl(VM& vm, const PinGuard& pt, std::index_sequence<I...>) {
+  static std::tuple<Ts...> from_impl(VM& vm, const Root<Value>& pt, std::index_sequence<I...>) {
     // 已转换的成员由 unique_ptr 持有、整体挂 CxxGuard：后续成员转换失败时经清理链释放
     Holders ptrs;
     int order[] = {0, from_one<I>(vm, pt, ptrs)..., 0};  // 花括号初始化列表保证从左到右
@@ -250,7 +250,7 @@ struct Conv<std::tuple<Ts...>> {
   static std::tuple<Ts...> from(VM& vm, Value v) {
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_TUPLE))
       pyl_error(vm, EXC_TYPE, "expected tuple");
-    PinGuard pt(vm, v);  // 元素转换可重入脚本触发 GC，须保活外层 Tuple
+    Root<Value> pt(vm, v);  // 元素转换可重入脚本触发 GC，须保活外层 Tuple
     Tuple* t = (Tuple*)v_ptr(v);
     if (t->len != (uint32_t)sizeof...(Ts))
       pyl_error(vm, EXC_TYPE, "expected tuple of %u elements, got %u",
@@ -797,21 +797,21 @@ class Engine {
     uint32_t volatile entry_top = vm.co->stack_top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
-    uint32_t volatile localpin_n0 = vm.local_pin_n;
+    uint32_t volatile addr_root_n0 = vm.addr_root_n;
     try {
       Value f = global_of(module, fn);
       if (f == VAL_NONE) pyl_error(*vm_, EXC_NAME, "function '%s.%s' not found", module, fn);
-      PinGuard fpin(*vm_, f);  // 实参封送会分配；可重入脚本不得让 callable 从根区脱落
+      Root<Value> fpin(*vm_, f);  // 实参封送会分配；可重入脚本不得让 callable 从根区脱落
       PinnedCallArgs<Args...> pa(*vm_, args...);
       Value r = pyl_call(*vm_, fpin.get(), pa.data(), (uint32_t)sizeof...(Args));
       // 转换期间钉住返回值：pyl_call 返回后不再自动保活
-      PinGuard rpin(*vm_, r);
+      Root<Value> rpin(*vm_, r);
       Ret out = Conv<Ret>::from(*vm_, r);
       vm.err_pending = 0;
       return out;
     } catch (...) {
       pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                       localpin_n0);
+                       addr_root_n0);
       vm.err_pending = 0;
       throw;
     }
@@ -843,7 +843,7 @@ class Engine {
     uint32_t volatile entry_top = vm.co->stack_top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t pause_d0 = vm.pause_n;
-    uint32_t volatile localpin_n0 = vm.local_pin_n;
+    uint32_t volatile addr_root_n0 = vm.addr_root_n;
     bool ok = false;
     try {
     do {
@@ -854,7 +854,7 @@ class Engine {
         set_error(eb);
         break;
       }
-      PinGuard fpin(*vm_, f);
+      Root<Value> fpin(*vm_, f);
       PinnedCallArgs<Args...> pa(*vm_, args...);
       Value r;
       if (pyl_pcall(*vm_, fpin.get(), pa.data(), (uint32_t)sizeof...(Args), &r) != 0) {
@@ -865,25 +865,25 @@ class Engine {
     } while (0);
     } catch (const PylThrown&) {
       pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                       localpin_n0);
+                       addr_root_n0);
       Value errv = vm.err;
-      LocalPin perr(vm, errv);  // 不分配根槽，catch 内不得再抛 OOM（M13）
+      Root<Value> perr(RootLocalTag{}, vm, errv);  // 不分配根槽，catch 内不得再抛 OOM（M13）
       vm.err_pending = 0;
       set_error_from_exc(vm, perr.get());
       return false;
     } catch (const std::bad_alloc&) {
       land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                   localpin_n0, "MemoryError: out of memory");
+                   addr_root_n0, "MemoryError: out of memory");
       return false;
     } catch (const std::exception& e) {
       char eb[288];
       std::snprintf(eb, sizeof(eb), "C++ exception in try_call: %s", e.what());
       land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                   localpin_n0, eb);
+                   addr_root_n0, eb);
       return false;
     } catch (...) {
       land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                   localpin_n0, "unknown C++ exception in try_call");
+                   addr_root_n0, "unknown C++ exception in try_call");
       return false;
     }
     vm.err_pending = 0;
@@ -907,28 +907,28 @@ class Engine {
     uint32_t volatile entry_top = vm.co->stack_top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
-    uint32_t volatile localpin_n0 = vm.local_pin_n;
+    uint32_t volatile addr_root_n0 = vm.addr_root_n;
     try {
       Value runf = asyncio_run_fn();
       if (runf == VAL_NONE)
         pyl_error(vm, EXC_IMPORT, "asyncio module unavailable (call_async)");
-      PinGuard prun(vm, runf);
+      Root<Value> prun(vm, runf);
       Value f = global_of(module, fn);
       if (f == VAL_NONE)
         pyl_error(vm, EXC_NAME, "function '%s.%s' not found", module, fn);
-      PinGuard fpin(vm, f);  // 同 call_of：封送/绑定期间保活 callable
+      Root<Value> fpin(vm, f);  // 同 call_of：封送/绑定期间保活 callable
       PinnedCallArgs<Args...> pa(vm, args...);
       Value coro = pyl_call(vm, fpin.get(), pa.data(), (uint32_t)sizeof...(Args));
       if (!v_is_ptr(coro) || v_ptr(coro)->tt != T_COROUTINE)
         pyl_error(vm, EXC_TYPE, "'%s.%s' is not an async function", module, fn);
       Value r = pyl_call(vm, prun.get(), &coro, 1);  // 传不钉：coro 入口压栈成根
-      PinGuard rpin(vm, r);  // 转换期间钉住返回值（同 call_of）
+      Root<Value> rpin(vm, r);  // 转换期间钉住返回值（同 call_of）
       Ret out = Conv<Ret>::from(vm, r);
       vm.err_pending = 0;
       return out;
     } catch (...) {
       pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                       localpin_n0);
+                       addr_root_n0);
       vm.err_pending = 0;
       throw;
     }
@@ -947,7 +947,7 @@ class Engine {
     uint32_t volatile entry_top = vm.co->stack_top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t pause_d0 = vm.pause_n;
-    uint32_t volatile localpin_n0 = vm.local_pin_n;
+    uint32_t volatile addr_root_n0 = vm.addr_root_n;
     bool ok = false;
     try {
     do {
@@ -956,7 +956,7 @@ class Engine {
         if (last_error_.empty()) set_error("asyncio module unavailable");  // 保留 import 的真实原因
         break;
       }
-      PinGuard prun(*vm_, runf);
+      Root<Value> prun(*vm_, runf);
       Value f = global_of(module, fn);
       if (f == VAL_NONE) {
         char eb[320];
@@ -964,7 +964,7 @@ class Engine {
         set_error(eb);
         break;
       }
-      PinGuard fpin(*vm_, f);
+      Root<Value> fpin(*vm_, f);
       PinnedCallArgs<Args...> pa(*vm_, args...);
       Value coro;
       if (pyl_pcall(*vm_, fpin.get(), pa.data(), (uint32_t)sizeof...(Args), &coro) != 0) {
@@ -987,25 +987,25 @@ class Engine {
     } while (0);
     } catch (const PylThrown&) {
       pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                       localpin_n0);
+                       addr_root_n0);
       Value errv = vm.err;
-      LocalPin perr(vm, errv);  // 同 try_call：catch 内零分配根（M13）
+      Root<Value> perr(RootLocalTag{}, vm, errv);  // 同 try_call：catch 内零分配根（M13）
       vm.err_pending = 0;
       set_error_from_exc(vm, perr.get());
       return false;
     } catch (const std::bad_alloc&) {
       land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                   localpin_n0, "MemoryError: out of memory");
+                   addr_root_n0, "MemoryError: out of memory");
       return false;
     } catch (const std::exception& e) {
       char eb[288];
       std::snprintf(eb, sizeof(eb), "C++ exception in try_call_async: %s", e.what());
       land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                   localpin_n0, eb);
+                   addr_root_n0, eb);
       return false;
     } catch (...) {
       land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                   localpin_n0, "unknown C++ exception in try_call_async");
+                   addr_root_n0, "unknown C++ exception in try_call_async");
       return false;
     }
     vm.err_pending = 0;
@@ -1071,7 +1071,7 @@ class Engine {
         Type* ht0 = inst_host_type(in);
         if (ht0 && ht0 != cb->owner)
           pyl_error(vm, EXC_TYPE, "cannot re-initialize native object with different host type");
-        PinGuard pin_self(vm, v_ptrv(in));
+        Root<Value> pin_self(vm, v_ptrv(in));
         return host_try_call(vm, [&]() -> Value {
           T* obj = construct_at<T, Args...>(vm, ab, std::index_sequence_for<Args...>{});
           eng->own_obj<T>(obj);
@@ -1254,13 +1254,13 @@ class Engine {
     CallInfo* volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->stack_top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;  // 先取水位：不含下方 rpin
-    uint32_t volatile localpin_n0 = vm.local_pin_n;
-    PinGuard rpin(vm, r);  // 转换期间钉住返回值 / 异常对象（__str__ 重入可触发 GC）
+    uint32_t volatile addr_root_n0 = vm.addr_root_n;
+    Root<Value> rpin(vm, r);  // 转换期间钉住返回值 / 异常对象（__str__ 重入可触发 GC）
     try {
     *out = Conv<Ret>::from(vm, r);
     } catch (const PylThrown&) {
       pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                       localpin_n0);
+                       addr_root_n0);
       rpin.dismiss();  // 落点已把 rpin 槽随水位作废：析构不得再 unpin 陈旧槽
       vm.err_pending = 0;
       if (format_err) {
@@ -1274,13 +1274,13 @@ class Engine {
       return false;
     } catch (const std::bad_alloc&) {
       land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                   localpin_n0, "MemoryError: out of memory");
+                   addr_root_n0, "MemoryError: out of memory");
       rpin.dismiss();
       pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");
       return false;
     } catch (...) {
       land_foreign(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                   localpin_n0, "C++ exception while converting result");
+                   addr_root_n0, "C++ exception while converting result");
       rpin.dismiss();
       pyl_gc_pause_exit_check(vm, pause_d0, "Engine::guarded_from");
       return false;
@@ -1309,7 +1309,7 @@ class Engine {
       if (!dict_get_str(*vm_, ::pyl::root_arg(*vm_, vm_->builtins), pyl_str_c(*vm_, "__import__"), &imp))
         return VAL_NONE;
       Value name = v_ptrv(pyl_str_c(*vm_, "asyncio"));
-      PinGuard pname(*vm_, name);  // 跨 pyl_pcall 保活实参（同下方 prun）
+      Root<Value> pname(*vm_, name);  // 跨 pyl_pcall 保活实参（同下方 prun）
       Value args[1] = {name};
       Value r;
       if (pyl_pcall(*vm_, imp, args, 1, &r) != 0) {

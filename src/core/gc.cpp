@@ -706,7 +706,7 @@ static void gc_mark_roots(VM& vm, bool minor) {
   gc_mark_abi_handles(vm);
   // LocalPin：native/host 栈局部 Value 的自动搬迁根。单线程侵入链；gc_mark_value 直接
   // 写回局部变量，调用方无需 .get()。catch 落点已按水位摘除被抛弃帧的节点。
-  for (PinNode* lp = vm.local_pins; lp; lp = lp->next)
+  for (AddrRootNode* lp = vm.addr_roots; lp; lp = lp->next)
     if (lp->p) {
       gc_mark_value(vm, lp->p);
     }
@@ -2170,7 +2170,7 @@ bool pyl_gc_is_disabled(const VM& vm) { return vm.gc.user_pause != 0; }
 void gc_heap_create(VM& vm, size_t immix_chunk_bytes) {
   mm::HeapConfig cfg;
   cfg.chunk_bytes = immix_chunk_bytes;
-  // 引擎契约：精确根 + LocalPin/PinGuard/RootScope；不做 C 栈保守扫描
+  // 引擎契约：精确根 + LocalPin/Root<Value>/RootScope；不做 C 栈保守扫描
   //（旧内核的保守扫描只作兜底，且会把陈旧裸指针钉成活口，weakref/__del__ 被延迟）。
   cfg.conservative_stack = false;
   // 自定义分配器/池关闭/故障注入（pool_off）：契约要求每次对象分配都经 alloc_fn，

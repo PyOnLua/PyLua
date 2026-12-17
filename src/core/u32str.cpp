@@ -340,7 +340,7 @@ Value u32str_ctor(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (v_is_ptr(a0) && v_ptr(a0)->tt == T_STR)
     return v_ptrv(pyl_u32str_from_str(vm, (Str*)v_ptr(a0)));
   // 其它对象：取 str(x) 的文本（str(x) 同形）。
-  PinGuard pa(vm, a0);
+  Root<Value> pa(vm, a0);
   Str* s = pyl_strvalue(vm, a0);
   return v_ptrv(pyl_u32str_from_str(vm, s));
 }

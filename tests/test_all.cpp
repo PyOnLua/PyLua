@@ -1514,7 +1514,7 @@ static void test_root_scope() {
   {
     RootScope rs(*vm);
     Value envv = v_ptrv(pyl_new_dict(*vm));
-    LocalPin lpenv(*vm, envv);
+    Root<Value> lpenv(RootLocalTag{}, *vm, envv);
     auto env = [&]() -> Dict* { return (Dict*)v_ptr(envv); };
     auto run = [&](const char* s) {
       return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<rscope>", ::pyl::root_arg<Dict>(*vm, env()));
@@ -1529,7 +1529,7 @@ static void test_root_scope() {
     Value mkbox, nextbox;
     CHECK(dict_get(*vm, ::pyl::root_arg(*vm, env()), v_ptrv(pyl_str_c(*vm, "mkbox")), &mkbox));
     CHECK(dict_get(*vm, ::pyl::root_arg(*vm, env()), v_ptrv(pyl_str_c(*vm, "nextbox")), &nextbox));
-    LocalPin lpmk(*vm, mkbox), lpnext(*vm, nextbox);
+    Root<Value> lpmk(RootLocalTag{}, *vm, mkbox), lpnext(RootLocalTag{}, *vm, nextbox);
     auto box_n = [&](Value b) -> long {  // 读 Box.n（实例属性字典）；非 Box / 缺属性 = 负值
       if (!v_is_ptr(b) || v_ptr(b)->tt != T_INSTANCE) return -1;
       Value nv;
@@ -1603,10 +1603,10 @@ static uint32_t kt_count_objects(VM& vm) {
 static Value kt_win_iter(VM& vm, Value gen, Value storm) {
   // LocalPin 只跟踪地址：必须在**任何重入点之前**构造。pyl_getiter 跑用户 __iter__（可 GC 搬走
   // storm），放到它后面注册就等于把陈旧值挂上链。
-  LocalPin lpstorm(vm, storm);
-  Rooted<List*> out(vm, pyl_new_list(vm));  // ABI v7：跨 pyl_call 重入必须显式挂根
+  Root<Value> lpstorm(RootLocalTag{}, vm, storm);
+  Root<List> out(vm, pyl_new_list(vm));  // ABI v7：跨 pyl_call 重入必须显式挂根
   Value it = pyl_getiter(vm, gen);
-  PinGuard pit(vm, it);                     // 迭代器跨 __next__ 重入
+  Root<Value> pit(vm, it);                     // 迭代器跨 __next__ 重入
   Value v;
   while (pyl_iternext(vm, pit.get(), &v)) {  // 迭代器本体每轮从根槽重取
     list_push(vm, out, v);
@@ -1618,9 +1618,9 @@ static Value kt_win_iter(VM& vm, Value gen, Value storm) {
 }
 // ② 返回值收养：mk() 交回的新对象别处不存，跨 storm 的重入与全量回收后还要能读
 static Value kt_win_adopt(VM& vm, Value mk, Value storm) {
-  LocalPin lpmk(vm, mk), lpstorm(vm, storm);  // 两个回调都可搬
+  Root<Value> lpmk(RootLocalTag{}, vm, mk), lpstorm(RootLocalTag{}, vm, storm);  // 两个回调都可搬
   Value r = pyl_call(vm, mk, nullptr, 0);
-  PinGuard pr(vm, r);  // ABI v7：返回值不自动入根，跨下一次重入须显式钉住
+  Root<Value> pr(vm, r);  // ABI v7：返回值不自动入根，跨下一次重入须显式钉住
   Value sargs[1] = {VAL_NONE};
   Value s = pyl_call(vm, storm, sargs, 1);
   (void)s;
@@ -1719,7 +1719,7 @@ static void test_typed_roots() {
     CHECK(co->roots_n == f);
     if (f < co->roots_cap) CHECK(co->roots[f] == VAL_NONE);
     {
-      Rooted<List*> rr(*vm, pyl_new_list(*vm));
+      Root<List> rr(*vm, pyl_new_list(*vm));
       CHECK(rr.get() != nullptr);
       CHECK(co->roots_n == f + 1);
     }
@@ -4284,7 +4284,7 @@ static void test_audit16_high() {
 }
 
 // 审核-16 第一批 P0（H12/H14/H15/H16/H19/H21–H27）回归：
-// H12 STL 转 PyLua 参数求值顺序搬迁、H14 IterGuard 双 PinGuard、H15 dict 容量溢出、
+// H12 STL 转 PyLua 参数求值顺序搬迁、H14 IterGuard 双 Root<Value>、H15 dict 容量溢出、
 // H16 memoryview 同基切片长度溢出、H19 队列预留态、H21 % 单参重取、
 // H22 监控 unwind 回调抛错收口、H23/H24 kw 重入参数保活、H27 cachestore 重入清空校验。
 // H25 的析构期异常/搬迁路径与 H26 的 Windows crash filter 属 OOM/宿主崩溃路径，
@@ -4355,7 +4355,7 @@ static void test_audit16_p0() {
     pylua::g_audit16_conv_gc = 0;
   }
   {
-    // H14：IterGuard 两个 PinGuard 根槽随构造/析构配对；迭代器/元素跨搬迁有效。
+    // H14：IterGuard 两个 Root<Value> 根槽随构造/析构配对；迭代器/元素跨搬迁有效。
     pylua::Engine eng;
     VM& vm = eng.raw();
     CHECK(eng.run_source("src16h14 = [11, 22]\n") == 0);
@@ -4397,10 +4397,10 @@ static void test_audit16_p0() {
     VM& vm = eng.raw();
     ByteArray* ba = pyl_new_bytearray(vm, "x", 1);
     Value ov = v_ptrv(ba);
-    PinGuard pba(vm, ov);
+    Root<Value> pba(vm, ov);
     Value mv1 = v_ptrv(pyl_new_memview(vm, ov));
     Value mv2 = v_ptrv(pyl_new_memview(vm, ov));
-    PinGuard p1(vm, mv1), p2(vm, mv2);
+    Root<Value> p1(vm, mv1), p2(vm, mv2);
     MemView* m = (MemView*)v_ptr(mv1);
     MemView* rm = (MemView*)v_ptr(mv2);
     m->itemsize = 8; m->fmt = 'q'; m->len = 0x20000000u;
@@ -4410,7 +4410,7 @@ static void test_audit16_p0() {
     mv_shape(rm)[0] = 0x20000000;
     mv_strides(rm)[0] = 8;
     Value slv = v_ptrv(pyl_new_slice(vm, VAL_NONE, VAL_NONE, VAL_NONE));
-    PinGuard psl(vm, slv);
+    Root<Value> psl(vm, slv);
     bool threw = false;
     try {
       pyl_setitem(vm, mv1, slv, mv2);
@@ -6170,7 +6170,7 @@ static void test_locale_float() {
   VM* vm = vm_create();
   Dict* env = pyl_new_dict(*vm);
   {
-    PinGuard pe(*vm, v_ptrv(env));
+    Root<Value> pe(*vm, v_ptrv(env));
     const char* src =
         "a = 1.5\n"
         "b = float('2.25')\n"
@@ -6179,7 +6179,7 @@ static void test_locale_float() {
         "e = 0.1 + 0.2 == 0.30000000000000004\n"
         "r = [a, b, c, d, e]\n";
     CHECK(pyl_run_source_env(*vm, src, (uint32_t)strlen(src), "<locflt>", ::pyl::root_arg<Dict>(*vm, env)) == 0);
-    env = (Dict*)v_ptr(pe.get());  // 可搬：从 PinGuard 根槽重取
+    env = (Dict*)v_ptr(pe.get());  // 可搬：从 Root<Value> 根槽重取
     Value r;
     CHECK(dict_get_str(*vm, ::pyl::root_arg(*vm, env), pyl_str_c(*vm, "r"), &r));
     bool ok = v_is_ptr(r) && v_ptr(r)->tt == T_LIST && ((List*)v_ptr(r))->size == 5;
@@ -6204,7 +6204,7 @@ static void test_locale_float() {
       CHECK(q != nullptr);
       if (q) {
         Dict* env2 = pyl_new_dict(*vm);
-        PinGuard pe2(*vm, v_ptrv(env2));
+        Root<Value> pe2(*vm, v_ptrv(env2));
         pyl_call(*vm, pyl_make_module_fn(*vm, q, ::pyl::root_arg<Dict>(*vm, env2)), nullptr, 0);
         Value xv;
         CHECK(dict_get_str(*vm, ::pyl::root_arg(*vm, env2), pyl_str_c(*vm, "x"), &xv));
@@ -6262,7 +6262,7 @@ static void test_main_file() {
     VM* vm = vm_create();
     {
       Dict* env = pyl_new_dict(*vm);
-      PinGuard pe(*vm, v_ptrv(env));
+      Root<Value> pe(*vm, v_ptrv(env));
       CHECK(pyl_run_source_env(*vm, body, blen, "<t>", ::pyl::root_arg<Dict>(*vm, (Dict*)v_ptr(pe.get()))) == 0);
       CHECK(!v_is_ptr(main_global(*vm, "__file__")));
       const char* files[2] = {"a.pyl", "b.pyl"};
@@ -6281,7 +6281,7 @@ static void test_main_file() {
     Proto* p = pyl_compile(*vm, body, blen, "<t>", "__main__");
     CHECK(p != nullptr);
     if (p) {
-      PinGuard pp(*vm, v_ptrv(p));
+      Root<Value> pp(*vm, v_ptrv(p));
       CHECK(pyl_run_proto(*vm, p, ::pyl::root_arg<Dict>(*vm, nullptr), "dir/a.plc") == 0);
       char* w = pyl_abs_path("dir/a.plc");
       CHECK(w && val_str_is(main_global(*vm, "__file__"), w));
@@ -6634,9 +6634,9 @@ static void test_multi_vm_same_thread() {
   if (a && b) {
     Dict* ea = pyl_new_dict(*a);
     Dict* eb = pyl_new_dict(*b);
-    PinGuard pa(*a, v_ptrv(ea));
-    PinGuard pb(*b, v_ptrv(eb));
-    // env 可搬：每次调用从 PinGuard 根槽重取（RETURN 安全点后的 minor 会搬迁）
+    Root<Value> pa(*a, v_ptrv(ea));
+    Root<Value> pb(*b, v_ptrv(eb));
+    // env 可搬：每次调用从 Root<Value> 根槽重取（RETURN 安全点后的 minor 会搬迁）
     auto EA = [&]() -> Dict* { return (Dict*)v_ptr(pa.get()); };
     auto EB = [&]() -> Dict* { return (Dict*)v_ptr(pb.get()); };
     CHECK(run_src_env(*a, EA(), "import _random\n_random.seed(12345)\nr1 = _random.random()\n") == 0);
@@ -6682,18 +6682,18 @@ static void test_ctypes_vm_state() {
   if (a && b) {
     {  // 两个 VM 同时存活：各自首次 load_library 都是索引 0；持根作用域须先于 vm_destroy 结束
       Dict* ea = pyl_new_dict(*a);
-      PinGuard pa(*a, v_ptrv(ea));
+      Root<Value> pa(*a, v_ptrv(ea));
       CHECK(run_src_env(*a, ea, src.c_str()) == 0);
     }
     {
       Dict* eb = pyl_new_dict(*b);
-      PinGuard pb(*b, v_ptrv(eb));
+      Root<Value> pb(*b, v_ptrv(eb));
       CHECK(run_src_env(*b, eb, src.c_str()) == 0);
     }
     vm_destroy(a);
     a = nullptr;  // A 销毁后 B 的 per-VM 状态必须仍然有效
     Dict* eb2 = pyl_new_dict(*b);
-    PinGuard pb2(*b, v_ptrv(eb2));
+    Root<Value> pb2(*b, v_ptrv(eb2));
     CHECK(run_src_env(*b, eb2,
                       ("m = loadlib('build/Lib/_ctypes.pil', 'pyl_module__ctypes')\n"
                        "mod = m()\n"

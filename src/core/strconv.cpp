@@ -625,10 +625,10 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);
-  PinGuard pfmt(vm, v_ptrv(fmt));  // fmt 可能仅由 C/原生调用临时构造：跨回调/Major GC 挂根
+  Root<Value> pfmt(vm, v_ptrv(fmt));  // fmt 可能仅由 C/原生调用临时构造：跨回调/Major GC 挂根
   uint32_t ai = 0;
   bool map_used = false;
-  PinGuard pin(vm, rhs);  // 参数源跨 pyl_strvalue/repr（可能执行脚本）挂根
+  Root<Value> pin(vm, rhs);  // 参数源跨 pyl_strvalue/repr（可能执行脚本）挂根
   auto next_arg = [&](Value* out) -> bool {
     if (ai >= argc) return false;
     // 单参源也每轮从 pin 根槽重取：%s 的 pyl_strvalue 等可触发搬迁 GC，旧副本会失效（H21）。
@@ -638,7 +638,7 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
   };
   auto map_arg = [&](const std::string& key, Value* out) {
     Value kv = v_ptrv(pyl_str_new(vm, key.data(), (uint32_t)key.size(), false));
-    LocalPin pk(vm, kv);
+    Root<Value> pk(RootLocalTag{}, vm, kv);
     Value mv = pin.get();
     *out = pyl_getitem(vm, mv, kv);
   };

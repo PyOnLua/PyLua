@@ -211,9 +211,9 @@ FRESH_CTOR = re.compile(r"^(?!\s*//).*?(\w+)\s*=\s*(?:\(\s*[A-Za-z_]\w*\s*\*\s*\
                         r"(pyl_new_(?:list|dict|set|bytearray|u32str)_tmp|gc_alloc_tmp)\s*\(")
 # R6 迭代器（2026-11-25 退役）：pyl_getiter 建出的迭代器入保活表、用户 __iter__ 的返回值经
 # pyl_call 收养——自动保活，无需再查（原 GETITER_ASSIGN）
-GUARD_CTOR_LINE = re.compile(r"\b(?:Rooted<|PinGuard|IterGuard|RootScope)\b")
-# 作用域根的取用（RootScope::keep / slot，2026-11-25 去句柄化轮）——R5/R6/R9 认作保护事件
-SCOPE_KEEP_RE = re.compile(r"\.\s*(?:keep|slot)\s*\(")
+GUARD_CTOR_LINE = re.compile(r"\b(?:Root<|RootScope|IterGuard)\b")
+# 作用域根的取用（RootScope::pin/slot，2026-11-25 去句柄化轮）——R5/R6/R9 认作保护事件
+SCOPE_KEEP_RE = re.compile(r"\.\s*(?:pin|slot)\s*\(")
 CONTROL_KW = re.compile(r"^\s*(?:if|for|while|switch|else|do|namespace|extern|struct|enum|}|#)")
 
 # ---- R9-R11（2026-11-24 GC 中止定谳轮）----
@@ -358,12 +358,12 @@ def check_construct_window(files_text):
                         continue  # 值位写入字段（挂入已根 holder）
                     if "gc_pin_frame(" in window:
                         continue  # 水位（须先于首个重入）
-                    if re.search(rf"\b(?:Rooted<[^>]+>|PinGuard|IterGuard)\s+\w+\s*\([^;]*\b{ve}\b",
+                    if re.search(rf"\b(?:Root<[^>]+>|IterGuard)\s+\w+\s*\([^;]*\b{ve}\b",
                                  window):
                         continue
-                    # 作用域根（RootScope::keep / slot，2026-11-25 去句柄化轮）：
-                    # keep/slot 的实参列表里出现该变量才算保护（不放宽到"窗口里任意 keep"）
-                    if re.search(r"\.\s*(?:keep|slot)\s*\([^;]*\b" + ve + r"\b", window):
+                    # 作用域根（RootScope::pin/slot，2026-11-25 去句柄化轮）：
+                    # pin/slot 的实参列表里出现该变量才算保护（不放宽到"窗口里任意 pin"）
+                    if re.search(r"\.\s*(?:pin|slot)\s*\([^;]*\b" + ve + r"\b", window):
                         continue
                     if re.search(rf"\b(?:dict_set|set_add)\s*\([^;]*,[^;]*,[^;]*\b{ve}\b", re_line) or \
                             re.search(rf"\blist_push\s*\([^;]*,[^;]*\b{ve}\b", re_line):
@@ -434,7 +434,7 @@ def check_tuple_args_window(files_text):
                 start = min(hazards + fresh_defs)
                 window = "\n".join(code[start:i])
                 prot_names = [arr] + sorted(fresh)
-                prot = any(((("gc_pin" in w or "Rooted" in w or "PinGuard" in w
+                prot = any(((("gc_pin" in w or "Root<" in w or "IterGuard" in w
                               or SCOPE_KEEP_RE.search(w))
                              or re.search(r"stack\[[^\]]*\]\s*=", w))
                             and re.search(rf"\b(?:{'|'.join(map(re.escape, prot_names))})\b", w))
@@ -551,7 +551,7 @@ def check_halfbuilt(files_text):
                                 ("memset" in wln and re.search(rf"\b{ve}\b", wln)):
                             cleared = True
                             break
-                        if ("gc_pin" in wln or "Rooted" in wln or "PinGuard" in wln) and \
+                        if ("gc_pin" in wln or "Root<" in wln or "IterGuard" in wln) and \
                                 re.search(rf"\b{ve}\b", wln):
                             cleared = True
                             break

@@ -60,7 +60,7 @@ void dec_free_mpd(void* p) {
   Value cls = dec_exc_cls(vm, idx);
   if (cls == VAL_UNDEF) pyl_error(vm, kFallback[idx], "decimal.%s", kNames[idx]);
   List* lst = pyl_new_list(vm);
-  Rooted<List*> rl(vm, lst);
+  Root<List> rl(vm, lst);
   list_push(vm, lst, cls);
   // CPython 异常 args = ([信号类],)：列表作为唯一位置实参，不能再包一层 tuple
   Value cargs[1] = {v_ptrv(lst)};
@@ -71,7 +71,7 @@ void dec_free_mpd(void* p) {
 void dec_signal_check(VM& vm, DecCtx* c, uint32_t status) {
   status = dec_map_status(status);
   if (status & MPD_Malloc_error) pyl_error(vm, EXC_MEMORY, "decimal: out of memory");
-  PinGuard pc(vm, c ? v_ptrv(c) : VAL_NONE);  // dict_set/dict_get 可重入，保活非当前上下文 c
+  Root<Value> pc(vm, c ? v_ptrv(c) : VAL_NONE);  // dict_set/dict_get 可重入，保活非当前上下文 c
   for (int i = 0; i < 9; i++) {  // nogc: 至多 9 轮（信号个数），不跑用户代码
     if (!(status & kSigBits[i])) continue;
     Value cls = dec_exc_cls(vm, i);
@@ -101,11 +101,11 @@ mpd_context_t dec_mpdctx(DecCtx* c) {
 
 void dec_ctx_build_sets(VM& vm, DecCtx* c) {
   Dict* fl = pyl_new_dict(vm);
-  Rooted<Dict*> rf(vm, fl);
+  Root<Dict> rf(vm, fl);
   c->flags = fl;
   gc_barrier(vm, (GCObject*)c, v_ptrv(fl));  // OLD DecCtx 收幼年 flags 字典
   Dict* tr = pyl_new_dict(vm);
-  Rooted<Dict*> rt(vm, tr);
+  Root<Dict> rt(vm, tr);
   c->traps = tr;
   gc_barrier(vm, (GCObject*)c, v_ptrv(tr));  // OLD DecCtx 收幼年 traps 字典
   for (int i = 0; i < 9; i++) {  // nogc: 至多 9 轮（信号个数），每轮只调 dict_set
@@ -132,7 +132,7 @@ DecCtx* dec_ctx_alloc(VM& vm) {
   c->flags = nullptr;  // 先清三脚本引用（gc_trav_decctx 半建窗判空契约）
   c->traps = nullptr;
   c->saved = VAL_NONE;
-  Rooted<DecCtx*> rc(vm, c);
+  Root<DecCtx> rc(vm, c);
   // CPython getcontext 缺省 preset（decimal.py DEFAULT + 三陷阱）
   c->prec = 28;
   c->emax = 999999;
@@ -241,7 +241,7 @@ Value dec_from_int_exact(VM& vm, Value v) {
   if (v_is_decimal(v)) return v;
   if (v_is_bigint(v)) {
     Str* s = bi_to_str(vm, (BigInt*)v_ptr(v));
-    Rooted<Str*> rs(vm, s);
+    Root<Str> rs(vm, s);
     return dec_from_cstr_exact(vm, s->data);
   }
   int64_t i;
@@ -280,7 +280,7 @@ Value dec_from_double_exact(VM& vm, double f) {
   uint64_t k = (uint64_t)(int64_t)ldexp(fabs(m), 53);  // 精确（|m| 尾数 ≤53 位）
   int64_t s = (int64_t)e - 53;
   Value bv = v_ptrv(bi_from_u64(vm, k));
-  PinGuard pb(vm, bv);
+  Root<Value> pb(vm, bv);
   Value out = bv;
   if (s > 0) {
     Value p2 = big_pow_i(vm, 2, s);
@@ -290,7 +290,7 @@ Value dec_from_double_exact(VM& vm, double f) {
     out = big_arith(vm, OP_MUL, bi_of_value(vm, bv), bi_of_value(vm, p5));
   }
   Str* ds = bi_to_str(vm, bi_of_value(vm, out));
-  Rooted<Str*> rds(vm, ds);
+  Root<Str> rds(vm, ds);
   std::string digs(ds->data, ds->len);
   int64_t scale = s < 0 ? -s : 0;
   // 规范形：k 的 2 因子使积带尾零——剥至最简（'0.5' 而非 '0.5000...0'；CPython 同）
@@ -310,14 +310,14 @@ Value dec_construct(VM& vm, Value arg, DecCtx* use_ctx) {
     uint32_t status = 0;
     mpd_qcopy(m, dec_ptr(arg), &status);
     Value res = dec_wrap(vm, m);  // 先交由 GC 托管，再做信号检查防异常 泄漏 m
-    PinGuard pr(vm, res);
+    Root<Value> pr(vm, res);
     dec_signal_check(vm, use_ctx, status);
     return res;
   }
   if (v_is_int_kind(vm, arg) || v_is_bigint(arg)) return dec_from_int_exact(vm, arg);
   if (v_is_double(arg)) {  // FloatOperation 信号（默认不陷阱；构造器精确转换）
     Value r = dec_from_double_exact(vm, v_dbl(arg));
-    PinGuard pr(vm, r);
+    Root<Value> pr(vm, r);
     dec_signal_check(vm, use_ctx ? use_ctx : dec_ctx_current(vm),
                      kSigBits[DEC_S_FLOATOP]);
     return r;
@@ -443,8 +443,8 @@ Value dec_arith(VM& vm, Op op, Value a, Value b) {
   RootScope scope(vm);  // 操作数的根进作用域（原值 / int·float 精确转的新建 Decimal）
   Value va = dec_operand_or_null(vm, a);  // a 侧（Decimal 原值或 int 精确转）
   Value vb = dec_operand_or_null(vm, b);
-  LocalPin lpva(vm, va);
-  LocalPin lpvb(vm, vb);
+  Root<Value> lpva(RootLocalTag{}, vm, va);
+  Root<Value> lpvb(RootLocalTag{}, vm, vb);
   const mpd_t* A = v_is_decimal(va) ? dec_ptr(va) : dec_ptr(vb);  // 见下（A=a 序）
   const mpd_t* B = v_is_decimal(vb) ? dec_ptr(vb) : dec_ptr(va);
   // 保持原左右序（非交换运算）；两侧非 Decimal 情形已在上文排除
@@ -487,7 +487,7 @@ Value dec_arith(VM& vm, Op op, Value a, Value b) {
     hold.p1 = nullptr;
   }
   Value rv = dec_wrap(vm, r);
-  LocalPin lprv(vm, rv);  // 产物过信号检查（dict_set/raise 可重入 GC）
+  Root<Value> lprv(RootLocalTag{}, vm, rv);  // 产物过信号检查（dict_set/raise 可重入 GC）
   dec_signal_check(vm, c, status);
   return rv;
 }
@@ -501,8 +501,8 @@ Value dec_divmod(VM& vm, Value a, Value b) {
   RootScope scope(vm);  // 操作数的根进作用域（原值 / int·float 精确转的新建 Decimal）
   Value va = dec_operand_or_null(vm, a);
   Value vb = dec_operand_or_null(vm, b);
-  LocalPin lpva(vm, va);
-  LocalPin lpvb(vm, vb);
+  Root<Value> lpva(RootLocalTag{}, vm, va);
+  Root<Value> lpvb(RootLocalTag{}, vm, vb);
   if (va == VAL_UNDEF || vb == VAL_UNDEF) {
     pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for divmod: '%s' and '%s'",
               pyl_type_name(vm, a), pyl_type_name(vm, b));
@@ -525,8 +525,8 @@ Value dec_divmod(VM& vm, Value a, Value b) {
   Value qv = dec_wrap(vm, q);
   mpd_t* r = hold.r; hold.r = nullptr;
   Value rv = dec_wrap(vm, r);
-  LocalPin lpq(vm, qv);
-  LocalPin lpr(vm, rv);
+  Root<Value> lpq(RootLocalTag{}, vm, qv);
+  Root<Value> lpr(RootLocalTag{}, vm, rv);
   dec_signal_check(vm, c, status);
   Value items[2] = {qv, rv};
   Tuple* t = pyl_new_tuple(vm, items, 2);
@@ -538,8 +538,8 @@ bool dec_eq_values(VM& vm, Value a, Value b) {
   RootScope scope(vm);  // 操作数的根进作用域（原值 / int·float 精确转的新建 Decimal）
   Value va = dec_operand_or_null(vm, a);
   Value vb = dec_operand_or_null(vm, b);
-  LocalPin lpva(vm, va);
-  LocalPin lpvb(vm, vb);
+  Root<Value> lpva(RootLocalTag{}, vm, va);
+  Root<Value> lpvb(RootLocalTag{}, vm, vb);
   if (va == VAL_UNDEF || vb == VAL_UNDEF) {
     return false;  // 非数值对（调用方已门控——防御）
   }
@@ -567,8 +567,8 @@ int dec_cmp_values(VM& vm, Value a, Value b) {
   RootScope scope(vm);  // 操作数的根进作用域（原值 / int·float 精确转的新建 Decimal）
   Value va = dec_operand_or_null(vm, a);
   Value vb = dec_operand_or_null(vm, b);
-  LocalPin lpva(vm, va);
-  LocalPin lpvb(vm, vb);
+  Root<Value> lpva(RootLocalTag{}, vm, va);
+  Root<Value> lpvb(RootLocalTag{}, vm, vb);
   if (va == VAL_UNDEF || vb == VAL_UNDEF) {
     return 3;  // 非数值对——调用方落 TypeError 路径
   }
@@ -622,8 +622,8 @@ static Value dec_int_value_pow(VM& vm, const std::string& digits, int64_t exp10,
   bool ok = false;
   BigInt* c = bi_from_dec(vm, digits.c_str(), (uint32_t)digits.size(), &ok);
   if (!ok) pyl_error(vm, EXC_VALUE, "decimal: invalid coefficient");
-  PinGuard pc(vm, v_ptrv(c));
-  PinGuard pt(vm, v_ptrv(bi_from_i64(vm, 10)));
+  Root<Value> pc(vm, v_ptrv(c));
+  Root<Value> pt(vm, v_ptrv(bi_from_i64(vm, 10)));
   int64_t e = exp10;
   while (e > 0) {
     if (e & 1) {
@@ -689,7 +689,7 @@ uint64_t dec_hash(VM& vm, Decimal* dec) {
       q.digits = digs0;
       q.exp10 = 0;
       BigInt* b = dec_bi_from_parsed(vm, q, false);
-      Rooted<BigInt*> rb(vm, b);
+      Root<BigInt> rb(vm, b);
       return pyl_hash(vm, bi_canonical(vm, b));
     }
   }
@@ -697,7 +697,7 @@ uint64_t dec_hash(VM& vm, Decimal* dec) {
     int64_t total = (int64_t)p.digits.size() + p.exp10;
     if (total <= 4000000) {
       Value iv = dec_int_value_pow(vm, p.digits, p.exp10, p.neg);
-      PinGuard piv(vm, iv);
+      Root<Value> piv(vm, iv);
       Value cv = bi_canonical(vm, bi_of_value(vm, piv.get()));
       piv.rebind(cv);
       return pyl_hash(vm, piv.get());
@@ -717,7 +717,7 @@ uint64_t dec_hash(VM& vm, Decimal* dec) {
     if (str_to_double_l10n(lit.c_str(), &dv) && dv != 0.0 && dv == dv &&
         dv != HUGE_VAL && dv != -HUGE_VAL) {
       Value back = dec_from_double_exact(vm, dv);
-      PinGuard pback(vm, back);
+      Root<Value> pback(vm, back);
       if (v_is_decimal(pback.get())) {
         uint32_t st = 0;
         int cr = mpd_qcmp(dec_ptr(pback.get()), d, &st);
@@ -821,7 +821,7 @@ Value dec_unary(VM& vm, Op op, Value a) {
     pyl_error(vm, EXC_TYPE, "bad operand type for unary operator");
   }
   Value rv = dec_wrap(vm, r);
-  PinGuard pr(vm, rv);  // 产物过信号检查（信号可抛、可重入）
+  Root<Value> pr(vm, rv);  // 产物过信号检查（信号可抛、可重入）
   dec_signal_check(vm, c, status);
   return rv;
 }
@@ -833,7 +833,7 @@ Value dec_abs(VM& vm, Value a) {
   uint32_t status = 0;
   mpd_qabs(r, dec_ptr(a), &mc, &status);
   Value rv = dec_wrap(vm, r);
-  PinGuard pr(vm, rv);  // 产物过信号检查（信号可抛、可重入）
+  Root<Value> pr(vm, rv);  // 产物过信号检查（信号可抛、可重入）
   dec_signal_check(vm, c, status);
   return rv;
 }

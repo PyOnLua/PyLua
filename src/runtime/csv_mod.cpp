@@ -172,7 +172,7 @@ static Value csv_make_dialect(VM& vm, Value base, Handle<Dict> kw) {
   if (v_is_ptr(base) && v_ptr(base)->tt == T_CSVDIALECT && !csv_kw_any_of_eight(kw))
     return base;
   base = csv_base_resolve(vm, base);
-  LocalPin lp_base(vm, base);
+  Root<Value> lp_base(RootLocalTag{}, vm, base);
   // kw 经 Handle 槽自动更新（取值循环里的属性读取可触发 GC）
 
   // 取值序：kw 覆盖 > base 属性（trygetattr）> 内置默认（CPython DIALECT_GETATTR 同序）
@@ -503,19 +503,19 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
 
   // 可迭代性：TypeError → csv.Error（CPython GetIter 失败转 Error "iterable expected"）
   Value it = VAL_NONE;
-  LocalPin lp_seq(vm, seq);
+  Root<Value> lp_seq(RootLocalTag{}, vm, seq);
   {
     Coroutine* volatile entry_co = vm.co;
     CallInfo* volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->stack_top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
-    uint32_t volatile localpin_n0 = vm.local_pin_n;
+    uint32_t volatile addr_root_n0 = vm.addr_root_n;
     try {
     it = pyl_getiter(vm, seq);
     } catch (const PylThrown&) {
       pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                       localpin_n0);
+                       addr_root_n0);
       if (exc_is(vm, vm.err, EXC_TYPE)) {
         vm.err = VAL_NONE;
         vm.err_pending = 0;
@@ -525,11 +525,11 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
     } catch (...) {
       // L20：非 PylThrown（bad_alloc 等）也必须恢复落点
       pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                       localpin_n0);
+                       addr_root_n0);
       throw;
     }
   }
-  PinGuard ipin(vm, it);  // 迭代器建即钉（容器源=现造 T_ITER）——早于 StrBuf 登记与 IterGuard 构造
+  Root<Value> ipin(vm, it);  // 迭代器建即钉（容器源=现造 T_ITER）——早于 StrBuf 登记与 IterGuard 构造
 
   StrBuf sb;
   sb.init();
@@ -574,7 +574,7 @@ static Value csv_writerow_val(VM& vm, Value wself, Value seq) {
   csv_j_put(vm, &j, true, d->lineterminator->data, d->lineterminator->len);
 
   Str* line = sb.finish(vm, false);
-  PinGuard lp(vm, v_ptrv(line));  // fresh 行串跨 pyl_call 窗
+  Root<Value> lp(vm, v_ptrv(line));  // fresh 行串跨 pyl_call 窗
   Value wv = w->write;  // 只作为被调函数传出：pyl_call 入口先压栈成根，无需挂根（R17）
   Value args[1] = {v_ptrv(line)};
   return pyl_call(vm, wv, args, 1);
@@ -662,7 +662,7 @@ static Value csv_register_dialect_fn(VM& vm, uint32_t args_base, int nargs, Hand
     if (csv_kw_get(vm, kw, "dialect", &v) && !v_is_none(v)) base = v;
   }
   base = csv_base_resolve(vm, base);
-  LocalPin lp_base(vm, base);
+  Root<Value> lp_base(RootLocalTag{}, vm, base);
   Value dv = csv_make_dialect(vm, base, kw);
   Dict* reg = csv_registry(vm);
   if (!reg) pyl_error(vm, EXC_RUNTIME, "_csv module not registered");
@@ -784,7 +784,7 @@ bool csv_dialect_getattr(VM& vm, CsvDialect* d, Str* name, Value* out) {
   return false;
 }
 
-// reader 前进（object.cpp pyl_iternext 分支委托；调用方已 PinGuard 钉 reader）
+// reader 前进（object.cpp pyl_iternext 分支委托；调用方已 Root<Value> 钉 reader）
 bool csv_reader_next(VM& vm, Value reader, Value* out) {
   CsvReader* r = (CsvReader*)v_ptr(reader);
   CsvDialect* d = (CsvDialect*)v_ptr(r->dialect);
@@ -808,7 +808,7 @@ bool csv_reader_next(VM& vm, Value reader, Value* out) {
       }
       return false;  // 干净耗尽
     }
-    PinGuard lp(vm, lineobj);  // 行串跨本行处理内分配（字段串/表扩容）挂根
+    Root<Value> lp(vm, lineobj);  // 行串跨本行处理内分配（字段串/表扩容）挂根
     if (!(v_is_ptr(lineobj) && v_ptr(lineobj)->tt == T_STR))
       csv_throw(vm, "iterator should return strings, not %s "
                     "(the file should be opened in text mode)", pyl_type_name(vm, lineobj));
@@ -857,7 +857,7 @@ void rt_register_csv(VM& vm) {
 
   // 注册表 + 字段上限（隐藏键：# 前缀非标识符——属性语法不可达）
   Dict* reg = pyl_new_dict(vm);
-  Rooted<Dict*> rreg(vm, reg);  // 建即钉：下一行 dict_set 的键实参 pyl_str_c 仍会分配
+  Root<Dict> rreg(vm, reg);  // 建即钉：下一行 dict_set 的键实参 pyl_str_c 仍会分配
   dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "_dialects"), v_ptrv(reg));
   dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "#field_limit"),
            pyl_int(vm, kCsvLimitDefault));

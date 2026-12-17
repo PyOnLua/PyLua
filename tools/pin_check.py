@@ -38,8 +38,8 @@ REENTRY = [
     "gc_minor", "pyl_gc_poll",
 ]
 REENTRY_RE = re.compile(r"\b(?:" + "|".join(REENTRY) + r")\s*\(")
-GUARD_RE = re.compile(r"\b(?:PinGuard|Rooted\s*<[^;{}()]*>)\s+([A-Za-z_]\w*)\s*\(\s*[A-Za-z_]\w*\s*,\s*([A-Za-z_]\w*)\s*\)")
-LOCALPIN_RE = re.compile(r"\bLocalPin\s+([A-Za-z_]\w*)\s*\(\s*[A-Za-z_]\w*\s*,\s*([^)]*)\)")
+GUARD_RE = re.compile(r"\bRoot\s*<[^;{}()]*>\s+([A-Za-z_]\w*)\s*\(\s*\*?vm\s*,\s*([A-Za-z_]\w*)\s*\)")
+ANCHOR_RE = re.compile(r"\bRoot\s*<[^;{}()]*>\s+([A-Za-z_]\w*)\s*\(\s*RootLocalTag\{\}\s*,\s*\*?vm\s*,\s*([^)]*)\)")
 KEEP_RE = re.compile(r"\.keep\s*\(")
 
 
@@ -88,7 +88,7 @@ def check_file(path: Path, fails):
         if KEEP_RE.search(ln):
             fails.append(f"{rel}:{i+1}: RootScope::keep 已删除——改用 pin()/slot()/keep_nonmoving()")
         m = GUARD_RE.search(ln)
-        if m and "PinGuard" in m.group(0):
+        if m:
             guard, ident = m.group(1), m.group(2)
             if ident in CONST_IDS:
                 continue
@@ -111,15 +111,15 @@ def check_file(path: Path, fails):
                     continue
                 if re.search(rf"\b{re.escape(ident)}\b", code):
                     fails.append(
-                        f"{rel}:{j+1}: PinGuard {guard} 之后仍直接使用 '{ident}'"
-                        f"（重入调用自 L{first_reentry+1}）——改用 {guard}.get()/LocalPin"
+                        f"{rel}:{j+1}: Root {guard} 之后仍直接使用 '{ident}'"
+                        f"（重入调用自 L{first_reentry+1}）——改用 {guard}.get()/Root 地址锚"
                     )
-        lm = LOCALPIN_RE.search(ln)
+        lm = ANCHOR_RE.search(ln)
         if lm:
             expr = lm.group(2).strip()
             if not re.fullmatch(r"[A-Za-z_]\w*", expr):
                 fails.append(
-                    f"{rel}:{i+1}: LocalPin {lm.group(1)} 的实参不是简单局部变量（{expr}）"
+                    f"{rel}:{i+1}: Root 地址锚 {lm.group(1)} 的实参不是简单局部变量（{expr}）"
                     f"——指针到临时量会悬垂"
                 )
 

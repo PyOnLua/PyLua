@@ -867,7 +867,7 @@ Proto* pyl_deserialize(VM& vm, const char* path) {
   uint32_t volatile entry_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;
-  uint32_t volatile localpin_n0 = vm.local_pin_n;
+  uint32_t volatile addr_root_n0 = vm.addr_root_n;
   try {
   Proto* p = pyl_deserialize_buf(vm, buf, (size_t)sz, path);
   free(buf);
@@ -875,13 +875,13 @@ Proto* pyl_deserialize(VM& vm, const char* path) {
   return p;
   } catch (const PylThrown&) {
     pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                     localpin_n0);
+                     addr_root_n0);
     free(buf);
     buf = nullptr;
     throw;
   } catch (...) {
     pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                     localpin_n0);
+                     addr_root_n0);
     free(buf);
     buf = nullptr;
     throw;

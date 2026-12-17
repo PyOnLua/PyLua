@@ -518,13 +518,13 @@ static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
   ReentryGuard reentry_guard(vm, "dunder_arith");
   // 重入窗口：下列 pyl_call 会执行脚本 __add__/__radd__…，闭包可改写捕获的局部（也就是
   // 调用方持有 a/b 的栈槽）并触发 GC。a/b 只作为 C 局部继续使用，必须在整个回落链上钉住。
-  LocalPin pa(vm, a), pb(vm, b);
+  Root<Value> pa(RootLocalTag{}, vm, a), pb(RootLocalTag{}, vm, b);
   Value args[2] = {a, b};
   // NotImplemented 回落：dunder 返回 NotImplemented = 本侧未实现——继续试对侧反射，而非把单例当结果。
   if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {
     Value f = type_find_attr(vm, ((Instance*)v_ptr(a))->type, pyl_rstr(vm, lrids[idx]));
     if (f != VAL_UNDEF) {
-      args[0] = a; args[1] = b;  // LocalPin 已把 a/b 更新到本轮地址
+      args[0] = a; args[1] = b;  // Root<Value> 已把 a/b 更新到本轮地址
       Value r = pyl_call(vm, f, args, 2);
       if (!v_is_notimpl(vm, r)) return r;
     }
@@ -571,7 +571,7 @@ static Value dunder_arith(VM& vm, Op op, Value a, Value b) {
 // ================= v0.12 #2：原位增强赋值（k=1 算术指令） =================
 // 内建容器原位族（CPython list/set/dict/bytearray 语义：原位修改、返回 self——id 不变、别名可见）
 static void inplace_list_iadd(VM& vm, Value a, Value b) {
-  PinGuard pa(vm, a);
+  Root<Value> pa(vm, a);
   auto L = [&]() -> List* { return (List*)v_ptr(pa.get()); };
   // 源是 list/tuple（精确类型，无用户代码）：一次预留 + memcpy（list_extend_bulk 带写屏障）——2026-11-28 批次5A-A10②。
   if (v_is_ptr(b) && (v_ptr(b)->tt == T_LIST || v_ptr(b)->tt == T_TUPLE)) {
@@ -579,9 +579,9 @@ static void inplace_list_iadd(VM& vm, Value a, Value b) {
     return;
   }
   // 物化吸收（防 l += l 自吸收：直接迭代源会在 push 扩容中悬挂/越读新元素成环）
-  Rooted<List*> tmp(vm, pyl_new_list(vm));
+  Root<List> tmp(vm, pyl_new_list(vm));
   Value it = pyl_getiter(vm, b);
-  PinGuard pi(vm, it);
+  Root<Value> pi(vm, it);
   Value v;
   while (true) {
     if (!pyl_iternext(vm, pi.get(), &v)) break;
@@ -590,7 +590,7 @@ static void inplace_list_iadd(VM& vm, Value a, Value b) {
   for (uint32_t i = 0; i < tmp->size; i++) list_push(vm, L(), tmp->items[i]);  // 迭代期可能搬迁目标
 }
 static void inplace_list_imul(VM& vm, Value a, Value b) {
-  PinGuard pa(vm, a);
+  Root<Value> pa(vm, a);
   auto L = [&]() -> List* { return (List*)v_ptr(pa.get()); };
   int64_t n;
   if (!v_as_int64(vm, b, &n))
@@ -627,7 +627,7 @@ static void inplace_bytearray_iadd(VM& vm, ByteArray* ba, Value b) {
   pyl_error(vm, EXC_TYPE, "can't concat %s to bytearray", pyl_type_name(vm, b));
 }
 static void inplace_set_ior(VM& vm, Value a, Value b) {
-  PinGuard pa(vm, a);
+  Root<Value> pa(vm, a);
   IterGuard ig(vm, b);
   Value v;
   while (true) {
@@ -667,7 +667,7 @@ static void inplace_set_binop(VM& vm, Value a, Value b, int mode) {  // 0=& 1=- 
     for (uint32_t i = 0; ; i++) {
       List* sn = SN();
       if (i >= sn->size) break;
-      PinGuard pk(vm, sn->items[i]);  // k 可为 tuple 等可搬对象：hash/eq 重入后须从槽重取
+      Root<Value> pk(vm, sn->items[i]);  // k 可为 tuple 等可搬对象：hash/eq 重入后须从槽重取
       bool in = set_has(vm, ::pyl::root_arg(vm, O()), pk.get());  // hash/eq 可能搬迁 s/o
       bool del = (mode == 0 && !in) || (mode == 1 && in);
       if (del) dict_del(vm, ::pyl::root_arg(vm, S()->items), pk.get());
@@ -682,7 +682,7 @@ static void inplace_set_binop(VM& vm, Value a, Value b, int mode) {  // 0=& 1=- 
     List* add = pyl_new_list(vm);
     RootScope::Slot sadd = scope.slot(v_ptrv(add));
     auto AD = [&]() -> List* { return (List*)v_ptr(scope.get(sadd)); };
-    PinGuard pk(vm, VAL_NONE);
+    Root<Value> pk(vm, VAL_NONE);
     for (uint32_t i = 0; ; i++) {
       Set* s = S();
       if (i >= s->items->esize || !s->items->entries) break;
@@ -745,7 +745,7 @@ static void inplace_dict_ior(VM& vm, Value a, Value b) {
   }
   if (v_is_ptr(B()) && v_ptr(B())->tt == T_DICT) {   // mapping：逐键覆写
     IterGuard ig(vm, B());
-    PinGuard pv(vm, VAL_NONE);
+    Root<Value> pv(vm, VAL_NONE);
     Value k;
     while (true) {
       if (!ig.next(&k)) break;
@@ -783,7 +783,7 @@ Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
   if (v_is_ptr(a)) {
     // 原位族的迭代/哈希/__iXxx__ 都会重入脚本：a（接收者）与 b 的寄存器槽可能被闭包改写。
     // 整段分支持续用裸 o/l/s/d/in 解引用，必须在入口钉住两个操作数（含递归处理 payload 的路径）。
-    PinGuard pa(vm, a), pb(vm, b);
+    Root<Value> pa(vm, a), pb(vm, b);
     GCObject* o = v_ptr(a);
     switch (op) {
       case OP_ADD:
@@ -860,7 +860,7 @@ Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
     if (o->tt == T_INSTANCE) {          // __iXxx__ 优先（CPython 语义：返回值即新绑定）
       Rid ir = iop_rid(op);
       if (ir != RID_COUNT) {
-        LocalPin lpa(vm, a), lpb(vm, b);
+        Root<Value> lpa(RootLocalTag{}, vm, a), lpb(RootLocalTag{}, vm, b);
         Value f = type_find_attr(vm, ((Instance*)o)->type, pyl_rstr(vm, ir));
         if (f != VAL_UNDEF && v_is_ptr(f)) {
           Value args[2] = {a, b};
@@ -970,8 +970,8 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     return v_ptrv(str_percent_format(vm, (Str*)v_ptr(a), b));
   // u32str % args：与 str 同规则格式化，产物提升回 u32str。
   if (op == OP_MOD && v_is_u32str(a)) {
-    PinGuard pu(vm, a);
-    Rooted<Str*> fmt(vm, pyl_u32str_to_str(vm, (U32Str*)v_ptr(a)));
+    Root<Value> pu(vm, a);
+    Root<Str> fmt(vm, pyl_u32str_to_str(vm, (U32Str*)v_ptr(a)));
     Str* r = str_percent_format(vm, fmt, b);
     U32Str* out = pyl_u32str_from_str(vm, r);
     return v_ptrv(out);
@@ -979,7 +979,7 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
   // mappingproxy 参与并集（CPython：mappingproxy 有 __or__/__ror__）：按底层字典。
   if (op == OP_BOR && ((v_is_ptr(a) && v_ptr(a)->tt == T_MAPPINGPROXY) ||
                        (v_is_ptr(b) && v_ptr(b)->tt == T_MAPPINGPROXY))) {
-    PinGuard pa0(vm, a), pb0(vm, b);
+    Root<Value> pa0(vm, a), pb0(vm, b);
     if (v_is_ptr(a) && v_ptr(a)->tt == T_MAPPINGPROXY) a = v_ptrv(((MappingProxy*)v_ptr(a))->d);
     if (v_is_ptr(b) && v_ptr(b)->tt == T_MAPPINGPROXY) b = v_ptrv(((MappingProxy*)v_ptr(b))->d);
     if (!(v_is_ptr(a) && v_ptr(a)->tt == T_DICT && v_is_ptr(b) && v_ptr(b)->tt == T_DICT))
@@ -995,8 +995,8 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
       pyl_error(vm, EXC_TYPE, "unsupported operand type(s) for %s: 'dict_values'",
                 op == OP_BOR ? "|" : op == OP_BAND ? "&" : op == OP_SUB ? "-" : "^");
     // 视图 → 物化 set：槽位换持产物（rebind 换值不换槽）——物化 set 跨递归 pyl_arith 保活
-    PinGuard pa(vm, a);
-    PinGuard pb(vm, b);
+    Root<Value> pa(vm, a);
+    Root<Value> pb(vm, b);
     Set* sa = pyl_dictview_as_set(vm, ::pyl::root_arg(vm, va));
     pa.rebind(v_ptrv(sa));
     Value bv = pb.get();  // 物化 va 期间可触发搬迁：取 b 的当前地址
@@ -1101,10 +1101,10 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
     Set* x = (Set*)v_ptr(a), * y = (Set*)v_ptr(b);
     // 构造窗：dict_set/dict_get 的实例键 __hash__/__eq__ 可重入并搬迁。xa/ya 只作生命期根，
     // 每轮从根槽重取最新地址——源集合的裸指针不得跨重入调用沿用。
-    PinGuard pa(vm, a), pb(vm, b);
+    Root<Value> pa(vm, a), pb(vm, b);
     auto X = [&]() -> Set* { return (Set*)v_ptr(pa.get()); };
     auto Y = [&]() -> Set* { return (Set*)v_ptr(pb.get()); };
-    Rooted<Set*> out(vm, pyl_new_set(vm, x->frozen != 0));
+    Root<Set> out(vm, pyl_new_set(vm, x->frozen != 0));
     Value vo;
     switch (op) {
       case OP_BOR:
@@ -1112,14 +1112,14 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
           Set* xs = X();
           Value k = xs->items->entries[i].k;
           if (k == VAL_UNDEF) continue;
-          PinGuard pk(vm, k);
+          Root<Value> pk(vm, k);
           dict_set(vm, ::pyl::root_arg(vm, out->items), k, VAL_NONE);
         }
         for (uint32_t i = 0; i < Y()->items->esize; i++) {  // nogc: 同上
           Set* ys = Y();
           Value k = ys->items->entries[i].k;
           if (k == VAL_UNDEF) continue;
-          PinGuard pk(vm, k);
+          Root<Value> pk(vm, k);
           dict_set(vm, ::pyl::root_arg(vm, out->items), k, VAL_NONE);
         }
         break;
@@ -1128,7 +1128,7 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
           Set* xs = X();
           Value k = xs->items->entries[i].k;
           if (k == VAL_UNDEF) continue;
-          PinGuard pk(vm, k);
+          Root<Value> pk(vm, k);
           if (dict_get(vm, ::pyl::root_arg(vm, Y()->items), k, &vo)) dict_set(vm, ::pyl::root_arg(vm, out->items), pk.get(), VAL_NONE);
         }
         break;
@@ -1137,7 +1137,7 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
           Set* xs = X();
           Value k = xs->items->entries[i].k;
           if (k == VAL_UNDEF) continue;
-          PinGuard pk(vm, k);
+          Root<Value> pk(vm, k);
           if (!dict_get(vm, ::pyl::root_arg(vm, Y()->items), k, &vo)) dict_set(vm, ::pyl::root_arg(vm, out->items), pk.get(), VAL_NONE);
         }
         break;
@@ -1146,14 +1146,14 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
           Set* xs = X();
           Value k = xs->items->entries[i].k;
           if (k == VAL_UNDEF) continue;
-          PinGuard pk(vm, k);
+          Root<Value> pk(vm, k);
           if (!dict_get(vm, ::pyl::root_arg(vm, Y()->items), k, &vo)) dict_set(vm, ::pyl::root_arg(vm, out->items), pk.get(), VAL_NONE);
         }
         for (uint32_t i = 0; i < Y()->items->esize; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
           Set* ys = Y();
           Value k = ys->items->entries[i].k;
           if (k == VAL_UNDEF) continue;
-          PinGuard pk(vm, k);
+          Root<Value> pk(vm, k);
           if (!dict_get(vm, ::pyl::root_arg(vm, X()->items), k, &vo)) dict_set(vm, ::pyl::root_arg(vm, out->items), pk.get(), VAL_NONE);
         }
         break;
@@ -1165,25 +1165,25 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
   if (op == OP_BOR && v_is_ptr(a) && v_is_ptr(b) &&
       v_ptr(a)->tt == T_DICT && v_ptr(b)->tt == T_DICT) {
     Dict* x = (Dict*)v_ptr(a), * y = (Dict*)v_ptr(b);
-    PinGuard pa(vm, a);
-    PinGuard pb(vm, b);
+    Root<Value> pa(vm, a);
+    Root<Value> pb(vm, b);
     auto X = [&]() -> Dict* { return (Dict*)v_ptr(pa.get()); };
     auto Y = [&]() -> Dict* { return (Dict*)v_ptr(pb.get()); };
-    Rooted<Dict*> out(vm, pyl_new_dict(vm));
+    Root<Dict> out(vm, pyl_new_dict(vm));
     for (uint32_t i = 0; i < X()->esize; i++) {  // 源字典可被键 __hash__ 重入搬迁：每轮重取
       Dict* xs = X();
       if (xs->entries[i].k == VAL_UNDEF) continue;
       Value k = xs->entries[i].k, v = xs->entries[i].v;  // 键、值钉住再进 dict_set（同上）
-      PinGuard pk(vm, k);
-      PinGuard pv(vm, v);
+      Root<Value> pk(vm, k);
+      Root<Value> pv(vm, v);
       dict_set(vm, ::pyl::root_arg(vm, out), k, v);
     }
     for (uint32_t i = 0; i < Y()->esize; i++) {  // 同上
       Dict* ys = Y();
       if (ys->entries[i].k == VAL_UNDEF) continue;
       Value k = ys->entries[i].k, v = ys->entries[i].v;
-      PinGuard pk(vm, k);
-      PinGuard pv(vm, v);
+      Root<Value> pk(vm, k);
+      Root<Value> pv(vm, v);
       dict_set(vm, ::pyl::root_arg(vm, out), k, v);
     }
     return v_ptrv(out);
@@ -2022,7 +2022,7 @@ static Value bytes_ctor(VM& vm, bool mut, uint32_t args_base, Value a0, int narg
     return v_ptrv(b);
   }
   // 迭代组装：先入 bytearray（跨迭代挂根），immutable 收尾一次转 Bytes
-  PinGuard pb(vm, v_ptrv(pyl_new_bytearray(vm, nullptr, 0)));  // 跨迭代（iternext 可重入）保活
+  Root<Value> pb(vm, v_ptrv(pyl_new_bytearray(vm, nullptr, 0)));  // 跨迭代（iternext 可重入）保活
   {
     IterGuard ig(vm, a0);
     Value out;
@@ -2253,7 +2253,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Hand
                 t->name ? t->name->data : "plugin");
     case PK_LIST: {
       if (nargs == 0) return v_ptrv(pyl_new_list(vm));
-      Rooted<List*> l(vm, pyl_new_list(vm));  // 迭代源可为生成器/实例：跨 resume 必须挂根
+      Root<List> l(vm, pyl_new_list(vm));  // 迭代源可为生成器/实例：跨 resume 必须挂根
       IterGuard ig(vm, a0);  // L3：迭代器挂根（循环体现无重入，纵深防御+范式统一）
       Value out;
       while (true) {
@@ -2265,26 +2265,26 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Hand
     case PK_DICT: {
       // 恒返回新字典：此前 dict(d) 直接把 d 原样返回——dict(d) is d 为 True，改"副本"影响原件
       if (nargs > 1) pyl_error(vm, EXC_TYPE, "dict expected at most 1 argument, got %d", nargs);
-      Rooted<Dict*> d(vm, pyl_new_dict(vm));  // L3：构造窗守卫化（stress+poison 实证位）
+      Root<Dict> d(vm, pyl_new_dict(vm));  // L3：构造窗守卫化（stress+poison 实证位）
       if (nargs == 1) {
         // mappingproxy（类 __dict__ 视图）：按底层字典拷贝（CPython dict(mp) 同）；视图由实参槽保活
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_MAPPINGPROXY) a0 = v_ptrv(((MappingProxy*)v_ptr(a0))->d);
         a0 = pyl_payload(vm, a0, PK_DICT);  // dict 子类实例：按载荷（实例留在实参槽上保活）
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_DICT) {
-          LocalPin ps(vm, a0);  // 键可能是实例：dict_set 跑 __hash__ / __eq__，期间源字典保活并随搬迁更新
+          Root<Value> ps(RootLocalTag{}, vm, a0);  // 键可能是实例：dict_set 跑 __hash__ / __eq__，期间源字典保活并随搬迁更新
           for (uint32_t i = 0; i < ((Dict*)v_ptr(a0))->esize; i++) {  // 每轮重取：源字典可能在上一轮 __hash__ 中被搬迁
             Dict* src = (Dict*)v_ptr(a0);
             if (src->entries[i].k == VAL_UNDEF) continue;
             // 键、值先按位拷出并钉住（dict_set 可重入：用户 __hash__ 可能改写源字典）
             Value k = src->entries[i].k, v = src->entries[i].v;
-            PinGuard pk(vm, k);
-            PinGuard pv(vm, v);
+            Root<Value> pk(vm, k);
+            Root<Value> pv(vm, v);
             dict_set(vm, ::pyl::root_arg(vm, d), k, v);
           }
         } else {
           // dict(iterable_of_pairs)：键值对序列构造（含生成器）
           IterGuard ig(vm, a0);
-          PinGuard pk2(vm, VAL_NONE), pv2(vm, VAL_NONE);
+          Root<Value> pk2(vm, VAL_NONE), pv2(vm, VAL_NONE);
           Value kv;
           while (true) {
             if (!ig.next(&kv)) break;
@@ -2301,7 +2301,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Hand
       }
       if (kw) {
         for (uint32_t i = 0; i < kw->esize; i++) {  // nogc: 每轮只调 dict_set（键为 str，不重入）
-          Dict* kwc = kw.operator->();
+          Dict* kwc = kw.raw(NoGCGuard(vm));
           if (kwc->entries[i].k == VAL_UNDEF) continue;
           Value kk = kwc->entries[i].k, vv = kwc->entries[i].v;
           if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
@@ -2313,7 +2313,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Hand
     }
     case PK_TUPLE: {
       if (nargs == 0) return v_ptrv(pyl_new_tuple(vm, nullptr, 0));
-      Rooted<List*> l(vm, pyl_new_list(vm));
+      Root<List> l(vm, pyl_new_list(vm));
       IterGuard ig(vm, a0);  // L3：同 PK_LIST
       Value out;
       while (true) {
@@ -2324,7 +2324,7 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Hand
     }
     case PK_SET: {  // set / frozenset：类型对象区分 frozen
       bool frozen = t == vm.frozenset_type;
-      Rooted<Set*> s(vm, pyl_new_set(vm, frozen));  // L3：构造窗守卫化
+      Root<Set> s(vm, pyl_new_set(vm, frozen));  // L3：构造窗守卫化
       if (nargs > 0) {  // 构造期直接写键表（绕过 frozen 写保护）
         IterGuard ig(vm, a0);
         Value out;
@@ -2518,7 +2518,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, u
       }
       // UAF 修复：下方 stack[func_idx]=instv 会摘除 Type 的唯一栈根（表达式形态 type('X',,{}) 直调时 callee 槽即全部引用）
       // nopin: in 经 instv = v_ptrv(in) 写入 co->stack[func_idx]（栈槽即根），其间没有 GC 点
-      PinGuard pt(vm, v_ptrv(t));  // 同一 pin 槽（top=func_idx+nargs+2），守卫形态
+      Root<Value> pt(vm, v_ptrv(t));  // 同一 pin 槽（top=func_idx+nargs+2），守卫形态
       Value instv;
       if (t->vm_flags & TF_HAS_NEW) {
         // 用户自定义了 __new__（隐式静态方法，建类时已包成 staticmethod）：以 (cls, *args, **kwds)调用。
@@ -2566,7 +2566,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, u
         // OP_RETURN 以 base[0]（self）替换返回值。生成器/原生/绑定等罕见形态仍走 pyl_call。
         if (v_is_ptr(init) && v_ptr(init)->tt == T_FUNCTION &&
             !(((Function*)v_ptr(init))->p->flags & PF_GENERATOR)) {
-          co->stack[func_idx] = init;  // callee 槽换成 __init__（类由 PinGuard/实例 type 持有）
+          co->stack[func_idx] = init;  // callee 槽换成 __init__（类由 Root<Value>/实例 type 持有）
           if (push_pyframe(vm, func_idx, (Function*)v_ptr(init), nargs + 1, kw, true) == PRE_PY_FRAME) {
             return PRE_PY_FRAME;  // 解释器循环直接续跑 __init__ 帧（CI_INIT_RET/self 已由 push 设置）
           }
@@ -2576,7 +2576,7 @@ static int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, u
         if (kw) iret = pyl_call_kw(vm, init, co->stack + func_idx + 1, nargs + 1, kw);
         else iret = pyl_call(vm, init, co->stack + func_idx + 1, nargs + 1);
         if (iret != VAL_NONE) {
-          // t 由 PinGuard 钉住（非搬运），名称指针在 pyl_error 的 vsnprintf 阶段即被消费
+          // t 由 Root<Value> 钉住（非搬运），名称指针在 pyl_error 的 vsnprintf 阶段即被消费
           pyl_error(vm, EXC_TYPE, "%s() should return None, not '%s'",
                     t->name ? t->name->data : "?", pyl_type_name(vm, iret));
         }
@@ -3034,7 +3034,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
   ResumeFrame* resume_top0 = vm.resume_top;
   Coroutine* entry_co = vm.co;
   uint32_t roots_n0 = entry_co->roots_n;  // 精确根水位：异常抛弃的 RootScope 在此收口
-  uint32_t localpin_n0 = vm.local_pin_n;   // LocalPin 水位：落点摘除被抛弃帧的局部根
+  uint32_t addr_root_n0 = vm.addr_root_n;   // Root<Value> 水位：落点摘除被抛弃帧的局部根
   CallInfo* ci = vm.co->ci;
   Proto* proto = ci->proto;
   Value* base = ci->base;
@@ -3918,7 +3918,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         // 下方 IC 回填还要解引用裸 in —— 钉住接收者与值直到本指令结束。
         // 异常统一走 C++ 展开（M1 起）：调度循环里的根改回 RAII——非 PylThrown（OOM 的 bad_alloc 等）
         // 也由栈展开统一摘链；裸节点依赖落点水位，计数与链分叉时会留脏节点（审核-14 H2）。
-        LocalPin lp_obj(vm, obj), lp_val(vm, val);
+        Root<Value> lp_obj(RootLocalTag{}, vm, obj), lp_val(RootLocalTag{}, vm, val);
         pyl_setattr(vm, obj, name, val);  // 慢路径（__setattr__ 钩子 / property setter / 新键插入）
         in = (Instance*)v_ptr(obj);  // 钩子里的 GC 可能搬迁接收者（链节点已就地更新）
         if (!in->attrs && !vm.gc.shape_off) {
@@ -3984,7 +3984,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         base = vm.co->ci->base;  // pyl_setattr 可重入 __setattr__/setter
         continue;
       }
-      LocalPin lp_obj(vm, obj), lp_val(vm, val);  // 同上：慢路径可重入，寄存器槽不可作根
+      Root<Value> lp_obj(RootLocalTag{}, vm, obj), lp_val(RootLocalTag{}, vm, val);  // 同上：慢路径可重入，寄存器槽不可作根
       pyl_setattr(vm, obj, name, val);
       base = vm.co->ci->base;
       continue;
@@ -5581,12 +5581,12 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         if (!exc_is(vm, v, EXC_BASE))
           pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
         // 异常统一走 C++ 展开（M1 起）：RAII 在 pyl_throw 展开时自动摘链；exc_link 可经用户 __setattr__
-        // 重入并搬迁异常值，LocalPin 就地更新局部量（审计-11 M4）。
-        LocalPin lp_v(vm, v);
+        // 重入并搬迁异常值，Root<Value> 就地更新局部量（审计-11 M4）。
+        Root<Value> lp_v(RootLocalTag{}, vm, v);
         if (i_k(inst)) {
           Value cause = R(i_b(inst));
           chk_def(vm, cause);  // 缺省/垃圾槽不得进 exc_link
-          LocalPin lp_cause(vm, cause);  // exc_link 可重入：cause 随栈展开自动摘链
+          Root<Value> lp_cause(RootLocalTag{}, vm, cause);  // exc_link 可重入：cause 随栈展开自动摘链
           if (!v_is_none(cause)) exc_link(vm, v, "__cause__", cause);
           exc_link(vm, v, "__suppress_context__", VAL_TRUE);
         }
@@ -5596,9 +5596,9 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         // 🔴局部名不得叫 inst——会遮蔽指令变量致 i_k/i_b 读 Value 位（本轮实踩）
         Value cause = i_k(inst) ? R(i_b(inst)) : VAL_NONE;
         chk_def(vm, cause);  // 同上：缺省槽在 exc_link 前拦截
-        LocalPin lp_cause(vm, cause);  // 构造异常实例可重入用户 __new__/__init__
+        Root<Value> lp_cause(RootLocalTag{}, vm, cause);  // 构造异常实例可重入用户 __new__/__init__
         Value exc_inst = pyl_call(vm, v, nullptr, 0);
-        LocalPin lp_exc(vm, exc_inst);
+        Root<Value> lp_exc(RootLocalTag{}, vm, exc_inst);
         if (!(v_is_ptr(exc_inst) && v_ptr(exc_inst)->tt == T_INSTANCE &&
               exc_is(vm, exc_inst, EXC_BASE)))
           pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
@@ -5676,7 +5676,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
     }  // inner for (;;)
     } catch (const PylThrown&) {
       // C++ 栈展开已析构 LocalPin/GcPause/StrBuf/Cxx 等 RAII 资源；这里只做 VM 状态收口。
-      pyl_localpin_land(vm, localpin_n0);
+      pyl_addr_root_land(vm, addr_root_n0);
       if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
       mon_raise_landing(vm);
       if (vm.co == entry_co) vm.co->roots_n = roots_n0;
@@ -5703,7 +5703,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       return ExecOutcome{vm.err, 0};
     } catch (...) {
       // P0：非 PylThrown（std::bad_alloc/foreign）收口全局状态，再转成 PylThrown(MemoryError) 交给外层落点。
-      pyl_localpin_land(vm, localpin_n0);
+      pyl_addr_root_land(vm, addr_root_n0);
       if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
       if (vm.co == entry_co) vm.co->roots_n = roots_n0;
       else if (vm.inl_top && vm.inl_top->gen == vm.co)
@@ -5832,11 +5832,11 @@ Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Handle<Dict> kw)
 __attribute__((noinline)) void pyl_land_recover(VM& vm,
                                                 Coroutine* entry_co, CallInfo* entry_ci,
                                                 uint32_t entry_top, uint32_t entry_roots_n,
-                                                uint32_t pause_depth0, uint32_t localpin_n0) {
+                                                uint32_t pause_depth0, uint32_t addr_root_n0) {
   (void)pause_depth0;
-  // LocalPin 先收口：被异常展开抛弃的帧里的 &局部 已失效，必须在任何可能再跑 GC/用户
+  // Root<Value> 先收口：被异常展开抛弃的帧里的 &局部 已失效，必须在任何可能再跑 GC/用户
   // 代码之前摘链（已退栈帧的节点随析构摘除，这里按水位兜底清理落点帧遗留节点）。
-  pyl_localpin_land(vm, localpin_n0);
+  pyl_addr_root_land(vm, addr_root_n0);
   // 注意：不能在这里按 abi_temp_floor 截断。pyl_land_recover 的落点可能在外层插件帧内部
   // （如 f_parse 内的 pcall_native），截断会把外层仍存活的临时句柄作废。各自帧在正常返回
   // 时释放；异常抛弃的帧由最外层插件入口/宿主 pcall 收口。
@@ -5864,9 +5864,9 @@ __attribute__((noinline)) static int pcall_land(VM& vm,
                                                 Coroutine* entry_co, CallInfo* entry_ci,
                                                 uint32_t entry_top, uint32_t entry_roots_n,
                                                 Value* out, uint32_t pause_depth0,
-                                                uint32_t localpin_n0) {
+                                                uint32_t addr_root_n0) {
   pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_depth0,
-                   localpin_n0);
+                   addr_root_n0);
   *out = vm.err;
   vm.err_pending = 0;  // 错误已被本层消费，防止残留污染后续调用
   pyl_gc_pause_exit_check(vm, pause_depth0, "pyl_pcall");
@@ -5884,25 +5884,25 @@ int pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out) {
   uint32_t volatile entry_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_depth0 = vm.pause_n;  // 活动 GcPause 守卫深度
-  uint32_t volatile localpin_n0 = vm.local_pin_n;
+  uint32_t volatile addr_root_n0 = vm.addr_root_n;
   uint32_t volatile mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
   try {
   Value r = VAL_NONE;
   if (pyl_call_status(vm, f, args, nargs, Handle<Dict>(), &r) != 0) {
     if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
     return pcall_land(vm, entry_co, entry_ci, entry_top, entry_roots_n, out,
-                      pause_depth0, localpin_n0);
+                      pause_depth0, addr_root_n0);
   }
   *out = r;
   } catch (const PylThrown&) {
     if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
     return pcall_land(vm, entry_co, entry_ci, entry_top, entry_roots_n, out,
-                      pause_depth0, localpin_n0);
+                      pause_depth0, addr_root_n0);
   } catch (...) {
     // 非 PylThrown（std::bad_alloc 等）：同一落点收口后原样上抛。
     if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
     pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_depth0,
-                     localpin_n0);
+                     addr_root_n0);
     vm.err_pending = 0;
     throw;
   }
@@ -5921,7 +5921,7 @@ int pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out) {
   uint32_t volatile entry_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_depth0 = vm.pause_n;  // 活动 GcPause 守卫深度
-  uint32_t volatile localpin_n0 = vm.local_pin_n;
+  uint32_t volatile addr_root_n0 = vm.addr_root_n;
   uint32_t volatile mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
   try {
   fn(vm, ud);  // 精确根：fn 内的临时根由调用方 native 帧 / 宿主 RootScope 收口
@@ -5931,12 +5931,12 @@ int pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out) {
   } catch (const PylThrown&) {
     if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
     return pcall_land(vm, entry_co, entry_ci, entry_top, entry_roots_n, out,
-                      pause_depth0, localpin_n0);
+                      pause_depth0, addr_root_n0);
   } catch (...) {
     // 同 pyl_pcall：非 PylThrown 也要收口后再抛（回收链路里的 fn 可能抛 bad_alloc）
     if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
     pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_depth0,
-                     localpin_n0);
+                     addr_root_n0);
     vm.err_pending = 0;
     throw;
   }
@@ -6054,7 +6054,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   gc_barrier(vm, (GCObject*)co, arg);
   gc_assert_allowed(vm, "pyl_resume");  // resume_arg 已成根后才能进入可 GC 调用
 
-  uint32_t localpin_n0 = vm.local_pin_n;  // yield 落点：生成器内被抛弃帧的 LocalPin 摘链
+  uint32_t addr_root_n0 = vm.addr_root_n;  // yield 落点：生成器内被抛弃帧的 Root<Value> 摘链
   uint16_t exec_d0 = vm.gc.exec_depth;
   uint32_t const mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
   // yield 走 pylV_execute 返回值状态（不再需要异常展开）；真正的 Python 异常走 PylThrown。
@@ -6122,7 +6122,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   }
   if (yielded) {
     // 协程 yield：恢复正常者水位并交回 yield_value。
-    pyl_localpin_land(vm, localpin_n0);
+    pyl_addr_root_land(vm, addr_root_n0);
     if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
     co->roots_n = co_roots_n0;
     rf.caller->roots_n = rf.roots_n0;
@@ -6137,7 +6137,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
   } catch (const PylThrown&) {
     // 异常在生成器内部/首帧求值中抛出：恢复协程归属与半压帧。
     vm.gc.exec_depth = exec_d0;
-    pyl_localpin_land(vm, localpin_n0);
+    pyl_addr_root_land(vm, addr_root_n0);
     if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
     while (co->ci != &co->base_ci) {
       CallInfo* bad = co->ci;
@@ -6160,7 +6160,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     // P0：非 PylThrown（std::bad_alloc/外来异常）也必须走同一恢复路径；否则 rf 已退栈
     // 但 vm.resume_top/vm.co 仍指向它，生成器状态损坏。
     vm.gc.exec_depth = exec_d0;
-    pyl_localpin_land(vm, localpin_n0);
+    pyl_addr_root_land(vm, addr_root_n0);
     if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
     while (co->ci != &co->base_ci) {
       CallInfo* bad = co->ci;
@@ -6189,7 +6189,7 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
 // ---- 顶层运行 ----
 // raise-from：链式回溯——旧段（cause/context）先打、终段最后（CPython同序）
 static void print_exc_chain(VM& vm, Value exc, const char* final_frames, int depth) {
-  LocalPin pe(vm, exc);  // 跨递归打印 cause/context 与 pyl_strvalue(__str__) 保活并更新 exc
+  Root<Value> pe(RootLocalTag{}, vm, exc);  // 跨递归打印 cause/context 与 pyl_strvalue(__str__) 保活并更新 exc
   auto current_instance = [&]() -> Instance* {
     Value ev = pe.get();
     return v_is_ptr(ev) && v_ptr(ev)->tt == T_INSTANCE ? (Instance*)v_ptr(ev) : nullptr;
@@ -6203,12 +6203,12 @@ static void print_exc_chain(VM& vm, Value exc, const char* final_frames, int dep
     return;
   }
   Value next = VAL_NONE;
-  LocalPin pnext(vm, next);
+  Root<Value> pnext(RootLocalTag{}, vm, next);
   const char* sep = nullptr;
   Instance* in = current_instance();
   if (in && in->attrs) {
     Value cause = VAL_NONE, ctx = VAL_NONE, sup = VAL_FALSE;
-    LocalPin pcause(vm, cause), pctx(vm, ctx), psup(vm, sup);
+    Root<Value> pcause(RootLocalTag{}, vm, cause), pctx(RootLocalTag{}, vm, ctx), psup(RootLocalTag{}, vm, sup);
     // 异常 attrs 可能是 generic 字典：内部读按 str 键直接探测，不跑用户 __eq__/__hash__；
     // 仍每步从根槽重取 in/attrs（前面的元数据读取/字符串驻留可分配搬迁）。
     dict_get_str_internal(vm, ::pyl::root_arg(vm, in->attrs), pyl_str_c(vm, "__cause__"), &cause);
@@ -6256,7 +6256,7 @@ static void print_exc_guarded(VM& vm, void* ud) {
   print_exc_chain(vm, a->exc, a->frames, 0);
 }
 static void print_exc_safe(VM& vm, Value exc, const char* frames) {
-  PinGuard pe(vm, exc);  // 只作 pcall 窗存活根；回退文本从槽重取
+  Root<Value> pe(vm, exc);  // 只作 pcall 窗存活根；回退文本从槽重取
   PrintExcArgs pa{exc, frames};
   Value inner_err = VAL_NONE;
   if (pyl_pcall_native(vm, print_exc_guarded, &pa, &inner_err) != 0)
@@ -6289,7 +6289,7 @@ static int system_exit_status(VM& vm, Value exc) {
   if (v_is_none(code)) return 0;
   int64_t ic = 0;
   if (v_as_int64(vm, code, &ic)) return (int)ic;
-  PinGuard pc(vm, code);
+  Root<Value> pc(vm, code);
   ExitCodeArgs a{code};
   Value inner = VAL_NONE;
   if (pyl_pcall_native(vm, print_exit_code_guarded, &a, &inner) != 0)

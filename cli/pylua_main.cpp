@@ -684,7 +684,7 @@ int main(int argc, char** argv) {
           pyl_threads_shutdown(true);
           return 1;
         }
-        PinGuard ps(*vm, v_ptrv(s));  // 解码结果到 run_source 之间只在本局部：先挂根
+        Root<Value> ps(*vm, v_ptrv(s));  // 解码结果到 run_source 之间只在本局部：先挂根
         rc = pyl_run_source(*vm, s->data, s->len, script_name, script_file_str(script));  // __file__：进程退出即回收
       } else {
         rc = pyl_run_source(*vm, src, len, script_name, script_file_str(script));

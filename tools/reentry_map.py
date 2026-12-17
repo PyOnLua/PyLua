@@ -450,7 +450,7 @@ def analyze(extra_allow=()):
         # 守卫变量构造（`Rooted<T*> x(vm, o);`）形似调用：映射到构造期真正执行的函数
         #——IterGuard 构造即 pyl_getiter（可跑 __iter__，重入）；其余仅 gc_pin/登记链
         #（RootScope 构造只记水位、不取栈；gc_pin 是它进入闭包后的首个真实调用）
-        for gtype, real in (("Rooted", "gc_pin"), ("PinGuard", "gc_pin"),
+        for gtype, real in (("Root", "gc_pin"),
                             ("IterGuard", "pyl_getiter"), ("SbGuard", "pyl_sb_register"),
                             ("RootScope", "gc_pin")):
             gm = re.compile(r"\b%s(?:<[^<>]*>)?\s+[A-Za-z_]\w*\s*\(" % gtype)
@@ -542,7 +542,7 @@ PIN_PAIR_RE = re.compile(
 UNPIN_RE = re.compile(r"\bgc_unpin\s*\(\s*vm\s*,\s*([A-Za-z_]\w*)")
 BARE_PIN_RE = re.compile(r"\bgc_pin\s*\(\s*vm\s*,")  # 无句柄形态（配 PIN_PAIR_RE 排除带句柄的）
 # 守卫/作用域根的构造（声明行 → 所在作用域末行为窗口；RootScope 2026-11-25 去句柄化轮）
-GUARD_RE = re.compile(r"\b(Rooted<[^<>]*>|PinGuard|RootScope)\s+([A-Za-z_]\w*)\s*\(")
+GUARD_RE = re.compile(r"\b(Root<[^<>]*>|RootScope)\s+([A-Za-z_]\w*)\s*\(\s*(?!RootLocalTag\b)")
 BRANCH_RE = re.compile(r"\bVM_CASE\s*\(|^\s*(?:case\b|default:)")
 FRAME_RE = re.compile(r"\bgc_(?:un)?pin_frame\s*\(")
 KEEPIN = "keepin:"
@@ -562,8 +562,8 @@ def analyze_pins():
     for f in funcs:
         if f["name"] == "VM_CASE":
             continue  # 调度循环指令体被切成嵌套块：由外层 pylV_execute 统一覆盖（免重复计数）
-        if f["name"] in ("gc_pin_frame", "gc_unpin_frame"):
-            continue  # 帧级 pin 的定义本身
+        if f["name"] in ("gc_pin_frame", "gc_unpin_frame", "root_arg"):
+            continue  # 帧级 pin 的定义/根桥模板本身
         lines = code[f["path"]]
         raw = f["raw"]
         a, b = f["line"], f["end"]
@@ -706,7 +706,7 @@ def analyze_pins():
                     else:
                         rec(i, form, var, "redundant", "作用域内无 GC 点", end=m2)
     # 不在任何已解析函数区间内的 pin 行（宿主模板 / 类内联等）：无法判，列给人工
-    pin_any = re.compile(r"\bgc_pin\s*\(|\b(?:Rooted<|PinGuard\b|RootScope\b)")
+    pin_any = re.compile(r"\bgc_pin\s*\(|\b(?:Root<|RootScope\b)")
     for p, lines in code.items():
         spans = [(f["line"], f["end"]) for f in funcs if f["path"] == p]
         # pyl.h 的 pin/守卫类自身定义（gc_pin、PinGuard/Rooted/IterGuard 的 ctor）不是 pin 点

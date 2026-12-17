@@ -175,7 +175,7 @@ static_assert((OBJ_EPOCH_MASK & OBJ_PINNED) == 0, "epoch/pinned 位重叠");
 // 分配器回调签名（VM::alloc_fn 与 mm::Allocator::Fn 共用）
 using AllocFn = void* (*)(void* ud, void* ptr, size_t osize, size_t nsize);
 
-// 无效槽/根下标哨兵（PinGuard、RootStack 共用）
+// 无效槽/根下标哨兵（Root<Value>、RootStack 共用）
 inline constexpr uint32_t kNoSlot = 0xFFFFFFFFu;
 
 // 共享控制流载体：异常对象只存实体（VM::err / Heap::ErrorState），PylThrown 无载荷。

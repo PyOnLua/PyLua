@@ -201,7 +201,7 @@ static Value mm_factorial(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (v < 0) pyl_error(vm, EXC_VALUE, "factorial() not defined for negative values");
   if (v > 20) {  // 超 i64 界走 bigint 累乘；周期性安全点回收中间大整数（旧版全链常驻 → O(v² log v) 峰值）
     Value b = v_ptrv(bi_from_i64(vm, 1));
-    LocalPin pb(vm, b);  // 累乘器跨周期性 pyl_gc_poll 自动更新
+    Root<Value> pb(RootLocalTag{}, vm, b);  // 累乘器跨周期性 pyl_gc_poll 自动更新
     for (int64_t i = 2; i <= v; i++) {
       Value nb = big_arith(vm, OP_MUL, bi_of_value(vm, b), bi_from_i64(vm, i));
       b = nb;
@@ -377,7 +377,7 @@ static Value mm_ulp(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 }
 static Value mm_isclose(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   NA2();
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   double x = argd(vm, args_base, 0), y = argd(vm, args_base, 1);
   double rel = 1e-09, abst = 0.0;
@@ -387,7 +387,7 @@ static Value mm_isclose(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
     mm_kw_double(vm, KW(), "rel_tol", &rel);
     mm_kw_double(vm, KW(), "abs_tol", &abst);
     for (uint32_t i = 0; i < KW()->esize; i++) {
-      Dict* kwc = KW().operator->();
+      Dict* kwc = KW().raw(NoGCGuard(vm));
       Value kk = kwc->entries[i].k;
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
@@ -437,7 +437,7 @@ static Value mm_fsum(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NA1();
   RootScope scope(vm);
   Value it = pyl_getiter(vm, ARG(0));
-  LocalPin lpit(vm, it);
+  Root<Value> lpit(RootLocalTag{}, vm, it);
   double sum = 0.0, c = 0.0;
   bool pos_inf = false, neg_inf = false, has_nan = false;
   Value v;
@@ -467,7 +467,7 @@ static Value mm_fsum(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 static Value mm_prod(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   NA1();
   RootScope scope(vm);
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   RootScope::Slot sacc = scope.slot(VAL_NONE);
   Value start = pyl_int(vm, 1);
@@ -661,7 +661,7 @@ static Value rd_choice(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
     __int128 val = (__int128)r->start + (__int128)r->step * (__int128)k;  // 必落在 [start, stop) 的 i64 域
     return pyl_int(vm, (int64_t)val);
   }
-  Rooted<List*> l(vm, pyl_new_list(vm));  // L3：物化挂根（同 rd_sample——OOM 构造窗）
+  Root<List> l(vm, pyl_new_list(vm));  // L3：物化挂根（同 rd_sample——OOM 构造窗）
   IterGuard ig(vm, ARG(0));
   Value out;
   while (true) {
@@ -748,10 +748,10 @@ static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (k > 0 && (unsigned __int128)k > cnt)
       pyl_error(vm, EXC_VALUE, "sample larger than population");
     if (cnt <= (unsigned __int128)INT64_MAX) {
-      Rooted<List*> out(vm, pyl_new_list(vm));
+      Root<List> out(vm, pyl_new_list(vm));
       if (k == 0) return v_ptrv(out.get());
       int64_t n64 = (int64_t)cnt;
-      Rooted<Dict*> sel(vm, pyl_new_dict(vm));  // 下标 → 实际取用下标（隐式交换）
+      Root<Dict> sel(vm, pyl_new_dict(vm));  // 下标 → 实际取用下标（隐式交换）
       for (int64_t i = 0; i < k; i++) {
         int64_t j = i + (int64_t)(rng_next(vm) % (uint64_t)(n64 - i));
         Value kj = pyl_int(vm, j), ki = pyl_int(vm, i);
@@ -768,7 +768,7 @@ static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
       return v_ptrv(out.get());
     }
   }
-  Rooted<List*> l(vm, pyl_new_list(vm));  // 物化跨 iternext（可入脚本 __next__ 触发 GC）
+  Root<List> l(vm, pyl_new_list(vm));  // 物化跨 iternext（可入脚本 __next__ 触发 GC）
   IterGuard ig(vm, ARG(0));
   Value out;
   while (true) {
@@ -1064,14 +1064,14 @@ void pyl_set_argv(VM& vm, int argc, char** argv) {
 static Value wk_ref(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   NA1();
   Value target = ARG(0);
-  LocalPin lptarget(vm, target);  // kw 查询可重入搬迁目标
+  Root<Value> lptarget(RootLocalTag{}, vm, target);  // kw 查询可重入搬迁目标
   if (!v_is_ptr(target))
     pyl_error(vm, EXC_TYPE, "cannot create weak reference to '%s' object",
               pyl_type_name(vm, target));
   // kw 解析（"callback" 键查找）放在 w 创建之前：w 从分配到挂链之间只填字段，不穿插分配
   Value cb = VAL_NONE;
-  LocalPin lpcb(vm, cb);
-  PinGuard pkw(vm, kw.value());
+  Root<Value> lpcb(RootLocalTag{}, vm, cb);
+  Root<Value> pkw(vm, kw.value());
   if (nargs >= 2 && !v_is_none(ARG(1))) cb = ARG(1);
   if (v_is_ptr(pkw.get()) && v_ptr(pkw.get())->tt == T_DICT) {
     Dict* kwc = (Dict*)v_ptr(pkw.get());
@@ -1954,7 +1954,7 @@ static Value json_from_yy(VM& vm, yyjson_val* node) {
 
 // PyLua 值 → yyjson mut 树（全部经拷贝构造：strncpy/rawncpy——doc 为 C 内存，GC 不可见，不得零拷贝引用 GC Str；strvalue/迭代可重入脚本 → 每层 pin）v0.11 dumps 三档：ctx.default= 钩子（不可序列化类型接管）/ 循环引用检测（list/dict，替代静默 null——tuple 不可变不作环根，同 serialize 口径）/ sort_keys。
 struct JCtx {
-  Value* deflt = nullptr;             // default= 钩子（指向调用帧上的 LocalPin 局部槽）
+  Value* deflt = nullptr;             // default= 钩子（指向调用帧上的 Root<Value> 局部槽）
   bool has_default = false;
   bool sort_keys = false;
   bool allow_nan = true;              // CPython：默认输出 NaN/Infinity；False 则 ValueError
@@ -1995,9 +1995,9 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
   }
   if (!v_is_ptr(v)) return jy_chk(vm, yyjson_mut_null(doc));
   // dict / list / tuple 子类实例：按载荷编码（CPython：json 把它们当作裸容器）。
-  PinGuard pins(vm, v);  // pinlocal: 原 owner 由 pins 保活；下方 v 改为 payload 并由 LocalPin 更新
+  Root<Value> pins(vm, v);  // pinlocal: 原 owner 由 pins 保活；下方 v 改为 payload 并由 Root<Value> 更新
   v = pyl_payload(vm, v, 0xFF);
-  LocalPin pin(vm, v);  // v 跨下方各分支的重入（__json__/default/__str__ 钩子、递归）自动更新
+  Root<Value> pin(RootLocalTag{}, vm, v);  // v 跨下方各分支的重入（__json__/default/__str__ 钩子、递归）自动更新
   GCObject* o = v_ptr(v);
   yyjson_mut_val* out = nullptr;
   switch (o->tt) {
@@ -2053,7 +2053,7 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
             pyl_error(vm, EXC_TYPE, "keys must be str, int, float, bool or None, not %s",
                       pyl_type_name(vm, kv0));
           }
-          LocalPin kpin(vm, kv0);  // 键随搬迁自动更新
+          Root<Value> kpin(RootLocalTag{}, vm, kv0);  // 键随搬迁自动更新
           Str* ks = pyl_strvalue(vm, kv0);  // 键 str 化（可重入脚本）
           yyjson_mut_val* kv = jy_chk(vm, yyjson_mut_strncpy(doc, ks->data, ks->len));
           // 值经 dict_get 重取（键对象位级不变=同键，取现值位；键被重入删除 → 跳过——dict_get 重验+restart 同型，CPython 迭代中增删的宽松近似）
@@ -2109,7 +2109,7 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
       break;
     }
     default: {
-      // ② default 钩子或 TypeError（v 自身由函数入口的 PinGuard 保活——原两处"回写保活槽"是同值重写，等价空操作）
+      // ② default 钩子或 TypeError（v 自身由函数入口的 Root<Value> 保活——原两处"回写保活槽"是同值重写，等价空操作）
       RootScope scope(vm);
       if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
         Value hj = type_find_attr(vm, ((Instance*)v_ptr(v))->type, pyl_str_c(vm, "__json__"));
@@ -2315,12 +2315,12 @@ static yyjson_mut_val* json_to_yy_iter(VM& vm, yyjson_mut_doc* doc, Value root, 
 static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   NA1();
   Value deflt_val = VAL_NONE;
-  // default 回调由 LocalPin 挂局部简单变量保活，JCtx::deflt 指向该栈槽（满足 pin_check 纪律）。
-  LocalPin lp_deflt(vm, deflt_val);
+  // default 回调由 Root<Value> 挂局部简单变量保活，JCtx::deflt 指向该栈槽（满足 pin_check 纪律）。
+  Root<Value> lp_deflt(RootLocalTag{}, vm, deflt_val);
   JCtx ctx;
   ctx.deflt = &deflt_val;
-  PinGuard pdef(vm, VAL_NONE);  // default 回调跨 抛错窗保活；槽在 entry_top 之下，落点必重抛时析构跳过即无残留（自愈）
-  PinGuard psep_item(vm, VAL_NONE), psep_key(vm, VAL_NONE);
+  Root<Value> pdef(vm, VAL_NONE);  // default 回调跨 抛错窗保活；槽在 entry_top 之下，落点必重抛时析构跳过即无残留（自愈）
+  Root<Value> psep_item(vm, VAL_NONE), psep_key(vm, VAL_NONE);
   yyjson_write_flag wflg = 0;
   bool has_sep = false;
   Str* sep_item = nullptr;
@@ -2389,7 +2389,7 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "check_circular"), &v))
       ctx.check_circular = v_truthy_raw(v);
     for (uint32_t i = 0; i < KWD()->esize; i++) {
-      Dict* kwc = KWD().operator->();
+      Dict* kwc = KWD().raw(NoGCGuard(vm));
       Value kk = kwc->entries[i].k;
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
@@ -2414,7 +2414,7 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   uint32_t volatile dp_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;
-  uint32_t volatile localpin_n0 = vm.local_pin_n;
+  uint32_t volatile addr_root_n0 = vm.addr_root_n;
   yyjson_mut_doc* volatile dp_doc = doc;
   char* volatile dp_txt = nullptr;
   try {
@@ -2469,14 +2469,14 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   return v_ptrv(out);
   } catch (const PylThrown&) {
     pyl_land_recover(vm, dp_co, dp_ci, dp_top, entry_roots_n, pause_d0,
-                     localpin_n0);
+                     addr_root_n0);
     if (dp_doc) yyjson_mut_doc_free(dp_doc);
     if (dp_txt) (alc.free)(alc.ctx, dp_txt);
     std::unordered_set<uint64_t>().swap(ctx.active);
     throw;
   } catch (...) {
     pyl_land_recover(vm, dp_co, dp_ci, dp_top, entry_roots_n, pause_d0,
-                     localpin_n0);
+                     addr_root_n0);
     if (dp_doc) yyjson_mut_doc_free(dp_doc);
     if (dp_txt) (alc.free)(alc.ctx, dp_txt);
     std::unordered_set<uint64_t>().swap(ctx.active);
@@ -2525,19 +2525,19 @@ static Value js_loads(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   uint32_t volatile ld_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;
-  uint32_t volatile localpin_n0 = vm.local_pin_n;
+  uint32_t volatile addr_root_n0 = vm.addr_root_n;
   try {
   Value r = json_from_yy(vm, yyjson_doc_get_root(doc));
   yyjson_doc_free(doc);
   return r;
   } catch (const PylThrown&) {
     pyl_land_recover(vm, ld_co, ld_ci, ld_top, entry_roots_n, pause_d0,
-                     localpin_n0);
+                     addr_root_n0);
     yyjson_doc_free(doc);
     throw;
   } catch (...) {
     pyl_land_recover(vm, ld_co, ld_ci, ld_top, entry_roots_n, pause_d0,
-                     localpin_n0);
+                     addr_root_n0);
     yyjson_doc_free(doc);
     if (!vm.err_pending)
       pyl_set_pending_error(vm, v_is_ptr(vm.mem_err) ? vm.mem_err
@@ -3108,7 +3108,7 @@ static Value os_listdir(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   fs::path fp = dirarg ? fs::path(path_narrow(dirarg)) : fs::path(".");
 #endif
   if (!fs::is_directory(fp, ec)) pyl_os_error(vm, ec ? ec_errno(ec) : ENOTDIR, dirarg);
-  Rooted<List*> l(vm, pyl_new_list(vm));
+  Root<List> l(vm, pyl_new_list(vm));
   std::vector<std::string> names;  // 目录句柄存活期间不产生 GC 对象 → 先收集再入表
   for (fs::directory_iterator it(fp, ec), end; !ec && it != end; it.increment(ec)) {  // nogc: 只做路径转码并建串，建出的串随即入列表
 #ifdef _WIN32
@@ -3190,7 +3190,7 @@ static Value os_replace(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 // ---------------- os：Phase A 文件系统/熵源面 ----------------
 static Value os_makedirs(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   NA1();
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   Str* pdir = arg_str(vm, args_base, 0, "makedirs");
   int64_t mode = 0777;
@@ -3212,7 +3212,7 @@ static Value os_makedirs(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw)
       exist_ok = v_truthy_raw(kv);
     }
     for (uint32_t i = 0; i < KW()->esize; i++) {
-      Dict* kwc = KW().operator->();
+      Dict* kwc = KW().raw(NoGCGuard(vm));
       Value kk = kwc->entries[i].k;
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
@@ -3980,7 +3980,7 @@ void rt_register_stdlib(VM& vm) {
   mod_fn(vm, sys, "exit", sy_exit);
   {
     List* path = pyl_new_list(vm);
-    Rooted<List*> rpath(vm, path);  // NTH 存量案：PYLUAPATH 拆分/默认序填装窗（挂 sys 前裸 List）
+    Root<List> rpath(vm, path);  // NTH 存量案：PYLUAPATH 拆分/默认序填装窗（挂 sys 前裸 List）
     const char* env = getenv("PYLUAPATH");
     if (env) {
       std::string p = env;

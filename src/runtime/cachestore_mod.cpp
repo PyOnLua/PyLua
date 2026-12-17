@@ -131,7 +131,7 @@ static bool cs_node_in_store(List* st, List* node) {
 }
 
 static int64_t cs_int_field(VM& vm, Handle<List> hl, int idx) {
-  Rooted<List*> l(vm, hl.value());
+  Root<List> l(vm, hl.value());
   int64_t iv = 0;
   if (!v_as_int64(vm, l->items[idx], &iv))
     pyl_error(vm, EXC_RUNTIME, "cachestore: corrupt store field");
@@ -397,7 +397,7 @@ static Value cs_put(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     List* victim = cs_as_node(vm, rs.get(s_tmp));
     if (!victim) break;
     Value vkey = victim->items[ND_KEY];
-    LocalPin lpkey(vm, vkey);
+    Root<Value> lpkey(RootLocalTag{}, vm, vkey);
     // map 删除可能跑 key 的 __hash__/__eq__；先删 map，成功后再摘链。
     mapv = st->items[CS_MAP];
     if (v_is_ptr(mapv) && v_ptr(mapv)->tt == T_DICT)
@@ -411,7 +411,7 @@ static Value cs_put(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   }
   // 建节点并挂尾
   List* node = pyl_new_list_tmp(vm);
-  [[maybe_unused]] PinGuard pnode(vm, v_ptrv(node));  // R5：dict_set 的 key 回调可重入/搬迁
+  [[maybe_unused]] Root<Value> pnode(vm, v_ptrv(node));  // R5：dict_set 的 key 回调可重入/搬迁
   rs.set(s_node, v_ptrv(node));
   for (int i = 0; i < ND_NFIELDS; i++)
     list_push(vm, (List*)v_ptr(rs.get(s_node)), VAL_NONE);

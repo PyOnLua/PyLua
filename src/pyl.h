@@ -54,11 +54,9 @@ using mm::v_truthy_raw;
 
 struct Type;
 struct Shape;
-struct LocalPin;
-struct PinNode;
+struct AddrRootNode;
 template <class T> class Handle;
 template <class T> class Root;
-template <class T> struct Rooted;
 
 // ---- §6.1 指令编码：op(7) A(8) k(1) B(8) C(8)，Lua 5.4 同型 ----
 using Instruction = uint32_t;
@@ -962,7 +960,7 @@ struct VM {
   uint32_t reentry_seq;
   // 精确根：分配默认不入根；跨 safepoint 的活值必须落在
   // Coroutine::stack[0, stack_top)（解释器寄存器/实参）或 Coroutine::roots[0, roots_n)
-  // （native PinGuard/RootScope 根槽）。GC 只在显式 safepoint 触发（见 gc_safepoint/pyl_gc_poll）。
+  // （native Root<Value>/RootScope 根槽）。GC 只在显式 safepoint 触发（见 gc_safepoint/pyl_gc_poll）。
   // 元类 __call__ 默认实现的一次性跳过标记（typing 轮 3c）
   Value meta_call_skip;        // VAL_UNDEF = 无标记
   // 活动 GcPause 守卫嵌套深度（诊断/APICHECK 出口断言；计数由 RAII 守卫自身维护）
@@ -995,15 +993,15 @@ struct VM {
   AbiHandle* abi_temp; uint32_t abi_temp_n, abi_temp_cap;
   AbiHandle* abi_perm; uint32_t abi_perm_n, abi_perm_cap, abi_perm_free;
   uint32_t abi_temp_floor;   // 当前恢复边界（pyl_land_recover 把临时表截到这里）
-  // ---- LocalPin：native/host 局部 Value 的自动搬迁根 ----
-  // 单线程 VM：侵入链 + 计数水位，无锁。每个 LocalPin 把 &局部Value 挂进链；GC 根扫描
-  // 对该槽执行 gc_mark_value（搬迁就地写回，局部变量随之更新）。落点按入口计数
-  // 水位批量摘除被抛弃帧的节点（pyl_localpin_land），故节点必须是栈对象且不得跨其局部
-  // 变量的生命周期。LocalPin 必须声明在受保护调用之前、并在其返回后仍存活。
-  // 链节点类型是 POD PinNode：LocalPin 派生自它（RAII 析构），调度循环用裸 PinNode +
-  // pin_node_attach/detach（无析构——铁律；正常出口显式摘链，展开出口由水位摘除）。
-  PinNode* local_pins;
-  uint32_t local_pin_n;
+  // ---- Root<Value> 地址锚：native/host 局部 Value 的自动搬迁根 ----
+  // 单线程 VM：侵入链 + 计数水位，无锁。每个地址锚 Root<Value> 把 &局部Value 挂进链；GC 根扫描
+  // 对该槽执行 gc_mark_value（搬迁就地写回）。落点按入口计数
+  // 水位批量摘除被抛弃帧的节点（pyl_addr_root_land），故节点必须是栈对象且不得跨其局部
+  // 变量的生命周期。地址锚根必须声明在受保护调用之前、并在其返回后仍存活。
+  // 链节点类型是 POD AddrRootNode（Root<Value> 内部持有，RAII 析构），调度循环用裸节点 +
+  // addr_root_attach/detach（无析构——铁律；正常出口显式摘链，展开出口由水位摘除）。
+  AddrRootNode* addr_roots;
+  uint32_t addr_root_n;
   // P0-3 回退开关：1 = 恢复旧口径（≤40B 一律自动驻留）；0 = 只驻留标识符形短串。
   uint8_t str_intern_all;
   // 空元组单例：`()` / `pyl_new_tuple(vm, nullptr, 0)` / OP_NEWTUPLE 0 共用同一只读对象
@@ -1359,7 +1357,7 @@ void   dec_ctx_setattr(VM& vm, DecCtx* c, Str* name, Value v);
 Value  dec_ctx_construct(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 Value  dec_round_builtin(VM& vm, Value d, int64_t nd, bool has_nd);
 
-// 容器构造：全部返回【未根】对象；调用方必须立即写回栈槽/容器，或显式 Rooted/PinGuard 后再跨 safepoint。
+// 容器构造：全部返回【未根】对象；调用方必须立即写回栈槽/容器，或显式 Root<...> 后再跨 safepoint。
 List*   pyl_new_list(VM& vm);
 List*   pyl_new_list_tmp(VM& vm);
 void    list_push(VM& vm, List* l, Value v);
@@ -1599,7 +1597,7 @@ int      pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out);
 // 不消费 vm.err。快照在受保护调用之前取，落点之后调用。
 void     pyl_land_recover(VM& vm, Coroutine* entry_co,
                           CallInfo* entry_ci, uint32_t entry_top, uint32_t entry_roots_n,
-                          uint32_t pause_depth0, uint32_t localpin_n0);
+                          uint32_t pause_depth0, uint32_t addr_root_n0);
 bool     exc_is(VM& vm, Value exc, ExcKind kind);       // 异常实例是否属于该内建类别
 bool     pyl_contains(VM& vm, Value item, Value container);  // item in container
 bool     pyl_contains(VM& vm, Value item, Value container, uint32_t dst);  // B 轨
@@ -1988,129 +1986,49 @@ inline void gc_unpin_at(Coroutine* co, uint32_t slot) {
 }
 inline void gc_unpin(VM& vm, uint32_t slot) { gc_unpin_at(vm.co, slot); }
 
-// ============ LocalPin：局部 Value 的自动搬迁根 ============
-// 与 PinGuard 的区别：PinGuard 只保证槽里的值是新的，调用方忘记 .get() 仍会拿到旧拷贝；
-// LocalPin 直接持有“局部变量地址”，GC 根扫描对该地址执行 gc_mark_value，局部量本身随
-// 搬迁更新——调用方不需要也无法忘记重取。单线程 VM：侵入链 + 计数水位，无原子/无锁。
-// 生命周期纪律：LocalPin 必须声明在受保护调用之前，并在其返回后仍存活；只用于栈局部
-// Value（不得指向已出作用域的变量，不得堆分配/拷贝）。
-//
-// 链节点 PinNode 是 POD（平凡析构）：调度循环本体禁非平凡析构局部（错误展开穿越），
-// 用裸 PinNode + pin_node_attach/detach——正常出口显式摘链，展开出口按水位批量摘除。
-struct PinNode {
-  VM* vm; Value* p; PinNode* prev; PinNode* next; bool linked;
+// ============ 地址锚根（Root<Value> 地址锚态底层；原 LocalPin 机制折叠）============
+// Root<Value>(RootLocalTag, vm, local) 直接持有“局部变量地址”，GC 根扫描对该地址执行
+// gc_mark_value，局部量本身随搬迁更新。单线程 VM：侵入链 + 计数水位，无原子/无锁。
+// 链节点 AddrRootNode 是 POD；调度循环用裸 AddrRootNode + addr_root_attach/detach——
+// 正常出口显式摘链，展开出口按水位批量摘除。
+struct AddrRootNode {
+  VM* vm; Value* p; AddrRootNode* prev; AddrRootNode* next; bool linked;
 };
-inline void pin_node_attach(VM& v, PinNode& n, Value& local) {
-  n.vm = &v; n.p = &local; n.prev = nullptr; n.next = v.local_pins; n.linked = true;
+inline void addr_root_attach(VM& v, AddrRootNode& n, Value& local) {
+  n.vm = &v; n.p = &local; n.prev = nullptr; n.next = v.addr_roots; n.linked = true;
   if (n.next) n.next->prev = &n;
-  v.local_pins = &n;
-  v.local_pin_n++;
+  v.addr_roots = &n;
+  v.addr_root_n++;
 }
-inline void pin_node_detach(PinNode& n) {
+inline void addr_root_detach(AddrRootNode& n) {
   if (!n.linked) return;
   if (n.prev) n.prev->next = n.next;
-  else if (n.vm->local_pins == &n) n.vm->local_pins = n.next;
+  else if (n.vm->addr_roots == &n) n.vm->addr_roots = n.next;
   if (n.next) n.next->prev = n.prev;
   n.prev = n.next = nullptr;
   n.p = nullptr;
   n.linked = false;
-  if (n.vm->local_pin_n) n.vm->local_pin_n--;
+  if (n.vm->addr_root_n) n.vm->addr_root_n--;
 }
-struct LocalPin : PinNode {
-  explicit LocalPin(VM& vm_, Value& local) {
-    pin_node_attach(vm_, *this, local);
-  }
-  ~LocalPin() { unlink(); }
-  LocalPin(const LocalPin&) = delete;
-  LocalPin& operator=(const LocalPin&) = delete;
-  void unlink() { pin_node_detach(*this); }
-  [[nodiscard]] Value get() const { return p ? *p : VAL_NONE; }  // 搬迁后的真相
-  operator Value() const { return get(); }
-  void set(Value v) { if (p) *p = v; }
-};
-// 落点水位：入口记 count；落点把被抛弃帧里的 LocalPin/PinNode 批量摘除（不跑析构）。
-inline void pyl_localpin_land(VM& vm, uint32_t mark) {
+// 落点水位：入口记 count；落点把被抛弃帧里的地址锚根批量摘除（不跑析构）。
+inline void pyl_addr_root_land(VM& vm, uint32_t mark) {
 #ifdef PYLUA_APICHECK
-  if (vm.local_pin_n < mark) {
-    fprintf(stderr, "[apicheck] LocalPin 水位倒挂: n=%u < mark=%u\n",
-            vm.local_pin_n, mark);
+  if (vm.addr_root_n < mark) {
+    fprintf(stderr, "[apicheck] Root<Value> 地址锚水位倒挂: n=%u < mark=%u\n",
+            vm.addr_root_n, mark);
     abort();
   }
 #endif
-  while (vm.local_pin_n > mark && vm.local_pins) {
-    PinNode* n = vm.local_pins;
-    vm.local_pins = n->next;
-    if (vm.local_pins) vm.local_pins->prev = nullptr;
+  while (vm.addr_root_n > mark && vm.addr_roots) {
+    AddrRootNode* n = vm.addr_roots;
+    vm.addr_roots = n->next;
+    if (vm.addr_roots) vm.addr_roots->prev = nullptr;
     n->prev = n->next = nullptr;
     n->p = nullptr;
     n->linked = false;
-    vm.local_pin_n--;
+    vm.addr_root_n--;
   }
 }
-// ============ 构造窗守卫============
-// 纪律条文：native/宿主层持有 fresh GC 对象（新建容器/迭代器/调用产物）跨重入调用点（pyl_hash/pyl_eq/pyl_strvalue/pyl_call 族/dict_set…——可跑用户__hash__/__eq__/__str__/__next__）必须用守卫或 pin 挂根；免挂须行内注释
-// `// nopin: 理由`（trav_check.py R5/R6 执法）。
-// 使用域限定：仅 native 层与宿主嵌入层（含 precall/prim_type_call 等被调度循环调用的独立函数）。
-struct PinGuard {
-  VM& vm; Coroutine* co; uint32_t slot;
-  static constexpr uint32_t kNoSlot = mm::kNoSlot;
-  PinGuard(VM& vm_, Value v) : vm(vm_), co(vm_.co), slot(gc_pin(vm_, v)) {}
-  ~PinGuard() { if (slot != kNoSlot) gc_unpin_at(co, slot); }
-  PinGuard(const PinGuard&) = delete;
-  PinGuard& operator=(const PinGuard&) = delete;
-  void check_co() const {
-#ifdef PYLUA_APICHECK
-    if (vm.co != co) {
-      fprintf(stderr, "[apicheck] PinGuard: 协程切换后仍使用原槽 (co=%p cur=%p)\n",
-              (void*)co, (void*)vm.co);
-      abort();
-    }
-#endif
-  }
-  void rebind(Value v) { check_co(); if (slot != kNoSlot) co->roots[slot] = v; }  // 换值不换槽（元素刷新形态）
-  [[nodiscard]] Value get() const { check_co(); return slot != kNoSlot ? co->roots[slot] : VAL_NONE; }  // 搬迁后的真相
-  // 放弃本根：落点已按水位把槽批量作废时，析构不得再对陈旧槽 unpin
-  void dismiss() { slot = kNoSlot; }
-};
-// fresh 容器/对象临时根：T 为 GCObject 派生类型指针（List*/Dict*/Set*/…）
-template <typename T>
-struct Rooted {
-  VM& vm; Coroutine* co; uint32_t slot;
- private:
-  T obj;  // 缓存：仅供本类内部调试读取；唯一真相是槽（get/operator*）
- public:
-  Rooted(VM& vm_, T o) : vm(vm_), co(vm_.co), slot(gc_pin(vm_, o ? v_ptrv(o) : VAL_NONE)), obj(o) {}
-  // 从 Value 建立（允许 VAL_NONE/null 槽：get() 返回 nullptr）
-  Rooted(VM& vm_, Value v) : vm(vm_), co(vm_.co), slot(gc_pin(vm_, v)), obj((T)v_ptr(v)) {}
-  // 跨 pyl_resume/协程切换后仍按创建时的协程槽位解引用与回收（不再读 vm.co）
-  ~Rooted() { gc_unpin_at(co, slot); }
-  Rooted(const Rooted&) = delete;
-  Rooted& operator=(const Rooted&) = delete;
-  // 搬迁 GC：根槽才是真相；每次解引用都从槽重取。obj 缓存已私有化。
-  [[nodiscard]] T get() const { return (T)v_ptr(co->roots[slot]); }
-  operator T() const { return get(); }
-  T operator->() const { return get(); }
-  explicit operator bool() const { return get() != nullptr; }
-  void rebind(T o2) { obj = o2; co->roots[slot] = v_ptrv(o2); }  // 换持（旧值交 GC）
-};
-// 迭代器+当前元素双根（元素 pin 咽喉点化后保留为纵深防御）：next 命中即刷新元素槽。
-// 两个 PinGuard 成员各自缓存构造期协程，跨协程切换不污染新协程根槽；第二个 pin OOM 时
-// 已构造成员自动析构回收根槽（H14）。
-struct IterGuard {
-  VM& vm;
-  PinGuard pit, pelem;
-  IterGuard(VM& vm_, Value src)
-      : vm(vm_), pit(vm_, pyl_getiter(vm_, src)), pelem(vm_, VAL_NONE) {}
-  IterGuard(const IterGuard&) = delete;
-  IterGuard& operator=(const IterGuard&) = delete;
-  bool next(Value* out) {
-    Value iv = pit.get();  // 迭代器可能被搬迁：从根槽重取（创建期协程）
-    if (!pyl_iternext(vm, iv, out)) return false;
-    pelem.rebind(*out);  // 当前元素刷新到创建期协程根槽
-    return true;
-  }
-  void rebind(Value v) { pelem.rebind(v); }
-};
 // StrBuf 的 RAII 守卫：析构确定性释放缓冲（finish() 已清 p，free_buf 幂等），
 // 正常出口与异常展开都无需手工清理链。
 struct SbGuard {
@@ -2307,6 +2225,15 @@ class Root {
     Value v = value();
     return (v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T*>(v_ptr(v)) : nullptr;
   }
+  // 迁移兼容（原 Rooted<T*>）：typed 取址不越出槽重取语义；新代码优先 raw(NoGCGuard)。
+  [[nodiscard]] T* get() const {
+    Value v = value();
+    return (v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T*>(v_ptr(v)) : nullptr;
+  }
+  T* operator->() const { return get(); }
+  operator T*() const { return get(); }
+  explicit operator bool() const { return get() != nullptr; }
+  void rebind(T* o) { set(o); }
 
  private:
   template <class U>
@@ -2316,22 +2243,110 @@ class Root {
   uint32_t idx_;
 };
 
+struct RootLocalTag {};
+// Root<Value>：统一未定型 Value 根（替代原 PinGuard/LocalPin 两个类型）。
+//   根槽态：Root(VM&, Value) —— 槽内真相，get() 触发搬迁更新；
+//   地址锚态：Root(VM&, RootLocalTag, Value& local) —— GC 直接写回局部变量（原 LocalPin 语义）。
+template <>
+class Root<Value> {
+ public:
+  Root(VM& vm, Value v) : vm_(&vm), co_(vm.co), idx_(gc_pin(vm, v)), anchored_(false) {}
+  Root(RootLocalTag, VM& vm, Value& local)
+      : vm_(&vm), co_(nullptr), idx_(0xFFFFFFFFu), anchored_(true) {
+    addr_root_attach(vm, node_, local);
+  }
+  ~Root() {
+    if (anchored_) addr_root_detach(node_);
+    else if (co_ && idx_ != 0xFFFFFFFFu) gc_unpin_at(co_, idx_);
+  }
+  Root(const Root&) = delete;
+  Root& operator=(const Root&) = delete;
+  void check_co() const {
+#ifdef PYLUA_APICHECK
+    if (!anchored_ && vm_ && co_ && vm_->co != co_) {
+      fprintf(stderr, "[apicheck] Root<Value>: 协程切换后仍使用原槽 (co=%p cur=%p)\n",
+              (void*)co_, (void*)vm_->co);
+      abort();
+    }
+#endif
+  }
+  [[nodiscard]] Value get() const {
+    if (anchored_) return node_.p ? *node_.p : VAL_NONE;
+    check_co();
+    return (co_ && idx_ != 0xFFFFFFFFu) ? co_->roots[idx_] : VAL_NONE;
+  }
+  operator Value() const { return get(); }
+  [[nodiscard]] Value value() const { return get(); }
+  void set(Value v) {
+    if (anchored_) {
+      if (node_.p) *node_.p = v;
+      return;
+    }
+    check_co();
+    if (idx_ == 0xFFFFFFFFu) {
+      if (v == VAL_NONE) return;
+      if (vm_) {
+        co_ = vm_->co;
+        idx_ = gc_pin(*vm_, v);
+      }
+    } else {
+      co_->roots[idx_] = v;
+    }
+  }
+  void rebind(Value v) { set(v); }
+  // 放弃本根：落点已按水位把槽批量作废时，析构不得再对陈旧槽 unpin。
+  void dismiss() {
+    if (anchored_) {
+      addr_root_detach(node_);
+      anchored_ = false;
+    } else {
+      idx_ = 0xFFFFFFFFu;
+    }
+  }
+
+ private:
+  VM* vm_;
+  Coroutine* co_;
+  uint32_t idx_;
+  bool anchored_;
+  AddrRootNode node_;
+};
+
 // Handle<T>：Root 的只读索引视图；只能由 Root<T> 构造（绑定创建时协程槽）。
 // 支持空句柄（co_=nullptr，value()=VAL_NONE）用于可选参数（如 native 的 kw）：
 // operator bool 以“槽内是否为对象指针”判定；raw 对空/非指针返回 nullptr。
+// 收紧：不提供 operator->()；取裸指针一律 raw(NoGCGuard)（APICHECK 校验协程归属）。
+// 归属校验字段严格包在 PYLUA_APICHECK 下，Release 保持 co_+idx_ 轻量视图。
 template <class T>
 class Handle {
  public:
-  Handle() : co_(nullptr), idx_(0xFFFFFFFFu) {}
-  Handle(const Root<T>& r) : co_(r.co_), idx_(r.idx_) {}
-  Handle(const Rooted<T*>& r) : co_(r.co), idx_(r.slot) {}
+  Handle() : co_(nullptr), idx_(0xFFFFFFFFu)
+#ifdef PYLUA_APICHECK
+            , vm_(nullptr)
+#endif
+  {}
+  Handle(const Root<T>& r) : co_(r.co_), idx_(r.idx_)
+#ifdef PYLUA_APICHECK
+            , vm_(r.vm_)
+#endif
+  {}
   Handle(const Handle&) = default;
   Handle& operator=(const Handle&) = default;
 
   Handle(T*) = delete;
   Handle& operator=(T*) = delete;
 
+  void check_co() const {
+#ifdef PYLUA_APICHECK
+    if (vm_ && co_ && vm_->co != co_) {
+      fprintf(stderr, "[apicheck] Handle: 协程切换后仍使用原槽 (co=%p cur=%p)\n",
+              (void*)co_, (void*)vm_->co);
+      abort();
+    }
+#endif
+  }
   [[nodiscard]] Value value() const {
+    check_co();
     return (co_ && idx_ != 0xFFFFFFFFu) ? co_->roots[idx_] : VAL_NONE;
   }
   [[nodiscard]] explicit operator bool() const {
@@ -2343,15 +2358,24 @@ class Handle {
     Value v = value();
     return (v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T*>(v_ptr(v)) : nullptr;
   }
-  // 便捷读访问：每次 -> 都从根槽重取最新地址（不持有跨语句裸指针；只用于即刻成员访问）。
-  [[nodiscard]] T* operator->() const noexcept {
-    Value v = value();
-    return (v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T*>(v_ptr(v)) : nullptr;
+  // 收紧的成员访问代理：operator-> 不再返回可直接落盘的裸 T*（裸指针只能走 raw(NoGCGuard)），
+  // 仅允许单次完整表达式内的即时成员访问；每次 -> 仍从根槽重取最新地址并校验协程归属。
+  struct Arrow {
+    T* p;
+    [[nodiscard]] T* operator->() const noexcept { return p; }
+  };
+  [[nodiscard]] Arrow operator->() const {
+    check_co();
+    Value v = (co_ && idx_ != 0xFFFFFFFFu) ? co_->roots[idx_] : VAL_NONE;
+    return Arrow{(v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T*>(v_ptr(v)) : nullptr};
   }
 
  private:
   Coroutine* co_;
   uint32_t idx_;
+#ifdef PYLUA_APICHECK
+  VM* vm_;
+#endif
 };
 
 template <class T>
@@ -2376,10 +2400,22 @@ template <class T>
 inline Handle<T> root_arg(VM&, const Root<T>& r) {
   return r.handle();
 }
-template <class U>
-inline Handle<U> root_arg(VM&, const Rooted<U*>& r) {
-  return Handle<U>(r);
-}
+// 迭代器+当前元素双根（元素 pin 咽喉点化后保留为纵深防御）：next 命中即刷新元素槽。
+struct IterGuard {
+  VM& vm;
+  Root<Value> pit, pelem;
+  IterGuard(VM& vm_, Value src)
+      : vm(vm_), pit(vm_, pyl_getiter(vm_, src)), pelem(vm_, VAL_NONE) {}
+  IterGuard(const IterGuard&) = delete;
+  IterGuard& operator=(const IterGuard&) = delete;
+  bool next(Value* out) {
+    Value iv = pit.get();  // 迭代器可能被搬迁：从根槽重取（创建期协程）
+    if (!pyl_iternext(vm, iv, out)) return false;
+    pelem.rebind(*out);  // 当前元素刷新到创建期协程根槽
+    return true;
+  }
+  void rebind(Value v) { pelem.rebind(v); }
+};
 // ============ 禁 GC 守卫 ============
 // 构造把禁 GC 计数加一；析构把计数恢复成构造时的值（覆盖窗口内脚本不配对的
 // gc.disable()/enable()）。纯 RAII，异常展开自动恢复。

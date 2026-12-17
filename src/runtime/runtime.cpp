@@ -216,13 +216,13 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   // sep/end 在 C 层经 sb.put/codec_encode 消费之前可能仅存 C 局部
   Str* sep = pyl_str_new(vm, " ", 1, true);
   Str* end = pyl_str_new(vm, "\n", 1, true);
-  Rooted<Str*> rsep(vm, sep);
-  Rooted<Str*> rend(vm, end);
+  Root<Str> rsep(vm, sep);
+  Root<Str> rend(vm, end);
   FILE* out = vm.out;
   File* outf = nullptr;
-  PinGuard poutf(vm, VAL_NONE);  // 跨 pyl_strvalue(__str__) 保活 outf
+  Root<Value> poutf(vm, VAL_NONE);  // 跨 pyl_strvalue(__str__) 保活 outf
   // H-11：多次 kw 查询前钉住字典并在每次查询时从根槽重取（generic 键 __hash__/__eq__ 可重入搬迁）。
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   bool flush = false;
   if (KW()) {
@@ -255,7 +255,7 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     }
     if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "flush"), &v)) flush = pyl_truthy(vm, v);
     for (uint32_t i = 0; i < KW()->esize; i++) {
-      Dict* kwc = KW().operator->();
+      Dict* kwc = KW().raw(NoGCGuard(vm));
       Value kk = kwc->entries[i].k;
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
@@ -418,9 +418,9 @@ static bool is_union_value(VM& vm, Value v) {
 static bool cls_check_rec(VM& vm, Value x, Value cls, bool sub_mode, int depth) {
   if (depth > 20)  // CPython 深层嵌套元组走 RecursionError；20 层远超真实用法
     pyl_error(vm, EXC_RUNTIME, "maximum recursion depth exceeded");
-  LocalPin lpx(vm, x);
+  Root<Value> lpx(RootLocalTag{}, vm, x);
   if (v_is_ptr(cls) && v_ptr(cls)->tt == T_TUPLE) {
-    PinGuard pg(vm, cls);
+    Root<Value> pg(vm, cls);
     for (uint32_t i = 0; ; i++) {
       Tuple* tp = (Tuple*)v_ptr(pg.get());
       if (i >= tp->len) break;
@@ -430,11 +430,11 @@ static bool cls_check_rec(VM& vm, Value x, Value cls, bool sub_mode, int depth) 
     return false;
   }
   if (is_union_value(vm, cls)) {
-    PinGuard pg(vm, cls);
+    Root<Value> pg(vm, cls);
     Value av;
     if (pyl_trygetattr(vm, cls, pyl_str_c(vm, "__args__"), &av) && v_is_ptr(av) &&
         v_ptr(av)->tt == T_TUPLE) {
-      PinGuard pa(vm, av);
+      Root<Value> pa(vm, av);
       for (uint32_t i = 0; ; i++) {
         Tuple* tp = (Tuple*)v_ptr(pa.get());
         if (i >= tp->len) break;
@@ -589,7 +589,7 @@ static Value aio_poll_take(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   NARGC(nargs, 1);
   int64_t t;
   if (!v_as_int64(vm, vm.co->stack[ab], &t)) pyl_error(vm, EXC_TYPE, "timeout must be int");
-  Rooted<List*> out(vm, pyl_new_list(vm));  // 先跑就绪回调（可重入 GC），容器须挂根
+  Root<List> out(vm, pyl_new_list(vm));  // 先跑就绪回调（可重入 GC），容器须挂根
   pyl_aio_poll_take(vm, (int)t, ::pyl::root_arg<List>(vm, out));
   return v_ptrv(out);
 }
@@ -750,15 +750,15 @@ static Value mn_match_rest(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) 
       !(v_is_ptr(ARG(1)) && v_ptr(ARG(1))->tt == T_LIST))
     pyl_error(vm, EXC_TYPE, "__match_rest expects (dict, list)");
   Value exv = ARG(1);
-  LocalPin lpd(vm, dv);   // 源 dict/排除表跨 pyl_eq 重入：每轮从更新后的局部重取
-  LocalPin lpe(vm, exv);
-  Rooted<Dict*> out(vm, pyl_new_dict(vm));  // 构造窗：pyl_eq 实例键重入
+  Root<Value> lpd(RootLocalTag{}, vm, dv);   // 源 dict/排除表跨 pyl_eq 重入：每轮从更新后的局部重取
+  Root<Value> lpe(RootLocalTag{}, vm, exv);
+  Root<Dict> out(vm, pyl_new_dict(vm));  // 构造窗：pyl_eq 实例键重入
   for (uint32_t i = 0; i < ((Dict*)v_ptr(dv))->esize; i++) {  // nogc: 逐元素比较，只取布尔结果
     Dict* d = (Dict*)v_ptr(dv);
     if (d->entries[i].k == VAL_UNDEF) continue;
     Value k = d->entries[i].k, v = d->entries[i].v;
-    LocalPin pk(vm, k);
-    LocalPin pv(vm, v);
+    Root<Value> pk(RootLocalTag{}, vm, k);
+    Root<Value> pv(RootLocalTag{}, vm, v);
     bool skip = false;
     for (uint32_t j = 0; j < ((List*)v_ptr(exv))->size; j++) {  // nogc: 逐元素比较，只取布尔结果
       List* ex = (List*)v_ptr(exv);
@@ -896,7 +896,7 @@ static Value n_object_getstate(VM& vm, uint32_t args_base, int nargs, Handle<Dic
     slots[n] = s->slot;
     n++;
   }
-  Rooted<Dict*> d(vm, pyl_new_dict(vm));
+  Root<Dict> d(vm, pyl_new_dict(vm));
   for (uint32_t i = n; i > 0; i--) {
     Value sv = ARG(0);  // 每次分配后按栈槽重取实例
     Instance* cur = (Instance*)v_ptr(sv);
@@ -1031,7 +1031,7 @@ static Value n_divmod(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   // 分离求值：第一次 pyl_arith 的产物可能是自定义 __floordiv__ 新建对象，第二次 __mod__
   // 重入用户代码触发 GC 时它没有任何根——先算商并钉住，再算余数。
   Value q = pyl_arith(vm, OP_IDIV, ARG(0), ARG(1));
-  PinGuard pq(vm, q);
+  Root<Value> pq(vm, q);
   Value m = pyl_arith(vm, OP_MOD, ARG(0), ARG(1));
   Value r[2] = {pq.get(), m};  // __mod__ 里的 GC 可能搬迁已算好的商
   return v_ptrv(pyl_new_tuple(vm, r, 2));
@@ -1168,22 +1168,22 @@ static bool round_ndigits_i64(VM& vm, Value ndv, int64_t* out, bool* overflow) {
 }
 static Value n_round(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   NARGC(nargs, 1);
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   Value x = ARG(0);
   Value ndv = nargs >= 2 ? ARG(1) : VAL_NONE;
-  // kw 查询（generic kw 的 __hash__/__eq__）可重入搬迁：局部参数由 LocalPin 自动更新（H24）。
-  LocalPin lpx(vm, x), lpnd(vm, ndv);
+  // kw 查询（generic kw 的 __hash__/__eq__）可重入搬迁：局部参数由 Root<Value> 自动更新（H24）。
+  Root<Value> lpx(RootLocalTag{}, vm, x), lpnd(RootLocalTag{}, vm, ndv);
   if (KW()) {
     Value ndkw = VAL_UNDEF;
-    LocalPin lpndkw(vm, ndkw);
+    Root<Value> lpndkw(RootLocalTag{}, vm, ndkw);
     Str* ndkey = pyl_str_c(vm, "ndigits");
     if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), ndkey, &ndkw)) {
       if (nargs >= 2) pyl_error(vm, EXC_TYPE, "round() got multiple values for argument 'ndigits'");
       ndv = ndkw;
     }
     for (uint32_t i = 0; i < KW()->esize; i++) {
-      Dict* kwc = KW().operator->();
+      Dict* kwc = KW().raw(NoGCGuard(vm));
       Value kk = kwc->entries[i].k;
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
@@ -1474,7 +1474,7 @@ static Value nat_make(VM& vm, uint8_t kind, uint8_t strict, Value fn, Value sent
   return v_ptrv(it);
 }
 
-// 单步推进。self 由调用方（pyl_iternext）PinGuard 钉住
+// 单步推进。self 由调用方（pyl_iternext）Root<Value> 钉住
 bool natiter_next(VM& vm, Value self, Value* out) {
   // 搬迁：self 本体可搬。it/its 是 C++ 裸指针，pyl_iternext/pyl_pcall/pyl_truthy/pyl_eq
   // 都是 GC 点——每轮回根槽重取（its 是变长内联数组，偏移随对象地址走，必须 ni_its(活体)）。
@@ -1683,10 +1683,10 @@ static uint8_t wkind_of_pk(uint8_t pk) {
          : pk == PK_CLASSMETHOD ? (uint8_t)W_CLASSMETHOD : (uint8_t)W_STATICMETHOD;
 }
 // 载荷填充（构造与子类 __init__ 共用）：gc_alloc 不清零——四槽逐一写全。
-// wv 是 Wrapper 的 Value 槽：LocalPin 跟随搬迁，裸 Wrapper* w 在重入点（pyl_str_c 可分配、
+// wv 是 Wrapper 的 Value 槽：Root<Value> 跟随搬迁，裸 Wrapper* w 在重入点（pyl_str_c 可分配、
 // pyl_trygetattr 跑描述符/用户代码）之后一律是 from-space 旧地址，必须从 wv 重取。
 static void descr_fill(VM& vm, Value& wv, uint32_t args_base, int nargs, Handle<Dict> kw, uint8_t pk) {
-  LocalPin pw(vm, wv);
+  Root<Value> pw(RootLocalTag{}, vm, wv);
   Wrapper* w = (Wrapper*)v_ptr(wv);
   w->a = VAL_NONE; w->b = VAL_NONE; w->c = VAL_NONE; w->d = VAL_NONE;
   if (pk == PK_PROPERTY) {
@@ -1700,7 +1700,7 @@ static void descr_fill(VM& vm, Value& wv, uint32_t args_base, int nargs, Handle<
       const struct { const char* name; int pos; } KS[] = {
           {"fget", 0}, {"fset", 1}, {"fdel", 2}, {"doc", 3}};
       for (uint32_t i = 0;; i++) {  // 每轮按现态取（上一轮 pyl_str_c 可能已搬迁）
-        Dict* kwc = kw.operator->();
+        Dict* kwc = kw.raw(NoGCGuard(vm));
         if (!kwc || i >= kwc->esize) break;
         if (kwc->entries[i].k == VAL_UNDEF) continue;
         Value k = kwc->entries[i].k;
@@ -1711,7 +1711,7 @@ static void descr_fill(VM& vm, Value& wv, uint32_t args_base, int nargs, Handle<
           if (!str_eq((Str*)v_ptr(k), pyl_str_c(vm, e.name))) continue;
           if (e.pos < nargs)  // 位置+关键字同槽：CPython multiple-values 同型
             pyl_error(vm, EXC_TYPE, "property() got multiple values for argument '%s'", e.name);
-          kwc = kw.operator->();
+          kwc = kw.raw(NoGCGuard(vm));
           Value v = kwc->entries[i].v;  // pyl_str_c 之后取现态（旧拷贝可能指向 from-space）
           w = (Wrapper*)v_ptr(wv);
           Value* slot = e.pos == 0 ? &w->a : e.pos == 1 ? &w->b : e.pos == 2 ? &w->c : &w->d;
@@ -2273,16 +2273,16 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dic
   Value name_v = ARG(0);
   Value bases_v = ARG(1);
   Value dict_v = ARG(2);
-  LocalPin lp_name(vm, name_v), lp_bases(vm, bases_v), lp_dict(vm, dict_v);
-  LocalPin lp_called(vm, called_as);
+  Root<Value> lp_name(RootLocalTag{}, vm, name_v), lp_bases(RootLocalTag{}, vm, bases_v), lp_dict(RootLocalTag{}, vm, dict_v);
+  Root<Value> lp_called(RootLocalTag{}, vm, called_as);
   // 第 3/4 个实参（__qualname__ / 类关键字 dict）也入口捕获：后续钩子可重入，不再读栈槽
   Value arg3_v = nargs >= 4 ? ARG(3) : VAL_NONE;
   Value arg4_v = nargs >= 5 ? ARG(4) : VAL_NONE;
-  LocalPin lp_arg3(vm, arg3_v), lp_arg4(vm, arg4_v);
+  Root<Value> lp_arg3(RootLocalTag{}, vm, arg3_v), lp_arg4(RootLocalTag{}, vm, arg4_v);
   auto B = [&]() -> Tuple* { return (Tuple*)v_ptr(bases_v); };
   auto D = [&]() -> Dict* { return (Dict*)v_ptr(dict_v); };
-  Value kw_v = kw.value();  // 入口捕获：后续基类钩子可重入搬迁，LocalPin 自动更新
-  LocalPin lpk_kw(vm, kw_v);
+  Value kw_v = kw.value();  // 入口捕获：后续基类钩子可重入搬迁，Root<Value> 自动更新
+  Root<Value> lpk_kw(RootLocalTag{}, vm, kw_v);
   // Type::dict 硬不变式：类字典必须是非 generic（纯 str 键）。type(name, bases, ns) 的 ns 可含
   // 非 str 键 / 需备注哈希的键 → generic；类字典 MRO 遍历（type_find_attr）里的键 __eq__ 因此可
   // 回跑脚本、触发搬迁 GC，而全 VM 的属性查找/IC 回填都按"类字典查找不重入"设计。入口一次性
@@ -2290,7 +2290,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dic
   if (D()->generic) {
     Dict* src = D();
     Value clean_v = v_ptrv(pyl_new_dict(vm));
-    LocalPin lp_clean(vm, clean_v);
+    Root<Value> lp_clean(RootLocalTag{}, vm, clean_v);
     for (uint32_t i = src->head; i < src->esize; i++) {
       Entry& e = src->entries[i];
       if (!v_is_ptr(e.k) || v_ptr(e.k)->tt != T_STR) continue;
@@ -2300,10 +2300,10 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dic
   }
   // ① __mro_entries__
   Value orig_bases_v = VAL_NONE;
-  LocalPin lp_orig(vm, orig_bases_v);
+  Root<Value> lp_orig(RootLocalTag{}, vm, orig_bases_v);
   {
-    Value bv = bases_v;  // 原始 bases 独立根：每次 hook 调用后由 LocalPin 更新
-    LocalPin lpbv(vm, bv);
+    Value bv = bases_v;  // 原始 bases 独立根：每次 hook 调用后由 Root<Value> 更新
+    Root<Value> lpbv(RootLocalTag{}, vm, bv);
     bool needed = false;
     for (uint32_t i = 0; i < B()->len && !needed; i++) {
       needed = base_mro_entries(vm, B()->items[i]) != VAL_UNDEF;
@@ -2360,21 +2360,21 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dic
     return v_is_ptr(hv) ? (Dict*)v_ptr(hv) : nullptr;
   };
   Value meta_factory = VAL_UNDEF;  // 显式 metaclass= 不是类对象（类工厂）：建类 = 调用它
-  LocalPin lp_mf(vm, meta_factory);  // 工厂对象可能只存 C 局部（kwds 被用户键改写后失去引用）
+  Root<Value> lp_mf(RootLocalTag{}, vm, meta_factory);  // 工厂对象可能只存 C 局部（kwds 被用户键改写后失去引用）
   Value pending_initf = VAL_UNDEF;  // 元类只覆盖 __init__：默认造类路径末尾补调（见分派块）
-  LocalPin lp_pending(vm, pending_initf);
+  Root<Value> lp_pending(RootLocalTag{}, vm, pending_initf);
   {
     // 元类候选表：原 std::vector<Value> cands 跨 8 处 pyl_error（class C(1): pass 每次必泄）
     ScratchMem candm;
     Value* cands = (Value*)candm.get(vm, ((size_t)B()->len + 3) * sizeof(Value));
     uint32_t ncands = 0;
     Value nonclass = VAL_UNDEF;
-    LocalPin lp_nonclass(vm, nonclass);  // 错误文案用；基类检查中的 dict_get_str 可重入
+    Root<Value> lp_nonclass(RootLocalTag{}, vm, nonclass);  // 错误文案用；基类检查中的 dict_get_str 可重入
     bool any_conflict = false;
     uint8_t layout = 0xFF;  // 类基类带来的内建布局（已带载荷的脚本类照搬；内建类型取其种类）
     for (uint32_t i = 0; i < B()->len; i++) {
       Value bi = B()->items[i];
-      LocalPin lp_bi(vm, bi);  // 基类检查里的 dict_get_str 可重入：后续 pyl_type_of/error 用当前地址
+      Root<Value> lp_bi(RootLocalTag{}, vm, bi);  // 基类检查里的 dict_get_str 可重入：后续 pyl_type_of/error 用当前地址
       bool is_cls = v_is_ptr(bi) && v_ptr(bi)->tt == T_TYPE;
       if (is_cls) {
         Type* b = (Type*)v_ptr(bi);
@@ -2428,9 +2428,9 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dic
     // 显式 metaclass=：从类关键字参数里读出，作为候选参与判定。它是类对象才进候选表；不是类（可调用对象=类工厂）留给元类调用阶段
     Value kwds0_v = kw_v;
     if (!v_is_ptr(kwds0_v) && v_is_ptr(arg4_v) && v_ptr(arg4_v)->tt == T_DICT) kwds0_v = arg4_v;
-    LocalPin lpk0(vm, kwds0_v);  // 源字典跨键 __hash__/__eq__ 重入：每轮重取
+    Root<Value> lpk0(RootLocalTag{}, vm, kwds0_v);  // 源字典跨键 __hash__/__eq__ 重入：每轮重取
     Value mk = VAL_UNDEF;
-    LocalPin lp_mk(vm, mk);  // 元类候选跨 kwds 副本的键 __hash__/__eq__ 重入
+    Root<Value> lp_mk(RootLocalTag{}, vm, mk);  // 元类候选跨 kwds 副本的键 __hash__/__eq__ 重入
     bool has_meta_kw = v_is_ptr(kwds0_v) &&
                        dict_get_str(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(kwds0_v)), pyl_str_c(vm, "metaclass"), &mk);
     if (has_meta_kw) {
@@ -2440,15 +2440,15 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dic
     // hook_kwds：转交给钩子的类关键字参数 = 原字典去掉 metaclass=（CPython：元类的 __new__/__init__与 __init_subclass__ 都收不到 metaclass 本身）。原字典是用户可见的实参对象，不就地改——建副本。副本挂槽（跨钩子调用重取）；没有 metaclass= 时直接用原字典
     scope.set(hook_slot, kwds0_v);
     if (has_meta_kw) {
-      Rooted<Dict*> rcopy(vm, pyl_new_dict(vm));
+      Root<Dict> rcopy(vm, pyl_new_dict(vm));
       for (uint32_t i = 0; i < ((Dict*)v_ptr(kwds0_v))->esize; i++) {
         Dict* src = (Dict*)v_ptr(kwds0_v);  // 每轮重取：自定义键的 __hash__/__eq__ 可清空/改写源字典
         // 经 __create_class__ 第 5 参传入的字典可带自定义键
         if (!src->entries) break;
         if (src->entries[i].k == VAL_UNDEF) continue;
         Value k = src->entries[i].k, vv = src->entries[i].v;
-        PinGuard pk(vm, k);
-        PinGuard pv(vm, vv);
+        Root<Value> pk(vm, k);
+        Root<Value> pv(vm, vv);
         dict_set(vm, ::pyl::root_arg(vm, rcopy.get()), k, vv);
       }
       dict_del_str(vm, ::pyl::root_arg(vm, rcopy.get()), pyl_str_c(vm, "metaclass"));
@@ -2490,7 +2490,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dic
   if (dispatch && meta && meta != vm.prim_types[PK_TYPE]) {
     Type* tp = vm.prim_types[PK_TYPE];
     Value newf = VAL_UNDEF, initf = VAL_UNDEF;
-    LocalPin lp_newf(vm, newf), lp_initf(vm, initf);  // 首个钩子调用后仍要用/补调
+    Root<Value> lp_newf(RootLocalTag{}, vm, newf), lp_initf(RootLocalTag{}, vm, initf);  // 首个钩子调用后仍要用/补调
     for (const char* dn : {"__new__", "__init__"}) {
       Str* kd = pyl_str_c(vm, dn);
       for (uint32_t i = 0; i < meta->nmro; i++) {
@@ -2515,7 +2515,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dic
       // 实参 (meta, name, bases, ns) 压在 VM 栈上——跨钩子调用期间栈槽即根
       Value cargs[4] = {v_ptrv(meta), v_ptrv(name), bases_v, dict_v};
       Value cls = pyl_call_kw(vm, newf, cargs, 4, ::pyl::root_arg(vm, hook_kwds_now()));
-      LocalPin lp_cls(vm, cls);  // __init__ 调用后返回值仍要交给调用方
+      Root<Value> lp_cls(RootLocalTag{}, vm, cls);  // __init__ 调用后返回值仍要交给调用方
       scope.pin(cls);  // __init__ 调用期间保活
       if (initf != VAL_UNDEF) {
         Value iargs[4] = {cls, v_ptrv(name), bases_v, dict_v};
@@ -2685,7 +2685,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dic
   // 限定名槽位（__qualname__）：class 语句经第 4 参传入（编译期算出的 Outer.<locals>.C）
   {
     Value q = arg3_v;
-    LocalPin lpq(vm, q);  // __qualname__ 从字典取走后只存 C 局部，跨 dict_del 重入须保活
+    Root<Value> lpq(RootLocalTag{}, vm, q);  // __qualname__ 从字典取走后只存 C 局部，跨 dict_del 重入须保活
     if (!(v_is_ptr(q) && v_ptr(q)->tt == T_STR)) {
       q = VAL_UNDEF;
       Value qd;
@@ -2710,7 +2710,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dic
   //    只扫本类字典（继承来的不补调）；回调可任意分配/改类字典——先快照名字并把值挂根。
   {
     Str* ksn = pyl_str_c(vm, "__set_name__");
-    PinGuard pcd(vm, v_ptrv(D()));  // 类字典可搬：快照期间每次按根槽重取
+    Root<Value> pcd(vm, v_ptrv(D()));  // 类字典可搬：快照期间每次按根槽重取
     // H-40：名字（类字典键）也在回调可删键后被 GC 回收/复用，必须与值一样挂根槽。
     std::vector<RootScope::Slot> nslots;
     std::vector<RootScope::Slot> vslots;
@@ -2729,7 +2729,7 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dic
       Value val = scope.get(vslots[i]);  // 值可搬：按根槽取现地址
       Value fn = pyl_lookup_special(vm, val, ksn);
       if (fn == VAL_UNDEF) continue;  // 快照后被改掉（防御）
-      PinGuard pf(vm, fn);
+      Root<Value> pf(vm, fn);
       Value nm = scope.get(nslots[i]);
       Value args[2] = {v_ptrv(t), nm};  // __set_name__(owner, name)；self 已由 special lookup 绑定
       pyl_call(vm, pf.get(), args, 2);  // 异常原样上抛（CPython 3.12 前口径）
@@ -2744,19 +2744,19 @@ static Value create_class_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dic
       kwds_v = arg4_v;
       from_stmt = true;
     }
-    LocalPin lpk(vm, kwds_v);  // 源字典跨键 __hash__/__eq__ 重入：每轮重取
+    Root<Value> lpk(RootLocalTag{}, vm, kwds_v);  // 源字典跨键 __hash__/__eq__ 重入：每轮重取
     if (v_is_ptr(kwds_v) && from_stmt) {
       // 类语句形态：建一份不含 metaclass 的副本（原字典是用户可见的实参对象，不就地改）
       Value mk;
       if (dict_get_str(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(kwds_v)), pyl_str_c(vm, "metaclass"), &mk)) {
-        Rooted<Dict*> rcopy(vm, pyl_new_dict(vm));
+        Root<Dict> rcopy(vm, pyl_new_dict(vm));
         for (uint32_t i = 0; i < ((Dict*)v_ptr(kwds_v))->esize; i++) {
           Dict* src = (Dict*)v_ptr(kwds_v);  // 同 hook_kwds 拷贝：自定义键的 __hash__/__eq__ 可清空/改写源字典
           if (!src->entries) break;
           if (src->entries[i].k == VAL_UNDEF) continue;
           Value k = src->entries[i].k, vv = src->entries[i].v;
-          PinGuard pk(vm, k);
-          PinGuard pv(vm, vv);
+          Root<Value> pk(vm, k);
+          Root<Value> pv(vm, vv);
           dict_set(vm, ::pyl::root_arg(vm, rcopy.get()), k, vv);
         }
         dict_del_str(vm, ::pyl::root_arg(vm, rcopy.get()), pyl_str_c(vm, "metaclass"));
@@ -2805,7 +2805,7 @@ static Value n_extend(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   }
   // it/out 仅 C 局部持有，跨 pyl_iternext 重入（__next__ 内的 gc_check）——IterGuard双根（next 刷新元素槽）。
   Value lv = ARG(0);
-  LocalPin lpl(vm, lv);
+  Root<Value> lpl(RootLocalTag{}, vm, lv);
   IterGuard ig(vm, ARG(1));
   Value out;
   while (true) {
@@ -2818,7 +2818,7 @@ static Value n_merge(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NARGC(nargs, 2);
   // mappingproxy（类 __dict__ 视图）可作 ** 展开源：按底层字典（CPython 的 ** 收任意映射）
   Value dst_v = ARG(0);
-  LocalPin lpd(vm, dst_v);  // 目标/源都可能被键 __hash__ 重入搬迁：每轮重取
+  Root<Value> lpd(RootLocalTag{}, vm, dst_v);  // 目标/源都可能被键 __hash__ 重入搬迁：每轮重取
   Value src_v = ARG(1);
   if (v_is_ptr(src_v) && v_ptr(src_v)->tt == T_MAPPINGPROXY)
     src_v = v_ptrv(((MappingProxy*)v_ptr(src_v))->d);
@@ -2826,14 +2826,14 @@ static Value n_merge(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (!(v_is_ptr(dst_v) && v_ptr(dst_v)->tt == T_DICT) ||
       !(v_is_ptr(src_v) && v_ptr(src_v)->tt == T_DICT))
     pyl_error(vm, EXC_TYPE, "__merge expects dicts");
-  LocalPin lps(vm, src_v);
+  Root<Value> lps(RootLocalTag{}, vm, src_v);
   for (uint32_t i = 0; i < ((Dict*)v_ptr(src_v))->esize; i++) {
     Dict* src = (Dict*)v_ptr(src_v);
     if (src->entries[i].k == VAL_UNDEF) continue;
     // 键、值先按位拷出并钉住：dict_set 跑键的 __hash__ / __eq__ 期间，源字典里的这个条目可能被用户代码删掉（同 m_dict_update）
     Value k = src->entries[i].k, v = src->entries[i].v;
-    PinGuard pk(vm, k);
-    PinGuard pv(vm, v);
+    Root<Value> pk(vm, k);
+    Root<Value> pv(vm, v);
     dict_set(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(dst_v)), k, v);
   }
   return VAL_NONE;
@@ -2843,7 +2843,7 @@ static Value n_unpack(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   int64_t n;
   if (!v_as_int64(vm, ARG(1), &n) || n < 0 || n > 255)
     pyl_error(vm, EXC_TYPE, "invalid unpack count");
-  Rooted<List*> l(vm, pyl_new_list(vm));  // 构造窗：迭代源可为生成器/实例
+  Root<List> l(vm, pyl_new_list(vm));  // 构造窗：迭代源可为生成器/实例
   IterGuard ig(vm, ARG(0));
   Value out;
   while (true) {
@@ -2865,7 +2865,7 @@ static Value n_unpack_ex(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (!v_as_int64(vm, ARG(1), &before) || !v_as_int64(vm, ARG(2), &after) ||
       before < 0 || after < 0 || before > 255 || after > 255 || before + after > 255)
     pyl_error(vm, EXC_TYPE, "invalid unpack counts");
-  Rooted<List*> l(vm, pyl_new_list(vm));  // 构造窗：迭代源可为生成器/实例
+  Root<List> l(vm, pyl_new_list(vm));  // 构造窗：迭代源可为生成器/实例
   IterGuard ig(vm, ARG(0));
   Value out;
   while (true) {
@@ -2894,7 +2894,7 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) 
   RootScope scope(vm);
   // 相对名新建产物无根——跨 pyl_import_module 的脚本执行保活
   Value rnamev = v_ptrv(pyl_resolve_import(vm, (Str*)v_ptr(ARG(0))));
-  LocalPin lp_rname(vm, rnamev);
+  Root<Value> lp_rname(RootLocalTag{}, vm, rnamev);
   Module* m = pyl_import_module(vm, (Str*)v_ptr(rnamev));
   CallInfo* ci = vm.co->ci;
   if (!ci || !ci->func || !v_is_ptr(*ci->func) || v_ptr(*ci->func)->tt != T_FUNCTION)
@@ -2903,7 +2903,7 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) 
   if (fn->nupvals < 1) return VAL_NONE;
   Value envv = *fn->upvals[0]->slot;
   if (!(v_is_ptr(envv) && v_ptr(envv)->tt == T_DICT)) return VAL_NONE;
-  LocalPin lpenv(vm, envv);  // __all__ 迭代/pyl_getattr/dict_set 可重入搬迁：env 随槽更新
+  Root<Value> lpenv(RootLocalTag{}, vm, envv);  // __all__ 迭代/pyl_getattr/dict_set 可重入搬迁：env 随槽更新
   Dict* src = m->globals;
   scope.pin(v_ptrv(m));
   Value allv;
@@ -2919,7 +2919,7 @@ static Value n_import_star(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) 
         pyl_error(vm, EXC_TYPE, "Item in %s.__all__ must be str, not %s",
                   m->name ? m->name->data : "module", pyl_type_name(vm, item));
       Str* k = (Str*)v_ptr(item);
-      PinGuard pk(vm, item);
+      Root<Value> pk(vm, item);
       Value vv = pyl_getattr(vm, v_ptrv(m), k);
       dict_set_str(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(envv)), k, vv);  // 迭代/getattr 后 env 必须重取
     }
@@ -2995,10 +2995,10 @@ static Value n_delglobal(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 // ---------------- 迭代类内置 ----
 static Value n_sorted(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   NARGC(nargs, 1);
-  Rooted<List*> l(vm, pyl_new_list(vm));  // 迭代源可为生成器：跨 resume 挂根
-  // kw 由调用方（precall/TAILCALL 的 PinGuard）保活，但本函数内是裸 Dict*：迭代源可跑用户
+  Root<List> l(vm, pyl_new_list(vm));  // 迭代源可为生成器：跨 resume 挂根
+  // kw 由调用方（precall/TAILCALL 的 Root<Value>）保活，但本函数内是裸 Dict*：迭代源可跑用户
   // __iter__/__next__ 触发 minor，dict 被复制后旧地址即悬垂。跨迭代一律从根槽重取。
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   // 迭代器+当前元素双根：迭代器（容器源会现造 T_ITER / 脚本 __iter__ 亦现造）与当前元素在 next 之后可能仅存 C 局部
   IterGuard ig(vm, ARG(0));
@@ -3019,14 +3019,14 @@ Value n_count_elements(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {  /
   if (!v_is_ptr(mv) || v_ptr(mv)->tt != T_DICT)
     pyl_error(vm, EXC_TYPE, "_count_elements: mapping must be a dict");
   Dict* mp = (Dict*)v_ptr(mv);
-  Rooted<Dict*> pm(vm, mp);            // dict 跨迭代（元素 __hash__/__eq__ 可重入）挂根
+  Root<Dict> pm(vm, mp);            // dict 跨迭代（元素 __hash__/__eq__ 可重入）挂根
   RootScope scope(vm);
   RootScope::Slot pin = scope.slot(VAL_NONE);  // 累加产物槽（pyl_arith 可分配）
   IterGuard ig(vm, ARG(1));            // 迭代器 + 当前元素双根（元素 __hash__ 可分配）
   Value k;
   while (true) {
     if (!ig.next(&k)) break;
-    LocalPin lpk(vm, k);  // dict_get 的用户 __hash__/__eq__ 可搬迁键：后续从槽重取
+    Root<Value> lpk(RootLocalTag{}, vm, k);  // dict_get 的用户 __hash__/__eq__ 可搬迁键：后续从槽重取
     Value cur;
     if (dict_get(vm, ::pyl::root_arg(vm, pm), k, &cur)) {   // 1 次哈希探询
       Value kk = lpk.get();
@@ -3091,7 +3091,7 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
     s.pin(src);  // 序列跨 gc_alloc 挂根
     return nat_make(vm, 6, 0, VAL_NONE, VAL_NONE, 1, &src, len - 1);
   }
-  Rooted<List*> l(vm, pyl_new_list(vm));  // 迭代源可为生成器：跨 resume 挂根
+  Root<List> l(vm, pyl_new_list(vm));  // 迭代源可为生成器：跨 resume 挂根
   IterGuard ig(vm, src);  // 同 n_sorted：迭代器+当前元素双根
   Value out;
   while (true) {
@@ -3111,19 +3111,19 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   NARGC(nargs, 1);
   if (nargs > 2) pyl_error(vm, EXC_TYPE, "enumerate() takes at most 2 arguments (%d given)", nargs);
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   int64_t start = 0;
   bool have_sv = nargs >= 2;
   Value sv = nargs >= 2 ? ARG(1) : VAL_NONE;
-  LocalPin lpsv(vm, sv);  // kw 查询可重入搬迁：位置实参随 LocalPin 更新（H24）
+  Root<Value> lpsv(RootLocalTag{}, vm, sv);  // kw 查询可重入搬迁：位置实参随 Root<Value> 更新（H24）
   if (KW()) {
     Value kv = VAL_UNDEF;
-    LocalPin lpkv(vm, kv);
+    Root<Value> lpkv(RootLocalTag{}, vm, kv);
     Str* skey = pyl_str_c(vm, "start");
     bool kw_start = dict_get_str(vm, ::pyl::root_arg(vm, KW()), skey, &kv);
     for (uint32_t i = 0; i < KW()->esize; i++) {
-      Dict* kwc = KW().operator->();
+      Dict* kwc = KW().raw(NoGCGuard(vm));
       Value kk = kwc->entries[i].k;
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
@@ -3150,11 +3150,11 @@ static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw)
 static Value minmax_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw, bool is_max) {
   const char* fname = is_max ? "max" : "min";
   if (nargs == 0) pyl_error(vm, EXC_TYPE, "%s expected at least 1 argument", fname);
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   RootScope scope(vm);
   Value keyf = VAL_NONE;
-  LocalPin lpkeyf(vm, keyf);  // key 回调/迭代搬迁后自动更新（kw 查询前就建根）
+  Root<Value> lpkeyf(RootLocalTag{}, vm, keyf);  // key 回调/迭代搬迁后自动更新（kw 查询前就建根）
   RootScope::Slot pin_def = scope.slot(VAL_NONE);  // default：getiter/iternext 后仍要返回
   bool has_def = false;
   if (KW()) {
@@ -3165,7 +3165,7 @@ static Value minmax_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
       has_def = true;
     }
     for (uint32_t i = 0; i < KW()->esize; i++) {
-      Dict* kwc = KW().operator->();
+      Dict* kwc = KW().raw(NoGCGuard(vm));
       Value kk = kwc->entries[i].k;
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
@@ -3183,7 +3183,7 @@ static Value minmax_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
   Value best, v, kv;
   if (nargs == 1) {  // 单可迭代参数
     Value it = pyl_getiter(vm, ARG(0));
-    LocalPin lpit(vm, it);  // 迭代器跨 __lt__/key 重入自动更新
+    Root<Value> lpit(RootLocalTag{}, vm, it);  // 迭代器跨 __lt__/key 重入自动更新
     if (!pyl_iternext(vm, it, &best)) {
       if (has_def) return scope.get(pin_def);  // getiter 可能已搬走 default
       pyl_error(vm, EXC_VALUE, "%s() arg is an empty sequence", fname);
@@ -3233,20 +3233,20 @@ static Value n_max(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
 static Value n_sum(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   NARGC(nargs, 1);
   RootScope scope(vm);
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   Value it = pyl_getiter(vm, ARG(0)), v;
-  LocalPin lpit(vm, it);  // 迭代器跨元素运算重入自动更新
+  Root<Value> lpit(RootLocalTag{}, vm, it);  // 迭代器跨元素运算重入自动更新
   // acc 必须压在 getiter 之后取：__iter__ 可触发搬迁 GC，之前缓存的 ARG(1) 会成旧地址。
   Value acc = nargs >= 2 ? ARG(1) : v_int48(0);
-  LocalPin lpacc(vm, acc);  // kw 查询可重入搬迁：位置实参/累加器随 LocalPin 更新（H24）
+  Root<Value> lpacc(RootLocalTag{}, vm, acc);  // kw 查询可重入搬迁：位置实参/累加器随 Root<Value> 更新（H24）
   if (KW()) {
     Value kv = VAL_UNDEF;
-    LocalPin lpkv(vm, kv);
+    Root<Value> lpkv(RootLocalTag{}, vm, kv);
     Str* skey = pyl_str_c(vm, "start");
     bool kw_start = dict_get_str(vm, ::pyl::root_arg(vm, KW()), skey, &kv);
     for (uint32_t i = 0; i < KW()->esize; i++) {
-      Dict* kwc = KW().operator->();
+      Dict* kwc = KW().raw(NoGCGuard(vm));
       Value kk = kwc->entries[i].k;
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
@@ -3316,7 +3316,7 @@ static Value n_any(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NARGC(nargs, 1);
   RootScope scope(vm);
   Value it = pyl_getiter(vm, ARG(0)), v;
-  LocalPin lpit(vm, it);
+  Root<Value> lpit(RootLocalTag{}, vm, it);
   while (true) {
     if (!pyl_iternext(vm, it, &v)) break;
     if (pyl_truthy(vm, v)) return VAL_TRUE;
@@ -3327,7 +3327,7 @@ static Value n_all(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   NARGC(nargs, 1);
   RootScope scope(vm);
   Value it = pyl_getiter(vm, ARG(0)), v;
-  LocalPin lpit(vm, it);
+  Root<Value> lpit(RootLocalTag{}, vm, it);
   while (true) {
     if (!pyl_iternext(vm, it, &v)) break;
     if (!pyl_truthy(vm, v)) return VAL_FALSE;
@@ -3338,11 +3338,11 @@ static Value n_zip(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   bool strict = false;
   // kw 由调用方保活但本函数持裸 Dict*：strict 的真值判定可跑 __bool__（搬迁 GC），
   // 之后继续按旧 kw->entries 遍历即悬垂。跨判定从根槽重取。
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   if (KW() && KW()->esize) {
     for (uint32_t i = 0; i < KW()->esize; i++) {  // nogc: 键/值只读名与真值，不入新容器
-      Dict* kwc = KW().operator->();
+      Dict* kwc = KW().raw(NoGCGuard(vm));
       if (kwc->entries[i].k == VAL_UNDEF) continue;
       Value k = kwc->entries[i].k, kv = kwc->entries[i].v;
       if (v_is_ptr(k) && v_ptr(k)->tt == T_STR && str_eq((Str*)v_ptr(k), pyl_str_c(vm, "strict"))) {
@@ -3724,7 +3724,7 @@ static Value n_breakpoint(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw
 }
 Value sy_breakpointhook(VM& vm, uint32_t, int, Handle<Dict>) {
   Str* modname = pyl_str_c(vm, "pdb");
-  PinGuard pmod(vm, v_ptrv(modname));  // import 全程可能跑脚本/GC
+  Root<Value> pmod(vm, v_ptrv(modname));  // import 全程可能跑脚本/GC
   Module* m = pyl_import_module(vm, modname);
   Value f;
   if (!m || !dict_get_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "set_trace"), &f)) return VAL_NONE;
@@ -3735,7 +3735,7 @@ Value sy_breakpointhook(VM& vm, uint32_t, int, Handle<Dict>) {
 // open(path, mode='r')：mode 支持 r/w/a + 可选 b/+（'x' 暂不支持）
 static Value n_open(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   NARGC(nargs, 1);
-  PinGuard pkw(vm, kw.value());
+  Root<Value> pkw(vm, kw.value());
   auto KW = [&]() -> Handle<Dict> { return kw; };
   if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
     pyl_error(vm, EXC_TYPE, "open() expects file path str");
@@ -3745,15 +3745,15 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     pyl_error(vm, EXC_VALUE, "open(): embedded null character in path");
   char mode_c[8] = "r";
   Value enc_v = VAL_NONE, errs_v = VAL_NONE;
-  LocalPin lpe(vm, enc_v), lpr(vm, errs_v);  // kw 重入期间保活编码/错误名串
+  Root<Value> lpe(RootLocalTag{}, vm, enc_v), lpr(RootLocalTag{}, vm, errs_v);  // kw 重入期间保活编码/错误名串
   Value mode_v = v_ptrv(pyl_str_c(vm, "r"));
-  LocalPin lpm(vm, mode_v);
+  Root<Value> lpm(RootLocalTag{}, vm, mode_v);
   bool have_mode = nargs >= 2;
   Value modev = nargs >= 2 ? ARG(1) : VAL_NONE;
-  LocalPin lpmodev(vm, modev);  // kw 查询可重入搬迁：位置/关键字 mode 随 LocalPin 更新（H24）
+  Root<Value> lpmodev(RootLocalTag{}, vm, modev);  // kw 查询可重入搬迁：位置/关键字 mode 随 Root<Value> 更新（H24）
   if (KW()) {
     Value mkv = VAL_UNDEF;
-    LocalPin lpmkv(vm, mkv);
+    Root<Value> lpmkv(RootLocalTag{}, vm, mkv);
     Str* mkey = pyl_str_c(vm, "mode");
     if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), mkey, &mkv)) {
       if (have_mode) pyl_error(vm, EXC_TYPE, "open() got multiple values for argument 'mode'");
@@ -3845,7 +3845,7 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
       pyl_error(vm, EXC_TYPE, "opener is not supported");
     // 未知关键字不得静默：CPython 对拼写错误报 TypeError。
     for (uint32_t i = 0; i < KW()->esize; i++) {
-      Dict* kwc = KW().operator->();
+      Dict* kwc = KW().raw(NoGCGuard(vm));
       Value kk = kwc->entries[i].k;
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
@@ -3956,7 +3956,7 @@ static Value n_object_init_subclass(VM& vm, uint32_t args_base, int nargs, Handl
 // __generic_base__：typing.Generic——带类型参数的类（class C[T]:，PEP 695）的隐式基类，代码生成在基类表末尾调它。
 static Value n_generic_base(VM& vm, uint32_t, int, Handle<Dict>) {
   Str* modname = pyl_str_c(vm, "typing");
-  PinGuard pmod(vm, v_ptrv(modname));
+  Root<Value> pmod(vm, v_ptrv(modname));
   Module* m = pyl_import_module(vm, modname);
   Value g = VAL_UNDEF;
   if (!m || !pyl_trygetattr(vm, v_ptrv(m), pyl_str_c(vm, "Generic"), &g))
@@ -3968,7 +3968,7 @@ static Value n_generic_base(VM& vm, uint32_t, int, Handle<Dict>) {
 static Value n_class_getitem(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "__class_getitem__() requires 2 arguments");
   Str* modname = pyl_str_c(vm, "types");
-  PinGuard pmod(vm, v_ptrv(modname));
+  Root<Value> pmod(vm, v_ptrv(modname));
   Module* tm = pyl_import_module(vm, modname);
   Value GA = VAL_UNDEF;
   if (!tm || !pyl_trygetattr(vm, v_ptrv(tm), pyl_str_c(vm, "GenericAlias"), &GA))
@@ -3983,7 +3983,7 @@ static Value n_class_getitem(VM& vm, uint32_t args_base, int nargs, Handle<Dict>
 static Value n_type_or(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "__or__() requires 2 arguments");
   Str* modname = pyl_str_c(vm, "types");
-  PinGuard pmod(vm, v_ptrv(modname));
+  Root<Value> pmod(vm, v_ptrv(modname));
   Module* tm = pyl_import_module(vm, modname);
   Value mk = VAL_UNDEF;
   if (!tm || !pyl_trygetattr(vm, v_ptrv(tm), pyl_str_c(vm, "_make_union"), &mk))
@@ -3994,7 +3994,7 @@ static Value n_type_or(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 static Value n_type_ror(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (nargs < 2) pyl_error(vm, EXC_TYPE, "__ror__() requires 2 arguments");
   Str* modname = pyl_str_c(vm, "types");
-  PinGuard pmod(vm, v_ptrv(modname));
+  Root<Value> pmod(vm, v_ptrv(modname));
   Module* tm = pyl_import_module(vm, modname);
   Value mk = VAL_UNDEF;
   if (!tm || !pyl_trygetattr(vm, v_ptrv(tm), pyl_str_c(vm, "_make_union"), &mk))

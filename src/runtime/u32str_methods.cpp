@@ -149,7 +149,7 @@ static Value u32_strip_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dict> 
   if (kw && kw->elive)
     pyl_error(vm, EXC_TYPE, "%s() takes no keyword arguments", who);
   as_u32(vm, MSELF, "strip");
-  PinGuard pu(vm, MSELF);  // TArg 转换可能分配搬迁：按根槽重取 self
+  Root<Value> pu(vm, MSELF);  // TArg 转换可能分配搬迁：按根槽重取 self
   U32Str* u = (U32Str*)v_ptr(pu.get());
   uint32_t b = 0, e = u->len;
   if (MNARG(1) && MARG(1) != VAL_NONE) {
@@ -278,7 +278,7 @@ static void u32_rsplit_ws(VM& vm, List* out, const uint32_t* s, uint32_t n, int6
 }
 static Value m_u32_split(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   U32Str* u = as_u32(vm, MSELF, "split");
-  Rooted<List*> out(vm, pyl_new_list(vm));  // 构造窗：out 无根跨切片分配（trav_check R5）
+  Root<List> out(vm, pyl_new_list(vm));  // 构造窗：out 无根跨切片分配（trav_check R5）
   int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
   TArg sep(vm, MNARG(1) ? MARG(1) : VAL_NONE, "split", true);
   if (!sep.present) u32_split_ws(vm, out, u->data, u->len, maxsplit);
@@ -288,7 +288,7 @@ static Value m_u32_split(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 }
 static Value m_u32_rsplit(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   U32Str* u = as_u32(vm, MSELF, "rsplit");
-  Rooted<List*> out(vm, pyl_new_list(vm));
+  Root<List> out(vm, pyl_new_list(vm));
   int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
   TArg sep(vm, MNARG(1) ? MARG(1) : VAL_NONE, "rsplit", true);
   if (!sep.present) u32_rsplit_ws(vm, out, u->data, u->len, maxsplit);
@@ -304,7 +304,7 @@ static inline bool u32_islinebreak(uint32_t cp) {
 static Value m_u32_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   U32Str* u = as_u32(vm, MSELF, "splitlines");
   bool keep = MNARG(1) && pyl_truthy(vm, MARG(1));
-  Rooted<List*> out(vm, pyl_new_list(vm));
+  Root<List> out(vm, pyl_new_list(vm));
   uint32_t n = u->len, start = 0;
   bool any = false;  // 当前行缓冲非空（str 版判 sb.len——末尾无内容不产空行）
   for (uint32_t i = 0; i < n; i++) {
@@ -329,7 +329,7 @@ static Value m_u32_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   (void)nargs;
   U32Str* u = as_u32(vm, MSELF, "join");
   IterGuard ig(vm, MARG(1));  // L3：迭代器+元素双根（__str__ 重入/元素转换分配窗）
-  Rooted<List*> parts(vm, pyl_new_list(vm));  // 元素归一产物入根（跨后续迭代分配存活）
+  Root<List> parts(vm, pyl_new_list(vm));  // 元素归一产物入根（跨后续迭代分配存活）
   uint64_t total = 0;
   bool first = true;
   Value item;
@@ -785,16 +785,16 @@ static Value m_u32_isidentifier(VM& vm, uint32_t args_base, int nargs, Handle<Di
 // ---- format / encode：经 to_str 复用 str 的同语法引擎，产物提升回 u32str / bytes ----
 static Value m_u32_format(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   U32Str* u = as_u32(vm, MSELF, "format");
-  PinGuard pu(vm, MSELF);            // self 跨 to_str 分配窗
+  Root<Value> pu(vm, MSELF);            // self 跨 to_str 分配窗
   Str* fmt = pyl_u32str_to_str(vm, u);
-  PinGuard pf(vm, v_ptrv(fmt));      // fmt 跨格式化内部分配/用户 __str__ 重入
+  Root<Value> pf(vm, v_ptrv(fmt));      // fmt 跨格式化内部分配/用户 __str__ 重入
   Str* r = str_format_impl(vm, fmt, args_base, nargs, kw);
   return v_ptrv(pyl_u32str_from_str(vm, r));
 }
 static Value m_u32_encode(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   Value encv, errsv;
   codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "encode"), &encv, &errsv);
-  PinGuard penc(vm, encv), perrs(vm, errsv);
+  Root<Value> penc(vm, encv), perrs(vm, errsv);
   Str* enc = (Str*)v_ptr(penc.get());
   U32Str* u = as_u32(vm, MSELF, "encode");
   if (pyl_codec_is_utf8(enc)) {
@@ -826,7 +826,7 @@ static Value m_u32_translate(VM& vm, uint32_t args_base, int nargs, Handle<Dict>
   if (nargs != 2)
     pyl_error(vm, EXC_TYPE, "translate() takes exactly one argument (%d given)", nargs - 1);
   Value selfv = MSELF, tv = MARG(1);
-  LocalPin ps(vm, selfv), pt(vm, tv);
+  Root<Value> ps(RootLocalTag{}, vm, selfv), pt(RootLocalTag{}, vm, tv);
   if (!(v_is_ptr(pt.get()) && v_ptr(pt.get())->tt == T_DICT))
     pyl_error(vm, EXC_TYPE, "translate() argument must be a dict");
   U32Str* u = as_u32(vm, ps.get(), "translate");

@@ -277,7 +277,7 @@ static Module* import_pil_module(VM& vm, Str* name, const std::string& path) {
   validate_import_name(vm, name);
   // name 是 Str（不搬）但可被回收：入口 pcall（插件初始化可跑脚本）后仍要用它注册/拼父包名
   Value nv = v_ptrv(name);
-  LocalPin lpn(vm, nv);
+  Root<Value> lpn(RootLocalTag{}, vm, nv);
   char errbuf[256];
   void* lib = pyl_dylib_open(path.c_str(), errbuf, (int)sizeof errbuf);
   if (!lib)
@@ -508,13 +508,13 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   uint32_t volatile entry_top = vm.co->stack_top;
   uint32_t volatile entry_roots_n = vm.co->roots_n;
   uint32_t volatile pause_d0 = vm.pause_n;
-  uint32_t volatile localpin_n0 = vm.local_pin_n;
+  uint32_t volatile addr_root_n0 = vm.addr_root_n;
   try {
   pyl_call(vm, v_ptrv(fn), nullptr, 0);
   return m;  // m 已注册 modules、fn 执行毕——作用域出口统一回收
   } catch (const PylThrown&) {
     pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                     localpin_n0);
+                     addr_root_n0);
     Value cur;
     if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), name, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
       dict_del_str(vm, ::pyl::root_arg(vm, vm.modules), name);
@@ -524,7 +524,7 @@ static Module* exec_module_proto(VM& vm, Str* name, Proto* p,
   } catch (...) {
     // 非 PylThrown（std::bad_alloc 等）：同样恢复落点、清半初始化模块，再以 pending 收口。
     pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0,
-                     localpin_n0);
+                     addr_root_n0);
     Value cur;
     if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), name, &cur) && v_is_ptr(cur) && v_ptr(cur) == (GCObject*)m)
       dict_del_str(vm, ::pyl::root_arg(vm, vm.modules), name);
@@ -541,7 +541,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
   validate_import_name(vm, name);
   // name 是 Str（不搬）但可被回收：编译/反序列化/父包递归/模块体执行都是 GC 点；入口即钉
   Value nv = v_ptrv(name);
-  LocalPin lpn(vm, nv);
+  Root<Value> lpn(RootLocalTag{}, vm, nv);
   // 缓存命中
   Value cached;
   if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), name, &cached) &&
@@ -591,7 +591,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
     if (dot != std::string::npos && dot > 0) {
       std::string parent = full.substr(0, dot);
       Str* pkey = pyl_str_new(vm, parent.data(), (uint32_t)parent.size(), false);
-      PinGuard pp(vm, v_ptrv(pkey));  // 递归内多分配点，钉住父名
+      Root<Value> pp(vm, v_ptrv(pkey));  // 递归内多分配点，钉住父名
       Value pv;
       bool cached = dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), pkey, &pv) &&
                     v_is_ptr(pv) && v_ptr(pv)->tt == T_MODULE;
@@ -732,7 +732,7 @@ Module* pyl_import_module(VM& vm, Str* name) {
         bco2.p = nullptr;
         if (!p) continue;
         // p 到装入模块体（exec_module_proto——跑脚本）之前仅存 C 局部：先钉住
-        PinGuard pq(vm, v_ptrv(p));
+        Root<Value> pq(vm, v_ptrv(p));
         // module_name 重锚：pyluac 恒盖 "__main__"——导入语境须还原为模块名（包加尾点），否则 .plc 内相对导入错解到顶层
         std::string mn(name->data, name->len);
         if (pkg) mn.push_back('.');
@@ -890,7 +890,7 @@ static Value n_import(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
     pyl_error(vm, EXC_TYPE, "__import__ expects module name");
   Str* name = pyl_resolve_import(vm, (Str*)v_ptr(vm.co->stack[args_base]));
   // 相对名新建产物无根：pyl_str_c 首驻留 / pyl_import_module 全程（父包递归、exec_module_proto→pyl_call 常规 GC 点）均在 name 挂入 modules 之前——钉住全程
-  PinGuard pn(vm, v_ptrv(name));
+  Root<Value> pn(vm, v_ptrv(name));
   if (str_eq(name, pyl_str_c(vm, "__future__"))) {
     // future 特性不逐项区分
     Value fv;
@@ -942,7 +942,7 @@ static Value n_import_from(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) 
   Value fnv;
   if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__import__"), &fnv)) {
     Str* fs = pyl_str_new(vm, full.data(), (uint32_t)full.size(), false);
-    PinGuard pf(vm, v_ptrv(fs));  // 跨 pyl_pcall（子模块体执行）
+    Root<Value> pf(vm, v_ptrv(fs));  // 跨 pyl_pcall（子模块体执行）
     Value args[1] = {v_ptrv(fs)};
     Value sub;
     int rc = pyl_pcall(vm, fnv, args, 1, &sub);

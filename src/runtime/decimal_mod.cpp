@@ -90,7 +90,7 @@ Value dm_operand(VM& vm, uint32_t ab, int na, int pos, bool allow_float) {
 // 通用收尾：wrap + 信号检查（产物过信号窗——信号检查可抛、可重入）
 Value dm_finish(VM& vm, DecCtx* c, mpd_t* r, uint32_t status) {
   Value rv = dec_wrap(vm, r);
-  PinGuard p(vm, rv);
+  Root<Value> p(vm, rv);
   dec_signal_check(vm, c, status);
   return rv;
 }
@@ -488,7 +488,7 @@ static Value dm_from_float(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   Value v = dm_arg(vm, ab, 1);
   if (v_is_double(v)) {
     Value r = dec_from_double_exact(vm, v_dbl(v));
-    PinGuard p(vm, r);
+    Root<Value> p(vm, r);
     dec_signal_check(vm, nullptr, kSigBits[DEC_S_FLOATOP]);
     return r;
   }
@@ -615,7 +615,7 @@ Value dec_ctx_construct(VM& vm, uint32_t ab, int na, Handle<Dict> kw) {
       pyl_error(vm, EXC_TYPE, "'%s' must be a dict (signal -> bool)", kNames[fi]);
     Dict* dst = fi == 6 ? c->flags : c->traps;
     if (!dst) continue;
-    PinGuard ps(vm, fv);
+    Root<Value> ps(vm, fv);
     for (uint32_t e = 0; ; e++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
       Dict* src = (Dict*)v_ptr(ps.get());
       if (!src->entries || e >= src->esize) break;
@@ -770,8 +770,8 @@ static Value cm_divmod(VM& vm, uint32_t ab, int na, Handle<Dict>) {
   Value qv = dec_wrap(vm, q);
   hr.p = nullptr;
   Value rv = dec_wrap(vm, r);
-  LocalPin lpq(vm, qv);
-  LocalPin lpr(vm, rv);
+  Root<Value> lpq(RootLocalTag{}, vm, qv);
+  Root<Value> lpr(RootLocalTag{}, vm, rv);
   dec_signal_check(vm, c, st);
   Value iv2[2] = {qv, rv};
   Tuple* t = pyl_new_tuple(vm, iv2, 2);
@@ -790,7 +790,7 @@ static Value cm_ceilfloor(VM& vm, uint32_t ab, int na, bool ceil) {
   uint32_t st = 0;
   mpd_qround_to_int(r, s.m[0], &mc, &st);
   Value rv = dm_finish(vm, c, r, st);
-  PinGuard p(vm, rv);
+  Root<Value> p(vm, rv);
   Value iv = dec_to_int(vm, (Decimal*)v_ptr(rv));
   return iv;
 }
@@ -810,7 +810,7 @@ static Value cm_copy(VM& vm, uint32_t ab, int, Handle<Dict>) {
     Dict* from0 = fi == 0 ? src->flags : src->traps;
     Dict* to0 = fi == 0 ? c->flags : c->traps;
     if (!from0 || !to0) continue;
-    PinGuard pf(vm, v_ptrv(from0));
+    Root<Value> pf(vm, v_ptrv(from0));
     for (uint32_t e = 0; ; e++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
       Dict* from = (Dict*)v_ptr(pf.get());
       if (!from->entries || e >= from->esize) break;
@@ -983,7 +983,7 @@ static Value mf_copy_context(VM& vm, uint32_t ab, int na, Handle<Dict>) {
     Dict* from0 = fi == 0 ? src->flags : src->traps;
     Dict* to0 = fi == 0 ? c->flags : c->traps;
     if (!from0 || !to0) continue;
-    PinGuard pf(vm, v_ptrv(from0));
+    Root<Value> pf(vm, v_ptrv(from0));
     for (uint32_t e = 0; ; e++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
       Dict* from = (Dict*)v_ptr(pf.get());
       if (!from->entries || e >= from->esize) break;

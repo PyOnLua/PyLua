@@ -54,7 +54,7 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   uint32_t volatile save_base = vm.ext_args_base;
   int32_t  volatile save_n = vm.ext_nargs;
   Value save_kw_v = vm.ext_kw ? v_ptrv(vm.ext_kw) : VAL_NONE;
-  LocalPin lp_skw(vm, save_kw_v);
+  Root<Value> lp_skw(RootLocalTag{}, vm, save_kw_v);
   PluginObj* volatile save_self = vm.ext_self;
   vm.ext_args_base = args_base;
   vm.ext_nargs = nargs;
@@ -69,7 +69,7 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   uint32_t volatile save_abi_floor = vm.abi_temp_floor;
   uint32_t abi_base = abi_frame_mark(vm);
   uint32_t volatile pause_d0 = vm.pause_n;
-  uint32_t volatile localpin_n0 = vm.local_pin_n;
+  uint32_t volatile addr_root_n0 = vm.addr_root_n;
   vm.abi_temp_floor = abi_base;
   Value r = VAL_NONE;
   try {
@@ -81,7 +81,7 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   // H-13：返回句柄陈旧时 hval 只登记 pending 并给 None——不得当作成功值返回，转抛到本层 catch。
   if (vm.err_pending) throw PylThrown{};
   } catch (const PylThrown&) {
-    pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+    pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, addr_root_n0);
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;
     vm.ext_self = save_self;
@@ -92,7 +92,7 @@ Value ext_trampoline(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   } catch (...) {
     // 非 PylThrown（坏新/自定义异常）：同一收口后转成脚本可见的 PylThrown，不让异常
     // 继续穿越外层 C 帧；C 侧清理已被栈展开跳过，至少保证 VM/ABI 帧状态一致。
-    pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+    pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, addr_root_n0);
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;
     vm.ext_self = save_self;
@@ -247,7 +247,7 @@ struct AbiSlotGuard {
   explicit AbiSlotGuard(VM& v)
       : vm(v), co0(v.co), ci0(v.co->ci),
         top0(v.co->stack_top), roots0(v.co->roots_n), pause0(v.pause_n),
-        localpin0(v.local_pin_n), mon_cb0(v.mon ? v.mon->in_cb_mask : 0) {}
+        localpin0(v.addr_root_n), mon_cb0(v.mon ? v.mon->in_cb_mask : 0) {}
   ~AbiSlotGuard() = default;
   AbiSlotGuard(const AbiSlotGuard&) = delete;
   AbiSlotGuard& operator=(const AbiSlotGuard&) = delete;
@@ -571,10 +571,10 @@ static pyl_value x_new_set(pyl_vm* v, const pyl_value* items, uint32_t n, int fr
   AbiSlotGuard guard(vm);
   try {
     Value sv = v_ptrv(pyl_new_set(vm, frozen != 0));
-    LocalPin lps(vm, sv);  // 元素入表可跑 __hash__/__eq__（重入分配 + GC）
+    Root<Value> lps(RootLocalTag{}, vm, sv);  // 元素入表可跑 __hash__/__eq__（重入分配 + GC）
     if (n) {
       Value stv = v_ptrv(pyl_new_list(vm));
-      LocalPin lpst(vm, stv);
+      Root<Value> lpst(RootLocalTag{}, vm, stv);
       for (uint32_t i = 0; i < n; i++) {
         Value iv = hval(vm, items[i]);
         if (vm.err_pending) throw PylThrown{};  // M36
@@ -771,7 +771,7 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
   if (err) *err = 0;
   if (n < 0 || (n && !args)) { if (err) *err = 1; return PYL_NONE; }
   ExtSelfGuard esg(vm);  // 失败/成功都恢复：探测式 pcall 不属于被抛弃帧
-  // H-08：PinGuard/hval 自身也可能 OOM 抛错（gc_pin 扩容），整个槽最外层纳入异常边界。
+  // H-08：Root<Value>/hval 自身也可能 OOM 抛错（gc_pin 扩容），整个槽最外层纳入异常边界。
   try {
     Value kwv = hval(vm, kwdict);
     if (vm.err_pending) { if (err) *err = 1; return PYL_NONE; }
@@ -786,7 +786,7 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
     uint32_t volatile top0 = vm.co->stack_top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
-    uint32_t volatile localpin_n0 = vm.local_pin_n;
+    uint32_t volatile addr_root_n0 = vm.addr_root_n;
     try {
       std::vector<Value> av((size_t)(n > 0 ? n : 0));
       for (int i = 0; i < n; i++) av[(size_t)i] = hval(vm, args[i]);
@@ -796,21 +796,21 @@ static pyl_value x_pcall_kw(pyl_vm* v, pyl_value fn, const pyl_value* args, int 
       if (vm.err_pending) throw PylThrown{};  // 错误码版 raise：非抛出投递在边界统一转抛
       return api_ret(vm, out);
     } catch (const PylThrown&) {
-      // PinGuard 已在栈展开时析构；落点只收口 VM 状态。
-      pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+      // Root<Value> 已在栈展开时析构；落点只收口 VM 状态。
+      pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, addr_root_n0);
       vm.err_pending = 0;
       Value e = vm.err;
       if (err) *err = 1;
       return api_ret(vm, e);
     } catch (...) {
       // bad_alloc/外来异常同样不得穿过 C ABI；先收口 VM/根/帧水位，再转 MemoryError。
-      pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+      pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, addr_root_n0);
       if (!vm.err_pending) abi_oom_pending(vm);
       if (err) *err = 1;
       return api_ret(vm, vm.err);
     }
   } catch (...) {
-    // 外层：kw 解码/PinGuard 构造（gc_pin 扩容 OOM）等前置段失败。
+    // 外层：kw 解码/Root<Value> 构造（gc_pin 扩容 OOM）等前置段失败。
     if (!vm.err_pending) abi_oom_pending(vm);
     if (err) *err = 1;
     return api_ret(vm, vm.err);
@@ -822,16 +822,16 @@ static pyl_value x_kwargs(pyl_vm* v) {
   AbiSlotGuard guard(vm);
   try {
     Value outv = v_ptrv(pyl_new_dict(vm));
-    LocalPin lpout(vm, outv);
+    Root<Value> lpout(RootLocalTag{}, vm, outv);
     Value dictv = v_ptrv(vm.ext_kw);
-    LocalPin lpdict(vm, dictv);
+    Root<Value> lpdict(RootLocalTag{}, vm, dictv);
     Value it = pyl_getiter(vm, dictv);
-    LocalPin lpit(vm, it);
+    Root<Value> lpit(RootLocalTag{}, vm, it);
     Value k;
     while (pyl_iternext(vm, it, &k)) {
-      LocalPin lpk(vm, k);
+      Root<Value> lpk(RootLocalTag{}, vm, k);
       Value val = pyl_getitem(vm, dictv, k);
-      LocalPin lpval(vm, val);
+      Root<Value> lpval(RootLocalTag{}, vm, val);
       dict_set(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(outv)), k, val);
     }
     return api_ret(vm, outv);
@@ -962,9 +962,9 @@ static int x_dict_set(pyl_vm* v, pyl_value d, pyl_value k, pyl_value val) {
   // 插件实参可能仅存插件 C 局部：d/k/val 跨 dict_set 内部的重入（实例键 __hash__/__eq__）保活——内核原语不承诺替调用方保活实参，这里必须留根
   AbiSlotGuard guard(vm);
   try {
-    PinGuard p1(vm, dv);
-    PinGuard p2(vm, kv);
-    PinGuard p3(vm, vv);
+    Root<Value> p1(vm, dv);
+    Root<Value> p2(vm, kv);
+    Root<Value> p3(vm, vv);
     dict_set(vm, ::pyl::root_arg(vm, (Dict*)v_ptr(dv)), kv, vv);
   } catch (...) {
     guard.land();
@@ -987,7 +987,7 @@ static int x_module_set(pyl_vm* v, pyl_value m, const char* name, pyl_value val)
   }
   AbiSlotGuard guard(vm);
   try {
-    PinGuard pmv(vm, mv), pvv(vm, vv);
+    Root<Value> pmv(vm, mv), pvv(vm, vv);
     dict_set_str(vm, ::pyl::root_arg(vm, ((Module*)v_ptr(pmv.get()))->globals), pyl_str_c(vm, name), pvv.get());
   } catch (...) {
     guard.land();
@@ -1332,7 +1332,7 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   uint32_t volatile save_base = vm.ext_args_base;
   int32_t  volatile save_n = vm.ext_nargs;
   Value save_kw_v = vm.ext_kw ? v_ptrv(vm.ext_kw) : VAL_NONE;
-  LocalPin lp_skw(vm, save_kw_v);
+  Root<Value> lp_skw(RootLocalTag{}, vm, save_kw_v);
   PluginObj* volatile save_self = vm.ext_self;
   vm.ext_args_base = args_base;
   vm.ext_nargs = nargs;
@@ -1346,7 +1346,7 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   uint32_t volatile save_abi_floor = vm.abi_temp_floor;
   uint32_t abi_base = abi_frame_mark(vm);
   uint32_t volatile pause_d0 = vm.pause_n;
-  uint32_t volatile localpin_n0 = vm.local_pin_n;
+  uint32_t volatile addr_root_n0 = vm.addr_root_n;
   vm.abi_temp_floor = abi_base;
   Value r = VAL_NONE;
   try {
@@ -1357,7 +1357,7 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
   // H-13：陈旧句柄在 hval 中只登记 pending——必须转抛，不能以 None 成功返回。
   if (vm.err_pending) throw PylThrown{};
   } catch (const PylThrown&) {
-    pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+    pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, addr_root_n0);
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;
     vm.ext_self = save_self;
@@ -1366,7 +1366,7 @@ Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, 
     vm.ext_kw = v_is_ptr(save_kw_v) ? (Dict*)v_ptr(save_kw_v) : nullptr;
     throw;
   } catch (...) {
-    pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, localpin_n0);
+    pyl_land_recover(vm, co0, ci0, top0, entry_roots_n, pause_d0, addr_root_n0);
     abi_frame_release(vm, abi_base);
     vm.abi_temp_floor = save_abi_floor;
     vm.ext_self = save_self;

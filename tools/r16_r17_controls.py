@@ -27,7 +27,7 @@ expect("句柄对·纯透传形参（须报）", [h[:2] for h in rm.passthrough_
 expect("句柄对·窗内无重入（R14 管，R17 不报）", rm.passthrough_hits(PAIR, set()), [])
 
 GUARD = """bool g(VM& vm, Value v) {
-  PinGuard p(vm, v);
+  Root<Value> p(vm, v);
   Value r = pyl_call(vm, f, &v, 1);
   return v_truthy_raw(r);
 }""".split("\n")
@@ -43,14 +43,14 @@ DERIVED = """uint64_t h(VM& vm, Value v) {
 expect("派生过裸指针 o（不得报——pyl_eq 同型反例）", rm.passthrough_hits(DERIVED, {3}), [])
 
 OTHER = """bool g(VM& vm, Value v) {
-  PinGuard p(vm, v);
+  Root<Value> p(vm, v);
   Value g2 = pyl_getattr(vm, x, n);
   return v_truthy_raw(pyl_call(vm, g2, &v, 1));
 }""".split("\n")
 expect("窗内另有重入点（不得报——v 会在压栈前被收）", rm.passthrough_hits(OTHER, {2, 3}), [])
 
 USED = """bool g(VM& vm, Value v) {
-  PinGuard p(vm, v);
+  Root<Value> p(vm, v);
   Value r = pyl_call(vm, f, &v, 1);
   return pyl_eq(vm, v, r);
 }""".split("\n")
@@ -58,21 +58,21 @@ expect("调用后仍被解引用（不得报）", rm.passthrough_hits(USED, {2, 
 
 LOCAL = """bool g(VM& vm, Value b) {
   Value t = pyl_str_c(vm, "x");
-  PinGuard pt(vm, v_ptrv(t));
+  Root<Value> pt(vm, v_ptrv(t));
   return v_truthy_raw(pyl_call(vm, f, &t, 1));
 }""".split("\n")
 expect("局部·一处定义后只透传（须报）", [h[:2] for h in rm.passthrough_hits(LOCAL, {3})], [(2, "t")])
 
 LOCAL2 = """bool g(VM& vm, Value b) {
   Value t = pyl_str_c(vm, "x");
-  PinGuard pt(vm, v_ptrv(t));
+  Root<Value> pt(vm, v_ptrv(t));
   list_push(vm, out, t);
   return v_truthy_raw(pyl_call(vm, f, &t, 1));
 }""".split("\n")
 expect("局部·定义后另有使用（不得报）", rm.passthrough_hits(LOCAL2, {4}), [])
 
 CTORED = """Value g(VM& vm, Value b) {
-  Rooted<List*> out(vm, pyl_new_list(vm));
+  Root<List> out(vm, pyl_new_list(vm));
   list_push(vm, out, b);
   return v_ptrv(out);
 }""".split("\n")
