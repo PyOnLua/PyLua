@@ -1026,10 +1026,11 @@ void Heap::write_barrier_impl(GCObject* holder, Value value, int64_t chunk) {
       return;
     }
   }
-  if ((holder->flags & OBJ_FLAG_DIRTY_TRACKED) ||
-      (newly_remembered && dirty_eligible(holder))) {
-    if (chunk < 0 || newly_remembered) dirty_mark_all(holder);  // 首次入集或无槽位信息：全容器标脏
+  if (holder->flags & OBJ_FLAG_DIRTY_TRACKED) {
+    if (chunk < 0) dirty_mark_all(holder);  // 无槽位信息：保守全容器标脏
     else dirty_mark_chunk(holder, (uint32_t)chunk);
+  } else if (newly_remembered && dirty_eligible(holder)) {
+    dirty_mark_all(holder);
   }
 }
 
