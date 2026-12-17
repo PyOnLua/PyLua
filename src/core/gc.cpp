@@ -436,6 +436,7 @@ static void gc_trav_instance(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
   if (InstanceExt* e = inst_ext(in)) {  // 重实例字段（payload/host_type/lazy tb 是 GC 引用）
     gc_mark_value(v, &e->payload);
     gc_mark_obj(v, &e->host_type);
+    gc_mark_value(v, &e->tb_prefix);
     for (uint32_t i = 0; i < e->tb_n && e->tb_frames; i++)
       if (e->tb_frames[i].proto) gc_mark_obj(v, &e->tb_frames[i].proto);
   }

@@ -427,6 +427,7 @@ InstanceExt* inst_ensure_ext(VM& vm, Instance* in) {
   e->tb_frames = nullptr;
   e->tb_n = 0;
   e->tb_lazy = 0;
+  e->tb_prefix = VAL_NONE;
   in->ext = e;
   in->slot_cap |= INST_EXT_BIT;
   gc_payload_add(vm, sizeof(InstanceExt));
@@ -454,6 +455,7 @@ void pyl_discard_lazy_traceback(VM& vm, Instance* in) {
   }
   e->tb_n = 0;
   e->tb_lazy = 0;
+  e->tb_prefix = VAL_NONE;
 }
 void inst_free_ext(VM& vm, Instance* in) {
   if (!inst_has_ext(in)) return;
@@ -7542,40 +7544,45 @@ static bool iter_builtin_next(VM& vm, Iter* it, Value* out) {
   }
 }
 
-bool pyl_iternext(VM& vm, Value iter, Value* out) {
+enum class IterNextStatus : uint8_t { Got, Exhausted, Error };
+// 无二次 throw 内核：协程/实例 __next__ 的 Python 异常返回 Error 状态（不在此抛），由公开
+// pyl_iternext 边界统一转抛一次；其它分支（原生迭代器/插件钩子等）既有抛出行为原样传播。
+static IterNextStatus iternext_status(VM& vm, Value iter, Value* out, Value* exc_out) {
   PYL_APICHECK_VALUE(vm, iter, "pyl_iternext.iter");
   if (!v_is_ptr(iter)) pyl_error(vm, EXC_TYPE, "'%s' object is not an iterator", pyl_type_name(vm, iter));
   GCObject* o = v_ptr(iter);
-  if (o->tt == T_ITER) return iter_builtin_next(vm, (Iter*)o, out);
+  if (o->tt == T_ITER) return iter_builtin_next(vm, (Iter*)o, out) ? IterNextStatus::Got
+                                                                   : IterNextStatus::Exhausted;
   if (o->tt == T_NATITER) {
     // 本体跨多次重入（fn/谓词/子迭代器 __next__ 都跑用户代码）——PinGuard 钉住
     PinGuard pi(vm, iter);
-    return natiter_next(vm, iter, out);
+    return natiter_next(vm, iter, out) ? IterNextStatus::Got : IterNextStatus::Exhausted;
   }
   if (o->tt == T_FILE) {
     Value line = file_readline_value(vm, (File*)o);  // 按模式版——binary 产 bytes、enc 解码
-    if (line == VAL_UNDEF) return false;
+    if (line == VAL_UNDEF) return IterNextStatus::Exhausted;
     *out = line;
-    return true;
+    return IterNextStatus::Got;
   }
   if (o->tt == T_COROUTINE) {
     // 本分支不设 PinGuard：resume 期间协程即 vm.co——gc_mark_roots 的运行链显式根保活
     Coroutine* co = (Coroutine*)o;
-    if (co->status == CO_DEAD) return false;
+    if (co->status == CO_DEAD) return IterNextStatus::Exhausted;
     bool errored = false;
     Value r = pyl_resume(vm, co, VAL_NONE, &errored);
     if (errored) {
-      if (exc_is(vm, r, EXC_STOPITER)) return false;  // StopIteration → 耗尽
-      pyl_throw(vm, r);
+      if (exc_is(vm, r, EXC_STOPITER)) return IterNextStatus::Exhausted;  // StopIteration → 耗尽
+      *exc_out = r;
+      return IterNextStatus::Error;
     }
-    if (co->status == CO_DEAD) return false;  // 正常 return → 耗尽
+    if (co->status == CO_DEAD) return IterNextStatus::Exhausted;  // 正常 return → 耗尽
     *out = r;
-    return true;
+    return IterNextStatus::Got;
   }
   if (o->tt == T_CSVREADER) {
     // reader 跨 csv_reader_next 内部的多次重入（输入迭代器 __next__ 等）保活——不是"只传不留"（被调方在重入之间持续使用它），根保留
     PinGuard pi(vm, iter);
-    return csv_reader_next(vm, iter, out);
+    return csv_reader_next(vm, iter, out) ? IterNextStatus::Got : IterNextStatus::Exhausted;
   }
   if (o->tt == T_PLUGIN) {  // v5：next 钩子——1=产出，0=耗尽；错误经 raise_exception 抛出
     PluginObj* po = (PluginObj*)o;
@@ -7584,9 +7591,9 @@ bool pyl_iternext(VM& vm, Value iter, Value* out) {
       pyl_error(vm, EXC_TYPE, "'%s' object is not an iterator", pyl_type_name(vm, iter));
     Value outv = VAL_NONE;
     int rc = pyl_ext_hook_next(vm, po, &outv);
-    if (rc == 0) return false;
+    if (rc == 0) return IterNextStatus::Exhausted;
     *out = outv;
-    return true;
+    return IterNextStatus::Got;
   }
   if (o->tt == T_INSTANCE) {
     Instance* in = (Instance*)o;
@@ -7595,9 +7602,10 @@ bool pyl_iternext(VM& vm, Value iter, Value* out) {
     // 传不钉：iter 只作为实参传给 pyl_pcall（入口先压栈成根），之后不再解引用——iter 仅存调用方 C 局部同样成立
     Value r;
     int rc = pyl_pcall(vm, f, &iter, 1, &r);
-    if (rc == 0) { *out = r; return true; }
-    if (exc_is(vm, r, EXC_STOPITER)) return false;
-    pyl_throw(vm, r);
+    if (rc == 0) { *out = r; return IterNextStatus::Got; }
+    if (exc_is(vm, r, EXC_STOPITER)) return IterNextStatus::Exhausted;
+    *exc_out = r;
+    return IterNextStatus::Error;
   }
   if (o->tt == T_STR || o->tt == T_LIST || o->tt == T_TUPLE || o->tt == T_DICT || o->tt == T_RANGE) {
     // 可迭代对象本身重复迭代：每次从头（宽松；for 循环已由 GETITER 包裹）
@@ -7605,9 +7613,17 @@ bool pyl_iternext(VM& vm, Value iter, Value* out) {
     tmp.h.tt = T_ITER;
     tmp.src = iter; tmp.pos = 0;
     tmp.gen = (o->tt == T_DICT) ? ((Dict*)o)->gen : 0;
-    return iter_builtin_next(vm, &tmp, out);
+    return iter_builtin_next(vm, &tmp, out) ? IterNextStatus::Got : IterNextStatus::Exhausted;
   }
   pyl_error(vm, EXC_TYPE, "'%s' object is not an iterator", pyl_type_name(vm, iter));
+}
+
+bool pyl_iternext(VM& vm, Value iter, Value* out) {
+  Value exc = VAL_NONE;
+  IterNextStatus st = iternext_status(vm, iter, out, &exc);
+  if (st == IterNextStatus::Got) return true;
+  if (st == IterNextStatus::Exhausted) return false;
+  pyl_throw(vm, exc);  // 边界仅一次 throw
 }
 
 bool exc_is(VM& vm, Value exc, ExcKind kind) {

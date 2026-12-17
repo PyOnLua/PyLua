@@ -676,7 +676,7 @@ def check_vm_op_bare_base(files_text):
 
 
 # ---- R18（2026-11-25 去句柄化轮：「传不钉」契约的静态面）----
-# pyl_call_kw / pyl_resume 的实参在"压栈 / 写入 resume_arg"之后才成根；此前若有任何重入
+# pyl_call_status / pyl_resume 的实参在"压栈 / 写入 resume_arg"之后才成根；此前若有任何重入
 #（脚本执行/GC），调用方"只传不留"的值就会被扫。前序只许调白名单内的不重入函数；
 # 锚点行找不到一律报（fail-closed：函数被改名/改写时门禁不能静默失效）。
 # 动态面：APICHECK 档的 reentry_seq 断言（vm.cpp 两入口）
@@ -685,7 +685,7 @@ def check_vm_op_bare_base(files_text):
 R18_ENTRIES = [
     # P0 深度守卫构造器：只改 vm.call_depth/reentry_depth（超限在自增前经 pyl_error 抛出），
     # 不分配/不跑用户代码，故可与 stack_grow 同列于成根前白名单。
-    ("pyl_call_kw", re.compile(r"\bstack_raise_top\s*\("),
+    ("pyl_call_status", re.compile(r"\bstack_raise_top\s*\("),
      {"stack_grow", "call_depth_guard", "reentry_guard"}),
     ("pyl_resume", re.compile(r"co->resume_arg\s*=\s*arg\b"),
      {"pyl_error", "pyl_make_exc", "call_depth_guard", "reentry_guard"}),

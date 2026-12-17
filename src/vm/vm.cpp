@@ -287,7 +287,7 @@ static Value gen_stopiter_to_runtime(VM& vm, Value exc) {
   return re;
 }
 
-[[noreturn]] void pyl_throw(VM& vm, Value exc) {
+void pyl_prepare_throw(VM& vm, Value exc) {
   vm.err = exc;
   vm.err_pending = 1;
   // 隐式 __context__：exc_linked/exc_link 可经用户 __setattr__ 重入并搬迁异常实例——
@@ -300,6 +300,10 @@ static Value gen_stopiter_to_runtime(VM& vm, Value exc) {
     excv = vm.err;
     if (ctx != VAL_NONE && ctx != excv) exc_link(vm, excv, "__context__", ctx);
   }
+}
+[[noreturn]] void pyl_throw(VM& vm, Value exc) {
+  vm.throw_count++;
+  pyl_prepare_throw(vm, exc);
 #ifdef PYL_VM_TRACE
   {
     char tb[96];
@@ -2699,31 +2703,37 @@ static bool tb_attach_frames(VM& vm, const TbFrame* frames, uint32_t n) {
   Value ev = scope.get(es);
   pyl_inst_materialize(vm, ev);
   ev = scope.get(es);
-  TbFrame* arr = (TbFrame*)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
-                                       (size_t)n * sizeof(TbFrame));
-  if (!arr) return false;
-  memcpy(arr, frames, (size_t)n * sizeof(TbFrame));
-  ev = scope.get(es);
   Instance* in = (Instance*)v_ptr(ev);
-  if (!in) {
-    vm.alloc_fn(vm.alloc_ud, arr, (size_t)n * sizeof(TbFrame), 0);
-    return false;
-  }
+  if (!in) return false;
   inst_ensure_ext(vm, in);
   ev = scope.get(es);
   in = (Instance*)v_ptr(ev);
   InstanceExt* ex = inst_has_ext(in) ? in->ext : nullptr;
-  if (!ex) {
-    vm.alloc_fn(vm.alloc_ud, arr, (size_t)n * sizeof(TbFrame), 0);
-    return false;
+  if (!ex) return false;
+  // 重抛：既有未物化惰性帧与新的展开帧拼接（旧在前、新在后），不覆盖丢帧。
+  const uint32_t old_n = (ex->tb_lazy && ex->tb_frames) ? ex->tb_n : 0;
+  const uint32_t total = old_n + n;
+  TbFrame* arr = (TbFrame*)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
+                                       (size_t)total * sizeof(TbFrame));
+  if (!arr) return false;
+  if (old_n) memcpy(arr, ex->tb_frames, (size_t)old_n * sizeof(TbFrame));
+  memcpy(arr + old_n, frames, (size_t)n * sizeof(TbFrame));
+  // 重抛：已物化的 __traceback__ 文本保存在 prefix，物化时前置拼接。
+  if (!old_n && ex->tb_prefix == VAL_NONE && in->attrs) {
+    Value tv;
+    if (dict_get_str_internal(vm, ::pyl::root_arg(vm, in->attrs), pyl_rstr(vm, RID_TRACEBACK), &tv) &&
+        v_is_ptr(tv) && v_ptr(tv)->tt == T_STR) {
+      ex->tb_prefix = tv;
+      gc_barrier(vm, (GCObject*)in, tv);
+    }
   }
   if (ex->tb_frames) {
     vm.alloc_fn(vm.alloc_ud, ex->tb_frames, (size_t)ex->tb_n * sizeof(TbFrame), 0);
   }
   ex->tb_frames = arr;
-  ex->tb_n = n;
+  ex->tb_n = total;
   ex->tb_lazy = 1;
-  for (uint32_t i = 0; i < n; ++i)
+  for (uint32_t i = old_n; i < total; ++i)
     if (arr[i].proto) gc_barrier(vm, (GCObject*)in, v_ptrv(arr[i].proto));
   return true;
 }
@@ -2741,6 +2751,10 @@ void pyl_materialize_lazy_traceback(VM& vm, Value exc) {
   sb.init();
   sb.nofail = 1;
   SbGuard sbg(vm, sb);
+  if (v_is_ptr(ex->tb_prefix) && v_ptr(ex->tb_prefix)->tt == T_STR) {
+    Str* ps = (Str*)v_ptr(ex->tb_prefix);
+    sb.put(vm, ps->data, ps->len);
+  }
   tb_format_frames(vm, ex->tb_frames, ex->tb_n, sb);
   Str* text = sb.finish(vm, false);
   Value tv = v_ptrv(text);
@@ -5690,7 +5704,11 @@ Value pyl_call(VM& vm, Value f, Value* args, uint32_t nargs) {
   return pyl_call_kw(vm, f, args, nargs, Handle<Dict>());
 }
 
-Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Handle<Dict> kw) {
+// 调用状态内核（不抛 Python 错误）：0=成功 out=返回值；1=错误 out=异常值（vm.err 同步）。
+// 仅 wrap 真正的 C++ PylThrown（precall/bind_args 等边界错误）为状态；普通脚本错误由
+// pylV_execute 以 err_pending 返回，避免 pyl_call_kw→pyl_pcall 的二次 throw/catch。
+static int pyl_call_status(VM& vm, Value f, Value* args, uint32_t nargs, Handle<Dict> kw,
+                           Value* out) {
   PYL_APICHECK_VALUE(vm, f, "pyl_call_kw.f");
   CallDepthGuard call_depth_guard(vm, "pyl_call_kw");
   ReentryGuard reentry_guard(vm, "pyl_call_kw");
@@ -5716,27 +5734,45 @@ Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Handle<Dict> kw)
   }
 #endif
   CallInfo* entry = co->ci;
-  Value r;
-  int pr = precall(vm, top, nargs, kw);
-  if (pr == PRE_PY_FRAME) {
-    // pylV_execute 正常路径把 PylThrown 收口为返回值；只有回溯诊断等极端路径会再抛。
-    // 计数由 RAII 在异常路径也回退，否则 native/exec 深度永久漂移。
-    CallExecDepthGuard exec_guard(vm);
-    ExecOutcome ex = pylV_execute(vm, co->ci->proto->code, entry);
-    if (ex.yielded) {  // 非生成器帧路径不应 yield；防御性按错误处理
-      if (!vm.err_pending) {
-        vm.err = v_is_ptr(vm.mem_err) ? vm.mem_err : VAL_NONE;
-        vm.err_pending = 1;
+  Value r = VAL_NONE;
+  try {
+    int pr = precall(vm, top, nargs, kw);
+    if (pr == PRE_PY_FRAME) {
+      // pylV_execute 正常路径把 PylThrown 收口为返回值；只有回溯诊断等极端路径会再抛。
+      // 计数由 RAII 在异常路径也回退，否则 native/exec 深度永久漂移。
+      CallExecDepthGuard exec_guard(vm);
+      ExecOutcome ex = pylV_execute(vm, co->ci->proto->code, entry);
+      if (ex.yielded) {  // 非生成器帧路径不应 yield；防御性按错误处理
+        if (!vm.err_pending) {
+          vm.err = v_is_ptr(vm.mem_err) ? vm.mem_err : VAL_NONE;
+          vm.err_pending = 1;
+        }
       }
+      r = ex.val;
+    } else {
+      r = co->stack[top];
     }
-    r = ex.val;
-  } else {
-    r = co->stack[top];
+    // 脚本帧的 RETURN 把返回值暂居在 *done->func
+    if (co->stack_top == top) co->stack[top] = VAL_NONE;
+    stack_shrink_top(co, top);
+  } catch (const PylThrown&) {
+    *out = vm.err;
+    return 1;
   }
-  // 脚本帧的 RETURN 把返回值暂居在 *done->func
-  if (co->stack_top == top) co->stack[top] = VAL_NONE;
-  stack_shrink_top(co, top);
-  if (vm.err_pending) pyl_throw(vm, vm.err);  // 上抛到外层
+  if (vm.err_pending) {
+    *out = vm.err;
+    return 1;
+  }
+  *out = r;
+  return 0;
+}
+
+Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Handle<Dict> kw) {
+  Value r = VAL_NONE;
+  if (pyl_call_status(vm, f, args, nargs, kw, &r) != 0) {
+    pyl_prepare_throw(vm, vm.err);
+    throw PylThrown{};
+  }
   return r;
 }
 
@@ -5799,8 +5835,13 @@ int pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out) {
   uint32_t volatile localpin_n0 = vm.local_pin_n;
   uint32_t volatile mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
   try {
-  *out = pyl_call_kw(vm, f, args, nargs, Handle<Dict>());
-  if (vm.err_pending) throw PylThrown{};  // 错误码版 raise 只登记不抛：此处统一转抛
+  Value r = VAL_NONE;
+  if (pyl_call_status(vm, f, args, nargs, Handle<Dict>(), &r) != 0) {
+    if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
+    return pcall_land(vm, entry_co, entry_ci, entry_top, entry_roots_n, out,
+                      pause_depth0, localpin_n0);
+  }
+  *out = r;
   } catch (const PylThrown&) {
     if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
     return pcall_land(vm, entry_co, entry_ci, entry_top, entry_roots_n, out,

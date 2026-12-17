@@ -134,14 +134,14 @@ expect("清单里的函数在假树里都不存在 → 逐条 fail-closed 提醒
 print("R18 调用入口前序")
 import trav_check as tc
 
-bad18 = ("Value pyl_call_kw(VM& vm, Value f) {\n  gc_check(vm);\n  stack_grow(vm, co, 1);\n"
+bad18 = ("Value pyl_call_status(VM& vm, Value f) {\n  gc_check(vm);\n  stack_grow(vm, co, 1);\n"
          "  stack_raise_top(co, 1, 1);\n}\n")
 expect("实参成根前多一个 gc_check（须报）",
        len(tc.check_call_entry_prologue([("x/vm/vm.cpp", bad18)])), 1)
-gone18 = "Value pyl_call_kw(VM& vm) {\n  return v;\n}\n"
+gone18 = "Value pyl_call_status(VM& vm) {\n  return v;\n}\n"
 expect("锚点行缺失（须报——fail-closed）",
        len(tc.check_call_entry_prologue([("x/vm/vm.cpp", gone18)])), 1)
-good18 = ("Value pyl_call_kw(VM& vm, Value f) {\n  Coroutine* co = vm.co;\n"
+good18 = ("Value pyl_call_status(VM& vm, Value f) {\n  Coroutine* co = vm.co;\n"
           "  stack_grow(vm, co, 1);\n  stack_raise_top(co, 1, 1);\n}\n")
 expect("合规前序（不得报）", tc.check_call_entry_prologue([("x/vm/vm.cpp", good18)]), [])
 bad_resume = ("Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {\n"

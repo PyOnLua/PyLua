@@ -3443,7 +3443,36 @@ static void test_lazy_traceback() {
       "    raise IndexError('i')\n"
       "except IndexError as e4:\n"
       "    vd = vars(e4)\n"
-      "    vars_ok = ('__traceback__' in vd) and isinstance(vd['__traceback__'], str)\n";
+      "    vars_ok = ('__traceback__' in vd) and isinstance(vd['__traceback__'], str)\n"
+      "def inner():\n"
+      "    raise ValueError('re')\n"
+      "def mid():\n"
+      "    try:\n"
+      "        inner()\n"
+      "    except ValueError:\n"
+      "        raise\n"
+      "def outer():\n"
+      "    try:\n"
+      "        mid()\n"
+      "    except ValueError as e:\n"
+      "        return e\n"
+      "e_rr = outer()\n"
+      "tb_rr = e_rr.__traceback__\n"
+      "ok_rr = ('inner' in tb_rr and 'mid' in tb_rr and 'outer' in tb_rr)\n"
+      "def mid2():\n"
+      "    try:\n"
+      "        inner()\n"
+      "    except ValueError as e:\n"
+      "        t2 = e.__traceback__\n"
+      "        raise e\n"
+      "def outer2():\n"
+      "    try:\n"
+      "        mid2()\n"
+      "    except ValueError as e:\n"
+      "        return e\n"
+      "e_rr2 = outer2()\n"
+      "tb_rr2 = e_rr2.__traceback__\n"
+      "ok_rr2 = ('inner' in tb_rr2 and 'mid2' in tb_rr2 and 'outer2' in tb_rr2)\n";
   CHECK(pyl_run_source_env(vm, src2, (uint32_t)strlen(src2), "<lazytb2>",
                            ::pyl::root_arg<Dict>(vm, env)) == 0);
   env = (Dict*)v_ptr(vm.co->roots[p_env]);
@@ -3460,9 +3489,70 @@ static void test_lazy_traceback() {
   CHECK(v == VAL_TRUE);
   CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "vars_ok"), &v));
   CHECK(v == VAL_TRUE);
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "ok_rr"), &v));
+  CHECK(v == VAL_TRUE);
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "ok_rr2"), &v));
+  CHECK(v == VAL_TRUE);
   gc_unpin(vm, p_env);
   vm_destroy(vmp);
   mark("[lazy-tb] done\n");
+}
+
+// W2b：pyl_call_status/pyl_iternext_status 不再让 pcall/iternext 内层二次 throw。
+static void test_iternext_no_double_throw() {
+  mark("[iterthrow] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  Dict* env = pyl_new_dict(vm);
+  uint32_t p_env = gc_pin(vm, v_ptrv(env));
+  const char* src =
+      "class StopIt:\n"
+      "    def __iter__(self): return self\n"
+      "    def __next__(self): raise StopIteration\n"
+      "class ErrIt:\n"
+      "    def __iter__(self): return self\n"
+      "    def __next__(self): raise ValueError('boom')\n"
+      "def bad():\n"
+      "    raise ValueError('x')\n"
+      "si = StopIt()\n"
+      "ei = ErrIt()\n";
+  CHECK(pyl_run_source_env(vm, src, (uint32_t)strlen(src), "<iterthrow>",
+                           ::pyl::root_arg<Dict>(vm, env)) == 0);
+  env = (Dict*)v_ptr(vm.co->roots[p_env]);
+  Value si = VAL_NONE, ei = VAL_NONE, bad = VAL_NONE;
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "si"), &si));
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "ei"), &ei));
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "bad"), &bad));
+  {
+  RootScope scope(vm);
+  auto s_si = scope.slot(si), s_ei = scope.slot(ei), s_bad = scope.slot(bad);
+
+  Value out = VAL_NONE;
+  uint64_t t0 = vm.throw_count;
+  CHECK(!pyl_iternext(vm, scope.get(s_si), &out));  // StopIteration → 耗尽
+  CHECK(vm.throw_count - t0 == 1);  // 仅 __next__ 内 raise 一次；pcall/iternext 无二次 throw
+  CHECK(vm.err_pending == 0);
+
+  t0 = vm.throw_count;
+  bool threw = false;
+  try {
+    (void)pyl_iternext(vm, scope.get(s_ei), &out);
+  } catch (const PylThrown&) {
+    threw = true;
+  }
+  CHECK(threw);
+  CHECK(vm.throw_count - t0 == 2);  // raise 一次 + 公开边界一次
+  vm.err_pending = 0;               // 直接 C++ 捕获后复原
+
+  t0 = vm.throw_count;
+  Value exc = VAL_NONE;
+  CHECK(pyl_pcall(vm, scope.get(s_bad), nullptr, 0, &exc) == 1);
+  CHECK(vm.throw_count - t0 == 1);  // pcall 状态化：仅 __call__ 内 raise 一次
+  CHECK(vm.err_pending == 0);
+  }
+  gc_unpin(vm, p_env);
+  vm_destroy(vmp);
+  mark("[iterthrow] done\n");
 }
 
 // Host ABI：Conv<std::vector<T>>::to 必须走 list_reserve（内联缓冲不能 realloc）
@@ -7155,6 +7245,7 @@ int main(int argc, char** argv) {
     {"gc_finalizer_reentrant", test_gc_finalizer_reentrant_collect},
     {"gc_old_finalizable_list", test_gc_old_finalizable_list},
     {"lazy_traceback", test_lazy_traceback},
+    {"iternext_no_double_throw", test_iternext_no_double_throw},
     {"conv_vector_inline", test_conv_vector_inline},
     {"gc_sweep_barrier", test_gc_sweep_barrier},
     {"type_namespace_purify", test_type_namespace_purify},

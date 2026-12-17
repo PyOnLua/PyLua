@@ -360,6 +360,7 @@ struct TbFrame {
 struct InstanceExt {
   Value payload; void* host; Type* host_type;
   TbFrame* tb_frames; uint32_t tb_n; uint8_t tb_lazy;
+  Value tb_prefix;  // 重抛前已物化的 __traceback__ 文本（惰性帧追加在其后）
 };
 // slot_cap bit31 = 带 InstanceExt（低 31 位为 slot 容量）。
 constexpr uint32_t INST_EXT_BIT = 0x80000000u;
@@ -968,6 +969,7 @@ struct VM {
   Value not_impl;
   // ---- per-VM 状态 ----
   uint64_t rng_state;   // random 内核状态（xorshift64*；每 VM 独立）
+  uint64_t throw_count; // 诊断计数：pyl_throw 调用次数（W2b 回归：API 边界不重复抛）
   void* ext_states;     // 插件私有状态链（.pil 经 api->vm_state_get/set；vm_destroy 释放）
   uint32_t recursion_limit;  // sys.get/setrecursionlimit（API 记录值；安全上限由 PYL_MAX_FRAME_DEPTH/入口守卫把守）
   uint32_t call_depth;       // P0：CallDepthGuard 当前嵌套深度（C++ 调用入口/回调桥）
@@ -1584,6 +1586,8 @@ Value    pyl_lookup_special(VM& vm, Value self, Str* name);
 // 三描述符构造（prim_type_call PK_PROPERTY/PK_CLASSMETHOD/PK_STATICMETHOD 承接；pk 取 PrimKind）
 Value    pyl_descr_construct(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw, uint8_t pk);
 int      pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw);  // IC 消费：1=方法 2=值 3=慢路径（自身不重入）
+void     pyl_prepare_throw(VM& vm, Value exc);  // 登记 pending + 隐式 __context__，不抛
+[[noreturn]] void pyl_throw(VM& vm, Value exc);
 int      pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out);  // 0 ok / 1 err(out=exc)
 // 原生保护调用：pyl_pcall 同款落点下运行 fn(vm, ud)——fn 内抛错（分配失败/脚本异常上抛）被本层接住，*out=异常值、返回 1
 int      pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out);
