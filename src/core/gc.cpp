@@ -1852,6 +1852,7 @@ void gc_full(VM& vm) {
   gc_note_major_end(vm);
   gc_drain_weak_callbacks(vm);
   gc_pool_sweep(vm);
+  gc_shrink_suspended_stacks(vm);
 #ifdef PYLUA_APICHECK
   pyl_str_pos_check(vm);
 #endif
