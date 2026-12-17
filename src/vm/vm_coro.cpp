@@ -258,6 +258,7 @@ void unwind_inline_resumes_to(VM& vm, InlineResume* stop_top, uint32_t stop_n,
         gen->ci->next = nullptr;
         ci_free(vm, bad);
       }
+      stack_shrink_top(gen, 0);
       gen->status = CO_DEAD;
       gen->active_frames = 0;
       gen->roots_n = 0;
@@ -629,6 +630,7 @@ resume_err_recover:
     stack_shrink_top(co, (uint32_t)(bad->func - co->stack));
     ci_free(vm, bad);
   }
+  stack_shrink_top(co, 0);
   vm.co = rf.caller;
   co->active_frames = 0;
   co->roots_n = co_roots_n0;

@@ -477,8 +477,10 @@ static void gc_trav_module(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
 }
 static void gc_trav_coroutine(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
   Coroutine* co = (Coroutine*)o;
-  for (uint32_t i = 0; i < co->stack_top && i < co->stacksize; i++)
-    gc_mark_value(v, &co->stack[i]);
+  if (co->status != CO_DEAD) {
+    for (uint32_t i = 0; i < co->stack_top && i < co->stacksize; i++)
+      gc_mark_value(v, &co->stack[i]);
+  }
   // CI_INIT_RET 帧的 self 独立根：脚本可改写/覆盖 base[0]（self=…、*args、del self），
   // 只靠参数槽会漏根——GC 回收后 RETURN 返回悬垂实例。
   for (CallInfo* c = co->base_ci.next; c; c = c->next) {
@@ -522,7 +524,6 @@ static void gc_rescan_coroutines_minor(VM& vm) {
     if (!co || co == &vm.main_co) continue;
     if (co->status == CO_DEAD) {
       if (v_is_ptr(co->yield_value)) gc_mark_value(vm, &co->yield_value);
-      if (co->open_upvals) gc_mark_obj(vm, (GCObject**)&co->open_upvals);
       continue;
     }
     const bool parked = co->status == CO_SUSPENDED || co->status == CO_NEW;
@@ -1737,6 +1738,7 @@ static void gc_on_collection_end(void* user, bool major) {
   VM& vm = *static_cast<VM*>(user);
   if (major) {
     gc_bump_addr_epoch(vm);   // 老年代清扫释放/复用地址 → 老年代键槽失效
+    gc_bump_young_epoch(vm);  // 含老年代 key2 的 young-keyed IC 同样须随 major 清扫失效
     vm.gc.oom_pending = 0;
     gc_note_major_end(vm);    // 先于 drain_finalizers 收口本周期：避免 __del__ 抛错或重入污染新周期
     gc_pool_sweep(vm);

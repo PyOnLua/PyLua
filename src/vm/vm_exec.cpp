@@ -167,9 +167,8 @@ constexpr uintptr_t IC_PTR_BIT = (uintptr_t)1 << 63;
 static inline void ic_fill(VM& vm, ICSlot* ic) {
   const bool k1_young = (ic->key1 & IC_PTR_BIT) &&
                         !mm::hb_is_old((const GCObject*)(ic->key1 & ~IC_PTR_BIT));
-  const bool k2_young = (ic->kind == 10 || ic->kind == 11) && ic->key2 != 0 &&
-                        !mm::hb_is_old((const GCObject*)ic->key2);
-  // 混合代际（old 类型 + young 对象）：不缓存，避免 young 对象搬迁或死后误命中
+  const bool k2_young = ic->key2 != 0 && !mm::hb_is_old((const GCObject*)ic->key2);
+  // 混合代际（old 类型/容器 + young 键/串）：不缓存，避免 young 对象搬迁或死后误命中
   if (!k1_young && k2_young) {
     ic->valid = 0;
     return;
@@ -434,13 +433,15 @@ static bool vm_handle_exception_landing(
     else if (vm.inl_top && vm.inl_top->gen == vm.co)
       vm.co->roots_n = vm.inl_top->gen_roots_n0;
   }
-  Root<Value> saved_err(RootLocalTag{}, vm, vm.err);
+  if (vm.gc.heap) vm.gc.heap->errors().clear();
+  Value saved_err_v = vm.err;
+  Root<Value> saved_err(RootLocalTag{}, vm, saved_err_v);
   bool handled = false;
   try {
     mon_raise_landing(vm);
     handled = unwind_find(vm, entry_ci, &ci, &base, &proto, &pc);
   } catch (...) {
-    vm.err = saved_err;
+    vm.err = saved_err_v;
     vm.err_pending = 1;
   }
   if (!handled) {
@@ -545,7 +546,7 @@ static int vm_op_tailcall(VM& vm, Instruction inst, Instruction* pc) {
       close_upvals_from(vm, base);
       uint32_t base_off = (uint32_t)(base - co->stack);
       uint32_t caller_fi = base_off - 1;
-      Root<Value> saved_caller_fn(RootLocalTag{}, vm, co->stack[caller_fi]);
+      Root<Value> saved_caller_fn(vm, co->stack[caller_fi]);
       {
         uint32_t old_end = fi + 1 + nargs;
         memmove(co->stack + caller_fi, co->stack + fi, (size_t)(1 + nargs) * sizeof(Value));
@@ -572,7 +573,7 @@ static int vm_op_tailcall(VM& vm, Instruction inst, Instruction* pc) {
       try {
         bind_args(vm, fi, fn, nargs, kw);
       } catch (...) {
-        co->stack[caller_fi] = saved_caller_fn;
+        co->stack[caller_fi] = saved_caller_fn.get();
         ci->proto = caller_proto;
         ci->saved_pc = caller_saved_pc;
         ci->frame_top = caller_frame_top;
@@ -1997,8 +1998,8 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
           Function* fn = (Function*)co_;
           if (!(fn->p->flags & PF_GENERATOR)) {
             if (push_pyframe(vm, fi, fn, nargs, Handle<Dict>()) == PRE_PY_FRAME) {
-              ci = vm.co->ci; base = ci->base; proto = ci->proto; pc = proto->code;
-              DISPATCH_NEXT();
+              pc = vm.co->ci->proto->code;
+              VM_BREAK();
             }
             gc_safepoint_blocked(vm);
             VM_BREAK();
@@ -2197,11 +2198,8 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
     }
     VM_CASE(TAILCALL) {
       if (vm_op_tailcall(vm, inst, pc)) {
-        ci = vm.co->ci;
-        base = ci->base;
-        proto = ci->proto;
-        pc = proto->code;
-        DISPATCH_NEXT();
+        pc = vm.co->ci->proto->code;
+        VM_BREAK();
       }
       VM_BREAK();
     }

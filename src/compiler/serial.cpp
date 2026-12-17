@@ -703,12 +703,24 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   Proto* p = alloc_proto(vm, ncode, nk, nprotos, nup, npn, ntry, nkwo, nvn, nlv);
   if (!p) return nullptr;  // 分配失败
   p->name = name;
+  if (p->name) gc_barrier(vm, (GCObject*)p, v_ptrv(p->name));
   p->source = source;
+  if (p->source) gc_barrier(vm, (GCObject*)p, v_ptrv(p->source));
   p->module_name = modname;
-  if (has_annot) p->annot = pyl_str_new(vm, annot.p, annot.n, true);
+  if (p->module_name) gc_barrier(vm, (GCObject*)p, v_ptrv(p->module_name));
+  if (has_annot) {
+    p->annot = pyl_str_new(vm, annot.p, annot.n, true);
+    if (p->annot) gc_barrier(vm, (GCObject*)p, v_ptrv(p->annot));
+  }
   // v8：文档串不驻留（可能很长、只读）；限定名驻留（短、常比较）
-  if (has_doc) p->doc = pyl_str_new(vm, docv.p, docv.n, false);
-  if (has_qual) p->qualname = pyl_str_new(vm, qualv.p, qualv.n, true);
+  if (has_doc) {
+    p->doc = pyl_str_new(vm, docv.p, docv.n, false);
+    if (p->doc) gc_barrier(vm, (GCObject*)p, v_ptrv(p->doc));
+  }
+  if (has_qual) {
+    p->qualname = pyl_str_new(vm, qualv.p, qualv.n, true);
+    if (p->qualname) gc_barrier(vm, (GCObject*)p, v_ptrv(p->qualname));
+  }
   p->first_line = first_line;
   p->nposonly = nposonly;
   if (ser_host_le()) {
@@ -742,15 +754,28 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
     else p->k[i] = VAL_NONE;
     gc_barrier(vm, (GCObject*)p, p->k[i]);  // 反序列化可能在 GCS_SWEEP 内：Proto 为 OLD，BigInt 等常量可为幼年
   }
-  for (uint32_t i = 0; i < nprotos; i++) p->protos[i] = children[i];
+  for (uint32_t i = 0; i < nprotos; i++) {
+    p->protos[i] = children[i];
+    if (p->protos[i]) gc_barrier(vm, (GCObject*)p, v_ptrv(p->protos[i]));
+  }
   for (uint32_t i = 0; i < nup; i++) {
     p->upvals[i].name = us[i].name;
+    if (p->upvals[i].name) gc_barrier(vm, (GCObject*)p, v_ptrv(p->upvals[i].name));
     p->upvals[i].instack = us[i].instack;
     p->upvals[i].idx = us[i].idx;
   }
-  for (uint32_t i = 0; i < npn; i++) p->param_names[i] = pns[i];
-  for (uint32_t i = 0; i < nkwo; i++) p->kwonly_names[i] = kwos[i];
-  for (uint32_t i = 0; i < nvn; i++) p->varnames[i] = vns[i];
+  for (uint32_t i = 0; i < npn; i++) {
+    p->param_names[i] = pns[i];
+    if (p->param_names[i]) gc_barrier(vm, (GCObject*)p, v_ptrv(p->param_names[i]));
+  }
+  for (uint32_t i = 0; i < nkwo; i++) {
+    p->kwonly_names[i] = kwos[i];
+    if (p->kwonly_names[i]) gc_barrier(vm, (GCObject*)p, v_ptrv(p->kwonly_names[i]));
+  }
+  for (uint32_t i = 0; i < nvn; i++) {
+    p->varnames[i] = vns[i];
+    if (p->varnames[i]) gc_barrier(vm, (GCObject*)p, v_ptrv(p->varnames[i]));
+  }
   for (uint32_t i = 0; i < nlv; i++) p->localvars[i] = lvs[i];
   for (uint32_t i = 0; i < ntry; i++) p->tryb[i] = tbs[i];
   p->numparams = numparams;

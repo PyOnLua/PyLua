@@ -115,6 +115,9 @@ class OldSpace {
   }
   template <typename Fn>
   void for_each_with_sweep_flag(Fn&& fn) const {
+    const OldPage* cur_pg = (sweeping_ && sweep_page_idx_ < sweep_pages_.size())
+                                ? sweep_pages_[sweep_page_idx_]
+                                : nullptr;
     for (OldPage* pg : pages_) {
       if (!pg) continue;
       const bool in_sweep = (pg->in_sweep != 0);
@@ -128,8 +131,10 @@ class OldSpace {
         while (w) {
           uint32_t b = old_ctz64(w);
           uint32_t idx = wi * 64u + b;
-          if (idx < pg->obj_count)
-            fn(reinterpret_cast<GCObject*>(pg->base + (size_t)idx * pg->obj_size), in_sweep);
+          if (idx < pg->obj_count) {
+            const bool unswept = in_sweep && !(pg == cur_pg && idx < sweep_slot_);
+            fn(reinterpret_cast<GCObject*>(pg->base + (size_t)idx * pg->obj_size), unswept);
+          }
           w &= w - 1u;
         }
       }

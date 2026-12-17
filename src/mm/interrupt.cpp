@@ -59,7 +59,7 @@ void InterruptSource::install() noexcept {
   std::memset(&sa, 0, sizeof(sa));
   sa.sa_handler = &mm_sigint_handler;
   sigemptyset(&sa.sa_mask);
-  sa.sa_flags = SA_RESTART;
+  sa.sa_flags = 0;
   if (sigaction(SIGINT, &sa, &g_prev_action) == 0) {
     g_prev_valid = true;
   } else {

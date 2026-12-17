@@ -949,11 +949,31 @@ int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
       if (c == VAL_UNDEF)
         pyl_error(vm, EXC_TYPE, "'%s' object is not callable", pyl_type_name(vm, f));
       Value self = f;
+      if (v_is_ptr(c)) {
+        uint8_t ctt = v_ptr(c)->tt;
+        if (ctt == T_WRAPPER) {
+          Wrapper* w = (Wrapper*)v_ptr(c);
+          if (w->kind == W_STATICMETHOD) {
+            co->stack[func_idx] = w->a;
+            return precall(vm, func_idx, nargs, kw, hops + 1);
+          }
+          if (w->kind == W_CLASSMETHOD) {
+            co->stack[func_idx] = w->a;
+            for (uint32_t i = nargs; i >= 1; i--)
+              co->stack[func_idx + 1 + i] = co->stack[func_idx + i];
+            co->stack[func_idx + 1] = v_ptrv(in->type);
+            return precall(vm, func_idx, nargs + 1, kw, hops + 1);
+          }
+        } else if (ctt == T_FUNCTION || ctt == T_NATIVE || ctt == T_LRU) {
+          co->stack[func_idx] = c;
+          for (uint32_t i = nargs; i >= 1; i--)
+            co->stack[func_idx + 1 + i] = co->stack[func_idx + i];
+          co->stack[func_idx + 1] = self;
+          return precall(vm, func_idx, nargs + 1, kw, hops + 1);
+        }
+      }
       co->stack[func_idx] = c;
-      for (uint32_t i = nargs; i >= 1; i--)
-        co->stack[func_idx + 1 + i] = co->stack[func_idx + i];
-      co->stack[func_idx + 1] = self;
-      return precall(vm, func_idx, nargs + 1, kw, hops + 1);
+      return precall(vm, func_idx, nargs, kw, hops + 1);
     }
     case T_PLUGIN: {
       // v5：插件对象 __call__ 钩子。宿主设置 ext 帧上下文供 api->arg/nargs/kwarg；
@@ -1077,6 +1097,7 @@ __attribute__((noinline)) void pyl_land_recover(VM& vm,
   // Root<Value> 先收口：被异常展开抛弃的帧里的 &局部 已失效，必须在任何可能再跑 GC/用户
   // 代码之前摘链（已退栈帧的节点随析构摘除，这里按水位兜底清理落点帧遗留节点）。
   pyl_addr_root_land(vm, addr_root_n0);
+  if (vm.gc.heap) vm.gc.heap->errors().clear();
   // 注意：不能在这里按 abi_temp_floor 截断。pyl_land_recover 的落点可能在外层插件帧内部
   // （如 f_parse 内的 pcall_native），截断会把外层仍存活的临时句柄作废。各自帧在正常返回
   // 时释放；异常抛弃的帧由最外层插件入口/宿主 pcall 收口。

@@ -108,7 +108,9 @@ void Heap::for_each_young_object(ObjectFn fn, void* ctx) const {
 void Heap::register_type(TypeTag tt, const TypeDescriptor& desc) noexcept {
   if (tt >= kTypeCount) return;
   types_[tt] = desc;
-  if ((desc.flags & (kTypeMovable | kTypeNonMoving)) == 0) {
+  if (desc.flags & kTypeWeak) {
+    types_[tt].flags = (types_[tt].flags & ~kTypeMovable) | kTypeNonMoving;
+  } else if ((desc.flags & (kTypeMovable | kTypeNonMoving)) == 0) {
     types_[tt].flags |= kTypeNonMoving;
   }
 }
@@ -773,7 +775,7 @@ void Heap::trace_remembered(bool in_major_sweep) {
         for (size_t wi = 0; wi < bits.size(); ++wi) {
           uint64_t w = bits[wi];
           while (w) {
-            const uint32_t b = static_cast<uint32_t>(__builtin_ctzll(w));
+            const uint32_t b = mm_ctz64(w);
             w &= w - 1u;
             const uint64_t bit = uint64_t{1} << b;
             bits[wi] &= ~bit;
@@ -1123,7 +1125,13 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
   std::vector<Value*> saved_weak;
   if (saved_phase != Phase::Idle) saved_weak.swap(weak_slots_);
   std::vector<GCObject*> saved_gray;
-  if (saved_phase == Phase::MajorPropagate) saved_gray.swap(gray_);
+  if (saved_phase == Phase::MajorPropagate) {
+    // 仅保留老年代灰对象：young 幸存者与晋升对象在 minor 结束时会由 promoted_this_minor_ /
+    // remark_young_cb 重新置灰；若把 young 指针留在 saved_gray，young_.sweep 释放 chunk 后会 UAF。
+    for (GCObject* obj : gray_) {
+      if (obj && hb_is_old(obj)) push_or_abort(saved_gray, obj);
+    }
+  }
 
   in_gc_ = true;
   in_minor_ = true;
@@ -1231,7 +1239,7 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
   // （旧子对象保活 + 晋升对象进入随后的 old begin_sweep 快照前获得本轮 major 标记）。
   if (saved_phase == Phase::MajorPropagate) {
     for (GCObject* obj : saved_gray) {
-      if (obj && hb_is_old(obj)) push_or_abort(gray_, obj);
+      push_or_abort(gray_, obj);
     }
     for (GCObject* obj : promoted_this_minor_) {
       if (obj) mark_object(obj);

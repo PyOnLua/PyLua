@@ -21,6 +21,10 @@
 
 #include "value.h"
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
 #define PYL_MM_LIKELY(x) __builtin_expect(!!(x), 1)
 #define PYL_MM_UNLIKELY(x) __builtin_expect(!!(x), 0)
@@ -38,6 +42,16 @@
 #endif
 
 namespace pyl::mm {
+
+static inline uint32_t mm_ctz64(uint64_t x) noexcept {
+#ifdef _MSC_VER
+  unsigned long idx = 0;
+  _BitScanForward64(&idx, x);
+  return static_cast<uint32_t>(idx);
+#else
+  return static_cast<uint32_t>(__builtin_ctzll(x));
+#endif
+}
 
 // ---- Immix 几何 ----
 inline constexpr size_t kBlockBytes = 32u * 1024u;
