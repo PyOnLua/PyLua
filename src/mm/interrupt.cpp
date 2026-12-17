@@ -14,6 +14,7 @@ namespace pyl::mm {
 namespace {
 
 std::atomic<bool> g_interrupted{false};
+std::atomic<uint64_t> g_interrupt_epoch{0};
 
 static_assert(std::atomic<bool>::is_always_lock_free,
               "interrupted 标志必须无锁，才能安全用于信号处理器");
@@ -23,6 +24,7 @@ BOOL WINAPI mm_console_ctrl_handler(DWORD type) noexcept {
   switch (type) {
     case CTRL_C_EVENT:
     case CTRL_BREAK_EVENT:
+      g_interrupt_epoch.fetch_add(1, std::memory_order_release);
       g_interrupted.store(true, std::memory_order_relaxed);
       return TRUE;  // 已处理，不终止进程
     default:
@@ -31,11 +33,12 @@ BOOL WINAPI mm_console_ctrl_handler(DWORD type) noexcept {
 }
 #else
 extern "C" void mm_sigint_handler(int) noexcept {
+  g_interrupt_epoch.fetch_add(1, std::memory_order_release);
   g_interrupted.store(true, std::memory_order_relaxed);
 }
 #endif
 
-std::atomic<bool> g_installed{false};
+int g_install_refcount = 0;
 #if !defined(_WIN32)
 struct sigaction g_prev_action;
 bool g_prev_valid = false;
@@ -46,10 +49,9 @@ std::mutex g_sig_mu;  // install/uninstall 串行化（g_prev_action 保护；L5
 
 void InterruptSource::install() noexcept {
   std::lock_guard<std::mutex> lk(g_sig_mu);
-  bool expected = false;
-  if (!g_installed.compare_exchange_strong(expected, true)) return;
+  if (g_install_refcount++ > 0) return;
 #if defined(_WIN32)
-  if (!SetConsoleCtrlHandler(mm_console_ctrl_handler, TRUE)) g_installed.store(false);
+  if (!SetConsoleCtrlHandler(mm_console_ctrl_handler, TRUE)) --g_install_refcount;
 #else
   struct sigaction sa;
   std::memset(&sa, 0, sizeof(sa));
@@ -59,14 +61,15 @@ void InterruptSource::install() noexcept {
   if (sigaction(SIGINT, &sa, &g_prev_action) == 0) {
     g_prev_valid = true;
   } else {
-    g_installed.store(false);
+    --g_install_refcount;
   }
 #endif
 }
 
 void InterruptSource::uninstall() noexcept {
   std::lock_guard<std::mutex> lk(g_sig_mu);
-  if (!g_installed.exchange(false)) return;
+  if (g_install_refcount <= 0) return;
+  if (--g_install_refcount > 0) return;
 #if defined(_WIN32)
   SetConsoleCtrlHandler(mm_console_ctrl_handler, FALSE);
 #else
@@ -85,6 +88,7 @@ void InterruptSource::uninstall() noexcept {
 }
 
 void InterruptSource::request() noexcept {
+  g_interrupt_epoch.fetch_add(1, std::memory_order_release);
   g_interrupted.store(true, std::memory_order_relaxed);
 }
 
@@ -94,6 +98,10 @@ bool InterruptSource::take() noexcept {
 
 bool InterruptSource::peek() noexcept {
   return g_interrupted.load(std::memory_order_acquire);
+}
+
+uint64_t InterruptSource::epoch() noexcept {
+  return g_interrupt_epoch.load(std::memory_order_acquire);
 }
 
 }  // namespace pyl::mm

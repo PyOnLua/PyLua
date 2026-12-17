@@ -1872,8 +1872,7 @@ static size_t gc_major_budget(const GC& g) {
 void gc_check(VM& vm) {
   gc_assert_allowed(vm, "gc_check");
   GC& g = vm.gc;
-  if (mm::InterruptSource::take()) {
-    if (!g.heap) return;
+  if (g.heap && g.heap->take_interrupt()) {
     g.heap->raise_keyboard_interrupt();  // 置 pending + 抛 PylThrown（即使 freeze/user_pause 也响应）
   }
   if (!g.heap || g.freeze || g.user_pause) return;
@@ -1931,7 +1930,7 @@ void gc_check(VM& vm) {
       g.old_limit_armed = 0;  // 等回落到 7/8 以下再启用（同上，防抖）
     }
     // Phase 2：启动增量 major（入口先做一轮 STW full-minor 收口 young），随后按
-    // 分配债预算在安全点分步推进；major 期间新分配强制进老年代（内核保证）。
+    // 分配债预算在安全点分步推进；major 期间新分配仍走 allocate_impl 默认路径。
     const bool no_move = (g.move_freeze != 0) || (g.exec_depth > 1);
     h.start_major(no_move);  // 内部 full-minor 的地址代际推进由 on_collection_end 钩子负责
     if (h.major_active()) {

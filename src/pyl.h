@@ -1087,7 +1087,7 @@ void  gc_check(VM& vm);
 inline bool gc_due(VM& vm) {
   GC& g = vm.gc;
   // Ctrl+C 必须能打断紧循环/GC 冻结区：中断标志优先于 freeze/user_pause 门控。
-  if (mm::InterruptSource::peek()) return true;
+  if (g.heap ? g.heap->peek_interrupt() : mm::InterruptSource::peek()) return true;
   if (g.freeze || g.user_pause || !g.heap) return false;
   mm::Heap& h = *g.heap;
   if (h.major_active()) return true;

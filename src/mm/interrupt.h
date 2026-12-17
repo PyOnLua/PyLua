@@ -15,6 +15,8 @@
 // ============================================================================
 #pragma once
 
+#include <cstdint>
+
 namespace pyl::mm {
 
 class InterruptSource {
@@ -31,6 +33,9 @@ class InterruptSource {
 
   // 只查询不清除。
   [[nodiscard]] static bool peek() noexcept;
+
+  // 单调中断代际（per-VM/Heap 独立消费，互不抢占）。
+  [[nodiscard]] static uint64_t epoch() noexcept;
 };
 
 }  // namespace pyl::mm

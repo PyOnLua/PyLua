@@ -89,7 +89,8 @@ static inline void gc_safepoint_blocked(VM& vm) { gc_safepoint(vm); }
 static inline bool gc_backedge_due(VM& vm) {
   GC& g = vm.gc;
   // Ctrl+C：信号处理器只置位，回边是紧循环里唯一稳定到达的安全点（审计-16 H6）。
-  if (__builtin_expect(mm::InterruptSource::peek(), 0)) return true;
+  if (__builtin_expect(g.heap ? g.heap->peek_interrupt() : mm::InterruptSource::peek(), 0))
+    return true;
   if (__builtin_expect(g.heap && g.heap->major_active(), 0)) return true;
   if (__builtin_expect(g.oom_pending || g.stress, 0)) return true;
   if (g.heap && g.heap->young_used() > g.minor_threshold) return true;
@@ -2615,7 +2616,7 @@ static void unwind_inline_resumes_to(VM& vm, InlineResume* stop_top, uint32_t st
 // ---- 异常回溯：查零开销异常表；命中返回 true 并设置入口状态 ----
 static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** base_io,
                         Proto** proto_io, Instruction** pc_io) {
-  // 【隐式不变量声明】下方沿途使用/尾端写出的 ci->base 派生裸指针（base）跨 vm.tb.printfmt / dict_set(__traceback__) 等调用后仍有效，依赖两条全局事实：(a) stack_shrink_memory 未启用（GC 期间栈只涨不缩——gc.cpp 挂起注释）；(b) 窗口内无用户代码可跑。任一事实被未来变更打破时，此处须改为恒稳 ci 重取。
+  // 【隐式不变量声明】下方沿途使用/尾端写出的 ci->base 派生裸指针（base）跨 vm.tb.printfmt / dict_set(__traceback__) 等调用后仍有效，依赖两条全局事实：(a) 仅对非当前运行中的挂起协程执行 stack_shrink_memory（当前协程 vm.co 栈只涨不缩）；(b) 窗口内无用户代码可跑。任一事实被未来变更打破时，此处须改为恒稳 ci 重取。
   bool tb_echoed = false;  // 仅最内帧回显源码行（错误点）
   // nogc: 本循环只做异常表查找/诊断文件读取/字典写入，不执行脚本代码
   for (;;) {
@@ -2857,6 +2858,21 @@ struct ExecOutcome {
   Value val;
   uint8_t yielded;
 };
+
+// ---- OP_CONCAT 冷路径拆出，避免 SbGuard RAII 污染 pylV_execute 主循环 ----
+static PYL_MM_NOINLINE void vm_op_concat_slow(VM& vm, uint32_t a, uint32_t b, uint32_t c) {
+  StrBuf sb;
+  sb.init();
+  SbGuard sbg(vm, sb);  // P1-2：迭代中 pyl_strvalue 经 __str__ 可抛（含非 PylThrown）
+  for (uint32_t r = b; r <= c; r++) {
+    Value rv = vm.co->ci->base[r];  // B 轨：逐项经恒稳 ci 重取（__str__ 可重入搬栈）
+    chk_def(vm, rv);
+    Str* s = pyl_strvalue(vm, rv);
+    sb.put(vm, s->data, s->len);
+  }
+  Value sv = v_ptrv(sb.finish(vm, false));
+  vm.co->ci->base[a] = sv;  // B 轨：写回经恒稳 ci
+}
 
 static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
   vm.reentry_seq++;  // 传不钉契约：自此可能跑脚本（指令尾 gc_check 可重入）
@@ -5069,17 +5085,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         gc_safepoint_blocked(vm);
         VM_BREAK();
       }
-      StrBuf sb;
-      sb.init();
-      SbGuard sbg(vm, sb);  // P1-2：迭代中 pyl_strvalue 经 __str__ 可抛（含非 PylThrown）
-      for (uint32_t r = i_b(inst); r <= i_c(inst); r++) {
-        Value rv = vm.co->ci->base[r];  // B 轨：逐项经恒稳 ci 重取（__str__ 可重入搬栈）
-        chk_def(vm, rv);
-        Str* s = pyl_strvalue(vm, rv);
-        sb.put(vm, s->data, s->len);
-      }
-      Value sv = v_ptrv(sb.finish(vm, false));
-      vm.co->ci->base[i_a(inst)] = sv;  // B 轨：写回经恒稳 ci
+      vm_op_concat_slow(vm, i_a(inst), i_b(inst), i_c(inst));
       gc_safepoint_blocked(vm);
       VM_BREAK();
     }

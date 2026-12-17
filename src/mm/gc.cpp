@@ -72,6 +72,7 @@ Heap::Heap(const Allocator& alloc, const HeapConfig& cfg)
   weak_slots_.reserve(64);
   old_weak_.reserve(64);
   final_queue_.reserve(64);
+  seen_interrupt_epoch_ = InterruptSource::epoch();
 }
 
 Heap::~Heap() { destroy_all(); }
@@ -832,11 +833,25 @@ void Heap::write_barrier_holder(GCObject* holder) {
 // ===========================================================================
 // 收集
 // ===========================================================================
+bool Heap::peek_interrupt() const noexcept {
+  return InterruptSource::epoch() != seen_interrupt_epoch_ || InterruptSource::peek();
+}
+
+bool Heap::take_interrupt() noexcept {
+  const uint64_t ep = InterruptSource::epoch();
+  const bool legacy = InterruptSource::take();
+  if (ep != seen_interrupt_epoch_) {
+    seen_interrupt_epoch_ = ep;
+    return true;
+  }
+  return legacy;
+}
+
 void Heap::safepoint() {
   assert_gc_allowed("safepoint");
 
   // Ctrl+C：信号处理器只置位；这里走常规错误路径（PylThrown）。
-  if (InterruptSource::take()) raise_keyboard_interrupt();
+  if (take_interrupt()) raise_keyboard_interrupt();
 
   if (phase_ != Phase::Idle) {
     (void)major_step(256u * 1024u);
@@ -853,7 +868,7 @@ void Heap::safepoint() {
 bool Heap::collect_minor(bool promote_all, bool no_move) {
   if (in_gc_ || phase_ != Phase::Idle) return false;
   assert_gc_allowed("collect_minor");
-  if (InterruptSource::take()) raise_keyboard_interrupt();
+  if (take_interrupt()) raise_keyboard_interrupt();
 
   in_gc_ = true;
   in_minor_ = true;
@@ -964,7 +979,7 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
 void Heap::start_major(bool no_move) {
   if (in_gc_ || phase_ != Phase::Idle) return;
   assert_gc_allowed("start_major");
-  if (InterruptSource::take()) raise_keyboard_interrupt();
+  if (take_interrupt()) raise_keyboard_interrupt();
 
   // major 期间不分配 young：入口先把现存 young 收口（空 young 也算一次 minor，
   // 与旧引擎“full 前必做 full minor”的计数/语义一致）。

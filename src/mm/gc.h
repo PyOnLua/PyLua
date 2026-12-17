@@ -272,6 +272,10 @@ class Heap {
   }
   void assert_gc_allowed(const char* site) const;
 
+  // per-Heap 中断代际检查/消费（避免多 VM 互相抢占 Ctrl+C）。
+  [[nodiscard]] bool peek_interrupt() const noexcept;
+  [[nodiscard]] bool take_interrupt() noexcept;
+
  private:
   struct ConservativeRange {
     void* lo;
@@ -340,6 +344,7 @@ class Heap {
   uint32_t major_count_ = 0;
   uint32_t no_gc_depth_ = 0;
   uint16_t finalizer_depth_ = 0;  // 终结器 drain 嵌套深度（防 __del__ 递归打穿 C 栈）
+  uint64_t seen_interrupt_epoch_ = 0;
 };
 
 // ---------------------------------------------------------------------------
