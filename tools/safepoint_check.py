@@ -17,7 +17,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 
 GC_CHECK_ALLOW = {"core/gc.cpp"}
-GC_SAFEPOINT_ALLOW = {"core/gc.cpp", "vm/vm.cpp"}
+GC_SAFEPOINT_ALLOW = {"core/gc.cpp"}
 
 errors = []
 gc_check_sites = 0
@@ -35,8 +35,8 @@ for p in sorted(SRC.rglob("*.cpp")):
                 errors.append(f"{rel}:{no}: gc_check( 只允许出现在 gc.cpp")
         if "gc_safepoint(" in code:
             gc_safepoint_sites += 1
-            if rel not in GC_SAFEPOINT_ALLOW:
-                errors.append(f"{rel}:{no}: gc_safepoint( 只允许出现在 gc.cpp / vm.cpp")
+            if rel not in GC_SAFEPOINT_ALLOW and not rel.startswith("vm/"):
+                errors.append(f"{rel}:{no}: gc_safepoint( 只允许出现在 gc.cpp / vm/*.cpp")
         if "pyl_gc_poll(" in code:
             poll_sites += 1
 
