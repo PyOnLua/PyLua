@@ -484,8 +484,15 @@ GCObject* ImmixSpace::allocate(TypeTag tt, size_t size) {
         if (!overflow_) {
           ImmixBlock* ob = pop_free();
           if (!ob && grow()) ob = pop_free();
-          if (!ob) return nullptr;  // 不报废尚有小洞的 current_
-          block_reset_free(ob);
+          if (ob) {
+            block_reset_free(ob);
+          } else {
+            ob = pop_recyclable();
+            if (!ob) return nullptr;  // 不报废尚有小洞的 current_
+            ob->cursor = 0;
+            ob->limit = 0;
+            ob->search_line = static_cast<uint32_t>(kFirstUsableLine);
+          }
           overflow_ = ob;
         }
         if (overflow_->cursor + size <= overflow_->limit) {

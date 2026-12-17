@@ -246,29 +246,10 @@ void unwind_inline_resumes_to(VM& vm, InlineResume* stop_top, uint32_t stop_n,
     InlineResume* ir = vm.inl_top;
     Coroutine* gen = ir->gen;
     if (gen) {
-      // 完整展开帧链再标 CO_DEAD：残留 ci/开放 upvalue/栈槽中的幼年引用在后续 Major
-      // 遍历时会指向已释放/搬迁对象（同 pyl_resume catch 收口）。
-      vm.co = gen;  // close_upvals_from 按 vm.co 的栈区间归属
-      while (gen->ci != &gen->base_ci) {
-        CallInfo* bad = gen->ci;
-        if (vm.mon_frames) mon_frame_pop_dead(vm, bad);
-        close_upvals_from(vm, bad->base);
-        gen->ci = bad->prev;
-        if (gen->active_frames) gen->active_frames--;
-        gen->ci->next = nullptr;
-        ci_free(vm, bad);
-      }
-      stack_shrink_top(gen, 0);
-      gen->status = CO_DEAD;
-      gen->active_frames = 0;
-      gen->roots_n = 0;
+      co_finalize_dead(vm, gen);
       gen->err_flag = 1;
       gen->yield_value = exc;
       gc_barrier(vm, (GCObject*)gen, gen->yield_value);
-      gen->pending_exc = VAL_NONE;
-      gen->resume_arg = VAL_NONE;
-      gen->gen_func = VAL_NONE;
-      gen->gen_args = nullptr;
     }
     vm.inl_n = vm.inl_n ? vm.inl_n - 1u : 0u;
     vm.inl_top = ir->prev;
@@ -452,13 +433,36 @@ Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, Handle<List> hargs) {
   if (vm.gc.heap) vm.gc.heap->note_old_finalizable((GCObject*)co);
   return co;
 }
+void co_finalize_dead(VM& vm, Coroutine* co) {
+  // 清掉协程内部仍挂着的 C 帧与开放 upvalue，收缩栈顶并清空 GC 根字段。
+  Coroutine* saved_co = vm.co;
+  vm.co = co;  // close_upvals_from 按 vm.co 的栈区间归属
+  while (co->ci != &co->base_ci) {
+    CallInfo* bad = co->ci;
+    if (vm.mon_frames) mon_frame_pop_dead(vm, bad);
+    close_upvals_from(vm, bad->base);
+    co->ci = bad->prev;
+    if (co->active_frames) co->active_frames--;
+    co->ci->next = nullptr;
+    ci_free(vm, bad);
+  }
+  vm.co = saved_co;
+  stack_shrink_top(co, 0);
+  co->status = CO_DEAD;
+  co->active_frames = 0;
+  co->roots_n = 0;
+  co->yield_value = VAL_NONE;
+  co->pending_exc = VAL_NONE;
+  co->resume_arg = VAL_NONE;
+  co->gen_func = VAL_NONE;  // 死亡协程不再钉住 Function/参数表
+  co->gen_args = nullptr;
+}
+
 // 生成器/协程死亡出口公共体（pyl_resume 四处：未启动 throw 注入 / 首帧 bind_args错误 / 未捕获错误传播 / 正常耗尽）
 static Value co_die_exit(VM& vm, Coroutine* co, ResumeFrame* rf,
                          Value val, bool err, bool* errored, bool pep479 = true) {
   // 先恢复协程/恢复链状态再执行可分配的 PEP 479 转换，避免 OOM 异常 遗留悬垂 resume_top 栈指针
-  co->status = CO_DEAD;
-  co->active_frames = 0;
-  co->roots_n = 0;  // 死亡协程的 RootScope 全部作废
+  co_finalize_dead(vm, co);
   co->err_flag = err ? 1 : 0;
   if (err) vm_clear_err_pending(vm);
   vm.mon_throw = 0;  // 未进入 execute 的注入（未启动生成器）不产生 PY_THROW 落点
@@ -466,11 +470,6 @@ static Value co_die_exit(VM& vm, Coroutine* co, ResumeFrame* rf,
   vm.co->status = CO_RUNNING;
   vm.co->roots_n = rf->roots_n0;  // 生成器内的 RootScope 随死亡出口作废
   vm.resume_top = rf->prev;
-  co->yield_value = VAL_NONE;
-  co->pending_exc = VAL_NONE;
-  co->resume_arg = VAL_NONE;
-  co->gen_func = VAL_NONE;  // 死亡协程不再钉住 Function/参数表
-  co->gen_args = nullptr;
   *errored = err;
   if (err && pep479) val = gen_stopiter_to_runtime(vm, val);  // PEP 479：生成器体内逃出的 StopIteration
   return val;  // 未根返回值：调用方必须立即写入扫描区/RootScope

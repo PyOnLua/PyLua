@@ -103,6 +103,7 @@ void close_upvals_from(VM& vm, Value* from);
 Value find_active_exc(VM& vm);
 void unwind_inline_resumes_to(VM& vm, InlineResume* stop_top, uint32_t stop_n,
                               ResumeFrame* stop_resume_top, Coroutine* entry_co, Value exc);
+void co_finalize_dead(VM& vm, Coroutine* co);
 bool inl_resume_begin(VM& vm, Coroutine* g, Instruction* caller_pc, uint8_t reg,
                       uint8_t mode, uint8_t kind, Value arg, InlineResume** out_ir);
 bool inl_try_close_generator(VM& vm, Value selfv, Instruction* pc_at, uint8_t reg);

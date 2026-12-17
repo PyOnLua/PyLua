@@ -1130,6 +1130,7 @@ inline void gc_payload_add(VM& vm, size_t n) {
   GC& g = vm.gc;
   g.payload_bytes += n;
   if (g.payload_bytes > g.payload_peak) g.payload_peak = g.payload_bytes;
+  if (g.heap) g.heap->note_allocation(n);
 }
 inline void gc_payload_sub(VM& vm, size_t n) {
   GC& g = vm.gc;
@@ -1146,7 +1147,7 @@ inline bool gc_due(VM& vm) {
   if (g.freeze || g.user_pause || !g.heap) return false;
   mm::Heap& h = *g.heap;
   if (h.major_active()) {
-    if (h.step_debt() > 0 || (++g.major_poll_tick & 63u) == 0) return true;
+    if (h.step_debt() >= 65536u || (++g.major_poll_tick & 63u) == 0) return true;
     const size_t yu_m = h.young_used();
     if (yu_m > g.minor_threshold || (g.young_trigger && yu_m >= g.young_trigger)) return true;
     return false;

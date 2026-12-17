@@ -33,6 +33,8 @@ StackRange current_thread_stack_range() noexcept {
   GetCurrentThreadStackLimits(&low, &high);
   return {reinterpret_cast<void*>(low), reinterpret_cast<void*>(high)};
 #elif defined(__linux__)
+  thread_local StackRange cached{};
+  if (cached.lo) return cached;
   pthread_attr_t attr;
   if (pthread_getattr_np(pthread_self(), &attr) != 0) return {};
   void* addr = nullptr;
@@ -40,7 +42,8 @@ StackRange current_thread_stack_range() noexcept {
   const int rc = pthread_attr_getstack(&attr, &addr, &size);
   pthread_attr_destroy(&attr);
   if (rc != 0 || !addr || size == 0) return {};
-  return {addr, static_cast<uint8_t*>(addr) + size};
+  cached = {addr, static_cast<uint8_t*>(addr) + size};
+  return cached;
 #elif defined(__APPLE__)
   void* hi = pthread_get_stackaddr_np(pthread_self());
   const size_t size = pthread_get_stacksize_np(pthread_self());

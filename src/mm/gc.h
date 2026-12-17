@@ -199,6 +199,7 @@ class Heap {
   void note_allocation(size_t n) noexcept { step_debt_ += n; }
   [[nodiscard]] size_t step_debt() const noexcept { return step_debt_; }
   void reset_step_debt() noexcept { step_debt_ = 0; }
+  [[nodiscard]] bool take_old_sweep_relinked() noexcept { return old_.take_sweep_relinked(); }
 
   // ---- 写屏障 ----
   // 分代：老对象写入年轻对象时登记记忆集。

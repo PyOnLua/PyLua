@@ -86,6 +86,11 @@ class OldSpace {
   // 返回 true 表示还有待扫槽位。
   bool sweep_step(Heap& heap, size_t budget_bytes);
   void finish_sweep();
+  [[nodiscard]] bool take_sweep_relinked() noexcept {
+    bool v = sweep_relinked_;
+    sweep_relinked_ = false;
+    return v;
+  }
 
   [[nodiscard]] size_t bytes() const noexcept { return bytes_; }
   [[nodiscard]] bool empty() const noexcept { return bytes_ == 0 && !sweeping_; }
@@ -163,7 +168,6 @@ class OldSpace {
     uint8_t in_sweep;
     uint8_t in_free_list;
     uint8_t pending_free;  // 大对象页清扫判死，待 finish_sweep 释放
-    uint8_t deferred_relink;  // 增量清扫已扫完的小页，延迟到 finish_sweep 归还空闲链
     uint32_t arena_idx;    // 小页所属 Arena 下标
     uint32_t arena_page;   // 小页在 Arena 内的页号
     uint64_t live_bits[kOldBitWords];
@@ -217,6 +221,7 @@ class OldSpace {
   size_t sweep_page_idx_ = 0;
   uint32_t sweep_slot_ = 0;
   bool sweeping_ = false;
+  bool sweep_relinked_ = false;
   // 自定义分配器/故障注入/池关闭：每个老对象直接走 alloc_fn（不走页/arena 批量预留），
   // 保证契约"每次对象分配都经 alloc_fn"与 OOM 注入语义。
   bool direct_alloc_ = false;
