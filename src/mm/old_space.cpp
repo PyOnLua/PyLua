@@ -653,66 +653,70 @@ void OldSpace::finish_sweep() {
   }
   // O(P + A) 回收完全空闲的小页 Arena（含部分切出但已全空的 Arena，至少保留 1 个活动 Arena）
   if (arenas_.size() > 1) {
-    size_t live_arenas = 0;
-    for (const OldArena& ar : arenas_) {
-      if (ar.raw) live_arenas++;
-    }
-    if (live_arenas > 1) {
-      std::vector<uint32_t> empty_cnt(arenas_.size(), 0);
-      for (OldPage* pg : pages_) {
-        if (!pg || pg->pending_free || pg->class_id == kOldLargeClass) continue;
-        if (pg->live_count == 0 && !pg->in_free_list && !pg->in_sweep &&
-            pg->arena_idx < arenas_.size() && arenas_[pg->arena_idx].raw) {
-          empty_cnt[pg->arena_idx]++;
-        }
+    try {
+      size_t live_arenas = 0;
+      for (const OldArena& ar : arenas_) {
+        if (ar.raw) live_arenas++;
       }
-      std::vector<uint8_t> reclaim_arena(arenas_.size(), 0);
-      bool reclaimed = false;
-      for (size_t ai = 0; ai < arenas_.size() && live_arenas > 1; ++ai) {
-        if (!arenas_[ai].raw || arenas_[ai].pages_used == 0 ||
-            empty_cnt[ai] != arenas_[ai].pages_used)
-          continue;
-        reclaim_arena[ai] = 1;
-        reclaimed = true;
-        live_arenas--;
-      }
-      if (reclaimed) {
+      if (live_arenas > 1) {
+        std::vector<uint32_t> empty_cnt(arenas_.size(), 0);
         for (OldPage* pg : pages_) {
           if (!pg || pg->pending_free || pg->class_id == kOldLargeClass) continue;
-          if (pg->arena_idx < arenas_.size() && reclaim_arena[pg->arena_idx]) {
-            pg->pending_free = 3;
-            erase_page_map(pg);
+          if (pg->live_count == 0 && !pg->in_free_list && !pg->in_sweep &&
+              pg->arena_idx < arenas_.size() && arenas_[pg->arena_idx].raw) {
+            empty_cnt[pg->arena_idx]++;
           }
         }
-        OldPage** fp_tail = &free_page_head_;
-        while (*fp_tail) {
-          if ((*fp_tail)->pending_free == 3) {
-            *fp_tail = (*fp_tail)->next_free;
-          } else {
-            fp_tail = &(*fp_tail)->next_free;
-          }
+        std::vector<uint8_t> reclaim_arena(arenas_.size(), 0);
+        bool reclaimed = false;
+        for (size_t ai = 0; ai < arenas_.size() && live_arenas > 1; ++ai) {
+          if (!arenas_[ai].raw || arenas_[ai].pages_used == 0 ||
+              empty_cnt[ai] != arenas_[ai].pages_used)
+            continue;
+          reclaim_arena[ai] = 1;
+          reclaimed = true;
+          live_arenas--;
         }
-        size_t keep = 0;
-        for (size_t i = 0; i < pages_.size(); ++i) {
-          OldPage* pg = pages_[i];
-          if (!pg || pg->pending_free == 3) {
-            if (pg) {
-              alloc_->free(pg, sizeof(OldPage));
-              pg = nullptr;
+        if (reclaimed) {
+          for (OldPage* pg : pages_) {
+            if (!pg || pg->pending_free || pg->class_id == kOldLargeClass) continue;
+            if (pg->arena_idx < arenas_.size() && reclaim_arena[pg->arena_idx]) {
+              pg->pending_free = 3;
+              erase_page_map(pg);
             }
-          } else {
-            pages_[keep++] = pg;
           }
-        }
-        pages_.resize(keep);
-        for (size_t ai = 0; ai < arenas_.size(); ++ai) {
-          if (reclaim_arena[ai]) {
-            alloc_->free(arenas_[ai].raw, kOldArenaBytes + kOldPageBytes);
-            arenas_[ai] = {nullptr, nullptr, 0};
-            if (cur_arena_ == ai) cur_arena_ = 0;
+          OldPage** fp_tail = &free_page_head_;
+          while (*fp_tail) {
+            if ((*fp_tail)->pending_free == 3) {
+              *fp_tail = (*fp_tail)->next_free;
+            } else {
+              fp_tail = &(*fp_tail)->next_free;
+            }
+          }
+          size_t keep = 0;
+          for (size_t i = 0; i < pages_.size(); ++i) {
+            OldPage* pg = pages_[i];
+            if (!pg || pg->pending_free == 3) {
+              if (pg) {
+                alloc_->free(pg, sizeof(OldPage));
+                pg = nullptr;
+              }
+            } else {
+              pages_[keep++] = pg;
+            }
+          }
+          pages_.resize(keep);
+          for (size_t ai = 0; ai < arenas_.size(); ++ai) {
+            if (reclaim_arena[ai]) {
+              alloc_->free(arenas_[ai].raw, kOldArenaBytes + kOldPageBytes);
+              arenas_[ai] = {nullptr, nullptr, 0};
+              if (cur_arena_ == ai) cur_arena_ = 0;
+            }
           }
         }
       }
+    } catch (...) {
+      // 可选 arena 回收元数据分配失败时跳过回收，不影响本次清扫收尾。
     }
   }
   sweep_pages_.clear();

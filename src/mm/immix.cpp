@@ -479,11 +479,14 @@ GCObject* ImmixSpace::allocate(TypeTag tt, size_t size) {
     }
 
     // 中等/大对象（>= 1 KiB）在当前块放不下时改走 overflow_ 块，避免过早报废 current_ 里的剩余小洞。
-    if (need_lines >= 8 && current_->search_line < kLinesPerBlock) {
+    if (need_lines >= 8 && block_has_free_line(current_)) {
       for (;;) {
         if (!overflow_) {
-          overflow_ = acquire_block();
-          if (!overflow_) break;
+          ImmixBlock* ob = pop_free();
+          if (!ob && grow()) ob = pop_free();
+          if (!ob) return nullptr;  // 不报废尚有小洞的 current_
+          block_reset_free(ob);
+          overflow_ = ob;
         }
         if (overflow_->cursor + size <= overflow_->limit) {
           return allocate_in(overflow_, tt, size);

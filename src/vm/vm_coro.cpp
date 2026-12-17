@@ -267,10 +267,8 @@ void unwind_inline_resumes_to(VM& vm, InlineResume* stop_top, uint32_t stop_n,
         gen->ci->next = nullptr;
         ci_free(vm, bad);
       }
-      stack_shrink_top(gen, 0);
       gen->status = CO_DEAD;
       gen->active_frames = 0;
-      stack_shrink_top(gen, 0);  // 清理首帧参绑失败遗留的栈槽根
       gen->roots_n = 0;
       gen->err_flag = 1;
       gen->yield_value = exc;
@@ -623,12 +621,13 @@ Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored) {
     goto resume_err_recover;
   }
 resume_err_recover:
-  // 异常在生成器内部/首帧求值中抛出：先恢复 resume_top/co 再用无异常 mon_frame_pop_dead。
+  // 异常在生成器内部/首帧求值中抛出：先恢复 resume_top（防止悬垂栈帧指针），
+  // 保持 vm.co == co 闭合生成器自身的 open_upvals，最后再切回 rf.caller。
   vm.gc.exec_depth = exec_d0;
   pyl_addr_root_land(vm, addr_root_n0);
   if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
   vm.resume_top = rf.prev;
-  vm.co = rf.caller;
+  vm.co = co;
   while (co->ci != &co->base_ci) {
     CallInfo* bad = co->ci;
     if (vm.mon_frames) mon_frame_pop_dead(vm, bad);
@@ -639,6 +638,7 @@ resume_err_recover:
     stack_shrink_top(co, (uint32_t)(bad->func - co->stack));
     ci_free(vm, bad);
   }
+  vm.co = rf.caller;
   co->active_frames = 0;
   co->roots_n = co_roots_n0;
   rf.caller->roots_n = rf.roots_n0;

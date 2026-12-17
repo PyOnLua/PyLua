@@ -679,7 +679,7 @@ void Heap::propagate(size_t budget_bytes) {
   }
 }
 
-void Heap::trace_remembered() {
+void Heap::trace_remembered(bool in_major_sweep) {
   // trace_object() 可能因晋升把新 holder 追加进 remembered_；
   // 先把旧集合换出，避免遍历 vector 时 realloc 造成迭代器失效。
   std::vector<GCObject*> pending;
@@ -710,30 +710,23 @@ void Heap::trace_remembered() {
 
   if (remembered_overflow_) {
     remembered_overflow_ = false;
-    struct OverflowCtx {
-      Heap* heap;
-      void (*v_val)(void*, Value*) noexcept;
-      void (*v_obj)(void*, GCObject**) noexcept;
-      std::vector<GCObject*>* keep;
-    } octx{this, visit_rem_val, visit_rem_obj, &keep};
-    old_.for_each_object(
-        [](void* p, GCObject* holder) {
-          if (!holder) return;
-          auto* oc = static_cast<OverflowCtx*>(p);
-          Heap* h = oc->heap;
-          const TypeDescriptor& td = h->type_of(holder->tt);
-          if (!td.traverse || (td.flags & kTypeRetraceAtomic)) return;
-          TraceRemCtx ctx{h, false};
-          SlotVisitor visitor{&ctx, oc->v_val, oc->v_obj};
-          td.traverse(*h, holder, visitor);
-          if (ctx.has_young) {
-            holder->marked |= OBJ_REMEMBERED;
-            push_or_abort(*oc->keep, holder);
-          } else {
-            holder->marked &= static_cast<uint16_t>(~OBJ_REMEMBERED);
-          }
-        },
-        &octx);
+    dirty_chunks_.clear();
+    old_.for_each_with_sweep_flag([&](GCObject* holder, bool in_sweep) {
+      if (!holder) return;
+      holder->flags &= static_cast<uint8_t>(~OBJ_FLAG_DIRTY_TRACKED);
+      if (in_major_sweep && in_sweep && !is_marked_major(holder)) return;
+      const TypeDescriptor& td = type_of(holder->tt);
+      if (!td.traverse || (td.flags & kTypeRetraceAtomic)) return;
+      TraceRemCtx ctx{this, false};
+      SlotVisitor visitor{&ctx, visit_rem_val, visit_rem_obj};
+      td.traverse(*this, holder, visitor);
+      if (ctx.has_young) {
+        holder->marked |= OBJ_REMEMBERED;
+        push_or_abort(keep, holder);
+      } else {
+        holder->marked &= static_cast<uint16_t>(~OBJ_REMEMBERED);
+      }
+    });
     remembered_.swap(keep);
     return;
   }
@@ -1061,14 +1054,14 @@ void Heap::write_barrier_holder(GCObject* holder) {
 // 收集
 // ===========================================================================
 bool Heap::peek_interrupt() const noexcept {
-  return InterruptSource::epoch() != seen_interrupt_epoch_ || InterruptSource::peek();
+  return InterruptSource::epoch() != seen_interrupt_epoch_;
 }
 
 bool Heap::take_interrupt() noexcept {
-  const bool legacy = InterruptSource::take();
   const uint32_t ep = InterruptSource::epoch();
-  if (ep != seen_interrupt_epoch_ || legacy) {
+  if (ep != seen_interrupt_epoch_) {
     seen_interrupt_epoch_ = ep;
+    (void)InterruptSource::take();
     return true;
   }
   return false;
@@ -1178,7 +1171,7 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
   // 精确记忆集：老对象在出生/晋升/复活/写屏障时已入集，minor 只扫集合内 holder。
   // 不再每轮把所有老对象重登一遍（原兜底）；结构边/半建对象的首次登记由
   // “老年代出生即入集”覆盖，运行期改写由各 setter 的 write_barrier 覆盖。
-  trace_remembered();
+  trace_remembered(saved_phase == Phase::MajorSweep);
   propagate();
 
   // 3) 老年代弱引用对象：minor 不标记 OLD 子图，但其弱槽必须每轮重新登记。
@@ -1245,7 +1238,7 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
   // 若在 in_gc_/phase 未复位时抛出，GC 会永久卡死（后续回收全部跳过）。
   // 地址键代际必须在回调前推进：清扫/搬迁已完成，回调可能抛错跳过引擎侧后置收尾（审计-16 C3）。
   if (hooks_.on_collection_end) hooks_.on_collection_end(hooks_.user, false);
-  drain_finalizers();
+  if (saved_phase == Phase::Idle) drain_finalizers();
   return true;
 }
 
@@ -1316,6 +1309,7 @@ void Heap::atomic_finish() {
 
   // 老年代清扫前同样给引擎一次处理死亡对象副作用的窗口（MemView exports 等）。
   if (hooks_.before_sweep) hooks_.before_sweep(hooks_.user, true);
+  propagate();
   // O(N) 压缩 old_weak_：在 begin_sweep 前摘除本轮未标记的死弱引用。
   if (!old_weak_.empty()) {
     size_t wkeep = 0;

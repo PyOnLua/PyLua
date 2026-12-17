@@ -656,9 +656,15 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
       case OP_GETUPVAL: case OP_SETUPVAL:
         if (i_b(inst) == 0 || i_b(inst) >= nup) return nullptr;  // upvals[0] 为 <env>，禁止读写篡改
         break;
-      case OP_CALL: case OP_TAILCALL:
+      case OP_CALL:
         // B = 实参个数 + 1（至少 1；k=1 含 self/哨兵槽，至少 2）。B == 0 会让 VM 的 nargs = B - 1 下溢成 0xFFFFFFFF。
         if (i_b(inst) == 0 || (i_k(inst) && i_b(inst) < 2)) return nullptr;
+        break;
+      case OP_TAILCALL:
+        if (i_b(inst) == 0 || (i_k(inst) && i_b(inst) < 2)) return nullptr;
+        for (uint32_t ti = 0; ti < ntry; ti++) {
+          if (i >= tbs[ti].start && i < tbs[ti].end) return nullptr;
+        }
         break;
       case OP_YIELD:
         if (depth == 0 || !(flags & PF_GENERATOR)) return nullptr;

@@ -165,11 +165,16 @@ static ICSlot* ics_alloc(VM& vm, Proto* p) {
 // 命中路径零查表。
 constexpr uintptr_t IC_PTR_BIT = (uintptr_t)1 << 63;
 static inline void ic_fill(VM& vm, ICSlot* ic) {
-  ic->valid = vm.ic_epoch;
   const bool k1_young = (ic->key1 & IC_PTR_BIT) &&
                         !mm::hb_is_old((const GCObject*)(ic->key1 & ~IC_PTR_BIT));
   const bool k2_young = (ic->kind == 10 || ic->kind == 11) && ic->key2 != 0 &&
                         !mm::hb_is_old((const GCObject*)ic->key2);
+  // 混合代际（old 类型 + young 对象）：不缓存，避免 young 对象搬迁或死后误命中
+  if (!k1_young && k2_young) {
+    ic->valid = 0;
+    return;
+  }
+  ic->valid = vm.ic_epoch;
   if (k1_young || k2_young)
     ic->addr = (uint16_t)(0x8000u | vm.ic_young_epoch);
   else
@@ -415,6 +420,191 @@ __attribute__((noinline)) static void vm_op_concat_generic(
   pyl_error(vm, EXC_TYPE, "exceptions must derive from BaseException");
 }
 
+__attribute__((noinline))
+static bool vm_handle_exception_landing(
+    VM& vm, CallInfo* entry_ci, Coroutine* entry_co, uint32_t roots_n0,
+    uint32_t addr_root_n0, uint32_t mon_cb0, uint32_t inl_n0,
+    InlineResume* inl_top0, ResumeFrame* resume_top0, uint32_t pause_depth0,
+    bool do_land_roots, CallInfo*& ci, Value*& base, Proto*& proto,
+    Instruction*& pc) {
+  if (do_land_roots) {
+    pyl_addr_root_land(vm, addr_root_n0);
+    if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
+    if (vm.co == entry_co) vm.co->roots_n = roots_n0;
+    else if (vm.inl_top && vm.inl_top->gen == vm.co)
+      vm.co->roots_n = vm.inl_top->gen_roots_n0;
+  }
+  Root<Value> saved_err(RootLocalTag{}, vm, vm.err);
+  bool handled = false;
+  try {
+    mon_raise_landing(vm);
+    handled = unwind_find(vm, entry_ci, &ci, &base, &proto, &pc);
+  } catch (...) {
+    vm.err = saved_err;
+    vm.err_pending = 1;
+  }
+  if (!handled) {
+    unwind_inline_resumes_to(vm, inl_top0, inl_n0, resume_top0, entry_co, vm.err);
+    if (vm.co == entry_co) entry_co->roots_n = roots_n0;
+    vm.err_pending = 1;
+    pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
+    return false;
+  }
+  return true;
+}
+
+__attribute__((noinline))
+static int vm_op_tailcall(VM& vm, Instruction inst, Instruction* pc) {
+  // 畸形字节码：B=0 会让 nargs-1 无符号下溢（审计-11 L2）
+  if (i_b(inst) == 0)
+    pyl_error(vm, EXC_RUNTIME, "invalid bytecode: TAILCALL with zero argument count");
+  CallInfo* ci = vm.co->ci;
+  Value* base = ci->base;
+  Proto* proto = ci->proto;
+  // 调试：TAILCALL 同样按 CALL 事件分发
+  if (__builtin_expect(vm.mon_any != 0, 0)) {
+    uint32_t fi0 = (uint32_t)(base - vm.co->stack) + i_a(inst);
+    uint32_t n0 = (uint32_t)i_b(inst) - 1;
+    Value arg0 = vm.mon->missing;
+    uint32_t start = 1;
+    if (i_k(inst) && vm.co->stack[fi0 + 1] == VAL_NOSELF) start = 2;
+    if (n0 >= start) arg0 = vm.co->stack[fi0 + start];
+    uint32_t off0 = (uint32_t)(pc - 1 - proto->code);
+    if (mon_call_event(vm, proto, off0, vm.co->stack[fi0], arg0)) {
+      ci = vm.co->ci;
+      base = ci->base;
+      proto = ci->proto;
+    }
+  }
+  uint32_t fi = (uint32_t)(base - vm.co->stack) + i_a(inst);
+  uint32_t nargs = (uint32_t)i_b(inst) - 1;
+  if (nargs > 0 && i_k(inst) && vm.co->stack[fi + 1] == VAL_NOSELF) {
+    memmove(vm.co->stack + fi + 1, vm.co->stack + fi + 2, (size_t)(nargs - 1) * sizeof(Value));
+    nargs -= 1;
+  }
+  Value fv = vm.co->stack[fi];
+  chk_def(vm, fv);
+  Root<Dict> kwr(vm, VAL_NONE);
+  if (i_c(inst) != 0 && base[i_c(inst) - 1] != VAL_NONE) {
+    Value kv = base[i_c(inst) - 1];
+    if (!(v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT))
+      pyl_error(vm, EXC_RUNTIME, "TAILCALL kw expects dict");
+    kwr.set(kv);
+  }
+  Handle<Dict> kw = kwr.handle();
+  Coroutine* co = vm.co;
+  for (int gd = 0; gd < 4 && v_is_ptr(fv) && v_ptr(fv)->tt == T_BOUND; gd++) {
+    Bound* b = (Bound*)v_ptr(fv);
+    stack_grow(vm, co, fi + nargs + 3 + 64);
+    base = co->ci->base;
+    if (co->stack_top < fi + nargs + 3)
+      stack_raise_top(co, fi + nargs + 3, fi + nargs + 2);
+    memmove(co->stack + fi + 2, co->stack + fi + 1, nargs * sizeof(Value));
+    co->stack[fi + 1] = b->self;
+    co->stack[fi] = b->func;
+    fv = b->func;
+    nargs += 1;
+  }
+  if (!v_is_ptr(fv))
+    pyl_error(vm, EXC_TYPE, "'%s' object is not callable", pyl_type_name(vm, fv));
+  GCObject* fo = v_ptr(fv);
+  if (fo->tt == T_NATIVE) {
+    stack_grow(vm, co, fi + nargs + 2 + 64);
+    stack_raise_top(co, fi + nargs + 2, fi + 1 + nargs);
+    uint32_t roots0 = co->roots_n;
+    Value nr;
+    if (__builtin_expect(vm.mon != nullptr && vm.mon->profile_c_active != 0, 0)) {
+      uint32_t coff = 0;
+      if (proto && proto->code && pc > proto->code) coff = (uint32_t)(pc - proto->code) - 1;
+      nr = mon_native_call(vm, ((Native*)fo)->fn, fi + 1, (int)nargs, kw, fv, proto, coff);
+    } else {
+      nr = ((Native*)fo)->fn(vm, fi + 1, (int)nargs, kw);
+    }
+    co->roots_n = roots0;
+    co->stack[fi] = nr;
+    if (co->stack_top > co->ci->frame_top)
+      stack_shrink_top(co, co->ci->frame_top);
+    gc_safepoint_blocked(vm);
+    return 0;
+  }
+  if (fo->tt == T_FUNCTION && !((((Function*)fo)->p->flags) & PF_GENERATOR)) {
+    if (__builtin_expect(vm.mon_active != 0, 0)) {
+      int mrc = precall(vm, fi, nargs, kw);
+      if (mrc == PRE_PY_FRAME) return 1;
+      gc_safepoint_blocked(vm);
+      return 0;
+    }
+    if (!ci_init_ret(ci)) {
+      Function* fn = (Function*)fo;
+      Proto* p = fn->p;
+      if (__builtin_expect(vm.mon_any != 0, 0)) {
+        mon_frame_pop(vm, ci);
+        uint64_t dbg0 = 0;
+        memcpy(&ci->last_line, &dbg0, sizeof dbg0);
+      }
+      close_upvals_from(vm, base);
+      uint32_t base_off = (uint32_t)(base - co->stack);
+      uint32_t caller_fi = base_off - 1;
+      Root<Value> saved_caller_fn(RootLocalTag{}, vm, co->stack[caller_fi]);
+      {
+        uint32_t old_end = fi + 1 + nargs;
+        memmove(co->stack + caller_fi, co->stack + fi, (size_t)(1 + nargs) * sizeof(Value));
+        uint32_t new_end = caller_fi + 1 + nargs;
+        for (uint32_t i = base_off; i < old_end; i++)
+          if (i >= new_end) co->stack[i] = VAL_NONE;
+        fi = caller_fi;
+      }
+      stack_grow(vm, co, fi + 1 + p->maxstack);
+      Proto* caller_proto = ci->proto;
+      Instruction* caller_saved_pc = ci->saved_pc;
+      uint32_t caller_frame_top = ci->frame_top;
+      ci->proto = p;
+      ci->base = co->stack + fi + 1;
+      ci->saved_pc = p->code;
+      ci->frame_top = fi + 1 + p->maxstack;
+      {
+        uint32_t args_end = fi + 1 + nargs;
+        uint32_t shrink_to = args_end > ci->frame_top ? args_end : ci->frame_top;
+        if (shrink_to < co->stack_top) stack_shrink_top(co, shrink_to);
+      }
+      stack_raise_top(co, ci->frame_top, fi + 1 + nargs);
+      for (uint32_t i = fi + 1 + nargs; i < ci->frame_top; i++) co->stack[i] = VAL_UNDEF;
+      try {
+        bind_args(vm, fi, fn, nargs, kw);
+      } catch (...) {
+        co->stack[caller_fi] = saved_caller_fn;
+        ci->proto = caller_proto;
+        ci->saved_pc = caller_saved_pc;
+        ci->frame_top = caller_frame_top;
+        throw;
+      }
+      gc_safepoint_blocked(vm);
+      return 1;
+    }
+  }
+  {
+    Value r;
+    if (fo->tt == T_FUNCTION && ((((Function*)fo)->p->flags) & PF_GENERATOR)) {
+      List* la = pyl_new_list_tmp(vm);
+      for (uint32_t i = 0; i < nargs; i++) list_push(vm, la, co->stack[fi + 1 + i]);
+      Coroutine* g = pyl_new_coroutine_tmp(vm, fv, ::pyl::root_arg<List>(vm, la));
+      g->asyncgen = (((Function*)fo)->p->flags & PF_ASYNCGEN) ? 1 : 0;
+      if (kw) {
+        stack_grow(vm, g, la->size + 3);
+        for (uint32_t i = 0; i <= la->size; i++) g->stack[i] = VAL_NONE;
+        g->stack[1 + la->size] = kw.value();
+        stack_raise_top(g, 2 + la->size, 2 + la->size);
+      }
+      r = v_ptrv(g);
+    } else {
+      r = pyl_call_kw(vm, fv, co->stack + fi + 1, nargs, kw);
+    }
+    co->stack[fi] = r;
+    gc_safepoint_blocked(vm);
+    return 0;
+  }
+}
+
 ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
   vm.reentry_seq++;  // 传不钉契约：自此可能跑脚本（指令尾 gc_check 可重入）
   uint32_t pause_depth0 = vm.pause_n;  // 活动 GcPause 守卫本层深度：出口断言/落点恢复
@@ -508,21 +698,11 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
     try {
     if (inject_pending) {
       // 生成器 throw/close 注入：恢复点即异常点（直接回溯，不经非局部跳转）
-      // unwind_find 内部可分配/写 __traceback__（OOM/用户回调异常）；捕获后保留原异常。
       inject_pending = false;
-      const Value injected = vm.err;
-      bool handled = false;
-      try {
-        mon_raise_landing(vm);  // 调试：注入异常同样按 RAISE 分发
-        handled = unwind_find(vm, entry_ci, &ci, &base, &proto, &pc);
-      } catch (...) {
-        vm.err = injected;  // 回溯诊断失败：保留原异常，放弃回溯
-        vm.err_pending = 1;
-      }
-      if (!handled) {
-        unwind_inline_resumes_to(vm, inl_top0, inl_n0, resume_top0, entry_co, vm.err);
-        if (vm.co == entry_co) entry_co->roots_n = roots_n0;
-        pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
+      if (!vm_handle_exception_landing(
+              vm, entry_ci, entry_co, roots_n0, addr_root_n0, mon_cb0,
+              inl_n0, inl_top0, resume_top0, pause_depth0, false,
+              ci, base, proto, pc)) {
         return ExecOutcome{vm.err, 0};
       }
     }
@@ -826,7 +1006,8 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
                 DescrCacheEntry* ce =
                     &t12->descr_cache[str_hash_lazy(name) & (TYPE_DESCR_CACHE_SLOTS - 1)];
                 if (!gen12 && !vm_is_special_inst_attr(name) && ce->name == name &&
-                    ce->epoch == vm.type_dict_epoch && (ce->kind & TF_HAS_GET)) {
+                    ce->epoch == vm.type_dict_epoch && (ce->kind & TF_HAS_GET) &&
+                    ce->get_fn != VAL_UNDEF) {
                   bool data12 = (ce->kind & (TF_HAS_SET | TF_HAS_DELETE)) != 0;
                   if (data12 || inst_attrs_miss_str(vm, obj, name)) {
                     Value args[3] = {ce->descr, obj, v_ptrv(t12)};
@@ -2004,179 +2185,14 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       VM_BREAK();
     }
     VM_CASE(TAILCALL) {
-      // 畸形字节码：B=0 会让 nargs-1 无符号下溢（审计-11 L2）
-      if (i_b(inst) == 0)
-        pyl_error(vm, EXC_RUNTIME, "invalid bytecode: TAILCALL with zero argument count");
-      // 调试：TAILCALL 同样按 CALL 事件分发
-      if (__builtin_expect(vm.mon_any != 0, 0)) {
-        uint32_t fi0 = (uint32_t)(base - vm.co->stack) + i_a(inst);
-        uint32_t n0 = (uint32_t)i_b(inst) - 1;
-        Value arg0 = vm.mon->missing;
-        uint32_t start = 1;
-        if (i_k(inst) && vm.co->stack[fi0 + 1] == VAL_NOSELF) start = 2;
-        if (n0 >= start) arg0 = vm.co->stack[fi0 + start];
-        uint32_t off0 = (uint32_t)(pc - 1 - proto->code);
-        if (mon_call_event(vm, proto, off0, vm.co->stack[fi0], arg0)) {
-          ci = vm.co->ci;
-          base = ci->base;
-          proto = ci->proto;
-        }
-      }
-      uint32_t fi = (uint32_t)(base - vm.co->stack) + i_a(inst);
-      uint32_t nargs = (uint32_t)i_b(inst) - 1;
-      if (nargs > 0 && i_k(inst) && vm.co->stack[fi + 1] == VAL_NOSELF) {
-        memmove(vm.co->stack + fi + 1, vm.co->stack + fi + 2, (size_t)(nargs - 1) * sizeof(Value));
-        nargs -= 1;
-      }
-      Value fv = vm.co->stack[fi];
-      chk_def(vm, fv);
-      Root<Dict> kwr(vm, VAL_NONE);
-      if (i_c(inst) != 0 && R(i_c(inst) - 1) != VAL_NONE) {
-        Value kv = R(i_c(inst) - 1);
-        if (!(v_is_ptr(kv) && v_ptr(kv)->tt == T_DICT))
-          pyl_error(vm, EXC_RUNTIME, "TAILCALL kw expects dict");
-        kwr.set(kv);
-      }
-      Handle<Dict> kw = kwr.handle();
-      // 异常统一走 C++ 展开（M1 起）：RAII 根节点，栈展开自动摘链。
-      Coroutine* co = vm.co;
-      // bound 解包（self 方法递归——状态机主流形态；上限 4 跳防病态链）
-      for (int gd = 0; gd < 4 && v_is_ptr(fv) && v_ptr(fv)->tt == T_BOUND; gd++) {
-        Bound* b = (Bound*)v_ptr(fv);
-        stack_grow(vm, co, fi + nargs + 3 + 64);
-        base = co->ci->base;  // 🔴 stack_grow 搬栈（倍增 + 释放旧栈）：裸 base 重取——否则下方
-        if (co->stack_top < fi + nargs + 3)
-          stack_raise_top(co, fi + nargs + 3, fi + nargs + 2);  // +2 暂存槽清残留（实参区已含 self）
-        memmove(co->stack + fi + 2, co->stack + fi + 1, nargs * sizeof(Value));
-        co->stack[fi + 1] = b->self;
-        co->stack[fi] = b->func;
-        fv = b->func;
-        nargs += 1;
-      }
-      if (!v_is_ptr(fv))
-        pyl_error(vm, EXC_TYPE, "'%s' object is not callable", pyl_type_name(vm, fv));
-      GCObject* fo = v_ptr(fv);
-      if (fo->tt == T_NATIVE) {  // native：原地调用，结果落 [fi]——下条 RETURN 收尾
-        stack_grow(vm, co, fi + nargs + 2 + 64);
-        stack_raise_top(co, fi + nargs + 2, fi + 1 + nargs);  // +2 暂存槽清残留（同 precall）
-        uint32_t roots0 = co->roots_n;  // 同 OP_CALL native 分支：native 内 RootScope 水位回收
-          Value nr;
-        if (__builtin_expect(vm.mon != nullptr && vm.mon->profile_c_active != 0, 0)) {
-          uint32_t coff = 0;
-          if (proto && proto->code && pc > proto->code) coff = (uint32_t)(pc - proto->code) - 1;
-          nr = mon_native_call(vm, ((Native*)fo)->fn, fi + 1, (int)nargs, kw, fv, proto, coff);
-        } else {
-          nr = ((Native*)fo)->fn(vm, fi + 1, (int)nargs, kw);
-        }
-        co->roots_n = roots0;
-        co->stack[fi] = nr;
-        if (co->stack_top > co->ci->frame_top)
-          stack_shrink_top(co, co->ci->frame_top);
-        // native 已消费 kw：kwr 随作用域/栈展开自动摘链
-        gc_safepoint_blocked(vm);
-        SYNC();
-        continue;
-      }
-      if (fo->tt == T_FUNCTION && !((((Function*)fo)->p->flags) & PF_GENERATOR)) {
-        // 调试开启时不做尾调用帧复用：保留 f_back 帧链（pdb w/u/d 与 CPython 一致）
-        if (__builtin_expect(vm.mon_active != 0, 0)) {
-          int mrc = precall(vm, fi, nargs, kw);
-          // precall 已消费 kw：kwr 随作用域/栈展开自动摘链
-          if (mrc == PRE_PY_FRAME) {
-            ci = vm.co->ci;
-            base = ci->base;
-            proto = ci->proto;
-            pc = proto->code;
-            continue;
-          }
-          gc_safepoint_blocked(vm);
-          SYNC();
-          continue;
-        }
-        // T_TYPE 原地 __init__ 帧（CI_INIT_RET）不可复用尾调用帧：帧复用会把 self 槽覆盖成
-        // 尾调用的实参，且返回值须整体替换为 self。落到下方 C 层完整调用（随后 RETURN 统一改返 self）。
-        if (!ci_init_ret(ci)) {
-        Function* fn = (Function*)fo;
-        Proto* p = fn->p;
-        if (__builtin_expect(vm.mon_any != 0, 0)) {
-          mon_frame_pop(vm, ci);  // 帧复用：旧函数帧失效
-          // last_line+mon_id 相邻，一次 8 字节清零；🔴须先于 bind_args：默认参数 thunk 调
-          // sys._getframe(1) 时不得命中上一函数的 FrameObj（否则产生孤立帧）
-          uint64_t dbg0 = 0;
-          memcpy(&ci->last_line, &dbg0, sizeof dbg0);
-        }
-        close_upvals_from(vm, base);  // 旧帧开放 upvalue 关闭（RETURN 同款）
-        {
-          uint32_t base_off = (uint32_t)(base - co->stack);
-          // Lua luaD_pretailcall 同型：func+args 下移回本帧 func 槽——否则被调者的callee 寄存器逐层上爬（每层 +A 槽），深递归线性耗栈，TCO 失效
-          uint32_t caller_fi = base_off - 1;
-          uint32_t old_end = fi + 1 + nargs;  // 旧调用区末（callee+args）
-          memmove(co->stack + caller_fi, co->stack + fi, (size_t)(1 + nargs) * sizeof(Value));
-          uint32_t new_end = caller_fi + 1 + nargs;
-          for (uint32_t i = base_off; i < old_end; i++)
-            if (i >= new_end) co->stack[i] = VAL_NONE;  // 旧活动区残槽清（槽死亡契约）
-          fi = caller_fi;
-        }
-        stack_grow(vm, co, fi + 1 + p->maxstack);
-        Proto* caller_proto = ci->proto;
-        Instruction* caller_saved_pc = ci->saved_pc;
-        // 帧复用：CallInfo 不增（深递归 O(1)）；entry_top 保持外层基准（RETURN 收缩语义不变）
-        ci->proto = p;
-        ci->base = co->stack + fi + 1;
-        ci->saved_pc = p->code;
-        ci->frame_top = fi + 1 + p->maxstack;
-        // 尾调用切入更小 maxstack：收缩旧帧高槽（保留实参区，vararg 实参可超 maxstack）
-        {
-          uint32_t args_end = fi + 1 + nargs;
-          uint32_t shrink_to = args_end > ci->frame_top ? args_end : ci->frame_top;
-          if (shrink_to < co->stack_top) stack_shrink_top(co, shrink_to);
-        }
-        stack_raise_top(co, ci->frame_top, fi + 1 + nargs);  // P0 抬升契约清窗
-        for (uint32_t i = fi + 1 + nargs; i < ci->frame_top; i++) co->stack[i] = VAL_UNDEF;
-        try {
-          bind_args(vm, fi, fn, nargs, kw);
-        } catch (...) {
-          ci->proto = caller_proto;
-          ci->saved_pc = caller_saved_pc;
-          throw;
-        }
-        proto = p;
+      if (vm_op_tailcall(vm, inst, pc)) {
+        ci = vm.co->ci;
         base = ci->base;
-        pc = p->code;
-        ci = vm.co->ci;  // SYNC 展开式（同 CALL_LIST）
-        // bind_args 已消费 kw：kwr 随作用域/栈展开自动摘链
-        gc_safepoint_blocked(vm);  // 安全点（原 CALL 尾同款）
-        base = vm.co->ci->base;  // gc_check 可经 drain 回调/缩容搬迁栈
-        continue;
-        }
+        proto = ci->proto;
+        pc = proto->code;
+        DISPATCH_NEXT();
       }
-      // 生成器（建协程即返回）与构造/__call__/wrapper 等罕见形态：C 层完整调用（生成器无栈深问题；罕见路径不做 TCO，正确性优先）
-      {
-        Value r;
-        // 只有生成器建协程返回；普通函数（含 CI_INIT_RET 帧里的 `return super().__init__()`）
-        // 必须真调用——旧代码只看 T_FUNCTION，把普通尾调用误当生成器造了个死 Coroutine。
-        if (fo->tt == T_FUNCTION && ((((Function*)fo)->p->flags) & PF_GENERATOR)) {
-          List* la = pyl_new_list_tmp(vm);
-          // la 到被 g->gen_args 接住之前只有分配——不是 GC 点（precall 生成器分支同型）
-          for (uint32_t i = 0; i < nargs; i++) list_push(vm, la, co->stack[fi + 1 + i]);
-          Coroutine* g = pyl_new_coroutine_tmp(vm, fv, ::pyl::root_arg<List>(vm, la));
-          g->asyncgen = (((Function*)fo)->p->flags & PF_ASYNCGEN) ? 1 : 0;
-          if (kw) {
-            stack_grow(vm, g, la->size + 3);
-            for (uint32_t i = 0; i <= la->size; i++) g->stack[i] = VAL_NONE;
-            g->stack[1 + la->size] = kw.value();
-            stack_raise_top(g, 2 + la->size, 2 + la->size);
-          }
-          r = v_ptrv(g);
-        } else {
-          r = pyl_call_kw(vm, fv, co->stack + fi + 1, nargs, kw);
-        }
-        co->stack[fi] = r;
-        // 调用已消费 kw：kwr 随作用域/栈展开自动摘链
-        gc_safepoint_blocked(vm);
-        SYNC();
-        continue;  // 下条 RETURN 收尾
-      }
+      VM_BREAK();
     }
     VM_CASE(RETURN) {
       Value result = R(i_a(inst));
@@ -3108,36 +3124,13 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
 #endif
     }  // inner for (;;)
     } catch (const PylThrown&) {
-      // C++ 栈展开已析构 LocalPin/GcPause/StrBuf/Cxx 等 RAII 资源；这里只做 VM 状态收口。
-      pyl_addr_root_land(vm, addr_root_n0);
-      if (vm.mon) vm.mon->in_cb_mask = mon_cb0;
-      const Value unwind_err = vm.err;
-      try {
-        mon_raise_landing(vm);
-      } catch (...) {
-        vm.err = unwind_err;
-        vm.err_pending = 1;
-      }
-      if (vm.co == entry_co) vm.co->roots_n = roots_n0;
-      else if (vm.inl_top && vm.inl_top->gen == vm.co)
-        vm.co->roots_n = vm.inl_top->gen_roots_n0;
-      // 同入口路径：unwind_find 的分配/用户回调可能再抛。捕获后保留原异常并走
-      // 下方统一状态恢复。
-      bool handled = false;
-      try {
-        handled = unwind_find(vm, entry_ci, &ci, &base, &proto, &pc);
-      } catch (...) {
-        vm.err = unwind_err;
-        vm.err_pending = 1;
-      }
-      if (handled) {
+      if (vm_handle_exception_landing(
+              vm, entry_ci, entry_co, roots_n0, addr_root_n0, mon_cb0,
+              inl_n0, inl_top0, resume_top0, pause_depth0, true,
+              ci, base, proto, pc)) {
         ext = 0;  // 处理器入口：EXTEND 累积作废
         continue;
       }
-      unwind_inline_resumes_to(vm, inl_top0, inl_n0, resume_top0, entry_co, vm.err);
-      if (vm.co == entry_co) entry_co->roots_n = roots_n0;
-      vm.err_pending = 1;
-      pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
       return ExecOutcome{vm.err, 0};
     } catch (...) {
       // P0：非 PylThrown（std::bad_alloc/foreign）收口全局状态，再转成 PylThrown(MemoryError) 交给外层落点。
