@@ -3498,6 +3498,60 @@ static void test_lazy_traceback() {
   mark("[lazy-tb] done\n");
 }
 
+// W6b：短命 str/bytes/u32str 进年轻代并可搬迁；驻留/侧表/memoryview 借用固定地址。
+static void test_young_strings() {
+  mark("[ystr] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  {
+    RootScope scope(vm);
+    const char* rawtxt = "temporary_young_string_1234567890";
+    Str* raw = pyl_str_raw(vm, rawtxt, (uint32_t)strlen(rawtxt));
+    CHECK(vm.gc.heap->is_young((GCObject*)raw));
+    auto slot = scope.slot(v_ptrv(raw));
+    gc_minor(vm);
+    Value nv = scope.get(slot);
+    CHECK(v_is_ptr(nv) && v_ptr(nv)->tt == T_STR);
+    Str* moved = (Str*)v_ptr(nv);
+    CHECK(moved != raw);  // young 搬迁
+    CHECK(moved->len == strlen(rawtxt) && memcmp(moved->data, rawtxt, moved->len) == 0);
+
+    Str* interned = pyl_str_new(vm, "interned_young_check", 20, true);
+    CHECK(!vm.gc.heap->is_young((GCObject*)interned));  // 驻留固定老年代
+
+    std::string uni_txt;
+    for (int i = 0; i < 24; i++) uni_txt += "\xE4\xB8\xAD";  // 非 ASCII，72 字节
+    Str* uni = pyl_str_raw(vm, uni_txt.data(), (uint32_t)uni_txt.size());
+    CHECK(vm.gc.heap->is_young((GCObject*)uni));
+    CHECK(pyl_str_pos_enable(vm, uni));
+    auto uslot = scope.slot(v_ptrv(uni));
+    gc_minor(vm);
+    CHECK(v_ptr(scope.get(uslot)) == (GCObject*)uni);  // 侧表键固定地址
+
+    const char* btxt = "bytes_young_check_xxxxxxxxxxxxxxxx";
+    uint32_t blen = (uint32_t)strlen(btxt);
+    Bytes* by = pyl_new_bytes(vm, btxt, blen);
+    CHECK(vm.gc.heap->is_young((GCObject*)by));
+    auto bslot = scope.slot(v_ptrv(by));
+    MemView* mv = pyl_new_memview(vm, scope.get(bslot));
+    CHECK(mv && mv->data && mv->len == blen);
+    gc_minor(vm);
+    CHECK(v_ptr(scope.get(bslot)) == (GCObject*)by);  // memoryview 导出固定地址
+    CHECK(memcmp(mv->data, btxt, blen) == 0);
+
+    U32Str* u = pyl_u32str_from_str(vm, moved);
+    CHECK(u && vm.gc.heap->is_young((GCObject*)u));
+    auto us = scope.slot(v_ptrv(u));
+    gc_minor(vm);
+    Value uv2 = scope.get(us);
+    CHECK(v_is_ptr(uv2) && v_ptr(uv2)->tt == T_U32STR);
+    U32Str* u2 = (U32Str*)v_ptr(uv2);
+    CHECK(u2->len == moved->len);  // ASCII 串码点数=字节数
+  }
+  vm_destroy(vmp);
+  mark("[ystr] done\n");
+}
+
 // W6a：增量 Major（Propagate/Sweep）期间允许 Minor；状态恢复、young 根与晋升对象保持可达。
 static void test_gc_minor_during_major() {
   mark("[minor-major] enter\n");
@@ -7472,6 +7526,7 @@ int main(int argc, char** argv) {
     {"gc_finalizer_reentrant", test_gc_finalizer_reentrant_collect},
     {"gc_old_finalizable_list", test_gc_old_finalizable_list},
     {"lazy_traceback", test_lazy_traceback},
+    {"young_strings", test_young_strings},
     {"gc_minor_during_major", test_gc_minor_during_major},
     {"inline_coroutine_resume", test_inline_coroutine_resume},
     {"quickening_saturation", test_quickening_saturation},

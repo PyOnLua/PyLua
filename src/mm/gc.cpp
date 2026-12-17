@@ -366,7 +366,8 @@ void Heap::mark_value(Value* slot) {
       *slot = v_ptrv(obj->next);
       return;
     }
-    if (phase_ == Phase::MinorMark && !no_move_ && !(obj->marked & OBJ_PINNED)) {
+    if (phase_ == Phase::MinorMark && !no_move_ && !(obj->marked & OBJ_PINNED) &&
+        !(obj->flags & OBJ_FLAG_FIXED)) {
       GCObject* moved = evacuate(obj);
       *slot = v_ptrv(moved);
       obj = moved;
@@ -389,7 +390,8 @@ void Heap::mark_object_slot(GCObject** slot) {
       *slot = static_cast<GCObject*>(obj->next);
       return;
     }
-    if (phase_ == Phase::MinorMark && !no_move_ && !(obj->marked & OBJ_PINNED)) {
+    if (phase_ == Phase::MinorMark && !no_move_ && !(obj->marked & OBJ_PINNED) &&
+        !(obj->flags & OBJ_FLAG_FIXED)) {
       GCObject* moved = evacuate(obj);
       *slot = moved;
       obj = moved;
@@ -443,7 +445,7 @@ bool Heap::try_pin_conservative(uintptr_t word) noexcept {
 
 GCObject* Heap::evacuate(GCObject* obj) {
   if (!obj) return nullptr;
-  if (obj->marked & OBJ_PINNED) {
+  if ((obj->marked & OBJ_PINNED) || (obj->flags & OBJ_FLAG_FIXED)) {
     young_.mark_lines(obj);
     return obj;
   }

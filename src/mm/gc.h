@@ -218,6 +218,8 @@ class Heap {
   void note_old_finalizable(GCObject* obj) noexcept;
   // 类 __del__ 可见性变化后补登记既存老对象候选（一次性 O(old)，稳态仍走独立候选表）。
   void scan_old_finalizable_candidates();
+  // 永久固定对象地址（可搬类型的侧表键/裸指针借用场景）：之后各轮 minor 不搬迁该对象。
+  void pin_forever(GCObject* obj) noexcept { if (obj) obj->flags |= OBJ_FLAG_FIXED; }
 
   // ---- 错误 ----
   [[nodiscard]] ErrorState& errors() noexcept { return errors_; }

@@ -1376,6 +1376,7 @@ static bool gc_type_movable(TypeTag tt) {
     case T_NATITER: case T_SUPER: case T_DICTVIEW: case T_MAPPINGPROXY:
     case T_BYTEARRAY: case T_ARRAY: case T_FUNCTION:
     case T_BOUND: case T_WRAPPER:
+    case T_STR: case T_BYTES: case T_U32STR:
       return true;
     default:
       return false;

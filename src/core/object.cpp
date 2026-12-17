@@ -239,6 +239,8 @@ bool pyl_str_pos_enable(VM& vm, Str* s) {
     pyl_throw_oom(vm, bytes);  // insert 内部已释放 offs；不置位
   }
   s->h.marked |= GC_STR_SIDE;
+  // 侧表键是 Str* 地址：可搬年轻串启用侧表后固定地址（不迁移侧表，复杂度低且收益低）。
+  if (vm.gc.heap) vm.gc.heap->pin_forever((GCObject*)s);
   gc_payload_add(vm, bytes);
   vm.str_pos_bytes += bytes;
   return true;
@@ -682,6 +684,8 @@ MemView* pyl_new_memview(VM& vm, Value owner) {
     d = (const uint8_t*)b->data;
     n = b->len;
     ro = 1;
+    // 视图 data 指针指向 bytes 内联数据：可搬年轻 bytes 被借出期间固定地址。
+    if (vm.gc.heap) vm.gc.heap->pin_forever(o);
   } else if (o->tt == T_ARRAY) {
     Array* a = (Array*)o;
     d = a->data;

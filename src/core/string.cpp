@@ -130,7 +130,8 @@ Str* pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern) {
       return s;
     }
     if (vm.strtab_cap == 0 || (uint64_t)vm.strtab_used * 4 >= (uint64_t)vm.strtab_cap * 3) strtab_grow(vm);
-    Str* s = (Str*)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
+    // 驻留串地址键 strtab/侧表/C 借用：固定老年代（稳定地址；不参与 young 搬迁）。
+    Str* s = (Str*)gc_alloc_old(vm, T_STR, sizeof(Str) + n + 1);
     s->hash = hash;
     s->h.marked |= GC_HASH_OK;  // 建时已算哈希：免首次 pyl_hash 重算
     if (str_bytes_are_ascii(p, n)) s->h.marked |= GC_ASCII;
