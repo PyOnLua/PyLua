@@ -3498,6 +3498,55 @@ static void test_lazy_traceback() {
   mark("[lazy-tb] done\n");
 }
 
+// W6a：增量 Major（Propagate/Sweep）期间允许 Minor；状态恢复、young 根与晋升对象保持可达。
+static void test_gc_minor_during_major() {
+  mark("[minor-major] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  mm::Heap& h = *vm.gc.heap;
+  {
+    Root<Value> root(vm, VAL_NONE);
+    List* l = pyl_new_list(vm);
+    list_push(vm, l, v_ptrv(pyl_new_list(vm)));
+    root.set(v_ptrv(l));
+    for (int i = 0; i < 32; i++) (void)pyl_new_list(vm);
+    h.start_major();
+    CHECK(h.phase() == mm::Heap::Phase::MajorPropagate);
+    List* ly = pyl_new_list(vm);
+    list_push(vm, ly, v_ptrv(pyl_new_list(vm)));
+    root.set(v_ptrv(ly));
+    uint32_t m0 = h.stats().minor_count;
+    CHECK(h.collect_minor(false));
+    CHECK(h.stats().minor_count == m0 + 1);
+    CHECK(h.phase() == mm::Heap::Phase::MajorPropagate);
+    for (int i = 0; i < 8 && h.phase() != mm::Heap::Phase::MajorSweep; i++)
+      (void)h.major_step(SIZE_MAX);
+    CHECK(h.phase() == mm::Heap::Phase::MajorSweep);
+    List* l2 = pyl_new_list(vm);
+    list_push(vm, l2, v_ptrv(pyl_new_list(vm)));
+    root.set(v_ptrv(l2));
+    for (int i = 0; i < 32; i++) (void)pyl_new_list(vm);
+    uint32_t m1 = h.stats().minor_count;
+    CHECK(h.collect_minor(false));
+    CHECK(h.stats().minor_count == m1 + 1);
+    CHECK(h.phase() == mm::Heap::Phase::MajorSweep);
+    while (h.major_step(SIZE_MAX)) {
+    }
+    CHECK(h.phase() == mm::Heap::Phase::Idle);
+    Value rv = root.value();
+    CHECK(v_is_ptr(rv) && v_ptr(rv)->tt == T_LIST);
+    List* lr = (List*)v_ptr(rv);
+    CHECK(lr->size == 1 && v_is_ptr(lr->items[0]) && v_ptr(lr->items[0])->tt == T_LIST);
+    gc_full(vm);
+    rv = root.value();
+    CHECK(v_is_ptr(rv) && v_ptr(rv)->tt == T_LIST);
+    lr = (List*)v_ptr(rv);
+    CHECK(lr->size == 1 && v_is_ptr(lr->items[0]) && v_ptr(lr->items[0])->tt == T_LIST);
+  }
+  vm_destroy(vmp);
+  mark("[minor-major] done\n");
+}
+
 // W5a：CALL 边界内联协程恢复覆盖 send()/next()/yield-from(await)（不递归 pylV_execute）。
 static void test_inline_coroutine_resume() {
   mark("[inflcoro] enter\n");
@@ -7423,6 +7472,7 @@ int main(int argc, char** argv) {
     {"gc_finalizer_reentrant", test_gc_finalizer_reentrant_collect},
     {"gc_old_finalizable_list", test_gc_old_finalizable_list},
     {"lazy_traceback", test_lazy_traceback},
+    {"gc_minor_during_major", test_gc_minor_during_major},
     {"inline_coroutine_resume", test_inline_coroutine_resume},
     {"quickening_saturation", test_quickening_saturation},
     {"iternext_no_double_throw", test_iternext_no_double_throw},

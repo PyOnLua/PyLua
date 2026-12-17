@@ -1899,6 +1899,12 @@ void gc_check(VM& vm) {
   mm::Heap& h = *g.heap;
 
   if (h.major_active()) {
+    const mm::Heap::Phase pa = h.phase();
+    if ((pa == mm::Heap::Phase::MajorPropagate || pa == mm::Heap::Phase::MajorSweep) &&
+        (h.young_used() > g.minor_threshold ||
+         (g.young_trigger && h.young_used() >= g.young_trigger))) {
+      gc_minor(vm);  // 增量 major 期间回收年轻代（含 minor 侧收尾/阈值更新）
+    }
     const mm::Heap::Phase p0 = h.phase();
     const bool more = h.major_step(gc_major_budget(g));
     if (!more) {

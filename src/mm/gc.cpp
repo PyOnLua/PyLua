@@ -895,6 +895,15 @@ void Heap::safepoint() {
   if (take_interrupt()) raise_keyboard_interrupt();
 
   if (phase_ != Phase::Idle) {
+    // 增量 major 期间（Propagate/Sweep）若年轻代压力达标，先做一轮 Minor 回收，
+    // 再推进 major 预算；Atomic 仅在 major_step 内同步执行，不在此分支。
+    if (phase_ == Phase::MajorPropagate || phase_ == Phase::MajorSweep) {
+      const size_t used = young_.used_bytes();
+      const size_t cap = young_.capacity_bytes();
+      const bool threshold_hit = used >= minor_threshold_;
+      const bool fill_hit = cap != 0 && used * 10u >= cap * 9u;
+      if (threshold_hit || fill_hit) collect_minor(false);
+    }
     (void)major_step(256u * 1024u);
     return;
   }
@@ -906,10 +915,27 @@ void Heap::safepoint() {
   if (threshold_hit || fill_hit) collect_minor(false);
 }
 
+static void remark_young_cb(void* ctx, GCObject* obj) {
+  if (obj) static_cast<Heap*>(ctx)->mark_object(obj);
+}
+
 bool Heap::collect_minor(bool promote_all, bool no_move) {
-  if (in_gc_ || phase_ != Phase::Idle) return false;
+  const Phase saved_phase = phase_;
+  // 增量 Major 期间（Propagate/Sweep）允许 STW minor；Atomic 在 major_step 内不可重入。
+  if (in_gc_ && saved_phase == Phase::Idle) return false;
+  if (saved_phase != Phase::Idle && saved_phase != Phase::MajorPropagate &&
+      saved_phase != Phase::MajorSweep)
+    return false;
   assert_gc_allowed("collect_minor");
   if (take_interrupt()) raise_keyboard_interrupt();
+
+  // MajorPropagate 期间先抽干增量灰栈：保证进入 minor 时无 major 灰项指向即将搬迁的年轻对象。
+  // 后续 minor 结束后把 young 幸存者与晋升对象重新置灰入 major 灰栈，major 继续传播其子图。
+  if (saved_phase == Phase::MajorPropagate) propagate(SIZE_MAX);
+
+  const bool saved_in_gc = in_gc_;
+  std::vector<Value*> saved_weak;
+  if (saved_phase != Phase::Idle) saved_weak.swap(weak_slots_);
 
   in_gc_ = true;
   in_minor_ = true;
@@ -932,7 +958,9 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
     StateGuard(const StateGuard&) = delete;
     StateGuard& operator=(const StateGuard&) = delete;
   } state_guard(*this, minor_state_done);
-  mark_epoch_ = static_cast<uint8_t>(mark_epoch_ % 3u + 1u);
+  // Major 进行中不改 major epoch：OldSpace sweep 存活判定依赖 (BLACK+epoch) 一致。
+  if (saved_phase == Phase::Idle)
+    mark_epoch_ = static_cast<uint8_t>(mark_epoch_ % 3u + 1u);
   moved_bytes_ = 0;
   promoted_bytes_ = 0;
 
@@ -994,15 +1022,27 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
         ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_EPOCH_MASK));
     obj->marked |= static_cast<uint16_t>(current_white_ | OBJ_OLD | OBJ_AGE_OLD);
   }
-  promoted_this_minor_.clear();
 
   young_.finish_collection();
 
-  phase_ = Phase::Idle;
-  in_gc_ = false;
+  phase_ = saved_phase;
+  in_gc_ = saved_in_gc;
   in_minor_ = false;
   promote_all_ = false;
   no_move_ = false;
+  if (saved_phase != Phase::Idle) weak_slots_.swap(saved_weak);
+
+  // MajorPropagate 期间刚被 minor 收拢的 young 幸存者与晋升老对象在 Immix/晋升复位时
+  // 颜色与 epoch 已被清除；重新置灰并压入 major 灰栈，由 major_step 继续传播其子图
+  // （旧子对象保活 + 晋升对象进入随后的 old begin_sweep 快照前获得本轮 major 标记）。
+  if (saved_phase == Phase::MajorPropagate) {
+    for (GCObject* obj : promoted_this_minor_) {
+      if (obj) mark_object(obj);
+    }
+    young_.for_each_object(&remark_young_cb, this);
+  }
+  promoted_this_minor_.clear();
+
   ++minor_count_;
   minor_state_done = true;  // 本次 minor 状态已复位；此后 drain 可合法重入 GC
   // 注意：不在这里重置 minor_threshold_——它是运行期软配置（set_minor_threshold），
