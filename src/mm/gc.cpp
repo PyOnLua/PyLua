@@ -71,6 +71,7 @@ Heap::Heap(const Allocator& alloc, const HeapConfig& cfg)
   promoted_this_minor_.reserve(256);
   weak_slots_.reserve(64);
   old_weak_.reserve(64);
+  old_finalizable_.reserve(64);
   final_queue_.reserve(64);
   seen_interrupt_epoch_ = InterruptSource::epoch();
 }
@@ -84,6 +85,7 @@ void Heap::destroy_all() {
   young_.for_each_object(&Heap::destroy_young_cb, this);
   old_.destroy(*this);
   old_weak_.clear();
+  old_finalizable_.clear();
   young_.destroy();
   roots_.destroy();
 }
@@ -136,8 +138,39 @@ void Heap::register_old_weak(GCObject* obj) noexcept {
   push_or_abort(old_weak_, obj);
 }
 
+bool Heap::is_finalizer_candidate(const GCObject* obj) const noexcept {
+  if (!obj) return false;
+  if (obj->marked & OBJ_FINALIZABLE) return true;
+  return (type_of(obj->tt).flags & kTypeFinalizable) != 0;
+}
+
+void Heap::register_old_finalizable(GCObject* obj) noexcept {
+  if (!obj || !hb_is_old(obj)) return;
+  if (obj->marked & OBJ_FINALIZED) return;  // 已入终结队列/已执行：不再参与复活扫描
+  if (obj->flags & OBJ_FLAG_OLD_FINALIZABLE) return;
+  // 终结资格存在动态面（实例 __del__、协程 CO_SUSPENDED、hooks_.is_finalizable）；
+  // 候选表只负责收窄扫描面，真正复活仍由 resurrect_old_finalizers() 按完整谓词判定。
+  obj->flags |= OBJ_FLAG_OLD_FINALIZABLE;
+  push_or_abort(old_finalizable_, obj);
+}
+
+void Heap::note_old_finalizable(GCObject* obj) noexcept {
+  if (!obj || !hb_is_old(obj)) return;
+  register_old_finalizable(obj);
+}
+
+void Heap::scan_old_finalizable_candidates() {
+  old_.for_each([this](GCObject* obj) {
+    if (!obj || (obj->marked & OBJ_FINALIZED)) return;
+    if (is_finalizer_candidate(obj) ||
+        (hooks_.is_finalizable && hooks_.is_finalizable(hooks_.user, obj))) {
+      register_old_finalizable(obj);
+    }
+  });
+}
+
 void Heap::note_old_object_freed(GCObject* obj) noexcept {
-  // 死老年代弱引用已在 atomic_finish() 进入 begin_sweep() 前按 O(N) 批量压缩摘除。
+  // 死老年代对象已在 atomic_finish() 进入 begin_sweep() 前按候选表压缩摘除。
   (void)obj;
 }
 
@@ -173,6 +206,7 @@ GCObject* Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
   if (old) {
     register_remembered(obj);  // 出生即老：先入集，首个 minor 再按子图过滤
     register_old_weak(obj);
+    if (is_finalizer_candidate(obj)) register_old_finalizable(obj);
   }
   return obj;
 }
@@ -199,6 +233,7 @@ GCObject* Heap::allocate_old(TypeTag tt, size_t size) {
   step_debt_ += size;
   register_remembered(obj);
   register_old_weak(obj);
+  if (is_finalizer_candidate(obj)) register_old_finalizable(obj);
   return obj;
 }
 
@@ -220,6 +255,7 @@ GCObject* Heap::try_allocate_old(TypeTag tt, size_t size) noexcept {
   step_debt_ += size;
   register_remembered(obj);
   register_old_weak(obj);
+  if (is_finalizer_candidate(obj)) register_old_finalizable(obj);
   return obj;
 }
 
@@ -461,6 +497,7 @@ GCObject* Heap::evacuate(GCObject* obj) {
     // 晋升对象可能指向年轻子对象；先入记忆集，下一轮按“是否仍有幼年子对象”过滤。
     register_remembered(dst);
     register_old_weak(dst);
+    if (is_finalizer_candidate(dst)) register_old_finalizable(dst);
   } else {
     moved_bytes_ += obj->size;
   }
@@ -493,6 +530,7 @@ GCObject* Heap::resurrect_finalizer(GCObject* obj) {
 
   std::memcpy(dst, obj, obj->size);
   dst->next = nullptr;
+  dst->flags &= static_cast<uint8_t>(~OBJ_FLAG_OLD_FINALIZABLE);  // 已复活副本不再入候选表
   const uint16_t keep = static_cast<uint16_t>(
       obj->marked & ~(OBJ_COLOR_MASK | OBJ_AGE_MASK | OBJ_OLD | OBJ_FORWARDED |
                       OBJ_REMEMBERED | OBJ_PINNED | OBJ_EPOCH_MASK));
@@ -669,14 +707,17 @@ void Heap::destroy_young_cb(void* ctx, GCObject* obj) {
 }
 
 void Heap::resurrect_old_finalizers() {
-  old_.for_each([this](GCObject* obj) {
-    if (obj->marked & OBJ_FINALIZED) return;
-    if (is_marked_major(obj)) return;
+  // 只扫老年代终结候选表（登记/晋升/动态补扫入表），不再遍历全部老对象。
+  for (size_t i = 0; i < old_finalizable_.size(); ++i) {
+    GCObject* obj = old_finalizable_[i];
+    if (!obj) continue;
+    if (obj->marked & OBJ_FINALIZED) continue;
+    if (is_marked_major(obj)) continue;
     const TypeDescriptor& td = type_of(obj->tt);
     bool fin = (obj->marked & OBJ_FINALIZABLE) || (td.flags & kTypeFinalizable);
     if (!fin && hooks_.is_finalizable)
       fin = hooks_.is_finalizable(hooks_.user, obj);
-    if (!fin) return;
+    if (!fin) continue;
     // 先清旧颜色/纪元位再置黑（否则旧纪元位与新纪元按位或会留下错误代际；L4）。
     obj->marked = static_cast<uint16_t>(
         (obj->marked & static_cast<uint16_t>(~(OBJ_COLOR_MASK | OBJ_EPOCH_MASK))) |
@@ -685,7 +726,7 @@ void Heap::resurrect_old_finalizers() {
     push_or_abort(final_queue_, v_ptrv(obj));
     // 复活对象可能持有幼年子对象；精确记忆集下必须显式入集（它可能此前已被过滤）。
     register_remembered(obj);
-  });
+  }
 }
 
 void Heap::process_weak_slots() {
@@ -1052,6 +1093,20 @@ void Heap::atomic_finish() {
     }
     old_weak_.resize(wkeep);
   }
+  // 同步压缩 old_finalizable_：死亡/本轮已复活的候选在 begin_sweep 前摘除，
+  // 避免死亡老对象槽位复用后候选表残留陈旧指针；Sweep 窗口内新建候选天然安全。
+  if (!old_finalizable_.empty()) {
+    size_t fkeep = 0;
+    for (size_t i = 0; i < old_finalizable_.size(); ++i) {
+      GCObject* fo = old_finalizable_[i];
+      if (fo && is_marked_major(fo) && !(fo->marked & OBJ_FINALIZED)) {
+        old_finalizable_[fkeep++] = fo;
+      } else if (fo) {
+        fo->flags &= static_cast<uint8_t>(~OBJ_FLAG_OLD_FINALIZABLE);
+      }
+    }
+    old_finalizable_.resize(fkeep);
+  }
   // 原子收尾完成后进入可续扫：当前 pages_ 快照到 sweep_pages_，新分配使用新页豁免。
   old_.begin_sweep();
   phase_ = Phase::MajorSweep;
@@ -1132,6 +1187,7 @@ HeapStats Heap::stats() const {
   s.roots = roots_.size();
   s.moved_bytes = moved_bytes_;
   s.promoted_bytes = promoted_bytes_;
+  s.old_finalizable = old_finalizable_.size();
   s.blocks_total = ys.blocks_total;
   s.blocks_free = ys.blocks_free;
   s.blocks_recyclable = ys.blocks_recyclable;

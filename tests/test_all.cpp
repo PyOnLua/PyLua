@@ -3339,6 +3339,68 @@ static void test_gc_finalizer_reentrant_collect() {
   mark("[gc-finalizer-reentrant] done\n");
 }
 
+// W1：老年代终结候选独立表——晋升/动态 __del__/挂起协程均入表，复活不再全老年代遍历。
+static void test_gc_old_finalizable_list() {
+  mark("[gc-old-fin] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  Dict* env = pyl_new_dict(vm);
+  uint32_t p_env = gc_pin(vm, v_ptrv(env));
+  const char* src1 =
+      "import gc\n"
+      "calls = []\n"
+      "class A:\n"
+      "    def __del__(self):\n"
+      "        calls.append('A')\n"
+      "keep = [A() for _ in range(64)]\n"
+      "gc.collect()\n"
+      "n_live = len(keep)\n";
+  CHECK(pyl_run_source_env(vm, src1, (uint32_t)strlen(src1), "<oldfin1>",
+                           ::pyl::root_arg<Dict>(vm, env)) == 0);
+  env = (Dict*)v_ptr(vm.co->roots[p_env]);
+  const size_t cand_after_live = vm.gc.heap->stats().old_finalizable;
+  CHECK(cand_after_live >= 64);
+
+  const char* src2 =
+      "class B:\n"
+      "    pass\n"
+      "b = B()\n"
+      "gc.collect()\n"
+      "B.__del__ = lambda self: calls.append('B')\n"
+      "gc.collect()\n"
+      "del b\n"
+      "gc.collect()\n"
+      "ok_dyn = (calls.count('B') == 1)\n"
+      "def g():\n"
+      "    try:\n"
+      "        yield 1\n"
+      "    finally:\n"
+      "        calls.append('G')\n"
+      "it = g()\n"
+      "next(it)\n"
+      "del it\n"
+      "gc.collect()\n"
+      "ok_coro = ('G' in calls)\n"
+      "del keep\n"
+      "gc.collect()\n"
+      "ok_a = (calls.count('A') == 64)\n";
+  CHECK(pyl_run_source_env(vm, src2, (uint32_t)strlen(src2), "<oldfin2>",
+                           ::pyl::root_arg<Dict>(vm, env)) == 0);
+  env = (Dict*)v_ptr(vm.co->roots[p_env]);
+  Value v;
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "ok_dyn"), &v));
+  CHECK(v == VAL_TRUE);
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "ok_coro"), &v));
+  CHECK(v == VAL_TRUE);
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "ok_a"), &v));
+  CHECK(v == VAL_TRUE);
+  // 已复活对象在压缩时摘出候选表（只保留仍存活且未 FINALIZED 的候选）。
+  CHECK(vm.gc.heap->stats().old_finalizable < cand_after_live);
+  gc_unpin(vm, p_env);
+  vm_destroy(vmp);
+  mark("[gc-old-fin] done\n");
+}
+
 // Host ABI：Conv<std::vector<T>>::to 必须走 list_reserve（内联缓冲不能 realloc）
 static void test_conv_vector_inline() {
   mark("[convvec] enter\n");
@@ -7027,6 +7089,7 @@ int main(int argc, char** argv) {
     {"gc_uid_table", test_gc_uid_table},
     {"gc_ic_epoch_sweep", test_gc_ic_epoch_sweep},
     {"gc_finalizer_reentrant", test_gc_finalizer_reentrant_collect},
+    {"gc_old_finalizable_list", test_gc_old_finalizable_list},
     {"conv_vector_inline", test_conv_vector_inline},
     {"gc_sweep_barrier", test_gc_sweep_barrier},
     {"type_namespace_purify", test_type_namespace_purify},

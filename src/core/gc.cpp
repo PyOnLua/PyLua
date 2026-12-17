@@ -1811,7 +1811,11 @@ void gc_minor(VM& vm) {
   gc_assert_allowed(vm, "gc_minor");
   GC& g = vm.gc;
   if (!g.heap || g.freeze || g.user_pause) return;
-  if (!g.del_str && !g.oom_pending) g.del_str = pyl_str_c(vm, "__del__");
+  if (!g.del_str && !g.oom_pending) {
+    g.del_str = pyl_str_c(vm, "__del__");
+    // del_str 就绪前构造的旧实例可能未置 OBJ_FINALIZABLE/未入候选表；补登记一次。
+    g.heap->scan_old_finalizable_candidates();
+  }
   // Phase 2：Immix 复制式年轻代恢复搬迁；MoveFreeze/嵌套执行（原生回调重入）仍禁搬。
   const bool no_move = (g.move_freeze != 0) || (g.exec_depth > 1);
   // 地址键代际推进入 Heap::on_collection_end 钩子（清扫/搬迁完成后、终结器 drain 之前），
@@ -1836,7 +1840,10 @@ void gc_full(VM& vm) {
   GC& g = vm.gc;
   // 显式 gc.collect() 不受 gc.disable 影响（CPython 口径）；只认编译期/临界段冻结。
   if (!g.heap || g.freeze) return;
-  if (!g.del_str && !g.oom_pending) g.del_str = pyl_str_c(vm, "__del__");
+  if (!g.del_str && !g.oom_pending) {
+    g.del_str = pyl_str_c(vm, "__del__");
+    g.heap->scan_old_finalizable_candidates();
+  }
   const bool no_move = (g.move_freeze != 0) || (g.exec_depth > 1);
   // 有在飞的增量周期：先收口（它的 atomic 可能早于本次删除/写入），再重新起一轮
   // 完整标记清扫——显式回收必须看到调用点的可达性（旧引擎同口径）。
@@ -1877,7 +1884,10 @@ void gc_check(VM& vm) {
     g.heap->raise_keyboard_interrupt();  // 置 pending + 抛 PylThrown（即使 freeze/user_pause 也响应）
   }
   if (!g.heap || g.freeze || g.user_pause) return;
-  if (!g.del_str && !g.oom_pending) g.del_str = pyl_str_c(vm, "__del__");
+  if (!g.del_str && !g.oom_pending) {
+    g.del_str = pyl_str_c(vm, "__del__");
+    g.heap->scan_old_finalizable_candidates();
+  }
   mm::Heap& h = *g.heap;
 
   if (h.major_active()) {
@@ -2033,7 +2043,10 @@ void gc_note_instance_finalizable(VM& vm, GCObject* o) {
   // 由 HeapHooks::is_finalizable 逐对象重算。
   if (!vm.gc.del_str) return;
   Instance* in = reinterpret_cast<Instance*>(o);
-  if (in->type && pyl_type_has_finalizer(vm, in->type)) o->marked |= GC_FINALIZABLE;
+  if (in->type && pyl_type_has_finalizer(vm, in->type)) {
+    o->marked |= GC_FINALIZABLE;
+    if (vm.gc.heap) vm.gc.heap->note_old_finalizable(o);
+  }
 }
 
 void gc_apicheck_value(VM& vm, Value v, const char* where, const void* slot) {

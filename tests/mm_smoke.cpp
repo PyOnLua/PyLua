@@ -726,6 +726,7 @@ int main() {
     auto* o = static_cast<Box*>(heap.allocate_old(1, sizeof(Box)));
     o->child = VAL_NONE;
     o->marked |= OBJ_FINALIZABLE;
+    heap.note_old_finalizable(o);  // 运行期置位后登记终结候选表
     heap.collect_full();
     assert(fin_n == 1);
     heap.collect_full();

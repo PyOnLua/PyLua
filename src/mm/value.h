@@ -92,6 +92,8 @@ struct GCObject {
   uint16_t marked;  // 三色/年龄/驻留/转发/epoch 位（单一权威布局，见下）
 };
 inline constexpr uint8_t OBJ_FLAG_HAS_UID = 0x01u;
+// 老年代终结候选表 old_finalizable_ 登记位（仅存活老对象；死亡摘表时清除）。
+inline constexpr uint8_t OBJ_FLAG_OLD_FINALIZABLE = 0x02u;
 static_assert(sizeof(GCObject) == 16, "GCObject 头必须保持 16 B");
 static_assert(offsetof(GCObject, flags) == 13, "GCObject::flags 必须占用原填充字节");
 static_assert(offsetof(GCObject, marked) == 14, "GCObject::marked 偏移不得改变");

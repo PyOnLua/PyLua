@@ -117,6 +117,7 @@ struct HeapStats {
   size_t roots = 0;
   size_t moved_bytes = 0;
   size_t promoted_bytes = 0;
+  size_t old_finalizable = 0;
   uint32_t blocks_total = 0;
   uint32_t blocks_free = 0;
   uint32_t blocks_recyclable = 0;
@@ -212,6 +213,11 @@ class Heap {
   void note_weak_slot(Value* slot);
   // 老年代对象释放通知（OldSpace sweep/destroy 调用；维护弱类型对象独立链表，避免 minor 扫全老年代）
   void note_old_object_freed(GCObject* obj) noexcept;
+  // 把老对象登记进终结候选表 old_finalizable_（动态可终结资格：实例 __del__/协程状态）。
+  // 调用方保证对象为老年代；重复登记按 OBJ_FLAG_OLD_FINALIZABLE 去重。
+  void note_old_finalizable(GCObject* obj) noexcept;
+  // 类 __del__ 可见性变化后补登记既存老对象候选（一次性 O(old)，稳态仍走独立候选表）。
+  void scan_old_finalizable_candidates();
 
   // ---- 错误 ----
   [[nodiscard]] ErrorState& errors() noexcept { return errors_; }
@@ -298,6 +304,9 @@ class Heap {
   void register_remembered(GCObject* obj) noexcept;
   // 老年代弱类型对象（kTypeWeak）登记：minor 只重扫此表，不再遍历整条老年代链。
   void register_old_weak(GCObject* obj) noexcept;
+  // 老年代终结候选（可终结实例/协程/类型标记）；atomic 复活后按表扫描，begin_sweep 前压缩。
+  void register_old_finalizable(GCObject* obj) noexcept;
+  bool is_finalizer_candidate(const GCObject* obj) const noexcept;
 
   static void visit_value_cb(void* ctx, Value* slot);
   static void visit_object_cb(void* ctx, GCObject** slot);
@@ -321,6 +330,7 @@ class Heap {
   std::vector<GCObject*> promoted_this_minor_;
   std::vector<Value*> weak_slots_;
   std::vector<GCObject*> old_weak_;   // 老年代 kTypeWeak 对象（minor 弱槽重扫的独立集合）
+  std::vector<GCObject*> old_finalizable_;  // 老年代终结候选（替代 resurrect 全老年代遍历）
   std::vector<Value> final_queue_;
 
   ErrorState errors_;

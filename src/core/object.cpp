@@ -4726,6 +4726,9 @@ void type_setattr_default(VM& vm, Value obj, Str* name, Value v) {
     gc_barrier(vm, (GCObject*)t, v_ptrv(t->dict));
   }
   dict_set_str(vm, ::pyl::root_arg(vm, t->dict), name, v);
+  // 运行期新增/替换 __del__：既存实例可能未带 OBJ_FINALIZABLE，补登记老年代候选。
+  if (vm.gc.heap && name->len == 7 && memcmp(name->data, "__del__", 7) == 0)
+    vm.gc.heap->scan_old_finalizable_candidates();
 }
 
 // type.__getattribute__ 的默认实现

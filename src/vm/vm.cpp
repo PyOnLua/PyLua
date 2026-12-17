@@ -5799,6 +5799,8 @@ Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, Handle<List> hargs) {
   co->asyncgen = 0;
   co->may_young = 1;  // 新建：字段/栈可能持有幼年引用，先按"需要扫描"处理
   gc_track_coroutine(vm, (GCObject*)co);
+  // 协程出生即老年代；终结资格随 CO_SUSPENDED 动态变化，先入候选表避免全老年代复活扫描。
+  if (vm.gc.heap) vm.gc.heap->note_old_finalizable((GCObject*)co);
   return co;
 }
 // 生成器/协程死亡出口公共体（pyl_resume 四处：未启动 throw 注入 / 首帧 bind_args错误 / 未捕获错误传播 / 正常耗尽）
