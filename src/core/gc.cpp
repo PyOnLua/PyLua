@@ -433,9 +433,11 @@ static void gc_trav_instance(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
   gc_mark_obj(v, &in->type);
   gc_mark_obj(v, &in->attrs);
   gc_mark_obj(v, &in->shape);  // 两种布局互斥：非当前模式恒 nullptr
-  if (InstanceExt* e = inst_ext(in)) {  // 重实例字段（payload/host_type 是 GC 引用）
+  if (InstanceExt* e = inst_ext(in)) {  // 重实例字段（payload/host_type/lazy tb 是 GC 引用）
     gc_mark_value(v, &e->payload);
     gc_mark_obj(v, &e->host_type);
+    for (uint32_t i = 0; i < e->tb_n && e->tb_frames; i++)
+      if (e->tb_frames[i].proto) gc_mark_obj(v, &e->tb_frames[i].proto);
   }
   // shape 布局：slots 是实例自有 Value 数组（内联或外置）
   if (in->slots) {
@@ -677,6 +679,9 @@ static void gc_mark_roots(VM& vm, bool minor) {
   for (int i = 0; i < RID_COUNT; i++)
     gc_mark_obj(vm, &vm.reserved[i]);
   gc_mark_value(vm, &vm.err);
+  // 延迟 traceback 待定帧里的 Proto 保活（unwind/catch 窗口内可能触发 GC）
+  for (uint32_t i = 0; i < vm.tb_frames_n; i++)
+    if (vm.tb_frames[i].proto) gc_mark_obj(vm, &vm.tb_frames[i].proto);
   // 预置 MemoryError 单例：分配失败零分配直抛的异常对象——常驻根
   gc_mark_value(vm, &vm.mem_err);
   // NotImplemented 单例：prelude 脚本实例，协议判定每每解引用——常驻根

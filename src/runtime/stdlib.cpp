@@ -924,6 +924,8 @@ static Value sy_exc_info(VM& vm, uint32_t, int, Handle<Dict>) {
   Value t = VAL_NONE, v = VAL_NONE, tb = VAL_NONE;
   Value e = vm.last_exc;
   if (v_is_ptr(e) && v_ptr(e)->tt == T_INSTANCE) {
+    pyl_materialize_lazy_traceback(vm, e);
+    e = vm.last_exc;
     Instance* in = (Instance*)v_ptr(e);
     t = v_ptrv(in->type);
     v = e;

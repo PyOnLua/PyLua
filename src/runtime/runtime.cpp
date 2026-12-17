@@ -4610,6 +4610,11 @@ void vm_destroy(VM* vm) {
     vm->alloc_fn(vm->alloc_ud, c, sizeof(CallInfo), 0);
   }
   vm->tb.free_buf(*vm);
+  if (vm->tb_frames) {
+    vm->alloc_fn(vm->alloc_ud, vm->tb_frames,
+                 (size_t)vm->tb_frames_cap * sizeof(TbFrame), 0);
+    vm->tb_frames = nullptr;
+  }
   free(vm);
 }
 

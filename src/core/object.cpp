@@ -424,6 +424,9 @@ InstanceExt* inst_ensure_ext(VM& vm, Instance* in) {
   e->payload = VAL_UNDEF;
   e->host = nullptr;
   e->host_type = nullptr;
+  e->tb_frames = nullptr;
+  e->tb_n = 0;
+  e->tb_lazy = 0;
   in->ext = e;
   in->slot_cap |= INST_EXT_BIT;
   gc_payload_add(vm, sizeof(InstanceExt));
@@ -439,8 +442,22 @@ void inst_set_host_type(VM& vm, Instance* in, Type* t) {
   e->host_type = t;
   if (t) gc_barrier(vm, (GCObject*)in, v_ptrv(t));
 }
+bool pyl_has_lazy_traceback(const Instance* in) {
+  return in && inst_has_ext(in) && in->ext && in->ext->tb_lazy;
+}
+void pyl_discard_lazy_traceback(VM& vm, Instance* in) {
+  if (!in || !inst_has_ext(in) || !in->ext) return;
+  InstanceExt* e = in->ext;
+  if (e->tb_frames) {
+    vm.alloc_fn(vm.alloc_ud, e->tb_frames, (size_t)e->tb_n * sizeof(TbFrame), 0);
+    e->tb_frames = nullptr;
+  }
+  e->tb_n = 0;
+  e->tb_lazy = 0;
+}
 void inst_free_ext(VM& vm, Instance* in) {
   if (!inst_has_ext(in)) return;
+  pyl_discard_lazy_traceback(vm, in);
   gc_payload_sub(vm, sizeof(InstanceExt));
   gc_block_free(vm, in->ext, sizeof(InstanceExt));
   in->ext = nullptr;
@@ -3735,7 +3752,15 @@ static Value builtin_clsdict_resolve(VM& vm, PrimKind k, Value obj, Value cv) {
 }
 
 // 实例属性读取的唯一咽喉点：字典模式走 attrs；shape 快速模式走槽数组。
+static bool attrs_name_traceback(const Str* n) {
+  return n && n->len == 13 && memcmp(n->data, "__traceback__", 13) == 0;
+}
+static bool attrs_name_dict(const Str* n) {
+  return n && n->len == 8 && memcmp(n->data, "__dict__", 8) == 0;
+}
 static bool inst_attr_get(VM& vm, Handle<Instance> hin, Str* name, Value* out) {
+  // 延迟 traceback：首次读取 __traceback__ 才物化文本（避免展开期读盘/格式化）。
+  if (attrs_name_traceback(name)) pyl_materialize_lazy_traceback(vm, hin.value());
   Rooted<Instance*> in(vm, hin.value());
   if (in->attrs) return dict_get_str(vm, ::pyl::root_arg(vm, in->attrs), name, out);
   if (!in->shape) return false;
@@ -3991,6 +4016,7 @@ bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out) {
       in = IN();  // 钩子判定可搬迁
       if (dunder_name(name, 9) && str_eq(name, pyl_rstr(vm, RID_CLASS))) { *out = v_ptrv(in->type); return true; }
       if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {  // 实例属性字典（同 pyl_getattr）
+        pyl_materialize_lazy_traceback(vm, robj.value());
         pyl_inst_materialize(vm, robj.value());  // shape 快速模式 → 字典模式（幂等）
         *out = v_ptrv(IN()->attrs);
         return true;
@@ -4906,6 +4932,7 @@ static Value pyl_getattr_impl(VM& vm, Value obj, Str* name, bool use_getattr, bo
       if (dunder_name(name, 9) && str_eq(name, pyl_rstr(vm, RID_CLASS))) return v_ptrv(in->type);
       // __dict__：实例属性字典（CPython 同：恒直返 attrs 字典，不经 __getattr__——typing 的_BaseGenericAlias.__getattr__ 用 `'__origin__' in self.__dict__`，落到 __getattr__ 即无限递归）
       if (dunder_name(name, 8) && str_eq(name, pyl_rstr(vm, RID_DICT))) {
+        pyl_materialize_lazy_traceback(vm, po.get());
         pyl_inst_materialize(vm, po.get());  // shape 快速模式 → 字典模式（幂等）
         return v_ptrv(IN()->attrs);
       }
@@ -5418,6 +5445,8 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
     return robj.raw(nogc);  // 每次从根槽重读最新地址
   };
   Instance* in = IN();
+  if (attrs_name_traceback(name) || attrs_name_dict(name))
+    pyl_discard_lazy_traceback(vm, in);  // 显式覆盖/替换 __traceback__/__dict__ 丢弃惰性帧
   if (descr_readonly_field(vm, in->type->payload_kind, name))
     pyl_error(vm, EXC_ATTRIBUTE, "attribute '%s' of '%s' objects is not writable",
               name->data, in->type->name ? in->type->name->data : "?");
@@ -5666,6 +5695,13 @@ void pyl_inst_delattr_generic(VM& vm, Value obj, Str* name) {
     return robj.raw(nogc);
   };
   Instance* in = IN();
+  if (attrs_name_traceback(name) && pyl_has_lazy_traceback(in)) {
+    // 删除 __traceback__：先物化再走正常删属性（保持“异常捕获后该属性存在”语义）。
+    pyl_materialize_lazy_traceback(vm, robj.value());
+    in = IN();
+  } else if (attrs_name_dict(name)) {
+    pyl_discard_lazy_traceback(vm, in);  // 删除/替换 __dict__ 丢弃未物化惰性帧
+  }
   if (descr_readonly_field(vm, in->type->payload_kind, name))
     pyl_error(vm, EXC_ATTRIBUTE, "cannot delete attribute '%s' of '%s' objects",
               name->data, in->type->name ? in->type->name->data : "?");

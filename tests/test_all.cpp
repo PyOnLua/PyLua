@@ -3401,6 +3401,70 @@ static void test_gc_old_finalizable_list() {
   mark("[gc-old-fin] done\n");
 }
 
+// W2a：延迟 traceback——catch 后仅存惰性帧，显式读 __traceback__/vars 才物化；赋值/删除覆盖语义保持。
+static void test_lazy_traceback() {
+  mark("[lazy-tb] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  Dict* env = pyl_new_dict(vm);
+  uint32_t p_env = gc_pin(vm, v_ptrv(env));
+  const char* src1 =
+      "def f():\n"
+      "    raise ValueError('boom')\n"
+      "try:\n"
+      "    f()\n"
+      "except ValueError as e:\n"
+      "    saved = e\n";
+  CHECK(pyl_run_source_env(vm, src1, (uint32_t)strlen(src1), "<lazytb1>",
+                           ::pyl::root_arg<Dict>(vm, env)) == 0);
+  env = (Dict*)v_ptr(vm.co->roots[p_env]);
+  Value saved;
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "saved"), &saved));
+  CHECK(v_is_ptr(saved) && v_ptr(saved)->tt == T_INSTANCE);
+  Instance* sin = (Instance*)v_ptr(saved);
+  CHECK(pyl_has_lazy_traceback(sin));
+  Value raw_tb;
+  CHECK(!pyl_inst_attr_get_internal(vm, saved, pyl_str_c(vm, "__traceback__"), &raw_tb));
+
+  const char* src2 =
+      "tb = saved.__traceback__\n"
+      "ok_read = isinstance(tb, str) and ('File ' in tb) and ('<module>' in tb or 'f' in tb)\n"
+      "try:\n"
+      "    raise TypeError('t')\n"
+      "except TypeError as e2:\n"
+      "    e2.__traceback__ = 'custom'\n"
+      "    over = (e2.__traceback__ == 'custom')\n"
+      "try:\n"
+      "    raise KeyError('k')\n"
+      "except KeyError as e3:\n"
+      "    del e3.__traceback__\n"
+      "    del_ok = not hasattr(e3, '__traceback__')\n"
+      "try:\n"
+      "    raise IndexError('i')\n"
+      "except IndexError as e4:\n"
+      "    vd = vars(e4)\n"
+      "    vars_ok = ('__traceback__' in vd) and isinstance(vd['__traceback__'], str)\n";
+  CHECK(pyl_run_source_env(vm, src2, (uint32_t)strlen(src2), "<lazytb2>",
+                           ::pyl::root_arg<Dict>(vm, env)) == 0);
+  env = (Dict*)v_ptr(vm.co->roots[p_env]);
+  saved = VAL_NONE;
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "saved"), &saved));
+  CHECK(v_is_ptr(saved) && v_ptr(saved)->tt == T_INSTANCE);
+  CHECK(!pyl_has_lazy_traceback((Instance*)v_ptr(saved)));
+  Value v;
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "ok_read"), &v));
+  CHECK(v == VAL_TRUE);
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "over"), &v));
+  CHECK(v == VAL_TRUE);
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "del_ok"), &v));
+  CHECK(v == VAL_TRUE);
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "vars_ok"), &v));
+  CHECK(v == VAL_TRUE);
+  gc_unpin(vm, p_env);
+  vm_destroy(vmp);
+  mark("[lazy-tb] done\n");
+}
+
 // Host ABI：Conv<std::vector<T>>::to 必须走 list_reserve（内联缓冲不能 realloc）
 static void test_conv_vector_inline() {
   mark("[convvec] enter\n");
@@ -7090,6 +7154,7 @@ int main(int argc, char** argv) {
     {"gc_ic_epoch_sweep", test_gc_ic_epoch_sweep},
     {"gc_finalizer_reentrant", test_gc_finalizer_reentrant_collect},
     {"gc_old_finalizable_list", test_gc_old_finalizable_list},
+    {"lazy_traceback", test_lazy_traceback},
     {"conv_vector_inline", test_conv_vector_inline},
     {"gc_sweep_barrier", test_gc_sweep_barrier},
     {"type_namespace_purify", test_type_namespace_purify},

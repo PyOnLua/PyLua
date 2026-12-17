@@ -2613,12 +2613,159 @@ static void unwind_inline_resumes_to(VM& vm, InlineResume* stop_top, uint32_t st
   if (entry_co && vm.co != entry_co) vm.co = entry_co;
 }
 
+// ---- 延迟 traceback：unwind 只记 (Proto*, fault)；读取 __traceback__/顶层打印才格式化 ----
+static void tb_pending_clear(VM& vm) {
+  vm.tb_frames_n = 0;
+  vm.tb_est = 0;
+}
+static void tb_pending_push(VM& vm, Proto* p, uint32_t fault, bool handler) {
+  if (!p || !p->lines) return;
+  if (vm.tb_est >= 32000u) return;
+  if (vm.tb_frames_n == vm.tb_frames_cap) {
+    uint32_t nc = vm.tb_frames_cap ? vm.tb_frames_cap * 2u : 32u;
+    if (nc > 4096u) return;
+    TbFrame* nf = (TbFrame*)vm.alloc_fn(vm.alloc_ud, vm.tb_frames,
+        (size_t)vm.tb_frames_cap * sizeof(TbFrame), (size_t)nc * sizeof(TbFrame));
+    if (!nf) return;  // 展开期不抛：仅截断回溯
+    vm.tb_frames = nf;
+    vm.tb_frames_cap = nc;
+  }
+  vm.tb_frames[vm.tb_frames_n++] = TbFrame{p, fault, (uint8_t)(handler ? 1 : 0)};
+  vm.tb_est += 64u;
+}
+static void tb_append_frame_line(VM& vm, StrBuf& out, Proto* p, uint32_t fault) {
+  if (!p || !p->lines) return;
+  uint32_t line = fault < p->ncode ? p->lines[fault] : 0;
+  uint32_t col = (p->cols && fault < p->ncode) ? p->cols[fault] : 0;
+  const char* where = p->name ? p->name->data : "<module>";
+  if (line == 0)
+    out.printfmt(vm, "  File \"%s\", line ?, in %s\n",
+                 p->source ? p->source->data : "?", where);
+  else if (col)
+    out.printfmt(vm, "  File \"%s\", line %u, col %u, in %s\n",
+                 p->source ? p->source->data : "?", line, col, where);
+  else
+    out.printfmt(vm, "  File \"%s\", line %u, in %s\n",
+                 p->source ? p->source->data : "?", line, where);
+}
+static void tb_format_frames(VM& vm, const TbFrame* frames, uint32_t n, StrBuf& out) {
+  bool tb_echoed = false;
+  for (uint32_t i = 0; i < n; ++i) {
+    Proto* p = frames[i].proto;
+    if (!p || !p->lines) continue;
+    uint32_t fault = frames[i].fault;
+    if (frames[i].handler) {
+      if (fault < p->ncode) tb_append_frame_line(vm, out, p, fault);
+      continue;
+    }
+    if (out.len >= 32000u) break;
+    tb_append_frame_line(vm, out, p, fault);
+    uint32_t line = fault < p->ncode ? p->lines[fault] : 0;
+    uint32_t col = (p->cols && fault < p->ncode) ? p->cols[fault] : 0;
+    // 首帧（错误点）源码回显 + 脱字符：延迟到物化/打印时才读盘
+    if (!tb_echoed && line > 0 && p->source) {
+      tb_echoed = true;
+      if (!vm.diag_cache_buf ||
+          !vm.diag_cache_path || !str_eq(vm.diag_cache_path, p->source)) {
+        if (vm.diag_cache_buf) { free(vm.diag_cache_buf); vm.diag_cache_buf = nullptr; }
+        vm.diag_cache_len = 0;
+        vm.diag_cache_buf = pyl_read_file(p->source->data, &vm.diag_cache_len);
+        vm.diag_cache_path = p->source;
+      }
+      char lbuf[220];
+      if (vm.diag_cache_buf &&
+          pyl_diag_extract_line(vm.diag_cache_buf, vm.diag_cache_len, line, lbuf, sizeof(lbuf))) {
+        uint32_t ll = (uint32_t)strlen(lbuf);
+        out.put(vm, "    ", 4);
+        out.put(vm, lbuf, ll);
+        out.putc1(vm, '\n');
+        if (col > 0) {
+          out.put(vm, "    ", 4);
+          for (uint32_t q = 1; q < col && q < 200; q++) out.putc1(vm, ' ');
+          out.putc1(vm, '^');
+          out.putc1(vm, '\n');
+        }
+      }
+    }
+  }
+}
+static bool tb_attach_frames(VM& vm, const TbFrame* frames, uint32_t n) {
+  if (!frames || !n) return false;
+  Value exc = vm.err;
+  if (!v_is_ptr(exc) || v_ptr(exc)->tt != T_INSTANCE) return false;
+  if (v_is_ptr(vm.mem_err) && exc == vm.mem_err) return false;
+  RootScope scope(vm);
+  auto es = scope.slot(exc);
+  Value ev = scope.get(es);
+  pyl_inst_materialize(vm, ev);
+  ev = scope.get(es);
+  TbFrame* arr = (TbFrame*)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
+                                       (size_t)n * sizeof(TbFrame));
+  if (!arr) return false;
+  memcpy(arr, frames, (size_t)n * sizeof(TbFrame));
+  ev = scope.get(es);
+  Instance* in = (Instance*)v_ptr(ev);
+  if (!in) {
+    vm.alloc_fn(vm.alloc_ud, arr, (size_t)n * sizeof(TbFrame), 0);
+    return false;
+  }
+  inst_ensure_ext(vm, in);
+  ev = scope.get(es);
+  in = (Instance*)v_ptr(ev);
+  InstanceExt* ex = inst_has_ext(in) ? in->ext : nullptr;
+  if (!ex) {
+    vm.alloc_fn(vm.alloc_ud, arr, (size_t)n * sizeof(TbFrame), 0);
+    return false;
+  }
+  if (ex->tb_frames) {
+    vm.alloc_fn(vm.alloc_ud, ex->tb_frames, (size_t)ex->tb_n * sizeof(TbFrame), 0);
+  }
+  ex->tb_frames = arr;
+  ex->tb_n = n;
+  ex->tb_lazy = 1;
+  for (uint32_t i = 0; i < n; ++i)
+    if (arr[i].proto) gc_barrier(vm, (GCObject*)in, v_ptrv(arr[i].proto));
+  return true;
+}
+void pyl_materialize_lazy_traceback(VM& vm, Value exc) {
+  if (!v_is_ptr(exc) || v_ptr(exc)->tt != T_INSTANCE) return;
+  Instance* in0 = (Instance*)v_ptr(exc);
+  if (!pyl_has_lazy_traceback(in0)) return;
+  RootScope scope(vm);
+  auto es = scope.slot(exc);
+  Value ev = scope.get(es);
+  Instance* in = (Instance*)v_ptr(ev);
+  InstanceExt* ex = (in && inst_has_ext(in)) ? in->ext : nullptr;
+  if (!ex || !ex->tb_lazy) return;
+  StrBuf sb;
+  sb.init();
+  sb.nofail = 1;
+  SbGuard sbg(vm, sb);
+  tb_format_frames(vm, ex->tb_frames, ex->tb_n, sb);
+  Str* text = sb.finish(vm, false);
+  Value tv = v_ptrv(text);
+  scope.pin(tv);
+  ev = scope.get(es);
+  pyl_inst_materialize(vm, ev);
+  ev = scope.get(es);
+  in = (Instance*)v_ptr(ev);
+  if (!in->attrs) {
+    in->attrs = pyl_new_dict(vm);
+    gc_barrier(vm, (GCObject*)in, v_ptrv(in->attrs));
+  }
+  ev = scope.get(es);
+  in = (Instance*)v_ptr(ev);
+  dict_set_str_internal(vm, ::pyl::root_arg(vm, in->attrs), pyl_rstr(vm, RID_TRACEBACK), tv);
+  ev = scope.get(es);
+  in = (Instance*)v_ptr(ev);
+  pyl_discard_lazy_traceback(vm, in);
+}
+
 // ---- 异常回溯：查零开销异常表；命中返回 true 并设置入口状态 ----
 static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** base_io,
                         Proto** proto_io, Instruction** pc_io) {
   // 【隐式不变量声明】下方沿途使用/尾端写出的 ci->base 派生裸指针（base）跨 vm.tb.printfmt / dict_set(__traceback__) 等调用后仍有效，依赖两条全局事实：(a) 仅对非当前运行中的挂起协程执行 stack_shrink_memory（当前协程 vm.co 栈只涨不缩）；(b) 窗口内无用户代码可跑。任一事实被未来变更打破时，此处须改为恒稳 ci 重取。
-  bool tb_echoed = false;  // 仅最内帧回显源码行（错误点）
-  // nogc: 本循环只做异常表查找/诊断文件读取/字典写入，不执行脚本代码
+  // nogc: 本循环只做异常表查找/记录帧/attach 惰性帧，不执行脚本代码（物化延后到显式读取/打印）
   for (;;) {
     CallInfo* ci = vm.co->ci;
     if (ci == entry_ci) return false;  // 本层 execute 责任边界
@@ -2662,82 +2809,22 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
           base[tb->depth] = vm.err;
           // 最近捕获异常快照（sys.exc_info / traceback 模块用；GC 根见 gc.cpp）
           if (vm.err != vm.mem_err) vm.last_exc = vm.err;
-          // raise-from：补捕获帧自身 File 行（CPython 被捕获异常的traceback 含传播帧——同帧捕获时 tb 尚空，此行即唯一内容）
-          if (p->lines && fault < p->ncode) {
-            uint32_t line = p->lines[fault];
-            uint32_t col = (p->cols && fault < p->ncode) ? p->cols[fault] : 0;
-            const char* where = p->name ? p->name->data : "<module>";
-            if (line == 0)
-              vm.tb.printfmt(vm, "  File \"%s\", line ?, in %s\n",
-                             p->source ? p->source->data : "?", where);
-            else if (col)
-              vm.tb.printfmt(vm, "  File \"%s\", line %u, col %u, in %s\n",
-                             p->source ? p->source->data : "?", line, col, where);
-            else
-              vm.tb.printfmt(vm, "  File \"%s\", line %u, in %s\n",
-                             p->source ? p->source->data : "?", line, where);
-          }
-          // 捕获即快照回溯文本挂 __traceback__（str 形态——与 CPython traceback对象不同，已知差异）
-          if (v_is_ptr(vm.err) && v_ptr(vm.err)->tt == T_INSTANCE && vm.tb.len > 0 &&
+          // 捕获帧自身只记录帧行（CPython traceback 含传播帧）；文本延迟到读取/打印时物化。
+          if (p->lines && fault < p->ncode) tb_pending_push(vm, p, fault, true);
+          if (v_is_ptr(vm.err) && v_ptr(vm.err)->tt == T_INSTANCE && vm.tb_frames_n > 0 &&
               vm.err != vm.mem_err) {
-            uint32_t tl = vm.tb.len;
-            vm.tb.putc1(vm, '\0');
-            // shape 快速模式：__traceback__ 是普通实例属性——物化后再挂（不可只建空 attrs，
-            // 否则 attrs 与 shape/slots 双存，args 等槽值会不可见）
-            pyl_inst_materialize(vm, vm.err);
-            // 物化可分配/搬迁：重新从 vm.err 取实例；内部 str 键写不跑用户 __hash__/__eq__。
-            Instance* ein = v_is_ptr(vm.err) && v_ptr(vm.err)->tt == T_INSTANCE
-                                ? (Instance*)v_ptr(vm.err)
-                                : nullptr;
-            Value tv = v_ptrv(pyl_str_new(vm, vm.tb.p, tl, false));
-            if (ein && ein->attrs)
-              dict_set_str_internal(vm, ::pyl::root_arg(vm, ein->attrs), pyl_rstr(vm, RID_TRACEBACK), tv);
+            tb_attach_frames(vm, vm.tb_frames, vm.tb_frames_n);
           }
+          tb_pending_clear(vm);
+          vm.tb.len = 0;
           vm.err_pending = 0;
-          vm.tb.len = 0;  // 被捕获：丢弃已收集回溯
           mon_exception_handled(vm, ci, tb->handler);  // nogc: 紧随 return true，无下一轮迭代
           *ci_io = ci; *base_io = ci->base; *proto_io = p; *pc_io = p->code + tb->handler;
           return true;
         }
       }
-      if (vm.tb.len < 32000 && p->lines) {
-        uint32_t line = fault < p->ncode ? p->lines[fault] : 0;
-        uint32_t col = (p->cols && fault < p->ncode) ? p->cols[fault] : 0;
-        const char* where = p->name ? p->name->data : "<module>";
-        if (line == 0)  // --strip 脱敏产物
-          vm.tb.printfmt(vm, "  File \"%s\", line ?, in %s\n",
-                         p->source ? p->source->data : "?", where);
-        else if (col)
-          vm.tb.printfmt(vm, "  File \"%s\", line %u, col %u, in %s\n",
-                         p->source ? p->source->data : "?", line, col, where);
-        else
-          vm.tb.printfmt(vm, "  File \"%s\", line %u, in %s\n",
-                         p->source ? p->source->data : "?", line, where);
-        // 首帧（错误点）源码回显 + 脱字符：chunkname 为可读文件时
-        if (!tb_echoed && line > 0 && p->source) {
-          tb_echoed = true;
-          if (!vm.diag_cache_buf ||
-              !vm.diag_cache_path || !str_eq(vm.diag_cache_path, p->source)) {
-            if (vm.diag_cache_buf) { free(vm.diag_cache_buf); vm.diag_cache_buf = nullptr; }
-            vm.diag_cache_len = 0;
-            vm.diag_cache_buf = pyl_read_file(p->source->data, &vm.diag_cache_len);
-            vm.diag_cache_path = p->source;
-          }
-          char lbuf[220];
-          if (vm.diag_cache_buf &&
-              pyl_diag_extract_line(vm.diag_cache_buf, vm.diag_cache_len, line, lbuf, sizeof(lbuf))) {
-            uint32_t ll = (uint32_t)strlen(lbuf);
-            vm.tb.put(vm, "    ", 4);
-            vm.tb.put(vm, lbuf, ll);
-            vm.tb.putc1(vm, '\n');
-            if (col > 0) {  // .plc/strip 无列号：只回显源码行，不打脱字符（避免误导性 ^ 落第 1 列）
-              vm.tb.put(vm, "    ", 4);
-              for (uint32_t q = 1; q < col && q < 200; q++) vm.tb.putc1(vm, ' ');
-              vm.tb.putc1(vm, '^');
-              vm.tb.putc1(vm, '\n');
-            }
-          }
-        }
+      if (p->lines) {
+        tb_pending_push(vm, p, fault, false);
       }
     }
     mon_unwind_frame(vm, ci);  // 调试：PY_UNWIND + 帧缓存失效（须在归还 CallInfo 之前）
@@ -6055,9 +6142,11 @@ static void print_exc_chain(VM& vm, Value exc, const char* final_frames, int dep
   if (final_frames) {
     fputs(final_frames, vm.errout);
   } else if (v_is_ptr(ev2) && v_ptr(ev2)->tt == T_INSTANCE) {
-    Instance* in2 = (Instance*)v_ptr(ev2);
+    pyl_materialize_lazy_traceback(vm, pe.get());
+    const Value evm = pe.get();
+    Instance* in2 = (v_is_ptr(evm) && v_ptr(evm)->tt == T_INSTANCE) ? (Instance*)v_ptr(evm) : nullptr;
     Value tbv;
-    if (in2->attrs && dict_get_str_internal(vm, ::pyl::root_arg(vm, in2->attrs), pyl_rstr(vm, RID_TRACEBACK), &tbv) &&
+    if (in2 && in2->attrs && dict_get_str_internal(vm, ::pyl::root_arg(vm, in2->attrs), pyl_rstr(vm, RID_TRACEBACK), &tbv) &&
         v_is_ptr(tbv) && v_ptr(tbv)->tt == T_STR) {
       Str* s = (Str*)v_ptr(tbv);
       fwrite(s->data, 1, s->len, vm.errout);
@@ -6118,6 +6207,7 @@ static int system_exit_status(VM& vm, Value exc) {
 int pyl_run_function(VM& vm, Value f) {
   Value out;
   vm.tb.len = 0;   // 空缓冲=新一段输出（StrBuf::need 据此复位不抛错扩容的截断标记）
+  tb_pending_clear(vm);
   vm.exit_requested = 0;
   vm.exit_code = 0;
   if (pyl_pcall(vm, f, nullptr, 0, &out) == 0) return 0;
@@ -6126,6 +6216,11 @@ int pyl_run_function(VM& vm, Value f) {
     vm.exit_requested = 1;
     vm.exit_code = code;
     return code;
+  }
+  // 未捕获异常：展开期只记惰性帧；顶层打印时才格式化到 vm.tb（含首帧源码回显）。
+  if (vm.tb_frames_n > 0) {
+    tb_format_frames(vm, vm.tb_frames, vm.tb_frames_n, vm.tb);
+    tb_pending_clear(vm);
   }
   // StrBuf 不自带终止符，%s 打印前必须补。
   std::string frames_owned;

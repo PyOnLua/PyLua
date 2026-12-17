@@ -350,7 +350,17 @@ enum VMTypeFlags : uint32_t {
 // 实例扩展块：内建载荷 / 宿主绑定字段。普通脚本实例不分配（惰性建，指针在 Instance::ext）。
 // 独立于对象本体分配（非 GC 对象）；payload/host_type 由 gc_trav_instance
 // 挂根，实例回收时 inst_free_ext 释放。
-struct InstanceExt { Value payload; void* host; Type* host_type; };
+// 延迟 traceback 帧记录：unwind_find 只记 (Proto*, fault)，读取 __traceback__/顶层打印时才格式化。
+// handler=1 表示捕获点帧（只出帧行、不回显源码行/caret；与原 unwind_find 助记一致）。
+struct TbFrame {
+  Proto* proto;
+  uint32_t fault;
+  uint8_t handler;
+};
+struct InstanceExt {
+  Value payload; void* host; Type* host_type;
+  TbFrame* tb_frames; uint32_t tb_n; uint8_t tb_lazy;
+};
 // slot_cap bit31 = 带 InstanceExt（低 31 位为 slot 容量）。
 constexpr uint32_t INST_EXT_BIT = 0x80000000u;
 struct Instance {
@@ -391,6 +401,10 @@ InstanceExt* inst_ensure_ext(VM& vm, Instance* in);
 void inst_set_payload(VM& vm, Instance* in, Value v);
 void inst_set_host_type(VM& vm, Instance* in, Type* t);
 void inst_free_ext(VM& vm, Instance* in);
+// 延迟 traceback：异常实例惰性帧列表的物化/丢弃/查询（实现见 vm.cpp/object.cpp）。
+bool pyl_has_lazy_traceback(const Instance* in);
+void pyl_discard_lazy_traceback(VM& vm, Instance* in);
+void pyl_materialize_lazy_traceback(VM& vm, Value exc);
 // 对象布局 shape（hidden class）：不可变、按 (parent,name) 结构共享、GC 对象。
 // 实例 chain 从类根 shape 起，每次新增属性名产生一个子 shape（slot = 父 nslots）。
 // shape 指针本身即布局版本：实例增删属性 ⇒ in->shape 变化 ⇒ PC 侧 IC 自然失效。
@@ -929,6 +943,9 @@ struct VM {
   char scratch[2][96];           // 类型名等临时缓冲
   uint8_t scratch_i;
   StrBuf tb;                     // traceback 收集缓冲
+  // 延迟 traceback 待定帧（unwind 期只追加记录，不格式化/不读盘；捕获挂到异常实例或顶层打印才物化）
+  TbFrame* tb_frames;
+  uint32_t tb_frames_n, tb_frames_cap, tb_est;
   // 诊断回显缓存（unwind 首帧源码行；同文件反复报错免重复 IO——vm_destroy 释放）
   Str* diag_cache_path;
   char* diag_cache_buf;
