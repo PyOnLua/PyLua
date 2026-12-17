@@ -166,8 +166,8 @@ GCObject* Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
   const TypeDescriptor& td = type_of(tt);
   // 增量 major 期间也允许年轻代分配：major 只清扫老年代，年轻代新对象（含 major
   // 窗口内新建的）不在本轮待扫链上；老到幼边由写屏障登记（精确记忆集）。
-  // 注意老年代新对象不同：MajorPropagate 窗口内分配的 old 对象会挂在
-  // head_，begin_sweep 会把整个 head_ 摘成待扫链——它们参与本轮清扫，必须由写屏障
+  // 注意老年代新对象不同：MajorPropagate 窗口内分配的 old 对象会进入
+  // pages_，begin_sweep 会把当前 pages_ 快照到 sweep_pages_——它们参与本轮清扫，必须由写屏障
   // 或 atomic 根重扫保活（只有 MajorSweep 窗口内的新 old 才天然豁免）。
   // 强制老年代的只有：非移动/大对象/关闭年轻代（自定义分配器契约）。
   const bool force_old =
@@ -1063,7 +1063,7 @@ void Heap::atomic_finish() {
     }
     old_weak_.resize(wkeep);
   }
-  // 原子收尾完成后进入可续扫：head_ 摘到待扫链，新分配只进 head_。
+  // 原子收尾完成后进入可续扫：当前 pages_ 快照到 sweep_pages_，新分配使用新页豁免。
   old_.begin_sweep();
   phase_ = Phase::MajorSweep;
 }

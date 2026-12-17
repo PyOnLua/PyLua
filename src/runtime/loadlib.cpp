@@ -513,7 +513,6 @@ static pyl_value x_new_object(pyl_vm* v, const pyl_obj_hooks* hooks, void* self)
   po->self = self;
   po->type = nullptr;
   po->attrs = nullptr;
-  po->gc_mark_next = nullptr;
   // 类型身份懒建与句柄交付都可能 OOM：整段走 pcall_native 落点。失败时对象从未交付给
   // 插件——清空 hooks/self，GC sweep 不得再调插件 free，否则与插件 on_fail 二次释放同一
   // self（2026-12-09 审核 P1）；self 的所有权仍在插件侧。

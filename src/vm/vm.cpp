@@ -1469,26 +1469,8 @@ static void stack_translate(VM& vm, Coroutine* co, Value* ns, uint32_t nsz) {
     if (c->func) c->func += delta;
     if (c->base) c->base += delta;
   }
-  Upvalue* seg = nullptr;
-  for (Upvalue** link = &vm.open_upvals; *link; ) {
-    Upvalue* u = *link;
-    if (!u->slot) { link = &u->next_open; continue; }  // 空防御（不变量下不可达）
-    if (u->slot >= co->stack && u->slot < co->stack + co->stacksize) {
-      *link = u->next_open;  // 摘下（段内序反转无妨——重插按地址独立定位）
-      u->next_open = seg;
-      seg = u;
-    } else {
-      link = &u->next_open;
-    }
-  }
-  for (Upvalue* u = seg; u; ) {
-    Upvalue* nxt = u->next_open;
-    u->slot += delta;
-    Upvalue** link = &vm.open_upvals;
-    while (*link && (*link)->slot > u->slot) link = &(*link)->next_open;
-    u->next_open = *link;
-    *link = u;
-    u = nxt;
+  for (Upvalue* u = co->open_upvals; u; u = u->next_open) {
+    if (u->slot) u->slot += delta;
   }
 }
 
@@ -1571,15 +1553,16 @@ static void ci_free(VM& vm, CallInfo* ci) {
 }
 
 static Upvalue* find_open_upval(VM& vm, uint32_t slot_idx) {
-  Value* slot = vm.co->stack + slot_idx;
-  Upvalue** link = &vm.open_upvals;
+  Coroutine* co = vm.co;
+  Value* slot = co->stack + slot_idx;
+  Upvalue** link = &co->open_upvals;
   while (*link && (*link)->slot > slot) link = &(*link)->next_open;
   if (*link && (*link)->slot == slot) return *link;
-  // 开放 upvalue 随即挂进 open_upvals 链（链是根），其间没有 GC 点——不入根
+  // 开放 upvalue 随即挂进 co->open_upvals 链（链是根），其间没有 GC 点——不入根
   Upvalue* u = (Upvalue*)gc_alloc_tmp(vm, T_UPVAL, sizeof(Upvalue));
   u->closed = VAL_NONE;
-  slot = vm.co->stack + slot_idx;  // 分配后重取（稳健写法，见函数头注）
-  link = &vm.open_upvals;          // 重扫（旧节点已平移）
+  slot = co->stack + slot_idx;  // 分配后重取（稳健写法，见函数头注）
+  link = &co->open_upvals;      // 重扫（旧节点已平移）
   while (*link && (*link)->slot > slot) link = &(*link)->next_open;
   u->slot = slot;
   u->next_open = *link;
@@ -1588,23 +1571,17 @@ static Upvalue* find_open_upval(VM& vm, uint32_t slot_idx) {
 }
 
 static void close_upvals_from(VM& vm, Value* from) {
-  // open_upvals 是全局单链，可能挂着其他（挂起生成器）协程的 upvalue；不同栈块的指针无序可比，必须限定在当前协程栈区间内判定
   Coroutine* co = vm.co;
-  Value* lo = co->stack;
-  Value* hi = co->stack + co->stacksize;
-    Upvalue** link = &vm.open_upvals;
-    while (*link) {
-      Upvalue* u = *link;
-      if (!u->slot) { link = &u->next_open; continue; }  // 空防御（不变量下不可达）
-      if (u->slot < from) break;
-      if (u->slot >= lo && u->slot < hi) {
-      u->closed = *u->slot;
-      u->slot = &u->closed;
-      gc_barrier(vm, (GCObject*)u, u->closed);
-      *link = u->next_open;
-    } else {
-      link = &u->next_open;
-    }
+  Upvalue** link = &co->open_upvals;
+  while (*link) {
+    Upvalue* u = *link;
+    if (!u->slot) { link = &u->next_open; continue; }  // 空防御（不变量下不可达）
+    if (u->slot < from) break;
+    u->closed = *u->slot;
+    u->slot = &u->closed;
+    gc_barrier(vm, (GCObject*)u, u->closed);
+    *link = u->next_open;
+    u->next_open = nullptr;
   }
 }
 
@@ -5823,10 +5800,14 @@ Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, Handle<List> hargs) {
   // 半建窗防御：gc_alloc 不清零——下方初栈分配失败即异常抛出，对象已在 GC 链上而 base_ci 链指针/值字段全是垃圾
   memset((char*)co + sizeof(GCObject), 0, sizeof(Coroutine) - sizeof(GCObject));
   co->stacksize = 64;
-  co->stack = stack_reserve(vm, 64, &co->stacksize, &co->stack_os);
-  if (!co->stack) pyl_throw_oom(vm, (size_t)stack_page_round(64) * sizeof(Value));
+  co->stack_os = 0;
+  co->stack = (Value*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, 64 * sizeof(Value));
+  if (!co->stack) pyl_throw_oom(vm, 64 * sizeof(Value));
+  for (uint32_t i = 0; i < 64; i++) co->stack[i] = VAL_NONE;
   co->stack_top = 0;
-  co->dead_wm = co->stacksize;  // 全 NONE——清水位满格（reserve 的 commit 段/回退块均已清零）
+  co->dead_wm = 64;
+  co->co_roots_idx = UINT32_MAX;
+  co->open_upvals = nullptr;
   co->base_ci = CallInfo{};
   co->ci = &co->base_ci;
   co->active_frames = 0;

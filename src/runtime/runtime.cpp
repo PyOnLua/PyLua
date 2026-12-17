@@ -66,10 +66,6 @@ static void register_subclass(VM& vm, Type* b, Type* cls) {
   WeakRef* w = (WeakRef*)gc_alloc(vm, T_WEAKREF, sizeof(WeakRef));
   w->referent = v_ptrv(cls);
   w->callback = VAL_NONE;
-  w->prev = nullptr;
-  w->next = vm.weak_head;
-  if (vm.weak_head) vm.weak_head->prev = w;
-  vm.weak_head = w;
   list_push(vm, b->subclasses_wrefs, v_ptrv(w));
 }
 
@@ -4581,7 +4577,6 @@ void vm_destroy(VM* vm) {
   pyl_vm_state_destroy(*vm);
   // v5：插件类型缓存节点（Type 本体已随 gc_free_all 回收——节点只 free，不解引用）
   pyl_plugin_types_destroy(*vm);
-  vm->plugin_mark_head = nullptr;
   abi_handles_destroy(*vm);  // 插件 free 钩子已跑完；此处只归还句柄表内存
   stack_release(*vm, vm->main_co.stack, vm->main_co.stacksize, vm->main_co.stack_os);
   if (vm->main_co.roots)

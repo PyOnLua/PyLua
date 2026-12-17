@@ -1080,10 +1080,6 @@ static Value wk_ref(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   WeakRef* w = (WeakRef*)gc_alloc(vm, T_WEAKREF, sizeof(WeakRef));
   w->referent = target;
   w->callback = VAL_NONE;
-  w->prev = nullptr;
-  w->next = vm.weak_head;
-  if (vm.weak_head) vm.weak_head->prev = w;
-  vm.weak_head = w;
   if (cb != VAL_NONE) {
     w->callback = cb;
     gc_barrier(vm, (GCObject*)w, cb);  // 防极端时序（建即 OLD 场景不存在，防御性）

@@ -202,22 +202,6 @@ static void gc_uid_erase(VM& vm, GCObject* o) {
   g.uids_n--;
   g.uids_tomb++;
 }
-// young 收口：from-space 中未转发的对象已死——清掉残留登记（存活项已在 gc_copy_young 改键）
-static void gc_uid_purge_range(VM& vm, uint8_t* lo, size_t len) {
-  GC& g = vm.gc;
-  if (!g.uids_n || !lo || !len) return;
-  uint8_t* hi = lo + len;
-  for (uint32_t i = 0; i < g.uids_cap; i++) {
-    GCObject* k = g.uids[i].o;
-    if (!k || (uintptr_t)k == GC_UID_TOMB) continue;
-    uint8_t* p = (uint8_t*)k;
-    if (p >= lo && p < hi) {
-      g.uids[i].o = (GCObject*)GC_UID_TOMB;
-      g.uids_n--;
-      g.uids_tomb++;
-    }
-  }
-}
 static void gc_uid_clear(VM& vm) {
   GC& g = vm.gc;
   if (g.uids)
@@ -265,14 +249,8 @@ uint64_t gc_obj_uid(VM& vm, GCObject* o) {
 static void gc_free_none(VM&, GCObject*);  // 前置声明：注册表据此判"无外置载荷"
 static GcTraverseFn g_gc_trav[T_COUNT];
 static GcFreeFn     g_gc_free[T_COUNT];
-static bool         g_gc_movable[T_COUNT];  // young 复制式年轻代白名单
-[[maybe_unused]] static bool g_immix_types[T_COUNT]; // 旧 Immix 白名单（Heap 由 TypeDescriptor flags 表达）
 static bool         g_gc_has_payload[T_COUNT];  // false = 无外置载荷（扫尾整跳过 free 钩子调用）
 const char*        g_gc_names[T_COUNT];  // 外部链接（gc_internal.h；法证输出用）
-
-static inline void gc_set_movable(TypeTag tt, bool v) {
-  if ((unsigned)tt < (unsigned)T_COUNT) g_gc_movable[tt] = v;
-}
 
 void gc_register_type(TypeTag tt, const char* name, GcTraverseFn trav, GcFreeFn fre) {
   if ((unsigned)tt >= (unsigned)T_COUNT) {
@@ -500,6 +478,10 @@ static void gc_trav_coroutine(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
   gc_mark_value(v, &co->resume_arg);
   gc_mark_value(v, &co->yield_value);
   gc_mark_value(v, &co->pending_exc);
+  for (Upvalue* u = co->open_upvals; u; u = u->next_open) {
+    Upvalue* up = u;
+    gc_mark_obj(v, &up);
+  }
 }
 
 // minor 的挂起协程重扫（旧 gc_rescan_coroutines 同型）：
@@ -565,76 +547,6 @@ static void gc_trav_natiter(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
   gc_mark_value(v, &it->sentinel);
   Value* its = ni_its(it);
   for (int32_t i = 0; i < it->n; i++) gc_mark_value(v, &its[i]);
-}
-// Lua 5.4 lgc.c traversethread GCSatomic 分支同型（"clear dead stack slice"）
-static void gc_clear_dead_stack_slices(VM& vm) {
-#ifdef PYL_VM_TRACE
-  for (Upvalue* u = vm.open_upvals; u; u = u->next_open) {
-    Value* s = u->slot;
-    Coroutine* owner = nullptr;
-    if (s >= vm.main_co.stack && s < vm.main_co.stack + vm.main_co.stacksize)
-      owner = &vm.main_co;
-    else
-      for (uint32_t k = 0; k < vm.gc.co_roots_n && !owner; k++) {
-        Coroutine* c = (Coroutine*)vm.gc.co_roots[k];
-        if (s >= c->stack && s < c->stack + c->stacksize) owner = c;
-      }
-    if (owner && (uint32_t)(s - owner->stack) >= owner->stack_top) {
-      char tb[160];
-      int tn = snprintf(tb, sizeof(tb),
-                        "[gc] DEAD-SLICE-CLEAR: open upvalue slot=%u >= top=%u — ABORT\n",
-                        (uint32_t)(s - owner->stack), owner->stack_top);
-      if (tn > 0) _write(2, tb, (unsigned)tn);
-      abort();
-    }
-  }
-#endif
-  // 增量清写（缓解阶梯③）：不变式 [dead_wm, stacksize) 恒 NONE——只清自上次清写以来 top 曾触及的 [stack_top, dead_wm)，重复清写 O(增量) 而非 O(容量)
-  Coroutine* m = &vm.main_co;
-  uint32_t mwm = m->dead_wm < m->stacksize ? m->dead_wm : m->stacksize;
-  for (uint32_t i = m->stack_top; i < mwm; i++) m->stack[i] = VAL_NONE;
-  m->dead_wm = m->stack_top;
-  for (uint32_t k = 0; k < vm.gc.co_roots_n; k++) {
-    Coroutine* c = (Coroutine*)vm.gc.co_roots[k];
-    uint32_t wm = c->dead_wm < c->stacksize ? c->dead_wm : c->stacksize;
-    for (uint32_t i = c->stack_top; i < wm; i++) c->stack[i] = VAL_NONE;
-    c->dead_wm = c->stack_top;
-  }
-#ifdef PYLUA_APICHECK
-  {  // 栈协议 APICHECK：①清水位不变式 wm≥top；②死区抽查恒 NONE（步采样≤64 槽）
-     // ③open upvalue 链全局降序（🔴1 回归网）；④活窗 tag 有效性（裸垃圾高 位必炸）
-    auto chk = [](const char* tag, Coroutine* c) {
-      if (c->dead_wm < c->stack_top) {
-        fprintf(stderr, "[apicheck] %s: dead_wm %u < top %u\n", tag, c->dead_wm, c->stack_top);
-        abort();
-      }
-      uint32_t step = (c->stacksize - c->dead_wm) / 64 + 1;
-      for (uint32_t i = c->dead_wm; i < c->stacksize; i += step)
-        if (c->stack[i] != VAL_NONE) {
-          fprintf(stderr, "[apicheck] %s: 死区槽 %u 非 NONE（wm 不变式破）\n", tag, i);
-          abort();
-        }
-      for (uint32_t i = 0; i < c->stack_top; i++) {
-        Value v = c->stack[i];
-        if (!v_is_double(v) && !v_is_tagged(v)) {
-          fprintf(stderr, "[apicheck] %s: 活窗槽 %u 非法 tag %llx\n", tag, i,
-                  (unsigned long long)v);
-          abort();
-        }
-      }
-    };
-    chk("main", &vm.main_co);
-    for (uint32_t k = 0; k < vm.gc.co_roots_n; k++) chk("co", (Coroutine*)vm.gc.co_roots[k]);
-    for (Upvalue* u = vm.open_upvals; u && u->next_open; u = u->next_open)
-      if (u->slot && u->next_open->slot &&
-          (uintptr_t)u->slot < (uintptr_t)u->next_open->slot) {
-        fprintf(stderr, "[apicheck] upvalue 链降序破：%p < %p\n", (void*)u->slot,
-                (void*)u->next_open->slot);
-        abort();
-      }
-  }
-#endif
-  // Lua ⑤：死区清写后按帧水位缩栈（>3× 用量→2×，滞回防抖）——深递归退栈/生成器高水位滞留的栈内存就此归还
 }
 static void gc_trav_set(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
   // 判空化：pyl_new_set 先清 items 再建内层 dict——半建 Set（items==nullptr、内层 dict 未建）被回收扫到时这里会遇到空指针
@@ -748,7 +660,8 @@ static void gc_mark_roots(VM& vm, bool minor) {
   for (int i = 0; i < 9; i++)
     if (v_is_ptr(vm.dec_exc[i]) && v_ptr(vm.dec_exc[i])->tt == T_TYPE)
       gc_mark_value(vm, &vm.dec_exc[i]);
-  for (Upvalue* u = vm.open_upvals; u; u = u->next_open) mark_obj_gray(vm, (GCObject*)u);
+  for (Upvalue* u = vm.main_co.open_upvals; u; u = u->next_open)
+    mark_obj_gray(vm, (GCObject*)u);
   // 驻留串可回收：strtab 不再全量挂根
   gc_mark_obj(vm, &vm.gc.del_str);  // "__del__" 预解析缓存（B1 预扫零分配契约——悬垂即 UAF）
   gc_mark_obj(vm, &vm.diag_cache_path);  // 诊断回显路径缓存（借自 Proto.source；str_eq 读悬垂即 UAF）
@@ -957,8 +870,6 @@ static void gc_pool_free_block(VM& vm, void* p, size_t size) {
     }
   }
 }
-static void gc_pool_free(VM& vm, GCObject* o) { gc_pool_free_block(vm, o, o->size); }
-
 // ---- payload 裸块分配（P1-5） ----
 static inline bool gc_pool_fits(VM& vm, size_t size) {
   return size && size <= GC_POOL_MAX && !vm.gc.pool_off;
@@ -1143,12 +1054,16 @@ static void gc_free_monitor(VM& vm, GCObject* o) {
 // T_FUNCTION/T_TYPE：upvals/mro 数组内联于对象尾部，不单独释放（gc_free_none）
 static void gc_free_coroutine(VM& vm, GCObject* o) {
   Coroutine* co = (Coroutine*)o;
-  // 从协程根表摘除：sweep 后条目若悬垂，下一轮 gc_mark_roots/统计会解引用已释放内存。
-  for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
-    if (vm.gc.co_roots[i] == o) {
-      vm.gc.co_roots[i] = vm.gc.co_roots[--vm.gc.co_roots_n];
-      break;
+  // O(1) 从协程根表摘除（swap-and-pop）。
+  uint32_t idx = co->co_roots_idx;
+  if (idx < vm.gc.co_roots_n && vm.gc.co_roots[idx] == o) {
+    uint32_t last = --vm.gc.co_roots_n;
+    if (idx != last) {
+      GCObject* moved = vm.gc.co_roots[last];
+      vm.gc.co_roots[idx] = moved;
+      ((Coroutine*)moved)->co_roots_idx = idx;
     }
+    co->co_roots_idx = UINT32_MAX;
   }
   // 调试帧缓存：协程回收前把挂在它 CallInfo 上的帧移出缓存并失效（FrameObj 不保活 co，
   // 故此处可被回收；避免缓存持有已释放 ci 的帧对象）。清扫窗口用不 rehash 的变体：
@@ -1156,28 +1071,16 @@ static void gc_free_coroutine(VM& vm, GCObject* o) {
   if (vm.mon) {
     for (CallInfo* c = co->base_ci.next; c; c = c->next) mon_frame_pop_dead(vm, c);
   }
-  // 先关闭指向本协程栈的所有 open upvalue：栈即将释放，若闭包仍存活（Upvalue 对象被引用），其 slot 会变成悬挂指针——后续 GC 遍历即 UAF
-    if (co->stack) {
-      Value* lo = co->stack;
-      Value* hi = co->stack + co->stacksize;
-      Upvalue** link = &vm.open_upvals;
-      while (*link) {
-        Upvalue* u = *link;
-        if (!u->slot) { link = &u->next_open; continue; }  // 空防御（不变量下不可达）
-        if ((uintptr_t)u->slot < (uintptr_t)lo) break;
-        if ((uintptr_t)u->slot >= (uintptr_t)lo && (uintptr_t)u->slot < (uintptr_t)hi) {
-          u->closed = *u->slot;
-          // minor 期间补齐屏障；GCS_SWEEP 期同理——清扫窗口内新建的 young 对象不进
-          // 待扫链，若此处闭合值来自 young，存活 Upvalue（收尾晋升 OLD）会漏登记
-          // OLD→幼年边（审计-11 H1）。其余相位（PAUSE/PROPAGATE）由既有路径兜住。
-          gc_barrier(vm, (GCObject*)u, u->closed);
-          u->slot = &u->closed;
-          *link = u->next_open;
-        } else {
-          link = &u->next_open;
-        }
-      }
+  // 先关闭本协程栈上的所有 open upvalue：栈即将释放，若闭包仍存活，其 slot 会变成悬挂指针。
+  while (Upvalue* u = co->open_upvals) {
+    co->open_upvals = u->next_open;
+    if (u->slot) {
+      u->closed = *u->slot;
+      gc_barrier(vm, (GCObject*)u, u->closed);
     }
+    u->slot = &u->closed;
+    u->next_open = nullptr;
+  }
   if (co->stack_os) stack_release(vm, co->stack, co->stacksize, 1);
   else gc_pf_free(vm, co->stack, o);
   gc_pf_free(vm, co->roots, o);
@@ -1351,14 +1254,7 @@ static void gc_trav_weakref(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
   heap.note_weak_slot(&w->referent);
   if (w->callback != VAL_NONE) gc_mark_value(v, &w->callback);
 }
-static void gc_free_weakref(VM& vm, GCObject* o) {
-  WeakRef* w = (WeakRef*)o;
-  if (!vm.weak_head) return;  // gc_free_all 全清路径已置空
-  if (w->prev) w->prev->next = w->next;
-  else if (vm.weak_head == w) vm.weak_head = w->next;
-  if (w->next) w->next->prev = w->prev;
-  w->prev = w->next = nullptr;
-}
+static void gc_free_weakref(VM&, GCObject*) {}
 // 待 drain 的 (cb, referent) 对入队（alloc_fn 手工管理——VM 禁 vector 纪律）返回 false=扩容拿不到内存、未入队（旧队完好）。
 static bool weak_pending_push(VM& vm, Value cb, Value ref) {
   if (vm.weak_pending_n == vm.weak_pending_cap) {
@@ -1469,6 +1365,7 @@ void gc_track_coroutine(VM& vm, GCObject* co) {
         (size_t)g.co_roots_cap * sizeof(GCObject*), (size_t)ncap * sizeof(GCObject*));
     g.co_roots_cap = ncap;
   }
+  ((Coroutine*)co)->co_roots_idx = g.co_roots_n;
   g.co_roots[g.co_roots_n++] = co;
 }
 
@@ -1532,12 +1429,6 @@ static void gc_relocate_fixup(GCObject* dst, GCObject* src) {
                                                     sizeof(Function)))
         fn->upvals = reinterpret_cast<Upvalue**>(reinterpret_cast<char*>(dst) +
                                                  sizeof(Function));
-      break;
-    }
-    case T_UPVAL: {
-      Upvalue* u = reinterpret_cast<Upvalue*>(dst);
-      if (u->slot == &reinterpret_cast<Upvalue*>(src)->closed)
-        u->slot = &u->closed;
       break;
     }
     case T_DICT: {
@@ -2046,11 +1937,12 @@ void gc_free_payload(VM& vm, GCObject* o) {
 }
 
 void gc_free_all(VM& vm) {
-  // 老化对象 LIFO 释放：Upvalue/Coroutine/WeakRef 的跨对象链可能指向已先释放的对象，
-  // destroy_all 前先断开 VM 侧链（gc_free_coroutine 遍历 open_upvals、gc_free_weakref
-  // 维护 weak_head）——否则销毁期读写已释放节点 UAF（审计-16 H1）。
-  vm.open_upvals = nullptr;
-  vm.weak_head = nullptr;
+  // 老化对象 LIFO 释放：Upvalue/Coroutine 的跨对象链可能指向已先释放的对象，
+  // destroy_all 前先断开 per-Coroutine open_upvals——否则销毁期读写已释放节点 UAF。
+  vm.main_co.open_upvals = nullptr;
+  for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
+    ((Coroutine*)vm.gc.co_roots[i])->open_upvals = nullptr;
+  }
   // 监控状态若先于 old 协程释放（destroy_all 先 young 后 old），gc_free_coroutine 的
   // mon_frame_pop_dead 会解引用已释放 frame_cache；先摘掉 vm.mon（帧/缓存随堆销毁）。
   vm.mon = nullptr;

@@ -486,18 +486,16 @@ struct SharedObj {
   uint16_t pad;
 };
 // weakref：referent 为弱语义——不入 trav/不参与 barrier（不保活）
-struct WeakRef  { GCObject h; Value referent; Value callback; WeakRef* prev; WeakRef* next; };
+struct WeakRef  { GCObject h; Value referent; Value callback; };
 // 二进制扩展库对象：句柄式——self 指向插件 malloc 的纯 C 状态。
 // v5：type 为按 hooks 懒建的插件类型（type(obj)/isinstance 身份）；attrs 为宿主托管的
-// 脚本属性字典（仅 hooks flags 置 PYL_OBJ_ALLOW_ATTRS 时可写，其余保持 v4 只读）；
-// gc_mark_next 是 per-VM "带 mark 钩子插件" 链（分代 minor 强制重扫用）。
+// 脚本属性字典（仅 hooks flags 置 PYL_OBJ_ALLOW_ATTRS 时可写，其余保持 v4 只读）。
 struct PluginObj {
   GCObject h;
   const pyl_obj_hooks* hooks;
   void* self;
   Type* type;
   Dict* attrs;
-  PluginObj* gc_mark_next;
 };
 // ABI v9 句柄槽：v 为当前对象地址（GC 搬迁时原地更新）；gen 防陈旧句柄；
 // refs 为持久句柄所有权计数（临时槽恒 0）；next_free 串持久空闲链。
@@ -632,6 +630,8 @@ struct Coroutine {
   // resume 置 1，minor 栈扫描后按扫描结果清零；gen_*/roots 等小字段每轮照扫，不作判据。
   uint8_t may_young;
   uint8_t asyncgen;  // 1 = async generator（PF_ASYNCGEN）：协程对象提供 __aiter__/__anext__/asend/athrow/aclose
+  uint32_t co_roots_idx;  // 在 vm.gc.co_roots 中的下标（O(1) 摘除；UINT32_MAX = 未登记）
+  Upvalue* open_upvals;   // 本协程栈上的开放 upvalue 降序链（per-Coroutine）
 };
 
 // ---- 调试体系：监控事件 / 帧对象 ----
@@ -886,7 +886,6 @@ struct VM {
   // 执行状态（co 每指令读）
   Coroutine* co;
   CallInfo* free_cis;
-  Upvalue* open_upvals;
   // 错误通道
   Value err; uint8_t err_pending;
   // 世界
@@ -904,8 +903,6 @@ struct VM {
   Value dec_exc[9];
   FILE* out, *errout;
   FILE* in;
-  // weakref：per-VM 弱引用挂链（Heap process_weak_slots 清槽；free 钩子摘除）
-  WeakRef* weak_head;
   Value* weak_pending;              // 待 drain 的 (callback, referent) 对
   uint32_t weak_pending_n, weak_pending_cap;  // drain 前恒无回收窗口（gc_check/gc_full 入口先 drain）
   void* prof;
@@ -967,7 +964,6 @@ struct VM {
   uint8_t mon_throw;         // 下一次异常落点按 PY_THROW 分发（生成器 throw/close 注入）
   // ---- ABI v5：插件对象类型身份与 GC mark ----
   PluginTypeNode* plugin_types;   // per-VM 插件类型缓存链（runtime.cpp 建；gc_mark_roots 挂根；vm_destroy 释放节点）
-  PluginObj* plugin_mark_head;    // 带 mark 钩子的 T_PLUGIN 链（minor 强制重扫；free 时摘除）
   // ---- ABI v8 句柄表 ----
   // 临时句柄是 native/插件入口帧内的栈：入口记水位，返回/落点截断。
   // 持久句柄独立空闲链，跨调用存活，由插件显式 release（或对象 free 释放）。
@@ -2169,8 +2165,14 @@ struct RootScope {
 struct NoGCGuard {
 #ifdef PYLUA_APICHECK
   VM& vm;
-  explicit NoGCGuard(VM& vm_) : vm(vm_) { ++vm.no_gc_depth; }
-  ~NoGCGuard() { if (vm.no_gc_depth) --vm.no_gc_depth; }
+  explicit NoGCGuard(VM& vm_) : vm(vm_) {
+    ++vm.no_gc_depth;
+    if (vm.gc.heap) vm.gc.heap->enter_no_gc();
+  }
+  ~NoGCGuard() {
+    if (vm.no_gc_depth) --vm.no_gc_depth;
+    if (vm.gc.heap) vm.gc.heap->leave_no_gc();
+  }
   NoGCGuard(const NoGCGuard&) = delete;
   NoGCGuard& operator=(const NoGCGuard&) = delete;
 #else

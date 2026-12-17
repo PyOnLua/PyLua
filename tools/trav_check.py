@@ -94,16 +94,11 @@ TAG_STRUCT = {
 
 # 有意不 traverse 的 (结构体, 字段) → 理由。新增豁免必须写理由（复核用）。
 WHITELIST = {
-    ("Upvalue", "next_open"): "open 链本体经 vm.open_upvals 根链逐节点挂（gc_mark_roots）",
-    ("WeakRef", "prev"): "weak 双向链由 sweep/weak_pending 管辖（gc.cpp O(1) 摘链）",
-    ("WeakRef", "next"): "weak 链由 sweep/weak_pending 管辖（gc.cpp 摘链逻辑遍历）",
+    ("Upvalue", "next_open"): "open 链本体经 per-Coroutine co->open_upvals 根链逐节点挂（gc_trav_coroutine / gc_mark_roots）",
     ("WeakRef", "referent"): "弱引用语义本体：强遍历即 referent 永不死；存活性由 "
     "Heap::process_weak_slots 在标记收尾经 note_weak_slot 专用路径判定（弱键表/WKD 同族）",
     ("Coroutine", "prev"): "恢复者链：协程全体经 co_roots 注册表每轮 mark_obj_gray 强保活"
     "（永续重扫设计），prev 所指协程必活；唯一读取点=YIELD 返回路径（此刻恢复者必在执行链上）",
-    ("PluginObj", "gc_mark_next"): "intrusive 重扫链：仅把'带 mark 钩子的插件对象'串进 "
-    "vm.plugin_mark_head，成员由 new_object 登记、free 摘除；对象存活性仍走常规可达性，"
-    "链本身不是持有边（遍历链只用于 minor 强制重扫，不保活）",
     ("List", "inline_items"): "内联小列表槽：cap<=4 时 items 指向本数组（object.cpp 的 "
     "list_is_inline 判定），gc_trav_list 逐元素扫 items[0,size)——同一块存储，字段名不出现在 "
     "trav 体里；增长后 items 改指堆块、本数组内容作废且无人再读（只比指针）",
