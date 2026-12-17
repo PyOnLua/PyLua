@@ -3498,6 +3498,129 @@ static void test_lazy_traceback() {
   mark("[lazy-tb] done\n");
 }
 
+// W6c：大容器脏块表——老年代大 List 仅改一槽，Minor 只扫该脏块（非全表）。
+static void test_dirty_chunk_large_container() {
+  mark("[dirtychk] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  mm::Heap& h = *vm.gc.heap;
+  {
+    Root<Value> root(vm, VAL_NONE);
+    List* big = pyl_new_list(vm);
+    list_reserve(vm, big, 20000);
+    for (int i = 0; i < 20000; i++) list_push(vm, big, VAL_NONE);
+    root.set(v_ptrv(big));
+    gc_full(vm);
+    big = (List*)v_ptr(root.value());
+    CHECK(h.is_old((GCObject*)big));
+    gc_minor(vm);  // 首轮按全脏块扫描并收敛位图
+    big = (List*)v_ptr(root.value());
+    CHECK(big->size == 20000);
+    uint64_t before = h.stats().dirty_chunk_scans;
+    List* young = pyl_new_list(vm);
+    list_push(vm, young, v_ptrv(pyl_new_list(vm)));
+    big->items[12345] = v_ptrv(young);
+    gc_barrier_chunk(vm, (GCObject*)big, 12345u >> 6, v_ptrv(young));
+    gc_minor(vm);
+    CHECK(h.stats().dirty_chunk_scans - before == 1);  // 仅 12345>>6 这一块
+    big = (List*)v_ptr(root.value());
+    const Value slot = big->items[12345];
+    CHECK(v_is_ptr(slot) && v_ptr(slot)->tt == T_LIST);
+    List* chk = (List*)v_ptr(slot);
+    CHECK(chk->size == 1 && v_is_ptr(chk->items[0]));
+    gc_full(vm);
+    big = (List*)v_ptr(root.value());
+    CHECK(big->size == 20000 && v_is_ptr(big->items[12345]));
+  }
+  {
+    // 结构变更回归：老年代大 List 的 insert/pop/del/slice/reverse/sort/imul
+    // 把幼年子对象搬过块边界后，minor 仍须正确追踪并更新槽位指针。
+    Dict* env = pyl_new_dict(vm);
+    uint32_t p_env = gc_pin(vm, v_ptrv(env));
+    auto run = [&](const char* src) {
+      env = (Dict*)v_ptr(vm.co->roots[p_env]);
+      CHECK(pyl_run_source_env(vm, src, (uint32_t)strlen(src), "<dirtychk>",
+                               ::pyl::root_arg<Dict>(vm, env)) == 0);
+      env = (Dict*)v_ptr(vm.co->roots[p_env]);
+    };
+    auto get_big = [&]() -> List* {
+      env = (Dict*)v_ptr(vm.co->roots[p_env]);
+      Value bv;
+      CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "big"), &bv));
+      CHECK(v_is_ptr(bv) && v_ptr(bv)->tt == T_LIST);
+      return (List*)v_ptr(bv);
+    };
+    auto verify = [&](const char* name) {
+      env = (Dict*)v_ptr(vm.co->roots[p_env]);
+      Value bv;
+      CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, name), &bv));
+      CHECK(bv == VAL_TRUE);
+    };
+    auto reset = [&]() {
+      run("big = [None] * 2000\n");
+      gc_full(vm);
+      CHECK(h.is_old((GCObject*)get_big()));
+    };
+
+    reset();
+    run("big[63] = [111]\nbig.insert(0, 0)\n");
+    {
+      List* b = get_big();
+      CHECK(b->size == 2001 && v_is_ptr(b->items[64]) &&
+            v_ptr(b->items[64])->tt == T_LIST);
+    }
+    gc_minor(vm);
+    run("ok_ins = (len(big) == 2001 and big[64][0] == 111)\n");
+    verify("ok_ins");
+
+    reset();
+    run("big[64] = [222]\nbig.pop(0)\n");
+    gc_minor(vm);
+    run("ok_pop = (len(big) == 1999 and big[63][0] == 222)\n");
+    verify("ok_pop");
+
+    reset();
+    run("big[64] = [333]\ndel big[0]\n");
+    gc_minor(vm);
+    run("ok_del = (len(big) == 1999 and big[63][0] == 333)\n");
+    verify("ok_del");
+
+    reset();
+    run("big[63] = [444]\nbig.reverse()\n");
+    gc_minor(vm);
+    run("ok_rev = (len(big) == 2000 and big[1936][0] == 444)\n");
+    verify("ok_rev");
+
+    reset();
+    run("big[64] = [555]\nbig[0:10] = [5, 6]\n");
+    gc_minor(vm);
+    run("ok_sa = (len(big) == 1992 and big[56][0] == 555)\n");
+    verify("ok_sa");
+
+    reset();
+    run("big[64] = [666]\ndel big[0:10]\n");
+    gc_minor(vm);
+    run("ok_sd = (len(big) == 1990 and big[54][0] == 666)\n");
+    verify("ok_sd");
+
+    reset();
+    run("big[64] = [777]\nbig.sort(key=lambda x: 0 if x is None else -1)\n");
+    gc_minor(vm);
+    run("ok_sort = (len(big) == 2000 and big[0][0] == 777)\n");
+    verify("ok_sort");
+
+    reset();
+    run("big[64] = [888]\nbig *= 2\n");
+    gc_minor(vm);
+    run("ok_mul = (len(big) == 4000 and big[64][0] == 888 and big[2064][0] == 888)\n");
+    verify("ok_mul");
+
+    gc_unpin(vm, p_env);
+  }
+  vm_destroy(vmp);
+  mark("[dirtychk] done\n");
+}
+
 // W6b：短命 str/bytes/u32str 进年轻代并可搬迁；驻留/侧表/memoryview 借用固定地址。
 static void test_young_strings() {
   mark("[ystr] enter\n");
@@ -7526,6 +7649,7 @@ int main(int argc, char** argv) {
     {"gc_finalizer_reentrant", test_gc_finalizer_reentrant_collect},
     {"gc_old_finalizable_list", test_gc_old_finalizable_list},
     {"lazy_traceback", test_lazy_traceback},
+    {"dirty_chunk_large_container", test_dirty_chunk_large_container},
     {"young_strings", test_young_strings},
     {"gc_minor_during_major", test_gc_minor_during_major},
     {"inline_coroutine_resume", test_inline_coroutine_resume},

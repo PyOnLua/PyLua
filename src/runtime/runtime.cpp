@@ -3112,6 +3112,7 @@ static Value n_reversed(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
       l->items[i] = l->items[j];
       l->items[j] = t;
     }
+    gc_barrier_holder(vm, (GCObject*)l.get());  // 元素重排：全块标脏
   }
   return v_ptrv(l);
 }
@@ -4030,6 +4031,7 @@ static Value n_type_subclasses(VM& vm, uint32_t args_base, int nargs, Handle<Dic
       }
     }
     wl->size = w;
+    gc_barrier_holder(vm, (GCObject*)wl);  // 原地压实移位：全块标脏
   }
   return v_ptrv(out);
 }

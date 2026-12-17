@@ -82,6 +82,9 @@ struct TypeDescriptor {
   TraverseFn traverse = nullptr;
   FreePayloadFn free_payload = nullptr;
   RelocateFixupFn relocate_fixup = nullptr;  // 搬迁后修正自相对指针
+  // 大容器脏块扫描（List/Dict/Instance 等 >512 槽）：返回块数（非大容器=0）与按块遍历槽位。
+  uint32_t (*dirty_chunk_count)(const GCObject* obj) = nullptr;
+  void (*dirty_visit_chunk)(Heap&, GCObject*, SlotVisitor&, uint32_t chunk) = nullptr;
   uint32_t flags = kTypeNonMoving;
 };
 

@@ -1309,7 +1309,7 @@ static Value m_list_insert(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) 
   memmove(l->items + idx + 1, l->items + idx, (l->size - (uint32_t)idx) * sizeof(Value));
   l->items[idx] = MARG(2);
   l->size++;
-  gc_barrier(vm, (GCObject*)l, MARG(2));
+  gc_barrier_holder(vm, (GCObject*)l);  // 插入导致尾段移位：全块标脏
   return VAL_NONE;
 }
 static Value m_list_pop(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -1321,9 +1321,13 @@ static Value m_list_pop(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (idx < 0 || idx >= (int64_t)l->size) pyl_error(vm, EXC_INDEX, "pop index out of range");
   Value r = l->items[idx];
   int64_t tail = (int64_t)l->size - idx - 1;  // idx ∈ [0,size) → 非负，不依赖 uint32 回绕
-  if (tail > 0)
+  if (tail > 0) {
     memmove(l->items + idx, l->items + idx + 1, (size_t)tail * sizeof(Value));
-  l->size--;
+    l->size--;
+    gc_barrier_holder(vm, (GCObject*)l);  // 尾段移位：全块标脏
+  } else {
+    l->size--;
+  }
   return r;
 }
 static Value m_list_index(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -1387,6 +1391,7 @@ static Value m_list_remove(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) 
       if (i >= l->size) return VAL_NONE;
       memmove(l->items + i, l->items + i + 1, (l->size - i - 1) * sizeof(Value));
       l->size--;
+      gc_barrier_holder(vm, (GCObject*)l);  // 尾段移位：全块标脏
       return VAL_NONE;
     }
   }
@@ -1401,6 +1406,7 @@ static Value m_list_reverse(VM& vm, uint32_t args_base, int nargs, Handle<Dict>)
       l->items[i] = l->items[j];
       l->items[j] = t;
     }
+    gc_barrier_holder(vm, (GCObject*)l);  // 元素重排：全块标脏
   }
   return VAL_NONE;
 }
@@ -1604,7 +1610,7 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw)
     }
     if (l->size != sz) pyl_error(vm, EXC_VALUE, "list modified during sort");
     memcpy(l->items, items, sz * sizeof(Value));  // 写回（l->items 现取：全程未跨用户代码缓存）
-    for (uint32_t i = 0; i < sz; i++) gc_barrier(vm, (GCObject*)l, l->items[i]);
+    gc_barrier_holder(vm, (GCObject*)l);  // 排序重排：全块标脏并记入记忆集
     } catch (const PylThrown&) {
       pyl_land_recover(vm, entry_co, entry_ci, entry_top,
                        entry_roots_n, pause_d0, addr_root_n0);

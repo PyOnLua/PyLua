@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include "allocator.h"
@@ -118,6 +119,8 @@ struct HeapStats {
   size_t moved_bytes = 0;
   size_t promoted_bytes = 0;
   size_t old_finalizable = 0;
+  uint64_t dirty_chunk_scans = 0;  // 大容器脏块扫描次数（诊断/回归：应 << 容器块数）
+  size_t dirty_tracked = 0;
   uint32_t blocks_total = 0;
   uint32_t blocks_free = 0;
   uint32_t blocks_recyclable = 0;
@@ -203,6 +206,8 @@ class Heap {
   void write_barrier(GCObject* holder, Value* slot, Value value);
   void write_barrier_value(GCObject* holder, Value value);
   void write_barrier_holder(GCObject* holder);
+  // 带槽位块下标的写屏障：大容器只标脏该块（chunk=64 槽/块）；无槽路径保持全块标脏。
+  void write_barrier_dirty_chunk(GCObject* holder, uint32_t chunk, Value value);
 
   // ---- GC 内部使用（也供保守扫描调用） ----
   [[nodiscard]] bool try_pin_conservative(uintptr_t word) noexcept;
@@ -309,6 +314,10 @@ class Heap {
   // 老年代终结候选（可终结实例/协程/类型标记）；atomic 复活后按表扫描，begin_sweep 前压缩。
   void register_old_finalizable(GCObject* obj) noexcept;
   bool is_finalizer_candidate(const GCObject* obj) const noexcept;
+  void write_barrier_impl(GCObject* holder, Value value, int64_t chunk);
+  bool dirty_eligible(const GCObject* obj) const noexcept;
+  void dirty_mark_all(GCObject* obj);
+  void dirty_mark_chunk(GCObject* obj, uint32_t chunk);
 
   static void visit_value_cb(void* ctx, Value* slot);
   static void visit_object_cb(void* ctx, GCObject** slot);
@@ -334,6 +343,8 @@ class Heap {
   std::vector<GCObject*> old_weak_;   // 老年代 kTypeWeak 对象（minor 弱槽重扫的独立集合）
   std::vector<GCObject*> old_finalizable_;  // 老年代终结候选（替代 resurrect 全老年代遍历）
   std::vector<Value> final_queue_;
+  // 大容器脏块位图（键=老年代 holder；块=64 槽；仅 remembered 大容器登记）
+  std::unordered_map<GCObject*, std::vector<uint64_t>> dirty_chunks_;
 
   ErrorState errors_;
   HeapHooks hooks_;
@@ -354,6 +365,7 @@ class Heap {
   size_t promoted_bytes_ = 0;
   uint32_t minor_count_ = 0;
   uint32_t major_count_ = 0;
+  uint64_t dirty_chunk_scans_ = 0;
   uint32_t no_gc_depth_ = 0;
   uint16_t finalizer_depth_ = 0;  // 终结器 drain 嵌套深度（防 __del__ 递归打穿 C 栈）
   uint64_t seen_interrupt_epoch_ = 0;

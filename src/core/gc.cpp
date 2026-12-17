@@ -1523,6 +1523,57 @@ static void gc_ensure_registry() {
 
 void gc_registry_init() { gc_ensure_registry(); }
 
+static uint32_t gc_dirty_chunks_list(const GCObject* o) {
+  const List* l = (const List*)o;
+  if (!l->items || l->items == l->inline_items) return 0;
+  if (l->size < 512u) return 0;
+  return (l->size + 63u) / 64u;
+}
+static void gc_dirty_visit_list(mm::Heap&, GCObject* o, mm::SlotVisitor& v, uint32_t chunk) {
+  List* l = (List*)o;
+  uint32_t start = chunk * 64u;
+  if (start >= l->size) return;
+  uint32_t end = start + 64u;
+  if (end > l->size) end = l->size;
+  for (uint32_t i = start; i < end; i++) v.visit(&l->items[i]);
+}
+static uint32_t gc_dirty_chunks_dict(const GCObject* o) {
+  const Dict* d = (const Dict*)o;
+  if (!d->entries || d->entries == d->inline_entries) return 0;
+  if (d->esize < 512u) return 0;
+  return (d->esize + 63u) / 64u;
+}
+static void gc_dirty_visit_dict(mm::Heap&, GCObject* o, mm::SlotVisitor& v, uint32_t chunk) {
+  Dict* d = (Dict*)o;
+  uint32_t start = chunk * 64u;
+  if (start >= d->esize) return;
+  uint32_t end = start + 64u;
+  if (end > d->esize) end = d->esize;
+  for (uint32_t i = start; i < end; i++) {
+    if (d->entries[i].k == VAL_UNDEF) continue;
+    v.visit(&d->entries[i].k);
+    v.visit(&d->entries[i].v);
+  }
+}
+static uint32_t gc_dirty_chunks_instance(const GCObject* o) {
+  const Instance* in = (const Instance*)o;
+  if (!in->slots || !in->shape || in->slots == in->inline_slots) return 0;
+  if (in->shape->nslots < 512u) return 0;
+  return (in->shape->nslots + 63u) / 64u;
+}
+static void gc_dirty_visit_instance(mm::Heap&, GCObject* o, mm::SlotVisitor& v, uint32_t chunk) {
+  Instance* in = (Instance*)o;
+  if (!in->slots || !in->shape) return;
+  uint32_t n = in->shape->nslots;
+  const uint32_t cap = inst_cap(in);
+  if (n > cap) n = cap;
+  uint32_t start = chunk * 64u;
+  if (start >= n) return;
+  uint32_t end = start + 64u;
+  if (end > n) end = n;
+  for (uint32_t i = start; i < end; i++) v.visit(&in->slots[i]);
+}
+
 static void gc_register_heap_types(VM& vm) {
   gc_ensure_registry();
   if (!vm.gc.heap) return;
@@ -1537,6 +1588,16 @@ static void gc_register_heap_types(VM& vm) {
                         t == T_FUNCTION || t == T_BYTEARRAY)
                            ? &gc_relocate_fixup
                            : nullptr;
+    if (t == T_LIST) {
+      d.dirty_chunk_count = &gc_dirty_chunks_list;
+      d.dirty_visit_chunk = &gc_dirty_visit_list;
+    } else if (t == T_DICT) {
+      d.dirty_chunk_count = &gc_dirty_chunks_dict;
+      d.dirty_visit_chunk = &gc_dirty_visit_dict;
+    } else if (t == T_INSTANCE) {
+      d.dirty_chunk_count = &gc_dirty_chunks_instance;
+      d.dirty_visit_chunk = &gc_dirty_visit_instance;
+    }
     d.flags = gc_desc_flags((TypeTag)t);
     vm.gc.heap->register_type((mm::TypeTag)t, d);
   }

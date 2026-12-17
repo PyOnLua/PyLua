@@ -44,6 +44,7 @@ void pyl_set_script_dir(VM& vm, const char* dir) {
         list_push(vm, path, v_ptrv(ds));  // 先保容量（size 已 +1）
         memmove(path->items + 1, path->items, (path->size - 1) * sizeof(Value));
         path->items[0] = v_ptrv(ds);
+        gc_barrier_holder(vm, (GCObject*)path);  // 插入移位：全块标脏
       }
     }
   }

@@ -610,6 +610,7 @@ static void inplace_list_imul(VM& vm, Value a, Value b) {
     memcpy(l->items + l->size, l->items, (size_t)chunk * sizeof(Value));
     l->size += chunk;
   }
+  gc_barrier_holder(vm, (GCObject*)l);  // 自前缀复制把幼年子对象写入新块：全块标脏
 }
 static void inplace_bytearray_iadd(VM& vm, ByteArray* ba, Value b) {
   if (v_is_byteslike(b)) {              // bytes/bytearray：直拷
@@ -4080,7 +4081,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         if (idx < 0 || idx >= (int64_t)l->size)
           pyl_error(vm, EXC_INDEX, "list assignment index out of range");
         l->items[idx] = vv;
-        gc_barrier(vm, (GCObject*)l, vv);
+        gc_barrier_chunk(vm, (GCObject*)l, (uint32_t)(idx >> 6), vv);
         quicken_maybe_specialize(vm, proto, (uint32_t)(pc - 1 - proto->code), inst,
                                  OP_SETTABLE_LIST_I, 0);
         DISPATCH_NEXT();  // list+int 快路径：纯寄存器/载荷写
@@ -4098,7 +4099,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
           if (ei < d->esize && d->entries[ei].k == v_ptrv(key)) {
             d->entries[ei].v = vv;
             d->version++;
-            gc_barrier(vm, (GCObject*)d, vv);
+            gc_barrier_chunk(vm, (GCObject*)d, ei >> 6, vv);
             DISPATCH_NEXT();
           }
         }
@@ -4140,7 +4141,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         if (idx < 0 || idx >= (int64_t)l->size)
           pyl_error(vm, EXC_INDEX, "list assignment index out of range");
         l->items[idx] = vv;
-        gc_barrier(vm, (GCObject*)l, vv);
+        gc_barrier_chunk(vm, (GCObject*)l, (uint32_t)(idx >> 6), vv);
         DISPATCH_NEXT();
       }
       quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_SETTABLE);

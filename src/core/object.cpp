@@ -501,7 +501,7 @@ void list_push(VM& vm, List* l, Value v) {
     list_grow(vm, l, nc);
   }
   l->items[l->size++] = v;
-  gc_barrier(vm, (GCObject*)l, v);
+  gc_barrier_chunk(vm, (GCObject*)l, (l->size - 1u) >> 6, v);
 }
 void list_reserve(VM& vm, List* l, uint32_t need) {
   list_grow(vm, l, need);
@@ -524,10 +524,12 @@ void list_extend_bulk(VM& vm, List* l, Value src) {
     list_reserve(vm, l, nc);
   }
   const Value* sp = src_of();
-  Value* dst = l->items + l->size;
+  const uint32_t base = l->size;
+  Value* dst = l->items + base;
   memcpy(dst, sp, (size_t)n * sizeof(Value));
-  for (uint32_t i = 0; i < n; i++) gc_barrier(vm, (GCObject*)l, dst[i]);
-  l->size += n;
+  l->size = base + n;
+  for (uint32_t i = 0; i < n; i++)
+    gc_barrier_chunk(vm, (GCObject*)l, (base + i) >> 6, dst[i]);
 }
 Tuple* pyl_new_tuple(VM& vm, const Value* items, uint32_t n) {
   if (n == 0 && vm.empty_tuple) return vm.empty_tuple;  // 全局只读单例（CPython 同型）
@@ -1603,6 +1605,9 @@ static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
   d->head = 0;    // 条目已压实：[0, esize) 全存活
   d->key_bloom = kb;
   d->gen++;
+  // Rehash 重排条目索引：既有幼年子对象可能换块，脏块位图整体失效 → 整容器标脏。
+  if (vm.gc.heap && (d->h.marked & GC_OLD))
+    vm.gc.heap->write_barrier_holder((GCObject*)d);
   gc_payload_sub(vm, old_b);
   gc_payload_add(vm, new_inline ? 0 : (ne_bytes + ni_bytes));
 }
@@ -6086,11 +6091,9 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
     }
     if (keep_tail)  // 尾段左/右移到新位置
       memmove(l->items + lo + vals->size, l->items + hi, keep_tail * sizeof(Value));
-    for (uint32_t i = 0; i < vals->size; i++) {
-      l->items[lo + i] = vals->items[i];
-      gc_barrier(vm, (GCObject*)l, vals->items[i]);
-    }
+    for (uint32_t i = 0; i < vals->size; i++) l->items[lo + i] = vals->items[i];
     l->size = need;
+    gc_barrier_holder(vm, (GCObject*)l);  // 尾段移位/整表重排：全块标脏
     return;
   }
   // 步长切片：被替换槽位数必须与值数一致（Python 语义）区间为空（起止与方向矛盾，如 a[5:2:2]、a[2:5:-1]）时槽数为 0
@@ -6101,7 +6104,7 @@ static void list_assign_slice(VM& vm, List* l, Slice* sl, Value val) {
   for (uint64_t k = 0; k < slots; k++) {
     int64_t idx = lo + (int64_t)((__int128)k * (__int128)st);
     l->items[idx] = vals->items[k];
-    gc_barrier(vm, (GCObject*)l, vals->items[k]);
+    gc_barrier_chunk(vm, (GCObject*)l, (uint32_t)idx >> 6, vals->items[k]);
   }
 }
 
@@ -6114,6 +6117,7 @@ static void list_del_slice(VM& vm, List* l, Slice* sl) {
     if (lo >= hi) return;
     memmove(l->items + lo, l->items + hi, (n - (uint32_t)hi) * sizeof(Value));
     l->size = (uint32_t)(n - (uint32_t)(hi - lo));
+    gc_barrier_holder(vm, (GCObject*)l);  // 尾段移位：全块标脏
     return;
   }
   // 步长删除：标记后压缩
@@ -6129,6 +6133,7 @@ static void list_del_slice(VM& vm, List* l, Slice* sl) {
     if (!drop[i]) l->items[w++] = l->items[i];
   }
   l->size = w;
+  gc_barrier_holder(vm, (GCObject*)l);  // 步长删除压缩移位：全块标脏
   vm.alloc_fn(vm.alloc_ud, drop, n ? n : 1, 0);
 }
 
@@ -6648,7 +6653,7 @@ void pyl_setitem(VM& vm, Value obj, Value key, Value v) {
         if (idx < 0 || idx >= (int64_t)l->size)
           pyl_error(vm, EXC_INDEX, "list assignment index out of range");
         l->items[idx] = v;
-        gc_barrier(vm, (GCObject*)l, v);
+        gc_barrier_chunk(vm, (GCObject*)l, (uint32_t)idx >> 6, v);
         return;
       }
       if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
@@ -6907,6 +6912,7 @@ void pyl_delitem(VM& vm, Value obj, Value key) {
           pyl_error(vm, EXC_INDEX, "list assignment index out of range");
         memmove(l->items + idx, l->items + idx + 1, (l->size - (uint32_t)idx - 1) * sizeof(Value));
         l->size--;
+        gc_barrier_holder(vm, (GCObject*)l);  // 尾段移位：全块标脏
         return;
       }
       if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {

@@ -51,7 +51,7 @@ static double cs_now() {
 
 static void cs_set(VM& vm, List* l, uint32_t i, Value v) {
   l->items[i] = v;
-  gc_barrier(vm, (GCObject*)l, v);
+  gc_barrier_chunk(vm, (GCObject*)l, i >> 6, v);
 }
 
 // 原生临界段标记：只在 store 的 list 槽里写立即数，不分配、不回调。嵌套入口看到

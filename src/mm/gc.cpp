@@ -86,6 +86,7 @@ void Heap::destroy_all() {
   old_.destroy(*this);
   old_weak_.clear();
   old_finalizable_.clear();
+  dirty_chunks_.clear();
   young_.destroy();
   roots_.destroy();
 }
@@ -129,6 +130,52 @@ void Heap::register_remembered(GCObject* obj) noexcept {
   if (td.flags & kTypeRetraceAtomic) return;  // 协程由 gc_rescan_coroutines_minor 统一扫描
   obj->marked |= OBJ_REMEMBERED;
   push_or_abort(remembered_, obj);
+  // 大容器：首次入集全块标脏（全表扫描一轮后转为按 dirty chunk 精确扫描）。
+  if (dirty_eligible(obj)) dirty_mark_all(obj);
+}
+
+bool Heap::dirty_eligible(const GCObject* obj) const noexcept {
+  if (!obj) return false;
+  const TypeDescriptor& td = type_of(obj->tt);
+  return td.dirty_chunk_count && td.dirty_visit_chunk && td.dirty_chunk_count(obj) > 0;
+}
+
+void Heap::dirty_mark_all(GCObject* obj) {
+  if (!obj) return;
+  const TypeDescriptor& td = type_of(obj->tt);
+  if (!td.dirty_chunk_count || !td.dirty_visit_chunk) return;
+  const uint32_t chunks = td.dirty_chunk_count(obj);
+  if (!chunks) return;
+  try {
+    std::vector<uint64_t>& bits = dirty_chunks_[obj];
+    const size_t words = (chunks + 63u) / 64u;
+    bits.assign(words, ~uint64_t{0});
+    const uint32_t rem = chunks & 63u;
+    if (rem) bits[words - 1] = (uint64_t{1} << rem) - 1u;
+  } catch (...) {
+    gc_metadata_abort("out of memory growing dirty chunk table");
+  }
+}
+
+void Heap::dirty_mark_chunk(GCObject* obj, uint32_t chunk) {
+  if (!obj) return;
+  const TypeDescriptor& td = type_of(obj->tt);
+  if (!td.dirty_chunk_count || !td.dirty_visit_chunk) return;
+  const uint32_t chunks = td.dirty_chunk_count(obj);
+  if (!chunks) return;
+  auto it = dirty_chunks_.find(obj);
+  if (it == dirty_chunks_.end()) {
+    dirty_mark_all(obj);  // 首次登记：未知历史槽位，保守全脏
+    return;
+  }
+  try {
+    std::vector<uint64_t>& bits = it->second;
+    const size_t need = (chunks + 63u) / 64u;
+    if (bits.size() < need) bits.resize(need, ~uint64_t{0});
+    if (chunk < chunks) bits[chunk >> 6] |= (uint64_t{1} << (chunk & 63u));
+  } catch (...) {
+    gc_metadata_abort("out of memory growing dirty chunk bits");
+  }
 }
 
 void Heap::register_old_weak(GCObject* obj) noexcept {
@@ -170,8 +217,9 @@ void Heap::scan_old_finalizable_candidates() {
 }
 
 void Heap::note_old_object_freed(GCObject* obj) noexcept {
-  // 死老年代对象已在 atomic_finish() 进入 begin_sweep() 前按候选表压缩摘除。
-  (void)obj;
+  // 死老年代对象已在 atomic_finish() 进入 begin_sweep() 前按候选表压缩摘除；
+  // 同步清理大容器脏块表条目（避免槽位复用后命中旧 holder 键）。
+  if (obj) dirty_chunks_.erase(obj);
 }
 
 GCObject* Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
@@ -646,6 +694,45 @@ void Heap::trace_remembered() {
     }
     TraceRemCtx ctx{this, false};
     SlotVisitor visitor{&ctx, visit_rem_val, visit_rem_obj};
+    auto dit = dirty_chunks_.find(holder);
+    if (dit != dirty_chunks_.end() && td.dirty_chunk_count && td.dirty_visit_chunk) {
+      const uint32_t chunks = td.dirty_chunk_count(holder);
+      if (!chunks) {
+        // 容器已缩到阈值以下（或清空）：撤掉脏块表，退回全量 traverse（不能直接清 remembered，
+        // 小容器里仍可能持有幼年子对象）。
+        dirty_chunks_.erase(dit);
+      } else {
+        std::vector<uint64_t>& bits = dit->second;
+        const size_t need = (chunks + 63u) / 64u;
+        if (bits.size() < need) bits.resize(need, ~uint64_t{0});
+        bool any_young = false;
+        for (size_t wi = 0; wi < bits.size(); ++wi) {
+          uint64_t w = bits[wi];
+          for (uint32_t b = 0; b < 64 && w; ++b) {
+            if (!(w & (uint64_t{1} << b))) continue;
+            w &= ~(uint64_t{1} << b);
+            bits[wi] &= ~(uint64_t{1} << b);
+            const uint32_t chunk = (uint32_t)(wi * 64 + b);
+            if (chunk >= chunks) continue;
+            TraceRemCtx cctx{this, false};
+            SlotVisitor cvisitor{&cctx, visit_rem_val, visit_rem_obj};
+            td.dirty_visit_chunk(*this, holder, cvisitor, chunk);
+            dirty_chunk_scans_++;
+            if (cctx.has_young) {
+              bits[wi] |= (uint64_t{1} << b);
+              any_young = true;
+            }
+          }
+        }
+        if (any_young) {
+          push_or_abort(keep, holder);
+        } else {
+          holder->marked &= static_cast<uint16_t>(~OBJ_REMEMBERED);
+          // 保留已清零的脏块位图（不 erase）：下次仅新写槽块置脏，避免又退化为全表扫描。
+        }
+        continue;
+      }
+    }
     td.traverse(*this, holder, visitor);
     if (ctx.has_young) {
       push_or_abort(keep, holder);
@@ -834,6 +921,14 @@ void Heap::write_barrier(GCObject* holder, Value* slot, Value value) {
 }
 
 void Heap::write_barrier_value(GCObject* holder, Value value) {
+  write_barrier_impl(holder, value, -1);
+}
+
+void Heap::write_barrier_dirty_chunk(GCObject* holder, uint32_t chunk, Value value) {
+  write_barrier_impl(holder, value, (int64_t)chunk);
+}
+
+void Heap::write_barrier_impl(GCObject* holder, Value value, int64_t chunk) {
   if (!v_is_ptr(value)) return;
   GCObject* child = v_ptr(value);
   if (!child) return;
@@ -851,10 +946,17 @@ void Heap::write_barrier_value(GCObject* holder, Value value) {
   // 分代：老 holder 写入年轻 child → 记忆集（kTypeRetraceAtomic 由协程重扫负责）。
   if (!holder || !hb_is_old(holder)) return;
   if (hb_is_old(child)) return;
-  if (holder->marked & OBJ_REMEMBERED) return;
-  if (type_of(holder->tt).flags & kTypeRetraceAtomic) return;
-  holder->marked |= OBJ_REMEMBERED;
-  push_or_abort(remembered_, holder);
+  const TypeDescriptor& td = type_of(holder->tt);
+  if (td.flags & kTypeRetraceAtomic) return;
+  if (!(holder->marked & OBJ_REMEMBERED)) {
+    if (!td.traverse) return;
+    holder->marked |= OBJ_REMEMBERED;
+    push_or_abort(remembered_, holder);
+  }
+  if (dirty_eligible(holder)) {
+    if (chunk < 0) dirty_mark_all(holder);  // 无槽位信息：保守全容器标脏
+    else dirty_mark_chunk(holder, (uint32_t)chunk);
+  }
 }
 
 void Heap::write_barrier_holder(GCObject* holder) {
@@ -867,10 +969,14 @@ void Heap::write_barrier_holder(GCObject* holder) {
     push_or_abort(gray_, holder);
   }
   if (!hb_is_old(holder)) return;
-  if (holder->marked & OBJ_REMEMBERED) return;
-  if (type_of(holder->tt).flags & kTypeRetraceAtomic) return;
-  holder->marked |= OBJ_REMEMBERED;
-  push_or_abort(remembered_, holder);
+  const TypeDescriptor& td = type_of(holder->tt);
+  if (td.flags & kTypeRetraceAtomic) return;
+  if (!(holder->marked & OBJ_REMEMBERED)) {
+    if (!td.traverse) return;
+    holder->marked |= OBJ_REMEMBERED;
+    push_or_abort(remembered_, holder);
+  }
+  if (dirty_eligible(holder)) dirty_mark_all(holder);
 }
 
 // ===========================================================================
@@ -1230,6 +1336,8 @@ HeapStats Heap::stats() const {
   s.moved_bytes = moved_bytes_;
   s.promoted_bytes = promoted_bytes_;
   s.old_finalizable = old_finalizable_.size();
+  s.dirty_chunk_scans = dirty_chunk_scans_;
+  s.dirty_tracked = dirty_chunks_.size();
   s.blocks_total = ys.blocks_total;
   s.blocks_free = ys.blocks_free;
   s.blocks_recyclable = ys.blocks_recyclable;

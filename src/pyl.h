@@ -1105,6 +1105,17 @@ inline void gc_barrier(VM& vm, GCObject* holder, Value v) {        // 容器写�
   if (!(holder->marked & mm::OBJ_OLD) && !vm.gc.heap->major_marking()) return;
   vm.gc.heap->write_barrier_value(holder, v);
 }
+inline void gc_barrier_chunk(VM& vm, GCObject* holder, uint32_t chunk, Value v) {
+  if (!v_is_ptr(v) || !holder || !vm.gc.heap) return;
+  if (!(holder->marked & mm::OBJ_OLD) && !vm.gc.heap->major_marking()) return;
+  vm.gc.heap->write_barrier_dirty_chunk(holder, chunk, v);
+}
+// 整容器结构变更（重排/移位/批量复制）后调用：大容器全块标脏并记入记忆集。
+inline void gc_barrier_holder(VM& vm, GCObject* holder) {
+  if (!holder || !vm.gc.heap) return;
+  if (!(holder->marked & mm::OBJ_OLD) && !vm.gc.heap->major_marking()) return;
+  vm.gc.heap->write_barrier_holder(holder);
+}
 // payload 字节记账（P0-2）：分配/释放点成对调用；释放按已知块大小扣减，负值夹到 0（防漂移下溢）。
 inline void gc_payload_add(VM& vm, size_t n) {
   GC& g = vm.gc;

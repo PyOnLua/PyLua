@@ -684,6 +684,7 @@ static Value rd_shuffle(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
     l->items[i] = l->items[j];
     l->items[j] = t;
   }
+  gc_barrier_holder(vm, (GCObject*)l);  // 元素重排：全块标脏
   return VAL_NONE;
 }
 
@@ -784,6 +785,7 @@ static Value rd_sample(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
     l->items[j] = t;
   }
   l->size = (uint32_t)k;
+  gc_barrier_holder(vm, (GCObject*)l.get());  // 洗牌重排+截断：全块标脏
   return v_ptrv(l);
 }
 // getrandbits(k)：k∈[1,63]（无符号 64 位需 BigInt，暂不提供——上限 63 避符号位）
@@ -1027,6 +1029,7 @@ static bool init_venv_impl(VM& vm, const char* root) {
       memmove(path->items + dot_at + 1, path->items + dot_at,
               (path->size - dot_at - 1) * sizeof(Value));
       path->items[dot_at] = v_ptrv(as);
+      gc_barrier_holder(vm, (GCObject*)path);  // 插入移位：全块标脏
       dot_at++;  // 多项时依次后移
     }
   }
