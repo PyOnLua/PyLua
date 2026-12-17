@@ -207,8 +207,9 @@ void Heap::note_old_finalizable(GCObject* obj) noexcept {
 }
 
 void Heap::scan_old_finalizable_candidates() {
-  old_.for_each([this](GCObject* obj) {
+  old_.for_each_with_sweep_flag([this](GCObject* obj, bool in_sweep) {
     if (!obj || (obj->marked & OBJ_FINALIZED)) return;
+    if (phase_ == Phase::MajorSweep && in_sweep && !is_marked_major(obj)) return;
     if (is_finalizer_candidate(obj) ||
         (hooks_.is_finalizable && hooks_.is_finalizable(hooks_.user, obj))) {
       register_old_finalizable(obj);
@@ -547,7 +548,10 @@ GCObject* Heap::evacuate(GCObject* obj) {
     // 晋升对象可能指向年轻子对象；先入记忆集，下一轮按“是否仍有幼年子对象”过滤。
     register_remembered(dst);
     register_old_weak(dst);
-    if (is_finalizer_candidate(dst)) register_old_finalizable(dst);
+    if (is_finalizer_candidate(dst) ||
+        (hooks_.is_finalizable && hooks_.is_finalizable(hooks_.user, dst))) {
+      register_old_finalizable(dst);
+    }
   } else {
     moved_bytes_ += obj->size;
   }
@@ -704,7 +708,13 @@ void Heap::trace_remembered() {
       } else {
         std::vector<uint64_t>& bits = dit->second;
         const size_t need = (chunks + 63u) / 64u;
-        if (bits.size() < need) bits.resize(need, ~uint64_t{0});
+        if (bits.size() < need) {
+          try {
+            bits.resize(need, ~uint64_t{0});
+          } catch (...) {
+            gc_metadata_abort("OOM resizing dirty_chunks_ in trace_remembered");
+          }
+        }
         bool any_young = false;
         for (size_t wi = 0; wi < bits.size(); ++wi) {
           uint64_t w = bits[wi];
@@ -956,6 +966,8 @@ void Heap::write_barrier_impl(GCObject* holder, Value value, int64_t chunk) {
   if (dirty_eligible(holder)) {
     if (chunk < 0) dirty_mark_all(holder);  // 无槽位信息：保守全容器标脏
     else dirty_mark_chunk(holder, (uint32_t)chunk);
+  } else {
+    dirty_chunks_.erase(holder);
   }
 }
 
@@ -977,6 +989,7 @@ void Heap::write_barrier_holder(GCObject* holder) {
     push_or_abort(remembered_, holder);
   }
   if (dirty_eligible(holder)) dirty_mark_all(holder);
+  else dirty_chunks_.erase(holder);
 }
 
 // ===========================================================================

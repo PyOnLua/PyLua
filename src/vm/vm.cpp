@@ -212,6 +212,11 @@ static PYL_MM_NOINLINE void quicken_deopt(VM& vm, Proto* p, uint32_t pcidx,
   if (de >= QS_DEOPT_THRESHOLD) st |= QS_SAT;
   qs[pcidx] = st;  // hit 归零
 }
+static inline void quicken_try(VM& vm, Proto* p, uint32_t pcidx,
+                               Instruction inst, Op spec_op, uint8_t kind) {
+  if (p && p->quick_state && pcidx < p->quick_cap && (p->quick_state[pcidx] & QS_SAT)) return;
+  quicken_maybe_specialize(vm, p, pcidx, inst, spec_op, kind);
+}
 
 // ---------------- 内联缓存（技术方案 §5.3） ----
 // IC 指令白名单：与 ics_at 的调用点一一对应（GETGLOBAL/SETGLOBAL/GETFIELD/SETFIELD/
@@ -2302,9 +2307,14 @@ static Value prim_type_call(VM& vm, Type* t, uint32_t args_base, int nargs, Hand
       }
       if (kw) {
         for (uint32_t i = 0; i < kw->esize; i++) {  // nogc: 每轮只调 dict_set（键为 str，不重入）
-          Dict* kwc = kw.raw(NoGCGuard(vm));
-          if (kwc->entries[i].k == VAL_UNDEF) continue;
-          Value kk = kwc->entries[i].k, vv = kwc->entries[i].v;
+          Value kk, vv;
+          {
+            NoGCGuard ng(vm);
+            Dict* kwc = kw.raw(ng);
+            if (kwc->entries[i].k == VAL_UNDEF) continue;
+            kk = kwc->entries[i].k;
+            vv = kwc->entries[i].v;
+          }
           if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
             pyl_error(vm, EXC_TYPE, "keywords must be strings");
           dict_set(vm, ::pyl::root_arg(vm, d), kk, vv);
@@ -2642,6 +2652,7 @@ static void unwind_inline_resumes_to(VM& vm, InlineResume* stop_top, uint32_t st
       stack_shrink_top(gen, 0);
       gen->status = CO_DEAD;
       gen->active_frames = 0;
+      stack_shrink_top(gen, 0);  // 清理首帧参绑失败遗留的栈槽根
       gen->roots_n = 0;
       gen->err_flag = 1;
       gen->yield_value = exc;
@@ -2751,14 +2762,20 @@ static bool tb_attach_frames(VM& vm, const TbFrame* frames, uint32_t n) {
   if (v_is_ptr(vm.mem_err) && exc == vm.mem_err) return false;
   RootScope scope(vm);
   auto es = scope.slot(exc);
-  Value ev = scope.get(es);
-  pyl_inst_materialize(vm, ev);
-  ev = scope.get(es);
-  Instance* in = (Instance*)v_ptr(ev);
-  if (!in) return false;
-  inst_ensure_ext(vm, in);
-  ev = scope.get(es);
-  in = (Instance*)v_ptr(ev);
+  Instance* in = nullptr;
+  try {
+    Value ev = scope.get(es);
+    pyl_inst_materialize(vm, ev);
+    ev = scope.get(es);
+    in = (Instance*)v_ptr(ev);
+    if (!in) return false;
+    inst_ensure_ext(vm, in);
+    ev = scope.get(es);
+    in = (Instance*)v_ptr(ev);
+  } catch (const PylThrown&) {
+    vm.err = scope.get(es);
+    return false;
+  }
   InstanceExt* ex = inst_has_ext(in) ? in->ext : nullptr;
   if (!ex) return false;
   // 重抛：既有未物化惰性帧与新的展开帧拼接（旧在前、新在后），不覆盖丢帧。
@@ -2842,6 +2859,7 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
       // （如 OOM）时协程/内联栈已一致，不会留下 CO_RUNNING 的悬滞生成器（审计-16 C4）。
       gen->status = CO_DEAD;
       gen->active_frames = 0;
+      stack_shrink_top(gen, 0);  // 清理首帧参绑失败遗留的栈槽根
       gen->roots_n = 0;
       gen->err_flag = 1;
       gen->pending_exc = VAL_NONE;
@@ -2860,6 +2878,9 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
       if (ir->op == (uint8_t)PY_RESUME_CLOSE && pyl_exc_is_genexit(vm, vm.err)) {
         // close() 中 GeneratorExit 正常穿出生成器：同 m_gen_close 吞掉并返回 None。
         gen->yield_value = VAL_NONE;
+        gen->err_flag = 0;
+        tb_pending_clear(vm);
+        vm.tb.len = 0;
         vm.err = VAL_NONE;
         vm.err_pending = 0;
         vm.mon_throw = 0;
@@ -4088,8 +4109,8 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         if (idx < 0 || idx >= (int64_t)l->size)
           pyl_error(vm, EXC_INDEX, "list index out of range");
         R(i_a(inst)) = l->items[idx];
-        quicken_maybe_specialize(vm, proto, (uint32_t)(pc - 1 - proto->code), inst,
-                                 OP_GETTABLE_LIST_I, 0);
+        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst,
+                    OP_GETTABLE_LIST_I, 0);
         continue;  // list+int 快路径：纯寄存器/载荷读
       }
       if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
@@ -4167,8 +4188,8 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
           pyl_error(vm, EXC_INDEX, "list assignment index out of range");
         l->items[idx] = vv;
         gc_barrier_chunk(vm, (GCObject*)l, (uint32_t)(idx >> 6), vv);
-        quicken_maybe_specialize(vm, proto, (uint32_t)(pc - 1 - proto->code), inst,
-                                 OP_SETTABLE_LIST_I, 0);
+        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst,
+                    OP_SETTABLE_LIST_I, 0);
         DISPATCH_NEXT();  // list+int 快路径：纯寄存器/载荷写
       }
       if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
@@ -5205,10 +5226,10 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
       if (v_is_int(bv) && v_is_int(cv) && i_fits48(v_int(bv) + v_int(cv))) {
         R(_a) = v_int48(v_int(bv) + v_int(cv));
-        quicken_maybe_specialize(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_ADD_II, 0);
+        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_ADD_II, 0);
       } else if (v_is_double(bv) && v_is_double(cv)) {
         R(_a) = v_dblv(v_dbl(bv) + v_dbl(cv));
-        quicken_maybe_specialize(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_ADD_FF, 1);
+        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_ADD_FF, 1);
       } else if (i_k(inst)) pyl_arith_inplace(vm, OP_ADD, bv, cv, _a);
       else                pyl_arith(vm, OP_ADD, bv, cv, _a);
 
@@ -5217,10 +5238,10 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
       if (v_is_int(bv) && v_is_int(cv) && i_fits48(v_int(bv) - v_int(cv))) {
         R(_a) = v_int48(v_int(bv) - v_int(cv));
-        quicken_maybe_specialize(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_SUB_II, 0);
+        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_SUB_II, 0);
       } else if (v_is_double(bv) && v_is_double(cv)) {
         R(_a) = v_dblv(v_dbl(bv) - v_dbl(cv));
-        quicken_maybe_specialize(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_SUB_FF, 1);
+        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_SUB_FF, 1);
       } else if (i_k(inst)) pyl_arith_inplace(vm, OP_SUB, bv, cv, _a);
       else                pyl_arith(vm, OP_SUB, bv, cv, _a);
 
@@ -5232,11 +5253,11 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         __int128 r = (__int128)v_int(bv) * v_int(cv);  // 两 int48 积可达 ~2^94：128 位判界，界外回落
         if (r >= -(__int128)(1ll << 47) && r < (__int128)(1ll << 47)) {
           R(_a) = v_int48((int64_t)r); _fast = true;
-          quicken_maybe_specialize(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_MUL_II, 0);
+          quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_MUL_II, 0);
         }
       } else if (v_is_double(bv) && v_is_double(cv)) {
         R(_a) = v_dblv(v_dbl(bv) * v_dbl(cv)); _fast = true;
-        quicken_maybe_specialize(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_MUL_FF, 1);
+        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_MUL_FF, 1);
       }
       if (!_fast) {
         if (i_k(inst)) pyl_arith_inplace(vm, OP_MUL, bv, cv, _a);
@@ -5672,7 +5693,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       }
       {
         Value itv = R(i_a(inst));
-        if (v_is_ptr(itv) && v_ptr(itv)->tt == T_COROUTINE) {
+        if (v_is_ptr(itv) && v_ptr(itv)->tt == T_COROUTINE && vm.mon_any == 0) {
           Coroutine* g = (Coroutine*)v_ptr(itv);
           InlineResume* ir = nullptr;
           if (inl_resume_begin(vm, g, pc, _b, 0, PY_RESUME_NONE, VAL_NONE, &ir)) {
@@ -5783,7 +5804,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       }
       // 通用模式：R[A] = FORPREP 物化的迭代器（T_ITER / 实例 / 惰性迭代器等——pyl_iternext 按位型内部分派，与旧 FORITER 完全同律）
       {
-        if (v_is_ptr(itv) && v_ptr(itv)->tt == T_COROUTINE) {
+        if (v_is_ptr(itv) && v_ptr(itv)->tt == T_COROUTINE && vm.mon_any == 0) {
           Coroutine* g = (Coroutine*)v_ptr(itv);
           InlineResume* ir = nullptr;
           if (inl_resume_begin(vm, g, pc, _b, 0, PY_RESUME_NONE, VAL_NONE, &ir)) {

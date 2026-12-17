@@ -2253,6 +2253,7 @@ class Root {
     Value v = value();
     return (v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T*>(v_ptr(v)) : nullptr;
   }
+  T* raw(NoGCGuard&&) const = delete;
   // 迁移兼容（原 Rooted<T*>）：typed 取址不越出槽重取语义；新代码优先 raw(NoGCGuard)。
   [[nodiscard]] T* get() const {
     Value v = value();
@@ -2386,6 +2387,7 @@ class Handle {
     Value v = value();
     return (v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T*>(v_ptr(v)) : nullptr;
   }
+  T* raw(NoGCGuard&&) const = delete;
   // 收紧的成员访问代理：operator-> 不再返回可直接落盘的裸 T*（裸指针只能走 raw(NoGCGuard)），
   // 仅允许单次完整表达式内的即时成员访问；每次 -> 仍从根槽重取最新地址并校验协程归属。
   struct Arrow {

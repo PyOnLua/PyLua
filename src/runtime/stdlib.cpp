@@ -387,8 +387,12 @@ static Value mm_isclose(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
     mm_kw_double(vm, KW(), "rel_tol", &rel);
     mm_kw_double(vm, KW(), "abs_tol", &abst);
     for (uint32_t i = 0; i < KW()->esize; i++) {
-      Dict* kwc = KW().raw(NoGCGuard(vm));
-      Value kk = kwc->entries[i].k;
+      Value kk;
+      {
+        NoGCGuard ng(vm);
+        Dict* kwc = KW().raw(ng);
+        kk = kwc->entries[i].k;
+      }
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "keywords must be strings");
@@ -2392,8 +2396,12 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "check_circular"), &v))
       ctx.check_circular = v_truthy_raw(v);
     for (uint32_t i = 0; i < KWD()->esize; i++) {
-      Dict* kwc = KWD().raw(NoGCGuard(vm));
-      Value kk = kwc->entries[i].k;
+      Value kk;
+      {
+        NoGCGuard ng(vm);
+        Dict* kwc = KWD().raw(ng);
+        kk = kwc->entries[i].k;
+      }
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "keywords must be strings");
@@ -3215,8 +3223,12 @@ static Value os_makedirs(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw)
       exist_ok = v_truthy_raw(kv);
     }
     for (uint32_t i = 0; i < KW()->esize; i++) {
-      Dict* kwc = KW().raw(NoGCGuard(vm));
-      Value kk = kwc->entries[i].k;
+      Value kk;
+      {
+        NoGCGuard ng(vm);
+        Dict* kwc = KW().raw(ng);
+        kk = kwc->entries[i].k;
+      }
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "keywords must be strings");

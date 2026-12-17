@@ -1273,6 +1273,7 @@ void aio_poll(AioState& st, int timeout_ms) {
           watch_detach(st, w);
           st.pending.erase(w->token);
           delete w;
+          w = nullptr;
           continue;
         }
         break;  // 部分发送 / EAGAIN / 连接仍在途：保留队首，后续等待

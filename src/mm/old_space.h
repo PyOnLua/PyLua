@@ -113,6 +113,28 @@ class OldSpace {
       }
     }
   }
+  template <typename Fn>
+  void for_each_with_sweep_flag(Fn&& fn) const {
+    for (OldPage* pg : pages_) {
+      if (!pg) continue;
+      const bool in_sweep = (pg->in_sweep != 0);
+      if (pg->class_id == kOldLargeClass) {
+        if (!pg->pending_free && (pg->live_bits[0] & 1u))
+          fn(reinterpret_cast<GCObject*>(pg->base), in_sweep);
+        continue;
+      }
+      for (uint32_t wi = 0; wi < kOldBitWords; ++wi) {
+        uint64_t w = pg->live_bits[wi];
+        while (w) {
+          uint32_t b = old_ctz64(w);
+          uint32_t idx = wi * 64u + b;
+          if (idx < pg->obj_count)
+            fn(reinterpret_cast<GCObject*>(pg->base + (size_t)idx * pg->obj_size), in_sweep);
+          w &= w - 1u;
+        }
+      }
+    }
+  }
 
   // 保留接口（页表已 O(1) 地址归属判定，无需预建区间索引）。
   void prepare_conservative_index() noexcept {}

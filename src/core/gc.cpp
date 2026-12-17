@@ -1557,6 +1557,7 @@ static void gc_dirty_visit_dict(mm::Heap&, GCObject* o, mm::SlotVisitor& v, uint
 }
 static uint32_t gc_dirty_chunks_instance(const GCObject* o) {
   const Instance* in = (const Instance*)o;
+  if (inst_has_ext(in)) return 0;  // 含 InstanceExt 时走完整 gc_trav_instance（覆盖 payload/tb_prefix/tb_frames）
   if (!in->slots || !in->shape || in->slots == in->inline_slots) return 0;
   if (in->shape->nslots < 512u) return 0;
   return (in->shape->nslots + 63u) / 64u;
@@ -1967,19 +1968,21 @@ void gc_check(VM& vm) {
          (g.young_trigger && h.young_used() >= g.young_trigger))) {
       gc_minor(vm);  // 增量 major 期间回收年轻代（含 minor 侧收尾/阈值更新）
     }
-    const mm::Heap::Phase p0 = h.phase();
-    const bool more = h.major_step(gc_major_budget(g));
-    if (!more) {
-      gc_note_major_end(vm);
-      gc_pool_sweep(vm);  // 增量 major 收尾同样归还整类空闲 payload slab
-      gc_shrink_suspended_stacks(vm);
+    if (h.major_active()) {
+      const mm::Heap::Phase p0 = h.phase();
+      const bool more = h.major_step(gc_major_budget(g));
+      if (!more) {
+        gc_note_major_end(vm);
+        gc_pool_sweep(vm);  // 增量 major 收尾同样归还整类空闲 payload slab
+        gc_shrink_suspended_stacks(vm);
+      }
+      // Propagate/Atomic 不搬移、不释放；只有 Sweep（可能释放老对象、地址被复用）
+      // 才需要让地址键 IC 整批失效。周期收尾那次由 Heap::on_collection_end 钩子推进
+      // （早于 drain_finalizers）；mid-sweep 每步仍在此推进，避免释放地址被复用。
+      if (p0 == mm::Heap::Phase::MajorSweep && more) gc_bump_addr_epoch(vm);
+      g.heap->reset_step_debt();
+      gc_drain_weak_callbacks(vm);
     }
-    // Propagate/Atomic 不搬移、不释放；只有 Sweep（可能释放老对象、地址被复用）
-    // 才需要让地址键 IC 整批失效。周期收尾那次由 Heap::on_collection_end 钩子推进
-    // （早于 drain_finalizers）；mid-sweep 每步仍在此推进，避免释放地址被复用。
-    if (p0 == mm::Heap::Phase::MajorSweep && more) gc_bump_addr_epoch(vm);
-    g.heap->reset_step_debt();
-    gc_drain_weak_callbacks(vm);
     return;
   }
 

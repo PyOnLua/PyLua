@@ -255,8 +255,12 @@ static Value n_print(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     }
     if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "flush"), &v)) flush = pyl_truthy(vm, v);
     for (uint32_t i = 0; i < KW()->esize; i++) {
-      Dict* kwc = KW().raw(NoGCGuard(vm));
-      Value kk = kwc->entries[i].k;
+      Value kk;
+      {
+        NoGCGuard ng(vm);
+        Dict* kwc = KW().raw(ng);
+        kk = kwc->entries[i].k;
+      }
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "keywords must be strings");
@@ -1183,8 +1187,12 @@ static Value n_round(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
       ndv = ndkw;
     }
     for (uint32_t i = 0; i < KW()->esize; i++) {
-      Dict* kwc = KW().raw(NoGCGuard(vm));
-      Value kk = kwc->entries[i].k;
+      Value kk;
+      {
+        NoGCGuard ng(vm);
+        Dict* kwc = KW().raw(ng);
+        kk = kwc->entries[i].k;
+      }
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "keywords must be strings");
@@ -1708,10 +1716,14 @@ static void descr_fill(VM& vm, Value& wv, uint32_t args_base, int nargs, Handle<
       const struct { const char* name; int pos; } KS[] = {
           {"fget", 0}, {"fset", 1}, {"fdel", 2}, {"doc", 3}};
       for (uint32_t i = 0;; i++) {  // 每轮按现态取（上一轮 pyl_str_c 可能已搬迁）
-        Dict* kwc = kw.raw(NoGCGuard(vm));
-        if (!kwc || i >= kwc->esize) break;
-        if (kwc->entries[i].k == VAL_UNDEF) continue;
-        Value k = kwc->entries[i].k;
+        Value k = VAL_UNDEF;
+        {
+          NoGCGuard ng(vm);
+          Dict* kwc = kw.raw(ng);
+          if (!kwc || i >= kwc->esize) break;
+          k = kwc->entries[i].k;
+        }
+        if (k == VAL_UNDEF) continue;
         if (!(v_is_ptr(k) && v_ptr(k)->tt == T_STR))
           pyl_error(vm, EXC_TYPE, "keywords must be strings");
         bool hit = false;
@@ -1719,8 +1731,12 @@ static void descr_fill(VM& vm, Value& wv, uint32_t args_base, int nargs, Handle<
           if (!str_eq((Str*)v_ptr(k), pyl_str_c(vm, e.name))) continue;
           if (e.pos < nargs)  // 位置+关键字同槽：CPython multiple-values 同型
             pyl_error(vm, EXC_TYPE, "property() got multiple values for argument '%s'", e.name);
-          kwc = kw.raw(NoGCGuard(vm));
-          Value v = kwc->entries[i].v;  // pyl_str_c 之后取现态（旧拷贝可能指向 from-space）
+          Value v;
+          {
+            NoGCGuard ng(vm);
+            Dict* kwc = kw.raw(ng);
+            v = kwc->entries[i].v;  // pyl_str_c 之后取现态（旧拷贝可能指向 from-space）
+          }
           w = (Wrapper*)v_ptr(wv);
           Value* slot = e.pos == 0 ? &w->a : e.pos == 1 ? &w->b : e.pos == 2 ? &w->c : &w->d;
           *slot = v;
@@ -3132,8 +3148,12 @@ static Value n_enumerate(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw)
     Str* skey = pyl_str_c(vm, "start");
     bool kw_start = dict_get_str(vm, ::pyl::root_arg(vm, KW()), skey, &kv);
     for (uint32_t i = 0; i < KW()->esize; i++) {
-      Dict* kwc = KW().raw(NoGCGuard(vm));
-      Value kk = kwc->entries[i].k;
+      Value kk;
+      {
+        NoGCGuard ng(vm);
+        Dict* kwc = KW().raw(ng);
+        kk = kwc->entries[i].k;
+      }
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "keywords must be strings");
@@ -3174,8 +3194,12 @@ static Value minmax_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
       has_def = true;
     }
     for (uint32_t i = 0; i < KW()->esize; i++) {
-      Dict* kwc = KW().raw(NoGCGuard(vm));
-      Value kk = kwc->entries[i].k;
+      Value kk;
+      {
+        NoGCGuard ng(vm);
+        Dict* kwc = KW().raw(ng);
+        kk = kwc->entries[i].k;
+      }
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "keywords must be strings");
@@ -3255,8 +3279,12 @@ static Value n_sum(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     Str* skey = pyl_str_c(vm, "start");
     bool kw_start = dict_get_str(vm, ::pyl::root_arg(vm, KW()), skey, &kv);
     for (uint32_t i = 0; i < KW()->esize; i++) {
-      Dict* kwc = KW().raw(NoGCGuard(vm));
-      Value kk = kwc->entries[i].k;
+      Value kk;
+      {
+        NoGCGuard ng(vm);
+        Dict* kwc = KW().raw(ng);
+        kk = kwc->entries[i].k;
+      }
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "keywords must be strings");
@@ -3351,9 +3379,14 @@ static Value n_zip(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   auto KW = [&]() -> Handle<Dict> { return kw; };
   if (KW() && KW()->esize) {
     for (uint32_t i = 0; i < KW()->esize; i++) {  // nogc: 键/值只读名与真值，不入新容器
-      Dict* kwc = KW().raw(NoGCGuard(vm));
-      if (kwc->entries[i].k == VAL_UNDEF) continue;
-      Value k = kwc->entries[i].k, kv = kwc->entries[i].v;
+      Value k, kv;
+      {
+        NoGCGuard ng(vm);
+        Dict* kwc = KW().raw(ng);
+        k = kwc->entries[i].k;
+        kv = kwc->entries[i].v;
+      }
+      if (k == VAL_UNDEF) continue;
       if (v_is_ptr(k) && v_ptr(k)->tt == T_STR && str_eq((Str*)v_ptr(k), pyl_str_c(vm, "strict"))) {
         strict = pyl_truthy(vm, kv);  // 非常规真值对象走 __bool__（CPython PyObject_IsTrue 同型）
       } else {
@@ -3542,8 +3575,9 @@ static Value n_dir(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   if (v_is_ptr(v)) {
     GCObject* o = v_ptr(v);
     if (o->tt == T_INSTANCE) {
-      Instance* in = (Instance*)o;
-      pyl_inst_materialize(vm, v);  // dir() 需要合并实例属性：先物化（幂等）
+      pyl_materialize_lazy_traceback(vm, v);
+      pyl_inst_materialize(vm, ARG(0));  // dir() 需要合并实例属性：先物化（幂等）
+      Instance* in = (Instance*)v_ptr(ARG(0));
       dir_collect(ks, in->attrs);
       for (uint32_t i = 0; i < in->type->nmro; i++) dir_collect(ks, in->type->mro[i]->dict);
     } else if (o->tt == T_TYPE) {
@@ -3854,8 +3888,12 @@ static Value n_open(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
       pyl_error(vm, EXC_TYPE, "opener is not supported");
     // 未知关键字不得静默：CPython 对拼写错误报 TypeError。
     for (uint32_t i = 0; i < KW()->esize; i++) {
-      Dict* kwc = KW().raw(NoGCGuard(vm));
-      Value kk = kwc->entries[i].k;
+      Value kk;
+      {
+        NoGCGuard ng(vm);
+        Dict* kwc = KW().raw(ng);
+        kk = kwc->entries[i].k;
+      }
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "keywords must be strings");

@@ -7667,6 +7667,147 @@ static void test_audit15_strip_and_header() {
   mark("[a15strip] done\n");
 }
 
+static void test_w1_w6_audit_fixes() {
+  mark("[w1w6] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+
+  // 1) W2a: dir(e) materializes lazy __traceback__
+  // 2) W5a: gen.close() swallowing GeneratorExit does not leak tb_frames
+  // 3) W5b+W6b: str.join / str.format / re.sub / getattr with runtime young Str across GC
+  // 4) W6c: large list/dict shrink<512 -> write young -> grow>=512 + large-shape InstanceExt
+  // 5) W1: young instance promoted after runtime C.__del__ = fn still runs __del__
+  const char* s1 = R"PY(
+import gc, re
+
+# W2a: dir(e)
+try:
+    1 / 0
+except ZeroDivisionError as e:
+    assert "__traceback__" in dir(e)
+    assert isinstance(e.__traceback__, str)
+
+# W5a: gen.close() must not leak frames into next exception traceback
+def _gen_leak():
+    try:
+        yield 1
+    finally:
+        pass
+g = _gen_leak()
+next(g)
+g.close()
+try:
+    1 / 0
+except ZeroDivisionError as e2:
+    assert "_gen_leak" not in e2.__traceback__
+
+# W5b + W6b: runtime young Str across reentrant callbacks
+def _mk(a, b):
+    return a + b
+
+class _IterGc:
+    def __iter__(self):
+        for _ in range(4):
+            _ = [str(i) + "zz" for i in range(400)]
+            gc.collect()
+        return iter(["A", "B"])
+
+sep = _mk("x", "y")
+assert sep.join(_IterGc()) == "AxyB"
+
+class _FmtObj:
+    def __format__(self, spec):
+        gc.collect()
+        return "OK"
+
+fmt = _mk("{0}", "{1}")
+assert fmt.format(_FmtObj(), "!") == "OK!"
+
+subj = _mk("aa1bb", "2cc")
+def _repl(m):
+    gc.collect()
+    return "-"
+assert re.sub(r"\d", _repl, subj) == "aa-bb-cc"
+
+class _DynAttr:
+    def __getattr__(self, n):
+        gc.collect()
+        return n + "_ok"
+
+da = _DynAttr()
+aname = _mk("fld_", "name")
+assert getattr(da, aname) == "fld_name_ok"
+
+# W6c: large list/dict shrink<512 -> write young -> grow>=512
+big = [i for i in range(600)]
+gc.collect()
+del big[10:]
+big[0] = _mk("keep", "_young")
+big.extend([i for i in range(600)])
+for _ in range(3):
+    _ = [str(i) + "pad" for i in range(400)]
+assert big[0] == "keep_young"
+
+# W6c: large-shape Instance with InstanceExt (list subclass payload)
+class _BigListSub(list):
+    pass
+bls = _BigListSub([1, 2])
+for i in range(520):
+    setattr(bls, "a" + str(i), i)
+gc.collect()
+bls.append(_mk("sub_", "young"))
+for _ in range(3):
+    _ = [str(i) + "pad" for i in range(400)]
+assert bls[-1] == "sub_young"
+
+# W1: young instance promoted after runtime C.__del__ = fn
+_del_hits = []
+class _LateDel:
+    pass
+def _make_and_promote():
+    inst = _LateDel()
+    _LateDel.__del__ = lambda self: _del_hits.append(1)
+    return inst
+holder = [_make_and_promote()]
+for _ in range(6):
+    _ = [i for i in range(200)]
+    gc.collect()
+holder.clear()
+gc.collect()
+assert len(_del_hits) == 1
+)PY";
+  CHECK(run_src_in(vm, s1) == 0);
+
+  // W1: C.__del__ = fn during Phase::MajorSweep must not register unswept dead objects
+  const char* s2 = R"PY(
+import gc, sys
+class _SweepDel:
+    pass
+sys._SweepDel = _SweepDel
+dead_trash = [_SweepDel() for _ in range(64)]
+gc.collect()
+dead_trash.clear()
+)PY";
+  CHECK(run_src_in(vm, s2) == 0);
+  vm.gc.heap->start_major(false);
+  int guard_steps = 0;
+  while (vm.gc.heap->phase() != mm::Heap::Phase::MajorSweep && guard_steps < 10000) {
+    vm.gc.heap->major_step(1024);
+    guard_steps++;
+  }
+  CHECK(vm.gc.heap->phase() == mm::Heap::Phase::MajorSweep);
+  const char* s3 = R"PY(
+import gc, sys
+_sweep_hits = []
+sys._SweepDel.__del__ = lambda self: _sweep_hits.append(1)
+gc.collect()
+)PY";
+  CHECK(run_src_in(vm, s3) == 0);
+
+  vm_destroy(vmp);
+  mark("[w1w6] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -7686,6 +7827,7 @@ int main(int argc, char** argv) {
     {"tailcall_generator", test_tailcall_generator},
     {"audit15_parser_syntax", test_audit15_parser_syntax},
     {"audit15_strip_header", test_audit15_strip_and_header},
+    {"w1_w6_audit_fixes", test_w1_w6_audit_fixes},
     {"strtab_grow", test_strtab_grow},
     {"codec_tables", test_codec_tables},
     {"kara", test_bigint_karatsuba},

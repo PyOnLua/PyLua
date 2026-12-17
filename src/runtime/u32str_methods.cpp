@@ -302,9 +302,10 @@ static inline bool u32_islinebreak(uint32_t cp) {
 }
 
 static Value m_u32_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  U32Str* u = as_u32(vm, MSELF, "splitlines");
+  Root<U32Str> pu(vm, as_u32(vm, MSELF, "splitlines"));
   bool keep = MNARG(1) && pyl_truthy(vm, MARG(1));
   Root<List> out(vm, pyl_new_list(vm));
+  U32Str* u = pu.get();
   uint32_t n = u->len, start = 0;
   bool any = false;  // 当前行缓冲非空（str 版判 sb.len——末尾无内容不产空行）
   for (uint32_t i = 0; i < n; i++) {
@@ -314,6 +315,7 @@ static Value m_u32_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict
       if (c == '\r' && next < n && u->data[next] == '\n') next++;
       uint32_t line_end = keep ? next : i;
       list_push(vm, out, v_ptrv(pyl_new_u32str(vm, u->data + start, line_end - start)));
+      u = pu.get();
       start = next;
       any = false;
       i = next - 1;  // for 的 i++ 后落到 next
@@ -327,7 +329,7 @@ static Value m_u32_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict
 static Value m_u32_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
   MNEED(1, "join");
   (void)nargs;
-  U32Str* u = as_u32(vm, MSELF, "join");
+  Root<U32Str> pu(vm, as_u32(vm, MSELF, "join"));
   IterGuard ig(vm, MARG(1));  // L3：迭代器+元素双根（__str__ 重入/元素转换分配窗）
   Root<List> parts(vm, pyl_new_list(vm));  // 元素归一产物入根（跨后续迭代分配存活）
   uint64_t total = 0;
@@ -345,12 +347,14 @@ static Value m_u32_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
       piece = v_ptrv(t);
     }
     uint32_t pn = ((U32Str*)v_ptr(piece))->len;
+    U32Str* u = pu.get();
     if (!first && u->len) total += u->len;  // 分隔符
     first = false;
     total += pn;
     list_push(vm, parts, piece);  // piece 立即入根（list_push 扩容窗内自钉值操作数）
   }
   U32Str* out = pyl_u32str_alloc(vm, total);
+  U32Str* u = pu.get();
   uint32_t w = 0;
   for (uint32_t i = 0; i < parts->size; i++) {
     U32Str* piece = (U32Str*)v_ptr(parts->items[i]);

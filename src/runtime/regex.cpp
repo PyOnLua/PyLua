@@ -2148,7 +2148,15 @@ static Value re_sub_common(VM& vm, uint32_t args_base, int nargs, Handle<Dict> k
     s.pin(v_ptrv(snap));
     sv = SubjV{(const char*)snap->data, snap->len, sv.is_b};
   }
+  // W6b：短 Str/Bytes 可在 make_match / pyl_call(repl) 期间被 minor GC 搬移；拷贝为稳定缓冲。
+  std::string subj_buf(sv.p ? sv.p : "", sv.n);
+  sv.p = subj_buf.data();
   SubjV rv = fn_repl ? SubjV{nullptr, 0, sv.is_b} : subj_view(vm, repl, "repl");
+  std::string repl_buf;
+  if (!fn_repl) {
+    repl_buf.assign(rv.p ? rv.p : "", rv.n);
+    rv.p = repl_buf.data();
+  }
   // count 在位置 3 或关键字；flags 在位置 4（模块级 pattern, repl, string, count, flags）
   StrBuf sb;
   sb.init();

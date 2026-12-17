@@ -479,7 +479,7 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
   MNEED(1, "join");
   if (nargs != 2) pyl_error(vm, EXC_TYPE, "join() takes exactly one argument (%d given)", nargs - 1);
   str_no_kw(vm, kw, "join");
-  Str* s = as_str(vm, MSELF, "join");
+  Root<Str> ps(vm, as_str(vm, MSELF, "join"));
   IterGuard ig(vm, MARG(1));  // L3：迭代器+元素双根
   Root<List> parts(vm, pyl_new_list(vm));
   uint64_t total = 0;
@@ -496,6 +496,7 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
                 parts->size, pyl_type_name(vm, out));
     Str* piece = pyl_strvalue(vm, out);
     list_push(vm, parts, v_ptrv(piece));
+    Str* s = ps.get();
     if (!first && s->len) total += s->len;
     first = false;
     total += piece->len;
@@ -505,6 +506,7 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
   sb.init();
   SbGuard sbg(vm, sb);
   sb.need(vm, (uint32_t)total);  // 单次预置——后续 put 均为纯拷贝
+  Str* s = ps.get();
   for (uint32_t i = 0; i < parts->size; i++) {
     Str* piece = (Str*)v_ptr(parts->items[i]);
     if (i && s->len) sb.put(vm, s->data, s->len);
@@ -526,9 +528,10 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict
       pyl_error(vm, EXC_TYPE, "splitlines() got multiple values for argument 'keepends'");
     keepv = kv;
   }
-  Str* s = as_str(vm, MSELF, "splitlines");
+  Root<Str> ps(vm, as_str(vm, MSELF, "splitlines"));
   bool keep = keepv != VAL_UNDEF && pyl_truthy(vm, keepv);
   Root<List> out(vm, pyl_new_list(vm));
+  Str* s = ps.get();
   uint32_t start = 0, i = 0;
   while (i < s->len) {
     uint32_t adv = 1;
@@ -551,6 +554,7 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict
     } else {
       list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + start, end - start, false)));
     }
+    s = ps.get();
     start = next;
     i = next;
   }
@@ -1120,12 +1124,13 @@ static Value m_str_count(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw)
 // _vformat 的 recursion_depth 同型；depth>=2 时再出现替换字段即报错）。
 static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Handle<Dict> kw,
                             int* auto_idx, int depth) {
+  Root<Str> ps(vm, s);
   Root<Value> pkw(vm, kw.value());
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);
   uint32_t i = 0;
-  while (i < s->len) {
+  while (i < (s = ps.get())->len) {
     if (s->data[i] == '{') {
       if (i + 1 < s->len && s->data[i + 1] == '{') { sb.putc1(vm, '{'); i += 2; continue; }
       if (depth >= 2) pyl_error(vm, EXC_VALUE, "Max string recursion exceeded");
@@ -1425,8 +1430,12 @@ static Value m_list_sort(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw)
       reverse = pyl_truthy(vm, v);
     if (dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "key"), &v)) keyf = v;
     for (uint32_t i = 0; i < kw->esize; i++) {
-      Dict* kwc = kw.raw(NoGCGuard(vm));
-      Value kk = kwc->entries[i].k;
+      Value kk;
+      {
+        NoGCGuard ng(vm);
+        Dict* kwc = kw.raw(ng);
+        kk = kwc->entries[i].k;
+      }
       if (kk == VAL_UNDEF) continue;
       if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "keywords must be strings");
@@ -1742,9 +1751,14 @@ static Value m_dict_update(VM& vm, uint32_t args_base, int nargs, Handle<Dict> k
   // 关键字实参：与上面映射分支同款防重入（dict_set 跑键 __hash__/__eq__ 期间用户代码可改写 kw——逐条按位拷出钉住；遍历一律 esize）
   if (kw) {
     for (uint32_t i = 0; i < kw->esize; i++) {
-      Dict* kwc = kw.raw(NoGCGuard(vm));
-      if (kwc->entries[i].k == VAL_UNDEF) continue;
-      Value k = kwc->entries[i].k, v = kwc->entries[i].v;
+      Value k, v;
+      {
+        NoGCGuard ng(vm);
+        Dict* kwc = kw.raw(ng);
+        k = kwc->entries[i].k;
+        v = kwc->entries[i].v;
+      }
+      if (k == VAL_UNDEF) continue;
       Root<Value> pk(vm, k);
       Root<Value> pv(vm, v);
       dict_set(vm, ::pyl::root_arg(vm, D()), k, v);

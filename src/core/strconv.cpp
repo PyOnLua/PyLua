@@ -642,7 +642,9 @@ Str* str_percent_format(VM& vm, Str* fmt, Value rhs) {
     Value mv = pin.get();
     *out = pyl_getitem(vm, mv, kv);
   };
-  for (uint32_t i = 0; i < fmt->len; i++) {
+  for (uint32_t i = 0; ; i++) {
+    fmt = (Str*)v_ptr(pfmt.get());  // W6b：每轮从根槽重取（pyl_strvalue/repr/getitem 可触发搬迁）
+    if (i >= fmt->len) break;
     char c = fmt->data[i];
     if (c != '%') { sb.putc1(vm, c); continue; }
     i++;
