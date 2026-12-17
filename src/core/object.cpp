@@ -600,15 +600,13 @@ Set* pyl_new_set(VM& vm, bool frozen) {
   return pyl_new_set_tmp(vm, frozen);
 }
 bool set_add(VM& vm, Handle<Set> hs, Value v) {
-  Rooted<Set*> s(vm, hs.value());
-  if (s->frozen)
+  if (hs->frozen)
     pyl_error(vm, EXC_ATTRIBUTE, "'frozenset' object has no attribute 'add'");
-  return dict_add_if_absent(vm, ::pyl::root_arg(vm, s->items), v, VAL_NONE);
+  return dict_add_if_absent(vm, ::pyl::root_arg(vm, hs->items), v, VAL_NONE);
 }
 bool set_has(VM& vm, Handle<Set> hs, Value v) {
-  Rooted<Set*> s(vm, hs.value());
   Value out;
-  return dict_get(vm, ::pyl::root_arg(vm, s->items), v, &out);
+  return dict_get(vm, ::pyl::root_arg(vm, hs->items), v, &out);
 }
 File* pyl_new_file(VM& vm, FILE* fp, bool writable, bool binary, Str* enc, Str* errs,
                    Str* name, Str* mode_s) {
@@ -1589,17 +1587,18 @@ static void dict_rehash(VM& vm, Dict* d, uint32_t new_ecap) {
 // 预置容量（P0-4：dict/set 字面量已知元素数）：一次分配 entries+index，后续插入不再触发 rehash。
 // n 只做上界提示；实际容量按倍增对齐。不跑用户代码（空表/既有条目哈希要么走备注区要么纯哈希）。
 void dict_reserve(VM& vm, Handle<Dict> hd, uint32_t n) {
-  Rooted<Dict*> d(vm, hd.value());
+  Dict* d = hd.operator->();
   if (n <= d->ecap) return;
   if (n > DICT_MAX_ECAP) pyl_error(vm, EXC_MEMORY, "dict too large");
-  uint32_t cap = d->ecap ? d->ecap : 8;
+  uint32_t cap = d->ecap ? d->ecap : DICT_INLINE_ECAP;
   while (cap < n && cap < DICT_MAX_ECAP) cap *= 2;
   if (cap < n) cap = n;
   dict_rehash(vm, d, cap);
 }
 
 void dict_clear(VM& vm, Handle<Dict> hd) {
-  Rooted<Dict*> d(vm, hd.value());
+  NoGCGuard ng(vm);
+  Dict* d = hd.raw(ng);
   const bool e_inline = d->entries && dict_entries_inline(d);
   const bool i_inline = d->index && dict_index_inline(d);
   const size_t eb = (d->entries && !e_inline) ? dict_entries_bytes(d->ecap, d->generic != 0) : 0;
@@ -1974,7 +1973,8 @@ static inline bool dict_key_plain(Value k) {
 }
 
 static bool dict_get_plain(VM& vm, Handle<Dict> hd, Value k, Value* out, bool* applied) {
-  Rooted<Dict*> d(vm, hd.value());
+  NoGCGuard ng(vm);
+  Dict* d = hd.raw(ng);
   if (d->elive == 0 || d->icap == 0) { *applied = true; return false; }
   uint64_t h = pyl_hash(vm, k);  // 可抛 TypeError（不可哈希），与慢路径同口径
   uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
@@ -1994,7 +1994,8 @@ static bool dict_get_plain(VM& vm, Handle<Dict> hd, Value k, Value* out, bool* a
 
 // 插入或覆盖；overwrite=false 时命中不动值（dict_add_if_absent 语义）。返回 true=新插入。
 static bool dict_upsert_plain(VM& vm, Handle<Dict> hd, Value k, Value v, bool overwrite, bool* applied) {
-  Rooted<Dict*> d(vm, hd.value());
+  NoGCGuard ng(vm);
+  Dict* d = hd.raw(ng);
   if (d->ecap == 0) dict_rehash(vm, d, DICT_INLINE_ECAP);
   dict_guard_tombs(vm, d);
   uint64_t h = pyl_hash(vm, k);
@@ -2011,7 +2012,7 @@ static bool dict_upsert_plain(VM& vm, Handle<Dict> hd, Value k, Value v, bool ov
       if (overwrite) {
         d->entries[ei].v = v;
         d->version++;
-        gc_barrier(vm, (GCObject*)d.get(), v);
+        gc_barrier(vm, (GCObject*)d, v);
       }
       *applied = true;
       return false;
@@ -2029,14 +2030,15 @@ static bool dict_upsert_plain(VM& vm, Handle<Dict> hd, Value k, Value v, bool ov
   d->key_bloom |= dict_key_bloom_bit((uint32_t)h);
   d->gen++;
   d->version++;
-  gc_barrier(vm, (GCObject*)d.get(), k);
-  gc_barrier(vm, (GCObject*)d.get(), v);
+  gc_barrier(vm, (GCObject*)d, k);
+  gc_barrier(vm, (GCObject*)d, v);
   *applied = true;
   return true;
 }
 
 static int32_t dict_find_index_plain(VM& vm, Handle<Dict> hd, Value k, bool* applied) {
-  Rooted<Dict*> d(vm, hd.value());
+  NoGCGuard ng(vm);
+  Dict* d = hd.raw(ng);
   if (d->elive == 0 || d->icap == 0) { *applied = true; return -1; }
   uint64_t h = pyl_hash(vm, k);
   uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
@@ -2055,7 +2057,8 @@ static int32_t dict_find_index_plain(VM& vm, Handle<Dict> hd, Value k, bool* app
 }
 
 static bool dict_del_plain(VM& vm, Handle<Dict> hd, Value k, bool* applied) {
-  Rooted<Dict*> d(vm, hd.value());
+  NoGCGuard ng(vm);
+  Dict* d = hd.raw(ng);
   if (d->elive == 0 || d->icap == 0) { *applied = true; return false; }
   uint64_t h = pyl_hash(vm, k);
   uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
@@ -2084,63 +2087,58 @@ static bool dict_del_plain(VM& vm, Handle<Dict> hd, Value k, bool* applied) {
 
 // 公共入口：非 generic 表 + 非重入键走快路径；字符串键直接走专用变体。
 bool dict_get(VM& vm, Handle<Dict> hd, Value k, Value* out) {
-  Rooted<Dict*> d(vm, hd.value());
-  if (!d->generic) {
+  if (!hd->generic) {
     if (v_is_ptr(k) && v_ptr(k)->tt == T_STR)
-      return dict_get_str(vm, ::pyl::root_arg(vm, d), (Str*)v_ptr(k), out);
+      return dict_get_str(vm, hd, (Str*)v_ptr(k), out);
     if (dict_key_plain(k)) {
       bool applied = false;
-      bool r = dict_get_plain(vm, ::pyl::root_arg(vm, d), k, out, &applied);
+      bool r = dict_get_plain(vm, hd, k, out, &applied);
       if (applied) return r;
     }
   }
-  return dict_get_slow(vm, ::pyl::root_arg(vm, d), k, out);
+  return dict_get_slow(vm, hd, k, out);
 }
 bool dict_add_if_absent(VM& vm, Handle<Dict> hd, Value k, Value v) {
-  Rooted<Dict*> d(vm, hd.value());
-  if (!d->generic && dict_key_plain(k)) {
+  if (!hd->generic && dict_key_plain(k)) {
     bool applied = false;
-    bool inserted = dict_upsert_plain(vm, ::pyl::root_arg(vm, d), k, v, false, &applied);
+    bool inserted = dict_upsert_plain(vm, hd, k, v, false, &applied);
     if (applied) return inserted;
   }
-  return dict_add_if_absent_slow(vm, ::pyl::root_arg(vm, d), k, v);
+  return dict_add_if_absent_slow(vm, hd, k, v);
 }
 void dict_set(VM& vm, Handle<Dict> hd, Value k, Value v) {
-  Rooted<Dict*> d(vm, hd.value());
-  if (!d->generic) {
-    if (v_is_ptr(k) && v_ptr(k)->tt == T_STR) { dict_set_str(vm, ::pyl::root_arg(vm, d), (Str*)v_ptr(k), v); return; }
+  if (!hd->generic) {
+    if (v_is_ptr(k) && v_ptr(k)->tt == T_STR) { dict_set_str(vm, hd, (Str*)v_ptr(k), v); return; }
     if (dict_key_plain(k)) {
       bool applied = false;
-      dict_upsert_plain(vm, ::pyl::root_arg(vm, d), k, v, true, &applied);
+      dict_upsert_plain(vm, hd, k, v, true, &applied);
       if (applied) return;
     }
   }
-  dict_set_slow(vm, ::pyl::root_arg(vm, d), k, v);
+  dict_set_slow(vm, hd, k, v);
 }
 int32_t dict_find_index(VM& vm, Handle<Dict> hd, Value k) {
-  Rooted<Dict*> d(vm, hd.value());
-  if (!d->generic) {
+  if (!hd->generic) {
     if (v_is_ptr(k) && v_ptr(k)->tt == T_STR)
-      return dict_find_index_str(vm, ::pyl::root_arg(vm, d), (Str*)v_ptr(k));
+      return dict_find_index_str(vm, hd, (Str*)v_ptr(k));
     if (dict_key_plain(k)) {
       bool applied = false;
-      int32_t ei = dict_find_index_plain(vm, ::pyl::root_arg(vm, d), k, &applied);
+      int32_t ei = dict_find_index_plain(vm, hd, k, &applied);
       if (applied) return ei;
     }
   }
-  return dict_find_index_slow(vm, ::pyl::root_arg(vm, d), k);
+  return dict_find_index_slow(vm, hd, k);
 }
 bool dict_del(VM& vm, Handle<Dict> hd, Value k) {
-  Rooted<Dict*> d(vm, hd.value());
-  if (!d->generic) {
-    if (v_is_ptr(k) && v_ptr(k)->tt == T_STR) return dict_del_str(vm, ::pyl::root_arg(vm, d), (Str*)v_ptr(k));
+  if (!hd->generic) {
+    if (v_is_ptr(k) && v_ptr(k)->tt == T_STR) return dict_del_str(vm, hd, (Str*)v_ptr(k));
     if (dict_key_plain(k)) {
       bool applied = false;
-      bool r = dict_del_plain(vm, ::pyl::root_arg(vm, d), k, &applied);
+      bool r = dict_del_plain(vm, hd, k, &applied);
       if (applied) return r;
     }
   }
-  return dict_del_slow(vm, ::pyl::root_arg(vm, d), k);
+  return dict_del_slow(vm, hd, k);
 }
 
 // ---- 字符串键专用变体 ----
@@ -2166,8 +2164,9 @@ static int32_t dict_probe_str(VM& vm, Dict* d, Str* k, uint32_t* slot) {
   return -1;
 }
 bool dict_get_str(VM& vm, Handle<Dict> hd, Str* k, Value* out) {
-  Rooted<Dict*> d(vm, hd.value());
-  if (d->generic) return dict_get(vm, ::pyl::root_arg(vm, d), v_ptrv(k), out);
+  if (hd->generic) return dict_get(vm, hd, v_ptrv(k), out);
+  NoGCGuard ng(vm);
+  Dict* d = hd.raw(ng);
   uint32_t slot;
   int32_t ei = dict_probe_str(vm, d, k, &slot);
   if (ei < 0) return false;
@@ -2177,7 +2176,8 @@ bool dict_get_str(VM& vm, Handle<Dict> hd, Str* k, Value* out) {
 // VM 内部元数据/属性读：即使表因用户塞入非 str 键而置 generic，也只按 str 键探测，
 // 不走 dict_get_slow 的 __hash__/__eq__。异常 __context__/__traceback__ 等路径必须用它。
 bool dict_get_str_internal(VM& vm, Handle<Dict> hd, Str* k, Value* out) {
-  Rooted<Dict*> d(vm, hd.value());
+  NoGCGuard ng(vm);
+  Dict* d = hd.raw(ng);
   uint32_t slot;
   int32_t ei = dict_probe_str(vm, d, k, &slot);
   if (ei < 0) return false;
@@ -2233,21 +2233,23 @@ static bool dict_probe_str_parts(Dict* d, const char* a, uint32_t an, bool has_s
 }
 bool dict_get_str_join_view(VM& vm, Handle<Dict> hd, const char* a, uint32_t an, char sep,
                             const char* b, uint32_t bn, Value* out) {
-  Rooted<Dict*> d(vm, hd.value());
-  return dict_probe_str_parts(d, a, an, true, sep, b, bn, out);
+  NoGCGuard ng(vm);
+  return dict_probe_str_parts(hd.raw(ng), a, an, true, sep, b, bn, out);
 }
 bool dict_get_str_view(VM& vm, Handle<Dict> hd, const char* p, uint32_t n, Value* out) {
-  Rooted<Dict*> d(vm, hd.value());
-  return dict_probe_str_parts(d, p, n, false, 0, nullptr, 0, out);
+  NoGCGuard ng(vm);
+  return dict_probe_str_parts(hd.raw(ng), p, n, false, 0, nullptr, 0, out);
 }
 int32_t dict_find_index_str(VM& vm, Handle<Dict> hd, Str* k) {
-  Rooted<Dict*> d(vm, hd.value());
-  if (d->generic) return dict_find_index(vm, ::pyl::root_arg(vm, d), v_ptrv(k));
+  if (hd->generic) return dict_find_index(vm, hd, v_ptrv(k));
+  NoGCGuard ng(vm);
+  Dict* d = hd.raw(ng);
   uint32_t slot;
   return dict_probe_str(vm, d, k, &slot);
 }
 static void dict_set_str_impl(VM& vm, Handle<Dict> hd, Str* k, Value v) {
-  Rooted<Dict*> d(vm, hd.value());
+  NoGCGuard ng(vm);
+  Dict* d = hd.raw(ng);
   if (d->ecap == 0) dict_rehash(vm, d, DICT_INLINE_ECAP);
   dict_guard_tombs(vm, d);  // 本路径落位可复用墓碑、不靠条目数组满来重建——守护尤须在探测之前
   uint32_t slot;
@@ -2256,7 +2258,7 @@ static void dict_set_str_impl(VM& vm, Handle<Dict> hd, Str* k, Value v) {
   if (ei >= 0) {
     d->entries[ei].v = v;
     d->version++;  // 内容变更：IC 失效
-    gc_barrier(vm, (GCObject*)d.get(), v);
+    gc_barrier(vm, (GCObject*)d, v);
     return;
   }
   if (d->esize == d->ecap) dict_rehash(vm, d, d->ecap * 2);
@@ -2271,23 +2273,22 @@ static void dict_set_str_impl(VM& vm, Handle<Dict> hd, Str* k, Value v) {
   d->key_bloom |= dict_key_bloom_bit(str_hash_lazy(k));
   d->gen++;    // 新键 = 尺寸变化：进行中的迭代器失效（Python RuntimeError 语义）
   d->version++;
-  gc_barrier(vm, (GCObject*)d.get(), kv);
-  gc_barrier(vm, (GCObject*)d.get(), v);
+  gc_barrier(vm, (GCObject*)d, kv);
+  gc_barrier(vm, (GCObject*)d, v);
 }
 void dict_set_str(VM& vm, Handle<Dict> hd, Str* k, Value v) {
-  Rooted<Dict*> d(vm, hd.value());
-  if (d->generic) { dict_set(vm, ::pyl::root_arg(vm, d), v_ptrv(k), v); return; }
-  dict_set_str_impl(vm, ::pyl::root_arg(vm, d), k, v);
+  if (hd->generic) { dict_set(vm, hd, v_ptrv(k), v); return; }
+  dict_set_str_impl(vm, hd, k, v);
 }
 // 内部 str 键写：generic 表也只走字符串探测/落位，不调用用户 __hash__/__eq__。
 // 仅用于 VM 自有的内部属性（异常 __context__/__traceback__、类元数据等）。
 void dict_set_str_internal(VM& vm, Handle<Dict> hd, Str* k, Value v) {
-  Rooted<Dict*> d(vm, hd.value());
-  dict_set_str_impl(vm, ::pyl::root_arg(vm, d), k, v);
+  dict_set_str_impl(vm, hd, k, v);
 }
 bool dict_del_str(VM& vm, Handle<Dict> hd, Str* k) {
-  Rooted<Dict*> d(vm, hd.value());
-  if (d->generic) return dict_del(vm, ::pyl::root_arg(vm, d), v_ptrv(k));
+  if (hd->generic) return dict_del(vm, hd, v_ptrv(k));
+  NoGCGuard ng(vm);
+  Dict* d = hd.raw(ng);
   uint32_t slot = 0;
   int32_t ei = dict_probe_str(vm, d, k, &slot);
   if (ei < 0) return false;
@@ -2303,9 +2304,10 @@ bool dict_del_str(VM& vm, Handle<Dict> hd, Str* k) {
 // 分配，OOM 异常会打断 sweep。墓碑按正常语义保留，后续插入/删除的守护会整理。
 // 键恒为 int（Python 侧 int48 立即数）时哈希是纯计算，无用户代码、无分配。
 bool dict_del_int_no_rehash(VM& vm, Handle<Dict> hd, int64_t k) {
-  Rooted<Dict*> d(vm, hd.value());
   Value kv = pyl_int(vm, k);
-  if (d->generic || d->icap == 0 || d->elive == 0) return dict_del(vm, ::pyl::root_arg(vm, d), kv);
+  if (hd->generic || hd->icap == 0 || hd->elive == 0) return dict_del(vm, hd, kv);
+  NoGCGuard ng(vm);
+  Dict* d = hd.raw(ng);
   uint64_t h = hash_plain(vm, kv);
   uint32_t mask = d->icap - 1, j = (uint32_t)h & mask;
   for (uint32_t n = 0; n < d->icap; n++, j = (j + 1) & mask) {
@@ -2315,7 +2317,7 @@ bool dict_del_int_no_rehash(VM& vm, Handle<Dict> hd, int64_t k) {
     uint32_t ei = s - 1;
     Value ek = d->entries[ei].k;
     if (ek == VAL_UNDEF) continue;
-    if (!dict_key_plain(ek)) return dict_del(vm, ::pyl::root_arg(vm, d), kv);  // 罕见：保守走原路径
+    if (!dict_key_plain(ek)) return dict_del(vm, hd, kv);  // 罕见：保守走原路径
     if (pyl_eq(vm, ek, kv)) {
       d->entries[ei].k = VAL_UNDEF;
       d->index[j] = DICT_TOMB;

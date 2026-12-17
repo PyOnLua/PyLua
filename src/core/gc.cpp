@@ -226,7 +226,7 @@ static void gc_uid_clear(VM& vm) {
   g.uids_n = 0;
   g.uids_tomb = 0;
 }
-// 只读身份查询：不分配、不重入、不登记（C++ 回滚/清理析构等 pyl_cxx_unwind 路径专用）。
+// 只读身份查询：不分配、不重入、不登记（C++ 回滚/清理析构等异常展开路径专用）。
 // 未登记返回 0。调用方须自行区分"0 = 无身份"与真实 uid。
 uint64_t gc_obj_uid_peek(VM& vm, GCObject* o) {
   GC& g = vm.gc;

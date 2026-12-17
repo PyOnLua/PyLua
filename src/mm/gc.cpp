@@ -151,16 +151,8 @@ void Heap::register_old_weak(GCObject* obj) noexcept {
 }
 
 void Heap::note_old_object_freed(GCObject* obj) noexcept {
-  if (!obj || old_weak_.empty()) return;
-  const TypeDescriptor& td = type_of(obj->tt);
-  if (!(td.flags & kTypeWeak)) return;
-  for (size_t i = 0; i < old_weak_.size(); ++i) {
-    if (old_weak_[i] == obj) {
-      old_weak_[i] = old_weak_.back();
-      old_weak_.pop_back();
-      return;
-    }
-  }
+  // 死老年代弱引用已在 atomic_finish() 进入 begin_sweep() 前按 O(N) 批量压缩摘除。
+  (void)obj;
 }
 
 GCObject* Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
@@ -815,7 +807,7 @@ void Heap::write_barrier_value(GCObject* holder, Value value) {
 
   // 分代：老 holder 写入年轻 child → 记忆集。
   if (!holder || !hb_is_old(holder)) return;
-  if (!young_.owns(child)) return;
+  if (hb_is_old(child)) return;
   if (holder->marked & OBJ_REMEMBERED) return;
   holder->marked |= OBJ_REMEMBERED;
   push_or_abort(remembered_, holder);
@@ -914,7 +906,9 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
 
   // 3) 老年代弱引用对象：minor 不标记 OLD 子图，但其弱槽必须每轮重新登记。
   //    独立 old_weak_ 集合维护（出生即老/晋升/复活登记，清扫释放摘除）——避免 O(old) 扫描。
-  for (GCObject* o : old_weak_) {
+  //    下标遍历：trace_object 若触发疏散并 push_back(dst) 到 old_weak_，不发生迭代器失效。
+  for (size_t i = 0; i < old_weak_.size(); ++i) {
+    GCObject* o = old_weak_[i];
     const TypeDescriptor& td = type_of(o->tt);
     if ((td.flags & kTypeWeak) && td.traverse) trace_object(o);
   }
@@ -1031,6 +1025,15 @@ void Heap::atomic_finish() {
 
   // 老年代清扫前同样给引擎一次处理死亡对象副作用的窗口（MemView exports 等）。
   if (hooks_.before_sweep) hooks_.before_sweep(hooks_.user, true);
+  // O(N) 压缩 old_weak_：在 begin_sweep 前摘除本轮未标记的死弱引用。
+  if (!old_weak_.empty()) {
+    size_t wkeep = 0;
+    for (size_t i = 0; i < old_weak_.size(); ++i) {
+      GCObject* wo = old_weak_[i];
+      if (wo && is_marked_major(wo)) old_weak_[wkeep++] = wo;
+    }
+    old_weak_.resize(wkeep);
+  }
   // 原子收尾完成后进入可续扫：head_ 摘到待扫链，新分配只进 head_。
   old_.begin_sweep();
   phase_ = Phase::MajorSweep;

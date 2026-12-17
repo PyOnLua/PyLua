@@ -1971,7 +1971,7 @@ static Value json_from_yy(VM& vm, yyjson_val* node) {
 
 // PyLua 值 → yyjson mut 树（全部经拷贝构造：strncpy/rawncpy——doc 为 C 内存，GC 不可见，不得零拷贝引用 GC Str；strvalue/迭代可重入脚本 → 每层 pin）v0.11 dumps 三档：ctx.default= 钩子（不可序列化类型接管）/ 循环引用检测（list/dict，替代静默 null——tuple 不可变不作环根，同 serialize 口径）/ sort_keys。
 struct JCtx {
-  Value deflt = VAL_NONE;             // default= 钩子（T_FUNCTION/T_NATIVE）
+  Value* deflt = nullptr;             // default= 钩子（指向调用帧上的 LocalPin 局部槽）
   bool has_default = false;
   bool sort_keys = false;
   bool allow_nan = true;              // CPython：默认输出 NaN/Infinity；False 则 ValueError
@@ -2142,7 +2142,7 @@ static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int dept
         }
       }
       if (ctx.has_default) {
-        Value dv = pyl_call(vm, ctx.deflt, &v, 1);
+        Value dv = pyl_call(vm, *ctx.deflt, &v, 1);
         scope.pin(dv);
         // 钩子产物不再过钩子（CPython 语义——防自返回死循环）；仍不可序列化则 TypeError
         ctx.has_default = false;
@@ -2333,10 +2333,11 @@ static yyjson_mut_val* json_to_yy_iter(VM& vm, yyjson_mut_doc* doc, Value root, 
 // dumps(obj, *, default=None, indent=None, ensure_ascii=True, sort_keys=False) v0.11 三档
 static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   NA1();
+  Value deflt_val = VAL_NONE;
+  // default 回调由 LocalPin 挂局部简单变量保活，JCtx::deflt 指向该栈槽（满足 pin_check 纪律）。
+  LocalPin lp_deflt(vm, deflt_val);
   JCtx ctx;
-  // default 回调存在 JCtx 结构里：pdef 只保活、不更新这份副本。T_FUNCTION/T_BOUND 可搬，
-  // 钩子调用后 ctx.deflt 会陈旧——用 LocalPin 挂地址，GC 就地写回（同 pyl.h LocalPin 口径）。
-  LocalPin lp_deflt(vm, ctx.deflt);
+  ctx.deflt = &deflt_val;
   PinGuard pdef(vm, VAL_NONE);  // default 回调跨 抛错窗保活；槽在 entry_top 之下，落点必重抛时析构跳过即无残留（自愈）
   PinGuard psep_item(vm, VAL_NONE), psep_key(vm, VAL_NONE);
   yyjson_write_flag wflg = 0;
@@ -2382,7 +2383,7 @@ static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         }
       }
       if (!ok) pyl_error(vm, EXC_TYPE, "default must be callable");
-      ctx.deflt = v;
+      deflt_val = v;
       ctx.has_default = true;
       pdef.rebind(v);
     }

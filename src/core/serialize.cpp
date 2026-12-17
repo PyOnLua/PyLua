@@ -189,7 +189,7 @@ struct SerEnc {
   ~SerEnc() { sb.free_buf(vm); }
 
   [[noreturn]] void fail_type(const char* t) {
-    // 【审计 P1 2026-11-22】freeze/缓冲清理统一交入口 catch 落地（pyl_sb_cleanup + freeze--）：此处散点解冻与落地并存会双重递减
+    // 【审计 P1 2026-11-22】freeze/缓冲清理统一交入口 catch/RAII 落地（SbGuard + freeze--）：此处散点解冻与落地并存会双重递减
     pyl_error(vm, EXC_TYPE, "cannot serialize %s", t);
   }
   void put_uleb(uint64_t x) {

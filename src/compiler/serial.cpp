@@ -188,6 +188,7 @@ static void ser_proto(Writer& w, Proto* p, bool strip) {
     else if (cop == OP_SUB_FF) ci = (Instruction)((ci & ~0x7Fu) | OP_SUB);
     else if (cop == OP_MUL_FF) ci = (Instruction)((ci & ~0x7Fu) | OP_MUL);
     else if (cop == OP_GETTABLE_LIST_I) ci = (Instruction)((ci & ~0x7Fu) | OP_GETTABLE);
+    else if (cop == OP_SETTABLE_LIST_I) ci = (Instruction)((ci & ~0x7Fu) | OP_SETTABLE);
     w.w32(ci);
   }
   for (uint32_t i = 0; i < p->ncode; i++) w.w32(strip ? 0 : p->lines[i]);
@@ -649,7 +650,7 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   // VM 运行时只校验 LOADK/CLOSURE/属性名；upvalue 与跳转目标缺失校验会让畸形 .plc 越界。
   for (uint32_t i = 0; i < ncode; i++) {
     Instruction inst = code_at(i);
-    if (i_op(inst) >= OP_COUNT) return nullptr;
+    if (i_op(inst) >= OP_ADD_II) return nullptr;  // 禁止 .plc 注入运行时 quickened 特化指令
     // 寄存器域：任何指令触及的最高寄存器必须落在帧内（畸形 .plc 的 A/B/C 可指向帧外，
     // VM 不做逐指令寄存器校验——越界写会污染相邻帧）。
     if (pyl_inst_reg_hi(inst) > (int)maxstack) return nullptr;

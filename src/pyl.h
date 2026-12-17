@@ -97,6 +97,7 @@ enum Op : uint8_t {
   // 扩展 quickening：浮点算术特化 + list[int] 下标直取（同样运行时自改写、不序列化）
   OP_ADD_FF, OP_SUB_FF, OP_MUL_FF,
   OP_GETTABLE_LIST_I,
+  OP_SETTABLE_LIST_I,
   OP_COUNT
 };
 
@@ -1065,7 +1066,8 @@ inline bool gc_is_young_object(VM& vm, GCObject* o) {
   return vm.gc.heap && vm.gc.heap->is_young(o);
 }
 inline void gc_barrier(VM& vm, GCObject* holder, Value v) {        // 容器写入屏障（内联快判）
-  if (!v_is_ptr(v) || !vm.gc.heap) return;
+  if (!v_is_ptr(v) || !holder || !vm.gc.heap) return;
+  if (!(holder->marked & mm::OBJ_OLD) && !vm.gc.heap->major_active()) return;
   vm.gc.heap->write_barrier_value(holder, v);
 }
 // payload 字节记账（P0-2）：分配/释放点成对调用；释放按已知块大小扣减，负值夹到 0（防漂移下溢）。
@@ -2264,7 +2266,10 @@ class Root {
   void set(Value v) {
     if (idx_ == 0xFFFFFFFFu) {
       if (v == VAL_NONE) return;
-      if (vm_) idx_ = gc_pin(*vm_, v);
+      if (vm_) {
+        co_ = vm_->co;
+        idx_ = gc_pin(*vm_, v);
+      }
     } else {
       co_->roots[idx_] = v;
     }
@@ -2292,8 +2297,7 @@ class Handle {
  public:
   Handle() : co_(nullptr), idx_(0xFFFFFFFFu) {}
   Handle(const Root<T>& r) : co_(r.co_), idx_(r.idx_) {}
-  template <class U>
-  Handle(const Rooted<U*>& r) : co_(r.co), idx_(r.slot) {}
+  Handle(const Rooted<T*>& r) : co_(r.co), idx_(r.slot) {}
   Handle(const Handle&) = default;
   Handle& operator=(const Handle&) = default;
 

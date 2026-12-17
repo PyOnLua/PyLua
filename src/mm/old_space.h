@@ -75,7 +75,7 @@ class OldSpace {
   void finish_sweep();
 
   [[nodiscard]] size_t bytes() const noexcept { return bytes_; }
-  [[nodiscard]] bool empty() const noexcept { return bytes_ == 0 && pages_.empty(); }
+  [[nodiscard]] bool empty() const noexcept { return bytes_ == 0 && !sweeping_; }
 
   using ObjectFn = void (*)(void* ctx, GCObject* obj);
   // 遍历全部老对象（存活已分配槽位；不保证顺序）。
@@ -170,6 +170,7 @@ class OldSpace {
   size_t page_map_used_ = 0;
   size_t page_map_tomb_ = 0;
   OldPage* class_free_head_[kOldNumClasses]{};  // 每 class 有空闲槽的页链头
+  OldPage* free_page_head_ = nullptr;           // 完全空闲的小页链（可跨 size-class 复用）
   uint32_t cur_arena_ = 0;
   size_t bytes_ = 0;
   size_t sweep_page_idx_ = 0;

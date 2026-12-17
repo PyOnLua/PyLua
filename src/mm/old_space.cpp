@@ -173,6 +173,21 @@ void OldSpace::unlink_free_list(OldPage* pg) {
 // ===========================================================================
 OldSpace::OldPage* OldSpace::alloc_small_page(uint32_t cid) {
   if (!alloc_ || !alloc_->valid()) return nullptr;
+  if (free_page_head_) {
+    OldPage* pg = free_page_head_;
+    free_page_head_ = pg->next_free;
+    pg->next_free = nullptr;
+    pg->obj_size = kClassSizes[cid];
+    pg->obj_count = pg->capacity / pg->obj_size;
+    pg->alloc_cursor = 0;
+    pg->free_head = static_cast<uint32_t>(kFreeNone);
+    pg->live_count = 0;
+    pg->class_id = static_cast<uint16_t>(cid);
+    pg->in_sweep = 0;
+    pg->in_free_list = 0;
+    pg->pending_free = 0;
+    return pg;
+  }
   // 找到仍有未切出页的 Arena
   while (true) {
     if (cur_arena_ < arenas_.size() &&
@@ -428,6 +443,7 @@ void OldSpace::destroy(Heap& heap) {
     if (a.raw) alloc_->free(a.raw, kOldArenaBytes + kOldPageBytes);
   }
   for (uint32_t i = 0; i < kOldNumClasses; ++i) class_free_head_[i] = nullptr;
+  free_page_head_ = nullptr;
   arenas_.clear();
   pages_.clear();
   sweep_pages_.clear();
@@ -448,6 +464,7 @@ void OldSpace::begin_sweep() {
   sweep_page_idx_ = 0;
   sweep_slot_ = 0;
   for (uint32_t i = 0; i < kOldNumClasses; ++i) class_free_head_[i] = nullptr;
+  free_page_head_ = nullptr;
   for (OldPage* pg : sweep_pages_) {
     pg->in_sweep = 1;
     pg->in_free_list = 0;
@@ -566,16 +583,22 @@ void OldSpace::finish_sweep() {
         any_deleted = true;
       }
     } else {
-      if (pg->free_head != kFreeNone || pg->alloc_cursor < pg->obj_count) link_free_list(pg);
+      if (pg->live_count == 0) {
+        pg->alloc_cursor = 0;
+        pg->free_head = static_cast<uint32_t>(kFreeNone);
+        pg->in_free_list = 0;
+        pg->next_free = free_page_head_;
+        free_page_head_ = pg;
+      } else if (pg->free_head != kFreeNone || pg->alloc_cursor < pg->obj_count) {
+        link_free_list(pg);
+      }
     }
   }
   if (any_deleted) {
-    std::vector<OldPage*> np;
-    for (OldPage* pg : pages_) {
-      if (!pg || pg->pending_free) continue;
-      np.push_back(pg);
-    }
-    pages_.swap(np);
+    pages_.erase(
+        std::remove_if(pages_.begin(), pages_.end(),
+                       [](OldPage* p) { return !p || p->pending_free; }),
+        pages_.end());
     for (OldPage* pg : sweep_pages_) {
       if (!pg) continue;
       if (pg->pending_free == 2) {

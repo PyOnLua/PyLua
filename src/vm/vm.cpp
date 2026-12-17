@@ -1,4 +1,4 @@
-// vm.cpp — 寄存器 VM：调度循环（computed goto / switch 双路径）、调用协议、算术分发、协程 resume/yield、零开销异常表回溯、traceback。异常统一走 C++ 展开（PylThrown/PylYield）；调度循环内可用 RAII，VM 状态只在 catch 落点统一收口。
+// vm.cpp — 寄存器 VM：调度循环（computed goto / switch 双路径）、调用协议、算术分发、协程 resume/yield、零开销异常表回溯、traceback。异常走 C++ 展开（PylThrown），协程 yield 走状态码返回（ExecOutcome）；调度循环内可用 RAII，VM 状态只在 catch 落点统一收口。
 
 #include "../pyl.h"
 #include <errno.h>
@@ -133,6 +133,7 @@ static const char* opnames[OP_COUNT] = {
   "ADD_II", "SUB_II", "MUL_II",
   "ADD_FF", "SUB_FF", "MUL_FF",
   "GETTABLE_LIST_I",
+  "SETTABLE_LIST_I",
 };
 const char* op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
@@ -162,6 +163,7 @@ static inline bool ic_opcode(Op op) {
   switch (op) {
     case OP_GETGLOBAL: case OP_SETGLOBAL: case OP_GETFIELD: case OP_SETFIELD:
     case OP_GETTABLE: case OP_SETTABLE: case OP_SELF: case OP_CALL:
+    case OP_GETTABLE_LIST_I: case OP_SETTABLE_LIST_I:
       return true;
     default: return false;
   }
@@ -200,8 +202,8 @@ static ICSlot* ics_alloc(VM& vm, Proto* p) {
 constexpr uintptr_t IC_PTR_BIT = (uintptr_t)1 << 63;
 static inline void ic_fill(VM& vm, ICSlot* ic) {
   ic->valid = vm.ic_epoch;
-  if ((ic->key1 & IC_PTR_BIT) && vm.gc.heap &&
-      vm.gc.heap->is_young((const void*)(ic->key1 & ~IC_PTR_BIT)))
+  if ((ic->key1 & IC_PTR_BIT) &&
+      !mm::hb_is_old((const GCObject*)(ic->key1 & ~IC_PTR_BIT)))
     ic->addr = (uint16_t)(0x8000u | vm.ic_young_epoch);
   else
     ic->addr = vm.ic_addr_epoch;
@@ -1892,6 +1894,16 @@ static int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs,
   // 的 GC 会经 gc_trav_coroutine 的 init_self 根就地改写它。
   ci->init_self = init_ret ? co->stack[func_idx + 1] : VAL_NONE;
   if (init_ret) ci_set_init_ret(ci);
+  // 快路径：定参无关键字无变参——直接单趟写 VAL_UNDEF 并抬升 stack_top，跳过 VAL_NONE 预清和 bind_args。
+  if (nargs == p->numparams && !kw && !p->is_vararg && !p->has_kwargs && p->nkwonly == 0) {
+    const uint32_t from = func_idx + 1 + nargs;
+    for (uint32_t i = from; i < ci->frame_top; i++) co->stack[i] = VAL_UNDEF;
+    if (ci->frame_top > co->stack_top) {
+      co->stack_top = ci->frame_top;
+      if (ci->frame_top > co->dead_wm) co->dead_wm = ci->frame_top;
+    }
+    return PRE_PY_FRAME;
+  }
   // P0 抬升契约：帧窗 [args_end, frame_top) 即刻清窗——默认值 thunk 嵌套 pyl_call（含 gc_check 安全点）发生在 bind_args 尾清之前，未写区曾以旧帧残留充当活根
   stack_raise_top(co, ci->frame_top, func_idx + 1 + nargs);
   bind_args(vm, func_idx, fn, nargs, kw);
@@ -2879,15 +2891,22 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
 #ifdef PYL_COMPUTED_GOTO
 #define VM_DISPATCH(op) goto *disp[op]
 #define VM_CASE(name) L_##name:
+#ifndef PYL_VM_TRACE
+#define VM_BREAK() { ci = vm.co->ci; base = ci->base; proto = ci->proto; cur_disp = vm.mon_active ? disp_mon : disp_fast; continue; }
+#define DISPATCH_NEXT() do { inst = *pc; ci->saved_pc = pc + 1; op = (Op)(inst & 0x7F); pc++; goto *cur_disp[op]; } while (0)
+#else
 #define VM_BREAK() { ci = vm.co->ci; base = ci->base; proto = ci->proto; continue; }
+#define DISPATCH_NEXT() continue
+#endif
 #else
 #define VM_DISPATCH(op) goto switch_dispatch
 #define VM_CASE(name) case OP_##name:
 #define VM_BREAK() { ci = vm.co->ci; base = ci->base; proto = ci->proto; break; }
+#define DISPATCH_NEXT() continue
 #endif
 
 #ifdef PYL_COMPUTED_GOTO
-  static_assert(OP_COUNT == 91, "sync disp[] and 128-slot padding");
+  static_assert(OP_COUNT == 92, "sync disp[] and 128-slot padding");
 #define BAD8 &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode
   static void* disp[128] = {
     &&L_MOVE, &&L_LOADK, &&L_LOADI, &&L_LOADNIL, &&L_LOADTRUE, &&L_LOADFALSE,
@@ -2918,13 +2937,27 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
     &&L_ADD_II, &&L_SUB_II, &&L_MUL_II,
     &&L_ADD_FF, &&L_SUB_FF, &&L_MUL_FF,
     &&L_GETTABLE_LIST_I,
-    BAD8, BAD8, BAD8, BAD8, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode,
+    &&L_SETTABLE_LIST_I,
+    BAD8, BAD8, BAD8, BAD8, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode,
   };
 #undef BAD8
+#ifndef PYL_VM_TRACE
+#define disp_fast disp
+#define MON8 &&L_mon_head, &&L_mon_head, &&L_mon_head, &&L_mon_head, &&L_mon_head, &&L_mon_head, &&L_mon_head, &&L_mon_head
+#define MON32 MON8, MON8, MON8, MON8
+  static void* disp_mon[128] = { MON32, MON32, MON32, MON32 };
+#undef MON32
+#undef MON8
+  void** cur_disp = vm.mon_active ? disp_mon : disp_fast;
+#endif
 #endif
 
 #define R(i) base[i]
+#if defined(PYL_COMPUTED_GOTO) && !defined(PYL_VM_TRACE)
+#define SYNC() do { ci = vm.co->ci; base = ci->base; proto = ci->proto; cur_disp = vm.mon_active ? disp_mon : disp_fast; } while (0)
+#else
 #define SYNC() do { ci = vm.co->ci; base = ci->base; proto = ci->proto; } while (0)
+#endif
 
   for (;;) {  // 外层重入环：异常展开后回到循环头部重新进入内层 dispatch
     try {
@@ -2950,6 +2983,24 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
     }
     ext = 0;  // 重入循环（首进 / 异常展开后 unwind 回跳）复位 EXTEND 累积
     for (;;) {
+#if defined(PYL_COMPUTED_GOTO) && !defined(PYL_VM_TRACE)
+    Instruction inst = *pc;
+    ci->saved_pc = pc + 1;
+    Op op = (Op)(inst & 0x7F);
+    cur_disp = vm.mon_active ? disp_mon : disp_fast;
+    pc++;
+    goto *cur_disp[op];
+  L_mon_head: {
+    uint32_t mon_off = (uint32_t)((pc - 1) - proto->code);
+    if (mon_instruction_head(vm, proto, ci, mon_off)) {
+      ci = vm.co->ci;
+      base = ci->base;
+      proto = ci->proto;
+    }
+    cur_disp = vm.mon_active ? disp_mon : disp_fast;
+    goto *disp_fast[op];
+  }
+#else
     Instruction inst = *pc;
     ci->saved_pc = pc + 1;
     Op op = (Op)(inst & 0x7F);
@@ -3003,25 +3054,26 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
   switch_dispatch:
     switch (op) {
 #endif
+#endif
     VM_CASE(MOVE) {
       Value v = R(i_b(inst));
       if (v == VAL_UNDEF && !i_k(inst)) chk_def(vm, v);
       R(i_a(inst)) = v;
-      continue;  // 纯寄存器操作：无分配/无重入，ci/base/proto 不可能变
+      DISPATCH_NEXT();  // 纯寄存器操作：无分配/无重入，ci/base/proto 不可能变
     }
     VM_CASE(LOADK) {
       uint32_t bx = i_bx(inst);
       if (bx >= proto->nk) pyl_error(vm, EXC_RUNTIME, "invalid bytecode: constant index out of range");
       R(i_a(inst)) = proto->k[bx];
-      continue;  // 纯读常量
+      DISPATCH_NEXT();  // 纯读常量
     }
-    VM_CASE(LOADI) R(i_a(inst)) = v_int48(i_sbx(inst)); continue;
+    VM_CASE(LOADI) R(i_a(inst)) = v_int48(i_sbx(inst)); DISPATCH_NEXT();
     VM_CASE(LOADNIL) {
       // B=count：语句边界区间清零（B=0 为旧字节码的单寄存器形态，保持兼容）
       uint32_t a = i_a(inst), cnt = i_b(inst);
-      if (cnt == 0) { R(a) = VAL_NONE; continue; }
+      if (cnt == 0) { R(a) = VAL_NONE; DISPATCH_NEXT(); }
       for (uint32_t i = 0; i < cnt; i++) base[a + i] = VAL_NONE;
-      continue;
+      DISPATCH_NEXT();
     }
     VM_CASE(LOADTRUE) R(i_a(inst)) = VAL_TRUE; continue;
     VM_CASE(LOADFALSE) R(i_a(inst)) = VAL_FALSE; continue;
@@ -3355,7 +3407,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         if (!gen_now) {
           ic->key1 = fp_m; ic->key2 = (uintptr_t)name; ic->ver1 = ver_type;
           ic->ver2 = ver_attrs;  // 陈旧性修复配套：实例形状代一并入键（命中侧校验）
-          ic->val = raw; ic->kind = 1; ic_fill(vm, ic);
+          ic->val = raw; ic->kind = 1;
           if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && !vm.gc.shape_off) {
             // shape 快速模式：方法命中且实例布局不含该名 ⇒ kind7（ver2 bit0=绑定）
             Instance* in = (Instance*)v_ptr(obj);
@@ -3365,6 +3417,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
               ic->kind = 7;
             }
           }
+          ic_fill(vm, ic);
         }
         gc_barrier(vm, (GCObject*)proto, raw);
       } else if (kind == 2) {
@@ -3844,7 +3897,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         if (idx < 0 || idx >= (int64_t)l->size)
           pyl_error(vm, EXC_INDEX, "list index out of range");
         R(_a) = l->items[idx];
-        continue;
+        DISPATCH_NEXT();
       }
       *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_GETTABLE);
       chk_def(vm, R(i_b(inst)));
@@ -3864,7 +3917,8 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
           pyl_error(vm, EXC_INDEX, "list assignment index out of range");
         l->items[idx] = vv;
         gc_barrier(vm, (GCObject*)l, vv);
-        continue;  // list+int 快路径：纯寄存器/载荷写
+        *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_SETTABLE_LIST_I);
+        DISPATCH_NEXT();  // list+int 快路径：纯寄存器/载荷写
       }
       if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
         Dict* d = (Dict*)v_ptr(ov);
@@ -3909,6 +3963,26 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       chk_def(vm, R(i_b(inst)));
       pyl_setitem(vm, ov, kv, vv);
       base = vm.co->ci->base;  // 用户 __setitem__ 可搬栈
+      continue;
+    }
+    VM_CASE(SETTABLE_LIST_I) {
+      Value ov = R(i_a(inst)), kv = R(i_b(inst)), vv = R(i_c(inst));
+      chk_def(vm, vv);
+      if (v_is_ptr(ov) && v_ptr(ov)->tt == T_LIST && v_is_int(kv)) {
+        List* l = (List*)v_ptr(ov);
+        int64_t idx = v_int(kv);
+        if (idx < 0) idx += l->size;
+        if (idx < 0 || idx >= (int64_t)l->size)
+          pyl_error(vm, EXC_INDEX, "list assignment index out of range");
+        l->items[idx] = vv;
+        gc_barrier(vm, (GCObject*)l, vv);
+        DISPATCH_NEXT();
+      }
+      *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_SETTABLE);
+      chk_def(vm, ov);
+      chk_def(vm, kv);
+      pyl_setitem(vm, ov, kv, vv);
+      base = vm.co->ci->base;
       continue;
     }
     VM_CASE(SELF) {
@@ -4017,7 +4091,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         if (!gen_now) {
           ic->key1 = fp_m; ic->key2 = (uintptr_t)name;
           ic->ver1 = ver_type; ic->ver2 = ver_attrs;
-          ic->val = raw; ic->kind = 1; ic_fill(vm, ic);
+          ic->val = raw; ic->kind = 1;
           if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE && !vm.gc.shape_off) {
             Instance* in = (Instance*)v_ptr(obj);
             if (!in->attrs) {
@@ -4026,6 +4100,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
               ic->kind = 7;
             }
           }
+          ic_fill(vm, ic);
         }
         gc_barrier(vm, (GCObject*)proto, raw);
       } else if (kind == 2) {  // 实例值/类值：无绑定（CPython：值调用不传 self）
@@ -4604,12 +4679,14 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       if (co->active_frames) co->active_frames--;
       co->ci->next = nullptr;
       // 先收缩清死区（result 已提入局部；func 槽在清区内），后写回返回值——若先写后清会把刚落位的返回值清成 None（pyl_call 读回 None）。
-      stack_shrink_top(co, (co->ci == &co->base_ci)
-                                ? (uint32_t)(done->func - co->stack)
-                                : done->entry_top);
-      if (co->ci != &co->base_ci) {
-        for (Value* s = done->base; s < co->stack + done->entry_top; s++)
-          *s = VAL_NONE;
+      if (co->ci == &co->base_ci) {
+        stack_shrink_top(co, (uint32_t)(done->func - co->stack));
+      } else {
+        uint32_t old_top = co->stack_top;
+        uint32_t new_top = done->entry_top;
+        co->stack_top = new_top;
+        uint32_t clear_end = old_top > new_top ? old_top : new_top;
+        for (Value* s = done->base; s < co->stack + clear_end; s++) *s = VAL_NONE;
       }
       *done->func = out;  // 写回 func 槽（归还节点前）
       ci_free(vm, done);
@@ -4817,7 +4894,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
       if (v_is_int(bv) && v_is_int(cv)) {
         int64_t r = v_int(bv) + v_int(cv);  // 两 int48 之和恒在 i64 域
-        if (i_fits48(r)) { R(_a) = v_int48(r); continue; }  // 纯寄存器：无需重载 ci/base/proto
+        if (i_fits48(r)) { R(_a) = v_int48(r); DISPATCH_NEXT(); }  // 纯寄存器：无需重载 ci/base/proto
       }
       *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_ADD);
       if (i_k(inst)) pyl_arith_inplace(vm, OP_ADD, bv, cv, _a);
@@ -4829,7 +4906,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
       if (v_is_int(bv) && v_is_int(cv)) {
         int64_t r = v_int(bv) - v_int(cv);
-        if (i_fits48(r)) { R(_a) = v_int48(r); continue; }  // 纯寄存器：无需重载 ci/base/proto
+        if (i_fits48(r)) { R(_a) = v_int48(r); DISPATCH_NEXT(); }  // 纯寄存器：无需重载 ci/base/proto
       }
       *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_SUB);
       if (i_k(inst)) pyl_arith_inplace(vm, OP_SUB, bv, cv, _a);
@@ -4842,7 +4919,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       if (v_is_int(bv) && v_is_int(cv)) {
         __int128 r = (__int128)v_int(bv) * v_int(cv);
         if (r >= -(__int128)(1ll << 47) && r < (__int128)(1ll << 47)) {
-          R(_a) = v_int48((int64_t)r); continue;  // 纯寄存器
+          R(_a) = v_int48((int64_t)r); DISPATCH_NEXT();  // 纯寄存器
         }
       }
       *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_MUL);
@@ -4854,7 +4931,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
     VM_CASE(ADD_FF) {
       uint32_t _a = i_a(inst);
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-      if (v_is_double(bv) && v_is_double(cv)) { R(_a) = v_dblv(v_dbl(bv) + v_dbl(cv)); continue; }
+      if (v_is_double(bv) && v_is_double(cv)) { R(_a) = v_dblv(v_dbl(bv) + v_dbl(cv)); DISPATCH_NEXT(); }
       *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_ADD);
       if (i_k(inst)) pyl_arith_inplace(vm, OP_ADD, bv, cv, _a);
       else           pyl_arith(vm, OP_ADD, bv, cv, _a);
@@ -4863,7 +4940,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
     VM_CASE(SUB_FF) {
       uint32_t _a = i_a(inst);
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-      if (v_is_double(bv) && v_is_double(cv)) { R(_a) = v_dblv(v_dbl(bv) - v_dbl(cv)); continue; }
+      if (v_is_double(bv) && v_is_double(cv)) { R(_a) = v_dblv(v_dbl(bv) - v_dbl(cv)); DISPATCH_NEXT(); }
       *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_SUB);
       if (i_k(inst)) pyl_arith_inplace(vm, OP_SUB, bv, cv, _a);
       else           pyl_arith(vm, OP_SUB, bv, cv, _a);
@@ -4872,7 +4949,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
     VM_CASE(MUL_FF) {
       uint32_t _a = i_a(inst);
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-      if (v_is_double(bv) && v_is_double(cv)) { R(_a) = v_dblv(v_dbl(bv) * v_dbl(cv)); continue; }
+      if (v_is_double(bv) && v_is_double(cv)) { R(_a) = v_dblv(v_dbl(bv) * v_dbl(cv)); DISPATCH_NEXT(); }
       *(pc - 1) = (Instruction)((inst & ~0x7Fu) | OP_MUL);
       if (i_k(inst)) pyl_arith_inplace(vm, OP_MUL, bv, cv, _a);
       else           pyl_arith(vm, OP_MUL, bv, cv, _a);
@@ -4957,7 +5034,28 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
 
       VM_BREAK();
     }
-    VM_CASE(LEN) { pyl_len(vm, base[i_b(inst)], i_a(inst));  } VM_BREAK();  // B 轨 dst（重载内物化 int）
+    VM_CASE(LEN) {
+      Value v = R(i_b(inst));
+      if (v_is_ptr(v)) {
+        GCObject* o = v_ptr(v);
+        int64_t n = -1;
+        switch (o->tt) {
+          case T_LIST: n = (int64_t)((List*)o)->size; break;
+          case T_TUPLE: n = (int64_t)((Tuple*)o)->len; break;
+          case T_DICT: n = (int64_t)((Dict*)o)->elive; break;
+          case T_SET: n = (int64_t)((Set*)o)->items->elive; break;
+          case T_BYTES: n = (int64_t)((Bytes*)o)->len; break;
+          case T_BYTEARRAY: n = (int64_t)((ByteArray*)o)->size; break;
+          case T_STR: if (o->marked & GC_ASCII) n = (int64_t)((Str*)o)->len; break;
+          default: break;
+        }
+        if (n >= 0) {
+          R(i_a(inst)) = v_int48(n);
+          DISPATCH_NEXT();
+        }
+      }
+      pyl_len(vm, v, i_a(inst));
+    } VM_BREAK();  // B 轨 dst（重载内物化 int）
 
     VM_CASE(CONCAT) {
       // k=1：codegen 展平的左结合 + 链（a+b+c）。k=0 保留 f-string 的 str() 拼接语义。
@@ -5115,7 +5213,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         VM_BREAK();
       }
       if (mon_ran) { VM_BREAK(); }  // 回调可触发 stack_grow：须经 SYNC 重取 ci/base/proto
-      continue;
+      DISPATCH_NEXT();
     }
     VM_CASE(JMPF) {  // iAsBx：A=条件寄存器，sBx=偏移
       chk_def(vm, R(i_a(inst)));
@@ -5168,11 +5266,14 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
 
               }
               it->pos += 1;
-              if (__builtin_expect(vm.mon_active != 0, 0))  // 循环体方向分支（跳过 exit JMP）
+              if (__builtin_expect(vm.mon_active != 0, 0)) {  // 循环体方向分支（跳过 exit JMP）
                 mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
                                  (uint32_t)(pc + 1 - proto->code), false);
+                pc += 1;
+                VM_BREAK();
+              }
               pc += 1;
-              VM_BREAK();
+              DISPATCH_NEXT();
             }
             // 耗尽：落入下方通用路径（保持单一出口——JMP exit 协议不变）
           } else if (v_is_ptr(it->src)) {
@@ -5195,17 +5296,20 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
               if (have) {
                 it->pos = pos + 1;
                 R(_b) = ev;  // 纯寄存器写：无分配/无重入（items 读取在 GC 点之前）
-                if (__builtin_expect(vm.mon_active != 0, 0))  // 循环体方向分支（跳过 exit JMP）
+                bool reentered = false;
+                if (__builtin_expect(vm.mon_active != 0, 0)) {  // 循环体方向分支（跳过 exit JMP）
                   mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
                                    (uint32_t)(pc + 1 - proto->code), false);
+                  reentered = true;
+                }
                 pc += 1;
                 // 回边 GC 轮询（与 FORLOOP 数值快路径同律：热循环唯一安全点）
                 if (__builtin_expect(gc_backedge_due(vm), 0)) {
                   gc_safepoint_blocked(vm);
-                  base = vm.co->ci->base;
-                  proto = vm.co->ci->proto;
+                  reentered = true;
                 }
-                VM_BREAK();
+                if (reentered) { VM_BREAK(); }
+                DISPATCH_NEXT();
               }
             }
             // 非 list/tuple 或耗尽：落入下方通用路径
@@ -5290,8 +5394,8 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
             gc_safepoint_blocked(vm);
             reentered = true;
           }
-          if (reentered) base = vm.co->ci->base;
-          continue;
+          if (reentered) { VM_BREAK(); }
+          DISPATCH_NEXT();
         }
         // 箱化慢路径（cur/stop/step 任一 Int64 箱）：v_as_int64 读，比较步进同上。
         int64_t cur, stop, step;
@@ -5496,6 +5600,7 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
 #undef VM_DISPATCH
 #undef VM_CASE
 #undef VM_BREAK
+#undef DISPATCH_NEXT
 }
 
 // P0：native/exec 深度 RAII（异常展开自动恢复，替代手写 catch 递减）
