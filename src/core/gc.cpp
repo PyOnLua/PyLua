@@ -113,7 +113,7 @@ static GC::UidEnt* gc_uid_slot(VM& vm, GCObject* o, bool* found) {
 }
 // 重建到 ncap（ncap 为 2 的幂，且 >= 当前活项数的 2 倍）：只搬活键值。
 // 成功时墓碑计数归零（旧表的墓碑不进入新表）。
-__attribute__((noinline)) static bool gc_uid_rehash_to(VM& vm, uint32_t ncap) {
+PYL_GC_NOINLINE static bool gc_uid_rehash_to(VM& vm, uint32_t ncap) {
   GC& g = vm.gc;
   GC::UidEnt* ne = (GC::UidEnt*)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
                                             (size_t)ncap * sizeof(GC::UidEnt));
@@ -135,7 +135,7 @@ __attribute__((noinline)) static bool gc_uid_rehash_to(VM& vm, uint32_t ncap) {
   return true;
 }
 // 扩容并重建（GC 期也可能被 move 触发：只搬键值，不依赖任何 GC 状态）
-__attribute__((noinline)) static bool gc_uid_grow(VM& vm) {
+PYL_GC_NOINLINE static bool gc_uid_grow(VM& vm) {
   GC& g = vm.gc;
   // 溢出守卫：cap 已是 2^30 时再倍增会回绕成 0（随后按 -1 掩码越界写）。
   if (g.uids_cap >= 0x40000000u) return false;
@@ -1410,16 +1410,50 @@ static void gc_drain_queue(VM& vm, Value** queue, uint32_t* qn, uint32_t* qcap, 
 }
 
 // drain（gc_check / gc_full 入口）：cb(referent)。
+// 使用 mm::RootScope 批量钉住队列项（同 Heap::drain_finalizers），不冻结 GC，避免回调内大量分配 OOM。
 void gc_drain_weak_callbacks(VM& vm) {
-  if (!vm.weak_pending_n || vm.gc.freeze) return;
-  gc_drain_queue(vm, &vm.weak_pending, &vm.weak_pending_n, &vm.weak_pending_cap,
-                 [](VM& vm, Value* q, uint32_t i) {
-    Value cb = q[i * 2], ref = q[i * 2 + 1];
-    if (!v_is_ptr(cb) || v_ptr(cb)->tt >= T_COUNT) return;  // [隔离D2] 僵尸cb跳过
-    // 传不钉：cb/ref 只作为实参传给 pyl_pcall（入口先压栈成根），之后不再解引用——无需 pin（freeze 窗内本就没有回收）
+  if (!vm.weak_pending_n || vm.gc.freeze || !vm.gc.heap) return;
+  if (vm.gc.weak_drain_depth >= 32) return;
+  struct DepthGuard {
+    uint32_t* d = nullptr;
+    explicit DepthGuard(uint32_t& x) : d(&x) { ++*d; }
+    ~DepthGuard() { if (d && *d) --*d; }
+    DepthGuard(const DepthGuard&) = delete;
+    DepthGuard& operator=(const DepthGuard&) = delete;
+  } dg(vm.gc.weak_drain_depth);
+
+  stack_ensure(vm, vm.co, vm.co->stack_top + 2);
+  uint32_t n = vm.weak_pending_n;
+  Value* q = vm.weak_pending;
+  struct QGuard {
+    VM* vmp = nullptr;
+    Value* p = nullptr;
+    QGuard(VM& v, Value* qp) : vmp(&v), p(qp) {}
+    ~QGuard() { if (p) vmp->alloc_fn(vmp->alloc_ud, p, 0, 0); }
+    QGuard(const QGuard&) = delete;
+    QGuard& operator=(const QGuard&) = delete;
+  } qg(vm, q);
+  vm.weak_pending_n = 0;
+  vm.weak_pending = nullptr;
+  vm.weak_pending_cap = 0;
+
+  mm::RootScope scope(*vm.gc.heap);
+  const uint32_t root_base = scope.watermark();
+  for (uint32_t i = 0; i < n; i++) {
+    (void)scope.pin(q[i * 2]);
+    (void)scope.pin(q[i * 2 + 1]);
+  }
+  vm.alloc_fn(vm.alloc_ud, q, 0, 0);
+  q = nullptr;
+  qg.p = nullptr;
+
+  for (uint32_t i = 0; i < n; i++) {
+    Value cb = scope.get(root_base + i * 2);
+    Value ref = scope.get(root_base + i * 2 + 1);
+    if (!v_is_ptr(cb) || v_ptr(cb)->tt >= T_COUNT) continue;  // [隔离D2] 僵尸cb跳过
     Value out;
     pyl_pcall(vm, cb, &ref, 1, &out);
-  });
+  }
 }
 
 // ---- v0.12 P1/P2/P4 新入口 ----
@@ -1749,6 +1783,15 @@ void* gc_alloc_old(VM& vm, TypeTag tt, size_t size) {
 // ===========================================================================
 // 统计 / 阈值 / 收集调度
 // ===========================================================================
+static void gc_clear_all_ics(VM& vm) {
+  if (!vm.gc.heap) return;
+  vm.gc.heap->for_each_object([](void*, GCObject* o) {
+    if (!o || o->tt != T_PROTO) return;
+    Proto* p = (Proto*)o;
+    if (!p->ics) return;
+    for (uint32_t i = 0; i < p->ic_n; i++) p->ics[i].valid = 0;
+  }, nullptr);
+}
 static void gc_bump_addr_epoch(VM& vm) {
   ++vm.ic_addr_epoch;
   if (vm.ic_addr_epoch >= 0x8000u) {
@@ -1756,7 +1799,10 @@ static void gc_bump_addr_epoch(VM& vm) {
     // 使全部旧槽在执行侧和 GC 遍历侧同时失效——否则旧地址键可能与新对象"同代同址"假命中。
     vm.ic_addr_epoch = 1;
     ++vm.ic_epoch;
-    if (!vm.ic_epoch) vm.ic_epoch = 1;
+    if (!vm.ic_epoch) {
+      vm.ic_epoch = 1;
+      gc_clear_all_ics(vm);
+    }
   }
 }
 static void gc_bump_young_epoch(VM& vm) {
@@ -1764,7 +1810,10 @@ static void gc_bump_young_epoch(VM& vm) {
   if (vm.ic_young_epoch >= 0x8000u) {
     vm.ic_young_epoch = 1;
     ++vm.ic_epoch;
-    if (!vm.ic_epoch) vm.ic_epoch = 1;
+    if (!vm.ic_epoch) {
+      vm.ic_epoch = 1;
+      gc_clear_all_ics(vm);
+    }
   }
 }
 

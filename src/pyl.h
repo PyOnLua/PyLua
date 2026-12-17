@@ -808,6 +808,7 @@ struct GC {
   size_t oom_size;
   uint16_t exec_depth;           // pylV_execute 嵌套深度（>1 禁搬）
   uint16_t move_freeze;          // MoveFreeze：本轮 minor 只回收不搬迁
+  uint32_t weak_drain_depth;     // 弱引用回调 drain 嵌套深度（防重入打穿 C 栈）
   GCObject** co_roots; uint32_t co_roots_n; uint32_t co_roots_cap;
   Str* del_str;                  // "__del__" 预解析缓存（根扫描挂根）
   GcPoolClass pool[GC_POOL_CLASSES];  // payload size-class 池（calloc 零初始化=空池）
@@ -1099,7 +1100,7 @@ inline bool gc_due(VM& vm) {
   const size_t old_real = h.old_bytes();
   if (g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes)
     return true;
-  if (h.has_pending_finalizers() || vm.weak_pending_n || vm.prof) return true;
+  if (h.has_pending_finalizers() || vm.weak_pending_n) return true;
   if (g.major_min_minors && g.minor_since_major >= g.major_min_minors &&
       old_real >= g.major_min_bytes)
     return true;

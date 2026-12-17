@@ -239,7 +239,7 @@ static __attribute__((always_inline)) inline ICSlot* ics_at(VM& vm, Proto* p, ui
 static Value find_active_exc(VM& vm) {
   for (CallInfo* ci = vm.co->ci; ci && ci != &vm.co->base_ci; ci = ci->prev) {
     Proto* p = ci->proto;
-    if (!p || !p->tryb) continue;
+    if (!p || !p->tryb || ci->saved_pc <= p->code) continue;
     uint32_t pc = (uint32_t)(ci->saved_pc - p->code) - 1;
     Value hit = VAL_NONE;
     bool found = false;
@@ -1774,17 +1774,25 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, H
     }
   }
   // 必填关键字-only 形参缺失也须在 kw 默认值 thunk 求值前报（thunk 不得以未绑定槽执行）。
+  auto kwdef_has_bit = [&](Value mask_val, uint32_t j) -> bool {
+    int64_t m = 0;
+    if (v_as_int64(vm, mask_val, &m))
+      return j < 32 && ((((uint32_t)m) >> j) & 1u) != 0;
+    if (v_is_ptr(mask_val) && v_ptr(mask_val)->tt == T_BYTES) {
+      Bytes* b = (Bytes*)v_ptr(mask_val);
+      return (j >> 3) < b->len && ((((uint8_t)b->data[j >> 3]) >> (j & 7)) & 1u) != 0;
+    }
+    return false;
+  };
   if (nkw > 0) {
     Function* fnow = FN();
     List* kd = fnow ? fnow->kw_defaults : nullptr;
-    int64_t m = 0;
-    uint32_t kwmask = 0;
-    if (kd && kd->size > 0 && v_as_int64(vm, kd->items[0], &m)) kwmask = (uint32_t)m;
+    Value mask_val = (kd && kd->size > 0) ? kd->items[0] : VAL_NONE;
     const char* kmiss[256] = {};
     uint32_t kn = 0;
     for (uint32_t j = 0; j < nkw && kn < 256; j++) {
       if (co->stack[fb + firstfree + j] != VAL_UNDEF) continue;
-      if (j < 32 && ((kwmask >> j) & 1u)) continue;
+      if (kwdef_has_bit(mask_val, j)) continue;
       const char* kname = "?";
       if (p->kwonly_names && j < p->nkwonly && p->kwonly_names[j])
         kname = p->kwonly_names[j]->data;
@@ -1821,14 +1829,12 @@ static void bind_args(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, H
     Function* fnk = FN();
     List* kd = fnk ? fnk->kw_defaults : nullptr;
     if (!kd || kd->size == 0) break;
-    int64_t m = 0;
-    if (!v_as_int64(vm, kd->items[0], &m)) continue;
-    uint32_t kwmask = (uint32_t)m;
-    if (!(j < 32 && ((kwmask >> j) & 1u))) continue;
+    Value mask_val = kd->items[0];
+    if (!kwdef_has_bit(mask_val, j)) continue;
     if (co->stack[fb + firstfree + j] != VAL_UNDEF) continue;
     uint32_t dpos = 1;
-    for (uint32_t q = 0; q < j && q < 32; q++)
-      if ((kwmask >> q) & 1u) dpos++;
+    for (uint32_t q = 0; q < j; q++)
+      if (kwdef_has_bit(mask_val, q)) dpos++;
     Value dv = dpos < kd->size ? kd->items[dpos] : VAL_NONE;
     if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)
       dv = pyl_call(vm, dv, co->stack + fb, params);  // 前缀 = 全部位置形参（已绑定）
@@ -2661,7 +2667,7 @@ static bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** ba
       continue;  // 回到循环顶部：ci 取调用方当前帧，继续 unwind
     }
     Proto* p = ci->proto;
-    if (p) {
+    if (p && ci->saved_pc > p->code) {
       uint32_t fault = (uint32_t)(ci->saved_pc - p->code) - 1;
       for (int t = (int)p->ntry - 1; t >= 0; t--) {
         TryBlock* tb = &p->tryb[t];
@@ -2797,7 +2803,7 @@ static inline bool inst_attrs_miss_str(VM& vm, Value obj, Str* name) {
   if (!ad || ad->elive == 0) return true;
   uint64_t km = dict_key_bloom_bit(str_hash_lazy(name));
   if ((ad->key_bloom & km) != km) {
-#ifdef PYL_APICHECK
+#ifdef PYLUA_APICHECK
     if (dict_find_index_str(vm, ::pyl::root_arg(vm, ad), name) >= 0) {
       fprintf(stderr, "pylua apicheck: Dict::key_bloom false negative for '%s'\n", name->data);
       abort();
@@ -5218,22 +5224,30 @@ static ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
     VM_CASE(JMPF) {  // iAsBx：A=条件寄存器，sBx=偏移
       chk_def(vm, R(i_a(inst)));
       if (!pyl_truthy(vm, R(i_a(inst)))) {
+        int32_t off = i_sbx(inst);
         if (__builtin_expect(vm.mon_any != 0, 0)) {
           uint32_t cur = (uint32_t)(pc - 1 - proto->code);
-          mon_branch_event(vm, proto, cur, (uint32_t)(pc + i_sbx(inst) - proto->code), false);
+          mon_branch_event(vm, proto, cur, (uint32_t)(pc + off - proto->code), false);
         }
-        pc += i_sbx(inst);
+        pc += off;
+        if (off < 0 && __builtin_expect(gc_backedge_due(vm), 0)) {
+          gc_safepoint_blocked(vm);
+        }
       }
       VM_BREAK();
     }
     VM_CASE(JMPT) {
       chk_def(vm, R(i_a(inst)));
       if (pyl_truthy(vm, R(i_a(inst)))) {
+        int32_t off = i_sbx(inst);
         if (__builtin_expect(vm.mon_any != 0, 0)) {
           uint32_t cur = (uint32_t)(pc - 1 - proto->code);
-          mon_branch_event(vm, proto, cur, (uint32_t)(pc + i_sbx(inst) - proto->code), false);
+          mon_branch_event(vm, proto, cur, (uint32_t)(pc + off - proto->code), false);
         }
-        pc += i_sbx(inst);
+        pc += off;
+        if (off < 0 && __builtin_expect(gc_backedge_due(vm), 0)) {
+          gc_safepoint_blocked(vm);
+        }
       }
       VM_BREAK();
     }

@@ -422,7 +422,7 @@ void OldSpace::destroy(Heap& heap) {
     for (uint32_t wi = 0; wi < kOldBitWords; ++wi) {
       uint64_t w = pg->live_bits[wi];
       while (w) {
-        const uint32_t b = static_cast<uint32_t>(__builtin_ctzll(w));
+        const uint32_t b = old_ctz64(w);
         const uint32_t idx = wi * 64u + b;
         if (idx < pg->obj_count) {
           GCObject* obj =
@@ -522,7 +522,7 @@ bool OldSpace::sweep_step(Heap& heap, size_t budget_bytes) {
         page_done = true;
         break;
       }
-      const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(mask));
+      const uint32_t bit = old_ctz64(mask);
       const uint32_t idx = word * 64u + bit;
       if (idx >= pg->obj_count) {
         page_done = true;

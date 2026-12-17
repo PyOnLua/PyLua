@@ -2616,24 +2616,33 @@ struct Codegen {
       fs->emit(mk_iABC(OP_SETDEF, dst, dl, 0));
       fs->nregs = dl + 1;
     }
-    if (!kwonlys.empty()) {  // 仅关键字默认值：list[0]=位掩码(位j=第j个形参有默认)，其后按序为默认值
-      if (kwonlys.size() > 31) { *fs->err = {e->line, "too many keyword-only parameters"}; return 0; }
-      uint32_t kwmask = 0;
-      for (size_t j = 0; j < kwonlys.size(); j++)
-        if (kwonlys[j]->b) kwmask |= (1u << j);
+    if (!kwonlys.empty()) {  // 仅关键字默认值：list[0]=位掩码(<=31用int, >31用bytes位图)，其后按序为默认值
+      if (kwonlys.size() > 255) { *fs->err = {e->line, "too many keyword-only parameters"}; return 0; }
       int dl = fs->reg();
       fs->emit(mk_iABC(OP_NEWLIST, dl, 0, 0));
       int mr = fs->reg();
-      if (kwmask <= 0xFFFFu) {
-        fs->emit(mk_iAsBx(OP_LOADI, mr, (int32_t)kwmask));
+      if (kwonlys.size() <= 31) {
+        uint32_t kwmask = 0;
+        for (size_t j = 0; j < kwonlys.size(); j++)
+          if (kwonlys[j]->b) kwmask |= (1u << j);
+        if (kwmask <= 0xFFFFu) {
+          fs->emit(mk_iAsBx(OP_LOADI, mr, (int32_t)kwmask));
+        } else {
+          int mr2 = fs->reg(), ms = fs->reg(), mt = fs->reg();
+          fs->emit(mk_iAsBx(OP_LOADI, mr, (int32_t)(kwmask & 0xFFFFu)));
+          fs->emit(mk_iAsBx(OP_LOADI, mr2, (int32_t)(kwmask >> 16)));
+          fs->emit(mk_iAsBx(OP_LOADI, ms, 16));
+          fs->emit(mk_iABC(OP_SHL, mt, mr2, ms));
+          fs->emit(mk_iABC(OP_BOR, mr, mr, mt));
+          fs->nregs = mr + 1;
+        }
       } else {
-        int mr2 = fs->reg(), ms = fs->reg(), mt = fs->reg();
-        fs->emit(mk_iAsBx(OP_LOADI, mr, (int32_t)(kwmask & 0xFFFFu)));
-        fs->emit(mk_iAsBx(OP_LOADI, mr2, (int32_t)(kwmask >> 16)));
-        fs->emit(mk_iAsBx(OP_LOADI, ms, 16));
-        fs->emit(mk_iABC(OP_SHL, mt, mr2, ms));
-        fs->emit(mk_iABC(OP_BOR, mr, mr, mt));
-        fs->nregs = mr + 1;
+        uint8_t bm[32] = {};
+        size_t nbytes = (kwonlys.size() + 7) / 8;
+        for (size_t j = 0; j < kwonlys.size(); j++)
+          if (kwonlys[j]->b) bm[j >> 3] |= (uint8_t)(1u << (j & 7));
+        Value bv = v_ptrv(pyl_new_bytes(vm, (const char*)bm, (uint32_t)nbytes));
+        fs->emit(mk_iABx(OP_LOADK, mr, fs->kconst(bv)));
       }
       fs->emit(mk_iABC(OP_LIST_APPEND, dl, mr, 0));
       for (Node* pa : kwonlys) {

@@ -27,12 +27,25 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 #include "allocator.h"
 #include "mm_config.h"
 #include "object.h"
 
 namespace pyl::mm {
+
+static inline uint32_t old_ctz64(uint64_t x) noexcept {
+#ifdef _MSC_VER
+  unsigned long idx = 0;
+  _BitScanForward64(&idx, x);
+  return static_cast<uint32_t>(idx);
+#else
+  return static_cast<uint32_t>(__builtin_ctzll(x));
+#endif
+}
 
 class Heap;
 
@@ -91,7 +104,7 @@ class OldSpace {
       for (uint32_t wi = 0; wi < kOldBitWords; ++wi) {
         uint64_t w = pg->live_bits[wi];
         while (w) {
-          uint32_t b = (uint32_t)__builtin_ctzll(w);
+          uint32_t b = old_ctz64(w);
           uint32_t idx = wi * 64u + b;
           if (idx < pg->obj_count)
             fn(reinterpret_cast<GCObject*>(pg->base + (size_t)idx * pg->obj_size));

@@ -5020,16 +5020,24 @@ static Value pyl_getattr_impl(VM& vm, Value obj, Str* name, bool use_getattr, bo
       }
       if (str_eq(name, pyl_str_c(vm, "__kwdefaults__"))) {  // Phase C：仅关键字默认值
         if (!f->kw_defaults || f->p->nkwonly == 0) return VAL_NONE;
-        // 布局与 bind_args 同：items[0]=位掩码，其后仅存"有默认值"的 kwonly 值
-        int64_t m = 0;
-        if (f->kw_defaults->size == 0 || !v_as_int64(vm, f->kw_defaults->items[0], &m))
-          return VAL_NONE;
-        uint32_t kwmask = (uint32_t)m;
+        // 布局与 bind_args 同：items[0]=位掩码(int 或 bytes 位图)，其后仅存"有默认值"的 kwonly 值
+        if (f->kw_defaults->size == 0) return VAL_NONE;
+        Value mask_val = f->kw_defaults->items[0];
+        auto has_kwdef = [&](uint32_t j) -> bool {
+          int64_t m = 0;
+          if (v_as_int64(vm, mask_val, &m))
+            return j < 32 && ((((uint32_t)m) >> j) & 1u) != 0;
+          if (v_is_ptr(mask_val) && v_ptr(mask_val)->tt == T_BYTES) {
+            Bytes* b = (Bytes*)v_ptr(mask_val);
+            return (j >> 3) < b->len && ((((uint8_t)b->data[j >> 3]) >> (j & 7)) & 1u) != 0;
+          }
+          return false;
+        };
         Dict* kd = pyl_new_dict(vm);
         uint32_t dpos = 1;
         bool any = false;
         for (uint32_t j = 0; j < f->p->nkwonly; j++) {
-          if (j >= 32 || !((kwmask >> j) & 1u)) continue;
+          if (!has_kwdef(j)) continue;
           Value dv = dpos < f->kw_defaults->size ? f->kw_defaults->items[dpos] : VAL_NONE;
           dpos++;
           // 默认值为 None 也必须出现在 __kwdefaults__（掩码位才是"是否有默认"的唯一判据）
