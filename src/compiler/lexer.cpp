@@ -100,7 +100,7 @@ std::vector<Token> Lexer::run() {
       if (pos == before && peekc() == -1) {
         // EOF：补齐
         if (!last_was_newline) {
-          Token t{}; t.kind = TK_NEWLINE; t.line = line; t.src_pos = pos; out.push_back(t);
+          Token t{}; t.kind = TK_NEWLINE; t.line = line; t.src_pos = pos; t.src_end = pos; out.push_back(t);
           last_was_newline = true;
         }
         while (indent_stack.size() > 1) {
@@ -143,7 +143,7 @@ std::vector<Token> Lexer::run() {
       line++;
       if (paren_depth > 0) continue;  // 括号内
       if (!last_was_newline) {
-        Token t{}; t.kind = TK_NEWLINE; t.line = line - 1; t.col = 1; t.src_pos = pos;  // 语句注解终止位
+        Token t{}; t.kind = TK_NEWLINE; t.line = line - 1; t.col = 1; t.src_pos = pos; t.src_end = pos;  // 语句注解终止位
         out.push_back(t);
         last_was_newline = true;
       }
@@ -191,29 +191,34 @@ std::vector<Token> Lexer::run() {
       if (!lex_string(t, raw, fstr, byts)) return {};
       if (fstr) t.kind = TK_FSTRING;
       t.byts = byts ? 1 : 0;
+      t.src_end = pos;
       last_was_newline = false;
       out.push_back(t);
       continue;
     }
     if (c >= '0' && c <= '9') {
       if (!lex_number(t)) return {};
+      t.src_end = pos;
       last_was_newline = false;
       out.push_back(t);
       continue;
     }
     if (c == '.' && peekc(1) >= '0' && peekc(1) <= '9') {
       if (!lex_number(t)) return {};
+      t.src_end = pos;
       last_was_newline = false;
       out.push_back(t);
       continue;
     }
     if (is_name_start(c)) {
       if (!lex_name(t)) return {};
+      t.src_end = pos;
       last_was_newline = false;
       out.push_back(t);
       continue;
     }
     if (!lex_op(t)) return {};
+    t.src_end = pos;
     if (t.kind == TK_OP) {
       if (t.op == P_LP || t.op == P_LB || t.op == P_LC) {
         if (paren_depth == 0) {  // 最外层未闭合开括号（EOF 报错用）

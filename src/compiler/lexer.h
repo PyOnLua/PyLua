@@ -29,6 +29,7 @@ struct Token {
   uint32_t line;
   uint16_t col = 0;
   uint32_t src_pos = 0;
+  uint32_t src_end = 0;   // token 源码结束偏移（不含尾随空白/注释）
   int64_t ival;
   double dval;
   Str* str;          // TK_STRING / TK_NAME / TK_KEYWORD 名

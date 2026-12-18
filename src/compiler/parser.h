@@ -42,6 +42,15 @@ struct Parser {
   bool at_kw(Pkw k) { return cur().kind == TK_KEYWORD && cur().kw == k; }
   bool at_op(Pop o) { return cur().kind == TK_OP && cur().op == o; }
   void advance() { if (cur().kind != TK_EOF) p++; }
+  // 刚消费完的表达式末尾 token 的真实结束偏移（避开下一 token 前的空白/行注释）。
+  uint32_t prev_end_pos() {
+    if (p > 0 && p <= toks.size()) {
+      const Token& pt = toks[p - 1];
+      if (pt.src_end) return pt.src_end;
+      return pt.src_pos;
+    }
+    return annot_src_len;
+  }
 
   // 递归深度（NestGuard 出栈）。
   inline static thread_local int depth = 0;
@@ -339,7 +348,7 @@ struct Parser {
     uint32_t start = cur().src_pos;
     Node* ann = parse_expr();
     if (!ann) return nullptr;
-    uint32_t end = cur().kind == TK_EOF ? annot_src_len : cur().src_pos;
+    uint32_t end = prev_end_pos();
     Str* anns = pyl_str_c(vm, "");
     if (annot_src && end > start && end <= annot_src_len) {
       uint32_t len = end - start;
@@ -680,7 +689,7 @@ struct Parser {
     if (!expect_op(P_LP, "'('")) return nullptr;
     // 参数注解 a: int：保留表达式树（pa->ann，codegen 编成注解 thunk，取 __annotations__ 时才求值）+ 源码原文（pa->ann_src：回切 [表达式首 token src_pos, 下一 token src_pos) 并去尾随空白——源码串格式的数据来源）
     auto annot_text = [&](uint32_t start) -> Str* {
-      uint32_t end = cur().kind == TK_EOF ? annot_src_len : cur().src_pos;
+      uint32_t end = prev_end_pos();
       if (!annot_src || end <= start || end > annot_src_len) return pyl_str_c(vm, "");
       uint32_t len = end - start;
       while (len > 0 && (annot_src[start + len - 1] == ' ' || annot_src[start + len - 1] == '\t' ||

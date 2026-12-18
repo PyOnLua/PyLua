@@ -409,19 +409,22 @@ static Str* repr_impl(VM& vm, Value v, int depth) {
         }
       }
       // CPython 同型：静态（内建）类型只印类名 <class 'int'>
-      const char* nm = ty->name ? ty->name->data : "?";
       Value mv, qv;
-      const char* mod = nullptr;
-      const char* qual = ty->qualname ? ty->qualname->data : nm;
+      Root<Value> pmv(vm, VAL_NONE), pqv(vm, VAL_NONE);
       if (ty->dict) {
         if (dict_get_str(vm, ::pyl::root_arg(vm, ty->dict), pyl_rstr(vm, RID_MODULE), &mv) && v_is_ptr(mv) &&
             v_ptr(mv)->tt == T_STR && ((Str*)v_ptr(mv))->len)
-          mod = ((Str*)v_ptr(mv))->data;
+          pmv.rebind(mv);
         if (ty->prim_kind == 0xFF && ty != vm.object_type &&
             dict_get_str(vm, ::pyl::root_arg(vm, ty->dict), pyl_str_c(vm, "__qualname__"), &qv) && v_is_ptr(qv) &&
             v_ptr(qv)->tt == T_STR)
-          qual = ((Str*)v_ptr(qv))->data;
+          pqv.rebind(qv);
       }
+      const char* nm = ty->name ? ty->name->data : "?";
+      const char* mod = nullptr;
+      const char* qual = ty->qualname ? ty->qualname->data : nm;
+      if (v_is_ptr(pmv.get())) mod = ((Str*)v_ptr(pmv.get()))->data;
+      if (v_is_ptr(pqv.get())) qual = ((Str*)v_ptr(pqv.get()))->data;
       if (ty->prim_kind != 0xFF || ty == vm.object_type) qual = nm;
       if (!mod || strcmp(mod, "builtins") == 0) return pyl_str_fmt(vm, "<class '%s'>", qual);
       return pyl_str_fmt(vm, "<class '%s.%s'>", mod, qual);

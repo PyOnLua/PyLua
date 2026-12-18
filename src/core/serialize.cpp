@@ -1041,11 +1041,14 @@ Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
     kbuf.push_back('.');
     kbuf.append(qn->data, qn->len);
     Str* key = pyl_str_new(vm, kbuf.data(), (uint32_t)kbuf.size(), false);
+    Root<Value> pkey(vm, v_ptrv(key));
     Value old;
-    if (dict_get_str(vm, ::pyl::root_arg(vm, reg.get()), key, &old)) {
+    if (dict_get_str(vm, ::pyl::root_arg(vm, reg.get()), (Str*)v_ptr(pkey.get()), &old)) {
       if (old == c) continue;  // 同一类重复登记 = 幂等
+      key = (Str*)v_ptr(pkey.get());
       pyl_error(vm, EXC_VALUE, "duplicate class registration: %.*s", (int)key->len, key->data);
     }
+    key = (Str*)v_ptr(pkey.get());
     dict_set_str(vm, ::pyl::root_arg(vm, reg.get()), key, c);
   }
   return VAL_NONE;

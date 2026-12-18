@@ -7996,6 +7996,149 @@ gc.collect()
   mark("[w1w6] done\n");
 }
 
+static void test_audit18_attr_reentry() {
+  mark("[audit18attr] enter\n");
+  VM* vm = vm_create();
+  if (!vm) { CHECK(false); return; }
+  const char* src = R"PY(
+import gc
+seen = []
+expected_val = [1, 2, 3]
+name_set = 'a-b-' + ('z' * 80)
+def got_setattr(name, value):
+    seen.append((name, value))
+class SetHook:
+    def __get__(self, obj, objtype):
+        gc.collect()
+        return got_setattr
+seen_del = []
+name_del = 'c-d-' + ('z' * 80)
+def got_delattr(name):
+    seen_del.append(name)
+class DelHook:
+    def __get__(self, obj, objtype):
+        gc.collect()
+        return got_delattr
+class C:
+    __setattr__ = SetHook()
+    __delattr__ = DelHook()
+c = C()
+setattr(c, name_set, expected_val)
+assert len(seen) == 1
+assert seen[0][0] is name_set
+assert seen[0][1] is expected_val
+delattr(c, name_del)
+assert len(seen_del) == 1 and seen_del[0] is name_del
+)PY";
+  CHECK(pyl_run_source(*vm, src, (uint32_t)strlen(src), "<audit18attr>") == 0);
+
+  const char* src2 = R"PY(
+import gc, sys
+M = (1 << 64) - 1
+C1 = 0xBF58476D1CE4E5B9
+C2 = 0x94D049BB133111EB
+def modinv(a):
+    x = 1
+    for _ in range(7):
+        x = (x * (2 - a * x)) & M
+    return x
+IC1 = modinv(C1)
+IC2 = modinv(C2)
+def unxor(x, s):
+    y = x
+    k = s
+    while k < 64:
+        y ^= y >> k
+        k *= 2
+    return y & M
+def inv_mix(h):
+    x = unxor(h & M, 31)
+    x = (x * IC2) & M
+    x = unxor(x, 27)
+    x = (x * IC1) & M
+    x = unxor(x, 30)
+    return x
+def to_signed(u):
+    return u - (1 << 64) if u >= (1 << 63) else u
+def make_name(tag):
+    return 'n-' + tag + '-' + ('x' * 70)
+class K:
+    def __init__(self, h):
+        self.h = h
+    def __hash__(self):
+        return self.h
+    def __eq__(self, other):
+        gc.collect()
+        return False
+def key_for(s):
+    return K(to_signed(inv_mix(hash(s))))
+def fn():
+    pass
+fd = fn.__dict__
+n1 = make_name('g')
+fd[key_for(n1)] = 1
+try:
+    getattr(fn, n1)
+    raise AssertionError('getattr unexpectedly succeeded')
+except AttributeError as e:
+    assert n1 in str(e)
+assert hasattr(fn, n1) is False
+n2 = make_name('s')
+fd[key_for(n2)] = 2
+v2 = [1, 2, 3]
+setattr(fn, n2, v2)
+assert fd.get(n2) is v2
+delattr(fn, n2)
+assert n2 not in fd
+class O:
+    pass
+o = O()
+od = o.__dict__
+n3 = make_name('i')
+od[key_for(n3)] = 1
+v3 = [4, 5, 6]
+setattr(o, n3, v3)
+assert od.get(n3) is v3
+assert getattr(o, n3) is v3
+delattr(o, n3)
+assert n3 not in od
+mod = sys.modules[__name__]
+n4 = make_name('m')
+mod.__dict__[key_for(n4)] = 1
+assert getattr(mod, n4, 'default') == 'default'
+assert hasattr(mod, n4) is False
+)PY";
+  CHECK(pyl_run_source(*vm, src2, (uint32_t)strlen(src2), "<audit18attr2>") == 0);
+  vm_destroy(vm);
+  mark("[audit18attr] done\n");
+}
+
+static void test_audit18_annotation_comments() {
+  mark("[audit18ann] enter\n");
+  VM* vm = vm_create();
+  if (!vm) { CHECK(false); return; }
+  const char* src = R"PY(
+from __future__ import annotations
+import sys
+mod_x: int  # module comment
+class C:
+    x: int  # class comment
+def f(a: int,  # param a
+      b: str  # param b
+      ) -> bool:  # ret
+    return True
+def g(x: list[int]) -> str:  # trailing
+    return ''
+assert sys.modules[__name__].__annotations__['mod_x'] == 'int'
+assert C.__annotations__['x'] == 'int'
+assert f.__annotations__ == {'a': 'int', 'b': 'str', 'return': 'bool'}
+assert g.__annotations__ == {'x': 'list[int]', 'return': 'str'}
+)PY";
+  CHECK(pyl_run_source(*vm, src, (uint32_t)strlen(src), "<audit18ann>") == 0);
+  vm_destroy(vm);
+  mark("[audit18ann] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -8122,6 +8265,8 @@ int main(int argc, char** argv) {
     {"host_engine_foreign_exc", test_host_engine_foreign_exc},
     {"host_async_cstr_abi", test_host_async_cstr_abi},
     {"host_abi_fixes", test_host_abi_fixes},
+    {"audit18_attr_reentry", test_audit18_attr_reentry},
+    {"audit18_annotation_comments", test_audit18_annotation_comments},
     {"audit16_critical", test_audit16_critical},
     {"audit16_high", test_audit16_high},
     {"audit16_p0", test_audit16_p0},
