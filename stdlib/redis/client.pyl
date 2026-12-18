@@ -24,6 +24,7 @@ from redis.commands.geo import GeoCommands
 from redis.commands.server import ServerCommands
 from redis.commands.pubsub_cmds import PubSubCommands
 from redis.commands.scripting import ScriptingCommands
+from redis.commands.streams import StreamCommands
 
 EMPTY_RESPONSE = 'EMPTY_RESPONSE'
 NEVER_DECODE = 'NEVER_DECODE'
@@ -42,6 +43,7 @@ class Redis(
     ServerCommands,
     PubSubCommands,
     ScriptingCommands,
+    StreamCommands,
 ):
     def __init__(
         self,

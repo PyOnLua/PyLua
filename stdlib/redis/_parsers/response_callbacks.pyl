@@ -45,6 +45,17 @@ from redis._parsers.helpers import (
     zpop_score_pairs_unified,
     zpop_score_pairs_resp3_unified,
     zpop_score_pairs_resp3_to_resp2_legacy,
+    parse_stream_list,
+    parse_list_of_dicts,
+    parse_list_of_dicts_resp3,
+    parse_xclaim,
+    parse_xautoclaim,
+    parse_xinfo_stream,
+    parse_xread,
+    parse_xread_resp3,
+    parse_xread_unified,
+    parse_xread_resp3_to_resp2_legacy,
+    parse_xpending,
     _to_int,
 )
 
@@ -208,6 +219,17 @@ _RedisCallbacks = {
     'SSCAN': parse_scan,
     'TIME': _time,
     'ZSCAN': parse_zscan,
+    'XRANGE': parse_stream_list,
+    'XREVRANGE': parse_stream_list,
+    'XREAD': parse_xread,
+    'XREADGROUP': parse_xread,
+    'XCLAIM': parse_xclaim,
+    'XAUTOCLAIM': parse_xautoclaim,
+    'XPENDING': parse_xpending,
+    'XGROUP CREATE': bool_ok,
+    'XGROUP SETID': bool_ok,
+    'XGROUP DESTROY': _bool,
+    'XINFO STREAM': parse_xinfo_stream,
 }
 
 _RedisCallbacksRESP2 = {
@@ -230,6 +252,8 @@ _RedisCallbacksRESP2 = {
     'RESET': _str_if,
     'ZADD': parse_zadd,
     'ZMSCORE': parse_zmscore,
+    'XINFO CONSUMERS': parse_list_of_dicts,
+    'XINFO GROUPS': parse_list_of_dicts,
 }
 
 _RedisCallbacksRESP3 = {
@@ -244,6 +268,9 @@ _RedisCallbacksRESP3 = {
     ),
     **string_keys_to_dict('ZREVRANK ZRANK', _zrank_resp3),
     'CONFIG GET': parse_config_get_resp3_to_resp2_legacy,
+    **string_keys_to_dict('XREAD XREADGROUP', parse_xread_resp3),
+    'XINFO CONSUMERS': parse_list_of_dicts_resp3,
+    'XINFO GROUPS': parse_list_of_dicts_resp3,
 }
 
 _RedisCallbacksRESP2Unified = {}
@@ -266,6 +293,8 @@ for _k, _v in string_keys_to_dict(
     _RedisCallbacksRESP2Unified[_k] = _v
 _RedisCallbacksRESP2Unified['ZSCAN'] = parse_zscan_unified
 _RedisCallbacksRESP2Unified['GEOPOS'] = _geopos_unified
+_RedisCallbacksRESP2Unified['XREAD'] = parse_xread_unified
+_RedisCallbacksRESP2Unified['XREADGROUP'] = parse_xread_unified
 
 _RedisCallbacksRESP3Unified = {}
 for _k in _RedisCallbacksRESP3:
@@ -284,6 +313,8 @@ _RedisCallbacksRESP3Unified['GEOHASH'] = _map_str
 _RedisCallbacksRESP3Unified['CLIENT GETNAME'] = _str_if
 _RedisCallbacksRESP3Unified['RESET'] = _str_if
 _RedisCallbacksRESP3Unified['GEOPOS'] = _geopos_unified
+_RedisCallbacksRESP3Unified['XREAD'] = parse_xread_unified
+_RedisCallbacksRESP3Unified['XREADGROUP'] = parse_xread_unified
 
 _RedisCallbacksRESP3toRESP2Legacy = {
     **string_keys_to_dict('SDIFF SINTER SMEMBERS SUNION', _set_or_empty),
@@ -301,6 +332,9 @@ _RedisCallbacksRESP3toRESP2Legacy = {
     'GEOHASH': _map_str,
     'GEOPOS': _geopos_legacy,
     'RESET': _str_if,
+    **string_keys_to_dict('XREAD XREADGROUP', parse_xread_resp3_to_resp2_legacy),
+    'XINFO CONSUMERS': parse_list_of_dicts_resp3,
+    'XINFO GROUPS': parse_list_of_dicts_resp3,
 }
 
 

@@ -1,0 +1,147 @@
+# 810 — RSS P8：Streams 命令 + 响应回调（XRANGE/XREAD/XREADGROUP/XCLAIM/XAUTOCLAIM/XPENDING/XINFO）
+import threads
+import redis
+
+
+def bulk(s):
+    if isinstance(s, str):
+        s = s.encode()
+    return b'$' + str(len(s)).encode() + b'\r\n' + s + b'\r\n'
+
+
+def arr(*items):
+    out = b'*' + str(len(items)).encode() + b'\r\n'
+    for it in items:
+        out = out + it
+    return out
+
+
+def num(n):
+    return b':' + str(n).encode() + b'\r\n'
+
+
+def entry(i, fields):
+    parts = []
+    for kv in fields:
+        parts.append(bulk(kv))
+    return arr(bulk(i), arr(*parts))
+
+
+e1 = entry('1000-0', ['f', 'v'])
+e2 = entry('1000-1', ['f', 'v2'])
+
+plan = [
+    {'reply': bulk('1000-0')},                                             # 1 xadd
+    {'reply': bulk('1000-1')},                                             # 2 xadd maxlen
+    {'reply': num(2)},                                                     # 3 xlen
+    {'reply': arr(e1, e2)},                                                # 4 xrange
+    {'reply': arr(e2)},                                                    # 5 xrevrange
+    {'reply': arr(arr(bulk('s'), arr(e1)))},                               # 6 xread
+    {'reply': b'*-1\r\n'},                                                 # 7 xread empty
+    {'reply': num(1)},                                                     # 8 xdel
+    {'reply': num(1)},                                                     # 9 xtrim
+    {'reply': b'+OK\r\n'},                                                 # 10 xgroup_create
+    {'reply': num(1)},                                                     # 11 xgroup_destroy
+    {'reply': num(1)},                                                     # 12 xack
+    {'reply': arr(arr(bulk('s'), arr(e1)))},                               # 13 xreadgroup
+    {'reply': arr(bulk('length'), num(2),
+                  bulk('last-generated-id'), bulk('1000-0'),
+                  bulk('first-entry'), e1,
+                  bulk('last-entry'), e2)},                                # 14 xinfo_stream
+    {'reply': arr(arr(bulk('name'), bulk('g'), bulk('consumers'), num(1),
+                      bulk('pending'), num(0), bulk('last-delivered-id'), bulk('1000-1')))},  # 15 xinfo_groups
+    {'reply': arr(arr(bulk('name'), bulk('c1'), bulk('pending'), num(0), bulk('idle'), num(5)))},  # 16 xinfo_consumers
+    {'reply': arr(bulk('1000-0'))},                                        # 17 xclaim justid
+    {'reply': arr(e1)},                                                    # 18 xclaim
+    {'reply': arr(bulk('0'), arr(e1), arr())},                             # 19 xautoclaim
+    {'reply': arr(bulk('0'), arr(bulk('1000-0')), arr())},                 # 20 xautoclaim justid
+    {'reply': arr(num(1), bulk('0-0'), bulk('1-0'), arr(arr(bulk('c1'), num(1))))},  # 21 xpending
+    {'reply': arr(arr(bulk('1000-0'), bulk('c1'), num(123), num(4)))},     # 22 xpending_range
+]
+
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan,), channels=[ch])
+port = threads.recv(ch)
+
+r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+assert r.xadd('s', {'f': 'v'}) == b'1000-0'
+assert r.xadd('s', {'f': 'v2'}, id='*', maxlen=100) == b'1000-1'
+assert r.xlen('s') == 2
+assert r.xrange('s', '-', '+') == [(b'1000-0', {b'f': b'v'}), (b'1000-1', {b'f': b'v2'})]
+assert r.xrevrange('s') == [(b'1000-1', {b'f': b'v2'})]
+assert r.xread({'s': '0-0'}, count=1) == [[b's', [(b'1000-0', {b'f': b'v'})]]]
+assert r.xread({'s': '9999-0'}) == []
+assert r.xdel('s', '1000-1') == 1
+assert r.xtrim('s', maxlen=1) == 1
+assert r.xgroup_create('s', 'g', '$', mkstream=True) is True
+assert r.xgroup_destroy('s', 'g') is True
+assert r.xack('s', 'g', '1000-0') == 1
+assert r.xreadgroup('g', 'c', {'s': '>'}) == [[b's', [(b'1000-0', {b'f': b'v'})]]]
+info = r.xinfo_stream('s')
+assert info == {
+    'length': 2,
+    'last-generated-id': b'1000-0',
+    'first-entry': (b'1000-0', {b'f': b'v'}),
+    'last-entry': (b'1000-1', {b'f': b'v2'}),
+}, info
+groups = r.xinfo_groups('s')
+assert groups == [{'name': b'g', 'consumers': 1, 'pending': 0, 'last-delivered-id': b'1000-1'}], groups
+cons = r.xinfo_consumers('s', 'g')
+assert cons == [{'name': b'c1', 'pending': 0, 'idle': 5}], cons
+assert r.xclaim('s', 'g', 'c', 5000, ['1000-0'], justid=True) == [b'1000-0']
+assert r.xclaim('s', 'g', 'c', 5000, ['1000-0'], idle=100) == [(b'1000-0', {b'f': b'v'})]
+ac = r.xautoclaim('s', 'g', 'c', 5000, '0-0', count=10)
+assert ac == [b'0', [(b'1000-0', {b'f': b'v'})], []], ac
+acj = r.xautoclaim('s', 'g', 'c', 5000, '0-0', justid=True)
+assert acj == [b'1000-0'], acj
+pend = r.xpending('s', 'g')
+assert pend == {'pending': 1, 'min': b'0-0', 'max': b'1-0',
+                'consumers': [{'name': b'c1', 'pending': 1}]}, pend
+pr = r.xpending_range('s', 'g', '-', '+', 10)
+assert pr == [{'message_id': b'1000-0', 'consumer': b'c1',
+               'time_since_delivered': 123, 'times_delivered': 4}], pr
+
+# 参数校验（不发命令）
+for bad in (
+    lambda: r.xadd('s', {}),
+    lambda: r.xadd('s', {'f': 'v'}, maxlen=1, minid='0'),
+    lambda: r.xread({}),
+    lambda: r.xrange('s', count=0),
+    lambda: r.xtrim('s'),
+    lambda: r.xclaim('s', 'g', 'c', 0, []),
+):
+    try:
+        bad()
+        raise AssertionError('stream bad args accepted')
+    except redis.DataError:
+        pass
+
+# withscores 无关；RESP3 XREAD legacy 形状
+r.close()
+recs = threads.join(t)
+assert recs[0] == [b'XADD', b's', b'*', b'f', b'v'], recs[0]
+assert recs[1] == [b'XADD', b's', b'MAXLEN', b'~', b'100', b'*', b'f', b'v2'], recs[1]
+assert recs[5] == [b'XREAD', b'COUNT', b'1', b'STREAMS', b's', b'0-0'], recs[5]
+assert recs[9] == [b'XGROUP', b'CREATE', b's', b'g', b'$', b'MKSTREAM'], recs[9]
+assert recs[16] == [b'XCLAIM', b's', b'g', b'c', b'5000', b'1000-0', b'JUSTID'], recs[16]
+assert recs[20] == [b'XPENDING', b's', b'g'], recs[20]
+assert recs[21] == [b'XPENDING', b's', b'g', b'-', b'+', b'10'], recs[21]
+print('810 streams resp2 ok')
+
+# ---- RESP3 legacy：XREAD map → legacy RESP2 list 形状 ----
+plan3 = [
+    {'reply': b'%1\r\n$6\r\nserver\r\n$5\r\nredis\r\n'},
+    {'reply': b'%1\r\n$1\r\ns\r\n*1\r\n' + e1},
+]
+ch3 = threads.channel(4)
+t3 = threads.spawn('pyl_redis_fake_srv.serve', args=(plan3,), channels=[ch3])
+port3 = threads.recv(ch3)
+r3 = redis.Redis(host='127.0.0.1', port=port3)
+out3 = r3.xread({'s': '0-0'})
+assert out3 == [[b's', [(b'1000-0', {b'f': b'v'})]]], out3
+r3.close()
+recs3 = threads.join(t3)
+assert recs3[0] == [b'HELLO', b'3'] and recs3[1] == [b'XREAD', b'STREAMS', b's', b'0-0'], recs3
+print('810 streams resp3 legacy ok')
+
+print('810 done')
