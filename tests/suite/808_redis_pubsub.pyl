@@ -1,0 +1,106 @@
+# 808 — RSS P6：PubSub 对象（RESP2 数组 / RESP3 PUSH / 超时半帧保持 / 模式订阅）
+import threads
+import redis
+
+
+def run(plan, fn):
+    ch = threads.channel(4)
+    t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan,), channels=[ch])
+    port = threads.recv(ch)
+    try:
+        res = fn(port)
+    finally:
+        recs = threads.join(t)
+    return res, recs
+
+
+# ---- 1) RESP2 订阅/消息/超时/取消订阅 ----
+plan1 = [
+    {'reply': b'*3\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n:1\r\n'},
+    {'no_read': True, 'delay': 0.25, 'reply': b'*3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$5\r\nhello\r\n'},
+    {'reply': b'*3\r\n$11\r\nunsubscribe\r\n$2\r\nch\r\n:0\r\n'},
+]
+
+
+def body1(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+    ps = r.pubsub()
+    assert ps.subscribed is False
+    assert ps.get_message(timeout=0.01) is None
+    ps.subscribe('ch')
+    assert ps.subscribed is True
+    m = ps.get_message(timeout=1.0)
+    assert m == {'type': 'subscribe', 'pattern': None, 'channel': b'ch', 'data': 1}, m
+    # 超时小于服务端延迟：返回 None，连接保持可用且半帧/未到帧不丢
+    assert ps.get_message(timeout=0.05) is None
+    m2 = ps.get_message(timeout=2.0)
+    assert m2 == {'type': 'message', 'pattern': None, 'channel': b'ch', 'data': b'hello'}, m2
+    ps.unsubscribe('ch')
+    m3 = ps.get_message(timeout=1.0)
+    assert m3['type'] == 'unsubscribe' and m3['channel'] == b'ch', m3
+    assert ps.subscribed is False
+    ps.close()
+    r.close()
+
+
+res1, recs1 = run(plan1, body1)
+assert recs1 == [[b'SUBSCRIBE', b'ch'], [b'UNSUBSCRIBE', b'ch']], recs1
+print('808 resp2 pubsub ok')
+
+# ---- 2) RESP3 PUSH 推送（默认 protocol=None → HELLO 3） ----
+plan2 = [
+    {'reply': b'%1\r\n$6\r\nserver\r\n$5\r\nredis\r\n'},                                  # HELLO 3
+    {'reply': b'>3\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n:1\r\n'},                            # SUBSCRIBE ack PUSH
+    {'no_read': True, 'reply': b'>3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$5\r\nhello\r\n'},    # message PUSH
+    {'reply': b'>3\r\n$11\r\nunsubscribe\r\n$2\r\nch\r\n:0\r\n'},                         # UNSUBSCRIBE ack PUSH
+]
+
+
+def body2(port):
+    r = redis.Redis(host='127.0.0.1', port=port)
+    ps = r.pubsub()
+    ps.subscribe('ch')
+    m = ps.get_message(timeout=1.0)
+    assert m == {'type': 'subscribe', 'pattern': None, 'channel': b'ch', 'data': 1}, m
+    m2 = ps.get_message(timeout=1.0)
+    assert m2 == {'type': 'message', 'pattern': None, 'channel': b'ch', 'data': b'hello'}, m2
+    ps.unsubscribe('ch')
+    m3 = ps.get_message(timeout=1.0)
+    assert m3['type'] == 'unsubscribe' and ps.subscribed is False, m3
+    ps.close()
+    r.close()
+
+
+res2, recs2 = run(plan2, body2)
+assert recs2[0] == [b'HELLO', b'3'] and recs2[1] == [b'SUBSCRIBE', b'ch'], recs2
+print('808 resp3 push pubsub ok')
+
+# ---- 3) psubscribe/pmessage ----
+plan3 = [
+    {'reply': b'*3\r\n$10\r\npsubscribe\r\n$3\r\nch*\r\n:1\r\n'},
+    {'no_read': True, 'reply': b'*4\r\n$8\r\npmessage\r\n$3\r\nch*\r\n$5\r\nch123\r\n$2\r\nhi\r\n'},
+]
+
+
+def body3(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+    ps = r.pubsub()
+    ps.psubscribe('ch*')
+    m = ps.get_message(timeout=1.0)
+    assert m['type'] == 'psubscribe' and m['channel'] == b'ch*', m
+    m2 = ps.get_message(timeout=1.0)
+    assert m2 == {
+        'type': 'pmessage',
+        'pattern': b'ch*',
+        'channel': b'ch123',
+        'data': b'hi',
+    }, m2
+    ps.close()
+    r.close()
+
+
+res3, recs3 = run(plan3, body3)
+assert recs3 == [[b'PSUBSCRIBE', b'ch*']], recs3
+print('808 psubscribe ok')
+
+print('808 done')

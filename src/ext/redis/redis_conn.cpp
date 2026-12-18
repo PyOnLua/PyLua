@@ -228,16 +228,20 @@ pyl_value read_impl(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, bool has_time
     bool use_deadline = false;
     if (nonblock) {
         if (has_timeout) {
-            deadline = timeout_val >= 0 ? now_sec() + timeout_val : -1;
-            use_deadline = true;
+            if (timeout_val >= 0) {
+                deadline = now_sec() + timeout_val;
+                use_deadline = true;
+            }
         } else if (co->socket_timeout > 0) {
             deadline = now_sec() + co->socket_timeout;
             use_deadline = true;
         }
     } else if (has_timeout) {
         // 阻塞连接显式读超时：等待就绪后超时报 TimeoutError（默认走 socket SO_RCVTIMEO）
-        deadline = timeout_val >= 0 ? now_sec() + timeout_val : -1;
-        use_deadline = deadline >= 0;
+        if (timeout_val >= 0) {
+            deadline = now_sec() + timeout_val;
+            use_deadline = true;
+        }
     }
     for (;;) {
         // 1) 先消费 reader 里已解析的答复（pipeline 批量回复可能已全部在缓冲中，

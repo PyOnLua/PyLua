@@ -1,0 +1,266 @@
+# redis.pubsub — 同步 PubSub（专用非阻塞连接；RESP2 数组 / RESP3 PUSH 统一归一化）
+from redis.exceptions import PubSubError
+from redis.utils import str_if_bytes
+
+
+class PubSub:
+    PUBLISH_MESSAGE_TYPES = ('message', 'pmessage', 'smessage')
+    UNSUBSCRIBE_MESSAGE_TYPES = ('unsubscribe', 'punsubscribe', 'sunsubscribe')
+
+    def __init__(self, connection_pool, shard_hint=None, ignore_subscribe_messages=False, encoder=None):
+        self.connection_pool = connection_pool
+        self.shard_hint = shard_hint
+        self.ignore_subscribe_messages = ignore_subscribe_messages
+        self.connection = None
+        self.encoder = encoder if encoder is not None else self.connection_pool.get_encoder()
+        self.channels = {}
+        self.patterns = {}
+        self.shard_channels = {}
+        self.pending_unsubscribe_channels = set()
+        self.pending_unsubscribe_patterns = set()
+        self.pending_unsubscribe_shard_channels = set()
+
+    @property
+    def subscribed(self):
+        return bool(self.channels or self.patterns or self.shard_channels)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.reset()
+
+    def reset(self):
+        if self.connection is not None:
+            conn = self.connection
+            self.connection = None
+            try:
+                conn.disconnect()
+            except Exception:
+                pass
+        self.channels = {}
+        self.patterns = {}
+        self.shard_channels = {}
+        self.pending_unsubscribe_channels = set()
+        self.pending_unsubscribe_patterns = set()
+        self.pending_unsubscribe_shard_channels = set()
+
+    def close(self):
+        self.reset()
+
+    def _make_connection(self):
+        kw = dict(self.connection_pool.connection_kwargs)
+        kw['mode'] = 'nonblocking'
+        cls = self.connection_pool.connection_class
+        conn = cls(**kw)
+        conn.connect()
+        return conn
+
+    def _ensure_connection(self):
+        if self.connection is None:
+            self.connection = self._make_connection()
+        elif not self.connection.is_connected:
+            self.connection.connect()
+        return self.connection
+
+    def _key(self, k):
+        enc = self.encoder.encode(k)
+        if self.encoder.decode_responses:
+            return enc.decode(self.encoder.encoding, self.encoder.encoding_errors)
+        return enc
+
+    def execute_command(self, *args):
+        '只发送命令，不解析回复（订阅确认与消息统一在读取路径消费）'
+        conn = self._ensure_connection()
+        conn.send_command(*args)
+
+    def subscribe(self, *args, **kwargs):
+        names = []
+        handlers = {}
+        for a in args:
+            if isinstance(a, (list, tuple)):
+                names.extend(a)
+            else:
+                names.append(a)
+        for k in kwargs:
+            names.append(k)
+            handlers[self._key(k)] = kwargs[k]
+        if not names:
+            return
+        self.execute_command('SUBSCRIBE', *names)
+        for a in names:
+            k = self._key(a)
+            self.channels[k] = handlers.get(k, None)
+            self.pending_unsubscribe_channels.discard(k)
+
+    def unsubscribe(self, *args):
+        names = []
+        for a in args:
+            if isinstance(a, (list, tuple)):
+                names.extend(a)
+            else:
+                names.append(a)
+        for a in names:
+            self.pending_unsubscribe_channels.add(self._key(a))
+        if names:
+            self.execute_command('UNSUBSCRIBE', *names)
+        else:
+            for k in self.channels:
+                self.pending_unsubscribe_channels.add(k)
+            self.execute_command('UNSUBSCRIBE')
+
+    def psubscribe(self, *args, **kwargs):
+        names = []
+        handlers = {}
+        for a in args:
+            if isinstance(a, (list, tuple)):
+                names.extend(a)
+            else:
+                names.append(a)
+        for k in kwargs:
+            names.append(k)
+            handlers[self._key(k)] = kwargs[k]
+        if not names:
+            return
+        self.execute_command('PSUBSCRIBE', *names)
+        for a in names:
+            k = self._key(a)
+            self.patterns[k] = handlers.get(k, None)
+            self.pending_unsubscribe_patterns.discard(k)
+
+    def punsubscribe(self, *args):
+        names = []
+        for a in args:
+            if isinstance(a, (list, tuple)):
+                names.extend(a)
+            else:
+                names.append(a)
+        for a in names:
+            self.pending_unsubscribe_patterns.add(self._key(a))
+        if names:
+            self.execute_command('PUNSUBSCRIBE', *names)
+        else:
+            for k in self.patterns:
+                self.pending_unsubscribe_patterns.add(k)
+            self.execute_command('PUNSUBSCRIBE')
+
+    def ssubscribe(self, *args, **kwargs):
+        names = []
+        for a in args:
+            if isinstance(a, (list, tuple)):
+                names.extend(a)
+            else:
+                names.append(a)
+        if not names:
+            return
+        self.execute_command('SSUBSCRIBE', *names)
+        for a in names:
+            self.shard_channels[self._key(a)] = None
+
+    def sunsubscribe(self, *args):
+        names = []
+        for a in args:
+            if isinstance(a, (list, tuple)):
+                names.extend(a)
+            else:
+                names.append(a)
+        if names:
+            self.execute_command('SUNSUBSCRIBE', *names)
+        else:
+            self.execute_command('SUNSUBSCRIBE')
+
+    def ping(self, message=None):
+        args = ['PING', message] if message is not None else ['PING']
+        return self.execute_command(*args)
+
+    def parse_response(self, block=True, timeout=0):
+        conn = self.connection
+        if conn is None:
+            raise RuntimeError(
+                'pubsub connection not set: did you forget to call subscribe() or psubscribe()?'
+            )
+        if block:
+            response = conn.read_response(push_request=True, timeout=-1)
+        else:
+            response = conn.read_response(push_request=True, timeout=timeout)
+        if response is None:
+            return None
+        return response
+
+    def get_message(self, ignore_subscribe_messages=False, timeout=0.0):
+        if not self.subscribed:
+            return None
+        block = timeout is None
+        response = self.parse_response(block=block, timeout=timeout if timeout is not None else 0)
+        if response is not None:
+            return self.handle_message(response, ignore_subscribe_messages)
+        return None
+
+    def handle_message(self, response, ignore_subscribe_messages=False):
+        if response is None:
+            return None
+        if isinstance(response, (bytes, bytearray)):
+            response = [b'pong', bytes(response)] if response != b'PONG' else [b'pong', b'']
+        elif isinstance(response, str):
+            response = ['pong', response] if response != 'PONG' else ['pong', '']
+        if not response:
+            return None
+        message_type = str_if_bytes(response[0])
+        if message_type == 'pmessage':
+            message = {
+                'type': message_type,
+                'pattern': response[1],
+                'channel': response[2],
+                'data': response[3] if len(response) > 3 else None,
+            }
+        elif message_type == 'pong':
+            message = {
+                'type': message_type,
+                'pattern': None,
+                'channel': None,
+                'data': response[1] if len(response) > 1 else None,
+            }
+        else:
+            message = {
+                'type': message_type,
+                'pattern': None,
+                'channel': response[1] if len(response) > 1 else None,
+                'data': response[2] if len(response) > 2 else None,
+            }
+        if message_type in self.UNSUBSCRIBE_MESSAGE_TYPES:
+            if message_type == 'punsubscribe':
+                pattern = response[1] if len(response) > 1 else None
+                if pattern in self.pending_unsubscribe_patterns:
+                    self.pending_unsubscribe_patterns.discard(pattern)
+                    self.patterns.pop(pattern, None)
+            elif message_type == 'sunsubscribe':
+                ch = response[1] if len(response) > 1 else None
+                if ch in self.pending_unsubscribe_shard_channels:
+                    self.pending_unsubscribe_shard_channels.discard(ch)
+                    self.shard_channels.pop(ch, None)
+            else:
+                channel = response[1] if len(response) > 1 else None
+                if channel in self.pending_unsubscribe_channels:
+                    self.pending_unsubscribe_channels.discard(channel)
+                    self.channels.pop(channel, None)
+        if message_type in self.PUBLISH_MESSAGE_TYPES:
+            handler = None
+            if message_type == 'pmessage':
+                handler = self.patterns.get(message['pattern'], None)
+            elif message_type == 'smessage':
+                handler = self.shard_channels.get(message['channel'], None)
+            else:
+                handler = self.channels.get(message['channel'], None)
+            if handler is not None:
+                handler(message)
+                return None
+        elif message_type != 'pong':
+            if ignore_subscribe_messages or self.ignore_subscribe_messages:
+                return None
+        return message
+
+    def listen(self):
+        while self.subscribed:
+            response = self.handle_message(self.parse_response(block=True))
+            if response is not None:
+                yield response
