@@ -364,7 +364,7 @@ Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b) {
       if (pl != VAL_UNDEF) {
         Rid r0 = iop_rid(op);
         Value f0 = r0 == RID_COUNT ? VAL_UNDEF : type_find_attr(vm, in->type, pyl_rstr(vm, r0));
-        if (!(v_is_ptr(f0) && v_ptr(f0)->tt == T_FUNCTION)) {
+        if (f0 == VAL_UNDEF || !v_is_ptr(f0)) {
           Value bp = b;
           if (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE) {
             Instance* ib = (Instance*)v_ptr(b);

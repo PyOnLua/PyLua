@@ -1294,7 +1294,6 @@ static void gc_trav_weakref(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
   heap.note_weak_slot(&w->referent);
   if (w->callback != VAL_NONE) gc_mark_value(v, &w->callback);
 }
-static void gc_free_weakref(VM&, GCObject*) {}
 // 待 drain 的 (cb, referent) 对入队（alloc_fn 手工管理——VM 禁 vector 纪律）返回 false=扩容拿不到内存、未入队（旧队完好）。
 static bool weak_pending_push(VM& vm, Value cb, Value ref) {
   if (vm.weak_pending_n == vm.weak_pending_cap) {
@@ -1429,7 +1428,7 @@ static bool gc_type_movable(TypeTag tt) {
 static uint32_t gc_desc_flags(TypeTag tt) {
   uint32_t f = gc_type_movable(tt) ? mm::kTypeMovable : mm::kTypeNonMoving;
   if (g_gc_has_payload[tt]) f |= mm::kTypeHasPayload;
-  if (tt == T_STR || tt == T_BYTES || tt == T_U32STR)
+  if (tt == T_STR)
     f |= mm::kTypeHasInteriorPointers;
   if (tt == T_WEAKREF) f |= mm::kTypeWeak;
   // 协程栈/gen_* 由解释器与协程状态机直接改写（非屏障），原子收尾须强制重扫其活对象。
@@ -1543,7 +1542,7 @@ static void gc_register_builtins_static() {
   gc_register_type(T_LRU,       "_lru_cache_wrapper", gc_trav_lru, gc_free_lru);
   gc_register_type(T_CHANNEL,   "channel",   gc_trav_none, gc_free_channel);
   gc_register_type(T_THREAD,    "thread",    gc_trav_none, gc_free_thread);
-  gc_register_type(T_WEAKREF,   "weakref",   gc_trav_weakref, gc_free_weakref);
+  gc_register_type(T_WEAKREF,   "weakref",   gc_trav_weakref, gc_free_none);
   gc_register_type(T_PLUGIN,    "plugin",    gc_trav_plugin, gc_free_plugin);
   gc_register_type(T_DECIMAL,   "decimal",   gc_trav_none, gc_free_decimal);
   gc_register_type(T_DECCTX,    "decctx",    gc_trav_decctx, gc_free_none);

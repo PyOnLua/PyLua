@@ -855,6 +855,28 @@ int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
         if (cf != VAL_UNDEF && v_is_ptr(cf) && definer != vm.prim_types[PK_TYPE] &&
             definer != vm.object_type) {
           uint8_t cft = v_ptr(cf)->tt;
+          if (cft == T_WRAPPER) {
+            Wrapper* w = (Wrapper*)v_ptr(cf);
+            if (w->kind == W_STATICMETHOD) {
+              co->stack[func_idx] = w->a;
+              return precall(vm, func_idx, nargs, kw, hops + 1);
+            }
+            if (w->kind == W_CLASSMETHOD) {
+              memmove(vm.co->stack + func_idx + 2, vm.co->stack + func_idx + 1, nargs * sizeof(Value));
+              vm.co->stack[func_idx + 1] = v_ptrv(mt);
+              vm.co->stack[func_idx] = w->a;
+              return precall(vm, func_idx, nargs + 1, kw, hops + 1);
+            }
+            if (w->kind == W_PROPERTY) {
+              if (w->a == VAL_NONE)
+                pyl_error(vm, EXC_ATTRIBUTE, "property '__call__' of '%s' object has no getter",
+                          t->name ? t->name->data : "type");
+              Value tv = v_ptrv(t);
+              Value resolved = pyl_call(vm, w->a, &tv, 1);
+              co->stack[func_idx] = resolved;
+              return precall(vm, func_idx, nargs, kw, hops + 1);
+            }
+          }
           if (cft == T_FUNCTION) {
             memmove(vm.co->stack + func_idx + 2, vm.co->stack + func_idx + 1, nargs * sizeof(Value));
             vm.co->stack[func_idx + 1] = v_ptrv(t);
@@ -973,7 +995,7 @@ int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
             co->stack[func_idx] = resolved;
             return precall(vm, func_idx, nargs, kw, hops + 1);
           }
-        } else if (ctt == T_FUNCTION || ctt == T_NATIVE || ctt == T_LRU) {
+        } else if (ctt == T_FUNCTION || ctt == T_LRU) {
           co->stack[func_idx] = c;
           for (uint32_t i = nargs; i >= 1; i--)
             co->stack[func_idx + 1 + i] = co->stack[func_idx + i];
@@ -989,8 +1011,24 @@ int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
             if (gfn != VAL_UNDEF) {
               cur_c = pc.get();
               cur_self = co->stack[func_idx];
-              Value gargs[3] = {cur_c, cur_self, v_ptrv(((Instance*)v_ptr(cur_self))->type)};
-              Value resolved = pyl_call(vm, gfn, gargs, 3);
+              Value owner = v_ptrv(((Instance*)v_ptr(cur_self))->type);
+              Value resolved = VAL_NONE;
+              if (v_is_ptr(gfn) && v_ptr(gfn)->tt == T_WRAPPER) {
+                Wrapper* gw = (Wrapper*)v_ptr(gfn);
+                if (gw->kind == W_STATICMETHOD) {
+                  Value sargs[2] = {cur_self, owner};
+                  resolved = pyl_call(vm, gw->a, sargs, 2);
+                } else if (gw->kind == W_CLASSMETHOD) {
+                  Value cargs[4] = {v_ptrv(ct), cur_c, cur_self, owner};
+                  resolved = pyl_call(vm, gw->a, cargs, 4);
+                } else {
+                  Value gargs[3] = {cur_c, cur_self, owner};
+                  resolved = pyl_call(vm, gfn, gargs, 3);
+                }
+              } else {
+                Value gargs[3] = {cur_c, cur_self, owner};
+                resolved = pyl_call(vm, gfn, gargs, 3);
+              }
               co->stack[func_idx] = resolved;
               return precall(vm, func_idx, nargs, kw, hops + 1);
             }
