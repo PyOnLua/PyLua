@@ -23,7 +23,7 @@ using namespace pyl;
 
 class Engine;
 
-// ---------------- 鍊艰浆鎹?----
+// ---------------- 值转换模板 ----
 template <typename T>
 struct Conv;
 
@@ -86,14 +86,256 @@ template <> struct Conv<char*> {
   static const char* from(VM& vm, Value v) { return Conv<const char*>::from(vm, v); }
 };
 
+// ---------------- ABI 专项：宿主实参根保护 / 嵌套借用指针约束 ----------------
+// ABI-H1：HostCallArgs 逐项转换实参（__str__/__bool__ 等用户代码可触发 GC），转换结果
+// 在全部转换完成前无根；下列递归 trait 在转换后立即把含 GC 引用的值挂入 RootScope，
+// 全部转换完毕后刷新为搬迁后地址，再交给宿主函数。不含 GC 引用的宿主类型为 no-op。
+struct HostRootState {
+  RootScope& scope;
+  std::vector<RootScope::Slot> roots;
+  size_t pos = 0;
+  explicit HostRootState(RootScope& s) : scope(s) {}
+  void add(Value v) { roots.push_back(scope.slot(v)); }
+  Value get(size_t i) const { return scope.get(roots[i]); }
+};
+
+template <typename T> struct HostTypeHasValueImpl : std::false_type {};
+template <> struct HostTypeHasValueImpl<Value> : std::true_type {};
+template <typename T>
+struct HostTypeHasValueImpl<std::vector<T>> : HostTypeHasValueImpl<std::decay_t<T>> {};
+template <typename T>
+struct HostTypeHasValueImpl<std::optional<T>> : HostTypeHasValueImpl<std::decay_t<T>> {};
+template <typename A, typename B>
+struct HostTypeHasValueImpl<std::pair<A, B>>
+    : std::integral_constant<bool, HostTypeHasValueImpl<std::decay_t<A>>::value ||
+                                   HostTypeHasValueImpl<std::decay_t<B>>::value> {};
+template <typename... Ts>
+struct HostTypeHasValueImpl<std::tuple<Ts...>>
+    : std::integral_constant<bool,
+                             (HostTypeHasValueImpl<std::decay_t<Ts>>::value || ...)> {};
+template <typename K, typename V>
+struct HostTypeHasValueImpl<std::map<K, V>>
+    : std::integral_constant<bool, HostTypeHasValueImpl<std::decay_t<K>>::value ||
+                                   HostTypeHasValueImpl<std::decay_t<V>>::value> {};
+template <typename K, typename V>
+struct HostTypeHasValueImpl<std::unordered_map<K, V>>
+    : std::integral_constant<bool, HostTypeHasValueImpl<std::decay_t<K>>::value ||
+                                   HostTypeHasValueImpl<std::decay_t<V>>::value> {};
+template <typename T>
+struct HostTypeHasValue
+    : HostTypeHasValueImpl<std::remove_cv_t<std::remove_reference_t<T>>> {};
+
+template <typename T>
+struct HostArgPinImpl {
+  static void pin(VM&, HostRootState&, T&) {}
+  static void refresh(HostRootState&, T&) {}
+};
+template <>
+struct HostArgPinImpl<Value> {
+  static void pin(VM&, HostRootState& st, Value& v) { st.add(v); }
+  static void refresh(HostRootState& st, Value& v) { v = st.get(st.pos++); }
+};
+template <typename T>
+struct HostArgPinImpl<std::vector<T>> {
+  using ET = std::remove_cv_t<std::remove_reference_t<T>>;
+  static void pin(VM& vm, HostRootState& st, std::vector<T>& v) {
+    if constexpr (HostTypeHasValue<ET>::value) {
+      for (auto& e : v) HostArgPinImpl<ET>::pin(vm, st, e);
+    } else {
+      (void)vm; (void)st; (void)v;
+    }
+  }
+  static void refresh(HostRootState& st, std::vector<T>& v) {
+    if constexpr (HostTypeHasValue<ET>::value) {
+      for (auto& e : v) HostArgPinImpl<ET>::refresh(st, e);
+    } else {
+      (void)st; (void)v;
+    }
+  }
+};
+template <typename T>
+struct HostArgPinImpl<std::optional<T>> {
+  using ET = std::remove_cv_t<std::remove_reference_t<T>>;
+  static void pin(VM& vm, HostRootState& st, std::optional<T>& o) {
+    if constexpr (HostTypeHasValue<ET>::value) {
+      if (o.has_value()) HostArgPinImpl<ET>::pin(vm, st, *o);
+    } else {
+      (void)vm; (void)st; (void)o;
+    }
+  }
+  static void refresh(HostRootState& st, std::optional<T>& o) {
+    if constexpr (HostTypeHasValue<ET>::value) {
+      if (o.has_value()) HostArgPinImpl<ET>::refresh(st, *o);
+    } else {
+      (void)st; (void)o;
+    }
+  }
+};
+template <typename A, typename B>
+struct HostArgPinImpl<std::pair<A, B>> {
+  using EA = std::remove_cv_t<std::remove_reference_t<A>>;
+  using EB = std::remove_cv_t<std::remove_reference_t<B>>;
+  static void pin(VM& vm, HostRootState& st, std::pair<A, B>& p) {
+    if constexpr (HostTypeHasValue<EA>::value) HostArgPinImpl<EA>::pin(vm, st, p.first);
+    if constexpr (HostTypeHasValue<EB>::value) HostArgPinImpl<EB>::pin(vm, st, p.second);
+  }
+  static void refresh(HostRootState& st, std::pair<A, B>& p) {
+    if constexpr (HostTypeHasValue<EA>::value) HostArgPinImpl<EA>::refresh(st, p.first);
+    if constexpr (HostTypeHasValue<EB>::value) HostArgPinImpl<EB>::refresh(st, p.second);
+  }
+};
+template <typename... Ts>
+struct HostArgPinImpl<std::tuple<Ts...>> {
+  template <size_t I>
+  static void pin_one(VM& vm, HostRootState& st, std::tuple<Ts...>& t) {
+    using ET = std::tuple_element_t<I, std::tuple<Ts...>>;
+    if constexpr (HostTypeHasValue<ET>::value &&
+                  !std::is_const_v<std::remove_reference_t<ET>>) {
+      HostArgPinImpl<std::remove_cv_t<std::remove_reference_t<ET>>>::pin(
+          vm, st, std::get<I>(t));
+    } else {
+      (void)vm; (void)st; (void)t;
+    }
+  }
+  template <size_t I>
+  static void refresh_one(HostRootState& st, std::tuple<Ts...>& t) {
+    using ET = std::tuple_element_t<I, std::tuple<Ts...>>;
+    if constexpr (HostTypeHasValue<ET>::value &&
+                  !std::is_const_v<std::remove_reference_t<ET>>) {
+      HostArgPinImpl<std::remove_cv_t<std::remove_reference_t<ET>>>::refresh(
+          st, std::get<I>(t));
+    } else {
+      (void)st; (void)t;
+    }
+  }
+  template <size_t... I>
+  static void pin_impl(VM& vm, HostRootState& st, std::tuple<Ts...>& t,
+                       std::index_sequence<I...>) {
+    (pin_one<I>(vm, st, t), ...);
+  }
+  template <size_t... I>
+  static void refresh_impl(HostRootState& st, std::tuple<Ts...>& t,
+                           std::index_sequence<I...>) {
+    (refresh_one<I>(st, t), ...);
+  }
+  static void pin(VM& vm, HostRootState& st, std::tuple<Ts...>& t) {
+    pin_impl(vm, st, t, std::index_sequence_for<Ts...>{});
+  }
+  static void refresh(HostRootState& st, std::tuple<Ts...>& t) {
+    refresh_impl(st, t, std::index_sequence_for<Ts...>{});
+  }
+};
+template <typename K, typename V>
+struct HostArgPinImpl<std::map<K, V>> {
+  static constexpr bool k_active =
+      HostTypeHasValue<K>::value || HostTypeHasValue<V>::value;
+  static constexpr bool k_key_active = HostTypeHasValue<K>::value;
+  static void pin(VM& vm, HostRootState& st, std::map<K, V>& m) {
+    if constexpr (k_active) {
+      for (auto& kv : m) {
+        if constexpr (k_key_active) HostArgPinImpl<K>::pin(vm, st, const_cast<K&>(kv.first));
+        if constexpr (HostTypeHasValue<V>::value) HostArgPinImpl<V>::pin(vm, st, kv.second);
+      }
+    } else {
+      (void)vm; (void)st; (void)m;
+    }
+  }
+  static void refresh(HostRootState& st, std::map<K, V>& m) {
+    if constexpr (!k_active) {
+      (void)st; (void)m;
+    } else if constexpr (!k_key_active) {
+      for (auto& kv : m) HostArgPinImpl<V>::refresh(st, kv.second);
+    } else {
+      std::vector<std::pair<K, V>> entries;
+      entries.reserve(m.size());
+      for (auto& kv : m) {
+        K k = std::move(const_cast<K&>(kv.first));
+        V v = std::move(kv.second);
+        HostArgPinImpl<K>::refresh(st, k);
+        HostArgPinImpl<V>::refresh(st, v);
+        entries.emplace_back(std::move(k), std::move(v));
+      }
+      m.clear();
+      for (auto& e : entries) m.emplace(std::move(e.first), std::move(e.second));
+    }
+  }
+};
+template <typename K, typename V>
+struct HostArgPinImpl<std::unordered_map<K, V>> {
+  static constexpr bool k_active =
+      HostTypeHasValue<K>::value || HostTypeHasValue<V>::value;
+  static constexpr bool k_key_active = HostTypeHasValue<K>::value;
+  static void pin(VM& vm, HostRootState& st, std::unordered_map<K, V>& m) {
+    if constexpr (k_active) {
+      for (auto& kv : m) {
+        if constexpr (k_key_active) HostArgPinImpl<K>::pin(vm, st, const_cast<K&>(kv.first));
+        if constexpr (HostTypeHasValue<V>::value) HostArgPinImpl<V>::pin(vm, st, kv.second);
+      }
+    } else {
+      (void)vm; (void)st; (void)m;
+    }
+  }
+  static void refresh(HostRootState& st, std::unordered_map<K, V>& m) {
+    if constexpr (!k_active) {
+      (void)st; (void)m;
+    } else if constexpr (!k_key_active) {
+      for (auto& kv : m) HostArgPinImpl<V>::refresh(st, kv.second);
+    } else {
+      std::vector<std::pair<K, V>> entries;
+      entries.reserve(m.size());
+      for (auto& kv : m) {
+        K k = std::move(const_cast<K&>(kv.first));
+        V v = std::move(kv.second);
+        HostArgPinImpl<K>::refresh(st, k);
+        HostArgPinImpl<V>::refresh(st, v);
+        entries.emplace_back(std::move(k), std::move(v));
+      }
+      m.clear();
+      for (auto& e : entries) m.emplace(std::move(e.first), std::move(e.second));
+    }
+  }
+};
+template <typename T>
+using HostArgPin = HostArgPinImpl<std::remove_cv_t<std::remove_reference_t<T>>>;
+
+// ABI-L4：容器内 const char*/char* 是借出指针，后续元素/实参转换触发 GC 会悬垂。
+// 顶层实参由 HostArgSlot 拷贝到 HostCStrArg/HostMutCStrArg；容器内一律禁用（编译期报错）。
+template <typename T> struct HostNestedCStrImpl : std::false_type {};
+template <> struct HostNestedCStrImpl<const char*> : std::true_type {};
+template <> struct HostNestedCStrImpl<char*> : std::true_type {};
+template <typename T>
+struct HostNestedCStrImpl<std::vector<T>> : HostNestedCStrImpl<std::decay_t<T>> {};
+template <typename T>
+struct HostNestedCStrImpl<std::optional<T>> : HostNestedCStrImpl<std::decay_t<T>> {};
+template <typename A, typename B>
+struct HostNestedCStrImpl<std::pair<A, B>>
+    : std::integral_constant<bool, HostNestedCStrImpl<std::decay_t<A>>::value ||
+                                   HostNestedCStrImpl<std::decay_t<B>>::value> {};
+template <typename... Ts>
+struct HostNestedCStrImpl<std::tuple<Ts...>>
+    : std::integral_constant<bool,
+                             (HostNestedCStrImpl<std::decay_t<Ts>>::value || ...)> {};
+template <typename K, typename V>
+struct HostNestedCStrImpl<std::map<K, V>>
+    : std::integral_constant<bool, HostNestedCStrImpl<std::decay_t<K>>::value ||
+                                   HostNestedCStrImpl<std::decay_t<V>>::value> {};
+template <typename K, typename V>
+struct HostNestedCStrImpl<std::unordered_map<K, V>>
+    : std::integral_constant<bool, HostNestedCStrImpl<std::decay_t<K>>::value ||
+                                   HostNestedCStrImpl<std::decay_t<V>>::value> {};
+template <typename T>
+struct HostNestedCStr : HostNestedCStrImpl<std::decay_t<T>> {};
+template <typename T>
+inline constexpr bool host_nested_cstr_v = HostNestedCStr<T>::value;
+
 // ---------------- STL 容器族（模板递归 → 任意嵌套） ----
 // to 方向填装纪律：容器在建→填期间挂根。
 template <typename T>
 struct Conv<std::vector<T>> {
   static Value to(VM& vm, const std::vector<T>& v) {
-    Root<List> l(vm, pyl_new_list(vm));  // 容器跨填装保活
     if (v.size() > 0x3FFFFFFFu)  // cap/size 为 uint32：静默截断会把元素丢出活区
       pyl_error(vm, EXC_OVERFLOW, "vector too large for list");
+    Root<List> l(vm, pyl_new_list(vm));  // 容器跨填装保活
     if (!v.empty()) {
       // 免倍增 realloc 的对数轮次与累计 ~2n 槽搬运——数值元素（Conv 无分配）时循环退化为纯直写。
       // 🔴 必须走 list_reserve：pyl_new_list 的 items 初始指向对象内联缓冲，直接 realloc 是
@@ -109,6 +351,8 @@ struct Conv<std::vector<T>> {
     return v_ptrv(l);
   }
   static std::vector<T> from(VM& vm, Value v) {
+    static_assert(!host_nested_cstr_v<T>,
+                  "Conv<vector<const char*>/vector<char*>> 不支持：借出指针会随 GC 悬垂，请改用 std::string");
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_LIST))
       pyl_error(vm, EXC_TYPE, "expected list");
     List* l = (List*)v_ptr(v);
@@ -116,9 +360,16 @@ struct Conv<std::vector<T>> {
     std::vector<RootScope::Slot> slots;
     slots.reserve(l->size);
     for (uint32_t i = 0; i < l->size; i++) slots.push_back(scope.slot(l->items[i]));
+    RootScope pin_scope(vm);
+    HostRootState roots(pin_scope);
     std::vector<T> out;
     out.reserve(slots.size());
-    for (RootScope::Slot s : slots) out.push_back(Conv<T>::from(vm, scope.get(s)));
+    for (RootScope::Slot s : slots) {
+      out.emplace_back(Conv<T>::from(vm, scope.get(s)));
+      HostArgPin<T>::pin(vm, roots, out.back());
+    }
+    roots.pos = 0;
+    for (auto& e : out) HostArgPin<T>::refresh(roots, e);
     return out;
   }
 };
@@ -138,6 +389,10 @@ static Value map_conv_to(VM& vm, const M& m) {
 }
 template <typename M>
 static M map_conv_from(VM& vm, Value v) {
+  using K = typename M::key_type;
+  using V = typename M::mapped_type;
+  static_assert(!host_nested_cstr_v<K> && !host_nested_cstr_v<V>,
+                "Conv<map/unordered_map> 不支持 const char*/char* 元素：借出指针会随 GC 悬垂，请改用 std::string");
   if (!(v_is_ptr(v) && v_ptr(v)->tt == T_DICT))
     pyl_error(vm, EXC_TYPE, "expected dict");
   Dict* d = (Dict*)v_ptr(v);
@@ -151,15 +406,25 @@ static M map_conv_from(VM& vm, Value v) {
     kvs.push_back(scope.slot(k));
     kvs.push_back(scope.slot(d->entries[i].v));
   }
-  M out;
-  using K = typename M::key_type;
-  using V = typename M::mapped_type;
+  RootScope pin_scope(vm);
+  HostRootState roots(pin_scope);
+  std::vector<std::pair<K, V>> entries;
+  entries.reserve(kvs.size() / 2);
   for (size_t i = 0; i + 1 < kvs.size(); i += 2) {
-    // 键值顺序转换、各自成句：先转好的键挂 CxxGuard——值转换失败（异常展开）时不泄漏
-    std::remove_cv_t<std::remove_reference_t<K>> k = Conv<K>::from(vm, scope.get(kvs[i]));
-    std::remove_cv_t<std::remove_reference_t<V>> v = Conv<V>::from(vm, scope.get(kvs[i + 1]));
-    out.emplace(std::move(k), std::move(v));
+    // 键值顺序转换；任一转换可重入脚本触发 GC，已转出的含 Value 结果须即时挂根
+    K k = Conv<K>::from(vm, scope.get(kvs[i]));
+    HostArgPin<K>::pin(vm, roots, k);
+    V vv = Conv<V>::from(vm, scope.get(kvs[i + 1]));
+    HostArgPin<V>::pin(vm, roots, vv);
+    entries.emplace_back(std::move(k), std::move(vv));
   }
+  roots.pos = 0;
+  for (auto& e : entries) {
+    HostArgPin<K>::refresh(roots, e.first);
+    HostArgPin<V>::refresh(roots, e.second);
+  }
+  M out;
+  for (auto& e : entries) out.emplace(std::move(e.first), std::move(e.second));
   return out;
 }
 template <typename K, typename V>
@@ -181,6 +446,8 @@ struct Conv<std::optional<T>> {
     return v.has_value() ? Conv<T>::to(vm, *v) : VAL_NONE;
   }
   static std::optional<T> from(VM& vm, Value v) {
+    static_assert(!host_nested_cstr_v<T>,
+                  "Conv<optional<const char*>> 不支持：借出指针会随 GC 悬垂，请改用 std::string");
     if (v_is_none(v)) return std::nullopt;
     return Conv<T>::from(vm, v);
   }
@@ -198,17 +465,26 @@ struct Conv<std::pair<A, B>> {
     return v_ptrv(pyl_new_tuple(vm, l->items, l->size));
   }
   static std::pair<A, B> from(VM& vm, Value v) {
+    static_assert(!host_nested_cstr_v<A> && !host_nested_cstr_v<B>,
+                  "Conv<pair> 不支持 const char*/char* 元素：借出指针会随 GC 悬垂，请改用 std::string");
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_TUPLE))
       pyl_error(vm, EXC_TYPE, "expected tuple");
     Root<Value> pt(vm, v);  // 元素转换可重入脚本触发 GC，须保活外层 Tuple
     Tuple* t = (Tuple*)v_ptr(v);
     if (t->len != 2) pyl_error(vm, EXC_TYPE, "expected 2-tuple, got %u elements", t->len);
-    // 两成员顺序求值：先转好的成员挂 CxxGuard——第二个成员转换失败（异常）时不泄漏
+    // 两成员顺序求值：先转好的成员即时挂根；后续成员转换或 GC 后刷新地址
     using DA = std::remove_cv_t<std::remove_reference_t<A>>;
     using DB = std::remove_cv_t<std::remove_reference_t<B>>;
+    RootScope pin_scope(vm);
+    HostRootState roots(pin_scope);
     DA a = Conv<A>::from(vm, ((Tuple*)v_ptr(pt.get()))->items[0]);
+    HostArgPin<DA>::pin(vm, roots, a);
     DB b = Conv<B>::from(vm, ((Tuple*)v_ptr(pt.get()))->items[1]);
-    return {a, b};
+    HostArgPin<DB>::pin(vm, roots, b);
+    roots.pos = 0;
+    HostArgPin<DA>::refresh(roots, a);
+    HostArgPin<DB>::refresh(roots, b);
+    return {std::move(a), std::move(b)};
   }
 };
 template <typename... Ts>
@@ -232,22 +508,37 @@ struct Conv<std::tuple<Ts...>> {
   // 单个成员的转换与持有各自成句：转换产生的临时对象在语句末析构。若多个成员挤在同一条表达式里，
   // 先前成员的临时要等整条表达式结束才析构——后续成员转换失败（异常展开）时即泄漏
   template <size_t I>
-  static int from_one(VM& vm, const Root<Value>& pt, Holders& ptrs) {
+  static int from_one(VM& vm, const Root<Value>& pt, Holders& ptrs, HostRootState& roots) {
     using T = std::tuple_element_t<I, std::tuple<Ts...>>;
-    std::get<I>(ptrs) =
-        std::make_unique<std::remove_cv_t<std::remove_reference_t<T>>>(
-            Conv<T>::from(vm, ((Tuple*)v_ptr(pt.get()))->items[I]));
+    using DT = std::remove_cv_t<std::remove_reference_t<T>>;
+    auto p = std::make_unique<DT>(
+        Conv<T>::from(vm, ((Tuple*)v_ptr(pt.get()))->items[I]));
+    HostArgPin<DT>::pin(vm, roots, *p);
+    std::get<I>(ptrs) = std::move(p);
     return 0;
+  }
+  template <size_t I>
+  static void refresh_one(HostRootState& roots, Holders& ptrs) {
+    using T = std::tuple_element_t<I, std::tuple<Ts...>>;
+    using DT = std::remove_cv_t<std::remove_reference_t<T>>;
+    if (std::get<I>(ptrs)) HostArgPin<DT>::refresh(roots, *std::get<I>(ptrs));
   }
   template <size_t... I>
   static std::tuple<Ts...> from_impl(VM& vm, const Root<Value>& pt, std::index_sequence<I...>) {
-    // 已转换的成员由 unique_ptr 持有、整体挂 CxxGuard：后续成员转换失败时经清理链释放
+    // 已转换的成员由 unique_ptr 持有（异常展开自动释放）；含 Value 的成员即时挂根，
+    // 全部转换完成后刷新，避免后续成员转换触发 GC 使先前 Value 陈旧（ABI-H1）
     Holders ptrs;
-    int order[] = {0, from_one<I>(vm, pt, ptrs)..., 0};  // 花括号初始化列表保证从左到右
+    RootScope pin_scope(vm);
+    HostRootState roots(pin_scope);
+    int order[] = {0, from_one<I>(vm, pt, ptrs, roots)..., 0};  // 花括号初始化列表保证从左到右
     (void)order;
+    roots.pos = 0;
+    (refresh_one<I>(roots, ptrs), ...);
     return std::tuple<Ts...>(std::move(*std::get<I>(ptrs))...);
   }
   static std::tuple<Ts...> from(VM& vm, Value v) {
+    static_assert(!(host_nested_cstr_v<Ts> || ...),
+                  "Conv<tuple> 不支持 const char*/char* 成员：借出指针会随 GC 悬垂，请改用 std::string");
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_TUPLE))
       pyl_error(vm, EXC_TYPE, "expected tuple");
     Root<Value> pt(vm, v);  // 元素转换可重入脚本触发 GC，须保活外层 Tuple
@@ -270,13 +561,6 @@ template <> struct Conv<Value> {
 };
 
 // ---------------- 参数打包 / 调用 ----
-template <typename... Args, size_t... I>
-static void pack_args(VM& vm, uint32_t ab, std::tuple<Args...>& tup,
-                      std::index_sequence<I...>) {
-  int dummy[] = {0, ((std::get<I>(tup) = Conv<Args>::from(vm, vm.co->stack[ab + I])), 0)...};
-  (void)dummy;
-}
-
 // 宿主→脚本实参打包（即转即钉）
 template <typename... Args>
 struct PinnedCallArgs {
@@ -341,26 +625,39 @@ struct HostArgSlot<A, char*> {
   }
 };
 
-// 宿主桥实参：逐个转换、逐个装入 std::optional。任一后续实参转换失败（类型不符的
-// TypeError 或 OOM）经 C++ 异常展开时，tuple 内已构造的 optional 由标准析构确定性回收。
+// 单个宿主实参：optional 存衰变后的最终类型（引用不能放 tuple；宿主自定义类型未必
+// 可默认构造，用 optional 空态占位），并为其内嵌 GC 引用挂根（ABI-H1）。
+template <typename A>
+struct HostArgEntry {
+  using Final = typename HostArgSlot<A>::type;
+  std::optional<Final> val;
+  void convert(VM& vm, HostRootState& roots, Value v) {
+    val.emplace(HostArgSlot<A>::convert(vm, v));
+    HostArgPin<Final>::pin(vm, roots, *val);
+  }
+  void refresh(HostRootState& roots) {
+    if (val) HostArgPin<Final>::refresh(roots, *val);
+  }
+};
+
+// 宿主桥实参：逐个转换、逐个装入 optional 并即时挂根。任一后续实参转换失败（类型不符的
+// TypeError 或 OOM）经 C++ 异常展开时，tuple 内已构造的 optional 由标准析构确定性回收，
+// RootScope 截断本次挂根。
 template <typename... Args>
 struct HostCallArgs {
-  // 存 optional<衰变类型>：形参可能是 const T&（Conv<const T&> 剥壳后返回 T），引用不能放
-  // tuple；Arg 也未必可默认构造（宿主自定义类型），用 optional 的空态占位。
-  template <typename A>
-  using Slot = std::optional<typename HostArgSlot<A>::type>;
-  using Tup = std::tuple<Slot<Args>...>;
+  using Tup = std::tuple<HostArgEntry<Args>...>;
   VM& vm;
+  RootScope scope;       // 先于 tup 构造；析构截断挂根
+  HostRootState roots;
   Tup tup{};
 
-  explicit HostCallArgs(VM& v) : vm(v) {}
+  explicit HostCallArgs(VM& v) : vm(v), scope(v), roots(scope) {}
   HostCallArgs(const HostCallArgs&) = delete;
   HostCallArgs& operator=(const HostCallArgs&) = delete;
 
   template <size_t I>
   void conv(Value v) {
-    using A = std::tuple_element_t<I, std::tuple<Args...>>;  // 原形参类型（供 Conv 选特化）
-    std::get<I>(tup).emplace(HostArgSlot<A>::convert(vm, v));
+    std::get<I>(tup).convert(vm, roots, v);
   }
   // 顺序展开（逗号折叠保证从左到右）。每次转换现读 vm.co->stack：前一个实参的 __index__/
   // __str__ 等用户钩子可触发搬迁 GC（栈槽就地更新），提前拷进局部 av[] 的后续实参即成悬垂。
@@ -368,17 +665,20 @@ struct HostCallArgs {
   void conv_all(uint32_t ab, std::index_sequence<I...>) {
     (conv<I>(vm.co->stack[ab + Off + I]), ...);
   }
+  // 全部转换完成后刷新一次：转换期间 GC 搬迁过的 Value 实参恢复为最新地址
+  template <size_t... I>
+  void refresh_all(std::index_sequence<I...>) {
+    roots.pos = 0;
+    (std::get<I>(tup).refresh(roots), ...);
+  }
+  void refresh() { refresh_all(std::index_sequence_for<Args...>{}); }
 };
 
 template <typename Ret, typename Fn>
 static Value host_conv_ret(VM& vm, Fn&& fn) {
   using DR = std::remove_cv_t<std::remove_reference_t<Ret>>;
   DR res = fn();
-  if constexpr (!std::is_trivially_destructible_v<DR>) {
-    return Conv<Ret>::to(vm, res);
-  } else {
-    return Conv<Ret>::to(vm, res);
-  }
+  return Conv<Ret>::to(vm, res);
 }
 
 template <typename Ret, typename... Args, size_t... I>
@@ -387,8 +687,9 @@ static Value invoke_free(VM& vm, uint32_t ab, Ret (*f)(Args...),
   // 实参逐个现读栈槽并转换（不预拷贝）：转换可重入，搬迁后后续实参原件仍在栈上
   HostCallArgs<Args...> ha(vm);
   ha.template conv_all<0>(ab, std::index_sequence<I...>{});
+  ha.refresh();
   return host_conv_ret<Ret>(vm, [&]() {
-    return std::apply([&](auto&... o) { return f(std::move(*o)...); }, ha.tup);
+    return std::apply([&](auto&... o) { return f(std::move(*o.val)...); }, ha.tup);
   });
 }
 template <typename... Args, size_t... I>
@@ -396,7 +697,8 @@ static Value invoke_free_void(VM& vm, uint32_t ab, void (*f)(Args...),
                               std::index_sequence<I...>) {
   HostCallArgs<Args...> ha(vm);
   ha.template conv_all<0>(ab, std::index_sequence<I...>{});
-  std::apply([&](auto&... o) { f(std::move(*o)...); }, ha.tup);
+  ha.refresh();
+  std::apply([&](auto&... o) { f(std::move(*o.val)...); }, ha.tup);
   return VAL_NONE;
 }
 
@@ -470,8 +772,9 @@ static Value invoke_member(VM& vm, uint32_t ab, T* self, Ret (T::*f)(Args...),
                            std::index_sequence<I...>) {
   HostCallArgs<Args...> ha(vm);
   ha.template conv_all<0>(ab + 1, std::index_sequence<I...>{});
+  ha.refresh();
   return host_conv_ret<Ret>(vm, [&]() {
-    return std::apply([&](auto&... o) { return (self->*f)(std::move(*o)...); }, ha.tup);
+    return std::apply([&](auto&... o) { return (self->*f)(std::move(*o.val)...); }, ha.tup);
   });
 }
 template <typename T, typename... Args, size_t... I>
@@ -479,7 +782,8 @@ static Value invoke_member_void(VM& vm, uint32_t ab, T* self, void (T::*f)(Args.
                                 std::index_sequence<I...>) {
   HostCallArgs<Args...> ha(vm);
   ha.template conv_all<0>(ab + 1, std::index_sequence<I...>{});
-  std::apply([&](auto&... o) { (self->*f)(std::move(*o)...); }, ha.tup);
+  ha.refresh();
+  std::apply([&](auto&... o) { (self->*f)(std::move(*o.val)...); }, ha.tup);
   return VAL_NONE;
 }
 template <typename T, typename Ret, typename... Args, size_t... I>
@@ -487,8 +791,9 @@ static Value invoke_member_c(VM& vm, uint32_t ab, T* self, Ret (T::*f)(Args...) 
                              std::index_sequence<I...>) {
   HostCallArgs<Args...> ha(vm);
   ha.template conv_all<0>(ab + 1, std::index_sequence<I...>{});
+  ha.refresh();
   return host_conv_ret<Ret>(vm, [&]() {
-    return std::apply([&](auto&... o) { return (self->*f)(std::move(*o)...); }, ha.tup);
+    return std::apply([&](auto&... o) { return (self->*f)(std::move(*o.val)...); }, ha.tup);
   });
 }
 template <typename T, typename... Args, size_t... I>
@@ -496,7 +801,8 @@ static Value invoke_member_c_void(VM& vm, uint32_t ab, T* self, void (T::*f)(Arg
                                   std::index_sequence<I...>) {
   HostCallArgs<Args...> ha(vm);
   ha.template conv_all<0>(ab + 1, std::index_sequence<I...>{});
-  std::apply([&](auto&... o) { (self->*f)(std::move(*o)...); }, ha.tup);
+  ha.refresh();
+  std::apply([&](auto&... o) { (self->*f)(std::move(*o.val)...); }, ha.tup);
   return VAL_NONE;
 }
 
@@ -504,7 +810,8 @@ template <typename T, typename... Args, size_t... I>
 static T* construct_at(VM& vm, uint32_t ab, std::index_sequence<I...>) {
   HostCallArgs<Args...> ha(vm);  // __init__(self, *a)：self=ARG0，实参从 ab+1 起
   ha.template conv_all<0>(ab + 1, std::index_sequence<I...>{});
-  return std::apply([&](auto&... o) { return new T(std::move(*o)...); }, ha.tup);
+  ha.refresh();
+  return std::apply([&](auto&... o) { return new T(std::move(*o.val)...); }, ha.tup);
 }
 
 // ---------------- 闈欐€佹ˉ ----
@@ -550,8 +857,9 @@ struct Thunk<std::function<Ret(Args...)>> {
   static Value call_impl(VM& vm, uint32_t ab, Fn& f, std::index_sequence<I...>) {
     HostCallArgs<Args...> ha(vm);
     ha.template conv_all<0>(ab, std::index_sequence<I...>{});
+    ha.refresh();
     return host_conv_ret<Ret>(vm, [&]() {
-      return std::apply([&](auto&... o) { return f(std::move(*o)...); }, ha.tup);
+      return std::apply([&](auto&... o) { return f(std::move(*o.val)...); }, ha.tup);
     });
   }
 };
@@ -570,7 +878,8 @@ struct Thunk<std::function<void(Args...)>> {
   static Value call_impl(VM& vm, uint32_t ab, Fn& f, std::index_sequence<I...>) {
     HostCallArgs<Args...> ha(vm);
     ha.template conv_all<0>(ab, std::index_sequence<I...>{});
-    std::apply([&](auto&... o) { f(std::move(*o)...); }, ha.tup);
+    ha.refresh();
+    std::apply([&](auto&... o) { f(std::move(*o.val)...); }, ha.tup);
     return VAL_NONE;
   }
 };
@@ -587,7 +896,7 @@ static void* member_box(M m, Type* owner) {
   return new MemberBox<M>(m, owner);
 }
 
-// 构造器桥载荷：引擎 + 绑定的类（self 校验用）。new 分配、平凡析构（Engine 析构统一 operator delete）
+// 构造器桥载荷：引擎 + 绑定的类（self 校验用）。malloc 分配、free 释放（见 free_ctor_box / ctor()）
 struct CtorBox {
   Engine* eng;
   Type* owner;
@@ -789,6 +1098,7 @@ class Engine {
   }
   template <typename Ret, typename... Args>
   Ret call_of(const char* module, const char* fn, const Args&... args) {
+    if (!module || !fn) pyl_error(*vm_, EXC_TYPE, "call: null module or function name");
     // 与 try_call 同款受保护窗口：脚本 raise / 返回值转换失败后必须落点并清 pending，
     // 否则同一 Engine 的下一次调用会把旧 vm.err 当“生成器 throw 注入”重放。
     VM& vm = *vm_;
@@ -836,6 +1146,8 @@ class Engine {
   }
   template <typename Ret, typename... Args>
   bool try_call_of(const char* module, const char* fn, Ret* out, const Args&... args) {
+    if (!out) { set_error("try_call: null out pointer"); return false; }
+    if (!module || !fn) { set_error("call: null module or function name"); return false; }
     // 查找与参数封送同样会分配；整段纳入本层 C++ 异常窗口。
     VM& vm = *vm_;
     Coroutine* volatile entry_co = vm.co;
@@ -899,6 +1211,7 @@ class Engine {
   }
   template <typename Ret, typename... Args>
   Ret call_async_of(const char* module, const char* fn, Args... args) {
+    if (!module || !fn) pyl_error(*vm_, EXC_TYPE, "call_async: null module or function name");
     // H-09：与同步 call_of 共用落点/恢复逻辑——脚本异常或返回值转换失败必须收口并清
     // err_pending，否则同一 Engine 的下一次调用会把旧 vm.err 当注入异常重放。
     VM& vm = *vm_;
@@ -940,6 +1253,8 @@ class Engine {
   }
   template <typename Ret, typename... Args>
   bool try_call_async_of(const char* module, const char* fn, Ret* out, Args... args) {
+    if (!out) { set_error("try_call_async: null out pointer"); return false; }
+    if (!module || !fn) { set_error("call_async: null module or function name"); return false; }
     // 同 try_call_of：asyncio_run_fn / global_of / PinnedCallArgs 都在 pyl_pcall 之外分配。
     VM& vm = *vm_;
     Coroutine* volatile entry_co = vm.co;
@@ -1015,17 +1330,20 @@ class Engine {
   // ---------------- 函数注册 ----
   template <typename Ret, typename... Args>
   Engine& def(const char* name, Ret (*fn)(Args...)) {
+    if (!name) pyl_error(*vm_, EXC_TYPE, "def: null function name");
     reg_builtin(name, Thunk<Ret(Args...)>::call, (void*)fn);
     return *this;
   }
   // lambda / std::function（可捕获；载荷由引擎保活）
   template <typename F>
   Engine& def_fn(const char* name, F fn) {
+    if (!name) pyl_error(*vm_, EXC_TYPE, "def_fn: null function name");
     using Sig = decltype(&F::operator());
     return def_fn_sig(name, std::function<deduce_t<Sig>>(std::move(fn)));
   }
   template <typename Ret, typename... Args>
   Engine& def_fn_sig(const char* name, std::function<Ret(Args...)> fn) {
+    if (!name) pyl_error(*vm_, EXC_TYPE, "def_fn: null function name");
     using FnT = std::function<Ret(Args...)>;
     auto* box = new FnT(std::move(fn));
     keep_.push_back(std::shared_ptr<void>(box, [](void* p) { delete (FnT*)p; }));
@@ -1034,6 +1352,7 @@ class Engine {
   }
   // 裸 NativeFn 通道（逃生舱）
   Engine& def_native(const char* name, NativeFn fn, void* user = nullptr) {
+    if (!name) pyl_error(*vm_, EXC_TYPE, "def_native: null function name");
     reg_builtin(name, fn, user);
     return *this;
   }
@@ -1043,6 +1362,7 @@ class Engine {
   class ClassBinder {
    public:
     ClassBinder(Engine& e, const char* name) : eng_(e) {
+      if (!name) pyl_error(*e.vm_, EXC_TYPE, "def_class: null class name");
       Value cc;
       if (!dict_get_str(*e.vm_, ::pyl::root_arg(*e.vm_, e.vm_->builtins), pyl_str_c(*e.vm_, "__create_class__"), &cc))
         pyl_error(*e.vm_, EXC_RUNTIME, "__create_class__ missing");
@@ -1053,11 +1373,13 @@ class Engine {
       cls_ = pyl_call(*e.vm_, cc, args, 3);
       // 不缓存 Type::dict：类型字典是可搬 T_DICT，def_class() 与后续 .def()/.ctor() 之间
       // 若发生 GC，缓存的裸 Dict* 即悬垂。统一经 type()->dict 现取（Type 本身不搬）。
-      // 娉ㄥ唽杩?builtins 骞剁粡鎸佷箙鏍硅〃淇濇椿
+      // 注册进 builtins 并经 hold 持久根表保活；hold_id() 返回该根句柄，
+      // 宿主确认不再需要类根时可经 Engine::release(b.hold_id()) 释放。
       dict_set_str(*e.vm_, ::pyl::root_arg(*e.vm_, e.vm_->builtins), pyl_str_c(*e.vm_, name), cls_);
-      e.hold(cls_);
+      hold_id_ = e.hold(cls_);
     }
     Type* type() const { return (Type*)v_ptr(cls_); }
+    int64_t hold_id() const { return hold_id_; }
 
     template <typename... Args>
     ClassBinder& ctor() {
@@ -1111,6 +1433,7 @@ class Engine {
 
     template <typename Ret, typename... Args>
     ClassBinder& def(const char* mname, Ret (T::*fn)(Args...)) {
+      if (!mname) pyl_error(*eng_.vm_, EXC_TYPE, "def: null method name");
       eng_.reserve_keep_raw(1);
       void* box = member_box(fn, type());
       eng_.keep_member_box(box);  // 先登记属主：reg_on 内部有分配，OOM 长跳时晚登记即永久泄漏
@@ -1119,6 +1442,7 @@ class Engine {
     }
     template <typename Ret, typename... Args>
     ClassBinder& def(const char* mname, Ret (T::*fn)(Args...) const) {
+      if (!mname) pyl_error(*eng_.vm_, EXC_TYPE, "def: null method name");
       eng_.reserve_keep_raw(1);
       void* box = member_box(fn, type());
       eng_.keep_member_box(box);
@@ -1128,11 +1452,12 @@ class Engine {
 
     template <typename F>
     ClassBinder& def_readonly(const char* fname, F T::*field) {
+      if (!fname) pyl_error(*eng_.vm_, EXC_TYPE, "def_readonly: null field name");
       // property 语义：fget native（调用约定：pyl_call(fget, [obj])，thunk 内 self_ptr 读 stack[ab]）
       eng_.reserve_keep_raw(1);
       auto* box = member_box(field, type());
       eng_.keep_member_box(box);
-      // 到入类字典之间只有分配（驻留/dict_set_str）——不是 GC 点，无需挂根；字段先清（gc_alloc 不清零）
+      // 常见非 generic 类字典路径只有分配（驻留/dict_set_str）——不是 GC 点；字段先清（gc_alloc 不清零）
       Native* n = (Native*)gc_alloc(*eng_.vm_, T_NATIVE, sizeof(Native));
       n->name = nullptr;
       n->fn = nullptr;
@@ -1156,6 +1481,7 @@ class Engine {
    private:
     Engine& eng_;
     Value cls_;
+    int64_t hold_id_ = 0;  // e.hold(cls_) 返回的持久根句柄（见 hold_id()）
   };
 
   template <typename T>
@@ -1199,6 +1525,8 @@ class Engine {
   }
   void reg_on(Dict* d, const char* name, NativeFn fn, void* user,
               void (*user_free)(void*) = nullptr) {
+    if (!name) pyl_error(*vm_, EXC_TYPE, "native registration: null name");
+    if (!d) pyl_error(*vm_, EXC_RUNTIME, "native registration: null target dict");
     // 到入 d 之间只有分配——不是 GC 点，无需挂根；字段先清（gc_alloc 不清零）
     Native* n = (Native*)gc_alloc(*vm_, T_NATIVE, sizeof(Native));
     n->name = nullptr;
@@ -1333,6 +1661,8 @@ class Engine {
   struct Deduce;
   template <typename R, typename C, typename... A>
   struct Deduce<R (C::*)(A...) const> { using type = R(A...); };
+  template <typename R, typename C, typename... A>
+  struct Deduce<R (C::*)(A...)> { using type = R(A...); };
   template <typename Sig>
   using deduce_t = typename Deduce<Sig>::type;
 };

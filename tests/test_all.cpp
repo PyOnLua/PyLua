@@ -4494,6 +4494,95 @@ static std::string g_cstr_seen;
 static pyl_value stale_handle_cb(const pyl_ApiV1*, pyl_vm*, uint32_t, int, pyl_kw*, void* user) {
   return *(pyl_value*)user;
 }
+// 2026-12-18 审核 ABI-H1/L2/L3：宿主桥 Value 实参跨后续实参转换挂根；call*/try_call* 空指针
+// 守卫；def_fn 支持 mutable lambda。
+static pylua::Value host_abi_echo_first(pylua::Value a, std::string) { return a; }
+struct HostAbiProbe {
+  int v;
+  pylua::Value pick_vec(std::vector<pylua::Value> xs, std::string) {
+    return xs.empty() ? pylua::VAL_NONE : xs[0];
+  }
+  pylua::Value pick_tuple(std::tuple<pylua::Value, std::string> t) { return std::get<0>(t); }
+  pylua::Value pick_map(std::map<pylua::Value, std::string> m) {
+    return m.empty() ? pylua::VAL_NONE : m.begin()->first;
+  }
+};
+static void test_host_abi_fixes() {
+  mark("[hostabi] enter\n");
+  {
+    pylua::Engine eng;
+    eng.def("echo_first", &host_abi_echo_first);
+    eng.def_fn_sig("echo_first_fn", std::function<pylua::Value(pylua::Value, std::string)>(
+                                        [](pylua::Value a, std::string) { return a; }));
+    eng.def_class<HostAbiProbe>("HostAbiProbe")
+        .ctor<int>()
+        .def("pick_vec", &HostAbiProbe::pick_vec)
+        .def("pick_tuple", &HostAbiProbe::pick_tuple)
+        .def("pick_map", &HostAbiProbe::pick_map);
+    CHECK(eng.run_source(
+              "import gc\n"
+              "class S:\n"
+              "    def __str__(self):\n"
+              "        gc.collect()\n"
+              "        return 'x'\n"
+              "class K:\n"
+              "    pass\n"
+              "obj = [1, 2, 3]\n"
+              "assert echo_first(obj, S()) is obj\n"
+              "assert echo_first_fn(obj, S()) is obj\n"
+              "p = HostAbiProbe(1)\n"
+              "assert p.pick_vec([obj], S()) is obj\n"
+              "assert p.pick_tuple((obj, S())) is obj\n"
+              "k = K()\n"
+              "assert p.pick_map({k: S()}) is k\n") == 0);
+  }
+  {
+    // ABI-L3：mutable lambda 也能经 def_fn 注册
+    pylua::Engine eng;
+    eng.def_fn("add10", [n = 10](int a) mutable { return a + n; });
+    CHECK(eng.run_source("assert add10(5) == 15\n") == 0);
+  }
+  {
+    // ABI-L2：null module/fn/out 守卫（不崩；try_* 返回 false，call* 抛 PylThrown）
+    pylua::Engine eng;
+    int out = 0;
+    CHECK(!eng.try_call<int>(nullptr, "x"));
+    CHECK(!eng.last_error().empty());
+    CHECK(!eng.try_call<int>(&out, nullptr));
+    CHECK(!eng.try_call_async<int>(nullptr, "x"));
+    CHECK(!eng.try_call_async<int>(&out, nullptr));
+    bool threw = false;
+    try {
+      (void)eng.call<int>((const char*)nullptr);
+    } catch (const PylThrown&) {
+      threw = true;
+    }
+    CHECK(threw);
+    bool threw2 = false;
+    try {
+      (void)eng.call_async<int>((const char*)nullptr);
+    } catch (const PylThrown&) {
+      threw2 = true;
+    }
+    CHECK(threw2);
+    bool threw3 = false;
+    try {
+      (void)eng.def((const char*)nullptr, &host_abi_echo_first);
+    } catch (const PylThrown&) {
+      threw3 = true;
+    }
+    CHECK(threw3);
+    bool threw4 = false;
+    try {
+      (void)eng.def_class<HostAbiProbe>((const char*)nullptr);
+    } catch (const PylThrown&) {
+      threw4 = true;
+    }
+    CHECK(threw4);
+  }
+  mark("[hostabi] done\n");
+}
+
 static void test_host_async_cstr_abi() {
   mark("[hostac] enter\n");
   {
@@ -8032,6 +8121,7 @@ int main(int argc, char** argv) {
     {"gc_drain_freeze_raii", test_gc_drain_freeze_raii},
     {"host_engine_foreign_exc", test_host_engine_foreign_exc},
     {"host_async_cstr_abi", test_host_async_cstr_abi},
+    {"host_abi_fixes", test_host_abi_fixes},
     {"audit16_critical", test_audit16_critical},
     {"audit16_high", test_audit16_high},
     {"audit16_p0", test_audit16_p0},
