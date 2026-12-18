@@ -1,0 +1,124 @@
+# 804 — RSS P2：_redis 原生连接/回复转换/二进制 argv/超时/EOF（离线 fake server）
+import threads
+import _redis
+
+# ---- 1) 阻塞连接：全部 RESP2/RESP3 回复类型 + 二进制 argv ----
+plan = [
+    {'reply': b'+PONG\r\n'},
+    {'reply': b':42\r\n'},
+    {'reply': b'$5\r\nhe\x00lo\r\n'},
+    {'reply': b'$-1\r\n'},
+    {'reply': b'*2\r\n$1\r\na\r\n:3\r\n'},
+    {'reply': b'-ERR bad thing\r\n'},
+    {'reply': b'%1\r\n$1\r\nk\r\n$1\r\nv\r\n'},
+    {'reply': b'~2\r\n$1\r\nx\r\n$1\r\ny\r\n'},
+    {'reply': b'=8\r\ntxt:abcd\r\n'},
+    {'reply': b'(123456789012345678901234567890\r\n'},
+    {'reply': b',3.25\r\n'},
+    {'reply': b'#t\r\n'},
+    {'reply': b'_\r\n'},
+    {'reply': b'>2\r\n$7\r\nmessage\r\n$2\r\nhi\r\n+OK\r\n'},
+    {'reply': b'|1\r\n$2\r\naa\r\n$1\r\n1\r\n+OK\r\n'},
+    {'reply': b'+OK\r\n'},
+]
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan,), channels=[ch])
+port = threads.recv(ch)
+c = _redis.connect(host='127.0.0.1', port=port, connect_timeout=2.0)
+assert c.is_connected() is True
+assert c.mode == 'blocking'
+assert isinstance(c.fd(), int) and c.fd() >= 0
+
+assert c.command([b'PING']) == b'PONG'
+assert c.command([b'INCR', b'x']) == 42
+assert c.command([b'GET', b'b']) == b'he\x00lo'
+assert c.command([b'GET', b'none']) is None
+assert c.command([b'LRANGE', b'l', b'0', b'-1']) == [b'a', 3]
+r = c.command([b'BAD'])
+assert _redis.is_error_reply(r) is True
+assert _redis.error_message(r) == b'ERR bad thing'
+assert r.message == b'ERR bad thing'
+assert c.command([b'HGETALL', b'h']) == {b'k': b'v'}
+assert c.command([b'SMEMBERS', b's']) == [b'x', b'y']
+assert c.command([b'VERB']) == b'abcd'
+b = c.command([b'BIGNUM'])
+assert _redis.is_bignum(b) is True
+assert _redis.bignum_value(b) == '123456789012345678901234567890'
+assert int(_redis.bignum_value(b)) == 123456789012345678901234567890
+assert c.command([b'DOUBLE']) == 3.25
+assert c.command([b'BOOL']) is True
+assert c.command([b'NIL']) is None
+# PUSH 不进入普通命令应答流（跳过 PUSH 读下一条在途应答）
+assert c.command([b'CMD_WITH_PUSH']) == b'OK'
+# ATTR 属性帧同样不污染主应答
+assert c.command([b'CMD_WITH_ATTR']) == b'OK'
+# 二进制安全 argv（含 NUL/非 UTF-8）
+assert c.command([b'SET', b'k\x00ey', b'\xff\x01']) == b'OK'
+c.close()
+assert c.is_connected() is False
+c.close()  # 幂等
+recs = threads.join(t)
+assert recs[15] == [b'SET', b'k\x00ey', b'\xff\x01'], recs[15]
+print('804 blocking ok')
+
+# ---- 2) 非阻塞连接：超时返回 None 且半帧不丢；accept_push 读取 PUSH ----
+plan2 = [
+    {'delay': 0.35, 'reply': b'+PONG\r\n'},
+    {'reply': b'>2\r\n$7\r\nmessage\r\n$2\r\nhi\r\n'},
+]
+ch2 = threads.channel(4)
+t2 = threads.spawn('pyl_redis_fake_srv.serve', args=(plan2,), channels=[ch2])
+port2 = threads.recv(ch2)
+c2 = _redis.connect(host='127.0.0.1', port=port2, mode='nonblocking', connect_timeout=2.0)
+assert c2.mode == 'nonblocking'
+c2.append([b'PING'])
+c2.flush(timeout=2.0)
+assert c2.read_reply(timeout=0.05) is None
+assert c2.is_connected() is True
+assert c2.read_reply(timeout=2.0) == b'PONG'
+c2.append([b'SUB'])
+c2.flush(timeout=2.0)
+assert c2.read_reply(timeout=2.0, accept_push=True) == [b'message', b'hi']
+c2.close()
+threads.join(t2)
+print('804 nonblocking timeout/push ok')
+
+# ---- 3) EOF → 异常（模块缺失时回落 RuntimeError，检查消息即可） ----
+plan3 = [{'close': True}]
+ch3 = threads.channel(4)
+t3 = threads.spawn('pyl_redis_fake_srv.serve', args=(plan3,), channels=[ch3])
+port3 = threads.recv(ch3)
+c3 = _redis.connect(host='127.0.0.1', port=port3, connect_timeout=2.0)
+try:
+    c3.command([b'PING'])
+    raise AssertionError('expected EOF error')
+except Exception as e:
+    assert 'closed' in str(e).lower(), str(e)
+c3.close()
+threads.join(t3)
+print('804 eof ok')
+
+# ---- 4) 阻塞 socket_timeout → TimeoutError（回落消息含 Timeout） ----
+plan4 = [{'delay': 0.6, 'reply': b'+PONG\r\n'}]
+ch4 = threads.channel(4)
+t4 = threads.spawn('pyl_redis_fake_srv.serve', args=(plan4,), channels=[ch4])
+port4 = threads.recv(ch4)
+c4 = _redis.connect(host='127.0.0.1', port=port4, socket_timeout=0.1, connect_timeout=2.0)
+try:
+    c4.command([b'PING'])
+    raise AssertionError('expected timeout')
+except Exception as e:
+    assert 'Timeout' in str(e), str(e)
+c4.close()
+threads.join(t4)
+print('804 blocking timeout ok')
+
+# ---- 5) 连接拒绝 ----
+try:
+    _redis.connect(host='127.0.0.1', port=1, connect_timeout=1.0)
+    raise AssertionError('expected connect error')
+except Exception as e:
+    assert 'connecting to' in str(e), str(e)
+print('804 connect error ok')
+
+print('804 done')
