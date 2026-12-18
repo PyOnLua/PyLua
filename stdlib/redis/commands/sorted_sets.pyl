@@ -1,0 +1,163 @@
+# redis.commands.sorted_sets — Sorted Set 命令（含 withscores/score_cast_func 回调参数）
+
+
+class SortedSetCommands:
+    def zadd(self, name, mapping, nx=False, xx=False, ch=False, incr=False, gt=False, lt=False):
+        pieces = [name]
+        options = {}
+        if nx:
+            pieces.append('NX')
+        if xx:
+            pieces.append('XX')
+        if gt:
+            pieces.append('GT')
+        if lt:
+            pieces.append('LT')
+        if ch:
+            pieces.append('CH')
+        if incr:
+            pieces.append('INCR')
+            options['as_score'] = True
+        for key in mapping:
+            pieces.append(mapping[key])
+            pieces.append(key)
+        return self.execute_command('ZADD', *pieces, **options)
+
+    def zrem(self, name, *values):
+        return self.execute_command('ZREM', name, *values)
+
+    def zscore(self, name, value):
+        return self.execute_command('ZSCORE', name, value)
+
+    def zmscore(self, name, values, *args):
+        if not args and isinstance(values, (list, tuple)):
+            values = list(values)
+        else:
+            values = [values] + list(args)
+        return self.execute_command('ZMSCORE', name, *values)
+
+    def zrank(self, name, value, withscore=False):
+        options = {'withscore': withscore}
+        if withscore is False:
+            return self.execute_command('ZRANK', name, value)
+        return self.execute_command('ZRANK', name, value, 'WITHSCORE', **options)
+
+    def zrevrank(self, name, value, withscore=False):
+        options = {'withscore': withscore}
+        if withscore is False:
+            return self.execute_command('ZREVRANK', name, value)
+        return self.execute_command('ZREVRANK', name, value, 'WITHSCORE', **options)
+
+    def zcard(self, name):
+        return self.execute_command('ZCARD', name)
+
+    def zcount(self, name, min, max):
+        return self.execute_command('ZCOUNT', name, min, max)
+
+    def zincrby(self, name, amount, value):
+        return self.execute_command('ZINCRBY', name, amount, value)
+
+    def zrange(
+        self,
+        name,
+        start,
+        end,
+        desc=False,
+        withscores=False,
+        score_cast_func=float,
+        byscore=False,
+        bylex=False,
+        offset=None,
+        num=None,
+    ):
+        pieces = [name, start, end]
+        if byscore:
+            pieces.append('BYSCORE')
+        if bylex:
+            pieces.append('BYLEX')
+        if desc:
+            pieces.append('REV')
+        if offset is not None or num is not None:
+            pieces.extend(['LIMIT', offset if offset is not None else 0, num if num is not None else -1])
+        if withscores:
+            pieces.append('WITHSCORES')
+        options = {'withscores': withscores, 'score_cast_func': score_cast_func}
+        return self.execute_command('ZRANGE', *pieces, **options)
+
+    def zrevrange(self, name, start, end, withscores=False, score_cast_func=float):
+        pieces = [name, start, end]
+        if withscores:
+            pieces.append('WITHSCORES')
+        options = {'withscores': withscores, 'score_cast_func': score_cast_func}
+        return self.execute_command('ZREVRANGE', *pieces, **options)
+
+    def zrangebyscore(
+        self,
+        name,
+        min,
+        max,
+        start=None,
+        num=None,
+        withscores=False,
+        score_cast_func=float,
+    ):
+        pieces = [name, min, max]
+        if start is not None or num is not None:
+            pieces.extend(['LIMIT', start if start is not None else 0, num if num is not None else -1])
+        if withscores:
+            pieces.append('WITHSCORES')
+        options = {'withscores': withscores, 'score_cast_func': score_cast_func}
+        return self.execute_command('ZRANGEBYSCORE', *pieces, **options)
+
+    def zrevrangebyscore(
+        self,
+        name,
+        max,
+        min,
+        start=None,
+        num=None,
+        withscores=False,
+        score_cast_func=float,
+    ):
+        pieces = [name, max, min]
+        if start is not None or num is not None:
+            pieces.extend(['LIMIT', start if start is not None else 0, num if num is not None else -1])
+        if withscores:
+            pieces.append('WITHSCORES')
+        options = {'withscores': withscores, 'score_cast_func': score_cast_func}
+        return self.execute_command('ZREVRANGEBYSCORE', *pieces, **options)
+
+    def zremrangebyrank(self, name, min, max):
+        return self.execute_command('ZREMRANGEBYRANK', name, min, max)
+
+    def zremrangebyscore(self, name, min, max):
+        return self.execute_command('ZREMRANGEBYSCORE', name, min, max)
+
+    def zpopmax(self, name, count=None, score_cast_func=float):
+        if count is None:
+            return self.execute_command('ZPOPMAX', name, score_cast_func=score_cast_func)
+        return self.execute_command('ZPOPMAX', name, count, score_cast_func=score_cast_func)
+
+    def zpopmin(self, name, count=None, score_cast_func=float):
+        if count is None:
+            return self.execute_command('ZPOPMIN', name, score_cast_func=score_cast_func)
+        return self.execute_command('ZPOPMIN', name, count, score_cast_func=score_cast_func)
+
+    def zscan(self, name, cursor=0, match=None, count=None, score_cast_func=float):
+        pieces = [name, cursor]
+        if match is not None:
+            pieces.extend(['MATCH', match])
+        if count is not None:
+            pieces.extend(['COUNT', count])
+        return self.execute_command('ZSCAN', *pieces, score_cast_func=score_cast_func)
+
+    def zscan_iter(self, name, match=None, count=None, score_cast_func=float):
+        cursor = 0
+        while True:
+            cursor, data = self.zscan(
+                name, cursor=cursor, match=match, count=count, score_cast_func=score_cast_func
+            )
+            for item in data:
+                yield item
+            if cursor == 0:
+                break

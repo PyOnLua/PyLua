@@ -1,0 +1,153 @@
+# redis.commands.strings — String 命令
+from redis.exceptions import DataError
+
+
+def _at_most_one(flags):
+    return sum(1 for f in flags if f) <= 1
+
+
+class StringCommands:
+    def get(self, name):
+        return self.execute_command('GET', name)
+
+    def set(
+        self,
+        name,
+        value,
+        ex=None,
+        px=None,
+        exat=None,
+        pxat=None,
+        nx=False,
+        xx=False,
+        keepttl=False,
+        get=False,
+        ifeq=None,
+        ifne=None,
+        ifdeq=None,
+        ifdne=None,
+    ):
+        if not _at_most_one((ex is not None, px is not None, exat is not None, pxat is not None, keepttl)):
+            raise DataError(
+                '``ex``, ``px``, ``exat``, ``pxat``, and ``keepttl`` are mutually exclusive.'
+            )
+        if not _at_most_one(
+            (nx, xx, ifeq is not None, ifne is not None, ifdeq is not None, ifdne is not None)
+        ):
+            raise DataError(
+                '``nx``, ``xx``, ``ifeq``, ``ifne``, ``ifdeq``, ``ifdne`` are mutually exclusive.'
+            )
+        pieces = [name, value]
+        options = {}
+        if nx:
+            pieces.append('NX')
+        elif xx:
+            pieces.append('XX')
+        elif ifeq is not None:
+            pieces.extend(['IFEQ', ifeq])
+        elif ifne is not None:
+            pieces.extend(['IFNE', ifne])
+        elif ifdeq is not None:
+            pieces.extend(['IFDEQ', ifdeq])
+        elif ifdne is not None:
+            pieces.extend(['IFDNE', ifdne])
+        if get:
+            pieces.append('GET')
+            options['get'] = True
+        if ex is not None:
+            pieces.extend(['EX', ex])
+        elif px is not None:
+            pieces.extend(['PX', px])
+        elif exat is not None:
+            pieces.extend(['EXAT', exat])
+        elif pxat is not None:
+            pieces.extend(['PXAT', pxat])
+        elif keepttl:
+            pieces.append('KEEPTTL')
+        return self.execute_command('SET', *pieces, **options)
+
+    def setnx(self, name, value):
+        return self.execute_command('SETNX', name, value)
+
+    def setex(self, name, time, value):
+        return self.execute_command('SETEX', name, time, value)
+
+    def psetex(self, name, time_ms, value):
+        return self.execute_command('PSETEX', name, time_ms, value)
+
+    def getset(self, name, value):
+        return self.execute_command('GETSET', name, value)
+
+    def getdel(self, name):
+        return self.execute_command('GETDEL', name)
+
+    def getex(self, name, ex=None, px=None, exat=None, pxat=None, persist=False):
+        if not _at_most_one((ex is not None, px is not None, exat is not None, pxat is not None, persist)):
+            raise DataError(
+                '``ex``, ``px``, ``exat``, ``pxat``, and ``persist`` are mutually exclusive.'
+            )
+        pieces = [name]
+        if ex is not None:
+            pieces.extend(['EX', ex])
+        elif px is not None:
+            pieces.extend(['PX', px])
+        elif exat is not None:
+            pieces.extend(['EXAT', exat])
+        elif pxat is not None:
+            pieces.extend(['PXAT', pxat])
+        elif persist:
+            pieces.append('PERSIST')
+        return self.execute_command('GETEX', *pieces)
+
+    def mget(self, keys, *args):
+        if not args and isinstance(keys, (list, tuple)):
+            keys = list(keys)
+        else:
+            keys = [keys] + list(args)
+        return self.execute_command('MGET', *keys)
+
+    def _mapping_pieces(self, mapping, kwargs):
+        data = {}
+        if mapping is not None:
+            data.update(mapping)
+        data.update(kwargs)
+        pieces = []
+        for k in data:
+            pieces.append(k)
+            pieces.append(data[k])
+        return pieces
+
+    def mset(self, mapping=None, **kwargs):
+        pieces = self._mapping_pieces(mapping, kwargs)
+        return self.execute_command('MSET', *pieces)
+
+    def msetnx(self, mapping=None, **kwargs):
+        pieces = self._mapping_pieces(mapping, kwargs)
+        return self.execute_command('MSETNX', *pieces)
+
+    def incr(self, name, amount=1):
+        return self.execute_command('INCRBY', name, amount)
+
+    def incrby(self, name, amount=1):
+        return self.execute_command('INCRBY', name, amount)
+
+    def incrbyfloat(self, name, amount=1.0):
+        return self.execute_command('INCRBYFLOAT', name, amount)
+
+    def decr(self, name, amount=1):
+        return self.execute_command('DECRBY', name, amount)
+
+    def decrby(self, name, amount=1):
+        return self.execute_command('DECRBY', name, amount)
+
+    def append(self, name, value):
+        return self.execute_command('APPEND', name, value)
+
+    def strlen(self, name):
+        return self.execute_command('STRLEN', name)
+
+    def getrange(self, name, start, end):
+        return self.execute_command('GETRANGE', name, start, end)
+
+    def setrange(self, name, offset, value):
+        return self.execute_command('SETRANGE', name, offset, value)

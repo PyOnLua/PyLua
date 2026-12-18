@@ -1,0 +1,233 @@
+# 806 — RSS P4：V1 命令方法 + 六表响应回调（RESP2/legacy/unified/RESP3 回退）
+import threads
+import redis
+
+
+def bulk(s):
+    if isinstance(s, str):
+        s = s.encode()
+    return b'$' + str(len(s)).encode() + b'\r\n' + s + b'\r\n'
+
+
+def arr(*items):
+    out = b'*' + str(len(items)).encode() + b'\r\n'
+    for it in items:
+        out = out + it
+    return out
+
+
+def run(plan, fn):
+    ch = threads.channel(4)
+    t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan,), channels=[ch])
+    port = threads.recv(ch)
+    try:
+        res = fn(port)
+    finally:
+        try:
+            recs = threads.join(t)
+        except Exception:
+            recs = None
+    return res, recs
+
+
+# ---- 1) RESP2 legacy：V1 命令与回调 ----
+plan1 = [
+    {'reply': b'+OK\r\n'},                                                  # 1 SET
+    {'reply': bulk(b'oldval')},                                             # 2 SET GET
+    {'reply': bulk('v')},                                                   # 3 GET
+    {'reply': b':2\r\n'},                                                   # 4 EXISTS
+    {'reply': b':1\r\n'},                                                   # 5 DEL
+    {'reply': b':1\r\n'},                                                   # 6 EXPIRE
+    {'reply': b':59\r\n'},                                                  # 7 TTL
+    {'reply': arr(bulk('1'), b'$-1\r\n')},                                  # 8 MGET
+    {'reply': b'+OK\r\n'},                                                  # 9 MSET
+    {'reply': b':1\r\n'},                                                   # 10 INCR
+    {'reply': bulk('1.5')},                                                 # 11 INCRBYFLOAT
+    {'reply': b':1\r\n'},                                                   # 12 APPEND
+    {'reply': b':3\r\n'},                                                   # 13 RPUSH
+    {'reply': arr(bulk('a'), bulk('b'), bulk('c'))},                        # 14 LRANGE
+    {'reply': bulk('a')},                                                   # 15 LPOP
+    {'reply': arr(bulk('b'), bulk('c'))},                                   # 16 LPOP 2
+    {'reply': b'+OK\r\n'},                                                  # 17 LSET
+    {'reply': b':1\r\n'},                                                   # 18 HSET f1
+    {'reply': b':1\r\n'},                                                   # 19 HSET mapping
+    {'reply': b'+OK\r\n'},                                                  # 20 HMSET
+    {'reply': arr(bulk('f1'), bulk('v1'), bulk('f2'), bulk('v2'))},         # 21 HGETALL
+    {'reply': bulk('v1')},                                                  # 22 HGET
+    {'reply': arr(bulk('v1'), bulk('v3'))},                                 # 23 HMGET
+    {'reply': b':2\r\n'},                                                   # 24 HINCRBY
+    {'reply': bulk('1.5')},                                                 # 25 HINCRBYFLOAT
+    {'reply': arr(bulk('0'), arr(bulk('f1'), bulk('v1')))},                 # 26 HSCAN
+    {'reply': b':2\r\n'},                                                   # 27 SADD
+    {'reply': arr(bulk('a'), bulk('b'))},                                   # 28 SMEMBERS
+    {'reply': b':1\r\n'},                                                   # 29 SISMEMBER
+    {'reply': b':2\r\n'},                                                   # 30 ZADD
+    {'reply': bulk('1.5')},                                                 # 31 ZSCORE
+    {'reply': arr(bulk('a'), bulk('1.5'), bulk('b'), bulk('2'))},           # 32 ZRANGE withscores
+    {'reply': arr(bulk('a'), bulk('2'))},                                   # 33 ZRANGE cast int
+    {'reply': arr(bulk('a'), bulk('1'))},                                   # 34 ZPOPMIN
+    {'reply': arr(bulk('1'), b'$-1\r\n')},                                  # 35 ZMSCORE
+    {'reply': arr(bulk('0'), arr(bulk('a'), bulk('1')))},                   # 36 ZSCAN
+    {'reply': b':0\r\n'},                                                   # 37 SETBIT
+    {'reply': b':1\r\n'},                                                   # 38 GETBIT
+    {'reply': b':1\r\n'},                                                   # 39 BITCOUNT
+    {'reply': b':1\r\n'},                                                   # 40 PFADD
+    {'reply': b':1\r\n'},                                                   # 41 GEOADD
+    {'reply': bulk('0')},                                                   # 42 GEODIST
+    {'reply': arr(arr(bulk('13.361389'), bulk('38.115556')))},              # 43 GEOPOS
+    {'reply': arr(bulk('maxmemory'), bulk('0'))},                           # 44 CONFIG GET
+    {'reply': bulk('id=1 name=foo=bar addr=1.2.3.4:5\n')},                  # 45 CLIENT LIST
+    {'reply': bulk('name')},                                                # 46 CLIENT GETNAME
+    {'reply': b'+PONG\r\n'},                                                # 47 PING
+    {'reply': bulk('# Server\nredis_version:7.0.0\nfoo:bar\nlist:a,b\n')},  # 48 INFO
+    {'reply': arr(bulk('1234567890'), bulk('123456'))},                     # 49 TIME
+    {'reply': b':1\r\n'},                                                   # 50 PUBLISH
+]
+
+
+def body1(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+    assert r.set('k', 'v', ex=10, nx=True) is True
+    assert r.set('k', 'v', xx=True, get=True) == b'oldval'
+    try:
+        r.set('k', 'v', ex=1, px=2)
+        raise AssertionError('set ex/px accepted')
+    except redis.DataError:
+        pass
+    try:
+        r.set('k', 'v', nx=True, xx=True)
+        raise AssertionError('set nx/xx accepted')
+    except redis.DataError:
+        pass
+    assert r.get('k') == b'v'
+    assert r.exists('a', 'b') == 2
+    assert r.delete('a', 'b') == 1
+    assert r.expire('k', 60) is True
+    assert r.ttl('k') == 59
+    assert r.mget('a', 'b') == [b'1', None]
+    assert r.mset({'a': 1, 'b': 2}) is True
+    assert r.incr('n') == 1
+    assert r.incrbyfloat('f', 1.5) == 1.5
+    assert r.append('s', 'x') == 1
+    assert r.rpush('l', 'a', 'b', 'c') == 3
+    assert r.lrange('l', 0, -1) == [b'a', b'b', b'c']
+    assert r.lpop('l') == b'a'
+    assert r.lpop('l', 2) == [b'b', b'c']
+    assert r.lset('l', 0, 'x') is True
+    assert r.hset('h', 'f1', 'v1') == 1
+    assert r.hset('h', mapping={'f2': 'v2'}) == 1
+    assert r.hmset('h', {'f3': 'v3'}) is True
+    assert r.hgetall('h') == {b'f1': b'v1', b'f2': b'v2'}
+    assert r.hget('h', 'f1') == b'v1'
+    assert r.hmget('h', ['f1', 'f3']) == [b'v1', b'v3']
+    assert r.hincrby('h', 'n', 2) == 2
+    assert r.hincrbyfloat('h', 'n', 1.5) == 1.5
+    assert r.hscan('h', 0) == (0, {b'f1': b'v1'})
+    assert r.sadd('s', 'a', 'b') == 2
+    assert r.smembers('s') == {b'a', b'b'}
+    assert r.sismember('s', 'a') == 1
+    assert r.zadd('z', {'a': 1, 'b': 2}) == 2
+    assert r.zscore('z', 'a') == 1.5
+    assert r.zrange('z', 0, -1, withscores=True) == [(b'a', 1.5), (b'b', 2.0)]
+    assert r.zrange('z', 0, -1, withscores=True, score_cast_func=int) == [(b'a', 2)]
+    assert r.zpopmin('z') == [(b'a', 1.0)]
+    assert r.zmscore('z', ['a', 'b']) == [1.0, None]
+    assert r.zscan('z', 0) == (0, [(b'a', 1.0)])
+    assert r.setbit('bm', 7, 1) == 0
+    assert r.getbit('bm', 7) == 1
+    assert r.bitcount('bm') == 1
+    assert r.pfadd('pf', 'a', 'b') == 1
+    assert r.geoadd('g', [(13.361389, 38.115556, 'Palermo')]) == 1
+    assert r.geodist('g', 'Palermo', 'Palermo', 'km') == 0.0
+    assert r.geopos('g', 'Palermo') == [(13.361389, 38.115556)]
+    assert r.config_get('maxmemory') == {'maxmemory': '0'}
+    cl = r.client_list()
+    assert isinstance(cl, list) and cl[0]['id'] == '1' and cl[0]['name'] == 'foo=bar', cl
+    assert r.client_getname() == 'name'
+    assert r.ping() is True
+    inf = r.info('server')
+    assert inf['redis_version'] == '7.0.0' and inf['foo'] == 'bar' and inf['list'] == ['a', 'b'], inf
+    assert r.time() == (1234567890, 123456)
+    assert r.publish('ch', 'msg') == 1
+    r.close()
+
+
+res1, recs1 = run(plan1, body1)
+assert recs1[0] == [b'SET', b'k', b'v', b'NX', b'EX', b'10'], recs1[0]
+assert recs1[1] == [b'SET', b'k', b'v', b'XX', b'GET'], recs1[1]
+assert recs1[29] == [b'ZADD', b'z', b'1', b'a', b'2', b'b'], recs1[29]
+assert recs1[43] == [b'CONFIG', b'GET', b'maxmemory'], recs1[43]
+assert recs1[47] == [b'INFO', b'server'], recs1[47]
+print('806 resp2 commands+callbacks ok')
+
+# ---- 2) 默认 protocol=None（RESP3 legacy 表） ----
+plan2 = [
+    {'reply': b'%1\r\n$6\r\nserver\r\n$5\r\nredis\r\n'},                   # HELLO
+    {'reply': b'*2\r\n*2\r\n$1\r\na\r\n,1.5\r\n*2\r\n$1\r\nb\r\n,2\r\n'},    # ZRANGE WITHSCORES
+    {'reply': b'%1\r\n$1\r\nf\r\n$1\r\nv\r\n'},                             # HGETALL
+    {'reply': b'~1\r\n$1\r\nx\r\n'},                                        # SMEMBERS
+    {'reply': b'%1\r\n$9\r\nmaxmemory\r\n$1\r\n0\r\n'},                     # CONFIG GET
+]
+
+
+def body2(port):
+    r = redis.Redis(host='127.0.0.1', port=port)
+    assert r.zrange('z', 0, -1, withscores=True) == [(b'a', 1.5), (b'b', 2.0)]
+    assert r.hgetall('h') == {b'f': b'v'}
+    assert r.smembers('s') == {b'x'}
+    assert r.config_get('maxmemory') == {'maxmemory': '0'}
+    r.close()
+
+
+res2, recs2 = run(plan2, body2)
+assert recs2[0] == [b'HELLO', b'3'], recs2[0]
+print('806 resp3 legacy callbacks ok')
+
+# ---- 3) legacy_responses=False（RESP2 unified 形状：list 对） ----
+plan3 = [
+    {'reply': arr(bulk('a'), bulk('1.5'))},
+]
+
+
+def body3(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2, legacy_responses=False)
+    assert r.zrange('z', 0, -1, withscores=True) == [[b'a', 1.5]]
+    r.close()
+
+
+res3, recs3 = run(plan3, body3)
+print('806 unified callbacks ok')
+
+# ---- 4) 显式 protocol=3 legacy：RESP3 专属表 ----
+plan4 = [
+    {'reply': b'%1\r\n$6\r\nserver\r\n$5\r\nredis\r\n'},
+    {'reply': b'*1\r\n*2\r\n$1\r\na\r\n,1.5\r\n'},
+]
+
+
+def body4(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=3)
+    assert r.zrange('z', 0, -1, withscores=True) == [[b'a', 1.5]]
+    r.close()
+
+
+res4, recs4 = run(plan4, body4)
+print('806 explicit resp3 callbacks ok')
+
+# ---- 5) 自动回退连接按 RESP2 选择回调（不改共享映射） ----
+plan5 = [
+    {'reply': b"-ERR unknown command 'HELLO'\r\n"},
+    {'reply': arr(bulk('a'), bulk('1.5'))},
+]
+
+
+def body5(port):
+    r = redis.Redis(host='127.0.0.1', port=port)
+    assert r.zrange('z', 0, -1, withscores=True) == [(b'a', 1.5)]
+    r.close()
+
+
+res5, recs5 = run(plan5, body5)
+print('806 fallback callback selection ok')
+
+print('806 done')

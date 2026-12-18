@@ -1,0 +1,92 @@
+# redis.commands.keys — Key 通用命令
+from redis.exceptions import DataError
+
+
+def _expire_pieces(expire_flags):
+    return list(expire_flags)
+
+
+class KeysCommands:
+    def exists(self, *names):
+        return self.execute_command('EXISTS', *names)
+
+    def delete(self, *names):
+        return self.execute_command('DEL', *names)
+
+    def unlink(self, *names):
+        return self.execute_command('UNLINK', *names)
+
+    def type(self, name):
+        return self.execute_command('TYPE', name)
+
+    def _expire_cmd(self, cmd, name, time, nx=False, xx=False, gt=False, lt=False):
+        if nx and (xx or gt or lt):
+            raise DataError("``nx``, ``xx``, ``gt``, ``lt`` are mutually exclusive.")
+        pieces = [name, time]
+        if nx:
+            pieces.append('NX')
+        if xx:
+            pieces.append('XX')
+        if gt:
+            pieces.append('GT')
+        if lt:
+            pieces.append('LT')
+        return self.execute_command(cmd, *pieces)
+
+    def expire(self, name, time, nx=False, xx=False, gt=False, lt=False):
+        return self._expire_cmd('EXPIRE', name, time, nx, xx, gt, lt)
+
+    def pexpire(self, name, time, nx=False, xx=False, gt=False, lt=False):
+        return self._expire_cmd('PEXPIRE', name, time, nx, xx, gt, lt)
+
+    def expireat(self, name, when, nx=False, xx=False, gt=False, lt=False):
+        return self._expire_cmd('EXPIREAT', name, when, nx, xx, gt, lt)
+
+    def pexpireat(self, name, when, nx=False, xx=False, gt=False, lt=False):
+        return self._expire_cmd('PEXPIREAT', name, when, nx, xx, gt, lt)
+
+    def ttl(self, name):
+        return self.execute_command('TTL', name)
+
+    def pttl(self, name):
+        return self.execute_command('PTTL', name)
+
+    def persist(self, name):
+        return self.execute_command('PERSIST', name)
+
+    def rename(self, src, dst):
+        return self.execute_command('RENAME', src, dst)
+
+    def renamenx(self, src, dst):
+        return self.execute_command('RENAMENX', src, dst)
+
+    def keys(self, pattern='*', **kwargs):
+        return self.execute_command('KEYS', pattern, **kwargs)
+
+    def randomkey(self):
+        return self.execute_command('RANDOMKEY')
+
+    def touch(self, *names):
+        return self.execute_command('TOUCH', *names)
+
+    def dbsize(self):
+        return self.execute_command('DBSIZE')
+
+    def scan(self, cursor=0, match=None, count=None, _type=None, **kwargs):
+        pieces = [cursor]
+        if match is not None:
+            pieces.extend(['MATCH', match])
+        if count is not None:
+            pieces.extend(['COUNT', count])
+        if _type is not None:
+            pieces.extend(['TYPE', _type])
+        return self.execute_command('SCAN', *pieces, **kwargs)
+
+    def scan_iter(self, match=None, count=None, _type=None, **kwargs):
+        cursor = 0
+        while True:
+            cursor, keys = self.scan(cursor=cursor, match=match, count=count, _type=_type, **kwargs)
+            for k in keys:
+                yield k
+            if cursor == 0:
+                break

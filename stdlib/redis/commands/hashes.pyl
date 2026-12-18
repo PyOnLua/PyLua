@@ -1,0 +1,83 @@
+# redis.commands.hashes — Hash 命令
+
+
+class HashCommands:
+    def hset(self, name, key=None, value=None, mapping=None):
+        pieces = [name]
+        if key is not None:
+            pieces.append(key)
+            pieces.append(value)
+        if mapping is not None:
+            for k in mapping:
+                pieces.append(k)
+                pieces.append(mapping[k])
+        return self.execute_command('HSET', *pieces)
+
+    def hsetnx(self, name, key, value):
+        return self.execute_command('HSETNX', name, key, value)
+
+    def hmset(self, name, mapping):
+        pieces = [name]
+        for k in mapping:
+            pieces.append(k)
+            pieces.append(mapping[k])
+        return self.execute_command('HMSET', *pieces)
+
+    def hget(self, name, key):
+        return self.execute_command('HGET', name, key)
+
+    def hmget(self, name, keys, *args):
+        if not args and isinstance(keys, (list, tuple)):
+            keys = list(keys)
+        else:
+            keys = [keys] + list(args)
+        return self.execute_command('HMGET', name, *keys)
+
+    def hgetall(self, name):
+        return self.execute_command('HGETALL', name)
+
+    def hdel(self, name, *keys):
+        return self.execute_command('HDEL', name, *keys)
+
+    def hexists(self, name, key):
+        return self.execute_command('HEXISTS', name, key)
+
+    def hincrby(self, name, key, amount=1):
+        return self.execute_command('HINCRBY', name, key, amount)
+
+    def hincrbyfloat(self, name, key, amount=1.0):
+        return self.execute_command('HINCRBYFLOAT', name, key, amount)
+
+    def hkeys(self, name):
+        return self.execute_command('HKEYS', name)
+
+    def hvals(self, name):
+        return self.execute_command('HVALS', name)
+
+    def hlen(self, name):
+        return self.execute_command('HLEN', name)
+
+    def hrandfield(self, name, count=None, withvalues=False):
+        pieces = [name]
+        if count is not None:
+            pieces.append(count)
+            if withvalues:
+                pieces.append('WITHVALUES')
+        return self.execute_command('HRANDFIELD', *pieces)
+
+    def hscan(self, name, cursor=0, match=None, count=None):
+        pieces = [name, cursor]
+        if match is not None:
+            pieces.extend(['MATCH', match])
+        if count is not None:
+            pieces.extend(['COUNT', count])
+        return self.execute_command('HSCAN', *pieces)
+
+    def hscan_iter(self, name, match=None, count=None):
+        cursor = 0
+        while True:
+            cursor, data = self.hscan(name, cursor=cursor, match=match, count=count)
+            for k in data:
+                yield (k, data[k])
+            if cursor == 0:
+                break

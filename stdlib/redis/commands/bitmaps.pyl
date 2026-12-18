@@ -1,0 +1,27 @@
+# redis.commands.bitmaps — Bitmap 命令
+
+
+class BitmapCommands:
+    def setbit(self, name, offset, value):
+        return self.execute_command('SETBIT', name, offset, 1 if value else 0)
+
+    def getbit(self, name, offset):
+        return self.execute_command('GETBIT', name, offset)
+
+    def bitcount(self, name, start=None, end=None):
+        if start is None and end is None:
+            return self.execute_command('BITCOUNT', name)
+        return self.execute_command('BITCOUNT', name, start, end)
+
+    def bitop(self, operation, dest, *keys):
+        return self.execute_command('BITOP', operation, dest, *keys)
+
+    def bitpos(self, name, bit, start=None, end=None):
+        pieces = [name, bit]
+        if start is not None:
+            pieces.append(start)
+        if end is not None:
+            if start is None:
+                pieces.append(0)
+            pieces.append(end)
+        return self.execute_command('BITPOS', *pieces)

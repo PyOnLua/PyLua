@@ -1,0 +1,79 @@
+# redis.commands.server — Server 管理命令
+
+
+class ServerCommands:
+    def ping(self, message=None):
+        if message is None:
+            return self.execute_command('PING')
+        return self.execute_command('PING', message)
+
+    def echo(self, value):
+        return self.execute_command('ECHO', value)
+
+    def info(self, section=None):
+        if section is None:
+            return self.execute_command('INFO')
+        return self.execute_command('INFO', section)
+
+    def select(self, db):
+        return self.execute_command('SELECT', db)
+
+    def flushdb(self, asynchronous=False):
+        if asynchronous:
+            return self.execute_command('FLUSHDB', 'ASYNC')
+        return self.execute_command('FLUSHDB')
+
+    def flushall(self, asynchronous=False):
+        if asynchronous:
+            return self.execute_command('FLUSHALL', 'ASYNC')
+        return self.execute_command('FLUSHALL')
+
+    def save(self):
+        return self.execute_command('SAVE')
+
+    def bgsave(self):
+        return self.execute_command('BGSAVE')
+
+    def lastsave(self):
+        return self.execute_command('LASTSAVE')
+
+    def time(self):
+        return self.execute_command('TIME')
+
+    def config_get(self, pattern='*'):
+        return self.execute_command('CONFIG GET', pattern)
+
+    def config_set(self, name, value):
+        return self.execute_command('CONFIG SET', name, value)
+
+    def config_resetstat(self):
+        return self.execute_command('CONFIG RESETSTAT')
+
+    def client_list(self, **kwargs):
+        return self.execute_command('CLIENT LIST', **kwargs)
+
+    def client_getname(self):
+        return self.execute_command('CLIENT GETNAME')
+
+    def client_setname(self, name):
+        return self.execute_command('CLIENT SETNAME', name)
+
+    def client_info(self):
+        return self.execute_command('CLIENT INFO')
+
+    def client_kill(self, address):
+        return self.execute_command('CLIENT KILL', address)
+
+    def client_pause(self, timeout, all=True):
+        pieces = [timeout]
+        if all:
+            pieces.append('ALL')
+        else:
+            pieces.append('WRITE')
+        return self.execute_command('CLIENT PAUSE', *pieces)
+
+    def client_unblock(self, client_id, error=False):
+        pieces = [client_id]
+        if error:
+            pieces.append('ERROR')
+        return self.execute_command('CLIENT UNBLOCK', *pieces)

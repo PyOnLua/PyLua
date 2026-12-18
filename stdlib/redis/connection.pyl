@@ -254,7 +254,19 @@ class Connection(AbstractConnection):
     # ---- 命令收发 ----
 
     def encode_command(self, *args):
-        return [self.encoder.encode(a) for a in args]
+        # 首参命令名可含空格（复合命令如 'CONFIG GET'）→ 按空白拆成多参数
+        # （对齐 redis-py package_command / _CommandPacker.pack）
+        first = args[0]
+        if isinstance(first, (bytes, bytearray)):
+            head = bytes(first).decode('utf-8', 'replace').split()
+        elif isinstance(first, str):
+            head = first.split()
+        else:
+            head = [first]
+        out = [self.encoder.encode(a) for a in head]
+        for a in args[1:]:
+            out.append(self.encoder.encode(a))
+        return out
 
     def send_command(self, *args, **options):
         if self._native is None:

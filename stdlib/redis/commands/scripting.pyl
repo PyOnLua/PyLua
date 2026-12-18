@@ -1,0 +1,48 @@
+# redis.commands.scripting — Lua 脚本命令（eval/evalsha/script_* / register_script）
+
+
+class Script:
+    def __init__(self, registered_client, script):
+        self.registered_client = registered_client
+        self.script = script
+        self.sha = None
+
+    def __call__(self, keys=(), args=(), client=None):
+        if client is None:
+            client = self.registered_client
+        if not self.sha:
+            self.sha = client.script_load(self.script)
+        try:
+            return client.evalsha(self.sha, len(keys), *keys, *args)
+        except Exception as e:
+            from redis.exceptions import NoScriptError
+
+            if not isinstance(e, NoScriptError):
+                raise
+            self.sha = client.script_load(self.script)
+            return client.evalsha(self.sha, len(keys), *keys, *args)
+
+
+class ScriptingCommands:
+    def eval(self, script, numkeys, *keys_and_args):
+        return self.execute_command('EVAL', script, numkeys, *keys_and_args)
+
+    def evalsha(self, sha, numkeys, *keys_and_args):
+        return self.execute_command('EVALSHA', sha, numkeys, *keys_and_args)
+
+    def script_load(self, script):
+        return self.execute_command('SCRIPT LOAD', script)
+
+    def script_exists(self, *scripts):
+        return self.execute_command('SCRIPT EXISTS', *scripts)
+
+    def script_flush(self, mode=None):
+        if mode is None:
+            return self.execute_command('SCRIPT FLUSH')
+        return self.execute_command('SCRIPT FLUSH', mode)
+
+    def script_kill(self):
+        return self.execute_command('SCRIPT KILL')
+
+    def register_script(self, script):
+        return Script(self, script)

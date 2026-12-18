@@ -12,12 +12,37 @@ from redis._parsers.response_callbacks import (
     _get_response_callback,
 )
 from redis.utils import parse_url
+from redis.commands.keys import KeysCommands
+from redis.commands.strings import StringCommands
+from redis.commands.lists import ListCommands
+from redis.commands.hashes import HashCommands
+from redis.commands.sets import SetCommands
+from redis.commands.sorted_sets import SortedSetCommands
+from redis.commands.bitmaps import BitmapCommands
+from redis.commands.hyperloglog import HyperLogLogCommands
+from redis.commands.geo import GeoCommands
+from redis.commands.server import ServerCommands
+from redis.commands.pubsub_cmds import PubSubCommands
+from redis.commands.scripting import ScriptingCommands
 
 EMPTY_RESPONSE = 'EMPTY_RESPONSE'
 NEVER_DECODE = 'NEVER_DECODE'
 
 
-class Redis:
+class Redis(
+    KeysCommands,
+    StringCommands,
+    ListCommands,
+    HashCommands,
+    SetCommands,
+    SortedSetCommands,
+    BitmapCommands,
+    HyperLogLogCommands,
+    GeoCommands,
+    ServerCommands,
+    PubSubCommands,
+    ScriptingCommands,
+):
     def __init__(
         self,
         host='localhost',

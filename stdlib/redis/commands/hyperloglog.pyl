@@ -1,0 +1,12 @@
+# redis.commands.hyperloglog — HyperLogLog 命令
+
+
+class HyperLogLogCommands:
+    def pfadd(self, name, *values):
+        return self.execute_command('PFADD', name, *values)
+
+    def pfcount(self, *sources):
+        return self.execute_command('PFCOUNT', *sources)
+
+    def pfmerge(self, dest, *sources):
+        return self.execute_command('PFMERGE', dest, *sources)

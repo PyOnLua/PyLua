@@ -10,6 +10,43 @@
 # 选择规则见 get_response_callbacks / _get_response_callback。
 # ============================================================================
 from redis.utils import str_if_bytes
+from redis._parsers.helpers import (
+    string_keys_to_dict,
+    pairs_to_dict,
+    float_or_none,
+    bool_ok,
+    parse_set_result,
+    parse_zadd,
+    parse_zmscore,
+    parse_scan,
+    parse_hscan,
+    parse_zscan,
+    parse_zscan_unified,
+    parse_info,
+    parse_config_get,
+    parse_config_get_resp3_to_resp2_legacy,
+    parse_client_list,
+    parse_client_info,
+    parse_client_kill,
+    parse_pubsub_numsub,
+    parse_geopos_response,
+    parse_geosearch_generic,
+    timestamp_to_datetime,
+    zset_score_pairs,
+    zset_score_pairs_resp3,
+    zset_score_pairs_resp3_to_resp2_legacy,
+    zset_score_pairs_resp3_to_resp2_legacy_flat,
+    zset_score_for_rank,
+    zset_score_for_rank_resp3,
+    zset_score_for_rank_resp3_to_resp2_legacy,
+    zset_score_pairs_unified,
+    zset_score_for_rank_unified,
+    zpop_score_pairs,
+    zpop_score_pairs_unified,
+    zpop_score_pairs_resp3_unified,
+    zpop_score_pairs_resp3_to_resp2_legacy,
+    _to_int,
+)
 
 
 class CaseInsensitiveDict:
@@ -63,13 +100,208 @@ class CaseInsensitiveDict:
         return self._d.keys()
 
 
+# ---- 简单回调适配（统一接收 **options） ----
+def _bool(r, **o):
+    return bool(r)
+
+
+def _true(r, **o):
+    return True
+
+
+def _set_or_empty(r, **o):
+    return set(r) if r else set()
+
+
+def _str_if(r, **o):
+    return str_if_bytes(r)
+
+
+def _map_str(r, **o):
+    return [str_if_bytes(x) for x in r]
+
+
+def _ping(r, **o):
+    return str_if_bytes(r) == 'PONG'
+
+
+def _time(r, **o):
+    return _to_int(r[0]), _to_int(r[1])
+
+
+def _hgetall(r, **o):
+    return pairs_to_dict(r) if r else {}
+
+
+def _geopos_legacy(r, **o):
+    return parse_geopos_response(r, False)
+
+
+def _geopos_unified(r, **o):
+    return parse_geopos_response(r, True)
+
+
+def _blpop_tuple(r, **o):
+    return tuple(r) if r else None
+
+
+def _blpop_none(r, **o):
+    return r if r else None
+
+
+def _zrank_legacy(r, **o):
+    return zset_score_for_rank(r, **o)
+
+
+def _zrank_resp3(r, **o):
+    return zset_score_for_rank_resp3(r, **o)
+
+
+def _zrank_resp3_legacy(r, **o):
+    return zset_score_for_rank_resp3_to_resp2_legacy(r, **o)
+
+
+def _zrank_unified(r, **o):
+    return zset_score_for_rank_unified(r, **o)
+
+
+def _bzpop_legacy(r, **o):
+    if not r:
+        return None
+    return (r[0], r[1], float(str_if_bytes(r[2])))
+
+
 # ---- 六张回调表 ----
-_RedisCallbacks = {}
-_RedisCallbacksRESP2 = {}
-_RedisCallbacksRESP3 = {}
+_RedisCallbacks = {
+    **string_keys_to_dict(
+        'AUTH COPY EXPIRE EXPIREAT HEXISTS HMSET MOVE MSETNX PERSIST PSETEX '
+        'PEXPIRE PEXPIREAT RENAMENX SETEX SETNX SMOVE',
+        _bool,
+    ),
+    **string_keys_to_dict('HINCRBYFLOAT INCRBYFLOAT', lambda r, **o: float(str_if_bytes(r))),
+    **string_keys_to_dict(
+        'ASKING FLUSHALL FLUSHDB LSET LTRIM MSET PFMERGE READONLY READWRITE '
+        'RENAME SAVE SELECT SHUTDOWN SLAVEOF SWAPDB WATCH UNWATCH',
+        bool_ok,
+    ),
+    **string_keys_to_dict(
+        'GEORADIUS GEORADIUSBYMEMBER GEOSEARCH',
+        parse_geosearch_generic,
+    ),
+    'CLIENT INFO': parse_client_info,
+    'CLIENT KILL': parse_client_kill,
+    'CLIENT LIST': parse_client_list,
+    'CLIENT PAUSE': bool_ok,
+    'CLIENT SETNAME': bool_ok,
+    'CLIENT UNBLOCK': _bool,
+    'CONFIG RESETSTAT': bool_ok,
+    'CONFIG SET': bool_ok,
+    'GEODIST': float_or_none,
+    'HSCAN': parse_hscan,
+    'INFO': parse_info,
+    'LASTSAVE': timestamp_to_datetime,
+    'PING': _ping,
+    'PUBSUB NUMSUB': parse_pubsub_numsub,
+    'PUBSUB SHARDNUMSUB': parse_pubsub_numsub,
+    'SET': parse_set_result,
+    'SCAN': parse_scan,
+    'SSCAN': parse_scan,
+    'TIME': _time,
+    'ZSCAN': parse_zscan,
+}
+
+_RedisCallbacksRESP2 = {
+    **string_keys_to_dict('SDIFF SINTER SMEMBERS SUNION', _set_or_empty),
+    **string_keys_to_dict(
+        'ZINTER ZRANGE ZRANGEBYSCORE ZREVRANGE ZREVRANGEBYSCORE ZUNION',
+        zset_score_pairs,
+    ),
+    **string_keys_to_dict('ZPOPMAX ZPOPMIN', zpop_score_pairs),
+    **string_keys_to_dict('ZREVRANK ZRANK', _zrank_legacy),
+    **string_keys_to_dict('ZINCRBY ZSCORE', float_or_none),
+    **string_keys_to_dict('BGREWRITEAOF BGSAVE', _true),
+    **string_keys_to_dict('BLPOP BRPOP', _blpop_tuple),
+    **string_keys_to_dict('BZPOPMAX BZPOPMIN', _bzpop_legacy),
+    'CLIENT GETNAME': _str_if,
+    'CONFIG GET': parse_config_get,
+    'GEOHASH': _map_str,
+    'GEOPOS': _geopos_legacy,
+    'HGETALL': _hgetall,
+    'RESET': _str_if,
+    'ZADD': parse_zadd,
+    'ZMSCORE': parse_zmscore,
+}
+
+_RedisCallbacksRESP3 = {
+    **string_keys_to_dict('SDIFF SINTER SMEMBERS SUNION', _set_or_empty),
+    **string_keys_to_dict(
+        'ZRANGE ZINTER ZPOPMAX ZPOPMIN HGETALL XREADGROUP',
+        lambda r, **o: r,
+    ),
+    **string_keys_to_dict(
+        'ZRANGE ZRANGEBYSCORE ZREVRANGE ZREVRANGEBYSCORE ZUNION',
+        zset_score_pairs_resp3,
+    ),
+    **string_keys_to_dict('ZREVRANK ZRANK', _zrank_resp3),
+    'CONFIG GET': parse_config_get_resp3_to_resp2_legacy,
+}
+
 _RedisCallbacksRESP2Unified = {}
+for _k in _RedisCallbacksRESP2:
+    _RedisCallbacksRESP2Unified[_k] = _RedisCallbacksRESP2[_k]
+for _k, _v in string_keys_to_dict(
+    'ZDIFF ZINTER ZRANGE ZRANGEBYSCORE ZREVRANGE ZREVRANGEBYSCORE ZUNION',
+    zset_score_pairs_unified,
+).items():
+    _RedisCallbacksRESP2Unified[_k] = _v
+for _k, _v in string_keys_to_dict('ZPOPMAX ZPOPMIN', zpop_score_pairs_unified).items():
+    _RedisCallbacksRESP2Unified[_k] = _v
+for _k, _v in string_keys_to_dict('ZREVRANK ZRANK', _zrank_unified).items():
+    _RedisCallbacksRESP2Unified[_k] = _v
+for _k, _v in string_keys_to_dict('BLPOP BRPOP', _blpop_none).items():
+    _RedisCallbacksRESP2Unified[_k] = _v
+for _k, _v in string_keys_to_dict(
+    'GEORADIUS GEORADIUSBYMEMBER GEOSEARCH', parse_geosearch_generic
+).items():
+    _RedisCallbacksRESP2Unified[_k] = _v
+_RedisCallbacksRESP2Unified['ZSCAN'] = parse_zscan_unified
+_RedisCallbacksRESP2Unified['GEOPOS'] = _geopos_unified
+
 _RedisCallbacksRESP3Unified = {}
-_RedisCallbacksRESP3toRESP2Legacy = {}
+for _k in _RedisCallbacksRESP3:
+    _RedisCallbacksRESP3Unified[_k] = _RedisCallbacksRESP3[_k]
+for _k, _v in string_keys_to_dict(
+    'ZDIFF ZINTER ZRANGE ZRANGEBYSCORE ZREVRANGE ZREVRANGEBYSCORE ZUNION',
+    zset_score_pairs_resp3,
+).items():
+    _RedisCallbacksRESP3Unified[_k] = _v
+for _k, _v in string_keys_to_dict('ZPOPMAX ZPOPMIN', zpop_score_pairs_resp3_unified).items():
+    _RedisCallbacksRESP3Unified[_k] = _v
+for _k, _v in string_keys_to_dict('BGREWRITEAOF BGSAVE', _true).items():
+    _RedisCallbacksRESP3Unified[_k] = _v
+_RedisCallbacksRESP3Unified['ZSCAN'] = parse_zscan_unified
+_RedisCallbacksRESP3Unified['GEOHASH'] = _map_str
+_RedisCallbacksRESP3Unified['CLIENT GETNAME'] = _str_if
+_RedisCallbacksRESP3Unified['RESET'] = _str_if
+_RedisCallbacksRESP3Unified['GEOPOS'] = _geopos_unified
+
+_RedisCallbacksRESP3toRESP2Legacy = {
+    **string_keys_to_dict('SDIFF SINTER SMEMBERS SUNION', _set_or_empty),
+    **string_keys_to_dict(
+        'ZINTER ZRANGE ZRANGEBYSCORE ZREVRANGE ZREVRANGEBYSCORE ZUNION',
+        zset_score_pairs_resp3_to_resp2_legacy,
+    ),
+    'ZDIFF': zset_score_pairs_resp3_to_resp2_legacy_flat,
+    **string_keys_to_dict('ZPOPMAX ZPOPMIN', zpop_score_pairs_resp3_to_resp2_legacy),
+    **string_keys_to_dict('ZREVRANK ZRANK', _zrank_resp3_legacy),
+    **string_keys_to_dict('BGREWRITEAOF BGSAVE', _true),
+    **string_keys_to_dict('BLPOP BRPOP', _blpop_tuple),
+    'CLIENT GETNAME': _str_if,
+    'CONFIG GET': parse_config_get_resp3_to_resp2_legacy,
+    'GEOHASH': _map_str,
+    'GEOPOS': _geopos_legacy,
+    'RESET': _str_if,
+}
 
 
 def get_response_callbacks(user_protocol, legacy_responses):

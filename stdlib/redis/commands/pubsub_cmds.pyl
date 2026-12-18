@@ -1,0 +1,15 @@
+# redis.commands.pubsub_cmds — PubSub 发布/查询命令（对象 API 见 redis.pubsub）
+
+
+class PubSubCommands:
+    def publish(self, channel, message):
+        return self.execute_command('PUBLISH', channel, message)
+
+    def pubsub_channels(self, pattern='*'):
+        return self.execute_command('PUBSUB CHANNELS', pattern)
+
+    def pubsub_numsub(self, *channels):
+        return self.execute_command('PUBSUB NUMSUB', *channels)
+
+    def pubsub_numpat(self):
+        return self.execute_command('PUBSUB NUMPAT')

@@ -1,0 +1,108 @@
+# redis.commands.geo — Geo 命令（V1 基础：geoadd/geodist/geopos/geohash/geosearch/georadius）
+
+
+class GeoCommands:
+    def geoadd(self, name, values, nx=False, xx=False, ch=False):
+        pieces = [name]
+        if nx:
+            pieces.append('NX')
+        if xx:
+            pieces.append('XX')
+        if ch:
+            pieces.append('CH')
+        for item in values:
+            pieces.extend(item)
+        return self.execute_command('GEOADD', *pieces)
+
+    def geopos(self, name, *values):
+        return self.execute_command('GEOPOS', name, *values)
+
+    def geodist(self, name, place1, place2, unit=None):
+        pieces = [name, place1, place2]
+        if unit is not None:
+            pieces.append(unit)
+        return self.execute_command('GEODIST', *pieces)
+
+    def geohash(self, name, *values):
+        return self.execute_command('GEOHASH', name, *values)
+
+    def geosearch(
+        self,
+        name,
+        member=None,
+        longitude=None,
+        latitude=None,
+        unit='m',
+        radius=None,
+        width=None,
+        height=None,
+        sort=None,
+        count=None,
+        withcoord=False,
+        withdist=False,
+        withhash=False,
+        **kwargs
+    ):
+        pieces = [name]
+        if member is not None:
+            pieces.extend(['FROMMEMBER', member])
+        else:
+            pieces.extend(['FROMLONLAT', longitude, latitude])
+        if radius is not None:
+            pieces.extend(['BYRADIUS', radius, unit])
+        else:
+            pieces.extend(['BYBOX', width, height, unit])
+        if sort is not None:
+            pieces.append(sort)
+        if count is not None:
+            pieces.extend(['COUNT', count])
+        if withcoord:
+            pieces.append('WITHCOORD')
+        if withdist:
+            pieces.append('WITHDIST')
+        if withhash:
+            pieces.append('WITHHASH')
+        options = {'withcoord': withcoord, 'withdist': withdist, 'withhash': withhash}
+        return self.execute_command('GEOSEARCH', *pieces, **options)
+
+    def georadius(
+        self,
+        name,
+        longitude,
+        latitude,
+        radius,
+        unit='m',
+        withdist=False,
+        withcoord=False,
+        withhash=False,
+        count=None,
+        sort=None,
+        store=None,
+        store_dist=None,
+        any=False,
+    ):
+        pieces = [name, longitude, latitude, radius, unit]
+        if withdist:
+            pieces.append('WITHDIST')
+        if withcoord:
+            pieces.append('WITHCOORD')
+        if withhash:
+            pieces.append('WITHHASH')
+        if count is not None:
+            pieces.extend(['COUNT', count])
+            if any:
+                pieces.append('ANY')
+        if sort is not None:
+            pieces.append(sort)
+        if store is not None:
+            pieces.extend(['STORE', store])
+        if store_dist is not None:
+            pieces.extend(['STOREDIST', store_dist])
+        options = {
+            'withcoord': withcoord,
+            'withdist': withdist,
+            'withhash': withhash,
+            'store': store,
+            'store_dist': store_dist,
+        }
+        return self.execute_command('GEORADIUS', *pieces, **options)

@@ -1,0 +1,66 @@
+# redis.commands.sets — Set 命令
+
+
+class SetCommands:
+    def sadd(self, name, *values):
+        return self.execute_command('SADD', name, *values)
+
+    def srem(self, name, *values):
+        return self.execute_command('SREM', name, *values)
+
+    def smembers(self, name):
+        return self.execute_command('SMEMBERS', name)
+
+    def sismember(self, name, value):
+        return self.execute_command('SISMEMBER', name, value)
+
+    def scard(self, name):
+        return self.execute_command('SCARD', name)
+
+    def spop(self, name, count=None):
+        if count is None:
+            return self.execute_command('SPOP', name)
+        return self.execute_command('SPOP', name, count)
+
+    def srandmember(self, name, number=None):
+        if number is None:
+            return self.execute_command('SRANDMEMBER', name)
+        return self.execute_command('SRANDMEMBER', name, number)
+
+    def sinter(self, *keys):
+        return self.execute_command('SINTER', *keys)
+
+    def sunion(self, *keys):
+        return self.execute_command('SUNION', *keys)
+
+    def sdiff(self, *keys):
+        return self.execute_command('SDIFF', *keys)
+
+    def sinterstore(self, dest, *keys):
+        return self.execute_command('SINTERSTORE', dest, *keys)
+
+    def sunionstore(self, dest, *keys):
+        return self.execute_command('SUNIONSTORE', dest, *keys)
+
+    def sdiffstore(self, dest, *keys):
+        return self.execute_command('SDIFFSTORE', dest, *keys)
+
+    def smove(self, src, dst, value):
+        return self.execute_command('SMOVE', src, dst, value)
+
+    def sscan(self, name, cursor=0, match=None, count=None):
+        pieces = [name, cursor]
+        if match is not None:
+            pieces.extend(['MATCH', match])
+        if count is not None:
+            pieces.extend(['COUNT', count])
+        return self.execute_command('SSCAN', *pieces)
+
+    def sscan_iter(self, name, match=None, count=None):
+        cursor = 0
+        while True:
+            cursor, data = self.sscan(name, cursor=cursor, match=match, count=count)
+            for item in data:
+                yield item
+            if cursor == 0:
+                break

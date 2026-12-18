@@ -1,0 +1,62 @@
+# redis.commands.lists — List 命令
+
+
+class ListCommands:
+    def lpush(self, name, *values):
+        return self.execute_command('LPUSH', name, *values)
+
+    def rpush(self, name, *values):
+        return self.execute_command('RPUSH', name, *values)
+
+    def lpushx(self, name, *values):
+        return self.execute_command('LPUSHX', name, *values)
+
+    def rpushx(self, name, *values):
+        return self.execute_command('RPUSHX', name, *values)
+
+    def lpop(self, name, count=None):
+        if count is None:
+            return self.execute_command('LPOP', name)
+        return self.execute_command('LPOP', name, count)
+
+    def rpop(self, name, count=None):
+        if count is None:
+            return self.execute_command('RPOP', name)
+        return self.execute_command('RPOP', name, count)
+
+    def llen(self, name):
+        return self.execute_command('LLEN', name)
+
+    def lrange(self, name, start, end):
+        return self.execute_command('LRANGE', name, start, end)
+
+    def lindex(self, name, index):
+        return self.execute_command('LINDEX', name, index)
+
+    def lset(self, name, index, value):
+        return self.execute_command('LSET', name, index, value)
+
+    def lrem(self, name, count, value):
+        return self.execute_command('LREM', name, count, value)
+
+    def ltrim(self, name, start, end):
+        return self.execute_command('LTRIM', name, start, end)
+
+    def linsert(self, name, where, refvalue, value):
+        return self.execute_command('LINSERT', name, where, refvalue, value)
+
+    def lpos(self, name, value, rank=None, count=None, maxlen=None):
+        pieces = [name, value]
+        if rank is not None:
+            pieces.extend(['RANK', rank])
+        if count is not None:
+            pieces.extend(['COUNT', count])
+        if maxlen is not None:
+            pieces.extend(['MAXLEN', maxlen])
+        return self.execute_command('LPOS', *pieces)
+
+    def lmove(self, first_list, second_list, wherefrom='LEFT', whereto='RIGHT'):
+        return self.execute_command('LMOVE', first_list, second_list, wherefrom, whereto)
+
+    def rpoplpush(self, src, dst):
+        return self.execute_command('RPOPLPUSH', src, dst)

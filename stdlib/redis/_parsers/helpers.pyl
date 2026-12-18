@@ -1,0 +1,385 @@
+# redis._parsers.helpers — 响应回调辅助（V1 裁剪移植，行为对齐 redis-py 8.2.1）
+# 注意：PyOnLua 的 int()/float() 不接收 bytes，故数值转换统一先解码为 str。
+import datetime
+
+from redis.utils import str_if_bytes
+
+
+def _as_text(value):
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode('utf-8', 'replace')
+    return value
+
+
+def _to_int(value):
+    return int(_as_text(value))
+
+
+def _to_float(value):
+    return float(_as_text(value))
+
+
+def string_keys_to_dict(key_string, callback):
+    return dict.fromkeys(key_string.split(), callback)
+
+
+def timestamp_to_datetime(response):
+    if not response:
+        return None
+    try:
+        response = _to_int(response)
+    except ValueError:
+        return None
+    return datetime.datetime.fromtimestamp(response)
+
+
+def pairs_to_dict(response, decode_keys=False, decode_string_values=False):
+    if response is None:
+        return {}
+    if isinstance(response, dict):
+        return response
+    it = iter(response)
+    if decode_keys or decode_string_values:
+        result = {}
+        for key in it:
+            value = next(it)
+            if decode_keys:
+                key = str_if_bytes(key)
+            if decode_string_values:
+                value = str_if_bytes(value)
+            result[key] = value
+        return result
+    return dict(zip(it, it))
+
+
+def float_or_none(response):
+    if response is None:
+        return None
+    return _to_float(response)
+
+
+def bool_ok(response, **options):
+    return str_if_bytes(response) == 'OK'
+
+
+def parse_set_result(response, **options):
+    if options.get('get'):
+        return response
+    return response and str_if_bytes(response) == 'OK'
+
+
+def parse_zadd(response, **options):
+    if response is None:
+        return None
+    if options.get('as_score'):
+        return _to_float(response)
+    return _to_int(response)
+
+
+def parse_zmscore(response, **options):
+    return [_to_float(s) if s is not None else None for s in response]
+
+
+def _wrap_score_cast_func(score_cast_func):
+    if score_cast_func is float:
+        return _to_float
+
+    def _safe_cast(x):
+        try:
+            return score_cast_func(x)
+        except (ValueError, TypeError):
+            return score_cast_func(_to_float(x))
+
+    return _safe_cast
+
+
+def _zc(response):
+    return _wrap_score_cast_func(response)
+
+
+def _flat_pairs(response, cast, as_tuple):
+    out = []
+    for i in range(0, len(response) - 1, 2):
+        pair = (response[i], cast(response[i + 1]))
+        out.append(pair if as_tuple else [pair[0], pair[1]])
+    return out
+
+
+def zset_score_pairs(response, **options):
+    'RESP2 flat [member, score, ...] + withscores → list[(member, score)]'
+    if not response or not options.get('withscores'):
+        return response
+    cast = _wrap_score_cast_func(options.get('score_cast_func', float))
+    return _flat_pairs(response, cast, True)
+
+
+def zpop_score_pairs(response, **options):
+    if not response:
+        return response
+    cast = _wrap_score_cast_func(options.get('score_cast_func', float))
+    return _flat_pairs(response, cast, True)
+
+
+def zset_score_for_rank(response, **options):
+    if not response or not options.get('withscore'):
+        return response
+    cast = _wrap_score_cast_func(options.get('score_cast_func', float))
+    return [response[0], cast(response[1])]
+
+
+def _is_nested_pairs(response):
+    return bool(response) and isinstance(response[0], (list, tuple))
+
+
+def zset_score_pairs_resp3(response, **options):
+    'RESP3 nested [[member, score], ...] + withscores → list[[member, score]]'
+    if not response or not options.get('withscores'):
+        return response
+    cast = _wrap_score_cast_func(options.get('score_cast_func', float))
+    if _is_nested_pairs(response):
+        return [[m, cast(s)] for m, s in response]
+    return _flat_pairs(response, cast, False)
+
+
+def zset_score_pairs_resp3_to_resp2_legacy(response, **options):
+    'RESP3 nested + withscores → legacy RESP2 list[(member, score)]'
+    if not response or not options.get('withscores'):
+        return response
+    cast = _wrap_score_cast_func(options.get('score_cast_func', float))
+    if _is_nested_pairs(response):
+        return [(m, cast(s)) for m, s in response]
+    return _flat_pairs(response, cast, True)
+
+
+def zset_score_pairs_resp3_to_resp2_legacy_flat(response, **options):
+    if not response or not options.get('withscores'):
+        return response
+    cast = _wrap_score_cast_func(options.get('score_cast_func', float))
+    if _is_nested_pairs(response):
+        flat = []
+        for m, s in response:
+            flat.append(m)
+            flat.append(cast(s))
+        return flat
+    return response
+
+
+def zset_score_for_rank_resp3(response, **options):
+    if not response or not options.get('withscore'):
+        return response
+    cast = _wrap_score_cast_func(options.get('score_cast_func', float))
+    return [response[0], cast(response[1])]
+
+
+def zset_score_for_rank_resp3_to_resp2_legacy(response, **options):
+    if not response or not options.get('withscore'):
+        return response
+    cast = _wrap_score_cast_func(options.get('score_cast_func', float))
+    return [response[0], cast(response[1])]
+
+
+def zset_score_pairs_unified(response, **options):
+    if not response or not options.get('withscores'):
+        return response
+    cast = _wrap_score_cast_func(options.get('score_cast_func', float))
+    if _is_nested_pairs(response):
+        return [[m, cast(s)] for m, s in response]
+    return _flat_pairs(response, cast, False)
+
+
+def zset_score_for_rank_unified(response, **options):
+    if not response or not options.get('withscore'):
+        return response
+    cast = _wrap_score_cast_func(options.get('score_cast_func', float))
+    return [response[0], cast(response[1])]
+
+
+def zpop_score_pairs_unified(response, **options):
+    if not response:
+        return response
+    cast = _wrap_score_cast_func(options.get('score_cast_func', float))
+    if _is_nested_pairs(response):
+        return [[m, cast(s)] for m, s in response]
+    return _flat_pairs(response, cast, False)
+
+
+def zpop_score_pairs_resp3_unified(response, **options):
+    if not response:
+        return response
+    cast = options.get('score_cast_func', float)
+    if isinstance(response[0], (list, tuple)):
+        return [[m, cast(s)] for m, s in response]
+    return [[response[0], cast(response[1])]]
+
+
+def zpop_score_pairs_resp3_to_resp2_legacy(response, **options):
+    if not response:
+        return response
+    cast = _wrap_score_cast_func(options.get('score_cast_func', float))
+    if isinstance(response[0], (list, tuple)):
+        return [(m, cast(s)) for m, s in response]
+    return [(response[0], cast(response[1]))]
+
+
+def parse_scan(response, **options):
+    cursor, r = response
+    return _to_int(cursor), r
+
+
+def parse_hscan(response, **options):
+    cursor, r = response
+    no_values = options.get('no_values', False)
+    if no_values:
+        payload = r or []
+    else:
+        payload = pairs_to_dict(r) if r else {}
+    return _to_int(cursor), payload
+
+
+def parse_zscan(response, **options):
+    cast = _wrap_score_cast_func(options.get('score_cast_func', float))
+    cursor, r = response
+    if r and isinstance(r[0], (list, tuple)):
+        return _to_int(cursor), [(m, cast(s)) for m, s in r]
+    return _to_int(cursor), _flat_pairs(r, cast, True)
+
+
+def parse_zscan_unified(response, **options):
+    cast = _wrap_score_cast_func(options.get('score_cast_func', float))
+    cursor, r = response
+    if r and isinstance(r[0], (list, tuple)):
+        return _to_int(cursor), [[m, cast(s)] for m, s in r]
+    return _to_int(cursor), _flat_pairs(r, cast, False)
+
+
+def parse_info(response, **options):
+    info = {}
+    response = str_if_bytes(response)
+
+    def get_value(value):
+        if ',' not in value and '=' not in value:
+            try:
+                if '.' in value:
+                    return float(value)
+                return int(value)
+            except ValueError:
+                return value
+        if '=' not in value:
+            return [get_value(v) for v in value.split(',') if v]
+        sub_dict = {}
+        for item in value.split(','):
+            if not item:
+                continue
+            if '=' in item:
+                k, v = item.rsplit('=', 1)
+                sub_dict[k] = get_value(v)
+            else:
+                sub_dict[item] = True
+        return sub_dict
+
+    for line in response.splitlines():
+        if line and not line.startswith('#'):
+            if line.find(':') != -1:
+                key, value = line.split(':', 1)
+                if key == 'cmdstat_host':
+                    key, value = line.rsplit(':', 1)
+                if key == 'module':
+                    info.setdefault('modules', []).append(get_value(value))
+                else:
+                    info[key] = get_value(value)
+            else:
+                info.setdefault('__raw__', []).append(line)
+    return info
+
+
+def parse_config_get(response, **options):
+    if isinstance(response, dict):
+        return response
+    response = [str_if_bytes(i) if i is not None else None for i in response]
+    return pairs_to_dict(response) if response else {}
+
+
+def parse_config_get_resp3_to_resp2_legacy(response, **options):
+    if not response:
+        return {}
+    if isinstance(response, dict):
+        out = {}
+        for key in response:
+            k = str_if_bytes(key) if key is not None else None
+            v = response[key]
+            out[k] = str_if_bytes(v) if v is not None else None
+        return out
+    return parse_config_get(response, **options)
+
+
+def _parse_client_info_fields(value):
+    fields = {}
+    last_key = None
+    for token in value.split(' '):
+        if '=' in token:
+            key, val = token.split('=', 1)
+            fields[key] = val
+            last_key = key
+        elif last_key is not None:
+            fields[last_key] += ' ' + token
+    return fields
+
+
+def parse_client_list(response, **options):
+    text = str_if_bytes(response)
+    out = []
+    for line in text.splitlines():
+        if not line:
+            continue
+        d = _parse_client_info_fields(line)
+        if d:
+            out.append(d)
+    if options.get('as_iter', False):
+        return out
+    return out
+
+
+def parse_client_info(value):
+    return _parse_client_info_fields(str_if_bytes(value))
+
+
+def parse_client_kill(response, **options):
+    if isinstance(response, int):
+        return response
+    return str_if_bytes(response) == 'OK'
+
+
+def parse_pubsub_numsub(response, **options):
+    if isinstance(response, dict):
+        return list(response.items())
+    return list(zip(response[0::2], response[1::2]))
+
+
+def parse_geopos_response(response, unified=False):
+    out = []
+    for ll in response:
+        if ll is None:
+            out.append(None)
+        elif unified:
+            out.append([_to_float(ll[0]), _to_float(ll[1])])
+        else:
+            out.append((_to_float(ll[0]), _to_float(ll[1])))
+    return out
+
+
+def parse_geosearch_generic(response, **options):
+    if options.get('store') or options.get('store_dist'):
+        return response
+    if response is None:
+        return []
+    response_list = response if isinstance(response, list) else [response]
+    if not options.get('withdist') and not options.get('withcoord') and not options.get('withhash'):
+        return response_list
+    funcs = [lambda x: x]
+    if options.get('withdist'):
+        funcs.append(_to_float)
+    if options.get('withhash'):
+        funcs.append(_to_int)
+    if options.get('withcoord'):
+        funcs.append(lambda ll: (_to_float(ll[0]), _to_float(ll[1])))
+    return [[f(v) for f, v in zip(funcs, r)] for r in response_list]
