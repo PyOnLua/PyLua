@@ -82,7 +82,7 @@ LAZY = [  # 懒加载（首次 import 时；decimal/base64/csv=_decimal/_base64/
 # 包目录（点分名递归登记）：包含 __init__.pyl 的目录按包条目内嵌，普通 .pyl 按模块。
 # 现有 CPython 镜像包（email/html/http/urllib/xml）暂不登记——保持既往“包不入内嵌表”
 # 的行为；后续需要时把名字加进本列表即可，无需改 C++。
-PACKAGES = ["db", "debugger"]
+PACKAGES = ["db", "debugger", "redis"]
 ALL_NAMES = [PRELUDE] + EAGER + LAZY
 
 # 旧 prelude.cpp 常量名 → stdlib 文件名

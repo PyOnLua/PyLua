@@ -656,3 +656,10 @@ stdlib/redis/
 - 测试：`tests/suite/795_...` 起的离线用例与 golden `.out`、`tests/suite/pyl_redis_fake_srv.py`、
   `tests/redis/` 真实联调用例（env 门控）。
 - 文档：本文件随阶段进展同步勾选/更新；发现的行为偏差记录到 `docs/已知问题.md`。
+
+## 11. 实施状态（2026-12-18）
+
+- P1–P6 已完成并提交：`third_party/hiredis/`（1.5.1 最小集 + MANIFEST）、`src/ext/redis/`（`redis_core.cpp`/`redis_conn.cpp`/`redis_reply.cpp`）、`stdlib/redis/`（`exceptions`/`utils`/`_parsers/encoders`/`_parsers/helpers`/`_parsers/response_callbacks`/`connection`/`pool`/`client`/`pipeline`/`pubsub`/`commands/*`）、`build.sh`/`CMakeLists.txt`/`tools/embed_stdlib.py` 接线；离线 suite 用例 `803`–`808` 与 fake RESP server `tests/suite/pyl_redis_fake_srv.pyl`。
+- 实际测试框架与计划差异：仓库脚本扩展名为 `.pyl`，fake server 用 `pyl_redis_fake_srv.pyl`；suite 编号从 `803` 起（795–802 已被既有审核用例占用）。
+- P6 的 TLS 部分与 P7（`redis.asyncio`）、P8 中 Streams 收尾/真实 Redis 联调/`tests/redis/` 未实施，已记入 `docs/已知问题.md` §3.6。
+- 验收口径：`./build.sh check`、`build/tests`、现有 suite 全绿 + `803`–`808` 离线用例通过；真实 Redis/Valkey 环境缺失，未做联调。

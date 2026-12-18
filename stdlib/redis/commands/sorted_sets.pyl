@@ -1,8 +1,19 @@
 # redis.commands.sorted_sets — Sorted Set 命令（含 withscores/score_cast_func 回调参数）
+from redis.exceptions import DataError
 
 
 class SortedSetCommands:
     def zadd(self, name, mapping, nx=False, xx=False, ch=False, incr=False, gt=False, lt=False):
+        if not mapping:
+            raise DataError('ZADD requires at least one element/score pair')
+        if nx and xx:
+            raise DataError("ZADD allows either 'nx' or 'xx', not both")
+        if gt and lt:
+            raise DataError("ZADD allows either 'gt' or 'lt', not both")
+        if incr and len(mapping) != 1:
+            raise DataError("ZADD option 'incr' only works when passing a single element/score pair")
+        if nx and (gt or lt):
+            raise DataError("Only one of 'nx', 'gt', or 'lt' may be defined.")
         pieces = [name]
         options = {}
         if nx:

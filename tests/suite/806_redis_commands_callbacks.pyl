@@ -126,6 +126,18 @@ def body1(port):
     assert r.sadd('s', 'a', 'b') == 2
     assert r.smembers('s') == {b'a', b'b'}
     assert r.sismember('s', 'a') == 1
+    for bad_zadd in (
+        lambda: r.zadd('z', {}),
+        lambda: r.zadd('z', {'a': 1}, nx=True, xx=True),
+        lambda: r.zadd('z', {'a': 1}, gt=True, lt=True),
+        lambda: r.zadd('z', {'a': 1, 'b': 2}, incr=True),
+        lambda: r.zadd('z', {'a': 1}, nx=True, gt=True),
+    ):
+        try:
+            bad_zadd()
+            raise AssertionError('zadd accepted invalid options')
+        except redis.DataError:
+            pass
     assert r.zadd('z', {'a': 1, 'b': 2}) == 2
     assert r.zscore('z', 'a') == 1.5
     assert r.zrange('z', 0, -1, withscores=True) == [(b'a', 1.5), (b'b', 2.0)]
