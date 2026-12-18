@@ -1,0 +1,7 @@
+813 resp2 pubsub ok
+813 resp3 push pubsub ok
+813 psubscribe ok
+813 multi-channel/ping ok
+813 listen ok
+813 disconnect error ok
+813 done

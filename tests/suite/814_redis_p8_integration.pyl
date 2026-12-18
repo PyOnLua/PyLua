@@ -1,0 +1,96 @@
+# 814 — RSS P8：health_check 失败丢弃并重连（同步/异步多连接服务端）、异步 Streams 与 AsyncScript。
+import asyncio
+import time
+import threads
+import redis
+import redis.asyncio as aioredis
+
+
+def bulk(s):
+    if isinstance(s, str):
+        s = s.encode()
+    return b'$' + str(len(s)).encode() + b'\r\n' + s + b'\r\n'
+
+
+def arr(*items):
+    out = b'*' + str(len(items)).encode() + b'\r\n'
+    for it in items:
+        out = out + it
+    return out
+
+
+# ---- 1) 同步 health_check 失败 → 丢弃并重连（同连接对象重连） ----
+plans = [
+    [
+        {'reply': b'+PONG\r\n'},
+        {'close': True},  # 健康检查 PING 收到后直接断连
+    ],
+    [
+        {'reply': b'+PONG\r\n'},
+    ],
+]
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve_multi', args=(plans,), channels=[ch])
+port = threads.recv(ch)
+r = redis.Redis(host='127.0.0.1', port=port, protocol=2, health_check_interval=1)
+assert r.ping() is True
+conn = r.connection_pool._available[-1]
+conn._health_check_time = time.time() - 5
+assert r.ping() is True
+r.close()
+recs = threads.join(t)
+assert recs[0] == [[b'PING'], [b'PING']], recs
+assert recs[1] == [[b'PING']], recs
+print('814 sync healthcheck reconnect ok')
+
+# ---- 2) 异步 health_check 失败 → 丢弃并重连 ----
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve_multi', args=(plans,), channels=[ch])
+port_a = threads.recv(ch)
+
+
+async def async_hc():
+    ar = aioredis.Redis(host='127.0.0.1', port=port_a, protocol=2, health_check_interval=1)
+    assert await ar.ping() is True
+    conn = ar.connection_pool._available[-1]
+    conn._health_check_time = time.time() - 5
+    assert await ar.ping() is True
+    await ar.aclose()
+
+
+asyncio.run(async_hc())
+recs = threads.join(t)
+assert recs[0] == [[b'PING'], [b'PING']], recs
+assert recs[1] == [[b'PING']], recs
+print('814 async healthcheck reconnect ok')
+
+# ---- 3) 异步 Streams + AsyncScript ----
+entry = arr(bulk('10-0'), arr(bulk('f'), bulk('v')))
+plan = [
+    {'reply': bulk('10-0')},                                  # XADD
+    {'reply': arr(arr(bulk('s'), arr(entry)))},               # XREAD
+    {'reply': bulk('shaX')},                                  # SCRIPT LOAD
+    {'reply': bulk('evalres')},                               # EVALSHA
+]
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan,), channels=[ch])
+port_s = threads.recv(ch)
+
+
+async def async_streams_script():
+    ar = aioredis.Redis(host='127.0.0.1', port=port_s, protocol=2)
+    assert await ar.xadd('s', {'f': 'v'}) == b'10-0'
+    assert await ar.xread({'s': '0-0'}) == [[b's', [(b'10-0', {b'f': b'v'})]]]
+    sc = ar.register_script('return 1')
+    assert await sc(keys=['k'], args=['a']) == b'evalres'
+    await ar.aclose()
+
+
+asyncio.run(async_streams_script())
+recs = threads.join(t)
+assert recs[0] == [b'XADD', b's', b'*', b'f', b'v'], recs[0]
+assert recs[2] == [b'SCRIPT', b'LOAD', b'return 1'], recs[2]
+assert recs[3] == [b'EVALSHA', b'shaX', b'1', b'k', b'a'], recs[3]
+print('814 async streams/script ok')
+
+print('814 done')

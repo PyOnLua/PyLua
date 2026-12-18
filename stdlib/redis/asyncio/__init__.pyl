@@ -22,6 +22,7 @@ from redis.asyncio.connection import (
 from redis.asyncio.pool import ConnectionPool, BlockingConnectionPool
 from redis.asyncio.client import Redis, StrictRedis
 from redis.asyncio.pipeline import Pipeline
+from redis.asyncio.pubsub import PubSub
 
 
 def from_url(url, **kwargs):

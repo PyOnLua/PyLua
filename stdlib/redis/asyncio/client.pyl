@@ -258,7 +258,9 @@ class Redis(
         return Pipeline(self.connection_pool, self.response_callbacks, transaction, shard_hint)
 
     def pubsub(self, **kwargs):
-        raise NotImplementedError('redis.asyncio PubSub is not implemented yet')
+        from redis.asyncio.pubsub import PubSub
+
+        return PubSub(self.connection_pool, **kwargs)
 
     # ---- 构造/生命周期 ----
 

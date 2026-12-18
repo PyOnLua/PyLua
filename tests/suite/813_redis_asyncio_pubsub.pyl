@@ -1,0 +1,186 @@
+# 813 — RSS P8：redis.asyncio PubSub（V2.1；RESP2 数组 / RESP3 PUSH、超时不毁连接、
+# 多频道同 token 监听、模式订阅、listen 异步迭代）。
+import asyncio
+import threads
+import redis.asyncio as aioredis
+
+
+def run_async(plan, coro_fn):
+    ch = threads.channel(4)
+    t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan,), channels=[ch])
+    port = threads.recv(ch)
+    try:
+        asyncio.run(coro_fn(port))
+    finally:
+        recs = threads.join(t)
+    return recs
+
+
+# ---- 1) RESP2 订阅/消息/超时/取消订阅 ----
+plan1 = [
+    {'reply': b'*3\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n:1\r\n'},
+    {'no_read': True, 'delay': 0.15, 'reply': b'*3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$5\r\nhello\r\n'},
+    {'reply': b'*3\r\n$11\r\nunsubscribe\r\n$2\r\nch\r\n:0\r\n'},
+]
+
+
+async def body1(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port, protocol=2)
+    ps = r.pubsub()
+    assert ps.subscribed is False
+    assert await ps.get_message(timeout=0.01) is None
+    await ps.subscribe('ch')
+    assert ps.subscribed is True
+    m = await ps.get_message(timeout=1.0)
+    assert m == {'type': 'subscribe', 'pattern': None, 'channel': b'ch', 'data': 1}, m
+    assert await ps.get_message(timeout=0.05) is None
+    m2 = await ps.get_message(timeout=2.0)
+    assert m2 == {'type': 'message', 'pattern': None, 'channel': b'ch', 'data': b'hello'}, m2
+    await ps.unsubscribe('ch')
+    m3 = await ps.get_message(timeout=1.0)
+    assert m3['type'] == 'unsubscribe' and ps.subscribed is False, m3
+    await ps.aclose()
+    await r.aclose()
+
+
+recs1 = run_async(plan1, body1)
+assert recs1 == [[b'SUBSCRIBE', b'ch'], [b'UNSUBSCRIBE', b'ch']], recs1
+print('813 resp2 pubsub ok')
+
+# ---- 2) RESP3 PUSH（默认 protocol=None → HELLO 3） ----
+plan2 = [
+    {'reply': b'%1\r\n$6\r\nserver\r\n$5\r\nredis\r\n'},
+    {'reply': b'>3\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n:1\r\n'},
+    {'no_read': True, 'reply': b'>3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$5\r\nhello\r\n'},
+    {'reply': b'>3\r\n$11\r\nunsubscribe\r\n$2\r\nch\r\n:0\r\n'},
+]
+
+
+async def body2(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port)
+    ps = r.pubsub()
+    await ps.subscribe('ch')
+    m = await ps.get_message(timeout=1.0)
+    assert m == {'type': 'subscribe', 'pattern': None, 'channel': b'ch', 'data': 1}, m
+    m2 = await ps.get_message(timeout=1.0)
+    assert m2 == {'type': 'message', 'pattern': None, 'channel': b'ch', 'data': b'hello'}, m2
+    await ps.unsubscribe('ch')
+    m3 = await ps.get_message(timeout=1.0)
+    assert m3['type'] == 'unsubscribe' and ps.subscribed is False, m3
+    await ps.aclose()
+    await r.aclose()
+
+
+recs2 = run_async(plan2, body2)
+assert recs2[0] == [b'HELLO', b'3'] and recs2[1] == [b'SUBSCRIBE', b'ch'], recs2
+print('813 resp3 push pubsub ok')
+
+# ---- 3) psubscribe / pmessage ----
+plan3 = [
+    {'reply': b'*3\r\n$10\r\npsubscribe\r\n$3\r\nch*\r\n:1\r\n'},
+    {'no_read': True, 'reply': b'*4\r\n$8\r\npmessage\r\n$3\r\nch*\r\n$5\r\nch123\r\n$2\r\nhi\r\n'},
+]
+
+
+async def body3(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port, protocol=2)
+    ps = r.pubsub()
+    await ps.psubscribe('ch*')
+    m = await ps.get_message(timeout=1.0)
+    assert m['type'] == 'psubscribe' and m['channel'] == b'ch*', m
+    m2 = await ps.get_message(timeout=1.0)
+    assert m2 == {'type': 'pmessage', 'pattern': b'ch*', 'channel': b'ch123', 'data': b'hi'}, m2
+    await ps.aclose()
+    await r.aclose()
+
+
+recs3 = run_async(plan3, body3)
+assert recs3 == [[b'PSUBSCRIBE', b'ch*']], recs3
+print('813 psubscribe ok')
+
+# ---- 4) 多频道同一持久 token 监听 + ping(pong 帧) ----
+plan4 = [
+    {'reply': b'*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n'},
+    {'no_read': True, 'reply': b'*3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:2\r\n'},
+    {'no_read': True, 'reply': b'*3\r\n$7\r\nmessage\r\n$1\r\na\r\n$1\r\nA\r\n'},
+    {'no_read': True, 'reply': b'*3\r\n$7\r\nmessage\r\n$1\r\nb\r\n$1\r\nB\r\n'},
+    {'reply': b'*2\r\n$4\r\npong\r\n$2\r\nhi\r\n'},
+]
+
+
+async def body4(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port, protocol=2)
+    ps = r.pubsub()
+    await ps.subscribe('a', 'b')
+    m1 = await ps.get_message(timeout=1.0)
+    m2 = await ps.get_message(timeout=1.0)
+    assert m1['type'] == 'subscribe' and m2['type'] == 'subscribe', (m1, m2)
+    ma = await ps.get_message(timeout=1.0)
+    mb = await ps.get_message(timeout=1.0)
+    assert ma['channel'] == b'a' and ma['data'] == b'A', ma
+    assert mb['channel'] == b'b' and mb['data'] == b'B', mb
+    await ps.ping('hi')
+    mp = await ps.get_message(timeout=1.0)
+    assert mp['type'] == 'pong' and mp['data'] == b'hi', mp
+    await ps.aclose()
+    await r.aclose()
+
+
+recs4 = run_async(plan4, body4)
+assert recs4[0] == [b'SUBSCRIBE', b'a', b'b'] and recs4[1] == [b'PING', b'hi'], recs4
+print('813 multi-channel/ping ok')
+
+# ---- 5) listen() 异步生成器 ----
+plan5 = [
+    {'reply': b'*3\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n:1\r\n'},
+    {'no_read': True, 'reply': b'*3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$1\r\n1\r\n'},
+    {'no_read': True, 'reply': b'*3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$1\r\n2\r\n'},
+]
+
+
+async def body5(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port, protocol=2)
+    ps = r.pubsub()
+    await ps.subscribe('ch')
+    got = []
+    async for msg in ps.listen():
+        got.append(msg)
+        if len(got) == 2:
+            break
+    # 第一条为 subscribe 确认，随后为 message；listen 依次产出
+    assert len(got) == 2, got
+    assert got[0]['type'] == 'subscribe', got
+    assert got[1]['type'] == 'message' and got[1]['data'] == b'1', got
+    await ps.aclose()
+    await r.aclose()
+
+
+run_async(plan5, body5)
+print('813 listen ok')
+
+# ---- 6) 连接断开 → 等待中的 get_message 以 ConnectionError 失败 ----
+plan6 = [
+    {'reply': b'*3\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n:1\r\n'},
+    {'no_read': True, 'delay': 0.05, 'close': True},
+]
+
+
+async def body6(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port, protocol=2)
+    ps = r.pubsub()
+    await ps.subscribe('ch')
+    m = await ps.get_message(timeout=1.0)
+    assert m['type'] == 'subscribe', m
+    try:
+        await ps.get_message(timeout=1.0)
+        raise AssertionError('expected disconnect error')
+    except Exception as e:
+        assert isinstance(e, Exception) and 'closed' in str(e).lower() or 'eof' in str(e).lower(), str(e)
+    await ps.aclose()
+    await r.aclose()
+
+
+run_async(plan6, body6)
+print('813 disconnect error ok')
+
+print('813 done')

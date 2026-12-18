@@ -100,6 +100,8 @@ class Connection(AbstractConnection):
         self._resp2_fallback = False
         self._native = None
         self._pending = {}       # token -> raw Future
+        self._pubsub_listeners = {}  # token -> callback(ok, payload/spayload)
+        self._pubsub_listener_token = None
         self._next_token = 1
         self._connect_fut = None
         self._transport_ok = False
@@ -142,6 +144,27 @@ class Connection(AbstractConnection):
                     except Exception:
                         pass
                 self._fail_pending(msg)
+                if self._pubsub_listener_token is not None:
+                    listener = self._pubsub_listeners.get(self._pubsub_listener_token)
+                    if listener is not None:
+                        try:
+                            listener(False, msg)
+                        except Exception:
+                            pass
+            return
+        listener = self._pubsub_listeners.get(token)
+        if listener is not None:
+            if kind == 0:
+                try:
+                    listener(True, payload)
+                except Exception:
+                    pass
+            else:
+                msg = payload if isinstance(payload, str) else (str(payload) if payload is not None else 'Connection error')
+                try:
+                    listener(False, msg)
+                except Exception:
+                    pass
             return
         fut = self._pending.pop(token, None)
         if fut is None or fut.done():
@@ -424,6 +447,26 @@ class Connection(AbstractConnection):
     def queue_command(self, *args):
         '入队命令：返回绑定该命令的 raw Future（不等待，供并发任务/Pipeline 批量提交）'
         return self._queue_encoded(self.encode_command(*args))
+
+    # ---- PubSub 监听（同 token 持续接收 push/消息帧，不逐条 pop） ----
+
+    def enable_pubsub_listener(self, callback):
+        if self._pubsub_listener_token is not None:
+            self._pubsub_listeners[self._pubsub_listener_token] = callback
+            return self._pubsub_listener_token
+        tok = self._next_token
+        self._next_token = tok + 1
+        self._pubsub_listener_token = tok
+        self._pubsub_listeners[tok] = callback
+        return tok
+
+    def send_pubsub_command(self, *args):
+        if self._pubsub_listener_token is None:
+            raise rexc.ConnectionError('PubSub listener is not enabled')
+        if self._native is None or self._closed or not self._transport_ok:
+            raise rexc.ConnectionError('Connection is closed')
+        argv = self.encode_command(*args)
+        self._native.command(argv, self._pubsub_listener_token)
 
     async def _await_raw(self, raw_fut):
         if self.socket_timeout is None:

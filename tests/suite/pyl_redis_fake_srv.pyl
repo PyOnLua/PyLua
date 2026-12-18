@@ -105,3 +105,50 @@ def serve(ch, plan):
         except Exception:
             pass
     return records
+
+
+def _serve_one(conn, plan):
+    '单连接按 plan 回放；返回收到的 argv 列表'
+    rd = _Reader(conn)
+    records = []
+    for step in plan:
+        if not step.get('no_read', False):
+            args = rd.read_cmd()
+            if args is None:
+                break
+            records.append(args)
+        d = step.get('delay')
+        if d:
+            time.sleep(d)
+        rep = step.get('reply')
+        if rep:
+            try:
+                conn.sendall(rep)
+            except Exception:
+                break
+        if step.get('close', False):
+            break
+    return records
+
+
+def serve_multi(ch, plans):
+    '多连接版：每个 plan 依次 accept 一条连接；返回每连接的 records 列表'
+    srv, port = socket.listen(0, '127.0.0.1')
+    threads.send(ch, port)
+    all_recs = []
+    try:
+        for plan in plans:
+            conn, addr = srv.accept()
+            try:
+                all_recs.append(_serve_one(conn, plan))
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    finally:
+        try:
+            srv.close()
+        except Exception:
+            pass
+    return all_recs

@@ -171,7 +171,7 @@ print('805 client execute_command ok')
 u = redis.utils.parse_url('redis://u:p@127.0.0.1:6380/2?protocol=2&socket_timeout=1.5&decode_responses=true')
 assert u['username'] == 'u' and u['password'] == 'p' and u['host'] == '127.0.0.1'
 assert u['port'] == 6380 and u['db'] == 2 and u['protocol'] == 2
-assert u['socket_timeout'] == 1.5 and u['decode_responses'] == 'true'
+assert u['socket_timeout'] == 1.5 and u['decode_responses'] is True
 u2 = redis.utils.parse_url('unix:///tmp/redis.sock?db=1')
 assert u2['path'] == '/tmp/redis.sock' and u2['db'] == 1
 assert u2['connection_class'] == 'UnixDomainSocketConnection'
