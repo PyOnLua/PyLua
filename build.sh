@@ -43,7 +43,7 @@ fi
 # 重编译——手册式构建（改解释器、跑 suite）只编 C++ 内核。PIL=all 全量强制；PIL=a,b
 # 只强制点名目标（未点名且缺失的仍会生成）；未知名字 fail-fast 防拼写错误静默跳过。
 PIL="${PIL:-}"
-PIL_KNOWN="_socket _ctypes _complex _hashlib _ssl _sqlite3 _mariadb _psycopg pyexpat _aes_gcm_siv testext testcxx badlayout"
+PIL_KNOWN="_socket _ctypes _complex _hashlib _ssl _sqlite3 _mariadb _psycopg pyexpat _aes_gcm_siv _redis testext testcxx badlayout"
 if [ -n "$PIL" ] && [ "$PIL" != "all" ] && [ "$PIL" != "1" ]; then
   pil_old_ifs="$IFS"; IFS=','
   for pil_name in $PIL; do
@@ -498,6 +498,28 @@ if pil_want build/Lib/_aes_gcm_siv.pil; then
     -o build/Lib/_aes_gcm_siv.pil
 fi
 
+# ---- Redis 原生核插件 _redis.pil（2026-12-18 Redis 脚本库轮）----
+# 协议/传输底座 third_party/hiredis（1.5.1，MANIFEST.sha256 锁定）；
+# 脚本层 stdlib/redis/ 提供 redis-py 兼容客户端、连接池、Pipeline、PubSub。
+# vendored hiredis 保持 C 编译（async.c 内部 #include dict.c，不单独编 dict.c）。
+HIREDIS=third_party/hiredis
+if ! (cd "$HIREDIS" && sha256sum -c MANIFEST.sha256 --quiet); then
+  echo "FATAL: hiredis vendored tree checksum mismatch ($HIREDIS/MANIFEST.sha256)"; exit 1
+fi
+if pil_want build/Lib/_redis.pil; then
+  mkdir -p build/obj_hiredis
+  HIREDIS_OBJS=""
+  for s in $HIREDIS/alloc.c $HIREDIS/async.c $HIREDIS/hiredis.c $HIREDIS/net.c \
+           $HIREDIS/read.c $HIREDIS/sds.c $HIREDIS/sockcompat.c; do
+    o="build/obj_hiredis/$(echo "$s" | tr '/' '_').o"
+    "$CC_" $OPT -fPIC -std=gnu11 -I$HIREDIS -c "$s" -o "$o"
+    HIREDIS_OBJS="$HIREDIS_OBJS $o"
+  done
+  "$CXX" $PIL_CXXFLAGS -I$HIREDIS -shared src/ext/redis/*.cpp $HIREDIS_OBJS \
+    $([ "$MINGW" = 1 ] && echo "-lws2_32" || echo "-lpthread") \
+    -o build/Lib/_redis.pil
+fi
+
 # ---- ctypes 测试靶 DLL（suite 317）：struct 按值全尺寸/位域/union/嵌套/回调/变参 ----
 if [ "$MINGW" = 1 ]; then DEMO_EXT=dll; else DEMO_EXT=so; fi
 "$CC_" $OPT -shared -fPIC tests/ctypes_demo.c -o "build/Lib/ctypes_demo.$DEMO_EXT"
@@ -623,4 +645,4 @@ fi
 if pil_want build/badlayout.pil; then
   "$CC_" $OPT -shared -fPIC -Isrc tests/ext/badlayout.c -o build/badlayout.pil
 fi
-echo "== OK: pylua/pyluac/tests/testext.pil + build/testcxx.pil + build/badlayout.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + Lib/_sqlite3.pil + Lib/_mariadb.pil + Lib/_psycopg.pil + libpylua.a + $DYLIB + embed-kit =="
+echo "== OK: pylua/pyluac/tests/testext.pil + build/testcxx.pil + build/badlayout.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + Lib/_sqlite3.pil + Lib/_mariadb.pil + Lib/_psycopg.pil + Lib/_redis.pil + libpylua.a + $DYLIB + embed-kit =="

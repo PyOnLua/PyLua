@@ -481,6 +481,31 @@ set_target_properties(_aes_gcm_siv PROPERTIES PREFIX "" SUFFIX ".pil"
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
 add_dependencies(_aes_gcm_siv stdlib_lib)
 
+# ---- Redis 原生核插件（2026-12-18）：third_party/hiredis 1.5.1 + 插件胶水，
+# 输出 build/Lib/_redis.pil（stdlib/redis/ 前端）。async.c 内部 #include dict.c，
+# 故不单列 dict.c。----
+set(HIREDIS_DIR ${CMAKE_SOURCE_DIR}/third_party/hiredis)
+add_library(_redis MODULE
+  src/ext/redis/redis_core.cpp
+  ${HIREDIS_DIR}/alloc.c
+  ${HIREDIS_DIR}/async.c
+  ${HIREDIS_DIR}/hiredis.c
+  ${HIREDIS_DIR}/net.c
+  ${HIREDIS_DIR}/read.c
+  ${HIREDIS_DIR}/sds.c
+  ${HIREDIS_DIR}/sockcompat.c)
+pyl_ext_cxx(_redis)
+target_include_directories(_redis PRIVATE src ${HIREDIS_DIR})
+if(WIN32)
+  target_link_libraries(_redis PRIVATE ws2_32)
+else()
+  target_link_libraries(_redis PRIVATE pthread)
+endif()
+set_target_properties(_redis PROPERTIES PREFIX "" SUFFIX ".pil"
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
+add_dependencies(_redis stdlib_lib)
+
 # ---- embed-kit 分发包（与 build.sh 同布局）：头件相对布局 + 双库 + stdlib/ ----
 set(KIT ${CMAKE_BINARY_DIR}/embed-kit)
 file(WRITE ${CMAKE_BINARY_DIR}/embed-kit-README.md

@@ -1,0 +1,7 @@
+# 803 — Redis 原生插件 _redis.pil 加载与 ABI 版本探针（P1 底座）
+import _redis
+assert _redis.ABI_VERSION == 9, _redis.ABI_VERSION
+assert _redis.abi_version() == 9, _redis.abi_version()
+assert isinstance(_redis.abi_version(), int)
+print('_redis loaded, abi =', _redis.abi_version())
+print('803 done')
