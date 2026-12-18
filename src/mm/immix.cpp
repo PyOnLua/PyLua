@@ -422,7 +422,7 @@ bool ImmixSpace::find_hole(const ImmixBlock* b, uint32_t need_lines,
   return false;
 }
 
-GCObject* ImmixSpace::allocate_in(ImmixBlock* b, TypeTag tt, size_t size) {
+GCObject* ImmixSpace::allocate_in(ImmixBlock* b, TypeTag tt, size_t size, bool zero) {
   const uint32_t off = b->cursor;
   auto* base = reinterpret_cast<uint8_t*>(b);
   auto* obj = reinterpret_cast<GCObject*>(base + off);
@@ -430,8 +430,8 @@ GCObject* ImmixSpace::allocate_in(ImmixBlock* b, TypeTag tt, size_t size) {
   b->cursor = off + static_cast<uint32_t>(size);
   block_set_alloc_bit(b, off);
 
-  // 新架构契约：分配清零。
-  std::memset(obj, 0, size);
+  // 新架构契约：默认分配清零；搬迁路径（zero=false）由调用方紧接 memcpy 覆写。
+  if (zero) std::memset(obj, 0, size);
   obj->next = nullptr;
   obj->size = static_cast<uint32_t>(size);
   obj->tt = tt;
@@ -548,7 +548,7 @@ GCObject* ImmixSpace::allocate(TypeTag tt, size_t size) {
   }
 }
 
-GCObject* ImmixSpace::allocate_evac(TypeTag tt, size_t size) {
+GCObject* ImmixSpace::allocate_evac(TypeTag tt, size_t size, bool zero) {
   if (size < sizeof(GCObject)) size = sizeof(GCObject);
   if (size > kMaxSmallObjectBytes || size > SIZE_MAX - (kObjectAlign - 1u)) return nullptr;
   size = align_up(size, kObjectAlign);
@@ -560,7 +560,7 @@ GCObject* ImmixSpace::allocate_evac(TypeTag tt, size_t size) {
       if (!evac_current_) return nullptr;
     }
     if (evac_current_->cursor + size <= evac_current_->limit) {
-      GCObject* obj = allocate_in(evac_current_, tt, size);
+      GCObject* obj = allocate_in(evac_current_, tt, size, zero);
       return obj;
     }
     evac_current_ = nullptr;  // 满块留在 all 链，finish_collection 分类
@@ -667,8 +667,14 @@ void ImmixSpace::begin_collection() {
 
 void ImmixSpace::sweep(Heap& heap) {
   const TypeDescriptor* types = heap.type_table();
+  evac_free_head_ = nullptr;
 
   for (ImmixBlock* b = all_head_; b; b = b->all_next) {
+    if (b->flags & kBlockFree) {
+      b->flags = kBlockFree;
+      push_free(b);
+      continue;
+    }
     if (b->flags & kBlockEvac) {
       // 搬迁目标：全部存活。清运行时位，保留 alloc_bits/line_mark。
       for (uint32_t word = 0; word < 32; ++word) {

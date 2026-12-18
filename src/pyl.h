@@ -1109,6 +1109,7 @@ inline void gc_barrier(VM& vm, GCObject* holder, Value v) {        // 容器写�
   if (!child) return;
   const bool marking = vm.gc.heap->major_marking();
   if (!marking && (!(holder->marked & mm::OBJ_OLD) || (child->marked & mm::OBJ_OLD))) return;
+  if (!marking && (holder->marked & mm::OBJ_REMEMBERED) && !(holder->flags & mm::OBJ_FLAG_DIRTY_TRACKED)) return;
   vm.gc.heap->write_barrier_value(holder, v);
 }
 inline void gc_barrier_chunk(VM& vm, GCObject* holder, uint32_t chunk, Value v) {
@@ -1117,6 +1118,7 @@ inline void gc_barrier_chunk(VM& vm, GCObject* holder, uint32_t chunk, Value v) 
   if (!child) return;
   const bool marking = vm.gc.heap->major_marking();
   if (!marking && (!(holder->marked & mm::OBJ_OLD) || (child->marked & mm::OBJ_OLD))) return;
+  if (!marking && (holder->marked & mm::OBJ_REMEMBERED) && !(holder->flags & mm::OBJ_FLAG_DIRTY_TRACKED)) return;
   vm.gc.heap->write_barrier_dirty_chunk(holder, chunk, v);
 }
 // 整容器结构变更（重排/移位/批量复制）后调用：大容器全块标脏并记入记忆集。

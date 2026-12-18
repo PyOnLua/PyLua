@@ -76,7 +76,7 @@ class OldSpace {
   void destroy(Heap& heap);
 
   // 失败返回 nullptr（调用方负责置 MemoryError）。
-  [[nodiscard]] GCObject* allocate(TypeTag tt, size_t size);
+  [[nodiscard]] GCObject* allocate(TypeTag tt, size_t size, bool zero = true);
 
   // 标记-清扫（STW 一步到位；内部由 begin/sweep_step/finish 组合）。
   void sweep(Heap& heap);

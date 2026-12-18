@@ -363,7 +363,7 @@ OldSpace::OldPage* OldSpace::alloc_large_page(size_t size) {
 // ===========================================================================
 // 分配 / 查询
 // ===========================================================================
-GCObject* OldSpace::allocate(TypeTag tt, size_t size) {
+GCObject* OldSpace::allocate(TypeTag tt, size_t size, bool zero) {
   if (!alloc_ || !alloc_->valid()) return nullptr;
   if (size < sizeof(GCObject)) size = sizeof(GCObject);
   if (size > 0xFFFFFFFFu) return nullptr;
@@ -393,7 +393,7 @@ GCObject* OldSpace::allocate(TypeTag tt, size_t size) {
       unlink_free_list(pg);
     GCObject* obj =
         reinterpret_cast<GCObject*>(pg->base + static_cast<size_t>(idx) * pg->obj_size);
-    std::memset(obj, 0, size);
+    if (zero) std::memset(obj, 0, size);
     obj->next = nullptr;
     obj->size = static_cast<uint32_t>(size);
     obj->tt = static_cast<uint8_t>(tt);
@@ -407,7 +407,7 @@ GCObject* OldSpace::allocate(TypeTag tt, size_t size) {
   pg->live_bits[0] = 1;
   pg->live_count = 1;
   GCObject* obj = reinterpret_cast<GCObject*>(pg->base);
-  std::memset(obj, 0, size);
+  if (zero) std::memset(obj, 0, size);
   obj->next = nullptr;
   obj->size = static_cast<uint32_t>(size);
   obj->tt = static_cast<uint8_t>(tt);
@@ -452,7 +452,11 @@ void OldSpace::destroy(Heap& heap) {
       if (pg->live_bits[0] & 1u) {
         GCObject* obj = reinterpret_cast<GCObject*>(pg->base);
         const TypeDescriptor& td = types[obj->tt < kTypeCount ? obj->tt : 0];
-        if (td.free_payload) td.free_payload(heap, obj);
+        if (td.free_payload &&
+            ((td.flags & (kTypeHasPayload | kTypeHasInteriorPointers)) ||
+             (obj->flags & OBJ_FLAG_HAS_UID))) {
+          td.free_payload(heap, obj);
+        }
       }
       continue;
     }
@@ -465,7 +469,11 @@ void OldSpace::destroy(Heap& heap) {
           GCObject* obj =
               reinterpret_cast<GCObject*>(pg->base + static_cast<size_t>(idx) * pg->obj_size);
           const TypeDescriptor& td = types[obj->tt < kTypeCount ? obj->tt : 0];
-          if (td.free_payload) td.free_payload(heap, obj);
+          if (td.free_payload &&
+              ((td.flags & (kTypeHasPayload | kTypeHasInteriorPointers)) ||
+               (obj->flags & OBJ_FLAG_HAS_UID))) {
+            td.free_payload(heap, obj);
+          }
         }
         w &= w - 1u;
       }
@@ -540,7 +548,11 @@ bool OldSpace::sweep_step(Heap& heap, size_t budget_bytes) {
           bytes_ = (bytes_ >= osz) ? bytes_ - osz : 0;
           heap.note_old_object_freed(obj);
           const TypeDescriptor& td = types[obj->tt < kTypeCount ? obj->tt : 0];
-          if (td.free_payload) td.free_payload(heap, obj);
+          if (td.free_payload &&
+              ((td.flags & (kTypeHasPayload | kTypeHasInteriorPointers)) ||
+               (obj->flags & OBJ_FLAG_HAS_UID))) {
+            td.free_payload(heap, obj);
+          }
           pg->pending_free = 1;  // raw 释放延迟到 finish_sweep
         } else {
           obj->marked = static_cast<uint16_t>(
@@ -589,7 +601,11 @@ bool OldSpace::sweep_step(Heap& heap, size_t budget_bytes) {
         bytes_ = (bytes_ >= osz) ? bytes_ - osz : 0;
         heap.note_old_object_freed(obj);
         const TypeDescriptor& td = types[obj->tt < kTypeCount ? obj->tt : 0];
-        if (td.free_payload) td.free_payload(heap, obj);
+        if (td.free_payload &&
+            ((td.flags & (kTypeHasPayload | kTypeHasInteriorPointers)) ||
+             (obj->flags & OBJ_FLAG_HAS_UID))) {
+          td.free_payload(heap, obj);
+        }
         // 槽位归还本页空闲链（链指针存槽首 4B；必须在 free_payload 之后写）
         *reinterpret_cast<uint32_t*>(pg->base + static_cast<size_t>(idx) * pg->obj_size) =
             pg->free_head;

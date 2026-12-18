@@ -557,9 +557,9 @@ GCObject* Heap::evacuate(GCObject* obj) {
   const bool promote = promote_all_ || age_level >= need_age;
 
   GCObject* dst = nullptr;
-  if (promote) dst = old_.allocate(obj->tt, obj->size);
-  if (!dst) dst = young_.allocate_evac(obj->tt, obj->size);
-  if (!dst && !promote) dst = old_.allocate(obj->tt, obj->size);
+  if (promote) dst = old_.allocate(obj->tt, obj->size, false);
+  if (!dst) dst = young_.allocate_evac(obj->tt, obj->size, false);
+  if (!dst && !promote) dst = old_.allocate(obj->tt, obj->size, false);
 
   if (!dst) {
     // to-space/老年代都满：退化为原地钉住。正确性优先，下一轮再搬。
@@ -611,7 +611,7 @@ GCObject* Heap::resurrect_finalizer(GCObject* obj) {
   if (!obj || (obj->marked & (OBJ_FORWARDED | OBJ_FINALIZED))) return obj;
 
   const TypeDescriptor& td = type_of(obj->tt);
-  GCObject* dst = no_move_ ? nullptr : old_.allocate(obj->tt, obj->size);
+  GCObject* dst = no_move_ ? nullptr : old_.allocate(obj->tt, obj->size, false);
 
   if (!dst) {
     // 老年代分配失败：原地钉住保活，队列仍登记（调用方必须尽快挂根）。

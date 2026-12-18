@@ -168,11 +168,6 @@ static inline void ic_fill(VM& vm, ICSlot* ic) {
   const bool k1_young = (ic->key1 & IC_PTR_BIT) &&
                         !mm::hb_is_old((const GCObject*)(ic->key1 & ~IC_PTR_BIT));
   const bool k2_young = ic->key2 != 0 && !mm::hb_is_old((const GCObject*)ic->key2);
-  // 混合代际（old 类型/容器 + young 键/串）：不缓存，避免 young 对象搬迁或死后误命中
-  if (!k1_young && k2_young) {
-    ic->valid = 0;
-    return;
-  }
   ic->valid = vm.ic_epoch;
   if (k1_young || k2_young)
     ic->addr = (uint16_t)(0x8000u | vm.ic_young_epoch);
@@ -1717,7 +1712,6 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
                 Instance* in = (Instance*)o;
                 fp_m = ic_ptr_key((const GCObject*)in->type);
                 ver_type = type_mro_stamp(vm, in->type);
-                ver_attrs = ((uint64_t)in->attrs_version << 32) | (uint64_t)(in->attrs ? in->attrs->gen : 0);
                 gen_attrs = in->attrs && in->attrs->generic;
               } else {
                 uintptr_t sub = (o->tt == T_DICTVIEW) ? ((DictView*)o)->kind
@@ -3138,9 +3132,46 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         continue;
       }
       // 通用模式：R[A] = FORPREP 物化的迭代器（T_ITER / 实例 / 惰性迭代器等——pyl_iternext 按位型内部分派，与旧 FORITER 完全同律）
-      {
-        if (v_is_ptr(itv) && v_ptr(itv)->tt == T_COROUTINE && vm.mon_any == 0) {
-          Coroutine* g = (Coroutine*)v_ptr(itv);
+      if (v_is_ptr(itv)) {
+        GCObject* io = v_ptr(itv);
+        if (io->tt == T_ITER) {
+          Iter* it = (Iter*)io;
+          if (!it->exhausted && !it->is_dict && v_is_ptr(it->src)) {
+            GCObject* src = v_ptr(it->src);
+            if (src->tt == T_LIST || src->tt == T_TUPLE) {
+              Value ev;
+              int64_t n = 0, pos = it->pos;
+              bool have = false;
+              if (src->tt == T_LIST) {
+                List* l = (List*)src;
+                n = (int64_t)l->size;
+                if (pos < n) { ev = l->items[pos]; have = true; }
+              } else {
+                Tuple* t = (Tuple*)src;
+                n = (int64_t)t->len;
+                if (pos < n) { ev = t->items[pos]; have = true; }
+              }
+              if (have) {
+                it->pos = pos + 1;
+                R(_b) = ev;
+                bool reentered = false;
+                if (__builtin_expect(vm.mon_active != 0, 0)) {
+                  mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
+                                   (uint32_t)(pc + 1 - proto->code), false);
+                  reentered = true;
+                }
+                pc += 1;
+                if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                  gc_safepoint_blocked(vm);
+                  reentered = true;
+                }
+                if (reentered) { VM_BREAK(); }
+                DISPATCH_NEXT();
+              }
+            }
+          }
+        } else if (io->tt == T_COROUTINE && vm.mon_any == 0) {
+          Coroutine* g = (Coroutine*)io;
           InlineResume* ir = nullptr;
           if (inl_resume_begin(vm, g, pc, _b, 0, PY_RESUME_NONE, VAL_NONE, &ir)) {
             pc = g->pc;  // 从挂起点续跑（VM_BREAK 的 SYNC 重取 ci/base/proto）

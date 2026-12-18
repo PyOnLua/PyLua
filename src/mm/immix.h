@@ -128,7 +128,7 @@ class ImmixSpace {
   [[nodiscard]] GCObject* allocate(TypeTag tt, size_t size);
 
   // GC 搬迁目标分配（只从 free Block bump，不复用 collect 集合）。
-  [[nodiscard]] GCObject* allocate_evac(TypeTag tt, size_t size);
+  [[nodiscard]] GCObject* allocate_evac(TypeTag tt, size_t size, bool zero = true);
 
   // GC 生命周期。
   // 预算调整（软）：只影响后续 Block 增长；已分配 Block 保留（0=停止增长）。
@@ -190,7 +190,7 @@ class ImmixSpace {
   [[nodiscard]] bool find_hole(const ImmixBlock* b, uint32_t need_lines,
                                uint32_t* start_line, uint32_t* run_lines) const noexcept;
 
-  [[nodiscard]] GCObject* allocate_in(ImmixBlock* b, TypeTag tt, size_t size);
+  [[nodiscard]] GCObject* allocate_in(ImmixBlock* b, TypeTag tt, size_t size, bool zero = true);
   void push_free(ImmixBlock* b) noexcept;
   void push_recyclable(ImmixBlock* b) noexcept;
   [[nodiscard]] ImmixBlock* pop_free() noexcept;
