@@ -647,6 +647,12 @@ void ImmixSpace::begin_collection() {
   evac_free_head_ = nullptr;
 
   for (ImmixBlock* b = all_head_; b; b = b->all_next) {
+    if (b->flags & kBlockFree) {
+      b->flags = kBlockFree | kBlockCollect;
+      b->list_next = evac_free_head_;
+      evac_free_head_ = b;
+      continue;
+    }
     b->flags = kBlockCollect;
     b->cursor = 0;
     b->limit = 0;
@@ -816,7 +822,7 @@ void ImmixSpace::for_each_collect_object(ObjectFn fn, void* ctx) const {
   if (!fn) return;
   for (ImmixBlock* b = all_head_; b; b = b->all_next) {
     if ((b->flags & kBlockCollect) == 0) continue;
-    if (b->flags & kBlockEvac) continue;
+    if (b->flags & (kBlockEvac | kBlockFree)) continue;
     for (uint32_t word = 0; word < 32; ++word) {
       uint64_t bits = b->alloc_bits[word];
       while (bits) {
@@ -833,6 +839,7 @@ void ImmixSpace::for_each_collect_object(ObjectFn fn, void* ctx) const {
 void ImmixSpace::for_each_object(ObjectFn fn, void* ctx) const {
   if (!fn) return;
   for (ImmixBlock* b = all_head_; b; b = b->all_next) {
+    if (b->flags & kBlockFree) continue;
     for (uint32_t word = 0; word < 32; ++word) {
       uint64_t bits = b->alloc_bits[word];
       while (bits) {

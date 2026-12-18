@@ -301,7 +301,7 @@ class Heap {
   };
 
   [[nodiscard]] GCObject* allocate_impl(TypeTag tt, size_t size) noexcept;
-  [[nodiscard]] GCObject* evacuate(GCObject* obj);
+  [[nodiscard]] GCObject* evacuate(GCObject* obj, ImmixBlock* blk = nullptr);
   [[nodiscard]] GCObject* resurrect_finalizer(GCObject* obj);
   void trace_roots();
   void trace_remembered(bool in_major_sweep = false);
@@ -326,6 +326,7 @@ class Heap {
 
   static void visit_value_cb(void* ctx, Value* slot);
   static void visit_object_cb(void* ctx, GCObject** slot);
+  static void visit_values_cb(void* ctx, Value* slots, uint32_t count);
   static void finalizer_scan_cb(void* ctx, GCObject* obj);
   static void pin_all_cb(void* ctx, GCObject* obj);
   static void destroy_young_cb(void* ctx, GCObject* obj);
@@ -350,6 +351,8 @@ class Heap {
   std::vector<Value> final_queue_;
   // 大容器脏块位图（键=老年代 holder；块=64 槽；仅 remembered 大容器登记）
   std::unordered_map<GCObject*, std::vector<uint64_t>> dirty_chunks_;
+  GCObject* last_dirty_holder_ = nullptr;
+  std::vector<uint64_t>* last_dirty_bits_ = nullptr;
 
   ErrorState errors_;
   HeapHooks hooks_;

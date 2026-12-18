@@ -93,12 +93,20 @@ struct SlotVisitor {
   void* ctx = nullptr;
   void (*visit_value)(void* ctx, Value* slot) = nullptr;
   void (*visit_object)(void* ctx, GCObject** slot) = nullptr;
+  void (*visit_values_fn)(void* ctx, Value* slots, uint32_t count) = nullptr;
 
   inline void visit(Value* slot) const {
     if (visit_value) visit_value(ctx, slot);
   }
   inline void visit(GCObject** slot) const {
     if (visit_object) visit_object(ctx, slot);
+  }
+  inline void visit_values(Value* slots, uint32_t count) const {
+    if (visit_values_fn) {
+      visit_values_fn(ctx, slots, count);
+    } else if (visit_value) {
+      for (uint32_t i = 0; i < count; ++i) visit_value(ctx, &slots[i]);
+    }
   }
 };
 

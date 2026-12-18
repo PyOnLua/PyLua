@@ -87,6 +87,8 @@ void Heap::destroy_all() {
   old_weak_.clear();
   old_finalizable_.clear();
   dirty_chunks_.clear();
+  last_dirty_holder_ = nullptr;
+  last_dirty_bits_ = nullptr;
   young_.destroy();
   roots_.destroy();
 }
@@ -153,6 +155,10 @@ void Heap::dirty_mark_all(GCObject* obj) {
   if (!td.dirty_chunk_count || !td.dirty_visit_chunk) return;
   const uint32_t chunks = td.dirty_chunk_count(obj);
   if (!chunks) {
+    if (last_dirty_holder_ == obj) {
+      last_dirty_holder_ = nullptr;
+      last_dirty_bits_ = nullptr;
+    }
     dirty_chunks_.erase(obj);
     obj->flags &= static_cast<uint8_t>(~OBJ_FLAG_DIRTY_TRACKED);
     return;
@@ -164,8 +170,14 @@ void Heap::dirty_mark_all(GCObject* obj) {
     const uint32_t rem = chunks & 63u;
     if (rem) bits[words - 1] = (uint64_t{1} << rem) - 1u;
     obj->flags |= OBJ_FLAG_DIRTY_TRACKED;
+    last_dirty_holder_ = obj;
+    last_dirty_bits_ = &bits;
   } catch (...) {
     // 脏块元数据 OOM：擦除条目，trace_remembered 自动回退全表扫描（不 abort 宿主）。
+    if (last_dirty_holder_ == obj) {
+      last_dirty_holder_ = nullptr;
+      last_dirty_bits_ = nullptr;
+    }
     dirty_chunks_.erase(obj);
     obj->flags &= static_cast<uint8_t>(~OBJ_FLAG_DIRTY_TRACKED);
   }
@@ -177,22 +189,38 @@ void Heap::dirty_mark_chunk(GCObject* obj, uint32_t chunk) {
   if (!td.dirty_chunk_count || !td.dirty_visit_chunk) return;
   const uint32_t chunks = td.dirty_chunk_count(obj);
   if (!chunks) {
+    if (last_dirty_holder_ == obj) {
+      last_dirty_holder_ = nullptr;
+      last_dirty_bits_ = nullptr;
+    }
     dirty_chunks_.erase(obj);
     obj->flags &= static_cast<uint8_t>(~OBJ_FLAG_DIRTY_TRACKED);
     return;
   }
-  auto it = dirty_chunks_.find(obj);
-  if (it == dirty_chunks_.end()) {
-    dirty_mark_all(obj);  // 首次登记：未知历史槽位，保守全脏
-    return;
+  std::vector<uint64_t>* bits_ptr = nullptr;
+  if (obj == last_dirty_holder_ && last_dirty_bits_) {
+    bits_ptr = last_dirty_bits_;
+  } else {
+    auto it = dirty_chunks_.find(obj);
+    if (it == dirty_chunks_.end()) {
+      dirty_mark_all(obj);  // 首次登记：未知历史槽位，保守全脏
+      return;
+    }
+    bits_ptr = &it->second;
+    last_dirty_holder_ = obj;
+    last_dirty_bits_ = bits_ptr;
   }
   try {
-    std::vector<uint64_t>& bits = it->second;
+    std::vector<uint64_t>& bits = *bits_ptr;
     const size_t need = (chunks + 63u) / 64u;
     if (bits.size() < need) bits.resize(need, ~uint64_t{0});
     if (chunk < chunks) bits[chunk >> 6] |= (uint64_t{1} << (chunk & 63u));
   } catch (...) {
-    dirty_chunks_.erase(it);
+    if (last_dirty_holder_ == obj) {
+      last_dirty_holder_ = nullptr;
+      last_dirty_bits_ = nullptr;
+    }
+    dirty_chunks_.erase(obj);
     obj->flags &= static_cast<uint8_t>(~OBJ_FLAG_DIRTY_TRACKED);
   }
 }
@@ -239,7 +267,13 @@ void Heap::scan_old_finalizable_candidates() {
 void Heap::note_old_object_freed(GCObject* obj) noexcept {
   // 死老年代对象已在 atomic_finish() 进入 begin_sweep() 前按候选表压缩摘除；
   // 同步清理大容器脏块表条目（避免槽位复用后命中旧 holder 键）。
-  if (obj && (obj->flags & OBJ_FLAG_DIRTY_TRACKED)) dirty_chunks_.erase(obj);
+  if (obj && (obj->flags & OBJ_FLAG_DIRTY_TRACKED)) {
+    if (last_dirty_holder_ == obj) {
+      last_dirty_holder_ = nullptr;
+      last_dirty_bits_ = nullptr;
+    }
+    dirty_chunks_.erase(obj);
+  }
 }
 
 GCObject* Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
@@ -450,14 +484,14 @@ void Heap::mark_value(Value* slot) {
     return;
   }
 
-  if (young_.owns(obj)) {
+  if (ImmixBlock* blk = young_.block_of(obj)) {
     if (obj->marked & OBJ_FORWARDED) {
       *slot = v_ptrv(obj->next);
       return;
     }
     if (phase_ == Phase::MinorMark && !no_move_ && !(obj->marked & OBJ_PINNED) &&
         !(obj->flags & OBJ_FLAG_FIXED)) {
-      GCObject* moved = evacuate(obj);
+      GCObject* moved = evacuate(obj, blk);
       *slot = v_ptrv(moved);
       obj = moved;
     }
@@ -478,14 +512,14 @@ void Heap::mark_object_slot(GCObject** slot) {
     return;
   }
 
-  if (young_.owns(obj)) {
+  if (ImmixBlock* blk = young_.block_of(obj)) {
     if (obj->marked & OBJ_FORWARDED) {
       *slot = static_cast<GCObject*>(obj->next);
       return;
     }
     if (phase_ == Phase::MinorMark && !no_move_ && !(obj->marked & OBJ_PINNED) &&
         !(obj->flags & OBJ_FLAG_FIXED)) {
-      GCObject* moved = evacuate(obj);
+      GCObject* moved = evacuate(obj, blk);
       *slot = moved;
       obj = moved;
     }
@@ -535,7 +569,7 @@ bool Heap::try_pin_conservative(uintptr_t word) noexcept {
   return false;
 }
 
-GCObject* Heap::evacuate(GCObject* obj) {
+GCObject* Heap::evacuate(GCObject* obj, ImmixBlock* blk) {
   if (!obj) return nullptr;
   if ((obj->marked & OBJ_PINNED) || (obj->flags & OBJ_FLAG_FIXED)) {
     young_.mark_lines(obj);
@@ -544,7 +578,7 @@ GCObject* Heap::evacuate(GCObject* obj) {
   if (obj->marked & OBJ_FORWARDED) return static_cast<GCObject*>(obj->next);
 
   // 防御：已经在搬迁目标块里的对象（本轮已完成复制）绝不能再复制一次。
-  ImmixBlock* blk = young_.block_of(obj);
+  if (!blk) blk = young_.block_of(obj);
   if (blk && (blk->flags & kBlockEvac)) {
     young_.mark_lines(obj);
     return obj;
@@ -665,8 +699,16 @@ void Heap::visit_object_cb(void* ctx, GCObject** slot) {
   h->mark_object_slot(slot);
 }
 
+void Heap::visit_values_cb(void* ctx, Value* slots, uint32_t count) {
+  Heap* h = static_cast<Heap*>(ctx);
+  h->traced_slot_bytes_ += static_cast<size_t>(count) * sizeof(Value);
+  for (uint32_t i = 0; i < count; ++i) {
+    if (v_is_ptr(slots[i])) h->mark_value(&slots[i]);
+  }
+}
+
 void Heap::trace_roots() {
-  SlotVisitor visitor{this, &Heap::visit_value_cb, &Heap::visit_object_cb};
+  SlotVisitor visitor{this, &Heap::visit_value_cb, &Heap::visit_object_cb, &Heap::visit_values_cb};
 
   roots_.trace(visitor);
 
@@ -689,7 +731,7 @@ void Heap::trace_object(GCObject* obj) {
   if (!obj) return;
   const TypeDescriptor& td = type_of(obj->tt);
   if (!td.traverse) return;
-  SlotVisitor visitor{this, &Heap::visit_value_cb, &Heap::visit_object_cb};
+  SlotVisitor visitor{this, &Heap::visit_value_cb, &Heap::visit_object_cb, &Heap::visit_values_cb};
   td.traverse(*this, obj, visitor);
 }
 
@@ -739,6 +781,8 @@ void Heap::trace_remembered(bool in_major_sweep) {
   if (remembered_overflow_) {
     remembered_overflow_ = false;
     dirty_chunks_.clear();
+    last_dirty_holder_ = nullptr;
+    last_dirty_bits_ = nullptr;
     old_.for_each_with_sweep_flag([&](GCObject* holder, bool in_sweep) {
       if (!holder) return;
       holder->flags &= static_cast<uint8_t>(~OBJ_FLAG_DIRTY_TRACKED);
@@ -775,6 +819,10 @@ void Heap::trace_remembered(bool in_major_sweep) {
       if (!chunks) {
         // 容器已缩到阈值以下（或清空）：撤掉脏块表，退回全量 traverse（不能直接清 remembered，
         // 小容器里仍可能持有幼年子对象）。
+        if (last_dirty_holder_ == holder) {
+          last_dirty_holder_ = nullptr;
+          last_dirty_bits_ = nullptr;
+        }
         dirty_chunks_.erase(dit);
         holder->flags &= static_cast<uint8_t>(~OBJ_FLAG_DIRTY_TRACKED);
       } else {

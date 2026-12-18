@@ -280,7 +280,7 @@ int gc_registry_missing(char* buf, int cap) {
 static void gc_trav_none(mm::Heap&, GCObject*, mm::SlotVisitor&) {}
 static void gc_trav_list(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
   List* l = (List*)o;
-  for (uint32_t i = 0; i < l->size; i++) gc_mark_value(v, &l->items[i]);
+  v.visit_values(l->items, l->size);
 }
 static void gc_trav_dict(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
   Dict* d = (Dict*)o;
@@ -293,7 +293,7 @@ static void gc_trav_dict(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
 }
 static void gc_trav_tuple(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
   Tuple* t = (Tuple*)o;
-  for (uint32_t i = 0; i < t->len; i++) gc_mark_value(v, &t->items[i]);
+  v.visit_values(t->items, t->len);
 }
 static void gc_trav_proto(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
   VM& vm = *static_cast<VM*>(heap.hooks().user);
@@ -458,7 +458,7 @@ static void gc_trav_instance(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
     uint32_t n = in->shape ? in->shape->nslots : 0;
     uint32_t cap = inst_cap(in);
     if (n > cap) n = cap;
-    for (uint32_t i = 0; i < n; i++) gc_mark_value(v, &in->slots[i]);
+    v.visit_values(in->slots, n);
   }
 }
 static void gc_trav_shape(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
@@ -478,8 +478,8 @@ static void gc_trav_module(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
 static void gc_trav_coroutine(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
   Coroutine* co = (Coroutine*)o;
   if (co->status != CO_DEAD) {
-    for (uint32_t i = 0; i < co->stack_top && i < co->stacksize; i++)
-      gc_mark_value(v, &co->stack[i]);
+    uint32_t sn = co->stack_top < co->stacksize ? co->stack_top : co->stacksize;
+    v.visit_values(co->stack, sn);
   }
   // CI_INIT_RET 帧的 self 独立根：脚本可改写/覆盖 base[0]（self=…、*args、del self），
   // 只靠参数槽会漏根——GC 回收后 RETURN 返回悬垂实例。
@@ -489,8 +489,8 @@ static void gc_trav_coroutine(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
     gc_mark_obj(v, &c->proto);
   }
   // 精确根：该协程当前所有活动 RootScope 的根槽（索引稳定，GC 只扫 [0, roots_n)）。
-  for (uint32_t i = 0; i < co->roots_n && i < co->roots_cap; i++)
-    gc_mark_value(v, &co->roots[i]);
+  uint32_t rn = co->roots_n < co->roots_cap ? co->roots_n : co->roots_cap;
+  v.visit_values(co->roots, rn);
   gc_mark_value(v, &co->gen_func);
   gc_mark_obj(v, &co->gen_args);
   gc_mark_value(v, &co->resume_arg);

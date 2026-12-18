@@ -1275,6 +1275,7 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
       bool t, reentered = false;
       if (v_is_int(av) && v_is_int(bv2)) t = v_int(av) < v_int(bv2);
+      else if (v_is_double(av) && v_is_double(bv2)) t = v_dbl(av) < v_dbl(bv2);
       else {
         chk_def(vm, av); chk_def(vm, bv2);  // 慢路径不得把未初始化寄存器当值比较
         pyl_cmp(vm, av, bv2, i_c(inst), 0);  // B 轨 dst（ISLT 同款 cmpop=0）
@@ -1299,6 +1300,7 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
       bool t, reentered = false;
       if (v_is_int(av) && v_is_int(bv2)) t = v_int(av) <= v_int(bv2);
+      else if (v_is_double(av) && v_is_double(bv2)) t = v_dbl(av) <= v_dbl(bv2);
       else {
         chk_def(vm, av); chk_def(vm, bv2);
         pyl_cmp(vm, av, bv2, i_c(inst), 1);
@@ -1323,6 +1325,7 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
       bool t, reentered = false;
       if (v_is_int(av) && v_is_int(bv2)) t = v_int(av) > v_int(bv2);
+      else if (v_is_double(av) && v_is_double(bv2)) t = v_dbl(av) > v_dbl(bv2);
       else {
         chk_def(vm, av); chk_def(vm, bv2);
         pyl_cmp(vm, av, bv2, i_c(inst), 2);
@@ -1347,6 +1350,7 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
       bool t, reentered = false;
       if (v_is_int(av) && v_is_int(bv2)) t = v_int(av) >= v_int(bv2);
+      else if (v_is_double(av) && v_is_double(bv2)) t = v_dbl(av) >= v_dbl(bv2);
       else {
         chk_def(vm, av); chk_def(vm, bv2);
         pyl_cmp(vm, av, bv2, i_c(inst), 3);
@@ -1371,6 +1375,7 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
       bool t, reentered = false;
       if (v_is_int(av) && v_is_int(bv2)) t = v_int(av) == v_int(bv2);
+      else if (v_is_double(av) && v_is_double(bv2)) t = v_dbl(av) == v_dbl(bv2);
       else {
         chk_def(vm, av); chk_def(vm, bv2);
         pyl_eq(vm, av, bv2, i_c(inst));  // B 轨 dst（ISEQ 同款）
@@ -1395,6 +1400,7 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
       bool t, reentered = false;
       if (v_is_int(av) && v_is_int(bv2)) t = v_int(av) != v_int(bv2);
+      else if (v_is_double(av) && v_is_double(bv2)) t = v_dbl(av) != v_dbl(bv2);
       else {
         chk_def(vm, av); chk_def(vm, bv2);
         pyl_ne(vm, av, bv2, i_c(inst));  // B 轨 dst（ISNE 同款）
@@ -2005,6 +2011,39 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         if (co_->tt == T_FUNCTION) {
           Function* fn = (Function*)co_;
           if (!(fn->p->flags & PF_GENERATOR)) {
+            Proto* p = fn->p;
+            Coroutine* co = vm.co;
+            if (!vm.mon_any && nargs == p->numparams && !p->is_vararg &&
+                !p->has_kwargs && p->nkwonly == 0 &&
+                co->active_frames < PYL_MAX_FRAME_DEPTH &&
+                fi + 1 + p->maxstack <= co->stacksize && vm.free_cis != nullptr) {
+              CallInfo* nci = vm.free_cis;
+              vm.free_cis = nci->next;
+              nci->func = co->stack + fi;
+              nci->base = co->stack + fi + 1;
+              nci->proto = p;
+              nci->saved_pc = p->code;
+              nci->next = nullptr;
+              nci->prev = co->ci;
+              co->ci->next = nci;
+              co->ci = nci;
+              co->active_frames++;
+              nci->frame_top = fi + 1 + p->maxstack;
+              nci->entry_top = co->stack_top;
+              { uint64_t dbg0 = 0; memcpy(&nci->last_line, &dbg0, sizeof dbg0); }
+              nci->init_self = VAL_NONE;
+              for (uint32_t i = fi + 1 + nargs; i < nci->frame_top; i++)
+                co->stack[i] = VAL_UNDEF;
+              if (nci->frame_top > co->stack_top) {
+                co->stack_top = nci->frame_top;
+                if (nci->frame_top > co->dead_wm) co->dead_wm = nci->frame_top;
+              }
+              ci = nci;
+              base = nci->base;
+              proto = p;
+              pc = p->code;
+              DISPATCH_NEXT();
+            }
             if (push_pyframe(vm, fi, fn, nargs, Handle<Dict>()) == PRE_PY_FRAME) {
               pc = vm.co->ci->proto->code;
               VM_BREAK();
@@ -2337,8 +2376,8 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       int64_t imm = i_sbx(inst);
       bool done = false;
       if (v_is_int(bv)) {
-        __int128 rr = (__int128)v_int(bv) + imm;
-        if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr); done = true; }
+        int64_t rr = v_int(bv) + imm;
+        if (i_fits48(rr)) { R(_a) = v_int48(rr); done = true; }
       } else if (v_is_double(bv)) {
         R(_a) = v_dblv(v_dbl(bv) + (double)imm);
         done = true;
@@ -2355,8 +2394,8 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       int64_t imm = i_sbx(inst);
       bool done = false;
       if (v_is_int(bv)) {
-        __int128 rr = (__int128)v_int(bv) - imm;
-        if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr); done = true; }
+        int64_t rr = v_int(bv) - imm;
+        if (i_fits48(rr)) { R(_a) = v_int48(rr); done = true; }
       } else if (v_is_double(bv)) {
         R(_a) = v_dblv(v_dbl(bv) - (double)imm);
         done = true;
@@ -2373,14 +2412,9 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       int64_t imm = i_sbx(inst);
       bool done = false;
       if (v_is_int(bv)) {
-        // 位宽护栏：|a|*|imm| > 2^62 不走 int48 直算（落慢路径升 bigint）
-        int64_t x = v_int(bv);
-        unsigned __int128 ux = x < 0 ? (unsigned __int128)(-(x + 1)) + 1 : (unsigned __int128)x;
-        unsigned __int128 ui = imm < 0 ? (unsigned __int128)(-imm) : (unsigned __int128)imm;
-        if (x == 0 || imm == 0 || ux * ui <= (1ull << 62)) {
-          __int128 rr = (__int128)x * imm;
-          if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr); done = true; }
-        }
+        // |int48| <= 2^47 且 |imm| <= 32768：乘积 <= 2^62 < INT64_MAX，int64 直乘恒不溢出
+        int64_t rr = v_int(bv) * imm;
+        if (i_fits48(rr)) { R(_a) = v_int48(rr); done = true; }
       } else if (v_is_double(bv)) {
         R(_a) = v_dblv(v_dbl(bv) * (double)imm);
         done = true;
@@ -2397,8 +2431,8 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value bv = base[i_a(inst)];  // A=src+dst
       Value iv = v_int48(i_sbx(inst));
       if (v_is_int(bv)) {
-        __int128 rr = (__int128)v_int(bv) + i_sbx(inst);
-        if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr); DISPATCH_NEXT(); }  // 纯寄存器，无重入
+        int64_t rr = v_int(bv) + i_sbx(inst);
+        if (i_fits48(rr)) { R(_a) = v_int48(rr); DISPATCH_NEXT(); }  // 纯寄存器，无重入
       } else if (v_is_double(bv)) {
         R(_a) = v_dblv(v_dbl(bv) + (double)i_sbx(inst));
         DISPATCH_NEXT();
@@ -2412,8 +2446,8 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value bv = base[i_a(inst)];  // A=src+dst
       Value iv = v_int48(i_sbx(inst));
       if (v_is_int(bv)) {
-        __int128 rr = (__int128)v_int(bv) - i_sbx(inst);
-        if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr); DISPATCH_NEXT(); }  // 纯寄存器，无重入
+        int64_t rr = v_int(bv) - i_sbx(inst);
+        if (i_fits48(rr)) { R(_a) = v_int48(rr); DISPATCH_NEXT(); }  // 纯寄存器，无重入
       } else if (v_is_double(bv)) {
         R(_a) = v_dblv(v_dbl(bv) - (double)i_sbx(inst));
         DISPATCH_NEXT();
@@ -2427,14 +2461,8 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value bv = base[i_a(inst)];  // A=src+dst
       Value iv = v_int48(i_sbx(inst));
       if (v_is_int(bv)) {
-        int64_t x = v_int(bv);
-        int64_t imm = i_sbx(inst);
-        unsigned __int128 ux = x < 0 ? (unsigned __int128)(-(x + 1)) + 1 : (unsigned __int128)x;
-        unsigned __int128 ui = imm < 0 ? (unsigned __int128)(-imm) : (unsigned __int128)imm;
-        if (x == 0 || imm == 0 || ux * ui <= (1ull << 62)) {
-          __int128 rr = (__int128)x * imm;
-          if (i_fits48((int64_t)rr)) { R(_a) = v_int48((int64_t)rr); DISPATCH_NEXT(); }  // 纯寄存器，无重入
-        }
+        int64_t rr = v_int(bv) * i_sbx(inst);
+        if (i_fits48(rr)) { R(_a) = v_int48(rr); DISPATCH_NEXT(); }  // 纯寄存器，无重入
       } else if (v_is_double(bv)) {
         R(_a) = v_dblv(v_dbl(bv) * (double)i_sbx(inst));
         DISPATCH_NEXT();
@@ -2561,10 +2589,19 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       VM_BREAK();
     }
     VM_CASE(DIV) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
-      if (i_k(inst)) pyl_arith_inplace(vm, OP_DIV, base[i_b(inst)], base[i_c(inst)], _a);
-      else            pyl_arith(vm, OP_DIV, base[i_b(inst)], base[i_c(inst)], _a);
-
-      } VM_BREAK();
+      Value bv = base[i_b(inst)], cv = base[i_c(inst)];
+      if (v_is_double(bv) && v_is_double(cv) && v_dbl(cv) != 0.0) {
+        R(_a) = v_dblv(v_dbl(bv) / v_dbl(cv));
+        DISPATCH_NEXT();
+      }
+      if (v_is_int(bv) && v_is_int(cv) && v_int(cv) != 0) {
+        R(_a) = v_dblv((double)v_int(bv) / (double)v_int(cv));
+        DISPATCH_NEXT();
+      }
+      if (i_k(inst)) pyl_arith_inplace(vm, OP_DIV, bv, cv, _a);
+      else           pyl_arith(vm, OP_DIV, bv, cv, _a);
+      VM_BREAK();
+    }
     VM_CASE(IDIV) { uint32_t _a = i_a(inst);  // B 轨：dst 重载内写回（操作数按值先取）
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
       if (v_is_int(bv) && v_is_int(cv) && v_int(cv) != 0) {
@@ -2797,6 +2834,10 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         R(i_a(inst)) = v_int(bv) == v_int(cv) ? VAL_TRUE : VAL_FALSE;
         DISPATCH_NEXT();  // 纯寄存器
       }
+      if (v_is_double(bv) && v_is_double(cv)) {
+        R(i_a(inst)) = v_dbl(bv) == v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
+        DISPATCH_NEXT();
+      }
       chk_def(vm, bv); chk_def(vm, cv); pyl_eq(vm, bv, cv, i_a(inst));  // B 轨 dst
       VM_BREAK();
     }
@@ -2804,6 +2845,10 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
       if (v_is_int(bv) && v_is_int(cv)) {
         R(i_a(inst)) = v_int(bv) != v_int(cv) ? VAL_TRUE : VAL_FALSE;
+        DISPATCH_NEXT();
+      }
+      if (v_is_double(bv) && v_is_double(cv)) {
+        R(i_a(inst)) = v_dbl(bv) != v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
         DISPATCH_NEXT();
       }
       chk_def(vm, bv); chk_def(vm, cv); pyl_ne(vm, bv, cv, i_a(inst));  // B 轨 dst
@@ -2815,6 +2860,10 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         R(i_a(inst)) = v_int(bv) < v_int(cv) ? VAL_TRUE : VAL_FALSE;
         DISPATCH_NEXT();
       }
+      if (v_is_double(bv) && v_is_double(cv)) {
+        R(i_a(inst)) = v_dbl(bv) < v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
+        DISPATCH_NEXT();
+      }
       chk_def(vm, bv); chk_def(vm, cv); pyl_cmp(vm, bv, cv, i_a(inst), 0);  // B 轨 dst（cmpop=0）
       VM_BREAK();
     }
@@ -2822,6 +2871,10 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
       if (v_is_int(bv) && v_is_int(cv)) {
         R(i_a(inst)) = v_int(bv) <= v_int(cv) ? VAL_TRUE : VAL_FALSE;
+        DISPATCH_NEXT();
+      }
+      if (v_is_double(bv) && v_is_double(cv)) {
+        R(i_a(inst)) = v_dbl(bv) <= v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
         DISPATCH_NEXT();
       }
       chk_def(vm, bv); chk_def(vm, cv); pyl_cmp(vm, bv, cv, i_a(inst), 1);  // B 轨 dst（cmpop=1）
@@ -2833,6 +2886,10 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         R(i_a(inst)) = v_int(bv) > v_int(cv) ? VAL_TRUE : VAL_FALSE;
         DISPATCH_NEXT();
       }
+      if (v_is_double(bv) && v_is_double(cv)) {
+        R(i_a(inst)) = v_dbl(bv) > v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
+        DISPATCH_NEXT();
+      }
       chk_def(vm, bv); chk_def(vm, cv); pyl_cmp(vm, bv, cv, i_a(inst), 2);  // B 轨 dst（cmpop=2）
       VM_BREAK();
     }
@@ -2840,6 +2897,10 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
       if (v_is_int(bv) && v_is_int(cv)) {
         R(i_a(inst)) = v_int(bv) >= v_int(cv) ? VAL_TRUE : VAL_FALSE;
+        DISPATCH_NEXT();
+      }
+      if (v_is_double(bv) && v_is_double(cv)) {
+        R(i_a(inst)) = v_dbl(bv) >= v_dbl(cv) ? VAL_TRUE : VAL_FALSE;
         DISPATCH_NEXT();
       }
       chk_def(vm, bv); chk_def(vm, cv); pyl_cmp(vm, bv, cv, i_a(inst), 3);  // B 轨 dst（cmpop=3）
