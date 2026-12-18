@@ -159,7 +159,7 @@ ch = threads.channel(4)
 t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan_g,), channels=[ch])
 port = threads.recv(ch)
 r = redis.Redis(host='127.0.0.1', port=port, protocol=2, decode_responses=True)
-assert r.execute_command('PING') == 'PONG'
+assert r.execute_command('PING') is True
 assert r.execute_command('GET', 'k') == 'v'
 assert r.execute_command('INCR', 'x') == 7
 r.close()

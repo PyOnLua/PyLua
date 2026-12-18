@@ -1,0 +1,11 @@
+807 transaction pipeline ok
+807 non-transaction pipeline ok
+807 raise_on_error annotate ok
+807 watch transaction ok
+807 watch aborted ok
+807 transaction exec error ok
+807 pool max/reuse ok
+807 blocking pool timeout ok
+807 callback error discards conn ok
+807 empty_response ok
+807 done

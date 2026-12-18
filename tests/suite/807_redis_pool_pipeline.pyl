@@ -1,0 +1,289 @@
+# 807 — RSS P5：连接池上限/复用、BlockingConnectionPool、Pipeline 事务/非事务/WATCH
+import threads
+import redis
+from redis.exceptions import MaxConnectionsError, WatchError, ResponseError, ConnectionError
+
+
+def run(plan, fn):
+    ch = threads.channel(4)
+    t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan,), channels=[ch])
+    port = threads.recv(ch)
+    try:
+        res = fn(port)
+    finally:
+        recs = threads.join(t)
+    return res, recs
+
+
+# ---- 1) 事务 Pipeline：MULTI/EXEC + 回调 ----
+plan1 = [
+    {'reply': b'+OK\r\n'},                                      # MULTI
+    {'reply': b'+QUEUED\r\n'},                                  # SET
+    {'reply': b'+QUEUED\r\n'},                                  # INCR
+    {'reply': b'+QUEUED\r\n'},                                  # GET
+    {'reply': b'*3\r\n+OK\r\n:2\r\n$2\r\nv2\r\n'},              # EXEC
+]
+
+
+def body1(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+    p = r.pipeline()
+    p.set('k', 'v').incr('n').get('k')
+    assert len(p) == 3
+    out = p.execute()
+    assert out == [True, 2, b'v2'], out
+    assert len(p) == 0
+    r.close()
+
+
+res1, recs1 = run(plan1, body1)
+assert recs1 == [
+    [b'MULTI'],
+    [b'SET', b'k', b'v'],
+    [b'INCRBY', b'n', b'1'],
+    [b'GET', b'k'],
+    [b'EXEC'],
+], recs1
+print('807 transaction pipeline ok')
+
+# ---- 2) 非事务 Pipeline + ResponseError 元素 ----
+plan2 = [
+    {'reply': b'+OK\r\n'},
+    {'reply': b':2\r\n'},
+    {'reply': b'-ERR boom\r\n'},
+    {'reply': b'$1\r\nv\r\n'},
+]
+
+
+def body2(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+    p = r.pipeline(transaction=False)
+    p.set('k', 'v')
+    p.incr('n')
+    p.execute_command('BAD')
+    p.get('k')
+    out = p.execute(raise_on_error=False)
+    assert out[0] is True and out[1] == 2 and out[3] == b'v', out
+    assert isinstance(out[2], ResponseError) and 'boom' in str(out[2]), out[2]
+    r.close()
+
+
+res2, recs2 = run(plan2, body2)
+assert recs2[0] == [b'SET', b'k', b'v'] and recs2[2] == [b'BAD'], recs2
+assert not any(c == [b'MULTI'] for c in recs2)
+print('807 non-transaction pipeline ok')
+
+plan2b = [
+    {'reply': b'+OK\r\n'},
+    {'reply': b'-ERR boom\r\n'},
+    {'reply': b':2\r\n'},
+]
+
+
+def body2b(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+    p = r.pipeline(transaction=False)
+    p.set('k', 'v')
+    p.execute_command('BAD')
+    p.incr('n')
+    try:
+        p.execute(raise_on_error=True)
+        raise AssertionError('expected pipeline error')
+    except ResponseError as e:
+        assert 'Command # 2' in str(e) and 'boom' in str(e), str(e)
+    r.close()
+
+
+run(plan2b, body2b)
+print('807 raise_on_error annotate ok')
+
+# ---- 3) WATCH + MULTI + EXEC ----
+plan3 = [
+    {'reply': b'+OK\r\n'},          # WATCH
+    {'reply': b'$2\r\nv1\r\n'},     # GET (立即执行)
+    {'reply': b'+OK\r\n'},          # MULTI
+    {'reply': b'+QUEUED\r\n'},      # SET
+    {'reply': b'*1\r\n+OK\r\n'},    # EXEC
+]
+
+
+def body3(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+    p = r.pipeline()
+    p.watch('k')
+    assert p.watching is True
+    assert p.get('k') == b'v1'
+    p.multi()
+    p.set('k', 'v2')
+    out = p.execute()
+    assert out == [True], out
+    assert p.watching is False
+    r.close()
+
+
+res3, recs3 = run(plan3, body3)
+assert recs3[0] == [b'WATCH', b'k'] and recs3[1] == [b'GET', b'k'], recs3
+assert recs3[2] == [b'MULTI'] and recs3[4] == [b'EXEC'], recs3
+print('807 watch transaction ok')
+
+# ---- 4) WATCH 被打断（EXEC 返回 nil）→ WatchError ----
+plan4 = [
+    {'reply': b'+OK\r\n'},
+    {'reply': b'+OK\r\n'},
+    {'reply': b'+QUEUED\r\n'},
+    {'reply': b'*-1\r\n'},
+]
+
+
+def body4(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+    p = r.pipeline()
+    p.watch('k')
+    p.multi()
+    p.set('k', 'v')
+    try:
+        p.execute()
+        raise AssertionError('expected WatchError')
+    except WatchError:
+        pass
+    r.close()
+
+
+run(plan4, body4)
+print('807 watch aborted ok')
+
+# ---- 5) 事务内 EXEC 数组含错误：raise_on_error False/True ----
+plan5 = [
+    {'reply': b'+OK\r\n'},
+    {'reply': b'+QUEUED\r\n'},
+    {'reply': b'+QUEUED\r\n'},
+    {'reply': b'+QUEUED\r\n'},
+    {'reply': b'*3\r\n+OK\r\n-ERR boom\r\n:2\r\n'},
+]
+
+
+def body5(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+    p = r.pipeline()
+    p.set('k', 'v')
+    p.execute_command('BAD')
+    p.incr('n')
+    out = p.execute(raise_on_error=False)
+    assert out[0] is True and out[2] == 2, out
+    assert isinstance(out[1], ResponseError) and 'boom' in str(out[1]), out[1]
+    r.close()
+
+
+run(plan5, body5)
+
+plan5b = [
+    {'reply': b'+OK\r\n'},
+    {'reply': b'+QUEUED\r\n'},
+    {'reply': b'+QUEUED\r\n'},
+    {'reply': b'+QUEUED\r\n'},
+    {'reply': b'*3\r\n+OK\r\n-ERR boom\r\n:2\r\n'},
+]
+
+
+def body5b(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+    p = r.pipeline()
+    p.set('k', 'v')
+    p.execute_command('BAD')
+    p.incr('n')
+    try:
+        p.execute(raise_on_error=True)
+        raise AssertionError('expected pipeline error')
+    except ResponseError as e:
+        assert 'Command # 2' in str(e) and 'boom' in str(e), str(e)
+    r.close()
+
+
+run(plan5b, body5b)
+print('807 transaction exec error ok')
+
+# ---- 6) 连接池上限/复用 ----
+plan6 = [{'reply': b'+PONG\r\n'}]
+
+
+def body6(port):
+    pool = redis.ConnectionPool(host='127.0.0.1', port=port, protocol=2, max_connections=1)
+    c1 = pool.get_connection()
+    try:
+        pool.get_connection()
+        raise AssertionError('expected MaxConnectionsError')
+    except MaxConnectionsError as e:
+        assert 'Too many connections' in str(e), str(e)
+    pool.release(c1)
+    c2 = pool.get_connection()
+    assert c2 is c1
+    pool.release(c2)
+    pool.disconnect()
+    return True
+
+
+run(plan6, body6)
+print('807 pool max/reuse ok')
+
+# ---- 7) BlockingConnectionPool 单 VM 超时报 No connection available ----
+plan7 = [{'reply': b'+PONG\r\n'}]
+
+
+def body7(port):
+    pool = redis.BlockingConnectionPool(
+        max_connections=1, timeout=0.05,
+        host='127.0.0.1', port=port, protocol=2,
+    )
+    c1 = pool.get_connection()
+    try:
+        pool.get_connection()
+        raise AssertionError('expected ConnectionError')
+    except ConnectionError as e:
+        assert 'No connection available.' in str(e), str(e)
+    pool.release(c1)
+    pool.disconnect()
+    return True
+
+
+run(plan7, body7)
+print('807 blocking pool timeout ok')
+
+# ---- 8) 回调抛错 → 连接不归还池（计数归零） ----
+plan8 = [{'reply': b'$1\r\nv\r\n'}]
+
+
+def fail_cb(r, **o):
+    raise ValueError('cb failed')
+
+
+def body8(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+    r.set_response_callback('GET', fail_cb)
+    try:
+        r.execute_command('GET', 'k')
+        raise AssertionError('expected callback failure')
+    except ValueError as e:
+        assert 'cb failed' in str(e)
+    assert r.connection_pool._created_connections == 0, r.connection_pool._created_connections
+    r.close()
+    return True
+
+
+run(plan8, body8)
+print('807 callback error discards conn ok')
+
+# ---- 9) EMPTY_RESPONSE 特殊 option ----
+plan9 = [{'reply': b'-ERR disabled\r\n'}]
+
+
+def body9(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+    v = r.execute_command('INFO', EMPTY_RESPONSE='fallback')
+    assert v == 'fallback', v
+    r.close()
+
+
+run(plan9, body9)
+print('807 empty_response ok')
+
+print('807 done')

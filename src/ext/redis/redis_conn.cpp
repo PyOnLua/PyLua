@@ -187,6 +187,36 @@ void append_impl(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, const std::vecto
     }
 }
 
+// 从 reader 取一个应答（跳过 ATTR；accept_push=false 时跳过 PUSH）。1=取到（*out 有效）/0=暂无
+int try_drain_reply(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, bool accept_push, pyl_value *out) {
+    redisContext *c = co->c;
+    for (;;) {
+        void *reply = NULL;
+        if (redisGetReplyFromReader(c, &reply) == REDIS_ERR)
+            fail_write_or_read(api, vm, co, "reading from");
+        if (!reply)
+            return 0;
+        int rtype = ((redisReply *)reply)->type;
+        if (rtype == REDIS_REPLY_ATTR) {
+            freeReplyObject(reply);
+            continue;
+        }
+        if (rtype == REDIS_REPLY_PUSH && !accept_push) {
+            freeReplyObject(reply);
+            continue;
+        }
+        struct ReplyGuard {
+            void *r;
+            ~ReplyGuard() {
+                if (r)
+                    freeReplyObject(r);
+            }
+        } guard{reply};
+        *out = redis_convert_reply(api, vm, (const redisReply *)reply, 0);
+        return 1;
+    }
+}
+
 // 读一个回复（跳过 ATTR；accept_push=false 时跳过 PUSH）；超时返回 PYL_NONE（连接保持可用）
 pyl_value read_impl(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, bool has_timeout, double timeout_val,
                     bool accept_push) {
@@ -210,49 +240,24 @@ pyl_value read_impl(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, bool has_time
         use_deadline = deadline >= 0;
     }
     for (;;) {
+        // 1) 先消费 reader 里已解析的答复（pipeline 批量回复可能已全部在缓冲中，
+        //    不得先 recv —— 连接已 EOF 时 recv 会报错而丢掉缓冲里的有效应答）
+        pyl_value out = PYL_NONE;
+        if (try_drain_reply(api, vm, co, accept_push, &out))
+            return out;
+        // 2) 非阻塞写缓冲：待发送命令先写出去
         if (nonblock && c->obuf && sdslen(c->obuf) > 0) {
             double rem = deadline < 0 ? -1 : deadline - now_sec();
             if (use_deadline && rem <= 0)
                 return PYL_NONE;
             flush_impl(api, vm, co, true, rem);
         }
-        if (!nonblock && use_deadline) {
-            double rem = deadline - now_sec();
-            if (rem <= 0)
-                raise_timeout(api, vm, co, "reading from");
-            int w = wait_ready(c->fd, false, rem);
-            if (w == 0)
-                raise_timeout(api, vm, co, "reading from");
-            if (w < 0)
-                redis_fail_exc(api, vm, "ConnectionError", "Error waiting for socket read readiness");
-        }
-        if (redisBufferRead(c) == REDIS_ERR)
-            fail_write_or_read(api, vm, co, nonblock ? "reading from" : "reading from");
-        for (;;) {
-            void *reply = NULL;
-            if (redisGetReplyFromReader(c, &reply) == REDIS_ERR)
-                fail_write_or_read(api, vm, co, "reading from");
-            if (!reply)
-                break;
-            int rtype = ((redisReply *)reply)->type;
-            if (rtype == REDIS_REPLY_ATTR) {
-                freeReplyObject(reply);
-                continue;
-            }
-            if (rtype == REDIS_REPLY_PUSH && !accept_push) {
-                freeReplyObject(reply);
-                continue;
-            }
-            struct ReplyGuard {
-                void *r;
-                ~ReplyGuard() {
-                    if (r)
-                        freeReplyObject(r);
-                }
-            } guard{reply};
-            return redis_convert_reply(api, vm, (const redisReply *)reply, 0);
-        }
+        // 3) 从 socket 读取更多字节
         if (nonblock) {
+            if (redisBufferRead(c) == REDIS_ERR)
+                fail_write_or_read(api, vm, co, "reading from");
+            if (try_drain_reply(api, vm, co, accept_push, &out))
+                return out;
             double rem = deadline < 0 ? -1 : deadline - now_sec();
             if (use_deadline && rem <= 0)
                 return PYL_NONE;
@@ -261,6 +266,19 @@ pyl_value read_impl(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, bool has_time
                 return PYL_NONE;
             if (w < 0)
                 redis_fail_exc(api, vm, "ConnectionError", "Error waiting for socket read readiness");
+        } else {
+            if (use_deadline) {
+                double rem = deadline - now_sec();
+                if (rem <= 0)
+                    raise_timeout(api, vm, co, "reading from");
+                int w = wait_ready(c->fd, false, rem);
+                if (w == 0)
+                    raise_timeout(api, vm, co, "reading from");
+                if (w < 0)
+                    redis_fail_exc(api, vm, "ConnectionError", "Error waiting for socket read readiness");
+            }
+            if (redisBufferRead(c) == REDIS_ERR)
+                fail_write_or_read(api, vm, co, "reading from");
         }
     }
 }

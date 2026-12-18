@@ -1,0 +1,294 @@
+# redis.pipeline — Pipeline（事务 MULTI/EXEC、非事务批处理、WATCH/UNWATCH）
+# ============================================================================
+# Pipeline(Redis)：继承全部命令 mixin；execute_command 重写为入队，
+# watch()/WATCH 后到 multi() 前的读取命令走立即执行（独占同一连接）。
+# ============================================================================
+from redis.client import (
+    Redis,
+    EMPTY_RESPONSE,
+    NEVER_DECODE,
+)
+from redis.exceptions import (
+    RedisError,
+    ResponseError,
+    ConnectionError,
+    WatchError,
+    ExecAbortError,
+)
+from redis._parsers.response_callbacks import (
+    CaseInsensitiveDict,
+    get_response_callbacks,
+    _get_response_callback,
+)
+from redis.utils import str_if_bytes
+
+UNWATCH_COMMANDS = {'UNWATCH', 'DISCARD', 'EXEC'}
+
+
+def _arg_text(x):
+    if isinstance(x, (bytes, bytearray)):
+        return bytes(x).decode('utf-8', 'replace')
+    return str(x)
+
+
+def command_text(command):
+    if isinstance(command, (list, tuple)):
+        return ' '.join(_arg_text(x) for x in command)
+    return _arg_text(command)
+
+
+class Pipeline(Redis):
+    def __init__(self, connection_pool, response_callbacks=None, transaction=True, shard_hint=None):
+        self.connection_pool = connection_pool
+        self.connection = None
+        if response_callbacks is not None:
+            if isinstance(response_callbacks, CaseInsensitiveDict):
+                self.response_callbacks = response_callbacks.copy()
+            else:
+                self.response_callbacks = CaseInsensitiveDict(response_callbacks)
+        else:
+            self.response_callbacks = CaseInsensitiveDict(
+                get_response_callbacks(None, True)
+            )
+        self.transaction = transaction
+        self.shard_hint = shard_hint
+        self.watching = False
+        self.command_stack = []
+        self.scripts = set()
+        self.explicit_transaction = False
+        self._single_connection_client = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.reset()
+
+    def __len__(self):
+        return len(self.command_stack)
+
+    def __bool__(self):
+        return True
+
+    def reset(self):
+        self.command_stack = []
+        self.scripts = set()
+        if self.watching and self.connection is not None and self.connection.is_connected:
+            try:
+                self.connection.send_command('UNWATCH')
+                self.connection.read_response()
+            except ConnectionError:
+                self.connection.disconnect()
+        self.watching = False
+        self.explicit_transaction = False
+        if self.connection is not None:
+            conn = self.connection
+            self.connection = None
+            self.connection_pool.release(conn)
+
+    def close(self):
+        self.reset()
+
+    def pipeline(self, transaction=True, shard_hint=None):
+        return Pipeline(self.connection_pool, self.response_callbacks, transaction, shard_hint)
+
+    def multi(self):
+        if self.explicit_transaction:
+            raise RedisError('Cannot issue nested calls to MULTI')
+        if self.command_stack:
+            raise RedisError('Commands without an initial WATCH have already been issued')
+        self.explicit_transaction = True
+
+    def watch(self, *names):
+        if self.explicit_transaction:
+            raise RedisError('Cannot issue a WATCH after a MULTI')
+        return self.execute_command('WATCH', *names)
+
+    def unwatch(self):
+        if not self.watching:
+            return True
+        return self.execute_command('UNWATCH')
+
+    def discard(self):
+        return self.execute_command('DISCARD')
+
+    def execute_command(self, *args, **options):
+        if (self.watching or args[0] == 'WATCH') and not self.explicit_transaction:
+            return self.immediate_execute_command(*args, **options)
+        return self.pipeline_execute_command(*args, **options)
+
+    def pipeline_execute_command(self, *args, **options):
+        self.command_stack.append((args, options))
+        return self
+
+    def immediate_execute_command(self, *args, **options):
+        if self.connection is None:
+            self.connection = self.connection_pool.get_connection(args[0])
+        conn = self.connection
+        try:
+            conn.send_command(*args)
+            return self.parse_response(conn, args[0], **options)
+        except Exception:
+            was_watching = self.watching
+            self.connection = None
+            self.connection_pool._discard(conn)
+            self.watching = False
+            if was_watching:
+                raise WatchError('A connection error occurred while watching one or more keys')
+            raise
+
+    def parse_response(self, connection, command_name, **options):
+        result = Redis.parse_response(self, connection, command_name, **options)
+        name = str_if_bytes(command_name).upper()
+        if name in UNWATCH_COMMANDS:
+            self.watching = False
+        elif name == 'WATCH':
+            self.watching = True
+        return result
+
+    def _apply_callbacks(self, response, commands, connection):
+        data = []
+        for r, cmd in zip(response, commands):
+            if not isinstance(r, Exception):
+                args, options = cmd
+                if 'keys' in options:
+                    options.pop('keys')
+                if EMPTY_RESPONSE in options:
+                    options.pop(EMPTY_RESPONSE)
+                command_name = args[0]
+                if connection._resp2_fallback:
+                    callback = _get_response_callback(
+                        self.response_callbacks, command_name, connection
+                    )
+                else:
+                    callback = self.response_callbacks.get(command_name)
+                if callback is not None:
+                    r = callback(r, **options)
+            data.append(r)
+        return data
+
+    def annotate_exception(self, exception, number, command):
+        cmd = command_text(command)
+        if len(cmd) > 100:
+            cmd = cmd[:97] + '...'
+        msg = 'Command # %d (%s) of pipeline caused error: %s' % (
+            number,
+            cmd,
+            exception.args[0] if exception.args else str(exception),
+        )
+        try:
+            rest = tuple(exception.args[1:]) if len(exception.args) > 1 else ()
+            exception.args = (msg,) + rest
+        except Exception:
+            pass
+
+    def raise_first_error(self, commands, response):
+        for i in range(len(response)):
+            r = response[i]
+            if isinstance(r, ResponseError):
+                self.annotate_exception(r, i + 1, commands[i][0])
+                raise r
+
+    def _execute_transaction(self, connection, commands, raise_on_error):
+        # 打包 MULTI + 命令 + EXEC 一次性发送
+        connection.append_command('MULTI')
+        for args, options in commands:
+            if EMPTY_RESPONSE not in options:
+                connection.append_command(*args)
+        connection.append_command('EXEC')
+        connection.flush_buffered()
+
+        errors = []
+        try:
+            self.parse_response(connection, '_')
+        except ResponseError as e:
+            errors.append((0, e))
+
+        n_sent = 0
+        for i in range(len(commands)):
+            args, options = commands[i]
+            if EMPTY_RESPONSE in options:
+                errors.append((i, options[EMPTY_RESPONSE]))
+            else:
+                n_sent += 1
+                try:
+                    self.parse_response(connection, '_')
+                except ResponseError as e:
+                    self.annotate_exception(e, i + 1, args)
+                    errors.append((i, e))
+
+        try:
+            response = self.parse_response(connection, '_')
+        except ExecAbortError:
+            self.watching = False
+            if errors:
+                raise errors[0][1]
+            raise
+
+        self.watching = False
+        if response is None:
+            raise WatchError('Watched variable changed.')
+
+        # 失败的命令可能没有包含在 EXEC 数组里（排队阶段即报错），按位置插入
+        for i, e in errors:
+            if i < len(response):
+                response.insert(i, e)
+            else:
+                response.append(e)
+
+        if len(response) != len(commands):
+            connection.disconnect()
+            raise ResponseError('Wrong number of response items from pipeline execution')
+
+        if raise_on_error:
+            self.raise_first_error(commands, response)
+        try:
+            return self._apply_callbacks(response, commands, connection)
+        except Exception:
+            self.connection = None
+            self.connection_pool._discard(connection)
+            raise
+
+    def _execute_pipeline(self, connection, commands, raise_on_error):
+        for args, options in commands:
+            if EMPTY_RESPONSE not in options:
+                connection.append_command(*args)
+        connection.flush_buffered()
+        responses = []
+        try:
+            for i in range(len(commands)):
+                args, options = commands[i]
+                try:
+                    responses.append(self.parse_response(connection, args[0], **options))
+                except ResponseError as e:
+                    responses.append(e)
+        except Exception:
+            # 回调抛错：剩余回复仍在 socket 上，丢弃连接避免协议错位
+            self.connection = None
+            self.connection_pool._discard(connection)
+            raise
+        if raise_on_error:
+            self.raise_first_error(commands, responses)
+        return responses
+
+    def execute(self, raise_on_error=True):
+        stack = self.command_stack
+        if not stack and not self.watching:
+            return []
+        if self.transaction or self.explicit_transaction:
+            execute = self._execute_transaction
+        else:
+            execute = self._execute_pipeline
+        conn = self.connection
+        if conn is None:
+            conn = self.connection_pool.get_connection()
+            self.connection = conn
+        try:
+            return execute(conn, stack, raise_on_error)
+        except Exception:
+            if self.connection is not None and not self.connection.is_connected:
+                self.connection_pool._discard(self.connection)
+                self.connection = None
+            raise
+        finally:
+            self.reset()
