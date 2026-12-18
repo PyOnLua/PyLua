@@ -1,0 +1,206 @@
+# redis.client — 同步 Redis 客户端（redis-py 兼容外形）
+# ============================================================================
+# P3 基础壳：连接池借用、参数编码发送、响应回调分发、from_url/from_pool/上下文。
+# 命令方法按 mixin 拆分在 redis.commands.*（client 继承其能力，见 __init__ 组装）。
+# ============================================================================
+from redis.connection import Connection, UnixDomainSocketConnection, SSLConnection
+from redis.pool import ConnectionPool
+from redis.exceptions import ResponseError, ConnectionError, TimeoutError, InvalidResponse
+from redis._parsers.response_callbacks import (
+    CaseInsensitiveDict,
+    get_response_callbacks,
+    _get_response_callback,
+)
+from redis.utils import parse_url
+
+EMPTY_RESPONSE = 'EMPTY_RESPONSE'
+NEVER_DECODE = 'NEVER_DECODE'
+
+
+class Redis:
+    def __init__(
+        self,
+        host='localhost',
+        port=6379,
+        db=0,
+        password=None,
+        socket_timeout=None,
+        socket_connect_timeout=None,
+        socket_keepalive=False,
+        socket_keepalive_options=None,
+        connection_pool=None,
+        unix_socket_path=None,
+        encoding='utf-8',
+        encoding_errors='strict',
+        decode_responses=False,
+        protocol=None,
+        legacy_responses=True,
+        client_name=None,
+        health_check_interval=0,
+        retry_on_timeout=False,
+        ssl=False,
+        ssl_ca_certs=None,
+        ssl_ca_path=None,
+        ssl_certfile=None,
+        ssl_keyfile=None,
+        ssl_cert_reqs='required',
+        ssl_check_hostname=True,
+        ssl_minimum_version=None,
+        ssl_ciphers=None,
+        server_hostname=None,
+        single_connection_client=False,
+        connection_class=None,
+        max_connections=None,
+        **kwargs
+    ):
+        self._single_connection_client = single_connection_client
+        self.connection = None
+        if connection_pool is None:
+            if connection_class is None:
+                connection_class = Connection
+            conn_kwargs = dict(kwargs)
+            conn_kwargs['host'] = host
+            conn_kwargs['port'] = port
+            conn_kwargs['db'] = db
+            conn_kwargs['password'] = password
+            conn_kwargs['socket_timeout'] = socket_timeout
+            conn_kwargs['socket_connect_timeout'] = socket_connect_timeout
+            conn_kwargs['socket_keepalive'] = socket_keepalive
+            conn_kwargs['socket_keepalive_options'] = socket_keepalive_options
+            conn_kwargs['unix_socket_path'] = unix_socket_path
+            conn_kwargs['encoding'] = encoding
+            conn_kwargs['encoding_errors'] = encoding_errors
+            conn_kwargs['decode_responses'] = decode_responses
+            conn_kwargs['protocol'] = protocol
+            conn_kwargs['legacy_responses'] = legacy_responses
+            conn_kwargs['client_name'] = client_name
+            conn_kwargs['health_check_interval'] = health_check_interval
+            conn_kwargs['retry_on_timeout'] = retry_on_timeout
+            conn_kwargs['ssl'] = ssl
+            conn_kwargs['ssl_ca_certs'] = ssl_ca_certs
+            conn_kwargs['ssl_ca_path'] = ssl_ca_path
+            conn_kwargs['ssl_certfile'] = ssl_certfile
+            conn_kwargs['ssl_keyfile'] = ssl_keyfile
+            conn_kwargs['ssl_cert_reqs'] = ssl_cert_reqs
+            conn_kwargs['ssl_check_hostname'] = ssl_check_hostname
+            conn_kwargs['ssl_minimum_version'] = ssl_minimum_version
+            conn_kwargs['ssl_ciphers'] = ssl_ciphers
+            conn_kwargs['server_hostname'] = server_hostname
+            self.connection_pool = ConnectionPool(
+                connection_class=connection_class,
+                max_connections=max_connections,
+                **conn_kwargs
+            )
+        else:
+            self.connection_pool = connection_pool
+        self.response_callbacks = CaseInsensitiveDict(
+            get_response_callbacks(protocol, legacy_responses)
+        )
+        self._protocol = protocol
+        self._legacy_responses = legacy_responses
+
+    def __repr__(self):
+        return '<%s %s>' % (self.__class__.__name__, repr(self.connection_pool))
+
+    # ---- 配置访问 ----
+
+    def get_encoder(self):
+        return self.connection_pool.get_encoder()
+
+    def get_connection_kwargs(self):
+        return dict(self.connection_pool.connection_kwargs)
+
+    def set_response_callback(self, command, callback):
+        '覆盖客户端私有响应回调表（不影响其他客户端/全局表）'
+        self.response_callbacks[command] = callback
+
+    def get_response_callbacks(self):
+        return self.response_callbacks
+
+    # ---- 执行 ----
+
+    def parse_response(self, connection, command_name, **options):
+        try:
+            never_decode = options.pop(NEVER_DECODE, False)
+            if never_decode:
+                response = connection.read_response(disable_decoding=True)
+            else:
+                response = connection.read_response()
+        except ResponseError:
+            if EMPTY_RESPONSE in options:
+                return options[EMPTY_RESPONSE]
+            raise
+        if EMPTY_RESPONSE in options:
+            options.pop(EMPTY_RESPONSE)
+        if 'keys' in options:
+            options.pop('keys')
+        if connection._resp2_fallback:
+            callback = _get_response_callback(
+                self.response_callbacks, command_name, connection
+            )
+        else:
+            callback = self.response_callbacks.get(command_name)
+        if callback is not None:
+            return callback(response, **options)
+        return response
+
+    def execute_command(self, *args, **options):
+        if not args:
+            raise ValueError('execute_command requires at least one argument')
+        conn = self.connection_pool.get_connection(args[0])
+        try:
+            conn.send_command(*args)
+            res = self.parse_response(conn, args[0], **options)
+        except ResponseError:
+            self.connection_pool.release(conn)
+            raise
+        except Exception:
+            self.connection_pool._discard(conn)
+            raise
+        self.connection_pool.release(conn)
+        return res
+
+    # ---- 构造/生命周期 ----
+
+    @classmethod
+    def from_pool(cls, connection_pool):
+        return cls(connection_pool=connection_pool)
+
+    @classmethod
+    def from_url(cls, url, **kwargs):
+        params = parse_url(url)
+        cc = params.get('connection_class')
+        if cc is not None:
+            params.pop('connection_class')
+        if 'path' in params:
+            path = params.pop('path')
+            params.setdefault('unix_socket_path', path)
+            if cc is None:
+                cc = UnixDomainSocketConnection
+        for k in kwargs:
+            if k == 'connection_class':
+                cc = kwargs[k]
+            else:
+                params[k] = kwargs[k]
+        if cc == 'UnixDomainSocketConnection' or cc == 'SSLConnection':
+            cc = UnixDomainSocketConnection if cc == 'UnixDomainSocketConnection' else SSLConnection
+        return cls(connection_class=cc, **params)
+
+    def close(self):
+        if self.connection is not None:
+            try:
+                self.connection.disconnect()
+            except Exception:
+                pass
+            self.connection = None
+        self.connection_pool.disconnect()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+StrictRedis = Redis

@@ -1,0 +1,359 @@
+# redis.connection — 脚本层 Connection（包装原生 _redis.NativeConnection）
+# ============================================================================
+# 负责：连接参数、HELLO/AUTH/SELECT/CLIENT SETNAME 握手与 RESP2 回退、
+# 编码/解码、ErrorReply → 异常映射、超时/传输错误断连。
+# ============================================================================
+import time
+import _redis as _native
+
+from redis.exceptions import (
+    ConnectionError,
+    TimeoutError,
+    ResponseError,
+    AuthenticationError,
+    AuthenticationWrongNumberOfArgsError,
+    parse_error,
+)
+from redis._parsers.encoders import Encoder
+
+DEFAULT_RESP_VERSION = 3
+
+
+def _error_text(rep):
+    m = _native.error_message(rep)
+    if m is None:
+        return ''
+    if isinstance(m, (bytes, bytearray)):
+        return bytes(m).decode('utf-8', 'replace')
+    return str(m)
+
+
+class AbstractConnection:
+    pass
+
+
+class Connection(AbstractConnection):
+    def __init__(
+        self,
+        host='localhost',
+        port=6379,
+        socket_timeout=None,
+        socket_connect_timeout=None,
+        socket_keepalive=False,
+        socket_keepalive_options=None,
+        connection_pool=None,
+        unix_socket_path=None,
+        encoding='utf-8',
+        encoding_errors='strict',
+        decode_responses=False,
+        protocol=None,
+        legacy_responses=True,
+        client_name=None,
+        db=0,
+        password=None,
+        username=None,
+        retry_on_timeout=False,
+        health_check_interval=0,
+        ssl=False,
+        ssl_ca_certs=None,
+        ssl_ca_path=None,
+        ssl_certfile=None,
+        ssl_keyfile=None,
+        ssl_cert_reqs='required',
+        ssl_check_hostname=True,
+        ssl_minimum_version=None,
+        ssl_ciphers=None,
+        server_hostname=None,
+        mode='blocking',
+        **kwargs
+    ):
+        self.host = host
+        self.port = port
+        self.db = db
+        self.username = username
+        self.password = password
+        self.unix_socket_path = unix_socket_path
+        self.encoding = encoding
+        self.encoding_errors = encoding_errors
+        self.decode_responses = decode_responses
+        self.socket_timeout = socket_timeout
+        self.socket_connect_timeout = socket_connect_timeout
+        self.socket_keepalive = socket_keepalive
+        self.socket_keepalive_options = socket_keepalive_options
+        self.connection_pool = connection_pool
+        self.retry_on_timeout = retry_on_timeout
+        self.health_check_interval = health_check_interval
+        self.client_name = client_name
+        self.legacy_responses = legacy_responses
+        self.ssl = ssl
+        self.ssl_ca_certs = ssl_ca_certs
+        self.ssl_ca_path = ssl_ca_path
+        self.ssl_certfile = ssl_certfile
+        self.ssl_keyfile = ssl_keyfile
+        self.ssl_cert_reqs = ssl_cert_reqs
+        self.ssl_check_hostname = ssl_check_hostname
+        self.ssl_minimum_version = ssl_minimum_version
+        self.ssl_ciphers = ssl_ciphers
+        self.server_hostname = server_hostname
+        self._mode = mode
+        self.extra_kwargs = kwargs
+
+        self._user_protocol = protocol
+        self.protocol = protocol if protocol is not None else DEFAULT_RESP_VERSION
+        self._resp2_fallback = False
+        self._native = None
+        self._health_check_time = 0
+        self.handshake_metadata = None
+        self.encoder = Encoder(encoding, encoding_errors, decode_responses)
+
+    # ---- 状态 ----
+
+    @property
+    def is_connected(self):
+        return self._native is not None and self._native.is_connected()
+
+    def __repr__(self):
+        return '<Connection host=%s port=%s db=%s>' % (self.host, self.port, self.db)
+
+    # ---- 连接/握手 ----
+
+    def connect(self):
+        if self.is_connected:
+            return
+        proto = self._user_protocol
+        if proto is not None and proto not in (2, 3):
+            raise ConnectionError('protocol must be either 2 or 3')
+        self.protocol = proto if proto is not None else DEFAULT_RESP_VERSION
+        self._resp2_fallback = False
+        if self.ssl:
+            raise ConnectionError('redis TLS connection is not implemented yet')
+        self._native = _native.connect(
+            host=self.host,
+            port=self.port,
+            unix_socket=self.unix_socket_path,
+            connect_timeout=self.socket_connect_timeout,
+            socket_timeout=self.socket_timeout,
+            keepalive=self.socket_keepalive,
+            mode=self._mode,
+        )
+        try:
+            self._handshake()
+            self._health_check_time = time.time()
+        except Exception:
+            self.disconnect()
+            raise
+
+    def _raw_command(self, *args):
+        argv = [self.encoder.encode(a) for a in args]
+        raw = self._native.command(argv)
+        if _native.is_error_reply(raw):
+            raise parse_error(_error_text(raw))
+        return self._convert_value(raw, False)
+
+    def _handshake(self):
+        if self.protocol >= 3:
+            args = ['HELLO', 3]
+            if self.password is not None:
+                user = self.username if self.username else 'default'
+                args.extend(['AUTH', user, self.password])
+            try:
+                reply = self._raw_command(*args)
+                self.handshake_metadata = reply
+            except ResponseError as e:
+                low = str(e).lower()
+                while low.startswith('err '):
+                    low = low[4:]
+                can_fallback = (
+                    self._user_protocol is None
+                    and ('unknown command' in low or 'noproto' in low)
+                )
+                if can_fallback:
+                    self.protocol = 2
+                    self._resp2_fallback = True
+                else:
+                    raise
+            if self.protocol >= 3:
+                if self.db != 0:
+                    self._raw_command('SELECT', self.db)
+                if self.client_name:
+                    self._raw_command('CLIENT', 'SETNAME', self.client_name)
+                return
+        # RESP2 路径（显式 protocol=2 或 RESP3 回退）
+        self._auth_resp2()
+        if self.db != 0:
+            self._raw_command('SELECT', self.db)
+        if self.client_name:
+            self._raw_command('CLIENT', 'SETNAME', self.client_name)
+
+    def _auth_resp2(self):
+        if self.password is None:
+            return
+        if self.username:
+            need_single = False
+            try:
+                self._raw_command('AUTH', self.username, self.password)
+            except ResponseError as e:
+                if isinstance(e, AuthenticationWrongNumberOfArgsError) or (
+                    'wrong number of arguments' in str(e).lower()
+                ):
+                    need_single = True
+                else:
+                    raise
+            if not need_single:
+                return
+        self._raw_command('AUTH', self.password)
+
+    def disconnect(self):
+        if self._native is not None:
+            try:
+                self._native.close()
+            except Exception:
+                pass
+            self._native = None
+        self._health_check_time = 0
+
+    def close(self):
+        self.disconnect()
+
+    def reset(self):
+        self.disconnect()
+        self.connect()
+
+    def __enter__(self):
+        self.connect()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.disconnect()
+        return False
+
+    # ---- 编解码与回复转换 ----
+
+    def _convert_value(self, v, disable_decoding):
+        if _native.is_error_reply(v):
+            return parse_error(_error_text(v))
+        if _native.is_bignum(v):
+            return int(_native.bignum_value(v))
+        if isinstance(v, (bytes, bytearray)):
+            if self.decode_responses and not disable_decoding:
+                return bytes(v).decode(self.encoding, self.encoding_errors)
+            return bytes(v)
+        if isinstance(v, list):
+            return [self._convert_value(x, disable_decoding) for x in v]
+        if isinstance(v, tuple):
+            return tuple(self._convert_value(x, disable_decoding) for x in v)
+        if isinstance(v, dict):
+            out = {}
+            for k in v:
+                out[self._convert_value(k, disable_decoding)] = self._convert_value(
+                    v[k], disable_decoding
+                )
+            return out
+        return v
+
+    # ---- 命令收发 ----
+
+    def encode_command(self, *args):
+        return [self.encoder.encode(a) for a in args]
+
+    def send_command(self, *args, **options):
+        if self._native is None:
+            raise ConnectionError('Connection is closed')
+        argv = self.encode_command(*args)
+        try:
+            self._native.append(argv)
+            self._native.flush()
+        except Exception:
+            self.disconnect()
+            raise
+
+    def append_command(self, *args):
+        '只写入原生 obuf（Pipeline 批量打包用，不 flush）'
+        if self._native is None:
+            raise ConnectionError('Connection is closed')
+        argv = self.encode_command(*args)
+        try:
+            self._native.append(argv)
+        except Exception:
+            self.disconnect()
+            raise
+
+    def flush_buffered(self, timeout=None):
+        if self._native is None:
+            raise ConnectionError('Connection is closed')
+        try:
+            if timeout is None:
+                self._native.flush()
+            else:
+                self._native.flush(timeout=timeout)
+        except Exception:
+            self.disconnect()
+            raise
+
+    def read_response(
+        self,
+        disable_decoding=False,
+        timeout=None,
+        disconnect_on_error=True,
+        push_request=False,
+    ):
+        if self._native is None:
+            raise ConnectionError('Connection is closed')
+        try:
+            if timeout is None:
+                raw = self._native.read_reply(accept_push=bool(push_request))
+            else:
+                raw = self._native.read_reply(
+                    timeout=timeout, accept_push=bool(push_request)
+                )
+        except Exception:
+            if disconnect_on_error:
+                self.disconnect()
+            raise
+        if _native.is_error_reply(raw):
+            exc = parse_error(_error_text(raw))
+            if disconnect_on_error and isinstance(exc, ConnectionError):
+                self.disconnect()
+            raise exc
+        return self._convert_value(raw, disable_decoding)
+
+    def can_read(self, timeout=0):
+        'V1 保守实现：无 peek 原语，返回 False（不影响常规命令/PubSub 读取）'
+        return False
+
+    def health_check(self, timeout=None):
+        if not self.health_check_interval:
+            return
+        now = time.time()
+        if now - self._health_check_time < self.health_check_interval:
+            return
+        try:
+            self.send_command('PING')
+            self.read_response()
+            self._health_check_time = now
+        except Exception:
+            self.disconnect()
+            raise
+
+    def repr_pieces(self):
+        pieces = [
+            ('host', self.host),
+            ('port', self.port),
+            ('db', self.db),
+        ]
+        if self.client_name:
+            pieces.append(('client_name', self.client_name))
+        return pieces
+
+
+class UnixDomainSocketConnection(Connection):
+    def __init__(self, path='', **kwargs):
+        if path:
+            kwargs['unix_socket_path'] = path
+        Connection.__init__(self, **kwargs)
+
+
+class SSLConnection(Connection):
+    def __init__(self, **kwargs):
+        kwargs['ssl'] = True
+        Connection.__init__(self, **kwargs)

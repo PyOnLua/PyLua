@@ -1,0 +1,57 @@
+# redis._parsers.encoders — 命令参数编码与响应解码（对齐 redis-py Encoder）
+from redis.exceptions import DataError
+
+
+class Encoder:
+    'Encode strings to bytes-like and decode bytes-like to strings'
+
+    def __init__(self, encoding='utf-8', encoding_errors='strict', decode_responses=False):
+        self.encoding = encoding
+        self.encoding_errors = encoding_errors
+        self.decode_responses = decode_responses
+
+    def encode(self, value):
+        'Return a bytes-like representation of the value'
+        if isinstance(value, bytes):
+            return value
+        if isinstance(value, (bytearray, memoryview)):
+            # 原生层只接受 bytes/bytearray；统一成 bytes 保持二进制语义
+            return bytes(value)
+        if isinstance(value, bool):
+            # bool 是 int 子类，必须先拦（redis-py 显式抛 DataError）
+            raise DataError(
+                "Invalid input of type: 'bool'. Convert to a bytes, string, int or float first."
+            )
+        if isinstance(value, (int, float)):
+            value = repr(value).encode()
+        elif not isinstance(value, str):
+            typename = type(value).__name__
+            raise DataError(
+                "Invalid input of type: '%s'. Convert to a bytes, string, int or float first."
+                % typename
+            )
+        if isinstance(value, str):
+            value = value.encode(self.encoding, self.encoding_errors)
+        return value
+
+    def decode(self, value, force=False):
+        'Return a unicode string from the bytes-like representation'
+        if self.decode_responses or force:
+            if isinstance(value, memoryview):
+                value = value.tobytes()
+            if isinstance(value, (bytes, bytearray)):
+                value = value.decode(self.encoding, self.encoding_errors)
+        return value
+
+
+def decode_recursive(enc, value):
+    '递归解码响应树里的 bytes（dict 键值/list 元素；int/float/bool/None 不动）'
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return enc.decode(value, force=True)
+    if isinstance(value, list):
+        return [decode_recursive(enc, x) for x in value]
+    if isinstance(value, tuple):
+        return tuple(decode_recursive(enc, x) for x in value)
+    if isinstance(value, dict):
+        return {decode_recursive(enc, k): decode_recursive(enc, v) for k, v in value.items()}
+    return value

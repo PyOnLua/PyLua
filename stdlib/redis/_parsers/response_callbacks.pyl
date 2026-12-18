@@ -1,0 +1,114 @@
+# redis._parsers.response_callbacks — 六表响应回调模型（对齐 redis-py 8.2.1）
+# ============================================================================
+# 表结构：
+#   _RedisCallbacks                 协议无关公共表
+#   _RedisCallbacksRESP2            RESP2 专属覆盖
+#   _RedisCallbacksRESP3            RESP3 专属覆盖
+#   _RedisCallbacksRESP2Unified     legacy_responses=False 的 RESP2 表
+#   _RedisCallbacksRESP3Unified     legacy_responses=False 的 RESP3 表
+#   _RedisCallbacksRESP3toRESP2Legacy  默认（protocol=None）legacy 模式表
+# 选择规则见 get_response_callbacks / _get_response_callback。
+# ============================================================================
+from redis.utils import str_if_bytes
+
+
+class CaseInsensitiveDict:
+    '不区分大小写的命令名映射（key 统一大写 str）'
+
+    def __init__(self, data=None):
+        self._d = {}
+        if data:
+            for k in data:
+                self[k] = data[k]
+
+    @staticmethod
+    def _norm(key):
+        if isinstance(key, (bytes, bytearray)):
+            key = bytes(key).decode('utf-8', 'replace')
+        return str(key).upper()
+
+    def __getitem__(self, key):
+        return self._d[self._norm(key)]
+
+    def __setitem__(self, key, value):
+        self._d[self._norm(key)] = value
+
+    def __contains__(self, key):
+        return self._norm(key) in self._d
+
+    def __iter__(self):
+        return iter(self._d)
+
+    def __len__(self):
+        return len(self._d)
+
+    def get(self, key, default=None):
+        return self._d.get(self._norm(key), default)
+
+    def pop(self, key, default=None):
+        return self._d.pop(self._norm(key), default)
+
+    def update(self, other):
+        if isinstance(other, CaseInsensitiveDict):
+            for k in other._d:
+                self._d[k] = other._d[k]
+        else:
+            for k in other:
+                self[k] = other[k]
+
+    def copy(self):
+        return CaseInsensitiveDict(self._d)
+
+    def keys(self):
+        return self._d.keys()
+
+
+# ---- 六张回调表 ----
+_RedisCallbacks = {}
+_RedisCallbacksRESP2 = {}
+_RedisCallbacksRESP3 = {}
+_RedisCallbacksRESP2Unified = {}
+_RedisCallbacksRESP3Unified = {}
+_RedisCallbacksRESP3toRESP2Legacy = {}
+
+
+def get_response_callbacks(user_protocol, legacy_responses):
+    '返回给定 (user_protocol, legacy_responses) 组合的合并回调表'
+    callbacks = dict(_RedisCallbacks)
+    if legacy_responses:
+        if user_protocol is None:
+            callbacks.update(_RedisCallbacksRESP3toRESP2Legacy)
+        elif user_protocol in (3, '3'):
+            callbacks.update(_RedisCallbacksRESP3)
+        else:
+            callbacks.update(_RedisCallbacksRESP2)
+    else:
+        if user_protocol is None or user_protocol in (3, '3'):
+            callbacks.update(_RedisCallbacksRESP3Unified)
+        else:
+            callbacks.update(_RedisCallbacksRESP2Unified)
+    return callbacks
+
+
+def _get_response_callback(callbacks, command, connection):
+    '自动 RESP2 回退连接选择 RESP2 对应回调（不改共享映射）'
+    if not getattr(connection, '_resp2_fallback', False):
+        return callbacks.get(command)
+    normalized = str_if_bytes(command).upper()
+    callback = callbacks.get(normalized)
+    if command != normalized:
+        callback = callbacks.get(command, callback)
+    if connection.legacy_responses:
+        resp3_callbacks = _RedisCallbacksRESP3toRESP2Legacy
+        resp2_callbacks = _RedisCallbacksRESP2
+    else:
+        resp3_callbacks = _RedisCallbacksRESP3Unified
+        resp2_callbacks = _RedisCallbacksRESP2Unified
+    default_callback = resp3_callbacks.get(
+        normalized, _RedisCallbacks.get(normalized)
+    )
+    if callback is default_callback:
+        return resp2_callbacks.get(
+            normalized, _RedisCallbacks.get(normalized)
+        )
+    return callback

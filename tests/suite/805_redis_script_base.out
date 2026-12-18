@@ -1,0 +1,9 @@
+805 resp3 handshake ok
+805 resp2 fallback ok
+805 explicit resp3 no-fallback ok
+805 auth arg fallback ok
+805 decode recursive ok
+805 exceptions+encoder ok
+805 client execute_command ok
+805 parse_url ok
+805 done

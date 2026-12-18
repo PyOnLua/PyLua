@@ -1,0 +1,103 @@
+# redis.utils — redis-py 兼容工具函数（parse_url/str_if_bytes 等）
+from urllib.parse import urlparse, parse_qs, unquote
+
+
+def str_if_bytes(value):
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode('utf-8', 'replace')
+    return value
+
+
+def safe_str(value):
+    return str(str_if_bytes(value))
+
+
+def to_bool(value):
+    if isinstance(value, bool):
+        return value
+    s = str(value).lower()
+    if s in ('1', 'true', 'yes'):
+        return True
+    if s in ('0', 'false', 'no'):
+        return False
+    raise ValueError('invalid boolean value: %r' % (value,))
+
+
+URL_QUERY_ARGUMENT_PARSERS = {
+    'db': int,
+    'socket_timeout': float,
+    'socket_connect_timeout': float,
+    'socket_read_size': int,
+    'socket_keepalive': to_bool,
+    'retry_on_timeout': to_bool,
+    'max_connections': int,
+    'health_check_interval': int,
+    'ssl_check_hostname': to_bool,
+    'ssl_validate_ocsp': to_bool,
+    'ssl_validate_ocsp_stapled': to_bool,
+    'ssl_min_version': int,
+    'timeout': float,
+    'protocol': int,
+    'legacy_responses': to_bool,
+}
+
+
+def parse_url(url):
+    '解析 redis:// rediss:// unix:// URL → kwargs dict（对齐 redis-py parse_url）'
+    if not isinstance(url, str):
+        raise ValueError('Redis URL must be a string')
+    low = url.lower()
+    if not (low.startswith('redis://') or low.startswith('rediss://') or low.startswith('unix://')):
+        raise ValueError(
+            'Redis URL must specify one of the following schemes (redis://, rediss://, unix://)'
+        )
+    u = urlparse(url)
+    kwargs = {}
+    qs = parse_qs(u.query)
+    for name in qs:
+        vals = qs[name]
+        if vals:
+            value = vals[0]
+            parser = URL_QUERY_ARGUMENT_PARSERS.get(name)
+            if parser is not None:
+                try:
+                    kwargs[name] = parser(value)
+                except (TypeError, ValueError):
+                    raise ValueError("Invalid value for '%s' in connection URL." % name)
+            else:
+                kwargs[name] = value
+    if u.username:
+        kwargs['username'] = unquote(u.username)
+    if u.password:
+        kwargs['password'] = unquote(u.password)
+    scheme = u.scheme.lower()
+    if scheme == 'unix':
+        if u.path:
+            kwargs['path'] = unquote(u.path)
+        kwargs['connection_class'] = 'UnixDomainSocketConnection'
+    else:
+        if u.hostname:
+            kwargs['host'] = unquote(u.hostname)
+        if u.port is not None:
+            kwargs['port'] = int(u.port)
+        if u.path and 'db' not in kwargs:
+            try:
+                kwargs['db'] = int(unquote(u.path).replace('/', ''))
+            except ValueError:
+                pass
+        if scheme == 'rediss':
+            kwargs['connection_class'] = 'SSLConnection'
+    return kwargs
+
+
+def from_url(url, **kwargs):
+    from redis.client import Redis
+
+    return Redis.from_url(url, **kwargs)
+
+
+def dict_merge(*dicts):
+    merged = {}
+    for d in dicts:
+        merged.update(d)
+    return merged

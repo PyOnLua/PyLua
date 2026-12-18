@@ -1,0 +1,184 @@
+# 805 — P3 脚本基础层：异常/编码/握手/回退/解码/客户端壳（离线 fake server）
+import threads
+import redis
+import redis.exceptions as rexc
+from redis._parsers.encoders import Encoder, decode_recursive
+
+# ---- A) 默认 protocol=None → RESP3 HELLO 3 AUTH + SELECT + CLIENT SETNAME ----
+plan_a = [
+    {'reply': b'%2\r\n$6\r\nserver\r\n$5\r\nredis\r\n$7\r\nversion\r\n$5\r\n7.0.0\r\n'},
+    {'reply': b'+OK\r\n'},
+    {'reply': b'+OK\r\n'},
+    {'reply': b'$5\r\nhello\r\n'},
+]
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan_a,), channels=[ch])
+port = threads.recv(ch)
+c = redis.Connection(host='127.0.0.1', port=port, password='secret', db=2, client_name='c1')
+c.connect()
+assert c.protocol == 3 and c._resp2_fallback is False, (c.protocol, c._resp2_fallback)
+assert c.handshake_metadata[b'server'] == b'redis', c.handshake_metadata
+c.send_command('GET', 'k')
+assert c.read_response() == b'hello'
+c.disconnect()
+recs = threads.join(t)
+assert recs[0] == [b'HELLO', b'3', b'AUTH', b'default', b'secret'], recs[0]
+assert recs[1] == [b'SELECT', b'2'], recs[1]
+assert recs[2] == [b'CLIENT', b'SETNAME', b'c1'], recs[2]
+assert recs[3] == [b'GET', b'k'], recs[3]
+print('805 resp3 handshake ok')
+
+# ---- B) HELLO 不支持 → 未显式指定协议时自动降级 RESP2 + 旧 AUTH 1 参回退 ----
+plan_b = [
+    {'reply': b"-ERR unknown command 'HELLO'\r\n"},
+    {'reply': b"-ERR wrong number of arguments for 'auth' command\r\n"},
+    {'reply': b'+OK\r\n'},
+    {'reply': b'+OK\r\n'},
+    {'reply': b'+PONG\r\n'},
+]
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan_b,), channels=[ch])
+port = threads.recv(ch)
+c = redis.Connection(host='127.0.0.1', port=port, username='u', password='p', db=3)
+c.connect()
+assert c.protocol == 2 and c._resp2_fallback is True, (c.protocol, c._resp2_fallback)
+c.send_command('PING')
+assert c.read_response() == b'PONG'
+c.disconnect()
+recs = threads.join(t)
+assert recs[0] == [b'HELLO', b'3', b'AUTH', b'u', b'p'], recs[0]
+assert recs[1] == [b'AUTH', b'u', b'p'], recs[1]
+assert recs[2] == [b'AUTH', b'p'], recs[2]
+assert recs[3] == [b'SELECT', b'3'], recs[3]
+print('805 resp2 fallback ok')
+
+# ---- C) 显式 protocol=3 时 HELLO 失败不降级 ----
+plan_c = [{'reply': b"-ERR unknown command 'HELLO'\r\n"}]
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan_c,), channels=[ch])
+port = threads.recv(ch)
+c = redis.Connection(host='127.0.0.1', port=port, protocol=3)
+try:
+    c.connect()
+    raise AssertionError('expected HELLO failure')
+except redis.ResponseError as e:
+    assert 'unknown command' in str(e).lower(), str(e)
+assert c.is_connected is False
+threads.join(t)
+print('805 explicit resp3 no-fallback ok')
+
+# ---- D) protocol=2 + username 的 AUTH 参数个数回退 ----
+plan_d = [
+    {'reply': b"-ERR wrong number of arguments for 'auth' command\r\n"},
+    {'reply': b'+OK\r\n'},
+]
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan_d,), channels=[ch])
+port = threads.recv(ch)
+c = redis.Connection(host='127.0.0.1', port=port, protocol=2, username='u', password='p')
+c.connect()
+c.disconnect()
+recs = threads.join(t)
+assert recs[0] == [b'AUTH', b'u', b'p'], recs[0]
+assert recs[1] == [b'AUTH', b'p'], recs[1]
+print('805 auth arg fallback ok')
+
+# ---- E) decode_responses 递归解码 + encoding_errors ----
+plan_e = [
+    {'reply': b'%1\r\n$1\r\nk\r\n*2\r\n$2\r\nhi\r\n$3\r\n\xff\xfeA\r\n'},
+]
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan_e,), channels=[ch])
+port = threads.recv(ch)
+c = redis.Connection(
+    host='127.0.0.1', port=port, protocol=2,
+    decode_responses=True, encoding='utf-8', encoding_errors='replace',
+)
+c.connect()
+c.send_command('GET', 'x')
+v = c.read_response()
+assert v == {'k': ['hi', '\ufffd\ufffdA']}, v
+c.disconnect()
+threads.join(t)
+print('805 decode recursive ok')
+
+# ---- F) 异常层次 / parse_error / Encoder ----
+assert issubclass(redis.TimeoutError, redis.ConnectionError) is False
+assert issubclass(redis.AuthenticationError, redis.ConnectionError) is True
+assert issubclass(redis.BusyLoadingError, redis.ConnectionError) is True
+assert issubclass(redis.AuthenticationWrongNumberOfArgsError, redis.ResponseError) is True
+assert issubclass(redis.MaxConnectionsError, redis.ConnectionError) is True
+assert issubclass(rexc.LockError, ValueError) is True
+assert issubclass(rexc.LockNotOwnedError, rexc.LockError) is True
+
+e = rexc.parse_error('NOAUTH Authentication required.')
+assert isinstance(e, redis.AuthenticationError) and e.status_code == 'NOAUTH', (type(e), e.status_code)
+assert str(e) == 'Authentication required.', str(e)
+e = rexc.parse_error('LOADING Redis is loading the dataset in memory')
+assert isinstance(e, redis.BusyLoadingError) and e.status_code == 'LOADING'
+e = rexc.parse_error('WRONGTYPE Operation against a key holding the wrong kind of value')
+assert isinstance(e, redis.ResponseError) and not isinstance(e, redis.ConnectionError)
+assert e.status_code == 'WRONGTYPE'
+assert str(e) == 'WRONGTYPE Operation against a key holding the wrong kind of value'
+e = rexc.parse_error('ERR max number of clients reached')
+assert isinstance(e, redis.MaxClientsReachedError) and e.status_code == 'ERR'
+assert str(e) == 'max number of clients reached', str(e)
+e = rexc.parse_error('ERR invalid password')
+assert isinstance(e, redis.AuthenticationError) and e.status_code == 'ERR'
+e = rexc.parse_error('ERR some weird error')
+assert type(e) is redis.ResponseError and e.status_code == 'ERR' and str(e) == 'some weird error'
+e = rexc.parse_error('Syntax error at offset 3')
+assert type(e) is redis.ResponseError and e.status_code is None
+assert rexc.parse_error(b'OOM out of memory') .__class__ is redis.OutOfMemoryError
+
+enc = Encoder()
+assert enc.encode(b'a\x00b') == b'a\x00b'
+assert enc.encode('h\xe9') == b'h\xc3\xa9'
+assert enc.encode(5) == b'5'
+assert enc.encode(2.5) == b'2.5'
+assert enc.encode(bytearray(b'ab')) == b'ab'
+assert enc.encode(memoryview(b'cd')) == b'cd'
+enc_latin = Encoder('latin-1')
+assert enc_latin.encode('\xe9') == b'\xe9'
+assert enc_latin.decode(b'\xe9', force=True) == '\xe9'
+for bad in (True, False, {'a': 1}, [1], None):
+    try:
+        enc.encode(bad)
+        raise AssertionError('Encoder accepted bad input')
+    except redis.DataError:
+        pass
+print('805 exceptions+encoder ok')
+
+# ---- G) Redis 客户端 execute_command（协议2 + decode_responses） ----
+plan_g = [
+    {'reply': b'+PONG\r\n'},
+    {'reply': b'$1\r\nv\r\n'},
+    {'reply': b':7\r\n'},
+]
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan_g,), channels=[ch])
+port = threads.recv(ch)
+r = redis.Redis(host='127.0.0.1', port=port, protocol=2, decode_responses=True)
+assert r.execute_command('PING') == 'PONG'
+assert r.execute_command('GET', 'k') == 'v'
+assert r.execute_command('INCR', 'x') == 7
+r.close()
+recs = threads.join(t)
+assert recs == [[b'PING'], [b'GET', b'k'], [b'INCR', b'x']], recs
+print('805 client execute_command ok')
+
+# ---- H) parse_url / from_url ----
+u = redis.utils.parse_url('redis://u:p@127.0.0.1:6380/2?protocol=2&socket_timeout=1.5&decode_responses=true')
+assert u['username'] == 'u' and u['password'] == 'p' and u['host'] == '127.0.0.1'
+assert u['port'] == 6380 and u['db'] == 2 and u['protocol'] == 2
+assert u['socket_timeout'] == 1.5 and u['decode_responses'] == 'true'
+u2 = redis.utils.parse_url('unix:///tmp/redis.sock?db=1')
+assert u2['path'] == '/tmp/redis.sock' and u2['db'] == 1
+assert u2['connection_class'] == 'UnixDomainSocketConnection'
+r2 = redis.Redis.from_url('redis://127.0.0.1:6399/4?protocol=2')
+kw = r2.get_connection_kwargs()
+assert kw['host'] == '127.0.0.1' and kw['port'] == 6399 and kw['db'] == 4 and kw['protocol'] == 2
+r2.close()
+print('805 parse_url ok')
+
+print('805 done')

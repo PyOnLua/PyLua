@@ -1,0 +1,50 @@
+# redis — PyOnLua 版 redis-py 8.2.1 兼容客户端（stdlib/redis + 原生 _redis.pil）
+# ============================================================================
+# 导入顺序契约：必须先 import redis.exceptions，再加载连接模块（原生层错误通道
+# 通过 api->raise_exception(vm, "redis.exceptions", cls, msg) 指向该模块）。
+# ============================================================================
+import redis.exceptions as exceptions
+from redis.exceptions import (
+    AuthenticationError,
+    AuthenticationWrongNumberOfArgsError,
+    BusyLoadingError,
+    ChildDeadlockedError,
+    ConnectionError,
+    CrossSlotTransactionError,
+    DataError,
+    InvalidPipelineStack,
+    InvalidResponse,
+    MaxClientsReachedError,
+    MaxConnectionsError,
+    OutOfMemoryError,
+    PubSubError,
+    ReadOnlyError,
+    RedisClusterException,
+    RedisError,
+    ResponseError,
+    TimeoutError,
+    WatchError,
+)
+from redis.connection import (
+    Connection,
+    SSLConnection,
+    UnixDomainSocketConnection,
+)
+from redis.pool import ConnectionPool, BlockingConnectionPool
+from redis.client import Redis, StrictRedis
+from redis.utils import from_url as _utils_from_url
+
+
+def int_or_str(value):
+    try:
+        return int(value)
+    except ValueError:
+        return value
+
+
+__version__ = '8.2.1'
+VERSION = tuple(map(int_or_str, __version__.split('.')))
+
+
+def from_url(url, **kwargs):
+    return _utils_from_url(url, **kwargs)

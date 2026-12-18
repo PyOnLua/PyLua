@@ -1,0 +1,261 @@
+# redis.exceptions — redis-py 8.2.1 兼容异常类层次 + 服务端错误解析
+# ============================================================================
+# 类层次与 redis-py 8.2.1 redis/exceptions.py 对齐（Cluster 类也定义，保证
+# import/捕获兼容）。parse_error() 对齐 _parsers/base.py BaseParser.parse_error。
+# ============================================================================
+from enum import Enum
+
+
+class ExceptionType(Enum):
+    NETWORK = 'network'
+    TLS = 'tls'
+    AUTH = 'auth'
+    SERVER = 'server'
+
+
+class RedisError(Exception):
+    def __init__(self, *args, status_code=None):
+        super().__init__(*args)
+        self.error_type = ExceptionType.SERVER
+        self.status_code = status_code
+
+    def __repr__(self):
+        return '%s:%s' % (self.error_type.value, self.__class__.__name__)
+
+
+class ConnectionError(RedisError):
+    def __init__(self, *args, status_code=None):
+        super().__init__(*args, status_code=status_code)
+        self.error_type = ExceptionType.NETWORK
+
+
+class TimeoutError(RedisError):
+    def __init__(self, *args, status_code=None):
+        super().__init__(*args, status_code=status_code)
+        self.error_type = ExceptionType.NETWORK
+
+
+class AuthenticationError(ConnectionError):
+    def __init__(self, *args, status_code=None):
+        super().__init__(*args, status_code=status_code)
+        self.error_type = ExceptionType.AUTH
+
+
+class AuthorizationError(ConnectionError):
+    def __init__(self, *args, status_code=None):
+        super().__init__(*args, status_code=status_code)
+        self.error_type = ExceptionType.AUTH
+
+
+class BusyLoadingError(ConnectionError):
+    def __init__(self, *args, status_code=None):
+        super().__init__(*args, status_code=status_code)
+        self.error_type = ExceptionType.NETWORK
+
+
+class MaxConnectionsError(ConnectionError):
+    pass
+
+
+class MaxClientsReachedError(ConnectionError):
+    pass
+
+
+class ExternalAuthProviderError(ConnectionError):
+    pass
+
+
+class InvalidResponse(RedisError):
+    pass
+
+
+class ResponseError(RedisError):
+    pass
+
+
+class DataError(RedisError):
+    pass
+
+
+class PubSubError(RedisError):
+    pass
+
+
+class WatchError(RedisError):
+    pass
+
+
+class NoScriptError(ResponseError):
+    pass
+
+
+class OutOfMemoryError(ResponseError):
+    pass
+
+
+class ExecAbortError(ResponseError):
+    pass
+
+
+class ReadOnlyError(ResponseError):
+    pass
+
+
+class NoPermissionError(ResponseError):
+    def __init__(self, *args, status_code=None):
+        super().__init__(*args, status_code=status_code)
+        self.error_type = ExceptionType.AUTH
+
+
+class ModuleError(ResponseError):
+    pass
+
+
+class NoSuchFieldsetError(ResponseError):
+    pass
+
+
+class AuthenticationWrongNumberOfArgsError(ResponseError):
+    def __init__(self, *args, status_code=None):
+        super().__init__(*args, status_code=status_code)
+        self.error_type = ExceptionType.AUTH
+
+
+class LockError(RedisError, ValueError):
+    def __init__(self, message=None, lock_name=None):
+        super().__init__(message)
+        self.message = message
+        self.lock_name = lock_name
+
+
+class LockNotOwnedError(LockError):
+    pass
+
+
+class ChildDeadlockedError(Exception):
+    pass
+
+
+class RedisClusterException(Exception):
+    pass
+
+
+class ClusterError(RedisError):
+    pass
+
+
+class ClusterDownError(ClusterError, ResponseError):
+    pass
+
+
+class AskError(ResponseError):
+    pass
+
+
+class TryAgainError(ResponseError):
+    pass
+
+
+class ClusterCrossSlotError(ResponseError):
+    pass
+
+
+class MovedError(AskError):
+    pass
+
+
+class MasterDownError(ClusterDownError):
+    pass
+
+
+class SlotNotCoveredError(RedisClusterException):
+    pass
+
+
+class RedisClusterUnreachableError(RedisClusterException):
+    pass
+
+
+class CrossSlotTransactionError(RedisClusterException):
+    pass
+
+
+class InvalidPipelineStack(RedisClusterException):
+    pass
+
+
+class IncorrectPolicyType(Exception):
+    pass
+
+
+# ---- 服务端错误消息 → 异常实例（BaseParser.parse_error 语义） ----
+
+MODULE_LOAD_ERROR = 'Error loading the extension. Please check the server logs.'
+NO_SUCH_MODULE_ERROR = 'Error unloading module: no such module with that name'
+MODULE_UNLOAD_NOT_POSSIBLE_ERROR = 'Error unloading module: operation not possible.'
+MODULE_EXPORTS_DATA_TYPES_ERROR = (
+    'Error unloading module: the module exports one or more module-side data types, can\'t unload'
+)
+
+ERR_TABLE = {
+    'max number of clients reached': MaxClientsReachedError,
+    'invalid password': AuthenticationError,
+    "wrong number of arguments for 'auth' command": AuthenticationWrongNumberOfArgsError,
+    "wrong number of arguments for 'AUTH' command": AuthenticationWrongNumberOfArgsError,
+    MODULE_LOAD_ERROR: ModuleError,
+    MODULE_EXPORTS_DATA_TYPES_ERROR: ModuleError,
+    NO_SUCH_MODULE_ERROR: ModuleError,
+    MODULE_UNLOAD_NOT_POSSIBLE_ERROR: ModuleError,
+    'problem with LDAP service': ExternalAuthProviderError,
+    'no such fieldset': NoSuchFieldsetError,
+    'AUTH <password> called without any password configured for the default user. '
+    'Are you sure your configuration is correct?': AuthenticationError,
+    'Client sent AUTH, but no password is set': AuthenticationError,
+}
+
+EXCEPTION_CLASSES = {
+    'ERR': ERR_TABLE,
+    'OOM': OutOfMemoryError,
+    'WRONGPASS': AuthenticationError,
+    'EXECABORT': ExecAbortError,
+    'LOADING': BusyLoadingError,
+    'NOSCRIPT': NoScriptError,
+    'READONLY': ReadOnlyError,
+    'NOAUTH': AuthenticationError,
+    'NOPERM': NoPermissionError,
+    'ASK': AskError,
+    'TRYAGAIN': TryAgainError,
+    'MOVED': MovedError,
+    'CLUSTERDOWN': ClusterDownError,
+    'CROSSSLOT': ClusterCrossSlotError,
+    'MASTERDOWN': MasterDownError,
+}
+
+
+def _is_error_code(s):
+    if not s or len(s) > 64:
+        return False
+    c = s[0]
+    if not ('A' <= c <= 'Z'):
+        return False
+    for ch in s[1:]:
+        if ('A' <= ch <= 'Z') or ('0' <= ch <= '9') or ch == '_':
+            continue
+        return False
+    return True
+
+
+def parse_error(response):
+    '把服务端错误文本映射为 redis.exceptions 异常实例（含 status_code）'
+    if isinstance(response, (bytes, bytearray)):
+        response = bytes(response).decode('utf-8', 'replace')
+    error_code = response.split(' ', 1)[0]
+    if error_code in EXCEPTION_CLASSES:
+        rest = response[len(error_code) + 1:] if len(response) > len(error_code) else ''
+        entry = EXCEPTION_CLASSES[error_code]
+        if isinstance(entry, dict):
+            cls = entry.get(rest, ResponseError)
+        else:
+            cls = entry
+        return cls(rest, status_code=error_code)
+    return ResponseError(response, status_code=error_code if _is_error_code(error_code) else None)

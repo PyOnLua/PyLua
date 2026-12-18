@@ -1,0 +1,144 @@
+# redis.pool — 脚本层连接池（单 VM 模型；LIFO 空闲列表 + 创建上限）
+import time
+from redis.exceptions import ConnectionError, MaxConnectionsError
+from redis.connection import Connection
+from redis._parsers.encoders import Encoder
+
+
+class ConnectionPool:
+    def __init__(self, connection_class=Connection, max_connections=None, **connection_kwargs):
+        if max_connections is not None:
+            if not isinstance(max_connections, int) or max_connections < 0:
+                raise ValueError('"max_connections" must be a positive integer')
+        self.connection_class = connection_class
+        self.connection_kwargs = connection_kwargs
+        self.max_connections = max_connections
+        self._available = []
+        self._in_use = []
+        self._created_connections = 0
+        self.encoder = Encoder(
+            connection_kwargs.get('encoding', 'utf-8'),
+            connection_kwargs.get('encoding_errors', 'strict'),
+            connection_kwargs.get('decode_responses', False),
+        )
+
+    def __repr__(self):
+        return '%s(connection_class=%s)' % (
+            self.__class__.__name__,
+            self.connection_class.__name__ if hasattr(self.connection_class, '__name__') else self.connection_class,
+        )
+
+    def get_encoder(self):
+        return self.encoder
+
+    def get_protocol(self):
+        return self.connection_kwargs.get('protocol')
+
+    def make_connection(self):
+        self._created_connections += 1
+        return self.connection_class(**self.connection_kwargs)
+
+    def ensure_connection(self, connection, command_name=None):
+        if connection.is_connected:
+            if connection.health_check_interval:
+                connection.health_check()
+            return
+        connection.connect()
+
+    def get_connection(self, command_name=None, *keys, **options):
+        if self._available:
+            conn = self._available.pop()
+        else:
+            if self.max_connections is not None and self._created_connections >= self.max_connections:
+                raise MaxConnectionsError('Too many connections')
+            conn = self.make_connection()
+        self._in_use.append(conn)
+        try:
+            self.ensure_connection(conn, command_name)
+        except Exception:
+            self._discard(conn)
+            raise
+        return conn
+
+    def release(self, connection):
+        if connection in self._in_use:
+            self._in_use.remove(connection)
+        self._available.append(connection)
+
+    def _discard(self, connection):
+        '连接出错/回调抛错：断开并从池计数移除（Pipeline/回调错误使用）'
+        if connection in self._in_use:
+            self._in_use.remove(connection)
+        if connection in self._available:
+            self._available.remove(connection)
+        try:
+            connection.disconnect()
+        except Exception:
+            pass
+        if self._created_connections > 0:
+            self._created_connections -= 1
+
+    def disconnect(self, inuse_connections=True):
+        for conn in self._available:
+            try:
+                conn.disconnect()
+            except Exception:
+                pass
+        self._available = []
+        if inuse_connections:
+            for conn in self._in_use:
+                try:
+                    conn.disconnect()
+                except Exception:
+                    pass
+
+    def close(self):
+        self.disconnect(inuse_connections=True)
+
+    def reset(self):
+        self.disconnect(inuse_connections=True)
+
+
+class BlockingConnectionPool(ConnectionPool):
+    def __init__(
+        self,
+        max_connections=50,
+        timeout=20,
+        connection_class=Connection,
+        queue_class=None,
+        **connection_kwargs
+    ):
+        ConnectionPool.__init__(
+            self,
+            connection_class=connection_class,
+            max_connections=max_connections,
+            **connection_kwargs
+        )
+        self.timeout = timeout
+
+    def get_connection(self, command_name=None, *keys, **options):
+        deadline = None
+        if self.timeout is not None:
+            deadline = time.time() + self.timeout
+        while True:
+            if self._available:
+                conn = self._available.pop()
+                self._in_use.append(conn)
+                try:
+                    self.ensure_connection(conn, command_name)
+                except Exception:
+                    self._discard(conn)
+                    raise
+                return conn
+            if self.max_connections is None or self._created_connections < self.max_connections:
+                conn = self.make_connection()
+                self._in_use.append(conn)
+                try:
+                    self.ensure_connection(conn, command_name)
+                except Exception:
+                    self._discard(conn)
+                    raise
+                return conn
+            if deadline is not None and time.time() >= deadline:
+                raise ConnectionError('No connection available.')
+            time.sleep(0.01)
