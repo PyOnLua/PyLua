@@ -64,6 +64,8 @@ class Connection(AbstractConnection):
         ssl_minimum_version=None,
         ssl_ciphers=None,
         server_hostname=None,
+        lib_name=None,
+        lib_version=None,
         mode='blocking',
         **kwargs
     ):
@@ -95,6 +97,8 @@ class Connection(AbstractConnection):
         self.ssl_minimum_version = ssl_minimum_version
         self.ssl_ciphers = ssl_ciphers
         self.server_hostname = server_hostname
+        self.lib_name = lib_name
+        self.lib_version = lib_version
         self._mode = mode
         self.extra_kwargs = kwargs
 
@@ -187,6 +191,7 @@ class Connection(AbstractConnection):
                     self._raw_command('SELECT', self.db)
                 if self.client_name:
                     self._raw_command('CLIENT', 'SETNAME', self.client_name)
+                self._send_setinfo()
                 return
         # RESP2 路径（显式 protocol=2 或 RESP3 回退）
         self._auth_resp2()
@@ -194,6 +199,20 @@ class Connection(AbstractConnection):
             self._raw_command('SELECT', self.db)
         if self.client_name:
             self._raw_command('CLIENT', 'SETNAME', self.client_name)
+        self._send_setinfo()
+
+    def _send_setinfo(self):
+        # 可选 CLIENT SETINFO（lib_name/lib_version 显式提供才发；老服务端不支持时吞错）
+        if self.lib_name is not None:
+            try:
+                self._raw_command('CLIENT', 'SETINFO', 'LIB-NAME', self.lib_name)
+            except ResponseError:
+                pass
+        if self.lib_version is not None:
+            try:
+                self._raw_command('CLIENT', 'SETINFO', 'LIB-VER', self.lib_version)
+            except ResponseError:
+                pass
 
     def _auth_resp2(self):
         if self.password is None:

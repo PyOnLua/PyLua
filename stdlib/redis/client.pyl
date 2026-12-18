@@ -206,22 +206,23 @@ class Redis(
     @classmethod
     def from_url(cls, url, **kwargs):
         params = parse_url(url)
-        cc = params.get('connection_class')
-        if cc is not None:
-            params.pop('connection_class')
+        keep = dict(kwargs)
+        cc = keep.pop('connection_class', None)
+        url_cc = params.pop('connection_class', None)
         if 'path' in params:
             path = params.pop('path')
             params.setdefault('unix_socket_path', path)
-            if cc is None:
-                cc = UnixDomainSocketConnection
-        for k in kwargs:
-            if k == 'connection_class':
-                cc = kwargs[k]
-            else:
-                params[k] = kwargs[k]
-        if cc == 'UnixDomainSocketConnection' or cc == 'SSLConnection':
-            cc = UnixDomainSocketConnection if cc == 'UnixDomainSocketConnection' else SSLConnection
-        return cls(connection_class=cc, **params)
+            if cc is None and url_cc is None:
+                url_cc = 'UnixDomainSocketConnection'
+        if cc is None and url_cc is not None:
+            cc = url_cc
+        merged = keep
+        merged.update(params)  # 查询串参数优先于关键字实参（同 redis-py）
+        if cc == 'UnixDomainSocketConnection':
+            cc = UnixDomainSocketConnection
+        elif cc == 'SSLConnection':
+            cc = SSLConnection
+        return cls(connection_class=cc, **merged)
 
     def close(self):
         if self.connection is not None:

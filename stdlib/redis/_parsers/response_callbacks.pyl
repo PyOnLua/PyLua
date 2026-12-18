@@ -204,6 +204,8 @@ _RedisCallbacks = {
     'CLIENT LIST': parse_client_list,
     'CLIENT PAUSE': bool_ok,
     'CLIENT SETNAME': bool_ok,
+    'CLIENT SETINFO': bool_ok,
+    'CLIENT UNPAUSE': bool_ok,
     'CLIENT UNBLOCK': _bool,
     'CONFIG RESETSTAT': bool_ok,
     'CONFIG SET': bool_ok,
@@ -230,6 +232,10 @@ _RedisCallbacks = {
     'XGROUP SETID': bool_ok,
     'XGROUP DESTROY': _bool,
     'XINFO STREAM': parse_xinfo_stream,
+    'SCRIPT EXISTS': lambda r, **o: [bool(x) for x in r],
+    'SCRIPT FLUSH': bool_ok,
+    'SCRIPT KILL': bool_ok,
+    'SCRIPT LOAD': _str_if,
 }
 
 _RedisCallbacksRESP2 = {

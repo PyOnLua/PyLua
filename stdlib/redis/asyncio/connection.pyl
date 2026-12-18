@@ -59,6 +59,8 @@ class Connection(AbstractConnection):
         ssl_minimum_version=None,
         ssl_ciphers=None,
         server_hostname=None,
+        lib_name=None,
+        lib_version=None,
         **kwargs
     ):
         self.host = host
@@ -89,6 +91,8 @@ class Connection(AbstractConnection):
         self.ssl_minimum_version = ssl_minimum_version
         self.ssl_ciphers = ssl_ciphers
         self.server_hostname = server_hostname
+        self.lib_name = lib_name
+        self.lib_version = lib_version
         self.extra_kwargs = kwargs
 
         self._user_protocol = protocol
@@ -304,12 +308,26 @@ class Connection(AbstractConnection):
                     await self._raw_command_await('SELECT', self.db)
                 if self.client_name:
                     await self._raw_command_await('CLIENT', 'SETNAME', self.client_name)
+                await self._send_setinfo()
                 return
         await self._auth_resp2()
         if self.db != 0:
             await self._raw_command_await('SELECT', self.db)
         if self.client_name:
             await self._raw_command_await('CLIENT', 'SETNAME', self.client_name)
+        await self._send_setinfo()
+
+    async def _send_setinfo(self):
+        if self.lib_name is not None:
+            try:
+                await self._raw_command_await('CLIENT', 'SETINFO', 'LIB-NAME', self.lib_name)
+            except rexc.ResponseError:
+                pass
+        if self.lib_version is not None:
+            try:
+                await self._raw_command_await('CLIENT', 'SETINFO', 'LIB-VER', self.lib_version)
+            except rexc.ResponseError:
+                pass
 
     async def _auth_resp2(self):
         if self.password is None:

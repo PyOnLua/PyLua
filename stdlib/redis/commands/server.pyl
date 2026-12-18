@@ -1,4 +1,5 @@
 # redis.commands.server — Server 管理命令
+from redis.exceptions import DataError
 
 
 class ServerCommands:
@@ -49,31 +50,103 @@ class ServerCommands:
     def config_resetstat(self):
         return self.execute_command('CONFIG RESETSTAT')
 
-    def client_list(self, **kwargs):
-        return self.execute_command('CLIENT LIST', **kwargs)
+    def client_list(self, _type=None, client_id=[], **kwargs):
+        args = []
+        if _type is not None:
+            types = ('normal', 'master', 'replica', 'pubsub')
+            if str(_type).lower() not in types:
+                raise DataError(f'CLIENT LIST _type must be one of {types!r}')
+            args.extend(['TYPE', _type])
+        if not isinstance(client_id, list):
+            raise DataError('client_id must be a list')
+        if client_id:
+            args.append('ID')
+            args.extend(client_id)
+        return self.execute_command('CLIENT LIST', *args, **kwargs)
 
-    def client_getname(self):
-        return self.execute_command('CLIENT GETNAME')
+    def client_list_iter(self, _type=None, client_id=[], **kwargs):
+        return iter(self.client_list(_type=_type, client_id=client_id, **kwargs))
 
-    def client_setname(self, name):
-        return self.execute_command('CLIENT SETNAME', name)
+    def client_getname(self, **kwargs):
+        return self.execute_command('CLIENT GETNAME', **kwargs)
 
-    def client_info(self):
-        return self.execute_command('CLIENT INFO')
+    def client_getredir(self, **kwargs):
+        return self.execute_command('CLIENT GETREDIR', **kwargs)
 
-    def client_kill(self, address):
-        return self.execute_command('CLIENT KILL', address)
+    def client_reply(self, reply, **kwargs):
+        if reply not in ('ON', 'OFF', 'SKIP'):
+            raise DataError("CLIENT REPLY must be one of ['ON', 'OFF', 'SKIP']")
+        return self.execute_command('CLIENT REPLY', reply, **kwargs)
 
-    def client_pause(self, timeout, all=True):
-        pieces = [timeout]
-        if all:
-            pieces.append('ALL')
-        else:
-            pieces.append('WRITE')
-        return self.execute_command('CLIENT PAUSE', *pieces)
+    def client_id(self, **kwargs):
+        return self.execute_command('CLIENT ID', **kwargs)
 
-    def client_unblock(self, client_id, error=False):
+    def client_setname(self, name, **kwargs):
+        return self.execute_command('CLIENT SETNAME', name, **kwargs)
+
+    def client_setinfo(self, attr, value, **kwargs):
+        return self.execute_command('CLIENT SETINFO', attr, value, **kwargs)
+
+    def client_info(self, **kwargs):
+        return self.execute_command('CLIENT INFO', **kwargs)
+
+    def client_kill(self, address, **kwargs):
+        return self.execute_command('CLIENT KILL', address, **kwargs)
+
+    def client_kill_filter(
+        self,
+        _id=None,
+        _type=None,
+        addr=None,
+        skipme=None,
+        laddr=None,
+        user=None,
+        maxage=None,
+        **kwargs
+    ):
+        args = []
+        if _type is not None:
+            types = ('normal', 'master', 'slave', 'replica', 'pubsub')
+            if str(_type).lower() not in types:
+                raise DataError(f'CLIENT KILL type must be one of {types!r}')
+            args.extend(['TYPE', _type])
+        if skipme is not None:
+            if not isinstance(skipme, bool):
+                raise DataError('CLIENT KILL skipme must be a bool')
+            args.extend(['SKIPME', 'YES' if skipme else 'NO'])
+        if _id is not None:
+            args.extend(['ID', _id])
+        if addr is not None:
+            args.extend(['ADDR', addr])
+        if laddr is not None:
+            args.extend(['LADDR', laddr])
+        if user is not None:
+            args.extend(['USER', user])
+        if maxage is not None:
+            args.extend(['MAXAGE', maxage])
+        if not args:
+            raise DataError('CLIENT KILL <filter> <value> ... ... <filter> <value> must specify at least one filter')
+        return self.execute_command('CLIENT KILL', *args, **kwargs)
+
+    def client_pause(self, timeout, all=True, **kwargs):
+        if not isinstance(timeout, int):
+            raise DataError('CLIENT PAUSE timeout must be an integer')
+        args = ['CLIENT PAUSE', str(timeout)]
+        if not all:
+            args.append('WRITE')
+        return self.execute_command(*args, **kwargs)
+
+    def client_unpause(self, **kwargs):
+        return self.execute_command('CLIENT UNPAUSE', **kwargs)
+
+    def client_no_evict(self, mode):
+        return self.execute_command('CLIENT NO-EVICT', mode)
+
+    def client_no_touch(self, mode):
+        return self.execute_command('CLIENT NO-TOUCH', mode)
+
+    def client_unblock(self, client_id, error=False, **kwargs):
         pieces = [client_id]
         if error:
             pieces.append('ERROR')
-        return self.execute_command('CLIENT UNBLOCK', *pieces)
+        return self.execute_command('CLIENT UNBLOCK', *pieces, **kwargs)

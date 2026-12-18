@@ -1,0 +1,216 @@
+# 812 — RSS P8：from_url 参数/优先级、lib_name/lib_version(SETINFO)、client_* 命令、
+# health_check_interval 补检、Script/register_script（含 NOSCRIPT 重载）、异步握手 SETINFO。
+import asyncio
+import time
+import threads
+import redis
+import redis.exceptions as rexc
+import redis.asyncio as aioredis
+
+
+def bulk(s):
+    if isinstance(s, str):
+        s = s.encode()
+    return b'$' + str(len(s)).encode() + b'\r\n' + s + b'\r\n'
+
+
+# ---- 1) from_url 参数解析/查询串优先/Pool.from_url ----
+r = redis.Redis.from_url(
+    'redis://u:p@127.0.0.1:6380/2?protocol=2&decode_responses=true'
+    '&health_check_interval=7&socket_timeout=1.5&max_connections=3&client_name=cname',
+    socket_timeout=9.9,
+)
+kw = r.get_connection_kwargs()
+assert kw['host'] == '127.0.0.1' and kw['port'] == 6380 and kw['db'] == 2, kw
+assert kw['username'] == 'u' and kw['password'] == 'p', kw
+assert kw['protocol'] == 2 and kw['decode_responses'] is True, kw
+assert kw['health_check_interval'] == 7 and kw['socket_timeout'] == 1.5, kw
+assert kw['client_name'] == 'cname' and r.connection_pool.max_connections == 3, kw
+r.close()
+
+pool = redis.ConnectionPool.from_url('unix:///tmp/redis.sock?db=1&max_connections=5')
+assert pool.connection_class.__name__ == 'UnixDomainSocketConnection', pool.connection_class
+assert pool.connection_kwargs['unix_socket_path'] == '/tmp/redis.sock'
+assert pool.connection_kwargs['db'] == 1 and pool.max_connections == 5
+pool.disconnect()
+
+p2 = redis.ConnectionPool.from_url('rediss://example.com:6380/0?socket_connect_timeout=2.5')
+assert p2.connection_class.__name__ == 'SSLConnection', p2.connection_class
+assert p2.connection_kwargs['host'] == 'example.com' and p2.connection_kwargs['socket_connect_timeout'] == 2.5
+p2.disconnect()
+print('812 from_url params ok')
+
+# ---- 2) lib_name / lib_version → CLIENT SETINFO 握手（老服务端吞错） ----
+plan_lib = [
+    {'reply': b'+OK\r\n'},
+    {'reply': b'+OK\r\n'},
+    {'reply': b'+PONG\r\n'},
+]
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan_lib,), channels=[ch])
+port = threads.recv(ch)
+r = redis.Redis(host='127.0.0.1', port=port, protocol=2, lib_name='mylib', lib_version='1.2.3')
+assert r.ping() is True
+r.close()
+recs = threads.join(t)
+assert recs[0] == [b'CLIENT', b'SETINFO', b'LIB-NAME', b'mylib'], recs[0]
+assert recs[1] == [b'CLIENT', b'SETINFO', b'LIB-VER', b'1.2.3'], recs[1]
+assert recs[2] == [b'PING'], recs[2]
+
+plan_old = [
+    {'reply': b"-ERR unknown subcommand 'SETINFO'\r\n"},
+    {'reply': b'+PONG\r\n'},
+]
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan_old,), channels=[ch])
+port = threads.recv(ch)
+r = redis.Redis(host='127.0.0.1', port=port, protocol=2, lib_name='mylib')
+assert r.ping() is True
+r.close()
+recs = threads.join(t)
+assert recs[0] == [b'CLIENT', b'SETINFO', b'LIB-NAME', b'mylib'] and recs[1] == [b'PING'], recs
+print('812 setinfo handshake ok')
+
+# ---- 3) client_* 命令与参数校验 ----
+plan_cli = [
+    {'reply': b':42\r\n'},                                                         # client_id
+    {'reply': b':1\r\n'},                                                          # client_kill_filter
+    {'reply': b':0\r\n'},                                                          # client_getredir
+    {'reply': b'+OK\r\n'},                                                         # client_reply
+    {'reply': b'+OK\r\n'},                                                         # client_pause
+    {'reply': b'+OK\r\n'},                                                         # client_pause WRITE
+    {'reply': b'+OK\r\n'},                                                         # client_unpause
+    {'reply': b'+OK\r\n'},                                                         # client_no_evict
+    {'reply': b'+OK\r\n'},                                                         # client_no_touch
+    {'reply': b'+OK\r\n'},                                                         # client_setinfo
+    {'reply': bulk('id=1 name=a\nid=2 name=b\n')},                                 # client_list
+    {'reply': bulk('id=3 name=c\n')},                                              # client_list_iter
+    {'reply': b'+OK\r\n'},                                                         # client_kill
+]
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan_cli,), channels=[ch])
+port = threads.recv(ch)
+r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+assert r.client_id() == 42
+assert r.client_kill_filter(_type='normal', skipme=False, _id=7) == 1
+assert r.client_getredir() == 0
+assert r.client_reply('ON') == b'OK'
+assert r.client_pause(100) is True
+assert r.client_pause(50, all=False) is True
+assert r.client_unpause() is True
+assert r.client_no_evict('on') == b'OK'
+assert r.client_no_touch('on') == b'OK'
+assert r.client_setinfo('LIB-NAME', 'foo') is True
+cl = r.client_list(_type='normal', client_id=[1, 2])
+assert cl == [{'id': '1', 'name': 'a'}, {'id': '2', 'name': 'b'}], cl
+cl2 = list(r.client_list_iter())
+assert cl2 == [{'id': '3', 'name': 'c'}], cl2
+assert r.client_kill('1.2.3.4:5') is True
+for bad in (
+    lambda: r.client_kill_filter(),
+    lambda: r.client_reply('BAD'),
+    lambda: r.client_pause('x'),
+    lambda: r.client_list(_type='bad'),
+    lambda: r.client_list(client_id='not-list'),
+):
+    try:
+        bad()
+        raise AssertionError('bad client args accepted')
+    except rexc.DataError:
+        pass
+r.close()
+recs = threads.join(t)
+assert recs[1] == [b'CLIENT', b'KILL', b'TYPE', b'normal', b'SKIPME', b'NO', b'ID', b'7'], recs[1]
+assert recs[4] == [b'CLIENT', b'PAUSE', b'100'], recs[4]
+assert recs[5] == [b'CLIENT', b'PAUSE', b'50', b'WRITE'], recs[5]
+assert recs[10] == [b'CLIENT', b'LIST', b'TYPE', b'normal', b'ID', b'1', b'2'], recs[10]
+assert recs[12] == [b'CLIENT', b'KILL', b'1.2.3.4:5'], recs[12]
+print('812 client commands ok')
+
+# ---- 4) health_check_interval 到期借用前 PING ----
+plan_hc = [
+    {'reply': b'+PONG\r\n'},
+    {'reply': b'+PONG\r\n'},
+    {'reply': b'+PONG\r\n'},
+]
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan_hc,), channels=[ch])
+port = threads.recv(ch)
+r = redis.Redis(host='127.0.0.1', port=port, protocol=2, health_check_interval=1)
+assert r.ping() is True
+conn = r.connection_pool._available[-1]
+conn._health_check_time = time.time() - 5
+assert r.ping() is True
+r.close()
+recs = threads.join(t)
+assert recs == [[b'PING'], [b'PING'], [b'PING']], recs
+print('812 health_check ping ok')
+
+# ---- 5) Script / register_script（含 NOSCRIPT 重载） ----
+plan_scr = [
+    {'reply': bulk('sha1')},
+    {'reply': bulk('res1')},
+]
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan_scr,), channels=[ch])
+port = threads.recv(ch)
+r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+s = r.register_script('return ARGV[1]')
+assert s(keys=['k'], args=['arg1']) == b'res1'
+r.close()
+recs = threads.join(t)
+assert recs[0] == [b'SCRIPT', b'LOAD', b'return ARGV[1]'], recs[0]
+assert recs[1] == [b'EVALSHA', b'sha1', b'1', b'k', b'arg1'], recs[1]
+
+plan_ns = [
+    {'reply': bulk('shaA')},
+    {'reply': b'-NOSCRIPT No matching script\r\n'},
+    {'reply': bulk('shaB')},
+    {'reply': bulk('ok2')},
+]
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan_ns,), channels=[ch])
+port = threads.recv(ch)
+r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+s2 = r.register_script('return 2')
+assert s2(keys=['k'], args=['a']) == b'ok2'
+r.close()
+recs = threads.join(t)
+assert recs[1][1] == b'shaA' and recs[3][1] == b'shaB', recs
+print('812 script reload ok')
+
+# ---- 6) 异步握手 LIB-NAME + async from_url ----
+plan_async = [
+    {'reply': b'%1\r\n$6\r\nserver\r\n$5\r\nredis\r\n'},
+    {'reply': b'+OK\r\n'},
+    {'reply': b'+OK\r\n'},
+    {'reply': b'+PONG\r\n'},
+]
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan_async,), channels=[ch])
+port_a = threads.recv(ch)
+
+
+async def async_body():
+    ar = aioredis.Redis(host='127.0.0.1', port=port_a, client_name='aname', lib_name='alib')
+    assert await ar.ping() is True
+    await ar.aclose()
+    ar2 = aioredis.from_url(
+        'redis://127.0.0.1:6379/4?protocol=2&decode_responses=true&socket_timeout=2.5',
+        decode_responses=False,
+    )
+    kw2 = ar2.get_connection_kwargs()
+    assert kw2['db'] == 4 and kw2['protocol'] == 2 and kw2['decode_responses'] is True, kw2
+    assert kw2['socket_timeout'] == 2.5, kw2
+    await ar2.aclose()
+
+
+asyncio.run(async_body())
+recs = threads.join(t)
+assert recs[0] == [b'HELLO', b'3'], recs[0]
+assert recs[1] == [b'CLIENT', b'SETNAME', b'aname'], recs[1]
+assert recs[2] == [b'CLIENT', b'SETINFO', b'LIB-NAME', b'alib'], recs[2]
+assert recs[3] == [b'PING'], recs[3]
+print('812 async setinfo/from_url ok')
+
+print('812 done')

@@ -3,13 +3,15 @@ import asyncio
 from redis.exceptions import ConnectionError, MaxConnectionsError
 from redis.asyncio.connection import Connection
 from redis._parsers.encoders import Encoder
+from redis.utils import parse_url
 
 
 class ConnectionPool:
     def __init__(self, connection_class=Connection, max_connections=None, **connection_kwargs):
-        if max_connections is not None:
-            if not isinstance(max_connections, int) or max_connections < 0:
-                raise ValueError('"max_connections" must be a positive integer')
+        if max_connections is None:
+            max_connections = 100
+        if not isinstance(max_connections, int) or max_connections < 0:
+            raise ValueError('"max_connections" must be a positive integer')
         self.connection_class = connection_class
         self.connection_kwargs = connection_kwargs
         self.max_connections = max_connections
@@ -39,9 +41,43 @@ class ConnectionPool:
     async def ensure_connection(self, connection, command_name=None):
         if connection.is_connected:
             if connection.health_check_interval:
-                await connection.health_check()
+                try:
+                    await connection.health_check()
+                except Exception:
+                    try:
+                        await connection.disconnect()
+                    except Exception:
+                        pass
+                    await connection.connect()
             return
         await connection.connect()
+
+    @classmethod
+    def from_url(cls, url, **kwargs):
+        params = parse_url(url)
+        keep = dict(kwargs)
+        cc = keep.pop('connection_class', None)
+        url_cc = params.pop('connection_class', None)
+        if 'path' in params:
+            path = params.pop('path')
+            params.setdefault('unix_socket_path', path)
+            if cc is None and url_cc is None:
+                url_cc = 'UnixDomainSocketConnection'
+        if cc is None and url_cc is not None:
+            cc = url_cc
+        merged = keep
+        merged.update(params)
+        if cc is None:
+            return cls(**merged)
+        if cc == 'UnixDomainSocketConnection':
+            from redis.asyncio.connection import UnixDomainSocketConnection
+
+            cc = UnixDomainSocketConnection
+        elif cc == 'SSLConnection':
+            from redis.asyncio.connection import SSLConnection
+
+            cc = SSLConnection
+        return cls(connection_class=cc, **merged)
 
     def _wake_one(self):
         while self._waiters:
