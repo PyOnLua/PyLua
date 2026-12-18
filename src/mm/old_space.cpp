@@ -136,10 +136,22 @@ void OldSpace::map_clear() noexcept {
 }
 
 void OldSpace::erase_page_map(OldPage* pg) noexcept {
-  if (!pg) return;
+  if (!pg || !track_page_map_ || page_map_.empty()) return;
   for (uintptr_t k = pg->first_bucket; k <= pg->last_bucket; ++k) {
     map_erase_page(k, pg);
     if (k == ~uintptr_t(0)) break;
+  }
+}
+
+void OldSpace::prepare_conservative_index() noexcept {
+  if (track_page_map_) return;
+  track_page_map_ = true;
+  for (OldPage* pg : pages_) {
+    if (!pg || pg->pending_free) continue;
+    for (uintptr_t k = pg->first_bucket; k <= pg->last_bucket; ++k) {
+      if (!map_insert(k, pg)) return;
+      if (k == ~uintptr_t(0)) break;
+    }
   }
 }
 
@@ -265,7 +277,7 @@ OldSpace::OldPage* OldSpace::alloc_small_page(uint32_t cid) {
   pg->first_bucket = b + 1;
   pg->last_bucket = b + 1;  // 页 16 KiB 对齐，恰占一个桶
 
-  if (!map_insert(pg->first_bucket, pg)) {
+  if (track_page_map_ && !map_insert(pg->first_bucket, pg)) {
     alloc_->free(pg, sizeof(OldPage));
     pg = nullptr;
     ar.pages_used--;
@@ -274,7 +286,7 @@ OldSpace::OldPage* OldSpace::alloc_small_page(uint32_t cid) {
   try {
     pages_.push_back(pg);
   } catch (...) {
-    map_erase_page(pg->first_bucket, pg);
+    if (track_page_map_) map_erase_page(pg->first_bucket, pg);
     alloc_->free(pg, sizeof(OldPage));
     pg = nullptr;
     ar.pages_used--;
@@ -316,22 +328,24 @@ OldSpace::OldPage* OldSpace::alloc_large_page(size_t size) {
   pg->first_bucket = b0 + 1;
   pg->last_bucket = b1 + 1;
 
-  uintptr_t inserted_last = pg->first_bucket - 1;
-  bool ok = true;
-  for (uintptr_t k = pg->first_bucket; k <= pg->last_bucket; ++k) {
-    if (!map_insert(k, pg)) {
-      ok = false;
-      break;
+  if (track_page_map_) {
+    uintptr_t inserted_last = pg->first_bucket - 1;
+    bool ok = true;
+    for (uintptr_t k = pg->first_bucket; k <= pg->last_bucket; ++k) {
+      if (!map_insert(k, pg)) {
+        ok = false;
+        break;
+      }
+      inserted_last = k;
     }
-    inserted_last = k;
-  }
-  if (!ok) {
-    for (uintptr_t k = pg->first_bucket; k <= inserted_last; ++k)
-      map_erase_page(k, pg);
-    alloc_->free(raw, raw_bytes);
-    alloc_->free(pg, sizeof(OldPage));
-    pg = nullptr;
-    return nullptr;
+    if (!ok) {
+      for (uintptr_t k = pg->first_bucket; k <= inserted_last; ++k)
+        map_erase_page(k, pg);
+      alloc_->free(raw, raw_bytes);
+      alloc_->free(pg, sizeof(OldPage));
+      pg = nullptr;
+      return nullptr;
+    }
   }
   try {
     pages_.push_back(pg);

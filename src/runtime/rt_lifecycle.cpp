@@ -338,7 +338,7 @@ VM* vm_create(void* (*alloc_fn_param)(void*, void*, size_t, size_t), void* alloc
   }
   vm->gc.young_fill_pct = 90;
   vm->gc.minor_frac_pct = 25;
-  vm->gc.stepmul_pct = 50;
+  vm->gc.stepmul_pct = 150;
   vm->gc.major_growth_pct = 200;
   vm->gc.major_min_minors = 16;
   vm->gc.major_min_bytes = 1024 * 1024;

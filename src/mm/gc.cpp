@@ -64,7 +64,7 @@ Heap::Heap(const Allocator& alloc, const HeapConfig& cfg)
   young_.init(&alloc_,
               cfg_.initial_blocks ? cfg_.initial_blocks : (cfg_.disable_young ? 1u : 8u),
               cfg_.max_blocks ? cfg_.max_blocks : 4096u, cfg_.chunk_bytes);
-  old_.init(&alloc_, cfg_.disable_young);
+  old_.init(&alloc_, cfg_.disable_young, cfg_.conservative_stack);
 
   gray_.reserve(1024);
   remembered_.reserve(256);
@@ -343,6 +343,7 @@ void Heap::add_global_root(Value* slot) {
 
 void Heap::add_conservative_range(void* lo, void* hi) {
   if (!lo || !hi || lo >= hi) return;
+  old_.prepare_conservative_index();
   push_or_abort(conservative_ranges_, ConservativeRange{lo, hi});
 }
 
@@ -651,11 +652,15 @@ GCObject* Heap::resurrect_finalizer(GCObject* obj) {
 // 遍历
 // ===========================================================================
 void Heap::visit_value_cb(void* ctx, Value* slot) {
-  static_cast<Heap*>(ctx)->mark_value(slot);
+  Heap* h = static_cast<Heap*>(ctx);
+  h->traced_slot_bytes_ += sizeof(Value);
+  h->mark_value(slot);
 }
 
 void Heap::visit_object_cb(void* ctx, GCObject** slot) {
-  static_cast<Heap*>(ctx)->mark_object_slot(slot);
+  Heap* h = static_cast<Heap*>(ctx);
+  h->traced_slot_bytes_ += sizeof(GCObject*);
+  h->mark_object_slot(slot);
 }
 
 void Heap::trace_roots() {
@@ -694,8 +699,9 @@ void Heap::propagate(size_t budget_bytes) {
     gray_.pop_back();
     if (obj->marked & OBJ_FORWARDED) continue;
     obj->marked = static_cast<uint16_t>((obj->marked & ~OBJ_COLOR_MASK) | OBJ_BLACK);
-    scanned += obj->size;
+    traced_slot_bytes_ = 0;
     trace_object(obj);
+    scanned += obj->size + traced_slot_bytes_;
   }
 }
 
@@ -810,6 +816,8 @@ void Heap::trace_remembered(bool in_major_sweep) {
     }
     td.traverse(*this, holder, visitor);
     if (ctx.has_young) {
+      if (!(holder->flags & OBJ_FLAG_DIRTY_TRACKED) && dirty_eligible(holder))
+        dirty_mark_all(holder);
       push_or_abort(keep, holder);
     } else {
       holder->marked &= static_cast<uint16_t>(~OBJ_REMEMBERED);
@@ -1284,6 +1292,7 @@ void Heap::start_major(bool no_move) {
   // 新 major 周期：epoch 递增，旧周期的黑/灰一律视为未标记；不需要 O(heap) 颜色复位。
   mark_epoch_ = static_cast<uint8_t>(mark_epoch_ % 3u + 1u);
   gray_.clear();
+  reset_step_debt();
   phase_ = Phase::MajorPropagate;
   try {
     trace_roots();

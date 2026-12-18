@@ -367,6 +367,7 @@ class Heap {
 
   size_t minor_threshold_ = 256u * 1024u;
   size_t step_debt_ = 0;
+  size_t traced_slot_bytes_ = 0;
   size_t moved_bytes_ = 0;
   size_t promoted_bytes_ = 0;
   uint32_t minor_count_ = 0;

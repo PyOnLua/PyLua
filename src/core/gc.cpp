@@ -1991,7 +1991,7 @@ void gc_full(VM& vm) {
 static size_t gc_major_budget(const GC& g) {
   const size_t real_debt = g.heap ? g.heap->step_debt() : 0;
   if (real_debt == 0) return 64u * 1024u;  // 无分配轮询保底步长
-  uint32_t sm = g.stepmul_pct ? g.stepmul_pct : 50;
+  uint32_t sm = g.stepmul_pct ? g.stepmul_pct : 150;
   size_t b = real_debt / 100u * sm + 1024u;
   if (b < 16u * 1024u) b = 16u * 1024u;
   return b;

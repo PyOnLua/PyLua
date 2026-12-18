@@ -68,9 +68,10 @@ class OldSpace {
   OldSpace(const OldSpace&) = delete;
   OldSpace& operator=(const OldSpace&) = delete;
 
-  void init(Allocator* alloc, bool direct_alloc = false) noexcept {
+  void init(Allocator* alloc, bool direct_alloc = false, bool track_page_map = true) noexcept {
     alloc_ = alloc;
     direct_alloc_ = direct_alloc;
+    track_page_map_ = track_page_map;
   }
   void destroy(Heap& heap);
 
@@ -146,8 +147,8 @@ class OldSpace {
     }
   }
 
-  // 保留接口（页表已 O(1) 地址归属判定，无需预建区间索引）。
-  void prepare_conservative_index() noexcept {}
+  // 按需构建页表索引（关闭保守栈扫描时默认惰性关闭，首次保守扫描时补建）。
+  void prepare_conservative_index() noexcept;
   // 地址归属判定（支持对象内部指针）。未命中返回 false。
   [[nodiscard]] bool contains(const void* p) const noexcept;
   // 找到 p 所在对象（内部指针回溯到对象头）；未命中返回 nullptr。
@@ -225,6 +226,7 @@ class OldSpace {
   // 自定义分配器/故障注入/池关闭：每个老对象直接走 alloc_fn（不走页/arena 批量预留），
   // 保证契约"每次对象分配都经 alloc_fn"与 OOM 注入语义。
   bool direct_alloc_ = false;
+  bool track_page_map_ = true;
 };
 
 }  // namespace pyl::mm
