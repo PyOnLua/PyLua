@@ -510,7 +510,7 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
       case OP_BXOR: return v_int48(x ^ y);
       case OP_SHL:
         if (y < 0) pyl_error(vm, EXC_VALUE, "negative shift count");
-        if (y < 48) {
+        if (x >= 0 && y < 48) {
           __int128 r = (__int128)x << y;
           if (r >= -(__int128)(1ll << 47) && r < (__int128)(1ll << 47))
             return v_int48((int64_t)r);
@@ -840,12 +840,6 @@ Value pyl_arith(VM& vm, Op op, Value a, Value b) {
               arith_name(op), pyl_type_name(vm, a), pyl_type_name(vm, b));
   }
 
-  // int48 + int48 的加减快路径（不可能溢出 i64）
-  if (v_is_int(a) && v_is_int(b) && (op == OP_ADD || op == OP_SUB)) {
-    int64_t r = op == OP_ADD ? v_int(a) + v_int(b) : v_int(a) - v_int(b);
-    return pyl_int(vm, r);
-  }
-
   if ((v_is_decimal(a) || v_is_decimal(b)) &&
       (op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV ||
        op == OP_IDIV || op == OP_MOD || op == OP_POW))
@@ -966,7 +960,7 @@ Value pyl_unary(VM& vm, Op op, Value a) {
     if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {
       Instance* in = (Instance*)v_ptr(a);
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__pos__"));
-      if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION)
+      if (f != VAL_UNDEF)
         return pyl_call(vm, f, &a, 1);  // 同 __neg__：NotImplemented 原样返回
     }
     pyl_error(vm, EXC_TYPE, "bad operand type for unary +: '%s'", pyl_type_name(vm, a));
@@ -986,7 +980,7 @@ Value pyl_unary(VM& vm, Op op, Value a) {
     if (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) {
       Instance* in = (Instance*)v_ptr(a);
       Value f = type_find_attr(vm, in->type, pyl_str_c(vm, "__neg__"));
-      if (v_is_ptr(f) && v_ptr(f)->tt == T_FUNCTION)
+      if (f != VAL_UNDEF)
         return pyl_call(vm, f, &a, 1);  // NotImplemented 原样返回（CPython 3.12 一元运算不回落不报错）
     }
     pyl_error(vm, EXC_TYPE, "bad operand type for unary -: '%s'", pyl_type_name(vm, a));

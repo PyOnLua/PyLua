@@ -321,6 +321,7 @@ __attribute__((noinline)) static void vm_op_setfield_inst_slow(
     if (pyl_descr_cache_get(vm, in->type, name, &descr, &gfn, &sfn, &dfn, &dk) &&
         (dk & TF_HAS_SET) && sfn != VAL_UNDEF) {
       in = (Instance*)v_ptr(obj);
+      in = (Instance*)v_ptr(obj);
       ic->key1 = ic_ptr_key((GCObject*)in->type);
       ic->key2 = (uintptr_t)name;
       ic->ver1 = ((uint64_t)vm.type_dict_epoch << 32) |
@@ -446,7 +447,19 @@ static bool vm_handle_exception_landing(
   }
   if (!handled) {
     unwind_inline_resumes_to(vm, inl_top0, inl_n0, resume_top0, entry_co, vm.err);
-    if (vm.co == entry_co) entry_co->roots_n = roots_n0;
+    if (vm.co == entry_co) {
+      while (vm.co->ci != entry_ci && vm.co->ci != &vm.co->base_ci) {
+        CallInfo* bad = vm.co->ci;
+        if (vm.mon_frames) mon_frame_pop_dead(vm, bad);
+        close_upvals_from(vm, bad->base);
+        vm.co->ci = bad->prev;
+        if (vm.co->active_frames) vm.co->active_frames--;
+        vm.co->ci->next = nullptr;
+        stack_shrink_top(vm.co, (uint32_t)(bad->func - vm.co->stack));
+        ci_free(vm, bad);
+      }
+      entry_co->roots_n = roots_n0;
+    }
     vm.err_pending = 1;
     pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
     return false;
@@ -577,6 +590,8 @@ static int vm_op_tailcall(VM& vm, Instruction inst, Instruction* pc) {
         ci->proto = caller_proto;
         ci->saved_pc = caller_saved_pc;
         ci->frame_top = caller_frame_top;
+        if (co->stack_top < caller_frame_top)
+          stack_raise_top(co, caller_frame_top, co->stack_top);
         throw;
       }
       gc_safepoint_blocked(vm);
@@ -2633,7 +2648,7 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
       Value bv = base[i_b(inst)], cv = base[i_c(inst)];
       if (v_is_int(bv) && v_is_int(cv)) {
         int64_t x = v_int(bv), y = v_int(cv);
-        if (y >= 0 && y < 48) {
+        if (x >= 0 && y >= 0 && y < 48) {
           __int128 r = (__int128)x << y;
           if (r >= -(__int128)(1ll << 47) && r < (__int128)(1ll << 47)) {
             R(_a) = v_int48((int64_t)r);

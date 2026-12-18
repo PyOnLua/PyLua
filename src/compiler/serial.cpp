@@ -595,7 +595,7 @@ static Proto* deser_proto(VM& vm, Reader& r, int depth) {
   if (r.bad) return nullptr;
   // 结构校验（CRC 只保证完整、不保证合法；畸形 .plc 会让 VM 跳飞）
   if (numparams > 250 || maxstack > 250 || nposonly > numparams ||
-      nkwo > 31 || is_vararg > 1 || has_kwargs > 1 || npn != numparams ||
+      nkwo > 250 || is_vararg > 1 || has_kwargs > 1 || npn != numparams ||
       (uint32_t)numparams + is_vararg + has_kwargs + nkwo + 1 > maxstack)
     return nullptr;
   if (ncode == 0 || nup == 0) return nullptr;

@@ -948,7 +948,8 @@ int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
       Value c = type_find_attr(vm, in->type, pyl_rstr(vm, RID_CALL));
       if (c == VAL_UNDEF)
         pyl_error(vm, EXC_TYPE, "'%s' object is not callable", pyl_type_name(vm, f));
-      Value self = f;
+      Value self = co->stack[func_idx];
+      in = (Instance*)v_ptr(self);
       if (v_is_ptr(c)) {
         uint8_t ctt = v_ptr(c)->tt;
         if (ctt == T_WRAPPER) {
@@ -964,12 +965,37 @@ int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
             co->stack[func_idx + 1] = v_ptrv(in->type);
             return precall(vm, func_idx, nargs + 1, kw, hops + 1);
           }
+          if (w->kind == W_PROPERTY) {
+            if (w->a == VAL_NONE)
+              pyl_error(vm, EXC_ATTRIBUTE, "property '__call__' of '%s' object has no getter",
+                        in->type->name ? in->type->name->data : "object");
+            Value resolved = pyl_call(vm, w->a, &self, 1);
+            co->stack[func_idx] = resolved;
+            return precall(vm, func_idx, nargs, kw, hops + 1);
+          }
         } else if (ctt == T_FUNCTION || ctt == T_NATIVE || ctt == T_LRU) {
           co->stack[func_idx] = c;
           for (uint32_t i = nargs; i >= 1; i--)
             co->stack[func_idx + 1 + i] = co->stack[func_idx + i];
           co->stack[func_idx + 1] = self;
           return precall(vm, func_idx, nargs + 1, kw, hops + 1);
+        } else {
+          Root<Value> pc(vm, c);
+          if (pyl_descr_kind(vm, pc.get()) & TF_HAS_GET) {
+            Value cur_c = pc.get();
+            Value cur_self = co->stack[func_idx];
+            Type* ct = v_ptr(cur_c)->tt == T_INSTANCE ? ((Instance*)v_ptr(cur_c))->type : nullptr;
+            Value gfn = ct ? type_find_attr(vm, ct, pyl_str_c(vm, "__get__")) : VAL_UNDEF;
+            if (gfn != VAL_UNDEF) {
+              cur_c = pc.get();
+              cur_self = co->stack[func_idx];
+              Value gargs[3] = {cur_c, cur_self, v_ptrv(((Instance*)v_ptr(cur_self))->type)};
+              Value resolved = pyl_call(vm, gfn, gargs, 3);
+              co->stack[func_idx] = resolved;
+              return precall(vm, func_idx, nargs, kw, hops + 1);
+            }
+          }
+          c = pc.get();
         }
       }
       co->stack[func_idx] = c;

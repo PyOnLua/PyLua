@@ -2010,6 +2010,11 @@ void gc_check(VM& vm) {
   }
   mm::Heap& h = *g.heap;
 
+  if (g.oom_pending || g.stress) {
+    gc_full(vm);
+    return;
+  }
+
   if (h.major_active()) {
     const mm::Heap::Phase pa = h.phase();
     if ((pa == mm::Heap::Phase::MajorPropagate || pa == mm::Heap::Phase::MajorSweep) &&
@@ -2020,16 +2025,13 @@ void gc_check(VM& vm) {
     if (h.major_active()) {
       const mm::Heap::Phase p0 = h.phase();
       const bool more = h.major_step(gc_major_budget(g));
-      if (p0 == mm::Heap::Phase::MajorSweep && more && h.take_old_sweep_relinked())
+      if (p0 == mm::Heap::Phase::MajorSweep && more && h.take_old_sweep_relinked()) {
         gc_bump_addr_epoch(vm);
+        gc_bump_young_epoch(vm);
+      }
       if (more) g.heap->reset_step_debt();
       gc_drain_weak_callbacks(vm);
     }
-    return;
-  }
-
-  if (g.oom_pending || g.stress) {
-    gc_full(vm);
     return;
   }
 
@@ -2066,10 +2068,7 @@ void gc_check(VM& vm) {
     const bool no_move = (g.move_freeze != 0);
     h.start_major(no_move);  // 内部 full-minor 的地址代际推进由 on_collection_end 钩子负责
     if (h.major_active()) {
-      const mm::Heap::Phase p0 = h.phase();
       const bool more = h.major_step(gc_major_budget(g));
-      if (p0 == mm::Heap::Phase::MajorSweep && more && h.take_old_sweep_relinked())
-        gc_bump_addr_epoch(vm);
       if (more) h.reset_step_debt();
     }
     g.minor_since_major = 0;

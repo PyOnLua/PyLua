@@ -1146,6 +1146,7 @@ inline bool gc_due(VM& vm) {
   if (g.heap ? g.heap->peek_interrupt() : mm::InterruptSource::peek()) return true;
   if (g.freeze || g.user_pause || !g.heap) return false;
   mm::Heap& h = *g.heap;
+  if (g.stress || g.oom_pending) return true;
   if (h.major_active()) {
     if (h.step_debt() >= 65536u || (++g.major_poll_tick & 63u) == 0) return true;
     const size_t yu_m = h.young_used();
@@ -1156,7 +1157,6 @@ inline bool gc_due(VM& vm) {
   if (yu > g.minor_threshold) return true;
   if (g.young_trigger && yu >= g.young_trigger) return true;
   if (g.payload_bytes > g.payload_trigger) return true;
-  if (g.stress || g.oom_pending) return true;
   const size_t old_real = h.old_bytes();
   if (g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes)
     return true;

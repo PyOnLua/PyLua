@@ -152,7 +152,11 @@ void Heap::dirty_mark_all(GCObject* obj) {
   const TypeDescriptor& td = type_of(obj->tt);
   if (!td.dirty_chunk_count || !td.dirty_visit_chunk) return;
   const uint32_t chunks = td.dirty_chunk_count(obj);
-  if (!chunks) return;
+  if (!chunks) {
+    dirty_chunks_.erase(obj);
+    obj->flags &= static_cast<uint8_t>(~OBJ_FLAG_DIRTY_TRACKED);
+    return;
+  }
   try {
     std::vector<uint64_t>& bits = dirty_chunks_[obj];
     const size_t words = (chunks + 63u) / 64u;
@@ -172,7 +176,11 @@ void Heap::dirty_mark_chunk(GCObject* obj, uint32_t chunk) {
   const TypeDescriptor& td = type_of(obj->tt);
   if (!td.dirty_chunk_count || !td.dirty_visit_chunk) return;
   const uint32_t chunks = td.dirty_chunk_count(obj);
-  if (!chunks) return;
+  if (!chunks) {
+    dirty_chunks_.erase(obj);
+    obj->flags &= static_cast<uint8_t>(~OBJ_FLAG_DIRTY_TRACKED);
+    return;
+  }
   auto it = dirty_chunks_.find(obj);
   if (it == dirty_chunks_.end()) {
     dirty_mark_all(obj);  // 首次登记：未知历史槽位，保守全脏

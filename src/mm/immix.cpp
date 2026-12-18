@@ -500,11 +500,25 @@ GCObject* ImmixSpace::allocate(TypeTag tt, size_t size) {
           if (ob) {
             block_reset_free(ob);
           } else {
-            ob = pop_recyclable();
+            // 非破坏性扫描 recyclable_head_：仅当找到足够大的洞时才摘链，避免抽干小洞块。
+            ImmixBlock** pp = &recyclable_head_;
+            while (*pp) {
+              ImmixBlock* cand = *pp;
+              cand->search_line = static_cast<uint32_t>(kFirstUsableLine);
+              uint32_t ostart = 0, orun = 0;
+              if (find_hole(cand, need_lines, &ostart, &orun)) {
+                *pp = cand->list_next;
+                cand->list_next = nullptr;
+                cand->flags = kBlockFull;
+                cand->cursor = ostart * static_cast<uint32_t>(kLineBytes);
+                cand->limit = (ostart + orun) * static_cast<uint32_t>(kLineBytes);
+                cand->search_line = ostart + orun;
+                ob = cand;
+                break;
+              }
+              pp = &cand->list_next;
+            }
             if (!ob) return nullptr;  // 不报废尚有小洞的 current_
-            ob->cursor = 0;
-            ob->limit = 0;
-            ob->search_line = static_cast<uint32_t>(kFirstUsableLine);
           }
           overflow_ = ob;
         }
