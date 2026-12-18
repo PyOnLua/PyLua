@@ -1,0 +1,293 @@
+# 809 — RSS P7：redis.asyncio（原生 hiredis 异步上下文 + VM aio_watch_cb 事件桥）
+# 覆盖：连接/握手（默认 RESP3）、命令并发、Async Pipeline（事务/非事务）、
+# 超时断连、任务取消断连、连接拒绝、对端断开、对象 GC 自动摘除 watch、池等待。
+import asyncio
+import gc
+import threads
+import redis
+import redis.exceptions as rexc
+import redis.asyncio as aioredis
+import _redis
+
+
+def run_async(plan, coro_fn):
+    ch = threads.channel(4)
+    t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan,), channels=[ch])
+    port = threads.recv(ch)
+    try:
+        res = asyncio.run(coro_fn(port))
+    finally:
+        recs = threads.join(t)
+    return res, recs
+
+
+# ---- 1) 基本 Redis 客户端（RESP2 + decode_responses） ----
+plan1 = [
+    {'reply': b'+PONG\r\n'},
+    {'reply': b'+OK\r\n'},
+    {'reply': b'$5\r\nhello\r\n'},
+]
+
+
+async def body1(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port, protocol=2, decode_responses=True)
+    assert await r.ping() is True
+    assert await r.set('k', 'v') is True
+    assert await r.get('k') == 'hello'
+    await r.aclose()
+
+
+res1, recs1 = run_async(plan1, body1)
+assert recs1 == [[b'PING'], [b'SET', b'k', b'v'], [b'GET', b'k']], recs1
+print('809 basic client ok')
+
+# ---- 2) 默认 protocol=None → 异步握手 HELLO 3 ----
+plan2 = [
+    {'reply': b'%1\r\n$6\r\nserver\r\n$5\r\nredis\r\n'},
+    {'reply': b'+PONG\r\n'},
+]
+
+
+async def body2(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port)
+    assert await r.ping() is True
+    await r.aclose()
+
+
+res2, recs2 = run_async(plan2, body2)
+assert recs2[0] == [b'HELLO', b'3'] and recs2[1] == [b'PING'], recs2
+print('809 resp3 handshake ok')
+
+# ---- 3) 单连接多命令并发（in-flight 多请求按 token 对应） ----
+plan3 = [
+    {'reply': b'$1\r\nA\r\n'},
+    {'reply': b'$1\r\nB\r\n'},
+    {'reply': b'$1\r\nC\r\n'},
+]
+
+
+async def body3(port):
+    conn = aioredis.Connection(host='127.0.0.1', port=port, protocol=2)
+    await conn.connect()
+    f1 = asyncio.ensure_future(conn.send_command('GET', 'a'))
+    f2 = asyncio.ensure_future(conn.send_command('GET', 'b'))
+    f3 = asyncio.ensure_future(conn.send_command('GET', 'c'))
+    out = await asyncio.gather(f1, f2, f3)
+    assert out == [b'A', b'B', b'C'], out
+    await conn.aclose()
+
+
+res3, recs3 = run_async(plan3, body3)
+assert recs3 == [[b'GET', b'a'], [b'GET', b'b'], [b'GET', b'c']], recs3
+print('809 concurrent commands ok')
+
+# ---- 4) Async Pipeline 事务（MULTI/EXEC） + 非事务错误元素 ----
+plan4 = [
+    {'reply': b'+OK\r\n'},
+    {'reply': b'+QUEUED\r\n'},
+    {'reply': b'+QUEUED\r\n'},
+    {'reply': b'+QUEUED\r\n'},
+    {'reply': b'*3\r\n+OK\r\n:2\r\n$2\r\nv2\r\n'},
+]
+
+
+async def body4(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port, protocol=2)
+    p = r.pipeline()
+    p.set('k', 'v').incr('n').get('k')
+    assert len(p) == 3
+    out = await p.execute()
+    assert out == [True, 2, b'v2'], out
+    await r.aclose()
+
+
+res4, recs4 = run_async(plan4, body4)
+assert recs4 == [
+    [b'MULTI'],
+    [b'SET', b'k', b'v'],
+    [b'INCRBY', b'n', b'1'],
+    [b'GET', b'k'],
+    [b'EXEC'],
+], recs4
+print('809 async pipeline transaction ok')
+
+plan4n = [
+    {'reply': b'+OK\r\n'},
+    {'reply': b'-ERR boom\r\n'},
+    {'reply': b'$1\r\nv\r\n'},
+]
+
+
+async def body4n(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port, protocol=2)
+    p = r.pipeline(transaction=False)
+    p.set('k', 'v')
+    p.execute_command('BAD')
+    p.get('k')
+    out = await p.execute(raise_on_error=False)
+    assert out[0] is True and out[2] == b'v', out
+    assert isinstance(out[1], rexc.ResponseError) and 'boom' in str(out[1]), out[1]
+    await r.aclose()
+
+
+res4n, recs4n = run_async(plan4n, body4n)
+assert recs4n[0] == [b'SET', b'k', b'v'] and recs4n[1] == [b'BAD'], recs4n
+print('809 async pipeline non-transaction ok')
+
+# ---- 5) socket_timeout → TimeoutError + 连接被丢弃 ----
+plan5 = [{'delay': 0.2, 'reply': b'+PONG\r\n'}]
+
+
+async def body5(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port, protocol=2, socket_timeout=0.05)
+    try:
+        await r.ping()
+        raise AssertionError('expected timeout')
+    except rexc.TimeoutError as e:
+        assert str(e).startswith('Timeout reading from'), str(e)
+    assert r.connection_pool._created_connections == 0, r.connection_pool._created_connections
+    await r.aclose()
+
+
+run_async(plan5, body5)
+print('809 timeout aborts connection ok')
+
+# ---- 6) 任务取消 → 断连 + 在途其他 Future 以 ConnectionError 失败 ----
+plan6 = [{'delay': 0.2, 'reply': b'$1\r\na\r\n'}]
+
+
+async def body6(port):
+    conn = aioredis.Connection(host='127.0.0.1', port=port, protocol=2)
+    await conn.connect()
+    f1 = asyncio.ensure_future(conn.send_command('GET', 'a'))
+    await asyncio.sleep(0)
+    f2 = asyncio.ensure_future(conn.send_command('GET', 'b'))
+    await asyncio.sleep(0)
+    f1.cancel()
+    try:
+        await f1
+        raise AssertionError('expected cancel')
+    except asyncio.CancelledError:
+        pass
+    try:
+        await f2
+        raise AssertionError('expected peer failure')
+    except rexc.ConnectionError:
+        pass
+    await conn.aclose()
+
+
+run_async(plan6, body6)
+print('809 cancel aborts in-flight ok')
+
+# ---- 7) 连接超时/失败（本机对未监听回环端口表现为超时） ----
+async def body7():
+    r = aioredis.Redis(host='127.0.0.1', port=1, protocol=2, socket_connect_timeout=0.2)
+    try:
+        await r.ping()
+        raise AssertionError('expected connect failure')
+    except (rexc.TimeoutError, rexc.ConnectionError) as e:
+        s = str(e)
+        assert 'connecting to' in s, s
+    await r.aclose()
+
+
+asyncio.run(body7())
+print('809 connect failure ok')
+
+# ---- 8) 对端断开 → 在途 Future 以 ConnectionError 失败 ----
+plan8 = [{'close': True}]
+
+
+async def body8(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port, protocol=2)
+    try:
+        await r.ping()
+        raise AssertionError('expected closed error')
+    except rexc.ConnectionError as e:
+        assert 'closed' in str(e).lower(), str(e)
+    assert r.connection_pool._created_connections == 0, r.connection_pool._created_connections
+    await r.aclose()
+
+
+run_async(plan8, body8)
+print('809 peer disconnect ok')
+
+# ---- 9) GC 回收对象自动摘除 aio watch 登记 ----
+plan9 = [{'no_read': True, 'delay': 0.05}]
+
+
+async def body9(port):
+    base = __aio_pending()
+
+    def handler(tok, kind, payload):
+        pass
+
+    n = _redis.async_connect(host='127.0.0.1', port=port, mode='async')
+    n.start(handler)
+    assert __aio_pending() > base, (base, __aio_pending())
+    del n
+    gc.collect()
+    gc.collect()
+    assert __aio_pending() == base, (base, __aio_pending())
+
+
+run_async(plan9, body9)
+print('809 gc owner unwatch ok')
+
+# ---- 10) 连接池满额等待归还（max_connections=1 两个并发任务） ----
+plan10 = [
+    {'reply': b'$1\r\na\r\n'},
+    {'reply': b'$1\r\nb\r\n'},
+]
+
+
+async def body10(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port, protocol=2, max_connections=1)
+    t1 = asyncio.ensure_future(r.get('a'))
+    t2 = asyncio.ensure_future(r.get('b'))
+    out = await asyncio.gather(t1, t2)
+    assert out == [b'a', b'b'], out
+    await r.aclose()
+
+
+run_async(plan10, body10)
+print('809 pool wait/reuse ok')
+
+# ---- 11) Async Pipeline WATCH + MULTI/EXEC ----
+plan11 = [
+    {'reply': b'+OK\r\n'},          # WATCH
+    {'reply': b'$2\r\nv1\r\n'},     # GET（立即执行）
+    {'reply': b'+OK\r\n'},          # MULTI
+    {'reply': b'+QUEUED\r\n'},      # SET
+    {'reply': b'*1\r\n+OK\r\n'},    # EXEC
+]
+
+
+async def body11(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port, protocol=2)
+    p = r.pipeline()
+    await p.watch('k')
+    assert p.watching is True
+    assert await p.get('k') == b'v1'
+    p.multi()
+    p.set('k', 'v2')
+    out = await p.execute()
+    assert out == [True], out
+    assert p.watching is False
+    await r.aclose()
+
+
+res11, recs11 = run_async(plan11, body11)
+assert recs11[0] == [b'WATCH', b'k'] and recs11[1] == [b'GET', b'k'], recs11
+assert recs11[2] == [b'MULTI'] and recs11[4] == [b'EXEC'], recs11
+print('809 watch transaction ok')
+
+# ---- 12) async from_url 参数解析 ----
+r12 = aioredis.from_url('redis://127.0.0.1:6399/3?protocol=2')
+kw12 = r12.get_connection_kwargs()
+assert kw12['host'] == '127.0.0.1' and kw12['port'] == 6399
+assert kw12['db'] == 3 and kw12['protocol'] == 2
+print('809 from_url ok')
+
+print('809 done')

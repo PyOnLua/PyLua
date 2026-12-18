@@ -1,0 +1,439 @@
+# redis.asyncio.connection — 异步连接（基于原生 _redis.async_connect + VM aio 事件桥）
+# ============================================================================
+# 线程/事件模型：全部回调在 owner 事件循环线程执行；不建后台线程。
+# 超时/取消策略：脚本用 asyncio.wait_for / 任务取消包装等待；取消在途命令即
+# 断开该连接（迟到回复随连接丢弃），其余在途 Future 以 ConnectionError 失败。
+# ============================================================================
+import asyncio
+import time
+import _redis as _native
+import redis.exceptions as rexc
+from redis.exceptions import parse_error
+from redis._parsers.encoders import Encoder
+
+DEFAULT_RESP_VERSION = 3
+
+
+def _error_text(rep):
+    m = _native.error_message(rep)
+    if m is None:
+        return ''
+    if isinstance(m, (bytes, bytearray)):
+        return bytes(m).decode('utf-8', 'replace')
+    return str(m)
+
+
+class AbstractConnection:
+    pass
+
+
+class Connection(AbstractConnection):
+    def __init__(
+        self,
+        host='localhost',
+        port=6379,
+        socket_timeout=None,
+        socket_connect_timeout=None,
+        socket_keepalive=False,
+        socket_keepalive_options=None,
+        connection_pool=None,
+        unix_socket_path=None,
+        encoding='utf-8',
+        encoding_errors='strict',
+        decode_responses=False,
+        protocol=None,
+        legacy_responses=True,
+        client_name=None,
+        db=0,
+        password=None,
+        username=None,
+        retry_on_timeout=False,
+        health_check_interval=0,
+        ssl=False,
+        ssl_ca_certs=None,
+        ssl_ca_path=None,
+        ssl_certfile=None,
+        ssl_keyfile=None,
+        ssl_cert_reqs='required',
+        ssl_check_hostname=True,
+        ssl_minimum_version=None,
+        ssl_ciphers=None,
+        server_hostname=None,
+        **kwargs
+    ):
+        self.host = host
+        self.port = port
+        self.db = db
+        self.username = username
+        self.password = password
+        self.unix_socket_path = unix_socket_path
+        self.encoding = encoding
+        self.encoding_errors = encoding_errors
+        self.decode_responses = decode_responses
+        self.socket_timeout = socket_timeout
+        self.socket_connect_timeout = socket_connect_timeout
+        self.socket_keepalive = socket_keepalive
+        self.socket_keepalive_options = socket_keepalive_options
+        self.connection_pool = connection_pool
+        self.retry_on_timeout = retry_on_timeout
+        self.health_check_interval = health_check_interval
+        self.client_name = client_name
+        self.legacy_responses = legacy_responses
+        self.ssl = ssl
+        self.extra_kwargs = kwargs
+
+        self._user_protocol = protocol
+        self.protocol = protocol if protocol is not None else DEFAULT_RESP_VERSION
+        self._resp2_fallback = False
+        self._native = None
+        self._pending = {}       # token -> raw Future
+        self._next_token = 1
+        self._connect_fut = None
+        self._transport_ok = False
+        self._connected = False
+        self._closed = True
+        self._health_check_time = 0
+        self.handshake_metadata = None
+        self.encoder = Encoder(encoding, encoding_errors, decode_responses)
+
+    # ---- 状态 ----
+
+    @property
+    def is_connected(self):
+        return self._native is not None and self._connected and self._native.is_connected()
+
+    def __repr__(self):
+        return '<AsyncConnection host=%s port=%s db=%s>' % (self.host, self.port, self.db)
+
+    # ---- 事件分发（native dispatcher 回调，在事件循环线程同步执行） ----
+
+    def _on_event(self, token, kind, payload):
+        if token == 0:
+            if kind == 2:
+                self._transport_ok = True
+                cf = self._connect_fut
+                if cf is not None and not cf.done():
+                    try:
+                        cf.set_result(True)
+                    except Exception:
+                        pass
+            elif kind == 1:
+                msg = payload if isinstance(payload, str) else (str(payload) if payload is not None else 'Connection closed')
+                self._transport_ok = False
+                self._connected = False
+                self._closed = True
+                cf = self._connect_fut
+                if cf is not None and not cf.done():
+                    try:
+                        cf.set_exception(rexc.ConnectionError(msg))
+                    except Exception:
+                        pass
+                self._fail_pending(msg)
+            return
+        fut = self._pending.pop(token, None)
+        if fut is None or fut.done():
+            return
+        if kind == 0:
+            try:
+                fut.set_result(payload)
+            except Exception:
+                pass
+        else:
+            msg = payload if isinstance(payload, str) else (str(payload) if payload is not None else 'Connection error')
+            try:
+                fut.set_exception(rexc.ConnectionError(msg))
+            except Exception:
+                pass
+
+    def _fail_pending(self, msg):
+        tokens = list(self._pending.keys())
+        for tok in tokens:
+            fut = self._pending.pop(tok, None)
+            if fut is not None and not fut.done():
+                try:
+                    fut.set_exception(rexc.ConnectionError(msg))
+                except Exception:
+                    pass
+
+    def _make_fut_cb(self, token):
+        def _cb(fut):
+            self._on_cmd_fut_done(fut, token)
+        return _cb
+
+    def _on_cmd_fut_done(self, fut, token):
+        # 等待方取消（含 wait_for 超时）→ 放弃并断开整条连接
+        if fut.cancelled():
+            if token in self._pending:
+                self._pending.pop(token, None)
+                self._abort_sync('Connection closed due to cancelled request')
+
+    # ---- 连接/断开 ----
+
+    def _drop_native(self):
+        n = self._native
+        self._native = None
+        if n is not None:
+            try:
+                n.close()
+            except Exception:
+                pass
+        self._connected = False
+        self._transport_ok = False
+        self._closed = True
+
+    def _abort_sync(self, reason):
+        self._transport_ok = False
+        self._connected = False
+        self._closed = True
+        self._fail_pending(reason)
+        cf = self._connect_fut
+        if cf is not None and not cf.done():
+            try:
+                cf.set_exception(rexc.ConnectionError(reason))
+            except Exception:
+                pass
+        n = self._native
+        self._native = None
+        if n is not None:
+            try:
+                n.close()
+            except Exception:
+                pass
+
+    async def connect(self):
+        if self.is_connected:
+            return
+        proto = self._user_protocol
+        if proto is not None and proto not in (2, 3):
+            raise rexc.ConnectionError('protocol must be either 2 or 3')
+        if self.ssl:
+            raise rexc.ConnectionError('redis TLS connection is not implemented yet')
+        self.protocol = proto if proto is not None else DEFAULT_RESP_VERSION
+        self._resp2_fallback = False
+        self._drop_native()
+        self._closed = False
+        self._connected = False
+        self._transport_ok = False
+        self._pending = {}
+        try:
+            n = _native.async_connect(
+                host=self.host,
+                port=self.port,
+                unix_socket=self.unix_socket_path,
+                keepalive=self.socket_keepalive,
+                mode='async',
+                connect_timeout=self.socket_connect_timeout,
+            )
+        except Exception:
+            self._closed = True
+            raise
+        self._native = n
+        self._connect_fut = asyncio.get_running_loop().create_future()
+        try:
+            n.start(self._on_event)
+        except Exception:
+            self._drop_native()
+            raise
+        try:
+            if self.socket_connect_timeout is not None:
+                try:
+                    await asyncio.wait_for(self._connect_fut, self.socket_connect_timeout)
+                except TimeoutError:
+                    self._drop_native()
+                    raise rexc.TimeoutError('Timeout connecting to server')
+            else:
+                await self._connect_fut
+        except Exception:
+            self._drop_native()
+            raise
+        self._transport_ok = True
+        try:
+            await self._handshake()
+            self._connected = True
+            self._health_check_time = time.time()
+        except Exception:
+            self._abort_sync('Connection closed')
+            raise
+
+    async def _raw_command_await(self, *args):
+        raw_fut = self.queue_command(*args)
+        raw = await self._await_raw(raw_fut)
+        if _native.is_error_reply(raw):
+            raise parse_error(_error_text(raw))
+        return self._convert_value(raw, False)
+
+    async def _handshake(self):
+        if self.protocol >= 3:
+            args = ['HELLO', 3]
+            if self.password is not None:
+                user = self.username if self.username else 'default'
+                args.extend(['AUTH', user, self.password])
+            try:
+                reply = await self._raw_command_await(*args)
+                self.handshake_metadata = reply
+            except rexc.ResponseError as e:
+                low = str(e).lower()
+                while low.startswith('err '):
+                    low = low[4:]
+                if self._user_protocol is None and ('unknown command' in low or 'noproto' in low):
+                    self.protocol = 2
+                    self._resp2_fallback = True
+                else:
+                    raise
+            if self.protocol >= 3:
+                if self.db != 0:
+                    await self._raw_command_await('SELECT', self.db)
+                if self.client_name:
+                    await self._raw_command_await('CLIENT', 'SETNAME', self.client_name)
+                return
+        await self._auth_resp2()
+        if self.db != 0:
+            await self._raw_command_await('SELECT', self.db)
+        if self.client_name:
+            await self._raw_command_await('CLIENT', 'SETNAME', self.client_name)
+
+    async def _auth_resp2(self):
+        if self.password is None:
+            return
+        if self.username:
+            need_single = False
+            try:
+                await self._raw_command_await('AUTH', self.username, self.password)
+            except rexc.ResponseError as e:
+                if 'wrong number of arguments' in str(e).lower():
+                    need_single = True
+                else:
+                    raise
+            if not need_single:
+                return
+        await self._raw_command_await('AUTH', self.password)
+
+    async def disconnect(self):
+        self._abort_sync('Connection closed')
+
+    async def aclose(self):
+        await self.disconnect()
+
+    async def close(self):
+        await self.disconnect()
+
+    async def reset(self):
+        await self.disconnect()
+        await self.connect()
+
+    async def __aenter__(self):
+        await self.connect()
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.disconnect()
+        return False
+
+    # ---- 编解码与回复转换 ----
+
+    def _convert_value(self, v, disable_decoding):
+        if _native.is_error_reply(v):
+            return parse_error(_error_text(v))
+        if _native.is_bignum(v):
+            return int(_native.bignum_value(v))
+        if isinstance(v, (bytes, bytearray)):
+            if self.decode_responses and not disable_decoding:
+                return bytes(v).decode(self.encoding, self.encoding_errors)
+            return bytes(v)
+        if isinstance(v, list):
+            return [self._convert_value(x, disable_decoding) for x in v]
+        if isinstance(v, tuple):
+            return tuple(self._convert_value(x, disable_decoding) for x in v)
+        if isinstance(v, dict):
+            out = {}
+            for k in v:
+                out[self._convert_value(k, disable_decoding)] = self._convert_value(v[k], disable_decoding)
+            return out
+        return v
+
+    def encode_command(self, *args):
+        first = args[0]
+        if isinstance(first, (bytes, bytearray)):
+            head = bytes(first).decode('utf-8', 'replace').split()
+        elif isinstance(first, str):
+            head = first.split()
+        else:
+            head = [first]
+        out = [self.encoder.encode(a) for a in head]
+        for a in args[1:]:
+            out.append(self.encoder.encode(a))
+        return out
+
+    # ---- 命令收发 ----
+
+    def _queue_encoded(self, argv):
+        if self._native is None or self._closed or not self._transport_ok:
+            raise rexc.ConnectionError('Connection is closed')
+        loop = asyncio.get_running_loop()
+        tok = self._next_token
+        self._next_token = tok + 1
+        fut = loop.create_future()
+        self._pending[tok] = fut
+        fut.add_done_callback(self._make_fut_cb(tok))
+        try:
+            self._native.command(argv, tok)
+        except Exception:
+            self._pending.pop(tok, None)
+            if not fut.done():
+                fut.cancel()
+            raise
+        return fut
+
+    def queue_command(self, *args):
+        '入队命令：返回绑定该命令的 raw Future（不等待，供并发任务/Pipeline 批量提交）'
+        return self._queue_encoded(self.encode_command(*args))
+
+    async def _await_raw(self, raw_fut):
+        if self.socket_timeout is None:
+            return await raw_fut
+        try:
+            return await asyncio.wait_for(raw_fut, self.socket_timeout)
+        except TimeoutError:
+            msg = 'Timeout reading from %s:%d' % (self.host, self.port)
+            self._abort_sync(msg)
+            raise rexc.TimeoutError(msg)
+
+    async def finish_response(self, raw_fut, disable_decoding=False):
+        raw = await self._await_raw(raw_fut)
+        if _native.is_error_reply(raw):
+            exc = parse_error(_error_text(raw))
+            if isinstance(exc, rexc.ConnectionError):
+                self._abort_sync(str(exc))
+            raise exc
+        return self._convert_value(raw, disable_decoding)
+
+    async def send_command(self, *args):
+        '发送单条命令并等待转换后的应答（服务端错误以异常抛出）'
+        raw_fut = self.queue_command(*args)
+        return await self.finish_response(raw_fut)
+
+    async def health_check(self):
+        if not self.health_check_interval:
+            return
+        now = time.time()
+        if now - self._health_check_time < self.health_check_interval:
+            return
+        try:
+            await self.send_command('PING')
+            self._health_check_time = now
+        except Exception:
+            self._abort_sync('health check failed')
+            raise
+
+
+class UnixDomainSocketConnection(Connection):
+    def __init__(self, path='', **kwargs):
+        if path:
+            kwargs['unix_socket_path'] = path
+        Connection.__init__(self, **kwargs)
+
+
+class SSLConnection(Connection):
+    def __init__(self, **kwargs):
+        kwargs['ssl'] = True
+        Connection.__init__(self, **kwargs)

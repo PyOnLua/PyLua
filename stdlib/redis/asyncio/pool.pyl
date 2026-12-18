@@ -1,0 +1,187 @@
+# redis.asyncio.pool — 异步连接池（单事件循环；满额时用 Future 排队等待归还）
+import asyncio
+from redis.exceptions import ConnectionError, MaxConnectionsError
+from redis.asyncio.connection import Connection
+from redis._parsers.encoders import Encoder
+
+
+class ConnectionPool:
+    def __init__(self, connection_class=Connection, max_connections=None, **connection_kwargs):
+        if max_connections is not None:
+            if not isinstance(max_connections, int) or max_connections < 0:
+                raise ValueError('"max_connections" must be a positive integer')
+        self.connection_class = connection_class
+        self.connection_kwargs = connection_kwargs
+        self.max_connections = max_connections
+        self._available = []
+        self._in_use = []
+        self._waiters = []
+        self._created_connections = 0
+        self.encoder = Encoder(
+            connection_kwargs.get('encoding', 'utf-8'),
+            connection_kwargs.get('encoding_errors', 'strict'),
+            connection_kwargs.get('decode_responses', False),
+        )
+
+    def __repr__(self):
+        return '%s(connection_class=%s)' % (self.__class__.__name__, self.connection_class)
+
+    def get_encoder(self):
+        return self.encoder
+
+    def get_protocol(self):
+        return self.connection_kwargs.get('protocol')
+
+    def make_connection(self):
+        self._created_connections += 1
+        return self.connection_class(**self.connection_kwargs)
+
+    async def ensure_connection(self, connection, command_name=None):
+        if connection.is_connected:
+            if connection.health_check_interval:
+                await connection.health_check()
+            return
+        await connection.connect()
+
+    def _wake_one(self):
+        while self._waiters:
+            w = self._waiters.pop(0)
+            if not w.done():
+                try:
+                    w.set_result(True)
+                except Exception:
+                    pass
+                return
+
+    async def get_connection(self, command_name=None, *keys, **options):
+        while True:
+            if self._available:
+                conn = self._available.pop()
+                self._in_use.append(conn)
+                try:
+                    await self.ensure_connection(conn, command_name)
+                except Exception:
+                    self._discard(conn)
+                    raise
+                return conn
+            if self.max_connections is None or self._created_connections < self.max_connections:
+                conn = self.make_connection()
+                self._in_use.append(conn)
+                try:
+                    await self.ensure_connection(conn, command_name)
+                except Exception:
+                    self._discard(conn)
+                    raise
+                return conn
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            self._waiters.append(fut)
+            try:
+                await fut
+            finally:
+                if fut in self._waiters:
+                    self._waiters.remove(fut)
+
+    def release(self, connection):
+        if connection in self._in_use:
+            self._in_use.remove(connection)
+        self._available.append(connection)
+        self._wake_one()
+
+    def _discard(self, connection):
+        if connection in self._in_use:
+            self._in_use.remove(connection)
+        if connection in self._available:
+            self._available.remove(connection)
+        try:
+            connection._abort_sync('Connection discarded')
+        except Exception:
+            pass
+        if self._created_connections > 0:
+            self._created_connections -= 1
+        self._wake_one()
+
+    def discard(self, connection):
+        self._discard(connection)
+
+    async def disconnect(self, inuse_connections=True):
+        for conn in self._available:
+            try:
+                await conn.disconnect()
+            except Exception:
+                pass
+        self._available = []
+        if inuse_connections:
+            for conn in self._in_use:
+                try:
+                    await conn.disconnect()
+                except Exception:
+                    pass
+            self._in_use = []
+            self._created_connections = 0
+        else:
+            self._created_connections = len(self._in_use)
+        self._wake_one()
+
+    async def aclose(self):
+        await self.disconnect(inuse_connections=True)
+
+    async def close(self):
+        await self.disconnect(inuse_connections=True)
+
+    async def reset(self):
+        await self.disconnect(inuse_connections=True)
+
+
+class BlockingConnectionPool(ConnectionPool):
+    def __init__(
+        self,
+        max_connections=50,
+        timeout=20,
+        connection_class=Connection,
+        queue_class=None,
+        **connection_kwargs
+    ):
+        ConnectionPool.__init__(
+            self,
+            connection_class=connection_class,
+            max_connections=max_connections,
+            **connection_kwargs
+        )
+        self.timeout = timeout
+
+    async def get_connection(self, command_name=None, *keys, **options):
+        while True:
+            if self._available:
+                conn = self._available.pop()
+                self._in_use.append(conn)
+                try:
+                    await self.ensure_connection(conn, command_name)
+                except Exception:
+                    self._discard(conn)
+                    raise
+                return conn
+            if self.max_connections is None or self._created_connections < self.max_connections:
+                conn = self.make_connection()
+                self._in_use.append(conn)
+                try:
+                    await self.ensure_connection(conn, command_name)
+                except Exception:
+                    self._discard(conn)
+                    raise
+                return conn
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            self._waiters.append(fut)
+            try:
+                if self.timeout is None:
+                    await fut
+                else:
+                    await asyncio.wait_for(fut, self.timeout)
+            except TimeoutError:
+                if fut in self._waiters:
+                    self._waiters.remove(fut)
+                raise ConnectionError('No connection available.')
+            finally:
+                if fut in self._waiters:
+                    self._waiters.remove(fut)

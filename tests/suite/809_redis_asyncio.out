@@ -1,0 +1,14 @@
+809 basic client ok
+809 resp3 handshake ok
+809 concurrent commands ok
+809 async pipeline transaction ok
+809 async pipeline non-transaction ok
+809 timeout aborts connection ok
+809 cancel aborts in-flight ok
+809 connect failure ok
+809 peer disconnect ok
+809 gc owner unwatch ok
+809 pool wait/reuse ok
+809 watch transaction ok
+809 from_url ok
+809 done

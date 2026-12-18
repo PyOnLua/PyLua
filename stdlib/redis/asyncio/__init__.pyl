@@ -1,0 +1,32 @@
+# redis.asyncio — 异步 Redis 客户端包（基于 VM 原生 aio 事件桥 + hiredis 异步上下文）
+import redis.exceptions as exceptions
+from redis.exceptions import (
+    AuthenticationError,
+    AuthenticationWrongNumberOfArgsError,
+    BusyLoadingError,
+    ConnectionError,
+    DataError,
+    InvalidResponse,
+    MaxConnectionsError,
+    PubSubError,
+    RedisError,
+    ResponseError,
+    TimeoutError,
+    WatchError,
+)
+from redis.asyncio.connection import (
+    Connection,
+    SSLConnection,
+    UnixDomainSocketConnection,
+)
+from redis.asyncio.pool import ConnectionPool, BlockingConnectionPool
+from redis.asyncio.client import Redis, StrictRedis
+from redis.asyncio.pipeline import Pipeline
+
+
+def from_url(url, **kwargs):
+    return Redis.from_url(url, **kwargs)
+
+
+async def create_redis(url, **kwargs):
+    return Redis.from_url(url, **kwargs)

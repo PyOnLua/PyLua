@@ -66,3 +66,5 @@ pyl_value redis_error_message(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v);
 pyl_value redis_bignum_text(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v);
 // 模块 connect 入口
 pyl_value redis_f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user);
+// 模块 async_connect 入口（redis_async.cpp）
+pyl_value redis_f_async_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user);

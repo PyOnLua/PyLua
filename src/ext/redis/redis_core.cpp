@@ -78,6 +78,7 @@ extern "C" pyl_value pyl_module__redis(const pyl_ApiV1 *api, pyl_vm *vm, uint32_
     api->module_set(vm, m, "abi_version", api->new_function(vm, f_abi_version, NULL));
     api->module_set(vm, m, "ABI_VERSION", api->new_int(vm, PYL_ABI_VERSION));
     api->module_set(vm, m, "connect", api->new_function(vm, redis_f_connect, NULL));
+    api->module_set(vm, m, "async_connect", api->new_function(vm, redis_f_async_connect, NULL));
     api->module_set(vm, m, "is_error_reply", api->new_function(vm, f_is_error_reply, NULL));
     api->module_set(vm, m, "error_message", api->new_function(vm, f_error_message, NULL));
     api->module_set(vm, m, "is_bignum", api->new_function(vm, f_is_bignum, NULL));

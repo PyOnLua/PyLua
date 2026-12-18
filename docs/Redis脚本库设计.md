@@ -661,5 +661,6 @@ stdlib/redis/
 
 - P1–P6 已完成并提交：`third_party/hiredis/`（1.5.1 最小集 + MANIFEST）、`src/ext/redis/`（`redis_core.cpp`/`redis_conn.cpp`/`redis_reply.cpp`）、`stdlib/redis/`（`exceptions`/`utils`/`_parsers/encoders`/`_parsers/helpers`/`_parsers/response_callbacks`/`connection`/`pool`/`client`/`pipeline`/`pubsub`/`commands/*`）、`build.sh`/`CMakeLists.txt`/`tools/embed_stdlib.py` 接线；离线 suite 用例 `803`–`808` 与 fake RESP server `tests/suite/pyl_redis_fake_srv.pyl`。
 - 实际测试框架与计划差异：仓库脚本扩展名为 `.pyl`，fake server 用 `pyl_redis_fake_srv.pyl`；suite 编号从 `803` 起（795–802 已被既有审核用例占用）。
-- P6 的 TLS 部分与 P7（`redis.asyncio`）、P8 中 Streams 收尾/真实 Redis 联调/`tests/redis/` 未实施，已记入 `docs/已知问题.md` §3.6。
+- P7 `redis.asyncio` 也已实施（2026-12-18）：原生 `src/ext/redis/redis_async.cpp`（`redisAsyncContext` + 自定义 `redisAsyncEv` → `aio_watch_cb`/`aio_unwatch`，回调/断开经脚本 dispatcher 持久句柄 + `mark_slots` 通知，owner GC 自动摘除登记）与脚本 `stdlib/redis/asyncio/`（`connection`/`pool`/`client`/`pipeline`/`__init__`，`Redis`/`StrictRedis`/`Connection`/`ConnectionPool`/`BlockingConnectionPool`/`Pipeline`/`from_url`）；离线用例 `tests/suite/809_redis_asyncio.pyl`（连接/握手、并发、Pipeline 事务/非事务/WATCH、超时/取消断连、对端断开、GC watch 摘除、池等待、from_url，含 GC stress）。
+- P6 的 TLS 部分、async PubSub（V2.1）、P8 中 Streams 收尾/真实 Redis 联调/`tests/redis/` 未实施，已记入 `docs/已知问题.md` §3.6。
 - 验收口径：`./build.sh check`、`build/tests`、现有 suite 全绿 + `803`–`808` 离线用例通过；真实 Redis/Valkey 环境缺失，未做联调。

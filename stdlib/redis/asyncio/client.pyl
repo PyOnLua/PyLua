@@ -1,0 +1,303 @@
+# redis.asyncio.client — 异步 Redis 客户端（redis.asyncio 兼容外形）
+# ============================================================================
+# 命令方法复用同步 mixin（redis.commands.*）：mixin 方法返回 self.execute_command(...)
+# 的协程，async execute_command 使 `await r.get(...)` 成立；Pipeline 则把
+# execute_command 重写为入队（返回 self，链式同步），批处理在 await execute()。
+# ============================================================================
+import asyncio
+import redis.exceptions as rexc
+from redis.utils import parse_url
+from redis.asyncio.connection import (
+    Connection,
+    UnixDomainSocketConnection,
+    SSLConnection,
+)
+from redis.asyncio.pool import ConnectionPool
+from redis._parsers.response_callbacks import (
+    CaseInsensitiveDict,
+    get_response_callbacks,
+    _get_response_callback,
+)
+from redis.commands.keys import KeysCommands
+from redis.commands.strings import StringCommands
+from redis.commands.lists import ListCommands
+from redis.commands.hashes import HashCommands
+from redis.commands.sets import SetCommands
+from redis.commands.sorted_sets import SortedSetCommands
+from redis.commands.bitmaps import BitmapCommands
+from redis.commands.hyperloglog import HyperLogLogCommands
+from redis.commands.geo import GeoCommands
+from redis.commands.server import ServerCommands
+from redis.commands.pubsub_cmds import PubSubCommands
+from redis.commands.scripting import ScriptingCommands
+
+EMPTY_RESPONSE = 'EMPTY_RESPONSE'
+NEVER_DECODE = 'NEVER_DECODE'
+
+
+class AsyncScript:
+    def __init__(self, registered_client, script):
+        self.registered_client = registered_client
+        self.script = script
+        self.sha = None
+
+    async def __call__(self, keys=(), args=(), client=None):
+        if client is None:
+            client = self.registered_client
+        if not self.sha:
+            self.sha = await client.script_load(self.script)
+        try:
+            return await client.evalsha(self.sha, len(keys), *keys, *args)
+        except rexc.NoScriptError:
+            self.sha = await client.script_load(self.script)
+            return await client.evalsha(self.sha, len(keys), *keys, *args)
+
+
+class Redis(
+    KeysCommands,
+    StringCommands,
+    ListCommands,
+    HashCommands,
+    SetCommands,
+    SortedSetCommands,
+    BitmapCommands,
+    HyperLogLogCommands,
+    GeoCommands,
+    ServerCommands,
+    PubSubCommands,
+    ScriptingCommands,
+):
+    def __init__(
+        self,
+        host='localhost',
+        port=6379,
+        db=0,
+        password=None,
+        socket_timeout=None,
+        socket_connect_timeout=None,
+        socket_keepalive=False,
+        socket_keepalive_options=None,
+        connection_pool=None,
+        unix_socket_path=None,
+        encoding='utf-8',
+        encoding_errors='strict',
+        decode_responses=False,
+        protocol=None,
+        legacy_responses=True,
+        client_name=None,
+        health_check_interval=0,
+        retry_on_timeout=False,
+        ssl=False,
+        ssl_ca_certs=None,
+        ssl_ca_path=None,
+        ssl_certfile=None,
+        ssl_keyfile=None,
+        ssl_cert_reqs='required',
+        ssl_check_hostname=True,
+        ssl_minimum_version=None,
+        ssl_ciphers=None,
+        server_hostname=None,
+        single_connection_client=False,
+        connection_class=None,
+        max_connections=None,
+        **kwargs
+    ):
+        self._single_connection_client = single_connection_client
+        if connection_pool is None:
+            if connection_class is None:
+                connection_class = Connection
+            conn_kwargs = dict(kwargs)
+            conn_kwargs['host'] = host
+            conn_kwargs['port'] = port
+            conn_kwargs['db'] = db
+            conn_kwargs['password'] = password
+            conn_kwargs['socket_timeout'] = socket_timeout
+            conn_kwargs['socket_connect_timeout'] = socket_connect_timeout
+            conn_kwargs['socket_keepalive'] = socket_keepalive
+            conn_kwargs['socket_keepalive_options'] = socket_keepalive_options
+            conn_kwargs['unix_socket_path'] = unix_socket_path
+            conn_kwargs['encoding'] = encoding
+            conn_kwargs['encoding_errors'] = encoding_errors
+            conn_kwargs['decode_responses'] = decode_responses
+            conn_kwargs['protocol'] = protocol
+            conn_kwargs['legacy_responses'] = legacy_responses
+            conn_kwargs['client_name'] = client_name
+            conn_kwargs['health_check_interval'] = health_check_interval
+            conn_kwargs['retry_on_timeout'] = retry_on_timeout
+            conn_kwargs['ssl'] = ssl
+            conn_kwargs['ssl_ca_certs'] = ssl_ca_certs
+            conn_kwargs['ssl_ca_path'] = ssl_ca_path
+            conn_kwargs['ssl_certfile'] = ssl_certfile
+            conn_kwargs['ssl_keyfile'] = ssl_keyfile
+            conn_kwargs['ssl_cert_reqs'] = ssl_cert_reqs
+            conn_kwargs['ssl_check_hostname'] = ssl_check_hostname
+            conn_kwargs['ssl_minimum_version'] = ssl_minimum_version
+            conn_kwargs['ssl_ciphers'] = ssl_ciphers
+            conn_kwargs['server_hostname'] = server_hostname
+            self.connection_pool = ConnectionPool(
+                connection_class=connection_class,
+                max_connections=max_connections,
+                **conn_kwargs
+            )
+        else:
+            self.connection_pool = connection_pool
+        self.response_callbacks = CaseInsensitiveDict(
+            get_response_callbacks(protocol, legacy_responses)
+        )
+        self._protocol = protocol
+        self._legacy_responses = legacy_responses
+
+    def __repr__(self):
+        return '<%s %s>' % (self.__class__.__name__, repr(self.connection_pool))
+
+    # ---- 配置访问 ----
+
+    def get_encoder(self):
+        return self.connection_pool.get_encoder()
+
+    def get_connection_kwargs(self):
+        return dict(self.connection_pool.connection_kwargs)
+
+    def set_response_callback(self, command, callback):
+        self.response_callbacks[command] = callback
+
+    def get_response_callbacks(self):
+        return self.response_callbacks
+
+    # ---- 执行 ----
+
+    async def parse_response(self, connection, command_name, raw_fut, **options):
+        try:
+            never_decode = options.pop(NEVER_DECODE, False)
+            response = await connection.finish_response(raw_fut, disable_decoding=never_decode)
+        except rexc.ResponseError:
+            if EMPTY_RESPONSE in options:
+                return options[EMPTY_RESPONSE]
+            raise
+        if EMPTY_RESPONSE in options:
+            options.pop(EMPTY_RESPONSE)
+        if 'keys' in options:
+            options.pop('keys')
+        if connection._resp2_fallback:
+            callback = _get_response_callback(self.response_callbacks, command_name, connection)
+        else:
+            callback = self.response_callbacks.get(command_name)
+        if callback is not None:
+            return callback(response, **options)
+        return response
+
+    async def execute_command(self, *args, **options):
+        if not args:
+            raise ValueError('execute_command requires at least one argument')
+        conn = await self.connection_pool.get_connection(args[0])
+        discard = False
+        res = None
+        try:
+            raw_fut = conn.queue_command(*args)
+            res = await self.parse_response(conn, args[0], raw_fut, **options)
+        except rexc.ResponseError:
+            raise
+        except BaseException:
+            discard = True
+            raise
+        finally:
+            if discard or not conn.is_connected:
+                self.connection_pool.discard(conn)
+            else:
+                self.connection_pool.release(conn)
+        return res
+
+    # ---- 异步迭代覆写（同步 mixin 的 _iter 是同步生成器，不能直接复用） ----
+
+    async def scan_iter(self, match=None, count=None, _type=None, **kwargs):
+        cursor = 0
+        while True:
+            cursor, keys = await self.scan(cursor=cursor, match=match, count=count, _type=_type, **kwargs)
+            for k in keys:
+                yield k
+            if cursor == 0:
+                break
+
+    async def hscan_iter(self, name, match=None, count=None):
+        cursor = 0
+        while True:
+            cursor, data = await self.hscan(name, cursor=cursor, match=match, count=count)
+            for k in data:
+                yield (k, data[k])
+            if cursor == 0:
+                break
+
+    async def sscan_iter(self, name, match=None, count=None):
+        cursor = 0
+        while True:
+            cursor, data = await self.sscan(name, cursor=cursor, match=match, count=count)
+            for item in data:
+                yield item
+            if cursor == 0:
+                break
+
+    async def zscan_iter(self, name, match=None, count=None, score_cast_func=float):
+        cursor = 0
+        while True:
+            cursor, data = await self.zscan(
+                name, cursor=cursor, match=match, count=count, score_cast_func=score_cast_func
+            )
+            for item in data:
+                yield item
+            if cursor == 0:
+                break
+
+    def register_script(self, script):
+        return AsyncScript(self, script)
+
+    def pipeline(self, transaction=True, shard_hint=None):
+        from redis.asyncio.pipeline import Pipeline
+
+        return Pipeline(self.connection_pool, self.response_callbacks, transaction, shard_hint)
+
+    def pubsub(self, **kwargs):
+        raise NotImplementedError('redis.asyncio PubSub is not implemented yet')
+
+    # ---- 构造/生命周期 ----
+
+    @classmethod
+    def from_pool(cls, connection_pool):
+        return cls(connection_pool=connection_pool)
+
+    @classmethod
+    def from_url(cls, url, **kwargs):
+        params = parse_url(url)
+        cc = params.get('connection_class')
+        if cc is not None:
+            params.pop('connection_class')
+        if 'path' in params:
+            path = params.pop('path')
+            params.setdefault('unix_socket_path', path)
+            if cc is None:
+                cc = UnixDomainSocketConnection
+        for k in kwargs:
+            if k == 'connection_class':
+                cc = kwargs[k]
+            else:
+                params[k] = kwargs[k]
+        if cc == 'UnixDomainSocketConnection':
+            cc = UnixDomainSocketConnection
+        elif cc == 'SSLConnection':
+            cc = SSLConnection
+        return cls(connection_class=cc, **params)
+
+    async def aclose(self):
+        await self.connection_pool.disconnect(inuse_connections=True)
+
+    async def close(self):
+        await self.aclose()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.aclose()
+        return False
+
+
+StrictRedis = Redis

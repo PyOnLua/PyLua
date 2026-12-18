@@ -488,6 +488,7 @@ set(HIREDIS_DIR ${CMAKE_SOURCE_DIR}/third_party/hiredis)
 add_library(_redis MODULE
   src/ext/redis/redis_core.cpp
   src/ext/redis/redis_conn.cpp
+  src/ext/redis/redis_async.cpp
   src/ext/redis/redis_reply.cpp
   ${HIREDIS_DIR}/alloc.c
   ${HIREDIS_DIR}/async.c
