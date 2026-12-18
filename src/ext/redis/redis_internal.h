@@ -48,6 +48,28 @@ struct ConnObj {
     int port;
 };
 
+// TLS 选项（redis_tls.cpp）：naked-None/缺省由脚本层与原生层共同归一化
+struct RedisTlsConfig {
+    int enabled;
+    int verify_peer;
+    int check_hostname;
+    int min_version;
+    std::string ca_certs;
+    std::string ca_path;
+    std::string certfile;
+    std::string keyfile;
+    std::string ciphers;
+    std::string server_hostname;
+    RedisTlsConfig() : enabled(0), verify_peer(1), check_hostname(1), min_version(0) {}
+};
+
+// 解析 connect/async_connect 的 ssl_* / server_hostname 关键字选项；错误登记 pending 并抛 ExtFail
+void redis_tls_parse_opts(const pyl_ApiV1 *api, pyl_vm *vm, RedisTlsConfig &cfg);
+// 为 redisContext 挂接 TLS 传输。do_handshake=0 用于异步连接（由 read/write 回调推进握手）；
+// 失败时写入 c->err/c->errstr 并返回 -1（已创建的 TLS 资源自行清理）
+int redis_tls_attach(redisContext *c, const RedisTlsConfig &cfg, const char *host, int do_handshake,
+                     double timeout);
+
 const pyl_obj_hooks *conn_hooks();
 const pyl_obj_hooks *err_hooks();
 const pyl_obj_hooks *bignum_hooks();

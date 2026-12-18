@@ -1,0 +1,14 @@
+import ssl
+import socket
+
+ctx = ssl.create_default_context(cafile='tests/redis/ca.crt')
+ctx.load_cert_chain('tests/redis/redisclient.crt', 'tests/redis/redisclient.key')
+raw = socket.create_connection(('10.15.80.15', 6379), timeout=5)
+s = ctx.wrap_socket(raw, server_hostname='redis.example.com')
+print('tls version', s.version(), 'cipher', s.cipher())
+print('peercert', s.getpeercert())
+s.sendall(b'*2\r\n$4\r\nAUTH\r\n$8\r\n12qwaszx\r\n')
+print('auth reply', s.recv(4096))
+s.sendall(b'*1\r\n$4\r\nPING\r\n')
+print('ping reply', s.recv(4096))
+s.close()

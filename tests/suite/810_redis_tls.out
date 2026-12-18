@@ -1,0 +1,8 @@
+810 sync tls ok
+810 sync bad hostname ok
+810 sync untrusted ca ok
+810 sync no-verify ok
+810 sync bad certfile ok
+810 async tls ok
+810 async bad hostname ok
+810 done

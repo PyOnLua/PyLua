@@ -80,6 +80,15 @@ class Connection(AbstractConnection):
         self.client_name = client_name
         self.legacy_responses = legacy_responses
         self.ssl = ssl
+        self.ssl_ca_certs = ssl_ca_certs
+        self.ssl_ca_path = ssl_ca_path
+        self.ssl_certfile = ssl_certfile
+        self.ssl_keyfile = ssl_keyfile
+        self.ssl_cert_reqs = ssl_cert_reqs
+        self.ssl_check_hostname = ssl_check_hostname
+        self.ssl_minimum_version = ssl_minimum_version
+        self.ssl_ciphers = ssl_ciphers
+        self.server_hostname = server_hostname
         self.extra_kwargs = kwargs
 
         self._user_protocol = protocol
@@ -206,8 +215,6 @@ class Connection(AbstractConnection):
         proto = self._user_protocol
         if proto is not None and proto not in (2, 3):
             raise rexc.ConnectionError('protocol must be either 2 or 3')
-        if self.ssl:
-            raise rexc.ConnectionError('redis TLS connection is not implemented yet')
         self.protocol = proto if proto is not None else DEFAULT_RESP_VERSION
         self._resp2_fallback = False
         self._drop_native()
@@ -215,15 +222,27 @@ class Connection(AbstractConnection):
         self._connected = False
         self._transport_ok = False
         self._pending = {}
+        native_kwargs = dict(
+            host=self.host,
+            port=self.port,
+            unix_socket=self.unix_socket_path,
+            keepalive=self.socket_keepalive,
+            mode='async',
+            connect_timeout=self.socket_connect_timeout,
+        )
+        if self.ssl or isinstance(self, SSLConnection):
+            native_kwargs['ssl'] = True
+            native_kwargs['ssl_ca_certs'] = self.ssl_ca_certs
+            native_kwargs['ssl_ca_path'] = self.ssl_ca_path
+            native_kwargs['ssl_certfile'] = self.ssl_certfile
+            native_kwargs['ssl_keyfile'] = self.ssl_keyfile
+            native_kwargs['ssl_cert_reqs'] = self.ssl_cert_reqs
+            native_kwargs['ssl_check_hostname'] = self.ssl_check_hostname
+            native_kwargs['ssl_minimum_version'] = self.ssl_minimum_version
+            native_kwargs['ssl_ciphers'] = self.ssl_ciphers
+            native_kwargs['server_hostname'] = self.server_hostname
         try:
-            n = _native.async_connect(
-                host=self.host,
-                port=self.port,
-                unix_socket=self.unix_socket_path,
-                keepalive=self.socket_keepalive,
-                mode='async',
-                connect_timeout=self.socket_connect_timeout,
-            )
+            n = _native.async_connect(**native_kwargs)
         except Exception:
             self._closed = True
             raise

@@ -1,0 +1,160 @@
+# 810 — Redis TLS：原生动态 OpenSSL 传输（sync/async）+ 证书校验/失败路径（离线 TLS fake server）
+# 证书复用 tests/data/ssl（CA/服务端证书），TLS RESP server 在 pyl_redis_tls_srv.pyl。
+import asyncio
+import os
+import threads
+import redis
+import redis.exceptions as rexc
+import redis.asyncio as aioredis
+
+BASE = os.path.join(os.path.dirname(__file__), '..', 'data', 'ssl')
+CA = os.path.join(BASE, 'ca.pem')
+
+
+def start(plan):
+    ch = threads.channel(4)
+    t = threads.spawn('pyl_redis_tls_srv.serve', args=(plan,), channels=[ch])
+    return t, threads.recv(ch)
+
+
+# ---- 1) 同步 SSLConnection：CA + 主机名 127.0.0.1（证书 SAN） ----
+plan1 = [
+    {'reply': b'+PONG\r\n'},
+    {'reply': b'+OK\r\n'},
+    {'reply': b'$5\r\nhello\r\n'},
+]
+t1, port1 = start(plan1)
+r1 = redis.Redis(
+    host='127.0.0.1', port=port1, protocol=2, ssl=True,
+    ssl_ca_certs=CA, socket_connect_timeout=5,
+)
+assert r1.ping() is True
+assert r1.set('k', 'v') is True
+assert r1.get('k') == b'hello'
+r1.close()
+recs1 = threads.join(t1)
+assert recs1 == [[b'PING'], [b'SET', b'k', b'v'], [b'GET', b'k']], recs1
+print('810 sync tls ok')
+
+# ---- 2) 同步：错误主机名 → 证书校验失败（ConnectionError） ----
+t2, port2 = start([])
+try:
+    r2 = redis.Redis(
+        host='127.0.0.1', port=port2, protocol=2, ssl=True,
+        ssl_ca_certs=CA, server_hostname='wrong.example',
+        socket_connect_timeout=5,
+    )
+    r2.ping()
+    raise AssertionError('expected hostname verify failure')
+except Exception as e:
+    assert isinstance(e, rexc.ConnectionError), type(e).__name__
+    msg = str(e).lower()
+    assert 'ssl' in msg or 'certificate' in msg or 'verify' in msg, str(e)
+else:
+    r2.close()
+threads.join(t2)
+print('810 sync bad hostname ok')
+
+# ---- 3) 同步：受信 CA 但未信任（默认路径不含 tests/data/ssl CA）→ 失败 ----
+t3, port3 = start([])
+try:
+    r3 = redis.Redis(
+        host='127.0.0.1', port=port3, protocol=2, ssl=True,
+        server_hostname='127.0.0.1', socket_connect_timeout=5,
+    )
+    r3.ping()
+    raise AssertionError('expected CA verify failure')
+except Exception as e:
+    assert isinstance(e, rexc.ConnectionError), type(e).__name__
+    assert 'certificate' in str(e).lower() or 'ssl' in str(e).lower(), str(e)
+else:
+    r3.close()
+threads.join(t3)
+print('810 sync untrusted ca ok')
+
+# ---- 4) 同步：ssl_cert_reqs=none 不校验证书/主机名 ----
+plan4 = [{'reply': b'+PONG\r\n'}]
+t4, port4 = start(plan4)
+r4 = redis.Redis(
+    host='127.0.0.1', port=port4, protocol=2, ssl=True,
+    ssl_cert_reqs='none', ssl_check_hostname=False,
+    socket_connect_timeout=5,
+)
+assert r4.ping() is True
+r4.close()
+threads.join(t4)
+print('810 sync no-verify ok')
+
+# ---- 5) 同步：客户端证书路径错误给出明确异常（不崩溃） ----
+t5, port5 = start([])
+try:
+    r5 = redis.Redis(
+        host='127.0.0.1', port=port5, protocol=2, ssl=True,
+        ssl_ca_certs=CA, ssl_certfile='/no/such/client.crt',
+        ssl_keyfile='/no/such/client.key', socket_connect_timeout=5,
+    )
+    r5.ping()
+    raise AssertionError('expected client cert load failure')
+except Exception as e:
+    assert isinstance(e, rexc.ConnectionError), type(e).__name__
+    assert 'certificate' in str(e).lower() or 'ssl' in str(e).lower(), str(e)
+else:
+    r5.close()
+threads.join(t5)
+print('810 sync bad certfile ok')
+
+# ---- 6) 异步 SSLConnection + aioredis.Redis ----
+plan6 = [
+    {'reply': b'+PONG\r\n'},
+    {'reply': b'+OK\r\n'},
+    {'reply': b'$2\r\nhi\r\n'},
+]
+
+
+async def body6(port):
+    r = aioredis.Redis(
+        host='127.0.0.1', port=port, protocol=2, ssl=True,
+        ssl_ca_certs=CA, server_hostname='127.0.0.1',
+        socket_connect_timeout=5,
+    )
+    assert await r.ping() is True
+    assert await r.set('k', 'v') is True
+    assert await r.get('k') == b'hi'
+    await r.aclose()
+
+
+t6, port6 = start(plan6)
+asyncio.run(body6(port6))
+recs6 = threads.join(t6)
+assert recs6 == [[b'PING'], [b'SET', b'k', b'v'], [b'GET', b'k']], recs6
+print('810 async tls ok')
+
+# ---- 7) 异步：错误主机名（懒握手在首条命令时失败） ----
+t7, port7 = start([])
+
+
+async def body7(port):
+    r = aioredis.Redis(
+        host='127.0.0.1', port=port, protocol=2, ssl=True,
+        ssl_ca_certs=CA, server_hostname='wrong.example',
+        socket_connect_timeout=5,
+    )
+    try:
+        await r.ping()
+        raise AssertionError('expected async hostname verify failure')
+    finally:
+        await r.aclose()
+
+
+try:
+    asyncio.run(body7(port7))
+except Exception as e:
+    if isinstance(e, AssertionError):
+        raise
+    assert isinstance(e, rexc.ConnectionError), type(e).__name__
+    msg = str(e).lower()
+    assert 'ssl' in msg or 'certificate' in msg or 'verify' in msg, str(e)
+threads.join(t7)
+print('810 async bad hostname ok')
+
+print('810 done')

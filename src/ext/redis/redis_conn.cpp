@@ -547,10 +547,17 @@ pyl_value redis_f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
     else
         REDIS_OPTIONS_SET_TCP(&opt, host.c_str(), port);
 
+    RedisTlsConfig tls;
+    redis_tls_parse_opts(api, vm, tls);
+
     redisContext *c = redisConnectWithOptions(&opt);
     if (!c) {
         api->raise(vm, "_redis: out of memory");
         throw ExtFail{};
+    }
+    if (!c->err && tls.enabled) {
+        double hs_timeout = (has_ct && ct > 0) ? ct : -1;
+        (void)redis_tls_attach(c, tls, host.c_str(), 1, hs_timeout);
     }
     if (c->err) {
         char errstr[128];

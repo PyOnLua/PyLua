@@ -1,0 +1,123 @@
+# redis_ssl_live — 真实 Redis TLS 联调（tests/redis 证书 + 10.15.80.15:6379）
+# 覆盖：同步 SSLConnection（CA + 客户端证书 + 密码 AUTH）、ssl_check_hostname=False、
+# ssl_cert_reqs=none、rediss:// from_url、错误主机名失败；异步 SSLConnection / aioredis。
+import asyncio
+import os
+import redis
+import redis.asyncio as aioredis
+from redis.asyncio.connection import SSLConnection as AsyncSSLConnection
+
+HOST = '10.15.80.15'
+PORT = 6379
+PASSWORD = '12qwaszx'
+BASE = os.path.dirname(__file__) if '__file__' in globals() else 'tests/redis'
+CA = os.path.join(BASE, 'ca.crt')
+CERT = os.path.join(BASE, 'redisclient.crt')
+KEY = os.path.join(BASE, 'redisclient.key')
+SNI_HOST = 'redis.example.com'
+
+# ---- 同步：CA + 客户端证书 + server_hostname ----
+r = redis.Redis(
+    host=HOST, port=PORT, password=PASSWORD,
+    ssl=True, ssl_ca_certs=CA, ssl_certfile=CERT, ssl_keyfile=KEY,
+    server_hostname=SNI_HOST, socket_connect_timeout=5,
+)
+assert r.ping() is True
+r.set('pylonlua:tls:live', 'hello-tls')
+assert r.get('pylonlua:tls:live') == b'hello-tls'
+assert isinstance(r.info('server'), dict)
+r.delete('pylonlua:tls:live')
+r.close()
+print('live sync tls ok')
+
+# ---- 同步：主机名校验关（直连 IP 证书 CN 不匹配但 CA 受信） ----
+r2 = redis.Redis(
+    host=HOST, port=PORT, password=PASSWORD, ssl=True,
+    ssl_ca_certs=CA, ssl_certfile=CERT, ssl_keyfile=KEY,
+    ssl_check_hostname=False, socket_connect_timeout=5,
+)
+assert r2.ping() is True
+r2.close()
+print('live sync no-hostname-check ok')
+
+# ---- 同步：不校验证书链 ----
+r3 = redis.Redis(
+    host=HOST, port=PORT, password=PASSWORD, ssl=True,
+    ssl_cert_reqs='none', ssl_check_hostname=False,
+    ssl_certfile=CERT, ssl_keyfile=KEY, socket_connect_timeout=5,
+)
+assert r3.ping() is True
+r3.close()
+print('live sync no-verify ok')
+
+# ---- 同步：rediss:// URL ----
+url = 'rediss://:%s@%s:%d/0' % (PASSWORD, HOST, PORT)
+r4 = redis.Redis.from_url(
+    url, ssl_ca_certs=CA, ssl_certfile=CERT, ssl_keyfile=KEY,
+    server_hostname=SNI_HOST, socket_connect_timeout=5,
+)
+assert r4.ping() is True
+r4.close()
+print('live sync from_url rediss ok')
+
+# ---- 同步：错误主机名 → 证书校验失败 ----
+try:
+    r5 = redis.Redis(
+        host=HOST, port=PORT, password=PASSWORD, ssl=True,
+        ssl_ca_certs=CA, ssl_certfile=CERT, ssl_keyfile=KEY,
+        server_hostname='wrong.example', socket_connect_timeout=5,
+    )
+    r5.ping()
+    raise AssertionError('expected hostname verify failure')
+except redis.exceptions.ConnectionError as e:
+    assert 'certificate' in str(e).lower() or 'ssl' in str(e).lower(), str(e)
+    print('live sync bad-hostname rejected ok')
+else:
+    r5.close()
+
+
+# ---- 异步：SSLConnection / aioredis ----
+async def amain():
+    conn = AsyncSSLConnection(
+        host=HOST, port=PORT, password=PASSWORD,
+        ssl_ca_certs=CA, ssl_certfile=CERT, ssl_keyfile=KEY,
+        server_hostname=SNI_HOST, socket_connect_timeout=5,
+    )
+    await conn.connect()
+    assert await conn.send_command('PING') == b'PONG'
+    assert await conn.send_command('SET', 'pylonlua:tls:async', 'v') == b'OK'
+    assert await conn.send_command('GET', 'pylonlua:tls:async') == b'v'
+    await conn.send_command('DEL', 'pylonlua:tls:async')
+    await conn.aclose()
+
+    r = aioredis.Redis(
+        host=HOST, port=PORT, password=PASSWORD,
+        ssl=True, ssl_ca_certs=CA, ssl_certfile=CERT, ssl_keyfile=KEY,
+        server_hostname=SNI_HOST, socket_connect_timeout=5,
+    )
+    assert await r.ping() is True
+    assert await r.set('pylonlua:tls:async2', 'v2') is True
+    assert await r.get('pylonlua:tls:async2') == b'v2'
+    await r.delete('pylonlua:tls:async2')
+    await r.aclose()
+
+    bad = AsyncSSLConnection(
+        host=HOST, port=PORT, password=PASSWORD,
+        ssl_ca_certs=CA, ssl_certfile=CERT, ssl_keyfile=KEY,
+        server_hostname='wrong.example', socket_connect_timeout=5,
+    )
+    try:
+        await bad.connect()
+        raise AssertionError('expected async hostname verify failure')
+    except redis.exceptions.ConnectionError as e:
+        assert 'certificate' in str(e).lower() or 'ssl' in str(e).lower(), str(e)
+    finally:
+        try:
+            await bad.aclose()
+        except Exception:
+            pass
+
+
+asyncio.run(amain())
+print('live async tls ok')
+print('redis ssl live test PASS')

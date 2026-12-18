@@ -1,0 +1,109 @@
+# pyl_redis_tls_srv — 离线 TLS mock RESP server（线程 worker VM；证书复用 tests/data/ssl）
+# 由 redis TLS suite 用例经 threads.spawn('pyl_redis_tls_srv.serve', args=(plan,), channels=[ch]) 驱动。
+# plan 与 pyl_redis_fake_srv 同形：no_read / delay / reply / close。
+import os
+import socket
+import ssl
+import threads
+import time
+
+BASE = os.path.join(os.path.dirname(__file__), '..', 'data', 'ssl')
+CERT = os.path.join(BASE, 'server.pem')
+KEY = os.path.join(BASE, 'server.key')
+
+
+class _Reader:
+    def __init__(self, conn):
+        self.c = conn
+        self.buf = b''
+
+    def _need(self, n):
+        while len(self.buf) < n:
+            d = self.c.recv(4096)
+            if not d:
+                return False
+            self.buf = self.buf + d
+        return True
+
+    def readline(self):
+        while True:
+            i = self.buf.find(b'\r\n')
+            if i >= 0:
+                line = self.buf[:i]
+                self.buf = self.buf[i + 2:]
+                return line
+            d = self.c.recv(4096)
+            if not d:
+                return None
+            self.buf = self.buf + d
+
+    def readn(self, n):
+        if not self._need(n):
+            return None
+        out = self.buf[:n]
+        self.buf = self.buf[n:]
+        return out
+
+    def read_cmd(self):
+        line = self.readline()
+        if line is None or not line.startswith(b'*'):
+            return None
+        try:
+            n = int(line[1:].decode('ascii'))
+        except Exception:
+            return None
+        args = []
+        for _ in range(n):
+            l = self.readline()
+            if l is None or not l.startswith(b'$'):
+                return None
+            try:
+                ln = int(l[1:].decode('ascii'))
+            except Exception:
+                return None
+            data = self.readn(ln)
+            if data is None or self.readn(2) is None:
+                return None
+            args.append(data)
+        return args
+
+
+def serve(ch, plan):
+    srv, port = socket.listen(0, '127.0.0.1')
+    threads.send(ch, port)
+    conn, addr = srv.accept()
+    records = []
+    s = None
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(CERT, KEY)
+        s = ctx.wrap_socket(conn, server_side=True)
+        rd = _Reader(s)
+        for step in plan:
+            if not step.get('no_read', False):
+                args = rd.read_cmd()
+                if args is None:
+                    break
+                records.append(args)
+            d = step.get('delay')
+            if d:
+                time.sleep(d)
+            rep = step.get('reply')
+            if rep:
+                try:
+                    s.sendall(rep)
+                except Exception:
+                    break
+            if step.get('close', False):
+                break
+    except Exception:
+        # 客户端证书/主机名校验失败会中断服务端握手；保持记录可 join
+        pass
+    finally:
+        for x in (s, conn, srv):
+            if x is not None:
+                try:
+                    x.close()
+                except Exception:
+                    pass
+    return records

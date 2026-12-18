@@ -543,6 +543,9 @@ pyl_value redis_f_async_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
     // 超时参数由脚本层 wait_for 管理；这里接收以兼容统一选项形状
     (void)kw_or_arg(api, vm, "connect_timeout", -1);
 
+    RedisTlsConfig tls;
+    redis_tls_parse_opts(api, vm, tls);
+
     redisOptions opt;
     memset(&opt, 0, sizeof opt);
     opt.options |= REDIS_OPT_NONBLOCK;
@@ -569,6 +572,16 @@ pyl_value redis_f_async_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
         char msg[320];
         snprintf(msg, sizeof msg, "Error %s connecting to %s:%d.", errstr, host.c_str(), port);
         redis_fail_exc(api, vm, "ConnectionError", msg);
+    }
+    if (tls.enabled) {
+        if (redis_tls_attach(&ac->c, tls, host.c_str(), 0, -1) != 0) {
+            char errstr[160];
+            snprintf(errstr, sizeof errstr, "%s", ac->c.errstr[0] ? ac->c.errstr : "TLS setup failed");
+            redisAsyncFree(ac);
+            char msg[320];
+            snprintf(msg, sizeof msg, "Error %s connecting to %s:%d.", errstr, host.c_str(), port);
+            redis_fail_exc(api, vm, "ConnectionError", msg);
+        }
     }
     if (keepalive)
         redisEnableKeepAlive(&ac->c);

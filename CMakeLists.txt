@@ -490,6 +490,7 @@ add_library(_redis MODULE
   src/ext/redis/redis_conn.cpp
   src/ext/redis/redis_async.cpp
   src/ext/redis/redis_reply.cpp
+  src/ext/redis/redis_tls.cpp
   ${HIREDIS_DIR}/alloc.c
   ${HIREDIS_DIR}/async.c
   ${HIREDIS_DIR}/hiredis.c
