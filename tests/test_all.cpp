@@ -3621,6 +3621,105 @@ static void test_dirty_chunk_large_container() {
   mark("[dirtychk] done\n");
 }
 
+// PERF-1 回归：大 Dict 的条目级写屏障只标该条目所在脏块（minor 仅扫 1 块）。
+// 覆盖 dict_upsert_plain / dict_set_str_impl 的既有条目更新与新条目插入
+// （chunk = 条目下标 >> 6，与 gc_dirty_chunks_dict 分块一致）。
+static void test_dirty_chunk_dict() {
+  mark("[dirtydict] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  mm::Heap& h = *vm.gc.heap;
+  {
+    Root<Dict> root(vm, pyl_new_dict(vm));
+    dict_reserve(vm, root_arg(vm, root), 4096);
+    for (int i = 0; i < 2000; i++)
+      dict_set(vm, root_arg(vm, root), v_int48(i), VAL_NONE);
+    dict_set_str(vm, root_arg(vm, root), pyl_str_c(vm, "skey"), VAL_NONE);
+    gc_full(vm);
+    Dict* d = root.get();
+    CHECK(h.is_old((GCObject*)d));
+    CHECK(d->elive == 2001);
+    for (int i = 0; i < 3; i++) gc_minor(vm);  // 首轮收敛全脏块位图并清 REMEMBERED
+
+    // 1) 既有 int 键更新（dict_upsert_plain）——仅条目 1234 所在块
+    uint64_t before = h.stats().dirty_chunk_scans;
+    {
+      List* young = pyl_new_list(vm);
+      list_push(vm, young, v_ptrv(pyl_new_list(vm)));
+      dict_set(vm, root_arg(vm, root), v_int48(1234), v_ptrv(young));
+    }
+    gc_minor(vm);
+    CHECK(h.stats().dirty_chunk_scans - before == 1);
+    {
+      Value out;
+      CHECK(dict_get(vm, root_arg(vm, root), v_int48(1234), &out));
+      CHECK(v_is_ptr(out) && v_ptr(out)->tt == T_LIST);
+      List* chk = (List*)v_ptr(out);
+      CHECK(chk->size == 1 && v_is_ptr(chk->items[0]));
+    }
+
+    gc_full(vm);  // 晋升子对象并把脏块位图收敛回零
+
+    // 2) 既有 str 键更新（dict_set_str_impl）——仅 "skey" 所在块
+    d = root.get();
+    CHECK(h.is_old((GCObject*)d));
+    CHECK(dict_find_index_str(vm, root_arg(vm, root), pyl_str_c(vm, "skey")) == 2000);
+    before = h.stats().dirty_chunk_scans;
+    {
+      List* young = pyl_new_list(vm);
+      list_push(vm, young, v_ptrv(pyl_new_list(vm)));
+      dict_set_str(vm, root_arg(vm, root), pyl_str_c(vm, "skey"), v_ptrv(young));
+    }
+    gc_minor(vm);
+    CHECK(h.stats().dirty_chunk_scans - before == 1);
+    {
+      Value out;
+      CHECK(dict_get_str(vm, root_arg(vm, root), pyl_str_c(vm, "skey"), &out));
+      CHECK(v_is_ptr(out) && v_ptr(out)->tt == T_LIST);
+    }
+
+    gc_full(vm);
+
+    // 3) 新 str 键插入（dict_set_str_impl 新条目路径）——仅新条目所在块
+    before = h.stats().dirty_chunk_scans;
+    {
+      List* young = pyl_new_list(vm);
+      list_push(vm, young, v_ptrv(pyl_new_list(vm)));
+      dict_set_str(vm, root_arg(vm, root), pyl_str_c(vm, "nkey"), v_ptrv(young));
+    }
+    gc_minor(vm);
+    CHECK(h.stats().dirty_chunk_scans - before == 1);
+    {
+      Value out;
+      CHECK(dict_get_str(vm, root_arg(vm, root), pyl_str_c(vm, "nkey"), &out));
+      CHECK(v_is_ptr(out) && v_ptr(out)->tt == T_LIST);
+    }
+
+    gc_full(vm);
+
+    // 4) 新 int 键插入（dict_upsert_plain 新条目路径）——仅新条目所在块
+    before = h.stats().dirty_chunk_scans;
+    {
+      List* young = pyl_new_list(vm);
+      list_push(vm, young, v_ptrv(pyl_new_list(vm)));
+      dict_set(vm, root_arg(vm, root), v_int48(99999), v_ptrv(young));
+    }
+    gc_minor(vm);
+    CHECK(h.stats().dirty_chunk_scans - before == 1);
+    {
+      Value out;
+      CHECK(dict_get(vm, root_arg(vm, root), v_int48(99999), &out));
+      CHECK(v_is_ptr(out) && v_ptr(out)->tt == T_LIST);
+    }
+
+    gc_full(vm);
+    d = root.get();
+    CHECK(d->elive == 2003);
+  }
+  vm_destroy(vmp);
+  mark("[dirtydict] done\n");
+}
+
 // W6b：短命 str/bytes/u32str 进年轻代并可搬迁；驻留/侧表/memoryview 借用固定地址。
 static void test_young_strings() {
   mark("[ystr] enter\n");
@@ -7911,6 +8010,7 @@ int main(int argc, char** argv) {
     {"gc_old_finalizable_list", test_gc_old_finalizable_list},
     {"lazy_traceback", test_lazy_traceback},
     {"dirty_chunk_large_container", test_dirty_chunk_large_container},
+    {"dirty_chunk_dict", test_dirty_chunk_dict},
     {"young_strings", test_young_strings},
     {"gc_minor_during_major", test_gc_minor_during_major},
     {"inline_coroutine_resume", test_inline_coroutine_resume},

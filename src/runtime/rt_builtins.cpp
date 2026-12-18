@@ -708,7 +708,8 @@ Value n_count_elements(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {  /
         if (ei >= 0) {
           pm->entries[ei].v = pyl_int(vm, v_int(cur) + 1);
           pm->version++;  // 内容变更：IC 失效
-          gc_barrier(vm, (GCObject*)pm.get(), pm->entries[ei].v);
+          gc_barrier_chunk(vm, (GCObject*)pm.get(), (uint32_t)ei >> 6,
+                           pm->entries[ei].v);  // 仅标该条目所在脏块
           continue;
         }
       }

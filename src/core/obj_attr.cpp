@@ -2449,7 +2449,7 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
     if (!in->attrs) {  // 仍是快速模式
       in->slots[sl] = v;
       in->attrs_version++;  // 内容/形状变化：kind2 值缓存失效（与 dict->version 同义）
-      gc_barrier(vm, (GCObject*)in, v);
+      gc_barrier_chunk(vm, (GCObject*)in, (uint32_t)sl >> 6, v);  // 仅标该槽所在脏块
       return;
     }
   }
@@ -2478,7 +2478,7 @@ void pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v) {
       dnow->entries[ei].v = v;
       dnow->version++;
       // 🔴holder 须为直接容器 attrs dict：记忆集重扫traverse_obj(holder)
-      gc_barrier(vm, (GCObject*)dnow, v);
+      gc_barrier_chunk(vm, (GCObject*)dnow, (uint32_t)ei >> 6, v);  // 仅标该条目所在脏块
       return;
     }
     dict_set_str(vm, ::pyl::root_arg(vm, dnow), name, v);

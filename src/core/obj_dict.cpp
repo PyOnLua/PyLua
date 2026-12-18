@@ -420,8 +420,11 @@ restart:
   d->key_bloom |= dict_key_bloom_bit((uint32_t)h);
   d->gen++;    // 新键 = 尺寸变化：进行中的迭代器失效（Python RuntimeError 语义）
   d->version++;
-  gc_barrier(vm, (GCObject*)d, k);
-  gc_barrier(vm, (GCObject*)d, v);
+  {  // 新条目下标 → 脏块号（dict 按条目下标分块，同 gc_dirty_chunks_dict；esize 已 ++）
+    const uint32_t chunk = (d->esize - 1u) >> 6;
+    gc_barrier_chunk(vm, (GCObject*)d, chunk, k);
+    gc_barrier_chunk(vm, (GCObject*)d, chunk, v);
+  }
   return true;
 }
 void dict_set_slow(VM& vm, Handle<Dict> hd, Value k, Value v) {
@@ -463,7 +466,7 @@ restart:
               d->index[j] == ei + 1 && d->entries[ei].k == ek) {
             d->entries[ei].v = v;
             d->version++;  // 内容变更：IC 失效
-            gc_barrier(vm, (GCObject*)d, v);
+            gc_barrier_chunk(vm, (GCObject*)d, ei >> 6, v);  // 仅标该条目所在脏块
             return;
           }
           goto restart;  // __eq__ 再入改了结构——重探（未命中则走下方插入，语义正确）
@@ -494,8 +497,11 @@ restart:
   d->key_bloom |= dict_key_bloom_bit((uint32_t)h);
   d->gen++;    // 新键 = 尺寸变化：进行中的迭代器失效（Python RuntimeError 语义）
   d->version++;
-  gc_barrier(vm, (GCObject*)d, k);
-  gc_barrier(vm, (GCObject*)d, v);
+  {  // 新条目下标 → 脏块号（dict 按条目下标分块，同 gc_dirty_chunks_dict；esize 已 ++）
+    const uint32_t chunk = (d->esize - 1u) >> 6;
+    gc_barrier_chunk(vm, (GCObject*)d, chunk, k);
+    gc_barrier_chunk(vm, (GCObject*)d, chunk, v);
+  }
 }
 // entries 下标定位。
 int32_t dict_find_index_slow(VM& vm, Handle<Dict> hd, Value k) {
@@ -637,7 +643,7 @@ static bool dict_upsert_plain(VM& vm, Handle<Dict> hd, Value k, Value v, bool ov
       if (overwrite) {
         d->entries[ei].v = v;
         d->version++;
-        gc_barrier(vm, (GCObject*)d, v);
+        gc_barrier_chunk(vm, (GCObject*)d, ei >> 6, v);  // 仅标该条目所在脏块
       }
       *applied = true;
       return false;
@@ -655,8 +661,11 @@ static bool dict_upsert_plain(VM& vm, Handle<Dict> hd, Value k, Value v, bool ov
   d->key_bloom |= dict_key_bloom_bit((uint32_t)h);
   d->gen++;
   d->version++;
-  gc_barrier(vm, (GCObject*)d, k);
-  gc_barrier(vm, (GCObject*)d, v);
+  {  // 新条目下标 → 脏块号（dict 按条目下标分块，同 gc_dirty_chunks_dict；esize 已 ++）
+    const uint32_t chunk = (d->esize - 1u) >> 6;
+    gc_barrier_chunk(vm, (GCObject*)d, chunk, k);
+    gc_barrier_chunk(vm, (GCObject*)d, chunk, v);
+  }
   *applied = true;
   return true;
 }
@@ -883,7 +892,7 @@ static void dict_set_str_impl(VM& vm, Handle<Dict> hd, Str* k, Value v) {
   if (ei >= 0) {
     d->entries[ei].v = v;
     d->version++;  // 内容变更：IC 失效
-    gc_barrier(vm, (GCObject*)d, v);
+    gc_barrier_chunk(vm, (GCObject*)d, (uint32_t)ei >> 6, v);  // 仅标该条目所在脏块
     return;
   }
   if (d->esize == d->ecap) dict_rehash(vm, d, d->ecap * 2);
@@ -898,8 +907,11 @@ static void dict_set_str_impl(VM& vm, Handle<Dict> hd, Str* k, Value v) {
   d->key_bloom |= dict_key_bloom_bit(str_hash_lazy(k));
   d->gen++;    // 新键 = 尺寸变化：进行中的迭代器失效（Python RuntimeError 语义）
   d->version++;
-  gc_barrier(vm, (GCObject*)d, kv);
-  gc_barrier(vm, (GCObject*)d, v);
+  {  // 新条目下标 → 脏块号（dict 按条目下标分块，同 gc_dirty_chunks_dict；esize 已 ++）
+    const uint32_t chunk = (d->esize - 1u) >> 6;
+    gc_barrier_chunk(vm, (GCObject*)d, chunk, kv);
+    gc_barrier_chunk(vm, (GCObject*)d, chunk, v);
+  }
 }
 void dict_set_str(VM& vm, Handle<Dict> hd, Str* k, Value v) {
   if (hd->generic) { dict_set(vm, hd, v_ptrv(k), v); return; }

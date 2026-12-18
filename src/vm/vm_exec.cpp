@@ -928,7 +928,7 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         if (ei < env->esize && env->entries[ei].k == v_ptrv(name)) {
           env->entries[ei].v = val;
           env->version++;
-          gc_barrier(vm, (GCObject*)env, val);
+          gc_barrier_chunk(vm, (GCObject*)env, ei >> 6, val);  // 仅标该条目所在脏块
           DISPATCH_NEXT();  // 纯载荷写 + 屏障：无分配/无重入
         }
       }
@@ -1468,7 +1468,7 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
                 if (!in->attrs && in->slots && sl < inst_cap(in)) {
                   in->slots[sl] = val;
                   in->attrs_version++;
-                  gc_barrier(vm, (GCObject*)in, val);
+                  gc_barrier_chunk(vm, (GCObject*)in, sl >> 6, val);  // 仅标该槽所在脏块
                   DISPATCH_NEXT();
                 }
               }
@@ -1486,7 +1486,7 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
                   if (e.k == v_ptrv(name)) {
                     e.v = val;
                     in->attrs->version++;
-                    gc_barrier(vm, (GCObject*)in->attrs, val);
+                    gc_barrier_chunk(vm, (GCObject*)in->attrs, ei >> 6, val);  // 仅标该条目所在脏块
                     DISPATCH_NEXT();
                   }
                 }
