@@ -19,12 +19,12 @@
 
 namespace pyl {
 
-void re_free_prog(void* prog);  // regex.cpp：释放编译产物（gc_free_regex 回收钩子）
+void re_free_prog(void *prog); // regex.cpp：释放编译产物（gc_free_regex 回收钩子）
 
 // 注册表分派失败：法证版退役，保留最小 abort（Phase 5 再补最小校验）。
 [[noreturn]] static void gc_registry_abort() {
-  std::fprintf(stderr, "pylua: GC type registry dispatch failure\n");
-  std::abort();
+    std::fprintf(stderr, "pylua: GC type registry dispatch failure\n");
+    std::abort();
 }
 #define gc_registry_abort_forensic(...) gc_registry_abort()
 
@@ -34,44 +34,46 @@ void re_free_prog(void* prog);  // regex.cpp：释放编译产物（gc_free_rege
 #else
 #define PYL_GC_NOINLINE __attribute__((noinline))
 #endif
-PYL_GC_NOINLINE static void* gc_arr_grow(VM& vm, void* arr, uint32_t cap,
-                                         uint32_t* ncap_out, size_t elemsz,
+PYL_GC_NOINLINE static void *gc_arr_grow(VM &vm, void *arr, uint32_t cap, uint32_t *ncap_out, size_t elemsz,
                                          uint32_t seed) {
-  if (cap >= 0x40000000u) return nullptr;
-  uint32_t ncap = cap ? cap * 2 : seed;
-  void* q = vm.alloc_fn(vm.alloc_ud, arr, (size_t)cap * elemsz, (size_t)ncap * elemsz);
-  *ncap_out = ncap;
-  return q;
+    if (cap >= 0x40000000u)
+        return nullptr;
+    uint32_t ncap = cap ? cap * 2 : seed;
+    void *q = vm.alloc_fn(vm.alloc_ud, arr, (size_t)cap * elemsz, (size_t)ncap * elemsz);
+    *ncap_out = ncap;
+    return q;
 }
 
 // 引擎 traverse 已改为 (Heap&, GCObject*, SlotVisitor&)（Phase 2）：所有可写槽都经
 // visitor 暴露，搬迁时就地写回。非 traverse 的引擎代码（根枚举/协程重扫等）仍用 VM& 入口。
-static inline void gc_mark_value(VM& vm, Value* slot) {
-  if (vm.gc.heap) vm.gc.heap->mark_value(slot);
+static inline void gc_mark_value(VM &vm, Value *slot) {
+    if (vm.gc.heap)
+        vm.gc.heap->mark_value(slot);
 }
-template <class T>
-static inline void gc_mark_obj(VM& vm, T** slot) {
-  if (!slot || !*slot) return;
-  GCObject* o = reinterpret_cast<GCObject*>(*slot);
-  if (vm.gc.heap) vm.gc.heap->mark_object_slot(&o);
-  *slot = reinterpret_cast<T*>(o);
+template <class T> static inline void gc_mark_obj(VM &vm, T **slot) {
+    if (!slot || !*slot)
+        return;
+    GCObject *o = reinterpret_cast<GCObject *>(*slot);
+    if (vm.gc.heap)
+        vm.gc.heap->mark_object_slot(&o);
+    *slot = reinterpret_cast<T *>(o);
 }
-static inline void gc_mark_value(mm::SlotVisitor& v, Value* slot) { v.visit(slot); }
-template <class T>
-static inline void gc_mark_obj(mm::SlotVisitor& v, T** slot) {
-  if (!slot || !*slot) return;
-  GCObject* o = reinterpret_cast<GCObject*>(*slot);
-  v.visit(&o);  // visit_object：搬迁时就地写回新地址
-  *slot = reinterpret_cast<T*>(o);
+static inline void gc_mark_value(mm::SlotVisitor &v, Value *slot) { v.visit(slot); }
+template <class T> static inline void gc_mark_obj(mm::SlotVisitor &v, T **slot) {
+    if (!slot || !*slot)
+        return;
+    GCObject *o = reinterpret_cast<GCObject *>(*slot);
+    v.visit(&o); // visit_object：搬迁时就地写回新地址
+    *slot = reinterpret_cast<T *>(o);
 }
-static inline void mark_obj_gray(VM& vm, GCObject* o) {
-  if (vm.gc.heap) vm.gc.heap->mark_object(o);
+static inline void mark_obj_gray(VM &vm, GCObject *o) {
+    if (vm.gc.heap)
+        vm.gc.heap->mark_object(o);
 }
 
 static void gc_ensure_registry();
-static bool weak_pending_push(VM& vm, Value cb, Value ref);
-static void gc_shrink_suspended_stacks(VM& vm);
-
+static bool weak_pending_push(VM &vm, Value cb, Value ref);
+static void gc_shrink_suspended_stacks(VM &vm);
 
 // ===== 稳定身份 uid 侧表 =====
 // ---------------- 惰性 uid 侧表 ----------------
@@ -79,427 +81,467 @@ static void gc_shrink_suspended_stacks(VM& vm);
 // (对象地址 -> uid)；对象搬迁时 gc_copy_young 调 gc_uid_move 改键，对象释放时
 // sweep_release / young 收口 / free_all 删除——漏删会让新对象继承旧 uid（IC 假命中/身份串味）。
 // 开放寻址 + 墓碑：负载（活+墓碑）> 50% 扩容，保证 GC 期 move 的删+插永不失败在容量上。
-static constexpr uintptr_t GC_UID_TOMB = 1;  // 墓碑哨兵（真实对象地址不可能为 1）
-static inline uint64_t gc_uid_hash(uintptr_t p) {
-  return (uint64_t)(p >> 4) * 0x9E3779B97F4A7C15ull;
-}
+static constexpr uintptr_t GC_UID_TOMB = 1; // 墓碑哨兵（真实对象地址不可能为 1）
+static inline uint64_t gc_uid_hash(uintptr_t p) { return (uint64_t)(p >> 4) * 0x9E3779B97F4A7C15ull; }
 // 查找槽：命中返回项；未命中返回可写槽（首个墓碑优先，否则首个空槽）。cap==0 返回 nullptr。
 // 探测步数上界=cap：表若被墓碑/活项填满（不变式破或异常构造），也必须返回而非死循环；
 // 返回 nullptr 时调用方按"无空槽"走扩容/重哈希。
-static GC::UidEnt* gc_uid_slot(VM& vm, GCObject* o, bool* found) {
-  GC& g = vm.gc;
-  if (!g.uids || !g.uids_cap) { *found = false; return nullptr; }
-  // 侧表容量必须是 2 的幂；异常值视为表已损坏，交由调用方重建/跳过。
-  if ((g.uids_cap & (g.uids_cap - 1u)) != 0 || g.uids_cap > (1u << 30)) {
-    *found = false;
-    return nullptr;
-  }
-  uint32_t mask = g.uids_cap - 1;
-  uint32_t i = (uint32_t)(gc_uid_hash((uintptr_t)o) & mask);
-  GC::UidEnt* tomb = nullptr;
-  for (uint32_t steps = 0; steps < g.uids_cap; steps++) {
-    GC::UidEnt* e = &g.uids[i];
-    if (!e->o) { *found = false; return tomb ? tomb : e; }
-    if ((uintptr_t)e->o == GC_UID_TOMB) {
-      if (!tomb) tomb = e;
-    } else if (e->o == o) {
-      *found = true;
-      return e;
+static GC::UidEnt *gc_uid_slot(VM &vm, GCObject *o, bool *found) {
+    GC &g = vm.gc;
+    if (!g.uids || !g.uids_cap) {
+        *found = false;
+        return nullptr;
     }
-    i = (i + 1) & mask;
-  }
-  *found = false;
-  return tomb;  // 无空槽：有墓碑返回它（可复用），全活返回 nullptr（调用方扩容）
+    // 侧表容量必须是 2 的幂；异常值视为表已损坏，交由调用方重建/跳过。
+    if ((g.uids_cap & (g.uids_cap - 1u)) != 0 || g.uids_cap > (1u << 30)) {
+        *found = false;
+        return nullptr;
+    }
+    uint32_t mask = g.uids_cap - 1;
+    uint32_t i = (uint32_t)(gc_uid_hash((uintptr_t)o) & mask);
+    GC::UidEnt *tomb = nullptr;
+    for (uint32_t steps = 0; steps < g.uids_cap; steps++) {
+        GC::UidEnt *e = &g.uids[i];
+        if (!e->o) {
+            *found = false;
+            return tomb ? tomb : e;
+        }
+        if ((uintptr_t)e->o == GC_UID_TOMB) {
+            if (!tomb)
+                tomb = e;
+        } else if (e->o == o) {
+            *found = true;
+            return e;
+        }
+        i = (i + 1) & mask;
+    }
+    *found = false;
+    return tomb; // 无空槽：有墓碑返回它（可复用），全活返回 nullptr（调用方扩容）
 }
 // 重建到 ncap（ncap 为 2 的幂，且 >= 当前活项数的 2 倍）：只搬活键值。
 // 成功时墓碑计数归零（旧表的墓碑不进入新表）。
-PYL_GC_NOINLINE static bool gc_uid_rehash_to(VM& vm, uint32_t ncap) {
-  GC& g = vm.gc;
-  GC::UidEnt* ne = (GC::UidEnt*)vm.alloc_fn(vm.alloc_ud, nullptr, 0,
-                                            (size_t)ncap * sizeof(GC::UidEnt));
-  if (!ne) return false;
-  memset(ne, 0, (size_t)ncap * sizeof(GC::UidEnt));
-  uint32_t mask = ncap - 1;
-  for (uint32_t i = 0; i < g.uids_cap; i++) {
-    GCObject* k = g.uids[i].o;
-    if (!k || (uintptr_t)k == GC_UID_TOMB) continue;
-    uint32_t j = (uint32_t)(gc_uid_hash((uintptr_t)k) & mask);
-    while (ne[j].o) j = (j + 1) & mask;
-    ne[j] = g.uids[i];
-  }
-  if (g.uids)
-    vm.alloc_fn(vm.alloc_ud, g.uids, (size_t)g.uids_cap * sizeof(GC::UidEnt), 0);
-  g.uids = ne;
-  g.uids_cap = ncap;
-  g.uids_tomb = 0;
-  return true;
+PYL_GC_NOINLINE static bool gc_uid_rehash_to(VM &vm, uint32_t ncap) {
+    GC &g = vm.gc;
+    GC::UidEnt *ne = (GC::UidEnt *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (size_t)ncap * sizeof(GC::UidEnt));
+    if (!ne)
+        return false;
+    memset(ne, 0, (size_t)ncap * sizeof(GC::UidEnt));
+    uint32_t mask = ncap - 1;
+    for (uint32_t i = 0; i < g.uids_cap; i++) {
+        GCObject *k = g.uids[i].o;
+        if (!k || (uintptr_t)k == GC_UID_TOMB)
+            continue;
+        uint32_t j = (uint32_t)(gc_uid_hash((uintptr_t)k) & mask);
+        while (ne[j].o)
+            j = (j + 1) & mask;
+        ne[j] = g.uids[i];
+    }
+    if (g.uids)
+        vm.alloc_fn(vm.alloc_ud, g.uids, (size_t)g.uids_cap * sizeof(GC::UidEnt), 0);
+    g.uids = ne;
+    g.uids_cap = ncap;
+    g.uids_tomb = 0;
+    return true;
 }
 // 扩容并重建（GC 期也可能被 move 触发：只搬键值，不依赖任何 GC 状态）
-PYL_GC_NOINLINE static bool gc_uid_grow(VM& vm) {
-  GC& g = vm.gc;
-  // 溢出守卫：cap 已是 2^30 时再倍增会回绕成 0（随后按 -1 掩码越界写）。
-  if (g.uids_cap >= 0x40000000u) return false;
-  uint32_t ncap = g.uids_cap ? g.uids_cap * 2 : 64;
-  return gc_uid_rehash_to(vm, ncap);
+PYL_GC_NOINLINE static bool gc_uid_grow(VM &vm) {
+    GC &g = vm.gc;
+    // 溢出守卫：cap 已是 2^30 时再倍增会回绕成 0（随后按 -1 掩码越界写）。
+    if (g.uids_cap >= 0x40000000u)
+        return false;
+    uint32_t ncap = g.uids_cap ? g.uids_cap * 2 : 64;
+    return gc_uid_rehash_to(vm, ncap);
 }
 // 容量不足时整理：活项不足 1/4 ⇒ 同容量重哈希（只清墓碑，不涨内存）；否则倍增。
-static bool gc_uid_make_room(VM& vm) {
-  GC& g = vm.gc;
-  uint32_t cap = g.uids_cap ? g.uids_cap : 64;
-  if (g.uids_cap && (uint64_t)(g.uids_n + 1) * 4 <= (uint64_t)cap)
-    return gc_uid_rehash_to(vm, cap);
-  return gc_uid_grow(vm);
+static bool gc_uid_make_room(VM &vm) {
+    GC &g = vm.gc;
+    uint32_t cap = g.uids_cap ? g.uids_cap : 64;
+    if (g.uids_cap && (uint64_t)(g.uids_n + 1) * 4 <= (uint64_t)cap)
+        return gc_uid_rehash_to(vm, cap);
+    return gc_uid_grow(vm);
 }
 // 内部：已知 uid 的插入（move 用）。容量由 50% 负载保证——move 是"删+插"，
 // 若不在这里检查负载，多轮 minor 搬同一个对象会不断累积墓碑，直到探测环里
 // 既无空槽也无墓碑，后续任何未命中查找都死循环。
-static void gc_uid_insert_raw(VM& vm, GCObject* o, uint64_t uid) {
-  GC& g = vm.gc;
-  bool found = false;
-  GC::UidEnt* e = gc_uid_slot(vm, o, &found);
-  if (found) { e->uid = uid; return; }
-  // 活+墓碑超过 50% 或探测无空槽：先整理/扩容
-  if (!e || (uint64_t)(g.uids_n + g.uids_tomb + 1) * 2 >= (uint64_t)g.uids_cap) {
-    if (!gc_uid_make_room(vm)) {
-      fprintf(stderr, "pylua: fatal: out of memory growing uid side table (GC)\n");
-      abort();
+static void gc_uid_insert_raw(VM &vm, GCObject *o, uint64_t uid) {
+    GC &g = vm.gc;
+    bool found = false;
+    GC::UidEnt *e = gc_uid_slot(vm, o, &found);
+    if (found) {
+        e->uid = uid;
+        return;
     }
-    bool f2 = false;
-    e = gc_uid_slot(vm, o, &f2);
-    if (f2) { e->uid = uid; return; }
-    if (!e) {
-      fprintf(stderr, "pylua: fatal: uid side table full after growth (GC)\n");
-      abort();
+    // 活+墓碑超过 50% 或探测无空槽：先整理/扩容
+    if (!e || (uint64_t)(g.uids_n + g.uids_tomb + 1) * 2 >= (uint64_t)g.uids_cap) {
+        if (!gc_uid_make_room(vm)) {
+            fprintf(stderr, "pylua: fatal: out of memory growing uid side table (GC)\n");
+            abort();
+        }
+        bool f2 = false;
+        e = gc_uid_slot(vm, o, &f2);
+        if (f2) {
+            e->uid = uid;
+            return;
+        }
+        if (!e) {
+            fprintf(stderr, "pylua: fatal: uid side table full after growth (GC)\n");
+            abort();
+        }
     }
-  }
-  if ((uintptr_t)e->o == GC_UID_TOMB) g.uids_tomb--;
-  e->o = o;
-  e->uid = uid;
-  o->flags |= mm::OBJ_FLAG_HAS_UID;
-  g.uids_n++;
+    if ((uintptr_t)e->o == GC_UID_TOMB)
+        g.uids_tomb--;
+    e->o = o;
+    e->uid = uid;
+    o->flags |= mm::OBJ_FLAG_HAS_UID;
+    g.uids_n++;
 }
 // 搬迁改键：把 from 的 uid 转给新地址 to（无登记则无操作，快路径只看 OBJ_FLAG_HAS_UID）
-static void gc_uid_move(VM& vm, GCObject* from, GCObject* to) {
-  GC& g = vm.gc;
-  if (!g.uids_n || !from || !(from->flags & mm::OBJ_FLAG_HAS_UID)) return;
-  bool found = false;
-  GC::UidEnt* e = gc_uid_slot(vm, from, &found);
-  if (!found) return;
-  uint64_t uid = e->uid;
-  e->o = (GCObject*)GC_UID_TOMB;
-  g.uids_n--;
-  g.uids_tomb++;
-  gc_uid_insert_raw(vm, to, uid);
+static void gc_uid_move(VM &vm, GCObject *from, GCObject *to) {
+    GC &g = vm.gc;
+    if (!g.uids_n || !from || !(from->flags & mm::OBJ_FLAG_HAS_UID))
+        return;
+    bool found = false;
+    GC::UidEnt *e = gc_uid_slot(vm, from, &found);
+    if (!found)
+        return;
+    uint64_t uid = e->uid;
+    e->o = (GCObject *)GC_UID_TOMB;
+    g.uids_n--;
+    g.uids_tomb++;
+    gc_uid_insert_raw(vm, to, uid);
 }
 // 释放删除（幂等；未登记对象短路）
-static void gc_uid_erase(VM& vm, GCObject* o) {
-  GC& g = vm.gc;
-  if (!g.uids_n || !o || !(o->flags & mm::OBJ_FLAG_HAS_UID)) return;
-  bool found = false;
-  GC::UidEnt* e = gc_uid_slot(vm, o, &found);
-  if (!found) return;
-  e->o = (GCObject*)GC_UID_TOMB;
-  g.uids_n--;
-  g.uids_tomb++;
+static void gc_uid_erase(VM &vm, GCObject *o) {
+    GC &g = vm.gc;
+    if (!g.uids_n || !o || !(o->flags & mm::OBJ_FLAG_HAS_UID))
+        return;
+    bool found = false;
+    GC::UidEnt *e = gc_uid_slot(vm, o, &found);
+    if (!found)
+        return;
+    e->o = (GCObject *)GC_UID_TOMB;
+    g.uids_n--;
+    g.uids_tomb++;
 }
-static void gc_uid_clear(VM& vm) {
-  GC& g = vm.gc;
-  if (g.uids)
-    vm.alloc_fn(vm.alloc_ud, g.uids, (size_t)g.uids_cap * sizeof(GC::UidEnt), 0);
-  g.uids = nullptr;
-  g.uids_cap = 0;
-  g.uids_n = 0;
-  g.uids_tomb = 0;
+static void gc_uid_clear(VM &vm) {
+    GC &g = vm.gc;
+    if (g.uids)
+        vm.alloc_fn(vm.alloc_ud, g.uids, (size_t)g.uids_cap * sizeof(GC::UidEnt), 0);
+    g.uids = nullptr;
+    g.uids_cap = 0;
+    g.uids_n = 0;
+    g.uids_tomb = 0;
 }
 // 只读身份查询：不分配、不重入、不登记（C++ 回滚/清理析构等异常展开路径专用）。
 // 未登记返回 0。调用方须自行区分"0 = 无身份"与真实 uid。
-uint64_t gc_obj_uid_peek(VM& vm, GCObject* o) {
-  GC& g = vm.gc;
-  if (!o || !g.uids_n) return 0;
-  bool found = false;
-  GC::UidEnt* e = gc_uid_slot(vm, o, &found);
-  return (found && e) ? e->uid : 0;
+uint64_t gc_obj_uid_peek(VM &vm, GCObject *o) {
+    GC &g = vm.gc;
+    if (!o || !g.uids_n)
+        return 0;
+    bool found = false;
+    GC::UidEnt *e = gc_uid_slot(vm, o, &found);
+    return (found && e) ? e->uid : 0;
 }
-uint64_t gc_obj_uid(VM& vm, GCObject* o) {
-  GC& g = vm.gc;
-  if (!o) return 0;
-  bool found = false;
-  GC::UidEnt* e = gc_uid_slot(vm, o, &found);
-  if (found) return e->uid;
-  // 负载控制：活+墓碑超过 50% 即整理（墓碑主导时同容量重哈希，否则倍增）
-  if (!e || (uint64_t)(g.uids_n + g.uids_tomb + 1) * 2 >= (uint64_t)g.uids_cap) {
-    if (!gc_uid_make_room(vm))
-      pyl_error(vm, EXC_MEMORY, "out of memory growing uid side table");
-    e = gc_uid_slot(vm, o, &found);
-    if (found) return e->uid;
-  }
-  if (!e) pyl_error(vm, EXC_MEMORY, "uid side table has no free slot");
-  if ((uintptr_t)e->o == GC_UID_TOMB) g.uids_tomb--;
-  e->o = o;
-  e->uid = ++g.next_uid;
-  o->flags |= mm::OBJ_FLAG_HAS_UID;
-  g.uids_n++;
-  return e->uid;
+uint64_t gc_obj_uid(VM &vm, GCObject *o) {
+    GC &g = vm.gc;
+    if (!o)
+        return 0;
+    bool found = false;
+    GC::UidEnt *e = gc_uid_slot(vm, o, &found);
+    if (found)
+        return e->uid;
+    // 负载控制：活+墓碑超过 50% 即整理（墓碑主导时同容量重哈希，否则倍增）
+    if (!e || (uint64_t)(g.uids_n + g.uids_tomb + 1) * 2 >= (uint64_t)g.uids_cap) {
+        if (!gc_uid_make_room(vm))
+            pyl_error(vm, EXC_MEMORY, "out of memory growing uid side table");
+        e = gc_uid_slot(vm, o, &found);
+        if (found)
+            return e->uid;
+    }
+    if (!e)
+        pyl_error(vm, EXC_MEMORY, "uid side table has no free slot");
+    if ((uintptr_t)e->o == GC_UID_TOMB)
+        g.uids_tomb--;
+    e->o = o;
+    e->uid = ++g.next_uid;
+    o->flags |= mm::OBJ_FLAG_HAS_UID;
+    g.uids_n++;
+    return e->uid;
 }
 
 // ===== 类型注册表 + traverse/根枚举 =====
 
 // ---------------- TypeTag 注册表 ----
 // traverse/free_payload 按类型注册表分派
-static void gc_free_none(VM&, GCObject*);  // 前置声明：注册表据此判"无外置载荷"
+static void gc_free_none(VM &, GCObject *); // 前置声明：注册表据此判"无外置载荷"
 static GcTraverseFn g_gc_trav[T_COUNT];
-static GcFreeFn     g_gc_free[T_COUNT];
-static bool         g_gc_has_payload[T_COUNT];  // false = 无外置载荷（扫尾整跳过 free 钩子调用）
-const char*        g_gc_names[T_COUNT];  // 外部链接（gc_internal.h；法证输出用）
+static GcFreeFn g_gc_free[T_COUNT];
+static bool g_gc_has_payload[T_COUNT]; // false = 无外置载荷（扫尾整跳过 free 钩子调用）
+const char *g_gc_names[T_COUNT];       // 外部链接（gc_internal.h；法证输出用）
 
-void gc_register_type(TypeTag tt, const char* name, GcTraverseFn trav, GcFreeFn fre) {
-  if ((unsigned)tt >= (unsigned)T_COUNT) {
-    fprintf(stderr, "pylua: gc_register_type tag %d out of range — aborting\n", (int)tt);
-    abort();
-  }
-  g_gc_trav[tt] = trav;
-  g_gc_free[tt] = fre;
-  g_gc_has_payload[tt] = (fre != gc_free_none);
-  g_gc_names[tt] = name;
+void gc_register_type(TypeTag tt, const char *name, GcTraverseFn trav, GcFreeFn fre) {
+    if ((unsigned)tt >= (unsigned)T_COUNT) {
+        fprintf(stderr, "pylua: gc_register_type tag %d out of range — aborting\n", (int)tt);
+        abort();
+    }
+    g_gc_trav[tt] = trav;
+    g_gc_free[tt] = fre;
+    g_gc_has_payload[tt] = (fre != gc_free_none);
+    g_gc_names[tt] = name;
 }
 
 // 白盒诊断（声明见 tests/test_all.cpp）：未注册 tag 数（0=完整；buf 可 null）。
-int gc_registry_missing(char* buf, int cap) {
-  gc_ensure_registry();
-  int n = 0, off = 0;
-  for (int t = 0; t < (int)T_COUNT; t++)
-    if (!g_gc_trav[t] || !g_gc_free[t]) {
-      n++;
-      if (buf && off < cap - 1)
-        off += snprintf(buf + off, (size_t)(cap - off), "%s%d", n > 1 ? " " : "", t);
-    }
-  return n;
+int gc_registry_missing(char *buf, int cap) {
+    gc_ensure_registry();
+    int n = 0, off = 0;
+    for (int t = 0; t < (int)T_COUNT; t++)
+        if (!g_gc_trav[t] || !g_gc_free[t]) {
+            n++;
+            if (buf && off < cap - 1)
+                off += snprintf(buf + off, (size_t)(cap - off), "%s%d", n > 1 ? " " : "", t);
+        }
+    return n;
 }
 
 // ---- traverse 小函数 ----
-static void gc_trav_none(mm::Heap&, GCObject*, mm::SlotVisitor&) {}
-static void gc_trav_list(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  List* l = (List*)o;
-  v.visit_values(l->items, l->size);
+static void gc_trav_none(mm::Heap &, GCObject *, mm::SlotVisitor &) {}
+static void gc_trav_list(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    List *l = (List *)o;
+    v.visit_values(l->items, l->size);
 }
-static void gc_trav_dict(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  Dict* d = (Dict*)o;
-  // [0, head) 是删除留下的死前缀（插入恒追加在 esize、不会回填），无需判空遍历
-  for (uint32_t i = d->head; i < d->esize; i++) {
-    if (d->entries[i].k == VAL_UNDEF) continue;
-    gc_mark_value(v, &d->entries[i].k);
-    gc_mark_value(v, &d->entries[i].v);
-  }
-}
-static void gc_trav_tuple(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  Tuple* t = (Tuple*)o;
-  v.visit_values(t->items, t->len);
-}
-static void gc_trav_proto(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  VM& vm = *static_cast<VM*>(heap.hooks().user);
-  Proto* p = (Proto*)o;
-  gc_mark_obj(v, &p->annot);
-  gc_mark_obj(v, &p->name);
-  gc_mark_obj(v, &p->source);
-  gc_mark_obj(v, &p->module_name);
-  gc_mark_obj(v, &p->doc);
-  gc_mark_obj(v, &p->qualname);
-  // 五个数组判空：分配失败留下的"计数非零、指针为空"的半建 Proto 不得在遍历时取下标——与 gc_trav_function 同型
-  if (p->k)
-    for (uint32_t i = 0; i < p->nk; i++) gc_mark_value(v, &p->k[i]);
-  if (p->protos)
-    for (uint32_t i = 0; i < p->nprotos; i++)
-      gc_mark_obj(v, &p->protos[i]);
-  if (p->upvals)
-    for (uint32_t i = 0; i < p->nupvals; i++)
-      gc_mark_obj(v, &p->upvals[i].name);
-  // param_names：bind_args 的 kw 匹配读此裸 Str** 数组（vm.cpp "unexpected keyword argument" 路径）
-  if (p->param_names)
-    for (uint32_t i = 0; i < p->nparam_names; i++)
-      gc_mark_obj(v, &p->param_names[i]);
-  if (p->kwonly_names)
-    for (uint32_t i = 0; i < p->nkwonly; i++)
-      gc_mark_obj(v, &p->kwonly_names[i]);
-  // v18 调试信息：唯一名表（localvars 只存下标，不持有引用）
-  if (p->varnames)
-    for (uint32_t i = 0; i < p->nvarnames; i++)
-      gc_mark_obj(v, &p->varnames[i]);
-  if (p->ics) {  // 内联缓存槽：val 是 GC 引用，但只有"执行侧也认为有效"的条目才算根。
-    // 有效性与执行侧同口径：valid == ic_epoch 且对应地址代际（年轻/老年代）未失效。
-    for (uint32_t i = 0; i < p->ic_n; i++) {
-      ICSlot& ic = p->ics[i];
-      if (ic.valid != vm.ic_epoch || !ic_addr_ok(vm, ic)) continue;
-      gc_mark_value(v, &ic.val);
+static void gc_trav_dict(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    Dict *d = (Dict *)o;
+    // [0, head) 是删除留下的死前缀（插入恒追加在 esize、不会回填），无需判空遍历
+    for (uint32_t i = d->head; i < d->esize; i++) {
+        if (d->entries[i].k == VAL_UNDEF)
+            continue;
+        gc_mark_value(v, &d->entries[i].k);
+        gc_mark_value(v, &d->entries[i].v);
     }
-  }
+}
+static void gc_trav_tuple(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    Tuple *t = (Tuple *)o;
+    v.visit_values(t->items, t->len);
+}
+static void gc_trav_proto(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    VM &vm = *static_cast<VM *>(heap.hooks().user);
+    Proto *p = (Proto *)o;
+    gc_mark_obj(v, &p->annot);
+    gc_mark_obj(v, &p->name);
+    gc_mark_obj(v, &p->source);
+    gc_mark_obj(v, &p->module_name);
+    gc_mark_obj(v, &p->doc);
+    gc_mark_obj(v, &p->qualname);
+    // 五个数组判空：分配失败留下的"计数非零、指针为空"的半建 Proto 不得在遍历时取下标——与 gc_trav_function 同型
+    if (p->k)
+        for (uint32_t i = 0; i < p->nk; i++)
+            gc_mark_value(v, &p->k[i]);
+    if (p->protos)
+        for (uint32_t i = 0; i < p->nprotos; i++)
+            gc_mark_obj(v, &p->protos[i]);
+    if (p->upvals)
+        for (uint32_t i = 0; i < p->nupvals; i++)
+            gc_mark_obj(v, &p->upvals[i].name);
+    // param_names：bind_args 的 kw 匹配读此裸 Str** 数组（vm.cpp "unexpected keyword argument" 路径）
+    if (p->param_names)
+        for (uint32_t i = 0; i < p->nparam_names; i++)
+            gc_mark_obj(v, &p->param_names[i]);
+    if (p->kwonly_names)
+        for (uint32_t i = 0; i < p->nkwonly; i++)
+            gc_mark_obj(v, &p->kwonly_names[i]);
+    // v18 调试信息：唯一名表（localvars 只存下标，不持有引用）
+    if (p->varnames)
+        for (uint32_t i = 0; i < p->nvarnames; i++)
+            gc_mark_obj(v, &p->varnames[i]);
+    if (p->ics) { // 内联缓存槽：val 是 GC 引用，但只有"执行侧也认为有效"的条目才算根。
+        // 有效性与执行侧同口径：valid == ic_epoch 且对应地址代际（年轻/老年代）未失效。
+        for (uint32_t i = 0; i < p->ic_n; i++) {
+            ICSlot &ic = p->ics[i];
+            if (ic.valid != vm.ic_epoch || !ic_addr_ok(vm, ic))
+                continue;
+            gc_mark_value(v, &ic.val);
+        }
+    }
 }
 // 帧对象：func/code/globals/trace 是脚本引用；ci/co/proto 为裸指针（生命周期由 cache 失效规则保证）
-static void gc_trav_frame(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  FrameObj* f = (FrameObj*)o;
-  gc_mark_value(v, &f->func);
-  gc_mark_value(v, &f->code);
-  gc_mark_value(v, &f->globals);
-  gc_mark_value(v, &f->trace);
-  gc_mark_obj(v, &f->proto);  // 代码对象/局部变量调试信息的宿主
+static void gc_trav_frame(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    FrameObj *f = (FrameObj *)o;
+    gc_mark_value(v, &f->func);
+    gc_mark_value(v, &f->code);
+    gc_mark_value(v, &f->globals);
+    gc_mark_value(v, &f->trace);
+    gc_mark_obj(v, &f->proto); // 代码对象/局部变量调试信息的宿主
 }
 // 监控状态：回调、tool 名、单例、帧/代码缓存、settrace/setprofile 回调
-static void gc_trav_monitor(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  MonitorState* m = (MonitorState*)o;
-  for (int t = 0; t < MON_TOOL_COUNT; t++) {
-    gc_mark_value(v, &m->names[t]);
-    for (int e = 0; e < MON_EV_COUNT; e++) gc_mark_value(v, &m->cbs[t][e]);
-  }
-  gc_mark_value(v, &m->missing);
-  gc_mark_value(v, &m->disable);
-  gc_mark_value(v, &m->trace_cb);
-  gc_mark_value(v, &m->profile_cb);
-  gc_mark_obj(v, &m->frame_cache);
-  gc_mark_obj(v, &m->code_cache);
-}
-static void gc_trav_function(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {  Function* f = (Function*)o;
-  gc_mark_obj(v, &f->p);
-  for (uint32_t i = 0; i < f->nupvals; i++)
-    gc_mark_obj(v, &f->upvals[i]);
-  gc_mark_obj(v, &f->defaults);
-  gc_mark_obj(v, &f->kw_defaults);
-  gc_mark_obj(v, &f->attrs);
-  gc_mark_obj(v, &f->slots);
-}
-static void gc_trav_native(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  Native* n = (Native*)o;
-  gc_mark_obj(v, &n->name);
-  gc_mark_value(v, &n->owner);
-}
-static void gc_trav_file(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  File* f2 = (File*)o;
-  gc_mark_obj(v, &f2->enc);
-  gc_mark_obj(v, &f2->errs);
-  gc_mark_obj(v, &f2->name);
-  gc_mark_obj(v, &f2->mode_s);
-}
-static void gc_trav_bound(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  Bound* b = (Bound*)o; gc_mark_value(v, &b->self); gc_mark_value(v, &b->func);
-}
-static void gc_trav_wrapper(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  Wrapper* w = (Wrapper*)o;  // property: a-d 四脚本引用；class/static: a（b-d 构造点置 None）
-  gc_mark_value(v, &w->a); gc_mark_value(v, &w->b);
-  gc_mark_value(v, &w->c); gc_mark_value(v, &w->d);
-}
-static void gc_trav_slice(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  Slice* s = (Slice*)o;  // 三槽位原样存任意脚本值（3.12+ 不收窄）
-  gc_mark_value(v, &s->start); gc_mark_value(v, &s->stop); gc_mark_value(v, &s->step);
-}
-static void gc_trav_upval(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  Upvalue* u = (Upvalue*)o;
-  gc_mark_value(v, &u->closed);
-  if (u->slot) gc_mark_value(v, u->slot);  // open 值在栈上（栈同为根）
-}
-static void gc_trav_type(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  VM& vm = *static_cast<VM*>(heap.hooks().user);
-  Type* t = (Type*)o;
-  gc_mark_obj(v, &t->name);
-  gc_mark_obj(v, &t->dict);
-  for (uint32_t i = 0; i < t->nmro; i++)
-    gc_mark_obj(v, &t->mro[i]);
-  gc_mark_obj(v, &t->meta);
-  gc_mark_obj(v, &t->qualname);
-  for (uint32_t i = 0; i < t->nbases && t->bases; i++)
-    gc_mark_obj(v, &t->bases[i]);
-  // M-4：子类弱引用表——强标 List 与 WeakRef 对象本身（WeakRef.trav 不追 referent，弱语义保持：死子类可回收）
-  gc_mark_obj(v, &t->subclasses_wrefs);
-  gc_mark_obj(v, &t->shape_root);  // 布局根（item 2）
-  // per-Type 属性缓存：仅当前代际有效；陈旧项直接清空，避免 pin 住已死 Str*/Type*。
-  for (int i = 0; i < TYPE_ATTR_CACHE_SLOTS; i++) {
-    TypeAttrCacheEntry& ce = t->attr_cache[i];
-    if (ce.epoch != 0 && ce.epoch == vm.type_dict_epoch) {
-      gc_mark_obj(v, &ce.name);
-      gc_mark_value(v, &ce.value);
-      gc_mark_obj(v, &ce.owner);
-    } else if (ce.epoch != 0 || ce.name || ce.owner || ce.value != VAL_UNDEF) {
-      ce.name = nullptr;
-      ce.value = VAL_UNDEF;
-      ce.owner = nullptr;
-      ce.epoch = 0;
+static void gc_trav_monitor(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    MonitorState *m = (MonitorState *)o;
+    for (int t = 0; t < MON_TOOL_COUNT; t++) {
+        gc_mark_value(v, &m->names[t]);
+        for (int e = 0; e < MON_EV_COUNT; e++)
+            gc_mark_value(v, &m->cbs[t][e]);
     }
-  }
-  // 描述符目标缓存：同口径——失效槽位直接清空。
-  for (int i = 0; i < TYPE_DESCR_CACHE_SLOTS; i++) {
-    DescrCacheEntry& de = t->descr_cache[i];
-    if (de.epoch != 0 && de.epoch == vm.type_dict_epoch) {
-      gc_mark_obj(v, &de.name);
-      gc_mark_value(v, &de.descr);
-      gc_mark_value(v, &de.get_fn);
-      gc_mark_value(v, &de.set_fn);
-      gc_mark_value(v, &de.del_fn);
-    } else if (de.epoch != 0 || de.name) {
-      de.name = nullptr;
-      de.descr = VAL_UNDEF;
-      de.get_fn = VAL_UNDEF;
-      de.set_fn = VAL_UNDEF;
-      de.del_fn = VAL_UNDEF;
-      de.epoch = 0;
+    gc_mark_value(v, &m->missing);
+    gc_mark_value(v, &m->disable);
+    gc_mark_value(v, &m->trace_cb);
+    gc_mark_value(v, &m->profile_cb);
+    gc_mark_obj(v, &m->frame_cache);
+    gc_mark_obj(v, &m->code_cache);
+}
+static void gc_trav_function(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    Function *f = (Function *)o;
+    gc_mark_obj(v, &f->p);
+    for (uint32_t i = 0; i < f->nupvals; i++)
+        gc_mark_obj(v, &f->upvals[i]);
+    gc_mark_obj(v, &f->defaults);
+    gc_mark_obj(v, &f->kw_defaults);
+    gc_mark_obj(v, &f->attrs);
+    gc_mark_obj(v, &f->slots);
+}
+static void gc_trav_native(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    Native *n = (Native *)o;
+    gc_mark_obj(v, &n->name);
+    gc_mark_value(v, &n->owner);
+}
+static void gc_trav_file(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    File *f2 = (File *)o;
+    gc_mark_obj(v, &f2->enc);
+    gc_mark_obj(v, &f2->errs);
+    gc_mark_obj(v, &f2->name);
+    gc_mark_obj(v, &f2->mode_s);
+}
+static void gc_trav_bound(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    Bound *b = (Bound *)o;
+    gc_mark_value(v, &b->self);
+    gc_mark_value(v, &b->func);
+}
+static void gc_trav_wrapper(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    Wrapper *w = (Wrapper *)o; // property: a-d 四脚本引用；class/static: a（b-d 构造点置 None）
+    gc_mark_value(v, &w->a);
+    gc_mark_value(v, &w->b);
+    gc_mark_value(v, &w->c);
+    gc_mark_value(v, &w->d);
+}
+static void gc_trav_slice(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    Slice *s = (Slice *)o; // 三槽位原样存任意脚本值（3.12+ 不收窄）
+    gc_mark_value(v, &s->start);
+    gc_mark_value(v, &s->stop);
+    gc_mark_value(v, &s->step);
+}
+static void gc_trav_upval(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    Upvalue *u = (Upvalue *)o;
+    gc_mark_value(v, &u->closed);
+    if (u->slot)
+        gc_mark_value(v, u->slot); // open 值在栈上（栈同为根）
+}
+static void gc_trav_type(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    VM &vm = *static_cast<VM *>(heap.hooks().user);
+    Type *t = (Type *)o;
+    gc_mark_obj(v, &t->name);
+    gc_mark_obj(v, &t->dict);
+    for (uint32_t i = 0; i < t->nmro; i++)
+        gc_mark_obj(v, &t->mro[i]);
+    gc_mark_obj(v, &t->meta);
+    gc_mark_obj(v, &t->qualname);
+    for (uint32_t i = 0; i < t->nbases && t->bases; i++)
+        gc_mark_obj(v, &t->bases[i]);
+    // M-4：子类弱引用表——强标 List 与 WeakRef 对象本身（WeakRef.trav 不追 referent，弱语义保持：死子类可回收）
+    gc_mark_obj(v, &t->subclasses_wrefs);
+    gc_mark_obj(v, &t->shape_root); // 布局根（item 2）
+    // per-Type 属性缓存：仅当前代际有效；陈旧项直接清空，避免 pin 住已死 Str*/Type*。
+    for (int i = 0; i < TYPE_ATTR_CACHE_SLOTS; i++) {
+        TypeAttrCacheEntry &ce = t->attr_cache[i];
+        if (ce.epoch != 0 && ce.epoch == vm.type_dict_epoch) {
+            gc_mark_obj(v, &ce.name);
+            gc_mark_value(v, &ce.value);
+            gc_mark_obj(v, &ce.owner);
+        } else if (ce.epoch != 0 || ce.name || ce.owner || ce.value != VAL_UNDEF) {
+            ce.name = nullptr;
+            ce.value = VAL_UNDEF;
+            ce.owner = nullptr;
+            ce.epoch = 0;
+        }
     }
-  }
+    // 描述符目标缓存：同口径——失效槽位直接清空。
+    for (int i = 0; i < TYPE_DESCR_CACHE_SLOTS; i++) {
+        DescrCacheEntry &de = t->descr_cache[i];
+        if (de.epoch != 0 && de.epoch == vm.type_dict_epoch) {
+            gc_mark_obj(v, &de.name);
+            gc_mark_value(v, &de.descr);
+            gc_mark_value(v, &de.get_fn);
+            gc_mark_value(v, &de.set_fn);
+            gc_mark_value(v, &de.del_fn);
+        } else if (de.epoch != 0 || de.name) {
+            de.name = nullptr;
+            de.descr = VAL_UNDEF;
+            de.get_fn = VAL_UNDEF;
+            de.set_fn = VAL_UNDEF;
+            de.del_fn = VAL_UNDEF;
+            de.epoch = 0;
+        }
+    }
 }
-static void gc_trav_instance(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  Instance* in = (Instance*)o;
-  gc_mark_obj(v, &in->type);
-  gc_mark_obj(v, &in->attrs);
-  gc_mark_obj(v, &in->shape);  // 两种布局互斥：非当前模式恒 nullptr
-  if (InstanceExt* e = inst_ext(in)) {  // 重实例字段（payload/host_type/lazy tb 是 GC 引用）
-    gc_mark_value(v, &e->payload);
-    gc_mark_obj(v, &e->host_type);
-    gc_mark_value(v, &e->tb_prefix);
-    for (uint32_t i = 0; i < e->tb_n && e->tb_frames; i++)
-      if (e->tb_frames[i].proto) gc_mark_obj(v, &e->tb_frames[i].proto);
-  }
-  // shape 布局：slots 是实例自有 Value 数组（内联或外置）
-  if (in->slots) {
-    uint32_t n = in->shape ? in->shape->nslots : 0;
-    uint32_t cap = inst_cap(in);
-    if (n > cap) n = cap;
-    v.visit_values(in->slots, n);
-  }
+static void gc_trav_instance(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    Instance *in = (Instance *)o;
+    gc_mark_obj(v, &in->type);
+    gc_mark_obj(v, &in->attrs);
+    gc_mark_obj(v, &in->shape);          // 两种布局互斥：非当前模式恒 nullptr
+    if (InstanceExt *e = inst_ext(in)) { // 重实例字段（payload/host_type/lazy tb 是 GC 引用）
+        gc_mark_value(v, &e->payload);
+        gc_mark_obj(v, &e->host_type);
+        gc_mark_value(v, &e->tb_prefix);
+        for (uint32_t i = 0; i < e->tb_n && e->tb_frames; i++)
+            if (e->tb_frames[i].proto)
+                gc_mark_obj(v, &e->tb_frames[i].proto);
+    }
+    // shape 布局：slots 是实例自有 Value 数组（内联或外置）
+    if (in->slots) {
+        uint32_t n = in->shape ? in->shape->nslots : 0;
+        uint32_t cap = inst_cap(in);
+        if (n > cap)
+            n = cap;
+        v.visit_values(in->slots, n);
+    }
 }
-static void gc_trav_shape(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  Shape* s = (Shape*)o;
-  gc_mark_obj(v, &s->parent);
-  gc_mark_obj(v, &s->key);
-  for (ShapeEdge* e = s->edges; e; e = e->next) {
-    gc_mark_obj(v, &e->key);
-    gc_mark_obj(v, &e->child);
-  }
+static void gc_trav_shape(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    Shape *s = (Shape *)o;
+    gc_mark_obj(v, &s->parent);
+    gc_mark_obj(v, &s->key);
+    for (ShapeEdge *e = s->edges; e; e = e->next) {
+        gc_mark_obj(v, &e->key);
+        gc_mark_obj(v, &e->child);
+    }
 }
-static void gc_trav_module(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  Module* m = (Module*)o;
-  gc_mark_obj(v, &m->name);
-  gc_mark_obj(v, &m->globals);
+static void gc_trav_module(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    Module *m = (Module *)o;
+    gc_mark_obj(v, &m->name);
+    gc_mark_obj(v, &m->globals);
 }
-static void gc_trav_coroutine(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  Coroutine* co = (Coroutine*)o;
-  if (co->status != CO_DEAD) {
-    uint32_t sn = co->stack_top < co->stacksize ? co->stack_top : co->stacksize;
-    v.visit_values(co->stack, sn);
-  }
-  // CI_INIT_RET 帧的 self 独立根：脚本可改写/覆盖 base[0]（self=…、*args、del self），
-  // 只靠参数槽会漏根——GC 回收后 RETURN 返回悬垂实例。
-  for (CallInfo* c = co->base_ci.next; c; c = c->next) {
-    if (ci_init_ret(c)) gc_mark_value(v, &c->init_self);
-    // 活动帧的 Proto 是执行中的代码：必须显式保活（模块级 Proto 未必有 Function 值在栈上）。
-    gc_mark_obj(v, &c->proto);
-  }
-  // 精确根：该协程当前所有活动 RootScope 的根槽（索引稳定，GC 只扫 [0, roots_n)）。
-  uint32_t rn = co->roots_n < co->roots_cap ? co->roots_n : co->roots_cap;
-  v.visit_values(co->roots, rn);
-  gc_mark_value(v, &co->gen_func);
-  gc_mark_obj(v, &co->gen_args);
-  gc_mark_value(v, &co->resume_arg);
-  gc_mark_value(v, &co->yield_value);
-  gc_mark_value(v, &co->pending_exc);
-  for (Upvalue* u = co->open_upvals; u; u = u->next_open) {
-    Upvalue* up = u;
-    gc_mark_obj(v, &up);
-  }
+static void gc_trav_coroutine(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    Coroutine *co = (Coroutine *)o;
+    if (co->status != CO_DEAD) {
+        uint32_t sn = co->stack_top < co->stacksize ? co->stack_top : co->stacksize;
+        v.visit_values(co->stack, sn);
+    }
+    // CI_INIT_RET 帧的 self 独立根：脚本可改写/覆盖 base[0]（self=…、*args、del self），
+    // 只靠参数槽会漏根——GC 回收后 RETURN 返回悬垂实例。
+    for (CallInfo *c = co->base_ci.next; c; c = c->next) {
+        if (ci_init_ret(c))
+            gc_mark_value(v, &c->init_self);
+        // 活动帧的 Proto 是执行中的代码：必须显式保活（模块级 Proto 未必有 Function 值在栈上）。
+        gc_mark_obj(v, &c->proto);
+    }
+    // 精确根：该协程当前所有活动 RootScope 的根槽（索引稳定，GC 只扫 [0, roots_n)）。
+    uint32_t rn = co->roots_n < co->roots_cap ? co->roots_n : co->roots_cap;
+    v.visit_values(co->roots, rn);
+    gc_mark_value(v, &co->gen_func);
+    gc_mark_obj(v, &co->gen_args);
+    gc_mark_value(v, &co->resume_arg);
+    gc_mark_value(v, &co->yield_value);
+    gc_mark_value(v, &co->pending_exc);
+    for (Upvalue *u = co->open_upvals; u; u = u->next_open) {
+        Upvalue *up = u;
+        gc_mark_obj(v, &up);
+    }
 }
 
 // minor 的挂起协程重扫（旧 gc_rescan_coroutines 同型）：
@@ -507,112 +549,128 @@ static void gc_trav_coroutine(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
 //    只能靠这里显式重扫，否则会被本轮 young sweep 回收成悬垂。
 //  - 挂起且上次扫描后无幼年引用（may_young==0）时跳扫并计入 co_skipped；
 //    运行中/可达性变化不回写，避免把仍持幼年对象的状态清成 0。
-static void gc_rescan_coroutines_minor(VM& vm) {
-  GC& g = vm.gc;
-  if (!g.heap || g.heap->phase() != mm::Heap::Phase::MinorMark) return;
-  auto scan_slot = [&](Value* slot, bool* young) {
-    if (!slot) return;
-    Value v = *slot;
-    if (v_is_ptr(v)) {
-      GCObject* o = v_ptr(v);
-      if (o && g.heap->is_young(o)) *young = true;
+static void gc_rescan_coroutines_minor(VM &vm) {
+    GC &g = vm.gc;
+    if (!g.heap || g.heap->phase() != mm::Heap::Phase::MinorMark)
+        return;
+    auto scan_slot = [&](Value *slot, bool *young) {
+        if (!slot)
+            return;
+        Value v = *slot;
+        if (v_is_ptr(v)) {
+            GCObject *o = v_ptr(v);
+            if (o && g.heap->is_young(o))
+                *young = true;
+        }
+        gc_mark_value(vm, slot);
+    };
+    for (uint32_t i = 0; i < g.co_roots_n; i++) {
+        Coroutine *co = (Coroutine *)g.co_roots[i];
+        if (!co || co == &vm.main_co)
+            continue;
+        if (co->status == CO_DEAD) {
+            if (v_is_ptr(co->yield_value))
+                gc_mark_value(vm, &co->yield_value);
+            continue;
+        }
+        const bool parked = co->status == CO_SUSPENDED || co->status == CO_NEW;
+        bool young = false;
+        // 跳扫只针对"大块且稳定"的栈：挂起且上次扫描确认栈内无幼年引用时不再重扫。
+        // gen_*/roots 等小字段每轮照扫（它们可能长期指向幼年对象，不能作为跳扫判据）。
+        if (parked && co != vm.co && !co->may_young) {
+            ++g.co_skipped;
+        } else {
+            for (uint32_t k = 0; k < co->stack_top && k < co->stacksize; k++)
+                scan_slot(&co->stack[k], &young);
+            ++g.co_scanned;
+            if (parked && co != vm.co)
+                co->may_young = young ? 1 : 0;
+        }
+        for (CallInfo *c = co->base_ci.next; c; c = c->next)
+            if (ci_init_ret(c))
+                scan_slot(&c->init_self, &young);
+        for (uint32_t k = 0; k < co->roots_n && k < co->roots_cap; k++)
+            scan_slot(&co->roots[k], &young);
+        scan_slot(&co->gen_func, &young);
+        scan_slot(&co->resume_arg, &young);
+        scan_slot(&co->yield_value, &young);
+        scan_slot(&co->pending_exc, &young);
+        if (co->gen_args)
+            gc_mark_obj(vm, &co->gen_args);
     }
-    gc_mark_value(vm, slot);
-  };
-  for (uint32_t i = 0; i < g.co_roots_n; i++) {
-    Coroutine* co = (Coroutine*)g.co_roots[i];
-    if (!co || co == &vm.main_co) continue;
-    if (co->status == CO_DEAD) {
-      if (v_is_ptr(co->yield_value)) gc_mark_value(vm, &co->yield_value);
-      continue;
-    }
-    const bool parked = co->status == CO_SUSPENDED || co->status == CO_NEW;
-    bool young = false;
-    // 跳扫只针对"大块且稳定"的栈：挂起且上次扫描确认栈内无幼年引用时不再重扫。
-    // gen_*/roots 等小字段每轮照扫（它们可能长期指向幼年对象，不能作为跳扫判据）。
-    if (parked && co != vm.co && !co->may_young) {
-      ++g.co_skipped;
-    } else {
-      for (uint32_t k = 0; k < co->stack_top && k < co->stacksize; k++)
-        scan_slot(&co->stack[k], &young);
-      ++g.co_scanned;
-      if (parked && co != vm.co) co->may_young = young ? 1 : 0;
-    }
-    for (CallInfo* c = co->base_ci.next; c; c = c->next)
-      if (ci_init_ret(c)) scan_slot(&c->init_self, &young);
-    for (uint32_t k = 0; k < co->roots_n && k < co->roots_cap; k++)
-      scan_slot(&co->roots[k], &young);
-    scan_slot(&co->gen_func, &young);
-    scan_slot(&co->resume_arg, &young);
-    scan_slot(&co->yield_value, &young);
-    scan_slot(&co->pending_exc, &young);
-    if (co->gen_args) gc_mark_obj(vm, &co->gen_args);
-  }
 }
 
 // 挂起协程栈收缩（Lua luaD_shrinkstack 同型；只动非运行协程）。
-static void gc_shrink_suspended_stacks(VM& vm) {
-  GC& g = vm.gc;
-  for (uint32_t i = 0; i < g.co_roots_n; i++) {
-    Coroutine* co = (Coroutine*)g.co_roots[i];
-    if (!co || co == vm.co || co == &vm.main_co) continue;
-    if (co->status != CO_SUSPENDED && co->status != CO_NEW) continue;
-    stack_shrink_memory(vm, co);
-  }
+static void gc_shrink_suspended_stacks(VM &vm) {
+    GC &g = vm.gc;
+    for (uint32_t i = 0; i < g.co_roots_n; i++) {
+        Coroutine *co = (Coroutine *)g.co_roots[i];
+        if (!co || co == vm.co || co == &vm.main_co)
+            continue;
+        if (co->status != CO_SUSPENDED && co->status != CO_NEW)
+            continue;
+        stack_shrink_memory(vm, co);
+    }
 }
-static void gc_trav_iter(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) { gc_mark_value(v, &((Iter*)o)->src); }
+static void gc_trav_iter(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) { gc_mark_value(v, &((Iter *)o)->src); }
 // 惰性原生迭代器：fn/sentinel/its[] 全是 Value——逐个挂根
-static void gc_trav_natiter(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  NatIter* it = (NatIter*)o;
-  gc_mark_value(v, &it->fn);
-  gc_mark_value(v, &it->sentinel);
-  Value* its = ni_its(it);
-  for (int32_t i = 0; i < it->n; i++) gc_mark_value(v, &its[i]);
+static void gc_trav_natiter(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    NatIter *it = (NatIter *)o;
+    gc_mark_value(v, &it->fn);
+    gc_mark_value(v, &it->sentinel);
+    Value *its = ni_its(it);
+    for (int32_t i = 0; i < it->n; i++)
+        gc_mark_value(v, &its[i]);
 }
-static void gc_trav_set(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  // 判空化：pyl_new_set 先清 items 再建内层 dict——半建 Set（items==nullptr、内层 dict 未建）被回收扫到时这里会遇到空指针
-  gc_mark_obj(v, &((Set*)o)->items);
+static void gc_trav_set(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    // 判空化：pyl_new_set 先清 items 再建内层 dict——半建 Set（items==nullptr、内层 dict
+    // 未建）被回收扫到时这里会遇到空指针
+    gc_mark_obj(v, &((Set *)o)->items);
 }
-static void gc_trav_regex(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  gc_mark_value(v, &((Regex*)o)->pattern);  // Value（str|bytes）
+static void gc_trav_regex(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    gc_mark_value(v, &((Regex *)o)->pattern); // Value（str|bytes）
 }
 // decimal Context：flags/traps 两个 Set + with 暂存槽。
-static void gc_trav_decctx(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  DecCtx* c = (DecCtx*)o;
-  gc_mark_obj(v, &c->flags);
-  gc_mark_obj(v, &c->traps);
-  gc_mark_value(v, &c->saved);  // Value（VAL_NONE/零值常态，mark 自判）
+static void gc_trav_decctx(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    DecCtx *c = (DecCtx *)o;
+    gc_mark_obj(v, &c->flags);
+    gc_mark_obj(v, &c->traps);
+    gc_mark_value(v, &c->saved); // Value（VAL_NONE/零值常态，mark 自判）
 }
-static void gc_trav_dictview(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) { gc_mark_obj(v, &((DictView*)o)->d); }
-static void gc_trav_mappingproxy(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) { gc_mark_obj(v, &((MappingProxy*)o)->d); }
+static void gc_trav_dictview(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) { gc_mark_obj(v, &((DictView *)o)->d); }
+static void gc_trav_mappingproxy(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    gc_mark_obj(v, &((MappingProxy *)o)->d);
+}
 // memoryview（本次轮）：owner 挂根——视图活着 ⇒ 基对象必活（释放钩子据此才可归还导出计数）
-static void gc_trav_memview(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) { gc_mark_value(v, &((MemView*)o)->owner); }
-static void gc_trav_rematch(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  ReMatch* m = (ReMatch*)o;
-  gc_mark_value(v, &m->subject);
-  gc_mark_obj(v, &m->re);
+static void gc_trav_memview(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    gc_mark_value(v, &((MemView *)o)->owner);
 }
-static void gc_trav_super(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  Super* sp = (Super*)o;
-  gc_mark_obj(v, &sp->cls);
-  gc_mark_value(v, &sp->obj);
-  gc_mark_value(v, &sp->bind);  // 元类方法里 = 被实例化的类
+static void gc_trav_rematch(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    ReMatch *m = (ReMatch *)o;
+    gc_mark_value(v, &m->subject);
+    gc_mark_obj(v, &m->re);
+}
+static void gc_trav_super(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    Super *sp = (Super *)o;
+    gc_mark_obj(v, &sp->cls);
+    gc_mark_value(v, &sp->obj);
+    gc_mark_value(v, &sp->bind); // 元类方法里 = 被实例化的类
 }
 // _csv：三对象脚本引用。
-static void gc_trav_csvdialect(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  CsvDialect* d = (CsvDialect*)o;
-  gc_mark_obj(v, &d->lineterminator);
+static void gc_trav_csvdialect(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    CsvDialect *d = (CsvDialect *)o;
+    gc_mark_obj(v, &d->lineterminator);
 }
-static void gc_trav_csvreader(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  CsvReader* r = (CsvReader*)o;
-  gc_mark_value(v, &r->input_iter);
-  gc_mark_value(v, &r->dialect);
-  gc_mark_value(v, &r->fields);
+static void gc_trav_csvreader(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    CsvReader *r = (CsvReader *)o;
+    gc_mark_value(v, &r->input_iter);
+    gc_mark_value(v, &r->dialect);
+    gc_mark_value(v, &r->fields);
 }
-static void gc_trav_csvwriter(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  CsvWriter* w = (CsvWriter*)o;
-  gc_mark_value(v, &w->write);
-  gc_mark_value(v, &w->dialect);
+static void gc_trav_csvwriter(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    CsvWriter *w = (CsvWriter *)o;
+    gc_mark_value(v, &w->write);
+    gc_mark_value(v, &w->dialect);
 }
 
 // 遍历由 mm::Heap 统一经 TypeDescriptor::traverse → gc_traverse_adapter 分派
@@ -620,122 +678,125 @@ static void gc_trav_csvwriter(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
 
 // ---------------- 根枚举 ----
 // aio_post 队列的 mark 回调（只置灰；禁分配、禁 VM api——GC 标记期持队列锁）
-static void gc_mark_posts_cb(void* ud, Value* slot) {
-  gc_mark_value(*(VM*)ud, slot);
-}
-void gc_mark_abi_handles(VM& vm) {
-  for (uint32_t i = 0; i < vm.abi_temp_n; i++)
-    if (vm.abi_temp[i].v != VAL_NONE) gc_mark_value(vm, &vm.abi_temp[i].v);
-  for (uint32_t i = 0; i < vm.abi_perm_n; i++)
-    if (vm.abi_perm[i].v != VAL_NONE) gc_mark_value(vm, &vm.abi_perm[i].v);
+static void gc_mark_posts_cb(void *ud, Value *slot) { gc_mark_value(*(VM *)ud, slot); }
+void gc_mark_abi_handles(VM &vm) {
+    for (uint32_t i = 0; i < vm.abi_temp_n; i++)
+        if (vm.abi_temp[i].v != VAL_NONE)
+            gc_mark_value(vm, &vm.abi_temp[i].v);
+    for (uint32_t i = 0; i < vm.abi_perm_n; i++)
+        if (vm.abi_perm[i].v != VAL_NONE)
+            gc_mark_value(vm, &vm.abi_perm[i].v);
 }
 
-static void gc_mark_roots(VM& vm, bool minor) {
+static void gc_mark_roots(VM &vm, bool minor) {
 
 #ifdef PYL_VM_TRACE
-  {
-    char tb[160];
-    int tn = snprintf(tb, sizeof(tb),
-                      "[gc] roots: co=%p(main=%d) top=%u s0=%llx s1=%llx s2=%llx\n",
-                      (void*)vm.co, (int)(vm.co == &vm.main_co), vm.main_co.stack_top,
-                      vm.main_co.stack_top > 0 ? (unsigned long long)vm.main_co.stack[0] : 0ull,
-                      vm.main_co.stack_top > 1 ? (unsigned long long)vm.main_co.stack[1] : 0ull,
-                      vm.main_co.stack_top > 2 ? (unsigned long long)vm.main_co.stack[2] : 0ull);
-    if (tn > 0) _write(2, tb, (unsigned)tn);
-  }
-#endif
-  for (uint32_t i = 0; i < vm.main_co.stack_top && i < vm.main_co.stacksize; i++) {
-    gc_mark_value(vm, &vm.main_co.stack[i]);
-  }
-  // main 协程的 CI_INIT_RET 帧 init_self（同 gc_trav_coroutine：脚本覆盖 base[0] 时仍须有根）
-  for (CallInfo* c = vm.main_co.base_ci.next; c; c = c->next) {
-    if (ci_init_ret(c)) gc_mark_value(vm, &c->init_self);
-    gc_mark_obj(vm, &c->proto);  // 主协程活动帧的执行中 Proto
-  }
-  // minor：挂起协程栈重扫/跳扫（协程对象为非移动 OLD，minor 不遍历它）。
-  gc_rescan_coroutines_minor(vm);
-  // ============ 运行链显式根============
-  // vm.co 与 co->prev 恢复链此前不是任何 GC 边（rf.caller 是 C 栈局部、prev 不入trav）
-  if (vm.co && vm.co != &vm.main_co) {
-    mark_obj_gray(vm, (GCObject*)vm.co);
-    for (Coroutine* p = vm.co->prev; p && p != &vm.main_co; p = p->prev)
-      mark_obj_gray(vm, (GCObject*)p);
-  }
-  gc_mark_obj(vm, &vm.builtins);
-  for (uint32_t i = 0; i < vm.compile_roots_n; i++)  // 编译期常量挂根（NK_Bytes 窗口）
-    gc_mark_value(vm, &vm.compile_roots[i]);
-  gc_mark_obj(vm, &vm.modules);
-  for (int i = 0; i < PK_MAX; i++) {
-    gc_mark_obj(vm, &vm.prim_types[i]);
-    gc_mark_obj(vm, &vm.method_tables[i]);
-  }
-  gc_mark_obj(vm, &vm.object_type);
-  gc_mark_obj(vm, &vm.frozenset_type);
-  gc_mark_obj(vm, &vm.empty_tuple);  // 空元组单例（old 出生；major 需根）
-  gc_mark_obj(vm, &vm.ext_self);
-  gc_mark_obj(vm, &vm.ext_kw);
-  for (int i = 0; i < EXC_KIND_COUNT; i++)
-    gc_mark_obj(vm, &vm.exc_types[i]);
-  // decimal：当前 Context + 脚本注册的信号类（calloc 零值非 VAL_NONE——守卫式判 T_DECCTX/T_TYPE，未初始化即跳过）
-  if (v_is_decctx(vm.dec_ctx)) gc_mark_value(vm, &vm.dec_ctx);
-  for (int i = 0; i < 9; i++)
-    if (v_is_ptr(vm.dec_exc[i]) && v_ptr(vm.dec_exc[i])->tt == T_TYPE)
-      gc_mark_value(vm, &vm.dec_exc[i]);
-  for (Upvalue* u = vm.main_co.open_upvals; u; u = u->next_open)
-    mark_obj_gray(vm, (GCObject*)u);
-  // 驻留串可回收：strtab 不再全量挂根
-  gc_mark_obj(vm, &vm.gc.del_str);  // "__del__" 预解析缓存（B1 预扫零分配契约——悬垂即 UAF）
-  gc_mark_obj(vm, &vm.diag_cache_path);  // 诊断回显路径缓存（借自 Proto.source；str_eq 读悬垂即 UAF）
-  for (uint32_t i = 0; i < vm.small_int_strs_hi; i++)  // 整数缓存已用上界（避免每轮固定扫 8208 槽）
-    gc_mark_obj(vm, &vm.small_int_strs[i]);
-  for (uint32_t i = 0; i < vm.small_cp_strs_hi; i++)  // 单码点 u32str 缓存（0..127，懒填上界）
-    gc_mark_obj(vm, &vm.small_cp_strs[i]);
-  for (uint32_t i = 0; i < vm.small_char_strs_hi; i++)  // ASCII 单字符常驻单例（0..127，不回收）
-    gc_mark_obj(vm, &vm.small_char_strs[i]);
-  for (int i = 0; i < RID_COUNT; i++)
-    gc_mark_obj(vm, &vm.reserved[i]);
-  gc_mark_value(vm, &vm.err);
-  // 延迟 traceback 待定帧里的 Proto 保活（unwind/catch 窗口内可能触发 GC）
-  for (uint32_t i = 0; i < vm.tb_frames_n; i++)
-    if (vm.tb_frames[i].proto) gc_mark_obj(vm, &vm.tb_frames[i].proto);
-  // 预置 MemoryError 单例：分配失败零分配直抛的异常对象——常驻根
-  gc_mark_value(vm, &vm.mem_err);
-  // NotImplemented 单例：prelude 脚本实例，协议判定每每解引用——常驻根
-  gc_mark_value(vm, &vm.not_impl);
-  gc_mark_value(vm, &vm.last_exc);  // 最近捕获异常（sys.exc_info 现状）
-  // 监控状态：vm.mon 是裸指针根（sys.monitoring 的全部回调/缓存都在其内）
-  gc_mark_obj(vm, &vm.mon);
-  // 元类 __call__ 默认实现的一次性跳过标记（typing 轮 3c）：存活期持有被实例化的类——常驻根
-  gc_mark_value(vm, &vm.meta_call_skip);
-  // v5：插件类型缓存（per-VM 链；Type 本体随 GC 回收，节点是根登记处）
-  for (PluginTypeNode* ptn = vm.plugin_types; ptn; ptn = ptn->next)
-    gc_mark_obj(vm, &ptn->type);
-  // weak_pending/finals 队根挂（审核轮存量洞修复）
-  for (uint32_t i = 0; i < vm.weak_pending_n * 2; i++)
-    gc_mark_value(vm, &vm.weak_pending[i]);
-  // 精确根：main 协程的 RootScope 根槽。keep 表已删除——分配默认不入根。
-  for (uint32_t i = 0; i < vm.main_co.roots_n && i < vm.main_co.roots_cap; i++) {
-    gc_mark_value(vm, &vm.main_co.roots[i]);
-  }
-  // ABI v8 句柄表：插件/宿主可见值的根。搬迁时 gc_mark_value 就地写回 AbiHandle::v。
-  gc_mark_abi_handles(vm);
-  // LocalPin：native/host 栈局部 Value 的自动搬迁根。单线程侵入链；gc_mark_value 直接
-  // 写回局部变量，调用方无需 .get()。catch 落点已按水位摘除被抛弃帧的节点。
-  for (AddrRootNode* lp = vm.addr_roots; lp; lp = lp->next)
-    if (lp->p) {
-      gc_mark_value(vm, lp->p);
+    {
+        char tb[160];
+        int tn = snprintf(tb, sizeof(tb), "[gc] roots: co=%p(main=%d) top=%u s0=%llx s1=%llx s2=%llx\n", (void *)vm.co,
+                          (int)(vm.co == &vm.main_co), vm.main_co.stack_top,
+                          vm.main_co.stack_top > 0 ? (unsigned long long)vm.main_co.stack[0] : 0ull,
+                          vm.main_co.stack_top > 1 ? (unsigned long long)vm.main_co.stack[1] : 0ull,
+                          vm.main_co.stack_top > 2 ? (unsigned long long)vm.main_co.stack[2] : 0ull);
+        if (tn > 0)
+            _write(2, tb, (unsigned)tn);
     }
-  // aio_post 跨线程队列：payload 由宿主队列自持有根（锁内纯枚举，回调只置灰）
-  pyl_aio_mark_posts(vm, gc_mark_posts_cb, &vm);
+#endif
+    for (uint32_t i = 0; i < vm.main_co.stack_top && i < vm.main_co.stacksize; i++) {
+        gc_mark_value(vm, &vm.main_co.stack[i]);
+    }
+    // main 协程的 CI_INIT_RET 帧 init_self（同 gc_trav_coroutine：脚本覆盖 base[0] 时仍须有根）
+    for (CallInfo *c = vm.main_co.base_ci.next; c; c = c->next) {
+        if (ci_init_ret(c))
+            gc_mark_value(vm, &c->init_self);
+        gc_mark_obj(vm, &c->proto); // 主协程活动帧的执行中 Proto
+    }
+    // minor：挂起协程栈重扫/跳扫（协程对象为非移动 OLD，minor 不遍历它）。
+    gc_rescan_coroutines_minor(vm);
+    // ============ 运行链显式根============
+    // vm.co 与 co->prev 恢复链此前不是任何 GC 边（rf.caller 是 C 栈局部、prev 不入trav）
+    if (vm.co && vm.co != &vm.main_co) {
+        mark_obj_gray(vm, (GCObject *)vm.co);
+        for (Coroutine *p = vm.co->prev; p && p != &vm.main_co; p = p->prev)
+            mark_obj_gray(vm, (GCObject *)p);
+    }
+    gc_mark_obj(vm, &vm.builtins);
+    for (uint32_t i = 0; i < vm.compile_roots_n; i++) // 编译期常量挂根（NK_Bytes 窗口）
+        gc_mark_value(vm, &vm.compile_roots[i]);
+    gc_mark_obj(vm, &vm.modules);
+    for (int i = 0; i < PK_MAX; i++) {
+        gc_mark_obj(vm, &vm.prim_types[i]);
+        gc_mark_obj(vm, &vm.method_tables[i]);
+    }
+    gc_mark_obj(vm, &vm.object_type);
+    gc_mark_obj(vm, &vm.frozenset_type);
+    gc_mark_obj(vm, &vm.empty_tuple); // 空元组单例（old 出生；major 需根）
+    gc_mark_obj(vm, &vm.ext_self);
+    gc_mark_obj(vm, &vm.ext_kw);
+    for (int i = 0; i < EXC_KIND_COUNT; i++)
+        gc_mark_obj(vm, &vm.exc_types[i]);
+    // decimal：当前 Context + 脚本注册的信号类（calloc 零值非 VAL_NONE——守卫式判 T_DECCTX/T_TYPE，未初始化即跳过）
+    if (v_is_decctx(vm.dec_ctx))
+        gc_mark_value(vm, &vm.dec_ctx);
+    for (int i = 0; i < 9; i++)
+        if (v_is_ptr(vm.dec_exc[i]) && v_ptr(vm.dec_exc[i])->tt == T_TYPE)
+            gc_mark_value(vm, &vm.dec_exc[i]);
+    for (Upvalue *u = vm.main_co.open_upvals; u; u = u->next_open)
+        mark_obj_gray(vm, (GCObject *)u);
+    // 驻留串可回收：strtab 不再全量挂根
+    gc_mark_obj(vm, &vm.gc.del_str);                    // "__del__" 预解析缓存（B1 预扫零分配契约——悬垂即 UAF）
+    gc_mark_obj(vm, &vm.diag_cache_path);               // 诊断回显路径缓存（借自 Proto.source；str_eq 读悬垂即 UAF）
+    for (uint32_t i = 0; i < vm.small_int_strs_hi; i++) // 整数缓存已用上界（避免每轮固定扫 8208 槽）
+        gc_mark_obj(vm, &vm.small_int_strs[i]);
+    for (uint32_t i = 0; i < vm.small_cp_strs_hi; i++) // 单码点 u32str 缓存（0..127，懒填上界）
+        gc_mark_obj(vm, &vm.small_cp_strs[i]);
+    for (uint32_t i = 0; i < vm.small_char_strs_hi; i++) // ASCII 单字符常驻单例（0..127，不回收）
+        gc_mark_obj(vm, &vm.small_char_strs[i]);
+    for (int i = 0; i < RID_COUNT; i++)
+        gc_mark_obj(vm, &vm.reserved[i]);
+    gc_mark_value(vm, &vm.err);
+    // 延迟 traceback 待定帧里的 Proto 保活（unwind/catch 窗口内可能触发 GC）
+    for (uint32_t i = 0; i < vm.tb_frames_n; i++)
+        if (vm.tb_frames[i].proto)
+            gc_mark_obj(vm, &vm.tb_frames[i].proto);
+    // 预置 MemoryError 单例：分配失败零分配直抛的异常对象——常驻根
+    gc_mark_value(vm, &vm.mem_err);
+    // NotImplemented 单例：prelude 脚本实例，协议判定每每解引用——常驻根
+    gc_mark_value(vm, &vm.not_impl);
+    gc_mark_value(vm, &vm.last_exc); // 最近捕获异常（sys.exc_info 现状）
+    // 监控状态：vm.mon 是裸指针根（sys.monitoring 的全部回调/缓存都在其内）
+    gc_mark_obj(vm, &vm.mon);
+    // 元类 __call__ 默认实现的一次性跳过标记（typing 轮 3c）：存活期持有被实例化的类——常驻根
+    gc_mark_value(vm, &vm.meta_call_skip);
+    // v5：插件类型缓存（per-VM 链；Type 本体随 GC 回收，节点是根登记处）
+    for (PluginTypeNode *ptn = vm.plugin_types; ptn; ptn = ptn->next)
+        gc_mark_obj(vm, &ptn->type);
+    // weak_pending/finals 队根挂（审核轮存量洞修复）
+    for (uint32_t i = 0; i < vm.weak_pending_n * 2; i++)
+        gc_mark_value(vm, &vm.weak_pending[i]);
+    // 精确根：main 协程的 RootScope 根槽。keep 表已删除——分配默认不入根。
+    for (uint32_t i = 0; i < vm.main_co.roots_n && i < vm.main_co.roots_cap; i++) {
+        gc_mark_value(vm, &vm.main_co.roots[i]);
+    }
+    // ABI v8 句柄表：插件/宿主可见值的根。搬迁时 gc_mark_value 就地写回 AbiHandle::v。
+    gc_mark_abi_handles(vm);
+    // LocalPin：native/host 栈局部 Value 的自动搬迁根。单线程侵入链；gc_mark_value 直接
+    // 写回局部变量，调用方无需 .get()。catch 落点已按水位摘除被抛弃帧的节点。
+    for (AddrRootNode *lp = vm.addr_roots; lp; lp = lp->next)
+        if (lp->p) {
+            gc_mark_value(vm, lp->p);
+        }
+    // aio_post 跨线程队列：payload 由宿主队列自持有根（锁内纯枚举，回调只置灰）
+    pyl_aio_mark_posts(vm, gc_mark_posts_cb, &vm);
 #ifdef PYL_VM_TRACE
-  {
-    char tb[200];
-    int off = snprintf(tb, sizeof(tb), "[gc] frames(main top=%u):", vm.main_co.stack_top);
-    for (CallInfo* c = vm.main_co.ci; c && c != &vm.main_co.base_ci && off < 180; c = c->prev)
-      off += snprintf(tb + off, sizeof(tb) - (size_t)off, " p=%p", (void*)c->proto);
-    snprintf(tb + off, sizeof(tb) - (size_t)off, "\n");
-    _write(2, tb, (unsigned)strlen(tb));
-  }
+    {
+        char tb[200];
+        int off = snprintf(tb, sizeof(tb), "[gc] frames(main top=%u):", vm.main_co.stack_top);
+        for (CallInfo *c = vm.main_co.ci; c && c != &vm.main_co.base_ci && off < 180; c = c->prev)
+            off += snprintf(tb + off, sizeof(tb) - (size_t)off, " p=%p", (void *)c->proto);
+        snprintf(tb + off, sizeof(tb) - (size_t)off, "\n");
+        _write(2, tb, (unsigned)strlen(tb));
+    }
 #endif
 }
 
@@ -743,1565 +804,1728 @@ static void gc_mark_roots(VM& vm, bool minor) {
 // size-class slab 池（非移动）：每 slab 自带空闲链 + bump 游标；块释放使 slab 变空（nlive==0）
 // 即整页归还（每类留 1 个备用），major 收尾清掉全部空 slab。释放按地址二分定位所属 slab。
 static inline uint32_t gc_pool_class_of(size_t size) {
-  uint32_t n = (uint32_t)((size + GC_POOL_ALIGN - 1) / GC_POOL_ALIGN);
-  return n ? n - 1 : 0;  // size==0 防御（正常对象恒 >= sizeof(GCObject)）
+    uint32_t n = (uint32_t)((size + GC_POOL_ALIGN - 1) / GC_POOL_ALIGN);
+    return n ? n - 1 : 0; // size==0 防御（正常对象恒 >= sizeof(GCObject)）
 }
 // 首个 base >= mem 的下标（sorted 按 mem 升序）
-static uint32_t gc_pool_sorted_pos(const GcPoolClass& pc, const void* mem) {
-  uint32_t lo = 0, hi = pc.sorted_n;
-  while (lo < hi) {
-    uint32_t mid = (lo + hi) / 2;
-    if ((uintptr_t)pc.sorted[mid]->mem < (uintptr_t)mem) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
+static uint32_t gc_pool_sorted_pos(const GcPoolClass &pc, const void *mem) {
+    uint32_t lo = 0, hi = pc.sorted_n;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        if ((uintptr_t)pc.sorted[mid]->mem < (uintptr_t)mem)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
 }
-static bool gc_pool_sorted_add(VM& vm, GcPoolClass& pc, GcPoolSlab* s) {
-  if (pc.sorted_n == pc.sorted_cap) {
-    if (pc.sorted_cap >= 0x40000000u) return false;
-    uint32_t ncap = pc.sorted_cap ? pc.sorted_cap * 2 : 8;
-    void* q = vm.alloc_fn(vm.alloc_ud, pc.sorted,
-                          (size_t)pc.sorted_cap * sizeof(GcPoolSlab*),
-                          (size_t)ncap * sizeof(GcPoolSlab*));
-    if (!q) return false;
-    pc.sorted = (GcPoolSlab**)q;
-    pc.sorted_cap = ncap;
-  }
-  uint32_t at = gc_pool_sorted_pos(pc, s->mem);
-  if (at < pc.sorted_n)
-    memmove(&pc.sorted[at + 1], &pc.sorted[at],
-            (size_t)(pc.sorted_n - at) * sizeof(GcPoolSlab*));
-  pc.sorted[at] = s;
-  pc.sorted_n++;
-  return true;
+static bool gc_pool_sorted_add(VM &vm, GcPoolClass &pc, GcPoolSlab *s) {
+    if (pc.sorted_n == pc.sorted_cap) {
+        if (pc.sorted_cap >= 0x40000000u)
+            return false;
+        uint32_t ncap = pc.sorted_cap ? pc.sorted_cap * 2 : 8;
+        void *q = vm.alloc_fn(vm.alloc_ud, pc.sorted, (size_t)pc.sorted_cap * sizeof(GcPoolSlab *),
+                              (size_t)ncap * sizeof(GcPoolSlab *));
+        if (!q)
+            return false;
+        pc.sorted = (GcPoolSlab **)q;
+        pc.sorted_cap = ncap;
+    }
+    uint32_t at = gc_pool_sorted_pos(pc, s->mem);
+    if (at < pc.sorted_n)
+        memmove(&pc.sorted[at + 1], &pc.sorted[at], (size_t)(pc.sorted_n - at) * sizeof(GcPoolSlab *));
+    pc.sorted[at] = s;
+    pc.sorted_n++;
+    return true;
 }
-static void gc_pool_sorted_del(GcPoolClass& pc, GcPoolSlab* s) {
-  uint32_t at = gc_pool_sorted_pos(pc, s->mem);
-  if (at >= pc.sorted_n || pc.sorted[at] != s) return;
-  if (at + 1 < pc.sorted_n)
-    memmove(&pc.sorted[at], &pc.sorted[at + 1],
-            (size_t)(pc.sorted_n - at - 1) * sizeof(GcPoolSlab*));
-  pc.sorted_n--;
-  if (pc.last_hit == s) pc.last_hit = nullptr;
+static void gc_pool_sorted_del(GcPoolClass &pc, GcPoolSlab *s) {
+    uint32_t at = gc_pool_sorted_pos(pc, s->mem);
+    if (at >= pc.sorted_n || pc.sorted[at] != s)
+        return;
+    if (at + 1 < pc.sorted_n)
+        memmove(&pc.sorted[at], &pc.sorted[at + 1], (size_t)(pc.sorted_n - at - 1) * sizeof(GcPoolSlab *));
+    pc.sorted_n--;
+    if (pc.last_hit == s)
+        pc.last_hit = nullptr;
 }
 // 块 → slab（p ∈ [mem, mem+bytes)）：先查最近命中（释放链序≈分配序），再二分。
-static GcPoolSlab* gc_pool_find(GcPoolClass& pc, const void* p) {
-  uintptr_t a = (uintptr_t)p;
-  GcPoolSlab* hit = pc.last_hit;
-  if (hit && a >= (uintptr_t)hit->mem && a < (uintptr_t)hit->mem + hit->bytes) return hit;
-  uint32_t lo = 0, hi = pc.sorted_n;
-  while (lo < hi) {
-    uint32_t mid = (lo + hi) / 2;
-    GcPoolSlab* s = pc.sorted[mid];
-    if (a < (uintptr_t)s->mem) { hi = mid; continue; }
-    if (a >= (uintptr_t)s->mem + s->bytes) { lo = mid + 1; continue; }
-    pc.last_hit = s;
-    return s;
-  }
-  return nullptr;
+static GcPoolSlab *gc_pool_find(GcPoolClass &pc, const void *p) {
+    uintptr_t a = (uintptr_t)p;
+    GcPoolSlab *hit = pc.last_hit;
+    if (hit && a >= (uintptr_t)hit->mem && a < (uintptr_t)hit->mem + hit->bytes)
+        return hit;
+    uint32_t lo = 0, hi = pc.sorted_n;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        GcPoolSlab *s = pc.sorted[mid];
+        if (a < (uintptr_t)s->mem) {
+            hi = mid;
+            continue;
+        }
+        if (a >= (uintptr_t)s->mem + s->bytes) {
+            lo = mid + 1;
+            continue;
+        }
+        pc.last_hit = s;
+        return s;
+    }
+    return nullptr;
 }
 // 归还整页 slab（调用方已保证 nlive==0）：摘链/摘索引/清游标，再释放内存与头
-static void gc_pool_slab_release(VM& vm, GcPoolClass& pc, GcPoolSlab* s) {
-  GcPoolSlab** pp = &pc.slabs;
-  while (*pp && *pp != s) pp = &(*pp)->next;
-  if (*pp) *pp = s->next;
-  gc_pool_sorted_del(pc, s);
-  if (pc.current == s) pc.current = nullptr;
-  if (pc.last_hit == s) pc.last_hit = nullptr;
-  vm.alloc_fn(vm.alloc_ud, s->mem, s->bytes, 0);
-  vm.alloc_fn(vm.alloc_ud, s, sizeof(GcPoolSlab), 0);
+static void gc_pool_slab_release(VM &vm, GcPoolClass &pc, GcPoolSlab *s) {
+    GcPoolSlab **pp = &pc.slabs;
+    while (*pp && *pp != s)
+        pp = &(*pp)->next;
+    if (*pp)
+        *pp = s->next;
+    gc_pool_sorted_del(pc, s);
+    if (pc.current == s)
+        pc.current = nullptr;
+    if (pc.last_hit == s)
+        pc.last_hit = nullptr;
+    vm.alloc_fn(vm.alloc_ud, s->mem, s->bytes, 0);
+    vm.alloc_fn(vm.alloc_ud, s, sizeof(GcPoolSlab), 0);
 }
 // 新建 slab：全部槽初始空闲（bump 区），empty_n++；失败时原样回滚
-static GcPoolSlab* gc_pool_new_slab(VM& vm, GcPoolClass& pc, size_t need) {
-  uint32_t cap = (uint32_t)(GC_POOL_SLAB_BYTES / need);
-  if (!cap) return nullptr;
-  GcPoolSlab* s = (GcPoolSlab*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sizeof(GcPoolSlab));
-  if (!s) return nullptr;
-  uint8_t* mem = (uint8_t*)vm.alloc_fn(vm.alloc_ud, nullptr, 0, GC_POOL_SLAB_BYTES);
-  if (!mem) {
-    vm.alloc_fn(vm.alloc_ud, s, sizeof(GcPoolSlab), 0);
-    return nullptr;
-  }
-  s->next = pc.slabs;
-  s->mem = mem;
-  s->free_head = nullptr;
-  s->bump = mem;
-  s->bytes = GC_POOL_SLAB_BYTES;
-  s->cap = cap;
-  s->nlive = 0;
-  if (!gc_pool_sorted_add(vm, pc, s)) {
-    vm.alloc_fn(vm.alloc_ud, mem, GC_POOL_SLAB_BYTES, 0);
-    mem = nullptr;
-    vm.alloc_fn(vm.alloc_ud, s, sizeof(GcPoolSlab), 0);
-    return nullptr;
-  }
-  pc.slabs = s;
-  pc.empty_n++;
-  return s;
+static GcPoolSlab *gc_pool_new_slab(VM &vm, GcPoolClass &pc, size_t need) {
+    uint32_t cap = (uint32_t)(GC_POOL_SLAB_BYTES / need);
+    if (!cap)
+        return nullptr;
+    GcPoolSlab *s = (GcPoolSlab *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sizeof(GcPoolSlab));
+    if (!s)
+        return nullptr;
+    uint8_t *mem = (uint8_t *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, GC_POOL_SLAB_BYTES);
+    if (!mem) {
+        vm.alloc_fn(vm.alloc_ud, s, sizeof(GcPoolSlab), 0);
+        return nullptr;
+    }
+    s->next = pc.slabs;
+    s->mem = mem;
+    s->free_head = nullptr;
+    s->bump = mem;
+    s->bytes = GC_POOL_SLAB_BYTES;
+    s->cap = cap;
+    s->nlive = 0;
+    if (!gc_pool_sorted_add(vm, pc, s)) {
+        vm.alloc_fn(vm.alloc_ud, mem, GC_POOL_SLAB_BYTES, 0);
+        mem = nullptr;
+        vm.alloc_fn(vm.alloc_ud, s, sizeof(GcPoolSlab), 0);
+        return nullptr;
+    }
+    pc.slabs = s;
+    pc.empty_n++;
+    return s;
 }
-static void* gc_pool_alloc(VM& vm, size_t size) {
-  uint32_t cls = gc_pool_class_of(size);
-  GcPoolClass& pc = vm.gc.pool[cls];
-  size_t need = (size_t)(cls + 1) * GC_POOL_ALIGN;
-  GcPoolSlab* s = pc.current;
-  if (s && s->nlive >= s->cap) s = nullptr;
-  if (!s) {
-    // 游标满/未建：先复用其它有空槽的 slab（线性扫描，仅在换 slab 时发生）
-    for (uint32_t i = 0; i < pc.sorted_n; i++) {
-      GcPoolSlab* t = pc.sorted[i];
-      if (t->nlive < t->cap) { s = t; break; }
-    }
+static void *gc_pool_alloc(VM &vm, size_t size) {
+    uint32_t cls = gc_pool_class_of(size);
+    GcPoolClass &pc = vm.gc.pool[cls];
+    size_t need = (size_t)(cls + 1) * GC_POOL_ALIGN;
+    GcPoolSlab *s = pc.current;
+    if (s && s->nlive >= s->cap)
+        s = nullptr;
     if (!s) {
-      s = gc_pool_new_slab(vm, pc, need);
-      if (!s) return nullptr;
+        // 游标满/未建：先复用其它有空槽的 slab（线性扫描，仅在换 slab 时发生）
+        for (uint32_t i = 0; i < pc.sorted_n; i++) {
+            GcPoolSlab *t = pc.sorted[i];
+            if (t->nlive < t->cap) {
+                s = t;
+                break;
+            }
+        }
+        if (!s) {
+            s = gc_pool_new_slab(vm, pc, need);
+            if (!s)
+                return nullptr;
+        }
+        pc.current = s;
     }
-    pc.current = s;
-  }
-  void* p = nullptr;
-  if (s->free_head) {
-    p = s->free_head;
-    s->free_head = *(void**)p;
-  } else {
-    p = s->bump;
-    s->bump += need;
-  }
-  if (s->nlive == 0) pc.empty_n--;
-  s->nlive++;
-  pc.outstanding++;
-  return p;
+    void *p = nullptr;
+    if (s->free_head) {
+        p = s->free_head;
+        s->free_head = *(void **)p;
+    } else {
+        p = s->bump;
+        s->bump += need;
+    }
+    if (s->nlive == 0)
+        pc.empty_n--;
+    s->nlive++;
+    pc.outstanding++;
+    return p;
 }
 // 释放回池（调用方已跑 gc_free_payload）。块首 8 字节复用为空闲链 next（块 >= 16 字节）。
 // size 显式传入：对象头与 payload 裸块共用同一套 size-class。
-static void gc_pool_free_block(VM& vm, void* p, size_t size) {
-  GcPoolClass& pc = vm.gc.pool[gc_pool_class_of(size)];
-  GcPoolSlab* s = gc_pool_find(pc, p);
-  if (!s) {
+static void gc_pool_free_block(VM &vm, void *p, size_t size) {
+    GcPoolClass &pc = vm.gc.pool[gc_pool_class_of(size)];
+    GcPoolSlab *s = gc_pool_find(pc, p);
+    if (!s) {
 #ifdef PYLUA_APICHECK
-    fprintf(stderr, "[apicheck] gc_pool_free: 块不属于任何 slab p=%p size=%zu\n", p, size);
-    abort();
+        fprintf(stderr, "[apicheck] gc_pool_free: 块不属于任何 slab p=%p size=%zu\n", p, size);
+        abort();
 #else
-    return;  // 违反契约：宁可泄漏也不破坏池（正常路径不可达）
+        return; // 违反契约：宁可泄漏也不破坏池（正常路径不可达）
 #endif
-  }
-  *(void**)p = s->free_head;
-  s->free_head = p;
-  s->nlive--;
-  if (pc.outstanding) pc.outstanding--;
-  if (s->nlive == 0) {
-    pc.empty_n++;
-    if (pc.empty_n > 1) {  // 已有一个空 slab 备用：本页立即归还（纯内存收益点）
-      pc.empty_n--;
-      gc_pool_slab_release(vm, pc, s);
     }
-  }
+    *(void **)p = s->free_head;
+    s->free_head = p;
+    s->nlive--;
+    if (pc.outstanding)
+        pc.outstanding--;
+    if (s->nlive == 0) {
+        pc.empty_n++;
+        if (pc.empty_n > 1) { // 已有一个空 slab 备用：本页立即归还（纯内存收益点）
+            pc.empty_n--;
+            gc_pool_slab_release(vm, pc, s);
+        }
+    }
 }
 // ---- payload 裸块分配（P1-5） ----
-static inline bool gc_pool_fits(VM& vm, size_t size) {
-  return size && size <= GC_POOL_MAX && !vm.gc.pool_off;
+static inline bool gc_pool_fits(VM &vm, size_t size) { return size && size <= GC_POOL_MAX && !vm.gc.pool_off; }
+void *gc_block_alloc(VM &vm, size_t size) {
+    if (gc_pool_fits(vm, size))
+        return gc_pool_alloc(vm, size);
+    return vm.alloc_fn(vm.alloc_ud, nullptr, 0, size);
 }
-void* gc_block_alloc(VM& vm, size_t size) {
-  if (gc_pool_fits(vm, size)) return gc_pool_alloc(vm, size);
-  return vm.alloc_fn(vm.alloc_ud, nullptr, 0, size);
-}
-void gc_block_free(VM& vm, void* p, size_t size) {
-  if (!p) return;
-  if (gc_pool_fits(vm, size)) { gc_pool_free_block(vm, p, size); return; }
-  vm.alloc_fn(vm.alloc_ud, p, size, 0);
+void gc_block_free(VM &vm, void *p, size_t size) {
+    if (!p)
+        return;
+    if (gc_pool_fits(vm, size)) {
+        gc_pool_free_block(vm, p, size);
+        return;
+    }
+    vm.alloc_fn(vm.alloc_ud, p, size, 0);
 }
 // 池内增长用"新块+拷贝+归还旧块"（池无 realloc）；非池块保持 realloc 语义
-//（自定义分配器/故障注入的调用计数与观察面不变）。
-void* gc_block_grow(VM& vm, void* p, size_t oldsz, size_t newsz) {
-  if (!p) return gc_block_alloc(vm, newsz);
-  if (newsz <= oldsz) return p;
-  if (!gc_pool_fits(vm, oldsz)) return vm.alloc_fn(vm.alloc_ud, p, oldsz, newsz);
-  void* q = gc_block_alloc(vm, newsz);
-  if (!q) return nullptr;
-  memcpy(q, p, oldsz);
-  gc_block_free(vm, p, oldsz);
-  return q;
+// （自定义分配器/故障注入的调用计数与观察面不变）。
+void *gc_block_grow(VM &vm, void *p, size_t oldsz, size_t newsz) {
+    if (!p)
+        return gc_block_alloc(vm, newsz);
+    if (newsz <= oldsz)
+        return p;
+    if (!gc_pool_fits(vm, oldsz))
+        return vm.alloc_fn(vm.alloc_ud, p, oldsz, newsz);
+    void *q = gc_block_alloc(vm, newsz);
+    if (!q)
+        return nullptr;
+    memcpy(q, p, oldsz);
+    gc_block_free(vm, p, oldsz);
+    return q;
 }
-void* gc_block_alloc_checked(VM& vm, size_t size) {
-  void* p = gc_block_alloc(vm, size);
-  if (!p) {
-    vm.gc.oom_pending = 1;
-    pyl_throw_oom(vm, size);
-  }
-  return p;
+void *gc_block_alloc_checked(VM &vm, size_t size) {
+    void *p = gc_block_alloc(vm, size);
+    if (!p) {
+        vm.gc.oom_pending = 1;
+        pyl_throw_oom(vm, size);
+    }
+    return p;
 }
-void* gc_block_grow_checked(VM& vm, void* p, size_t oldsz, size_t newsz) {
-  void* q = gc_block_grow(vm, p, oldsz, newsz);
-  if (!q) {
-    vm.gc.oom_pending = 1;
-    pyl_throw_oom(vm, newsz);
-  }
-  return q;
+void *gc_block_grow_checked(VM &vm, void *p, size_t oldsz, size_t newsz) {
+    void *q = gc_block_grow(vm, p, oldsz, newsz);
+    if (!q) {
+        vm.gc.oom_pending = 1;
+        pyl_throw_oom(vm, newsz);
+    }
+    return q;
 }
 #ifdef PYLUA_APICHECK
 // 池不变式对拍：每类 nlive 汇总 == outstanding；sorted 与全量链一致且严格升序
-static void gc_pool_check(VM& vm) {
-  for (uint32_t ci = 0; ci < GC_POOL_CLASSES; ci++) {
-    GcPoolClass& pc = vm.gc.pool[ci];
-    uint64_t sum = 0;
-    uint32_t n = 0;
-    for (GcPoolSlab* s = pc.slabs; s; s = s->next) {
-      if (s->nlive > s->cap) {
-        fprintf(stderr, "[apicheck] pool class %u slab %p nlive=%u > cap=%u\n",
-                (unsigned)ci, (void*)s, (unsigned)s->nlive, (unsigned)s->cap);
-        abort();
-      }
-      sum += s->nlive;
-      n++;
+static void gc_pool_check(VM &vm) {
+    for (uint32_t ci = 0; ci < GC_POOL_CLASSES; ci++) {
+        GcPoolClass &pc = vm.gc.pool[ci];
+        uint64_t sum = 0;
+        uint32_t n = 0;
+        for (GcPoolSlab *s = pc.slabs; s; s = s->next) {
+            if (s->nlive > s->cap) {
+                fprintf(stderr, "[apicheck] pool class %u slab %p nlive=%u > cap=%u\n", (unsigned)ci, (void *)s,
+                        (unsigned)s->nlive, (unsigned)s->cap);
+                abort();
+            }
+            sum += s->nlive;
+            n++;
+        }
+        if (sum != pc.outstanding || n != pc.sorted_n) {
+            fprintf(stderr,
+                    "[apicheck] pool class %u 计数漂移: nlive_sum=%llu outstanding=%u "
+                    "slabs=%u sorted=%u\n",
+                    (unsigned)ci, (unsigned long long)sum, (unsigned)pc.outstanding, (unsigned)n,
+                    (unsigned)pc.sorted_n);
+            abort();
+        }
+        for (uint32_t i = 1; i < pc.sorted_n; i++) {
+            if ((uintptr_t)pc.sorted[i - 1]->mem >= (uintptr_t)pc.sorted[i]->mem) {
+                fprintf(stderr, "[apicheck] pool class %u sorted 失序/重复\n", (unsigned)ci);
+                abort();
+            }
+        }
     }
-    if (sum != pc.outstanding || n != pc.sorted_n) {
-      fprintf(stderr,
-              "[apicheck] pool class %u 计数漂移: nlive_sum=%llu outstanding=%u "
-              "slabs=%u sorted=%u\n",
-              (unsigned)ci, (unsigned long long)sum, (unsigned)pc.outstanding,
-              (unsigned)n, (unsigned)pc.sorted_n);
-      abort();
-    }
-    for (uint32_t i = 1; i < pc.sorted_n; i++) {
-      if ((uintptr_t)pc.sorted[i - 1]->mem >= (uintptr_t)pc.sorted[i]->mem) {
-        fprintf(stderr, "[apicheck] pool class %u sorted 失序/重复\n", (unsigned)ci);
-        abort();
-      }
-    }
-  }
 }
 #endif
-void gc_pool_destroy(VM& vm) {
-  for (uint32_t ci = 0; ci < GC_POOL_CLASSES; ci++) {
-    GcPoolClass& pc = vm.gc.pool[ci];
-    GcPoolSlab* s = pc.slabs;
-    while (s) {
-      GcPoolSlab* n = s->next;
-      vm.alloc_fn(vm.alloc_ud, s->mem, s->bytes, 0);
-      vm.alloc_fn(vm.alloc_ud, s, sizeof(GcPoolSlab), 0);
-      s = n;
+void gc_pool_destroy(VM &vm) {
+    for (uint32_t ci = 0; ci < GC_POOL_CLASSES; ci++) {
+        GcPoolClass &pc = vm.gc.pool[ci];
+        GcPoolSlab *s = pc.slabs;
+        while (s) {
+            GcPoolSlab *n = s->next;
+            vm.alloc_fn(vm.alloc_ud, s->mem, s->bytes, 0);
+            vm.alloc_fn(vm.alloc_ud, s, sizeof(GcPoolSlab), 0);
+            s = n;
+        }
+        if (pc.sorted)
+            vm.alloc_fn(vm.alloc_ud, pc.sorted, (size_t)pc.sorted_cap * sizeof(GcPoolSlab *), 0);
+        pc.slabs = nullptr;
+        pc.current = nullptr;
+        pc.sorted = nullptr;
+        pc.sorted_n = pc.sorted_cap = 0;
+        pc.last_hit = nullptr;
+        pc.empty_n = 0;
+        pc.outstanding = 0;
     }
-    if (pc.sorted)
-      vm.alloc_fn(vm.alloc_ud, pc.sorted, (size_t)pc.sorted_cap * sizeof(GcPoolSlab*), 0);
-    pc.slabs = nullptr;
-    pc.current = nullptr;
-    pc.sorted = nullptr;
-    pc.sorted_n = pc.sorted_cap = 0;
-    pc.last_hit = nullptr;
-    pc.empty_n = 0;
-    pc.outstanding = 0;
-  }
 }
 // major 收尾：归还每个类的全部空 slab（含每类保留的那 1 个备用）——峰值后内存回落。
-void gc_pool_sweep(VM& vm) {
-  if (vm.gc.pool_off) return;
-  for (uint32_t ci = 0; ci < GC_POOL_CLASSES; ci++) {
-    GcPoolClass& pc = vm.gc.pool[ci];
-    if (!pc.slabs) continue;
-    GcPoolSlab** pp = &pc.slabs;
-    while (*pp) {
-      GcPoolSlab* s = *pp;
-      if (s->nlive == 0) {
-        *pp = s->next;
-        gc_pool_sorted_del(pc, s);
-        if (pc.current == s) pc.current = nullptr;
-        if (pc.last_hit == s) pc.last_hit = nullptr;
-        vm.alloc_fn(vm.alloc_ud, s->mem, s->bytes, 0);
-        vm.alloc_fn(vm.alloc_ud, s, sizeof(GcPoolSlab), 0);
-      } else {
-        pp = &s->next;
-      }
+void gc_pool_sweep(VM &vm) {
+    if (vm.gc.pool_off)
+        return;
+    for (uint32_t ci = 0; ci < GC_POOL_CLASSES; ci++) {
+        GcPoolClass &pc = vm.gc.pool[ci];
+        if (!pc.slabs)
+            continue;
+        GcPoolSlab **pp = &pc.slabs;
+        while (*pp) {
+            GcPoolSlab *s = *pp;
+            if (s->nlive == 0) {
+                *pp = s->next;
+                gc_pool_sorted_del(pc, s);
+                if (pc.current == s)
+                    pc.current = nullptr;
+                if (pc.last_hit == s)
+                    pc.last_hit = nullptr;
+                vm.alloc_fn(vm.alloc_ud, s->mem, s->bytes, 0);
+                vm.alloc_fn(vm.alloc_ud, s, sizeof(GcPoolSlab), 0);
+            } else {
+                pp = &s->next;
+            }
+        }
+        pc.empty_n = 0;
+        if (!pc.slabs) {
+            if (pc.sorted)
+                vm.alloc_fn(vm.alloc_ud, pc.sorted, (size_t)pc.sorted_cap * sizeof(GcPoolSlab *), 0);
+            pc.sorted = nullptr;
+            pc.sorted_n = pc.sorted_cap = 0;
+            pc.current = nullptr;
+            pc.last_hit = nullptr;
+        }
     }
-    pc.empty_n = 0;
-    if (!pc.slabs) {
-      if (pc.sorted)
-        vm.alloc_fn(vm.alloc_ud, pc.sorted, (size_t)pc.sorted_cap * sizeof(GcPoolSlab*), 0);
-      pc.sorted = nullptr;
-      pc.sorted_n = pc.sorted_cap = 0;
-      pc.current = nullptr;
-      pc.last_hit = nullptr;
-    }
-  }
 #ifdef PYLUA_APICHECK
-  gc_pool_check(vm);
+    gc_pool_check(vm);
 #endif
 }
 
 // ===== free_payload 小函数 + 弱回调队列 =====
-static inline void gc_pf_free(VM& vm, void* p, GCObject* owner) {
-  if (!p) return;
-  (void)owner;
-  vm.alloc_fn(vm.alloc_ud, p, 0, 0);
+static inline void gc_pf_free(VM &vm, void *p, GCObject *owner) {
+    if (!p)
+        return;
+    (void)owner;
+    vm.alloc_fn(vm.alloc_ud, p, 0, 0);
 }
 
 // ---- free_payload 小函数（自 switch case 体逐字抽取；free1 lambda → gc_pf_free 直调） ----
-static void gc_free_none(VM&, GCObject*) {}
-static void gc_free_list(VM& vm, GCObject* o) {
-  List* l = (List*)o;
-  if (l->items && l->items != l->inline_items) {
-    gc_payload_sub(vm, (size_t)l->cap * sizeof(Value));
-    gc_block_free(vm, l->items, (size_t)l->cap * sizeof(Value));
-  }
+static void gc_free_none(VM &, GCObject *) {}
+static void gc_free_list(VM &vm, GCObject *o) {
+    List *l = (List *)o;
+    if (l->items && l->items != l->inline_items) {
+        gc_payload_sub(vm, (size_t)l->cap * sizeof(Value));
+        gc_block_free(vm, l->items, (size_t)l->cap * sizeof(Value));
+    }
 }
-static void gc_free_dict(VM& vm, GCObject* o) {
-  Dict* d = (Dict*)o;
-  const bool e_inline = d->entries && d->entries == d->inline_entries;
-  const bool i_inline = d->index && d->index == d->inline_index;
-  size_t eb = (d->entries && !e_inline)
-                  ? (size_t)d->ecap * (sizeof(Entry) + (d->generic ? sizeof(uint64_t) : 0))
-                  : 0;
-  size_t ib = (d->index && !i_inline) ? (size_t)d->icap * sizeof(uint32_t) : 0;
-  gc_payload_sub(vm, eb + ib);
-  if (!e_inline) gc_block_free(vm, d->entries, eb);
-  if (!i_inline) gc_block_free(vm, d->index, ib);
+static void gc_free_dict(VM &vm, GCObject *o) {
+    Dict *d = (Dict *)o;
+    const bool e_inline = d->entries && d->entries == d->inline_entries;
+    const bool i_inline = d->index && d->index == d->inline_index;
+    size_t eb = (d->entries && !e_inline) ? (size_t)d->ecap * (sizeof(Entry) + (d->generic ? sizeof(uint64_t) : 0)) : 0;
+    size_t ib = (d->index && !i_inline) ? (size_t)d->icap * sizeof(uint32_t) : 0;
+    gc_payload_sub(vm, eb + ib);
+    if (!e_inline)
+        gc_block_free(vm, d->entries, eb);
+    if (!i_inline)
+        gc_block_free(vm, d->index, ib);
 }
-static void gc_free_proto(VM& vm, GCObject* o) {  Proto* p = (Proto*)o;
-  if (p->arrays) {  // deser 合并块：一次 free，内部指针不单独释放
-    vm.alloc_fn(vm.alloc_ud, p->arrays, 0, 0);
-    p->arrays = nullptr;
-  } else {
-    gc_pf_free(vm, p->code, o); gc_pf_free(vm, p->lines, o);
-    gc_pf_free(vm, p->k, o); gc_pf_free(vm, p->protos, o); gc_pf_free(vm, p->upvals, o);
-    gc_pf_free(vm, p->param_names, o); gc_pf_free(vm, p->kwonly_names, o);
-    gc_pf_free(vm, p->tryb, o);
-    gc_pf_free(vm, p->varnames, o); gc_pf_free(vm, p->localvars, o);
-  }
-  gc_pf_free(vm, p->cols, o); gc_pf_free(vm, p->ics, o); gc_pf_free(vm, p->ic_map, o);
-  gc_pf_free(vm, p->quick_state, o);
-  if (p->mon_data) {
-    ProtoMon* pm = (ProtoMon*)p->mon_data;
-    if (pm->dis) vm.alloc_fn(vm.alloc_ud, pm->dis, 0, 0);  // DISABLE 位图（懒分配的独立块）
-    vm.alloc_fn(vm.alloc_ud, p->mon_data, 0, 0);
-    p->mon_data = nullptr;
-  }
+static void gc_free_proto(VM &vm, GCObject *o) {
+    Proto *p = (Proto *)o;
+    if (p->arrays) { // deser 合并块：一次 free，内部指针不单独释放
+        vm.alloc_fn(vm.alloc_ud, p->arrays, 0, 0);
+        p->arrays = nullptr;
+    } else {
+        gc_pf_free(vm, p->code, o);
+        gc_pf_free(vm, p->lines, o);
+        gc_pf_free(vm, p->k, o);
+        gc_pf_free(vm, p->protos, o);
+        gc_pf_free(vm, p->upvals, o);
+        gc_pf_free(vm, p->param_names, o);
+        gc_pf_free(vm, p->kwonly_names, o);
+        gc_pf_free(vm, p->tryb, o);
+        gc_pf_free(vm, p->varnames, o);
+        gc_pf_free(vm, p->localvars, o);
+    }
+    gc_pf_free(vm, p->cols, o);
+    gc_pf_free(vm, p->ics, o);
+    gc_pf_free(vm, p->ic_map, o);
+    gc_pf_free(vm, p->quick_state, o);
+    if (p->mon_data) {
+        ProtoMon *pm = (ProtoMon *)p->mon_data;
+        if (pm->dis)
+            vm.alloc_fn(vm.alloc_ud, pm->dis, 0, 0); // DISABLE 位图（懒分配的独立块）
+        vm.alloc_fn(vm.alloc_ud, p->mon_data, 0, 0);
+        p->mon_data = nullptr;
+    }
 }
 // 监控状态回收：清 vm.mon（vm_destroy 路径；子缓存 Dict 由通用回收负责）
-static void gc_free_monitor(VM& vm, GCObject* o) {
-  if (vm.mon == (MonitorState*)o) vm.mon = nullptr;
+static void gc_free_monitor(VM &vm, GCObject *o) {
+    if (vm.mon == (MonitorState *)o)
+        vm.mon = nullptr;
 }
 // T_FUNCTION/T_TYPE：upvals/mro 数组内联于对象尾部，不单独释放（gc_free_none）
-static void gc_free_coroutine(VM& vm, GCObject* o) {
-  Coroutine* co = (Coroutine*)o;
-  // O(1) 从协程根表摘除（swap-and-pop）。
-  uint32_t idx = co->co_roots_idx;
-  if (idx < vm.gc.co_roots_n && vm.gc.co_roots[idx] == o) {
-    uint32_t last = --vm.gc.co_roots_n;
-    if (idx != last) {
-      GCObject* moved = vm.gc.co_roots[last];
-      vm.gc.co_roots[idx] = moved;
-      ((Coroutine*)moved)->co_roots_idx = idx;
+static void gc_free_coroutine(VM &vm, GCObject *o) {
+    Coroutine *co = (Coroutine *)o;
+    // O(1) 从协程根表摘除（swap-and-pop）。
+    uint32_t idx = co->co_roots_idx;
+    if (idx < vm.gc.co_roots_n && vm.gc.co_roots[idx] == o) {
+        uint32_t last = --vm.gc.co_roots_n;
+        if (idx != last) {
+            GCObject *moved = vm.gc.co_roots[last];
+            vm.gc.co_roots[idx] = moved;
+            ((Coroutine *)moved)->co_roots_idx = idx;
+        }
+        co->co_roots_idx = UINT32_MAX;
     }
-    co->co_roots_idx = UINT32_MAX;
-  }
-  // 调试帧缓存：协程回收前把挂在它 CallInfo 上的帧移出缓存并失效（FrameObj 不保活 co，
-  // 故此处可被回收；避免缓存持有已释放 ci 的帧对象）。清扫窗口用不 rehash 的变体：
-  // 此处可能正处在 sweep_young 中，任何 OOM 异常 都会留下损坏的 GC 状态。
-  if (vm.mon) {
-    for (CallInfo* c = co->base_ci.next; c; c = c->next) mon_frame_pop_dead(vm, c);
-  }
-  // 先断开本协程栈上的 open upvalue 指针（存活 Upvalue 已在 gc_before_sweep 闭合；
-  // 不可在此遍历已释放/已清扫的死亡 Upvalue，否则会写坏空闲槽或把死对象塞进 remembered_）。
-  co->open_upvals = nullptr;
-  if (co->stack_os) stack_release(vm, co->stack, co->stacksize, 1);
-  else gc_pf_free(vm, co->stack, o);
-  gc_pf_free(vm, co->roots, o);
-  CallInfo* ci = co->base_ci.next;
-  while (ci) { CallInfo* n = ci->next; ci->next = vm.free_cis; vm.free_cis = ci; ci = n; }
-}
-static void gc_free_instance(VM& vm, GCObject* o) {
-  Instance* in = (Instance*)o;
-  if (in->slots && !inst_slots_inline(in)) {  // 内联 slots 随对象本体释放
-    gc_payload_sub(vm, (size_t)inst_cap(in) * sizeof(Value));
-    gc_block_free(vm, in->slots, (size_t)inst_cap(in) * sizeof(Value));
-  }
-  in->slots = nullptr;
-  inst_set_cap(in, 0);
-  in->shape = nullptr;
-  inst_free_ext(vm, in);
-}
-static void gc_free_shape(VM& vm, GCObject* o) {
-  Shape* s = (Shape*)o;
-  ShapeEdge* e = s->edges;
-  size_t n = 0;
-  while (e) {
-    ShapeEdge* nxt = e->next;
-    gc_block_free(vm, e, sizeof(ShapeEdge));
-    n++;
-    e = nxt;
-  }
-  gc_payload_sub(vm, n * sizeof(ShapeEdge));
-  s->edges = nullptr;
-}
-// 文件对象回收兜底：未显式 close 则关闭（防句柄泄漏）v0.12：sys.stdout/stderr（std=1/2）fp 恒 nullptr，实流归进程所有——不在此关
-static void gc_free_file(VM&, GCObject* o) {
-  File* f = (File*)o;
-  if (f->fp && !f->closed) {
-    fclose(f->fp);
-    f->fp = nullptr;
-  }
-}
-static void gc_free_regex(VM&, GCObject* o) {
-  re_free_prog(((Regex*)o)->prog);  // C++ 编译产物（regex.cpp 导出，类型不外泄）
-}
-static void gc_free_decimal(VM&, GCObject* o) {
-  dec_free_mpd(((Decimal*)o)->d);  // mpd_t（core/decimal.cpp 导出；mpd_del；禁碰 VM）
-}
-static void gc_free_bytearray(VM& vm, GCObject* o) {
-  ByteArray* b = (ByteArray*)o;
-  if (b->data && b->data != b->inline_data) {
-    gc_payload_sub(vm, b->cap);
-    gc_block_free(vm, b->data, b->cap);
-  }
-}
-static void gc_free_array(VM& vm, GCObject* o) {
-  Array* a = (Array*)o;
-  size_t bytes = (size_t)a->cap * arr_itemsize(a);
-  gc_payload_sub(vm, bytes);
-  gc_block_free(vm, a->data, bytes);
-}
-// lru_cache 内核：fn/map 挂根 + 槽位数组逐槽 key/val（Dict 条目区同型；free 链槽的 key/val 恒 VAL_UNDEF——归还即清，无死值可扫）
-static void gc_trav_lru(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  LruCache* c = (LruCache*)o;
-  gc_mark_value(v, &c->fn);
-  gc_mark_obj(v, &c->map);
-  if (c->slots) {
-    for (uint32_t i = 0; i < c->cap; i++) {
-      if (c->slots[i].key == VAL_UNDEF) continue;
-      gc_mark_value(v, &c->slots[i].key);
-      gc_mark_value(v, &c->slots[i].val);
+    // 调试帧缓存：协程回收前把挂在它 CallInfo 上的帧移出缓存并失效（FrameObj 不保活 co，
+    // 故此处可被回收；避免缓存持有已释放 ci 的帧对象）。清扫窗口用不 rehash 的变体：
+    // 此处可能正处在 sweep_young 中，任何 OOM 异常 都会留下损坏的 GC 状态。
+    if (vm.mon) {
+        for (CallInfo *c = co->base_ci.next; c; c = c->next)
+            mon_frame_pop_dead(vm, c);
     }
-  }
+    // 先断开本协程栈上的 open upvalue 指针（存活 Upvalue 已在 gc_before_sweep 闭合；
+    // 不可在此遍历已释放/已清扫的死亡 Upvalue，否则会写坏空闲槽或把死对象塞进 remembered_）。
+    co->open_upvals = nullptr;
+    if (co->stack_os)
+        stack_release(vm, co->stack, co->stacksize, 1);
+    else
+        gc_pf_free(vm, co->stack, o);
+    gc_pf_free(vm, co->roots, o);
+    CallInfo *ci = co->base_ci.next;
+    while (ci) {
+        CallInfo *n = ci->next;
+        ci->next = vm.free_cis;
+        vm.free_cis = ci;
+        ci = n;
+    }
 }
-static void gc_free_lru(VM& vm, GCObject* o) {
-  LruCache* c = (LruCache*)o;
-  if (c->slots) {
-    gc_payload_sub(vm, (size_t)c->cap * sizeof(LruSlot));
-    gc_block_free(vm, c->slots, (size_t)c->cap * sizeof(LruSlot));
-  }
+static void gc_free_instance(VM &vm, GCObject *o) {
+    Instance *in = (Instance *)o;
+    if (in->slots && !inst_slots_inline(in)) { // 内联 slots 随对象本体释放
+        gc_payload_sub(vm, (size_t)inst_cap(in) * sizeof(Value));
+        gc_block_free(vm, in->slots, (size_t)inst_cap(in) * sizeof(Value));
+    }
+    in->slots = nullptr;
+    inst_set_cap(in, 0);
+    in->shape = nullptr;
+    inst_free_ext(vm, in);
+}
+static void gc_free_shape(VM &vm, GCObject *o) {
+    Shape *s = (Shape *)o;
+    ShapeEdge *e = s->edges;
+    size_t n = 0;
+    while (e) {
+        ShapeEdge *nxt = e->next;
+        gc_block_free(vm, e, sizeof(ShapeEdge));
+        n++;
+        e = nxt;
+    }
+    gc_payload_sub(vm, n * sizeof(ShapeEdge));
+    s->edges = nullptr;
+}
+// 文件对象回收兜底：未显式 close 则关闭（防句柄泄漏）v0.12：sys.stdout/stderr（std=1/2）fp 恒
+// nullptr，实流归进程所有——不在此关
+static void gc_free_file(VM &, GCObject *o) {
+    File *f = (File *)o;
+    if (f->fp && !f->closed) {
+        fclose(f->fp);
+        f->fp = nullptr;
+    }
+}
+static void gc_free_regex(VM &, GCObject *o) {
+    re_free_prog(((Regex *)o)->prog); // C++ 编译产物（regex.cpp 导出，类型不外泄）
+}
+static void gc_free_decimal(VM &, GCObject *o) {
+    dec_free_mpd(((Decimal *)o)->d); // mpd_t（core/decimal.cpp 导出；mpd_del；禁碰 VM）
+}
+static void gc_free_bytearray(VM &vm, GCObject *o) {
+    ByteArray *b = (ByteArray *)o;
+    if (b->data && b->data != b->inline_data) {
+        gc_payload_sub(vm, b->cap);
+        gc_block_free(vm, b->data, b->cap);
+    }
+}
+static void gc_free_array(VM &vm, GCObject *o) {
+    Array *a = (Array *)o;
+    size_t bytes = (size_t)a->cap * arr_itemsize(a);
+    gc_payload_sub(vm, bytes);
+    gc_block_free(vm, a->data, bytes);
+}
+// lru_cache 内核：fn/map 挂根 + 槽位数组逐槽 key/val（Dict 条目区同型；free 链槽的 key/val 恒
+// VAL_UNDEF——归还即清，无死值可扫）
+static void gc_trav_lru(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    LruCache *c = (LruCache *)o;
+    gc_mark_value(v, &c->fn);
+    gc_mark_obj(v, &c->map);
+    if (c->slots) {
+        for (uint32_t i = 0; i < c->cap; i++) {
+            if (c->slots[i].key == VAL_UNDEF)
+                continue;
+            gc_mark_value(v, &c->slots[i].key);
+            gc_mark_value(v, &c->slots[i].val);
+        }
+    }
+}
+static void gc_free_lru(VM &vm, GCObject *o) {
+    LruCache *c = (LruCache *)o;
+    if (c->slots) {
+        gc_payload_sub(vm, (size_t)c->cap * sizeof(LruSlot));
+        gc_block_free(vm, c->slots, (size_t)c->cap * sizeof(LruSlot));
+    }
 }
 // memoryview（本次轮）：归还基对象的导出计数，并从活跃 memviews 列表摘除。
-static void gc_free_memview(VM& vm, GCObject* o) {
-  for (uint32_t i = 0; i < vm.gc.memviews_n; i++) {
-    if (vm.gc.memviews[i] == o) {
-      vm.gc.memviews[i] = vm.gc.memviews[--vm.gc.memviews_n];
-      break;
+static void gc_free_memview(VM &vm, GCObject *o) {
+    for (uint32_t i = 0; i < vm.gc.memviews_n; i++) {
+        if (vm.gc.memviews[i] == o) {
+            vm.gc.memviews[i] = vm.gc.memviews[--vm.gc.memviews_n];
+            break;
+        }
     }
-  }
-  MemView* m = (MemView*)o;
-  // 已显式 release 的视图在 m_mv_release 里递减过 exports 并清了 owner/data
-  if (m->released || !v_is_ptr(m->owner)) return;
-  GCObject* own = v_ptr(m->owner);
-  // 死亡视图不再被遍历，其 owner 槽没经搬迁写回：按转发指针取幸存副本，
-  // 否则 counted 的 exports 会落到 from-space（回收后计数永不归零）。
-  if (own && (own->marked & mm::OBJ_FORWARDED)) own = static_cast<GCObject*>(own->next);
-  if (!own) return;
-  if (own->tt == T_BYTEARRAY) ((ByteArray*)own)->exports--;
-  else if (own->tt == T_ARRAY) ((Array*)own)->exports--;
+    MemView *m = (MemView *)o;
+    // 已显式 release 的视图在 m_mv_release 里递减过 exports 并清了 owner/data
+    if (m->released || !v_is_ptr(m->owner))
+        return;
+    GCObject *own = v_ptr(m->owner);
+    // 死亡视图不再被遍历，其 owner 槽没经搬迁写回：按转发指针取幸存副本，
+    // 否则 counted 的 exports 会落到 from-space（回收后计数永不归零）。
+    if (own && (own->marked & mm::OBJ_FORWARDED))
+        own = static_cast<GCObject *>(own->next);
+    if (!own)
+        return;
+    if (own->tt == T_BYTEARRAY)
+        ((ByteArray *)own)->exports--;
+    else if (own->tt == T_ARRAY)
+        ((Array *)own)->exports--;
 }
 
 // 清扫前：死亡 MemView 归还 owner 的导出计数（内核不认识这种跨对象副作用）。
 // T_MEMVIEW 为非移动老年代对象，minor 不会回收它；仅 major 清扫前按 O(memviews_n) 扫描。
-static void gc_before_sweep(void* user, bool major) {
-  VM* vmp = static_cast<VM*>(user);
-  if (!vmp || !vmp->gc.heap || !major) return;
-  // MajorSweep 开始前：为本轮判死的协程闭合其仍存活的 open upvalue（仅触碰已标记存活的 Upvalue，
-  // 绝不在 sweep_step 中解引用可能已清扫释放的死 Upvalue）。
-  for (uint32_t i = 0; i < vmp->gc.co_roots_n; i++) {
-    Coroutine* co = (Coroutine*)vmp->gc.co_roots[i];
-    if (!co || vmp->gc.heap->is_marked_major((GCObject*)co)) continue;
-    Upvalue* u = co->open_upvals;
-    co->open_upvals = nullptr;
-    while (u) {
-      Upvalue* nxt = u->next_open;
-      if (!vmp->gc.heap->is_marked_major((GCObject*)u)) {
-        u = nxt;
-        continue;
-      }
-      if (u->slot) {
-        u->closed = *u->slot;
-        gc_barrier(*vmp, (GCObject*)u, u->closed);
-      }
-      u->slot = &u->closed;
-      u->next_open = nullptr;
-      u = nxt;
+static void gc_before_sweep(void *user, bool major) {
+    VM *vmp = static_cast<VM *>(user);
+    if (!vmp || !vmp->gc.heap || !major)
+        return;
+    // MajorSweep 开始前：为本轮判死的协程闭合其仍存活的 open upvalue（仅触碰已标记存活的 Upvalue，
+    // 绝不在 sweep_step 中解引用可能已清扫释放的死 Upvalue）。
+    for (uint32_t i = 0; i < vmp->gc.co_roots_n; i++) {
+        Coroutine *co = (Coroutine *)vmp->gc.co_roots[i];
+        if (!co || vmp->gc.heap->is_marked_major((GCObject *)co))
+            continue;
+        Upvalue *u = co->open_upvals;
+        co->open_upvals = nullptr;
+        while (u) {
+            Upvalue *nxt = u->next_open;
+            if (!vmp->gc.heap->is_marked_major((GCObject *)u)) {
+                u = nxt;
+                continue;
+            }
+            if (u->slot) {
+                u->closed = *u->slot;
+                gc_barrier(*vmp, (GCObject *)u, u->closed);
+            }
+            u->slot = &u->closed;
+            u->next_open = nullptr;
+            u = nxt;
+        }
     }
-  }
-  uint32_t keep = 0;
-  for (uint32_t i = 0; i < vmp->gc.memviews_n; i++) {
-    GCObject* o = vmp->gc.memviews[i];
-    if (!o) continue;
-    if (vmp->gc.heap->is_marked_major(o)) {
-      vmp->gc.memviews[keep++] = o;
-      continue;
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < vmp->gc.memviews_n; i++) {
+        GCObject *o = vmp->gc.memviews[i];
+        if (!o)
+            continue;
+        if (vmp->gc.heap->is_marked_major(o)) {
+            vmp->gc.memviews[keep++] = o;
+            continue;
+        }
+        MemView *m = (MemView *)o;
+        if (!m->released && v_is_ptr(m->owner)) {
+            GCObject *own = v_ptr(m->owner);
+            if (own && (own->marked & mm::OBJ_FORWARDED))
+                own = static_cast<GCObject *>(own->next);
+            if (own) {
+                if (own->tt == T_BYTEARRAY)
+                    ((ByteArray *)own)->exports--;
+                else if (own->tt == T_ARRAY)
+                    ((Array *)own)->exports--;
+            }
+            m->owner = VAL_NONE;
+            m->released = 1; // 防 free 钩子二次递减
+        }
     }
-    MemView* m = (MemView*)o;
-    if (!m->released && v_is_ptr(m->owner)) {
-      GCObject* own = v_ptr(m->owner);
-      if (own && (own->marked & mm::OBJ_FORWARDED)) own = static_cast<GCObject*>(own->next);
-      if (own) {
-        if (own->tt == T_BYTEARRAY) ((ByteArray*)own)->exports--;
-        else if (own->tt == T_ARRAY) ((Array*)own)->exports--;
-      }
-      m->owner = VAL_NONE;
-      m->released = 1;  // 防 free 钩子二次递减
+    vmp->gc.memviews_n = keep;
+}
+static void gc_free_shared(VM &, GCObject *o) {
+    SharedObj *s = (SharedObj *)o;
+    if (s->region) {
+        pyl_thread_shared_region_release(s->region);
+        s->region = nullptr;
     }
-  }
-  vmp->gc.memviews_n = keep;
 }
-static void gc_free_shared(VM&, GCObject* o) {
-  SharedObj* s = (SharedObj*)o;
-  if (s->region) {
-    pyl_thread_shared_region_release(s->region);
-    s->region = nullptr;
-  }
-}
-static void gc_free_csvreader(VM& vm, GCObject* o) {
-  gc_pf_free(vm, ((CsvReader*)o)->field, o);
-}
-static void gc_free_channel(VM&, GCObject* o) {
-  pyl_channel_unref(((Channel*)o)->cid);
-}
-static void gc_free_thread(VM&, GCObject* o) {
-  pyl_thread_unref(((ThreadH*)o)->tid);
-}
+static void gc_free_csvreader(VM &vm, GCObject *o) { gc_pf_free(vm, ((CsvReader *)o)->field, o); }
+static void gc_free_channel(VM &, GCObject *o) { pyl_channel_unref(((Channel *)o)->cid); }
+static void gc_free_thread(VM &, GCObject *o) { pyl_thread_unref(((ThreadH *)o)->tid); }
 
 // T_PLUGIN（v8）：只标记宿主托管的 type/attrs。插件 C 侧脚本值全部是句柄，
 // 句柄表本身是根；不再需要在插件对象上枚举 mark/mark_slots。
-static void gc_trav_plugin(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  PluginObj* po = (PluginObj*)o;
-  gc_mark_obj(v, &po->type);
-  gc_mark_obj(v, &po->attrs);
+static void gc_trav_plugin(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    PluginObj *po = (PluginObj *)o;
+    gc_mark_obj(v, &po->type);
+    gc_mark_obj(v, &po->attrs);
 }
-static void gc_free_plugin(VM& vm, GCObject* o) {
-  PluginObj* po = (PluginObj*)o;
-  // v6：先摘除该对象的 asyncio 登记/排队回调，再跑插件 free（free 内禁用 VM/api）
-  pyl_aio_release_owner(vm, po->self);
-  if (po->hooks && po->hooks->free) (po->hooks->free)(po->self);
+static void gc_free_plugin(VM &vm, GCObject *o) {
+    PluginObj *po = (PluginObj *)o;
+    // v6：先摘除该对象的 asyncio 登记/排队回调，再跑插件 free（free 内禁用 VM/api）
+    pyl_aio_release_owner(vm, po->self);
+    if (po->hooks && po->hooks->free)
+        (po->hooks->free)(po->self);
 }
 
 // T_NATIVE：user 默认是借用载荷（宿主盒/静态表/小整数），仅当 user_free 非空时才拥有并释放
-static void gc_free_native(VM&, GCObject* o) {
-  Native* n = (Native*)o;
-  void (*f)(void*) = n->user_free;
-  if (f) {
-    n->user_free = nullptr;  // 防重复释放
-    f(n->user);
-  }
+static void gc_free_native(VM &, GCObject *o) {
+    Native *n = (Native *)o;
+    void (*f)(void *) = n->user_free;
+    if (f) {
+        n->user_free = nullptr; // 防重复释放
+        f(n->user);
+    }
 }
 
 // ---- weakref ----
 // 弱语义本体：referent 不追（trav 缺席即不保活——本类型 traverse 只标 callback）
-static void gc_trav_weakref(mm::Heap& heap, GCObject* o, mm::SlotVisitor& v) {
-  WeakRef* w = (WeakRef*)o;
-  heap.note_weak_slot(&w->referent);
-  if (w->callback != VAL_NONE) gc_mark_value(v, &w->callback);
+static void gc_trav_weakref(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
+    WeakRef *w = (WeakRef *)o;
+    heap.note_weak_slot(&w->referent);
+    if (w->callback != VAL_NONE)
+        gc_mark_value(v, &w->callback);
 }
-// 待 drain 的 (cb, referent) 对入队（alloc_fn 手工管理——VM 禁 vector 纪律）返回 false=扩容拿不到内存、未入队（旧队完好）。
-static bool weak_pending_push(VM& vm, Value cb, Value ref) {
-  if (vm.weak_pending_n == vm.weak_pending_cap) {
-    // 每条目成对 Value（callback, ref）→ elemsz=2*sizeof(Value)；realloc 全量搬旧块
-    uint32_t nc;
-    Value* np = (Value*)gc_arr_grow(vm, vm.weak_pending, vm.weak_pending_cap, &nc,
-                                    2 * sizeof(Value), 8);
-    if (!np) return false;
-    vm.weak_pending = np;
-    vm.weak_pending_cap = nc;
-  }
-  vm.weak_pending[vm.weak_pending_n * 2] = cb;
-  vm.weak_pending[vm.weak_pending_n * 2 + 1] = ref;
-  vm.weak_pending_n++;
-  return true;
+// 待 drain 的 (cb, referent) 对入队（alloc_fn 手工管理——VM 禁 vector 纪律）返回
+// false=扩容拿不到内存、未入队（旧队完好）。
+static bool weak_pending_push(VM &vm, Value cb, Value ref) {
+    if (vm.weak_pending_n == vm.weak_pending_cap) {
+        // 每条目成对 Value（callback, ref）→ elemsz=2*sizeof(Value)；realloc 全量搬旧块
+        uint32_t nc;
+        Value *np = (Value *)gc_arr_grow(vm, vm.weak_pending, vm.weak_pending_cap, &nc, 2 * sizeof(Value), 8);
+        if (!np)
+            return false;
+        vm.weak_pending = np;
+        vm.weak_pending_cap = nc;
+    }
+    vm.weak_pending[vm.weak_pending_n * 2] = cb;
+    vm.weak_pending[vm.weak_pending_n * 2 + 1] = ref;
+    vm.weak_pending_n++;
+    return true;
 }
 
 // ===== 弱回调 drain / 协程登记 =====
 // drain（gc_check / gc_full 入口）：cb(referent)。
 // 使用 mm::RootScope 批量钉住队列项（同 Heap::drain_finalizers），不冻结 GC，避免回调内大量分配 OOM。
-void gc_drain_weak_callbacks(VM& vm) {
-  if (!vm.weak_pending_n || vm.gc.freeze || !vm.gc.heap) return;
-  if (vm.gc.weak_drain_depth >= 32) return;
-  struct DepthGuard {
-    uint32_t* d = nullptr;
-    explicit DepthGuard(uint32_t& x) : d(&x) { ++*d; }
-    ~DepthGuard() { if (d && *d) --*d; }
-    DepthGuard(const DepthGuard&) = delete;
-    DepthGuard& operator=(const DepthGuard&) = delete;
-  } dg(vm.gc.weak_drain_depth);
+void gc_drain_weak_callbacks(VM &vm) {
+    if (!vm.weak_pending_n || vm.gc.freeze || !vm.gc.heap)
+        return;
+    if (vm.gc.weak_drain_depth >= 32)
+        return;
+    struct DepthGuard {
+        uint32_t *d = nullptr;
+        explicit DepthGuard(uint32_t &x) : d(&x) { ++*d; }
+        ~DepthGuard() {
+            if (d && *d)
+                --*d;
+        }
+        DepthGuard(const DepthGuard &) = delete;
+        DepthGuard &operator=(const DepthGuard &) = delete;
+    } dg(vm.gc.weak_drain_depth);
 
-  stack_ensure(vm, vm.co, vm.co->stack_top + 2);
-  uint32_t n = vm.weak_pending_n;
-  uint32_t cap = vm.weak_pending_cap;
-  size_t qbytes = (size_t)cap * 2 * sizeof(Value);
-  Value* q = vm.weak_pending;
-  struct QGuard {
-    VM* vmp = nullptr;
-    Value* p = nullptr;
-    size_t bytes = 0;
-    QGuard(VM& v, Value* qp, size_t b) : vmp(&v), p(qp), bytes(b) {}
-    ~QGuard() { if (p) vmp->alloc_fn(vmp->alloc_ud, p, bytes, 0); }
-    QGuard(const QGuard&) = delete;
-    QGuard& operator=(const QGuard&) = delete;
-  } qg(vm, q, qbytes);
-  vm.weak_pending_n = 0;
-  vm.weak_pending = nullptr;
-  vm.weak_pending_cap = 0;
+    stack_ensure(vm, vm.co, vm.co->stack_top + 2);
+    uint32_t n = vm.weak_pending_n;
+    uint32_t cap = vm.weak_pending_cap;
+    size_t qbytes = (size_t)cap * 2 * sizeof(Value);
+    Value *q = vm.weak_pending;
+    struct QGuard {
+        VM *vmp = nullptr;
+        Value *p = nullptr;
+        size_t bytes = 0;
+        QGuard(VM &v, Value *qp, size_t b) : vmp(&v), p(qp), bytes(b) {}
+        ~QGuard() {
+            if (p)
+                vmp->alloc_fn(vmp->alloc_ud, p, bytes, 0);
+        }
+        QGuard(const QGuard &) = delete;
+        QGuard &operator=(const QGuard &) = delete;
+    } qg(vm, q, qbytes);
+    vm.weak_pending_n = 0;
+    vm.weak_pending = nullptr;
+    vm.weak_pending_cap = 0;
 
-  mm::RootScope scope(*vm.gc.heap);
-  const uint32_t root_base = scope.watermark();
-  try {
-    for (uint32_t i = 0; i < n; i++) {
-      (void)scope.pin(q[i * 2]);
-      (void)scope.pin(q[i * 2 + 1]);
+    mm::RootScope scope(*vm.gc.heap);
+    const uint32_t root_base = scope.watermark();
+    try {
+        for (uint32_t i = 0; i < n; i++) {
+            (void)scope.pin(q[i * 2]);
+            (void)scope.pin(q[i * 2 + 1]);
+        }
+    } catch (...) {
+        vm.weak_pending = q;
+        vm.weak_pending_n = n;
+        vm.weak_pending_cap = cap;
+        qg.p = nullptr;
+        throw;
     }
-  } catch (...) {
-    vm.weak_pending = q;
-    vm.weak_pending_n = n;
-    vm.weak_pending_cap = cap;
+    vm.alloc_fn(vm.alloc_ud, q, qbytes, 0);
+    q = nullptr;
     qg.p = nullptr;
-    throw;
-  }
-  vm.alloc_fn(vm.alloc_ud, q, qbytes, 0);
-  q = nullptr;
-  qg.p = nullptr;
 
-  uint32_t cur_idx = 0;
-  bool done = false;
-  struct WeakResumeGuard {
-    VM* v = nullptr;
-    mm::RootScope* sc = nullptr;
-    uint32_t base = 0;
-    uint32_t total = 0;
-    uint32_t* idx = nullptr;
-    bool* finished = nullptr;
-    WeakResumeGuard(VM* vp, mm::RootScope* sp, uint32_t b, uint32_t t, uint32_t* ip, bool* fp)
-        : v(vp), sc(sp), base(b), total(t), idx(ip), finished(fp) {}
-    ~WeakResumeGuard() {
-      if (!finished || *finished || !v || !sc || !idx) return;
-      for (uint32_t j = *idx + 1; j < total; j++) {
-        (void)weak_pending_push(*v, sc->get(base + j * 2), sc->get(base + j * 2 + 1));
-      }
+    uint32_t cur_idx = 0;
+    bool done = false;
+    struct WeakResumeGuard {
+        VM *v = nullptr;
+        mm::RootScope *sc = nullptr;
+        uint32_t base = 0;
+        uint32_t total = 0;
+        uint32_t *idx = nullptr;
+        bool *finished = nullptr;
+        WeakResumeGuard(VM *vp, mm::RootScope *sp, uint32_t b, uint32_t t, uint32_t *ip, bool *fp)
+            : v(vp), sc(sp), base(b), total(t), idx(ip), finished(fp) {}
+        ~WeakResumeGuard() {
+            if (!finished || *finished || !v || !sc || !idx)
+                return;
+            for (uint32_t j = *idx + 1; j < total; j++) {
+                (void)weak_pending_push(*v, sc->get(base + j * 2), sc->get(base + j * 2 + 1));
+            }
+        }
+        WeakResumeGuard(const WeakResumeGuard &) = delete;
+        WeakResumeGuard &operator=(const WeakResumeGuard &) = delete;
+    } wrg(&vm, &scope, root_base, n, &cur_idx, &done);
+
+    for (; cur_idx < n; cur_idx++) {
+        Value cb = scope.get(root_base + cur_idx * 2);
+        Value ref = scope.get(root_base + cur_idx * 2 + 1);
+        if (!v_is_ptr(cb) || v_ptr(cb)->tt >= T_COUNT)
+            continue; // [隔离D2] 僵尸cb跳过
+        Value out;
+        pyl_pcall(vm, cb, &ref, 1, &out);
     }
-    WeakResumeGuard(const WeakResumeGuard&) = delete;
-    WeakResumeGuard& operator=(const WeakResumeGuard&) = delete;
-  } wrg(&vm, &scope, root_base, n, &cur_idx, &done);
-
-  for (; cur_idx < n; cur_idx++) {
-    Value cb = scope.get(root_base + cur_idx * 2);
-    Value ref = scope.get(root_base + cur_idx * 2 + 1);
-    if (!v_is_ptr(cb) || v_ptr(cb)->tt >= T_COUNT) continue;  // [隔离D2] 僵尸cb跳过
-    Value out;
-    pyl_pcall(vm, cb, &ref, 1, &out);
-  }
-  done = true;
+    done = true;
 }
 
 // ---- v0.12 P1/P2/P4 新入口 ----
 // P1-4 协程根链登记（pyl_new_coroutine_tmp 调用；释放侧 sweep_release 摘除）
-void gc_track_coroutine(VM& vm, GCObject* co) {
-  GC& g = vm.gc;
-  if (g.co_roots_n == g.co_roots_cap) {
-    if (g.co_roots_cap >= 0x40000000u)
-      pyl_throw_oom(vm, (size_t)g.co_roots_cap * sizeof(GCObject*));
-    uint32_t ncap = g.co_roots_cap ? g.co_roots_cap * 2 : 16;
-    g.co_roots = (GCObject**)pyl_realloc_checked(vm, g.co_roots,
-        (size_t)g.co_roots_cap * sizeof(GCObject*), (size_t)ncap * sizeof(GCObject*));
-    g.co_roots_cap = ncap;
-  }
-  ((Coroutine*)co)->co_roots_idx = g.co_roots_n;
-  g.co_roots[g.co_roots_n++] = co;
+void gc_track_coroutine(VM &vm, GCObject *co) {
+    GC &g = vm.gc;
+    if (g.co_roots_n == g.co_roots_cap) {
+        if (g.co_roots_cap >= 0x40000000u)
+            pyl_throw_oom(vm, (size_t)g.co_roots_cap * sizeof(GCObject *));
+        uint32_t ncap = g.co_roots_cap ? g.co_roots_cap * 2 : 16;
+        g.co_roots = (GCObject **)pyl_realloc_checked(vm, g.co_roots, (size_t)g.co_roots_cap * sizeof(GCObject *),
+                                                      (size_t)ncap * sizeof(GCObject *));
+        g.co_roots_cap = ncap;
+    }
+    ((Coroutine *)co)->co_roots_idx = g.co_roots_n;
+    g.co_roots[g.co_roots_n++] = co;
 }
 
 // ===========================================================================
 // 类型注册 / 描述表
 // ===========================================================================
 static bool gc_type_movable(TypeTag tt) {
-  switch (tt) {
-    case T_BIGINT: case T_INT64: case T_DICT: case T_TUPLE: case T_LIST:
-    case T_SET: case T_INSTANCE: case T_RANGE: case T_SLICE: case T_ITER:
-    case T_NATITER: case T_SUPER: case T_DICTVIEW: case T_MAPPINGPROXY:
-    case T_BYTEARRAY: case T_ARRAY: case T_FUNCTION:
-    case T_BOUND: case T_WRAPPER:
-    case T_STR: case T_BYTES: case T_U32STR:
-      return true;
+    switch (tt) {
+    case T_BIGINT:
+    case T_INT64:
+    case T_DICT:
+    case T_TUPLE:
+    case T_LIST:
+    case T_SET:
+    case T_INSTANCE:
+    case T_RANGE:
+    case T_SLICE:
+    case T_ITER:
+    case T_NATITER:
+    case T_SUPER:
+    case T_DICTVIEW:
+    case T_MAPPINGPROXY:
+    case T_BYTEARRAY:
+    case T_ARRAY:
+    case T_FUNCTION:
+    case T_BOUND:
+    case T_WRAPPER:
+    case T_STR:
+    case T_BYTES:
+    case T_U32STR:
+        return true;
     default:
-      return false;
-  }
+        return false;
+    }
 }
 
 static uint32_t gc_desc_flags(TypeTag tt) {
-  uint32_t f = gc_type_movable(tt) ? mm::kTypeMovable : mm::kTypeNonMoving;
-  if (g_gc_has_payload[tt]) f |= mm::kTypeHasPayload;
-  if (tt == T_STR)
-    f |= mm::kTypeHasInteriorPointers;
-  if (tt == T_WEAKREF) f |= mm::kTypeWeak;
-  // 协程栈/gen_* 由解释器与协程状态机直接改写（非屏障），原子收尾须强制重扫其活对象。
-  if (tt == T_COROUTINE) f |= mm::kTypeRetraceAtomic;
-  return f;
+    uint32_t f = gc_type_movable(tt) ? mm::kTypeMovable : mm::kTypeNonMoving;
+    if (g_gc_has_payload[tt])
+        f |= mm::kTypeHasPayload;
+    if (tt == T_STR)
+        f |= mm::kTypeHasInteriorPointers;
+    if (tt == T_WEAKREF)
+        f |= mm::kTypeWeak;
+    // 协程栈/gen_* 由解释器与协程状态机直接改写（非屏障），原子收尾须强制重扫其活对象。
+    if (tt == T_COROUTINE)
+        f |= mm::kTypeRetraceAtomic;
+    return f;
 }
 
-static void gc_note_dead(VM& vm, GCObject* o) {
-  gc_uid_erase(vm, o);
-  if (o->tt == T_STR) {
-    Str* s = reinterpret_cast<Str*>(o);
-    if (o->marked & GC_INTERNED) strtab_remove(vm, s);
-    pyl_str_pos_erase(vm, s);  // 侧表条目随 Str 死亡删除（不分配、不抛错）
-  }
+static void gc_note_dead(VM &vm, GCObject *o) {
+    gc_uid_erase(vm, o);
+    if (o->tt == T_STR) {
+        Str *s = reinterpret_cast<Str *>(o);
+        if (o->marked & GC_INTERNED)
+            strtab_remove(vm, s);
+        pyl_str_pos_erase(vm, s); // 侧表条目随 Str 死亡删除（不分配、不抛错）
+    }
 }
 
-static void gc_relocate_fixup(GCObject* dst, GCObject* src) {
-  switch (dst->tt) {
+static void gc_relocate_fixup(GCObject *dst, GCObject *src) {
+    switch (dst->tt) {
     case T_LIST: {
-      List* l = reinterpret_cast<List*>(dst);
-      if (l->items == reinterpret_cast<Value*>(reinterpret_cast<char*>(src) +
-                                               offsetof(List, inline_items)))
-        l->items = reinterpret_cast<Value*>(reinterpret_cast<char*>(dst) +
-                                            offsetof(List, inline_items));
-      break;
+        List *l = reinterpret_cast<List *>(dst);
+        if (l->items == reinterpret_cast<Value *>(reinterpret_cast<char *>(src) + offsetof(List, inline_items)))
+            l->items = reinterpret_cast<Value *>(reinterpret_cast<char *>(dst) + offsetof(List, inline_items));
+        break;
     }
     case T_INSTANCE: {
-      Instance* in = reinterpret_cast<Instance*>(dst);
-      if (in->slots == reinterpret_cast<Value*>(reinterpret_cast<char*>(src) +
-                                                offsetof(Instance, inline_slots)))
-        in->slots = reinterpret_cast<Value*>(reinterpret_cast<char*>(dst) +
-                                             offsetof(Instance, inline_slots));
-      break;
+        Instance *in = reinterpret_cast<Instance *>(dst);
+        if (in->slots == reinterpret_cast<Value *>(reinterpret_cast<char *>(src) + offsetof(Instance, inline_slots)))
+            in->slots = reinterpret_cast<Value *>(reinterpret_cast<char *>(dst) + offsetof(Instance, inline_slots));
+        break;
     }
     case T_FUNCTION: {
-      Function* fn = reinterpret_cast<Function*>(dst);
-      if (fn->upvals == reinterpret_cast<Upvalue**>(reinterpret_cast<char*>(src) +
-                                                    sizeof(Function)))
-        fn->upvals = reinterpret_cast<Upvalue**>(reinterpret_cast<char*>(dst) +
-                                                 sizeof(Function));
-      break;
+        Function *fn = reinterpret_cast<Function *>(dst);
+        if (fn->upvals == reinterpret_cast<Upvalue **>(reinterpret_cast<char *>(src) + sizeof(Function)))
+            fn->upvals = reinterpret_cast<Upvalue **>(reinterpret_cast<char *>(dst) + sizeof(Function));
+        break;
     }
     case T_DICT: {
-      Dict* d = reinterpret_cast<Dict*>(dst);
-      if (d->entries == reinterpret_cast<Entry*>(reinterpret_cast<char*>(src) +
-                                                  offsetof(Dict, inline_entries)))
-        d->entries = reinterpret_cast<Entry*>(reinterpret_cast<char*>(dst) +
-                                              offsetof(Dict, inline_entries));
-      if (d->index == reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(src) +
-                                                  offsetof(Dict, inline_index)))
-        d->index = reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(dst) +
-                                               offsetof(Dict, inline_index));
-      break;
+        Dict *d = reinterpret_cast<Dict *>(dst);
+        if (d->entries == reinterpret_cast<Entry *>(reinterpret_cast<char *>(src) + offsetof(Dict, inline_entries)))
+            d->entries = reinterpret_cast<Entry *>(reinterpret_cast<char *>(dst) + offsetof(Dict, inline_entries));
+        if (d->index == reinterpret_cast<uint32_t *>(reinterpret_cast<char *>(src) + offsetof(Dict, inline_index)))
+            d->index = reinterpret_cast<uint32_t *>(reinterpret_cast<char *>(dst) + offsetof(Dict, inline_index));
+        break;
     }
     case T_BYTEARRAY: {
-      ByteArray* b = reinterpret_cast<ByteArray*>(dst);
-      if (b->data == reinterpret_cast<uint8_t*>(reinterpret_cast<char*>(src) +
-                                                offsetof(ByteArray, inline_data)))
-        b->data = reinterpret_cast<uint8_t*>(reinterpret_cast<char*>(dst) +
-                                             offsetof(ByteArray, inline_data));
-      break;
+        ByteArray *b = reinterpret_cast<ByteArray *>(dst);
+        if (b->data == reinterpret_cast<uint8_t *>(reinterpret_cast<char *>(src) + offsetof(ByteArray, inline_data)))
+            b->data = reinterpret_cast<uint8_t *>(reinterpret_cast<char *>(dst) + offsetof(ByteArray, inline_data));
+        break;
     }
     default:
-      break;
-  }
+        break;
+    }
 }
 
-static void gc_traverse_adapter(mm::Heap& heap, GCObject* o, mm::SlotVisitor& visitor) {
-  if (!o || o->tt >= T_COUNT) return;
-  GcTraverseFn f = g_gc_trav[o->tt];
-  if (f) f(heap, o, visitor);
+static void gc_traverse_adapter(mm::Heap &heap, GCObject *o, mm::SlotVisitor &visitor) {
+    if (!o || o->tt >= T_COUNT)
+        return;
+    GcTraverseFn f = g_gc_trav[o->tt];
+    if (f)
+        f(heap, o, visitor);
 }
 
-static void gc_free_adapter(mm::Heap& heap, GCObject* o) {
-  VM* vm = static_cast<VM*>(heap.hooks().user);
-  if (!vm || !o) return;
-  gc_note_dead(*vm, o);
-  if (o->tt < T_COUNT && g_gc_free[o->tt]) g_gc_free[o->tt](*vm, o);
+static void gc_free_adapter(mm::Heap &heap, GCObject *o) {
+    VM *vm = static_cast<VM *>(heap.hooks().user);
+    if (!vm || !o)
+        return;
+    gc_note_dead(*vm, o);
+    if (o->tt < T_COUNT && g_gc_free[o->tt])
+        g_gc_free[o->tt](*vm, o);
 }
 
 static void gc_register_builtins_static() {
-  gc_register_type(T_STR,       "str",       gc_trav_none, gc_free_none);
-  gc_register_type(T_LIST,      "list",      gc_trav_list, gc_free_list);
-  gc_register_type(T_DICT,      "dict",      gc_trav_dict, gc_free_dict);
-  gc_register_type(T_TUPLE,     "tuple",     gc_trav_tuple, gc_free_none);
-  gc_register_type(T_INT64,     "int64",     gc_trav_none, gc_free_none);
-  gc_register_type(T_RANGE,     "range",     gc_trav_none, gc_free_none);
-  gc_register_type(T_SLICE,     "slice",     gc_trav_slice, gc_free_none);
-  gc_register_type(T_PROTO,     "proto",     gc_trav_proto, gc_free_proto);
-  gc_register_type(T_FUNCTION,  "function",  gc_trav_function, gc_free_none);
-  gc_register_type(T_NATIVE,    "native",    gc_trav_native, gc_free_native);
-  gc_register_type(T_BOUND,     "bound",     gc_trav_bound, gc_free_none);
-  gc_register_type(T_WRAPPER,   "wrapper",   gc_trav_wrapper, gc_free_none);
-  gc_register_type(T_UPVAL,     "upvalue",   gc_trav_upval, gc_free_none);
-  gc_register_type(T_TYPE,      "type",      gc_trav_type, gc_free_none);
-  gc_register_type(T_INSTANCE,  "instance",  gc_trav_instance, gc_free_instance);
-  gc_register_type(T_MODULE,    "module",    gc_trav_module, gc_free_none);
-  gc_register_type(T_COROUTINE, "coroutine", gc_trav_coroutine, gc_free_coroutine);
-  gc_register_type(T_ITER,      "iter",      gc_trav_iter, gc_free_none);
-  gc_register_type(T_NATITER,   "natiter",   gc_trav_natiter, gc_free_none);
-  gc_register_type(T_SUPER,     "super",     gc_trav_super, gc_free_none);
-  gc_register_type(T_SET,       "set",       gc_trav_set, gc_free_none);
-  gc_register_type(T_FILE,      "file",      gc_trav_file, gc_free_file);
-  gc_register_type(T_REGEX,     "regex",     gc_trav_regex, gc_free_regex);
-  gc_register_type(T_REMATCH,   "rematch",   gc_trav_rematch, gc_free_none);
-  gc_register_type(T_DICTVIEW,  "dictview",  gc_trav_dictview, gc_free_none);
-  gc_register_type(T_BIGINT,    "bigint",    gc_trav_none, gc_free_none);
-  gc_register_type(T_BYTES,     "bytes",     gc_trav_none, gc_free_none);
-  gc_register_type(T_BYTEARRAY, "bytearray", gc_trav_none, gc_free_bytearray);
-  gc_register_type(T_ARRAY,     "array",     gc_trav_none, gc_free_array);
-  gc_register_type(T_LRU,       "_lru_cache_wrapper", gc_trav_lru, gc_free_lru);
-  gc_register_type(T_CHANNEL,   "channel",   gc_trav_none, gc_free_channel);
-  gc_register_type(T_THREAD,    "thread",    gc_trav_none, gc_free_thread);
-  gc_register_type(T_WEAKREF,   "weakref",   gc_trav_weakref, gc_free_none);
-  gc_register_type(T_PLUGIN,    "plugin",    gc_trav_plugin, gc_free_plugin);
-  gc_register_type(T_DECIMAL,   "decimal",   gc_trav_none, gc_free_decimal);
-  gc_register_type(T_DECCTX,    "decctx",    gc_trav_decctx, gc_free_none);
-  gc_register_type(T_U32STR,    "u32str",    gc_trav_none, gc_free_none);
-  gc_register_type(T_CSVDIALECT, "csvdialect", gc_trav_csvdialect, gc_free_none);
-  gc_register_type(T_CSVREADER,  "csvreader",  gc_trav_csvreader, gc_free_csvreader);
-  gc_register_type(T_CSVWRITER,  "csvwriter",  gc_trav_csvwriter, gc_free_none);
-  gc_register_type(T_MAPPINGPROXY, "mappingproxy", gc_trav_mappingproxy, gc_free_none);
-  gc_register_type(T_MEMVIEW, "memview", gc_trav_memview, gc_free_memview);
-  gc_register_type(T_FRAME, "frame", gc_trav_frame, gc_free_none);
-  gc_register_type(T_MONITOR, "monitoring", gc_trav_monitor, gc_free_monitor);
-  gc_register_type(T_SHAPE, "shape", gc_trav_shape, gc_free_shape);
-  gc_register_type(T_SHARED, "shared", gc_trav_none, gc_free_shared);
+    gc_register_type(T_STR, "str", gc_trav_none, gc_free_none);
+    gc_register_type(T_LIST, "list", gc_trav_list, gc_free_list);
+    gc_register_type(T_DICT, "dict", gc_trav_dict, gc_free_dict);
+    gc_register_type(T_TUPLE, "tuple", gc_trav_tuple, gc_free_none);
+    gc_register_type(T_INT64, "int64", gc_trav_none, gc_free_none);
+    gc_register_type(T_RANGE, "range", gc_trav_none, gc_free_none);
+    gc_register_type(T_SLICE, "slice", gc_trav_slice, gc_free_none);
+    gc_register_type(T_PROTO, "proto", gc_trav_proto, gc_free_proto);
+    gc_register_type(T_FUNCTION, "function", gc_trav_function, gc_free_none);
+    gc_register_type(T_NATIVE, "native", gc_trav_native, gc_free_native);
+    gc_register_type(T_BOUND, "bound", gc_trav_bound, gc_free_none);
+    gc_register_type(T_WRAPPER, "wrapper", gc_trav_wrapper, gc_free_none);
+    gc_register_type(T_UPVAL, "upvalue", gc_trav_upval, gc_free_none);
+    gc_register_type(T_TYPE, "type", gc_trav_type, gc_free_none);
+    gc_register_type(T_INSTANCE, "instance", gc_trav_instance, gc_free_instance);
+    gc_register_type(T_MODULE, "module", gc_trav_module, gc_free_none);
+    gc_register_type(T_COROUTINE, "coroutine", gc_trav_coroutine, gc_free_coroutine);
+    gc_register_type(T_ITER, "iter", gc_trav_iter, gc_free_none);
+    gc_register_type(T_NATITER, "natiter", gc_trav_natiter, gc_free_none);
+    gc_register_type(T_SUPER, "super", gc_trav_super, gc_free_none);
+    gc_register_type(T_SET, "set", gc_trav_set, gc_free_none);
+    gc_register_type(T_FILE, "file", gc_trav_file, gc_free_file);
+    gc_register_type(T_REGEX, "regex", gc_trav_regex, gc_free_regex);
+    gc_register_type(T_REMATCH, "rematch", gc_trav_rematch, gc_free_none);
+    gc_register_type(T_DICTVIEW, "dictview", gc_trav_dictview, gc_free_none);
+    gc_register_type(T_BIGINT, "bigint", gc_trav_none, gc_free_none);
+    gc_register_type(T_BYTES, "bytes", gc_trav_none, gc_free_none);
+    gc_register_type(T_BYTEARRAY, "bytearray", gc_trav_none, gc_free_bytearray);
+    gc_register_type(T_ARRAY, "array", gc_trav_none, gc_free_array);
+    gc_register_type(T_LRU, "_lru_cache_wrapper", gc_trav_lru, gc_free_lru);
+    gc_register_type(T_CHANNEL, "channel", gc_trav_none, gc_free_channel);
+    gc_register_type(T_THREAD, "thread", gc_trav_none, gc_free_thread);
+    gc_register_type(T_WEAKREF, "weakref", gc_trav_weakref, gc_free_none);
+    gc_register_type(T_PLUGIN, "plugin", gc_trav_plugin, gc_free_plugin);
+    gc_register_type(T_DECIMAL, "decimal", gc_trav_none, gc_free_decimal);
+    gc_register_type(T_DECCTX, "decctx", gc_trav_decctx, gc_free_none);
+    gc_register_type(T_U32STR, "u32str", gc_trav_none, gc_free_none);
+    gc_register_type(T_CSVDIALECT, "csvdialect", gc_trav_csvdialect, gc_free_none);
+    gc_register_type(T_CSVREADER, "csvreader", gc_trav_csvreader, gc_free_csvreader);
+    gc_register_type(T_CSVWRITER, "csvwriter", gc_trav_csvwriter, gc_free_none);
+    gc_register_type(T_MAPPINGPROXY, "mappingproxy", gc_trav_mappingproxy, gc_free_none);
+    gc_register_type(T_MEMVIEW, "memview", gc_trav_memview, gc_free_memview);
+    gc_register_type(T_FRAME, "frame", gc_trav_frame, gc_free_none);
+    gc_register_type(T_MONITOR, "monitoring", gc_trav_monitor, gc_free_monitor);
+    gc_register_type(T_SHAPE, "shape", gc_trav_shape, gc_free_shape);
+    gc_register_type(T_SHARED, "shared", gc_trav_none, gc_free_shared);
 }
 
 static void gc_ensure_registry() {
-  static const bool done = (gc_register_builtins_static(), true);
-  (void)done;
+    static const bool done = (gc_register_builtins_static(), true);
+    (void)done;
 }
 
 void gc_registry_init() { gc_ensure_registry(); }
 
-static uint32_t gc_dirty_chunks_list(const GCObject* o) {
-  const List* l = (const List*)o;
-  if (!l->items || l->items == l->inline_items) return 0;
-  if (l->size < 512u) return 0;
-  return (l->size + 63u) / 64u;
+static uint32_t gc_dirty_chunks_list(const GCObject *o) {
+    const List *l = (const List *)o;
+    if (!l->items || l->items == l->inline_items)
+        return 0;
+    if (l->size < 512u)
+        return 0;
+    return (l->size + 63u) / 64u;
 }
-static void gc_dirty_visit_list(mm::Heap&, GCObject* o, mm::SlotVisitor& v, uint32_t chunk) {
-  List* l = (List*)o;
-  uint32_t start = chunk * 64u;
-  if (start >= l->size) return;
-  uint32_t end = start + 64u;
-  if (end > l->size) end = l->size;
-  for (uint32_t i = start; i < end; i++) v.visit(&l->items[i]);
+static void gc_dirty_visit_list(mm::Heap &, GCObject *o, mm::SlotVisitor &v, uint32_t chunk) {
+    List *l = (List *)o;
+    uint32_t start = chunk * 64u;
+    if (start >= l->size)
+        return;
+    uint32_t end = start + 64u;
+    if (end > l->size)
+        end = l->size;
+    for (uint32_t i = start; i < end; i++)
+        v.visit(&l->items[i]);
 }
-static uint32_t gc_dirty_chunks_dict(const GCObject* o) {
-  const Dict* d = (const Dict*)o;
-  if (!d->entries || d->entries == d->inline_entries) return 0;
-  if (d->esize < 512u) return 0;
-  return (d->esize + 63u) / 64u;
+static uint32_t gc_dirty_chunks_dict(const GCObject *o) {
+    const Dict *d = (const Dict *)o;
+    if (!d->entries || d->entries == d->inline_entries)
+        return 0;
+    if (d->esize < 512u)
+        return 0;
+    return (d->esize + 63u) / 64u;
 }
-static void gc_dirty_visit_dict(mm::Heap&, GCObject* o, mm::SlotVisitor& v, uint32_t chunk) {
-  Dict* d = (Dict*)o;
-  uint32_t start = chunk * 64u;
-  if (start >= d->esize) return;
-  uint32_t end = start + 64u;
-  if (end > d->esize) end = d->esize;
-  for (uint32_t i = start; i < end; i++) {
-    if (d->entries[i].k == VAL_UNDEF) continue;
-    v.visit(&d->entries[i].k);
-    v.visit(&d->entries[i].v);
-  }
+static void gc_dirty_visit_dict(mm::Heap &, GCObject *o, mm::SlotVisitor &v, uint32_t chunk) {
+    Dict *d = (Dict *)o;
+    uint32_t start = chunk * 64u;
+    if (start >= d->esize)
+        return;
+    uint32_t end = start + 64u;
+    if (end > d->esize)
+        end = d->esize;
+    for (uint32_t i = start; i < end; i++) {
+        if (d->entries[i].k == VAL_UNDEF)
+            continue;
+        v.visit(&d->entries[i].k);
+        v.visit(&d->entries[i].v);
+    }
 }
-static uint32_t gc_dirty_chunks_instance(const GCObject* o) {
-  const Instance* in = (const Instance*)o;
-  if (inst_has_ext(in)) return 0;  // 含 InstanceExt 时走完整 gc_trav_instance（覆盖 payload/tb_prefix/tb_frames）
-  if (!in->slots || !in->shape || in->slots == in->inline_slots) return 0;
-  if (in->shape->nslots < 512u) return 0;
-  return (in->shape->nslots + 63u) / 64u;
+static uint32_t gc_dirty_chunks_instance(const GCObject *o) {
+    const Instance *in = (const Instance *)o;
+    if (inst_has_ext(in))
+        return 0; // 含 InstanceExt 时走完整 gc_trav_instance（覆盖 payload/tb_prefix/tb_frames）
+    if (!in->slots || !in->shape || in->slots == in->inline_slots)
+        return 0;
+    if (in->shape->nslots < 512u)
+        return 0;
+    return (in->shape->nslots + 63u) / 64u;
 }
-static void gc_dirty_visit_instance(mm::Heap&, GCObject* o, mm::SlotVisitor& v, uint32_t chunk) {
-  Instance* in = (Instance*)o;
-  if (!in->slots || !in->shape) return;
-  uint32_t n = in->shape->nslots;
-  const uint32_t cap = inst_cap(in);
-  if (n > cap) n = cap;
-  uint32_t start = chunk * 64u;
-  if (start >= n) return;
-  uint32_t end = start + 64u;
-  if (end > n) end = n;
-  if (in->attrs) v.visit_object(v.ctx, (GCObject**)&in->attrs);
-  for (uint32_t i = start; i < end; i++) v.visit(&in->slots[i]);
+static void gc_dirty_visit_instance(mm::Heap &, GCObject *o, mm::SlotVisitor &v, uint32_t chunk) {
+    Instance *in = (Instance *)o;
+    if (!in->slots || !in->shape)
+        return;
+    uint32_t n = in->shape->nslots;
+    const uint32_t cap = inst_cap(in);
+    if (n > cap)
+        n = cap;
+    uint32_t start = chunk * 64u;
+    if (start >= n)
+        return;
+    uint32_t end = start + 64u;
+    if (end > n)
+        end = n;
+    if (in->attrs)
+        v.visit_object(v.ctx, (GCObject **)&in->attrs);
+    for (uint32_t i = start; i < end; i++)
+        v.visit(&in->slots[i]);
 }
 
-static void gc_register_heap_types(VM& vm) {
-  gc_ensure_registry();
-  if (!vm.gc.heap) return;
-  for (int t = 0; t < (int)T_COUNT; t++) {
-    mm::TypeDescriptor d;
-    d.name = g_gc_names[t];
-    // 没有 GC 子引用的类型不挂 traverse：minor 的精确记忆集按 traverse 判定
-    // “是否可能有子图”，给 str/bytes 等挂空 adapter 会把每个旧字符串都塞进记忆集。
-    d.traverse = (g_gc_trav[t] == &gc_trav_none) ? nullptr : &gc_traverse_adapter;
-    d.free_payload = &gc_free_adapter;
-    d.relocate_fixup = (t == T_LIST || t == T_DICT || t == T_INSTANCE ||
-                        t == T_FUNCTION || t == T_BYTEARRAY)
-                           ? &gc_relocate_fixup
-                           : nullptr;
-    if (t == T_LIST) {
-      d.dirty_chunk_count = &gc_dirty_chunks_list;
-      d.dirty_visit_chunk = &gc_dirty_visit_list;
-    } else if (t == T_DICT) {
-      d.dirty_chunk_count = &gc_dirty_chunks_dict;
-      d.dirty_visit_chunk = &gc_dirty_visit_dict;
-    } else if (t == T_INSTANCE) {
-      d.dirty_chunk_count = &gc_dirty_chunks_instance;
-      d.dirty_visit_chunk = &gc_dirty_visit_instance;
+static void gc_register_heap_types(VM &vm) {
+    gc_ensure_registry();
+    if (!vm.gc.heap)
+        return;
+    for (int t = 0; t < (int)T_COUNT; t++) {
+        mm::TypeDescriptor d;
+        d.name = g_gc_names[t];
+        // 没有 GC 子引用的类型不挂 traverse：minor 的精确记忆集按 traverse 判定
+        // “是否可能有子图”，给 str/bytes 等挂空 adapter 会把每个旧字符串都塞进记忆集。
+        d.traverse = (g_gc_trav[t] == &gc_trav_none) ? nullptr : &gc_traverse_adapter;
+        d.free_payload = &gc_free_adapter;
+        d.relocate_fixup = (t == T_LIST || t == T_DICT || t == T_INSTANCE || t == T_FUNCTION || t == T_BYTEARRAY)
+                               ? &gc_relocate_fixup
+                               : nullptr;
+        if (t == T_LIST) {
+            d.dirty_chunk_count = &gc_dirty_chunks_list;
+            d.dirty_visit_chunk = &gc_dirty_visit_list;
+        } else if (t == T_DICT) {
+            d.dirty_chunk_count = &gc_dirty_chunks_dict;
+            d.dirty_visit_chunk = &gc_dirty_visit_dict;
+        } else if (t == T_INSTANCE) {
+            d.dirty_chunk_count = &gc_dirty_chunks_instance;
+            d.dirty_visit_chunk = &gc_dirty_visit_instance;
+        }
+        d.flags = gc_desc_flags((TypeTag)t);
+        vm.gc.heap->register_type((mm::TypeTag)t, d);
     }
-    d.flags = gc_desc_flags((TypeTag)t);
-    vm.gc.heap->register_type((mm::TypeTag)t, d);
-  }
 }
 
 // ===========================================================================
 // 错误 / 终结器 / 弱引用钩子
 // ===========================================================================
-static Value gc_make_exception(void* user, mm::ExceptionKind kind, const char* msg) {
-  VM& vm = *static_cast<VM*>(user);
-  Value exc = VAL_NONE;
-  if (kind == mm::ExceptionKind::MemoryError && v_is_ptr(vm.mem_err)) {
-    exc = vm.mem_err;
-  } else {
-    ExcKind ek = EXC_RUNTIME;
-    switch (kind) {
-      case mm::ExceptionKind::TypeError: ek = EXC_TYPE; break;
-      case mm::ExceptionKind::ValueError: ek = EXC_VALUE; break;
-      case mm::ExceptionKind::MemoryError: ek = EXC_MEMORY; break;
-      case mm::ExceptionKind::KeyboardInterrupt: ek = EXC_KEYBOARDINT; break;
-      case mm::ExceptionKind::SystemExit: ek = EXC_SYSTEMEXIT; break;
-      case mm::ExceptionKind::AttributeError: ek = EXC_ATTRIBUTE; break;
-      case mm::ExceptionKind::KeyError: ek = EXC_KEY; break;
-      case mm::ExceptionKind::StopIteration: ek = EXC_STOPITER; break;
-      case mm::ExceptionKind::OSError: ek = EXC_IO; break;
-      default: break;
+static Value gc_make_exception(void *user, mm::ExceptionKind kind, const char *msg) {
+    VM &vm = *static_cast<VM *>(user);
+    Value exc = VAL_NONE;
+    if (kind == mm::ExceptionKind::MemoryError && v_is_ptr(vm.mem_err)) {
+        exc = vm.mem_err;
+    } else {
+        ExcKind ek = EXC_RUNTIME;
+        switch (kind) {
+        case mm::ExceptionKind::TypeError:
+            ek = EXC_TYPE;
+            break;
+        case mm::ExceptionKind::ValueError:
+            ek = EXC_VALUE;
+            break;
+        case mm::ExceptionKind::MemoryError:
+            ek = EXC_MEMORY;
+            break;
+        case mm::ExceptionKind::KeyboardInterrupt:
+            ek = EXC_KEYBOARDINT;
+            break;
+        case mm::ExceptionKind::SystemExit:
+            ek = EXC_SYSTEMEXIT;
+            break;
+        case mm::ExceptionKind::AttributeError:
+            ek = EXC_ATTRIBUTE;
+            break;
+        case mm::ExceptionKind::KeyError:
+            ek = EXC_KEY;
+            break;
+        case mm::ExceptionKind::StopIteration:
+            ek = EXC_STOPITER;
+            break;
+        case mm::ExceptionKind::OSError:
+            ek = EXC_IO;
+            break;
+        default:
+            break;
+        }
+        exc = pyl_make_exc(vm, ek, msg ? msg : "");
     }
-    exc = pyl_make_exc(vm, ek, msg ? msg : "");
-  }
-  vm.err = exc;
-  vm.err_pending = 1;
-  return exc;
+    vm.err = exc;
+    vm.err_pending = 1;
+    return exc;
 }
 
-static void gc_on_object_moved(void* user, GCObject* from, GCObject* to) {
-  gc_uid_move(*static_cast<VM*>(user), from, to);
+static void gc_on_object_moved(void *user, GCObject *from, GCObject *to) {
+    gc_uid_move(*static_cast<VM *>(user), from, to);
 }
 
-static void gc_on_finalize(void* user, Value obj) {
-  VM& vm = *static_cast<VM*>(user);
-  if (!v_is_ptr(obj)) return;
-  GCObject* o = v_ptr(obj);
-  if (o->tt == T_COROUTINE) {
-    pyl_gen_close_for_gc(vm, reinterpret_cast<Coroutine*>(o));
-    return;
-  }
-  if (o->tt != T_INSTANCE) return;
-  Instance* in = reinterpret_cast<Instance*>(o);
-  if (!in->type) return;
-  if (!vm.gc.del_str) vm.gc.del_str = pyl_str_c(vm, "__del__");
-  Value del = type_find_attr(vm, in->type, vm.gc.del_str);
-  if (del == VAL_UNDEF || !v_is_ptr(del)) return;
-  Value out;
-  pyl_pcall(vm, del, &obj, 1, &out);
+static void gc_on_finalize(void *user, Value obj) {
+    VM &vm = *static_cast<VM *>(user);
+    if (!v_is_ptr(obj))
+        return;
+    GCObject *o = v_ptr(obj);
+    if (o->tt == T_COROUTINE) {
+        pyl_gen_close_for_gc(vm, reinterpret_cast<Coroutine *>(o));
+        return;
+    }
+    if (o->tt != T_INSTANCE)
+        return;
+    Instance *in = reinterpret_cast<Instance *>(o);
+    if (!in->type)
+        return;
+    if (!vm.gc.del_str)
+        vm.gc.del_str = pyl_str_c(vm, "__del__");
+    Value del = type_find_attr(vm, in->type, vm.gc.del_str);
+    if (del == VAL_UNDEF || !v_is_ptr(del))
+        return;
+    Value out;
+    pyl_pcall(vm, del, &obj, 1, &out);
 }
 
-static bool gc_on_weak_clear(void* user, Value* slot, Value dead) {
-  VM& vm = *static_cast<VM*>(user);
-  auto* w = reinterpret_cast<WeakRef*>(reinterpret_cast<char*>(slot) -
-                                       offsetof(WeakRef, referent));
-  if (w->callback == VAL_NONE) return false;
-  if (!weak_pending_push(vm, w->callback, dead)) {
-    // 入队扩容失败（OOM）：丢弃回调并清槽，避免陈旧 callback 留在弱引用上、
-    // 又因返回 true 白保活 referent 一轮（回调已不可能执行）。
+static bool gc_on_weak_clear(void *user, Value *slot, Value dead) {
+    VM &vm = *static_cast<VM *>(user);
+    auto *w = reinterpret_cast<WeakRef *>(reinterpret_cast<char *>(slot) - offsetof(WeakRef, referent));
+    if (w->callback == VAL_NONE)
+        return false;
+    if (!weak_pending_push(vm, w->callback, dead)) {
+        // 入队扩容失败（OOM）：丢弃回调并清槽，避免陈旧 callback 留在弱引用上、
+        // 又因返回 true 白保活 referent 一轮（回调已不可能执行）。
+        w->callback = VAL_NONE;
+        return false;
+    }
     w->callback = VAL_NONE;
-    return false;
-  }
-  w->callback = VAL_NONE;
-  // 回调要读 referent（如 obj.v）：必须保活到 drain。
-  return true;
+    // 回调要读 referent（如 obj.v）：必须保活到 drain。
+    return true;
 }
 
 // 逐对象终结资格（Heap 终结扫描期调用；禁止分配）。del_str 已在回收入口预解析。
-static bool gc_is_finalizable(void* user, GCObject* o) {
-  VM& vm = *static_cast<VM*>(user);
-  if (!o) return false;
-  if (o->tt == T_COROUTINE)
-    return reinterpret_cast<Coroutine*>(o)->status == CO_SUSPENDED;
-  if (o->tt != T_INSTANCE) return false;
-  Instance* in = reinterpret_cast<Instance*>(o);
-  if (!in->type || !vm.gc.del_str) return false;
-  return pyl_type_has_finalizer(vm, in->type);
+static bool gc_is_finalizable(void *user, GCObject *o) {
+    VM &vm = *static_cast<VM *>(user);
+    if (!o)
+        return false;
+    if (o->tt == T_COROUTINE)
+        return reinterpret_cast<Coroutine *>(o)->status == CO_SUSPENDED;
+    if (o->tt != T_INSTANCE)
+        return false;
+    Instance *in = reinterpret_cast<Instance *>(o);
+    if (!in->type || !vm.gc.del_str)
+        return false;
+    return pyl_type_has_finalizer(vm, in->type);
 }
 
-static void gc_trace_extra_roots(void* user, mm::SlotVisitor&) {
-  gc_mark_roots(*static_cast<VM*>(user), false);
-}
+static void gc_trace_extra_roots(void *user, mm::SlotVisitor &) { gc_mark_roots(*static_cast<VM *>(user), false); }
 
-static void gc_bump_addr_epoch(VM& vm);
-static void gc_bump_young_epoch(VM& vm);
-static void gc_note_major_end(VM& vm);
-static void gc_on_collection_end(void* user, bool major) {
-  VM& vm = *static_cast<VM*>(user);
-  if (major) {
-    gc_bump_addr_epoch(vm);   // 老年代清扫释放/复用地址 → 老年代键槽失效
-    gc_bump_young_epoch(vm);  // 含老年代 key2 的 young-keyed IC 同样须随 major 清扫失效
-    vm.gc.oom_pending = 0;
-    gc_note_major_end(vm);    // 先于 drain_finalizers 收口本周期：避免 __del__ 抛错或重入污染新周期
-    gc_pool_sweep(vm);
-    gc_shrink_suspended_stacks(vm);
-  } else {
-    gc_bump_young_epoch(vm);  // 年轻代回收/搬迁 → 仅年轻代键槽失效（老年代键留存）
-  }
-}
-
-static void gc_retrace_atomic(void* user) {
-  VM& vm = *static_cast<VM*>(user);
-  if (!vm.gc.heap) return;
-  if (vm.gc.heap->is_marked_major((GCObject*)&vm.main_co)) {
-    vm.gc.heap->retrace_object((GCObject*)&vm.main_co);
-  }
-  for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
-    GCObject* co = vm.gc.co_roots[i];
-    if (co && vm.gc.heap->is_marked_major(co)) {
-      vm.gc.heap->retrace_object(co);
+static void gc_bump_addr_epoch(VM &vm);
+static void gc_bump_young_epoch(VM &vm);
+static void gc_note_major_end(VM &vm);
+static void gc_on_collection_end(void *user, bool major) {
+    VM &vm = *static_cast<VM *>(user);
+    if (major) {
+        gc_bump_addr_epoch(vm);  // 老年代清扫释放/复用地址 → 老年代键槽失效
+        gc_bump_young_epoch(vm); // 含老年代 key2 的 young-keyed IC 同样须随 major 清扫失效
+        vm.gc.oom_pending = 0;
+        gc_note_major_end(vm); // 先于 drain_finalizers 收口本周期：避免 __del__ 抛错或重入污染新周期
+        gc_pool_sweep(vm);
+        gc_shrink_suspended_stacks(vm);
+    } else {
+        gc_bump_young_epoch(vm); // 年轻代回收/搬迁 → 仅年轻代键槽失效（老年代键留存）
     }
-  }
 }
 
-static void gc_install_hooks(VM& vm) {
-  if (!vm.gc.heap) return;
-  mm::HeapHooks h;
-  h.user = &vm;
-  h.trace_extra_roots = &gc_trace_extra_roots;
-  h.make_exception = &gc_make_exception;
-  h.on_object_moved = &gc_on_object_moved;
-  h.on_finalize = &gc_on_finalize;
-  h.on_weak_clear = &gc_on_weak_clear;
-  h.is_finalizable = &gc_is_finalizable;
-  h.before_sweep = &gc_before_sweep;
-  h.on_collection_end = &gc_on_collection_end;
-  h.retrace_atomic = &gc_retrace_atomic;
-  vm.gc.heap->set_hooks(h);
+static void gc_retrace_atomic(void *user) {
+    VM &vm = *static_cast<VM *>(user);
+    if (!vm.gc.heap)
+        return;
+    if (vm.gc.heap->is_marked_major((GCObject *)&vm.main_co)) {
+        vm.gc.heap->retrace_object((GCObject *)&vm.main_co);
+    }
+    for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
+        GCObject *co = vm.gc.co_roots[i];
+        if (co && vm.gc.heap->is_marked_major(co)) {
+            vm.gc.heap->retrace_object(co);
+        }
+    }
+}
+
+static void gc_install_hooks(VM &vm) {
+    if (!vm.gc.heap)
+        return;
+    mm::HeapHooks h;
+    h.user = &vm;
+    h.trace_extra_roots = &gc_trace_extra_roots;
+    h.make_exception = &gc_make_exception;
+    h.on_object_moved = &gc_on_object_moved;
+    h.on_finalize = &gc_on_finalize;
+    h.on_weak_clear = &gc_on_weak_clear;
+    h.is_finalizable = &gc_is_finalizable;
+    h.before_sweep = &gc_before_sweep;
+    h.on_collection_end = &gc_on_collection_end;
+    h.retrace_atomic = &gc_retrace_atomic;
+    vm.gc.heap->set_hooks(h);
 }
 
 // ===========================================================================
 // 分配 facade
 // ===========================================================================
-void* gc_alloc(VM& vm, TypeTag tt, size_t size) {
-  if (!vm.gc.heap) return nullptr;
-  if (tt == T_MEMVIEW && vm.gc.memviews_n == vm.gc.memviews_cap) {
-    uint32_t nc = 0;
-    GCObject** np = (GCObject**)gc_arr_grow(vm, vm.gc.memviews, vm.gc.memviews_cap, &nc,
-                                            sizeof(GCObject*), 16);
-    if (!np) {
-      vm.gc.oom_pending = 1;
-      vm.gc.oom_size = size;
-      pyl_throw_oom(vm, size);
+void *gc_alloc(VM &vm, TypeTag tt, size_t size) {
+    if (!vm.gc.heap)
+        return nullptr;
+    if (tt == T_MEMVIEW && vm.gc.memviews_n == vm.gc.memviews_cap) {
+        uint32_t nc = 0;
+        GCObject **np = (GCObject **)gc_arr_grow(vm, vm.gc.memviews, vm.gc.memviews_cap, &nc, sizeof(GCObject *), 16);
+        if (!np) {
+            vm.gc.oom_pending = 1;
+            vm.gc.oom_size = size;
+            pyl_throw_oom(vm, size);
+        }
+        vm.gc.memviews = np;
+        vm.gc.memviews_cap = nc;
     }
-    vm.gc.memviews = np;
-    vm.gc.memviews_cap = nc;
-  }
-  GCObject* o = vm.gc.heap->try_allocate((mm::TypeTag)tt, size);
-  if (!o) {
-    vm.gc.oom_pending = 1;
-    vm.gc.oom_size = size;
-    pyl_throw_oom(vm, size);  // 旧契约：失败直抛预置 MemoryError（调用点不查 null）
-  }
-  if (tt == T_MEMVIEW) vm.gc.memviews[vm.gc.memviews_n++] = o;
-  return o;
+    GCObject *o = vm.gc.heap->try_allocate((mm::TypeTag)tt, size);
+    if (!o) {
+        vm.gc.oom_pending = 1;
+        vm.gc.oom_size = size;
+        pyl_throw_oom(vm, size); // 旧契约：失败直抛预置 MemoryError（调用点不查 null）
+    }
+    if (tt == T_MEMVIEW)
+        vm.gc.memviews[vm.gc.memviews_n++] = o;
+    return o;
 }
 
-void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size) { return gc_alloc(vm, tt, size); }
+void *gc_alloc_tmp(VM &vm, TypeTag tt, size_t size) { return gc_alloc(vm, tt, size); }
 
-void* gc_alloc_old(VM& vm, TypeTag tt, size_t size) {
-  if (!vm.gc.heap) return nullptr;
-  GCObject* o = vm.gc.heap->try_allocate_old((mm::TypeTag)tt, size);
-  if (!o) {
-    vm.gc.oom_pending = 1;
-    vm.gc.oom_size = size;
-    pyl_throw_oom(vm, size);
-  }
-  return o;
+void *gc_alloc_old(VM &vm, TypeTag tt, size_t size) {
+    if (!vm.gc.heap)
+        return nullptr;
+    GCObject *o = vm.gc.heap->try_allocate_old((mm::TypeTag)tt, size);
+    if (!o) {
+        vm.gc.oom_pending = 1;
+        vm.gc.oom_size = size;
+        pyl_throw_oom(vm, size);
+    }
+    return o;
 }
 
 // ===========================================================================
 // 统计 / 阈值 / 收集调度
 // ===========================================================================
-static void gc_clear_all_ics(VM& vm) {
-  if (!vm.gc.heap) return;
-  vm.gc.heap->for_each_object([](void*, GCObject* o) {
-    if (!o || o->tt != T_PROTO) return;
-    Proto* p = (Proto*)o;
-    if (!p->ics) return;
-    for (uint32_t i = 0; i < p->ic_n; i++) p->ics[i].valid = 0;
-  }, nullptr);
+static void gc_clear_all_ics(VM &vm) {
+    if (!vm.gc.heap)
+        return;
+    vm.gc.heap->for_each_object(
+        [](void *, GCObject *o) {
+            if (!o || o->tt != T_PROTO)
+                return;
+            Proto *p = (Proto *)o;
+            if (!p->ics)
+                return;
+            for (uint32_t i = 0; i < p->ic_n; i++)
+                p->ics[i].valid = 0;
+        },
+        nullptr);
 }
-static void gc_bump_addr_epoch(VM& vm) {
-  ++vm.ic_addr_epoch;
-  if (vm.ic_addr_epoch >= 0x8000u) {
-    // 15 位地址代际回绕（bit15 留给年轻代标志）：把填充代际（valid）也前推一次，
-    // 使全部旧槽在执行侧和 GC 遍历侧同时失效——否则旧地址键可能与新对象"同代同址"假命中。
-    vm.ic_addr_epoch = 1;
-    ++vm.ic_epoch;
-    if (!vm.ic_epoch) {
-      vm.ic_epoch = 1;
-      gc_clear_all_ics(vm);
+static void gc_bump_addr_epoch(VM &vm) {
+    ++vm.ic_addr_epoch;
+    if (vm.ic_addr_epoch >= 0x8000u) {
+        // 15 位地址代际回绕（bit15 留给年轻代标志）：把填充代际（valid）也前推一次，
+        // 使全部旧槽在执行侧和 GC 遍历侧同时失效——否则旧地址键可能与新对象"同代同址"假命中。
+        vm.ic_addr_epoch = 1;
+        ++vm.ic_epoch;
+        if (!vm.ic_epoch) {
+            vm.ic_epoch = 1;
+            gc_clear_all_ics(vm);
+        }
     }
-  }
 }
-static void gc_bump_young_epoch(VM& vm) {
-  ++vm.ic_young_epoch;
-  if (vm.ic_young_epoch >= 0x8000u) {
-    vm.ic_young_epoch = 1;
-    ++vm.ic_epoch;
-    if (!vm.ic_epoch) {
-      vm.ic_epoch = 1;
-      gc_clear_all_ics(vm);
+static void gc_bump_young_epoch(VM &vm) {
+    ++vm.ic_young_epoch;
+    if (vm.ic_young_epoch >= 0x8000u) {
+        vm.ic_young_epoch = 1;
+        ++vm.ic_epoch;
+        if (!vm.ic_epoch) {
+            vm.ic_epoch = 1;
+            gc_clear_all_ics(vm);
+        }
     }
-  }
 }
 
-static inline size_t gc_real_young(const GC& g) {
-  return g.heap ? g.heap->young_used() : 0;
-}
-static inline size_t gc_real_old(const GC& g) {
-  return g.heap ? g.heap->old_bytes() : 0;
-}
-static inline size_t gc_real_total(const GC& g) { return gc_real_young(g) + gc_real_old(g); }
+static inline size_t gc_real_young(const GC &g) { return g.heap ? g.heap->young_used() : 0; }
+static inline size_t gc_real_old(const GC &g) { return g.heap ? g.heap->old_bytes() : 0; }
+static inline size_t gc_real_total(const GC &g) { return gc_real_young(g) + gc_real_old(g); }
 
-static void gc_update_major_trigger(GC& g) {
-  const size_t base_live = g.live_bytes_last_major + g.live_payload_last_major;
-  if (base_live == 0) {
-    g.major_trigger_bytes = 0;
-    return;
-  }
-  const uint32_t gp = g.major_growth_pct ? g.major_growth_pct : 200;
-  long double th = (long double)base_live * (long double)gp / 100.0L;
-  g.major_trigger_bytes = th >= (long double)SIZE_MAX ? SIZE_MAX : (size_t)th + 1u;
+static void gc_update_major_trigger(GC &g) {
+    const size_t base_live = g.live_bytes_last_major + g.live_payload_last_major;
+    if (base_live == 0) {
+        g.major_trigger_bytes = 0;
+        return;
+    }
+    const uint32_t gp = g.major_growth_pct ? g.major_growth_pct : 200;
+    long double th = (long double)base_live * (long double)gp / 100.0L;
+    g.major_trigger_bytes = th >= (long double)SIZE_MAX ? SIZE_MAX : (size_t)th + 1u;
 }
-void gc_update_thresholds(VM& vm) {
-  GC& g = vm.gc;
-  if (!g.heap) return;
-  const mm::HeapStats hs = g.heap->stats();
-  // minor 触发线（旧口径）：total_bytes × minor_frac_pct%（下限 256 KiB）。
-  // 禁搬基线不晋升：存活 young 会留在年轻代，阈值必须高于 2×存活量，否则“刚收完仍超线”
-  // 会让每个安全点都重跑 minor（boom 类长活集用例退化为死循环）。
-  {
-    uint32_t pct = g.minor_frac_pct ? g.minor_frac_pct : 25;
-    size_t live_floor = hs.young_used * 2;
-    size_t th = gc_real_total(g) / 100u * pct;
-    if (th < live_floor) th = live_floor;
-    if (th < 256u * 1024u) th = 256u * 1024u;
-    g.minor_threshold = th;
-  }
-  g.heap->set_minor_threshold(g.minor_threshold);
-  g.young_trigger = hs.young_capacity
-                        ? (hs.young_capacity * (g.young_fill_pct ? g.young_fill_pct : 90u)) / 100u
-                        : 0;
-  if (g.young_trigger < g.minor_threshold) g.young_trigger = g.minor_threshold;
-  // payload 触发线（旧口径）：以外置载荷当前量为基（+pct%），随每次阈值重算滚动；
-  // 固定 1 MiB 会让大载荷程序每个安全点都判定到期。
-  {
-    uint32_t pct = g.minor_frac_pct ? g.minor_frac_pct : 25;
-    uint64_t pt = (uint64_t)g.payload_bytes + (uint64_t)g.payload_bytes * pct / 100u;
-    if (pt < 1024u * 1024u) pt = 1024u * 1024u;
-    g.payload_trigger = (size_t)pt;
-  }
-  // old_limit 只由用户/env 设置（0=不启用该触发线）；armed 由 gc_check 的命中/回落逻辑维护。
-  gc_update_major_trigger(g);
-}
-
-static void gc_note_major_end(VM& vm) {
-  GC& g = vm.gc;
-  g.minor_since_major = 0;
-  g.heap->reset_step_debt();
-  // 基线必须含年轻代存活量（与 minor 收尾同口径）：只记老年代会让"major 刚结束"就被
-  // 增长判据误判成 2× 超限，进而在每个安全点反复触发全量回收。
-  g.live_bytes_last_major = gc_real_total(g);
-  g.live_payload_last_major = g.payload_bytes;
-  gc_update_major_trigger(g);
-  // 裁剪空闲 CallInfo 池至上限 128，避免高并发峰值后永久滞留。
-  uint32_t keep = 0;
-  CallInfo** link = &vm.free_cis;
-  while (*link && keep < 128) {
-    link = &(*link)->next;
-    keep++;
-  }
-  CallInfo* excess = *link;
-  *link = nullptr;
-  while (excess) {
-    CallInfo* nxt = excess->next;
-    vm.alloc_fn(vm.alloc_ud, excess, sizeof(CallInfo), 0);
-    excess = nxt;
-  }
-  gc_update_thresholds(vm);
+void gc_update_thresholds(VM &vm) {
+    GC &g = vm.gc;
+    if (!g.heap)
+        return;
+    const mm::HeapStats hs = g.heap->stats();
+    // minor 触发线（旧口径）：total_bytes × minor_frac_pct%（下限 256 KiB）。
+    // 禁搬基线不晋升：存活 young 会留在年轻代，阈值必须高于 2×存活量，否则“刚收完仍超线”
+    // 会让每个安全点都重跑 minor（boom 类长活集用例退化为死循环）。
+    {
+        uint32_t pct = g.minor_frac_pct ? g.minor_frac_pct : 25;
+        size_t live_floor = hs.young_used * 2;
+        size_t th = gc_real_total(g) / 100u * pct;
+        if (th < live_floor)
+            th = live_floor;
+        if (th < 256u * 1024u)
+            th = 256u * 1024u;
+        g.minor_threshold = th;
+    }
+    g.heap->set_minor_threshold(g.minor_threshold);
+    g.young_trigger = hs.young_capacity ? (hs.young_capacity * (g.young_fill_pct ? g.young_fill_pct : 90u)) / 100u : 0;
+    if (g.young_trigger < g.minor_threshold)
+        g.young_trigger = g.minor_threshold;
+    // payload 触发线（旧口径）：以外置载荷当前量为基（+pct%），随每次阈值重算滚动；
+    // 固定 1 MiB 会让大载荷程序每个安全点都判定到期。
+    {
+        uint32_t pct = g.minor_frac_pct ? g.minor_frac_pct : 25;
+        uint64_t pt = (uint64_t)g.payload_bytes + (uint64_t)g.payload_bytes * pct / 100u;
+        if (pt < 1024u * 1024u)
+            pt = 1024u * 1024u;
+        g.payload_trigger = (size_t)pt;
+    }
+    // old_limit 只由用户/env 设置（0=不启用该触发线）；armed 由 gc_check 的命中/回落逻辑维护。
+    gc_update_major_trigger(g);
 }
 
-void gc_minor(VM& vm) {
-  gc_assert_allowed(vm, "gc_minor");
-  GC& g = vm.gc;
-  if (!g.heap || g.freeze || g.user_pause) return;
-  if (!g.del_str && !g.oom_pending) {
-    g.del_str = pyl_str_c(vm, "__del__");
-    // del_str 就绪前构造的旧实例可能未置 OBJ_FINALIZABLE/未入候选表；补登记一次。
-    g.heap->scan_old_finalizable_candidates();
-  }
-  // Phase 2：Immix 复制式年轻代恢复搬迁；仅显式 MoveFreeze 禁搬（exec_depth 嵌套禁搬迁已移除；
-  // 重入窗精确根审计见 W4/W5b；PYLUA_GC_FORCE_MOVE 调试开关保留同口径）。
-  const bool no_move = (g.move_freeze != 0);
-  // 地址键代际推进入 Heap::on_collection_end 钩子（清扫/搬迁完成后、终结器 drain 之前），
-  // 失败/抛错路径也不会跳过（审计-16 C3）。
-  (void)g.heap->collect_minor(false, no_move);
-  // 增长基线仅由 gc_note_major_end() 更新（并在初始为 0 时建档）：每次 minor 覆写会把
-  // 持续晋升到老年代的垃圾/循环引用不断抬进基线，使 major_growth_pct 永不触发。
-  if (g.live_bytes_last_major == 0 && g.live_payload_last_major == 0) {
+static void gc_note_major_end(VM &vm) {
+    GC &g = vm.gc;
+    g.minor_since_major = 0;
+    g.heap->reset_step_debt();
+    // 基线必须含年轻代存活量（与 minor 收尾同口径）：只记老年代会让"major 刚结束"就被
+    // 增长判据误判成 2× 超限，进而在每个安全点反复触发全量回收。
     g.live_bytes_last_major = gc_real_total(g);
     g.live_payload_last_major = g.payload_bytes;
-  }
-  gc_update_thresholds(vm);
-  gc_drain_weak_callbacks(vm);
+    gc_update_major_trigger(g);
+    // 裁剪空闲 CallInfo 池至上限 128，避免高并发峰值后永久滞留。
+    uint32_t keep = 0;
+    CallInfo **link = &vm.free_cis;
+    while (*link && keep < 128) {
+        link = &(*link)->next;
+        keep++;
+    }
+    CallInfo *excess = *link;
+    *link = nullptr;
+    while (excess) {
+        CallInfo *nxt = excess->next;
+        vm.alloc_fn(vm.alloc_ud, excess, sizeof(CallInfo), 0);
+        excess = nxt;
+    }
+    gc_update_thresholds(vm);
+}
+
+void gc_minor(VM &vm) {
+    gc_assert_allowed(vm, "gc_minor");
+    GC &g = vm.gc;
+    if (!g.heap || g.freeze || g.user_pause)
+        return;
+    if (!g.del_str && !g.oom_pending) {
+        g.del_str = pyl_str_c(vm, "__del__");
+        // del_str 就绪前构造的旧实例可能未置 OBJ_FINALIZABLE/未入候选表；补登记一次。
+        g.heap->scan_old_finalizable_candidates();
+    }
+    // Phase 2：Immix 复制式年轻代恢复搬迁；仅显式 MoveFreeze 禁搬（exec_depth 嵌套禁搬迁已移除；
+    // 重入窗精确根审计见 W4/W5b；PYLUA_GC_FORCE_MOVE 调试开关保留同口径）。
+    const bool no_move = (g.move_freeze != 0);
+    // 地址键代际推进入 Heap::on_collection_end 钩子（清扫/搬迁完成后、终结器 drain 之前），
+    // 失败/抛错路径也不会跳过（审计-16 C3）。
+    (void)g.heap->collect_minor(false, no_move);
+    // 增长基线仅由 gc_note_major_end() 更新（并在初始为 0 时建档）：每次 minor 覆写会把
+    // 持续晋升到老年代的垃圾/循环引用不断抬进基线，使 major_growth_pct 永不触发。
+    if (g.live_bytes_last_major == 0 && g.live_payload_last_major == 0) {
+        g.live_bytes_last_major = gc_real_total(g);
+        g.live_payload_last_major = g.payload_bytes;
+    }
+    gc_update_thresholds(vm);
+    gc_drain_weak_callbacks(vm);
 #ifdef PYLUA_APICHECK
-  pyl_str_pos_check(vm);
+    pyl_str_pos_check(vm);
 #endif
 }
 
-void gc_full(VM& vm) {
-  gc_assert_allowed(vm, "gc_full");
-  GC& g = vm.gc;
-  // 显式 gc.collect() 不受 gc.disable 影响（CPython 口径）；只认编译期/临界段冻结。
-  if (!g.heap || g.freeze) return;
-  if (!g.del_str && !g.oom_pending) {
-    g.del_str = pyl_str_c(vm, "__del__");
-    g.heap->scan_old_finalizable_candidates();
-  }
-  const bool no_move = (g.move_freeze != 0);
-  // 有在飞的增量周期：先收口（它的 atomic 可能早于本次删除/写入），再重新起一轮
-  // 完整标记清扫——显式回收必须看到调用点的可达性（旧引擎同口径）。
-  if (g.heap->phase() != mm::Heap::Phase::Idle) {
+void gc_full(VM &vm) {
+    gc_assert_allowed(vm, "gc_full");
+    GC &g = vm.gc;
+    // 显式 gc.collect() 不受 gc.disable 影响（CPython 口径）；只认编译期/临界段冻结。
+    if (!g.heap || g.freeze)
+        return;
+    if (!g.del_str && !g.oom_pending) {
+        g.del_str = pyl_str_c(vm, "__del__");
+        g.heap->scan_old_finalizable_candidates();
+    }
+    const bool no_move = (g.move_freeze != 0);
+    // 有在飞的增量周期：先收口（它的 atomic 可能早于本次删除/写入），再重新起一轮
+    // 完整标记清扫——显式回收必须看到调用点的可达性（旧引擎同口径）。
+    if (g.heap->phase() != mm::Heap::Phase::Idle) {
+        while (g.heap->major_step(SIZE_MAX)) {
+        }
+    }
+    if (g.heap->phase() == mm::Heap::Phase::Idle)
+        g.heap->start_major(no_move);
     while (g.heap->major_step(SIZE_MAX)) {
     }
-  }
-  if (g.heap->phase() == mm::Heap::Phase::Idle) g.heap->start_major(no_move);
-  while (g.heap->major_step(SIZE_MAX)) {
-  }
-  // 地址键代际、gc_note_major_end、pool_sweep 与栈收缩已由 on_collection_end(true) 钩子
-  // 在 drain_finalizers 之前完成（__del__ 抛错或开启新周期均不会漏掉或错算）。
-  gc_drain_weak_callbacks(vm);
+    // 地址键代际、gc_note_major_end、pool_sweep 与栈收缩已由 on_collection_end(true) 钩子
+    // 在 drain_finalizers 之前完成（__del__ 抛错或开启新周期均不会漏掉或错算）。
+    gc_drain_weak_callbacks(vm);
 #ifdef PYLUA_APICHECK
-  pyl_str_pos_check(vm);
+    pyl_str_pos_check(vm);
 #endif
 }
 
 // 增量 major 单步预算：分配债 × stepmul%（下限 256 KiB，避免脚本长时间不分配时
 // 每安全点只啃一丁点导致周期拖长；上限即债本身，分配越快周期越短）。
-static size_t gc_major_budget(const GC& g) {
-  const size_t real_debt = g.heap ? g.heap->step_debt() : 0;
-  if (real_debt == 0) return 64u * 1024u;  // 无分配轮询保底步长
-  uint32_t sm = g.stepmul_pct ? g.stepmul_pct : 150;
-  size_t b = real_debt / 100u * sm + 1024u;
-  if (b < 16u * 1024u) b = 16u * 1024u;
-  return b;
+static size_t gc_major_budget(const GC &g) {
+    const size_t real_debt = g.heap ? g.heap->step_debt() : 0;
+    if (real_debt == 0)
+        return 64u * 1024u; // 无分配轮询保底步长
+    uint32_t sm = g.stepmul_pct ? g.stepmul_pct : 150;
+    size_t b = real_debt / 100u * sm + 1024u;
+    if (b < 16u * 1024u)
+        b = 16u * 1024u;
+    return b;
 }
 
-void gc_check(VM& vm) {
-  gc_assert_allowed(vm, "gc_check");
-  GC& g = vm.gc;
-  if (g.heap && g.heap->take_interrupt()) {
-    g.heap->raise_keyboard_interrupt();  // 置 pending + 抛 PylThrown（即使 freeze/user_pause 也响应）
-  }
-  if (!g.heap || g.freeze || g.user_pause) return;
-  if (!g.del_str && !g.oom_pending) {
-    g.del_str = pyl_str_c(vm, "__del__");
-    g.heap->scan_old_finalizable_candidates();
-  }
-  mm::Heap& h = *g.heap;
-
-  if (g.oom_pending || g.stress) {
-    gc_full(vm);
-    return;
-  }
-
-  if (h.major_active()) {
-    const mm::Heap::Phase pa = h.phase();
-    if ((pa == mm::Heap::Phase::MajorPropagate || pa == mm::Heap::Phase::MajorSweep) &&
-        (h.young_used() > g.minor_threshold ||
-         (g.young_trigger && h.young_used() >= g.young_trigger))) {
-      gc_minor(vm);  // 增量 major 期间回收年轻代（含 minor 侧收尾/阈值更新）
+void gc_check(VM &vm) {
+    gc_assert_allowed(vm, "gc_check");
+    GC &g = vm.gc;
+    if (g.heap && g.heap->take_interrupt()) {
+        g.heap->raise_keyboard_interrupt(); // 置 pending + 抛 PylThrown（即使 freeze/user_pause 也响应）
     }
+    if (!g.heap || g.freeze || g.user_pause)
+        return;
+    if (!g.del_str && !g.oom_pending) {
+        g.del_str = pyl_str_c(vm, "__del__");
+        g.heap->scan_old_finalizable_candidates();
+    }
+    mm::Heap &h = *g.heap;
+
+    if (g.oom_pending || g.stress) {
+        gc_full(vm);
+        return;
+    }
+
     if (h.major_active()) {
-      const mm::Heap::Phase p0 = h.phase();
-      const bool more = h.major_step(gc_major_budget(g));
-      if (p0 == mm::Heap::Phase::MajorSweep && more && h.take_old_sweep_relinked()) {
-        gc_bump_addr_epoch(vm);
-        gc_bump_young_epoch(vm);
-      }
-      if (more) g.heap->reset_step_debt();
-      gc_drain_weak_callbacks(vm);
+        const mm::Heap::Phase pa = h.phase();
+        if ((pa == mm::Heap::Phase::MajorPropagate || pa == mm::Heap::Phase::MajorSweep) &&
+            (h.young_used() > g.minor_threshold || (g.young_trigger && h.young_used() >= g.young_trigger))) {
+            gc_minor(vm); // 增量 major 期间回收年轻代（含 minor 侧收尾/阈值更新）
+        }
+        if (h.major_active()) {
+            const mm::Heap::Phase p0 = h.phase();
+            const bool more = h.major_step(gc_major_budget(g));
+            if (p0 == mm::Heap::Phase::MajorSweep && more && h.take_old_sweep_relinked()) {
+                gc_bump_addr_epoch(vm);
+                gc_bump_young_epoch(vm);
+            }
+            if (more)
+                g.heap->reset_step_debt();
+            gc_drain_weak_callbacks(vm);
+        }
+        return;
     }
-    return;
-  }
 
-  const size_t old_real = h.old_bytes();
-  const size_t total_real = h.young_used() + old_real;
-  // 老年代软上限：命中后 disarm，回落到 7/8 以下再 arm——避免"刚收完仍超限"
-  // 在每个安全点反复触发全量回收。
-  if (g.old_limit_bytes) {
-    const size_t rearm = g.old_limit_bytes - g.old_limit_bytes / 8u;
-    if (!g.old_limit_armed && old_real <= rearm) g.old_limit_armed = 1;
-  }
-  // major 判据（旧口径）：软上限命中，或 (总字节+载荷) 相对上次 major 存活量增长超过 growth%。
-  const bool over_limit =
-      g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes;
-  const uint32_t gp = g.major_growth_pct ? g.major_growth_pct : 200;
-  const size_t base_live = g.live_bytes_last_major + g.live_payload_last_major;
-  // 基线未建立（首次回收前）不做增长判定：否则任何分配都会命中 2×0。
-  // 用 long double 做溢出安全比较（MSVC 无 __int128；M3）
-  const bool grows = base_live != 0 &&
-                     (long double)(total_real + g.payload_bytes) * 100.0L >
-                         (long double)base_live * (long double)gp;
-  const bool major_due =
-      over_limit ||
-      grows ||
-      (g.major_min_minors && g.minor_since_major >= g.major_min_minors &&
-       total_real >= g.major_min_bytes);
-  if (major_due) {
-    if (over_limit) {
-      ++g.old_limit_hits;
-      g.old_limit_armed = 0;  // 等回落到 7/8 以下再启用（同上，防抖）
+    const size_t old_real = h.old_bytes();
+    const size_t total_real = h.young_used() + old_real;
+    // 老年代软上限：命中后 disarm，回落到 7/8 以下再 arm——避免"刚收完仍超限"
+    // 在每个安全点反复触发全量回收。
+    if (g.old_limit_bytes) {
+        const size_t rearm = g.old_limit_bytes - g.old_limit_bytes / 8u;
+        if (!g.old_limit_armed && old_real <= rearm)
+            g.old_limit_armed = 1;
     }
-    // Phase 2：启动增量 major（入口先做一轮 STW full-minor 收口 young），随后按
-    // 分配债预算在安全点分步推进；major 期间新分配仍走 allocate_impl 默认路径。
-    const bool no_move = (g.move_freeze != 0);
-    h.start_major(no_move);  // 内部 full-minor 的地址代际推进由 on_collection_end 钩子负责
-    if (h.major_active()) {
-      const bool more = h.major_step(gc_major_budget(g));
-      if (more) h.reset_step_debt();
+    // major 判据（旧口径）：软上限命中，或 (总字节+载荷) 相对上次 major 存活量增长超过 growth%。
+    const bool over_limit = g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes;
+    const uint32_t gp = g.major_growth_pct ? g.major_growth_pct : 200;
+    const size_t base_live = g.live_bytes_last_major + g.live_payload_last_major;
+    // 基线未建立（首次回收前）不做增长判定：否则任何分配都会命中 2×0。
+    // 用 long double 做溢出安全比较（MSVC 无 __int128；M3）
+    const bool grows = base_live != 0 &&
+                       (long double)(total_real + g.payload_bytes) * 100.0L > (long double)base_live * (long double)gp;
+    const bool major_due =
+        over_limit || grows ||
+        (g.major_min_minors && g.minor_since_major >= g.major_min_minors && total_real >= g.major_min_bytes);
+    if (major_due) {
+        if (over_limit) {
+            ++g.old_limit_hits;
+            g.old_limit_armed = 0; // 等回落到 7/8 以下再启用（同上，防抖）
+        }
+        // Phase 2：启动增量 major（入口先做一轮 STW full-minor 收口 young），随后按
+        // 分配债预算在安全点分步推进；major 期间新分配仍走 allocate_impl 默认路径。
+        const bool no_move = (g.move_freeze != 0);
+        h.start_major(no_move); // 内部 full-minor 的地址代际推进由 on_collection_end 钩子负责
+        if (h.major_active()) {
+            const bool more = h.major_step(gc_major_budget(g));
+            if (more)
+                h.reset_step_debt();
+        }
+        g.minor_since_major = 0;
+        gc_update_thresholds(vm);
+        return;
     }
-    g.minor_since_major = 0;
+    // 只有确实到期才做 minor（gc_check 也会被 finalizer/弱回调/payload 等条件唤醒；
+    // 无条件 minor 会让长活集程序在每个安全点全量标一遍，退化为二次方）。
+    const bool minor_due = h.young_used() > g.minor_threshold ||
+                           (g.young_trigger && h.young_used() >= g.young_trigger) ||
+                           g.payload_bytes > g.payload_trigger;
+    if (minor_due) {
+        gc_minor(vm);
+        ++g.minor_since_major;
+    } else {
+        gc_drain_weak_callbacks(vm);
+        // Heap 的终结器 drain 只挂在回收收尾；若上一次 drain 因异常留下队列，这里补排，
+        // 避免 has_pending_finalizers() 让每个安全点都进 gc_check 却永不执行。
+        if (g.heap->has_pending_finalizers())
+            g.heap->drain_pending_finalizers();
+    }
     gc_update_thresholds(vm);
-    return;
-  }
-  // 只有确实到期才做 minor（gc_check 也会被 finalizer/弱回调/payload 等条件唤醒；
-  // 无条件 minor 会让长活集程序在每个安全点全量标一遍，退化为二次方）。
-  const bool minor_due =
-      h.young_used() > g.minor_threshold ||
-      (g.young_trigger && h.young_used() >= g.young_trigger) ||
-      g.payload_bytes > g.payload_trigger;
-  if (minor_due) {
-    gc_minor(vm);
-    ++g.minor_since_major;
-  } else {
-    gc_drain_weak_callbacks(vm);
-    // Heap 的终结器 drain 只挂在回收收尾；若上一次 drain 因异常留下队列，这里补排，
-    // 避免 has_pending_finalizers() 让每个安全点都进 gc_check 却永不执行。
-    if (g.heap->has_pending_finalizers()) g.heap->drain_pending_finalizers();
-  }
-  gc_update_thresholds(vm);
 }
 
 // ===========================================================================
 // 其余 facade
 // ===========================================================================
-void gc_free_payload(VM& vm, GCObject* o) {
-  if (!o || o->tt >= T_COUNT) gc_registry_abort();
-  GcFreeFn f = g_gc_free[o->tt];
-  if (!f) gc_registry_abort();
-  f(vm, o);
+void gc_free_payload(VM &vm, GCObject *o) {
+    if (!o || o->tt >= T_COUNT)
+        gc_registry_abort();
+    GcFreeFn f = g_gc_free[o->tt];
+    if (!f)
+        gc_registry_abort();
+    f(vm, o);
 }
 
-void gc_free_all(VM& vm) {
-  // 老化对象 LIFO 释放：Upvalue/Coroutine 的跨对象链可能指向已先释放的对象，
-  // destroy_all 前先断开 per-Coroutine open_upvals——否则销毁期读写已释放节点 UAF。
-  vm.main_co.open_upvals = nullptr;
-  for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
-    ((Coroutine*)vm.gc.co_roots[i])->open_upvals = nullptr;
-  }
-  // 监控状态若先于 old 协程释放（destroy_all 先 young 后 old），gc_free_coroutine 的
-  // mon_frame_pop_dead 会解引用已释放 frame_cache；先摘掉 vm.mon（帧/缓存随堆销毁）。
-  vm.mon = nullptr;
-  // 先断开所有 MemView 的 owner：销毁顺序不保证 owner 晚于视图，free_payload 解引用
-  // 已释放 owner 会 UAF（旧 gc_free_all 的 pass0 同型）。
-  if (vm.gc.heap) {
-    auto detach = [](void*, GCObject* o) {
-      if (o->tt == T_MEMVIEW) reinterpret_cast<MemView*>(o)->owner = VAL_NONE;
-    };
-    vm.gc.heap->for_each_object(detach, nullptr);
-    vm.gc.heap->destroy_all();
-  }
-  gc_uid_clear(vm);
-  pyl_str_pos_clear(vm);
-  gc_pool_destroy(vm);
+void gc_free_all(VM &vm) {
+    // 老化对象 LIFO 释放：Upvalue/Coroutine 的跨对象链可能指向已先释放的对象，
+    // destroy_all 前先断开 per-Coroutine open_upvals——否则销毁期读写已释放节点 UAF。
+    vm.main_co.open_upvals = nullptr;
+    for (uint32_t i = 0; i < vm.gc.co_roots_n; i++) {
+        ((Coroutine *)vm.gc.co_roots[i])->open_upvals = nullptr;
+    }
+    // 监控状态若先于 old 协程释放（destroy_all 先 young 后 old），gc_free_coroutine 的
+    // mon_frame_pop_dead 会解引用已释放 frame_cache；先摘掉 vm.mon（帧/缓存随堆销毁）。
+    vm.mon = nullptr;
+    // 先断开所有 MemView 的 owner：销毁顺序不保证 owner 晚于视图，free_payload 解引用
+    // 已释放 owner 会 UAF（旧 gc_free_all 的 pass0 同型）。
+    if (vm.gc.heap) {
+        auto detach = [](void *, GCObject *o) {
+            if (o->tt == T_MEMVIEW)
+                reinterpret_cast<MemView *>(o)->owner = VAL_NONE;
+        };
+        vm.gc.heap->for_each_object(detach, nullptr);
+        vm.gc.heap->destroy_all();
+    }
+    gc_uid_clear(vm);
+    pyl_str_pos_clear(vm);
+    gc_pool_destroy(vm);
 }
 
-bool gc_immix_owns(VM& vm, const void* p) {
-  return vm.gc.heap && vm.gc.heap->is_young(p);
+bool gc_immix_owns(VM &vm, const void *p) { return vm.gc.heap && vm.gc.heap->is_young(p); }
+
+void gc_revive_interned_str(VM &vm, Str *s) {
+    // 增量清扫窗口：驻留串可能已在待扫链上（本轮死候选）。标黑保住它，否则稍后的
+    // sweep_step 会释放——返回给调用方的指针立即悬垂。非清扫阶段为 no-op。
+    if (vm.gc.heap)
+        vm.gc.heap->revive_in_sweep(reinterpret_cast<GCObject *>(s));
 }
 
-void gc_revive_interned_str(VM& vm, Str* s) {
-  // 增量清扫窗口：驻留串可能已在待扫链上（本轮死候选）。标黑保住它，否则稍后的
-  // sweep_step 会释放——返回给调用方的指针立即悬垂。非清扫阶段为 no-op。
-  if (vm.gc.heap) vm.gc.heap->revive_in_sweep(reinterpret_cast<GCObject*>(s));
-}
-
-void gc_barrier_slow(VM& vm, GCObject* holder, GCObject* child) {
-  if (!vm.gc.heap) return;
-  if (child) vm.gc.heap->write_barrier_value(holder, v_ptrv(child));
-  else vm.gc.heap->write_barrier_holder(holder);
+void gc_barrier_slow(VM &vm, GCObject *holder, GCObject *child) {
+    if (!vm.gc.heap)
+        return;
+    if (child)
+        vm.gc.heap->write_barrier_value(holder, v_ptrv(child));
+    else
+        vm.gc.heap->write_barrier_holder(holder);
 }
 
 // v5 插件 barrier 槽：插件把脚本值写入 self 后调用。增量 major 标记期把新值置灰；
 // 清扫期已过标记阶段，置灰既不会被传播又会跨轮残留旧灰（审计-16 C1），故仅标记期生效。
-void gc_barrier_value(VM& vm, Value v) {
-  if (!v_is_ptr(v) || !vm.gc.heap) return;
-  const mm::Heap::Phase p = vm.gc.heap->phase();
-  if (p == mm::Heap::Phase::MajorPropagate || p == mm::Heap::Phase::MajorAtomic)
-    vm.gc.heap->mark_object(v_ptr(v));
+void gc_barrier_value(VM &vm, Value v) {
+    if (!v_is_ptr(v) || !vm.gc.heap)
+        return;
+    const mm::Heap::Phase p = vm.gc.heap->phase();
+    if (p == mm::Heap::Phase::MajorPropagate || p == mm::Heap::Phase::MajorAtomic)
+        vm.gc.heap->mark_object(v_ptr(v));
 }
 
-void gc_note_instance_finalizable(VM& vm, GCObject* o) {
-  if (!o || o->tt != T_INSTANCE) return;
-  // del_str 未就绪时不得调用 pyl_type_has_finalizer：它会把 TF_HAS_DEL=0 按当前
-  // type_dict_epoch 缓存住，之后即使 __del__ 可见也返回旧结论。终结资格在 GC 期
-  // 由 HeapHooks::is_finalizable 逐对象重算。
-  if (!vm.gc.del_str) return;
-  Instance* in = reinterpret_cast<Instance*>(o);
-  if (in->type && pyl_type_has_finalizer(vm, in->type)) {
-    o->marked |= GC_FINALIZABLE;
-    if (vm.gc.heap) vm.gc.heap->note_old_finalizable(o);
-  }
+void gc_note_instance_finalizable(VM &vm, GCObject *o) {
+    if (!o || o->tt != T_INSTANCE)
+        return;
+    // del_str 未就绪时不得调用 pyl_type_has_finalizer：它会把 TF_HAS_DEL=0 按当前
+    // type_dict_epoch 缓存住，之后即使 __del__ 可见也返回旧结论。终结资格在 GC 期
+    // 由 HeapHooks::is_finalizable 逐对象重算。
+    if (!vm.gc.del_str)
+        return;
+    Instance *in = reinterpret_cast<Instance *>(o);
+    if (in->type && pyl_type_has_finalizer(vm, in->type)) {
+        o->marked |= GC_FINALIZABLE;
+        if (vm.gc.heap)
+            vm.gc.heap->note_old_finalizable(o);
+    }
 }
 
-void gc_apicheck_value(VM& vm, Value v, const char* where, const void* slot) {
-  (void)slot;
-  if (!v_is_ptr(v)) return;
-  GCObject* o = v_ptr(v);
-  if (!o) {
-    std::fprintf(stderr, "[apicheck] %s: null pointer Value\n", where);
-    std::abort();
-  }
-  if ((reinterpret_cast<uintptr_t>(o) & (alignof(GCObject) - 1)) != 0) {
-    std::fprintf(stderr, "[apicheck] %s: misaligned pointer Value %p\n", where, (void*)o);
-    std::abort();
-  }
-  if (vm.gc.heap && !vm.gc.heap->is_valid_object_pointer(o)) {
-    std::fprintf(stderr, "[apicheck] %s: stale/interior young pointer %p\n", where, (void*)o);
-    std::abort();
-  }
+void gc_apicheck_value(VM &vm, Value v, const char *where, const void *slot) {
+    (void)slot;
+    if (!v_is_ptr(v))
+        return;
+    GCObject *o = v_ptr(v);
+    if (!o) {
+        std::fprintf(stderr, "[apicheck] %s: null pointer Value\n", where);
+        std::abort();
+    }
+    if ((reinterpret_cast<uintptr_t>(o) & (alignof(GCObject) - 1)) != 0) {
+        std::fprintf(stderr, "[apicheck] %s: misaligned pointer Value %p\n", where, (void *)o);
+        std::abort();
+    }
+    if (vm.gc.heap && !vm.gc.heap->is_valid_object_pointer(o)) {
+        std::fprintf(stderr, "[apicheck] %s: stale/interior young pointer %p\n", where, (void *)o);
+        std::abort();
+    }
 }
 
-void gc_apicheck_note_caller(const void*) {}
+void gc_apicheck_note_caller(const void *) {}
 
 // ===========================================================================
 // 配置面（软设置；不能映射的降级为阈值/无操作）
 // ===========================================================================
-bool pyl_gc_set_young(VM& vm, size_t bytes) {
-  GC& g = vm.gc;
-  g.young_target = bytes;
-  if (bytes == 0) {
-    // 0 = 交回内核默认（Immix 初始 8 Block）。
-    if (g.heap) g.heap->set_max_blocks(4096);
-  } else {
-    // Immix 容量不能在线回收已分配 Block：这里只能限制后续增长上限；
-    // 统计以 requested（young_target）作为生效预算暴露。
-    if (g.heap) {
-      uint32_t blocks = (uint32_t)(bytes / 32768u);
-      if (blocks == 0) blocks = 1;
-      if (blocks > 4096u) blocks = 4096u;
-      g.heap->set_max_blocks(blocks);
+bool pyl_gc_set_young(VM &vm, size_t bytes) {
+    GC &g = vm.gc;
+    g.young_target = bytes;
+    if (bytes == 0) {
+        // 0 = 交回内核默认（Immix 初始 8 Block）。
+        if (g.heap)
+            g.heap->set_max_blocks(4096);
+    } else {
+        // Immix 容量不能在线回收已分配 Block：这里只能限制后续增长上限；
+        // 统计以 requested（young_target）作为生效预算暴露。
+        if (g.heap) {
+            uint32_t blocks = (uint32_t)(bytes / 32768u);
+            if (blocks == 0)
+                blocks = 1;
+            if (blocks > 4096u)
+                blocks = 4096u;
+            g.heap->set_max_blocks(blocks);
+        }
     }
-  }
-  g.resize_status = GCRS_APPLIED;
-  g.resize_reason = bytes ? GCRR_MANUAL : GCRR_OFF;
-  ++g.resize_count;
-  gc_update_thresholds(vm);
-  return true;
+    g.resize_status = GCRS_APPLIED;
+    g.resize_reason = bytes ? GCRR_MANUAL : GCRR_OFF;
+    ++g.resize_count;
+    gc_update_thresholds(vm);
+    return true;
 }
 
-size_t pyl_gc_get_young(const VM& vm) {
-  // requested 优先（软配置口径：请求值原样回读；实际 Immix 容量见 stats young_cap_effective）。
-  if (vm.gc.young_target) return vm.gc.young_target;
-  return vm.gc.heap ? vm.gc.heap->stats().young_capacity : 0;
+size_t pyl_gc_get_young(const VM &vm) {
+    // requested 优先（软配置口径：请求值原样回读；实际 Immix 容量见 stats young_cap_effective）。
+    if (vm.gc.young_target)
+        return vm.gc.young_target;
+    return vm.gc.heap ? vm.gc.heap->stats().young_capacity : 0;
 }
 
-void pyl_gc_set_young_fill(VM& vm, uint32_t pct) {
-  vm.gc.young_fill_pct = pct ? pct : 90;
-  gc_update_thresholds(vm);
+void pyl_gc_set_young_fill(VM &vm, uint32_t pct) {
+    vm.gc.young_fill_pct = pct ? pct : 90;
+    gc_update_thresholds(vm);
 }
 
-void pyl_gc_set_minor_pct(VM& vm, uint32_t pct) {
-  vm.gc.minor_frac_pct = pct ? pct : 100;
-  gc_update_thresholds(vm);
+void pyl_gc_set_minor_pct(VM &vm, uint32_t pct) {
+    vm.gc.minor_frac_pct = pct ? pct : 100;
+    gc_update_thresholds(vm);
 }
 
-void pyl_gc_set_stepmul_pct(VM& vm, uint32_t pct) {
-  vm.gc.stepmul_pct = pct ? pct : 100;
+void pyl_gc_set_stepmul_pct(VM &vm, uint32_t pct) { vm.gc.stepmul_pct = pct ? pct : 100; }
+
+void pyl_gc_set_old_limit(VM &vm, size_t bytes) {
+    vm.gc.old_limit_bytes = bytes;
+    vm.gc.old_limit_armed = 1;
 }
 
-void pyl_gc_set_old_limit(VM& vm, size_t bytes) {
-  vm.gc.old_limit_bytes = bytes;
-  vm.gc.old_limit_armed = 1;
+void pyl_gc_set_major_policy(VM &vm, uint32_t growth_pct, uint32_t min_minors, size_t min_bytes) {
+    vm.gc.major_growth_pct = growth_pct ? growth_pct : 200;
+    vm.gc.major_min_minors = min_minors;
+    vm.gc.major_min_bytes = min_bytes;
+    gc_update_major_trigger(vm.gc);
 }
 
-void pyl_gc_set_major_policy(VM& vm, uint32_t growth_pct, uint32_t min_minors,
-                             size_t min_bytes) {
-  vm.gc.major_growth_pct = growth_pct ? growth_pct : 200;
-  vm.gc.major_min_minors = min_minors;
-  vm.gc.major_min_bytes = min_bytes;
-  gc_update_major_trigger(vm.gc);
-}
-
-void pyl_gc_get_major_policy(const VM& vm, uint32_t* growth_pct, uint32_t* min_minors,
-                             size_t* min_bytes) {
-  if (growth_pct) *growth_pct = vm.gc.major_growth_pct;
-  if (min_minors) *min_minors = vm.gc.major_min_minors;
-  if (min_bytes) *min_bytes = vm.gc.major_min_bytes;
+void pyl_gc_get_major_policy(const VM &vm, uint32_t *growth_pct, uint32_t *min_minors, size_t *min_bytes) {
+    if (growth_pct)
+        *growth_pct = vm.gc.major_growth_pct;
+    if (min_minors)
+        *min_minors = vm.gc.major_min_minors;
+    if (min_bytes)
+        *min_bytes = vm.gc.major_min_bytes;
 }
 
 // 自动调参已退役（mm::Heap 固定 Immix 语义）；保留占位：写入原样读回，不改变回收行为。
-void pyl_gc_set_young_auto(VM& vm, bool on) { vm.gc.young_auto = on ? 1 : 0; }
+void pyl_gc_set_young_auto(VM &vm, bool on) { vm.gc.young_auto = on ? 1 : 0; }
 
 // 显式 safepoint / pyl_gc_poll 的入口在 pyl.h 内联（gc_due 门控）；此处只保留 native 轮询语义。
-void pyl_gc_poll(VM& vm) {
-  gc_assert_allowed(vm, "pyl_gc_poll");
-  gc_safepoint(vm);
+void pyl_gc_poll(VM &vm) {
+    gc_assert_allowed(vm, "pyl_gc_poll");
+    gc_safepoint(vm);
 }
 
-void* pyl_realloc_checked(VM& vm, void* p, size_t oldsz, size_t newsz) {
-  void* q = vm.alloc_fn(vm.alloc_ud, p, oldsz, newsz);
-  if (!q) {
-    vm.gc.oom_pending = 1;  // 下一个安全点补一次全量回收
-    pyl_throw_oom(vm, newsz);
-  }
-  return q;
+void *pyl_realloc_checked(VM &vm, void *p, size_t oldsz, size_t newsz) {
+    void *q = vm.alloc_fn(vm.alloc_ud, p, oldsz, newsz);
+    if (!q) {
+        vm.gc.oom_pending = 1; // 下一个安全点补一次全量回收
+        pyl_throw_oom(vm, newsz);
+    }
+    return q;
 }
 
 // ---- 关键区禁 GC ----
 // user_pause 为嵌套计数：内层 enable 不结束外层的禁用区。
-void pyl_gc_disable(VM& vm) { if (vm.gc.user_pause != 0xFF) vm.gc.user_pause++; }
-void pyl_gc_enable(VM& vm) { if (vm.gc.user_pause) vm.gc.user_pause--; }
-bool pyl_gc_is_disabled(const VM& vm) { return vm.gc.user_pause != 0; }
+void pyl_gc_disable(VM &vm) {
+    if (vm.gc.user_pause != 0xFF)
+        vm.gc.user_pause++;
+}
+void pyl_gc_enable(VM &vm) {
+    if (vm.gc.user_pause)
+        vm.gc.user_pause--;
+}
+bool pyl_gc_is_disabled(const VM &vm) { return vm.gc.user_pause != 0; }
 
 // vm_create 调用：构造 Heap、注册类型、装 hooks。
-void gc_heap_create(VM& vm, size_t immix_chunk_bytes) {
-  mm::HeapConfig cfg;
-  cfg.chunk_bytes = immix_chunk_bytes;
-  // 引擎契约：精确根 + LocalPin/Root<Value>/RootScope；不做 C 栈保守扫描
-  //（旧内核的保守扫描只作兜底，且会把陈旧裸指针钉成活口，weakref/__del__ 被延迟）。
-  cfg.conservative_stack = false;
-  // 自定义分配器/池关闭/故障注入（pool_off）：契约要求每次对象分配都经 alloc_fn，
-  // 此时关闭年轻代（Immix 预分配块会绕过分配器 → 故障注入/OOM 用例失真）。
-  cfg.disable_young = vm.gc.pool_off != 0;
-  // 引擎契约：Value 局部必须显式挂根；解包陈旧 Value 会钉住死对象（674 回归）。
-  cfg.conservative_unpack_values = false;
-  mm::Allocator alloc;
-  alloc.fn = vm.alloc_fn;
-  alloc.ud = vm.alloc_ud;
-  vm.gc.heap = new mm::Heap(alloc, cfg);
-  gc_register_heap_types(vm);
-  gc_install_hooks(vm);
-  // __del__ 预解析必须在用户代码之前完成：OOM 失败窗内的回收入口不得再分配。
-  vm.gc.del_str = pyl_str_c(vm, "__del__");
-  gc_update_thresholds(vm);
+void gc_heap_create(VM &vm, size_t immix_chunk_bytes) {
+    mm::HeapConfig cfg;
+    cfg.chunk_bytes = immix_chunk_bytes;
+    // 引擎契约：精确根 + LocalPin/Root<Value>/RootScope；不做 C 栈保守扫描
+    // （旧内核的保守扫描只作兜底，且会把陈旧裸指针钉成活口，weakref/__del__ 被延迟）。
+    cfg.conservative_stack = false;
+    // 自定义分配器/池关闭/故障注入（pool_off）：契约要求每次对象分配都经 alloc_fn，
+    // 此时关闭年轻代（Immix 预分配块会绕过分配器 → 故障注入/OOM 用例失真）。
+    cfg.disable_young = vm.gc.pool_off != 0;
+    // 引擎契约：Value 局部必须显式挂根；解包陈旧 Value 会钉住死对象（674 回归）。
+    cfg.conservative_unpack_values = false;
+    mm::Allocator alloc;
+    alloc.fn = vm.alloc_fn;
+    alloc.ud = vm.alloc_ud;
+    vm.gc.heap = new mm::Heap(alloc, cfg);
+    gc_register_heap_types(vm);
+    gc_install_hooks(vm);
+    // __del__ 预解析必须在用户代码之前完成：OOM 失败窗内的回收入口不得再分配。
+    vm.gc.del_str = pyl_str_c(vm, "__del__");
+    gc_update_thresholds(vm);
 }
 
-void gc_heap_destroy(VM& vm) {
-  if (!vm.gc.heap) return;
-  vm.gc.heap->destroy_all();
-  delete vm.gc.heap;
-  vm.gc.heap = nullptr;
+void gc_heap_destroy(VM &vm) {
+    if (!vm.gc.heap)
+        return;
+    vm.gc.heap->destroy_all();
+    delete vm.gc.heap;
+    vm.gc.heap = nullptr;
 }
 
-}  // namespace pyl
+} // namespace pyl

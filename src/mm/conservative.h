@@ -30,17 +30,17 @@ namespace pyl::mm {
 class Heap;
 
 struct StackRange {
-  void* lo = nullptr;
-  void* hi = nullptr;
+    void *lo = nullptr;
+    void *hi = nullptr;
 };
 
 // 当前线程栈的低/高地址（高地址为栈底方向）。
 [[nodiscard]] StackRange current_thread_stack_range() noexcept;
 
 // 扫描 [lo, hi) 并 Pin 命中的年轻代对象。
-void conservative_pin_range(Heap& heap, void* lo, void* hi) noexcept;
+void conservative_pin_range(Heap &heap, void *lo, void *hi) noexcept;
 
 // 扫描当前线程 C 栈 + 寄存器。
-void conservative_pin_current_stack(Heap& heap) noexcept;
+void conservative_pin_current_stack(Heap &heap) noexcept;
 
-}  // namespace pyl::mm
+} // namespace pyl::mm

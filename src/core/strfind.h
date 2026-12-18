@@ -16,427 +16,455 @@ inline constexpr int FAST_RSEARCH = 2;
 // ---- 单字符特化（CPython find_char / rfind_char / count_char） ----
 
 // find_char：单字符正向。
-inline int64_t find_char(const char* s, int64_t n, char ch) {
-  constexpr int64_t MEMCHR_CUT_OFF = 40;
-  if (n > MEMCHR_CUT_OFF && ch != '\0') {
-    const void* p = memchr(s, (uint8_t)ch, (size_t)n);
-    if (p) return (const char*)p - s;
+inline int64_t find_char(const char *s, int64_t n, char ch) {
+    constexpr int64_t MEMCHR_CUT_OFF = 40;
+    if (n > MEMCHR_CUT_OFF && ch != '\0') {
+        const void *p = memchr(s, (uint8_t)ch, (size_t)n);
+        if (p)
+            return (const char *)p - s;
+        return -1;
+    }
+    for (int64_t i = 0; i < n; i++)
+        if (s[i] == ch)
+            return i;
     return -1;
-  }
-  for (int64_t i = 0; i < n; i++)
-    if (s[i] == ch) return i;
-  return -1;
 }
 
 // rfind_char：单字符反向。Windows CRT 无 memrchr，按 CPython 无 HAVE_MEMRCHR的尾循环形态直译。
-inline int64_t rfind_char(const char* s, int64_t n, char ch) {
-  for (int64_t i = n - 1; i >= 0; i--)
-    if (s[i] == ch) return i;
-  return -1;
+inline int64_t rfind_char(const char *s, int64_t n, char ch) {
+    for (int64_t i = n - 1; i >= 0; i--)
+        if (s[i] == ch)
+            return i;
+    return -1;
 }
 
-inline int64_t count_char(const char* s, int64_t n, char p0, int64_t maxcount) {
-  int64_t count = 0;
-  for (int64_t i = 0; i < n; i++) {
-    if (s[i] == p0) {
-      count++;
-      if (count == maxcount) return maxcount;
+inline int64_t count_char(const char *s, int64_t n, char p0, int64_t maxcount) {
+    int64_t count = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (s[i] == p0) {
+            count++;
+            if (count == maxcount)
+                return maxcount;
+        }
     }
-  }
-  return count;
+    return count;
 }
 
 // 无上限特化：循环体无早出口，编译器可向量化（CPython 同型拆分动机）。
-inline int64_t count_char_no_maxcount(const char* s, int64_t n, char p0) {
-  int64_t count = 0;
-  for (int64_t i = 0; i < n; i++)
-    if (s[i] == p0) count++;
-  return count;
+inline int64_t count_char_no_maxcount(const char *s, int64_t n, char p0) {
+    int64_t count = 0;
+    for (int64_t i = 0; i < n; i++)
+        if (s[i] == p0)
+            count++;
+    return count;
 }
 
 // ---- 布隆筛（CPython STRINGLIB_BLOOM_*；位与只看低 6 位，符号不进语义） ----
 
 inline constexpr int BLOOM_WIDTH = 64;
-inline uint64_t bloom_add(uint64_t mask, char ch) {
-  return mask | (1ull << ((uint8_t)ch & (BLOOM_WIDTH - 1)));
-}
-inline bool bloom_test(uint64_t mask, char ch) {
-  return mask & (1ull << ((uint8_t)ch & (BLOOM_WIDTH - 1)));
-}
+inline uint64_t bloom_add(uint64_t mask, char ch) { return mask | (1ull << ((uint8_t)ch & (BLOOM_WIDTH - 1))); }
+inline bool bloom_test(uint64_t mask, char ch) { return mask & (1ull << ((uint8_t)ch & (BLOOM_WIDTH - 1))); }
 
 // ---- Two-Way（Crochemore-Perrin）：词法因子分解 + 周期记忆化窗口 ----
 
 // lex_search（CPython _lex_search）：字典序最大后缀搜索，兼得右半周期。
-inline int64_t lex_search(const char* needle, int64_t len_needle,
-                          int64_t* return_period, int invert_alphabet) {
-  int64_t max_suffix = 0;
-  int64_t candidate = 1;
-  int64_t k = 0;
-  int64_t period = 1;  // 右半周期
+inline int64_t lex_search(const char *needle, int64_t len_needle, int64_t *return_period, int invert_alphabet) {
+    int64_t max_suffix = 0;
+    int64_t candidate = 1;
+    int64_t k = 0;
+    int64_t period = 1; // 右半周期
 
-  while (candidate + k < len_needle) {
-    char a = needle[candidate + k];
-    char b = needle[max_suffix + k];
-    // candidate 后缀是否优于 max_suffix
-    if (invert_alphabet ? (b < a) : (a < b)) {
-      // 落后于 max_suffix：candidate 起 k+1 个字符非递增，不可能开出最大后缀
-      candidate += k + 1;
-      k = 0;
-      // 自 max_suffix 以来扫过的长度内不存在更小周期
-      period = candidate - max_suffix;
-    } else if (a == b) {
-      if (k + 1 != period) {
-        k++;  // 相等段继续扫
-      } else {
-        candidate += period;  // 匹满一整个周期，从下一周期起比
-        k = 0;
-      }
-    } else {
-      max_suffix = candidate;  // 优于 max_suffix，取而代之
-      candidate++;
-      k = 0;
-      period = 1;
+    while (candidate + k < len_needle) {
+        char a = needle[candidate + k];
+        char b = needle[max_suffix + k];
+        // candidate 后缀是否优于 max_suffix
+        if (invert_alphabet ? (b < a) : (a < b)) {
+            // 落后于 max_suffix：candidate 起 k+1 个字符非递增，不可能开出最大后缀
+            candidate += k + 1;
+            k = 0;
+            // 自 max_suffix 以来扫过的长度内不存在更小周期
+            period = candidate - max_suffix;
+        } else if (a == b) {
+            if (k + 1 != period) {
+                k++; // 相等段继续扫
+            } else {
+                candidate += period; // 匹满一整个周期，从下一周期起比
+                k = 0;
+            }
+        } else {
+            max_suffix = candidate; // 优于 max_suffix，取而代之
+            candidate++;
+            k = 0;
+            period = 1;
+        }
     }
-  }
-  *return_period = period;
-  return max_suffix;
+    *return_period = period;
+    return max_suffix;
 }
 
 // factorize（CPython _factorize）
-inline int64_t factorize(const char* needle, int64_t len_needle,
-                         int64_t* return_period) {
-  int64_t cut1, period1, cut2, period2, cut, period;
-  cut1 = lex_search(needle, len_needle, &period1, 0);
-  cut2 = lex_search(needle, len_needle, &period2, 1);
-  if (cut1 > cut2) {  // 取更靠后的切割
-    period = period1;
-    cut = cut1;
-  } else {
-    period = period2;
-    cut = cut2;
-  }
-  *return_period = period;
-  return cut;
+inline int64_t factorize(const char *needle, int64_t len_needle, int64_t *return_period) {
+    int64_t cut1, period1, cut2, period2, cut, period;
+    cut1 = lex_search(needle, len_needle, &period1, 0);
+    cut2 = lex_search(needle, len_needle, &period2, 1);
+    if (cut1 > cut2) { // 取更靠后的切割
+        period = period1;
+        cut = cut1;
+    } else {
+        period = period2;
+        cut = cut2;
+    }
+    *return_period = period;
+    return cut;
 }
 
 // 压缩 Boyer-Moore 坏字符表（CPython SHIFT_TYPE/MAX_SHIFT/TABLE_*）
 using shift_t = uint8_t;
 inline constexpr int64_t SHIFT_MAX = UINT8_MAX;
 inline constexpr unsigned TABLE_SIZE_BITS = 6;
-inline constexpr unsigned TABLE_SIZE = 1u << TABLE_SIZE_BITS;  // 64
+inline constexpr unsigned TABLE_SIZE = 1u << TABLE_SIZE_BITS; // 64
 inline constexpr uint8_t TABLE_MASK = TABLE_SIZE - 1;         // 63
 
-struct prework {  // CPython STRINGLIB(prework)
-  const char* needle;
-  int64_t len_needle;
-  int64_t cut;
-  int64_t period;
-  int64_t gap;
-  int is_periodic;
-  shift_t table[TABLE_SIZE];
+struct prework { // CPython STRINGLIB(prework)
+    const char *needle;
+    int64_t len_needle;
+    int64_t cut;
+    int64_t period;
+    int64_t gap;
+    int is_periodic;
+    shift_t table[TABLE_SIZE];
 };
 
-inline void preprocess(const char* needle, int64_t len_needle, prework* p) {
-  p->needle = needle;
-  p->len_needle = len_needle;
-  p->cut = factorize(needle, len_needle, &(p->period));
-  // 不变式（CPython assert）：period + cut <= len_needle
-  p->is_periodic = (0 == memcmp(needle, needle + p->period, (size_t)p->cut));
-  if (!p->is_periodic) {
-    // 周期下界
-    int64_t a = p->cut > len_needle - p->cut ? p->cut : len_needle - p->cut;
-    p->period = a + 1;
-  }
-  // 末字符与前一等价字符（mod TABLE_SIZE）的间距
-  p->gap = len_needle;
-  uint8_t last = (uint8_t)needle[len_needle - 1] & TABLE_MASK;
-  for (int64_t i = len_needle - 2; i >= 0; i--) {
-    uint8_t x = (uint8_t)needle[i] & TABLE_MASK;
-    if (x == last) {
-      p->gap = len_needle - 1 - i;
-      break;
+inline void preprocess(const char *needle, int64_t len_needle, prework *p) {
+    p->needle = needle;
+    p->len_needle = len_needle;
+    p->cut = factorize(needle, len_needle, &(p->period));
+    // 不变式（CPython assert）：period + cut <= len_needle
+    p->is_periodic = (0 == memcmp(needle, needle + p->period, (size_t)p->cut));
+    if (!p->is_periodic) {
+        // 周期下界
+        int64_t a = p->cut > len_needle - p->cut ? p->cut : len_needle - p->cut;
+        p->period = a + 1;
     }
-  }
-  // 压缩 Boyer-Moore 坏字符表：未出现字符跳 min(m,255)，窗口内出现者跳到末位
-  int64_t not_found_shift = len_needle < SHIFT_MAX ? len_needle : SHIFT_MAX;
-  for (int64_t i = 0; i < (int64_t)TABLE_SIZE; i++)
-    p->table[i] = (shift_t)not_found_shift;
-  for (int64_t i = len_needle - not_found_shift; i < len_needle; i++)
-    p->table[(uint8_t)needle[i] & TABLE_MASK] = (shift_t)(len_needle - 1 - i);
+    // 末字符与前一等价字符（mod TABLE_SIZE）的间距
+    p->gap = len_needle;
+    uint8_t last = (uint8_t)needle[len_needle - 1] & TABLE_MASK;
+    for (int64_t i = len_needle - 2; i >= 0; i--) {
+        uint8_t x = (uint8_t)needle[i] & TABLE_MASK;
+        if (x == last) {
+            p->gap = len_needle - 1 - i;
+            break;
+        }
+    }
+    // 压缩 Boyer-Moore 坏字符表：未出现字符跳 min(m,255)，窗口内出现者跳到末位
+    int64_t not_found_shift = len_needle < SHIFT_MAX ? len_needle : SHIFT_MAX;
+    for (int64_t i = 0; i < (int64_t)TABLE_SIZE; i++)
+        p->table[i] = (shift_t)not_found_shift;
+    for (int64_t i = len_needle - not_found_shift; i < len_needle; i++)
+        p->table[(uint8_t)needle[i] & TABLE_MASK] = (shift_t)(len_needle - 1 - i);
 }
 
 // two_way（CPython _two_way）：主匹配机。
-inline int64_t two_way(const char* haystack, int64_t len_haystack, prework* p) {
-  const int64_t len_needle = p->len_needle;
-  const int64_t cut = p->cut;
-  int64_t period = p->period;
-  const char* const needle = p->needle;
-  const char* window_last = haystack + len_needle - 1;
-  const char* const haystack_end = haystack + len_haystack;
-  shift_t* table = p->table;
-  const char* window = nullptr;  // 两分支先赋值后使用（CPython 原样声明；按 §8 补初始化）
+inline int64_t two_way(const char *haystack, int64_t len_haystack, prework *p) {
+    const int64_t len_needle = p->len_needle;
+    const int64_t cut = p->cut;
+    int64_t period = p->period;
+    const char *const needle = p->needle;
+    const char *window_last = haystack + len_needle - 1;
+    const char *const haystack_end = haystack + len_haystack;
+    shift_t *table = p->table;
+    const char *window = nullptr; // 两分支先赋值后使用（CPython 原样声明；按 §8 补初始化）
 
-  int64_t gap = p->gap;
-  int64_t gap_jump_end = cut + gap < len_needle ? cut + gap : len_needle;
-  if (p->is_periodic) {
-    int64_t memory = 0;
-  periodicwindowloop:
-    while (window_last < haystack_end) {
-      // 不变式：memory == 0
-      for (;;) {
-        int64_t shift = table[(uint8_t)(*window_last) & TABLE_MASK];
-        window_last += shift;
-        if (shift == 0) break;
-        if (window_last >= haystack_end) return -1;
-      }
-    no_shift:
-      window = window_last - len_needle + 1;
-      // 不变式：window 末字符与 needle 末字符在 TABLE_MASK 下相等
-      int64_t i = cut > memory ? cut : memory;
-      for (; i < len_needle; i++) {
-        if (needle[i] != window[i]) {
-          if (i < gap_jump_end) {
-            // 右半早失配：跳 gap（不变式 gap >= i-cut+1）
-            window_last += gap;
-          } else {
-            // 右半晚失配：跳 i-cut+1（>gap）
-            window_last += i - cut + 1;
-          }
-          memory = 0;
-          goto periodicwindowloop;
+    int64_t gap = p->gap;
+    int64_t gap_jump_end = cut + gap < len_needle ? cut + gap : len_needle;
+    if (p->is_periodic) {
+        int64_t memory = 0;
+    periodicwindowloop:
+        while (window_last < haystack_end) {
+            // 不变式：memory == 0
+            for (;;) {
+                int64_t shift = table[(uint8_t)(*window_last) & TABLE_MASK];
+                window_last += shift;
+                if (shift == 0)
+                    break;
+                if (window_last >= haystack_end)
+                    return -1;
+            }
+        no_shift:
+            window = window_last - len_needle + 1;
+            // 不变式：window 末字符与 needle 末字符在 TABLE_MASK 下相等
+            int64_t i = cut > memory ? cut : memory;
+            for (; i < len_needle; i++) {
+                if (needle[i] != window[i]) {
+                    if (i < gap_jump_end) {
+                        // 右半早失配：跳 gap（不变式 gap >= i-cut+1）
+                        window_last += gap;
+                    } else {
+                        // 右半晚失配：跳 i-cut+1（>gap）
+                        window_last += i - cut + 1;
+                    }
+                    memory = 0;
+                    goto periodicwindowloop;
+                }
+            }
+            for (i = memory; i < cut; i++) {
+                if (needle[i] != window[i]) {
+                    // 左半失配：跳 period，记忆已核实的右对齐长度
+                    window_last += period;
+                    memory = len_needle - period;
+                    if (window_last >= haystack_end)
+                        return -1;
+                    int64_t shift = table[(uint8_t)(*window_last) & TABLE_MASK];
+                    if (shift) {
+                        // 失配点在 i 下一起点右侧，至少可跳到首字符失配的当量距离
+                        int64_t mem_jump = (cut > memory ? cut : memory) - cut + 1;
+                        memory = 0;
+                        int64_t jump = shift > mem_jump ? shift : mem_jump;
+                        window_last += jump;
+                        goto periodicwindowloop;
+                    }
+                    goto no_shift;
+                }
+            }
+            return window - haystack; // 命中
         }
-      }
-      for (i = memory; i < cut; i++) {
-        if (needle[i] != window[i]) {
-          // 左半失配：跳 period，记忆已核实的右对齐长度
-          window_last += period;
-          memory = len_needle - period;
-          if (window_last >= haystack_end) return -1;
-          int64_t shift = table[(uint8_t)(*window_last) & TABLE_MASK];
-          if (shift) {
-            // 失配点在 i 下一起点右侧，至少可跳到首字符失配的当量距离
-            int64_t mem_jump = (cut > memory ? cut : memory) - cut + 1;
-            memory = 0;
-            int64_t jump = shift > mem_jump ? shift : mem_jump;
-            window_last += jump;
-            goto periodicwindowloop;
-          }
-          goto no_shift;
+    } else {
+        period = gap > period ? gap : period;
+    windowloop:
+        while (window_last < haystack_end) {
+            for (;;) {
+                int64_t shift = table[(uint8_t)(*window_last) & TABLE_MASK];
+                window_last += shift;
+                if (shift == 0)
+                    break;
+                if (window_last >= haystack_end)
+                    return -1;
+            }
+            window = window_last - len_needle + 1;
+            // 不变式：window 末字符与 needle 末字符在 TABLE_MASK 下相等
+            int64_t i = cut;
+            for (; i < len_needle; i++) {
+                if (needle[i] != window[i]) {
+                    if (i < gap_jump_end) {
+                        window_last += gap; // 右半早失配：跳 gap
+                    } else {
+                        window_last += i - cut + 1; // 右半晚失配
+                    }
+                    goto windowloop;
+                }
+            }
+            for (int64_t i = 0; i < cut; i++) {
+                if (needle[i] != window[i]) {
+                    window_last += period; // 左半失配
+                    goto windowloop;
+                }
+            }
+            return window - haystack; // 命中
         }
-      }
-      return window - haystack;  // 命中
     }
-  } else {
-    period = gap > period ? gap : period;
-  windowloop:
-    while (window_last < haystack_end) {
-      for (;;) {
-        int64_t shift = table[(uint8_t)(*window_last) & TABLE_MASK];
-        window_last += shift;
-        if (shift == 0) break;
-        if (window_last >= haystack_end) return -1;
-      }
-      window = window_last - len_needle + 1;
-      // 不变式：window 末字符与 needle 末字符在 TABLE_MASK 下相等
-      int64_t i = cut;
-      for (; i < len_needle; i++) {
-        if (needle[i] != window[i]) {
-          if (i < gap_jump_end) {
-            window_last += gap;  // 右半早失配：跳 gap
-          } else {
-            window_last += i - cut + 1;  // 右半晚失配
-          }
-          goto windowloop;
-        }
-      }
-      for (int64_t i = 0; i < cut; i++) {
-        if (needle[i] != window[i]) {
-          window_last += period;  // 左半失配
-          goto windowloop;
-        }
-      }
-      return window - haystack;  // 命中
-    }
-  }
-  return -1;
+    return -1;
 }
 
-inline int64_t two_way_find(const char* haystack, int64_t len_haystack,
-                            const char* needle, int64_t len_needle) {
-  prework p;
-  preprocess(needle, len_needle, &p);
-  return two_way(haystack, len_haystack, &p);
+inline int64_t two_way_find(const char *haystack, int64_t len_haystack, const char *needle, int64_t len_needle) {
+    prework p;
+    preprocess(needle, len_needle, &p);
+    return two_way(haystack, len_haystack, &p);
 }
 
-inline int64_t two_way_count(const char* haystack, int64_t len_haystack,
-                             const char* needle, int64_t len_needle,
+inline int64_t two_way_count(const char *haystack, int64_t len_haystack, const char *needle, int64_t len_needle,
                              int64_t maxcount) {
-  prework p;
-  preprocess(needle, len_needle, &p);
-  int64_t index = 0, count = 0;
-  while (1) {
-    int64_t result = two_way(haystack + index, len_haystack - index, &p);
-    if (result == -1) return count;
-    count++;
-    if (count == maxcount) return maxcount;
-    index += result + len_needle;  // 非重叠推进
-  }
+    prework p;
+    preprocess(needle, len_needle, &p);
+    int64_t index = 0, count = 0;
+    while (1) {
+        int64_t result = two_way(haystack + index, len_haystack - index, &p);
+        if (result == -1)
+            return count;
+        count++;
+        if (count == maxcount)
+            return maxcount;
+        index += result + len_needle; // 非重叠推进
+    }
 }
 
 // ---- BMH/布隆主循环（CPython default_find / adaptive_find / default_rfind） ----
 
-inline int64_t default_find(const char* s, int64_t n, const char* p, int64_t m,
-                            int64_t maxcount, int mode) {
-  const int64_t w = n - m;
-  int64_t mlast = m - 1, count = 0;
-  int64_t gap = mlast;
-  const char last = p[mlast];
-  const char* const ss = &s[mlast];
+inline int64_t default_find(const char *s, int64_t n, const char *p, int64_t m, int64_t maxcount, int mode) {
+    const int64_t w = n - m;
+    int64_t mlast = m - 1, count = 0;
+    int64_t gap = mlast;
+    const char last = p[mlast];
+    const char *const ss = &s[mlast];
 
-  uint64_t mask = 0;
-  for (int64_t i = 0; i < mlast; i++) {
-    mask = bloom_add(mask, p[i]);
-    if (p[i] == last) gap = mlast - i - 1;
-  }
-  mask = bloom_add(mask, last);
-
-  for (int64_t i = 0; i <= w; i++) {
-    if (ss[i] == last) {
-      // 候选：末字符对齐后逐位核前缀
-      int64_t j;
-      for (j = 0; j < mlast; j++) {
-        if (s[i + j] != p[j]) break;
-      }
-      if (j == mlast) {
-        // 命中
-        if (mode != FAST_COUNT) return i;
-        count++;
-        if (count == maxcount) return maxcount;
-        i = i + mlast;  // 非重叠跳过整针（for 自增再 +1）
-        continue;
-      }
-      // 失配：下一字符不在针内则整针跳，否则跳 gap
-      if (i + 1 <= w && !bloom_test(mask, ss[i + 1])) i = i + m;
-      else i = i + gap;
-    } else {
-      // 跳：下一字符不在针内则整针跳
-      if (i + 1 <= w && !bloom_test(mask, ss[i + 1])) i = i + m;
+    uint64_t mask = 0;
+    for (int64_t i = 0; i < mlast; i++) {
+        mask = bloom_add(mask, p[i]);
+        if (p[i] == last)
+            gap = mlast - i - 1;
     }
-  }
-  return mode == FAST_COUNT ? count : -1;
-}
+    mask = bloom_add(mask, last);
 
-inline int64_t adaptive_find(const char* s, int64_t n, const char* p, int64_t m,
-                             int64_t maxcount, int mode) {
-  const int64_t w = n - m;
-  int64_t mlast = m - 1, count = 0;
-  int64_t gap = mlast;
-  int64_t hits = 0, res;
-  const char last = p[mlast];
-  const char* const ss = &s[mlast];
-
-  uint64_t mask = 0;
-  for (int64_t i = 0; i < mlast; i++) {
-    mask = bloom_add(mask, p[i]);
-    if (p[i] == last) gap = mlast - i - 1;
-  }
-  mask = bloom_add(mask, last);
-
-  for (int64_t i = 0; i <= w; i++) {
-    if (ss[i] == last) {
-      int64_t j;
-      for (j = 0; j < mlast; j++) {
-        if (s[i + j] != p[j]) break;
-      }
-      if (j == mlast) {
-        if (mode != FAST_COUNT) return i;
-        count++;
-        if (count == maxcount) return maxcount;
-        i = i + mlast;
-        continue;
-      }
-      // 部分命中累计：匹配字符数超 m/4 且余量 >2000 时，预测 two_way 的O(m) 预处理成本可回收，中途切换（保证最坏线性）
-      hits += j + 1;
-      if (hits > m / 4 && w - i > 2000) {
-        if (mode == FAST_SEARCH) {
-          res = two_way_find(s + i, n - i, p, m);
-          return res == -1 ? -1 : res + i;
+    for (int64_t i = 0; i <= w; i++) {
+        if (ss[i] == last) {
+            // 候选：末字符对齐后逐位核前缀
+            int64_t j;
+            for (j = 0; j < mlast; j++) {
+                if (s[i + j] != p[j])
+                    break;
+            }
+            if (j == mlast) {
+                // 命中
+                if (mode != FAST_COUNT)
+                    return i;
+                count++;
+                if (count == maxcount)
+                    return maxcount;
+                i = i + mlast; // 非重叠跳过整针（for 自增再 +1）
+                continue;
+            }
+            // 失配：下一字符不在针内则整针跳，否则跳 gap
+            if (i + 1 <= w && !bloom_test(mask, ss[i + 1]))
+                i = i + m;
+            else
+                i = i + gap;
         } else {
-          res = two_way_count(s + i, n - i, p, m, maxcount - count);
-          return res + count;
+            // 跳：下一字符不在针内则整针跳
+            if (i + 1 <= w && !bloom_test(mask, ss[i + 1]))
+                i = i + m;
         }
-      }
-      if (i + 1 <= w && !bloom_test(mask, ss[i + 1])) i = i + m;
-      else i = i + gap;
-    } else {
-      if (i + 1 <= w && !bloom_test(mask, ss[i + 1])) i = i + m;
     }
-  }
-  return mode == FAST_COUNT ? count : -1;
+    return mode == FAST_COUNT ? count : -1;
 }
 
-inline int64_t default_rfind(const char* s, int64_t n, const char* p, int64_t m,
-                             int64_t maxcount, int mode) {
-  (void)maxcount;
-  (void)mode;
-  // 反向压缩 Boyer-Moore delta1 表：以首字符对齐（针首=窗口首），布隆查前一字符
-  uint64_t mask = 0;
-  int64_t i, j, mlast = m - 1, skip = m - 1, w = n - m;
+inline int64_t adaptive_find(const char *s, int64_t n, const char *p, int64_t m, int64_t maxcount, int mode) {
+    const int64_t w = n - m;
+    int64_t mlast = m - 1, count = 0;
+    int64_t gap = mlast;
+    int64_t hits = 0, res;
+    const char last = p[mlast];
+    const char *const ss = &s[mlast];
 
-  // p[0] 在循环外处理；再处理 pattern[:0:-1]
-  mask = bloom_add(mask, p[0]);
-  for (i = mlast; i > 0; i--) {
-    mask = bloom_add(mask, p[i]);
-    if (p[i] == p[0]) skip = i - 1;
-  }
-
-  for (i = w; i >= 0; i--) {
-    if (s[i] == p[0]) {
-      // 候选：从尾部反向核对
-      for (j = mlast; j > 0; j--) {
-        if (s[i + j] != p[j]) break;
-      }
-      if (j == 0) return i;  // 命中（反向首个）
-      // 失配：前一字符不在针内则整针跳，否则跳 skip
-      if (i > 0 && !bloom_test(mask, s[i - 1])) i = i - m;
-      else i = i - skip;
-    } else {
-      if (i > 0 && !bloom_test(mask, s[i - 1])) i = i - m;
+    uint64_t mask = 0;
+    for (int64_t i = 0; i < mlast; i++) {
+        mask = bloom_add(mask, p[i]);
+        if (p[i] == last)
+            gap = mlast - i - 1;
     }
-  }
-  return -1;
+    mask = bloom_add(mask, last);
+
+    for (int64_t i = 0; i <= w; i++) {
+        if (ss[i] == last) {
+            int64_t j;
+            for (j = 0; j < mlast; j++) {
+                if (s[i + j] != p[j])
+                    break;
+            }
+            if (j == mlast) {
+                if (mode != FAST_COUNT)
+                    return i;
+                count++;
+                if (count == maxcount)
+                    return maxcount;
+                i = i + mlast;
+                continue;
+            }
+            // 部分命中累计：匹配字符数超 m/4 且余量 >2000 时，预测 two_way 的O(m)
+            // 预处理成本可回收，中途切换（保证最坏线性）
+            hits += j + 1;
+            if (hits > m / 4 && w - i > 2000) {
+                if (mode == FAST_SEARCH) {
+                    res = two_way_find(s + i, n - i, p, m);
+                    return res == -1 ? -1 : res + i;
+                } else {
+                    res = two_way_count(s + i, n - i, p, m, maxcount - count);
+                    return res + count;
+                }
+            }
+            if (i + 1 <= w && !bloom_test(mask, ss[i + 1]))
+                i = i + m;
+            else
+                i = i + gap;
+        } else {
+            if (i + 1 <= w && !bloom_test(mask, ss[i + 1]))
+                i = i + m;
+        }
+    }
+    return mode == FAST_COUNT ? count : -1;
+}
+
+inline int64_t default_rfind(const char *s, int64_t n, const char *p, int64_t m, int64_t maxcount, int mode) {
+    (void)maxcount;
+    (void)mode;
+    // 反向压缩 Boyer-Moore delta1 表：以首字符对齐（针首=窗口首），布隆查前一字符
+    uint64_t mask = 0;
+    int64_t i, j, mlast = m - 1, skip = m - 1, w = n - m;
+
+    // p[0] 在循环外处理；再处理 pattern[:0:-1]
+    mask = bloom_add(mask, p[0]);
+    for (i = mlast; i > 0; i--) {
+        mask = bloom_add(mask, p[i]);
+        if (p[i] == p[0])
+            skip = i - 1;
+    }
+
+    for (i = w; i >= 0; i--) {
+        if (s[i] == p[0]) {
+            // 候选：从尾部反向核对
+            for (j = mlast; j > 0; j--) {
+                if (s[i + j] != p[j])
+                    break;
+            }
+            if (j == 0)
+                return i; // 命中（反向首个）
+            // 失配：前一字符不在针内则整针跳，否则跳 skip
+            if (i > 0 && !bloom_test(mask, s[i - 1]))
+                i = i - m;
+            else
+                i = i - skip;
+        } else {
+            if (i > 0 && !bloom_test(mask, s[i - 1]))
+                i = i - m;
+        }
+    }
+    return -1;
 }
 
 // ---- 入口（CPython FASTSEARCH 分派逻辑） ----
 
-inline int64_t fastsearch(const char* s, int64_t n, const char* p, int64_t m,
-                          int64_t maxcount, int mode) {
-  if (mode == FAST_COUNT && maxcount == 0) return 0;  // 计数上限 0 → 计数为 0（返回 -1 是"未找到"；审计-11 L3）
-  if (n < m) return -1;
+inline int64_t fastsearch(const char *s, int64_t n, const char *p, int64_t m, int64_t maxcount, int mode) {
+    if (mode == FAST_COUNT && maxcount == 0)
+        return 0; // 计数上限 0 → 计数为 0（返回 -1 是"未找到"；审计-11 L3）
+    if (n < m)
+        return -1;
 
-  if (m <= 1) {
-    if (m <= 0) return -1;  // 空针：调用方先行处理（CPython 同约）
-    if (mode == FAST_SEARCH) return find_char(s, n, p[0]);
-    if (mode == FAST_RSEARCH) return rfind_char(s, n, p[0]);
-    if (maxcount == INT64_MAX) return count_char_no_maxcount(s, n, p[0]);
-    return count_char(s, n, p[0], maxcount);
-  }
-
-  if (mode != FAST_RSEARCH) {
-    if (n < 2500 || (m < 100 && n < 30000) || m < 6) {
-      return default_find(s, n, p, m, maxcount, mode);
-    } else if ((m >> 2) * 3 < (n >> 2)) {
-      // 33% 阈值（防溢出移位形态同 CPython）：针占比足够小时，two_way 的O(m) 预处理成本必然回收
-      if (mode == FAST_SEARCH) return two_way_find(s, n, p, m);
-      return two_way_count(s, n, p, m, maxcount);
+    if (m <= 1) {
+        if (m <= 0)
+            return -1; // 空针：调用方先行处理（CPython 同约）
+        if (mode == FAST_SEARCH)
+            return find_char(s, n, p[0]);
+        if (mode == FAST_RSEARCH)
+            return rfind_char(s, n, p[0]);
+        if (maxcount == INT64_MAX)
+            return count_char_no_maxcount(s, n, p[0]);
+        return count_char(s, n, p[0], maxcount);
     }
-    // 其余大针场景走自适应：BMH 起步，部分命中超限即切 two_way 保最坏线性
-    return adaptive_find(s, n, p, m, maxcount, mode);
-  }
-  return default_rfind(s, n, p, m, maxcount, mode);
+
+    if (mode != FAST_RSEARCH) {
+        if (n < 2500 || (m < 100 && n < 30000) || m < 6) {
+            return default_find(s, n, p, m, maxcount, mode);
+        } else if ((m >> 2) * 3 < (n >> 2)) {
+            // 33% 阈值（防溢出移位形态同 CPython）：针占比足够小时，two_way 的O(m) 预处理成本必然回收
+            if (mode == FAST_SEARCH)
+                return two_way_find(s, n, p, m);
+            return two_way_count(s, n, p, m, maxcount);
+        }
+        // 其余大针场景走自适应：BMH 起步，部分命中超限即切 two_way 保最坏线性
+        return adaptive_find(s, n, p, m, maxcount, mode);
+    }
+    return default_rfind(s, n, p, m, maxcount, mode);
 }
 
-}  // namespace strfind
-}  // namespace pyl
+} // namespace strfind
+} // namespace pyl
 
-#endif  // PYL_STRFIND_H
+#endif // PYL_STRFIND_H

@@ -1,87 +1,93 @@
 #pragma once
 // stdlib_internal.h — src/runtime/stdlib_*.cpp 共享内部声明
 
-#include "../pyl.h"
 #include "../nat_args.h"
+#include "../pyl.h"
+#include <algorithm>
 #include <cmath>
 #include <ctime>
-#include <string>
-#include <vector>
-#include <algorithm>
-#include <mutex>
-#include <system_error>
-#include <unordered_set>
-#include <unordered_map>
 #include <filesystem>
+#include <mutex>
+#include <string>
+#include <system_error>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #ifdef _WIN32
-#include <windows.h>
-#include <io.h>
-#include <fcntl.h>
 #include <direct.h>
-#include <sys/utime.h>
+#include <fcntl.h>
+#include <io.h>
 #include <sys/stat.h>
+#include <sys/utime.h>
+#include <windows.h>
 #else
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utime.h>
-#include <sys/stat.h>
-#include <fcntl.h>
 #define MAX_PATH 4096
 #endif
 
 namespace pyl {
 
-inline Module* stdlib_new_module(VM& vm, const char* name) {
-  return (Module*)v_ptr(native_register_module(vm, name));
+inline Module *stdlib_new_module(VM &vm, const char *name) { return (Module *)v_ptr(native_register_module(vm, name)); }
+inline void stdlib_mod_fn(VM &vm, Module *m, const char *name, NativeFn fn) {
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), name, fn);
 }
-inline void stdlib_mod_fn(VM& vm, Module* m, const char* name, NativeFn fn) {
-  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), name, fn);
+inline void stdlib_mod_num(VM &vm, Module *m, const char *name, double v) {
+    bool as_int = v >= -9.2e18 && v <= 9.2e18 && v == (double)(int64_t)v;
+    Value val = as_int ? pyl_int(vm, (int64_t)v) : v_dblv(v);
+    dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, name), val);
 }
-inline void stdlib_mod_num(VM& vm, Module* m, const char* name, double v) {
-  bool as_int = v >= -9.2e18 && v <= 9.2e18 && v == (double)(int64_t)v;
-  Value val = as_int ? pyl_int(vm, (int64_t)v) : v_dblv(v);
-  dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, name), val);
-}
-inline int stdlib_ec_errno(const std::error_code& ec) {
-  std::error_condition c = ec.default_error_condition();
-  return (int)(c.category() == std::generic_category() ? c.value() : EIO);
+inline int stdlib_ec_errno(const std::error_code &ec) {
+    std::error_condition c = ec.default_error_condition();
+    return (int)(c.category() == std::generic_category() ? c.value() : EIO);
 }
 
-#define NA1() do { if (nargs < 1) pyl_error(vm, EXC_TYPE, "missing argument"); } while (0)
-#define NA2() do { if (nargs < 2) pyl_error(vm, EXC_TYPE, "missing argument (need 2 arguments)"); } while (0)
+#define NA1()                                                                                                          \
+    do {                                                                                                               \
+        if (nargs < 1)                                                                                                 \
+            pyl_error(vm, EXC_TYPE, "missing argument");                                                               \
+    } while (0)
+#define NA2()                                                                                                          \
+    do {                                                                                                               \
+        if (nargs < 2)                                                                                                 \
+            pyl_error(vm, EXC_TYPE, "missing argument (need 2 arguments)");                                            \
+    } while (0)
 
 #ifdef _WIN32
-inline void pyl_iph_silent(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, uintptr_t) {}
+inline void pyl_iph_silent(const wchar_t *, const wchar_t *, const wchar_t *, unsigned int, uintptr_t) {}
 #if defined(_MSC_VER)
 struct IphGuard {
-  _invalid_parameter_handler old;
-  IphGuard() : old(_set_thread_local_invalid_parameter_handler(pyl_iph_silent)) {}
-  ~IphGuard() { _set_thread_local_invalid_parameter_handler(old); }
-  IphGuard(const IphGuard&) = delete;
-  IphGuard& operator=(const IphGuard&) = delete;
+    _invalid_parameter_handler old;
+    IphGuard() : old(_set_thread_local_invalid_parameter_handler(pyl_iph_silent)) {}
+    ~IphGuard() { _set_thread_local_invalid_parameter_handler(old); }
+    IphGuard(const IphGuard &) = delete;
+    IphGuard &operator=(const IphGuard &) = delete;
 };
 #else
 inline std::mutex g_iph_mu;
 struct IphGuard {
-  std::unique_lock<std::mutex> lk;
-  _invalid_parameter_handler old;
-  IphGuard() : lk(g_iph_mu), old(_set_invalid_parameter_handler(pyl_iph_silent)) {}
-  ~IphGuard() { _set_invalid_parameter_handler(old); }
-  IphGuard(const IphGuard&) = delete;
-  IphGuard& operator=(const IphGuard&) = delete;
+    std::unique_lock<std::mutex> lk;
+    _invalid_parameter_handler old;
+    IphGuard() : lk(g_iph_mu), old(_set_invalid_parameter_handler(pyl_iph_silent)) {}
+    ~IphGuard() { _set_invalid_parameter_handler(old); }
+    IphGuard(const IphGuard &) = delete;
+    IphGuard &operator=(const IphGuard &) = delete;
 };
 #endif
 #endif
 
-double stdlib_argd(VM& vm, uint32_t args_base, int i);
+double stdlib_argd(VM &vm, uint32_t args_base, int i);
 double stdlib_now_sec();
 
-void stdlib_reg_math_random(VM& vm);
-void stdlib_reg_time(VM& vm);
-void stdlib_reg_os(VM& vm);
-void stdlib_reg_json(VM& vm);
+void stdlib_reg_math_random(VM &vm);
+void stdlib_reg_time(VM &vm);
+void stdlib_reg_os(VM &vm);
+void stdlib_reg_json(VM &vm);
 
-}  // namespace pyl
+} // namespace pyl

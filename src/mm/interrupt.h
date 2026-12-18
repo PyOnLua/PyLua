@@ -20,22 +20,22 @@
 namespace pyl::mm {
 
 class InterruptSource {
- public:
-  // 进程级安装/卸载（幂等）。安装后 Ctrl+C 不再直接终止进程。
-  static void install() noexcept;
-  static void uninstall() noexcept;
+  public:
+    // 进程级安装/卸载（幂等）。安装后 Ctrl+C 不再直接终止进程。
+    static void install() noexcept;
+    static void uninstall() noexcept;
 
-  // 供信号处理器/控制台回调调用：只置位，不做其他事情。
-  static void request() noexcept;
+    // 供信号处理器/控制台回调调用：只置位，不做其他事情。
+    static void request() noexcept;
 
-  // 取走并清除标志（安全点使用）。
-  [[nodiscard]] static bool take() noexcept;
+    // 取走并清除标志（安全点使用）。
+    [[nodiscard]] static bool take() noexcept;
 
-  // 只查询不清除。
-  [[nodiscard]] static bool peek() noexcept;
+    // 只查询不清除。
+    [[nodiscard]] static bool peek() noexcept;
 
-  // 单调中断代际（per-VM/Heap 独立消费，互不抢占）。
-  [[nodiscard]] static uint32_t epoch() noexcept;
+    // 单调中断代际（per-VM/Heap 独立消费，互不抢占）。
+    [[nodiscard]] static uint32_t epoch() noexcept;
 };
 
-}  // namespace pyl::mm
+} // namespace pyl::mm

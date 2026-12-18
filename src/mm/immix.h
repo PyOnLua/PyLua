@@ -32,184 +32,176 @@ namespace pyl::mm {
 class Heap;
 
 enum : uint32_t {
-  kBlockFree = 1u << 0,        // 完全空闲，可直接 bump
-  kBlockRecyclable = 1u << 1,  // 部分存活，有空 Hole
-  kBlockFull = 1u << 2,        // 当前正在使用/Hole 已用完
-  kBlockEvac = 1u << 3,        // 本轮 GC 的搬迁目标块
-  kBlockCollect = 1u << 4,     // 在本轮收集集合内
+    kBlockFree = 1u << 0,       // 完全空闲，可直接 bump
+    kBlockRecyclable = 1u << 1, // 部分存活，有空 Hole
+    kBlockFull = 1u << 2,       // 当前正在使用/Hole 已用完
+    kBlockEvac = 1u << 3,       // 本轮 GC 的搬迁目标块
+    kBlockCollect = 1u << 4,    // 在本轮收集集合内
 };
 
 struct ImmixBlock {
-  ImmixBlock* all_next;   // 全部 Block 链
-  ImmixBlock* list_next;  // free / recyclable 链
-  uint32_t index;
-  uint32_t flags;
-  uint32_t cursor;       // 当前 Hole 的 bump 偏移
-  uint32_t limit;        // 当前 Hole 的上界
-  uint32_t search_line;  // 下一次找 Hole 的起始 Line
-  uint32_t reserved;
-  uint64_t alloc_bits[32];
-  uint8_t line_mark[256];
+    ImmixBlock *all_next;  // 全部 Block 链
+    ImmixBlock *list_next; // free / recyclable 链
+    uint32_t index;
+    uint32_t flags;
+    uint32_t cursor;      // 当前 Hole 的 bump 偏移
+    uint32_t limit;       // 当前 Hole 的上界
+    uint32_t search_line; // 下一次找 Hole 的起始 Line
+    uint32_t reserved;
+    uint64_t alloc_bits[32];
+    uint8_t line_mark[256];
 };
 
 static_assert(sizeof(ImmixBlock) <= kBlockHeaderBytes, "ImmixBlock 元数据必须放得进 Block 头");
 
 class BlockArena {
- public:
-  explicit BlockArena(Allocator* alloc,
-                      size_t chunk_bytes = kBlockArenaChunkBytesDefault) noexcept
-      : alloc_(alloc), chunk_bytes_(normalize_chunk_bytes(chunk_bytes)) {}
-  ~BlockArena();
+  public:
+    explicit BlockArena(Allocator *alloc, size_t chunk_bytes = kBlockArenaChunkBytesDefault) noexcept
+        : alloc_(alloc), chunk_bytes_(normalize_chunk_bytes(chunk_bytes)) {}
+    ~BlockArena();
 
-  BlockArena(const BlockArena&) = delete;
-  BlockArena& operator=(const BlockArena&) = delete;
+    BlockArena(const BlockArena &) = delete;
+    BlockArena &operator=(const BlockArena &) = delete;
 
-  // 释放全部区段并切换分配器（nullptr 只释放）；chunk_bytes 归一化后生效。
-  void reset(Allocator* alloc, size_t chunk_bytes = kBlockArenaChunkBytesDefault) noexcept;
+    // 释放全部区段并切换分配器（nullptr 只释放）；chunk_bytes 归一化后生效。
+    void reset(Allocator *alloc, size_t chunk_bytes = kBlockArenaChunkBytesDefault) noexcept;
 
-  // 申请一个区段（默认大小为构造/reset 指定的 chunk_bytes；want_bytes 非 0 时按
-  // 32 KiB 向下取整且不超过 chunk_bytes），返回 32 KiB 对齐基址；失败返回 nullptr。
-  [[nodiscard]] uint8_t* new_chunk(size_t want_bytes = 0);
-  [[nodiscard]] bool owns(const void* p) const noexcept;
-  [[nodiscard]] ImmixBlock* block_of(const void* p) const noexcept;
+    // 申请一个区段（默认大小为构造/reset 指定的 chunk_bytes；want_bytes 非 0 时按
+    // 32 KiB 向下取整且不超过 chunk_bytes），返回 32 KiB 对齐基址；失败返回 nullptr。
+    [[nodiscard]] uint8_t *new_chunk(size_t want_bytes = 0);
+    [[nodiscard]] bool owns(const void *p) const noexcept;
+    [[nodiscard]] ImmixBlock *block_of(const void *p) const noexcept;
 
-  // 单个区段切出的 Block 数（运行期确定）。
-  [[nodiscard]] uint32_t chunk_blocks() const noexcept {
-    return static_cast<uint32_t>(chunk_bytes_ / kBlockBytes);
-  }
-  [[nodiscard]] size_t chunk_bytes() const noexcept { return chunk_bytes_; }
-  // 回收整块全部为空闲 Block 的 Chunk（至少保留 1 个 Chunk）。
-  void reclaim_empty_chunks(ImmixBlock*& all_head, ImmixBlock*& free_head,
-                            uint32_t& total_blocks) noexcept;
+    // 单个区段切出的 Block 数（运行期确定）。
+    [[nodiscard]] uint32_t chunk_blocks() const noexcept { return static_cast<uint32_t>(chunk_bytes_ / kBlockBytes); }
+    [[nodiscard]] size_t chunk_bytes() const noexcept { return chunk_bytes_; }
+    // 回收整块全部为空闲 Block 的 Chunk（至少保留 1 个 Chunk）。
+    void reclaim_empty_chunks(ImmixBlock *&all_head, ImmixBlock *&free_head, uint32_t &total_blocks) noexcept;
 
- private:
-  struct Chunk {
-    Chunk* next;
-    void* raw;
-    uint8_t* base;
-    size_t bytes;
-  };
+  private:
+    struct Chunk {
+        Chunk *next;
+        void *raw;
+        uint8_t *base;
+        size_t bytes;
+    };
 
-  Allocator* alloc_ = nullptr;
-  size_t chunk_bytes_ = kBlockArenaChunkBytesDefault;
-  Chunk* chunks_ = nullptr;
-  // owns()/block_of() 是标记热路径：先用全局 [lo_,hi_) 快拒，再命中缓存。
-  // 单线程 VM；chunk 只在 reset() 整体释放，缓存随之失效。
-  mutable Chunk* last_hit_ = nullptr;
-  uintptr_t lo_ = 0;
-  uintptr_t hi_ = 0;
+    Allocator *alloc_ = nullptr;
+    size_t chunk_bytes_ = kBlockArenaChunkBytesDefault;
+    Chunk *chunks_ = nullptr;
+    // owns()/block_of() 是标记热路径：先用全局 [lo_,hi_) 快拒，再命中缓存。
+    // 单线程 VM；chunk 只在 reset() 整体释放，缓存随之失效。
+    mutable Chunk *last_hit_ = nullptr;
+    uintptr_t lo_ = 0;
+    uintptr_t hi_ = 0;
 };
 
 class ImmixSpace {
- public:
-  struct Stats {
-    size_t used_bytes = 0;
-    size_t live_bytes = 0;
-    size_t capacity_bytes = 0;
-    uint32_t blocks_total = 0;
-    uint32_t blocks_free = 0;
-    uint32_t blocks_recyclable = 0;
-    uint32_t blocks_full = 0;
-    uint32_t pinned_objects = 0;
-  };
+  public:
+    struct Stats {
+        size_t used_bytes = 0;
+        size_t live_bytes = 0;
+        size_t capacity_bytes = 0;
+        uint32_t blocks_total = 0;
+        uint32_t blocks_free = 0;
+        uint32_t blocks_recyclable = 0;
+        uint32_t blocks_full = 0;
+        uint32_t pinned_objects = 0;
+    };
 
-  ImmixSpace() = default;
-  ~ImmixSpace();
+    ImmixSpace() = default;
+    ~ImmixSpace();
 
-  ImmixSpace(const ImmixSpace&) = delete;
-  ImmixSpace& operator=(const ImmixSpace&) = delete;
+    ImmixSpace(const ImmixSpace &) = delete;
+    ImmixSpace &operator=(const ImmixSpace &) = delete;
 
-  // chunk_bytes 必须是 32 KiB 整数倍（内部归一化并夹紧）；创建后不可改。
-  void init(Allocator* alloc, uint32_t initial_blocks, uint32_t max_blocks,
-            size_t chunk_bytes = kBlockArenaChunkBytesDefault);
-  void destroy();
+    // chunk_bytes 必须是 32 KiB 整数倍（内部归一化并夹紧）；创建后不可改。
+    void init(Allocator *alloc, uint32_t initial_blocks, uint32_t max_blocks,
+              size_t chunk_bytes = kBlockArenaChunkBytesDefault);
+    void destroy();
 
-  // 小型可搬对象分配。size 含 16 B 对象头；不触发 GC。
-  [[nodiscard]] GCObject* allocate(TypeTag tt, size_t size);
+    // 小型可搬对象分配。size 含 16 B 对象头；不触发 GC。
+    [[nodiscard]] GCObject *allocate(TypeTag tt, size_t size);
 
-  // GC 搬迁目标分配（只从 free Block bump，不复用 collect 集合）。
-  [[nodiscard]] GCObject* allocate_evac(TypeTag tt, size_t size, bool zero = true);
+    // GC 搬迁目标分配（只从 free Block bump，不复用 collect 集合）。
+    [[nodiscard]] GCObject *allocate_evac(TypeTag tt, size_t size, bool zero = true);
 
-  // GC 生命周期。
-  // 预算调整（软）：只影响后续 Block 增长；已分配 Block 保留（0=停止增长）。
-  void set_max_blocks(uint32_t n) noexcept { max_blocks_ = n; }
-  void begin_collection();
-  void sweep(Heap& heap);
-  void finish_collection();
+    // GC 生命周期。
+    // 预算调整（软）：只影响后续 Block 增长；已分配 Block 保留（0=停止增长）。
+    void set_max_blocks(uint32_t n) noexcept { max_blocks_ = n; }
+    void begin_collection();
+    void sweep(Heap &heap);
+    void finish_collection();
 
-  // 只清运行时标记位（不释放对象）。full GC 收尾对残留 pinned 对象使用。
-  // white = 当前白位；存活对象复位为该白以进入下一轮。
-  void clear_marks(uint8_t white) noexcept;
+    // 只清运行时标记位（不释放对象）。full GC 收尾对残留 pinned 对象使用。
+    // white = 当前白位；存活对象复位为该白以进入下一轮。
+    void clear_marks(uint8_t white) noexcept;
 
-  // 标记对象占用的全部 Line 为 LIVE（可跨 Line）。
-  void mark_lines(GCObject* obj) noexcept;
+    // 标记对象占用的全部 Line 为 LIVE（可跨 Line）。
+    void mark_lines(GCObject *obj) noexcept;
 
-  // 统计：本轮被保守扫描钉住的对象数。
-  void note_pinned() noexcept { ++pinned_objects_; }
+    // 统计：本轮被保守扫描钉住的对象数。
+    void note_pinned() noexcept { ++pinned_objects_; }
 
-  // 保守扫描用：验证 p 是否是合法对象（支持内部指针）。
-  [[nodiscard]] GCObject* object_start_for(const void* p) const noexcept;
+    // 保守扫描用：验证 p 是否是合法对象（支持内部指针）。
+    [[nodiscard]] GCObject *object_start_for(const void *p) const noexcept;
 
-  // 本轮搬迁目标块判定：p 已在本轮 evac 块内 ⟺ 它是本轮已复制的存活副本，
-  // 不得再次搬迁（同一 holder 被多趟遍历时会二次遇到）。
-  [[nodiscard]] bool is_evac_address(const void* p) const noexcept;
+    // 本轮搬迁目标块判定：p 已在本轮 evac 块内 ⟺ 它是本轮已复制的存活副本，
+    // 不得再次搬迁（同一 holder 被多趟遍历时会二次遇到）。
+    [[nodiscard]] bool is_evac_address(const void *p) const noexcept;
 
-  [[nodiscard]] bool owns(const void* p) const noexcept { return arena_.owns(p); }
-  [[nodiscard]] ImmixBlock* block_of(const void* p) const noexcept {
-    return arena_.block_of(p);
-  }
+    [[nodiscard]] bool owns(const void *p) const noexcept { return arena_.owns(p); }
+    [[nodiscard]] ImmixBlock *block_of(const void *p) const noexcept { return arena_.block_of(p); }
 
-  using ObjectFn = void (*)(void* ctx, GCObject* obj);
-  // 遍历本轮 collect 集合（不含 evac 块）内的所有已分配对象。
-  void for_each_collect_object(ObjectFn fn, void* ctx) const;
-  // 遍历全空间所有已分配对象（析构清载荷用）。
-  void for_each_object(ObjectFn fn, void* ctx) const;
+    using ObjectFn = void (*)(void *ctx, GCObject *obj);
+    // 遍历本轮 collect 集合（不含 evac 块）内的所有已分配对象。
+    void for_each_collect_object(ObjectFn fn, void *ctx) const;
+    // 遍历全空间所有已分配对象（析构清载荷用）。
+    void for_each_object(ObjectFn fn, void *ctx) const;
 
-  [[nodiscard]] size_t used_bytes() const noexcept { return used_bytes_; }
-  [[nodiscard]] size_t live_bytes() const noexcept { return live_bytes_; }
-  [[nodiscard]] size_t capacity_bytes() const noexcept {
-    return static_cast<size_t>(block_count_) * kBlockBytes;
-  }
-  // 实际生效的区段大小 / 单区段 Block 数（init 归一化后）。
-  [[nodiscard]] size_t chunk_bytes() const noexcept { return arena_.chunk_bytes(); }
-  [[nodiscard]] uint32_t chunk_blocks() const noexcept { return arena_.chunk_blocks(); }
-  [[nodiscard]] Stats stats() const;
+    [[nodiscard]] size_t used_bytes() const noexcept { return used_bytes_; }
+    [[nodiscard]] size_t live_bytes() const noexcept { return live_bytes_; }
+    [[nodiscard]] size_t capacity_bytes() const noexcept { return static_cast<size_t>(block_count_) * kBlockBytes; }
+    // 实际生效的区段大小 / 单区段 Block 数（init 归一化后）。
+    [[nodiscard]] size_t chunk_bytes() const noexcept { return arena_.chunk_bytes(); }
+    [[nodiscard]] uint32_t chunk_blocks() const noexcept { return arena_.chunk_blocks(); }
+    [[nodiscard]] Stats stats() const;
 
- private:
-  static void block_init(ImmixBlock* b, uint32_t index) noexcept;
-  static void block_reset_free(ImmixBlock* b) noexcept;
-  static void block_set_alloc_bit(ImmixBlock* b, uint32_t offset) noexcept;
-  static void block_clear_alloc_bit(ImmixBlock* b, uint32_t offset) noexcept;
-  static bool block_has_alloc_bit(const ImmixBlock* b, uint32_t offset) noexcept;
-  static bool block_is_empty(const ImmixBlock* b) noexcept;
-  static bool block_has_free_line(const ImmixBlock* b) noexcept;
+  private:
+    static void block_init(ImmixBlock *b, uint32_t index) noexcept;
+    static void block_reset_free(ImmixBlock *b) noexcept;
+    static void block_set_alloc_bit(ImmixBlock *b, uint32_t offset) noexcept;
+    static void block_clear_alloc_bit(ImmixBlock *b, uint32_t offset) noexcept;
+    static bool block_has_alloc_bit(const ImmixBlock *b, uint32_t offset) noexcept;
+    static bool block_is_empty(const ImmixBlock *b) noexcept;
+    static bool block_has_free_line(const ImmixBlock *b) noexcept;
 
-  [[nodiscard]] bool grow();
-  [[nodiscard]] ImmixBlock* acquire_block();
-  [[nodiscard]] ImmixBlock* acquire_evac_block();
-  [[nodiscard]] bool find_hole(const ImmixBlock* b, uint32_t need_lines,
-                               uint32_t* start_line, uint32_t* run_lines) const noexcept;
+    [[nodiscard]] bool grow();
+    [[nodiscard]] ImmixBlock *acquire_block();
+    [[nodiscard]] ImmixBlock *acquire_evac_block();
+    [[nodiscard]] bool find_hole(const ImmixBlock *b, uint32_t need_lines, uint32_t *start_line,
+                                 uint32_t *run_lines) const noexcept;
 
-  [[nodiscard]] GCObject* allocate_in(ImmixBlock* b, TypeTag tt, size_t size, bool zero = true);
-  void push_free(ImmixBlock* b) noexcept;
-  void push_recyclable(ImmixBlock* b) noexcept;
-  [[nodiscard]] ImmixBlock* pop_free() noexcept;
-  [[nodiscard]] ImmixBlock* pop_recyclable() noexcept;
+    [[nodiscard]] GCObject *allocate_in(ImmixBlock *b, TypeTag tt, size_t size, bool zero = true);
+    void push_free(ImmixBlock *b) noexcept;
+    void push_recyclable(ImmixBlock *b) noexcept;
+    [[nodiscard]] ImmixBlock *pop_free() noexcept;
+    [[nodiscard]] ImmixBlock *pop_recyclable() noexcept;
 
-  BlockArena arena_{nullptr};
-  ImmixBlock* all_head_ = nullptr;
-  ImmixBlock* free_head_ = nullptr;
-  ImmixBlock* recyclable_head_ = nullptr;
-  ImmixBlock* evac_free_head_ = nullptr;  // GC 期间可用于搬迁的空块
-  ImmixBlock* current_ = nullptr;
-  ImmixBlock* overflow_ = nullptr;
-  ImmixBlock* evac_current_ = nullptr;
-  uint32_t block_count_ = 0;
-  uint32_t max_blocks_ = 0;
-  size_t used_bytes_ = 0;
-  size_t live_bytes_ = 0;
-  uint32_t pinned_objects_ = 0;
-  bool collecting_ = false;
+    BlockArena arena_{nullptr};
+    ImmixBlock *all_head_ = nullptr;
+    ImmixBlock *free_head_ = nullptr;
+    ImmixBlock *recyclable_head_ = nullptr;
+    ImmixBlock *evac_free_head_ = nullptr; // GC 期间可用于搬迁的空块
+    ImmixBlock *current_ = nullptr;
+    ImmixBlock *overflow_ = nullptr;
+    ImmixBlock *evac_current_ = nullptr;
+    uint32_t block_count_ = 0;
+    uint32_t max_blocks_ = 0;
+    size_t used_bytes_ = 0;
+    size_t live_bytes_ = 0;
+    uint32_t pinned_objects_ = 0;
+    bool collecting_ = false;
 };
 
-}  // namespace pyl::mm
+} // namespace pyl::mm

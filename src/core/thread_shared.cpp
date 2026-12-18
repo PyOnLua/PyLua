@@ -2,9 +2,9 @@
 // 设计见 docs/线程共享数据结构.md：region 为进程级 malloc 内存（不在任何 VM 的 GC 堆），
 // VM 内仅持 T_SHARED 句柄（非移动、无 traverse）；Queue 为 Vyukov bounded MPMC 无锁环。
 
-#include "../pyl.h"
-#include "../nat_args.h"
 #include "thread_shared.h"
+#include "../nat_args.h"
+#include "../pyl.h"
 
 #include <atomic>
 #include <chrono>
@@ -22,16 +22,16 @@ namespace {
 
 // ---------------- 进程级注册表与关闭标志 ----------------
 struct TsRegistry {
-  std::mutex mu;
-  std::unordered_map<uint64_t, ThreadSharedRegion*> by_id;
-  std::unordered_map<std::string, ThreadSharedRegion*> by_name;
-  uint64_t next_id = 1;
+    std::mutex mu;
+    std::unordered_map<uint64_t, ThreadSharedRegion *> by_id;
+    std::unordered_map<std::string, ThreadSharedRegion *> by_name;
+    uint64_t next_id = 1;
 };
 
-static TsRegistry& ts_reg() {
-  // 故意泄漏到进程结束（避免静态析构顺序问题）；region 内存由 OS 回收。
-  static TsRegistry* r = new TsRegistry();
-  return *r;
+static TsRegistry &ts_reg() {
+    // 故意泄漏到进程结束（避免静态析构顺序问题）；region 内存由 OS 回收。
+    static TsRegistry *r = new TsRegistry();
+    return *r;
 }
 
 static std::atomic<bool> g_shutdown{false};
@@ -39,191 +39,206 @@ static std::atomic<bool> g_shutdown{false};
 static inline uint64_t align_up64(uint64_t v, uint64_t a) { return (v + (a - 1)) & ~(a - 1); }
 
 // ---------------- region 分配 / 注册 / 释放 ----------------
-static void ts_free_region(ThreadSharedRegion* r) {
-  void* raw = r->raw_alloc;
-  r->raw_alloc = nullptr;
-  r->magic = 0;
-  free(raw);
+static void ts_free_region(ThreadSharedRegion *r) {
+    void *raw = r->raw_alloc;
+    r->raw_alloc = nullptr;
+    r->magic = 0;
+    free(raw);
 }
 
-static ThreadSharedRegion* ts_alloc_region(VM& vm, uint32_t kind, uint32_t elem_size,
-                                           uint32_t elem_count, uint32_t slot_size,
-                                           uint32_t cap, uint32_t stride,
-                                           uint64_t data_bytes, const char* name) {
-  uint64_t data_off = align_up64((uint64_t)sizeof(ThreadSharedRegion), 64);
-  if (data_bytes > 0xFFFFFFFFull || data_off + data_bytes > 0xFFFFFFFFull)
-    pyl_error(vm, EXC_VALUE, "shared region too large (max 4 GiB)");
-  uint64_t total = data_off + data_bytes;
-  size_t raw_size = (size_t)total + 64;
-  if (raw_size < (size_t)total) pyl_throw_oom(vm, raw_size);
-  void* raw = malloc(raw_size);
-  if (!raw) pyl_throw_oom(vm, raw_size);
-  uintptr_t base = ((uintptr_t)raw + 63u) & ~(uintptr_t)63u;
-  ThreadSharedRegion* r = (ThreadSharedRegion*)base;
-  memset(r, 0, (size_t)total);
-  r->raw_alloc = raw;
-  r->magic = TS_REGION_MAGIC;
-  r->kind = kind;
-  r->elem_size = elem_size;
-  r->elem_count = elem_count;
-  r->slot_size = slot_size;
-  r->cap = cap;
-  r->stride = stride;
-  r->data_off = data_off;
-  r->data_bytes = data_bytes;
-  r->tc = 'B';
-  if (name && name[0]) {
-    size_t nl = strlen(name);
-    if (nl > 95) nl = 95;
-    memcpy(r->name, name, nl);
-    r->name[nl] = 0;
-  }
-  if (kind == SHARED_KIND_QUEUE) {
-    // Vyukov 环初始 seq：槽 i 为 position i 的 FREE 态（4*i；见 ts_q_* 状态编码）
-    uint8_t* ctrl = (uint8_t*)r + data_off;
-    for (uint32_t i = 0; i < cap; i++) {
-      uint8_t* slot = ctrl + TS_QUEUE_CTRL_BYTES + (uint64_t)i * stride;
-      *(uint64_t*)slot = 4ull * (uint64_t)i;
+static ThreadSharedRegion *ts_alloc_region(VM &vm, uint32_t kind, uint32_t elem_size, uint32_t elem_count,
+                                           uint32_t slot_size, uint32_t cap, uint32_t stride, uint64_t data_bytes,
+                                           const char *name) {
+    uint64_t data_off = align_up64((uint64_t)sizeof(ThreadSharedRegion), 64);
+    if (data_bytes > 0xFFFFFFFFull || data_off + data_bytes > 0xFFFFFFFFull)
+        pyl_error(vm, EXC_VALUE, "shared region too large (max 4 GiB)");
+    uint64_t total = data_off + data_bytes;
+    size_t raw_size = (size_t)total + 64;
+    if (raw_size < (size_t)total)
+        pyl_throw_oom(vm, raw_size);
+    void *raw = malloc(raw_size);
+    if (!raw)
+        pyl_throw_oom(vm, raw_size);
+    uintptr_t base = ((uintptr_t)raw + 63u) & ~(uintptr_t)63u;
+    ThreadSharedRegion *r = (ThreadSharedRegion *)base;
+    memset(r, 0, (size_t)total);
+    r->raw_alloc = raw;
+    r->magic = TS_REGION_MAGIC;
+    r->kind = kind;
+    r->elem_size = elem_size;
+    r->elem_count = elem_count;
+    r->slot_size = slot_size;
+    r->cap = cap;
+    r->stride = stride;
+    r->data_off = data_off;
+    r->data_bytes = data_bytes;
+    r->tc = 'B';
+    if (name && name[0]) {
+        size_t nl = strlen(name);
+        if (nl > 95)
+            nl = 95;
+        memcpy(r->name, name, nl);
+        r->name[nl] = 0;
     }
-  }
-  return r;
-}
-
-static void ts_register_region(VM& vm, ThreadSharedRegion* r, bool has_name) {
-  TsRegistry& reg = ts_reg();
-  bool dup = false;
-  {
-    std::lock_guard<std::mutex> lk(reg.mu);
-    if (has_name && reg.by_name.find(r->name) != reg.by_name.end()) {
-      dup = true;
-    } else {
-      r->id = reg.next_id++;
-      r->refs = has_name ? 2u : 1u;  // 句柄 1 + 名字引用 1
-      reg.by_id[r->id] = r;
-      if (has_name) reg.by_name[r->name] = r;
+    if (kind == SHARED_KIND_QUEUE) {
+        // Vyukov 环初始 seq：槽 i 为 position i 的 FREE 态（4*i；见 ts_q_* 状态编码）
+        uint8_t *ctrl = (uint8_t *)r + data_off;
+        for (uint32_t i = 0; i < cap; i++) {
+            uint8_t *slot = ctrl + TS_QUEUE_CTRL_BYTES + (uint64_t)i * stride;
+            *(uint64_t *)slot = 4ull * (uint64_t)i;
+        }
     }
-  }
-  if (dup) {
-    ts_free_region(r);
-    pyl_error(vm, EXC_VALUE, "shared region name already exists");
-  }
+    return r;
 }
 
-static void ts_handle_clear(SharedObj* s) {
-  s->region = nullptr;
-  s->data = nullptr;
-  s->off = 0;
-  s->len = 0;
-  s->kind = 0;
-  s->tc = 'B';
-  s->flags = 0;
-  s->pad = 0;
+static void ts_register_region(VM &vm, ThreadSharedRegion *r, bool has_name) {
+    TsRegistry &reg = ts_reg();
+    bool dup = false;
+    {
+        std::lock_guard<std::mutex> lk(reg.mu);
+        if (has_name && reg.by_name.find(r->name) != reg.by_name.end()) {
+            dup = true;
+        } else {
+            r->id = reg.next_id++;
+            r->refs = has_name ? 2u : 1u; // 句柄 1 + 名字引用 1
+            reg.by_id[r->id] = r;
+            if (has_name)
+                reg.by_name[r->name] = r;
+        }
+    }
+    if (dup) {
+        ts_free_region(r);
+        pyl_error(vm, EXC_VALUE, "shared region name already exists");
+    }
 }
 
-static void ts_handle_fill(SharedObj* s, ThreadSharedRegion* r) {
-  s->region = r;
-  s->data = (uint8_t*)r + r->data_off;
-  s->off = r->data_off;
-  s->kind = r->kind;
-  s->tc = r->tc;
-  s->len = r->kind == SHARED_KIND_QUEUE ? r->cap : r->elem_count;
+static void ts_handle_clear(SharedObj *s) {
+    s->region = nullptr;
+    s->data = nullptr;
+    s->off = 0;
+    s->len = 0;
+    s->kind = 0;
+    s->tc = 'B';
+    s->flags = 0;
+    s->pad = 0;
+}
+
+static void ts_handle_fill(SharedObj *s, ThreadSharedRegion *r) {
+    s->region = r;
+    s->data = (uint8_t *)r + r->data_off;
+    s->off = r->data_off;
+    s->kind = r->kind;
+    s->tc = r->tc;
+    s->len = r->kind == SHARED_KIND_QUEUE ? r->cap : r->elem_count;
 }
 
 // ---------------- 参数辅助 ----------------
 #define TSARG(i) (vm.co->stack[args_base + (i)])
 
-static Value ts_get_kw(VM& vm, Handle<Dict> kw, const char* key) {
-  if (!kw || kw->elive == 0) return VAL_UNDEF;
-  Value out = VAL_UNDEF;
-  if (dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, key), &out)) return out;
-  return VAL_UNDEF;
+static Value ts_get_kw(VM &vm, Handle<Dict> kw, const char *key) {
+    if (!kw || kw->elive == 0)
+        return VAL_UNDEF;
+    Value out = VAL_UNDEF;
+    if (dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, key), &out))
+        return out;
+    return VAL_UNDEF;
 }
 
-static void ts_apply_kw(VM& vm, Value* slot, Handle<Dict> kw, const char* key, const char* who) {
-  Value kv = ts_get_kw(vm, kw, key);
-  if (kv != VAL_UNDEF) {
-    if (*slot != VAL_UNDEF)
-      pyl_error(vm, EXC_TYPE, "%s() got multiple values for argument '%s'", who, key);
-    *slot = kv;
-  }
+static void ts_apply_kw(VM &vm, Value *slot, Handle<Dict> kw, const char *key, const char *who) {
+    Value kv = ts_get_kw(vm, kw, key);
+    if (kv != VAL_UNDEF) {
+        if (*slot != VAL_UNDEF)
+            pyl_error(vm, EXC_TYPE, "%s() got multiple values for argument '%s'", who, key);
+        *slot = kv;
+    }
 }
 
 // 只接受一个关键字参数的调用点：未知键报 TypeError，不允许静默忽略
-static void ts_apply_one_kw(VM& vm, Value* slot, Handle<Dict> kw, const char* key, const char* who) {
-  if (kw && kw->elive) {
-    size_t klen = strlen(key);
+static void ts_apply_one_kw(VM &vm, Value *slot, Handle<Dict> kw, const char *key, const char *who) {
+    if (kw && kw->elive) {
+        size_t klen = strlen(key);
+        for (uint32_t i = 0; i < kw->esize; i++) {
+            Entry &e = kw->entries[i];
+            if (!v_is_ptr(e.k) || v_ptr(e.k)->tt != T_STR)
+                continue;
+            Str *ks = (Str *)v_ptr(e.k);
+            if (!(ks->len == klen && memcmp(ks->data, key, klen) == 0))
+                pyl_error(vm, EXC_TYPE, "%s() got an unexpected keyword argument '%.*s'", who, (int)ks->len, ks->data);
+        }
+    }
+    ts_apply_kw(vm, slot, kw, key, who);
+}
+
+static void ts_reject_other_kw(VM &vm, Handle<Dict> kw, const char *const *keys, size_t nkeys, const char *who) {
+    if (!kw || !kw->elive)
+        return;
     for (uint32_t i = 0; i < kw->esize; i++) {
-      Entry& e = kw->entries[i];
-      if (!v_is_ptr(e.k) || v_ptr(e.k)->tt != T_STR) continue;
-      Str* ks = (Str*)v_ptr(e.k);
-      if (!(ks->len == klen && memcmp(ks->data, key, klen) == 0))
-        pyl_error(vm, EXC_TYPE, "%s() got an unexpected keyword argument '%.*s'", who,
-                  (int)ks->len, ks->data);
+        Entry &e = kw->entries[i];
+        if (!v_is_ptr(e.k) || v_ptr(e.k)->tt != T_STR)
+            continue;
+        Str *ks = (Str *)v_ptr(e.k);
+        bool ok = false;
+        for (size_t j = 0; j < nkeys; j++) {
+            size_t klen = strlen(keys[j]);
+            if (ks->len == klen && memcmp(ks->data, keys[j], klen) == 0) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok)
+            pyl_error(vm, EXC_TYPE, "%s() got an unexpected keyword argument '%.*s'", who, (int)ks->len, ks->data);
     }
-  }
-  ts_apply_kw(vm, slot, kw, key, who);
 }
 
-static void ts_reject_other_kw(VM& vm, Handle<Dict> kw, const char* const* keys, size_t nkeys,
-                               const char* who) {
-  if (!kw || !kw->elive) return;
-  for (uint32_t i = 0; i < kw->esize; i++) {
-    Entry& e = kw->entries[i];
-    if (!v_is_ptr(e.k) || v_ptr(e.k)->tt != T_STR) continue;
-    Str* ks = (Str*)v_ptr(e.k);
-    bool ok = false;
-    for (size_t j = 0; j < nkeys; j++) {
-      size_t klen = strlen(keys[j]);
-      if (ks->len == klen && memcmp(ks->data, keys[j], klen) == 0) {
-        ok = true;
-        break;
-      }
-    }
-    if (!ok)
-      pyl_error(vm, EXC_TYPE, "%s() got an unexpected keyword argument '%.*s'", who,
-                (int)ks->len, ks->data);
-  }
+static bool ts_name_arg(VM &vm, Value v, char out[96], const char *who) {
+    out[0] = 0;
+    if (v == VAL_UNDEF || v == VAL_NONE)
+        return false;
+    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "%s name must be str or None, not %s", who, pyl_type_name(vm, v));
+    Str *s = (Str *)v_ptr(v);
+    if (s->len > 95)
+        pyl_error(vm, EXC_VALUE, "shared region name too long (max 95 bytes)");
+    for (uint32_t i = 0; i < s->len; i++)
+        if (s->data[i] == '\0')
+            pyl_error(vm, EXC_VALUE, "shared region name must not contain NUL bytes");
+    if (s->len)
+        memcpy(out, s->data, s->len);
+    out[s->len] = 0;
+    return s->len > 0;
 }
 
-static bool ts_name_arg(VM& vm, Value v, char out[96], const char* who) {
-  out[0] = 0;
-  if (v == VAL_UNDEF || v == VAL_NONE) return false;
-  if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
-    pyl_error(vm, EXC_TYPE, "%s name must be str or None, not %s", who, pyl_type_name(vm, v));
-  Str* s = (Str*)v_ptr(v);
-  if (s->len > 95)
-    pyl_error(vm, EXC_VALUE, "shared region name too long (max 95 bytes)");
-  for (uint32_t i = 0; i < s->len; i++)
-    if (s->data[i] == '\0')
-      pyl_error(vm, EXC_VALUE, "shared region name must not contain NUL bytes");
-  if (s->len) memcpy(out, s->data, s->len);
-  out[s->len] = 0;
-  return s->len > 0;
+static Str *ts_need_str(VM &vm, Value v, const char *who) {
+    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "%s expects str, not %s", who, pyl_type_name(vm, v));
+    return (Str *)v_ptr(v);
 }
 
-static Str* ts_need_str(VM& vm, Value v, const char* who) {
-  if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
-    pyl_error(vm, EXC_TYPE, "%s expects str, not %s", who, pyl_type_name(vm, v));
-  return (Str*)v_ptr(v);
-}
-
-static void ts_bytes_arg(VM& vm, Value v, const uint8_t** p, uint32_t* n, const char* who) {
-  if (!(v_is_ptr(v) && (v_ptr(v)->tt == T_BYTES || v_ptr(v)->tt == T_BYTEARRAY ||
-                        v_ptr(v)->tt == T_MEMVIEW)))
-    pyl_error(vm, EXC_TYPE, "%s expects bytes, bytearray or memoryview, not '%s'", who,
-              pyl_type_name(vm, v));
-  if (!pyl_buffer_view(vm, v, p, n))
-    pyl_error(vm, EXC_TYPE, "%s expects a bytes-like object", who);
+static void ts_bytes_arg(VM &vm, Value v, const uint8_t **p, uint32_t *n, const char *who) {
+    if (!(v_is_ptr(v) && (v_ptr(v)->tt == T_BYTES || v_ptr(v)->tt == T_BYTEARRAY || v_ptr(v)->tt == T_MEMVIEW)))
+        pyl_error(vm, EXC_TYPE, "%s expects bytes, bytearray or memoryview, not '%s'", who, pyl_type_name(vm, v));
+    if (!pyl_buffer_view(vm, v, p, n))
+        pyl_error(vm, EXC_TYPE, "%s expects a bytes-like object", who);
 }
 
 static bool ts_tc_ok(char c) {
-  switch (c) {
-    case 'b': case 'B': case 'h': case 'H': case 'i': case 'I':
-    case 'l': case 'L': case 'q': case 'Q': case 'f': case 'd':
-      return true;
+    switch (c) {
+    case 'b':
+    case 'B':
+    case 'h':
+    case 'H':
+    case 'i':
+    case 'I':
+    case 'l':
+    case 'L':
+    case 'q':
+    case 'Q':
+    case 'f':
+    case 'd':
+        return true;
     default:
-      return false;
-  }
+        return false;
+    }
 }
 
 // ---------------- Queue 无锁算法（Vyukov bounded MPMC） ----------------
@@ -237,898 +252,948 @@ static inline uint64_t ts_seq_free(uint64_t pos) { return 4ull * pos; }
 static inline uint64_t ts_seq_reserved(uint64_t pos) { return 4ull * pos + 1ull; }
 static inline uint64_t ts_seq_committing(uint64_t pos) { return 4ull * pos + 2ull; }
 static inline uint64_t ts_seq_ready(uint64_t pos) { return 4ull * pos + 3ull; }
-static inline uint8_t* ts_q_enq_ptr(SharedObj* s) { return s->data + TS_QUEUE_ENQ_OFF; }
-static inline uint8_t* ts_q_deq_ptr(SharedObj* s) { return s->data + TS_QUEUE_DEQ_OFF; }
-static inline uint8_t* ts_q_slot(SharedObj* s, ThreadSharedRegion* r, uint64_t pos) {
-  uint64_t idx = pos & (uint64_t)(r->cap - 1);
-  return s->data + TS_QUEUE_CTRL_BYTES + idx * r->stride;
+static inline uint8_t *ts_q_enq_ptr(SharedObj *s) { return s->data + TS_QUEUE_ENQ_OFF; }
+static inline uint8_t *ts_q_deq_ptr(SharedObj *s) { return s->data + TS_QUEUE_DEQ_OFF; }
+static inline uint8_t *ts_q_slot(SharedObj *s, ThreadSharedRegion *r, uint64_t pos) {
+    uint64_t idx = pos & (uint64_t)(r->cap - 1);
+    return s->data + TS_QUEUE_CTRL_BYTES + idx * r->stride;
 }
-static inline uint8_t* ts_q_slot_data(uint8_t* slot) { return slot + TS_QUEUE_SLOT_HDR; }
+static inline uint8_t *ts_q_slot_data(uint8_t *slot) { return slot + TS_QUEUE_SLOT_HDR; }
 
 // 0=reserved（pos 已推进 enq）；1=full
-static int ts_q_reserve_try(SharedObj* s, ThreadSharedRegion* r, uint64_t* out_pos) {
-  std::atomic_ref<uint64_t> enq(*reinterpret_cast<uint64_t*>(ts_q_enq_ptr(s)));
-  uint64_t pos = enq.load(std::memory_order_relaxed);
-  for (;;) {
-    uint8_t* slot = ts_q_slot(s, r, pos);
-    std::atomic_ref<uint64_t> seq(*reinterpret_cast<uint64_t*>(slot));
-    uint64_t sv = seq.load(std::memory_order_acquire);
-    if (sv == ts_seq_free(pos)) {
-      if (enq.compare_exchange_weak(pos, pos + 1, std::memory_order_acq_rel,
-                                   std::memory_order_relaxed)) {
-        // enq 认领成功后立即置 RESERVED：没有预留态的 FREE 槽不可被 commit/abort 抢占（H19）。
-        seq.store(ts_seq_reserved(pos), std::memory_order_release);
-        *out_pos = pos;
-        return 0;
-      }
-    } else if (sv < ts_seq_free(pos)) {
-      return 1;
-    } else {
-      pos = enq.load(std::memory_order_relaxed);
+static int ts_q_reserve_try(SharedObj *s, ThreadSharedRegion *r, uint64_t *out_pos) {
+    std::atomic_ref<uint64_t> enq(*reinterpret_cast<uint64_t *>(ts_q_enq_ptr(s)));
+    uint64_t pos = enq.load(std::memory_order_relaxed);
+    for (;;) {
+        uint8_t *slot = ts_q_slot(s, r, pos);
+        std::atomic_ref<uint64_t> seq(*reinterpret_cast<uint64_t *>(slot));
+        uint64_t sv = seq.load(std::memory_order_acquire);
+        if (sv == ts_seq_free(pos)) {
+            if (enq.compare_exchange_weak(pos, pos + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                // enq 认领成功后立即置 RESERVED：没有预留态的 FREE 槽不可被 commit/abort 抢占（H19）。
+                seq.store(ts_seq_reserved(pos), std::memory_order_release);
+                *out_pos = pos;
+                return 0;
+            }
+        } else if (sv < ts_seq_free(pos)) {
+            return 1;
+        } else {
+            pos = enq.load(std::memory_order_relaxed);
+        }
     }
-  }
 }
 
 // 0=claimed（msg 长度写 out_len；tombstone 已自动跳过）；1=empty
-static int ts_q_acquire_try(SharedObj* s, ThreadSharedRegion* r, uint64_t* out_pos,
-                           uint32_t* out_len) {
-  std::atomic_ref<uint64_t> deq(*reinterpret_cast<uint64_t*>(ts_q_deq_ptr(s)));
-  uint64_t pos = deq.load(std::memory_order_relaxed);
-  for (;;) {
-    uint8_t* slot = ts_q_slot(s, r, pos);
-    std::atomic_ref<uint64_t> seq(*reinterpret_cast<uint64_t*>(slot));
-    uint64_t sv = seq.load(std::memory_order_acquire);
-    if (sv == ts_seq_ready(pos)) {
-      if (deq.compare_exchange_weak(pos, pos + 1, std::memory_order_acq_rel,
-                                   std::memory_order_relaxed)) {
-        uint32_t fl = *reinterpret_cast<uint32_t*>(slot + 12);
-        if (fl & TS_SLOT_FLAG_ABORTED) {
-          std::atomic_ref<uint64_t> seq_ab(*reinterpret_cast<uint64_t*>(slot));
-          uint64_t exp = ts_seq_ready(pos);
-          seq_ab.compare_exchange_strong(exp, ts_seq_free(pos + r->cap),
-                                         std::memory_order_acq_rel);
-          pos = pos + 1;
-          continue;
+static int ts_q_acquire_try(SharedObj *s, ThreadSharedRegion *r, uint64_t *out_pos, uint32_t *out_len) {
+    std::atomic_ref<uint64_t> deq(*reinterpret_cast<uint64_t *>(ts_q_deq_ptr(s)));
+    uint64_t pos = deq.load(std::memory_order_relaxed);
+    for (;;) {
+        uint8_t *slot = ts_q_slot(s, r, pos);
+        std::atomic_ref<uint64_t> seq(*reinterpret_cast<uint64_t *>(slot));
+        uint64_t sv = seq.load(std::memory_order_acquire);
+        if (sv == ts_seq_ready(pos)) {
+            if (deq.compare_exchange_weak(pos, pos + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                uint32_t fl = *reinterpret_cast<uint32_t *>(slot + 12);
+                if (fl & TS_SLOT_FLAG_ABORTED) {
+                    std::atomic_ref<uint64_t> seq_ab(*reinterpret_cast<uint64_t *>(slot));
+                    uint64_t exp = ts_seq_ready(pos);
+                    seq_ab.compare_exchange_strong(exp, ts_seq_free(pos + r->cap), std::memory_order_acq_rel);
+                    pos = pos + 1;
+                    continue;
+                }
+                uint32_t len = *reinterpret_cast<uint32_t *>(slot + 8);
+                if (len > r->slot_size)
+                    len = r->slot_size;
+                *out_pos = pos;
+                *out_len = len;
+                return 0;
+            }
+        } else if (sv < ts_seq_ready(pos)) {
+            return 1;
+        } else {
+            pos = deq.load(std::memory_order_relaxed);
         }
-        uint32_t len = *reinterpret_cast<uint32_t*>(slot + 8);
-        if (len > r->slot_size) len = r->slot_size;
-        *out_pos = pos;
-        *out_len = len;
-        return 0;
-      }
-    } else if (sv < ts_seq_ready(pos)) {
-      return 1;
-    } else {
-      pos = deq.load(std::memory_order_relaxed);
     }
-  }
 }
 
-static bool ts_q_commit_pos(SharedObj* s, ThreadSharedRegion* r, uint64_t pos, uint32_t len,
-                            bool aborted) {
-  if (!aborted && len > r->slot_size) return false;
-  uint8_t* slot = ts_q_slot(s, r, pos);
-  std::atomic_ref<uint64_t> enq(*reinterpret_cast<uint64_t*>(ts_q_enq_ptr(s)));
-  // 先校验 token 已被 reserve 推进 enq（对齐 ts_q_release_pos）；未预留的 token 不得触槽。
-  if (enq.load(std::memory_order_acquire) <= pos) return false;
-  std::atomic_ref<uint64_t> seq(*reinterpret_cast<uint64_t*>(slot));
-  // 只允许 RESERVED -> COMMITTING：FREE/READY/陈旧代际 token 都失败，杜绝 commit 抢占。
-  uint64_t exp = ts_seq_reserved(pos);
-  if (!seq.compare_exchange_strong(exp, ts_seq_committing(pos), std::memory_order_acq_rel,
-                                   std::memory_order_acquire))
-    return false;
-  *reinterpret_cast<uint32_t*>(slot + 8) = aborted ? 0u : len;
-  *reinterpret_cast<uint32_t*>(slot + 12) = aborted ? TS_SLOT_FLAG_ABORTED : 0u;
-  seq.store(ts_seq_ready(pos), std::memory_order_release);
-  return true;
+static bool ts_q_commit_pos(SharedObj *s, ThreadSharedRegion *r, uint64_t pos, uint32_t len, bool aborted) {
+    if (!aborted && len > r->slot_size)
+        return false;
+    uint8_t *slot = ts_q_slot(s, r, pos);
+    std::atomic_ref<uint64_t> enq(*reinterpret_cast<uint64_t *>(ts_q_enq_ptr(s)));
+    // 先校验 token 已被 reserve 推进 enq（对齐 ts_q_release_pos）；未预留的 token 不得触槽。
+    if (enq.load(std::memory_order_acquire) <= pos)
+        return false;
+    std::atomic_ref<uint64_t> seq(*reinterpret_cast<uint64_t *>(slot));
+    // 只允许 RESERVED -> COMMITTING：FREE/READY/陈旧代际 token 都失败，杜绝 commit 抢占。
+    uint64_t exp = ts_seq_reserved(pos);
+    if (!seq.compare_exchange_strong(exp, ts_seq_committing(pos), std::memory_order_acq_rel, std::memory_order_acquire))
+        return false;
+    *reinterpret_cast<uint32_t *>(slot + 8) = aborted ? 0u : len;
+    *reinterpret_cast<uint32_t *>(slot + 12) = aborted ? TS_SLOT_FLAG_ABORTED : 0u;
+    seq.store(ts_seq_ready(pos), std::memory_order_release);
+    return true;
 }
 
-static bool ts_q_release_pos(SharedObj* s, ThreadSharedRegion* r, uint64_t pos) {
-  uint8_t* slot = ts_q_slot(s, r, pos);
-  std::atomic_ref<uint64_t> seq(*reinterpret_cast<uint64_t*>(slot));
-  uint64_t dq = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(ts_q_deq_ptr(s)))
-                    .load(std::memory_order_acquire);
-  if (dq <= pos) return false;  // 尚未被 acquire 认领
-  // CAS READY -> FREE：重复/并发 release 同 token 只有一个能释放，避免第二次把已复用槽的新 seq 覆盖。
-  uint64_t exp = ts_seq_ready(pos);
-  return seq.compare_exchange_strong(exp, ts_seq_free(pos + r->cap), std::memory_order_acq_rel,
-                                     std::memory_order_acquire);
+static bool ts_q_release_pos(SharedObj *s, ThreadSharedRegion *r, uint64_t pos) {
+    uint8_t *slot = ts_q_slot(s, r, pos);
+    std::atomic_ref<uint64_t> seq(*reinterpret_cast<uint64_t *>(slot));
+    uint64_t dq =
+        std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(ts_q_deq_ptr(s))).load(std::memory_order_acquire);
+    if (dq <= pos)
+        return false; // 尚未被 acquire 认领
+    // CAS READY -> FREE：重复/并发 release 同 token 只有一个能释放，避免第二次把已复用槽的新 seq 覆盖。
+    uint64_t exp = ts_seq_ready(pos);
+    return seq.compare_exchange_strong(exp, ts_seq_free(pos + r->cap), std::memory_order_acq_rel,
+                                       std::memory_order_acquire);
 }
 
 struct TsSlotGuard {
-  SharedObj* s = nullptr;
-  ThreadSharedRegion* r = nullptr;
-  uint64_t pos = 0;
-  int mode = 0;  // 1=reserved(tx), 2=acquired(rx)
-  TsSlotGuard() = default;
-  TsSlotGuard(SharedObj* ss, ThreadSharedRegion* rr, uint64_t p, int m)
-      : s(ss), r(rr), pos(p), mode(m) {}
-  ~TsSlotGuard() {
-    if (mode == 1) ts_q_commit_pos(s, r, pos, 0, true);
-    else if (mode == 2) ts_q_release_pos(s, r, pos);
-  }
-  void disarm() { mode = 0; }
+    SharedObj *s = nullptr;
+    ThreadSharedRegion *r = nullptr;
+    uint64_t pos = 0;
+    int mode = 0; // 1=reserved(tx), 2=acquired(rx)
+    TsSlotGuard() = default;
+    TsSlotGuard(SharedObj *ss, ThreadSharedRegion *rr, uint64_t p, int m) : s(ss), r(rr), pos(p), mode(m) {}
+    ~TsSlotGuard() {
+        if (mode == 1)
+            ts_q_commit_pos(s, r, pos, 0, true);
+        else if (mode == 2)
+            ts_q_release_pos(s, r, pos);
+    }
+    void disarm() { mode = 0; }
 };
 
 // ---------------- 超时 / 等待 ----------------
 struct TsTimeout {
-  bool infinite = true;
-  std::chrono::steady_clock::time_point deadline{};
+    bool infinite = true;
+    std::chrono::steady_clock::time_point deadline{};
 };
 
-static TsTimeout ts_parse_timeout(VM& vm, Value v) {
-  if (v == VAL_UNDEF || v == VAL_NONE) return TsTimeout{};
-  double d;
-  if (!v_as_double_chk(vm, v, &d))
-    pyl_error(vm, EXC_TYPE, "timeout must be a number or None, not %s", pyl_type_name(vm, v));
-  if (d != d) pyl_error(vm, EXC_VALUE, "timeout must not be NaN");
-  if (d < 0) pyl_error(vm, EXC_VALUE, "timeout must be non-negative");
-  if (d > 1e8) d = 1e8;
-  int64_t us = (int64_t)(d * 1e6);
-  return TsTimeout{false, std::chrono::steady_clock::now() + std::chrono::microseconds(us)};
+static TsTimeout ts_parse_timeout(VM &vm, Value v) {
+    if (v == VAL_UNDEF || v == VAL_NONE)
+        return TsTimeout{};
+    double d;
+    if (!v_as_double_chk(vm, v, &d))
+        pyl_error(vm, EXC_TYPE, "timeout must be a number or None, not %s", pyl_type_name(vm, v));
+    if (d != d)
+        pyl_error(vm, EXC_VALUE, "timeout must not be NaN");
+    if (d < 0)
+        pyl_error(vm, EXC_VALUE, "timeout must be non-negative");
+    if (d > 1e8)
+        d = 1e8;
+    int64_t us = (int64_t)(d * 1e6);
+    return TsTimeout{false, std::chrono::steady_clock::now() + std::chrono::microseconds(us)};
 }
 
-static void ts_wait_step(VM& vm, const TsTimeout& to, uint64_t& spins) {
-  if (g_shutdown.load(std::memory_order_acquire))
-    pyl_error(vm, EXC_RUNTIME, "thread_shared is shutting down");
-  if (!to.infinite && std::chrono::steady_clock::now() >= to.deadline)
-    pyl_error(vm, EXC_TIMEOUT, "thread_shared queue timeout");
-  spins++;
-  if (spins < 64) {
-    std::this_thread::yield();
-  } else {
-    if ((spins & 255) == 0) pyl_gc_poll(vm);
-    uint64_t us = spins > 4096 ? 1000 : (spins > 1024 ? 250 : 50);
-    std::this_thread::sleep_for(std::chrono::microseconds(us));
-  }
+static void ts_wait_step(VM &vm, const TsTimeout &to, uint64_t &spins) {
+    if (g_shutdown.load(std::memory_order_acquire))
+        pyl_error(vm, EXC_RUNTIME, "thread_shared is shutting down");
+    if (!to.infinite && std::chrono::steady_clock::now() >= to.deadline)
+        pyl_error(vm, EXC_TIMEOUT, "thread_shared queue timeout");
+    spins++;
+    if (spins < 64) {
+        std::this_thread::yield();
+    } else {
+        if ((spins & 255) == 0)
+            pyl_gc_poll(vm);
+        uint64_t us = spins > 4096 ? 1000 : (spins > 1024 ? 250 : 50);
+        std::this_thread::sleep_for(std::chrono::microseconds(us));
+    }
 }
 
 // ---------------- 句柄解析 ----------------
-static SharedObj* ts_self_obj_impl(VM& vm, uint32_t args_base, const char* who,
-                                   uint32_t want_kind) {
-  Value sv = vm.co->stack[args_base];
-  if (!(v_is_ptr(sv) && v_ptr(sv)->tt == T_SHARED))
-    pyl_error(vm, EXC_TYPE, "%s requires a thread_shared Block", who);
-  SharedObj* s = (SharedObj*)v_ptr(sv);
-  if (want_kind != 0xFFFFFFFFu && s->kind != want_kind) {
-    const char* actual = s->kind == SHARED_KIND_BUFFER ? "Buffer"
-                       : s->kind == SHARED_KIND_ARRAY ? "Array"
-                       : s->kind == SHARED_KIND_QUEUE ? "Queue" : "SharedMap";
-    const char* need = want_kind == SHARED_KIND_BUFFER ? "Buffer"
-                     : want_kind == SHARED_KIND_ARRAY ? "Array"
-                     : want_kind == SHARED_KIND_QUEUE ? "Queue" : "SharedMap";
-    pyl_error(vm, EXC_TYPE, "%s requires a %s block, not %s", who, need, actual);
-  }
-  return s;
+static SharedObj *ts_self_obj_impl(VM &vm, uint32_t args_base, const char *who, uint32_t want_kind) {
+    Value sv = vm.co->stack[args_base];
+    if (!(v_is_ptr(sv) && v_ptr(sv)->tt == T_SHARED))
+        pyl_error(vm, EXC_TYPE, "%s requires a thread_shared Block", who);
+    SharedObj *s = (SharedObj *)v_ptr(sv);
+    if (want_kind != 0xFFFFFFFFu && s->kind != want_kind) {
+        const char *actual = s->kind == SHARED_KIND_BUFFER  ? "Buffer"
+                             : s->kind == SHARED_KIND_ARRAY ? "Array"
+                             : s->kind == SHARED_KIND_QUEUE ? "Queue"
+                                                            : "SharedMap";
+        const char *need = want_kind == SHARED_KIND_BUFFER  ? "Buffer"
+                           : want_kind == SHARED_KIND_ARRAY ? "Array"
+                           : want_kind == SHARED_KIND_QUEUE ? "Queue"
+                                                            : "SharedMap";
+        pyl_error(vm, EXC_TYPE, "%s requires a %s block, not %s", who, need, actual);
+    }
+    return s;
 }
 #define ts_self_obj(vm_, who_, kind_) ts_self_obj_impl((vm_), args_base, (who_), (kind_))
 
-static bool ts_self_is_map(VM& vm, uint32_t args_base, int nargs) {
-  if (nargs < 1) return false;
-  Value sv = vm.co->stack[args_base];
-  return v_is_ptr(sv) && v_ptr(sv)->tt == T_SHARED &&
-         ((SharedObj*)v_ptr(sv))->kind == SHARED_KIND_MAP;
+static bool ts_self_is_map(VM &vm, uint32_t args_base, int nargs) {
+    if (nargs < 1)
+        return false;
+    Value sv = vm.co->stack[args_base];
+    return v_is_ptr(sv) && v_ptr(sv)->tt == T_SHARED && ((SharedObj *)v_ptr(sv))->kind == SHARED_KIND_MAP;
 }
 
 // SharedMap 数值辅助（定义见后；Buffer 同名方法按 self.kind 分派到此处）
-static Value ts_map_num_load_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
-                                  uint32_t width, uint8_t kind, const char* who);
-static Value ts_map_num_store_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
-                                   uint32_t width, uint8_t kind, const char* who);
-static Value ts_map_num_add_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
-                                 uint32_t width, uint8_t kind, const char* who);
-static Value m_ts_map_put(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+static Value ts_map_num_load_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, uint32_t width, uint8_t kind,
+                                  const char *who);
+static Value ts_map_num_store_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, uint32_t width, uint8_t kind,
+                                   const char *who);
+static Value ts_map_num_add_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, uint32_t width, uint8_t kind,
+                                 const char *who);
+static Value m_ts_map_put(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 
-static inline ThreadSharedRegion* ts_region_of(SharedObj* s) {
-  return (ThreadSharedRegion*)s->region;
-}
+static inline ThreadSharedRegion *ts_region_of(SharedObj *s) { return (ThreadSharedRegion *)s->region; }
 
 // ---------------- 原生工厂 ----------------
-static Value n_ts_create_buffer(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  if (nargs < 1)
-    pyl_error(vm, EXC_TYPE, "create_buffer() missing required argument 'size'");
-  if (nargs > 2)
-    pyl_error(vm, EXC_TYPE, "create_buffer() takes at most 2 arguments (%d given)", nargs);
-  Value szv = TSARG(0);
-  Value nv = nargs >= 2 ? TSARG(1) : VAL_UNDEF;
-  ts_apply_one_kw(vm, &nv, kw, "name", "create_buffer");
-  int64_t sz = 0;
-  if (!v_as_int64(vm, szv, &sz))
-    pyl_error(vm, EXC_TYPE, "buffer size must be an integer");
-  if (sz < 0 || (uint64_t)sz > 0xFFFFFFFFull)
-    pyl_error(vm, EXC_VALUE, "invalid buffer size");
-  char nm[96];
-  bool has_name = ts_name_arg(vm, nv, nm, "create_buffer");
-  SharedObj* s = (SharedObj*)gc_alloc(vm, T_SHARED, sizeof(SharedObj));
-  ts_handle_clear(s);
-  ThreadSharedRegion* r = ts_alloc_region(vm, SHARED_KIND_BUFFER, 1, (uint32_t)sz, 0, 0, 0,
-                                          (uint64_t)sz, has_name ? nm : nullptr);
-  r->tc = 'B';
-  ts_register_region(vm, r, has_name);
-  ts_handle_fill(s, r);
-  return v_ptrv(s);
+static Value n_ts_create_buffer(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "create_buffer() missing required argument 'size'");
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "create_buffer() takes at most 2 arguments (%d given)", nargs);
+    Value szv = TSARG(0);
+    Value nv = nargs >= 2 ? TSARG(1) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &nv, kw, "name", "create_buffer");
+    int64_t sz = 0;
+    if (!v_as_int64(vm, szv, &sz))
+        pyl_error(vm, EXC_TYPE, "buffer size must be an integer");
+    if (sz < 0 || (uint64_t)sz > 0xFFFFFFFFull)
+        pyl_error(vm, EXC_VALUE, "invalid buffer size");
+    char nm[96];
+    bool has_name = ts_name_arg(vm, nv, nm, "create_buffer");
+    SharedObj *s = (SharedObj *)gc_alloc(vm, T_SHARED, sizeof(SharedObj));
+    ts_handle_clear(s);
+    ThreadSharedRegion *r =
+        ts_alloc_region(vm, SHARED_KIND_BUFFER, 1, (uint32_t)sz, 0, 0, 0, (uint64_t)sz, has_name ? nm : nullptr);
+    r->tc = 'B';
+    ts_register_region(vm, r, has_name);
+    ts_handle_fill(s, r);
+    return v_ptrv(s);
 }
 
-static Value n_ts_create_array(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  if (nargs < 2)
-    pyl_error(vm, EXC_TYPE, "create_array() missing required arguments");
-  if (nargs > 3)
-    pyl_error(vm, EXC_TYPE, "create_array() takes at most 3 arguments (%d given)", nargs);
-  Str* tcs = ts_need_str(vm, TSARG(0), "create_array");
-  if (tcs->len != 1 || !ts_tc_ok(tcs->data[0]))
-    pyl_error(vm, EXC_VALUE, "bad typecode (must be b, B, h, H, i, I, l, L, q, Q, f or d)");
-  char tc = tcs->data[0];
-  int64_t count = 0;
-  if (!v_as_int64(vm, TSARG(1), &count))
-    pyl_error(vm, EXC_TYPE, "array count must be an integer");
-  if (count < 0 || (uint64_t)count > 0xFFFFFFFFull)
-    pyl_error(vm, EXC_VALUE, "invalid array count");
-  Value nv = nargs >= 3 ? TSARG(2) : VAL_UNDEF;
-  ts_apply_one_kw(vm, &nv, kw, "name", "create_array");
-  char nm[96];
-  bool has_name = ts_name_arg(vm, nv, nm, "create_array");
-  uint32_t isz = mv_itemsize_of((uint8_t)tc);
-  uint64_t data_bytes = (uint64_t)count * (uint64_t)isz;
-  SharedObj* s = (SharedObj*)gc_alloc(vm, T_SHARED, sizeof(SharedObj));
-  ts_handle_clear(s);
-  ThreadSharedRegion* r = ts_alloc_region(vm, SHARED_KIND_ARRAY, isz, (uint32_t)count, 0, 0, 0,
-                                          data_bytes, has_name ? nm : nullptr);
-  r->tc = (uint8_t)tc;
-  ts_register_region(vm, r, has_name);
-  ts_handle_fill(s, r);
-  return v_ptrv(s);
+static Value n_ts_create_array(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs < 2)
+        pyl_error(vm, EXC_TYPE, "create_array() missing required arguments");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "create_array() takes at most 3 arguments (%d given)", nargs);
+    Str *tcs = ts_need_str(vm, TSARG(0), "create_array");
+    if (tcs->len != 1 || !ts_tc_ok(tcs->data[0]))
+        pyl_error(vm, EXC_VALUE, "bad typecode (must be b, B, h, H, i, I, l, L, q, Q, f or d)");
+    char tc = tcs->data[0];
+    int64_t count = 0;
+    if (!v_as_int64(vm, TSARG(1), &count))
+        pyl_error(vm, EXC_TYPE, "array count must be an integer");
+    if (count < 0 || (uint64_t)count > 0xFFFFFFFFull)
+        pyl_error(vm, EXC_VALUE, "invalid array count");
+    Value nv = nargs >= 3 ? TSARG(2) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &nv, kw, "name", "create_array");
+    char nm[96];
+    bool has_name = ts_name_arg(vm, nv, nm, "create_array");
+    uint32_t isz = mv_itemsize_of((uint8_t)tc);
+    uint64_t data_bytes = (uint64_t)count * (uint64_t)isz;
+    SharedObj *s = (SharedObj *)gc_alloc(vm, T_SHARED, sizeof(SharedObj));
+    ts_handle_clear(s);
+    ThreadSharedRegion *r =
+        ts_alloc_region(vm, SHARED_KIND_ARRAY, isz, (uint32_t)count, 0, 0, 0, data_bytes, has_name ? nm : nullptr);
+    r->tc = (uint8_t)tc;
+    ts_register_region(vm, r, has_name);
+    ts_handle_fill(s, r);
+    return v_ptrv(s);
 }
 
-static Value n_ts_create_queue(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  if (nargs < 2)
-    pyl_error(vm, EXC_TYPE, "create_queue() missing required arguments");
-  if (nargs > 3)
-    pyl_error(vm, EXC_TYPE, "create_queue() takes at most 3 arguments (%d given)", nargs);
-  int64_t req_cap = 0, slot_size = 0;
-  if (!v_as_int64(vm, TSARG(0), &req_cap))
-    pyl_error(vm, EXC_TYPE, "queue capacity must be an integer");
-  if (!v_as_int64(vm, TSARG(1), &slot_size))
-    pyl_error(vm, EXC_TYPE, "queue slot_size must be an integer");
-  if (req_cap < 1 || req_cap > (1 << 20))
-    pyl_error(vm, EXC_VALUE, "queue capacity must be in [1, 2^20]");
-  uint32_t cap = 1;
-  while ((int64_t)cap < req_cap) cap <<= 1;
-  if (slot_size < 8 || slot_size > 0x3FFFFFFFll)
-    pyl_error(vm, EXC_VALUE, "queue slot_size must be >= 8");
-  uint32_t slot_sz = (uint32_t)slot_size;
-  uint64_t stride64 = align_up64((uint64_t)TS_QUEUE_SLOT_HDR + slot_sz, 64);
-  if (stride64 > 0xFFFFFFFFull) pyl_error(vm, EXC_VALUE, "queue slot_size too large");
-  uint32_t stride = (uint32_t)stride64;
-  uint64_t data_bytes = (uint64_t)TS_QUEUE_CTRL_BYTES + (uint64_t)cap * stride64;
-  Value nv = nargs >= 3 ? TSARG(2) : VAL_UNDEF;
-  ts_apply_one_kw(vm, &nv, kw, "name", "create_queue");
-  char nm[96];
-  bool has_name = ts_name_arg(vm, nv, nm, "create_queue");
-  SharedObj* s = (SharedObj*)gc_alloc(vm, T_SHARED, sizeof(SharedObj));
-  ts_handle_clear(s);
-  ThreadSharedRegion* r = ts_alloc_region(vm, SHARED_KIND_QUEUE, 1, 0, slot_sz, cap, stride,
-                                          data_bytes, has_name ? nm : nullptr);
-  r->tc = 'B';
-  ts_register_region(vm, r, has_name);
-  ts_handle_fill(s, r);
-  return v_ptrv(s);
+static Value n_ts_create_queue(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs < 2)
+        pyl_error(vm, EXC_TYPE, "create_queue() missing required arguments");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "create_queue() takes at most 3 arguments (%d given)", nargs);
+    int64_t req_cap = 0, slot_size = 0;
+    if (!v_as_int64(vm, TSARG(0), &req_cap))
+        pyl_error(vm, EXC_TYPE, "queue capacity must be an integer");
+    if (!v_as_int64(vm, TSARG(1), &slot_size))
+        pyl_error(vm, EXC_TYPE, "queue slot_size must be an integer");
+    if (req_cap < 1 || req_cap > (1 << 20))
+        pyl_error(vm, EXC_VALUE, "queue capacity must be in [1, 2^20]");
+    uint32_t cap = 1;
+    while ((int64_t)cap < req_cap)
+        cap <<= 1;
+    if (slot_size < 8 || slot_size > 0x3FFFFFFFll)
+        pyl_error(vm, EXC_VALUE, "queue slot_size must be >= 8");
+    uint32_t slot_sz = (uint32_t)slot_size;
+    uint64_t stride64 = align_up64((uint64_t)TS_QUEUE_SLOT_HDR + slot_sz, 64);
+    if (stride64 > 0xFFFFFFFFull)
+        pyl_error(vm, EXC_VALUE, "queue slot_size too large");
+    uint32_t stride = (uint32_t)stride64;
+    uint64_t data_bytes = (uint64_t)TS_QUEUE_CTRL_BYTES + (uint64_t)cap * stride64;
+    Value nv = nargs >= 3 ? TSARG(2) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &nv, kw, "name", "create_queue");
+    char nm[96];
+    bool has_name = ts_name_arg(vm, nv, nm, "create_queue");
+    SharedObj *s = (SharedObj *)gc_alloc(vm, T_SHARED, sizeof(SharedObj));
+    ts_handle_clear(s);
+    ThreadSharedRegion *r =
+        ts_alloc_region(vm, SHARED_KIND_QUEUE, 1, 0, slot_sz, cap, stride, data_bytes, has_name ? nm : nullptr);
+    r->tc = 'B';
+    ts_register_region(vm, r, has_name);
+    ts_handle_fill(s, r);
+    return v_ptrv(s);
 }
 
-static Value n_ts_create_map(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  if (nargs < 2)
-    pyl_error(vm, EXC_TYPE, "create_map() missing required arguments");
-  if (nargs > 3)
-    pyl_error(vm, EXC_TYPE, "create_map() takes at most 3 arguments (%d given)", nargs);
-  int64_t req_buckets = 0, arena_size = 0;
-  if (!v_as_int64(vm, TSARG(0), &req_buckets))
-    pyl_error(vm, EXC_TYPE, "map capacity must be an integer");
-  if (!v_as_int64(vm, TSARG(1), &arena_size))
-    pyl_error(vm, EXC_TYPE, "map arena_size must be an integer");
-  if (req_buckets < 1 || req_buckets > (1 << 20))
-    pyl_error(vm, EXC_VALUE, "map capacity must be in [1, 2^20]");
-  uint32_t bucket_cap = 1;
-  while ((int64_t)bucket_cap < req_buckets) bucket_cap <<= 1;
-  if (arena_size < 64 || arena_size > 0x7FFFFFFFll)
-    pyl_error(vm, EXC_VALUE, "map arena_size must be in [64, 2^31-1]");
-  uint64_t arena_off = align_up64((uint64_t)TS_MAP_BUCKETS_OFF +
-                                      (uint64_t)bucket_cap * TS_MAP_BUCKET_SIZE,
-                                  64);
-  uint64_t data_bytes = arena_off + (uint64_t)arena_size;
-  Value nv = nargs >= 3 ? TSARG(2) : VAL_UNDEF;
-  ts_apply_one_kw(vm, &nv, kw, "name", "create_map");
-  char nm[96];
-  bool has_name = ts_name_arg(vm, nv, nm, "create_map");
-  SharedObj* s = (SharedObj*)gc_alloc(vm, T_SHARED, sizeof(SharedObj));
-  ts_handle_clear(s);
-  ThreadSharedRegion* r = ts_alloc_region(vm, SHARED_KIND_MAP, 1, bucket_cap, 0, 0, 0,
-                                          data_bytes, has_name ? nm : nullptr);
-  r->tc = 'B';
-  uint8_t* base = (uint8_t*)r + r->data_off;
-  *(uint64_t*)(base + TS_MAP_BUMP_OFF) = arena_off;  // 初始 bump=arena 起点
-  ts_register_region(vm, r, has_name);
-  ts_handle_fill(s, r);
-  return v_ptrv(s);
+static Value n_ts_create_map(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs < 2)
+        pyl_error(vm, EXC_TYPE, "create_map() missing required arguments");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "create_map() takes at most 3 arguments (%d given)", nargs);
+    int64_t req_buckets = 0, arena_size = 0;
+    if (!v_as_int64(vm, TSARG(0), &req_buckets))
+        pyl_error(vm, EXC_TYPE, "map capacity must be an integer");
+    if (!v_as_int64(vm, TSARG(1), &arena_size))
+        pyl_error(vm, EXC_TYPE, "map arena_size must be an integer");
+    if (req_buckets < 1 || req_buckets > (1 << 20))
+        pyl_error(vm, EXC_VALUE, "map capacity must be in [1, 2^20]");
+    uint32_t bucket_cap = 1;
+    while ((int64_t)bucket_cap < req_buckets)
+        bucket_cap <<= 1;
+    if (arena_size < 64 || arena_size > 0x7FFFFFFFll)
+        pyl_error(vm, EXC_VALUE, "map arena_size must be in [64, 2^31-1]");
+    uint64_t arena_off = align_up64((uint64_t)TS_MAP_BUCKETS_OFF + (uint64_t)bucket_cap * TS_MAP_BUCKET_SIZE, 64);
+    uint64_t data_bytes = arena_off + (uint64_t)arena_size;
+    Value nv = nargs >= 3 ? TSARG(2) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &nv, kw, "name", "create_map");
+    char nm[96];
+    bool has_name = ts_name_arg(vm, nv, nm, "create_map");
+    SharedObj *s = (SharedObj *)gc_alloc(vm, T_SHARED, sizeof(SharedObj));
+    ts_handle_clear(s);
+    ThreadSharedRegion *r =
+        ts_alloc_region(vm, SHARED_KIND_MAP, 1, bucket_cap, 0, 0, 0, data_bytes, has_name ? nm : nullptr);
+    r->tc = 'B';
+    uint8_t *base = (uint8_t *)r + r->data_off;
+    *(uint64_t *)(base + TS_MAP_BUMP_OFF) = arena_off; // 初始 bump=arena 起点
+    ts_register_region(vm, r, has_name);
+    ts_handle_fill(s, r);
+    return v_ptrv(s);
 }
 
-static Value n_ts_open(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  if (nargs != 1) pyl_error(vm, EXC_TYPE, "open() takes exactly 1 argument");
-  Str* ns = ts_need_str(vm, TSARG(0), "open");
-  if (ns->len > 95) pyl_error(vm, EXC_VALUE, "shared region name too long (max 95 bytes)");
-  SharedObj* s = (SharedObj*)gc_alloc(vm, T_SHARED, sizeof(SharedObj));
-  ts_handle_clear(s);
-  ThreadSharedRegion* r = nullptr;
-  {
-    TsRegistry& reg = ts_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
-    auto it = reg.by_name.find(std::string(ns->data, ns->len));
-    if (it != reg.by_name.end()) {
-      r = it->second;
-      if (r && r->magic == TS_REGION_MAGIC) r->refs++;
-      else r = nullptr;
-    }
-  }
-  if (!r) pyl_error(vm, EXC_VALUE, "unknown shared region name");
-  ts_handle_fill(s, r);
-  return v_ptrv(s);
-}
-
-static Value n_ts_attach(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  if (nargs != 1) pyl_error(vm, EXC_TYPE, "attach() takes exactly 1 argument");
-  int64_t id = 0;
-  if (!v_as_int64(vm, TSARG(0), &id))
-    pyl_error(vm, EXC_TYPE, "attach() id must be an integer");
-  if (id <= 0) pyl_error(vm, EXC_VALUE, "unknown shared region id");
-  SharedObj* s = (SharedObj*)gc_alloc(vm, T_SHARED, sizeof(SharedObj));
-  ts_handle_clear(s);
-  ThreadSharedRegion* r = nullptr;
-  {
-    TsRegistry& reg = ts_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
-    auto it = reg.by_id.find((uint64_t)id);
-    if (it != reg.by_id.end()) {
-      r = it->second;
-      if (r && r->magic == TS_REGION_MAGIC) r->refs++;
-      else r = nullptr;
-    }
-  }
-  if (!r) pyl_error(vm, EXC_VALUE, "unknown shared region id");
-  ts_handle_fill(s, r);
-  return v_ptrv(s);
-}
-
-static Value n_ts_region_id(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  if (nargs != 1) pyl_error(vm, EXC_TYPE, "region_id() takes exactly 1 argument");
-  Value bv = TSARG(0);
-  if (!(v_is_ptr(bv) && v_ptr(bv)->tt == T_SHARED))
-    pyl_error(vm, EXC_TYPE, "region_id() expects a Block");
-  SharedObj* s = (SharedObj*)v_ptr(bv);
-  ThreadSharedRegion* r = ts_region_of(s);
-  if (!r) pyl_error(vm, EXC_VALUE, "invalid shared region handle");
-  return pyl_int(vm, (int64_t)r->id);
-}
-
-static Value n_ts_unlink(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  if (nargs != 1) pyl_error(vm, EXC_TYPE, "unlink() takes exactly 1 argument");
-  Str* ns = ts_need_str(vm, TSARG(0), "unlink");
-  if (ns->len > 95) pyl_error(vm, EXC_VALUE, "shared region name too long (max 95 bytes)");
-  ThreadSharedRegion* freed = nullptr;
-  bool not_found = false;
-  {
-    TsRegistry& reg = ts_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
-    auto it = reg.by_name.find(std::string(ns->data, ns->len));
-    if (it == reg.by_name.end()) {
-      // 不得在持锁期间 pyl_error：异常构造/终结器可能重入共享区 API 造成自死锁（M5）
-      not_found = true;
-    } else {
-      ThreadSharedRegion* r = it->second;
-      reg.by_name.erase(it);
-      if (r) {
-        if (r->magic == TS_REGION_MAGIC && r->refs > 0) {
-          r->refs--;
-          if (r->refs == 0) {
-            reg.by_id.erase(r->id);
-            r->magic = 0;
-            freed = r;
-          }
+static Value n_ts_open(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs != 1)
+        pyl_error(vm, EXC_TYPE, "open() takes exactly 1 argument");
+    Str *ns = ts_need_str(vm, TSARG(0), "open");
+    if (ns->len > 95)
+        pyl_error(vm, EXC_VALUE, "shared region name too long (max 95 bytes)");
+    SharedObj *s = (SharedObj *)gc_alloc(vm, T_SHARED, sizeof(SharedObj));
+    ts_handle_clear(s);
+    ThreadSharedRegion *r = nullptr;
+    {
+        TsRegistry &reg = ts_reg();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        auto it = reg.by_name.find(std::string(ns->data, ns->len));
+        if (it != reg.by_name.end()) {
+            r = it->second;
+            if (r && r->magic == TS_REGION_MAGIC)
+                r->refs++;
+            else
+                r = nullptr;
         }
-      }
     }
-  }
-  if (not_found) pyl_error(vm, EXC_VALUE, "unknown shared region name");
-  if (freed) ts_free_region(freed);
-  return VAL_NONE;
+    if (!r)
+        pyl_error(vm, EXC_VALUE, "unknown shared region name");
+    ts_handle_fill(s, r);
+    return v_ptrv(s);
+}
+
+static Value n_ts_attach(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs != 1)
+        pyl_error(vm, EXC_TYPE, "attach() takes exactly 1 argument");
+    int64_t id = 0;
+    if (!v_as_int64(vm, TSARG(0), &id))
+        pyl_error(vm, EXC_TYPE, "attach() id must be an integer");
+    if (id <= 0)
+        pyl_error(vm, EXC_VALUE, "unknown shared region id");
+    SharedObj *s = (SharedObj *)gc_alloc(vm, T_SHARED, sizeof(SharedObj));
+    ts_handle_clear(s);
+    ThreadSharedRegion *r = nullptr;
+    {
+        TsRegistry &reg = ts_reg();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        auto it = reg.by_id.find((uint64_t)id);
+        if (it != reg.by_id.end()) {
+            r = it->second;
+            if (r && r->magic == TS_REGION_MAGIC)
+                r->refs++;
+            else
+                r = nullptr;
+        }
+    }
+    if (!r)
+        pyl_error(vm, EXC_VALUE, "unknown shared region id");
+    ts_handle_fill(s, r);
+    return v_ptrv(s);
+}
+
+static Value n_ts_region_id(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs != 1)
+        pyl_error(vm, EXC_TYPE, "region_id() takes exactly 1 argument");
+    Value bv = TSARG(0);
+    if (!(v_is_ptr(bv) && v_ptr(bv)->tt == T_SHARED))
+        pyl_error(vm, EXC_TYPE, "region_id() expects a Block");
+    SharedObj *s = (SharedObj *)v_ptr(bv);
+    ThreadSharedRegion *r = ts_region_of(s);
+    if (!r)
+        pyl_error(vm, EXC_VALUE, "invalid shared region handle");
+    return pyl_int(vm, (int64_t)r->id);
+}
+
+static Value n_ts_unlink(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs != 1)
+        pyl_error(vm, EXC_TYPE, "unlink() takes exactly 1 argument");
+    Str *ns = ts_need_str(vm, TSARG(0), "unlink");
+    if (ns->len > 95)
+        pyl_error(vm, EXC_VALUE, "shared region name too long (max 95 bytes)");
+    ThreadSharedRegion *freed = nullptr;
+    bool not_found = false;
+    {
+        TsRegistry &reg = ts_reg();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        auto it = reg.by_name.find(std::string(ns->data, ns->len));
+        if (it == reg.by_name.end()) {
+            // 不得在持锁期间 pyl_error：异常构造/终结器可能重入共享区 API 造成自死锁（M5）
+            not_found = true;
+        } else {
+            ThreadSharedRegion *r = it->second;
+            reg.by_name.erase(it);
+            if (r) {
+                if (r->magic == TS_REGION_MAGIC && r->refs > 0) {
+                    r->refs--;
+                    if (r->refs == 0) {
+                        reg.by_id.erase(r->id);
+                        r->magic = 0;
+                        freed = r;
+                    }
+                }
+            }
+        }
+    }
+    if (not_found)
+        pyl_error(vm, EXC_VALUE, "unknown shared region name");
+    if (freed)
+        ts_free_region(freed);
+    return VAL_NONE;
 }
 
 // ---------------- Buffer/Array/Queue 方法 ----------------
-static Value m_ts_view(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  const char* who = "view";
-  if (nargs > 4) pyl_error(vm, EXC_TYPE, "view() takes at most 3 arguments (%d given)", nargs - 1);
-  Value ov = VAL_UNDEF, lv = VAL_UNDEF, rv = VAL_UNDEF;
-  if (nargs >= 2) ov = ARG(1);
-  if (nargs >= 3) lv = ARG(2);
-  if (nargs >= 4) rv = ARG(3);
-  static const char* const view_keys[] = {"offset", "length", "readonly"};
-  ts_reject_other_kw(vm, kw, view_keys, 3, who);
-  ts_apply_kw(vm, &ov, kw, "offset", who);
-  ts_apply_kw(vm, &lv, kw, "length", who);
-  ts_apply_kw(vm, &rv, kw, "readonly", who);
-  SharedObj* s = ts_self_obj(vm, who, 0xFFFFFFFFu);
-  if (s->kind != SHARED_KIND_BUFFER && s->kind != SHARED_KIND_ARRAY)
-    pyl_error(vm, EXC_TYPE, "view() is only supported on Buffer/Array blocks");
-  int64_t off = 0;
-  if (ov != VAL_UNDEF && ov != VAL_NONE) {
-    if (!v_as_int64(vm, ov, &off))
-      pyl_error(vm, EXC_TYPE, "view offset must be an integer");
-  }
-  if (off < 0 || (uint64_t)off > s->len)
-    pyl_error(vm, EXC_VALUE, "view offset out of range");
-  int64_t len = (int64_t)s->len - off;
-  if (lv != VAL_UNDEF && lv != VAL_NONE) {
-    if (!v_as_int64(vm, lv, &len))
-      pyl_error(vm, EXC_TYPE, "view length must be an integer");
-    if (len < 0 || (uint64_t)len > (uint64_t)s->len - (uint64_t)off)
-      pyl_error(vm, EXC_VALUE, "view length out of range");
-  }
-  bool ro = false;
-  if (rv != VAL_UNDEF) ro = pyl_truthy(vm, rv);
-  return pyl_new_shared_view(vm, MSELF, (uint32_t)off, (uint32_t)len, 1, ro ? 1 : 0);
+static Value m_ts_view(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    const char *who = "view";
+    if (nargs > 4)
+        pyl_error(vm, EXC_TYPE, "view() takes at most 3 arguments (%d given)", nargs - 1);
+    Value ov = VAL_UNDEF, lv = VAL_UNDEF, rv = VAL_UNDEF;
+    if (nargs >= 2)
+        ov = ARG(1);
+    if (nargs >= 3)
+        lv = ARG(2);
+    if (nargs >= 4)
+        rv = ARG(3);
+    static const char *const view_keys[] = {"offset", "length", "readonly"};
+    ts_reject_other_kw(vm, kw, view_keys, 3, who);
+    ts_apply_kw(vm, &ov, kw, "offset", who);
+    ts_apply_kw(vm, &lv, kw, "length", who);
+    ts_apply_kw(vm, &rv, kw, "readonly", who);
+    SharedObj *s = ts_self_obj(vm, who, 0xFFFFFFFFu);
+    if (s->kind != SHARED_KIND_BUFFER && s->kind != SHARED_KIND_ARRAY)
+        pyl_error(vm, EXC_TYPE, "view() is only supported on Buffer/Array blocks");
+    int64_t off = 0;
+    if (ov != VAL_UNDEF && ov != VAL_NONE) {
+        if (!v_as_int64(vm, ov, &off))
+            pyl_error(vm, EXC_TYPE, "view offset must be an integer");
+    }
+    if (off < 0 || (uint64_t)off > s->len)
+        pyl_error(vm, EXC_VALUE, "view offset out of range");
+    int64_t len = (int64_t)s->len - off;
+    if (lv != VAL_UNDEF && lv != VAL_NONE) {
+        if (!v_as_int64(vm, lv, &len))
+            pyl_error(vm, EXC_TYPE, "view length must be an integer");
+        if (len < 0 || (uint64_t)len > (uint64_t)s->len - (uint64_t)off)
+            pyl_error(vm, EXC_VALUE, "view length out of range");
+    }
+    bool ro = false;
+    if (rv != VAL_UNDEF)
+        ro = pyl_truthy(vm, rv);
+    return pyl_new_shared_view(vm, MSELF, (uint32_t)off, (uint32_t)len, 1, ro ? 1 : 0);
 }
 
-static Value m_ts_read(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(2, "read");
-  if (nargs > 3) pyl_error(vm, EXC_TYPE, "read() takes 2 arguments (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "read", SHARED_KIND_BUFFER);
-  int64_t off = 0, len = 0;
-  if (!v_as_int64(vm, ARG(1), &off) || !v_as_int64(vm, ARG(2), &len))
-    pyl_error(vm, EXC_TYPE, "read offset/length must be integers");
-  if (off < 0 || len < 0 || (uint64_t)off > s->len ||
-      (uint64_t)len > (uint64_t)s->len - (uint64_t)off)
-    pyl_error(vm, EXC_VALUE, "read range out of bounds");
-  return v_ptrv(pyl_new_bytes(vm, s->data + off, (uint32_t)len));
+static Value m_ts_read(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(2, "read");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "read() takes 2 arguments (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "read", SHARED_KIND_BUFFER);
+    int64_t off = 0, len = 0;
+    if (!v_as_int64(vm, ARG(1), &off) || !v_as_int64(vm, ARG(2), &len))
+        pyl_error(vm, EXC_TYPE, "read offset/length must be integers");
+    if (off < 0 || len < 0 || (uint64_t)off > s->len || (uint64_t)len > (uint64_t)s->len - (uint64_t)off)
+        pyl_error(vm, EXC_VALUE, "read range out of bounds");
+    return v_ptrv(pyl_new_bytes(vm, s->data + off, (uint32_t)len));
 }
 
-static Value m_ts_write(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(2, "write");
-  if (nargs > 3) pyl_error(vm, EXC_TYPE, "write() takes 2 arguments (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "write", SHARED_KIND_BUFFER);
-  int64_t off = 0;
-  if (!v_as_int64(vm, ARG(1), &off))
-    pyl_error(vm, EXC_TYPE, "write offset must be an integer");
-  const uint8_t* p = nullptr;
-  uint32_t n = 0;
-  ts_bytes_arg(vm, ARG(2), &p, &n, "write");
-  if (off < 0 || (uint64_t)off > s->len || (uint64_t)n > (uint64_t)s->len - (uint64_t)off)
-    pyl_error(vm, EXC_VALUE, "write range out of bounds");
-  if (n) memmove(s->data + off, p, n);
-  return VAL_NONE;
+static Value m_ts_write(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(2, "write");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "write() takes 2 arguments (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "write", SHARED_KIND_BUFFER);
+    int64_t off = 0;
+    if (!v_as_int64(vm, ARG(1), &off))
+        pyl_error(vm, EXC_TYPE, "write offset must be an integer");
+    const uint8_t *p = nullptr;
+    uint32_t n = 0;
+    ts_bytes_arg(vm, ARG(2), &p, &n, "write");
+    if (off < 0 || (uint64_t)off > s->len || (uint64_t)n > (uint64_t)s->len - (uint64_t)off)
+        pyl_error(vm, EXC_VALUE, "write range out of bounds");
+    if (n)
+        memmove(s->data + off, p, n);
+    return VAL_NONE;
 }
 
-static Value m_ts_fill(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "fill");
-  if (nargs > 2) pyl_error(vm, EXC_TYPE, "fill() takes 1 argument (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "fill", SHARED_KIND_BUFFER);
-  int64_t val = 0;
-  if (!v_as_int64(vm, ARG(1), &val))
-    pyl_error(vm, EXC_TYPE, "fill value must be an integer");
-  if (val < 0 || val > 255) pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
-  if (s->len) memset(s->data, (int)val, s->len);
-  return VAL_NONE;
+static Value m_ts_fill(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "fill");
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "fill() takes 1 argument (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "fill", SHARED_KIND_BUFFER);
+    int64_t val = 0;
+    if (!v_as_int64(vm, ARG(1), &val))
+        pyl_error(vm, EXC_TYPE, "fill value must be an integer");
+    if (val < 0 || val > 255)
+        pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
+    if (s->len)
+        memset(s->data, (int)val, s->len);
+    return VAL_NONE;
 }
 
-static uint8_t* ts_buf_ptr(VM& vm, SharedObj* s, Value offv, uint32_t width, uint32_t align,
-                           const char* who) {
-  int64_t off = 0;
-  if (!v_as_int64(vm, offv, &off))
-    pyl_error(vm, EXC_TYPE, "%s offset must be an integer, not %s", who, pyl_type_name(vm, offv));
-  if (off < 0 || (uint64_t)off + width > s->len)
-    pyl_error(vm, EXC_VALUE, "%s offset out of range", who);
-  if (align > 1 && ((uint64_t)off & (uint64_t)(align - 1)) != 0)
-    pyl_error(vm, EXC_VALUE, "%s offset must be %u-byte aligned", who, align);
-  return s->data + off;
+static uint8_t *ts_buf_ptr(VM &vm, SharedObj *s, Value offv, uint32_t width, uint32_t align, const char *who) {
+    int64_t off = 0;
+    if (!v_as_int64(vm, offv, &off))
+        pyl_error(vm, EXC_TYPE, "%s offset must be an integer, not %s", who, pyl_type_name(vm, offv));
+    if (off < 0 || (uint64_t)off + width > s->len)
+        pyl_error(vm, EXC_VALUE, "%s offset out of range", who);
+    if (align > 1 && ((uint64_t)off & (uint64_t)(align - 1)) != 0)
+        pyl_error(vm, EXC_VALUE, "%s offset must be %u-byte aligned", who, align);
+    return s->data + off;
 }
 
-static Value m_ts_load_i64(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  if (ts_self_is_map(vm, args_base, nargs))
-    return ts_map_num_load_impl(vm, args_base, nargs, kw, 8, 0, "load_i64");
-  MNEED(1, "load_i64");
-  if (nargs > 2) pyl_error(vm, EXC_TYPE, "load_i64() takes 1 argument (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "load_i64", SHARED_KIND_BUFFER);
-  uint8_t* p = ts_buf_ptr(vm, s, ARG(1), 8, 8, "load_i64");
-  int64_t v = std::atomic_ref<int64_t>(*reinterpret_cast<int64_t*>(p))
-                  .load(std::memory_order_seq_cst);
-  return pyl_int(vm, v);
+static Value m_ts_load_i64(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (ts_self_is_map(vm, args_base, nargs))
+        return ts_map_num_load_impl(vm, args_base, nargs, kw, 8, 0, "load_i64");
+    MNEED(1, "load_i64");
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "load_i64() takes 1 argument (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "load_i64", SHARED_KIND_BUFFER);
+    uint8_t *p = ts_buf_ptr(vm, s, ARG(1), 8, 8, "load_i64");
+    int64_t v = std::atomic_ref<int64_t>(*reinterpret_cast<int64_t *>(p)).load(std::memory_order_seq_cst);
+    return pyl_int(vm, v);
 }
 
-static Value m_ts_load_i32(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  if (ts_self_is_map(vm, args_base, nargs))
-    return ts_map_num_load_impl(vm, args_base, nargs, kw, 4, 0, "load_i32");
-  MNEED(1, "load_i32");
-  if (nargs > 2) pyl_error(vm, EXC_TYPE, "load_i32() takes 1 argument (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "load_i32", SHARED_KIND_BUFFER);
-  uint8_t* p = ts_buf_ptr(vm, s, ARG(1), 4, 4, "load_i32");
-  int32_t v = std::atomic_ref<int32_t>(*reinterpret_cast<int32_t*>(p))
-                  .load(std::memory_order_seq_cst);
-  return pyl_int(vm, (int64_t)v);
+static Value m_ts_load_i32(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (ts_self_is_map(vm, args_base, nargs))
+        return ts_map_num_load_impl(vm, args_base, nargs, kw, 4, 0, "load_i32");
+    MNEED(1, "load_i32");
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "load_i32() takes 1 argument (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "load_i32", SHARED_KIND_BUFFER);
+    uint8_t *p = ts_buf_ptr(vm, s, ARG(1), 4, 4, "load_i32");
+    int32_t v = std::atomic_ref<int32_t>(*reinterpret_cast<int32_t *>(p)).load(std::memory_order_seq_cst);
+    return pyl_int(vm, (int64_t)v);
 }
 
-static Value m_ts_load_f64(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  if (ts_self_is_map(vm, args_base, nargs))
-    return ts_map_num_load_impl(vm, args_base, nargs, kw, 8, 2, "load_f64");
-  MNEED(1, "load_f64");
-  if (nargs > 2) pyl_error(vm, EXC_TYPE, "load_f64() takes 1 argument (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "load_f64", SHARED_KIND_BUFFER);
-  uint8_t* p = ts_buf_ptr(vm, s, ARG(1), 8, 8, "load_f64");
-  uint64_t bits = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(p))
-                      .load(std::memory_order_seq_cst);
-  double d;
-  memcpy(&d, &bits, 8);
-  return pyl_float(vm, d);
+static Value m_ts_load_f64(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (ts_self_is_map(vm, args_base, nargs))
+        return ts_map_num_load_impl(vm, args_base, nargs, kw, 8, 2, "load_f64");
+    MNEED(1, "load_f64");
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "load_f64() takes 1 argument (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "load_f64", SHARED_KIND_BUFFER);
+    uint8_t *p = ts_buf_ptr(vm, s, ARG(1), 8, 8, "load_f64");
+    uint64_t bits = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(p)).load(std::memory_order_seq_cst);
+    double d;
+    memcpy(&d, &bits, 8);
+    return pyl_float(vm, d);
 }
 
-static Value m_ts_store_i64(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  if (ts_self_is_map(vm, args_base, nargs))
-    return ts_map_num_store_impl(vm, args_base, nargs, kw, 8, 0, "store_i64");
-  MNEED(2, "store_i64");
-  if (nargs > 3) pyl_error(vm, EXC_TYPE, "store_i64() takes 2 arguments (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "store_i64", SHARED_KIND_BUFFER);
-  uint8_t* p = ts_buf_ptr(vm, s, ARG(1), 8, 8, "store_i64");
-  int64_t v = 0;
-  if (!v_as_int64(vm, ARG(2), &v))
-    pyl_error(vm, EXC_TYPE, "store_i64 value must be an integer");
-  std::atomic_ref<int64_t>(*reinterpret_cast<int64_t*>(p)).store(v, std::memory_order_seq_cst);
-  return VAL_NONE;
+static Value m_ts_store_i64(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (ts_self_is_map(vm, args_base, nargs))
+        return ts_map_num_store_impl(vm, args_base, nargs, kw, 8, 0, "store_i64");
+    MNEED(2, "store_i64");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "store_i64() takes 2 arguments (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "store_i64", SHARED_KIND_BUFFER);
+    uint8_t *p = ts_buf_ptr(vm, s, ARG(1), 8, 8, "store_i64");
+    int64_t v = 0;
+    if (!v_as_int64(vm, ARG(2), &v))
+        pyl_error(vm, EXC_TYPE, "store_i64 value must be an integer");
+    std::atomic_ref<int64_t>(*reinterpret_cast<int64_t *>(p)).store(v, std::memory_order_seq_cst);
+    return VAL_NONE;
 }
 
-static Value m_ts_store_i32(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  if (ts_self_is_map(vm, args_base, nargs))
-    return ts_map_num_store_impl(vm, args_base, nargs, kw, 4, 0, "store_i32");
-  MNEED(2, "store_i32");
-  if (nargs > 3) pyl_error(vm, EXC_TYPE, "store_i32() takes 2 arguments (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "store_i32", SHARED_KIND_BUFFER);
-  uint8_t* p = ts_buf_ptr(vm, s, ARG(1), 4, 4, "store_i32");
-  int64_t v = 0;
-  if (!v_as_int64(vm, ARG(2), &v))
-    pyl_error(vm, EXC_TYPE, "store_i32 value must be an integer");
-  if (v < INT32_MIN || v > INT32_MAX)
-    pyl_error(vm, EXC_VALUE, "store_i32 value out of range");
-  std::atomic_ref<int32_t>(*reinterpret_cast<int32_t*>(p))
-      .store((int32_t)v, std::memory_order_seq_cst);
-  return VAL_NONE;
+static Value m_ts_store_i32(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (ts_self_is_map(vm, args_base, nargs))
+        return ts_map_num_store_impl(vm, args_base, nargs, kw, 4, 0, "store_i32");
+    MNEED(2, "store_i32");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "store_i32() takes 2 arguments (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "store_i32", SHARED_KIND_BUFFER);
+    uint8_t *p = ts_buf_ptr(vm, s, ARG(1), 4, 4, "store_i32");
+    int64_t v = 0;
+    if (!v_as_int64(vm, ARG(2), &v))
+        pyl_error(vm, EXC_TYPE, "store_i32 value must be an integer");
+    if (v < INT32_MIN || v > INT32_MAX)
+        pyl_error(vm, EXC_VALUE, "store_i32 value out of range");
+    std::atomic_ref<int32_t>(*reinterpret_cast<int32_t *>(p)).store((int32_t)v, std::memory_order_seq_cst);
+    return VAL_NONE;
 }
 
-static Value m_ts_store_f64(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  if (ts_self_is_map(vm, args_base, nargs))
-    return ts_map_num_store_impl(vm, args_base, nargs, kw, 8, 2, "store_f64");
-  MNEED(2, "store_f64");
-  if (nargs > 3) pyl_error(vm, EXC_TYPE, "store_f64() takes 2 arguments (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "store_f64", SHARED_KIND_BUFFER);
-  uint8_t* p = ts_buf_ptr(vm, s, ARG(1), 8, 8, "store_f64");
-  double d = 0;
-  if (!v_as_double_chk(vm, ARG(2), &d))
-    pyl_error(vm, EXC_TYPE, "store_f64 value must be a real number");
-  uint64_t bits;
-  memcpy(&bits, &d, 8);
-  std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(p))
-      .store(bits, std::memory_order_seq_cst);
-  return VAL_NONE;
+static Value m_ts_store_f64(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (ts_self_is_map(vm, args_base, nargs))
+        return ts_map_num_store_impl(vm, args_base, nargs, kw, 8, 2, "store_f64");
+    MNEED(2, "store_f64");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "store_f64() takes 2 arguments (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "store_f64", SHARED_KIND_BUFFER);
+    uint8_t *p = ts_buf_ptr(vm, s, ARG(1), 8, 8, "store_f64");
+    double d = 0;
+    if (!v_as_double_chk(vm, ARG(2), &d))
+        pyl_error(vm, EXC_TYPE, "store_f64 value must be a real number");
+    uint64_t bits;
+    memcpy(&bits, &d, 8);
+    std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(p)).store(bits, std::memory_order_seq_cst);
+    return VAL_NONE;
 }
 
-static Value m_ts_add_i64(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  if (ts_self_is_map(vm, args_base, nargs))
-    return ts_map_num_add_impl(vm, args_base, nargs, kw, 8, 0, "add_i64");
-  MNEED(2, "add_i64");
-  if (nargs > 3) pyl_error(vm, EXC_TYPE, "add_i64() takes 2 arguments (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "add_i64", SHARED_KIND_BUFFER);
-  uint8_t* p = ts_buf_ptr(vm, s, ARG(1), 8, 8, "add_i64");
-  int64_t delta = 0;
-  if (!v_as_int64(vm, ARG(2), &delta))
-    pyl_error(vm, EXC_TYPE, "add_i64 delta must be an integer");
-  int64_t old = std::atomic_ref<int64_t>(*reinterpret_cast<int64_t*>(p))
-                    .fetch_add(delta, std::memory_order_seq_cst);
-  return pyl_int(vm, old);
+static Value m_ts_add_i64(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (ts_self_is_map(vm, args_base, nargs))
+        return ts_map_num_add_impl(vm, args_base, nargs, kw, 8, 0, "add_i64");
+    MNEED(2, "add_i64");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "add_i64() takes 2 arguments (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "add_i64", SHARED_KIND_BUFFER);
+    uint8_t *p = ts_buf_ptr(vm, s, ARG(1), 8, 8, "add_i64");
+    int64_t delta = 0;
+    if (!v_as_int64(vm, ARG(2), &delta))
+        pyl_error(vm, EXC_TYPE, "add_i64 delta must be an integer");
+    int64_t old = std::atomic_ref<int64_t>(*reinterpret_cast<int64_t *>(p)).fetch_add(delta, std::memory_order_seq_cst);
+    return pyl_int(vm, old);
 }
 
-static Value m_ts_cas_i64(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(3, "cas_i64");
-  if (nargs > 4) pyl_error(vm, EXC_TYPE, "cas_i64() takes 3 arguments (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "cas_i64", SHARED_KIND_BUFFER);
-  uint8_t* p = ts_buf_ptr(vm, s, ARG(1), 8, 8, "cas_i64");
-  int64_t oldv = 0, newv = 0;
-  if (!v_as_int64(vm, ARG(2), &oldv) || !v_as_int64(vm, ARG(3), &newv))
-    pyl_error(vm, EXC_TYPE, "cas_i64 values must be integers");
-  int64_t expected = oldv;
-  bool ok = std::atomic_ref<int64_t>(*reinterpret_cast<int64_t*>(p))
-                .compare_exchange_strong(expected, newv, std::memory_order_seq_cst);
-  return ok ? VAL_TRUE : VAL_FALSE;
+static Value m_ts_cas_i64(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(3, "cas_i64");
+    if (nargs > 4)
+        pyl_error(vm, EXC_TYPE, "cas_i64() takes 3 arguments (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "cas_i64", SHARED_KIND_BUFFER);
+    uint8_t *p = ts_buf_ptr(vm, s, ARG(1), 8, 8, "cas_i64");
+    int64_t oldv = 0, newv = 0;
+    if (!v_as_int64(vm, ARG(2), &oldv) || !v_as_int64(vm, ARG(3), &newv))
+        pyl_error(vm, EXC_TYPE, "cas_i64 values must be integers");
+    int64_t expected = oldv;
+    bool ok = std::atomic_ref<int64_t>(*reinterpret_cast<int64_t *>(p))
+                  .compare_exchange_strong(expected, newv, std::memory_order_seq_cst);
+    return ok ? VAL_TRUE : VAL_FALSE;
 }
 
-static Value m_ts_exchange_i64(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(2, "exchange_i64");
-  if (nargs > 3) pyl_error(vm, EXC_TYPE, "exchange_i64() takes 2 arguments (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "exchange_i64", SHARED_KIND_BUFFER);
-  uint8_t* p = ts_buf_ptr(vm, s, ARG(1), 8, 8, "exchange_i64");
-  int64_t val = 0;
-  if (!v_as_int64(vm, ARG(2), &val))
-    pyl_error(vm, EXC_TYPE, "exchange_i64 value must be an integer");
-  int64_t old = std::atomic_ref<int64_t>(*reinterpret_cast<int64_t*>(p))
-                    .exchange(val, std::memory_order_seq_cst);
-  return pyl_int(vm, old);
+static Value m_ts_exchange_i64(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(2, "exchange_i64");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "exchange_i64() takes 2 arguments (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "exchange_i64", SHARED_KIND_BUFFER);
+    uint8_t *p = ts_buf_ptr(vm, s, ARG(1), 8, 8, "exchange_i64");
+    int64_t val = 0;
+    if (!v_as_int64(vm, ARG(2), &val))
+        pyl_error(vm, EXC_TYPE, "exchange_i64 value must be an integer");
+    int64_t old = std::atomic_ref<int64_t>(*reinterpret_cast<int64_t *>(p)).exchange(val, std::memory_order_seq_cst);
+    return pyl_int(vm, old);
 }
 
 // ---------------- Array 方法 ----------------
-static int64_t ts_arr_index(VM& vm, SharedObj* s, Value v, const char* who) {
-  int64_t idx = 0;
-  if (!v_as_int64(vm, v, &idx))
-    pyl_error(vm, EXC_TYPE, "%s index must be an integer, not %s", who, pyl_type_name(vm, v));
-  if (idx < 0) idx += s->len;
-  if (idx < 0 || idx >= (int64_t)s->len)
-    pyl_error(vm, EXC_INDEX, "%s index out of range", who);
-  return idx;
+static int64_t ts_arr_index(VM &vm, SharedObj *s, Value v, const char *who) {
+    int64_t idx = 0;
+    if (!v_as_int64(vm, v, &idx))
+        pyl_error(vm, EXC_TYPE, "%s index must be an integer, not %s", who, pyl_type_name(vm, v));
+    if (idx < 0)
+        idx += s->len;
+    if (idx < 0 || idx >= (int64_t)s->len)
+        pyl_error(vm, EXC_INDEX, "%s index out of range", who);
+    return idx;
 }
 
-static Value m_ts_arr_load(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "load");
-  if (nargs > 2) pyl_error(vm, EXC_TYPE, "load() takes 1 argument (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "load", SHARED_KIND_ARRAY);
-  int64_t idx = ts_arr_index(vm, s, ARG(1), "load");
-  uint8_t* p = s->data + (size_t)idx * mv_itemsize_of(s->tc);
-  switch (s->tc) {
-    case 'b': return pyl_int(vm, (int64_t)std::atomic_ref<int8_t>(*reinterpret_cast<int8_t*>(p))
-                                           .load(std::memory_order_seq_cst));
-    case 'B': return pyl_int(vm, (int64_t)std::atomic_ref<uint8_t>(*reinterpret_cast<uint8_t*>(p))
-                                           .load(std::memory_order_seq_cst));
-    case 'h': return pyl_int(vm, (int64_t)std::atomic_ref<int16_t>(*reinterpret_cast<int16_t*>(p))
-                                           .load(std::memory_order_seq_cst));
-    case 'H': return pyl_int(vm, (int64_t)std::atomic_ref<uint16_t>(*reinterpret_cast<uint16_t*>(p))
-                                           .load(std::memory_order_seq_cst));
-    case 'i': case 'l':
-      return pyl_int(vm, (int64_t)std::atomic_ref<int32_t>(*reinterpret_cast<int32_t*>(p))
-                                 .load(std::memory_order_seq_cst));
-    case 'I': case 'L':
-      return pyl_int(vm, (int64_t)std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(p))
-                                 .load(std::memory_order_seq_cst));
+static Value m_ts_arr_load(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "load");
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "load() takes 1 argument (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "load", SHARED_KIND_ARRAY);
+    int64_t idx = ts_arr_index(vm, s, ARG(1), "load");
+    uint8_t *p = s->data + (size_t)idx * mv_itemsize_of(s->tc);
+    switch (s->tc) {
+    case 'b':
+        return pyl_int(
+            vm, (int64_t)std::atomic_ref<int8_t>(*reinterpret_cast<int8_t *>(p)).load(std::memory_order_seq_cst));
+    case 'B':
+        return pyl_int(
+            vm, (int64_t)std::atomic_ref<uint8_t>(*reinterpret_cast<uint8_t *>(p)).load(std::memory_order_seq_cst));
+    case 'h':
+        return pyl_int(
+            vm, (int64_t)std::atomic_ref<int16_t>(*reinterpret_cast<int16_t *>(p)).load(std::memory_order_seq_cst));
+    case 'H':
+        return pyl_int(
+            vm, (int64_t)std::atomic_ref<uint16_t>(*reinterpret_cast<uint16_t *>(p)).load(std::memory_order_seq_cst));
+    case 'i':
+    case 'l':
+        return pyl_int(
+            vm, (int64_t)std::atomic_ref<int32_t>(*reinterpret_cast<int32_t *>(p)).load(std::memory_order_seq_cst));
+    case 'I':
+    case 'L':
+        return pyl_int(
+            vm, (int64_t)std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t *>(p)).load(std::memory_order_seq_cst));
     case 'q':
-      return pyl_int(vm, std::atomic_ref<int64_t>(*reinterpret_cast<int64_t*>(p))
-                             .load(std::memory_order_seq_cst));
+        return pyl_int(vm, std::atomic_ref<int64_t>(*reinterpret_cast<int64_t *>(p)).load(std::memory_order_seq_cst));
     case 'Q': {
-      uint64_t u = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(p))
-                       .load(std::memory_order_seq_cst);
-      return u <= (uint64_t)INT64_MAX ? pyl_int(vm, (int64_t)u) : v_ptrv(bi_from_u64(vm, u));
+        uint64_t u = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(p)).load(std::memory_order_seq_cst);
+        return u <= (uint64_t)INT64_MAX ? pyl_int(vm, (int64_t)u) : v_ptrv(bi_from_u64(vm, u));
     }
     case 'f': {
-      uint32_t bits = std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(p))
-                          .load(std::memory_order_seq_cst);
-      float f;
-      memcpy(&f, &bits, 4);
-      return pyl_float(vm, (double)f);
+        uint32_t bits = std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t *>(p)).load(std::memory_order_seq_cst);
+        float f;
+        memcpy(&f, &bits, 4);
+        return pyl_float(vm, (double)f);
     }
     case 'd': {
-      uint64_t bits = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(p))
-                          .load(std::memory_order_seq_cst);
-      double d;
-      memcpy(&d, &bits, 8);
-      return pyl_float(vm, d);
+        uint64_t bits = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(p)).load(std::memory_order_seq_cst);
+        double d;
+        memcpy(&d, &bits, 8);
+        return pyl_float(vm, d);
     }
     default:
-      pyl_error(vm, EXC_NOT_IMPL, "unsupported array typecode");
-  }
+        pyl_error(vm, EXC_NOT_IMPL, "unsupported array typecode");
+    }
 }
 
-static Value m_ts_arr_store(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(2, "store");
-  if (nargs > 3) pyl_error(vm, EXC_TYPE, "store() takes 2 arguments (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "store", SHARED_KIND_ARRAY);
-  int64_t idx = ts_arr_index(vm, s, ARG(1), "store");
-  uint8_t isz = mv_itemsize_of(s->tc);
-  uint8_t* p = s->data + (size_t)idx * isz;
-  alignas(8) uint8_t tmp[8] = {0};
-  mv_pack_one(vm, tmp, s->tc, isz, ARG(2));
-  switch (s->tc) {
+static Value m_ts_arr_store(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(2, "store");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "store() takes 2 arguments (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "store", SHARED_KIND_ARRAY);
+    int64_t idx = ts_arr_index(vm, s, ARG(1), "store");
+    uint8_t isz = mv_itemsize_of(s->tc);
+    uint8_t *p = s->data + (size_t)idx * isz;
+    alignas(8) uint8_t tmp[8] = {0};
+    mv_pack_one(vm, tmp, s->tc, isz, ARG(2));
+    switch (s->tc) {
     case 'b': {
-      int8_t x; memcpy(&x, tmp, 1);
-      std::atomic_ref<int8_t>(*reinterpret_cast<int8_t*>(p)).store(x, std::memory_order_seq_cst);
-      break;
+        int8_t x;
+        memcpy(&x, tmp, 1);
+        std::atomic_ref<int8_t>(*reinterpret_cast<int8_t *>(p)).store(x, std::memory_order_seq_cst);
+        break;
     }
     case 'B': {
-      uint8_t x; memcpy(&x, tmp, 1);
-      std::atomic_ref<uint8_t>(*reinterpret_cast<uint8_t*>(p)).store(x, std::memory_order_seq_cst);
-      break;
+        uint8_t x;
+        memcpy(&x, tmp, 1);
+        std::atomic_ref<uint8_t>(*reinterpret_cast<uint8_t *>(p)).store(x, std::memory_order_seq_cst);
+        break;
     }
     case 'h': {
-      int16_t x; memcpy(&x, tmp, 2);
-      std::atomic_ref<int16_t>(*reinterpret_cast<int16_t*>(p)).store(x, std::memory_order_seq_cst);
-      break;
+        int16_t x;
+        memcpy(&x, tmp, 2);
+        std::atomic_ref<int16_t>(*reinterpret_cast<int16_t *>(p)).store(x, std::memory_order_seq_cst);
+        break;
     }
     case 'H': {
-      uint16_t x; memcpy(&x, tmp, 2);
-      std::atomic_ref<uint16_t>(*reinterpret_cast<uint16_t*>(p)).store(x, std::memory_order_seq_cst);
-      break;
+        uint16_t x;
+        memcpy(&x, tmp, 2);
+        std::atomic_ref<uint16_t>(*reinterpret_cast<uint16_t *>(p)).store(x, std::memory_order_seq_cst);
+        break;
     }
-    case 'i': case 'l': {
-      int32_t x; memcpy(&x, tmp, 4);
-      std::atomic_ref<int32_t>(*reinterpret_cast<int32_t*>(p)).store(x, std::memory_order_seq_cst);
-      break;
+    case 'i':
+    case 'l': {
+        int32_t x;
+        memcpy(&x, tmp, 4);
+        std::atomic_ref<int32_t>(*reinterpret_cast<int32_t *>(p)).store(x, std::memory_order_seq_cst);
+        break;
     }
-    case 'I': case 'L': {
-      uint32_t x; memcpy(&x, tmp, 4);
-      std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(p)).store(x, std::memory_order_seq_cst);
-      break;
+    case 'I':
+    case 'L': {
+        uint32_t x;
+        memcpy(&x, tmp, 4);
+        std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t *>(p)).store(x, std::memory_order_seq_cst);
+        break;
     }
     case 'q': {
-      int64_t x; memcpy(&x, tmp, 8);
-      std::atomic_ref<int64_t>(*reinterpret_cast<int64_t*>(p)).store(x, std::memory_order_seq_cst);
-      break;
+        int64_t x;
+        memcpy(&x, tmp, 8);
+        std::atomic_ref<int64_t>(*reinterpret_cast<int64_t *>(p)).store(x, std::memory_order_seq_cst);
+        break;
     }
     case 'Q': {
-      uint64_t x; memcpy(&x, tmp, 8);
-      std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(p)).store(x, std::memory_order_seq_cst);
-      break;
+        uint64_t x;
+        memcpy(&x, tmp, 8);
+        std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(p)).store(x, std::memory_order_seq_cst);
+        break;
     }
     case 'f': {
-      uint32_t x; memcpy(&x, tmp, 4);
-      std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(p)).store(x, std::memory_order_seq_cst);
-      break;
+        uint32_t x;
+        memcpy(&x, tmp, 4);
+        std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t *>(p)).store(x, std::memory_order_seq_cst);
+        break;
     }
     case 'd': {
-      uint64_t x; memcpy(&x, tmp, 8);
-      std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(p)).store(x, std::memory_order_seq_cst);
-      break;
+        uint64_t x;
+        memcpy(&x, tmp, 8);
+        std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(p)).store(x, std::memory_order_seq_cst);
+        break;
     }
     default:
-      pyl_error(vm, EXC_NOT_IMPL, "unsupported array typecode");
-  }
-  return VAL_NONE;
+        pyl_error(vm, EXC_NOT_IMPL, "unsupported array typecode");
+    }
+    return VAL_NONE;
 }
 
-#define TS_ADD_CASE(TC, CTYPE, LO, HI, OUTEXPR)                              \
-  case TC: {                                                                 \
-    if (delta < (int64_t)(LO) || delta > (int64_t)(HI))                      \
-      pyl_error(vm, EXC_VALUE, "value out of range for typecode '%c'", TC);  \
-    CTYPE old = std::atomic_ref<CTYPE>(*reinterpret_cast<CTYPE*>(p))         \
-                    .fetch_add((CTYPE)delta, std::memory_order_seq_cst);     \
-    OUTEXPR;                                                                 \
-  }
-#define TS_ADD_UCASE(TC, CTYPE, MAXV, OUTEXPR)                               \
-  case TC: {                                                                 \
-    if (delta < 0 || (uint64_t)delta > (uint64_t)(MAXV))                     \
-      pyl_error(vm, EXC_VALUE, "value out of range for typecode '%c'", TC);  \
-    CTYPE old = std::atomic_ref<CTYPE>(*reinterpret_cast<CTYPE*>(p))         \
-                    .fetch_add((CTYPE)(uint64_t)delta, std::memory_order_seq_cst); \
-    OUTEXPR;                                                                 \
-  }
-
-static Value m_ts_arr_add(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(2, "add");
-  if (nargs > 3) pyl_error(vm, EXC_TYPE, "add() takes 2 arguments (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "add", SHARED_KIND_ARRAY);
-  int64_t idx = ts_arr_index(vm, s, ARG(1), "add");
-  if (s->tc == 'f' || s->tc == 'd')
-    pyl_error(vm, EXC_TYPE, "add() is only supported for integer typecodes");
-  uint64_t udelta = 0;
-  int64_t delta = 0;
-  if (s->tc == 'Q') {  // u64 域：允许 BigInt/>=2^63 值（M22）
-    Value dv = ARG(2);
-    if (v_is_bigint(dv)) {
-      if (!bi_as_u64((BigInt*)v_ptr(dv), &udelta))
-        pyl_error(vm, EXC_VALUE, "add() delta out of range for typecode 'Q'");
-    } else {
-      if (!v_as_int64(vm, dv, &delta))
-        pyl_error(vm, EXC_TYPE, "add() delta must be an integer");
-      if (delta < 0) pyl_error(vm, EXC_VALUE, "add() delta out of range for typecode 'Q'");
-      udelta = (uint64_t)delta;
+#define TS_ADD_CASE(TC, CTYPE, LO, HI, OUTEXPR)                                                                        \
+    case TC: {                                                                                                         \
+        if (delta < (int64_t)(LO) || delta > (int64_t)(HI))                                                            \
+            pyl_error(vm, EXC_VALUE, "value out of range for typecode '%c'", TC);                                      \
+        CTYPE old =                                                                                                    \
+            std::atomic_ref<CTYPE>(*reinterpret_cast<CTYPE *>(p)).fetch_add((CTYPE)delta, std::memory_order_seq_cst);  \
+        OUTEXPR;                                                                                                       \
     }
-  } else if (!v_as_int64(vm, ARG(2), &delta)) {
-    pyl_error(vm, EXC_TYPE, "add() delta must be an integer");
-  }
-  uint8_t* p = s->data + (size_t)idx * mv_itemsize_of(s->tc);
-  if (s->tc == 'Q') {
-    uint64_t old = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(p))
-                       .fetch_add(udelta, std::memory_order_seq_cst);
-    return old <= (uint64_t)INT64_MAX ? pyl_int(vm, (int64_t)old) : v_ptrv(bi_from_u64(vm, old));
-  }
-  switch (s->tc) {
-    TS_ADD_CASE('b', int8_t, -128, 127, return pyl_int(vm, (int64_t)old))
-    TS_ADD_CASE('B', uint8_t, 0, 255, return pyl_int(vm, (int64_t)old))
-    TS_ADD_CASE('h', int16_t, -32768, 32767, return pyl_int(vm, (int64_t)old))
-    TS_ADD_UCASE('H', uint16_t, 65535, return pyl_int(vm, (int64_t)old))
-    TS_ADD_CASE('i', int32_t, INT32_MIN, INT32_MAX, return pyl_int(vm, (int64_t)old))
-    TS_ADD_UCASE('I', uint32_t, UINT32_MAX, return pyl_int(vm, (int64_t)old))
-    case 'l': case 'L': {
-      if (s->tc == 'l') {
-        if (delta < INT32_MIN || delta > INT32_MAX)
-          pyl_error(vm, EXC_VALUE, "value out of range for typecode 'l'");
-        int32_t old = std::atomic_ref<int32_t>(*reinterpret_cast<int32_t*>(p))
-                          .fetch_add((int32_t)delta, std::memory_order_seq_cst);
+#define TS_ADD_UCASE(TC, CTYPE, MAXV, OUTEXPR)                                                                         \
+    case TC: {                                                                                                         \
+        if (delta < 0 || (uint64_t)delta > (uint64_t)(MAXV))                                                           \
+            pyl_error(vm, EXC_VALUE, "value out of range for typecode '%c'", TC);                                      \
+        CTYPE old = std::atomic_ref<CTYPE>(*reinterpret_cast<CTYPE *>(p))                                              \
+                        .fetch_add((CTYPE)(uint64_t)delta, std::memory_order_seq_cst);                                 \
+        OUTEXPR;                                                                                                       \
+    }
+
+static Value m_ts_arr_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(2, "add");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "add() takes 2 arguments (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "add", SHARED_KIND_ARRAY);
+    int64_t idx = ts_arr_index(vm, s, ARG(1), "add");
+    if (s->tc == 'f' || s->tc == 'd')
+        pyl_error(vm, EXC_TYPE, "add() is only supported for integer typecodes");
+    uint64_t udelta = 0;
+    int64_t delta = 0;
+    if (s->tc == 'Q') { // u64 域：允许 BigInt/>=2^63 值（M22）
+        Value dv = ARG(2);
+        if (v_is_bigint(dv)) {
+            if (!bi_as_u64((BigInt *)v_ptr(dv), &udelta))
+                pyl_error(vm, EXC_VALUE, "add() delta out of range for typecode 'Q'");
+        } else {
+            if (!v_as_int64(vm, dv, &delta))
+                pyl_error(vm, EXC_TYPE, "add() delta must be an integer");
+            if (delta < 0)
+                pyl_error(vm, EXC_VALUE, "add() delta out of range for typecode 'Q'");
+            udelta = (uint64_t)delta;
+        }
+    } else if (!v_as_int64(vm, ARG(2), &delta)) {
+        pyl_error(vm, EXC_TYPE, "add() delta must be an integer");
+    }
+    uint8_t *p = s->data + (size_t)idx * mv_itemsize_of(s->tc);
+    if (s->tc == 'Q') {
+        uint64_t old =
+            std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(p)).fetch_add(udelta, std::memory_order_seq_cst);
+        return old <= (uint64_t)INT64_MAX ? pyl_int(vm, (int64_t)old) : v_ptrv(bi_from_u64(vm, old));
+    }
+    switch (s->tc) {
+        TS_ADD_CASE('b', int8_t, -128, 127, return pyl_int(vm, (int64_t)old))
+        TS_ADD_CASE('B', uint8_t, 0, 255, return pyl_int(vm, (int64_t)old))
+        TS_ADD_CASE('h', int16_t, -32768, 32767, return pyl_int(vm, (int64_t)old))
+        TS_ADD_UCASE('H', uint16_t, 65535, return pyl_int(vm, (int64_t)old))
+        TS_ADD_CASE('i', int32_t, INT32_MIN, INT32_MAX, return pyl_int(vm, (int64_t)old))
+        TS_ADD_UCASE('I', uint32_t, UINT32_MAX, return pyl_int(vm, (int64_t)old))
+    case 'l':
+    case 'L': {
+        if (s->tc == 'l') {
+            if (delta < INT32_MIN || delta > INT32_MAX)
+                pyl_error(vm, EXC_VALUE, "value out of range for typecode 'l'");
+            int32_t old = std::atomic_ref<int32_t>(*reinterpret_cast<int32_t *>(p))
+                              .fetch_add((int32_t)delta, std::memory_order_seq_cst);
+            return pyl_int(vm, (int64_t)old);
+        }
+        if (delta < 0 || (uint64_t)delta > UINT32_MAX)
+            pyl_error(vm, EXC_VALUE, "value out of range for typecode 'L'");
+        uint32_t old = std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t *>(p))
+                           .fetch_add((uint32_t)delta, std::memory_order_seq_cst);
         return pyl_int(vm, (int64_t)old);
-      }
-      if (delta < 0 || (uint64_t)delta > UINT32_MAX)
-        pyl_error(vm, EXC_VALUE, "value out of range for typecode 'L'");
-      uint32_t old = std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(p))
-                         .fetch_add((uint32_t)delta, std::memory_order_seq_cst);
-      return pyl_int(vm, (int64_t)old);
     }
     case 'q': {
-      int64_t old = std::atomic_ref<int64_t>(*reinterpret_cast<int64_t*>(p))
-                        .fetch_add(delta, std::memory_order_seq_cst);
-      return pyl_int(vm, old);
+        int64_t old =
+            std::atomic_ref<int64_t>(*reinterpret_cast<int64_t *>(p)).fetch_add(delta, std::memory_order_seq_cst);
+        return pyl_int(vm, old);
     }
-    case 'Q':  // 已在上方 uint64 分支处理（M22）
-      pyl_error(vm, EXC_NOT_IMPL, "unsupported array typecode");
+    case 'Q': // 已在上方 uint64 分支处理（M22）
+        pyl_error(vm, EXC_NOT_IMPL, "unsupported array typecode");
     default:
-      pyl_error(vm, EXC_NOT_IMPL, "unsupported array typecode");
-  }
+        pyl_error(vm, EXC_NOT_IMPL, "unsupported array typecode");
+    }
 }
 
-#define TS_CAS_SIGNED_CASE(TC, CTYPE, LO, HI)                                \
-  case TC: {                                                                 \
-    if (oldv < (int64_t)(LO) || oldv > (int64_t)(HI) ||                      \
-        newv < (int64_t)(LO) || newv > (int64_t)(HI))                        \
-      pyl_error(vm, EXC_VALUE, "value out of range for typecode '%c'", TC);  \
-    CTYPE exp = (CTYPE)oldv;                                                 \
-    bool ok = std::atomic_ref<CTYPE>(*reinterpret_cast<CTYPE*>(p))           \
-                  .compare_exchange_strong(exp, (CTYPE)newv,                 \
-                                           std::memory_order_seq_cst);       \
-    return ok ? VAL_TRUE : VAL_FALSE;                                        \
-  }
-#define TS_CAS_UCASE(TC, CTYPE, MAXV)                                        \
-  case TC: {                                                                 \
-    if (oldv < 0 || newv < 0 || (uint64_t)oldv > (uint64_t)(MAXV) ||         \
-        (uint64_t)newv > (uint64_t)(MAXV))                                   \
-      pyl_error(vm, EXC_VALUE, "value out of range for typecode '%c'", TC);  \
-    CTYPE exp = (CTYPE)(uint64_t)oldv;                                       \
-    bool ok = std::atomic_ref<CTYPE>(*reinterpret_cast<CTYPE*>(p))           \
-                  .compare_exchange_strong(exp, (CTYPE)(uint64_t)newv,       \
-                                           std::memory_order_seq_cst);       \
-    return ok ? VAL_TRUE : VAL_FALSE;                                        \
-  }
+#define TS_CAS_SIGNED_CASE(TC, CTYPE, LO, HI)                                                                          \
+    case TC: {                                                                                                         \
+        if (oldv < (int64_t)(LO) || oldv > (int64_t)(HI) || newv < (int64_t)(LO) || newv > (int64_t)(HI))              \
+            pyl_error(vm, EXC_VALUE, "value out of range for typecode '%c'", TC);                                      \
+        CTYPE exp = (CTYPE)oldv;                                                                                       \
+        bool ok = std::atomic_ref<CTYPE>(*reinterpret_cast<CTYPE *>(p))                                                \
+                      .compare_exchange_strong(exp, (CTYPE)newv, std::memory_order_seq_cst);                           \
+        return ok ? VAL_TRUE : VAL_FALSE;                                                                              \
+    }
+#define TS_CAS_UCASE(TC, CTYPE, MAXV)                                                                                  \
+    case TC: {                                                                                                         \
+        if (oldv < 0 || newv < 0 || (uint64_t)oldv > (uint64_t)(MAXV) || (uint64_t)newv > (uint64_t)(MAXV))            \
+            pyl_error(vm, EXC_VALUE, "value out of range for typecode '%c'", TC);                                      \
+        CTYPE exp = (CTYPE)(uint64_t)oldv;                                                                             \
+        bool ok = std::atomic_ref<CTYPE>(*reinterpret_cast<CTYPE *>(p))                                                \
+                      .compare_exchange_strong(exp, (CTYPE)(uint64_t)newv, std::memory_order_seq_cst);                 \
+        return ok ? VAL_TRUE : VAL_FALSE;                                                                              \
+    }
 
-static Value m_ts_arr_cas(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(3, "cas");
-  if (nargs > 4) pyl_error(vm, EXC_TYPE, "cas() takes 3 arguments (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "cas", SHARED_KIND_ARRAY);
-  int64_t idx = ts_arr_index(vm, s, ARG(1), "cas");
-  if (s->tc == 'f' || s->tc == 'd')
-    pyl_error(vm, EXC_TYPE, "cas() is only supported for integer typecodes");
-  uint8_t* p = s->data + (size_t)idx * mv_itemsize_of(s->tc);
-  if (s->tc == 'Q') {  // u64 域：允许 BigInt/>=2^63 值（M22）
-    uint64_t uold = 0, unew = 0;
-    Value a2 = ARG(2), a3 = ARG(3);
-    auto parse_u64 = [&](Value v, uint64_t* out) {
-      if (v_is_bigint(v)) {
-        if (!bi_as_u64((BigInt*)v_ptr(v), out))
-          pyl_error(vm, EXC_VALUE, "cas() values out of range for typecode 'Q'");
-        return;
-      }
-      int64_t x = 0;
-      if (!v_as_int64(vm, v, &x)) pyl_error(vm, EXC_TYPE, "cas() values must be integers");
-      if (x < 0) pyl_error(vm, EXC_VALUE, "cas() values out of range for typecode 'Q'");
-      *out = (uint64_t)x;
-    };
-    parse_u64(a2, &uold);
-    parse_u64(a3, &unew);
-    uint64_t exp = uold;
-    bool ok = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(p))
-                  .compare_exchange_strong(exp, unew, std::memory_order_seq_cst);
-    return ok ? VAL_TRUE : VAL_FALSE;
-  }
-  int64_t oldv = 0, newv = 0;
-  if (!v_as_int64(vm, ARG(2), &oldv) || !v_as_int64(vm, ARG(3), &newv))
-    pyl_error(vm, EXC_TYPE, "cas() values must be integers");
-  switch (s->tc) {
-    TS_CAS_SIGNED_CASE('b', int8_t, -128, 127)
-    TS_CAS_UCASE('B', uint8_t, 255)
-    TS_CAS_SIGNED_CASE('h', int16_t, -32768, 32767)
-    TS_CAS_UCASE('H', uint16_t, 65535)
-    TS_CAS_SIGNED_CASE('i', int32_t, INT32_MIN, INT32_MAX)
-    TS_CAS_UCASE('I', uint32_t, UINT32_MAX)
-    TS_CAS_SIGNED_CASE('l', int32_t, INT32_MIN, INT32_MAX)
-    TS_CAS_UCASE('L', uint32_t, UINT32_MAX)
-    TS_CAS_SIGNED_CASE('q', int64_t, INT64_MIN, INT64_MAX)
-    case 'Q':  // 已在上方 uint64 分支处理（M22）
+static Value m_ts_arr_cas(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(3, "cas");
+    if (nargs > 4)
+        pyl_error(vm, EXC_TYPE, "cas() takes 3 arguments (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "cas", SHARED_KIND_ARRAY);
+    int64_t idx = ts_arr_index(vm, s, ARG(1), "cas");
+    if (s->tc == 'f' || s->tc == 'd')
+        pyl_error(vm, EXC_TYPE, "cas() is only supported for integer typecodes");
+    uint8_t *p = s->data + (size_t)idx * mv_itemsize_of(s->tc);
+    if (s->tc == 'Q') { // u64 域：允许 BigInt/>=2^63 值（M22）
+        uint64_t uold = 0, unew = 0;
+        Value a2 = ARG(2), a3 = ARG(3);
+        auto parse_u64 = [&](Value v, uint64_t *out) {
+            if (v_is_bigint(v)) {
+                if (!bi_as_u64((BigInt *)v_ptr(v), out))
+                    pyl_error(vm, EXC_VALUE, "cas() values out of range for typecode 'Q'");
+                return;
+            }
+            int64_t x = 0;
+            if (!v_as_int64(vm, v, &x))
+                pyl_error(vm, EXC_TYPE, "cas() values must be integers");
+            if (x < 0)
+                pyl_error(vm, EXC_VALUE, "cas() values out of range for typecode 'Q'");
+            *out = (uint64_t)x;
+        };
+        parse_u64(a2, &uold);
+        parse_u64(a3, &unew);
+        uint64_t exp = uold;
+        bool ok = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(p))
+                      .compare_exchange_strong(exp, unew, std::memory_order_seq_cst);
+        return ok ? VAL_TRUE : VAL_FALSE;
+    }
+    int64_t oldv = 0, newv = 0;
+    if (!v_as_int64(vm, ARG(2), &oldv) || !v_as_int64(vm, ARG(3), &newv))
+        pyl_error(vm, EXC_TYPE, "cas() values must be integers");
+    switch (s->tc) {
+        TS_CAS_SIGNED_CASE('b', int8_t, -128, 127)
+        TS_CAS_UCASE('B', uint8_t, 255)
+        TS_CAS_SIGNED_CASE('h', int16_t, -32768, 32767)
+        TS_CAS_UCASE('H', uint16_t, 65535)
+        TS_CAS_SIGNED_CASE('i', int32_t, INT32_MIN, INT32_MAX)
+        TS_CAS_UCASE('I', uint32_t, UINT32_MAX)
+        TS_CAS_SIGNED_CASE('l', int32_t, INT32_MIN, INT32_MAX)
+        TS_CAS_UCASE('L', uint32_t, UINT32_MAX)
+        TS_CAS_SIGNED_CASE('q', int64_t, INT64_MIN, INT64_MAX)
+    case 'Q': // 已在上方 uint64 分支处理（M22）
     default:
-      pyl_error(vm, EXC_NOT_IMPL, "unsupported array typecode");
-  }
+        pyl_error(vm, EXC_NOT_IMPL, "unsupported array typecode");
+    }
 }
 
 #undef TS_ADD_CASE
@@ -1137,876 +1202,951 @@ static Value m_ts_arr_cas(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
 #undef TS_CAS_UCASE
 
 // ---------------- Queue 方法 ----------------
-static Value ts_make_slot_tuple(VM& vm, Value mv, uint64_t pos) {
-  Root<Value> pmv(vm, mv);
-  Value items[2] = {mv, pyl_int(vm, (int64_t)pos)};
-  return v_ptrv(pyl_new_tuple(vm, items, 2));
+static Value ts_make_slot_tuple(VM &vm, Value mv, uint64_t pos) {
+    Root<Value> pmv(vm, mv);
+    Value items[2] = {mv, pyl_int(vm, (int64_t)pos)};
+    return v_ptrv(pyl_new_tuple(vm, items, 2));
 }
 
-static uint64_t ts_parse_token(VM& vm, Value v, const char* who) {
-  int64_t t = 0;
-  if (!v_as_int64(vm, v, &t))
-    pyl_error(vm, EXC_TYPE, "%s token must be an integer", who);
-  if (t < 0) pyl_error(vm, EXC_VALUE, "%s invalid queue token", who);
-  return (uint64_t)t;
+static uint64_t ts_parse_token(VM &vm, Value v, const char *who) {
+    int64_t t = 0;
+    if (!v_as_int64(vm, v, &t))
+        pyl_error(vm, EXC_TYPE, "%s token must be an integer", who);
+    if (t < 0)
+        pyl_error(vm, EXC_VALUE, "%s invalid queue token", who);
+    return (uint64_t)t;
 }
 
-static Value m_ts_reserve(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  const char* who = "reserve";
-  if (nargs > 2) pyl_error(vm, EXC_TYPE, "reserve() takes at most 1 argument (%d given)", nargs - 1);
-  Value tv = nargs >= 2 ? ARG(1) : VAL_UNDEF;
-  ts_apply_one_kw(vm, &tv, kw, "timeout", who);
-  SharedObj* s = ts_self_obj(vm, who, SHARED_KIND_QUEUE);
-  ThreadSharedRegion* r = ts_region_of(s);
-  TsTimeout to = ts_parse_timeout(vm, tv);
-  uint64_t spins = 0, pos = 0;
-  for (;;) {
-    if (ts_q_reserve_try(s, r, &pos) == 0) break;
-    ts_wait_step(vm, to, spins);
-  }
-  TsSlotGuard g(s, r, pos, 1);
-  uint64_t idx = pos & (uint64_t)(r->cap - 1);
-  uint64_t byte_off = (uint64_t)TS_QUEUE_CTRL_BYTES + idx * (uint64_t)r->stride +
-                      (uint64_t)TS_QUEUE_SLOT_HDR;
-  Value mv = pyl_new_shared_byte_view(vm, MSELF, byte_off, r->slot_size, 0);
-  Value out = ts_make_slot_tuple(vm, mv, pos);
-  g.disarm();
-  return out;
+static Value m_ts_reserve(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    const char *who = "reserve";
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "reserve() takes at most 1 argument (%d given)", nargs - 1);
+    Value tv = nargs >= 2 ? ARG(1) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &tv, kw, "timeout", who);
+    SharedObj *s = ts_self_obj(vm, who, SHARED_KIND_QUEUE);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsTimeout to = ts_parse_timeout(vm, tv);
+    uint64_t spins = 0, pos = 0;
+    for (;;) {
+        if (ts_q_reserve_try(s, r, &pos) == 0)
+            break;
+        ts_wait_step(vm, to, spins);
+    }
+    TsSlotGuard g(s, r, pos, 1);
+    uint64_t idx = pos & (uint64_t)(r->cap - 1);
+    uint64_t byte_off = (uint64_t)TS_QUEUE_CTRL_BYTES + idx * (uint64_t)r->stride + (uint64_t)TS_QUEUE_SLOT_HDR;
+    Value mv = pyl_new_shared_byte_view(vm, MSELF, byte_off, r->slot_size, 0);
+    Value out = ts_make_slot_tuple(vm, mv, pos);
+    g.disarm();
+    return out;
 }
 
-static Value m_ts_acquire(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  const char* who = "acquire";
-  if (nargs > 2) pyl_error(vm, EXC_TYPE, "acquire() takes at most 1 argument (%d given)", nargs - 1);
-  Value tv = nargs >= 2 ? ARG(1) : VAL_UNDEF;
-  ts_apply_one_kw(vm, &tv, kw, "timeout", who);
-  SharedObj* s = ts_self_obj(vm, who, SHARED_KIND_QUEUE);
-  ThreadSharedRegion* r = ts_region_of(s);
-  TsTimeout to = ts_parse_timeout(vm, tv);
-  uint64_t spins = 0, pos = 0;
-  uint32_t len = 0;
-  for (;;) {
-    if (ts_q_acquire_try(s, r, &pos, &len) == 0) break;
-    ts_wait_step(vm, to, spins);
-  }
-  TsSlotGuard g(s, r, pos, 2);
-  uint64_t idx = pos & (uint64_t)(r->cap - 1);
-  uint64_t byte_off = (uint64_t)TS_QUEUE_CTRL_BYTES + idx * (uint64_t)r->stride +
-                      (uint64_t)TS_QUEUE_SLOT_HDR;
-  Value mv = pyl_new_shared_byte_view(vm, MSELF, byte_off, len, 1);
-  Value out = ts_make_slot_tuple(vm, mv, pos);
-  g.disarm();
-  return out;
+static Value m_ts_acquire(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    const char *who = "acquire";
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "acquire() takes at most 1 argument (%d given)", nargs - 1);
+    Value tv = nargs >= 2 ? ARG(1) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &tv, kw, "timeout", who);
+    SharedObj *s = ts_self_obj(vm, who, SHARED_KIND_QUEUE);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsTimeout to = ts_parse_timeout(vm, tv);
+    uint64_t spins = 0, pos = 0;
+    uint32_t len = 0;
+    for (;;) {
+        if (ts_q_acquire_try(s, r, &pos, &len) == 0)
+            break;
+        ts_wait_step(vm, to, spins);
+    }
+    TsSlotGuard g(s, r, pos, 2);
+    uint64_t idx = pos & (uint64_t)(r->cap - 1);
+    uint64_t byte_off = (uint64_t)TS_QUEUE_CTRL_BYTES + idx * (uint64_t)r->stride + (uint64_t)TS_QUEUE_SLOT_HDR;
+    Value mv = pyl_new_shared_byte_view(vm, MSELF, byte_off, len, 1);
+    Value out = ts_make_slot_tuple(vm, mv, pos);
+    g.disarm();
+    return out;
 }
 
-static Value m_ts_commit(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(2, "commit");
-  if (nargs > 3) pyl_error(vm, EXC_TYPE, "commit() takes 2 arguments (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "commit", SHARED_KIND_QUEUE);
-  ThreadSharedRegion* r = ts_region_of(s);
-  uint64_t pos = ts_parse_token(vm, ARG(1), "commit");
-  int64_t n = 0;
-  if (!v_as_int64(vm, ARG(2), &n))
-    pyl_error(vm, EXC_TYPE, "commit length must be an integer");
-  if (n < 0 || (uint64_t)n > r->slot_size)
-    pyl_error(vm, EXC_VALUE, "commit length out of range");
-  if (!ts_q_commit_pos(s, r, pos, (uint32_t)n, false))
+static Value m_ts_commit(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(2, "commit");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "commit() takes 2 arguments (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "commit", SHARED_KIND_QUEUE);
+    ThreadSharedRegion *r = ts_region_of(s);
+    uint64_t pos = ts_parse_token(vm, ARG(1), "commit");
+    int64_t n = 0;
+    if (!v_as_int64(vm, ARG(2), &n))
+        pyl_error(vm, EXC_TYPE, "commit length must be an integer");
+    if (n < 0 || (uint64_t)n > r->slot_size)
+        pyl_error(vm, EXC_VALUE, "commit length out of range");
+    if (!ts_q_commit_pos(s, r, pos, (uint32_t)n, false))
+        pyl_error(vm, EXC_VALUE, "invalid or already-finished queue token");
+    return VAL_NONE;
+}
+
+static Value m_ts_abort(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "abort");
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "abort() takes 1 argument (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "abort", SHARED_KIND_QUEUE);
+    ThreadSharedRegion *r = ts_region_of(s);
+    uint64_t pos = ts_parse_token(vm, ARG(1), "abort");
+    if (!ts_q_commit_pos(s, r, pos, 0, true))
+        pyl_error(vm, EXC_VALUE, "invalid or already-finished queue token");
+    return VAL_NONE;
+}
+
+static Value m_ts_release(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "release");
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "release() takes 1 argument (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "release", SHARED_KIND_QUEUE);
+    ThreadSharedRegion *r = ts_region_of(s);
+    uint64_t pos = ts_parse_token(vm, ARG(1), "release");
+    if (!ts_q_release_pos(s, r, pos))
+        pyl_error(vm, EXC_VALUE, "invalid or already-finished queue token");
+    return VAL_NONE;
+}
+
+static Value m_ts_put(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (ts_self_is_map(vm, args_base, nargs))
+        return m_ts_map_put(vm, args_base, nargs, kw);
+    const char *who = "put";
+    MNEED(1, who);
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "put() takes at most 2 arguments (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, who, SHARED_KIND_QUEUE);
+    ThreadSharedRegion *r = ts_region_of(s);
+    const uint8_t *p = nullptr;
+    uint32_t n = 0;
+    ts_bytes_arg(vm, ARG(1), &p, &n, who);
+    (void)p;
+    if (n > r->slot_size)
+        pyl_error(vm, EXC_VALUE, "payload exceeds queue slot_size");
+    Value tv = nargs >= 3 ? ARG(2) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &tv, kw, "timeout", who);
+    TsTimeout to = ts_parse_timeout(vm, tv);
+    uint64_t spins = 0, pos = 0;
+    for (;;) {
+        if (ts_q_reserve_try(s, r, &pos) == 0)
+            break;
+        ts_wait_step(vm, to, spins);
+    }
+    TsSlotGuard g(s, r, pos, 1);
+    // 等待期间可能有 pyl_gc_poll：源对象重取（MARG(1) 在栈上已随搬迁更新）
+    const uint8_t *src = nullptr;
+    uint32_t src_len = 0;
+    ts_bytes_arg(vm, ARG(1), &src, &src_len, who);
+    if (src_len != n)
+        pyl_error(vm, EXC_VALUE, "queue payload changed size");
+    uint8_t *slot = ts_q_slot(s, r, pos);
+    if (src_len)
+        memmove(ts_q_slot_data(slot), src, src_len);
+    if (!ts_q_commit_pos(s, r, pos, src_len, false))
+        pyl_error(vm, EXC_RUNTIME, "thread_shared queue commit failed");
+    g.disarm();
+    return VAL_NONE;
+}
+
+static Value m_ts_recv(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    const char *who = "recv";
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "recv() takes at most 1 argument (%d given)", nargs - 1);
+    Value tv = nargs >= 2 ? ARG(1) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &tv, kw, "timeout", who);
+    SharedObj *s = ts_self_obj(vm, who, SHARED_KIND_QUEUE);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsTimeout to = ts_parse_timeout(vm, tv);
+    uint64_t spins = 0, pos = 0;
+    uint32_t len = 0;
+    for (;;) {
+        if (ts_q_acquire_try(s, r, &pos, &len) == 0)
+            break;
+        ts_wait_step(vm, to, spins);
+    }
+    TsSlotGuard g(s, r, pos, 2);
+    uint8_t *slot = ts_q_slot(s, r, pos);
+    Value out = v_ptrv(pyl_new_bytes(vm, ts_q_slot_data(slot), len));
+    if (!ts_q_release_pos(s, r, pos))
+        pyl_error(vm, EXC_RUNTIME, "thread_shared queue release failed");
+    g.disarm();
+    return out;
+}
+
+static void ts_q_counts(SharedObj *s, ThreadSharedRegion *r, uint64_t *out_n) {
+    uint64_t e =
+        std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(ts_q_enq_ptr(s))).load(std::memory_order_relaxed);
+    uint64_t d =
+        std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(ts_q_deq_ptr(s))).load(std::memory_order_relaxed);
+    uint64_t n = e > d ? e - d : 0;
+    if (n > r->cap)
+        n = r->cap;
+    *out_n = n;
+}
+
+static Value m_ts_qsize(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)args_base;
+    if (nargs > 1)
+        pyl_error(vm, EXC_TYPE, "qsize() takes no arguments");
+    SharedObj *s = ts_self_obj(vm, "qsize", SHARED_KIND_QUEUE);
+    ThreadSharedRegion *r = ts_region_of(s);
+    uint64_t n = 0;
+    ts_q_counts(s, r, &n);
+    return pyl_int(vm, (int64_t)n);
+}
+
+static Value m_ts_empty(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)args_base;
+    if (nargs > 1)
+        pyl_error(vm, EXC_TYPE, "empty() takes no arguments");
+    SharedObj *s = ts_self_obj(vm, "empty", SHARED_KIND_QUEUE);
+    ThreadSharedRegion *r = ts_region_of(s);
+    uint64_t n = 0;
+    ts_q_counts(s, r, &n);
+    return n == 0 ? VAL_TRUE : VAL_FALSE;
+}
+
+static Value m_ts_full(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)args_base;
+    if (nargs > 1)
+        pyl_error(vm, EXC_TYPE, "full() takes no arguments");
+    SharedObj *s = ts_self_obj(vm, "full", SHARED_KIND_QUEUE);
+    ThreadSharedRegion *r = ts_region_of(s);
+    uint64_t n = 0;
+    ts_q_counts(s, r, &n);
+    return n >= r->cap ? VAL_TRUE : VAL_FALSE;
+}
+
+static Value m_ts_token_state(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "_token_state");
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "_token_state() takes 1 argument");
+    SharedObj *s = ts_self_obj(vm, "_token_state", SHARED_KIND_QUEUE);
+    ThreadSharedRegion *r = ts_region_of(s);
+    uint64_t pos = ts_parse_token(vm, ARG(1), "_token_state");
+    uint64_t enq =
+        std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(ts_q_enq_ptr(s))).load(std::memory_order_acquire);
+    if (pos >= enq)
+        return pyl_int(vm, 0); // 未预留/未来 token 不得探测槽状态（M23）
+    uint8_t *slot = ts_q_slot(s, r, pos);
+    std::atomic_ref<uint64_t> seq(*reinterpret_cast<uint64_t *>(slot));
+    uint64_t sv = seq.load(std::memory_order_acquire);
+    if (sv == ts_seq_reserved(pos) || sv == ts_seq_committing(pos))
+        return pyl_int(vm, 1); // reserved (tx)
+    if (sv == ts_seq_ready(pos))
+        return pyl_int(vm, 2); // ready/acquired (rx)
+    return pyl_int(vm, 0);
+}
+
+static Value m_ts_slot_view(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "_slot_view");
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "_slot_view() takes 1 argument");
+    SharedObj *s = ts_self_obj(vm, "_slot_view", SHARED_KIND_QUEUE);
+    ThreadSharedRegion *r = ts_region_of(s);
+    uint64_t pos = ts_parse_token(vm, ARG(1), "_slot_view");
+    uint8_t *slot = ts_q_slot(s, r, pos);
+    std::atomic_ref<uint64_t> seq(*reinterpret_cast<uint64_t *>(slot));
+    uint64_t sv = seq.load(std::memory_order_acquire);
+    uint64_t idx = pos & (uint64_t)(r->cap - 1);
+    uint64_t byte_off = (uint64_t)TS_QUEUE_CTRL_BYTES + idx * (uint64_t)r->stride + (uint64_t)TS_QUEUE_SLOT_HDR;
+    if (sv == ts_seq_reserved(pos)) {
+        uint64_t enq =
+            std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(ts_q_enq_ptr(s))).load(std::memory_order_acquire);
+        if (enq <= pos)
+            pyl_error(vm, EXC_VALUE, "invalid or already-finished queue token");
+        return pyl_new_shared_byte_view(vm, MSELF, byte_off, r->slot_size, 0);
+    }
+    if (sv == ts_seq_ready(pos)) {
+        uint64_t deq =
+            std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(ts_q_deq_ptr(s))).load(std::memory_order_acquire);
+        if (deq <= pos)
+            pyl_error(vm, EXC_VALUE, "invalid or already-finished queue token");
+        uint32_t len = *reinterpret_cast<uint32_t *>(slot + 8);
+        if (len > r->slot_size)
+            len = r->slot_size;
+        return pyl_new_shared_byte_view(vm, MSELF, byte_off, len, 1);
+    }
     pyl_error(vm, EXC_VALUE, "invalid or already-finished queue token");
-  return VAL_NONE;
-}
-
-static Value m_ts_abort(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "abort");
-  if (nargs > 2) pyl_error(vm, EXC_TYPE, "abort() takes 1 argument (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "abort", SHARED_KIND_QUEUE);
-  ThreadSharedRegion* r = ts_region_of(s);
-  uint64_t pos = ts_parse_token(vm, ARG(1), "abort");
-  if (!ts_q_commit_pos(s, r, pos, 0, true))
-    pyl_error(vm, EXC_VALUE, "invalid or already-finished queue token");
-  return VAL_NONE;
-}
-
-static Value m_ts_release(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "release");
-  if (nargs > 2) pyl_error(vm, EXC_TYPE, "release() takes 1 argument (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "release", SHARED_KIND_QUEUE);
-  ThreadSharedRegion* r = ts_region_of(s);
-  uint64_t pos = ts_parse_token(vm, ARG(1), "release");
-  if (!ts_q_release_pos(s, r, pos))
-    pyl_error(vm, EXC_VALUE, "invalid or already-finished queue token");
-  return VAL_NONE;
-}
-
-static Value m_ts_put(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  if (ts_self_is_map(vm, args_base, nargs)) return m_ts_map_put(vm, args_base, nargs, kw);
-  const char* who = "put";
-  MNEED(1, who);
-  if (nargs > 3) pyl_error(vm, EXC_TYPE, "put() takes at most 2 arguments (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, who, SHARED_KIND_QUEUE);
-  ThreadSharedRegion* r = ts_region_of(s);
-  const uint8_t* p = nullptr;
-  uint32_t n = 0;
-  ts_bytes_arg(vm, ARG(1), &p, &n, who);
-  (void)p;
-  if (n > r->slot_size) pyl_error(vm, EXC_VALUE, "payload exceeds queue slot_size");
-  Value tv = nargs >= 3 ? ARG(2) : VAL_UNDEF;
-  ts_apply_one_kw(vm, &tv, kw, "timeout", who);
-  TsTimeout to = ts_parse_timeout(vm, tv);
-  uint64_t spins = 0, pos = 0;
-  for (;;) {
-    if (ts_q_reserve_try(s, r, &pos) == 0) break;
-    ts_wait_step(vm, to, spins);
-  }
-  TsSlotGuard g(s, r, pos, 1);
-  // 等待期间可能有 pyl_gc_poll：源对象重取（MARG(1) 在栈上已随搬迁更新）
-  const uint8_t* src = nullptr;
-  uint32_t src_len = 0;
-  ts_bytes_arg(vm, ARG(1), &src, &src_len, who);
-  if (src_len != n) pyl_error(vm, EXC_VALUE, "queue payload changed size");
-  uint8_t* slot = ts_q_slot(s, r, pos);
-  if (src_len) memmove(ts_q_slot_data(slot), src, src_len);
-  if (!ts_q_commit_pos(s, r, pos, src_len, false))
-    pyl_error(vm, EXC_RUNTIME, "thread_shared queue commit failed");
-  g.disarm();
-  return VAL_NONE;
-}
-
-static Value m_ts_recv(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  const char* who = "recv";
-  if (nargs > 2) pyl_error(vm, EXC_TYPE, "recv() takes at most 1 argument (%d given)", nargs - 1);
-  Value tv = nargs >= 2 ? ARG(1) : VAL_UNDEF;
-  ts_apply_one_kw(vm, &tv, kw, "timeout", who);
-  SharedObj* s = ts_self_obj(vm, who, SHARED_KIND_QUEUE);
-  ThreadSharedRegion* r = ts_region_of(s);
-  TsTimeout to = ts_parse_timeout(vm, tv);
-  uint64_t spins = 0, pos = 0;
-  uint32_t len = 0;
-  for (;;) {
-    if (ts_q_acquire_try(s, r, &pos, &len) == 0) break;
-    ts_wait_step(vm, to, spins);
-  }
-  TsSlotGuard g(s, r, pos, 2);
-  uint8_t* slot = ts_q_slot(s, r, pos);
-  Value out = v_ptrv(pyl_new_bytes(vm, ts_q_slot_data(slot), len));
-  if (!ts_q_release_pos(s, r, pos))
-    pyl_error(vm, EXC_RUNTIME, "thread_shared queue release failed");
-  g.disarm();
-  return out;
-}
-
-static void ts_q_counts(SharedObj* s, ThreadSharedRegion* r, uint64_t* out_n) {
-  uint64_t e = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(ts_q_enq_ptr(s)))
-                   .load(std::memory_order_relaxed);
-  uint64_t d = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(ts_q_deq_ptr(s)))
-                   .load(std::memory_order_relaxed);
-  uint64_t n = e > d ? e - d : 0;
-  if (n > r->cap) n = r->cap;
-  *out_n = n;
-}
-
-static Value m_ts_qsize(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)args_base;
-  if (nargs > 1) pyl_error(vm, EXC_TYPE, "qsize() takes no arguments");
-  SharedObj* s = ts_self_obj(vm, "qsize", SHARED_KIND_QUEUE);
-  ThreadSharedRegion* r = ts_region_of(s);
-  uint64_t n = 0;
-  ts_q_counts(s, r, &n);
-  return pyl_int(vm, (int64_t)n);
-}
-
-static Value m_ts_empty(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)args_base;
-  if (nargs > 1) pyl_error(vm, EXC_TYPE, "empty() takes no arguments");
-  SharedObj* s = ts_self_obj(vm, "empty", SHARED_KIND_QUEUE);
-  ThreadSharedRegion* r = ts_region_of(s);
-  uint64_t n = 0;
-  ts_q_counts(s, r, &n);
-  return n == 0 ? VAL_TRUE : VAL_FALSE;
-}
-
-static Value m_ts_full(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)args_base;
-  if (nargs > 1) pyl_error(vm, EXC_TYPE, "full() takes no arguments");
-  SharedObj* s = ts_self_obj(vm, "full", SHARED_KIND_QUEUE);
-  ThreadSharedRegion* r = ts_region_of(s);
-  uint64_t n = 0;
-  ts_q_counts(s, r, &n);
-  return n >= r->cap ? VAL_TRUE : VAL_FALSE;
-}
-
-static Value m_ts_token_state(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "_token_state");
-  if (nargs > 2) pyl_error(vm, EXC_TYPE, "_token_state() takes 1 argument");
-  SharedObj* s = ts_self_obj(vm, "_token_state", SHARED_KIND_QUEUE);
-  ThreadSharedRegion* r = ts_region_of(s);
-  uint64_t pos = ts_parse_token(vm, ARG(1), "_token_state");
-  uint64_t enq = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(ts_q_enq_ptr(s)))
-                     .load(std::memory_order_acquire);
-  if (pos >= enq) return pyl_int(vm, 0);  // 未预留/未来 token 不得探测槽状态（M23）
-  uint8_t* slot = ts_q_slot(s, r, pos);
-  std::atomic_ref<uint64_t> seq(*reinterpret_cast<uint64_t*>(slot));
-  uint64_t sv = seq.load(std::memory_order_acquire);
-  if (sv == ts_seq_reserved(pos) || sv == ts_seq_committing(pos))
-    return pyl_int(vm, 1);  // reserved (tx)
-  if (sv == ts_seq_ready(pos)) return pyl_int(vm, 2);  // ready/acquired (rx)
-  return pyl_int(vm, 0);
-}
-
-static Value m_ts_slot_view(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "_slot_view");
-  if (nargs > 2) pyl_error(vm, EXC_TYPE, "_slot_view() takes 1 argument");
-  SharedObj* s = ts_self_obj(vm, "_slot_view", SHARED_KIND_QUEUE);
-  ThreadSharedRegion* r = ts_region_of(s);
-  uint64_t pos = ts_parse_token(vm, ARG(1), "_slot_view");
-  uint8_t* slot = ts_q_slot(s, r, pos);
-  std::atomic_ref<uint64_t> seq(*reinterpret_cast<uint64_t*>(slot));
-  uint64_t sv = seq.load(std::memory_order_acquire);
-  uint64_t idx = pos & (uint64_t)(r->cap - 1);
-  uint64_t byte_off = (uint64_t)TS_QUEUE_CTRL_BYTES + idx * (uint64_t)r->stride +
-                      (uint64_t)TS_QUEUE_SLOT_HDR;
-  if (sv == ts_seq_reserved(pos)) {
-    uint64_t enq = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(ts_q_enq_ptr(s)))
-                       .load(std::memory_order_acquire);
-    if (enq <= pos) pyl_error(vm, EXC_VALUE, "invalid or already-finished queue token");
-    return pyl_new_shared_byte_view(vm, MSELF, byte_off, r->slot_size, 0);
-  }
-  if (sv == ts_seq_ready(pos)) {
-    uint64_t deq = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(ts_q_deq_ptr(s)))
-                       .load(std::memory_order_acquire);
-    if (deq <= pos) pyl_error(vm, EXC_VALUE, "invalid or already-finished queue token");
-    uint32_t len = *reinterpret_cast<uint32_t*>(slot + 8);
-    if (len > r->slot_size) len = r->slot_size;
-    return pyl_new_shared_byte_view(vm, MSELF, byte_off, len, 1);
-  }
-  pyl_error(vm, EXC_VALUE, "invalid or already-finished queue token");
 }
 
 // ---------------- SharedMap（固定容量桶表 + 共享 Arena + 单自旋锁） ----------------
-static void ts_map_bytes_arg(VM& vm, Value v, const uint8_t** p, uint32_t* n, const char* who,
-                             const char* what) {
-  if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
-    Str* s = (Str*)v_ptr(v);
-    *p = (const uint8_t*)s->data;
-    *n = s->len;
-    return;
-  }
-  if (v_is_ptr(v) && (v_ptr(v)->tt == T_BYTES || v_ptr(v)->tt == T_BYTEARRAY ||
-                      v_ptr(v)->tt == T_MEMVIEW)) {
-    if (!pyl_buffer_view(vm, v, p, n))
-      pyl_error(vm, EXC_TYPE, "%s %s must be bytes-like", who, what);
-    return;
-  }
-  pyl_error(vm, EXC_TYPE, "%s %s must be str or bytes-like, not %s", who, what,
-            pyl_type_name(vm, v));
+static void ts_map_bytes_arg(VM &vm, Value v, const uint8_t **p, uint32_t *n, const char *who, const char *what) {
+    if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
+        Str *s = (Str *)v_ptr(v);
+        *p = (const uint8_t *)s->data;
+        *n = s->len;
+        return;
+    }
+    if (v_is_ptr(v) && (v_ptr(v)->tt == T_BYTES || v_ptr(v)->tt == T_BYTEARRAY || v_ptr(v)->tt == T_MEMVIEW)) {
+        if (!pyl_buffer_view(vm, v, p, n))
+            pyl_error(vm, EXC_TYPE, "%s %s must be bytes-like", who, what);
+        return;
+    }
+    pyl_error(vm, EXC_TYPE, "%s %s must be str or bytes-like, not %s", who, what, pyl_type_name(vm, v));
 }
 
-static SharedObj* ts_map_from_value(VM& vm, Value bv, const char* who) {
-  if (!(v_is_ptr(bv) && v_ptr(bv)->tt == T_SHARED))
-    pyl_error(vm, EXC_TYPE, "%s requires a thread_shared Block", who);
-  SharedObj* s = (SharedObj*)v_ptr(bv);
-  if (s->kind != SHARED_KIND_MAP)
-    pyl_error(vm, EXC_TYPE, "%s requires a SharedMap block", who);
-  return s;
+static SharedObj *ts_map_from_value(VM &vm, Value bv, const char *who) {
+    if (!(v_is_ptr(bv) && v_ptr(bv)->tt == T_SHARED))
+        pyl_error(vm, EXC_TYPE, "%s requires a thread_shared Block", who);
+    SharedObj *s = (SharedObj *)v_ptr(bv);
+    if (s->kind != SHARED_KIND_MAP)
+        pyl_error(vm, EXC_TYPE, "%s requires a SharedMap block", who);
+    return s;
 }
 
-static inline uint64_t ts_map_arena_off(const ThreadSharedRegion* r) {
-  return align_up64((uint64_t)TS_MAP_BUCKETS_OFF +
-                        (uint64_t)r->elem_count * TS_MAP_BUCKET_SIZE,
-                    64);
+static inline uint64_t ts_map_arena_off(const ThreadSharedRegion *r) {
+    return align_up64((uint64_t)TS_MAP_BUCKETS_OFF + (uint64_t)r->elem_count * TS_MAP_BUCKET_SIZE, 64);
 }
 
 struct TsMapLock {
-  uint8_t* base;
-  explicit TsMapLock(uint8_t* b) : base(b) {
-    std::atomic_ref<uint32_t> lk(*reinterpret_cast<uint32_t*>(base + TS_MAP_LOCK_OFF));
-    int spins = 0;
-    while (lk.exchange(1u, std::memory_order_acquire) != 0) {
-      while (lk.load(std::memory_order_relaxed) != 0) {
-        if (++spins > 64) {
-          std::this_thread::yield();
-          spins = 0;
+    uint8_t *base;
+    explicit TsMapLock(uint8_t *b) : base(b) {
+        std::atomic_ref<uint32_t> lk(*reinterpret_cast<uint32_t *>(base + TS_MAP_LOCK_OFF));
+        int spins = 0;
+        while (lk.exchange(1u, std::memory_order_acquire) != 0) {
+            while (lk.load(std::memory_order_relaxed) != 0) {
+                if (++spins > 64) {
+                    std::this_thread::yield();
+                    spins = 0;
+                }
+            }
         }
-      }
     }
-  }
-  ~TsMapLock() {
-    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(base + TS_MAP_LOCK_OFF))
-        .store(0u, std::memory_order_release);
-  }
-  TsMapLock(const TsMapLock&) = delete;
-  TsMapLock& operator=(const TsMapLock&) = delete;
+    ~TsMapLock() {
+        std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t *>(base + TS_MAP_LOCK_OFF))
+            .store(0u, std::memory_order_release);
+    }
+    TsMapLock(const TsMapLock &) = delete;
+    TsMapLock &operator=(const TsMapLock &) = delete;
 };
 
-static uint32_t ts_map_hash(const uint8_t* p, uint32_t n) {
-  uint64_t h = 1469598103934665603ull;
-  for (uint32_t i = 0; i < n; i++) {
-    h ^= p[i];
-    h *= 1099511628211ull;
-  }
-  return (uint32_t)(h ^ (h >> 32));
-}
-
-static inline TsMapBucket* ts_map_bucket(SharedObj* s, uint32_t idx) {
-  return (TsMapBucket*)(s->data + TS_MAP_BUCKETS_OFF + (size_t)idx * TS_MAP_BUCKET_SIZE);
-}
-
-static TsMapBucket* ts_map_find_locked(SharedObj* s, const uint8_t* k, uint32_t kl,
-                                       uint32_t hash) {
-  ThreadSharedRegion* r = ts_region_of(s);
-  uint32_t cap = r->elem_count;
-  uint32_t mask = cap - 1;
-  uint32_t idx = hash & mask;
-  for (uint32_t n = 0; n < cap; n++) {
-    TsMapBucket* b = ts_map_bucket(s, idx);
-    if (b->state == TS_MAP_BUCKET_EMPTY) return nullptr;
-    if (b->state == TS_MAP_BUCKET_OCCUPIED && b->hash == hash && b->key_len == kl &&
-        (kl == 0 || memcmp(s->data + b->key_off, k, kl) == 0))
-      return b;
-    idx = (idx + 1) & mask;
-  }
-  return nullptr;
-}
-
-static uint64_t ts_map_alloc_locked(SharedObj* s, uint32_t payload) {
-  ThreadSharedRegion* r = ts_region_of(s);
-  uint64_t need = align_up64(sizeof(TsMapBlock) + (uint64_t)payload, 8);
-  if (need > 0xFFFFFFFFull) return 0;
-  uint8_t* ctrl = s->data;
-  uint64_t prev = 0;
-  uint64_t cur = *(uint64_t*)(ctrl + TS_MAP_FREE_OFF);
-  while (cur) {
-    TsMapBlock* b = (TsMapBlock*)(s->data + cur);
-    if ((uint64_t)b->size >= need) {
-      uint64_t next = b->next_free;
-      if (prev == 0)
-        *(uint64_t*)(ctrl + TS_MAP_FREE_OFF) = next;
-      else
-        ((TsMapBlock*)(s->data + prev))->next_free = (uint32_t)next;
-      if ((uint64_t)b->size - need >= (uint64_t)(sizeof(TsMapBlock) + 8)) {
-        uint64_t rem_off = cur + need;
-        TsMapBlock* rem = (TsMapBlock*)(s->data + rem_off);
-        rem->size = (uint32_t)((uint64_t)b->size - need);
-        rem->next_free = (uint32_t)*(uint64_t*)(ctrl + TS_MAP_FREE_OFF);
-        *(uint64_t*)(ctrl + TS_MAP_FREE_OFF) = rem_off;
-        b->size = (uint32_t)need;
-      }
-      return cur;
+static uint32_t ts_map_hash(const uint8_t *p, uint32_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 1099511628211ull;
     }
-    prev = cur;
-    cur = b->next_free;
-  }
-  uint64_t bump = *(uint64_t*)(ctrl + TS_MAP_BUMP_OFF);
-  if (bump + need > r->data_bytes) return 0;
-  *(uint64_t*)(ctrl + TS_MAP_BUMP_OFF) = bump + need;
-  TsMapBlock* b = (TsMapBlock*)(s->data + bump);
-  b->size = (uint32_t)need;
-  b->next_free = 0;
-  return bump;
+    return (uint32_t)(h ^ (h >> 32));
 }
 
-static void ts_map_free_locked(SharedObj* s, uint64_t block_off) {
-  if (!block_off) return;
-  uint8_t* ctrl = s->data;
-  TsMapBlock* b = (TsMapBlock*)(s->data + block_off);
-  b->next_free = (uint32_t)*(uint64_t*)(ctrl + TS_MAP_FREE_OFF);
-  *(uint64_t*)(ctrl + TS_MAP_FREE_OFF) = block_off;
+static inline TsMapBucket *ts_map_bucket(SharedObj *s, uint32_t idx) {
+    return (TsMapBucket *)(s->data + TS_MAP_BUCKETS_OFF + (size_t)idx * TS_MAP_BUCKET_SIZE);
+}
+
+static TsMapBucket *ts_map_find_locked(SharedObj *s, const uint8_t *k, uint32_t kl, uint32_t hash) {
+    ThreadSharedRegion *r = ts_region_of(s);
+    uint32_t cap = r->elem_count;
+    uint32_t mask = cap - 1;
+    uint32_t idx = hash & mask;
+    for (uint32_t n = 0; n < cap; n++) {
+        TsMapBucket *b = ts_map_bucket(s, idx);
+        if (b->state == TS_MAP_BUCKET_EMPTY)
+            return nullptr;
+        if (b->state == TS_MAP_BUCKET_OCCUPIED && b->hash == hash && b->key_len == kl &&
+            (kl == 0 || memcmp(s->data + b->key_off, k, kl) == 0))
+            return b;
+        idx = (idx + 1) & mask;
+    }
+    return nullptr;
+}
+
+static uint64_t ts_map_alloc_locked(SharedObj *s, uint32_t payload) {
+    ThreadSharedRegion *r = ts_region_of(s);
+    uint64_t need = align_up64(sizeof(TsMapBlock) + (uint64_t)payload, 8);
+    if (need > 0xFFFFFFFFull)
+        return 0;
+    uint8_t *ctrl = s->data;
+    uint64_t prev = 0;
+    uint64_t cur = *(uint64_t *)(ctrl + TS_MAP_FREE_OFF);
+    while (cur) {
+        TsMapBlock *b = (TsMapBlock *)(s->data + cur);
+        if ((uint64_t)b->size >= need) {
+            uint64_t next = b->next_free;
+            if (prev == 0)
+                *(uint64_t *)(ctrl + TS_MAP_FREE_OFF) = next;
+            else
+                ((TsMapBlock *)(s->data + prev))->next_free = (uint32_t)next;
+            if ((uint64_t)b->size - need >= (uint64_t)(sizeof(TsMapBlock) + 8)) {
+                uint64_t rem_off = cur + need;
+                TsMapBlock *rem = (TsMapBlock *)(s->data + rem_off);
+                rem->size = (uint32_t)((uint64_t)b->size - need);
+                rem->next_free = (uint32_t)*(uint64_t *)(ctrl + TS_MAP_FREE_OFF);
+                *(uint64_t *)(ctrl + TS_MAP_FREE_OFF) = rem_off;
+                b->size = (uint32_t)need;
+            }
+            return cur;
+        }
+        prev = cur;
+        cur = b->next_free;
+    }
+    uint64_t bump = *(uint64_t *)(ctrl + TS_MAP_BUMP_OFF);
+    if (bump + need > r->data_bytes)
+        return 0;
+    *(uint64_t *)(ctrl + TS_MAP_BUMP_OFF) = bump + need;
+    TsMapBlock *b = (TsMapBlock *)(s->data + bump);
+    b->size = (uint32_t)need;
+    b->next_free = 0;
+    return bump;
+}
+
+static void ts_map_free_locked(SharedObj *s, uint64_t block_off) {
+    if (!block_off)
+        return;
+    uint8_t *ctrl = s->data;
+    TsMapBlock *b = (TsMapBlock *)(s->data + block_off);
+    b->next_free = (uint32_t)*(uint64_t *)(ctrl + TS_MAP_FREE_OFF);
+    *(uint64_t *)(ctrl + TS_MAP_FREE_OFF) = block_off;
 }
 
 // 0=ok, 1=arena full, 2=bucket table full
-static int ts_map_set_locked(SharedObj* s, const uint8_t* k, uint32_t kl, const uint8_t* v,
-                             uint32_t vl) {
-  ThreadSharedRegion* r = ts_region_of(s);
-  uint32_t hash = ts_map_hash(k, kl);
-  TsMapBucket* found = ts_map_find_locked(s, k, kl, hash);
-  uint64_t payload = (uint64_t)kl + (uint64_t)vl;
-  if (payload > 0xFFFFFFFFull) return 1;
-  if (found) {
-    // 同键更新：旧块容量足够时原地复用，避免"arena 刚好满时覆盖失败"（分配新块会临
-    // 时翻倍占用）。写前先按外部源指针做 memmove 以兼容源值重叠。
-    uint64_t old_block = found->key_off - sizeof(TsMapBlock);
-    TsMapBlock* ob = (TsMapBlock*)(s->data + old_block);
-    if ((uint64_t)payload + sizeof(TsMapBlock) <= (uint64_t)ob->size) {
-      uint64_t key_off = old_block + sizeof(TsMapBlock);
-      uint64_t val_off = key_off + kl;
-      if (kl) memmove(s->data + key_off, k, kl);
-      if (vl) memmove(s->data + val_off, v, vl);
-      found->key_off = key_off;
-      found->val_off = val_off;
-      found->key_len = kl;
-      found->val_len = vl;
-      found->hash = hash;
-      return 0;
+static int ts_map_set_locked(SharedObj *s, const uint8_t *k, uint32_t kl, const uint8_t *v, uint32_t vl) {
+    ThreadSharedRegion *r = ts_region_of(s);
+    uint32_t hash = ts_map_hash(k, kl);
+    TsMapBucket *found = ts_map_find_locked(s, k, kl, hash);
+    uint64_t payload = (uint64_t)kl + (uint64_t)vl;
+    if (payload > 0xFFFFFFFFull)
+        return 1;
+    if (found) {
+        // 同键更新：旧块容量足够时原地复用，避免"arena 刚好满时覆盖失败"（分配新块会临
+        // 时翻倍占用）。写前先按外部源指针做 memmove 以兼容源值重叠。
+        uint64_t old_block = found->key_off - sizeof(TsMapBlock);
+        TsMapBlock *ob = (TsMapBlock *)(s->data + old_block);
+        if ((uint64_t)payload + sizeof(TsMapBlock) <= (uint64_t)ob->size) {
+            uint64_t key_off = old_block + sizeof(TsMapBlock);
+            uint64_t val_off = key_off + kl;
+            if (kl)
+                memmove(s->data + key_off, k, kl);
+            if (vl)
+                memmove(s->data + val_off, v, vl);
+            found->key_off = key_off;
+            found->val_off = val_off;
+            found->key_len = kl;
+            found->val_len = vl;
+            found->hash = hash;
+            return 0;
+        }
     }
-  }
-  uint64_t blk = ts_map_alloc_locked(s, (uint32_t)payload);
-  if (!blk) return 1;
-  uint64_t key_off = blk + sizeof(TsMapBlock);
-  uint64_t val_off = key_off + kl;
-  if (kl) memcpy(s->data + key_off, k, kl);
-  if (vl) memcpy(s->data + val_off, v, vl);
-  if (found) {
-    uint64_t old_block = found->key_off - sizeof(TsMapBlock);
-    found->key_off = key_off;
-    found->val_off = val_off;
-    found->key_len = kl;
-    found->val_len = vl;
-    found->hash = hash;
-    ts_map_free_locked(s, old_block);
-    return 0;
-  }
-  uint32_t cap = r->elem_count;
-  uint32_t mask = cap - 1;
-  uint32_t idx = hash & mask;
-  TsMapBucket* tomb = nullptr;
-  TsMapBucket* target = nullptr;
-  bool used_tomb = false;
-  for (uint32_t n = 0; n < cap; n++) {
-    TsMapBucket* b = ts_map_bucket(s, idx);
-    if (b->state == TS_MAP_BUCKET_EMPTY) {
-      if (tomb) {
+    uint64_t blk = ts_map_alloc_locked(s, (uint32_t)payload);
+    if (!blk)
+        return 1;
+    uint64_t key_off = blk + sizeof(TsMapBlock);
+    uint64_t val_off = key_off + kl;
+    if (kl)
+        memcpy(s->data + key_off, k, kl);
+    if (vl)
+        memcpy(s->data + val_off, v, vl);
+    if (found) {
+        uint64_t old_block = found->key_off - sizeof(TsMapBlock);
+        found->key_off = key_off;
+        found->val_off = val_off;
+        found->key_len = kl;
+        found->val_len = vl;
+        found->hash = hash;
+        ts_map_free_locked(s, old_block);
+        return 0;
+    }
+    uint32_t cap = r->elem_count;
+    uint32_t mask = cap - 1;
+    uint32_t idx = hash & mask;
+    TsMapBucket *tomb = nullptr;
+    TsMapBucket *target = nullptr;
+    bool used_tomb = false;
+    for (uint32_t n = 0; n < cap; n++) {
+        TsMapBucket *b = ts_map_bucket(s, idx);
+        if (b->state == TS_MAP_BUCKET_EMPTY) {
+            if (tomb) {
+                target = tomb;
+                used_tomb = true;
+            } else {
+                target = b;
+            }
+            break;
+        }
+        if (b->state == TS_MAP_BUCKET_TOMB && !tomb)
+            tomb = b;
+        idx = (idx + 1) & mask;
+    }
+    if (!target && tomb) {
         target = tomb;
         used_tomb = true;
-      } else {
-        target = b;
-      }
-      break;
     }
-    if (b->state == TS_MAP_BUCKET_TOMB && !tomb) tomb = b;
-    idx = (idx + 1) & mask;
-  }
-  if (!target && tomb) {
-    target = tomb;
-    used_tomb = true;
-  }
-  if (!target) {
-    ts_map_free_locked(s, blk);
-    return 2;
-  }
-  target->key_off = key_off;
-  target->val_off = val_off;
-  target->key_len = kl;
-  target->val_len = vl;
-  target->hash = hash;
-  target->state = TS_MAP_BUCKET_OCCUPIED;
-  uint8_t* ctrl = s->data;
-  *(uint32_t*)(ctrl + TS_MAP_COUNT_OFF) += 1;
-  if (used_tomb) *(uint32_t*)(ctrl + TS_MAP_TOMB_OFF) -= 1;
-  return 0;
+    if (!target) {
+        ts_map_free_locked(s, blk);
+        return 2;
+    }
+    target->key_off = key_off;
+    target->val_off = val_off;
+    target->key_len = kl;
+    target->val_len = vl;
+    target->hash = hash;
+    target->state = TS_MAP_BUCKET_OCCUPIED;
+    uint8_t *ctrl = s->data;
+    *(uint32_t *)(ctrl + TS_MAP_COUNT_OFF) += 1;
+    if (used_tomb)
+        *(uint32_t *)(ctrl + TS_MAP_TOMB_OFF) -= 1;
+    return 0;
 }
 
-static bool ts_map_del_locked(SharedObj* s, const uint8_t* k, uint32_t kl, uint32_t hash) {
-  TsMapBucket* b = ts_map_find_locked(s, k, kl, hash);
-  if (!b) return false;
-  uint64_t old_block = b->key_off - sizeof(TsMapBlock);
-  b->state = TS_MAP_BUCKET_TOMB;
-  b->key_off = 0;
-  b->val_off = 0;
-  b->key_len = 0;
-  b->val_len = 0;
-  b->hash = 0;
-  *(uint32_t*)(s->data + TS_MAP_COUNT_OFF) -= 1;
-  *(uint32_t*)(s->data + TS_MAP_TOMB_OFF) += 1;
-  ts_map_free_locked(s, old_block);
-  return true;
+static bool ts_map_del_locked(SharedObj *s, const uint8_t *k, uint32_t kl, uint32_t hash) {
+    TsMapBucket *b = ts_map_find_locked(s, k, kl, hash);
+    if (!b)
+        return false;
+    uint64_t old_block = b->key_off - sizeof(TsMapBlock);
+    b->state = TS_MAP_BUCKET_TOMB;
+    b->key_off = 0;
+    b->val_off = 0;
+    b->key_len = 0;
+    b->val_len = 0;
+    b->hash = 0;
+    *(uint32_t *)(s->data + TS_MAP_COUNT_OFF) -= 1;
+    *(uint32_t *)(s->data + TS_MAP_TOMB_OFF) += 1;
+    ts_map_free_locked(s, old_block);
+    return true;
 }
 
-static void ts_map_clear_locked(SharedObj* s) {
-  ThreadSharedRegion* r = ts_region_of(s);
-  memset(s->data + TS_MAP_BUCKETS_OFF, 0,
-         (size_t)r->elem_count * TS_MAP_BUCKET_SIZE);
-  uint8_t* ctrl = s->data;
-  *(uint32_t*)(ctrl + TS_MAP_COUNT_OFF) = 0;
-  *(uint32_t*)(ctrl + TS_MAP_TOMB_OFF) = 0;
-  *(uint64_t*)(ctrl + TS_MAP_BUMP_OFF) = ts_map_arena_off(r);
-  *(uint64_t*)(ctrl + TS_MAP_FREE_OFF) = 0;
+static void ts_map_clear_locked(SharedObj *s) {
+    ThreadSharedRegion *r = ts_region_of(s);
+    memset(s->data + TS_MAP_BUCKETS_OFF, 0, (size_t)r->elem_count * TS_MAP_BUCKET_SIZE);
+    uint8_t *ctrl = s->data;
+    *(uint32_t *)(ctrl + TS_MAP_COUNT_OFF) = 0;
+    *(uint32_t *)(ctrl + TS_MAP_TOMB_OFF) = 0;
+    *(uint64_t *)(ctrl + TS_MAP_BUMP_OFF) = ts_map_arena_off(r);
+    *(uint64_t *)(ctrl + TS_MAP_FREE_OFF) = 0;
 }
 
-static void ts_le_put(uint8_t* out, uint64_t v, uint32_t n) {
-  for (uint32_t i = 0; i < n; i++) out[i] = (uint8_t)(v >> (8 * i));
+static void ts_le_put(uint8_t *out, uint64_t v, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++)
+        out[i] = (uint8_t)(v >> (8 * i));
 }
-static uint64_t ts_le_get(const uint8_t* in, uint32_t n) {
-  uint64_t v = 0;
-  for (uint32_t i = 0; i < n; i++) v |= (uint64_t)in[i] << (8 * i);
-  return v;
+static uint64_t ts_le_get(const uint8_t *in, uint32_t n) {
+    uint64_t v = 0;
+    for (uint32_t i = 0; i < n; i++)
+        v |= (uint64_t)in[i] << (8 * i);
+    return v;
 }
 static int64_t ts_sext(uint64_t u, uint32_t n) {
-  if (n >= 8) return (int64_t)u;
-  uint64_t sign = 1ull << (n * 8 - 1);
-  if (u & sign) u |= ~((1ull << (n * 8)) - 1ull);
-  return (int64_t)u;
+    if (n >= 8)
+        return (int64_t)u;
+    uint64_t sign = 1ull << (n * 8 - 1);
+    if (u & sign)
+        u |= ~((1ull << (n * 8)) - 1ull);
+    return (int64_t)u;
 }
-static uint64_t ts_mask_width(uint32_t n) {
-  return n >= 8 ? ~0ull : ((1ull << (n * 8)) - 1ull);
+static uint64_t ts_mask_width(uint32_t n) { return n >= 8 ? ~0ull : ((1ull << (n * 8)) - 1ull); }
+static double ts_f32_get(const uint8_t *p) {
+    uint32_t b = (uint32_t)ts_le_get(p, 4);
+    float f;
+    memcpy(&f, &b, 4);
+    return (double)f;
 }
-static double ts_f32_get(const uint8_t* p) {
-  uint32_t b = (uint32_t)ts_le_get(p, 4);
-  float f;
-  memcpy(&f, &b, 4);
-  return (double)f;
+static void ts_f32_put(uint8_t *p, double d) {
+    float f = (float)d;
+    uint32_t b;
+    memcpy(&b, &f, 4);
+    ts_le_put(p, b, 4);
 }
-static void ts_f32_put(uint8_t* p, double d) {
-  float f = (float)d;
-  uint32_t b;
-  memcpy(&b, &f, 4);
-  ts_le_put(p, b, 4);
+static double ts_f64_get(const uint8_t *p) {
+    uint64_t b = ts_le_get(p, 8);
+    double d;
+    memcpy(&d, &b, 8);
+    return d;
 }
-static double ts_f64_get(const uint8_t* p) {
-  uint64_t b = ts_le_get(p, 8);
-  double d;
-  memcpy(&d, &b, 8);
-  return d;
-}
-static void ts_f64_put(uint8_t* p, double d) {
-  uint64_t b;
-  memcpy(&b, &d, 8);
-  ts_le_put(p, b, 8);
-}
-
-static uint64_t ts_u64_arg(VM& vm, Value v, const char* who, const char* what) {
-  if (v_is_bigint(v)) {
-    uint64_t u = 0;
-    if (!bi_as_u64((BigInt*)v_ptr(v), &u))
-      pyl_error(vm, EXC_VALUE, "%s %s out of range for 8-byte unsigned int", who, what);
-    return u;
-  }
-  int64_t x = 0;
-  if (!v_as_int64(vm, v, &x))
-    pyl_error(vm, EXC_TYPE, "%s %s must be an integer", who, what);
-  if (x < 0)
-    pyl_error(vm, EXC_VALUE, "%s %s out of range for 8-byte unsigned int", who, what);
-  return (uint64_t)x;
+static void ts_f64_put(uint8_t *p, double d) {
+    uint64_t b;
+    memcpy(&b, &d, 8);
+    ts_le_put(p, b, 8);
 }
 
-static Value ts_map_num_load_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
-                                  uint32_t width, uint8_t kind, const char* who) {
-  MNEED(1, who);
-  if (nargs > 3)
-    pyl_error(vm, EXC_TYPE, "%s() takes at most 2 arguments (%d given)", who, nargs - 1);
-  Value defv = nargs >= 3 ? ARG(2) : VAL_UNDEF;
-  ts_apply_one_kw(vm, &defv, kw, "default", who);
-  int64_t idef = 0;
-  double ddef = 0.0;
-  uint64_t udef = 0;
-  bool udef_big = false;
-  if (defv != VAL_UNDEF && defv != VAL_NONE) {
-    if (kind == 2) {
-      if (!v_as_double_chk(vm, defv, &ddef))
-        pyl_error(vm, EXC_TYPE, "%s default must be a number", who);
-    } else if (kind == 1 && width == 8) {
-      udef = ts_u64_arg(vm, defv, who, "default");
-      udef_big = udef > (uint64_t)INT64_MAX;
-    } else {
-      if (!v_as_int64(vm, defv, &idef))
-        pyl_error(vm, EXC_TYPE, "%s default must be an integer", who);
+static uint64_t ts_u64_arg(VM &vm, Value v, const char *who, const char *what) {
+    if (v_is_bigint(v)) {
+        uint64_t u = 0;
+        if (!bi_as_u64((BigInt *)v_ptr(v), &u))
+            pyl_error(vm, EXC_VALUE, "%s %s out of range for 8-byte unsigned int", who, what);
+        return u;
     }
-  }
-  SharedObj* s = ts_self_obj(vm, who, SHARED_KIND_MAP);
-  const uint8_t* kp = nullptr;
-  uint32_t kl = 0;
-  ts_map_bytes_arg(vm, ARG(1), &kp, &kl, who, "key");
-  bool found = false, badlen = false;
-  uint32_t bad_actual = 0;
-  uint8_t tmp[8] = {0};
-  {
-    TsMapLock lk(s->data);
-    TsMapBucket* b = ts_map_find_locked(s, kp, kl, ts_map_hash(kp, kl));
-    if (b) {
-      if (b->val_len != width) {
-        badlen = true;
-        bad_actual = b->val_len;
-      } else {
-        found = true;
-        if (width) memcpy(tmp, s->data + b->val_off, width);
-      }
-    }
-  }
-  if (badlen)
-    pyl_error(vm, EXC_VALUE, "%s: stored value size %u != %u", who, bad_actual, width);
-  if (!found) {
-    if (kind == 2) return pyl_float(vm, ddef);
-    if (kind == 1 && width == 8) {
-      if (udef_big) return v_ptrv(bi_from_u64(vm, udef));
-      return pyl_int(vm, (int64_t)udef);
-    }
-    return pyl_int(vm, idef);
-  }
-  if (kind == 2) return pyl_float(vm, width == 4 ? ts_f32_get(tmp) : ts_f64_get(tmp));
-  uint64_t u = ts_le_get(tmp, width);
-  if (kind == 0) return pyl_int(vm, ts_sext(u, width));
-  if (width == 8 && u > (uint64_t)INT64_MAX) return v_ptrv(bi_from_u64(vm, u));
-  return pyl_int(vm, (int64_t)u);
+    int64_t x = 0;
+    if (!v_as_int64(vm, v, &x))
+        pyl_error(vm, EXC_TYPE, "%s %s must be an integer", who, what);
+    if (x < 0)
+        pyl_error(vm, EXC_VALUE, "%s %s out of range for 8-byte unsigned int", who, what);
+    return (uint64_t)x;
 }
 
-static Value ts_map_num_store_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
-                                   uint32_t width, uint8_t kind, const char* who) {
-  MNEED(1, who);
-  if (nargs > 3)
-    pyl_error(vm, EXC_TYPE, "%s() takes 2 arguments (%d given)", who, nargs - 1);
-  Value valv = nargs >= 3 ? ARG(2) : VAL_UNDEF;
-  ts_apply_one_kw(vm, &valv, kw, "value", who);
-  if (valv == VAL_UNDEF)
-    pyl_error(vm, EXC_TYPE, "%s() missing required argument 'value'", who);
-  uint8_t tmp[8] = {0};
-  if (kind == 2) {
-    double d = 0.0;
-    if (!v_as_double_chk(vm, valv, &d))
-      pyl_error(vm, EXC_TYPE, "%s value must be a real number", who);
-    if (width == 4) ts_f32_put(tmp, d);
-    else ts_f64_put(tmp, d);
-  } else if (kind == 1 && width == 8) {
-    uint64_t u = ts_u64_arg(vm, valv, who, "value");
-    ts_le_put(tmp, u, 8);
-  } else {
-    int64_t v = 0;
-    if (!v_as_int64(vm, valv, &v))
-      pyl_error(vm, EXC_TYPE, "%s value must be an integer", who);
-    if (kind == 0) {
-      int64_t lo, hi;
-      if (width == 1) { lo = -128; hi = 127; }
-      else if (width == 2) { lo = -32768; hi = 32767; }
-      else if (width == 4) { lo = INT32_MIN; hi = INT32_MAX; }
-      else { lo = INT64_MIN; hi = INT64_MAX; }
-      if (v < lo || v > hi)
-        pyl_error(vm, EXC_VALUE, "%s value out of range for %u-byte signed int", who, width);
-    } else {
-      if (v < 0 || (uint64_t)v > ts_mask_width(width))
-        pyl_error(vm, EXC_VALUE, "%s value out of range for %u-byte unsigned int", who, width);
-    }
-    ts_le_put(tmp, (uint64_t)v & ts_mask_width(width), width);
-  }
-  SharedObj* s = ts_self_obj(vm, who, SHARED_KIND_MAP);
-  const uint8_t* kp = nullptr;
-  uint32_t kl = 0;
-  ts_map_bytes_arg(vm, ARG(1), &kp, &kl, who, "key");
-  int rc = 0;
-  {
-    TsMapLock lk(s->data);
-    rc = ts_map_set_locked(s, kp, kl, tmp, width);
-  }
-  if (rc == 1) pyl_error(vm, EXC_MEMORY, "shared map arena full");
-  if (rc == 2) pyl_error(vm, EXC_MEMORY, "shared map bucket capacity full");
-  return VAL_NONE;
-}
-
-static Value ts_map_num_add_impl(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
-                                 uint32_t width, uint8_t kind, const char* who) {
-  MNEED(1, who);
-  if (nargs > 3)
-    pyl_error(vm, EXC_TYPE, "%s() takes at most 2 arguments (%d given)", who, nargs - 1);
-  Value deltav = nargs >= 3 ? ARG(2) : VAL_UNDEF;
-  ts_apply_one_kw(vm, &deltav, kw, "delta", who);
-  int64_t idelta = 1;
-  double fdelta = 1.0;
-  uint64_t udelta = 1;
-  if (deltav != VAL_UNDEF && deltav != VAL_NONE) {
-    if (kind == 2) {
-      if (!v_as_double_chk(vm, deltav, &fdelta))
-        pyl_error(vm, EXC_TYPE, "%s delta must be a real number", who);
-    } else if (kind == 1 && width == 8) {
-      if (v_is_bigint(deltav)) {
-        udelta = ts_u64_arg(vm, deltav, who, "delta");
-      } else {
-        if (!v_as_int64(vm, deltav, &idelta))
-          pyl_error(vm, EXC_TYPE, "%s delta must be an integer", who);
-        udelta = (uint64_t)idelta;
-      }
-    } else {
-      if (!v_as_int64(vm, deltav, &idelta))
-        pyl_error(vm, EXC_TYPE, "%s delta must be an integer", who);
-      udelta = (uint64_t)idelta;
-    }
-  }
-  SharedObj* s = ts_self_obj(vm, who, SHARED_KIND_MAP);
-  const uint8_t* kp = nullptr;
-  uint32_t kl = 0;
-  ts_map_bytes_arg(vm, ARG(1), &kp, &kl, who, "key");
-  bool found = false, badlen = false;
-  uint32_t bad_actual = 0;
-  uint64_t old_u = 0;
-  double old_d = 0.0;
-  uint8_t newb[8] = {0};
-  int rc = 0;
-  {
-    TsMapLock lk(s->data);
-    TsMapBucket* b = ts_map_find_locked(s, kp, kl, ts_map_hash(kp, kl));
-    if (b) {
-      if (b->val_len != width) {
-        badlen = true;
-        bad_actual = b->val_len;
-      } else {
-        found = true;
-        uint8_t oldb[8] = {0};
-        memcpy(oldb, s->data + b->val_off, width);
+static Value ts_map_num_load_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, uint32_t width, uint8_t kind,
+                                  const char *who) {
+    MNEED(1, who);
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "%s() takes at most 2 arguments (%d given)", who, nargs - 1);
+    Value defv = nargs >= 3 ? ARG(2) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &defv, kw, "default", who);
+    int64_t idef = 0;
+    double ddef = 0.0;
+    uint64_t udef = 0;
+    bool udef_big = false;
+    if (defv != VAL_UNDEF && defv != VAL_NONE) {
         if (kind == 2) {
-          old_d = width == 4 ? ts_f32_get(oldb) : ts_f64_get(oldb);
-          double nd = old_d + fdelta;
-          if (width == 4) ts_f32_put(newb, nd);
-          else ts_f64_put(newb, nd);
+            if (!v_as_double_chk(vm, defv, &ddef))
+                pyl_error(vm, EXC_TYPE, "%s default must be a number", who);
+        } else if (kind == 1 && width == 8) {
+            udef = ts_u64_arg(vm, defv, who, "default");
+            udef_big = udef > (uint64_t)INT64_MAX;
         } else {
-          old_u = ts_le_get(oldb, width);
-          uint64_t m = ts_mask_width(width);
-          uint64_t nb = (old_u + (udelta & m)) & m;
-          ts_le_put(newb, nb, width);
+            if (!v_as_int64(vm, defv, &idef))
+                pyl_error(vm, EXC_TYPE, "%s default must be an integer", who);
         }
-        memcpy(s->data + b->val_off, newb, width);
-      }
-    } else {
-      if (kind == 2) {
-        if (width == 4) ts_f32_put(newb, fdelta);
-        else ts_f64_put(newb, fdelta);
-      } else {
-        uint64_t m = ts_mask_width(width);
-        ts_le_put(newb, udelta & m, width);
-      }
-      rc = ts_map_set_locked(s, kp, kl, newb, width);
     }
-  }
-  if (badlen)
-    pyl_error(vm, EXC_VALUE, "%s: stored value size %u != %u", who, bad_actual, width);
-  if (rc == 1) pyl_error(vm, EXC_MEMORY, "shared map arena full");
-  if (rc == 2) pyl_error(vm, EXC_MEMORY, "shared map bucket capacity full");
-  if (kind == 2) return pyl_float(vm, found ? old_d : 0.0);
-  if (!found) return pyl_int(vm, 0);
-  if (kind == 0) return pyl_int(vm, ts_sext(old_u, width));
-  if (width == 8 && old_u > (uint64_t)INT64_MAX) return v_ptrv(bi_from_u64(vm, old_u));
-  return pyl_int(vm, (int64_t)old_u);
+    SharedObj *s = ts_self_obj(vm, who, SHARED_KIND_MAP);
+    const uint8_t *kp = nullptr;
+    uint32_t kl = 0;
+    ts_map_bytes_arg(vm, ARG(1), &kp, &kl, who, "key");
+    bool found = false, badlen = false;
+    uint32_t bad_actual = 0;
+    uint8_t tmp[8] = {0};
+    {
+        TsMapLock lk(s->data);
+        TsMapBucket *b = ts_map_find_locked(s, kp, kl, ts_map_hash(kp, kl));
+        if (b) {
+            if (b->val_len != width) {
+                badlen = true;
+                bad_actual = b->val_len;
+            } else {
+                found = true;
+                if (width)
+                    memcpy(tmp, s->data + b->val_off, width);
+            }
+        }
+    }
+    if (badlen)
+        pyl_error(vm, EXC_VALUE, "%s: stored value size %u != %u", who, bad_actual, width);
+    if (!found) {
+        if (kind == 2)
+            return pyl_float(vm, ddef);
+        if (kind == 1 && width == 8) {
+            if (udef_big)
+                return v_ptrv(bi_from_u64(vm, udef));
+            return pyl_int(vm, (int64_t)udef);
+        }
+        return pyl_int(vm, idef);
+    }
+    if (kind == 2)
+        return pyl_float(vm, width == 4 ? ts_f32_get(tmp) : ts_f64_get(tmp));
+    uint64_t u = ts_le_get(tmp, width);
+    if (kind == 0)
+        return pyl_int(vm, ts_sext(u, width));
+    if (width == 8 && u > (uint64_t)INT64_MAX)
+        return v_ptrv(bi_from_u64(vm, u));
+    return pyl_int(vm, (int64_t)u);
+}
+
+static Value ts_map_num_store_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, uint32_t width, uint8_t kind,
+                                   const char *who) {
+    MNEED(1, who);
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "%s() takes 2 arguments (%d given)", who, nargs - 1);
+    Value valv = nargs >= 3 ? ARG(2) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &valv, kw, "value", who);
+    if (valv == VAL_UNDEF)
+        pyl_error(vm, EXC_TYPE, "%s() missing required argument 'value'", who);
+    uint8_t tmp[8] = {0};
+    if (kind == 2) {
+        double d = 0.0;
+        if (!v_as_double_chk(vm, valv, &d))
+            pyl_error(vm, EXC_TYPE, "%s value must be a real number", who);
+        if (width == 4)
+            ts_f32_put(tmp, d);
+        else
+            ts_f64_put(tmp, d);
+    } else if (kind == 1 && width == 8) {
+        uint64_t u = ts_u64_arg(vm, valv, who, "value");
+        ts_le_put(tmp, u, 8);
+    } else {
+        int64_t v = 0;
+        if (!v_as_int64(vm, valv, &v))
+            pyl_error(vm, EXC_TYPE, "%s value must be an integer", who);
+        if (kind == 0) {
+            int64_t lo, hi;
+            if (width == 1) {
+                lo = -128;
+                hi = 127;
+            } else if (width == 2) {
+                lo = -32768;
+                hi = 32767;
+            } else if (width == 4) {
+                lo = INT32_MIN;
+                hi = INT32_MAX;
+            } else {
+                lo = INT64_MIN;
+                hi = INT64_MAX;
+            }
+            if (v < lo || v > hi)
+                pyl_error(vm, EXC_VALUE, "%s value out of range for %u-byte signed int", who, width);
+        } else {
+            if (v < 0 || (uint64_t)v > ts_mask_width(width))
+                pyl_error(vm, EXC_VALUE, "%s value out of range for %u-byte unsigned int", who, width);
+        }
+        ts_le_put(tmp, (uint64_t)v & ts_mask_width(width), width);
+    }
+    SharedObj *s = ts_self_obj(vm, who, SHARED_KIND_MAP);
+    const uint8_t *kp = nullptr;
+    uint32_t kl = 0;
+    ts_map_bytes_arg(vm, ARG(1), &kp, &kl, who, "key");
+    int rc = 0;
+    {
+        TsMapLock lk(s->data);
+        rc = ts_map_set_locked(s, kp, kl, tmp, width);
+    }
+    if (rc == 1)
+        pyl_error(vm, EXC_MEMORY, "shared map arena full");
+    if (rc == 2)
+        pyl_error(vm, EXC_MEMORY, "shared map bucket capacity full");
+    return VAL_NONE;
+}
+
+static Value ts_map_num_add_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, uint32_t width, uint8_t kind,
+                                 const char *who) {
+    MNEED(1, who);
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "%s() takes at most 2 arguments (%d given)", who, nargs - 1);
+    Value deltav = nargs >= 3 ? ARG(2) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &deltav, kw, "delta", who);
+    int64_t idelta = 1;
+    double fdelta = 1.0;
+    uint64_t udelta = 1;
+    if (deltav != VAL_UNDEF && deltav != VAL_NONE) {
+        if (kind == 2) {
+            if (!v_as_double_chk(vm, deltav, &fdelta))
+                pyl_error(vm, EXC_TYPE, "%s delta must be a real number", who);
+        } else if (kind == 1 && width == 8) {
+            if (v_is_bigint(deltav)) {
+                udelta = ts_u64_arg(vm, deltav, who, "delta");
+            } else {
+                if (!v_as_int64(vm, deltav, &idelta))
+                    pyl_error(vm, EXC_TYPE, "%s delta must be an integer", who);
+                udelta = (uint64_t)idelta;
+            }
+        } else {
+            if (!v_as_int64(vm, deltav, &idelta))
+                pyl_error(vm, EXC_TYPE, "%s delta must be an integer", who);
+            udelta = (uint64_t)idelta;
+        }
+    }
+    SharedObj *s = ts_self_obj(vm, who, SHARED_KIND_MAP);
+    const uint8_t *kp = nullptr;
+    uint32_t kl = 0;
+    ts_map_bytes_arg(vm, ARG(1), &kp, &kl, who, "key");
+    bool found = false, badlen = false;
+    uint32_t bad_actual = 0;
+    uint64_t old_u = 0;
+    double old_d = 0.0;
+    uint8_t newb[8] = {0};
+    int rc = 0;
+    {
+        TsMapLock lk(s->data);
+        TsMapBucket *b = ts_map_find_locked(s, kp, kl, ts_map_hash(kp, kl));
+        if (b) {
+            if (b->val_len != width) {
+                badlen = true;
+                bad_actual = b->val_len;
+            } else {
+                found = true;
+                uint8_t oldb[8] = {0};
+                memcpy(oldb, s->data + b->val_off, width);
+                if (kind == 2) {
+                    old_d = width == 4 ? ts_f32_get(oldb) : ts_f64_get(oldb);
+                    double nd = old_d + fdelta;
+                    if (width == 4)
+                        ts_f32_put(newb, nd);
+                    else
+                        ts_f64_put(newb, nd);
+                } else {
+                    old_u = ts_le_get(oldb, width);
+                    uint64_t m = ts_mask_width(width);
+                    uint64_t nb = (old_u + (udelta & m)) & m;
+                    ts_le_put(newb, nb, width);
+                }
+                memcpy(s->data + b->val_off, newb, width);
+            }
+        } else {
+            if (kind == 2) {
+                if (width == 4)
+                    ts_f32_put(newb, fdelta);
+                else
+                    ts_f64_put(newb, fdelta);
+            } else {
+                uint64_t m = ts_mask_width(width);
+                ts_le_put(newb, udelta & m, width);
+            }
+            rc = ts_map_set_locked(s, kp, kl, newb, width);
+        }
+    }
+    if (badlen)
+        pyl_error(vm, EXC_VALUE, "%s: stored value size %u != %u", who, bad_actual, width);
+    if (rc == 1)
+        pyl_error(vm, EXC_MEMORY, "shared map arena full");
+    if (rc == 2)
+        pyl_error(vm, EXC_MEMORY, "shared map bucket capacity full");
+    if (kind == 2)
+        return pyl_float(vm, found ? old_d : 0.0);
+    if (!found)
+        return pyl_int(vm, 0);
+    if (kind == 0)
+        return pyl_int(vm, ts_sext(old_u, width));
+    if (width == 8 && old_u > (uint64_t)INT64_MAX)
+        return v_ptrv(bi_from_u64(vm, old_u));
+    return pyl_int(vm, (int64_t)old_u);
 }
 
 // ---------------- SharedMap natives ----------------
-static Value m_ts_map_put(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(2, "put");
-  if (nargs > 3) pyl_error(vm, EXC_TYPE, "put() takes 2 arguments (%d given)", nargs - 1);
-  SharedObj* s = ts_self_obj(vm, "put", SHARED_KIND_MAP);
-  const uint8_t* kp = nullptr;
-  uint32_t kl = 0;
-  const uint8_t* vp = nullptr;
-  uint32_t vl = 0;
-  ts_map_bytes_arg(vm, ARG(1), &kp, &kl, "put", "key");
-  ts_map_bytes_arg(vm, ARG(2), &vp, &vl, "put", "value");
-  int rc = 0;
-  {
-    TsMapLock lk(s->data);
-    rc = ts_map_set_locked(s, kp, kl, vp, vl);
-  }
-  if (rc == 1) pyl_error(vm, EXC_MEMORY, "shared map arena full");
-  if (rc == 2) pyl_error(vm, EXC_MEMORY, "shared map bucket capacity full");
-  return VAL_NONE;
-}
-
-static Value m_ts_map_get(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  MNEED(1, "get");
-  if (nargs > 3) pyl_error(vm, EXC_TYPE, "get() takes at most 2 arguments (%d given)", nargs - 1);
-  Value def = nargs >= 3 ? ARG(2) : VAL_UNDEF;
-  ts_apply_one_kw(vm, &def, kw, "default", "get");
-  if (def == VAL_UNDEF) def = VAL_NONE;
-  return pyl_thread_shared_map_get(vm, MSELF, ARG(1), def, true);
-}
-
-static Value m_ts_map_get_str(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  MNEED(1, "get_str");
-  if (nargs > 3) pyl_error(vm, EXC_TYPE, "get_str() takes at most 2 arguments (%d given)", nargs - 1);
-  Value def = nargs >= 3 ? ARG(2) : VAL_UNDEF;
-  ts_apply_one_kw(vm, &def, kw, "default", "get_str");
-  if (def == VAL_UNDEF) def = VAL_NONE;
-  Value r = pyl_thread_shared_map_get(vm, MSELF, ARG(1), def, true);
-  if (v_is_ptr(r) && v_ptr(r)->tt == T_BYTES) {
-    Bytes* b = (Bytes*)v_ptr(r);
-    Str* s = pyl_codec_decode(vm, (const uint8_t*)b->data, b->len, pyl_str_c(vm, "utf-8"),
-                              pyl_str_c(vm, "strict"));
-    return v_ptrv(s);
-  }
-  return r;
-}
-
-static Value m_ts_map_delete(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "delete");
-  if (nargs > 2) pyl_error(vm, EXC_TYPE, "delete() takes 1 argument (%d given)", nargs - 1);
-  return pyl_thread_shared_map_del(vm, MSELF, ARG(1)) ? VAL_TRUE : VAL_FALSE;
-}
-
-static Value m_ts_map_contains(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "contains");
-  if (nargs > 2) pyl_error(vm, EXC_TYPE, "contains() takes 1 argument (%d given)", nargs - 1);
-  return pyl_thread_shared_map_contains(vm, MSELF, ARG(1)) ? VAL_TRUE : VAL_FALSE;
-}
-
-static Value m_ts_map_size(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)args_base;
-  if (nargs > 1) pyl_error(vm, EXC_TYPE, "size() takes no arguments");
-  SharedObj* s = ts_self_obj(vm, "size", SHARED_KIND_MAP);
-  uint64_t n = pyl_thread_shared_map_count(s);
-  return pyl_int(vm, (int64_t)n);
-}
-
-static Value m_ts_map_clear(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)args_base;
-  if (nargs > 1) pyl_error(vm, EXC_TYPE, "clear() takes no arguments");
-  SharedObj* s = ts_self_obj(vm, "clear", SHARED_KIND_MAP);
-  TsMapLock lk(s->data);
-  ts_map_clear_locked(s);
-  return VAL_NONE;
-}
-
-static Value ts_map_list_impl(VM& vm, uint32_t args_base, int nargs, uint8_t which,
-                              const char* who) {
-  (void)nargs;
-  SharedObj* s = ts_self_obj(vm, who, SHARED_KIND_MAP);
-  ThreadSharedRegion* r = ts_region_of(s);
-  uint32_t cap = r->elem_count;
-  // 锁内只拷贝原生字节快照；GC 对象分配全部移到锁外，避免持锁触发 GC/终结器重入
-  std::vector<std::pair<std::string, std::string>> snap;
-  {
-    TsMapLock lk(s->data);
-    for (uint32_t i = 0; i < cap; i++) {
-      TsMapBucket* b = ts_map_bucket(s, i);
-      if (b->state != TS_MAP_BUCKET_OCCUPIED) continue;
-      std::string k((const char*)s->data + b->key_off, b->key_len);
-      std::string v;
-      if (which != 0) v.assign((const char*)s->data + b->val_off, b->val_len);
-      snap.emplace_back(std::move(k), std::move(v));
+static Value m_ts_map_put(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(2, "put");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "put() takes 2 arguments (%d given)", nargs - 1);
+    SharedObj *s = ts_self_obj(vm, "put", SHARED_KIND_MAP);
+    const uint8_t *kp = nullptr;
+    uint32_t kl = 0;
+    const uint8_t *vp = nullptr;
+    uint32_t vl = 0;
+    ts_map_bytes_arg(vm, ARG(1), &kp, &kl, "put", "key");
+    ts_map_bytes_arg(vm, ARG(2), &vp, &vl, "put", "value");
+    int rc = 0;
+    {
+        TsMapLock lk(s->data);
+        rc = ts_map_set_locked(s, kp, kl, vp, vl);
     }
-  }
-  List* out = pyl_new_list(vm);
-  for (auto& kv : snap) {
-    if (which == 0) {
-      Bytes* kb = pyl_new_bytes(vm, kv.first.data(), (uint32_t)kv.first.size());
-      list_push(vm, out, v_ptrv(kb));
-    } else if (which == 1) {
-      Bytes* vb = pyl_new_bytes(vm, kv.second.data(), (uint32_t)kv.second.size());
-      list_push(vm, out, v_ptrv(vb));
-    } else {
-      Bytes* kb = pyl_new_bytes(vm, kv.first.data(), (uint32_t)kv.first.size());
-      Bytes* vb = pyl_new_bytes(vm, kv.second.data(), (uint32_t)kv.second.size());
-      Value kv2[2] = {v_ptrv(kb), v_ptrv(vb)};
-      Tuple* t = pyl_new_tuple(vm, kv2, 2);
-      list_push(vm, out, v_ptrv(t));
+    if (rc == 1)
+        pyl_error(vm, EXC_MEMORY, "shared map arena full");
+    if (rc == 2)
+        pyl_error(vm, EXC_MEMORY, "shared map bucket capacity full");
+    return VAL_NONE;
+}
+
+static Value m_ts_map_get(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    MNEED(1, "get");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "get() takes at most 2 arguments (%d given)", nargs - 1);
+    Value def = nargs >= 3 ? ARG(2) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &def, kw, "default", "get");
+    if (def == VAL_UNDEF)
+        def = VAL_NONE;
+    return pyl_thread_shared_map_get(vm, MSELF, ARG(1), def, true);
+}
+
+static Value m_ts_map_get_str(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    MNEED(1, "get_str");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "get_str() takes at most 2 arguments (%d given)", nargs - 1);
+    Value def = nargs >= 3 ? ARG(2) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &def, kw, "default", "get_str");
+    if (def == VAL_UNDEF)
+        def = VAL_NONE;
+    Value r = pyl_thread_shared_map_get(vm, MSELF, ARG(1), def, true);
+    if (v_is_ptr(r) && v_ptr(r)->tt == T_BYTES) {
+        Bytes *b = (Bytes *)v_ptr(r);
+        Str *s =
+            pyl_codec_decode(vm, (const uint8_t *)b->data, b->len, pyl_str_c(vm, "utf-8"), pyl_str_c(vm, "strict"));
+        return v_ptrv(s);
     }
-  }
-  return v_ptrv(out);
+    return r;
 }
 
-static Value m_ts_map_keys(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  if (nargs > 1) pyl_error(vm, EXC_TYPE, "keys() takes no arguments");
-  return ts_map_list_impl(vm, args_base, nargs, 0, "keys");
-}
-static Value m_ts_map_values(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  if (nargs > 1) pyl_error(vm, EXC_TYPE, "values() takes no arguments");
-  return ts_map_list_impl(vm, args_base, nargs, 1, "values");
-}
-static Value m_ts_map_items(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  if (nargs > 1) pyl_error(vm, EXC_TYPE, "items() takes no arguments");
-  return ts_map_list_impl(vm, args_base, nargs, 2, "items");
+static Value m_ts_map_delete(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "delete");
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "delete() takes 1 argument (%d given)", nargs - 1);
+    return pyl_thread_shared_map_del(vm, MSELF, ARG(1)) ? VAL_TRUE : VAL_FALSE;
 }
 
-#define TS_MAP_NUM_FUNCS(TAG, WIDTH, KIND)                                              \
-  static Value m_ts_map_load_##TAG(VM& vm, uint32_t ab, int nargs, Handle<Dict> kw) {          \
-    return ts_map_num_load_impl(vm, ab, nargs, kw, (WIDTH), (KIND), "load_" #TAG);      \
-  }                                                                                     \
-  static Value m_ts_map_store_##TAG(VM& vm, uint32_t ab, int nargs, Handle<Dict> kw) {         \
-    return ts_map_num_store_impl(vm, ab, nargs, kw, (WIDTH), (KIND), "store_" #TAG);    \
-  }                                                                                     \
-  static Value m_ts_map_add_##TAG(VM& vm, uint32_t ab, int nargs, Handle<Dict> kw) {           \
-    return ts_map_num_add_impl(vm, ab, nargs, kw, (WIDTH), (KIND), "add_" #TAG);        \
-  }
+static Value m_ts_map_contains(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "contains");
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "contains() takes 1 argument (%d given)", nargs - 1);
+    return pyl_thread_shared_map_contains(vm, MSELF, ARG(1)) ? VAL_TRUE : VAL_FALSE;
+}
+
+static Value m_ts_map_size(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)args_base;
+    if (nargs > 1)
+        pyl_error(vm, EXC_TYPE, "size() takes no arguments");
+    SharedObj *s = ts_self_obj(vm, "size", SHARED_KIND_MAP);
+    uint64_t n = pyl_thread_shared_map_count(s);
+    return pyl_int(vm, (int64_t)n);
+}
+
+static Value m_ts_map_clear(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)args_base;
+    if (nargs > 1)
+        pyl_error(vm, EXC_TYPE, "clear() takes no arguments");
+    SharedObj *s = ts_self_obj(vm, "clear", SHARED_KIND_MAP);
+    TsMapLock lk(s->data);
+    ts_map_clear_locked(s);
+    return VAL_NONE;
+}
+
+static Value ts_map_list_impl(VM &vm, uint32_t args_base, int nargs, uint8_t which, const char *who) {
+    (void)nargs;
+    SharedObj *s = ts_self_obj(vm, who, SHARED_KIND_MAP);
+    ThreadSharedRegion *r = ts_region_of(s);
+    uint32_t cap = r->elem_count;
+    // 锁内只拷贝原生字节快照；GC 对象分配全部移到锁外，避免持锁触发 GC/终结器重入
+    std::vector<std::pair<std::string, std::string>> snap;
+    {
+        TsMapLock lk(s->data);
+        for (uint32_t i = 0; i < cap; i++) {
+            TsMapBucket *b = ts_map_bucket(s, i);
+            if (b->state != TS_MAP_BUCKET_OCCUPIED)
+                continue;
+            std::string k((const char *)s->data + b->key_off, b->key_len);
+            std::string v;
+            if (which != 0)
+                v.assign((const char *)s->data + b->val_off, b->val_len);
+            snap.emplace_back(std::move(k), std::move(v));
+        }
+    }
+    List *out = pyl_new_list(vm);
+    for (auto &kv : snap) {
+        if (which == 0) {
+            Bytes *kb = pyl_new_bytes(vm, kv.first.data(), (uint32_t)kv.first.size());
+            list_push(vm, out, v_ptrv(kb));
+        } else if (which == 1) {
+            Bytes *vb = pyl_new_bytes(vm, kv.second.data(), (uint32_t)kv.second.size());
+            list_push(vm, out, v_ptrv(vb));
+        } else {
+            Bytes *kb = pyl_new_bytes(vm, kv.first.data(), (uint32_t)kv.first.size());
+            Bytes *vb = pyl_new_bytes(vm, kv.second.data(), (uint32_t)kv.second.size());
+            Value kv2[2] = {v_ptrv(kb), v_ptrv(vb)};
+            Tuple *t = pyl_new_tuple(vm, kv2, 2);
+            list_push(vm, out, v_ptrv(t));
+        }
+    }
+    return v_ptrv(out);
+}
+
+static Value m_ts_map_keys(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs > 1)
+        pyl_error(vm, EXC_TYPE, "keys() takes no arguments");
+    return ts_map_list_impl(vm, args_base, nargs, 0, "keys");
+}
+static Value m_ts_map_values(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs > 1)
+        pyl_error(vm, EXC_TYPE, "values() takes no arguments");
+    return ts_map_list_impl(vm, args_base, nargs, 1, "values");
+}
+static Value m_ts_map_items(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs > 1)
+        pyl_error(vm, EXC_TYPE, "items() takes no arguments");
+    return ts_map_list_impl(vm, args_base, nargs, 2, "items");
+}
+
+#define TS_MAP_NUM_FUNCS(TAG, WIDTH, KIND)                                                                             \
+    static Value m_ts_map_load_##TAG(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {                                \
+        return ts_map_num_load_impl(vm, ab, nargs, kw, (WIDTH), (KIND), "load_" #TAG);                                 \
+    }                                                                                                                  \
+    static Value m_ts_map_store_##TAG(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {                               \
+        return ts_map_num_store_impl(vm, ab, nargs, kw, (WIDTH), (KIND), "store_" #TAG);                               \
+    }                                                                                                                  \
+    static Value m_ts_map_add_##TAG(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {                                 \
+        return ts_map_num_add_impl(vm, ab, nargs, kw, (WIDTH), (KIND), "add_" #TAG);                                   \
+    }
 
 TS_MAP_NUM_FUNCS(i8, 1, 0)
 TS_MAP_NUM_FUNCS(i16, 2, 0)
@@ -2023,243 +2163,249 @@ TS_MAP_NUM_FUNCS(f64, 8, 2)
 
 #undef TSARG
 
-}  // namespace
+} // namespace
 
 // ---------------- 对外入口（pyl.h 声明） ----------------
-void pyl_thread_shared_region_release(void* region) {
-  if (!region) return;
-  ThreadSharedRegion* r = (ThreadSharedRegion*)region;
-  bool do_free = false;
-  {
-    TsRegistry& reg = ts_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
-    if (r->magic != TS_REGION_MAGIC) return;
-    if (r->refs == 0) return;
-    r->refs--;
-    if (r->refs == 0) {
-      reg.by_id.erase(r->id);
-      auto it = reg.by_name.find(r->name);
-      if (it != reg.by_name.end() && it->second == r) reg.by_name.erase(it);
-      r->magic = 0;
-      do_free = true;
+void pyl_thread_shared_region_release(void *region) {
+    if (!region)
+        return;
+    ThreadSharedRegion *r = (ThreadSharedRegion *)region;
+    bool do_free = false;
+    {
+        TsRegistry &reg = ts_reg();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        if (r->magic != TS_REGION_MAGIC)
+            return;
+        if (r->refs == 0)
+            return;
+        r->refs--;
+        if (r->refs == 0) {
+            reg.by_id.erase(r->id);
+            auto it = reg.by_name.find(r->name);
+            if (it != reg.by_name.end() && it->second == r)
+                reg.by_name.erase(it);
+            r->magic = 0;
+            do_free = true;
+        }
     }
-  }
-  if (do_free) ts_free_region(r);
+    if (do_free)
+        ts_free_region(r);
 }
 
-void pyl_thread_shared_shutdown(void) {
-  g_shutdown.store(true, std::memory_order_release);
-}
-void pyl_thread_shared_clear_shutdown(void) {
-  g_shutdown.store(false, std::memory_order_release);
-}
+void pyl_thread_shared_shutdown(void) { g_shutdown.store(true, std::memory_order_release); }
+void pyl_thread_shared_clear_shutdown(void) { g_shutdown.store(false, std::memory_order_release); }
 
-uint64_t pyl_thread_shared_map_count(SharedObj* s) {
-  if (!s || s->kind != SHARED_KIND_MAP || !s->data) return 0;
-  TsMapLock lk(s->data);
-  return *(uint32_t*)(s->data + TS_MAP_COUNT_OFF);
-}
-
-Value pyl_thread_shared_map_get(VM& vm, Value block, Value key, Value def, bool has_def) {
-  SharedObj* s = ts_map_from_value(vm, block, "get");
-  const uint8_t* kp = nullptr;
-  uint32_t kl = 0;
-  ts_map_bytes_arg(vm, key, &kp, &kl, "get", "key");
-  bool found = false;
-  std::string val;
-  {
+uint64_t pyl_thread_shared_map_count(SharedObj *s) {
+    if (!s || s->kind != SHARED_KIND_MAP || !s->data)
+        return 0;
     TsMapLock lk(s->data);
-    TsMapBucket* b = ts_map_find_locked(s, kp, kl, ts_map_hash(kp, kl));
-    if (b) {
-      found = true;
-      val.assign((const char*)s->data + b->val_off, b->val_len);
-    }
-  }
-  if (found) {
-    // GC 分配放在锁外：避免持锁期间触发 GC/终结器重入共享表
-    Bytes* by = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (uint32_t)val.size());
-    by->len = (uint32_t)val.size();
-    by->hash = 0;
-    if (!val.empty()) memcpy(by->data, val.data(), val.size());
-    return v_ptrv(by);
-  }
-  if (!has_def) {
-    Str* r = pyl_repr(vm, key);
-    pyl_error(vm, EXC_KEY, "%s", r->data);
-  }
-  return def;
+    return *(uint32_t *)(s->data + TS_MAP_COUNT_OFF);
 }
 
-void pyl_thread_shared_map_set(VM& vm, Value block, Value key, Value value) {
-  SharedObj* s = ts_map_from_value(vm, block, "put");
-  const uint8_t* kp = nullptr;
-  uint32_t kl = 0;
-  const uint8_t* vp = nullptr;
-  uint32_t vl = 0;
-  ts_map_bytes_arg(vm, key, &kp, &kl, "put", "key");
-  ts_map_bytes_arg(vm, value, &vp, &vl, "put", "value");
-  int rc = 0;
-  {
-    TsMapLock lk(s->data);
-    rc = ts_map_set_locked(s, kp, kl, vp, vl);
-  }
-  if (rc == 1) pyl_error(vm, EXC_MEMORY, "shared map arena full");
-  if (rc == 2) pyl_error(vm, EXC_MEMORY, "shared map bucket capacity full");
+Value pyl_thread_shared_map_get(VM &vm, Value block, Value key, Value def, bool has_def) {
+    SharedObj *s = ts_map_from_value(vm, block, "get");
+    const uint8_t *kp = nullptr;
+    uint32_t kl = 0;
+    ts_map_bytes_arg(vm, key, &kp, &kl, "get", "key");
+    bool found = false;
+    std::string val;
+    {
+        TsMapLock lk(s->data);
+        TsMapBucket *b = ts_map_find_locked(s, kp, kl, ts_map_hash(kp, kl));
+        if (b) {
+            found = true;
+            val.assign((const char *)s->data + b->val_off, b->val_len);
+        }
+    }
+    if (found) {
+        // GC 分配放在锁外：避免持锁期间触发 GC/终结器重入共享表
+        Bytes *by = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (uint32_t)val.size());
+        by->len = (uint32_t)val.size();
+        by->hash = 0;
+        if (!val.empty())
+            memcpy(by->data, val.data(), val.size());
+        return v_ptrv(by);
+    }
+    if (!has_def) {
+        Str *r = pyl_repr(vm, key);
+        pyl_error(vm, EXC_KEY, "%s", r->data);
+    }
+    return def;
 }
 
-bool pyl_thread_shared_map_del(VM& vm, Value block, Value key) {
-  SharedObj* s = ts_map_from_value(vm, block, "delete");
-  const uint8_t* kp = nullptr;
-  uint32_t kl = 0;
-  ts_map_bytes_arg(vm, key, &kp, &kl, "delete", "key");
-  bool ok = false;
-  {
-    TsMapLock lk(s->data);
-    ok = ts_map_del_locked(s, kp, kl, ts_map_hash(kp, kl));
-  }
-  return ok;
+void pyl_thread_shared_map_set(VM &vm, Value block, Value key, Value value) {
+    SharedObj *s = ts_map_from_value(vm, block, "put");
+    const uint8_t *kp = nullptr;
+    uint32_t kl = 0;
+    const uint8_t *vp = nullptr;
+    uint32_t vl = 0;
+    ts_map_bytes_arg(vm, key, &kp, &kl, "put", "key");
+    ts_map_bytes_arg(vm, value, &vp, &vl, "put", "value");
+    int rc = 0;
+    {
+        TsMapLock lk(s->data);
+        rc = ts_map_set_locked(s, kp, kl, vp, vl);
+    }
+    if (rc == 1)
+        pyl_error(vm, EXC_MEMORY, "shared map arena full");
+    if (rc == 2)
+        pyl_error(vm, EXC_MEMORY, "shared map bucket capacity full");
 }
 
-bool pyl_thread_shared_map_contains(VM& vm, Value block, Value key) {
-  SharedObj* s = ts_map_from_value(vm, block, "contains");
-  const uint8_t* kp = nullptr;
-  uint32_t kl = 0;
-  ts_map_bytes_arg(vm, key, &kp, &kl, "contains", "key");
-  bool found = false;
-  {
-    TsMapLock lk(s->data);
-    found = ts_map_find_locked(s, kp, kl, ts_map_hash(kp, kl)) != nullptr;
-  }
-  return found;
+bool pyl_thread_shared_map_del(VM &vm, Value block, Value key) {
+    SharedObj *s = ts_map_from_value(vm, block, "delete");
+    const uint8_t *kp = nullptr;
+    uint32_t kl = 0;
+    ts_map_bytes_arg(vm, key, &kp, &kl, "delete", "key");
+    bool ok = false;
+    {
+        TsMapLock lk(s->data);
+        ok = ts_map_del_locked(s, kp, kl, ts_map_hash(kp, kl));
+    }
+    return ok;
 }
 
-bool pyl_thread_shared_getattr(VM& vm, SharedObj* s, Str* name, Value* out) {
-  if (!s || !name) return false;
-  if (s->kind == SHARED_KIND_MAP) {
-    ThreadSharedRegion* r = ts_region_of(s);
-    if (str_eq(name, pyl_str_c(vm, "capacity"))) {
-      *out = pyl_int(vm, (int64_t)r->elem_count);
-      return true;
+bool pyl_thread_shared_map_contains(VM &vm, Value block, Value key) {
+    SharedObj *s = ts_map_from_value(vm, block, "contains");
+    const uint8_t *kp = nullptr;
+    uint32_t kl = 0;
+    ts_map_bytes_arg(vm, key, &kp, &kl, "contains", "key");
+    bool found = false;
+    {
+        TsMapLock lk(s->data);
+        found = ts_map_find_locked(s, kp, kl, ts_map_hash(kp, kl)) != nullptr;
     }
-    if (str_eq(name, pyl_str_c(vm, "arena_size"))) {
-      uint64_t off = ts_map_arena_off(r);
-      *out = pyl_int(vm, (int64_t)(r->data_bytes - off));
-      return true;
-    }
-  }
-  if (s->kind == SHARED_KIND_QUEUE) {
-    if (str_eq(name, pyl_str_c(vm, "capacity"))) {
-      *out = pyl_int(vm, (int64_t)s->len);
-      return true;
-    }
-    if (str_eq(name, pyl_str_c(vm, "slot_size"))) {
-      ThreadSharedRegion* r = ts_region_of(s);
-      *out = pyl_int(vm, (int64_t)r->slot_size);
-      return true;
-    }
-  }
-  if (s->kind == SHARED_KIND_ARRAY) {
-    if (str_eq(name, pyl_str_c(vm, "typecode"))) {
-      char c = (char)s->tc;
-      *out = v_ptrv(pyl_str_new(vm, &c, 1, false));
-      return true;
-    }
-    if (str_eq(name, pyl_str_c(vm, "itemsize"))) {
-      *out = pyl_int(vm, (int64_t)mv_itemsize_of(s->tc));
-      return true;
-    }
-  }
-  if (str_eq(name, pyl_str_c(vm, "name"))) {
-    ThreadSharedRegion* r = ts_region_of(s);
-    if (r && r->name[0])
-      *out = v_ptrv(pyl_str_new(vm, r->name, (uint32_t)strlen(r->name), false));
-    else
-      *out = VAL_NONE;
-    return true;
-  }
-  return false;
+    return found;
 }
 
-void rt_register_thread_shared(VM& vm) {
-  // 关闭标志的复位在 pyl_threads_shutdown 完成 join 后执行（见 channel.cpp），
-  // 不在每个新 VM 注册期无条件复位，避免与并发 shutdown/运行中的线程竞态。
-  Module* m = (Module*)v_ptr(native_register_module(vm, "_thread_shared"));
-  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_buffer", n_ts_create_buffer);
-  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_array", n_ts_create_array);
-  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_queue", n_ts_create_queue);
-  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_map", n_ts_create_map);
-  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "open", n_ts_open);
-  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "attach", n_ts_attach);
-  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "region_id", n_ts_region_id);
-  pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "unlink", n_ts_unlink);
+bool pyl_thread_shared_getattr(VM &vm, SharedObj *s, Str *name, Value *out) {
+    if (!s || !name)
+        return false;
+    if (s->kind == SHARED_KIND_MAP) {
+        ThreadSharedRegion *r = ts_region_of(s);
+        if (str_eq(name, pyl_str_c(vm, "capacity"))) {
+            *out = pyl_int(vm, (int64_t)r->elem_count);
+            return true;
+        }
+        if (str_eq(name, pyl_str_c(vm, "arena_size"))) {
+            uint64_t off = ts_map_arena_off(r);
+            *out = pyl_int(vm, (int64_t)(r->data_bytes - off));
+            return true;
+        }
+    }
+    if (s->kind == SHARED_KIND_QUEUE) {
+        if (str_eq(name, pyl_str_c(vm, "capacity"))) {
+            *out = pyl_int(vm, (int64_t)s->len);
+            return true;
+        }
+        if (str_eq(name, pyl_str_c(vm, "slot_size"))) {
+            ThreadSharedRegion *r = ts_region_of(s);
+            *out = pyl_int(vm, (int64_t)r->slot_size);
+            return true;
+        }
+    }
+    if (s->kind == SHARED_KIND_ARRAY) {
+        if (str_eq(name, pyl_str_c(vm, "typecode"))) {
+            char c = (char)s->tc;
+            *out = v_ptrv(pyl_str_new(vm, &c, 1, false));
+            return true;
+        }
+        if (str_eq(name, pyl_str_c(vm, "itemsize"))) {
+            *out = pyl_int(vm, (int64_t)mv_itemsize_of(s->tc));
+            return true;
+        }
+    }
+    if (str_eq(name, pyl_str_c(vm, "name"))) {
+        ThreadSharedRegion *r = ts_region_of(s);
+        if (r && r->name[0])
+            *out = v_ptrv(pyl_str_new(vm, r->name, (uint32_t)strlen(r->name), false));
+        else
+            *out = VAL_NONE;
+        return true;
+    }
+    return false;
 }
 
-void rt_register_thread_shared_methods(VM& vm) {
-  reg_method(vm, PK_SHARED, "view", m_ts_view);
-  reg_method(vm, PK_SHARED, "read", m_ts_read);
-  reg_method(vm, PK_SHARED, "write", m_ts_write);
-  reg_method(vm, PK_SHARED, "fill", m_ts_fill);
-  reg_method(vm, PK_SHARED, "load_i64", m_ts_load_i64);
-  reg_method(vm, PK_SHARED, "load_i32", m_ts_load_i32);
-  reg_method(vm, PK_SHARED, "load_f64", m_ts_load_f64);
-  reg_method(vm, PK_SHARED, "store_i64", m_ts_store_i64);
-  reg_method(vm, PK_SHARED, "store_i32", m_ts_store_i32);
-  reg_method(vm, PK_SHARED, "store_f64", m_ts_store_f64);
-  reg_method(vm, PK_SHARED, "add_i64", m_ts_add_i64);
-  reg_method(vm, PK_SHARED, "cas_i64", m_ts_cas_i64);
-  reg_method(vm, PK_SHARED, "exchange_i64", m_ts_exchange_i64);
-  reg_method(vm, PK_SHARED, "load", m_ts_arr_load);
-  reg_method(vm, PK_SHARED, "store", m_ts_arr_store);
-  reg_method(vm, PK_SHARED, "add", m_ts_arr_add);
-  reg_method(vm, PK_SHARED, "cas", m_ts_arr_cas);
-  reg_method(vm, PK_SHARED, "reserve", m_ts_reserve);
-  reg_method(vm, PK_SHARED, "acquire", m_ts_acquire);
-  reg_method(vm, PK_SHARED, "commit", m_ts_commit);
-  reg_method(vm, PK_SHARED, "abort", m_ts_abort);
-  reg_method(vm, PK_SHARED, "release", m_ts_release);
-  reg_method(vm, PK_SHARED, "put", m_ts_put);
-  reg_method(vm, PK_SHARED, "recv", m_ts_recv);
-  reg_method(vm, PK_SHARED, "qsize", m_ts_qsize);
-  reg_method(vm, PK_SHARED, "empty", m_ts_empty);
-  reg_method(vm, PK_SHARED, "full", m_ts_full);
-  reg_method(vm, PK_SHARED, "_token_state", m_ts_token_state);
-  reg_method(vm, PK_SHARED, "_slot_view", m_ts_slot_view);
-  // SharedMap 方法（键/值接受 bytes-like 或 str；str 按 UTF-8 自动转换）
-  // 注意：put 与 Queue 共用方法名，由 m_ts_put 按 self.kind 分派，不在此重复登记
-  reg_method(vm, PK_SHARED, "get", m_ts_map_get);
-  reg_method(vm, PK_SHARED, "get_str", m_ts_map_get_str);
-  reg_method(vm, PK_SHARED, "delete", m_ts_map_delete);
-  reg_method(vm, PK_SHARED, "contains", m_ts_map_contains);
-  reg_method(vm, PK_SHARED, "size", m_ts_map_size);
-  reg_method(vm, PK_SHARED, "clear", m_ts_map_clear);
-  reg_method(vm, PK_SHARED, "keys", m_ts_map_keys);
-  reg_method(vm, PK_SHARED, "values", m_ts_map_values);
-  reg_method(vm, PK_SHARED, "items", m_ts_map_items);
-  // 数值辅助（重叠名 load_i64/load_i32/load_f64/store_i64/store_i32/store_f64/add_i64
-  // 已在 Buffer 方法里按 self.kind 分派到 map；其余名直接登记 map 实现）
-  reg_method(vm, PK_SHARED, "load_i8", m_ts_map_load_i8);
-  reg_method(vm, PK_SHARED, "store_i8", m_ts_map_store_i8);
-  reg_method(vm, PK_SHARED, "add_i8", m_ts_map_add_i8);
-  reg_method(vm, PK_SHARED, "load_i16", m_ts_map_load_i16);
-  reg_method(vm, PK_SHARED, "store_i16", m_ts_map_store_i16);
-  reg_method(vm, PK_SHARED, "add_i16", m_ts_map_add_i16);
-  reg_method(vm, PK_SHARED, "add_i32", m_ts_map_add_i32);
-  reg_method(vm, PK_SHARED, "load_u8", m_ts_map_load_u8);
-  reg_method(vm, PK_SHARED, "store_u8", m_ts_map_store_u8);
-  reg_method(vm, PK_SHARED, "add_u8", m_ts_map_add_u8);
-  reg_method(vm, PK_SHARED, "load_u16", m_ts_map_load_u16);
-  reg_method(vm, PK_SHARED, "store_u16", m_ts_map_store_u16);
-  reg_method(vm, PK_SHARED, "add_u16", m_ts_map_add_u16);
-  reg_method(vm, PK_SHARED, "load_u32", m_ts_map_load_u32);
-  reg_method(vm, PK_SHARED, "store_u32", m_ts_map_store_u32);
-  reg_method(vm, PK_SHARED, "add_u32", m_ts_map_add_u32);
-  reg_method(vm, PK_SHARED, "load_u64", m_ts_map_load_u64);
-  reg_method(vm, PK_SHARED, "store_u64", m_ts_map_store_u64);
-  reg_method(vm, PK_SHARED, "add_u64", m_ts_map_add_u64);
-  reg_method(vm, PK_SHARED, "load_f32", m_ts_map_load_f32);
-  reg_method(vm, PK_SHARED, "store_f32", m_ts_map_store_f32);
-  reg_method(vm, PK_SHARED, "add_f32", m_ts_map_add_f32);
-  reg_method(vm, PK_SHARED, "add_f64", m_ts_map_add_f64);
+void rt_register_thread_shared(VM &vm) {
+    // 关闭标志的复位在 pyl_threads_shutdown 完成 join 后执行（见 channel.cpp），
+    // 不在每个新 VM 注册期无条件复位，避免与并发 shutdown/运行中的线程竞态。
+    Module *m = (Module *)v_ptr(native_register_module(vm, "_thread_shared"));
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_buffer", n_ts_create_buffer);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_array", n_ts_create_array);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_queue", n_ts_create_queue);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_map", n_ts_create_map);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "open", n_ts_open);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "attach", n_ts_attach);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "region_id", n_ts_region_id);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "unlink", n_ts_unlink);
 }
 
-}  // namespace pyl
+void rt_register_thread_shared_methods(VM &vm) {
+    reg_method(vm, PK_SHARED, "view", m_ts_view);
+    reg_method(vm, PK_SHARED, "read", m_ts_read);
+    reg_method(vm, PK_SHARED, "write", m_ts_write);
+    reg_method(vm, PK_SHARED, "fill", m_ts_fill);
+    reg_method(vm, PK_SHARED, "load_i64", m_ts_load_i64);
+    reg_method(vm, PK_SHARED, "load_i32", m_ts_load_i32);
+    reg_method(vm, PK_SHARED, "load_f64", m_ts_load_f64);
+    reg_method(vm, PK_SHARED, "store_i64", m_ts_store_i64);
+    reg_method(vm, PK_SHARED, "store_i32", m_ts_store_i32);
+    reg_method(vm, PK_SHARED, "store_f64", m_ts_store_f64);
+    reg_method(vm, PK_SHARED, "add_i64", m_ts_add_i64);
+    reg_method(vm, PK_SHARED, "cas_i64", m_ts_cas_i64);
+    reg_method(vm, PK_SHARED, "exchange_i64", m_ts_exchange_i64);
+    reg_method(vm, PK_SHARED, "load", m_ts_arr_load);
+    reg_method(vm, PK_SHARED, "store", m_ts_arr_store);
+    reg_method(vm, PK_SHARED, "add", m_ts_arr_add);
+    reg_method(vm, PK_SHARED, "cas", m_ts_arr_cas);
+    reg_method(vm, PK_SHARED, "reserve", m_ts_reserve);
+    reg_method(vm, PK_SHARED, "acquire", m_ts_acquire);
+    reg_method(vm, PK_SHARED, "commit", m_ts_commit);
+    reg_method(vm, PK_SHARED, "abort", m_ts_abort);
+    reg_method(vm, PK_SHARED, "release", m_ts_release);
+    reg_method(vm, PK_SHARED, "put", m_ts_put);
+    reg_method(vm, PK_SHARED, "recv", m_ts_recv);
+    reg_method(vm, PK_SHARED, "qsize", m_ts_qsize);
+    reg_method(vm, PK_SHARED, "empty", m_ts_empty);
+    reg_method(vm, PK_SHARED, "full", m_ts_full);
+    reg_method(vm, PK_SHARED, "_token_state", m_ts_token_state);
+    reg_method(vm, PK_SHARED, "_slot_view", m_ts_slot_view);
+    // SharedMap 方法（键/值接受 bytes-like 或 str；str 按 UTF-8 自动转换）
+    // 注意：put 与 Queue 共用方法名，由 m_ts_put 按 self.kind 分派，不在此重复登记
+    reg_method(vm, PK_SHARED, "get", m_ts_map_get);
+    reg_method(vm, PK_SHARED, "get_str", m_ts_map_get_str);
+    reg_method(vm, PK_SHARED, "delete", m_ts_map_delete);
+    reg_method(vm, PK_SHARED, "contains", m_ts_map_contains);
+    reg_method(vm, PK_SHARED, "size", m_ts_map_size);
+    reg_method(vm, PK_SHARED, "clear", m_ts_map_clear);
+    reg_method(vm, PK_SHARED, "keys", m_ts_map_keys);
+    reg_method(vm, PK_SHARED, "values", m_ts_map_values);
+    reg_method(vm, PK_SHARED, "items", m_ts_map_items);
+    // 数值辅助（重叠名 load_i64/load_i32/load_f64/store_i64/store_i32/store_f64/add_i64
+    // 已在 Buffer 方法里按 self.kind 分派到 map；其余名直接登记 map 实现）
+    reg_method(vm, PK_SHARED, "load_i8", m_ts_map_load_i8);
+    reg_method(vm, PK_SHARED, "store_i8", m_ts_map_store_i8);
+    reg_method(vm, PK_SHARED, "add_i8", m_ts_map_add_i8);
+    reg_method(vm, PK_SHARED, "load_i16", m_ts_map_load_i16);
+    reg_method(vm, PK_SHARED, "store_i16", m_ts_map_store_i16);
+    reg_method(vm, PK_SHARED, "add_i16", m_ts_map_add_i16);
+    reg_method(vm, PK_SHARED, "add_i32", m_ts_map_add_i32);
+    reg_method(vm, PK_SHARED, "load_u8", m_ts_map_load_u8);
+    reg_method(vm, PK_SHARED, "store_u8", m_ts_map_store_u8);
+    reg_method(vm, PK_SHARED, "add_u8", m_ts_map_add_u8);
+    reg_method(vm, PK_SHARED, "load_u16", m_ts_map_load_u16);
+    reg_method(vm, PK_SHARED, "store_u16", m_ts_map_store_u16);
+    reg_method(vm, PK_SHARED, "add_u16", m_ts_map_add_u16);
+    reg_method(vm, PK_SHARED, "load_u32", m_ts_map_load_u32);
+    reg_method(vm, PK_SHARED, "store_u32", m_ts_map_store_u32);
+    reg_method(vm, PK_SHARED, "add_u32", m_ts_map_add_u32);
+    reg_method(vm, PK_SHARED, "load_u64", m_ts_map_load_u64);
+    reg_method(vm, PK_SHARED, "store_u64", m_ts_map_store_u64);
+    reg_method(vm, PK_SHARED, "add_u64", m_ts_map_add_u64);
+    reg_method(vm, PK_SHARED, "load_f32", m_ts_map_load_f32);
+    reg_method(vm, PK_SHARED, "store_f32", m_ts_map_store_f32);
+    reg_method(vm, PK_SHARED, "add_f32", m_ts_map_add_f32);
+    reg_method(vm, PK_SHARED, "add_f64", m_ts_map_add_f64);
+}
+
+} // namespace pyl

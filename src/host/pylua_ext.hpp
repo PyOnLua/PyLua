@@ -32,50 +32,52 @@ using Value = pyl_value;
 // 临时句柄整帧存活，长循环会累积：next() 每轮与析构均 temp_release 释放此前产物；
 // **要把元素返回/跨轮保留，先 api->handle_retain(v)**。
 class IterGuard {
- public:
-  IterGuard(const pyl_ApiV1* api, pyl_vm* vm, Value src)
-      : api_(api), vm_(vm), it_(PYL_NONE), ok_(false), tmark0_(0), tmark_(0) {
-    tmark0_ = api->temp_mark(vm);  // 迭代器句柄本身也落在本帧临时区，析构一并回收
-    int err = 0;
-    it_ = api->getiter(vm, src, &err);
-    if (err) return;
-    tmark_ = api->temp_mark(vm);  // it_ 位于水位之下：逐轮释放产物不影响迭代器
-    ok_ = true;
-  }
-  ~IterGuard() { api_->temp_release(vm_, tmark0_); }  // 含 getiter 失败时产生的临时句柄
-
-  IterGuard(const IterGuard&) = delete;
-  IterGuard& operator=(const IterGuard&) = delete;
-
-  bool ok() const { return ok_; }  // false = src 不可迭代
-  Value iterator() const { return it_; }
-
-  // true = 产出（*out 有效）；false = 耗尽；出错重新抛出
-  bool next(Value* out) {
-    if (!ok_ || !out) return false;  // 空 out 不得解引用（M15）
-    // 长循环里逐轮产生的临时句柄会存活到帧返回（累积成根）——每轮先截回水位释放上一轮
-    // 产物（审计-11 L7）。契约：上一次 next() 的 *out 在下一次 next() 后失效；本守卫之后
-    // 调用方自行取得的临时句柄也会一并释放，需要跨轮保留时先 handle_retain。
-    api_->temp_release(vm_, tmark_);
-    int err = 0;
-    *out = PYL_NONE;
-    int r = api_->iternext(vm_, it_, out, &err);
-    if (r < 0) {
-      // iternext 出错：正常错误带异常对象；OOM/内部错误可能只置 pending 而 *out=PYL_NONE/UNDEF。
-      // 已有 pending 时不得再 raise_value 覆盖 OOM 异常（M15/M23）。
-      if (!api_->pending(vm_) && *out != PYL_NONE && *out != PYL_UNDEF)
-        api_->raise_value(vm_, *out);
-      return false;
+  public:
+    IterGuard(const pyl_ApiV1 *api, pyl_vm *vm, Value src)
+        : api_(api), vm_(vm), it_(PYL_NONE), ok_(false), tmark0_(0), tmark_(0) {
+        tmark0_ = api->temp_mark(vm); // 迭代器句柄本身也落在本帧临时区，析构一并回收
+        int err = 0;
+        it_ = api->getiter(vm, src, &err);
+        if (err)
+            return;
+        tmark_ = api->temp_mark(vm); // it_ 位于水位之下：逐轮释放产物不影响迭代器
+        ok_ = true;
     }
-    return r != 0;
-  }
+    ~IterGuard() { api_->temp_release(vm_, tmark0_); } // 含 getiter 失败时产生的临时句柄
 
- private:
-  const pyl_ApiV1* api_;
-  pyl_vm* vm_;
-  Value it_;
-  bool ok_;
-  uint32_t tmark0_, tmark_;
+    IterGuard(const IterGuard &) = delete;
+    IterGuard &operator=(const IterGuard &) = delete;
+
+    bool ok() const { return ok_; } // false = src 不可迭代
+    Value iterator() const { return it_; }
+
+    // true = 产出（*out 有效）；false = 耗尽；出错重新抛出
+    bool next(Value *out) {
+        if (!ok_ || !out)
+            return false; // 空 out 不得解引用（M15）
+        // 长循环里逐轮产生的临时句柄会存活到帧返回（累积成根）——每轮先截回水位释放上一轮
+        // 产物（审计-11 L7）。契约：上一次 next() 的 *out 在下一次 next() 后失效；本守卫之后
+        // 调用方自行取得的临时句柄也会一并释放，需要跨轮保留时先 handle_retain。
+        api_->temp_release(vm_, tmark_);
+        int err = 0;
+        *out = PYL_NONE;
+        int r = api_->iternext(vm_, it_, out, &err);
+        if (r < 0) {
+            // iternext 出错：正常错误带异常对象；OOM/内部错误可能只置 pending 而 *out=PYL_NONE/UNDEF。
+            // 已有 pending 时不得再 raise_value 覆盖 OOM 异常（M15/M23）。
+            if (!api_->pending(vm_) && *out != PYL_NONE && *out != PYL_UNDEF)
+                api_->raise_value(vm_, *out);
+            return false;
+        }
+        return r != 0;
+    }
+
+  private:
+    const pyl_ApiV1 *api_;
+    pyl_vm *vm_;
+    Value it_;
+    bool ok_;
+    uint32_t tmark0_, tmark_;
 };
 
 // ============================================================================
@@ -85,27 +87,28 @@ class IterGuard {
 // 把缓冲交给宿主/插件其它模块时先 release()，正常出口后再置空会二次释放
 // （字段约定：置空即不释放）。
 struct RawBufOwner {
-  char* p = nullptr;
+    char *p = nullptr;
 
-  RawBufOwner() = default;
-  explicit RawBufOwner(char* buf) : p(buf) {}
-  ~RawBufOwner() { std::free(p); }
+    RawBufOwner() = default;
+    explicit RawBufOwner(char *buf) : p(buf) {}
+    ~RawBufOwner() { std::free(p); }
 
-  RawBufOwner(const RawBufOwner&) = delete;
-  RawBufOwner& operator=(const RawBufOwner&) = delete;
+    RawBufOwner(const RawBufOwner &) = delete;
+    RawBufOwner &operator=(const RawBufOwner &) = delete;
 
-  // 交出所有权（不释放），返回原指针
-  char* release() {
-    char* r = p;
-    p = nullptr;
-    return r;
-  }
-  // 换持：释放旧缓冲后接管新缓冲（同指针 = 自重置：不重复 free，审计-11 L7）
-  void reset(char* buf) {
-    if (buf == p) return;
-    std::free(p);
-    p = buf;
-  }
+    // 交出所有权（不释放），返回原指针
+    char *release() {
+        char *r = p;
+        p = nullptr;
+        return r;
+    }
+    // 换持：释放旧缓冲后接管新缓冲（同指针 = 自重置：不重复 free，审计-11 L7）
+    void reset(char *buf) {
+        if (buf == p)
+            return;
+        std::free(p);
+        p = buf;
+    }
 };
 
 // ============================================================================
@@ -119,30 +122,32 @@ struct RawBufOwner {
 //   pylua::CxxGuard<T> guard(obj);   // 出作用域 obj->~T()
 //
 // 注意：已 placement-new 过的存储不得在守卫存活期间再次构造（否则生命周期重叠）。
-template <class T>
-class CxxGuard {
- public:
-  explicit CxxGuard(T* obj) : obj_(obj) {}
-  ~CxxGuard() { if (obj_) obj_->~T(); }
+template <class T> class CxxGuard {
+  public:
+    explicit CxxGuard(T *obj) : obj_(obj) {}
+    ~CxxGuard() {
+        if (obj_)
+            obj_->~T();
+    }
 
-  CxxGuard(const CxxGuard&) = delete;
-  CxxGuard& operator=(const CxxGuard&) = delete;
+    CxxGuard(const CxxGuard &) = delete;
+    CxxGuard &operator=(const CxxGuard &) = delete;
 
-  T* get() const { return obj_; }
-  T* operator->() const { return obj_; }
-  T& operator*() const { return *obj_; }
-  // 取消守卫（交出析构责任，返回原指针）
-  T* release() {
-    T* r = obj_;
-    obj_ = nullptr;
-    return r;
-  }
+    T *get() const { return obj_; }
+    T *operator->() const { return obj_; }
+    T &operator*() const { return *obj_; }
+    // 取消守卫（交出析构责任，返回原指针）
+    T *release() {
+        T *r = obj_;
+        obj_ = nullptr;
+        return r;
+    }
 
- private:
-  T* obj_;
+  private:
+    T *obj_;
 };
 
-}  // namespace pylua
+} // namespace pylua
 
 // ============================================================================
 // 长期纪律（与 docs/插件C++封装.md 一致）

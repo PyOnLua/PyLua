@@ -19,24 +19,23 @@
 namespace pyl::mm {
 
 struct Allocator {
-  using Fn = AllocFn;  // 共享签名（value.h）
+    using Fn = AllocFn; // 共享签名（value.h）
 
-  Fn fn = nullptr;
-  void* ud = nullptr;
+    Fn fn = nullptr;
+    void *ud = nullptr;
 
-  [[nodiscard]] void* alloc(size_t n) const {
-    return fn ? fn(ud, nullptr, 0, n) : nullptr;
-  }
-  [[nodiscard]] void* realloc(void* ptr, size_t osize, size_t nsize) const {
-    return fn ? fn(ud, ptr, osize, nsize) : nullptr;
-  }
-  void free(void* ptr, size_t osize) const {
-    if (fn && ptr) (void)fn(ud, ptr, osize, 0);
-  }
-  [[nodiscard]] bool valid() const { return fn != nullptr; }
+    [[nodiscard]] void *alloc(size_t n) const { return fn ? fn(ud, nullptr, 0, n) : nullptr; }
+    [[nodiscard]] void *realloc(void *ptr, size_t osize, size_t nsize) const {
+        return fn ? fn(ud, ptr, osize, nsize) : nullptr;
+    }
+    void free(void *ptr, size_t osize) const {
+        if (fn && ptr)
+            (void)fn(ud, ptr, osize, 0);
+    }
+    [[nodiscard]] bool valid() const { return fn != nullptr; }
 };
 
 // 缺省分配器：系统 realloc/free。宿主可在创建 Heap 时替换。
 [[nodiscard]] Allocator default_allocator() noexcept;
 
-}  // namespace pyl::mm
+} // namespace pyl::mm

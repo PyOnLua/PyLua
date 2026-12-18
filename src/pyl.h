@@ -4,53 +4,56 @@
 // 语言版本单一来源：POSIX 系统库槽 /usr/lib/pylua<PYLUA_VERSION>、sys.version 串共用（勿散落字面量）
 #define PYLUA_VERSION "0.14.0"
 
-#include <cstdint>
-#include <cstddef>
-#include <cstdio>
-#include <cstring>
-#include <cstdlib>
-#include <cstdarg>
 #include <cmath>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 // 内核彻底零非局部跳转：错误统一走 C++ 异常展开，确定性清理全部由标准 RAII 析构完成。
 
 #include "host/pylua_ext.h"
-#include "mm/value.h"   // 值层单一来源（与 src/mm 共用一份定义）
-#include "mm/gc.h"      // mm::Heap：唯一 GC 内核（三色 + 增量 major）
+#include "mm/gc.h"    // mm::Heap：唯一 GC 内核（三色 + 增量 major）
+#include "mm/value.h" // 值层单一来源（与 src/mm 共用一份定义）
 
 namespace pyl {
 
 class VM;
-namespace mm { class ImmixSpace; struct Allocator; }  // src/mm 内存管理内核（Immix 空间/分配器，由 GC 持有）
+namespace mm {
+class ImmixSpace;
+struct Allocator;
+} // namespace mm
 
 // C++ 异常控制流载体：异常对象只存 VM::err；PylThrown 无载荷。
 using mm::PylThrown;
 
 // ---- §3 值与内存表示：NaN-Boxing（技术方案 §3.1） ----
 // 单一来源：src/mm/value.h（引擎与 src/mm 共用 Value/box/单例/取值器/GCObject 头）。
-using mm::Value;
 using mm::GCObject;
+using mm::Value;
 namespace box = mm::box;
-using mm::VAL_NONE;
-using mm::VAL_TRUE;
-using mm::VAL_FALSE;
-using mm::VAL_UNDEF;
-using mm::VAL_NOSELF;
-using mm::vtag;
-using mm::v_is_tagged;
-using mm::v_is_double;
-using mm::v_is_int;
-using mm::v_int;
 using mm::i_fits48;
-using mm::v_int48;
-using mm::v_is_ptr;
-using mm::v_ptr;
-using mm::v_ptrv;
 using mm::v_dbl;
 using mm::v_dblv;
-using mm::v_is_none;
+using mm::v_int;
+using mm::v_int48;
 using mm::v_is_bool;
+using mm::v_is_double;
+using mm::v_is_int;
+using mm::v_is_none;
+using mm::v_is_ptr;
+using mm::v_is_tagged;
+using mm::v_ptr;
+using mm::v_ptrv;
 using mm::v_truthy_raw;
+using mm::VAL_FALSE;
+using mm::VAL_NONE;
+using mm::VAL_NOSELF;
+using mm::VAL_TRUE;
+using mm::VAL_UNDEF;
+using mm::vtag;
 
 struct Type;
 struct Shape;
@@ -62,100 +65,186 @@ template <class T> class Root;
 using Instruction = uint32_t;
 
 enum Op : uint8_t {
-  OP_MOVE, OP_LOADK, OP_LOADI, OP_LOADNIL, OP_LOADTRUE, OP_LOADFALSE,
-  OP_GETGLOBAL, OP_SETGLOBAL, OP_GETUPVAL, OP_SETUPVAL,
-  OP_GETFIELD, OP_SETFIELD, OP_GETTABLE, OP_SETTABLE, OP_SELF,
-  OP_NEWLIST, OP_LIST_APPEND, OP_NEWTUPLE, OP_NEWDICT, OP_DICT_INSERT, OP_SETDEF,
-  OP_CLOSURE, OP_CALL, OP_CALL_LIST, OP_RETURN, OP_CLOSE,
-  OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_IDIV, OP_MOD, OP_POW, OP_NEG,
-  OP_BAND, OP_BOR, OP_BXOR, OP_SHL, OP_SHR, OP_BNOT, OP_NOT, OP_LEN,
-  OP_CONCAT, OP_IN,
-  OP_ISEQ, OP_ISNE, OP_ISLT, OP_ISLE, OP_ISGT, OP_ISGE, OP_ISID,
-  OP_JMP, OP_JMPF, OP_JMPT,
-  OP_GETITER, OP_FORITER,
-  OP_RAISE, OP_RERAISE,
-  OP_YIELD, OP_RESUMEVAL,
-  OP_NEWSET, OP_SET_INSERT,
-  OP_SETKWDEF,
-  OP_ISNONE,
-  OP_TRYGETFIELD, OP_TRYGETTABLE,
-  OP_TAILCALL,
-  OP_EXTEND,    // 属性指令名字常量下标的高位（EXTENDED_ARG 同型：ext = ext<<8 | C；紧邻前置属性指令）
-  OP_TOSTR,
-  OP_TOREPR,
-  OP_FCMPLT, OP_FCMPLE, OP_FCMPGT, OP_FCMPGE, OP_FCMPEQ, OP_FCMPNE,
-  OP_ADDI, OP_SUBI, OP_MULI,
-  // 原位变体（iAsBx 无 k 位，需独立操作码）
-  OP_IADDI, OP_ISUBI, OP_IMULI,
-  OP_FORPREP, OP_FORLOOP,
-  // 自适应特化变体（运行时 quickening 产物，编译器不发射、.plc 不序列化；编码与泛型同型）。
-  // 解释器在泛型 ADD/SUB/MUL 的 int48 快路径命中时就地改写操作码；类型/界失效即改回
-  // 泛型并转慢路径（纯自改写，无侧表、无版本/调试兼容负担）。见 docs/虚拟机架构优化分析 §二.1。
-  OP_ADD_II, OP_SUB_II, OP_MUL_II,
-  // 扩展 quickening：浮点算术特化 + list[int] 下标直取（同样运行时自改写、不序列化）
-  OP_ADD_FF, OP_SUB_FF, OP_MUL_FF,
-  OP_GETTABLE_LIST_I,
-  OP_SETTABLE_LIST_I,
-  OP_COUNT
+    OP_MOVE,
+    OP_LOADK,
+    OP_LOADI,
+    OP_LOADNIL,
+    OP_LOADTRUE,
+    OP_LOADFALSE,
+    OP_GETGLOBAL,
+    OP_SETGLOBAL,
+    OP_GETUPVAL,
+    OP_SETUPVAL,
+    OP_GETFIELD,
+    OP_SETFIELD,
+    OP_GETTABLE,
+    OP_SETTABLE,
+    OP_SELF,
+    OP_NEWLIST,
+    OP_LIST_APPEND,
+    OP_NEWTUPLE,
+    OP_NEWDICT,
+    OP_DICT_INSERT,
+    OP_SETDEF,
+    OP_CLOSURE,
+    OP_CALL,
+    OP_CALL_LIST,
+    OP_RETURN,
+    OP_CLOSE,
+    OP_ADD,
+    OP_SUB,
+    OP_MUL,
+    OP_DIV,
+    OP_IDIV,
+    OP_MOD,
+    OP_POW,
+    OP_NEG,
+    OP_BAND,
+    OP_BOR,
+    OP_BXOR,
+    OP_SHL,
+    OP_SHR,
+    OP_BNOT,
+    OP_NOT,
+    OP_LEN,
+    OP_CONCAT,
+    OP_IN,
+    OP_ISEQ,
+    OP_ISNE,
+    OP_ISLT,
+    OP_ISLE,
+    OP_ISGT,
+    OP_ISGE,
+    OP_ISID,
+    OP_JMP,
+    OP_JMPF,
+    OP_JMPT,
+    OP_GETITER,
+    OP_FORITER,
+    OP_RAISE,
+    OP_RERAISE,
+    OP_YIELD,
+    OP_RESUMEVAL,
+    OP_NEWSET,
+    OP_SET_INSERT,
+    OP_SETKWDEF,
+    OP_ISNONE,
+    OP_TRYGETFIELD,
+    OP_TRYGETTABLE,
+    OP_TAILCALL,
+    OP_EXTEND, // 属性指令名字常量下标的高位（EXTENDED_ARG 同型：ext = ext<<8 | C；紧邻前置属性指令）
+    OP_TOSTR,
+    OP_TOREPR,
+    OP_FCMPLT,
+    OP_FCMPLE,
+    OP_FCMPGT,
+    OP_FCMPGE,
+    OP_FCMPEQ,
+    OP_FCMPNE,
+    OP_ADDI,
+    OP_SUBI,
+    OP_MULI,
+    // 原位变体（iAsBx 无 k 位，需独立操作码）
+    OP_IADDI,
+    OP_ISUBI,
+    OP_IMULI,
+    OP_FORPREP,
+    OP_FORLOOP,
+    // 自适应特化变体（运行时 quickening 产物，编译器不发射、.plc 不序列化；编码与泛型同型）。
+    // 解释器在泛型 ADD/SUB/MUL 的 int48 快路径命中时就地改写操作码；类型/界失效即改回
+    // 泛型并转慢路径（纯自改写，无侧表、无版本/调试兼容负担）。见 docs/虚拟机架构优化分析 §二.1。
+    OP_ADD_II,
+    OP_SUB_II,
+    OP_MUL_II,
+    // 扩展 quickening：浮点算术特化 + list[int] 下标直取（同样运行时自改写、不序列化）
+    OP_ADD_FF,
+    OP_SUB_FF,
+    OP_MUL_FF,
+    OP_GETTABLE_LIST_I,
+    OP_SETTABLE_LIST_I,
+    OP_COUNT
 };
 
-inline uint8_t  i_op(Instruction i)   { return i & 0x7F; }
-inline uint8_t  i_a(Instruction i)    { return (i >> 7) & 0xFF; }
-inline uint8_t  i_k(Instruction i)    { return (i >> 15) & 1; }
-inline uint8_t  i_c(Instruction i)    { return (i >> 16) & 0xFF; }
-inline uint8_t  i_b(Instruction i)    { return (i >> 24) & 0xFF; }
-inline uint32_t i_bx(Instruction i)   { return (i >> 15) & 0x1FFFF; }
-inline int32_t  i_sbx(Instruction i)  { return (int32_t)i_bx(i) - 0xFFFF; }
-inline int32_t  i_sj(Instruction i)   { return ((int32_t)i) >> 7; }
-constexpr int   SBX_BIAS = 0xFFFF;
+inline uint8_t i_op(Instruction i) { return i & 0x7F; }
+inline uint8_t i_a(Instruction i) { return (i >> 7) & 0xFF; }
+inline uint8_t i_k(Instruction i) { return (i >> 15) & 1; }
+inline uint8_t i_c(Instruction i) { return (i >> 16) & 0xFF; }
+inline uint8_t i_b(Instruction i) { return (i >> 24) & 0xFF; }
+inline uint32_t i_bx(Instruction i) { return (i >> 15) & 0x1FFFF; }
+inline int32_t i_sbx(Instruction i) { return (int32_t)i_bx(i) - 0xFFFF; }
+inline int32_t i_sj(Instruction i) { return ((int32_t)i) >> 7; }
+constexpr int SBX_BIAS = 0xFFFF;
 
 constexpr Instruction mk_iABC(Op op, int a, int b, int c) {
-  // 移位前先转无符号：`(b & 0xFF) << 24` 在 int 上是 0xFF000000 溢出（有符号左移 UB；审计-11 L1）
-  return (Instruction)op | ((Instruction)((uint32_t)a & 0xFFu) << 7) |
-         ((Instruction)((uint32_t)c & 0xFFu) << 16) | ((Instruction)((uint32_t)b & 0xFFu) << 24);
+    // 移位前先转无符号：`(b & 0xFF) << 24` 在 int 上是 0xFF000000 溢出（有符号左移 UB；审计-11 L1）
+    return (Instruction)op | ((Instruction)((uint32_t)a & 0xFFu) << 7) | ((Instruction)((uint32_t)c & 0xFFu) << 16) |
+           ((Instruction)((uint32_t)b & 0xFFu) << 24);
 }
 constexpr Instruction mk_iABCk(Op op, int a, int b, int c, int k = 1) {
-  return mk_iABC(op, a, b, c) | ((Instruction)(k & 1) << 15);  // k 位（bit15）
-  // iABC 专用空闲位（iABx/iAsBx 的 Bx 含 bit15——两类指令编码域不交叉）。
+    return mk_iABC(op, a, b, c) | ((Instruction)(k & 1) << 15); // k 位（bit15）
+    // iABC 专用空闲位（iABx/iAsBx 的 Bx 含 bit15——两类指令编码域不交叉）。
 }
 constexpr Instruction mk_iABx(Op op, int a, uint32_t bx) {
-  return (Instruction)op | ((a & 0xFF) << 7) | ((bx & 0x1FFFF) << 15);  // Bx 与 A 不重叠（bit15 起）
+    return (Instruction)op | ((a & 0xFF) << 7) | ((bx & 0x1FFFF) << 15); // Bx 与 A 不重叠（bit15 起）
 }
-constexpr Instruction mk_iAsBx(Op op, int a, int32_t sbx) {
-  return mk_iABx(op, a, (uint32_t)(sbx + SBX_BIAS));
-}
-constexpr Instruction mk_iJ(Op op, int32_t off) {
-  return (Instruction)op | (((Instruction)off << 7) & 0xFFFFFF80u);
-}
-const char* op_name(Op op);
+constexpr Instruction mk_iAsBx(Op op, int a, int32_t sbx) { return mk_iABx(op, a, (uint32_t)(sbx + SBX_BIAS)); }
+constexpr Instruction mk_iJ(Op op, int32_t off) { return (Instruction)op | (((Instruction)off << 7) & 0xFFFFFF80u); }
+const char *op_name(Op op);
 
 // ---- §4 堆对象模型 ----
 enum TypeTag : uint8_t {
-  T_STR, T_LIST, T_DICT, T_TUPLE, T_INT64, T_RANGE, T_SLICE,
-  T_PROTO, T_FUNCTION, T_NATIVE, T_BOUND, T_WRAPPER, T_UPVAL,
-  T_TYPE, T_INSTANCE, T_MODULE, T_COROUTINE, T_ITER, T_SUPER,
-  T_SET, T_FILE, T_REGEX, T_REMATCH, T_DICTVIEW,
-  T_BIGINT,  // 任意精度整数（尾部追加；.plc 不序列化 TypeTag 本身）
-  T_BYTES, T_BYTEARRAY,
-  T_CHANNEL, T_THREAD,
-  T_WEAKREF,
-  T_PLUGIN,   // 二进制扩展库对象：句柄式
-  T_DECIMAL,
-  T_DECCTX,   // decimal Context：mpd 上下文参数（标量直存）+ flags/traps 集合视图 + capitals + with 语句 saved 槽（trav 标记三个脚本引用）
-  T_U32STR,
-  T_CSVDIALECT, T_CSVREADER, T_CSVWRITER,
-              // Dialect（参数标量化直存）/reader（解析状态机，自身即迭代器）/writer（writerow 拼行调 write）
-  T_MAPPINGPROXY,  // 类的 __dict__ / vars(cls) 的只读视图（typing 轮 3d-2，尾部追加）
-              // 包一个 Dict*，读操作全部转发、写操作报 TypeError——CPython mappingproxy 同型
-  T_MEMVIEW,  // 内存视图 memoryview（尾部追加）：零拷贝共享 bytes/bytearray 数据面；owner 以 Value 持有（trav 挂根），data 是基数据区偏移快照——bytearray 导出计数（exports>0 禁一切变长，CPython 同款 BufferError）保证块不搬移，bytes 本身不可变 → 指针恒有效
-  T_NATITER,
-  T_ARRAY,
-  T_LRU,
-  T_FRAME,    // 调试帧对象（调试体系轮，尾部追加；runtime/monitoring.cpp）
-  T_MONITOR,  // sys.monitoring 状态（调试体系轮，尾部追加；懒建于 vm.mon）
-  T_SHAPE,    // 对象布局 shape/hidden class（item 2，尾部追加）：不可变、可共享、GC 对象
-  T_SHARED,   // 线程共享区句柄（thread_shared 轮，尾部追加）：只持 region 引用，数据在 GC 堆外；非移动、无 traverse
-  T_COUNT
+    T_STR,
+    T_LIST,
+    T_DICT,
+    T_TUPLE,
+    T_INT64,
+    T_RANGE,
+    T_SLICE,
+    T_PROTO,
+    T_FUNCTION,
+    T_NATIVE,
+    T_BOUND,
+    T_WRAPPER,
+    T_UPVAL,
+    T_TYPE,
+    T_INSTANCE,
+    T_MODULE,
+    T_COROUTINE,
+    T_ITER,
+    T_SUPER,
+    T_SET,
+    T_FILE,
+    T_REGEX,
+    T_REMATCH,
+    T_DICTVIEW,
+    T_BIGINT, // 任意精度整数（尾部追加；.plc 不序列化 TypeTag 本身）
+    T_BYTES,
+    T_BYTEARRAY,
+    T_CHANNEL,
+    T_THREAD,
+    T_WEAKREF,
+    T_PLUGIN, // 二进制扩展库对象：句柄式
+    T_DECIMAL,
+    T_DECCTX, // decimal Context：mpd 上下文参数（标量直存）+ flags/traps 集合视图 + capitals + with 语句 saved 槽（trav
+              // 标记三个脚本引用）
+    T_U32STR,
+    T_CSVDIALECT,
+    T_CSVREADER,
+    T_CSVWRITER,
+    // Dialect（参数标量化直存）/reader（解析状态机，自身即迭代器）/writer（writerow 拼行调 write）
+    T_MAPPINGPROXY, // 类的 __dict__ / vars(cls) 的只读视图（typing 轮 3d-2，尾部追加）
+                    // 包一个 Dict*，读操作全部转发、写操作报 TypeError——CPython mappingproxy 同型
+    T_MEMVIEW, // 内存视图 memoryview（尾部追加）：零拷贝共享 bytes/bytearray 数据面；owner 以 Value 持有（trav
+               // 挂根），data 是基数据区偏移快照——bytearray 导出计数（exports>0 禁一切变长，CPython 同款
+               // BufferError）保证块不搬移，bytes 本身不可变 → 指针恒有效
+    T_NATITER,
+    T_ARRAY,
+    T_LRU,
+    T_FRAME,   // 调试帧对象（调试体系轮，尾部追加；runtime/monitoring.cpp）
+    T_MONITOR, // sys.monitoring 状态（调试体系轮，尾部追加；懒建于 vm.mon）
+    T_SHAPE,   // 对象布局 shape/hidden class（item 2，尾部追加）：不可变、可共享、GC 对象
+    T_SHARED,  // 线程共享区句柄（thread_shared 轮，尾部追加）：只持 region 引用，数据在 GC 堆外；非移动、无 traverse
+    T_COUNT
 };
 static_assert(sizeof(TypeTag) == 1, "TypeTag 必须是单字节（与 GCObject::tt 一致）");
 
@@ -163,190 +252,309 @@ static_assert(sizeof(TypeTag) == 1, "TypeTag 必须是单字节（与 GCObject::
 // 稳定身份号 uid 已惰性化（见 gc_obj_uid 侧表），不再内联——id()/默认 hash/LRU/
 // 插件身份键在首次使用时分配，IC 键改用对象地址+搬迁代际。tt 是 TypeTag。
 
-struct Str       { GCObject h; uint32_t hash; uint32_t len; char data[]; };
+struct Str {
+    GCObject h;
+    uint32_t hash;
+    uint32_t len;
+    char data[];
+};
 // str 码点位置侧表条目（_enable_side_table 显式启用；per-VM 开放寻址表，非 GC 根）
 struct StrPosEnt {
-  Str* s;          // 键：T_STR 不搬迁，地址在存活期内稳定
-  uint64_t uid;    // 建表时的 gc_obj_uid；APICHECK/地址复用防御
-  uint32_t cplen;  // 码点数 == len(s)
-  uint32_t* offs;  // cplen+1 个字节偏移；offs[0]==0，offs[cplen]==s->len
+    Str *s;         // 键：T_STR 不搬迁，地址在存活期内稳定
+    uint64_t uid;   // 建表时的 gc_obj_uid；APICHECK/地址复用防御
+    uint32_t cplen; // 码点数 == len(s)
+    uint32_t *offs; // cplen+1 个字节偏移；offs[0]==0，offs[cplen]==s->len
 };
 // 字节串：Str 同型布局（无 NUL 终止）。
-struct Bytes     { GCObject h; uint32_t hash; uint32_t len; char data[]; };
-struct Int64     { GCObject h; int64_t v; };
-struct BigInt    { GCObject h; uint32_t len; uint8_t neg; uint32_t limbs[]; };
-struct List      { GCObject h; Value* items; uint32_t size; uint32_t cap;
-                   Value inline_items[4]; };  // 小列表内联存储（cap<=4 时 items 指向这里）
-struct Entry     { Value k; Value v; };
+struct Bytes {
+    GCObject h;
+    uint32_t hash;
+    uint32_t len;
+    char data[];
+};
+struct Int64 {
+    GCObject h;
+    int64_t v;
+};
+struct BigInt {
+    GCObject h;
+    uint32_t len;
+    uint8_t neg;
+    uint32_t limbs[];
+};
+struct List {
+    GCObject h;
+    Value *items;
+    uint32_t size;
+    uint32_t cap;
+    Value inline_items[4];
+}; // 小列表内联存储（cap<=4 时 items 指向这里）
+struct Entry {
+    Value k;
+    Value v;
+};
 // 小型字典内联初始缓冲：首次 rehash 的 ecap<=4 时直接指向对象内尾区（随年轻代 bump/搬迁,
 // 死亡无需 free_payload）；扩容/变 generic 时外置到堆块。指针在 gc_relocate_fixup 中重定位。
 inline constexpr uint32_t DICT_INLINE_ECAP = 4;
 inline constexpr uint32_t DICT_INLINE_ICAP = 8;
 // generic：1=条目块在 ecap 个条目之后再接 ecap 个 uint64 的哈希备注区（与条目按下标平行），记"备注键"入表时算好的哈希。
-struct Dict      { GCObject h; Entry* entries; uint32_t ecap; uint32_t esize; uint32_t elive;
-                   uint32_t head;
-                   uint32_t* index; uint32_t icap; uint32_t dead; uint64_t gen; uint32_t version;
-                   uint8_t generic;
-                   uint64_t key_bloom;
-                   Entry inline_entries[DICT_INLINE_ECAP];
-                   uint32_t inline_index[DICT_INLINE_ICAP]; };
+struct Dict {
+    GCObject h;
+    Entry *entries;
+    uint32_t ecap;
+    uint32_t esize;
+    uint32_t elive;
+    uint32_t head;
+    uint32_t *index;
+    uint32_t icap;
+    uint32_t dead;
+    uint64_t gen;
+    uint32_t version;
+    uint8_t generic;
+    uint64_t key_bloom;
+    Entry inline_entries[DICT_INLINE_ECAP];
+    uint32_t inline_index[DICT_INLINE_ICAP];
+};
 // 64-bit 2-bit bloom mask from 32-bit key hash (for O(1) method-IC negative lookup on Instance::attrs)
-inline uint64_t dict_key_bloom_bit(uint32_t h) {
-  return (1ull << (h & 63u)) | (1ull << ((h >> 6) & 63u));
-}
+inline uint64_t dict_key_bloom_bit(uint32_t h) { return (1ull << (h & 63u)) | (1ull << ((h >> 6) & 63u)); }
 // version：内容版本（set/del ++），内联缓存失效依据
-struct Tuple     { GCObject h; uint32_t len; uint32_t hash; uint8_t hash_ok; Value items[]; };
-struct Range     { GCObject h; int64_t start, stop, step; };
+struct Tuple {
+    GCObject h;
+    uint32_t len;
+    uint32_t hash;
+    uint8_t hash_ok;
+    Value items[];
+};
+struct Range {
+    GCObject h;
+    int64_t start, stop, step;
+};
 // slice：三槽位为脚本 Value 原样存（CPython 3.12+ 构造不收窄：None=缺省，其余任意值——
 // 下标/indices 使用期才按 int 解包；GC trav 挂三槽）。
-struct Slice     { GCObject h; Value start, stop, step; };
-struct Upvalue   { GCObject h; Value* slot; Value closed; Upvalue* next_open; };
-struct UpvalDesc { Str* name; uint8_t instack; uint8_t idx; };
+struct Slice {
+    GCObject h;
+    Value start, stop, step;
+};
+struct Upvalue {
+    GCObject h;
+    Value *slot;
+    Value closed;
+    Upvalue *next_open;
+};
+struct UpvalDesc {
+    Str *name;
+    uint8_t instack;
+    uint8_t idx;
+};
 // hend：handler 区间终点（RERAISE 后合并点）。
-struct TryBlock  { uint32_t start, end, handler; uint8_t depth; uint32_t hend; };
+struct TryBlock {
+    uint32_t start, end, handler;
+    uint8_t depth;
+    uint32_t hend;
+};
 // 局部变量调试信息（.plc v18）：name 为 Proto::varnames 下标；[start,end) 是指令区间。
 // 同一名字可有多条（内联推导式遮蔽外层同名局部），取覆盖当前偏移的最后一条。
-struct ProtoLocalVar { uint16_t name; uint8_t reg; uint32_t start, end; };
+struct ProtoLocalVar {
+    uint16_t name;
+    uint8_t reg;
+    uint32_t start, end;
+};
 
-// 内联缓存槽（按指令 PC 侧表索引；技术方案 §5.3）FIELD: key1=类型指纹(instance→Type* / 原生→tt<<8)  key2=name*  ver1=dict->version GLOBAL: key1=env Dict*  key2=name*  ver1=env->version  ver2=builtins->version SLOT: key1=实例指针(低48位)|entry下标(高16位)  key2=name* ver1=type->dict->version  ver2=attrs->gen——读写共用；命中直访 entries[下标]（覆写不 bump gen → 读写交替不失效；新键/删除/rehash → gen 失效重验）
-// 现行 kind：1/2 GETFIELD 方法/值、3 GETGLOBAL(builtins 值)、4 GETFIELD 槽、5 GETGLOBAL 槽、
-// 6/7 SELF shape 槽/方法、8 CALL 被调者、9 SETGLOBAL 写槽、10/11 GETTABLE/SETTABLE dict[str]
-// 槽（键均为 uid/稳定键：key1=dict uid、key2=key*、ver1=gen、aux=entry）。
+// 内联缓存槽（按指令 PC 侧表索引；技术方案 §5.3）FIELD: key1=类型指纹(instance→Type* / 原生→tt<<8)  key2=name*
+// ver1=dict->version GLOBAL: key1=env Dict*  key2=name*  ver1=env->version  ver2=builtins->version SLOT:
+// key1=实例指针(低48位)|entry下标(高16位)  key2=name* ver1=type->dict->version  ver2=attrs->gen——读写共用；命中直访
+// entries[下标]（覆写不 bump gen → 读写交替不失效；新键/删除/rehash → gen 失效重验） 现行 kind：1/2 GETFIELD 方法/值、3
+// GETGLOBAL(builtins 值)、4 GETFIELD 槽、5 GETGLOBAL 槽、 6/7 SELF shape 槽/方法、8 CALL 被调者、9 SETGLOBAL
+// 写槽、10/11 GETTABLE/SETTABLE dict[str] 槽（键均为 uid/稳定键：key1=dict uid、key2=key*、ver1=gen、aux=entry）。
 struct ICSlot {
-  uintptr_t key1, key2;
-  Value val;
-  uint64_t ver1, ver2;
-  uint8_t kind;
-  uint8_t valid;   // == vm.ic_epoch：槽已填充（回绕时清 0）
-  uint16_t addr;   // == vm.ic_addr_epoch：地址键代际（对象搬迁/清扫释放后失效；见 gc_bump_move_epoch）
-  uint32_t aux;    // kind4/5 的 entry 下标（uid 键化后不再挤在 key1 高 16 位）
+    uintptr_t key1, key2;
+    Value val;
+    uint64_t ver1, ver2;
+    uint8_t kind;
+    uint8_t valid; // == vm.ic_epoch：槽已填充（回绕时清 0）
+    uint16_t addr; // == vm.ic_addr_epoch：地址键代际（对象搬迁/清扫释放后失效；见 gc_bump_move_epoch）
+    uint32_t aux;  // kind4/5 的 entry 下标（uid 键化后不再挤在 key1 高 16 位）
 };
 
 struct Proto {
-  // ---- 热字段（解释器每指令/每调用读取）：压缩进前 2 条 64B cache line ----
-  GCObject h;
-  Instruction* code; uint32_t ncode; uint32_t nk;
-  Value* k;
-  ICSlot* ics;               // 紧凑 IC 侧表（懒建；只为 IC 指令分配槽，长度 ic_n）
-  uint16_t* ic_map;          // pc → 紧凑槽号（0xFFFF=无槽；懒建，与 ics 同生命周期）
-  uint32_t ic_n;             // ics 槽数
-  UpvalDesc* upvals; uint8_t nupvals;
-  Str** param_names; uint8_t nparam_names;
-  Str** kwonly_names; uint8_t nkwonly;   // 仅关键字形参名（帧内位于 **kwargs 之后）
-  TryBlock* tryb; uint16_t ntry;
-  Proto** protos; uint16_t nprotos;
-  uint8_t numparams; uint8_t ndefaults; uint8_t is_vararg; uint8_t has_kwargs;
-  uint8_t maxstack;
-  uint8_t nposonly;   // param_names 开头的仅位置形参数（`/` 之前，PEP 570；.plc v12+ 尾段）。占原 maxstack后填充字节里的一个（proto 按 memset 0 建，缺省 0）
-  uint32_t flags;
-  // ---- 冷字段（调试/元数据：traceback、诊断、序列化）----
-  Str* name; Str* source; Str* module_name;
-  uint32_t* lines;
-  uint16_t* cols;   // 指令起始列（诊断；仅源码编译路径，.plc 加载恒 null）
-  Str* doc;         // 函数文档串（.plc v8+ 追加段；null=无）
-  Str* qualname;    // 限定名（.plc v8+；null=无，如模块 Proto）——GC trav 挂根
-  uint32_t first_line;  // def/class 语句行（.plc v8+；0=未知）
-  Str* annot;
-  // .plc v18+：局部变量调试信息。varnames 为唯一名表（去重、保持 locals 顺序），
-  // localvars 的 name 是它的下标；strip 档两段计数为 0（f_locals 退化为仅形参）。
-  Str** varnames; uint16_t nvarnames;
-  ProtoLocalVar* localvars; uint16_t nlocalvars;
-  void* mon_data;  // 监控本地状态（runtime/monitoring.cpp；懒分配，Proto 释放时回收）
-  void* arrays;    // .plc 反序列化合并数组块基址（null=codegen 逐段分配路径；单次 alloc/free）
-  // 自适应特化计数/饱和侧表（懒建；1B/指令；运行时状态不进 .plc）
-  uint8_t* quick_state;
-  uint32_t quick_cap;
+    // ---- 热字段（解释器每指令/每调用读取）：压缩进前 2 条 64B cache line ----
+    GCObject h;
+    Instruction *code;
+    uint32_t ncode;
+    uint32_t nk;
+    Value *k;
+    ICSlot *ics;      // 紧凑 IC 侧表（懒建；只为 IC 指令分配槽，长度 ic_n）
+    uint16_t *ic_map; // pc → 紧凑槽号（0xFFFF=无槽；懒建，与 ics 同生命周期）
+    uint32_t ic_n;    // ics 槽数
+    UpvalDesc *upvals;
+    uint8_t nupvals;
+    Str **param_names;
+    uint8_t nparam_names;
+    Str **kwonly_names;
+    uint8_t nkwonly; // 仅关键字形参名（帧内位于 **kwargs 之后）
+    TryBlock *tryb;
+    uint16_t ntry;
+    Proto **protos;
+    uint16_t nprotos;
+    uint8_t numparams;
+    uint8_t ndefaults;
+    uint8_t is_vararg;
+    uint8_t has_kwargs;
+    uint8_t maxstack;
+    uint8_t nposonly; // param_names 开头的仅位置形参数（`/` 之前，PEP 570；.plc v12+ 尾段）。占原
+                      // maxstack后填充字节里的一个（proto 按 memset 0 建，缺省 0）
+    uint32_t flags;
+    // ---- 冷字段（调试/元数据：traceback、诊断、序列化）----
+    Str *name;
+    Str *source;
+    Str *module_name;
+    uint32_t *lines;
+    uint16_t *cols;      // 指令起始列（诊断；仅源码编译路径，.plc 加载恒 null）
+    Str *doc;            // 函数文档串（.plc v8+ 追加段；null=无）
+    Str *qualname;       // 限定名（.plc v8+；null=无，如模块 Proto）——GC trav 挂根
+    uint32_t first_line; // def/class 语句行（.plc v8+；0=未知）
+    Str *annot;
+    // .plc v18+：局部变量调试信息。varnames 为唯一名表（去重、保持 locals 顺序），
+    // localvars 的 name 是它的下标；strip 档两段计数为 0（f_locals 退化为仅形参）。
+    Str **varnames;
+    uint16_t nvarnames;
+    ProtoLocalVar *localvars;
+    uint16_t nlocalvars;
+    void *mon_data; // 监控本地状态（runtime/monitoring.cpp；懒分配，Proto 释放时回收）
+    void *arrays;   // .plc 反序列化合并数组块基址（null=codegen 逐段分配路径；单次 alloc/free）
+    // 自适应特化计数/饱和侧表（懒建；1B/指令；运行时状态不进 .plc）
+    uint8_t *quick_state;
+    uint32_t quick_cap;
 };
-enum ProtoFlags : uint32_t {
-  PF_GENERATOR = 1, PF_CLASSBODY = 2, PF_VARARGS = 4,
-  PF_ASYNC = 8, PF_ASYNCGEN = 16
-};
+enum ProtoFlags : uint32_t { PF_GENERATOR = 1, PF_CLASSBODY = 2, PF_VARARGS = 4, PF_ASYNC = 8, PF_ASYNCGEN = 16 };
 // attrs：函数属性字典=__dict__（惰性建；nullptr=从未挂过属性）
-struct Function { GCObject h; Proto* p; Upvalue** upvals; uint8_t nupvals; List* defaults;
-                  List* kw_defaults; Dict* attrs; Dict* slots; };  // kw_defaults：仅关键字形参默认值（VAL_NONE=必填）
-using NativeFn = Value (*)(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);  // 索引式栈参数 + 关键字参数
+struct Function {
+    GCObject h;
+    Proto *p;
+    Upvalue **upvals;
+    uint8_t nupvals;
+    List *defaults;
+    List *kw_defaults;
+    Dict *attrs;
+    Dict *slots;
+}; // kw_defaults：仅关键字形参默认值（VAL_NONE=必填）
+using NativeFn = Value (*)(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw); // 索引式栈参数 + 关键字参数
 // user：宿主绑定层桥接载荷；user_free 非空表示 user 归本对象所有（GC 回收时调用，loadlib 的 ExtFn 用）
-struct Native   { GCObject h; Str* name; NativeFn fn; void* user; void (*user_free)(void*); Value owner; };
-struct Bound    { GCObject h; Value self; Value func; };
+struct Native {
+    GCObject h;
+    Str *name;
+    NativeFn fn;
+    void *user;
+    void (*user_free)(void *);
+    Value owner;
+};
+struct Bound {
+    GCObject h;
+    Value self;
+    Value func;
+};
 enum WrapKind : uint8_t { W_PROPERTY, W_CLASSMETHOD, W_STATICMETHOD };
 // property/classmethod/staticmethod 包装（真类型化轮扩槽）：property a=fget b=fset c=fdel d=doc；
 // class/static a=fn（c/d 恒 None——构造点必须逐一写全，gc_alloc 不清零）
-struct Wrapper  { GCObject h; uint8_t kind; Value a, b, c, d; };
+struct Wrapper {
+    GCObject h;
+    uint8_t kind;
+    Value a, b, c, d;
+};
 // per-Type 属性查找缓存槽（直接映射，name 指针 + epoch 双校验）：
 // name==nullptr=空槽；value==VAL_UNDEF 为负缓存（MRO 全未命中，免逐类 dict_get_str）。
 // 失效：任何类字典写/删都会 ++vm.type_dict_epoch（type_setattr_default/type_delattr_default/
 // __annotations__ 缓存点）——全局代际一到，所有槽自然作废，无需逐 Type 清理。
 // 缓存值是 GC 引用：gc_trav_type 挂根；旧代际的残留值只会延迟一次回收，不会造成 UAF。
-struct TypeAttrCacheEntry { Str* name; Value value; Type* owner; uint32_t epoch; };
+struct TypeAttrCacheEntry {
+    Str *name;
+    Value value;
+    Type *owner;
+    uint32_t epoch;
+};
 constexpr int TYPE_ATTR_CACHE_SLOTS = 8;
 // per-Type 描述符目标缓存（按 name 直接映射）：ORM 热路径经 IC 命中后直取
 // descr/get_fn（写路径另有 set_fn/del_fn），避免重复 MRO 查找。失效同 attr_cache：
 // vm.type_dict_epoch 一变全部作废；GC 只遍历当前代际的 Value（陈旧项可能是搬迁前地址，
 // 遍历会 UAF）。Type 非移动，条目本身不搬迁。
 struct DescrCacheEntry {
-  Str* name;      // 空槽 nullptr
-  Value descr;    // 描述符对象（T_INSTANCE）
-  Value get_fn;   // __get__ 目标（VAL_UNDEF=无）
-  Value set_fn;   // __set__ 目标（VAL_UNDEF=无）
-  Value del_fn;   // __delete__ 目标（VAL_UNDEF=无）
-  uint32_t epoch; // 填表时的 vm.type_dict_epoch
-  uint32_t kind;  // TF_HAS_GET/SET/DELETE 位（0=空槽）
+    Str *name;      // 空槽 nullptr
+    Value descr;    // 描述符对象（T_INSTANCE）
+    Value get_fn;   // __get__ 目标（VAL_UNDEF=无）
+    Value set_fn;   // __set__ 目标（VAL_UNDEF=无）
+    Value del_fn;   // __delete__ 目标（VAL_UNDEF=无）
+    uint32_t epoch; // 填表时的 vm.type_dict_epoch
+    uint32_t kind;  // TF_HAS_GET/SET/DELETE 位（0=空槽）
 };
-constexpr int TYPE_DESCR_CACHE_SLOTS = 32;  // 32 槽直接映射（原 8 槽在 ORM 多属性低 3 位碰撞时退化）
+constexpr int TYPE_DESCR_CACHE_SLOTS = 32; // 32 槽直接映射（原 8 槽在 ORM 多属性低 3 位碰撞时退化）
 // meta：元类（vm_create 收尾统一置 type，脚本类建类时按基类推导；nullptr 只出现在 vm_create建立 type 对象之前的窗口）。
-struct Type     { GCObject h; Str* name; Dict* dict; Type** mro; Type* meta; Type** bases; Str* qualname;
-                  uint16_t nmro; uint8_t prim_kind; uint8_t payload_kind; uint32_t tp_flags; uint32_t vm_flags; uint32_t nbases;
-                  uint32_t mro_stamp; uint32_t mro_epoch; uint32_t hook_epoch;
-                  uint32_t del_epoch;  // TF_HAS_DEL 专用代际（GC 预扫零分配刷新）
-                  uint32_t descr_epoch;  // TF_HAS_GET/SET/DELETE/SET_NAME 专用代际（属性协议惰性刷新）
-                  List* subclasses_wrefs;
-                  TypeAttrCacheEntry attr_cache[TYPE_ATTR_CACHE_SLOTS];
-                  DescrCacheEntry descr_cache[TYPE_DESCR_CACHE_SLOTS];
-                  Shape* shape_root;  // 空布局根 shape（惰性建；属性名→槽位布局的转移起点）
+struct Type {
+    GCObject h;
+    Str *name;
+    Dict *dict;
+    Type **mro;
+    Type *meta;
+    Type **bases;
+    Str *qualname;
+    uint16_t nmro;
+    uint8_t prim_kind;
+    uint8_t payload_kind;
+    uint32_t tp_flags;
+    uint32_t vm_flags;
+    uint32_t nbases;
+    uint32_t mro_stamp;
+    uint32_t mro_epoch;
+    uint32_t hook_epoch;
+    uint32_t del_epoch;   // TF_HAS_DEL 专用代际（GC 预扫零分配刷新）
+    uint32_t descr_epoch; // TF_HAS_GET/SET/DELETE/SET_NAME 专用代际（属性协议惰性刷新）
+    List *subclasses_wrefs;
+    TypeAttrCacheEntry attr_cache[TYPE_ATTR_CACHE_SLOTS];
+    DescrCacheEntry descr_cache[TYPE_DESCR_CACHE_SLOTS];
+    Shape *shape_root; // 空布局根 shape（惰性建；属性名→槽位布局的转移起点）
 };
 // 构造点手清（gc_alloc 目前不保证清零；item 3 落地后仍是幂等保险）
-inline void type_attr_cache_init(Type* t) {
-  for (int i = 0; i < TYPE_ATTR_CACHE_SLOTS; i++) {
-    t->attr_cache[i].name = nullptr;
-    t->attr_cache[i].value = VAL_UNDEF;
-    t->attr_cache[i].owner = nullptr;
-    t->attr_cache[i].epoch = 0;
-  }
-  t->shape_root = nullptr;
-  t->del_epoch = 0;
-  t->descr_epoch = 0;
-  for (int i = 0; i < TYPE_DESCR_CACHE_SLOTS; i++) {
-    t->descr_cache[i].name = nullptr;
-    t->descr_cache[i].descr = VAL_UNDEF;
-    t->descr_cache[i].get_fn = VAL_UNDEF;
-    t->descr_cache[i].set_fn = VAL_UNDEF;
-    t->descr_cache[i].del_fn = VAL_UNDEF;
-    t->descr_cache[i].epoch = 0;
-    t->descr_cache[i].kind = 0;
-  }
+inline void type_attr_cache_init(Type *t) {
+    for (int i = 0; i < TYPE_ATTR_CACHE_SLOTS; i++) {
+        t->attr_cache[i].name = nullptr;
+        t->attr_cache[i].value = VAL_UNDEF;
+        t->attr_cache[i].owner = nullptr;
+        t->attr_cache[i].epoch = 0;
+    }
+    t->shape_root = nullptr;
+    t->del_epoch = 0;
+    t->descr_epoch = 0;
+    for (int i = 0; i < TYPE_DESCR_CACHE_SLOTS; i++) {
+        t->descr_cache[i].name = nullptr;
+        t->descr_cache[i].descr = VAL_UNDEF;
+        t->descr_cache[i].get_fn = VAL_UNDEF;
+        t->descr_cache[i].set_fn = VAL_UNDEF;
+        t->descr_cache[i].del_fn = VAL_UNDEF;
+        t->descr_cache[i].epoch = 0;
+        t->descr_cache[i].kind = 0;
+    }
 }
 // CPython Py_TPFLAGS 位值（Include/object.h 3.15.2 逐条对抄；仅取有观察面/判定面的）
 enum PyTypeFlagsC : uint32_t {
-  TFC_BASETYPE     = 1UL << 10,  // 可被子类化（n_create_class 建类判定；缺位 → "type 'X' is not an acceptable base type"）
-  TFC_IMMUTABLETYPE = 1UL << 8,  // 类型对象不可写删属性（type_setattr/delattr_default 拦截）
-  TFC_HEAPTYPE     = 1UL << 9,   // 动态建类
+    TFC_BASETYPE = 1UL << 10, // 可被子类化（n_create_class 建类判定；缺位 → "type 'X' is not an acceptable base type"）
+    TFC_IMMUTABLETYPE = 1UL << 8, // 类型对象不可写删属性（type_setattr/delattr_default 拦截）
+    TFC_HEAPTYPE = 1UL << 9,      // 动态建类
 };
 // 引擎内部位（不进 __flags__；与 CPython 位域分离，避免位值冲突）
 enum VMTypeFlags : uint32_t {
-  TF_HAS_NEW        = 1,  // MRO 里有 object 之外的 __new__：实例化先调 __new__（建类时算）
-  TF_CUSTOM_SETATTR = 2,  // MRO 里有 object 之外的 __setattr__（按 hook_epoch 缓存）
-  TF_CUSTOM_DELATTR = 4,  // MRO 里有 object 之外的 __delattr__（按 hook_epoch 缓存）
-  TF_HAS_DEL        = 8,  // MRO 里有 object 之外的 __del__（GC 终结候选快判；按 hook_epoch 缓存）
-  // 描述符能力（值对象类型侧：该类型的实例可否作为描述符）：按 descr_epoch 随类字典变更惰性重算。
-  TF_HAS_GET        = 1u << 4,  // MRO 里有 __get__
-  TF_HAS_SET        = 1u << 5,  // MRO 里有 __set__（数据描述符）
-  TF_HAS_DELETE     = 1u << 6,  // MRO 里有 __delete__（数据描述符）
-  TF_HAS_SET_NAME   = 1u << 7,  // MRO 里有 __set_name__
-  // 声明式模型类（§5.2）：实例直接字典模式（不建 shape）。建类判定：基类带位、本类字典有
-  // 数据描述符值、或定义了 __getattr__；运行期 __dict__ 物化也会升级该位（只影响后续实例）。
-  TF_MODEL_LIKE     = 1u << 8,
-  // 实例级 __getattribute__ 覆写：置位后属性读走用户钩子（IC 不缓存；按 hook_epoch 刷新）。
-  TF_CUSTOM_GETATTRIBUTE = 1u << 9,
+    TF_HAS_NEW = 1,        // MRO 里有 object 之外的 __new__：实例化先调 __new__（建类时算）
+    TF_CUSTOM_SETATTR = 2, // MRO 里有 object 之外的 __setattr__（按 hook_epoch 缓存）
+    TF_CUSTOM_DELATTR = 4, // MRO 里有 object 之外的 __delattr__（按 hook_epoch 缓存）
+    TF_HAS_DEL = 8,        // MRO 里有 object 之外的 __del__（GC 终结候选快判；按 hook_epoch 缓存）
+    // 描述符能力（值对象类型侧：该类型的实例可否作为描述符）：按 descr_epoch 随类字典变更惰性重算。
+    TF_HAS_GET = 1u << 4,      // MRO 里有 __get__
+    TF_HAS_SET = 1u << 5,      // MRO 里有 __set__（数据描述符）
+    TF_HAS_DELETE = 1u << 6,   // MRO 里有 __delete__（数据描述符）
+    TF_HAS_SET_NAME = 1u << 7, // MRO 里有 __set_name__
+    // 声明式模型类（§5.2）：实例直接字典模式（不建 shape）。建类判定：基类带位、本类字典有
+    // 数据描述符值、或定义了 __getattr__；运行期 __dict__ 物化也会升级该位（只影响后续实例）。
+    TF_MODEL_LIKE = 1u << 8,
+    // 实例级 __getattribute__ 覆写：置位后属性读走用户钩子（IC 不缓存；按 hook_epoch 刷新）。
+    TF_CUSTOM_GETATTRIBUTE = 1u << 9,
 };
 // 实例扩展块：内建载荷 / 宿主绑定字段。普通脚本实例不分配（惰性建，指针在 Instance::ext）。
 // 独立于对象本体分配（非 GC 对象）；payload/host_type 由 gc_trav_instance
@@ -354,300 +562,495 @@ enum VMTypeFlags : uint32_t {
 // 延迟 traceback 帧记录：unwind_find 只记 (Proto*, fault)，读取 __traceback__/顶层打印时才格式化。
 // handler=1 表示捕获点帧（只出帧行、不回显源码行/caret；与原 unwind_find 助记一致）。
 struct TbFrame {
-  Proto* proto;
-  uint32_t fault;
-  uint8_t handler;
+    Proto *proto;
+    uint32_t fault;
+    uint8_t handler;
 };
 struct InstanceExt {
-  Value payload; void* host; Type* host_type;
-  TbFrame* tb_frames; uint32_t tb_n; uint8_t tb_lazy;
-  Value tb_prefix;  // 重抛前已物化的 __traceback__ 文本（惰性帧追加在其后）
+    Value payload;
+    void *host;
+    Type *host_type;
+    TbFrame *tb_frames;
+    uint32_t tb_n;
+    uint8_t tb_lazy;
+    Value tb_prefix; // 重抛前已物化的 __traceback__ 文本（惰性帧追加在其后）
 };
 // slot_cap bit31 = 带 InstanceExt（低 31 位为 slot 容量）。
 constexpr uint32_t INST_EXT_BIT = 0x80000000u;
 struct Instance {
-  GCObject h;
-  Type* type;
-  // ---- 对象布局 shape（item 2）----
-  // 快速模式：attrs==nullptr、shape!=nullptr、值在 slots[0..shape->nslots)；
-  // 字典模式：attrs!=nullptr、shape==nullptr（物化后单向不回退）。
-  Dict* attrs;
-  Shape* shape;
-  uint32_t attrs_version;
-  uint32_t slot_cap;        // 低31位容量；bit31=INST_EXT_BIT
-  InstanceExt* ext;         // 重实例字段（payload/host/host_type），无则 nullptr
-  Value* slots;             // cap<=4 时指向 inline_slots（复制时自相对重定位）
-  Value inline_slots[4];    // 小实例内联槽：<=4 属性免外置分配
+    GCObject h;
+    Type *type;
+    // ---- 对象布局 shape（item 2）----
+    // 快速模式：attrs==nullptr、shape!=nullptr、值在 slots[0..shape->nslots)；
+    // 字典模式：attrs!=nullptr、shape==nullptr（物化后单向不回退）。
+    Dict *attrs;
+    Shape *shape;
+    uint32_t attrs_version;
+    uint32_t slot_cap;     // 低31位容量；bit31=INST_EXT_BIT
+    InstanceExt *ext;      // 重实例字段（payload/host/host_type），无则 nullptr
+    Value *slots;          // cap<=4 时指向 inline_slots（复制时自相对重定位）
+    Value inline_slots[4]; // 小实例内联槽：<=4 属性免外置分配
 };
-inline uint32_t inst_cap(const Instance* in) { return in->slot_cap & ~INST_EXT_BIT; }
-inline void inst_set_cap(Instance* in, uint32_t cap) {
-  in->slot_cap = (in->slot_cap & INST_EXT_BIT) | (cap & ~INST_EXT_BIT);
+inline uint32_t inst_cap(const Instance *in) { return in->slot_cap & ~INST_EXT_BIT; }
+inline void inst_set_cap(Instance *in, uint32_t cap) {
+    in->slot_cap = (in->slot_cap & INST_EXT_BIT) | (cap & ~INST_EXT_BIT);
 }
-inline bool inst_has_ext(const Instance* in) { return (in->slot_cap & INST_EXT_BIT) != 0; }
-inline InstanceExt* inst_ext(const Instance* in) { return inst_has_ext(in) ? in->ext : nullptr; }
-inline Value inst_payload(const Instance* in) {
-  InstanceExt* e = inst_ext(in);
-  return e ? e->payload : VAL_UNDEF;
+inline bool inst_has_ext(const Instance *in) { return (in->slot_cap & INST_EXT_BIT) != 0; }
+inline InstanceExt *inst_ext(const Instance *in) { return inst_has_ext(in) ? in->ext : nullptr; }
+inline Value inst_payload(const Instance *in) {
+    InstanceExt *e = inst_ext(in);
+    return e ? e->payload : VAL_UNDEF;
 }
-inline void* inst_host(const Instance* in) {
-  InstanceExt* e = inst_ext(in);
-  return e ? e->host : nullptr;
+inline void *inst_host(const Instance *in) {
+    InstanceExt *e = inst_ext(in);
+    return e ? e->host : nullptr;
 }
-inline Type* inst_host_type(const Instance* in) {
-  InstanceExt* e = inst_ext(in);
-  return e ? e->host_type : nullptr;
+inline Type *inst_host_type(const Instance *in) {
+    InstanceExt *e = inst_ext(in);
+    return e ? e->host_type : nullptr;
 }
-inline bool inst_slots_inline(const Instance* in) { return in->slots == in->inline_slots; }
+inline bool inst_slots_inline(const Instance *in) { return in->slots == in->inline_slots; }
 // ext 惰性建 / 写入（setter 内含写屏障。实现见 object.cpp）。
-InstanceExt* inst_ensure_ext(VM& vm, Instance* in);
-void inst_set_payload(VM& vm, Instance* in, Value v);
-void inst_set_host_type(VM& vm, Instance* in, Type* t);
-void inst_free_ext(VM& vm, Instance* in);
+InstanceExt *inst_ensure_ext(VM &vm, Instance *in);
+void inst_set_payload(VM &vm, Instance *in, Value v);
+void inst_set_host_type(VM &vm, Instance *in, Type *t);
+void inst_free_ext(VM &vm, Instance *in);
 // 延迟 traceback：异常实例惰性帧列表的物化/丢弃/查询（实现见 vm.cpp/object.cpp）。
-bool pyl_has_lazy_traceback(const Instance* in);
-void pyl_discard_lazy_traceback(VM& vm, Instance* in);
-void pyl_materialize_lazy_traceback(VM& vm, Value exc);
+bool pyl_has_lazy_traceback(const Instance *in);
+void pyl_discard_lazy_traceback(VM &vm, Instance *in);
+void pyl_materialize_lazy_traceback(VM &vm, Value exc);
 // 对象布局 shape（hidden class）：不可变、按 (parent,name) 结构共享、GC 对象。
 // 实例 chain 从类根 shape 起，每次新增属性名产生一个子 shape（slot = 父 nslots）。
 // shape 指针本身即布局版本：实例增删属性 ⇒ in->shape 变化 ⇒ PC 侧 IC 自然失效。
-struct ShapeEdge { Str* key; Shape* child; ShapeEdge* next; };
-struct Shape {
-  GCObject h;
-  Shape* parent;    // 空布局根为 nullptr
-  Str* key;         // 本 shape 引入的键（根为 nullptr）
-  uint32_t slot;    // 键的槽下标
-  uint32_t nslots;  // 布局槽数（链上键数）
-  ShapeEdge* edges; // 子 shape 链（转移缓存；线性扫描，上限见 shape.cpp）
+struct ShapeEdge {
+    Str *key;
+    Shape *child;
+    ShapeEdge *next;
 };
-struct Module   { GCObject h; Str* name; Dict* globals; };
-struct Iter     { GCObject h; Value src; int64_t pos; uint64_t gen; };
-struct NatIter  { GCObject h; uint8_t kind;   // 1=map 2=filter 3=zip 4=callable 5=enumerate 6=reversed
-                  uint8_t strict;             // zip strict=（关键字实参，CPython 位置传 True 走可迭代检查报错）
-                  Value fn;                   // map 变换 / filter 谓词（VAL_NONE=真值过滤）/ callable
-                  Value sentinel;             // callable 形的停止值（== 比较）
-                  int64_t aux;
-                  int32_t n;                  // 子迭代器个数
-                  Value its[]; };
-inline Value* ni_its(NatIter* it) { return (Value*)((char*)it + sizeof(NatIter)); }
+struct Shape {
+    GCObject h;
+    Shape *parent;    // 空布局根为 nullptr
+    Str *key;         // 本 shape 引入的键（根为 nullptr）
+    uint32_t slot;    // 键的槽下标
+    uint32_t nslots;  // 布局槽数（链上键数）
+    ShapeEdge *edges; // 子 shape 链（转移缓存；线性扫描，上限见 shape.cpp）
+};
+struct Module {
+    GCObject h;
+    Str *name;
+    Dict *globals;
+};
+struct Iter {
+    GCObject h;
+    Value src;
+    int64_t pos;
+    uint64_t gen;
+};
+struct NatIter {
+    GCObject h;
+    uint8_t kind;   // 1=map 2=filter 3=zip 4=callable 5=enumerate 6=reversed
+    uint8_t strict; // zip strict=（关键字实参，CPython 位置传 True 走可迭代检查报错）
+    Value fn;       // map 变换 / filter 谓词（VAL_NONE=真值过滤）/ callable
+    Value sentinel; // callable 形的停止值（== 比较）
+    int64_t aux;
+    int32_t n; // 子迭代器个数
+    Value its[];
+};
+inline Value *ni_its(NatIter *it) { return (Value *)((char *)it + sizeof(NatIter)); }
 // super 代理：沿 obj 的 MRO 从 cls 之后查找。
-struct Super    { GCObject h; Type* cls; Value obj; Value bind; };
+struct Super {
+    GCObject h;
+    Type *cls;
+    Value obj;
+    Value bind;
+};
 // set / frozenset：条目复用 Dict 键空间（值恒 None）；frozen=1 → frozenset（可哈希、禁改）
-struct Set      { GCObject h; Dict* items; uint8_t frozen; };
+struct Set {
+    GCObject h;
+    Dict *items;
+    uint8_t frozen;
+};
 // 可变字节数组：data 由 alloc_fn 管理（gc_free_payload 释放；倍增同 list）。
 inline constexpr uint32_t BYTEARRAY_INLINE_CAP = 32;
-struct ByteArray { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; uint32_t exports;
-                   uint8_t inline_data[BYTEARRAY_INLINE_CAP]; };  // 初始小缓冲内联随对象分配
+struct ByteArray {
+    GCObject h;
+    uint8_t *data;
+    uint32_t size;
+    uint32_t cap;
+    uint32_t exports;
+    uint8_t inline_data[BYTEARRAY_INLINE_CAP];
+}; // 初始小缓冲内联随对象分配
 // array.array：tc 为型码索引（'b'..'d' 十二型，'u' 弃用不实现——见 array_mod.cpp 表）
-struct Array     { GCObject h; uint8_t* data; uint32_t size; uint32_t cap; uint32_t exports; uint8_t tc; };
-struct LruSlot   { Value key, val; int32_t prev, next; };
-struct LruCache  { GCObject h; Value fn; int64_t maxsize; uint8_t typed; uint8_t busy;
-                   uint64_t hits, misses; Dict* map; LruSlot* slots;
-                   uint32_t cap, count; int32_t head, tail, free_head; };
+struct Array {
+    GCObject h;
+    uint8_t *data;
+    uint32_t size;
+    uint32_t cap;
+    uint32_t exports;
+    uint8_t tc;
+};
+struct LruSlot {
+    Value key, val;
+    int32_t prev, next;
+};
+struct LruCache {
+    GCObject h;
+    Value fn;
+    int64_t maxsize;
+    uint8_t typed;
+    uint8_t busy;
+    uint64_t hits, misses;
+    Dict *map;
+    LruSlot *slots;
+    uint32_t cap, count;
+    int32_t head, tail, free_head;
+};
 // 文件对象（open）：fp 归属本对象
-struct File     { GCObject h; FILE* fp; uint8_t writable; uint8_t closed; uint8_t binary;
-                  Str* enc; Str* errs; uint8_t std; Str* name; Str* mode_s;
-                  uint8_t rbuf_on; uint32_t rbuf_len; uint32_t rbuf_pos; char rbuf[8192]; };
+struct File {
+    GCObject h;
+    FILE *fp;
+    uint8_t writable;
+    uint8_t closed;
+    uint8_t binary;
+    Str *enc;
+    Str *errs;
+    uint8_t std;
+    Str *name;
+    Str *mode_s;
+    uint8_t rbuf_on;
+    uint32_t rbuf_len;
+    uint32_t rbuf_pos;
+    char rbuf[8192];
+};
 // 正则（re 模块）：prog → C++ RegexProg（编译产物；GC 回收时 delete）pattern 为 Value
-struct Regex    { GCObject h; Value pattern; uint32_t flags; void* prog; };
+struct Regex {
+    GCObject h;
+    Value pattern;
+    uint32_t flags;
+    void *prog;
+};
 // 正则匹配结果：spans[2i..2i+1] = 组 i 的 [start,end)（组 0 = 整体）；subject 为 Value
-struct ReMatch  { GCObject h; Value subject; Regex* re; uint32_t ngrp; int32_t pos, endpos; int32_t spans[]; };
+struct ReMatch {
+    GCObject h;
+    Value subject;
+    Regex *re;
+    uint32_t ngrp;
+    int32_t pos, endpos;
+    int32_t spans[];
+};
 // dict 动态视图：kind 0=keys 1=values 2=items（随源字典变动）
-struct DictView { GCObject h; Dict* d; uint8_t kind; };
+struct DictView {
+    GCObject h;
+    Dict *d;
+    uint8_t kind;
+};
 // 类 __dict__ 的只读视图（types.MappingProxyType 同型）：包一个 Dict*，读操作转发、写操作报TypeError。
-struct MappingProxy { GCObject h; Dict* d; };
+struct MappingProxy {
+    GCObject h;
+    Dict *d;
+};
 // 内存视图（memoryview）
 struct MemView {
-  GCObject h; Value owner; const uint8_t* data;
-  uint64_t hash;      // 缓存哈希（hash_ok=0 时无效）
-  uint32_t len;       // 逻辑元素数 = Πshape
-  uint32_t itemsize;  // 每元素字节数（'B'=1）
-  uint8_t ndim;       // 0..64
-  uint8_t fmt;        // 格式码字符（'B'…'d'）
-  uint8_t at_prefix;  // format 串带 '@' 前缀（cast('@h') 保留，CPython 同）
-  uint8_t readonly;   // 1=只读（基为 bytes 或 toreadonly 产物）；setitem 前置检查
-  uint8_t released;
-  uint8_t hash_ok;
-  uint8_t contig;     // 位 1=C 连续 2=F 连续 4=标量(ndim 0)——建/切片/cast 时算好，热路径位测
+    GCObject h;
+    Value owner;
+    const uint8_t *data;
+    uint64_t hash;     // 缓存哈希（hash_ok=0 时无效）
+    uint32_t len;      // 逻辑元素数 = Πshape
+    uint32_t itemsize; // 每元素字节数（'B'=1）
+    uint8_t ndim;      // 0..64
+    uint8_t fmt;       // 格式码字符（'B'…'d'）
+    uint8_t at_prefix; // format 串带 '@' 前缀（cast('@h') 保留，CPython 同）
+    uint8_t readonly;  // 1=只读（基为 bytes 或 toreadonly 产物）；setitem 前置检查
+    uint8_t released;
+    uint8_t hash_ok;
+    uint8_t contig; // 位 1=C 连续 2=F 连续 4=标量(ndim 0)——建/切片/cast 时算好，热路径位测
 };
-inline int64_t* mv_shape(MemView* m) { return (int64_t*)((char*)m + sizeof(MemView)); }
-inline int64_t* mv_strides(MemView* m) { return (int64_t*)((char*)m + sizeof(MemView)) + m->ndim; }
+inline int64_t *mv_shape(MemView *m) { return (int64_t *)((char *)m + sizeof(MemView)); }
+inline int64_t *mv_strides(MemView *m) { return (int64_t *)((char *)m + sizeof(MemView)) + m->ndim; }
 // H-37：共享队列槽视图的派生视图沿 owner 链指向父视图；父视图 release 后整条链失效。
-inline bool mv_is_released(MemView* m) {
-  while (m) {
-    if (m->released) return true;
-    if (v_is_ptr(m->owner) && v_ptr(m->owner)->tt == T_MEMVIEW)
-      m = (MemView*)v_ptr(m->owner);
-    else
-      return false;
-  }
-  return false;
+inline bool mv_is_released(MemView *m) {
+    while (m) {
+        if (m->released)
+            return true;
+        if (v_is_ptr(m->owner) && v_ptr(m->owner)->tt == T_MEMVIEW)
+            m = (MemView *)v_ptr(m->owner);
+        else
+            return false;
+    }
+    return false;
 }
 // threads 模块：句柄式 GC 对象
-struct Channel { GCObject h; int32_t cid; };
-struct ThreadH { GCObject h; int32_t tid; };
-// thread_shared：进程内共享区句柄（GC 对象；数据在 region malloc 内存，GC 只持引用计数）
-enum : uint32_t {
-  SHARED_KIND_BUFFER = 0, SHARED_KIND_ARRAY = 1, SHARED_KIND_QUEUE = 2,
-  SHARED_KIND_MAP = 3
+struct Channel {
+    GCObject h;
+    int32_t cid;
 };
+struct ThreadH {
+    GCObject h;
+    int32_t tid;
+};
+// thread_shared：进程内共享区句柄（GC 对象；数据在 region malloc 内存，GC 只持引用计数）
+enum : uint32_t { SHARED_KIND_BUFFER = 0, SHARED_KIND_ARRAY = 1, SHARED_KIND_QUEUE = 2, SHARED_KIND_MAP = 3 };
 struct SharedObj {
-  GCObject h;
-  void* region;    // ThreadSharedRegion*（释放钩子递减引用计数）
-  uint8_t* data;   // 数据区基址（Buffer/Array 元素区；Queue=QueueCtrl 起点；region 定长，地址恒稳定）
-  uint64_t off;    // data 相对 region 基址的字节偏移
-  uint32_t len;    // Buffer=字节数；Array=元素数；Queue=容量
-  uint32_t kind;   // SHARED_KIND_*
-  uint8_t tc;      // Array 型码字符（Buffer/Queue 恒 'B'）
-  uint8_t flags;   // 保留
-  uint16_t pad;
+    GCObject h;
+    void *region;  // ThreadSharedRegion*（释放钩子递减引用计数）
+    uint8_t *data; // 数据区基址（Buffer/Array 元素区；Queue=QueueCtrl 起点；region 定长，地址恒稳定）
+    uint64_t off;  // data 相对 region 基址的字节偏移
+    uint32_t len;  // Buffer=字节数；Array=元素数；Queue=容量
+    uint32_t kind; // SHARED_KIND_*
+    uint8_t tc;    // Array 型码字符（Buffer/Queue 恒 'B'）
+    uint8_t flags; // 保留
+    uint16_t pad;
 };
 // weakref：referent 为弱语义——不入 trav/不参与 barrier（不保活）
-struct WeakRef  { GCObject h; Value referent; Value callback; };
+struct WeakRef {
+    GCObject h;
+    Value referent;
+    Value callback;
+};
 // 二进制扩展库对象：句柄式——self 指向插件 malloc 的纯 C 状态。
 // v5：type 为按 hooks 懒建的插件类型（type(obj)/isinstance 身份）；attrs 为宿主托管的
 // 脚本属性字典（仅 hooks flags 置 PYL_OBJ_ALLOW_ATTRS 时可写，其余保持 v4 只读）。
 struct PluginObj {
-  GCObject h;
-  const pyl_obj_hooks* hooks;
-  void* self;
-  Type* type;
-  Dict* attrs;
+    GCObject h;
+    const pyl_obj_hooks *hooks;
+    void *self;
+    Type *type;
+    Dict *attrs;
 };
 // ABI v9 句柄槽：v 为当前对象地址（GC 搬迁时原地更新）；gen 防陈旧句柄；
 // refs 为持久句柄所有权计数（临时槽恒 0）；next_free 串持久空闲链。
 struct AbiHandle {
-  Value v;
-  uint32_t gen;
-  uint32_t next_free;
-  uint32_t refs;
+    Value v;
+    uint32_t gen;
+    uint32_t next_free;
+    uint32_t refs;
 };
 // 插件类型缓存节点（malloc；per-VM 链，VM 生命周期内常驻；Type 本体随 GC 回收）
 struct PluginTypeNode {
-  const pyl_obj_hooks* hooks;
-  Type* type;
-  PluginTypeNode* next;
+    const pyl_obj_hooks *hooks;
+    Type *type;
+    PluginTypeNode *next;
 };
 // decimal 值：immutable 值语义。
-struct Decimal { GCObject h; void* d; };
+struct Decimal {
+    GCObject h;
+    void *d;
+};
 // decimal Context
-struct DecCtx { GCObject h; int64_t prec, emax, emin;
-                Dict* flags; Dict* traps; Value saved;
-                uint8_t round; uint8_t clamp; uint8_t capitals; };
+struct DecCtx {
+    GCObject h;
+    int64_t prec, emax, emin;
+    Dict *flags;
+    Dict *traps;
+    Value saved;
+    uint8_t round;
+    uint8_t clamp;
+    uint8_t capitals;
+};
 // u32str：UTF-32 码点存储的不可变字符串——data[i] 即第 i 个码点（len = 码点数；len/索引 O(1)、切片 O(结果)）。
-struct U32Str { GCObject h; uint32_t hash; uint32_t len; uint32_t data[]; };
+struct U32Str {
+    GCObject h;
+    uint32_t hash;
+    uint32_t len;
+    uint32_t data[];
+};
 // ---- _csv 三对象 ----
 // Dialect：八参数标量化直存
-struct CsvDialect { GCObject h; uint32_t delimiter, quotechar, escapechar;
-                    Str* lineterminator;
-                    uint8_t doublequote, skipinitialspace, strict; int32_t quoting; };
+struct CsvDialect {
+    GCObject h;
+    uint32_t delimiter, quotechar, escapechar;
+    Str *lineterminator;
+    uint8_t doublequote, skipinitialspace, strict;
+    int32_t quoting;
+};
 // reader：input_iter（pyl_getiter 一次产物）/dialect/fields（当前行字段 list，逐行重建）为脚本引用（trav 挂根）
-struct CsvReader { GCObject h; Value input_iter; Value dialect; Value fields;
-                   uint8_t* field; uint32_t field_cap; uint32_t field_len; uint32_t field_blen;
-                   uint8_t state; uint8_t numeric_field; uint32_t line_num; uint32_t iter_seq; };
+struct CsvReader {
+    GCObject h;
+    Value input_iter;
+    Value dialect;
+    Value fields;
+    uint8_t *field;
+    uint32_t field_cap;
+    uint32_t field_len;
+    uint32_t field_blen;
+    uint8_t state;
+    uint8_t numeric_field;
+    uint32_t line_num;
+    uint32_t iter_seq;
+};
 // writer：write（构造期取到的 fileobj.write 绑定方法）/dialect 脚本引用
-struct CsvWriter { GCObject h; Value write; Value dialect; };
+struct CsvWriter {
+    GCObject h;
+    Value write;
+    Value dialect;
+};
 
 // 基础类型种类（type(x) / 方法表 / isinstance）
 enum PrimKind : uint8_t {
-  PK_NONE = 0, PK_BOOL, PK_INT, PK_FLOAT, PK_STR, PK_LIST, PK_DICT, PK_TUPLE,
-  PK_RANGE, PK_FUNCTION, PK_NATIVEFN, PK_BOUND, PK_GENERATOR, PK_TYPE, PK_MODULE,
-  PK_ITER, PK_SET, PK_FILE, PK_REGEX, PK_REMATCH, PK_DICTVIEW,
-  PK_BYTES, PK_BYTEARRAY,
-  PK_CHANNEL, PK_THREAD,
-  PK_PLUGIN,
-  PK_DECIMAL, PK_DECCTX,
-  PK_U32STR,
-  PK_CSVDIALECT, PK_CSVREADER, PK_CSVWRITER,
-  PK_MAPPINGPROXY,  // 类 __dict__ 只读视图（typing 轮 3d-2，尾部追加；方法表 methods.cpp）
-  // 字典视图的三个类型 dict_keys / dict_values / dict_items（keys 沿用 PK_DICTVIEW；typing 轮 3d-3）
-  PK_DICTVALUES, PK_DICTITEMS,
-  PK_PROPERTY, PK_CLASSMETHOD, PK_STATICMETHOD,  // property / classmethod / staticmethod 对象（T_WRAPPER）
-  PK_SLICE, PK_SUPER, PK_WEAKREF,
-  PK_METHOD,  // 脚本函数的绑定方法（T_BOUND 且 func 是 T_FUNCTION）
-  PK_MEMVIEW,  // memoryview（尾部追加；方法表 methods.cpp）
-  PK_MAP, PK_FILTER, PK_ZIP, PK_CALLABLEITER,
-               // 类型名 map/filter/zip/callable_iterator——CPython 同名；方法表空
-  PK_ARRAY,
-  PK_LRU,
-  PK_FRAME,    // 帧对象（调试体系轮，尾部追加）
-  PK_SHARED,   // thread_shared.Block（thread_shared 轮，尾部追加；方法表 thread_shared.cpp）
-  PK_MAX
+    PK_NONE = 0,
+    PK_BOOL,
+    PK_INT,
+    PK_FLOAT,
+    PK_STR,
+    PK_LIST,
+    PK_DICT,
+    PK_TUPLE,
+    PK_RANGE,
+    PK_FUNCTION,
+    PK_NATIVEFN,
+    PK_BOUND,
+    PK_GENERATOR,
+    PK_TYPE,
+    PK_MODULE,
+    PK_ITER,
+    PK_SET,
+    PK_FILE,
+    PK_REGEX,
+    PK_REMATCH,
+    PK_DICTVIEW,
+    PK_BYTES,
+    PK_BYTEARRAY,
+    PK_CHANNEL,
+    PK_THREAD,
+    PK_PLUGIN,
+    PK_DECIMAL,
+    PK_DECCTX,
+    PK_U32STR,
+    PK_CSVDIALECT,
+    PK_CSVREADER,
+    PK_CSVWRITER,
+    PK_MAPPINGPROXY, // 类 __dict__ 只读视图（typing 轮 3d-2，尾部追加；方法表 methods.cpp）
+    // 字典视图的三个类型 dict_keys / dict_values / dict_items（keys 沿用 PK_DICTVIEW；typing 轮 3d-3）
+    PK_DICTVALUES,
+    PK_DICTITEMS,
+    PK_PROPERTY,
+    PK_CLASSMETHOD,
+    PK_STATICMETHOD, // property / classmethod / staticmethod 对象（T_WRAPPER）
+    PK_SLICE,
+    PK_SUPER,
+    PK_WEAKREF,
+    PK_METHOD,  // 脚本函数的绑定方法（T_BOUND 且 func 是 T_FUNCTION）
+    PK_MEMVIEW, // memoryview（尾部追加；方法表 methods.cpp）
+    PK_MAP,
+    PK_FILTER,
+    PK_ZIP,
+    PK_CALLABLEITER,
+    // 类型名 map/filter/zip/callable_iterator——CPython 同名；方法表空
+    PK_ARRAY,
+    PK_LRU,
+    PK_FRAME,  // 帧对象（调试体系轮，尾部追加）
+    PK_SHARED, // thread_shared.Block（thread_shared 轮，尾部追加；方法表 thread_shared.cpp）
+    PK_MAX
 };
 
 // 内建异常类别 → prelude 类缓存索引
 enum ExcKind : uint8_t {
-  EXC_BASE = 0, EXC_EXCEPTION, EXC_TYPE, EXC_VALUE, EXC_NAME, EXC_ATTRIBUTE,
-  EXC_KEY, EXC_INDEX, EXC_ZERODIV, EXC_OVERFLOW, EXC_ARITH, EXC_STOPITER,
-  EXC_RUNTIME, EXC_ASSERT, EXC_IO, EXC_IMPORT,
-  EXC_LOOKUP, EXC_UNICODE_ENC, EXC_UNICODE_DEC, EXC_MEMORY,
-  EXC_NOT_IMPL,  // NotImplementedError（memoryview：多维子视图/不支持格式——CPython 同款）
-  EXC_BUFFER,    // BufferError（memoryview：bytearray 导出计数门禁）
-  // OSError 细分子类：native 抛点按 errno映射选类（pyl_os_error）
-  EXC_FILENOTFOUND, EXC_FILEEXISTS, EXC_PERMISSION, EXC_INTERRUPT, EXC_ISADIR,
-  EXC_NOTADIR, EXC_CHILDPROCESS, EXC_PROCESSLOOKUP, EXC_BROKENPIPE, EXC_CONNRESET,
-  EXC_CONNABORTED, EXC_CONNREFUSED, EXC_BLOCKINGIO, EXC_TIMEOUT,
-  EXC_EOF,       // EOFError（input() 空读）
-  EXC_SYSTEMEXIT, // SystemExit（sys.exit/quit/exit 抛出；顶层转退出码）
-  EXC_RECURSION, // RecursionError（P0 调用/重入深度与 C 栈预算守卫）
-  EXC_KEYBOARDINT, // KeyboardInterrupt（SIGINT 安全点/catch；勿与 OSError 族 InterruptedError 混用）
-  EXC_KIND_COUNT
+    EXC_BASE = 0,
+    EXC_EXCEPTION,
+    EXC_TYPE,
+    EXC_VALUE,
+    EXC_NAME,
+    EXC_ATTRIBUTE,
+    EXC_KEY,
+    EXC_INDEX,
+    EXC_ZERODIV,
+    EXC_OVERFLOW,
+    EXC_ARITH,
+    EXC_STOPITER,
+    EXC_RUNTIME,
+    EXC_ASSERT,
+    EXC_IO,
+    EXC_IMPORT,
+    EXC_LOOKUP,
+    EXC_UNICODE_ENC,
+    EXC_UNICODE_DEC,
+    EXC_MEMORY,
+    EXC_NOT_IMPL, // NotImplementedError（memoryview：多维子视图/不支持格式——CPython 同款）
+    EXC_BUFFER,   // BufferError（memoryview：bytearray 导出计数门禁）
+    // OSError 细分子类：native 抛点按 errno映射选类（pyl_os_error）
+    EXC_FILENOTFOUND,
+    EXC_FILEEXISTS,
+    EXC_PERMISSION,
+    EXC_INTERRUPT,
+    EXC_ISADIR,
+    EXC_NOTADIR,
+    EXC_CHILDPROCESS,
+    EXC_PROCESSLOOKUP,
+    EXC_BROKENPIPE,
+    EXC_CONNRESET,
+    EXC_CONNABORTED,
+    EXC_CONNREFUSED,
+    EXC_BLOCKINGIO,
+    EXC_TIMEOUT,
+    EXC_EOF,         // EOFError（input() 空读）
+    EXC_SYSTEMEXIT,  // SystemExit（sys.exit/quit/exit 抛出；顶层转退出码）
+    EXC_RECURSION,   // RecursionError（P0 调用/重入深度与 C 栈预算守卫）
+    EXC_KEYBOARDINT, // KeyboardInterrupt（SIGINT 安全点/catch；勿与 OSError 族 InterruptedError 混用）
+    EXC_KIND_COUNT
 };
 
 // ---- 协程与调用帧 ----
 struct CallInfo {
-  Value* func;             // 被调函数槽（base-1）
-  Value* base;             // 帧寄存器基址
-  Instruction* saved_pc;   // 帧未运行时：下一条指令地址
-  CallInfo *prev, *next;
-  Proto* proto;
-  uint32_t frame_top;      // 本帧占用栈顶（func下标+1+maxstack）
-  uint32_t entry_top;      // 压帧前 stack_top（RETURN/unwind 收缩目标——native 调用区合法位于 caller frame_top 之上，不可按 frame_top 收缩）
-  uint32_t last_line;      // 监控 LINE 事件：上一条已分发指令的行号（0=未分发）
-  uint32_t mon_id;         // 调试帧唯一 id（低30位；bit30 = CI_INIT_RET（T_TYPE 原地 __init__ 帧：
-                            //   RETURN 以 init_self 替换返回值）；bit31 = started 标志）
-  Value init_self;         // CI_INIT_RET 帧的 self（独立根：脚本可改写/绑定 *args 覆盖 base[0]）
+    Value *func;           // 被调函数槽（base-1）
+    Value *base;           // 帧寄存器基址
+    Instruction *saved_pc; // 帧未运行时：下一条指令地址
+    CallInfo *prev, *next;
+    Proto *proto;
+    uint32_t frame_top; // 本帧占用栈顶（func下标+1+maxstack）
+    uint32_t entry_top; // 压帧前 stack_top（RETURN/unwind 收缩目标——native 调用区合法位于 caller frame_top 之上，不可按
+                        // frame_top 收缩）
+    uint32_t last_line; // 监控 LINE 事件：上一条已分发指令的行号（0=未分发）
+    uint32_t mon_id;    // 调试帧唯一 id（低30位；bit30 = CI_INIT_RET（T_TYPE 原地 __init__ 帧：
+                        //   RETURN 以 init_self 替换返回值）；bit31 = started 标志）
+    Value init_self;    // CI_INIT_RET 帧的 self（独立根：脚本可改写/绑定 *args 覆盖 base[0]）
 };
 // T_TYPE 构造免嵌套 pylV_execute：原地压入的 __init__ 帧标记。mon_id 位域划分：
 // [0,29] 帧 id、bit30 init 帧、bit31 started。调试 id 分配处必须保留 bit30。
 constexpr uint32_t CI_INIT_RET_BIT = 0x40000000u;
-inline bool ci_started(const CallInfo* c) { return (c->mon_id & 0x80000000u) != 0; }
-inline void ci_set_started(CallInfo* c, bool s) {
-  if (s) c->mon_id |= 0x80000000u;
-  else c->mon_id &= 0x7FFFFFFFu;
+inline bool ci_started(const CallInfo *c) { return (c->mon_id & 0x80000000u) != 0; }
+inline void ci_set_started(CallInfo *c, bool s) {
+    if (s)
+        c->mon_id |= 0x80000000u;
+    else
+        c->mon_id &= 0x7FFFFFFFu;
 }
-inline uint32_t ci_mon_id(const CallInfo* c) { return c->mon_id & 0x3FFFFFFFu; }
-inline bool ci_init_ret(const CallInfo* c) { return (c->mon_id & CI_INIT_RET_BIT) != 0; }
-inline void ci_set_init_ret(CallInfo* c) { c->mon_id |= CI_INIT_RET_BIT; }
+inline uint32_t ci_mon_id(const CallInfo *c) { return c->mon_id & 0x3FFFFFFFu; }
+inline bool ci_init_ret(const CallInfo *c) { return (c->mon_id & CI_INIT_RET_BIT) != 0; }
+inline void ci_set_init_ret(CallInfo *c) { c->mon_id |= CI_INIT_RET_BIT; }
 
 enum CoStatus : uint8_t { CO_NEW = 0, CO_SUSPENDED, CO_RUNNING, CO_NORMAL, CO_DEAD };
 
 struct Coroutine {
-  GCObject h;
-  Value* stack; uint32_t stacksize;   // Values 容量
-  uint32_t stack_top;                 // 已用 Values 数（GC 根扫描边界）
-  // 死区清水位（Lua ②增量清写）
-  uint32_t dead_wm;
-  // 精确根：native/host 的显式根槽。roots[0, roots_n) 是当前存活 RootScope 的根；
-  // Handle 是槽下标（不随扩容失效）。GC 只扫描这段与 stack[0, stack_top)。
-  Value* roots; uint32_t roots_n, roots_cap;
-  CallInfo base_ci; CallInfo* ci;
-  uint32_t active_frames;             // 缓存 ci 链活跃帧数（push/pop 维护；M6）
-  Instruction* pc;                    // 挂起时恢复点
-  CoStatus status;
-  Value yield_value;                  // resume 的返回值 / 错误值
-  Value resume_arg;                   // 传入的 send 值（RESUMEVAL 读取）
-  Value pending_exc;                  // throw/close 注入：恢复点抛出
-  uint8_t err_flag;                   // 1: yield_value 是异常
-  Coroutine* prev;                    // 恢复者
-  // 生成器懒启动
-  Value gen_func; List* gen_args;
-  uint8_t stack_os;   // 1 = 栈为 OS 预留虚拟地址段（永不搬移；增长=commit，不 translate）
-  // P1-4：挂起协程栈是否需要重扫（minor 期）。仅对 SUSPENDED/CO_NEW 生效：
-  // resume 置 1，minor 栈扫描后按扫描结果清零；gen_*/roots 等小字段每轮照扫，不作判据。
-  uint8_t may_young;
-  uint8_t asyncgen;  // 1 = async generator（PF_ASYNCGEN）：协程对象提供 __aiter__/__anext__/asend/athrow/aclose
-  uint32_t co_roots_idx;  // 在 vm.gc.co_roots 中的下标（O(1) 摘除；UINT32_MAX = 未登记）
-  Upvalue* open_upvals;   // 本协程栈上的开放 upvalue 降序链（per-Coroutine）
+    GCObject h;
+    Value *stack;
+    uint32_t stacksize; // Values 容量
+    uint32_t stack_top; // 已用 Values 数（GC 根扫描边界）
+    // 死区清水位（Lua ②增量清写）
+    uint32_t dead_wm;
+    // 精确根：native/host 的显式根槽。roots[0, roots_n) 是当前存活 RootScope 的根；
+    // Handle 是槽下标（不随扩容失效）。GC 只扫描这段与 stack[0, stack_top)。
+    Value *roots;
+    uint32_t roots_n, roots_cap;
+    CallInfo base_ci;
+    CallInfo *ci;
+    uint32_t active_frames; // 缓存 ci 链活跃帧数（push/pop 维护；M6）
+    Instruction *pc;        // 挂起时恢复点
+    CoStatus status;
+    Value yield_value; // resume 的返回值 / 错误值
+    Value resume_arg;  // 传入的 send 值（RESUMEVAL 读取）
+    Value pending_exc; // throw/close 注入：恢复点抛出
+    uint8_t err_flag;  // 1: yield_value 是异常
+    Coroutine *prev;   // 恢复者
+    // 生成器懒启动
+    Value gen_func;
+    List *gen_args;
+    uint8_t stack_os; // 1 = 栈为 OS 预留虚拟地址段（永不搬移；增长=commit，不 translate）
+    // P1-4：挂起协程栈是否需要重扫（minor 期）。仅对 SUSPENDED/CO_NEW 生效：
+    // resume 置 1，minor 栈扫描后按扫描结果清零；gen_*/roots 等小字段每轮照扫，不作判据。
+    uint8_t may_young;
+    uint8_t asyncgen;      // 1 = async generator（PF_ASYNCGEN）：协程对象提供 __aiter__/__anext__/asend/athrow/aclose
+    uint32_t co_roots_idx; // 在 vm.gc.co_roots 中的下标（O(1) 摘除；UINT32_MAX = 未登记）
+    Upvalue *open_upvals;  // 本协程栈上的开放 upvalue 降序链（per-Coroutine）
 };
 
 // ---- 调试体系：监控事件 / 帧对象 ----
@@ -656,45 +1059,62 @@ constexpr int MON_EV_COUNT = 19;
 // 事件下标与 CPython 3.15 Include/cpython/monitoring.h 一致（位值 = 1<<idx）：
 // 0..10 是插桩局部事件；11..15 异常族；16/17 C 事件；18 BRANCH 是“同时开启 LEFT/RIGHT”的伪事件
 enum MonEvent : uint8_t {
-  MEV_PY_START = 0, MEV_PY_RESUME, MEV_PY_RETURN, MEV_PY_YIELD,
-  MEV_CALL, MEV_LINE, MEV_INSTRUCTION, MEV_JUMP,
-  MEV_BRANCH_LEFT, MEV_BRANCH_RIGHT, MEV_STOP_ITERATION,
-  MEV_RAISE, MEV_EXCEPTION_HANDLED, MEV_PY_UNWIND, MEV_PY_THROW, MEV_RERAISE,
-  MEV_C_RETURN, MEV_C_RAISE, MEV_BRANCH, MEV_COUNT
+    MEV_PY_START = 0,
+    MEV_PY_RESUME,
+    MEV_PY_RETURN,
+    MEV_PY_YIELD,
+    MEV_CALL,
+    MEV_LINE,
+    MEV_INSTRUCTION,
+    MEV_JUMP,
+    MEV_BRANCH_LEFT,
+    MEV_BRANCH_RIGHT,
+    MEV_STOP_ITERATION,
+    MEV_RAISE,
+    MEV_EXCEPTION_HANDLED,
+    MEV_PY_UNWIND,
+    MEV_PY_THROW,
+    MEV_RERAISE,
+    MEV_C_RETURN,
+    MEV_C_RAISE,
+    MEV_BRANCH,
+    MEV_COUNT
 };
 inline uint32_t mon_bit(MonEvent e) { return 1u << (uint8_t)e; }
 
 // 帧对象：镜像一个 CallInfo 的可观察面。帧弹出后 dead=1（ci/co/proto 置空，只保留快照），
 // 除 f_lineno/f_lasti 外访问报错——用户持有的旧 Frame 不得解引用已归还的 CallInfo。
 struct FrameObj {
-  GCObject h;
-  Value func, code, globals, trace;   // trace=VAL_NONE 表示无跟踪函数
-  CallInfo* ci; uintptr_t co; Proto* proto;  // co 为裸地址（非拥有：不保活协程；协程回收时移除帧缓存）
-  uint32_t lasti, lineno;
-  uint8_t dead, trace_lines, trace_opcodes;
+    GCObject h;
+    Value func, code, globals, trace; // trace=VAL_NONE 表示无跟踪函数
+    CallInfo *ci;
+    uintptr_t co;
+    Proto *proto; // co 为裸地址（非拥有：不保活协程；协程回收时移除帧缓存）
+    uint32_t lasti, lineno;
+    uint8_t dead, trace_lines, trace_opcodes;
 };
 
 // sys.monitoring 状态（懒建 vm.mon）。全部 Value 由 GC traverse 挂根。
 struct MonitorState {
-  GCObject h;
-  uint32_t events[MON_TOOL_COUNT];                  // 全局事件掩码
-  Value cbs[MON_TOOL_COUNT][MON_EV_COUNT];          // 回调（VAL_NONE=无）
-  Value names[MON_TOOL_COUNT];                      // tool 名（VAL_NONE=未用）
-  Value missing, disable;                           // MISSING / DISABLE 单例
-  Dict* frame_cache;                                // int(CallInfo*) -> FrameObj
-  Dict* code_cache;                                 // int(Proto*) -> code 实例
-  Value trace_cb, profile_cb;                       // sys.settrace/setprofile
-  uint32_t in_cb_mask;                              // 回调重入屏蔽（按 tool 位）
-  uint32_t active;                                  // 0=无任何事件（热路径快判）
-  uint8_t profile_c_active;                         // C_RETURN/C_RAISE 活跃：native 调用须包裹
+    GCObject h;
+    uint32_t events[MON_TOOL_COUNT];         // 全局事件掩码
+    Value cbs[MON_TOOL_COUNT][MON_EV_COUNT]; // 回调（VAL_NONE=无）
+    Value names[MON_TOOL_COUNT];             // tool 名（VAL_NONE=未用）
+    Value missing, disable;                  // MISSING / DISABLE 单例
+    Dict *frame_cache;                       // int(CallInfo*) -> FrameObj
+    Dict *code_cache;                        // int(Proto*) -> code 实例
+    Value trace_cb, profile_cb;              // sys.settrace/setprofile
+    uint32_t in_cb_mask;                     // 回调重入屏蔽（按 tool 位）
+    uint32_t active;                         // 0=无任何事件（热路径快判）
+    uint8_t profile_c_active;                // C_RETURN/C_RAISE 活跃：native 调用须包裹
 };
 
 // Proto 侧监控本地状态（懒分配；未启用监控的 Proto 零额外开销）
 struct ProtoMon {
-  uint32_t local[MON_TOOL_COUNT];     // set_local_events 掩码
-  uint32_t dis_code[MON_TOOL_COUNT];  // DISABLE：整 code 禁用的事件位
-  uint32_t ncode;
-  uint8_t* dis;                       // DISABLE 位图：tool/ev/offset 位（懒分配）
+    uint32_t local[MON_TOOL_COUNT];    // set_local_events 掩码
+    uint32_t dis_code[MON_TOOL_COUNT]; // DISABLE：整 code 禁用的事件位
+    uint32_t ncode;
+    uint8_t *dis; // DISABLE 位图：tool/ev/offset 位（懒分配）
 };
 
 // ---- GC：三色 + 分代；marked 位唯一权威布局在 src/mm/value.h（OBJ_*） ----
@@ -725,18 +1145,20 @@ constexpr uint16_t GC_EPOCH_SHIFT = mm::OBJ_EPOCH_SHIFT;
 constexpr uint16_t GC_EPOCH_MASK = mm::OBJ_EPOCH_MASK;
 constexpr uint16_t GC_OLD = mm::OBJ_OLD;
 // 8 字节块快扫：任一字节高位即非 ASCII。
-inline bool str_bytes_are_ascii(const char* p, uint32_t n) {
-  uint32_t i = 0;
-  for (; i + 8 <= n; i += 8) {
-    uint64_t w;
-    memcpy(&w, p + i, 8);
-    if (w & 0x8080808080808080ull) return false;
-  }
-  for (; i < n; i++)
-    if ((uint8_t)p[i] & 0x80) return false;
-  return true;
+inline bool str_bytes_are_ascii(const char *p, uint32_t n) {
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        if (w & 0x8080808080808080ull)
+            return false;
+    }
+    for (; i < n; i++)
+        if ((uint8_t)p[i] & 0x80)
+            return false;
+    return true;
 }
-inline bool gc_is_old(GCObject* o) { return (o->marked & GC_OLD) != 0; }
+inline bool gc_is_old(GCObject *o) { return (o->marked & GC_OLD) != 0; }
 
 // ---- 非移动 size-class 分配池（架构优化 §二.3）----
 // size<=GC_POOL_MAX 的 GCObject/裸 payload 块从 64KB slab 里分配；**每 slab 自带空闲链与
@@ -747,1277 +1169,1404 @@ inline bool gc_is_old(GCObject* o) { return (o->marked & GC_OLD) != 0; }
 // 大对象仍直接走 alloc_fn；slab 本身也只经 alloc_fn 申请/释放。
 constexpr uint32_t GC_POOL_MAX = 512;
 constexpr uint32_t GC_POOL_ALIGN = 16;
-constexpr uint32_t GC_POOL_CLASSES = GC_POOL_MAX / GC_POOL_ALIGN;  // 32（16..512，步长 16）
+constexpr uint32_t GC_POOL_CLASSES = GC_POOL_MAX / GC_POOL_ALIGN; // 32（16..512，步长 16）
 constexpr uint32_t GC_POOL_SLAB_BYTES = 64 * 1024;
 struct GcPoolSlab {
-  GcPoolSlab* next;   // 同 class 全部 slab 链（destroy/统计）
-  void* mem;          // slab 内存（alloc_fn 托管）
-  void* free_head;    // 本 slab 空闲块链（块首 8B 复用；块 >= 16B）
-  uint8_t* bump;      // 本 slab 尚未发放的区间
-  uint32_t bytes;     // slab 字节数
-  uint32_t cap;       // 槽数 = bytes / 该 class 块大小
-  uint32_t nlive;     // 在用块数（0=空，cap=满）
+    GcPoolSlab *next; // 同 class 全部 slab 链（destroy/统计）
+    void *mem;        // slab 内存（alloc_fn 托管）
+    void *free_head;  // 本 slab 空闲块链（块首 8B 复用；块 >= 16B）
+    uint8_t *bump;    // 本 slab 尚未发放的区间
+    uint32_t bytes;   // slab 字节数
+    uint32_t cap;     // 槽数 = bytes / 该 class 块大小
+    uint32_t nlive;   // 在用块数（0=空，cap=满）
 };
 struct GcPoolClass {
-  GcPoolSlab* slabs;  // 全部 slab（destroy/统计）
-  GcPoolSlab* current;// 快速分配游标（可能已满；满时线性找其它有空槽的 slab）
-  GcPoolSlab** sorted;// 按 mem 升序：释放时二分定位块所属 slab
-  uint32_t sorted_n, sorted_cap;
-  GcPoolSlab* last_hit; // 释放局部性缓存（链序≈分配序）
-  uint32_t empty_n;   // nlive==0 的 slab 数（保留至多 1 个备用，其余立即归还）
-  uint32_t outstanding;  // 在用块数
+    GcPoolSlab *slabs;   // 全部 slab（destroy/统计）
+    GcPoolSlab *current; // 快速分配游标（可能已满；满时线性找其它有空槽的 slab）
+    GcPoolSlab **sorted; // 按 mem 升序：释放时二分定位块所属 slab
+    uint32_t sorted_n, sorted_cap;
+    GcPoolSlab *last_hit; // 释放局部性缓存（链序≈分配序）
+    uint32_t empty_n;     // nlive==0 的 slab 数（保留至多 1 个备用，其余立即归还）
+    uint32_t outstanding; // 在用块数
 };
 enum GCPhase : uint8_t { GCS_PAUSE = 0, GCS_PROPAGATE, GCS_ATOMIC, GCS_SWEEP };
 
 // GC 配置：请求值 / 生效值。运行时安全判定优先，生效值可以落后于请求值。
-enum GcResizeStatus : uint8_t {
-  GCRS_IDLE = 0, GCRS_APPLIED, GCRS_REJECTED, GCRS_OOM
-};
-enum GcResizeReason : uint8_t {
-  GCRR_NONE = 0, GCRR_MANUAL, GCRR_GROW, GCRR_SHRINK, GCRR_OFF, GCRR_OOM
-};
+enum GcResizeStatus : uint8_t { GCRS_IDLE = 0, GCRS_APPLIED, GCRS_REJECTED, GCRS_OOM };
+enum GcResizeReason : uint8_t { GCRR_NONE = 0, GCRR_MANUAL, GCRR_GROW, GCRR_SHRINK, GCRR_OFF, GCRR_OOM };
 
 struct GC {
-  // ================= mm::Heap 内核与稳定身份 =================
-  mm::Heap* heap;                // mm::Heap 唯一收集器（vm_create 构造；GC 只做 facade）
-  struct UidEnt { GCObject* o; uint64_t uid; };
-  UidEnt* uids; uint32_t uids_cap; uint32_t uids_n; uint32_t uids_tomb;
-  uint64_t next_uid;             // 稳定身份号（id()/identity hash）：单调递增，跨搬迁不变
-  // ================= 策略 / 统计（单一事实源：字节/次数/阶段直读 mm::Heap；facade 只留策略） =================
-  size_t payload_bytes;          // 容器外置块活字节估算
-  size_t payload_peak;
-  size_t payload_trigger;        // payload 触发线
-  size_t live_payload_last_major;
-  size_t minor_threshold;        // minor 触发线（Heap young_used 比较）
-  size_t young_trigger;          // Immix 填充触发线
-  size_t young_target;           // 配置目标预算
-  size_t live_bytes_last_major;
-  size_t old_limit_bytes;        // 0=自动（max(8MiB, 2*live_old)）
-  uint32_t old_limit_hits;
-  uint8_t old_limit_armed;
-  uint32_t young_fill_pct;       // 默认 90
-  uint32_t major_growth_pct;     // 默认 200
-  uint32_t major_min_minors;     // 默认 16
-  size_t major_min_bytes;        // 默认 1 MiB
-  uint32_t stepmul_pct;          // 增量 major 步进预算倍率
-  uint32_t minor_frac_pct;       // minor 触发线 = total_bytes * pct%（下限 256KiB）
-  uint32_t minor_since_major;    // 上次 major 之后的 minor 次数
-  uint32_t co_scanned;           // 协程栈扫描次数（诊断）
-  uint32_t co_skipped;           // 挂起且无幼年引用的协程跳扫次数（诊断）
-  // young 配置面（mm::Heap 固定 Immix 容量，运行时只能限制增长上限；
-  // requested/effective 分开暴露，auto 已退役但保留占位字段）
-  uint8_t young_auto;            // 占位：自动调参已退役（写入后原样读回）
-  uint8_t resize_status;         // GcResizeStatus
-  uint8_t resize_reason;         // GcResizeReason
-  uint32_t resize_count;         // 手动配置生效次数
-  // ================= 开关 / 错误 / 根 =================
-  uint64_t freeze;               // >0：编译期/临界段禁 GC（64 位，嵌套计数不回绕）
-  uint8_t user_pause;            // gc.disable 嵌套计数
-  uint8_t stress;                // 每次安全点做完整回收（压测）
-  uint8_t oom_pending;           // OOM 补救标记
-  uint8_t oom;                   // OOM 异常构造递归守卫
-  uint8_t alloc_fail_hard;       // PYLUA_ALLOC_FAIL_HARD 故障注入
-  uint8_t pool_off;              // 关闭 payload size-class 池
-  uint8_t move_check;            // APICHECK 陈旧指针检查开关
-  uint8_t shape_off;             // 1 = 关闭实例 shape 快速模式（PYLUA_NO_SHAPE）
-  long alloc_fail_nth;           // PYLUA_ALLOC_FAIL_NTH
-  size_t oom_size;
-  uint16_t exec_depth;           // pylV_execute 嵌套深度（>1 禁搬）
-  uint16_t move_freeze;          // MoveFreeze：本轮 minor 只回收不搬迁
-  uint32_t weak_drain_depth;     // 弱引用回调 drain 嵌套深度（防重入打穿 C 栈）
-  uint32_t major_poll_tick;      // 增量 major 无分配空转时的降频计数
-  GCObject** memviews;           // 活跃非移动 T_MEMVIEW 列表（O(k) before_sweep）
-  uint32_t memviews_n, memviews_cap;
-  size_t major_trigger_bytes;    // 预计算的 major 增长触发总字节（cur >= major_trigger_bytes）
-  GCObject** co_roots; uint32_t co_roots_n; uint32_t co_roots_cap;
-  Str* del_str;                  // "__del__" 预解析缓存（根扫描挂根）
-  GcPoolClass pool[GC_POOL_CLASSES];  // payload size-class 池（calloc 零初始化=空池）
+    // ================= mm::Heap 内核与稳定身份 =================
+    mm::Heap *heap; // mm::Heap 唯一收集器（vm_create 构造；GC 只做 facade）
+    struct UidEnt {
+        GCObject *o;
+        uint64_t uid;
+    };
+    UidEnt *uids;
+    uint32_t uids_cap;
+    uint32_t uids_n;
+    uint32_t uids_tomb;
+    uint64_t next_uid; // 稳定身份号（id()/identity hash）：单调递增，跨搬迁不变
+    // ================= 策略 / 统计（单一事实源：字节/次数/阶段直读 mm::Heap；facade 只留策略） =================
+    size_t payload_bytes; // 容器外置块活字节估算
+    size_t payload_peak;
+    size_t payload_trigger; // payload 触发线
+    size_t live_payload_last_major;
+    size_t minor_threshold; // minor 触发线（Heap young_used 比较）
+    size_t young_trigger;   // Immix 填充触发线
+    size_t young_target;    // 配置目标预算
+    size_t live_bytes_last_major;
+    size_t old_limit_bytes; // 0=自动（max(8MiB, 2*live_old)）
+    uint32_t old_limit_hits;
+    uint8_t old_limit_armed;
+    uint32_t young_fill_pct;    // 默认 90
+    uint32_t major_growth_pct;  // 默认 200
+    uint32_t major_min_minors;  // 默认 16
+    size_t major_min_bytes;     // 默认 1 MiB
+    uint32_t stepmul_pct;       // 增量 major 步进预算倍率
+    uint32_t minor_frac_pct;    // minor 触发线 = total_bytes * pct%（下限 256KiB）
+    uint32_t minor_since_major; // 上次 major 之后的 minor 次数
+    uint32_t co_scanned;        // 协程栈扫描次数（诊断）
+    uint32_t co_skipped;        // 挂起且无幼年引用的协程跳扫次数（诊断）
+    // young 配置面（mm::Heap 固定 Immix 容量，运行时只能限制增长上限；
+    // requested/effective 分开暴露，auto 已退役但保留占位字段）
+    uint8_t young_auto;    // 占位：自动调参已退役（写入后原样读回）
+    uint8_t resize_status; // GcResizeStatus
+    uint8_t resize_reason; // GcResizeReason
+    uint32_t resize_count; // 手动配置生效次数
+    // ================= 开关 / 错误 / 根 =================
+    uint64_t freeze;         // >0：编译期/临界段禁 GC（64 位，嵌套计数不回绕）
+    uint8_t user_pause;      // gc.disable 嵌套计数
+    uint8_t stress;          // 每次安全点做完整回收（压测）
+    uint8_t oom_pending;     // OOM 补救标记
+    uint8_t oom;             // OOM 异常构造递归守卫
+    uint8_t alloc_fail_hard; // PYLUA_ALLOC_FAIL_HARD 故障注入
+    uint8_t pool_off;        // 关闭 payload size-class 池
+    uint8_t move_check;      // APICHECK 陈旧指针检查开关
+    uint8_t shape_off;       // 1 = 关闭实例 shape 快速模式（PYLUA_NO_SHAPE）
+    long alloc_fail_nth;     // PYLUA_ALLOC_FAIL_NTH
+    size_t oom_size;
+    uint16_t exec_depth;       // pylV_execute 嵌套深度（>1 禁搬）
+    uint16_t move_freeze;      // MoveFreeze：本轮 minor 只回收不搬迁
+    uint32_t weak_drain_depth; // 弱引用回调 drain 嵌套深度（防重入打穿 C 栈）
+    uint32_t major_poll_tick;  // 增量 major 无分配空转时的降频计数
+    GCObject **memviews;       // 活跃非移动 T_MEMVIEW 列表（O(k) before_sweep）
+    uint32_t memviews_n, memviews_cap;
+    size_t major_trigger_bytes; // 预计算的 major 增长触发总字节（cur >= major_trigger_bytes）
+    GCObject **co_roots;
+    uint32_t co_roots_n;
+    uint32_t co_roots_cap;
+    Str *del_str;                      // "__del__" 预解析缓存（根扫描挂根）
+    GcPoolClass pool[GC_POOL_CLASSES]; // payload size-class 池（calloc 零初始化=空池）
 };
 
 // ---- VM ----
 // 字符串构建器（先于 VM 声明；VM 持有 traceback 缓冲）P1-2
 struct StrBuf {
-  char* p; uint32_t len, cap;
-  // 不抛错扩容：nofail=1 时 need 直接走 alloc_fn，失败只置 failed、put/putc1 丢弃写入——绝不 pyl_error。
-  uint8_t nofail, failed;
-  void init() { p = nullptr; len = cap = 0; nofail = failed = 0; }
-  void need(VM& vm, uint32_t n);
-  void put(VM& vm, const char* s, uint32_t n);
-  void putc1(VM& vm, char c);
-  void printfmt(VM& vm, const char* fmt, ...);
-  Str* finish(VM& vm, bool intern = false);
-  void free_buf(VM& vm);
+    char *p;
+    uint32_t len, cap;
+    // 不抛错扩容：nofail=1 时 need 直接走 alloc_fn，失败只置 failed、put/putc1 丢弃写入——绝不 pyl_error。
+    uint8_t nofail, failed;
+    void init() {
+        p = nullptr;
+        len = cap = 0;
+        nofail = failed = 0;
+    }
+    void need(VM &vm, uint32_t n);
+    void put(VM &vm, const char *s, uint32_t n);
+    void putc1(VM &vm, char c);
+    void printfmt(VM &vm, const char *fmt, ...);
+    Str *finish(VM &vm, bool intern = false);
+    void free_buf(VM &vm);
 };
 
 struct ResumeFrame {
-  ResumeFrame* prev; uint32_t native_depth;
-  Coroutine* co; Coroutine* caller;   // 恢复者上下文：死亡/异常出口读取
-  // 精确根水位：恢复者协程的 roots_n，进入受保护调用前写入；落点恢复。
-  uint32_t roots_n0;
+    ResumeFrame *prev;
+    uint32_t native_depth;
+    Coroutine *co;
+    Coroutine *caller; // 恢复者上下文：死亡/异常出口读取
+    // 精确根水位：恢复者协程的 roots_n，进入受保护调用前写入；落点恢复。
+    uint32_t roots_n0;
 };
 
 // 内联 resume 边界：for/FORITER 与 CALL 边界的 send()/next()/await/throw/close 消费纯脚本生成器时
 enum PyResumeKind : uint8_t {
-  PY_RESUME_NONE = 0,
-  PY_RESUME_SEND,
-  PY_RESUME_NEXT,
-  PY_RESUME_THROW,
-  PY_RESUME_CLOSE,
+    PY_RESUME_NONE = 0,
+    PY_RESUME_SEND,
+    PY_RESUME_NEXT,
+    PY_RESUME_THROW,
+    PY_RESUME_CLOSE,
 };
 NativeFn pyl_gen_send_fn();
 NativeFn pyl_gen_close_fn();
 NativeFn pyl_gen_throw_fn();
 PyResumeKind pyl_resume_native_kind(NativeFn fn);
-Value pyl_genexit_new(VM& vm);
-bool pyl_exc_is_genexit(VM& vm, Value exc);
+Value pyl_genexit_new(VM &vm);
+bool pyl_exc_is_genexit(VM &vm, Value exc);
 
 struct InlineResume {
-  InlineResume* prev;      // 外层内联（嵌套 for 消费生成器 LIFO）
-  ResumeFrame rf;          // 伪 ResumeFrame：jb 不用，仅 native_depth/co/caller/roots 语义
-  Coroutine* gen;          // 被内联的生成器
-  Instruction* caller_pc;  // FORITER：紧随的 JMP exit；CALL：CALL 下一指令
-  uint8_t reg;             // 调用方接收槽（FORITER 循环变量 / CALL 目标寄存器）
-  uint8_t mode;            // 0=FORITER（两出口跳过 JMP）、1=CALL（统一续 caller_pc）
-  uint8_t op;              // CALL 模式：PyResumeKind（SEND/NEXT；决定耗尽语义）
-  uint32_t gen_roots_n0;   // 生成器进入内联时的 roots_n：yield/耗尽时收口
+    InlineResume *prev;     // 外层内联（嵌套 for 消费生成器 LIFO）
+    ResumeFrame rf;         // 伪 ResumeFrame：jb 不用，仅 native_depth/co/caller/roots 语义
+    Coroutine *gen;         // 被内联的生成器
+    Instruction *caller_pc; // FORITER：紧随的 JMP exit；CALL：CALL 下一指令
+    uint8_t reg;            // 调用方接收槽（FORITER 循环变量 / CALL 目标寄存器）
+    uint8_t mode;           // 0=FORITER（两出口跳过 JMP）、1=CALL（统一续 caller_pc）
+    uint8_t op;             // CALL 模式：PyResumeKind（SEND/NEXT；决定耗尽语义）
+    uint32_t gen_roots_n0;  // 生成器进入内联时的 roots_n：yield/耗尽时收口
 };
 
 // 禁 GC 守卫：RAII 自身保存进入时的计数并在析构恢复（嵌套按栈序），VM 只保留活动深度计数。
 
 enum Rid : uint8_t {
-  RID_EQ, RID_NE, RID_LT, RID_LE, RID_GT, RID_GE,
-  RID_HASH, RID_STR, RID_REPR, RID_ITER, RID_NEXT, RID_LEN, RID_BOOL, RID_CALL,
-  RID_GETITEM, RID_SETITEM, RID_DELITEM, RID_CONTAINS,
-  RID_INIT, RID_NEW, RID_GETATTR, RID_CLASS, RID_DICT,
-  RID_ADD, RID_SUB, RID_MUL, RID_TRUEDIV, RID_FLOORDIV, RID_MOD, RID_POW,
-  RID_BAND, RID_BOR, RID_BXOR, RID_LSHIFT, RID_RSHIFT,
-  RID_RADD, RID_RSUB, RID_RMUL, RID_RTRUEDIV, RID_RFLOORDIV, RID_RMOD, RID_RPOW,
-  RID_RAND, RID_ROR, RID_RXOR, RID_RLSHIFT, RID_RRSHIFT,
-  RID_IADD, RID_ISUB, RID_IMUL, RID_ITRUEDIV, RID_IFLOORDIV, RID_IMOD, RID_IPOW,
-  RID_IAND, RID_IOR, RID_IXOR, RID_ILSHIFT, RID_IRSHIFT,
-  // 少量高频"非协议"名字（追加在尾部：既有编号不变）
-  RID_FORMAT, RID_TRACEBACK, RID_NAME, RID_MODULE, RID_INDEX,
-  RID_CS_MISS,
-  RID_COUNT
+    RID_EQ,
+    RID_NE,
+    RID_LT,
+    RID_LE,
+    RID_GT,
+    RID_GE,
+    RID_HASH,
+    RID_STR,
+    RID_REPR,
+    RID_ITER,
+    RID_NEXT,
+    RID_LEN,
+    RID_BOOL,
+    RID_CALL,
+    RID_GETITEM,
+    RID_SETITEM,
+    RID_DELITEM,
+    RID_CONTAINS,
+    RID_INIT,
+    RID_NEW,
+    RID_GETATTR,
+    RID_CLASS,
+    RID_DICT,
+    RID_ADD,
+    RID_SUB,
+    RID_MUL,
+    RID_TRUEDIV,
+    RID_FLOORDIV,
+    RID_MOD,
+    RID_POW,
+    RID_BAND,
+    RID_BOR,
+    RID_BXOR,
+    RID_LSHIFT,
+    RID_RSHIFT,
+    RID_RADD,
+    RID_RSUB,
+    RID_RMUL,
+    RID_RTRUEDIV,
+    RID_RFLOORDIV,
+    RID_RMOD,
+    RID_RPOW,
+    RID_RAND,
+    RID_ROR,
+    RID_RXOR,
+    RID_RLSHIFT,
+    RID_RRSHIFT,
+    RID_IADD,
+    RID_ISUB,
+    RID_IMUL,
+    RID_ITRUEDIV,
+    RID_IFLOORDIV,
+    RID_IMOD,
+    RID_IPOW,
+    RID_IAND,
+    RID_IOR,
+    RID_IXOR,
+    RID_ILSHIFT,
+    RID_IRSHIFT,
+    // 少量高频"非协议"名字（追加在尾部：既有编号不变）
+    RID_FORMAT,
+    RID_TRACEBACK,
+    RID_NAME,
+    RID_MODULE,
+    RID_INDEX,
+    RID_CS_MISS,
+    RID_COUNT
 };
 
 struct VM {
-  // ================= 热区（解释器每指令/每调用/GC 快判读取）=================
-  // 分配器
-  mm::AllocFn alloc_fn;
-  void* alloc_ud;
-  // 调试热判标志（指令/调用/返回路径高频读取）
-  uint8_t mon_active;        // 任一 tool 有全局/局部事件（指令头快判）
-  uint8_t mon_frames;        // 帧缓存非空（弹帧失效快判）
-  uint8_t mon_any;           // mon_active || mon_frames（调用/返回点合并快判）
-  // IC 代际（每次 IC 命中校验）：与 mon 标志同线，避免被 64KiB 级数组挤到远处
-  uint8_t ic_epoch;              // IC 填充代际（0=空；代际空间耗尽回绕时整体清空）
-  uint16_t ic_addr_epoch;        // 老年代地址键代际（1..0x7FFF；major 清扫释放后递增）
-  uint16_t ic_young_epoch;       // 年轻代地址键代际（1..0x7FFF；minor 搬迁/回收后递增）
-  uint32_t type_dict_epoch;
-  GC gc;
-  // 字符串驻留池
-  Str** strtab; uint32_t strtab_cap, strtab_used;
-  // 执行状态（co 每指令读）
-  Coroutine* co;
-  CallInfo* free_cis;
-  // 错误通道
-  Value err; uint8_t err_pending;
-  // 世界
-  Dict* builtins;
-  Dict* modules;
-  // 高频字面名/基础类型（pyl_rstr、构造与调用分派常读）
-  Str* reserved[RID_COUNT];
-  Type* prim_types[PK_MAX];
-  Dict* method_tables[PK_MAX];   // str/list/dict/tuple/range... 方法表
-  Type* exc_types[EXC_KIND_COUNT];
-  Type* frozenset_type;             // frozenset 的 Type 对象（与 set 同 PK_SET）
-  Type* object_type;
-  // decimal：当前 Context（T_DECCTX）+ 9 个信号异常类（脚本 decimal.pyl 经_decimal._use_exceptions 注册——值存此保 pyl_arith 隐式 context 路径零 dict 查找；根扫描各挂一行/一圈）
-  Value dec_ctx;
-  Value dec_exc[9];
-  FILE* out, *errout;
-  FILE* in;
-  Value* weak_pending;              // 待 drain 的 (callback, referent) 对
-  uint32_t weak_pending_n, weak_pending_cap;  // drain 前恒无回收窗口（gc_check/gc_full 入口先 drain）
-  void* prof;
-  // 协程机制（生成器切换常读）
-  ResumeFrame* resume_top;
-  uint32_t native_depth;         // pyl_call 嵌套深度（跨 native yield 守卫）
-  InlineResume* inl_top;
-  uint32_t inl_n;
-  uint32_t cmp_depth;            // pyl_eq / pyl_cmp / pyl_hash 容器递归深度护栏
-                                  // 调用尾闸门据此判定——采样以安全点为节拍，启用期不得跳过
-  // ================= 温区（宿主/诊断/调试/生命周期；非指令级热路径）=================
-  Coroutine main_co;             // 主协程（216B；vm.co 热指针与本体分离）
-  void* aio_state;                  // 异步 socket 底座（core/aio.cpp pimpl；per-VM 懒建；vm_destroy 释放）
-  uint8_t aio_loop_running;         // v6：事件循环运行标志（aio_running 槽读取）
-  PluginObj* ext_self;              // v6：当前分发的插件对象（hooks 分发期设置；落点/异常恢复时清空）
-  void* zip_state;
-  // loadlib：当前插件调用的帧上下文（ext_trampoline 进入时保存旧值并设置、返回时恢复——嵌套"插件→pcall→脚本→插件"自然形成栈式切换；api->arg/nargs/kwarg的数据源。钩子分发（hooks->getattr）不在 trampoline 内——其中禁用这三个 api）
-  uint32_t ext_args_base;
-  int32_t  ext_nargs;
-  Dict*    ext_kw;
-  char* script_dir;                 // import 查找序根（sys.path[0] 语义；malloc；spawn 时子 VM 继承）
-  char scratch[2][96];           // 类型名等临时缓冲
-  uint8_t scratch_i;
-  StrBuf tb;                     // traceback 收集缓冲
-  // 延迟 traceback 待定帧（unwind 期只追加记录，不格式化/不读盘；捕获挂到异常实例或顶层打印才物化）
-  TbFrame* tb_frames;
-  uint32_t tb_frames_n, tb_frames_cap, tb_est;
-  // 诊断回显缓存（unwind 首帧源码行；同文件反复报错免重复 IO——vm_destroy 释放）
-  Str* diag_cache_path;
-  char* diag_cache_buf;
-  uint32_t diag_cache_len;
-  // IC 侧表分配失败的哑槽：ics_at 每次取用整体清零——valid=0 恒未命中（走慢路径；慢路径回填写入哑槽无害）。
-  ICSlot ic_scratch;
-  // 预置 MemoryError 单例：prelude 异常类就绪后由 rt_run_prelude 建、gc_mark_roots 挂根
-  Value mem_err; size_t oom_size;
-  // 重入序号：进入脚本执行（pylV_execute）与各回收入口（gc_check/gc_minor/gc_full）时自增。
-  uint32_t reentry_seq;
-  // 精确根：分配默认不入根；跨 safepoint 的活值必须落在
-  // Coroutine::stack[0, stack_top)（解释器寄存器/实参）或 Coroutine::roots[0, roots_n)
-  // （native Root<Value>/RootScope 根槽）。GC 只在显式 safepoint 触发（见 gc_safepoint/pyl_gc_poll）。
-  // 元类 __call__ 默认实现的一次性跳过标记（typing 轮 3c）
-  Value meta_call_skip;        // VAL_UNDEF = 无标记
-  // 活动 GcPause 守卫嵌套深度（诊断/APICHECK 出口断言；计数由 RAII 守卫自身维护）
-  uint32_t pause_n;
-  uint32_t no_gc_depth;  // NoGCGuard 嵌套深度（APICHECK 断言用；Release 不增不减）
-  // NotImplemented 单例
-  Value not_impl;
-  // ---- per-VM 状态 ----
-  uint64_t rng_state;   // random 内核状态（xorshift64*；每 VM 独立）
-  uint64_t throw_count; // 诊断计数：pyl_throw 调用次数（W2b 回归：API 边界不重复抛）
-  uint64_t inl_call_count; // 诊断计数：CALL 边界内联协程恢复次数（W5a 回归）
-  void* ext_states;     // 插件私有状态链（.pil 经 api->vm_state_get/set；vm_destroy 释放）
-  uint32_t recursion_limit;  // sys.get/setrecursionlimit（API 记录值；安全上限由 PYL_MAX_FRAME_DEPTH/入口守卫把守）
-  uint32_t call_depth;       // P0：CallDepthGuard 当前嵌套深度（C++ 调用入口/回调桥）
-  uint32_t reentry_depth;    // P0：ReentryGuard 当前重入嵌套深度
-  uintptr_t c_stack_base;    // P0：vm_create 记录的 C 栈锚点（C 栈余量检查）
-  Value last_exc;            // 最近一次被捕获的异常（sys.exc_info / traceback 现状快照）
-  int exit_code;             // 未捕获 SystemExit 的退出码（pyl_run_function 设置）
-  uint8_t exit_requested;    // 1 = 本次顶层运行因未捕获 SystemExit 结束（REPL 据此退出）
-  // ---- 调试体系：监控状态（懒建；GC 对象 T_MONITOR） ----
-  MonitorState* mon;
-  uint8_t mon_reraise;       // 下一条 RAISE 落点按 RERAISE 事件分发（RERAISE 指令置位）
-  uint32_t mon_next_id;      // 调试帧 id 分配器（帧缓存的稳定键）
-  uint8_t mon_throw;         // 下一次异常落点按 PY_THROW 分发（生成器 throw/close 注入）
-  // ---- ABI v5：插件对象类型身份与 GC mark ----
-  PluginTypeNode* plugin_types;   // per-VM 插件类型缓存链（runtime.cpp 建；gc_mark_roots 挂根；vm_destroy 释放节点）
-  // ---- ABI v8 句柄表 ----
-  // 临时句柄是 native/插件入口帧内的栈：入口记水位，返回/落点截断。
-  // 持久句柄独立空闲链，跨调用存活，由插件显式 release（或对象 free 释放）。
-  // 两表都是 GC 根；扫描顺序先临时后持久，搬迁就地写回 AbiHandle::v。
-  AbiHandle* abi_temp; uint32_t abi_temp_n, abi_temp_cap;
-  AbiHandle* abi_perm; uint32_t abi_perm_n, abi_perm_cap, abi_perm_free;
-  uint32_t abi_temp_floor;   // 当前恢复边界（pyl_land_recover 把临时表截到这里）
-  // ---- Root<Value> 地址锚：native/host 局部 Value 的自动搬迁根 ----
-  // 单线程 VM：侵入链 + 计数水位，无锁。每个地址锚 Root<Value> 把 &局部Value 挂进链；GC 根扫描
-  // 对该槽执行 gc_mark_value（搬迁就地写回）。落点按入口计数
-  // 水位批量摘除被抛弃帧的节点（pyl_addr_root_land），故节点必须是栈对象且不得跨其局部
-  // 变量的生命周期。地址锚根必须声明在受保护调用之前、并在其返回后仍存活。
-  // 链节点类型是 POD AddrRootNode（Root<Value> 内部持有，RAII 析构），调度循环用裸节点 +
-  // addr_root_attach/detach（无析构——铁律；正常出口显式摘链，展开出口由水位摘除）。
-  AddrRootNode* addr_roots;
-  uint32_t addr_root_n;
-  // P0-3 回退开关：1 = 恢复旧口径（≤40B 一律自动驻留）；0 = 只驻留标识符形短串。
-  uint8_t str_intern_all;
-  // 空元组单例：`()` / `pyl_new_tuple(vm, nullptr, 0)` / OP_NEWTUPLE 0 共用同一只读对象
-  // （CPython 同型）。old 出生（永不搬迁）：C 侧裸指针稳定，GC 根扫描挂根。
-  Tuple* empty_tuple;
-  // ================= 冷区（大数组置于尾部：避免把热字段挤出早期 cache line）=================
-  Value compile_roots[256];
-  uint32_t compile_roots_n;
-  InlineResume inl_pool[16];
-  Str* small_int_strs[8208];
-  uint32_t small_int_strs_hi;  // 已用槽上界（-16..8191 缓存；GC 根扫描只扫 [0,hi)）
-  U32Str* small_cp_strs[128];  // 0..127 单码点 u32str 缓存（迭代/下标免分配；GC 根扫描只扫 [0,hi)）
-  uint32_t small_cp_strs_hi;
-  // ASCII 单字符常驻单例（0..127）：迭代/下标/字面量共用同一对象，身份永久稳定（GC 根，永不回收）。
-  // 与 small_cp_strs 同型；pyl_str_new 与 pyl_str_raw 两个创建入口都查此表，避免非规范副本。
-  Str* small_char_strs[128];
-  uint32_t small_char_strs_hi;
-  // str 码点位置侧表（_enable_side_table 显式启用；表本身与 offs 均经 alloc_fn）。
-  // 非 GC 根：条目在 Str 死亡时由 gc_note_dead 删除；vm_destroy 整体清空。
-  StrPosEnt* str_pos;        // 开放寻址表；nullptr=未分配
-  uint32_t str_pos_cap;      // 2 的幂；0=空
-  uint32_t str_pos_n;        // 活条目数
-  uint32_t str_pos_tomb;     // 墓碑数
-  size_t   str_pos_bytes;    // 所有活条目 offs 数组字节数（payload 记账/统计）
+    // ================= 热区（解释器每指令/每调用/GC 快判读取）=================
+    // 分配器
+    mm::AllocFn alloc_fn;
+    void *alloc_ud;
+    // 调试热判标志（指令/调用/返回路径高频读取）
+    uint8_t mon_active; // 任一 tool 有全局/局部事件（指令头快判）
+    uint8_t mon_frames; // 帧缓存非空（弹帧失效快判）
+    uint8_t mon_any;    // mon_active || mon_frames（调用/返回点合并快判）
+    // IC 代际（每次 IC 命中校验）：与 mon 标志同线，避免被 64KiB 级数组挤到远处
+    uint8_t ic_epoch;        // IC 填充代际（0=空；代际空间耗尽回绕时整体清空）
+    uint16_t ic_addr_epoch;  // 老年代地址键代际（1..0x7FFF；major 清扫释放后递增）
+    uint16_t ic_young_epoch; // 年轻代地址键代际（1..0x7FFF；minor 搬迁/回收后递增）
+    uint32_t type_dict_epoch;
+    GC gc;
+    // 字符串驻留池
+    Str **strtab;
+    uint32_t strtab_cap, strtab_used;
+    // 执行状态（co 每指令读）
+    Coroutine *co;
+    CallInfo *free_cis;
+    // 错误通道
+    Value err;
+    uint8_t err_pending;
+    // 世界
+    Dict *builtins;
+    Dict *modules;
+    // 高频字面名/基础类型（pyl_rstr、构造与调用分派常读）
+    Str *reserved[RID_COUNT];
+    Type *prim_types[PK_MAX];
+    Dict *method_tables[PK_MAX]; // str/list/dict/tuple/range... 方法表
+    Type *exc_types[EXC_KIND_COUNT];
+    Type *frozenset_type; // frozenset 的 Type 对象（与 set 同 PK_SET）
+    Type *object_type;
+    // decimal：当前 Context（T_DECCTX）+ 9 个信号异常类（脚本 decimal.pyl 经_decimal._use_exceptions 注册——值存此保
+    // pyl_arith 隐式 context 路径零 dict 查找；根扫描各挂一行/一圈）
+    Value dec_ctx;
+    Value dec_exc[9];
+    FILE *out, *errout;
+    FILE *in;
+    Value *weak_pending;                       // 待 drain 的 (callback, referent) 对
+    uint32_t weak_pending_n, weak_pending_cap; // drain 前恒无回收窗口（gc_check/gc_full 入口先 drain）
+    void *prof;
+    // 协程机制（生成器切换常读）
+    ResumeFrame *resume_top;
+    uint32_t native_depth; // pyl_call 嵌套深度（跨 native yield 守卫）
+    InlineResume *inl_top;
+    uint32_t inl_n;
+    uint32_t cmp_depth; // pyl_eq / pyl_cmp / pyl_hash 容器递归深度护栏
+                        // 调用尾闸门据此判定——采样以安全点为节拍，启用期不得跳过
+    // ================= 温区（宿主/诊断/调试/生命周期；非指令级热路径）=================
+    Coroutine main_co;        // 主协程（216B；vm.co 热指针与本体分离）
+    void *aio_state;          // 异步 socket 底座（core/aio.cpp pimpl；per-VM 懒建；vm_destroy 释放）
+    uint8_t aio_loop_running; // v6：事件循环运行标志（aio_running 槽读取）
+    PluginObj *ext_self;      // v6：当前分发的插件对象（hooks 分发期设置；落点/异常恢复时清空）
+    void *zip_state;
+    // loadlib：当前插件调用的帧上下文（ext_trampoline
+    // 进入时保存旧值并设置、返回时恢复——嵌套"插件→pcall→脚本→插件"自然形成栈式切换；api->arg/nargs/kwarg的数据源。钩子分发（hooks->getattr）不在
+    // trampoline 内——其中禁用这三个 api）
+    uint32_t ext_args_base;
+    int32_t ext_nargs;
+    Dict *ext_kw;
+    char *script_dir;    // import 查找序根（sys.path[0] 语义；malloc；spawn 时子 VM 继承）
+    char scratch[2][96]; // 类型名等临时缓冲
+    uint8_t scratch_i;
+    StrBuf tb; // traceback 收集缓冲
+    // 延迟 traceback 待定帧（unwind 期只追加记录，不格式化/不读盘；捕获挂到异常实例或顶层打印才物化）
+    TbFrame *tb_frames;
+    uint32_t tb_frames_n, tb_frames_cap, tb_est;
+    // 诊断回显缓存（unwind 首帧源码行；同文件反复报错免重复 IO——vm_destroy 释放）
+    Str *diag_cache_path;
+    char *diag_cache_buf;
+    uint32_t diag_cache_len;
+    // IC 侧表分配失败的哑槽：ics_at 每次取用整体清零——valid=0 恒未命中（走慢路径；慢路径回填写入哑槽无害）。
+    ICSlot ic_scratch;
+    // 预置 MemoryError 单例：prelude 异常类就绪后由 rt_run_prelude 建、gc_mark_roots 挂根
+    Value mem_err;
+    size_t oom_size;
+    // 重入序号：进入脚本执行（pylV_execute）与各回收入口（gc_check/gc_minor/gc_full）时自增。
+    uint32_t reentry_seq;
+    // 精确根：分配默认不入根；跨 safepoint 的活值必须落在
+    // Coroutine::stack[0, stack_top)（解释器寄存器/实参）或 Coroutine::roots[0, roots_n)
+    // （native Root<Value>/RootScope 根槽）。GC 只在显式 safepoint 触发（见 gc_safepoint/pyl_gc_poll）。
+    // 元类 __call__ 默认实现的一次性跳过标记（typing 轮 3c）
+    Value meta_call_skip; // VAL_UNDEF = 无标记
+    // 活动 GcPause 守卫嵌套深度（诊断/APICHECK 出口断言；计数由 RAII 守卫自身维护）
+    uint32_t pause_n;
+    uint32_t no_gc_depth; // NoGCGuard 嵌套深度（APICHECK 断言用；Release 不增不减）
+    // NotImplemented 单例
+    Value not_impl;
+    // ---- per-VM 状态 ----
+    uint64_t rng_state;       // random 内核状态（xorshift64*；每 VM 独立）
+    uint64_t throw_count;     // 诊断计数：pyl_throw 调用次数（W2b 回归：API 边界不重复抛）
+    uint64_t inl_call_count;  // 诊断计数：CALL 边界内联协程恢复次数（W5a 回归）
+    void *ext_states;         // 插件私有状态链（.pil 经 api->vm_state_get/set；vm_destroy 释放）
+    uint32_t recursion_limit; // sys.get/setrecursionlimit（API 记录值；安全上限由 PYL_MAX_FRAME_DEPTH/入口守卫把守）
+    uint32_t call_depth;      // P0：CallDepthGuard 当前嵌套深度（C++ 调用入口/回调桥）
+    uint32_t reentry_depth;   // P0：ReentryGuard 当前重入嵌套深度
+    uintptr_t c_stack_base;   // P0：vm_create 记录的 C 栈锚点（C 栈余量检查）
+    Value last_exc;           // 最近一次被捕获的异常（sys.exc_info / traceback 现状快照）
+    int exit_code;            // 未捕获 SystemExit 的退出码（pyl_run_function 设置）
+    uint8_t exit_requested;   // 1 = 本次顶层运行因未捕获 SystemExit 结束（REPL 据此退出）
+    // ---- 调试体系：监控状态（懒建；GC 对象 T_MONITOR） ----
+    MonitorState *mon;
+    uint8_t mon_reraise;  // 下一条 RAISE 落点按 RERAISE 事件分发（RERAISE 指令置位）
+    uint32_t mon_next_id; // 调试帧 id 分配器（帧缓存的稳定键）
+    uint8_t mon_throw;    // 下一次异常落点按 PY_THROW 分发（生成器 throw/close 注入）
+    // ---- ABI v5：插件对象类型身份与 GC mark ----
+    PluginTypeNode *plugin_types; // per-VM 插件类型缓存链（runtime.cpp 建；gc_mark_roots 挂根；vm_destroy 释放节点）
+    // ---- ABI v8 句柄表 ----
+    // 临时句柄是 native/插件入口帧内的栈：入口记水位，返回/落点截断。
+    // 持久句柄独立空闲链，跨调用存活，由插件显式 release（或对象 free 释放）。
+    // 两表都是 GC 根；扫描顺序先临时后持久，搬迁就地写回 AbiHandle::v。
+    AbiHandle *abi_temp;
+    uint32_t abi_temp_n, abi_temp_cap;
+    AbiHandle *abi_perm;
+    uint32_t abi_perm_n, abi_perm_cap, abi_perm_free;
+    uint32_t abi_temp_floor; // 当前恢复边界（pyl_land_recover 把临时表截到这里）
+    // ---- Root<Value> 地址锚：native/host 局部 Value 的自动搬迁根 ----
+    // 单线程 VM：侵入链 + 计数水位，无锁。每个地址锚 Root<Value> 把 &局部Value 挂进链；GC 根扫描
+    // 对该槽执行 gc_mark_value（搬迁就地写回）。落点按入口计数
+    // 水位批量摘除被抛弃帧的节点（pyl_addr_root_land），故节点必须是栈对象且不得跨其局部
+    // 变量的生命周期。地址锚根必须声明在受保护调用之前、并在其返回后仍存活。
+    // 链节点类型是 POD AddrRootNode（Root<Value> 内部持有，RAII 析构），调度循环用裸节点 +
+    // addr_root_attach/detach（无析构——铁律；正常出口显式摘链，展开出口由水位摘除）。
+    AddrRootNode *addr_roots;
+    uint32_t addr_root_n;
+    // P0-3 回退开关：1 = 恢复旧口径（≤40B 一律自动驻留）；0 = 只驻留标识符形短串。
+    uint8_t str_intern_all;
+    // 空元组单例：`()` / `pyl_new_tuple(vm, nullptr, 0)` / OP_NEWTUPLE 0 共用同一只读对象
+    // （CPython 同型）。old 出生（永不搬迁）：C 侧裸指针稳定，GC 根扫描挂根。
+    Tuple *empty_tuple;
+    // ================= 冷区（大数组置于尾部：避免把热字段挤出早期 cache line）=================
+    Value compile_roots[256];
+    uint32_t compile_roots_n;
+    InlineResume inl_pool[16];
+    Str *small_int_strs[8208];
+    uint32_t small_int_strs_hi; // 已用槽上界（-16..8191 缓存；GC 根扫描只扫 [0,hi)）
+    U32Str *small_cp_strs[128]; // 0..127 单码点 u32str 缓存（迭代/下标免分配；GC 根扫描只扫 [0,hi)）
+    uint32_t small_cp_strs_hi;
+    // ASCII 单字符常驻单例（0..127）：迭代/下标/字面量共用同一对象，身份永久稳定（GC 根，永不回收）。
+    // 与 small_cp_strs 同型；pyl_str_new 与 pyl_str_raw 两个创建入口都查此表，避免非规范副本。
+    Str *small_char_strs[128];
+    uint32_t small_char_strs_hi;
+    // str 码点位置侧表（_enable_side_table 显式启用；表本身与 offs 均经 alloc_fn）。
+    // 非 GC 根：条目在 Str 死亡时由 gc_note_dead 删除；vm_destroy 整体清空。
+    StrPosEnt *str_pos;    // 开放寻址表；nullptr=未分配
+    uint32_t str_pos_cap;  // 2 的幂；0=空
+    uint32_t str_pos_n;    // 活条目数
+    uint32_t str_pos_tomb; // 墓碑数
+    size_t str_pos_bytes;  // 所有活条目 offs 数组字节数（payload 记账/统计）
 };
 
 // IC 地址键校验：addr 最高位=键对象位于年轻代（比较 ic_young_epoch，minor 失效）；
 // 否则为老年代/非指针键（比较 ic_addr_epoch，仅 major 清扫复用地址时失效）。
-inline bool ic_addr_ok(const VM& vm, const ICSlot& ic) {
-  const uint16_t a = ic.addr;
-  return (a & 0x8000u) ? ((a & 0x7FFFu) == vm.ic_young_epoch)
-                       : (a == vm.ic_addr_epoch);
+inline bool ic_addr_ok(const VM &vm, const ICSlot &ic) {
+    const uint16_t a = ic.addr;
+    return (a & 0x8000u) ? ((a & 0x7FFFu) == vm.ic_young_epoch) : (a == vm.ic_addr_epoch);
 }
 
 // ---- 核心 API（对象构造 / 值语义） ----
 // native 函数/插件回调执行期禁止搬迁（计数泄漏只会更保守，安全）。
-VM*   vm_create(mm::AllocFn alloc_fn = nullptr, void* alloc_ud = nullptr);
-void  vm_destroy(VM* vm);
+VM *vm_create(mm::AllocFn alloc_fn = nullptr, void *alloc_ud = nullptr);
+void vm_destroy(VM *vm);
 // NotImplemented 判定：dunder 返回值是否为 NotImplemented 单例（prelude 未跑恒假）
-inline bool v_is_notimpl(VM& vm, Value v) { return v_is_ptr(vm.not_impl) && v == vm.not_impl; }
-void  vm_bootstrap(VM& vm);                    // 方法表 + 标准库 + prelude（runtime.cpp）
-void* gc_alloc(VM& vm, TypeTag tt, size_t size);        // 未根分配：产物必须写入栈槽/RootScope
-void* gc_alloc_tmp(VM& vm, TypeTag tt, size_t size);    // 同 gc_alloc；_tmp 仅表达“立即写回”意图
-void* gc_alloc_old(VM& vm, TypeTag tt, size_t size);    // 非移动老年代出生（长期裸指针缓存对象）
+inline bool v_is_notimpl(VM &vm, Value v) { return v_is_ptr(vm.not_impl) && v == vm.not_impl; }
+void vm_bootstrap(VM &vm);                           // 方法表 + 标准库 + prelude（runtime.cpp）
+void *gc_alloc(VM &vm, TypeTag tt, size_t size);     // 未根分配：产物必须写入栈槽/RootScope
+void *gc_alloc_tmp(VM &vm, TypeTag tt, size_t size); // 同 gc_alloc；_tmp 仅表达“立即写回”意图
+void *gc_alloc_old(VM &vm, TypeTag tt, size_t size); // 非移动老年代出生（长期裸指针缓存对象）
 // Heap 生命周期（vm_create/vm_destroy 调用）。
-void gc_heap_create(VM& vm, size_t immix_chunk_bytes);
-void gc_heap_destroy(VM& vm);
+void gc_heap_create(VM &vm, size_t immix_chunk_bytes);
+void gc_heap_destroy(VM &vm);
 // ---- ABI v8 句柄（src/runtime/handles.cpp） ----
 // 临时句柄：从 v 造一个当前 native/插件帧拥有的句柄；立即数原样返回。
-pyl_value abi_handle_temp(VM& vm, Value v);
+pyl_value abi_handle_temp(VM &vm, Value v);
 // 持久句柄：跨调用存活，需 abi_handle_release；v 为对象时分配，否则原样返回。
-pyl_value abi_handle_perm(VM& vm, Value v);
-pyl_value abi_handle_retain(VM& vm, pyl_value h);
+pyl_value abi_handle_perm(VM &vm, Value v);
+pyl_value abi_handle_retain(VM &vm, pyl_value h);
 // 解码：句柄校验代际/范围；立即数原样返回；陈旧句柄抛 RuntimeError。
-Value     abi_handle_get(VM& vm, pyl_value h);
+Value abi_handle_get(VM &vm, pyl_value h);
 // 把槽里的临时句柄升级为持久句柄（立即数原样返回；已持久句柄校验后 refs++，返回 0）；
 // 返回 1 表示发生升级。两种情形都要为该槽配对一次 abi_handle_release。
-int       abi_handle_retain_slot(VM& vm, pyl_value* slot);
-void      abi_handle_release(VM& vm, pyl_value h);
-int       abi_handle_same(VM& vm, pyl_value a, pyl_value b);
-uint64_t  abi_handle_identity(VM& vm, pyl_value h);
+int abi_handle_retain_slot(VM &vm, pyl_value *slot);
+void abi_handle_release(VM &vm, pyl_value h);
+int abi_handle_same(VM &vm, pyl_value a, pyl_value b);
+uint64_t abi_handle_identity(VM &vm, pyl_value h);
 // 入口帧：返回当前临时表水位；释放到该水位（含代际推进）。
-uint32_t  abi_frame_mark(VM& vm);
-void      abi_frame_release(VM& vm, uint32_t mark);
-void      abi_handles_destroy(VM& vm);
-void      gc_mark_abi_handles(VM& vm);
-void  gc_barrier_slow(VM& vm, GCObject* holder, GCObject* child);  // 写屏障慢路径
-void  gc_barrier_value(VM& vm, Value v);  // v5 插件 barrier：值写入 self 后调用
+uint32_t abi_frame_mark(VM &vm);
+void abi_frame_release(VM &vm, uint32_t mark);
+void abi_handles_destroy(VM &vm);
+void gc_mark_abi_handles(VM &vm);
+void gc_barrier_slow(VM &vm, GCObject *holder, GCObject *child); // 写屏障慢路径
+void gc_barrier_value(VM &vm, Value v);                          // v5 插件 barrier：值写入 self 后调用
 // 实例构造点：类 MRO 含 __del__ 时置 FINALIZABLE（Heap 终结器扫描用）。
-void  gc_note_instance_finalizable(VM& vm, GCObject* o);
+void gc_note_instance_finalizable(VM &vm, GCObject *o);
 // GCS_SWEEP 期间 pyl_str_new 从 strtab 命中垂死驻留串：原地标黑（本轮豁免清扫）。
 // 清扫只按 mark_epoch 着色判死，不复活就会被本轮释放——返回给脚本的指针立即悬垂。
-void  gc_revive_interned_str(VM& vm, Str* s);
+void gc_revive_interned_str(VM &vm, Str *s);
 // 惰性稳定身份号（id()/默认 hash/identity）：首次调用分配，单调唯一、跨搬迁不变。
 // 对象释放时侧表项删除（新对象不会继承旧 uid）；无 GC 点/不重入，表扩容失败抛 MemoryError。
-uint64_t gc_obj_uid(VM& vm, GCObject* o);
+uint64_t gc_obj_uid(VM &vm, GCObject *o);
 // 只读身份查询（不分配/不重入）：回滚析构等 unwind 路径专用。未登记返回 0。
-uint64_t gc_obj_uid_peek(VM& vm, GCObject* o);
+uint64_t gc_obj_uid_peek(VM &vm, GCObject *o);
 // 对象是否在 young（Immix）。
-bool gc_immix_owns(VM& vm, const void* p);
-inline bool gc_is_young_object(VM& vm, GCObject* o) {
-  return vm.gc.heap && vm.gc.heap->is_young(o);
+bool gc_immix_owns(VM &vm, const void *p);
+inline bool gc_is_young_object(VM &vm, GCObject *o) { return vm.gc.heap && vm.gc.heap->is_young(o); }
+inline void gc_barrier(VM &vm, GCObject *holder, Value v) { // 容器写入屏障（内联快判）
+    if (!v_is_ptr(v) || !holder || !vm.gc.heap)
+        return;
+    GCObject *child = v_ptr(v);
+    if (!child)
+        return;
+    const bool marking = vm.gc.heap->major_marking();
+    if (!marking && (!(holder->marked & mm::OBJ_OLD) || (child->marked & mm::OBJ_OLD)))
+        return;
+    if (!marking && (holder->marked & mm::OBJ_REMEMBERED) && !(holder->flags & mm::OBJ_FLAG_DIRTY_TRACKED))
+        return;
+    vm.gc.heap->write_barrier_value(holder, v);
 }
-inline void gc_barrier(VM& vm, GCObject* holder, Value v) {        // 容器写入屏障（内联快判）
-  if (!v_is_ptr(v) || !holder || !vm.gc.heap) return;
-  GCObject* child = v_ptr(v);
-  if (!child) return;
-  const bool marking = vm.gc.heap->major_marking();
-  if (!marking && (!(holder->marked & mm::OBJ_OLD) || (child->marked & mm::OBJ_OLD))) return;
-  if (!marking && (holder->marked & mm::OBJ_REMEMBERED) && !(holder->flags & mm::OBJ_FLAG_DIRTY_TRACKED)) return;
-  vm.gc.heap->write_barrier_value(holder, v);
-}
-inline void gc_barrier_chunk(VM& vm, GCObject* holder, uint32_t chunk, Value v) {
-  if (!v_is_ptr(v) || !holder || !vm.gc.heap) return;
-  GCObject* child = v_ptr(v);
-  if (!child) return;
-  const bool marking = vm.gc.heap->major_marking();
-  if (!marking && (!(holder->marked & mm::OBJ_OLD) || (child->marked & mm::OBJ_OLD))) return;
-  if (!marking && (holder->marked & mm::OBJ_REMEMBERED) && !(holder->flags & mm::OBJ_FLAG_DIRTY_TRACKED)) return;
-  vm.gc.heap->write_barrier_dirty_chunk(holder, chunk, v);
+inline void gc_barrier_chunk(VM &vm, GCObject *holder, uint32_t chunk, Value v) {
+    if (!v_is_ptr(v) || !holder || !vm.gc.heap)
+        return;
+    GCObject *child = v_ptr(v);
+    if (!child)
+        return;
+    const bool marking = vm.gc.heap->major_marking();
+    if (!marking && (!(holder->marked & mm::OBJ_OLD) || (child->marked & mm::OBJ_OLD)))
+        return;
+    if (!marking && (holder->marked & mm::OBJ_REMEMBERED) && !(holder->flags & mm::OBJ_FLAG_DIRTY_TRACKED))
+        return;
+    vm.gc.heap->write_barrier_dirty_chunk(holder, chunk, v);
 }
 // 整容器结构变更（重排/移位/批量复制）后调用：大容器全块标脏并记入记忆集。
-inline void gc_barrier_holder(VM& vm, GCObject* holder) {
-  if (!holder || !vm.gc.heap) return;
-  if (!(holder->marked & mm::OBJ_OLD) && !vm.gc.heap->major_marking()) return;
-  vm.gc.heap->write_barrier_holder(holder);
+inline void gc_barrier_holder(VM &vm, GCObject *holder) {
+    if (!holder || !vm.gc.heap)
+        return;
+    if (!(holder->marked & mm::OBJ_OLD) && !vm.gc.heap->major_marking())
+        return;
+    vm.gc.heap->write_barrier_holder(holder);
 }
 // payload 字节记账（P0-2）：分配/释放点成对调用；释放按已知块大小扣减，负值夹到 0（防漂移下溢）。
-inline void gc_payload_add(VM& vm, size_t n) {
-  GC& g = vm.gc;
-  g.payload_bytes += n;
-  if (g.payload_bytes > g.payload_peak) g.payload_peak = g.payload_bytes;
-  if (g.heap) g.heap->note_allocation(n);
+inline void gc_payload_add(VM &vm, size_t n) {
+    GC &g = vm.gc;
+    g.payload_bytes += n;
+    if (g.payload_bytes > g.payload_peak)
+        g.payload_peak = g.payload_bytes;
+    if (g.heap)
+        g.heap->note_allocation(n);
 }
-inline void gc_payload_sub(VM& vm, size_t n) {
-  GC& g = vm.gc;
-  g.payload_bytes = (n <= g.payload_bytes) ? g.payload_bytes - n : 0;
+inline void gc_payload_sub(VM &vm, size_t n) {
+    GC &g = vm.gc;
+    g.payload_bytes = (n <= g.payload_bytes) ? g.payload_bytes - n : 0;
 }
 // 内部回收检查：只允许 gc_safepoint / pyl_gc_poll 调用（tools/safepoint_check.py 执法）。
-void  gc_check(VM& vm);
+void gc_check(VM &vm);
 // safepoint 到期快判（内联热路径）：阈值/触发条件由 GC 侧（gc_update_thresholds）维护。
 // 只有"确实可能需要回收"时才跨 TU 调用 gc_check；冻结/关键区直接跳过（恢复后下个 safepoint 补）。
-inline bool gc_due(VM& vm) {
-  GC& g = vm.gc;
-  // Ctrl+C 必须能打断紧循环/GC 冻结区：中断标志优先于 freeze/user_pause 门控。
-  if (g.heap ? g.heap->peek_interrupt() : mm::InterruptSource::peek()) return true;
-  if (g.freeze || g.user_pause || !g.heap) return false;
-  mm::Heap& h = *g.heap;
-  if (g.stress || g.oom_pending) return true;
-  if (h.major_active()) {
-    if (h.step_debt() >= 65536u || (++g.major_poll_tick & 63u) == 0) return true;
-    const size_t yu_m = h.young_used();
-    if (yu_m > g.minor_threshold || (g.young_trigger && yu_m >= g.young_trigger)) return true;
+inline bool gc_due(VM &vm) {
+    GC &g = vm.gc;
+    // Ctrl+C 必须能打断紧循环/GC 冻结区：中断标志优先于 freeze/user_pause 门控。
+    if (g.heap ? g.heap->peek_interrupt() : mm::InterruptSource::peek())
+        return true;
+    if (g.freeze || g.user_pause || !g.heap)
+        return false;
+    mm::Heap &h = *g.heap;
+    if (g.stress || g.oom_pending)
+        return true;
+    if (h.major_active()) {
+        if (h.step_debt() >= 65536u || (++g.major_poll_tick & 63u) == 0)
+            return true;
+        const size_t yu_m = h.young_used();
+        if (yu_m > g.minor_threshold || (g.young_trigger && yu_m >= g.young_trigger))
+            return true;
+        return false;
+    }
+    const size_t yu = h.young_used();
+    if (yu > g.minor_threshold)
+        return true;
+    if (g.young_trigger && yu >= g.young_trigger)
+        return true;
+    if (g.payload_bytes > g.payload_trigger)
+        return true;
+    const size_t old_real = h.old_bytes();
+    if (g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes)
+        return true;
+    if (h.can_drain_finalizers() || (vm.weak_pending_n && vm.gc.weak_drain_depth < 32))
+        return true;
+    if (g.major_min_minors && g.minor_since_major >= g.major_min_minors && (yu + old_real) >= g.major_min_bytes)
+        return true;
+    // major 增长快判：与 gc_check() 共享预计算阈值 major_trigger_bytes（只读，不在此处改写状态）。
+    if (g.major_trigger_bytes) {
+        const size_t cur = yu + old_real + g.payload_bytes;
+        if (cur >= g.major_trigger_bytes)
+            return true;
+    }
     return false;
-  }
-  const size_t yu = h.young_used();
-  if (yu > g.minor_threshold) return true;
-  if (g.young_trigger && yu >= g.young_trigger) return true;
-  if (g.payload_bytes > g.payload_trigger) return true;
-  const size_t old_real = h.old_bytes();
-  if (g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes)
-    return true;
-  if (h.can_drain_finalizers() ||
-      (vm.weak_pending_n && vm.gc.weak_drain_depth < 32)) return true;
-  if (g.major_min_minors && g.minor_since_major >= g.major_min_minors &&
-      (yu + old_real) >= g.major_min_bytes)
-    return true;
-  // major 增长快判：与 gc_check() 共享预计算阈值 major_trigger_bytes（只读，不在此处改写状态）。
-  if (g.major_trigger_bytes) {
-    const size_t cur = yu + old_real + g.payload_bytes;
-    if (cur >= g.major_trigger_bytes) return true;
-  }
-  return false;
 }
 // 显式 safepoint：解释器重入/分配 handler 尾部（gc_safepoint_blocked）、回边 poll、
 // 解释器重入/分配 handler 尾部与 native 长循环共用的唯一 GC 入口。
-inline void gc_safepoint(VM& vm) { if (gc_due(vm)) gc_check(vm); }
+inline void gc_safepoint(VM &vm) {
+    if (gc_due(vm))
+        gc_check(vm);
+}
 // 阈值重算（配置变更/总字节变化后调用；只读热路径不调用）。
-void  gc_update_thresholds(VM& vm);
+void gc_update_thresholds(VM &vm);
 // native/宿主长循环轮询：每 N 次迭代调用一次；语义等同 gc_safepoint。
-void  pyl_gc_poll(VM& vm);
-void  gc_full(VM& vm);                         // 完整 STW 回收（显式 gc.collect 仍可直接调用）
-void  gc_minor(VM& vm);
+void pyl_gc_poll(VM &vm);
+void gc_full(VM &vm); // 完整 STW 回收（显式 gc.collect 仍可直接调用）
+void gc_minor(VM &vm);
 // ---- GC 配置（软设置：请求值；生效值由运行时安全判定决定） ----
-bool     pyl_gc_set_young(VM& vm, size_t bytes);   // false=硬禁用或预分配失败
-size_t   pyl_gc_get_young(const VM& vm);
-void     pyl_gc_set_young_fill(VM& vm, uint32_t pct);
-void     pyl_gc_set_minor_pct(VM& vm, uint32_t pct);
-void     pyl_gc_set_stepmul_pct(VM& vm, uint32_t pct);
-void     pyl_gc_set_old_limit(VM& vm, size_t bytes);
-void     pyl_gc_set_major_policy(VM& vm, uint32_t growth_pct, uint32_t min_minors, size_t min_bytes);
-void     pyl_gc_get_major_policy(const VM& vm, uint32_t* growth_pct, uint32_t* min_minors, size_t* min_bytes);
-void     pyl_gc_set_young_auto(VM& vm, bool on);
+bool pyl_gc_set_young(VM &vm, size_t bytes); // false=硬禁用或预分配失败
+size_t pyl_gc_get_young(const VM &vm);
+void pyl_gc_set_young_fill(VM &vm, uint32_t pct);
+void pyl_gc_set_minor_pct(VM &vm, uint32_t pct);
+void pyl_gc_set_stepmul_pct(VM &vm, uint32_t pct);
+void pyl_gc_set_old_limit(VM &vm, size_t bytes);
+void pyl_gc_set_major_policy(VM &vm, uint32_t growth_pct, uint32_t min_minors, size_t min_bytes);
+void pyl_gc_get_major_policy(const VM &vm, uint32_t *growth_pct, uint32_t *min_minors, size_t *min_bytes);
+void pyl_gc_set_young_auto(VM &vm, bool on);
 // APICHECK：值地址有效性（死 Immix 地址 / poison / tt 越界）。release 编译为空。
 #ifdef PYLUA_APICHECK
-void gc_apicheck_value(VM& vm, Value v, const char* where, const void* slot = nullptr);
-void gc_apicheck_note_caller(const void* p);  // 诊断：记录 API 入口的调用点返回地址（abort 时回显）
+void gc_apicheck_value(VM &vm, Value v, const char *where, const void *slot = nullptr);
+void gc_apicheck_note_caller(const void *p); // 诊断：记录 API 入口的调用点返回地址（abort 时回显）
 #define PYL_APICHECK_VALUE(vm_, v_, where_) gc_apicheck_value((vm_), (v_), (where_))
 #else
 #define PYL_APICHECK_VALUE(vm_, v_, where_) ((void)0)
 #endif
-void  gc_free_payload(VM& vm, GCObject* o);    // 释放子结构
-void  gc_free_all(VM& vm);                     // 全清（vm_destroy；内联第三循环已并入）
-void  gc_pool_destroy(VM& vm);                 // vm_destroy：归还全部 size-class slab（先 gc_free_all）
+void gc_free_payload(VM &vm, GCObject *o); // 释放子结构
+void gc_free_all(VM &vm);                  // 全清（vm_destroy；内联第三循环已并入）
+void gc_pool_destroy(VM &vm);              // vm_destroy：归还全部 size-class slab（先 gc_free_all）
 // payload 裸块分配（P1-5）：size<=GC_POOL_MAX 走 size-class 池，否则回退 alloc_fn；
 // checked 版失败置 oom_pending 并抛 MemoryError。grow 在池内用"新块+拷贝+归还旧块"，
 // 非池块保持 realloc 语义（自定义分配器/大块的观察面与计数不变）。
-void* gc_block_alloc(VM& vm, size_t size);
-void  gc_block_free(VM& vm, void* p, size_t size);
-void* gc_block_grow(VM& vm, void* p, size_t oldsz, size_t newsz);
-void* gc_block_alloc_checked(VM& vm, size_t size);
-void* gc_block_grow_checked(VM& vm, void* p, size_t oldsz, size_t newsz);
-void  gc_pool_sweep(VM& vm);                   // major 收尾：归还全部空 slab（nlive==0）
+void *gc_block_alloc(VM &vm, size_t size);
+void gc_block_free(VM &vm, void *p, size_t size);
+void *gc_block_grow(VM &vm, void *p, size_t oldsz, size_t newsz);
+void *gc_block_alloc_checked(VM &vm, size_t size);
+void *gc_block_grow_checked(VM &vm, void *p, size_t oldsz, size_t newsz);
+void gc_pool_sweep(VM &vm); // major 收尾：归还全部空 slab（nlive==0）
 // weakref：弱槽清除与回调 drain——弱槽由 Heap process_weak_slots 统一清空，
 // 回调队列由 gc.cpp gc_drain_weak_callbacks 在安全点/收尾排出。
-void  gc_drain_weak_callbacks(VM& vm);         // gc_check/gc_full 入口：cb(referent)（freeze 守卫）
-void  gc_track_coroutine(VM& vm, GCObject* co);
+void gc_drain_weak_callbacks(VM &vm); // gc_check/gc_full 入口：cb(referent)（freeze 守卫）
+void gc_track_coroutine(VM &vm, GCObject *co);
 // cProfile 采样器：gc_check 安全点采样顶帧 proto 名直方图
-void  prof_sample(VM& vm);                     // gc_check 入口调用（enabled 时轻量）
-void  prof_destroy(VM& vm);                    // vm_destroy：释放 prof 状态
+void prof_sample(VM &vm);  // gc_check 入口调用（enabled 时轻量）
+void prof_destroy(VM &vm); // vm_destroy：释放 prof 状态
 // TypeTag 注册表：traverse/free_payload 按类型注册表分派——每个TypeTag 必须显式注册（标量/无资源类型注册共享 no-op）
-typedef void (*GcTraverseFn)(mm::Heap&, GCObject*, mm::SlotVisitor&);  // 遍历子引用（槽经 visitor 暴露/搬迁写回）
-typedef void (*GcFreeFn)(VM&, GCObject*);      // 释放裸资源（经 gc_pf_free；契约同 free_payload 碑）
-void  gc_register_type(TypeTag tt, const char* name, GcTraverseFn trav, GcFreeFn fre);
+typedef void (*GcTraverseFn)(mm::Heap &, GCObject *, mm::SlotVisitor &); // 遍历子引用（槽经 visitor 暴露/搬迁写回）
+typedef void (*GcFreeFn)(VM &, GCObject *); // 释放裸资源（经 gc_pf_free；契约同 free_payload 碑）
+void gc_register_type(TypeTag tt, const char *name, GcTraverseFn trav, GcFreeFn fre);
 // 注册表进程级一次性初始化：vm_create 在首次 gc_alloc 之前调用（此后分配热路径免逐次守卫检查）。
-void  gc_registry_init();
+void gc_registry_init();
 
-Str*  pyl_str_new(VM& vm, const char* p, uint32_t n, bool intern = false);
-Str*  pyl_str_raw(VM& vm, const char* p, uint32_t n);  // 运行期临时串：不驻留
-void  strtab_remove(VM& vm, Str* s);          // GC sweep 时摘除驻留串
-inline Str* pyl_str_c(VM& vm, const char* s) { return pyl_str_new(vm, s, (uint32_t)strlen(s), true); }
-const char* pyl_rid_name(Rid rid);  // Rid→字面名（string.cpp 名表；B1 驻留缓存用）
-inline Str* pyl_rstr(VM& vm, Rid rid) {
-  Str* s = vm.reserved[rid];
-  if (!s) {
-    s = pyl_str_c(vm, pyl_rid_name(rid));
-    vm.reserved[rid] = s;
-  }
-  return s;
+Str *pyl_str_new(VM &vm, const char *p, uint32_t n, bool intern = false);
+Str *pyl_str_raw(VM &vm, const char *p, uint32_t n); // 运行期临时串：不驻留
+void strtab_remove(VM &vm, Str *s);                  // GC sweep 时摘除驻留串
+inline Str *pyl_str_c(VM &vm, const char *s) { return pyl_str_new(vm, s, (uint32_t)strlen(s), true); }
+const char *pyl_rid_name(Rid rid); // Rid→字面名（string.cpp 名表；B1 驻留缓存用）
+inline Str *pyl_rstr(VM &vm, Rid rid) {
+    Str *s = vm.reserved[rid];
+    if (!s) {
+        s = pyl_str_c(vm, pyl_rid_name(rid));
+        vm.reserved[rid] = s;
+    }
+    return s;
 }
-Str*  pyl_str_fmt(VM& vm, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+Str *pyl_str_fmt(VM &vm, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 // 码点下标→字节偏移（无侧表回退路径；码点计数统一走 pyl_str_cplen_vm）。
-uint32_t pyl_str_cp_to_byte(Str* s, uint32_t cps);
+uint32_t pyl_str_cp_to_byte(Str *s, uint32_t cps);
 // str 码点位置侧表（_enable_side_table 显式 opt-in；非 ASCII 且 len >= 64 才建表）
 constexpr uint32_t STR_POS_MIN_BYTES = 64;
-bool   pyl_str_pos_enable(VM& vm, Str* s);       // 幂等；失败抛 MemoryError 不置位
-void   pyl_str_pos_erase(VM& vm, Str* s);        // 死亡删除；不分配、不抛错
-void   pyl_str_pos_clear(VM& vm);                // vm_destroy 整体清空
-const uint32_t* pyl_str_pos_offsets(VM& vm, Str* s);  // 未启用/未找到返回 nullptr
-uint32_t pyl_str_cplen_vm(VM& vm, Str* s);       // 热路径码点计数（启用走侧表，否则慢路径）
-uint32_t pyl_str_cp_to_byte_vm(VM& vm, Str* s, uint32_t cps);  // 码点→字节偏移：启用侧表 O(1)，否则回退
-void   pyl_str_pos_check(VM& vm);                // APICHECK 不变式校验（release 空操作）
+bool pyl_str_pos_enable(VM &vm, Str *s);                      // 幂等；失败抛 MemoryError 不置位
+void pyl_str_pos_erase(VM &vm, Str *s);                       // 死亡删除；不分配、不抛错
+void pyl_str_pos_clear(VM &vm);                               // vm_destroy 整体清空
+const uint32_t *pyl_str_pos_offsets(VM &vm, Str *s);          // 未启用/未找到返回 nullptr
+uint32_t pyl_str_cplen_vm(VM &vm, Str *s);                    // 热路径码点计数（启用走侧表，否则慢路径）
+uint32_t pyl_str_cp_to_byte_vm(VM &vm, Str *s, uint32_t cps); // 码点→字节偏移：启用侧表 O(1)，否则回退
+void pyl_str_pos_check(VM &vm);                               // APICHECK 不变式校验（release 空操作）
 // ---------------- u32str ----
 // UTF-32 码点串：与 str 文本等价（同文本 == / hash 一致），str(u)·u32str(s) 互转
 inline bool v_is_u32str(Value v) { return v_is_ptr(v) && v_ptr(v)->tt == T_U32STR; }
-U32Str* pyl_new_u32str(VM& vm, const uint32_t* cps, uint32_t n);       // 码点数组 → u32str（n=0 时 cps 可空）
-// 两段式构造（方法体"先定长分配后填充"用；两步之间不得有分配/重入点——分配即无根对象，len/hash 先清零：半建窗内任何读取见空串）。
-U32Str* pyl_u32str_alloc(VM& vm, uint64_t n);                          // 分配（data 未填）
-void    pyl_u32str_finalize(U32Str* u, uint32_t n);                    // 收尾：len=n + hash（UTF-8 字节 FNV）
-U32Str* pyl_u32str_from_str(VM& vm, Str* s);                            // str → u32str（容错解码，同 len(s)/s[i] 口径）
-Str*    pyl_u32str_to_str(VM& vm, U32Str* u);                           // u32str → str（新建非驻留 Str；hash 同值）
-U32Str* pyl_u32str_char(VM& vm, uint32_t cp);                           // 单码点 u32str（0..127 走 VM 缓存）
-uint32_t u32str_utf8_byte_len(U32Str* u);                               // UTF-8 字节数（现算，不缓存）
-bool    pyl_codec_is_utf8(const Str* enc);                              // codec：编码名归一后是否 UTF-8
-U32Str* pyl_u32str_concat(VM& vm, U32Str* a, U32Str* b);                // u + u
-U32Str* pyl_u32str_concat_mix(VM& vm, Value a, Value b);                // u + s / s + u（提升）
-U32Str* pyl_u32str_repeat(VM& vm, U32Str* u, int64_t n);                // u * n（n ≤ 0 → 空）
-U32Str* pyl_u32str_slice(VM& vm, U32Str* u, int64_t lo, int64_t hi, int64_t st);  // u[lo:hi:st]（已钳位边界）
-bool    u32str_eq_str(VM& vm, U32Str* u, Str* s);                       // 文本等价（零分配：str 侧流式解码）
-int     u32str_cmp(U32Str* a, U32Str* b);                               // 码点序：-1/0/1
-int     u32str_cmp_str(U32Str* u, Str* s);                              // 码点序：-1/0/1
-bool    u32str_contains(U32Str* hay, const uint32_t* ne, uint32_t nn);  // 子串（针 = 码点数组）
-bool    u32str_contains_strneedle(VM& vm, U32Str* hay, Str* ne);        // "s" in u
-bool    u32str_in_str(Str* hay, U32Str* ne);                            // u in "s"（零分配）
+U32Str *pyl_new_u32str(VM &vm, const uint32_t *cps, uint32_t n); // 码点数组 → u32str（n=0 时 cps 可空）
+// 两段式构造（方法体"先定长分配后填充"用；两步之间不得有分配/重入点——分配即无根对象，len/hash
+// 先清零：半建窗内任何读取见空串）。
+U32Str *pyl_u32str_alloc(VM &vm, uint64_t n);            // 分配（data 未填）
+void pyl_u32str_finalize(U32Str *u, uint32_t n);         // 收尾：len=n + hash（UTF-8 字节 FNV）
+U32Str *pyl_u32str_from_str(VM &vm, Str *s);             // str → u32str（容错解码，同 len(s)/s[i] 口径）
+Str *pyl_u32str_to_str(VM &vm, U32Str *u);               // u32str → str（新建非驻留 Str；hash 同值）
+U32Str *pyl_u32str_char(VM &vm, uint32_t cp);            // 单码点 u32str（0..127 走 VM 缓存）
+uint32_t u32str_utf8_byte_len(U32Str *u);                // UTF-8 字节数（现算，不缓存）
+bool pyl_codec_is_utf8(const Str *enc);                  // codec：编码名归一后是否 UTF-8
+U32Str *pyl_u32str_concat(VM &vm, U32Str *a, U32Str *b); // u + u
+U32Str *pyl_u32str_concat_mix(VM &vm, Value a, Value b); // u + s / s + u（提升）
+U32Str *pyl_u32str_repeat(VM &vm, U32Str *u, int64_t n); // u * n（n ≤ 0 → 空）
+U32Str *pyl_u32str_slice(VM &vm, U32Str *u, int64_t lo, int64_t hi, int64_t st); // u[lo:hi:st]（已钳位边界）
+bool u32str_eq_str(VM &vm, U32Str *u, Str *s);                                   // 文本等价（零分配：str 侧流式解码）
+int u32str_cmp(U32Str *a, U32Str *b);                                            // 码点序：-1/0/1
+int u32str_cmp_str(U32Str *u, Str *s);                                           // 码点序：-1/0/1
+bool u32str_contains(U32Str *hay, const uint32_t *ne, uint32_t nn);              // 子串（针 = 码点数组）
+bool u32str_contains_strneedle(VM &vm, U32Str *hay, Str *ne);                    // "s" in u
+bool u32str_in_str(Str *hay, U32Str *ne);                                        // u in "s"（零分配）
 // str → 码点数组解码（容错，同 from_str 口径；cap 为槽位数，返回写入个数，不越界）
-uint32_t u32_decode_str(Str* s, uint32_t* out, uint32_t cap);
-constexpr uint32_t U32_STACK_CPS = 64;  // 文本实参归一的栈缓冲容量（码点）：超长 str 实参落临时对象
-Value   u32str_ctor(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);   // u32str(...) 构造承接
-void    rt_register_u32str_methods(VM& vm);                             // 方法表（runtime/u32str_methods.cpp）
-void    reg_method(VM& vm, PrimKind k, const char* name, NativeFn fn);  // 方法表登记（methods.cpp）
+uint32_t u32_decode_str(Str *s, uint32_t *out, uint32_t cap);
+constexpr uint32_t U32_STACK_CPS = 64; // 文本实参归一的栈缓冲容量（码点）：超长 str 实参落临时对象
+Value u32str_ctor(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw); // u32str(...) 构造承接
+void rt_register_u32str_methods(VM &vm);                                   // 方法表（runtime/u32str_methods.cpp）
+void reg_method(VM &vm, PrimKind k, const char *name, NativeFn fn);        // 方法表登记（methods.cpp）
 // 建.Native 并登记进任意 Dict（builtins/模块 globals/类字典…）
-Native* pyl_reg_native(VM& vm, Handle<Dict> target, const char* name, NativeFn fn, void* user = nullptr);
+Native *pyl_reg_native(VM &vm, Handle<Dict> target, const char *name, NativeFn fn, void *user = nullptr);
 // 抛模块级异常类实例：类从 vm.modules[mod].globals[cls] 取，调用 cls(msg) 后 pyl_throw
-[[noreturn]] void pyl_throw_module_exc(VM& vm, const char* mod, const char* cls,
-                                       const char* fallback_fmt, const char* msg,
-                                       const char* exc_msg = nullptr);
+[[noreturn]] void pyl_throw_module_exc(VM &vm, const char *mod, const char *cls, const char *fallback_fmt,
+                                       const char *msg, const char *exc_msg = nullptr);
 // str.format 核心（methods.cpp；u32str.format 经 to_str 复用同一语法）
-Str*    str_format_impl(VM& vm, Str* fmt, uint32_t args_base, int nargs, Handle<Dict> kw);
+Str *str_format_impl(VM &vm, Str *fmt, uint32_t args_base, int nargs, Handle<Dict> kw);
 // find 族 start/end 取参 + 切片钳位（n = 主单位长度）
-void    find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,
-                         const char* who, int64_t* st, int64_t* en);
-int64_t arg_maxsplit(VM& vm, uint32_t args_base, int nargs, int which);
+void find_window_args(VM &vm, uint32_t args_base, int nargs, int64_t n, const char *who, int64_t *st, int64_t *en);
+int64_t arg_maxsplit(VM &vm, uint32_t args_base, int nargs, int which);
 // encode/decode 公共取参：encoding/errors 位置 + kw 双通道（methods.cpp；str/u32str/bytes 共用）
-void    codec_args(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
-                   Str* self_name, Value* enc, Value* errs);
-inline uint32_t str_hash(const char* p, uint32_t n) {
-  uint64_t h = 1469598103934665603ull;
-  for (uint32_t i = 0; i < n; i++) { h ^= (uint8_t)p[i]; h *= 1099511628211ull; }
-  return (uint32_t)(h ^ (h >> 32));
+void codec_args(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, Str *self_name, Value *enc, Value *errs);
+inline uint32_t str_hash(const char *p, uint32_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t i = 0; i < n; i++) {
+        h ^= (uint8_t)p[i];
+        h *= 1099511628211ull;
+    }
+    return (uint32_t)(h ^ (h >> 32));
 }
 // 惰性哈希取值：flag 未置则现算并置。
-inline uint32_t str_hash_lazy(Str* s) {
-  if (!(s->h.marked & GC_HASH_OK)) {
-    s->hash = str_hash(s->data, s->len);
-    s->h.marked |= GC_HASH_OK;
-  }
-  return s->hash;
+inline uint32_t str_hash_lazy(Str *s) {
+    if (!(s->h.marked & GC_HASH_OK)) {
+        s->hash = str_hash(s->data, s->len);
+        s->h.marked |= GC_HASH_OK;
+    }
+    return s->hash;
 }
-inline uint32_t bytes_hash_lazy(Bytes* b) {
-  if (!(b->h.marked & GC_HASH_OK)) {
-    b->hash = str_hash(b->data, b->len);
-    b->h.marked |= GC_HASH_OK;
-  }
-  return b->hash;
+inline uint32_t bytes_hash_lazy(Bytes *b) {
+    if (!(b->h.marked & GC_HASH_OK)) {
+        b->hash = str_hash(b->data, b->len);
+        b->h.marked |= GC_HASH_OK;
+    }
+    return b->hash;
 }
-inline bool str_eq(Str* a, Str* b) {
-  if (a == b) return true;
-  if (a->len != b->len) return false;
-  return memcmp(a->data, b->data, a->len) == 0;
+inline bool str_eq(Str *a, Str *b) {
+    if (a == b)
+        return true;
+    if (a->len != b->len)
+        return false;
+    return memcmp(a->data, b->data, a->len) == 0;
 }
 
-Value pyl_int(VM& vm, int64_t i);              // int48 快路径，溢出走堆 Int64
-Value pyl_float(VM& vm, double d);
-bool  v_as_int64(VM& vm, Value v, int64_t* out);   // int48 / bool / Int64对象（BigInt 恒 false）
-double v_as_double(VM& vm, Value v);           // 数值统一转 double（BigInt 超界抛 OverflowError）
-bool    v_as_double_chk(VM& vm, Value v, double* out);  // 受检版：非数值返回 false（不静默给 0.0）
-bool  v_is_int_kind(VM& vm, Value v);          // int48/bool/Int64
+Value pyl_int(VM &vm, int64_t i); // int48 快路径，溢出走堆 Int64
+Value pyl_float(VM &vm, double d);
+bool v_as_int64(VM &vm, Value v, int64_t *out);     // int48 / bool / Int64对象（BigInt 恒 false）
+double v_as_double(VM &vm, Value v);                // 数值统一转 double（BigInt 超界抛 OverflowError）
+bool v_as_double_chk(VM &vm, Value v, double *out); // 受检版：非数值返回 false（不静默给 0.0）
+bool v_is_int_kind(VM &vm, Value v);                // int48/bool/Int64
 
 // ---------------- 任意精度整数 ----
-inline bool v_is_bigint(Value v) {
-  return v_is_ptr(v) && ((BigInt*)v_ptr(v))->h.tt == T_BIGINT;
-}
-BigInt* bi_of_value(VM& vm, Value v);          // int48/Int64/BigInt → BigInt（借用指针）
-BigInt* bi_from_i64(VM& vm, int64_t v);        // |v| 可超 i64 界（如 INT64_MIN 取幅度）
-BigInt* bi_from_u64(VM& vm, uint64_t v);       // u64 正域（>INT64_MAX 唯一通道；new_int_u64 槽内供）
-bool    bi_as_u64(BigInt* b, uint64_t* out);   // u64 正域读回（as_int_u64 槽内供；负/超域 false）
-BigInt* bi_from_dec(VM& vm, const char* s, uint32_t n, bool* ok);   // 十进制（含 ± 与 _）
-BigInt* bi_from_base(VM& vm, int base, const char* digits, uint32_t n);  // 2/8/10/16 无符号数字串
-BigInt* bi_from_int_literal(VM& vm, const char* s, uint32_t n, int base, bool* ok);  // int(str, base) 全串校验
-Str*    bi_to_str(VM& vm, BigInt* b);
-double  bi_to_double(VM& vm, BigInt* b);       // |v|≥1.8e308 抛 OverflowError
-Value   bi_canonical(VM& vm, BigInt* b);       // fits i64 → pyl_int；否则 BigInt 值
-Value   big_arith(VM& vm, Op op, BigInt* a, BigInt* b);  // + - * / // % **（Python 语义）
-Value   big_pow_i(VM& vm, int64_t base, int64_t exp);    // 整幂（exp ≥ 0）
-Value   big_shift(VM& vm, BigInt* a, int64_t n, bool left);  // a<<n / a>>n（n ≥ 0）
-int     bi_cmp_i64(BigInt* b, int64_t v);      // -1/0/1（精确）
-Value   big_bitwise_op(VM& vm, Op op, BigInt* a, BigInt* b);
-Value   big_bnot(VM& vm, BigInt* a);           // ~bigint = -x-1
-Str*    bi_to_base_str(VM& vm, BigInt* b, int base);  // hex(16)/oct(8)/bin(2) 字符串（%x/%o 与内建进制函数）
+inline bool v_is_bigint(Value v) { return v_is_ptr(v) && ((BigInt *)v_ptr(v))->h.tt == T_BIGINT; }
+BigInt *bi_of_value(VM &vm, Value v);                             // int48/Int64/BigInt → BigInt（借用指针）
+BigInt *bi_from_i64(VM &vm, int64_t v);                           // |v| 可超 i64 界（如 INT64_MIN 取幅度）
+BigInt *bi_from_u64(VM &vm, uint64_t v);                          // u64 正域（>INT64_MAX 唯一通道；new_int_u64 槽内供）
+bool bi_as_u64(BigInt *b, uint64_t *out);                         // u64 正域读回（as_int_u64 槽内供；负/超域 false）
+BigInt *bi_from_dec(VM &vm, const char *s, uint32_t n, bool *ok); // 十进制（含 ± 与 _）
+BigInt *bi_from_base(VM &vm, int base, const char *digits, uint32_t n);             // 2/8/10/16 无符号数字串
+BigInt *bi_from_int_literal(VM &vm, const char *s, uint32_t n, int base, bool *ok); // int(str, base) 全串校验
+Str *bi_to_str(VM &vm, BigInt *b);
+double bi_to_double(VM &vm, BigInt *b);                   // |v|≥1.8e308 抛 OverflowError
+Value bi_canonical(VM &vm, BigInt *b);                    // fits i64 → pyl_int；否则 BigInt 值
+Value big_arith(VM &vm, Op op, BigInt *a, BigInt *b);     // + - * / // % **（Python 语义）
+Value big_pow_i(VM &vm, int64_t base, int64_t exp);       // 整幂（exp ≥ 0）
+Value big_shift(VM &vm, BigInt *a, int64_t n, bool left); // a<<n / a>>n（n ≥ 0）
+int bi_cmp_i64(BigInt *b, int64_t v);                     // -1/0/1（精确）
+Value big_bitwise_op(VM &vm, Op op, BigInt *a, BigInt *b);
+Value big_bnot(VM &vm, BigInt *a);                // ~bigint = -x-1
+Str *bi_to_base_str(VM &vm, BigInt *b, int base); // hex(16)/oct(8)/bin(2) 字符串（%x/%o 与内建进制函数）
 // int.to_bytes / int.from_bytes 底座（bigint.cpp）
-Bytes*  bi_mag_bytes(VM& vm, BigInt* b);   // |b| 的最小大端字节串（零 → 长度 0）
-BigInt* bi_from_mag_bytes(VM& vm, const uint8_t* p, uint32_t n, bool little);  // 无符号幅度按字节序装 BigInt（已 trim）
-bool    bi_fill_be(VM& vm, BigInt* b, uint8_t* out, uint32_t length);  // |b| 填大端 length 字节；false=放不下
+Bytes *bi_mag_bytes(VM &vm, BigInt *b);                                       // |b| 的最小大端字节串（零 → 长度 0）
+BigInt *bi_from_mag_bytes(VM &vm, const uint8_t *p, uint32_t n, bool little); // 无符号幅度按字节序装 BigInt（已 trim）
+bool bi_fill_be(VM &vm, BigInt *b, uint8_t *out, uint32_t length);            // |b| 填大端 length 字节；false=放不下
 
 // ---------------- decimal ----
 // 一切触 mpd_t 的路径在本 TU
-inline bool v_is_decimal(Value v) {
-  return v_is_ptr(v) && ((Decimal*)v_ptr(v))->h.tt == T_DECIMAL;
-}
-inline bool v_is_decctx(Value v) {
-  return v_is_ptr(v) && ((DecCtx*)v_ptr(v))->h.tt == T_DECCTX;
-}
-void   dec_free_mpd(void* p);                 // GC sweep 调（mpd_del；禁碰 VM）
-void   dec_register_exc(VM& vm, int idx, Value cls);  // 脚本注册信号类（idx=信号序号 0..8）
-Value  dec_exc_cls(VM& vm, int idx);          // VAL_NONE=未注册（raise 回落内建异常）
-DecCtx* dec_ctx_current(VM& vm);              // vm.dec_ctx（懒建默认 preset；隐式 context 快路径）
-void   dec_ctx_set_current(VM& vm, Value ctx);
-Value  dec_ctx_new_value(VM& vm);             // 新 Context（默认 preset；T_DECCTX 值）
-Value  dec_construct(VM& vm, Value arg, DecCtx* use_ctx);  // str/int/float(精确)/tuple/Decimal
-Value  dec_from_int_exact(VM& vm, Value v);   // int48/Int64/BigInt → Decimal（不舍入）
-Value  dec_arith(VM& vm, Op op, Value a, Value b);   // + - * / // % **（Decimal×{Decimal,int}）
-bool   dec_eq_values(VM& vm, Value a, Value b);      // 数值相等（qNaN→False；其余走信号语义）
-int    dec_cmp_values(VM& vm, Value a, Value b);     // -1/0/1；2=无序（NaN——有序比较按陷阱语义抛）
-uint64_t dec_hash(VM& vm, Decimal* d);        // CPython 数值哈希（与 float/int 对齐；NaN 抛）
-Str*   dec_to_str(VM& vm, Decimal* d);        // sci 形态（str；capitals 经当前 ctx）
-Str*   dec_to_repr(VM& vm, Decimal* d);       // Decimal('...') 形态
-bool   dec_truthy(Decimal* d);                // 仅零值 False（NaN/Inf 为 True）
-Value  dec_to_int(VM& vm, Decimal* d);        // 截断（int；非整值截向零，CPython 同）
-double dec_to_double(VM& vm, Decimal* d);     // float（超界抛 OverflowError）
-Value  dec_unary(VM& vm, Op op, Value a);     // OP_SUB→-d / OP_ADD→+d（施 context 舍入）
-Value  dec_abs(VM& vm, Value a);              // abs(d)（Context 舍入施 final）
-Value  dec_divmod(VM& vm, Value a, Value b);  // divmod（(q,r) Python 符号；非 decimal 对 VAL_UNDEF）
+inline bool v_is_decimal(Value v) { return v_is_ptr(v) && ((Decimal *)v_ptr(v))->h.tt == T_DECIMAL; }
+inline bool v_is_decctx(Value v) { return v_is_ptr(v) && ((DecCtx *)v_ptr(v))->h.tt == T_DECCTX; }
+void dec_free_mpd(void *p);                        // GC sweep 调（mpd_del；禁碰 VM）
+void dec_register_exc(VM &vm, int idx, Value cls); // 脚本注册信号类（idx=信号序号 0..8）
+Value dec_exc_cls(VM &vm, int idx);                // VAL_NONE=未注册（raise 回落内建异常）
+DecCtx *dec_ctx_current(VM &vm);                   // vm.dec_ctx（懒建默认 preset；隐式 context 快路径）
+void dec_ctx_set_current(VM &vm, Value ctx);
+Value dec_ctx_new_value(VM &vm);                         // 新 Context（默认 preset；T_DECCTX 值）
+Value dec_construct(VM &vm, Value arg, DecCtx *use_ctx); // str/int/float(精确)/tuple/Decimal
+Value dec_from_int_exact(VM &vm, Value v);               // int48/Int64/BigInt → Decimal（不舍入）
+Value dec_arith(VM &vm, Op op, Value a, Value b);        // + - * / // % **（Decimal×{Decimal,int}）
+bool dec_eq_values(VM &vm, Value a, Value b);            // 数值相等（qNaN→False；其余走信号语义）
+int dec_cmp_values(VM &vm, Value a, Value b);            // -1/0/1；2=无序（NaN——有序比较按陷阱语义抛）
+uint64_t dec_hash(VM &vm, Decimal *d);                   // CPython 数值哈希（与 float/int 对齐；NaN 抛）
+Str *dec_to_str(VM &vm, Decimal *d);                     // sci 形态（str；capitals 经当前 ctx）
+Str *dec_to_repr(VM &vm, Decimal *d);                    // Decimal('...') 形态
+bool dec_truthy(Decimal *d);                             // 仅零值 False（NaN/Inf 为 True）
+Value dec_to_int(VM &vm, Decimal *d);                    // 截断（int；非整值截向零，CPython 同）
+double dec_to_double(VM &vm, Decimal *d);                // float（超界抛 OverflowError）
+Value dec_unary(VM &vm, Op op, Value a);                 // OP_SUB→-d / OP_ADD→+d（施 context 舍入）
+Value dec_abs(VM &vm, Value a);                          // abs(d)（Context 舍入施 final）
+Value dec_divmod(VM &vm, Value a, Value b);              // divmod（(q,r) Python 符号；非 decimal 对 VAL_UNDEF）
 // Context 属性拦截（object.cpp get/setattr 咽喉点）+ 构造器（prim_type_call 分发）
-bool   dec_ctx_getattr(VM& vm, DecCtx* c, Str* name, Value* out);
-void   dec_ctx_setattr(VM& vm, DecCtx* c, Str* name, Value v);
-Value  dec_ctx_construct(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);
-Value  dec_round_builtin(VM& vm, Value d, int64_t nd, bool has_nd);
+bool dec_ctx_getattr(VM &vm, DecCtx *c, Str *name, Value *out);
+void dec_ctx_setattr(VM &vm, DecCtx *c, Str *name, Value v);
+Value dec_ctx_construct(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+Value dec_round_builtin(VM &vm, Value d, int64_t nd, bool has_nd);
 
 // 容器构造：全部返回【未根】对象；调用方必须立即写回栈槽/容器，或显式 Root<...> 后再跨 safepoint。
-List*   pyl_new_list(VM& vm);
-List*   pyl_new_list_tmp(VM& vm);
-void    list_push(VM& vm, List* l, Value v);
-void    list_reserve(VM& vm, List* l, uint32_t need);    // 一次性预留容量（已知元素数的批量填充）
-void    list_extend_bulk(VM& vm, List* l, Value src);   // 原位批量追加（src=T_LIST|T_TUPLE，带写屏障）
-Tuple*  pyl_new_tuple(VM& vm, const Value* items, uint32_t n);
-Tuple*  pyl_new_tuple_n(VM& vm, uint32_t n);  // 半建元组：len=0 分配，调用方填 items[0..n) 后置 len=n
-Dict*   pyl_new_dict(VM& vm);
-Dict*   pyl_new_dict_tmp(VM& vm);
-Dict*   pyl_new_dict_old(VM& vm);  // 直接落老年代（非移动）：宿主/引擎长期裸 Dict* 缓存
-bool    dict_get(VM& vm, Handle<Dict> d, Value k, Value* out);
-void    dict_reserve(VM& vm, Handle<Dict> d, uint32_t n);  // 预置容量（字面量/kwargs 已知条目数）
-int32_t dict_find_index(VM& vm, Handle<Dict> d, Value k);
-void    dict_set(VM& vm, Handle<Dict> d, Value k, Value v);   // 覆盖或插入（保序）
+List *pyl_new_list(VM &vm);
+List *pyl_new_list_tmp(VM &vm);
+void list_push(VM &vm, List *l, Value v);
+void list_reserve(VM &vm, List *l, uint32_t need); // 一次性预留容量（已知元素数的批量填充）
+void list_extend_bulk(VM &vm, List *l, Value src); // 原位批量追加（src=T_LIST|T_TUPLE，带写屏障）
+Tuple *pyl_new_tuple(VM &vm, const Value *items, uint32_t n);
+Tuple *pyl_new_tuple_n(VM &vm, uint32_t n); // 半建元组：len=0 分配，调用方填 items[0..n) 后置 len=n
+Dict *pyl_new_dict(VM &vm);
+Dict *pyl_new_dict_tmp(VM &vm);
+Dict *pyl_new_dict_old(VM &vm); // 直接落老年代（非移动）：宿主/引擎长期裸 Dict* 缓存
+bool dict_get(VM &vm, Handle<Dict> d, Value k, Value *out);
+void dict_reserve(VM &vm, Handle<Dict> d, uint32_t n); // 预置容量（字面量/kwargs 已知条目数）
+int32_t dict_find_index(VM &vm, Handle<Dict> d, Value k);
+void dict_set(VM &vm, Handle<Dict> d, Value k, Value v); // 覆盖或插入（保序）
 // 查找即插入：单趟探测——未命中插入并返回 true，命中返回 false 且值不动。
-bool    dict_add_if_absent(VM& vm, Handle<Dict> d, Value k, Value v);
-bool    dict_del(VM& vm, Handle<Dict> d, Value k);
-void    dict_clear(VM& vm, Handle<Dict> d);  // 清空：释放条目块与索引表（不跑用户代码、不分配）
-void    dict_del_at(VM& vm, Handle<Dict> d, uint32_t ei);  // 按条目下标删（不重入；ei 须是当前活条目）
+bool dict_add_if_absent(VM &vm, Handle<Dict> d, Value k, Value v);
+bool dict_del(VM &vm, Handle<Dict> d, Value k);
+void dict_clear(VM &vm, Handle<Dict> d);               // 清空：释放条目块与索引表（不跑用户代码、不分配）
+void dict_del_at(VM &vm, Handle<Dict> d, uint32_t ei); // 按条目下标删（不重入；ei 须是当前活条目）
 // 字符串键专用变体：键恒为 Str*
-bool     dict_get_str(VM& vm, Handle<Dict> d, Str* k, Value* out);
+bool dict_get_str(VM &vm, Handle<Dict> d, Str *k, Value *out);
 // VM 内部元数据专用：generic 表也按 str 键直接探测，不执行用户 __hash__/__eq__。
-bool     dict_get_str_internal(VM& vm, Handle<Dict> d, Str* k, Value* out);
-void     dict_set_str_internal(VM& vm, Handle<Dict> d, Str* k, Value v);
-bool     dict_get_str_join_view(VM& vm, Handle<Dict> d, const char* a, uint32_t an, char sep,
-                                const char* b, uint32_t bn, Value* out);  // 无临时 Str 查找 a<sep>b
-bool     dict_get_str_view(VM& vm, Handle<Dict> d, const char* p, uint32_t n, Value* out);  // 无临时 Str 查找 p
-void     dict_set_str(VM& vm, Handle<Dict> d, Str* k, Value v);
-bool     dict_del_str(VM& vm, Handle<Dict> d, Str* k);
+bool dict_get_str_internal(VM &vm, Handle<Dict> d, Str *k, Value *out);
+void dict_set_str_internal(VM &vm, Handle<Dict> d, Str *k, Value v);
+bool dict_get_str_join_view(VM &vm, Handle<Dict> d, const char *a, uint32_t an, char sep, const char *b, uint32_t bn,
+                            Value *out);                                               // 无临时 Str 查找 a<sep>b
+bool dict_get_str_view(VM &vm, Handle<Dict> d, const char *p, uint32_t n, Value *out); // 无临时 Str 查找 p
+void dict_set_str(VM &vm, Handle<Dict> d, Str *k, Value v);
+bool dict_del_str(VM &vm, Handle<Dict> d, Str *k);
 // 清扫/析构路径专用：删 int 键且不做删除后整理（不 rehash、不分配、不抛错）。
-bool     dict_del_int_no_rehash(VM& vm, Handle<Dict> d, int64_t k);
-int32_t  dict_find_index_str(VM& vm, Handle<Dict> d, Str* k);
-Range*  pyl_new_range(VM& vm, int64_t a, int64_t b, int64_t step);
-Slice*  pyl_new_slice(VM& vm, Value start, Value stop, Value step);
-Value   pyl_slice_indices(VM& vm, Handle<Slice> s, int64_t len);  // slice.indices(length)（CPython AdjustIndices 同型）
-Set*    pyl_new_set(VM& vm, bool frozen);
-Set*    pyl_new_set_tmp(VM& vm, bool frozen);
-bool    set_add(VM& vm, Handle<Set> s, Value v);      // 已存在返回 false
-bool    set_has(VM& vm, Handle<Set> s, Value v);
-bool    set_add_str(VM& vm, Handle<Set> s, Str* k);   // 已存在返回 false
-File*   pyl_new_file(VM& vm, FILE* fp, bool writable, bool binary = false,
-                    Str* enc = nullptr, Str* errs = nullptr,
-                    Str* name = nullptr, Str* mode_s = nullptr);
-FILE*   file_stream(VM& vm, File* f);
-Value   file_readline_value(VM& vm, File* f);  // binary 模式产 bytes；EOF 返回 VAL_UNDEF
+bool dict_del_int_no_rehash(VM &vm, Handle<Dict> d, int64_t k);
+int32_t dict_find_index_str(VM &vm, Handle<Dict> d, Str *k);
+Range *pyl_new_range(VM &vm, int64_t a, int64_t b, int64_t step);
+Slice *pyl_new_slice(VM &vm, Value start, Value stop, Value step);
+Value pyl_slice_indices(VM &vm, Handle<Slice> s, int64_t len); // slice.indices(length)（CPython AdjustIndices 同型）
+Set *pyl_new_set(VM &vm, bool frozen);
+Set *pyl_new_set_tmp(VM &vm, bool frozen);
+bool set_add(VM &vm, Handle<Set> s, Value v); // 已存在返回 false
+bool set_has(VM &vm, Handle<Set> s, Value v);
+bool set_add_str(VM &vm, Handle<Set> s, Str *k); // 已存在返回 false
+File *pyl_new_file(VM &vm, FILE *fp, bool writable, bool binary = false, Str *enc = nullptr, Str *errs = nullptr,
+                   Str *name = nullptr, Str *mode_s = nullptr);
+FILE *file_stream(VM &vm, File *f);
+Value file_readline_value(VM &vm, File *f); // binary 模式产 bytes；EOF 返回 VAL_UNDEF
 // ---------------- Unicode 大小写 ----
-// 码点级 simple/full case mapping 与判定（表由 tools/gen_case_tables.py 生成；full 优先——CPython str.upper/lower 即 full case 语义，如 ß→SS）
-uint32_t pyl_uni_upper1(uint32_t cp);          // 无映射返回 cp
+// 码点级 simple/full case mapping 与判定（表由 tools/gen_case_tables.py 生成；full 优先——CPython str.upper/lower 即
+// full case 语义，如 ß→SS）
+uint32_t pyl_uni_upper1(uint32_t cp); // 无映射返回 cp
 uint32_t pyl_uni_lower1(uint32_t cp);
-uint32_t pyl_uni_title1(uint32_t cp);          // 无 title 专属映射返回 0xFFFFFFFF（回落 upper）
-const char* pyl_uni_upper_full(uint32_t cp, uint32_t* len);  // nullptr = 无
-const char* pyl_uni_lower_full(uint32_t cp, uint32_t* len);
-const char* pyl_uni_title_full(uint32_t cp, uint32_t* len);
+uint32_t pyl_uni_title1(uint32_t cp);                       // 无 title 专属映射返回 0xFFFFFFFF（回落 upper）
+const char *pyl_uni_upper_full(uint32_t cp, uint32_t *len); // nullptr = 无
+const char *pyl_uni_lower_full(uint32_t cp, uint32_t *len);
+const char *pyl_uni_title_full(uint32_t cp, uint32_t *len);
 bool pyl_uni_case_isupper(uint32_t cp);
 bool pyl_uni_case_islower(uint32_t cp);
 bool pyl_uni_case_istitle(uint32_t cp);
 bool pyl_uni_case_cased(uint32_t cp);
-bool pyl_uni_id_start(uint32_t cp);     // XID_Start（非 ASCII；str.isidentifier 首字符）
-bool pyl_uni_id_continue(uint32_t cp);  // XID_Continue（非 ASCII；后续字符）
+bool pyl_uni_id_start(uint32_t cp);    // XID_Start（非 ASCII；str.isidentifier 首字符）
+bool pyl_uni_id_continue(uint32_t cp); // XID_Continue（非 ASCII；后续字符）
 
 // ---------------- bytes / bytearray ----
-Bytes*     pyl_new_bytes(VM& vm, const void* p, uint32_t n);
-Bytes*     pyl_bytes_concat(VM& vm, const void* a, uint32_t an,
-                            const void* b, uint32_t bn);
+Bytes *pyl_new_bytes(VM &vm, const void *p, uint32_t n);
+Bytes *pyl_bytes_concat(VM &vm, const void *a, uint32_t an, const void *b, uint32_t bn);
 // ---------------- 多编码转换 ----
 // errors: "strict"(默认)/"ignore"/"replace"
-Bytes*     pyl_codec_encode(VM& vm, Str* s, Str* enc, Str* errors);
-Str*       pyl_codec_decode(VM& vm, const uint8_t* p, uint32_t n,
-                            Str* enc, Str* errors);
+Bytes *pyl_codec_encode(VM &vm, Str *s, Str *enc, Str *errors);
+Str *pyl_codec_decode(VM &vm, const uint8_t *p, uint32_t n, Str *enc, Str *errors);
 // 内置表探针（强制走 codec_tables.inc，绕过平台 API——单测/诊断锁兜底路径）
 // ---------------- 进程边界转码 ----
 // 系统边界（文件名/环境变量等）↔ pyl str(UTF-8) 唯一通道，内部处理恒 UTF-8：Windows 走宽字符 API（UTF-16 中转）
-const char* pyl_preferred_encoding();  // 进程级缓存（Win=GetACP"cp%d" / POSIX=nl_langinfo）
+const char *pyl_preferred_encoding(); // 进程级缓存（Win=GetACP"cp%d" / POSIX=nl_langinfo）
 #ifdef _WIN32
-wchar_t* pyl_u8_to_wide(const char* s, uint32_t n);   // UTF-8 → NUL 结尾宽串（尽力 U+FFFD）
-char*    pyl_wide_to_u8(const wchar_t* w, uint32_t wn); // 宽串 → NUL 结尾 UTF-8
-char*    pyl_acp_to_u8(const char* s);                // ACP 字节 → NUL 结尾 UTF-8（CLI -c 同型）
-wchar_t* pyl_acp_to_wide(const char* s);              // ACP 字节 → NUL 结尾宽串（窄路径转 fs::path 用）；失败 nullptr
+wchar_t *pyl_u8_to_wide(const char *s, uint32_t n);  // UTF-8 → NUL 结尾宽串（尽力 U+FFFD）
+char *pyl_wide_to_u8(const wchar_t *w, uint32_t wn); // 宽串 → NUL 结尾 UTF-8
+char *pyl_acp_to_u8(const char *s);                  // ACP 字节 → NUL 结尾 UTF-8（CLI -c 同型）
+wchar_t *pyl_acp_to_wide(const char *s);             // ACP 字节 → NUL 结尾宽串（窄路径转 fs::path 用）；失败 nullptr
 #else
-bool  pyl_boundary_is_utf8();  // preferred 为 UTF-8/ascii 族 → 边界字节直通零拷贝
-char* pyl_boundary_to_u8(const char* s, size_t n);    // preferred → UTF-8（EILSEQ→U+FFFD 尽力）
-char* pyl_boundary_from_u8(const char* s, size_t n);  // UTF-8 → preferred（EILSEQ→'?' 尽力）
+bool pyl_boundary_is_utf8();                         // preferred 为 UTF-8/ascii 族 → 边界字节直通零拷贝
+char *pyl_boundary_to_u8(const char *s, size_t n);   // preferred → UTF-8（EILSEQ→U+FFFD 尽力）
+char *pyl_boundary_from_u8(const char *s, size_t n); // UTF-8 → preferred（EILSEQ→'?' 尽力）
 #endif
 // ---------------- 进程级崩溃转储（排障） ----------------
 // Windows：PYLUA_CRASH_DUMP opt-in（"1"=默认名 <tag>_crash_<pid>.dmp，其它=显式路径；空/0=不装）。
 // 安装未处理异常过滤器：写 minidump（dbghelp 动态载入，无链接依赖）+ 线程/异常摘要，然后转调
 // 先前已装的过滤器（CLI/tests 各有自己的文本法证）。PYLUA_CRASH_DUMP_FULL=1 追加整堆内存。
 // 非 Windows 空实现。须在既有 SetUnhandledExceptionFilter 之后调用（本函数保存并转调它）。
-void pyl_install_crash_dump(const char* tag);
+void pyl_install_crash_dump(const char *tag);
 // ---------------- native 方法 doc 旁表 ----
 // 静态 C 常量表（零 GC 足迹，不动 struct Native 布局/traverse）
-const char* pyl_native_doc(const char* owner, const char* name);
-ByteArray* pyl_new_bytearray(VM& vm, const void* p, uint32_t n);
-Array*      pyl_new_array(VM& vm, char tc);
-Value       arr_get_elem(VM& vm, Array* a, uint32_t i);
-void        arr_set_elem(VM& vm, Array* a, uint32_t i, Value v);
-uint8_t     arr_itemsize(const Array* a);
-char        arr_typecode_char(const Array* a);
-void        arr_reserve(VM& vm, Array* a, uint32_t need_elems);
-bool        arr_eq(VM& vm, Handle<Array> a, Handle<Array> b);
-bool        arr_elem_eq(VM& vm, Handle<Array> a, uint32_t i, Value v);
-Str*        arr_repr(VM& vm, Handle<Array> a);
-Array*      arr_concat(VM& vm, Array* a, Array* b);
-Array*      arr_repeat(VM& vm, Array* a, int64_t n);
-Array*      arr_slice(VM& vm, Array* a, int64_t lo, int64_t hi, int64_t st);
-Value       arr_type_construct(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);
-void        rt_register_array_core(VM& vm);   // array 模块（runtime/array_mod.cpp）
-Value       lru_call(VM& vm, uint32_t func_idx, int nargs, Handle<Dict> kw);
-void        rt_register_lru(VM& vm);          // lru_cache 内核（runtime/lru_mod.cpp）
-void    bytearray_reserve(VM& vm, ByteArray* b, uint32_t need);
-void    bytearray_push(VM& vm, ByteArray* b, uint8_t c);
+const char *pyl_native_doc(const char *owner, const char *name);
+ByteArray *pyl_new_bytearray(VM &vm, const void *p, uint32_t n);
+Array *pyl_new_array(VM &vm, char tc);
+Value arr_get_elem(VM &vm, Array *a, uint32_t i);
+void arr_set_elem(VM &vm, Array *a, uint32_t i, Value v);
+uint8_t arr_itemsize(const Array *a);
+char arr_typecode_char(const Array *a);
+void arr_reserve(VM &vm, Array *a, uint32_t need_elems);
+bool arr_eq(VM &vm, Handle<Array> a, Handle<Array> b);
+bool arr_elem_eq(VM &vm, Handle<Array> a, uint32_t i, Value v);
+Str *arr_repr(VM &vm, Handle<Array> a);
+Array *arr_concat(VM &vm, Array *a, Array *b);
+Array *arr_repeat(VM &vm, Array *a, int64_t n);
+Array *arr_slice(VM &vm, Array *a, int64_t lo, int64_t hi, int64_t st);
+Value arr_type_construct(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+void rt_register_array_core(VM &vm); // array 模块（runtime/array_mod.cpp）
+Value lru_call(VM &vm, uint32_t func_idx, int nargs, Handle<Dict> kw);
+void rt_register_lru(VM &vm); // lru_cache 内核（runtime/lru_mod.cpp）
+void bytearray_reserve(VM &vm, ByteArray *b, uint32_t need);
+void bytearray_push(VM &vm, ByteArray *b, uint8_t c);
 // 导出计数门禁（memoryview 轮）：bytearray 被视图导出期间禁止变长（CPython _canresize 同款BufferError）
-void    bytearray_check_resize(VM& vm, const ByteArray* b);
-inline bool v_is_byteslike(Value v) {  // bytes | bytearray（承载层等价）
-  return v_is_ptr(v) && (v_ptr(v)->tt == T_BYTES || v_ptr(v)->tt == T_BYTEARRAY);
+void bytearray_check_resize(VM &vm, const ByteArray *b);
+inline bool v_is_byteslike(Value v) { // bytes | bytearray（承载层等价）
+    return v_is_ptr(v) && (v_ptr(v)->tt == T_BYTES || v_ptr(v)->tt == T_BYTEARRAY);
 }
-inline bool v_is_memview(Value v) {  // memoryview——单独判据，勿并入 v_is_byteslike
-  return v_is_ptr(v) && v_ptr(v)->tt == T_MEMVIEW;  // （后者是 eq/cmp/slice 的"切片产同型"语义域）
+inline bool v_is_memview(Value v) {                  // memoryview——单独判据，勿并入 v_is_byteslike
+    return v_is_ptr(v) && v_ptr(v)->tt == T_MEMVIEW; // （后者是 eq/cmp/slice 的"切片产同型"语义域）
 }
-inline const uint8_t* v_bl_data(Value v) {  // 内容访问（两型统一）
-  return v_ptr(v)->tt == T_BYTES ? (const uint8_t*)((Bytes*)v_ptr(v))->data
-                                 : ((ByteArray*)v_ptr(v))->data;
+inline const uint8_t *v_bl_data(Value v) { // 内容访问（两型统一）
+    return v_ptr(v)->tt == T_BYTES ? (const uint8_t *)((Bytes *)v_ptr(v))->data : ((ByteArray *)v_ptr(v))->data;
 }
 inline uint32_t v_bl_len(Value v) {
-  return v_ptr(v)->tt == T_BYTES ? ((Bytes*)v_ptr(v))->len
-                                 : ((ByteArray*)v_ptr(v))->size;
+    return v_ptr(v)->tt == T_BYTES ? ((Bytes *)v_ptr(v))->len : ((ByteArray *)v_ptr(v))->size;
 }
-DictView* pyl_new_dictview(VM& vm, Dict* d, uint8_t kind);  // 0 keys/1 values/2 items
-MappingProxy* pyl_new_mappingproxy(VM& vm, Dict* d);         // 类 __dict__ 的只读视图
-Set*    pyl_dictview_as_set(VM& vm, Handle<DictView> v);           // keys/items 物化（调用方挂根）
+DictView *pyl_new_dictview(VM &vm, Dict *d, uint8_t kind); // 0 keys/1 values/2 items
+MappingProxy *pyl_new_mappingproxy(VM &vm, Dict *d);       // 类 __dict__ 的只读视图
+Set *pyl_dictview_as_set(VM &vm, Handle<DictView> v);      // keys/items 物化（调用方挂根）
 // ---------------- memoryview ----
 // 1 维 'B' 视图：owner=bytes（只读）|bytearray（可写，导出计数 +1）。调用方保证 owner 已挂根
-MemView* pyl_new_memview(VM& vm, Value owner);
+MemView *pyl_new_memview(VM &vm, Value owner);
 // 供 mv_ctor / cast / slice 复用的元素解包（unpack_single）
-Value mv_unpack_one(VM& vm, const uint8_t* p, uint8_t fmt, uint32_t itemsize);
+Value mv_unpack_one(VM &vm, const uint8_t *p, uint8_t fmt, uint32_t itemsize);
 // 元素写入（pack_single）：按 fmt 校验并写 *p
-void mv_pack_one(VM& vm, uint8_t* p, uint8_t fmt, uint32_t itemsize, Value v);
+void mv_pack_one(VM &vm, uint8_t *p, uint8_t fmt, uint32_t itemsize, Value v);
 // 原生格式码 → 元素字节数（0=非原生；cast 校验用；'Zf'/'Zd' 不收——无 complex）
 uint32_t mv_itemsize_of(uint8_t fmt);
 // ---- memoryview 辅助函数（object.cpp 定义） ----
-void mv_check_live(VM& vm, MemView* m);          // released → ValueError（CPython CHECK_RELEASED）
-const uint8_t* mv_elem1(MemView* m, int64_t k);  // 1 维第 k 元素地址（k 已在界内）
-const uint8_t* mv_flat_addr(MemView* m, int64_t k);  // C 序扁平下标 → 元素地址（ND 逐维商余）
-uint8_t mv_contig_of(uint8_t ndim, uint32_t itemsize, const int64_t* shape,
-                     const int64_t* strides);    // CPython init_flags 同型连续位
-Value mv_derive(VM& vm, MemView* m, const uint8_t* data, uint32_t len, uint8_t readonly,
-                const int64_t* shape, const int64_t* strides);  // 派生视图（切片/cast/toreadonly）
+void mv_check_live(VM &vm, MemView *m);             // released → ValueError（CPython CHECK_RELEASED）
+const uint8_t *mv_elem1(MemView *m, int64_t k);     // 1 维第 k 元素地址（k 已在界内）
+const uint8_t *mv_flat_addr(MemView *m, int64_t k); // C 序扁平下标 → 元素地址（ND 逐维商余）
+uint8_t mv_contig_of(uint8_t ndim, uint32_t itemsize, const int64_t *shape,
+                     const int64_t *strides); // CPython init_flags 同型连续位
+Value mv_derive(VM &vm, MemView *m, const uint8_t *data, uint32_t len, uint8_t readonly, const int64_t *shape,
+                const int64_t *strides); // 派生视图（切片/cast/toreadonly）
 // 消费端统一解包（bytes|bytearray|memoryview → 数据指针+字节数）
-bool pyl_buffer_view(VM& vm, Value v, const uint8_t** data, uint32_t* len);
+bool pyl_buffer_view(VM &vm, Value v, const uint8_t **data, uint32_t *len);
 
 // ---------------- thread_shared（进程内共享区 + memoryview 零拷贝视图） ----------------
 // 共享区句柄视图构造（object.cpp 实现）：offset/count 以元素为单位（Buffer itemsize=1；
 // Array 按型码），step 为元素步长；Queue 拒绝（只能经 reserve/acquire 取槽视图）。
-Value pyl_new_shared_view(VM& vm, Value block, uint32_t offset, uint32_t count,
-                          int64_t step, uint8_t readonly);
+Value pyl_new_shared_view(VM &vm, Value block, uint32_t offset, uint32_t count, int64_t step, uint8_t readonly);
 // 字节偏移视图（Queue 槽视图用；相对 block->data 的字节偏移，itemsize=1/'B'）
-Value pyl_new_shared_byte_view(VM& vm, Value block, uint64_t byte_off, uint32_t count,
-                               uint8_t readonly);
-void pyl_thread_shared_region_release(void* region);   // 句柄回收：refs--，归零释放 region
-void pyl_thread_shared_shutdown(void);                 // 进程退出：置关闭标志，唤醒等待者
-void rt_register_thread_shared(VM& vm);                // 注册 _thread_shared 原生模块
-void rt_register_thread_shared_methods(VM& vm);        // PK_SHARED 方法表登记
-void pyl_thread_shared_clear_shutdown(void);           // 全部线程 join 后清除关闭标志（新 VM 周期）
-bool pyl_thread_shared_getattr(VM& vm, SharedObj* s, Str* name, Value* out);  // capacity/slot_size 等
+Value pyl_new_shared_byte_view(VM &vm, Value block, uint64_t byte_off, uint32_t count, uint8_t readonly);
+void pyl_thread_shared_region_release(void *region); // 句柄回收：refs--，归零释放 region
+void pyl_thread_shared_shutdown(void);               // 进程退出：置关闭标志，唤醒等待者
+void rt_register_thread_shared(VM &vm);              // 注册 _thread_shared 原生模块
+void rt_register_thread_shared_methods(VM &vm);      // PK_SHARED 方法表登记
+void pyl_thread_shared_clear_shutdown(void);         // 全部线程 join 后清除关闭标志（新 VM 周期）
+bool pyl_thread_shared_getattr(VM &vm, SharedObj *s, Str *name, Value *out); // capacity/slot_size 等
 // SharedMap（thread_shared 轮 SharedMap 扩展）：键/值为 bytes（str 按 UTF-8 自动转换），
 // 所有操作在 region 内单自旋锁下完成；数值辅助在锁内解包/回写。
-uint64_t pyl_thread_shared_map_count(SharedObj* s);    // entry_count（加锁快照）
-Value pyl_thread_shared_map_get(VM& vm, Value block, Value key, Value def, bool has_def);
-void  pyl_thread_shared_map_set(VM& vm, Value block, Value key, Value value);
-bool  pyl_thread_shared_map_del(VM& vm, Value block, Value key);
-bool  pyl_thread_shared_map_contains(VM& vm, Value block, Value key);
+uint64_t pyl_thread_shared_map_count(SharedObj *s); // entry_count（加锁快照）
+Value pyl_thread_shared_map_get(VM &vm, Value block, Value key, Value def, bool has_def);
+void pyl_thread_shared_map_set(VM &vm, Value block, Value key, Value value);
+bool pyl_thread_shared_map_del(VM &vm, Value block, Value key);
+bool pyl_thread_shared_map_contains(VM &vm, Value block, Value key);
 
-uint64_t pyl_hash(VM& vm, Value v);
+uint64_t pyl_hash(VM &vm, Value v);
 // object.__hash__ 的身份哈希：指针对象取稳定身份号，立即数走纯值哈希；不经过 __hash__ 分派。
-uint64_t pyl_identity_hash(VM& vm, Value v);
+uint64_t pyl_identity_hash(VM &vm, Value v);
 // ============ B 轨写回：重入调用族的结果写回收进被调函数 ============
-// 背景：元方法/property/__iter__ 等用户代码重入可触发 stack_grow 搬栈——调用方的缓存 base（解释器循环唯一内部指针）跨调用即陈旧。
+// 背景：元方法/property/__iter__ 等用户代码重入可触发 stack_grow 搬栈——调用方的缓存
+// base（解释器循环唯一内部指针）跨调用即陈旧。
 #define PYL_NO_SLOT 0xFFFFFFFFu
-#define PYL_WB(vm, dst, val) \
-  do { if ((dst) != PYL_NO_SLOT) (vm).co->ci->base[dst] = (val); } while (0)
-bool     pyl_eq(VM& vm, Value a, Value b);      // Python ==
-bool     pyl_ne(VM& vm, Value a, Value b);      // Python !=（__ne__ 优先，回落 !pyl_eq）
-bool     pyl_eq(VM& vm, Value a, Value b, uint32_t dst);          // B 轨：结果写 ci->base[dst]
-bool     pyl_ne(VM& vm, Value a, Value b, uint32_t dst);
+#define PYL_WB(vm, dst, val)                                                                                           \
+    do {                                                                                                               \
+        if ((dst) != PYL_NO_SLOT)                                                                                      \
+            (vm).co->ci->base[dst] = (val);                                                                            \
+    } while (0)
+bool pyl_eq(VM &vm, Value a, Value b);               // Python ==
+bool pyl_ne(VM &vm, Value a, Value b);               // Python !=（__ne__ 优先，回落 !pyl_eq）
+bool pyl_eq(VM &vm, Value a, Value b, uint32_t dst); // B 轨：结果写 ci->base[dst]
+bool pyl_ne(VM &vm, Value a, Value b, uint32_t dst);
 // cmpop（dst 重载的 bool 映射，Lua luaT_order 同型收编）
-int      pyl_cmp(VM& vm, Value a, Value b, uint8_t cmpop = 0);
-bool     pyl_set_subset(VM& vm, Value a, Value b);  // a ⊆ b（集合偏序；两侧须是 T_SET）
-Value    pyl_payload(VM& vm, Value v, uint8_t kind);
-int      pyl_cmp(VM& vm, Value a, Value b, uint32_t dst, uint8_t cmpop);  // B 轨
-PrimKind pyl_prim_kind(VM& vm, Value v);
+int pyl_cmp(VM &vm, Value a, Value b, uint8_t cmpop = 0);
+bool pyl_set_subset(VM &vm, Value a, Value b); // a ⊆ b（集合偏序；两侧须是 T_SET）
+Value pyl_payload(VM &vm, Value v, uint8_t kind);
+int pyl_cmp(VM &vm, Value a, Value b, uint32_t dst, uint8_t cmpop); // B 轨
+PrimKind pyl_prim_kind(VM &vm, Value v);
 // 元类判定：类的 MRO 里含 type（type 自身除外——它由内建构造入口接住；object 的 MRO 不含 type）。
-bool type_is_meta(VM& vm, Type* t);
-Value    type_find_attr(VM& vm, Type* t, Str* name);   // mro 顺序类属性查找，未命中 VAL_UNDEF
+bool type_is_meta(VM &vm, Type *t);
+Value type_find_attr(VM &vm, Type *t, Str *name); // mro 顺序类属性查找，未命中 VAL_UNDEF
 // ---- 对象布局 shape（item 2）----
-Shape*   shape_root_for(VM& vm, Type* t);              // 类空布局根（惰性建）
-Shape*   shape_child(VM& vm, Shape* base, Str* key, uint32_t* slot_out);  // 转移/共享；nullptr=超限（调用方物化）
-int32_t  shape_find_slot(Shape* s, Str* name);         // 沿父链查键 → 槽下标；-1=无
-void     pyl_inst_materialize(VM& vm, Value obj);      // 快速模式 → 字典模式（幂等；含 barrier）
-bool     pyl_inst_attr_get(VM& vm, Value obj, Str* name, Value* out);  // 实例自有属性（attrs 或 shape 槽）
-bool     pyl_inst_attr_get_internal(VM& vm, Value obj, Str* name, Value* out);  // 元数据读：不跑用户键回调
+Shape *shape_root_for(VM &vm, Type *t);                                    // 类空布局根（惰性建）
+Shape *shape_child(VM &vm, Shape *base, Str *key, uint32_t *slot_out);     // 转移/共享；nullptr=超限（调用方物化）
+int32_t shape_find_slot(Shape *s, Str *name);                              // 沿父链查键 → 槽下标；-1=无
+void pyl_inst_materialize(VM &vm, Value obj);                              // 快速模式 → 字典模式（幂等；含 barrier）
+bool pyl_inst_attr_get(VM &vm, Value obj, Str *name, Value *out);          // 实例自有属性（attrs 或 shape 槽）
+bool pyl_inst_attr_get_internal(VM &vm, Value obj, Str *name, Value *out); // 元数据读：不跑用户键回调
 // type.__getattribute__ / __setattr__ 对类对象的默认实现（typing 轮 3c-4）
-Value    type_getattr_default(VM& vm, Value cls, Str* name);
-void     type_setattr_default(VM& vm, Value cls, Str* name, Value v);
-void     type_delattr_default(VM& vm, Value cls, Str* name);
-void     pyl_delattr(VM& vm, Value obj, Str* name);           // delattr 的兜底入口：类对象（问元类）等
+Value type_getattr_default(VM &vm, Value cls, Str *name);
+void type_setattr_default(VM &vm, Value cls, Str *name, Value v);
+void type_delattr_default(VM &vm, Value cls, Str *name);
+void pyl_delattr(VM &vm, Value obj, Str *name); // delattr 的兜底入口：类对象（问元类）等
 // 实例通用属性写/删（CPython generic setattro 同型）：object.__setattr__/__delattr__ 与
 // 类型 MRO 上无自定义 __setattr__/__delattr__ 时的公共落点（property setter / __dict__ / attrs）
-void     pyl_inst_setattr_generic(VM& vm, Value obj, Str* name, Value v);
-void     pyl_inst_delattr_generic(VM& vm, Value obj, Str* name);
-bool     pyl_type_custom_hook(VM& vm, Type* t, Str* name);    // MRO 上自定义了具名实例钩子（object 自带原生不算）
-bool     pyl_type_has_custom_setattr(VM& vm, Type* t);
-bool     pyl_type_has_custom_delattr(VM& vm, Type* t);
-bool     pyl_type_has_custom_getattribute(VM& vm, Type* t);  // MRO 上有 object 之外的 __getattribute__
-bool     pyl_type_has_finalizer(VM& vm, Type* t);  // MRO 上有 __del__（GC 终结预扫快判）
+void pyl_inst_setattr_generic(VM &vm, Value obj, Str *name, Value v);
+void pyl_inst_delattr_generic(VM &vm, Value obj, Str *name);
+bool pyl_type_custom_hook(VM &vm, Type *t, Str *name); // MRO 上自定义了具名实例钩子（object 自带原生不算）
+bool pyl_type_has_custom_setattr(VM &vm, Type *t);
+bool pyl_type_has_custom_delattr(VM &vm, Type *t);
+bool pyl_type_has_custom_getattribute(VM &vm, Type *t); // MRO 上有 object 之外的 __getattribute__
+bool pyl_type_has_finalizer(VM &vm, Type *t);           // MRO 上有 __del__（GC 终结预扫快判）
 // 通用描述符能力位（TF_HAS_GET/SET/DELETE）：T_WRAPPER 原生三件套 + 脚本类实例（含 property/
 // classmethod/staticmethod 子类）按其类型标志；非描述符返回 0。属性读/写/删路径共用（P4 统一）。
-uint32_t pyl_descr_kind(VM& vm, Value v);
+uint32_t pyl_descr_kind(VM &vm, Value v);
 // 取/填 (owner type, name) 的描述符目标缓存：描述符返回 true 并给出 descr/get_fn/kind 位；
 // 非描述符返回 false。缓存按 vm.type_dict_epoch 失效。
-bool     pyl_descr_cache_get(VM& vm, Type* t, Str* name, Value* descr, Value* get_fn,
-                             Value* set_fn, Value* del_fn, uint32_t* kind);
+bool pyl_descr_cache_get(VM &vm, Type *t, Str *name, Value *descr, Value *get_fn, Value *set_fn, Value *del_fn,
+                         uint32_t *kind);
 // 已取得 __set__ 目标的数据描述符写（SETFIELD kind13 热路径；异常原样上抛）
-void     pyl_descr_set_call_fn(VM& vm, Value descr, Value fn, Value obj, Value v);
+void pyl_descr_set_call_fn(VM &vm, Value descr, Value fn, Value obj, Value v);
 // CPython _PyObject_LookupSpecial 同型：沿 type(self) 的 MRO 查 name（不看实例字典），
 // 结果按描述符/普通函数绑定到 self；未命中返回 VAL_UNDEF。用于 __set_name__ 等类创建钩子。
-Value    pyl_lookup_special(VM& vm, Value self, Str* name);
+Value pyl_lookup_special(VM &vm, Value self, Str *name);
 // 三描述符构造（prim_type_call PK_PROPERTY/PK_CLASSMETHOD/PK_STATICMETHOD 承接；pk 取 PrimKind）
-Value    pyl_descr_construct(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw, uint8_t pk);
-int      pyl_lookup_attr(VM& vm, Value obj, Str* name, Value* raw);  // IC 消费：1=方法 2=值 3=慢路径（自身不重入）
-void     pyl_prepare_throw(VM& vm, Value exc);  // 登记 pending + 隐式 __context__，不抛
-[[noreturn]] void pyl_throw(VM& vm, Value exc);
-int      pyl_pcall(VM& vm, Value f, Value* args, uint32_t nargs, Value* out);  // 0 ok / 1 err(out=exc)
+Value pyl_descr_construct(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, uint8_t pk);
+int pyl_lookup_attr(VM &vm, Value obj, Str *name, Value *raw); // IC 消费：1=方法 2=值 3=慢路径（自身不重入）
+void pyl_prepare_throw(VM &vm, Value exc);                     // 登记 pending + 隐式 __context__，不抛
+[[noreturn]] void pyl_throw(VM &vm, Value exc);
+int pyl_pcall(VM &vm, Value f, Value *args, uint32_t nargs, Value *out); // 0 ok / 1 err(out=exc)
 // 原生保护调用：pyl_pcall 同款落点下运行 fn(vm, ud)——fn 内抛错（分配失败/脚本异常上抛）被本层接住，*out=异常值、返回 1
-int      pyl_pcall_native(VM& vm, void (*fn)(VM&, void*), void* ud, Value* out);
+int pyl_pcall_native(VM &vm, void (*fn)(VM &, void *), void *ud, Value *out);
 // 落点收口：供宿主侧"自带保护帧、落点后继续执行"的调用复用 pcall 的状态恢复动作
 // （roots_n 收口 / 弹半压帧 / 收缩栈顶；RAII 资源已由 C++ 展开析构）。
 // 不消费 vm.err。快照在受保护调用之前取，落点之后调用。
-void     pyl_land_recover(VM& vm, Coroutine* entry_co,
-                          CallInfo* entry_ci, uint32_t entry_top, uint32_t entry_roots_n,
-                          uint32_t pause_depth0, uint32_t addr_root_n0);
-bool     exc_is(VM& vm, Value exc, ExcKind kind);       // 异常实例是否属于该内建类别
-bool     pyl_contains(VM& vm, Value item, Value container);  // item in container
-bool     pyl_contains(VM& vm, Value item, Value container, uint32_t dst);  // B 轨
-bool     pyl_truthy(VM& vm, Value v);
-bool     pyl_truthy(VM& vm, Value v, uint32_t dst, bool invert);  // B 轨（NOT：invert=true 写反转布尔）
-uint64_t pyl_len(VM& vm, Value v);
-uint64_t pyl_len(VM& vm, Value v, uint32_t dst);  // B 轨：写 pyl_int(len)
-Value    pyl_len_val(VM& vm, uint64_t n);        // 长度 → 值：≤ INT64_MAX 给 int，否则升 bigint
+void pyl_land_recover(VM &vm, Coroutine *entry_co, CallInfo *entry_ci, uint32_t entry_top, uint32_t entry_roots_n,
+                      uint32_t pause_depth0, uint32_t addr_root_n0);
+bool exc_is(VM &vm, Value exc, ExcKind kind);                         // 异常实例是否属于该内建类别
+bool pyl_contains(VM &vm, Value item, Value container);               // item in container
+bool pyl_contains(VM &vm, Value item, Value container, uint32_t dst); // B 轨
+bool pyl_truthy(VM &vm, Value v);
+bool pyl_truthy(VM &vm, Value v, uint32_t dst, bool invert); // B 轨（NOT：invert=true 写反转布尔）
+uint64_t pyl_len(VM &vm, Value v);
+uint64_t pyl_len(VM &vm, Value v, uint32_t dst); // B 轨：写 pyl_int(len)
+Value pyl_len_val(VM &vm, uint64_t n);           // 长度 → 值：≤ INT64_MAX 给 int，否则升 bigint
 
-Value pyl_getattr(VM& vm, Value obj, Str* name);          // 含方法绑定/property
-Value pyl_getattr(VM& vm, Value obj, Str* name, uint32_t dst);  // B 轨
+Value pyl_getattr(VM &vm, Value obj, Str *name);               // 含方法绑定/property
+Value pyl_getattr(VM &vm, Value obj, Str *name, uint32_t dst); // B 轨
 // object.__getattribute__(obj, name) 默认语义：完整描述符协议，但不回落 __getattr__
-Value pyl_getattr_default(VM& vm, Value obj, Str* name);
+Value pyl_getattr_default(VM &vm, Value obj, Str *name);
 // 全吞读取（??. / getattr 三参）：命中返回 true 并写 *out
-bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out);
-bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out);
-bool pyl_trygetattr(VM& vm, Value obj, Str* name, Value* out, uint32_t dst);  // B 轨：ok?out:None
-bool pyl_trygetitem(VM& vm, Value obj, Value key, Value* out, uint32_t dst);
-void  pyl_setattr(VM& vm, Value obj, Str* name, Value v);
-Value pyl_getitem(VM& vm, Value obj, Value key);
-Value pyl_getitem(VM& vm, Value obj, Value key, uint32_t dst);  // B 轨
-void  pyl_setitem(VM& vm, Value obj, Value key, Value v);
-void  pyl_delitem(VM& vm, Value obj, Value key);
+bool pyl_trygetattr(VM &vm, Value obj, Str *name, Value *out);
+bool pyl_trygetitem(VM &vm, Value obj, Value key, Value *out);
+bool pyl_trygetattr(VM &vm, Value obj, Str *name, Value *out, uint32_t dst); // B 轨：ok?out:None
+bool pyl_trygetitem(VM &vm, Value obj, Value key, Value *out, uint32_t dst);
+void pyl_setattr(VM &vm, Value obj, Str *name, Value v);
+Value pyl_getitem(VM &vm, Value obj, Value key);
+Value pyl_getitem(VM &vm, Value obj, Value key, uint32_t dst); // B 轨
+void pyl_setitem(VM &vm, Value obj, Value key, Value v);
+void pyl_delitem(VM &vm, Value obj, Value key);
 
-Value pyl_getiter(VM& vm, Value v);                        // 迭代器/可迭代对象
-bool  pyl_iternext(VM& vm, Value iter, Value* out);        // false=耗尽；实例 __next__ 经此调用
+Value pyl_getiter(VM &vm, Value v);                // 迭代器/可迭代对象
+bool pyl_iternext(VM &vm, Value iter, Value *out); // false=耗尽；实例 __next__ 经此调用
 // 惰性原生迭代器单步推进——定义在 runtime.cpp（用ScratchMem/pyl_pcall）。
-bool  natiter_next(VM& vm, Value self, Value* out);
-Value pyl_getiter(VM& vm, Value v, uint32_t dst);          // B 轨
-bool  pyl_iternext(VM& vm, Value iter, Value* out, uint32_t dst);  // B 轨：命中写 out
+bool natiter_next(VM &vm, Value self, Value *out);
+Value pyl_getiter(VM &vm, Value v, uint32_t dst);                // B 轨
+bool pyl_iternext(VM &vm, Value iter, Value *out, uint32_t dst); // B 轨：命中写 out
 
-Str*  pyl_repr(VM& vm, Value v);
-Str*  pyl_strvalue(VM& vm, Value v);                       // str
-const char* pyl_type_name(VM& vm, Value v);                // 临时缓冲，立即使用
+Str *pyl_repr(VM &vm, Value v);
+Str *pyl_strvalue(VM &vm, Value v);         // str
+const char *pyl_type_name(VM &vm, Value v); // 临时缓冲，立即使用
 
-Value pyl_call(VM& vm, Value f, Value* args, uint32_t nargs);      // 通用调用（native/脚本）
-Value pyl_call_kw(VM& vm, Value f, Value* args, uint32_t nargs, Handle<Dict> kw);
-Value pyl_make_module_fn(VM& vm, Proto* p, Handle<Dict> env);  // 模块顶层闭包：proto 包 0 号 upvalue=env 的零参函数（eval/exec/REPL 同型）
+Value pyl_call(VM &vm, Value f, Value *args, uint32_t nargs); // 通用调用（native/脚本）
+Value pyl_call_kw(VM &vm, Value f, Value *args, uint32_t nargs, Handle<Dict> kw);
+Value pyl_make_module_fn(VM &vm, Proto *p,
+                         Handle<Dict> env); // 模块顶层闭包：proto 包 0 号 upvalue=env 的零参函数（eval/exec/REPL 同型）
 // 容错 UTF-8 解码唯一实现（object.cpp 的 str 码点口径与 codec.cpp 的 pyl_utf8_get 共用）：
 // 非法/截断/坏续字节/孤立续字节/0xF5+ 前导 → U+FFFD 且 adv=1；
 // 超长编码（含 0xC0/0xC1 前导）/代理项/>U+10FFFF → U+FFFD 且 adv=need（按整序列前进）。
-inline uint32_t pyl_utf8_decode_tolerant(const char* p, const char* end, uint32_t* adv) {
-  const unsigned char c = (unsigned char)p[0];
-  if (c < 0x80) { *adv = 1; return c; }
-  if (c >= 0xF5) { *adv = 1; return 0xFFFD; }
-  const uint32_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-  const size_t avail = end > p ? (size_t)(end - p) : 0;
-  if (need == 1 || avail < need) { *adv = 1; return 0xFFFD; }
-  uint32_t cp = c & (0xFFu >> (need + 1));
-  for (uint32_t i = 1; i < need; i++) {
-    const unsigned char cc = (unsigned char)p[i];
-    if ((cc & 0xC0) != 0x80) { *adv = 1; return 0xFFFD; }
-    cp = (cp << 6) | (cc & 0x3F);
-  }
-  static const uint32_t kMin[5] = {0, 0, 0x80u, 0x800u, 0x10000u};
-  if (cp < kMin[need] || (cp >= 0xD800u && cp <= 0xDFFFu) || cp > 0x10FFFFu) {
+inline uint32_t pyl_utf8_decode_tolerant(const char *p, const char *end, uint32_t *adv) {
+    const unsigned char c = (unsigned char)p[0];
+    if (c < 0x80) {
+        *adv = 1;
+        return c;
+    }
+    if (c >= 0xF5) {
+        *adv = 1;
+        return 0xFFFD;
+    }
+    const uint32_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+    const size_t avail = end > p ? (size_t)(end - p) : 0;
+    if (need == 1 || avail < need) {
+        *adv = 1;
+        return 0xFFFD;
+    }
+    uint32_t cp = c & (0xFFu >> (need + 1));
+    for (uint32_t i = 1; i < need; i++) {
+        const unsigned char cc = (unsigned char)p[i];
+        if ((cc & 0xC0) != 0x80) {
+            *adv = 1;
+            return 0xFFFD;
+        }
+        cp = (cp << 6) | (cc & 0x3F);
+    }
+    static const uint32_t kMin[5] = {0, 0, 0x80u, 0x800u, 0x10000u};
+    if (cp < kMin[need] || (cp >= 0xD800u && cp <= 0xDFFFu) || cp > 0x10FFFFu) {
+        *adv = need;
+        return 0xFFFD;
+    }
     *adv = need;
-    return 0xFFFD;
-  }
-  *adv = need;
-  return cp;
+    return cp;
 }
-uint32_t pyl_utf8_get(const uint8_t* p, uint32_t avail, uint32_t* adv);  // 容错解码包装（codec.cpp；底层同 pyl_utf8_decode_tolerant）
+uint32_t pyl_utf8_get(const uint8_t *p, uint32_t avail,
+                      uint32_t *adv); // 容错解码包装（codec.cpp；底层同 pyl_utf8_decode_tolerant）
 // 码点 → UTF-8（1-4 字节，返回字节数）。
-inline uint32_t pyl_utf8_enc(char* buf, uint32_t cp) {
-  if (cp < 0x80) { buf[0] = (char)cp; return 1; }
-  if (cp < 0x800) { buf[0] = (char)(0xC0 | (cp >> 6)); buf[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
-  if (cp < 0x10000) { buf[0] = (char)(0xE0 | (cp >> 12)); buf[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                      buf[2] = (char)(0x80 | (cp & 0x3F)); return 3; }
-  buf[0] = (char)(0xF0 | (cp >> 18)); buf[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
-  buf[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[3] = (char)(0x80 | (cp & 0x3F));
-  return 4;
+inline uint32_t pyl_utf8_enc(char *buf, uint32_t cp) {
+    if (cp < 0x80) {
+        buf[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        buf[0] = (char)(0xC0 | (cp >> 6));
+        buf[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        buf[0] = (char)(0xE0 | (cp >> 12));
+        buf[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        buf[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    buf[0] = (char)(0xF0 | (cp >> 18));
+    buf[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    buf[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    buf[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
 }
 // 十六进制小工具（全仓 hexval×6 份/表×5 张的唯一实身；bigint/serialize/methods/base64/lexer/regex 共用）
-inline constexpr char PYL_HEX_LC[17] = "0123456789abcdef";   // 值→小写字符
-inline constexpr char PYL_HEX_UC[17] = "0123456789ABCDEF";   // 值→大写字符（base64.b16 输出恒大写）
-inline int pyl_hexval(int c) {  // 字符→值；非法返回 -1
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
+inline constexpr char PYL_HEX_LC[17] = "0123456789abcdef"; // 值→小写字符
+inline constexpr char PYL_HEX_UC[17] = "0123456789ABCDEF"; // 值→大写字符（base64.b16 输出恒大写）
+inline int pyl_hexval(int c) {                             // 字符→值；非法返回 -1
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
 }
-Value pyl_type_of(VM& vm, Value v);
-Value pyl_create_class_call(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);  // type(name, bases, dict, **kwds) 三参建类（__create_class__ 同体；可重入）
+Value pyl_type_of(VM &vm, Value v);
+Value pyl_create_class_call(
+    VM &vm, uint32_t args_base, int nargs,
+    Handle<Dict> kw); // type(name, bases, dict, **kwds) 三参建类（__create_class__ 同体；可重入）
 // 调用元类 = 建类：meta 是被直接调用的元类（M('C',, {})）——它的身份参与元类推导，新类的元类即它
-Value pyl_create_class_as(VM& vm, Value meta, uint32_t args_base, int nargs, Handle<Dict> kw);
-[[noreturn]] void pyl_throw(VM& vm, Value exc);
-void pyl_set_pending_error(VM& vm, Value exc);  // 非抛出投递（C 插件边界用）
-[[noreturn]] void pyl_error(VM& vm, ExcKind kind, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
+Value pyl_create_class_as(VM &vm, Value meta, uint32_t args_base, int nargs, Handle<Dict> kw);
+[[noreturn]] void pyl_throw(VM &vm, Value exc);
+void pyl_set_pending_error(VM &vm, Value exc); // 非抛出投递（C 插件边界用）
+[[noreturn]] void pyl_error(VM &vm, ExcKind kind, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 // 预置 MemoryError 单例直抛
-[[noreturn]] void pyl_throw_oom(VM& vm, size_t size);
+[[noreturn]] void pyl_throw_oom(VM &vm, size_t size);
 // 关键区禁 GC：disable 计数加一
-void pyl_gc_disable(VM& vm);
-void pyl_gc_enable(VM& vm);
-bool pyl_gc_is_disabled(const VM& vm);
+void pyl_gc_disable(VM &vm);
+void pyl_gc_enable(VM &vm);
+bool pyl_gc_is_disabled(const VM &vm);
 // 落点所在帧的出口断言（APICHECK 档）：本层之下不该还有没析构的 GcPause 守卫。
-inline void pyl_gc_pause_exit_check(VM& vm, uint32_t depth0, const char* where) {
+inline void pyl_gc_pause_exit_check(VM &vm, uint32_t depth0, const char *where) {
 #ifdef PYLUA_APICHECK
-  if (vm.pause_n != depth0) {
-    fprintf(stderr, "[apicheck] %s: 禁 GC 守卫析构残留（%u 项，进入时 %u）\n",
-            where, vm.pause_n, depth0);
-    abort();
-  }
+    if (vm.pause_n != depth0) {
+        fprintf(stderr, "[apicheck] %s: 禁 GC 守卫析构残留（%u 项，进入时 %u）\n", where, vm.pause_n, depth0);
+        abort();
+    }
 #else
-  (void)vm; (void)depth0; (void)where;
+    (void)vm;
+    (void)depth0;
+    (void)where;
 #endif
 }
-Value pyl_make_exc(VM& vm, ExcKind kind, const char* msg);
-[[noreturn]] void pyl_throw_system_exit(VM& vm, Value* args, uint32_t nargs);
+Value pyl_make_exc(VM &vm, ExcKind kind, const char *msg);
+[[noreturn]] void pyl_throw_system_exit(VM &vm, Value *args, uint32_t nargs);
 // OSError 带 errno 抛出
-[[noreturn]] void pyl_os_error(VM& vm, int eno, Str* filename = nullptr);
-Value pyl_resume(VM& vm, Coroutine* co, Value arg, bool* errored);
-Coroutine* pyl_new_coroutine_tmp(VM& vm, Value func, Handle<List> args);
-void pyl_gen_close_for_gc(VM& vm, Coroutine* co);  // GC 终结：执行 finally（静默吞异常）
-Value pyl_arith(VM& vm, Op op, Value a, Value b);
-Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b);
-Value pyl_unary(VM& vm, Op op, Value a);
-Value pyl_arith(VM& vm, Op op, Value a, Value b, uint32_t dst);        // B 轨：算毕写回 ci->base[dst]
-Value pyl_arith_inplace(VM& vm, Op op, Value a, Value b, uint32_t dst);
-Value pyl_unary(VM& vm, Op op, Value a, uint32_t dst);
-int   pyl_run_function(VM& vm, Value f);          // 0 ok / 1 未捕获（已打印 traceback）
+[[noreturn]] void pyl_os_error(VM &vm, int eno, Str *filename = nullptr);
+Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored);
+Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> args);
+void pyl_gen_close_for_gc(VM &vm, Coroutine *co); // GC 终结：执行 finally（静默吞异常）
+Value pyl_arith(VM &vm, Op op, Value a, Value b);
+Value pyl_arith_inplace(VM &vm, Op op, Value a, Value b);
+Value pyl_unary(VM &vm, Op op, Value a);
+Value pyl_arith(VM &vm, Op op, Value a, Value b, uint32_t dst); // B 轨：算毕写回 ci->base[dst]
+Value pyl_arith_inplace(VM &vm, Op op, Value a, Value b, uint32_t dst);
+Value pyl_unary(VM &vm, Op op, Value a, uint32_t dst);
+int pyl_run_function(VM &vm, Value f); // 0 ok / 1 未捕获（已打印 traceback）
 
-Module* pyl_import_module(VM& vm, Str* name);
-Str*   pyl_resolve_import(VM& vm, Str* name);
-void   pyl_set_script_dir(VM& vm, const char* dir);  // import 查找序中的脚本目录（sys.path[0]；per-VM）
-void   pyl_add_path(VM& vm, const char* dir);
-char*  pyl_read_file(const char* path, uint32_t* out_len);  // 整文件读入（malloc；诊断回显共用）
+Module *pyl_import_module(VM &vm, Str *name);
+Str *pyl_resolve_import(VM &vm, Str *name);
+void pyl_set_script_dir(VM &vm, const char *dir); // import 查找序中的脚本目录（sys.path[0]；per-VM）
+void pyl_add_path(VM &vm, const char *dir);
+char *pyl_read_file(const char *path, uint32_t *out_len); // 整文件读入（malloc；诊断回显共用）
 // 路径绝对化（模块 __file__ 用；CPython 3.9+ 同语义）：相对路径按当前目录展开，再做词法规范化
 // （os.path.normpath 同型：丢弃 "." 段、".." 抵消、连续分隔符合一；分隔符种类不互换）。
 // 已是绝对路径同样规范化；字节直通（不经编码转换）。返回 malloc 缓冲（调用方 free）；path 为空返回 nullptr
-char*  pyl_abs_path(const char* path);
+char *pyl_abs_path(const char *path);
 // pyl_abs_path 的 Str 形态（__file__ 注入用）；path 为空返回 nullptr
-Str*   pyl_str_abs_path(VM& vm, const char* path);
+Str *pyl_str_abs_path(VM &vm, const char *path);
 // 诊断：从文件缓冲提取 1 基第 line 行（去 \r\n，截断至 outcap-1）；成功返回 true
-bool   pyl_diag_extract_line(const char* buf, uint32_t len, uint32_t line,
-                             char* out, uint32_t outcap);
-int     pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname);
-int     pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Handle<Dict> env);  // REPL 持久 env
-int     pyl_run_proto(VM& vm, Proto* p, Handle<Dict> env);  // 执行已编译 Proto（.plc）
+bool pyl_diag_extract_line(const char *buf, uint32_t len, uint32_t line, char *out, uint32_t outcap);
+int pyl_run_source(VM &vm, const char *src, uint32_t len, const char *chunkname);
+int pyl_run_source_env(VM &vm, const char *src, uint32_t len, const char *chunkname, Handle<Dict> env); // REPL 持久 env
+int pyl_run_proto(VM &vm, Proto *p, Handle<Dict> env); // 执行已编译 Proto（.plc）
 // 脚本文件入口（同上三者的重载）：另把 file 的绝对路径写入执行环境的 __file__（每次调用按 file 覆写）。
 // 无 file 的重载不定义 __file__——-c / REPL / 宿主 run_source 语义（CPython 同）
-int     pyl_run_source(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* file);
-int     pyl_run_source_env(VM& vm, const char* src, uint32_t len, const char* chunkname, Handle<Dict> env,
-                           const char* file);
-int     pyl_run_proto(VM& vm, Proto* p, Handle<Dict> env, const char* file);
-void    pyl_print_exc(VM& vm, Value exc);  // 宿主 / CLI 层：按顶层未捕获异常的格式打印已捕获的异常（须在保护调用下）
+int pyl_run_source(VM &vm, const char *src, uint32_t len, const char *chunkname, const char *file);
+int pyl_run_source_env(VM &vm, const char *src, uint32_t len, const char *chunkname, Handle<Dict> env,
+                       const char *file);
+int pyl_run_proto(VM &vm, Proto *p, Handle<Dict> env, const char *file);
+void pyl_print_exc(VM &vm, Value exc); // 宿主 / CLI 层：按顶层未捕获异常的格式打印已捕获的异常（须在保护调用下）
 
 // 编译 API（compiler/）
-Proto* pyl_compile(VM& vm, const char* src, uint32_t len, const char* chunkname, const char* modname,
+Proto *pyl_compile(VM &vm, const char *src, uint32_t len, const char *chunkname, const char *modname,
                    bool allow_top_return = false, bool strip = false);
-bool   pyl_repl_is_expr(VM& vm, const char* src, uint32_t len, const char* chunkname);  // REPL：顶层单表达式判定
-void   pyl_dump_proto(Proto* p, FILE* f, int indent);      // 反汇编
+bool pyl_repl_is_expr(VM &vm, const char *src, uint32_t len, const char *chunkname); // REPL：顶层单表达式判定
+void pyl_dump_proto(Proto *p, FILE *f, int indent);                                  // 反汇编
 // 字节码寄存器上界：单条指令 / 整段代码触及的最高寄存器 + 1。
-int    pyl_inst_reg_hi(Instruction inst);
-int    pyl_code_reg_bound(const Instruction* code, uint32_t n);
+int pyl_inst_reg_hi(Instruction inst);
+int pyl_code_reg_bound(const Instruction *code, uint32_t n);
 
 // .plc 序列化（compiler/serial.cpp）
-#define PYL_PLC_VER_PLAIN 18  // v18：追加局部变量调试信息（varnames/localvars 两段）；只接受当前版本（明文 v18 / 加密 v19），其它版本拒收
-#define PYL_PLC_VER_CRYPT 19  // 同步 bump（避免旧版 VM 读取新指令/新段）
-bool pyl_serialize(VM& vm, Proto* p, const char* path, bool plain = false, bool strip = false);
-Proto* pyl_deserialize(VM& vm, const char* path);
-Proto* pyl_deserialize_buf(VM& vm, const uint8_t* data, size_t sz, const char* origin);
+#define PYL_PLC_VER_PLAIN                                                                                              \
+    18 // v18：追加局部变量调试信息（varnames/localvars 两段）；只接受当前版本（明文 v18 / 加密 v19），其它版本拒收
+#define PYL_PLC_VER_CRYPT 19 // 同步 bump（避免旧版 VM 读取新指令/新段）
+bool pyl_serialize(VM &vm, Proto *p, const char *path, bool plain = false, bool strip = false);
+Proto *pyl_deserialize(VM &vm, const char *path);
+Proto *pyl_deserialize_buf(VM &vm, const uint8_t *data, size_t sz, const char *origin);
 // .plc 版本号（"PyL\0" 之后的 u32）
-uint32_t pyl_plc_version(const uint8_t* data, size_t sz);
+uint32_t pyl_plc_version(const uint8_t *data, size_t sz);
 
-int    pyl_aio_socket(VM& vm);
-int    pyl_aio_listen(VM& vm, int port);      // 仅环回监听（安全默认）；-1 失败
-int    pyl_aio_local_port(VM& vm, int fd);
-int    pyl_aio_connect(VM& vm, int fd, const char* host, int port);  // → token；-1 失败
-int    pyl_aio_recv(VM& vm, int fd, int maxlen);                     // → token
-int    pyl_aio_send(VM& vm, int fd, const char* data, uint32_t len); // → token
-int    pyl_aio_accept(VM& vm, int lfd);                              // → token
-void   pyl_aio_close(VM& vm, int fd);
-size_t pyl_aio_pending(VM& vm);
-void   pyl_aio_poll_take(VM& vm, int timeout_ms, Handle<List> out);  // poll+取事件（tuple 列表）
+int pyl_aio_socket(VM &vm);
+int pyl_aio_listen(VM &vm, int port); // 仅环回监听（安全默认）；-1 失败
+int pyl_aio_local_port(VM &vm, int fd);
+int pyl_aio_connect(VM &vm, int fd, const char *host, int port);  // → token；-1 失败
+int pyl_aio_recv(VM &vm, int fd, int maxlen);                     // → token
+int pyl_aio_send(VM &vm, int fd, const char *data, uint32_t len); // → token
+int pyl_aio_accept(VM &vm, int lfd);                              // → token
+void pyl_aio_close(VM &vm, int fd);
+size_t pyl_aio_pending(VM &vm);
+void pyl_aio_poll_take(VM &vm, int timeout_ms, Handle<List> out); // poll+取事件（tuple 列表）
 // 跨线程唤醒：warm=登记等待前置（owner 线程，保证唤醒通道就绪）
-void*  pyl_aio_warm(VM& vm);
-void*  pyl_aio_wake_handle(VM& vm);  // 本 VM 的唤醒句柄；未 warm 过返回 nullptr
-bool   pyl_aio_wake(void* wake_handle);
-void   pyl_aio_wake_ref(void* wake_handle);
-void   pyl_aio_wake_unref(void* wake_handle);
-void   pyl_aio_destroy(VM& vm);
+void *pyl_aio_warm(VM &vm);
+void *pyl_aio_wake_handle(VM &vm); // 本 VM 的唤醒句柄；未 warm 过返回 nullptr
+bool pyl_aio_wake(void *wake_handle);
+void pyl_aio_wake_ref(void *wake_handle);
+void pyl_aio_wake_unref(void *wake_handle);
+void pyl_aio_destroy(VM &vm);
 
 // ---- v6：asyncio 事件桥 ----
-int  pyl_aio_watch(VM& vm, void* owner, int fd, uint32_t mask, int64_t token, uint32_t flags);
-int  pyl_aio_watch_cb(VM& vm, void* owner, int fd, uint32_t mask, int64_t token,
-                      uint32_t flags, pyl_cfun_t fn, void* user, PluginObj* owner_obj = nullptr);
-int  pyl_aio_unwatch(VM& vm, void* owner, int fd, uint32_t mask, int64_t token);
-int  pyl_aio_post(void* wake_handle, void* owner, pyl_cfun_t fn, void* user,
-                  pyl_value payload, uint32_t flags);
-int  pyl_aio_drain_posts(VM& vm);              // 返回本次执行的回调数
+int pyl_aio_watch(VM &vm, void *owner, int fd, uint32_t mask, int64_t token, uint32_t flags);
+int pyl_aio_watch_cb(VM &vm, void *owner, int fd, uint32_t mask, int64_t token, uint32_t flags, pyl_cfun_t fn,
+                     void *user, PluginObj *owner_obj = nullptr);
+int pyl_aio_unwatch(VM &vm, void *owner, int fd, uint32_t mask, int64_t token);
+int pyl_aio_post(void *wake_handle, void *owner, pyl_cfun_t fn, void *user, pyl_value payload, uint32_t flags);
+int pyl_aio_drain_posts(VM &vm); // 返回本次执行的回调数
 // GC 标记期枚举 aio_post 队列的 payload（回调只准置灰/改写槽，禁分配/禁 VM api；持 w->m 锁）
-void pyl_aio_mark_posts(VM& vm, void (*cb)(void* ud, Value* slot), void* ud);
-void pyl_aio_release_owner(VM& vm, void* owner);  // GC 回收插件对象：摘登记 + 丢排队回调
-int  pyl_aio_running(VM& vm);                  // 1 = 事件循环运行中
+void pyl_aio_mark_posts(VM &vm, void (*cb)(void *ud, Value *slot), void *ud);
+void pyl_aio_release_owner(VM &vm, void *owner); // GC 回收插件对象：摘登记 + 丢排队回调
+int pyl_aio_running(VM &vm);                     // 1 = 事件循环运行中
 
 // 同步（阻塞）socket 底座与 async 族隔离：不经 AioState/IOCP，fd 恒阻塞
-int    pyl_net_connect(const char* host, int port);           // → fd；-1 失败
-int    pyl_net_send(int fd, const char* data, uint32_t len);  // → 已发字节数；-1 失败
-int    pyl_net_recv(int fd, char* buf, int maxlen);           // >0 数据；0 对端关闭；-1 错误
-void   pyl_net_close(int fd);
-int    pyl_net_listen(const char* host, int port, int* out_port);  // → lfd；host ''=全接口
-int    pyl_net_accept(int lfd);                               // → conn fd；-1 失败
+int pyl_net_connect(const char *host, int port);          // → fd；-1 失败
+int pyl_net_send(int fd, const char *data, uint32_t len); // → 已发字节数；-1 失败
+int pyl_net_recv(int fd, char *buf, int maxlen);          // >0 数据；0 对端关闭；-1 错误
+void pyl_net_close(int fd);
+int pyl_net_listen(const char *host, int port, int *out_port); // → lfd；host ''=全接口
+int pyl_net_accept(int lfd);                                   // → conn fd；-1 失败
 
 // threads 模块底座：Lua 式多 universe——每线程独立 VM（vm_create 全隔离），消息传递拷贝语义（serialize 编码字节）。
-void pyl_channel_unref(int cid);           // T_CHANNEL GC 回收（refs--；0 → 删除实体）
-void pyl_thread_unref(int tid);            // T_THREAD GC 回收（done 且无人 join → 清理）
-void pyl_threads_note_vm_destroy(VM& vm);  // vm_destroy 前：清除指向该 VM 的等待登记
-void pyl_threads_shutdown(bool join_all);  // 进程退出：join 非守护线程 / detach 守护线程
-void pyl_vm_state_destroy(VM& vm);         // vm_destroy：释放插件私有状态链（在 gc_free_all 之后）
-void rt_register_threads(VM& vm);          // natives 注入 threads 模块（模块由 prelude 建立）
-void pyl_run_threads_module(VM& vm);       // threads 懒加载（首次 import 时编译+注入；prelude.cpp）
+void pyl_channel_unref(int cid);          // T_CHANNEL GC 回收（refs--；0 → 删除实体）
+void pyl_thread_unref(int tid);           // T_THREAD GC 回收（done 且无人 join → 清理）
+void pyl_threads_note_vm_destroy(VM &vm); // vm_destroy 前：清除指向该 VM 的等待登记
+void pyl_threads_shutdown(bool join_all); // 进程退出：join 非守护线程 / detach 守护线程
+void pyl_vm_state_destroy(VM &vm);        // vm_destroy：释放插件私有状态链（在 gc_free_all 之后）
+void rt_register_threads(VM &vm);         // natives 注入 threads 模块（模块由 prelude 建立）
+void pyl_run_threads_module(VM &vm);      // threads 懒加载（首次 import 时编译+注入；prelude.cpp）
 
-void rt_register_core(VM& vm);
-void rt_register_methods(VM& vm);
-void rt_register_stdlib(VM& vm);
-Value sy_breakpointhook(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);  // breakpoint() 默认钩子
+void rt_register_core(VM &vm);
+void rt_register_methods(VM &vm);
+void rt_register_stdlib(VM &vm);
+Value sy_breakpointhook(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw); // breakpoint() 默认钩子
 
 // ---- 调试体系（runtime/monitoring.cpp） ----
-void rt_register_monitoring(VM& vm);          // sys.monitoring / sys._getframe 等
-MonitorState* mon_state(VM& vm);              // 懒建 vm.mon
-void mon_destroy(VM& vm);                     // vm_destroy：丢弃监控状态
-bool mon_instruction_head(VM& vm, Proto* p, CallInfo* ci, uint32_t off);  // LINE/INSTRUCTION
-void mon_py_start(VM& vm, CallInfo* ci, bool resume);                     // PY_START/PY_RESUME
-bool mon_call_event(VM& vm, Proto* p, uint32_t off, Value callable, Value arg0);
-bool mon_return_event(VM& vm, Proto* p, uint32_t off, Value value);
-bool mon_yield_event(VM& vm, Proto* p, uint32_t off, Value value);
-bool mon_branch_event(VM& vm, Proto* p, uint32_t off, uint32_t dest, bool unconditional);
-void mon_raise_landing(VM& vm);               // 落点：RAISE/RERAISE
-void mon_unwind_frame(VM& vm, CallInfo* ci);  // 帧被异常弹出：PY_UNWIND + 帧失效
-void mon_exception_handled(VM& vm, CallInfo* ci, uint32_t off);
-void mon_stop_iteration(VM& vm, Proto* p, uint32_t off, Value value);  // FORITER/FORLOOP 耗尽
-bool mon_c_events_active(VM& vm);             // C_RETURN/C_RAISE 活跃（IC 让路）
-Value mon_native_call(VM& vm, NativeFn fn, uint32_t args_base, int nargs, Handle<Dict> kw,
-                      Value callable, Proto* p, uint32_t off);
-void mon_frame_pop(VM& vm, CallInfo* ci);     // 正常弹帧：移出帧缓存并失效
-void mon_frame_pop_dead(VM& vm, CallInfo* ci);  // 协程回收路径：失效缓存项但不 rehash 字典
-                                                //（GC 清扫回调内禁止可抛错的分配）
-Value mon_frame_for(VM& vm, CallInfo* ci, Coroutine* owner = nullptr);
-Value mon_frame_at_depth(VM& vm, int64_t depth);
-Value mon_code_for(VM& vm, Proto* p);
-bool mon_frame_getattr(VM& vm, FrameObj* f, Str* name, Value* out);
-bool mon_frame_setattr(VM& vm, FrameObj* f, Str* name, Value v);
-Str* mon_frame_repr(VM& vm, FrameObj* f);
+void rt_register_monitoring(VM &vm);                                     // sys.monitoring / sys._getframe 等
+MonitorState *mon_state(VM &vm);                                         // 懒建 vm.mon
+void mon_destroy(VM &vm);                                                // vm_destroy：丢弃监控状态
+bool mon_instruction_head(VM &vm, Proto *p, CallInfo *ci, uint32_t off); // LINE/INSTRUCTION
+void mon_py_start(VM &vm, CallInfo *ci, bool resume);                    // PY_START/PY_RESUME
+bool mon_call_event(VM &vm, Proto *p, uint32_t off, Value callable, Value arg0);
+bool mon_return_event(VM &vm, Proto *p, uint32_t off, Value value);
+bool mon_yield_event(VM &vm, Proto *p, uint32_t off, Value value);
+bool mon_branch_event(VM &vm, Proto *p, uint32_t off, uint32_t dest, bool unconditional);
+void mon_raise_landing(VM &vm);              // 落点：RAISE/RERAISE
+void mon_unwind_frame(VM &vm, CallInfo *ci); // 帧被异常弹出：PY_UNWIND + 帧失效
+void mon_exception_handled(VM &vm, CallInfo *ci, uint32_t off);
+void mon_stop_iteration(VM &vm, Proto *p, uint32_t off, Value value); // FORITER/FORLOOP 耗尽
+bool mon_c_events_active(VM &vm);                                     // C_RETURN/C_RAISE 活跃（IC 让路）
+Value mon_native_call(VM &vm, NativeFn fn, uint32_t args_base, int nargs, Handle<Dict> kw, Value callable, Proto *p,
+                      uint32_t off);
+void mon_frame_pop(VM &vm, CallInfo *ci);      // 正常弹帧：移出帧缓存并失效
+void mon_frame_pop_dead(VM &vm, CallInfo *ci); // 协程回收路径：失效缓存项但不 rehash 字典
+                                               // （GC 清扫回调内禁止可抛错的分配）
+Value mon_frame_for(VM &vm, CallInfo *ci, Coroutine *owner = nullptr);
+Value mon_frame_at_depth(VM &vm, int64_t depth);
+Value mon_code_for(VM &vm, Proto *p);
+bool mon_frame_getattr(VM &vm, FrameObj *f, Str *name, Value *out);
+bool mon_frame_setattr(VM &vm, FrameObj *f, Str *name, Value v);
+Str *mon_frame_repr(VM &vm, FrameObj *f);
 // 函数 __code__ 载体（object.cpp；monitoring 的 Code 缓存复用同一构造）
-Value pyl_code_from_proto(VM& vm, Proto* p);
-Value pyl_ser_dumps(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);
-Value pyl_ser_loads(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);
-Value pyl_ser_register(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);
-Value pyl_ser_registry(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+Value pyl_code_from_proto(VM &vm, Proto *p);
+Value pyl_ser_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+Value pyl_ser_loads(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+Value pyl_ser_register(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+Value pyl_ser_registry(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 // 内部字节入口（不进脚本 API）：编码缓冲所有权交调用方（malloc/free）；loads 直接解析外部字节。
-bool pyl_ser_dumps_buf(VM& vm, Value v, char** p, uint32_t* n);
-Value pyl_ser_loads_buf(VM& vm, const char* p, uint32_t n, Handle<Dict> classes);
-void rt_register_re(VM& vm);        // re 模块（regex.cpp）
-void*   pyl_dylib_open(const char* path, char* errbuf, int errcap);  // → LibCtx；失败 nullptr+errbuf
-void*   pyl_dylib_sym(void* lib, const char* sym);                   // → 符号地址；失败 nullptr
-void    rt_register_loadlib(VM& vm);  // loadlib 内建 + 插件入口包装助手（runtime/loadlib.cpp）
+bool pyl_ser_dumps_buf(VM &vm, Value v, char **p, uint32_t *n);
+Value pyl_ser_loads_buf(VM &vm, const char *p, uint32_t n, Handle<Dict> classes);
+void rt_register_re(VM &vm);                                      // re 模块（regex.cpp）
+void *pyl_dylib_open(const char *path, char *errbuf, int errcap); // → LibCtx；失败 nullptr+errbuf
+void *pyl_dylib_sym(void *lib, const char *sym);                  // → 符号地址；失败 nullptr
+void rt_register_loadlib(VM &vm); // loadlib 内建 + 插件入口包装助手（runtime/loadlib.cpp）
 // import .pil 分支共用：把已解析的插件入口符号包成可调用 Native（ExtFn 盒随 Native 回收）
-Value   pyl_ext_wrap_entry(VM& vm, void* fn, void* user, const char* name);
+Value pyl_ext_wrap_entry(VM &vm, void *fn, void *user, const char *name);
 // C ABI 表实例（v5 = v1 表尾追加 v2–v5 槽；runtime/loadlib.cpp 定义；object.cpp T_PLUGIN 分发共用）
 extern const pyl_ApiV1 pyl_ext_api_v1;
 // ---- ABI v5：插件对象类型/属性/GC ----
 // hooks->flags 是否置了 PYL_OBJ_ALLOW_ATTRS（旧 v4 表 struct_size 尚未覆盖 flags → 恒 false）
-inline bool plugin_allows_attrs(const pyl_obj_hooks* hk) {
-  return hk && PYL_OBJ_HAS(hk, flags) && (hk->flags & PYL_OBJ_ALLOW_ATTRS) != 0;
+inline bool plugin_allows_attrs(const pyl_obj_hooks *hk) {
+    return hk && PYL_OBJ_HAS(hk, flags) && (hk->flags & PYL_OBJ_ALLOW_ATTRS) != 0;
 }
-Type* pyl_plugin_type(VM& vm, const pyl_obj_hooks* hooks);   // 懒建/命中 per-VM 类型缓存（runtime.cpp）
-void  pyl_plugin_types_destroy(VM& vm);                     // vm_destroy：释放缓存节点（Type 随 GC）
-void  gc_barrier_value(VM& vm, Value v);                    // 插件 barrier 槽：增量 major 把新值置灰
+Type *pyl_plugin_type(VM &vm, const pyl_obj_hooks *hooks); // 懒建/命中 per-VM 类型缓存（runtime.cpp）
+void pyl_plugin_types_destroy(VM &vm);                     // vm_destroy：释放缓存节点（Type 随 GC）
+void gc_barrier_value(VM &vm, Value v);                    // 插件 barrier 槽：增量 major 把新值置灰
 // 插件 __call__ 钩子分发：设置/恢复 ext 帧上下文，异常在本地保护帧恢复后重抛（vm.cpp precall）
-Value pyl_ext_plugin_call(VM& vm, PluginObj* po, uint32_t args_base, int nargs, Handle<Dict> kw);
+Value pyl_ext_plugin_call(VM &vm, PluginObj *po, uint32_t args_base, int nargs, Handle<Dict> kw);
 // ABI v8 钩子桥：内部 Value ↔ 句柄转换、临时帧建立/回收、ext_self 设置/恢复。
-Value pyl_ext_hook_getattr(VM& vm, PluginObj* po, Str* name, int* err);
-int   pyl_ext_hook_setattr(VM& vm, PluginObj* po, Str* name, Value v);
-Value pyl_ext_hook_getitem(VM& vm, PluginObj* po, Value key, int* err);
-int   pyl_ext_hook_contains(VM& vm, PluginObj* po, Value item, int* err);
-int   pyl_ext_hook_iter(VM& vm, PluginObj* po, Value* out);
-int   pyl_ext_hook_next(VM& vm, PluginObj* po, Value* out);
-int64_t pyl_ext_hook_len(VM& vm, PluginObj* po, int* err);
-Value pyl_ext_hook_repr(VM& vm, PluginObj* po, int* err);
-char* pyl_zip_read_entry(VM& vm, const char* zip_path, const char* entry, uint32_t* out_len);
-bool  pyl_zip_locate(VM& vm, const char* zip_path, const char* entry);
-char* pyl_zip_extract(VM& vm, const char* zip_path, const char* entry);  // 返回真实路径（malloc）
-void  pyl_zip_destroy(VM& vm);   // vm_destroy：读者 end + 落魄写态 finalize
-void  rt_register_zip(VM& vm);   // zipfile 底座 natives（__zip_* / __zipw_*；core/zip.cpp）
-void  rt_register_zlib(VM& vm);  // zlib 模块（runtime/zlib_mod.cpp）
-void  rt_register_decimal_core(VM& vm);  // _decimal 模块（decimal 核心原语；runtime/decimal_mod.cpp）
-void  rt_register_base64_core(VM& vm);
-void  rt_register_csv(VM& vm);           // _csv 模块（csv 解析/写出内核；runtime/csv_mod.cpp；前端 stdlib/csv.pyl）
+Value pyl_ext_hook_getattr(VM &vm, PluginObj *po, Str *name, int *err);
+int pyl_ext_hook_setattr(VM &vm, PluginObj *po, Str *name, Value v);
+Value pyl_ext_hook_getitem(VM &vm, PluginObj *po, Value key, int *err);
+int pyl_ext_hook_contains(VM &vm, PluginObj *po, Value item, int *err);
+int pyl_ext_hook_iter(VM &vm, PluginObj *po, Value *out);
+int pyl_ext_hook_next(VM &vm, PluginObj *po, Value *out);
+int64_t pyl_ext_hook_len(VM &vm, PluginObj *po, int *err);
+Value pyl_ext_hook_repr(VM &vm, PluginObj *po, int *err);
+char *pyl_zip_read_entry(VM &vm, const char *zip_path, const char *entry, uint32_t *out_len);
+bool pyl_zip_locate(VM &vm, const char *zip_path, const char *entry);
+char *pyl_zip_extract(VM &vm, const char *zip_path, const char *entry); // 返回真实路径（malloc）
+void pyl_zip_destroy(VM &vm);                                           // vm_destroy：读者 end + 落魄写态 finalize
+void rt_register_zip(VM &vm);          // zipfile 底座 natives（__zip_* / __zipw_*；core/zip.cpp）
+void rt_register_zlib(VM &vm);         // zlib 模块（runtime/zlib_mod.cpp）
+void rt_register_decimal_core(VM &vm); // _decimal 模块（decimal 核心原语；runtime/decimal_mod.cpp）
+void rt_register_base64_core(VM &vm);
+void rt_register_csv(VM &vm); // _csv 模块（csv 解析/写出内核；runtime/csv_mod.cpp；前端 stdlib/csv.pyl）
 // _csv 对象面（csv_mod.cpp；core/vm 经此委托，状态机不外泄）
-Value csv_dialect_construct(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw);
-bool  csv_dialect_getattr(VM& vm, CsvDialect* d, Str* name, Value* out);
-bool  csv_reader_next(VM& vm, Value reader, Value* out);   // false=耗尽；错误经 pyl_error/csv_throw 上抛
-void rt_run_prelude(VM& vm);
-void pyl_load_stdlib(VM& vm);
+Value csv_dialect_construct(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+bool csv_dialect_getattr(VM &vm, CsvDialect *d, Str *name, Value *out);
+bool csv_reader_next(VM &vm, Value reader, Value *out); // false=耗尽；错误经 pyl_error/csv_throw 上抛
+void rt_run_prelude(VM &vm);
+void pyl_load_stdlib(VM &vm);
 // 懒载内嵌回退：embed 构建下LAZY 名单模块无磁盘文件也可 import；非 embed 构建恒 nullptr
-Module* pyl_import_embedded(VM& vm, const char* stem);
-void pyl_set_argv(VM& vm, int argc, char** argv);
-Value native_register_module(VM& vm, const char* modname);   // 返回 Module，往其 globals 塞函数
+Module *pyl_import_embedded(VM &vm, const char *stem);
+void pyl_set_argv(VM &vm, int argc, char **argv);
+Value native_register_module(VM &vm, const char *modname); // 返回 Module，往其 globals 塞函数
 
 // number↔string（core/strconv.cpp）
-Str*  int_to_str(VM& vm, int64_t i);
-Str*  dbl_repr(VM& vm, double d);
-uint32_t dbl_repr_to(char* buf, double d);  // 最少 64 字节缓冲；写入最短往返 repr，返回长度（不分配）
-bool  str_to_int64(const char* s, uint32_t n, int64_t* out);   // 十进制整数
-bool  str_to_double(const char* s, uint32_t n, double* out);
+Str *int_to_str(VM &vm, int64_t i);
+Str *dbl_repr(VM &vm, double d);
+uint32_t dbl_repr_to(char *buf, double d);                  // 最少 64 字节缓冲；写入最短往返 repr，返回长度（不分配）
+bool str_to_int64(const char *s, uint32_t n, int64_t *out); // 十进制整数
+bool str_to_double(const char *s, uint32_t n, double *out);
 // locale 无关的 strtod：宿主 setlocale 后 '.' 可能不再是小数点（如德/法 locale），
 // 直接用 strtod 会把 "1.5" 静默解析成 1。要求整串被消费（词法字面量/PLC/float() 同口径）。
-bool  str_to_double_l10n(const char* s, double* out);
-bool  num_underscores_ok(const char* s, uint32_t n, int base);  // 数字串下划线位置：只能夹在两个数字之间
+bool str_to_double_l10n(const char *s, double *out);
+bool num_underscores_ok(const char *s, uint32_t n, int base); // 数字串下划线位置：只能夹在两个数字之间
 
 // format 精简规格（core/strconv.cpp）：[[fill]align][width][.prec][type]
-Str*  format_value(VM& vm, Value v, Str* spec);
+Str *format_value(VM &vm, Value v, Str *spec);
 // printf 风格 "fmt % ..."（%s %r %d %i %f %g %e %x %X %o %c %%，含宽/精度/对齐）
-Str*  str_percent_format(VM& vm, Str* fmt, Value rhs);
+Str *str_percent_format(VM &vm, Str *fmt, Value rhs);
 
 // ---------------- GC pin：native 内新建对象的临时根 ----------------
 // native（构造器/内置函数）在 C 局部新建容器后
-void stack_ensure(VM& vm, Coroutine* co, uint32_t need);
-void stack_shrink_memory(VM& vm, Coroutine* co);
+void stack_ensure(VM &vm, Coroutine *co, uint32_t need);
+void stack_shrink_memory(VM &vm, Coroutine *co);
 // 预留虚拟地址栈（item 6）：os_out=1 时栈永不搬移（grow=commit）；失败返回 nullptr 由调用方回退 alloc_fn。
-Value* stack_reserve(VM& vm, uint32_t want, uint32_t* size_out, uint8_t* os_out);
-void   stack_release(VM& vm, Value* p, uint32_t size, uint8_t os);
+Value *stack_reserve(VM &vm, uint32_t want, uint32_t *size_out, uint8_t *os_out);
+void stack_release(VM &vm, Value *p, uint32_t size, uint8_t os);
 // 裸 malloc/calloc 缓冲属主（pyl_read_file / pyl_zip_read_entry / pyl_zip_extract 等的返回值）：
 // 依赖标准 C++ RAII（~RawBufOwner()）在异常展开/作用域退出时确定性释放；正常出口必须先 free 再置空 p。
 struct RawBufOwner {
-  char* p = nullptr;
-  ~RawBufOwner() { free(p); }
+    char *p = nullptr;
+    ~RawBufOwner() { free(p); }
 };
-void* pyl_realloc_checked(VM& vm, void* p, size_t oldsz, size_t newsz);
-// 栈顶收缩：[new_top, old_top) 槽清 VAL_NONE。栈收缩=槽死亡契约：不清则帧间残留死值在后续深调用把 top 推回时落入根扫描区，mark 已回收对象 → UAF 写。
-inline void stack_shrink_top(Coroutine* co, uint32_t new_top) {
-  uint32_t old = co->stack_top;
+void *pyl_realloc_checked(VM &vm, void *p, size_t oldsz, size_t newsz);
+// 栈顶收缩：[new_top, old_top) 槽清 VAL_NONE。栈收缩=槽死亡契约：不清则帧间残留死值在后续深调用把 top
+// 推回时落入根扫描区，mark 已回收对象 → UAF 写。
+inline void stack_shrink_top(Coroutine *co, uint32_t new_top) {
+    uint32_t old = co->stack_top;
 #ifdef PYLUA_APICHECK
-  if (new_top > co->stacksize) {  // 栈协议 APICHECK（Lua -DLUA_USE_APICHECK 同型）
-    fprintf(stderr, "[apicheck] shrink_top 越界: %u > stacksize %u\n", new_top, co->stacksize);
-    abort();
-  }
+    if (new_top > co->stacksize) { // 栈协议 APICHECK（Lua -DLUA_USE_APICHECK 同型）
+        fprintf(stderr, "[apicheck] shrink_top 越界: %u > stacksize %u\n", new_top, co->stacksize);
+        abort();
+    }
 #endif
-  if (new_top < old) {
+    if (new_top < old) {
+        co->stack_top = new_top;
+        for (uint32_t i = new_top; i < old; i++)
+            co->stack[i] = VAL_NONE;
+    } else if (new_top > old) {
+        co->stack_top = new_top; // 语义完整性：入帧 bump 仍允许（不常用）
+        if (new_top > co->dead_wm)
+            co->dead_wm = new_top; // 只抬不降：不把未清写区误标成清水区（审计-11 M3）
+    }
+}
+// 栈顶抬升契约：活窗 [0, stack_top) 恒为已初始化值。cleared_from = 调用方合法写入终点（调用约定实参寄存器位于 maxstack
+// 之外、先写后抬——[old_top, cleared_from) 是实参不得清）；[max(old_top, cleared_from), new_top) 统一清 VAL_NONE
+// 后抬升。一切抬升点必须经此入口：旧分散 bump 曾把未写槽圈进活窗 → 根扫描标记旧帧残留 → 滞后 UAF（栈协议洞族，16:500
+// 真身）
+inline void stack_raise_top(Coroutine *co, uint32_t new_top, uint32_t cleared_from) {
+    if (new_top <= co->stack_top)
+        return;
+#ifdef PYLUA_APICHECK
+    if (new_top > co->stacksize || cleared_from > new_top || co->dead_wm < co->stack_top) {
+        fprintf(stderr, "[apicheck] raise 契约违规: %u->%u cf=%u wm=%u size=%u\n", co->stack_top, new_top, cleared_from,
+                co->dead_wm, co->stacksize);
+        abort();
+    }
+#endif
+    uint32_t from = cleared_from > co->stack_top ? cleared_from : co->stack_top;
+    for (uint32_t i = from; i < new_top; i++)
+        co->stack[i] = VAL_NONE;
     co->stack_top = new_top;
-    for (uint32_t i = new_top; i < old; i++) co->stack[i] = VAL_NONE;
-  } else if (new_top > old) {
-    co->stack_top = new_top;  // 语义完整性：入帧 bump 仍允许（不常用）
-    if (new_top > co->dead_wm) co->dead_wm = new_top;  // 只抬不降：不把未清写区误标成清水区（审计-11 M3）
-  }
+    // [old_top, cleared_from) 为调用方实参区（已写=可能脏）：只抬不降水位（审计-11 M3）
+    if (new_top > co->dead_wm)
+        co->dead_wm = new_top;
 }
-// 栈顶抬升契约：活窗 [0, stack_top) 恒为已初始化值。cleared_from = 调用方合法写入终点（调用约定实参寄存器位于 maxstack 之外、先写后抬——[old_top, cleared_from) 是实参不得清）；[max(old_top, cleared_from), new_top) 统一清 VAL_NONE 后抬升。一切抬升点必须经此入口：旧分散 bump 曾把未写槽圈进活窗 → 根扫描标记旧帧残留 → 滞后 UAF（栈协议洞族，16:500 真身）
-inline void stack_raise_top(Coroutine* co, uint32_t new_top, uint32_t cleared_from) {
-  if (new_top <= co->stack_top) return;
+inline uint32_t gc_pin(VM &vm, Value v) {
+    Coroutine *co = vm.co;
+    if (co->roots_n == co->roots_cap) {
+        if (co->roots_cap >= 0x40000000u)
+            pyl_throw_oom(vm, (size_t)co->roots_cap * sizeof(Value));
+        uint32_t nc = co->roots_cap ? co->roots_cap * 2 : 64;
+        co->roots = (Value *)pyl_realloc_checked(vm, co->roots, (size_t)co->roots_cap * sizeof(Value),
+                                                 (size_t)nc * sizeof(Value));
+        co->roots_cap = nc;
+    }
+    uint32_t slot = co->roots_n++;
+    co->roots[slot] = v;
+    return slot;
+}
+inline void gc_unpin_at(Coroutine *co, uint32_t slot) {
 #ifdef PYLUA_APICHECK
-  if (new_top > co->stacksize || cleared_from > new_top || co->dead_wm < co->stack_top) {
-    fprintf(stderr, "[apicheck] raise 契约违规: %u->%u cf=%u wm=%u size=%u\n",
-            co->stack_top, new_top, cleared_from, co->dead_wm, co->stacksize);
-    abort();
-  }
+    if (slot >= co->roots_n) { // 陈旧 / 越界句柄：错 unpin 致命
+        fprintf(stderr, "[apicheck] gc_unpin: 句柄越界或陈旧 slot=%u n=%u\n", slot, co->roots_n);
+        abort();
+    }
 #endif
-  uint32_t from = cleared_from > co->stack_top ? cleared_from : co->stack_top;
-  for (uint32_t i = from; i < new_top; i++) co->stack[i] = VAL_NONE;
-  co->stack_top = new_top;
-  // [old_top, cleared_from) 为调用方实参区（已写=可能脏）：只抬不降水位（审计-11 M3）
-  if (new_top > co->dead_wm) co->dead_wm = new_top;
+    co->roots[slot] = VAL_NONE;
+    if (co->roots_n == slot + 1)
+        co->roots_n = slot;
 }
-inline uint32_t gc_pin(VM& vm, Value v) {
-  Coroutine* co = vm.co;
-  if (co->roots_n == co->roots_cap) {
-    if (co->roots_cap >= 0x40000000u)
-      pyl_throw_oom(vm, (size_t)co->roots_cap * sizeof(Value));
-    uint32_t nc = co->roots_cap ? co->roots_cap * 2 : 64;
-    co->roots = (Value*)pyl_realloc_checked(vm, co->roots,
-        (size_t)co->roots_cap * sizeof(Value), (size_t)nc * sizeof(Value));
-    co->roots_cap = nc;
-  }
-  uint32_t slot = co->roots_n++;
-  co->roots[slot] = v;
-  return slot;
-}
-inline void gc_unpin_at(Coroutine* co, uint32_t slot) {
-#ifdef PYLUA_APICHECK
-  if (slot >= co->roots_n) {  // 陈旧 / 越界句柄：错 unpin 致命
-    fprintf(stderr, "[apicheck] gc_unpin: 句柄越界或陈旧 slot=%u n=%u\n",
-            slot, co->roots_n);
-    abort();
-  }
-#endif
-  co->roots[slot] = VAL_NONE;
-  if (co->roots_n == slot + 1) co->roots_n = slot;
-}
-inline void gc_unpin(VM& vm, uint32_t slot) { gc_unpin_at(vm.co, slot); }
+inline void gc_unpin(VM &vm, uint32_t slot) { gc_unpin_at(vm.co, slot); }
 
 // ============ 地址锚根（Root<Value> 地址锚态底层；原 LocalPin 机制折叠）============
 // Root<Value>(RootLocalTag, vm, local) 直接持有“局部变量地址”，GC 根扫描对该地址执行
@@ -2025,119 +2574,144 @@ inline void gc_unpin(VM& vm, uint32_t slot) { gc_unpin_at(vm.co, slot); }
 // 链节点 AddrRootNode 是 POD；调度循环用裸 AddrRootNode + addr_root_attach/detach——
 // 正常出口显式摘链，展开出口按水位批量摘除。
 struct AddrRootNode {
-  VM* vm; Value* p; AddrRootNode* prev; AddrRootNode* next; bool linked;
+    VM *vm;
+    Value *p;
+    AddrRootNode *prev;
+    AddrRootNode *next;
+    bool linked;
 };
-inline void addr_root_attach(VM& v, AddrRootNode& n, Value& local) {
-  n.vm = &v; n.p = &local; n.prev = nullptr; n.next = v.addr_roots; n.linked = true;
-  if (n.next) n.next->prev = &n;
-  v.addr_roots = &n;
-  v.addr_root_n++;
+inline void addr_root_attach(VM &v, AddrRootNode &n, Value &local) {
+    n.vm = &v;
+    n.p = &local;
+    n.prev = nullptr;
+    n.next = v.addr_roots;
+    n.linked = true;
+    if (n.next)
+        n.next->prev = &n;
+    v.addr_roots = &n;
+    v.addr_root_n++;
 }
-inline void addr_root_detach(AddrRootNode& n) {
-  if (!n.linked) return;
-  if (n.prev) n.prev->next = n.next;
-  else if (n.vm->addr_roots == &n) n.vm->addr_roots = n.next;
-  if (n.next) n.next->prev = n.prev;
-  n.prev = n.next = nullptr;
-  n.p = nullptr;
-  n.linked = false;
-  if (n.vm->addr_root_n) n.vm->addr_root_n--;
+inline void addr_root_detach(AddrRootNode &n) {
+    if (!n.linked)
+        return;
+    if (n.prev)
+        n.prev->next = n.next;
+    else if (n.vm->addr_roots == &n)
+        n.vm->addr_roots = n.next;
+    if (n.next)
+        n.next->prev = n.prev;
+    n.prev = n.next = nullptr;
+    n.p = nullptr;
+    n.linked = false;
+    if (n.vm->addr_root_n)
+        n.vm->addr_root_n--;
 }
 // 落点水位：入口记 count；落点把被抛弃帧里的地址锚根批量摘除（不跑析构）。
-inline void pyl_addr_root_land(VM& vm, uint32_t mark) {
+inline void pyl_addr_root_land(VM &vm, uint32_t mark) {
 #ifdef PYLUA_APICHECK
-  if (vm.addr_root_n < mark) {
-    fprintf(stderr, "[apicheck] Root<Value> 地址锚水位倒挂: n=%u < mark=%u\n",
-            vm.addr_root_n, mark);
-    abort();
-  }
+    if (vm.addr_root_n < mark) {
+        fprintf(stderr, "[apicheck] Root<Value> 地址锚水位倒挂: n=%u < mark=%u\n", vm.addr_root_n, mark);
+        abort();
+    }
 #endif
-  while (vm.addr_root_n > mark && vm.addr_roots) {
-    AddrRootNode* n = vm.addr_roots;
-    vm.addr_roots = n->next;
-    if (vm.addr_roots) vm.addr_roots->prev = nullptr;
-    n->prev = n->next = nullptr;
-    n->p = nullptr;
-    n->linked = false;
-    vm.addr_root_n--;
-  }
+    while (vm.addr_root_n > mark && vm.addr_roots) {
+        AddrRootNode *n = vm.addr_roots;
+        vm.addr_roots = n->next;
+        if (vm.addr_roots)
+            vm.addr_roots->prev = nullptr;
+        n->prev = n->next = nullptr;
+        n->p = nullptr;
+        n->linked = false;
+        vm.addr_root_n--;
+    }
 }
 // StrBuf 的 RAII 守卫：析构确定性释放缓冲（finish() 已清 p，free_buf 幂等），
 // 正常出口与异常展开都无需手工清理链。
 struct SbGuard {
-  VM& vm; StrBuf* sb;
-  SbGuard(VM& vm_, StrBuf& s) : vm(vm_), sb(&s) {}
-  ~SbGuard() { sb->free_buf(vm); }
-  SbGuard(const SbGuard&) = delete;
-  SbGuard& operator=(const SbGuard&) = delete;
+    VM &vm;
+    StrBuf *sb;
+    SbGuard(VM &vm_, StrBuf &s) : vm(vm_), sb(&s) {}
+    ~SbGuard() { sb->free_buf(vm); }
+    SbGuard(const SbGuard &) = delete;
+    SbGuard &operator=(const SbGuard &) = delete;
 };
 // RootScope 水位：roots 数组的精确上界。批量 pin 一次性回收，LIFO 配对。
-inline uint32_t gc_pin_frame(VM& vm) { return vm.co->roots_n; }
-inline void gc_unpin_frame(VM& vm, uint32_t frame) {
-  Coroutine* co = vm.co;
-  // 水位只能回收、不能回抬；截断时清空 [frame, roots_n) 防陈旧 Value 留槽。
-  if (frame >= co->roots_n) return;
-  for (uint32_t i = frame; i < co->roots_n; i++) co->roots[i] = VAL_NONE;
-  co->roots_n = frame;
+inline uint32_t gc_pin_frame(VM &vm) { return vm.co->roots_n; }
+inline void gc_unpin_frame(VM &vm, uint32_t frame) {
+    Coroutine *co = vm.co;
+    // 水位只能回收、不能回抬；截断时清空 [frame, roots_n) 防陈旧 Value 留槽。
+    if (frame >= co->roots_n)
+        return;
+    for (uint32_t i = frame; i < co->roots_n; i++)
+        co->roots[i] = VAL_NONE;
+    co->roots_n = frame;
 }
 
 // ============ 作用域根（精确根）============
 // native/host 的唯一临时根机制：所有跨 safepoint 的活值必须进入 roots[0, roots_n)。
 struct RootScope {
-  // 可变槽句柄：只在所属作用域内有效（出作用域即失效；无代际校验——它不跨函数传递）。
-  struct Slot { uint32_t idx; };
-  VM& vm; Coroutine* co; uint32_t wm;
-  explicit RootScope(VM& vm_) : vm(vm_), co(vm_.co), wm(co->roots_n) {}
-  ~RootScope() {
+    // 可变槽句柄：只在所属作用域内有效（出作用域即失效；无代际校验——它不跨函数传递）。
+    struct Slot {
+        uint32_t idx;
+    };
+    VM &vm;
+    Coroutine *co;
+    uint32_t wm;
+    explicit RootScope(VM &vm_) : vm(vm_), co(vm_.co), wm(co->roots_n) {}
+    ~RootScope() {
 #ifdef PYLUA_APICHECK
-    if (vm.co != co || co->roots_n < wm) {  // 协程被切换 / 水位被压到作用域入口之下
-      fprintf(stderr, "[apicheck] RootScope 析构: vm.co 变更或水位倒挂 (roots %u < %u)\n",
-              co->roots_n, wm);
-      abort();
-    }
+        if (vm.co != co || co->roots_n < wm) { // 协程被切换 / 水位被压到作用域入口之下
+            fprintf(stderr, "[apicheck] RootScope 析构: vm.co 变更或水位倒挂 (roots %u < %u)\n", co->roots_n, wm);
+            abort();
+        }
 #endif
-    uint32_t n = co->roots_n;
-    if (n > wm) {
-      for (uint32_t i = wm; i < n; i++) co->roots[i] = VAL_NONE;
-      co->roots_n = wm;
+        uint32_t n = co->roots_n;
+        if (n > wm) {
+            for (uint32_t i = wm; i < n; i++)
+                co->roots[i] = VAL_NONE;
+            co->roots_n = wm;
+        }
     }
-  }
-  RootScope(const RootScope&) = delete;
-  RootScope& operator=(const RootScope&) = delete;
-  // 不提供返回原值的 keep。
-  //   pin(v)            —— 只挂根、不返回；用于“钉住即可、后续不再取旧值”的现场。
-  //   slot(v)/get(s)    —— 会换值的槽；可搬对象一律走这条。
-  //   keep_nonmoving(p) —— 仅限结构性非移动类型（Type/Proto/Module/Coroutine/...），
-  //                        返回原指针；可搬类型没有重载，误用即编译失败。
-  void pin(Value v) { gc_pin(vm, v); }
-  Slot slot(Value v) { return Slot{gc_pin(vm, v)}; }      // 可变槽（累加器 / 当前元素）
-  void set(Slot s, Value v) { co->roots[s.idx] = v; }     // 换值不换槽
-  [[nodiscard]] Value get(Slot s) const { return co->roots[s.idx]; }
-#define PYL_KEEP_NONMOVING(T) \
-  T* keep_nonmoving(T* p) { if (p) gc_pin(vm, v_ptrv(p)); return p; }
-  PYL_KEEP_NONMOVING(Type)
-  PYL_KEEP_NONMOVING(Proto)
-  PYL_KEEP_NONMOVING(Module)
-  PYL_KEEP_NONMOVING(Coroutine)
-  PYL_KEEP_NONMOVING(FrameObj)
-  PYL_KEEP_NONMOVING(MonitorState)
-  PYL_KEEP_NONMOVING(File)
-  PYL_KEEP_NONMOVING(Regex)
-  PYL_KEEP_NONMOVING(ReMatch)
-  PYL_KEEP_NONMOVING(Decimal)
-  PYL_KEEP_NONMOVING(DecCtx)
-  PYL_KEEP_NONMOVING(CsvDialect)
-  PYL_KEEP_NONMOVING(CsvReader)
-  PYL_KEEP_NONMOVING(CsvWriter)
-  PYL_KEEP_NONMOVING(Channel)
-  PYL_KEEP_NONMOVING(ThreadH)
-  PYL_KEEP_NONMOVING(WeakRef)
-  PYL_KEEP_NONMOVING(PluginObj)
-  PYL_KEEP_NONMOVING(Shape)
-  PYL_KEEP_NONMOVING(Native)
-  PYL_KEEP_NONMOVING(Upvalue)
-  PYL_KEEP_NONMOVING(LruCache)
-  PYL_KEEP_NONMOVING(SharedObj)
+    RootScope(const RootScope &) = delete;
+    RootScope &operator=(const RootScope &) = delete;
+    // 不提供返回原值的 keep。
+    //   pin(v)            —— 只挂根、不返回；用于“钉住即可、后续不再取旧值”的现场。
+    //   slot(v)/get(s)    —— 会换值的槽；可搬对象一律走这条。
+    //   keep_nonmoving(p) —— 仅限结构性非移动类型（Type/Proto/Module/Coroutine/...），
+    //                        返回原指针；可搬类型没有重载，误用即编译失败。
+    void pin(Value v) { gc_pin(vm, v); }
+    Slot slot(Value v) { return Slot{gc_pin(vm, v)}; }  // 可变槽（累加器 / 当前元素）
+    void set(Slot s, Value v) { co->roots[s.idx] = v; } // 换值不换槽
+    [[nodiscard]] Value get(Slot s) const { return co->roots[s.idx]; }
+#define PYL_KEEP_NONMOVING(T)                                                                                          \
+    T *keep_nonmoving(T *p) {                                                                                          \
+        if (p)                                                                                                         \
+            gc_pin(vm, v_ptrv(p));                                                                                     \
+        return p;                                                                                                      \
+    }
+    PYL_KEEP_NONMOVING(Type)
+    PYL_KEEP_NONMOVING(Proto)
+    PYL_KEEP_NONMOVING(Module)
+    PYL_KEEP_NONMOVING(Coroutine)
+    PYL_KEEP_NONMOVING(FrameObj)
+    PYL_KEEP_NONMOVING(MonitorState)
+    PYL_KEEP_NONMOVING(File)
+    PYL_KEEP_NONMOVING(Regex)
+    PYL_KEEP_NONMOVING(ReMatch)
+    PYL_KEEP_NONMOVING(Decimal)
+    PYL_KEEP_NONMOVING(DecCtx)
+    PYL_KEEP_NONMOVING(CsvDialect)
+    PYL_KEEP_NONMOVING(CsvReader)
+    PYL_KEEP_NONMOVING(CsvWriter)
+    PYL_KEEP_NONMOVING(Channel)
+    PYL_KEEP_NONMOVING(ThreadH)
+    PYL_KEEP_NONMOVING(WeakRef)
+    PYL_KEEP_NONMOVING(PluginObj)
+    PYL_KEEP_NONMOVING(Shape)
+    PYL_KEEP_NONMOVING(Native)
+    PYL_KEEP_NONMOVING(Upvalue)
+    PYL_KEEP_NONMOVING(LruCache)
+    PYL_KEEP_NONMOVING(SharedObj)
 #undef PYL_KEEP_NONMOVING
 };
 
@@ -2146,34 +2720,37 @@ struct RootScope {
 // Release 下 NoGCGuard 为空类；APICHECK 下维护 vm.no_gc_depth，GC/重入入口断言为 0。
 struct NoGCGuard {
 #ifdef PYLUA_APICHECK
-  VM& vm;
-  explicit NoGCGuard(VM& vm_) : vm(vm_) {
-    ++vm.no_gc_depth;
-    if (vm.gc.heap) vm.gc.heap->enter_no_gc();
-  }
-  ~NoGCGuard() {
-    if (vm.no_gc_depth) --vm.no_gc_depth;
-    if (vm.gc.heap) vm.gc.heap->leave_no_gc();
-  }
-  NoGCGuard(const NoGCGuard&) = delete;
-  NoGCGuard& operator=(const NoGCGuard&) = delete;
+    VM &vm;
+    explicit NoGCGuard(VM &vm_) : vm(vm_) {
+        ++vm.no_gc_depth;
+        if (vm.gc.heap)
+            vm.gc.heap->enter_no_gc();
+    }
+    ~NoGCGuard() {
+        if (vm.no_gc_depth)
+            --vm.no_gc_depth;
+        if (vm.gc.heap)
+            vm.gc.heap->leave_no_gc();
+    }
+    NoGCGuard(const NoGCGuard &) = delete;
+    NoGCGuard &operator=(const NoGCGuard &) = delete;
 #else
-  explicit NoGCGuard(VM&) {}
-  NoGCGuard(const NoGCGuard&) = delete;
-  NoGCGuard& operator=(const NoGCGuard&) = delete;
+    explicit NoGCGuard(VM &) {}
+    NoGCGuard(const NoGCGuard &) = delete;
+    NoGCGuard &operator=(const NoGCGuard &) = delete;
 #endif
 };
 
-inline void gc_assert_allowed(VM& vm, const char* site) {
+inline void gc_assert_allowed(VM &vm, const char *site) {
 #ifdef PYLUA_APICHECK
-  if (vm.no_gc_depth != 0) {
-    fprintf(stderr, "[apicheck] FATAL: GC/reentry at %s inside NoGCGuard (depth=%u)\n",
-            site ? site : "?", vm.no_gc_depth);
-    abort();
-  }
+    if (vm.no_gc_depth != 0) {
+        fprintf(stderr, "[apicheck] FATAL: GC/reentry at %s inside NoGCGuard (depth=%u)\n", site ? site : "?",
+                vm.no_gc_depth);
+        abort();
+    }
 #else
-  (void)vm;
-  (void)site;
+    (void)vm;
+    (void)site;
 #endif
 }
 
@@ -2185,166 +2762,169 @@ inline void gc_assert_allowed(VM& vm, const char* site) {
 // 但任何经 C++ 调用链展开的重入都必须先过 C 栈余量守卫，避免在 OS 栈上先撞墙。
 constexpr uint32_t PYL_MAX_CALL_DEPTH = 512;
 constexpr uint32_t PYL_MAX_REENTRY_DEPTH = 512;
-constexpr uint32_t PYL_MAX_FRAME_DEPTH = 10000;  // 纯 Python 帧硬上限（VM 栈另由 PYL_MAX_STACK 把守）
-constexpr uintptr_t PYL_C_STACK_MARGIN = 256u * 1024u;  // 距当前线程栈底至少保留的 C 栈字节数
-constexpr uintptr_t PYL_C_STACK_BUDGET = 512u * 1024u;  // 平台无线程栈边界查询时的锚点回退预算
-bool pyl_c_stack_over_budget(const VM& vm);
+constexpr uint32_t PYL_MAX_FRAME_DEPTH = 10000;        // 纯 Python 帧硬上限（VM 栈另由 PYL_MAX_STACK 把守）
+constexpr uintptr_t PYL_C_STACK_MARGIN = 256u * 1024u; // 距当前线程栈底至少保留的 C 栈字节数
+constexpr uintptr_t PYL_C_STACK_BUDGET = 512u * 1024u; // 平台无线程栈边界查询时的锚点回退预算
+bool pyl_c_stack_over_budget(const VM &vm);
 
 struct CallDepthGuard {
-  VM& vm;
-  bool armed;
-  CallDepthGuard(VM& vm_, const char* site) : vm(vm_), armed(false) {
-    if (vm.call_depth >= PYL_MAX_CALL_DEPTH || pyl_c_stack_over_budget(vm))
-      pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded (%s)", site);
-    vm.call_depth++;
-    armed = true;
-  }
-  ~CallDepthGuard() { if (armed && vm.call_depth) vm.call_depth--; }
-  CallDepthGuard(const CallDepthGuard&) = delete;
-  CallDepthGuard& operator=(const CallDepthGuard&) = delete;
+    VM &vm;
+    bool armed;
+    CallDepthGuard(VM &vm_, const char *site) : vm(vm_), armed(false) {
+        if (vm.call_depth >= PYL_MAX_CALL_DEPTH || pyl_c_stack_over_budget(vm))
+            pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded (%s)", site);
+        vm.call_depth++;
+        armed = true;
+    }
+    ~CallDepthGuard() {
+        if (armed && vm.call_depth)
+            vm.call_depth--;
+    }
+    CallDepthGuard(const CallDepthGuard &) = delete;
+    CallDepthGuard &operator=(const CallDepthGuard &) = delete;
 };
 
 struct ReentryGuard {
-  VM& vm;
-  bool armed;
-  ReentryGuard(VM& vm_, const char* site, bool check_c_stack = true) : vm(vm_), armed(false) {
-    if (vm.reentry_depth >= PYL_MAX_REENTRY_DEPTH ||
-        (check_c_stack && pyl_c_stack_over_budget(vm)))
-      pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded in reentry (%s)", site);
-    vm.reentry_depth++;
-    armed = true;
-  }
-  ~ReentryGuard() { if (armed && vm.reentry_depth) vm.reentry_depth--; }
-  ReentryGuard(const ReentryGuard&) = delete;
-  ReentryGuard& operator=(const ReentryGuard&) = delete;
+    VM &vm;
+    bool armed;
+    ReentryGuard(VM &vm_, const char *site, bool check_c_stack = true) : vm(vm_), armed(false) {
+        if (vm.reentry_depth >= PYL_MAX_REENTRY_DEPTH || (check_c_stack && pyl_c_stack_over_budget(vm)))
+            pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded in reentry (%s)", site);
+        vm.reentry_depth++;
+        armed = true;
+    }
+    ~ReentryGuard() {
+        if (armed && vm.reentry_depth)
+            vm.reentry_depth--;
+    }
+    ReentryGuard(const ReentryGuard &) = delete;
+    ReentryGuard &operator=(const ReentryGuard &) = delete;
 };
 
-template <class T>
-class Handle;
+template <class T> class Handle;
 
 // Root<T>：占一个精确根槽；析构退回。T 的首成员必须是 GCObject h（旧对象模型不继承）。
-template <class T>
-class Root {
- public:
-  Root(VM& vm, T* obj)
-      : vm_(&vm), co_(vm.co), idx_(obj ? gc_pin(vm, v_ptrv(obj)) : 0xFFFFFFFFu) {}
-  explicit Root(VM& vm, Value v)
-      : vm_(&vm), co_(vm.co),
-        idx_(v_is_ptr(v) || v != VAL_NONE ? gc_pin(vm, v) : 0xFFFFFFFFu) {}
-  ~Root() {
-    if (co_ && idx_ != 0xFFFFFFFFu) gc_unpin_at(co_, idx_);
-  }
-  Root(const Root&) = delete;
-  Root& operator=(const Root&) = delete;
-
-  [[nodiscard]] Handle<T> handle() const;
-  [[nodiscard]] Value value() const {
-    return (co_ && idx_ != 0xFFFFFFFFu) ? co_->roots[idx_] : VAL_NONE;
-  }
-  // 空根（VAL_NONE）首次写入非 None 值时懒分配槽：调用点可无开销地声明可空 kw 根。
-  void set(Value v) {
-    if (idx_ == 0xFFFFFFFFu) {
-      if (v == VAL_NONE) return;
-      if (vm_) {
-        co_ = vm_->co;
-        idx_ = gc_pin(*vm_, v);
-      }
-    } else {
-      co_->roots[idx_] = v;
+template <class T> class Root {
+  public:
+    Root(VM &vm, T *obj) : vm_(&vm), co_(vm.co), idx_(obj ? gc_pin(vm, v_ptrv(obj)) : 0xFFFFFFFFu) {}
+    explicit Root(VM &vm, Value v)
+        : vm_(&vm), co_(vm.co), idx_(v_is_ptr(v) || v != VAL_NONE ? gc_pin(vm, v) : 0xFFFFFFFFu) {}
+    ~Root() {
+        if (co_ && idx_ != 0xFFFFFFFFu)
+            gc_unpin_at(co_, idx_);
     }
-  }
-  void set(T* p) { set(p ? v_ptrv(p) : VAL_NONE); }
-  // 裸指针只能凭 NoGCGuard 取出；每次调用都从根槽重读最新地址。
-  [[nodiscard]] T* raw(const NoGCGuard&) const {
-    Value v = value();
-    return (v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T*>(v_ptr(v)) : nullptr;
-  }
-  T* raw(NoGCGuard&&) const = delete;
-  // 迁移兼容（原 Rooted<T*>）：typed 取址不越出槽重取语义；新代码优先 raw(NoGCGuard)。
-  [[nodiscard]] T* get() const {
-    Value v = value();
-    return (v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T*>(v_ptr(v)) : nullptr;
-  }
-  T* operator->() const { return get(); }
-  operator T*() const { return get(); }
-  explicit operator bool() const { return get() != nullptr; }
-  void rebind(T* o) { set(o); }
+    Root(const Root &) = delete;
+    Root &operator=(const Root &) = delete;
 
- private:
-  template <class U>
-  friend class Handle;
-  VM* vm_;
-  Coroutine* co_;
-  uint32_t idx_;
+    [[nodiscard]] Handle<T> handle() const;
+    [[nodiscard]] Value value() const { return (co_ && idx_ != 0xFFFFFFFFu) ? co_->roots[idx_] : VAL_NONE; }
+    // 空根（VAL_NONE）首次写入非 None 值时懒分配槽：调用点可无开销地声明可空 kw 根。
+    void set(Value v) {
+        if (idx_ == 0xFFFFFFFFu) {
+            if (v == VAL_NONE)
+                return;
+            if (vm_) {
+                co_ = vm_->co;
+                idx_ = gc_pin(*vm_, v);
+            }
+        } else {
+            co_->roots[idx_] = v;
+        }
+    }
+    void set(T *p) { set(p ? v_ptrv(p) : VAL_NONE); }
+    // 裸指针只能凭 NoGCGuard 取出；每次调用都从根槽重读最新地址。
+    [[nodiscard]] T *raw(const NoGCGuard &) const {
+        Value v = value();
+        return (v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T *>(v_ptr(v)) : nullptr;
+    }
+    T *raw(NoGCGuard &&) const = delete;
+    // 迁移兼容（原 Rooted<T*>）：typed 取址不越出槽重取语义；新代码优先 raw(NoGCGuard)。
+    [[nodiscard]] T *get() const {
+        Value v = value();
+        return (v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T *>(v_ptr(v)) : nullptr;
+    }
+    T *operator->() const { return get(); }
+    operator T *() const { return get(); }
+    explicit operator bool() const { return get() != nullptr; }
+    void rebind(T *o) { set(o); }
+
+  private:
+    template <class U> friend class Handle;
+    VM *vm_;
+    Coroutine *co_;
+    uint32_t idx_;
 };
 
 struct RootLocalTag {};
 // Root<Value>：统一未定型 Value 根（替代原 PinGuard/LocalPin 两个类型）。
 //   根槽态：Root(VM&, Value) —— 槽内真相，get() 触发搬迁更新；
 //   地址锚态：Root(VM&, RootLocalTag, Value& local) —— GC 直接写回局部变量（原 LocalPin 语义）。
-template <>
-class Root<Value> {
- public:
-  Root(VM& vm, Value v) : vm_(&vm), co_(vm.co), idx_(gc_pin(vm, v)), anchored_(false) {}
-  Root(RootLocalTag, VM& vm, Value& local)
-      : vm_(&vm), co_(nullptr), idx_(0xFFFFFFFFu), anchored_(true) {
-    addr_root_attach(vm, node_, local);
-  }
-  ~Root() {
-    if (anchored_) addr_root_detach(node_);
-    else if (co_ && idx_ != 0xFFFFFFFFu) gc_unpin_at(co_, idx_);
-  }
-  Root(const Root&) = delete;
-  Root& operator=(const Root&) = delete;
-  void check_co() const {
+template <> class Root<Value> {
+  public:
+    Root(VM &vm, Value v) : vm_(&vm), co_(vm.co), idx_(gc_pin(vm, v)), anchored_(false) {}
+    Root(RootLocalTag, VM &vm, Value &local) : vm_(&vm), co_(nullptr), idx_(0xFFFFFFFFu), anchored_(true) {
+        addr_root_attach(vm, node_, local);
+    }
+    ~Root() {
+        if (anchored_)
+            addr_root_detach(node_);
+        else if (co_ && idx_ != 0xFFFFFFFFu)
+            gc_unpin_at(co_, idx_);
+    }
+    Root(const Root &) = delete;
+    Root &operator=(const Root &) = delete;
+    void check_co() const {
 #ifdef PYLUA_APICHECK
-    if (!anchored_ && vm_ && co_ && vm_->co != co_) {
-      fprintf(stderr, "[apicheck] Root<Value>: 协程切换后仍使用原槽 (co=%p cur=%p)\n",
-              (void*)co_, (void*)vm_->co);
-      abort();
-    }
+        if (!anchored_ && vm_ && co_ && vm_->co != co_) {
+            fprintf(stderr, "[apicheck] Root<Value>: 协程切换后仍使用原槽 (co=%p cur=%p)\n", (void *)co_,
+                    (void *)vm_->co);
+            abort();
+        }
 #endif
-  }
-  [[nodiscard]] Value get() const {
-    if (anchored_) return node_.p ? *node_.p : VAL_NONE;
-    check_co();
-    return (co_ && idx_ != 0xFFFFFFFFu) ? co_->roots[idx_] : VAL_NONE;
-  }
-  operator Value() const { return get(); }
-  [[nodiscard]] Value value() const { return get(); }
-  void set(Value v) {
-    if (anchored_) {
-      if (node_.p) *node_.p = v;
-      return;
     }
-    check_co();
-    if (idx_ == 0xFFFFFFFFu) {
-      if (v == VAL_NONE) return;
-      if (vm_) {
-        co_ = vm_->co;
-        idx_ = gc_pin(*vm_, v);
-      }
-    } else {
-      co_->roots[idx_] = v;
+    [[nodiscard]] Value get() const {
+        if (anchored_)
+            return node_.p ? *node_.p : VAL_NONE;
+        check_co();
+        return (co_ && idx_ != 0xFFFFFFFFu) ? co_->roots[idx_] : VAL_NONE;
     }
-  }
-  void rebind(Value v) { set(v); }
-  // 放弃本根：落点已按水位把槽批量作废时，析构不得再对陈旧槽 unpin。
-  void dismiss() {
-    if (anchored_) {
-      addr_root_detach(node_);
-      anchored_ = false;
-    } else {
-      idx_ = 0xFFFFFFFFu;
+    operator Value() const { return get(); }
+    [[nodiscard]] Value value() const { return get(); }
+    void set(Value v) {
+        if (anchored_) {
+            if (node_.p)
+                *node_.p = v;
+            return;
+        }
+        check_co();
+        if (idx_ == 0xFFFFFFFFu) {
+            if (v == VAL_NONE)
+                return;
+            if (vm_) {
+                co_ = vm_->co;
+                idx_ = gc_pin(*vm_, v);
+            }
+        } else {
+            co_->roots[idx_] = v;
+        }
     }
-  }
+    void rebind(Value v) { set(v); }
+    // 放弃本根：落点已按水位把槽批量作废时，析构不得再对陈旧槽 unpin。
+    void dismiss() {
+        if (anchored_) {
+            addr_root_detach(node_);
+            anchored_ = false;
+        } else {
+            idx_ = 0xFFFFFFFFu;
+        }
+    }
 
- private:
-  VM* vm_;
-  Coroutine* co_;
-  uint32_t idx_;
-  bool anchored_;
-  AddrRootNode node_;
+  private:
+    VM *vm_;
+    Coroutine *co_;
+    uint32_t idx_;
+    bool anchored_;
+    AddrRootNode node_;
 };
 
 // Handle<T>：Root 的只读索引视图；只能由 Root<T> 构造（绑定创建时协程槽）。
@@ -2352,133 +2932,124 @@ class Root<Value> {
 // operator bool 以“槽内是否为对象指针”判定；raw 对空/非指针返回 nullptr。
 // 收紧：不提供 operator->()；取裸指针一律 raw(NoGCGuard)（APICHECK 校验协程归属）。
 // 归属校验字段严格包在 PYLUA_APICHECK 下，Release 保持 co_+idx_ 轻量视图。
-template <class T>
-class Handle {
- public:
-  Handle() : co_(nullptr), idx_(0xFFFFFFFFu)
+template <class T> class Handle {
+  public:
+    Handle()
+        : co_(nullptr), idx_(0xFFFFFFFFu)
 #ifdef PYLUA_APICHECK
-            , vm_(nullptr)
+          ,
+          vm_(nullptr)
 #endif
-  {}
-  Handle(const Root<T>& r) : co_(r.co_), idx_(r.idx_)
-#ifdef PYLUA_APICHECK
-            , vm_(r.vm_)
-#endif
-  {}
-  Handle(const Handle&) = default;
-  Handle& operator=(const Handle&) = default;
-
-  Handle(T*) = delete;
-  Handle& operator=(T*) = delete;
-
-  void check_co() const {
-#ifdef PYLUA_APICHECK
-    if (vm_ && co_ && vm_->co != co_) {
-      fprintf(stderr, "[apicheck] Handle: 协程切换后仍使用原槽 (co=%p cur=%p)\n",
-              (void*)co_, (void*)vm_->co);
-      abort();
+    {
     }
-#endif
-  }
-  [[nodiscard]] Value value() const {
-    check_co();
-    return (co_ && idx_ != 0xFFFFFFFFu) ? co_->roots[idx_] : VAL_NONE;
-  }
-  [[nodiscard]] explicit operator bool() const {
-    Value v = value();
-    return v_is_ptr(v) && v_ptr(v) != nullptr;
-  }
-  [[nodiscard]] bool is_none() const { return !static_cast<bool>(*this); }
-  [[nodiscard]] T* raw(const NoGCGuard&) const {
-    Value v = value();
-    return (v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T*>(v_ptr(v)) : nullptr;
-  }
-  T* raw(NoGCGuard&&) const = delete;
-  // 收紧的成员访问代理：operator-> 不再返回可直接落盘的裸 T*（裸指针只能走 raw(NoGCGuard)），
-  // 仅允许单次完整表达式内的即时成员访问；每次 -> 仍从根槽重取最新地址并校验协程归属。
-  struct Arrow {
-    T* p;
-    [[nodiscard]] T* operator->() const noexcept { return p; }
-  };
-  [[nodiscard]] Arrow operator->() const {
-    check_co();
-    Value v = (co_ && idx_ != 0xFFFFFFFFu) ? co_->roots[idx_] : VAL_NONE;
-    return Arrow{(v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T*>(v_ptr(v)) : nullptr};
-  }
-
- private:
-  Coroutine* co_;
-  uint32_t idx_;
+    Handle(const Root<T> &r)
+        : co_(r.co_), idx_(r.idx_)
 #ifdef PYLUA_APICHECK
-  VM* vm_;
+          ,
+          vm_(r.vm_)
+#endif
+    {
+    }
+    Handle(const Handle &) = default;
+    Handle &operator=(const Handle &) = default;
+
+    Handle(T *) = delete;
+    Handle &operator=(T *) = delete;
+
+    void check_co() const {
+#ifdef PYLUA_APICHECK
+        if (vm_ && co_ && vm_->co != co_) {
+            fprintf(stderr, "[apicheck] Handle: 协程切换后仍使用原槽 (co=%p cur=%p)\n", (void *)co_, (void *)vm_->co);
+            abort();
+        }
+#endif
+    }
+    [[nodiscard]] Value value() const {
+        check_co();
+        return (co_ && idx_ != 0xFFFFFFFFu) ? co_->roots[idx_] : VAL_NONE;
+    }
+    [[nodiscard]] explicit operator bool() const {
+        Value v = value();
+        return v_is_ptr(v) && v_ptr(v) != nullptr;
+    }
+    [[nodiscard]] bool is_none() const { return !static_cast<bool>(*this); }
+    [[nodiscard]] T *raw(const NoGCGuard &) const {
+        Value v = value();
+        return (v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T *>(v_ptr(v)) : nullptr;
+    }
+    T *raw(NoGCGuard &&) const = delete;
+    // 收紧的成员访问代理：operator-> 不再返回可直接落盘的裸 T*（裸指针只能走 raw(NoGCGuard)），
+    // 仅允许单次完整表达式内的即时成员访问；每次 -> 仍从根槽重取最新地址并校验协程归属。
+    struct Arrow {
+        T *p;
+        [[nodiscard]] T *operator->() const noexcept { return p; }
+    };
+    [[nodiscard]] Arrow operator->() const {
+        check_co();
+        Value v = (co_ && idx_ != 0xFFFFFFFFu) ? co_->roots[idx_] : VAL_NONE;
+        return Arrow{(v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T *>(v_ptr(v)) : nullptr};
+    }
+
+  private:
+    Coroutine *co_;
+    uint32_t idx_;
+#ifdef PYLUA_APICHECK
+    VM *vm_;
 #endif
 };
 
-template <class T>
-Handle<T> Root<T>::handle() const {
-  return Handle<T>(*this);
-}
+template <class T> Handle<T> Root<T>::handle() const { return Handle<T>(*this); }
 // 显式根桥：把裸可移动指针/已有 Handle 接入 Handle<T> 参数（裸指针返回临时 Root<T>，
 // 生命周期覆盖整条调用表达式；Handle 原样透传不额外占槽）。直接传裸指针到 Handle 仍编译报错。
-template <class T>
-inline Root<T> root_arg(VM& vm, T* p) {
-  return Root<T>(vm, p);
-}
-template <class T>
-inline Root<T> root_arg(VM& vm, std::nullptr_t) {
-  return Root<T>(vm, static_cast<T*>(nullptr));
-}
-template <class T>
-inline Handle<T> root_arg(VM&, Handle<T> h) {
-  return h;
-}
-template <class T>
-inline Handle<T> root_arg(VM&, const Root<T>& r) {
-  return r.handle();
-}
+template <class T> inline Root<T> root_arg(VM &vm, T *p) { return Root<T>(vm, p); }
+template <class T> inline Root<T> root_arg(VM &vm, std::nullptr_t) { return Root<T>(vm, static_cast<T *>(nullptr)); }
+template <class T> inline Handle<T> root_arg(VM &, Handle<T> h) { return h; }
+template <class T> inline Handle<T> root_arg(VM &, const Root<T> &r) { return r.handle(); }
 // 迭代器+当前元素双根（元素 pin 咽喉点化后保留为纵深防御）：next 命中即刷新元素槽。
 struct IterGuard {
-  VM& vm;
-  Root<Value> pit, pelem;
-  IterGuard(VM& vm_, Value src)
-      : vm(vm_), pit(vm_, pyl_getiter(vm_, src)), pelem(vm_, VAL_NONE) {}
-  IterGuard(const IterGuard&) = delete;
-  IterGuard& operator=(const IterGuard&) = delete;
-  bool next(Value* out) {
-    Value iv = pit.get();  // 迭代器可能被搬迁：从根槽重取（创建期协程）
-    if (!pyl_iternext(vm, iv, out)) return false;
-    pelem.rebind(*out);  // 当前元素刷新到创建期协程根槽
-    return true;
-  }
-  void rebind(Value v) { pelem.rebind(v); }
+    VM &vm;
+    Root<Value> pit, pelem;
+    IterGuard(VM &vm_, Value src) : vm(vm_), pit(vm_, pyl_getiter(vm_, src)), pelem(vm_, VAL_NONE) {}
+    IterGuard(const IterGuard &) = delete;
+    IterGuard &operator=(const IterGuard &) = delete;
+    bool next(Value *out) {
+        Value iv = pit.get(); // 迭代器可能被搬迁：从根槽重取（创建期协程）
+        if (!pyl_iternext(vm, iv, out))
+            return false;
+        pelem.rebind(*out); // 当前元素刷新到创建期协程根槽
+        return true;
+    }
+    void rebind(Value v) { pelem.rebind(v); }
 };
 // ============ 禁 GC 守卫 ============
 // 构造把禁 GC 计数加一；析构把计数恢复成构造时的值（覆盖窗口内脚本不配对的
 // gc.disable()/enable()）。纯 RAII，异常展开自动恢复。
 struct GcPause {
-  VM& vm; uint8_t pause0; uint32_t depth0;
-  explicit GcPause(VM& vm_)
-      : vm(vm_), pause0(vm_.gc.user_pause), depth0(vm_.pause_n) {
-    if (vm.gc.user_pause != 0xFF) vm.gc.user_pause++;
-    vm.pause_n++;
-  }
-  ~GcPause() {
-    vm.gc.user_pause = pause0;
-    vm.pause_n = depth0;
-  }
-  GcPause(const GcPause&) = delete;
-  GcPause& operator=(const GcPause&) = delete;
+    VM &vm;
+    uint8_t pause0;
+    uint32_t depth0;
+    explicit GcPause(VM &vm_) : vm(vm_), pause0(vm_.gc.user_pause), depth0(vm_.pause_n) {
+        if (vm.gc.user_pause != 0xFF)
+            vm.gc.user_pause++;
+        vm.pause_n++;
+    }
+    ~GcPause() {
+        vm.gc.user_pause = pause0;
+        vm.pause_n = depth0;
+    }
+    GcPause(const GcPause &) = delete;
+    GcPause &operator=(const GcPause &) = delete;
 };
 
 // ============ 搬迁冻结守卫 ============
 // 复杂 native 算法仍持裸对象指针/缓冲时使用：只禁止复制搬迁，GC 照常回收（存活值仍须挂根）。
 // 作用域结束自动解除；须覆盖整个持裸指针区间（异常展开同样走析构）。
 struct MoveFreeze {
-  VM& vm;
-  explicit MoveFreeze(VM& vm_) : vm(vm_) { vm.gc.move_freeze++; }
-  ~MoveFreeze() { vm.gc.move_freeze--; }
-  MoveFreeze(const MoveFreeze&) = delete;
-  MoveFreeze& operator=(const MoveFreeze&) = delete;
+    VM &vm;
+    explicit MoveFreeze(VM &vm_) : vm(vm_) { vm.gc.move_freeze++; }
+    ~MoveFreeze() { vm.gc.move_freeze--; }
+    MoveFreeze(const MoveFreeze &) = delete;
+    MoveFreeze &operator=(const MoveFreeze &) = delete;
 };
 
-}  // namespace pyl
+} // namespace pyl

@@ -45,24 +45,24 @@ namespace pyl::mm {
 
 static inline uint32_t mm_ctz64(uint64_t x) noexcept {
 #ifdef _MSC_VER
-  unsigned long idx = 0;
-  _BitScanForward64(&idx, x);
-  return static_cast<uint32_t>(idx);
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, x);
+    return static_cast<uint32_t>(idx);
 #else
-  return static_cast<uint32_t>(__builtin_ctzll(x));
+    return static_cast<uint32_t>(__builtin_ctzll(x));
 #endif
 }
 
 // ---- Immix 几何 ----
 inline constexpr size_t kBlockBytes = 32u * 1024u;
 inline constexpr size_t kLineBytes = 128u;
-inline constexpr size_t kLinesPerBlock = kBlockBytes / kLineBytes;  // 256
+inline constexpr size_t kLinesPerBlock = kBlockBytes / kLineBytes; // 256
 inline constexpr size_t kObjectAlign = 16u;
 
 // Block 头部占用前 8 条 Line；对象从偏移 1024 开始。
 inline constexpr size_t kBlockHeaderBytes = 1024u;
 inline constexpr size_t kFirstObjectOffset = kBlockHeaderBytes;
-inline constexpr size_t kFirstUsableLine = kBlockHeaderBytes / kLineBytes;  // 8
+inline constexpr size_t kFirstUsableLine = kBlockHeaderBytes / kLineBytes; // 8
 
 // 单个小对象上限（不得跨 Block；给 Hole 搜索留余量）。
 inline constexpr size_t kMaxSmallObjectBytes = kBlockBytes - kBlockHeaderBytes;
@@ -80,10 +80,13 @@ inline constexpr size_t kBlockArenaChunkBlocks = kBlockArenaChunkBytesDefault / 
 
 // 归一化区段大小：0 = 用默认值；否则向下取整到 kBlockBytes 的整数倍并夹紧到 [Min, Max]。
 [[nodiscard]] inline constexpr size_t normalize_chunk_bytes(size_t bytes) noexcept {
-  if (bytes == 0) return kBlockArenaChunkBytesDefault;
-  if (bytes < kBlockArenaChunkBytesMin) bytes = kBlockArenaChunkBytesMin;
-  if (bytes > kBlockArenaChunkBytesMax) bytes = kBlockArenaChunkBytesMax;
-  return bytes - (bytes % kBlockBytes);
+    if (bytes == 0)
+        return kBlockArenaChunkBytesDefault;
+    if (bytes < kBlockArenaChunkBytesMin)
+        bytes = kBlockArenaChunkBytesMin;
+    if (bytes > kBlockArenaChunkBytesMax)
+        bytes = kBlockArenaChunkBytesMax;
+    return bytes - (bytes % kBlockBytes);
 }
 
 // 类型描述表容量（新 VM 的 TypeTag 映射到 0..kTypeCount-1）。
@@ -104,7 +107,7 @@ static_assert((kBlockArenaChunkBytesDefault % kBlockBytes) == 0, "区段默认�
 static_assert((kBlockArenaChunkBytesMin % kBlockBytes) == 0, "区段下限必须由整数个 Block 组成");
 static_assert((kBlockArenaChunkBytesMax % kBlockBytes) == 0, "区段上限必须由整数个 Block 组成");
 static_assert(kBlockHeaderBytes <= kBlockBytes / 4, "Block 头部过大");
-static_assert((kObjectAlign % sizeof(void*)) == 0, "对象对齐不得小于指针宽度");
+static_assert((kObjectAlign % sizeof(void *)) == 0, "对象对齐不得小于指针宽度");
 static_assert(kLargeObjectThreshold <= kMaxSmallObjectBytes, "大对象阈值必须落在 Block 内");
 
-}  // namespace pyl::mm
+} // namespace pyl::mm

@@ -15,247 +15,259 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MADB_UNUSED(ab, nargs, kw) (void)(ab); (void)(nargs); (void)(kw)
+#define MADB_UNUSED(ab, nargs, kw)                                                                                     \
+    (void)(ab);                                                                                                        \
+    (void)(nargs);                                                                                                     \
+    (void)(kw)
 
-static void res_free(void* self);
+static void res_free(void *self);
 
 typedef struct {
-  madb_row row;
-  const unsigned long* lengths;
+    madb_row row;
+    const unsigned long *lengths;
 } TextCtx;
 
-static pyl_value text_col(const pyl_ApiV1* api, pyl_vm* vm, const MadbField* f, unsigned int i,
-                          void* ud) {
-  TextCtx* t = (TextCtx*)ud;
-  return t->row[i] ? madb_value_text(api, vm, f, t->row[i], t->lengths[i]) : PYL_NONE;
+static pyl_value text_col(const pyl_ApiV1 *api, pyl_vm *vm, const MadbField *f, unsigned int i, void *ud) {
+    TextCtx *t = (TextCtx *)ud;
+    return t->row[i] ? madb_value_text(api, vm, f, t->row[i], t->lengths[i]) : PYL_NONE;
 }
 
 // 连接上"刚执行完一条语句"的状态快照
-static void snapshot_conn(MadbRes* r) {
-  unsigned int status = 0;
-  const char* info;
-  r->affected = g_ma.affected_rows(r->conn->db);
-  r->insert_id = g_ma.insert_id(r->conn->db);
-  r->warnings = g_ma.warning_count(r->conn->db);
-  if (g_ma.get_info(r->conn->db, MADB_INFO_SERVER_STATUS, &status) == 0)
-    r->server_status = status;
-  free(r->info);
-  r->info = NULL;
-  info = g_ma.info(r->conn->db);
-  if (info && *info) r->info = strdup(info);
+static void snapshot_conn(MadbRes *r) {
+    unsigned int status = 0;
+    const char *info;
+    r->affected = g_ma.affected_rows(r->conn->db);
+    r->insert_id = g_ma.insert_id(r->conn->db);
+    r->warnings = g_ma.warning_count(r->conn->db);
+    if (g_ma.get_info(r->conn->db, MADB_INFO_SERVER_STATUS, &status) == 0)
+        r->server_status = status;
+    free(r->info);
+    r->info = NULL;
+    info = g_ma.info(r->conn->db);
+    if (info && *info)
+        r->info = strdup(info);
 }
 
 // 抓取连接错误（抛错前先拷出来：后续的释放调用可能改写连接错误区）
-static void capture_err(madb_mysql* db, unsigned int* e, char* msg, size_t msgcap, char* ss,
-                        size_t sscap) {
-  const char *em, *es;
-  *e = g_ma.errcode(db);
-  em = g_ma.error(db);
-  es = g_ma.sqlstate(db);
-  snprintf(msg, msgcap, "%s", (em && *em) ? em : "unknown error");
-  snprintf(ss, sscap, "%s", (es && *es) ? es : "HY000");
+static void capture_err(madb_mysql *db, unsigned int *e, char *msg, size_t msgcap, char *ss, size_t sscap) {
+    const char *em, *es;
+    *e = g_ma.errcode(db);
+    em = g_ma.error(db);
+    es = g_ma.sqlstate(db);
+    snprintf(msg, msgcap, "%s", (em && *em) ? em : "unknown error");
+    snprintf(ss, sscap, "%s", (es && *es) ? es : "HY000");
 }
 
 // 取出当前结果集并拷贝列元数据。失败（取结果或拷贝出错）返回 0 并不留底层句柄。
-static int res_load_fields(MadbRes* r) {
-  unsigned int nf = g_ma.field_count(r->conn->db);
-  r->gen++;
-  madb_field* f;
-  madb_fields_free(r->fields);
-  r->fields = NULL;
-  r->nfields = 0;
-  r->eof = 0;
-  r->res = NULL;
-  if (!nf) return 1;
-  r->res = r->unbuffered ? g_ma.use_result(r->conn->db) : g_ma.store_result(r->conn->db);
-  if (!r->res) return 0;
-  f = g_ma.fetch_fields(r->res);
-  r->nfields = g_ma.num_fields(r->res);
-  r->fields = madb_fields_copy(f, r->nfields);
-  if (!r->fields) {
-    madb_res_release(r);
+static int res_load_fields(MadbRes *r) {
+    unsigned int nf = g_ma.field_count(r->conn->db);
+    r->gen++;
+    madb_field *f;
+    madb_fields_free(r->fields);
+    r->fields = NULL;
     r->nfields = 0;
-    return 0;
-  }
-  return 1;
+    r->eof = 0;
+    r->res = NULL;
+    if (!nf)
+        return 1;
+    r->res = r->unbuffered ? g_ma.use_result(r->conn->db) : g_ma.store_result(r->conn->db);
+    if (!r->res)
+        return 0;
+    f = g_ma.fetch_fields(r->res);
+    r->nfields = g_ma.num_fields(r->res);
+    r->fields = madb_fields_copy(f, r->nfields);
+    if (!r->fields) {
+        madb_res_release(r);
+        r->nfields = 0;
+        return 0;
+    }
+    return 1;
 }
 
 // 丢弃连接上当前这一个结果集（不缓冲：让库跳读剩余行包）
-static void discard_current(MadbConn* c) {
-  if (g_ma.field_count(c->db)) {
-    madb_res* x = g_ma.use_result(c->db);
-    if (x) g_ma.free_result(x);
-  }
+static void discard_current(MadbConn *c) {
+    if (g_ma.field_count(c->db)) {
+        madb_res *x = g_ma.use_result(c->db);
+        if (x)
+            g_ma.free_result(x);
+    }
 }
 
 // 建对象阶段失败：r 已挂进连接链并持连接引用，整体回退
-static void res_abort(MadbRes* r) {
-  madb_res_release(r);
-  madb_conn_drain_more(r->conn);
-  madb_unlink_res(r);
-  madb_conn_unref(r->conn);
-  madb_fields_free(r->fields);
-  free(r->info);
-  free(r);
+static void res_abort(MadbRes *r) {
+    madb_res_release(r);
+    madb_conn_drain_more(r->conn);
+    madb_unlink_res(r);
+    madb_conn_unref(r->conn);
+    madb_fields_free(r->fields);
+    free(r->info);
+    free(r);
 }
 
-pyl_value madb_res_new(const pyl_ApiV1* api, pyl_vm* vm, MadbConn* c, const char* sql,
-                       unsigned long len, int buffered) {
-  MadbRes* r;
-  madb_check_conn(api, vm, c);
-  if (api->pending(vm)) return PYL_UNDEF;
-  madb_conn_clear_pending(c);
-  if (g_ma.real_query(c->db, sql, len)) {
-    madb_raise_err(api, vm, c->db, NULL);
-    return PYL_UNDEF;
-  }
-  r = (MadbRes*)calloc(1, sizeof *r);
-  if (!r) {
-    discard_current(c);
-    madb_conn_drain_more(c);
-    madb_raise_builtin(api, vm, "MemoryError", "out of memory");
-    return PYL_UNDEF;
-  }
-  r->conn = c;
-  r->unbuffered = !buffered;
-  madb_link_res(c, r);
-  madb_conn_ref(c);
-  snapshot_conn(r);
-  if (!res_load_fields(r)) {
-    // 先抓错误：res_abort 内部的 free_result/drain 会改写连接错误区，事后再读只剩
-    // "unknown error"/0（真实错误被覆盖成 MemoryError）。
-    unsigned int e;
-    char msg[512], ss[16];
-    capture_err(c->db, &e, msg, sizeof msg, ss, sizeof ss);
-    res_abort(r);
-    if (e) {
-      madb_raise_errno(api, vm, e, ss, msg);
-      return PYL_UNDEF;
+pyl_value madb_res_new(const pyl_ApiV1 *api, pyl_vm *vm, MadbConn *c, const char *sql, unsigned long len,
+                       int buffered) {
+    MadbRes *r;
+    madb_check_conn(api, vm, c);
+    if (api->pending(vm))
+        return PYL_UNDEF;
+    madb_conn_clear_pending(c);
+    if (g_ma.real_query(c->db, sql, len)) {
+        madb_raise_err(api, vm, c->db, NULL);
+        return PYL_UNDEF;
     }
-    madb_raise_builtin(api, vm, "MemoryError", "out of memory");
-    return PYL_UNDEF;
-  }
-  return madb_new_object(api, vm, &MADB_RES_HOOKS, r, res_free);
+    r = (MadbRes *)calloc(1, sizeof *r);
+    if (!r) {
+        discard_current(c);
+        madb_conn_drain_more(c);
+        madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+        return PYL_UNDEF;
+    }
+    r->conn = c;
+    r->unbuffered = !buffered;
+    madb_link_res(c, r);
+    madb_conn_ref(c);
+    snapshot_conn(r);
+    if (!res_load_fields(r)) {
+        // 先抓错误：res_abort 内部的 free_result/drain 会改写连接错误区，事后再读只剩
+        // "unknown error"/0（真实错误被覆盖成 MemoryError）。
+        unsigned int e;
+        char msg[512], ss[16];
+        capture_err(c->db, &e, msg, sizeof msg, ss, sizeof ss);
+        res_abort(r);
+        if (e) {
+            madb_raise_errno(api, vm, e, ss, msg);
+            return PYL_UNDEF;
+        }
+        madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+        return PYL_UNDEF;
+    }
+    return madb_new_object(api, vm, &MADB_RES_HOOKS, r, res_free);
 }
 
 // ---- 取行 ----
 
 // 取一行：行 / None（没有待取的行）。命名元组构造失败返回 PYL_UNDEF、*perr 为异常
-static pyl_value res_fetch_one(const pyl_ApiV1* api, pyl_vm* vm, MadbRes* r, int rowtype,
-                               pyl_value named_cls, pyl_value* perr) {
-  madb_row row;
-  TextCtx ctx;
-  pyl_value out;
-  *perr = PYL_NONE;
-  if (r->conn->in_fetch || r->conn->active) {  // 行构造器重入 fetch_row：库行缓冲只到下一条 fetch 有效（会 UAF）
-    madb_raise_db(api, vm, "ProgrammingError",
-                  "fetch_row() is not allowed during an active connection operation");
-    return PYL_UNDEF;
-  }
-  MadbActiveGuard active(r->conn);
-  if (!r->res) return PYL_NONE;
-  row = g_ma.fetch_row(r->res);
-  if (!row) {
-    unsigned int e;
-    char msg[512], ss[16];
-    capture_err(r->conn->db, &e, msg, sizeof msg, ss, sizeof ss);
-    madb_res_release(r);
-    r->eof = 1;
-    if (e) {
-      madb_raise_errno(api, vm, e, ss, msg);
-      return PYL_UNDEF;
+static pyl_value res_fetch_one(const pyl_ApiV1 *api, pyl_vm *vm, MadbRes *r, int rowtype, pyl_value named_cls,
+                               pyl_value *perr) {
+    madb_row row;
+    TextCtx ctx;
+    pyl_value out;
+    *perr = PYL_NONE;
+    if (r->conn->in_fetch || r->conn->active) { // 行构造器重入 fetch_row：库行缓冲只到下一条 fetch 有效（会 UAF）
+        madb_raise_db(api, vm, "ProgrammingError", "fetch_row() is not allowed during an active connection operation");
+        return PYL_UNDEF;
     }
-    return PYL_NONE;
-  }
-  ctx.row = row;
-  ctx.lengths = g_ma.fetch_lengths(r->res);
-  if (!ctx.lengths) {
-    madb_raise_db(api, vm, "OperationalError", "mysql_fetch_lengths failed");
-    return PYL_UNDEF;
-  }
-  // 行构造期脚本构造器（Decimal/日期类）可重入：守卫期间借 clear_pending/close 保护行缓冲
-  r->conn->in_fetch++;
-  out = madb_build_row(api, vm, r->fields, r->nfields, text_col, &ctx, rowtype, named_cls, perr);
-  r->conn->in_fetch--;
-  return out;
+    MadbActiveGuard active(r->conn);
+    if (!r->res)
+        return PYL_NONE;
+    row = g_ma.fetch_row(r->res);
+    if (!row) {
+        unsigned int e;
+        char msg[512], ss[16];
+        capture_err(r->conn->db, &e, msg, sizeof msg, ss, sizeof ss);
+        madb_res_release(r);
+        r->eof = 1;
+        if (e) {
+            madb_raise_errno(api, vm, e, ss, msg);
+            return PYL_UNDEF;
+        }
+        return PYL_NONE;
+    }
+    ctx.row = row;
+    ctx.lengths = g_ma.fetch_lengths(r->res);
+    if (!ctx.lengths) {
+        madb_raise_db(api, vm, "OperationalError", "mysql_fetch_lengths failed");
+        return PYL_UNDEF;
+    }
+    // 行构造期脚本构造器（Decimal/日期类）可重入：守卫期间借 clear_pending/close 保护行缓冲
+    r->conn->in_fetch++;
+    out = madb_build_row(api, vm, r->fields, r->nfields, text_col, &ctx, rowtype, named_cls, perr);
+    r->conn->in_fetch--;
+    return out;
 }
 
 // fetch_row(rowtype, named_cls)
-static pyl_value res_fetch_row(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
-                               pyl_kw* kw, void* user) {
-  MadbRes* r = (MadbRes*)user;
-  pyl_value err = PYL_NONE, out;
-  MADB_UNUSED(ab, nargs, kw);
-  out = res_fetch_one(api, vm, r, madb_rowtype_arg(api, vm, nargs, 0),
-                      nargs >= 2 ? api->arg(vm, 1) : PYL_NONE, &err);
-  if (out == PYL_UNDEF) {
-    // 直接 raise 的分支已登记 pending；此时 err 仍是 NONE，不能再 raise_value(None) 覆盖真实错误。
-    if (!api->pending(vm)) {
-      if (err != PYL_NONE) api->raise_value(vm, err);
-      else madb_raise_db(api, vm, "OperationalError", "fetch_row failed");
+static pyl_value res_fetch_row(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
+    MadbRes *r = (MadbRes *)user;
+    pyl_value err = PYL_NONE, out;
+    MADB_UNUSED(ab, nargs, kw);
+    out = res_fetch_one(api, vm, r, madb_rowtype_arg(api, vm, nargs, 0), nargs >= 2 ? api->arg(vm, 1) : PYL_NONE, &err);
+    if (out == PYL_UNDEF) {
+        // 直接 raise 的分支已登记 pending；此时 err 仍是 NONE，不能再 raise_value(None) 覆盖真实错误。
+        if (!api->pending(vm)) {
+            if (err != PYL_NONE)
+                api->raise_value(vm, err);
+            else
+                madb_raise_db(api, vm, "OperationalError", "fetch_row failed");
+        }
+        return PYL_UNDEF;
     }
-    return PYL_UNDEF;
-  }
-  return out;
+    return out;
 }
 
 // fetch_rows(n, rowtype, named_cls)：n <= 0 取全部
-static pyl_value res_fetch_rows(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
-                                pyl_kw* kw, void* user) {
-  MadbRes* r = (MadbRes*)user;
-  int ok = 0;
-  int64_t n = -1;
-  int rowtype;
-  pyl_value named_cls, list, err = PYL_NONE;
-  (void)ab;
-  (void)kw;
-  if (nargs >= 1) n = api->as_int(vm, api->arg(vm, 0), &ok);
-  if (!ok) n = -1;
-  rowtype = madb_rowtype_arg(api, vm, nargs, 1);
-  named_cls = nargs >= 3 ? api->arg(vm, 2) : PYL_NONE;
-  list = api->new_list(vm);
-  if (api->pending(vm)) return PYL_UNDEF;
-  uint32_t mk = api->temp_mark(vm);  // 每行结束释放该行的临时句柄（list 在水位之前）
-  int64_t nrow = 0;
-  uint64_t gen0 = r->gen;
-  while (n < 0 || n > 0) {
-    pyl_value row = res_fetch_one(api, vm, r, rowtype, named_cls, &err);
-    if (row == PYL_NONE) break;
-    if (row == PYL_UNDEF) {
-      if (!api->pending(vm)) {
-        if (err != PYL_NONE) api->raise_value(vm, err);
-        else madb_raise_db(api, vm, "OperationalError", "fetch_rows failed");
-      }
-      return PYL_UNDEF;
-    }
-    // list_push 只扩容不产 safepoint；row 从返回到入表之间没有 GC 点，无需逐行挂根。
-    if (api->list_push(vm, list, row) != 0) return PYL_UNDEF;
-    api->temp_release(vm, mk);
-    if ((++nrow & 1023) == 0) {
-      api->gc_poll(vm);
-      if (r->gen != gen0 || !r->res || !r->conn || r->conn->closed) {
-        madb_raise_db(api, vm, "ProgrammingError", "result changed during fetch_rows()");
+static pyl_value res_fetch_rows(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
+    MadbRes *r = (MadbRes *)user;
+    int ok = 0;
+    int64_t n = -1;
+    int rowtype;
+    pyl_value named_cls, list, err = PYL_NONE;
+    (void)ab;
+    (void)kw;
+    if (nargs >= 1)
+        n = api->as_int(vm, api->arg(vm, 0), &ok);
+    if (!ok)
+        n = -1;
+    rowtype = madb_rowtype_arg(api, vm, nargs, 1);
+    named_cls = nargs >= 3 ? api->arg(vm, 2) : PYL_NONE;
+    list = api->new_list(vm);
+    if (api->pending(vm))
         return PYL_UNDEF;
-      }
+    uint32_t mk = api->temp_mark(vm); // 每行结束释放该行的临时句柄（list 在水位之前）
+    int64_t nrow = 0;
+    uint64_t gen0 = r->gen;
+    while (n < 0 || n > 0) {
+        pyl_value row = res_fetch_one(api, vm, r, rowtype, named_cls, &err);
+        if (row == PYL_NONE)
+            break;
+        if (row == PYL_UNDEF) {
+            if (!api->pending(vm)) {
+                if (err != PYL_NONE)
+                    api->raise_value(vm, err);
+                else
+                    madb_raise_db(api, vm, "OperationalError", "fetch_rows failed");
+            }
+            return PYL_UNDEF;
+        }
+        // list_push 只扩容不产 safepoint；row 从返回到入表之间没有 GC 点，无需逐行挂根。
+        if (api->list_push(vm, list, row) != 0)
+            return PYL_UNDEF;
+        api->temp_release(vm, mk);
+        if ((++nrow & 1023) == 0) {
+            api->gc_poll(vm);
+            if (r->gen != gen0 || !r->res || !r->conn || r->conn->closed) {
+                madb_raise_db(api, vm, "ProgrammingError", "result changed during fetch_rows()");
+                return PYL_UNDEF;
+            }
+        }
+        if (n > 0)
+            n--;
     }
-    if (n > 0) n--;
-  }
-  return list;
+    return list;
 }
 
 // ---- 状态与元数据 ----
 
-#define RES_GETTER(fn, body)                                                 \
-  static pyl_value fn(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs, \
-                      pyl_kw* kw, void* user) {                              \
-    MadbRes* r = (MadbRes*)user;                                             \
-    (void)api;                                                               \
-    (void)vm;                                                                \
-    (void)ab;                                                                \
-    (void)nargs;                                                             \
-    (void)kw;                                                                \
-    body;                                                                    \
-  }
+#define RES_GETTER(fn, body)                                                                                           \
+    static pyl_value fn(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {            \
+        MadbRes *r = (MadbRes *)user;                                                                                  \
+        (void)api;                                                                                                     \
+        (void)vm;                                                                                                      \
+        (void)ab;                                                                                                      \
+        (void)nargs;                                                                                                   \
+        (void)kw;                                                                                                      \
+        body;                                                                                                          \
+    }
 
 RES_GETTER(res_field_count, return api->new_int(vm, r->nfields))
 // 影响行数按有符号返回：无影响行数的语句（如 SELECT）库给 (unsigned long long)-1 → -1
@@ -264,101 +276,110 @@ RES_GETTER(res_insert_id, return api->new_int_u64(vm, r->insert_id))
 RES_GETTER(res_warning_count, return api->new_int(vm, r->warnings))
 RES_GETTER(res_server_status, return api->new_int(vm, r->server_status))
 RES_GETTER(res_info, return r->info ? api->new_str(vm, r->info, strlen(r->info)) : PYL_NONE)
-RES_GETTER(res_description,
-           return madb_description(api, vm, r->fields, r->nfields, madb_mbmaxlen(r->conn)))
+RES_GETTER(res_description, return madb_description(api, vm, r->fields, r->nfields, madb_mbmaxlen(r->conn)))
 RES_GETTER(res_metadata, return madb_metadata(api, vm, r->fields, r->nfields))
 RES_GETTER(res_more_results,
-           return (r->conn->db && !r->conn->closed && g_ma.more_results(r->conn->db)) ? PYL_TRUE
-                                                                                       : PYL_FALSE)
+           return (r->conn->db && !r->conn->closed && g_ma.more_results(r->conn->db)) ? PYL_TRUE : PYL_FALSE)
 
 // next_result() → True 取到下一个结果集 / False 没有更多。连接上的告警数等随之刷新。
-static pyl_value res_next_result(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
-                                 pyl_kw* kw, void* user) {
-  MadbRes* r = (MadbRes*)user;
-  int rc;
-  MADB_UNUSED(ab, nargs, kw);
-  if (!r->conn->db || r->conn->closed) {
-    madb_raise_db(api, vm, "ProgrammingError", "Connection not open");
-    return PYL_UNDEF;
-  }
-  if (r->conn->in_fetch || r->conn->active) {
-    madb_raise_db(api, vm, "ProgrammingError",
-                  "next_result() is not allowed during an active connection operation");
-    return PYL_UNDEF;
-  }
-  MadbActiveGuard active(r->conn);
-  if (!g_ma.more_results(r->conn->db)) return PYL_FALSE;
-  madb_res_release(r);  // 上一个结果集（非缓冲的先读尽，连接才回到可收包状态）
-  rc = g_ma.next_result(r->conn->db);
-  if (rc == -1) return PYL_FALSE;
-  if (rc != 0) {
-    madb_raise_err(api, vm, r->conn->db, NULL);
-    return PYL_UNDEF;
-  }
-  snapshot_conn(r);
-  if (!res_load_fields(r)) {
-    // 先抓错误：res_load_fields 内部的 release 可能改写连接错误区
-    unsigned int e;
-    char msg[512], ss[16];
-    capture_err(r->conn->db, &e, msg, sizeof msg, ss, sizeof ss);
-    if (e) {
-      madb_raise_errno(api, vm, e, ss, msg);
-      return PYL_UNDEF;
+static pyl_value res_next_result(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
+    MadbRes *r = (MadbRes *)user;
+    int rc;
+    MADB_UNUSED(ab, nargs, kw);
+    if (!r->conn->db || r->conn->closed) {
+        madb_raise_db(api, vm, "ProgrammingError", "Connection not open");
+        return PYL_UNDEF;
     }
-    madb_raise_builtin(api, vm, "MemoryError", "out of memory");
-    return PYL_UNDEF;
-  }
-  return PYL_TRUE;
+    if (r->conn->in_fetch || r->conn->active) {
+        madb_raise_db(api, vm, "ProgrammingError",
+                      "next_result() is not allowed during an active connection operation");
+        return PYL_UNDEF;
+    }
+    MadbActiveGuard active(r->conn);
+    if (!g_ma.more_results(r->conn->db))
+        return PYL_FALSE;
+    madb_res_release(r); // 上一个结果集（非缓冲的先读尽，连接才回到可收包状态）
+    rc = g_ma.next_result(r->conn->db);
+    if (rc == -1)
+        return PYL_FALSE;
+    if (rc != 0) {
+        madb_raise_err(api, vm, r->conn->db, NULL);
+        return PYL_UNDEF;
+    }
+    snapshot_conn(r);
+    if (!res_load_fields(r)) {
+        // 先抓错误：res_load_fields 内部的 release 可能改写连接错误区
+        unsigned int e;
+        char msg[512], ss[16];
+        capture_err(r->conn->db, &e, msg, sizeof msg, ss, sizeof ss);
+        if (e) {
+            madb_raise_errno(api, vm, e, ss, msg);
+            return PYL_UNDEF;
+        }
+        madb_raise_builtin(api, vm, "MemoryError", "out of memory");
+        return PYL_UNDEF;
+    }
+    return PYL_TRUE;
 }
 
 // close()：释放当前结果集，并丢弃同一批语句的后续结果集（连接回到可发命令状态）
-static pyl_value res_close(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
-                           pyl_kw* kw, void* user) {
-  MadbRes* r = (MadbRes*)user;
-  (void)ab;
-  (void)nargs;
-  (void)kw;
-  if (r->conn->in_fetch || r->conn->active) {
-    madb_raise_db(api, vm, "ProgrammingError",
-                  "result cannot be closed during an active connection operation");
-    return PYL_UNDEF;
-  }
-  MadbActiveGuard active(r->conn);
-  if (r->conn->db && !r->conn->closed) {
-    madb_res_release(r);
-    madb_conn_drain_more(r->conn);
-  }
-  return PYL_NONE;
+static pyl_value res_close(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
+    MadbRes *r = (MadbRes *)user;
+    (void)ab;
+    (void)nargs;
+    (void)kw;
+    if (r->conn->in_fetch || r->conn->active) {
+        madb_raise_db(api, vm, "ProgrammingError", "result cannot be closed during an active connection operation");
+        return PYL_UNDEF;
+    }
+    MadbActiveGuard active(r->conn);
+    if (r->conn->db && !r->conn->closed) {
+        madb_res_release(r);
+        madb_conn_drain_more(r->conn);
+    }
+    return PYL_NONE;
 }
 
-static void res_free(void* self) {
-  MadbRes* r = (MadbRes*)self;
-  if (!r->conn->closed) madb_res_release(r);
-  madb_fields_free(r->fields);
-  free(r->info);
-  madb_unlink_res(r);
-  madb_conn_unref(r->conn);
-  free(r);
+static void res_free(void *self) {
+    MadbRes *r = (MadbRes *)self;
+    if (!r->conn->closed)
+        madb_res_release(r);
+    madb_fields_free(r->fields);
+    free(r->info);
+    madb_unlink_res(r);
+    madb_conn_unref(r->conn);
+    free(r);
 }
 
-static pyl_value res_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const char* name,
-                             int* err) {
-  if (!strcmp(name, "fetch_row")) return api->new_function(vm, res_fetch_row, self);
-  if (!strcmp(name, "fetch_rows")) return api->new_function(vm, res_fetch_rows, self);
-  if (!strcmp(name, "field_count")) return api->new_function(vm, res_field_count, self);
-  if (!strcmp(name, "affected_rows")) return api->new_function(vm, res_affected_rows, self);
-  if (!strcmp(name, "insert_id")) return api->new_function(vm, res_insert_id, self);
-  if (!strcmp(name, "warning_count")) return api->new_function(vm, res_warning_count, self);
-  if (!strcmp(name, "server_status")) return api->new_function(vm, res_server_status, self);
-  if (!strcmp(name, "info")) return api->new_function(vm, res_info, self);
-  if (!strcmp(name, "description")) return api->new_function(vm, res_description, self);
-  if (!strcmp(name, "metadata")) return api->new_function(vm, res_metadata, self);
-  if (!strcmp(name, "more_results")) return api->new_function(vm, res_more_results, self);
-  if (!strcmp(name, "next_result")) return api->new_function(vm, res_next_result, self);
-  if (!strcmp(name, "close")) return api->new_function(vm, res_close, self);
-  *err = 1;
-  return PYL_NONE;
+static pyl_value res_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const char *name, int *err) {
+    if (!strcmp(name, "fetch_row"))
+        return api->new_function(vm, res_fetch_row, self);
+    if (!strcmp(name, "fetch_rows"))
+        return api->new_function(vm, res_fetch_rows, self);
+    if (!strcmp(name, "field_count"))
+        return api->new_function(vm, res_field_count, self);
+    if (!strcmp(name, "affected_rows"))
+        return api->new_function(vm, res_affected_rows, self);
+    if (!strcmp(name, "insert_id"))
+        return api->new_function(vm, res_insert_id, self);
+    if (!strcmp(name, "warning_count"))
+        return api->new_function(vm, res_warning_count, self);
+    if (!strcmp(name, "server_status"))
+        return api->new_function(vm, res_server_status, self);
+    if (!strcmp(name, "info"))
+        return api->new_function(vm, res_info, self);
+    if (!strcmp(name, "description"))
+        return api->new_function(vm, res_description, self);
+    if (!strcmp(name, "metadata"))
+        return api->new_function(vm, res_metadata, self);
+    if (!strcmp(name, "more_results"))
+        return api->new_function(vm, res_more_results, self);
+    if (!strcmp(name, "next_result"))
+        return api->new_function(vm, res_next_result, self);
+    if (!strcmp(name, "close"))
+        return api->new_function(vm, res_close, self);
+    *err = 1;
+    return PYL_NONE;
 }
 
-const pyl_obj_hooks MADB_RES_HOOKS = {sizeof(pyl_obj_hooks), "mariadb.result", res_getattr,
-                                      NULL, res_free};
+const pyl_obj_hooks MADB_RES_HOOKS = {sizeof(pyl_obj_hooks), "mariadb.result", res_getattr, NULL, res_free};

@@ -16,7 +16,7 @@
 #elif defined(__linux__)
 #include <malloc.h>
 #elif defined(__APPLE__)
-#include <malloc/malloc.h>  // macOS malloc_usable_size 等声明（M12）
+#include <malloc/malloc.h> // macOS malloc_usable_size 等声明（M12）
 #endif
 
 #include <mimalloc-override.h>
@@ -40,4 +40,4 @@
 #undef free
 #undef strdup
 
-#endif  // PYL_MIMALLOC_FORCE_INCLUDE_H
+#endif // PYL_MIMALLOC_FORCE_INCLUDE_H

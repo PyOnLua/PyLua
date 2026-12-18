@@ -6,1239 +6,1328 @@ namespace pyl {
 
 // ---------------- memoryview（本次轮） ----
 // C 序（fortran=true 时列主序）拉平为新 Bytes：tobytes/hex 的公共底座。
-Bytes* mv_to_bytes_flat(VM& vm, MemView* m, bool fortran) {
-  uint64_t total = (uint64_t)m->len * m->itemsize;
-  if (total > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "memoryview: byte length overflow");
-  Bytes* out = (Bytes*)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)total);
-  out->len = (uint32_t)total;
-  if (m->len == 0) {
+Bytes *mv_to_bytes_flat(VM &vm, MemView *m, bool fortran) {
+    uint64_t total = (uint64_t)m->len * m->itemsize;
+    if (total > 0x7FFFFFFFull)
+        pyl_error(vm, EXC_OVERFLOW, "memoryview: byte length overflow");
+    Bytes *out = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)total);
+    out->len = (uint32_t)total;
+    if (m->len == 0) {
+        out->hash = 0;
+        return out;
+    }
+    if ((m->contig & 1) && !fortran) {
+        memcpy(out->data, m->data, (size_t)total);
+    } else if (m->ndim == 1) {
+        for (uint32_t i = 0; i < m->len; i++)
+            memcpy(out->data + i * m->itemsize, m->data + mv_strides(m)[0] * (int64_t)i, m->itemsize);
+    } else if (!fortran) {
+        for (uint32_t i = 0; i < m->len; i++)
+            memcpy(out->data + (size_t)i * m->itemsize, mv_flat_addr(m, (int64_t)i), m->itemsize);
+    } else {
+        // F 序：第 0 维变化最快（列主序）——按各维基数分解线性号
+        uint8_t *w = (uint8_t *)out->data;
+        for (uint32_t i = 0; i < m->len; i++) {
+            uint32_t f = i;
+            const uint8_t *p = m->data;
+            for (int d = 0; d < m->ndim; d++) {
+                int64_t idx = f % mv_shape(m)[d];
+                f = (uint32_t)(f / mv_shape(m)[d]);
+                p += mv_strides(m)[d] * idx;
+            }
+            memcpy(w + (size_t)i * m->itemsize, p, m->itemsize);
+        }
+    }
     out->hash = 0;
     return out;
-  }
-  if ((m->contig & 1) && !fortran) {
-    memcpy(out->data, m->data, (size_t)total);
-  } else if (m->ndim == 1) {
-    for (uint32_t i = 0; i < m->len; i++)
-      memcpy(out->data + i * m->itemsize,
-             m->data + mv_strides(m)[0] * (int64_t)i, m->itemsize);
-  } else if (!fortran) {
-    for (uint32_t i = 0; i < m->len; i++)
-      memcpy(out->data + (size_t)i * m->itemsize, mv_flat_addr(m, (int64_t)i), m->itemsize);
-  } else {
-    // F 序：第 0 维变化最快（列主序）——按各维基数分解线性号
-    uint8_t* w = (uint8_t*)out->data;
-    for (uint32_t i = 0; i < m->len; i++) {
-      uint32_t f = i;
-      const uint8_t* p = m->data;
-      for (int d = 0; d < m->ndim; d++) {
-        int64_t idx = f % mv_shape(m)[d];
-        f = (uint32_t)(f / mv_shape(m)[d]);
-        p += mv_strides(m)[d] * idx;
-      }
-      memcpy(w + (size_t)i * m->itemsize, p, m->itemsize);
-    }
-  }
-  out->hash = 0;
-  return out;
 }
 // ND 嵌套 tolist：递归子层与 unpack 只做纯分配（gc_alloc/list_push 扩容不收集；分配失败走抛异常）
-static Value mv_tolist_rec(VM& vm, MemView* m, int dim, const uint8_t* base) {
-  List* l = pyl_new_list(vm);
-  int64_t n = mv_shape(m)[dim];
-  bool inner = (dim == m->ndim - 1);
-  for (int64_t i = 0; i < n; i++) {
-    Value e = inner ? mv_unpack_one(vm, base + mv_strides(m)[dim] * i, m->fmt, m->itemsize)
-                    : mv_tolist_rec(vm, m, dim + 1, base + mv_strides(m)[dim] * i);
-    list_push(vm, l, e);
-  }
-  return v_ptrv(l);
-}
-static Value m_mv_tobytes(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  Root<Value> pm(vm, MSELF);
-  Root<Value> pkw(vm, kw.value());
-  auto KW = [&]() -> Handle<Dict> { return kw; };
-  bool fortran = false;
-  Value ov = VAL_UNDEF;
-  bool has_kw_order = false;
-  if (KW() && KW()->elive) {
-    Value kv;
-    if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "order"), &kv)) {
-      if (nargs >= 2)
-        pyl_error(vm, EXC_TYPE, "argument for memoryview.tobytes() given by name and position");
-      ov = kv;
-      has_kw_order = true;
+static Value mv_tolist_rec(VM &vm, MemView *m, int dim, const uint8_t *base) {
+    List *l = pyl_new_list(vm);
+    int64_t n = mv_shape(m)[dim];
+    bool inner = (dim == m->ndim - 1);
+    for (int64_t i = 0; i < n; i++) {
+        Value e = inner ? mv_unpack_one(vm, base + mv_strides(m)[dim] * i, m->fmt, m->itemsize)
+                        : mv_tolist_rec(vm, m, dim + 1, base + mv_strides(m)[dim] * i);
+        list_push(vm, l, e);
     }
-  }
-  if (nargs >= 3)
-    pyl_error(vm, EXC_TYPE, "tobytes() takes at most 2 arguments (%d given)", nargs);
-  if (nargs >= 2) ov = MARG(1);  // kw 查询后可重入搬迁：按栈槽重取
-  MemView* m = (MemView*)v_ptr(pm.get());
-  mv_check_live(vm, m);
-  if (nargs >= 2 || has_kw_order) {
-    if (v_is_none(ov)) {
-      fortran = false;
-    } else if (v_is_ptr(ov) && v_ptr(ov)->tt == T_STR) {
-      Str* s = (Str*)v_ptr(ov);
-      if (s->len != 1 || (s->data[0] != 'C' && s->data[0] != 'F' && s->data[0] != 'A'))
-        pyl_error(vm, EXC_VALUE, "order must be 'C', 'F' or 'A'");
-      fortran = s->data[0] == 'F';
-    } else {
-      pyl_error(vm, EXC_TYPE, "tobytes() argument 'order' must be str or None, not %s",
-                pyl_type_name(vm, ov));
+    return v_ptrv(l);
+}
+static Value m_mv_tobytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    Root<Value> pm(vm, MSELF);
+    Root<Value> pkw(vm, kw.value());
+    auto KW = [&]() -> Handle<Dict> { return kw; };
+    bool fortran = false;
+    Value ov = VAL_UNDEF;
+    bool has_kw_order = false;
+    if (KW() && KW()->elive) {
+        Value kv;
+        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "order"), &kv)) {
+            if (nargs >= 2)
+                pyl_error(vm, EXC_TYPE, "argument for memoryview.tobytes() given by name and position");
+            ov = kv;
+            has_kw_order = true;
+        }
     }
-  }
-  m = (MemView*)v_ptr(pm.get());
-  mv_check_live(vm, m);
-  return v_ptrv(mv_to_bytes_flat(vm, m, fortran));
-}
-static Value m_mv_tolist(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  MemView* m = (MemView*)v_ptr(MSELF);
-  mv_check_live(vm, m);
-  if (m->ndim == 0)  // 0 维返回元素本身（CPython 同）
-    return mv_unpack_one(vm, m->data, m->fmt, m->itemsize);
-  return mv_tolist_rec(vm, m, 0, m->data);
-}
-static Value m_mv_release(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  MemView* m = (MemView*)v_ptr(MSELF);
-  if (!m->released) {  // 幂等（CPython 同）；归还基对象导出计数
-    m->released = 1;
-    if (v_is_ptr(m->owner)) {
-      GCObject* own = v_ptr(m->owner);
-      if (own->tt == T_BYTEARRAY) ((ByteArray*)own)->exports--;
-      else if (own->tt == T_ARRAY) ((Array*)own)->exports--;
+    if (nargs >= 3)
+        pyl_error(vm, EXC_TYPE, "tobytes() takes at most 2 arguments (%d given)", nargs);
+    if (nargs >= 2)
+        ov = MARG(1); // kw 查询后可重入搬迁：按栈槽重取
+    MemView *m = (MemView *)v_ptr(pm.get());
+    mv_check_live(vm, m);
+    if (nargs >= 2 || has_kw_order) {
+        if (v_is_none(ov)) {
+            fortran = false;
+        } else if (v_is_ptr(ov) && v_ptr(ov)->tt == T_STR) {
+            Str *s = (Str *)v_ptr(ov);
+            if (s->len != 1 || (s->data[0] != 'C' && s->data[0] != 'F' && s->data[0] != 'A'))
+                pyl_error(vm, EXC_VALUE, "order must be 'C', 'F' or 'A'");
+            fortran = s->data[0] == 'F';
+        } else {
+            pyl_error(vm, EXC_TYPE, "tobytes() argument 'order' must be str or None, not %s", pyl_type_name(vm, ov));
+        }
     }
-    // 清陈旧引用：data 不可再指向基缓冲，owner 清空后 gc_free_memview 也不会二次递减
-    m->owner = VAL_NONE;
-    m->data = nullptr;
-  }
-  return VAL_NONE;
+    m = (MemView *)v_ptr(pm.get());
+    mv_check_live(vm, m);
+    return v_ptrv(mv_to_bytes_flat(vm, m, fortran));
 }
-static Value m_mv_toreadonly(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  MemView* m = (MemView*)v_ptr(MSELF);
-  mv_check_live(vm, m);
-  // 同几何派生、readonly 置 1（两侧独立可 release——各持一份导出）
-  return mv_derive(vm, m, m->data, m->len, 1, mv_shape(m), mv_strides(m));
+static Value m_mv_tolist(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    MemView *m = (MemView *)v_ptr(MSELF);
+    mv_check_live(vm, m);
+    if (m->ndim == 0) // 0 维返回元素本身（CPython 同）
+        return mv_unpack_one(vm, m->data, m->fmt, m->itemsize);
+    return mv_tolist_rec(vm, m, 0, m->data);
 }
-static Value m_mv_enter(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  MemView* m = (MemView*)v_ptr(MSELF);
-  mv_check_live(vm, m);
-  return MSELF;
+static Value m_mv_release(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    MemView *m = (MemView *)v_ptr(MSELF);
+    if (!m->released) { // 幂等（CPython 同）；归还基对象导出计数
+        m->released = 1;
+        if (v_is_ptr(m->owner)) {
+            GCObject *own = v_ptr(m->owner);
+            if (own->tt == T_BYTEARRAY)
+                ((ByteArray *)own)->exports--;
+            else if (own->tt == T_ARRAY)
+                ((Array *)own)->exports--;
+        }
+        // 清陈旧引用：data 不可再指向基缓冲，owner 清空后 gc_free_memview 也不会二次递减
+        m->owner = VAL_NONE;
+        m->data = nullptr;
+    }
+    return VAL_NONE;
 }
-static Value m_mv_exit(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  return m_mv_release(vm, args_base, nargs, Handle<Dict>());
+static Value m_mv_toreadonly(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    MemView *m = (MemView *)v_ptr(MSELF);
+    mv_check_live(vm, m);
+    // 同几何派生、readonly 置 1（两侧独立可 release——各持一份导出）
+    return mv_derive(vm, m, m->data, m->len, 1, mv_shape(m), mv_strides(m));
+}
+static Value m_mv_enter(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    MemView *m = (MemView *)v_ptr(MSELF);
+    mv_check_live(vm, m);
+    return MSELF;
+}
+static Value m_mv_exit(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    return m_mv_release(vm, args_base, nargs, Handle<Dict>());
 }
 // 显式 dunder 属性访问的包装（m.__len__ 等；协议运算走 object.cpp 咽喉点不经方法表）
-static Value m_mv_dunder_len(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  return pyl_int(vm, (int64_t)pyl_len(vm, MSELF));
+static Value m_mv_dunder_len(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    return pyl_int(vm, (int64_t)pyl_len(vm, MSELF));
 }
-static Value m_mv_dunder_getitem(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "__getitem__");
-  return pyl_getitem(vm, MSELF, MARG(1));
+static Value m_mv_dunder_getitem(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "__getitem__");
+    return pyl_getitem(vm, MSELF, MARG(1));
 }
-static Value m_mv_dunder_setitem(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(2, "__setitem__");
-  pyl_setitem(vm, MSELF, MARG(1), MARG(2));
-  return VAL_NONE;
+static Value m_mv_dunder_setitem(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(2, "__setitem__");
+    pyl_setitem(vm, MSELF, MARG(1), MARG(2));
+    return VAL_NONE;
 }
-static Value m_mv_dunder_iter(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  return pyl_getiter(vm, MSELF);
+static Value m_mv_dunder_iter(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    return pyl_getiter(vm, MSELF);
 }
-static Value m_mv_dunder_eq(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "__eq__");
-  return pyl_eq(vm, MSELF, MARG(1)) ? VAL_TRUE : VAL_FALSE;
+static Value m_mv_dunder_eq(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "__eq__");
+    return pyl_eq(vm, MSELF, MARG(1)) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_mv_dunder_ne(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "__ne__");
-  return pyl_ne(vm, MSELF, MARG(1)) ? VAL_TRUE : VAL_FALSE;
+static Value m_mv_dunder_ne(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "__ne__");
+    return pyl_ne(vm, MSELF, MARG(1)) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_mv_count(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "count");
-  MemView* m = (MemView*)v_ptr(MSELF);
-  mv_check_live(vm, m);
-  if (m->ndim == 0) pyl_error(vm, EXC_TYPE, "invalid indexing of 0-dim memory");  // iter 同款
-  if (m->ndim > 1)
-    pyl_error(vm, EXC_NOT_IMPL, "multi-dimensional sub-views are not implemented");
-  uint32_t hit = 0;
-  for (uint32_t i = 0; i < ((MemView*)v_ptr(MSELF))->len; i++) {
-    // pyl_eq 可跑用户 __eq__（搬迁 self 与 ARG(1)）：每轮从 MSELF/实参槽重取
-    m = (MemView*)v_ptr(MSELF);
-    Value e = mv_unpack_one(vm, mv_elem1(m, (int64_t)i), m->fmt, m->itemsize);
-    if (pyl_eq(vm, e, MARG(1))) hit++;
-    // __eq__ 重入可 release 本视图（data 已置空）——下轮先验活再取元素（悬垂读防线）
-    mv_check_live(vm, (MemView*)v_ptr(MSELF));
-  }
-  return pyl_int(vm, hit);
+static Value m_mv_count(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "count");
+    MemView *m = (MemView *)v_ptr(MSELF);
+    mv_check_live(vm, m);
+    if (m->ndim == 0)
+        pyl_error(vm, EXC_TYPE, "invalid indexing of 0-dim memory"); // iter 同款
+    if (m->ndim > 1)
+        pyl_error(vm, EXC_NOT_IMPL, "multi-dimensional sub-views are not implemented");
+    uint32_t hit = 0;
+    for (uint32_t i = 0; i < ((MemView *)v_ptr(MSELF))->len; i++) {
+        // pyl_eq 可跑用户 __eq__（搬迁 self 与 ARG(1)）：每轮从 MSELF/实参槽重取
+        m = (MemView *)v_ptr(MSELF);
+        Value e = mv_unpack_one(vm, mv_elem1(m, (int64_t)i), m->fmt, m->itemsize);
+        if (pyl_eq(vm, e, MARG(1)))
+            hit++;
+        // __eq__ 重入可 release 本视图（data 已置空）——下轮先验活再取元素（悬垂读防线）
+        mv_check_live(vm, (MemView *)v_ptr(MSELF));
+    }
+    return pyl_int(vm, hit);
 }
-static Value m_mv_index(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "index");
-  MemView* m = (MemView*)v_ptr(MSELF);
-  mv_check_live(vm, m);
-  if (m->ndim == 0) pyl_error(vm, EXC_TYPE, "invalid lookup on 0-dim memory");  // CPython 专款
-  if (m->ndim > 1)
-    pyl_error(vm, EXC_NOT_IMPL, "multi-dimensional lookup is not implemented");
-  int64_t st = 0, en = (int64_t)m->len;
-  if (nargs >= 3) {  // start（nargs 含 self：2=仅 value、3=value+start、4=+stop）
-    if (!v_as_int64(vm, MARG(2), &st))
-      pyl_error(vm, EXC_TYPE, "slice indices must be integers");
-    m = (MemView*)v_ptr(MSELF);  // __index__ 回调可能搬迁 self
-    if (st < 0) st += (int64_t)m->len;
-    if (st < 0) st = 0;
-    if (st > (int64_t)m->len) st = (int64_t)m->len;
-    en = (int64_t)m->len;
-  }
-  if (nargs >= 4) {
-    if (!v_as_int64(vm, MARG(3), &en))
-      pyl_error(vm, EXC_TYPE, "slice indices must be integers");
-    m = (MemView*)v_ptr(MSELF);
-    if (en < 0) en += (int64_t)m->len;
-    if (en < 0) en = 0;
-    if (en > (int64_t)m->len) en = (int64_t)m->len;
-  }
-  for (int64_t i = st; i < en; i++) {
-    // 同 m_mv_count：pyl_eq 可搬迁 self/ARG(1)，每轮重取
-    m = (MemView*)v_ptr(MSELF);
-    Value e = mv_unpack_one(vm, mv_elem1(m, i), m->fmt, m->itemsize);
-    if (pyl_eq(vm, e, MARG(1))) return pyl_int(vm, i);
-    mv_check_live(vm, (MemView*)v_ptr(MSELF));  // 同 m_mv_count：重入释放后下轮先验活
-  }
-  pyl_error(vm, EXC_VALUE, "memoryview.index(x): x not found");
+static Value m_mv_index(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "index");
+    MemView *m = (MemView *)v_ptr(MSELF);
+    mv_check_live(vm, m);
+    if (m->ndim == 0)
+        pyl_error(vm, EXC_TYPE, "invalid lookup on 0-dim memory"); // CPython 专款
+    if (m->ndim > 1)
+        pyl_error(vm, EXC_NOT_IMPL, "multi-dimensional lookup is not implemented");
+    int64_t st = 0, en = (int64_t)m->len;
+    if (nargs >= 3) { // start（nargs 含 self：2=仅 value、3=value+start、4=+stop）
+        if (!v_as_int64(vm, MARG(2), &st))
+            pyl_error(vm, EXC_TYPE, "slice indices must be integers");
+        m = (MemView *)v_ptr(MSELF); // __index__ 回调可能搬迁 self
+        if (st < 0)
+            st += (int64_t)m->len;
+        if (st < 0)
+            st = 0;
+        if (st > (int64_t)m->len)
+            st = (int64_t)m->len;
+        en = (int64_t)m->len;
+    }
+    if (nargs >= 4) {
+        if (!v_as_int64(vm, MARG(3), &en))
+            pyl_error(vm, EXC_TYPE, "slice indices must be integers");
+        m = (MemView *)v_ptr(MSELF);
+        if (en < 0)
+            en += (int64_t)m->len;
+        if (en < 0)
+            en = 0;
+        if (en > (int64_t)m->len)
+            en = (int64_t)m->len;
+    }
+    for (int64_t i = st; i < en; i++) {
+        // 同 m_mv_count：pyl_eq 可搬迁 self/ARG(1)，每轮重取
+        m = (MemView *)v_ptr(MSELF);
+        Value e = mv_unpack_one(vm, mv_elem1(m, i), m->fmt, m->itemsize);
+        if (pyl_eq(vm, e, MARG(1)))
+            return pyl_int(vm, i);
+        mv_check_live(vm, (MemView *)v_ptr(MSELF)); // 同 m_mv_count：重入释放后下轮先验活
+    }
+    pyl_error(vm, EXC_VALUE, "memoryview.index(x): x not found");
 }
 // hex(sep=None, bytes_per_sep=1)：非连续先 C 序拉平（CPython 同）
-static Value m_mv_hex(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MemView* m = (MemView*)v_ptr(MSELF);
-  mv_check_live(vm, m);
-  Value sepv = VAL_UNDEF;
-  int64_t bps = 1;
-  if (nargs >= 2) sepv = MARG(1);
-  if (nargs >= 3 && !v_as_int64(vm, MARG(2), &bps))
-    pyl_error(vm, EXC_TYPE, "bytes_per_sep must be an integer");
-  int sep = -1;
-  if (!v_is_none(sepv) && sepv != VAL_UNDEF) {
-    if (v_is_ptr(sepv) && v_ptr(sepv)->tt == T_STR) {
-      Str* s = (Str*)v_ptr(sepv);
-      if (s->len != 1) pyl_error(vm, EXC_VALUE, "sep must be length 1.");
-      if ((uint8_t)s->data[0] > 127) pyl_error(vm, EXC_VALUE, "sep must be ASCII.");
-      sep = (uint8_t)s->data[0];
-    } else if (v_is_ptr(sepv) && v_ptr(sepv)->tt == T_BYTES) {
-      Bytes* s = (Bytes*)v_ptr(sepv);
-      if (s->len != 1) pyl_error(vm, EXC_VALUE, "sep must be length 1.");
-      if ((uint8_t)s->data[0] > 127) pyl_error(vm, EXC_VALUE, "sep must be ASCII.");
-      sep = (uint8_t)s->data[0];
-    } else {
-      pyl_error(vm, EXC_TYPE, "sep must be str or bytes.");
+static Value m_mv_hex(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MemView *m = (MemView *)v_ptr(MSELF);
+    mv_check_live(vm, m);
+    Value sepv = VAL_UNDEF;
+    int64_t bps = 1;
+    if (nargs >= 2)
+        sepv = MARG(1);
+    if (nargs >= 3 && !v_as_int64(vm, MARG(2), &bps))
+        pyl_error(vm, EXC_TYPE, "bytes_per_sep must be an integer");
+    int sep = -1;
+    if (!v_is_none(sepv) && sepv != VAL_UNDEF) {
+        if (v_is_ptr(sepv) && v_ptr(sepv)->tt == T_STR) {
+            Str *s = (Str *)v_ptr(sepv);
+            if (s->len != 1)
+                pyl_error(vm, EXC_VALUE, "sep must be length 1.");
+            if ((uint8_t)s->data[0] > 127)
+                pyl_error(vm, EXC_VALUE, "sep must be ASCII.");
+            sep = (uint8_t)s->data[0];
+        } else if (v_is_ptr(sepv) && v_ptr(sepv)->tt == T_BYTES) {
+            Bytes *s = (Bytes *)v_ptr(sepv);
+            if (s->len != 1)
+                pyl_error(vm, EXC_VALUE, "sep must be length 1.");
+            if ((uint8_t)s->data[0] > 127)
+                pyl_error(vm, EXC_VALUE, "sep must be ASCII.");
+            sep = (uint8_t)s->data[0];
+        } else {
+            pyl_error(vm, EXC_TYPE, "sep must be str or bytes.");
+        }
     }
-  }
-  Bytes* flat = mv_to_bytes_flat(vm, m, false);
-  // flat 持有期间只有 StrBuf 扩容（纯分配，失败异常）——无收集点，无需 pin（R14 核实）
-  const char* H = PYL_HEX_LC;
-  StrBuf sb;
-  sb.init();
-  SbGuard sbg(vm, sb);
-  uint32_t n = flat->len;
-  for (uint32_t i = 0; i < n; i++) {
-    // sep 在字节 i 之前输出 = "i-1 之后的组边界"。
-    if (sep >= 0 && i > 0 && bps != 0) {
-      uint64_t a = bps < 0 ? (uint64_t)(-(bps + 1)) + 1 : (uint64_t)bps;  // INT64_MIN 取负是 UB
-      if (a < n) {
-        bool boundary = bps > 0 ? ((uint64_t)(n - i) % a == 0) : ((uint64_t)i % a == 0);
-        if (boundary) sb.putc1(vm, (char)sep);
-      }
+    Bytes *flat = mv_to_bytes_flat(vm, m, false);
+    // flat 持有期间只有 StrBuf 扩容（纯分配，失败异常）——无收集点，无需 pin（R14 核实）
+    const char *H = PYL_HEX_LC;
+    StrBuf sb;
+    sb.init();
+    SbGuard sbg(vm, sb);
+    uint32_t n = flat->len;
+    for (uint32_t i = 0; i < n; i++) {
+        // sep 在字节 i 之前输出 = "i-1 之后的组边界"。
+        if (sep >= 0 && i > 0 && bps != 0) {
+            uint64_t a = bps < 0 ? (uint64_t)(-(bps + 1)) + 1 : (uint64_t)bps; // INT64_MIN 取负是 UB
+            if (a < n) {
+                bool boundary = bps > 0 ? ((uint64_t)(n - i) % a == 0) : ((uint64_t)i % a == 0);
+                if (boundary)
+                    sb.putc1(vm, (char)sep);
+            }
+        }
+        uint8_t d = (uint8_t)flat->data[i];
+        sb.putc1(vm, H[d >> 4]);
+        sb.putc1(vm, H[d & 15]);
     }
-    uint8_t d = (uint8_t)flat->data[i];
-    sb.putc1(vm, H[d >> 4]);
-    sb.putc1(vm, H[d & 15]);
-  }
-  return v_ptrv(sb.finish(vm, false));
+    return v_ptrv(sb.finish(vm, false));
 }
 // cast(format[, shape])：新视图共享基（self 不动）。
-static Value m_mv_cast(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  MemView* m = (MemView*)v_ptr(MSELF);
-  mv_check_live(vm, m);
-  // self/kw 均可能是可搬对象；下方解析 format/shape 的 v_as_int64 可跑用户 __index__，
-  // 触发搬迁 GC。先钉住，保证裸指针在整段解析期间稳定。
-  Root<Value> pm(vm, MSELF);
-  Root<Value> pkw(vm, kw.value());
-  // 关键字 dict 查询自身可重入（__hash__/__eq__）：查询后再从栈槽/关键字值取形参。
-  Value shp = VAL_UNDEF;
-  bool shp_from_kw = false;
-  if (kw && kw->elive) {
-    Value kv;
-    if (dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "shape"), &kv)) {
-      if (nargs >= 3)
-        pyl_error(vm, EXC_TYPE, "argument for memoryview.cast() given by name and position");
-      shp = kv;
-      shp_from_kw = true;
+static Value m_mv_cast(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    MemView *m = (MemView *)v_ptr(MSELF);
+    mv_check_live(vm, m);
+    // self/kw 均可能是可搬对象；下方解析 format/shape 的 v_as_int64 可跑用户 __index__，
+    // 触发搬迁 GC。先钉住，保证裸指针在整段解析期间稳定。
+    Root<Value> pm(vm, MSELF);
+    Root<Value> pkw(vm, kw.value());
+    // 关键字 dict 查询自身可重入（__hash__/__eq__）：查询后再从栈槽/关键字值取形参。
+    Value shp = VAL_UNDEF;
+    bool shp_from_kw = false;
+    if (kw && kw->elive) {
+        Value kv;
+        if (dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, "shape"), &kv)) {
+            if (nargs >= 3)
+                pyl_error(vm, EXC_TYPE, "argument for memoryview.cast() given by name and position");
+            shp = kv;
+            shp_from_kw = true;
+        }
     }
-  }
-  Value fv = nargs >= 2 ? MARG(1) : VAL_UNDEF;
-  if (!shp_from_kw && nargs >= 3) shp = MARG(2);
-  m = (MemView*)v_ptr(pm.get());  // kw 查询可重入搬迁：重取视图指针
-  if (fv == VAL_UNDEF)
-    pyl_error(vm, EXC_TYPE, "cast() missing required argument 'format' (pos 1)");
-  // 格式串：str；剥离一个前导 '@'；余下须单字符原生码
-  if (!(v_is_ptr(fv) && v_ptr(fv)->tt == T_STR))
-    pyl_error(vm, EXC_TYPE, "cast() argument 'format' must be str, not %s", pyl_type_name(vm, fv));
-  Str* fs = (Str*)v_ptr(fv);
-  bool at = false;
-  const char* fp = fs->data;
-  uint32_t fl = fs->len;
-  if (fl && fp[0] == '@') { at = true; fp++; fl--; }
-  if (fl != 1 || !mv_itemsize_of((uint8_t)fp[0]))
-    pyl_error(vm, EXC_VALUE,
-              "memoryview: destination format must be a native format prefixed with an optional '@'");
-  uint8_t dfmt = (uint8_t)fp[0];
-  uint32_t ditem = mv_itemsize_of(dfmt);
-  // C 连续限定
-  if (!(m->contig & 1))
-    pyl_error(vm, EXC_TYPE, "memoryview: casts are restricted to C-contiguous views");
-  // byte↔byte 规则：两侧均非字节格式 → TypeError
-  bool src_byte = m->fmt == 'b' || m->fmt == 'B' || m->fmt == 'c';
-  bool dst_byte = dfmt == 'b' || dfmt == 'B' || dfmt == 'c';
-  if (!src_byte && !dst_byte)
-    pyl_error(vm, EXC_TYPE, "memoryview: cannot cast between two non-byte formats");
-  uint64_t nbytes = (uint64_t)m->len * m->itemsize;
-  if (nbytes > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "memoryview: byte length overflow");
-  int64_t shape64[64], strides64[64];
-  uint8_t ndim;
-  uint32_t dlen;
-  if (v_is_none(shp) || shp == VAL_UNDEF) {
-    // 无 shape → 1 维（源可任意维；CPython cast_to_1D：源零维/空一维放行）
-    if (nbytes % ditem)
-      pyl_error(vm, EXC_TYPE, "memoryview: length is not a multiple of itemsize");
-    ndim = 1;
-    dlen = (uint32_t)(nbytes / ditem);
-    shape64[0] = dlen;
-    strides64[0] = ditem;
-  } else {
-    if (!(v_is_ptr(shp) && (v_ptr(shp)->tt == T_LIST || v_ptr(shp)->tt == T_TUPLE)))
-      pyl_error(vm, EXC_TYPE, "shape must be a list or a tuple");
-    // shape 自身也可搬：__index__/__hash__ 重入前先钉住，后续 items 访问一律从根槽重取。
-    Root<Value> pshp(vm, shp);
-    const bool shp_list = v_ptr(pshp.get())->tt == T_LIST;
-    const uint32_t nsh = shp_list ? ((List*)v_ptr(pshp.get()))->size
-                                  : ((Tuple*)v_ptr(pshp.get()))->len;
-    if (nsh > 64)
-      pyl_error(vm, EXC_VALUE, "memoryview: number of dimensions must not exceed 64");
-    if (m->ndim != 1 && nsh != 1)
-      pyl_error(vm, EXC_TYPE, "memoryview: cast must be 1D -> ND or ND -> 1D");
-    // 单遍解析：__index__ 只调用一次/元素（第二遍会再次重入并可能改写 shape）。
-    uint64_t prod = 1;
-    for (uint32_t i = 0; i < nsh; i++) {
-      // __index__ 可重入并缩容 list（tuple 不可变）：每轮按当前长度校验。
-      Value shpv = pshp.get();
-      const uint32_t cur_n = shp_list ? ((List*)v_ptr(shpv))->size
-                                      : ((Tuple*)v_ptr(shpv))->len;
-      if (cur_n != nsh)
-        pyl_error(vm, EXC_VALUE, "memoryview.cast(): shape changed size during cast");
-      Value e = shp_list ? ((List*)v_ptr(shpv))->items[i]
-                         : ((Tuple*)v_ptr(shpv))->items[i];
-      int64_t v;
-      if (!v_as_int64(vm, e, &v))
-        pyl_error(vm, EXC_TYPE, "memoryview.cast(): elements of shape must be integers");
-      if (v <= 0)
-        pyl_error(vm, EXC_VALUE, "memoryview.cast(): elements of shape must be integers > 0");
-      if (prod > (uint64_t)INT64_MAX / (uint64_t)v)
-        pyl_error(vm, EXC_VALUE, "memoryview.cast(): product(shape) > SSIZE_MAX");
-      prod *= (uint64_t)v;
-      if (prod > 0x7FFFFFFFull)
-        pyl_error(vm, EXC_OVERFLOW, "memoryview.cast(): product(shape) too large");
-      shape64[i] = v;
+    Value fv = nargs >= 2 ? MARG(1) : VAL_UNDEF;
+    if (!shp_from_kw && nargs >= 3)
+        shp = MARG(2);
+    m = (MemView *)v_ptr(pm.get()); // kw 查询可重入搬迁：重取视图指针
+    if (fv == VAL_UNDEF)
+        pyl_error(vm, EXC_TYPE, "cast() missing required argument 'format' (pos 1)");
+    // 格式串：str；剥离一个前导 '@'；余下须单字符原生码
+    if (!(v_is_ptr(fv) && v_ptr(fv)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "cast() argument 'format' must be str, not %s", pyl_type_name(vm, fv));
+    Str *fs = (Str *)v_ptr(fv);
+    bool at = false;
+    const char *fp = fs->data;
+    uint32_t fl = fs->len;
+    if (fl && fp[0] == '@') {
+        at = true;
+        fp++;
+        fl--;
     }
-    // 除法式等值判定（乘法式在 prod 边界仍可回绕）
-    if (nbytes % ditem != 0 || nbytes / ditem != prod)
-      pyl_error(vm, EXC_TYPE, "memoryview: product(shape) * itemsize != buffer size");
-    ndim = nsh ? (uint8_t)nsh : 0;
-    if (nsh == 0) {  // [] → 0 维（len 元素数=1）
-      dlen = 1;
-      strides64[0] = 0;
+    if (fl != 1 || !mv_itemsize_of((uint8_t)fp[0]))
+        pyl_error(vm, EXC_VALUE,
+                  "memoryview: destination format must be a native format prefixed with an optional '@'");
+    uint8_t dfmt = (uint8_t)fp[0];
+    uint32_t ditem = mv_itemsize_of(dfmt);
+    // C 连续限定
+    if (!(m->contig & 1))
+        pyl_error(vm, EXC_TYPE, "memoryview: casts are restricted to C-contiguous views");
+    // byte↔byte 规则：两侧均非字节格式 → TypeError
+    bool src_byte = m->fmt == 'b' || m->fmt == 'B' || m->fmt == 'c';
+    bool dst_byte = dfmt == 'b' || dfmt == 'B' || dfmt == 'c';
+    if (!src_byte && !dst_byte)
+        pyl_error(vm, EXC_TYPE, "memoryview: cannot cast between two non-byte formats");
+    uint64_t nbytes = (uint64_t)m->len * m->itemsize;
+    if (nbytes > 0x7FFFFFFFull)
+        pyl_error(vm, EXC_OVERFLOW, "memoryview: byte length overflow");
+    int64_t shape64[64], strides64[64];
+    uint8_t ndim;
+    uint32_t dlen;
+    if (v_is_none(shp) || shp == VAL_UNDEF) {
+        // 无 shape → 1 维（源可任意维；CPython cast_to_1D：源零维/空一维放行）
+        if (nbytes % ditem)
+            pyl_error(vm, EXC_TYPE, "memoryview: length is not a multiple of itemsize");
+        ndim = 1;
+        dlen = (uint32_t)(nbytes / ditem);
+        shape64[0] = dlen;
+        strides64[0] = ditem;
     } else {
-      dlen = (uint32_t)prod;
-      int64_t st = (int64_t)ditem;
-      for (int i = (int)nsh - 1; i >= 0; i--) {  // C 连续 strides
-        strides64[i] = st;
-        st *= shape64[i];
-      }
+        if (!(v_is_ptr(shp) && (v_ptr(shp)->tt == T_LIST || v_ptr(shp)->tt == T_TUPLE)))
+            pyl_error(vm, EXC_TYPE, "shape must be a list or a tuple");
+        // shape 自身也可搬：__index__/__hash__ 重入前先钉住，后续 items 访问一律从根槽重取。
+        Root<Value> pshp(vm, shp);
+        const bool shp_list = v_ptr(pshp.get())->tt == T_LIST;
+        const uint32_t nsh = shp_list ? ((List *)v_ptr(pshp.get()))->size : ((Tuple *)v_ptr(pshp.get()))->len;
+        if (nsh > 64)
+            pyl_error(vm, EXC_VALUE, "memoryview: number of dimensions must not exceed 64");
+        if (m->ndim != 1 && nsh != 1)
+            pyl_error(vm, EXC_TYPE, "memoryview: cast must be 1D -> ND or ND -> 1D");
+        // 单遍解析：__index__ 只调用一次/元素（第二遍会再次重入并可能改写 shape）。
+        uint64_t prod = 1;
+        for (uint32_t i = 0; i < nsh; i++) {
+            // __index__ 可重入并缩容 list（tuple 不可变）：每轮按当前长度校验。
+            Value shpv = pshp.get();
+            const uint32_t cur_n = shp_list ? ((List *)v_ptr(shpv))->size : ((Tuple *)v_ptr(shpv))->len;
+            if (cur_n != nsh)
+                pyl_error(vm, EXC_VALUE, "memoryview.cast(): shape changed size during cast");
+            Value e = shp_list ? ((List *)v_ptr(shpv))->items[i] : ((Tuple *)v_ptr(shpv))->items[i];
+            int64_t v;
+            if (!v_as_int64(vm, e, &v))
+                pyl_error(vm, EXC_TYPE, "memoryview.cast(): elements of shape must be integers");
+            if (v <= 0)
+                pyl_error(vm, EXC_VALUE, "memoryview.cast(): elements of shape must be integers > 0");
+            if (prod > (uint64_t)INT64_MAX / (uint64_t)v)
+                pyl_error(vm, EXC_VALUE, "memoryview.cast(): product(shape) > SSIZE_MAX");
+            prod *= (uint64_t)v;
+            if (prod > 0x7FFFFFFFull)
+                pyl_error(vm, EXC_OVERFLOW, "memoryview.cast(): product(shape) too large");
+            shape64[i] = v;
+        }
+        // 除法式等值判定（乘法式在 prod 边界仍可回绕）
+        if (nbytes % ditem != 0 || nbytes / ditem != prod)
+            pyl_error(vm, EXC_TYPE, "memoryview: product(shape) * itemsize != buffer size");
+        ndim = nsh ? (uint8_t)nsh : 0;
+        if (nsh == 0) { // [] → 0 维（len 元素数=1）
+            dlen = 1;
+            strides64[0] = 0;
+        } else {
+            dlen = (uint32_t)prod;
+            int64_t st = (int64_t)ditem;
+            for (int i = (int)nsh - 1; i >= 0; i--) { // C 连续 strides
+                strides64[i] = st;
+                st *= shape64[i];
+            }
+        }
     }
-  }
-  // 上方 __index__/__hash__ 重入可 release 本视图（data 置空）：建结果前重取并验活。
-  m = (MemView*)v_ptr(pm.get());
-  mv_check_live(vm, m);
-  // 建结果视图（ndim 可能变——内联构造，不用 mv_derive）
-  MemView* r = (MemView*)gc_alloc(vm, T_MEMVIEW, sizeof(MemView) + 2 * sizeof(int64_t) * ndim);
-  // H-37：Queue 槽视图派生链指向父视图（父 release 后整链失效）
-  bool chain = v_is_ptr(m->owner) &&
-               (v_ptr(m->owner)->tt == T_MEMVIEW ||
-                (v_ptr(m->owner)->tt == T_SHARED &&
-                 ((SharedObj*)v_ptr(m->owner))->kind == SHARED_KIND_QUEUE));
-  r->owner = chain ? v_ptrv(m) : m->owner;
-  // OLD 视图出生（GCS_SWEEP/禁搬窗）→ 幼年 owner 须入记忆集（审计-11 C2）
-  gc_barrier(vm, (GCObject*)r, r->owner);
-  r->data = m->data;
-  r->hash = 0;
-  r->len = dlen;
-  r->itemsize = ditem;
-  r->ndim = ndim;
-  r->fmt = dfmt;
-  r->at_prefix = at ? 1 : 0;
-  r->readonly = m->readonly;
-  r->released = 0;
-  r->hash_ok = 0;
-  r->contig = ndim == 0 ? (uint8_t)(1 | 2 | 4)
-                        : mv_contig_of(ndim, ditem, shape64, strides64);
-  if (ndim > 0) {
-    memcpy(mv_shape(r), shape64, sizeof(int64_t) * ndim);
-    memcpy(mv_strides(r), strides64, sizeof(int64_t) * ndim);
-  }
-  if (v_is_ptr(m->owner)) {
-    GCObject* own = v_ptr(m->owner);
-    if (own->tt == T_BYTEARRAY) ((ByteArray*)own)->exports++;
-    else if (own->tt == T_ARRAY) ((Array*)own)->exports++;
-  }
-  return v_ptrv(r);
+    // 上方 __index__/__hash__ 重入可 release 本视图（data 置空）：建结果前重取并验活。
+    m = (MemView *)v_ptr(pm.get());
+    mv_check_live(vm, m);
+    // 建结果视图（ndim 可能变——内联构造，不用 mv_derive）
+    MemView *r = (MemView *)gc_alloc(vm, T_MEMVIEW, sizeof(MemView) + 2 * sizeof(int64_t) * ndim);
+    // H-37：Queue 槽视图派生链指向父视图（父 release 后整链失效）
+    bool chain = v_is_ptr(m->owner) &&
+                 (v_ptr(m->owner)->tt == T_MEMVIEW ||
+                  (v_ptr(m->owner)->tt == T_SHARED && ((SharedObj *)v_ptr(m->owner))->kind == SHARED_KIND_QUEUE));
+    r->owner = chain ? v_ptrv(m) : m->owner;
+    // OLD 视图出生（GCS_SWEEP/禁搬窗）→ 幼年 owner 须入记忆集（审计-11 C2）
+    gc_barrier(vm, (GCObject *)r, r->owner);
+    r->data = m->data;
+    r->hash = 0;
+    r->len = dlen;
+    r->itemsize = ditem;
+    r->ndim = ndim;
+    r->fmt = dfmt;
+    r->at_prefix = at ? 1 : 0;
+    r->readonly = m->readonly;
+    r->released = 0;
+    r->hash_ok = 0;
+    r->contig = ndim == 0 ? (uint8_t)(1 | 2 | 4) : mv_contig_of(ndim, ditem, shape64, strides64);
+    if (ndim > 0) {
+        memcpy(mv_shape(r), shape64, sizeof(int64_t) * ndim);
+        memcpy(mv_strides(r), strides64, sizeof(int64_t) * ndim);
+    }
+    if (v_is_ptr(m->owner)) {
+        GCObject *own = v_ptr(m->owner);
+        if (own->tt == T_BYTEARRAY)
+            ((ByteArray *)own)->exports++;
+        else if (own->tt == T_ARRAY)
+            ((Array *)own)->exports++;
+    }
+    return v_ptrv(r);
 }
-
 
 // ---------------- file ----
-static File* as_file(VM& vm, Value v) {
-  if (!(v_is_ptr(v) && v_ptr(v)->tt == T_FILE))
-    pyl_error(vm, EXC_TYPE, "expected file object, got '%s'", pyl_type_name(vm, v));
-  return (File*)v_ptr(v);
+static File *as_file(VM &vm, Value v) {
+    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_FILE))
+        pyl_error(vm, EXC_TYPE, "expected file object, got '%s'", pyl_type_name(vm, v));
+    return (File *)v_ptr(v);
 }
-static void file_check_open(VM& vm, File* f) {
-  if (f->closed || !file_stream(vm, f)) pyl_error(vm, EXC_VALUE, "I/O operation on closed file");
+static void file_check_open(VM &vm, File *f) {
+    if (f->closed || !file_stream(vm, f))
+        pyl_error(vm, EXC_VALUE, "I/O operation on closed file");
 }
 // 可读性判定与 readable() 同口径；写only 文件读取须报错而非读到实现定义结果（审计-11 L6）
-static bool file_is_readable(File* f) {
-  return f->std == 3 || (f->mode_s && f->mode_s->len > 0 && f->mode_s->data[0] == 'r') ||
-         (f->mode_s && memchr(f->mode_s->data, '+', f->mode_s->len));
+static bool file_is_readable(File *f) {
+    return f->std == 3 || (f->mode_s && f->mode_s->len > 0 && f->mode_s->data[0] == 'r') ||
+           (f->mode_s && memchr(f->mode_s->data, '+', f->mode_s->len));
 }
-static void file_check_readable(VM& vm, File* f) {
-  file_check_open(vm, f);
-  if (!file_is_readable(f)) pyl_error(vm, EXC_IO, "not readable");
+static void file_check_readable(VM &vm, File *f) {
+    file_check_open(vm, f);
+    if (!file_is_readable(f))
+        pyl_error(vm, EXC_IO, "not readable");
 }
 // 写路径统一检查：短写/ferror 必须报 OSError，不能静默丢数据（M34）
-static size_t file_write_checked(VM& vm, FILE* fp, const void* p, size_t n) {
-  size_t w = fwrite(p, 1, n, fp);
-  if (w != n || ferror(fp)) {
-    clearerr(fp);
-    pyl_error(vm, EXC_IO, "write failed");
-  }
-  return w;
-}
-static Value m_file_read(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  File* f = as_file(vm, MSELF);
-  file_check_readable(vm, f);
-  int64_t n = -1;
-  if (MNARG(1) && MARG(1) != VAL_NONE &&
-      (!v_as_int64(vm, MARG(1), &n) || n < 0))
-    pyl_error(vm, EXC_TYPE, "read size must be non-negative int");
-  StrBuf sb;
-  sb.init();
-  SbGuard sbg(vm, sb);
-  char buf[8192];
-  FILE* fp = file_stream(vm, f);
-  if (f->rbuf_on && f->rbuf_pos < f->rbuf_len) {
-    uint32_t take = f->rbuf_len - f->rbuf_pos;
-    if (n >= 0 && take > (uint64_t)n) take = (uint32_t)n;
-    sb.put(vm, f->rbuf + f->rbuf_pos, take);
-    f->rbuf_pos += take;
-    if (n >= 0) n -= (int64_t)take;
-  }
-  if (n < 0) {  // 全量
-    size_t r;
-    while ((r = fread(buf, 1, sizeof(buf), fp)) > 0) sb.put(vm, buf, (uint32_t)r);
-  } else {
-    while (n > 0) {
-      size_t want = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf);
-      size_t r = fread(buf, 1, want, fp);
-      if (r == 0) break;
-      sb.put(vm, buf, (uint32_t)r);
-      n -= (int64_t)r;
+static size_t file_write_checked(VM &vm, FILE *fp, const void *p, size_t n) {
+    size_t w = fwrite(p, 1, n, fp);
+    if (w != n || ferror(fp)) {
+        clearerr(fp);
+        pyl_error(vm, EXC_IO, "write failed");
     }
-  }
-  if (ferror(fp)) {
-    clearerr(fp);
-    pyl_error(vm, EXC_IO, "read failed");
-  }
-  if (f->binary) {
-    Bytes* b = pyl_new_bytes(vm, sb.p, sb.len);
-    sb.free_buf(vm);
-    return v_ptrv(b);
-  }
-  if (f->enc) {
-    Str* s = pyl_codec_decode(vm, (const uint8_t*)sb.p, sb.len, f->enc, f->errs);
-    sb.free_buf(vm);
-    return v_ptrv(s);
-  }
-  return v_ptrv(sb.finish(vm, false));
+    return w;
 }
-static Value m_file_readline(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  File* f = as_file(vm, MSELF);
-  file_check_readable(vm, f);
-  Value line = file_readline_value(vm, f);  // binary → bytes / EOF → UNDEF
-  if (line == VAL_UNDEF) {
-    if (f->binary) return v_ptrv(pyl_new_bytes(vm, "", 0));
-    return v_ptrv(pyl_str_new(vm, "", 0, false));
-  }
-  return line;
-}
-static Value m_file_readlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  File* f = as_file(vm, MSELF);
-  file_check_readable(vm, f);
-  List* out = pyl_new_list(vm);
-  Value line;
-  while ((line = file_readline_value(vm, f)) != VAL_UNDEF)
-    list_push(vm, out, line);
-  return v_ptrv(out);
-}
-static int file_seek64(FILE* fp, int64_t off, int whence);
-// 写/截断前丢弃预读缓冲，并把底层流位置退回到逻辑位置（r+ 读写交错正确性）。
-static void file_rbuf_sync(File* f, FILE* fp) {
-  if (!f->rbuf_on || f->rbuf_len <= f->rbuf_pos) return;
-  int64_t pending = (int64_t)(f->rbuf_len - f->rbuf_pos);
-  f->rbuf_len = f->rbuf_pos = 0;
-  (void)file_seek64(fp, -pending, SEEK_CUR);
-}
-static Value m_file_write(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "write");
-  (void)nargs;
-  File* f = as_file(vm, MSELF);
-  file_check_open(vm, f);
-  if (!f->writable) pyl_error(vm, EXC_IO, "file not writable");
-  Value dv = MARG(1);
-  FILE* fp = file_stream(vm, f);
-  file_rbuf_sync(f, fp);  // 读预读残留会让写入落在逻辑位置之后
-  if (v_is_byteslike(dv)) {
-    size_t w = file_write_checked(vm, fp, v_bl_data(dv), v_bl_len(dv));
-    return pyl_int(vm, (int64_t)w);
-  }
-  {
-    const uint8_t* p = nullptr;  // R12
-    uint32_t n;
-    if (pyl_buffer_view(vm, dv, &p, &n)) {
-      size_t w = file_write_checked(vm, fp, p, n);
-      return pyl_int(vm, (int64_t)w);
+static Value m_file_read(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    File *f = as_file(vm, MSELF);
+    file_check_readable(vm, f);
+    int64_t n = -1;
+    if (MNARG(1) && MARG(1) != VAL_NONE && (!v_as_int64(vm, MARG(1), &n) || n < 0))
+        pyl_error(vm, EXC_TYPE, "read size must be non-negative int");
+    StrBuf sb;
+    sb.init();
+    SbGuard sbg(vm, sb);
+    char buf[8192];
+    FILE *fp = file_stream(vm, f);
+    if (f->rbuf_on && f->rbuf_pos < f->rbuf_len) {
+        uint32_t take = f->rbuf_len - f->rbuf_pos;
+        if (n >= 0 && take > (uint64_t)n)
+            take = (uint32_t)n;
+        sb.put(vm, f->rbuf + f->rbuf_pos, take);
+        f->rbuf_pos += take;
+        if (n >= 0)
+            n -= (int64_t)take;
     }
-  }
-  Str* s = pyl_strvalue(vm, dv);
-  file_check_open(vm, f);
-  fp = file_stream(vm, f);
-  file_rbuf_sync(f, fp);  // __str__ 重入期间文件可能被 seek/read，重新同步一次
-  if (f->enc) {
-    // 构造窗：__str__ 产物 s 无根跨 encode 分配窗——钉住
-    Bytes* b = pyl_codec_encode(vm, s, f->enc, f->errs);  // 建议整文件单次 write，文档化差异
-    size_t w2 = file_write_checked(vm, fp, b->data, b->len);
-    return pyl_int(vm, (int64_t)w2);
-  }
-  size_t w = file_write_checked(vm, fp, s->data, s->len);
-  return pyl_int(vm, (int64_t)w);
-}
-static Value m_file_writelines(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "writelines");
-  (void)nargs;
-  File* f = as_file(vm, MSELF);
-  file_check_open(vm, f);
-  if (!f->writable) pyl_error(vm, EXC_IO, "file not writable");
-  IterGuard ig(vm, MARG(1));  // L3：fresh T_ITER/元素跨 pyl_strvalue（__str__ 重入）双根
-  Value out;
-  while (true) {
-    if (!ig.next(&out)) break;
-    if (v_is_byteslike(out)) {
-      file_check_open(vm, f);
-      FILE* fp = file_stream(vm, f);
-      file_rbuf_sync(f, fp);
-      file_write_checked(vm, fp, v_bl_data(out), v_bl_len(out));
-      continue;
-    }
-    Str* s = pyl_strvalue(vm, out);
-    file_check_open(vm, f);
-    FILE* fp = file_stream(vm, f);
-    file_rbuf_sync(f, fp);  // 同 write：__str__ 期间可能发生 seek/read
-    if (f->enc) {
-      Bytes* b = pyl_codec_encode(vm, s, f->enc, f->errs);
-      file_write_checked(vm, fp, b->data, b->len);
+    if (n < 0) { // 全量
+        size_t r;
+        while ((r = fread(buf, 1, sizeof(buf), fp)) > 0)
+            sb.put(vm, buf, (uint32_t)r);
     } else {
-      file_write_checked(vm, fp, s->data, s->len);
+        while (n > 0) {
+            size_t want = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf);
+            size_t r = fread(buf, 1, want, fp);
+            if (r == 0)
+                break;
+            sb.put(vm, buf, (uint32_t)r);
+            n -= (int64_t)r;
+        }
     }
-  }
-  return VAL_NONE;
+    if (ferror(fp)) {
+        clearerr(fp);
+        pyl_error(vm, EXC_IO, "read failed");
+    }
+    if (f->binary) {
+        Bytes *b = pyl_new_bytes(vm, sb.p, sb.len);
+        sb.free_buf(vm);
+        return v_ptrv(b);
+    }
+    if (f->enc) {
+        Str *s = pyl_codec_decode(vm, (const uint8_t *)sb.p, sb.len, f->enc, f->errs);
+        sb.free_buf(vm);
+        return v_ptrv(s);
+    }
+    return v_ptrv(sb.finish(vm, false));
 }
-static Value m_file_close(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  File* f = as_file(vm, MSELF);
-  if (f->std) return VAL_NONE;
-  if (!f->closed && f->fp) {
-    fclose(f->fp);
-    f->fp = nullptr;
-    f->closed = 1;
-  }
-  return VAL_NONE;
+static Value m_file_readline(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    File *f = as_file(vm, MSELF);
+    file_check_readable(vm, f);
+    Value line = file_readline_value(vm, f); // binary → bytes / EOF → UNDEF
+    if (line == VAL_UNDEF) {
+        if (f->binary)
+            return v_ptrv(pyl_new_bytes(vm, "", 0));
+        return v_ptrv(pyl_str_new(vm, "", 0, false));
+    }
+    return line;
 }
-static Value m_file_flush(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  File* f = as_file(vm, MSELF);
-  file_check_open(vm, f);
-  errno = 0;
-  if (fflush(file_stream(vm, f)) != 0) {
-    if (errno) pyl_os_error(vm, errno);
-    pyl_error(vm, EXC_IO, "flush failed");
-  }
-  return VAL_NONE;
+static Value m_file_readlines(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    File *f = as_file(vm, MSELF);
+    file_check_readable(vm, f);
+    List *out = pyl_new_list(vm);
+    Value line;
+    while ((line = file_readline_value(vm, f)) != VAL_UNDEF)
+        list_push(vm, out, line);
+    return v_ptrv(out);
+}
+static int file_seek64(FILE *fp, int64_t off, int whence);
+// 写/截断前丢弃预读缓冲，并把底层流位置退回到逻辑位置（r+ 读写交错正确性）。
+static void file_rbuf_sync(File *f, FILE *fp) {
+    if (!f->rbuf_on || f->rbuf_len <= f->rbuf_pos)
+        return;
+    int64_t pending = (int64_t)(f->rbuf_len - f->rbuf_pos);
+    f->rbuf_len = f->rbuf_pos = 0;
+    (void)file_seek64(fp, -pending, SEEK_CUR);
+}
+static Value m_file_write(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "write");
+    (void)nargs;
+    File *f = as_file(vm, MSELF);
+    file_check_open(vm, f);
+    if (!f->writable)
+        pyl_error(vm, EXC_IO, "file not writable");
+    Value dv = MARG(1);
+    FILE *fp = file_stream(vm, f);
+    file_rbuf_sync(f, fp); // 读预读残留会让写入落在逻辑位置之后
+    if (v_is_byteslike(dv)) {
+        size_t w = file_write_checked(vm, fp, v_bl_data(dv), v_bl_len(dv));
+        return pyl_int(vm, (int64_t)w);
+    }
+    {
+        const uint8_t *p = nullptr; // R12
+        uint32_t n;
+        if (pyl_buffer_view(vm, dv, &p, &n)) {
+            size_t w = file_write_checked(vm, fp, p, n);
+            return pyl_int(vm, (int64_t)w);
+        }
+    }
+    Str *s = pyl_strvalue(vm, dv);
+    file_check_open(vm, f);
+    fp = file_stream(vm, f);
+    file_rbuf_sync(f, fp); // __str__ 重入期间文件可能被 seek/read，重新同步一次
+    if (f->enc) {
+        // 构造窗：__str__ 产物 s 无根跨 encode 分配窗——钉住
+        Bytes *b = pyl_codec_encode(vm, s, f->enc, f->errs); // 建议整文件单次 write，文档化差异
+        size_t w2 = file_write_checked(vm, fp, b->data, b->len);
+        return pyl_int(vm, (int64_t)w2);
+    }
+    size_t w = file_write_checked(vm, fp, s->data, s->len);
+    return pyl_int(vm, (int64_t)w);
+}
+static Value m_file_writelines(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "writelines");
+    (void)nargs;
+    File *f = as_file(vm, MSELF);
+    file_check_open(vm, f);
+    if (!f->writable)
+        pyl_error(vm, EXC_IO, "file not writable");
+    IterGuard ig(vm, MARG(1)); // L3：fresh T_ITER/元素跨 pyl_strvalue（__str__ 重入）双根
+    Value out;
+    while (true) {
+        if (!ig.next(&out))
+            break;
+        if (v_is_byteslike(out)) {
+            file_check_open(vm, f);
+            FILE *fp = file_stream(vm, f);
+            file_rbuf_sync(f, fp);
+            file_write_checked(vm, fp, v_bl_data(out), v_bl_len(out));
+            continue;
+        }
+        Str *s = pyl_strvalue(vm, out);
+        file_check_open(vm, f);
+        FILE *fp = file_stream(vm, f);
+        file_rbuf_sync(f, fp); // 同 write：__str__ 期间可能发生 seek/read
+        if (f->enc) {
+            Bytes *b = pyl_codec_encode(vm, s, f->enc, f->errs);
+            file_write_checked(vm, fp, b->data, b->len);
+        } else {
+            file_write_checked(vm, fp, s->data, s->len);
+        }
+    }
+    return VAL_NONE;
+}
+static Value m_file_close(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    File *f = as_file(vm, MSELF);
+    if (f->std)
+        return VAL_NONE;
+    if (!f->closed && f->fp) {
+        fclose(f->fp);
+        f->fp = nullptr;
+        f->closed = 1;
+    }
+    return VAL_NONE;
+}
+static Value m_file_flush(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    File *f = as_file(vm, MSELF);
+    file_check_open(vm, f);
+    errno = 0;
+    if (fflush(file_stream(vm, f)) != 0) {
+        if (errno)
+            pyl_os_error(vm, errno);
+        pyl_error(vm, EXC_IO, "flush failed");
+    }
+    return VAL_NONE;
 }
 // P1：Windows LLP64 的 long 是 32 位
-static int file_seek64(FILE* fp, int64_t off, int whence) {
+static int file_seek64(FILE *fp, int64_t off, int whence) {
 #ifdef _WIN32
-  return _fseeki64(fp, off, whence);
+    return _fseeki64(fp, off, whence);
 #else
-  return fseeko(fp, (off_t)off, whence);
+    return fseeko(fp, (off_t)off, whence);
 #endif
 }
-static int64_t file_tell64(FILE* fp) {
+static int64_t file_tell64(FILE *fp) {
 #ifdef _WIN32
-  return _ftelli64(fp);
+    return _ftelli64(fp);
 #else
-  return (int64_t)ftello(fp);
+    return (int64_t)ftello(fp);
 #endif
 }
-static Value m_file_seek(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "seek");
-  File* f = as_file(vm, MSELF);
-  file_check_open(vm, f);
-  int64_t off, whence = 0;
-  if (!v_as_int64(vm, MARG(1), &off)) pyl_error(vm, EXC_TYPE, "seek offset must be int");
-  if (MNARG(2) && !v_as_int64(vm, MARG(2), &whence))
-    pyl_error(vm, EXC_TYPE, "seek whence must be int");
-  if (whence < 0 || whence > 2) pyl_error(vm, EXC_VALUE, "invalid whence");
-  FILE* fp = file_stream(vm, f);
-  if (f->rbuf_on) {
-    // 软件缓冲协同——SEEK_CUR 须从逻辑位置起算（底层流位置在块读之后，未消费量先行扣减）；SEEK_SET/END 是绝对寻位，直接丢弃缓冲
-    if (whence == 1 && f->rbuf_len > f->rbuf_pos) off -= (int64_t)(f->rbuf_len - f->rbuf_pos);
-    f->rbuf_len = f->rbuf_pos = 0;
-  }
-  if (file_seek64(fp, off, (int)whence) != 0)
-    pyl_os_error(vm, errno);
-  return pyl_int(vm, file_tell64(fp));
+static Value m_file_seek(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "seek");
+    File *f = as_file(vm, MSELF);
+    file_check_open(vm, f);
+    int64_t off, whence = 0;
+    if (!v_as_int64(vm, MARG(1), &off))
+        pyl_error(vm, EXC_TYPE, "seek offset must be int");
+    if (MNARG(2) && !v_as_int64(vm, MARG(2), &whence))
+        pyl_error(vm, EXC_TYPE, "seek whence must be int");
+    if (whence < 0 || whence > 2)
+        pyl_error(vm, EXC_VALUE, "invalid whence");
+    FILE *fp = file_stream(vm, f);
+    if (f->rbuf_on) {
+        // 软件缓冲协同——SEEK_CUR 须从逻辑位置起算（底层流位置在块读之后，未消费量先行扣减）；SEEK_SET/END
+        // 是绝对寻位，直接丢弃缓冲
+        if (whence == 1 && f->rbuf_len > f->rbuf_pos)
+            off -= (int64_t)(f->rbuf_len - f->rbuf_pos);
+        f->rbuf_len = f->rbuf_pos = 0;
+    }
+    if (file_seek64(fp, off, (int)whence) != 0)
+        pyl_os_error(vm, errno);
+    return pyl_int(vm, file_tell64(fp));
 }
-static Value m_file_tell(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  File* f = as_file(vm, MSELF);
-  file_check_open(vm, f);
-  // 软件缓冲里的未消费量不属于逻辑位置（二进制：字节精确）——扣减
-  int64_t pending = (f->rbuf_on && f->rbuf_len > f->rbuf_pos)
-                        ? (int64_t)(f->rbuf_len - f->rbuf_pos) : 0;
-  return pyl_int(vm, file_tell64(file_stream(vm, f)) - pending);
+static Value m_file_tell(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    File *f = as_file(vm, MSELF);
+    file_check_open(vm, f);
+    // 软件缓冲里的未消费量不属于逻辑位置（二进制：字节精确）——扣减
+    int64_t pending = (f->rbuf_on && f->rbuf_len > f->rbuf_pos) ? (int64_t)(f->rbuf_len - f->rbuf_pos) : 0;
+    return pyl_int(vm, file_tell64(file_stream(vm, f)) - pending);
 }
-static Value m_file_enter(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  File* f = as_file(vm, MSELF);
-  file_check_open(vm, f);
-  return MSELF;
+static Value m_file_enter(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    File *f = as_file(vm, MSELF);
+    file_check_open(vm, f);
+    return MSELF;
 }
-static Value m_file_exit(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  return m_file_close(vm, args_base, nargs, Handle<Dict>());
+static Value m_file_exit(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    return m_file_close(vm, args_base, nargs, Handle<Dict>());
 }
 
 // ---------------- v0.12：IOBase 方法补全 ----
-static Value m_file_fileno(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  File* f = as_file(vm, MSELF);
-  file_check_open(vm, f);
-  FILE* s = file_stream(vm, f);
-  if (!s) pyl_error(vm, EXC_IO, "fileno: no underlying stream");
-  return pyl_int(vm, (int64_t)_fileno(s));
+static Value m_file_fileno(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    File *f = as_file(vm, MSELF);
+    file_check_open(vm, f);
+    FILE *s = file_stream(vm, f);
+    if (!s)
+        pyl_error(vm, EXC_IO, "fileno: no underlying stream");
+    return pyl_int(vm, (int64_t)_fileno(s));
 }
-static Value m_file_readable(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  File* f = as_file(vm, MSELF);
-  file_check_open(vm, f);
-  return file_is_readable(f) ? VAL_TRUE : VAL_FALSE;
+static Value m_file_readable(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    File *f = as_file(vm, MSELF);
+    file_check_open(vm, f);
+    return file_is_readable(f) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_file_writable(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  File* f = as_file(vm, MSELF);
-  file_check_open(vm, f);
-  return f->writable ? VAL_TRUE : VAL_FALSE;
+static Value m_file_writable(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    File *f = as_file(vm, MSELF);
+    file_check_open(vm, f);
+    return f->writable ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_file_seekable(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  File* f = as_file(vm, MSELF);
-  file_check_open(vm, f);
-  return (f->fp != nullptr) ? VAL_TRUE : VAL_FALSE;  // std 流（fp 恒空）不可 seek
+static Value m_file_seekable(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    File *f = as_file(vm, MSELF);
+    file_check_open(vm, f);
+    return (f->fp != nullptr) ? VAL_TRUE : VAL_FALSE; // std 流（fp 恒空）不可 seek
 }
-static Value m_file_isatty(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  File* f = as_file(vm, MSELF);
-  file_check_open(vm, f);
-  FILE* s = file_stream(vm, f);
-  return (s && _isatty(_fileno(s))) ? VAL_TRUE : VAL_FALSE;
+static Value m_file_isatty(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    File *f = as_file(vm, MSELF);
+    file_check_open(vm, f);
+    FILE *s = file_stream(vm, f);
+    return (s && _isatty(_fileno(s))) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_file_truncate(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  File* f = as_file(vm, MSELF);
-  file_check_open(vm, f);
-  if (!f->writable) pyl_error(vm, EXC_IO, "truncate: file not writable");
-  FILE* s = file_stream(vm, f);
-  if (!s) pyl_error(vm, EXC_IO, "truncate: no underlying stream");
-  file_rbuf_sync(f, s);  // 缺省大小必须取逻辑位置，而非预读后的底层位置
-  fflush(s);
-  int64_t sz = file_tell64(s);  // 缺省=当前位置（64 位：见 file_seek64 注）
-  if (MNARG(1) && !v_is_none(MARG(1)))
-    if (!v_as_int64(vm, MARG(1), &sz))
-      pyl_error(vm, EXC_TYPE, "truncate size must be int");
-  if (sz < 0) pyl_error(vm, EXC_VALUE, "negative truncate size");
+static Value m_file_truncate(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    File *f = as_file(vm, MSELF);
+    file_check_open(vm, f);
+    if (!f->writable)
+        pyl_error(vm, EXC_IO, "truncate: file not writable");
+    FILE *s = file_stream(vm, f);
+    if (!s)
+        pyl_error(vm, EXC_IO, "truncate: no underlying stream");
+    file_rbuf_sync(f, s); // 缺省大小必须取逻辑位置，而非预读后的底层位置
+    fflush(s);
+    int64_t sz = file_tell64(s); // 缺省=当前位置（64 位：见 file_seek64 注）
+    if (MNARG(1) && !v_is_none(MARG(1)))
+        if (!v_as_int64(vm, MARG(1), &sz))
+            pyl_error(vm, EXC_TYPE, "truncate size must be int");
+    if (sz < 0)
+        pyl_error(vm, EXC_VALUE, "negative truncate size");
 #ifdef _WIN32
-  if (_chsize_s(_fileno(s), sz) != 0)
+    if (_chsize_s(_fileno(s), sz) != 0)
 #else
-  if (ftruncate(fileno(s), (off_t)sz) != 0)
+    if (ftruncate(fileno(s), (off_t)sz) != 0)
 #endif
-    pyl_os_error(vm, errno);
-  return pyl_int(vm, sz);
+        pyl_os_error(vm, errno);
+    return pyl_int(vm, sz);
 }
-
 
 // ---------------- bytes / bytearray ----
 // encode/decode 公共取参：encoding/errors 位置 + kw 双通道。输出 Value（调用方须挂根跨编码/解码）。
-void codec_args(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw,
-                Str* self_name, Value* enc, Value* errs) {
-  Root<Value> pkw(vm, kw.value());
-  auto KW = [&]() -> Handle<Dict> { return kw; };
-  Value encv = v_ptrv(pyl_str_c(vm, "utf-8"));
-  Value errsv = v_ptrv(pyl_str_c(vm, "strict"));
-  Root<Value> penc(vm, encv), perrs(vm, errsv);
-  Value v;
-  if (MNARG(1)) {
-    v = MARG(1);
-    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
-      pyl_error(vm, EXC_TYPE, "%s() encoding must be str", self_name->data);
-    penc.rebind(v);
-  }
-  if (MNARG(2)) {
-    v = MARG(2);
-    if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
-      pyl_error(vm, EXC_TYPE, "%s() errors must be str", self_name->data);
-    perrs.rebind(v);
-  }
-  if (KW()) {
-    if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "encoding"), &v) && !v_is_none(v)) {
-      if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
-        pyl_error(vm, EXC_TYPE, "%s() encoding must be str", self_name->data);
-      penc.rebind(v);
+void codec_args(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, Str *self_name, Value *enc, Value *errs) {
+    Root<Value> pkw(vm, kw.value());
+    auto KW = [&]() -> Handle<Dict> { return kw; };
+    Value encv = v_ptrv(pyl_str_c(vm, "utf-8"));
+    Value errsv = v_ptrv(pyl_str_c(vm, "strict"));
+    Root<Value> penc(vm, encv), perrs(vm, errsv);
+    Value v;
+    if (MNARG(1)) {
+        v = MARG(1);
+        if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
+            pyl_error(vm, EXC_TYPE, "%s() encoding must be str", self_name->data);
+        penc.rebind(v);
     }
-    if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "errors"), &v) && !v_is_none(v)) {
-      if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
-        pyl_error(vm, EXC_TYPE, "%s() errors must be str", self_name->data);
-      perrs.rebind(v);
+    if (MNARG(2)) {
+        v = MARG(2);
+        if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
+            pyl_error(vm, EXC_TYPE, "%s() errors must be str", self_name->data);
+        perrs.rebind(v);
     }
-  }
-  *enc = penc.get();
-  *errs = perrs.get();
+    if (KW()) {
+        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "encoding"), &v) && !v_is_none(v)) {
+            if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
+                pyl_error(vm, EXC_TYPE, "%s() encoding must be str", self_name->data);
+            penc.rebind(v);
+        }
+        if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "errors"), &v) && !v_is_none(v)) {
+            if (!(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
+                pyl_error(vm, EXC_TYPE, "%s() errors must be str", self_name->data);
+            perrs.rebind(v);
+        }
+    }
+    *enc = penc.get();
+    *errs = perrs.get();
 }
-Value m_str_encode(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  Value encv, errsv;
-  codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "encode"), &encv, &errsv);
-  Root<Value> penc(vm, encv), perrs(vm, errsv);
-  Value self = MSELF;
-  return v_ptrv(pyl_codec_encode(vm, methods_as_str(vm, self, "encode"),
-                                 (Str*)v_ptr(penc.get()), (Str*)v_ptr(perrs.get())));
+Value m_str_encode(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    Value encv, errsv;
+    codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "encode"), &encv, &errsv);
+    Root<Value> penc(vm, encv), perrs(vm, errsv);
+    Value self = MSELF;
+    return v_ptrv(
+        pyl_codec_encode(vm, methods_as_str(vm, self, "encode"), (Str *)v_ptr(penc.get()), (Str *)v_ptr(perrs.get())));
 }
-static Value m_bl_decode(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  Value encv, errsv;
-  codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "decode"), &encv, &errsv);
-  Root<Value> penc(vm, encv), perrs(vm, errsv);
-  Value self = MSELF;  // bytes|bytearray（方法表分发已保证）
-  return v_ptrv(pyl_codec_decode(vm, v_bl_data(self), v_bl_len(self),
-                                 (Str*)v_ptr(penc.get()), (Str*)v_ptr(perrs.get())));
+static Value m_bl_decode(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    Value encv, errsv;
+    codec_args(vm, args_base, nargs, kw, pyl_str_c(vm, "decode"), &encv, &errsv);
+    Root<Value> penc(vm, encv), perrs(vm, errsv);
+    Value self = MSELF; // bytes|bytearray（方法表分发已保证）
+    return v_ptrv(
+        pyl_codec_decode(vm, v_bl_data(self), v_bl_len(self), (Str *)v_ptr(penc.get()), (Str *)v_ptr(perrs.get())));
 }
-static Value m_bl_hex(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  Value self = MSELF;
-  const char* H = PYL_HEX_LC;
-  StrBuf sb;
-  sb.init();
-  SbGuard sbg(vm, sb);
-  for (uint32_t i = 0; i < v_bl_len(self); i++) {
-    uint8_t d = v_bl_data(self)[i];
-    sb.putc1(vm, H[d >> 4]);
-    sb.putc1(vm, H[d & 15]);
-  }
-  return v_ptrv(sb.finish(vm, false));
+static Value m_bl_hex(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    Value self = MSELF;
+    const char *H = PYL_HEX_LC;
+    StrBuf sb;
+    sb.init();
+    SbGuard sbg(vm, sb);
+    for (uint32_t i = 0; i < v_bl_len(self); i++) {
+        uint8_t d = v_bl_data(self)[i];
+        sb.putc1(vm, H[d >> 4]);
+        sb.putc1(vm, H[d & 15]);
+    }
+    return v_ptrv(sb.finish(vm, false));
 }
 // ---- bytes/bytearray find 族：全字节单位，CPython 同义 ----
 // 取针：bytes-like → 指针
-static void bl_needle(VM& vm, Value v, const char* who,
-                      const uint8_t** nd, uint32_t* nlen, uint8_t* one) {
-  if (v_is_byteslike(v)) { *nd = v_bl_data(v); *nlen = v_bl_len(v); return; }
-  {
-    const uint8_t* p = nullptr;  // R12
-    if (pyl_buffer_view(vm, v, &p, nlen)) { *nd = p; return; }
-  }
-  int64_t b;
-  if (!v_as_int64(vm, v, &b))
-    pyl_error(vm, EXC_TYPE, "%s: expected bytes-like or int", who);
-  if (b < 0 || b > 255) pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
-  *one = (uint8_t)b; *nd = one; *nlen = 1;
+static void bl_needle(VM &vm, Value v, const char *who, const uint8_t **nd, uint32_t *nlen, uint8_t *one) {
+    if (v_is_byteslike(v)) {
+        *nd = v_bl_data(v);
+        *nlen = v_bl_len(v);
+        return;
+    }
+    {
+        const uint8_t *p = nullptr; // R12
+        if (pyl_buffer_view(vm, v, &p, nlen)) {
+            *nd = p;
+            return;
+        }
+    }
+    int64_t b;
+    if (!v_as_int64(vm, v, &b))
+        pyl_error(vm, EXC_TYPE, "%s: expected bytes-like or int", who);
+    if (b < 0 || b > 255)
+        pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
+    *one = (uint8_t)b;
+    *nd = one;
+    *nlen = 1;
 }
-static int64_t bl_find_impl(Value self, const uint8_t* nd, uint32_t nlen,
-                            int64_t st, int64_t en, bool rev) {
-  if (nlen == 0) {
-    if (en < st) return -1;
-    return rev ? en : st;
-  }
-  if (en <= st) return -1;
-  int64_t r = strfind::fastsearch((const char*)v_bl_data(self) + st, en - st, (const char*)nd,
-                                  (int64_t)nlen, INT64_MAX,
-                                  rev ? strfind::FAST_RSEARCH : strfind::FAST_SEARCH);
-  return r < 0 ? -1 : r + st;
+static int64_t bl_find_impl(Value self, const uint8_t *nd, uint32_t nlen, int64_t st, int64_t en, bool rev) {
+    if (nlen == 0) {
+        if (en < st)
+            return -1;
+        return rev ? en : st;
+    }
+    if (en <= st)
+        return -1;
+    int64_t r = strfind::fastsearch((const char *)v_bl_data(self) + st, en - st, (const char *)nd, (int64_t)nlen,
+                                    INT64_MAX, rev ? strfind::FAST_RSEARCH : strfind::FAST_SEARCH);
+    return r < 0 ? -1 : r + st;
 }
-static Value m_bl_find(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "find");
-  Value self = MSELF;
-  uint8_t one; const uint8_t* nd; uint32_t nlen;
-  bl_needle(vm, MARG(1), "find", &nd, &nlen, &one);
-  int64_t st, en;
-  find_window_args(vm, args_base, nargs, (int64_t)v_bl_len(self), "find", &st, &en);
-  return pyl_int(vm, bl_find_impl(self, nd, nlen, st, en, false));
+static Value m_bl_find(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "find");
+    Value self = MSELF;
+    uint8_t one;
+    const uint8_t *nd;
+    uint32_t nlen;
+    bl_needle(vm, MARG(1), "find", &nd, &nlen, &one);
+    int64_t st, en;
+    find_window_args(vm, args_base, nargs, (int64_t)v_bl_len(self), "find", &st, &en);
+    return pyl_int(vm, bl_find_impl(self, nd, nlen, st, en, false));
 }
-static Value m_bl_rfind(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "rfind");
-  Value self = MSELF;
-  uint8_t one; const uint8_t* nd; uint32_t nlen;
-  bl_needle(vm, MARG(1), "rfind", &nd, &nlen, &one);
-  int64_t st, en;
-  find_window_args(vm, args_base, nargs, (int64_t)v_bl_len(self), "rfind", &st, &en);
-  return pyl_int(vm, bl_find_impl(self, nd, nlen, st, en, true));
+static Value m_bl_rfind(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "rfind");
+    Value self = MSELF;
+    uint8_t one;
+    const uint8_t *nd;
+    uint32_t nlen;
+    bl_needle(vm, MARG(1), "rfind", &nd, &nlen, &one);
+    int64_t st, en;
+    find_window_args(vm, args_base, nargs, (int64_t)v_bl_len(self), "rfind", &st, &en);
+    return pyl_int(vm, bl_find_impl(self, nd, nlen, st, en, true));
 }
-static Value m_bl_index(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  Value r = m_bl_find(vm, args_base, nargs, Handle<Dict>());
-  if (v_int(r) < 0) pyl_error(vm, EXC_VALUE, "substring not found");
-  return r;
+static Value m_bl_index(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    Value r = m_bl_find(vm, args_base, nargs, Handle<Dict>());
+    if (v_int(r) < 0)
+        pyl_error(vm, EXC_VALUE, "substring not found");
+    return r;
 }
-static Value m_bl_rindex(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  Value r = m_bl_rfind(vm, args_base, nargs, Handle<Dict>());
-  if (v_int(r) < 0) pyl_error(vm, EXC_VALUE, "substring not found");
-  return r;
+static Value m_bl_rindex(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    Value r = m_bl_rfind(vm, args_base, nargs, Handle<Dict>());
+    if (v_int(r) < 0)
+        pyl_error(vm, EXC_VALUE, "substring not found");
+    return r;
 }
-static Value m_bl_count(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "count");
-  Value self = MSELF;
-  uint8_t one; const uint8_t* nd; uint32_t nlen;
-  bl_needle(vm, MARG(1), "count", &nd, &nlen, &one);
-  int64_t st, en;
-  find_window_args(vm, args_base, nargs, (int64_t)v_bl_len(self), "count", &st, &en);
-  if (en < st) return pyl_int(vm, 0);
-  if (nlen == 0) return pyl_int(vm, en - st + 1);  // CPython：空针=窗内字节数+1
-  int64_t r = strfind::fastsearch((const char*)v_bl_data(self) + st, en - st, (const char*)nd,
-                                  (int64_t)nlen, INT64_MAX, strfind::FAST_COUNT);
-  return pyl_int(vm, r < 0 ? 0 : r);
+static Value m_bl_count(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "count");
+    Value self = MSELF;
+    uint8_t one;
+    const uint8_t *nd;
+    uint32_t nlen;
+    bl_needle(vm, MARG(1), "count", &nd, &nlen, &one);
+    int64_t st, en;
+    find_window_args(vm, args_base, nargs, (int64_t)v_bl_len(self), "count", &st, &en);
+    if (en < st)
+        return pyl_int(vm, 0);
+    if (nlen == 0)
+        return pyl_int(vm, en - st + 1); // CPython：空针=窗内字节数+1
+    int64_t r = strfind::fastsearch((const char *)v_bl_data(self) + st, en - st, (const char *)nd, (int64_t)nlen,
+                                    INT64_MAX, strfind::FAST_COUNT);
+    return pyl_int(vm, r < 0 ? 0 : r);
 }
 // ---- bytes/bytearray 批量方法族 ----
 // 决策表"高频小函数→C++"
-static Value bl_ret(VM& vm, Value self, const uint8_t* p, uint32_t n) {
-  if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(pyl_new_bytearray(vm, p, n));
-  return v_ptrv(pyl_new_bytes(vm, p, n));
+static Value bl_ret(VM &vm, Value self, const uint8_t *p, uint32_t n) {
+    if (v_ptr(self)->tt == T_BYTEARRAY)
+        return v_ptrv(pyl_new_bytearray(vm, p, n));
+    return v_ptrv(pyl_new_bytes(vm, p, n));
 }
 // 段拷入累积缓冲（同 m_ba_extend 快路径：64 位需求量防回绕 + reserve 后取针）
-static void bl_push(VM& vm, ByteArray* b, Value v) {
-  uint32_t n = v_bl_len(v);
-  uint64_t need = (uint64_t)b->size + n;
-  if (need > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
-  bytearray_reserve(vm, b, (uint32_t)need);
-  if (n) memcpy(b->data + b->size, v_bl_data(v), n);
-  b->size += n;
-}
-static Value m_bl_upper(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)args_base; (void)nargs;
-  Value self = MSELF;
-  ByteArray* b = pyl_new_bytearray(vm, v_bl_data(self), v_bl_len(self));
-  for (uint32_t i = 0; i < b->size; i++)
-    if (b->data[i] >= 'a' && b->data[i] <= 'z') b->data[i] = (uint8_t)(b->data[i] - 32);
-  if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(b);
-  return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
-}
-static Value m_bl_lower(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)args_base; (void)nargs;
-  Value self = MSELF;
-  ByteArray* b = pyl_new_bytearray(vm, v_bl_data(self), v_bl_len(self));
-  for (uint32_t i = 0; i < b->size; i++)
-    if (b->data[i] >= 'A' && b->data[i] <= 'Z') b->data[i] = (uint8_t)(b->data[i] + 32);
-  if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(b);
-  return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
-}
-static Value m_bl_replace(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(2, "replace");
-  Value self = MSELF;
-  uint8_t o1, n1; const uint8_t* od; const uint8_t* nd; uint32_t olen, nlen;
-  bl_needle(vm, MARG(1), "replace", &od, &olen, &o1);
-  bl_needle(vm, MARG(2), "replace", &nd, &nlen, &n1);
-  int64_t count = -1;
-  if (MNARG(3) && !v_as_int64(vm, MARG(3), &count))
-    pyl_error(vm, EXC_TYPE, "replace count must be int");
-  const uint8_t* sd = v_bl_data(self);  // self 栈根 + 非搬移 GC：跨分配稳定（同 str.replace）
-  uint32_t sl = v_bl_len(self);
-  ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
-  uint32_t i = 0;
-  int64_t done = 0;
-  if (olen == 0) {
-    // 空旧串（CPython 语义）：每字节前插入 to、末尾再补一次
-    while (true) {
-      if (count < 0 || done < count) {
-        for (uint32_t k = 0; k < nlen; k++) bytearray_push(vm, b, nd[k]);
-        done++;
-      }
-      if (i >= sl) break;
-      bytearray_push(vm, b, sd[i]);
-      i++;
-    }
-    if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(b);
-    return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
-  }
-  auto put = [&](const uint8_t* p, uint32_t n) {  // 段拷入累积缓冲（64 位需求量防回绕 + reserve 后取针）
+static void bl_push(VM &vm, ByteArray *b, Value v) {
+    uint32_t n = v_bl_len(v);
     uint64_t need = (uint64_t)b->size + n;
-    if (need > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
+    if (need > 0x7FFFFFFFull)
+        pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
     bytearray_reserve(vm, b, (uint32_t)need);
-    if (n) memcpy(b->data + b->size, p, n);
+    if (n)
+        memcpy(b->data + b->size, v_bl_data(v), n);
     b->size += n;
-  };
-  while (i < sl) {
-    int64_t hit = -1;
-    if (count < 0 || done < count)
-      hit = strfind::fastsearch((const char*)sd + i, (int64_t)sl - (int64_t)i, (const char*)od,
-                                (int64_t)olen, INT64_MAX, strfind::FAST_SEARCH);
-    if (hit < 0) {  // 无更多命中（或已达 count 上限）：余段整体拷入
-      put(sd + i, sl - i);
-      break;
-    }
-    put(sd + i, (uint32_t)hit);
-    put(nd, nlen);
-    i += (uint32_t)hit + olen;
-    done++;
-  }
-  if (v_ptr(self)->tt == T_BYTEARRAY) return v_ptrv(b);
-  return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
 }
-static Value m_bl_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  MNEED(1, "join");
-  (void)nargs;
-  Value self = MSELF;
-  bool self_is_ba = v_ptr(self)->tt == T_BYTEARRAY;  // 类型不变；先取，循环后不再解引用裸 self
-  Root<Bytes> sep(vm, pyl_new_bytes(vm, v_bl_data(self), v_bl_len(self)));
-  IterGuard ig(vm, MARG(1));  // 迭代器+元素双根（生成器源跨 resume）
-  Root<List> parts(vm, pyl_new_list(vm));
-  uint32_t idx = 0;
-  Value out;
-  while (true) {
-    if (!ig.next(&out)) break;
-    if (!v_is_byteslike(out))
-      pyl_error(vm, EXC_TYPE, "sequence item %u: expected a bytes-like object, %s found",
-                idx, pyl_type_name(vm, out));
-    list_push(vm, parts, out);  // bytes-like 元素入根表（旧版靠 ig 持当前元素）
-    idx++;
-  }
-  uint64_t total = 0;
-  for (uint32_t i = 0; i < parts->size; i++) {
-    if (i && sep->len) total += sep->len;
-    total += v_bl_len(parts->items[i]);
-  }
-  if (total > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
-  ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
-  bytearray_reserve(vm, b, (uint32_t)total);  // 单次预置——拷贝相零再分配（owner 裸针同 bl_replace 范式）
-  uint32_t w = 0;
-  for (uint32_t i = 0; i < parts->size; i++) {
-    Value pv = parts->items[i];
-    if (i && sep->len) {
-      memcpy(b->data + w, sep->data, sep->len);
-      w += sep->len;
+static Value m_bl_upper(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)args_base;
+    (void)nargs;
+    Value self = MSELF;
+    ByteArray *b = pyl_new_bytearray(vm, v_bl_data(self), v_bl_len(self));
+    for (uint32_t i = 0; i < b->size; i++)
+        if (b->data[i] >= 'a' && b->data[i] <= 'z')
+            b->data[i] = (uint8_t)(b->data[i] - 32);
+    if (v_ptr(self)->tt == T_BYTEARRAY)
+        return v_ptrv(b);
+    return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+}
+static Value m_bl_lower(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)args_base;
+    (void)nargs;
+    Value self = MSELF;
+    ByteArray *b = pyl_new_bytearray(vm, v_bl_data(self), v_bl_len(self));
+    for (uint32_t i = 0; i < b->size; i++)
+        if (b->data[i] >= 'A' && b->data[i] <= 'Z')
+            b->data[i] = (uint8_t)(b->data[i] + 32);
+    if (v_ptr(self)->tt == T_BYTEARRAY)
+        return v_ptrv(b);
+    return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+}
+static Value m_bl_replace(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(2, "replace");
+    Value self = MSELF;
+    uint8_t o1, n1;
+    const uint8_t *od;
+    const uint8_t *nd;
+    uint32_t olen, nlen;
+    bl_needle(vm, MARG(1), "replace", &od, &olen, &o1);
+    bl_needle(vm, MARG(2), "replace", &nd, &nlen, &n1);
+    int64_t count = -1;
+    if (MNARG(3) && !v_as_int64(vm, MARG(3), &count))
+        pyl_error(vm, EXC_TYPE, "replace count must be int");
+    const uint8_t *sd = v_bl_data(self); // self 栈根 + 非搬移 GC：跨分配稳定（同 str.replace）
+    uint32_t sl = v_bl_len(self);
+    ByteArray *b = pyl_new_bytearray(vm, nullptr, 0);
+    uint32_t i = 0;
+    int64_t done = 0;
+    if (olen == 0) {
+        // 空旧串（CPython 语义）：每字节前插入 to、末尾再补一次
+        while (true) {
+            if (count < 0 || done < count) {
+                for (uint32_t k = 0; k < nlen; k++)
+                    bytearray_push(vm, b, nd[k]);
+                done++;
+            }
+            if (i >= sl)
+                break;
+            bytearray_push(vm, b, sd[i]);
+            i++;
+        }
+        if (v_ptr(self)->tt == T_BYTEARRAY)
+            return v_ptrv(b);
+        return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
     }
-    uint32_t n = v_bl_len(pv);
-    memcpy(b->data + w, v_bl_data(pv), n);
-    w += n;
-  }
-  b->size = w;
-  if (self_is_ba) return v_ptrv(b);
-  return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+    auto put = [&](const uint8_t *p, uint32_t n) { // 段拷入累积缓冲（64 位需求量防回绕 + reserve 后取针）
+        uint64_t need = (uint64_t)b->size + n;
+        if (need > 0x7FFFFFFFull)
+            pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
+        bytearray_reserve(vm, b, (uint32_t)need);
+        if (n)
+            memcpy(b->data + b->size, p, n);
+        b->size += n;
+    };
+    while (i < sl) {
+        int64_t hit = -1;
+        if (count < 0 || done < count)
+            hit = strfind::fastsearch((const char *)sd + i, (int64_t)sl - (int64_t)i, (const char *)od, (int64_t)olen,
+                                      INT64_MAX, strfind::FAST_SEARCH);
+        if (hit < 0) { // 无更多命中（或已达 count 上限）：余段整体拷入
+            put(sd + i, sl - i);
+            break;
+        }
+        put(sd + i, (uint32_t)hit);
+        put(nd, nlen);
+        i += (uint32_t)hit + olen;
+        done++;
+    }
+    if (v_ptr(self)->tt == T_BYTEARRAY)
+        return v_ptrv(b);
+    return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+}
+static Value m_bl_join(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    MNEED(1, "join");
+    (void)nargs;
+    Value self = MSELF;
+    bool self_is_ba = v_ptr(self)->tt == T_BYTEARRAY; // 类型不变；先取，循环后不再解引用裸 self
+    Root<Bytes> sep(vm, pyl_new_bytes(vm, v_bl_data(self), v_bl_len(self)));
+    IterGuard ig(vm, MARG(1)); // 迭代器+元素双根（生成器源跨 resume）
+    Root<List> parts(vm, pyl_new_list(vm));
+    uint32_t idx = 0;
+    Value out;
+    while (true) {
+        if (!ig.next(&out))
+            break;
+        if (!v_is_byteslike(out))
+            pyl_error(vm, EXC_TYPE, "sequence item %u: expected a bytes-like object, %s found", idx,
+                      pyl_type_name(vm, out));
+        list_push(vm, parts, out); // bytes-like 元素入根表（旧版靠 ig 持当前元素）
+        idx++;
+    }
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < parts->size; i++) {
+        if (i && sep->len)
+            total += sep->len;
+        total += v_bl_len(parts->items[i]);
+    }
+    if (total > 0x7FFFFFFFull)
+        pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
+    ByteArray *b = pyl_new_bytearray(vm, nullptr, 0);
+    bytearray_reserve(vm, b, (uint32_t)total); // 单次预置——拷贝相零再分配（owner 裸针同 bl_replace 范式）
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < parts->size; i++) {
+        Value pv = parts->items[i];
+        if (i && sep->len) {
+            memcpy(b->data + w, sep->data, sep->len);
+            w += sep->len;
+        }
+        uint32_t n = v_bl_len(pv);
+        memcpy(b->data + w, v_bl_data(pv), n);
+        w += n;
+    }
+    b->size = w;
+    if (self_is_ba)
+        return v_ptrv(b);
+    return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
 }
 // 前缀/后缀判定（byte 单位窗；元素须 bytes 族——int/memoryview 不收，异于 find 族）
 static bool bl_prefix_match(Value self, Value pfx, bool front, int64_t st, int64_t en) {
-  if (!v_is_byteslike(pfx)) return false;  // 类型校验由调用方先行
-  uint32_t pl = v_bl_len(pfx);
-  if ((int64_t)pl > en - st) return false;
-  const uint8_t* sd = v_bl_data(self);
-  return front ? memcmp(sd + st, v_bl_data(pfx), pl) == 0
-               : memcmp(sd + en - pl, v_bl_data(pfx), pl) == 0;
+    if (!v_is_byteslike(pfx))
+        return false; // 类型校验由调用方先行
+    uint32_t pl = v_bl_len(pfx);
+    if ((int64_t)pl > en - st)
+        return false;
+    const uint8_t *sd = v_bl_data(self);
+    return front ? memcmp(sd + st, v_bl_data(pfx), pl) == 0 : memcmp(sd + en - pl, v_bl_data(pfx), pl) == 0;
 }
-static Value bl_startswith_impl(VM& vm, uint32_t args_base, int nargs, bool front) {
-  const char* who = front ? "startswith" : "endswith";
-  MNEED(1, who);
-  Value self = MSELF;
-  Value a = MARG(1);
-  int64_t st, en;
-  find_window_args(vm, args_base, nargs, (int64_t)v_bl_len(self), who, &st, &en);
-  if (v_is_ptr(a) && v_ptr(a)->tt == T_TUPLE) {
-    Tuple* tp = (Tuple*)v_ptr(a);
-    for (uint32_t i = 0; i < tp->len; i++) {
-      if (!v_is_byteslike(tp->items[i]))
-        pyl_error(vm, EXC_TYPE, "%s first arg must be bytes or a tuple of bytes, not %s",
-                  who, pyl_type_name(vm, tp->items[i]));
-      if (bl_prefix_match(self, tp->items[i], front, st, en)) return VAL_TRUE;
+static Value bl_startswith_impl(VM &vm, uint32_t args_base, int nargs, bool front) {
+    const char *who = front ? "startswith" : "endswith";
+    MNEED(1, who);
+    Value self = MSELF;
+    Value a = MARG(1);
+    int64_t st, en;
+    find_window_args(vm, args_base, nargs, (int64_t)v_bl_len(self), who, &st, &en);
+    if (v_is_ptr(a) && v_ptr(a)->tt == T_TUPLE) {
+        Tuple *tp = (Tuple *)v_ptr(a);
+        for (uint32_t i = 0; i < tp->len; i++) {
+            if (!v_is_byteslike(tp->items[i]))
+                pyl_error(vm, EXC_TYPE, "%s first arg must be bytes or a tuple of bytes, not %s", who,
+                          pyl_type_name(vm, tp->items[i]));
+            if (bl_prefix_match(self, tp->items[i], front, st, en))
+                return VAL_TRUE;
+        }
+        return VAL_FALSE;
     }
-    return VAL_FALSE;
-  }
-  if (!v_is_byteslike(a))
-    pyl_error(vm, EXC_TYPE, "%s first arg must be bytes or a tuple of bytes, not %s",
-              who, pyl_type_name(vm, a));
-  return bl_prefix_match(self, a, front, st, en) ? VAL_TRUE : VAL_FALSE;
+    if (!v_is_byteslike(a))
+        pyl_error(vm, EXC_TYPE, "%s first arg must be bytes or a tuple of bytes, not %s", who, pyl_type_name(vm, a));
+    return bl_prefix_match(self, a, front, st, en) ? VAL_TRUE : VAL_FALSE;
 }
-static Value m_bl_startswith(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  return bl_startswith_impl(vm, args_base, nargs, true);
+static Value m_bl_startswith(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    return bl_startswith_impl(vm, args_base, nargs, true);
 }
-static Value m_bl_endswith(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  return bl_startswith_impl(vm, args_base, nargs, false);
+static Value m_bl_endswith(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    return bl_startswith_impl(vm, args_base, nargs, false);
 }
-static Value m_bl_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  Value self = MSELF;
-  Root<Value> lpself(RootLocalTag{}, vm, self);  // bytearray 可搬：__bool__ 里可能被搬走（不只是缓冲搬迁）
-  // 先求 keep：__bool__ 是脚本，可能 extend/缩容同一 bytearray 使缓冲搬迁；
-  // 在它之后再取 data/len，避免用旧指针/旧长度读已释放缓冲。
-  bool keep = MNARG(1) && pyl_truthy(vm, MARG(1));
-  const uint8_t* d = v_bl_data(self);
-  uint32_t len = v_bl_len(self);
-  Root<List> out(vm, pyl_new_list(vm));
-  uint32_t start = 0, i = 0;
-  while (i < len) {
-    uint8_t c = d[i];
-    if (c != '\r' && c != '\n') { i++; continue; }
-    uint32_t end = i;
-    uint32_t next = i + 1;
-    if (c == '\r' && next < len && d[next] == '\n') next++;
-    if (keep) {
-      // keepends：两段拼一行。用 GC 登记的 StrBuf（SbGuard 兜异常），避免 vector 在
-      // list_push/bl_ret 的 OOM 长跳路径上泄漏。
-      StrBuf sb;
-      sb.init();
-      SbGuard sbg(vm, sb);
-      sb.put(vm, (const char*)d + start, end - start);
-      sb.put(vm, (const char*)d + i, next - i);  // 原行终止符（CRLF 两字节）
-      list_push(vm, out, bl_ret(vm, self, (const uint8_t*)sb.p, sb.len));
-    } else {
-      list_push(vm, out, bl_ret(vm, self, d + start, end - start));
+static Value m_bl_splitlines(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    Value self = MSELF;
+    Root<Value> lpself(RootLocalTag{}, vm, self); // bytearray 可搬：__bool__ 里可能被搬走（不只是缓冲搬迁）
+    // 先求 keep：__bool__ 是脚本，可能 extend/缩容同一 bytearray 使缓冲搬迁；
+    // 在它之后再取 data/len，避免用旧指针/旧长度读已释放缓冲。
+    bool keep = MNARG(1) && pyl_truthy(vm, MARG(1));
+    const uint8_t *d = v_bl_data(self);
+    uint32_t len = v_bl_len(self);
+    Root<List> out(vm, pyl_new_list(vm));
+    uint32_t start = 0, i = 0;
+    while (i < len) {
+        uint8_t c = d[i];
+        if (c != '\r' && c != '\n') {
+            i++;
+            continue;
+        }
+        uint32_t end = i;
+        uint32_t next = i + 1;
+        if (c == '\r' && next < len && d[next] == '\n')
+            next++;
+        if (keep) {
+            // keepends：两段拼一行。用 GC 登记的 StrBuf（SbGuard 兜异常），避免 vector 在
+            // list_push/bl_ret 的 OOM 长跳路径上泄漏。
+            StrBuf sb;
+            sb.init();
+            SbGuard sbg(vm, sb);
+            sb.put(vm, (const char *)d + start, end - start);
+            sb.put(vm, (const char *)d + i, next - i); // 原行终止符（CRLF 两字节）
+            list_push(vm, out, bl_ret(vm, self, (const uint8_t *)sb.p, sb.len));
+        } else {
+            list_push(vm, out, bl_ret(vm, self, d + start, end - start));
+        }
+        start = next;
+        i = next;
     }
-    start = next;
-    i = next;
-  }
-  if (start < len) list_push(vm, out, bl_ret(vm, self, d + start, len - start));
-  return v_ptrv(out);
+    if (start < len)
+        list_push(vm, out, bl_ret(vm, self, d + start, len - start));
+    return v_ptrv(out);
 }
 
-static Value m_bl_split(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  Value self = MSELF;
-  Root<Value> lpself(RootLocalTag{}, vm, self);  // bytearray 可搬：arg_maxsplit 的 __index__ 可搬走接收者
-  int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
-  List* out = pyl_new_list(vm);  // 必须在参数求值之后分配：否则 fresh 列表跨重入无根
-  const uint8_t* sd = v_bl_data(self);  // 参数求值之后取：__index__ 可能 extend/缩容使缓冲搬迁
-  uint32_t sl = v_bl_len(self);
-  bool by_sep = MNARG(1) && MARG(1) != VAL_NONE;
-  if (!by_sep) {  // 空白切（ASCII 空白集）
-    auto isws = [](uint8_t c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
-                                       c == 0x0b || c == 0x0c; };
+static Value m_bl_split(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    Value self = MSELF;
+    Root<Value> lpself(RootLocalTag{}, vm, self); // bytearray 可搬：arg_maxsplit 的 __index__ 可搬走接收者
+    int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
+    List *out = pyl_new_list(vm);        // 必须在参数求值之后分配：否则 fresh 列表跨重入无根
+    const uint8_t *sd = v_bl_data(self); // 参数求值之后取：__index__ 可能 extend/缩容使缓冲搬迁
+    uint32_t sl = v_bl_len(self);
+    bool by_sep = MNARG(1) && MARG(1) != VAL_NONE;
+    if (!by_sep) { // 空白切（ASCII 空白集）
+        auto isws = [](uint8_t c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0b || c == 0x0c; };
+        uint32_t i = 0;
+        int64_t cuts = 0;
+        while (i < sl) {
+            while (i < sl && isws(sd[i]))
+                i++;
+            if (i >= sl)
+                break;
+            uint32_t st = i;
+            if (maxsplit >= 0 && cuts >= maxsplit) { // 上限：余段保留尾部空白
+                if (st < sl)
+                    list_push(vm, out, bl_ret(vm, self, sd + st, sl - st));
+                return v_ptrv(out);
+            }
+            while (i < sl && !isws(sd[i]))
+                i++;
+            list_push(vm, out, bl_ret(vm, self, sd + st, i - st));
+            cuts++;
+        }
+        return v_ptrv(out);
+    }
+    Value sep = MARG(1);
+    if (!v_is_byteslike(sep))
+        pyl_error(vm, EXC_TYPE, "split: separator must be bytes-like");
+    uint32_t spl = v_bl_len(sep);
+    if (spl == 0)
+        pyl_error(vm, EXC_VALUE, "empty separator");
+    const uint8_t *spd = v_bl_data(sep);
     uint32_t i = 0;
     int64_t cuts = 0;
-    while (i < sl) {
-      while (i < sl && isws(sd[i])) i++;
-      if (i >= sl) break;
-      uint32_t st = i;
-      if (maxsplit >= 0 && cuts >= maxsplit) {  // 上限：余段保留尾部空白
-        if (st < sl) list_push(vm, out, bl_ret(vm, self, sd + st, sl - st));
-        return v_ptrv(out);
-      }
-      while (i < sl && !isws(sd[i])) i++;
-      list_push(vm, out, bl_ret(vm, self, sd + st, i - st));
-      cuts++;
+    while (true) {
+        if (maxsplit >= 0 && cuts >= maxsplit) {
+            list_push(vm, out, bl_ret(vm, self, sd + i, sl - i));
+            return v_ptrv(out);
+        }
+        uint32_t st = i;
+        int64_t hit = strfind::fastsearch((const char *)sd + i, (int64_t)sl - (int64_t)i, (const char *)spd,
+                                          (int64_t)spl, INT64_MAX, strfind::FAST_SEARCH);
+        if (hit < 0) { // 无更多定界：余段入列
+            list_push(vm, out, bl_ret(vm, self, sd + st, sl - st));
+            return v_ptrv(out);
+        }
+        i += (uint32_t)hit;
+        list_push(vm, out, bl_ret(vm, self, sd + st, i - st));
+        i += spl;
+        cuts++;
     }
-    return v_ptrv(out);
-  }
-  Value sep = MARG(1);
-  if (!v_is_byteslike(sep))
-    pyl_error(vm, EXC_TYPE, "split: separator must be bytes-like");
-  uint32_t spl = v_bl_len(sep);
-  if (spl == 0) pyl_error(vm, EXC_VALUE, "empty separator");
-  const uint8_t* spd = v_bl_data(sep);
-  uint32_t i = 0;
-  int64_t cuts = 0;
-  while (true) {
-    if (maxsplit >= 0 && cuts >= maxsplit) {
-      list_push(vm, out, bl_ret(vm, self, sd + i, sl - i));
-      return v_ptrv(out);
-    }
-    uint32_t st = i;
-    int64_t hit = strfind::fastsearch((const char*)sd + i, (int64_t)sl - (int64_t)i,
-                                      (const char*)spd, (int64_t)spl, INT64_MAX,
-                                      strfind::FAST_SEARCH);
-    if (hit < 0) {  // 无更多定界：余段入列
-      list_push(vm, out, bl_ret(vm, self, sd + st, sl - st));
-      return v_ptrv(out);
-    }
-    i += (uint32_t)hit;
-    list_push(vm, out, bl_ret(vm, self, sd + st, i - st));
-    i += spl;
-    cuts++;
-  }
 }
 // fromhex 公共解析（bytes / bytearray 两入口）——CPython _PyBytes_FromHex 同型：
 // 每个字节前可 skip 一段 ASCII 空白（\t\n\v\f\r 空格），但两个半字节之间不得有空白；
 // 半字节落单 → 奇数位错误，非十六进制/非 ASCII → 位置错误（原串下标）。
 static inline bool hex_isspace(uint8_t c) {
-  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
 }
-static void parse_hex_into(VM& vm, const uint8_t* p, uint32_t n, ByteArray* b) {
-  uint32_t i = 0;
-  while (i < n) {
-    while (i < n && hex_isspace(p[i])) i++;
-    if (i >= n) break;
-    int top = pyl_hexval((char)p[i]);
-    if (top < 0)
-      pyl_error(vm, EXC_VALUE, "non-hexadecimal number found in fromhex() arg at position %u", i);
-    i++;
-    if (i >= n)
-      pyl_error(vm, EXC_VALUE, "fromhex() arg must contain an even number of hexadecimal digits");
-    int bot = pyl_hexval((char)p[i]);
-    if (bot < 0)
-      pyl_error(vm, EXC_VALUE, "non-hexadecimal number found in fromhex() arg at position %u", i);
-    i++;
-    bytearray_push(vm, b, (uint8_t)((top << 4) | bot));
-  }
+static void parse_hex_into(VM &vm, const uint8_t *p, uint32_t n, ByteArray *b) {
+    uint32_t i = 0;
+    while (i < n) {
+        while (i < n && hex_isspace(p[i]))
+            i++;
+        if (i >= n)
+            break;
+        int top = pyl_hexval((char)p[i]);
+        if (top < 0)
+            pyl_error(vm, EXC_VALUE, "non-hexadecimal number found in fromhex() arg at position %u", i);
+        i++;
+        if (i >= n)
+            pyl_error(vm, EXC_VALUE, "fromhex() arg must contain an even number of hexadecimal digits");
+        int bot = pyl_hexval((char)p[i]);
+        if (bot < 0)
+            pyl_error(vm, EXC_VALUE, "non-hexadecimal number found in fromhex() arg at position %u", i);
+        i++;
+        bytearray_push(vm, b, (uint8_t)((top << 4) | bot));
+    }
 }
 // fromhex 实参取串：str 或 buffer（bytes/bytearray/memoryview；3.15 起接受 bytes-like）
-static void fromhex_arg(VM& vm, Value v, const uint8_t** p, uint32_t* n, Value* keep) {
-  *keep = VAL_NONE;
-  if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
-    Str* s = (Str*)v_ptr(v);
-    *p = (const uint8_t*)s->data;
-    *n = s->len;
-    return;
-  }
-  if (v_is_byteslike(v)) {
-    *p = v_bl_data(v);
-    *n = v_bl_len(v);
-    return;
-  }
-  if (v_is_memview(v)) {
-    MemView* m = (MemView*)v_ptr(v);
-    mv_check_live(vm, m);
-    Bytes* flat = mv_to_bytes_flat(vm, m, false);
-    *keep = v_ptrv(flat);
-    *p = (const uint8_t*)flat->data;
-    *n = flat->len;
-    return;
-  }
-  pyl_error(vm, EXC_TYPE, "fromhex() argument must be str or bytes-like, not %s",
-            pyl_type_name(vm, v));
+static void fromhex_arg(VM &vm, Value v, const uint8_t **p, uint32_t *n, Value *keep) {
+    *keep = VAL_NONE;
+    if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
+        Str *s = (Str *)v_ptr(v);
+        *p = (const uint8_t *)s->data;
+        *n = s->len;
+        return;
+    }
+    if (v_is_byteslike(v)) {
+        *p = v_bl_data(v);
+        *n = v_bl_len(v);
+        return;
+    }
+    if (v_is_memview(v)) {
+        MemView *m = (MemView *)v_ptr(v);
+        mv_check_live(vm, m);
+        Bytes *flat = mv_to_bytes_flat(vm, m, false);
+        *keep = v_ptrv(flat);
+        *p = (const uint8_t *)flat->data;
+        *n = flat->len;
+        return;
+    }
+    pyl_error(vm, EXC_TYPE, "fromhex() argument must be str or bytes-like, not %s", pyl_type_name(vm, v));
 }
 // bytes.fromhex('6162') → b'ab'（注册进 bytes 类型 dict——类方法形态）
-static Value m_bytes_fromhex(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  if (nargs != 1) pyl_error(vm, EXC_TYPE, "fromhex() takes exactly one argument");
-  const uint8_t* p = nullptr;
-  uint32_t n = 0;
-  Value keep = VAL_NONE;
-  fromhex_arg(vm, ARG(0), &p, &n, &keep);
-  // nogc: keep（memview 扁平化产物）与 b 未根，但到使用/返回之间无 safepoint
-  ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
-  parse_hex_into(vm, p, n, b);
-  return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+static Value m_bytes_fromhex(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs != 1)
+        pyl_error(vm, EXC_TYPE, "fromhex() takes exactly one argument");
+    const uint8_t *p = nullptr;
+    uint32_t n = 0;
+    Value keep = VAL_NONE;
+    fromhex_arg(vm, ARG(0), &p, &n, &keep);
+    // nogc: keep（memview 扁平化产物）与 b 未根，但到使用/返回之间无 safepoint
+    ByteArray *b = pyl_new_bytearray(vm, nullptr, 0);
+    parse_hex_into(vm, p, n, b);
+    return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
 }
 // bytearray.fromhex('6162') → bytearray(b'ab')（Phase A 内建字节原语）
-static Value m_bytearray_fromhex(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  if (nargs != 1) pyl_error(vm, EXC_TYPE, "fromhex() takes exactly one argument");
-  const uint8_t* p = nullptr;
-  uint32_t n = 0;
-  Value keep = VAL_NONE;
-  fromhex_arg(vm, ARG(0), &p, &n, &keep);
-  // nogc: keep（memview 扁平化产物）与 b 未根，但到使用/返回之间无 safepoint
-  ByteArray* b = pyl_new_bytearray(vm, nullptr, 0);
-  parse_hex_into(vm, p, n, b);
-  return v_ptrv(b);
+static Value m_bytearray_fromhex(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs != 1)
+        pyl_error(vm, EXC_TYPE, "fromhex() takes exactly one argument");
+    const uint8_t *p = nullptr;
+    uint32_t n = 0;
+    Value keep = VAL_NONE;
+    fromhex_arg(vm, ARG(0), &p, &n, &keep);
+    // nogc: keep（memview 扁平化产物）与 b 未根，但到使用/返回之间无 safepoint
+    ByteArray *b = pyl_new_bytearray(vm, nullptr, 0);
+    parse_hex_into(vm, p, n, b);
+    return v_ptrv(b);
 }
 
+void methods_reg_bytes_io(VM &vm) {
+    reg_method(vm, PK_MEMVIEW, "tobytes", m_mv_tobytes);
+    reg_method(vm, PK_MEMVIEW, "tolist", m_mv_tolist);
+    reg_method(vm, PK_MEMVIEW, "release", m_mv_release);
+    reg_method(vm, PK_MEMVIEW, "toreadonly", m_mv_toreadonly);
+    reg_method(vm, PK_MEMVIEW, "hex", m_mv_hex);
+    reg_method(vm, PK_MEMVIEW, "cast", m_mv_cast);
+    reg_method(vm, PK_MEMVIEW, "count", m_mv_count);
+    reg_method(vm, PK_MEMVIEW, "index", m_mv_index);
+    reg_method(vm, PK_MEMVIEW, "__enter__", m_mv_enter);
+    reg_method(vm, PK_MEMVIEW, "__exit__", m_mv_exit);
+    reg_method(vm, PK_MEMVIEW, "__len__", m_mv_dunder_len);
+    reg_method(vm, PK_MEMVIEW, "__getitem__", m_mv_dunder_getitem);
+    reg_method(vm, PK_MEMVIEW, "__setitem__", m_mv_dunder_setitem);
+    reg_method(vm, PK_MEMVIEW, "__iter__", m_mv_dunder_iter);
+    reg_method(vm, PK_MEMVIEW, "__eq__", m_mv_dunder_eq);
+    reg_method(vm, PK_MEMVIEW, "__ne__", m_mv_dunder_ne);
 
-void methods_reg_bytes_io(VM& vm) {
-  reg_method(vm, PK_MEMVIEW, "tobytes", m_mv_tobytes);
-  reg_method(vm, PK_MEMVIEW, "tolist", m_mv_tolist);
-  reg_method(vm, PK_MEMVIEW, "release", m_mv_release);
-  reg_method(vm, PK_MEMVIEW, "toreadonly", m_mv_toreadonly);
-  reg_method(vm, PK_MEMVIEW, "hex", m_mv_hex);
-  reg_method(vm, PK_MEMVIEW, "cast", m_mv_cast);
-  reg_method(vm, PK_MEMVIEW, "count", m_mv_count);
-  reg_method(vm, PK_MEMVIEW, "index", m_mv_index);
-  reg_method(vm, PK_MEMVIEW, "__enter__", m_mv_enter);
-  reg_method(vm, PK_MEMVIEW, "__exit__", m_mv_exit);
-  reg_method(vm, PK_MEMVIEW, "__len__", m_mv_dunder_len);
-  reg_method(vm, PK_MEMVIEW, "__getitem__", m_mv_dunder_getitem);
-  reg_method(vm, PK_MEMVIEW, "__setitem__", m_mv_dunder_setitem);
-  reg_method(vm, PK_MEMVIEW, "__iter__", m_mv_dunder_iter);
-  reg_method(vm, PK_MEMVIEW, "__eq__", m_mv_dunder_eq);
-  reg_method(vm, PK_MEMVIEW, "__ne__", m_mv_dunder_ne);
+    reg_method(vm, PK_BYTES, "decode", m_bl_decode);
+    reg_method(vm, PK_BYTES, "hex", m_bl_hex);
+    reg_method(vm, PK_BYTES, "find", m_bl_find);
+    reg_method(vm, PK_BYTES, "rfind", m_bl_rfind);
+    reg_method(vm, PK_BYTES, "index", m_bl_index);
+    reg_method(vm, PK_BYTES, "rindex", m_bl_rindex);
+    reg_method(vm, PK_BYTES, "count", m_bl_count);
+    reg_method(vm, PK_BYTES, "upper", m_bl_upper);
+    reg_method(vm, PK_BYTES, "lower", m_bl_lower);
+    reg_method(vm, PK_BYTES, "startswith", m_bl_startswith);
+    reg_method(vm, PK_BYTES, "endswith", m_bl_endswith);
+    reg_method(vm, PK_BYTES, "replace", m_bl_replace);
+    reg_method(vm, PK_BYTES, "split", m_bl_split);
+    reg_method(vm, PK_BYTES, "splitlines", m_bl_splitlines);
+    reg_method(vm, PK_BYTES, "join", m_bl_join);
+    reg_method(vm, PK_BYTEARRAY, "decode", m_bl_decode);
+    reg_method(vm, PK_BYTEARRAY, "hex", m_bl_hex);
+    reg_method(vm, PK_BYTEARRAY, "find", m_bl_find);
+    reg_method(vm, PK_BYTEARRAY, "rfind", m_bl_rfind);
+    reg_method(vm, PK_BYTEARRAY, "index", m_bl_index);
+    reg_method(vm, PK_BYTEARRAY, "rindex", m_bl_rindex);
+    reg_method(vm, PK_BYTEARRAY, "count", m_bl_count);
+    reg_method(vm, PK_BYTEARRAY, "upper", m_bl_upper);
+    reg_method(vm, PK_BYTEARRAY, "lower", m_bl_lower);
+    reg_method(vm, PK_BYTEARRAY, "startswith", m_bl_startswith);
+    reg_method(vm, PK_BYTEARRAY, "endswith", m_bl_endswith);
+    reg_method(vm, PK_BYTEARRAY, "replace", m_bl_replace);
+    reg_method(vm, PK_BYTEARRAY, "split", m_bl_split);
+    reg_method(vm, PK_BYTEARRAY, "splitlines", m_bl_splitlines);
+    reg_method(vm, PK_BYTEARRAY, "join", m_bl_join);
+    reg_method(vm, PK_BYTEARRAY, "append", m_ba_append);
+    reg_method(vm, PK_BYTEARRAY, "extend", m_ba_extend);
+    // bytes.fromhex / bytearray.fromhex：静态方法形态（类/实例访问均不绑定 self）
+    reg_static_native(vm, vm.prim_types[PK_BYTES], "fromhex", m_bytes_fromhex);
+    reg_static_native(vm, vm.prim_types[PK_BYTEARRAY], "fromhex", m_bytearray_fromhex);
+    // int 数值/字节原语（Phase A）：bool 是 int 子类但方法表按 prim_kind 精确查，两表同挂
+    reg_method(vm, PK_FILE, "read", m_file_read);
+    reg_method(vm, PK_FILE, "readline", m_file_readline);
+    reg_method(vm, PK_FILE, "readlines", m_file_readlines);
+    reg_method(vm, PK_FILE, "write", m_file_write);
+    reg_method(vm, PK_FILE, "writelines", m_file_writelines);
+    reg_method(vm, PK_FILE, "close", m_file_close);
+    reg_method(vm, PK_FILE, "flush", m_file_flush);
+    reg_method(vm, PK_FILE, "seek", m_file_seek);
+    reg_method(vm, PK_FILE, "tell", m_file_tell);
+    reg_method(vm, PK_FILE, "__enter__", m_file_enter);
+    reg_method(vm, PK_FILE, "__exit__", m_file_exit);
+    reg_method(vm, PK_FILE, "fileno", m_file_fileno);
+    reg_method(vm, PK_FILE, "readable", m_file_readable);
+    reg_method(vm, PK_FILE, "writable", m_file_writable);
+    reg_method(vm, PK_FILE, "seekable", m_file_seekable);
+    reg_method(vm, PK_FILE, "isatty", m_file_isatty);
+    reg_method(vm, PK_FILE, "truncate", m_file_truncate);
 
-  reg_method(vm, PK_BYTES, "decode", m_bl_decode);
-  reg_method(vm, PK_BYTES, "hex", m_bl_hex);
-  reg_method(vm, PK_BYTES, "find", m_bl_find);
-  reg_method(vm, PK_BYTES, "rfind", m_bl_rfind);
-  reg_method(vm, PK_BYTES, "index", m_bl_index);
-  reg_method(vm, PK_BYTES, "rindex", m_bl_rindex);
-  reg_method(vm, PK_BYTES, "count", m_bl_count);
-  reg_method(vm, PK_BYTES, "upper", m_bl_upper);
-  reg_method(vm, PK_BYTES, "lower", m_bl_lower);
-  reg_method(vm, PK_BYTES, "startswith", m_bl_startswith);
-  reg_method(vm, PK_BYTES, "endswith", m_bl_endswith);
-  reg_method(vm, PK_BYTES, "replace", m_bl_replace);
-  reg_method(vm, PK_BYTES, "split", m_bl_split);
-  reg_method(vm, PK_BYTES, "splitlines", m_bl_splitlines);
-  reg_method(vm, PK_BYTES, "join", m_bl_join);
-  reg_method(vm, PK_BYTEARRAY, "decode", m_bl_decode);
-  reg_method(vm, PK_BYTEARRAY, "hex", m_bl_hex);
-  reg_method(vm, PK_BYTEARRAY, "find", m_bl_find);
-  reg_method(vm, PK_BYTEARRAY, "rfind", m_bl_rfind);
-  reg_method(vm, PK_BYTEARRAY, "index", m_bl_index);
-  reg_method(vm, PK_BYTEARRAY, "rindex", m_bl_rindex);
-  reg_method(vm, PK_BYTEARRAY, "count", m_bl_count);
-  reg_method(vm, PK_BYTEARRAY, "upper", m_bl_upper);
-  reg_method(vm, PK_BYTEARRAY, "lower", m_bl_lower);
-  reg_method(vm, PK_BYTEARRAY, "startswith", m_bl_startswith);
-  reg_method(vm, PK_BYTEARRAY, "endswith", m_bl_endswith);
-  reg_method(vm, PK_BYTEARRAY, "replace", m_bl_replace);
-  reg_method(vm, PK_BYTEARRAY, "split", m_bl_split);
-  reg_method(vm, PK_BYTEARRAY, "splitlines", m_bl_splitlines);
-  reg_method(vm, PK_BYTEARRAY, "join", m_bl_join);
-  reg_method(vm, PK_BYTEARRAY, "append", m_ba_append);
-  reg_method(vm, PK_BYTEARRAY, "extend", m_ba_extend);
-  // bytes.fromhex / bytearray.fromhex：静态方法形态（类/实例访问均不绑定 self）
-  reg_static_native(vm, vm.prim_types[PK_BYTES], "fromhex", m_bytes_fromhex);
-  reg_static_native(vm, vm.prim_types[PK_BYTEARRAY], "fromhex", m_bytearray_fromhex);
-  // int 数值/字节原语（Phase A）：bool 是 int 子类但方法表按 prim_kind 精确查，两表同挂
-  reg_method(vm, PK_FILE, "read", m_file_read);
-  reg_method(vm, PK_FILE, "readline", m_file_readline);
-  reg_method(vm, PK_FILE, "readlines", m_file_readlines);
-  reg_method(vm, PK_FILE, "write", m_file_write);
-  reg_method(vm, PK_FILE, "writelines", m_file_writelines);
-  reg_method(vm, PK_FILE, "close", m_file_close);
-  reg_method(vm, PK_FILE, "flush", m_file_flush);
-  reg_method(vm, PK_FILE, "seek", m_file_seek);
-  reg_method(vm, PK_FILE, "tell", m_file_tell);
-  reg_method(vm, PK_FILE, "__enter__", m_file_enter);
-  reg_method(vm, PK_FILE, "__exit__", m_file_exit);
-  reg_method(vm, PK_FILE, "fileno", m_file_fileno);
-  reg_method(vm, PK_FILE, "readable", m_file_readable);
-  reg_method(vm, PK_FILE, "writable", m_file_writable);
-  reg_method(vm, PK_FILE, "seekable", m_file_seekable);
-  reg_method(vm, PK_FILE, "isatty", m_file_isatty);
-  reg_method(vm, PK_FILE, "truncate", m_file_truncate);
-
-  // u32str 方法表
+    // u32str 方法表
 }
 
-}  // namespace pyl
+} // namespace pyl

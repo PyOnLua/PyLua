@@ -5,6 +5,6 @@ namespace pyl {
 
 struct VM;
 
-void rt_register_cachestore_core(VM& vm);
+void rt_register_cachestore_core(VM &vm);
 
-}  // namespace pyl
+} // namespace pyl

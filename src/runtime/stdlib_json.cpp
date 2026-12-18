@@ -10,760 +10,843 @@ namespace pyl {
 // 宏会把两参调用误判成宏参数。这里只在本头解析期临时撤掉 free 宏。
 #pragma push_macro("free")
 #undef free
-#include "yyjson.h"  // third_party/yyjson（两文件直接检入；build.sh -Ithird_party/yyjson）
+#include "yyjson.h" // third_party/yyjson（两文件直接检入；build.sh -Ithird_party/yyjson）
 #pragma pop_macro("free")
 
 // VM 统一分配器 ↔ yyjson 自定义分配器（json 内存进 VM 记账；宿主自定义分配器同样生效）
-static void* yy_alc_malloc(void* ctx, size_t size) {
-  VM* vm = (VM*)ctx;
-  return vm->alloc_fn(vm->alloc_ud, nullptr, 0, size);
+static void *yy_alc_malloc(void *ctx, size_t size) {
+    VM *vm = (VM *)ctx;
+    return vm->alloc_fn(vm->alloc_ud, nullptr, 0, size);
 }
-static void yy_alc_free(void* ctx, void* ptr) {
-  VM* vm = (VM*)ctx;
-  vm->alloc_fn(vm->alloc_ud, ptr, 0, 0);
+static void yy_alc_free(void *ctx, void *ptr) {
+    VM *vm = (VM *)ctx;
+    vm->alloc_fn(vm->alloc_ud, ptr, 0, 0);
 }
-static void* yy_alc_realloc(void* ctx, void* ptr, size_t old, size_t size) {
-  VM* vm = (VM*)ctx;
-  return vm->alloc_fn(vm->alloc_ud, ptr, old, size);
+static void *yy_alc_realloc(void *ctx, void *ptr, size_t old, size_t size) {
+    VM *vm = (VM *)ctx;
+    return vm->alloc_fn(vm->alloc_ud, ptr, old, size);
 }
-static yyjson_alc yy_alc_of(VM& vm) {
-  yyjson_alc alc;
-  alc.malloc = yy_alc_malloc;
-  alc.realloc = yy_alc_realloc;
-  alc.free = yy_alc_free;
-  alc.ctx = &vm;
-  return alc;
+static yyjson_alc yy_alc_of(VM &vm) {
+    yyjson_alc alc;
+    alc.malloc = yy_alc_malloc;
+    alc.realloc = yy_alc_realloc;
+    alc.free = yy_alc_free;
+    alc.ctx = &vm;
+    return alc;
 }
 
 // yyjson 树 → PyLua 值（显式栈迭代，不受 C 栈深度限制；转换期不跑用户代码、无 safepoint）
-static Value json_from_yy(VM& vm, yyjson_val* node) {
-  struct FromYYFrame {
-    uint8_t kind = 0;  // 0=待求值节点 1=数组 2=对象
-    yyjson_val* node = nullptr;
-    List* list = nullptr;
-    Dict* dict = nullptr;
-    yyjson_val* arr_next = nullptr;
-    size_t arr_rem = 0;
-    yyjson_obj_iter it{};
-    Str* pending_key = nullptr;
-  };
-  std::vector<FromYYFrame> st;
-  auto prim = [&](yyjson_val* n) -> Value {
-    switch (yyjson_get_type(n)) {
-      case YYJSON_TYPE_NULL: return VAL_NONE;
-      case YYJSON_TYPE_BOOL: return yyjson_get_bool(n) ? VAL_TRUE : VAL_FALSE;
-      case YYJSON_TYPE_RAW: {
-        const char* r = yyjson_get_raw(n);
-        size_t rl = yyjson_get_len(n);
-        bool ok;
-        BigInt* b = bi_from_dec(vm, r, (uint32_t)rl, &ok);
-        if (ok) return bi_canonical(vm, b);
-        double d;  // 超界浮点（如 1e999）→ double（inf；CPython 同型）
-        if (str_to_double(r, (uint32_t)rl, &d)) return v_dblv(d);
-        pyl_error(vm, EXC_VALUE, "json: invalid number");
-      }
-      case YYJSON_TYPE_NUM: {
-        switch (yyjson_get_subtype(n)) {
-          case YYJSON_SUBTYPE_UINT: {
-            uint64_t u = yyjson_get_uint(n);
-            if (u <= (uint64_t)INT64_MAX) return pyl_int(vm, (int64_t)u);
-            char buf[24];  // > i64max 的 u64 → bigint
-            snprintf(buf, sizeof(buf), "%llu", (unsigned long long)u);
+static Value json_from_yy(VM &vm, yyjson_val *node) {
+    struct FromYYFrame {
+        uint8_t kind = 0; // 0=待求值节点 1=数组 2=对象
+        yyjson_val *node = nullptr;
+        List *list = nullptr;
+        Dict *dict = nullptr;
+        yyjson_val *arr_next = nullptr;
+        size_t arr_rem = 0;
+        yyjson_obj_iter it{};
+        Str *pending_key = nullptr;
+    };
+    std::vector<FromYYFrame> st;
+    auto prim = [&](yyjson_val *n) -> Value {
+        switch (yyjson_get_type(n)) {
+        case YYJSON_TYPE_NULL:
+            return VAL_NONE;
+        case YYJSON_TYPE_BOOL:
+            return yyjson_get_bool(n) ? VAL_TRUE : VAL_FALSE;
+        case YYJSON_TYPE_RAW: {
+            const char *r = yyjson_get_raw(n);
+            size_t rl = yyjson_get_len(n);
             bool ok;
-            BigInt* b = bi_from_dec(vm, buf, (uint32_t)strlen(buf), &ok);
-            return bi_canonical(vm, b);
-          }
-          case YYJSON_SUBTYPE_SINT: return pyl_int(vm, yyjson_get_sint(n));
-          default: return v_dblv(yyjson_get_real(n));
+            BigInt *b = bi_from_dec(vm, r, (uint32_t)rl, &ok);
+            if (ok)
+                return bi_canonical(vm, b);
+            double d; // 超界浮点（如 1e999）→ double（inf；CPython 同型）
+            if (str_to_double(r, (uint32_t)rl, &d))
+                return v_dblv(d);
+            pyl_error(vm, EXC_VALUE, "json: invalid number");
         }
-      }
-      case YYJSON_TYPE_STR:
-        return v_ptrv(pyl_str_new(vm, yyjson_get_str(n), yyjson_get_len(n), false));
-      default:
-        pyl_error(vm, EXC_VALUE, "json: invalid value");
+        case YYJSON_TYPE_NUM: {
+            switch (yyjson_get_subtype(n)) {
+            case YYJSON_SUBTYPE_UINT: {
+                uint64_t u = yyjson_get_uint(n);
+                if (u <= (uint64_t)INT64_MAX)
+                    return pyl_int(vm, (int64_t)u);
+                char buf[24]; // > i64max 的 u64 → bigint
+                snprintf(buf, sizeof(buf), "%llu", (unsigned long long)u);
+                bool ok;
+                BigInt *b = bi_from_dec(vm, buf, (uint32_t)strlen(buf), &ok);
+                return bi_canonical(vm, b);
+            }
+            case YYJSON_SUBTYPE_SINT:
+                return pyl_int(vm, yyjson_get_sint(n));
+            default:
+                return v_dblv(yyjson_get_real(n));
+            }
+        }
+        case YYJSON_TYPE_STR:
+            return v_ptrv(pyl_str_new(vm, yyjson_get_str(n), yyjson_get_len(n), false));
+        default:
+            pyl_error(vm, EXC_VALUE, "json: invalid value");
+        }
+    };
+    FromYYFrame root;
+    root.node = node;
+    st.push_back(root);
+    Value ret = VAL_NONE;
+    bool ret_ready = false;
+    while (!st.empty()) {
+        FromYYFrame &fr = st.back();
+        if (fr.kind == 0) {
+            yyjson_val *n = fr.node;
+            int tp = yyjson_get_type(n);
+            if (tp == YYJSON_TYPE_ARR) {
+                List *l = pyl_new_list(vm);
+                st.pop_back();
+                FromYYFrame nf;
+                nf.kind = 1;
+                nf.list = l;
+                nf.arr_next = yyjson_arr_get_first(n);
+                nf.arr_rem = yyjson_arr_size(n);
+                st.push_back(nf);
+                continue;
+            }
+            if (tp == YYJSON_TYPE_OBJ) {
+                Dict *d = pyl_new_dict(vm);
+                st.pop_back();
+                FromYYFrame nf;
+                nf.kind = 2;
+                nf.dict = d;
+                yyjson_obj_iter_init(n, &nf.it);
+                st.push_back(nf);
+                continue;
+            }
+            ret = prim(n);
+            st.pop_back();
+            ret_ready = true;
+            continue;
+        }
+        if (fr.kind == 1) {
+            if (ret_ready) {
+                list_push(vm, fr.list, ret);
+                ret_ready = false;
+            }
+            if (!fr.arr_next || fr.arr_rem == 0) {
+                ret = v_ptrv(fr.list);
+                st.pop_back();
+                ret_ready = true;
+                continue;
+            }
+            yyjson_val *child = fr.arr_next;
+            fr.arr_next = unsafe_yyjson_get_next(child);
+            fr.arr_rem--;
+            FromYYFrame cf;
+            cf.node = child;
+            st.push_back(cf);
+            continue;
+        }
+        if (ret_ready) {
+            dict_set(vm, ::pyl::root_arg(vm, fr.dict), v_ptrv(fr.pending_key), ret);
+            ret_ready = false;
+            fr.pending_key = nullptr;
+        }
+        yyjson_val *key = yyjson_obj_iter_next(&fr.it);
+        if (!key) {
+            ret = v_ptrv(fr.dict);
+            st.pop_back();
+            ret_ready = true;
+            continue;
+        }
+        fr.pending_key = pyl_str_new(vm, yyjson_get_str(key), yyjson_get_len(key), false);
+        yyjson_val *val = yyjson_obj_iter_get_val(key);
+        FromYYFrame cf;
+        cf.node = val;
+        st.push_back(cf);
     }
-  };
-  FromYYFrame root;
-  root.node = node;
-  st.push_back(root);
-  Value ret = VAL_NONE;
-  bool ret_ready = false;
-  while (!st.empty()) {
-    FromYYFrame& fr = st.back();
-    if (fr.kind == 0) {
-      yyjson_val* n = fr.node;
-      int tp = yyjson_get_type(n);
-      if (tp == YYJSON_TYPE_ARR) {
-        List* l = pyl_new_list(vm);
-        st.pop_back();
-        FromYYFrame nf;
-        nf.kind = 1;
-        nf.list = l;
-        nf.arr_next = yyjson_arr_get_first(n);
-        nf.arr_rem = yyjson_arr_size(n);
-        st.push_back(nf);
-        continue;
-      }
-      if (tp == YYJSON_TYPE_OBJ) {
-        Dict* d = pyl_new_dict(vm);
-        st.pop_back();
-        FromYYFrame nf;
-        nf.kind = 2;
-        nf.dict = d;
-        yyjson_obj_iter_init(n, &nf.it);
-        st.push_back(nf);
-        continue;
-      }
-      ret = prim(n);
-      st.pop_back();
-      ret_ready = true;
-      continue;
-    }
-    if (fr.kind == 1) {
-      if (ret_ready) {
-        list_push(vm, fr.list, ret);
-        ret_ready = false;
-      }
-      if (!fr.arr_next || fr.arr_rem == 0) {
-        ret = v_ptrv(fr.list);
-        st.pop_back();
-        ret_ready = true;
-        continue;
-      }
-      yyjson_val* child = fr.arr_next;
-      fr.arr_next = unsafe_yyjson_get_next(child);
-      fr.arr_rem--;
-      FromYYFrame cf;
-      cf.node = child;
-      st.push_back(cf);
-      continue;
-    }
-    if (ret_ready) {
-      dict_set(vm, ::pyl::root_arg(vm, fr.dict), v_ptrv(fr.pending_key), ret);
-      ret_ready = false;
-      fr.pending_key = nullptr;
-    }
-    yyjson_val* key = yyjson_obj_iter_next(&fr.it);
-    if (!key) {
-      ret = v_ptrv(fr.dict);
-      st.pop_back();
-      ret_ready = true;
-      continue;
-    }
-    fr.pending_key = pyl_str_new(vm, yyjson_get_str(key), yyjson_get_len(key), false);
-    yyjson_val* val = yyjson_obj_iter_get_val(key);
-    FromYYFrame cf;
-    cf.node = val;
-    st.push_back(cf);
-  }
-  return ret;
+    return ret;
 }
 
-// PyLua 值 → yyjson mut 树（全部经拷贝构造：strncpy/rawncpy——doc 为 C 内存，GC 不可见，不得零拷贝引用 GC Str；strvalue/迭代可重入脚本 → 每层 pin）v0.11 dumps 三档：ctx.default= 钩子（不可序列化类型接管）/ 循环引用检测（list/dict，替代静默 null——tuple 不可变不作环根，同 serialize 口径）/ sort_keys。
+// PyLua 值 → yyjson mut 树（全部经拷贝构造：strncpy/rawncpy——doc 为 C 内存，GC 不可见，不得零拷贝引用 GC
+// Str；strvalue/迭代可重入脚本 → 每层 pin）v0.11 dumps 三档：ctx.default= 钩子（不可序列化类型接管）/
+// 循环引用检测（list/dict，替代静默 null——tuple 不可变不作环根，同 serialize 口径）/ sort_keys。
 struct JCtx {
-  Value* deflt = nullptr;             // default= 钩子（指向调用帧上的 Root<Value> 局部槽）
-  bool has_default = false;
-  bool sort_keys = false;
-  bool allow_nan = true;              // CPython：默认输出 NaN/Infinity；False 则 ValueError
-  bool skipkeys = false;
-  bool check_circular = true;
-  std::unordered_set<uint64_t> active;  // 递归在栈容器 uid（循环检测；地址跨搬不稳定）
+    Value *deflt = nullptr; // default= 钩子（指向调用帧上的 Root<Value> 局部槽）
+    bool has_default = false;
+    bool sort_keys = false;
+    bool allow_nan = true; // CPython：默认输出 NaN/Infinity；False 则 ValueError
+    bool skipkeys = false;
+    bool check_circular = true;
+    std::unordered_set<uint64_t> active; // 递归在栈容器 uid（循环检测；地址跨搬不稳定）
 };
-static yyjson_mut_val* jy_chk(VM& vm, yyjson_mut_val* v) {
-  if (!v) pyl_error(vm, EXC_MEMORY, "json: out of memory");  // M32：嵌套节点 OOM 必须显式报错
-  return v;
+static yyjson_mut_val *jy_chk(VM &vm, yyjson_mut_val *v) {
+    if (!v)
+        pyl_error(vm, EXC_MEMORY, "json: out of memory"); // M32：嵌套节点 OOM 必须显式报错
+    return v;
 }
-static void jy_ok(VM& vm, bool ok) {
-  if (!ok) pyl_error(vm, EXC_MEMORY, "json: out of memory");
+static void jy_ok(VM &vm, bool ok) {
+    if (!ok)
+        pyl_error(vm, EXC_MEMORY, "json: out of memory");
 }
-static yyjson_mut_val* json_to_yy(VM& vm, yyjson_mut_doc* doc, Value v, int depth, JCtx& ctx) {
-  if (depth > 1024) pyl_error(vm, EXC_VALUE, "json: too deeply nested");
-  if (v == VAL_NONE) return jy_chk(vm, yyjson_mut_null(doc));
-  if (v == VAL_TRUE) return jy_chk(vm, yyjson_mut_true(doc));
-  if (v == VAL_FALSE) return jy_chk(vm, yyjson_mut_false(doc));
-  if (v_is_double(v)) {
-    double d = v_dbl(v);
-    if (d != d || d == HUGE_VAL || d == -HUGE_VAL) {
-      if (!ctx.allow_nan)
-        pyl_error(vm, EXC_VALUE, "Out of range float values are not JSON compliant");
-      const char* lit = (d != d) ? "NaN" : (d == HUGE_VAL ? "Infinity" : "-Infinity");
-      return jy_chk(vm, yyjson_mut_rawncpy(doc, lit, strlen(lit)));
-    }
-    Str* r = dbl_repr(vm, d);  // 沿用既有浮点口径（非 yyjson dtoa）
-    yyjson_mut_val* out = jy_chk(vm, yyjson_mut_rawncpy(doc, r->data, r->len));
-    return out;
-  }
-  int64_t i;
-  if (v_as_int64(vm, v, &i)) return jy_chk(vm, yyjson_mut_int(doc, i));  // int48 + Int64 全域
-  if (v_is_bigint(v)) {
-    Str* r = bi_to_str(vm, (BigInt*)v_ptr(v));
-    yyjson_mut_val* out = jy_chk(vm, yyjson_mut_rawncpy(doc, r->data, r->len));
-    return out;
-  }
-  if (!v_is_ptr(v)) return jy_chk(vm, yyjson_mut_null(doc));
-  // dict / list / tuple 子类实例：按载荷编码（CPython：json 把它们当作裸容器）。
-  Root<Value> pins(vm, v);  // pinlocal: 原 owner 由 pins 保活；下方 v 改为 payload 并由 Root<Value> 更新
-  v = pyl_payload(vm, v, 0xFF);
-  Root<Value> pin(RootLocalTag{}, vm, v);  // v 跨下方各分支的重入（__json__/default/__str__ 钩子、递归）自动更新
-  GCObject* o = v_ptr(v);
-  yyjson_mut_val* out = nullptr;
-  switch (o->tt) {
-    case T_STR: {
-      Str* s = (Str*)o;
-      out = jy_chk(vm, yyjson_mut_strncpy(doc, s->data, s->len));
-      break;
-    }
-    case T_LIST: case T_TUPLE: {
-      if (ctx.check_circular && ctx.active.count(gc_obj_uid(vm, o)))
-        pyl_error(vm, EXC_VALUE, "Circular reference detected");
-      if (o->tt == T_LIST && ctx.check_circular) ctx.active.insert(gc_obj_uid(vm, o));
-      out = jy_chk(vm, yyjson_mut_arr(doc));
-      // list/tuple 本体会随递归搬迁：每轮从 pin 槽重取 v/o，items/size 不缓存跨轮。
-      for (uint32_t k = 0;; k++) {
-        GCObject* o2 = v_ptr(v);
-        if (!o2) break;
-        Value e;
-        if (o2->tt == T_LIST) {
-          List* l = (List*)o2;
-          if (k >= l->size) break;
-          e = l->items[k];
-        } else if (o2->tt == T_TUPLE) {
-          Tuple* tp = (Tuple*)o2;
-          if (k >= tp->len) break;
-          e = tp->items[k];
-        } else {
-          break;
+static yyjson_mut_val *json_to_yy(VM &vm, yyjson_mut_doc *doc, Value v, int depth, JCtx &ctx) {
+    if (depth > 1024)
+        pyl_error(vm, EXC_VALUE, "json: too deeply nested");
+    if (v == VAL_NONE)
+        return jy_chk(vm, yyjson_mut_null(doc));
+    if (v == VAL_TRUE)
+        return jy_chk(vm, yyjson_mut_true(doc));
+    if (v == VAL_FALSE)
+        return jy_chk(vm, yyjson_mut_false(doc));
+    if (v_is_double(v)) {
+        double d = v_dbl(v);
+        if (d != d || d == HUGE_VAL || d == -HUGE_VAL) {
+            if (!ctx.allow_nan)
+                pyl_error(vm, EXC_VALUE, "Out of range float values are not JSON compliant");
+            const char *lit = (d != d) ? "NaN" : (d == HUGE_VAL ? "Infinity" : "-Infinity");
+            return jy_chk(vm, yyjson_mut_rawncpy(doc, lit, strlen(lit)));
         }
-        jy_ok(vm, yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, e, depth + 1, ctx)));
-      }
-      { GCObject* o2 = v_ptr(v); if (o2 && o2->tt == T_LIST && ctx.check_circular) ctx.active.erase(gc_obj_uid(vm, o2)); }
-      break;
+        Str *r = dbl_repr(vm, d); // 沿用既有浮点口径（非 yyjson dtoa）
+        yyjson_mut_val *out = jy_chk(vm, yyjson_mut_rawncpy(doc, r->data, r->len));
+        return out;
+    }
+    int64_t i;
+    if (v_as_int64(vm, v, &i))
+        return jy_chk(vm, yyjson_mut_int(doc, i)); // int48 + Int64 全域
+    if (v_is_bigint(v)) {
+        Str *r = bi_to_str(vm, (BigInt *)v_ptr(v));
+        yyjson_mut_val *out = jy_chk(vm, yyjson_mut_rawncpy(doc, r->data, r->len));
+        return out;
+    }
+    if (!v_is_ptr(v))
+        return jy_chk(vm, yyjson_mut_null(doc));
+    // dict / list / tuple 子类实例：按载荷编码（CPython：json 把它们当作裸容器）。
+    Root<Value> pins(vm, v); // pinlocal: 原 owner 由 pins 保活；下方 v 改为 payload 并由 Root<Value> 更新
+    v = pyl_payload(vm, v, 0xFF);
+    Root<Value> pin(RootLocalTag{}, vm, v); // v 跨下方各分支的重入（__json__/default/__str__ 钩子、递归）自动更新
+    GCObject *o = v_ptr(v);
+    yyjson_mut_val *out = nullptr;
+    switch (o->tt) {
+    case T_STR: {
+        Str *s = (Str *)o;
+        out = jy_chk(vm, yyjson_mut_strncpy(doc, s->data, s->len));
+        break;
+    }
+    case T_LIST:
+    case T_TUPLE: {
+        if (ctx.check_circular && ctx.active.count(gc_obj_uid(vm, o)))
+            pyl_error(vm, EXC_VALUE, "Circular reference detected");
+        if (o->tt == T_LIST && ctx.check_circular)
+            ctx.active.insert(gc_obj_uid(vm, o));
+        out = jy_chk(vm, yyjson_mut_arr(doc));
+        // list/tuple 本体会随递归搬迁：每轮从 pin 槽重取 v/o，items/size 不缓存跨轮。
+        for (uint32_t k = 0;; k++) {
+            GCObject *o2 = v_ptr(v);
+            if (!o2)
+                break;
+            Value e;
+            if (o2->tt == T_LIST) {
+                List *l = (List *)o2;
+                if (k >= l->size)
+                    break;
+                e = l->items[k];
+            } else if (o2->tt == T_TUPLE) {
+                Tuple *tp = (Tuple *)o2;
+                if (k >= tp->len)
+                    break;
+                e = tp->items[k];
+            } else {
+                break;
+            }
+            jy_ok(vm, yyjson_mut_arr_add_val(out, json_to_yy(vm, doc, e, depth + 1, ctx)));
+        }
+        {
+            GCObject *o2 = v_ptr(v);
+            if (o2 && o2->tt == T_LIST && ctx.check_circular)
+                ctx.active.erase(gc_obj_uid(vm, o2));
+        }
+        break;
     }
     case T_DICT: {
-      GCObject* od = v_ptr(v);
-      if (!od || od->tt != T_DICT) break;
-      if (ctx.check_circular && ctx.active.count(gc_obj_uid(vm, od)))  // ② 循环引用（同 list）
-        pyl_error(vm, EXC_VALUE, "Circular reference detected");
-      if (ctx.check_circular) ctx.active.insert(gc_obj_uid(vm, od));
-      out = jy_chk(vm, yyjson_mut_obj(doc));
-      if (!ctx.sort_keys) {
-        for (uint32_t k = 0;; k++) {
-          GCObject* oc = v_ptr(v);
-          if (!oc || oc->tt != T_DICT) break;
-          Dict* d = (Dict*)oc;
-          if (k >= d->esize) break;
-          Value kv0 = d->entries[k].k;  // 位级先拷贝：strvalue 重入（用户 __str__）可
-          if (kv0 == VAL_UNDEF) continue;  // rehash/增删——重入后 entries 下标 k 不可信
-          if (!((v_is_ptr(kv0) && v_ptr(kv0)->tt == T_STR) || v_is_int(kv0) ||
-                v_is_double(kv0) || v_is_bool(kv0) || v_is_none(kv0))) {
-            if (ctx.skipkeys) continue;
-            pyl_error(vm, EXC_TYPE, "keys must be str, int, float, bool or None, not %s",
-                      pyl_type_name(vm, kv0));
-          }
-          Root<Value> kpin(RootLocalTag{}, vm, kv0);  // 键随搬迁自动更新
-          Str* ks = pyl_strvalue(vm, kv0);  // 键 str 化（可重入脚本）
-          yyjson_mut_val* kv = jy_chk(vm, yyjson_mut_strncpy(doc, ks->data, ks->len));
-          // 值经 dict_get 重取（键对象位级不变=同键，取现值位；键被重入删除 → 跳过——dict_get 重验+restart 同型，CPython 迭代中增删的宽松近似）
-          Value cur;
-          GCObject* oc2 = v_ptr(v);
-          if (!oc2 || oc2->tt != T_DICT) break;
-          bool live = dict_get(vm, ::pyl::root_arg(vm, (Dict*)oc2), kv0, &cur);
-          yyjson_mut_val* vv = live ? json_to_yy(vm, doc, cur, depth + 1, ctx) : nullptr;
-          if (vv) jy_ok(vm, yyjson_mut_obj_add(out, kv, vv));
+        GCObject *od = v_ptr(v);
+        if (!od || od->tt != T_DICT)
+            break;
+        if (ctx.check_circular && ctx.active.count(gc_obj_uid(vm, od))) // ② 循环引用（同 list）
+            pyl_error(vm, EXC_VALUE, "Circular reference detected");
+        if (ctx.check_circular)
+            ctx.active.insert(gc_obj_uid(vm, od));
+        out = jy_chk(vm, yyjson_mut_obj(doc));
+        if (!ctx.sort_keys) {
+            for (uint32_t k = 0;; k++) {
+                GCObject *oc = v_ptr(v);
+                if (!oc || oc->tt != T_DICT)
+                    break;
+                Dict *d = (Dict *)oc;
+                if (k >= d->esize)
+                    break;
+                Value kv0 = d->entries[k].k; // 位级先拷贝：strvalue 重入（用户 __str__）可
+                if (kv0 == VAL_UNDEF)
+                    continue; // rehash/增删——重入后 entries 下标 k 不可信
+                if (!((v_is_ptr(kv0) && v_ptr(kv0)->tt == T_STR) || v_is_int(kv0) || v_is_double(kv0) ||
+                      v_is_bool(kv0) || v_is_none(kv0))) {
+                    if (ctx.skipkeys)
+                        continue;
+                    pyl_error(vm, EXC_TYPE, "keys must be str, int, float, bool or None, not %s",
+                              pyl_type_name(vm, kv0));
+                }
+                Root<Value> kpin(RootLocalTag{}, vm, kv0); // 键随搬迁自动更新
+                Str *ks = pyl_strvalue(vm, kv0);           // 键 str 化（可重入脚本）
+                yyjson_mut_val *kv = jy_chk(vm, yyjson_mut_strncpy(doc, ks->data, ks->len));
+                // 值经 dict_get 重取（键对象位级不变=同键，取现值位；键被重入删除 → 跳过——dict_get 重验+restart
+                // 同型，CPython 迭代中增删的宽松近似）
+                Value cur;
+                GCObject *oc2 = v_ptr(v);
+                if (!oc2 || oc2->tt != T_DICT)
+                    break;
+                bool live = dict_get(vm, ::pyl::root_arg(vm, (Dict *)oc2), kv0, &cur);
+                yyjson_mut_val *vv = live ? json_to_yy(vm, doc, cur, depth + 1, ctx) : nullptr;
+                if (vv)
+                    jy_ok(vm, yyjson_mut_obj_add(out, kv, vv));
+            }
+        } else { // ③ sort_keys：键 str 化后按字典序。
+            RootScope scope(vm);
+            struct KV {
+                Str *k;
+                RootScope::Slot key;
+            };
+            std::vector<KV> kvs;
+            {
+                GCObject *oc = v_ptr(v);
+                kvs.reserve(oc && oc->tt == T_DICT ? ((Dict *)oc)->elive : 0);
+            }
+            for (uint32_t k = 0;; k++) {
+                GCObject *oc = v_ptr(v);
+                if (!oc || oc->tt != T_DICT)
+                    break;
+                Dict *dcur = (Dict *)oc;
+                if (k >= dcur->esize)
+                    break;
+                Value kv0 = dcur->entries[k].k; // 位级先拷贝（同上：重入后下标失效）
+                if (kv0 == VAL_UNDEF)
+                    continue;
+                if (!((v_is_ptr(kv0) && v_ptr(kv0)->tt == T_STR) || v_is_int(kv0) || v_is_double(kv0) ||
+                      v_is_bool(kv0) || v_is_none(kv0))) {
+                    if (ctx.skipkeys)
+                        continue;
+                    pyl_error(vm, EXC_TYPE, "keys must be str, int, float, bool or None, not %s",
+                              pyl_type_name(vm, kv0));
+                }
+                RootScope::Slot ks0 = scope.slot(kv0); // 原键先钉（重入可删键+GC）
+                Str *ks = pyl_strvalue(vm, kv0);
+                scope.pin(v_ptrv(ks));
+                kvs.push_back({ks, ks0});
+            }
+            std::sort(kvs.begin(), kvs.end(), [](const KV &a, const KV &b) {
+                uint32_t n = a.k->len < b.k->len ? a.k->len : b.k->len;
+                int c = memcmp(a.k->data, b.k->data, n);
+                return c != 0 ? c < 0 : a.k->len < b.k->len;
+            });
+            for (auto &e2 : kvs) {
+                GCObject *oc = v_ptr(v);
+                if (!oc || oc->tt != T_DICT)
+                    break;
+                Value cur;
+                if (!dict_get(vm, ::pyl::root_arg(vm, (Dict *)oc), scope.get(e2.key), &cur))
+                    continue; // 键被重入删除 → 跳过
+                yyjson_mut_val *key = jy_chk(vm, yyjson_mut_strncpy(doc, e2.k->data, e2.k->len));
+                yyjson_mut_val *vv = json_to_yy(vm, doc, cur, depth + 1, ctx);
+                jy_ok(vm, yyjson_mut_obj_add(out, key, vv));
+            }
         }
-      } else {  // ③ sort_keys：键 str 化后按字典序。
-        RootScope scope(vm);
-        struct KV { Str* k; RootScope::Slot key; };
-        std::vector<KV> kvs;
         {
-          GCObject* oc = v_ptr(v);
-          kvs.reserve(oc && oc->tt == T_DICT ? ((Dict*)oc)->elive : 0);
+            GCObject *oc = v_ptr(v);
+            if (oc && oc->tt == T_DICT && ctx.check_circular)
+                ctx.active.erase(gc_obj_uid(vm, oc));
         }
-        for (uint32_t k = 0;; k++) {
-          GCObject* oc = v_ptr(v);
-          if (!oc || oc->tt != T_DICT) break;
-          Dict* dcur = (Dict*)oc;
-          if (k >= dcur->esize) break;
-          Value kv0 = dcur->entries[k].k;  // 位级先拷贝（同上：重入后下标失效）
-          if (kv0 == VAL_UNDEF) continue;
-          if (!((v_is_ptr(kv0) && v_ptr(kv0)->tt == T_STR) || v_is_int(kv0) ||
-                v_is_double(kv0) || v_is_bool(kv0) || v_is_none(kv0))) {
-            if (ctx.skipkeys) continue;
-            pyl_error(vm, EXC_TYPE, "keys must be str, int, float, bool or None, not %s",
-                      pyl_type_name(vm, kv0));
-          }
-          RootScope::Slot ks0 = scope.slot(kv0);  // 原键先钉（重入可删键+GC）
-          Str* ks = pyl_strvalue(vm, kv0);
-          scope.pin(v_ptrv(ks));
-          kvs.push_back({ks, ks0});
-        }
-        std::sort(kvs.begin(), kvs.end(), [](const KV& a, const KV& b) {
-          uint32_t n = a.k->len < b.k->len ? a.k->len : b.k->len;
-          int c = memcmp(a.k->data, b.k->data, n);
-          return c != 0 ? c < 0 : a.k->len < b.k->len;
-        });
-        for (auto& e2 : kvs) {
-          GCObject* oc = v_ptr(v);
-          if (!oc || oc->tt != T_DICT) break;
-          Value cur;
-          if (!dict_get(vm, ::pyl::root_arg(vm, (Dict*)oc), scope.get(e2.key), &cur)) continue;  // 键被重入删除 → 跳过
-          yyjson_mut_val* key = jy_chk(vm, yyjson_mut_strncpy(doc, e2.k->data, e2.k->len));
-          yyjson_mut_val* vv = json_to_yy(vm, doc, cur, depth + 1, ctx);
-          jy_ok(vm, yyjson_mut_obj_add(out, key, vv));
-        }
-      }
-      { GCObject* oc = v_ptr(v); if (oc && oc->tt == T_DICT && ctx.check_circular) ctx.active.erase(gc_obj_uid(vm, oc)); }
-      break;
+        break;
     }
     default: {
-      // ② default 钩子或 TypeError（v 自身由函数入口的 Root<Value> 保活——原两处"回写保活槽"是同值重写，等价空操作）
-      RootScope scope(vm);
-      if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
-        Value hj = type_find_attr(vm, ((Instance*)v_ptr(v))->type, pyl_str_c(vm, "__json__"));
-        if (hj != VAL_UNDEF) {
-          Value r = pyl_call(vm, hj, &v, 1);
-          if (r == v)
-            pyl_error(vm, EXC_VALUE, "__json__() returned self (infinite recursion)");
-          // 回调产物跨递归继续使用——真正需要根的就是这一种
-          scope.pin(r);
-          out = json_to_yy(vm, doc, r, depth + 1, ctx);
-          break;
+        // ② default 钩子或 TypeError（v 自身由函数入口的 Root<Value> 保活——原两处"回写保活槽"是同值重写，等价空操作）
+        RootScope scope(vm);
+        if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
+            Value hj = type_find_attr(vm, ((Instance *)v_ptr(v))->type, pyl_str_c(vm, "__json__"));
+            if (hj != VAL_UNDEF) {
+                Value r = pyl_call(vm, hj, &v, 1);
+                if (r == v)
+                    pyl_error(vm, EXC_VALUE, "__json__() returned self (infinite recursion)");
+                // 回调产物跨递归继续使用——真正需要根的就是这一种
+                scope.pin(r);
+                out = json_to_yy(vm, doc, r, depth + 1, ctx);
+                break;
+            }
         }
-      }
-      if (ctx.has_default) {
-        Value dv = pyl_call(vm, *ctx.deflt, &v, 1);
-        scope.pin(dv);
-        // 钩子产物不再过钩子（CPython 语义——防自返回死循环）；仍不可序列化则 TypeError
-        ctx.has_default = false;
-        out = json_to_yy(vm, doc, dv, depth + 1, ctx);
-        ctx.has_default = true;
-        break;
-      }
-      pyl_error(vm, EXC_TYPE, "Object of type %s is not JSON serializable",
-                pyl_type_name(vm, v));
+        if (ctx.has_default) {
+            Value dv = pyl_call(vm, *ctx.deflt, &v, 1);
+            scope.pin(dv);
+            // 钩子产物不再过钩子（CPython 语义——防自返回死循环）；仍不可序列化则 TypeError
+            ctx.has_default = false;
+            out = json_to_yy(vm, doc, dv, depth + 1, ctx);
+            ctx.has_default = true;
+            break;
+        }
+        pyl_error(vm, EXC_TYPE, "Object of type %s is not JSON serializable", pyl_type_name(vm, v));
     }
-  }
-  return out;
+    }
+    return out;
 }
 
 // 纯内建对象图判定：可走显式栈迭代编码（不跑用户钩子/不重入，因而无搬迁风险）
-static bool json_plain_tree(VM& vm, Value root) {
-  std::vector<Value> st;
-  std::unordered_set<GCObject*> seen;
-  st.push_back(root);
-  while (!st.empty()) {
-    Value v = st.back();
-    st.pop_back();
-    if (v == VAL_NONE || v == VAL_TRUE || v == VAL_FALSE || v_is_double(v) || v_is_bigint(v))
-      continue;
-    int64_t iv = 0;
-    if (v_as_int64(vm, v, &iv)) continue;
-    if (!v_is_ptr(v)) return false;
-    GCObject* o = v_ptr(v);
-    if (o->tt == T_STR) continue;
-    if (o->tt == T_LIST || o->tt == T_TUPLE) {
-      if (!seen.insert(o).second) return false;  // 共享/环：回退递归路径保持原语义
-      if (o->tt == T_LIST) {
-        List* l = (List*)o;
-        for (uint32_t i = 0; i < l->size; i++) st.push_back(l->items[i]);
-      } else {
-        Tuple* t = (Tuple*)o;
-        for (uint32_t i = 0; i < t->len; i++) st.push_back(t->items[i]);
-      }
-      continue;
+static bool json_plain_tree(VM &vm, Value root) {
+    std::vector<Value> st;
+    std::unordered_set<GCObject *> seen;
+    st.push_back(root);
+    while (!st.empty()) {
+        Value v = st.back();
+        st.pop_back();
+        if (v == VAL_NONE || v == VAL_TRUE || v == VAL_FALSE || v_is_double(v) || v_is_bigint(v))
+            continue;
+        int64_t iv = 0;
+        if (v_as_int64(vm, v, &iv))
+            continue;
+        if (!v_is_ptr(v))
+            return false;
+        GCObject *o = v_ptr(v);
+        if (o->tt == T_STR)
+            continue;
+        if (o->tt == T_LIST || o->tt == T_TUPLE) {
+            if (!seen.insert(o).second)
+                return false; // 共享/环：回退递归路径保持原语义
+            if (o->tt == T_LIST) {
+                List *l = (List *)o;
+                for (uint32_t i = 0; i < l->size; i++)
+                    st.push_back(l->items[i]);
+            } else {
+                Tuple *t = (Tuple *)o;
+                for (uint32_t i = 0; i < t->len; i++)
+                    st.push_back(t->items[i]);
+            }
+            continue;
+        }
+        if (o->tt == T_DICT) {
+            if (!seen.insert(o).second)
+                return false;
+            Dict *d = (Dict *)o;
+            for (uint32_t i = 0; i < d->esize; i++) {
+                Entry &e = d->entries[i];
+                if (e.k == VAL_UNDEF)
+                    continue;
+                Value k = e.k;
+                if (!((v_is_ptr(k) && v_ptr(k)->tt == T_STR) || v_is_int(k) || v_is_double(k) || v_is_bool(k) ||
+                      v_is_none(k)))
+                    return false;
+                st.push_back(e.v);
+            }
+            continue;
+        }
+        return false;
     }
-    if (o->tt == T_DICT) {
-      if (!seen.insert(o).second) return false;
-      Dict* d = (Dict*)o;
-      for (uint32_t i = 0; i < d->esize; i++) {
-        Entry& e = d->entries[i];
-        if (e.k == VAL_UNDEF) continue;
-        Value k = e.k;
-        if (!((v_is_ptr(k) && v_ptr(k)->tt == T_STR) || v_is_int(k) || v_is_double(k) ||
-              v_is_bool(k) || v_is_none(k)))
-          return false;
-        st.push_back(e.v);
-      }
-      continue;
-    }
-    return false;
-  }
-  return true;
+    return true;
 }
 
 // 纯内建对象图编码：显式帧栈，支持任意深度（无 1024 递归上限/C 栈风险）
-static yyjson_mut_val* json_to_yy_iter(VM& vm, yyjson_mut_doc* doc, Value root, JCtx& ctx) {
-  struct Frame {
-    uint8_t kind = 0;  // 0=待求值值 1=list/tuple 2=dict
-    Value v = VAL_NONE;
-    yyjson_mut_val* out = nullptr;
-    uint32_t idx = 0;
-    yyjson_mut_val* key = nullptr;
-    uint64_t uid = 0;
-    bool active = false;
-  };
-  std::vector<Frame> st;
-  Frame rf;
-  rf.v = root;
-  st.push_back(rf);
-  yyjson_mut_val* retp = nullptr;
-  bool ret_ready = false;
-  while (!st.empty()) {
-    Frame& fr = st.back();
-    if (fr.kind == 0) {
-      Value v = fr.v;
-      if (!v_is_ptr(v)) {
-        retp = json_to_yy(vm, doc, v, 0, ctx);
-        st.pop_back();
-        ret_ready = true;
-        continue;
-      }
-      GCObject* o = v_ptr(v);
-      if (o->tt == T_LIST || o->tt == T_TUPLE) {
+static yyjson_mut_val *json_to_yy_iter(VM &vm, yyjson_mut_doc *doc, Value root, JCtx &ctx) {
+    struct Frame {
+        uint8_t kind = 0; // 0=待求值值 1=list/tuple 2=dict
+        Value v = VAL_NONE;
+        yyjson_mut_val *out = nullptr;
+        uint32_t idx = 0;
+        yyjson_mut_val *key = nullptr;
         uint64_t uid = 0;
-        if (ctx.check_circular) {
-          uid = gc_obj_uid(vm, o);
-          if (ctx.active.count(uid))
-            pyl_error(vm, EXC_VALUE, "Circular reference detected");
+        bool active = false;
+    };
+    std::vector<Frame> st;
+    Frame rf;
+    rf.v = root;
+    st.push_back(rf);
+    yyjson_mut_val *retp = nullptr;
+    bool ret_ready = false;
+    while (!st.empty()) {
+        Frame &fr = st.back();
+        if (fr.kind == 0) {
+            Value v = fr.v;
+            if (!v_is_ptr(v)) {
+                retp = json_to_yy(vm, doc, v, 0, ctx);
+                st.pop_back();
+                ret_ready = true;
+                continue;
+            }
+            GCObject *o = v_ptr(v);
+            if (o->tt == T_LIST || o->tt == T_TUPLE) {
+                uint64_t uid = 0;
+                if (ctx.check_circular) {
+                    uid = gc_obj_uid(vm, o);
+                    if (ctx.active.count(uid))
+                        pyl_error(vm, EXC_VALUE, "Circular reference detected");
+                }
+                bool active_added = ctx.check_circular && o->tt == T_LIST;
+                if (active_added)
+                    ctx.active.insert(uid);
+                yyjson_mut_val *arr = jy_chk(vm, yyjson_mut_arr(doc));
+                st.pop_back();
+                Frame nf;
+                nf.kind = 1;
+                nf.v = v;
+                nf.out = arr;
+                nf.uid = uid;
+                nf.active = active_added;
+                st.push_back(nf);
+                continue;
+            }
+            if (o->tt == T_DICT) {
+                uint64_t uid = 0;
+                if (ctx.check_circular) {
+                    uid = gc_obj_uid(vm, o);
+                    if (ctx.active.count(uid))
+                        pyl_error(vm, EXC_VALUE, "Circular reference detected");
+                    ctx.active.insert(uid);
+                }
+                yyjson_mut_val *obj = jy_chk(vm, yyjson_mut_obj(doc));
+                st.pop_back();
+                Frame nf;
+                nf.kind = 2;
+                nf.v = v;
+                nf.out = obj;
+                nf.uid = uid;
+                nf.active = ctx.check_circular;
+                st.push_back(nf);
+                continue;
+            }
+            retp = json_to_yy(vm, doc, v, 0, ctx);
+            st.pop_back();
+            ret_ready = true;
+            continue;
         }
-        bool active_added = ctx.check_circular && o->tt == T_LIST;
-        if (active_added) ctx.active.insert(uid);
-        yyjson_mut_val* arr = jy_chk(vm, yyjson_mut_arr(doc));
-        st.pop_back();
-        Frame nf;
-        nf.kind = 1;
-        nf.v = v;
-        nf.out = arr;
-        nf.uid = uid;
-        nf.active = active_added;
-        st.push_back(nf);
-        continue;
-      }
-      if (o->tt == T_DICT) {
-        uint64_t uid = 0;
-        if (ctx.check_circular) {
-          uid = gc_obj_uid(vm, o);
-          if (ctx.active.count(uid))
-            pyl_error(vm, EXC_VALUE, "Circular reference detected");
-          ctx.active.insert(uid);
+        if (fr.kind == 1) {
+            if (ret_ready) {
+                jy_ok(vm, yyjson_mut_arr_add_val(fr.out, retp));
+                ret_ready = false;
+            }
+            GCObject *o = v_ptr(fr.v);
+            uint32_t n = o->tt == T_LIST ? ((List *)o)->size : ((Tuple *)o)->len;
+            if (fr.idx >= n) {
+                if (fr.active)
+                    ctx.active.erase(fr.uid);
+                retp = fr.out;
+                st.pop_back();
+                ret_ready = true;
+                continue;
+            }
+            Value e = o->tt == T_LIST ? ((List *)o)->items[fr.idx] : ((Tuple *)o)->items[fr.idx];
+            fr.idx++;
+            Frame cf;
+            cf.v = e;
+            st.push_back(cf);
+            continue;
         }
-        yyjson_mut_val* obj = jy_chk(vm, yyjson_mut_obj(doc));
-        st.pop_back();
-        Frame nf;
-        nf.kind = 2;
-        nf.v = v;
-        nf.out = obj;
-        nf.uid = uid;
-        nf.active = ctx.check_circular;
-        st.push_back(nf);
-        continue;
-      }
-      retp = json_to_yy(vm, doc, v, 0, ctx);
-      st.pop_back();
-      ret_ready = true;
-      continue;
+        if (ret_ready) {
+            jy_ok(vm, yyjson_mut_obj_add(fr.out, fr.key, retp));
+            ret_ready = false;
+            fr.key = nullptr;
+        }
+        GCObject *o = v_ptr(fr.v);
+        Dict *d = (Dict *)o;
+        bool found = false;
+        Value ekey = VAL_NONE, eval = VAL_NONE;
+        while (fr.idx < d->esize) {
+            Entry &e = d->entries[fr.idx++];
+            if (e.k == VAL_UNDEF)
+                continue;
+            ekey = e.k;
+            eval = e.v;
+            found = true;
+            break;
+        }
+        if (!found) {
+            if (fr.active)
+                ctx.active.erase(fr.uid);
+            retp = fr.out;
+            st.pop_back();
+            ret_ready = true;
+            continue;
+        }
+        Str *ks = (v_is_ptr(ekey) && v_ptr(ekey)->tt == T_STR) ? (Str *)v_ptr(ekey) : pyl_strvalue(vm, ekey);
+        fr.key = jy_chk(vm, yyjson_mut_strncpy(doc, ks->data, ks->len));
+        Frame cf;
+        cf.v = eval;
+        st.push_back(cf);
     }
-    if (fr.kind == 1) {
-      if (ret_ready) {
-        jy_ok(vm, yyjson_mut_arr_add_val(fr.out, retp));
-        ret_ready = false;
-      }
-      GCObject* o = v_ptr(fr.v);
-      uint32_t n = o->tt == T_LIST ? ((List*)o)->size : ((Tuple*)o)->len;
-      if (fr.idx >= n) {
-        if (fr.active) ctx.active.erase(fr.uid);
-        retp = fr.out;
-        st.pop_back();
-        ret_ready = true;
-        continue;
-      }
-      Value e = o->tt == T_LIST ? ((List*)o)->items[fr.idx] : ((Tuple*)o)->items[fr.idx];
-      fr.idx++;
-      Frame cf;
-      cf.v = e;
-      st.push_back(cf);
-      continue;
-    }
-    if (ret_ready) {
-      jy_ok(vm, yyjson_mut_obj_add(fr.out, fr.key, retp));
-      ret_ready = false;
-      fr.key = nullptr;
-    }
-    GCObject* o = v_ptr(fr.v);
-    Dict* d = (Dict*)o;
-    bool found = false;
-    Value ekey = VAL_NONE, eval = VAL_NONE;
-    while (fr.idx < d->esize) {
-      Entry& e = d->entries[fr.idx++];
-      if (e.k == VAL_UNDEF) continue;
-      ekey = e.k;
-      eval = e.v;
-      found = true;
-      break;
-    }
-    if (!found) {
-      if (fr.active) ctx.active.erase(fr.uid);
-      retp = fr.out;
-      st.pop_back();
-      ret_ready = true;
-      continue;
-    }
-    Str* ks = (v_is_ptr(ekey) && v_ptr(ekey)->tt == T_STR) ? (Str*)v_ptr(ekey)
-                                                          : pyl_strvalue(vm, ekey);
-    fr.key = jy_chk(vm, yyjson_mut_strncpy(doc, ks->data, ks->len));
-    Frame cf;
-    cf.v = eval;
-    st.push_back(cf);
-  }
-  return retp;
+    return retp;
 }
 
 // dumps(obj, *, default=None, indent=None, ensure_ascii=True, sort_keys=False) v0.11 三档
-static Value js_dumps(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-  NA1();
-  Value deflt_val = VAL_NONE;
-  // default 回调由 Root<Value> 挂局部简单变量保活，JCtx::deflt 指向该栈槽（满足 pin_check 纪律）。
-  Root<Value> lp_deflt(RootLocalTag{}, vm, deflt_val);
-  JCtx ctx;
-  ctx.deflt = &deflt_val;
-  Root<Value> pdef(vm, VAL_NONE);  // default 回调跨 抛错窗保活；槽在 entry_top 之下，落点必重抛时析构跳过即无残留（自愈）
-  Root<Value> psep_item(vm, VAL_NONE), psep_key(vm, VAL_NONE);
-  yyjson_write_flag wflg = 0;
-  bool has_sep = false;
-  Str* sep_item = nullptr;
-  Str* sep_key = nullptr;
-  if (kw) {
-    auto KWD = [&]() -> Handle<Dict> { return kw; };
-    Value v;
-    if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "separators"), &v) && !v_is_none(v)) {
-      uint32_t n = 0;
-      Value* items = nullptr;
-      if (v_is_ptr(v) && v_ptr(v)->tt == T_TUPLE) {
-        items = ((Tuple*)v_ptr(v))->items;
-        n = ((Tuple*)v_ptr(v))->len;
-      } else if (v_is_ptr(v) && v_ptr(v)->tt == T_LIST) {
-        items = ((List*)v_ptr(v))->items;
-        n = ((List*)v_ptr(v))->size;
-      } else {
-        pyl_error(vm, EXC_TYPE, "separators must be a tuple or list");
-      }
-      if (n != 2 || !(v_is_ptr(items[0]) && v_ptr(items[0])->tt == T_STR) ||
-          !(v_is_ptr(items[1]) && v_ptr(items[1])->tt == T_STR))
-        pyl_error(vm, EXC_TYPE, "separators must be a 2-tuple of strings");
-      has_sep = true;
-      sep_item = (Str*)v_ptr(items[0]);
-      sep_key = (Str*)v_ptr(items[1]);
-      psep_item.rebind(items[0]);
-      psep_key.rebind(items[1]);
-    }
-    if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "default"), &v) && !v_is_none(v)) {
-      bool ok = false;
-      if (v_is_ptr(v)) {
-        switch (v_ptr(v)->tt) {
-          case T_NATIVE: case T_FUNCTION: case T_BOUND: case T_TYPE: case T_LRU:
-            ok = true; break;
-          case T_WRAPPER:
-            ok = ((Wrapper*)v_ptr(v))->kind == W_STATICMETHOD; break;
-          case T_INSTANCE:
-            ok = type_find_attr(vm, ((Instance*)v_ptr(v))->type, pyl_str_c(vm, "__call__")) != VAL_UNDEF;
-            break;
-          default: break;
+static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    NA1();
+    Value deflt_val = VAL_NONE;
+    // default 回调由 Root<Value> 挂局部简单变量保活，JCtx::deflt 指向该栈槽（满足 pin_check 纪律）。
+    Root<Value> lp_deflt(RootLocalTag{}, vm, deflt_val);
+    JCtx ctx;
+    ctx.deflt = &deflt_val;
+    Root<Value> pdef(vm,
+                     VAL_NONE); // default 回调跨 抛错窗保活；槽在 entry_top 之下，落点必重抛时析构跳过即无残留（自愈）
+    Root<Value> psep_item(vm, VAL_NONE), psep_key(vm, VAL_NONE);
+    yyjson_write_flag wflg = 0;
+    bool has_sep = false;
+    Str *sep_item = nullptr;
+    Str *sep_key = nullptr;
+    if (kw) {
+        auto KWD = [&]() -> Handle<Dict> { return kw; };
+        Value v;
+        if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "separators"), &v) && !v_is_none(v)) {
+            uint32_t n = 0;
+            Value *items = nullptr;
+            if (v_is_ptr(v) && v_ptr(v)->tt == T_TUPLE) {
+                items = ((Tuple *)v_ptr(v))->items;
+                n = ((Tuple *)v_ptr(v))->len;
+            } else if (v_is_ptr(v) && v_ptr(v)->tt == T_LIST) {
+                items = ((List *)v_ptr(v))->items;
+                n = ((List *)v_ptr(v))->size;
+            } else {
+                pyl_error(vm, EXC_TYPE, "separators must be a tuple or list");
+            }
+            if (n != 2 || !(v_is_ptr(items[0]) && v_ptr(items[0])->tt == T_STR) ||
+                !(v_is_ptr(items[1]) && v_ptr(items[1])->tt == T_STR))
+                pyl_error(vm, EXC_TYPE, "separators must be a 2-tuple of strings");
+            has_sep = true;
+            sep_item = (Str *)v_ptr(items[0]);
+            sep_key = (Str *)v_ptr(items[1]);
+            psep_item.rebind(items[0]);
+            psep_key.rebind(items[1]);
         }
-      }
-      if (!ok) pyl_error(vm, EXC_TYPE, "default must be callable");
-      deflt_val = v;
-      ctx.has_default = true;
-      pdef.rebind(v);
-    }
-    if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "indent"), &v) && !v_is_none(v)) {
-      int64_t n;
-      if (!v_as_int64(vm, v, &n) || (n != 2 && n != 4))
-        pyl_error(vm, EXC_VALUE, "indent must be None, 2 or 4 (yyjson flag form)");
-      wflg |= n == 2 ? YYJSON_WRITE_PRETTY_TWO_SPACES : YYJSON_WRITE_PRETTY;
-    }
-    if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "ensure_ascii"), &v)) {
-      // CPython 收 bool；此处宽松收 truthy——False/None 即关转义
-      if (!v_truthy_raw(v)) wflg &= ~yyjson_write_flag(YYJSON_WRITE_ESCAPE_UNICODE);
-      else wflg |= YYJSON_WRITE_ESCAPE_UNICODE;
+        if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "default"), &v) && !v_is_none(v)) {
+            bool ok = false;
+            if (v_is_ptr(v)) {
+                switch (v_ptr(v)->tt) {
+                case T_NATIVE:
+                case T_FUNCTION:
+                case T_BOUND:
+                case T_TYPE:
+                case T_LRU:
+                    ok = true;
+                    break;
+                case T_WRAPPER:
+                    ok = ((Wrapper *)v_ptr(v))->kind == W_STATICMETHOD;
+                    break;
+                case T_INSTANCE:
+                    ok = type_find_attr(vm, ((Instance *)v_ptr(v))->type, pyl_str_c(vm, "__call__")) != VAL_UNDEF;
+                    break;
+                default:
+                    break;
+                }
+            }
+            if (!ok)
+                pyl_error(vm, EXC_TYPE, "default must be callable");
+            deflt_val = v;
+            ctx.has_default = true;
+            pdef.rebind(v);
+        }
+        if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "indent"), &v) && !v_is_none(v)) {
+            int64_t n;
+            if (!v_as_int64(vm, v, &n) || (n != 2 && n != 4))
+                pyl_error(vm, EXC_VALUE, "indent must be None, 2 or 4 (yyjson flag form)");
+            wflg |= n == 2 ? YYJSON_WRITE_PRETTY_TWO_SPACES : YYJSON_WRITE_PRETTY;
+        }
+        if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "ensure_ascii"), &v)) {
+            // CPython 收 bool；此处宽松收 truthy——False/None 即关转义
+            if (!v_truthy_raw(v))
+                wflg &= ~yyjson_write_flag(YYJSON_WRITE_ESCAPE_UNICODE);
+            else
+                wflg |= YYJSON_WRITE_ESCAPE_UNICODE;
+        } else {
+            wflg |= YYJSON_WRITE_ESCAPE_UNICODE; // 默认 True（既有 UTF-16 转义口径）
+        }
+        if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "sort_keys"), &v) && v_truthy_raw(v))
+            ctx.sort_keys = true;
+        if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "allow_nan"), &v) && !v_truthy_raw(v))
+            ctx.allow_nan = false;
+        if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "skipkeys"), &v))
+            ctx.skipkeys = v_truthy_raw(v);
+        if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "check_circular"), &v))
+            ctx.check_circular = v_truthy_raw(v);
+        for (uint32_t i = 0; i < KWD()->esize; i++) {
+            Value kk;
+            {
+                NoGCGuard ng(vm);
+                Dict *kwc = KWD().raw(ng);
+                kk = kwc->entries[i].k;
+            }
+            if (kk == VAL_UNDEF)
+                continue;
+            if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
+                pyl_error(vm, EXC_TYPE, "keywords must be strings");
+            Str *kn = (Str *)v_ptr(kk);
+            if (!(str_eq(kn, pyl_str_c(vm, "separators")) || str_eq(kn, pyl_str_c(vm, "default")) ||
+                  str_eq(kn, pyl_str_c(vm, "indent")) || str_eq(kn, pyl_str_c(vm, "ensure_ascii")) ||
+                  str_eq(kn, pyl_str_c(vm, "sort_keys")) || str_eq(kn, pyl_str_c(vm, "allow_nan")) ||
+                  str_eq(kn, pyl_str_c(vm, "skipkeys")) || str_eq(kn, pyl_str_c(vm, "check_circular"))))
+                pyl_error(vm, EXC_TYPE, "dumps() got an unexpected keyword argument '%s'", kn->data);
+        }
     } else {
-      wflg |= YYJSON_WRITE_ESCAPE_UNICODE;  // 默认 True（既有 UTF-16 转义口径）
+        wflg |= YYJSON_WRITE_ESCAPE_UNICODE;
     }
-    if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "sort_keys"), &v) && v_truthy_raw(v))
-      ctx.sort_keys = true;
-    if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "allow_nan"), &v) && !v_truthy_raw(v))
-      ctx.allow_nan = false;
-    if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "skipkeys"), &v)) ctx.skipkeys = v_truthy_raw(v);
-    if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "check_circular"), &v))
-      ctx.check_circular = v_truthy_raw(v);
-    for (uint32_t i = 0; i < KWD()->esize; i++) {
-      Value kk;
-      {
-        NoGCGuard ng(vm);
-        Dict* kwc = KWD().raw(ng);
-        kk = kwc->entries[i].k;
-      }
-      if (kk == VAL_UNDEF) continue;
-      if (!(v_is_ptr(kk) && v_ptr(kk)->tt == T_STR))
-        pyl_error(vm, EXC_TYPE, "keywords must be strings");
-      Str* kn = (Str*)v_ptr(kk);
-      if (!(str_eq(kn, pyl_str_c(vm, "separators")) || str_eq(kn, pyl_str_c(vm, "default")) ||
-            str_eq(kn, pyl_str_c(vm, "indent")) || str_eq(kn, pyl_str_c(vm, "ensure_ascii")) ||
-            str_eq(kn, pyl_str_c(vm, "sort_keys")) || str_eq(kn, pyl_str_c(vm, "allow_nan")) ||
-            str_eq(kn, pyl_str_c(vm, "skipkeys")) ||
-            str_eq(kn, pyl_str_c(vm, "check_circular"))))
-        pyl_error(vm, EXC_TYPE, "dumps() got an unexpected keyword argument '%s'", kn->data);
+    yyjson_alc alc = yy_alc_of(vm);
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(&alc);
+    if (!doc)
+        pyl_error(vm, EXC_MEMORY, "json: out of memory");
+    // 实参 ARG(0) 在协程栈上本就是根
+    Coroutine *volatile dp_co = vm.co;
+    CallInfo *volatile dp_ci = vm.co->ci;
+    uint32_t volatile dp_top = vm.co->stack_top;
+    uint32_t volatile entry_roots_n = vm.co->roots_n;
+    uint32_t volatile pause_d0 = vm.pause_n;
+    uint32_t volatile addr_root_n0 = vm.addr_root_n;
+    yyjson_mut_doc *volatile dp_doc = doc;
+    char *volatile dp_txt = nullptr;
+    try {
+        yyjson_mut_val *root = (!ctx.sort_keys && json_plain_tree(vm, ARG(0))) ? json_to_yy_iter(vm, doc, ARG(0), ctx)
+                                                                               : json_to_yy(vm, doc, ARG(0), 0, ctx);
+        if (!root)
+            pyl_error(vm, EXC_MEMORY, "json: out of memory");
+        yyjson_mut_doc_set_root(doc, root);
+        size_t len = 0;
+        char *txt = yyjson_mut_write_opts(doc, wflg, &alc, &len, nullptr);
+        dp_doc = nullptr;
+        yyjson_mut_doc_free(doc);
+        if (!txt)
+            pyl_error(vm, EXC_MEMORY, "json: dumps failed (out of memory)");
+        dp_txt = txt;
+        if (len > 0x7FFFFFFFu)
+            pyl_error(vm, EXC_MEMORY, "json: output too large");
+        if (has_sep) {
+            // yyjson 不提供自定义分隔符：在字符串外把结构逗号/冒号替换成 separators。
+            // 冒号后的既有空格（PRETTY 形态 ": "）先吞掉，再写 key_sep；逗号后的换行/缩进保留。
+            std::string out;
+            out.reserve(len + 16);
+            bool instr = false, esc = false;
+            for (size_t i = 0; i < len; i++) {
+                char c = txt[i];
+                if (instr) {
+                    out.push_back(c);
+                    if (esc)
+                        esc = false;
+                    else if (c == '\\')
+                        esc = true;
+                    else if (c == '"')
+                        instr = false;
+                    continue;
+                }
+                if (c == '"') {
+                    instr = true;
+                    out.push_back(c);
+                    continue;
+                }
+                if (c == ',') {
+                    out.append(sep_item->data, sep_item->len);
+                    continue;
+                }
+                if (c == ':') {
+                    out.append(sep_key->data, sep_key->len);
+                    while (i + 1 < len && txt[i + 1] == ' ')
+                        i++;
+                    continue;
+                }
+                out.push_back(c);
+            }
+            if (out.size() > 0x7FFFFFFFu)
+                pyl_error(vm, EXC_MEMORY, "json: output too large");
+            Str *so = pyl_str_new(vm, out.data(), (uint32_t)out.size(), false);
+            dp_txt = nullptr;
+            (alc.free)(alc.ctx, txt);
+            return v_ptrv(so);
+        }
+        Str *out = pyl_str_raw(vm, txt, (uint32_t)len);
+        dp_txt = nullptr;
+        (alc.free)(alc.ctx, txt);
+        return v_ptrv(out);
+    } catch (const PylThrown &) {
+        pyl_land_recover(vm, dp_co, dp_ci, dp_top, entry_roots_n, pause_d0, addr_root_n0);
+        if (dp_doc)
+            yyjson_mut_doc_free(dp_doc);
+        if (dp_txt)
+            (alc.free)(alc.ctx, dp_txt);
+        std::unordered_set<uint64_t>().swap(ctx.active);
+        throw;
+    } catch (...) {
+        pyl_land_recover(vm, dp_co, dp_ci, dp_top, entry_roots_n, pause_d0, addr_root_n0);
+        if (dp_doc)
+            yyjson_mut_doc_free(dp_doc);
+        if (dp_txt)
+            (alc.free)(alc.ctx, dp_txt);
+        std::unordered_set<uint64_t>().swap(ctx.active);
+        if (!vm.err_pending)
+            pyl_set_pending_error(vm,
+                                  v_is_ptr(vm.mem_err) ? vm.mem_err : pyl_make_exc(vm, EXC_MEMORY, "out of memory"));
+        throw PylThrown{};
     }
-  } else {
-    wflg |= YYJSON_WRITE_ESCAPE_UNICODE;
-  }
-  yyjson_alc alc = yy_alc_of(vm);
-  yyjson_mut_doc* doc = yyjson_mut_doc_new(&alc);
-  if (!doc) pyl_error(vm, EXC_MEMORY, "json: out of memory");
-  // 实参 ARG(0) 在协程栈上本就是根
-  Coroutine* volatile dp_co = vm.co;
-  CallInfo* volatile dp_ci = vm.co->ci;
-  uint32_t volatile dp_top = vm.co->stack_top;
-  uint32_t volatile entry_roots_n = vm.co->roots_n;
-  uint32_t volatile pause_d0 = vm.pause_n;
-  uint32_t volatile addr_root_n0 = vm.addr_root_n;
-  yyjson_mut_doc* volatile dp_doc = doc;
-  char* volatile dp_txt = nullptr;
-  try {
-  yyjson_mut_val* root = (!ctx.sort_keys && json_plain_tree(vm, ARG(0)))
-                             ? json_to_yy_iter(vm, doc, ARG(0), ctx)
-                             : json_to_yy(vm, doc, ARG(0), 0, ctx);
-  if (!root) pyl_error(vm, EXC_MEMORY, "json: out of memory");
-  yyjson_mut_doc_set_root(doc, root);
-  size_t len = 0;
-  char* txt = yyjson_mut_write_opts(doc, wflg, &alc, &len, nullptr);
-  dp_doc = nullptr;
-  yyjson_mut_doc_free(doc);
-  if (!txt)
-    pyl_error(vm, EXC_MEMORY, "json: dumps failed (out of memory)");
-  dp_txt = txt;
-  if (len > 0x7FFFFFFFu)
-    pyl_error(vm, EXC_MEMORY, "json: output too large");
-  if (has_sep) {
-    // yyjson 不提供自定义分隔符：在字符串外把结构逗号/冒号替换成 separators。
-    // 冒号后的既有空格（PRETTY 形态 ": "）先吞掉，再写 key_sep；逗号后的换行/缩进保留。
-    std::string out;
-    out.reserve(len + 16);
-    bool instr = false, esc = false;
-    for (size_t i = 0; i < len; i++) {
-      char c = txt[i];
-      if (instr) {
-        out.push_back(c);
-        if (esc) esc = false;
-        else if (c == '\\') esc = true;
-        else if (c == '"') instr = false;
-        continue;
-      }
-      if (c == '"') { instr = true; out.push_back(c); continue; }
-      if (c == ',') { out.append(sep_item->data, sep_item->len); continue; }
-      if (c == ':') {
-        out.append(sep_key->data, sep_key->len);
-        while (i + 1 < len && txt[i + 1] == ' ') i++;
-        continue;
-      }
-      out.push_back(c);
-    }
-    if (out.size() > 0x7FFFFFFFu)
-      pyl_error(vm, EXC_MEMORY, "json: output too large");
-    Str* so = pyl_str_new(vm, out.data(), (uint32_t)out.size(), false);
-    dp_txt = nullptr;
-    (alc.free)(alc.ctx, txt);
-    return v_ptrv(so);
-  }
-  Str* out = pyl_str_raw(vm, txt, (uint32_t)len);
-  dp_txt = nullptr;
-  (alc.free)(alc.ctx, txt);
-  return v_ptrv(out);
-  } catch (const PylThrown&) {
-    pyl_land_recover(vm, dp_co, dp_ci, dp_top, entry_roots_n, pause_d0,
-                     addr_root_n0);
-    if (dp_doc) yyjson_mut_doc_free(dp_doc);
-    if (dp_txt) (alc.free)(alc.ctx, dp_txt);
-    std::unordered_set<uint64_t>().swap(ctx.active);
-    throw;
-  } catch (...) {
-    pyl_land_recover(vm, dp_co, dp_ci, dp_top, entry_roots_n, pause_d0,
-                     addr_root_n0);
-    if (dp_doc) yyjson_mut_doc_free(dp_doc);
-    if (dp_txt) (alc.free)(alc.ctx, dp_txt);
-    std::unordered_set<uint64_t>().swap(ctx.active);
-    if (!vm.err_pending)
-      pyl_set_pending_error(vm, v_is_ptr(vm.mem_err) ? vm.mem_err
-                                                     : pyl_make_exc(vm, EXC_MEMORY, "out of memory"));
-    throw PylThrown{};
-  }
 }
 
-static Value js_loads(VM& vm, uint32_t args_base, int nargs, Handle<Dict>) {
-  (void)nargs;
-  NA1();
-  Str* s = nullptr;  // R12：规范 §8 创建即 nullptr
-  if (v_is_memview(ARG(0)))
-    pyl_error(vm, EXC_TYPE, "the JSON object must be str, bytes or bytearray, not memoryview");
-  if (v_is_byteslike(ARG(0))) {
-    const uint8_t* p = v_bl_data(ARG(0));
-    uint32_t n = v_bl_len(ARG(0));
-    const char* enc = "utf-8";
-    uint32_t skip = 0;
-    if (n >= 4 && p[0] == 0xFF && p[1] == 0xFE && p[2] == 0 && p[3] == 0) enc = "utf-32";
-    else if (n >= 4 && p[0] == 0 && p[1] == 0 && p[2] == 0xFE && p[3] == 0xFF) enc = "utf-32";
-    else if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) skip = 3;
-    else if (n >= 2 && p[0] == 0xFF && p[1] == 0xFE) enc = "utf-16";
-    else if (n >= 2 && p[0] == 0xFE && p[1] == 0xFF) enc = "utf-16";
-    s = pyl_codec_decode(vm, p + skip, n - skip, pyl_str_c(vm, enc), nullptr);
-  } else if (v_is_ptr(ARG(0)) &&
-             (v_ptr(ARG(0))->tt == T_STR || v_ptr(ARG(0))->tt == T_U32STR)) {
-    s = pyl_strvalue(vm, ARG(0));
-  } else {
-    pyl_error(vm, EXC_TYPE, "the JSON object must be str, bytes or bytearray, not %s",
-              pyl_type_name(vm, ARG(0)));
-  }
-  yyjson_alc alc = yy_alc_of(vm);
-  yyjson_read_err err;
-  // BIGNUM_AS_RAW：超 i64/u64 的整数与超 double 的浮点保留原文（桥层分流）
-  yyjson_doc* doc = yyjson_read_opts(s->data, s->len, YYJSON_READ_BIGNUM_AS_RAW, &alc, &err);
-  if (!doc) {
-    if (err.code == YYJSON_READ_ERROR_MEMORY_ALLOCATION)
-      pyl_error(vm, EXC_MEMORY, "json: out of memory");
-    pyl_error(vm, EXC_VALUE, "json: %s at position %u", err.msg, (unsigned)err.pos);
-  }
-  Coroutine* volatile ld_co = vm.co;
-  CallInfo* volatile ld_ci = vm.co->ci;
-  uint32_t volatile ld_top = vm.co->stack_top;
-  uint32_t volatile entry_roots_n = vm.co->roots_n;
-  uint32_t volatile pause_d0 = vm.pause_n;
-  uint32_t volatile addr_root_n0 = vm.addr_root_n;
-  try {
-  Value r = json_from_yy(vm, yyjson_doc_get_root(doc));
-  yyjson_doc_free(doc);
-  return r;
-  } catch (const PylThrown&) {
-    pyl_land_recover(vm, ld_co, ld_ci, ld_top, entry_roots_n, pause_d0,
-                     addr_root_n0);
-    yyjson_doc_free(doc);
-    throw;
-  } catch (...) {
-    pyl_land_recover(vm, ld_co, ld_ci, ld_top, entry_roots_n, pause_d0,
-                     addr_root_n0);
-    yyjson_doc_free(doc);
-    if (!vm.err_pending)
-      pyl_set_pending_error(vm, v_is_ptr(vm.mem_err) ? vm.mem_err
-                                                     : pyl_make_exc(vm, EXC_MEMORY, "out of memory"));
-    throw PylThrown{};
-  }
+static Value js_loads(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)nargs;
+    NA1();
+    Str *s = nullptr; // R12：规范 §8 创建即 nullptr
+    if (v_is_memview(ARG(0)))
+        pyl_error(vm, EXC_TYPE, "the JSON object must be str, bytes or bytearray, not memoryview");
+    if (v_is_byteslike(ARG(0))) {
+        const uint8_t *p = v_bl_data(ARG(0));
+        uint32_t n = v_bl_len(ARG(0));
+        const char *enc = "utf-8";
+        uint32_t skip = 0;
+        if (n >= 4 && p[0] == 0xFF && p[1] == 0xFE && p[2] == 0 && p[3] == 0)
+            enc = "utf-32";
+        else if (n >= 4 && p[0] == 0 && p[1] == 0 && p[2] == 0xFE && p[3] == 0xFF)
+            enc = "utf-32";
+        else if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF)
+            skip = 3;
+        else if (n >= 2 && p[0] == 0xFF && p[1] == 0xFE)
+            enc = "utf-16";
+        else if (n >= 2 && p[0] == 0xFE && p[1] == 0xFF)
+            enc = "utf-16";
+        s = pyl_codec_decode(vm, p + skip, n - skip, pyl_str_c(vm, enc), nullptr);
+    } else if (v_is_ptr(ARG(0)) && (v_ptr(ARG(0))->tt == T_STR || v_ptr(ARG(0))->tt == T_U32STR)) {
+        s = pyl_strvalue(vm, ARG(0));
+    } else {
+        pyl_error(vm, EXC_TYPE, "the JSON object must be str, bytes or bytearray, not %s", pyl_type_name(vm, ARG(0)));
+    }
+    yyjson_alc alc = yy_alc_of(vm);
+    yyjson_read_err err;
+    // BIGNUM_AS_RAW：超 i64/u64 的整数与超 double 的浮点保留原文（桥层分流）
+    yyjson_doc *doc = yyjson_read_opts(s->data, s->len, YYJSON_READ_BIGNUM_AS_RAW, &alc, &err);
+    if (!doc) {
+        if (err.code == YYJSON_READ_ERROR_MEMORY_ALLOCATION)
+            pyl_error(vm, EXC_MEMORY, "json: out of memory");
+        pyl_error(vm, EXC_VALUE, "json: %s at position %u", err.msg, (unsigned)err.pos);
+    }
+    Coroutine *volatile ld_co = vm.co;
+    CallInfo *volatile ld_ci = vm.co->ci;
+    uint32_t volatile ld_top = vm.co->stack_top;
+    uint32_t volatile entry_roots_n = vm.co->roots_n;
+    uint32_t volatile pause_d0 = vm.pause_n;
+    uint32_t volatile addr_root_n0 = vm.addr_root_n;
+    try {
+        Value r = json_from_yy(vm, yyjson_doc_get_root(doc));
+        yyjson_doc_free(doc);
+        return r;
+    } catch (const PylThrown &) {
+        pyl_land_recover(vm, ld_co, ld_ci, ld_top, entry_roots_n, pause_d0, addr_root_n0);
+        yyjson_doc_free(doc);
+        throw;
+    } catch (...) {
+        pyl_land_recover(vm, ld_co, ld_ci, ld_top, entry_roots_n, pause_d0, addr_root_n0);
+        yyjson_doc_free(doc);
+        if (!vm.err_pending)
+            pyl_set_pending_error(vm,
+                                  v_is_ptr(vm.mem_err) ? vm.mem_err : pyl_make_exc(vm, EXC_MEMORY, "out of memory"));
+        throw PylThrown{};
+    }
 }
 
-
-void stdlib_reg_json(VM& vm) {
-  // _json：原生内核（Phase A json 拆分——dump/load/Encoder/Decoder 在 stdlib/json.pyl）
-  Module* json = stdlib_new_module(vm, "_json");
-  stdlib_mod_fn(vm, json, "dumps", js_dumps);
-  stdlib_mod_fn(vm, json, "loads", js_loads);
-
+void stdlib_reg_json(VM &vm) {
+    // _json：原生内核（Phase A json 拆分——dump/load/Encoder/Decoder 在 stdlib/json.pyl）
+    Module *json = stdlib_new_module(vm, "_json");
+    stdlib_mod_fn(vm, json, "dumps", js_dumps);
+    stdlib_mod_fn(vm, json, "loads", js_loads);
 }
 
-}  // namespace pyl
+} // namespace pyl

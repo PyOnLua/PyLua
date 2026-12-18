@@ -16,86 +16,94 @@ namespace {
 constexpr uint32_t SHAPE_MAX_SLOTS = 32;
 constexpr uint32_t SHAPE_MAX_EDGES = 64;
 
-Shape* shape_alloc(VM& vm, Shape* parent, Str* key, uint32_t slot, uint32_t nslots) {
-  Shape* s = (Shape*)gc_alloc(vm, T_SHAPE, sizeof(Shape));  // gc_alloc 零初始化
-  s->parent = parent;
-  s->key = key;
-  s->slot = slot;
-  s->nslots = nslots;
-  s->edges = nullptr;
-  return s;
+Shape *shape_alloc(VM &vm, Shape *parent, Str *key, uint32_t slot, uint32_t nslots) {
+    Shape *s = (Shape *)gc_alloc(vm, T_SHAPE, sizeof(Shape)); // gc_alloc 零初始化
+    s->parent = parent;
+    s->key = key;
+    s->slot = slot;
+    s->nslots = nslots;
+    s->edges = nullptr;
+    return s;
 }
-}  // namespace
+} // namespace
 
-Shape* shape_root_for(VM& vm, Type* t) {
-  if (t->shape_root) return t->shape_root;
-  Shape* r = shape_alloc(vm, nullptr, nullptr, 0, 0);
-  t->shape_root = r;
-  gc_barrier(vm, (GCObject*)t, v_ptrv(r));  // Type → Shape 首建边
-  return r;
+Shape *shape_root_for(VM &vm, Type *t) {
+    if (t->shape_root)
+        return t->shape_root;
+    Shape *r = shape_alloc(vm, nullptr, nullptr, 0, 0);
+    t->shape_root = r;
+    gc_barrier(vm, (GCObject *)t, v_ptrv(r)); // Type → Shape 首建边
+    return r;
 }
 
 // 转移/共享：base 已有该键的边则复用；否则新建子 shape + 边。
 // 返回 nullptr = 超过槽数/边数上限，调用方应物化回字典模式。
-Shape* shape_child(VM& vm, Shape* base, Str* key, uint32_t* slot_out) {
-  if (base->nslots >= SHAPE_MAX_SLOTS) return nullptr;
-  uint32_t ne = 0;
-  for (ShapeEdge* e = base->edges; e; e = e->next, ne++) {
-    if (e->key == key || (e->key && key && str_eq(e->key, key))) {
-      *slot_out = e->child->slot;
-      return e->child;
+Shape *shape_child(VM &vm, Shape *base, Str *key, uint32_t *slot_out) {
+    if (base->nslots >= SHAPE_MAX_SLOTS)
+        return nullptr;
+    uint32_t ne = 0;
+    for (ShapeEdge *e = base->edges; e; e = e->next, ne++) {
+        if (e->key == key || (e->key && key && str_eq(e->key, key))) {
+            *slot_out = e->child->slot;
+            return e->child;
+        }
     }
-  }
-  if (ne >= SHAPE_MAX_EDGES) return nullptr;
-  // 先建 GC 对象，再分配边节点（分配不触发 GC；中途 OOM 时未挂边的 shape 可被回收）
-  Shape* c = shape_alloc(vm, base, key, base->nslots, base->nslots + 1);
-  ShapeEdge* e = (ShapeEdge*)gc_block_alloc_checked(vm, sizeof(ShapeEdge));
-  gc_payload_add(vm, sizeof(ShapeEdge));
-  e->key = key;
-  e->child = c;
-  e->next = base->edges;
-  base->edges = e;
-  gc_barrier(vm, (GCObject*)base, v_ptrv(c));
-  gc_barrier(vm, (GCObject*)base, v_ptrv(key));
-  *slot_out = c->slot;
-  return c;
+    if (ne >= SHAPE_MAX_EDGES)
+        return nullptr;
+    // 先建 GC 对象，再分配边节点（分配不触发 GC；中途 OOM 时未挂边的 shape 可被回收）
+    Shape *c = shape_alloc(vm, base, key, base->nslots, base->nslots + 1);
+    ShapeEdge *e = (ShapeEdge *)gc_block_alloc_checked(vm, sizeof(ShapeEdge));
+    gc_payload_add(vm, sizeof(ShapeEdge));
+    e->key = key;
+    e->child = c;
+    e->next = base->edges;
+    base->edges = e;
+    gc_barrier(vm, (GCObject *)base, v_ptrv(c));
+    gc_barrier(vm, (GCObject *)base, v_ptrv(key));
+    *slot_out = c->slot;
+    return c;
 }
 
-int32_t shape_find_slot(Shape* s, Str* name) {
-  for (; s && s->key; s = s->parent)
-    if (s->key == name || str_eq(s->key, name)) return (int32_t)s->slot;
-  return -1;
+int32_t shape_find_slot(Shape *s, Str *name) {
+    for (; s && s->key; s = s->parent)
+        if (s->key == name || str_eq(s->key, name))
+            return (int32_t)s->slot;
+    return -1;
 }
 
 // 快速模式 → 字典模式（幂等）。按 shape 链（新→旧）反转物化，保住插入序。
-void pyl_inst_materialize(VM& vm, Value obj) {
-  if (!v_is_ptr(obj) || v_ptr(obj)->tt != T_INSTANCE) return;
-  Instance* in = (Instance*)v_ptr(obj);
-  if (in->attrs) return;
-  // 运行期升级（§5.2）：实例一旦走字典模式（__dict__/vars()/动态名/超限），该类型后续实例
-  // 直接字典模式；已物化实例保持正确性（不再参与 shape 布局）。
-  in->type->vm_flags |= TF_MODEL_LIKE;
-  Dict* d = pyl_new_dict(vm);
-  if (in->shape) {
-    Shape* chain[SHAPE_MAX_SLOTS] = {};
-    uint32_t n = 0;
-    for (Shape* s = in->shape; s && s->key && n < SHAPE_MAX_SLOTS; s = s->parent) chain[n++] = s;
-    for (uint32_t i = n; i > 0; i--) {
-      Shape* s = chain[i - 1];
-      Value v = (in->slots && s->slot < inst_cap(in)) ? in->slots[s->slot] : VAL_UNDEF;
-      if (v != VAL_UNDEF) dict_set_str(vm, ::pyl::root_arg(vm, d), s->key, v);  // nokeep: 纯字符串键插入，不跑用户代码、不是 GC 点
+void pyl_inst_materialize(VM &vm, Value obj) {
+    if (!v_is_ptr(obj) || v_ptr(obj)->tt != T_INSTANCE)
+        return;
+    Instance *in = (Instance *)v_ptr(obj);
+    if (in->attrs)
+        return;
+    // 运行期升级（§5.2）：实例一旦走字典模式（__dict__/vars()/动态名/超限），该类型后续实例
+    // 直接字典模式；已物化实例保持正确性（不再参与 shape 布局）。
+    in->type->vm_flags |= TF_MODEL_LIKE;
+    Dict *d = pyl_new_dict(vm);
+    if (in->shape) {
+        Shape *chain[SHAPE_MAX_SLOTS] = {};
+        uint32_t n = 0;
+        for (Shape *s = in->shape; s && s->key && n < SHAPE_MAX_SLOTS; s = s->parent)
+            chain[n++] = s;
+        for (uint32_t i = n; i > 0; i--) {
+            Shape *s = chain[i - 1];
+            Value v = (in->slots && s->slot < inst_cap(in)) ? in->slots[s->slot] : VAL_UNDEF;
+            if (v != VAL_UNDEF)
+                dict_set_str(vm, ::pyl::root_arg(vm, d), s->key, v); // nokeep: 纯字符串键插入，不跑用户代码、不是 GC 点
+        }
     }
-  }
-  if (in->slots && !inst_slots_inline(in)) {  // 内联槽随对象本体，不单独释放
-    gc_payload_sub(vm, (size_t)inst_cap(in) * sizeof(Value));
-    gc_block_free(vm, in->slots, (size_t)inst_cap(in) * sizeof(Value));
-  }
-  in->slots = nullptr;
-  inst_set_cap(in, 0);
-  in->shape = nullptr;
-  in->attrs = d;
-  gc_barrier(vm, (GCObject*)in, v_ptrv(d));
-  in->attrs_version++;
+    if (in->slots && !inst_slots_inline(in)) { // 内联槽随对象本体，不单独释放
+        gc_payload_sub(vm, (size_t)inst_cap(in) * sizeof(Value));
+        gc_block_free(vm, in->slots, (size_t)inst_cap(in) * sizeof(Value));
+    }
+    in->slots = nullptr;
+    inst_set_cap(in, 0);
+    in->shape = nullptr;
+    in->attrs = d;
+    gc_barrier(vm, (GCObject *)in, v_ptrv(d));
+    in->attrs_version++;
 }
 
-}  // namespace pyl
+} // namespace pyl

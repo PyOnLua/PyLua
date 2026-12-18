@@ -23,48 +23,48 @@
 namespace pyl::mm {
 
 class RootStack {
- public:
-  RootStack() = default;
-  ~RootStack();
+  public:
+    RootStack() = default;
+    ~RootStack();
 
-  RootStack(const RootStack&) = delete;
-  RootStack& operator=(const RootStack&) = delete;
+    RootStack(const RootStack &) = delete;
+    RootStack &operator=(const RootStack &) = delete;
 
-  void init(Allocator* alloc, uint32_t initial_cap = 64);
-  void destroy();
+    void init(Allocator *alloc, uint32_t initial_cap = 64);
+    void destroy();
 
-  // 压入一槽；失败返回 kNoRootIndex（不抛异常）。
-  [[nodiscard]] uint32_t push(Value v);
+    // 压入一槽；失败返回 kNoRootIndex（不抛异常）。
+    [[nodiscard]] uint32_t push(Value v);
 
-  // 确保容量至少为 need；失败返回 false。
-  [[nodiscard]] bool ensure(uint32_t need);
+    // 确保容量至少为 need；失败返回 false。
+    [[nodiscard]] bool ensure(uint32_t need);
 
-  void set(uint32_t idx, Value v) noexcept {
-    if (idx < n_) slots_[idx] = v;
-  }
-  [[nodiscard]] Value get(uint32_t idx) const noexcept {
-    return idx < n_ ? slots_[idx] : VAL_NONE;
-  }
+    void set(uint32_t idx, Value v) noexcept {
+        if (idx < n_)
+            slots_[idx] = v;
+    }
+    [[nodiscard]] Value get(uint32_t idx) const noexcept { return idx < n_ ? slots_[idx] : VAL_NONE; }
 
-  // 截断到水位（LIFO 批量释放）。
-  void truncate(uint32_t watermark) noexcept {
-    if (watermark < n_) n_ = watermark;
-  }
+    // 截断到水位（LIFO 批量释放）。
+    void truncate(uint32_t watermark) noexcept {
+        if (watermark < n_)
+            n_ = watermark;
+    }
 
-  [[nodiscard]] uint32_t watermark() const noexcept { return n_; }
-  [[nodiscard]] uint32_t size() const noexcept { return n_; }
-  [[nodiscard]] uint32_t capacity() const noexcept { return cap_; }
-  [[nodiscard]] Value* slots() noexcept { return slots_; }
-  [[nodiscard]] const Value* slots() const noexcept { return slots_; }
+    [[nodiscard]] uint32_t watermark() const noexcept { return n_; }
+    [[nodiscard]] uint32_t size() const noexcept { return n_; }
+    [[nodiscard]] uint32_t capacity() const noexcept { return cap_; }
+    [[nodiscard]] Value *slots() noexcept { return slots_; }
+    [[nodiscard]] const Value *slots() const noexcept { return slots_; }
 
-  // GC 遍历：visitor.visit_value 会就地写回搬迁后的地址。
-  void trace(const SlotVisitor& visitor) noexcept;
+    // GC 遍历：visitor.visit_value 会就地写回搬迁后的地址。
+    void trace(const SlotVisitor &visitor) noexcept;
 
- private:
-  Value* slots_ = nullptr;
-  uint32_t n_ = 0;
-  uint32_t cap_ = 0;
-  Allocator* alloc_ = nullptr;
+  private:
+    Value *slots_ = nullptr;
+    uint32_t n_ = 0;
+    uint32_t cap_ = 0;
+    Allocator *alloc_ = nullptr;
 };
 
-}  // namespace pyl::mm
+} // namespace pyl::mm
