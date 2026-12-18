@@ -316,7 +316,6 @@ __attribute__((noinline)) static void vm_op_setfield_inst_slow(
     if (pyl_descr_cache_get(vm, in->type, name, &descr, &gfn, &sfn, &dfn, &dk) &&
         (dk & TF_HAS_SET) && sfn != VAL_UNDEF) {
       in = (Instance*)v_ptr(obj);
-      in = (Instance*)v_ptr(obj);
       ic->key1 = ic_ptr_key((GCObject*)in->type);
       ic->key2 = (uintptr_t)name;
       ic->ver1 = ((uint64_t)vm.type_dict_epoch << 32) |
@@ -3136,7 +3135,7 @@ ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci) {
         GCObject* io = v_ptr(itv);
         if (io->tt == T_ITER) {
           Iter* it = (Iter*)io;
-          if (!it->exhausted && !it->is_dict && v_is_ptr(it->src)) {
+          if (v_is_ptr(it->src)) {
             GCObject* src = v_ptr(it->src);
             if (src->tt == T_LIST || src->tt == T_TUPLE) {
               Value ev;

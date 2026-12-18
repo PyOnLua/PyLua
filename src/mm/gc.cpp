@@ -343,7 +343,9 @@ void Heap::add_global_root(Value* slot) {
 
 void Heap::add_conservative_range(void* lo, void* hi) {
   if (!lo || !hi || lo >= hi) return;
-  old_.prepare_conservative_index();
+  if (!old_.prepare_conservative_index()) {
+    raise_memory_error(0);
+  }
   push_or_abort(conservative_ranges_, ConservativeRange{lo, hi});
 }
 
@@ -1306,7 +1308,9 @@ void Heap::atomic_finish() {
   // 外部注册的保守区间与当前栈扫描共用老年代索引：即使 cfg_.conservative_stack=false，
   // 只要存在 conservative_ranges_ 也必须先建索引，否则 940-942 的扫描恒 miss（审计-16 H4）。
   if (cfg_.conservative_stack || !conservative_ranges_.empty()) {
-    old_.prepare_conservative_index();
+    if (!old_.prepare_conservative_index()) {
+      gc_metadata_abort("OOM building old_space page_map in atomic_finish");
+    }
     if (cfg_.conservative_stack) conservative_pin_current_stack(*this);
   }
   for (const ConservativeRange& r : conservative_ranges_) {

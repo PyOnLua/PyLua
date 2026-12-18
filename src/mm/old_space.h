@@ -148,7 +148,7 @@ class OldSpace {
   }
 
   // 按需构建页表索引（关闭保守栈扫描时默认惰性关闭，首次保守扫描时补建）。
-  void prepare_conservative_index() noexcept;
+  [[nodiscard]] bool prepare_conservative_index() noexcept;
   // 地址归属判定（支持对象内部指针）。未命中返回 false。
   [[nodiscard]] bool contains(const void* p) const noexcept;
   // 找到 p 所在对象（内部指针回溯到对象头）；未命中返回 nullptr。

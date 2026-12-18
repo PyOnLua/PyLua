@@ -1,6 +1,7 @@
 #include "old_space.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 
@@ -143,16 +144,20 @@ void OldSpace::erase_page_map(OldPage* pg) noexcept {
   }
 }
 
-void OldSpace::prepare_conservative_index() noexcept {
-  if (track_page_map_) return;
-  track_page_map_ = true;
+bool OldSpace::prepare_conservative_index() noexcept {
+  if (track_page_map_) return true;
   for (OldPage* pg : pages_) {
     if (!pg || pg->pending_free) continue;
     for (uintptr_t k = pg->first_bucket; k <= pg->last_bucket; ++k) {
-      if (!map_insert(k, pg)) return;
+      if (!map_insert(k, pg)) {
+        map_clear();
+        return false;
+      }
       if (k == ~uintptr_t(0)) break;
     }
   }
+  track_page_map_ = true;
+  return true;
 }
 
 // ===========================================================================
@@ -350,8 +355,10 @@ OldSpace::OldPage* OldSpace::alloc_large_page(size_t size) {
   try {
     pages_.push_back(pg);
   } catch (...) {
-    for (uintptr_t k = pg->first_bucket; k <= pg->last_bucket; ++k)
-      map_erase_page(k, pg);
+    if (track_page_map_) {
+      for (uintptr_t k = pg->first_bucket; k <= pg->last_bucket; ++k)
+        map_erase_page(k, pg);
+    }
     alloc_->free(raw, raw_bytes);
     alloc_->free(pg, sizeof(OldPage));
     pg = nullptr;
@@ -417,6 +424,9 @@ GCObject* OldSpace::allocate(TypeTag tt, size_t size, bool zero) {
 }
 
 GCObject* OldSpace::object_start_for(const void* p) const noexcept {
+#if defined(PYLUA_APICHECK)
+  if (!track_page_map_ && !pages_.empty()) std::abort();
+#endif
   if (!p || page_map_.empty()) return nullptr;
   OldPage* pg = map_find_for_addr(p);
   if (!pg) return nullptr;
