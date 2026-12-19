@@ -127,6 +127,8 @@ struct FiberCore {
     FiberScheduling sched;
     FiberThreadState thread_state;
     uint32_t held_lock_count = 0;
+    void (*host_entry)(FiberCore *) = nullptr;
+    void *host_entry_arg = nullptr;
 };
 
 // ValueStack 基础操作（阶段3将改为 VM alloc_fn / 精确根策略）
