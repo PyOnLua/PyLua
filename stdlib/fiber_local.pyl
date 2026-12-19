@@ -1,0 +1,58 @@
+# fiber_local — 每 Fiber 独立键值存储（不依赖 C++ thread_local）
+import fiber
+
+_STORE = {}
+
+
+def _key():
+    c = fiber.current()
+    return 0 if c is None else id(c)
+
+
+def set(key, value):
+    k = _key()
+    d = _STORE.get(k)
+    if d is None:
+        d = {}
+        _STORE[k] = d
+    d[key] = value
+
+
+def get(key, default=None):
+    d = _STORE.get(_key())
+    if d is None:
+        return default
+    return d.get(key, default)
+
+
+def delete(key):
+    d = _STORE.get(_key())
+    if d is not None and key in d:
+        del d[key]
+
+
+def clear():
+    _STORE.pop(_key(), None)
+
+
+class FiberLocal:
+    def __init__(self, default=None):
+        self._name = 'fl_' + str(id(self))
+        self._default = default
+
+    def get(self):
+        return get(self._name, self._default)
+
+    def set(self, value):
+        set(self._name, value)
+
+    def reset(self):
+        delete(self._name)
+
+    @property
+    def value(self):
+        return self.get()
+
+    @value.setter
+    def value(self, v):
+        self.set(v)

@@ -1,0 +1,29 @@
+import greenthread as gt
+import fiber_local
+
+fl = fiber_local.FiberLocal("unset")
+seen = []
+
+def worker(name):
+    fl.value = name
+    fiber_local.set("tag", name + "-tag")
+    gt.yield_()
+    seen.append((name, fl.value, fiber_local.get("tag")))
+
+gt.spawn(worker, "A")
+gt.spawn(worker, "B")
+gt.run()
+print(sorted(seen))
+print(fl.value, fiber_local.get("tag", "none"))
+
+gt.configure(max_fibers=1, max_ready=4)
+def hold():
+    gt.yield_()
+t = gt.spawn(hold)
+try:
+    gt.spawn(hold)
+    print("cap", "FAIL")
+except gt.CapacityError:
+    print("cap", "ok")
+gt.run()
+print(gt.limits()["max_fibers"], gt.limits()["max_ready"])

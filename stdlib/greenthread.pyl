@@ -6,6 +6,33 @@ _RUNNING = False
 _ALL = []
 _BY_ID = {}
 _SWITCH_INTERVAL = [1000]
+_LIMITS = {
+    'max_fibers': 10000,
+    'max_ready': 5000,
+    'max_mailbox': 0,
+    'max_pending_events': 0,
+    'max_value_stack': 0,
+    'max_frame_stack': 0,
+    'max_c_stack': 0,
+    'max_group_concurrency': 0,
+    'max_native_queue': 0,
+}
+
+
+class CapacityError(RuntimeError):
+    pass
+
+
+def configure(**kwargs):
+    for k in kwargs:
+        if k not in _LIMITS:
+            raise TypeError('unknown limit: ' + str(k))
+        _LIMITS[k] = int(kwargs[k])
+    return dict(_LIMITS)
+
+
+def limits():
+    return dict(_LIMITS)
 
 
 class GreenThread:
@@ -54,9 +81,32 @@ class GreenThread:
 
 
 def spawn(fn, *args):
+    mf = _LIMITS['max_fibers']
+    if mf > 0:
+        alive = 0
+        for x in _ALL:
+            if x.alive():
+                alive += 1
+        if alive >= mf:
+            raise CapacityError('max_fibers reached')
+    mr = _LIMITS['max_ready']
+    if mr > 0 and len(_READY) >= mr:
+        raise CapacityError('max_ready reached')
     t = GreenThread(fn, *args)
     _READY.append(t)
     return t
+
+
+def wait_capacity():
+    while True:
+        mf = _LIMITS['max_fibers']
+        alive = 0
+        for x in _ALL:
+            if x.alive():
+                alive += 1
+        if mf <= 0 or alive < mf:
+            return True
+        yield_(None)
 
 
 def yield_(value=None):
