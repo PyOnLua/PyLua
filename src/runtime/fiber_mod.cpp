@@ -1,0 +1,86 @@
+// fiber_mod.cpp — 用户级 fiber 模块（阶段3/4 基础）
+// 复用栈式 Coroutine/FiberContext：Fiber(fn,*args,**kw) 创建、resume/yield_/current/alive。
+
+#include "stdlib_internal.h"
+
+namespace pyl {
+
+static Value nf_fiber(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "Fiber() missing target callable");
+    Value fv = vm.co->stack[args_base];
+    if (!(v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION))
+        pyl_error(vm, EXC_TYPE, "Fiber target must be a Python function");
+    Function *fn = (Function *)v_ptr(fv);
+    List *la = pyl_new_list_tmp(vm);
+    for (int i = 1; i < nargs; ++i)
+        list_push(vm, la, vm.co->stack[args_base + i]);
+    Coroutine *g = pyl_new_coroutine_tmp(vm, fv, ::pyl::root_arg<List>(vm, la));
+    g->asyncgen = (fn->p->flags & PF_ASYNCGEN) ? 1 : 0;
+    if (kw) {
+        stack_ensure(vm, g, la->size + 3);
+        g->stack[1 + la->size] = kw.value();
+        stack_raise_top(g, 2 + la->size, 2 + la->size);
+    }
+    return v_ptrv(g);
+}
+
+static Value nf_resume(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1 || !(v_is_ptr(vm.co->stack[args_base]) &&
+                       v_ptr(vm.co->stack[args_base])->tt == T_COROUTINE))
+        pyl_error(vm, EXC_TYPE, "resume() expected Fiber");
+    Coroutine *co = (Coroutine *)v_ptr(vm.co->stack[args_base]);
+    Value arg = nargs >= 2 ? vm.co->stack[args_base + 1] : VAL_NONE;
+    bool err = false;
+    Value r = pyl_resume(vm, co, arg, &err);
+    if (err)
+        pyl_throw(vm, r);
+    return r;
+}
+
+static Value nf_yield(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    Coroutine *co = vm.co;
+    if (co == &vm.main_co || !co->prev || !co->fiber_ctx || !co->prev->fiber_ctx)
+        pyl_error(vm, EXC_RUNTIME, "yield_ outside fiber");
+    Value val = nargs >= 1 ? vm.co->stack[args_base] : VAL_NONE;
+    Coroutine *caller = co->prev;
+    co->yield_value = val;
+    gc_barrier(vm, (GCObject *)co, val);
+    co->err_flag = 0;
+    co->status = CO_SUSPENDED;
+    caller->status = CO_RUNNING;
+    vm.co = caller;
+    co->fiber_ctx->switch_to(*caller->fiber_ctx);
+    vm.co = co;
+    co->status = CO_RUNNING;
+    return co->resume_arg;
+}
+
+static Value nf_current(VM &vm, uint32_t, int, Handle<Dict>) {
+    if (!vm.co || vm.co == &vm.main_co)
+        return VAL_NONE;
+    return v_ptrv(vm.co);
+}
+
+static Value nf_alive(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1 || !(v_is_ptr(vm.co->stack[args_base]) &&
+                       v_ptr(vm.co->stack[args_base])->tt == T_COROUTINE))
+        pyl_error(vm, EXC_TYPE, "alive() expected Fiber");
+    Coroutine *co = (Coroutine *)v_ptr(vm.co->stack[args_base]);
+    return co->status != CO_DEAD ? VAL_TRUE : VAL_FALSE;
+}
+
+void rt_register_fiber(VM &vm) {
+    Module *m = stdlib_new_module(vm, "fiber");
+    stdlib_mod_fn(vm, m, "Fiber", nf_fiber);
+    stdlib_mod_fn(vm, m, "create", nf_fiber);
+    stdlib_mod_fn(vm, m, "resume", nf_resume);
+    stdlib_mod_fn(vm, m, "yield_", nf_yield);
+    stdlib_mod_fn(vm, m, "suspend", nf_yield);
+    stdlib_mod_fn(vm, m, "current", nf_current);
+    stdlib_mod_fn(vm, m, "alive", nf_alive);
+    // getattr(fiber, 'yield') 形式（Python 语法不能直接写 fiber.yield）
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "yield", nf_yield);
+}
+
+} // namespace pyl

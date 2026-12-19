@@ -776,6 +776,7 @@ void vm_destroy(VM *vm) {
 
 void rt_register_import(VM &vm);    // import.cpp
 void rt_run_script_modules(VM &vm); // prelude.cpp：collections/itertools/functools
+void rt_register_fiber(VM &vm);     // fiber_mod.cpp：fiber 模块
 
 void vm_bootstrap(VM &vm) {
     rt_register_methods(vm);
@@ -791,6 +792,7 @@ void vm_bootstrap(VM &vm) {
     rt_register_csv(vm);
     rt_register_array_core(vm);
     rt_register_lru(vm);
+    rt_register_fiber(vm);
     rt_run_script_modules(vm);
 }
 

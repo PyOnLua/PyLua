@@ -783,6 +783,7 @@ void methods_reg_seq(VM &vm) {
     reg_method(vm, PK_DICTVIEW, "isdisjoint", m_dv_isdisjoint);
     reg_method(vm, PK_DICTITEMS, "isdisjoint", m_dv_isdisjoint); // dict_items 与 dict_keys 同有（dict_values 没有）
     reg_method(vm, PK_GENERATOR, "send", m_gen_send);
+    reg_method(vm, PK_GENERATOR, "resume", m_gen_send);
     reg_method(vm, PK_GENERATOR, "close", m_gen_close);
     reg_method(vm, PK_GENERATOR, "throw", m_gen_throw);
     reg_method(vm, PK_GENERATOR, "__aiter__", m_agen_aiter);
