@@ -1,0 +1,50 @@
+# redis.commands.timeseries.info — TSInfo 包装
+from redis.utils import str_if_bytes
+from redis._parsers.helpers import nativestr
+from redis.commands.timeseries.utils import list_to_dict
+
+
+class TSInfo:
+    def __init__(self, args, unified=False):
+        if isinstance(args, dict):
+            response = {nativestr(k): v for k, v in args.items()}
+            rules = response.get('rules') or {}
+            if unified:
+                self.rules = rules
+            else:
+                self.rules = [[key, *rule] for key, rule in rules.items()]
+            labels = response.get('labels') or {}
+            self.labels = {str_if_bytes(k): str_if_bytes(v) for k, v in labels.items()}
+        else:
+            response = dict(zip(map(nativestr, args[::2]), args[1::2]))
+            rules = response.get('rules')
+            if unified:
+                self.rules = {rule[0]: rule[1:] for rule in (rules or [])}
+            else:
+                self.rules = rules
+            self.labels = list_to_dict(response.get('labels'))
+        self.source_key = response.get('sourceKey')
+        self.chunk_count = response.get('chunkCount')
+        self.memory_usage = response.get('memoryUsage')
+        self.total_samples = response.get('totalSamples')
+        self.retention_msecs = response.get('retentionTime')
+        self.last_timestamp = response.get('lastTimestamp')
+        self.first_timestamp = response.get('firstTimestamp')
+        if 'maxSamplesPerChunk' in response:
+            self.max_samples_per_chunk = response['maxSamplesPerChunk']
+            self.chunk_size = self.max_samples_per_chunk * 16
+        self.chunk_size = response.get('chunkSize', getattr(self, 'chunk_size', None))
+        dp = response.get('duplicatePolicy')
+        if isinstance(dp, (bytes, bytearray)):
+            dp = bytes(dp).decode('utf-8', 'replace')
+        self.duplicate_policy = dp
+
+    def get(self, item):
+        return getattr(self, item, None)
+
+    def __getitem__(self, item):
+        return getattr(self, item)
+
+
+def parse_info_unified(response, **kwargs):
+    return TSInfo(response, unified=True)

@@ -1,0 +1,619 @@
+# redis.commands.bf — RedisBloom (BF/CF/CMS/TOPK/TDIGEST) 纯脚本实现
+from redis._parsers.helpers import (
+    apply_module_callbacks,
+    get_legacy_responses,
+    get_protocol_version,
+    nativestr,
+    bool_ok,
+)
+from redis.utils import str_if_bytes
+
+BF_RESERVE = 'BF.RESERVE'
+BF_ADD = 'BF.ADD'
+BF_MADD = 'BF.MADD'
+BF_INSERT = 'BF.INSERT'
+BF_EXISTS = 'BF.EXISTS'
+BF_MEXISTS = 'BF.MEXISTS'
+BF_SCANDUMP = 'BF.SCANDUMP'
+BF_LOADCHUNK = 'BF.LOADCHUNK'
+BF_INFO = 'BF.INFO'
+BF_CARD = 'BF.CARD'
+
+CF_RESERVE = 'CF.RESERVE'
+CF_ADD = 'CF.ADD'
+CF_ADDNX = 'CF.ADDNX'
+CF_INSERT = 'CF.INSERT'
+CF_INSERTNX = 'CF.INSERTNX'
+CF_EXISTS = 'CF.EXISTS'
+CF_MEXISTS = 'CF.MEXISTS'
+CF_DEL = 'CF.DEL'
+CF_COUNT = 'CF.COUNT'
+CF_SCANDUMP = 'CF.SCANDUMP'
+CF_LOADCHUNK = 'CF.LOADCHUNK'
+CF_INFO = 'CF.INFO'
+
+CMS_INITBYDIM = 'CMS.INITBYDIM'
+CMS_INITBYPROB = 'CMS.INITBYPROB'
+CMS_INCRBY = 'CMS.INCRBY'
+CMS_QUERY = 'CMS.QUERY'
+CMS_MERGE = 'CMS.MERGE'
+CMS_INFO = 'CMS.INFO'
+
+TOPK_RESERVE = 'TOPK.RESERVE'
+TOPK_ADD = 'TOPK.ADD'
+TOPK_INCRBY = 'TOPK.INCRBY'
+TOPK_QUERY = 'TOPK.QUERY'
+TOPK_COUNT = 'TOPK.COUNT'
+TOPK_LIST = 'TOPK.LIST'
+TOPK_INFO = 'TOPK.INFO'
+
+TDIGEST_CREATE = 'TDIGEST.CREATE'
+TDIGEST_RESET = 'TDIGEST.RESET'
+TDIGEST_ADD = 'TDIGEST.ADD'
+TDIGEST_MERGE = 'TDIGEST.MERGE'
+TDIGEST_CDF = 'TDIGEST.CDF'
+TDIGEST_QUANTILE = 'TDIGEST.QUANTILE'
+TDIGEST_MIN = 'TDIGEST.MIN'
+TDIGEST_MAX = 'TDIGEST.MAX'
+TDIGEST_INFO = 'TDIGEST.INFO'
+TDIGEST_TRIMMED_MEAN = 'TDIGEST.TRIMMED_MEAN'
+TDIGEST_RANK = 'TDIGEST.RANK'
+TDIGEST_REVRANK = 'TDIGEST.REVRANK'
+TDIGEST_BYRANK = 'TDIGEST.BYRANK'
+TDIGEST_BYREVRANK = 'TDIGEST.BYREVRANK'
+
+
+def _parse_to_list(response, decoder=None):
+    res = []
+    special = ('infinity', 'nan', '-infinity')
+    if response is None:
+        return res
+    for item in response:
+        if item is None:
+            res.append(None)
+            continue
+        if isinstance(item, float):
+            res.append(item)
+            continue
+        try:
+            item_str = decoder(item) if decoder is not None else nativestr(item)
+        except TypeError:
+            res.append(None)
+            continue
+        if isinstance(item_str, str) and item_str.lower() in special:
+            res.append(item_str)
+        else:
+            try:
+                res.append(int(item_str))
+            except Exception:
+                try:
+                    res.append(float(item_str))
+                except Exception:
+                    res.append(item_str)
+    return res
+
+
+def _parse_to_float_list(response):
+    out = []
+    if response is None:
+        return out
+    for item in response:
+        data = bytes(item).decode('utf-8', 'replace') if isinstance(item, (bytes, bytearray)) else item
+        try:
+            out.append(float(data))
+        except Exception:
+            out.append(data)
+    return out
+
+
+def _parse_topk_items(response, **kwargs):
+    return _parse_to_list(response, decoder=str_if_bytes)
+
+
+def _parse_info_args(args):
+    if isinstance(args, dict):
+        return {nativestr(k): v for k, v in args.items()}
+    keys = args[::2]
+    vals = args[1::2]
+    return dict(zip(map(nativestr, keys), vals))
+
+
+class BFInfo:
+    def __init__(self, args):
+        r = _parse_info_args(args)
+        self.capacity = r.get('Capacity')
+        self.size = r.get('Size')
+        self.filterNum = r.get('Number of filters')
+        self.insertedNum = r.get('Number of items inserted')
+        self.expansionRate = r.get('Expansion rate')
+
+    def get(self, item):
+        return getattr(self, item, None)
+
+    def __getitem__(self, item):
+        return getattr(self, item)
+
+
+class CFInfo:
+    def __init__(self, args):
+        r = _parse_info_args(args)
+        self.size = r.get('Size')
+        self.bucketNum = r.get('Number of buckets')
+        self.filterNum = r.get('Number of filters')
+        self.insertedNum = r.get('Number of items inserted')
+        self.deletedNum = r.get('Number of items deleted')
+        self.bucketSize = r.get('Bucket size')
+        self.expansionRate = r.get('Expansion rate')
+        self.maxIteration = r.get('Max iterations')
+
+    def get(self, item):
+        return getattr(self, item, None)
+
+    def __getitem__(self, item):
+        return getattr(self, item)
+
+
+class CMSInfo:
+    def __init__(self, args):
+        r = _parse_info_args(args)
+        self.width = r.get('width')
+        self.depth = r.get('depth')
+        self.count = r.get('count')
+        self.cell_size = r.get('cell_size')
+
+    def get(self, item):
+        return getattr(self, item, None)
+
+    def __getitem__(self, item):
+        return getattr(self, item)
+
+
+class TopKInfo:
+    def __init__(self, args):
+        r = _parse_info_args(args)
+        self.k = r.get('k')
+        self.width = r.get('width')
+        self.depth = r.get('depth')
+        self.decay = r.get('decay')
+
+    def get(self, item):
+        return getattr(self, item, None)
+
+    def __getitem__(self, item):
+        return getattr(self, item)
+
+
+class TDigestInfo:
+    def __init__(self, args):
+        r = _parse_info_args(args)
+        self.compression = r.get('Compression')
+        self.capacity = r.get('Capacity')
+        self.merged_nodes = r.get('Merged nodes')
+        self.unmerged_nodes = r.get('Unmerged nodes')
+        self.merged_weight = r.get('Merged weight')
+        self.unmerged_weight = r.get('Unmerged weight')
+        self.total_compressions = r.get('Total compressions')
+        self.memory_usage = r.get('Memory usage')
+
+    def get(self, item):
+        return getattr(self, item, None)
+
+    def __getitem__(self, item):
+        return getattr(self, item)
+
+
+class AbstractBloom:
+    @staticmethod
+    def append_items(params, items):
+        params.extend(['ITEMS'])
+        params.extend(items)
+
+    @staticmethod
+    def append_error(params, error):
+        if error is not None:
+            params.extend(['ERROR', error])
+
+    @staticmethod
+    def append_capacity(params, capacity):
+        if capacity is not None:
+            params.extend(['CAPACITY', capacity])
+
+    @staticmethod
+    def append_expansion(params, expansion):
+        if expansion is not None:
+            params.extend(['EXPANSION', expansion])
+
+    @staticmethod
+    def append_no_scale(params, noScale):
+        if noScale:
+            params.extend(['NONSCALING'])
+
+    @staticmethod
+    def append_weights(params, weights):
+        if weights:
+            params.append('WEIGHTS')
+            params.extend(weights)
+
+    @staticmethod
+    def append_no_create(params, noCreate):
+        if noCreate:
+            params.extend(['NOCREATE'])
+
+    @staticmethod
+    def append_max_iterations(params, max_iterations):
+        if max_iterations is not None:
+            params.extend(['MAXITERATIONS', max_iterations])
+
+    @staticmethod
+    def append_bucket_size(params, bucket_size):
+        if bucket_size is not None:
+            params.extend(['BUCKETSIZE', bucket_size])
+
+
+class BFCommands:
+    def create(self, key, errorRate, capacity, expansion=None, noScale=None):
+        params = [key, errorRate, capacity]
+        AbstractBloom.append_expansion(params, expansion)
+        AbstractBloom.append_no_scale(params, noScale)
+        return self.execute_command(BF_RESERVE, *params)
+
+    reserve = create
+
+    def add(self, key, item):
+        return self.execute_command(BF_ADD, key, item)
+
+    def madd(self, key, *items):
+        return self.execute_command(BF_MADD, key, *items)
+
+    def insert(self, key, items, capacity=None, error=None, noCreate=None, expansion=None, noScale=None):
+        params = [key]
+        AbstractBloom.append_capacity(params, capacity)
+        AbstractBloom.append_error(params, error)
+        AbstractBloom.append_expansion(params, expansion)
+        AbstractBloom.append_no_create(params, noCreate)
+        AbstractBloom.append_no_scale(params, noScale)
+        AbstractBloom.append_items(params, items)
+        return self.execute_command(BF_INSERT, *params)
+
+    def exists(self, key, item):
+        return self.execute_command(BF_EXISTS, key, item)
+
+    def mexists(self, key, *items):
+        return self.execute_command(BF_MEXISTS, key, *items)
+
+    def scandump(self, key, iter):
+        return self.execute_command(BF_SCANDUMP, key, iter)
+
+    def loadchunk(self, key, iter, data):
+        return self.execute_command(BF_LOADCHUNK, key, iter, data)
+
+    def info(self, key):
+        return self.execute_command(BF_INFO, key)
+
+    def card(self, key):
+        return self.execute_command(BF_CARD, key)
+
+
+class CFCommands:
+    def create(self, key, capacity, expansion=None, bucket_size=None, max_iterations=None):
+        params = [key, capacity]
+        AbstractBloom.append_expansion(params, expansion)
+        AbstractBloom.append_bucket_size(params, bucket_size)
+        AbstractBloom.append_max_iterations(params, max_iterations)
+        return self.execute_command(CF_RESERVE, *params)
+
+    reserve = create
+
+    def add(self, key, item):
+        return self.execute_command(CF_ADD, key, item)
+
+    def addnx(self, key, item):
+        return self.execute_command(CF_ADDNX, key, item)
+
+    def _insert(self, cmd, key, items, capacity=None, nocreate=None):
+        params = [key]
+        AbstractBloom.append_capacity(params, capacity)
+        if nocreate:
+            params.extend(['NOCREATE'])
+        AbstractBloom.append_items(params, items)
+        return self.execute_command(cmd, *params)
+
+    def insert(self, key, items, capacity=None, nocreate=None):
+        return self._insert(CF_INSERT, key, items, capacity, nocreate)
+
+    def insertnx(self, key, items, capacity=None, nocreate=None):
+        return self._insert(CF_INSERTNX, key, items, capacity, nocreate)
+
+    def exists(self, key, item):
+        return self.execute_command(CF_EXISTS, key, item)
+
+    def mexists(self, key, *items):
+        return self.execute_command(CF_MEXISTS, key, *items)
+
+    def delete(self, key, item):
+        return self.execute_command(CF_DEL, key, item)
+
+    def count(self, key, item):
+        return self.execute_command(CF_COUNT, key, item)
+
+    def scandump(self, key, iter):
+        return self.execute_command(CF_SCANDUMP, key, iter)
+
+    def loadchunk(self, key, iter, data):
+        return self.execute_command(CF_LOADCHUNK, key, iter, data)
+
+    def info(self, key):
+        return self.execute_command(CF_INFO, key)
+
+
+class CMSCommands:
+    def initbydim(self, key, width, depth, cell_size=None):
+        params = [key, width, depth]
+        if cell_size is not None:
+            params.extend(['CELL_SIZE', cell_size])
+        return self.execute_command(CMS_INITBYDIM, *params)
+
+    def initbyprob(self, key, error, probability, cell_size=None):
+        params = [key, error, probability]
+        if cell_size is not None:
+            params.extend(['CELL_SIZE', cell_size])
+        return self.execute_command(CMS_INITBYPROB, *params)
+
+    def incrby(self, key, items, increments):
+        params = [key]
+        for i in range(len(items)):
+            params.append(items[i])
+            params.append(increments[i])
+        return self.execute_command(CMS_INCRBY, *params)
+
+    def query(self, key, *items):
+        return self.execute_command(CMS_QUERY, key, *items)
+
+    def merge(self, destKey, numKeys, srcKeys, weights=[]):
+        params = [destKey, numKeys]
+        params.extend(srcKeys)
+        AbstractBloom.append_weights(params, weights)
+        return self.execute_command(CMS_MERGE, *params)
+
+    def info(self, key):
+        return self.execute_command(CMS_INFO, key)
+
+
+class TOPKCommands:
+    def reserve(self, key, k, width, depth, decay):
+        return self.execute_command(TOPK_RESERVE, key, k, width, depth, decay)
+
+    def add(self, key, *items):
+        return self.execute_command(TOPK_ADD, key, *items)
+
+    def incrby(self, key, items, increments):
+        params = [key]
+        for i in range(len(items)):
+            params.append(items[i])
+            params.append(increments[i])
+        return self.execute_command(TOPK_INCRBY, *params)
+
+    def query(self, key, *items):
+        return self.execute_command(TOPK_QUERY, key, *items)
+
+    def count(self, key, *items):
+        return self.execute_command(TOPK_COUNT, key, *items)
+
+    def list(self, key, withcount=False):
+        params = [key]
+        if withcount:
+            params.append('WITHCOUNT')
+        return self.execute_command(TOPK_LIST, *params)
+
+    def info(self, key):
+        return self.execute_command(TOPK_INFO, key)
+
+
+class TDigestCommands:
+    def create(self, key, compression=100):
+        return self.execute_command(TDIGEST_CREATE, key, 'COMPRESSION', compression)
+
+    def reset(self, key):
+        return self.execute_command(TDIGEST_RESET, key)
+
+    def add(self, key, values):
+        params = [key]
+        for v in values:
+            params.append(v)
+        return self.execute_command(TDIGEST_ADD, *params)
+
+    def merge(self, destination_key, num_keys, *keys, compression=None, override=False):
+        params = [destination_key, num_keys]
+        if compression is not None:
+            params.extend(['COMPRESSION', compression])
+        if override:
+            params.append('OVERRIDE')
+        params.extend(keys)
+        return self.execute_command(TDIGEST_MERGE, *params)
+
+    def min(self, key):
+        return self.execute_command(TDIGEST_MIN, key)
+
+    def max(self, key):
+        return self.execute_command(TDIGEST_MAX, key)
+
+    def quantile(self, key, quantile, *quantiles):
+        params = [key, quantile]
+        params.extend(quantiles)
+        return self.execute_command(TDIGEST_QUANTILE, *params)
+
+    def cdf(self, key, value, *values):
+        params = [key, value]
+        params.extend(values)
+        return self.execute_command(TDIGEST_CDF, *params)
+
+    def info(self, key):
+        return self.execute_command(TDIGEST_INFO, key)
+
+    def trimmed_mean(self, key, low_cut_quantile, high_cut_quantile):
+        return self.execute_command(
+            TDIGEST_TRIMMED_MEAN, key, low_cut_quantile, high_cut_quantile
+        )
+
+    def rank(self, key, value, *values):
+        params = [key, value]
+        params.extend(values)
+        return self.execute_command(TDIGEST_RANK, *params)
+
+    def revrank(self, key, value, *values):
+        params = [key, value]
+        params.extend(values)
+        return self.execute_command(TDIGEST_REVRANK, *params)
+
+    def byrank(self, key, rank, *ranks):
+        params = [key, rank]
+        params.extend(ranks)
+        return self.execute_command(TDIGEST_BYRANK, *params)
+
+    def byrevrank(self, key, rank, *ranks):
+        params = [key, rank]
+        params.extend(ranks)
+        return self.execute_command(TDIGEST_BYREVRANK, *params)
+
+
+def _register(client, common=None, resp2=None, resp3=None, resp2_unified=None,
+              resp3_unified=None, resp3_to_resp2_legacy=None):
+    cb = apply_module_callbacks(
+        get_protocol_version(client),
+        get_legacy_responses(client),
+        common=common or {},
+        resp2=resp2 or {},
+        resp3=resp3 or {},
+        resp2_unified=resp2_unified,
+        resp3_unified=resp3_unified,
+        resp3_to_resp2_legacy=resp3_to_resp2_legacy,
+    )
+    for k in cb:
+        client.set_response_callback(k, cb[k])
+
+
+class _BFBloomBase(BFCommands, AbstractBloom):
+    def __init__(self, client, **kwargs):
+        self.client = client
+        self.compile_callbacks = client.execute_command
+        self.execute_command = client.execute_command
+        _register(
+            client,
+            common={BF_RESERVE: bool_ok},
+            resp2={BF_INFO: BFInfo},
+            resp2_unified={BF_INFO: BFInfo},
+            resp3_unified={BF_INFO: BFInfo},
+            resp3_to_resp2_legacy={BF_INFO: BFInfo},
+        )
+
+
+class _CFBloomBase(CFCommands, AbstractBloom):
+    def __init__(self, client, **kwargs):
+        self.client = client
+        self.execute_command = client.execute_command
+        _register(
+            client,
+            common={CF_RESERVE: bool_ok},
+            resp2={CF_INFO: CFInfo},
+            resp2_unified={CF_INFO: CFInfo},
+            resp3_unified={CF_INFO: CFInfo},
+            resp3_to_resp2_legacy={CF_INFO: CFInfo},
+        )
+
+
+class _CMSBloomBase(CMSCommands, AbstractBloom):
+    def __init__(self, client, **kwargs):
+        self.client = client
+        self.execute_command = client.execute_command
+        _register(
+            client,
+            common={CMS_INITBYDIM: bool_ok, CMS_INITBYPROB: bool_ok, CMS_MERGE: bool_ok},
+            resp2={CMS_INFO: CMSInfo},
+            resp2_unified={CMS_INFO: CMSInfo},
+            resp3_unified={CMS_INFO: CMSInfo},
+            resp3_to_resp2_legacy={CMS_INFO: CMSInfo},
+        )
+
+
+class _TOPKBloomBase(TOPKCommands, AbstractBloom):
+    def __init__(self, client, **kwargs):
+        self.client = client
+        self.execute_command = client.execute_command
+        _register(
+            client,
+            common={TOPK_RESERVE: bool_ok},
+            resp2={TOPK_ADD: _parse_topk_items, TOPK_INCRBY: _parse_topk_items,
+                   TOPK_INFO: TopKInfo, TOPK_LIST: _parse_topk_items},
+            resp2_unified={TOPK_INFO: TopKInfo},
+            resp3_unified={TOPK_INFO: TopKInfo},
+            resp3_to_resp2_legacy={TOPK_ADD: _parse_topk_items, TOPK_INCRBY: _parse_topk_items,
+                                   TOPK_INFO: TopKInfo, TOPK_LIST: _parse_topk_items},
+        )
+
+
+class _TDigestBloomBase(TDigestCommands, AbstractBloom):
+    def __init__(self, client, **kwargs):
+        self.client = client
+        self.execute_command = client.execute_command
+        _register(
+            client,
+            common={TDIGEST_CREATE: bool_ok},
+            resp2={TDIGEST_BYRANK: _parse_to_list, TDIGEST_BYREVRANK: _parse_to_list,
+                   TDIGEST_CDF: _parse_to_list, TDIGEST_INFO: TDigestInfo,
+                   TDIGEST_MIN: float, TDIGEST_MAX: float,
+                   TDIGEST_TRIMMED_MEAN: float, TDIGEST_QUANTILE: _parse_to_list},
+            resp2_unified={TDIGEST_BYRANK: _parse_to_float_list,
+                           TDIGEST_BYREVRANK: _parse_to_float_list,
+                           TDIGEST_CDF: _parse_to_float_list,
+                           TDIGEST_INFO: TDigestInfo, TDIGEST_MIN: float,
+                           TDIGEST_MAX: float, TDIGEST_TRIMMED_MEAN: float,
+                           TDIGEST_QUANTILE: _parse_to_float_list},
+            resp3_unified={TDIGEST_BYRANK: _parse_to_list,
+                           TDIGEST_BYREVRANK: _parse_to_list,
+                           TDIGEST_CDF: _parse_to_list, TDIGEST_INFO: TDigestInfo,
+                           TDIGEST_MIN: float, TDIGEST_MAX: float,
+                           TDIGEST_TRIMMED_MEAN: float,
+                           TDIGEST_QUANTILE: _parse_to_list},
+            resp3_to_resp2_legacy={TDIGEST_INFO: TDigestInfo, TDIGEST_MIN: float,
+                                   TDIGEST_MAX: float, TDIGEST_TRIMMED_MEAN: float},
+        )
+
+
+class BFBloom(_BFBloomBase):
+    _is_async_client = False
+
+
+class CFBloom(_CFBloomBase):
+    _is_async_client = False
+
+
+class CMSBloom(_CMSBloomBase):
+    _is_async_client = False
+
+
+class TOPKBloom(_TOPKBloomBase):
+    _is_async_client = False
+
+
+class TDigestBloom(_TDigestBloomBase):
+    _is_async_client = False
+
+
+class AsyncBFBloom(_BFBloomBase):
+    _is_async_client = True
+
+
+class AsyncCFBloom(_CFBloomBase):
+    _is_async_client = True
+
+
+class AsyncCMSBloom(_CMSBloomBase):
+    _is_async_client = True
+
+
+class AsyncTOPKBloom(_TOPKBloomBase):
+    _is_async_client = True
+
+
+class AsyncTDigestBloom(_TDigestBloomBase):
+    _is_async_client = True

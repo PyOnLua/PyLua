@@ -81,7 +81,7 @@ assert r.get('gamma') == b'moved-B'
 # ASK → 目标节点先 ASKING 再执行
 assert r.get('k3') == b'ask-B'
 try:
-    r.mget(['alpha', 'beta'])
+    r.execute_command('SINTER', 'alpha', 'beta')
     raise AssertionError('expected cross-slot error')
 except ClusterCrossSlotError:
     pass

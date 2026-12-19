@@ -1,0 +1,149 @@
+# redis.commands.timeseries.utils — TimeSeries 回复解析（精简移植）
+from redis.utils import str_if_bytes
+
+
+def list_to_dict(aList):
+    return {
+        str_if_bytes(aList[i][0]): str_if_bytes(aList[i][1])
+        for i in range(len(aList))
+    }
+
+
+def _pairs_to_dict(pairs):
+    return {pairs[i][0]: pairs[i][1] for i in range(len(pairs))}
+
+
+def parse_queryindex(response, **kwargs):
+    if response is None:
+        return []
+    return [str_if_bytes(x) for x in response]
+
+
+def parse_query_labels(response, **kwargs):
+    if response is None:
+        return set()
+    return set(response)
+
+
+def parse_range(response, **kwargs):
+    if not response:
+        return []
+    if len(response[0]) > 2:
+        return [tuple([r[0]] + [float(v) for v in r[1:]]) for r in response]
+    return [tuple((r[0], float(r[1]))) for r in response]
+
+
+def parse_range_unified(response, **kwargs):
+    if not response:
+        return []
+    if len(response[0]) > 2:
+        return [[r[0]] + [float(v) for v in r[1:]] for r in response]
+    return [[r[0], float(r[1])] for r in response]
+
+
+def parse_n_range(response, **kwargs):
+    if not response:
+        return []
+    return [[int(row[0]), [float(v) for v in row[1]]] for row in response]
+
+
+def parse_get(response):
+    if not response:
+        return None
+    return int(response[0]), float(response[1])
+
+
+def parse_get_unified(response, **kwargs):
+    if not response:
+        return None
+    return [int(response[0]), float(response[1])]
+
+
+def parse_m_get(response):
+    res = []
+    for item in response:
+        if not item[2]:
+            res.append({str_if_bytes(item[0]): [list_to_dict(item[1]), None, None]})
+        else:
+            res.append({
+                str_if_bytes(item[0]): [
+                    list_to_dict(item[1]),
+                    int(item[2][0]),
+                    float(item[2][1]),
+                ]
+            })
+    return sorted(res, key=lambda d: list(d.keys()))
+
+
+def parse_m_get_unified(response, **kwargs):
+    if isinstance(response, dict):
+        res = {}
+        for key, item in response.items():
+            sample = item[1] if len(item) > 1 else []
+            if not sample:
+                res[key] = [item[0], []]
+            else:
+                res[key] = [item[0], [int(sample[0]), float(sample[1])]]
+        return res
+    res = {}
+    for item in response:
+        if not item[2]:
+            res[item[0]] = [_pairs_to_dict(item[1]), []]
+        else:
+            res[item[0]] = [
+                _pairs_to_dict(item[1]),
+                [int(item[2][0]), float(item[2][1])],
+            ]
+    return res
+
+
+def parse_m_get_resp3_to_resp2_legacy(response, **kwargs):
+    res = []
+    for key, item in response.items():
+        labels = {str_if_bytes(k): str_if_bytes(v) for k, v in item[0].items()} if item[0] else {}
+        sample = item[1] if len(item) > 1 else []
+        if not sample:
+            res.append({str_if_bytes(key): [labels, None, None]})
+        else:
+            res.append({str_if_bytes(key): [labels, int(sample[0]), float(sample[1])]})
+    return sorted(res, key=lambda d: list(d.keys()))
+
+
+def parse_m_range(response, **kwargs):
+    res = []
+    for item in response:
+        res.append({str_if_bytes(item[0]): [list_to_dict(item[1]), parse_range(item[2])]})
+    return sorted(res, key=lambda d: list(d.keys()))
+
+
+def _m_range_metadata(aggregation_type=None, reduce=None):
+    if reduce is not None:
+        return {'reducers': [str_if_bytes(reduce).lower()]}
+    if aggregation_type is None:
+        return {'aggregators': []}
+    if isinstance(aggregation_type, list):
+        aggs = aggregation_type
+    else:
+        aggs = [aggregation_type]
+    return {'aggregators': [str_if_bytes(a).lower() for a in aggs]}
+
+
+def parse_m_range_unified(response, **kwargs):
+    if isinstance(response, dict):
+        res = {}
+        for key, item in response.items():
+            res[key] = [item[0], item[1] if len(item) > 2 else [], parse_range_unified(item[-1])]
+        return res
+    res = {}
+    metadata = _m_range_metadata(kwargs.get('aggregation_type'), kwargs.get('reduce'))
+    for item in response:
+        res[item[0]] = [_pairs_to_dict(item[1]), metadata, parse_range_unified(item[2])]
+    return res
+
+
+def parse_m_range_resp3_to_resp2_legacy(response, **kwargs):
+    res = []
+    for key, item in response.items():
+        labels = {str_if_bytes(k): str_if_bytes(v) for k, v in item[0].items()} if item[0] else {}
+        res.append({str_if_bytes(key): [labels, parse_range(item[-1])]})
+    return sorted(res, key=lambda d: list(d.keys()))

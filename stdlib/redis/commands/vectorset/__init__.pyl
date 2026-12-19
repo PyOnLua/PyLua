@@ -1,0 +1,305 @@
+# redis.commands.vectorset — Redis VectorSet 命令（VADD/VSIM/VEMB/VLINKS/VINFO 等）
+import json
+from enum import Enum
+
+from redis.exceptions import DataError
+from redis._parsers.helpers import (
+    pairs_to_dict,
+    apply_module_callbacks,
+    get_legacy_responses,
+    get_protocol_version,
+)
+
+VADD_CMD = 'VADD'
+VSIM_CMD = 'VSIM'
+VREM_CMD = 'VREM'
+VDIM_CMD = 'VDIM'
+VCARD_CMD = 'VCARD'
+VEMB_CMD = 'VEMB'
+VLINKS_CMD = 'VLINKS'
+VINFO_CMD = 'VINFO'
+VSETATTR_CMD = 'VSETATTR'
+VGETATTR_CMD = 'VGETATTR'
+VRANDMEMBER_CMD = 'VRANDMEMBER'
+VRANGE_CMD = 'VRANGE'
+
+
+class QuantizationOptions(Enum):
+    NOQUANT = 'NOQUANT'
+    BIN = 'BIN'
+    Q8 = 'Q8'
+
+
+class CallbacksOptions:
+    RAW = 'RAW'
+    WITHSCORES = 'WITHSCORES'
+    WITHATTRIBS = 'WITHATTRIBS'
+    ALLOW_DECODING = 'ALLOW_DECODING'
+    RESP3 = 'RESP3'
+
+
+def parse_vemb_result(response, **options):
+    if response is None:
+        return response
+    if options.get('RAW'):
+        result = {'quantization': response[0], 'raw': response[1], 'l2': float(response[2])}
+        if len(response) > 3:
+            result['range'] = float(response[3])
+        return result
+    if options.get('RESP3'):
+        return response
+    result = []
+    for i in range(len(response)):
+        data = bytes(response[i]).decode('utf-8', 'replace') if isinstance(response[i], (bytes, bytearray)) else response[i]
+        try:
+            result.append(int(data))
+        except ValueError:
+            result.append(float(data))
+    return result
+
+
+def parse_vemb_result_unified(response, **options):
+    if response is None or options.get('RAW'):
+        return parse_vemb_result(response, **options)
+    return [float(value) for value in response]
+
+
+def parse_vlinks_result(response, **options):
+    if response is None:
+        return response
+    if options.get('WITHSCORES'):
+        result = []
+        for level_item in response:
+            level_data_dict = {}
+            pairs = pairs_to_dict(level_item)
+            for key in pairs:
+                level_data_dict[key] = float(pairs[key])
+            result.append(level_data_dict)
+        return result
+    return response
+
+
+def parse_vsim_result(response, **options):
+    if response is None:
+        return response
+    withscores = bool(options.get('WITHSCORES'))
+    withattribs = bool(options.get('WITHATTRIBS'))
+    if not response and (withscores or withattribs):
+        return {}
+    if withscores and not withattribs:
+        result_dict = {}
+        resp_dict = response if options.get('RESP3') else pairs_to_dict(response)
+        for key in resp_dict:
+            result_dict[key] = float(resp_dict[key])
+        return result_dict
+    if withattribs and not withscores:
+        result_dict = {}
+        resp_dict = response if options.get('RESP3') else pairs_to_dict(response)
+        for key in resp_dict:
+            value = resp_dict[key]
+            result_dict[key] = json.loads(value) if value else None
+        return result_dict
+    if withscores and withattribs:
+        result_dict = {}
+        if options.get('RESP3'):
+            for elem in response:
+                data = response[elem]
+                attribs_dict = json.loads(data[1]) if data[1] is not None else None
+                result_dict[elem] = {'score': data[0], 'attributes': attribs_dict}
+        else:
+            it = iter(response)
+            for elem in it:
+                score = next(it)
+                attribs = next(it)
+                attribs_dict = json.loads(attribs) if attribs is not None else None
+                result_dict[elem] = {'score': float(score), 'attributes': attribs_dict}
+        return result_dict
+    return response
+
+
+class VectorSetCommands:
+    def vadd(
+        self,
+        key,
+        vector,
+        element,
+        reduce_dim=None,
+        cas=False,
+        quantization=None,
+        ef=None,
+        attributes=None,
+        numlinks=None,
+    ):
+        if not vector or element is None:
+            raise DataError('Both vector and element must be provided')
+        pieces = []
+        if reduce_dim:
+            pieces.extend(['REDUCE', reduce_dim])
+        if isinstance(vector, bytes):
+            pieces.extend(['FP32', vector])
+        else:
+            pieces.extend(['VALUES', len(vector)])
+            pieces.extend(vector)
+        pieces.append(element)
+        if cas:
+            pieces.append('CAS')
+        if quantization:
+            q = quantization.value if hasattr(quantization, 'value') else quantization
+            pieces.append(q)
+        if ef:
+            pieces.extend(['EF', ef])
+        if attributes is not None:
+            attrs = json.dumps(attributes) if isinstance(attributes, dict) else attributes
+            pieces.extend(['SETATTR', attrs])
+        if numlinks:
+            pieces.extend(['M', numlinks])
+        return self.execute_command(VADD_CMD, key, *pieces)
+
+    def vsim(
+        self,
+        key,
+        input,
+        with_scores=False,
+        with_attribs=False,
+        count=None,
+        ef=None,
+        filter=None,
+        filter_ef=None,
+        truth=False,
+        no_thread=False,
+        epsilon=None,
+    ):
+        if not input and not isinstance(input, str):
+            raise DataError("'input' should be provided")
+        pieces = []
+        options = {}
+        if isinstance(input, bytes):
+            pieces.extend(['FP32', input])
+        elif isinstance(input, list):
+            pieces.extend(['VALUES', len(input)])
+            pieces.extend(input)
+        else:
+            pieces.extend(['ELE', input])
+        if with_scores or with_attribs:
+            if get_protocol_version(self.client) in (3, '3'):
+                options['RESP3'] = True
+            if with_scores:
+                pieces.append('WITHSCORES')
+                options['WITHSCORES'] = True
+            if with_attribs:
+                pieces.append('WITHATTRIBS')
+                options['WITHATTRIBS'] = True
+        if count:
+            pieces.extend(['COUNT', count])
+        if epsilon:
+            pieces.extend(['EPSILON', epsilon])
+        if ef:
+            pieces.extend(['EF', ef])
+        if filter:
+            pieces.extend(['FILTER', filter])
+        if filter_ef:
+            pieces.extend(['FILTER-EF', filter_ef])
+        if truth:
+            pieces.append('TRUTH')
+        if no_thread:
+            pieces.append('NOTHREAD')
+        return self.execute_command(VSIM_CMD, key, *pieces, **options)
+
+    def vdim(self, key):
+        return self.execute_command(VDIM_CMD, key)
+
+    def vcard(self, key):
+        return self.execute_command(VCARD_CMD, key)
+
+    def vrem(self, key, element):
+        return self.execute_command(VREM_CMD, key, element)
+
+    def vemb(self, key, element, raw=False):
+        options = {}
+        pieces = [key, element]
+        if get_protocol_version(self.client) in (3, '3'):
+            options['RESP3'] = True
+        if raw:
+            pieces.append('RAW')
+            options['RAW'] = True
+        return self.execute_command(VEMB_CMD, *pieces, **options)
+
+    def vlinks(self, key, element, with_scores=False):
+        options = {}
+        pieces = [key, element]
+        if with_scores:
+            pieces.append('WITHSCORES')
+            options['WITHSCORES'] = True
+        return self.execute_command(VLINKS_CMD, *pieces, **options)
+
+    def vinfo(self, key):
+        return self.execute_command(VINFO_CMD, key)
+
+    def vsetattr(self, key, element, attributes=None):
+        if attributes is None:
+            attrs = '{}'
+        elif isinstance(attributes, dict):
+            attrs = json.dumps(attributes)
+        else:
+            attrs = attributes
+        return self.execute_command(VSETATTR_CMD, key, element, attrs)
+
+    def vgetattr(self, key, element):
+        return self.execute_command(VGETATTR_CMD, key, element)
+
+    def vrandmember(self, key, count=None):
+        pieces = [key]
+        if count is not None:
+            pieces.append(count)
+        return self.execute_command(VRANDMEMBER_CMD, *pieces)
+
+    def vrange(self, key, start, end, count=None):
+        pieces = [key, start, end]
+        if count is not None:
+            pieces.extend(['COUNT', count])
+        return self.execute_command(VRANGE_CMD, *pieces)
+
+
+class _VectorSetBase(VectorSetCommands):
+    def __init__(self, client, **kwargs):
+        self.client = client
+        self.execute_command = client.execute_command
+        common = {
+            VEMB_CMD: parse_vemb_result,
+            VSIM_CMD: parse_vsim_result,
+            VGETATTR_CMD: lambda r: json.loads(r) if r else None,
+        }
+        resp2 = {
+            VINFO_CMD: lambda r: pairs_to_dict(r) if r else None,
+            VLINKS_CMD: parse_vlinks_result,
+        }
+        resp2_unified = dict(resp2)
+        resp2_unified[VADD_CMD] = bool
+        resp2_unified[VEMB_CMD] = parse_vemb_result_unified
+        resp2_unified[VREM_CMD] = bool
+        resp2_unified[VSETATTR_CMD] = bool
+        resp3_to_resp2_legacy = {
+            VADD_CMD: int,
+            VREM_CMD: int,
+            VSETATTR_CMD: int,
+        }
+        callbacks = apply_module_callbacks(
+            get_protocol_version(self.client),
+            get_legacy_responses(self.client),
+            common=common,
+            resp2=resp2,
+            resp3={},
+            resp2_unified=resp2_unified,
+            resp3_unified={},
+            resp3_to_resp2_legacy=resp3_to_resp2_legacy,
+        )
+        for k in callbacks:
+            self.client.set_response_callback(k, callbacks[k])
+
+
+class VectorSet(_VectorSetBase):
+    _is_async_client = False
+
+
+class AsyncVectorSet(_VectorSetBase):
+    _is_async_client = True

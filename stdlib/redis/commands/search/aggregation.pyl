@@ -1,0 +1,199 @@
+from redis.commands.search.dialect import DEFAULT_DIALECT
+
+FIELDNAME = object()
+
+
+class Limit:
+    def __init__(self, offset=0, count=0):
+        self.offset = offset
+        self.count = count
+
+    def build_args(self):
+        return ['LIMIT', str(self.offset), str(self.count)]
+
+
+class Reducer:
+    NAME = None
+
+    def __init__(self, *args):
+        self._args = tuple(args)
+        self._field = None
+        self._alias = None
+
+    def alias(self, alias):
+        if alias is FIELDNAME:
+            if not self._field:
+                raise ValueError('Cannot use FIELDNAME alias with no field')
+            alias = self._field[1:] if self._field.startswith('@') else self._field
+        self._alias = alias
+        return self
+
+    @property
+    def args(self):
+        return self._args
+
+
+class SortDirection:
+    DIRSTRING = None
+
+    def __init__(self, field):
+        self.field = field
+
+
+class Asc(SortDirection):
+    DIRSTRING = 'ASC'
+
+
+class Desc(SortDirection):
+    DIRSTRING = 'DESC'
+
+
+class AggregateRequest:
+    def __init__(self, query='*'):
+        self._query = query
+        self._aggregateplan = []
+        self._loadfields = []
+        self._loadall = False
+        self._max = 0
+        self._with_schema = False
+        self._verbatim = False
+        self._cursor = []
+        self._dialect = DEFAULT_DIALECT
+        self._add_scores = False
+        self._scorer = 'TFIDF'
+
+    def load(self, *fields):
+        if fields:
+            self._loadfields.extend(fields)
+        else:
+            self._loadall = True
+        return self
+
+    def group_by(self, fields, *reducers):
+        if isinstance(fields, str):
+            fields = [fields]
+        else:
+            fields = list(fields)
+        ret = ['GROUPBY', str(len(fields))]
+        ret.extend(fields)
+        for reducer in reducers:
+            ret += ['REDUCE', reducer.NAME, str(len(reducer.args))]
+            ret.extend(reducer.args)
+            if reducer._alias is not None:
+                ret += ['AS', reducer._alias]
+        self._aggregateplan.extend(ret)
+        return self
+
+    def apply(self, **kwexpr):
+        for alias in kwexpr:
+            ret = ['APPLY', kwexpr[alias]]
+            if alias is not None:
+                ret += ['AS', alias]
+            self._aggregateplan.extend(ret)
+        return self
+
+    def limit(self, offset, num):
+        self._aggregateplan.extend(['LIMIT', str(offset), str(num)])
+        return self
+
+    def sort_by(self, *fields, **kwargs):
+        fields_args = []
+        for f in fields:
+            if isinstance(f, (Asc, Desc)):
+                fields_args += [f.field, f.DIRSTRING]
+            else:
+                fields_args += [f]
+        ret = ['SORTBY', str(len(fields_args))]
+        ret.extend(fields_args)
+        maxv = kwargs.get('max', 0)
+        if maxv > 0:
+            ret += ['MAX', str(maxv)]
+        self._aggregateplan.extend(ret)
+        return self
+
+    def filter(self, expressions):
+        if isinstance(expressions, str):
+            expressions = [expressions]
+        for expression in expressions:
+            self._aggregateplan.extend(['FILTER', expression])
+        return self
+
+    def with_schema(self):
+        self._with_schema = True
+        return self
+
+    def add_scores(self):
+        self._add_scores = True
+        return self
+
+    def scorer(self, scorer):
+        self._scorer = scorer
+        return self
+
+    def verbatim(self):
+        self._verbatim = True
+        return self
+
+    def cursor(self, count=0, max_idle=0.0):
+        args = ['WITHCURSOR']
+        if count:
+            args += ['COUNT', str(count)]
+        if max_idle:
+            args += ['MAXIDLE', str(max_idle * 1000)]
+        self._cursor = args
+        return self
+
+    def dialect(self, dialect):
+        self._dialect = dialect
+        return self
+
+    def build_args(self):
+        ret = [self._query]
+        if self._with_schema:
+            ret.append('WITHSCHEMA')
+        if self._verbatim:
+            ret.append('VERBATIM')
+        if self._scorer:
+            ret += ['SCORER', self._scorer]
+        if self._add_scores:
+            ret.append('ADDSCORES')
+        if self._cursor:
+            ret += self._cursor
+        if self._loadall:
+            ret += ['LOAD', '*']
+        elif self._loadfields:
+            ret.append('LOAD')
+            ret.append(str(len(self._loadfields)))
+            ret.extend(self._loadfields)
+        if self._dialect:
+            ret += ['DIALECT', str(self._dialect)]
+        ret.extend(self._aggregateplan)
+        return ret
+
+
+class Cursor:
+    def __init__(self, cid):
+        self.cid = cid
+        self.max_idle = 0
+        self.count = 0
+
+    def build_args(self):
+        args = [str(self.cid)]
+        if self.max_idle:
+            args += ['MAXIDLE', str(self.max_idle)]
+        if self.count:
+            args += ['COUNT', str(self.count)]
+        return args
+
+
+class AggregateResult:
+    def __init__(self, rows, cursor, schema, total=0, warnings=None):
+        self.rows = rows
+        self.cursor = cursor
+        self.schema = schema
+        self.total = total
+        self.warnings = warnings or []
+
+    def __repr__(self):
+        cid = self.cursor.cid if self.cursor else -1
+        return '<AggregateResult Rows=%d, Cursor=%s>' % (len(self.rows), cid)

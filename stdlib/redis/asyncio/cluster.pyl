@@ -1,0 +1,1087 @@
+# redis.asyncio.cluster — 异步 Redis Cluster（镜像同步核心：拓扑刷新/MOVED·ASK/读从节点/故障转移/事务 WATCH）
+import asyncio
+import random
+import time
+
+import redis.exceptions as rexc
+from redis.exceptions import (
+    ConnectionError,
+    TimeoutError,
+    ResponseError,
+    RedisError,
+    RedisClusterException,
+    ClusterDownError,
+    AskError,
+    MovedError,
+    TryAgainError,
+    ClusterCrossSlotError,
+    CrossSlotTransactionError,
+    SlotNotCoveredError,
+    WatchError,
+)
+from redis.crc import key_slot, REDIS_CLUSTER_HASH_SLOTS
+from redis.utils import parse_url, str_if_bytes
+from redis.cluster import (
+    extract_keys,
+    _parse_moved_target,
+    READ_COMMANDS,
+    LoadBalancer,
+    LoadBalancingStrategy,
+    _command_head,
+)
+from redis.asyncio.client import Redis
+from redis.asyncio.connection import Connection, SSLConnection
+from redis.commands.keys import KeysCommands
+from redis.commands.strings import StringCommands
+from redis.commands.lists import ListCommands
+from redis.commands.hashes import HashCommands
+from redis.commands.sets import SetCommands
+from redis.commands.sorted_sets import SortedSetCommands
+from redis.commands.bitmaps import BitmapCommands
+from redis.commands.hyperloglog import HyperLogLogCommands
+from redis.commands.geo import GeoCommands
+from redis.commands.server import ServerCommands
+from redis.commands.pubsub_cmds import PubSubCommands
+from redis.commands.scripting import ScriptingCommands
+from redis.commands.streams import StreamCommands
+from redis._parsers.response_callbacks import (
+    CaseInsensitiveDict,
+    get_response_callbacks,
+    _get_response_callback,
+)
+
+WATCH_COMMANDS = set(('WATCH', 'UNWATCH'))
+UNWATCH_RESET_COMMANDS = set(('UNWATCH', 'DISCARD', 'EXEC'))
+
+
+class ClusterNode:
+    def __init__(self, host, port, server_type=None, redis_connection=None):
+        self.host = str_if_bytes(host)
+        self.port = int(port) if not isinstance(port, int) else port
+        self.name = '%s:%s' % (self.host, self.port)
+        self.server_type = server_type or 'master'
+        self.redis_connection = redis_connection
+
+    def __repr__(self):
+        return '<ClusterNode %s (%s)>' % (self.name, self.server_type)
+
+
+class NodesManager:
+    def __init__(
+        self,
+        startup_nodes,
+        require_full_coverage=False,
+        read_from_replicas=False,
+        load_balancing_strategy=None,
+        **connection_kwargs
+    ):
+        self.startup_nodes = {}
+        for node in startup_nodes:
+            if isinstance(node, dict):
+                n = ClusterNode(node.get('host', 'localhost'), node.get('port', 6379))
+            else:
+                n = node
+            self.startup_nodes[n.name] = n
+        if not self.startup_nodes:
+            raise RedisClusterException('RedisCluster requires at least one startup node')
+        self.require_full_coverage = require_full_coverage
+        self.read_from_replicas = bool(read_from_replicas)
+        self.load_balancing_strategy = load_balancing_strategy
+        self.connection_kwargs = connection_kwargs
+        self.nodes_cache = {}
+        self.slots_cache = {}
+        self.replicas_by_master = {}
+        self.default_node = None
+        self._epoch = 0
+        self._last_refresh = 0
+        self.read_load_balancer = LoadBalancer()
+
+    def create_redis_node(self, node):
+        kw = dict(self.connection_kwargs)
+        kw.pop('connection_pool', None)
+        for cluster_key in (
+            'require_full_coverage',
+            'read_from_replicas',
+            'cluster_error_retry_attempts',
+            'reinitialize_steps',
+            'load_balancing_strategy',
+            'startup_nodes',
+        ):
+            kw.pop(cluster_key, None)
+        r = Redis(host=node.host, port=node.port, **kw)
+        node.redis_connection = r
+        self.nodes_cache[node.name] = node
+        return r
+
+    async def ensure_connection(self, node):
+        if node.redis_connection is None:
+            self.create_redis_node(node)
+        return node.redis_connection
+
+    def _get_or_create_node(self, host, port, server_type='master'):
+        name = '%s:%s' % (host, port)
+        node = self.nodes_cache.get(name)
+        if node is None:
+            node = self.startup_nodes.get(name)
+        if node is None:
+            node = ClusterNode(host, port, server_type=server_type)
+        else:
+            if server_type == 'master' or node.server_type is None:
+                node.server_type = server_type
+        self.nodes_cache[name] = node
+        return node
+
+    def _parse_cluster_slots(self, raw, source_node):
+        if not isinstance(raw, list):
+            raise RedisClusterException('Unexpected CLUSTER SLOTS reply: %r' % (raw,))
+        new_nodes = {}
+        new_slots = {}
+        new_replicas = {}
+        found = False
+        for entry in raw:
+            if not isinstance(entry, (list, tuple)) or len(entry) < 3:
+                continue
+            try:
+                start = int(str_if_bytes(entry[0]))
+                end = int(str_if_bytes(entry[1]))
+            except Exception:
+                continue
+            master_info = entry[2]
+            if not isinstance(master_info, (list, tuple)) or len(master_info) < 2:
+                continue
+
+            def _node_from_info(info, default_host, server_type):
+                host = str_if_bytes(info[0]) if info[0] is not None else ''
+                if not host:
+                    host = default_host
+                try:
+                    port = int(str_if_bytes(info[1]))
+                except Exception:
+                    return None
+                name = '%s:%s' % (host, port)
+                node = self.nodes_cache.get(name) or new_nodes.get(name) or self.startup_nodes.get(name)
+                if node is None:
+                    node = ClusterNode(host, port, server_type=server_type)
+                node.server_type = server_type
+                if name == source_node.name and source_node.redis_connection is not None:
+                    node.redis_connection = source_node.redis_connection
+                new_nodes[name] = node
+                return node
+
+            master = _node_from_info(master_info, source_node.host, 'master')
+            if master is None:
+                continue
+            reps = []
+            for info in entry[3:]:
+                if isinstance(info, (list, tuple)) and len(info) >= 2:
+                    rep = _node_from_info(info, source_node.host, 'replica')
+                    if rep is not None:
+                        reps.append(rep)
+            if master.name not in new_replicas:
+                new_replicas[master.name] = []
+            for rep in reps:
+                if rep.name not in [x.name for x in new_replicas[master.name]]:
+                    new_replicas[master.name].append(rep)
+            if start < 0:
+                start = 0
+            if end >= REDIS_CLUSTER_HASH_SLOTS:
+                end = REDIS_CLUSTER_HASH_SLOTS - 1
+            for slot in range(start, end + 1):
+                new_slots[slot] = master
+            found = True
+        if not found:
+            raise RedisClusterException('CLUSTER SLOTS returned no slot ranges')
+        if self.require_full_coverage and len(new_slots) < REDIS_CLUSTER_HASH_SLOTS:
+            raise RedisClusterException("Cluster doesn't cover the full 16384 slots")
+        self.nodes_cache = new_nodes
+        for startup in self.startup_nodes.values():
+            if startup.name not in self.nodes_cache:
+                self.nodes_cache[startup.name] = startup
+        self.slots_cache = new_slots
+        self.replicas_by_master = new_replicas
+        self.default_node = None
+        for node in self.slots_cache.values():
+            self.default_node = node
+            break
+        if self.default_node is None:
+            for node in self.nodes_cache.values():
+                if node.server_type == 'master':
+                    self.default_node = node
+                    break
+
+    async def initialize(self):
+        old_nodes = list(self.nodes_cache.values())
+        old_slots = self.slots_cache
+        old_replicas = self.replicas_by_master
+        old_default = self.default_node
+        candidates = []
+        seen = set()
+        for node in list(self.startup_nodes.values()) + old_nodes:
+            if node.name not in seen:
+                seen.add(node.name)
+                candidates.append(node)
+        self.nodes_cache = {}
+        self.slots_cache = {}
+        self.replicas_by_master = {}
+        self.default_node = None
+        errors = []
+        for node in candidates:
+            try:
+                r = node.redis_connection
+                if r is None:
+                    r = self.create_redis_node(node)
+                raw = await r.execute_command('CLUSTER SLOTS')
+                self._parse_cluster_slots(raw, node)
+                if self.default_node is None:
+                    self.default_node = self.slots_cache.get(0, node)
+                if self.default_node is not None and self.default_node.redis_connection is None:
+                    self._get_or_create_node(
+                        self.default_node.host, self.default_node.port, 'master'
+                    )
+                    await self.ensure_connection(self.default_node)
+                self._last_refresh = time.time()
+                self._epoch += 1
+                return True
+            except Exception as e:
+                errors.append('%s: %s' % (node.name, e))
+                continue
+        self.nodes_cache = old_nodes and {n.name: n for n in old_nodes} or {}
+        self.slots_cache = old_slots
+        self.replicas_by_master = old_replicas
+        self.default_node = old_default
+        raise RedisClusterException(
+            'Could not initialize cluster topology: %s' % ('; '.join(errors),)
+        )
+
+    async def reinitialize(self):
+        return await self.initialize()
+
+    def get_node_from_slot(self, slot, read_from_replicas=None):
+        master = self.slots_cache.get(slot)
+        if master is None:
+            raise SlotNotCoveredError('Slot %s is not covered by any node' % (slot,))
+        if read_from_replicas is None:
+            read_from_replicas = self.read_from_replicas
+        if read_from_replicas and master.server_type == 'master':
+            reps = self.replicas_by_master.get(master.name, [])
+            if reps:
+                idx = self.read_load_balancer.get_server_index(
+                    reps, self.load_balancing_strategy
+                )
+                return reps[idx]
+        return master
+
+    def get_master_from_slot(self, slot):
+        node = self.slots_cache.get(slot)
+        if node is None:
+            raise SlotNotCoveredError('Slot %s is not covered by any node' % (slot,))
+        return node
+
+    def get_replicas_from_slot(self, slot):
+        master = self.get_master_from_slot(slot)
+        return list(self.replicas_by_master.get(master.name, []))
+
+    def get_node_by_name(self, name):
+        return self.nodes_cache.get(name)
+
+    def get_primaries(self):
+        return [n for n in self.nodes_cache.values() if n.server_type == 'master']
+
+    def get_replicas(self):
+        return [n for n in self.nodes_cache.values() if n.server_type == 'replica']
+
+    def update_slot(self, slot, host, port):
+        node = self._get_or_create_node(host, port, 'master')
+        self.slots_cache[slot] = node
+        if node.name not in self.replicas_by_master:
+            self.replicas_by_master[node.name] = []
+        return node
+
+    async def close(self):
+        seen = {}
+        for node in self.nodes_cache.values():
+            if node.redis_connection is not None:
+                seen[node.name] = node.redis_connection
+        for node in self.startup_nodes.values():
+            if node.redis_connection is not None:
+                seen[node.name] = node.redis_connection
+        for r in seen.values():
+            try:
+                await r.aclose()
+            except Exception:
+                pass
+
+
+class RedisCluster(
+    KeysCommands,
+    StringCommands,
+    ListCommands,
+    HashCommands,
+    SetCommands,
+    SortedSetCommands,
+    BitmapCommands,
+    HyperLogLogCommands,
+    GeoCommands,
+    ServerCommands,
+    PubSubCommands,
+    ScriptingCommands,
+    StreamCommands,
+):
+    READ_COMMANDS = READ_COMMANDS
+
+    def __init__(
+        self,
+        host=None,
+        port=None,
+        startup_nodes=None,
+        require_full_coverage=False,
+        decode_responses=False,
+        read_from_replicas=False,
+        cluster_error_retry_attempts=5,
+        reinitialize_steps=5,
+        load_balancing_strategy=None,
+        **kwargs
+    ):
+        if startup_nodes is None:
+            startup_nodes = [{'host': host or '127.0.0.1', 'port': port or 6379}]
+        conn_kwargs = dict(kwargs)
+        conn_kwargs['decode_responses'] = decode_responses
+        for key in ('protocol', 'legacy_responses', 'encoding', 'encoding_errors'):
+            if key in kwargs:
+                conn_kwargs[key] = kwargs[key]
+        self._protocol = conn_kwargs.get('protocol')
+        self._legacy_responses = conn_kwargs.get('legacy_responses', True)
+        self.read_from_replicas = bool(read_from_replicas)
+        try:
+            self.cluster_error_retry_attempts = int(cluster_error_retry_attempts)
+        except Exception:
+            self.cluster_error_retry_attempts = 5
+        if self.cluster_error_retry_attempts < 1:
+            self.cluster_error_retry_attempts = 5
+        try:
+            self.reinitialize_steps = int(reinitialize_steps)
+        except Exception:
+            self.reinitialize_steps = 5
+        self.load_balancing_strategy = load_balancing_strategy
+        self.connection_kwargs = dict(conn_kwargs)
+        self.response_callbacks = CaseInsensitiveDict(
+            get_response_callbacks(self._protocol, self._legacy_responses)
+        )
+        self.nodes_manager = NodesManager(
+            startup_nodes,
+            require_full_coverage=require_full_coverage,
+            read_from_replicas=self.read_from_replicas,
+            load_balancing_strategy=load_balancing_strategy,
+            **conn_kwargs
+        )
+        self.startup_nodes = list(self.nodes_manager.startup_nodes.values())
+        self._initialized = False
+        self._reinit_counter = 0
+        self._init_lock = None
+
+    def __repr__(self):
+        return '<%s nodes=%d>' % (
+            self.__class__.__name__,
+            len(self.nodes_manager.nodes_cache),
+        )
+
+    async def initialize(self):
+        if self._initialized:
+            return self
+        if self._init_lock is None:
+            self._init_lock = asyncio.Lock()
+        async with self._init_lock:
+            if not self._initialized:
+                await self.nodes_manager.initialize()
+                self._initialized = True
+        return self
+
+    def __await__(self):
+        async def _wait():
+            await self.initialize()
+            return self
+
+        return _wait().__await__()
+
+    async def __aenter__(self):
+        await self.initialize()
+        return self
+
+    async def __aexit__(self, exc_type, exc_value, traceback):
+        await self.aclose()
+        return False
+
+    # ---- 配置访问 ----
+
+    def set_response_callback(self, command, callback):
+        self.response_callbacks[command] = callback
+        for node in self.nodes_manager.nodes_cache.values():
+            if node.redis_connection is not None:
+                node.redis_connection.set_response_callback(command, callback)
+        for node in self.nodes_manager.startup_nodes.values():
+            if node.redis_connection is not None:
+                node.redis_connection.set_response_callback(command, callback)
+
+    def get_response_callbacks(self):
+        return self.response_callbacks
+
+    def get_encoder(self):
+        node = self.nodes_manager.default_node
+        if node is not None:
+            return self._node_redis(node).get_encoder()
+        from redis._parsers.encoders import Encoder
+
+        kw = self.connection_kwargs
+        return Encoder(
+            kw.get('encoding', 'utf-8'),
+            kw.get('encoding_errors', 'strict'),
+            kw.get('decode_responses', False),
+        )
+
+    def get_connection_kwargs(self):
+        return dict(self.connection_kwargs)
+
+    def get_nodes(self):
+        return list(self.nodes_manager.nodes_cache.values())
+
+    def get_primaries(self):
+        return self.nodes_manager.get_primaries()
+
+    def get_replicas(self):
+        return self.nodes_manager.get_replicas()
+
+    def get_node_from_key(self, key, read_from_replicas=False):
+        slot = key_slot(self.get_encoder().encode(key))
+        return self.nodes_manager.get_node_from_slot(slot, read_from_replicas=read_from_replicas)
+
+    def get_redis_connection(self, node):
+        return self._node_redis(node)
+
+    def _node_redis(self, node):
+        r = node.redis_connection
+        if r is None:
+            r = self.nodes_manager.create_redis_node(node)
+            r.response_callbacks = CaseInsensitiveDict(self.response_callbacks)
+        return r
+
+    async def _refresh_topology(self):
+        try:
+            await self.nodes_manager.reinitialize()
+            self._reinit_counter = 0
+            return True
+        except Exception:
+            return False
+
+    async def _count_reinit(self, force=False):
+        self._reinit_counter += 1
+        if force or (
+            self.reinitialize_steps > 0
+            and self._reinit_counter >= self.reinitialize_steps
+        ):
+            await self._refresh_topology()
+            self._reinit_counter = 0
+
+    def _slot_for_keys(self, keys):
+        if not keys:
+            return None
+        slot = key_slot(keys[0])
+        for k in keys[1:]:
+            if key_slot(k) != slot:
+                raise ClusterCrossSlotError("Keys in request don't hash to the same slot")
+        return slot
+
+    def _select_node(self, args, options, read_from_replicas=None):
+        keys = extract_keys(args, options)
+        slot = self._slot_for_keys(keys)
+        cmd = _command_head(args)
+        if slot is None:
+            node = self.nodes_manager.default_node
+            if node is None:
+                raise RedisClusterException('No cluster node available')
+            return node, slot
+        use_replica = self.read_from_replicas and cmd in READ_COMMANDS
+        if read_from_replicas is not None:
+            use_replica = bool(read_from_replicas) and cmd in READ_COMMANDS
+        return self.nodes_manager.get_node_from_slot(slot, read_from_replicas=use_replica), slot
+
+    # ---- 单节点执行与路由 ----
+
+    async def _execute_on_node(self, node, args, options, asking=False):
+        r = self._node_redis(node)
+        conn = await r.connection_pool.get_connection(args[0])
+        discard = False
+        try:
+            if asking:
+                await conn.send_command('ASKING')
+            raw_fut = conn.queue_command(*args)
+            res = await r.parse_response(conn, args[0], raw_fut, **options)
+        except rexc.ResponseError:
+            raise
+        except BaseException:
+            discard = True
+            raise
+        finally:
+            if discard or not conn.is_connected:
+                r.connection_pool.discard(conn)
+            else:
+                r.connection_pool.release(conn)
+        return res
+
+    async def execute_command(self, *args, **options):
+        if not args:
+            raise ValueError('execute_command requires at least one argument')
+        if not self._initialized:
+            await self.initialize()
+        opts = dict(options)
+        keys = extract_keys(args, opts)
+        slot = self._slot_for_keys(keys)
+        cmd = _command_head(args)
+        read_cmd = cmd in READ_COMMANDS
+        asking_node = None
+        last_error = None
+        use_replica = False
+        attempts = self.cluster_error_retry_attempts
+        if attempts < 1:
+            attempts = 5
+        for attempt in range(attempts):
+            node = None
+            try:
+                if asking_node is not None:
+                    node = asking_node
+                    asking_node = None
+                    return await self._execute_on_node(node, args, opts, asking=True)
+                if slot is None:
+                    node = self.nodes_manager.default_node
+                    if node is None:
+                        if not await self._refresh_topology():
+                            raise RedisClusterException('No cluster node available')
+                        node = self.nodes_manager.default_node
+                        if node is None:
+                            raise RedisClusterException('No cluster node available')
+                else:
+                    use_replica = self.read_from_replicas and read_cmd
+                    node = self.nodes_manager.get_node_from_slot(
+                        slot, read_from_replicas=use_replica
+                    )
+                try:
+                    return await self._execute_on_node(node, args, opts)
+                except (ConnectionError, TimeoutError):
+                    if (
+                        slot is not None
+                        and use_replica
+                        and node.server_type == 'replica'
+                    ):
+                        master = self.nodes_manager.get_master_from_slot(slot)
+                        if master.name != node.name:
+                            try:
+                                return await self._execute_on_node(master, args, opts)
+                            except (ConnectionError, TimeoutError):
+                                pass
+                    raise
+            except MovedError as e:
+                last_error = e
+                s, host, port = _parse_moved_target(
+                    e, node.host if node is not None else '127.0.0.1'
+                )
+                if s is not None:
+                    target_slot = slot if slot is not None else s
+                    self.nodes_manager.update_slot(target_slot, host, port)
+                    await self._count_reinit(False)
+                    continue
+                raise
+            except AskError as e:
+                last_error = e
+                s, host, port = _parse_moved_target(
+                    e, node.host if node is not None else '127.0.0.1'
+                )
+                asking_node = self.nodes_manager._get_or_create_node(host, port, 'master')
+                continue
+            except SlotNotCoveredError as e:
+                last_error = e
+                await self._refresh_topology()
+                continue
+            except (ClusterDownError, TryAgainError) as e:
+                last_error = e
+                await self._count_reinit(True)
+                await asyncio.sleep(0.01)
+                continue
+            except (ConnectionError, TimeoutError) as e:
+                last_error = e
+                await self._count_reinit(True)
+                continue
+        if last_error is not None:
+            raise last_error
+        raise RedisClusterException('Cluster command failed after retries')
+
+    # ---- 多 key 拆分 ----
+
+    def _split_keys_by_slot(self, keys):
+        groups = {}
+        order = []
+        for idx in range(len(keys)):
+            k = keys[idx]
+            slot = key_slot(k)
+            if slot not in groups:
+                groups[slot] = []
+                order.append(slot)
+            groups[slot].append((idx, k))
+        return order, groups
+
+    async def mget(self, keys, *args):
+        if not args and isinstance(keys, (list, tuple)):
+            keys_list = list(keys)
+        else:
+            keys_list = [keys] + list(args)
+        if not keys_list:
+            return []
+        slots = [key_slot(k) for k in keys_list]
+        if all(s == slots[0] for s in slots):
+            return await self.execute_command('MGET', *keys_list)
+        out = [None] * len(keys_list)
+        order, groups = self._split_keys_by_slot(keys_list)
+        for slot in order:
+            items = groups[slot]
+            ks = [k for idx, k in items]
+            vals = await self.execute_command('MGET', *ks)
+            for pos in range(len(items)):
+                out[items[pos][0]] = vals[pos]
+        return out
+
+    async def _multi_key_sum(self, cmd, names):
+        if not names:
+            return 0
+        slots = [key_slot(k) for k in names]
+        if all(s == slots[0] for s in slots):
+            return await self.execute_command(cmd, *names)
+        total = 0
+        order, groups = self._split_keys_by_slot(names)
+        for slot in order:
+            ks = [k for idx, k in groups[slot]]
+            res = await self.execute_command(cmd, *ks)
+            if isinstance(res, int):
+                total += res
+            elif isinstance(res, (list, tuple)):
+                for v in res:
+                    if isinstance(v, int):
+                        total += v
+                    elif v:
+                        total += 1
+            elif res:
+                total += 1
+        return total
+
+    async def delete(self, *names):
+        return await self._multi_key_sum('DEL', names)
+
+    async def unlink(self, *names):
+        return await self._multi_key_sum('UNLINK', names)
+
+    async def touch(self, *names):
+        return await self._multi_key_sum('TOUCH', names)
+
+    async def exists(self, *names):
+        return await self._multi_key_sum('EXISTS', names)
+
+    async def mset_nonatomic(self, mapping=None, **kwargs):
+        data = {}
+        if mapping is not None:
+            data.update(mapping)
+        data.update(kwargs)
+        if not data:
+            return True
+        groups = {}
+        order = []
+        for k in data:
+            slot = key_slot(k)
+            if slot not in groups:
+                groups[slot] = []
+                order.append(slot)
+            groups[slot].extend([k, data[k]])
+        for slot in order:
+            await self.execute_command('MSET', *groups[slot])
+        return True
+
+    mset = mset_nonatomic
+
+    async def msetnx(self, mapping=None, **kwargs):
+        data = {}
+        if mapping is not None:
+            data.update(mapping)
+        data.update(kwargs)
+        pieces = []
+        for k in data:
+            pieces.extend([k, data[k]])
+        return await self.execute_command('MSETNX', *pieces)
+
+    # ---- 模块命名空间 ----
+
+    def json(self, encoder=None, decoder=None):
+        from json import JSONDecoder, JSONEncoder
+        from redis.commands.json import AsyncJSON
+
+        if encoder is None:
+            encoder = JSONEncoder()
+        if decoder is None:
+            decoder = JSONDecoder()
+        return AsyncJSON(self, encoder=encoder, decoder=decoder)
+
+    def ft(self, index_name='idx'):
+        from redis.commands.search import AsyncSearch
+
+        return AsyncSearch(self, index_name=index_name)
+
+    def ts(self):
+        from redis.commands.timeseries import AsyncTimeSeries
+
+        return AsyncTimeSeries(self)
+
+    def bf(self):
+        from redis.commands.bf import AsyncBFBloom
+
+        return AsyncBFBloom(self)
+
+    def cf(self):
+        from redis.commands.bf import AsyncCFBloom
+
+        return AsyncCFBloom(self)
+
+    def cms(self):
+        from redis.commands.bf import AsyncCMSBloom
+
+        return AsyncCMSBloom(self)
+
+    def topk(self):
+        from redis.commands.bf import AsyncTOPKBloom
+
+        return AsyncTOPKBloom(self)
+
+    def tdigest(self):
+        from redis.commands.bf import AsyncTDigestBloom
+
+        return AsyncTDigestBloom(self)
+
+    def vset(self):
+        from redis.commands.vectorset import AsyncVectorSet
+
+        return AsyncVectorSet(self)
+
+    # ---- Pipeline / 生命周期 ----
+
+    def pipeline(self, transaction=True, shard_hint=None):
+        return ClusterPipeline(self, transaction=transaction, shard_hint=shard_hint)
+
+    @classmethod
+    def from_url(cls, url, **kwargs):
+        params = parse_url(url)
+        keep = dict(kwargs)
+        host = params.pop('host', keep.pop('host', '127.0.0.1'))
+        port = params.pop('port', keep.pop('port', 6379))
+        params.pop('connection_class', None)
+        params.pop('path', None)
+        params.pop('db', None)
+        merged = keep
+        merged.update(params)
+        startup_nodes = [{'host': host, 'port': port}]
+        return cls(startup_nodes=startup_nodes, **merged)
+
+    async def close(self):
+        await self.nodes_manager.close()
+        self._initialized = False
+
+    async def aclose(self):
+        await self.close()
+
+    async def disconnect(self):
+        await self.close()
+
+
+class ClusterPipeline(RedisCluster):
+    def __init__(self, redis_cluster, transaction=True, shard_hint=None):
+        self.client = redis_cluster
+        self.nodes_manager = redis_cluster.nodes_manager
+        self.connection_kwargs = redis_cluster.connection_kwargs
+        self.response_callbacks = redis_cluster.response_callbacks
+        self._protocol = redis_cluster._protocol
+        self._legacy_responses = redis_cluster._legacy_responses
+        self.read_from_replicas = redis_cluster.read_from_replicas
+        self.transaction = transaction
+        self.shard_hint = shard_hint
+        self.command_stack = []
+        self.watching = False
+        self.explicit_transaction = False
+        self.connection = None
+        self._watching_node = None
+        self._pipeline_slot = None
+        self._initialized = True
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_value, traceback):
+        await self.reset()
+        return False
+
+    def __len__(self):
+        return len(self.command_stack)
+
+    def __bool__(self):
+        return True
+
+    def _release_conn(self, node_r, conn, discard=False):
+        if conn is None:
+            return
+        pool = node_r.connection_pool
+        if discard or not conn.is_connected:
+            pool.discard(conn)
+        else:
+            if conn in pool._in_use:
+                pool.release(conn)
+
+    async def _clear_watch_state(self, release=True):
+        conn = self.connection
+        node = self._watching_node
+        if conn is not None and node is not None and release:
+            node_r = self._node_redis(node)
+            self._release_conn(node_r, conn, not conn.is_connected)
+        self.connection = None
+        self._watching_node = None
+        self._pipeline_slot = None
+        self.watching = False
+
+    async def reset(self):
+        await self._clear_watch_state(True)
+        self.command_stack = []
+        self.explicit_transaction = False
+        self._pipeline_slot = None
+
+    async def close(self):
+        await self.reset()
+
+    async def aclose(self):
+        await self.reset()
+
+    async def discard(self):
+        await self.reset()
+
+    def multi(self):
+        if self.explicit_transaction:
+            raise RedisError('Cannot issue nested calls to MULTI')
+        if self.command_stack:
+            raise RedisError('Commands without an initial WATCH have already been issued')
+        self.explicit_transaction = True
+
+    async def unwatch(self):
+        if not self.watching:
+            return True
+        res = await self.execute_command('UNWATCH')
+        await self._clear_watch_state(True)
+        return res
+
+    def pipeline(self, transaction=True, shard_hint=None):
+        return ClusterPipeline(self.client, transaction=transaction, shard_hint=shard_hint)
+
+    async def _acquire_watch_connection(self, slot, *args, **options):
+        if self.connection is not None:
+            return self.connection
+        if slot is None:
+            node = self.nodes_manager.default_node
+        else:
+            node = self.nodes_manager.get_node_from_slot(slot, read_from_replicas=False)
+        if node is None:
+            raise RedisClusterException('No cluster node available')
+        node_r = self._node_redis(node)
+        conn = await node_r.connection_pool.get_connection(args[0] if args else 'WATCH')
+        self.connection = conn
+        self._watching_node = node
+        return conn
+
+    async def _immediate_execute(self, args, options):
+        cmd = _command_head(args)
+        keys = extract_keys(args, options)
+        slot = self._slot_for_keys(keys)
+        if slot is not None:
+            if self._pipeline_slot is not None and slot != self._pipeline_slot:
+                raise CrossSlotTransactionError(
+                    'Cannot watch or send commands on different slots'
+                )
+            self._pipeline_slot = slot
+        conn = await self._acquire_watch_connection(self._pipeline_slot, *args, **options)
+        node = self._watching_node
+        node_r = self._node_redis(node)
+        try:
+            raw_fut = conn.queue_command(*args)
+            res = await node_r.parse_response(conn, args[0], raw_fut, **options)
+        except BaseException:
+            was_watching = self.watching
+            self.connection = None
+            self._watching_node = None
+            self._release_conn(node_r, conn, True)
+            self.watching = False
+            if was_watching:
+                raise WatchError('A connection error occurred while watching one or more keys')
+            raise
+        if cmd == 'WATCH':
+            self.watching = True
+        elif cmd in UNWATCH_RESET_COMMANDS:
+            self.watching = False
+        return res
+
+    def execute_command(self, *args, **options):
+        if not args:
+            raise ValueError('execute_command requires at least one argument')
+        cmd = _command_head(args)
+        if (self.watching or cmd == 'WATCH') and not self.explicit_transaction:
+            return self._immediate_execute(args, options)
+        self.command_stack.append((args, options))
+        return self
+
+    async def watch(self, *names):
+        if self.explicit_transaction:
+            raise RedisError('Cannot issue a WATCH after a MULTI')
+        if not names:
+            raise ValueError('WATCH requires at least one key')
+        return await self.execute_command('WATCH', *names)
+
+    def _resolve_stack_slot(self):
+        slot = self._pipeline_slot
+        for args, options in self.command_stack:
+            cmd = _command_head(args)
+            if cmd in UNWATCH_RESET_COMMANDS:
+                continue
+            keys = extract_keys(args, options)
+            if keys:
+                cmd_slot = self._slot_for_keys(keys)
+                if slot is not None and cmd_slot != slot:
+                    raise CrossSlotTransactionError(
+                        'Cannot watch or send commands on different slots'
+                    )
+                slot = cmd_slot
+        return slot
+
+    def _build_stack_pipeline(self, node_r):
+        pp = node_r.pipeline(transaction=True)
+        pp.command_stack = list(self.command_stack)
+        return pp
+
+    async def _execute_transaction(self, slot, raise_on_error):
+        watched = self.watching and self.connection is not None and self._watching_node is not None
+        conn = None
+        node = None
+        if watched:
+            node = self._watching_node
+            conn = self.connection
+            node_r = self._node_redis(node)
+        else:
+            if slot is None:
+                node = self.nodes_manager.default_node
+            else:
+                node = self.nodes_manager.get_node_from_slot(slot, read_from_replicas=False)
+            if node is None:
+                raise RedisClusterException('No cluster node available')
+            node_r = self._node_redis(node)
+            conn = await node_r.connection_pool.get_connection()
+        pp = self._build_stack_pipeline(node_r)
+        try:
+            res = await pp._execute_transaction(conn, pp.command_stack, raise_on_error)
+        except Exception:
+            if watched:
+                await self._clear_watch_state(True)
+            else:
+                self._release_conn(node_r, conn, False)
+            raise
+        if watched:
+            await self._clear_watch_state(True)
+        else:
+            self._release_conn(node_r, conn, False)
+        return res
+
+    async def _execute_non_transaction(self, raise_on_error):
+        groups = []
+        by_name = {}
+        for idx in range(len(self.command_stack)):
+            args, options = self.command_stack[idx]
+            node, slot = self.client._select_node(args, options)
+            ent = by_name.get(node.name)
+            if ent is None:
+                ent = {'node': node, 'items': []}
+                by_name[node.name] = ent
+                groups.append(ent)
+            ent['items'].append((idx, args, options))
+        results = [None] * len(self.command_stack)
+        try:
+            for ent in groups:
+                node = ent['node']
+                r = self._node_redis(node)
+                np = r.pipeline(transaction=False)
+                for idx, args, options in ent['items']:
+                    np.execute_command(*args, **options)
+                sub = await np.execute(raise_on_error=raise_on_error)
+                for pos in range(len(ent['items'])):
+                    results[ent['items'][pos][0]] = sub[pos]
+        finally:
+            self.command_stack = []
+            self.watching = False
+            self.explicit_transaction = False
+            self._pipeline_slot = None
+        return results
+
+    async def execute(self, raise_on_error=True):
+        if not self.command_stack and not self.watching:
+            await self.reset()
+            return []
+        if self.watching or self.explicit_transaction or self.transaction:
+            if not self.command_stack:
+                await self.reset()
+                return []
+            slot = self._resolve_stack_slot()
+            had_watch = self.watching
+            last_error = None
+            attempts = max(1, self.client.cluster_error_retry_attempts)
+            for attempt in range(attempts):
+                try:
+                    res = await self._execute_transaction(slot, raise_on_error)
+                    self.command_stack = []
+                    self.explicit_transaction = False
+                    self._pipeline_slot = None
+                    self.watching = False
+                    self.connection = None
+                    self._watching_node = None
+                    return res
+                except WatchError:
+                    await self.reset()
+                    raise
+                except (MovedError, AskError) as e:
+                    last_error = e
+                    if had_watch:
+                        await self.reset()
+                        raise
+                    s, host, port = _parse_moved_target(
+                        e,
+                        self.nodes_manager.default_node.host
+                        if self.nodes_manager.default_node
+                        else '127.0.0.1',
+                    )
+                    await self.client._count_reinit(False)
+                    if s is not None:
+                        self.nodes_manager.update_slot(
+                            slot if slot is not None else s, host, port
+                        )
+                        if not isinstance(e, MovedError):
+                            raise
+                        continue
+                    raise
+                except (ConnectionError, TimeoutError, ClusterDownError, TryAgainError) as e:
+                    last_error = e
+                    if had_watch:
+                        await self.reset()
+                        raise
+                    await self.client._count_reinit(True)
+                    await asyncio.sleep(0.01)
+                    continue
+                except Exception:
+                    await self.reset()
+                    raise
+            if last_error is not None:
+                raise last_error
+            raise RedisClusterException('Cluster transaction failed after retries')
+        return await self._execute_non_transaction(raise_on_error)

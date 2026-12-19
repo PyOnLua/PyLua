@@ -1,0 +1,211 @@
+# 820 — 同步 Cluster 完整化：读从节点、多 key 拆分、事务 WATCH、槽冲突、
+# 连接失败拓扑刷新/故障转移；离线 fake cluster 节点
+import threads
+import redis
+from redis.exceptions import ClusterCrossSlotError, CrossSlotTransactionError, WatchError
+
+
+def _bulk(v):
+    if isinstance(v, str):
+        v = v.encode('utf-8')
+    return b'$' + str(len(v)).encode('ascii') + b'\r\n' + v + b'\r\n'
+
+
+def frame(v):
+    if isinstance(v, list):
+        out = [b'*' + str(len(v)).encode('ascii') + b'\r\n']
+        for item in v:
+            out.append(frame(item))
+        return b''.join(out)
+    if isinstance(v, int):
+        return b':' + str(v).encode('ascii') + b'\r\n'
+    if v is None:
+        return b'$-1\r\n'
+    return _bulk(v)
+
+
+# ---- 1) read_from_replicas：GET 走从节点，SET 走主节点，拓扑记录主/从 ----
+map_r = {'GET ALPHA': _bulk('replica-alpha')}
+ch_r = threads.channel(4)
+t_r = threads.spawn('pyl_redis_fake_srv.serve_auto', args=(map_r, 1), channels=[ch_r])
+port_r = threads.recv(ch_r)
+map_a = {
+    'GET ALPHA': _bulk('master-alpha'),
+    'SET ALPHA V': b'+OK\r\n',
+}
+ranges_a = [(0, 16383, '127.0.0.1', 0, [('127.0.0.1', port_r)])]
+ch_a = threads.channel(4)
+t_a = threads.spawn(
+    'pyl_redis_fake_srv.serve_cluster_slots', args=(ranges_a, map_a), channels=[ch_a]
+)
+port_a = threads.recv(ch_a)
+r = redis.RedisCluster(
+    startup_nodes=[{'host': '127.0.0.1', 'port': port_a}],
+    protocol=2,
+    read_from_replicas=True,
+)
+assert r.get('alpha') == b'replica-alpha'
+assert r.set('alpha', 'v') is True
+assert r.get_node_from_key('alpha', read_from_replicas=True).server_type == 'replica'
+assert r.get_node_from_key('alpha', read_from_replicas=False).name == ('127.0.0.1:%d' % port_a)
+assert len(r.nodes_manager.get_replicas_from_slot(865)) == 1
+r.close()
+recs_a = threads.join(t_a)
+recs_r = threads.join(t_r)
+assert [b'CLUSTER', b'SLOTS'] in recs_a, recs_a
+assert [b'SET', b'alpha', b'v'] in recs_a, recs_a
+assert [b'GET', b'alpha'] not in recs_a, recs_a
+assert [b'GET', b'alpha'] in recs_r, recs_r
+print('820 read replicas ok')
+
+# ---- 2) 多 key 按槽拆分：MGET / DEL / MSET ----
+map_b = {
+    'MGET BETA': frame(['B-beta']),
+    'DEL BETA': b':1\r\n',
+    'MSET BETA 2': b'+OK\r\n',
+}
+ch_b = threads.channel(4)
+t_b = threads.spawn('pyl_redis_fake_srv.serve_auto', args=(map_b, 1), channels=[ch_b])
+port_b = threads.recv(ch_b)
+map_a2 = {
+    'MGET ALPHA': frame(['A-alpha']),
+    'DEL ALPHA': b':1\r\n',
+    'MSET ALPHA 1': b'+OK\r\n',
+}
+ranges_a2 = [
+    (0, 8191, '127.0.0.1', 0),
+    (8192, 16383, '127.0.0.1', port_b),
+]
+ch_a2 = threads.channel(4)
+t_a2 = threads.spawn(
+    'pyl_redis_fake_srv.serve_cluster_slots', args=(ranges_a2, map_a2), channels=[ch_a2]
+)
+port_a2 = threads.recv(ch_a2)
+r2 = redis.RedisCluster(
+    startup_nodes=[{'host': '127.0.0.1', 'port': port_a2}],
+    protocol=2,
+)
+assert r2.mget(['alpha', 'beta']) == [b'A-alpha', b'B-beta']
+assert r2.delete('alpha', 'beta') == 2
+assert r2.mset({'alpha': '1', 'beta': '2'}) is True
+try:
+    r2.execute_command('SINTER', 'alpha', 'beta')
+    raise AssertionError('expected cross-slot error')
+except ClusterCrossSlotError:
+    pass
+r2.close()
+recs_a2 = threads.join(t_a2)
+recs_b = threads.join(t_b)
+assert [b'MGET', b'alpha'] in recs_a2 and [b'MGET', b'beta'] in recs_b, (recs_a2, recs_b)
+assert [b'DEL', b'alpha'] in recs_a2 and [b'DEL', b'beta'] in recs_b
+assert [b'MSET', b'alpha', b'1'] in recs_a2 and [b'MSET', b'beta', b'2'] in recs_b
+print('820 multi-key split ok')
+
+# ---- 3) 事务 Pipeline + WATCH/MULTI/EXEC 与跨槽拒绝 ----
+map_tx = {
+    'WATCH ALPHA': b'+OK\r\n',
+    'MULTI': b'+OK\r\n',
+    'GET ALPHA': b'+QUEUED\r\n',
+    'EXEC': frame(['v1']),
+}
+ch_tx = threads.channel(4)
+t_tx = threads.spawn(
+    'pyl_redis_fake_srv.serve_cluster_slots',
+    args=([(0, 16383, '127.0.0.1', 0)], map_tx),
+    channels=[ch_tx],
+)
+port_tx = threads.recv(ch_tx)
+r3 = redis.RedisCluster(
+    startup_nodes=[{'host': '127.0.0.1', 'port': port_tx}],
+    protocol=2,
+)
+p = r3.pipeline()
+assert p.watch('alpha') is not None
+assert p.watching is True
+p.multi()
+p.get('alpha')
+out = p.execute()
+assert out == [b'v1'], out
+assert p.watching is False and p.explicit_transaction is False
+p2 = r3.pipeline()
+p2.get('alpha')
+p2.get('beta')
+try:
+    p2.execute()
+    raise AssertionError('expected cross-slot transaction error')
+except CrossSlotTransactionError:
+    pass
+p2.reset()
+r3.close()
+recs_tx = threads.join(t_tx)
+assert [b'WATCH', b'alpha'] in recs_tx, recs_tx
+assert [b'MULTI'] in recs_tx and [b'GET', b'alpha'] in recs_tx, recs_tx
+assert [b'EXEC'] in recs_tx, recs_tx
+print('820 transaction watch ok')
+
+# ---- 4) WATCH 后 EXEC 返回 nil → WatchError ----
+map_w = {
+    'WATCH ALPHA': b'+OK\r\n',
+    'MULTI': b'+OK\r\n',
+    'GET ALPHA': b'+QUEUED\r\n',
+    'EXEC': b'*-1\r\n',
+}
+ch_w = threads.channel(4)
+t_w = threads.spawn(
+    'pyl_redis_fake_srv.serve_cluster_slots',
+    args=([(0, 16383, '127.0.0.1', 0)], map_w),
+    channels=[ch_w],
+)
+port_w = threads.recv(ch_w)
+r4 = redis.RedisCluster(
+    startup_nodes=[{'host': '127.0.0.1', 'port': port_w}],
+    protocol=2,
+)
+p = r4.pipeline()
+p.watch('alpha')
+p.multi()
+p.get('alpha')
+try:
+    p.execute()
+    raise AssertionError('expected WatchError')
+except WatchError:
+    pass
+r4.close()
+threads.join(t_w)
+print('820 watch error ok')
+
+# ---- 5) 主节点断连 → 拓扑刷新到备用启动节点并重试成功（故障转移） ----
+map_b2 = {'GET ALPHA': _bulk('B-alpha')}
+ch_b2 = threads.channel(4)
+t_b2 = threads.spawn(
+    'pyl_redis_fake_srv.serve_cluster_slots',
+    args=([(0, 16383, '127.0.0.1', 0)], map_b2),
+    channels=[ch_b2],
+)
+port_b2 = threads.recv(ch_b2)
+map_a3 = {'GET ALPHA': b'__CLOSE__'}
+ch_a3 = threads.channel(4)
+t_a3 = threads.spawn(
+    'pyl_redis_fake_srv.serve_cluster_slots',
+    args=([(0, 16383, '127.0.0.1', 0)], map_a3),
+    channels=[ch_a3],
+)
+port_a3 = threads.recv(ch_a3)
+r5 = redis.RedisCluster(
+    startup_nodes=[
+        {'host': '127.0.0.1', 'port': port_a3},
+        {'host': '127.0.0.1', 'port': port_b2},
+    ],
+    protocol=2,
+    socket_timeout=2.0,
+    socket_connect_timeout=0.25,
+)
+assert r5.get('alpha') == b'B-alpha'
+assert r5.nodes_manager.get_master_from_slot(865).name == ('127.0.0.1:%d' % port_b2)
+r5.close()
+threads.join(t_a3)
+recs_b2 = threads.join(t_b2)
+assert [b'CLUSTER', b'SLOTS'] in recs_b2 and [b'GET', b'alpha'] in recs_b2, recs_b2
+print('820 failover topology refresh ok')
+
+print('820 done')

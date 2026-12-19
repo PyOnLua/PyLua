@@ -151,9 +151,14 @@ class _JSONBase(JSONCommands):
     def pipeline(self, transaction=True, shard_hint=None):
         client = self.client
         if getattr(client, 'nodes_manager', None) is not None:
-            from redis.commands.json import ClusterPipeline
-
-            p = ClusterPipeline(client, transaction=transaction, shard_hint=shard_hint)
+            if self._is_async_client:
+                p = AsyncClusterPipeline(
+                    client, transaction=transaction, shard_hint=shard_hint
+                )
+            else:
+                p = ClusterPipeline(
+                    client, transaction=transaction, shard_hint=shard_hint
+                )
         elif self._is_async_client:
             p = AsyncPipeline(
                 client.connection_pool,
@@ -229,6 +234,7 @@ class AsyncJSON(_JSONBase):
 import redis.pipeline as _sync_pipeline  # noqa: E402
 import redis.asyncio.pipeline as _async_pipeline  # noqa: E402
 import redis.cluster as _cluster  # noqa: E402
+import redis.asyncio.cluster as _async_cluster  # noqa: E402
 
 
 class Pipeline(JSONCommands, _sync_pipeline.Pipeline):
@@ -240,4 +246,8 @@ class AsyncPipeline(JSONCommands, _async_pipeline.Pipeline):
 
 
 class ClusterPipeline(JSONCommands, _cluster.ClusterPipeline):
+    pass
+
+
+class AsyncClusterPipeline(JSONCommands, _async_cluster.ClusterPipeline):
     pass

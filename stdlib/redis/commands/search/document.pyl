@@ -1,0 +1,12 @@
+class Document:
+    def __init__(self, id, payload=None, **fields):
+        self.id = id
+        self.payload = payload
+        for k in fields:
+            setattr(self, k, fields[k])
+
+    def __repr__(self):
+        return 'Document %r' % (self.__dict__,)
+
+    def __getitem__(self, item):
+        return getattr(self, item)

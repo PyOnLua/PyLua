@@ -1,0 +1,244 @@
+# 821 — redis.asyncio Cluster（拓扑/读从节点/流水线/事务 WATCH/故障转移）与 Sentinel
+import asyncio
+import threads
+import redis
+import redis.asyncio as aioredis
+import redis.exceptions as rexc
+
+
+def _bulk(v):
+    if isinstance(v, str):
+        v = v.encode('utf-8')
+    return b'$' + str(len(v)).encode('ascii') + b'\r\n' + v + b'\r\n'
+
+
+def frame(v):
+    if isinstance(v, list):
+        out = [b'*' + str(len(v)).encode('ascii') + b'\r\n']
+        for item in v:
+            out.append(frame(item))
+        return b''.join(out)
+    if isinstance(v, int):
+        return b':' + str(v).encode('ascii') + b'\r\n'
+    if v is None:
+        return b'$-1\r\n'
+    return _bulk(v)
+
+
+def state_flat(fields):
+    out = []
+    for k, v in fields:
+        out.append(k)
+        out.append(v)
+    return out
+
+
+def spawn_auto(map_, max_conns=1):
+    ch = threads.channel(4)
+    t = threads.spawn('pyl_redis_fake_srv.serve_auto', args=(map_, max_conns), channels=[ch])
+    return t, threads.recv(ch)
+
+
+def spawn_slots(ranges, map_, max_conns=1):
+    ch = threads.channel(4)
+    t = threads.spawn(
+        'pyl_redis_fake_srv.serve_cluster_slots',
+        args=(ranges, map_, max_conns),
+        channels=[ch],
+    )
+    return t, threads.recv(ch)
+
+
+# ---- 1) async Cluster：读从节点、多 key 拆分、非事务 Pipeline ----
+map_r = {'GET ALPHA': _bulk('replica-alpha'), 'MGET ALPHA': frame(['replica-alpha'])}
+t_r, port_r = spawn_auto(map_r)
+map_b = {
+    'GET BETA': _bulk('B-beta'),
+    'MGET BETA': frame(['B-beta']),
+    'DEL BETA': b':1\r\n',
+}
+t_b, port_b = spawn_auto(map_b)
+map_a = {'SET ALPHA V': b'+OK\r\n', 'DEL ALPHA': b':1\r\n'}
+ranges = [
+    (0, 8191, '127.0.0.1', 0, [('127.0.0.1', port_r)]),
+    (8192, 16383, '127.0.0.1', port_b),
+]
+t_a, port_a = spawn_slots(ranges, map_a)
+
+
+async def body1():
+    rc = aioredis.RedisCluster(
+        startup_nodes=[{'host': '127.0.0.1', 'port': port_a}],
+        protocol=2,
+        read_from_replicas=True,
+    )
+    await rc.initialize()
+    assert await rc.get('alpha') == b'replica-alpha'
+    assert await rc.set('alpha', 'v') is True
+    assert await rc.get('beta') == b'B-beta'
+    assert await rc.mget(['alpha', 'beta']) == [b'replica-alpha', b'B-beta']
+    assert await rc.delete('alpha', 'beta') == 2
+    p = rc.pipeline(transaction=False)
+    p.get('alpha')
+    p.get('beta')
+    out = await p.execute()
+    assert out == [b'replica-alpha', b'B-beta'], out
+    await rc.aclose()
+
+
+asyncio.run(body1())
+recs_a = threads.join(t_a)
+recs_r = threads.join(t_r)
+recs_b = threads.join(t_b)
+assert [b'CLUSTER', b'SLOTS'] in recs_a and [b'SET', b'alpha', b'v'] in recs_a, recs_a
+assert [b'GET', b'alpha'] not in recs_a, recs_a
+assert [b'GET', b'alpha'] in recs_r and [b'MGET', b'alpha'] in recs_r, recs_r
+assert [b'GET', b'beta'] in recs_b and [b'MGET', b'beta'] in recs_b, recs_b
+print('821 async cluster routing ok')
+
+# ---- 2) async Cluster 事务 Pipeline + WATCH/EXEC 与跨槽拒绝 ----
+map_tx = {
+    'WATCH ALPHA': b'+OK\r\n',
+    'MULTI': b'+OK\r\n',
+    'GET ALPHA': b'+QUEUED\r\n',
+    'EXEC': frame(['v1']),
+}
+t_tx, port_tx = spawn_slots([(0, 16383, '127.0.0.1', 0)], map_tx)
+
+
+async def body2():
+    rc = aioredis.RedisCluster(
+        startup_nodes=[{'host': '127.0.0.1', 'port': port_tx}], protocol=2
+    )
+    await rc.initialize()
+    p = rc.pipeline()
+    await p.watch('alpha')
+    assert p.watching is True
+    p.multi()
+    p.get('alpha')
+    out = await p.execute()
+    assert out == [b'v1'], out
+    assert p.watching is False
+    p2 = rc.pipeline()
+    p2.get('alpha')
+    p2.get('beta')
+    try:
+        await p2.execute()
+        raise AssertionError('expected cross-slot error')
+    except rexc.CrossSlotTransactionError:
+        pass
+    await p2.reset()
+    await rc.aclose()
+
+
+asyncio.run(body2())
+recs_tx = threads.join(t_tx)
+assert [b'WATCH', b'alpha'] in recs_tx and [b'MULTI'] in recs_tx, recs_tx
+assert [b'GET', b'alpha'] in recs_tx and [b'EXEC'] in recs_tx, recs_tx
+print('821 async cluster transaction ok')
+
+# ---- 3) async Cluster 故障转移：连接断开后刷新拓扑到备用节点 ----
+map_b2 = {'GET ALPHA': _bulk('B-alpha')}
+t_b2, port_b2 = spawn_slots([(0, 16383, '127.0.0.1', 0)], map_b2)
+map_a2 = {'GET ALPHA': b'__CLOSE__'}
+t_a2, port_a2 = spawn_slots([(0, 16383, '127.0.0.1', 0)], map_a2)
+
+
+async def body3():
+    rc = aioredis.RedisCluster(
+        startup_nodes=[
+            {'host': '127.0.0.1', 'port': port_a2},
+            {'host': '127.0.0.1', 'port': port_b2},
+        ],
+        protocol=2,
+        socket_timeout=2.0,
+        socket_connect_timeout=0.25,
+    )
+    await rc.initialize()
+    assert await rc.get('alpha') == b'B-alpha'
+    await rc.aclose()
+
+
+asyncio.run(body3())
+threads.join(t_a2)
+recs_b2 = threads.join(t_b2)
+assert [b'CLUSTER', b'SLOTS'] in recs_b2 and [b'GET', b'alpha'] in recs_b2, recs_b2
+print('821 async cluster failover ok')
+
+# ---- 4) async Sentinel：主从发现、master_for/replica_for、只读错误重连 ----
+master_map = {
+    'GET FOO': _bulk('bar'),
+    'SET FOO BAR': b'+OK\r\n',
+    'SET RO V': b"-READONLY You can't write against a read only replica.\r\n",
+    'PING': b'+PONG\r\n',
+}
+t_m, port_m = spawn_auto(master_map)
+replica_map = {'GET FOO': _bulk('replica-bar'), 'PING': b'+PONG\r\n'}
+t_r2, port_r2 = spawn_auto(replica_map)
+master_state = state_flat([
+    ('name', 'mymaster'),
+    ('ip', '127.0.0.1'),
+    ('port', port_m),
+    ('flags', 'master'),
+    ('num-other-sentinels', 0),
+    ('num-slaves', 1),
+    ('quorum', 1),
+])
+slave_alive = state_flat([
+    ('name', '127.0.0.1:%d' % port_r2),
+    ('ip', '127.0.0.1'),
+    ('port', port_r2),
+    ('flags', 'slave'),
+])
+slave_down = state_flat([
+    ('name', '127.0.0.1:1'),
+    ('ip', '127.0.0.1'),
+    ('port', 1),
+    ('flags', 'slave,s_down'),
+])
+sentinel_map = {
+    'SENTINEL MASTERS': frame([master_state]),
+    'SENTINEL SLAVES MYMASTER': frame([slave_alive, slave_down]),
+    'SENTINEL GET-MASTER-ADDR-BY-NAME MYMASTER': frame(['127.0.0.1', port_m]),
+}
+t_s, port_s = spawn_auto(sentinel_map)
+
+
+async def body4():
+    sent = aioredis.Sentinel(
+        [('127.0.0.1', port_s)],
+        sentinel_kwargs={'protocol': 2, 'socket_timeout': 2.0},
+        protocol=2,
+        socket_timeout=2.0,
+    )
+    master = sent.master_for('mymaster', protocol=2)
+    replica = sent.replica_for('mymaster', protocol=2)
+    assert await master.get('foo') == b'bar'
+    assert await master.set('foo', 'bar') is True
+    assert await replica.get('foo') == b'replica-bar'
+    masters = await sent.sentinels[0].sentinel_masters()
+    assert masters['mymaster']['port'] == port_m
+    slaves = await sent.discover_slaves('mymaster')
+    assert slaves == [('127.0.0.1', port_r2)], slaves
+    addr = await sent.sentinel_get_master_addr_by_name('mymaster', return_responses=True)
+    assert addr == [(b'127.0.0.1', port_m)], addr
+    try:
+        await master.set('ro', 'v')
+        raise AssertionError('expected ConnectionError on READONLY')
+    except rexc.ConnectionError as e:
+        assert 'previous master is now a slave' in str(e), str(e)
+    await master.aclose()
+    await replica.aclose()
+    await sent.aclose()
+
+
+asyncio.run(body4())
+recs_m = threads.join(t_m)
+recs_r2 = threads.join(t_r2)
+recs_s = threads.join(t_s)
+assert [b'GET', b'foo'] in recs_m and [b'SET', b'foo', b'bar'] in recs_m, recs_m
+assert [b'GET', b'foo'] in recs_r2, recs_r2
+assert [b'SENTINEL', b'MASTERS'] in recs_s, recs_s
+print('821 async sentinel ok')
+
+print('821 done')

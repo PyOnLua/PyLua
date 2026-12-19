@@ -1,0 +1,247 @@
+# 822 — 模块命令纯脚本：RedisBloom (BF/CF/CMS/TOPK/TDIGEST)、RedisTimeSeries、VectorSet
+import asyncio
+import threads
+import redis
+import redis.asyncio as aioredis
+from redis.commands.search.suggestion import Suggestion
+
+
+def _bulk(v):
+    if isinstance(v, str):
+        v = v.encode('utf-8')
+    return b'$' + str(len(v)).encode('ascii') + b'\r\n' + v + b'\r\n'
+
+
+def frame(v):
+    if isinstance(v, list):
+        out = [b'*' + str(len(v)).encode('ascii') + b'\r\n']
+        for item in v:
+            out.append(frame(item))
+        return b''.join(out)
+    if isinstance(v, int):
+        return b':' + str(v).encode('ascii') + b'\r\n'
+    if v is None:
+        return b'$-1\r\n'
+    return _bulk(v)
+
+
+def run(plan, fn):
+    ch = threads.channel(4)
+    t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan,), channels=[ch])
+    port = threads.recv(ch)
+    try:
+        res = fn(port)
+    finally:
+        recs = threads.join(t)
+    return res, recs
+
+
+bf_info = frame([
+    'Capacity', 100,
+    'Size', 240,
+    'Number of filters', 1,
+    'Number of items inserted', 1,
+    'Expansion rate', 2,
+])
+cf_info = frame([
+    'Size', 1,
+    'Number of buckets', 1,
+    'Number of filters', 1,
+    'Number of items inserted', 1,
+    'Number of items deleted', 0,
+    'Bucket size', 2,
+    'Expansion rate', 1,
+    'Max iterations', 20,
+])
+cms_info = frame(['width', 10, 'depth', 5, 'count', 0])
+topk_info = frame(['k', 3, 'width', 100, 'depth', 5, 'decay', '0.9'])
+td_info = frame([
+    'Compression', 100,
+    'Capacity', 610,
+    'Merged nodes', 1,
+    'Unmerged nodes', 0,
+    'Merged weight', '3',
+    'Unmerged weight', '0',
+    'Total compressions', 0,
+    'Memory usage', 100,
+])
+
+bf_plan = [
+    {'reply': b'+OK\r\n'},                       # BF.RESERVE
+    {'reply': b':1\r\n'},                        # BF.ADD
+    {'reply': frame([1, 0])},                    # BF.MADD
+    {'reply': b':1\r\n'},                        # BF.EXISTS
+    {'reply': b':1\r\n'},                        # BF.CARD
+    {'reply': bf_info},                          # BF.INFO
+    {'reply': b'+OK\r\n'},                       # CF.RESERVE
+    {'reply': b':1\r\n'},                        # CF.ADD
+    {'reply': cf_info},                          # CF.INFO
+    {'reply': b'+OK\r\n'},                       # CMS.INITBYDIM
+    {'reply': frame([2, 3])},                    # CMS.INCRBY
+    {'reply': frame([2])},                       # CMS.QUERY
+    {'reply': cms_info},                         # CMS.INFO
+    {'reply': b'+OK\r\n'},                       # TOPK.RESERVE
+    {'reply': frame(['a', 'b'])},                # TOPK.ADD
+    {'reply': topk_info},                        # TOPK.INFO
+    {'reply': b'+OK\r\n'},                       # TDIGEST.CREATE
+    {'reply': b':3\r\n'},                        # TDIGEST.ADD
+    {'reply': frame(['1.5'])},                   # TDIGEST.QUANTILE
+    {'reply': _bulk('1')},                       # TDIGEST.MIN
+    {'reply': td_info},                          # TDIGEST.INFO
+]
+
+
+def bf_body(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2, decode_responses=True)
+    bf = r.bf()
+    assert bf.create('bf', 0.01, 100) is True
+    assert bf.add('bf', 'item') == 1
+    assert bf.madd('bf', 'a', 'b') == [1, 0]
+    assert bf.exists('bf', 'item') == 1
+    assert bf.card('bf') == 1
+    info = bf.info('bf')
+    assert info.capacity == 100 and info.size == 240 and info.filterNum == 1, info
+    assert info.insertedNum == 1 and info.expansionRate == 2
+    cf = r.cf()
+    assert cf.create('cf', 100) is True
+    assert cf.add('cf', 'x') == 1
+    cinfo = cf.info('cf')
+    assert cinfo.size == 1 and cinfo.bucketNum == 1, cinfo
+    cms = r.cms()
+    assert cms.initbydim('cms', 10, 5) is True
+    assert cms.incrby('cms', ['a', 'b'], [2, 3]) == [2, 3]
+    assert cms.query('cms', 'a') == [2]
+    minfo = cms.info('cms')
+    assert minfo.width == 10 and minfo.depth == 5, minfo
+    topk = r.topk()
+    assert topk.reserve('topk', 3, 100, 5, 0.9) is True
+    assert topk.add('topk', 'a', 'b') == ['a', 'b']
+    tinfo = topk.info('topk')
+    assert tinfo.k == 3 and tinfo.width == 100, tinfo
+    td = r.tdigest()
+    assert td.create('td', 100) is True
+    assert td.add('td', [1, 2, 3]) == 3
+    assert td.quantile('td', 0.5) == [1.5]
+    assert td.min('td') == 1.0
+    dinfo = td.info('td')
+    assert dinfo.compression == 100 and dinfo.merged_nodes == 1, dinfo
+    r.close()
+
+
+bf_res, bf_recs = run(bf_plan, bf_body)
+assert bf_recs[0] == [b'BF.RESERVE', b'bf', b'0.01', b'100'], bf_recs[0]
+assert bf_recs[1] == [b'BF.ADD', b'bf', b'item'], bf_recs[1]
+assert bf_recs[4] == [b'BF.CARD', b'bf'], bf_recs[4]
+assert bf_recs[13] == [b'TOPK.RESERVE', b'topk', b'3', b'100', b'5', b'0.9'], bf_recs[13]
+print('822 bloom ok')
+
+ts_plan = [
+    {'reply': b'+OK\r\n'},                                  # TS.CREATE
+    {'reply': b':1000\r\n'},                                # TS.ADD
+    {'reply': b':2000\r\n'},                                # TS.ADD
+    {'reply': frame([[1000, '1.5'], [2000, '2.5']])},       # TS.RANGE
+    {'reply': frame([1000, '1.5'])},                        # TS.GET
+    {'reply': frame([['ts', [['sensor', '1']], [2000, '2.5']]])},  # TS.MGET
+    {'reply': frame([['ts', [['sensor', '1']], [[1000, '1.5'], [2000, '2.5']]]])},  # TS.MRANGE
+    {'reply': frame([
+        'totalSamples', 2, 'memoryUsage', 100,
+        'firstTimestamp', 1000, 'lastTimestamp', 2000,
+        'retentionTime', 1000, 'chunkCount', 1,
+        'rules', [], 'labels', [['sensor', '1']],
+        'chunkSize', 16, 'duplicatePolicy', 'last',
+    ])},                                                     # TS.INFO
+    {'reply': frame(['ts'])},                                # TS.QUERYINDEX
+    {'reply': frame(['sensor'])},                            # TS.QUERYLABELS
+    {'reply': b':2\r\n'},                                    # TS.DEL
+]
+
+
+def ts_body(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2, decode_responses=True)
+    ts = r.ts()
+    assert ts.create('ts', retention_msecs=1000, labels={'sensor': '1'}) is True
+    assert ts.add('ts', 1000, 1.5) == 1000
+    assert ts.add('ts', 2000, 2.5) == 2000
+    rng = ts.range('ts', 0, 3000)
+    assert rng == [(1000, 1.5), (2000, 2.5)], rng
+    assert ts.get('ts') == (1000, 1.5)
+    assert ts.mget(['sensor=1']) == [{'ts': [{'sensor': '1'}, 2000, 2.5]}]
+    mr = ts.mrange(0, 3000, ['sensor=1'])
+    assert mr == [{'ts': [{'sensor': '1'}, [(1000, 1.5), (2000, 2.5)]]}], mr
+    info = ts.info('ts')
+    assert info.total_samples == 2 and info.retention_msecs == 1000, info
+    assert info.labels == {'sensor': '1'}, info.labels
+    assert ts.queryindex(['sensor=1']) == ['ts']
+    assert ts.querylabels('sensor') == {'sensor'}
+    assert ts.delete('ts', 0, 3000) == 2
+    r.close()
+
+
+ts_res, ts_recs = run(ts_plan, ts_body)
+assert ts_recs[0][:3] == [b'TS.CREATE', b'ts', b'RETENTION'], ts_recs[0]
+assert b'LABELS' in ts_recs[0] and ts_recs[0][-2:] == [b'sensor', b'1'], ts_recs[0]
+assert ts_recs[1] == [b'TS.ADD', b'ts', b'1000', b'1.5'], ts_recs[1]
+print('822 timeseries ok')
+
+vs_plan = [
+    {'reply': b':1\r\n'},                      # VADD
+    {'reply': frame(['e1', '0.9', 'e2', '0.8'])},  # VSIM WITHSCORES
+    {'reply': frame(['1', '2', '3'])},         # VEMB
+    {'reply': frame([['e1', 'e2']])},          # VLINKS
+    {'reply': frame(['vset', '1', 'quant', 'q8'])},  # VINFO
+    {'reply': _bulk('{"a": 1}')},              # VGETATTR
+    {'reply': b':1\r\n'},                      # VSETATTR
+    {'reply': frame(['a', 'b'])},              # VRANDMEMBER
+    {'reply': b':2\r\n'},                      # VREM
+]
+
+
+def vs_body(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2, decode_responses=True)
+    vs = r.vset()
+    assert vs.vadd('v', [1.0, 2.0, 3.0], 'elem') == 1
+    sim = vs.vsim('v', 'elem', with_scores=True, count=2)
+    assert sim == {'e1': 0.9, 'e2': 0.8}, sim
+    assert vs.vemb('v', 'elem') == [1, 2, 3]
+    assert vs.vlinks('v', 'elem') == [['e1', 'e2']]
+    assert vs.vinfo('v') == {'vset': '1', 'quant': 'q8'}
+    assert vs.vgetattr('v', 'elem') == {'a': 1}
+    assert vs.vsetattr('v', 'elem', {'a': 2}) == 1
+    assert vs.vrandmember('v', 2) == ['a', 'b']
+    assert vs.vrem('v', 'elem') == 2
+    r.close()
+
+
+vs_res, vs_recs = run(vs_plan, vs_body)
+assert vs_recs[0][:3] == [b'VADD', b'v', b'VALUES'], vs_recs[0]
+assert vs_recs[1][:4] == [b'VSIM', b'v', b'ELE', b'elem'], vs_recs[1]
+assert b'WITHSCORES' in vs_recs[1], vs_recs[1]
+print('822 vectorset ok')
+
+# ---- async 模块命名空间冒烟 ----
+async_plan = [
+    {'reply': b':1\r\n'},                     # BF.ADD
+    {'reply': frame([1000, '1.5'])},          # TS.GET
+    {'reply': b':3\r\n'},                     # VDIM
+]
+
+
+async def async_body(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port, protocol=2, decode_responses=True)
+    assert await r.bf().add('k', 'x') == 1
+    assert await r.ts().get('ts') == (1000, 1.5)
+    assert await r.vset().vdim('v') == 3
+    await r.aclose()
+
+
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(async_plan,), channels=[ch])
+port = threads.recv(ch)
+try:
+    asyncio.run(async_body(port))
+finally:
+    async_recs = threads.join(t)
+assert async_recs[0] == [b'BF.ADD', b'k', b'x'], async_recs[0]
+print('822 async modules ok')
+
+print('822 done')

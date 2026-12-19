@@ -1,0 +1,79 @@
+from redis.commands.search.aggregation import Asc, Desc, Reducer, SortDirection
+
+
+class FieldOnlyReducer(Reducer):
+    def __init__(self, field):
+        Reducer.__init__(self, field)
+        self._field = field
+
+
+class count(Reducer):
+    NAME = 'COUNT'
+
+    def __init__(self):
+        Reducer.__init__(self)
+
+
+class sum(FieldOnlyReducer):
+    NAME = 'SUM'
+
+
+class min(FieldOnlyReducer):
+    NAME = 'MIN'
+
+
+class max(FieldOnlyReducer):
+    NAME = 'MAX'
+
+
+class avg(FieldOnlyReducer):
+    NAME = 'AVG'
+
+
+class tolist(FieldOnlyReducer):
+    NAME = 'TOLIST'
+
+
+class count_distinct(FieldOnlyReducer):
+    NAME = 'COUNT_DISTINCT'
+
+
+class count_distinctish(FieldOnlyReducer):
+    NAME = 'COUNT_DISTINCTISH'
+
+
+class quantile(Reducer):
+    NAME = 'QUANTILE'
+
+    def __init__(self, field, pct):
+        Reducer.__init__(self, field, str(pct))
+        self._field = field
+
+
+class stddev(FieldOnlyReducer):
+    NAME = 'STDDEV'
+
+
+class first_value(Reducer):
+    NAME = 'FIRST_VALUE'
+
+    def __init__(self, field, *byfields):
+        fieldstrs = []
+        if (len(byfields) == 1 and isinstance(byfields[0], type)
+                and issubclass(byfields[0], SortDirection)):
+            byfields = [byfields[0](field)]
+        for f in byfields:
+            fieldstrs += [f.field, f.DIRSTRING]
+        args = [field]
+        if fieldstrs:
+            args += ['BY'] + fieldstrs
+        Reducer.__init__(self, *args)
+        self._field = field
+
+
+class random_sample(Reducer):
+    NAME = 'RANDOM_SAMPLE'
+
+    def __init__(self, field, size):
+        Reducer.__init__(self, field, str(size))
+        self._field = field

@@ -179,6 +179,8 @@ def _auto_loop(srv, reply_map, max_conns=1, default_reply=b'+OK\r\n'):
                     rep = reply_map.get(first)
                 if rep is None:
                     rep = default_reply
+                if rep == b'__CLOSE__':
+                    break
                 if rep:
                     try:
                         conn.sendall(rep)
@@ -223,7 +225,7 @@ def _resp_array_obj(v):
 
 
 def serve_cluster_slots(ch, ranges, reply_map, max_conns=1, default_reply=b'+OK\r\n'):
-    'Cluster 节点服务端：ranges=[(start,end,host,port)]，port=0 表示本服务端端口；自动应答 CLUSTER SLOTS'
+    'Cluster 节点服务端：ranges=[(start,end,host,port[,replicas])]，port=0 表示本服务端端口；replicas=[(host,port),...]'
     srv, port = socket.listen(0, '127.0.0.1')
     threads.send(ch, port)
     entries = []
@@ -231,7 +233,14 @@ def serve_cluster_slots(ch, ranges, reply_map, max_conns=1, default_reply=b'+OK\
         start, end, host, p = item[0], item[1], item[2], item[3]
         if p == 0:
             p = port
-        entries.append([start, end, [host, p, 'node']])
+        entry = [start, end, [host, p, 'node']]
+        if len(item) >= 5 and item[4]:
+            for rep in item[4]:
+                rhost, rport = rep[0], rep[1]
+                if rport == 0:
+                    rport = port
+                entry.append([rhost, rport, 'node'])
+        entries.append(entry)
     rm = dict(reply_map)
     rm['CLUSTER SLOTS'] = _resp_array_obj(entries)
     try:

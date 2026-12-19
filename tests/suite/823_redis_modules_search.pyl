@@ -1,0 +1,129 @@
+# 823 — RediSearch 纯脚本：字段/索引定义、Query、Result、AggregateRequest、回调与异步冒烟
+import asyncio
+import threads
+import redis
+import redis.asyncio as aioredis
+from redis.commands.search import (
+    Query,
+    AggregateRequest,
+    TextField,
+    NumericField,
+    TagField,
+    IndexDefinition,
+    Suggestion,
+    reducers,
+)
+
+
+def _bulk(v):
+    if isinstance(v, str):
+        v = v.encode('utf-8')
+    return b'$' + str(len(v)).encode('ascii') + b'\r\n' + v + b'\r\n'
+
+
+def frame(v):
+    if isinstance(v, list):
+        out = [b'*' + str(len(v)).encode('ascii') + b'\r\n']
+        for item in v:
+            out.append(frame(item))
+        return b''.join(out)
+    if isinstance(v, int):
+        return b':' + str(v).encode('ascii') + b'\r\n'
+    if v is None:
+        return b'$-1\r\n'
+    return _bulk(v)
+
+
+plan = [
+    {'reply': b'+OK\r\n'},                                      # FT.CREATE
+    {'reply': b'+OK\r\n'},                                      # FT.ADD
+    {'reply': frame([1, 'doc1', ['title', 'hello', 'num', '5']])},  # FT.SEARCH
+    {'reply': frame(['index_name', 'idx', 'num_docs', 1])},     # FT.INFO
+    {'reply': frame([1, ['tag', 'red', 'total', '2', 'double', '10']])},  # FT.AGGREGATE
+    {'reply': b'+OK\r\n'},                                      # FT.ALIASADD
+    {'reply': frame(['alias'])},                                # FT.ALIASLIST
+    {'reply': frame([['MAXEXPANSIONS', '200']])},               # FT.CONFIG GET
+    {'reply': b':1\r\n'},                                       # FT.SUGADD
+    {'reply': frame(['hello'])},                                # FT.SUGGET
+    {'reply': b'+OK\r\n'},                                      # FT.DROPINDEX
+]
+
+
+def body(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2, decode_responses=True)
+    ft = r.ft('idx')
+    assert ft.create_index(
+        [
+            TextField('title'),
+            TextField('body'),
+            NumericField('num', sortable=True),
+            TagField('tag', separator=','),
+        ],
+        definition=IndexDefinition(prefix=['doc:']),
+    ) == 'OK'
+    assert ft.add_document('doc1', title='hello', body='world', num=5, tag='red') == 'OK'
+    q = Query('hello').return_fields('title', 'num').paging(0, 10)
+    res = ft.search(q)
+    assert res.total == 1 and len(res.docs) == 1, res
+    assert res.docs[0].id == 'doc1', res.docs[0]
+    assert res.docs[0].title == 'hello' and res.docs[0].num == '5', res.docs[0]
+    info = ft.info()
+    assert info['index_name'] == 'idx' and info['num_docs'] == 1, info
+    req = (
+        AggregateRequest('*')
+        .group_by('@tag', reducers.count().alias('total'))
+        .apply(double='@num * 2')
+        .limit(0, 10)
+    )
+    agg = ft.aggregate(req)
+    assert agg.rows == [['tag', 'red', 'total', '2', 'double', '10']], agg.rows
+    assert ft.aliasadd('alias') == 'OK'
+    assert ft.aliaslist() == {'alias'}
+    assert ft.config_get('MAXEXPANSIONS') == {'MAXEXPANSIONS': '200'}
+    assert ft.sugadd('sug', Suggestion('hello', 2.0)) == 1
+    sugs = ft.sugget('sug', 'hel')
+    assert len(sugs) == 1 and sugs[0].string == 'hello', sugs
+    assert ft.dropindex(delete_documents=True) == 'OK'
+    r.close()
+
+
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan,), channels=[ch])
+port = threads.recv(ch)
+try:
+    body(port)
+finally:
+    recs = threads.join(t)
+assert recs[0][:4] == [b'FT.CREATE', b'idx', b'PREFIX', b'1'], recs[0]
+assert b'SCHEMA' in recs[0] and b'title' in recs[0] and b'TEXT' in recs[0], recs[0]
+assert b'NUMERIC' in recs[0] and b'SORTABLE' in recs[0] and b'TAG' in recs[0], recs[0]
+assert recs[1][:5] == [b'FT.ADD', b'idx', b'doc1', b'1.0', b'FIELDS'], recs[1]
+assert recs[2][:3] == [b'FT.SEARCH', b'idx', b'hello'], recs[2]
+assert b'RETURN' in recs[2] and b'LIMIT' in recs[2], recs[2]
+assert recs[4][:3] == [b'FT.AGGREGATE', b'idx', b'*'], recs[4]
+assert b'GROUPBY' in recs[4] and b'@tag' in recs[4] and b'APPLY' in recs[4], recs[4]
+assert recs[10] == [b'FT.DROPINDEX', b'idx', b'DD'], recs[10]
+print('823 search sync ok')
+
+# ---- 异步 Search 冒烟 ----
+plan_a = [{'reply': frame([0])}]
+
+
+async def body_a(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port, protocol=2, decode_responses=True)
+    res = await r.ft('idx').search('hello')
+    assert res.total == 0 and res.docs == [], res
+    await r.aclose()
+
+
+ch2 = threads.channel(4)
+t2 = threads.spawn('pyl_redis_fake_srv.serve', args=(plan_a,), channels=[ch2])
+port2 = threads.recv(ch2)
+try:
+    asyncio.run(body_a(port2))
+finally:
+    recs2 = threads.join(t2)
+assert recs2[0][:3] == [b'FT.SEARCH', b'idx', b'hello'], recs2[0]
+print('823 search async ok')
+
+print('823 done')

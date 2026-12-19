@@ -1,0 +1,64 @@
+from redis.utils import str_if_bytes
+from redis.commands.search.document import Document
+from redis.commands.search.dialect import DEFAULT_DIALECT
+
+
+def _to_string(v, encoding='utf8'):
+    if isinstance(v, (bytes, bytearray)):
+        return bytes(v).decode(encoding or 'utf-8', 'replace')
+    return v
+
+
+def _make_document(doc_id, fields, score, with_scores, payload, has_payload):
+    doc = Document(doc_id, **fields)
+    if with_scores:
+        doc.score = score
+    if has_payload:
+        doc.payload = payload
+    return doc
+
+
+class Result:
+    def __init__(self, res, hascontent, duration=0, has_payload=False,
+                 with_scores=False, field_encodings=None, warnings=None):
+        self.total = res[0]
+        self.duration = duration
+        self.docs = []
+        self.warnings = warnings or []
+        step = 1
+        if hascontent:
+            step += 1
+        if has_payload:
+            step += 1
+        if with_scores:
+            step += 1
+        offset = 2 if with_scores else 1
+        for i in range(1, len(res), step):
+            id = _to_string(res[i])
+            payload = _to_string(res[i + offset]) if has_payload else None
+            fields_offset = offset + 1 if has_payload else offset
+            score = float(res[i + 1]) if with_scores else None
+            fields = {}
+            if hascontent and res[i + fields_offset] is not None:
+                raw_fields = res[i + fields_offset]
+                keys = list(raw_fields[::2])
+                values = raw_fields[1::2]
+                for j in range(len(keys)):
+                    key = _to_string(keys[j])
+                    value = values[j]
+                    if field_encodings is None or key not in field_encodings:
+                        fields[key] = _to_string(value)
+                    else:
+                        enc = field_encodings[key]
+                        fields[key] = value if enc is None else _to_string(value, encoding=enc)
+            if 'id' in fields:
+                del fields['id']
+            if '$' in fields:
+                fields['json'] = fields['$']
+                del fields['$']
+            self.docs.append(
+                _make_document(id, fields, score, with_scores, payload, has_payload)
+            )
+
+    def __repr__(self):
+        return 'Result{%s total, docs: %r}' % (self.total, self.docs)

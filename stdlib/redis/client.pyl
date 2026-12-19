@@ -209,6 +209,46 @@ class Redis(
             decoder = JSONDecoder()
         return JSON(self, encoder=encoder, decoder=decoder)
 
+    def ft(self, index_name='idx'):
+        from redis.commands.search import Search
+
+        return Search(self, index_name=index_name)
+
+    def ts(self):
+        from redis.commands.timeseries import TimeSeries
+
+        return TimeSeries(self)
+
+    def bf(self):
+        from redis.commands.bf import BFBloom
+
+        return BFBloom(self)
+
+    def cf(self):
+        from redis.commands.bf import CFBloom
+
+        return CFBloom(self)
+
+    def cms(self):
+        from redis.commands.bf import CMSBloom
+
+        return CMSBloom(self)
+
+    def topk(self):
+        from redis.commands.bf import TOPKBloom
+
+        return TOPKBloom(self)
+
+    def tdigest(self):
+        from redis.commands.bf import TDigestBloom
+
+        return TDigestBloom(self)
+
+    def vset(self):
+        from redis.commands.vectorset import VectorSet
+
+        return VectorSet(self)
+
     # ---- 构造/生命周期 ----
 
     @classmethod

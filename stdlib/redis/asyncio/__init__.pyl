@@ -23,6 +23,13 @@ from redis.asyncio.pool import ConnectionPool, BlockingConnectionPool
 from redis.asyncio.client import Redis, StrictRedis
 from redis.asyncio.pipeline import Pipeline
 from redis.asyncio.pubsub import PubSub
+from redis.asyncio.cluster import RedisCluster, ClusterNode, ClusterPipeline
+from redis.asyncio.sentinel import (
+    Sentinel,
+    SentinelConnectionPool,
+    SentinelManagedConnection,
+    SentinelManagedSSLConnection,
+)
 
 
 def from_url(url, **kwargs):

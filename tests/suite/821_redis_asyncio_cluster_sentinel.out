@@ -1,0 +1,5 @@
+821 async cluster routing ok
+821 async cluster transaction ok
+821 async cluster failover ok
+821 async sentinel ok
+821 done

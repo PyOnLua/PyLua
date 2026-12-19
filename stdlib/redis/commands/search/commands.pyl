@@ -1,0 +1,450 @@
+# redis.commands.search.commands — RediSearch 命令 mixin 与回调整理
+from redis.client import NEVER_DECODE
+from redis.exceptions import DataError
+from redis.utils import str_if_bytes
+from redis.commands.search.query import Query
+from redis.commands.search.field import Field
+from redis.commands.search.index_definition import IndexDefinition
+from redis.commands.search.result import Result
+from redis.commands.search.aggregation import (
+    AggregateRequest,
+    AggregateResult,
+    Cursor,
+)
+from redis.commands.search.suggestion import SuggestionParser
+
+CREATE_CMD = 'FT.CREATE'
+ALTER_CMD = 'FT.ALTER'
+SEARCH_CMD = 'FT.SEARCH'
+ADD_CMD = 'FT.ADD'
+ADDHASH_CMD = 'FT.ADDHASH'
+DROPINDEX_CMD = 'FT.DROPINDEX'
+EXPLAIN_CMD = 'FT.EXPLAIN'
+EXPLAINCLI_CMD = 'FT.EXPLAINCLI'
+DEL_CMD = 'FT.DEL'
+AGGREGATE_CMD = 'FT.AGGREGATE'
+PROFILE_CMD = 'FT.PROFILE'
+CURSOR_CMD = 'FT.CURSOR'
+SPELLCHECK_CMD = 'FT.SPELLCHECK'
+DICT_ADD_CMD = 'FT.DICTADD'
+DICT_DEL_CMD = 'FT.DICTDEL'
+DICT_DUMP_CMD = 'FT.DICTDUMP'
+MGET_CMD = 'FT.MGET'
+CONFIG_CMD = 'FT.CONFIG'
+TAGVALS_CMD = 'FT.TAGVALS'
+ALIAS_ADD_CMD = 'FT.ALIASADD'
+ALIAS_UPDATE_CMD = 'FT.ALIASUPDATE'
+ALIAS_DEL_CMD = 'FT.ALIASDEL'
+ALIAS_LIST_CMD = 'FT.ALIASLIST'
+INFO_CMD = 'FT.INFO'
+SUGADD_COMMAND = 'FT.SUGADD'
+SUGLEN_COMMAND = 'FT.SUGLEN'
+SUGDEL_COMMAND = 'FT.SUGDEL'
+SUGGET_COMMAND = 'FT.SUGGET'
+SYNUPDATE_CMD = 'FT.SYNUPDATE'
+SYNDUMP_CMD = 'FT.SYNDUMP'
+FUZZY = 'FUZZY'
+WITHSCORES = 'WITHSCORES'
+WITHPAYLOADS = 'WITHPAYLOADS'
+MAXTEXTFIELDS = 'MAXTEXTFIELDS'
+TEMPORARY = 'TEMPORARY'
+NOOFFSETS = 'NOOFFSETS'
+NOHL = 'NOHL'
+NOFIELDS = 'NOFIELDS'
+NOFREQS = 'NOFREQS'
+SKIPINITIALSCAN = 'SKIPINITIALSCAN'
+STOPWORDS = 'STOPWORDS'
+
+
+def _parse_info(res, **kwargs):
+    if isinstance(res, dict):
+        return res
+    items = [str_if_bytes(x) for x in res]
+    out = {}
+    i = 0
+    while i + 1 < len(items):
+        out[items[i]] = items[i + 1]
+        i += 2
+    return out
+
+
+def _parse_search(res, **kwargs):
+    query = kwargs.get('query')
+    if query is None or res is None:
+        return res
+    return Result(
+        res,
+        not query._no_content,
+        duration=kwargs.get('duration', 0),
+        has_payload=query._with_payloads,
+        with_scores=query._with_scores,
+        field_encodings=query._return_fields_decode_as,
+    )
+
+
+def _parse_aggregate(res, **kwargs):
+    query = kwargs.get('query')
+    has_cursor = kwargs.get('has_cursor', False)
+    if query is None or res is None:
+        return res
+    if has_cursor:
+        if isinstance(query, Cursor):
+            query.cid = res[1]
+            cursor = query
+        else:
+            cursor = Cursor(res[1])
+        res = res[0]
+    else:
+        cursor = None
+    if isinstance(query, AggregateRequest) and query._with_schema:
+        schema = res[0]
+        rows = res[2:]
+    else:
+        schema = None
+        rows = res[1:]
+    return AggregateResult(rows, cursor, schema)
+
+
+def _parse_spellcheck(res, **kwargs):
+    corrections = {}
+    if res == 0 or res is None:
+        return corrections
+    for correction in res:
+        if isinstance(correction, int):
+            continue
+        if not isinstance(correction, (list, tuple)) or len(correction) != 3:
+            continue
+        if not correction[2] or not correction[2][0]:
+            continue
+        corrections[str_if_bytes(correction[1])] = [
+            {'score': _item[0], 'suggestion': _item[1]}
+            for _item in correction[2]
+        ]
+    return corrections
+
+
+def _parse_config_get(res, **kwargs):
+    if not res:
+        return {}
+    if isinstance(res, dict):
+        return res
+    out = {}
+    for kvs in res:
+        if isinstance(kvs, (list, tuple)) and len(kvs) >= 2:
+            out[kvs[0]] = kvs[1]
+    return out
+
+
+def _parse_syndump(res, **kwargs):
+    if isinstance(res, dict):
+        return res
+    return {res[i]: res[i + 1] for i in range(0, len(res), 2)}
+
+
+def _parse_aliaslist(res, **kwargs):
+    return set(res) if res else set()
+
+
+def _parse_sugget(res, **kwargs):
+    results = []
+    if not res:
+        return results
+    parser = SuggestionParser(
+        kwargs.get('with_scores', False), kwargs.get('with_payloads', False), res
+    )
+    for s in parser:
+        results.append(s)
+    return results
+
+
+def register_search_callbacks(client):
+    callbacks = {
+        INFO_CMD: _parse_info,
+        SEARCH_CMD: _parse_search,
+        AGGREGATE_CMD: _parse_aggregate,
+        SPELLCHECK_CMD: _parse_spellcheck,
+        CONFIG_CMD: _parse_config_get,
+        SYNDUMP_CMD: _parse_syndump,
+        ALIAS_LIST_CMD: _parse_aliaslist,
+        SUGGET_COMMAND: _parse_sugget,
+    }
+    for k in callbacks:
+        client.set_response_callback(k, callbacks[k])
+
+
+class SearchCommands:
+    def _mk_query_args(self, query, query_params=None):
+        args = [self.index_name]
+        if isinstance(query, str):
+            query = Query(query)
+        if not isinstance(query, Query):
+            raise ValueError('Bad query type')
+        args += query.get_args()
+        args += self.get_params_args(query_params)
+        return args, query
+
+    def get_params_args(self, query_params):
+        if query_params is None:
+            return []
+        args = []
+        if len(query_params) > 0:
+            args.append('PARAMS')
+            args.append(len(query_params) * 2)
+            for k in query_params:
+                args.append(k)
+                args.append(query_params[k])
+        return args
+
+    def create_index(
+        self,
+        fields,
+        no_term_offsets=False,
+        no_field_flags=False,
+        stopwords=None,
+        definition=None,
+        max_text_fields=False,
+        temporary=None,
+        no_highlight=False,
+        no_term_frequencies=False,
+        skip_initial_scan=False,
+    ):
+        args = [CREATE_CMD, self.index_name]
+        if definition is not None:
+            args += definition.args
+        if max_text_fields:
+            args.append(MAXTEXTFIELDS)
+        if temporary is not None and isinstance(temporary, int):
+            args.append(TEMPORARY)
+            args.append(temporary)
+        if no_term_offsets:
+            args.append(NOOFFSETS)
+        if no_highlight:
+            args.append(NOHL)
+        if no_field_flags:
+            args.append(NOFIELDS)
+        if no_term_frequencies:
+            args.append(NOFREQS)
+        if skip_initial_scan:
+            args.append(SKIPINITIALSCAN)
+        if stopwords is not None and isinstance(stopwords, (list, tuple, set)):
+            args += [STOPWORDS, len(stopwords)]
+            if len(stopwords) > 0:
+                args += list(stopwords)
+        args.append('SCHEMA')
+        if isinstance(fields, (list, tuple)):
+            for f in fields:
+                args += f.redis_args()
+        else:
+            args += fields.redis_args()
+        return self.execute_command(*args)
+
+    def alter_schema_add(self, fields):
+        args = [ALTER_CMD, self.index_name, 'SCHEMA', 'ADD']
+        if isinstance(fields, (list, tuple)):
+            for f in fields:
+                args += f.redis_args()
+        else:
+            args += fields.redis_args()
+        return self.execute_command(*args)
+
+    def dropindex(self, delete_documents=False):
+        args = [DROPINDEX_CMD, self.index_name]
+        if delete_documents is True:
+            args.append('DD')
+        return self.execute_command(*args)
+
+    def _add_document(self, doc_id, conn=None, nosave=False, score=1.0, payload=None,
+                      replace=False, partial=False, language=None, no_create=False, **fields):
+        if partial or no_create:
+            replace = True
+        args = [ADD_CMD, self.index_name, doc_id, score]
+        if nosave:
+            args.append('NOSAVE')
+        if payload is not None:
+            args.extend(['PAYLOAD', payload])
+        if replace:
+            args.append('REPLACE')
+            if partial:
+                args.append('PARTIAL')
+            if no_create:
+                args.append('NOCREATE')
+        if language:
+            args.extend(['LANGUAGE', language])
+        args.append('FIELDS')
+        for k in fields:
+            args.extend([k, fields[k]])
+        if conn is not None:
+            return conn.execute_command(*args)
+        return self.execute_command(*args)
+
+    def _add_document_hash(self, doc_id, conn=None, score=1.0, language=None, replace=False):
+        args = [ADDHASH_CMD, self.index_name, doc_id, score]
+        if replace:
+            args.append('REPLACE')
+        if language:
+            args.extend(['LANGUAGE', language])
+        if conn is not None:
+            return conn.execute_command(*args)
+        return self.execute_command(*args)
+
+    def add_document(self, doc_id, nosave=False, score=1.0, payload=None,
+                     replace=False, partial=False, language=None, no_create=False, **fields):
+        return self._add_document(
+            doc_id, conn=None, nosave=nosave, score=score, payload=payload,
+            replace=replace, partial=partial, language=language,
+            no_create=no_create, **fields
+        )
+
+    def add_document_hash(self, doc_id, score=1.0, language=None, replace=False):
+        return self._add_document_hash(
+            doc_id, conn=None, score=score, language=language, replace=replace
+        )
+
+    def delete_document(self, doc_id, conn=None, delete_actual_document=False):
+        args = [DEL_CMD, self.index_name, doc_id]
+        if delete_actual_document:
+            args.append('DD')
+        if conn is not None:
+            return conn.execute_command(*args)
+        return self.execute_command(*args)
+
+    def load_document(self, id, field_encodings=None):
+        fields = self.client.hgetall(id)
+        out = {}
+        for k in fields:
+            key = str_if_bytes(k)
+            enc = None if field_encodings is None else field_encodings.get(key, '__default__')
+            val = fields[k]
+            if enc == '__default__':
+                out[key] = str_if_bytes(val)
+            elif enc is None:
+                out[key] = val
+            else:
+                out[key] = str_if_bytes(val) if isinstance(val, (str, bytes, bytearray)) else val
+        if 'id' in out:
+            del out['id']
+        from redis.commands.search.document import Document
+
+        return Document(id=id, **out)
+
+    def get(self, *ids):
+        return self.execute_command(MGET_CMD, self.index_name, *ids)
+
+    def info(self):
+        return self.execute_command(INFO_CMD, self.index_name)
+
+    def search(self, query, query_params=None):
+        args, query = self._mk_query_args(query, query_params)
+        options = {NEVER_DECODE: True, 'query': query, 'duration': 0}
+        return self.execute_command(SEARCH_CMD, *args, **options)
+
+    def explain(self, query, query_params=None):
+        args, query = self._mk_query_args(query, query_params)
+        return self.execute_command(EXPLAIN_CMD, *args)
+
+    def aggregate(self, query, query_params=None):
+        if isinstance(query, AggregateRequest):
+            has_cursor = bool(query._cursor)
+            cmd = [AGGREGATE_CMD, self.index_name] + query.build_args()
+        elif isinstance(query, Cursor):
+            has_cursor = True
+            cmd = [CURSOR_CMD, 'READ', self.index_name] + query.build_args()
+        else:
+            raise ValueError('Bad query')
+        cmd += self.get_params_args(query_params)
+        return self.execute_command(*cmd, query=query, has_cursor=has_cursor)
+
+    def profile(self, query, limited=False, query_params=None):
+        cmd = [PROFILE_CMD, self.index_name, '']
+        if limited:
+            cmd.append('LIMITED')
+        cmd.append('QUERY')
+        if isinstance(query, AggregateRequest):
+            cmd[2] = 'AGGREGATE'
+            cmd += query.build_args()
+        elif isinstance(query, Query):
+            cmd[2] = 'SEARCH'
+            cmd += query.get_args()
+        else:
+            raise ValueError('Must provide AggregateRequest object or Query object.')
+        cmd += self.get_params_args(query_params)
+        return self.execute_command(*cmd, query=query, duration=0)
+
+    def spellcheck(self, query, distance=None, include=None, exclude=None):
+        cmd = [SPELLCHECK_CMD, self.index_name, query]
+        if distance:
+            cmd += ['DISTANCE', distance]
+        if include:
+            cmd += ['TERMS', 'INCLUDE', include]
+        if exclude:
+            cmd += ['TERMS', 'EXCLUDE', exclude]
+        return self.execute_command(*cmd)
+
+    def dict_add(self, name, *terms):
+        return self.execute_command(DICT_ADD_CMD, name, *terms)
+
+    def dict_del(self, name, *terms):
+        return self.execute_command(DICT_DEL_CMD, name, *terms)
+
+    def dict_dump(self, name):
+        return self.execute_command(DICT_DUMP_CMD, name)
+
+    def config_set(self, option, value):
+        return self.execute_command(CONFIG_CMD, 'SET', option, value)
+
+    def config_get(self, option):
+        return self.execute_command(CONFIG_CMD, 'GET', option)
+
+    def tagvals(self, tagfield):
+        return self.execute_command(TAGVALS_CMD, self.index_name, tagfield)
+
+    def aliasadd(self, alias):
+        return self.execute_command(ALIAS_ADD_CMD, alias, self.index_name)
+
+    def aliasupdate(self, alias):
+        return self.execute_command(ALIAS_UPDATE_CMD, alias, self.index_name)
+
+    def aliasdel(self, alias):
+        return self.execute_command(ALIAS_DEL_CMD, alias)
+
+    def aliaslist(self):
+        return self.execute_command(ALIAS_LIST_CMD, self.index_name)
+
+    def sugadd(self, key, *suggestions, **kwargs):
+        result = True
+        for sug in suggestions:
+            args = [SUGADD_COMMAND, key, sug.string, sug.score]
+            if kwargs.get('increment'):
+                args.append('INCR')
+            if sug.payload:
+                args += ['PAYLOAD', sug.payload]
+            result = self.execute_command(*args)
+        return result
+
+    def suglen(self, key):
+        return self.execute_command(SUGLEN_COMMAND, key)
+
+    def sugdel(self, key, string):
+        return self.execute_command(SUGDEL_COMMAND, key, string)
+
+    def sugget(self, key, prefix, fuzzy=False, num=10, with_scores=False, with_payloads=False):
+        args = [SUGGET_COMMAND, key, prefix, 'MAX', num]
+        if fuzzy:
+            args.append(FUZZY)
+        if with_scores:
+            args.append(WITHSCORES)
+        if with_payloads:
+            args.append(WITHPAYLOADS)
+        return self.execute_command(
+            *args, with_scores=with_scores, with_payloads=with_payloads
+        )
+
+    def synupdate(self, groupid, skipinitial=False, *terms):
+        cmd = [SYNUPDATE_CMD, self.index_name, groupid]
+        if skipinitial:
+            cmd.append('SKIPINITIALSCAN')
+        cmd.extend(terms)
+        return self.execute_command(*cmd)
+
+    def syndump(self):
+        return self.execute_command(SYNDUMP_CMD, self.index_name)
