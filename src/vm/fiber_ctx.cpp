@@ -4,8 +4,10 @@
 #include "fiber_ctx.h"
 
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <new>
 
 #ifdef _WIN32
@@ -100,7 +102,8 @@ struct FiberContextImpl {
     bool finished = false;
     bool converted_main = false;
     FiberContext *self = nullptr;
-    FiberContext *resume_ctx = nullptr;
+    FiberContext *resume_ctx = nullptr; // 兼容字段（保留初始化）；实际完成返回目标见 waiter
+    FiberContext *waiter = nullptr;     // 当前等待本上下文 yield/结束的调用方上下文
     FiberContext::Entry entry = nullptr;
     void *arg = nullptr;
     FiberThreadState thread_state;
@@ -179,8 +182,12 @@ static void WINAPI win_fiber_entry(void *param) {
     capture_stack_bounds(impl);
     try {
         impl->entry(impl->arg);
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "fiber entry escaped std::exception: %s\n", e.what());
+        std::abort();
     } catch (...) {
         // 低层上下文边界不允许异常跨 Fiber 逃逸；上层 Fiber trampoline 负责转状态。
+        std::fprintf(stderr, "fiber entry escaped unknown exception\n");
         std::abort();
     }
     impl->finish_and_switch();
@@ -221,7 +228,11 @@ static void posix_fiber_entry() {
     impl->thread_state.restore_current();
     try {
         impl->entry(impl->arg);
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "fiber entry escaped std::exception: %s\n", e.what());
+        std::abort();
     } catch (...) {
+        std::fprintf(stderr, "fiber entry escaped unknown exception\n");
         std::abort();
     }
     impl->finish_and_switch();
@@ -231,7 +242,8 @@ static void posix_fiber_entry() {
 
 void FiberContextImpl::finish_and_switch() {
     finished = true;
-    FiberContext *rc = resume_ctx;
+    // 返回给当前等待本上下文结束的调用方上下文（而非最近一次 yield 的目标）。
+    FiberContext *rc = waiter;
     if (!rc || !rc->impl_ || !rc->impl_->valid)
         std::abort();
     raw_switch_to(this, rc->impl_);
@@ -382,9 +394,15 @@ void FiberContext::switch_to(FiberContext &target) {
         g_posix_start = dst;
 #endif
     }
-    dst->resume_ctx = this;
+    // 仅当目标没有活动等待者时登记本次调用方（首次启动或 yield 后再次 resume）；
+    // 若目标正在被其原始调用方等待（嵌套切换，如 A yield 回 P），不能覆盖 P 的 waiter。
+    if (!dst->waiter)
+        dst->waiter = this;
     raw_switch_to(impl_, dst);
-    // 其他上下文切回本上下文：恢复本上下文的 OS Thread 状态并刷新栈界。
+    // 其他上下文切回本上下文（目标 yield 或结束）：本次等待已消费，清除目标 waiter。
+    if (dst->waiter == this)
+        dst->waiter = nullptr;
+    // 恢复本上下文 OS Thread 状态并刷新栈界。
     impl_->thread_state.restore_current();
     capture_stack_bounds(impl_);
 }
