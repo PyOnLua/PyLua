@@ -1011,12 +1011,13 @@ struct ShallowProbe {
     g_shallow_dtors++;
   }
 };
-static void shallow_guard_chain(VM& vm, int depth) {
+template <int Depth>
+static void shallow_guard_chain(VM& vm) {
   ShallowProbe p;
-  if (depth > 0) shallow_guard_chain(vm, depth - 1);
+  if constexpr (Depth > 0) shallow_guard_chain<Depth - 1>(vm);
   else pyl_error(vm, EXC_RUNTIME, "shallow-guard boom");
 }
-static void shallow_throw_fn(VM& vm, void*) { shallow_guard_chain(vm, 63); }
+static void shallow_throw_fn(VM& vm, void*) { shallow_guard_chain<63>(vm); }
 static void test_cxx_cleanup_shallow() {
   mark("[cxxs] enter\n");
   VM* vm = vm_create();

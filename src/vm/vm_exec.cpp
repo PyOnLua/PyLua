@@ -2644,7 +2644,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                                 base = ci->base;
                                 proto = ci->proto;
                                 pc = ir->caller_pc;
-                                pyl_error(vm, EXC_STOPITER, "");
+                                pyl_error(vm, EXC_STOPITER, "%s", "");
                             }
                             if (op0 == PY_RESUME_CLOSE) {
                                 // close() 正常完成（含捕获 GeneratorExit 后 return）：恒返回 None。
