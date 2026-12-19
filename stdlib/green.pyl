@@ -1,0 +1,2 @@
+# green — greenthread 兼容别名
+from greenthread import *

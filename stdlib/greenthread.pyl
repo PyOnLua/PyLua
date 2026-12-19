@@ -1,0 +1,115 @@
+# greenthread — 单线程协作式 GreenThread（基于栈式 fiber）
+import fiber
+
+_READY = []
+_RUNNING = False
+_ALL = []
+_BY_ID = {}
+
+
+class GreenThread:
+    def __init__(self, fn, *args):
+        self._ft = fiber.Fiber(fn, *args)
+        self._id = id(self._ft)
+        self._done = False
+        self._result = None
+        self._error = None
+        _BY_ID[self._id] = self
+        _ALL.append(self)
+
+    def resume(self, value=None):
+        if self._done:
+            raise RuntimeError('green thread already finished')
+        try:
+            r = self._ft.resume(value)
+        except BaseException as e:
+            self._done = True
+            self._error = e
+            raise
+        if not fiber.alive(self._ft):
+            self._done = True
+            self._result = r
+        return r
+
+    def alive(self):
+        return not self._done and fiber.alive(self._ft)
+
+    @property
+    def done(self):
+        return self._done
+
+    @property
+    def result(self):
+        if not self._done:
+            raise RuntimeError('green thread not finished')
+        if self._error is not None:
+            raise self._error
+        return self._result
+
+    @property
+    def error(self):
+        return self._error
+
+
+def spawn(fn, *args):
+    t = GreenThread(fn, *args)
+    _READY.append(t)
+    return t
+
+
+def yield_(value=None):
+    return fiber.yield_(value)
+
+
+def current():
+    c = fiber.current()
+    if c is None:
+        return None
+    return _BY_ID.get(id(c))
+
+
+def run():
+    global _RUNNING
+    if _RUNNING:
+        raise RuntimeError('greenthread scheduler already running')
+    _RUNNING = True
+    try:
+        while _READY:
+            t = _READY.pop(0)
+            if not t.alive():
+                continue
+            t.resume(None)
+            if t.alive():
+                _READY.append(t)
+    finally:
+        _RUNNING = False
+
+
+def run_until_complete(fn, *args):
+    t = spawn(fn, *args)
+    run()
+    return t.result
+
+
+def all():
+    return list(_ALL)
+
+
+def stats():
+    return {
+        'total': len(_ALL),
+        'ready': len(_READY),
+        'running': 1 if _RUNNING else 0,
+    }
+
+
+def set_switch_interval(n):
+    # 预留：VM safepoint 抢占接入前的脚本侧接口
+    _SWITCH_INTERVAL[0] = int(n)
+
+
+def get_switch_interval():
+    return _SWITCH_INTERVAL[0]
+
+
+_SWITCH_INTERVAL = [1000]

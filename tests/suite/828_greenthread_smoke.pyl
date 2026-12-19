@@ -1,0 +1,12 @@
+import greenthread as gt
+
+def worker(name, n):
+    for i in range(n):
+        print(name, i, gt.current() is not None)
+        gt.yield_()
+
+t1 = gt.spawn(worker, "A", 3)
+t2 = gt.spawn(worker, "B", 3)
+gt.run()
+print("done", t1.done, t2.done, gt.current())
+print("stats", gt.stats()["total"], gt.stats()["ready"])
