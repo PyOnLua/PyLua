@@ -4,6 +4,13 @@
 
 namespace pyl {
 
+// ---------------- 精确类型无重入快路径 ----------------
+// 运行时守卫：仅精确内建类型（T_* 本身，不是 T_INSTANCE 子类/实例）且满足下述不变量时命中。
+// 快路径内不调用用户钩子、不进入 safepoint/GC、不重分配共享容器内部缓冲；未命中一律回退通用路径。
+// 前置声明：pyl_hash/pyl_ne 位于本文件前部，辅助实现集中在数值比较工具之后。
+static bool exact_hash_fast(VM &vm, Value v, uint64_t *out);
+static bool exact_eq_fast(VM &vm, Value a, Value b, bool *out);
+
 // ---------------- hash / eq / cmp ----
 // 容器递归深度护栏（异常时经 CxxGuard 自动减回，防自引用或深层嵌套 C 栈溢出）
 struct CmpDepthGuard {
@@ -31,6 +38,9 @@ uint64_t pyl_identity_hash(VM &vm, Value v) {
 
 uint64_t pyl_hash(VM &vm, Value v) {
     PYL_APICHECK_VALUE(vm, v, "pyl_hash");
+    uint64_t hf;
+    if (exact_hash_fast(vm, v, &hf))
+        return hf;
     if (!v_is_ptr(v))
         return hash_plain(vm, v);
     GCObject *o = v_ptr(v);
@@ -193,6 +203,9 @@ Set *pyl_dictview_as_set(VM &vm, Handle<DictView> hv) {
 bool pyl_ne(VM &vm, Value a, Value b) {
     PYL_APICHECK_VALUE(vm, a, "pyl_ne.a");
     PYL_APICHECK_VALUE(vm, b, "pyl_ne.b");
+    bool eqf;
+    if (exact_eq_fast(vm, a, b, &eqf))
+        return !eqf;
     Root<Value> pa(RootLocalTag{}, vm, a), pb(RootLocalTag{}, vm, b);
     for (int i = 0; i < 2; i++) { // nogc: 至多 2 轮（两侧操作数），只取布尔结果
         Value lhs = i ? b : a;
@@ -242,9 +255,506 @@ static int bi_cmp_double_nothrow(BigInt *x, double d) {
     return dx < d ? -1 : dx > d ? 1 : 0;
 }
 
+// ---- 精确类型守卫与无重入快路径实现 ----
+static inline bool exact_scalar_leaf(Value v) noexcept {
+    if (v_is_int(v) || v_is_double(v) || v == VAL_TRUE || v == VAL_FALSE || v == VAL_NONE)
+        return true;
+    if (!v_is_ptr(v))
+        return false;
+    uint8_t tt = v_ptr(v)->tt;
+    return tt == T_INT64 || tt == T_BIGINT;
+}
+
+static inline bool exact_str_bytes_leaf(Value v) noexcept {
+    if (!v_is_ptr(v))
+        return false;
+    uint8_t tt = v_ptr(v)->tt;
+    return tt == T_STR || tt == T_BYTES || tt == T_U32STR;
+}
+
+static inline bool exact_leaf(Value v) noexcept { return exact_scalar_leaf(v) || exact_str_bytes_leaf(v); }
+
+// int48 / bool / Int64 精确整数（不含 float/BigInt/自定义 __index__）；纯位/字段读取。
+static inline bool exact_int_index(Value v, int64_t *out) noexcept {
+    if (v_is_int(v)) {
+        *out = v_int(v);
+        return true;
+    }
+    if (v == VAL_TRUE) {
+        *out = 1;
+        return true;
+    }
+    if (v == VAL_FALSE) {
+        *out = 0;
+        return true;
+    }
+    if (v_is_ptr(v) && v_ptr(v)->tt == T_INT64) {
+        *out = ((Int64 *)v_ptr(v))->v;
+        return true;
+    }
+    return false;
+}
+
+// 与 pyl_eq 数值段同口径（Decimal 已在外层排除）：纯标量比较，无用户钩子。
+static bool exact_numeric_eq(VM &vm, Value a, Value b) {
+    if (a == b) {
+        if (v_is_double(a))
+            return v_dbl(a) == v_dbl(b); // NaN != NaN；0.0 == -0.0 由数值比较处理
+        return true;
+    }
+    if (!v_is_num(a) || !v_is_num(b))
+        return false;
+    int64_t ia, ib;
+    if (v_is_double(a) && v_is_double(b))
+        return v_dbl(a) == v_dbl(b);
+    if (v_is_bigint(a) || v_is_bigint(b)) {
+        if (v_is_bigint(a) && v_is_bigint(b)) {
+            BigInt *x = (BigInt *)v_ptr(a);
+            BigInt *y = (BigInt *)v_ptr(b);
+            return x->neg == y->neg && x->len == y->len &&
+                   memcmp(x->limbs, y->limbs, x->len * sizeof(uint32_t)) == 0;
+        }
+        if (v_is_bigint(a)) {
+            if (v_is_double(b))
+                return bi_cmp_double_nothrow((BigInt *)v_ptr(a), v_dbl(b)) == 0;
+            return false;
+        }
+        if (v_is_double(a))
+            return bi_cmp_double_nothrow((BigInt *)v_ptr(b), v_dbl(a)) == 0;
+        return false;
+    }
+    if (v_is_double(a)) {
+        v_as_int64(vm, b, &ib);
+        return cmp_i64_dbl(ib, v_dbl(a)) == 0;
+    }
+    if (v_is_double(b)) {
+        v_as_int64(vm, a, &ia);
+        return cmp_i64_dbl(ia, v_dbl(b)) == 0;
+    }
+    v_as_int64(vm, a, &ia);
+    v_as_int64(vm, b, &ib);
+    return ia == ib;
+}
+
+static bool exact_eq_fast(VM &vm, Value a, Value b, bool *out) {
+    NoGCGuard ng(vm);
+    // 第一阶段：精确标量 / str / bytes 局部快路径（含 u32str 文本等价、跨数值域比较）。
+    if (exact_leaf(a) && exact_leaf(b)) {
+        if (exact_scalar_leaf(a) && exact_scalar_leaf(b)) {
+            *out = exact_numeric_eq(vm, a, b);
+            return true;
+        }
+        if (exact_str_bytes_leaf(a) && exact_str_bytes_leaf(b)) {
+            uint8_t ta = v_ptr(a)->tt, tb = v_ptr(b)->tt;
+            if (ta == T_STR && tb == T_STR) {
+                *out = str_eq((Str *)v_ptr(a), (Str *)v_ptr(b));
+                return true;
+            }
+            if (ta == T_BYTES && tb == T_BYTES) {
+                *out = bytes_content_eq(a, b);
+                return true;
+            }
+            if (ta == T_U32STR && tb == T_U32STR) {
+                U32Str *x = (U32Str *)v_ptr(a), *y = (U32Str *)v_ptr(b);
+                *out = x->len == y->len && (x->len == 0 || memcmp(x->data, y->data, (size_t)x->len * 4) == 0);
+                return true;
+            }
+            if (ta == T_U32STR && tb == T_STR) {
+                *out = u32str_eq_str(vm, (U32Str *)v_ptr(a), (Str *)v_ptr(b));
+                return true;
+            }
+            if (ta == T_STR && tb == T_U32STR) {
+                *out = u32str_eq_str(vm, (U32Str *)v_ptr(b), (Str *)v_ptr(a));
+                return true;
+            }
+            *out = false; // str/bytes/u32str 跨族
+            return true;
+        }
+        *out = false; // 精确标量与精确字符串/字节串恒不等
+        return true;
+    }
+    // 第二阶段：精确内置容器不变量——仅同标签且可由长度/缓存/纯字段直接判定的情形。
+    if (!v_is_ptr(a) || !v_is_ptr(b))
+        return false;
+    GCObject *oa = v_ptr(a), *ob = v_ptr(b);
+    if (oa->tt != ob->tt)
+        return false;
+    switch (oa->tt) {
+    case T_RANGE: {
+        Range *x = (Range *)oa, *y = (Range *)ob;
+        *out = x->start == y->start && x->stop == y->stop && x->step == y->step;
+        return true;
+    }
+    case T_LIST: {
+        uint32_t na = ((List *)oa)->size, nb = ((List *)ob)->size;
+        if (na != nb) {
+            *out = false;
+            return true;
+        }
+        if (na == 0) {
+            *out = true;
+            return true;
+        }
+        return false; // 非空容器逐个元素比较仍走通用路径（元素级可命中本快路径）
+    }
+    case T_TUPLE: {
+        uint32_t na = ((Tuple *)oa)->len, nb = ((Tuple *)ob)->len;
+        if (na != nb) {
+            *out = false;
+            return true;
+        }
+        if (na == 0) {
+            *out = true;
+            return true;
+        }
+        return false;
+    }
+    case T_DICT: {
+        uint32_t na = ((Dict *)oa)->elive, nb = ((Dict *)ob)->elive;
+        if (na != nb) {
+            *out = false;
+            return true;
+        }
+        if (na == 0) {
+            *out = true;
+            return true;
+        }
+        return false;
+    }
+    case T_SET: {
+        uint32_t na = ((Set *)oa)->items->elive, nb = ((Set *)ob)->items->elive;
+        if (na != nb) {
+            *out = false;
+            return true;
+        }
+        if (na == 0) {
+            *out = true;
+            return true;
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
+static bool exact_hash_fast(VM &vm, Value v, uint64_t *out) {
+    NoGCGuard ng(vm);
+    if (exact_scalar_leaf(v)) {
+        *out = hash_plain(vm, v);
+        return true;
+    }
+    if (!v_is_ptr(v))
+        return false;
+    GCObject *o = v_ptr(v);
+    switch (o->tt) {
+    case T_STR:
+    case T_BYTES:
+    case T_U32STR:
+    case T_RANGE:
+        *out = hash_plain(vm, v);
+        return true;
+    case T_TUPLE:
+        if (((Tuple *)o)->hash_ok) { // 已缓存的元组哈希：直接返回，不递归元素/不跑用户 __hash__
+            *out = ((Tuple *)o)->hash;
+            return true;
+        }
+        if (((Tuple *)o)->len == 0) { // 空元组：纯 FNV 收尾，无元素回调
+            Tuple *t = (Tuple *)o;
+            uint64_t h = 1469598103934665603ull;
+            t->hash = (uint32_t)(h ^ (h >> 32));
+            t->hash_ok = 1;
+            *out = t->hash;
+            return true;
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+static bool exact_truthy_fast(VM &vm, Value v, bool *out) {
+    NoGCGuard ng(vm);
+    if (!v_is_ptr(v)) {
+        if (!(v_is_int(v) || v_is_double(v) || v == VAL_TRUE || v == VAL_FALSE || v == VAL_NONE))
+            return false;
+        *out = v_truthy_raw(v);
+        return true;
+    }
+    GCObject *o = v_ptr(v);
+    switch (o->tt) {
+    // 第一阶段：精确标量 / str / bytes
+    case T_INT64:
+        *out = ((Int64 *)o)->v != 0;
+        return true;
+    case T_BIGINT:
+        *out = ((BigInt *)o)->len != 0;
+        return true;
+    case T_STR:
+        *out = ((Str *)o)->len != 0;
+        return true;
+    case T_BYTES:
+        *out = ((Bytes *)o)->len != 0;
+        return true;
+    case T_U32STR:
+        *out = ((U32Str *)o)->len != 0;
+        return true;
+    // 第二阶段：精确内置容器不变量（标签已排除子类/实例；只读长度字段）
+    case T_LIST:
+        *out = ((List *)o)->size != 0;
+        return true;
+    case T_TUPLE:
+        *out = ((Tuple *)o)->len != 0;
+        return true;
+    case T_DICT:
+        *out = ((Dict *)o)->elive != 0;
+        return true;
+    case T_SET:
+        *out = ((Set *)o)->items->elive != 0;
+        return true;
+    case T_RANGE:
+        *out = range_count((Range *)o) != 0;
+        return true;
+    case T_DICTVIEW:
+        *out = ((DictView *)o)->d->elive != 0;
+        return true;
+    case T_MAPPINGPROXY:
+        *out = ((MappingProxy *)o)->d->elive != 0;
+        return true;
+    case T_BYTEARRAY:
+        *out = ((ByteArray *)o)->size != 0;
+        return true;
+    case T_ARRAY:
+        *out = ((Array *)o)->size != 0;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool exact_len_fast(VM &vm, Value v, uint64_t *out) {
+    NoGCGuard ng(vm);
+    if (!v_is_ptr(v))
+        return false;
+    GCObject *o = v_ptr(v);
+    switch (o->tt) {
+    // 第一阶段：精确 str / bytes
+    case T_STR:
+        *out = pyl_str_cplen_vm(vm, (Str *)o);
+        return true;
+    case T_BYTES:
+        *out = ((Bytes *)o)->len;
+        return true;
+    case T_U32STR:
+        *out = ((U32Str *)o)->len;
+        return true;
+    // 第二阶段：精确内置容器不变量
+    case T_LIST:
+        *out = ((List *)o)->size;
+        return true;
+    case T_TUPLE:
+        *out = ((Tuple *)o)->len;
+        return true;
+    case T_DICT:
+        *out = ((Dict *)o)->elive;
+        return true;
+    case T_SET:
+        *out = ((Set *)o)->items->elive;
+        return true;
+    case T_RANGE:
+        *out = range_count((Range *)o);
+        return true;
+    case T_DICTVIEW:
+        *out = ((DictView *)o)->d->elive;
+        return true;
+    case T_MAPPINGPROXY:
+        *out = ((MappingProxy *)o)->d->elive;
+        return true;
+    case T_BYTEARRAY:
+        *out = ((ByteArray *)o)->size;
+        return true;
+    case T_ARRAY:
+        *out = ((Array *)o)->size;
+        return true;
+    default:
+        return false;
+    }
+}
+
+// 精确 str 下标字符（无回调；构造结果有一次分配但不进入 GC 安全点）。
+static Value str_getitem_index(VM &vm, Str *s, int64_t idx) {
+    uint32_t cplen = pyl_str_cplen_vm(vm, s);
+    if (idx < 0)
+        idx += cplen;
+    if (idx < 0 || idx >= (int64_t)cplen)
+        pyl_error(vm, EXC_INDEX, "string index out of range");
+    if (s->h.marked & GC_STR_SIDE) {
+        if (const uint32_t *offs = pyl_str_pos_offsets(vm, s)) {
+            uint32_t b0 = offs[(uint32_t)idx], b1 = offs[(uint32_t)idx + 1];
+            return v_ptrv(pyl_str_new(vm, s->data + b0, b1 - b0, false));
+        }
+    }
+    if (s->h.marked & GC_ASCII)
+        return v_ptrv(pyl_str_new(vm, s->data + idx, 1, false));
+    const char *p = s->data, *e = s->data + s->len;
+    int64_t i = 0;
+    while (p < e) {
+        uint32_t adv;
+        utf8_decode(p, e, &adv);
+        if (i == idx)
+            return v_ptrv(pyl_str_new(vm, p, adv, false));
+        p += adv;
+        i++;
+    }
+    pyl_error(vm, EXC_INDEX, "string index out of range");
+}
+
+// 精确 int 索引：仅精确内建序列 + 精确 int（int48/bool/Int64），命中即完成或抛出原错误。
+static bool exact_getitem_fast(VM &vm, Value obj, Value key, Value *out) {
+    if (!v_is_ptr(obj))
+        return false;
+    int64_t idx;
+    if (!exact_int_index(key, &idx))
+        return false;
+    GCObject *o = v_ptr(obj);
+    NoGCGuard ng(vm);
+    switch (o->tt) {
+    case T_LIST: {
+        List *l = (List *)o;
+        if (idx < 0)
+            idx += l->size;
+        if (idx < 0 || idx >= (int64_t)l->size)
+            pyl_error(vm, EXC_INDEX, "list index out of range");
+        *out = l->items[idx];
+        return true;
+    }
+    case T_TUPLE: {
+        Tuple *t = (Tuple *)o;
+        if (idx < 0)
+            idx += t->len;
+        if (idx < 0 || idx >= (int64_t)t->len)
+            pyl_error(vm, EXC_INDEX, "tuple index out of range");
+        *out = t->items[idx];
+        return true;
+    }
+    case T_STR:
+        *out = str_getitem_index(vm, (Str *)o, idx);
+        return true;
+    case T_U32STR: {
+        U32Str *u = (U32Str *)o;
+        if (idx < 0)
+            idx += u->len;
+        if (idx < 0 || idx >= (int64_t)u->len)
+            pyl_error(vm, EXC_INDEX, "string index out of range");
+        *out = v_ptrv(pyl_u32str_char(vm, u->data[idx]));
+        return true;
+    }
+    case T_BYTES:
+    case T_BYTEARRAY: {
+        uint32_t n = v_bl_len(obj);
+        if (idx < 0)
+            idx += (int64_t)n;
+        if (idx < 0 || idx >= (int64_t)n)
+            pyl_error(vm, EXC_INDEX, "index out of range");
+        *out = pyl_int(vm, v_bl_data(obj)[idx]);
+        return true;
+    }
+    case T_RANGE: {
+        Range *r = (Range *)o;
+        uint64_t cnt = range_count(r);
+        __int128 pos = idx;
+        if (pos < 0)
+            pos += (__int128)cnt;
+        if (pos < 0 || pos >= (__int128)cnt)
+            pyl_error(vm, EXC_INDEX, "range object index out of range");
+        *out = pyl_int(vm, (int64_t)((__int128)r->start + pos * (__int128)r->step));
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+static bool exact_setitem_fast(VM &vm, Value obj, Value key, Value v) {
+    if (!v_is_ptr(obj))
+        return false;
+    int64_t idx;
+    if (!exact_int_index(key, &idx))
+        return false;
+    GCObject *o = v_ptr(obj);
+    NoGCGuard ng(vm);
+    switch (o->tt) {
+    case T_LIST: {
+        List *l = (List *)o;
+        if (idx < 0)
+            idx += l->size;
+        if (idx < 0 || idx >= (int64_t)l->size)
+            pyl_error(vm, EXC_INDEX, "list assignment index out of range");
+        l->items[idx] = v;
+        gc_barrier_chunk(vm, (GCObject *)l, (uint32_t)idx >> 6, v);
+        return true;
+    }
+    case T_BYTEARRAY: {
+        int64_t val;
+        if (!exact_int_index(v, &val))
+            return false; // 非精确 int：回退原有类型错误路径
+        ByteArray *b = (ByteArray *)o;
+        if (idx < 0)
+            idx += b->size;
+        if (idx < 0 || idx >= (int64_t)b->size)
+            pyl_error(vm, EXC_INDEX, "bytearray index out of range");
+        if (val < 0 || val > 255)
+            pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
+        b->data[idx] = (uint8_t)val;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+static bool exact_delitem_fast(VM &vm, Value obj, Value key) {
+    if (!v_is_ptr(obj))
+        return false;
+    int64_t idx;
+    if (!exact_int_index(key, &idx))
+        return false;
+    GCObject *o = v_ptr(obj);
+    NoGCGuard ng(vm);
+    switch (o->tt) {
+    case T_LIST: {
+        List *l = (List *)o;
+        if (idx < 0)
+            idx += l->size;
+        if (idx < 0 || idx >= (int64_t)l->size)
+            pyl_error(vm, EXC_INDEX, "list assignment index out of range");
+        memmove(l->items + idx, l->items + idx + 1, (l->size - (uint32_t)idx - 1) * sizeof(Value));
+        l->size--;
+        gc_barrier_holder(vm, (GCObject *)l);
+        return true;
+    }
+    case T_BYTEARRAY: {
+        ByteArray *b = (ByteArray *)o;
+        if (idx < 0)
+            idx += b->size;
+        if (idx < 0 || idx >= (int64_t)b->size)
+            pyl_error(vm, EXC_INDEX, "bytearray index out of range");
+        bytearray_check_resize(vm, b);
+        memmove(b->data + idx, b->data + idx + 1, b->size - (uint32_t)idx - 1);
+        b->size--;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 bool pyl_eq(VM &vm, Value a, Value b) {
     PYL_APICHECK_VALUE(vm, a, "pyl_eq.a");
     PYL_APICHECK_VALUE(vm, b, "pyl_eq.b");
+    bool eqf;
+    if (exact_eq_fast(vm, a, b, &eqf))
+        return eqf;
     // decimal 数值相等：置于 a==b 捷径之前（NaN 自等亦 False——CPython 语义）
     if (v_is_decimal(a) || v_is_decimal(b)) {
         Value o = v_is_decimal(a) ? b : a;
@@ -266,39 +776,8 @@ bool pyl_eq(VM &vm, Value a, Value b) {
     a = payload_for_eq(vm, a);
     b = payload_for_eq(vm, b);
     bool an = v_is_num(a), bn = v_is_num(b);
-    if (an && bn) {
-        int64_t ia, ib;
-        if (v_is_double(a) && v_is_double(b))
-            return v_dbl(a) == v_dbl(b);
-        if (v_is_bigint(a) || v_is_bigint(b)) {
-            // 表示域互斥：bigint 与 i64 值永不相等；bigint 与 float 经 double（精度受限）
-            if (v_is_bigint(a) && v_is_bigint(b)) {
-                BigInt *x = (BigInt *)v_ptr(a);
-                BigInt *y = (BigInt *)v_ptr(b);
-                return x->neg == y->neg && x->len == y->len &&
-                       memcmp(x->limbs, y->limbs, x->len * sizeof(uint32_t)) == 0;
-            }
-            if (v_is_bigint(a)) { // bigint vs int48/Int64/double
-                if (v_is_double(b))
-                    return bi_cmp_double_nothrow((BigInt *)v_ptr(a), v_dbl(b)) == 0;
-                return false; // 域互斥
-            }
-            if (v_is_double(a))
-                return bi_cmp_double_nothrow((BigInt *)v_ptr(b), v_dbl(a)) == 0;
-            return false;
-        }
-        if (v_is_double(a)) {
-            v_as_int64(vm, b, &ib);
-            return cmp_i64_dbl(ib, v_dbl(a)) == 0;
-        }
-        if (v_is_double(b)) {
-            v_as_int64(vm, a, &ia);
-            return cmp_i64_dbl(ia, v_dbl(b)) == 0;
-        }
-        v_as_int64(vm, a, &ia);
-        v_as_int64(vm, b, &ib);
-        return ia == ib;
-    }
+    if (an && bn)
+        return exact_numeric_eq(vm, a, b);
     // 内建载荷：类 MRO 上没有脚本定义的 __eq__ 时按载荷内容比较——上面的
     // payload_for_eq 已换好载荷，这里直接走同标签容器比较（勿重复调用：MRO 查找有成本）。
     if (!v_is_ptr(a) || !v_is_ptr(b)) {
@@ -1348,6 +1827,11 @@ static void bytearray_del_slice(VM &vm, Value selfv, Slice *sl) {
 Value pyl_getitem(VM &vm, Value obj, Value key) {
     PYL_APICHECK_VALUE(vm, obj, "pyl_getitem.obj");
     PYL_APICHECK_VALUE(vm, key, "pyl_getitem.key");
+    {
+        Value fast;
+        if (exact_getitem_fast(vm, obj, key, &fast))
+            return fast;
+    }
     int64_t idx;
     if (v_is_ptr(obj)) {
         GCObject *o = v_ptr(obj);
@@ -1399,33 +1883,8 @@ Value pyl_getitem(VM &vm, Value obj, Value key) {
             pyl_error(vm, EXC_KEY, "%s", r->data);
         }
         case T_STR: {
-            Str *s = (Str *)o;
-            if (v_as_int64(vm, key, &idx)) {
-                uint32_t cplen = pyl_str_cplen_vm(vm, s);
-                if (idx < 0)
-                    idx += cplen;
-                if (idx < 0 || idx >= (int64_t)cplen)
-                    pyl_error(vm, EXC_INDEX, "string index out of range");
-                if (s->h.marked & GC_STR_SIDE) {
-                    if (const uint32_t *offs = pyl_str_pos_offsets(vm, s)) {
-                        uint32_t b0 = offs[(uint32_t)idx], b1 = offs[(uint32_t)idx + 1];
-                        return v_ptrv(pyl_str_new(vm, s->data + b0, b1 - b0, false));
-                    }
-                }
-                if (s->h.marked & GC_ASCII) // 码点下标==字节偏移：免整串 UTF-8 扫描
-                    return v_ptrv(pyl_str_new(vm, s->data + idx, 1, false));
-                const char *p = s->data, *e = s->data + s->len;
-                int64_t i = 0;
-                while (p < e) {
-                    uint32_t adv;
-                    utf8_decode(p, e, &adv);
-                    if (i == idx)
-                        return v_ptrv(pyl_str_new(vm, p, adv, false));
-                    p += adv;
-                    i++;
-                }
-                pyl_error(vm, EXC_INDEX, "string index out of range");
-            }
+            if (v_as_int64(vm, key, &idx))
+                return str_getitem_index(vm, (Str *)v_ptr(obj), idx);
             if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE)
                 return slice_container(vm, obj, (Slice *)v_ptr(key));
             pyl_error(vm, EXC_TYPE, "string indices must be integers, not %s", pyl_type_name(vm, key));
@@ -1776,6 +2235,8 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
     PYL_APICHECK_VALUE(vm, obj, "pyl_setitem.obj");
     PYL_APICHECK_VALUE(vm, key, "pyl_setitem.key");
     PYL_APICHECK_VALUE(vm, v, "pyl_setitem.v");
+    if (exact_setitem_fast(vm, obj, key, v))
+        return;
     if (v_is_mappingproxy(obj))
         pyl_error(vm, EXC_TYPE, "%s", MAPPINGPROXY_RO_MSG); // 只读视图：不解包（解包即变成可写）
     if (v_is_ptr(obj)) {
@@ -2030,6 +2491,8 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
 }
 
 void pyl_delitem(VM &vm, Value obj, Value key) {
+    if (exact_delitem_fast(vm, obj, key))
+        return;
     if (v_is_mappingproxy(obj))
         pyl_error(vm, EXC_TYPE, "%s", "'mappingproxy' object does not support item deletion");
     if (v_is_ptr(obj)) {
@@ -2135,34 +2598,14 @@ void pyl_delitem(VM &vm, Value obj, Value key) {
 
 // ---------------- truthy / len / contains ----
 bool pyl_truthy(VM &vm, Value v) {
+    bool fast;
+    if (exact_truthy_fast(vm, v, &fast))
+        return fast;
     if (!v_is_ptr(v))
         return v_truthy_raw(v);
     GCObject *o = v_ptr(v);
     switch (o->tt) {
-    case T_LIST:
-        return ((List *)o)->size != 0;
-    case T_DICT:
-        return ((Dict *)o)->elive != 0;
-    case T_SET:
-        return ((Set *)o)->items->elive != 0;
-    case T_RANGE:
-        return range_count((Range *)o) != 0;
-    case T_DICTVIEW:
-        return ((DictView *)o)->d->elive != 0;
-    case T_MAPPINGPROXY:
-        return ((MappingProxy *)o)->d->elive != 0;
-    case T_TUPLE:
-        return ((Tuple *)o)->len != 0;
-    case T_STR:
-        return ((Str *)o)->len != 0;
-    case T_BYTES:
-        return ((Bytes *)o)->len != 0;
-    case T_U32STR:
-        return ((U32Str *)o)->len != 0;
-    case T_BYTEARRAY:
-        return ((ByteArray *)o)->size != 0;
-    case T_ARRAY:
-        return ((Array *)o)->size != 0;
+    // 其余精确容器/标量已由 exact_truthy_fast 短路；这里只保留可回调/特殊状态路径。
     case T_SHARED: {
         SharedObj *s = (SharedObj *)o;
         if (s->kind == SHARED_KIND_MAP)
@@ -2221,39 +2664,19 @@ bool pyl_truthy(VM &vm, Value v) {
 }
 
 uint64_t pyl_len(VM &vm, Value v) {
+    uint64_t fast;
+    if (exact_len_fast(vm, v, &fast))
+        return fast;
     if (v_is_ptr(v)) {
         GCObject *o = v_ptr(v);
         switch (o->tt) {
-        case T_STR:
-            return pyl_str_cplen_vm(vm, (Str *)o);
-        case T_U32STR:
-            return ((U32Str *)o)->len;
-        case T_BYTES:
-            return ((Bytes *)o)->len; // 字节数（str 为码点数——语义域分离）
-        case T_BYTEARRAY:
-            return ((ByteArray *)o)->size;
-        case T_ARRAY:
-            return ((Array *)o)->size;
+        // 其余精确 str/bytes/容器已由 exact_len_fast 短路；保留共享块/视图/插件/类/实例。
         case T_SHARED: {
             SharedObj *s = (SharedObj *)o;
             if (s->kind == SHARED_KIND_MAP)
                 return pyl_thread_shared_map_count(s);
             return s->len;
         }
-        case T_LIST:
-            return ((List *)o)->size;
-        case T_DICT:
-            return ((Dict *)o)->elive;
-        case T_TUPLE:
-            return ((Tuple *)o)->len;
-        case T_RANGE:
-            return range_count((Range *)o);
-        case T_SET:
-            return ((Set *)o)->items->elive;
-        case T_DICTVIEW:
-            return ((DictView *)o)->d->elive;
-        case T_MAPPINGPROXY:
-            return ((MappingProxy *)o)->d->elive; // 转发底层字典
         case T_MEMVIEW: {                         // shape[0]（ND 也不报错——CPython memory_length 同）
             MemView *m = (MemView *)o;
             mv_check_live(vm, m);

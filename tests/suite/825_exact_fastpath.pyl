@@ -1,0 +1,175 @@
+# 825 — 精确类型无重入快路径回归（scalar/str/bytes, truthy/len, hash/eq, exact int index + 容器不变量）
+import gc
+
+
+calls825 = []
+
+
+class Evil825:
+    def __eq__(self, other):
+        calls825.append("eq")
+        gc.collect()
+        junk = ["eq" * 16 for _ in range(200)]
+        return isinstance(other, Evil825)
+
+    def __hash__(self):
+        calls825.append("hash")
+        gc.collect()
+        junk = ["hs" * 16 for _ in range(200)]
+        return 825
+
+
+class MyStr825(str):
+    def __eq__(self, other):
+        calls825.append("ms_eq")
+        gc.collect()
+        junk = ["ms" * 16 for _ in range(200)]
+        return True
+
+    def __hash__(self):
+        calls825.append("ms_hash")
+        gc.collect()
+        return 8251
+
+
+class MyList825(list):
+    def __bool__(self):
+        calls825.append("list_bool")
+        return False
+
+
+def dyn825(a, b):
+    return a + b
+
+
+# ---- 精确标量 / str / bytes：truthy / len ----
+assert bool(0) is False and bool(1) is True
+assert bool(0.0) is False and bool(-0.0) is False
+nan825 = float("nan")
+assert bool(nan825) is True
+assert bool(None) is False
+assert bool(True) is True and bool(False) is False
+assert len(dyn825("a", "bc")) == 3
+assert bool(dyn825("", "")) is False and len("") == 0
+assert bool(dyn825(b"a", b"bc")) is True and len(dyn825(b"a", b"bc")) == 3
+assert bool(dyn825(b"", b"")) is False and len(b"") == 0
+u = dyn825("中", "文")
+assert len(u) == 2 and bool(u) is True
+
+# ---- 精确标量 / str / bytes：hash / eq ----
+assert 1 == 1.0 and 1.0 == 1 and True == 1 and False == 0
+assert (1 == 1.0) is True and (1 != 1.0) is False
+assert (2 ** 100 == float(2 ** 100)) is True
+assert hash(2 ** 100) == hash(float(2 ** 100))
+assert (nan825 == nan825) is False and (nan825 != nan825) is True
+assert -0.0 == 0.0 and hash(-0.0) == hash(0.0)
+s825 = dyn825("hello", "825")
+assert s825 == "hello825" and hash(s825) == hash("hello825")
+b825 = dyn825(b"ab", b"c")
+assert b825 == b"abc" and hash(b825) == hash(b"abc")
+assert (b"abc" == "abc") is False and ("abc" == b"abc") is False
+assert (b"abc" != "abc") is True
+
+# ---- 子类/实例仍走通用协议（不能被精确守卫吞掉回调）----
+ev = Evil825()
+ev2 = Evil825()
+assert (ev == ev) is True
+assert (ev == ev2) is True
+assert calls825.count("eq") >= 1
+assert (ev == "x") is False
+assert calls825.count("eq") >= 2
+hash(ev)
+assert calls825.count("hash") >= 1
+ms = MyStr825(dyn825("a", "b"))
+assert (ms == "different") is True
+assert calls825.count("ms_eq") >= 1
+hash(ms)
+assert calls825.count("ms_hash") >= 1
+
+# ---- 精确 int 索引：list / tuple / str / bytes / bytearray / range ----
+lst = [dyn825("x", ""), dyn825("y", ""), "z"]
+assert lst[0] == "x" and lst[1] == "y" and lst[-1] == "z"
+assert lst[True] == "y"
+hit = False
+try:
+    lst[3]
+except IndexError:
+    hit = True
+assert hit
+hit = False
+try:
+    lst[2 ** 60]
+except IndexError:
+    hit = True
+assert hit
+lst[1] = "Y"
+assert lst[1] == "Y"
+del lst[0]
+assert len(lst) == 2 and lst[0] == "Y"
+
+tup = ("a", dyn825("b", ""), "c")
+assert tup[1] == "b" and tup[-1] == "c"
+hit = False
+try:
+    tup[3]
+except IndexError:
+    hit = True
+assert hit
+
+assert u[0] == "中" and u[1] == "文" and u[-1] == "文"
+hit = False
+try:
+    u[2]
+except IndexError:
+    hit = True
+assert hit
+
+bs = dyn825(b"ab", b"cd")
+assert bs[0] == 97 and bs[1] == 98 and bs[-1] == 100
+ba = bytearray(b"abcd")
+assert ba[1] == 98 and ba[-1] == 100
+ba[1] = 65
+assert ba[1] == 65
+del ba[1]
+assert len(ba) == 3 and ba[1] == 99
+hit = False
+try:
+    ba[9]
+except IndexError:
+    hit = True
+assert hit
+
+rg = range(5, 20, 3)
+assert rg[0] == 5 and rg[1] == 8 and rg[-1] == 17
+
+# ---- 内置容器不变量：truthy / len / 空与长度不等 / 缓存哈希 / 元素级快路径 ----
+assert bool([1]) is True and bool([]) is False and len([1, 2]) == 2
+assert bool((1,)) is True and bool(()) is False and len((1, 2, 3)) == 3
+assert bool({"a": 1}) is True and bool({}) is False and len({"a": 1}) == 1
+assert bool({1}) is True and bool(set()) is False and len({1, 2}) == 2
+assert ([] == []) is True and (() == ()) is True and ({} == {}) is True and (set() == set()) is True
+assert ([1, 2] == [1, 2, 3]) is False and ([1, 2] != [1, 2, 3]) is True
+assert ({1: 2} == {1: 2, 3: 4}) is False
+assert (set([1]) == set([1, 2])) is False
+assert (1, 2) == (1, 2) and [1, 2] == [1, 2]
+assert {"a": 1} == {"a": 1} and {1, 2} == {1, 2}
+th = (dyn825("a", ""), dyn825("b", ""))
+assert hash(th) == hash(th)
+assert hash(()) == hash(())
+
+# 内置容器子类仍走通用协议（不能被精确标签守卫吞掉 __bool__）
+ml = MyList825([1])
+assert bool(ml) is False
+assert calls825.count("list_bool") == 1
+
+# 自定义 __eq__/__hash__ 在容器元素/键上仍执行，且 GC 搬迁不破坏迭代
+evs = [ev, 1]
+assert len(evs) == 2 and bool(evs) is True
+assert [ev] == [ev]
+assert [Evil825()] == [Evil825()]
+d_ev = {ev: "v"}
+assert d_ev[ev] == "v"
+assert (ev in [ev]) is True
+
+print("825 exact fastpath ok")
+print("825 done")
