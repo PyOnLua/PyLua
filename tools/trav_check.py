@@ -688,7 +688,7 @@ R18_ENTRIES = [
     ("pyl_call_status", re.compile(r"\bstack_raise_top\s*\("),
      {"stack_grow", "call_depth_guard", "reentry_guard"}),
     ("pyl_resume", re.compile(r"co->resume_arg\s*=\s*arg\b"),
-     {"pyl_error", "pyl_make_exc", "call_depth_guard", "reentry_guard"}),
+     {"pyl_error", "pyl_make_exc", "call_depth_guard", "reentry_guard", "fib_ensure_ctx"}),
 ]
 R18_CXX_KEYWORDS = {"if", "for", "while", "switch", "sizeof", "return", "else", "do"}
 R18_APICHECK_RE = re.compile(r"^(?:PYL_APICHECK_|pyl_apicheck_)")

@@ -627,6 +627,7 @@ static FiberContext *fib_ensure_ctx(VM &vm, Coroutine *co) {
         pyl_throw_oom(vm, sizeof(FiberContext));
     if (!ctx->create(fiber_coroutine_entry, co, 0, 0, true)) {
         delete ctx;
+        ctx = nullptr;
         pyl_throw_oom(vm, sizeof(FiberContext));
     }
     co->fiber_ctx = ctx;
