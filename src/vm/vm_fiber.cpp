@@ -73,7 +73,8 @@ bool fiber_runtime_resume(FiberCore *target, Value arg) {
     FiberCore *cur = tls_current_fiber;
     if (!cur || !target || target == cur)
         return false;
-    if (target->status != FB_NEW && target->status != FB_SUSPENDED)
+    if (target->status != FB_NEW && target->status != FB_READY &&
+        target->status != FB_SUSPENDED)
         return false;
     if (!cur->ctx.valid() || !target->ctx.valid())
         return false;
