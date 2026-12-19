@@ -1,0 +1,440 @@
+// fiber_ctx.cpp — 平台 FiberContext 实现（Win32 Fiber API / POSIX ucontext）
+// 无 Boost / 无第三方上下文库；FiberThreadState 在每次切换保存/恢复。
+
+#include "fiber_ctx.h"
+
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#include <ucontext.h>
+#if defined(__linux__)
+#include <pthread.h>
+#endif
+#endif
+
+#if defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)
+#define PYL_FIBER_X86_FPU 1
+#else
+#define PYL_FIBER_X86_FPU 0
+#endif
+
+#if defined(__SANITIZE_ADDRESS__)
+#define PYL_FIBER_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define PYL_FIBER_ASAN 1
+#endif
+#endif
+#ifndef PYL_FIBER_ASAN
+#define PYL_FIBER_ASAN 0
+#endif
+
+#if PYL_FIBER_ASAN
+extern "C" void __sanitizer_start_switch_fiber(void **fake_stack_save, const void *bottom,
+                                                size_t size);
+extern "C" void __sanitizer_finish_switch_fiber(void *fake_stack_save, const void **old_bottom,
+                                                 size_t *old_size);
+#endif
+
+namespace pyl {
+
+// ---------------------------------------------------------------------------
+// FiberThreadState
+// ---------------------------------------------------------------------------
+void FiberThreadState::capture_current() {
+    saved_errno = errno;
+#ifdef _WIN32
+    saved_last_error = (uint32_t)GetLastError();
+#endif
+#if PYL_FIBER_X86_FPU
+    uint32_t mx = 0;
+    uint16_t cw = 0;
+    __asm__ __volatile__("stmxcsr %0" : "=m"(mx));
+    __asm__ __volatile__("fnstcw %0" : "=m"(cw));
+    mxcsr = mx;
+    x87_cw = cw;
+    has_fp = 1;
+#else
+    has_fp = 0;
+#endif
+}
+
+void FiberThreadState::restore_current() const {
+    errno = saved_errno;
+#ifdef _WIN32
+    SetLastError((DWORD)saved_last_error);
+#endif
+#if PYL_FIBER_X86_FPU
+    if (has_fp) {
+        uint32_t mx = mxcsr;
+        uint16_t cw = x87_cw;
+        __asm__ __volatile__("ldmxcsr %0" : : "m"(mx));
+        __asm__ __volatile__("fldcw %0" : : "m"(cw));
+    }
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// 平台实现
+// ---------------------------------------------------------------------------
+static constexpr size_t DEFAULT_STACK_RESERVE = 1024 * 1024;
+static constexpr size_t DEFAULT_STACK_COMMIT = 64 * 1024;
+
+struct FiberContextImpl {
+    bool is_main = false;
+    bool valid = false;
+    bool started = false;
+    bool finished = false;
+    bool converted_main = false;
+    FiberContext *self = nullptr;
+    FiberContext *resume_ctx = nullptr;
+    FiberContext::Entry entry = nullptr;
+    void *arg = nullptr;
+    FiberThreadState thread_state;
+    uintptr_t stack_low = 0;
+    uintptr_t stack_high = 0;
+    size_t stack_reserve = 0;
+    size_t stack_commit = 0;
+#if PYL_FIBER_ASAN
+    void *asan_fake_stack = nullptr;
+#endif
+
+#ifdef _WIN32
+    void *handle = nullptr;
+#else
+    ucontext_t uc;
+    void *stack_mem = nullptr;
+    size_t stack_map_size = 0;
+    bool stack_mmap = false;
+#endif
+    void finish_and_switch();
+};
+
+static thread_local FiberContextImpl *tls_running = nullptr;
+
+static inline size_t align_up(size_t v, size_t a) {
+    return (v + a - 1) / a * a;
+}
+
+static void raw_switch_to(FiberContextImpl *from, FiberContextImpl *to) {
+    if (!to || !to->valid)
+        std::abort();
+#if PYL_FIBER_ASAN
+    __sanitizer_start_switch_fiber(&from->asan_fake_stack, (const void *)to->stack_low,
+                                   to->stack_high > to->stack_low ? to->stack_high - to->stack_low
+                                                                  : 0);
+#endif
+    tls_running = to;
+#ifdef _WIN32
+    if (!to->handle)
+        std::abort();
+    SwitchToFiber(to->handle);
+#else
+    swapcontext(&from->uc, &to->uc);
+#endif
+    tls_running = from;
+#if PYL_FIBER_ASAN
+    const void *old_bottom = nullptr;
+    size_t old_size = 0;
+    __sanitizer_finish_switch_fiber(from->asan_fake_stack, &old_bottom, &old_size);
+    (void)old_bottom;
+    (void)old_size;
+#endif
+}
+
+#ifdef _WIN32
+#ifndef FIBER_FLAG_FLOAT_SWITCH
+#define FIBER_FLAG_FLOAT_SWITCH 0x01
+#endif
+
+static void capture_stack_bounds(FiberContextImpl *impl) {
+    if (!impl)
+        return;
+    ULONG_PTR lo = 0, hi = 0;
+    GetCurrentThreadStackLimits(&lo, &hi);
+    if (lo && hi && hi > lo) {
+        impl->stack_low = (uintptr_t)lo;
+        impl->stack_high = (uintptr_t)hi;
+    }
+}
+
+static void WINAPI win_fiber_entry(void *param) {
+    FiberContextImpl *impl = (FiberContextImpl *)param;
+    if (!impl || !impl->self || !impl->entry)
+        std::abort();
+    impl->thread_state.restore_current();
+    capture_stack_bounds(impl);
+    try {
+        impl->entry(impl->arg);
+    } catch (...) {
+        // 低层上下文边界不允许异常跨 Fiber 逃逸；上层 Fiber trampoline 负责转状态。
+        std::abort();
+    }
+    impl->finish_and_switch();
+    std::abort();
+}
+#else
+static FiberContextImpl *g_posix_start = nullptr;
+
+static void capture_stack_bounds(FiberContextImpl *impl) {
+    if (!impl)
+        return;
+#if defined(__linux__)
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+        void *base = nullptr;
+        size_t sz = 0;
+        if (pthread_attr_getstack(&attr, &base, &sz) == 0 && base && sz) {
+            impl->stack_low = (uintptr_t)base;
+            impl->stack_high = (uintptr_t)base + sz;
+        }
+        pthread_attr_destroy(&attr);
+    }
+#elif defined(__APPLE__)
+    void *hi = pthread_get_stackaddr_np(pthread_self());
+    size_t sz = pthread_get_stacksize_np(pthread_self());
+    if (hi && sz) {
+        impl->stack_high = (uintptr_t)hi;
+        impl->stack_low = impl->stack_high - sz;
+    }
+#endif
+}
+
+static void posix_fiber_entry() {
+    FiberContextImpl *impl = g_posix_start;
+    g_posix_start = nullptr;
+    if (!impl || !impl->self || !impl->entry)
+        std::abort();
+    impl->thread_state.restore_current();
+    try {
+        impl->entry(impl->arg);
+    } catch (...) {
+        std::abort();
+    }
+    impl->finish_and_switch();
+    std::abort();
+}
+#endif
+
+void FiberContextImpl::finish_and_switch() {
+    finished = true;
+    FiberContext *rc = resume_ctx;
+    if (!rc || !rc->impl_ || !rc->impl_->valid)
+        std::abort();
+    raw_switch_to(this, rc->impl_);
+}
+
+// ---------------------------------------------------------------------------
+// FiberContext
+// ---------------------------------------------------------------------------
+FiberContext::~FiberContext() { destroy(); }
+
+bool FiberContext::init_as_main() {
+    if (impl_ && impl_->valid)
+        return true;
+    FiberContextImpl *impl = new (std::nothrow) FiberContextImpl();
+    if (!impl)
+        return false;
+    impl->is_main = true;
+    impl->valid = true;
+    impl->self = this;
+    impl->thread_state.capture_current();
+#ifdef _WIN32
+    if (IsThreadAFiber()) {
+        impl->handle = GetCurrentFiber();
+        impl->converted_main = false;
+    } else {
+        void *h = ConvertThreadToFiberEx(nullptr, FIBER_FLAG_FLOAT_SWITCH);
+        if (!h) {
+            delete impl;
+            return false;
+        }
+        impl->handle = h;
+        impl->converted_main = true;
+    }
+    capture_stack_bounds(impl);
+#else
+    if (getcontext(&impl->uc) != 0) {
+        delete impl;
+        return false;
+    }
+    capture_stack_bounds(impl);
+#endif
+    impl_ = impl;
+    tls_running = impl;
+    return true;
+}
+
+bool FiberContext::create(Entry fn, void *arg, size_t stack_reserve, size_t stack_commit,
+                          bool float_switch) {
+    if (!fn)
+        return false;
+    if (impl_ && impl_->valid)
+        return false;
+    if (stack_reserve == 0)
+        stack_reserve = DEFAULT_STACK_RESERVE;
+    if (stack_commit == 0)
+        stack_commit = DEFAULT_STACK_COMMIT;
+    if (stack_commit > stack_reserve)
+        stack_commit = stack_reserve;
+#ifdef _WIN32
+    // Windows 栈大小由系统按页粒度调整；commit 必须 <= reserve 且 > 0。
+    if (stack_commit < 4096)
+        stack_commit = 4096;
+    if (stack_reserve < stack_commit)
+        stack_reserve = stack_commit;
+#else
+    stack_reserve = align_up(stack_reserve, 4096);
+    stack_commit = align_up(stack_commit, 4096);
+    if (stack_commit > stack_reserve)
+        stack_commit = stack_reserve;
+#endif
+    FiberContextImpl *impl = new (std::nothrow) FiberContextImpl();
+    if (!impl)
+        return false;
+    impl->self = this;
+    impl->entry = fn;
+    impl->arg = arg;
+    impl->stack_reserve = stack_reserve;
+    impl->stack_commit = stack_commit;
+    impl->thread_state = FiberThreadState::capture();
+#ifdef _WIN32
+    DWORD flags = float_switch ? FIBER_FLAG_FLOAT_SWITCH : 0;
+    void *h = CreateFiberEx(stack_commit, stack_reserve, flags, win_fiber_entry, impl);
+    if (!h) {
+        delete impl;
+        return false;
+    }
+    impl->handle = h;
+    impl->valid = true;
+#else
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t page = ps > 0 ? (size_t)ps : 4096u;
+    stack_reserve = align_up(stack_reserve, page);
+    size_t map_size = stack_reserve + page; // 低地址一页 guard
+    void *mem = mmap(nullptr, map_size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (mem == MAP_FAILED) {
+        void *heap = std::malloc(map_size);
+        if (!heap) {
+            delete impl;
+            return false;
+        }
+        std::memset(heap, 0, map_size);
+        impl->stack_mem = heap;
+        impl->stack_map_size = map_size;
+        impl->stack_mmap = false;
+        impl->stack_low = (uintptr_t)heap;
+        impl->stack_high = (uintptr_t)heap + map_size;
+    } else {
+        // 最低一页 PROT_NONE 作为 guard page；实际栈从 page 起始。
+        mprotect(mem, page, PROT_NONE);
+        impl->stack_mem = mem;
+        impl->stack_map_size = map_size;
+        impl->stack_mmap = true;
+        impl->stack_low = (uintptr_t)mem + page;
+        impl->stack_high = (uintptr_t)mem + map_size;
+    }
+    impl->stack_reserve = stack_reserve;
+    if (getcontext(&impl->uc) != 0) {
+        if (impl->stack_mmap && impl->stack_mem)
+            munmap(impl->stack_mem, impl->stack_map_size);
+        else if (impl->stack_mem)
+            std::free(impl->stack_mem);
+        delete impl;
+        return false;
+    }
+    impl->uc.uc_stack.ss_sp = (void *)impl->stack_low;
+    impl->uc.uc_stack.ss_size = (size_t)(impl->stack_high - impl->stack_low);
+    impl->uc.uc_link = nullptr;
+    makecontext(&impl->uc, posix_fiber_entry, 0);
+    impl->valid = true;
+#endif
+    impl_ = impl;
+    return true;
+}
+
+void FiberContext::switch_to(FiberContext &target) {
+    if (!impl_ || !impl_->valid || !target.impl_ || !target.impl_->valid)
+        return;
+    FiberContextImpl *dst = target.impl_;
+    if (dst->finished)
+        return;
+    if (tls_running != impl_)
+        return; // 只能从当前运行上下文切出
+    impl_->thread_state.capture_current();
+    if (!dst->started) {
+        dst->started = true;
+#ifndef _WIN32
+        g_posix_start = dst;
+#endif
+    }
+    dst->resume_ctx = this;
+    raw_switch_to(impl_, dst);
+    // 其他上下文切回本上下文：恢复本上下文的 OS Thread 状态并刷新栈界。
+    impl_->thread_state.restore_current();
+    capture_stack_bounds(impl_);
+}
+
+void FiberContext::destroy() {
+    if (!impl_)
+        return;
+    if (tls_running == impl_) {
+        // 禁止销毁当前运行上下文；保守处理为直接返回（调用方应切出后再销毁）。
+        return;
+    }
+    FiberContextImpl *impl = impl_;
+    impl_ = nullptr;
+    if (!impl->valid) {
+        delete impl;
+        return;
+    }
+    impl->valid = false;
+#ifdef _WIN32
+    if (impl->handle) {
+        if (impl->is_main) {
+            if (impl->converted_main)
+                ConvertFiberToThread();
+        } else {
+            DeleteFiber(impl->handle);
+        }
+        impl->handle = nullptr;
+    }
+#else
+    if (!impl->is_main && impl->stack_mem) {
+        if (impl->stack_mmap)
+            munmap(impl->stack_mem, impl->stack_map_size);
+        else
+            std::free(impl->stack_mem);
+        impl->stack_mem = nullptr;
+        impl->stack_map_size = 0;
+    }
+#endif
+    delete impl;
+}
+
+bool FiberContext::valid() const { return impl_ && impl_->valid; }
+bool FiberContext::is_main() const { return impl_ && impl_->is_main; }
+bool FiberContext::finished() const { return impl_ && impl_->finished; }
+uintptr_t FiberContext::stack_low() const { return impl_ ? impl_->stack_low : 0; }
+uintptr_t FiberContext::stack_high() const { return impl_ ? impl_->stack_high : 0; }
+size_t FiberContext::stack_size() const {
+    if (!impl_ || impl_->stack_high <= impl_->stack_low)
+        return 0;
+    return (size_t)(impl_->stack_high - impl_->stack_low);
+}
+
+} // namespace pyl
