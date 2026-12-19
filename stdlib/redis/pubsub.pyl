@@ -1,6 +1,12 @@
 # redis.pubsub — 同步 PubSub（专用非阻塞连接；RESP2 数组 / RESP3 PUSH 统一归一化）
-from redis.exceptions import PubSubError
+import time
+import serialize
+import threads
+import thread_shared
+from redis.exceptions import PubSubError, ConnectionError, ResponseError
 from redis.utils import str_if_bytes
+
+HEALTH_CHECK_MESSAGE = 'redis-py-health-check'
 
 
 class PubSub:
@@ -12,6 +18,7 @@ class PubSub:
         self.shard_hint = shard_hint
         self.ignore_subscribe_messages = ignore_subscribe_messages
         self.connection = None
+        self._worker_thread = None
         self.encoder = encoder if encoder is not None else self.connection_pool.get_encoder()
         self.channels = {}
         self.patterns = {}
@@ -19,6 +26,14 @@ class PubSub:
         self.pending_unsubscribe_channels = set()
         self.pending_unsubscribe_patterns = set()
         self.pending_unsubscribe_shard_channels = set()
+        self.health_check_message = HEALTH_CHECK_MESSAGE
+        self.health_check_message_b = self.encoder.encode(HEALTH_CHECK_MESSAGE)
+        if self.encoder.decode_responses:
+            self.health_check_response = ['pong', HEALTH_CHECK_MESSAGE]
+        else:
+            self.health_check_response = [b'pong', self.health_check_message_b]
+        self.health_check_response_b = self.health_check_message_b
+        self.health_check_response_counter = 0
 
     @property
     def subscribed(self):
@@ -31,6 +46,17 @@ class PubSub:
         self.reset()
 
     def reset(self):
+        wt = self._worker_thread
+        self._worker_thread = None
+        if wt is not None:
+            try:
+                wt.stop()
+            except Exception:
+                pass
+            try:
+                wt.join(timeout=1.0)
+            except Exception:
+                pass
         if self.connection is not None:
             conn = self.connection
             self.connection = None
@@ -44,6 +70,7 @@ class PubSub:
         self.pending_unsubscribe_channels = set()
         self.pending_unsubscribe_patterns = set()
         self.pending_unsubscribe_shard_channels = set()
+        self.health_check_response_counter = 0
 
     def close(self):
         self.reset()
@@ -71,8 +98,49 @@ class PubSub:
 
     def execute_command(self, *args):
         '只发送命令，不解析回复（订阅确认与消息统一在读取路径消费）'
+        wt = self._worker_thread
+        if wt is not None:
+            wt._send_control(('cmd', args))
+            return
+        if not self.subscribed and self.health_check_response_counter > 0:
+            self.clean_health_check_responses()
         conn = self._ensure_connection()
         conn.send_command(*args)
+
+    def check_health(self):
+        conn = self.connection
+        if conn is None:
+            return
+        interval = getattr(conn, 'health_check_interval', 0)
+        if interval and time.time() > getattr(conn, 'next_health_check', 0):
+            conn.send_command('PING', HEALTH_CHECK_MESSAGE)
+            self.health_check_response_counter += 1
+            conn.next_health_check = time.time() + interval
+
+    def is_health_check_response(self, response):
+        if self.encoder.decode_responses:
+            return (
+                response == self.health_check_response
+                or response == HEALTH_CHECK_MESSAGE
+            )
+        return (
+            response == self.health_check_response
+            or response == self.health_check_message_b
+        )
+
+    def clean_health_check_responses(self):
+        conn = self.connection
+        while conn is not None and self.health_check_response_counter > 0:
+            try:
+                response = conn.read_response(push_request=True, timeout=0)
+            except Exception:
+                break
+            if response is None:
+                break
+            if self.is_health_check_response(response):
+                self.health_check_response_counter -= 1
+            else:
+                break
 
     def subscribe(self, *args, **kwargs):
         names = []
@@ -155,7 +223,9 @@ class PubSub:
             return
         self.execute_command('SSUBSCRIBE', *names)
         for a in names:
-            self.shard_channels[self._key(a)] = None
+            k = self._key(a)
+            self.shard_channels[k] = None
+            self.pending_unsubscribe_shard_channels.discard(k)
 
     def sunsubscribe(self, *args):
         names = []
@@ -164,9 +234,13 @@ class PubSub:
                 names.extend(a)
             else:
                 names.append(a)
+        for a in names:
+            self.pending_unsubscribe_shard_channels.add(self._key(a))
         if names:
             self.execute_command('SUNSUBSCRIBE', *names)
         else:
+            for k in self.shard_channels:
+                self.pending_unsubscribe_shard_channels.add(k)
             self.execute_command('SUNSUBSCRIBE')
 
     def ping(self, message=None):
@@ -174,18 +248,42 @@ class PubSub:
         return self.execute_command(*args)
 
     def parse_response(self, block=True, timeout=0):
+        wt = self._worker_thread
+        if wt is not None:
+            return wt._recv_response(block, timeout)
         conn = self.connection
         if conn is None:
             raise RuntimeError(
                 'pubsub connection not set: did you forget to call subscribe() or psubscribe()?'
             )
-        if block:
-            response = conn.read_response(push_request=True, timeout=-1)
-        else:
-            response = conn.read_response(push_request=True, timeout=timeout)
-        if response is None:
-            return None
-        return response
+        deadline = None
+        if not block:
+            try:
+                deadline = time.time() + float(timeout)
+            except Exception:
+                deadline = time.time()
+        while True:
+            self.check_health()
+            if block:
+                response = conn.read_response(push_request=True, timeout=-1)
+            else:
+                remaining = 0.0
+                if deadline is not None:
+                    remaining = deadline - time.time()
+                    if remaining < 0:
+                        remaining = 0.0
+                response = conn.read_response(push_request=True, timeout=remaining)
+            if response is None:
+                return None
+            if self.is_health_check_response(response):
+                if self.health_check_response_counter > 0:
+                    self.health_check_response_counter -= 1
+                if block:
+                    continue
+                if deadline is not None and time.time() >= deadline:
+                    return None
+                continue
+            return response
 
     def get_message(self, ignore_subscribe_messages=False, timeout=0.0):
         if not self.subscribed:
@@ -264,3 +362,189 @@ class PubSub:
             response = self.handle_message(self.parse_response(block=True))
             if response is not None:
                 yield response
+
+    get_sharded_message = get_message
+
+    def run_in_thread(
+        self,
+        sleep_time=0,
+        daemon=False,
+        exception_handler=None,
+        queue_capacity=64,
+        queue_slot_size=65536,
+    ):
+        '后台线程监听（独立 VM/连接，经 thread_shared 队列回传帧；主线程 get_message/listen 消费）'
+        thread = PubSubWorkerThread(
+            self,
+            sleep_time,
+            daemon=daemon,
+            exception_handler=exception_handler,
+            queue_capacity=queue_capacity,
+            queue_slot_size=queue_slot_size,
+        )
+        thread.start()
+        return thread
+
+
+class PubSubWorkerThread:
+    'redis-py 外形的后台监听句柄；底层是独立 VM 的 threads.spawn 线程。'
+
+    def __init__(
+        self,
+        pubsub,
+        sleep_time=0,
+        daemon=False,
+        exception_handler=None,
+        queue_capacity=64,
+        queue_slot_size=65536,
+    ):
+        self.pubsub = pubsub
+        self.sleep_time = sleep_time
+        self.daemon = daemon
+        self.exception_handler = exception_handler
+        self.queue_capacity = queue_capacity
+        self.queue_slot_size = queue_slot_size
+        self._thread = None
+        self._inbox = None
+        self._ctrl = None
+        self._flags = None
+        self._started = False
+        self._stopped = False
+
+    def start(self):
+        if self._started:
+            raise RuntimeError('threads can only be started once')
+        self._started = True
+        inbox = thread_shared.queue(self.queue_capacity, self.queue_slot_size)
+        ctrl = thread_shared.queue(16, self.queue_slot_size)
+        flags = thread_shared.buffer(16)
+        self._inbox = inbox
+        self._ctrl = ctrl
+        self._flags = flags
+
+        ps = self.pubsub
+        if ps.connection is not None:
+            try:
+                ps.connection.disconnect()
+            except Exception:
+                pass
+            ps.connection = None
+        chans = list(ps.channels.keys())
+        pats = list(ps.patterns.keys())
+        shards = list(ps.shard_channels.keys())
+        conn_kwargs = dict(ps.connection_pool.connection_kwargs)
+        conn_kwargs.pop('connection_pool', None)
+        cls = ps.connection_pool.connection_class
+        try:
+            cls_name = cls.__name__
+        except Exception:
+            cls_name = str(cls)
+        worker_arg = (
+            thread_shared.id(inbox),
+            thread_shared.id(ctrl),
+            thread_shared.id(flags),
+            cls_name,
+            conn_kwargs,
+            chans,
+            pats,
+            shards,
+            0.02,
+        )
+        self._thread = threads.spawn(
+            'redis_pubsub_worker.run', args=(worker_arg,), daemon=bool(self.daemon)
+        )
+        ps._worker_thread = self
+        return self
+
+    def is_alive(self):
+        if self._thread is None:
+            return False
+        try:
+            return threads.is_alive(self._thread)
+        except Exception:
+            return False
+
+    def join(self, timeout=None):
+        if self._thread is None:
+            return None
+        try:
+            return threads.join(self._thread, timeout=timeout)
+        except RuntimeError:
+            if timeout is not None:
+                return None
+            raise
+
+    def stop(self):
+        if self._stopped:
+            return
+        self._stopped = True
+        if self._flags is not None:
+            try:
+                self._flags.store_i32(0, 1)
+            except Exception:
+                pass
+        if self._ctrl is not None:
+            try:
+                self._ctrl.put(serialize.dumps(('stop',)), timeout=0.1)
+            except Exception:
+                pass
+
+    def _send_control(self, item):
+        if self._stopped:
+            raise ConnectionError('PubSub worker thread stopped')
+        if self._ctrl is None:
+            raise ConnectionError('PubSub worker thread is not started')
+        try:
+            self._ctrl.put(serialize.dumps(item), timeout=1.0)
+        except TimeoutError:
+            raise ConnectionError('PubSub worker control queue is full')
+
+    def _recv_response(self, block=True, timeout=0):
+        if self._inbox is None:
+            raise RuntimeError('PubSub worker thread is not started')
+        deadline = None
+        if not block:
+            try:
+                deadline = time.time() + float(timeout)
+            except Exception:
+                deadline = time.time()
+        while True:
+            if block:
+                wait = None
+            else:
+                wait = 0.0
+                if deadline is not None:
+                    wait = deadline - time.time()
+                    if wait < 0:
+                        wait = 0.0
+            try:
+                raw = self._inbox.recv(timeout=wait)
+            except TimeoutError:
+                return None
+            except Exception:
+                return None
+            try:
+                item = serialize.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(item, tuple) or len(item) < 2:
+                continue
+            kind = item[0]
+            payload = item[1]
+            if kind == 'frame':
+                return payload
+            if kind == 'resperr':
+                raise ResponseError(payload)
+            if kind == 'connerr':
+                exc = ConnectionError(payload)
+                handler = self.exception_handler
+                self._stopped = True
+                if handler is not None:
+                    try:
+                        handler(exc, self.pubsub, self)
+                    except Exception:
+                        pass
+                    return None
+                raise exc
+            if not block and deadline is not None and time.time() >= deadline:
+                return None

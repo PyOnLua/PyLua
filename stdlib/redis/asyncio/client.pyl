@@ -31,6 +31,7 @@ from redis.commands.server import ServerCommands
 from redis.commands.pubsub_cmds import PubSubCommands
 from redis.commands.scripting import ScriptingCommands
 from redis.commands.streams import StreamCommands
+from redis.commands.sentinel import SentinelCommands
 
 EMPTY_RESPONSE = 'EMPTY_RESPONSE'
 NEVER_DECODE = 'NEVER_DECODE'
@@ -68,6 +69,7 @@ class Redis(
     PubSubCommands,
     ScriptingCommands,
     StreamCommands,
+    SentinelCommands,
 ):
     def __init__(
         self,
@@ -262,11 +264,26 @@ class Redis(
 
         return PubSub(self.connection_pool, **kwargs)
 
+    def json(self, encoder=None, decoder=None):
+        from json import JSONDecoder, JSONEncoder
+        from redis.commands.json import AsyncJSON
+
+        if encoder is None:
+            encoder = JSONEncoder()
+        if decoder is None:
+            decoder = JSONDecoder()
+        return AsyncJSON(self, encoder=encoder, decoder=decoder)
+
     # ---- 构造/生命周期 ----
 
     @classmethod
     def from_pool(cls, connection_pool):
-        return cls(connection_pool=connection_pool)
+        kw = getattr(connection_pool, 'connection_kwargs', {}) or {}
+        return cls(
+            connection_pool=connection_pool,
+            protocol=kw.get('protocol'),
+            legacy_responses=kw.get('legacy_responses', True),
+        )
 
     @classmethod
     def from_url(cls, url, **kwargs):

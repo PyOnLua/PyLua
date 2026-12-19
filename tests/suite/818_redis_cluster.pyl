@@ -1,0 +1,105 @@
+# 818 — Cluster 核心：CRC16 槽路由、CLUSTER SLOTS、MOVED/ASK 重试、跨槽拒绝、
+# 基础 ClusterPipeline 分组执行；离线 fake cluster 节点
+import threads
+import redis
+from redis.crc import key_slot, REDIS_CLUSTER_HASH_SLOTS
+from redis.exceptions import ClusterCrossSlotError
+
+
+def _bulk(v):
+    if isinstance(v, str):
+        v = v.encode('utf-8')
+    return b'$' + str(len(v)).encode('ascii') + b'\r\n' + v + b'\r\n'
+
+
+def frame(v):
+    if isinstance(v, list):
+        out = [b'*' + str(len(v)).encode('ascii') + b'\r\n']
+        for item in v:
+            out.append(frame(item))
+        return b''.join(out)
+    if isinstance(v, int):
+        return b':' + str(v).encode('ascii') + b'\r\n'
+    return _bulk(v)
+
+
+def state_flat(fields):
+    out = []
+    for k, v in fields:
+        out.append(k)
+        out.append(v)
+    return out
+
+
+assert REDIS_CLUSTER_HASH_SLOTS == 16384
+assert key_slot('{user1000}.following') == key_slot('user1000')
+assert key_slot('alpha') == 865 and key_slot('beta') == 15419
+assert key_slot('gamma') == 2469 and key_slot('k3') == 4576
+assert key_slot('k4') == 8455
+
+# 先起 B 节点（8192..16383），再起 A 节点（0..8191，startup）
+map_b = {
+    'GET BETA': _bulk('B-beta'),
+    'GET K4': _bulk('B-k4'),
+    'GET GAMMA': _bulk('moved-B'),
+    'GET K3': _bulk('ask-B'),
+    'ASKING': b'+OK\r\n',
+}
+ch_b = threads.channel(4)
+t_b = threads.spawn('pyl_redis_fake_srv.serve_auto', args=(map_b, 1), channels=[ch_b])
+port_b = threads.recv(ch_b)
+
+map_a = {
+    'GET ALPHA': _bulk('A-alpha'),
+    'SET ALPHA V': b'+OK\r\n',
+    'MGET {ALPHA}1 {ALPHA}2': frame(['v1', 'v2']),
+    'GET GAMMA': ('-MOVED 2469 127.0.0.1:%d\r\n' % port_b).encode(),
+    'GET K3': ('-ASK 4576 127.0.0.1:%d\r\n' % port_b).encode(),
+}
+ranges = [
+    (0, 8191, '127.0.0.1', 0),
+    (8192, 16383, '127.0.0.1', port_b),
+]
+ch_a = threads.channel(4)
+t_a = threads.spawn(
+    'pyl_redis_fake_srv.serve_cluster_slots', args=(ranges, map_a), channels=[ch_a]
+)
+port_a = threads.recv(ch_a)
+
+r = redis.RedisCluster(
+    startup_nodes=[{'host': '127.0.0.1', 'port': port_a}],
+    protocol=2,
+    socket_timeout=2.0,
+)
+assert r.get('alpha') == b'A-alpha'
+assert r.set('alpha', 'v') is True
+assert r.mget(['{alpha}1', '{alpha}2']) == [b'v1', b'v2']
+assert r.get('beta') == b'B-beta'
+assert r.get('k4') == b'B-k4'
+# MOVED → 更新槽映射到 B 并重试
+assert r.get('gamma') == b'moved-B'
+# ASK → 目标节点先 ASKING 再执行
+assert r.get('k3') == b'ask-B'
+try:
+    r.mget(['alpha', 'beta'])
+    raise AssertionError('expected cross-slot error')
+except ClusterCrossSlotError:
+    pass
+# ClusterPipeline：跨节点分组并保持结果顺序
+p = r.pipeline(transaction=False)
+p.get('alpha')
+p.get('beta')
+p.get('k4')
+out = p.execute()
+assert out == [b'A-alpha', b'B-beta', b'B-k4'], out
+r.close()
+
+recs_a = threads.join(t_a)
+recs_b = threads.join(t_b)
+assert [b'CLUSTER', b'SLOTS'] in recs_a, recs_a
+assert [b'GET', b'alpha'] in recs_a and [b'GET', b'gamma'] in recs_a, recs_a
+assert [b'ASKING'] in recs_b or any(c == [b'ASKING'] for c in recs_b), recs_b
+assert [b'GET', b'k3'] in recs_b and [b'GET', b'gamma'] in recs_b, recs_b
+print('818 cluster ok')
+
+print('818 done')

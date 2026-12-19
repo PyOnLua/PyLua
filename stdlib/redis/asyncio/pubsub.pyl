@@ -1,9 +1,12 @@
 # redis.asyncio.pubsub — 异步 PubSub（专用异步连接 + 原生 aio 事件桥。
 # 回调在事件循环线程；RESP2 数组 / RESP3 PUSH 经 hiredis 订阅回调进入同一
 # 持久 token 监听器，脚本层归一化为 get_message/listen 的 dict 消息。）
+import time
 import asyncio
 import redis.exceptions as rexc
 from redis.utils import str_if_bytes
+
+HEALTH_CHECK_MESSAGE = 'redis-py-health-check'
 
 
 class PubSub:
@@ -25,6 +28,13 @@ class PubSub:
         self._frames = []
         self._waiters = []
         self._error = None
+        self.health_check_message = HEALTH_CHECK_MESSAGE
+        self.health_check_message_b = self.encoder.encode(HEALTH_CHECK_MESSAGE)
+        if self.encoder.decode_responses:
+            self.health_check_response = ['pong', HEALTH_CHECK_MESSAGE]
+        else:
+            self.health_check_response = [b'pong', self.health_check_message_b]
+        self.health_check_response_counter = 0
 
     @property
     def subscribed(self):
@@ -74,6 +84,13 @@ class PubSub:
             val = self.connection._convert_value(payload, False)
         except Exception as e:
             self._push_error(e)
+            return
+        if self.connection is not None and self.connection.health_check_interval:
+            self.connection.next_health_check = (
+                time.time() + self.connection.health_check_interval
+            )
+        if self.is_health_check_response(val) and self.health_check_response_counter > 0:
+            self.health_check_response_counter -= 1
             return
         self._deliver(val)
 
@@ -139,6 +156,27 @@ class PubSub:
         else:
             await self.execute_command('PING', message)
 
+    def is_health_check_response(self, response):
+        if self.encoder.decode_responses:
+            return (
+                response == self.health_check_response
+                or response == HEALTH_CHECK_MESSAGE
+            )
+        return (
+            response == self.health_check_response
+            or response == self.health_check_message_b
+        )
+
+    def check_health(self):
+        conn = self.connection
+        if conn is None:
+            return
+        interval = getattr(conn, 'health_check_interval', 0)
+        if interval and time.time() > getattr(conn, 'next_health_check', 0):
+            conn.send_pubsub_command('PING', HEALTH_CHECK_MESSAGE)
+            self.health_check_response_counter += 1
+            conn.next_health_check = time.time() + interval
+
     async def subscribe(self, *args, **kwargs):
         names = self._flatten(args)
         handlers = {}
@@ -184,6 +222,33 @@ class PubSub:
         await self._ensure_connection()
         self.connection.send_pubsub_command('UNSUBSCRIBE', *names)
 
+    async def ssubscribe(self, *args, **kwargs):
+        names = self._flatten(args)
+        for k in kwargs:
+            names.append(k)
+        if not names:
+            return None
+        await self._ensure_connection()
+        self.connection.send_pubsub_command('SSUBSCRIBE', *names)
+        for a in names:
+            k = self._key(a)
+            self.shard_channels[k] = None
+            self.pending_unsubscribe_shard_channels.discard(k)
+        return None
+
+    async def sunsubscribe(self, *args):
+        names = self._flatten(args)
+        if names:
+            keys = [self._key(a) for a in names]
+        else:
+            keys = list(self.shard_channels.keys())
+        for k in keys:
+            self.pending_unsubscribe_shard_channels.add(k)
+        if self.connection is None and not keys:
+            return None
+        await self._ensure_connection()
+        self.connection.send_pubsub_command('SUNSUBSCRIBE', *names)
+
     async def punsubscribe(self, *args):
         names = self._flatten(args)
         if names:
@@ -204,7 +269,35 @@ class PubSub:
             raise RuntimeError(
                 'pubsub connection not set: did you forget to call subscribe() or psubscribe()?'
             )
-        return await self._next_frame(None if block else timeout)
+        deadline = None
+        if not block:
+            try:
+                deadline = time.time() + float(timeout)
+            except Exception:
+                deadline = time.time()
+        while True:
+            self.check_health()
+            if block:
+                wait_timeout = None
+            else:
+                remaining = 0.0
+                if deadline is not None:
+                    remaining = deadline - time.time()
+                    if remaining < 0:
+                        remaining = 0.0
+                wait_timeout = remaining
+            frame = await self._next_frame(wait_timeout)
+            if frame is None:
+                return None
+            if self.is_health_check_response(frame):
+                if self.health_check_response_counter > 0:
+                    self.health_check_response_counter -= 1
+                if block:
+                    continue
+                if deadline is not None and time.time() >= deadline:
+                    return None
+                continue
+            return frame
 
     async def get_message(self, ignore_subscribe_messages=False, timeout=0.0):
         if not self.subscribed and self.connection is None:
@@ -288,6 +381,8 @@ class PubSub:
             if message is not None:
                 yield message
 
+    get_sharded_message = get_message
+
     # ---- 关闭/复位 ----
 
     async def reset(self):
@@ -314,6 +409,7 @@ class PubSub:
         self.pending_unsubscribe_channels = set()
         self.pending_unsubscribe_patterns = set()
         self.pending_unsubscribe_shard_channels = set()
+        self.health_check_response_counter = 0
 
     async def aclose(self):
         await self.reset()

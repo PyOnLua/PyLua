@@ -1,0 +1,365 @@
+# redis.sentinel — Redis Sentinel 核心兼容层（主从发现、SentinelConnectionPool、ManagedConnection）
+# ============================================================================
+# 对齐 redis-py 8.x 的主要 API：Sentinel(sentinels, ...).master_for/slave_for/
+# replica_for、sentinel_* 命令、自动主地址切换与只读错误重连。离线 fake server 验证；
+# 真实 Sentinel 集群未在本机联调。
+# ============================================================================
+import random
+
+from redis.exceptions import ConnectionError, TimeoutError, ReadOnlyError, ResponseError
+from redis.connection import Connection, SSLConnection
+from redis.pool import ConnectionPool
+from redis.client import Redis
+from redis.commands.sentinel import SentinelCommands
+
+
+class MasterNotFoundError(ConnectionError):
+    pass
+
+
+class SlaveNotFoundError(ConnectionError):
+    pass
+
+
+ReplicaNotFoundError = SlaveNotFoundError
+
+
+class SentinelConnectionPoolProxy:
+    def __init__(
+        self,
+        connection_pool,
+        is_master,
+        check_connection,
+        service_name,
+        sentinel_manager,
+    ):
+        self.connection_pool_ref = connection_pool
+        self.is_master = is_master
+        self.check_connection = check_connection
+        self.service_name = service_name
+        self.sentinel_manager = sentinel_manager
+        self.reset()
+
+    def reset(self):
+        self.master_address = None
+        self.slave_rr_counter = None
+
+    def get_master_address(self):
+        master_address = self.sentinel_manager.discover_master(self.service_name)
+        if self.is_master and self.master_address != master_address:
+            self.master_address = master_address
+            pool = self.connection_pool_ref
+            if pool is not None:
+                try:
+                    pool.disconnect(inuse_connections=False)
+                except Exception:
+                    pass
+        return master_address
+
+    def rotate_slaves(self):
+        slaves = self.sentinel_manager.discover_slaves(self.service_name)
+        if slaves:
+            if self.slave_rr_counter is None:
+                self.slave_rr_counter = random.randint(0, len(slaves) - 1)
+            for _ in range(len(slaves)):
+                self.slave_rr_counter = (self.slave_rr_counter + 1) % len(slaves)
+                yield slaves[self.slave_rr_counter]
+        try:
+            yield self.get_master_address()
+        except MasterNotFoundError:
+            pass
+        raise SlaveNotFoundError("No slave found for %r" % (self.service_name,))
+
+    def rotate_replicas(self):
+        return self.rotate_slaves()
+
+
+class SentinelConnectionPool(ConnectionPool):
+    def __init__(self, service_name, sentinel_manager, **kwargs):
+        cc = kwargs.pop('connection_class', None)
+        ssl_flag = kwargs.pop('ssl', False)
+        if cc is None:
+            cc = SentinelManagedSSLConnection if ssl_flag else SentinelManagedConnection
+        self.is_master = kwargs.pop('is_master', True)
+        self.check_connection = kwargs.pop('check_connection', False)
+        self.service_name = service_name
+        self.sentinel_manager = sentinel_manager
+        ConnectionPool.__init__(self, connection_class=cc, **kwargs)
+        self.proxy = SentinelConnectionPoolProxy(
+            self,
+            self.is_master,
+            self.check_connection,
+            service_name,
+            sentinel_manager,
+        )
+        self.connection_kwargs['connection_pool'] = self.proxy
+
+    def __repr__(self):
+        role = 'master' if self.is_master else 'slave'
+        return '<%s(service=%s(%s))>' % (
+            self.__class__.__name__,
+            self.service_name,
+            role,
+        )
+
+    def reset(self):
+        ConnectionPool.reset(self)
+        self.proxy.reset()
+
+    @property
+    def master_address(self):
+        return self.proxy.master_address
+
+    def get_master_address(self):
+        return self.proxy.get_master_address()
+
+    def rotate_slaves(self):
+        return self.proxy.rotate_slaves()
+
+    def rotate_replicas(self):
+        return self.rotate_slaves()
+
+
+class SentinelManagedConnection(Connection):
+    def __init__(self, **kwargs):
+        pool = kwargs.pop('connection_pool', None)
+        Connection.__init__(self, **kwargs)
+        self.connection_pool = pool
+
+    def __repr__(self):
+        pool = self.connection_pool
+        svc = pool.service_name if pool is not None else '?'
+        return '<%s(service=%s,host=%s,port=%s)>' % (
+            self.__class__.__name__,
+            svc,
+            self.host,
+            self.port,
+        )
+
+    def connect_to(self, address):
+        self.host, self.port = address
+        Connection.connect(self)
+        pool = self.connection_pool
+        if pool is not None and pool.check_connection:
+            reply = self._raw_command('PING')
+            if reply not in (True, b'PONG', 'PONG'):
+                raise ConnectionError('Bad response from PING check connection')
+
+    def connect(self):
+        if self.is_connected:
+            return
+        pool = self.connection_pool
+        if pool is None:
+            return Connection.connect(self)
+        if pool.is_master:
+            return self.connect_to(pool.get_master_address())
+        last_err = None
+        for addr in pool.rotate_slaves():
+            try:
+                self.connect_to(addr)
+                return
+            except ConnectionError as e:
+                last_err = e
+                continue
+        if last_err is not None:
+            raise SlaveNotFoundError(
+                "No slave found for %r: %s" % (pool.service_name, last_err)
+            )
+        raise SlaveNotFoundError("No slave found for %r" % (pool.service_name,))
+
+    def read_response(
+        self,
+        disable_decoding=False,
+        timeout=None,
+        disconnect_on_error=True,
+        push_request=False,
+    ):
+        try:
+            return Connection.read_response(
+                self,
+                disable_decoding=disable_decoding,
+                timeout=timeout,
+                disconnect_on_error=disconnect_on_error,
+                push_request=push_request,
+            )
+        except ReadOnlyError:
+            pool = self.connection_pool
+            if pool is not None and pool.is_master:
+                self.disconnect()
+                raise ConnectionError('The previous master is now a slave')
+            raise
+
+
+class SentinelManagedSSLConnection(SentinelManagedConnection, SSLConnection):
+    pass
+
+
+class Sentinel(SentinelCommands):
+    def __init__(
+        self,
+        sentinels,
+        min_other_sentinels=0,
+        sentinel_kwargs=None,
+        force_master_ip=None,
+        **connection_kwargs
+    ):
+        if sentinel_kwargs is None:
+            sentinel_kwargs = {}
+            for k in connection_kwargs:
+                if k.startswith('socket_'):
+                    sentinel_kwargs[k] = connection_kwargs[k]
+        self.sentinel_kwargs = sentinel_kwargs
+        self.sentinels = []
+        for hostname, port in sentinels:
+            self.sentinels.append(Redis(hostname, port, **self.sentinel_kwargs))
+        self.min_other_sentinels = min_other_sentinels
+        self.connection_kwargs = connection_kwargs
+        self._force_master_ip = force_master_ip
+
+    def execute_command(self, *args, **kwargs):
+        once = bool(kwargs.pop('once', False))
+        return_responses = bool(kwargs.pop('return_responses', False))
+        if once:
+            response = random.choice(self.sentinels).execute_command(*args, **kwargs)
+            if return_responses:
+                return [response]
+            return True if response else False
+        responses = []
+        for sentinel in self.sentinels:
+            responses.append(sentinel.execute_command(*args, **kwargs))
+        if return_responses:
+            return responses
+        return all(responses)
+
+    def __repr__(self):
+        addresses = []
+        for s in self.sentinels:
+            kw = s.connection_pool.connection_kwargs
+            addresses.append('%s:%s' % (kw.get('host'), kw.get('port')))
+        return '<%s(sentinels=[%s])>' % (
+            self.__class__.__name__,
+            ','.join(addresses),
+        )
+
+    def close(self):
+        exc = None
+        for sentinel in self.sentinels:
+            try:
+                sentinel.close()
+            except Exception as e:
+                if exc is None:
+                    exc = e
+        if exc is not None:
+            raise exc
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    def check_master_state(self, state, service_name):
+        if not state.get('is_master') or state.get('is_sdown') or state.get('is_odown'):
+            return False
+        if state.get('num-other-sentinels', 0) < self.min_other_sentinels:
+            return False
+        return True
+
+    def discover_master(self, service_name):
+        collected_errors = []
+        for sentinel_no in range(len(self.sentinels)):
+            sentinel = self.sentinels[sentinel_no]
+            try:
+                masters = sentinel.sentinel_masters()
+            except (ConnectionError, TimeoutError) as e:
+                collected_errors.append('%s - %r' % (sentinel, e))
+                continue
+            if not isinstance(masters, dict):
+                continue
+            state = masters.get(service_name)
+            if state and self.check_master_state(state, service_name):
+                if sentinel_no != 0:
+                    self.sentinels[0], self.sentinels[sentinel_no] = (
+                        sentinel,
+                        self.sentinels[0],
+                    )
+                ip = self._force_master_ip
+                if ip is None:
+                    ip = state.get('ip')
+                return (ip, state.get('port'))
+        error_info = ''
+        if collected_errors:
+            error_info = ' : ' + ', '.join(collected_errors)
+        raise MasterNotFoundError(
+            'No master found for %r%s' % (service_name, error_info)
+        )
+
+    def filter_slaves(self, slaves):
+        alive = []
+        for slave in slaves:
+            if slave.get('is_odown') or slave.get('is_sdown'):
+                continue
+            alive.append((slave.get('ip'), slave.get('port')))
+        return alive
+
+    def filter_replicas(self, replicas):
+        return self.filter_slaves(replicas)
+
+    def discover_slaves(self, service_name):
+        for sentinel in self.sentinels:
+            try:
+                slaves = sentinel.sentinel_slaves(service_name)
+            except (ConnectionError, ResponseError, TimeoutError):
+                continue
+            if not slaves:
+                continue
+            slaves = self.filter_slaves(slaves)
+            if slaves:
+                return slaves
+        return []
+
+    def discover_replicas(self, service_name):
+        return self.discover_slaves(service_name)
+
+    def master_for(
+        self,
+        service_name,
+        redis_class=Redis,
+        connection_pool_class=SentinelConnectionPool,
+        **kwargs
+    ):
+        kwargs['is_master'] = True
+        connection_kwargs = dict(self.connection_kwargs)
+        connection_kwargs.update(kwargs)
+        return redis_class.from_pool(
+            connection_pool_class(service_name, self, **connection_kwargs)
+        )
+
+    def slave_for(
+        self,
+        service_name,
+        redis_class=Redis,
+        connection_pool_class=SentinelConnectionPool,
+        **kwargs
+    ):
+        kwargs['is_master'] = False
+        connection_kwargs = dict(self.connection_kwargs)
+        connection_kwargs.update(kwargs)
+        return redis_class.from_pool(
+            connection_pool_class(service_name, self, **connection_kwargs)
+        )
+
+    def replica_for(
+        self,
+        service_name,
+        redis_class=Redis,
+        connection_pool_class=SentinelConnectionPool,
+        **kwargs
+    ):
+        return self.slave_for(
+            service_name,
+            redis_class=redis_class,
+            connection_pool_class=connection_pool_class,
+            **kwargs
+        )

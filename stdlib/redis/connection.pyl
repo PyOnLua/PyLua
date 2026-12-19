@@ -107,6 +107,7 @@ class Connection(AbstractConnection):
         self._resp2_fallback = False
         self._native = None
         self._health_check_time = 0
+        self.next_health_check = 0
         self.handshake_metadata = None
         self.encoder = Encoder(encoding, encoding_errors, decode_responses)
 
@@ -153,6 +154,10 @@ class Connection(AbstractConnection):
         try:
             self._handshake()
             self._health_check_time = time.time()
+            if self.health_check_interval:
+                self.next_health_check = self._health_check_time + self.health_check_interval
+            else:
+                self.next_health_check = 0
         except Exception:
             self.disconnect()
             raise
@@ -240,6 +245,7 @@ class Connection(AbstractConnection):
                 pass
             self._native = None
         self._health_check_time = 0
+        self.next_health_check = 0
 
     def close(self):
         self.disconnect()
@@ -351,6 +357,8 @@ class Connection(AbstractConnection):
             if disconnect_on_error:
                 self.disconnect()
             raise
+        if self.health_check_interval:
+            self.next_health_check = time.time() + self.health_check_interval
         if _native.is_error_reply(raw):
             exc = parse_error(_error_text(raw))
             if disconnect_on_error and isinstance(exc, ConnectionError):
@@ -372,6 +380,7 @@ class Connection(AbstractConnection):
             self.send_command('PING')
             self.read_response()
             self._health_check_time = now
+            self.next_health_check = now + self.health_check_interval
         except Exception:
             self.disconnect()
             raise

@@ -1,0 +1,10 @@
+# redis_pubsub_worker — PubSub.run_in_thread 子线程顶层入口（轻量转发）
+# 说明：直接把模块级含类的 redis.* 作为 threads.spawn 目标时，子 VM 的类表引导在
+# GC 压力下存在框架崩溃风险；本顶层模块仅暴露转发函数，真正的 redis 导入在子线程
+# 函数体内完成（与 threads 的模块引用约定兼容）。
+
+
+def run(arg):
+    import redis.pubsub_worker
+
+    return redis.pubsub_worker.run(arg)

@@ -1,0 +1,16 @@
+# redis.commands.json.path — JSON path 包装（对齐 redis-py Path）
+class Path:
+    strPath = ''
+
+    @staticmethod
+    def root_path():
+        return '.'
+
+    def __init__(self, path):
+        self.strPath = path
+
+    def __str__(self):
+        return str(self.strPath)
+
+    def __repr__(self):
+        return self.strPath

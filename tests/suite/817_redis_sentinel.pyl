@@ -1,0 +1,125 @@
+# 817 — Sentinel 核心：主从发现、master_for/replica_for、sentinel_* 命令、
+# 只读错误（ReadOnlyError）触发主地址切换重连、MasterNotFoundError
+import threads
+import redis
+from redis.sentinel import MasterNotFoundError, SlaveNotFoundError
+
+
+def _bulk(v):
+    if isinstance(v, str):
+        v = v.encode('utf-8')
+    return b'$' + str(len(v)).encode('ascii') + b'\r\n' + v + b'\r\n'
+
+
+def frame(v):
+    if isinstance(v, list):
+        out = [b'*' + str(len(v)).encode('ascii') + b'\r\n']
+        for item in v:
+            out.append(frame(item))
+        return b''.join(out)
+    if isinstance(v, int):
+        return b':' + str(v).encode('ascii') + b'\r\n'
+    return _bulk(v)
+
+
+def state_flat(fields):
+    out = []
+    for k, v in fields:
+        out.append(k)
+        out.append(v)
+    return out
+
+
+# 先起 master / replica 后端，取得端口后构造 sentinel 应答
+master_map = {
+    'GET FOO': _bulk('bar'),
+    'SET FOO BAR': b'+OK\r\n',
+    'SET RO V': b"-READONLY You can't write against a read only replica.\r\n",
+    'PING': b'+PONG\r\n',
+}
+ch_m = threads.channel(4)
+t_m = threads.spawn('pyl_redis_fake_srv.serve_auto', args=(master_map, 1), channels=[ch_m])
+port_m = threads.recv(ch_m)
+
+replica_map = {
+    'GET FOO': _bulk('replica-bar'),
+    'PING': b'+PONG\r\n',
+}
+ch_r = threads.channel(4)
+t_r = threads.spawn('pyl_redis_fake_srv.serve_auto', args=(replica_map, 1), channels=[ch_r])
+port_r = threads.recv(ch_r)
+
+master_state = state_flat([
+    ('name', 'mymaster'),
+    ('ip', '127.0.0.1'),
+    ('port', port_m),
+    ('flags', 'master'),
+    ('num-other-sentinels', 0),
+    ('num-slaves', 1),
+    ('quorum', 1),
+])
+slave_alive = state_flat([
+    ('name', '127.0.0.1:%d' % port_r),
+    ('ip', '127.0.0.1'),
+    ('port', port_r),
+    ('flags', 'slave'),
+    ('master-link-status', 'ok'),
+])
+slave_down = state_flat([
+    ('name', '127.0.0.1:1'),
+    ('ip', '127.0.0.1'),
+    ('port', 1),
+    ('flags', 'slave,s_down'),
+])
+sentinel_map = {
+    'SENTINEL MASTERS': frame([master_state]),
+    'SENTINEL SLAVES MYMASTER': frame([slave_alive, slave_down]),
+    'SENTINEL GET-MASTER-ADDR-BY-NAME MYMASTER': frame(['127.0.0.1', port_m]),
+}
+ch_s = threads.channel(4)
+t_s = threads.spawn('pyl_redis_fake_srv.serve_auto', args=(sentinel_map, 1), channels=[ch_s])
+port_s = threads.recv(ch_s)
+
+sent = redis.Sentinel(
+    [('127.0.0.1', port_s)],
+    sentinel_kwargs={'protocol': 2, 'socket_timeout': 2.0},
+    protocol=2,
+    socket_timeout=2.0,
+)
+master = sent.master_for('mymaster', protocol=2)
+replica = sent.replica_for('mymaster', protocol=2)
+assert master.get('foo') == b'bar'
+assert master.set('foo', 'bar') is True
+assert replica.get('foo') == b'replica-bar'
+slaves = sent.discover_slaves('mymaster')
+assert slaves == [('127.0.0.1', port_r)], slaves
+masters_state = sent.sentinels[0].sentinel_masters()
+assert masters_state['mymaster']['port'] == port_m
+assert masters_state['mymaster']['is_master'] is True
+addr = sent.sentinel_get_master_addr_by_name('mymaster', return_responses=True)
+assert addr == [(b'127.0.0.1', port_m)], addr
+try:
+    sent.discover_master('missing')
+    raise AssertionError('expected MasterNotFoundError')
+except MasterNotFoundError:
+    pass
+try:
+    master.set('ro', 'v')
+    raise AssertionError('expected master demoted ConnectionError')
+except redis.ConnectionError as e:
+    assert 'previous master is now a slave' in str(e), str(e)
+assert master.connection_pool.master_address == ('127.0.0.1', port_m)
+master.close()
+replica.close()
+sent.close()
+
+recs_m = threads.join(t_m)
+recs_r = threads.join(t_r)
+recs_s = threads.join(t_s)
+assert [b'GET', b'foo'] in recs_m and [b'SET', b'foo', b'bar'] in recs_m, recs_m
+assert [b'GET', b'foo'] in recs_r, recs_r
+assert [b'SENTINEL', b'MASTERS'] in recs_s, recs_s
+assert [b'SENTINEL', b'Slaves', b'mymaster'] in recs_s or [b'SENTINEL', b'SLAVES', b'mymaster'] in recs_s, recs_s
+print('817 sentinel ok')
+
+print('817 done')

@@ -1,0 +1,144 @@
+# 816 — async shard PubSub（ssubscribe/sunsubscribe）+ 同步/异步 PubSub health_check
+import asyncio
+import time
+import threads
+import redis
+import redis.asyncio as aioredis
+
+
+def run_async(plan, coro_fn):
+    ch = threads.channel(4)
+    t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan,), channels=[ch])
+    port = threads.recv(ch)
+    try:
+        asyncio.run(coro_fn(port))
+    finally:
+        recs = threads.join(t)
+    return recs
+
+
+def run_sync(plan, fn):
+    ch = threads.channel(4)
+    t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan,), channels=[ch])
+    port = threads.recv(ch)
+    try:
+        a = fn(port)
+    finally:
+        recs = threads.join(t)
+    return a, recs
+
+
+# ---- 1) sync PubSub ssubscribe/sunsubscribe ----
+plan_sync_shard = [
+    {'reply': b'*3\r\n$10\r\nssubscribe\r\n$2\r\nsc\r\n:1\r\n'},
+    {'no_read': True, 'delay': 0.02, 'reply': b'*3\r\n$8\r\nsmessage\r\n$2\r\nsc\r\n$2\r\nhi\r\n'},
+    {'reply': b'*3\r\n$12\r\nsunsubscribe\r\n$2\r\nsc\r\n:0\r\n'},
+]
+
+
+def body_sync_shard(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+    ps = r.pubsub()
+    ps.ssubscribe('sc')
+    assert ps.subscribed is True
+    m = ps.get_message(timeout=1.0)
+    assert m == {'type': 'ssubscribe', 'pattern': None, 'channel': b'sc', 'data': 1}, m
+    m2 = ps.get_message(timeout=1.0)
+    assert m2 == {'type': 'smessage', 'pattern': None, 'channel': b'sc', 'data': b'hi'}, m2
+    ps.sunsubscribe('sc')
+    m3 = ps.get_message(timeout=1.0)
+    assert m3['type'] == 'sunsubscribe' and m3['channel'] == b'sc', m3
+    assert ps.subscribed is False
+    ps.close()
+    r.close()
+
+
+_, recs_sync_shard = run_sync(plan_sync_shard, body_sync_shard)
+assert recs_sync_shard == [[b'SSUBSCRIBE', b'sc'], [b'SUNSUBSCRIBE', b'sc']], recs_sync_shard
+print('816 sync shard pubsub ok')
+
+# ---- 2) async ssubscribe/smessage/sunsubscribe（RESP2） ----
+plan_async_shard = [
+    {'reply': b'*3\r\n$10\r\nssubscribe\r\n$2\r\nsc\r\n:1\r\n'},
+    {'no_read': True, 'delay': 0.02, 'reply': b'*3\r\n$8\r\nsmessage\r\n$2\r\nsc\r\n$2\r\nhi\r\n'},
+    {'reply': b'*3\r\n$12\r\nsunsubscribe\r\n$2\r\nsc\r\n:0\r\n'},
+]
+
+
+async def body_async_shard(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port, protocol=2)
+    ps = r.pubsub()
+    await ps.ssubscribe('sc')
+    assert ps.subscribed is True
+    m = await ps.get_sharded_message(timeout=1.0)
+    assert m == {'type': 'ssubscribe', 'pattern': None, 'channel': b'sc', 'data': 1}, m
+    m2 = await ps.get_message(timeout=1.0)
+    assert m2 == {'type': 'smessage', 'pattern': None, 'channel': b'sc', 'data': b'hi'}, m2
+    await ps.sunsubscribe('sc')
+    m3 = await ps.get_message(timeout=1.0)
+    assert m3['type'] == 'sunsubscribe' and m3['channel'] == b'sc', m3
+    assert ps.subscribed is False
+    await ps.aclose()
+    await r.aclose()
+
+
+recs_async_shard = run_async(plan_async_shard, body_async_shard)
+assert recs_async_shard == [[b'SSUBSCRIBE', b'sc'], [b'SUNSUBSCRIBE', b'sc']], recs_async_shard
+print('816 async shard pubsub ok')
+
+# ---- 3) async ssubscribe RESP3 PUSH ----
+plan_async_shard3 = [
+    {'reply': b'%1\r\n$6\r\nserver\r\n$5\r\nredis\r\n'},
+    {'reply': b'>3\r\n$10\r\nssubscribe\r\n$2\r\nsc\r\n:1\r\n'},
+    {'no_read': True, 'reply': b'>3\r\n$8\r\nsmessage\r\n$2\r\nsc\r\n$2\r\nhi\r\n'},
+    {'reply': b'>3\r\n$12\r\nsunsubscribe\r\n$2\r\nsc\r\n:0\r\n'},
+]
+
+
+async def body_async_shard3(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port)
+    ps = r.pubsub()
+    await ps.ssubscribe('sc')
+    m = await ps.get_message(timeout=1.0)
+    assert m['type'] == 'ssubscribe', m
+    m2 = await ps.get_message(timeout=1.0)
+    assert m2['type'] == 'smessage' and m2['data'] == b'hi', m2
+    await ps.sunsubscribe('sc')
+    m3 = await ps.get_message(timeout=1.0)
+    assert m3['type'] == 'sunsubscribe' and ps.subscribed is False, m3
+    await ps.aclose()
+    await r.aclose()
+
+
+recs_async_shard3 = run_async(plan_async_shard3, body_async_shard3)
+assert recs_async_shard3[0] == [b'HELLO', b'3'] and recs_async_shard3[1] == [b'SSUBSCRIBE', b'sc'], recs_async_shard3
+print('816 async shard resp3 push ok')
+
+# ---- 4) async PubSub health_check ----
+PONG_HEALTH = b'*2\r\n$4\r\npong\r\n$21\r\nredis-py-health-check\r\n'
+plan_async_health = [
+    {'reply': b'*3\r\n$9\r\nsubscribe\r\n$1\r\nh\r\n:1\r\n'},
+    {'reply': PONG_HEALTH},
+    {'no_read': True, 'delay': 0.02, 'reply': b'*3\r\n$7\r\nmessage\r\n$1\r\nh\r\n$2\r\nok\r\n'},
+]
+
+
+async def body_async_health(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port, protocol=2, health_check_interval=0.05)
+    ps = r.pubsub()
+    await ps.subscribe('h')
+    m = await ps.get_message(timeout=2.0)
+    assert m['type'] == 'subscribe', m
+    await asyncio.sleep(0.08)
+    m2 = await ps.get_message(timeout=2.0)
+    assert m2 == {'type': 'message', 'pattern': None, 'channel': b'h', 'data': b'ok'}, m2
+    await ps.aclose()
+    await r.aclose()
+
+
+recs_async_health = run_async(plan_async_health, body_async_health)
+assert recs_async_health[0] == [b'SUBSCRIBE', b'h'], recs_async_health
+assert recs_async_health[1] == [b'PING', b'redis-py-health-check'], recs_async_health
+print('816 async health check ok')
+
+print('816 done')

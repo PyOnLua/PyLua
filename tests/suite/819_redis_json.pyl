@@ -1,0 +1,130 @@
+# 819 — RedisJSON 模块命令：JSON/AsyncJSON 命名空间、编码/解码、回调表、Pipeline
+import asyncio
+import threads
+import redis
+import redis.asyncio as aioredis
+from redis.commands.json import JSON, AsyncJSON, FPHAType
+from redis.commands.json.path import Path
+from redis.exceptions import DataError
+
+
+def bulk(s):
+    if isinstance(s, str):
+        s = s.encode('utf-8')
+    return b'$' + str(len(s)).encode('ascii') + b'\r\n' + s + b'\r\n'
+
+
+# ---- 1) 同步 JSON 命名空间：全部主要命令 + 回调 ----
+plan = [
+    {'reply': b'+OK\r\n'},                              # JSON.SET
+    {'reply': bulk('{"a":1,"b":[1,2]}')},               # JSON.GET
+    {'reply': bulk('object')},                          # JSON.TYPE
+    {'reply': bulk('3')},                               # JSON.NUMINCRBY
+    {'reply': bulk('[3]')},                             # JSON.ARRAPPEND
+    {'reply': bulk('[1]')},                             # JSON.ARRINDEX
+    {'reply': bulk('[4]')},                             # JSON.ARRINSERT
+    {'reply': bulk('[4]')},                             # JSON.ARRLEN
+    {'reply': bulk('4')},                               # JSON.ARRPOP
+    {'reply': bulk('[3]')},                             # JSON.ARRTRIM
+    {'reply': bulk('["a","b"]')},                       # JSON.OBJKEYS
+    {'reply': bulk('2')},                               # JSON.OBJLEN
+    {'reply': b'*2\r\n$1\r\n1\r\n$-1\r\n'},             # JSON.MGET
+    {'reply': b'+OK\r\n'},                              # JSON.MERGE
+    {'reply': b'+OK\r\n'},                              # JSON.MSET
+    {'reply': bulk('true')},                            # JSON.TOGGLE
+    {'reply': bulk('3')},                               # JSON.STRLEN
+    {'reply': bulk('4')},                               # JSON.STRAPPEND
+    {'reply': b':1\r\n'},                               # JSON.CLEAR
+    {'reply': b':1\r\n'},                               # JSON.DEL
+    {'reply': b'+OK\r\n'},                              # pipeline JSON.SET
+    {'reply': bulk('{"k":1}')},                         # pipeline JSON.GET
+]
+
+
+def body(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+    j = r.json()
+    assert isinstance(j, JSON)
+    assert j.set('doc', '$', {'a': 1}) is True
+    assert j.get('doc', '$') == {'a': 1, 'b': [1, 2]}
+    assert j.type('doc', '$') == b'object'
+    assert j.numincrby('doc', '$.a', 2) == 3
+    assert j.arrappend('doc', '$.b', 3) == [3]
+    assert j.arrindex('doc', '$.b', 2) == [1]
+    assert j.arrinsert('doc', '$.b', 0, 0) == [4]
+    assert j.arrlen('doc', '$.b') == [4]
+    assert j.arrpop('doc', '$.b') == 4
+    assert j.arrtrim('doc', '$.b', 0, 2) == [3]
+    assert j.objkeys('doc', '$') == ['a', 'b']
+    assert j.objlen('doc', '$') == 2
+    assert j.mget(['doc', 'other'], '$.a') == [1, None]
+    assert j.merge('doc', '$', {'c': 2}) is True
+    assert j.mset([('doc', '$', {'x': 1})]) is True
+    assert j.toggle('doc', '$.flag') is True
+    assert j.strlen('doc', '$.a') == 3
+    assert j.strappend('doc', 'x') == 4
+    assert j.clear('doc', '$') == 1
+    assert j.delete('doc', '$') == 1
+    p = j.pipeline(transaction=False)
+    p.set('doc', '$', {'k': 1}).get('doc', '$')
+    out = p.execute()
+    assert out == [True, {'k': 1}], out
+    # 参数校验（不发送命令）
+    try:
+        j.set('doc', '$', {}, nx=True, xx=True)
+        raise AssertionError('expected nx/xx DataError')
+    except DataError:
+        pass
+    try:
+        j.debug('BAD')
+        raise AssertionError('expected debug DataError')
+    except DataError:
+        pass
+    assert FPHAType.from_value('fp32').value == 'FP32'
+    assert Path.root_path() == '.'
+    assert str(Path('$.a')) == '$.a'
+    r.close()
+
+
+ch = threads.channel(4)
+t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan,), channels=[ch])
+port = threads.recv(ch)
+try:
+    body(port)
+finally:
+    recs = threads.join(t)
+assert recs[0][:3] == [b'JSON.SET', b'doc', b'$'], recs[0]
+assert b'"a": 1' in recs[0][3] or b'"a":1' in recs[0][3], recs[0]
+assert recs[1][:4] == [b'JSON.GET', b'doc', b'$'], recs[1]
+assert recs[3][0] == b'JSON.NUMINCRBY' and recs[3][1] == b'doc' and recs[3][2] == b'$.a', recs[3]
+assert recs[12][0] == b'JSON.MGET' and recs[12][-1] == b'$.a', recs[12]
+assert recs[20][0] == b'JSON.SET' and recs[21][0] == b'JSON.GET', recs[20]
+print('819 json sync ok')
+
+# ---- 2) 异步 AsyncJSON 基本 set/get ----
+plan_async = [
+    {'reply': b'+OK\r\n'},
+    {'reply': bulk('{"n":5}')},
+]
+
+
+async def body_async(port):
+    r = aioredis.Redis(host='127.0.0.1', port=port, protocol=2)
+    j = r.json()
+    assert isinstance(j, AsyncJSON)
+    assert await j.set('d', '$', {'n': 5}) is True
+    assert await j.get('d', '$') == {'n': 5}
+    await r.aclose()
+
+
+ch2 = threads.channel(4)
+t2 = threads.spawn('pyl_redis_fake_srv.serve', args=(plan_async,), channels=[ch2])
+port2 = threads.recv(ch2)
+try:
+    asyncio.run(body_async(port2))
+finally:
+    recs2 = threads.join(t2)
+assert recs2[0][:3] == [b'JSON.SET', b'd', b'$'] and recs2[1][:3] == [b'JSON.GET', b'd', b'$'], recs2
+print('819 json async ok')
+
+print('819 done')

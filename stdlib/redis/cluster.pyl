@@ -1,0 +1,611 @@
+# redis.cluster — Redis Cluster 核心兼容层（槽路由/MOVED/ASK/CLUSTER SLOTS/基础 Pipeline）
+# ============================================================================
+# 精简实现：启动时从 startup_nodes 读取 CLUSTER SLOTS 建立槽表；单 key 命令按槽路由，
+# 多 key 校验同槽；MOVED 更新槽映射重试，ASK 在目标节点先发 ASKING 再重试；
+# 基础 ClusterPipeline 按节点分组执行并保持结果顺序。离线 fake server 验证；
+# 真实集群部署（拓扑刷新、读从节点、故障转移、WATCH 跨节点）未在本机联调。
+# ============================================================================
+from redis.crc import key_slot, REDIS_CLUSTER_HASH_SLOTS
+from redis.exceptions import (
+    ConnectionError,
+    TimeoutError,
+    ResponseError,
+    RedisClusterException,
+    ClusterDownError,
+    AskError,
+    MovedError,
+    TryAgainError,
+    ClusterCrossSlotError,
+    SlotNotCoveredError,
+)
+from redis.utils import parse_url, str_if_bytes
+from redis.client import Redis
+from redis.commands.keys import KeysCommands
+from redis.commands.strings import StringCommands
+from redis.commands.lists import ListCommands
+from redis.commands.hashes import HashCommands
+from redis.commands.sets import SetCommands
+from redis.commands.sorted_sets import SortedSetCommands
+from redis.commands.bitmaps import BitmapCommands
+from redis.commands.hyperloglog import HyperLogLogCommands
+from redis.commands.geo import GeoCommands
+from redis.commands.server import ServerCommands
+from redis.commands.pubsub_cmds import PubSubCommands
+from redis.commands.scripting import ScriptingCommands
+from redis.commands.streams import StreamCommands
+from redis._parsers.response_callbacks import (
+    CaseInsensitiveDict,
+    get_response_callbacks,
+    _get_response_callback,
+)
+
+SINGLE_KEY_COMMANDS = set('GET SET GETSET GETDEL GETEX SETNX SETEX PSETEX INCR INCRBY INCRBYFLOAT DECR DECRBY APPEND STRLEN GETRANGE SETRANGE EXPIRE PEXPIRE EXPIREAT PEXPIREAT TTL PTTL PERSIST TYPE LPUSH RPUSH LPUSHX RPUSHX LPOP RPOP LLEN LRANGE LINDEX LSET LREM LTRIM LINSERT LPOS HSET HSETNX HMSET HGET HMGET HGETALL HDEL HEXISTS HINCRBY HINCRBYFLOAT HKEYS HVALS HLEN HRANDFIELD HSCAN SADD SREM SMEMBERS SISMEMBER SCARD SPOP SRANDMEMBER SSCAN ZADD ZREM ZSCORE ZMSCORE ZRANK ZREVRANK ZCARD ZCOUNT ZINCRBY ZRANGE ZREVRANGE ZRANGEBYSCORE ZREVRANGEBYSCORE ZREMRANGEBYRANK ZREMRANGEBYSCORE ZPOPMAX ZPOPMIN ZSCAN SETBIT GETBIT BITCOUNT BITPOS PFADD GEOADD GEODIST GEOPOS GEOHASH GEOSEARCH GEORADIUS XADD XLEN XRANGE XREVRANGE XDEL XTRIM XGROUP XINFO XCLAIM XAUTOCLAIM XPENDING XACK JSON.SET JSON.GET JSON.DEL JSON.FORGET JSON.TYPE JSON.RESP JSON.CLEAR JSON.ARRAPPEND JSON.ARRINDEX JSON.ARRINSERT JSON.ARRLEN JSON.ARRPOP JSON.ARRTRIM JSON.NUMINCRBY JSON.NUMMULTBY JSON.OBJKEYS JSON.OBJLEN JSON.STRAPPEND JSON.STRLEN JSON.TOGGLE JSON.DEBUG'.split())
+
+MULTI_ALL_KEY_COMMANDS = set('EXISTS DEL UNLINK TOUCH MGET WATCH PFCOUNT PFMERGE SINTER SUNION SDIFF SINTERSTORE SUNIONSTORE SDIFFSTORE'.split())
+
+MULTI_PAIR_COMMANDS = set(('MSET', 'MSETNX'))
+TWO_KEY_COMMANDS = set(('RENAME', 'RENAMENX', 'LMOVE', 'RPOPLPUSH', 'SMOVE'))
+
+
+def _text(x):
+    return str_if_bytes(x)
+
+
+def _command_head(args):
+    if not args:
+        return ''
+    head = _text(args[0])
+    parts = head.split()
+    return parts[0].upper() if parts else ''
+
+
+def extract_keys(args, options=None):
+    if options is not None and options.get('keys') is not None:
+        return list(options.get('keys'))
+    if not args:
+        return []
+    cmd = _command_head(args)
+    if cmd in SINGLE_KEY_COMMANDS:
+        if len(args) >= 2:
+            return [args[1]]
+        return []
+    if cmd in MULTI_ALL_KEY_COMMANDS:
+        if cmd in ('SINTER', 'SUNION', 'SDIFF', 'SINTERSTORE', 'SUNIONSTORE', 'SDIFFSTORE'):
+            pass
+        return list(args[1:])
+    if cmd in MULTI_PAIR_COMMANDS:
+        keys = []
+        i = 1
+        while i + 1 < len(args):
+            keys.append(args[i])
+            i += 2
+        return keys
+    if cmd in TWO_KEY_COMMANDS:
+        return list(args[1:3])
+    if cmd == 'BITOP':
+        return list(args[2:])
+    if cmd in ('EVAL', 'EVALSHA'):
+        if len(args) >= 3:
+            try:
+                n = int(_text(args[2]))
+            except Exception:
+                n = 0
+            return list(args[3:3 + n])
+        return []
+    if cmd in ('XREAD', 'XREADGROUP'):
+        streams_idx = -1
+        for i in range(1, len(args)):
+            if _text(args[i]).upper() == 'STREAMS':
+                streams_idx = i
+                break
+        if streams_idx < 0:
+            return []
+        rest = len(args) - streams_idx - 1
+        n = rest // 2
+        return list(args[streams_idx + 1:streams_idx + 1 + n])
+    if cmd == 'JSON.MGET':
+        return list(args[1:len(args) - 1])
+    if cmd == 'JSON.MSET':
+        keys = []
+        i = 1
+        while i + 2 < len(args):
+            keys.append(args[i])
+            i += 3
+        return keys
+    return []
+
+
+def _parse_moved_target(err, default_host):
+    msg = str(err)
+    parts = msg.split()
+    if len(parts) >= 2:
+        try:
+            slot = int(parts[0])
+        except Exception:
+            slot = None
+        addr = parts[1]
+        if ':' in addr:
+            host, port_s = addr.rsplit(':', 1)
+            try:
+                port = int(port_s)
+            except Exception:
+                port = 6379
+        else:
+            host, port = addr, 6379
+        if not host:
+            host = default_host
+        return slot, host, port
+    return None, default_host, 6379
+
+
+class ClusterNode:
+    def __init__(self, host, port, server_type=None, redis_connection=None):
+        self.host = str_if_bytes(host)
+        self.port = int(port) if not isinstance(port, int) else port
+        self.name = '%s:%s' % (self.host, self.port)
+        self.server_type = server_type
+        self.redis_connection = redis_connection
+
+    def __repr__(self):
+        return '<ClusterNode %s>' % (self.name,)
+
+
+class NodesManager:
+    def __init__(self, startup_nodes, require_full_coverage=False, **connection_kwargs):
+        self.startup_nodes = {}
+        for node in startup_nodes:
+            if isinstance(node, dict):
+                n = ClusterNode(node.get('host', 'localhost'), node.get('port', 6379))
+            else:
+                n = node
+            self.startup_nodes[n.name] = n
+        if not self.startup_nodes:
+            raise RedisClusterException('RedisCluster requires at least one startup node')
+        self.require_full_coverage = require_full_coverage
+        self.connection_kwargs = connection_kwargs
+        self.nodes_cache = {}
+        self.slots_cache = {}
+        self.default_node = None
+        self._epoch = 0
+        self.initialize()
+
+    def create_redis_node(self, node):
+        kw = dict(self.connection_kwargs)
+        kw.pop('connection_pool', None)
+        r = Redis(host=node.host, port=node.port, **kw)
+        node.redis_connection = r
+        self.nodes_cache[node.name] = node
+        return r
+
+    def ensure_connection(self, node):
+        if node.redis_connection is None:
+            self.create_redis_node(node)
+        return node.redis_connection
+
+    def _parse_cluster_slots(self, raw, source_node):
+        if not isinstance(raw, list):
+            raise RedisClusterException('Unexpected CLUSTER SLOTS reply: %r' % (raw,))
+        found = False
+        for entry in raw:
+            if not isinstance(entry, (list, tuple)) or len(entry) < 3:
+                continue
+            try:
+                start = int(_text(entry[0]))
+                end = int(_text(entry[1]))
+            except Exception:
+                continue
+            master = entry[2]
+            if not isinstance(master, (list, tuple)) or len(master) < 2:
+                continue
+            host = _text(master[0]) if master[0] is not None else ''
+            if not host:
+                host = source_node.host
+            try:
+                port = int(_text(master[1]))
+            except Exception:
+                continue
+            name = '%s:%s' % (host, port)
+            node = self.nodes_cache.get(name)
+            if node is None:
+                node = self.startup_nodes.get(name)
+            if node is None:
+                node = ClusterNode(host, port)
+            if name == source_node.name and source_node.redis_connection is not None:
+                node.redis_connection = source_node.redis_connection
+            self.nodes_cache[name] = node
+            if start < 0:
+                start = 0
+            if end >= REDIS_CLUSTER_HASH_SLOTS:
+                end = REDIS_CLUSTER_HASH_SLOTS - 1
+            for slot in range(start, end + 1):
+                self.slots_cache[slot] = node
+            found = True
+        if not found:
+            raise RedisClusterException('CLUSTER SLOTS returned no slot ranges')
+        if self.require_full_coverage:
+            if len(self.slots_cache) < REDIS_CLUSTER_HASH_SLOTS:
+                raise RedisClusterException('Cluster doesn\'t cover the full 16384 slots')
+
+    def initialize(self):
+        self.nodes_cache = {}
+        self.slots_cache = {}
+        self.default_node = None
+        errors = []
+        for node in self.startup_nodes.values():
+            try:
+                r = node.redis_connection
+                if r is None:
+                    r = self.create_redis_node(node)
+                raw = r.execute_command('CLUSTER SLOTS')
+                self._parse_cluster_slots(raw, node)
+                if self.default_node is None:
+                    self.default_node = self.nodes_cache.get(node.name, node)
+                    if self.default_node.redis_connection is None:
+                        self.default_node.redis_connection = r
+                return
+            except Exception as e:
+                errors.append('%s: %s' % (node.name, e))
+                continue
+        raise RedisClusterException(
+            'Could not initialize cluster topology: %s' % ('; '.join(errors),)
+        )
+
+    def reinitialize(self):
+        self.initialize()
+        self._epoch += 1
+
+    def get_node_from_slot(self, slot):
+        node = self.slots_cache.get(slot)
+        if node is None:
+            raise SlotNotCoveredError('Slot %s is not covered by any node' % (slot,))
+        return node
+
+    def get_or_create_node(self, host, port):
+        name = '%s:%s' % (host, port)
+        node = self.nodes_cache.get(name)
+        if node is None:
+            node = ClusterNode(host, port)
+            self.nodes_cache[name] = node
+        return node
+
+    def update_slot(self, slot, host, port):
+        node = self.get_or_create_node(host, port)
+        self.slots_cache[slot] = node
+        return node
+
+    def get_node_by_name(self, name):
+        return self.nodes_cache.get(name)
+
+    def close(self):
+        seen = {}
+        for node in self.nodes_cache.values():
+            if node.redis_connection is not None:
+                seen[node.name] = node.redis_connection
+        for node in self.startup_nodes.values():
+            if node.redis_connection is not None:
+                seen[node.name] = node.redis_connection
+        for r in seen.values():
+            try:
+                r.close()
+            except Exception:
+                pass
+
+
+class RedisCluster(
+    KeysCommands,
+    StringCommands,
+    ListCommands,
+    HashCommands,
+    SetCommands,
+    SortedSetCommands,
+    BitmapCommands,
+    HyperLogLogCommands,
+    GeoCommands,
+    ServerCommands,
+    PubSubCommands,
+    ScriptingCommands,
+    StreamCommands,
+):
+    def __init__(
+        self,
+        host=None,
+        port=None,
+        startup_nodes=None,
+        require_full_coverage=False,
+        decode_responses=False,
+        **kwargs
+    ):
+        if startup_nodes is None:
+            startup_nodes = [{'host': host or '127.0.0.1', 'port': port or 6379}]
+        conn_kwargs = dict(kwargs)
+        conn_kwargs['decode_responses'] = decode_responses
+        for key in ('protocol', 'legacy_responses', 'encoding', 'encoding_errors'):
+            if key in kwargs:
+                conn_kwargs[key] = kwargs[key]
+        self._init_from_nodes(
+            startup_nodes,
+            require_full_coverage=require_full_coverage,
+            **conn_kwargs
+        )
+
+    def _init_from_nodes(
+        self,
+        startup_nodes,
+        require_full_coverage=False,
+        **conn_kwargs
+    ):
+        self._protocol = conn_kwargs.get('protocol')
+        self._legacy_responses = conn_kwargs.get('legacy_responses', True)
+        self._require_full_coverage = require_full_coverage
+        self.connection_kwargs = dict(conn_kwargs)
+        self.response_callbacks = CaseInsensitiveDict(
+            get_response_callbacks(self._protocol, self._legacy_responses)
+        )
+        self.nodes_manager = NodesManager(
+            startup_nodes,
+            require_full_coverage=require_full_coverage,
+            **conn_kwargs
+        )
+        self.startup_nodes = list(self.nodes_manager.startup_nodes.values())
+
+    def __repr__(self):
+        return '<%s nodes=%d>' % (
+            self.__class__.__name__,
+            len(self.nodes_manager.nodes_cache),
+        )
+
+    # ---- 配置访问 ----
+
+    def set_response_callback(self, command, callback):
+        self.response_callbacks[command] = callback
+        for node in self.nodes_manager.nodes_cache.values():
+            if node.redis_connection is not None:
+                node.redis_connection.set_response_callback(command, callback)
+        for node in self.nodes_manager.startup_nodes.values():
+            if node.redis_connection is not None:
+                node.redis_connection.set_response_callback(command, callback)
+
+    def get_response_callbacks(self):
+        return self.response_callbacks
+
+    def get_encoder(self):
+        node = self.nodes_manager.default_node
+        if node is not None:
+            return self._node_redis(node).get_encoder()
+        from redis._parsers.encoders import Encoder
+
+        kw = self.connection_kwargs
+        return Encoder(
+            kw.get('encoding', 'utf-8'),
+            kw.get('encoding_errors', 'strict'),
+            kw.get('decode_responses', False),
+        )
+
+    def get_connection_kwargs(self):
+        return dict(self.connection_kwargs)
+
+    def get_nodes(self):
+        return list(self.nodes_manager.nodes_cache.values())
+
+    def _node_redis(self, node):
+        r = node.redis_connection
+        if r is None:
+            r = self.nodes_manager.create_redis_node(node)
+            r.response_callbacks = CaseInsensitiveDict(self.response_callbacks)
+        return r
+
+    # ---- 单节点执行与路由 ----
+
+    def _execute_on_node(self, node, args, options, asking=False):
+        r = self._node_redis(node)
+        conn = r.connection_pool.get_connection(args[0])
+        try:
+            if asking:
+                conn.send_command('ASKING')
+                conn.read_response()
+            conn.send_command(*args)
+            res = r.parse_response(conn, args[0], **options)
+        except ResponseError:
+            r.connection_pool.release(conn)
+            raise
+        except Exception:
+            r.connection_pool._discard(conn)
+            raise
+        r.connection_pool.release(conn)
+        return res
+
+    def execute_command(self, *args, **options):
+        if not args:
+            raise ValueError('execute_command requires at least one argument')
+        keys = extract_keys(args, options)
+        slot = None
+        if keys:
+            slot = key_slot(keys[0])
+            for k in keys[1:]:
+                if key_slot(k) != slot:
+                    raise ClusterCrossSlotError(
+                        "Keys in request don't hash to the same slot"
+                    )
+        asking_node = None
+        last_error = None
+        retries = self.connection_kwargs.get('cluster_error_retry_attempts', 5)
+        if not isinstance(retries, int) or retries < 1:
+            retries = 5
+        for attempt in range(retries):
+            try:
+                if asking_node is not None:
+                    node = asking_node
+                    asking_node = None
+                    return self._execute_on_node(node, args, options, asking=True)
+                if slot is None:
+                    node = self.nodes_manager.default_node
+                    if node is None:
+                        self.nodes_manager.reinitialize()
+                        node = self.nodes_manager.default_node
+                else:
+                    node = self.nodes_manager.get_node_from_slot(slot)
+                return self._execute_on_node(node, args, options)
+            except MovedError as e:
+                last_error = e
+                s, host, port = _parse_moved_target(e, node.host if node else '127.0.0.1')
+                if s is not None:
+                    if slot is None:
+                        slot = s
+                    self.nodes_manager.update_slot(slot, host, port)
+                    continue
+                raise
+            except AskError as e:
+                last_error = e
+                s, host, port = _parse_moved_target(e, node.host if node else '127.0.0.1')
+                asking_node = self.nodes_manager.get_or_create_node(host, port)
+                continue
+            except (ClusterDownError, TryAgainError) as e:
+                last_error = e
+                continue
+            except SlotNotCoveredError:
+                try:
+                    self.nodes_manager.reinitialize()
+                    continue
+                except Exception as e2:
+                    last_error = e2
+                    raise
+        if last_error is not None:
+            raise last_error
+        raise RedisClusterException('Cluster command failed after retries')
+
+    # ---- Pipeline / 实例化 ----
+
+    def pipeline(self, transaction=True, shard_hint=None):
+        return ClusterPipeline(self, transaction=transaction, shard_hint=shard_hint)
+
+    def json(self, encoder=None, decoder=None):
+        from json import JSONDecoder, JSONEncoder
+        from redis.commands.json import JSON
+
+        if encoder is None:
+            encoder = JSONEncoder()
+        if decoder is None:
+            decoder = JSONDecoder()
+        return JSON(self, encoder=encoder, decoder=decoder)
+
+    @classmethod
+    def from_url(cls, url, **kwargs):
+        params = parse_url(url)
+        keep = dict(kwargs)
+        host = params.pop('host', keep.pop('host', '127.0.0.1'))
+        port = params.pop('port', keep.pop('port', 6379))
+        params.pop('connection_class', None)
+        params.pop('path', None)
+        params.pop('db', None)
+        merged = keep
+        merged.update(params)
+        startup_nodes = [{'host': host, 'port': port}]
+        return cls(startup_nodes=startup_nodes, **merged)
+
+    def close(self):
+        self.nodes_manager.close()
+
+    def disconnect(self):
+        self.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+class ClusterPipeline(RedisCluster):
+    def __init__(self, redis_cluster, transaction=True, shard_hint=None):
+        self.client = redis_cluster
+        self.nodes_manager = redis_cluster.nodes_manager
+        self.connection_kwargs = redis_cluster.connection_kwargs
+        self.response_callbacks = redis_cluster.response_callbacks
+        self._protocol = redis_cluster._protocol
+        self._legacy_responses = redis_cluster._legacy_responses
+        self.transaction = transaction
+        self.shard_hint = shard_hint
+        self.command_stack = []
+        self.watching = False
+        self.explicit_transaction = False
+        self.connection = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.reset()
+        return False
+
+    def __len__(self):
+        return len(self.command_stack)
+
+    def __bool__(self):
+        return True
+
+    def reset(self):
+        self.command_stack = []
+        self.watching = False
+        self.explicit_transaction = False
+
+    def close(self):
+        self.reset()
+
+    def multi(self):
+        self.explicit_transaction = True
+
+    def watch(self, *names):
+        raise RedisClusterException('WATCH is not supported by simplified ClusterPipeline')
+
+    def unwatch(self):
+        return True
+
+    def pipeline(self, transaction=True, shard_hint=None):
+        return ClusterPipeline(self.client, transaction=transaction, shard_hint=shard_hint)
+
+    def execute_command(self, *args, **options):
+        self.command_stack.append((args, options))
+        return self
+
+    def execute(self, raise_on_error=True):
+        if not self.command_stack:
+            return []
+        groups = []
+        by_name = {}
+        for idx in range(len(self.command_stack)):
+            args, options = self.command_stack[idx]
+            keys = extract_keys(args, options)
+            slot = None
+            if keys:
+                slot = key_slot(keys[0])
+                for k in keys[1:]:
+                    if key_slot(k) != slot:
+                        self.reset()
+                        raise ClusterCrossSlotError(
+                            "Keys in request don't hash to the same slot"
+                        )
+            if slot is None:
+                node = self.nodes_manager.default_node
+            else:
+                node = self.nodes_manager.get_node_from_slot(slot)
+            ent = by_name.get(node.name)
+            if ent is None:
+                ent = {'node': node, 'items': []}
+                by_name[node.name] = ent
+                groups.append(ent)
+            ent['items'].append((idx, args, options))
+        results = [None] * len(self.command_stack)
+        try:
+            for ent in groups:
+                node = ent['node']
+                r = self._node_redis(node)
+                np = r.pipeline(transaction=self.transaction)
+                for idx, args, options in ent['items']:
+                    np.execute_command(*args, **options)
+                sub = np.execute(raise_on_error=raise_on_error)
+                for pos in range(len(ent['items'])):
+                    results[ent['items'][pos][0]] = sub[pos]
+        finally:
+            self.reset()
+        return results

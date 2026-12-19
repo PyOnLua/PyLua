@@ -1,0 +1,203 @@
+# 815 — PubSub.run_in_thread（thread_shared 双向队列）、health_check PING 集成、
+# 同步 BlockingConnectionPool 超时等待语义
+import time
+import threads
+import redis
+import redis.exceptions as rexc
+
+
+def run_multi(plans, fn):
+    ch = threads.channel(4)
+    t = threads.spawn('pyl_redis_fake_srv.serve_multi', args=(plans,), channels=[ch])
+    port = threads.recv(ch)
+    try:
+        res = fn(port)
+    finally:
+        recs = threads.join(t)
+    return res, recs
+
+
+def run(plan, fn):
+    ch = threads.channel(4)
+    t = threads.spawn('pyl_redis_fake_srv.serve', args=(plan,), channels=[ch])
+    port = threads.recv(ch)
+    try:
+        res = fn(port)
+    finally:
+        recs = threads.join(t)
+    return res, recs
+
+
+ACK_SUB = b'*3\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n:1\r\n'
+MSG_FRAME = b'*3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$5\r\nhello\r\n'
+ACK_UNSUB = b'*3\r\n$11\r\nunsubscribe\r\n$2\r\nch\r\n:0\r\n'
+
+# ---- 1) run_in_thread：运行中控制订阅 + 经 thread_shared 回传消息 + 退订/停止 ----
+plan1 = [
+    {'reply': ACK_SUB},
+    {'no_read': True, 'delay': 0.05, 'reply': MSG_FRAME},
+    {'reply': ACK_UNSUB},
+]
+
+
+def body1(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+    ps = r.pubsub()
+    t = ps.run_in_thread(sleep_time=0.01, daemon=True)
+    ps.subscribe('ch')
+    assert ps.subscribed is True
+    m = ps.get_message(timeout=15.0)
+    assert m == {'type': 'subscribe', 'pattern': None, 'channel': b'ch', 'data': 1}, m
+    m2 = ps.get_message(timeout=15.0)
+    assert m2 == {'type': 'message', 'pattern': None, 'channel': b'ch', 'data': b'hello'}, m2
+    ps.unsubscribe('ch')
+    m3 = ps.get_message(timeout=15.0)
+    assert m3['type'] == 'unsubscribe' and m3['channel'] == b'ch', m3
+    assert ps.subscribed is False
+    ps.close()
+    t.join(timeout=15.0)
+    r.close()
+
+
+res1, recs1 = run_multi([plan1], body1)
+assert recs1[0] == [[b'SUBSCRIBE', b'ch'], [b'UNSUBSCRIBE', b'ch']], recs1
+print('815 run_in_thread control ok')
+
+# ---- 2) 启动前已订阅：主连接关闭，worker 重放订阅并回传 ----
+plan2_main = [{'reply': ACK_SUB}]
+plan2_worker = [
+    {'reply': ACK_SUB},
+    {'no_read': True, 'delay': 0.03, 'reply': MSG_FRAME},
+]
+
+
+def body2(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+    ps = r.pubsub()
+    ps.subscribe('ch')
+    assert ps.subscribed is True
+    t = ps.run_in_thread(sleep_time=0.01, daemon=True)
+    m = ps.get_message(timeout=15.0)
+    assert m['type'] == 'subscribe' and m['channel'] == b'ch', m
+    m2 = ps.get_message(timeout=15.0)
+    assert m2['type'] == 'message' and m2['data'] == b'hello', m2
+    ps.close()
+    t.join(timeout=15.0)
+    r.close()
+
+
+res2, recs2 = run_multi([plan2_main, plan2_worker], body2)
+assert recs2[0][0] == [b'SUBSCRIBE', b'ch'], recs2[0]
+assert recs2[1][0] == [b'SUBSCRIBE', b'ch'], recs2[1]
+print('815 run_in_thread replay ok')
+
+# ---- 3) worker 连接断开 → 主线程 get_message 抛 ConnectionError ----
+plan3 = [
+    {'reply': ACK_SUB},
+    {'no_read': True, 'close': True},
+]
+
+
+def body3(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+    ps = r.pubsub()
+    t = ps.run_in_thread(sleep_time=0.01, daemon=True)
+    ps.subscribe('ch')
+    m = ps.get_message(timeout=15.0)
+    assert m['type'] == 'subscribe', m
+    try:
+        ps.get_message(timeout=15.0)
+        raise AssertionError('expected ConnectionError')
+    except rexc.ConnectionError:
+        pass
+    ps.close()
+    t.join(timeout=15.0)
+    r.close()
+
+
+run_multi([plan3], body3)
+print('815 run_in_thread error ok')
+
+# ---- 4) exception_handler 接管 worker 错误 ----
+plan4 = [
+    {'reply': ACK_SUB},
+    {'no_read': True, 'close': True},
+]
+
+
+def body4(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2)
+    ps = r.pubsub()
+    seen = []
+
+    def handler(exc, pub, th):
+        seen.append((str(exc), pub is ps, th))
+
+    t = ps.run_in_thread(sleep_time=0.01, daemon=True, exception_handler=handler)
+    ps.subscribe('ch')
+    m = ps.get_message(timeout=15.0)
+    assert m['type'] == 'subscribe', m
+    res = ps.get_message(timeout=15.0)
+    assert res is None
+    assert len(seen) == 1 and seen[0][1] is True and seen[0][2] is t, seen
+    ps.close()
+    t.join(timeout=15.0)
+    r.close()
+
+
+run_multi([plan4], body4)
+print('815 run_in_thread exception_handler ok')
+
+# ---- 5) 同步 PubSub health_check：到期发 PING 并忽略 pong ----
+PONG_HEALTH = b'*2\r\n$4\r\npong\r\n$21\r\nredis-py-health-check\r\n'
+plan5 = [
+    {'reply': b'*3\r\n$9\r\nsubscribe\r\n$1\r\nh\r\n:1\r\n'},
+    {'reply': PONG_HEALTH},
+    {'no_read': True, 'delay': 0.02, 'reply': b'*3\r\n$7\r\nmessage\r\n$1\r\nh\r\n$2\r\nok\r\n'},
+]
+
+
+def body5(port):
+    r = redis.Redis(host='127.0.0.1', port=port, protocol=2, health_check_interval=0.05)
+    ps = r.pubsub()
+    ps.subscribe('h')
+    m = ps.get_message(timeout=15.0)
+    assert m['type'] == 'subscribe', m
+    time.sleep(0.08)
+    m2 = ps.get_message(timeout=15.0)
+    assert m2 == {'type': 'message', 'pattern': None, 'channel': b'h', 'data': b'ok'}, m2
+    ps.close()
+    r.close()
+
+
+res5, recs5 = run(plan5, body5)
+assert recs5[0] == [b'SUBSCRIBE', b'h'], recs5
+assert recs5[1] == [b'PING', b'redis-py-health-check'], recs5
+print('815 pubsub health check ok')
+
+# ---- 6) BlockingConnectionPool 池满等待到 timeout 抛 No connection available. ----
+plan6 = [{'reply': b'+PONG\r\n'}]
+
+
+def body6(port):
+    pool = redis.BlockingConnectionPool(
+        host='127.0.0.1', port=port, protocol=2, max_connections=1, timeout=0.05
+    )
+    c1 = pool.get_connection()
+    t0 = time.time()
+    try:
+        pool.get_connection()
+        raise AssertionError('expected pool timeout')
+    except rexc.ConnectionError as e:
+        elapsed = time.time() - t0
+        assert 'No connection available.' in str(e), str(e)
+        assert elapsed >= 0.03, elapsed
+    pool.release(c1)
+    pool.disconnect()
+    return True
+
+
+run(plan6, body6)
+print('815 blocking pool timeout ok')
+
+print('815 done')

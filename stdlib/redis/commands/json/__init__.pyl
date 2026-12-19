@@ -1,0 +1,243 @@
+# redis.commands.json — RedisJSON 命名空间（JSON/AsyncJSON + 命令回调注册 + Pipeline）
+import os
+from json import JSONDecodeError, JSONDecoder, JSONEncoder, loads
+
+from redis._parsers.helpers import (
+    apply_module_callbacks,
+    get_legacy_responses,
+    get_protocol_version,
+    nativestr,
+)
+from redis.commands.json.commands import FPHAType, JSONCommands
+from redis.commands.json.decoders import bulk_of_jsons, decode_list
+from redis.commands.json.path import Path
+
+
+class _JSONBase(JSONCommands):
+    def __init__(self, client, version=None, decoder=JSONDecoder(), encoder=JSONEncoder()):
+        module_callbacks = {
+            'JSON.ARRPOP': self._decode,
+            'JSON.DEBUG': self._decode,
+            'JSON.GET': self._decode,
+            'JSON.MERGE': lambda r: r and nativestr(r) == 'OK',
+            'JSON.MGET': bulk_of_jsons(self._decode),
+            'JSON.MSET': lambda r: r and nativestr(r) == 'OK',
+            'JSON.RESP': self._decode,
+            'JSON.SET': lambda r: r and nativestr(r) == 'OK',
+            'JSON.TOGGLE': self._decode,
+        }
+        resp2_callbacks = {
+            'JSON.ARRAPPEND': self._decode,
+            'JSON.ARRINDEX': self._decode,
+            'JSON.ARRINSERT': self._decode,
+            'JSON.ARRLEN': self._decode,
+            'JSON.ARRTRIM': self._decode,
+            'JSON.CLEAR': int,
+            'JSON.DEL': int,
+            'JSON.FORGET': int,
+            'JSON.GET': self._decode,
+            'JSON.NUMINCRBY': lambda r, **kwargs: self._decode(r),
+            'JSON.NUMMULTBY': lambda r, **kwargs: self._decode(r),
+            'JSON.OBJKEYS': self._decode,
+            'JSON.STRAPPEND': self._decode,
+            'JSON.OBJLEN': self._decode,
+            'JSON.STRLEN': self._decode,
+            'JSON.TOGGLE': self._decode,
+        }
+        resp3_callbacks = {}
+        resp2_unified = {
+            'JSON.CLEAR': int,
+            'JSON.DEL': int,
+            'JSON.FORGET': int,
+            'JSON.NUMINCRBY': self._decode_json_numop,
+            'JSON.NUMMULTBY': self._decode_json_numop,
+            'JSON.RESP': self._decode_resp_command_unified,
+            'JSON.TYPE': lambda r: [r] if r is not None else r,
+        }
+        resp3_unified = {
+            'JSON.TYPE': lambda r: None if r == [None] else r,
+        }
+        resp3_to_resp2_legacy = {
+            'JSON.NUMINCRBY': self._decode_resp3_legacy_numop,
+            'JSON.NUMMULTBY': self._decode_resp3_legacy_numop,
+            'JSON.OBJKEYS': self._decode,
+            'JSON.RESP': self._resp_floats_to_str_command,
+            'JSON.TYPE': lambda r: r[0] if isinstance(r, list) and len(r) == 1 else r,
+        }
+        self.client = client
+        self.execute_command = client.execute_command
+        self.MODULE_VERSION = version
+        self._MODULE_CALLBACKS = apply_module_callbacks(
+            get_protocol_version(self.client),
+            get_legacy_responses(self.client),
+            common=module_callbacks,
+            resp2=resp2_callbacks,
+            resp3=resp3_callbacks,
+            resp2_unified=resp2_unified,
+            resp3_unified=resp3_unified,
+            resp3_to_resp2_legacy=resp3_to_resp2_legacy,
+        )
+        for key in self._MODULE_CALLBACKS:
+            self.client.set_response_callback(key, self._MODULE_CALLBACKS[key])
+        self.__encoder__ = encoder
+        self.__decoder__ = decoder
+
+    def _decode(self, obj):
+        if obj is None:
+            return None
+        if isinstance(obj, (bytes, bytearray)):
+            s = bytes(obj).decode('utf-8', 'replace')
+        elif isinstance(obj, str):
+            s = obj
+        else:
+            return decode_list(obj)
+        try:
+            x = self.__decoder__.decode(s)
+            if x is None:
+                return decode_list(obj)
+            return x
+        except Exception:
+            return decode_list(obj)
+
+    def _decode_json_numop(self, obj, **kwargs):
+        if obj is None:
+            return obj
+        result = self._decode(obj)
+        if not isinstance(result, list):
+            result = [result]
+        return result
+
+    def _decode_resp3_legacy_numop(self, obj, **kwargs):
+        result = self._decode(obj)
+        path = kwargs.get('_json_path')
+        if (
+            isinstance(path, str)
+            and not path.startswith('$')
+            and isinstance(result, list)
+            and len(result) == 1
+        ):
+            return result[0]
+        return result
+
+    def _decode_resp_command_unified(self, obj):
+        return self._convert_resp_floats(self._decode(obj))
+
+    def _resp_floats_to_str_command(self, obj):
+        return self._resp_floats_to_str(self._decode(obj))
+
+    @staticmethod
+    def _convert_resp_floats(obj):
+        if isinstance(obj, list):
+            return [_JSONBase._convert_resp_floats(item) for item in obj]
+        if isinstance(obj, (str, bytes)):
+            value = bytes(obj).decode('utf-8', 'replace') if isinstance(obj, bytes) else obj
+            try:
+                return float(value)
+            except (ValueError, OverflowError):
+                return obj
+        return obj
+
+    @staticmethod
+    def _resp_floats_to_str(obj):
+        if isinstance(obj, list):
+            return [_JSONBase._resp_floats_to_str(item) for item in obj]
+        if isinstance(obj, float):
+            return str(obj)
+        return obj
+
+    def _encode(self, obj):
+        return self.__encoder__.encode(obj)
+
+    def pipeline(self, transaction=True, shard_hint=None):
+        client = self.client
+        if getattr(client, 'nodes_manager', None) is not None:
+            from redis.commands.json import ClusterPipeline
+
+            p = ClusterPipeline(client, transaction=transaction, shard_hint=shard_hint)
+        elif self._is_async_client:
+            p = AsyncPipeline(
+                client.connection_pool,
+                client.response_callbacks,
+                transaction,
+                shard_hint,
+            )
+        else:
+            p = Pipeline(
+                client.connection_pool,
+                client.response_callbacks,
+                transaction,
+                shard_hint,
+            )
+        p._encode = self._encode
+        p._decode = self._decode
+        return p
+
+
+class JSON(_JSONBase):
+    _is_async_client = False
+
+
+class AsyncJSON(_JSONBase):
+    _is_async_client = True
+
+    async def set_file(
+        self,
+        name,
+        path,
+        file_name,
+        nx=False,
+        xx=False,
+        decode_keys=False,
+        fpha=None,
+    ):
+        with open(file_name) as fp:
+            file_content = loads(fp.read())
+        return await self.set(
+            name, path, file_content, nx=nx, xx=xx, decode_keys=decode_keys, fpha=fpha
+        )
+
+    async def set_path(
+        self,
+        json_path,
+        root_folder,
+        nx=False,
+        xx=False,
+        decode_keys=False,
+        fpha=None,
+    ):
+        set_files_result = {}
+        for root, dirs, files in os.walk(root_folder):
+            for file in files:
+                file_path = os.path.join(root, file)
+                try:
+                    file_name = file_path.rsplit('.')[0]
+                    await self.set_file(
+                        file_name,
+                        json_path,
+                        file_path,
+                        nx=nx,
+                        xx=xx,
+                        decode_keys=decode_keys,
+                        fpha=fpha,
+                    )
+                    set_files_result[file_path] = True
+                except JSONDecodeError:
+                    set_files_result[file_path] = False
+        return set_files_result
+
+
+import redis.pipeline as _sync_pipeline  # noqa: E402
+import redis.asyncio.pipeline as _async_pipeline  # noqa: E402
+import redis.cluster as _cluster  # noqa: E402
+
+
+class Pipeline(JSONCommands, _sync_pipeline.Pipeline):
+    pass
+
+
+class AsyncPipeline(JSONCommands, _async_pipeline.Pipeline):
+    pass
+
+
+class ClusterPipeline(JSONCommands, _cluster.ClusterPipeline):
+    pass

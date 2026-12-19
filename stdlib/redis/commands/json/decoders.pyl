@@ -1,0 +1,55 @@
+# redis.commands.json.decoders — JSON 回复解码辅助（对齐 redis-py）
+from redis._parsers.helpers import nativestr
+
+
+def bulk_of_jsons(d):
+    def _f(b):
+        if b is None:
+            return b
+        for index in range(len(b)):
+            item = b[index]
+            if item is not None:
+                b[index] = d(item)
+        return b
+
+    return _f
+
+
+def decode_dict_keys(obj):
+    newobj = {}
+    for k in obj:
+        if isinstance(k, bytes):
+            newobj[k.decode('utf-8')] = obj[k]
+        else:
+            newobj[k] = obj[k]
+    return newobj
+
+
+def unstring(obj):
+    if not isinstance(obj, str):
+        return obj
+    s = obj
+    if not s:
+        return obj
+    dot = -1
+    for i in range(len(s)):
+        c = s[i]
+        if c == '.' and dot < 0:
+            dot = i
+        elif c < '0' or c > '9':
+            return obj
+    if dot > 0 and dot < len(s) - 1:
+        return float(s)
+    if dot < 0:
+        return int(s)
+    return obj
+
+
+def decode_list(b):
+    if isinstance(b, list):
+        return [nativestr(obj) for obj in b]
+    if isinstance(b, bytes):
+        return unstring(nativestr(b))
+    if isinstance(b, str):
+        return unstring(b)
+    return b

@@ -1,1 +1,2 @@
 # redis.commands — 命令 mixin 包（按数据结构/功能分类；对外 API 对齐 redis-py）
+from redis.commands.sentinel import SentinelCommands

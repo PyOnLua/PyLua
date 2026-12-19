@@ -32,6 +32,13 @@ from redis.connection import (
 )
 from redis.pool import ConnectionPool, BlockingConnectionPool
 from redis.client import Redis, StrictRedis
+from redis.sentinel import (
+    Sentinel,
+    SentinelConnectionPool,
+    SentinelManagedConnection,
+    SentinelManagedSSLConnection,
+)
+from redis.cluster import RedisCluster, ClusterNode
 from redis.utils import from_url as _utils_from_url
 
 

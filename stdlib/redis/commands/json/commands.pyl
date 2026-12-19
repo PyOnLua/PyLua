@@ -1,0 +1,238 @@
+# redis.commands.json.commands — RedisJSON 命令 mixin（对齐 redis-py JSONCommands）
+import os
+from json import JSONDecodeError, loads
+
+from redis.exceptions import DataError
+from redis.commands.json.path import Path
+from redis.commands.json.decoders import decode_dict_keys
+
+
+class _FPHAMember:
+    def __init__(self, value):
+        self.value = value
+
+    def __repr__(self):
+        return 'FPHAType.%s' % (self.value,)
+
+
+class FPHAType:
+    BF16 = _FPHAMember('BF16')
+    FP16 = _FPHAMember('FP16')
+    FP32 = _FPHAMember('FP32')
+    FP64 = _FPHAMember('FP64')
+
+    @staticmethod
+    def from_value(value):
+        if isinstance(value, _FPHAMember):
+            return value
+        v = str(value).upper()
+        for name in ('BF16', 'FP16', 'FP32', 'FP64'):
+            m = getattr(FPHAType, name)
+            if m.value == v:
+                return m
+        raise DataError('Invalid FPHA type: %s' % (value,))
+
+
+class JSONCommands:
+    def _encode(self, obj):
+        raise NotImplementedError
+
+    def arrappend(self, name, path=Path.root_path(), *args):
+        pieces = [name, str(path)]
+        for o in args:
+            pieces.append(self._encode(o))
+        return self.execute_command('JSON.ARRAPPEND', *pieces)
+
+    def arrindex(self, name, path, scalar, start=None, stop=None):
+        pieces = [name, str(path), self._encode(scalar)]
+        if start is not None:
+            pieces.append(start)
+            if stop is not None:
+                pieces.append(stop)
+        return self.execute_command('JSON.ARRINDEX', *pieces, keys=[name])
+
+    def arrinsert(self, name, path, index, *args):
+        pieces = [name, str(path), index]
+        for o in args:
+            pieces.append(self._encode(o))
+        return self.execute_command('JSON.ARRINSERT', *pieces)
+
+    def arrlen(self, name, path=Path.root_path()):
+        return self.execute_command('JSON.ARRLEN', name, str(path), keys=[name])
+
+    def arrpop(self, name, path=Path.root_path(), index=-1):
+        return self.execute_command('JSON.ARRPOP', name, str(path), index)
+
+    def arrtrim(self, name, path, start, stop):
+        return self.execute_command('JSON.ARRTRIM', name, str(path), start, stop)
+
+    def type(self, name, path=Path.root_path()):
+        return self.execute_command('JSON.TYPE', name, str(path), keys=[name])
+
+    def resp(self, name, path=Path.root_path()):
+        return self.execute_command('JSON.RESP', name, str(path), keys=[name])
+
+    def objkeys(self, name, path=Path.root_path()):
+        return self.execute_command('JSON.OBJKEYS', name, str(path), keys=[name])
+
+    def objlen(self, name, path=Path.root_path()):
+        return self.execute_command('JSON.OBJLEN', name, str(path), keys=[name])
+
+    def numincrby(self, name, path, number):
+        path = str(path)
+        return self.execute_command(
+            'JSON.NUMINCRBY', name, path, self._encode(number), _json_path=path
+        )
+
+    def nummultby(self, name, path, number):
+        path = str(path)
+        return self.execute_command(
+            'JSON.NUMMULTBY', name, path, self._encode(number), _json_path=path
+        )
+
+    def clear(self, name, path=Path.root_path()):
+        return self.execute_command('JSON.CLEAR', name, str(path))
+
+    def delete(self, key, path=Path.root_path()):
+        return self.execute_command('JSON.DEL', key, str(path))
+
+    forget = delete
+
+    def get(self, name, *args, no_escape=False):
+        pieces = [name]
+        if no_escape:
+            pieces.append('noescape')
+        if len(args) == 0:
+            pieces.append(Path.root_path())
+        else:
+            for p in args:
+                pieces.append(str(p))
+        try:
+            return self.execute_command('JSON.GET', *pieces, keys=[name])
+        except TypeError:
+            return None
+
+    def mget(self, keys, path):
+        pieces = []
+        for k in keys:
+            pieces.append(k)
+        pieces.append(str(path))
+        return self.execute_command('JSON.MGET', *pieces, keys=keys)
+
+    def set(
+        self,
+        name,
+        path,
+        obj,
+        nx=False,
+        xx=False,
+        decode_keys=False,
+        fpha=None,
+    ):
+        if decode_keys:
+            obj = decode_dict_keys(obj)
+        pieces = [name, str(path), self._encode(obj)]
+        if nx and xx:
+            raise DataError(
+                'nx and xx are mutually exclusive: use one, the other or neither - but not both'
+            )
+        elif nx:
+            pieces.append('NX')
+        elif xx:
+            pieces.append('XX')
+        if fpha is not None:
+            pieces.extend(['FPHA', FPHAType.from_value(fpha).value])
+        return self.execute_command('JSON.SET', *pieces)
+
+    def mset(self, triplets):
+        pieces = []
+        for triplet in triplets:
+            pieces.extend([triplet[0], str(triplet[1]), self._encode(triplet[2])])
+        return self.execute_command('JSON.MSET', *pieces)
+
+    def merge(self, name, path, obj, decode_keys=False):
+        if decode_keys:
+            obj = decode_dict_keys(obj)
+        pieces = [name, str(path), self._encode(obj)]
+        return self.execute_command('JSON.MERGE', *pieces)
+
+    def set_file(
+        self,
+        name,
+        path,
+        file_name,
+        nx=False,
+        xx=False,
+        decode_keys=False,
+        fpha=None,
+    ):
+        with open(file_name) as fp:
+            file_content = loads(fp.read())
+        return self.set(
+            name, path, file_content, nx=nx, xx=xx, decode_keys=decode_keys, fpha=fpha
+        )
+
+    def set_path(
+        self,
+        json_path,
+        root_folder,
+        nx=False,
+        xx=False,
+        decode_keys=False,
+        fpha=None,
+    ):
+        set_files_result = {}
+        for root, dirs, files in os.walk(root_folder):
+            for file in files:
+                file_path = os.path.join(root, file)
+                try:
+                    file_name = file_path.rsplit('.')[0]
+                    self.set_file(
+                        file_name,
+                        json_path,
+                        file_path,
+                        nx=nx,
+                        xx=xx,
+                        decode_keys=decode_keys,
+                        fpha=fpha,
+                    )
+                    set_files_result[file_path] = True
+                except JSONDecodeError:
+                    set_files_result[file_path] = False
+        return set_files_result
+
+    def strlen(self, name, path=None):
+        pieces = [name]
+        if path is not None:
+            pieces.append(str(path))
+        return self.execute_command('JSON.STRLEN', *pieces, keys=[name])
+
+    def toggle(self, name, path=Path.root_path()):
+        return self.execute_command('JSON.TOGGLE', name, str(path))
+
+    def strappend(self, name, value, path=Path.root_path()):
+        pieces = [name, str(path), self._encode(value)]
+        return self.execute_command('JSON.STRAPPEND', *pieces)
+
+    def debug(self, subcommand, key=None, path=Path.root_path()):
+        valid_subcommands = ['MEMORY', 'HELP']
+        if subcommand not in valid_subcommands:
+            raise DataError(
+                'The only valid subcommands are %s' % (str(valid_subcommands),)
+            )
+        pieces = [subcommand]
+        if subcommand == 'MEMORY':
+            if key is None:
+                raise DataError('No key specified')
+            pieces.append(key)
+            pieces.append(str(path))
+        return self.execute_command('JSON.DEBUG', *pieces)
+
+    def jsonget(self, *args, **kwargs):
+        return self.get(*args, **kwargs)
+
+    def jsonmget(self, *args, **kwargs):
+        return self.mget(*args, **kwargs)
+
+    def jsonset(self, *args, **kwargs):
+        return self.set(*args, **kwargs)

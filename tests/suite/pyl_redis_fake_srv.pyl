@@ -152,3 +152,92 @@ def serve_multi(ch, plans):
         except Exception:
             pass
     return all_recs
+
+
+def _argv_key(args):
+    parts = []
+    for a in args:
+        parts.append(a.decode('utf-8', 'replace') if isinstance(a, (bytes, bytearray)) else str(a))
+    return ' '.join(parts).upper()
+
+
+def _auto_loop(srv, reply_map, max_conns=1, default_reply=b'+OK\r\n'):
+    records = []
+    for _c in range(max_conns):
+        conn, addr = srv.accept()
+        rd = _Reader(conn)
+        try:
+            while True:
+                args = rd.read_cmd()
+                if args is None:
+                    break
+                records.append(args)
+                key = _argv_key(args)
+                rep = reply_map.get(key)
+                if rep is None:
+                    first = key.split(' ')[0] if key else ''
+                    rep = reply_map.get(first)
+                if rep is None:
+                    rep = default_reply
+                if rep:
+                    try:
+                        conn.sendall(rep)
+                    except Exception:
+                        break
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return records
+
+
+def serve_auto(ch, reply_map, max_conns=1, default_reply=b'+OK\r\n'):
+    '自动应答服务端：按命令全大写文本（空格连接）或首词查 reply_map；依次处理 max_conns 条连接'
+    srv, port = socket.listen(0, '127.0.0.1')
+    threads.send(ch, port)
+    try:
+        return _auto_loop(srv, reply_map, max_conns=max_conns, default_reply=default_reply)
+    finally:
+        try:
+            srv.close()
+        except Exception:
+            pass
+
+
+def _resp_bulk(v):
+    if isinstance(v, str):
+        v = v.encode('utf-8')
+    return b'$' + str(len(v)).encode('ascii') + b'\r\n' + v + b'\r\n'
+
+
+def _resp_array_obj(v):
+    if isinstance(v, (list, tuple)):
+        out = [b'*' + str(len(v)).encode('ascii') + b'\r\n']
+        for item in v:
+            out.append(_resp_array_obj(item))
+        return b''.join(out)
+    if isinstance(v, int):
+        return b':' + str(v).encode('ascii') + b'\r\n'
+    return _resp_bulk(v)
+
+
+def serve_cluster_slots(ch, ranges, reply_map, max_conns=1, default_reply=b'+OK\r\n'):
+    'Cluster 节点服务端：ranges=[(start,end,host,port)]，port=0 表示本服务端端口；自动应答 CLUSTER SLOTS'
+    srv, port = socket.listen(0, '127.0.0.1')
+    threads.send(ch, port)
+    entries = []
+    for item in ranges:
+        start, end, host, p = item[0], item[1], item[2], item[3]
+        if p == 0:
+            p = port
+        entries.append([start, end, [host, p, 'node']])
+    rm = dict(reply_map)
+    rm['CLUSTER SLOTS'] = _resp_array_obj(entries)
+    try:
+        return _auto_loop(srv, rm, max_conns=max_conns, default_reply=default_reply)
+    finally:
+        try:
+            srv.close()
+        except Exception:
+            pass

@@ -1,0 +1,142 @@
+# redis.pubsub_worker — PubSub.run_in_thread 的子线程入口（独立 VM + 独立连接）
+# ============================================================================
+# 主 VM 经顶层转发模块 redis_pubsub_worker.run 启动子线程，参数只含共享区 id 与
+# 可序列化连接参数；帧与订阅控制命令经 thread_shared.Queue 双向传递。
+# 子线程不持有/调用主 VM 的回调；消息由主线程 get_message/listen 消费时派发。
+# ============================================================================
+import time
+import serialize
+import thread_shared
+from redis.connection import Connection, UnixDomainSocketConnection, SSLConnection
+from redis.exceptions import ResponseError
+
+HEALTH_CHECK_MESSAGE = 'redis-py-health-check'
+
+
+def _push(inbox, kind, payload):
+    data = serialize.dumps((kind, payload))
+    try:
+        inbox.put(data, timeout=1.0)
+        return True
+    except Exception:
+        return False
+
+
+def _send_frame(inbox, flags, resp):
+    data = serialize.dumps(('frame', resp))
+    while flags.load_i32(0) == 0:
+        try:
+            inbox.put(data, timeout=0.05)
+            return True
+        except TimeoutError:
+            pass
+        except Exception:
+            return False
+    return False
+
+
+def _handle_control(conn, ctrl, flags, inbox):
+    while True:
+        try:
+            raw = ctrl.recv(timeout=0)
+        except TimeoutError:
+            return True
+        except Exception:
+            return False
+        try:
+            item = serialize.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(item, tuple) or len(item) < 1:
+            continue
+        op = item[0]
+        if op == 'stop':
+            flags.store_i32(0, 1)
+            return True
+        if op == 'cmd' and len(item) >= 2:
+            args = item[1]
+            try:
+                conn.send_command(*args)
+            except Exception as e:
+                _push(inbox, 'connerr', str(e))
+                flags.store_i32(0, 1)
+                return False
+    return True
+
+
+def run(arg):
+    inbox_id, ctrl_id, flags_id, cls_name, conn_kwargs, chans, pats, shards, poll = arg
+    inbox = thread_shared.attach(inbox_id)
+    ctrl = thread_shared.attach(ctrl_id)
+    flags = thread_shared.attach(flags_id)
+    conn = None
+    try:
+        if cls_name == 'UnixDomainSocketConnection':
+            cls = UnixDomainSocketConnection
+        elif cls_name == 'SSLConnection':
+            cls = SSLConnection
+        else:
+            cls = Connection
+        kwargs = dict(conn_kwargs)
+        kwargs.pop('connection_pool', None)
+        kwargs['mode'] = 'nonblocking'
+        conn = cls(**kwargs)
+        conn.connect()
+
+        if chans:
+            conn.send_command('SUBSCRIBE', *chans)
+        if pats:
+            conn.send_command('PSUBSCRIBE', *pats)
+        if shards:
+            conn.send_command('SSUBSCRIBE', *shards)
+
+        hc_b = conn.encoder.encode(HEALTH_CHECK_MESSAGE)
+        if conn.decode_responses:
+            hc_resp = ['pong', HEALTH_CHECK_MESSAGE]
+        else:
+            hc_resp = [b'pong', hc_b]
+        hc_count = 0
+
+        while flags.load_i32(0) == 0:
+            if not _handle_control(conn, ctrl, flags, inbox):
+                break
+            if flags.load_i32(0) != 0:
+                break
+            if conn.health_check_interval and time.time() > conn.next_health_check:
+                try:
+                    conn.send_command('PING', HEALTH_CHECK_MESSAGE)
+                    conn.next_health_check = time.time() + conn.health_check_interval
+                    hc_count += 1
+                except Exception as e:
+                    _push(inbox, 'connerr', str(e))
+                    flags.store_i32(0, 1)
+                    break
+            try:
+                resp = conn.read_response(push_request=True, timeout=poll)
+            except ResponseError as e:
+                _push(inbox, 'resperr', str(e))
+                continue
+            except Exception as e:
+                _push(inbox, 'connerr', str(e))
+                flags.store_i32(0, 1)
+                break
+            if resp is None:
+                continue
+            if resp == hc_resp and hc_count > 0:
+                hc_count -= 1
+                continue
+            if not _send_frame(inbox, flags, resp):
+                break
+    except Exception as e:
+        _push(inbox, 'connerr', str(e))
+    finally:
+        if conn is not None:
+            try:
+                conn.disconnect()
+            except Exception:
+                pass
+        try:
+            flags.store_i32(0, 1)
+        except Exception:
+            pass
+    return 0
