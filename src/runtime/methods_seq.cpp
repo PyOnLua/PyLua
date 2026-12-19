@@ -615,8 +615,16 @@ static Value m_gen_close(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         bool errored;
         Value r = pyl_resume(vm, co, VAL_NONE, &errored);
         if (errored) {
-            if (exc_is_genexit(vm, r))
-                return VAL_NONE; // 未捕获的正常退出
+            if (exc_is_genexit(vm, r)) {
+                // 正常关闭：GeneratorExit 展开期间收集的 traceback 帧不得泄漏到后续异常。
+                vm.tb_frames_n = 0;
+                vm.tb_est = 0;
+                vm.tb.len = 0;
+                vm.err = VAL_NONE;
+                vm.err_pending = 0;
+                vm.mon_throw = 0;
+                return VAL_NONE;
+            }
             pyl_throw(vm, r);    // finally 抛出的其他异常传播
         }
         if (co->status == CO_SUSPENDED)

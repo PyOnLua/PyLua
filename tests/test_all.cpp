@@ -3899,7 +3899,7 @@ static void test_inline_coroutine_resume() {
   Value v;
   CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "ok"), &v));
   CHECK(v == VAL_TRUE);
-  CHECK(vm.inl_call_count >= 3);  // send(41) + next(h) + yield-from 续跑等
+  CHECK(vm.inl_call_count == 0);  // 阶段3：InlineResume 已禁用，统一走栈式 Fiber
   uint64_t c0 = vm.inl_call_count;
   const char* src2 =
       "def gf():\n"
@@ -4000,7 +4000,7 @@ static void test_inline_coroutine_resume() {
   env = (Dict*)v_ptr(vm.co->roots[p_env]);
   CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "ok2"), &v));
   CHECK(v == VAL_TRUE);
-  CHECK(vm.inl_call_count >= c0 + 8);  // 首帧 next/send + throw 注入/恢复
+  CHECK(vm.inl_call_count == c0);  // 阶段3：InlineResume 已禁用，无内联恢复计数
   uint64_t c1 = vm.inl_call_count;
   const char* src3 =
       "clean3 = []\n"
@@ -4018,7 +4018,7 @@ static void test_inline_coroutine_resume() {
   env = (Dict*)v_ptr(vm.co->roots[p_env]);
   CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "ok3"), &v));
   CHECK(v == VAL_TRUE);
-  CHECK(vm.inl_call_count >= c1 + 2);  // next 首帧 + close 注入均走内联
+  CHECK(vm.inl_call_count == c1);  // 阶段3：InlineResume 已禁用
   gc_unpin(vm, p_env);
   vm_destroy(vmp);
   mark("[inflcoro] done\n");
