@@ -70,6 +70,27 @@ static Value nf_alive(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     return co->status != CO_DEAD ? VAL_TRUE : VAL_FALSE;
 }
 
+static Value nf_enable_preempt(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1 || !(v_is_ptr(vm.co->stack[args_base]) &&
+                       v_ptr(vm.co->stack[args_base])->tt == T_COROUTINE))
+        pyl_error(vm, EXC_TYPE, "_enable_preempt() expected Fiber");
+    Coroutine *co = (Coroutine *)v_ptr(vm.co->stack[args_base]);
+    uint32_t ticks = 1000;
+    if (nargs >= 2) {
+        int64_t v = 0;
+        Value tv = vm.co->stack[args_base + 1];
+        if (v_is_int(tv))
+            v = v_int(tv);
+        if (v > 0)
+            ticks = (uint32_t)v;
+    }
+    co->green_mode = 1;
+    co->green_due = 0;
+    co->green_quantum = ticks;
+    co->green_ticks = ticks;
+    return VAL_NONE;
+}
+
 void rt_register_fiber(VM &vm) {
     Module *m = stdlib_new_module(vm, "fiber");
     stdlib_mod_fn(vm, m, "Fiber", nf_fiber);
@@ -79,6 +100,7 @@ void rt_register_fiber(VM &vm) {
     stdlib_mod_fn(vm, m, "suspend", nf_yield);
     stdlib_mod_fn(vm, m, "current", nf_current);
     stdlib_mod_fn(vm, m, "alive", nf_alive);
+    stdlib_mod_fn(vm, m, "_enable_preempt", nf_enable_preempt);
     // getattr(fiber, 'yield') 形式（Python 语法不能直接写 fiber.yield）
     pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "yield", nf_yield);
 }

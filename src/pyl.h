@@ -1053,6 +1053,11 @@ struct Coroutine {
     uint32_t co_roots_idx; // 在 vm.gc.co_roots 中的下标（O(1) 摘除；UINT32_MAX = 未登记）
     Upvalue *open_upvals;  // 本协程栈上的开放 upvalue 降序链（per-Coroutine）
     FiberContext *fiber_ctx; // 平台 C 栈上下文（阶段3接入；lazy 创建）
+    // 阶段11：GreenThread 协作式安全点抢占（仅 green_mode=1 的 Fiber 生效）
+    uint8_t green_mode;
+    uint8_t green_due;
+    uint32_t green_quantum;
+    uint32_t green_ticks;
 };
 
 // ---- 调试体系：监控事件 / 帧对象 ----

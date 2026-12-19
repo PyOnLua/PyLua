@@ -1,0 +1,17 @@
+import greenthread as gt
+
+gt.set_switch_interval(20)
+log = []
+
+def worker(name, n):
+    for i in range(n):
+        log.append(name)
+
+t1 = gt.spawn(worker, "A", 100)
+t2 = gt.spawn(worker, "B", 100)
+gt.run()
+changes = 0
+for i in range(1, len(log)):
+    if log[i] != log[i - 1]:
+        changes += 1
+print(len(log), changes > 0, t1.done, t2.done)

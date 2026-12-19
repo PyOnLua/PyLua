@@ -108,6 +108,7 @@ bool inl_resume_begin(VM& vm, Coroutine* g, Instruction* caller_pc, uint8_t reg,
                       uint8_t mode, uint8_t kind, Value arg, InlineResume** out_ir);
 bool inl_try_close_generator(VM& vm, Value selfv, Instruction* pc_at, uint8_t reg);
 void inl_resume_end(VM& vm, InlineResume* ir, bool has_value, Value v);
+bool pyl_green_preempt_take(VM& vm, Instruction* pc, CallInfo* ci);
 
 // ---- vm_exc.cpp ----
 void tb_pending_clear(VM& vm);

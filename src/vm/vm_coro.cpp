@@ -501,6 +501,10 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     co->asyncgen = 0;
     co->may_young = 1; // 新建：字段/栈可能持有幼年引用，先按"需要扫描"处理
     co->fiber_ctx = nullptr; // 阶段3：Fiber C 栈上下文在首次 resume lazy 创建
+    co->green_mode = 0;
+    co->green_due = 0;
+    co->green_quantum = 0;
+    co->green_ticks = 0;
     gc_track_coroutine(vm, (GCObject *)co);
     // 协程出生即老年代；终结资格随 CO_SUSPENDED 动态变化，先入候选表避免全老年代复活扫描。
     if (vm.gc.heap)
@@ -556,6 +560,24 @@ static Value co_die_exit(VM &vm, Coroutine *co, ResumeFrame *rf, Value val, bool
 static bool mon_py_resume_guarded(VM &vm, CallInfo *ci) {
     // 新轨：monitor 回调抛 PylThrown 时由 pyl_resume 的统一 catch 恢复协程/帧状态。
     mon_py_start(vm, ci, true);
+    return true;
+}
+
+bool pyl_green_preempt_take(VM &vm, Instruction *pc, CallInfo *ci) {
+    Coroutine *co = vm.co;
+    if (!co || !co->green_due)
+        return false;
+    co->green_due = 0;
+    co->pc = pc;
+    co->ci = ci;
+    co->status = CO_SUSPENDED;
+    co->yield_value = VAL_NONE;
+    co->err_flag = 0;
+    Coroutine *caller = co->prev;
+    if (!caller)
+        return false;
+    caller->status = CO_RUNNING;
+    vm.co = caller;
     return true;
 }
 

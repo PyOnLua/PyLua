@@ -5,6 +5,17 @@
 namespace pyl {
 
 static inline bool gc_backedge_due(VM &vm) {
+    // GreenThread 安全点抢占 tick（仅 green_mode 协程生效）：每安全点 tick 计数，
+    // 到期置 green_due 并返回 true，由回边分支调用 pyl_green_preempt_take 切回调度器。
+    if (__builtin_expect(vm.co && vm.co->green_mode, 0)) {
+        if (vm.co->green_ticks > 1) {
+            vm.co->green_ticks--;
+        } else {
+            vm.co->green_ticks = vm.co->green_quantum ? vm.co->green_quantum : 1000;
+            vm.co->green_due = 1;
+            return true;
+        }
+    }
     GC &g = vm.gc;
     // Ctrl+C：信号处理器只置位，回边是紧循环里唯一稳定到达的安全点（审计-16 H6）。
     if (__builtin_expect(g.heap ? g.heap->peek_interrupt() : mm::InterruptSource::peek(), 0))
@@ -3376,6 +3387,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                     pc += off;
                     if (off < 0 && __builtin_expect(gc_backedge_due(vm), 0)) {
                         gc_safepoint_blocked(vm);
+                        if (pyl_green_preempt_take(vm, pc, ci)) return ExecOutcome{VAL_NONE, 1};
                         VM_BREAK();
                     }
                     if (mon_ran) {
@@ -3404,6 +3416,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                         pc += off;
                         if (off < 0 && __builtin_expect(gc_backedge_due(vm), 0)) {
                             gc_safepoint_blocked(vm);
+                            if (pyl_green_preempt_take(vm, pc, ci)) return ExecOutcome{VAL_NONE, 1};
                             reentered = true;
                         }
                     }
@@ -3433,6 +3446,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                         pc += off;
                         if (off < 0 && __builtin_expect(gc_backedge_due(vm), 0)) {
                             gc_safepoint_blocked(vm);
+                            if (pyl_green_preempt_take(vm, pc, ci)) return ExecOutcome{VAL_NONE, 1};
                             reentered = true;
                         }
                     }
@@ -3477,11 +3491,13 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                                         pc += 1;
                                         if (__builtin_expect(gc_backedge_due(vm), 0))
                                             gc_safepoint_blocked(vm);
+                                            if (pyl_green_preempt_take(vm, pc, ci)) return ExecOutcome{VAL_NONE, 1};
                                         VM_BREAK();
                                     }
                                     pc += 1;
                                     if (__builtin_expect(gc_backedge_due(vm), 0)) {
                                         gc_safepoint_blocked(vm);
+                                        if (pyl_green_preempt_take(vm, pc, ci)) return ExecOutcome{VAL_NONE, 1};
                                         VM_BREAK();
                                     }
                                     DISPATCH_NEXT();
@@ -3525,6 +3541,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                                         // 回边 GC 轮询（与 FORLOOP 数值快路径同律：热循环唯一安全点）
                                         if (__builtin_expect(gc_backedge_due(vm), 0)) {
                                             gc_safepoint_blocked(vm);
+                                            if (pyl_green_preempt_take(vm, pc, ci)) return ExecOutcome{VAL_NONE, 1};
                                             reentered = true;
                                         }
                                         if (reentered) {
@@ -3620,6 +3637,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                             pc += 1; // 有值：跳过随后的 JMP（exit）
                             if (__builtin_expect(gc_backedge_due(vm), 0)) {
                                 gc_safepoint_blocked(vm);
+                                if (pyl_green_preempt_take(vm, pc, ci)) return ExecOutcome{VAL_NONE, 1};
                                 reentered = true;
                             }
                             if (reentered) {
@@ -3657,6 +3675,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                             pc += 1;
                             if (__builtin_expect(gc_backedge_due(vm), 0)) {
                                 gc_safepoint_blocked(vm);
+                                if (pyl_green_preempt_take(vm, pc, ci)) return ExecOutcome{VAL_NONE, 1};
                                 reentered = true;
                             }
                             if (reentered) {
@@ -3710,6 +3729,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                                         pc += 1;
                                         if (__builtin_expect(gc_backedge_due(vm), 0)) {
                                             gc_safepoint_blocked(vm);
+                                            if (pyl_green_preempt_take(vm, pc, ci)) return ExecOutcome{VAL_NONE, 1};
                                             reentered = true;
                                         }
                                         if (reentered) {

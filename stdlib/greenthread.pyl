@@ -5,11 +5,13 @@ _READY = []
 _RUNNING = False
 _ALL = []
 _BY_ID = {}
+_SWITCH_INTERVAL = [1000]
 
 
 class GreenThread:
     def __init__(self, fn, *args):
         self._ft = fiber.Fiber(fn, *args)
+        fiber._enable_preempt(self._ft, _SWITCH_INTERVAL[0])
         self._id = id(self._ft)
         self._done = False
         self._result = None
@@ -104,12 +106,8 @@ def stats():
 
 
 def set_switch_interval(n):
-    # 预留：VM safepoint 抢占接入前的脚本侧接口
-    _SWITCH_INTERVAL[0] = int(n)
+    _SWITCH_INTERVAL[0] = max(1, int(n))
 
 
 def get_switch_interval():
     return _SWITCH_INTERVAL[0]
-
-
-_SWITCH_INTERVAL = [1000]
