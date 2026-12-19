@@ -1,0 +1,34 @@
+import greenthread as gt
+
+gt.set_switch_interval(10)
+mutex = gt.FiberMutex()
+shared = [0]
+inside = [0]
+errors = []
+
+def worker(n):
+    for i in range(n):
+        mutex.acquire()
+        inside[0] += 1
+        if inside[0] != 1:
+            errors.append('overlap')
+        shared[0] += 1
+        gt.yield_()
+        inside[0] -= 1
+        mutex.release()
+
+t1 = gt.spawn(worker, 20)
+t2 = gt.spawn(worker, 20)
+gt.run()
+print(shared[0], len(errors), mutex.locked())
+print(t1.done, t2.done)
+
+sem = gt.FiberSemaphore(2)
+ev = gt.FiberEvent()
+ev.set()
+cond_m = gt.FiberMutex()
+cond = gt.FiberCondition(cond_m)
+tok = gt.CancellationToken()
+child = tok.child()
+tok.cancel("stop")
+print(ev.is_set(), sem.acquire(False), cond_m.locked(), child.is_cancelled(), tok.reason)

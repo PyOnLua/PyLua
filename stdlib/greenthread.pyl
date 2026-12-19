@@ -111,3 +111,236 @@ def set_switch_interval(n):
 
 def get_switch_interval():
     return _SWITCH_INTERVAL[0]
+
+
+# ---- 协程级同步原语（Fiber-aware；等待使用 yield_ 让出，不阻塞 OS Thread）----
+class FiberMutex:
+    def __init__(self):
+        self._locked = False
+        self._owner = None
+
+    def acquire(self, blocking=True):
+        while self._locked:
+            if not blocking:
+                return False
+            yield_(None)
+        self._locked = True
+        self._owner = current()
+        return True
+
+    def release(self):
+        if not self._locked:
+            raise RuntimeError('release unlocked FiberMutex')
+        self._locked = False
+        self._owner = None
+
+    def locked(self):
+        return self._locked
+
+    def __enter__(self):
+        self.acquire(True)
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
+class FiberRecursiveMutex(FiberMutex):
+    def __init__(self):
+        FiberMutex.__init__(self)
+        self._count = 0
+
+    def acquire(self, blocking=True):
+        me = current()
+        if self._locked and self._owner is me:
+            self._count += 1
+            return True
+        ok = FiberMutex.acquire(self, blocking)
+        if ok:
+            self._count = 1
+        return ok
+
+    def release(self):
+        if not self._locked:
+            raise RuntimeError('release unlocked FiberRecursiveMutex')
+        self._count -= 1
+        if self._count == 0:
+            FiberMutex.release(self)
+
+
+class FiberSemaphore:
+    def __init__(self, value=1):
+        self._value = int(value)
+
+    def acquire(self, blocking=True):
+        while self._value <= 0:
+            if not blocking:
+                return False
+            yield_(None)
+        self._value -= 1
+        return True
+
+    def release(self, n=1):
+        self._value += int(n)
+
+    def __enter__(self):
+        self.acquire(True)
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
+class FiberEvent:
+    """事件通知原语（与消息 FiberEvent 区分；语义同 threading.Event）。"""
+    def __init__(self):
+        self._flag = False
+
+    def set(self):
+        self._flag = True
+
+    def clear(self):
+        self._flag = False
+
+    def is_set(self):
+        return self._flag
+
+    def wait(self, timeout=None):
+        while not self._flag:
+            yield_(None)
+        return True
+
+
+class FiberCondition:
+    def __init__(self, lock):
+        self._lock = lock
+        self._seq = 0
+
+    def notify(self, n=1):
+        self._seq += int(n)
+
+    def notify_all(self):
+        self._seq += 1
+
+    def wait(self):
+        seq = self._seq
+        self._lock.release()
+        while self._seq == seq:
+            yield_(None)
+        self._lock.acquire(True)
+        return True
+
+
+class FiberRWLock:
+    def __init__(self):
+        self._readers = 0
+        self._writer = False
+
+    def acquire_read(self):
+        while self._writer:
+            yield_(None)
+        self._readers += 1
+        return True
+
+    def release_read(self):
+        if self._readers > 0:
+            self._readers -= 1
+
+    def acquire_write(self):
+        while self._writer or self._readers > 0:
+            yield_(None)
+        self._writer = True
+        return True
+
+    def release_write(self):
+        self._writer = False
+
+
+class FiberBarrier:
+    def __init__(self, parties):
+        self._parties = int(parties)
+        self._waiting = 0
+        self._seq = 0
+
+    def wait(self):
+        self._seq0 = self._seq
+        marker = self._seq
+        self._waiting += 1
+        if self._waiting >= self._parties:
+            self._waiting = 0
+            self._seq += 1
+            return True
+        while self._seq == marker:
+            yield_(None)
+        return True
+
+
+class CancellationToken:
+    def __init__(self):
+        self._cancelled = False
+        self._reason = None
+        self._children = []
+
+    @property
+    def token(self):
+        return self
+
+    def child(self):
+        c = CancellationToken()
+        self._children.append(c)
+        if self._cancelled:
+            c.cancel(self._reason)
+        return c
+
+    def cancel(self, reason=None):
+        if self._cancelled:
+            return
+        self._cancelled = True
+        self._reason = reason
+        for c in self._children:
+            c.cancel(reason)
+
+    def is_cancelled(self):
+        return self._cancelled
+
+    def check_cancelled(self):
+        if self._cancelled:
+            raise RuntimeError('cancelled: ' + str(self._reason))
+
+    @property
+    def reason(self):
+        return self._reason
+
+
+class FiberGroup:
+    def __init__(self):
+        self.children = []
+        self.active_count = 0
+        self.first_error = None
+
+    def spawn(self, fn, *args):
+        self.active_count += 1
+        t = spawn(fn, *args)
+        self.children.append(t)
+        return t
+
+    def cancel_all(self):
+        for t in self.children:
+            if t.alive():
+                t._cancelled = True
+
+    def join(self):
+        while True:
+            any_alive = False
+            for t in self.children:
+                if t.alive():
+                    any_alive = True
+            if not any_alive:
+                break
+            yield_(None)
+        for t in self.children:
+            if t.error is not None and self.first_error is None:
+                self.first_error = t.error
+        return self.first_error
