@@ -36,13 +36,14 @@ struct Coroutine {
 ### 2.2 Handle、Root 与 RootScope
 
 ```cpp
-// Root<T>：占一个精确根槽（Coroutine::roots[idx_]），析构退回。
-// Handle<T>：Root<T>/Rooted<T*> 的只读索引视图；仅凭 NoGCGuard 经 raw(ng) 取裸指针。
-// RootScope：构造记 roots_n 水位，析构/异常落点截回该水位（LIFO）。
+// Root<T>：占一个精确根槽（Coroutine::roots[idx_]），析构退回；operator-> 仅作单表达式 Arrow 代理。
+// Handle<T>：Root<T> 的只读索引视图；仅凭 NoGCGuard 经 raw(ng) 取裸指针。
+// Root<Value>：根槽态 Root(VM&, Value) 或地址锚态 Root(RootLocalTag{}, VM&, Value& local)（GC 写回局部变量）。
+// RootScope：构造记 roots_n 水位，析构/异常落点截回该水位（LIFO）；Slot 为可变根槽句柄。
 ```
 
-- `Root<T>`/`Handle<T>`/`RootScope`/`PinGuard`/`LocalPin`/`Rooted<T>`/`IterGuard` 全部基于 `Coroutine::roots`（或线程局部 pin 链）实现精确根管理；`pyl::NoGCGuard` 在 `APICHECK` 下同步维护 `vm.no_gc_depth` 与 `mm::Heap::enter_no_gc`/`leave_no_gc`。
-- 正常出口与 C++ 异常展开均由标准 C++ RAII 自动析构恢复局部资源与根槽；`pylV_execute`/`pyl_pcall` 等落点同时按进入时的快照兜底恢复 `roots_n` 与 `local_pins`（已不再使用 `jmp_buf` / `JmpCleanup`）。
+- `Root<T>`/`Handle<T>`/`RootScope`/`RootScope::Slot`/地址锚根 `Root<Value>(RootLocalTag{}, ...)`/`IterGuard` 构成精确根管理表面；`pyl::NoGCGuard` 在 `APICHECK` 下同步维护 `vm.no_gc_depth` 与 `mm::Heap::enter_no_gc`/`leave_no_gc`。
+- 正常出口与 C++ 异常展开均由标准 C++ RAII 自动析构恢复局部资源与根槽；`pylV_execute`/`pyl_pcall` 等落点同时按进入时的快照兜底恢复 `roots_n` 与 `addr_roots` 水位（已不再使用 `jmp_buf` / `JmpCleanup`）。
 
 ### 2.3 GC 扫描
 

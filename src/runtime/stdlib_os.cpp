@@ -595,6 +595,7 @@ static Value os_remove(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         // Windows：句柄未关闭时删除可能失败，仅权限/占用失败时触发一次 gc_full 重试
         if (errno == EACCES || errno == EBUSY || errno == EPERM) {
             gc_full(vm);
+            p = (Str *)v_ptr(ARG(0)); // gc_full 搬迁：错误路径按栈槽重取路径字符串
             if (_wremove(wp.c_str()) == 0)
                 return VAL_NONE;
         }

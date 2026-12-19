@@ -612,21 +612,23 @@ const uint8_t *mv_flat_addr(MemView *m, int64_t k) { // 非 static：methods.cpp
 bool mv_eq_impl(VM &vm, Handle<MemView> hx, Handle<MemView> hy) {
     Root<MemView> x(vm, hx.value());
     Root<MemView> y(vm, hy.value());
-    if (x->ndim != y->ndim)
+    NoGCGuard ng(vm);
+    MemView *xp = x.raw(ng), *yp = y.raw(ng);
+    if (xp->ndim != yp->ndim)
         return false;
-    for (uint32_t i = 0; i < x->ndim; i++)
-        if (mv_shape(x)[i] != mv_shape(y)[i])
+    for (uint32_t i = 0; i < xp->ndim; i++)
+        if (mv_shape(xp)[i] != mv_shape(yp)[i])
             return false;
-    if (x->len == 0)
+    if (xp->len == 0)
         return true;
-    bool fast = x->fmt == y->fmt && x->itemsize == y->itemsize && x->fmt != '?' && x->fmt != 'f' && x->fmt != 'd' &&
-                x->fmt != 'e' && (x->contig & 1) && (y->contig & 1);
+    bool fast = xp->fmt == yp->fmt && xp->itemsize == yp->itemsize && xp->fmt != '?' && xp->fmt != 'f' && xp->fmt != 'd' &&
+                xp->fmt != 'e' && (xp->contig & 1) && (yp->contig & 1);
     if (fast)
-        return memcmp(x->data, y->data, (size_t)x->len * x->itemsize) == 0;
-    for (uint32_t i = 0; i < x->len; i++) { // nogc: 逐元素比较只产出布尔；unpack 产纯值
+        return memcmp(xp->data, yp->data, (size_t)xp->len * xp->itemsize) == 0;
+    for (uint32_t i = 0; i < xp->len; i++) { // nogc: 逐元素比较只产出布尔；unpack 产纯值
                                             // （int/bytes/float/bool），pyl_eq 不重入用户代码
-        Value ea = mv_unpack_one(vm, mv_flat_addr(x, (int64_t)i), x->fmt, x->itemsize);
-        Value eb = mv_unpack_one(vm, mv_flat_addr(y, (int64_t)i), y->fmt, y->itemsize);
+        Value ea = mv_unpack_one(vm, mv_flat_addr(xp, (int64_t)i), xp->fmt, xp->itemsize);
+        Value eb = mv_unpack_one(vm, mv_flat_addr(yp, (int64_t)i), yp->fmt, yp->itemsize);
         if (!pyl_eq(vm, ea, eb))
             return false;
     }
@@ -636,14 +638,16 @@ bool mv_eq_impl(VM &vm, Handle<MemView> hx, Handle<MemView> hy) {
 bool mv_eq_buffer(VM &vm, Handle<MemView> hx, Value other) {
     Root<MemView> x(vm, hx.value());
     uint32_t n = v_bl_len(other);
-    if (x->ndim != 1 || x->fmt != 'B' || x->itemsize != 1 || (uint64_t)mv_shape(x)[0] != n)
+    NoGCGuard ng(vm);
+    MemView *xp = x.raw(ng);
+    if (xp->ndim != 1 || xp->fmt != 'B' || xp->itemsize != 1 || (uint64_t)mv_shape(xp)[0] != n)
         return false;
-    if (x->len == 0)
+    if (xp->len == 0)
         return true;
-    if (x->contig & 1)
-        return memcmp(x->data, v_bl_data(other), n) == 0;
-    for (uint32_t i = 0; i < x->len; i++) { // nogc: 逐元素比较只产出布尔（同 mv_eq_impl）
-        Value ea = mv_unpack_one(vm, mv_elem1(x, (int64_t)i), x->fmt, x->itemsize);
+    if (xp->contig & 1)
+        return memcmp(xp->data, v_bl_data(other), n) == 0;
+    for (uint32_t i = 0; i < xp->len; i++) { // nogc: 逐元素比较只产出布尔（同 mv_eq_impl）
+        Value ea = mv_unpack_one(vm, mv_elem1(xp, (int64_t)i), xp->fmt, xp->itemsize);
         if (!pyl_eq(vm, ea, pyl_int(vm, v_bl_data(other)[i])))
             return false;
     }

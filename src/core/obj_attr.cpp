@@ -867,7 +867,12 @@ static bool inst_attr_get(VM &vm, Handle<Instance> hin, Str *name, Value *out) {
     int32_t sl = shape_find_slot(in->shape, name);
     if (sl < 0)
         return false;
-    Value v = (in->slots && (uint32_t)sl < inst_cap(in)) ? in->slots[sl] : VAL_UNDEF;
+    Value v = VAL_UNDEF;
+    {
+        NoGCGuard ng(vm);
+        Instance *ip = in.raw(ng);
+        v = (ip->slots && (uint32_t)sl < inst_cap(ip)) ? ip->slots[sl] : VAL_UNDEF;
+    }
     if (v == VAL_UNDEF)
         return false;
     *out = v;
@@ -1834,7 +1839,7 @@ static Value func_annotations(VM &vm, GCObject *o, Handle<Function> hf, bool cre
 
     if (!f->slots) { // 槽位表先建后写：新字典到手即进已挂根的容器；首建边屏障（同 B2）
         f->slots = pyl_new_dict(vm);
-        gc_barrier(vm, (GCObject *)f.get(), v_ptrv(f->slots));
+        gc_barrier(vm, (GCObject *)v_ptr(f.value()), v_ptrv(f->slots));
     }
     dict_set_str(vm, ::pyl::root_arg(vm, f->slots), pyl_str_c(vm, "__annotations__"), pd.get());
     return pd.get();
@@ -2003,6 +2008,9 @@ static bool type_slot_write(VM &vm, Value obj, Str *name, Value v) {
 // type.__delattr__(cls, name) 的默认实现：类字典里有就删，没有报 AttributeError。
 void type_delattr_default(VM &vm, Value obj, Str *name) {
     vm.type_dict_epoch++;
+    Value name_v = v_ptrv(name);
+    Root<Value> pname(RootLocalTag{}, vm, name_v);
+    auto NAME = [&]() -> Str * { return (Str *)v_ptr(name_v); };
     Type *t = (Type *)v_ptr(obj);
     // IMMUTABLETYPE（类型标志轮）：静态内建类型不可删属性。CPython 文案恒用 "cannot set"
     if ((t->tp_flags & TFC_IMMUTABLETYPE) && !(t->tp_flags & TFC_HEAPTYPE))
@@ -2029,9 +2037,9 @@ void type_delattr_default(VM &vm, Value obj, Str *name) {
                 pyl_error(vm, EXC_TYPE, "cannot delete '%s' attribute of type '%s'", name->data,
                           t->name ? t->name->data : "?");
     }
-    if (t->dict && dict_del_str(vm, ::pyl::root_arg(vm, t->dict), name))
+    if (t->dict && dict_del_str(vm, ::pyl::root_arg(vm, t->dict), NAME()))
         return;
-    pyl_error(vm, EXC_ATTRIBUTE, "type object '%s' has no attribute '%s'", t->name ? t->name->data : "?", name->data);
+    pyl_error(vm, EXC_ATTRIBUTE, "type object '%s' has no attribute '%s'", t->name ? t->name->data : "?", NAME()->data);
 }
 
 // type.__setattr__(cls, name, value) 的默认实现：直写类字典。
@@ -2078,9 +2086,9 @@ void type_setattr_default(VM &vm, Value obj, Str *name, Value v) {
         t->dict = pyl_new_dict(vm);
         gc_barrier(vm, (GCObject *)t, v_ptrv(t->dict));
     }
-    dict_set_str(vm, ::pyl::root_arg(vm, t->dict), name, v);
+    dict_set_str(vm, ::pyl::root_arg(vm, t->dict), NAME(), v);
     // 运行期新增/替换 __del__：既存实例可能未带 OBJ_FINALIZABLE，补登记老年代候选。
-    if (vm.gc.heap && name->len == 7 && memcmp(name->data, "__del__", 7) == 0)
+    if (vm.gc.heap && NAME()->len == 7 && memcmp(NAME()->data, "__del__", 7) == 0)
         vm.gc.heap->scan_old_finalizable_candidates();
 }
 

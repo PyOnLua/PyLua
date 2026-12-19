@@ -315,29 +315,39 @@ static void u32_rsplit_ws(VM &vm, List *out, const uint32_t *s, uint32_t n, int6
         list_push(vm, out, toks->items[k]);
 }
 static Value m_u32_split(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    U32Str *u = as_u32(vm, MSELF, "split");
+    Root<U32Str> pu(vm, as_u32(vm, MSELF, "split")); // TArg 转换可分配搬迁：按根槽重取 self
     Root<List> out(vm, pyl_new_list(vm)); // 构造窗：out 无根跨切片分配（trav_check R5）
     int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
     TArg sep(vm, MNARG(1) ? MARG(1) : VAL_NONE, "split", true);
-    if (!sep.present)
-        u32_split_ws(vm, out, u->data, u->len, maxsplit);
-    else if (sep.n == 0)
+    if (!sep.present) {
+        NoGCGuard ng(vm);
+        U32Str *u = pu.raw(ng);
+        u32_split_ws(vm, out.raw(ng), u->data, u->len, maxsplit);
+    } else if (sep.n == 0)
         pyl_error(vm, EXC_VALUE, "empty separator");
-    else
-        u32_split_sep(vm, out, u->data, u->len, sep.p, sep.n, maxsplit);
+    else {
+        NoGCGuard ng(vm);
+        U32Str *u = pu.raw(ng);
+        u32_split_sep(vm, out.raw(ng), u->data, u->len, sep.p, sep.n, maxsplit);
+    }
     return v_ptrv(out);
 }
 static Value m_u32_rsplit(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    U32Str *u = as_u32(vm, MSELF, "rsplit");
+    Root<U32Str> pu(vm, as_u32(vm, MSELF, "rsplit"));
     Root<List> out(vm, pyl_new_list(vm));
     int64_t maxsplit = arg_maxsplit(vm, args_base, nargs, 2);
     TArg sep(vm, MNARG(1) ? MARG(1) : VAL_NONE, "rsplit", true);
-    if (!sep.present)
-        u32_rsplit_ws(vm, out, u->data, u->len, maxsplit);
-    else if (sep.n == 0)
+    if (!sep.present) {
+        NoGCGuard ng(vm);
+        U32Str *u = pu.raw(ng);
+        u32_rsplit_ws(vm, out.raw(ng), u->data, u->len, maxsplit);
+    } else if (sep.n == 0)
         pyl_error(vm, EXC_VALUE, "empty separator");
-    else
-        u32_rsplit_sep(vm, out, u->data, u->len, sep.p, sep.n, maxsplit);
+    else {
+        NoGCGuard ng(vm);
+        U32Str *u = pu.raw(ng);
+        u32_rsplit_sep(vm, out.raw(ng), u->data, u->len, sep.p, sep.n, maxsplit);
+    }
     return v_ptrv(out);
 }
 static inline bool u32_islinebreak(uint32_t cp) {
@@ -349,18 +359,20 @@ static Value m_u32_splitlines(VM &vm, uint32_t args_base, int nargs, Handle<Dict
     Root<U32Str> pu(vm, as_u32(vm, MSELF, "splitlines"));
     bool keep = MNARG(1) && pyl_truthy(vm, MARG(1));
     Root<List> out(vm, pyl_new_list(vm));
-    U32Str *u = pu.get();
-    uint32_t n = u->len, start = 0;
+    uint32_t n = pu->len, start = 0;
     bool any = false; // 当前行缓冲非空（str 版判 sb.len——末尾无内容不产空行）
     for (uint32_t i = 0; i < n; i++) {
-        uint32_t c = u->data[i];
+        uint32_t c = pu->data[i];
         if (u32_islinebreak(c)) {
             uint32_t next = i + 1;
-            if (c == '\r' && next < n && u->data[next] == '\n')
+            if (c == '\r' && next < n && pu->data[next] == '\n')
                 next++;
             uint32_t line_end = keep ? next : i;
-            list_push(vm, out, v_ptrv(pyl_new_u32str(vm, u->data + start, line_end - start)));
-            u = pu.get();
+            {
+                Value lv = v_ptrv(pyl_new_u32str(vm, pu->data + start, line_end - start));
+                NoGCGuard ng(vm);
+                list_push(vm, out.raw(ng), lv);
+            }
             start = next;
             any = false;
             i = next - 1; // for 的 i++ 后落到 next
@@ -368,9 +380,12 @@ static Value m_u32_splitlines(VM &vm, uint32_t args_base, int nargs, Handle<Dict
         }
         any = true;
     }
-    if (any)
-        list_push(vm, out, v_ptrv(pyl_new_u32str(vm, u->data + start, n - start)));
-    return v_ptrv(out);
+    if (any) {
+        Value lv = v_ptrv(pyl_new_u32str(vm, pu->data + start, n - start));
+        NoGCGuard ng(vm);
+        list_push(vm, out.raw(ng), lv);
+    }
+    return out.value();
 }
 static Value m_u32_join(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     MNEED(1, "join");
@@ -394,21 +409,19 @@ static Value m_u32_join(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
             piece = v_ptrv(t);
         }
         uint32_t pn = ((U32Str *)v_ptr(piece))->len;
-        U32Str *u = pu.get();
-        if (!first && u->len)
-            total += u->len; // 分隔符
+        if (!first && pu->len)
+            total += pu->len; // 分隔符
         first = false;
         total += pn;
         list_push(vm, parts, piece); // piece 立即入根（list_push 扩容窗内自钉值操作数）
     }
     U32Str *out = pyl_u32str_alloc(vm, total);
-    U32Str *u = pu.get();
     uint32_t w = 0;
     for (uint32_t i = 0; i < parts->size; i++) {
         U32Str *piece = (U32Str *)v_ptr(parts->items[i]);
-        if (i && u->len) {
-            memcpy(out->data + w, u->data, (size_t)u->len * 4);
-            w += u->len;
+        if (i && pu->len) {
+            memcpy(out->data + w, pu->data, (size_t)pu->len * 4);
+            w += pu->len;
         }
         memcpy(out->data + w, piece->data, (size_t)piece->len * 4);
         w += piece->len;

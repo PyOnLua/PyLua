@@ -1,6 +1,6 @@
 这类问题之所以反复出现，不是因为某个函数漏写了一行代码，而是由**两个底层设计在结构上的天然冲突**决定的：
 
-1. **栈上侵入式链表 × 非局部跳转（`longjmp`）**：`LocalPin`/`PinNode`、`JmpCleanup`、`StrBuf` 把链表节点本体直接放在 C++ 调用栈帧上。一旦 `longjmp` 发生，被跳过的栈帧在逻辑上立刻死亡；**任何在 `longjmp` 之后执行的函数调用**（如 `pyl_land_recover`）都会复用那片栈内存。只要清理逻辑在跳后才去读/写这些死节点，就必然触发 Stack UAR 甚至覆写活栈帧。
+1. **栈上侵入式链表 × 非局部跳转（`longjmp`）**：`地址锚根`/`PinNode`、`JmpCleanup`、`StrBuf` 把链表节点本体直接放在 C++ 调用栈帧上。一旦 `longjmp` 发生，被跳过的栈帧在逻辑上立刻死亡；**任何在 `longjmp` 之后执行的函数调用**（如 `pyl_land_recover`）都会复用那片栈内存。只要清理逻辑在跳后才去读/写这些死节点，就必然触发 Stack UAR 甚至覆写活栈帧。
 2. **手工模拟栈展开 × C++ RAII**：在 `-fno-exceptions` 下用 `setjmp/longjmp` + `CxxGuard` + `volatile` 水位线替代异常机制，本质上是在**用人工纪律手写一套 C++ 栈展开器**。本次审计中 `codegen.cpp` 12 处漏加 `CxxGuard`、`expat_core.c` `malloc` 泄漏、`mariadb` `in_fetch` 计数被跳过、`pylua_api.h` 按值传参漏析构，全都是同一根源的副产品。
 
 要从根本上杜绝，可以按**由近及远、由数据结构到架构**四个层面来解决：
@@ -39,9 +39,9 @@
 ### 四、内存管理架构层：保守 C 栈 Pinning + Immix（降维打击搬迁悬垂）
 
 如果愿意在未来版本重构年轻代内存模型，还有一个在学术界和工业界（如 **Immix / Mostly-Copying GC / Boehm-Bartlett**）被反复验证的架构级解法：
-- **核心思路**：把“C++ 栈上对象不允许搬迁”交给 GC 自己保证，而不是靠程序员到处写 `LocalPin`。
+- **核心思路**：把“C++ 栈上对象不允许搬迁”交给 GC 自己保证，而不是靠程序员到处写 `地址锚根`。
   - 发生 Minor GC 时，除扫描精确根表外，**保守扫描当前 C 栈区间**；凡是值落在 nursery 有效对象地址范围内的栈字，直接将其对应的 nursery 对象标记为 **Pinned（本轮不搬迁）**，其余 99%+ 未被 C 栈直接指到的对象照常复制搬迁。
-- **根本收益**：即便某个 C++ 函数忘了 `LocalPin`，裸指针所指的对象本轮也不会移动，**从架构上把“漏钉导致搬迁 UAF”彻底降级为“零破坏（仅极少数对象延迟一轮回收）”**。
+- **根本收益**：即便某个 C++ 函数忘了 `地址锚根`，裸指针所指的对象本轮也不会移动，**从架构上把“漏钉导致搬迁 UAF”彻底降级为“零破坏（仅极少数对象延迟一轮回收）”**。
 - **架构代价**：纯 Semispace 要求整块 from-space 全部清空回收，无法容忍原地 Pin 的对象；因此年轻代需要从 Semispace 演进为 **分块式分配器（如 Immix Block/Line）**——含 Pinned 对象的 Block 本轮不回收，其余空 Line 继续用于 bump-pointer 分配。
 
 ---
@@ -50,7 +50,7 @@
 
 | 阶段                 | 建议方案                                                     | 根除的问题类别                                               |
 | -------------------- | ------------------------------------------------------------ | ------------------------------------------------------------ |
-| **短期（最优先）**   | 用 **Chunked Handle Arena + 整数水位线** 替换栈上侵入式 `LocalPin`/`PinNode` | 100% 根除 `longjmp` 后 `LocalPin` 栈帧破坏与悬垂栈节点       |
+| **短期（最优先）**   | 用 **Chunked Handle Arena + 整数水位线** 替换栈上侵入式 `地址锚根`/`PinNode` | 100% 根除 `longjmp` 后 `地址锚根` 栈帧破坏与悬垂栈节点       |
 | **中期（治本）**     | 淘汰 `setjmp/longjmp`：偏向 C 风格/极致体积选 **`Result<T>` 错误码 + `[[nodiscard]]`**；偏向低改造成本选 **内部轻量 C++ 异常 `PylThrown`** | 100% 根除 `CxxGuard` 漏挂、RAII 泄漏、`volatile` 陷阱与状态计数器回滚遗漏 |
 | **中长期（防再发）** | 推行 **`Handle<T>` 参数契约 + `NoGCGuard` 断言**，或将年轻代从 Semispace 升级为 **Immix + 保守 C 栈 Pinning** | 根除跨重入点裸指针搬迁 UAF                                   |
 
@@ -518,9 +518,9 @@ Immix 把堆内存划成严格对齐的两级结构：
 ### 四、对 PyOnLua 的收益与必须直面的工程代价
 
 #### 巨大收益
-1. **从根源消灭整类“漏 `LocalPin` 导致搬迁 UAF”**：本次审计在 `vm.cpp`、`object.cpp`、`methods.cpp`、`stdlib.cpp`、`zlib_mod.cpp`、`regex.cpp`、`decimal_mod.cpp` 里找出的十几处跨重入点悬垂裸指针，在保守 Pinning + Immix 下**全部自动免疫**——即便 C++ 局部变量漏钉，对象最多本轮不搬，绝不会 UAF。
+1. **从根源消灭整类“漏 `地址锚根` 导致搬迁 UAF”**：本次审计在 `vm.cpp`、`object.cpp`、`methods.cpp`、`stdlib.cpp`、`zlib_mod.cpp`、`regex.cpp`、`decimal_mod.cpp` 里找出的十几处跨重入点悬垂裸指针，在保守 Pinning + Immix 下**全部自动免疫**——即便 C++ 局部变量漏钉，对象最多本轮不搬，绝不会 UAF。
 2. **立刻解锁 `T_STR` 等其余类型的搬迁**：不再受制于 `vm.cpp` / `stdlib.cpp` 里到处存在的裸 `Str*`。
-3. **大幅降低维护成本**：`LocalPin`、`PinNode`、`pyl_localpin_land`、`trav_check.py` 里几十条防搬迁规则几乎都可以退役，写新内置模块和运行时方法的心智负担骤降。
+3. **大幅降低维护成本**：`地址锚根`、`PinNode`、`pyl_localpin_land`、`trav_check.py` 里几十条防搬迁规则几乎都可以退役，写新内置模块和运行时方法的心智负担骤降。
 
 #### 必须直面的 5 个工程代价 / 坑点
 1. **跨平台获取 C 栈范围 + 兼容 Sanitizer**：
@@ -582,7 +582,7 @@ Immix 把堆内存划成严格对齐的两级结构：
 1. **全部“跨安全点搬迁 GC 裸指针 UAF”**：
    - 本次审出的 `object.cpp`（`pyl_inst_setattr_generic`、`pyl_inst_delattr_generic`、`pyl_getattr`、`T_INSTANCE` 8 处分发器、`super_getattr`）、`vm.cpp`（`register_main_module`、`pyl_run_source_env`、`print_exc_chain`、以及 `T_STR` 未来开启搬迁的 5 条指令）、`runtime`（`m_mv_cast`/`m_mv_hex` 搬迁、`zlib`/`regex`/`stdlib` 4 处 `Dict* kw`、`decimal.Context`、`monitoring`、`js_dumps`）、`pylua_api.h`（`Conv<const char*>` 多参数 UAF）——**全数自动免疫**。
 2. **直接顺手消灭 `pyl_localpin_land` 栈帧破坏（C1）**：
-   - 因为有了保守 C 栈 Pinning 后，**整套 `LocalPin` / `PinNode` / `pyl_localpin_land` 机制可以直接删除**，不再需要任何栈上侵入式根链表！
+   - 因为有了保守 C 栈 Pinning 后，**整套 `地址锚根` / `PinNode` / `pyl_localpin_land` 机制可以直接删除**，不再需要任何栈上侵入式根链表！
 
 #### ❌ 它“解决不了”、仍需分别处理的问题
 | 问题类别                             | 本次审计中的典型例子                                         | 为什么 Immix + Pinning 管不到                                |
@@ -596,7 +596,7 @@ Immix 把堆内存划成严格对齐的两级结构：
 
 ### 一句话结论
 
-- **单做“Immix 年轻代 + 保守 C 栈 Pinning”**：投入小（~600–1000 行集中改动），**直接一锅端掉全仓 7 万行 C++ 里最折磨人的“搬迁 GC 裸指针 UAF + `LocalPin` 栈破坏”顽疾**，性价比极高。
+- **单做“Immix 年轻代 + 保守 C 栈 Pinning”**：投入小（~600–1000 行集中改动），**直接一锅端掉全仓 7 万行 C++ 里最折磨人的“搬迁 GC 裸指针 UAF + `地址锚根` 栈破坏”顽疾**，性价比极高。
 - **再叠加“淘汰 `setjmp/longjmp`（内部 `PylThrown` + C 扩展错误码边界）”**：两件事合在一起，就能把 PyOnLua 内核里**所有架构级的内存破坏与资源泄漏温床**彻底清零，后续维护只需要关注常规业务逻辑和边界安全检查即可。
 
 ### 十、其他建议

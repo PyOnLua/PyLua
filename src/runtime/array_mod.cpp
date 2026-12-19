@@ -186,20 +186,32 @@ void arr_set_elem(VM &vm, Array *a, uint32_t i, Value v) {
 bool arr_elem_eq(VM &vm, Handle<Array> ha, uint32_t i, Value v) {
     Root<Array> a(vm, ha.value());
     // == 按元素值（跨型码等值语义的底座：元素装箱后 pyl_eq——int/double 数值等值）
-    return pyl_eq(vm, arr_get_elem(vm, a, i), v);
+    Value ea;
+    {
+        NoGCGuard ng(vm);
+        ea = arr_get_elem(vm, a.raw(ng), i);
+    }
+    return pyl_eq(vm, ea, v);
 }
 
 bool arr_eq(VM &vm, Handle<Array> ha, Handle<Array> hb) {
     Root<Array> a(vm, ha.value());
     Root<Array> b(vm, hb.value());
-    if (a.get() == b.get())
+    if (a.value() == b.value())
         return true;
     if (a->size != b->size)
         return false;
     for (uint32_t i = 0; i < a->size; i++) {
         if (i >= a->size || i >= b->size)
             return false; // pyl_eq 可跑用户 __eq__ 并缩容任一表
-        if (!pyl_eq(vm, arr_get_elem(vm, a, i), arr_get_elem(vm, b, i)))
+        Value ea, eb;
+        {
+            NoGCGuard ng(vm);
+            Array *ap = a.raw(ng), *bp = b.raw(ng);
+            ea = arr_get_elem(vm, ap, i);
+            eb = arr_get_elem(vm, bp, i);
+        }
+        if (!pyl_eq(vm, ea, eb))
             return false;
     }
     return true;
@@ -478,7 +490,12 @@ Str *arr_repr(VM &vm, Handle<Array> ha) {
     for (uint32_t i = 0; i < a->size; i++) {
         if (i)
             s += ", ";
-        Str *r = pyl_repr(vm, arr_get_elem(vm, a, i));
+        Value ev;
+        {
+            NoGCGuard ng(vm);
+            ev = arr_get_elem(vm, a.raw(ng), i);
+        }
+        Str *r = pyl_repr(vm, ev);
         s.append(r->data, r->len);
     }
     s += "])";
@@ -563,7 +580,10 @@ Value array_ctor(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
             pyl_buffer_view(vm, init, &bd, &bn);
             if (bn % d.isz != 0)
                 pyl_error(vm, EXC_VALUE, "bytes length not a multiple of item size");
-            arr_reserve(vm, a, bn / d.isz);
+            {
+                NoGCGuard ng(vm);
+                arr_reserve(vm, a.raw(ng), bn / d.isz);
+            }
             if (bn)
                 memcpy(a->data, bd, bn); // L19
             a->size = bn / d.isz;
@@ -573,13 +593,18 @@ Value array_ctor(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
             while (true) {
                 if (!ig.next(&out))
                     break;
-                arr_reserve(vm, a, a->size + 1);
-                arr_set_elem(vm, a, a->size, out);
-                a->size += 1;
+                uint32_t cur = a->size;
+                {
+                    NoGCGuard ng(vm);
+                    Array *ap = a.raw(ng);
+                    arr_reserve(vm, ap, cur + 1);
+                    arr_set_elem(vm, ap, cur, out);
+                }
+                a->size = cur + 1;
             }
         }
     }
-    return v_ptrv((Array *)a);
+    return a.value();
 }
 
 } // namespace

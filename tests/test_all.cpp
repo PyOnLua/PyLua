@@ -1601,7 +1601,7 @@ static uint32_t kt_count_objects(VM& vm) {
 // ① 无根跨重入：out / 迭代器产出 / 调用返回值都只存在于 C 局部；每轮调一次 storm
 //（脚本里开 gc.stress——每个安全点全量回收）
 static Value kt_win_iter(VM& vm, Value gen, Value storm) {
-  // LocalPin 只跟踪地址：必须在**任何重入点之前**构造。pyl_getiter 跑用户 __iter__（可 GC 搬走
+  // 地址锚根 只跟踪地址：必须在**任何重入点之前**构造。pyl_getiter 跑用户 __iter__（可 GC 搬走
   // storm），放到它后面注册就等于把陈旧值挂上链。
   Root<Value> lpstorm(RootLocalTag{}, vm, storm);
   Root<List> out(vm, pyl_new_list(vm));  // ABI v7：跨 pyl_call 重入必须显式挂根
@@ -1720,7 +1720,7 @@ static void test_typed_roots() {
     if (f < co->roots_cap) CHECK(co->roots[f] == VAL_NONE);
     {
       Root<List> rr(*vm, pyl_new_list(*vm));
-      CHECK(rr.get() != nullptr);
+      CHECK(v_is_ptr(rr.value()));
       CHECK(co->roots_n == f + 1);
     }
     CHECK(co->roots_n == f);
@@ -3636,9 +3636,13 @@ static void test_dirty_chunk_dict() {
       dict_set(vm, root_arg(vm, root), v_int48(i), VAL_NONE);
     dict_set_str(vm, root_arg(vm, root), pyl_str_c(vm, "skey"), VAL_NONE);
     gc_full(vm);
-    Dict* d = root.get();
-    CHECK(h.is_old((GCObject*)d));
-    CHECK(d->elive == 2001);
+    Dict* d = nullptr;
+    {
+      NoGCGuard g(vm);
+      d = root.raw(g);
+      CHECK(h.is_old((GCObject*)d));
+      CHECK(d->elive == 2001);
+    }
     for (int i = 0; i < 3; i++) gc_minor(vm);  // 首轮收敛全脏块位图并清 REMEMBERED
 
     // 1) 既有 int 键更新（dict_upsert_plain）——仅条目 1234 所在块
@@ -3661,8 +3665,11 @@ static void test_dirty_chunk_dict() {
     gc_full(vm);  // 晋升子对象并把脏块位图收敛回零
 
     // 2) 既有 str 键更新（dict_set_str_impl）——仅 "skey" 所在块
-    d = root.get();
-    CHECK(h.is_old((GCObject*)d));
+    {
+      NoGCGuard g(vm);
+      d = root.raw(g);
+      CHECK(h.is_old((GCObject*)d));
+    }
     CHECK(dict_find_index_str(vm, root_arg(vm, root), pyl_str_c(vm, "skey")) == 2000);
     before = h.stats().dirty_chunk_scans;
     {
@@ -3713,8 +3720,11 @@ static void test_dirty_chunk_dict() {
     }
 
     gc_full(vm);
-    d = root.get();
-    CHECK(d->elive == 2003);
+    {
+      NoGCGuard g(vm);
+      d = root.raw(g);
+      CHECK(d->elive == 2003);
+    }
   }
   vm_destroy(vmp);
   mark("[dirtydict] done\n");
@@ -5104,7 +5114,7 @@ static void test_audit16_p0() {
               "assert ok27 and len(st27) == 0\n") == 0);
   }
   {
-    // H23/H24：generic kwargs 查询触发 GC；位置/kw 参数由 LocalPin/kw 重取保活。
+    // H23/H24：generic kwargs 查询触发 GC；位置/kw 参数由 地址锚根/kw 重取保活。
     pylua::Engine eng;
     CHECK(eng.run_source(
               "import gc\n"

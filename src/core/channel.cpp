@@ -1062,8 +1062,7 @@ static Value n_mod_classes(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     Root<Module> pm(vm, m);               // 非 str 全局键的 __hash__/__eq__ 可重入并搬迁模块
     Root<Dict> out(vm, pyl_new_dict(vm)); // 构造窗：dict_set 实例键重入
     for (uint32_t i = 0;; i++) {
-        m = pm.get();
-        Dict *g = m->globals;
+        Dict *g = pm->globals; // 每轮从根槽重取当前 Module 的 globals
         if (!g || i >= g->esize)
             break;
         // 条目引用跨 dict_set 的用户回调不可持有：先按值拷贝，回调可能 rehash/搬迁 globals。

@@ -496,23 +496,28 @@ Value pyl_arith_inplace(VM &vm, Op op, Value a, Value b) {
         default:
             break;
         }
-        if (o->tt == T_INSTANCE) {
+        if (v_is_ptr(pa.get()) && v_ptr(pa.get())->tt == T_INSTANCE) {
             // 内建载荷：类 MRO 上没有脚本定义的 __iXxx__时
-            Instance *in = (Instance *)o;
+            Instance *in = (Instance *)v_ptr(pa.get());
             Value pl = inst_payload(in);
             if (pl != VAL_UNDEF) {
                 Rid r0 = iop_rid(op);
                 Value f0 = r0 == RID_COUNT ? VAL_UNDEF : type_find_attr(vm, in->type, pyl_rstr(vm, r0));
                 if (f0 == VAL_UNDEF || !v_is_ptr(f0)) {
-                    Value bp = b;
-                    if (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE) {
-                        Instance *ib = (Instance *)v_ptr(b);
-                        Value bpl = inst_payload(ib);
-                        if (bpl != VAL_UNDEF && ib->type->payload_kind == in->type->payload_kind)
-                            bp = bpl;
+                    in = (Instance *)v_ptr(pa.get()); // type_find_attr 后按根槽重取
+                    pl = inst_payload(in);
+                    if (pl != VAL_UNDEF) {
+                        Value bp = pb.get();
+                        if (v_is_ptr(bp) && v_ptr(bp)->tt == T_INSTANCE) {
+                            Instance *ib = (Instance *)v_ptr(bp);
+                            Value bpl = inst_payload(ib);
+                            in = (Instance *)v_ptr(pa.get()); // inst_payload 后再重取
+                            if (bpl != VAL_UNDEF && ib->type->payload_kind == in->type->payload_kind)
+                                bp = bpl;
+                        }
+                        Value r = pyl_arith_inplace(vm, op, pl, bp);
+                        return r == inst_payload((Instance *)v_ptr(pa.get())) ? pa.get() : r;
                     }
-                    Value r = pyl_arith_inplace(vm, op, pl, bp);
-                    return r == inst_payload((Instance *)v_ptr(pa.get())) ? pa.get() : r;
                 }
             }
         }
@@ -729,7 +734,7 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
     if (op == OP_MOD && v_is_u32str(a)) {
         Root<Value> pu(vm, a);
         Root<Str> fmt(vm, pyl_u32str_to_str(vm, (U32Str *)v_ptr(a)));
-        Str *r = str_percent_format(vm, fmt, b);
+        Str *r = str_percent_format(vm, (Str *)v_ptr(fmt.value()), b);
         U32Str *out = pyl_u32str_from_str(vm, r);
         return v_ptrv(out);
     }
@@ -879,13 +884,12 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
     // set 运算：| & - ^（结果 frozen 随左操作数，与 Python 类型规则一致）
     if (v_is_ptr(a) && v_is_ptr(b) && v_ptr(a)->tt == T_SET && v_ptr(b)->tt == T_SET &&
         (op == OP_BOR || op == OP_BAND || op == OP_SUB || op == OP_BXOR)) {
-        Set *x = (Set *)v_ptr(a), *y = (Set *)v_ptr(b);
         // 构造窗：dict_set/dict_get 的实例键 __hash__/__eq__ 可重入并搬迁。xa/ya 只作生命期根，
         // 每轮从根槽重取最新地址——源集合的裸指针不得跨重入调用沿用。
         Root<Value> pa(vm, a), pb(vm, b);
         auto X = [&]() -> Set * { return (Set *)v_ptr(pa.get()); };
         auto Y = [&]() -> Set * { return (Set *)v_ptr(pb.get()); };
-        Root<Set> out(vm, pyl_new_set(vm, x->frozen != 0));
+        Root<Set> out(vm, pyl_new_set(vm, ((Set *)v_ptr(a))->frozen != 0));
         Value vo;
         switch (op) {
         case OP_BOR:
@@ -955,7 +959,6 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
     }
     // dict | dict 合并（3.9）：新 dict 右键覆盖左（{**a, **b} 同型；|= 原位已有）
     if (op == OP_BOR && v_is_ptr(a) && v_is_ptr(b) && v_ptr(a)->tt == T_DICT && v_ptr(b)->tt == T_DICT) {
-        Dict *x = (Dict *)v_ptr(a), *y = (Dict *)v_ptr(b);
         Root<Value> pa(vm, a);
         Root<Value> pb(vm, b);
         auto X = [&]() -> Dict * { return (Dict *)v_ptr(pa.get()); };

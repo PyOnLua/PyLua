@@ -2568,7 +2568,7 @@ inline void gc_unpin_at(Coroutine *co, uint32_t slot) {
 }
 inline void gc_unpin(VM &vm, uint32_t slot) { gc_unpin_at(vm.co, slot); }
 
-// ============ 地址锚根（Root<Value> 地址锚态底层；原 LocalPin 机制折叠）============
+// ============ 地址锚根（Root<Value> 地址锚态底层）============
 // Root<Value>(RootLocalTag, vm, local) 直接持有“局部变量地址”，GC 根扫描对该地址执行
 // gc_mark_value，局部量本身随搬迁更新。单线程 VM：侵入链 + 计数水位，无原子/无锁。
 // 链节点 AddrRootNode 是 POD；调度循环用裸 AddrRootNode + addr_root_attach/detach——
@@ -2838,14 +2838,17 @@ template <class T> class Root {
         return (v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T *>(v_ptr(v)) : nullptr;
     }
     T *raw(NoGCGuard &&) const = delete;
-    // 迁移兼容（原 Rooted<T*>）：typed 取址不越出槽重取语义；新代码优先 raw(NoGCGuard)。
-    [[nodiscard]] T *get() const {
+    // 收紧的成员访问代理：operator-> 不暴露可落盘的裸 T*，仅允许单次完整表达式内即时成员访问；
+    // 每次 -> 从根槽重取最新地址。需要保存裸指针时一律走 raw(NoGCGuard)。
+    struct Arrow {
+        T *p;
+        [[nodiscard]] T *operator->() const noexcept { return p; }
+    };
+    [[nodiscard]] Arrow operator->() const {
         Value v = value();
-        return (v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T *>(v_ptr(v)) : nullptr;
+        return Arrow{(v_is_ptr(v) && v_ptr(v)) ? reinterpret_cast<T *>(v_ptr(v)) : nullptr};
     }
-    T *operator->() const { return get(); }
-    operator T *() const { return get(); }
-    explicit operator bool() const { return get() != nullptr; }
+    explicit operator bool() const { return v_is_ptr(value()); }
     void rebind(T *o) { set(o); }
 
   private:
@@ -2856,9 +2859,9 @@ template <class T> class Root {
 };
 
 struct RootLocalTag {};
-// Root<Value>：统一未定型 Value 根（替代原 PinGuard/LocalPin 两个类型）。
-//   根槽态：Root(VM&, Value) —— 槽内真相，get() 触发搬迁更新；
-//   地址锚态：Root(VM&, RootLocalTag, Value& local) —— GC 直接写回局部变量（原 LocalPin 语义）。
+// Root<Value>：统一未定型 Value 根。
+//   根槽态：Root(VM&, Value) —— 槽内真相，get() 返回当前值；
+//   地址锚态：Root(VM&, RootLocalTag, Value& local) —— GC 直接写回局部变量。
 template <> class Root<Value> {
   public:
     Root(VM &vm, Value v) : vm_(&vm), co_(vm.co), idx_(gc_pin(vm, v)), anchored_(false) {}
@@ -2926,6 +2929,19 @@ template <> class Root<Value> {
     bool anchored_;
     AddrRootNode node_;
 };
+
+// 根槽 → Value 的统一无裸转换；内部调用点 `v_ptrv(root)` 一律取根槽真相。
+template <class T> inline Value v_ptrv(const Root<T> &r) { return r.value(); }
+inline Value v_ptrv(const Root<Value> &r) { return r.value(); }
+// Root<List> 直传 list_push/list_reserve：扩容不产生 GC 点，NoGCGuard 窗口内取槽现地址。
+inline void list_push(VM &vm, const Root<List> &l, Value v) {
+    NoGCGuard ng(vm);
+    list_push(vm, l.raw(ng), v);
+}
+inline void list_reserve(VM &vm, const Root<List> &l, uint32_t need) {
+    NoGCGuard ng(vm);
+    list_reserve(vm, l.raw(ng), need);
+}
 
 // Handle<T>：Root 的只读索引视图；只能由 Root<T> 构造（绑定创建时协程槽）。
 // 支持空句柄（co_=nullptr，value()=VAL_NONE）用于可选参数（如 native 的 kw）：

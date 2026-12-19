@@ -351,17 +351,20 @@ static PYL_MM_NOINLINE void vm_op_concat_slow(VM &vm, uint32_t a, uint32_t b, ui
 
 __attribute__((noinline)) static void vm_op_setfield_inst_slow(VM &vm, Value obj, Str *name, Value val, ICSlot *ic) {
     Root<Value> lp_obj(RootLocalTag{}, vm, obj), lp_val(RootLocalTag{}, vm, val);
-    pyl_setattr(vm, obj, name, val);
-    Instance *in = (Instance *)v_ptr(obj);
-    if (!in->attrs && !vm.gc.shape_off) {
-        Value ta = type_find_attr(vm, in->type, name);
-        if (!str_eq(name, pyl_rstr(vm, RID_DICT)) && !str_eq(name, pyl_rstr(vm, RID_CLASS)) &&
-            pyl_descr_kind(vm, ta) == 0 && !pyl_type_has_custom_setattr(vm, in->type)) {
-            in = (Instance *)v_ptr(obj);
-            int32_t sl = in->shape ? shape_find_slot(in->shape, name) : -1;
+    Value name_v = v_ptrv(name);
+    Root<Value> lp_name(RootLocalTag{}, vm, name_v);
+    auto NAME = [&]() -> Str * { return (Str *)v_ptr(name_v); };
+    auto INST = [&]() -> Instance * { return (Instance *)v_ptr(obj); };
+    pyl_setattr(vm, obj, NAME(), val);
+    if (!INST()->attrs && !vm.gc.shape_off) {
+        Value ta = type_find_attr(vm, INST()->type, NAME());
+        if (!str_eq(NAME(), pyl_rstr(vm, RID_DICT)) && !str_eq(NAME(), pyl_rstr(vm, RID_CLASS)) &&
+            pyl_descr_kind(vm, ta) == 0 && !pyl_type_has_custom_setattr(vm, INST()->type)) {
+            int32_t sl = INST()->shape ? shape_find_slot(INST()->shape, NAME()) : -1;
             if (sl >= 0) {
+                Instance *in = INST();
                 ic->key1 = ic_shape_key(in);
-                ic->key2 = (uintptr_t)name;
+                ic->key2 = (uintptr_t)NAME();
                 ic->ver1 = type_mro_stamp(vm, in->type);
                 ic->ver2 = 0;
                 ic->val = (Value)(uint32_t)sl;
@@ -370,17 +373,16 @@ __attribute__((noinline)) static void vm_op_setfield_inst_slow(VM &vm, Value obj
             }
         }
     }
-    if (in->attrs && !in->attrs->generic && in->attrs->esize <= 0xFFFF) {
-        Value ta = type_find_attr(vm, in->type, name);
-        if (!str_eq(name, pyl_rstr(vm, RID_DICT)) && !str_eq(name, pyl_rstr(vm, RID_CLASS)) &&
-            pyl_descr_kind(vm, ta) == 0 && !pyl_type_has_custom_setattr(vm, in->type)) {
-            in = (Instance *)v_ptr(obj);
-            int32_t ei = in->attrs ? dict_find_index_str(vm, ::pyl::root_arg(vm, in->attrs), name) : -1;
-            in = (Instance *)v_ptr(obj);
+    if (INST()->attrs && !INST()->attrs->generic && INST()->attrs->esize <= 0xFFFF) {
+        Value ta = type_find_attr(vm, INST()->type, NAME());
+        if (!str_eq(NAME(), pyl_rstr(vm, RID_DICT)) && !str_eq(NAME(), pyl_rstr(vm, RID_CLASS)) &&
+            pyl_descr_kind(vm, ta) == 0 && !pyl_type_has_custom_setattr(vm, INST()->type)) {
+            int32_t ei = INST()->attrs ? dict_find_index_str(vm, ::pyl::root_arg(vm, INST()->attrs), NAME()) : -1;
+            Instance *in = INST();
             if (ei >= 0 && in->attrs) {
                 ic->key1 = ic_ptr_key((GCObject *)in);
                 ic->aux = (uint32_t)ei;
-                ic->key2 = (uintptr_t)name;
+                ic->key2 = (uintptr_t)NAME();
                 ic->ver1 = type_mro_stamp(vm, in->type);
                 ic->ver2 = ((uint64_t)in->attrs_version << 32) | (uint64_t)in->attrs->gen;
                 ic->val = VAL_NONE;
@@ -389,14 +391,14 @@ __attribute__((noinline)) static void vm_op_setfield_inst_slow(VM &vm, Value obj
             }
         }
     }
-    if (!pyl_type_has_custom_setattr(vm, in->type) && !vm_is_special_inst_attr(name)) {
+    if (!pyl_type_has_custom_setattr(vm, INST()->type) && !vm_is_special_inst_attr(NAME())) {
         Value descr, gfn, sfn, dfn;
         uint32_t dk;
-        if (pyl_descr_cache_get(vm, in->type, name, &descr, &gfn, &sfn, &dfn, &dk) && (dk & TF_HAS_SET) &&
+        if (pyl_descr_cache_get(vm, INST()->type, NAME(), &descr, &gfn, &sfn, &dfn, &dk) && (dk & TF_HAS_SET) &&
             sfn != VAL_UNDEF) {
-            in = (Instance *)v_ptr(obj);
+            Instance *in = INST();
             ic->key1 = ic_ptr_key((GCObject *)in->type);
-            ic->key2 = (uintptr_t)name;
+            ic->key2 = (uintptr_t)NAME();
             ic->ver1 = ((uint64_t)vm.type_dict_epoch << 32) | (uint64_t)(type_mro_stamp(vm, in->type) & 0xFFFFFFFFu);
             ic->ver2 = 0;
             ic->val = VAL_UNDEF;

@@ -727,7 +727,8 @@ static Value rd_sample(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     // range 快路径：隐式下标空间上的部分 Fisher-Yates（O(k) 内存/时间），不物化整个种群。
     // 种群数超 int64 与 CPython 同：先算 len(population) 抛 OverflowError，不再回落物化挂死。
     if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_RANGE) {
-        Range *r = (Range *)v_ptr(ARG(0));
+        Root<Value> pr(vm, ARG(0)); // Range 可搬：下方 dict_get/dict_set 可经实例键重入搬迁
+        Range *r = (Range *)v_ptr(pr.get());
         __int128 span = r->step > 0 ? (__int128)r->stop - r->start : (__int128)r->start - r->stop;
         unsigned __int128 cnt = 0;
         if (span > 0) {
@@ -741,23 +742,28 @@ static Value rd_sample(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         if (cnt <= (unsigned __int128)INT64_MAX) {
             Root<List> out(vm, pyl_new_list(vm));
             if (k == 0)
-                return v_ptrv(out.get());
+                return out.value();
             int64_t n64 = (int64_t)cnt;
             Root<Dict> sel(vm, pyl_new_dict(vm)); // 下标 → 实际取用下标（隐式交换）
             for (int64_t i = 0; i < k; i++) {
                 int64_t j = i + (int64_t)(rng_next(vm) % (uint64_t)(n64 - i));
                 Value kj = pyl_int(vm, j), ki = pyl_int(vm, i);
                 Value vj = kj, vi = ki;
-                dict_get(vm, ::pyl::root_arg(vm, sel.get()), kj, &vj); // 未命中时保持 kj（= 下标自身）
-                dict_get(vm, ::pyl::root_arg(vm, sel.get()), ki, &vi);
-                dict_set(vm, ::pyl::root_arg(vm, sel.get()), kj, vi);
-                dict_set(vm, ::pyl::root_arg(vm, sel.get()), ki, vj);
+                dict_get(vm, ::pyl::root_arg(vm, sel), kj, &vj); // 未命中时保持 kj（= 下标自身）
+                dict_get(vm, ::pyl::root_arg(vm, sel), ki, &vi);
+                dict_set(vm, ::pyl::root_arg(vm, sel), kj, vi);
+                dict_set(vm, ::pyl::root_arg(vm, sel), ki, vj);
                 int64_t idx = 0;
                 v_as_int64(vm, vj, &idx);
-                __int128 val = (__int128)r->start + (__int128)r->step * (__int128)idx;
-                list_push(vm, out.get(), pyl_int(vm, (int64_t)val));
+                Range *rc = (Range *)v_ptr(pr.get()); // 按根槽重取当前 Range
+                __int128 val = (__int128)rc->start + (__int128)rc->step * (__int128)idx;
+                {
+                    Value iv = pyl_int(vm, (int64_t)val);
+                    NoGCGuard ng(vm);
+                    list_push(vm, out.raw(ng), iv);
+                }
             }
-            return v_ptrv(out.get());
+            return out.value();
         }
     }
     Root<List> l(vm, pyl_new_list(vm)); // 物化跨 iternext（可入脚本 __next__ 触发 GC）
@@ -777,7 +783,7 @@ static Value rd_sample(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         l->items[j] = t;
     }
     l->size = (uint32_t)k;
-    gc_barrier_holder(vm, (GCObject *)l.get()); // 洗牌重排+截断：全块标脏
+    gc_barrier_holder(vm, (GCObject *)v_ptr(l.value())); // 洗牌重排+截断：全块标脏
     return v_ptrv(l);
 }
 // getrandbits(k)：k∈[1,63]（无符号 64 位需 BigInt，暂不提供——上限 63 避符号位）

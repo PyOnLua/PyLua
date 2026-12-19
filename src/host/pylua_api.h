@@ -352,7 +352,8 @@ template <typename T> struct Conv<std::vector<T>> {
             // 先求值元素转换（可触发搬迁 GC），再从 Rooted 根槽重取当前 List*：
             // 延后求值避免 `l` 与 `Conv<T>::to` 的未指定实参求值顺序导致写旧地址（H12）。
             Value elem = Conv<T>::to(vm, e);
-            list_push(vm, l.get(), elem);
+            NoGCGuard ng(vm);
+            list_push(vm, l.raw(ng), elem);
         }
         return v_ptrv(l);
     }
@@ -461,9 +462,15 @@ template <typename A, typename B> struct Conv<std::pair<A, B>> {
     static Value to(VM &vm, const std::pair<A, B> &p) {
         Root<List> l(vm, pyl_new_list(vm)); // 元素转换有分配点/可重入——List 挂根后其 items 即根集
         Value a = Conv<A>::to(vm, p.first);
-        list_push(vm, l.get(), a);
+        {
+            NoGCGuard ng(vm);
+            list_push(vm, l.raw(ng), a);
+        }
         Value b = Conv<B>::to(vm, p.second);
-        list_push(vm, l.get(), b);
+        {
+            NoGCGuard ng(vm);
+            list_push(vm, l.raw(ng), b);
+        }
         return v_ptrv(pyl_new_tuple(vm, l->items, l->size));
     }
     static std::pair<A, B> from(VM &vm, Value v) {
@@ -494,7 +501,8 @@ template <typename... Ts> struct Conv<std::tuple<Ts...>> {
     using Holders = std::tuple<std::unique_ptr<std::remove_cv_t<std::remove_reference_t<Ts>>>...>;
     template <typename T> static void push_one(VM &vm, Root<List> &l, const T &e) {
         Value elem = Conv<T>::to(vm, e); // 先转换（可能 GC），再重取根槽当前 List*（H12）
-        list_push(vm, l.get(), elem);
+        NoGCGuard ng(vm);
+        list_push(vm, l.raw(ng), elem);
     }
     template <size_t... I> static Value to_impl(VM &vm, const std::tuple<Ts...> &v, std::index_sequence<I...>) {
         Root<List> l(vm, pyl_new_list(vm)); // 同 pair：List 挂根后其 items 即根集

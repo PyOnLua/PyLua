@@ -727,7 +727,7 @@ def check_call_entry_prologue(files_text):
 # 两条规则都以「创建即入表」的保活表（KeepRelease / keep_trim / gc_check_tail）为前提：R19 要求
 # native 循环每轮放表，R20 要求调度循环每条指令体截断表。精确根轮删除保活表后这些 API 已不
 # 存在（全仓唯一残留是 vm.cpp 一句注释），规则的对象消失：临时值改由 Coroutine.stack/roots
-# 与 PinGuard/LocalPin 承担，循环每轮覆写寄存器即等价于释放，不会随迭代线性增长。
+# 与 PinGuard/地址锚根 承担，循环每轮覆写寄存器即等价于释放，不会随迭代线性增长。
 # 因此连同判定实现（reentry_map.check_keep_loops 与 trav_check.check_vm_keep_trim）和对照用例
 # 一并删除；编号不前移（同 R6/R13 退役先例），R21 起保持原号。
 

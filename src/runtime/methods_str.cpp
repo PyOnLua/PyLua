@@ -430,8 +430,7 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
                 parts->size, pyl_type_name(vm, out));
     Str* piece = pyl_strvalue(vm, out);
     list_push(vm, parts, v_ptrv(piece));
-    Str* s = ps.get();
-    if (!first && s->len) total += s->len;
+    if (!first && ps->len) total += ps->len;
     first = false;
     total += piece->len;
   }
@@ -440,10 +439,9 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
   sb.init();
   SbGuard sbg(vm, sb);
   sb.need(vm, (uint32_t)total);  // 单次预置——后续 put 均为纯拷贝
-  Str* s = ps.get();
   for (uint32_t i = 0; i < parts->size; i++) {
     Str* piece = (Str*)v_ptr(parts->items[i]);
-    if (i && s->len) sb.put(vm, s->data, s->len);
+    if (i && ps->len) sb.put(vm, ps->data, ps->len);
     sb.put(vm, piece->data, piece->len);
   }
   return v_ptrv(sb.finish(vm, false));
@@ -465,11 +463,10 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict
   Root<Str> ps(vm, methods_as_str(vm, MSELF, "splitlines"));
   bool keep = keepv != VAL_UNDEF && pyl_truthy(vm, keepv);
   Root<List> out(vm, pyl_new_list(vm));
-  Str* s = ps.get();
   uint32_t start = 0, i = 0;
-  while (i < s->len) {
+  while (i < ps->len) {
     uint32_t adv = 1;
-    uint32_t cp = pyl_utf8_get((const uint8_t*)s->data + i, s->len - i, &adv);
+    uint32_t cp = pyl_utf8_get((const uint8_t*)ps->data + i, ps->len - i, &adv);
     if (adv == 0) adv = 1;
     const bool boundary = cp == '\n' || cp == '\r' || cp == 0x0B || cp == 0x0C ||
                           cp == 0x1C || cp == 0x1D || cp == 0x1E || cp == 0x85 ||
@@ -477,24 +474,23 @@ static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict
     if (!boundary) { i += adv; continue; }
     uint32_t end = i;
     uint32_t next = i + adv;
-    if (cp == '\r' && next < s->len && s->data[next] == '\n') next++;
+    if (cp == '\r' && next < ps->len && ps->data[next] == '\n') next++;
     if (keep) {
       StrBuf sb;
       sb.init();
       SbGuard sbg(vm, sb);
-      sb.put(vm, s->data + start, end - start);
-      sb.put(vm, s->data + i, next - i);  // 原行终止符（CRLF 两字节）
+      sb.put(vm, ps->data + start, end - start);
+      sb.put(vm, ps->data + i, next - i);  // 原行终止符（CRLF 两字节）
       list_push(vm, out, v_ptrv(sb.finish(vm, false)));
     } else {
-      list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + start, end - start, false)));
+      list_push(vm, out, v_ptrv(pyl_str_new(vm, ps->data + start, end - start, false)));
     }
-    s = ps.get();
     start = next;
     i = next;
   }
-  if (start < s->len)
-    list_push(vm, out, v_ptrv(pyl_str_new(vm, s->data + start, s->len - start, false)));
-  return v_ptrv(out);
+  if (start < ps->len)
+    list_push(vm, out, v_ptrv(pyl_str_new(vm, ps->data + start, ps->len - start, false)));
+  return out.value();
 }
 static Value m_str_replace(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   MNEED(2, "replace");
@@ -1064,7 +1060,7 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Handl
   sb.init();
   SbGuard sbg(vm, sb);
   uint32_t i = 0;
-  while (i < (s = ps.get())->len) {
+  while (i < (s = (Str *)v_ptr(ps.value()))->len) {
     if (s->data[i] == '{') {
       if (i + 1 < s->len && s->data[i + 1] == '{') { sb.putc1(vm, '{'); i += 2; continue; }
       if (depth >= 2) pyl_error(vm, EXC_VALUE, "Max string recursion exceeded");
@@ -1178,9 +1174,9 @@ static Str* str_format_core(VM& vm, Str* s, uint32_t args_base, int nargs, Handl
         Root<Str> spec_s(vm, pyl_str_new(vm, spec.data(), (uint32_t)spec.size(), false));
         if (spec.find('{') != std::string::npos) {
           // 嵌套规格：先把 spec 自身按同一组实参/自动编号展开，再拿结果格式化主值
-          spec_s.rebind(str_format_core(vm, spec_s, args_base, nargs, kw, auto_idx, depth + 1));
+          spec_s.rebind(str_format_core(vm, (Str *)v_ptr(spec_s.value()), args_base, nargs, kw, auto_idx, depth + 1));
         }
-        Str* sv = format_value(vm, v, spec_s);
+        Str* sv = format_value(vm, v, (Str *)v_ptr(spec_s.value()));
         sb.put(vm, sv->data, sv->len);
       i = j + 1;
       continue;

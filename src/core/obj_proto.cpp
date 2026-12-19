@@ -55,9 +55,11 @@ uint64_t pyl_hash(VM &vm, Value v) {
         return t->hash;
     }
     case T_INSTANCE: {
-        Instance *in = (Instance *)o;
+        Root<Value> pin(vm, v);
+        Instance *in = (Instance *)v_ptr(pin.get());
         uint64_t iuid = gc_obj_uid(vm, o); // 跨 __hash__ 回调搬迁后仍稳定的身份号（先取值再用）
         Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_HASH));
+        in = (Instance *)v_ptr(pin.get()); // 类字典查询/分配后按根槽重取
         if (f == VAL_NONE) // __hash__ = None：类不可哈希（CPython 惯用法；先于载荷判定）
             pyl_error(vm, EXC_TYPE, "unhashable type: '%s'", in->type->name ? in->type->name->data : "?");
         // 内建载荷：不可变标量/元组子类取载荷哈希——与等值裸值同哈希（相等比较按载荷）
@@ -164,19 +166,18 @@ static int cmp_i64_dbl(int64_t i, double d) {
 Set *pyl_dictview_as_set(VM &vm, Handle<DictView> hv) {
     Root<DictView> v(vm, hv.value());
     Root<Set> s(vm, pyl_new_set(vm, false));
-    Root<DictView> rv(vm, v);
+    Root<DictView> rv(vm, v.value());
     Root<Value> eg(vm, VAL_NONE); // 元组建中临时根（items 路径）
     for (uint32_t i = 0;; i++) {  // nogc: 每轮只调 dict_set，本轮不产出对象
-        DictView *dv = rv.get();
-        if (!dv->d->entries || i >= dv->d->esize)
+        if (!rv->d || !rv->d->entries || i >= rv->d->esize)
             break;
-        if (dv->d->entries[i].k == VAL_UNDEF)
+        if (rv->d->entries[i].k == VAL_UNDEF)
             continue;
         Value elem;
-        if (dv->kind == 0) {
-            elem = dv->d->entries[i].k;
+        if (rv->kind == 0) {
+            elem = rv->d->entries[i].k;
         } else {
-            Value kv[2] = {dv->d->entries[i].k, dv->d->entries[i].v};
+            Value kv[2] = {rv->d->entries[i].k, rv->d->entries[i].v};
             elem = v_ptrv(pyl_new_tuple(vm, kv, 2));
         }
         // keys 分支的 elem 是源 dict 的借用引用：__hash__ 重入删键并 GC 后可能失根。
@@ -185,7 +186,7 @@ Set *pyl_dictview_as_set(VM &vm, Handle<DictView> hv) {
         dict_set(vm, ::pyl::root_arg(vm, s->items), elem, VAL_NONE);
         eg.rebind(VAL_NONE);
     }
-    return s;
+    return (Set *)v_ptr(s.value());
 }
 
 // __ne__ 优先（CPython 语义：!= 先查 __ne__，未定义回落 !__eq__；左实例先、右实例反射）
@@ -1170,7 +1171,7 @@ static void list_assign_slice(VM &vm, List *l, Slice *sl, Value val) {
         }
     }
     int64_t lo, hi, st;
-    slice_bounds(vm, (int64_t)l->size, ::pyl::root_arg(vm, rsl.get()), &lo, &hi, &st);
+    slice_bounds(vm, (int64_t)l->size, ::pyl::root_arg(vm, rsl), &lo, &hi, &st);
     if (st == 1 && hi < lo)
         hi = lo; // CPython：ihigh < ilow 归一为 ilow（空正向区间=在 lo 处插入）
     uint32_t n = l->size;
@@ -1243,7 +1244,7 @@ static void list_del_slice(VM &vm, List *l, Slice *sl) {
 static void bytearray_assign_slice(VM &vm, Value selfv, Handle<Slice> hsl, Value val) {
     Root<Slice> sl(vm, hsl.value());
     Root<Value> pb(vm, selfv); // bytearray 可搬：迭代/取值回调里会跑 GC
-    Root<Slice> rsl(vm, sl);
+    Root<Slice> rsl(vm, sl.value());
     auto B = [&]() -> ByteArray * { return (ByteArray *)v_ptr(pb.get()); };
     uint32_t vlen;
     ByteArray *tmp = nullptr; // 迭代物化（bytes 族路径为 null，直读源）
@@ -1272,7 +1273,7 @@ static void bytearray_assign_slice(VM &vm, Value selfv, Handle<Slice> hsl, Value
     }
     // 区间在右值物化之后按目标当前长度计算（同 list_assign_slice）：生成器回调里改了目标，不能再按陈旧的 lo/hi 写回
     int64_t lo, hi, st;
-    slice_bounds(vm, (int64_t)B()->size, ::pyl::root_arg(vm, rsl.get()), &lo, &hi, &st);
+    slice_bounds(vm, (int64_t)B()->size, ::pyl::root_arg(vm, rsl), &lo, &hi, &st);
     if (st == 1 && hi < lo)
         hi = lo;   // 同 list_assign_slice：空正向区间按插入处理
     if (st == 1) { // 连续区间替换：长度可变
@@ -1632,10 +1633,10 @@ Value pyl_getitem(VM &vm, Value obj, Value key) {
             // __class_getitem__（隐式类方法，类体里按普通函数定义、以 cls 为首参）。未定义报 "type 'C' is not
             // subscriptable"（同文案）；内建类型（list[int] 等）的下标在 types 模块落地后由各自的原生 __class_getitem__
             // 接入
-            Type *t = (Type *)o;
-            Value f = type_find_attr(vm, t, pyl_str_c(vm, "__class_getitem__"));
+            Type *ty = (Type *)o;
+            Value f = type_find_attr(vm, ty, pyl_str_c(vm, "__class_getitem__"));
             if (f == VAL_UNDEF)
-                pyl_error(vm, EXC_TYPE, "type '%s' is not subscriptable", t->name ? t->name->data : "?");
+                pyl_error(vm, EXC_TYPE, "type '%s' is not subscriptable", ty->name ? ty->name->data : "?");
             Value cargs[2] = {obj, key};
             if (v_is_ptr(f) && v_ptr(f)->tt == T_WRAPPER) {
                 Wrapper *w = (Wrapper *)v_ptr(f);
@@ -1669,7 +1670,7 @@ static void arr_assign_slice_impl(VM &vm, Value selfv, Slice *sl, Value val) {
             list_push(vm, src, out);
         }
         int64_t lo, hi, st;
-        slice_bounds(vm, (int64_t)A()->size, ::pyl::root_arg(vm, rsl.get()), &lo, &hi, &st);
+        slice_bounds(vm, (int64_t)A()->size, ::pyl::root_arg(vm, rsl), &lo, &hi, &st);
         if (st == 1 && hi < lo)
             hi = lo; // 同 list_assign_slice：空正向区间按插入处理
         if (st == 1) {

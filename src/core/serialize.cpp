@@ -563,12 +563,16 @@ struct SerEnc {
                 depth--;
                 fail_type("instance without __module__");
             }
+            Value mod_v = v_ptrv(mod), qn_v = v_ptrv(qn);
+            Root<Value> pmod(RootLocalTag{}, vm, mod_v), pqn(RootLocalTag{}, vm, qn_v);
             if (memoed())
                 break;
             memo_put();
-            Value self = v;                                                           // op 槽持 v（守卫化后免读回）
+            Value self = v;                                                           // op 槽持 self（守卫化后免读回）
             Value state = pyl_call(vm, g, &self, 1);                                  // 未绑定：显式传 self
             [[maybe_unused]] Root<Value> spg(vm, v_is_ptr(state) ? state : VAL_NONE); // state 递归编期间保活
+            mod = (Str *)v_ptr(mod_v); // __getstate__ 可重入搬迁：按根槽重取
+            qn = (Str *)v_ptr(qn_v);
             sb.putc1(vm, (char)ST_INSTANCE);
             put_len(mod->len);
             put_raw(mod->data, mod->len);
@@ -809,7 +813,7 @@ struct SerDec {
         ClsEnt &e = cls_cache[h & 7];
         // classes 字典可在构造器/__setstate__ 重入中被改写：版本变化即失效重查（L11）
         // 缓存键按字节内容匹配（不同实例的模块/限定名偏移不同也应命中；M13）
-        if (e.cls != VAL_UNDEF && e.dict == cr.get() && e.ver == ver && e.mlen == ml && e.qlen == ql &&
+        if (e.cls != VAL_UNDEF && e.dict == (Dict *)v_ptr(cr.value()) && e.ver == ver && e.mlen == ml && e.qlen == ql &&
             memcmp(s + e.mat, s + mat, ml) == 0 && memcmp(s + e.qat, s + qat, ql) == 0)
             return e.cls;
         Value cls = find_class(classes, s + mat, ml, s + qat, ql);
@@ -818,7 +822,7 @@ struct SerDec {
         e.qat = qat;
         e.qlen = ql;
         e.cls = cls;
-        e.dict = cr.get();
+        e.dict = (Dict *)v_ptr(cr.value());
         e.ver = ver;
         return cls;
     }
@@ -1244,14 +1248,14 @@ Value pyl_ser_register(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         Str *key = pyl_str_new(vm, kbuf.data(), (uint32_t)kbuf.size(), false);
         Root<Value> pkey(vm, v_ptrv(key));
         Value old;
-        if (dict_get_str(vm, ::pyl::root_arg(vm, reg.get()), (Str *)v_ptr(pkey.get()), &old)) {
+        if (dict_get_str(vm, ::pyl::root_arg(vm, reg), (Str *)v_ptr(pkey.get()), &old)) {
             if (old == c)
                 continue; // 同一类重复登记 = 幂等
             key = (Str *)v_ptr(pkey.get());
             pyl_error(vm, EXC_VALUE, "duplicate class registration: %.*s", (int)key->len, key->data);
         }
         key = (Str *)v_ptr(pkey.get());
-        dict_set_str(vm, ::pyl::root_arg(vm, reg.get()), key, c);
+        dict_set_str(vm, ::pyl::root_arg(vm, reg), key, c);
     }
     return VAL_NONE;
 }

@@ -309,8 +309,8 @@ static yyjson_mut_val *json_to_yy(VM &vm, yyjson_mut_doc *doc, Value v, int dept
         } else { // ③ sort_keys：键 str 化后按字典序。
             RootScope scope(vm);
             struct KV {
-                Str *k = nullptr;
                 RootScope::Slot key;
+                RootScope::Slot kstr;
             };
             std::vector<KV> kvs;
             {
@@ -335,14 +335,16 @@ static yyjson_mut_val *json_to_yy(VM &vm, yyjson_mut_doc *doc, Value v, int dept
                               pyl_type_name(vm, kv0));
                 }
                 RootScope::Slot ks0 = scope.slot(kv0); // 原键先钉（重入可删键+GC）
-                Str *ks = pyl_strvalue(vm, kv0);
-                scope.pin(v_ptrv(ks));
-                kvs.push_back({ks, ks0});
+                Value ksv = v_ptrv(pyl_strvalue(vm, scope.get(ks0)));
+                RootScope::Slot kslot = scope.slot(ksv); // 字符串化键可搬：经根槽重取
+                kvs.push_back({ks0, kslot});
             }
-            std::sort(kvs.begin(), kvs.end(), [](const KV &a, const KV &b) {
-                uint32_t n = a.k->len < b.k->len ? a.k->len : b.k->len;
-                int c = memcmp(a.k->data, b.k->data, n);
-                return c != 0 ? c < 0 : a.k->len < b.k->len;
+            std::sort(kvs.begin(), kvs.end(), [&scope](const KV &a, const KV &b) {
+                Str *ak = (Str *)v_ptr(scope.get(a.kstr));
+                Str *bk = (Str *)v_ptr(scope.get(b.kstr));
+                uint32_t n = ak->len < bk->len ? ak->len : bk->len;
+                int c = memcmp(ak->data, bk->data, n);
+                return c != 0 ? c < 0 : ak->len < bk->len;
             });
             for (auto &e2 : kvs) {
                 GCObject *oc = v_ptr(v);
@@ -351,7 +353,8 @@ static yyjson_mut_val *json_to_yy(VM &vm, yyjson_mut_doc *doc, Value v, int dept
                 Value cur;
                 if (!dict_get(vm, ::pyl::root_arg(vm, (Dict *)oc), scope.get(e2.key), &cur))
                     continue; // 键被重入删除 → 跳过
-                yyjson_mut_val *key = jy_chk(vm, yyjson_mut_strncpy(doc, e2.k->data, e2.k->len));
+                Str *ks = (Str *)v_ptr(scope.get(e2.kstr)); // dict_get 可重入搬迁：按根槽重取
+                yyjson_mut_val *key = jy_chk(vm, yyjson_mut_strncpy(doc, ks->data, ks->len));
                 yyjson_mut_val *vv = json_to_yy(vm, doc, cur, depth + 1, ctx);
                 jy_ok(vm, yyjson_mut_obj_add(out, key, vv));
             }
@@ -589,8 +592,6 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     Root<Value> psep_item(vm, VAL_NONE), psep_key(vm, VAL_NONE);
     yyjson_write_flag wflg = 0;
     bool has_sep = false;
-    Str *sep_item = nullptr;
-    Str *sep_key = nullptr;
     if (kw) {
         auto KWD = [&]() -> Handle<Dict> { return kw; };
         Value v;
@@ -610,8 +611,6 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
                 !(v_is_ptr(items[1]) && v_ptr(items[1])->tt == T_STR))
                 pyl_error(vm, EXC_TYPE, "separators must be a 2-tuple of strings");
             has_sep = true;
-            sep_item = (Str *)v_ptr(items[0]);
-            sep_key = (Str *)v_ptr(items[1]);
             psep_item.rebind(items[0]);
             psep_key.rebind(items[1]);
         }
@@ -717,6 +716,9 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         if (has_sep) {
             // yyjson 不提供自定义分隔符：在字符串外把结构逗号/冒号替换成 separators。
             // 冒号后的既有空格（PRETTY 形态 ": "）先吞掉，再写 key_sep；逗号后的换行/缩进保留。
+            // json_to_yy 期间可重入搬迁：此时按根槽取最终地址。
+            Str *sep_item = (Str *)v_ptr(psep_item.get());
+            Str *sep_key = (Str *)v_ptr(psep_key.get());
             std::string out;
             out.reserve(len + 16);
             bool instr = false, esc = false;

@@ -1,0 +1,207 @@
+# 824 — 可搬对象跨重入悬垂修复回归（Evil 回调 + 搬迁 GC）
+# 覆盖：print sep/end、create_class_impl name、json separators/sort_keys/default、
+#       import/import_rel/import_from/import_star、os.remove、str.translate。
+import gc
+import json
+import os
+import sys
+import tempfile
+import importlib
+
+
+def churn():
+    gc.collect()
+    junk = []
+    for i in range(4000):
+        junk.append("".join(("junk-", str(i), "-", "x" * 32)))
+    del junk
+    gc.collect()
+
+
+def dyn(a, b):
+    return a + b
+
+
+# ---- print：sep/end 跨实参 __str__ 重入 ----
+class Echo:
+    def __init__(self, tag):
+        self.tag = tag
+
+    def __str__(self):
+        churn()
+        return self.tag
+
+
+sep = dyn("", "--")
+end = dyn("", "\n")
+print("824", Echo("A"), Echo("B"), sep=sep, end=end)
+
+
+class Closer:
+    def __str__(self):
+        gc.collect()
+        fp.close()
+        return "X"
+
+
+pclose = os.path.join(tempfile.gettempdir(), dyn("pylua824_close_", str(os.getpid())))
+fp = open(pclose, "w")
+closed_ok = False
+try:
+    print(Closer(), file=fp)
+except ValueError:
+    closed_ok = True
+assert closed_ok
+try:
+    os.remove(pclose)
+except OSError:
+    pass
+
+
+# ---- create_class_impl：类名跨 __mro_entries__ / 元类钩子重入 ----
+dname = dyn("DynClass", "824")
+class Meta824(type):
+    def __new__(mcls, name, bases, ns):
+        churn()
+        return super().__new__(mcls, name, bases, ns)
+
+C = Meta824(dname, (), {})
+assert C.__name__ == dname and C.__qualname__ == dname, (C.__name__, C.__qualname__)
+
+class Alias824:
+    def __mro_entries__(self, bases):
+        churn()
+        return ()
+
+C2 = type(dname, (Alias824(),), {})
+assert C2.__name__ == dname and C2.__qualname__ == dname, (C2.__name__, C2.__qualname__)
+
+
+# ---- json：separators 跨 __json__ / default 重入；sort_keys 跨递归重入 ----
+class J824:
+    def __init__(self, v):
+        self.v = v
+
+    def __json__(self):
+        churn()
+        return self.v
+
+k1 = dyn("k", "1")
+k2 = dyn("k", "2")
+jd = {}
+jd[k1] = J824(2)
+jd[k2] = J824(1)
+res = json.dumps(jd, sort_keys=True)
+assert res == '{"k1":2,"k2":1}', res
+s1 = dyn("", ",")
+s2 = dyn("", ":")
+res2 = json.dumps({dyn("z", ""): J824(1)}, separators=(s1, s2))
+assert res2 == '{"z":1}', res2
+
+class Raw824:
+    pass
+
+def default824(o):
+    churn()
+    return {"x": J824(3)}
+
+res3 = json.dumps({"a": Raw824(), "b": Raw824()}, default=default824, sort_keys=True, separators=(s1, s2))
+assert res3 == '{"a":{"x":3},"b":{"x":3}}', res3
+print("824 json ok")
+
+
+# ---- import 链：动态模块名跨模块体执行 / 相对导入 / __getattr__ / import * ----
+td = tempfile.mkdtemp()
+pkg = dyn("dynpkg824_", str(os.getpid()))
+pkgdir = os.path.join(td, pkg)
+os.mkdir(pkgdir)
+with open(os.path.join(pkgdir, "__init__.py"), "w") as mf:
+    mf.write("import gc\n")
+    mf.write("gc.collect()\n")
+    mf.write("_j = [str(i) for i in range(3000)]\n")
+    mf.write("from . import sub\n")
+with open(os.path.join(pkgdir, "sub.py"), "w") as mf:
+    mf.write("VAL = 7\n")
+with open(os.path.join(pkgdir, "mod.py"), "w") as mf:
+    mf.write("from . import sub\n")
+    mf.write("from .sub import VAL\n")
+    mf.write("M = VAL + 1\n")
+    mf.write("__all__ = ['M', ''.join(['dyn', 'attr'])]\n")
+    mf.write("def __getattr__(name):\n")
+    mf.write("    import gc\n")
+    mf.write("    gc.collect()\n")
+    mf.write("    _j = [str(i) for i in range(3000)]\n")
+    mf.write("    return name + '!'\n")
+sys.path.insert(0, td)
+fullname = pkg + ".mod"
+m = importlib.import_module(fullname)
+assert m.M == 8
+ns1 = {}
+exec("from " + fullname + " import missing824", ns1)
+assert ns1["missing824"] == "missing824!", ns1
+ns2 = {}
+exec("from " + fullname + " import *", ns2)
+assert ns2["M"] == 8 and ns2["dynattr"] == "dynattr!", ns2
+del sys.modules[pkg]
+del sys.modules[fullname]
+del sys.modules[pkg + ".sub"]
+sys.path.remove(td)
+def _rmtree824(path):
+    try:
+        names = os.listdir(path)
+    except OSError:
+        return
+    for nm in names:
+        full = os.path.join(path, nm)
+        if os.path.isdir(full):
+            _rmtree824(full)
+        else:
+            try:
+                os.remove(full)
+            except OSError:
+                pass
+    try:
+        os.rmdir(path)
+    except OSError:
+        pass
+
+_rmtree824(td)
+print("824 import ok")
+
+
+# ---- str.translate：generic 映射表 __eq__ 重入 ----
+class EvilKey824:
+    def __hash__(self):
+        return hash(97)
+
+    def __eq__(self, other):
+        churn()
+        return False
+
+tbl = {}
+tbl[EvilKey824()] = 0
+tbl[97] = "Z"
+s = dyn("a", dyn("b", "c"))
+tr = s.translate(tbl)
+assert tr == "Zbc", tr
+print("824 translate ok")
+
+
+# ---- os.remove：失败路径 gc_full 后异常 filename 仍正确 ----
+rmpath = os.path.join(tempfile.gettempdir(), dyn("pylua824_rm_", str(os.getpid())))
+with open(rmpath, "w") as rf:
+    rf.write("x")
+rf2 = open(rmpath, "r")
+try:
+    os.remove(rmpath)
+except OSError as e:
+    assert e.filename == rmpath, (e.filename, rmpath)
+finally:
+    rf2.close()
+    try:
+        os.remove(rmpath)
+    except OSError:
+        pass
+print("824 os.remove ok")
+
+print("824 done")

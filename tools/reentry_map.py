@@ -919,7 +919,7 @@ def check_passthrough():
 # ---- R19 已退役（2026-12-08）----
 # 循环内重入须有释放点（check_keep_loops / keep_loop_hits / loop_spans）以保活表的
 # KeepRelease、gc_keep_release 为判定对象；精确根轮删除保活表后这些 API 已不存在，
-# 规则失去对象（临时值改由 Coroutine.stack/roots 与 PinGuard/LocalPin 承担，循环每轮
+# 规则失去对象（临时值改由 Coroutine.stack/roots 与 PinGuard/地址锚根 承担，循环每轮
 # 覆写寄存器即等价于释放）。判定实现与对照用例一并删除，规则编号不前移。
 
 def print_pins(show_needed):

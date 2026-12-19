@@ -248,7 +248,7 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
         for (uint32_t i = 0; i < sz; i++) {
             keys[i] = keyf == VAL_NONE ? items[i] : pyl_call(vm, keyf, &items[i], 1);
             // keys_l 可能在 key 回调触发的 minor 中被晋升：写入年轻 key 须补屏障
-            gc_barrier(vm, (GCObject *)keys_l, keys[i]);
+            gc_barrier(vm, (GCObject *)keys_l, keys[i]); // nonmoving: MoveFreeze 窗内 keys_l 缓冲不搬
             if (l->size != sz) // nonmoving: 本段 MoveFreeze 窗内 l 不搬
                 pyl_error(vm, EXC_VALUE, "list modified during sort");
         }
@@ -256,14 +256,14 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
         // 。稳定/key 缓存/改动检测协议全保留：dcmp 每次比较后照查尺寸哨兵；等值恒取左（含 NaN c==2 按 0 处理）
         auto dcmp = [&](Value a, Value b) -> int {
             int c = pyl_cmp(vm, a, b);
-            if (l->size != sz)
+            if (l->size != sz) // nonmoving: MoveFreeze 窗内 l 不搬
                 pyl_error(vm, EXC_VALUE, "list modified during sort");
             return (c == 2) ? 0 : (reverse ? -c : c); // d<0 = a 应在 b 前；NaN 无序按相等
         };
         // 二分插入：[lo,mid) 已序，扩展到 hi（等值插在其后——首个 d(keys[m],vk)>0 位）
         auto binsort_range = [&](uint32_t lo, uint32_t mid, uint32_t hi) {
             for (uint32_t i3 = mid; i3 < hi; i3++) { // nogc: 本地落点 禁 RAII；比较只产出布尔
-                Value vi = items[i3], vk = keys[i3];
+                Value vi = items[i3], vk = keys[i3]; // nonmoving: MoveFreeze 窗内快照缓冲不搬
                 uint32_t a = lo, b = i3;
                 while (a < b) { // nogc: 同上
                     uint32_t m = a + (b - a) / 2;
@@ -290,8 +290,8 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
             uint32_t lenA = run_len[n], lenB = run_len[n + 1];
             uint32_t mi = lo + lenA, hi = mi + lenB;
             if (lenA <= lenB) {
-                memcpy(titem, items + lo, lenA * sizeof(Value));
-                memcpy(tkey, keys + lo, lenA * sizeof(Value));
+                memcpy(titem, items + lo, lenA * sizeof(Value)); // nonmoving: MoveFreeze 窗内缓冲不搬
+                memcpy(tkey, keys + lo, lenA * sizeof(Value));   // nonmoving: MoveFreeze 窗内缓冲不搬
                 for (uint32_t m3 = 0; m3 < lenA; m3++) {
                     gc_barrier(vm, (GCObject *)ti, titem[m3]);
                     gc_barrier(vm, (GCObject *)tk, tkey[m3]);

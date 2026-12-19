@@ -589,15 +589,15 @@ static Value method_trampoline(VM &vm, uint32_t args_base, int nargs, Handle<Dic
         pyl_error(vm, EXC_RUNTIME, "internal: method trampoline called without itself in the callee slot");
     Native *n = (Native *)v_ptr(cv);
     uint8_t kind = (uint8_t)((uintptr_t)n->user - 1);
-    const char *nm = n->name ? n->name->data : "?";
+    auto NM = [&]() -> const char * { return n->name ? n->name->data : "?"; };
     if (nargs < 1) // CPython 3.15 同文案（方法描述符）
-        pyl_error(vm, EXC_TYPE, "unbound method %s.%s() needs an argument", payload_owner(vm, kind), nm);
+        pyl_error(vm, EXC_TYPE, "unbound method %s.%s() needs an argument", payload_owner(vm, kind), NM());
     Value self = ARG(0);
-    Value p = payload_self(vm, self, kind, nm);
+    Value p = payload_self(vm, self, kind, NM());
     Value mv = VAL_UNDEF;
     if (!dict_get_str(vm, ::pyl::root_arg(vm, vm.method_tables[kind]), n->name, &mv) || !v_is_ptr(mv) ||
         v_ptr(mv)->tt != T_NATIVE)
-        pyl_error(vm, EXC_TYPE, "descriptor '%s' of '%s' object is not bound", nm, payload_owner(vm, kind));
+        pyl_error(vm, EXC_TYPE, "descriptor '%s' of '%s' object is not bound", NM(), payload_owner(vm, kind));
     Root<Value> pi(vm, self);
     vm.co->stack[args_base] = p;
     return ((Native *)v_ptr(mv))->fn(vm, args_base, nargs, kw);
@@ -875,7 +875,7 @@ Value m_str_maketrans(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             }
             dict_set(vm, ::pyl::root_arg(vm, out), pyl_int(vm, (int64_t)cp), vv);
         }
-        return v_ptrv(out.get());
+        return out.value();
     }
     Value xv = ARG(0), yv = ARG(1);
     Root<Value> px(RootLocalTag{}, vm, xv), py(RootLocalTag{}, vm, yv);
@@ -907,7 +907,7 @@ Value m_str_maketrans(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         for (uint32_t cp : zc)
             dict_set(vm, ::pyl::root_arg(vm, out), pyl_int(vm, (int64_t)cp), VAL_NONE);
     }
-    return v_ptrv(out.get());
+    return out.value();
 }
 
 Value m_str_translate(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
@@ -931,6 +931,7 @@ Value m_str_translate(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         Dict *td = (Dict *)v_ptr(pt.get());
         Value tv = VAL_UNDEF;
         bool found = dict_get(vm, ::pyl::root_arg(vm, td), pyl_int(vm, (int64_t)cp), &tv); // generic 表也查（L14）
+        s = (Str *)v_ptr(ps.get()); // dict_get 经 generic 键可重入搬迁：按根槽重取
         if (!found) {
             sb.put(vm, s->data + i, adv);
             i += adv;

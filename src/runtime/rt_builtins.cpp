@@ -6,11 +6,9 @@ namespace pyl {
 
 // ---------------- 内置函数 ----
 static Value n_print(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-    // sep/end 在 C 层经 sb.put/codec_encode 消费之前可能仅存 C 局部
-    Str *sep = pyl_str_new(vm, " ", 1, true);
-    Str *end = pyl_str_new(vm, "\n", 1, true);
-    Root<Str> rsep(vm, sep);
-    Root<Str> rend(vm, end);
+    // sep/end 经根槽持有：每轮 __str__ 可重入搬迁，写入前必须按根槽重取
+    Root<Str> rsep(vm, pyl_str_new(vm, " ", 1, true));
+    Root<Str> rend(vm, pyl_str_new(vm, "\n", 1, true));
     FILE *out = vm.out;
     File *outf = nullptr;
     Root<Value> poutf(vm, VAL_NONE); // 跨 pyl_strvalue(__str__) 保活 outf
@@ -22,16 +20,14 @@ static Value n_print(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         Value v;
         if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "sep"), &v)) {
             if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
-                sep = (Str *)v_ptr(v);
-                rsep.rebind(sep);
+                rsep.rebind((Str *)v_ptr(v));
             } else if (!v_is_none(v)) {
                 pyl_error(vm, EXC_TYPE, "sep must be None or a string, not %s", pyl_type_name(vm, v));
             }
         }
         if (dict_get_str(vm, ::pyl::root_arg(vm, KW()), pyl_str_c(vm, "end"), &v)) {
             if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
-                end = (Str *)v_ptr(v);
-                rend.rebind(end);
+                rend.rebind((Str *)v_ptr(v));
             } else if (!v_is_none(v)) {
                 pyl_error(vm, EXC_TYPE, "end must be None or a string, not %s", pyl_type_name(vm, v));
             }
@@ -67,7 +63,8 @@ static Value n_print(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         }
     }
     auto put = [&](Str *s) { // enc==null（含 sys 流）快路径与旧行为逐字节一致
-        if (outf) {
+        if (v_is_ptr(poutf.get())) { // __str__ 可搬迁/关闭文件：按根槽重取当前 outf
+            outf = (File *)v_ptr(poutf.get());
             // 下面的 pyl_strvalue 会跑用户 __str__：其间文件可能被 close——缓存的 out 已被 fclose 释放，继续写就是 UAF。
             if (outf->closed || !(out = file_stream(vm, outf)))
                 pyl_error(vm, EXC_VALUE, "I/O operation on closed file");
@@ -81,11 +78,11 @@ static Value n_print(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     };
     for (int i = 0; i < nargs; i++) { // nogc: 每轮一个实参（个数为界），strvalue 产物随即写入缓冲
         if (i)
-            put(sep);
+            put((Str *)v_ptr(rsep.value())); // 上一轮 __str__ 可重入搬迁：按根槽重取
         Str *s = pyl_strvalue(vm, ARG(i));
         put(s);
     }
-    put(end);
+    put((Str *)v_ptr(rend.value()));
     if (flush)
         fflush(out);
     return VAL_NONE;
@@ -819,7 +816,7 @@ Value n_count_elements(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) { //
                 if (ei >= 0) {
                     pm->entries[ei].v = pyl_int(vm, v_int(cur) + 1);
                     pm->version++; // 内容变更：IC 失效
-                    gc_barrier_chunk(vm, (GCObject *)pm.get(), (uint32_t)ei >> 6,
+                    gc_barrier_chunk(vm, (GCObject *)v_ptr(pm.value()), (uint32_t)ei >> 6,
                                      pm->entries[ei].v); // 仅标该条目所在脏块
                     continue;
                 }
@@ -831,7 +828,7 @@ Value n_count_elements(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) { //
                      v_int48(1)); // 缺失直接放 1（CPython 缓存 fast_int 1 同义）
         }
     }
-    return v_ptrv(pm.get()); // 返回根槽真相：迭代中键的 __hash__/__eq__ 可搬迁该 dict
+    return pm.value(); // 返回根槽真相：迭代中键的 __hash__/__eq__ 可搬迁该 dict
 }
 // reversed：定宽内建序列（list/tuple/bytes/bytearray）返回**惰性**反向迭代器（下标从 len-1 递减，每次 O(1)）
 static Value n_reversed(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -896,7 +893,7 @@ static Value n_reversed(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
             l->items[i] = l->items[j];
             l->items[j] = t;
         }
-        gc_barrier_holder(vm, (GCObject *)l.get()); // 元素重排：全块标脏
+        gc_barrier_holder(vm, (GCObject *)v_ptr(l.value())); // 元素重排：全块标脏
     }
     return v_ptrv(l);
 }

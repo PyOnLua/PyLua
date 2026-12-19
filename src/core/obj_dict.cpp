@@ -331,15 +331,17 @@ static inline void dict_guard_tombs(VM &vm, Dict *d) {
 // 按条目下标删除。dict.pop / set.pop 原先"先 dict_get 定位、再 dict_del 重新查找"
 void dict_del_at(VM &vm, Handle<Dict> hd, uint32_t ei) {
     Root<Dict> d(vm, hd.value());
-    if (ei >= d->esize || d->entries[ei].k == VAL_UNDEF)
+    NoGCGuard ng(vm);
+    Dict *dp = d.raw(ng);
+    if (ei >= dp->esize || dp->entries[ei].k == VAL_UNDEF)
         return;
-    dict_tomb_slot(vm, d, ei);
-    d->entries[ei].k = VAL_UNDEF; // 死槽（迭代时跳过；rehash 时压缩）
-    d->elive--;
-    d->dead++;
-    d->gen++;
-    d->version++;
-    dict_after_delete(vm, d, ei);
+    dict_tomb_slot(vm, dp, ei);
+    dp->entries[ei].k = VAL_UNDEF; // 死槽（迭代时跳过；rehash 时压缩）
+    dp->elive--;
+    dp->dead++;
+    dp->gen++;
+    dp->version++;
+    dict_after_delete(vm, dp, ei);
 }
 
 // 条目块转成带备注区的布局（既有序量都不是备注键——它们的备注位留 0 不读）。只在分配成功后才改动 d：失败抛错时字典原样

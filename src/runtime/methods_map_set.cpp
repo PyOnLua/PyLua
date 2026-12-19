@@ -170,7 +170,7 @@ static Value m_dict_copy(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         Root<Value> pv(vm, v);
         dict_set(vm, ::pyl::root_arg(vm, out), k, v);
     }
-    return v_ptrv(out.get());
+    return out.value();
 }
 
 // ---- mappingproxy 的方法（typing 轮 3d-2）：self 是只读视图，把栈上的 self 槽临时换成它包的 ----
@@ -287,8 +287,8 @@ static Value coerce_setarg(VM &vm, Value v) {
     if (v_is_ptr(v) && v_ptr(v)->tt == T_SET)
         return v;
     Root<Set> t(vm, pyl_new_set(vm, false)); // 先挂根再 absorb（absorb 分配点不悬窗）
-    set_absorb(vm, v_ptrv(t.get()), v);
-    return v_ptrv(t.get());
+    set_absorb(vm, t.value(), v);
+    return t.value();
 }
 static Value m_set_update(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     MoveFreeze mf(vm);
@@ -388,15 +388,15 @@ static Set *set_copy_of(VM &vm, Value sv) {
         Root<Value> pk(vm, k);
         dict_set(vm, ::pyl::root_arg(vm, out->items), k, VAL_NONE);
     }
-    return out;
+    return (Set *)v_ptr(out.value());
 }
 static Value m_set_union(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Value sv = MSELF;
     Root<Value> lps(RootLocalTag{}, vm, sv);
     Root<Set> acc(vm, set_copy_of(vm, sv));
     for (int a = 1; a < nargs; a++)
-        set_absorb(vm, v_ptrv(acc.get()), ARG(a));
-    return v_ptrv(acc.get());
+        set_absorb(vm, acc.value(), ARG(a));
+    return acc.value();
 }
 static Value m_set_intersection(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Value sv = MSELF;
@@ -408,17 +408,16 @@ static Value m_set_intersection(VM &vm, uint32_t args_base, int nargs, Handle<Di
         Root<Set> rna(vm, pyl_new_set(vm, ((Set *)v_ptr(sv))->frozen != 0));
         Value vo;
         for (uint32_t i = 0; i < racc->items->esize; i++) {
-            Set *accp = racc.get(); // acc/o/na 都可能被上一轮 __hash__ 搬迁：每轮重取
-            Value k = accp->items->entries[i].k;
+            Value k = racc->items->entries[i].k; // acc/o/na 都可能被上一轮 __hash__ 搬迁：每轮从根槽重取
             if (k == VAL_UNDEF)
                 continue;
             Root<Value> pk(vm, k); // 钉住 k 跨 dict_get + dict_set（两者的 __hash__ / __eq__ 都可能改 acc）
             if (dict_get(vm, ::pyl::root_arg(vm, ((Set *)v_ptr(ov))->items), k, &vo))
                 dict_set(vm, ::pyl::root_arg(vm, rna->items), pk.get(), VAL_NONE);
         }
-        racc.rebind(rna.get()); // 换持后 na 由 racc 护（旧 acc 交 GC）
+        racc.set(rna.value()); // 换持后 na 由 racc 护（旧 acc 交 GC）
     }
-    return v_ptrv(racc.get());
+    return racc.value();
 }
 static Value m_set_difference(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Value sv = MSELF;
@@ -447,7 +446,7 @@ static Value m_set_difference(VM &vm, uint32_t args_base, int nargs, Handle<Dict
         if (!dict_get(vm, ::pyl::root_arg(vm, drops->items), k, &vo))
             dict_set(vm, ::pyl::root_arg(vm, out->items), pk.get(), VAL_NONE);
     }
-    return v_ptrv(out.get());
+    return out.value();
 }
 static Value m_set_symdiff(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     MNEED(1, "symdiff");

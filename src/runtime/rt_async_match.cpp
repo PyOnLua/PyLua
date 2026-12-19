@@ -452,9 +452,9 @@ static Value n_object_getstate(VM &vm, uint32_t args_base, int nargs, Handle<Dic
         Instance *cur = (Instance *)v_ptr(sv);
         Value v = (cur->slots && slots[i - 1] < inst_cap(cur)) ? cur->slots[slots[i - 1]] : VAL_UNDEF;
         if (v != VAL_UNDEF)
-            dict_set_str(vm, ::pyl::root_arg(vm, d.get()), keys[i - 1], v);
+            dict_set_str(vm, ::pyl::root_arg(vm, d), keys[i - 1], v);
     }
-    return v_ptrv(d.get());
+    return d.value();
 }
 
 // object.__setattr__(obj, name, value) / object.__delattr__(obj, name)：通用（generic）属性写/删

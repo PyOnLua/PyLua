@@ -350,11 +350,16 @@ bool str_to_double(const char *s, uint32_t n, double *out) {
 // ---------------- format 精简规格 ----
 // [[fill]align][width][.prec][type]   align: < ^ >   type: s d f g e x o b %上限
 Str *format_value(VM &vm, Value v, Str *spec) {
+    // v/spec 跨 __format__ / __index__ / __str__ 可重入搬迁：地址锚根写回局部变量
+    Root<Value> pv_local(RootLocalTag{}, vm, v);
+    Value spec_v = v_ptrv(spec);
+    Root<Value> pspec(RootLocalTag{}, vm, spec_v);
+    auto SPEC = [&]() -> Str * { return (Str *)v_ptr(spec_v); };
     // __format__ 钩子：实例自定义 spec 语义
     if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {
         Value f = type_find_attr(vm, ((Instance *)v_ptr(v))->type, pyl_rstr(vm, RID_FORMAT));
         if (f != VAL_UNDEF) {
-            Value args[2] = {v, v_ptrv(spec)};
+            Value args[2] = {v, v_ptrv(SPEC())};
             // 传不钉：v/spec 只作为实参传出，调用后不再解引用——无需 pin
             Value r = pyl_call(vm, f, args, 2);
             if (!v_is_ptr(r) || v_ptr(r)->tt != T_STR)
@@ -368,7 +373,7 @@ Str *format_value(VM &vm, Value v, Str *spec) {
         if (t && t->dict)
             dict_get_str(vm, ::pyl::root_arg(vm, t->dict), pyl_rstr(vm, RID_FORMAT), &f);
         if (f != VAL_UNDEF) {
-            Value args[2] = {v, v_ptrv(spec)};
+            Value args[2] = {v, v_ptrv(SPEC())};
             Value r = pyl_call(vm, f, args, 2); // 传不钉：同上
             if (!v_is_ptr(r) || v_ptr(r)->tt != T_STR)
                 pyl_error(vm, EXC_TYPE, "__format__ must return a str");
@@ -382,8 +387,8 @@ Str *format_value(VM &vm, Value v, Str *spec) {
     bool alt = false, zero = false, zflag = false;
     int width = 0, prec = -1;
     char type = 0;
-    const char *sp = spec->data;
-    uint32_t n = spec->len, i = 0;
+    const char *sp = SPEC()->data;
+    uint32_t n = SPEC()->len, i = 0;
     // CPython：第二码点是 align 时，首码点是 fill；否则首码点本身是 align。
     // 先判 fill+align（'>>10' = fill '>' + align '>'），再退回单字符 align。
     bool align_set = false;
@@ -449,7 +454,7 @@ Str *format_value(VM &vm, Value v, Str *spec) {
     if (i < n)
         type = sp[i++];
     if (i != n) // P3 连带：type 后多余字符原被静默吞（'5dx' 只看 'd'）
-        pyl_error(vm, EXC_VALUE, "Invalid format specifier '%.*s' for object of type '%s'", (int)spec->len, spec->data,
+        pyl_error(vm, EXC_VALUE, "Invalid format specifier '%.*s' for object of type '%s'", (int)SPEC()->len, SPEC()->data,
                   pyl_type_name(vm, v));
 
     Str *body = nullptr;

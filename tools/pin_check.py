@@ -4,13 +4,15 @@
 
 规则：
   K1 RootScope::keep 已删除：源码出现 `.keep(` → 报。
-  P1 PinGuard/Rooted 的“源值标识符”在声明之后、首个重入调用之后仍被直接使用 →
-     报。正确形态是从槽重取：guard.get() / IN() / LocalPin 自动更新。
-        PinGuard po(vm, obj);
-        pyl_setattr(vm, obj, ...);   // 重入
-        use(obj);                    // ← 报：obj 可能是旧地址
+  P1 裸根值源在声明之后、首个重入调用之后仍被直接使用 → 报。正确形态是每次从根槽
+     取当前值：Root<Value>/RootScope::Slot 的 value()/get()/raw(NoGCGuard)，或地址锚根
+     自动更新局部变量。
+        Value v = ARG(0);
+        Root<Value> pv(RootLocalTag{}, vm, v); // 地址锚根自动更新 v
+        pyl_setattr(vm, v, ...);               // 重入
+        use(v);                                // 地址锚根已写回当前值
      豁免：声明/使用行含 `// pinlocal: 理由` 或 `// nonmoving: 理由`。
-  L1 LocalPin 构造实参必须是简单局部标识符（`LocalPin p(vm, x)`）；表达式/指针到
+  L1 地址锚根 构造实参必须是简单局部标识符（`Root<Value> p(RootLocalTag{}, vm, x)`）；表达式/指针到
      临时量会悬垂 → 报。
 
 启发式 grep 级，目标=对新增代码零误报（存量按需豁免）。用法：

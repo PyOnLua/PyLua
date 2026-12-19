@@ -23,7 +23,7 @@
 - **统一到 C++ RAII（强制）**：所有新增与重构的 C++ 代码必须统一使用标准 C++ RAII 管理资源与作用域状态（`std::string`/`std::vector`、`RawBufOwner`/`std::unique_ptr`、`SbGuard`、`GcPause`、`std::lock_guard` 及 OS/C 句柄 RAII 包装），依赖 C++ 栈展开自动确定性析构；禁止手工配对 `alloc/free` 或自定义清理登记链（`CxxGuard`/`JmpCleanup` 已退役）。
 - **非必要不得使用裸指针（强制）**：
   - 禁止用裸指针表达内存或资源所有权。
-  - GC 对象跨安全点或重入边界必须使用 `Handle<T>`、`Root<T>`、`Rooted<T>`、`PinGuard`、`LocalPin` 或 `RootScope`，仅允许在可证明无 GC 窗口内凭 `NoGCGuard` 解包。
+  - GC 对象跨安全点或重入边界必须使用 `Handle<T>`、`Root<T>`、`RootScope`（含 `RootScope::Slot`）、`IterGuard` 或地址锚根 `Root<Value>(RootLocalTag{}, vm, local)` 持有与传递；仅允许在可证明无 GC 窗口内凭 `NoGCGuard` 解包为裸指针。
   - 非拥有传参优先使用引用（`T&`/`const T&`）、`std::string_view` 或 `std::span`；裸指针仅限可空语义、C ABI 边界或 GC 对象底层布局场景。
 - 优先使用 `constexpr`、`const`、`noexcept` 等适用的语言特性。
 - 合理使用 inline、static、模板和命名空间。

@@ -1,7 +1,7 @@
 # 681_move_residuals — 搬迁 GC 重入点回归：
 # ① memoryview '?' 写入的 __bool__ 回调强制 gc.collect()（mv_setitem_pack 需重取 view/data）
 # ② list / dict_values 包含判断的 __eq__ 回调强制 gc.collect()（逐轮重取容器/元素）
-# ③ 实例 __eq__ 自身触发回收（pyl_eq 的 LocalPin 链）
+# ③ 实例 __eq__ 自身触发回收（pyl_eq 的 地址锚根 链）
 import gc
 import json
 
