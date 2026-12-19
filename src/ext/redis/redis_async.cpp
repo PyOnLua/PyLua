@@ -801,6 +801,7 @@ pyl_value redis_f_async_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
     if (!a->host) {
         redisAsyncFree(ac);
         free(a);
+        a = nullptr;
         api->raise(vm, "_redis: out of memory");
         throw ExtFail{};
     }

@@ -522,7 +522,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     // 带所属模块的内建类型（CPython：repr 是 <class 're.Pattern'>、__module__ 是 're'）
     static const struct {
         PrimKind k;
-        const char *mod;
+        const char *mod = nullptr;
     } OWNED[] = {{PK_REGEX, "re"},       {PK_REMATCH, "re"},      {PK_DECIMAL, "decimal"},
                  {PK_DECCTX, "decimal"}, {PK_WEAKREF, "weakref"}, {PK_CSVDIALECT, "_csv"},
                  {PK_CSVREADER, "_csv"}, {PK_CSVWRITER, "_csv"},  {PK_SHARED, "thread_shared"}};
@@ -673,7 +673,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     {
         static const struct {
             PrimKind k;
-            const char *name;
+            const char *name = nullptr;
         } PT[] = {
             {PK_INT, "int"},
             {PK_FLOAT, "float"},

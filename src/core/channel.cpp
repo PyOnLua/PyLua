@@ -93,6 +93,7 @@ struct ThreadImpl {
     size_t len = 0;
     ~ThreadImpl() {
         free(buf);
+        buf = nullptr;
         thread_detach_impl(this);
     }
     int refs = 0;
@@ -1189,7 +1190,7 @@ void rt_register_threads(VM &vm) {
         return;
     Module *m = (Module *)v_ptr(mv);
     static const struct {
-        const char *name;
+        const char *name = nullptr;
         NativeFn fn;
     } FNS[] = {
         {"__th_channel", n_channel},

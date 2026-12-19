@@ -847,7 +847,7 @@ static Value m_bl_find(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     MNEED(1, "find");
     Value self = MSELF;
     uint8_t one;
-    const uint8_t *nd;
+    const uint8_t *nd = nullptr;
     uint32_t nlen;
     bl_needle(vm, MARG(1), "find", &nd, &nlen, &one);
     int64_t st, en;
@@ -858,7 +858,7 @@ static Value m_bl_rfind(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     MNEED(1, "rfind");
     Value self = MSELF;
     uint8_t one;
-    const uint8_t *nd;
+    const uint8_t *nd = nullptr;
     uint32_t nlen;
     bl_needle(vm, MARG(1), "rfind", &nd, &nlen, &one);
     int64_t st, en;
@@ -881,7 +881,7 @@ static Value m_bl_count(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     MNEED(1, "count");
     Value self = MSELF;
     uint8_t one;
-    const uint8_t *nd;
+    const uint8_t *nd = nullptr;
     uint32_t nlen;
     bl_needle(vm, MARG(1), "count", &nd, &nlen, &one);
     int64_t st, en;
@@ -940,8 +940,8 @@ static Value m_bl_replace(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     MNEED(2, "replace");
     Value self = MSELF;
     uint8_t o1, n1;
-    const uint8_t *od;
-    const uint8_t *nd;
+    const uint8_t *od = nullptr;
+    const uint8_t *nd = nullptr;
     uint32_t olen, nlen;
     bl_needle(vm, MARG(1), "replace", &od, &olen, &o1);
     bl_needle(vm, MARG(2), "replace", &nd, &nlen, &n1);

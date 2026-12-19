@@ -21,7 +21,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 STRICT = "--strict" in sys.argv
 
 RELEASE_RE = re.compile(r"\b(free|fclose)\s*\(\s*([A-Za-z_]\w*)\s*\)|\bdelete\s+(?! \()([A-Za-z_]\w*)\s*;|\bdelete\s*\[\]\s+([A-Za-z_]\w*)\s*;")
-ALLOC_RE = re.compile(r"(\w+)\s*=\s*\([^)]*\)\s*vm\s*\.\s*alloc_fn\s*\([^;]*?\b\1\b[^;]*\)")
+ALLOC_RE = re.compile(r"\b(\w+)\s*=\s*\([^)]*\)\s*vm\s*\.\s*alloc_fn\s*\([^;]*?\b\1\b[^;]*\)")
 NULLIFY_RE = re.compile(r"^\s*(?:if\s*\(\s*!?\s*\w+\s*\)\s*)?\w+(?:\.\w+|->\w+)?\s*=\s*(?:nullptr|NULL|0)\s*;")
 MEMBER_RE = re.compile(r"^\s+(?:const\s+)?(?:unsigned\s+|struct\s+)?[\w:]+\s*\*\s*\*?\s*([A-Za-z_]\w*)\s*;\s*(?://.*)?$")
 CLASS_RE = re.compile(r"^\s*(?:class|struct)\s+\w+[^;]*\{")

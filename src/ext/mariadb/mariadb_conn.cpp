@@ -477,6 +477,7 @@ static pyl_value conn_select_db(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
     madb_conn_clear_pending(c);
     rc = g_ma.select_db(c->db, db);
     free(db);
+    db = nullptr;
     if (rc) {
         madb_raise_err(api, vm, c->db, NULL);
         return PYL_UNDEF;

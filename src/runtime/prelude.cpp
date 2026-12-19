@@ -115,6 +115,7 @@ static Proto *probe_stdlib_file(VM &vm, const char *stem, const char *chunk, con
                 }
             }
             free(buf);
+            buf = nullptr;
             bo.p = nullptr;
             if (p) {
                 if (file)
@@ -196,7 +197,7 @@ void rt_run_prelude(VM &vm) {
     pyl_call(vm, v_ptrv(fn), nullptr, 0);
     static const struct {
         ExcKind k;
-        const char *name;
+        const char *name = nullptr;
     } EXC_MAP[] = {
         {EXC_BASE, "BaseException"},
         {EXC_EXCEPTION, "Exception"},

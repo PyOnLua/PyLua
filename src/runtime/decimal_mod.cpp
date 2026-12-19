@@ -708,9 +708,9 @@ Value dec_ctx_construct(VM &vm, uint32_t ab, int na, Handle<Dict> kw) {
             if (src->entries[e].k == VAL_UNDEF)
                 continue;
             dict_set(vm, ::pyl::root_arg(vm, fi == 6 ? c->flags : c->traps), src->entries[e].k,
-                     v_truthy_raw(src->entries[e].v)
+                     v_truthy_raw(src->entries[e].v) // nopin: src 每轮循环先声明；实参求值在 dict_set 前完成
                          ? VAL_TRUE
-                         : VAL_FALSE); // nopin: src 每轮循环先声明；实参求值在 dict_set 前完成
+                         : VAL_FALSE);
         }
     }
     return scope.get(cvslot);
@@ -918,9 +918,9 @@ static Value cm_copy(VM &vm, uint32_t ab, int, Handle<Dict>) {
             if (from->entries[e].k == VAL_UNDEF)
                 continue;
             dict_set(vm, ::pyl::root_arg(vm, fi == 0 ? c->flags : c->traps), from->entries[e].k,
-                     v_truthy_raw(from->entries[e].v)
+                     v_truthy_raw(from->entries[e].v) // nopin: from 每轮先取 pf.get()；实参求值在 dict_set 前
                          ? VAL_TRUE
-                         : VAL_FALSE); // nopin: from 每轮先取 pf.get()；实参求值在 dict_set 前
+                         : VAL_FALSE);
         }
     }
     return cv;
@@ -1110,9 +1110,9 @@ static Value mf_copy_context(VM &vm, uint32_t ab, int na, Handle<Dict>) {
             if (from->entries[e].k == VAL_UNDEF)
                 continue;
             dict_set(vm, ::pyl::root_arg(vm, fi == 0 ? c->flags : c->traps), from->entries[e].k,
-                     v_truthy_raw(from->entries[e].v)
+                     v_truthy_raw(from->entries[e].v) // nopin: from 每轮先取 pf.get()；实参求值在 dict_set 前
                          ? VAL_TRUE
-                         : VAL_FALSE); // nopin: from 每轮先取 pf.get()；实参求值在 dict_set 前
+                         : VAL_FALSE);
         }
     }
     return cv;
@@ -1245,7 +1245,7 @@ void rt_register_decimal_core(VM &vm) {
 
     // Decimal 方法表（PK_DECIMAL）
     struct MEntry {
-        const char *n;
+        const char *n = nullptr;
         NativeFn f;
     };
     static const MEntry kDecMethods[] = {

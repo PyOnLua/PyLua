@@ -996,7 +996,8 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
             return PRE_NATIVE_DONE;
         }
         // UAF 修复：下方 stack[func_idx]=instv 会摘除 Type 的唯一栈根（表达式形态 type('X',,{}) 直调时 callee
-        // 槽即全部引用） nopin: in 经 instv = v_ptrv(in) 写入 co->stack[func_idx]（栈槽即根），其间没有 GC 点
+        // 槽即全部引用）
+        // nopin: in 经 instv = v_ptrv(in) 写入 co->stack[func_idx]（栈槽即根），其间没有 GC 点
         Root<Value> pt(vm, v_ptrv(t)); // 同一 pin 槽（top=func_idx+nargs+2），守卫形态
         Value instv;
         if (t->vm_flags & TF_HAS_NEW) {

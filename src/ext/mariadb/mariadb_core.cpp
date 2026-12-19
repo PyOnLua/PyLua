@@ -1005,6 +1005,7 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
             if (nsopts >= (int)(sizeof sopts / sizeof sopts[0])) {
                 // 超限必须在这里收口：s 释放后不能再交给 optionsv（库会拷贝→读已释放内存）
                 free(s);
+                s = nullptr;
                 snprintf(ebuf, sizeof ebuf, "connect(): too many string options (max %d)",
                          (int)(sizeof sopts / sizeof sopts[0]));
                 break;

@@ -309,7 +309,7 @@ static yyjson_mut_val *json_to_yy(VM &vm, yyjson_mut_doc *doc, Value v, int dept
         } else { // ③ sort_keys：键 str 化后按字典序。
             RootScope scope(vm);
             struct KV {
-                Str *k;
+                Str *k = nullptr;
                 RootScope::Slot key;
             };
             std::vector<KV> kvs;

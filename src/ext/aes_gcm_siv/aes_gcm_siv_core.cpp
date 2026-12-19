@@ -82,6 +82,7 @@ static pyl_value take_bytes(const pyl_ApiV1 *api, pyl_vm *vm, void *buf, size_t 
     if (api->pcall_native(vm, ret_bytes, &r, &err) != 0) {
         secure_zero(buf, n);
         free(buf);
+        buf = nullptr;
         api->raise_value(vm, err); // v9：只登记 pending
         throw ExtFail{};
     }
@@ -146,13 +147,17 @@ static pyl_value f_encrypt(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
     st = aes_gcmsiv_encrypt_with_tag(&o->ctx, nonce, AES_GCMSIV_NONCE_SIZE, (const uint8_t *)data_p, data_n,
                                      (const uint8_t *)aad_p, aad_n, out, out_sz, &written);
     if (st != AES_GCMSIV_SUCCESS) {
-        if (heap)
+        if (heap) {
             free(out);
+            out = nullptr;
+        }
         fail_status(api, vm, st); // 抛出 ExtFail
     }
     if (written != out_sz) { // 仅防御：尺寸契约固定为 plain_sz + 16
-        if (heap)
+        if (heap) {
             free(out);
+            out = nullptr;
+        }
         EXT_FAIL(api, vm, "_aes_gcm_siv: unexpected output size");
     }
     if (!heap)
@@ -219,14 +224,18 @@ static pyl_value f_decrypt(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
     }
     if (st != AES_GCMSIV_SUCCESS) {
         secure_zero(plain, plain_n);
-        if (heap)
+        if (heap) {
             free(plain);
+            plain = nullptr;
+        }
         fail_status(api, vm, st); // 抛出 ExtFail
     }
     if (written != plain_n) { // 仅防御
         secure_zero(plain, plain_n);
-        if (heap)
+        if (heap) {
             free(plain);
+            plain = nullptr;
+        }
         EXT_FAIL(api, vm, "_aes_gcm_siv: unexpected output size");
     }
     if (!heap) {
@@ -313,6 +322,7 @@ static pyl_value f_new(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs,
     if (st != AES_GCMSIV_SUCCESS) {
         aes_gcmsiv_free(&o->ctx);
         free(o);
+        o = nullptr;
         fail_status(api, vm, st); // 抛出 ExtFail
     }
     return new_object_protected(api, vm, &HOOKS, o, h_free);

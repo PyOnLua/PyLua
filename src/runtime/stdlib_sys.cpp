@@ -425,7 +425,7 @@ static Value gc_stats(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (g.heap)
         hs = g.heap->stats();
     struct Cnt {
-        VM *vm;
+        VM *vm = nullptr;
         uint32_t total;
         uint32_t young;
     } cnt{&vm, 0, 0};

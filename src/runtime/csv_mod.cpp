@@ -938,7 +938,7 @@ void rt_register_csv(VM &vm) {
 
     // QUOTE_* 常量（quote_styles[] 同序 0..5）
     static const struct {
-        const char *n;
+        const char *n = nullptr;
         int v;
     } kQuotes[] = {
         {"QUOTE_MINIMAL", 0}, {"QUOTE_ALL", 1},     {"QUOTE_NONNUMERIC", 2},

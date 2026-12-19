@@ -1459,6 +1459,7 @@ static pyl_value f_call_function(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
         b->data = (unsigned char *)calloc(1, rs + 8);
         if (!b->data) {
             free(b);
+            b = nullptr;
             CT_CALL_FAIL("call_function: out of memory");
         }
         b->size = (uint32_t)t->ft.size;

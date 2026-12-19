@@ -878,7 +878,7 @@ static Value n_round(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
 
 void rt_init_object_attrs(VM &vm, Type *obj) {
     static const struct {
-        const char *name;
+        const char *name = nullptr;
         NativeFn fn;
     } ON[] = {{"__getattribute__", n_object_getattribute},
               {"__getstate__", n_object_getstate},

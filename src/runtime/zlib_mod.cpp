@@ -218,12 +218,14 @@ static void z_raw_deflate_f(VM &vm, const uint8_t *d, uint32_t dn, mz_uint flags
                 out.assign((const char *)buf, got);
             } catch (...) {
                 free(buf); // std::bad_alloc 路径不得泄漏压缩缓冲（M19）
+                buf = nullptr;
                 throw;
             }
             free(buf);
             return;
         }
         free(buf);
+        buf = nullptr;
         cap *= 2;
     }
     zthrow(vm, "raw deflate failed");

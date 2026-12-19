@@ -499,6 +499,7 @@ static Value pyl_spawn_run(VM &vm, Str *cmd, int64_t mode, Str *enc, Str *errs, 
     pid_t pid = fork();
     if (pid < 0) {
         free(envp);
+        envp = nullptr;
         pyl_os_error(vm, errno); // 原实现落到 waitpid(-1) 把 status=0 误判为成功
     }
     if (pid == 0) { // 子：重定向后 exec（失败 _exit 127）
@@ -521,6 +522,7 @@ static Value pyl_spawn_run(VM &vm, Str *cmd, int64_t mode, Str *enc, Str *errs, 
         _exit(127);
     }
     free(envp);
+    envp = nullptr;
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     } // 信号中断重试
@@ -1231,8 +1233,10 @@ static Value os_fdopen_fd(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     struct FileHold {
         FILE *fp = nullptr;
         ~FileHold() {
-            if (fp)
+            if (fp) {
                 fclose(fp);
+                fp = nullptr;
+            }
         }
     };
     FileHold fh{fp};

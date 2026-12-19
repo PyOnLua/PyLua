@@ -410,7 +410,7 @@ void pyl_str_pos_check(VM &vm) {
     if (bytes != vm.str_pos_bytes)
         fail("str_pos_bytes mismatch", nullptr);
     struct CheckCtx {
-        VM *vm;
+        VM *vm = nullptr;
         uint32_t flagged;
         bool bad;
     };

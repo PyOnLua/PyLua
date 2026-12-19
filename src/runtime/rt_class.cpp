@@ -36,7 +36,7 @@ static void descr_fill(VM &vm, Value &wv, uint32_t args_base, int nargs, Handle<
         if (kw && kw->elive) {
             // 🔴不得 static：KS 只留名/位置，槽指针按当前 w 现算（GC 搬迁后旧 &w->a 全部失效）
             const struct {
-                const char *name;
+                const char *name = nullptr;
                 int pos;
             } KS[] = {{"fget", 0}, {"fset", 1}, {"fdel", 2}, {"doc", 3}};
             for (uint32_t i = 0;; i++) { // 每轮按现态取（上一轮 pyl_str_c 可能已搬迁）
@@ -991,7 +991,7 @@ static Value create_class_impl(VM &vm, uint32_t args_base, int nargs, Handle<Dic
     // merged 由 alloc_fn 分配，下面 gc_alloc 可能 OOM 异常——普通析构器不会执行，
     // 必须经 CxxGuard 登记到异常清理链。
     struct MergedBuf {
-        VM *vm;
+        VM *vm = nullptr;
         Type **p;
         ~MergedBuf() {
             if (p)
@@ -1472,7 +1472,7 @@ static Value n_delglobal(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 void rt_init_type_methods(VM &vm, Type *tp) {
     {
         static const struct {
-            const char *name;
+            const char *name = nullptr;
             NativeFn fn;
         } TN[] = {{"__new__", n_type_new},         {"__init__", n_type_init},
                   {"__call__", n_type_call},       {"__getattribute__", n_type_getattribute},

@@ -553,6 +553,7 @@ static pyl_value ssl_read(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
             if (api->pending(vm))
                 return PYL_UNDEF; // on_fail 已释放 buf，勿二次 free
             free(buf);
+            buf = nullptr;
         } else {
             b = api->new_bytes(vm, buf, (size_t)rc); // 栈缓冲：OOM 异常无 C 资源可漏
         }
