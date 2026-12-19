@@ -495,7 +495,7 @@ static Value gc_stats(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "minor_threshold"), pyl_int(vm, (int64_t)g.minor_threshold));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_trigger"), pyl_int(vm, (int64_t)g.young_trigger));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "stepmul_pct"),
-                 pyl_int(vm, g.stepmul_pct ? g.stepmul_pct : 50));
+                 pyl_int(vm, g.stepmul_pct ? g.stepmul_pct : 150));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_fill_pct"),
                  pyl_int(vm, g.young_fill_pct ? g.young_fill_pct : 90));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_threshold"), pyl_int(vm, (int64_t)g.minor_threshold));
@@ -594,7 +594,7 @@ static Value gc_get_threshold(VM &vm, uint32_t args_base, int nargs, Handle<Dict
     (void)args_base;
     (void)nargs;
     Value vals[2] = {pyl_int(vm, vm.gc.minor_frac_pct ? vm.gc.minor_frac_pct : 25),
-                     pyl_int(vm, vm.gc.stepmul_pct ? vm.gc.stepmul_pct : 50)};
+                     pyl_int(vm, vm.gc.stepmul_pct ? vm.gc.stepmul_pct : 150)};
     return v_ptrv(pyl_new_tuple(vm, vals, 2));
 }
 static Value gc_set_young(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {

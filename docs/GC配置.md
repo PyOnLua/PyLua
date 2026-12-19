@@ -21,7 +21,7 @@
 | 年轻代增长上限 | 无（只有 `PYLUA_IMMIX_CHUNK` 控制申请粒度） | `gc.set_young(bytes)` / `gc.get_young()` | `pyl_gc_set_young` / `pyl_gc_get_young` | `0`（=内核默认，上限 4096 Block） |
 | 年轻代填充触发比 | `PYLUA_GC_FILL_PCT` | `gc.set_young_fill(pct)` / `gc.get_young_fill()` | `pyl_gc_set_young_fill` | 90% |
 | minor 触发比 | `PYLUA_GC_MINOR_PCT` | `gc.set_threshold(t0)` / `gc.get_threshold()` | `pyl_gc_set_minor_pct` | 25% |
-| major 增量步进倍率 | `PYLUA_GC_STEPMUL_PCT` | `gc.set_threshold(_, t1)` / `gc.get_threshold()` | `pyl_gc_set_stepmul_pct` | 50% |
+| major 增量步进倍率 | `PYLUA_GC_STEPMUL_PCT` | `gc.set_threshold(_, t1)` / `gc.get_threshold()` | `pyl_gc_set_stepmul_pct` | 150% |
 | 老年代软上限 | `PYLUA_GC_OLD_LIMIT_KB` | `gc.set_old_limit(bytes)` / `gc.get_old_limit()` | `pyl_gc_set_old_limit` | `0`=不限 |
 | major 增长比 | `PYLUA_GC_MAJOR_GROWTH_PCT` | `gc.set_major_threshold(...)` / `gc.get_major_threshold()` | `pyl_gc_set_major_policy` | 200（2× 存活） |
 | major 最小 minor 数 | `PYLUA_GC_MAJOR_MIN_MINORS` | 同上 | 同上 | 16 |
