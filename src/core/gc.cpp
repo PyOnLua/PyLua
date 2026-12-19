@@ -538,6 +538,8 @@ static void gc_trav_coroutine(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
     gc_mark_value(v, &co->resume_arg);
     gc_mark_value(v, &co->yield_value);
     gc_mark_value(v, &co->pending_exc);
+    if (co->fiber_locals)
+        gc_mark_obj(v, &co->fiber_locals);
     for (Upvalue *u = co->open_upvals; u; u = u->next_open) {
         Upvalue *up = u;
         gc_mark_obj(v, &up);
@@ -597,6 +599,8 @@ static void gc_rescan_coroutines_minor(VM &vm) {
         scan_slot(&co->pending_exc, &young);
         if (co->gen_args)
             gc_mark_obj(vm, &co->gen_args);
+        if (co->fiber_locals)
+            gc_mark_obj(vm, &co->fiber_locals);
     }
 }
 
@@ -705,6 +709,8 @@ static void gc_mark_roots(VM &vm, bool minor) {
     for (uint32_t i = 0; i < vm.main_co.stack_top && i < vm.main_co.stacksize; i++) {
         gc_mark_value(vm, &vm.main_co.stack[i]);
     }
+    if (vm.main_co.fiber_locals)
+        gc_mark_obj(vm, &vm.main_co.fiber_locals);
     // main 协程的 CI_INIT_RET 帧 init_self（同 gc_trav_coroutine：脚本覆盖 base[0] 时仍须有根）
     for (CallInfo *c = vm.main_co.base_ci.next; c; c = c->next) {
         if (ci_init_ret(c))

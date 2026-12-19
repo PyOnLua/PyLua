@@ -93,6 +93,68 @@ static Value nf_enable_preempt(VM &vm, uint32_t args_base, int nargs, Handle<Dic
     return VAL_NONE;
 }
 
+static Dict *ensure_fiber_locals(VM &vm) {
+    Coroutine *co = vm.co;
+    if (!co)
+        return nullptr;
+    if (!co->fiber_locals) {
+        Dict *d = pyl_new_dict(vm);
+        co->fiber_locals = d;
+        gc_barrier(vm, (GCObject *)co, v_ptrv(d));
+    }
+    return co->fiber_locals;
+}
+
+static Value nf_local_set(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 2)
+        pyl_error(vm, EXC_TYPE, "fiber.local_set(key, value) requires 2 arguments");
+    Dict *d = ensure_fiber_locals(vm);
+    if (!d)
+        pyl_error(vm, EXC_RUNTIME, "fiber.local_set: no current fiber");
+    Root<Value> rk(RootLocalTag{}, vm, vm.co->stack[args_base]);
+    Root<Value> rv(RootLocalTag{}, vm, vm.co->stack[args_base + 1]);
+    Root<Dict> rd(vm, d);
+    dict_set(vm, rd.handle(), rk.get(), rv.get());
+    return VAL_NONE;
+}
+
+static Value nf_local_get(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "fiber.local_get(key[, default]) requires key");
+    Coroutine *co = vm.co;
+    Dict *d = co ? co->fiber_locals : nullptr;
+    if (!d)
+        return nargs >= 2 ? vm.co->stack[args_base + 1] : VAL_NONE;
+    Root<Value> rk(RootLocalTag{}, vm, vm.co->stack[args_base]);
+    Root<Dict> rd(vm, d);
+    Value out = VAL_NONE;
+    if (dict_get(vm, rd.handle(), rk.get(), &out))
+        return out;
+    return nargs >= 2 ? vm.co->stack[args_base + 1] : VAL_NONE;
+}
+
+static Value nf_local_delete(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "fiber.local_delete(key) requires key");
+    Coroutine *co = vm.co;
+    Dict *d = co ? co->fiber_locals : nullptr;
+    if (!d)
+        return VAL_FALSE;
+    Root<Value> rk(RootLocalTag{}, vm, vm.co->stack[args_base]);
+    Root<Dict> rd(vm, d);
+    bool removed = dict_del(vm, rd.handle(), rk.get());
+    if (vm.co && vm.co->fiber_locals != d) {
+        // dict_del 可重入但不应替换 fiber_locals；防御式刷新
+    }
+    return removed ? VAL_TRUE : VAL_FALSE;
+}
+
+static Value nf_local_clear(VM &vm, uint32_t, int, Handle<Dict>) {
+    if (vm.co)
+        vm.co->fiber_locals = nullptr;
+    return VAL_NONE;
+}
+
 void rt_register_fiber(VM &vm) {
     Module *m = stdlib_new_module(vm, "fiber");
     stdlib_mod_fn(vm, m, "Fiber", nf_fiber);
@@ -103,6 +165,10 @@ void rt_register_fiber(VM &vm) {
     stdlib_mod_fn(vm, m, "current", nf_current);
     stdlib_mod_fn(vm, m, "alive", nf_alive);
     stdlib_mod_fn(vm, m, "_enable_preempt", nf_enable_preempt);
+    stdlib_mod_fn(vm, m, "local_set", nf_local_set);
+    stdlib_mod_fn(vm, m, "local_get", nf_local_get);
+    stdlib_mod_fn(vm, m, "local_delete", nf_local_delete);
+    stdlib_mod_fn(vm, m, "local_clear", nf_local_clear);
     // getattr(fiber, 'yield') 形式（Python 语法不能直接写 fiber.yield）
     pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "yield", nf_yield);
 }

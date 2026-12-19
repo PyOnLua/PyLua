@@ -1,38 +1,21 @@
-# fiber_local — 每 Fiber 独立键值存储（不依赖 C++ thread_local）
+# fiber_local — 每 Fiber 原生键值存储（Coroutine::fiber_locals，GC 根托管）
 import fiber
-
-_STORE = {}
-
-
-def _key():
-    c = fiber.current()
-    return 0 if c is None else id(c)
 
 
 def set(key, value):
-    k = _key()
-    d = _STORE.get(k)
-    if d is None:
-        d = {}
-        _STORE[k] = d
-    d[key] = value
+    fiber.local_set(key, value)
 
 
 def get(key, default=None):
-    d = _STORE.get(_key())
-    if d is None:
-        return default
-    return d.get(key, default)
+    return fiber.local_get(key, default)
 
 
 def delete(key):
-    d = _STORE.get(_key())
-    if d is not None and key in d:
-        del d[key]
+    return fiber.local_delete(key)
 
 
 def clear():
-    _STORE.pop(_key(), None)
+    fiber.local_clear()
 
 
 class FiberLocal:

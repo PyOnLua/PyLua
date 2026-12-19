@@ -507,6 +507,7 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     co->green_ticks = 0;
     co->no_switch_depth = 0;
     co->held_lock_count = 0;
+    co->fiber_locals = nullptr;
     gc_track_coroutine(vm, (GCObject *)co);
     // 协程出生即老年代；终结资格随 CO_SUSPENDED 动态变化，先入候选表避免全老年代复活扫描。
     if (vm.gc.heap)

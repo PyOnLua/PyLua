@@ -1060,6 +1060,7 @@ struct Coroutine {
     uint32_t green_ticks;
     uint32_t no_switch_depth; // NoSwitchGuard 嵌套深度（独立于 NoGCGuard）
     uint32_t held_lock_count;
+    Dict *fiber_locals; // 每 Fiber 原生键值存储（fiber_local；GC 根）
 };
 
 // ---- 调试体系：监控事件 / 帧对象 ----
