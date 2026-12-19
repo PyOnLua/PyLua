@@ -1,0 +1,198 @@
+#pragma once
+// fiber_event.h — FiberEvent / Mailbox / WaitState / ExternalEventQueue / TimerService 基础
+// 事件只由 VM 主线程修改 Fiber/FiberMailbox/WaitState；外部线程只向 ExternalEventQueue 提交。
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <mutex>
+#include <vector>
+
+namespace pyl {
+
+enum class FiberEventType : uint8_t {
+    WAKE = 0,
+    CANCEL,
+    THROW,
+    TASK_COMPLETED,
+    TASK_FAILED,
+    CONFIG_CHANGED,
+    USER_MESSAGE,
+    TIMEOUT,
+    INTERRUPT
+};
+
+struct FiberHandle {
+    uint64_t id = 0;
+    uint32_t generation = 0;
+    bool valid() const { return id != 0; }
+    bool operator==(const FiberHandle &o) const { return id == o.id && generation == o.generation; }
+    bool operator!=(const FiberHandle &o) const { return !(*this == o); }
+};
+
+// 外部事件 payload 只放纯 C++ 数据/句柄；不得携带 VM Value/GCObject*。
+// 所有权：data 由提交方/接收方按约定管理；VM 主线程消费后负责释放或转换。
+struct EventPayload {
+    uint64_t a = 0; // task_id / config_version / message_id / error_code
+    uint64_t b = 0; // wait_token / flags
+    void *data = nullptr;
+    void (*release)(void *data) = nullptr;
+    void clear() {
+        if (release && data)
+            release(data);
+        a = b = 0;
+        data = nullptr;
+        release = nullptr;
+    }
+};
+
+struct FiberEvent {
+    FiberEventType type = FiberEventType::WAKE;
+    FiberHandle target;
+    uint64_t sequence = 0;
+    uint64_t wait_token = 0;
+    EventPayload payload;
+};
+
+// 简单 FIFO Mailbox（VM 主线程独占；容量上限/背压由调用方检查）。
+struct FiberMailbox {
+    std::deque<FiberEvent> events;
+    uint32_t capacity = 0; // 0 = 无界（仅调试/早期）
+    size_t dropped = 0;
+
+    bool push(FiberEvent ev) {
+        if (capacity && events.size() >= capacity) {
+            dropped++;
+            ev.payload.clear();
+            return false;
+        }
+        events.push_back(ev);
+        return true;
+    }
+    bool empty() const { return events.empty(); }
+    size_t size() const { return events.size(); }
+    bool pop(FiberEvent &out) {
+        if (events.empty())
+            return false;
+        out = events.front();
+        events.pop_front();
+        return true;
+    }
+    void clear() {
+        for (auto &e : events)
+            e.payload.clear();
+        events.clear();
+    }
+};
+
+enum class WaitStatus : uint8_t { PENDING = 0, COMPLETED, CANCELLED };
+
+enum class FiberWaitType : uint8_t {
+    WAIT_NONE = 0,
+    WAIT_FUTURE,
+    WAIT_MESSAGE,
+    WAIT_TIMER,
+    WAIT_EVENT,
+    WAIT_JOIN,
+    WAIT_ANY,
+    WAIT_ALL,
+    WAIT_SELECT
+};
+
+enum class WaitCompleteKind : uint8_t { NONE = 0, COMPLETED, CANCELLED, TIMEOUT, FAILED };
+
+// WaitNode 单次完成协议：注册 → 再检查源是否已完成 → 置 WAITING；完成只允许 PENDING→COMPLETED 一次。
+struct WaitNode {
+    FiberHandle fiber;
+    uint64_t token = 0;
+    WaitStatus status = WaitStatus::PENDING;
+    WaitCompleteKind result_kind = WaitCompleteKind::NONE;
+    uint64_t source_id = 0;
+    uint64_t error_code = 0;
+    uint64_t result_a = 0;
+    uint64_t result_b = 0;
+    EventPayload result;
+};
+
+struct FiberWaitState {
+    FiberWaitType type = FiberWaitType::WAIT_NONE;
+    uint64_t token = 0;
+    uint32_t pending_count = 0;
+    uint32_t completed_count = 0;
+    std::vector<WaitNode *> sources;
+    WaitCompleteKind result_kind = WaitCompleteKind::NONE;
+    uint64_t result_a = 0;
+    uint64_t result_b = 0;
+
+    void clear() {
+        sources.clear();
+        type = FiberWaitType::WAIT_NONE;
+        token = 0;
+        pending_count = completed_count = 0;
+        result_kind = WaitCompleteKind::NONE;
+        result_a = result_b = 0;
+    }
+    // 尝试完成一个等待节点：仅 PENDING→COMPLETED 一次；token 不匹配/已取消返回 false。
+    bool complete(WaitNode &node, uint64_t event_token, uint64_t a, uint64_t b,
+                  WaitCompleteKind kind = WaitCompleteKind::COMPLETED) {
+        if (node.status != WaitStatus::PENDING || node.token != event_token)
+            return false;
+        node.status = WaitStatus::COMPLETED;
+        node.result_kind = kind;
+        node.result_a = a;
+        node.result_b = b;
+        return true;
+    }
+    void cancel_node(WaitNode &node) {
+        if (node.status == WaitStatus::PENDING)
+            node.status = WaitStatus::CANCELLED;
+    }
+};
+
+// 跨线程外部事件队列：MPSC 入口；可限容量；仅 VM 主线程消费。
+class ExternalEventQueue {
+public:
+    explicit ExternalEventQueue(size_t capacity = 0) : capacity_(capacity) {}
+    ~ExternalEventQueue();
+
+    // 外部线程调用。容量满返回 false（背压）；payload 归队列所有。
+    bool push(FiberEvent ev);
+    // VM 主线程调用：取出一条（FIFO）。空返回 false。
+    bool pop(FiberEvent &out);
+    size_t size() const;
+    uint64_t dropped() const;
+    void clear();
+
+private:
+    mutable std::mutex mu_;
+    std::deque<FiberEvent> q_;
+    size_t capacity_ = 0;
+    uint64_t dropped_ = 0;
+};
+
+// 简单 TimerService：单调时钟 Min-Heap；单次/周期；取消；无每 Timer OS 线程。
+class TimerService {
+public:
+    struct TimerEntry {
+        uint64_t id = 0;
+        uint64_t deadline_ns = 0;
+        uint64_t interval_ns = 0; // 0=单次
+        bool cancelled = false;
+    };
+
+    uint64_t add(uint64_t delay_ns, uint64_t interval_ns = 0, uint64_t now_ns = 0);
+    bool cancel(uint64_t id);
+    // 取出所有到期 timer（按 deadline 顺序）；now_ns=0 表示取当前 steady_clock。
+    void poll(uint64_t now_ns, std::vector<TimerEntry> &out);
+    size_t size() const;
+    static uint64_t now_ns();
+
+private:
+    uint64_t next_id_ = 1;
+    std::vector<TimerEntry> heap_;
+    void bubble_up(size_t i);
+    void bubble_down(size_t i);
+    void remove_cancelled();
+};
+
+} // namespace pyl

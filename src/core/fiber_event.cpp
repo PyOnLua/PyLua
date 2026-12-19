@@ -1,0 +1,131 @@
+// fiber_event.cpp — 事件队列与定时器实现
+
+#include "fiber_event.h"
+
+#include <chrono>
+
+namespace pyl {
+
+ExternalEventQueue::~ExternalEventQueue() { clear(); }
+
+bool ExternalEventQueue::push(FiberEvent ev) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (capacity_ && q_.size() >= capacity_) {
+        dropped_++;
+        ev.payload.clear();
+        return false;
+    }
+    q_.push_back(ev);
+    return true;
+}
+
+bool ExternalEventQueue::pop(FiberEvent &out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (q_.empty())
+        return false;
+    out = q_.front();
+    q_.pop_front();
+    return true;
+}
+
+size_t ExternalEventQueue::size() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return q_.size();
+}
+uint64_t ExternalEventQueue::dropped() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return dropped_;
+}
+void ExternalEventQueue::clear() {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto &e : q_)
+        e.payload.clear();
+    q_.clear();
+}
+
+uint64_t TimerService::now_ns() {
+    using namespace std::chrono;
+    return (uint64_t)duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+void TimerService::bubble_up(size_t i) {
+    while (i > 0) {
+        size_t p = (i - 1) / 2;
+        if (heap_[p].deadline_ns <= heap_[i].deadline_ns)
+            break;
+        std::swap(heap_[p], heap_[i]);
+        i = p;
+    }
+}
+void TimerService::bubble_down(size_t i) {
+    for (;;) {
+        size_t l = i * 2 + 1, r = l + 1, m = i;
+        if (l < heap_.size() && heap_[l].deadline_ns < heap_[m].deadline_ns)
+            m = l;
+        if (r < heap_.size() && heap_[r].deadline_ns < heap_[m].deadline_ns)
+            m = r;
+        if (m == i)
+            break;
+        std::swap(heap_[i], heap_[m]);
+        i = m;
+    }
+}
+void TimerService::remove_cancelled() {
+    size_t w = 0;
+    for (size_t i = 0; i < heap_.size(); ++i) {
+        if (!heap_[i].cancelled)
+            heap_[w++] = heap_[i];
+    }
+    heap_.resize(w);
+    for (size_t i = heap_.size() / 2; i > 0; --i)
+        bubble_down(i - 1);
+}
+
+uint64_t TimerService::add(uint64_t delay_ns, uint64_t interval_ns, uint64_t now) {
+    if (now == 0)
+        now = now_ns();
+    TimerEntry e;
+    e.id = next_id_++;
+    e.deadline_ns = now + delay_ns;
+    e.interval_ns = interval_ns;
+    heap_.push_back(e);
+    bubble_up(heap_.size() - 1);
+    return e.id;
+}
+
+bool TimerService::cancel(uint64_t id) {
+    for (auto &e : heap_) {
+        if (e.id == id && !e.cancelled) {
+            e.cancelled = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+void TimerService::poll(uint64_t now, std::vector<TimerEntry> &out) {
+    if (now == 0)
+        now = now_ns();
+    if (!heap_.empty() && heap_.front().cancelled) {
+        remove_cancelled();
+    }
+    while (!heap_.empty() && heap_.front().deadline_ns <= now) {
+        TimerEntry e = heap_.front();
+        heap_[0] = heap_.back();
+        heap_.pop_back();
+        if (!heap_.empty())
+            bubble_down(0);
+        if (e.cancelled)
+            continue;
+        out.push_back(e);
+        if (e.interval_ns) {
+            e.deadline_ns = now + e.interval_ns;
+            heap_.push_back(e);
+            bubble_up(heap_.size() - 1);
+        }
+    }
+}
+
+size_t TimerService::size() const { return heap_.size(); }
+
+} // namespace pyl
