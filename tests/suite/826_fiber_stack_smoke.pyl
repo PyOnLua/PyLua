@@ -1,0 +1,37 @@
+import asyncio
+
+def gen():
+    x = yield 1
+    print("send", x)
+    try:
+        yield 2
+    except ValueError as e:
+        print("throw", str(e))
+        yield 3
+
+g = gen()
+print(next(g))
+print(g.send(10))
+print(g.throw(ValueError("bad")))
+g.close()
+
+def inner():
+    yield "a"
+    yield "b"
+
+def outer():
+    yield 0
+    yield from inner()
+    yield 9
+
+print(list(outer()))
+
+async def worker(n):
+    await asyncio.sleep(0)
+    return n * 2
+
+async def main():
+    r = await asyncio.gather(worker(2), worker(3))
+    print("async", r)
+
+asyncio.run(main())

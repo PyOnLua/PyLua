@@ -1207,6 +1207,11 @@ static void gc_free_coroutine(VM &vm, GCObject *o) {
     // 先断开本协程栈上的 open upvalue 指针（存活 Upvalue 已在 gc_before_sweep 闭合；
     // 不可在此遍历已释放/已清扫的死亡 Upvalue，否则会写坏空闲槽或把死对象塞进 remembered_）。
     co->open_upvals = nullptr;
+    if (co->fiber_ctx) {
+        co->fiber_ctx->destroy();
+        delete co->fiber_ctx;
+        co->fiber_ctx = nullptr;
+    }
     if (co->stack_os)
         stack_release(vm, co->stack, co->stacksize, 1);
     else

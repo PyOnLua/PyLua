@@ -2,12 +2,22 @@
 
 #include "vm_internal.h"
 
+#include <new>
+
 namespace pyl {
 
 bool pyl_c_stack_over_budget(const VM &vm) {
     volatile char anchor = 0;
     uintptr_t cur = (uintptr_t)&anchor;
     uintptr_t low = 0, high = 0;
+    // 阶段3：当前运行在独立 Fiber C 栈时，使用该 FiberContext 的栈界判断；
+    // 不能拿线程栈锚点与 Fiber 栈地址相减（会误判 C 栈耗尽）。
+    if (vm.co && vm.co->fiber_ctx) {
+        uintptr_t flo = vm.co->fiber_ctx->stack_low();
+        uintptr_t fhi = vm.co->fiber_ctx->stack_high();
+        if (flo && fhi && cur >= flo && cur < fhi)
+            return (cur - flo) < PYL_C_STACK_MARGIN;
+    }
 #ifdef _WIN32
     static thread_local uintptr_t t_lo = 0, t_hi = 0;
     static thread_local bool t_init = false;
@@ -342,6 +352,8 @@ static void inl_resume_prepare_first_frame(VM &vm, Coroutine *g) {
 
 bool inl_resume_begin(VM &vm, Coroutine *g, Instruction *pc_at, uint8_t reg, uint8_t mode, uint8_t op, Value arg,
                       InlineResume **ir_out) {
+    (void)vm; (void)g; (void)pc_at; (void)reg; (void)mode; (void)op; (void)arg; (void)ir_out;
+    return false; // 阶段3：生成器恢复统一走栈式 Fiber（pyl_resume）
     const bool first = (g->status == CO_NEW && g->gen_func != VAL_NONE);
     if (first) {
         // 未启动 throw/close（需要原生死亡/GeneratorExit 语义）仍走完整 pyl_resume。
@@ -409,6 +421,8 @@ bool inl_resume_begin(VM &vm, Coroutine *g, Instruction *pc_at, uint8_t reg, uin
 // （调用方应转去执行 vm.co 的 pc）；false 表示回落 native m_gen_close。pyl_genexit_new
 // 可能重入（GeneratorExit 构造走 pyl_call），返回后调用方须重取栈/帧指针。
 bool inl_try_close_generator(VM &vm, Value selfv, Instruction *pc_at, uint8_t reg) {
+    (void)vm; (void)selfv; (void)pc_at; (void)reg;
+    return false; // 阶段3：close 统一走 native pyl_resume 路径
     if (!v_is_ptr(selfv) || v_ptr(selfv)->tt != T_COROUTINE)
         return false;
     Coroutine *rg = (Coroutine *)v_ptr(selfv);
@@ -486,6 +500,7 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     co->err_flag = 0;
     co->asyncgen = 0;
     co->may_young = 1; // 新建：字段/栈可能持有幼年引用，先按"需要扫描"处理
+    co->fiber_ctx = nullptr; // 阶段3：Fiber C 栈上下文在首次 resume lazy 创建
     gc_track_coroutine(vm, (GCObject *)co);
     // 协程出生即老年代；终结资格随 CO_SUSPENDED 动态变化，先入候选表避免全老年代复活扫描。
     if (vm.gc.heap)
@@ -544,166 +559,247 @@ static bool mon_py_resume_guarded(VM &vm, CallInfo *ci) {
     return true;
 }
 
+static thread_local VM *g_fiber_vm = nullptr;
+
+bool pyl_fiber_ctx_init_main(VM &vm) {
+    if (vm.main_co.fiber_ctx)
+        return true;
+    FiberContext *ctx = new (std::nothrow) FiberContext();
+    if (!ctx)
+        return false;
+    if (!ctx->init_as_main()) {
+        delete ctx;
+        return false;
+    }
+    vm.main_co.fiber_ctx = ctx;
+    return true;
+}
+
+void pyl_fiber_ctx_destroy_main(VM &vm) {
+    if (!vm.main_co.fiber_ctx)
+        return;
+    vm.main_co.fiber_ctx->destroy();
+    delete vm.main_co.fiber_ctx;
+    vm.main_co.fiber_ctx = nullptr;
+}
+
+static FiberContext *fib_ensure_ctx(VM &vm, Coroutine *co);
+static void fiber_coroutine_entry(void *arg);
+
+static FiberContext *fib_ensure_ctx(VM &vm, Coroutine *co) {
+    if (!co)
+        return nullptr;
+    if (co->fiber_ctx)
+        return co->fiber_ctx;
+    if (co == &vm.main_co) {
+        if (!pyl_fiber_ctx_init_main(vm))
+            pyl_throw_oom(vm, sizeof(FiberContext));
+        return co->fiber_ctx;
+    }
+    FiberContext *ctx = new (std::nothrow) FiberContext();
+    if (!ctx)
+        pyl_throw_oom(vm, sizeof(FiberContext));
+    if (!ctx->create(fiber_coroutine_entry, co, 0, 0, true)) {
+        delete ctx;
+        pyl_throw_oom(vm, sizeof(FiberContext));
+    }
+    co->fiber_ctx = ctx;
+    return ctx;
+}
+
+// Fiber 入口：在独立 C 栈上运行生成器/协程的 VM 执行循环。
+// 每次 yield 后 pylV_execute 返回 ExecOutcome{yielded=1}，本循环切回 caller；
+// 下次 resume 再切回本 Fiber，重复调用 pylV_execute 从 co->pc 继续。
+static void fiber_coroutine_entry(void *arg) {
+    Coroutine *co = (Coroutine *)arg;
+    VM &vm = *g_fiber_vm;
+    const uint32_t co_roots_n0 = co->roots_n;
+    bool err = false;
+    Value out = VAL_NONE;
+
+    // 未启动生成器收到 throw：不进入帧内执行，不适用 PEP 479。
+    if (co->gen_func != VAL_NONE && vm.err_pending) {
+        co->gen_func = VAL_NONE;
+        co->gen_args = nullptr;
+        stack_shrink_top(co, 0);
+        out = vm.err;
+        err = true;
+        co_finalize_dead(vm, co);
+        co->yield_value = out;
+        co->err_flag = 1;
+        co->status = CO_DEAD;
+        vm_clear_err_pending(vm);
+        Coroutine *caller = co->prev;
+        if (caller) {
+            caller->status = CO_RUNNING;
+            vm.co = caller;
+        }
+        return;
+    }
+
+    try {
+        if (co->gen_func != VAL_NONE) { // 惰性首帧
+            List *la = co->gen_args;
+            uint32_t n = la ? la->size : 0;
+            stack_grow(vm, co, n + 2 + 64);
+            co->stack[0] = co->gen_func;
+            for (uint32_t i = 0; i < n; i++)
+                co->stack[1 + i] = la->items[i];
+            Root<Dict> kwr(vm, VAL_NONE);
+            if (co->stack_top == 2 + n && v_is_ptr(co->stack[1 + n]) &&
+                v_ptr(co->stack[1 + n])->tt == T_DICT) {
+                kwr.set(co->stack[1 + n]);
+                co->yield_value = co->stack[1 + n];
+                gc_barrier(vm, (GCObject *)co, co->yield_value);
+                co->stack[1 + n] = VAL_NONE;
+            }
+            Handle<Dict> kw = kwr.handle();
+            stack_shrink_top(co, 1 + n);
+            Function *fn = (Function *)v_ptr(co->gen_func);
+            co->gen_func = VAL_NONE;
+            co->gen_args = nullptr;
+            push_pyframe(vm, 0, fn, n, kw);
+            co->yield_value = VAL_NONE;
+            co->pc = co->ci->proto->code;
+        }
+        for (;;) {
+            Instruction *start_pc = co->pc ? co->pc : co->ci->proto->code;
+            uint32_t addr0 = vm.addr_root_n;
+            uint32_t mon0 = vm.mon ? vm.mon->in_cb_mask : 0;
+            ExecOutcome ex;
+            {
+                ExecDepthGuard eg(vm);
+                ex = pylV_execute(vm, start_pc, &co->base_ci);
+            }
+            if (vm.mon)
+                vm.mon->in_cb_mask = mon0;
+            pyl_addr_root_land(vm, addr0);
+            if (ex.yielded) {
+                co->roots_n = co_roots_n0;
+                Coroutine *caller = co->prev;
+                FiberContext *cc = fib_ensure_ctx(vm, caller);
+                co->fiber_ctx->switch_to(*cc);
+                // 被再次 resume：pyl_resume 已恢复 vm.co/status/resume_arg。
+                vm.co = co;
+                co->status = CO_RUNNING;
+                co->may_young = 1;
+                continue;
+            }
+            if (vm.err_pending) {
+                out = vm.err;
+                err = true;
+            } else {
+                out = ex.val;
+            }
+            break;
+        }
+    } catch (const PylThrown &) {
+        out = vm.err;
+        err = true;
+    } catch (...) {
+        if (!vm.err_pending) {
+            vm.err = v_is_ptr(vm.mem_err) ? vm.mem_err : VAL_NONE;
+            vm.err_pending = 1;
+        }
+        out = vm.err;
+        err = true;
+    }
+
+    vm.co = co;
+    co_finalize_dead(vm, co);
+    if (err) {
+        vm_clear_err_pending(vm);
+        try {
+            out = gen_stopiter_to_runtime(vm, out); // PEP 479
+        } catch (const PylThrown &) {
+            out = vm.err;
+            vm_clear_err_pending(vm);
+        }
+    }
+    co->yield_value = out;
+    co->err_flag = err ? 1 : 0;
+    co->status = CO_DEAD;
+    co->roots_n = co_roots_n0;
+    Coroutine *caller = co->prev;
+    if (caller) {
+        caller->status = CO_RUNNING;
+        vm.co = caller;
+    }
+    // return 后 FiberContext trampoline 标记 finished 并切回 resume_ctx(caller)。
+}
+
 Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored) {
-    // 「传不钉」契约：到下方 `co->resume_arg = arg` 之前不得有任何重入（arg 写入协程字段才成根——gc_trav_coroutine
-    // 扫它）。
+    // 「传不钉」契约：到下方 `co->resume_arg = arg` 之前不得有任何重入。
 #ifdef PYLUA_APICHECK
     uint32_t reentry_seq0 = vm.reentry_seq;
 #endif
     if (co->status == CO_RUNNING)
         pyl_error(vm, EXC_VALUE, "generator already executing");
-    // P0：CO_NORMAL = 该协程正 resume 别的协程、自身挂在其恢复链上（vm.co 被切走时置 CO_NORMAL）。
     if (co->status == CO_NORMAL)
         pyl_error(vm, EXC_VALUE, "generator already executing");
     if (co->status == CO_DEAD) {
         *errored = true;
         return pyl_make_exc(vm, EXC_STOPITER, "");
     }
-    // P0：在切换协程/挂恢复帧之前先过深度守卫；失败抛出时本函数尚未改任何全局状态。
     CallDepthGuard call_depth_guard(vm, "pyl_resume");
     ReentryGuard reentry_guard(vm, "pyl_resume", false);
-    co->may_young = 1; // 即将运行：挂起期跳扫标记作废
-    // 【2026-11-22 结构化退役】gc_resume_touch 删除
+    co->may_young = 1;
+
+    Coroutine *caller = vm.co;
+    FiberContext *caller_ctx = fib_ensure_ctx(vm, caller);
+    FiberContext *co_ctx = fib_ensure_ctx(vm, co);
+    if (!caller_ctx || !co_ctx) {
+        *errored = true;
+        return pyl_make_exc(vm, EXC_RUNTIME, "fiber context unavailable");
+    }
+
     ResumeFrame rf;
     rf.prev = vm.resume_top;
     rf.native_depth = vm.native_depth;
     rf.co = co;
-    rf.caller = vm.co;
-    rf.roots_n0 = rf.caller->roots_n;            // 恢复者的 RootScope 水位：YIELD/死亡出口恢复
-    uint32_t volatile co_roots_n0 = co->roots_n; // 被恢复协程的入口水位：yield 时收口
+    rf.caller = caller;
+    rf.roots_n0 = caller->roots_n;
     vm.resume_top = &rf;
-    co->prev = vm.co;
-    vm.co->status = CO_NORMAL;
+    co->prev = caller;
+    caller->status = CO_NORMAL;
     co->status = CO_RUNNING;
     vm.co = co;
     co->resume_arg = arg;
 #ifdef PYLUA_APICHECK
-    if (vm.reentry_seq != reentry_seq0) { // 传不钉契约：send 值成根之前不得有任何重入
+    if (vm.reentry_seq != reentry_seq0) {
         fprintf(stderr, "[apicheck] pyl_resume: resume_arg 成根之前发生重入（违反传不钉契约）\n");
         abort();
     }
 #endif
     gc_barrier(vm, (GCObject *)co, arg);
-    gc_assert_allowed(vm, "pyl_resume"); // resume_arg 已成根后才能进入可 GC 调用
+    gc_assert_allowed(vm, "pyl_resume");
 
-    uint32_t addr_root_n0 = vm.addr_root_n; // yield 落点：生成器内被抛弃帧的 Root<Value> 摘链
+    uint32_t addr_root_n0 = vm.addr_root_n;
     uint16_t exec_d0 = vm.gc.exec_depth;
     uint32_t const mon_cb0 = vm.mon ? vm.mon->in_cb_mask : 0;
-    // yield 走 pylV_execute 返回值状态（不再需要异常展开）；真正的 Python 异常走 PylThrown。
-    try {
 
-        // throw/close 注入：恢复点即异常点（execute 入口的 err_pending 检查接管）
-        if (co->pending_exc != VAL_NONE) {
-            vm.err = co->pending_exc;
-            vm.err_pending = 1;
-            vm.mon_throw = 1; // 调试：本次落点按 PY_THROW（生成器 throw/close 注入）分发
-            co->pending_exc = VAL_NONE;
-        }
-
-        Value r = VAL_NONE;
-        uint8_t yielded = 0;
-        if (co->gen_func != VAL_NONE) { // 惰性首帧
-            if (vm.err_pending) {
-                // 未启动生成器收到 throw
-                co->gen_func = VAL_NONE;
-                co->gen_args = nullptr;
-                stack_shrink_top(co, 0);
-                // 未启动生成器（CO_NEW）收到 throw：异常从未在帧内执行中逃出，不适用 PEP 479 转换（L1）
-                return co_die_exit(vm, co, &rf, vm.err, true, errored, false);
-            }
-            {
-                List *la = co->gen_args;
-                uint32_t n = la ? la->size : 0;
-                stack_grow(vm, co, n + 2 + 64);
-                co->stack[0] = co->gen_func;
-                for (uint32_t i = 0; i < n; i++)
-                    co->stack[1 + i] = la->items[i];
-                Root<Dict> kwr(vm, VAL_NONE);
-                if (co->stack_top == 2 + n && v_is_ptr(co->stack[1 + n]) && v_ptr(co->stack[1 + n])->tt == T_DICT) {
-                    kwr.set(co->stack[1 + n]);
-                    co->yield_value = co->stack[1 + n];
-                    gc_barrier(vm, (GCObject *)co, co->yield_value);
-                    co->stack[1 + n] = VAL_NONE;
-                }
-                Handle<Dict> kw = kwr.handle();
-                stack_shrink_top(co, 1 + n);
-                Function *fn = (Function *)v_ptr(co->gen_func);
-                co->gen_func = VAL_NONE;
-                co->gen_args = nullptr;
-                push_pyframe(vm, 0, fn, n, kw);
-                co->yield_value = VAL_NONE;
-            }
-            {
-                ExecDepthGuard exec_guard(vm);
-                ExecOutcome ex = pylV_execute(vm, co->ci->proto->code, &co->base_ci);
-                r = ex.val;
-                yielded = ex.yielded;
-            }
-        } else {
-            // 调试：生成器恢复（帧已存在且已启动）→ PY_RESUME（加本地落点守卫，防异常跳过 rf 弹栈）
-            if (__builtin_expect(vm.mon_any != 0, 0) && co->ci && co->ci->proto && ci_started(co->ci)) {
-                if (!mon_py_resume_guarded(vm, co->ci))
-                    return co_die_exit(vm, co, &rf, vm.err, true, errored);
-            }
-            {
-                ExecDepthGuard exec_guard(vm);
-                ExecOutcome ex = pylV_execute(vm, co->pc, &co->base_ci);
-                r = ex.val;
-                yielded = ex.yielded;
-            }
-        }
-        if (yielded) {
-            // 协程 yield：恢复正常者水位并交回 yield_value。
-            pyl_addr_root_land(vm, addr_root_n0);
-            if (vm.mon)
-                vm.mon->in_cb_mask = mon_cb0;
-            co->roots_n = co_roots_n0;
-            rf.caller->roots_n = rf.roots_n0;
-            vm.resume_top = rf.prev;
-            *errored = co->err_flag != 0;
-            return co->yield_value;
-        }
-        if (vm.err_pending) // 未捕获错误经生成器边界向恢复者传播
-            return co_die_exit(vm, co, &rf, vm.err, true, errored);
-        // 正常 return：生成器耗尽（返回值已由收养方持有，死生成器不再钉住可达图）
-        return co_die_exit(vm, co, &rf, r, false, errored);
-    } catch (const PylThrown &) {
-        goto resume_err_recover;
-    } catch (...) {
-        if (!vm.err_pending) {
-            vm.err = v_is_ptr(vm.mem_err) ? vm.mem_err : VAL_NONE;
-            vm.err_pending = 1;
-        }
-        goto resume_err_recover;
+    // throw/close 注入：恢复点即异常点（execute 入口的 err_pending 检查接管）。
+    if (co->pending_exc != VAL_NONE) {
+        vm.err = co->pending_exc;
+        vm.err_pending = 1;
+        vm.mon_throw = 1;
+        co->pending_exc = VAL_NONE;
     }
-resume_err_recover:
-    // 异常在生成器内部/首帧求值中抛出：先恢复 resume_top（防止悬垂栈帧指针），
-    // 保持 vm.co == co 闭合生成器自身的 open_upvals，最后再切回 rf.caller。
-    vm.gc.exec_depth = exec_d0;
-    pyl_addr_root_land(vm, addr_root_n0);
+
+    g_fiber_vm = &vm;
+    caller_ctx->switch_to(*co_ctx);
+
+    // 已切回 caller（yield 或死亡）；恢复 caller 的 VM/根水位。
+    vm.co = caller;
+    caller->status = CO_RUNNING;
+    vm.resume_top = rf.prev;
     if (vm.mon)
         vm.mon->in_cb_mask = mon_cb0;
-    vm.resume_top = rf.prev;
-    vm.co = co;
-    while (co->ci != &co->base_ci) {
-        CallInfo *bad = co->ci;
-        if (vm.mon_frames)
-            mon_frame_pop_dead(vm, bad);
-        close_upvals_from(vm, bad->base);
-        co->ci = bad->prev;
-        if (co->active_frames)
-            co->active_frames--;
-        co->ci->next = nullptr;
-        stack_shrink_top(co, (uint32_t)(bad->func - co->stack));
-        ci_free(vm, bad);
-    }
-    stack_shrink_top(co, 0);
-    vm.co = rf.caller;
-    co->active_frames = 0;
-    co->roots_n = co_roots_n0;
-    rf.caller->roots_n = rf.roots_n0;
-    *errored = true;
-    return co_die_exit(vm, co, &rf, vm.err, true, errored);
+    pyl_addr_root_land(vm, addr_root_n0);
+    vm.gc.exec_depth = exec_d0;
+    caller->roots_n = rf.roots_n0;
+    *errored = co->err_flag != 0;
+    return co->yield_value;
 }
 
 int pyl_run_function(VM &vm, Value f) {

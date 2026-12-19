@@ -17,6 +17,7 @@
 #include "host/pylua_ext.h"
 #include "mm/gc.h"    // mm::Heap：唯一 GC 内核（三色 + 增量 major）
 #include "mm/value.h" // 值层单一来源（与 src/mm 共用一份定义）
+#include "vm/fiber_ctx.h"
 
 namespace pyl {
 
@@ -1051,6 +1052,7 @@ struct Coroutine {
     uint8_t asyncgen;      // 1 = async generator（PF_ASYNCGEN）：协程对象提供 __aiter__/__anext__/asend/athrow/aclose
     uint32_t co_roots_idx; // 在 vm.gc.co_roots 中的下标（O(1) 摘除；UINT32_MAX = 未登记）
     Upvalue *open_upvals;  // 本协程栈上的开放 upvalue 降序链（per-Coroutine）
+    FiberContext *fiber_ctx; // 平台 C 栈上下文（阶段3接入；lazy 创建）
 };
 
 // ---- 调试体系：监控事件 / 帧对象 ----
@@ -2283,6 +2285,8 @@ Value pyl_make_exc(VM &vm, ExcKind kind, const char *msg);
 [[noreturn]] void pyl_os_error(VM &vm, int eno, Str *filename = nullptr);
 Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored);
 Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> args);
+bool pyl_fiber_ctx_init_main(VM &vm);
+void pyl_fiber_ctx_destroy_main(VM &vm);
 void pyl_gen_close_for_gc(VM &vm, Coroutine *co); // GC 终结：执行 finally（静默吞异常）
 Value pyl_arith(VM &vm, Op op, Value a, Value b);
 Value pyl_arith_inplace(VM &vm, Op op, Value a, Value b);
