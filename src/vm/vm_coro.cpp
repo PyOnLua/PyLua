@@ -688,7 +688,14 @@ static void fiber_coroutine_entry(void *arg) {
             co->yield_value = VAL_NONE;
             co->pc = co->ci->proto->code;
         }
+        bool first_exec = true;
         for (;;) {
+            if (!first_exec && __builtin_expect(vm.mon_any != 0, 0) && co->ci && co->ci->proto &&
+                ci_started(co->ci)) {
+                if (!mon_py_resume_guarded(vm, co->ci))
+                    throw PylThrown{};
+            }
+            first_exec = false;
             Instruction *start_pc = co->pc ? co->pc : co->ci->proto->code;
             uint32_t addr0 = vm.addr_root_n;
             uint32_t mon0 = vm.mon ? vm.mon->in_cb_mask : 0;
@@ -825,7 +832,15 @@ Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored) {
     vm.gc.exec_depth = exec_d0;
     caller->roots_n = rf.roots_n0;
     *errored = co->err_flag != 0;
-    return co->yield_value;
+    Value out = co->yield_value;
+    if (co->status == CO_DEAD) {
+        // 死而仍被引用的生成器不得持有返回值：交棒后清空结果/异常字段（450_cogen_deadref）。
+        co->yield_value = VAL_NONE;
+        co->resume_arg = VAL_NONE;
+        co->pending_exc = VAL_NONE;
+        co->err_flag = 0;
+    }
+    return out;
 }
 
 int pyl_run_function(VM &vm, Value f) {
