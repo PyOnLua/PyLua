@@ -94,7 +94,7 @@ GC 轮询折入解释器各重入/分配 handler 尾部的 `gc_safepoint_blocked
 ## 4. 写回与守卫规则
 
 1. **写回规则**：解释器每条指令的结果必须在到达下一个 safepoint 前写回 `base[...]`。
-2. **handle 规则**：native 代码跨 `pyl_call`/`pyl_hash`/`pyl_eq`/`pyl_strvalue`/`dict_set` 等可能重入的点，必须用 `Handle`/`PinGuard`/`Rooted`/`RootScope`；裸 `GCObject*` 只允许在“确定无 safepoint”的窗口内使用。
+2. **handle 规则**：native 代码跨 `pyl_call`/`pyl_hash`/`pyl_eq`/`pyl_strvalue`/`dict_set` 等可能重入的点，必须用 `Handle<T>`/`Root<T>`/`RootScope`（含 `Slot`）/`IterGuard`/地址锚根 `Root<Value>(RootLocalTag{}, ...)`；`Root<T>`/`Handle<T>` 只提供 `value()`、单表达式 `Arrow` 与 `raw(const NoGCGuard&)`，裸 `GCObject*` 只允许在“确定无 safepoint”的 `NoGCGuard` 窗口内使用。
 3. **重入原语自保**：`dict_set`/`pyl_hash`/`pyl_eq` 等内部按需挂根参数；调用方不为“传进去的参数”额外挂根。
 4. **构造器**：`gc_alloc` 不清零；构造期间不得出现 safepoint（不得调用用户代码），或由构造器自行保证 GC 可见字段已初始化。
 5. **协程**：handle 属于创建它的协程；`RootScope` 析构断言 `vm.co == co`；跨协程持久值走 `hold`。
@@ -128,7 +128,7 @@ GC 轮询折入解释器各重入/分配 handler 尾部的 `gc_safepoint_blocked
 ## 7. 迁移记录（2026-12-05 全仓；2026-12-08 复核，细节见 git 历史）
 
 - `src/core/`、`src/runtime/`、`src/vm/`、`src/compiler/`、`src/host/` 与 `src/ext/` 全部外置插件已按新契约迁移/复核；模块入口的 `pin(module)` 全部删除。v9 句柄层落地后，插件持有的对象值一律为句柄（持久化用 `handle_retain_slot`），v7 的 `roots_*` 槽随后删除。
-- 本轮补的根安全点（现行代码仍在）：`str_format_core` 的 `!r/!s` 产物跨 `format_value`；`pyl_getattr`/`pyl_setattr` 插件分支的 `name` 跨 hook；`__code__` 分支的 `name` 跨 `pyl_code_from_proto`；`type_setattr_default` 的 `name` 跨 `type_slot_write`；`n_generic_base`/`n_class_getitem`/`n_type_or`/`n_type_ror`/`sy_breakpointhook` 的导入名跨 `pyl_import_module`；`m_str_splitlines`/`m_bl_splitlines`/`m_u32_splitlines`/`m_arr_tolist`/`mm_group`/`json_from_yy(ARR)` 的结果容器用 `Rooted`。
+- 本轮补的根安全点（现行代码仍在）：`str_format_core` 的 `!r/!s` 产物跨 `format_value`；`pyl_getattr`/`pyl_setattr` 插件分支的 `name` 跨 hook；`__code__` 分支的 `name` 跨 `pyl_code_from_proto`；`type_setattr_default`/`type_delattr_default` 的 `name` 经 `NAME()` 跨重入重取；`n_generic_base`/`n_class_getitem`/`n_type_or`/`n_type_ror`/`sy_breakpointhook` 的导入名跨 `pyl_import_module`；`m_str_splitlines`/`m_bl_splitlines`/`m_u32_splitlines`/`m_arr_tolist`/`mm_group`/`json_from_yy(ARR)` 的结果容器用 `Root<List>`；2026-12-19 另全量修复建类/print/json/import/translate/os.remove 等跨重入裸指针（详见 `docs/str可搬迁后，高风险问题.md`）。
 - 审计口径：函数内“分配 + 可重入入口”同时出现时，活值必须显式根化或证明到使用点之间无 safepoint；剩余静态检查报出的项均为“无活值跨 safepoint”的误报（如只把新值作为 `pyl_call` 实参、命中后立即返回、或纯注册/构造窗）。
 
 ---

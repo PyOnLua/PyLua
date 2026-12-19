@@ -260,7 +260,7 @@ struct Str {
 };
 // str 码点位置侧表条目（_enable_side_table 显式启用；per-VM 开放寻址表，非 GC 根）
 struct StrPosEnt {
-    Str *s;         // 键：T_STR 不搬迁，地址在存活期内稳定
+    Str *s;         // 键：建表时 pin_forever 固定地址（可搬 Str 不再默认稳定）
     uint64_t uid;   // 建表时的 gc_obj_uid；APICHECK/地址复用防御
     uint32_t cplen; // 码点数 == len(s)
     uint32_t *offs; // cplen+1 个字节偏移；offs[0]==0，offs[cplen]==s->len
