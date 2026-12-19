@@ -505,6 +505,8 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     co->green_due = 0;
     co->green_quantum = 0;
     co->green_ticks = 0;
+    co->no_switch_depth = 0;
+    co->held_lock_count = 0;
     gc_track_coroutine(vm, (GCObject *)co);
     // 协程出生即老年代；终结资格随 CO_SUSPENDED 动态变化，先入候选表避免全老年代复活扫描。
     if (vm.gc.heap)
@@ -568,6 +570,8 @@ bool pyl_green_preempt_take(VM &vm, Instruction *pc, CallInfo *ci) {
     if (!co || !co->green_due)
         return false;
     co->green_due = 0;
+    if (co->no_switch_depth > 0)
+        return false; // NoSwitchGuard 期间延迟抢占到后续安全点
     co->pc = pc;
     co->ci = ci;
     co->status = CO_SUSPENDED;

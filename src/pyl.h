@@ -1058,6 +1058,8 @@ struct Coroutine {
     uint8_t green_due;
     uint32_t green_quantum;
     uint32_t green_ticks;
+    uint32_t no_switch_depth; // NoSwitchGuard 嵌套深度（独立于 NoGCGuard）
+    uint32_t held_lock_count;
 };
 
 // ---- 调试体系：监控事件 / 帧对象 ----
@@ -2809,6 +2811,46 @@ struct ReentryGuard {
     ReentryGuard(const ReentryGuard &) = delete;
     ReentryGuard &operator=(const ReentryGuard &) = delete;
 };
+
+// ---- 阶段10：Native 能力标记 / 禁止切换守卫 ----
+enum NativeFlags : uint32_t {
+    NF_MAY_GC = 1u << 0,
+    NF_MAY_YIELD = 1u << 1,
+    NF_MAY_REENTER = 1u << 2,
+    NF_BLOCKING = 1u << 3,
+    NF_NO_SWITCH = 1u << 4,
+    NF_THREAD_SAFE = 1u << 5,
+};
+enum NativeMode : uint8_t {
+    NATIVE_SYNC = 0,
+    NATIVE_COOPERATIVE = 1,
+    NATIVE_BLOCKING = 2,
+};
+// NoSwitchGuard 独立于 NoGCGuard：只禁止 Fiber 切换/抢占，不隐含禁止 GC。
+// 必须作用于当前 Coroutine（每 Fiber 独立深度）；跨越 Fiber 切换的守卫会随该 Fiber 挂起保留。
+struct NoSwitchGuard {
+    VM &vm;
+    Coroutine *co;
+    bool armed;
+    explicit NoSwitchGuard(VM &vm_) : vm(vm_), co(vm_.co), armed(false) {
+        if (co) {
+            co->no_switch_depth++;
+            armed = true;
+        }
+    }
+    ~NoSwitchGuard() {
+        if (armed && co && co->no_switch_depth)
+            co->no_switch_depth--;
+    }
+    NoSwitchGuard(const NoSwitchGuard &) = delete;
+    NoSwitchGuard &operator=(const NoSwitchGuard &) = delete;
+};
+inline bool fiber_can_switch(const VM &vm) {
+    const Coroutine *co = vm.co;
+    if (!co)
+        return false;
+    return co->no_switch_depth == 0 && co->status != CO_DEAD;
+}
 
 template <class T> class Handle;
 

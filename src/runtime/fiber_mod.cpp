@@ -42,6 +42,8 @@ static Value nf_yield(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Coroutine *co = vm.co;
     if (co == &vm.main_co || !co->prev || !co->fiber_ctx || !co->prev->fiber_ctx)
         pyl_error(vm, EXC_RUNTIME, "yield_ outside fiber");
+    if (co->no_switch_depth > 0)
+        pyl_error(vm, EXC_RUNTIME, "cannot switch during NoSwitchGuard");
     Value val = nargs >= 1 ? vm.co->stack[args_base] : VAL_NONE;
     Coroutine *caller = co->prev;
     co->yield_value = val;
