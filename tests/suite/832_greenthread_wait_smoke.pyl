@@ -1,0 +1,23 @@
+import greenthread as gt
+
+gt.set_switch_interval(5)
+order = []
+
+def w(name, n):
+    for i in range(n):
+        gt.yield_()
+    order.append(name)
+    return name + "-done"
+
+t1 = gt.spawn(w, "slow", 5)
+t2 = gt.spawn(w, "fast", 2)
+
+def watcher():
+    first = gt.wait_any(t1, t2)
+    print("any", first.result)
+    rest = gt.wait_all(t1, t2)
+    print("all", rest)
+
+t3 = gt.spawn(watcher)
+gt.run()
+print("order", order)

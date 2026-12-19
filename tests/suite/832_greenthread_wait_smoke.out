@@ -1,0 +1,3 @@
+any fast-done
+all ['slow-done', 'fast-done']
+order ['fast', 'slow']

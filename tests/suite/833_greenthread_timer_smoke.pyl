@@ -1,0 +1,11 @@
+import greenthread as gt
+
+out = []
+
+def cb(x):
+    out.append(x)
+
+tim = gt.Timer(0.01, cb, ("tick",))
+tim.start()
+gt.run()
+print("timer", out)

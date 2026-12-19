@@ -1,5 +1,6 @@
 # greenthread — 单线程协作式 GreenThread（基于栈式 fiber）
 import fiber
+import time
 
 _READY = []
 _RUNNING = False
@@ -143,8 +144,71 @@ def run_until_complete(fn, *args):
     return t.result
 
 
+def join(t):
+    while t.alive():
+        yield_(None)
+    return t.result
+
+
+def wait_any(*threads):
+    if len(threads) == 1 and isinstance(threads[0], (list, tuple)):
+        threads = tuple(threads[0])
+    while True:
+        for t in threads:
+            if not t.alive():
+                return t
+        yield_(None)
+
+
+def wait_all(*threads):
+    if len(threads) == 1 and isinstance(threads[0], (list, tuple)):
+        threads = tuple(threads[0])
+    out = []
+    for t in threads:
+        out.append(join(t))
+    return out
+
+
 def all():
     return list(_ALL)
+
+
+def sleep(seconds):
+    """协作式等待（基于单调时钟轮询让出，不阻塞 OS Thread）。"""
+    end = time.time() + float(seconds)
+    while time.time() < end:
+        yield_(None)
+    return None
+
+
+class Timer:
+    """单次/周期协作式定时器；由调度器在 GreenThread 中驱动，不创建 OS 线程。"""
+    def __init__(self, delay, callback, args=(), interval=0.0):
+        self.delay = float(delay)
+        self.interval = float(interval)
+        self.callback = callback
+        self.args = tuple(args)
+        self._cancelled = False
+        self._thread = None
+
+    def start(self):
+        if self._thread is None:
+            self._thread = spawn(lambda: self._run())
+        return self
+
+    def cancel(self):
+        self._cancelled = True
+
+    def _run(self):
+        first = True
+        while not self._cancelled:
+            sleep(self.delay if first else self.interval)
+            first = False
+            if self._cancelled:
+                break
+            self.callback(*self.args)
+            if self.interval <= 0:
+                break
 
 
 def stats():
