@@ -26,10 +26,12 @@
 //   配合引用计数关闭“共享句柄被单方 release 失效”和热槽 ABA（活句柄期间槽不复用）；
 //   删除 v7 的 roots_mark/roots_push/roots_release（句柄本身即根，v8 起已是 no-op）。
 // 布局不再做 struct_size 逐字段探测；旧 .pil 必须按本头重编。
-#define PYL_ABI_VERSION 9
-// 兼容下限：v9 的 raise* 语义与 v8 不兼容（noreturn → 登记 pending 后返回），v1–v8 的 .pil
-// 必须按本头重编，不得加载。loadlib/import 的版本探测统一按 [MIN, VERSION] 闭区间放行。
-#define PYL_ABI_MIN_VERSION 9
+// v10（Fiber 全量迁移轮）：不保留 v9 兼容；内核 NativeFlags/NativeMode/NoSwitchGuard 能力语义
+//   进入新 ABI 周期；所有 .pil 必须按本头重建（旧 v9 插件加载期明确拒绝）。
+#define PYL_ABI_VERSION 10
+// 兼容下限：v10 是 Fiber 迁移后的全新 ABI 基线，v1–v9 的 .pil 必须按本头重编，不得加载。
+// loadlib/import 的版本探测统一按 [MIN, VERSION] 闭区间放行。
+#define PYL_ABI_MIN_VERSION 10
 
 // 就绪位（aio_watch / aio_watch_cb 的 mask）
 #define PYL_AIO_READ 1u
