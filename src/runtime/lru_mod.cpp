@@ -68,7 +68,7 @@ Value lru_make_key(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, bool 
     VM &v = vm;
     Coroutine *co = v.co;
     for (int i = 0; i < nargs; i++)
-        t->items[i] = co->stack[args_base + (uint32_t)i];
+        t->items[i] = co->vs.slots[args_base + (uint32_t)i];
     if (nkw) {
         // CPython 3.15 C 内核同型（_functoolsmodule.c make_key）
         t->items[nargs] = VAL_UNDEF; // kwd_mark
@@ -133,8 +133,8 @@ struct LruBusy {
 
 // precall 的 T_LRU 分派目标：func_idx 槽 = wrapper（栈根），实参自 func_idx+1
 Value lru_call(VM &vm, uint32_t func_idx, int nargs, Handle<Dict> kw) {
-    LruCache *c = (LruCache *)v_ptr(vm.co->stack[func_idx]);
-    auto call_fn = [&]() -> Value { return pyl_call_kw(vm, c->fn, vm.co->stack + func_idx + 1, (uint32_t)nargs, kw); };
+    LruCache *c = (LruCache *)v_ptr(vm.co->vs.slots[func_idx]);
+    auto call_fn = [&]() -> Value { return pyl_call_kw(vm, c->fn, vm.co->vs.slots + func_idx + 1, (uint32_t)nargs, kw); };
     // 重入（用户键 hash/eq 回调内再次调用同一缓存）：绕过缓存，不得在内部增删窗口里
     // 改写 map/slots/链表；外层键回调返回后仍按自身校验结果收敛。
     if (c->busy)
@@ -241,18 +241,18 @@ static Value n_lru_make(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
         pyl_error(vm, EXC_TYPE, "lru_cache expects a function");
     int64_t maxsize = 128;
     if (nargs >= 2) {
-        if (vm.co->stack[args_base + 1] == VAL_NONE)
+        if (vm.co->vs.slots[args_base + 1] == VAL_NONE)
             maxsize = -1; // None = 无界（先于整型判定）
-        else if (!v_as_int64(vm, vm.co->stack[args_base + 1], &maxsize))
+        else if (!v_as_int64(vm, vm.co->vs.slots[args_base + 1], &maxsize))
             pyl_error(vm, EXC_TYPE, "maxsize must be an int or None");
         else if (maxsize < 0)
             maxsize = 0; // CPython：负 maxsize 等价于 0，不误作内部 -1 无界哨兵
     }
     bool typed = false;
     if (nargs >= 3)
-        typed = pyl_truthy(vm, vm.co->stack[args_base + 2]);
+        typed = pyl_truthy(vm, vm.co->vs.slots[args_base + 2]);
     LruCache *c = (LruCache *)gc_alloc(vm, T_LRU, sizeof(LruCache));
-    c->fn = vm.co->stack[args_base];
+    c->fn = vm.co->vs.slots[args_base];
     gc_barrier(vm, (GCObject *)c, c->fn); // fn 可为可搬 Function/Bound；清扫期 LruCache 出生即 OLD
     c->maxsize = maxsize;
     c->typed = typed ? 1 : 0;

@@ -12,7 +12,7 @@ namespace pyl {
 
 namespace {
 
-#define SR_ARG(i) (vm.co->stack[args_base + (i)])
+#define SR_ARG(i) (vm.co->vs.slots[args_base + (i)])
 
 // 实例类的限定名成分（__module__ 与 __qualname__）：任一缺失/为空 → false（调用方按不支持处理）。
 // 键口径与 pyl_ser_register 一致：<module>.<qualname>。
@@ -1151,7 +1151,7 @@ Value pyl_ser_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     SerEnc e(vm);
     Coroutine *volatile dz_co = vm.co;
     CallInfo *volatile dz_ci = vm.co->ci;
-    uint32_t volatile dz_top = vm.co->stack_top;
+    uint32_t volatile dz_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
     uint32_t volatile addr_root_n0 = vm.addr_root_n;
@@ -1184,7 +1184,7 @@ bool pyl_ser_dumps_buf(VM &vm, Value v, char **out_p, uint32_t *out_n) {
     SerEnc e(vm);
     Coroutine *volatile dz_co = vm.co;
     CallInfo *volatile dz_ci = vm.co->ci;
-    uint32_t volatile dz_top = vm.co->stack_top;
+    uint32_t volatile dz_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
     uint32_t volatile addr_root_n0 = vm.addr_root_n;
@@ -1270,7 +1270,7 @@ static Value ser_decode(VM &vm, const char *data, uint32_t len, Handle<Dict> cla
     vm.gc.freeze++;
     Coroutine *volatile dz_co = vm.co;
     CallInfo *volatile dz_ci = vm.co->ci;
-    uint32_t volatile dz_top = vm.co->stack_top;
+    uint32_t volatile dz_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
     uint32_t volatile addr_root_n0 = vm.addr_root_n;

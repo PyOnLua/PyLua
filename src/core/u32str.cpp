@@ -359,7 +359,7 @@ Value u32str_ctor(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         pyl_error(vm, EXC_TYPE, "u32str() takes no keyword arguments");
     if (nargs == 0)
         return v_ptrv(pyl_new_u32str(vm, nullptr, 0));
-    Value a0 = vm.co->stack[args_base];
+    Value a0 = vm.co->vs.slots[args_base];
     if (v_is_u32str(a0))
         return a0;
     if (nargs >= 2) {
@@ -368,12 +368,12 @@ Value u32str_ctor(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             pyl_error(vm, EXC_TYPE, "decoding to u32str: need a bytes-like object, '%s' found", pyl_type_name(vm, a0));
         if (nargs > 3)
             pyl_error(vm, EXC_TYPE, "u32str() takes at most 3 arguments");
-        Value ve = vm.co->stack[args_base + 1];
+        Value ve = vm.co->vs.slots[args_base + 1];
         if (!(v_is_ptr(ve) && v_ptr(ve)->tt == T_STR))
             pyl_error(vm, EXC_TYPE, "u32str() decoding of bytes requires str encoding");
         Str *errs = nullptr;
         if (nargs >= 3) {
-            Value vr = vm.co->stack[args_base + 2];
+            Value vr = vm.co->vs.slots[args_base + 2];
             if (!(v_is_ptr(vr) && v_ptr(vr)->tt == T_STR))
                 pyl_error(vm, EXC_TYPE, "u32str() errors must be str");
             errs = (Str *)v_ptr(vr);

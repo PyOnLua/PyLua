@@ -562,7 +562,7 @@ static Module *exec_module_proto(VM &vm, Str *name, Proto *p, const char *file =
     // 本地收口：模块体抛错时从 modules/父包摘除，避免半初始化模块留在缓存。
     Coroutine *volatile entry_co = vm.co;
     CallInfo *volatile entry_ci = vm.co->ci;
-    uint32_t volatile entry_top = vm.co->stack_top;
+    uint32_t volatile entry_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
     uint32_t volatile addr_root_n0 = vm.addr_root_n;
@@ -929,11 +929,11 @@ Str *pyl_resolve_import(VM &vm, Str *name) {
 
 // 相对 from . import x（rest 空）：先试导入子模块 base.x；不存在则回落包属性 x
 static Value n_import_rel(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs != 2 || !(v_is_ptr(vm.co->stack[args_base]) && v_ptr(vm.co->stack[args_base])->tt == T_STR) ||
-        !(v_is_ptr(vm.co->stack[args_base + 1]) && v_ptr(vm.co->stack[args_base + 1])->tt == T_STR))
+    if (nargs != 2 || !(v_is_ptr(vm.co->vs.slots[args_base]) && v_ptr(vm.co->vs.slots[args_base])->tt == T_STR) ||
+        !(v_is_ptr(vm.co->vs.slots[args_base + 1]) && v_ptr(vm.co->vs.slots[args_base + 1])->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "__import_rel__ expects (str, str)");
-    Value dots_v = vm.co->stack[args_base]; // "." × level
-    Value item_v = vm.co->stack[args_base + 1];
+    Value dots_v = vm.co->vs.slots[args_base]; // "." × level
+    Value item_v = vm.co->vs.slots[args_base + 1];
     Root<Value> lp_dots(RootLocalTag{}, vm, dots_v), lp_item(RootLocalTag{}, vm, item_v);
     auto DOTS = [&]() -> Str * { return (Str *)v_ptr(dots_v); };
     auto ITEM = [&]() -> Str * { return (Str *)v_ptr(item_v); };
@@ -982,9 +982,9 @@ static Value n_import_rel(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 }
 
 static Value n_import(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs < 1 || !(v_is_ptr(vm.co->stack[args_base]) && v_ptr(vm.co->stack[args_base])->tt == T_STR))
+    if (nargs < 1 || !(v_is_ptr(vm.co->vs.slots[args_base]) && v_ptr(vm.co->vs.slots[args_base])->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "__import__ expects module name");
-    Value name_v = v_ptrv(pyl_resolve_import(vm, (Str *)v_ptr(vm.co->stack[args_base])));
+    Value name_v = v_ptrv(pyl_resolve_import(vm, (Str *)v_ptr(vm.co->vs.slots[args_base])));
     // 相对名新建产物无根：pyl_str_c 首驻留 / pyl_import_module 全程（父包递归、exec_module_proto→pyl_call 常规 GC
     // 点）均在 name 挂入 modules 之前——按地址锚根重取全程
     Root<Value> pn(RootLocalTag{}, vm, name_v);
@@ -1017,13 +1017,13 @@ static Value n_import(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 // 同型）——先取模块属性；属性缺失且模块为包（带 __path__）时回退导入子模块 modname.name。
 // modname 为相对名时按当前帧定基（与 __import__ 同口径）。
 static Value n_import_from(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs != 3 || !(v_is_ptr(vm.co->stack[args_base]) && v_ptr(vm.co->stack[args_base])->tt == T_MODULE) ||
-        !(v_is_ptr(vm.co->stack[args_base + 1]) && v_ptr(vm.co->stack[args_base + 1])->tt == T_STR) ||
-        !(v_is_ptr(vm.co->stack[args_base + 2]) && v_ptr(vm.co->stack[args_base + 2])->tt == T_STR))
+    if (nargs != 3 || !(v_is_ptr(vm.co->vs.slots[args_base]) && v_ptr(vm.co->vs.slots[args_base])->tt == T_MODULE) ||
+        !(v_is_ptr(vm.co->vs.slots[args_base + 1]) && v_ptr(vm.co->vs.slots[args_base + 1])->tt == T_STR) ||
+        !(v_is_ptr(vm.co->vs.slots[args_base + 2]) && v_ptr(vm.co->vs.slots[args_base + 2])->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "__import_from__ expects (module, str, str)");
-    Value mv = vm.co->stack[args_base];
-    Value modname_v = vm.co->stack[args_base + 1];
-    Value name_v = vm.co->stack[args_base + 2];
+    Value mv = vm.co->vs.slots[args_base];
+    Value modname_v = vm.co->vs.slots[args_base + 1];
+    Value name_v = vm.co->vs.slots[args_base + 2];
     Root<Value> lpmv(RootLocalTag{}, vm, mv), lpmodname(RootLocalTag{}, vm, modname_v),
         lpname(RootLocalTag{}, vm, name_v);
     auto MV = [&]() -> Value { return mv; };

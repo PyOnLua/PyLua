@@ -23,9 +23,9 @@ struct MpdRawHold {
 
 namespace {
 
-Value dm_arg(VM &vm, uint32_t ab, int i) { return vm.co->stack[ab + i]; }
+Value dm_arg(VM &vm, uint32_t ab, int i) { return vm.co->vs.slots[ab + i]; }
 
-Value dm_self(VM &vm, uint32_t ab) { return vm.co->stack[ab]; }
+Value dm_self(VM &vm, uint32_t ab) { return vm.co->vs.slots[ab]; }
 
 // ROUND_*：CPython 形态为字符串常量（decimal.py 传统）——模块面/属性面用名字，native 内部用 mpd 枚举
 static const struct {
@@ -747,7 +747,7 @@ Value dec_round_builtin(VM &vm, Value d, int64_t nd, bool has_nd) {
 // ---------------- Context 方法（PK_DECCTX 表） ----
 namespace {
 
-Value cm_self(VM &vm, uint32_t ab) { return vm.co->stack[ab]; }
+Value cm_self(VM &vm, uint32_t ab) { return vm.co->vs.slots[ab]; }
 
 // ctx 内建操作：x（+y（+z））→ Decimal（信号计入 ctx 自身）
 #define CM_OP1(NAME, MPCALL)                                                                                           \

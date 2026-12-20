@@ -184,7 +184,7 @@ static Dict *mp_self_dict(VM &vm, Value s) {
 static Value mp_forward(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw,
                         Value (*fn)(VM &, uint32_t, int, Handle<Dict>)) {
     Dict *d = mp_self_dict(vm, MSELF);
-    vm.co->stack[args_base] = v_ptrv(d);
+    vm.co->vs.slots[args_base] = v_ptrv(d);
     return fn(vm, args_base, nargs, kw);
 }
 static Value m_mp_get(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {

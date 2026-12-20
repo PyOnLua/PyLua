@@ -23,7 +23,7 @@ namespace pyl {
 
 namespace {
 
-#define TARG(i) (vm.co->stack[ab + (i)])
+#define TARG(i) (vm.co->vs.slots[ab + (i)])
 #define TNARG(n)                                                                                                       \
     do {                                                                                                               \
         if (nargs < (n))                                                                                               \

@@ -133,7 +133,7 @@ static void ts_handle_fill(SharedObj *s, ThreadSharedRegion *r) {
 }
 
 // ---------------- 参数辅助 ----------------
-#define TSARG(i) (vm.co->stack[args_base + (i)])
+#define TSARG(i) (vm.co->vs.slots[args_base + (i)])
 
 static Value ts_get_kw(VM &vm, Handle<Dict> kw, const char *key) {
     if (!kw || kw->elive == 0)
@@ -404,7 +404,7 @@ static void ts_wait_step(VM &vm, const TsTimeout &to, uint64_t &spins) {
 
 // ---------------- 句柄解析 ----------------
 static SharedObj *ts_self_obj_impl(VM &vm, uint32_t args_base, const char *who, uint32_t want_kind) {
-    Value sv = vm.co->stack[args_base];
+    Value sv = vm.co->vs.slots[args_base];
     if (!(v_is_ptr(sv) && v_ptr(sv)->tt == T_SHARED))
         pyl_error(vm, EXC_TYPE, "%s requires a thread_shared Block", who);
     SharedObj *s = (SharedObj *)v_ptr(sv);
@@ -426,7 +426,7 @@ static SharedObj *ts_self_obj_impl(VM &vm, uint32_t args_base, const char *who, 
 static bool ts_self_is_map(VM &vm, uint32_t args_base, int nargs) {
     if (nargs < 1)
         return false;
-    Value sv = vm.co->stack[args_base];
+    Value sv = vm.co->vs.slots[args_base];
     return v_is_ptr(sv) && v_ptr(sv)->tt == T_SHARED && ((SharedObj *)v_ptr(sv))->kind == SHARED_KIND_MAP;
 }
 

@@ -402,7 +402,7 @@ static Value payload_new(VM &vm, const SlotDesc *sd, uint32_t args_base, int nar
         // 标量内建：把 (cls, *args) 去掉 cls 后交给基类型构造器（off 可为 1：绑定形态多一个 self 槽；审计-11 M12）
         Value base = v_ptrv(bt);
         uint32_t n = nargs > off + 1 ? (uint32_t)(nargs - off - 1) : 0;
-        payload = pyl_call(vm, base, n ? vm.co->stack + args_base + off + 1 : nullptr, n);
+        payload = pyl_call(vm, base, n ? vm.co->vs.slots + args_base + off + 1 : nullptr, n);
     } else if (sd->fw == FW_NEW_TUPLE) {
         if (nargs > off + 2)
             pyl_error(vm, EXC_TYPE, "tuple expected at most 1 argument, got %d", nargs - off - 1);
@@ -441,7 +441,7 @@ static Value payload_init_fill(VM &vm, const SlotDesc *sd, uint32_t args_base, i
         return VAL_NONE;
     Root<Value> pp(vm, p);
     Value tmp =
-        pyl_call_kw(vm, v_ptrv(vm.prim_types[sd->kind]), vm.co->stack + args_base + 1, (uint32_t)(nargs - 1), kw);
+        pyl_call_kw(vm, v_ptrv(vm.prim_types[sd->kind]), vm.co->vs.slots + args_base + 1, (uint32_t)(nargs - 1), kw);
     Root<Value> pt(vm, tmp); // 构造器产物：跨下方原地填装/重入保活（调用后才产生，无需 rebind）
     if (sd->kind == PK_DICT) {
         for (uint32_t i = 0; i < ((Dict *)v_ptr(pt.get()))->esize; i++) { // 源/目标跨键 __hash__ 重入：每轮重取
@@ -474,7 +474,7 @@ static Value payload_init_fill(VM &vm, const SlotDesc *sd, uint32_t args_base, i
 }
 
 static Value slot_forward(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-    Value cv = vm.co->stack[args_base - 1]; // 被调槽（调用约定）
+    Value cv = vm.co->vs.slots[args_base - 1]; // 被调槽（调用约定）
     if (!v_is_ptr(cv) || v_ptr(cv)->tt != T_NATIVE || ((Native *)v_ptr(cv))->fn != slot_forward)
         pyl_error(vm, EXC_RUNTIME, "internal: slot forwarder called without itself in the callee slot");
     Native *n = (Native *)v_ptr(cv);
@@ -584,7 +584,7 @@ static Value slot_forward(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw
 
 // 方法表方法的蹦床（类字典里的 append / get / …）：self 换成载荷后转调真身（按名从方法表取）。
 static Value method_trampoline(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
-    Value cv = vm.co->stack[args_base - 1]; // 被调槽（调用约定）
+    Value cv = vm.co->vs.slots[args_base - 1]; // 被调槽（调用约定）
     if (!v_is_ptr(cv) || v_ptr(cv)->tt != T_NATIVE || ((Native *)v_ptr(cv))->fn != method_trampoline)
         pyl_error(vm, EXC_RUNTIME, "internal: method trampoline called without itself in the callee slot");
     Native *n = (Native *)v_ptr(cv);
@@ -599,7 +599,7 @@ static Value method_trampoline(VM &vm, uint32_t args_base, int nargs, Handle<Dic
         v_ptr(mv)->tt != T_NATIVE)
         pyl_error(vm, EXC_TYPE, "descriptor '%s' of '%s' object is not bound", NM(), payload_owner(vm, kind));
     Root<Value> pi(vm, self);
-    vm.co->stack[args_base] = p;
+    vm.co->vs.slots[args_base] = p;
     return ((Native *)v_ptr(mv))->fn(vm, args_base, nargs, kw);
 }
 

@@ -7,7 +7,7 @@ namespace pyl {
 // ---------------- sys ----
 static Value sy_exit(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     // 抛出 SystemExit（可捕获）；未捕获时由 pyl_run_function 转成进程退出码。
-    Value *ap = nargs >= 1 ? &vm.co->stack[args_base] : nullptr;
+    Value *ap = nargs >= 1 ? &vm.co->vs.slots[args_base] : nullptr;
     pyl_throw_system_exit(vm, ap, nargs >= 1 ? 1u : 0u);
 }
 
@@ -20,7 +20,7 @@ static Value sy_getframemodulename(VM &vm, uint32_t args_base, int nargs, Handle
         pyl_error(vm, EXC_TYPE, "_getframemodulename() takes at most 1 argument (%d given)", nargs);
     int64_t depth = 0;
     if (nargs == 1) {
-        Value dv = vm.co->stack[args_base];
+        Value dv = vm.co->vs.slots[args_base];
         if (v_is_double(dv) || !v_as_int64(vm, dv, &depth))
             pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, dv));
     }
@@ -45,7 +45,7 @@ static Value sy_getframeinfo(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
         pyl_error(vm, EXC_TYPE, "_getframeinfo() takes at most 1 argument (%d given)", nargs);
     int64_t depth = 0;
     if (nargs == 1) {
-        Value dv = vm.co->stack[args_base];
+        Value dv = vm.co->vs.slots[args_base];
         if (v_is_double(dv) || !v_as_int64(vm, dv, &depth))
             pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, dv));
     }
@@ -75,7 +75,7 @@ static Value sy_getframeinfo(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
 static Value sy_getsizeof(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "getsizeof() requires an argument");
-    Value v = vm.co->stack[args_base];
+    Value v = vm.co->vs.slots[args_base];
     if (!v_is_ptr(v))
         return pyl_int(vm, 8);
     GCObject *o = v_ptr(v);
@@ -488,7 +488,7 @@ static Value gc_stats(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         size_t co_bytes = 0;
         for (uint32_t i = 0; i < g.co_roots_n; i++) {
             Coroutine *co = (Coroutine *)g.co_roots[i];
-            co_bytes += (size_t)co->stacksize * sizeof(Value);
+            co_bytes += (size_t)co->vs.size * sizeof(Value);
         }
         dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "co_stack_bytes"), pyl_int(vm, (int64_t)co_bytes));
     }
@@ -569,7 +569,7 @@ static Value gc_isenabled(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 static Value gc_set_threshold(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs >= 1) {
         int64_t a = 0;
-        if (!v_as_int64(vm, vm.co->stack[args_base], &a))
+        if (!v_as_int64(vm, vm.co->vs.slots[args_base], &a))
             pyl_error(vm, EXC_TYPE, "threshold0 must be int (minor fraction %%)");
         if (a < 1)
             a = 1;
@@ -580,7 +580,7 @@ static Value gc_set_threshold(VM &vm, uint32_t args_base, int nargs, Handle<Dict
     }
     if (nargs >= 2) {
         int64_t b = 0;
-        if (!v_as_int64(vm, vm.co->stack[args_base + 1], &b))
+        if (!v_as_int64(vm, vm.co->vs.slots[args_base + 1], &b))
             pyl_error(vm, EXC_TYPE, "threshold1 must be int (step mul %%)");
         if (b < 1)
             b = 1;
@@ -601,7 +601,7 @@ static Value gc_set_young(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "set_young() missing required argument");
     int64_t a = 0;
-    if (!v_as_int64(vm, vm.co->stack[args_base], &a))
+    if (!v_as_int64(vm, vm.co->vs.slots[args_base], &a))
         pyl_error(vm, EXC_TYPE, "set_young() argument must be int");
     if (a < 0)
         pyl_error(vm, EXC_VALUE, "set_young() size must be >= 0");
@@ -620,7 +620,7 @@ static Value gc_set_young_fill(VM &vm, uint32_t args_base, int nargs, Handle<Dic
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "set_young_fill() missing required argument");
     int64_t a = 0;
-    if (!v_as_int64(vm, vm.co->stack[args_base], &a))
+    if (!v_as_int64(vm, vm.co->vs.slots[args_base], &a))
         pyl_error(vm, EXC_TYPE, "set_young_fill() argument must be int");
     if (a < 1 || a > 100)
         pyl_error(vm, EXC_VALUE, "set_young_fill() must be 1..100");
@@ -636,7 +636,7 @@ static Value gc_set_old_limit(VM &vm, uint32_t args_base, int nargs, Handle<Dict
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "set_old_limit() missing required argument");
     int64_t a = 0;
-    if (!v_as_int64(vm, vm.co->stack[args_base], &a))
+    if (!v_as_int64(vm, vm.co->vs.slots[args_base], &a))
         pyl_error(vm, EXC_TYPE, "set_old_limit() argument must be int");
     if (a < 0)
         pyl_error(vm, EXC_VALUE, "set_old_limit() size must be >= 0");
@@ -652,21 +652,21 @@ static Value gc_set_major_threshold(VM &vm, uint32_t args_base, int nargs, Handl
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "set_major_threshold() missing growth percent");
     int64_t g = 0, mm = 0, mb = 0;
-    if (!v_as_int64(vm, vm.co->stack[args_base], &g))
+    if (!v_as_int64(vm, vm.co->vs.slots[args_base], &g))
         pyl_error(vm, EXC_TYPE, "growth percent must be int");
     if (g < 1 || g > 100000)
         pyl_error(vm, EXC_VALUE, "growth percent must be 1..100000");
     uint32_t cur_mm = vm.gc.major_min_minors ? vm.gc.major_min_minors : 16;
     size_t cur_mb = vm.gc.major_min_bytes ? vm.gc.major_min_bytes : (1024 * 1024);
     if (nargs >= 2) {
-        if (!v_as_int64(vm, vm.co->stack[args_base + 1], &mm))
+        if (!v_as_int64(vm, vm.co->vs.slots[args_base + 1], &mm))
             pyl_error(vm, EXC_TYPE, "min minors must be int");
         if (mm < 1 || mm > 1000000)
             pyl_error(vm, EXC_VALUE, "min minors must be 1..1000000");
         cur_mm = (uint32_t)mm;
     }
     if (nargs >= 3) {
-        if (!v_as_int64(vm, vm.co->stack[args_base + 2], &mb))
+        if (!v_as_int64(vm, vm.co->vs.slots[args_base + 2], &mb))
             pyl_error(vm, EXC_TYPE, "min bytes must be int");
         if (mb < 0)
             pyl_error(vm, EXC_VALUE, "min bytes must be >= 0");
@@ -686,7 +686,7 @@ static Value gc_get_major_threshold(VM &vm, uint32_t args_base, int nargs, Handl
 static Value gc_set_young_auto(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "set_young_auto() missing required argument");
-    pyl_gc_set_young_auto(vm, pyl_truthy(vm, vm.co->stack[args_base]));
+    pyl_gc_set_young_auto(vm, pyl_truthy(vm, vm.co->vs.slots[args_base]));
     return VAL_NONE;
 }
 static Value gc_get_young_auto(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {

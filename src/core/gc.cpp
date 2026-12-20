@@ -519,8 +519,8 @@ static void gc_trav_module(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
 static void gc_trav_coroutine(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
     Coroutine *co = (Coroutine *)o;
     if (co->status != CO_DEAD) {
-        uint32_t sn = co->stack_top < co->stacksize ? co->stack_top : co->stacksize;
-        v.visit_values(co->stack, sn);
+        uint32_t sn = co->vs.top < co->vs.size ? co->vs.top : co->vs.size;
+        v.visit_values(co->vs.slots, sn);
     }
     // CI_INIT_RET 帧的 self 独立根：脚本可改写/覆盖 base[0]（self=…、*args、del self），
     // 只靠参数槽会漏根——GC 回收后 RETURN 返回悬垂实例。
@@ -590,8 +590,8 @@ static void gc_rescan_coroutines_minor(VM &vm) {
         if (parked && co != vm.co && !co->may_young) {
             ++g.co_skipped;
         } else {
-            for (uint32_t k = 0; k < co->stack_top && k < co->stacksize; k++)
-                scan_slot(&co->stack[k], &young);
+            for (uint32_t k = 0; k < co->vs.top && k < co->vs.size; k++)
+                scan_slot(&co->vs.slots[k], &young);
             ++g.co_scanned;
             if (parked && co != vm.co)
                 co->may_young = young ? 1 : 0;
@@ -714,16 +714,16 @@ static void gc_mark_roots(VM &vm, bool minor) {
     {
         char tb[160];
         int tn = snprintf(tb, sizeof(tb), "[gc] roots: co=%p(main=%d) top=%u s0=%llx s1=%llx s2=%llx\n", (void *)vm.co,
-                          (int)(vm.co == &vm.main_co), vm.main_co.stack_top,
-                          vm.main_co.stack_top > 0 ? (unsigned long long)vm.main_co.stack[0] : 0ull,
-                          vm.main_co.stack_top > 1 ? (unsigned long long)vm.main_co.stack[1] : 0ull,
-                          vm.main_co.stack_top > 2 ? (unsigned long long)vm.main_co.stack[2] : 0ull);
+                          (int)(vm.co == &vm.main_co), vm.main_co.vs.top,
+                          vm.main_co.vs.top > 0 ? (unsigned long long)vm.main_co.vs.slots[0] : 0ull,
+                          vm.main_co.vs.top > 1 ? (unsigned long long)vm.main_co.vs.slots[1] : 0ull,
+                          vm.main_co.vs.top > 2 ? (unsigned long long)vm.main_co.vs.slots[2] : 0ull);
         if (tn > 0)
             _write(2, tb, (unsigned)tn);
     }
 #endif
-    for (uint32_t i = 0; i < vm.main_co.stack_top && i < vm.main_co.stacksize; i++) {
-        gc_mark_value(vm, &vm.main_co.stack[i]);
+    for (uint32_t i = 0; i < vm.main_co.vs.top && i < vm.main_co.vs.size; i++) {
+        gc_mark_value(vm, &vm.main_co.vs.slots[i]);
     }
     if (vm.main_co.fiber_locals)
         gc_mark_obj(vm, &vm.main_co.fiber_locals);
@@ -817,7 +817,7 @@ static void gc_mark_roots(VM &vm, bool minor) {
 #ifdef PYL_VM_TRACE
     {
         char tb[200];
-        int off = snprintf(tb, sizeof(tb), "[gc] frames(main top=%u):", vm.main_co.stack_top);
+        int off = snprintf(tb, sizeof(tb), "[gc] frames(main top=%u):", vm.main_co.vs.top);
         for (CallInfo *c = vm.main_co.ci; c && c != &vm.main_co.base_ci && off < 180; c = c->prev)
             off += snprintf(tb + off, sizeof(tb) - (size_t)off, " p=%p", (void *)c->proto);
         snprintf(tb + off, sizeof(tb) - (size_t)off, "\n");
@@ -1238,10 +1238,10 @@ static void gc_free_coroutine(VM &vm, GCObject *o) {
         delete co->fiber_ctx;
         co->fiber_ctx = nullptr;
     }
-    if (co->stack_os)
-        stack_release(vm, co->stack, co->stacksize, 1);
+    if (co->vs.os_reserved)
+        stack_release(vm, co->vs.slots, co->vs.size, 1);
     else
-        gc_pf_free(vm, co->stack, o);
+        gc_pf_free(vm, co->vs.slots, o);
     gc_pf_free(vm, co->roots, o);
     CallInfo *ci = co->base_ci.next;
     while (ci) {
@@ -1486,7 +1486,7 @@ void gc_drain_weak_callbacks(VM &vm) {
         DepthGuard &operator=(const DepthGuard &) = delete;
     } dg(vm.gc.weak_drain_depth);
 
-    stack_ensure(vm, vm.co, vm.co->stack_top + 2);
+    stack_ensure(vm, vm.co, vm.co->vs.top + 2);
     uint32_t n = vm.weak_pending_n;
     uint32_t cap = vm.weak_pending_cap;
     size_t qbytes = (size_t)cap * 2 * sizeof(Value);

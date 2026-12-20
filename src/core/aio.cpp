@@ -1456,7 +1456,7 @@ size_t pyl_aio_pending(VM &vm) { return aio_pending(*aio_get(vm)); }
 static void invoke_ext_cb(VM &vm, pyl_cfun_t fn, void *user, pyl_value payload, PluginObj *owner_obj = nullptr) {
     if (!fn)
         return;
-    uint32_t ab = vm.co->stack_top;
+    uint32_t ab = vm.co->vs.top;
     uint32_t volatile save_base = vm.ext_args_base;
     int32_t volatile save_n = vm.ext_nargs;
     Value save_kw_v = vm.ext_kw ? v_ptrv(vm.ext_kw) : VAL_NONE;
@@ -1485,10 +1485,10 @@ static void invoke_ext_cb(VM &vm, pyl_cfun_t fn, void *user, pyl_value payload, 
             // 解码放在受保护落点内：陈旧句柄 pyl_error 走本层 catch，不穿透插件 C 栈帧（审计-11 M8）。
             Value pv = abi_handle_get(vm, payload);
             stack_ensure(vm, vm.co, ab + 1);
-            vm.co->stack[ab] = pv;
-            vm.co->stack_top = ab + 1;
-            if (vm.co->dead_wm < ab + 1)
-                vm.co->dead_wm = ab + 1;
+            vm.co->vs.slots[ab] = pv;
+            vm.co->vs.top = ab + 1;
+            if (vm.co->vs.dead_wm < ab + 1)
+                vm.co->vs.dead_wm = ab + 1;
             fn(&pyl_ext_api_v1, (pyl_vm *)(void *)&vm, ab, 1, nullptr, user);
             // ABI v9 非抛出 raise：C 回调正常返回后必须在这里把挂起异常重新抛成 PylThrown，
             // 否则 aio 通知链会静默吞掉插件错误。

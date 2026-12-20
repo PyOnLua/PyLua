@@ -150,12 +150,12 @@ void stack_release(VM &vm, Value *p, uint32_t size, uint8_t os) {
 // 栈块搬迁公共平移段（grow/shrink 共用，Lua correctstack 同型 + 🔴1 修复）
 static void stack_translate(VM &vm, Coroutine *co, Value *ns, uint32_t nsz) {
     // Lua luaD_reallocstack 同型
-    uint32_t keep = nsz < co->stacksize ? nsz : co->stacksize;
+    uint32_t keep = nsz < co->vs.size ? nsz : co->vs.size;
     if (keep)
-        memcpy(ns, co->stack, keep * sizeof(Value));
+        memcpy(ns, co->vs.slots, keep * sizeof(Value));
     for (uint32_t i = keep; i < nsz; i++)
         ns[i] = VAL_NONE;
-    intptr_t delta = (intptr_t)(ns - co->stack);
+    intptr_t delta = (intptr_t)(ns - co->vs.slots);
     for (CallInfo *c = &co->base_ci; c; c = c->next) {
         if (c->func)
             c->func += delta;
@@ -176,33 +176,33 @@ static void stack_poison_old(VM &vm, Value *old, uint32_t oldsz) {
 }
 
 void stack_grow_slow(VM &vm, Coroutine *co, uint32_t need) {
-    if (need <= co->stacksize)
+    if (need <= co->vs.size)
         return;
     if (need > PYL_MAX_STACK)
         pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded (stack overflow)");
-    uint32_t nsz = co->stacksize;
+    uint32_t nsz = co->vs.size;
     while (nsz < need)
         nsz *= 2;
     if (nsz > PYL_MAX_STACK)
         nsz = PYL_MAX_STACK;
-    if (co->stack_os) {
+    if (co->vs.os_reserved) {
         // 预留段内只 commit：base 不变，CallInfo/Upvalue/裸指针全部保持有效
-        if (!stack_os_commit(co->stack, co->stacksize, nsz))
+        if (!stack_os_commit(co->vs.slots, co->vs.size, nsz))
             pyl_throw_oom(vm, (size_t)nsz * sizeof(Value));
-        for (uint32_t i = co->stacksize; i < nsz; i++)
-            co->stack[i] = VAL_NONE;
-        co->stacksize = nsz;
+        for (uint32_t i = co->vs.size; i < nsz; i++)
+            co->vs.slots[i] = VAL_NONE;
+        co->vs.size = nsz;
         return; // 清水位 dead_wm 不变：[dead_wm, 旧 stacksize) 本就 VAL_NONE
     }
     Value *ns = (Value *)pyl_realloc_checked(vm, nullptr, 0, nsz * sizeof(Value));
 #ifdef PYL_VM_TRACE
-    fprintf(stderr, "[stk] GROW co=%p %u->%u top=%u\n", (void *)co, co->stacksize, nsz, co->stack_top);
+    fprintf(stderr, "[stk] GROW co=%p %u->%u top=%u\n", (void *)co, co->vs.size, nsz, co->vs.top);
 #endif
     stack_translate(vm, co, ns, nsz);
-    stack_poison_old(vm, co->stack, co->stacksize);
-    vm.alloc_fn(vm.alloc_ud, co->stack, co->stacksize * sizeof(Value), 0);
-    co->stack = ns;
-    co->stacksize = nsz;
+    stack_poison_old(vm, co->vs.slots, co->vs.size);
+    vm.alloc_fn(vm.alloc_ud, co->vs.slots, co->vs.size * sizeof(Value), 0);
+    co->vs.slots = ns;
+    co->vs.size = nsz;
 }
 
 // pyl.h gc_pin 的扩容后端（stack_grow 对外薄封装）
@@ -210,38 +210,38 @@ void stack_ensure(VM &vm, Coroutine *co, uint32_t need) { stack_grow(vm, co, nee
 
 // Lua 5.4 luaD_shrinkstack 移植：GC 收尾按帧水位收缩栈内存。
 void stack_shrink_memory(VM &vm, Coroutine *co) {
-    uint32_t inuse = co->stack_top;
+    uint32_t inuse = co->vs.top;
     for (CallInfo *c = co->ci; c && c != &co->base_ci; c = c->prev)
         if (c->frame_top > inuse)
             inuse = c->frame_top;
-    if (co->stacksize <= 128 || co->stacksize <= inuse * 4)
+    if (co->vs.size <= 128 || co->vs.size <= inuse * 4)
         return;
     uint32_t nsz = inuse * 2;
     if (nsz < 64)
         nsz = 64;
-    if (co->stack_os) {
+    if (co->vs.os_reserved) {
         nsz = stack_page_round(nsz);
-        if (nsz >= co->stacksize)
+        if (nsz >= co->vs.size)
             return;
-        stack_os_decommit(co->stack, co->stacksize, nsz); // base 不变：只退提交，不搬移
-        co->stacksize = nsz;
-        if (co->dead_wm > nsz)
-            co->dead_wm = nsz;
+        stack_os_decommit(co->vs.slots, co->vs.size, nsz); // base 不变：只退提交，不搬移
+        co->vs.size = nsz;
+        if (co->vs.dead_wm > nsz)
+            co->vs.dead_wm = nsz;
         return;
     }
     Value *ns = (Value *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, nsz * sizeof(Value));
     if (!ns)
         return; // 缩容失败无碍（原栈继续用）
 #ifdef PYL_VM_TRACE
-    fprintf(stderr, "[stk] SHRINK co=%p %u->%u top=%u\n", (void *)co, co->stacksize, nsz, co->stack_top);
+    fprintf(stderr, "[stk] SHRINK co=%p %u->%u top=%u\n", (void *)co, co->vs.size, nsz, co->vs.top);
 #endif
     stack_translate(vm, co, ns, nsz);
-    stack_poison_old(vm, co->stack, co->stacksize);
-    vm.alloc_fn(vm.alloc_ud, co->stack, co->stacksize * sizeof(Value), 0);
-    co->stack = ns;
-    co->stacksize = nsz;
-    if (co->dead_wm > nsz)
-        co->dead_wm = nsz; // 清水位夹紧（截断段恒 NONE，不变式保持）
+    stack_poison_old(vm, co->vs.slots, co->vs.size);
+    vm.alloc_fn(vm.alloc_ud, co->vs.slots, co->vs.size * sizeof(Value), 0);
+    co->vs.slots = ns;
+    co->vs.size = nsz;
+    if (co->vs.dead_wm > nsz)
+        co->vs.dead_wm = nsz; // 清水位夹紧（截断段恒 NONE，不变式保持）
 }
 
 CallInfo *ci_alloc_slow(VM &vm) {
@@ -253,7 +253,7 @@ CallInfo *ci_alloc_slow(VM &vm) {
 
 Upvalue *find_open_upval(VM &vm, uint32_t slot_idx) {
     Coroutine *co = vm.co;
-    Value *slot = co->stack + slot_idx;
+    Value *slot = co->vs.slots + slot_idx;
     Upvalue **link = &co->open_upvals;
     while (*link && (*link)->slot > slot)
         link = &(*link)->next_open;
@@ -262,7 +262,7 @@ Upvalue *find_open_upval(VM &vm, uint32_t slot_idx) {
     // 开放 upvalue 随即挂进 co->open_upvals 链（链是根），其间没有 GC 点——不入根
     Upvalue *u = (Upvalue *)gc_alloc_tmp(vm, T_UPVAL, sizeof(Upvalue));
     u->closed = VAL_NONE;
-    slot = co->stack + slot_idx; // 分配后重取（稳健写法，见函数头注）
+    slot = co->vs.slots + slot_idx; // 分配后重取（稳健写法，见函数头注）
     link = &co->open_upvals;     // 重扫（旧节点已平移）
     while (*link && (*link)->slot > slot)
         link = &(*link)->next_open;
@@ -303,15 +303,15 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     Coroutine *co = (Coroutine *)gc_alloc_tmp(vm, T_COROUTINE, sizeof(Coroutine));
     // 半建窗防御：gc_alloc 已清零——下方初栈分配失败即异常抛出，对象已在 GC 链上而 base_ci 链指针/值字段全是垃圾
     memset((char *)co + sizeof(GCObject), 0, sizeof(Coroutine) - sizeof(GCObject));
-    co->stacksize = 64;
-    co->stack_os = 0;
-    co->stack = (Value *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, 64 * sizeof(Value));
-    if (!co->stack)
+    co->vs.size = 64;
+    co->vs.os_reserved = 0;
+    co->vs.slots = (Value *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, 64 * sizeof(Value));
+    if (!co->vs.slots)
         pyl_throw_oom(vm, 64 * sizeof(Value));
     for (uint32_t i = 0; i < 64; i++)
-        co->stack[i] = VAL_NONE;
-    co->stack_top = 0;
-    co->dead_wm = 64;
+        co->vs.slots[i] = VAL_NONE;
+    co->vs.top = 0;
+    co->vs.dead_wm = 64;
     co->co_roots_idx = UINT32_MAX;
     co->open_upvals = nullptr;
     co->base_ci = CallInfo{};
@@ -533,16 +533,16 @@ static void fiber_coroutine_entry(void *arg) {
             List *la = co->gen_args;
             uint32_t n = la ? la->size : 0;
             stack_grow(vm, co, n + 2 + 64);
-            co->stack[0] = co->gen_func;
+            co->vs.slots[0] = co->gen_func;
             for (uint32_t i = 0; i < n; i++)
-                co->stack[1 + i] = la->items[i];
+                co->vs.slots[1 + i] = la->items[i];
             Root<Dict> kwr(vm, VAL_NONE);
-            if (co->stack_top == 2 + n && v_is_ptr(co->stack[1 + n]) &&
-                v_ptr(co->stack[1 + n])->tt == T_DICT) {
-                kwr.set(co->stack[1 + n]);
-                co->yield_value = co->stack[1 + n];
+            if (co->vs.top == 2 + n && v_is_ptr(co->vs.slots[1 + n]) &&
+                v_ptr(co->vs.slots[1 + n])->tt == T_DICT) {
+                kwr.set(co->vs.slots[1 + n]);
+                co->yield_value = co->vs.slots[1 + n];
                 gc_barrier(vm, (GCObject *)co, co->yield_value);
-                co->stack[1 + n] = VAL_NONE;
+                co->vs.slots[1 + n] = VAL_NONE;
             }
             Handle<Dict> kw = kwr.handle();
             stack_shrink_top(co, 1 + n);

@@ -27,7 +27,7 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
     const uint32_t fb = func_idx + 1;
     uint32_t params = p->numparams;
     // 函数对象可搬：默认值 thunk（pyl_call）是 GC 点，此后 fn 必须从被调槽重取
-    auto FN = [&]() -> Function * { return (Function *)v_ptr(co->stack[func_idx]); };
+    auto FN = [&]() -> Function * { return (Function *)v_ptr(co->vs.slots[func_idx]); };
 
     if (nargs > params && !p->is_vararg)
         pyl_error(vm, EXC_TYPE, "%s() takes %u positional argument%s but %u %s given",
@@ -39,43 +39,43 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
     // 有默认值也不影响：位置实参已给全，默认值本就不会被取用（旧版在此多退一次慢路径）。
     if (nargs == params && !kw && !p->is_vararg && !p->has_kwargs && p->nkwonly == 0) {
         for (uint32_t i = params; i < p->maxstack; i++)
-            co->stack[fb + i] = VAL_UNDEF;
+            co->vs.slots[fb + i] = VAL_UNDEF;
         return;
     }
     uint32_t firstfree;
     if (p->is_vararg) {
         uint32_t extra = nargs > params ? nargs - params : 0;
-        // 源下标在分配之后才换成栈指针（pyl_new_tuple 拷贝自 co->stack；分配不搬栈，保留为稳健写法——历史：emergency
+        // 源下标在分配之后才换成栈指针（pyl_new_tuple 拷贝自 co->vs.slots；分配不搬栈，保留为稳健写法——历史：emergency
         // 回收时期 gc_alloc 可能搬栈）
         Tuple *t = (Tuple *)gc_alloc(vm, T_TUPLE, sizeof(Tuple) + extra * sizeof(Value));
         t->len = extra;
         t->hash_ok = 0;
         t->hash = 0;
         if (extra) {
-            memcpy(t->items, co->stack + func_idx + 1 + params, extra * sizeof(Value));
+            memcpy(t->items, co->vs.slots + func_idx + 1 + params, extra * sizeof(Value));
             // 超大 vararg 元组（>16KiB）或 GCS_SWEEP/禁搬窗出生即 OLD：需补 OLD→幼年屏障
             if (!gc_is_young_object(vm, (GCObject *)t))
                 for (uint32_t i = 0; i < extra; i++)
                     gc_barrier(vm, (GCObject *)t, t->items[i]);
         }
         for (uint32_t i = 0; i < np; i++)
-            co->stack[fb + i] = co->stack[func_idx + 1 + i];
-        co->stack[fb + params] = v_ptrv(t);
+            co->vs.slots[fb + i] = co->vs.slots[func_idx + 1 + i];
+        co->vs.slots[fb + params] = v_ptrv(t);
         firstfree = params + 1;
     } else {
         for (uint32_t i = 0; i < np; i++)
-            co->stack[fb + i] = co->stack[func_idx + 1 + i];
+            co->vs.slots[fb + i] = co->vs.slots[func_idx + 1 + i];
         firstfree = params;
     }
     for (uint32_t i = np; i < params; i++)
-        co->stack[fb + i] = VAL_UNDEF;
+        co->vs.slots[fb + i] = VAL_UNDEF;
     if (p->has_kwargs) {
-        co->stack[fb + firstfree] = v_ptrv(pyl_new_dict(vm));
+        co->vs.slots[fb + firstfree] = v_ptrv(pyl_new_dict(vm));
         firstfree++;
     }
     uint32_t nkw = p->nkwonly;
     for (uint32_t j = 0; j < nkw; j++)
-        co->stack[fb + firstfree + j] = VAL_UNDEF;
+        co->vs.slots[fb + firstfree + j] = VAL_UNDEF;
     if (kw && kw->elive) {
         // 仅位置形参（`/` 之前，PEP 570）不按名匹配关键字实参：没有 **kw 时报错（命中名排序后列全，CPython 同文案 "'a,
         // b'"）
@@ -137,7 +137,7 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
                             pyl_error(vm, EXC_TYPE, "%s() got multiple values for argument '%s'",
                                       p->qualname ? p->qualname->data : (p->name ? p->name->data : "<function>"),
                                       name->data);
-                        co->stack[fb + j] = vv;
+                        co->vs.slots[fb + j] = vv;
                         matched = true;
                         break;
                     }
@@ -146,7 +146,7 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
             if (!matched && p->kwonly_names) {
                 for (uint32_t j = 0; j < nkw && j < p->nkwonly; j++) {
                     if (p->kwonly_names[j] == name || str_eq(p->kwonly_names[j], name)) {
-                        co->stack[fb + firstfree + j] = vv;
+                        co->vs.slots[fb + firstfree + j] = vv;
                         matched = true;
                         break;
                     }
@@ -154,7 +154,7 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
             }
             if (!matched) {
                 if (p->has_kwargs) {
-                    dict_set(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(co->stack[fb + params + (p->is_vararg ? 1 : 0)])),
+                    dict_set(vm, ::pyl::root_arg(vm, (Dict *)v_ptr(co->vs.slots[fb + params + (p->is_vararg ? 1 : 0)])),
                              kk, vv);
                 } else {
                     pyl_error(vm, EXC_TYPE, "%s() got an unexpected keyword argument '%s'",
@@ -173,7 +173,7 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
             const char *rmiss[256] = {};
             uint32_t rn = 0;
             for (uint32_t i = 0; i < req && rn < 256; i++) {
-                if (co->stack[fb + i] != VAL_UNDEF)
+                if (co->vs.slots[fb + i] != VAL_UNDEF)
                     continue;
                 const char *pname = "?";
                 if (p->param_names && i < p->nparam_names && p->param_names[i])
@@ -207,7 +207,7 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
         const char *kmiss[256] = {};
         uint32_t kn = 0;
         for (uint32_t j = 0; j < nkw && kn < 256; j++) {
-            if (co->stack[fb + firstfree + j] != VAL_UNDEF)
+            if (co->vs.slots[fb + firstfree + j] != VAL_UNDEF)
                 continue;
             if (kwdef_has_bit(mask_val, j))
                 continue;
@@ -228,7 +228,7 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
     // 每轮重取函数当前 defaults/kw_defaults 指针与长度：thunk 可重入改函数属性/触发搬迁，
     // 缓存的 ndef/列表指针下一轮可能空解引用或越界（审计-16 H8）。
     for (uint32_t i = np; i < params; i++) {
-        if (co->stack[fb + i] != VAL_UNDEF)
+        if (co->vs.slots[fb + i] != VAL_UNDEF)
             continue;
         Function *fnow = FN();
         List *defs = fnow ? fnow->defaults : nullptr;
@@ -245,8 +245,8 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
             continue;
         Value dv = defs->items[di];
         if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)
-            dv = pyl_call(vm, dv, co->stack + fb, i); // 别名实参：pyl_call_kw delta 校正承接
-        co->stack[fb + i] = dv;                       // B 轨：下标写，thunk 重入免疫
+            dv = pyl_call(vm, dv, co->vs.slots + fb, i); // 别名实参：pyl_call_kw delta 校正承接
+        co->vs.slots[fb + i] = dv;                       // B 轨：下标写，thunk 重入免疫
     }
     for (uint32_t j = 0; j < nkw; j++) { // 每轮重取 kw_defaults 并防 thunk 改属性后越界
         Function *fnk = FN();
@@ -256,7 +256,7 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
         Value mask_val = kd->items[0];
         if (!kwdef_has_bit(mask_val, j))
             continue;
-        if (co->stack[fb + firstfree + j] != VAL_UNDEF)
+        if (co->vs.slots[fb + firstfree + j] != VAL_UNDEF)
             continue;
         uint32_t dpos = 1;
         for (uint32_t q = 0; q < j; q++)
@@ -264,15 +264,15 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
                 dpos++;
         Value dv = dpos < kd->size ? kd->items[dpos] : VAL_NONE;
         if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)
-            dv = pyl_call(vm, dv, co->stack + fb, params); // 前缀 = 全部位置形参（已绑定）
-        co->stack[fb + firstfree + j] = dv;                // B 轨：下标写
+            dv = pyl_call(vm, dv, co->vs.slots + fb, params); // 前缀 = 全部位置形参（已绑定）
+        co->vs.slots[fb + firstfree + j] = dv;                // B 轨：下标写
     }
     // 必填实参复查（kw 匹配之后——纯 kw 调用的 x 等在此已填；哨兵 VAL_UNDEF = 必填，VAL_NONE 是合法默认值 None）。
     {
         const char *miss[256] = {};
         uint32_t nmiss = 0;
         for (uint32_t i = 0; i < params && nmiss < 256; i++) {
-            if (co->stack[fb + i] != VAL_UNDEF)
+            if (co->vs.slots[fb + i] != VAL_UNDEF)
                 continue;
             const char *pname = "?";
             if (p->param_names && i < p->nparam_names && p->param_names[i])
@@ -288,7 +288,7 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
         }
         nmiss = 0;
         for (uint32_t j = 0; j < nkw && nmiss < 256; j++) {
-            if (co->stack[fb + firstfree + j] != VAL_UNDEF)
+            if (co->vs.slots[fb + firstfree + j] != VAL_UNDEF)
                 continue;
             const char *kname = "?";
             if (p->kwonly_names && j < p->nkwonly && p->kwonly_names[j])
@@ -304,7 +304,7 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
         }
     }
     for (uint32_t i = firstfree + nkw; i < p->maxstack; i++)
-        co->stack[fb + i] = VAL_UNDEF;
+        co->vs.slots[fb + i] = VAL_UNDEF;
 }
 
 int push_pyframe(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<Dict> kw, bool init_ret) {
@@ -313,8 +313,8 @@ int push_pyframe(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle
     check_frame_push_depth(vm, co, "push_pyframe");
     stack_grow(vm, co, func_idx + 1 + p->maxstack);
     CallInfo *ci = ci_alloc(vm);
-    ci->func = co->stack + func_idx;
-    ci->base = co->stack + func_idx + 1;
+    ci->func = co->vs.slots + func_idx;
+    ci->base = co->vs.slots + func_idx + 1;
     ci->proto = p;
     ci->saved_pc = p->code;
     ci->next = nullptr;
@@ -323,7 +323,7 @@ int push_pyframe(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle
     co->ci = ci;
     co->active_frames++;
     ci->frame_top = func_idx + 1 + p->maxstack;
-    ci->entry_top = co->stack_top; // 压帧前顶（precall 已保证 ≥ func+nargs+2：调用区完整入根）
+    ci->entry_top = co->vs.top; // 压帧前顶（precall 已保证 ≥ func+nargs+2：调用区完整入根）
     // 调试元数据清零（last_line+mon_id 相邻，一次 8 字节写；PY_START 在首条指令头惰性分发）
     {
         uint64_t dbg0 = 0;
@@ -332,18 +332,18 @@ int push_pyframe(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle
     // T_TYPE 原地 __init__ 帧：self 在 bind_args 之前读（`def __init__(*args)` 会把整个实参区
     // 打包进 base[0]，之后取就变成 tuple）。该槽已链入 co->ci，bind_args 内默认值 thunk 触发
     // 的 GC 会经 gc_trav_coroutine 的 init_self 根就地改写它。
-    ci->init_self = init_ret ? co->stack[func_idx + 1] : VAL_NONE;
+    ci->init_self = init_ret ? co->vs.slots[func_idx + 1] : VAL_NONE;
     if (init_ret)
         ci_set_init_ret(ci);
     // 快路径：定参无关键字无变参——直接单趟写 VAL_UNDEF 并抬升 stack_top，跳过 VAL_NONE 预清和 bind_args。
     if (nargs == p->numparams && !kw && !p->is_vararg && !p->has_kwargs && p->nkwonly == 0) {
         const uint32_t from = func_idx + 1 + nargs;
         for (uint32_t i = from; i < ci->frame_top; i++)
-            co->stack[i] = VAL_UNDEF;
-        if (ci->frame_top > co->stack_top) {
-            co->stack_top = ci->frame_top;
-            if (ci->frame_top > co->dead_wm)
-                co->dead_wm = ci->frame_top;
+            co->vs.slots[i] = VAL_UNDEF;
+        if (ci->frame_top > co->vs.top) {
+            co->vs.top = ci->frame_top;
+            if (ci->frame_top > co->vs.dead_wm)
+                co->vs.dead_wm = ci->frame_top;
         }
         return PRE_PY_FRAME;
     }
@@ -361,12 +361,12 @@ static Value bytes_ctor(VM &vm, bool mut, uint32_t args_base, Value a0, int narg
     if (v_is_ptr(a0) && v_ptr(a0)->tt == T_STR) {
         Str *s = (Str *)v_ptr(a0);
         if (nargs >= 2) { // bytes('中', 'gbk'[, 'strict'])
-            Value ve = vm.co->stack[args_base + 1];
+            Value ve = vm.co->vs.slots[args_base + 1];
             if (!(v_is_ptr(ve) && v_ptr(ve)->tt == T_STR))
                 pyl_error(vm, EXC_TYPE, "bytes() encoding must be str");
             Str *errs = nullptr;
             if (nargs >= 3) {
-                Value vr = vm.co->stack[args_base + 2];
+                Value vr = vm.co->vs.slots[args_base + 2];
                 if (!(v_is_ptr(vr) && v_ptr(vr)->tt == T_STR))
                     pyl_error(vm, EXC_TYPE, "bytes() errors must be str");
                 errs = (Str *)v_ptr(vr);
@@ -453,7 +453,7 @@ static Value bytes_ctor(VM &vm, bool mut, uint32_t args_base, Value a0, int narg
 static Value mv_ctor(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (nargs > 1)
         pyl_error(vm, EXC_TYPE, "memoryview() takes at most 1 argument (%d given)", nargs);
-    Value a0 = nargs == 1 ? vm.co->stack[args_base] : VAL_UNDEF;
+    Value a0 = nargs == 1 ? vm.co->vs.slots[args_base] : VAL_UNDEF;
     if (kw && kw->esize) {
         // P1：原遍历界是 ecap——[esize,ecap) 是分配器未清零尾段，垃圾值呈指针形态时 v_is_ptr
         // 通过→野指针读（项目铁律"dict 遍历一律 esize"，全仓唯一违例点）
@@ -488,7 +488,7 @@ static Value mv_ctor(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
 }
 
 static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Handle<Dict> kw = {}) {
-    Value a0 = nargs > 0 ? vm.co->stack[args_base] : VAL_NONE;
+    Value a0 = nargs > 0 ? vm.co->vs.slots[args_base] : VAL_NONE;
     switch (t->prim_kind) {
     case PK_RANGE: {
         // 承接——原 reg_native("range") 后注册覆盖 prim_type，致 isinstance(x, range)不可用
@@ -502,14 +502,14 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
             pyl_error(vm, EXC_TYPE, "range() takes at most 3 arguments");
         Value start = VAL_UNDEF, stop = VAL_UNDEF, step = VAL_UNDEF;
         if (nargs == 1)
-            stop = vm.co->stack[args_base];
+            stop = vm.co->vs.slots[args_base];
         else if (nargs == 2) {
-            start = vm.co->stack[args_base];
-            stop = vm.co->stack[args_base + 1];
+            start = vm.co->vs.slots[args_base];
+            stop = vm.co->vs.slots[args_base + 1];
         } else if (nargs == 3) {
-            start = vm.co->stack[args_base];
-            stop = vm.co->stack[args_base + 1];
-            step = vm.co->stack[args_base + 2];
+            start = vm.co->vs.slots[args_base];
+            stop = vm.co->vs.slots[args_base + 1];
+            step = vm.co->vs.slots[args_base + 2];
         }
         if (ks != VAL_UNDEF) {
             if (start != VAL_UNDEF)
@@ -550,7 +550,7 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
                 pyl_error(vm, EXC_TYPE, "int() missing string argument");
             if (!(v_is_ptr(a0) && v_ptr(a0)->tt == T_STR))
                 pyl_error(vm, EXC_TYPE, "int() can't convert non-string with explicit base");
-            Value bv = base_kw != VAL_UNDEF ? base_kw : vm.co->stack[args_base + 1];
+            Value bv = base_kw != VAL_UNDEF ? base_kw : vm.co->vs.slots[args_base + 1];
             int64_t base = 0;
             if (!v_as_int64(vm, bv, &base))
                 pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, bv));
@@ -634,12 +634,12 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
         if (nargs == 0)
             return v_ptrv(pyl_str_new(vm, "", 0, false));
         if (nargs >= 2 && (v_is_byteslike(a0) || v_is_memview(a0))) {
-            Value ve = vm.co->stack[args_base + 1];
+            Value ve = vm.co->vs.slots[args_base + 1];
             if (!(v_is_ptr(ve) && v_ptr(ve)->tt == T_STR))
                 pyl_error(vm, EXC_TYPE, "str() decoding of bytes requires str encoding");
             Str *errs = nullptr;
             if (nargs >= 3) {
-                Value vr = vm.co->stack[args_base + 2];
+                Value vr = vm.co->vs.slots[args_base + 2];
                 if (!(v_is_ptr(vr) && v_ptr(vr)->tt == T_STR))
                     pyl_error(vm, EXC_TYPE, "str() errors must be str");
                 errs = (Str *)v_ptr(vr);
@@ -804,9 +804,9 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
             stop = a0;
         } else {
             start = a0;
-            stop = vm.co->stack[args_base + 1];
+            stop = vm.co->vs.slots[args_base + 1];
         }
-        Value step = nargs >= 3 ? vm.co->stack[args_base + 2] : VAL_NONE;
+        Value step = nargs >= 3 ? vm.co->vs.slots[args_base + 2] : VAL_NONE;
         return v_ptrv(pyl_new_slice(vm, start, stop, step));
     }
     case PK_PROPERTY:
@@ -855,7 +855,7 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
     stack_grow(vm, co, func_idx + nargs + 2 + 64);
     // 参数区必须计入 stack_top
     stack_raise_top(co, func_idx + nargs + 2, func_idx + 1 + nargs);
-    Value f = co->stack[func_idx];
+    Value f = co->vs.slots[func_idx];
     if (f == VAL_UNDEF)
         pyl_error(vm, EXC_NAME, "local variable referenced before assignment");
     if (!v_is_ptr(f))
@@ -863,12 +863,12 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
     GCObject *o = v_ptr(f);
     switch (o->tt) {
     case T_WEAKREF: {
-        co->stack[func_idx] = ((WeakRef *)o)->referent;
+        co->vs.slots[func_idx] = ((WeakRef *)o)->referent;
         return PRE_NATIVE_DONE;
     }
     case T_NATIVE: {
         // native 调用边界 = RootScope 边界：fn 内为了跨 pyl_call 挂的临时根在返回时全部释放；
-        // 返回值先写入扫描栈槽（co->stack[func_idx]）再收口，因此不会悬空。
+        // 返回值先写入扫描栈槽（co->vs.slots[func_idx]）再收口，因此不会悬空。
         uint32_t roots0 = co->roots_n;
         Value r;
         if (__builtin_expect(vm.mon != nullptr && vm.mon->profile_c_active != 0, 0)) {
@@ -880,22 +880,22 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
         } else {
             r = ((Native *)o)->fn(vm, func_idx + 1, (int)nargs, kw);
         }
-        co->stack[func_idx] = r;
+        co->vs.slots[func_idx] = r;
         co->roots_n = roots0;
         return PRE_NATIVE_DONE;
     }
     case T_LRU: {
         uint32_t roots0 = co->roots_n;
         Value r = lru_call(vm, func_idx, (int)nargs, kw);
-        co->stack[func_idx] = r;
+        co->vs.slots[func_idx] = r;
         co->roots_n = roots0;
         return PRE_NATIVE_DONE;
     }
     case T_BOUND: {
         Bound *b = (Bound *)o;
-        memmove(vm.co->stack + func_idx + 2, vm.co->stack + func_idx + 1, nargs * sizeof(Value));
-        vm.co->stack[func_idx + 1] = b->self;
-        vm.co->stack[func_idx] = b->func;
+        memmove(vm.co->vs.slots + func_idx + 2, vm.co->vs.slots + func_idx + 1, nargs * sizeof(Value));
+        vm.co->vs.slots[func_idx + 1] = b->self;
+        vm.co->vs.slots[func_idx] = b->func;
         return precall(vm, func_idx, nargs + 1, kw, hops + 1);
     }
     case T_FUNCTION: {
@@ -905,7 +905,7 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
             List *la = pyl_new_list_tmp(vm);
             // la 到被 g->gen_args 接住之前只有 push/pyl_new_coroutine_tmp 的分配——不是 GC 点
             for (uint32_t i = 0; i < nargs; i++)
-                list_push(vm, la, co->stack[func_idx + 1 + i]);
+                list_push(vm, la, co->vs.slots[func_idx + 1 + i]);
             Coroutine *g = pyl_new_coroutine_tmp(vm, f, ::pyl::root_arg<List>(vm, la));
             g->asyncgen = (fn->p->flags & PF_ASYNCGEN) ? 1 : 0;
             if (kw) {
@@ -913,10 +913,10 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
                 stack_grow(vm, g, la->size + 3);
                 // P0：初栈/扩容段已 nil 填充（pyl_new_coroutine_tmp/stack_grow），占位区[0..size] 不再是未初始化
                 // malloc——纯抬升即可
-                g->stack[1 + la->size] = kw.value();
+                g->vs.slots[1 + la->size] = kw.value();
                 stack_raise_top(g, 2 + la->size, 2 + la->size);
             }
-            co->stack[func_idx] = v_ptrv(g);
+            co->vs.slots[func_idx] = v_ptrv(g);
             gc_safepoint_blocked(vm); // 调用点是显式 safepoint（生成器创建/类型构造）
             return PRE_NATIVE_DONE;
         }
@@ -925,7 +925,7 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
     case T_WRAPPER: {
         Wrapper *w = (Wrapper *)o;
         if (w->kind == W_STATICMETHOD) { // staticmethod 可自调（3.10+）：解包原函数
-            co->stack[func_idx] = w->a;
+            co->vs.slots[func_idx] = w->a;
             return precall(vm, func_idx, nargs, kw, hops + 1);
         }
         if (w->kind == W_CLASSMETHOD) // CPython 同：classmethod 对象不可自调（须经属性访问绑定）
@@ -939,7 +939,7 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
         if (t->prim_kind != 0xFF) {
             uint32_t roots0 = co->roots_n;
             Value pr = prim_type_call(vm, t, func_idx + 1, (int)nargs, kw);
-            co->stack[func_idx] = pr;
+            co->vs.slots[func_idx] = pr;
             co->roots_n = roots0;
             return PRE_NATIVE_DONE;
         }
@@ -959,13 +959,13 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
                 if (cft == T_WRAPPER) {
                     Wrapper *w = (Wrapper *)v_ptr(cf);
                     if (w->kind == W_STATICMETHOD) {
-                        co->stack[func_idx] = w->a;
+                        co->vs.slots[func_idx] = w->a;
                         return precall(vm, func_idx, nargs, kw, hops + 1);
                     }
                     if (w->kind == W_CLASSMETHOD) {
-                        memmove(vm.co->stack + func_idx + 2, vm.co->stack + func_idx + 1, nargs * sizeof(Value));
-                        vm.co->stack[func_idx + 1] = v_ptrv(mt);
-                        vm.co->stack[func_idx] = w->a;
+                        memmove(vm.co->vs.slots + func_idx + 2, vm.co->vs.slots + func_idx + 1, nargs * sizeof(Value));
+                        vm.co->vs.slots[func_idx + 1] = v_ptrv(mt);
+                        vm.co->vs.slots[func_idx] = w->a;
                         return precall(vm, func_idx, nargs + 1, kw, hops + 1);
                     }
                     if (w->kind == W_PROPERTY) {
@@ -974,30 +974,30 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
                                       t->name ? t->name->data : "type");
                         Value tv = v_ptrv(t);
                         Value resolved = pyl_call(vm, w->a, &tv, 1);
-                        co->stack[func_idx] = resolved;
+                        co->vs.slots[func_idx] = resolved;
                         return precall(vm, func_idx, nargs, kw, hops + 1);
                     }
                 }
                 if (cft == T_FUNCTION) {
-                    memmove(vm.co->stack + func_idx + 2, vm.co->stack + func_idx + 1, nargs * sizeof(Value));
-                    vm.co->stack[func_idx + 1] = v_ptrv(t);
-                    vm.co->stack[func_idx] = cf;
+                    memmove(vm.co->vs.slots + func_idx + 2, vm.co->vs.slots + func_idx + 1, nargs * sizeof(Value));
+                    vm.co->vs.slots[func_idx + 1] = v_ptrv(t);
+                    vm.co->vs.slots[func_idx] = cf;
                     return precall(vm, func_idx, nargs + 1, kw, hops + 1);
                 }
                 if (cft == T_TYPE || cft == T_NATIVE || cft == T_BOUND || cft == T_INSTANCE) {
-                    co->stack[func_idx] = cf;
+                    co->vs.slots[func_idx] = cf;
                     return precall(vm, func_idx, nargs, kw, hops + 1);
                 }
             }
         }
         // 元类（class M(type)）
         if (type_is_meta(vm, t)) {
-            co->stack[func_idx] = pyl_create_class_as(vm, v_ptrv(t), func_idx + 1, (int)nargs, kw);
+            co->vs.slots[func_idx] = pyl_create_class_as(vm, v_ptrv(t), func_idx + 1, (int)nargs, kw);
             return PRE_NATIVE_DONE;
         }
         // UAF 修复：下方 stack[func_idx]=instv 会摘除 Type 的唯一栈根（表达式形态 type('X',,{}) 直调时 callee
         // 槽即全部引用）
-        // nopin: in 经 instv = v_ptrv(in) 写入 co->stack[func_idx]（栈槽即根），其间没有 GC 点
+        // nopin: in 经 instv = v_ptrv(in) 写入 co->vs.slots[func_idx]（栈槽即根），其间没有 GC 点
         Root<Value> pt(vm, v_ptrv(t)); // 同一 pin 槽（top=func_idx+nargs+2），守卫形态
         Value instv;
         if (t->vm_flags & TF_HAS_NEW) {
@@ -1007,11 +1007,11 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
                 newf = ((Wrapper *)v_ptr(newf))->a;
             stack_grow(vm, co, func_idx + nargs + 3);
             for (uint32_t i = nargs; i >= 1; i--)
-                co->stack[func_idx + 1 + i] = co->stack[func_idx + i]; // 实参右移一位，最高写到 func_idx+nargs+1
-            co->stack[func_idx + 1] = v_ptrv(t);
-            Value obj = kw ? pyl_call_kw(vm, newf, co->stack + func_idx + 1, nargs + 1, kw)
-                           : pyl_call(vm, newf, co->stack + func_idx + 1, nargs + 1);
-            co->stack[func_idx] = obj;
+                co->vs.slots[func_idx + 1 + i] = co->vs.slots[func_idx + i]; // 实参右移一位，最高写到 func_idx+nargs+1
+            co->vs.slots[func_idx + 1] = v_ptrv(t);
+            Value obj = kw ? pyl_call_kw(vm, newf, co->vs.slots + func_idx + 1, nargs + 1, kw)
+                           : pyl_call(vm, newf, co->vs.slots + func_idx + 1, nargs + 1);
+            co->vs.slots[func_idx] = obj;
             bool is_inst = false;
             if (v_is_ptr(obj) && v_ptr(obj)->tt == T_INSTANCE) {
                 Type *ot = ((Instance *)v_ptr(obj))->type;
@@ -1024,7 +1024,7 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
             }
             // 实参移回原位（func_idx+1..func_idx+nargs）：下方 __init__ 的移位逻辑按原布局取实参
             for (uint32_t i = 1; i <= nargs; i++)
-                co->stack[func_idx + i] = co->stack[func_idx + 1 + i];
+                co->vs.slots[func_idx + i] = co->vs.slots[func_idx + 1 + i];
             instv = obj;
         } else {
             Instance *in = (Instance *)gc_alloc_tmp(vm, T_INSTANCE, sizeof(Instance));
@@ -1035,21 +1035,21 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
             in->attrs_version = 0;
             in->attrs = nullptr;
             instv = v_ptrv(in);
-            co->stack[func_idx] = instv;
+            co->vs.slots[func_idx] = instv;
         }
         Value init = type_find_attr(vm, t, pyl_rstr(vm, RID_INIT));
         if (init != VAL_UNDEF) {
             // __init__(self, ...)：实例作为首参
             stack_grow(vm, co, func_idx + nargs + 3);
             for (uint32_t i = nargs; i >= 1; i--)
-                co->stack[func_idx + 1 + i] = co->stack[func_idx + i];
-            co->stack[func_idx + 1] = instv;
+                co->vs.slots[func_idx + 1 + i] = co->vs.slots[func_idx + i];
+            co->vs.slots[func_idx + 1] = instv;
             // 原地压 __init__ 帧（免嵌套 pylV_execute 落点）：仅纯脚本函数且非生成器。
             // 布局与普通调用一致：callee 槽=__init__、+1=self、+2..=实参；新帧打 CI_INIT_RET，
             // OP_RETURN 以 base[0]（self）替换返回值。生成器/原生/绑定等罕见形态仍走 pyl_call。
             if (v_is_ptr(init) && v_ptr(init)->tt == T_FUNCTION &&
                 !(((Function *)v_ptr(init))->p->flags & PF_GENERATOR)) {
-                co->stack[func_idx] = init; // callee 槽换成 __init__（类由 Root<Value>/实例 type 持有）
+                co->vs.slots[func_idx] = init; // callee 槽换成 __init__（类由 Root<Value>/实例 type 持有）
                 if (push_pyframe(vm, func_idx, (Function *)v_ptr(init), nargs + 1, kw, true) == PRE_PY_FRAME) {
                     return PRE_PY_FRAME; // 解释器循环直接续跑 __init__ 帧（CI_INIT_RET/self 已由 push 设置）
                 }
@@ -1057,9 +1057,9 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
             Value iret;
             // 与解释器 CI_INIT_RET 收尾同语义：__init__ 返回非 None 必须 TypeError（CPython 同）。
             if (kw)
-                iret = pyl_call_kw(vm, init, co->stack + func_idx + 1, nargs + 1, kw);
+                iret = pyl_call_kw(vm, init, co->vs.slots + func_idx + 1, nargs + 1, kw);
             else
-                iret = pyl_call(vm, init, co->stack + func_idx + 1, nargs + 1);
+                iret = pyl_call(vm, init, co->vs.slots + func_idx + 1, nargs + 1);
             if (iret != VAL_NONE) {
                 // t 由 Root<Value> 钉住（非搬运），名称指针在 pyl_error 的 vsnprintf 阶段即被消费
                 pyl_error(vm, EXC_TYPE, "%s() should return None, not '%s'", t->name ? t->name->data : "?",
@@ -1077,21 +1077,21 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
         Value c = type_find_attr(vm, in->type, pyl_rstr(vm, RID_CALL));
         if (c == VAL_UNDEF)
             pyl_error(vm, EXC_TYPE, "'%s' object is not callable", pyl_type_name(vm, f));
-        Value self = co->stack[func_idx];
+        Value self = co->vs.slots[func_idx];
         in = (Instance *)v_ptr(self);
         if (v_is_ptr(c)) {
             uint8_t ctt = v_ptr(c)->tt;
             if (ctt == T_WRAPPER) {
                 Wrapper *w = (Wrapper *)v_ptr(c);
                 if (w->kind == W_STATICMETHOD) {
-                    co->stack[func_idx] = w->a;
+                    co->vs.slots[func_idx] = w->a;
                     return precall(vm, func_idx, nargs, kw, hops + 1);
                 }
                 if (w->kind == W_CLASSMETHOD) {
-                    co->stack[func_idx] = w->a;
+                    co->vs.slots[func_idx] = w->a;
                     for (uint32_t i = nargs; i >= 1; i--)
-                        co->stack[func_idx + 1 + i] = co->stack[func_idx + i];
-                    co->stack[func_idx + 1] = v_ptrv(in->type);
+                        co->vs.slots[func_idx + 1 + i] = co->vs.slots[func_idx + i];
+                    co->vs.slots[func_idx + 1] = v_ptrv(in->type);
                     return precall(vm, func_idx, nargs + 1, kw, hops + 1);
                 }
                 if (w->kind == W_PROPERTY) {
@@ -1099,25 +1099,25 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
                         pyl_error(vm, EXC_ATTRIBUTE, "property '__call__' of '%s' object has no getter",
                                   in->type->name ? in->type->name->data : "object");
                     Value resolved = pyl_call(vm, w->a, &self, 1);
-                    co->stack[func_idx] = resolved;
+                    co->vs.slots[func_idx] = resolved;
                     return precall(vm, func_idx, nargs, kw, hops + 1);
                 }
             } else if (ctt == T_FUNCTION || ctt == T_LRU) {
-                co->stack[func_idx] = c;
+                co->vs.slots[func_idx] = c;
                 for (uint32_t i = nargs; i >= 1; i--)
-                    co->stack[func_idx + 1 + i] = co->stack[func_idx + i];
-                co->stack[func_idx + 1] = self;
+                    co->vs.slots[func_idx + 1 + i] = co->vs.slots[func_idx + i];
+                co->vs.slots[func_idx + 1] = self;
                 return precall(vm, func_idx, nargs + 1, kw, hops + 1);
             } else {
                 Root<Value> pc(vm, c);
                 if (pyl_descr_kind(vm, pc.get()) & TF_HAS_GET) {
                     Value cur_c = pc.get();
-                    Value cur_self = co->stack[func_idx];
+                    Value cur_self = co->vs.slots[func_idx];
                     Type *ct = v_ptr(cur_c)->tt == T_INSTANCE ? ((Instance *)v_ptr(cur_c))->type : nullptr;
                     Value gfn = ct ? type_find_attr(vm, ct, pyl_str_c(vm, "__get__")) : VAL_UNDEF;
                     if (gfn != VAL_UNDEF) {
                         cur_c = pc.get();
-                        cur_self = co->stack[func_idx];
+                        cur_self = co->vs.slots[func_idx];
                         Value owner = v_ptrv(((Instance *)v_ptr(cur_self))->type);
                         Value resolved = VAL_NONE;
                         if (v_is_ptr(gfn) && v_ptr(gfn)->tt == T_WRAPPER) {
@@ -1136,14 +1136,14 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
                             Value gargs[3] = {cur_c, cur_self, owner};
                             resolved = pyl_call(vm, gfn, gargs, 3);
                         }
-                        co->stack[func_idx] = resolved;
+                        co->vs.slots[func_idx] = resolved;
                         return precall(vm, func_idx, nargs, kw, hops + 1);
                     }
                 }
                 c = pc.get();
             }
         }
-        co->stack[func_idx] = c;
+        co->vs.slots[func_idx] = c;
         return precall(vm, func_idx, nargs, kw, hops + 1);
     }
     case T_PLUGIN: {
@@ -1155,7 +1155,7 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
             pyl_error(vm, EXC_TYPE, "'%s' object is not callable", pyl_type_name(vm, f));
         uint32_t roots0 = co->roots_n;
         Value pr = pyl_ext_plugin_call(vm, po, func_idx + 1, (int)nargs, kw);
-        co->stack[func_idx] = pr;
+        co->vs.slots[func_idx] = pr;
         co->roots_n = roots0;
         return PRE_NATIVE_DONE;
     }
@@ -1185,20 +1185,20 @@ int pyl_call_status(VM &vm, Value f, Value *args, uint32_t nargs, Handle<Dict> k
     CallDepthGuard call_depth_guard(vm, "pyl_call_kw");
     ReentryGuard reentry_guard(vm, "pyl_call_kw", false);
     Coroutine *co = vm.co;
-    uint32_t top = co->stack_top;
+    uint32_t top = co->vs.top;
     // 「传不钉」契约：从进入本函数到下方 stack_raise_top 之间不得有任何重入（脚本执行/GC）——f
     // 与全部实参在那之后才成根。
 #ifdef PYLUA_APICHECK
     uint32_t reentry_seq0 = vm.reentry_seq;
 #endif
-    // ⚠️-5 修复：实参可别名本协程栈内区间（precall T_TYPE/ TAILCALL 传 co->stack+fi+1）
-    Value *old_blk = (args && args >= co->stack && args + nargs <= co->stack + co->stacksize) ? co->stack : nullptr;
+    // ⚠️-5 修复：实参可别名本协程栈内区间（precall T_TYPE/ TAILCALL 传 co->vs.slots+fi+1）
+    Value *old_blk = (args && args >= co->vs.slots && args + nargs <= co->vs.slots + co->vs.size) ? co->vs.slots : nullptr;
     stack_grow(vm, co, top + nargs + 2 + 64);
     if (old_blk)
-        args += (co->stack - old_blk);
-    co->stack[top] = f;
+        args += (co->vs.slots - old_blk);
+    co->vs.slots[top] = f;
     for (uint32_t i = 0; i < nargs; i++)
-        co->stack[top + 1 + i] = args[i];
+        co->vs.slots[top + 1 + i] = args[i];
     stack_raise_top(co, top + 1 + nargs, top + 1 + nargs);
     gc_assert_allowed(vm, "pyl_call_kw"); // 实参已成根后才能进入可 GC 调用
 #ifdef PYLUA_APICHECK
@@ -1224,11 +1224,11 @@ int pyl_call_status(VM &vm, Value f, Value *args, uint32_t nargs, Handle<Dict> k
             }
             r = ex.val;
         } else {
-            r = co->stack[top];
+            r = co->vs.slots[top];
         }
         // 脚本帧的 RETURN 把返回值暂居在 *done->func
-        if (co->stack_top == top)
-            co->stack[top] = VAL_NONE;
+        if (co->vs.top == top)
+            co->vs.slots[top] = VAL_NONE;
         stack_shrink_top(co, top);
     } catch (const PylThrown &) {
         while (co->ci && co->ci != entry) {
@@ -1243,7 +1243,7 @@ int pyl_call_status(VM &vm, Value f, Value *args, uint32_t nargs, Handle<Dict> k
                 co->ci->next = nullptr;
             ci_free(vm, bad);
         }
-        if (co->stack_top > top)
+        if (co->vs.top > top)
             stack_shrink_top(co, top);
         *out = vm.err;
         return 1;
@@ -1317,7 +1317,7 @@ int pyl_pcall(VM &vm, Value f, Value *args, uint32_t nargs, Value *out) {
     // F1快照：precall/push_pyframe 的 bind_args 抛错窗（缺参/坏 kw/默认值 thunk）未经 execute unwind 直接落本帧
     Coroutine *volatile entry_co = vm.co;
     CallInfo *volatile entry_ci = vm.co->ci;
-    uint32_t volatile entry_top = vm.co->stack_top;
+    uint32_t volatile entry_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_depth0 = vm.pause_n; // 活动 GcPause 守卫深度
     uint32_t volatile addr_root_n0 = vm.addr_root_n;
@@ -1354,7 +1354,7 @@ int pyl_pcall_native(VM &vm, void (*fn)(VM &, void *), void *ud, Value *out) {
     gc_assert_allowed(vm, "pyl_pcall_native");
     Coroutine *volatile entry_co = vm.co;
     CallInfo *volatile entry_ci = vm.co->ci;
-    uint32_t volatile entry_top = vm.co->stack_top;
+    uint32_t volatile entry_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_depth0 = vm.pause_n; // 活动 GcPause 守卫深度
     uint32_t volatile addr_root_n0 = vm.addr_root_n;

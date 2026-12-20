@@ -1043,7 +1043,7 @@ Value mon_native_call(VM &vm, NativeFn fn, uint32_t args_base, int nargs, Handle
 static int arg_int(VM &vm, uint32_t args_base, int nargs, int i, const char *who) {
     if (i >= nargs)
         pyl_error(vm, EXC_TYPE, "%s() missing required argument", who);
-    Value v = vm.co->stack[args_base + i];
+    Value v = vm.co->vs.slots[args_base + i];
     int64_t x;
     if (v_is_double(v) || !v_as_int64(vm, v, &x))
         pyl_error(vm, EXC_TYPE, "%s() argument %d must be int", who, i + 1);
@@ -1132,7 +1132,7 @@ static int64_t mon_norm_event_set(VM &vm, int64_t mask) {
 
 static Value mo_use_tool(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "use_tool_id"));
-    Value nv = nargs >= 2 ? vm.co->stack[ab + 1] : VAL_NONE;
+    Value nv = nargs >= 2 ? vm.co->vs.slots[ab + 1] : VAL_NONE;
     if (!v_is_ptr(nv) || v_ptr(nv)->tt != T_STR)
         pyl_error(vm, EXC_TYPE, "tool name must be str");
     MonitorState *m = mon_state(vm);
@@ -1178,7 +1178,7 @@ static Value mo_set_events(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     int t = check_tool(vm, arg_int(vm, ab, nargs, 0, "set_events"));
     MonitorState *m = mon_used(vm, t);
     int64_t mask = 0;
-    if (nargs < 2 || !v_as_int64(vm, vm.co->stack[ab + 1], &mask))
+    if (nargs < 2 || !v_as_int64(vm, vm.co->vs.slots[ab + 1], &mask))
         pyl_error(vm, EXC_TYPE, "set_events() mask must be int");
     mask = mon_norm_event_set(vm, mask);
     for (int e = 0; e < MON_EV_COUNT; e++)
@@ -1195,11 +1195,11 @@ static Value mo_register_callback(VM &vm, uint32_t ab, int nargs, Handle<Dict>) 
     if (nargs < 2)
         pyl_error(vm, EXC_TYPE, "register_callback() missing event argument");
     int64_t mask = 0;
-    if (v_is_double(vm.co->stack[ab + 1]) || !v_as_int64(vm, vm.co->stack[ab + 1], &mask) || mask <= 0 ||
+    if (v_is_double(vm.co->vs.slots[ab + 1]) || !v_as_int64(vm, vm.co->vs.slots[ab + 1], &mask) || mask <= 0 ||
         (mask & (mask - 1)) != 0 || mask >= (1ll << MON_EV_COUNT))
         pyl_error(vm, EXC_VALUE, "invalid event %lld", (long long)mask);
     int e = __builtin_ctzll((unsigned long long)mask);
-    Value fn = nargs >= 3 ? vm.co->stack[ab + 2] : VAL_NONE;
+    Value fn = nargs >= 3 ? vm.co->vs.slots[ab + 2] : VAL_NONE;
     if (e == MEV_BRANCH) {
         // 伪事件 BRANCH 同时登记左右分支（L16）：set_events 规范化后按 LEFT/RIGHT 分发
         m->cbs[t][MEV_BRANCH_LEFT] = fn;
@@ -1217,7 +1217,7 @@ static Value mo_get_local_events(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     (void)mon_used(vm, t);
     if (nargs < 2)
         pyl_error(vm, EXC_TYPE, "get_local_events() missing code argument");
-    Proto *p = code_proto(vm.co->stack[ab + 1]);
+    Proto *p = code_proto(vm.co->vs.slots[ab + 1]);
     if (!p)
         pyl_error(vm, EXC_TYPE, "expected a code object");
     ProtoMon *pm = pm_of(vm, p, false);
@@ -1229,11 +1229,11 @@ static Value mo_set_local_events(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     MonitorState *m = mon_used(vm, t);
     if (nargs < 3)
         pyl_error(vm, EXC_TYPE, "set_local_events() missing arguments");
-    Proto *p = code_proto(vm.co->stack[ab + 1]);
+    Proto *p = code_proto(vm.co->vs.slots[ab + 1]);
     if (!p)
         pyl_error(vm, EXC_TYPE, "expected a code object");
     int64_t mask = 0;
-    if (!v_as_int64(vm, vm.co->stack[ab + 2], &mask))
+    if (!v_as_int64(vm, vm.co->vs.slots[ab + 2], &mask))
         pyl_error(vm, EXC_TYPE, "set_local_events() mask must be int");
     mask = mon_norm_event_set(vm, mask);
     for (int e = 0; e < MON_EV_COUNT; e++)
@@ -1265,7 +1265,7 @@ static Value mo_get_tool_name(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 // sys.settrace / setprofile
 static Value sy_settrace(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     MonitorState *m = mon_state(vm);
-    Value fn = nargs >= 1 ? vm.co->stack[ab] : VAL_NONE;
+    Value fn = nargs >= 1 ? vm.co->vs.slots[ab] : VAL_NONE;
     if (v_is_none(fn)) {
         m->trace_cb = VAL_NONE;
         m->events[3] = 0;
@@ -1285,7 +1285,7 @@ static Value sy_gettrace(VM &vm, uint32_t, int, Handle<Dict>) {
 }
 static Value sy_setprofile(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     MonitorState *m = mon_state(vm);
-    Value fn = nargs >= 1 ? vm.co->stack[ab] : VAL_NONE;
+    Value fn = nargs >= 1 ? vm.co->vs.slots[ab] : VAL_NONE;
     if (v_is_none(fn)) {
         m->profile_cb = VAL_NONE;
         m->events[4] = 0;
@@ -1311,7 +1311,7 @@ static Value sy_getprofile(VM &vm, uint32_t, int, Handle<Dict>) {
 static Value sy_getframe(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     int64_t depth = 0;
     if (nargs >= 1) {
-        Value d = vm.co->stack[ab];
+        Value d = vm.co->vs.slots[ab];
         if (v_is_double(d) || !v_as_int64(vm, d, &depth) || depth < 0)
             pyl_error(vm, EXC_VALUE, "_getframe() argument must be a non-negative int");
     }

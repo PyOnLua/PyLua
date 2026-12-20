@@ -2521,7 +2521,7 @@ static Value re_arg_pattern(VM &vm, Value v, uint32_t flags) {
 static int64_t opt_int(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, int idx, const char *name) {
     int64_t v = 0;
     if (nargs > idx)
-        return v_as_int64(vm, vm.co->stack[args_base + idx], &v) ? v : 0;
+        return v_as_int64(vm, vm.co->vs.slots[args_base + idx], &v) ? v : 0;
     Value kv;
     if (kw && dict_get_str(vm, ::pyl::root_arg(vm, kw), pyl_str_c(vm, name), &kv) && v_as_int64(vm, kv, &v))
         return v;

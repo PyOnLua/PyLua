@@ -135,7 +135,7 @@ static Value rt_bind_method(VM &vm, Value self, Value func) {
     return v_ptrv(b);
 }
 static Value descr_field_user(VM &vm, uint32_t args_base) {
-    Value cv = vm.co->stack[args_base - 1]; // 被调槽（调用约定）——Native.user 携带槽位号/pk
+    Value cv = vm.co->vs.slots[args_base - 1]; // 被调槽（调用约定）——Native.user 携带槽位号/pk
     if (!v_is_ptr(cv) || v_ptr(cv)->tt != T_NATIVE)
         pyl_error(vm, EXC_RUNTIME, "internal: descriptor method without callee slot");
     return cv;
@@ -436,13 +436,13 @@ static Value n_type_call(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
         pyl_error(vm, EXC_TYPE, "descriptor '__call__' requires a 'type' object but received a '%s'",
                   pyl_type_name(vm, cls));
     for (int i = 1; i < nargs; i++)
-        vm.co->stack[args_base + i - 1] = ARG(i);
+        vm.co->vs.slots[args_base + i - 1] = ARG(i);
     // 这一跳是分派的终点：标记"对 cls 的下一次调用不再分派给元类 __call__"，precall 读到即清空。
     // 兜底：pyl_call_kw 在消费标记前抛异常（深度/重入/OOM）时不得把标记残留到下一次调用（M15）。
     vm.meta_call_skip = cls;
     Value call_out;
     try {
-        call_out = pyl_call_kw(vm, cls, vm.co->stack + args_base, (uint32_t)(nargs - 1), kw);
+        call_out = pyl_call_kw(vm, cls, vm.co->vs.slots + args_base, (uint32_t)(nargs - 1), kw);
     } catch (...) {
         vm.meta_call_skip = VAL_UNDEF;
         throw;
@@ -517,7 +517,7 @@ static Value n_input(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 
 // quit/exit：与 sys.exit 同型——抛出可捕获的 SystemExit（顶层转退出码）；REPL 主要消费位
 static Value n_quit(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    Value *ap = nargs >= 1 ? &vm.co->stack[args_base] : nullptr;
+    Value *ap = nargs >= 1 ? &vm.co->vs.slots[args_base] : nullptr;
     pyl_throw_system_exit(vm, ap, nargs >= 1 ? 1u : 0u);
 }
 

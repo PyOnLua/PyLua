@@ -1593,7 +1593,7 @@ static Value n_breakpoint(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw
     Value hook;
     if (!dict_get_str(vm, ::pyl::root_arg(vm, ((Module *)v_ptr(sv))->globals), pyl_str_c(vm, "breakpointhook"), &hook))
         return VAL_NONE;
-    Value *args = nargs > 0 ? &vm.co->stack[args_base] : nullptr;
+    Value *args = nargs > 0 ? &vm.co->vs.slots[args_base] : nullptr;
     return pyl_call_kw(vm, hook, args, (uint32_t)nargs, kw);
 }
 Value sy_breakpointhook(VM &vm, uint32_t, int, Handle<Dict>) {

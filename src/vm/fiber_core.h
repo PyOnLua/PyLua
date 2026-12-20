@@ -66,15 +66,6 @@ struct FiberExecState {
     uint32_t interrupt_flags = 0;
 };
 
-// 每 Fiber 独立 VM 值栈。阶段2先提供基础管理；阶段3接入 VM 分配器/精确根/GC。
-struct ValueStack {
-    Value *slots = nullptr;
-    uint32_t size = 0;
-    uint32_t top = 0;
-    uint32_t dead_wm = 0;
-    uint8_t os_reserved = 0;
-};
-
 // 每 Fiber 独立帧栈元数据（替代 CallInfo）。帧槽使用 ValueStack 下标，栈搬迁不持有裸 Value*。
 struct Frame {
     uint32_t func_slot = 0; // 被调函数槽（base_slot - 1）

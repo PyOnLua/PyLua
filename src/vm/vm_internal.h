@@ -79,7 +79,7 @@ struct ExecDepthGuard {
 // ---- vm_coro.cpp ----
 void stack_grow_slow(VM& vm, Coroutine* co, uint32_t need);
 inline void stack_grow(VM& vm, Coroutine* co, uint32_t need) {
-  if (__builtin_expect(need <= co->stacksize, 1)) return;
+  if (__builtin_expect(need <= co->vs.size, 1)) return;
   stack_grow_slow(vm, co, need);
 }
 void stack_release(VM& vm, Value* p, uint32_t size, uint8_t os);

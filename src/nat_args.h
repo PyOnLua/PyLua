@@ -5,7 +5,7 @@
 #define PYL_NAT_ARGS_H
 
 // 索引式读栈参数（防扩容搬移：每次下标重取，不缓存派生指针）
-#define ARG(i) (vm.co->stack[args_base + (i)])
+#define ARG(i) (vm.co->vs.slots[args_base + (i)])
 #define MSELF ARG(0)   // 绑定方法：self 占 ARG(0)
 #define MARG(n) ARG(n) // 第一实参即 ARG(1)（MARG(1)）
 #define MNARG(n) ((nargs) > (int)(n))

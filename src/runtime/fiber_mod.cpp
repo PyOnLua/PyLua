@@ -13,29 +13,29 @@ namespace pyl {
 static Value nf_fiber(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "Fiber() missing target callable");
-    Value fv = vm.co->stack[args_base];
+    Value fv = vm.co->vs.slots[args_base];
     if (!(v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION))
         pyl_error(vm, EXC_TYPE, "Fiber target must be a Python function");
     Function *fn = (Function *)v_ptr(fv);
     List *la = pyl_new_list_tmp(vm);
     for (int i = 1; i < nargs; ++i)
-        list_push(vm, la, vm.co->stack[args_base + i]);
+        list_push(vm, la, vm.co->vs.slots[args_base + i]);
     Coroutine *g = pyl_new_coroutine_tmp(vm, fv, ::pyl::root_arg<List>(vm, la));
     g->asyncgen = (fn->p->flags & PF_ASYNCGEN) ? 1 : 0;
     if (kw) {
         stack_ensure(vm, g, la->size + 3);
-        g->stack[1 + la->size] = kw.value();
+        g->vs.slots[1 + la->size] = kw.value();
         stack_raise_top(g, 2 + la->size, 2 + la->size);
     }
     return v_ptrv(g);
 }
 
 static Value nf_resume(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs < 1 || !(v_is_ptr(vm.co->stack[args_base]) &&
-                       v_ptr(vm.co->stack[args_base])->tt == T_COROUTINE))
+    if (nargs < 1 || !(v_is_ptr(vm.co->vs.slots[args_base]) &&
+                       v_ptr(vm.co->vs.slots[args_base])->tt == T_COROUTINE))
         pyl_error(vm, EXC_TYPE, "resume() expected Fiber");
-    Coroutine *co = (Coroutine *)v_ptr(vm.co->stack[args_base]);
-    Value arg = nargs >= 2 ? vm.co->stack[args_base + 1] : VAL_NONE;
+    Coroutine *co = (Coroutine *)v_ptr(vm.co->vs.slots[args_base]);
+    Value arg = nargs >= 2 ? vm.co->vs.slots[args_base + 1] : VAL_NONE;
     bool err = false;
     Value r = pyl_resume(vm, co, arg, &err);
     if (err)
@@ -49,7 +49,7 @@ static Value nf_yield(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         pyl_error(vm, EXC_RUNTIME, "yield_ outside fiber");
     if (co->no_switch_depth > 0)
         pyl_error(vm, EXC_RUNTIME, "cannot switch during NoSwitchGuard");
-    Value val = nargs >= 1 ? vm.co->stack[args_base] : VAL_NONE;
+    Value val = nargs >= 1 ? vm.co->vs.slots[args_base] : VAL_NONE;
     Coroutine *caller = co->prev;
     co->yield_value = val;
     gc_barrier(vm, (GCObject *)co, val);
@@ -70,22 +70,22 @@ static Value nf_current(VM &vm, uint32_t, int, Handle<Dict>) {
 }
 
 static Value nf_alive(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs < 1 || !(v_is_ptr(vm.co->stack[args_base]) &&
-                       v_ptr(vm.co->stack[args_base])->tt == T_COROUTINE))
+    if (nargs < 1 || !(v_is_ptr(vm.co->vs.slots[args_base]) &&
+                       v_ptr(vm.co->vs.slots[args_base])->tt == T_COROUTINE))
         pyl_error(vm, EXC_TYPE, "alive() expected Fiber");
-    Coroutine *co = (Coroutine *)v_ptr(vm.co->stack[args_base]);
+    Coroutine *co = (Coroutine *)v_ptr(vm.co->vs.slots[args_base]);
     return co->status != CO_DEAD ? VAL_TRUE : VAL_FALSE;
 }
 
 static Value nf_enable_preempt(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs < 1 || !(v_is_ptr(vm.co->stack[args_base]) &&
-                       v_ptr(vm.co->stack[args_base])->tt == T_COROUTINE))
+    if (nargs < 1 || !(v_is_ptr(vm.co->vs.slots[args_base]) &&
+                       v_ptr(vm.co->vs.slots[args_base])->tt == T_COROUTINE))
         pyl_error(vm, EXC_TYPE, "_enable_preempt() expected Fiber");
-    Coroutine *co = (Coroutine *)v_ptr(vm.co->stack[args_base]);
+    Coroutine *co = (Coroutine *)v_ptr(vm.co->vs.slots[args_base]);
     uint32_t ticks = 1000;
     if (nargs >= 2) {
         int64_t v = 0;
-        Value tv = vm.co->stack[args_base + 1];
+        Value tv = vm.co->vs.slots[args_base + 1];
         if (v_is_int(tv))
             v = v_int(tv);
         if (v > 0)
@@ -104,7 +104,7 @@ static Value nf_defer(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Coroutine *co = vm.co;
     if (!co)
         pyl_error(vm, EXC_RUNTIME, "fiber.defer: no current fiber");
-    Value cb = vm.co->stack[args_base];
+    Value cb = vm.co->vs.slots[args_base];
     if (!co->fiber_cleanup) {
         List *l = pyl_new_list(vm);
         co->fiber_cleanup = l;
@@ -144,8 +144,10 @@ static Value nf_local_set(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Dict *d = ensure_fiber_locals(vm);
     if (!d)
         pyl_error(vm, EXC_RUNTIME, "fiber.local_set: no current fiber");
-    Root<Value> rk(RootLocalTag{}, vm, vm.co->stack[args_base]);
-    Root<Value> rv(RootLocalTag{}, vm, vm.co->stack[args_base + 1]);
+    Value kv = vm.co->vs.slots[args_base];
+    Value vv = vm.co->vs.slots[args_base + 1];
+    Root<Value> rk(vm, kv);
+    Root<Value> rv(vm, vv);
     Root<Dict> rd(vm, d);
     dict_set(vm, rd.handle(), rk.get(), rv.get());
     return VAL_NONE;
@@ -157,13 +159,14 @@ static Value nf_local_get(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Coroutine *co = vm.co;
     Dict *d = co ? co->fiber_locals : nullptr;
     if (!d)
-        return nargs >= 2 ? vm.co->stack[args_base + 1] : VAL_NONE;
-    Root<Value> rk(RootLocalTag{}, vm, vm.co->stack[args_base]);
+        return nargs >= 2 ? vm.co->vs.slots[args_base + 1] : VAL_NONE;
+    Value kv = vm.co->vs.slots[args_base];
+    Root<Value> rk(vm, kv);
     Root<Dict> rd(vm, d);
     Value out = VAL_NONE;
     if (dict_get(vm, rd.handle(), rk.get(), &out))
         return out;
-    return nargs >= 2 ? vm.co->stack[args_base + 1] : VAL_NONE;
+    return nargs >= 2 ? vm.co->vs.slots[args_base + 1] : VAL_NONE;
 }
 
 static Value nf_local_delete(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -173,7 +176,8 @@ static Value nf_local_delete(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
     Dict *d = co ? co->fiber_locals : nullptr;
     if (!d)
         return VAL_FALSE;
-    Root<Value> rk(RootLocalTag{}, vm, vm.co->stack[args_base]);
+    Value kv = vm.co->vs.slots[args_base];
+    Root<Value> rk(vm, kv);
     Root<Dict> rd(vm, d);
     bool removed = dict_del(vm, rd.handle(), rk.get());
     if (vm.co && vm.co->fiber_locals != d) {
@@ -247,7 +251,7 @@ static void green_context_set_current(VM &vm, Value ctx) {
 }
 
 static Coroutine *as_coro_arg(VM &vm, uint32_t slot, const char *who) {
-    Value v = vm.co->stack[slot];
+    Value v = vm.co->vs.slots[slot];
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_COROUTINE))
         pyl_error(vm, EXC_TYPE, "%s: expected GreenThread/Fiber", who);
     return (Coroutine *)v_ptr(v);
@@ -289,8 +293,8 @@ static Value nf_sched_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         pyl_error(vm, EXC_TYPE, "_sched_add(fiber[, ticks])");
     Coroutine *co = as_coro_arg(vm, args_base, "_sched_add");
     int64_t ticks = 1000;
-    if (nargs >= 2 && v_is_int(vm.co->stack[args_base + 1]))
-        ticks = v_int(vm.co->stack[args_base + 1]);
+    if (nargs >= 2 && v_is_int(vm.co->vs.slots[args_base + 1]))
+        ticks = v_int(vm.co->vs.slots[args_base + 1]);
     if (ticks <= 0)
         ticks = 1000;
     co->green_mode = 1;
@@ -304,7 +308,7 @@ static Value nf_sched_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     co->green_error = VAL_NONE;
     Value ctx = VAL_NONE;
     if (nargs >= 3)
-        ctx = vm.co->stack[args_base + 2];
+        ctx = vm.co->vs.slots[args_base + 2];
     if (!v_is_ptr(ctx))
         ctx = green_context_capture(vm);
     co->green_context = ctx;
@@ -452,8 +456,8 @@ static Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     Coroutine *cur = vm.co;
     if (!cur || cur == &vm.main_co || !cur->green_mode || !cur->prev)
         pyl_error(vm, EXC_RUNTIME, "_sched_wait outside GreenThread");
-    int64_t mode = v_is_int(vm.co->stack[args_base]) ? v_int(vm.co->stack[args_base]) : 0;
-    Value tv = vm.co->stack[args_base + 1];
+    int64_t mode = v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 0;
+    Value tv = vm.co->vs.slots[args_base + 1];
     std::vector<Coroutine *> targets;
     if (mode == 1 || mode == 2) {
         if (!(v_is_ptr(tv) && v_ptr(tv)->tt == T_LIST))
@@ -521,7 +525,7 @@ static Value nf_sched_sleep(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     Coroutine *cur = vm.co;
     if (!cur || cur == &vm.main_co || !cur->green_mode || !cur->prev)
         pyl_error(vm, EXC_RUNTIME, "_sched_sleep outside GreenThread");
-    Value v = vm.co->stack[args_base];
+    Value v = vm.co->vs.slots[args_base];
     double secs = v_is_double(v) ? v_dbl(v) : (v_is_int(v) ? (double)v_int(v) : -1.0);
     if (!(secs >= 0.0))
         pyl_error(vm, EXC_TYPE, "_sched_sleep(seconds): invalid duration");

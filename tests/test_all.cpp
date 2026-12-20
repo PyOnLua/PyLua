@@ -1793,12 +1793,12 @@ static void test_keep_table() {
     VM& evm = eng.raw();
     eng.def_native("kt_win_iter", [](VM& vm, uint32_t ab, int nargs, Handle<Dict>) -> Value {
       (void)nargs;
-      Value gen = vm.co->stack[ab], storm = vm.co->stack[ab + 1];
+      Value gen = vm.co->vs.slots[ab], storm = vm.co->vs.slots[ab + 1];
       return kt_win_iter(vm, gen, storm);
     });
     eng.def_native("kt_win_adopt", [](VM& vm, uint32_t ab, int nargs, Handle<Dict>) -> Value {
       (void)nargs;
-      Value mk = vm.co->stack[ab], storm = vm.co->stack[ab + 1];
+      Value mk = vm.co->vs.slots[ab], storm = vm.co->vs.slots[ab + 1];
       return kt_win_adopt(vm, mk, storm);
     });
     eng.def_native("kt_win_release", [](VM& vm, uint32_t ab, int nargs, Handle<Dict>) -> Value {
@@ -1896,7 +1896,7 @@ static Value gp_basic(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
 // 窗口内调一次脚本回调。返回：回调返回值 × 1000 + 窗口结束后的计数
 static Value gp_window(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   (void)nargs;
-  Value fn = vm.co->stack[ab];  // 实参在开窗口之前取（pyl_call 可搬栈，每次经下标读）
+  Value fn = vm.co->vs.slots[ab];  // 实参在开窗口之前取（pyl_call 可搬栈，每次经下标读）
   Value r = VAL_NONE;
   {
     GcPause p(vm);
@@ -1909,7 +1909,7 @@ static Value gp_window(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
 // 窗口内让脚本改计数（两次 gc.disable() 不配对）：窗口结束后恢复成构造时的值
 static Value gp_toggle(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   (void)nargs;
-  Value fn = vm.co->stack[ab];
+  Value fn = vm.co->vs.slots[ab];
   int before = vm.gc.user_pause;
   {
     GcPause p(vm);
@@ -1920,14 +1920,14 @@ static Value gp_toggle(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
 // 错误穿过守卫：窗口内调一个会抛的脚本函数，异常展开后计数仍恢复
 static Value gp_raise(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   (void)nargs;
-  Value fn = vm.co->stack[ab];
+  Value fn = vm.co->vs.slots[ab];
   GcPause p(vm);
   return pyl_call(vm, fn, nullptr, 0);
 }
 // 带实参的窗口（叠多层用）
 static Value gp_win(VM& vm, uint32_t ab, int nargs, Handle<Dict>) {
   (void)nargs;
-  Value fn = vm.co->stack[ab], k = vm.co->stack[ab + 1];
+  Value fn = vm.co->vs.slots[ab], k = vm.co->vs.slots[ab + 1];
   GcPause p(vm);
   return pyl_call(vm, fn, &k, 1);
 }
@@ -2081,7 +2081,7 @@ static void test_parked_return() {
   eng.def_native("pr_call", [](VM& vm, uint32_t ab, int nargs, Handle<Dict>) -> Value {
     (void)nargs;
     // 两个实参的 native：自己的区占 [0, 4)，栈顶 = 4；它在 native 层调脚本函数，返回值暂居 [4]
-    Value r = pyl_call(vm, vm.co->stack[ab], nullptr, 0);
+    Value r = pyl_call(vm, vm.co->vs.slots[ab], nullptr, 0);
     return pyl_int(vm, v_is_ptr(r) ? 1 : 0);
   });
   eng.def_native("pr_gc", [](VM& vm, uint32_t ab, int nargs, Handle<Dict>) -> Value {
@@ -2100,10 +2100,10 @@ static void test_parked_return() {
   CHECK(v_as_int64(evm, out, &got) && got == 1);  // 脚本函数确实返回了一个对象
   // 宿主层：栈顶回到 0；清水位以下不许留残值——刚才暂居返回值的是 [4]（第一个 native 自己的区
   // 占 [0, 4)，它在 native 层调的脚本函数把返回值暂居在栈顶之外的那一格）
-  CHECK(evm.main_co.stack_top == 0);
+  CHECK(evm.main_co.vs.top == 0);
   bool clean = true;
   for (uint32_t i = 0; i < 64; i++)
-    if (evm.main_co.stack[i] != VAL_NONE) clean = false;
+    if (evm.main_co.vs.slots[i] != VAL_NONE) clean = false;
   CHECK(clean);
   CHECK(pyl_pcall(evm, f2, a2, 2, &out) == 0);
   mark("[park] done\n");
@@ -2805,7 +2805,7 @@ static void test_dict_reserve() {
   VM* vm = vm_create();
   VM& m = *vm;
   Dict* d = pyl_new_dict(m);
-  m.main_co.stack[0] = v_ptrv(d);
+  m.main_co.vs.slots[0] = v_ptrv(d);
   stack_raise_top(&m.main_co, 1, 1);
   dict_reserve(m, ::pyl::root_arg(m, d), 20);
   CHECK(d->ecap >= 20);
@@ -2820,7 +2820,7 @@ static void test_dict_reserve() {
   CHECK(d->ecap == e0);
   // set 内层 dict 同样预留
   Set* s = pyl_new_set(m, false);
-  m.main_co.stack[1] = v_ptrv(s);
+  m.main_co.vs.slots[1] = v_ptrv(s);
   stack_raise_top(&m.main_co, 2, 2);
   dict_reserve(m, ::pyl::root_arg(m, s->items), 20);
   CHECK(s->items->ecap >= 20);
@@ -2883,18 +2883,18 @@ static void test_payload_accounting() {
   gc_full(m);
   size_t base = m.gc.payload_bytes;
   Dict* d = pyl_new_dict(m);
-  m.main_co.stack[0] = v_ptrv(d);
+  m.main_co.vs.slots[0] = v_ptrv(d);
   stack_raise_top(&m.main_co, 1, 1);
   dict_reserve(m, ::pyl::root_arg(m, d), 64);
   CHECK(m.gc.payload_bytes >= base + 64 * sizeof(Entry) + 128 * sizeof(uint32_t));
   dict_clear(m, ::pyl::root_arg(m, d));  // 释放后扣减
   CHECK(m.gc.payload_bytes <= base);
   List* l = pyl_new_list(m);
-  m.main_co.stack[0] = v_ptrv(l);
+  m.main_co.vs.slots[0] = v_ptrv(l);
   for (int i = 0; i < 128; i++) list_push(m, l, pyl_int(m, i));
   CHECK(m.gc.payload_bytes >= base + 128 * sizeof(Value));
   ByteArray* ba = pyl_new_bytearray(m, nullptr, 0);
-  m.main_co.stack[1] = v_ptrv(ba);
+  m.main_co.vs.slots[1] = v_ptrv(ba);
   stack_raise_top(&m.main_co, 2, 2);
   bytearray_reserve(m, ba, 4096);
   CHECK(m.gc.payload_bytes >= base + 4096);
@@ -2913,7 +2913,7 @@ static void test_dict_fast_path() {
   VM* vm = vm_create();
   VM& m = *vm;
   Dict* d = pyl_new_dict(m);
-  m.main_co.stack[0] = v_ptrv(d);
+  m.main_co.vs.slots[0] = v_ptrv(d);
   stack_raise_top(&m.main_co, 1, 1);
   Value out;
   for (int i = 0; i < 1000; i++) dict_set(m, ::pyl::root_arg(m, d), pyl_int(m, i), pyl_int(m, i * 2));
@@ -2946,7 +2946,7 @@ static void test_dict_fast_path() {
   CHECK(!dict_get(m, ::pyl::root_arg(m, d), pyl_int(m, 7777), &out));
   // set：内层 dict 同样走快路径
   Set* st = pyl_new_set(m, false);
-  m.main_co.stack[1] = v_ptrv(st);
+  m.main_co.vs.slots[1] = v_ptrv(st);
   stack_raise_top(&m.main_co, 2, 2);
   for (int i = 0; i < 500; i++) set_add(m, ::pyl::root_arg(m, st), pyl_int(m, i));
   CHECK(st->items->generic == 0);
@@ -2988,7 +2988,7 @@ static void test_pool_payload() {
   if (o0 == 0) CHECK(m.gc.pool[3].slabs == nullptr);
   // 容器 payload 走池：dict_reserve(8) 的 entries=128B → class7
   Dict* d = pyl_new_dict(m);
-  m.main_co.stack[0] = v_ptrv(d);
+  m.main_co.vs.slots[0] = v_ptrv(d);
   stack_raise_top(&m.main_co, 1, 1);
   uint32_t e0 = m.gc.pool[7].outstanding;
   dict_reserve(m, ::pyl::root_arg(m, d), 8);
@@ -3019,7 +3019,7 @@ static void test_epoch_attr_cache() {
   Value first = type_find_attr(m, m.object_type, name);
   for (int r = 0; r < 3; r++) {
     List* l = pyl_new_list(m);
-    m.main_co.stack[0] = v_ptrv(l);
+    m.main_co.vs.slots[0] = v_ptrv(l);
     stack_raise_top(&m.main_co, 1, 1);
     for (int i = 0; i < 2000; i++) list_push(m, l, v_ptrv(bi_from_i64(m, i + 1)));
     gc_minor(m);  // 有搬迁的 minor
@@ -3088,16 +3088,16 @@ static void test_inline_payload_relocation() {
   VM* vmp = vm_create();
   VM& vm = *vmp;
   Dict* d = pyl_new_dict(vm);
-  vm.main_co.stack[0] = v_ptrv(d);
+  vm.main_co.vs.slots[0] = v_ptrv(d);
   stack_raise_top(&vm.main_co, 1, 1);
   Value k = v_ptrv(pyl_str_c(vm, "inline_key"));
   Value v = pyl_int(vm, 99);
   dict_set(vm, ::pyl::root_arg(vm, d), k, v);
-  d = (Dict*)v_ptr(vm.main_co.stack[0]);
+  d = (Dict*)v_ptr(vm.main_co.vs.slots[0]);
   CHECK(d->entries == d->inline_entries);
   CHECK(d->index == d->inline_index);
   gc_minor(vm);
-  d = (Dict*)v_ptr(vm.main_co.stack[0]);
+  d = (Dict*)v_ptr(vm.main_co.vs.slots[0]);
   CHECK(d->entries == d->inline_entries);
   CHECK(d->index == d->inline_index);
   Value got = VAL_NONE;
@@ -3108,19 +3108,19 @@ static void test_inline_payload_relocation() {
     snprintf(kb, sizeof(kb), "k%d", i);
     dict_set(vm, ::pyl::root_arg(vm, d), v_ptrv(pyl_str_c(vm, kb)), pyl_int(vm, i));
   }
-  d = (Dict*)v_ptr(vm.main_co.stack[0]);
+  d = (Dict*)v_ptr(vm.main_co.vs.slots[0]);
   CHECK(d->entries != d->inline_entries && d->index != d->inline_index);
   CHECK(dict_get(vm, ::pyl::root_arg(vm, d), k, &got) && got == v);
 
   ByteArray* b = pyl_new_bytearray(vm, "hello", 5);
-  vm.main_co.stack[1] = v_ptrv(b);
+  vm.main_co.vs.slots[1] = v_ptrv(b);
   stack_raise_top(&vm.main_co, 2, 2);
   CHECK(b->data == b->inline_data);
   MemView* m = pyl_new_memview(vm, v_ptrv(b));
   CHECK(b->data != b->inline_data);  // 导出前已外置
   CHECK(!m->released && m->len == 5 && memcmp(m->data, "hello", 5) == 0);
   gc_minor(vm);
-  b = (ByteArray*)v_ptr(vm.main_co.stack[1]);
+  b = (ByteArray*)v_ptr(vm.main_co.vs.slots[1]);
   CHECK(b->data != b->inline_data && b->size == 5 && memcmp(b->data, "hello", 5) == 0);
   vm_destroy(vmp);
   mark("[inlinepay] done\n");
@@ -3241,13 +3241,13 @@ static void test_gc_uid_table() {
     uint64_t uid0 = 0;
     for (int i = 0; i < 600; i++) {
       List* l = pyl_new_list(vm);  // young 出生
-      vm.main_co.stack[0] = v_ptrv(l);
+      vm.main_co.vs.slots[0] = v_ptrv(l);
       stack_raise_top(&vm.main_co, 1, 1);
       uint64_t uid = gc_obj_uid(vm, (GCObject*)l);
       CHECK(uid != 0);
       if (i == 0) uid0 = uid;
       gc_minor(vm);  // 搬迁：旧槽墓碑 + 新址插入
-      l = (List*)v_ptr(vm.main_co.stack[0]);
+      l = (List*)v_ptr(vm.main_co.vs.slots[0]);
       CHECK(gc_obj_uid(vm, (GCObject*)l) == uid);  // uid 跨搬迁稳定
     }
     CHECK(uid0 != 0);
@@ -3266,7 +3266,7 @@ static void test_gc_ic_epoch_sweep() {
   VM* vmp = vm_create();
   VM& vm = *vmp;
   List* l = pyl_new_list(vm);
-  vm.main_co.stack[0] = v_ptrv(l);
+  vm.main_co.vs.slots[0] = v_ptrv(l);
   stack_raise_top(&vm.main_co, 1, 1);
   ICSlot young_key{};
   young_key.valid = vm.ic_epoch;
@@ -4218,7 +4218,7 @@ static void test_type_namespace_purify() {
   VM* vmp = vm_create();
   VM& vm = *vmp;
   Dict* env = pyl_new_dict(vm);
-  vm.main_co.stack[0] = v_ptrv(env);
+  vm.main_co.vs.slots[0] = v_ptrv(env);
   stack_raise_top(&vm.main_co, 1, 1);
   const char* src =
       "o = object()\n"
@@ -4226,7 +4226,7 @@ static void test_type_namespace_purify() {
       "assert X.a == 2 and X.b == 3\n"
       "assert all(isinstance(k, str) for k in X.__dict__)\n";
   CHECK(pyl_run_source_env(vm, src, (uint32_t)strlen(src), "<typepur>", ::pyl::root_arg<Dict>(vm, env)) == 0);
-  Dict* e = (Dict*)v_ptr(vm.main_co.stack[0]);
+  Dict* e = (Dict*)v_ptr(vm.main_co.vs.slots[0]);
   Value xv;
   CHECK(dict_get_str(vm, ::pyl::root_arg(vm, e), pyl_str_c(vm, "X"), &xv));
   CHECK(v_is_ptr(xv) && v_ptr(xv)->tt == T_TYPE);
@@ -4237,7 +4237,7 @@ static void test_type_namespace_purify() {
   // GC 压力后属性仍在（dict 是类型 payload，随 major 全量标记）
   for (int i = 0; i < 200; i++) gc_minor(vm);
   gc_full(vm);
-  e = (Dict*)v_ptr(vm.main_co.stack[0]);
+  e = (Dict*)v_ptr(vm.main_co.vs.slots[0]);
   CHECK(dict_get_str(vm, ::pyl::root_arg(vm, e), pyl_str_c(vm, "X"), &xv));
   t = (Type*)v_ptr(xv);
   Value av;
@@ -4806,7 +4806,7 @@ static void test_audit16_high() {
     pylua::Engine eng;
     eng.def_native("clear_defaults16", [](VM& vm, uint32_t ab, int nargs, Handle<Dict>) -> Value {
       if (nargs >= 1) {
-        Value v = vm.co->stack[ab];
+        Value v = vm.co->vs.slots[ab];
         if (v_is_ptr(v) && v_ptr(v)->tt == T_FUNCTION)
           reinterpret_cast<Function*>(v_ptr(v))->defaults = nullptr;
       }
@@ -5659,11 +5659,11 @@ static void test_gc_uid_peek() {
   VM& vm = *vmp;
   uint32_t n0 = vm.gc.uids_n;
   List* a = pyl_new_list(vm);
-  vm.main_co.stack[0] = v_ptrv(a);
+  vm.main_co.vs.slots[0] = v_ptrv(a);
   stack_raise_top(&vm.main_co, 1, 1);
   uint64_t u = gc_obj_uid(vm, (GCObject*)a);
   CHECK(u != 0);
-  a = (List*)v_ptr(vm.main_co.stack[0]);
+  a = (List*)v_ptr(vm.main_co.vs.slots[0]);
   CHECK(gc_obj_uid_peek(vm, (GCObject*)a) == u);  // 已登记：同 uid
   List* b = pyl_new_list(vm);
   CHECK(gc_obj_uid_peek(vm, (GCObject*)b) == 0);  // 未登记：0 且不建项
@@ -7201,8 +7201,8 @@ static void test_allocator_backend() {
   if (vm) {
     // Windows/POSIX 的初栈走 VirtualAlloc/mmap（stack_os=1），不属于 mimalloc heap；
     // 回退分配路径（stack_os=0）才应落在 mimalloc。
-    CHECK(vm->main_co.stack != nullptr &&
-          (vm->main_co.stack_os || mi_is_in_heap_region(vm->main_co.stack)));
+    CHECK(vm->main_co.vs.slots != nullptr &&
+          (vm->main_co.vs.os_reserved || mi_is_in_heap_region(vm->main_co.vs.slots)));
     vm_destroy(vm);
   }
 

@@ -692,7 +692,7 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     // 实参 ARG(0) 在协程栈上本就是根
     Coroutine *volatile dp_co = vm.co;
     CallInfo *volatile dp_ci = vm.co->ci;
-    uint32_t volatile dp_top = vm.co->stack_top;
+    uint32_t volatile dp_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
     uint32_t volatile addr_root_n0 = vm.addr_root_n;
@@ -822,7 +822,7 @@ static Value js_loads(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     }
     Coroutine *volatile ld_co = vm.co;
     CallInfo *volatile ld_ci = vm.co->ci;
-    uint32_t volatile ld_top = vm.co->stack_top;
+    uint32_t volatile ld_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
     uint32_t volatile addr_root_n0 = vm.addr_root_n;

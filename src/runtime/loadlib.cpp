@@ -49,7 +49,7 @@ Value ext_trampoline(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     // P0：插件回调桥入口深度守卫（在保存/改写 ext_* 帧上下文之前检查；异常时无半改状态）。
     CallDepthGuard call_depth_guard(vm, "ext_trampoline");
     ReentryGuard reentry_guard(vm, "ext_trampoline");
-    Native *n = (Native *)v_ptr(vm.co->stack[args_base - 1]); // 被调槽（调用约定）
+    Native *n = (Native *)v_ptr(vm.co->vs.slots[args_base - 1]); // 被调槽（调用约定）
     ExtFn *e = (ExtFn *)n->user;
     uint32_t volatile save_base = vm.ext_args_base;
     int32_t volatile save_n = vm.ext_nargs;
@@ -64,7 +64,7 @@ Value ext_trampoline(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         vm.ext_self = (PluginObj *)v_ptr(n->owner);
     Coroutine *volatile co0 = vm.co;
     CallInfo *volatile ci0 = vm.co->ci;
-    uint32_t volatile top0 = vm.co->stack_top;
+    uint32_t volatile top0 = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile save_abi_floor = vm.abi_temp_floor;
     uint32_t abi_base = abi_frame_mark(vm);
@@ -245,7 +245,7 @@ struct AbiSlotGuard {
     uint32_t top0, roots0, pause0, localpin0, mon_cb0;
     bool active = true;
     explicit AbiSlotGuard(VM &v)
-        : vm(v), co0(v.co), ci0(v.co->ci), top0(v.co->stack_top), roots0(v.co->roots_n), pause0(v.pause_n),
+        : vm(v), co0(v.co), ci0(v.co->ci), top0(v.co->vs.top), roots0(v.co->roots_n), pause0(v.pause_n),
           localpin0(v.addr_root_n), mon_cb0(v.mon ? v.mon->in_cb_mask : 0) {}
     ~AbiSlotGuard() = default;
     AbiSlotGuard(const AbiSlotGuard &) = delete;
@@ -265,7 +265,7 @@ static pyl_value x_arg(pyl_vm *v, int i) {
     VM &vm = as_vm(v);
     if (i < 0 || (uint32_t)i >= (uint32_t)vm.ext_nargs)
         return PYL_UNDEF;
-    return hret(vm, vm.co->stack[vm.ext_args_base + (uint32_t)i]);
+    return hret(vm, vm.co->vs.slots[vm.ext_args_base + (uint32_t)i]);
 }
 static int x_nargs(pyl_vm *v) { return as_vm(v).ext_nargs; }
 static pyl_value x_kwarg(pyl_vm *v, const char *name) {
@@ -954,7 +954,7 @@ static pyl_value x_pcall_kw(pyl_vm *v, pyl_value fn, const pyl_value *args, int 
 
         Coroutine *volatile co0 = vm.co;
         CallInfo *volatile ci0 = vm.co->ci;
-        uint32_t volatile top0 = vm.co->stack_top;
+        uint32_t volatile top0 = vm.co->vs.top;
         uint32_t volatile entry_roots_n = vm.co->roots_n;
         uint32_t volatile pause_d0 = vm.pause_n;
         uint32_t volatile addr_root_n0 = vm.addr_root_n;
@@ -1676,7 +1676,7 @@ Value pyl_ext_plugin_call(VM &vm, PluginObj *po, uint32_t args_base, int nargs, 
     vm.ext_self = po;
     Coroutine *volatile co0 = vm.co;
     CallInfo *volatile ci0 = vm.co->ci;
-    uint32_t volatile top0 = vm.co->stack_top;
+    uint32_t volatile top0 = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile save_abi_floor = vm.abi_temp_floor;
     uint32_t abi_base = abi_frame_mark(vm);
@@ -1910,11 +1910,11 @@ const pyl_ApiV1 pyl_ext_api_v1 = {
 // f = loadlib("x.pil", "pyl_module_x") → 可调用（调用执行入口）loadlib("x.pil", "*")                → 仅加载链接，返回
 // True（Lua 语义）
 static Value n_loadlib(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
-    if (nargs != 2 || !(v_is_ptr(vm.co->stack[args_base]) && v_ptr(vm.co->stack[args_base])->tt == T_STR) ||
-        !(v_is_ptr(vm.co->stack[args_base + 1]) && v_ptr(vm.co->stack[args_base + 1])->tt == T_STR))
+    if (nargs != 2 || !(v_is_ptr(vm.co->vs.slots[args_base]) && v_ptr(vm.co->vs.slots[args_base])->tt == T_STR) ||
+        !(v_is_ptr(vm.co->vs.slots[args_base + 1]) && v_ptr(vm.co->vs.slots[args_base + 1])->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "loadlib expects (path: str, symbol: str)");
-    Str *path = (Str *)v_ptr(vm.co->stack[args_base]);
-    Str *sym = (Str *)v_ptr(vm.co->stack[args_base + 1]);
+    Str *path = (Str *)v_ptr(vm.co->vs.slots[args_base]);
+    Str *sym = (Str *)v_ptr(vm.co->vs.slots[args_base + 1]);
     char errbuf[256];
     void *lib = pyl_dylib_open(path->data, errbuf, (int)sizeof errbuf);
     if (!lib)

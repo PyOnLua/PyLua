@@ -238,7 +238,7 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
     vm.gc.move_freeze++;
     Coroutine *volatile entry_co = vm.co;
     CallInfo *volatile entry_ci = vm.co->ci;
-    uint32_t volatile entry_top = vm.co->stack_top;
+    uint32_t volatile entry_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     Value pending_exc = VAL_NONE;
     uint32_t volatile pause_d0 = vm.pause_n;
@@ -548,7 +548,7 @@ static Value m_dv_isdisjoint(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
     RootScope::Slot sv = scope.slot(v_ptrv(s));
     bool dis = true;
     // 迭代器+当前元素双根（原 it / elem 两槽）：iternext 可分配（实例 __iter__/__next__）
-    IterGuard ig(vm, vm.co->stack[args_base + 1]); // 参数（ARG(0)=self）
+    IterGuard ig(vm, vm.co->vs.slots[args_base + 1]); // 参数（ARG(0)=self）
     Value elem;
     while (true) {
         if (!ig.next(&elem))

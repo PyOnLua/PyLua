@@ -660,10 +660,10 @@ template <typename... Args> struct HostCallArgs {
     HostCallArgs &operator=(const HostCallArgs &) = delete;
 
     template <size_t I> void conv(Value v) { std::get<I>(tup).convert(vm, roots, v); }
-    // 顺序展开（逗号折叠保证从左到右）。每次转换现读 vm.co->stack：前一个实参的 __index__/
+    // 顺序展开（逗号折叠保证从左到右）。每次转换现读 vm.co->vs.slots：前一个实参的 __index__/
     // __str__ 等用户钩子可触发搬迁 GC（栈槽就地更新），提前拷进局部 av[] 的后续实参即成悬垂。
     template <size_t Off, size_t... I> void conv_all(uint32_t ab, std::index_sequence<I...>) {
-        (conv<I>(vm.co->stack[ab + Off + I]), ...);
+        (conv<I>(vm.co->vs.slots[ab + Off + I]), ...);
     }
     // 全部转换完成后刷新一次：转换期间 GC 搬迁过的 Value 实参恢复为最新地址
     template <size_t... I> void refresh_all(std::index_sequence<I...>) {
@@ -754,7 +754,7 @@ template <typename F> static inline Value host_try_call(VM &vm, F &&fn) {
 
 // 成员函数：self=ARG0（宿主指针存 Instance::host，脚本不可写），实参 ARG1..N
 template <typename T> static T *self_ptr(VM &vm, uint32_t ab, Type *owner) {
-    Instance *in = host_self(vm, vm.co->stack[ab], owner, "native method");
+    Instance *in = host_self(vm, vm.co->vs.slots[ab], owner, "native method");
     void *h = inst_host(in);
     if (!h || inst_host_type(in) != owner)
         pyl_error(vm, EXC_TYPE, "missing or mismatched native object handle");
@@ -808,7 +808,7 @@ template <typename Sig> struct Thunk;
 
 template <typename Ret, typename... Args> struct Thunk<Ret(Args...)> {
     static Value call(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
-        Native *self = (Native *)v_ptr(vm.co->stack[ab - 1]);
+        Native *self = (Native *)v_ptr(vm.co->vs.slots[ab - 1]);
         check_host_args(vm, self, nargs, sizeof...(Args), kw);
         return host_try_call(vm, [&]() {
             return invoke_free<Ret, Args...>(vm, ab, (Ret (*)(Args...))self->user, std::index_sequence_for<Args...>{});
@@ -817,7 +817,7 @@ template <typename Ret, typename... Args> struct Thunk<Ret(Args...)> {
 };
 template <typename... Args> struct Thunk<void(Args...)> {
     static Value call(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
-        Native *self = (Native *)v_ptr(vm.co->stack[ab - 1]);
+        Native *self = (Native *)v_ptr(vm.co->vs.slots[ab - 1]);
         check_host_args(vm, self, nargs, sizeof...(Args), kw);
         return host_try_call(vm, [&]() {
             return invoke_free_void<Args...>(vm, ab, (void (*)(Args...))self->user, std::index_sequence_for<Args...>{});
@@ -829,7 +829,7 @@ template <typename... Args> struct Thunk<void(Args...)> {
 template <typename Ret, typename... Args> struct Thunk<std::function<Ret(Args...)>> {
     using Fn = std::function<Ret(Args...)>;
     static Value call(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
-        Native *self = (Native *)v_ptr(vm.co->stack[ab - 1]);
+        Native *self = (Native *)v_ptr(vm.co->vs.slots[ab - 1]);
         check_host_args(vm, self, nargs, sizeof...(Args), kw);
         Fn *f = (Fn *)self->user;
         return host_try_call(vm, [&]() { return call_impl(vm, ab, *f, std::index_sequence_for<Args...>{}); });
@@ -845,7 +845,7 @@ template <typename Ret, typename... Args> struct Thunk<std::function<Ret(Args...
 template <typename... Args> struct Thunk<std::function<void(Args...)>> {
     using Fn = std::function<void(Args...)>;
     static Value call(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
-        Native *self = (Native *)v_ptr(vm.co->stack[ab - 1]);
+        Native *self = (Native *)v_ptr(vm.co->vs.slots[ab - 1]);
         check_host_args(vm, self, nargs, sizeof...(Args), kw);
         Fn *f = (Fn *)self->user;
         return host_try_call(vm, [&]() { return call_impl(vm, ab, *f, std::index_sequence_for<Args...>{}); });
@@ -877,7 +877,7 @@ inline void free_ctor_box(void *p) { free(p); }
 // 成员函数桥
 template <typename T, typename Ret, typename... Args> struct MemberThunk {
     static Value call(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
-        Native *self = (Native *)v_ptr(vm.co->stack[ab - 1]);
+        Native *self = (Native *)v_ptr(vm.co->vs.slots[ab - 1]);
         check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw); // 鍚?self
         auto *mb = (MemberBox<Ret (T::*)(Args...)> *)self->user;
         T *ptr = self_ptr<T>(vm, ab, mb->owner);
@@ -888,7 +888,7 @@ template <typename T, typename Ret, typename... Args> struct MemberThunk {
 };
 template <typename T, typename... Args> struct MemberThunk<T, void, Args...> {
     static Value call(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
-        Native *self = (Native *)v_ptr(vm.co->stack[ab - 1]);
+        Native *self = (Native *)v_ptr(vm.co->vs.slots[ab - 1]);
         check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);
         auto *mb = (MemberBox<void (T::*)(Args...)> *)self->user;
         T *ptr = self_ptr<T>(vm, ab, mb->owner);
@@ -899,7 +899,7 @@ template <typename T, typename... Args> struct MemberThunk<T, void, Args...> {
 };
 template <typename T, typename Ret, typename... Args> struct MemberThunkC {
     static Value call(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
-        Native *self = (Native *)v_ptr(vm.co->stack[ab - 1]);
+        Native *self = (Native *)v_ptr(vm.co->vs.slots[ab - 1]);
         check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);
         auto *mb = (MemberBox<Ret (T::*)(Args...) const> *)self->user;
         T *ptr = self_ptr<T>(vm, ab, mb->owner);
@@ -910,7 +910,7 @@ template <typename T, typename Ret, typename... Args> struct MemberThunkC {
 };
 template <typename T, typename... Args> struct MemberThunkC<T, void, Args...> {
     static Value call(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
-        Native *self = (Native *)v_ptr(vm.co->stack[ab - 1]);
+        Native *self = (Native *)v_ptr(vm.co->vs.slots[ab - 1]);
         check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw);
         auto *mb = (MemberBox<void (T::*)(Args...) const> *)self->user;
         T *ptr = self_ptr<T>(vm, ab, mb->owner);
@@ -923,7 +923,7 @@ template <typename T, typename... Args> struct MemberThunkC<T, void, Args...> {
 // 字段 getter 桥
 template <typename T, typename F> struct FieldThunk {
     static Value call(VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) {
-        Native *self = (Native *)v_ptr(vm.co->stack[ab - 1]);
+        Native *self = (Native *)v_ptr(vm.co->vs.slots[ab - 1]);
         check_host_args(vm, self, nargs, 1, kw); // 浠?self
         auto *mb = (MemberBox<F T::*> *)self->user;
         F T::*field = mb->m;
@@ -1075,7 +1075,7 @@ class Engine {
         VM &vm = *vm_;
         Coroutine *volatile entry_co = vm.co;
         CallInfo *volatile entry_ci = vm.co->ci;
-        uint32_t volatile entry_top = vm.co->stack_top;
+        uint32_t volatile entry_top = vm.co->vs.top;
         uint32_t volatile entry_roots_n = vm.co->roots_n;
         uint32_t volatile pause_d0 = vm.pause_n;
         uint32_t volatile addr_root_n0 = vm.addr_root_n;
@@ -1128,7 +1128,7 @@ class Engine {
         VM &vm = *vm_;
         Coroutine *volatile entry_co = vm.co;
         CallInfo *volatile entry_ci = vm.co->ci;
-        uint32_t volatile entry_top = vm.co->stack_top;
+        uint32_t volatile entry_top = vm.co->vs.top;
         uint32_t volatile entry_roots_n = vm.co->roots_n;
         uint32_t pause_d0 = vm.pause_n;
         uint32_t volatile addr_root_n0 = vm.addr_root_n;
@@ -1190,7 +1190,7 @@ class Engine {
         VM &vm = *vm_;
         Coroutine *volatile entry_co = vm.co;
         CallInfo *volatile entry_ci = vm.co->ci;
-        uint32_t volatile entry_top = vm.co->stack_top;
+        uint32_t volatile entry_top = vm.co->vs.top;
         uint32_t volatile entry_roots_n = vm.co->roots_n;
         uint32_t volatile pause_d0 = vm.pause_n;
         uint32_t volatile addr_root_n0 = vm.addr_root_n;
@@ -1236,7 +1236,7 @@ class Engine {
         VM &vm = *vm_;
         Coroutine *volatile entry_co = vm.co;
         CallInfo *volatile entry_ci = vm.co->ci;
-        uint32_t volatile entry_top = vm.co->stack_top;
+        uint32_t volatile entry_top = vm.co->vs.top;
         uint32_t volatile entry_roots_n = vm.co->roots_n;
         uint32_t pause_d0 = vm.pause_n;
         uint32_t volatile addr_root_n0 = vm.addr_root_n;
@@ -1360,12 +1360,12 @@ class Engine {
 
         template <typename... Args> ClassBinder &ctor() {
             auto thunk = +[](VM &vm, uint32_t ab, int nargs, Handle<Dict> kw) -> Value {
-                Native *self = (Native *)v_ptr(vm.co->stack[ab - 1]);
+                Native *self = (Native *)v_ptr(vm.co->vs.slots[ab - 1]);
                 check_host_args(vm, self, nargs, sizeof...(Args) + 1, kw); // self + 构造实参
                 CtorBox *cb = (CtorBox *)self->user;
                 Engine *eng = cb->eng;
                 // self 先校验再构造：非本类实例直接 TypeError
-                Instance *in = host_self(vm, vm.co->stack[ab], cb->owner, "__init__");
+                Instance *in = host_self(vm, vm.co->vs.slots[ab], cb->owner, "__init__");
                 Type *ht0 = inst_host_type(in);
                 if (ht0 && ht0 != cb->owner)
                     pyl_error(vm, EXC_TYPE, "cannot re-initialize native object with different host type");
@@ -1565,7 +1565,7 @@ class Engine {
         uint32_t volatile pause_d0 = vm.pause_n;
         Coroutine *volatile entry_co = vm.co;
         CallInfo *volatile entry_ci = vm.co->ci;
-        uint32_t volatile entry_top = vm.co->stack_top;
+        uint32_t volatile entry_top = vm.co->vs.top;
         uint32_t volatile entry_roots_n = vm.co->roots_n; // 先取水位：不含下方 rpin
         uint32_t volatile addr_root_n0 = vm.addr_root_n;
         Root<Value> rpin(vm, r); // 转换期间钉住返回值 / 异常对象（__str__ 重入可触发 GC）

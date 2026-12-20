@@ -429,8 +429,8 @@ __attribute__((noinline)) static int vm_op_call_list(VM &vm, Instruction inst, I
     CallInfo *ci = vm.co->ci;
     Value *base = ci->base;
     Proto *proto = ci->proto;
-    uint32_t fi = (uint32_t)(base - vm.co->stack) + i_a(inst);
-    chk_def(vm, vm.co->stack[fi]);
+    uint32_t fi = (uint32_t)(base - vm.co->vs.slots) + i_a(inst);
+    chk_def(vm, vm.co->vs.slots[fi]);
     Value lv = base[i_b(inst)];
     if (!(v_is_ptr(lv) && v_ptr(lv)->tt == T_LIST))
         pyl_error(vm, EXC_TYPE, "*args argument must be a list");
@@ -441,7 +441,7 @@ __attribute__((noinline)) static int vm_op_call_list(VM &vm, Instruction inst, I
         if (mon_call_event(vm, proto, off0, base[i_a(inst)], arg0)) {
             ci = vm.co->ci;
             base = ci->base;
-            fi = (uint32_t)(base - vm.co->stack) + i_a(inst);
+            fi = (uint32_t)(base - vm.co->vs.slots) + i_a(inst);
         }
         la = (List *)v_ptr(base[i_b(inst)]);
     }
@@ -455,7 +455,7 @@ __attribute__((noinline)) static int vm_op_call_list(VM &vm, Instruction inst, I
     Handle<Dict> kw = kwr.handle();
     stack_grow(vm, vm.co, fi + la->size + 4);
     for (uint32_t i = 0; i < la->size; i++)
-        vm.co->stack[fi + 1 + i] = la->items[i];
+        vm.co->vs.slots[fi + 1 + i] = la->items[i];
     return precall(vm, fi, la->size, kw);
 }
 
@@ -538,7 +538,7 @@ vm_handle_exception_landing(VM &vm, CallInfo *entry_ci, Coroutine *entry_co, uin
                 if (vm.co->active_frames)
                     vm.co->active_frames--;
                 vm.co->ci->next = nullptr;
-                stack_shrink_top(vm.co, (uint32_t)(bad->func - vm.co->stack));
+                stack_shrink_top(vm.co, (uint32_t)(bad->func - vm.co->vs.slots));
                 ci_free(vm, bad);
             }
             entry_co->roots_n = roots_n0;
@@ -559,28 +559,28 @@ __attribute__((noinline)) static int vm_op_tailcall(VM &vm, Instruction inst, In
     Proto *proto = ci->proto;
     // 调试：TAILCALL 同样按 CALL 事件分发
     if (__builtin_expect(vm.mon_any != 0, 0)) {
-        uint32_t fi0 = (uint32_t)(base - vm.co->stack) + i_a(inst);
+        uint32_t fi0 = (uint32_t)(base - vm.co->vs.slots) + i_a(inst);
         uint32_t n0 = (uint32_t)i_b(inst) - 1;
         Value arg0 = vm.mon->missing;
         uint32_t start = 1;
-        if (i_k(inst) && vm.co->stack[fi0 + 1] == VAL_NOSELF)
+        if (i_k(inst) && vm.co->vs.slots[fi0 + 1] == VAL_NOSELF)
             start = 2;
         if (n0 >= start)
-            arg0 = vm.co->stack[fi0 + start];
+            arg0 = vm.co->vs.slots[fi0 + start];
         uint32_t off0 = (uint32_t)(pc - 1 - proto->code);
-        if (mon_call_event(vm, proto, off0, vm.co->stack[fi0], arg0)) {
+        if (mon_call_event(vm, proto, off0, vm.co->vs.slots[fi0], arg0)) {
             ci = vm.co->ci;
             base = ci->base;
             proto = ci->proto;
         }
     }
-    uint32_t fi = (uint32_t)(base - vm.co->stack) + i_a(inst);
+    uint32_t fi = (uint32_t)(base - vm.co->vs.slots) + i_a(inst);
     uint32_t nargs = (uint32_t)i_b(inst) - 1;
-    if (nargs > 0 && i_k(inst) && vm.co->stack[fi + 1] == VAL_NOSELF) {
-        memmove(vm.co->stack + fi + 1, vm.co->stack + fi + 2, (size_t)(nargs - 1) * sizeof(Value));
+    if (nargs > 0 && i_k(inst) && vm.co->vs.slots[fi + 1] == VAL_NOSELF) {
+        memmove(vm.co->vs.slots + fi + 1, vm.co->vs.slots + fi + 2, (size_t)(nargs - 1) * sizeof(Value));
         nargs -= 1;
     }
-    Value fv = vm.co->stack[fi];
+    Value fv = vm.co->vs.slots[fi];
     chk_def(vm, fv);
     Root<Dict> kwr(vm, VAL_NONE);
     if (i_c(inst) != 0 && base[i_c(inst) - 1] != VAL_NONE) {
@@ -595,11 +595,11 @@ __attribute__((noinline)) static int vm_op_tailcall(VM &vm, Instruction inst, In
         Bound *b = (Bound *)v_ptr(fv);
         stack_grow(vm, co, fi + nargs + 3 + 64);
         base = co->ci->base;
-        if (co->stack_top < fi + nargs + 3)
+        if (co->vs.top < fi + nargs + 3)
             stack_raise_top(co, fi + nargs + 3, fi + nargs + 2);
-        memmove(co->stack + fi + 2, co->stack + fi + 1, nargs * sizeof(Value));
-        co->stack[fi + 1] = b->self;
-        co->stack[fi] = b->func;
+        memmove(co->vs.slots + fi + 2, co->vs.slots + fi + 1, nargs * sizeof(Value));
+        co->vs.slots[fi + 1] = b->self;
+        co->vs.slots[fi] = b->func;
         fv = b->func;
         nargs += 1;
     }
@@ -620,8 +620,8 @@ __attribute__((noinline)) static int vm_op_tailcall(VM &vm, Instruction inst, In
             nr = ((Native *)fo)->fn(vm, fi + 1, (int)nargs, kw);
         }
         co->roots_n = roots0;
-        co->stack[fi] = nr;
-        if (co->stack_top > co->ci->frame_top)
+        co->vs.slots[fi] = nr;
+        if (co->vs.top > co->ci->frame_top)
             stack_shrink_top(co, co->ci->frame_top);
         gc_safepoint_blocked(vm);
         return 0;
@@ -643,16 +643,16 @@ __attribute__((noinline)) static int vm_op_tailcall(VM &vm, Instruction inst, In
                 memcpy(&ci->last_line, &dbg0, sizeof dbg0);
             }
             close_upvals_from(vm, base);
-            uint32_t base_off = (uint32_t)(base - co->stack);
+            uint32_t base_off = (uint32_t)(base - co->vs.slots);
             uint32_t caller_fi = base_off - 1;
-            Root<Value> saved_caller_fn(vm, co->stack[caller_fi]);
+            Root<Value> saved_caller_fn(vm, co->vs.slots[caller_fi]);
             {
                 uint32_t old_end = fi + 1 + nargs;
-                memmove(co->stack + caller_fi, co->stack + fi, (size_t)(1 + nargs) * sizeof(Value));
+                memmove(co->vs.slots + caller_fi, co->vs.slots + fi, (size_t)(1 + nargs) * sizeof(Value));
                 uint32_t new_end = caller_fi + 1 + nargs;
                 for (uint32_t i = base_off; i < old_end; i++)
                     if (i >= new_end)
-                        co->stack[i] = VAL_NONE;
+                        co->vs.slots[i] = VAL_NONE;
                 fi = caller_fi;
             }
             stack_grow(vm, co, fi + 1 + p->maxstack);
@@ -660,27 +660,27 @@ __attribute__((noinline)) static int vm_op_tailcall(VM &vm, Instruction inst, In
             Instruction *caller_saved_pc = ci->saved_pc;
             uint32_t caller_frame_top = ci->frame_top;
             ci->proto = p;
-            ci->base = co->stack + fi + 1;
+            ci->base = co->vs.slots + fi + 1;
             ci->saved_pc = p->code;
             ci->frame_top = fi + 1 + p->maxstack;
             {
                 uint32_t args_end = fi + 1 + nargs;
                 uint32_t shrink_to = args_end > ci->frame_top ? args_end : ci->frame_top;
-                if (shrink_to < co->stack_top)
+                if (shrink_to < co->vs.top)
                     stack_shrink_top(co, shrink_to);
             }
             stack_raise_top(co, ci->frame_top, fi + 1 + nargs);
             for (uint32_t i = fi + 1 + nargs; i < ci->frame_top; i++)
-                co->stack[i] = VAL_UNDEF;
+                co->vs.slots[i] = VAL_UNDEF;
             try {
                 bind_args(vm, fi, fn, nargs, kw);
             } catch (...) {
-                co->stack[caller_fi] = saved_caller_fn.get();
+                co->vs.slots[caller_fi] = saved_caller_fn.get();
                 ci->proto = caller_proto;
                 ci->saved_pc = caller_saved_pc;
                 ci->frame_top = caller_frame_top;
-                if (co->stack_top < caller_frame_top)
-                    stack_raise_top(co, caller_frame_top, co->stack_top);
+                if (co->vs.top < caller_frame_top)
+                    stack_raise_top(co, caller_frame_top, co->vs.top);
                 throw;
             }
             gc_safepoint_blocked(vm);
@@ -692,21 +692,21 @@ __attribute__((noinline)) static int vm_op_tailcall(VM &vm, Instruction inst, In
         if (fo->tt == T_FUNCTION && ((((Function *)fo)->p->flags) & PF_GENERATOR)) {
             List *la = pyl_new_list_tmp(vm);
             for (uint32_t i = 0; i < nargs; i++)
-                list_push(vm, la, co->stack[fi + 1 + i]);
+                list_push(vm, la, co->vs.slots[fi + 1 + i]);
             Coroutine *g = pyl_new_coroutine_tmp(vm, fv, ::pyl::root_arg<List>(vm, la));
             g->asyncgen = (((Function *)fo)->p->flags & PF_ASYNCGEN) ? 1 : 0;
             if (kw) {
                 stack_grow(vm, g, la->size + 3);
                 for (uint32_t i = 0; i <= la->size; i++)
-                    g->stack[i] = VAL_NONE;
-                g->stack[1 + la->size] = kw.value();
+                    g->vs.slots[i] = VAL_NONE;
+                g->vs.slots[1 + la->size] = kw.value();
                 stack_raise_top(g, 2 + la->size, 2 + la->size);
             }
             r = v_ptrv(g);
         } else {
-            r = pyl_call_kw(vm, fv, co->stack + fi + 1, nargs, kw);
+            r = pyl_call_kw(vm, fv, co->vs.slots + fi + 1, nargs, kw);
         }
-        co->stack[fi] = r;
+        co->vs.slots[fi] = r;
         gc_safepoint_blocked(vm);
         return 0;
     }
@@ -978,8 +978,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                         char tb2[192];
                         unsigned cnt = pyl_dbg_dead_n < 512 ? pyl_dbg_dead_n : 512;
                         Coroutine *c0 = vm.co;
-                        for (uint32_t si = 0; si < c0->stacksize; si++) {
-                            Value sv = c0->stack[si];
+                        for (uint32_t si = 0; si < c0->vs.size; si++) {
+                            Value sv = c0->vs.slots[si];
                             if (!v_is_ptr(sv))
                                 continue;
                             uintptr_t sp = (uintptr_t)v_ptr(sv);
@@ -988,8 +988,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                                     int tn2 = snprintf(tb2, sizeof(tb2),
                                                        "[vm] SENTINEL-HIT: dead-dict %p referenced by stack[%u]%s "
                                                        "top=%u (before op above)\n",
-                                                       (void *)sp, si, (si >= c0->stack_top) ? " (ABOVE TOP)" : "",
-                                                       c0->stack_top);
+                                                       (void *)sp, si, (si >= c0->vs.top) ? " (ABOVE TOP)" : "",
+                                                       c0->vs.top);
                                     if (tn2 > 0)
                                         _write(2, tb2, (unsigned)tn2);
                                     break;
@@ -2258,7 +2258,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                     for (uint32_t i = 0; i < child->nupvals; i++) {
                         UpvalDesc *d = &child->upvals[i];
                         if (d->instack)
-                            fn->upvals[i] = find_open_upval(vm, (uint32_t)(ci->base - vm.co->stack) + d->idx);
+                            fn->upvals[i] = find_open_upval(vm, (uint32_t)(ci->base - vm.co->vs.slots) + d->idx);
                         else
                             fn->upvals[i] = parent->upvals[d->idx];
                     }
@@ -2277,28 +2277,28 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                         pyl_error(vm, EXC_RUNTIME, "invalid bytecode: CALL with zero argument count");
                     // 调试：CALL 事件（在 IC/参数整理之前；回调可能搬栈，随后重算 fi）
                     if (__builtin_expect(vm.mon_any != 0, 0)) {
-                        uint32_t fi0 = (uint32_t)(base - vm.co->stack) + i_a(inst);
+                        uint32_t fi0 = (uint32_t)(base - vm.co->vs.slots) + i_a(inst);
                         uint32_t n0 = (uint32_t)i_b(inst) - 1;
                         Value arg0 = vm.mon->missing;
                         uint32_t start = 1;
-                        if (i_k(inst) && vm.co->stack[fi0 + 1] == VAL_NOSELF)
+                        if (i_k(inst) && vm.co->vs.slots[fi0 + 1] == VAL_NOSELF)
                             start = 2;
                         if (n0 >= start)
-                            arg0 = vm.co->stack[fi0 + start];
+                            arg0 = vm.co->vs.slots[fi0 + start];
                         uint32_t off0 = (uint32_t)(pc - 1 - proto->code);
-                        if (mon_call_event(vm, proto, off0, vm.co->stack[fi0], arg0)) {
+                        if (mon_call_event(vm, proto, off0, vm.co->vs.slots[fi0], arg0)) {
                             ci = vm.co->ci;
                             base = ci->base;
                             proto = ci->proto;
                         }
                     }
-                    uint32_t fi = (uint32_t)(base - vm.co->stack) + i_a(inst); // 相对→绝对
+                    uint32_t fi = (uint32_t)(base - vm.co->vs.slots) + i_a(inst); // 相对→绝对
                     uint32_t nargs = (uint32_t)i_b(inst) - 1;
-                    if (nargs > 0 && i_k(inst) && vm.co->stack[fi + 1] == VAL_NOSELF) {
-                        memmove(vm.co->stack + fi + 1, vm.co->stack + fi + 2, (size_t)(nargs - 1) * sizeof(Value));
+                    if (nargs > 0 && i_k(inst) && vm.co->vs.slots[fi + 1] == VAL_NOSELF) {
+                        memmove(vm.co->vs.slots + fi + 1, vm.co->vs.slots + fi + 2, (size_t)(nargs - 1) * sizeof(Value));
                         nargs -= 1;
                     }
-                    Value callee = vm.co->stack[fi];
+                    Value callee = vm.co->vs.slots[fi];
                     chk_def(vm, callee);
                     if (v_is_ptr(callee) && !mon_c_events_active(vm)) {
                         GCObject *co_ = v_ptr(callee);
@@ -2309,11 +2309,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                                 Coroutine *co = vm.co;
                                 if (!vm.mon_any && nargs == p->numparams && !p->is_vararg && !p->has_kwargs &&
                                     p->nkwonly == 0 && co->active_frames < PYL_MAX_FRAME_DEPTH &&
-                                    fi + 1 + p->maxstack <= co->stacksize && vm.free_cis != nullptr) {
+                                    fi + 1 + p->maxstack <= co->vs.size && vm.free_cis != nullptr) {
                                     CallInfo *nci = vm.free_cis;
                                     vm.free_cis = nci->next;
-                                    nci->func = co->stack + fi;
-                                    nci->base = co->stack + fi + 1;
+                                    nci->func = co->vs.slots + fi;
+                                    nci->base = co->vs.slots + fi + 1;
                                     nci->proto = p;
                                     nci->saved_pc = p->code;
                                     nci->next = nullptr;
@@ -2322,18 +2322,18 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                                     co->ci = nci;
                                     co->active_frames++;
                                     nci->frame_top = fi + 1 + p->maxstack;
-                                    nci->entry_top = co->stack_top;
+                                    nci->entry_top = co->vs.top;
                                     {
                                         uint64_t dbg0 = 0;
                                         memcpy(&nci->last_line, &dbg0, sizeof dbg0);
                                     }
                                     nci->init_self = VAL_NONE;
                                     for (uint32_t i = fi + 1 + nargs; i < nci->frame_top; i++)
-                                        co->stack[i] = VAL_UNDEF;
-                                    if (nci->frame_top > co->stack_top) {
-                                        co->stack_top = nci->frame_top;
-                                        if (nci->frame_top > co->dead_wm)
-                                            co->dead_wm = nci->frame_top;
+                                        co->vs.slots[i] = VAL_UNDEF;
+                                    if (nci->frame_top > co->vs.top) {
+                                        co->vs.top = nci->frame_top;
+                                        if (nci->frame_top > co->vs.dead_wm)
+                                            co->vs.dead_wm = nci->frame_top;
                                     }
                                     ci = nci;
                                     base = nci->base;
@@ -2350,13 +2350,13 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                             }
                         } else if (co_->tt == T_NATIVE) {
                             stack_grow(vm, vm.co, fi + nargs + 2 + 64);
-                            if (vm.co->stack_top < fi + nargs + 2)
+                            if (vm.co->vs.top < fi + nargs + 2)
                                 stack_raise_top(vm.co, fi + nargs + 2, fi + 1 + nargs);
                             uint32_t roots0 = vm.co->roots_n;
                             Value r = ((Native *)co_)->fn(vm, fi + 1, (int)nargs, Handle<Dict>());
                             vm.co->roots_n = roots0;
-                            vm.co->stack[fi] = r;
-                            if (vm.co->stack_top > vm.co->ci->frame_top)
+                            vm.co->vs.slots[fi] = r;
+                            if (vm.co->vs.top > vm.co->ci->frame_top)
                                 stack_shrink_top(vm.co, vm.co->ci->frame_top);
                             gc_safepoint_blocked(vm);
                             VM_BREAK();
@@ -2366,11 +2366,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                                 GCObject *f2 = v_ptr(b->func);
                                 if (f2->tt == T_FUNCTION && !(((Function *)f2)->p->flags & PF_GENERATOR)) {
                                     stack_grow(vm, vm.co, fi + nargs + 3 + 64);
-                                    if (vm.co->stack_top < fi + nargs + 3)
+                                    if (vm.co->vs.top < fi + nargs + 3)
                                         stack_raise_top(vm.co, fi + nargs + 3, fi + nargs + 2);
-                                    memmove(vm.co->stack + fi + 2, vm.co->stack + fi + 1, nargs * sizeof(Value));
-                                    vm.co->stack[fi + 1] = b->self;
-                                    vm.co->stack[fi] = b->func;
+                                    memmove(vm.co->vs.slots + fi + 2, vm.co->vs.slots + fi + 1, nargs * sizeof(Value));
+                                    vm.co->vs.slots[fi + 1] = b->self;
+                                    vm.co->vs.slots[fi] = b->func;
                                     if (push_pyframe(vm, fi, (Function *)f2, nargs + 1, Handle<Dict>()) ==
                                         PRE_PY_FRAME) {
                                         ci = vm.co->ci;
@@ -2383,16 +2383,16 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                                     VM_BREAK();
                                 } else if (f2->tt == T_NATIVE) {
                                     stack_grow(vm, vm.co, fi + nargs + 3 + 64);
-                                    if (vm.co->stack_top < fi + nargs + 3)
+                                    if (vm.co->vs.top < fi + nargs + 3)
                                         stack_raise_top(vm.co, fi + nargs + 3, fi + nargs + 2);
-                                    memmove(vm.co->stack + fi + 2, vm.co->stack + fi + 1, nargs * sizeof(Value));
-                                    vm.co->stack[fi + 1] = b->self;
-                                    vm.co->stack[fi] = b->func;
+                                    memmove(vm.co->vs.slots + fi + 2, vm.co->vs.slots + fi + 1, nargs * sizeof(Value));
+                                    vm.co->vs.slots[fi + 1] = b->self;
+                                    vm.co->vs.slots[fi] = b->func;
                                     uint32_t roots0 = vm.co->roots_n;
                                     Value r = ((Native *)f2)->fn(vm, fi + 1, (int)nargs + 1, Handle<Dict>());
                                     vm.co->roots_n = roots0;
-                                    vm.co->stack[fi] = r;
-                                    if (vm.co->stack_top > vm.co->ci->frame_top)
+                                    vm.co->vs.slots[fi] = r;
+                                    if (vm.co->vs.top > vm.co->ci->frame_top)
                                         stack_shrink_top(vm.co, vm.co->ci->frame_top);
                                     gc_safepoint_blocked(vm);
                                     VM_BREAK();
@@ -2409,7 +2409,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                         pc = proto->code;
                         continue;
                     }
-                    if (vm.co->stack_top > vm.co->ci->frame_top)
+                    if (vm.co->vs.top > vm.co->ci->frame_top)
                         stack_shrink_top(vm.co, vm.co->ci->frame_top);
                     gc_safepoint_blocked(vm);
                     VM_BREAK();
@@ -2423,7 +2423,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                         pc = proto->code;
                         VM_BREAK();
                     }
-                    if (vm.co->stack_top > vm.co->ci->frame_top)
+                    if (vm.co->vs.top > vm.co->ci->frame_top)
                         stack_shrink_top(vm.co, vm.co->ci->frame_top);
                     gc_safepoint_blocked(vm);
                     VM_BREAK();
@@ -2476,13 +2476,13 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                     // 先收缩清死区（result 已提入局部；func
                     // 槽在清区内），后写回返回值——若先写后清会把刚落位的返回值清成 None（pyl_call 读回 None）。
                     if (co->ci == &co->base_ci) {
-                        stack_shrink_top(co, (uint32_t)(done->func - co->stack));
+                        stack_shrink_top(co, (uint32_t)(done->func - co->vs.slots));
                     } else {
-                        uint32_t old_top = co->stack_top;
+                        uint32_t old_top = co->vs.top;
                         uint32_t new_top = done->entry_top;
-                        co->stack_top = new_top;
+                        co->vs.top = new_top;
                         uint32_t clear_end = old_top > new_top ? old_top : new_top;
-                        for (Value *s = done->base; s < co->stack + clear_end; s++)
+                        for (Value *s = done->base; s < co->vs.slots + clear_end; s++)
                             *s = VAL_NONE;
                     }
                     *done->func = out; // 写回 func 槽（归还节点前）

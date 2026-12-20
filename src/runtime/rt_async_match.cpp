@@ -38,23 +38,23 @@ static Value aio_socket(VM &vm, uint32_t, int, Handle<Dict>) { return pyl_int(vm
 static Value aio_listen(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     NARGC(nargs, 1);
     int64_t p;
-    if (!v_as_int64(vm, vm.co->stack[ab], &p))
+    if (!v_as_int64(vm, vm.co->vs.slots[ab], &p))
         pyl_error(vm, EXC_TYPE, "port must be int");
     return pyl_int(vm, pyl_aio_listen(vm, (int)p));
 }
 static Value aio_port(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     NARGC(nargs, 1);
     int64_t fd;
-    if (!v_as_int64(vm, vm.co->stack[ab], &fd))
+    if (!v_as_int64(vm, vm.co->vs.slots[ab], &fd))
         pyl_error(vm, EXC_TYPE, "fd must be int");
     return pyl_int(vm, pyl_aio_local_port(vm, (int)fd));
 }
 static Value aio_connect(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     NARGC(nargs, 3);
     int64_t fd, port;
-    if (!v_as_int64(vm, vm.co->stack[ab], &fd) || !v_as_int64(vm, vm.co->stack[ab + 2], &port))
+    if (!v_as_int64(vm, vm.co->vs.slots[ab], &fd) || !v_as_int64(vm, vm.co->vs.slots[ab + 2], &port))
         pyl_error(vm, EXC_TYPE, "connect expects (fd, str, port)");
-    Str *host = pyl_strvalue(vm, vm.co->stack[ab + 1]);
+    Str *host = pyl_strvalue(vm, vm.co->vs.slots[ab + 1]);
     int tok = pyl_aio_connect(vm, (int)fd, host->data, (int)port);
     if (tok < 0)
         pyl_error(vm, EXC_IO, "cannot start connect");
@@ -63,7 +63,7 @@ static Value aio_connect(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 static Value aio_recv(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     NARGC(nargs, 2);
     int64_t fd, n;
-    if (!v_as_int64(vm, vm.co->stack[ab], &fd) || !v_as_int64(vm, vm.co->stack[ab + 1], &n) || n < 1 ||
+    if (!v_as_int64(vm, vm.co->vs.slots[ab], &fd) || !v_as_int64(vm, vm.co->vs.slots[ab + 1], &n) || n < 1 ||
         n > 64 * 1024 * 1024)
         pyl_error(vm, EXC_TYPE, "recv expects (fd, size 1..64M)");
     int tok = pyl_aio_recv(vm, (int)fd, (int)n);
@@ -74,9 +74,9 @@ static Value aio_recv(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 static Value aio_send(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     NARGC(nargs, 2);
     int64_t fd;
-    if (!v_as_int64(vm, vm.co->stack[ab], &fd))
+    if (!v_as_int64(vm, vm.co->vs.slots[ab], &fd))
         pyl_error(vm, EXC_TYPE, "send expects (fd, str|bytes)");
-    Value dv = vm.co->stack[ab + 1];
+    Value dv = vm.co->vs.slots[ab + 1];
     if (v_is_ptr(dv) && v_ptr(dv)->tt == T_STR) { // str → UTF-8 字节原样（历史行为）
         Str *d = (Str *)v_ptr(dv);
         int tok = pyl_aio_send(vm, (int)fd, d->data, d->len);
@@ -105,7 +105,7 @@ static Value aio_send(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 static Value aio_accept(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     NARGC(nargs, 1);
     int64_t fd;
-    if (!v_as_int64(vm, vm.co->stack[ab], &fd))
+    if (!v_as_int64(vm, vm.co->vs.slots[ab], &fd))
         pyl_error(vm, EXC_TYPE, "accept expects fd");
     int tok = pyl_aio_accept(vm, (int)fd);
     if (tok < 0)
@@ -115,7 +115,7 @@ static Value aio_accept(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 static Value aio_close(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     NARGC(nargs, 1);
     int64_t fd;
-    if (!v_as_int64(vm, vm.co->stack[ab], &fd))
+    if (!v_as_int64(vm, vm.co->vs.slots[ab], &fd))
         pyl_error(vm, EXC_TYPE, "close expects fd");
     pyl_aio_close(vm, (int)fd);
     return VAL_NONE;
@@ -124,7 +124,7 @@ static Value aio_pending(VM &vm, uint32_t, int, Handle<Dict>) { return pyl_int(v
 static Value aio_poll_take(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     NARGC(nargs, 1);
     int64_t t;
-    if (!v_as_int64(vm, vm.co->stack[ab], &t))
+    if (!v_as_int64(vm, vm.co->vs.slots[ab], &t))
         pyl_error(vm, EXC_TYPE, "timeout must be int");
     Root<List> out(vm, pyl_new_list(vm)); // 先跑就绪回调（可重入 GC），容器须挂根
     pyl_aio_poll_take(vm, (int)t, ::pyl::root_arg<List>(vm, out));
@@ -134,23 +134,23 @@ static Value aio_poll_take(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 static Value aio_watch_bi(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     NARGC(nargs, 4);
     int64_t fd, mask, tok, flags;
-    if (!v_as_int64(vm, vm.co->stack[ab], &fd) || !v_as_int64(vm, vm.co->stack[ab + 1], &mask) ||
-        !v_as_int64(vm, vm.co->stack[ab + 2], &tok) || !v_as_int64(vm, vm.co->stack[ab + 3], &flags))
+    if (!v_as_int64(vm, vm.co->vs.slots[ab], &fd) || !v_as_int64(vm, vm.co->vs.slots[ab + 1], &mask) ||
+        !v_as_int64(vm, vm.co->vs.slots[ab + 2], &tok) || !v_as_int64(vm, vm.co->vs.slots[ab + 3], &flags))
         pyl_error(vm, EXC_TYPE, "__aio_watch expects (fd, mask, token, flags)");
     return pyl_int(vm, pyl_aio_watch(vm, nullptr, (int)fd, (uint32_t)mask, tok, (uint32_t)flags));
 }
 static Value aio_unwatch_bi(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     NARGC(nargs, 3);
     int64_t fd, mask, tok;
-    if (!v_as_int64(vm, vm.co->stack[ab], &fd) || !v_as_int64(vm, vm.co->stack[ab + 1], &mask) ||
-        !v_as_int64(vm, vm.co->stack[ab + 2], &tok))
+    if (!v_as_int64(vm, vm.co->vs.slots[ab], &fd) || !v_as_int64(vm, vm.co->vs.slots[ab + 1], &mask) ||
+        !v_as_int64(vm, vm.co->vs.slots[ab + 2], &tok))
         pyl_error(vm, EXC_TYPE, "__aio_unwatch expects (fd, mask, token)");
     return pyl_int(vm, pyl_aio_unwatch(vm, nullptr, (int)fd, (uint32_t)mask, tok));
 }
 static Value aio_drain_posts_bi(VM &vm, uint32_t, int, Handle<Dict>) { return pyl_int(vm, pyl_aio_drain_posts(vm)); }
 static Value aio_set_running_bi(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     NARGC(nargs, 1);
-    vm.aio_loop_running = pyl_truthy(vm, vm.co->stack[ab]) ? 1 : 0;
+    vm.aio_loop_running = pyl_truthy(vm, vm.co->vs.slots[ab]) ? 1 : 0;
     return VAL_NONE;
 }
 
@@ -158,9 +158,9 @@ static Value aio_set_running_bi(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 static Value sock_connect(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     NARGC(nargs, 2);
     int64_t port;
-    if (!v_as_int64(vm, vm.co->stack[ab + 1], &port))
+    if (!v_as_int64(vm, vm.co->vs.slots[ab + 1], &port))
         pyl_error(vm, EXC_TYPE, "connect expects (str, port)");
-    Str *host = pyl_strvalue(vm, vm.co->stack[ab]);
+    Str *host = pyl_strvalue(vm, vm.co->vs.slots[ab]);
     int fd = pyl_net_connect(host->data, (int)port);
     if (fd < 0)
         pyl_error(vm, EXC_IO, "cannot connect to %s:%d", host->data, (int)port);
@@ -169,9 +169,9 @@ static Value sock_connect(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 static Value sock_send(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     NARGC(nargs, 2);
     int64_t fd;
-    if (!v_as_int64(vm, vm.co->stack[ab], &fd))
+    if (!v_as_int64(vm, vm.co->vs.slots[ab], &fd))
         pyl_error(vm, EXC_TYPE, "send expects (fd, str|bytes)");
-    Value dv = vm.co->stack[ab + 1];
+    Value dv = vm.co->vs.slots[ab + 1];
     const char *p = nullptr; // R12：规范 §8 创建即 nullptr
     uint32_t len;
     if (v_is_ptr(dv) && v_ptr(dv)->tt == T_STR) {
@@ -196,7 +196,7 @@ static Value sock_send(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 static Value sock_recv(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     NARGC(nargs, 2);
     int64_t fd, n;
-    if (!v_as_int64(vm, vm.co->stack[ab], &fd) || !v_as_int64(vm, vm.co->stack[ab + 1], &n) || n < 1 ||
+    if (!v_as_int64(vm, vm.co->vs.slots[ab], &fd) || !v_as_int64(vm, vm.co->vs.slots[ab + 1], &n) || n < 1 ||
         n > 64 * 1024 * 1024)
         pyl_error(vm, EXC_TYPE, "recv expects (fd, size 1..64M)");
     std::vector<char> buf((size_t)n);
@@ -208,7 +208,7 @@ static Value sock_recv(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 static Value sock_close(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     NARGC(nargs, 1);
     int64_t fd;
-    if (!v_as_int64(vm, vm.co->stack[ab], &fd))
+    if (!v_as_int64(vm, vm.co->vs.slots[ab], &fd))
         pyl_error(vm, EXC_TYPE, "close expects fd");
     pyl_net_close((int)fd);
     return VAL_NONE;
@@ -216,9 +216,9 @@ static Value sock_close(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 static Value sock_listen(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     NARGC(nargs, 2);
     int64_t port;
-    if (!v_as_int64(vm, vm.co->stack[ab + 1], &port) || port < 0 || port > 65535)
+    if (!v_as_int64(vm, vm.co->vs.slots[ab + 1], &port) || port < 0 || port > 65535)
         pyl_error(vm, EXC_TYPE, "listen expects (host, port 0..65535)");
-    Str *host = pyl_strvalue(vm, vm.co->stack[ab]);
+    Str *host = pyl_strvalue(vm, vm.co->vs.slots[ab]);
     int actual = 0;
     int fd = pyl_net_listen(host->data, (int)port, &actual);
     if (fd < 0)
@@ -229,7 +229,7 @@ static Value sock_listen(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
 static Value sock_accept(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     NARGC(nargs, 1);
     int64_t fd;
-    if (!v_as_int64(vm, vm.co->stack[ab], &fd))
+    if (!v_as_int64(vm, vm.co->vs.slots[ab], &fd))
         pyl_error(vm, EXC_TYPE, "accept expects fd");
     int cfd = pyl_net_accept((int)fd);
     if (cfd < 0)

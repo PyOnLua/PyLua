@@ -7,8 +7,8 @@ namespace pyl {
 // ---------------- math ----
 double stdlib_argd(VM &vm, uint32_t args_base, int i) {
     double d;
-    if (!v_as_double_chk(vm, vm.co->stack[args_base + i], &d))
-        pyl_error(vm, EXC_TYPE, "must be real number, not %s", pyl_type_name(vm, vm.co->stack[args_base + i]));
+    if (!v_as_double_chk(vm, vm.co->vs.slots[args_base + i], &d))
+        pyl_error(vm, EXC_TYPE, "must be real number, not %s", pyl_type_name(vm, vm.co->vs.slots[args_base + i]));
     return d;
 }
 static inline double argd(VM &vm, uint32_t args_base, int i) { return stdlib_argd(vm, args_base, i); }

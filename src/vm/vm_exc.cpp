@@ -495,9 +495,9 @@ bool unwind_find(VM &vm, CallInfo *entry_ci, CallInfo **ci_io, Value **base_io, 
         if (vm.co->active_frames)
             vm.co->active_frames--;
         vm.co->ci->next = nullptr;
-        stack_shrink_top(vm.co, (vm.co->ci == &vm.co->base_ci) ? (uint32_t)(ci->func - vm.co->stack) : ci->entry_top);
+        stack_shrink_top(vm.co, (vm.co->ci == &vm.co->base_ci) ? (uint32_t)(ci->func - vm.co->vs.slots) : ci->entry_top);
         if (vm.co->ci != &vm.co->base_ci) {
-            for (Value *s = ci->base; s < vm.co->stack + ci->entry_top; s++)
+            for (Value *s = ci->base; s < vm.co->vs.slots + ci->entry_top; s++)
                 *s = VAL_NONE;
         }
         ci_free(vm, ci);

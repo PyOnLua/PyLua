@@ -1019,15 +1019,19 @@ inline uint32_t ci_mon_id(const CallInfo *c) { return c->mon_id & 0x3FFFFFFFu; }
 inline bool ci_init_ret(const CallInfo *c) { return (c->mon_id & CI_INIT_RET_BIT) != 0; }
 inline void ci_set_init_ret(CallInfo *c) { c->mon_id |= CI_INIT_RET_BIT; }
 
+struct ValueStack {
+    Value *slots = nullptr;
+    uint32_t size = 0;
+    uint32_t top = 0;
+    uint32_t dead_wm = 0;
+    uint8_t os_reserved = 0;
+};
+
 enum CoStatus : uint8_t { CO_NEW = 0, CO_SUSPENDED, CO_RUNNING, CO_NORMAL, CO_DEAD };
 
 struct Coroutine {
     GCObject h;
-    Value *stack;
-    uint32_t stacksize; // Values 容量
-    uint32_t stack_top; // 已用 Values 数（GC 根扫描边界）
-    // 死区清水位（Lua ②增量清写）
-    uint32_t dead_wm;
+    ValueStack vs; // 独立 ValueStack（新 Fiber 核心接管）
     // 精确根：native/host 的显式根槽。roots[0, roots_n) 是当前存活 RootScope 的根；
     // Handle 是槽下标（不随扩容失效）。GC 只扫描这段与 stack[0, stack_top)。
     Value *roots;
@@ -1045,7 +1049,6 @@ struct Coroutine {
     // 生成器懒启动
     Value gen_func;
     List *gen_args;
-    uint8_t stack_os; // 1 = 栈为 OS 预留虚拟地址段（永不搬移；增长=commit，不 translate）
     // P1-4：挂起协程栈是否需要重扫（minor 期）。仅对 SUSPENDED/CO_NEW 生效：
     // resume 置 1，minor 栈扫描后按扫描结果清零；gen_*/roots 等小字段每轮照扫，不作判据。
     uint8_t may_young;
@@ -2521,21 +2524,21 @@ void *pyl_realloc_checked(VM &vm, void *p, size_t oldsz, size_t newsz);
 // 栈顶收缩：[new_top, old_top) 槽清 VAL_NONE。栈收缩=槽死亡契约：不清则帧间残留死值在后续深调用把 top
 // 推回时落入根扫描区，mark 已回收对象 → UAF 写。
 inline void stack_shrink_top(Coroutine *co, uint32_t new_top) {
-    uint32_t old = co->stack_top;
+    uint32_t old = co->vs.top;
 #ifdef PYLUA_APICHECK
-    if (new_top > co->stacksize) { // 栈协议 APICHECK（Lua -DLUA_USE_APICHECK 同型）
-        fprintf(stderr, "[apicheck] shrink_top 越界: %u > stacksize %u\n", new_top, co->stacksize);
+    if (new_top > co->vs.size) { // 栈协议 APICHECK（Lua -DLUA_USE_APICHECK 同型）
+        fprintf(stderr, "[apicheck] shrink_top 越界: %u > stacksize %u\n", new_top, co->vs.size);
         abort();
     }
 #endif
     if (new_top < old) {
-        co->stack_top = new_top;
+        co->vs.top = new_top;
         for (uint32_t i = new_top; i < old; i++)
-            co->stack[i] = VAL_NONE;
+            co->vs.slots[i] = VAL_NONE;
     } else if (new_top > old) {
-        co->stack_top = new_top; // 语义完整性：入帧 bump 仍允许（不常用）
-        if (new_top > co->dead_wm)
-            co->dead_wm = new_top; // 只抬不降：不把未清写区误标成清水区（审计-11 M3）
+        co->vs.top = new_top; // 语义完整性：入帧 bump 仍允许（不常用）
+        if (new_top > co->vs.dead_wm)
+            co->vs.dead_wm = new_top; // 只抬不降：不把未清写区误标成清水区（审计-11 M3）
     }
 }
 // 栈顶抬升契约：活窗 [0, stack_top) 恒为已初始化值。cleared_from = 调用方合法写入终点（调用约定实参寄存器位于 maxstack
@@ -2543,22 +2546,22 @@ inline void stack_shrink_top(Coroutine *co, uint32_t new_top) {
 // 后抬升。一切抬升点必须经此入口：旧分散 bump 曾把未写槽圈进活窗 → 根扫描标记旧帧残留 → 滞后 UAF（栈协议洞族，16:500
 // 真身）
 inline void stack_raise_top(Coroutine *co, uint32_t new_top, uint32_t cleared_from) {
-    if (new_top <= co->stack_top)
+    if (new_top <= co->vs.top)
         return;
 #ifdef PYLUA_APICHECK
-    if (new_top > co->stacksize || cleared_from > new_top || co->dead_wm < co->stack_top) {
-        fprintf(stderr, "[apicheck] raise 契约违规: %u->%u cf=%u wm=%u size=%u\n", co->stack_top, new_top, cleared_from,
-                co->dead_wm, co->stacksize);
+    if (new_top > co->vs.size || cleared_from > new_top || co->vs.dead_wm < co->vs.top) {
+        fprintf(stderr, "[apicheck] raise 契约违规: %u->%u cf=%u wm=%u size=%u\n", co->vs.top, new_top, cleared_from,
+                co->vs.dead_wm, co->vs.size);
         abort();
     }
 #endif
-    uint32_t from = cleared_from > co->stack_top ? cleared_from : co->stack_top;
+    uint32_t from = cleared_from > co->vs.top ? cleared_from : co->vs.top;
     for (uint32_t i = from; i < new_top; i++)
-        co->stack[i] = VAL_NONE;
-    co->stack_top = new_top;
+        co->vs.slots[i] = VAL_NONE;
+    co->vs.top = new_top;
     // [old_top, cleared_from) 为调用方实参区（已写=可能脏）：只抬不降水位（审计-11 M3）
-    if (new_top > co->dead_wm)
-        co->dead_wm = new_top;
+    if (new_top > co->vs.dead_wm)
+        co->vs.dead_wm = new_top;
 }
 inline uint32_t gc_pin(VM &vm, Value v) {
     Coroutine *co = vm.co;

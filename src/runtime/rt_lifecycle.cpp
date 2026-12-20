@@ -300,7 +300,7 @@ static Value n_call_slot(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "__call__() requires an argument");
     Value self = ARG(0);
-    return pyl_call_kw(vm, self, vm.co->stack + args_base + 1, (uint32_t)(nargs - 1), kw);
+    return pyl_call_kw(vm, self, vm.co->vs.slots + args_base + 1, (uint32_t)(nargs - 1), kw);
 }
 
 void rt_register_core(VM &vm) {
@@ -433,14 +433,14 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
 #ifdef PYL_GC_STRESS_DEFAULT
     vm->gc.stress = 1;
 #endif
-    vm->main_co.stacksize = 4096;
-    vm->main_co.stack = stack_reserve(*vm, 4096, &vm->main_co.stacksize, &vm->main_co.stack_os);
-    if (!vm->main_co.stack) {
+    vm->main_co.vs.size = 4096;
+    vm->main_co.vs.slots = stack_reserve(*vm, 4096, &vm->main_co.vs.size, &vm->main_co.vs.os_reserved);
+    if (!vm->main_co.vs.slots) {
         fprintf(stderr, "pylua: fatal: out of memory (%u bytes, initial stack)\n", 4096u * (unsigned)sizeof(Value));
         abort();
     }
-    vm->main_co.stack_top = 0;
-    vm->main_co.dead_wm = vm->main_co.stacksize; // 初栈全 NONE——清水位满格
+    vm->main_co.vs.top = 0;
+    vm->main_co.vs.dead_wm = vm->main_co.vs.size; // 初栈全 NONE——清水位满格
     vm->main_co.base_ci = CallInfo{};
     vm->main_co.ci = &vm->main_co.base_ci;
     vm->main_co.active_frames = 0;
@@ -757,7 +757,7 @@ void vm_destroy(VM *vm) {
     // v5：插件类型缓存节点（Type 本体已随 gc_free_all 回收——节点只 free，不解引用）
     pyl_plugin_types_destroy(*vm);
     abi_handles_destroy(*vm); // 插件 free 钩子已跑完；此处只归还句柄表内存
-    stack_release(*vm, vm->main_co.stack, vm->main_co.stacksize, vm->main_co.stack_os);
+    stack_release(*vm, vm->main_co.vs.slots, vm->main_co.vs.size, vm->main_co.vs.os_reserved);
     if (vm->main_co.roots)
         vm->alloc_fn(vm->alloc_ud, vm->main_co.roots, vm->main_co.roots_cap * sizeof(Value), 0);
     vm->main_co.roots = nullptr;
