@@ -1065,6 +1065,7 @@ struct Coroutine {
     Value green_result;
     Value green_error;
     Value green_wake;
+    Value green_context;      // contextvars.Context 绑定（跨 GreenThread 恢复切换）
     uint8_t green_state;      // 0=running/ready 1=completed 2=failed 3=waiting
     uint8_t green_wake_kind;  // 0=value 1=error
 };

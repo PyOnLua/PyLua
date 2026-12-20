@@ -1,0 +1,23 @@
+import contextvars
+import greenthread as gt
+
+cv = contextvars.ContextVar("cv", default="none")
+seen = []
+
+def worker(name):
+    cv.set(name)
+    gt.yield_()
+    seen.append((name, cv.get()))
+    gt.yield_()
+    seen.append((name, cv.get()))
+
+def observer():
+    seen.append(("obs", cv.get()))
+
+cv.set("main")
+t1 = gt.spawn(worker, "A")
+t2 = gt.spawn(worker, "B")
+t3 = gt.spawn(observer)
+gt.run()
+print(sorted(seen))
+print(cv.get())

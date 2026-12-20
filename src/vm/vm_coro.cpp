@@ -345,6 +345,7 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     co->green_result = VAL_NONE;
     co->green_error = VAL_NONE;
     co->green_wake = VAL_NONE;
+    co->green_context = VAL_NONE;
     co->green_state = 0;
     co->green_wake_kind = 0;
     gc_track_coroutine(vm, (GCObject *)co);

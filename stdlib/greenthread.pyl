@@ -1,5 +1,6 @@
 # greenthread — 单线程协作式 GreenThread（C++ 原生调度器 / WaitState / 定时）
 import fiber
+import contextvars
 import time
 
 _RUNNING = False
@@ -38,6 +39,7 @@ def limits():
 class GreenThread:
     def __init__(self, fn, *args):
         self._ft = fiber.Fiber(fn, *args)
+        self._context = contextvars.copy_context()
         self._id = id(self._ft)
         self._done = False
         self._result = None
@@ -106,7 +108,7 @@ def spawn(fn, *args):
     if mr > 0 and fiber._sched_stats()[0] >= mr:
         raise CapacityError('max_ready reached')
     t = GreenThread(fn, *args)
-    fiber._sched_add(t._ft, _SWITCH_INTERVAL[0])
+    fiber._sched_add(t._ft, _SWITCH_INTERVAL[0], t._context)
     return t
 
 

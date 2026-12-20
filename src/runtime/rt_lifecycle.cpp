@@ -457,6 +457,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->main_co.green_result = VAL_NONE;
     vm->main_co.green_error = VAL_NONE;
     vm->main_co.green_wake = VAL_NONE;
+    vm->main_co.green_context = VAL_NONE;
     vm->main_co.green_state = 0;
     vm->main_co.green_wake_kind = 0;
     vm->green_rt = nullptr;

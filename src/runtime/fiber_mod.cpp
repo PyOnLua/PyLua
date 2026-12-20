@@ -192,6 +192,32 @@ static GreenRt *green_rt(VM &vm) {
     return (GreenRt *)vm.green_rt;
 }
 
+static Module *green_context_module(VM &vm) {
+    Value mv;
+    if (!dict_get_str(vm, ::pyl::root_arg<Dict>(vm, vm.modules), pyl_str_c(vm, "contextvars"), &mv))
+        return nullptr;
+    if (!(v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE))
+        return nullptr;
+    return (Module *)v_ptr(mv);
+}
+
+static Value green_context_capture(VM &vm) {
+    Module *m = green_context_module(vm);
+    if (!m)
+        return VAL_NONE;
+    Value cur = VAL_NONE;
+    if (!dict_get_str(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_current"), &cur))
+        return VAL_NONE;
+    return cur;
+}
+
+static void green_context_set_current(VM &vm, Value ctx) {
+    Module *m = green_context_module(vm);
+    if (!m || !v_is_ptr(ctx))
+        return;
+    dict_set_str(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_current"), ctx);
+}
+
 static Coroutine *as_coro_arg(VM &vm, uint32_t slot, const char *who) {
     Value v = vm.co->stack[slot];
     if (!(v_is_ptr(v) && v_ptr(v)->tt == T_COROUTINE))
@@ -248,6 +274,14 @@ static Value nf_sched_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     co->green_wake_kind = 0;
     co->green_result = VAL_NONE;
     co->green_error = VAL_NONE;
+    Value ctx = VAL_NONE;
+    if (nargs >= 3)
+        ctx = vm.co->stack[args_base + 2];
+    if (!v_is_ptr(ctx))
+        ctx = green_context_capture(vm);
+    co->green_context = ctx;
+    if (v_is_ptr(ctx))
+        gc_barrier(vm, (GCObject *)co, ctx);
     GreenRt *rt = green_rt(vm);
     rt->ready.push_back(co);
     if (rt->ready.size() > rt->ready_peak)
@@ -262,6 +296,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
     if (vm.co != &vm.main_co)
         pyl_error(vm, EXC_RUNTIME, "greenthread.run() must be called from main execution");
     rt->running = true;
+    vm.main_co.green_context = green_context_capture(vm);
     while (true) {
         uint64_t now = green_now_ns();
         bool woke = false;
@@ -346,8 +381,17 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
             gc_barrier(vm, (GCObject *)co, arg);
             arg = VAL_NONE;
         }
+        green_context_set_current(vm, co->green_context);
         bool err = false;
         Value r = pyl_resume(vm, co, arg, &err);
+        {
+            Value after = green_context_capture(vm);
+            if (v_is_ptr(after)) {
+                co->green_context = after;
+                gc_barrier(vm, (GCObject *)co, after);
+            }
+            green_context_set_current(vm, vm.main_co.green_context);
+        }
         if (co->status == CO_DEAD) {
             if (err) {
                 co->green_error = r;

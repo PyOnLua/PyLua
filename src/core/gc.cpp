@@ -544,6 +544,7 @@ static void gc_trav_coroutine(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
         gc_mark_value(v, &co->green_result);
         gc_mark_value(v, &co->green_error);
         gc_mark_value(v, &co->green_wake);
+        gc_mark_value(v, &co->green_context);
     }
     for (Upvalue *u = co->open_upvals; u; u = u->next_open) {
         Upvalue *up = u;
@@ -610,6 +611,7 @@ static void gc_rescan_coroutines_minor(VM &vm) {
             scan_slot(&co->green_result, &young);
             scan_slot(&co->green_error, &young);
             scan_slot(&co->green_wake, &young);
+            scan_slot(&co->green_context, &young);
         }
     }
 }
@@ -721,6 +723,8 @@ static void gc_mark_roots(VM &vm, bool minor) {
     }
     if (vm.main_co.fiber_locals)
         gc_mark_obj(vm, &vm.main_co.fiber_locals);
+    if (v_is_ptr(vm.main_co.green_context))
+        gc_mark_value(vm, &vm.main_co.green_context);
     // main 协程的 CI_INIT_RET 帧 init_self（同 gc_trav_coroutine：脚本覆盖 base[0] 时仍须有根）
     for (CallInfo *c = vm.main_co.base_ci.next; c; c = c->next) {
         if (ci_init_ret(c))
