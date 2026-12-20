@@ -34,6 +34,9 @@ MemView *pyl_new_memview(VM &vm, Value owner) {
             pyl_error(vm, EXC_TYPE, "memoryview() does not accept a Queue block; use reserve()/acquire()");
         if (s->kind == SHARED_KIND_MAP)
             pyl_error(vm, EXC_TYPE, "memoryview() does not accept a SharedMap block");
+        if (pyl_shared_kind_is_sync(s->kind))
+            pyl_error(vm, EXC_TYPE, "memoryview() does not accept a thread_shared %s block",
+                      ::pyl::ts_kind_name(s->kind));
         d = s->data;
         n = s->len;
         ro = 0;
@@ -116,6 +119,8 @@ Value pyl_new_shared_view(VM &vm, Value block, uint32_t offset, uint32_t count, 
         pyl_error(vm, EXC_TYPE, "Queue block view must be obtained via reserve()/acquire()");
     if (s->kind == SHARED_KIND_MAP)
         pyl_error(vm, EXC_TYPE, "SharedMap block has no memoryview view");
+    if (pyl_shared_kind_is_sync(s->kind))
+        pyl_error(vm, EXC_TYPE, "thread_shared %s block has no memoryview view", ::pyl::ts_kind_name(s->kind));
     uint32_t itemsize = 1;
     uint8_t fmt = 'B';
     if (s->kind == SHARED_KIND_ARRAY) {
@@ -139,6 +144,8 @@ Value pyl_new_shared_byte_view(VM &vm, Value block, uint64_t byte_off, uint32_t 
     if (!(v_is_ptr(block) && v_ptr(block)->tt == T_SHARED))
         pyl_error(vm, EXC_TYPE, "shared view requires a Block");
     SharedObj *s = (SharedObj *)v_ptr(block);
+    if (pyl_shared_kind_is_sync(s->kind))
+        pyl_error(vm, EXC_TYPE, "thread_shared %s block has no raw byte view", ::pyl::ts_kind_name(s->kind));
     if (!s->region)
         pyl_error(vm, EXC_VALUE, "shared block is detached");
     ThreadSharedRegion *r = (ThreadSharedRegion *)s->region;

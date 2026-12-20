@@ -77,6 +77,7 @@ bool fiber_runtime_create(FiberCore *f, FiberKind kind, void (*entry)(FiberCore 
     f->ex = FiberExecState{};
     f->sched = FiberScheduling{};
     f->held_lock_count = 0;
+    f->owner_token = pyl_thread_shared_new_owner_token();
     f->host_entry = entry;
     FiberContext *fc = ensure_ctx(f);
     return fc && fc->create(fiber_entry_trampoline, f, stack_reserve, stack_commit, true);

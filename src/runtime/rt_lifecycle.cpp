@@ -463,6 +463,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->main_co.green_wake_kind = 0;
     vm->main_co.fiber_id = 0;
     vm->main_co.fiber_generation = 0;
+    vm->main_co.owner_token = pyl_thread_shared_new_owner_token();
     vm->main_co.green_wait_token = 0;
     vm->main_co.pending_event_flags = 0;
     vm->main_co.event_mailbox = nullptr;

@@ -1,6 +1,7 @@
 // repr.cpp — repr/str 值字符串化（Python 风格）。
 
 #include "../pyl.h"
+#include "thread_shared.h"
 
 namespace pyl {
 
@@ -361,6 +362,8 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
         if (s->kind == SHARED_KIND_MAP)
             return pyl_str_fmt(vm, "<thread_shared.SharedMap cap=%u entries=%llu>", s->len,
                                (unsigned long long)pyl_thread_shared_map_count(s));
+        if (pyl_shared_kind_is_sync(s->kind))
+            return pyl_str_fmt(vm, "<thread_shared.%s>", ::pyl::ts_kind_name(s->kind));
         return pyl_str_fmt(vm, "<thread_shared.Queue capacity=%u>", s->len);
     }
     case T_MAPPINGPROXY: { // mappingproxy({...})

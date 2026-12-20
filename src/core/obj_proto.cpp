@@ -1937,6 +1937,8 @@ Value pyl_getitem(VM &vm, Value obj, Value key) {
                 return pyl_thread_shared_map_get(vm, obj, key, VAL_NONE, false);
             if (s->kind == SHARED_KIND_QUEUE)
                 pyl_error(vm, EXC_TYPE, "thread_shared.Queue block is not subscriptable");
+            if (pyl_shared_kind_is_sync(s->kind))
+                pyl_error(vm, EXC_TYPE, "thread_shared.%s block is not subscriptable", ::pyl::ts_kind_name(s->kind));
             uint32_t itemsize = 1;
             uint8_t fmt = 'B';
             if (s->kind == SHARED_KIND_ARRAY) {
@@ -2287,6 +2289,8 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
             }
             if (s->kind == SHARED_KIND_QUEUE)
                 pyl_error(vm, EXC_TYPE, "thread_shared.Queue block is not subscriptable");
+            if (pyl_shared_kind_is_sync(s->kind))
+                pyl_error(vm, EXC_TYPE, "thread_shared.%s block is not subscriptable", ::pyl::ts_kind_name(s->kind));
             Root<Value> lpk(RootLocalTag{}, vm, key), lpv(RootLocalTag{}, vm, v);
             if (v_as_int64(vm, key, &idx)) {
                 if (idx < 0)
@@ -2608,6 +2612,8 @@ bool pyl_truthy(VM &vm, Value v) {
     // 其余精确容器/标量已由 exact_truthy_fast 短路；这里只保留可回调/特殊状态路径。
     case T_SHARED: {
         SharedObj *s = (SharedObj *)o;
+        if (pyl_shared_kind_is_sync(s->kind))
+            return true;
         if (s->kind == SHARED_KIND_MAP)
             return pyl_thread_shared_map_count(s) != 0;
         return s->len != 0;
@@ -2673,6 +2679,8 @@ uint64_t pyl_len(VM &vm, Value v) {
         // 其余精确 str/bytes/容器已由 exact_len_fast 短路；保留共享块/视图/插件/类/实例。
         case T_SHARED: {
             SharedObj *s = (SharedObj *)o;
+            if (pyl_shared_kind_is_sync(s->kind))
+                pyl_error(vm, EXC_TYPE, "'Block' object of kind %s has no len()", ::pyl::ts_kind_name(s->kind));
             if (s->kind == SHARED_KIND_MAP)
                 return pyl_thread_shared_map_count(s);
             return s->len;
@@ -2759,6 +2767,8 @@ bool pyl_contains(VM &vm, Value item, Value container) {
         switch (o->tt) {
         case T_SHARED: {
             SharedObj *s = (SharedObj *)o;
+            if (pyl_shared_kind_is_sync(s->kind))
+                pyl_error(vm, EXC_TYPE, "thread_shared.%s block is not a container", ::pyl::ts_kind_name(s->kind));
             if (s->kind == SHARED_KIND_MAP)
                 return pyl_thread_shared_map_contains(vm, container, item);
             break;

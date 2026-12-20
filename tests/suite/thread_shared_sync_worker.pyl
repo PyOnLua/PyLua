@@ -1,0 +1,149 @@
+# thread_shared 同步原语测试辅助（子线程无 print；经 threads.spawn 调用）
+import thread_shared as ts
+
+def mutex_inc(mid, cid, rounds):
+    m = ts.attach(mid)
+    c = ts.attach(cid)
+    for i in range(rounds):
+        m.acquire()
+        v = c.load()
+        c.store(v + 1)
+        m.release()
+    return rounds
+
+def mutex_try(mid):
+    m = ts.attach(mid)
+    ok = m.try_acquire()
+    if ok:
+        m.release()
+    return ok
+
+def spin_inc(sid, cid, rounds):
+    s = ts.attach(sid)
+    c = ts.attach(cid)
+    for i in range(rounds):
+        s.acquire()
+        v = c.load()
+        c.store(v + 1)
+        s.release()
+    return rounds
+
+def sem_try(sid):
+    s = ts.attach(sid)
+    ok = s.try_acquire()
+    if ok:
+        s.release()
+    return ok
+
+def sem_rounds(sid, rounds):
+    s = ts.attach(sid)
+    for i in range(rounds):
+        if not s.acquire(timeout=5.0):
+            return False
+        s.release()
+    return True
+
+def rlock_try(rid):
+    r = ts.attach(rid)
+    ok = r.try_acquire()
+    if ok:
+        r.release()
+    return ok
+
+def rlock_bad_release(rid):
+    r = ts.attach(rid)
+    try:
+        r.release()
+        return False
+    except RuntimeError:
+        return True
+
+def rw_writer(rwid, bid, rounds):
+    rw = ts.attach(rwid)
+    b = ts.attach(bid)
+    for i in range(rounds):
+        if not rw.write_acquire(timeout=5.0):
+            return False
+        v = b.load_i64(0) + 1
+        b.store_i64(0, v)
+        b.store_i64(8, v)
+        rw.write_release()
+    return True
+
+def rw_reader(rwid, bid, rounds):
+    rw = ts.attach(rwid)
+    b = ts.attach(bid)
+    for i in range(rounds):
+        if not rw.read_acquire(timeout=5.0):
+            return False
+        a = b.load_i64(0)
+        c = b.load_i64(8)
+        rw.read_release()
+        if a != c:
+            return False
+    return True
+
+def event_wait_manual(eid, cid):
+    e = ts.attach(eid)
+    c = ts.attach(cid)
+    if e.wait(5.0):
+        c.add(1)
+        return True
+    return False
+
+def event_wait_auto(eid, bid):
+    e = ts.attach(eid)
+    b = ts.attach(bid)
+    ok = e.wait(0.08)
+    if ok:
+        b.add_i64(0, 1)
+    return ok
+
+def cond_consume(condid, bid, target):
+    cond = ts.attach(condid)
+    b = ts.attach(bid)
+    cond.acquire()
+    got = 0
+    while got < target:
+        v = b.load_i64(0)
+        if v == 0:
+            if not cond.wait(5.0):
+                cond.release()
+                return False
+            continue
+        b.store_i64(0, 0)
+        got = got + v
+        cond.notify_all()
+    cond.release()
+    return True
+
+def barrier_rounds(barid, rounds):
+    bar = ts.attach(barid)
+    out = []
+    for i in range(rounds):
+        idx = bar.wait(5.0)
+        if idx is False:
+            return None
+        out.append(idx)
+    return tuple(out)
+
+def barrier_once(barid, timeout):
+    bar = ts.attach(barid)
+    idx = bar.wait(timeout)
+    if idx is False:
+        return -1
+    return idx
+
+def latch_worker(lid, bid):
+    l = ts.attach(lid)
+    b = ts.attach(bid)
+    if l.wait(5.0):
+        b.add_i64(0, 1)
+        return True
+    return False
+
+def counter_add(cid, rounds):
+    c = ts.attach(cid)
+    for i in range(rounds):
+        c.add(1)
+    return rounds

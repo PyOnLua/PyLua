@@ -421,6 +421,7 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     co->green_wake_kind = 0;
     co->fiber_id = 0;
     co->fiber_generation = 0;
+    co->owner_token = pyl_thread_shared_new_owner_token();
     co->green_wait_token = 0;
     co->pending_event_flags = 0;
     co->event_mailbox = nullptr;

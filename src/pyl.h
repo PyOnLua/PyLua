@@ -798,7 +798,26 @@ struct ThreadH {
     int32_t tid;
 };
 // thread_shared：进程内共享区句柄（GC 对象；数据在 region malloc 内存，GC 只持引用计数）
-enum : uint32_t { SHARED_KIND_BUFFER = 0, SHARED_KIND_ARRAY = 1, SHARED_KIND_QUEUE = 2, SHARED_KIND_MAP = 3 };
+enum : uint32_t {
+    SHARED_KIND_BUFFER = 0,
+    SHARED_KIND_ARRAY = 1,
+    SHARED_KIND_QUEUE = 2,
+    SHARED_KIND_MAP = 3,
+    SHARED_KIND_MUTEX = 4,
+    SHARED_KIND_RWLOCK = 5,
+    SHARED_KIND_RECURSIVE_MUTEX = 6,
+    SHARED_KIND_SPINLOCK = 7,
+    SHARED_KIND_SEMAPHORE = 8,
+    SHARED_KIND_EVENT_MANUAL = 9,
+    SHARED_KIND_EVENT_AUTO = 10,
+    SHARED_KIND_CONDITION = 11,
+    SHARED_KIND_BARRIER = 12,
+    SHARED_KIND_LATCH = 13,
+    SHARED_KIND_COUNTER = 14
+};
+inline bool pyl_shared_kind_is_sync(uint32_t kind) {
+    return kind >= SHARED_KIND_MUTEX && kind <= SHARED_KIND_COUNTER;
+}
 struct SharedObj {
     GCObject h;
     void *region;  // ThreadSharedRegion*（释放钩子递减引用计数）
@@ -1185,6 +1204,7 @@ struct FiberCore {
     uint8_t green_wake_kind;  // 0=value 1=error
     uint64_t fiber_id;
     uint32_t fiber_generation;
+    uint64_t owner_token; // thread_shared 同步原语执行上下文 owner token（创建时分配；不复用）
     uint64_t green_wait_token;
     uint32_t pending_event_flags;
     FiberMailbox *event_mailbox;
@@ -2228,7 +2248,9 @@ void pyl_thread_shared_shutdown(void);               // 进程退出：置关闭
 void rt_register_thread_shared(VM &vm);              // 注册 _thread_shared 原生模块
 void rt_register_thread_shared_methods(VM &vm);      // PK_SHARED 方法表登记
 void pyl_thread_shared_clear_shutdown(void);         // 全部线程 join 后清除关闭标志（新 VM 周期）
-bool pyl_thread_shared_getattr(VM &vm, SharedObj *s, Str *name, Value *out); // capacity/slot_size 等
+uint64_t pyl_thread_shared_new_owner_token(void);    // 分配进程内唯一 64 位执行上下文 owner token（不复用）
+uint64_t pyl_thread_shared_owner_token(VM &vm);      // 取当前执行上下文 owner token（缺失时惰性补发）
+bool pyl_thread_shared_getattr(VM &vm, SharedObj *s, Str *name, Value *out); // capacity/kind 等
 // SharedMap（thread_shared 轮 SharedMap 扩展）：键/值为 bytes（str 按 UTF-8 自动转换），
 // 所有操作在 region 内单自旋锁下完成；数值辅助在锁内解包/回写。
 uint64_t pyl_thread_shared_map_count(SharedObj *s); // entry_count（加锁快照）

@@ -68,6 +68,120 @@ struct TsMapBlock {
 };
 static_assert(sizeof(TsMapBlock) == 8, "TsMapBlock 须为 8B");
 
+// ---- 同步原语控制块（均 64B、独占 cache line、只含原生标量/原子字，不含 VM/GC 指针）----
+constexpr uint32_t TS_SYNC_CTRL_BYTES = 64;
+constexpr uint32_t TS_RW_STATE_WRITER_HELD = 1u << 0;
+constexpr uint32_t TS_RW_STATE_WRITERS_WAIT = 1u << 1;
+
+struct TsMutexCtrl {
+    uint32_t state; // 0=free 1=held
+    uint8_t pad[60];
+};
+static_assert(sizeof(TsMutexCtrl) == TS_SYNC_CTRL_BYTES, "TsMutexCtrl 须为 64B");
+
+struct TsRecursiveMutexCtrl {
+    uint32_t state; // 0=free 1=held
+    uint32_t depth;
+    uint64_t owner_token; // 独立 64 位 owner，不与 state 打包
+    uint8_t pad[48];
+};
+static_assert(sizeof(TsRecursiveMutexCtrl) == TS_SYNC_CTRL_BYTES, "TsRecursiveMutexCtrl 须为 64B");
+
+struct TsSpinLockCtrl {
+    uint32_t state; // 0=free 1=held
+    uint8_t pad[60];
+};
+static_assert(sizeof(TsSpinLockCtrl) == TS_SYNC_CTRL_BYTES, "TsSpinLockCtrl 须为 64B");
+
+struct TsRwLockCtrl {
+    uint32_t state; // bit0 writer_held / bit1 writers_waiting
+    uint32_t reader_count;
+    uint32_t waiting_writers;
+    uint32_t pad0;
+    uint64_t writer_owner;
+    uint8_t pad[40];
+};
+static_assert(sizeof(TsRwLockCtrl) == TS_SYNC_CTRL_BYTES, "TsRwLockCtrl 须为 64B");
+
+struct TsSemaphoreCtrl {
+    uint64_t count;
+    uint64_t max_value; // 0=no upper bound
+    uint8_t pad[48];
+};
+static_assert(sizeof(TsSemaphoreCtrl) == TS_SYNC_CTRL_BYTES, "TsSemaphoreCtrl 须为 64B");
+
+struct TsEventCtrl {
+    uint32_t set;
+    uint8_t pad[60];
+};
+static_assert(sizeof(TsEventCtrl) == TS_SYNC_CTRL_BYTES, "TsEventCtrl 须为 64B");
+
+struct TsConditionCtrl {
+    uint64_t seq;
+    uint64_t mutex_id; // 绑定的 Mutex/RecursiveMutex region id（condition 持该 region 额外引用）
+    uint8_t pad[48];
+};
+static_assert(sizeof(TsConditionCtrl) == TS_SYNC_CTRL_BYTES, "TsConditionCtrl 须为 64B");
+
+struct TsBarrierCtrl {
+    uint32_t parties;
+    uint32_t arrived;
+    uint32_t generation;
+    uint32_t waiting;
+    uint8_t broken;
+    uint8_t pad[47];
+};
+static_assert(sizeof(TsBarrierCtrl) == TS_SYNC_CTRL_BYTES, "TsBarrierCtrl 须为 64B");
+
+struct TsLatchCtrl {
+    uint32_t remaining;
+    uint8_t pad[60];
+};
+static_assert(sizeof(TsLatchCtrl) == TS_SYNC_CTRL_BYTES, "TsLatchCtrl 须为 64B");
+
+struct TsCounterCtrl {
+    int64_t value;
+    uint8_t pad[56];
+};
+static_assert(sizeof(TsCounterCtrl) == TS_SYNC_CTRL_BYTES, "TsCounterCtrl 须为 64B");
+
+constexpr const char *ts_kind_name(uint32_t kind) {
+    switch (kind) {
+    case SHARED_KIND_BUFFER:
+        return "Buffer";
+    case SHARED_KIND_ARRAY:
+        return "Array";
+    case SHARED_KIND_QUEUE:
+        return "Queue";
+    case SHARED_KIND_MAP:
+        return "SharedMap";
+    case SHARED_KIND_MUTEX:
+        return "Mutex";
+    case SHARED_KIND_RWLOCK:
+        return "RWLock";
+    case SHARED_KIND_RECURSIVE_MUTEX:
+        return "RecursiveMutex";
+    case SHARED_KIND_SPINLOCK:
+        return "SpinLock";
+    case SHARED_KIND_SEMAPHORE:
+        return "Semaphore";
+    case SHARED_KIND_EVENT_MANUAL:
+        return "EventManual";
+    case SHARED_KIND_EVENT_AUTO:
+        return "EventAuto";
+    case SHARED_KIND_CONDITION:
+        return "Condition";
+    case SHARED_KIND_BARRIER:
+        return "Barrier";
+    case SHARED_KIND_LATCH:
+        return "Latch";
+    case SHARED_KIND_COUNTER:
+        return "Counter";
+    default:
+        return "Block";
+    }
+}
+
 } // namespace pyl
 
 #endif // PYL_CORE_THREAD_SHARED_H

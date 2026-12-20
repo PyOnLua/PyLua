@@ -626,6 +626,125 @@ static void test_shared_map() {
   mark("[tsmap] done\n");
 }
 
+// thread_shared 同步原语（2026-12-20）：owner token、互斥/递归/信号量/条件/事件/计数、
+// 多 VM 线程并发与 shutdown 广播唤醒等待线程。
+static void test_thread_shared_sync() {
+  mark("[tssync] enter\n");
+  FILE* f = fopen("_tssync_mod.pyl", "w");
+  if (!f) { CHECK(false); return; }
+  fputs(
+      "import thread_shared\n"
+      "def mutex_inc(mid, cid, rounds):\n"
+      "    m = thread_shared.attach(mid)\n"
+      "    c = thread_shared.attach(cid)\n"
+      "    for i in range(rounds):\n"
+      "        m.acquire()\n"
+      "        v = c.load()\n"
+      "        c.store(v + 1)\n"
+      "        m.release()\n"
+      "    return rounds\n"
+      "def rlock_try(rid):\n"
+      "    r = thread_shared.attach(rid)\n"
+      "    ok = r.try_acquire()\n"
+      "    if ok:\n"
+      "        r.release()\n"
+      "    return ok\n"
+      "def counter_add(cid, rounds):\n"
+      "    c = thread_shared.attach(cid)\n"
+      "    for i in range(rounds):\n"
+      "        c.add(1)\n"
+      "    return rounds\n"
+      "def event_wait_sig(eid, sid, timeout):\n"
+      "    e = thread_shared.attach(eid)\n"
+      "    s = thread_shared.attach(sid)\n"
+      "    s.store(1)\n"
+      "    try:\n"
+      "        e.wait(timeout)\n"
+      "        return 0\n"
+      "    except RuntimeError:\n"
+      "        return 1\n",
+      f);
+  fclose(f);
+  VM* vm = vm_create();
+  const char* src =
+      "import threads\n"
+      "import thread_shared as ts\n"
+      "m = ts.mutex()\n"
+      "assert not m.locked() and m.acquire() and m.locked()\n"
+      "assert not m.acquire(timeout=0.01) and not m.try_acquire()\n"
+      "m.release()\n"
+      "assert not m.locked()\n"
+      "c = ts.counter(0)\n"
+      "ws = []\n"
+      "for i in range(4):\n"
+      "    ws.append(threads.spawn('_tssync_mod.mutex_inc', args=(ts.id(m), ts.id(c), 200)))\n"
+      "for t in ws:\n"
+      "    threads.join(t)\n"
+      "assert c.value == 800\n"
+      "r = ts.rlock()\n"
+      "assert r.acquire() and r.acquire()\n"
+      "t = threads.spawn('_tssync_mod.rlock_try', args=(ts.id(r),))\n"
+      "assert not threads.join(t)\n"
+      "r.release(); r.release()\n"
+      "t = threads.spawn('_tssync_mod.rlock_try', args=(ts.id(r),))\n"
+      "assert threads.join(t)\n"
+      "s = ts.spinlock()\n"
+      "assert s.acquire() and s.locked()\n"
+      "assert not s.try_acquire()\n"
+      "s.release()\n"
+      "assert not s.locked()\n"
+      "sem = ts.semaphore(2, max_value=2)\n"
+      "assert sem.acquire() and sem.acquire() and not sem.acquire(timeout=0.01)\n"
+      "sem.release(); sem.release()\n"
+      "assert sem.value == 2\n"
+      "rw = ts.rwlock()\n"
+      "assert rw.read_acquire() and not rw.try_write()\n"
+      "rw.read_release()\n"
+      "assert rw.write_acquire() and not rw.try_read()\n"
+      "rw.write_release()\n"
+      "ev = ts.event(manual=True)\n"
+      "assert not ev.wait(0.01)\n"
+      "ev.set(); assert ev.wait(0) and ev.is_set()\n"
+      "ev.clear(); assert not ev.is_set()\n"
+      "ae = ts.event(manual=False)\n"
+      "ae.set(); assert ae.wait(0) and not ae.wait(0.01)\n"
+      "bar = ts.barrier(2)\n"
+      "assert bar.wait(0.01) is False and bar.broken\n"
+      "bar.reset(); assert not bar.broken\n"
+      "l = ts.latch(1)\n"
+      "assert not l.wait(0.01)\n"
+      "l.count_down(); assert l.wait(0)\n"
+      "ct = ts.counter(5)\n"
+      "assert ct.add(3) == 5 and ct.value == 8\n"
+      "assert ct.cas(8, 9) and ct.exchange(10) == 9\n"
+      "cc = ts.counter(0)\n"
+      "ws = []\n"
+      "for i in range(4):\n"
+      "    ws.append(threads.spawn('_tssync_mod.counter_add', args=(ts.id(cc), 300)))\n"
+      "for t in ws:\n"
+      "    threads.join(t)\n"
+      "assert cc.value == 1200\n"
+      "cond = ts.condition(lock=ts.mutex())\n"
+      "cond.acquire()\n"
+      "assert not cond.wait(0.01) and cond.lock.locked()\n"
+      "cond.release()\n"
+      "ev2 = ts.event(manual=True, name='cpp-sync-ev')\n"
+      "ev2o = ts.open('cpp-sync-ev')\n"
+      "assert isinstance(ev2o, ts.Event) and ts.id(ev2) == ts.id(ev2o)\n"
+      "ts.unlink('cpp-sync-ev')\n"
+      "sig = ts.counter(0)\n"
+      "threads.spawn('_tssync_mod.event_wait_sig', args=(ts.id(ev2), ts.id(sig), 30.0))\n"
+      "while sig.value == 0:\n"
+      "    pass\n"
+      "print('tssync-ok')\n";
+  int rc = pyl_run_source(*vm, src, (uint32_t)strlen(src), "<tssync-test>");
+  CHECK(rc == 0);
+  vm_destroy(vm);
+  pyl_threads_shutdown(true);
+  remove("_tssync_mod.pyl");
+  mark("[tssync] done\n");
+}
+
 // u32str（2026-11-24 u32str 轮）：C 层锁死跨类型不变式——同文本 u32str 与 str 的 hash
 // 必须相等（dict 键/set 元素互通的根基；参照串由本测自带的独立 UTF-8 编码器产出，
 // 不依赖被测的 pyl_u32str_to_str——它只是把 hash 抄过去，不能自证）；再在 stress+poison
@@ -8169,8 +8288,9 @@ int main(int argc, char** argv) {
     {"codec_tables", test_codec_tables},
     {"kara", test_bigint_karatsuba},
     {"threads", test_threads_spawn},
-    {"thread_shared", test_thread_shared},
-    {"shared_map", test_shared_map},
+  {"thread_shared", test_thread_shared},
+  {"shared_map", test_shared_map},
+  {"thread_shared_sync", test_thread_shared_sync},
     {"gc_registry", test_gc_registry},
     {"u32str", test_u32str},
     {"embed_roots", test_embed_roots},

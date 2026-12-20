@@ -2,6 +2,7 @@
 # 设计见 docs/线程共享数据结构.md：Buffer / Array / Queue，数据在 GC 堆外，memoryview 零拷贝。
 
 import _thread_shared as _ts
+import time as _time
 
 class Full(Exception):
     """队列已满（保留异常类型；超时路径按文档抛 TimeoutError）。"""
@@ -26,18 +27,18 @@ def queue(capacity, slot_size, name=None):
 
 
 def open(name):
-    """按名字打开已注册共享区，返回新句柄（引用计数 +1）。"""
-    return _ts.open(name)
+    """按名字打开已注册共享区，返回新句柄（引用计数 +1）；同步对象返回对应包装类。"""
+    return _wrap(_ts.open(name))
 
 
 def attach(region_id):
     """按进程内 id 打开匿名共享区（跨线程经 threads.spawn 参数传 id）。"""
-    return _ts.attach(region_id)
+    return _wrap(_ts.attach(region_id))
 
 
 def id(block):
-    """返回共享区进程内唯一 id（int，可跨线程传递）。"""
-    return _ts.region_id(block)
+    """返回共享区进程内唯一 id（int，可跨线程传递；包装类自动解包）。"""
+    return _ts.region_id(_unblock(block))
 
 
 def unlink(name):
@@ -340,3 +341,445 @@ def map_store_f64(m, key, value):
 
 def map_add_f64(m, key, delta=1.0):
     return m.add_f64(_to_bytes(key), delta)
+
+
+# ---------------- 线程级同步对象（包装类；底层为 T_SHARED 同步 Block） ----------------
+# 注意：阻塞方法阻塞当前 VM 的整个 OS 线程（含同 VM 内 Fiber）；跨线程只传 id/name，不传包装对象。
+class _Base:
+    def __init__(self, block):
+        self._block = block
+
+    def __repr__(self):
+        return repr(self._block)
+
+
+def _unblock(x):
+    if isinstance(x, _Base):
+        return x._block
+    return x
+
+
+class Mutex(_Base):
+    """跨 VM 线程互斥锁（Python Lock 语义，非递归）。"""
+
+    def __init__(self, name=None, _block=None):
+        if _block is None:
+            _Base.__init__(self, _ts.create_mutex(name))
+        else:
+            _Base.__init__(self, _block)
+
+    def acquire(self, blocking=True, timeout=None):
+        if not blocking and timeout is not None:
+            raise ValueError("can't specify a timeout for a non-blocking call")
+        return self._block._sync_mutex_acquire(blocking, timeout)
+
+    def try_acquire(self):
+        return self._block._sync_mutex_acquire(False, None)
+
+    def release(self):
+        self._block._sync_mutex_release()
+
+    def locked(self):
+        return self._block._sync_mutex_locked()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+        return False
+
+
+class RLock(_Base):
+    """跨 VM 线程递归锁（owner token + depth；同 owner 可递归获取）。"""
+
+    def __init__(self, name=None, _block=None):
+        if _block is None:
+            _Base.__init__(self, _ts.create_recursive_mutex(name))
+        else:
+            _Base.__init__(self, _block)
+
+    def acquire(self, blocking=True, timeout=None):
+        if not blocking and timeout is not None:
+            raise ValueError("can't specify a timeout for a non-blocking call")
+        return self._block._sync_recursive_acquire(blocking, timeout)
+
+    def try_acquire(self):
+        return self._block._sync_recursive_acquire(False, None)
+
+    def release(self):
+        self._block._sync_recursive_release()
+
+    def locked(self):
+        return self._block._sync_recursive_locked()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+        return False
+
+
+RecursiveMutex = RLock
+
+
+class SpinLock(_Base):
+    """短临界区自旋锁（纯原子 CAS；不进入等待层）。"""
+
+    def __init__(self, name=None, _block=None):
+        if _block is None:
+            _Base.__init__(self, _ts.create_spinlock(name))
+        else:
+            _Base.__init__(self, _block)
+
+    def acquire(self, blocking=True, timeout=None):
+        if not blocking and timeout is not None:
+            raise ValueError("can't specify a timeout for a non-blocking call")
+        return self._block._sync_spin_acquire(blocking, timeout)
+
+    def try_acquire(self):
+        return self._block._sync_spin_acquire(False, None)
+
+    def release(self):
+        self._block._sync_spin_release()
+
+    def locked(self):
+        return self._block._sync_spin_locked()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+        return False
+
+
+class _RWLockGuard:
+    def __init__(self, lock, write):
+        self._lock = lock
+        self._write = write
+
+    def __enter__(self):
+        if self._write:
+            self._lock.write_acquire()
+        else:
+            self._lock.read_acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._write:
+            self._lock.write_release()
+        else:
+            self._lock.read_release()
+        return False
+
+
+class RWLock(_Base):
+    """跨 VM 线程读写锁（写者优先；写者 owner token 校验）。"""
+
+    def __init__(self, name=None, _block=None):
+        if _block is None:
+            _Base.__init__(self, _ts.create_rwlock(name))
+        else:
+            _Base.__init__(self, _block)
+
+    def read_acquire(self, blocking=True, timeout=None):
+        if not blocking and timeout is not None:
+            raise ValueError("can't specify a timeout for a non-blocking call")
+        return self._block._sync_rw_read_acquire(blocking, timeout)
+
+    def try_read(self):
+        return self._block._sync_rw_read_acquire(False, None)
+
+    def read_release(self):
+        self._block._sync_rw_read_release()
+
+    def write_acquire(self, blocking=True, timeout=None):
+        if not blocking and timeout is not None:
+            raise ValueError("can't specify a timeout for a non-blocking call")
+        return self._block._sync_rw_write_acquire(blocking, timeout)
+
+    def try_write(self):
+        return self._block._sync_rw_write_acquire(False, None)
+
+    def write_release(self):
+        self._block._sync_rw_write_release()
+
+    def read_lock(self):
+        return _RWLockGuard(self, False)
+
+    def write_lock(self):
+        return _RWLockGuard(self, True)
+
+
+class Semaphore(_Base):
+    """跨 VM 线程计数信号量；max_value 非 None 时为有界信号量。"""
+
+    def __init__(self, value=1, max_value=None, name=None, _block=None):
+        if _block is None:
+            _Base.__init__(self, _ts.create_semaphore(value, max_value, name))
+        else:
+            _Base.__init__(self, _block)
+
+    def acquire(self, blocking=True, timeout=None):
+        if not blocking and timeout is not None:
+            raise ValueError("can't specify a timeout for a non-blocking call")
+        return self._block._sync_sem_acquire(blocking, timeout)
+
+    def try_acquire(self):
+        return self._block._sync_sem_acquire(False, None)
+
+    def release(self, n=1):
+        return self._block._sync_sem_release(n)
+
+    @property
+    def value(self):
+        return self._block._sync_sem_value()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+        return False
+
+
+class Event(_Base):
+    """跨 VM 线程事件；manual=True 为手动复位（notify_all），False 为自动复位（单等待者消费）。"""
+
+    def __init__(self, manual=True, name=None, _block=None):
+        if _block is None:
+            _Base.__init__(self, _ts.create_event(manual, name))
+        else:
+            _Base.__init__(self, _block)
+
+    def set(self):
+        self._block._sync_event_set()
+
+    def clear(self):
+        self._block._sync_event_clear()
+
+    def is_set(self):
+        return self._block._sync_event_is_set()
+
+    def wait(self, timeout=None):
+        return self._block._sync_event_wait(timeout)
+
+
+class Condition(_Base):
+    """跨 VM 线程条件变量；绑定一个 Mutex/RLock；wait 原子释放并重新获取绑定锁。"""
+
+    def __init__(self, lock=None, name=None, _block=None):
+        if _block is None:
+            if lock is None:
+                lock = Mutex()
+            if not isinstance(lock, (Mutex, RLock)):
+                raise TypeError("Condition lock must be a Mutex or RLock")
+            _Base.__init__(self, _ts.create_condition(lock._block, name))
+            self._lock = lock
+        else:
+            _Base.__init__(self, _block)
+            self._lock = _wrap(self._block._sync_cond_lock())
+
+    @property
+    def lock(self):
+        return self._lock
+
+    def acquire(self, blocking=True, timeout=None):
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self):
+        return self._lock.release()
+
+    def wait(self, timeout=None):
+        return self._block._sync_cond_wait(timeout)
+
+    def wait_for(self, predicate, timeout=None):
+        result = predicate()
+        if result:
+            return result
+        if timeout is None:
+            while not result:
+                self.wait()
+                result = predicate()
+            return result
+        end = _time.monotonic() + timeout
+        while not result:
+            remaining = end - _time.monotonic()
+            if remaining <= 0:
+                return result
+            self.wait(remaining)
+            result = predicate()
+        return result
+
+    def notify(self, n=1):
+        self._block._sync_cond_notify(n)
+
+    def notify_all(self):
+        self._block._sync_cond_notify_all()
+
+    def __enter__(self):
+        self._lock.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return self._lock.__exit__(exc_type, exc, tb)
+
+
+class Barrier(_Base):
+    """跨 VM 线程可复用栅栏；wait 成功返回参与者索引，超时/破坏返回 False。"""
+
+    def __init__(self, parties=None, name=None, _block=None):
+        if _block is None:
+            if parties is None:
+                raise TypeError("Barrier() missing required argument 'parties'")
+            _Base.__init__(self, _ts.create_barrier(parties, name))
+        else:
+            _Base.__init__(self, _block)
+
+    def wait(self, timeout=None):
+        return self._block._sync_barrier_wait(timeout)
+
+    def reset(self):
+        self._block._sync_barrier_reset()
+
+    @property
+    def parties(self):
+        return self._block._sync_barrier_parties()
+
+    @property
+    def broken(self):
+        return self._block._sync_barrier_broken()
+
+
+class Latch(_Base):
+    """跨 VM 线程一次性门闩（倒计时到 0 后所有等待者返回 True）。"""
+
+    def __init__(self, count=None, name=None, _block=None):
+        if _block is None:
+            if count is None:
+                raise TypeError("Latch() missing required argument 'count'")
+            _Base.__init__(self, _ts.create_latch(count, name))
+        else:
+            _Base.__init__(self, _block)
+
+    def count_down(self, n=1):
+        self._block._sync_latch_count_down(n)
+
+    def wait(self, timeout=None):
+        return self._block._sync_latch_wait(timeout)
+
+    @property
+    def count(self):
+        return self._block._sync_latch_count()
+
+
+class Counter(_Base):
+    """跨 VM 线程 64 位有符号原子计数器（溢出按二补码回绕）。"""
+
+    def __init__(self, value=0, name=None, _block=None):
+        if _block is None:
+            _Base.__init__(self, _ts.create_counter(value, name))
+        else:
+            _Base.__init__(self, _block)
+
+    @property
+    def value(self):
+        return self._block._sync_counter_load()
+
+    def load(self):
+        return self._block._sync_counter_load()
+
+    def store(self, value):
+        self._block._sync_counter_store(value)
+
+    def add(self, delta=1):
+        return self._block._sync_counter_add(delta)
+
+    def sub(self, delta=1):
+        return self._block._sync_counter_add(-delta)
+
+    def inc(self):
+        return self._block._sync_counter_add(1) + 1
+
+    def dec(self):
+        return self._block._sync_counter_add(-1) - 1
+
+    def exchange(self, value):
+        return self._block._sync_counter_exchange(value)
+
+    def cas(self, old, new):
+        return self._block._sync_counter_cas(old, new)
+
+
+def mutex(name=None):
+    return Mutex(name)
+
+
+def recursive_mutex(name=None):
+    return RLock(name)
+
+
+def rlock(name=None):
+    return RLock(name)
+
+
+def rwlock(name=None):
+    return RWLock(name)
+
+
+def spinlock(name=None):
+    return SpinLock(name)
+
+
+def semaphore(value=1, max_value=None, name=None):
+    return Semaphore(value, max_value, name)
+
+
+def event(manual=True, name=None):
+    return Event(manual, name)
+
+
+def condition(lock=None, name=None):
+    return Condition(lock, name)
+
+
+def barrier(parties, name=None):
+    return Barrier(parties, name)
+
+
+def latch(count, name=None):
+    return Latch(count, name)
+
+
+def counter(value=0, name=None):
+    return Counter(value, name)
+
+
+_SYNC_WRAPPERS = {
+    'mutex': Mutex,
+    'rwlock': RWLock,
+    'recursive_mutex': RLock,
+    'spinlock': SpinLock,
+    'semaphore': Semaphore,
+    'event_manual': Event,
+    'event_auto': Event,
+    'condition': Condition,
+    'barrier': Barrier,
+    'latch': Latch,
+    'counter': Counter,
+}
+
+
+def _wrap(block):
+    if block is None:
+        return None
+    cls = _SYNC_WRAPPERS.get(block.kind)
+    if cls is None:
+        return block
+    return cls(_block=block)

@@ -8,8 +8,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -20,11 +22,19 @@ namespace pyl {
 
 namespace {
 
+// 进程内等待节点（thread_shared 同步原语）：每 region 一个，仅进程内，不放进共享数据区。
+// 配套 TsRegistry::parks 的 side map；statics 故意泄漏到进程结束。
+struct TsWaitPark {
+    std::mutex mu;
+    std::condition_variable cv;
+};
+
 // ---------------- 进程级注册表与关闭标志 ----------------
 struct TsRegistry {
     std::mutex mu;
     std::unordered_map<uint64_t, ThreadSharedRegion *> by_id;
     std::unordered_map<std::string, ThreadSharedRegion *> by_name;
+    std::unordered_map<uint64_t, std::shared_ptr<TsWaitPark>> parks;
     uint64_t next_id = 1;
 };
 
@@ -35,6 +45,7 @@ static TsRegistry &ts_reg() {
 }
 
 static std::atomic<bool> g_shutdown{false};
+static std::atomic<uint64_t> g_next_owner_token{1};
 
 static inline uint64_t align_up64(uint64_t v, uint64_t a) { return (v + (a - 1)) & ~(a - 1); }
 
@@ -44,6 +55,52 @@ static void ts_free_region(ThreadSharedRegion *r) {
     r->raw_alloc = nullptr;
     r->magic = 0;
     free(raw);
+}
+
+static std::shared_ptr<TsWaitPark> ts_get_park(ThreadSharedRegion *r) {
+    TsRegistry &reg = ts_reg();
+    std::shared_ptr<TsWaitPark> p;
+    {
+        std::lock_guard<std::mutex> lk(reg.mu);
+        auto &slot = reg.parks[r->id];
+        if (!slot)
+            slot = std::make_shared<TsWaitPark>();
+        p = slot;
+    }
+    return p;
+}
+
+// 调用方持 reg.mu：把 refs 已归零的 region 从注册表摘除，并把 condition→绑定 mutex 的引用递减。
+// 真正 free 由调用方在锁外统一执行（dead 收集，最多 2 项：condition 及其绑定 mutex）。
+static void ts_detach_dead_locked(TsRegistry &reg, ThreadSharedRegion *r,
+                                  std::vector<ThreadSharedRegion *> &dead) {
+    if (!r || r->magic != TS_REGION_MAGIC)
+        return;
+    uint64_t bound_mid = 0;
+    if (r->kind == SHARED_KIND_CONDITION) {
+        TsConditionCtrl *c = (TsConditionCtrl *)((uint8_t *)r + r->data_off);
+        bound_mid = c->mutex_id;
+    }
+    auto it = reg.by_id.find(r->id);
+    if (it != reg.by_id.end() && it->second == r)
+        reg.by_id.erase(it);
+    auto nit = reg.by_name.find(r->name);
+    if (nit != reg.by_name.end() && nit->second == r)
+        reg.by_name.erase(nit);
+    reg.parks.erase(r->id);
+    r->magic = 0;
+    dead.push_back(r);
+    if (bound_mid) {
+        auto mit = reg.by_id.find(bound_mid);
+        if (mit != reg.by_id.end()) {
+            ThreadSharedRegion *m = mit->second;
+            if (m && m->magic == TS_REGION_MAGIC && m->refs > 0) {
+                m->refs--;
+                if (m->refs == 0)
+                    ts_detach_dead_locked(reg, m, dead);
+            }
+        }
+    }
 }
 
 static ThreadSharedRegion *ts_alloc_region(VM &vm, uint32_t kind, uint32_t elem_size, uint32_t elem_count,
@@ -409,15 +466,8 @@ static SharedObj *ts_self_obj_impl(VM &vm, uint32_t args_base, const char *who, 
         pyl_error(vm, EXC_TYPE, "%s requires a thread_shared Block", who);
     SharedObj *s = (SharedObj *)v_ptr(sv);
     if (want_kind != 0xFFFFFFFFu && s->kind != want_kind) {
-        const char *actual = s->kind == SHARED_KIND_BUFFER  ? "Buffer"
-                             : s->kind == SHARED_KIND_ARRAY ? "Array"
-                             : s->kind == SHARED_KIND_QUEUE ? "Queue"
-                                                            : "SharedMap";
-        const char *need = want_kind == SHARED_KIND_BUFFER  ? "Buffer"
-                           : want_kind == SHARED_KIND_ARRAY ? "Array"
-                           : want_kind == SHARED_KIND_QUEUE ? "Queue"
-                                                            : "SharedMap";
-        pyl_error(vm, EXC_TYPE, "%s requires a %s block, not %s", who, need, actual);
+        pyl_error(vm, EXC_TYPE, "%s requires a %s block, not %s", who, ts_kind_name(want_kind),
+                  ts_kind_name(s->kind));
     }
     return s;
 }
@@ -440,6 +490,82 @@ static Value ts_map_num_add_impl(VM &vm, uint32_t args_base, int nargs, Handle<D
 static Value m_ts_map_put(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 
 static inline ThreadSharedRegion *ts_region_of(SharedObj *s) { return (ThreadSharedRegion *)s->region; }
+
+template <class T> static inline T *ts_ctrl_of(ThreadSharedRegion *r) {
+    return (T *)((uint8_t *)r + r->data_off);
+}
+
+// ---------------- 同步原语等待辅助（仅进程内线程级；见 docs/线程共享数据结构.md） ----------------
+static inline bool ts_shared_sync_kind_ok(uint32_t kind) { return pyl_shared_kind_is_sync(kind); }
+
+// 统一等待循环：调用方已持 park.mu 并持有 unique_lock；pred 在 park.mu 下执行（纯读取状态）。
+// 返回 1=谓词成立（仍持锁），0=超时，-1=shutdown（仍持锁，调用方解锁后抛 RuntimeError）。
+// 等待期间按 ~25ms 分片释放 park.mu 调用 pyl_gc_poll；不跨 poll 保留派生数据指针（状态在 region 稳定内存）。
+template <class Pred>
+static int ts_park_wait(VM &vm, TsWaitPark &park, std::unique_lock<std::mutex> &lk, const TsTimeout &to,
+                        Pred pred) {
+    for (;;) {
+        if (pred())
+            return 1;
+        if (g_shutdown.load(std::memory_order_acquire))
+            return -1;
+        auto now = std::chrono::steady_clock::now();
+        if (!to.infinite && now >= to.deadline)
+            return 0;
+        auto target = now + std::chrono::milliseconds(25);
+        if (!to.infinite && to.deadline < target)
+            target = to.deadline;
+        park.cv.wait_until(lk, target, [&] {
+            return pred() || g_shutdown.load(std::memory_order_acquire);
+        });
+        if (pred())
+            return 1;
+        if (g_shutdown.load(std::memory_order_acquire))
+            return -1;
+        now = std::chrono::steady_clock::now();
+        if (!to.infinite && now >= to.deadline)
+            return 0;
+        // 分片到期且状态仍未满足：释放等待锁后响应 GC/Ctrl+C，再重新检查。
+        lk.unlock();
+        pyl_gc_poll(vm);
+        lk.lock();
+    }
+}
+
+static void ts_sync_acquire_args(VM &vm, uint32_t args_base, int nargs, const char *who, bool &blocking,
+                                 TsTimeout &to) {
+    blocking = true;
+    to = TsTimeout{};
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "%s() takes at most 2 arguments (%d given)", who, nargs - 1);
+    if (nargs >= 2) {
+        Value bv = vm.co->vs.slots[args_base + 1];
+        if (!v_is_bool(bv))
+            pyl_error(vm, EXC_TYPE, "%s blocking must be bool", who);
+        blocking = (bv == VAL_TRUE);
+    }
+    if (nargs >= 3) {
+        Value tv = vm.co->vs.slots[args_base + 2];
+        if (blocking)
+            to = ts_parse_timeout(vm, tv);
+    }
+}
+
+static TsTimeout ts_sync_timeout_arg(VM &vm, uint32_t args_base, int nargs, const char *who) {
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "%s() takes at most 1 argument (%d given)", who, nargs - 1);
+    if (nargs >= 2) {
+        Value tv = vm.co->vs.slots[args_base + 1];
+        return ts_parse_timeout(vm, tv);
+    }
+    return TsTimeout{};
+}
+
+static void ts_sync_check_call(VM &vm, int nargs, const char *who, int max_args) {
+    if (nargs > max_args + 1)
+        pyl_error(vm, EXC_TYPE, "%s() takes at most %d argument%s (%d given)", who, max_args, max_args == 1 ? "" : "s",
+                  nargs - 1);
+}
 
 // ---------------- 原生工厂 ----------------
 static Value n_ts_create_buffer(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
@@ -569,6 +695,237 @@ static Value n_ts_create_map(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
     return v_ptrv(s);
 }
 
+static ThreadSharedRegion *ts_sync_alloc_begin(VM &vm, uint32_t kind, bool has_name, const char *nm, SharedObj **out_s) {
+    SharedObj *s = (SharedObj *)gc_alloc(vm, T_SHARED, sizeof(SharedObj));
+    ts_handle_clear(s);
+    ThreadSharedRegion *r =
+        ts_alloc_region(vm, kind, 1, 0, 0, 0, 0, (uint64_t)TS_SYNC_CTRL_BYTES, has_name ? nm : nullptr);
+    r->tc = 'B';
+    *out_s = s;
+    return r;
+}
+
+static Value ts_sync_alloc_finish(VM &vm, SharedObj *s, ThreadSharedRegion *r, bool has_name) {
+    ts_register_region(vm, r, has_name);
+    ts_handle_fill(s, r);
+    return v_ptrv(s);
+}
+
+static Value n_ts_create_mutex(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs > 1)
+        pyl_error(vm, EXC_TYPE, "create_mutex() takes at most 1 argument (%d given)", nargs);
+    Value nv = nargs >= 1 ? TSARG(0) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &nv, kw, "name", "create_mutex");
+    char nm[96];
+    bool has_name = ts_name_arg(vm, nv, nm, "create_mutex");
+    SharedObj *s = nullptr;
+    ThreadSharedRegion *r = ts_sync_alloc_begin(vm, SHARED_KIND_MUTEX, has_name, nm, &s);
+    TsMutexCtrl *c = ts_ctrl_of<TsMutexCtrl>(r);
+    c->state = 0;
+    return ts_sync_alloc_finish(vm, s, r, has_name);
+}
+
+static Value n_ts_create_recursive_mutex(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs > 1)
+        pyl_error(vm, EXC_TYPE, "create_recursive_mutex() takes at most 1 argument (%d given)", nargs);
+    Value nv = nargs >= 1 ? TSARG(0) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &nv, kw, "name", "create_recursive_mutex");
+    char nm[96];
+    bool has_name = ts_name_arg(vm, nv, nm, "create_recursive_mutex");
+    SharedObj *s = nullptr;
+    ThreadSharedRegion *r = ts_sync_alloc_begin(vm, SHARED_KIND_RECURSIVE_MUTEX, has_name, nm, &s);
+    TsRecursiveMutexCtrl *c = ts_ctrl_of<TsRecursiveMutexCtrl>(r);
+    c->state = 0;
+    c->depth = 0;
+    c->owner_token = 0;
+    return ts_sync_alloc_finish(vm, s, r, has_name);
+}
+
+static Value n_ts_create_rwlock(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs > 1)
+        pyl_error(vm, EXC_TYPE, "create_rwlock() takes at most 1 argument (%d given)", nargs);
+    Value nv = nargs >= 1 ? TSARG(0) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &nv, kw, "name", "create_rwlock");
+    char nm[96];
+    bool has_name = ts_name_arg(vm, nv, nm, "create_rwlock");
+    SharedObj *s = nullptr;
+    ThreadSharedRegion *r = ts_sync_alloc_begin(vm, SHARED_KIND_RWLOCK, has_name, nm, &s);
+    TsRwLockCtrl *c = ts_ctrl_of<TsRwLockCtrl>(r);
+    c->state = 0;
+    c->reader_count = 0;
+    c->waiting_writers = 0;
+    c->writer_owner = 0;
+    return ts_sync_alloc_finish(vm, s, r, has_name);
+}
+
+static Value n_ts_create_spinlock(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs > 1)
+        pyl_error(vm, EXC_TYPE, "create_spinlock() takes at most 1 argument (%d given)", nargs);
+    Value nv = nargs >= 1 ? TSARG(0) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &nv, kw, "name", "create_spinlock");
+    char nm[96];
+    bool has_name = ts_name_arg(vm, nv, nm, "create_spinlock");
+    SharedObj *s = nullptr;
+    ThreadSharedRegion *r = ts_sync_alloc_begin(vm, SHARED_KIND_SPINLOCK, has_name, nm, &s);
+    TsSpinLockCtrl *c = ts_ctrl_of<TsSpinLockCtrl>(r);
+    c->state = 0;
+    return ts_sync_alloc_finish(vm, s, r, has_name);
+}
+
+static Value n_ts_create_semaphore(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "create_semaphore() takes at most 3 arguments (%d given)", nargs);
+    int64_t value = 1;
+    if (nargs >= 1) {
+        if (!v_as_int64(vm, TSARG(0), &value))
+            pyl_error(vm, EXC_TYPE, "semaphore value must be an integer");
+        if (value < 0)
+            pyl_error(vm, EXC_VALUE, "semaphore value must be >= 0");
+    }
+    int64_t maxv = 0;
+    if (nargs >= 2) {
+        Value mv = TSARG(1);
+        if (mv != VAL_NONE && mv != VAL_UNDEF) {
+            if (!v_as_int64(vm, mv, &maxv))
+                pyl_error(vm, EXC_TYPE, "semaphore max_value must be an integer or None");
+            if (maxv <= 0 || maxv < value)
+                pyl_error(vm, EXC_VALUE, "semaphore max_value must be >= value and > 0");
+        }
+    }
+    Value nv = nargs >= 3 ? TSARG(2) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &nv, kw, "name", "create_semaphore");
+    char nm[96];
+    bool has_name = ts_name_arg(vm, nv, nm, "create_semaphore");
+    SharedObj *s = nullptr;
+    ThreadSharedRegion *r = ts_sync_alloc_begin(vm, SHARED_KIND_SEMAPHORE, has_name, nm, &s);
+    TsSemaphoreCtrl *c = ts_ctrl_of<TsSemaphoreCtrl>(r);
+    c->count = (uint64_t)value;
+    c->max_value = (uint64_t)maxv;
+    return ts_sync_alloc_finish(vm, s, r, has_name);
+}
+
+static Value n_ts_create_event(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "create_event() takes at most 2 arguments (%d given)", nargs);
+    bool manual = true;
+    if (nargs >= 1) {
+        Value mv = TSARG(0);
+        if (!v_is_bool(mv))
+            pyl_error(vm, EXC_TYPE, "event manual must be bool");
+        manual = (mv == VAL_TRUE);
+    }
+    Value nv = nargs >= 2 ? TSARG(1) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &nv, kw, "name", "create_event");
+    char nm[96];
+    bool has_name = ts_name_arg(vm, nv, nm, "create_event");
+    SharedObj *s = nullptr;
+    ThreadSharedRegion *r =
+        ts_sync_alloc_begin(vm, manual ? SHARED_KIND_EVENT_MANUAL : SHARED_KIND_EVENT_AUTO, has_name, nm, &s);
+    TsEventCtrl *c = ts_ctrl_of<TsEventCtrl>(r);
+    c->set = 0;
+    return ts_sync_alloc_finish(vm, s, r, has_name);
+}
+
+static Value n_ts_create_condition(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "create_condition() missing required argument 'lock'");
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "create_condition() takes at most 2 arguments (%d given)", nargs);
+    Value lv = TSARG(0);
+    if (!(v_is_ptr(lv) && v_ptr(lv)->tt == T_SHARED))
+        pyl_error(vm, EXC_TYPE, "condition lock must be a thread_shared Mutex or RecursiveMutex");
+    SharedObj *ls = (SharedObj *)v_ptr(lv);
+    if (ls->kind != SHARED_KIND_MUTEX && ls->kind != SHARED_KIND_RECURSIVE_MUTEX)
+        pyl_error(vm, EXC_TYPE, "condition lock must be a Mutex or RecursiveMutex, not %s", ts_kind_name(ls->kind));
+    ThreadSharedRegion *mr = ts_region_of(ls);
+    uint64_t mid = mr->id;
+    Value nv = nargs >= 2 ? TSARG(1) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &nv, kw, "name", "create_condition");
+    char nm[96];
+    bool has_name = ts_name_arg(vm, nv, nm, "create_condition");
+    SharedObj *s = nullptr;
+    ThreadSharedRegion *r = ts_sync_alloc_begin(vm, SHARED_KIND_CONDITION, has_name, nm, &s);
+    TsConditionCtrl *c = ts_ctrl_of<TsConditionCtrl>(r);
+    c->seq = 0;
+    c->mutex_id = mid;
+    Value out = ts_sync_alloc_finish(vm, s, r, has_name);
+    // condition 额外持有绑定 mutex 的 region 引用（不依赖调用方继续持有 lock 句柄）
+    TsRegistry &reg = ts_reg();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    auto mit = reg.by_id.find(mid);
+    if (mit != reg.by_id.end() && mit->second == mr && mr->magic == TS_REGION_MAGIC)
+        mr->refs++;
+    return out;
+}
+
+static Value n_ts_create_barrier(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "create_barrier() missing required argument 'parties'");
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "create_barrier() takes at most 2 arguments (%d given)", nargs);
+    int64_t parties = 0;
+    if (!v_as_int64(vm, TSARG(0), &parties))
+        pyl_error(vm, EXC_TYPE, "barrier parties must be an integer");
+    if (parties < 1 || parties > 0x3FFFFFFFll)
+        pyl_error(vm, EXC_VALUE, "barrier parties must be in [1, 2^30)");
+    Value nv = nargs >= 2 ? TSARG(1) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &nv, kw, "name", "create_barrier");
+    char nm[96];
+    bool has_name = ts_name_arg(vm, nv, nm, "create_barrier");
+    SharedObj *s = nullptr;
+    ThreadSharedRegion *r = ts_sync_alloc_begin(vm, SHARED_KIND_BARRIER, has_name, nm, &s);
+    TsBarrierCtrl *c = ts_ctrl_of<TsBarrierCtrl>(r);
+    c->parties = (uint32_t)parties;
+    c->arrived = 0;
+    c->generation = 0;
+    c->waiting = 0;
+    c->broken = 0;
+    return ts_sync_alloc_finish(vm, s, r, has_name);
+}
+
+static Value n_ts_create_latch(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "create_latch() missing required argument 'count'");
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "create_latch() takes at most 2 arguments (%d given)", nargs);
+    int64_t count = 0;
+    if (!v_as_int64(vm, TSARG(0), &count))
+        pyl_error(vm, EXC_TYPE, "latch count must be an integer");
+    if (count < 0 || count > 0xFFFFFFFFll)
+        pyl_error(vm, EXC_VALUE, "latch count must be in [0, 2^32-1]");
+    Value nv = nargs >= 2 ? TSARG(1) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &nv, kw, "name", "create_latch");
+    char nm[96];
+    bool has_name = ts_name_arg(vm, nv, nm, "create_latch");
+    SharedObj *s = nullptr;
+    ThreadSharedRegion *r = ts_sync_alloc_begin(vm, SHARED_KIND_LATCH, has_name, nm, &s);
+    TsLatchCtrl *c = ts_ctrl_of<TsLatchCtrl>(r);
+    c->remaining = (uint32_t)count;
+    return ts_sync_alloc_finish(vm, s, r, has_name);
+}
+
+static Value n_ts_create_counter(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "create_counter() takes at most 2 arguments (%d given)", nargs);
+    int64_t value = 0;
+    if (nargs >= 1) {
+        Value vv = TSARG(0);
+        if (vv != VAL_NONE && vv != VAL_UNDEF) {
+            if (!v_as_int64(vm, vv, &value))
+                pyl_error(vm, EXC_TYPE, "counter value must be an integer");
+        }
+    }
+    Value nv = nargs >= 2 ? TSARG(1) : VAL_UNDEF;
+    ts_apply_one_kw(vm, &nv, kw, "name", "create_counter");
+    char nm[96];
+    bool has_name = ts_name_arg(vm, nv, nm, "create_counter");
+    SharedObj *s = nullptr;
+    ThreadSharedRegion *r = ts_sync_alloc_begin(vm, SHARED_KIND_COUNTER, has_name, nm, &s);
+    TsCounterCtrl *c = ts_ctrl_of<TsCounterCtrl>(r);
+    c->value = value;
+    return ts_sync_alloc_finish(vm, s, r, has_name);
+}
+
 static Value n_ts_open(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs != 1)
         pyl_error(vm, EXC_TYPE, "open() takes exactly 1 argument");
@@ -644,7 +1001,7 @@ static Value n_ts_unlink(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Str *ns = ts_need_str(vm, TSARG(0), "unlink");
     if (ns->len > 95)
         pyl_error(vm, EXC_VALUE, "shared region name too long (max 95 bytes)");
-    ThreadSharedRegion *freed = nullptr;
+    std::vector<ThreadSharedRegion *> dead;
     bool not_found = false;
     {
         TsRegistry &reg = ts_reg();
@@ -659,19 +1016,16 @@ static Value n_ts_unlink(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
             if (r) {
                 if (r->magic == TS_REGION_MAGIC && r->refs > 0) {
                     r->refs--;
-                    if (r->refs == 0) {
-                        reg.by_id.erase(r->id);
-                        r->magic = 0;
-                        freed = r;
-                    }
+                    if (r->refs == 0)
+                        ts_detach_dead_locked(reg, r, dead);
                 }
             }
         }
     }
     if (not_found)
         pyl_error(vm, EXC_VALUE, "unknown shared region name");
-    if (freed)
-        ts_free_region(freed);
+    for (ThreadSharedRegion *d : dead)
+        ts_free_region(d);
     return VAL_NONE;
 }
 
@@ -2161,6 +2515,830 @@ TS_MAP_NUM_FUNCS(f64, 8, 2)
 
 #undef TS_MAP_NUM_FUNCS
 
+// ---------------- 同步原语方法（线程级；64 位 owner token + 独立 state） ----------------
+static SharedObj *ts_sync_event_self(VM &vm, uint32_t args_base, const char *who) {
+    SharedObj *s = ts_self_obj_impl(vm, args_base, who, 0xFFFFFFFFu);
+    if (s->kind != SHARED_KIND_EVENT_MANUAL && s->kind != SHARED_KIND_EVENT_AUTO)
+        pyl_error(vm, EXC_TYPE, "%s requires an Event block, not %s", who, ts_kind_name(s->kind));
+    return s;
+}
+
+static Value m_ts_sync_mutex_acquire(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    bool blocking = true;
+    TsTimeout to;
+    ts_sync_acquire_args(vm, args_base, nargs, "mutex.acquire", blocking, to);
+    SharedObj *s = ts_self_obj(vm, "mutex.acquire", SHARED_KIND_MUTEX);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsMutexCtrl *c = ts_ctrl_of<TsMutexCtrl>(r);
+    auto park = ts_get_park(r);
+    std::unique_lock<std::mutex> lk(park->mu);
+    if (c->state == 0) {
+        c->state = 1;
+        return VAL_TRUE;
+    }
+    if (!blocking)
+        return VAL_FALSE;
+    int wr = ts_park_wait(vm, *park, lk, to, [&] { return c->state == 0; });
+    if (wr == 1) {
+        c->state = 1;
+        return VAL_TRUE;
+    }
+    lk.unlock();
+    if (wr == -1)
+        pyl_error(vm, EXC_RUNTIME, "thread_shared is shutting down");
+    return VAL_FALSE;
+}
+
+static Value m_ts_sync_mutex_release(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "mutex.release", 0);
+    SharedObj *s = ts_self_obj(vm, "mutex.release", SHARED_KIND_MUTEX);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsMutexCtrl *c = ts_ctrl_of<TsMutexCtrl>(r);
+    auto park = ts_get_park(r);
+    bool bad = false;
+    {
+        std::lock_guard<std::mutex> lk(park->mu);
+        if (c->state != 1)
+            bad = true;
+        else {
+            c->state = 0;
+            park->cv.notify_one();
+        }
+    }
+    if (bad)
+        pyl_error(vm, EXC_RUNTIME, "release unlocked Mutex");
+    return VAL_NONE;
+}
+
+static Value m_ts_sync_mutex_locked(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "mutex.locked", 0);
+    SharedObj *s = ts_self_obj(vm, "mutex.locked", SHARED_KIND_MUTEX);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsMutexCtrl *c = ts_ctrl_of<TsMutexCtrl>(r);
+    auto park = ts_get_park(r);
+    std::lock_guard<std::mutex> lk(park->mu);
+    return c->state != 0 ? VAL_TRUE : VAL_FALSE;
+}
+
+static Value m_ts_sync_recursive_acquire(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    bool blocking = true;
+    TsTimeout to;
+    ts_sync_acquire_args(vm, args_base, nargs, "rlock.acquire", blocking, to);
+    SharedObj *s = ts_self_obj(vm, "rlock.acquire", SHARED_KIND_RECURSIVE_MUTEX);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsRecursiveMutexCtrl *c = ts_ctrl_of<TsRecursiveMutexCtrl>(r);
+    uint64_t me = pyl_thread_shared_owner_token(vm);
+    auto park = ts_get_park(r);
+    std::unique_lock<std::mutex> lk(park->mu);
+    if (c->state == 0) {
+        c->state = 1;
+        c->owner_token = me;
+        c->depth = 1;
+        return VAL_TRUE;
+    }
+    if (c->state == 1 && c->owner_token == me) {
+        c->depth++;
+        return VAL_TRUE;
+    }
+    if (!blocking)
+        return VAL_FALSE;
+    int wr = ts_park_wait(vm, *park, lk, to, [&] { return c->state == 0; });
+    if (wr == 1) {
+        c->state = 1;
+        c->owner_token = me;
+        c->depth = 1;
+        return VAL_TRUE;
+    }
+    lk.unlock();
+    if (wr == -1)
+        pyl_error(vm, EXC_RUNTIME, "thread_shared is shutting down");
+    return VAL_FALSE;
+}
+
+static Value m_ts_sync_recursive_release(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "rlock.release", 0);
+    SharedObj *s = ts_self_obj(vm, "rlock.release", SHARED_KIND_RECURSIVE_MUTEX);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsRecursiveMutexCtrl *c = ts_ctrl_of<TsRecursiveMutexCtrl>(r);
+    uint64_t me = pyl_thread_shared_owner_token(vm);
+    auto park = ts_get_park(r);
+    bool bad = false;
+    {
+        std::lock_guard<std::mutex> lk(park->mu);
+        if (c->state != 1 || c->owner_token != me || c->depth == 0)
+            bad = true;
+        else {
+            c->depth--;
+            if (c->depth == 0) {
+                c->owner_token = 0;
+                c->state = 0;
+                park->cv.notify_one();
+            }
+        }
+    }
+    if (bad)
+        pyl_error(vm, EXC_RUNTIME, "release unlocked or unowned RecursiveMutex");
+    return VAL_NONE;
+}
+
+static Value m_ts_sync_recursive_locked(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "rlock.locked", 0);
+    SharedObj *s = ts_self_obj(vm, "rlock.locked", SHARED_KIND_RECURSIVE_MUTEX);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsRecursiveMutexCtrl *c = ts_ctrl_of<TsRecursiveMutexCtrl>(r);
+    auto park = ts_get_park(r);
+    std::lock_guard<std::mutex> lk(park->mu);
+    return c->state != 0 ? VAL_TRUE : VAL_FALSE;
+}
+
+static Value m_ts_sync_spin_acquire(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    bool blocking = true;
+    TsTimeout to;
+    ts_sync_acquire_args(vm, args_base, nargs, "spinlock.acquire", blocking, to);
+    SharedObj *s = ts_self_obj(vm, "spinlock.acquire", SHARED_KIND_SPINLOCK);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsSpinLockCtrl *c = ts_ctrl_of<TsSpinLockCtrl>(r);
+    std::atomic_ref<uint32_t> st(c->state);
+    uint64_t spins = 0;
+    for (;;) {
+        uint32_t exp = 0;
+        if (st.compare_exchange_weak(exp, 1, std::memory_order_acq_rel, std::memory_order_acquire))
+            return VAL_TRUE;
+        if (!blocking)
+            return VAL_FALSE;
+        if (g_shutdown.load(std::memory_order_acquire))
+            pyl_error(vm, EXC_RUNTIME, "thread_shared is shutting down");
+        if (!to.infinite && std::chrono::steady_clock::now() >= to.deadline)
+            return VAL_FALSE;
+        spins++;
+        if (spins < 64) {
+            std::this_thread::yield();
+        } else {
+            if ((spins & 255) == 0)
+                pyl_gc_poll(vm);
+            std::this_thread::sleep_for(std::chrono::microseconds(spins > 4096 ? 250 : 25));
+        }
+    }
+}
+
+static Value m_ts_sync_spin_release(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "spinlock.release", 0);
+    SharedObj *s = ts_self_obj(vm, "spinlock.release", SHARED_KIND_SPINLOCK);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsSpinLockCtrl *c = ts_ctrl_of<TsSpinLockCtrl>(r);
+    std::atomic_ref<uint32_t> st(c->state);
+    uint32_t exp = 1;
+    if (!st.compare_exchange_strong(exp, 0, std::memory_order_release, std::memory_order_acquire))
+        pyl_error(vm, EXC_RUNTIME, "release unlocked SpinLock");
+    return VAL_NONE;
+}
+
+static Value m_ts_sync_spin_locked(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "spinlock.locked", 0);
+    SharedObj *s = ts_self_obj(vm, "spinlock.locked", SHARED_KIND_SPINLOCK);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsSpinLockCtrl *c = ts_ctrl_of<TsSpinLockCtrl>(r);
+    return std::atomic_ref<uint32_t>(c->state).load(std::memory_order_acquire) != 0 ? VAL_TRUE : VAL_FALSE;
+}
+
+static Value m_ts_sync_sem_acquire(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    bool blocking = true;
+    TsTimeout to;
+    ts_sync_acquire_args(vm, args_base, nargs, "semaphore.acquire", blocking, to);
+    SharedObj *s = ts_self_obj(vm, "semaphore.acquire", SHARED_KIND_SEMAPHORE);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsSemaphoreCtrl *c = ts_ctrl_of<TsSemaphoreCtrl>(r);
+    auto park = ts_get_park(r);
+    std::unique_lock<std::mutex> lk(park->mu);
+    if (c->count > 0) {
+        c->count--;
+        return VAL_TRUE;
+    }
+    if (!blocking)
+        return VAL_FALSE;
+    int wr = ts_park_wait(vm, *park, lk, to, [&] { return c->count > 0; });
+    if (wr == 1) {
+        c->count--;
+        return VAL_TRUE;
+    }
+    lk.unlock();
+    if (wr == -1)
+        pyl_error(vm, EXC_RUNTIME, "thread_shared is shutting down");
+    return VAL_FALSE;
+}
+
+static Value m_ts_sync_sem_release(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    int64_t n = 1;
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "semaphore.release() takes at most 1 argument (%d given)", nargs - 1);
+    if (nargs >= 2) {
+        if (!v_as_int64(vm, ARG(1), &n))
+            pyl_error(vm, EXC_TYPE, "semaphore release count must be an integer");
+        if (n <= 0)
+            pyl_error(vm, EXC_VALUE, "semaphore release count must be > 0");
+    }
+    SharedObj *s = ts_self_obj(vm, "semaphore.release", SHARED_KIND_SEMAPHORE);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsSemaphoreCtrl *c = ts_ctrl_of<TsSemaphoreCtrl>(r);
+    auto park = ts_get_park(r);
+    bool overflow = false;
+    {
+        std::lock_guard<std::mutex> lk(park->mu);
+        uint64_t add = (uint64_t)n;
+        if (c->max_value && (uint64_t)n > c->max_value - c->count)
+            overflow = true;
+        else {
+            c->count += add;
+            if (add == 1)
+                park->cv.notify_one();
+            else
+                park->cv.notify_all();
+        }
+    }
+    if (overflow)
+        pyl_error(vm, EXC_VALUE, "semaphore released too many times");
+    return VAL_NONE;
+}
+
+static Value m_ts_sync_sem_value(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "semaphore.value", 0);
+    SharedObj *s = ts_self_obj(vm, "semaphore.value", SHARED_KIND_SEMAPHORE);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsSemaphoreCtrl *c = ts_ctrl_of<TsSemaphoreCtrl>(r);
+    auto park = ts_get_park(r);
+    uint64_t v;
+    {
+        std::lock_guard<std::mutex> lk(park->mu);
+        v = c->count;
+    }
+    if (v > (uint64_t)INT64_MAX)
+        return v_ptrv(bi_from_u64(vm, v));
+    return pyl_int(vm, (int64_t)v);
+}
+
+static Value m_ts_sync_event_set(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "event.set", 0);
+    SharedObj *s = ts_sync_event_self(vm, args_base, "event.set");
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsEventCtrl *c = ts_ctrl_of<TsEventCtrl>(r);
+    auto park = ts_get_park(r);
+    std::lock_guard<std::mutex> lk(park->mu);
+    if (s->kind == SHARED_KIND_EVENT_MANUAL) {
+        c->set = 1;
+        park->cv.notify_all();
+    } else if (c->set == 0) {
+        c->set = 1;
+        park->cv.notify_one();
+    }
+    return VAL_NONE;
+}
+
+static Value m_ts_sync_event_clear(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "event.clear", 0);
+    SharedObj *s = ts_sync_event_self(vm, args_base, "event.clear");
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsEventCtrl *c = ts_ctrl_of<TsEventCtrl>(r);
+    auto park = ts_get_park(r);
+    std::lock_guard<std::mutex> lk(park->mu);
+    c->set = 0;
+    return VAL_NONE;
+}
+
+static Value m_ts_sync_event_is_set(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "event.is_set", 0);
+    SharedObj *s = ts_sync_event_self(vm, args_base, "event.is_set");
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsEventCtrl *c = ts_ctrl_of<TsEventCtrl>(r);
+    auto park = ts_get_park(r);
+    std::lock_guard<std::mutex> lk(park->mu);
+    return c->set != 0 ? VAL_TRUE : VAL_FALSE;
+}
+
+static Value m_ts_sync_event_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    TsTimeout to = ts_sync_timeout_arg(vm, args_base, nargs, "event.wait");
+    SharedObj *s = ts_sync_event_self(vm, args_base, "event.wait");
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsEventCtrl *c = ts_ctrl_of<TsEventCtrl>(r);
+    bool manual = (s->kind == SHARED_KIND_EVENT_MANUAL);
+    auto park = ts_get_park(r);
+    std::unique_lock<std::mutex> lk(park->mu);
+    if (c->set != 0) {
+        if (!manual)
+            c->set = 0;
+        return VAL_TRUE;
+    }
+    int wr = ts_park_wait(vm, *park, lk, to, [&] { return c->set != 0; });
+    if (wr == 1) {
+        if (!manual)
+            c->set = 0;
+        return VAL_TRUE;
+    }
+    lk.unlock();
+    if (wr == -1)
+        pyl_error(vm, EXC_RUNTIME, "thread_shared is shutting down");
+    return VAL_FALSE;
+}
+
+static Value m_ts_sync_rw_read_acquire(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    bool blocking = true;
+    TsTimeout to;
+    ts_sync_acquire_args(vm, args_base, nargs, "rwlock.read_acquire", blocking, to);
+    SharedObj *s = ts_self_obj(vm, "rwlock.read_acquire", SHARED_KIND_RWLOCK);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsRwLockCtrl *c = ts_ctrl_of<TsRwLockCtrl>(r);
+    auto park = ts_get_park(r);
+    std::unique_lock<std::mutex> lk(park->mu);
+    auto can_read = [&] { return !(c->state & TS_RW_STATE_WRITER_HELD) && c->waiting_writers == 0; };
+    if (can_read()) {
+        c->reader_count++;
+        return VAL_TRUE;
+    }
+    if (!blocking)
+        return VAL_FALSE;
+    int wr = ts_park_wait(vm, *park, lk, to, can_read);
+    if (wr == 1) {
+        c->reader_count++;
+        return VAL_TRUE;
+    }
+    lk.unlock();
+    if (wr == -1)
+        pyl_error(vm, EXC_RUNTIME, "thread_shared is shutting down");
+    return VAL_FALSE;
+}
+
+static Value m_ts_sync_rw_read_release(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "rwlock.read_release", 0);
+    SharedObj *s = ts_self_obj(vm, "rwlock.read_release", SHARED_KIND_RWLOCK);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsRwLockCtrl *c = ts_ctrl_of<TsRwLockCtrl>(r);
+    auto park = ts_get_park(r);
+    bool bad = false;
+    {
+        std::lock_guard<std::mutex> lk(park->mu);
+        if (c->reader_count == 0)
+            bad = true;
+        else {
+            c->reader_count--;
+            if (c->reader_count == 0 && c->waiting_writers > 0)
+                park->cv.notify_all();
+        }
+    }
+    if (bad)
+        pyl_error(vm, EXC_RUNTIME, "release unlocked read lock");
+    return VAL_NONE;
+}
+
+static Value m_ts_sync_rw_write_acquire(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    bool blocking = true;
+    TsTimeout to;
+    ts_sync_acquire_args(vm, args_base, nargs, "rwlock.write_acquire", blocking, to);
+    SharedObj *s = ts_self_obj(vm, "rwlock.write_acquire", SHARED_KIND_RWLOCK);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsRwLockCtrl *c = ts_ctrl_of<TsRwLockCtrl>(r);
+    uint64_t me = pyl_thread_shared_owner_token(vm);
+    auto park = ts_get_park(r);
+    std::unique_lock<std::mutex> lk(park->mu);
+    if (!(c->state & TS_RW_STATE_WRITER_HELD) && c->reader_count == 0 && c->waiting_writers == 0) {
+        c->state |= TS_RW_STATE_WRITER_HELD;
+        c->writer_owner = me;
+        return VAL_TRUE;
+    }
+    if (!blocking)
+        return VAL_FALSE;
+    c->waiting_writers++;
+    c->state |= TS_RW_STATE_WRITERS_WAIT;
+    int wr = ts_park_wait(vm, *park, lk, to, [&] {
+        return !(c->state & TS_RW_STATE_WRITER_HELD) && c->reader_count == 0;
+    });
+    if (wr == 1) {
+        c->waiting_writers--;
+        if (c->waiting_writers == 0)
+            c->state &= ~TS_RW_STATE_WRITERS_WAIT;
+        c->state |= TS_RW_STATE_WRITER_HELD;
+        c->writer_owner = me;
+        return VAL_TRUE;
+    }
+    c->waiting_writers--;
+    if (c->waiting_writers == 0)
+        c->state &= ~TS_RW_STATE_WRITERS_WAIT;
+    park->cv.notify_all();
+    lk.unlock();
+    if (wr == -1)
+        pyl_error(vm, EXC_RUNTIME, "thread_shared is shutting down");
+    return VAL_FALSE;
+}
+
+static Value m_ts_sync_rw_write_release(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "rwlock.write_release", 0);
+    SharedObj *s = ts_self_obj(vm, "rwlock.write_release", SHARED_KIND_RWLOCK);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsRwLockCtrl *c = ts_ctrl_of<TsRwLockCtrl>(r);
+    uint64_t me = pyl_thread_shared_owner_token(vm);
+    auto park = ts_get_park(r);
+    bool bad = false;
+    {
+        std::lock_guard<std::mutex> lk(park->mu);
+        if (!(c->state & TS_RW_STATE_WRITER_HELD) || c->writer_owner != me)
+            bad = true;
+        else {
+            c->state &= ~TS_RW_STATE_WRITER_HELD;
+            c->writer_owner = 0;
+            park->cv.notify_all();
+        }
+    }
+    if (bad)
+        pyl_error(vm, EXC_RUNTIME, "release unlocked or unowned write lock");
+    return VAL_NONE;
+}
+
+static Value m_ts_sync_cond_lock(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "condition.lock", 0);
+    SharedObj *s = ts_self_obj(vm, "condition.lock", SHARED_KIND_CONDITION);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsConditionCtrl *cc = ts_ctrl_of<TsConditionCtrl>(r);
+    uint64_t mid = cc->mutex_id;
+    SharedObj *out = (SharedObj *)gc_alloc(vm, T_SHARED, sizeof(SharedObj));
+    ts_handle_clear(out);
+    ThreadSharedRegion *mr = nullptr;
+    {
+        TsRegistry &reg = ts_reg();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        auto it = reg.by_id.find(mid);
+        if (it != reg.by_id.end() && it->second && it->second->magic == TS_REGION_MAGIC) {
+            mr = it->second;
+            mr->refs++;
+        }
+    }
+    if (!mr)
+        pyl_error(vm, EXC_VALUE, "condition bound lock is gone");
+    ts_handle_fill(out, mr);
+    return v_ptrv(out);
+}
+
+// condition 绑定的 Mutex/RecursiveMutex：释放当前持有（recursive 保存并清深度）
+static bool ts_cond_bound_release(VM &vm, ThreadSharedRegion *mr, uint64_t me, bool &rec, uint32_t &saved_depth) {
+    (void)vm;
+    rec = (mr->kind == SHARED_KIND_RECURSIVE_MUTEX);
+    if (mr->kind != SHARED_KIND_MUTEX && !rec)
+        return false;
+    auto park = ts_get_park(mr);
+    bool bad = false;
+    {
+        std::lock_guard<std::mutex> lk(park->mu);
+        if (mr->kind == SHARED_KIND_MUTEX) {
+            TsMutexCtrl *c = ts_ctrl_of<TsMutexCtrl>(mr);
+            if (c->state != 1)
+                bad = true;
+            else {
+                c->state = 0;
+                park->cv.notify_one();
+            }
+        } else {
+            TsRecursiveMutexCtrl *c = ts_ctrl_of<TsRecursiveMutexCtrl>(mr);
+            if (c->state != 1 || c->owner_token != me || c->depth == 0)
+                bad = true;
+            else {
+                saved_depth = c->depth;
+                c->state = 0;
+                c->owner_token = 0;
+                c->depth = 0;
+                park->cv.notify_one();
+            }
+        }
+    }
+    return !bad;
+}
+
+// condition wait 重新获取绑定锁：1=成功，-1=shutdown，0=其他失败
+static int ts_cond_bound_reacquire(VM &vm, ThreadSharedRegion *mr, uint64_t me) {
+    auto park = ts_get_park(mr);
+    std::unique_lock<std::mutex> lk(park->mu);
+    TsTimeout inf;
+    if (mr->kind == SHARED_KIND_RECURSIVE_MUTEX) {
+        TsRecursiveMutexCtrl *c = ts_ctrl_of<TsRecursiveMutexCtrl>(mr);
+        if (c->state == 1 && c->owner_token == me) {
+            c->depth++;
+            return 1;
+        }
+        int wr = ts_park_wait(vm, *park, lk, inf, [&] { return c->state == 0; });
+        if (wr == 1) {
+            c->state = 1;
+            c->owner_token = me;
+            c->depth = 1;
+            return 1;
+        }
+        return wr == -1 ? -1 : 0;
+    }
+    TsMutexCtrl *c = ts_ctrl_of<TsMutexCtrl>(mr);
+    if (c->state == 0) {
+        c->state = 1;
+        return 1;
+    }
+    int wr = ts_park_wait(vm, *park, lk, inf, [&] { return c->state == 0; });
+    if (wr == 1) {
+        c->state = 1;
+        return 1;
+    }
+    return wr == -1 ? -1 : 0;
+}
+
+static Value m_ts_sync_cond_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    TsTimeout to = ts_sync_timeout_arg(vm, args_base, nargs, "condition.wait");
+    SharedObj *s = ts_self_obj(vm, "condition.wait", SHARED_KIND_CONDITION);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsConditionCtrl *cc = ts_ctrl_of<TsConditionCtrl>(r);
+    ThreadSharedRegion *mr = nullptr;
+    {
+        TsRegistry &reg = ts_reg();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        auto it = reg.by_id.find(cc->mutex_id);
+        if (it != reg.by_id.end() && it->second && it->second->magic == TS_REGION_MAGIC)
+            mr = it->second;
+    }
+    if (!mr)
+        pyl_error(vm, EXC_VALUE, "condition bound lock is gone");
+    uint64_t me = pyl_thread_shared_owner_token(vm);
+    auto park = ts_get_park(r);
+    uint64_t captured = 0;
+    {
+        std::lock_guard<std::mutex> lk(park->mu);
+        captured = cc->seq;
+    }
+    bool rec = false;
+    uint32_t saved_depth = 0;
+    if (!ts_cond_bound_release(vm, mr, me, rec, saved_depth))
+        pyl_error(vm, EXC_RUNTIME, "cannot wait on un-acquired Condition lock");
+    int wr = 0;
+    {
+        std::unique_lock<std::mutex> lk(park->mu);
+        wr = ts_park_wait(vm, *park, lk, to, [&] { return cc->seq != captured; });
+    }
+    int ra = ts_cond_bound_reacquire(vm, mr, me);
+    if (ra == 1 && rec) {
+        auto mpark = ts_get_park(mr);
+        std::lock_guard<std::mutex> lk(mpark->mu);
+        TsRecursiveMutexCtrl *mc = ts_ctrl_of<TsRecursiveMutexCtrl>(mr);
+        if (mc->state == 1 && mc->owner_token == me)
+            mc->depth = saved_depth;
+    }
+    if (wr == -1)
+        pyl_error(vm, EXC_RUNTIME, "thread_shared is shutting down");
+    if (ra == -1)
+        pyl_error(vm, EXC_RUNTIME, "thread_shared is shutting down");
+    if (ra != 1)
+        pyl_error(vm, EXC_RUNTIME, "condition lock reacquire failed");
+    if (wr == 1)
+        return VAL_TRUE;
+    return VAL_FALSE;
+}
+
+static Value m_ts_sync_cond_notify(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    int64_t n = 1;
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "condition.notify() takes at most 1 argument (%d given)", nargs - 1);
+    if (nargs >= 2) {
+        if (!v_as_int64(vm, ARG(1), &n))
+            pyl_error(vm, EXC_TYPE, "condition notify count must be an integer");
+        if (n < 0)
+            pyl_error(vm, EXC_VALUE, "condition notify count must be >= 0");
+    }
+    SharedObj *s = ts_self_obj(vm, "condition.notify", SHARED_KIND_CONDITION);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsConditionCtrl *cc = ts_ctrl_of<TsConditionCtrl>(r);
+    auto park = ts_get_park(r);
+    std::lock_guard<std::mutex> lk(park->mu);
+    if (n > 0) {
+        cc->seq++;
+        if (n == 1) {
+            park->cv.notify_one();
+        } else if (n >= 64) {
+            park->cv.notify_all();
+        } else {
+            for (int64_t i = 0; i < n; i++)
+                park->cv.notify_one();
+        }
+    }
+    return VAL_NONE;
+}
+
+static Value m_ts_sync_cond_notify_all(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "condition.notify_all", 0);
+    SharedObj *s = ts_self_obj(vm, "condition.notify_all", SHARED_KIND_CONDITION);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsConditionCtrl *cc = ts_ctrl_of<TsConditionCtrl>(r);
+    auto park = ts_get_park(r);
+    std::lock_guard<std::mutex> lk(park->mu);
+    cc->seq++;
+    park->cv.notify_all();
+    return VAL_NONE;
+}
+
+static Value m_ts_sync_barrier_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    TsTimeout to = ts_sync_timeout_arg(vm, args_base, nargs, "barrier.wait");
+    SharedObj *s = ts_self_obj(vm, "barrier.wait", SHARED_KIND_BARRIER);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsBarrierCtrl *c = ts_ctrl_of<TsBarrierCtrl>(r);
+    auto park = ts_get_park(r);
+    std::unique_lock<std::mutex> lk(park->mu);
+    if (c->broken)
+        return VAL_FALSE;
+    uint32_t idx = c->arrived++;
+    if (c->arrived == c->parties) {
+        c->arrived = 0;
+        c->generation++;
+        park->cv.notify_all();
+        return pyl_int(vm, (int64_t)idx);
+    }
+    uint32_t mygen = c->generation;
+    c->waiting++;
+    int wr = ts_park_wait(vm, *park, lk, to, [&] { return c->broken != 0 || c->generation != mygen; });
+    if (wr == 1) {
+        bool broken = c->broken != 0;
+        c->waiting--;
+        if (broken)
+            return VAL_FALSE;
+        return pyl_int(vm, (int64_t)idx);
+    }
+    // 超时或 shutdown：标记 broken 唤醒其他等待者
+    c->waiting--;
+    c->arrived = 0;
+    c->broken = 1;
+    c->generation++;
+    park->cv.notify_all();
+    lk.unlock();
+    if (wr == -1)
+        pyl_error(vm, EXC_RUNTIME, "thread_shared is shutting down");
+    return VAL_FALSE;
+}
+
+static Value m_ts_sync_barrier_reset(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "barrier.reset", 0);
+    SharedObj *s = ts_self_obj(vm, "barrier.reset", SHARED_KIND_BARRIER);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsBarrierCtrl *c = ts_ctrl_of<TsBarrierCtrl>(r);
+    auto park = ts_get_park(r);
+    std::lock_guard<std::mutex> lk(park->mu);
+    if (c->waiting == 0) {
+        c->arrived = 0;
+        c->broken = 0;
+        c->generation++;
+    } else {
+        c->arrived = 0;
+        c->broken = 1;
+        c->generation++;
+        park->cv.notify_all();
+    }
+    return VAL_NONE;
+}
+
+static Value m_ts_sync_barrier_parties(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "barrier.parties", 0);
+    SharedObj *s = ts_self_obj(vm, "barrier.parties", SHARED_KIND_BARRIER);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsBarrierCtrl *c = ts_ctrl_of<TsBarrierCtrl>(r);
+    auto park = ts_get_park(r);
+    std::lock_guard<std::mutex> lk(park->mu);
+    return pyl_int(vm, (int64_t)c->parties);
+}
+
+static Value m_ts_sync_barrier_broken(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "barrier.broken", 0);
+    SharedObj *s = ts_self_obj(vm, "barrier.broken", SHARED_KIND_BARRIER);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsBarrierCtrl *c = ts_ctrl_of<TsBarrierCtrl>(r);
+    auto park = ts_get_park(r);
+    std::lock_guard<std::mutex> lk(park->mu);
+    return c->broken != 0 ? VAL_TRUE : VAL_FALSE;
+}
+
+static Value m_ts_sync_latch_count_down(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    int64_t n = 1;
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "latch.count_down() takes at most 1 argument (%d given)", nargs - 1);
+    if (nargs >= 2) {
+        if (!v_as_int64(vm, ARG(1), &n))
+            pyl_error(vm, EXC_TYPE, "latch count_down value must be an integer");
+        if (n <= 0)
+            pyl_error(vm, EXC_VALUE, "latch count_down value must be > 0");
+    }
+    SharedObj *s = ts_self_obj(vm, "latch.count_down", SHARED_KIND_LATCH);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsLatchCtrl *c = ts_ctrl_of<TsLatchCtrl>(r);
+    auto park = ts_get_park(r);
+    bool bad = false;
+    {
+        std::lock_guard<std::mutex> lk(park->mu);
+        if ((uint64_t)n > (uint64_t)c->remaining)
+            bad = true;
+        else {
+            c->remaining -= (uint32_t)n;
+            if (c->remaining == 0)
+                park->cv.notify_all();
+        }
+    }
+    if (bad)
+        pyl_error(vm, EXC_VALUE, "latch count_down exceeds remaining count");
+    return VAL_NONE;
+}
+
+static Value m_ts_sync_latch_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    TsTimeout to = ts_sync_timeout_arg(vm, args_base, nargs, "latch.wait");
+    SharedObj *s = ts_self_obj(vm, "latch.wait", SHARED_KIND_LATCH);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsLatchCtrl *c = ts_ctrl_of<TsLatchCtrl>(r);
+    auto park = ts_get_park(r);
+    std::unique_lock<std::mutex> lk(park->mu);
+    if (c->remaining == 0)
+        return VAL_TRUE;
+    int wr = ts_park_wait(vm, *park, lk, to, [&] { return c->remaining == 0; });
+    if (wr == 1)
+        return VAL_TRUE;
+    lk.unlock();
+    if (wr == -1)
+        pyl_error(vm, EXC_RUNTIME, "thread_shared is shutting down");
+    return VAL_FALSE;
+}
+
+static Value m_ts_sync_latch_count(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "latch.count", 0);
+    SharedObj *s = ts_self_obj(vm, "latch.count", SHARED_KIND_LATCH);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsLatchCtrl *c = ts_ctrl_of<TsLatchCtrl>(r);
+    auto park = ts_get_park(r);
+    std::lock_guard<std::mutex> lk(park->mu);
+    return pyl_int(vm, (int64_t)c->remaining);
+}
+
+static Value m_ts_sync_counter_load(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    ts_sync_check_call(vm, nargs, "counter.load", 0);
+    SharedObj *s = ts_self_obj(vm, "counter.load", SHARED_KIND_COUNTER);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsCounterCtrl *c = ts_ctrl_of<TsCounterCtrl>(r);
+    int64_t v = std::atomic_ref<int64_t>(c->value).load(std::memory_order_seq_cst);
+    return pyl_int(vm, v);
+}
+
+static Value m_ts_sync_counter_store(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 2)
+        pyl_error(vm, EXC_TYPE, "counter.store() missing required argument 'value'");
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "counter.store() takes 1 argument (%d given)", nargs - 1);
+    int64_t v = 0;
+    if (!v_as_int64(vm, ARG(1), &v))
+        pyl_error(vm, EXC_TYPE, "counter value must be an integer");
+    SharedObj *s = ts_self_obj(vm, "counter.store", SHARED_KIND_COUNTER);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsCounterCtrl *c = ts_ctrl_of<TsCounterCtrl>(r);
+    std::atomic_ref<int64_t>(c->value).store(v, std::memory_order_seq_cst);
+    return VAL_NONE;
+}
+
+static Value m_ts_sync_counter_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "counter.add() takes at most 1 argument (%d given)", nargs - 1);
+    int64_t delta = 1;
+    if (nargs >= 2) {
+        if (!v_as_int64(vm, ARG(1), &delta))
+            pyl_error(vm, EXC_TYPE, "counter delta must be an integer");
+    }
+    SharedObj *s = ts_self_obj(vm, "counter.add", SHARED_KIND_COUNTER);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsCounterCtrl *c = ts_ctrl_of<TsCounterCtrl>(r);
+    int64_t oldv = std::atomic_ref<int64_t>(c->value).fetch_add(delta, std::memory_order_seq_cst);
+    return pyl_int(vm, oldv);
+}
+
+static Value m_ts_sync_counter_exchange(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 2)
+        pyl_error(vm, EXC_TYPE, "counter.exchange() missing required argument 'value'");
+    if (nargs > 2)
+        pyl_error(vm, EXC_TYPE, "counter.exchange() takes 1 argument (%d given)", nargs - 1);
+    int64_t v = 0;
+    if (!v_as_int64(vm, ARG(1), &v))
+        pyl_error(vm, EXC_TYPE, "counter value must be an integer");
+    SharedObj *s = ts_self_obj(vm, "counter.exchange", SHARED_KIND_COUNTER);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsCounterCtrl *c = ts_ctrl_of<TsCounterCtrl>(r);
+    int64_t oldv = std::atomic_ref<int64_t>(c->value).exchange(v, std::memory_order_seq_cst);
+    return pyl_int(vm, oldv);
+}
+
+static Value m_ts_sync_counter_cas(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 3)
+        pyl_error(vm, EXC_TYPE, "counter.cas() missing required arguments 'old' and 'new'");
+    if (nargs > 3)
+        pyl_error(vm, EXC_TYPE, "counter.cas() takes 2 arguments (%d given)", nargs - 1);
+    int64_t oldv = 0, newv = 0;
+    if (!v_as_int64(vm, ARG(1), &oldv) || !v_as_int64(vm, ARG(2), &newv))
+        pyl_error(vm, EXC_TYPE, "counter cas values must be integers");
+    SharedObj *s = ts_self_obj(vm, "counter.cas", SHARED_KIND_COUNTER);
+    ThreadSharedRegion *r = ts_region_of(s);
+    TsCounterCtrl *c = ts_ctrl_of<TsCounterCtrl>(r);
+    bool ok = std::atomic_ref<int64_t>(c->value).compare_exchange_strong(oldv, newv,
+                                                                          std::memory_order_seq_cst);
+    return ok ? VAL_TRUE : VAL_FALSE;
+}
+
 #undef TSARG
 
 } // namespace
@@ -2170,7 +3348,7 @@ void pyl_thread_shared_region_release(void *region) {
     if (!region)
         return;
     ThreadSharedRegion *r = (ThreadSharedRegion *)region;
-    bool do_free = false;
+    std::vector<ThreadSharedRegion *> dead;
     {
         TsRegistry &reg = ts_reg();
         std::lock_guard<std::mutex> lk(reg.mu);
@@ -2179,20 +3357,46 @@ void pyl_thread_shared_region_release(void *region) {
         if (r->refs == 0)
             return;
         r->refs--;
-        if (r->refs == 0) {
-            reg.by_id.erase(r->id);
-            auto it = reg.by_name.find(r->name);
-            if (it != reg.by_name.end() && it->second == r)
-                reg.by_name.erase(it);
-            r->magic = 0;
-            do_free = true;
-        }
+        if (r->refs == 0)
+            ts_detach_dead_locked(reg, r, dead);
     }
-    if (do_free)
-        ts_free_region(r);
+    for (ThreadSharedRegion *d : dead)
+        ts_free_region(d);
 }
 
-void pyl_thread_shared_shutdown(void) { g_shutdown.store(true, std::memory_order_release); }
+uint64_t pyl_thread_shared_new_owner_token(void) {
+    // 单调递增，0 保留；64 位进程内不可能回绕复用。
+    uint64_t t = g_next_owner_token.fetch_add(1, std::memory_order_relaxed);
+    if (t == 0)
+        t = g_next_owner_token.fetch_add(1, std::memory_order_relaxed);
+    return t;
+}
+
+uint64_t pyl_thread_shared_owner_token(VM &vm) {
+    FiberCore *co = vm.co ? vm.co : &vm.main_co;
+    if (co->owner_token == 0)
+        co->owner_token = pyl_thread_shared_new_owner_token();
+    return co->owner_token;
+}
+
+void pyl_thread_shared_shutdown(void) {
+    g_shutdown.store(true, std::memory_order_release);
+    // 广播所有 live 等待节点：阻塞在同步原语上的线程尽快醒来返回 RuntimeError。
+    std::vector<std::shared_ptr<TsWaitPark>> parks;
+    {
+        TsRegistry &reg = ts_reg();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        parks.reserve(reg.parks.size());
+        for (auto &kv : reg.parks)
+            parks.push_back(kv.second);
+    }
+    for (auto &p : parks) {
+        if (!p)
+            continue;
+        std::lock_guard<std::mutex> lk(p->mu);
+        p->cv.notify_all();
+    }
+}
 void pyl_thread_shared_clear_shutdown(void) { g_shutdown.store(false, std::memory_order_release); }
 
 uint64_t pyl_thread_shared_map_count(SharedObj *s) {
@@ -2278,9 +3482,51 @@ bool pyl_thread_shared_map_contains(VM &vm, Value block, Value key) {
     return found;
 }
 
+static const char *ts_kind_attr_name(uint32_t kind) {
+    switch (kind) {
+    case SHARED_KIND_BUFFER:
+        return "buffer";
+    case SHARED_KIND_ARRAY:
+        return "array";
+    case SHARED_KIND_QUEUE:
+        return "queue";
+    case SHARED_KIND_MAP:
+        return "map";
+    case SHARED_KIND_MUTEX:
+        return "mutex";
+    case SHARED_KIND_RWLOCK:
+        return "rwlock";
+    case SHARED_KIND_RECURSIVE_MUTEX:
+        return "recursive_mutex";
+    case SHARED_KIND_SPINLOCK:
+        return "spinlock";
+    case SHARED_KIND_SEMAPHORE:
+        return "semaphore";
+    case SHARED_KIND_EVENT_MANUAL:
+        return "event_manual";
+    case SHARED_KIND_EVENT_AUTO:
+        return "event_auto";
+    case SHARED_KIND_CONDITION:
+        return "condition";
+    case SHARED_KIND_BARRIER:
+        return "barrier";
+    case SHARED_KIND_LATCH:
+        return "latch";
+    case SHARED_KIND_COUNTER:
+        return "counter";
+    default:
+        return "other";
+    }
+}
+
 bool pyl_thread_shared_getattr(VM &vm, SharedObj *s, Str *name, Value *out) {
     if (!s || !name)
         return false;
+    if (str_eq(name, pyl_str_c(vm, "kind"))) {
+        const char *kn = ts_kind_attr_name(s->kind);
+        *out = v_ptrv(pyl_str_new(vm, kn, (uint32_t)strlen(kn), false));
+        return true;
+    }
     if (s->kind == SHARED_KIND_MAP) {
         ThreadSharedRegion *r = ts_region_of(s);
         if (str_eq(name, pyl_str_c(vm, "capacity"))) {
@@ -2334,6 +3580,16 @@ void rt_register_thread_shared(VM &vm) {
     pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_array", n_ts_create_array);
     pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_queue", n_ts_create_queue);
     pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_map", n_ts_create_map);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_mutex", n_ts_create_mutex);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_recursive_mutex", n_ts_create_recursive_mutex);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_rwlock", n_ts_create_rwlock);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_spinlock", n_ts_create_spinlock);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_semaphore", n_ts_create_semaphore);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_event", n_ts_create_event);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_condition", n_ts_create_condition);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_barrier", n_ts_create_barrier);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_latch", n_ts_create_latch);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "create_counter", n_ts_create_counter);
     pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "open", n_ts_open);
     pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "attach", n_ts_attach);
     pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "region_id", n_ts_region_id);
@@ -2406,6 +3662,43 @@ void rt_register_thread_shared_methods(VM &vm) {
     reg_method(vm, PK_SHARED, "store_f32", m_ts_map_store_f32);
     reg_method(vm, PK_SHARED, "add_f32", m_ts_map_add_f32);
     reg_method(vm, PK_SHARED, "add_f64", m_ts_map_add_f64);
+    // 同步原语内部方法（下划线前缀避免覆盖 Buffer/Array/Queue/Map 同名方法）
+    reg_method(vm, PK_SHARED, "_sync_mutex_acquire", m_ts_sync_mutex_acquire);
+    reg_method(vm, PK_SHARED, "_sync_mutex_release", m_ts_sync_mutex_release);
+    reg_method(vm, PK_SHARED, "_sync_mutex_locked", m_ts_sync_mutex_locked);
+    reg_method(vm, PK_SHARED, "_sync_recursive_acquire", m_ts_sync_recursive_acquire);
+    reg_method(vm, PK_SHARED, "_sync_recursive_release", m_ts_sync_recursive_release);
+    reg_method(vm, PK_SHARED, "_sync_recursive_locked", m_ts_sync_recursive_locked);
+    reg_method(vm, PK_SHARED, "_sync_spin_acquire", m_ts_sync_spin_acquire);
+    reg_method(vm, PK_SHARED, "_sync_spin_release", m_ts_sync_spin_release);
+    reg_method(vm, PK_SHARED, "_sync_spin_locked", m_ts_sync_spin_locked);
+    reg_method(vm, PK_SHARED, "_sync_sem_acquire", m_ts_sync_sem_acquire);
+    reg_method(vm, PK_SHARED, "_sync_sem_release", m_ts_sync_sem_release);
+    reg_method(vm, PK_SHARED, "_sync_sem_value", m_ts_sync_sem_value);
+    reg_method(vm, PK_SHARED, "_sync_event_set", m_ts_sync_event_set);
+    reg_method(vm, PK_SHARED, "_sync_event_clear", m_ts_sync_event_clear);
+    reg_method(vm, PK_SHARED, "_sync_event_is_set", m_ts_sync_event_is_set);
+    reg_method(vm, PK_SHARED, "_sync_event_wait", m_ts_sync_event_wait);
+    reg_method(vm, PK_SHARED, "_sync_rw_read_acquire", m_ts_sync_rw_read_acquire);
+    reg_method(vm, PK_SHARED, "_sync_rw_read_release", m_ts_sync_rw_read_release);
+    reg_method(vm, PK_SHARED, "_sync_rw_write_acquire", m_ts_sync_rw_write_acquire);
+    reg_method(vm, PK_SHARED, "_sync_rw_write_release", m_ts_sync_rw_write_release);
+    reg_method(vm, PK_SHARED, "_sync_cond_wait", m_ts_sync_cond_wait);
+    reg_method(vm, PK_SHARED, "_sync_cond_notify", m_ts_sync_cond_notify);
+    reg_method(vm, PK_SHARED, "_sync_cond_notify_all", m_ts_sync_cond_notify_all);
+    reg_method(vm, PK_SHARED, "_sync_cond_lock", m_ts_sync_cond_lock);
+    reg_method(vm, PK_SHARED, "_sync_barrier_wait", m_ts_sync_barrier_wait);
+    reg_method(vm, PK_SHARED, "_sync_barrier_reset", m_ts_sync_barrier_reset);
+    reg_method(vm, PK_SHARED, "_sync_barrier_parties", m_ts_sync_barrier_parties);
+    reg_method(vm, PK_SHARED, "_sync_barrier_broken", m_ts_sync_barrier_broken);
+    reg_method(vm, PK_SHARED, "_sync_latch_count_down", m_ts_sync_latch_count_down);
+    reg_method(vm, PK_SHARED, "_sync_latch_wait", m_ts_sync_latch_wait);
+    reg_method(vm, PK_SHARED, "_sync_latch_count", m_ts_sync_latch_count);
+    reg_method(vm, PK_SHARED, "_sync_counter_load", m_ts_sync_counter_load);
+    reg_method(vm, PK_SHARED, "_sync_counter_store", m_ts_sync_counter_store);
+    reg_method(vm, PK_SHARED, "_sync_counter_add", m_ts_sync_counter_add);
+    reg_method(vm, PK_SHARED, "_sync_counter_exchange", m_ts_sync_counter_exchange);
+    reg_method(vm, PK_SHARED, "_sync_counter_cas", m_ts_sync_counter_cas);
 }
 
 } // namespace pyl

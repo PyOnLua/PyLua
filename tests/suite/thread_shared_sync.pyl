@@ -1,0 +1,257 @@
+# thread_shared 同步原语：Mutex/RLock/SpinLock/Semaphore/Event/Condition/RWLock/Barrier/Latch/Counter
+# 单线程语义 + 多 VM 线程（threads.spawn）并发与阻塞唤醒
+import threads
+import thread_shared as ts
+
+# ---------------- Mutex ----------------
+m = ts.mutex(name='sync-mtx')
+print('mutex0', m.locked(), m.acquire(), m.locked())
+print('mutex-timeout', m.acquire(timeout=0.02), m.try_acquire())
+t = threads.spawn('thread_shared_sync_worker.mutex_try', args=(ts.id(m),))
+print('mutex-foreign', threads.join(t), m.locked())
+m.release()
+with m:
+    print('mutex-with', m.locked())
+print('mutex-end', m.locked())
+print('mutex-relock', m.acquire(), m.locked())
+m.release()
+c = ts.counter(0)
+ws = []
+for i in range(4):
+    ws.append(threads.spawn('thread_shared_sync_worker.mutex_inc', args=(ts.id(m), ts.id(c), 300)))
+for t in ws:
+    threads.join(t)
+print('mutex-multi', c.value)
+
+# ---------------- Recursive Mutex（64 位 owner token + 独立 state） ----------------
+r = ts.rlock(name='sync-rlock')
+print('rlock-rec', r.acquire(), r.acquire(), r.locked())
+t = threads.spawn('thread_shared_sync_worker.rlock_try', args=(ts.id(r),))
+print('rlock-foreign-try', threads.join(t))
+t = threads.spawn('thread_shared_sync_worker.rlock_bad_release', args=(ts.id(r),))
+print('rlock-bad-release', threads.join(t))
+r.release()
+print('rlock-depth1', r.locked())
+r.release()
+print('rlock-depth0', r.locked())
+print('rlock-reacquire', r.acquire(), r.try_acquire(), r.locked())
+r.release()
+r.release()
+t = threads.spawn('thread_shared_sync_worker.rlock_try', args=(ts.id(r),))
+print('rlock-after', threads.join(t))
+
+# ---------------- SpinLock ----------------
+s = ts.spinlock(name='sync-spin')
+with s:
+    print('spin-in', s.locked())
+print('spin-out', s.locked())
+sc = ts.counter(0)
+ws = []
+for i in range(3):
+    ws.append(threads.spawn('thread_shared_sync_worker.spin_inc', args=(ts.id(s), ts.id(sc), 200)))
+for t in ws:
+    threads.join(t)
+print('spin-multi', sc.value)
+
+# ---------------- Semaphore ----------------
+sem = ts.semaphore(2, max_value=2, name='sync-sem')
+print('sem0', sem.value, sem.acquire(), sem.acquire(), sem.value, sem.try_acquire())
+t = threads.spawn('thread_shared_sync_worker.sem_try', args=(ts.id(sem),))
+print('sem-foreign-try', threads.join(t))
+sem.release()
+try:
+    sem.release(2)
+    print('sem-over: none')
+except ValueError:
+    print('sem-over ValueError')
+sem.release()
+print('sem1', sem.value)
+ws = []
+for i in range(4):
+    ws.append(threads.spawn('thread_shared_sync_worker.sem_rounds', args=(ts.id(sem), 100)))
+oks = []
+for t in ws:
+    oks.append(threads.join(t))
+print('sem-multi', oks[0], oks[1], oks[2], oks[3], sem.value)
+with sem:
+    print('sem-with', sem.value)
+print('sem-with-end', sem.value)
+
+# ---------------- Event Manual / Auto ----------------
+em = ts.event(manual=True, name='sync-em')
+print('em0', em.is_set(), em.wait(0.02))
+em.set()
+print('em1', em.is_set(), em.wait(0), em.is_set())
+em.clear()
+print('em2', em.is_set())
+ec = ts.counter(0)
+ws = []
+for i in range(3):
+    ws.append(threads.spawn('thread_shared_sync_worker.event_wait_manual', args=(ts.id(em), ts.id(ec))))
+em.set()
+oks = []
+for t in ws:
+    oks.append(threads.join(t))
+print('em-multi', oks[0], oks[1], oks[2], ec.value)
+em.clear()
+
+ea = ts.event(manual=False)
+print('ea0', ea.is_set(), ea.wait(0.02))
+ea.set()
+print('ea1', ea.is_set(), ea.wait(0), ea.is_set(), ea.wait(0.02))
+ea2 = ts.event(manual=False)
+eb = ts.buffer(8)
+ea2.set()
+ws = []
+for i in range(4):
+    ws.append(threads.spawn('thread_shared_sync_worker.event_wait_auto', args=(ts.id(ea2), ts.id(eb))))
+n_true = 0
+for t in ws:
+    if threads.join(t):
+        n_true = n_true + 1
+print('ea-multi', n_true, eb.load_i64(0), ea2.is_set())
+
+# ---------------- Condition Variable ----------------
+cond = ts.condition(lock=ts.mutex(), name='sync-cond')
+print('cond-block', cond._block.kind)
+cond.acquire()
+print('cond-timeout', cond.wait(0.02), cond.lock.locked())
+cond.notify_all()
+cond.release()
+print('cond-release', cond.lock.locked())
+cond2 = ts.condition(lock=ts.mutex(), name='sync-cond2')
+cb = ts.buffer(8)
+t = threads.spawn('thread_shared_sync_worker.cond_consume', args=(ts.id(cond2), ts.id(cb), 3))
+for i in range(3):
+    cond2.acquire()
+    while cb.load_i64(0) != 0:
+        cond2.wait(1.0)
+    cb.store_i64(0, 1)
+    cond2.notify_all()
+    cond2.release()
+print('cond-cross', threads.join(t), cb.load_i64(0))
+
+# ---------------- RWLock ----------------
+rw = ts.rwlock(name='sync-rw')
+print('rw-r0', rw.try_read(), rw.try_write())
+rw.read_release()
+print('rw-w0', rw.try_write(), rw.try_read())
+rw.write_release()
+rw_w_ok = rw.write_acquire(timeout=0)
+rw.write_release()
+print('rw-w1', rw_w_ok)
+rwb = ts.buffer(16)
+ws = []
+rs = []
+for i in range(2):
+    ws.append(threads.spawn('thread_shared_sync_worker.rw_writer', args=(ts.id(rw), ts.id(rwb), 150)))
+for i in range(2):
+    rs.append(threads.spawn('thread_shared_sync_worker.rw_reader', args=(ts.id(rw), ts.id(rwb), 150)))
+woks = []
+for t in ws:
+    woks.append(threads.join(t))
+roks = []
+for t in rs:
+    roks.append(threads.join(t))
+print('rw-multi', woks[0], woks[1], roks[0], roks[1], rwb.load_i64(0), rwb.load_i64(8))
+
+# ---------------- Barrier ----------------
+bar = ts.barrier(3, name='sync-bar')
+b1 = threads.spawn('thread_shared_sync_worker.barrier_rounds', args=(ts.id(bar), 2))
+b2 = threads.spawn('thread_shared_sync_worker.barrier_rounds', args=(ts.id(bar), 2))
+r1 = bar.wait(5.0)
+r2 = bar.wait(5.0)
+r3 = threads.join(b1)
+r4 = threads.join(b2)
+m1 = (1 << r1) | (1 << r3[0]) | (1 << r4[0])
+m2 = (1 << r2) | (1 << r3[1]) | (1 << r4[1])
+print('barrier-rounds', m1, m2, bar.parties, bar.broken)
+bar2 = ts.barrier(2)
+print('barrier-timeout', bar2.wait(0.03))
+print('barrier-broken', bar2.broken)
+bar2.reset()
+print('barrier-reset', bar2.broken)
+
+# ---------------- Latch ----------------
+l = ts.latch(3, name='sync-latch')
+print('latch0', l.count, l.wait(0.02))
+lb = ts.buffer(8)
+ws = []
+for i in range(3):
+    ws.append(threads.spawn('thread_shared_sync_worker.latch_worker', args=(ts.id(l), ts.id(lb))))
+l.count_down()
+l.count_down()
+l.count_down()
+print('latch-count', l.count, l.wait(0))
+oks = []
+for t in ws:
+    oks.append(threads.join(t))
+print('latch-multi', oks[0], oks[1], oks[2], lb.load_i64(0))
+
+# ---------------- Atomic Counter ----------------
+ct = ts.counter(5, name='sync-ct')
+print('ct0', ct.value, ct.load(), ct.add(3), ct.value)
+print('ct1', ct.sub(2), ct.value, ct.inc(), ct.dec(), ct.value)
+print('ct2', ct.cas(ct.value, 100), ct.value)
+ct.store(7)
+print('ct3', ct.value, ct.exchange(9), ct.value)
+ws = []
+for i in range(4):
+    ws.append(threads.spawn('thread_shared_sync_worker.counter_add', args=(ts.id(ct), 500)))
+for t in ws:
+    threads.join(t)
+print('ct-multi', ct.value)
+big = 1 << 60
+cbig = ts.counter(big)
+print('ct-big', cbig.add(2) == big, cbig.value == big + 2)
+cw = ts.counter(0)
+cw.add(-1)
+print('ct-wrap', cw.value)
+
+# ---------------- 命名 / attach / 协议守卫 ----------------
+mo = ts.mutex(name='sync-named')
+mo.acquire()
+mo.release()
+mo2 = ts.open('sync-named')
+mo3 = ts.attach(ts.id(mo2))
+print('named', isinstance(mo2, ts.Mutex), isinstance(mo3, ts.Mutex), ts.id(mo) == ts.id(mo2), mo3.locked())
+with mo2:
+    print('named-with', mo2.locked())
+print('named-end', mo2.locked())
+ts.unlink('sync-named')
+try:
+    ts.open('sync-named')
+    print('named-missing: none')
+except ValueError:
+    print('named-missing ValueError')
+try:
+    len(mo2)
+    print('guard-len: none')
+except TypeError:
+    print('guard-len TypeError')
+try:
+    mo2[0]
+    print('guard-getitem: none')
+except TypeError:
+    print('guard-getitem TypeError')
+try:
+    memoryview(mo2)
+    print('guard-view: none')
+except TypeError:
+    print('guard-view TypeError')
+print('guard-truthy-repr', bool(mo2), repr(mo2))
+
+# ---------------- 上下文管理器 / Condition.wait_for / notify ----------------
+rw2 = ts.rwlock()
+with rw2.read_lock():
+    print('rw-ctx-read', rw2.try_write())
+with rw2.write_lock():
+    print('rw-ctx-write', rw2.try_read())
+cond3 = ts.condition()
+with cond3:
+    print('cond-with', cond3.lock.locked())
+    print('cond-waitfor', cond3.wait_for(lambda: True, 0.01), cond3.wait_for(lambda: False, 0.01))
+cond3.notify(1)
+cond3.notify(0)
+print('cond-with-end', cond3.lock.locked())
+print('sync-done')

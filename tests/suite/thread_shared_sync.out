@@ -1,0 +1,67 @@
+mutex0 False True True
+mutex-timeout False False
+mutex-foreign False True
+mutex-with True
+mutex-end False
+mutex-relock True True
+mutex-multi 1200
+rlock-rec True True True
+rlock-foreign-try False
+rlock-bad-release True
+rlock-depth1 True
+rlock-depth0 False
+rlock-reacquire True True True
+rlock-after True
+spin-in True
+spin-out False
+spin-multi 600
+sem0 2 True True 0 False
+sem-foreign-try False
+sem-over ValueError
+sem1 2
+sem-multi True True True True 2
+sem-with 1
+sem-with-end 2
+em0 False False
+em1 True True True
+em2 False
+em-multi True True True 3
+ea0 False False
+ea1 True True False False
+ea-multi 1 1 False
+cond-block condition
+cond-timeout False True
+cond-release False
+cond-cross True 0
+rw-r0 True False
+rw-w0 True False
+rw-w1 True
+rw-multi True True True True 300 300
+barrier-rounds 7 7 3 False
+barrier-timeout False
+barrier-broken True
+barrier-reset False
+latch0 3 False
+latch-count 0 True
+latch-multi True True True 3
+ct0 5 5 5 8
+ct1 8 6 7 6 6
+ct2 True 100
+ct3 7 7 9
+ct-multi 2009
+ct-big True True
+ct-wrap -1
+named True True True False
+named-with True
+named-end False
+named-missing ValueError
+guard-len TypeError
+guard-getitem TypeError
+guard-view TypeError
+guard-truthy-repr True <thread_shared.Mutex>
+rw-ctx-read False
+rw-ctx-write False
+cond-with True
+cond-waitfor True False
+cond-with-end False
+sync-done
