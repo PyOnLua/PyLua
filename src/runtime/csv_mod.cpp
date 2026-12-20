@@ -550,7 +550,7 @@ static Value csv_writerow_val(VM &vm, Value wself, Value seq) {
     Root<Value> lp_seq(RootLocalTag{}, vm, seq);
     {
         Coroutine *volatile entry_co = vm.co;
-        CallInfo *volatile entry_ci = vm.co->ci;
+        Frame *volatile entry_ci = vm.co->ci;
         uint32_t volatile entry_top = vm.co->vs.top;
         uint32_t volatile entry_roots_n = vm.co->roots_n;
         uint32_t volatile pause_d0 = vm.pause_n;

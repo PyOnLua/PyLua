@@ -561,7 +561,7 @@ static Module *exec_module_proto(VM &vm, Str *name, Proto *p, const char *file =
     fn->upvals[0] = u;
     // 本地收口：模块体抛错时从 modules/父包摘除，避免半初始化模块留在缓存。
     Coroutine *volatile entry_co = vm.co;
-    CallInfo *volatile entry_ci = vm.co->ci;
+    Frame *volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
@@ -862,7 +862,7 @@ Module *pyl_import_module(VM &vm, Str *name) {
 static void frame_module(VM &vm, std::string &mod, bool &is_pkg) {
     mod.clear();
     is_pkg = false;
-    CallInfo *ci = vm.co->ci;
+    Frame *ci = vm.co->ci;
     if (!ci)
         return;
     Str *k_name = pyl_str_c(vm, "__name__");

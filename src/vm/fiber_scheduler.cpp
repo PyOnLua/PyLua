@@ -5,7 +5,7 @@
 namespace pyl {
 
 bool scheduler_init(GreenScheduler &s, FiberCore *main, uint32_t quantum) {
-    if (!main || !main->ctx.valid())
+    if (!main || !main->fiber_ctx || !main->fiber_ctx->valid())
         return false;
     s.main_fiber = main;
     s.ready.clear();
@@ -17,7 +17,7 @@ bool scheduler_init(GreenScheduler &s, FiberCore *main, uint32_t quantum) {
 }
 
 bool scheduler_add(GreenScheduler &s, FiberCore *f) {
-    if (!s.running || !f || !f->ctx.valid())
+    if (!s.running || !f || !f->fiber_ctx || !f->fiber_ctx->valid())
         return false;
     if (f->status != FB_NEW)
         return false;

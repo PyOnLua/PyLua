@@ -1355,7 +1355,7 @@ static Value n_import_star(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     Value rnamev = v_ptrv(pyl_resolve_import(vm, (Str *)v_ptr(ARG(0))));
     Root<Value> lp_rname(RootLocalTag{}, vm, rnamev);
     Module *m = pyl_import_module(vm, (Str *)v_ptr(rnamev));
-    CallInfo *ci = vm.co->ci;
+    Frame *ci = vm.co->ci;
     if (!ci || !ci->func || !v_is_ptr(*ci->func) || v_ptr(*ci->func)->tt != T_FUNCTION)
         return VAL_NONE;
     Function *fn = (Function *)v_ptr(*ci->func);
@@ -1455,7 +1455,7 @@ static Value n_delglobal(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NARGC(nargs, 1);
     if (!(v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "__delglobal__ expects str");
-    CallInfo *ci = vm.co->ci;
+    Frame *ci = vm.co->ci;
     if (!ci || !ci->func || !v_is_ptr(*ci->func) || v_ptr(*ci->func)->tt != T_FUNCTION)
         return VAL_NONE;
     Function *fn = (Function *)v_ptr(*ci->func);

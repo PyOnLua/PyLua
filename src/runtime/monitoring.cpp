@@ -190,7 +190,7 @@ Value mon_code_for(VM &vm, Proto *p) {
     return cv;
 }
 
-static Value frame_globals(VM &vm, CallInfo *ci) {
+static Value frame_globals(VM &vm, Frame *ci) {
     if (!ci->func)
         return VAL_NONE;
     Value fv = *ci->func;
@@ -203,7 +203,7 @@ static Value frame_globals(VM &vm, CallInfo *ci) {
 }
 
 static void frame_sync_raw(VM &vm, FrameObj *f) {
-    CallInfo *ci = f->ci;
+    Frame *ci = f->ci;
     if (!ci || !f->proto || !f->proto->code)
         return;
     uint32_t i = 0;
@@ -221,7 +221,7 @@ static void frame_sync(VM &vm, FrameObj *f) {
         frame_sync_raw(vm, f);
 }
 
-static void frame_init(VM &vm, FrameObj *f, Coroutine *owner, CallInfo *ci) {
+static void frame_init(VM &vm, FrameObj *f, Coroutine *owner, Frame *ci) {
     memset((char *)f + sizeof(GCObject), 0, sizeof(FrameObj) - sizeof(GCObject));
     f->ci = ci;
     f->co = (uintptr_t)owner;
@@ -318,9 +318,9 @@ static void mon_prune_dead_frames(VM &vm, MonitorState *m) {
     }
 }
 
-Value mon_frame_for(VM &vm, CallInfo *ci, Coroutine *owner) {
+Value mon_frame_for(VM &vm, Frame *ci, Coroutine *owner) {
     Coroutine *co = owner ? owner : vm.co;
-    if (!ci || !co || ci == &co->base_ci || !ci->proto)
+    if (!ci || !co || ci == frame_stack_base(co->fs) || !ci->proto)
         return VAL_NONE;
     if (ci_mon_id(ci) == 0) {
         uint32_t nid = (++vm.mon_next_id) & 0x3FFFFFFFu;
@@ -376,23 +376,23 @@ Value mon_frame_for(VM &vm, CallInfo *ci, Coroutine *owner) {
 
 Value mon_frame_at_depth(VM &vm, int64_t depth) {
     Coroutine *co = vm.co;
-    CallInfo *ci = co->ci;
+    Frame *ci = co->ci;
     while (depth-- > 0 && ci) {
-        if (ci->prev && ci->prev != &co->base_ci) {
+        if (ci->prev && ci->prev != frame_stack_base(co->fs)) {
             ci = ci->prev;
-        } else if (co->prev && co->prev->ci && co->prev->ci != &co->prev->base_ci) {
+        } else if (co->prev && co->prev->ci && co->prev->ci != frame_stack_base(co->prev->fs)) {
             co = co->prev;
             ci = co->ci;
         } else {
             ci = nullptr;
         }
     }
-    if (!ci || ci == &co->base_ci)
+    if (!ci || ci == frame_stack_base(co->fs))
         return VAL_NONE;
     return mon_frame_for(vm, ci, co);
 }
 
-void mon_frame_pop(VM &vm, CallInfo *ci) {
+void mon_frame_pop(VM &vm, Frame *ci) {
     MonitorState *m = vm.mon;
     if (!m || !m->frame_cache || !ci || ci_mon_id(ci) == 0)
         return;
@@ -418,7 +418,7 @@ void mon_frame_pop(VM &vm, CallInfo *ci) {
 // 协程回收（GC sweep 回调）专用：失效帧缓存项但不做删除后整理——dict_del 的墓碑守护
 // 可能 rehash 分配，OOM 异常会打断 sweep_young/gc_sweep_step，留下 in_minor=1 与
 // 半链状态。墓碑保留到后续正常插入/删除时再整理。
-void mon_frame_pop_dead(VM &vm, CallInfo *ci) {
+void mon_frame_pop_dead(VM &vm, Frame *ci) {
     MonitorState *m = vm.mon;
     if (!m || !m->frame_cache || !ci || ci_mon_id(ci) == 0)
         return;
@@ -531,12 +531,12 @@ bool mon_frame_getattr(VM &vm, FrameObj *f, Str *name, Value *out) {
             return true;
         }
         Coroutine *co = (Coroutine *)f->co;
-        CallInfo *prev = f->ci ? f->ci->prev : nullptr;
-        if (prev && co && prev != &co->base_ci) {
+        Frame *prev = f->ci ? f->ci->prev : nullptr;
+        if (prev && co && prev != frame_stack_base(co->fs)) {
             *out = mon_frame_for(vm, prev, co);
             return true;
         }
-        if (co && co->prev && co->prev->ci && co->prev->ci != &co->prev->base_ci) {
+        if (co && co->prev && co->prev->ci && co->prev->ci != frame_stack_base(co->prev->fs)) {
             *out = mon_frame_for(vm, co->prev->ci, co->prev);
             return true;
         }
@@ -590,7 +590,7 @@ Str *mon_frame_repr(VM &vm, FrameObj *f) {
 // 分发一次事件。second 是 CPython 的第二实参（offset 或行号），extra/nextra 为附加实参。
 // prop=true：回调异常按正常异常传播（指令边界）；false：吞掉并保留原异常（unwind 落点）。
 // 返回 true 表示执行过至少一个回调（调用方须重载 ci/base/proto）。
-static bool mon_dispatch(VM &vm, MonEvent ev, Proto *p, CallInfo *ci, Value second, const Value *extra, int nextra,
+static bool mon_dispatch(VM &vm, MonEvent ev, Proto *p, Frame *ci, Value second, const Value *extra, int nextra,
                          uint32_t off, bool prop) {
     MonitorState *m = vm.mon;
     if (!m || !m->active)
@@ -804,7 +804,7 @@ static bool mon_dispatch(VM &vm, MonEvent ev, Proto *p, CallInfo *ci, Value seco
     return ran;
 }
 
-bool mon_instruction_head(VM &vm, Proto *p, CallInfo *ci, uint32_t off) {
+bool mon_instruction_head(VM &vm, Proto *p, Frame *ci, uint32_t off) {
     MonitorState *m = vm.mon;
     if (!m || !m->active)
         return false;
@@ -824,7 +824,7 @@ bool mon_instruction_head(VM &vm, Proto *p, CallInfo *ci, uint32_t off) {
             active = m->active;
         }
     }
-    // LINE：行号变化才发（CallInfo.last_line 记录已分发行）
+    // LINE：行号变化才发（Frame.last_line 记录已分发行）
     if (p->lines && (active & mon_bit(MEV_LINE))) {
         uint32_t line = off < p->ncode ? p->lines[off] : 0;
         if (line != ci->last_line) {
@@ -843,7 +843,7 @@ bool mon_instruction_head(VM &vm, Proto *p, CallInfo *ci, uint32_t off) {
     return ran;
 }
 
-void mon_py_start(VM &vm, CallInfo *ci, bool resume) {
+void mon_py_start(VM &vm, Frame *ci, bool resume) {
     MonitorState *m = vm.mon;
     if (!m || !m->active || !ci->proto)
         return;
@@ -910,8 +910,8 @@ void mon_raise_landing(VM &vm) {
     MonitorState *m = vm.mon;
     if (!m || !m->active)
         return;
-    CallInfo *ci = vm.co->ci;
-    if (!ci || ci == &vm.co->base_ci || !ci->proto)
+    Frame *ci = vm.co->ci;
+    if (!ci || ci == frame_stack_base(vm.co->fs) || !ci->proto)
         return;
     Proto *p = ci->proto;
     uint32_t off = 0;
@@ -937,10 +937,10 @@ void mon_raise_landing(VM &vm) {
 // 避免 FrameObj::ci 悬垂与 err 被回调错误替换（H22）。守卫须在 pexc 之后析构。
 struct MonUnwindGuard {
     VM &vm;
-    CallInfo *ci = nullptr;
+    Frame *ci = nullptr;
     Root<Value> &pexc;
     uint8_t ep = 0;
-    MonUnwindGuard(VM &vm_, CallInfo *ci_, Root<Value> &pexc_, uint8_t ep_) : vm(vm_), ci(ci_), pexc(pexc_), ep(ep_) {}
+    MonUnwindGuard(VM &vm_, Frame *ci_, Root<Value> &pexc_, uint8_t ep_) : vm(vm_), ci(ci_), pexc(pexc_), ep(ep_) {}
     ~MonUnwindGuard() {
         vm.err = pexc.get();
         vm.err_pending = ep;
@@ -953,9 +953,9 @@ struct MonUnwindGuard {
     MonUnwindGuard &operator=(const MonUnwindGuard &) = delete;
 };
 
-void mon_unwind_frame(VM &vm, CallInfo *ci) {
+void mon_unwind_frame(VM &vm, Frame *ci) {
     MonitorState *m = vm.mon;
-    if (m && m->active && ci && ci->proto && ci != &vm.co->base_ci) {
+    if (m && m->active && ci && ci->proto && ci != frame_stack_base(vm.co->fs)) {
         Proto *p = ci->proto;
         uint32_t off = 0;
         if (ci->saved_pc && ci->saved_pc > p->code)
@@ -975,7 +975,7 @@ void mon_unwind_frame(VM &vm, CallInfo *ci) {
     mon_frame_pop(vm, ci);
 }
 
-void mon_exception_handled(VM &vm, CallInfo *ci, uint32_t off) {
+void mon_exception_handled(VM &vm, Frame *ci, uint32_t off) {
     MonitorState *m = vm.mon;
     if (!m || !m->active || !ci || !ci->proto)
         return;

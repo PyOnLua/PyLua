@@ -7133,7 +7133,7 @@ static void test_spawn_oom_cleanup() {
   CHECK(dict_get_str(*vm, ::pyl::root_arg(*vm, vm->builtins), pyl_str_c(*vm, "__sub_spawn"), &spawn));
   if (v_is_ptr(spawn)) {
     Value args[2] = {v_ptrv(pyl_str_c(*vm, "cmd /c echo hi")), v_int48(1)};  // mode 1 = 捕获 stdout
-    CHECK(pyl_pcall(*vm, spawn, args, 2, &out) == 0);  // 预热（栈/CallInfo 池就位，正常路径可用）
+    CHECK(pyl_pcall(*vm, spawn, args, 2, &out) == 0);  // 预热（栈/Frame 池就位，正常路径可用）
     CHECK(v_is_ptr(out) && v_ptr(out)->tt == T_TUPLE && ((Tuple*)v_ptr(out))->len == 3);
     fa.fail = 1;  // 子进程跑完、句柄与临时文件已建；readback 内首个 StrBuf 扩容即败
     out = VAL_NONE;

@@ -518,14 +518,14 @@ static void gc_trav_module(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
     gc_mark_obj(v, &m->globals);
 }
 static void gc_trav_coroutine(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
-    Coroutine *co = (Coroutine *)o;
+    FiberCore *co = (FiberCore *)o;
     if (co->status != CO_DEAD) {
         uint32_t sn = co->vs.top < co->vs.size ? co->vs.top : co->vs.size;
         v.visit_values(co->vs.slots, sn);
     }
     // CI_INIT_RET 帧的 self 独立根：脚本可改写/覆盖 base[0]（self=…、*args、del self），
     // 只靠参数槽会漏根——GC 回收后 RETURN 返回悬垂实例。
-    for (CallInfo *c = co->base_ci.next; c; c = c->next) {
+    for (Frame *c = frame_stack_base(co->fs)->next; c; c = c->next) {
         if (ci_init_ret(c))
             gc_mark_value(v, &c->init_self);
         // 活动帧的 Proto 是执行中的代码：必须显式保活（模块级 Proto 未必有 Function 值在栈上）。
@@ -543,6 +543,14 @@ static void gc_trav_coroutine(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
         gc_mark_obj(v, &co->fiber_locals);
     if (co->fiber_cleanup)
         gc_mark_obj(v, &co->fiber_cleanup);
+    gc_mark_value(v, &co->entry);
+    gc_mark_value(v, &co->args);
+    gc_mark_value(v, &co->kw);
+    gc_mark_value(v, &co->result);
+    if (co->caller)
+        gc_mark_obj(v, &co->caller);
+    if (co->sched_next)
+        gc_mark_obj(v, &co->sched_next);
     if (co->green_mode) {
         gc_mark_value(v, &co->green_result);
         gc_mark_value(v, &co->green_error);
@@ -602,7 +610,7 @@ static void gc_rescan_coroutines_minor(VM &vm) {
             if (parked && co != vm.co)
                 co->may_young = young ? 1 : 0;
         }
-        for (CallInfo *c = co->base_ci.next; c; c = c->next)
+        for (Frame *c = frame_stack_base(co->fs)->next; c; c = c->next)
             if (ci_init_ret(c))
                 scan_slot(&c->init_self, &young);
         for (uint32_t k = 0; k < co->roots_n && k < co->roots_cap; k++)
@@ -617,6 +625,14 @@ static void gc_rescan_coroutines_minor(VM &vm) {
             gc_mark_obj(vm, &co->fiber_locals);
         if (co->fiber_cleanup)
             gc_mark_obj(vm, &co->fiber_cleanup);
+        scan_slot(&co->entry, &young);
+        scan_slot(&co->args, &young);
+        scan_slot(&co->kw, &young);
+        scan_slot(&co->result, &young);
+        if (co->caller)
+            gc_mark_obj(vm, &co->caller);
+        if (co->sched_next)
+            gc_mark_obj(vm, &co->sched_next);
         if (co->green_mode) {
             scan_slot(&co->green_result, &young);
             scan_slot(&co->green_error, &young);
@@ -748,7 +764,7 @@ static void gc_mark_roots(VM &vm, bool minor) {
                 gc_mark_value(vm, &ev.vm_value);
     }
     // main 协程的 CI_INIT_RET 帧 init_self（同 gc_trav_coroutine：脚本覆盖 base[0] 时仍须有根）
-    for (CallInfo *c = vm.main_co.base_ci.next; c; c = c->next) {
+    for (Frame *c = frame_stack_base(vm.main_co.fs)->next; c; c = c->next) {
         if (ci_init_ret(c))
             gc_mark_value(vm, &c->init_self);
         gc_mark_obj(vm, &c->proto); // 主协程活动帧的执行中 Proto
@@ -834,7 +850,7 @@ static void gc_mark_roots(VM &vm, bool minor) {
     {
         char tb[200];
         int off = snprintf(tb, sizeof(tb), "[gc] frames(main top=%u):", vm.main_co.vs.top);
-        for (CallInfo *c = vm.main_co.ci; c && c != &vm.main_co.base_ci && off < 180; c = c->prev)
+        for (Frame *c = vm.main_co.ci; c && c != frame_stack_base(vm.main_co.fs) && off < 180; c = c->prev)
             off += snprintf(tb + off, sizeof(tb) - (size_t)off, " p=%p", (void *)c->proto);
         snprintf(tb + off, sizeof(tb) - (size_t)off, "\n");
         _write(2, tb, (unsigned)strlen(tb));
@@ -1240,11 +1256,11 @@ static void gc_free_coroutine(VM &vm, GCObject *o) {
         }
         co->co_roots_idx = UINT32_MAX;
     }
-    // 调试帧缓存：协程回收前把挂在它 CallInfo 上的帧移出缓存并失效（FrameObj 不保活 co，
+    // 调试帧缓存：协程回收前把挂在它 Frame 上的帧移出缓存并失效（FrameObj 不保活 co，
     // 故此处可被回收；避免缓存持有已释放 ci 的帧对象）。清扫窗口用不 rehash 的变体：
     // 此处可能正处在 sweep_young 中，任何 OOM 异常 都会留下损坏的 GC 状态。
     if (vm.mon) {
-        for (CallInfo *c = co->base_ci.next; c; c = c->next)
+        for (Frame *c = frame_stack_base(co->fs)->next; c; c = c->next)
             mon_frame_pop_dead(vm, c);
     }
     // 先断开本协程栈上的 open upvalue 指针（存活 Upvalue 已在 gc_before_sweep 闭合；
@@ -1261,13 +1277,7 @@ static void gc_free_coroutine(VM &vm, GCObject *o) {
     else
         gc_pf_free(vm, co->vs.slots, o);
     gc_pf_free(vm, co->roots, o);
-    CallInfo *ci = co->base_ci.next;
-    while (ci) {
-        CallInfo *n = ci->next;
-        ci->next = vm.free_cis;
-        vm.free_cis = ci;
-        ci = n;
-    }
+    frame_stack_free_pages(vm, co->fs);
 }
 static void gc_free_instance(VM &vm, GCObject *o) {
     Instance *in = (Instance *)o;
@@ -2162,20 +2172,6 @@ static void gc_note_major_end(VM &vm) {
     g.live_bytes_last_major = gc_real_total(g);
     g.live_payload_last_major = g.payload_bytes;
     gc_update_major_trigger(g);
-    // 裁剪空闲 CallInfo 池至上限 128，避免高并发峰值后永久滞留。
-    uint32_t keep = 0;
-    CallInfo **link = &vm.free_cis;
-    while (*link && keep < 128) {
-        link = &(*link)->next;
-        keep++;
-    }
-    CallInfo *excess = *link;
-    *link = nullptr;
-    while (excess) {
-        CallInfo *nxt = excess->next;
-        vm.alloc_fn(vm.alloc_ud, excess, sizeof(CallInfo), 0);
-        excess = nxt;
-    }
     gc_update_thresholds(vm);
 }
 

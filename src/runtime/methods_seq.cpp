@@ -237,7 +237,7 @@ static Value m_list_sort(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
     // 可达），两路出口在下方统一撤销。
     vm.gc.move_freeze++;
     Coroutine *volatile entry_co = vm.co;
-    CallInfo *volatile entry_ci = vm.co->ci;
+    Frame *volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     Value pending_exc = VAL_NONE;

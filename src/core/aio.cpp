@@ -1471,7 +1471,7 @@ static void invoke_ext_cb(VM &vm, pyl_cfun_t fn, void *user, pyl_value payload, 
     if (owner_obj)
         vm.ext_self = owner_obj;
     Coroutine *volatile co0 = vm.co;
-    CallInfo *volatile ci0 = vm.co->ci;
+    Frame *volatile ci0 = vm.co->ci;
     uint32_t volatile top0 = ab; // 落点只回退到进入时水位：stack_ensure 失败时 ab+1 可能越界
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile save_abi_floor = vm.abi_temp_floor;

@@ -691,7 +691,7 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
         pyl_error(vm, EXC_MEMORY, "json: out of memory");
     // 实参 ARG(0) 在协程栈上本就是根
     Coroutine *volatile dp_co = vm.co;
-    CallInfo *volatile dp_ci = vm.co->ci;
+    Frame *volatile dp_ci = vm.co->ci;
     uint32_t volatile dp_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
@@ -821,7 +821,7 @@ static Value js_loads(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         pyl_error(vm, EXC_VALUE, "json: %s at position %u", err.msg, (unsigned)err.pos);
     }
     Coroutine *volatile ld_co = vm.co;
-    CallInfo *volatile ld_ci = vm.co->ci;
+    Frame *volatile ld_ci = vm.co->ci;
     uint32_t volatile ld_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;

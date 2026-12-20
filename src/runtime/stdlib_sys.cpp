@@ -333,7 +333,7 @@ void prof_sample(VM &vm) {
     if (--p->countdown > 0)
         return;
     p->countdown = 64;
-    CallInfo *ci = vm.co->ci;
+    Frame *ci = vm.co->ci;
     Proto *pr = ci ? ci->proto : nullptr;
     const char *name = (pr && pr->name) ? pr->name->data : "<anon>";
     p->counts[name]++;

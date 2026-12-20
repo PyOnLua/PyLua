@@ -87,31 +87,20 @@ inline void stack_grow(VM& vm, Coroutine* co, uint32_t need) {
 void stack_release(VM& vm, Value* p, uint32_t size, uint8_t os);
 void stack_ensure(VM& vm, Coroutine* co, uint32_t need);
 void stack_shrink_memory(VM& vm, Coroutine* co);
-CallInfo* ci_alloc_slow(VM& vm);
-inline CallInfo* ci_alloc(VM& vm) {
-  CallInfo* ci = vm.free_cis;
-  if (__builtin_expect(ci != nullptr, 1)) {
-    vm.free_cis = ci->next;
-    return ci;
-  }
-  return ci_alloc_slow(vm);
-}
-inline void ci_free(VM& vm, CallInfo* ci) {
-  ci->next = vm.free_cis;
-  vm.free_cis = ci;
-}
+inline Frame* ci_alloc(VM& vm) { return frame_stack_push(vm, vm.co->fs); }
+inline void ci_free(VM& vm, Frame* ci) { frame_stack_pop(vm, vm.co->fs, ci); }
 Upvalue* find_open_upval(VM& vm, uint32_t slot_idx);
 void close_upvals_from(VM& vm, Value* from);
 Value find_active_exc(VM& vm);
 void co_finalize_dead(VM& vm, Coroutine* co);
-bool pyl_green_preempt_take(VM& vm, Instruction* pc, CallInfo* ci);
+bool pyl_green_preempt_take(VM& vm, Instruction* pc, Frame* ci);
 
 // ---- vm_exc.cpp ----
 void tb_pending_clear(VM& vm);
 void tb_pending_push(VM& vm, Proto* p, uint32_t fault, bool handled);
 bool tb_attach_frames(VM& vm, const TbFrame* frames, uint32_t n);
 void tb_format_frames(VM& vm, const TbFrame* frames, uint32_t n, StrBuf& out);
-bool unwind_find(VM& vm, CallInfo* entry_ci, CallInfo** ci_io, Value** base_io,
+bool unwind_find(VM& vm, Frame* entry_ci, Frame** ci_io, Value** base_io,
                  Proto** proto_io, Instruction** pc_io);
 void exc_link(VM& vm, Value exc, const char* attr, Value v);
 Value gen_stopiter_to_runtime(VM& vm, Value err);
@@ -124,11 +113,11 @@ int push_pyframe(VM& vm, uint32_t func_idx, Function* fn, uint32_t nargs, Handle
                  bool init_ret = false);
 int precall(VM& vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t hops = 0);
 int pyl_call_status(VM& vm, Value f, Value* args, uint32_t nargs, Handle<Dict> kw, Value* out);
-void pyl_land_recover(VM& vm, Coroutine* entry_co, CallInfo* entry_ci,
+void pyl_land_recover(VM& vm, Coroutine* entry_co, Frame* entry_ci,
                       uint32_t entry_top, uint32_t entry_roots_n,
                       uint32_t pause_depth0, uint32_t addr_root_n0);
 
 // ---- vm_exec.cpp ----
-ExecOutcome pylV_execute(VM& vm, Instruction* pc0, CallInfo* entry_ci);
+ExecOutcome pylV_execute(VM& vm, Instruction* pc0, Frame* entry_ci);
 
 }  // namespace pyl

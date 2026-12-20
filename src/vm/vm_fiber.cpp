@@ -9,12 +9,24 @@ namespace pyl {
 
 static thread_local FiberCore *tls_current_fiber = nullptr;
 
+static FiberContext *ensure_ctx(FiberCore *f) {
+    if (!f->fiber_ctx) {
+        try {
+            f->fiber_ctx = new FiberContext();
+        } catch (...) {
+            return nullptr;
+        }
+    }
+    return f->fiber_ctx;
+}
+
 FiberCore *fiber_current() { return tls_current_fiber; }
 
 bool fiber_set_current_main(FiberCore *main) {
     if (!main)
         return false;
-    if (!main->ctx.init_as_main())
+    FiberContext *mc = ensure_ctx(main);
+    if (!mc || !mc->init_as_main())
         return false;
     main->kind = FK_MAIN;
     main->status = FB_RUNNING;
@@ -66,7 +78,8 @@ bool fiber_runtime_create(FiberCore *f, FiberKind kind, void (*entry)(FiberCore 
     f->sched = FiberScheduling{};
     f->held_lock_count = 0;
     f->host_entry = entry;
-    return f->ctx.create(fiber_entry_trampoline, f, stack_reserve, stack_commit, true);
+    FiberContext *fc = ensure_ctx(f);
+    return fc && fc->create(fiber_entry_trampoline, f, stack_reserve, stack_commit, true);
 }
 
 bool fiber_runtime_resume(FiberCore *target, Value arg) {
@@ -76,13 +89,15 @@ bool fiber_runtime_resume(FiberCore *target, Value arg) {
     if (target->status != FB_NEW && target->status != FB_READY &&
         target->status != FB_SUSPENDED)
         return false;
-    if (!cur->ctx.valid() || !target->ctx.valid())
+    FiberContext *cc = ensure_ctx(cur);
+    FiberContext *tc = ensure_ctx(target);
+    if (!cc || !tc || !cc->valid() || !tc->valid())
         return false;
     target->caller = cur;
     target->resume_arg = arg;
     target->status = FB_RUNNING;
     tls_current_fiber = target;
-    cur->ctx.switch_to(target->ctx);
+    cc->switch_to(*tc);
     // 已切回 cur（target yield 或结束）；FiberContext::switch_to 已恢复 cur 线程状态。
     tls_current_fiber = cur;
     if (cur->status == FB_RUNNING)
@@ -98,7 +113,11 @@ bool fiber_runtime_yield(Value value, Value *resumed) {
     f->yield_value = value;
     f->status = FB_SUSPENDED;
     tls_current_fiber = caller;
-    f->ctx.switch_to(caller->ctx);
+    FiberContext *fc = ensure_ctx(f);
+    FiberContext *cc = ensure_ctx(caller);
+    if (!fc || !cc)
+        return false;
+    fc->switch_to(*cc);
     // 被再次 resume 后从切换点继续。
     tls_current_fiber = f;
     f->status = FB_RUNNING;
@@ -110,7 +129,11 @@ bool fiber_runtime_yield(Value value, Value *resumed) {
 void fiber_runtime_destroy(FiberCore *f) {
     if (!f)
         return;
-    f->ctx.destroy();
+    if (f->fiber_ctx) {
+        f->fiber_ctx->destroy();
+        delete f->fiber_ctx;
+        f->fiber_ctx = nullptr;
+    }
     vs_free(f->vs);
     fs_free(f->fs);
     if (f->roots) {

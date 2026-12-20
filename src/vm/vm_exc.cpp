@@ -31,7 +31,7 @@ bool pyl_diag_extract_line(const char *buf, uint32_t len, uint32_t line, char *o
 // 同口径，恒新鲜）；native 溢出场景（pyl_error）顶帧 saved_pc 即发起调用的指令，在区间内则正确归属。嵌套 try 取 depth
 // 最大者（内层异常槽水位恒更高）。旧 .plc hend=0 → 区间空恒不命中（安全退化，无隐式链）。
 Value find_active_exc(VM &vm) {
-    for (CallInfo *ci = vm.co->ci; ci && ci != &vm.co->base_ci; ci = ci->prev) {
+    for (Frame *ci = vm.co->ci; ci && ci != frame_stack_base(vm.co->fs); ci = ci->prev) {
         Proto *p = ci->proto;
         if (!p || !p->tryb || ci->saved_pc <= p->code)
             continue;
@@ -442,13 +442,13 @@ void pyl_materialize_lazy_traceback(VM &vm, Value exc) {
 }
 
 // ---- 异常回溯：查零开销异常表；命中返回 true 并设置入口状态 ----
-bool unwind_find(VM &vm, CallInfo *entry_ci, CallInfo **ci_io, Value **base_io, Proto **proto_io, Instruction **pc_io) {
+bool unwind_find(VM &vm, Frame *entry_ci, Frame **ci_io, Value **base_io, Proto **proto_io, Instruction **pc_io) {
     // 【隐式不变量声明】下方沿途使用/尾端写出的 ci->base 派生裸指针（base）跨 vm.tb.printfmt / dict_set(__traceback__)
     // 等调用后仍有效，依赖两条全局事实：(a) 仅对非当前运行中的挂起协程执行 stack_shrink_memory（当前协程 vm.co
     // 栈只涨不缩）；(b) 窗口内无用户代码可跑。任一事实被未来变更打破时，此处须改为恒稳 ci 重取。 nogc:
     // 本循环只做异常表查找/记录帧/attach 惰性帧，不执行脚本代码（物化延后到显式读取/打印）
     for (;;) {
-        CallInfo *ci = vm.co->ci;
+        Frame *ci = vm.co->ci;
         if (ci == entry_ci)
             return false; // 本层 execute 责任边界
 
@@ -489,14 +489,14 @@ bool unwind_find(VM &vm, CallInfo *entry_ci, CallInfo **ci_io, Value **base_io, 
                 tb_pending_push(vm, p, fault, false);
             }
         }
-        mon_unwind_frame(vm, ci); // 调试：PY_UNWIND + 帧缓存失效（须在归还 CallInfo 之前）
+        mon_unwind_frame(vm, ci); // 调试：PY_UNWIND + 帧缓存失效（须在归还 Frame 之前）
         close_upvals_from(vm, ci->base);
         vm.co->ci = ci->prev;
         if (vm.co->active_frames)
             vm.co->active_frames--;
         vm.co->ci->next = nullptr;
-        stack_shrink_top(vm.co, (vm.co->ci == &vm.co->base_ci) ? (uint32_t)(ci->func - vm.co->vs.slots) : ci->entry_top);
-        if (vm.co->ci != &vm.co->base_ci) {
+        stack_shrink_top(vm.co, (vm.co->ci == frame_stack_base(vm.co->fs)) ? (uint32_t)(ci->func - vm.co->vs.slots) : ci->entry_top);
+        if (vm.co->ci != frame_stack_base(vm.co->fs)) {
             for (Value *s = ci->base; s < vm.co->vs.slots + ci->entry_top; s++)
                 *s = VAL_NONE;
         }

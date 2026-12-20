@@ -426,7 +426,7 @@ __attribute__((noinline)) static void vm_op_setfield_gen_slow(VM &vm, Value obj,
 }
 
 __attribute__((noinline)) static int vm_op_call_list(VM &vm, Instruction inst, Instruction *pc) {
-    CallInfo *ci = vm.co->ci;
+    Frame *ci = vm.co->ci;
     Value *base = ci->base;
     Proto *proto = ci->proto;
     uint32_t fi = (uint32_t)(base - vm.co->vs.slots) + i_a(inst);
@@ -504,9 +504,9 @@ __attribute__((noinline)) static void vm_op_concat_generic(VM &vm, uint32_t a, u
 }
 
 __attribute__((noinline)) static bool
-vm_handle_exception_landing(VM &vm, CallInfo *entry_ci, Coroutine *entry_co, uint32_t roots_n0, uint32_t addr_root_n0,
+vm_handle_exception_landing(VM &vm, Frame *entry_ci, Coroutine *entry_co, uint32_t roots_n0, uint32_t addr_root_n0,
                             uint32_t mon_cb0, uint32_t pause_depth0, bool do_land_roots,
-                            CallInfo *&ci, Value *&base, Proto *&proto,
+                            Frame *&ci, Value *&base, Proto *&proto,
                             Instruction *&pc) {
     if (do_land_roots) {
         pyl_addr_root_land(vm, addr_root_n0);
@@ -529,8 +529,8 @@ vm_handle_exception_landing(VM &vm, CallInfo *entry_ci, Coroutine *entry_co, uin
     }
     if (!handled) {
         if (vm.co == entry_co) {
-            while (vm.co->ci != entry_ci && vm.co->ci != &vm.co->base_ci) {
-                CallInfo *bad = vm.co->ci;
+            while (vm.co->ci != entry_ci && vm.co->ci != frame_stack_base(vm.co->fs)) {
+                Frame *bad = vm.co->ci;
                 if (vm.mon_frames)
                     mon_frame_pop_dead(vm, bad);
                 close_upvals_from(vm, bad->base);
@@ -554,7 +554,7 @@ __attribute__((noinline)) static int vm_op_tailcall(VM &vm, Instruction inst, In
     // 畸形字节码：B=0 会让 nargs-1 无符号下溢（审计-11 L2）
     if (i_b(inst) == 0)
         pyl_error(vm, EXC_RUNTIME, "invalid bytecode: TAILCALL with zero argument count");
-    CallInfo *ci = vm.co->ci;
+    Frame *ci = vm.co->ci;
     Value *base = ci->base;
     Proto *proto = ci->proto;
     // 调试：TAILCALL 同样按 CALL 事件分发
@@ -722,13 +722,13 @@ __attribute__((noinline, noreturn)) static void vm_throw_init_ret_error(VM &vm, 
     pyl_error(vm, EXC_TYPE, "%s() should return None, not '%s'", tn, pyl_type_name(vm, result));
 }
 
-ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
+ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
     vm.reentry_seq++;                   // 传不钉契约：自此可能跑脚本（指令尾 gc_check 可重入）
     uint32_t pause_depth0 = vm.pause_n; // 活动 GcPause 守卫本层深度：出口断言/落点恢复
     Coroutine *entry_co = vm.co;
     uint32_t roots_n0 = entry_co->roots_n;  // 精确根水位：异常抛弃的 RootScope 在此收口
     uint32_t addr_root_n0 = vm.addr_root_n; // Root<Value> 水位：落点摘除被抛弃帧的局部根
-    CallInfo *ci = vm.co->ci;
+    Frame *ci = vm.co->ci;
     Proto *proto = ci->proto;
     Value *base = ci->base;
     Instruction *pc = pc0;
@@ -2309,11 +2309,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                                 Coroutine *co = vm.co;
                                 if (!vm.mon_any && nargs == p->numparams && !p->is_vararg && !p->has_kwargs &&
                                     p->nkwonly == 0 && co->active_frames < PYL_MAX_FRAME_DEPTH &&
-                                    fi + 1 + p->maxstack <= co->vs.size && vm.free_cis != nullptr) {
-                                    CallInfo *nci = vm.free_cis;
-                                    vm.free_cis = nci->next;
+                                    fi + 1 + p->maxstack <= co->vs.size) {
+                                    Frame *nci = frame_stack_push(vm, co->fs);
                                     nci->func = co->vs.slots + fi;
                                     nci->base = co->vs.slots + fi + 1;
+                                    nci->func_slot = fi;
+                                    nci->base_slot = fi + 1;
                                     nci->proto = p;
                                     nci->saved_pc = p->code;
                                     nci->next = nullptr;
@@ -2453,7 +2454,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                             mon_frame_pop(vm, ci);
                     }
                     close_upvals_from(vm, base);
-                    CallInfo *done = ci;
+                    Frame *done = ci;
                     // T_TYPE 原地 __init__ 帧：整体调用结果必须是 self（而非 __init__ 返回值），且 CPython
                     // 语义要求 __init__ 返回 None——非 None 必须先抛 TypeError，不能静默丢弃。
                     Value out = result;
@@ -2476,7 +2477,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                     co->ci->next = nullptr;
                     // 先收缩清死区（result 已提入局部；func
                     // 槽在清区内），后写回返回值——若先写后清会把刚落位的返回值清成 None（pyl_call 读回 None）。
-                    if (co->ci == &co->base_ci) {
+                    if (co->ci == frame_stack_base(co->fs)) {
                         stack_shrink_top(co, (uint32_t)(done->func - co->vs.slots));
                     } else {
                         uint32_t old_top = co->vs.top;
@@ -2494,8 +2495,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                     {
                         char tb[160];
                         int tn = snprintf(tb, sizeof(tb), "[vm] RETURN pop: ci=%p entry=%p base=%p match=%d\n",
-                                          (void *)co->ci, (void *)entry_ci, (void *)&co->base_ci,
-                                          (int)(co->ci == entry_ci || co->ci == &co->base_ci));
+                                          (void *)co->ci, (void *)entry_ci, (void *)frame_stack_base(co->fs),
+                                          (int)(co->ci == entry_ci || co->ci == frame_stack_base(co->fs)));
                         if (tn > 0) {
                             if (tn > (int)sizeof(tb) - 1)
                                 tn = (int)sizeof(tb) - 1;
@@ -2504,7 +2505,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                     }
 #endif
 
-                    if (co->ci == entry_ci || co->ci == &co->base_ci) {
+                    if (co->ci == entry_ci || co->ci == frame_stack_base(co->fs)) {
                         pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
                         return ExecOutcome{out, 0}; // init 帧：返回 self（pyl_call_kw(class) 直调路径）
                     }

@@ -1228,7 +1228,7 @@ static Value n_super(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
             explicit_cls = true;
         }
         // 零参/单参：当前帧首参 self（实例）或 cls（类）；零参时起点类 = 持有当前执行函数的类
-        CallInfo *ci = vm.co->ci;
+        Frame *ci = vm.co->ci;
         Value self = ci->base ? ci->base[0] : VAL_NONE;
         Type *t = nullptr;  // 第一搜索范围：首参的类型（实例的类型 / 首参类自己）
         Type *t2 = nullptr; // 第二搜索范围：首参的元类（仅首参是类时有）
@@ -1304,7 +1304,7 @@ static Value n_super(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 
 // 当前脚本调用方的模块 env dict。
 Dict *caller_env(VM &vm) {
-    for (CallInfo *ci = vm.co->ci; ci; ci = ci->prev) {
+    for (Frame *ci = vm.co->ci; ci; ci = ci->prev) {
         if (!ci->func || !v_is_ptr(*ci->func) || v_ptr(*ci->func)->tt != T_FUNCTION)
             continue;
         Function *fn = (Function *)v_ptr(*ci->func);

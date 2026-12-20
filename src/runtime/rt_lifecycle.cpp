@@ -441,8 +441,8 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     }
     vm->main_co.vs.top = 0;
     vm->main_co.vs.dead_wm = vm->main_co.vs.size; // 初栈全 NONE——清水位满格
-    vm->main_co.base_ci = CallInfo{};
-    vm->main_co.ci = &vm->main_co.base_ci;
+    frame_stack_init(vm->main_co.fs);
+    vm->main_co.ci = frame_stack_base(vm->main_co.fs);
     vm->main_co.active_frames = 0;
     vm->main_co.status = CO_RUNNING;
     vm->main_co.prev = nullptr;
@@ -785,21 +785,7 @@ void vm_destroy(VM *vm) {
         vm->gc.memviews_cap = 0;
     }
     free(vm->diag_cache_buf); // 诊断回显缓存（malloc 缓冲）
-    {
-        // 帧进了 free_cis；脚本执行中被销毁则链上还挂着帧——下面只释放 free_cis，这一段泄漏
-        CallInfo *c = vm->main_co.base_ci.next;
-        vm->main_co.base_ci.next = nullptr;
-        while (c) {
-            CallInfo *n = c->next;
-            vm->alloc_fn(vm->alloc_ud, c, sizeof(CallInfo), 0);
-            c = n;
-        }
-    }
-    while (vm->free_cis) {
-        CallInfo *c = vm->free_cis;
-        vm->free_cis = c->next;
-        vm->alloc_fn(vm->alloc_ud, c, sizeof(CallInfo), 0);
-    }
+    frame_stack_free_pages(*vm, vm->main_co.fs);
     vm->tb.free_buf(*vm);
     if (vm->tb_frames) {
         vm->alloc_fn(vm->alloc_ud, vm->tb_frames, (size_t)vm->tb_frames_cap * sizeof(TbFrame), 0);

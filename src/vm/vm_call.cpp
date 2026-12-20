@@ -312,9 +312,11 @@ int push_pyframe(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle
     Proto *p = fn->p;
     check_frame_push_depth(vm, co, "push_pyframe");
     stack_grow(vm, co, func_idx + 1 + p->maxstack);
-    CallInfo *ci = ci_alloc(vm);
+    Frame *ci = ci_alloc(vm);
     ci->func = co->vs.slots + func_idx;
     ci->base = co->vs.slots + func_idx + 1;
+    ci->func_slot = func_idx;
+    ci->base_slot = func_idx + 1;
     ci->proto = p;
     ci->saved_pc = p->code;
     ci->next = nullptr;
@@ -333,8 +335,10 @@ int push_pyframe(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle
     // 打包进 base[0]，之后取就变成 tuple）。该槽已链入 co->ci，bind_args 内默认值 thunk 触发
     // 的 GC 会经 gc_trav_coroutine 的 init_self 根就地改写它。
     ci->init_self = init_ret ? co->vs.slots[func_idx + 1] : VAL_NONE;
-    if (init_ret)
+    if (init_ret) {
         ci_set_init_ret(ci);
+        ci->flags |= 0x01;
+    }
     // 快路径：定参无关键字无变参——直接单趟写 VAL_UNDEF 并抬升 stack_top，跳过 VAL_NONE 预清和 bind_args。
     if (nargs == p->numparams && !kw && !p->is_vararg && !p->has_kwargs && p->nkwonly == 0) {
         const uint32_t from = func_idx + 1 + nargs;
@@ -1207,7 +1211,7 @@ int pyl_call_status(VM &vm, Value f, Value *args, uint32_t nargs, Handle<Dict> k
         abort();
     }
 #endif
-    CallInfo *entry = co->ci;
+    Frame *entry = co->ci;
     Value r = VAL_NONE;
     try {
         int pr = precall(vm, top, nargs, kw);
@@ -1232,7 +1236,7 @@ int pyl_call_status(VM &vm, Value f, Value *args, uint32_t nargs, Handle<Dict> k
         stack_shrink_top(co, top);
     } catch (const PylThrown &) {
         while (co->ci && co->ci != entry) {
-            CallInfo *bad = co->ci;
+            Frame *bad = co->ci;
             if (vm.mon_frames)
                 mon_frame_pop_dead(vm, bad);
             close_upvals_from(vm, bad->base);
@@ -1266,7 +1270,7 @@ Value pyl_call_kw(VM &vm, Value f, Value *args, uint32_t nargs, Handle<Dict> kw)
 }
 
 // 落点收口：catch 到 PylThrown 后调本函数恢复 VM 状态
-__attribute__((noinline)) void pyl_land_recover(VM &vm, Coroutine *entry_co, CallInfo *entry_ci, uint32_t entry_top,
+__attribute__((noinline)) void pyl_land_recover(VM &vm, Coroutine *entry_co, Frame *entry_ci, uint32_t entry_top,
                                                 uint32_t entry_roots_n, uint32_t pause_depth0, uint32_t addr_root_n0) {
     (void)pause_depth0;
     // Root<Value> 先收口：被异常展开抛弃的帧里的 &局部 已失效，必须在任何可能再跑 GC/用户
@@ -1283,8 +1287,8 @@ __attribute__((noinline)) void pyl_land_recover(VM &vm, Coroutine *entry_co, Cal
     if (vm.co == entry_co) { // 防御：协程切换病理下不动（resume 侧自管）
         Coroutine *co = vm.co;
         co->roots_n = entry_roots_n;                           // 精确根：被抛弃帧里的 RootScope 全部作废
-        while (co->ci != entry_ci && co->ci != &co->base_ci) { // 弹全部半压帧（unwind 同型）
-            CallInfo *bad = co->ci;
+        while (co->ci != entry_ci && co->ci != frame_stack_base(co->fs)) { // 弹全部半压帧（unwind 同型）
+            Frame *bad = co->ci;
             if (vm.mon_frames)
                 mon_frame_pop(vm, bad); // nogc: 仅 dict 查找/删除，不执行脚本、不入根
             close_upvals_from(vm, bad->base);
@@ -1299,7 +1303,7 @@ __attribute__((noinline)) void pyl_land_recover(VM &vm, Coroutine *entry_co, Cal
 }
 
 // pcall 落点恢复（pyl_pcall / pyl_pcall_native 共用）：catch 到 PylThrown 后调本函数。
-__attribute__((noinline)) static int pcall_land(VM &vm, Coroutine *entry_co, CallInfo *entry_ci, uint32_t entry_top,
+__attribute__((noinline)) static int pcall_land(VM &vm, Coroutine *entry_co, Frame *entry_ci, uint32_t entry_top,
                                                 uint32_t entry_roots_n, Value *out, uint32_t pause_depth0,
                                                 uint32_t addr_root_n0) {
     pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_depth0, addr_root_n0);
@@ -1316,7 +1320,7 @@ int pyl_pcall(VM &vm, Value f, Value *args, uint32_t nargs, Value *out) {
     PYL_APICHECK_VALUE(vm, f, "pyl_pcall.f");
     // F1快照：precall/push_pyframe 的 bind_args 抛错窗（缺参/坏 kw/默认值 thunk）未经 execute unwind 直接落本帧
     Coroutine *volatile entry_co = vm.co;
-    CallInfo *volatile entry_ci = vm.co->ci;
+    Frame *volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_depth0 = vm.pause_n; // 活动 GcPause 守卫深度
@@ -1353,7 +1357,7 @@ int pyl_pcall_native(VM &vm, void (*fn)(VM &, void *), void *ud, Value *out) {
     ReentryGuard reentry_guard(vm, "pyl_pcall_native", false);
     gc_assert_allowed(vm, "pyl_pcall_native");
     Coroutine *volatile entry_co = vm.co;
-    CallInfo *volatile entry_ci = vm.co->ci;
+    Frame *volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_depth0 = vm.pause_n; // 活动 GcPause 守卫深度

@@ -1,4 +1,4 @@
-// vm_coro.cpp — OS 栈保留、CallInfo/Upvalue 池、协程与 inline resume、顶层入口
+// vm_coro.cpp — OS 栈保留、Frame/Upvalue 池、协程与 inline resume、顶层入口
 
 #include "vm_internal.h"
 
@@ -156,7 +156,7 @@ static void stack_translate(VM &vm, Coroutine *co, Value *ns, uint32_t nsz) {
     for (uint32_t i = keep; i < nsz; i++)
         ns[i] = VAL_NONE;
     intptr_t delta = (intptr_t)(ns - co->vs.slots);
-    for (CallInfo *c = &co->base_ci; c; c = c->next) {
+    for (Frame *c = frame_stack_base(co->fs); c; c = c->next) {
         if (c->func)
             c->func += delta;
         if (c->base)
@@ -188,7 +188,7 @@ void stack_grow_slow(VM &vm, Coroutine *co, uint32_t need) {
     if (nsz > PYL_MAX_STACK)
         nsz = PYL_MAX_STACK;
     if (co->vs.os_reserved) {
-        // 预留段内只 commit：base 不变，CallInfo/Upvalue/裸指针全部保持有效
+        // 预留段内只 commit：base 不变，Frame/Upvalue/裸指针全部保持有效
         if (!stack_os_commit(co->vs.slots, co->vs.size, nsz))
             pyl_throw_oom(vm, (size_t)nsz * sizeof(Value));
         for (uint32_t i = co->vs.size; i < nsz; i++)
@@ -213,7 +213,7 @@ void stack_ensure(VM &vm, Coroutine *co, uint32_t need) { stack_grow(vm, co, nee
 // Lua 5.4 luaD_shrinkstack 移植：GC 收尾按帧水位收缩栈内存。
 void stack_shrink_memory(VM &vm, Coroutine *co) {
     uint32_t inuse = co->vs.top;
-    for (CallInfo *c = co->ci; c && c != &co->base_ci; c = c->prev)
+    for (Frame *c = co->ci; c && c != frame_stack_base(co->fs); c = c->prev)
         if (c->frame_top > inuse)
             inuse = c->frame_top;
     if (co->vs.size <= 128 || co->vs.size <= inuse * 4)
@@ -246,11 +246,67 @@ void stack_shrink_memory(VM &vm, Coroutine *co) {
         co->vs.dead_wm = nsz; // 清水位夹紧（截断段恒 NONE，不变式保持）
 }
 
-CallInfo *ci_alloc_slow(VM &vm) {
-    CallInfo *ci = (CallInfo *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sizeof(CallInfo));
-    if (!ci)
-        pyl_throw_oom(vm, sizeof(CallInfo));
-    return ci;
+// ---- FrameStack：base 内联 + 稳定分页（替换旧 CallInfo free-list）----
+Frame *frame_stack_push(VM &vm, FrameStack &fs) {
+    if (fs.top && fs.top->used < FRAME_PAGE_CAP) {
+        Frame *f = &fs.top->frames[fs.top->used++];
+        *f = Frame{};
+        fs.cur = f;
+        fs.top_count++;
+        return f;
+    }
+    FramePage *p = fs.spare;
+    if (p) {
+        fs.spare = nullptr;
+    } else {
+        p = (FramePage *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sizeof(FramePage));
+        if (!p)
+            pyl_throw_oom(vm, sizeof(FramePage));
+    }
+    p->prev = fs.top;
+    p->used = 1;
+    p->frames[0] = Frame{};
+    fs.top = p;
+    fs.cur = &p->frames[0];
+    fs.top_count++;
+    return fs.cur;
+}
+void frame_stack_pop(VM &vm, FrameStack &fs, Frame *f) {
+    if (!f || f == &fs.base || !fs.top)
+        return;
+    Frame *topf = &fs.top->frames[fs.top->used - 1];
+    if (topf != f)
+        return; // 帧必须后进先出；非顶帧释放属调用约定错误，保持栈不变并由断言/测试暴露
+    fs.top->used--;
+    if (fs.top_count)
+        fs.top_count--;
+    if (fs.top->used == 0 && fs.top->prev) {
+        FramePage *p = fs.top;
+        fs.top = p->prev;
+        if (!fs.spare) {
+            fs.spare = p;
+        } else {
+            p->prev = nullptr;
+            vm.alloc_fn(vm.alloc_ud, p, sizeof(FramePage), 0);
+        }
+    }
+    fs.cur = (fs.top && fs.top->used) ? &fs.top->frames[fs.top->used - 1] : &fs.base;
+}
+void frame_stack_free_pages(VM &vm, FrameStack &fs) {
+    FramePage *p = fs.top;
+    while (p) {
+        FramePage *prev = p->prev;
+        vm.alloc_fn(vm.alloc_ud, p, sizeof(FramePage), 0);
+        p = prev;
+    }
+    if (fs.spare) {
+        vm.alloc_fn(vm.alloc_ud, fs.spare, sizeof(FramePage), 0);
+        fs.spare = nullptr;
+    }
+    fs.top = nullptr;
+    fs.cur = &fs.base;
+    fs.top_count = 0;
+    fs.base = Frame{};
 }
 
 Upvalue *find_open_upval(VM &vm, uint32_t slot_idx) {
@@ -318,8 +374,8 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     co->vs.dead_wm = 64;
     co->co_roots_idx = UINT32_MAX;
     co->open_upvals = nullptr;
-    co->base_ci = CallInfo{};
-    co->ci = &co->base_ci;
+    frame_stack_init(co->fs);
+    co->ci = frame_stack_base(co->fs);
     co->active_frames = 0;
     co->pc = nullptr;
     co->status = CO_NEW;
@@ -359,6 +415,16 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     co->pending_event_flags = 0;
     co->event_mailbox = nullptr;
     co->fiber_counted = 1;
+    co->kind = FK_GENERATOR;
+    co->caller = nullptr;
+    co->sched_next = nullptr;
+    co->entry = VAL_NONE;
+    co->args = VAL_NONE;
+    co->kw = VAL_NONE;
+    co->result = VAL_NONE;
+    co->closing = 0;
+    co->host_entry = nullptr;
+    co->host_entry_arg = nullptr;
     gc_track_coroutine(vm, (GCObject *)co);
     pyl_event_register(vm, co);
     vm.fiber_live_count++;
@@ -380,8 +446,8 @@ void co_finalize_dead(VM &vm, Coroutine *co) {
     // 清掉协程内部仍挂着的 C 帧与开放 upvalue，收缩栈顶并清空 GC 根字段。
     Coroutine *saved_co = vm.co;
     vm.co = co; // close_upvals_from 按 vm.co 的栈区间归属
-    while (co->ci != &co->base_ci) {
-        CallInfo *bad = co->ci;
+    while (co->ci != frame_stack_base(co->fs)) {
+        Frame *bad = co->ci;
         if (vm.mon_frames)
             mon_frame_pop_dead(vm, bad);
         close_upvals_from(vm, bad->base);
@@ -422,13 +488,13 @@ static Value co_die_exit(VM &vm, Coroutine *co, ResumeFrame *rf, Value val, bool
     return val;                                 // 未根返回值：调用方必须立即写入扫描区/RootScope
 }
 
-static bool mon_py_resume_guarded(VM &vm, CallInfo *ci) {
+static bool mon_py_resume_guarded(VM &vm, Frame *ci) {
     // 新轨：monitor 回调抛 PylThrown 时由 pyl_resume 的统一 catch 恢复协程/帧状态。
     mon_py_start(vm, ci, true);
     return true;
 }
 
-bool pyl_green_preempt_take(VM &vm, Instruction *pc, CallInfo *ci) {
+bool pyl_green_preempt_take(VM &vm, Instruction *pc, Frame *ci) {
     Coroutine *co = vm.co;
     if (!co || !co->green_due)
         return false;
@@ -589,7 +655,7 @@ static void fiber_coroutine_entry(void *arg) {
             ExecOutcome ex;
             {
                 ExecDepthGuard eg(vm);
-                ex = pylV_execute(vm, start_pc, &co->base_ci);
+                ex = pylV_execute(vm, start_pc, frame_stack_base(co->fs));
             }
             if (vm.mon)
                 vm.mon->in_cb_mask = mon0;

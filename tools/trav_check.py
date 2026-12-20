@@ -80,7 +80,7 @@ TAG_STRUCT = {
     "T_PROTO": "Proto", "T_FUNCTION": "Function", "T_NATIVE": "Native",
     "T_BOUND": "Bound", "T_WRAPPER": "Wrapper", "T_UPVAL": "Upvalue",
     "T_TYPE": "Type", "T_INSTANCE": "Instance", "T_MODULE": "Module",
-    "T_COROUTINE": "Coroutine", "T_ITER": "Iter", "T_SET": "Set",
+    "T_COROUTINE": "FiberCore", "T_ITER": "Iter", "T_SET": "Set",
     "T_BYTES": "Bytes", "T_BYTEARRAY": "ByteArray", "T_FILE": "File",
     "T_REGEX": "Regex", "T_REMATCH": "ReMatch", "T_DICTVIEW": "DictView",
     "T_SUPER": "Super", "T_WEAKREF": "WeakRef", "T_PLUGIN": "PluginObj",
@@ -97,7 +97,7 @@ WHITELIST = {
     ("Upvalue", "next_open"): "open 链本体经 per-Coroutine co->open_upvals 根链逐节点挂（gc_trav_coroutine / gc_mark_roots）",
     ("WeakRef", "referent"): "弱引用语义本体：强遍历即 referent 永不死；存活性由 "
     "Heap::process_weak_slots 在标记收尾经 note_weak_slot 专用路径判定（弱键表/WKD 同族）",
-    ("Coroutine", "prev"): "恢复者链：协程全体经 co_roots 注册表每轮 mark_obj_gray 强保活"
+    ("FiberCore", "prev"): "恢复者链：协程全体经 co_roots 注册表每轮 mark_obj_gray 强保活"
     "（永续重扫设计），prev 所指协程必活；唯一读取点=YIELD 返回路径（此刻恢复者必在执行链上）",
     ("List", "inline_items"): "内联小列表槽：cap<=4 时 items 指向本数组（object.cpp 的 "
     "list_is_inline 判定），gc_trav_list 逐元素扫 items[0,size)——同一块存储，字段名不出现在 "

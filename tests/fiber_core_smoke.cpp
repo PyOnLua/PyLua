@@ -78,20 +78,22 @@ int main() {
     FrameStack fs;
     fs_init(fs);
     Frame *f0 = fs_push(fs);
-    if (!f0 || fs.top != 1)
+    if (!f0 || fs.top_count != 1)
         return fail("fs push 0") ? 1 : 1;
     f0->base_slot = 7;
     f0->frame_top = 12;
     f0->flags = FRAME_INIT_RET;
     Frame *f1 = fs_push(fs);
-    if (!f1 || fs.top != 2 || fs.frames[0].base_slot != 7)
+    if (!f1 || fs.top_count != 2 || fs_current(fs) != f1)
         return fail("fs push 1") ? 1 : 1;
-    if (!fs_reserve(fs, 100) || fs.frames[0].base_slot != 7 || fs.frames[1].proto != nullptr)
+    if (!fs_reserve(fs, 100) || f0->base_slot != 7 || f1->proto != nullptr)
         return fail("fs reserve preserves") ? 1 : 1;
     fs_pop(fs);
-    if (fs.top != 1 || fs.frames[1].proto != nullptr)
-        return fail("fs pop clears") ? 1 : 1;
+    if (fs.top_count != 1 || fs_current(fs) != f0)
+        return fail("fs pop restores") ? 1 : 1;
     fs_free(fs);
+    if (fs.top_count != 0)
+        return fail("fs free resets") ? 1 : 1;
 
     // FiberExecState / scheduling 默认值
     FiberExecState ex;

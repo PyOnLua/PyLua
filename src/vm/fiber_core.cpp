@@ -54,49 +54,65 @@ void vs_free(ValueStack &vs) {
 }
 
 void fs_init(FrameStack &fs) {
-    fs.frames = nullptr;
-    fs.size = 0;
-    fs.top = 0;
+    frame_stack_init(fs);
 }
 
 bool fs_reserve(FrameStack &fs, uint32_t need) {
-    if (need <= fs.size)
-        return true;
-    uint32_t nsz = fs.size ? fs.size : 32;
-    while (nsz < need) {
-        if (nsz > (1u << 30))
-            return false;
-        nsz <<= 1;
-    }
-    Frame *nf = (Frame *)std::realloc(fs.frames, (size_t)nsz * sizeof(Frame));
-    if (!nf)
-        return false;
-    for (uint32_t i = fs.size; i < nsz; ++i)
-        nf[i] = Frame{};
-    fs.frames = nf;
-    fs.size = nsz;
-    return true;
+    (void)fs;
+    (void)need;
+    return true; // 分页稳定栈按需扩页，无需连续预留
 }
 
 void fs_free(FrameStack &fs) {
-    if (fs.frames)
-        std::free(fs.frames);
-    fs_init(fs);
+    FramePage *p = fs.top;
+    while (p) {
+        FramePage *prev = p->prev;
+        std::free(p);
+        p = prev;
+    }
+    if (fs.spare) {
+        std::free(fs.spare);
+        fs.spare = nullptr;
+    }
+    fs.top = nullptr;
+    fs.cur = &fs.base;
+    fs.top_count = 0;
+    fs.base = Frame{};
 }
 
 Frame *fs_push(FrameStack &fs) {
-    if (!fs_reserve(fs, fs.top + 1))
+    if (fs.top && fs.top->used < FRAME_PAGE_CAP) {
+        Frame *f = &fs.top->frames[fs.top->used++];
+        *f = Frame{};
+        fs.cur = f;
+        fs.top_count++;
+        return f;
+    }
+    FramePage *p = (FramePage *)std::calloc(1, sizeof(FramePage));
+    if (!p)
         return nullptr;
-    Frame *f = &fs.frames[fs.top++];
-    *f = Frame{};
-    return f;
+    p->prev = fs.top;
+    p->used = 1;
+    fs.top = p;
+    fs.cur = &p->frames[0];
+    fs.top_count++;
+    return fs.cur;
 }
 
 void fs_pop(FrameStack &fs) {
-    if (!fs.top)
+    if (!fs.top || !fs.top->used)
         return;
-    fs.top--;
-    fs.frames[fs.top] = Frame{};
+    Frame *topf = &fs.top->frames[fs.top->used - 1];
+    *topf = Frame{};
+    fs.top->used--;
+    if (fs.top_count)
+        fs.top_count--;
+    if (fs.top->used == 0) {
+        FramePage *p = fs.top;
+        fs.top = p->prev;
+        std::free(p);
+    }
+    fs.cur = (fs.top && fs.top->used) ? &fs.top->frames[fs.top->used - 1] : &fs.base;
 }
 
 } // namespace pyl

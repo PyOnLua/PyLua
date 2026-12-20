@@ -1062,7 +1062,7 @@ Proto *pyl_deserialize(VM &vm, const char *path) {
         return nullptr;
     }
     Coroutine *volatile entry_co = vm.co;
-    CallInfo *volatile entry_ci = vm.co->ci;
+    Frame *volatile entry_ci = vm.co->ci;
     uint32_t volatile entry_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;

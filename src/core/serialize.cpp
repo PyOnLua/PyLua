@@ -1150,7 +1150,7 @@ Value pyl_ser_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     // 【审计 P1 2026-11-22】__getstate__ 可抛用户异常；缓冲由 SerEnc 析构释放。
     SerEnc e(vm);
     Coroutine *volatile dz_co = vm.co;
-    CallInfo *volatile dz_ci = vm.co->ci;
+    Frame *volatile dz_ci = vm.co->ci;
     uint32_t volatile dz_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
@@ -1183,7 +1183,7 @@ bool pyl_ser_dumps_buf(VM &vm, Value v, char **out_p, uint32_t *out_n) {
     vm.gc.freeze++;
     SerEnc e(vm);
     Coroutine *volatile dz_co = vm.co;
-    CallInfo *volatile dz_ci = vm.co->ci;
+    Frame *volatile dz_ci = vm.co->ci;
     uint32_t volatile dz_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;
@@ -1269,7 +1269,7 @@ static Value ser_decode(VM &vm, const char *data, uint32_t len, Handle<Dict> cla
     SerDec d(vm, data, len);
     vm.gc.freeze++;
     Coroutine *volatile dz_co = vm.co;
-    CallInfo *volatile dz_ci = vm.co->ci;
+    Frame *volatile dz_ci = vm.co->ci;
     uint32_t volatile dz_top = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile pause_d0 = vm.pause_n;

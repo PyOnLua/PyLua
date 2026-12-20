@@ -60,6 +60,7 @@ struct Type;
 struct Shape;
 struct AddrRootNode;
 struct FiberMailbox;
+struct PluginObj;
 struct VMEventDispatcher;
 template <class T> class Handle;
 template <class T> class Root;
@@ -998,11 +999,11 @@ enum ExcKind : uint8_t {
 };
 
 // ---- 协程与调用帧 ----
-struct CallInfo {
+struct Frame {
     Value *func;           // 被调函数槽（base-1）
     Value *base;           // 帧寄存器基址
     Instruction *saved_pc; // 帧未运行时：下一条指令地址
-    CallInfo *prev, *next;
+    Frame *prev, *next;
     Proto *proto;
     uint32_t frame_top; // 本帧占用栈顶（func下标+1+maxstack）
     uint32_t entry_top; // 压帧前 stack_top（RETURN/unwind 收缩目标——native 调用区合法位于 caller frame_top 之上，不可按
@@ -1011,20 +1012,50 @@ struct CallInfo {
     uint32_t mon_id;    // 调试帧唯一 id（低30位；bit30 = CI_INIT_RET（T_TYPE 原地 __init__ 帧：
                         //   RETURN 以 init_self 替换返回值）；bit31 = started 标志）
     Value init_self;    // CI_INIT_RET 帧的 self（独立根：脚本可改写/绑定 *args 覆盖 base[0]）
+    uint32_t func_slot; // 新 Fiber 架构槽位视图（与 func/base 同步；供 FiberCore 层使用）
+    uint32_t base_slot;
+    uint8_t flags;      // bit0 init-return, bit1 started（FiberCore 层标记）
 };
 // T_TYPE 构造免嵌套 pylV_execute：原地压入的 __init__ 帧标记。mon_id 位域划分：
 // [0,29] 帧 id、bit30 init 帧、bit31 started。调试 id 分配处必须保留 bit30。
 constexpr uint32_t CI_INIT_RET_BIT = 0x40000000u;
-inline bool ci_started(const CallInfo *c) { return (c->mon_id & 0x80000000u) != 0; }
-inline void ci_set_started(CallInfo *c, bool s) {
+inline bool ci_started(const Frame *c) { return (c->mon_id & 0x80000000u) != 0; }
+inline void ci_set_started(Frame *c, bool s) {
     if (s)
         c->mon_id |= 0x80000000u;
     else
         c->mon_id &= 0x7FFFFFFFu;
 }
-inline uint32_t ci_mon_id(const CallInfo *c) { return c->mon_id & 0x3FFFFFFFu; }
-inline bool ci_init_ret(const CallInfo *c) { return (c->mon_id & CI_INIT_RET_BIT) != 0; }
-inline void ci_set_init_ret(CallInfo *c) { c->mon_id |= CI_INIT_RET_BIT; }
+inline uint32_t ci_mon_id(const Frame *c) { return c->mon_id & 0x3FFFFFFFu; }
+inline bool ci_init_ret(const Frame *c) { return (c->mon_id & CI_INIT_RET_BIT) != 0; }
+inline void ci_set_init_ret(Frame *c) { c->mon_id |= CI_INIT_RET_BIT; }
+constexpr uint32_t FRAME_PAGE_CAP = 24;
+struct FramePage {
+    FramePage *prev;
+    uint32_t used;
+    Frame frames[FRAME_PAGE_CAP];
+};
+// 每 Fiber 独立帧栈（真正替换 Frame free-list）：base 内联于协程对象，溢出帧按稳定分页分配，
+// 已分配 Frame 地址永不搬迁（entry_ci/monitor 缓存/GC 链可直接持有指针）。
+struct FrameStack {
+    Frame base;
+    FramePage *top = nullptr;
+    FramePage *spare = nullptr; // 保留一个空闲页避免浅帧反复分配（OOM 窗口预热依赖）
+    Frame *cur = nullptr;
+    uint32_t top_count = 0; // 活跃帧数（不含 base 哨兵）
+};
+inline Frame *frame_stack_base(FrameStack &fs) { return &fs.base; }
+inline const Frame *frame_stack_base(const FrameStack &fs) { return &fs.base; }
+inline void frame_stack_init(FrameStack &fs) {
+    fs.base = Frame{};
+    fs.top = nullptr;
+    fs.spare = nullptr;
+    fs.cur = &fs.base;
+    fs.top_count = 0;
+}
+Frame *frame_stack_push(VM &vm, FrameStack &fs);
+void frame_stack_pop(VM &vm, FrameStack &fs, Frame *f);
+void frame_stack_free_pages(VM &vm, FrameStack &fs);
 
 struct ValueStack {
     Value *slots = nullptr;
@@ -1034,25 +1065,86 @@ struct ValueStack {
     uint8_t os_reserved = 0;
 };
 
-enum CoStatus : uint8_t { CO_NEW = 0, CO_SUSPENDED, CO_RUNNING, CO_NORMAL, CO_DEAD };
+// ---- Fiber 执行核心统一布局（Coroutine 并入 FiberCore；ValueStack/FrameStack 已接管）----
+enum FiberStatus : uint8_t {
+    FB_NEW = 0,
+    FB_READY,
+    FB_RUNNING,
+    FB_SUSPENDED,
+    FB_WAITING,
+    FB_CLOSING,
+    FB_COMPLETED,
+    FB_FAILED,
+    FB_CANCELLED,
+    FB_DEAD
+};
+using CoStatus = FiberStatus;
+inline constexpr FiberStatus CO_NEW = FB_NEW;
+inline constexpr FiberStatus CO_SUSPENDED = FB_SUSPENDED;
+inline constexpr FiberStatus CO_RUNNING = FB_RUNNING;
+inline constexpr FiberStatus CO_NORMAL = FB_WAITING;
+inline constexpr FiberStatus CO_DEAD = FB_DEAD;
 
-struct Coroutine {
+enum FiberKind : uint8_t {
+    FK_MAIN = 0,
+    FK_GENERATOR,
+    FK_ASYNCGEN,
+    FK_FIBER,
+    FK_GREEN
+};
+
+struct FiberScheduling {
+    uint8_t priority = 0;
+    uint32_t quantum = 1000;
+    uint32_t quantum_left = 1000;
+    uint64_t ready_since = 0;
+    uint64_t run_count = 0;
+    uint64_t preempt_count = 0;
+};
+
+struct FiberExecState {
+    AddrRootNode *addr_roots = nullptr;
+    uint32_t addr_root_n = 0;
+    uint32_t native_depth = 0;
+    uint32_t call_depth = 0;
+    uint32_t reentry_depth = 0;
+    uint32_t no_switch_depth = 0;
+    uint32_t cmp_depth = 0;
+    uint32_t weak_drain_depth = 0;
+    uint32_t ext_args_base = 0;
+    int32_t ext_nargs = 0;
+    Dict *ext_kw = nullptr;
+    PluginObj *ext_self = nullptr;
+    uint16_t exec_depth = 0;
+    uintptr_t c_stack_low = 0;
+    uintptr_t c_stack_high = 0;
+    uint8_t closing = 0;
+    uint8_t exception_unwinding = 0;
+    uint8_t gc_critical = 0;
+    uint8_t may_young = 0;
+    uint8_t no_gc_depth = 0;
+    uint64_t config_version_seen = 0;
+    uint32_t pending_flags = 0;
+    uint32_t interrupt_flags = 0;
+};
+
+struct FiberCore {
     GCObject h;
     ValueStack vs; // 独立 ValueStack（新 Fiber 核心接管）
     // 精确根：native/host 的显式根槽。roots[0, roots_n) 是当前存活 RootScope 的根；
     // Handle 是槽下标（不随扩容失效）。GC 只扫描这段与 stack[0, stack_top)。
     Value *roots;
     uint32_t roots_n, roots_cap;
-    CallInfo base_ci;
-    CallInfo *ci;
+    FrameStack fs; // 独立 FrameStack（base + 稳定分页溢出帧）
+    Frame *ci;
     uint32_t active_frames; // 缓存 ci 链活跃帧数（push/pop 维护；M6）
     Instruction *pc;        // 挂起时恢复点
-    CoStatus status;
+    FiberStatus status;
     Value yield_value; // resume 的返回值 / 错误值
     Value resume_arg;  // 传入的 send 值（RESUMEVAL 读取）
     Value pending_exc; // throw/close 注入：恢复点抛出
     uint8_t err_flag;  // 1: yield_value 是异常
-    Coroutine *prev;   // 恢复者
+    FiberCore *prev;   // 恢复者
     // 生成器懒启动
     Value gen_func;
     List *gen_args;
@@ -1062,7 +1154,7 @@ struct Coroutine {
     uint8_t asyncgen;      // 1 = async generator（PF_ASYNCGEN）：协程对象提供 __aiter__/__anext__/asend/athrow/aclose
     uint32_t co_roots_idx; // 在 vm.gc.co_roots 中的下标（O(1) 摘除；UINT32_MAX = 未登记）
     Upvalue *open_upvals;  // 本协程栈上的开放 upvalue 降序链（per-Coroutine）
-    FiberContext *fiber_ctx; // 平台 C 栈上下文（阶段3接入；lazy 创建）
+    FiberContext *fiber_ctx = nullptr; // 平台 C 栈上下文（阶段3接入；lazy 创建）
     // 阶段11：GreenThread 协作式安全点抢占（仅 green_mode=1 的 Fiber 生效）
     uint8_t green_mode;
     uint8_t green_due;
@@ -1085,7 +1177,22 @@ struct Coroutine {
     uint32_t pending_event_flags;
     FiberMailbox *event_mailbox;
     uint8_t fiber_counted; // 纳入 vm.fiber_live_count（max_fibers）；DEAD/回收时释放
+    // ---- FiberCore 统一布局扩展字段（原独立 FiberCore 并入）----
+    FiberKind kind;
+    FiberCore *caller;
+    FiberCore *sched_next;
+    Value entry;
+    Value args;
+    Value kw;
+    Value result;
+    uint8_t closing;
+    FiberExecState ex;
+    FiberScheduling sched;
+    FiberThreadState thread_state;
+    void (*host_entry)(FiberCore *);
+    void *host_entry_arg;
 };
+using Coroutine = FiberCore;
 
 struct FiberLimits {
     uint32_t max_fibers = 10000;
@@ -1137,12 +1244,12 @@ enum MonEvent : uint8_t {
 };
 inline uint32_t mon_bit(MonEvent e) { return 1u << (uint8_t)e; }
 
-// 帧对象：镜像一个 CallInfo 的可观察面。帧弹出后 dead=1（ci/co/proto 置空，只保留快照），
-// 除 f_lineno/f_lasti 外访问报错——用户持有的旧 Frame 不得解引用已归还的 CallInfo。
+// 帧对象：镜像一个 Frame 的可观察面。帧弹出后 dead=1（ci/co/proto 置空，只保留快照），
+// 除 f_lineno/f_lasti 外访问报错——用户持有的旧 Frame 不得解引用已归还的 Frame。
 struct FrameObj {
     GCObject h;
     Value func, code, globals, trace; // trace=VAL_NONE 表示无跟踪函数
-    CallInfo *ci;
+    Frame *ci;
     uintptr_t co;
     Proto *proto; // co 为裸地址（非拥有：不保活协程；协程回收时移除帧缓存）
     uint32_t lasti, lineno;
@@ -1156,7 +1263,7 @@ struct MonitorState {
     Value cbs[MON_TOOL_COUNT][MON_EV_COUNT]; // 回调（VAL_NONE=无）
     Value names[MON_TOOL_COUNT];             // tool 名（VAL_NONE=未用）
     Value missing, disable;                  // MISSING / DISABLE 单例
-    Dict *frame_cache;                       // int(CallInfo*) -> FrameObj
+    Dict *frame_cache;                       // int(Frame*) -> FrameObj
     Dict *code_cache;                        // int(Proto*) -> code 实例
     Value trace_cb, profile_cb;              // sys.settrace/setprofile
     uint32_t in_cb_mask;                     // 回调重入屏蔽（按 tool 位）
@@ -1220,7 +1327,7 @@ inline bool gc_is_old(GCObject *o) { return (o->marked & GC_OLD) != 0; }
 // bump 游标**，块释放后 slab 一旦变空（nlive==0）立即整页归还 alloc_fn（每类留 1 个备用），
 // major 收尾 gc_pool_sweep 清掉全部空 slab——峰值后内存可回落到实际用量附近，而不是等
 // "整类空闲"才归还。释放时按"地址二分"定位块所属 slab（每 class 维护按 mem 升序的指针数组，
-// 附最近命中缓存）。对象永不搬移 —— CallInfo/Upvalue/栈槽里的裸指针恒有效（与 moving GC 的分界）。
+// 附最近命中缓存）。对象永不搬移 —— Frame/Upvalue/栈槽里的裸指针恒有效（与 moving GC 的分界）。
 // 大对象仍直接走 alloc_fn；slab 本身也只经 alloc_fn 申请/释放。
 constexpr uint32_t GC_POOL_MAX = 512;
 constexpr uint32_t GC_POOL_ALIGN = 16;
@@ -1453,7 +1560,6 @@ struct VM {
     uint32_t strtab_cap, strtab_used;
     // 执行状态（co 每指令读）
     Coroutine *co;
-    CallInfo *free_cis;
     // 错误通道
     Value err;
     uint8_t err_pending;
@@ -2183,7 +2289,7 @@ int pyl_pcall_native(VM &vm, void (*fn)(VM &, void *), void *ud, Value *out);
 // 落点收口：供宿主侧"自带保护帧、落点后继续执行"的调用复用 pcall 的状态恢复动作
 // （roots_n 收口 / 弹半压帧 / 收缩栈顶；RAII 资源已由 C++ 展开析构）。
 // 不消费 vm.err。快照在受保护调用之前取，落点之后调用。
-void pyl_land_recover(VM &vm, Coroutine *entry_co, CallInfo *entry_ci, uint32_t entry_top, uint32_t entry_roots_n,
+void pyl_land_recover(VM &vm, Coroutine *entry_co, Frame *entry_ci, uint32_t entry_top, uint32_t entry_roots_n,
                       uint32_t pause_depth0, uint32_t addr_root_n0);
 bool exc_is(VM &vm, Value exc, ExcKind kind);                         // 异常实例是否属于该内建类别
 bool pyl_contains(VM &vm, Value item, Value container);               // item in container
@@ -2456,23 +2562,23 @@ Value sy_breakpointhook(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 void rt_register_monitoring(VM &vm);                                     // sys.monitoring / sys._getframe 等
 MonitorState *mon_state(VM &vm);                                         // 懒建 vm.mon
 void mon_destroy(VM &vm);                                                // vm_destroy：丢弃监控状态
-bool mon_instruction_head(VM &vm, Proto *p, CallInfo *ci, uint32_t off); // LINE/INSTRUCTION
-void mon_py_start(VM &vm, CallInfo *ci, bool resume);                    // PY_START/PY_RESUME
+bool mon_instruction_head(VM &vm, Proto *p, Frame *ci, uint32_t off); // LINE/INSTRUCTION
+void mon_py_start(VM &vm, Frame *ci, bool resume);                    // PY_START/PY_RESUME
 bool mon_call_event(VM &vm, Proto *p, uint32_t off, Value callable, Value arg0);
 bool mon_return_event(VM &vm, Proto *p, uint32_t off, Value value);
 bool mon_yield_event(VM &vm, Proto *p, uint32_t off, Value value);
 bool mon_branch_event(VM &vm, Proto *p, uint32_t off, uint32_t dest, bool unconditional);
 void mon_raise_landing(VM &vm);              // 落点：RAISE/RERAISE
-void mon_unwind_frame(VM &vm, CallInfo *ci); // 帧被异常弹出：PY_UNWIND + 帧失效
-void mon_exception_handled(VM &vm, CallInfo *ci, uint32_t off);
+void mon_unwind_frame(VM &vm, Frame *ci); // 帧被异常弹出：PY_UNWIND + 帧失效
+void mon_exception_handled(VM &vm, Frame *ci, uint32_t off);
 void mon_stop_iteration(VM &vm, Proto *p, uint32_t off, Value value); // FORITER/FORLOOP 耗尽
 bool mon_c_events_active(VM &vm);                                     // C_RETURN/C_RAISE 活跃（IC 让路）
 Value mon_native_call(VM &vm, Native *native, uint32_t args_base, int nargs, Handle<Dict> kw, Value callable,
                       Proto *p, uint32_t off);
-void mon_frame_pop(VM &vm, CallInfo *ci);      // 正常弹帧：移出帧缓存并失效
-void mon_frame_pop_dead(VM &vm, CallInfo *ci); // 协程回收路径：失效缓存项但不 rehash 字典
+void mon_frame_pop(VM &vm, Frame *ci);      // 正常弹帧：移出帧缓存并失效
+void mon_frame_pop_dead(VM &vm, Frame *ci); // 协程回收路径：失效缓存项但不 rehash 字典
                                                // （GC 清扫回调内禁止可抛错的分配）
-Value mon_frame_for(VM &vm, CallInfo *ci, Coroutine *owner = nullptr);
+Value mon_frame_for(VM &vm, Frame *ci, Coroutine *owner = nullptr);
 Value mon_frame_at_depth(VM &vm, int64_t depth);
 Value mon_code_for(VM &vm, Proto *p);
 bool mon_frame_getattr(VM &vm, FrameObj *f, Str *name, Value *out);

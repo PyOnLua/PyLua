@@ -1074,7 +1074,7 @@ class Engine {
         // 否则同一 Engine 的下一次调用会把旧 vm.err 当“生成器 throw 注入”重放。
         VM &vm = *vm_;
         Coroutine *volatile entry_co = vm.co;
-        CallInfo *volatile entry_ci = vm.co->ci;
+        Frame *volatile entry_ci = vm.co->ci;
         uint32_t volatile entry_top = vm.co->vs.top;
         uint32_t volatile entry_roots_n = vm.co->roots_n;
         uint32_t volatile pause_d0 = vm.pause_n;
@@ -1127,7 +1127,7 @@ class Engine {
         // 查找与参数封送同样会分配；整段纳入本层 C++ 异常窗口。
         VM &vm = *vm_;
         Coroutine *volatile entry_co = vm.co;
-        CallInfo *volatile entry_ci = vm.co->ci;
+        Frame *volatile entry_ci = vm.co->ci;
         uint32_t volatile entry_top = vm.co->vs.top;
         uint32_t volatile entry_roots_n = vm.co->roots_n;
         uint32_t pause_d0 = vm.pause_n;
@@ -1189,7 +1189,7 @@ class Engine {
         // err_pending，否则同一 Engine 的下一次调用会把旧 vm.err 当注入异常重放。
         VM &vm = *vm_;
         Coroutine *volatile entry_co = vm.co;
-        CallInfo *volatile entry_ci = vm.co->ci;
+        Frame *volatile entry_ci = vm.co->ci;
         uint32_t volatile entry_top = vm.co->vs.top;
         uint32_t volatile entry_roots_n = vm.co->roots_n;
         uint32_t volatile pause_d0 = vm.pause_n;
@@ -1235,7 +1235,7 @@ class Engine {
         // 同 try_call_of：asyncio_run_fn / global_of / PinnedCallArgs 都在 pyl_pcall 之外分配。
         VM &vm = *vm_;
         Coroutine *volatile entry_co = vm.co;
-        CallInfo *volatile entry_ci = vm.co->ci;
+        Frame *volatile entry_ci = vm.co->ci;
         uint32_t volatile entry_top = vm.co->vs.top;
         uint32_t volatile entry_roots_n = vm.co->roots_n;
         uint32_t pause_d0 = vm.pause_n;
@@ -1553,7 +1553,7 @@ class Engine {
         }
     }
     // 非 PylThrown（std::bad_alloc 等）穿出受保护帧：落点收口 + 错误文本，调用方返回 false
-    void land_foreign(VM &vm, Coroutine *co, CallInfo *ci, uint32_t top, uint32_t roots_n, uint32_t pause_d0,
+    void land_foreign(VM &vm, Coroutine *co, Frame *ci, uint32_t top, uint32_t roots_n, uint32_t pause_d0,
                       uint32_t lp0, const char *msg) {
         pyl_land_recover(vm, co, ci, top, roots_n, pause_d0, lp0);
         vm.err_pending = 0;
@@ -1564,7 +1564,7 @@ class Engine {
     template <typename Ret> bool guarded_from(VM &vm, Value r, Ret *out, bool format_err = true) {
         uint32_t volatile pause_d0 = vm.pause_n;
         Coroutine *volatile entry_co = vm.co;
-        CallInfo *volatile entry_ci = vm.co->ci;
+        Frame *volatile entry_ci = vm.co->ci;
         uint32_t volatile entry_top = vm.co->vs.top;
         uint32_t volatile entry_roots_n = vm.co->roots_n; // 先取水位：不含下方 rpin
         uint32_t volatile addr_root_n0 = vm.addr_root_n;

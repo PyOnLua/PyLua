@@ -63,7 +63,7 @@ Value ext_trampoline(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (v_is_ptr(n->owner) && v_ptr(n->owner)->tt == T_PLUGIN)
         vm.ext_self = (PluginObj *)v_ptr(n->owner);
     Coroutine *volatile co0 = vm.co;
-    CallInfo *volatile ci0 = vm.co->ci;
+    Frame *volatile ci0 = vm.co->ci;
     uint32_t volatile top0 = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile save_abi_floor = vm.abi_temp_floor;
@@ -241,7 +241,7 @@ static const void *x_bytes_data(pyl_vm *, pyl_value, size_t *);
 struct AbiSlotGuard {
     VM &vm;
     Coroutine *co0;
-    CallInfo *ci0;
+    Frame *ci0;
     uint32_t top0, roots0, pause0, localpin0, mon_cb0;
     bool active = true;
     explicit AbiSlotGuard(VM &v)
@@ -953,7 +953,7 @@ static pyl_value x_pcall_kw(pyl_vm *v, pyl_value fn, const pyl_value *args, int 
         }
 
         Coroutine *volatile co0 = vm.co;
-        CallInfo *volatile ci0 = vm.co->ci;
+        Frame *volatile ci0 = vm.co->ci;
         uint32_t volatile top0 = vm.co->vs.top;
         uint32_t volatile entry_roots_n = vm.co->roots_n;
         uint32_t volatile pause_d0 = vm.pause_n;
@@ -1675,7 +1675,7 @@ Value pyl_ext_plugin_call(VM &vm, PluginObj *po, uint32_t args_base, int nargs, 
     vm.ext_kw = kwp;
     vm.ext_self = po;
     Coroutine *volatile co0 = vm.co;
-    CallInfo *volatile ci0 = vm.co->ci;
+    Frame *volatile ci0 = vm.co->ci;
     uint32_t volatile top0 = vm.co->vs.top;
     uint32_t volatile entry_roots_n = vm.co->roots_n;
     uint32_t volatile save_abi_floor = vm.abi_temp_floor;
