@@ -1,0 +1,53 @@
+import greenthread as gt
+import time
+
+# 1) periodic native TimerService timer (no per-timer GreenThread)
+out = []
+
+def cb(tag):
+    out.append(tag)
+
+tm = gt.Timer(0.005, cb, ("tick",), interval=0.005)
+tm.start()
+
+def stopper():
+    gt.sleep(0.03)
+    tm.cancel()
+    return "stopped"
+
+ts = gt.spawn(stopper)
+t0 = time.monotonic()
+gt.run()
+dt = time.monotonic() - t0
+print('periodic', out.count('tick') >= 2, tm._id == 0, ts.result, dt < 0.5)
+
+# 2) cancel before expiry prevents callback
+late = []
+tc = gt.Timer(5.0, lambda: late.append("late"))
+tc.start()
+tc.cancel()
+gt.run()
+print('cancel', len(late) == 0, tc._id == 0)
+
+# 3) timer callback can spawn a GreenThread and one-shot callback runs once
+spawned = []
+calls = []
+
+def spawn_cb():
+    calls.append("once")
+    gt.spawn(lambda: spawned.append("child"))
+
+gt.Timer(0.003, spawn_cb).start()
+gt.run()
+print('oneshot', calls == ["once"], spawned == ["child"])
+
+# 4) timer callback error propagates from run
+def bad():
+    raise ValueError("timer bad")
+
+gt.Timer(0.002, bad).start()
+try:
+    gt.run()
+    print('error FAIL')
+except ValueError:
+    print('error ok')

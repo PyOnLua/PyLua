@@ -260,33 +260,26 @@ def sleep(seconds):
 
 
 class Timer:
-    """单次/周期协作式定时器；由原生调度器定时唤醒，不创建 OS 线程。"""
+    """单次/周期协作式定时器：原生 TimerService 驱动，不创建 OS 线程或每 Timer GreenThread。"""
     def __init__(self, delay, callback, args=(), interval=0.0):
         self.delay = float(delay)
         self.interval = float(interval)
         self.callback = callback
         self.args = tuple(args)
         self._cancelled = False
-        self._thread = None
+        self._id = 0
+        self._thread = None  # 兼容旧属性（已不使用）
 
     def start(self):
-        if self._thread is None:
-            self._thread = spawn(lambda: self._run())
+        if not self._cancelled and self._id == 0:
+            self._id = fiber._sched_timer_add(self.callback, self.delay, self.interval, self.args)
         return self
 
     def cancel(self):
         self._cancelled = True
-
-    def _run(self):
-        first = True
-        while not self._cancelled:
-            sleep(self.delay if first else self.interval)
-            first = False
-            if self._cancelled:
-                break
-            self.callback(*self.args)
-            if self.interval <= 0:
-                break
+        if self._id:
+            fiber._sched_timer_cancel(self._id)
+            self._id = 0
 
 
 def wait_capacity():

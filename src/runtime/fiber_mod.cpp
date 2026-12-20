@@ -239,6 +239,11 @@ struct GreenWait {
     FiberWaitState state; // WaitState 可观测协议（type/token/pending/completed/result）
 };
 
+struct GreenTimer {
+    uint64_t id = 0;       // TimerService entry id
+    uint32_t root_idx = 0; // vm fiber module _timer_roots 列表索引（[cb, args_list]）
+};
+
 struct GreenTraceEntry {
     uint64_t seq = 0;
     uint64_t fiber_id = 0;
@@ -249,6 +254,7 @@ struct GreenTraceEntry {
 struct GreenRt {
     std::deque<Coroutine *> ready;
     std::vector<GreenWait> waits;
+    std::vector<GreenTimer> timers_callbacks;
     TimerService timers;
     bool running = false;
     uint64_t next_token = 1;
@@ -322,6 +328,102 @@ static void green_context_set_current(VM &vm, Value ctx) {
     if (!m || !v_is_ptr(ctx))
         return;
     dict_set_str(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_current"), ctx);
+}
+
+static Module *green_fiber_module(VM &vm) {
+    Value mv;
+    if (!dict_get_str(vm, ::pyl::root_arg<Dict>(vm, vm.modules), pyl_str_c(vm, "fiber"), &mv))
+        return nullptr;
+    if (!(v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE))
+        return nullptr;
+    return (Module *)v_ptr(mv);
+}
+
+static List *green_timer_roots(VM &vm, bool create) {
+    Module *m = green_fiber_module(vm);
+    if (!m)
+        return nullptr;
+    Value rv = VAL_NONE;
+    if (!dict_get_str(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_timer_roots"), &rv) ||
+        !(v_is_ptr(rv) && v_ptr(rv)->tt == T_LIST)) {
+        if (!create)
+            return nullptr;
+        List *l = pyl_new_list(vm);
+        Value lv = v_ptrv(l);
+        Root<Value> rl(vm, lv);
+        dict_set_str(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_timer_roots"), rl.get());
+        return (List *)v_ptr(rl.get());
+    }
+    return (List *)v_ptr(rv);
+}
+
+static void green_timer_clear_root(VM &vm, uint32_t idx) {
+    List *roots = green_timer_roots(vm, false);
+    if (!roots)
+        return;
+    Root<List> rr(vm, roots);
+    List *rl = (List *)v_ptr(rr.value());
+    if (rl && idx < rl->size)
+        rl->items[idx] = VAL_NONE;
+}
+
+static bool green_timer_invoke(VM &vm, uint32_t root_idx, Value *err_out) {
+    List *roots = green_timer_roots(vm, false);
+    if (!roots)
+        return true;
+    Root<List> rroots(vm, roots);
+    List *rp = (List *)v_ptr(rroots.value());
+    if (!rp || root_idx >= rp->size)
+        return true;
+    Value ev = rp->items[root_idx];
+    if (!(v_is_ptr(ev) && v_ptr(ev)->tt == T_LIST))
+        return true;
+    Root<Value> rev(vm, ev);
+    List *entry = (List *)v_ptr(rev.get());
+    Root<List> rentry(vm, entry);
+    List *ep = (List *)v_ptr(rentry.value());
+    if (!ep || ep->size < 2)
+        return true;
+    Value cb = ep->items[0];
+    Root<Value> rcb(vm, cb);
+    Value av = ep->items[1];
+    if (!(v_is_ptr(av) && v_ptr(av)->tt == T_LIST))
+        return true;
+    Root<List> rargs(vm, (List *)v_ptr(av));
+    RootScope scope(vm);
+    uint32_t cb_idx = scope.slot(rcb.get()).idx;
+    List *al0 = (List *)v_ptr(rargs.value());
+    uint32_t n = al0 ? al0->size : 0;
+    std::vector<uint32_t> arg_idx;
+    arg_idx.reserve(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        List *al = (List *)v_ptr(rargs.value());
+        if (!al || i >= al->size)
+            break;
+        Value a = al->items[i];
+        arg_idx.push_back(scope.slot(a).idx);
+    }
+    uint32_t nargs = (uint32_t)arg_idx.size();
+    Value *argp = nargs ? &vm.co->roots[arg_idx[0]] : nullptr;
+    Value out = VAL_NONE;
+    int rc = pyl_call_status(vm, vm.co->roots[cb_idx], argp, nargs, Handle<Dict>(), &out);
+    if (rc != 0) {
+        *err_out = out;
+        return false;
+    }
+    return true;
+}
+
+static void green_timer_erase(VM &vm, GreenRt *rt, uint64_t id) {
+    for (size_t i = 0; i < rt->timers_callbacks.size(); ++i) {
+        if (rt->timers_callbacks[i].id == id) {
+            uint32_t ridx = rt->timers_callbacks[i].root_idx;
+            rt->timers_callbacks[i] = rt->timers_callbacks.back();
+            rt->timers_callbacks.pop_back();
+            green_timer_clear_root(vm, ridx);
+            return;
+        }
+    }
 }
 
 static Coroutine *as_coro_arg(VM &vm, uint32_t slot, const char *who) {
@@ -462,6 +564,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
             std::vector<TimerService::TimerEntry> expired;
             rt->timers.poll(now, expired);
             for (auto &te : expired) {
+                bool wait_handled = false;
                 for (size_t i = 0; i < rt->waits.size(); ++i) {
                     GreenWait &w = rt->waits[i];
                     if (w.timer_id != te.id)
@@ -484,8 +587,30 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                         green_wake_waiter(vm, w, rterr.get(), 1, WaitCompleteKind::TIMEOUT);
                     }
                     green_drop_wait(vm, rt, i);
+                    wait_handled = true;
                     break;
                 }
+                if (wait_handled)
+                    continue;
+                uint32_t cb_root = UINT32_MAX;
+                bool one_shot = te.interval_ns == 0;
+                for (auto &gt : rt->timers_callbacks) {
+                    if (gt.id == te.id) {
+                        cb_root = gt.root_idx;
+                        break;
+                    }
+                }
+                if (cb_root == UINT32_MAX)
+                    continue;
+                Value cb_err = VAL_NONE;
+                bool ok = green_timer_invoke(vm, cb_root, &cb_err);
+                if (!ok) {
+                    green_timer_erase(vm, rt, te.id);
+                    rt->running = false;
+                    pyl_throw(vm, cb_err);
+                }
+                if (one_shot)
+                    green_timer_erase(vm, rt, te.id);
             }
             // 普通等待完成检查
             for (size_t i = 0; i < rt->waits.size();) {
@@ -574,15 +699,15 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                 ++i;
             }
             if (rt->ready.empty()) {
-                if (rt->waits.empty())
+                if (rt->waits.empty() && rt->timers_callbacks.empty())
                     break;
-                bool has_timer = false;
-                for (auto &w : rt->waits)
-                    if (w.timer_id) {
-                        has_timer = true;
+                uint64_t next_deadline = 0;
+                bool has_timer = rt->timers.next_deadline(next_deadline);
+                if (!has_timer) {
+                    if (rt->waits.empty()) {
+                        rt->timers_callbacks.clear();
                         break;
                     }
-                if (!has_timer) {
                     std::string info;
                     info.reserve(rt->waits.size() * 40 + 16);
                     info += "ready=0 waits=";
@@ -617,7 +742,15 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                     green_trace(vm, rt, nullptr, GT_DEADLOCK, (uint32_t)rt->deadlock_count);
                     pyl_error(vm, EXC_RUNTIME, "deadlock detected: %s", info.c_str());
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                uint64_t now2 = green_now_ns();
+                uint64_t wait_ns = next_deadline > now2 ? next_deadline - now2 : 0;
+                if (wait_ns == 0)
+                    continue;
+                if (vm.event_disp) {
+                    ((VMEventDispatcher *)vm.event_disp)->queue.wait_for_event(wait_ns);
+                } else {
+                    std::this_thread::sleep_for(std::chrono::nanoseconds(wait_ns));
+                }
                 continue;
             }
             // Priority + Aging：数值越小优先级越高；等待期间按调度 epoch 老化，
@@ -902,6 +1035,104 @@ static Value nf_sched_sleep(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     Value r = green_suspend_current(vm, cur);
     cur->green_wait_token = 0;
     return r;
+}
+
+static Value nf_sched_timer_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 2)
+        pyl_error(vm, EXC_TYPE, "_sched_timer_add(callback, delay[, interval[, args]])");
+    Value cb = vm.co->vs.slots[args_base];
+    if (!v_is_ptr(cb))
+        pyl_error(vm, EXC_TYPE, "_sched_timer_add: callback must be callable");
+    Value dv = vm.co->vs.slots[args_base + 1];
+    double delay = v_is_double(dv) ? v_dbl(dv) : (v_is_int(dv) ? (double)v_int(dv) : -1.0);
+    if (!(delay >= 0.0))
+        pyl_error(vm, EXC_VALUE, "_sched_timer_add: delay must be >= 0");
+    double interval = 0.0;
+    if (nargs >= 3) {
+        Value iv = vm.co->vs.slots[args_base + 2];
+        interval = v_is_double(iv) ? v_dbl(iv) : (v_is_int(iv) ? (double)v_int(iv) : 0.0);
+    }
+    if (interval < 0.0)
+        interval = 0.0;
+    Value av = nargs >= 4 ? vm.co->vs.slots[args_base + 3] : VAL_NONE;
+    Root<Value> rcb(vm, cb);
+    Root<Value> rav(vm, av);
+    List *args = pyl_new_list(vm);
+    Root<List> rargs(vm, args);
+    if (v_is_ptr(av) && v_ptr(av)->tt == T_LIST) {
+        List *src = (List *)v_ptr(av);
+        uint32_t n = src->size;
+        for (uint32_t i = 0; i < n; ++i) {
+            Value x = src->items[i];
+            Root<Value> rx(vm, x);
+            NoGCGuard ng(vm);
+            list_push(vm, rargs.raw(ng), rx.get());
+        }
+    } else if (v_is_ptr(av) && v_ptr(av)->tt == T_TUPLE) {
+        Tuple *src = (Tuple *)v_ptr(av);
+        uint32_t n = src->len;
+        for (uint32_t i = 0; i < n; ++i) {
+            Value x = src->items[i];
+            Root<Value> rx(vm, x);
+            NoGCGuard ng(vm);
+            list_push(vm, rargs.raw(ng), rx.get());
+        }
+    } else if (av != VAL_NONE) {
+        Root<Value> rx(vm, av);
+        NoGCGuard ng(vm);
+        list_push(vm, rargs.raw(ng), rx.get());
+    }
+    List *entry = pyl_new_list(vm);
+    Root<List> rentry(vm, entry);
+    {
+        NoGCGuard ng(vm);
+        list_push(vm, rentry.raw(ng), rcb.get());
+        list_push(vm, rentry.raw(ng), rargs.value());
+    }
+    List *roots = green_timer_roots(vm, true);
+    if (!roots)
+        pyl_error(vm, EXC_RUNTIME, "_sched_timer_add: fiber module root list unavailable");
+    Root<List> rroots(vm, roots);
+    List *rl = (List *)v_ptr(rroots.value());
+    if (!rl)
+        pyl_error(vm, EXC_RUNTIME, "_sched_timer_add: root list unavailable");
+    uint32_t root_idx = rl->size;
+    {
+        NoGCGuard ng(vm);
+        list_push(vm, rroots.raw(ng), rentry.value());
+    }
+    GreenRt *rt = green_rt(vm);
+    uint64_t delay_ns = (uint64_t)(delay * 1e9);
+    if (delay_ns == 0)
+        delay_ns = 1;
+    uint64_t interval_ns = (uint64_t)(interval * 1e9);
+    uint64_t id = rt->timers.add(delay_ns, interval_ns);
+    GreenTimer gt;
+    gt.id = id;
+    gt.root_idx = root_idx;
+    rt->timers_callbacks.push_back(gt);
+    return pyl_int(vm, (int64_t)id);
+}
+
+static Value nf_sched_timer_cancel(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "_sched_timer_cancel(id)");
+    int64_t id = v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 0;
+    if (id <= 0)
+        return VAL_FALSE;
+    GreenRt *rt = green_rt(vm);
+    bool found = false;
+    for (auto &gt : rt->timers_callbacks) {
+        if (gt.id == (uint64_t)id) {
+            found = true;
+            break;
+        }
+    }
+    if (!found)
+        return VAL_FALSE;
+    rt->timers.cancel((uint64_t)id);
+    green_timer_erase(vm, rt, (uint64_t)id);
+    return VAL_TRUE;
 }
 
 static Value nf_sched_wait_info(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -1469,6 +1700,8 @@ void rt_register_fiber(VM &vm) {
     stdlib_mod_fn(vm, m, "_sched_wait_info", nf_sched_wait_info);
     stdlib_mod_fn(vm, m, "_sched_stats", nf_sched_stats);
     stdlib_mod_fn(vm, m, "_sched_metrics", nf_sched_metrics);
+    stdlib_mod_fn(vm, m, "_sched_timer_add", nf_sched_timer_add);
+    stdlib_mod_fn(vm, m, "_sched_timer_cancel", nf_sched_timer_cancel);
     stdlib_mod_fn(vm, m, "_sched_set_aging", nf_sched_set_aging);
     stdlib_mod_fn(vm, m, "_sched_set_priority", nf_sched_set_priority);
     stdlib_mod_fn(vm, m, "_sched_set_deadline", nf_sched_set_deadline);

@@ -2345,6 +2345,7 @@ const char *pyl_type_name(VM &vm, Value v); // 临时缓冲，立即使用
 
 Value pyl_call(VM &vm, Value f, Value *args, uint32_t nargs); // 通用调用（native/脚本）
 Value pyl_call_kw(VM &vm, Value f, Value *args, uint32_t nargs, Handle<Dict> kw);
+int pyl_call_status(VM &vm, Value f, Value *args, uint32_t nargs, Handle<Dict> kw, Value *out);
 Value pyl_make_module_fn(VM &vm, Proto *p,
                          Handle<Dict> env); // 模块顶层闭包：proto 包 0 号 upvalue=env 的零参函数（eval/exec/REPL 同型）
 // 容错 UTF-8 解码唯一实现（object.cpp 的 str 码点口径与 codec.cpp 的 pyl_utf8_get 共用）：

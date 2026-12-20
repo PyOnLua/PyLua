@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <condition_variable>
 #include <deque>
 #include <mutex>
 #include <vector>
@@ -167,9 +168,12 @@ public:
     uint64_t dropped() const;
     void clear();
     void set_capacity(size_t cap);
+    // 调度器空闲等待：队列已有事件立即 true；否则最多等待 timeout_ns，被外部 push 唤醒。
+    bool wait_for_event(uint64_t timeout_ns);
 
 private:
     mutable std::mutex mu_;
+    std::condition_variable cv_;
     std::deque<FiberEvent> q_;
     size_t capacity_ = 0;
     uint64_t dropped_ = 0;
@@ -190,6 +194,8 @@ public:
     // 取出所有到期 timer（按 deadline 顺序）；now_ns=0 表示取当前 steady_clock。
     void poll(uint64_t now_ns, std::vector<TimerEntry> &out);
     size_t size() const;
+    // 最近一个未取消 timer 的 deadline；无 timer 返回 false。
+    bool next_deadline(uint64_t &out) const;
     static uint64_t now_ns();
 
 private:

@@ -16,7 +16,18 @@ bool ExternalEventQueue::push(FiberEvent ev) {
         return false;
     }
     q_.push_back(ev);
+    cv_.notify_one();
     return true;
+}
+
+bool ExternalEventQueue::wait_for_event(uint64_t timeout_ns) {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (!q_.empty())
+        return true;
+    if (timeout_ns == 0)
+        return false;
+    cv_.wait_for(lk, std::chrono::nanoseconds(timeout_ns), [this]() { return !q_.empty(); });
+    return !q_.empty();
 }
 
 bool ExternalEventQueue::pop(FiberEvent &out) {
@@ -131,5 +142,21 @@ void TimerService::poll(uint64_t now, std::vector<TimerEntry> &out) {
 }
 
 size_t TimerService::size() const { return heap_.size(); }
+
+bool TimerService::next_deadline(uint64_t &out) const {
+    bool found = false;
+    uint64_t best = 0;
+    for (const auto &e : heap_) {
+        if (e.cancelled)
+            continue;
+        if (!found || e.deadline_ns < best) {
+            best = e.deadline_ns;
+            found = true;
+        }
+    }
+    if (found)
+        out = best;
+    return found;
+}
 
 } // namespace pyl
