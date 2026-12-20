@@ -1,0 +1,130 @@
+import greenthread as gt
+import time
+
+# 1) FiberMutex acquire timeout -> False; then wakes via WaitQueue when released
+m = gt.FiberMutex()
+res = []
+
+def holder():
+    m.acquire()
+    gt.sleep(0.02)
+    m.release()
+    return "released"
+
+h = gt.spawn(holder)
+
+def waiter():
+    ok = m.acquire(timeout=0.005)
+    res.append(("timeout", ok))
+    m.acquire()
+    res.append(("acquired", True))
+    m.release()
+    return "ok"
+
+w = gt.spawn(waiter)
+gt.run()
+print('mutex', res, h.result, w.result)
+
+# 2) FiberEvent wait timeout + later wake
+ev = gt.FiberEvent()
+evout = []
+
+def ewait():
+    evout.append(ev.wait(0.005))
+    ev.wait()
+    return "woke"
+
+def eset():
+    gt.sleep(0.015)
+    ev.set()
+    return True
+
+we = gt.spawn(ewait)
+se = gt.spawn(eset)
+gt.run()
+print('event', evout, we.result, se.result)
+
+# 3) FiberSemaphore timeout then queued acquire/release
+sem = gt.FiberSemaphore(0)
+sres = []
+
+def sacq():
+    ok = sem.acquire(timeout=0.005)
+    sres.append(("timeout", ok))
+    sem.acquire()
+    sres.append(("acquired", True))
+    sem.release()
+    return "ok"
+
+def srel():
+    gt.sleep(0.015)
+    sem.release()
+    return True
+
+sa = gt.spawn(sacq)
+sr = gt.spawn(srel)
+gt.run()
+print('sem', sres, sa.result, sr.result)
+
+# 4) blocked Channel recv cancellation exits wait queue cleanly
+ch = gt.Channel(1)
+
+def brecv():
+    try:
+        ch.recv()
+        return "FAIL"
+    except RuntimeError:
+        return "cancel_ok"
+
+br = gt.spawn(brecv, priority=0)
+
+def bcancel():
+    br.cancel("stop")
+    return True
+
+bc = gt.spawn(bcancel, priority=1)
+gt.run()
+print('chan_recv_cancel', br.result, bc.result, ch.empty())
+
+# 5) Condition wait timeout and notify
+lock = gt.FiberMutex()
+cond = gt.FiberCondition(lock)
+cres = []
+
+def cwait():
+    lock.acquire()
+    ok = cond.wait(timeout=0.005)
+    cres.append(("timeout", ok))
+    lock.release()
+    return "done"
+
+def cnotify():
+    lock.acquire()
+    cond.notify_all()
+    lock.release()
+    return True
+
+cw = gt.spawn(cwait)
+gt.run()
+print('cond', cres, cw.result)
+
+# 6) FIFO waiter wake count via semaphore
+sem2 = gt.FiberSemaphore(0)
+order = []
+
+def sw(name):
+    sem2.acquire()
+    order.append(name)
+    return name
+
+a = gt.spawn(sw, "A")
+b = gt.spawn(sw, "B")
+
+def releaser():
+    gt.sleep(0.01)
+    sem2.release(2)
+    return True
+
+r = gt.spawn(releaser)
+gt.run()
+print('fifo', order, a.result, b.result)

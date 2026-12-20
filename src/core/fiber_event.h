@@ -101,7 +101,8 @@ enum class FiberWaitType : uint8_t {
     WAIT_JOIN,
     WAIT_ANY,
     WAIT_ALL,
-    WAIT_SELECT
+    WAIT_SELECT,
+    WAIT_QUEUE
 };
 
 enum class WaitCompleteKind : uint8_t { NONE = 0, COMPLETED, CANCELLED, TIMEOUT, FAILED };

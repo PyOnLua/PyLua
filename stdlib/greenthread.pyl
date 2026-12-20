@@ -370,21 +370,40 @@ class FiberMutex:
     def __init__(self):
         self._locked = False
         self._owner = None
+        self._wq = fiber._wq_new()
 
-    def acquire(self, blocking=True):
-        while self._locked:
-            if not blocking:
-                return False
-            yield_(None)
-        self._locked = True
-        self._owner = current()
-        return True
+    def acquire(self, blocking=True, timeout=None):
+        if timeout is not None and float(timeout) < 0:
+            raise ValueError('timeout must be >= 0')
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
+        try:
+            while self._locked:
+                if not blocking:
+                    return False
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return False
+                    try:
+                        fiber._wq_wait(self._wq, rem)
+                    except TimeoutError:
+                        return False
+                else:
+                    fiber._wq_wait(self._wq)
+            self._locked = True
+            self._owner = current()
+            return True
+        except BaseException:
+            if not self._locked:
+                fiber._wq_wake(self._wq, 1)
+            raise
 
     def release(self):
         if not self._locked:
             raise RuntimeError('release unlocked FiberMutex')
         self._locked = False
         self._owner = None
+        fiber._wq_wake(self._wq, 1)
 
     def locked(self):
         return self._locked
@@ -403,12 +422,12 @@ class FiberRecursiveMutex(FiberMutex):
         FiberMutex.__init__(self)
         self._count = 0
 
-    def acquire(self, blocking=True):
+    def acquire(self, blocking=True, timeout=None):
         me = current()
         if self._locked and self._owner is me:
             self._count += 1
             return True
-        ok = FiberMutex.acquire(self, blocking)
+        ok = FiberMutex.acquire(self, blocking, timeout)
         if ok:
             self._count = 1
         return ok
@@ -424,17 +443,37 @@ class FiberRecursiveMutex(FiberMutex):
 class FiberSemaphore:
     def __init__(self, value=1):
         self._value = int(value)
+        self._wq = fiber._wq_new()
 
-    def acquire(self, blocking=True):
-        while self._value <= 0:
-            if not blocking:
-                return False
-            yield_(None)
-        self._value -= 1
-        return True
+    def acquire(self, blocking=True, timeout=None):
+        if timeout is not None and float(timeout) < 0:
+            raise ValueError('timeout must be >= 0')
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
+        try:
+            while self._value <= 0:
+                if not blocking:
+                    return False
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return False
+                    try:
+                        fiber._wq_wait(self._wq, rem)
+                    except TimeoutError:
+                        return False
+                else:
+                    fiber._wq_wait(self._wq)
+            self._value -= 1
+            return True
+        except BaseException:
+            if self._value > 0:
+                fiber._wq_wake(self._wq, self._value)
+            raise
 
     def release(self, n=1):
         self._value += int(n)
+        if self._value > 0:
+            fiber._wq_wake(self._wq, self._value)
 
     def __enter__(self):
         self.acquire(True)
@@ -449,9 +488,11 @@ class FiberEvent:
     """事件通知原语（与消息 FiberEvent 区分；语义同 threading.Event）。"""
     def __init__(self):
         self._flag = False
+        self._wq = fiber._wq_new()
 
     def set(self):
         self._flag = True
+        fiber._wq_wake_all(self._wq)
 
     def clear(self):
         self._flag = False
@@ -460,54 +501,112 @@ class FiberEvent:
         return self._flag
 
     def wait(self, timeout=None):
+        if timeout is not None and float(timeout) < 0:
+            raise ValueError('timeout must be >= 0')
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
         while not self._flag:
-            yield_(None)
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                try:
+                    fiber._wq_wait(self._wq, rem)
+                except TimeoutError:
+                    return False
+            else:
+                fiber._wq_wait(self._wq)
         return True
 
 
 class FiberCondition:
     def __init__(self, lock):
         self._lock = lock
-        self._seq = 0
+        self._wq = fiber._wq_new()
 
     def notify(self, n=1):
-        self._seq += int(n)
+        n = int(n)
+        if n > 0:
+            fiber._wq_wake(self._wq, n)
 
     def notify_all(self):
-        self._seq += 1
+        fiber._wq_wake_all(self._wq)
 
-    def wait(self):
-        seq = self._seq
+    def wait(self, timeout=None):
+        if timeout is not None and float(timeout) < 0:
+            raise ValueError('timeout must be >= 0')
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
         self._lock.release()
-        while self._seq == seq:
-            yield_(None)
-        self._lock.acquire(True)
-        return True
+        timed_out = False
+        try:
+            if deadline is None:
+                fiber._wq_wait(self._wq)
+            else:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    timed_out = True
+                else:
+                    try:
+                        fiber._wq_wait(self._wq, rem)
+                    except TimeoutError:
+                        timed_out = True
+        finally:
+            self._lock.acquire(True)
+        return not timed_out
 
 
 class FiberRWLock:
     def __init__(self):
         self._readers = 0
         self._writer = False
+        self._rq = fiber._wq_new()
+        self._wq = fiber._wq_new()
 
-    def acquire_read(self):
+    def acquire_read(self, timeout=None):
+        if timeout is not None and float(timeout) < 0:
+            raise ValueError('timeout must be >= 0')
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
         while self._writer:
-            yield_(None)
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                try:
+                    fiber._wq_wait(self._rq, rem)
+                except TimeoutError:
+                    return False
+            else:
+                fiber._wq_wait(self._rq)
         self._readers += 1
         return True
 
     def release_read(self):
         if self._readers > 0:
             self._readers -= 1
+            if self._readers == 0:
+                fiber._wq_wake_all(self._wq)
 
-    def acquire_write(self):
+    def acquire_write(self, timeout=None):
+        if timeout is not None and float(timeout) < 0:
+            raise ValueError('timeout must be >= 0')
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
         while self._writer or self._readers > 0:
-            yield_(None)
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                try:
+                    fiber._wq_wait(self._wq, rem)
+                except TimeoutError:
+                    return False
+            else:
+                fiber._wq_wait(self._wq)
         self._writer = True
         return True
 
     def release_write(self):
         self._writer = False
+        fiber._wq_wake_all(self._rq)
+        fiber._wq_wake_all(self._wq)
 
 
 class FiberBarrier:
@@ -515,16 +614,34 @@ class FiberBarrier:
         self._parties = int(parties)
         self._waiting = 0
         self._seq = 0
+        self._wq = fiber._wq_new()
 
-    def wait(self):
+    def wait(self, timeout=None):
+        if timeout is not None and float(timeout) < 0:
+            raise ValueError('timeout must be >= 0')
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
         marker = self._seq
         self._waiting += 1
         if self._waiting >= self._parties:
             self._waiting = 0
             self._seq += 1
+            fiber._wq_wake_all(self._wq)
             return True
         while self._seq == marker:
-            yield_(None)
+            try:
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        if self._seq == marker and self._waiting > 0:
+                            self._waiting -= 1
+                        return False
+                    fiber._wq_wait(self._wq, rem)
+                else:
+                    fiber._wq_wait(self._wq)
+            except TimeoutError:
+                if self._seq == marker and self._waiting > 0:
+                    self._waiting -= 1
+                return False
         return True
 
 
@@ -633,12 +750,15 @@ class ChannelClosedError(RuntimeError):
 
 
 class Channel:
-    """最小可用 Channel：FIFO/容量/关闭；maxsize=0 为会合式无缓冲。"""
+    """最小可用 Channel：FIFO/容量/关闭；maxsize=0 为会合式无缓冲；WaitQueue 驱动等待。"""
     def __init__(self, maxsize=0):
         self.maxsize = int(maxsize)
         self._buf = []
         self._sendq = []
         self._closed = False
+        self._wq_data = fiber._wq_new()
+        self._wq_space = fiber._wq_new()
+        self._wq_ack = fiber._wq_new()
 
     @property
     def closed(self):
@@ -655,41 +775,51 @@ class Channel:
 
     def close(self):
         self._closed = True
+        fiber._wq_wake_all(self._wq_data)
+        fiber._wq_wake_all(self._wq_space)
+        fiber._wq_wake_all(self._wq_ack)
 
     def send(self, item):
+        if self._closed:
+            raise ChannelClosedError('channel closed')
         if self.maxsize == 0:
-            if self._closed:
-                raise ChannelClosedError('channel closed')
             slot = [item, False]
             self._sendq.append(slot)
             try:
+                fiber._wq_wake(self._wq_data, 1)
                 while not slot[1]:
                     if self._closed:
                         raise ChannelClosedError('channel closed')
-                    yield_(None)
+                    fiber._wq_wait(self._wq_ack)
             except BaseException:
-                if slot in self._sendq:
+                if not slot[1] and slot in self._sendq:
                     self._sendq.remove(slot)
+                    if not self._closed:
+                        fiber._wq_wake(self._wq_data, 1)
                 raise
             return True
-        while not self._closed and self.maxsize > 0 and len(self._buf) >= self.maxsize:
-            yield_(None)
+        while not self._closed and len(self._buf) >= self.maxsize:
+            fiber._wq_wait(self._wq_space)
         if self._closed:
             raise ChannelClosedError('channel closed')
         self._buf.append(item)
+        fiber._wq_wake(self._wq_data, 1)
         return True
 
     def recv(self):
         while True:
             if self._buf:
-                return self._buf.pop(0)
+                v = self._buf.pop(0)
+                fiber._wq_wake(self._wq_space, 1)
+                return v
             if self._sendq:
                 slot = self._sendq.pop(0)
                 slot[1] = True
+                fiber._wq_wake(self._wq_ack, 1)
                 return slot[0]
             if self._closed:
                 raise EOFError('channel closed')
-            yield_(None)
+            fiber._wq_wait(self._wq_data)
 
     def send_nowait(self, item):
         if self._closed:
@@ -699,14 +829,18 @@ class Channel:
         if len(self._buf) >= self.maxsize:
             return False
         self._buf.append(item)
+        fiber._wq_wake(self._wq_data, 1)
         return True
 
     def recv_nowait(self):
         if self._buf:
-            return self._buf.pop(0)
+            v = self._buf.pop(0)
+            fiber._wq_wake(self._wq_space, 1)
+            return v
         if self._sendq:
             slot = self._sendq.pop(0)
             slot[1] = True
+            fiber._wq_wake(self._wq_ack, 1)
             return slot[0]
         if self._closed:
             raise EOFError('channel closed')

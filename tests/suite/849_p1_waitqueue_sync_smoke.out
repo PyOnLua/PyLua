@@ -1,0 +1,6 @@
+mutex [('timeout', False), ('acquired', True)] released ok
+event [False] woke True
+sem [('timeout', False), ('acquired', True)] ok True
+chan_recv_cancel cancel_ok True True
+cond [('timeout', False)] done
+fifo ['A', 'B'] A B

@@ -235,6 +235,7 @@ struct GreenWait {
     uint64_t token = 0;
     uint64_t deadline_ns = 0;
     uint64_t timer_id = 0;
+    uint64_t queue_id = 0; // mode=5：原生 WaitQueue id
     WaitNode node;       // 等待注册节点（token/单次完成协议）
     FiberWaitState state; // WaitState 可观测协议（type/token/pending/completed/result）
 };
@@ -242,6 +243,10 @@ struct GreenWait {
 struct GreenTimer {
     uint64_t id = 0;       // TimerService entry id
     uint32_t root_idx = 0; // vm fiber module _timer_roots 列表索引（[cb, args_list]）
+};
+
+struct GreenWaitQueue {
+    std::deque<Coroutine *> waiters;
 };
 
 struct GreenTraceEntry {
@@ -255,6 +260,8 @@ struct GreenRt {
     std::deque<Coroutine *> ready;
     std::vector<GreenWait> waits;
     std::vector<GreenTimer> timers_callbacks;
+    std::unordered_map<uint64_t, GreenWaitQueue> wait_queues;
+    uint64_t next_queue_id = 1;
     TimerService timers;
     bool running = false;
     uint64_t next_token = 1;
@@ -472,6 +479,18 @@ static void green_drop_wait(VM &vm, GreenRt *rt, size_t i) {
         rt->timers.cancel(w.timer_id);
         w.timer_id = 0;
     }
+    if (w.mode == 5 && w.queue_id) {
+        auto qit = rt->wait_queues.find(w.queue_id);
+        if (qit != rt->wait_queues.end()) {
+            auto &dq = qit->second.waiters;
+            for (auto it = dq.begin(); it != dq.end(); ++it) {
+                if (*it == w.waiter) {
+                    dq.erase(it);
+                    break;
+                }
+            }
+        }
+    }
     rt->waits[i] = rt->waits.back();
     rt->waits.pop_back();
     (void)vm;
@@ -618,7 +637,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                 bool can = false;
                 Value wake = VAL_NONE;
                 uint8_t kind = 0;
-                if (w.mode == 3) {
+                if (w.mode == 3 || w.mode == 5) {
                     ++i;
                     continue;
                 } else if (w.mode == 2) { // wait_all
@@ -1035,6 +1054,134 @@ static Value nf_sched_sleep(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     Value r = green_suspend_current(vm, cur);
     cur->green_wait_token = 0;
     return r;
+}
+
+static Value nf_wq_new(VM &vm, uint32_t, int, Handle<Dict>) {
+    GreenRt *rt = green_rt(vm);
+    uint64_t id = rt->next_queue_id++;
+    rt->wait_queues[id] = GreenWaitQueue{};
+    return pyl_int(vm, (int64_t)id);
+}
+
+static int green_wq_wake_impl(VM &vm, GreenRt *rt, uint64_t qid, uint32_t count, Value value) {
+    auto qit = rt->wait_queues.find(qid);
+    if (qit == rt->wait_queues.end())
+        return 0;
+    auto &dq = qit->second.waiters;
+    int woken = 0;
+    while (woken < (int)count && !dq.empty()) {
+        Coroutine *co = dq.front();
+        dq.pop_front();
+        if (!co || co->status == CO_DEAD)
+            continue;
+        for (size_t i = 0; i < rt->waits.size(); ++i) {
+            GreenWait &w = rt->waits[i];
+            if (w.mode == 5 && w.queue_id == qid && w.waiter == co) {
+                if (v_is_ptr(value))
+                    gc_barrier(vm, (GCObject *)co, value);
+                green_wake_waiter(vm, w, value, 0);
+                green_drop_wait(vm, rt, i);
+                woken++;
+                break;
+            }
+        }
+    }
+    return woken;
+}
+
+static Value nf_wq_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "_wq_wait(queue[, timeout])");
+    Coroutine *cur = vm.co;
+    if (!cur || cur == &vm.main_co || !cur->green_mode || !cur->prev)
+        pyl_error(vm, EXC_RUNTIME, "_wq_wait outside GreenThread");
+    int64_t qidv = v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 0;
+    if (qidv <= 0)
+        pyl_error(vm, EXC_VALUE, "_wq_wait: invalid queue id");
+    uint64_t qid = (uint64_t)qidv;
+    double timeout_s = 0.0;
+    if (nargs >= 2) {
+        Value tv = vm.co->vs.slots[args_base + 1];
+        if (v_is_double(tv))
+            timeout_s = v_dbl(tv);
+        else if (v_is_int(tv))
+            timeout_s = (double)v_int(tv);
+    }
+    if (timeout_s < 0.0)
+        pyl_error(vm, EXC_VALUE, "_wq_wait: timeout must be >= 0");
+    GreenRt *rt = green_rt(vm);
+    if (rt->wait_queues.find(qid) == rt->wait_queues.end())
+        pyl_error(vm, EXC_VALUE, "_wq_wait: unknown queue id");
+    GreenWait w;
+    w.waiter = cur;
+    w.mode = 5;
+    w.queue_id = qid;
+    w.token = rt->next_token++;
+    w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
+    w.node.token = w.token;
+    w.node.status = WaitStatus::PENDING;
+    w.state.type = FiberWaitType::WAIT_QUEUE;
+    w.state.token = w.token;
+    w.state.pending_count = 1;
+    w.state.completed_count = 0;
+    w.state.result_kind = WaitCompleteKind::NONE;
+    if (timeout_s > 0.0) {
+        uint64_t ns = (uint64_t)(timeout_s * 1e9);
+        if (ns == 0)
+            ns = 1;
+        w.deadline_ns = green_now_ns() + ns;
+        w.timer_id = rt->timers.add(ns);
+    }
+    cur->green_wait_token = w.token;
+    rt->wait_count++;
+    rt->waits.push_back(std::move(w));
+    rt->wait_queues[qid].waiters.push_back(cur);
+    cur->green_state = 3;
+    Value r = green_suspend_current(vm, cur);
+    cur->green_wait_token = 0;
+    return r;
+}
+
+static Value nf_wq_wake(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "_wq_wake(queue[, count[, value]])");
+    int64_t qidv = v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 0;
+    if (qidv <= 0)
+        return pyl_int(vm, 0);
+    int64_t cnt = 1;
+    if (nargs >= 2 && v_is_int(vm.co->vs.slots[args_base + 1]))
+        cnt = v_int(vm.co->vs.slots[args_base + 1]);
+    if (cnt < 0)
+        cnt = 0;
+    Value value = nargs >= 3 ? vm.co->vs.slots[args_base + 2] : VAL_NONE;
+    Root<Value> rv(vm, value);
+    GreenRt *rt = green_rt(vm);
+    int n = green_wq_wake_impl(vm, rt, (uint64_t)qidv, (uint32_t)cnt, rv.get());
+    return pyl_int(vm, (int64_t)n);
+}
+
+static Value nf_wq_wake_all(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "_wq_wake_all(queue[, value])");
+    int64_t qidv = v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 0;
+    if (qidv <= 0)
+        return pyl_int(vm, 0);
+    Value value = nargs >= 2 ? vm.co->vs.slots[args_base + 1] : VAL_NONE;
+    Root<Value> rv(vm, value);
+    GreenRt *rt = green_rt(vm);
+    auto qit = rt->wait_queues.find((uint64_t)qidv);
+    uint32_t all = qit != rt->wait_queues.end() ? (uint32_t)qit->second.waiters.size() : 0;
+    int n = green_wq_wake_impl(vm, rt, (uint64_t)qidv, all, rv.get());
+    return pyl_int(vm, (int64_t)n);
+}
+
+static Value nf_wq_waiting(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "_wq_waiting(queue)");
+    int64_t qidv = v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 0;
+    GreenRt *rt = green_rt(vm);
+    auto qit = rt->wait_queues.find((uint64_t)qidv);
+    return pyl_int(vm, qit == rt->wait_queues.end() ? 0 : (int64_t)qit->second.waiters.size());
 }
 
 static Value nf_sched_timer_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -1700,6 +1847,11 @@ void rt_register_fiber(VM &vm) {
     stdlib_mod_fn(vm, m, "_sched_wait_info", nf_sched_wait_info);
     stdlib_mod_fn(vm, m, "_sched_stats", nf_sched_stats);
     stdlib_mod_fn(vm, m, "_sched_metrics", nf_sched_metrics);
+    stdlib_mod_fn(vm, m, "_wq_new", nf_wq_new);
+    stdlib_mod_fn(vm, m, "_wq_wait", nf_wq_wait);
+    stdlib_mod_fn(vm, m, "_wq_wake", nf_wq_wake);
+    stdlib_mod_fn(vm, m, "_wq_wake_all", nf_wq_wake_all);
+    stdlib_mod_fn(vm, m, "_wq_waiting", nf_wq_waiting);
     stdlib_mod_fn(vm, m, "_sched_timer_add", nf_sched_timer_add);
     stdlib_mod_fn(vm, m, "_sched_timer_cancel", nf_sched_timer_cancel);
     stdlib_mod_fn(vm, m, "_sched_set_aging", nf_sched_set_aging);
