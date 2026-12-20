@@ -1,0 +1,4 @@
+wait_state True True True True True cancelled
+deterministic True True
+native_budget budget_ok
+chan_cancel cancel_ok True

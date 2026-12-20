@@ -574,6 +574,10 @@ bool pyl_green_preempt_take(VM &vm, Instruction *pc, Frame *ci) {
         return false;
     if (co->no_switch_depth > 0)
         return false; // NoSwitchGuard 期间保留 due，退出后下一安全点处理
+    // 嵌套脚本执行（stub/回调/property 经 pyl_call_status 重入）不能以 ExecOutcome.yielded
+    // 直接冒泡给外层：保留 due，待回到外层 pylV_execute 的安全点再抢占。
+    if (vm.resume_top && vm.native_depth > vm.resume_top->native_depth)
+        return false;
     if (co->green_cancelled) {
         co->green_due = 0;
         co->green_cancelled = 0;
@@ -583,8 +587,13 @@ bool pyl_green_preempt_take(VM &vm, Instruction *pc, Frame *ci) {
         uint8_t kind = co->green_expired;
         co->green_expired = 0;
         co->green_due = 0;
-        if (kind == 1)
+        if (kind == 1) {
+            co->green_deadline_set = 0;
+            co->green_deadline_ns = 0;
             pyl_error(vm, EXC_TIMEOUT, "fiber deadline exceeded");
+        }
+        co->green_budget_on = 0;
+        co->green_budget_left = 0;
         pyl_error(vm, EXC_TIMEOUT, "fiber instruction budget exceeded");
     }
     if (!pc || !ci || !co->prev)

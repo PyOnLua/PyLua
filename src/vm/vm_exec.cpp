@@ -2359,6 +2359,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             if (vm.co->vs.top > vm.co->ci->frame_top)
                                 stack_shrink_top(vm.co, vm.co->ci->frame_top);
                             gc_safepoint_blocked(vm);
+                            if (__builtin_expect(vm.co->green_mode && vm.co->green_due, 0)) {
+                                if (pyl_green_preempt_take(vm, pc, ci))
+                                    return ExecOutcome{VAL_NONE, 1};
+                            }
                             VM_BREAK();
                         } else if (co_->tt == T_BOUND) {
                             Bound *b = (Bound *)co_;
@@ -2396,6 +2400,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     if (vm.co->vs.top > vm.co->ci->frame_top)
                                         stack_shrink_top(vm.co, vm.co->ci->frame_top);
                                     gc_safepoint_blocked(vm);
+                                    if (__builtin_expect(vm.co->green_mode && vm.co->green_due, 0)) {
+                                        if (pyl_green_preempt_take(vm, pc, ci))
+                                            return ExecOutcome{VAL_NONE, 1};
+                                    }
                                     VM_BREAK();
                                 }
                             }
@@ -2413,6 +2421,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (vm.co->vs.top > vm.co->ci->frame_top)
                         stack_shrink_top(vm.co, vm.co->ci->frame_top);
                     gc_safepoint_blocked(vm);
+                    if (__builtin_expect(vm.co->green_mode && vm.co->green_due, 0)) {
+                        if (pyl_green_preempt_take(vm, pc, ci))
+                            return ExecOutcome{VAL_NONE, 1};
+                    }
                     VM_BREAK();
                 }
                 VM_CASE(CALL_LIST) {
@@ -2516,6 +2528,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         SYNC(); // gc_check 可经 drain 回调/缩容搬栈
                     }
                     pc = ci->saved_pc;
+                    if (__builtin_expect(vm.co->green_mode && vm.co->green_due, 0)) {
+                        if (pyl_green_preempt_take(vm, pc, ci))
+                            return ExecOutcome{VAL_NONE, 1};
+                    }
                     DISPATCH_NEXT();
                 }
                 VM_CASE(CLOSE) close_upvals_from(vm, base + i_a(inst));

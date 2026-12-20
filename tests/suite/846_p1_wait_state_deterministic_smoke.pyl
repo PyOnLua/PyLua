@@ -1,0 +1,74 @@
+import greenthread as gt
+import math
+
+# 1) WaitState/WaitNode observable fields while waiting
+def sleeper():
+    try:
+        gt.sleep(5)
+        return 'late'
+    except RuntimeError:
+        return 'cancelled'
+
+ts = gt.spawn(sleeper)
+
+def inspect_wait():
+    st = gt.wait_state(ts)
+    ts.cancel('stop')
+    return st
+
+ti = gt.spawn(inspect_wait)
+gt.run()
+st = ti.result
+# type=3 (WAIT_TIMER), token>0, pending=1, completed=0, result_kind=0
+print('wait_state', st[0] == 3, st[1] > 0, st[2] == 1, st[3] == 0, st[4] == 0, ts.result)
+
+# 2) deterministic seed reproduces same scheduling trace/order
+def run_det():
+    gt.configure(seed=42, deterministic=True, trace=False)
+    gt.set_switch_interval(2)
+    log = []
+    def worker(name, n):
+        for i in range(n):
+            log.append(name)
+    a = gt.spawn(worker, 'A', 3)
+    b = gt.spawn(worker, 'B', 3)
+    gt.run()
+    return ''.join(log)
+
+d1 = run_det()
+d2 = run_det()
+print('deterministic', d1 == d2, len(d1) == 6)
+
+# 3) per-native-call budget tick triggers TimeoutError at next safe point
+def call_spin():
+    try:
+        while True:
+            math.fabs(1.0)
+    except TimeoutError:
+        return 'budget_ok'
+
+tb = gt.spawn(call_spin)
+tb.set_budget(8)
+gt.run()
+print('native_budget', tb.result)
+
+# 4) unbuffered Channel sender cancellation cleans pending slot
+gt.configure(deterministic=False, trace=False)
+ch = gt.Channel(0)
+
+def waiting_sender():
+    try:
+        ch.send('x')
+        return 'sent'
+    except RuntimeError:
+        return 'cancel_ok'
+
+s = gt.spawn(waiting_sender)
+# cancel after it starts waiting
+def canceller():
+    s.cancel('stop')
+    return True
+
+c = gt.spawn(canceller)
+gt.run()
+print('chan_cancel', s.result, ch.empty())

@@ -235,7 +235,8 @@ struct GreenWait {
     uint64_t token = 0;
     uint64_t deadline_ns = 0;
     uint64_t timer_id = 0;
-    WaitNode node; // 等待注册节点（token/单次完成协议）
+    WaitNode node;       // 等待注册节点（token/单次完成协议）
+    FiberWaitState state; // WaitState 可观测协议（type/token/pending/completed/result）
 };
 
 struct GreenTraceEntry {
@@ -330,14 +331,22 @@ static Coroutine *as_coro_arg(VM &vm, uint32_t slot, const char *who) {
 
 static bool green_done(Coroutine *co) { return co && (co->green_state == 1 || co->green_state == 2); }
 
-static void green_wake_waiter(VM &vm, GreenWait &w, Value value, uint8_t kind) {
+static void green_wake_waiter(VM &vm, GreenWait &w, Value value, uint8_t kind,
+                              WaitCompleteKind wk = WaitCompleteKind::NONE) {
     Coroutine *co = w.waiter;
     if (!co)
         return;
+    if (wk == WaitCompleteKind::NONE)
+        wk = kind ? WaitCompleteKind::FAILED : WaitCompleteKind::COMPLETED;
     if (w.node.status == WaitStatus::PENDING) {
         w.node.status = WaitStatus::COMPLETED;
-        w.node.result_kind = kind ? WaitCompleteKind::FAILED : WaitCompleteKind::COMPLETED;
+        w.node.result_kind = wk;
+        w.state.complete(w.node, w.token, w.node.result_a, w.node.result_b, wk);
     }
+    w.state.completed_count = 1;
+    w.state.result_kind = wk;
+    w.state.result_a = w.node.result_a;
+    w.state.result_b = w.node.result_b;
     co->green_wait_token = 0;
     co->green_wake = value;
     co->green_wake_kind = kind;
@@ -466,7 +475,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                         Root<Value> rterr(vm, terr);
                         rt->timeout_count++;
                         green_trace(vm, rt, w.waiter, GT_TIMEOUT, w.mode);
-                        green_wake_waiter(vm, w, rterr.get(), 1);
+                        green_wake_waiter(vm, w, rterr.get(), 1, WaitCompleteKind::TIMEOUT);
                     }
                     green_drop_wait(vm, rt, i);
                     break;
@@ -605,14 +614,39 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
             }
-            // Priority：数值越小优先级越高；同级保持 FIFO（最小版本，不做 Aging）
-            size_t bi = 0;
-            for (size_t i = 1; i < rt->ready.size(); ++i) {
-                if (rt->ready[i]->green_priority < rt->ready[bi]->green_priority)
-                    bi = i;
+            // Priority：数值越小优先级越高；默认同级 FIFO；
+            // deterministic+seed 时在最高优先级候选中做可复现伪随机选择（最小 Deterministic 支撑）。
+            uint8_t minp = rt->ready[0]->green_priority;
+            for (size_t i = 1; i < rt->ready.size(); ++i)
+                if (rt->ready[i]->green_priority < minp)
+                    minp = rt->ready[i]->green_priority;
+            size_t cnt = 0;
+            for (size_t i = 0; i < rt->ready.size(); ++i)
+                if (rt->ready[i]->green_priority == minp)
+                    cnt++;
+            size_t want = 0;
+            if (rt->deterministic && cnt > 1) {
+                uint64_t x = rt->rng_state ? rt->rng_state : 1;
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                rt->rng_state = x;
+                uint64_t r = x * 2685821657736338717ULL;
+                want = (size_t)(r % cnt);
             }
-            Coroutine *co = rt->ready[bi];
-            rt->ready.erase(rt->ready.begin() + (long)bi);
+            size_t pick = 0;
+            size_t seen = 0;
+            for (size_t i = 0; i < rt->ready.size(); ++i) {
+                if (rt->ready[i]->green_priority != minp)
+                    continue;
+                if (seen == want) {
+                    pick = i;
+                    break;
+                }
+                seen++;
+            }
+            Coroutine *co = rt->ready[pick];
+            rt->ready.erase(rt->ready.begin() + (long)pick);
             if (!co || co->green_state == 3 || co->green_state == 1 || co->green_state == 2)
                 continue;
             Value arg = co->green_wake;
@@ -782,6 +816,15 @@ static Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
     w.node.token = w.token;
     w.node.status = WaitStatus::PENDING;
+    w.state.type = (mode == 0) ? FiberWaitType::WAIT_JOIN
+                              : (mode == 1) ? FiberWaitType::WAIT_ANY
+                                            : (mode == 2) ? FiberWaitType::WAIT_ALL
+                                                          : (mode == 4) ? FiberWaitType::WAIT_SELECT
+                                                                        : FiberWaitType::WAIT_NONE;
+    w.state.token = w.token;
+    w.state.pending_count = (uint32_t)targets.size();
+    w.state.completed_count = 0;
+    w.state.result_kind = WaitCompleteKind::NONE;
     if (timeout_s > 0.0) {
         uint64_t ns = (uint64_t)(timeout_s * 1e9);
         if (ns == 0)
@@ -823,6 +866,11 @@ static Value nf_sched_sleep(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
     w.node.token = w.token;
     w.node.status = WaitStatus::PENDING;
+    w.state.type = FiberWaitType::WAIT_TIMER;
+    w.state.token = w.token;
+    w.state.pending_count = 1;
+    w.state.completed_count = 0;
+    w.state.result_kind = WaitCompleteKind::NONE;
     cur->green_wait_token = w.token;
     rt->wait_count++;
     rt->waits.push_back(std::move(w));
@@ -830,6 +878,28 @@ static Value nf_sched_sleep(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     Value r = green_suspend_current(vm, cur);
     cur->green_wait_token = 0;
     return r;
+}
+
+static Value nf_sched_wait_info(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "_sched_wait_info(fiber)");
+    Coroutine *co = as_coro_arg(vm, args_base, "_sched_wait_info");
+    GreenRt *rt = green_rt(vm);
+    for (auto &w : rt->waits) {
+        if (w.waiter != co)
+            continue;
+        Value vals[7] = {pyl_int(vm, (int64_t)(uint8_t)w.state.type),
+                         pyl_int(vm, (int64_t)w.state.token),
+                         pyl_int(vm, (int64_t)w.state.pending_count),
+                         pyl_int(vm, (int64_t)w.state.completed_count),
+                         pyl_int(vm, (int64_t)(uint8_t)w.state.result_kind),
+                         pyl_int(vm, (int64_t)w.state.result_a),
+                         pyl_int(vm, (int64_t)w.state.result_b)};
+        return v_ptrv(pyl_new_tuple(vm, vals, 7));
+    }
+    Value vals[7] = {pyl_int(vm, 0), pyl_int(vm, 0), pyl_int(vm, 0), pyl_int(vm, 0),
+                     pyl_int(vm, 0), pyl_int(vm, 0), pyl_int(vm, 0)};
+    return v_ptrv(pyl_new_tuple(vm, vals, 7));
 }
 
 static Value nf_sched_state(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -996,7 +1066,7 @@ void pyl_green_cancel_fiber(VM &vm, Coroutine *co, const char *reason) {
         }
         Value err = pyl_make_exc(vm, EXC_RUNTIME, msg.c_str());
         Root<Value> rerr(vm, err);
-        green_wake_waiter(vm, w, rerr.get(), 1);
+        green_wake_waiter(vm, w, rerr.get(), 1, WaitCompleteKind::CANCELLED);
         green_drop_wait(vm, rt, i);
         green_trace(vm, rt, co, GT_CANCEL, 0);
         return;
@@ -1066,7 +1136,14 @@ static bool event_wake_waiting(VM &vm, Coroutine *co, FiberEvent &ev) {
         w.node.result_kind = kind ? WaitCompleteKind::FAILED : WaitCompleteKind::COMPLETED;
         w.node.result_a = ev.payload.a;
         w.node.result_b = ev.payload.b;
-        green_wake_waiter(vm, w, wake, kind);
+        WaitCompleteKind wk = WaitCompleteKind::COMPLETED;
+        if (ev.type == FiberEventType::TIMEOUT)
+            wk = WaitCompleteKind::TIMEOUT;
+        else if (ev.type == FiberEventType::CANCEL)
+            wk = WaitCompleteKind::CANCELLED;
+        else if (kind)
+            wk = WaitCompleteKind::FAILED;
+        green_wake_waiter(vm, w, wake, kind, wk);
         green_drop_wait(vm, rt, i);
         return true;
     }
@@ -1354,6 +1431,7 @@ void rt_register_fiber(VM &vm) {
     stdlib_mod_fn(vm, m, "_sched_wait", nf_sched_wait);
     stdlib_mod_fn(vm, m, "_sched_sleep", nf_sched_sleep);
     stdlib_mod_fn(vm, m, "_sched_state", nf_sched_state);
+    stdlib_mod_fn(vm, m, "_sched_wait_info", nf_sched_wait_info);
     stdlib_mod_fn(vm, m, "_sched_stats", nf_sched_stats);
     stdlib_mod_fn(vm, m, "_sched_metrics", nf_sched_metrics);
     stdlib_mod_fn(vm, m, "_sched_set_priority", nf_sched_set_priority);

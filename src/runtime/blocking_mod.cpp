@@ -95,6 +95,9 @@ Native *pyl_reg_blocking_native(VM &vm, Handle<Dict> target, const char *name, B
 Value pyl_native_invoke(VM &vm, Native *n, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (!n)
         pyl_error(vm, EXC_TYPE, "native function is null");
+    // P1：单 Native 调用预算/安全点 tick（长循环内部仍须显式 pyl_gc_poll；此处覆盖调用次数预算）
+    if (vm.co && vm.co->green_mode)
+        pyl_green_safepoint_tick(vm);
     if (n->mode != NATIVE_BLOCKING)
         return n->fn(vm, args_base, nargs, kw);
     if (!n->block_fn)

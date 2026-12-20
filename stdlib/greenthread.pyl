@@ -215,6 +215,11 @@ def wait_all(*threads, **kwargs):
     return fiber._sched_wait(2, [t._ft for t in threads], 0.0 if timeout is None else float(timeout))
 
 
+def wait_state(t):
+    """当前等待节点协议可观测字段：(type, token, pending, completed, result_kind, a, b)。"""
+    return fiber._sched_wait_info(t._ft)
+
+
 def select(threads, timeout=None):
     """最小 WaitSet.select：等待任一完成，返回当前已完成 GreenThread 列表；超时返回 []。"""
     if isinstance(threads, GreenThread):
@@ -646,12 +651,15 @@ class Channel:
                 raise ChannelClosedError('channel closed')
             slot = [item, False]
             self._sendq.append(slot)
-            while not slot[1]:
-                if self._closed:
-                    if slot in self._sendq:
-                        self._sendq.remove(slot)
-                    raise ChannelClosedError('channel closed')
-                yield_(None)
+            try:
+                while not slot[1]:
+                    if self._closed:
+                        raise ChannelClosedError('channel closed')
+                    yield_(None)
+            except BaseException:
+                if slot in self._sendq:
+                    self._sendq.remove(slot)
+                raise
             return True
         while not self._closed and self.maxsize > 0 and len(self._buf) >= self.maxsize:
             yield_(None)
@@ -748,3 +756,5 @@ class Supervisor:
         if self._driver is not None:
             return join(self._driver, timeout=timeout)
         return True
+
+    run = start
