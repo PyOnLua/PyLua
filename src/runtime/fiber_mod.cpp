@@ -9,6 +9,7 @@
 #include <deque>
 #include <thread>
 #include <unordered_map>
+#include <functional>
 #include <vector>
 #include <string>
 
@@ -442,6 +443,125 @@ static Coroutine *as_coro_arg(VM &vm, uint32_t slot, const char *who) {
 
 static bool green_done(Coroutine *co) { return co && (co->green_state == 1 || co->green_state == 2); }
 
+static std::string green_wait_graph_text(GreenRt *rt, std::string *cycle_out = nullptr,
+                                         bool *has_cycle = nullptr) {
+    if (has_cycle)
+        *has_cycle = false;
+    if (cycle_out)
+        cycle_out->clear();
+    std::unordered_map<Coroutine *, std::vector<Coroutine *>> adj;
+    std::vector<Coroutine *> nodes;
+    if (rt) {
+        for (auto &w : rt->waits) {
+            Coroutine *u = w.waiter;
+            if (!u)
+                continue;
+            if (!adj.count(u))
+                nodes.push_back(u);
+            auto &edges = adj[u];
+            if (w.mode == 0 || w.mode == 1 || w.mode == 2 || w.mode == 4) {
+                for (Coroutine *t : w.targets) {
+                    if (!t || green_done(t) || t == u)
+                        continue;
+                    bool exists = false;
+                    for (Coroutine *x : edges)
+                        if (x == t) {
+                            exists = true;
+                            break;
+                        }
+                    if (!exists)
+                        edges.push_back(t);
+                    if (!adj.count(t))
+                        nodes.push_back(t);
+                }
+            }
+        }
+    }
+    std::unordered_map<Coroutine *, int> color;
+    std::vector<Coroutine *> stack;
+    std::function<bool(Coroutine *)> dfs = [&](Coroutine *u) -> bool {
+        color[u] = 1;
+        stack.push_back(u);
+        for (Coroutine *v : adj[u]) {
+            if (color[v] == 1) {
+                if (has_cycle)
+                    *has_cycle = true;
+                if (cycle_out) {
+                    cycle_out->clear();
+                    size_t start = 0;
+                    while (start < stack.size() && stack[start] != v)
+                        start++;
+                    for (size_t i = start; i < stack.size(); ++i) {
+                        if (i > start)
+                            cycle_out->append("->");
+                        cycle_out->append("f");
+                        cycle_out->append(std::to_string(stack[i]->fiber_id));
+                    }
+                    cycle_out->append("->f");
+                    cycle_out->append(std::to_string(v->fiber_id));
+                }
+                stack.pop_back();
+                color[u] = 2;
+                return true;
+            }
+            if (color[v] == 0 && dfs(v)) {
+                stack.pop_back();
+                color[u] = 2;
+                return true;
+            }
+        }
+        stack.pop_back();
+        color[u] = 2;
+        return false;
+    };
+    bool cyc = false;
+    for (Coroutine *u : nodes)
+        if (color[u] == 0 && dfs(u)) {
+            cyc = true;
+            break;
+        }
+    std::string out;
+    if (cyc && cycle_out && !cycle_out->empty()) {
+        out += "cycle=";
+        out += *cycle_out;
+        out += " ";
+    }
+    out += "edges=[";
+    bool firstw = true;
+    if (rt) {
+        for (auto &w : rt->waits) {
+            if (!firstw)
+                out += ", ";
+            firstw = false;
+            out += "f";
+            out += std::to_string(w.waiter ? w.waiter->fiber_id : 0);
+            out += "(";
+            out += std::to_string((int)w.mode);
+            out += "/t";
+            out += std::to_string(w.token);
+            out += ")->";
+            if (w.mode == 5) {
+                out += "q";
+                out += std::to_string(w.queue_id);
+            } else {
+                for (size_t j = 0; j < w.targets.size(); ++j) {
+                    Coroutine *t = w.targets[j];
+                    if (j)
+                        out += ",";
+                    out += "f";
+                    out += std::to_string(t ? t->fiber_id : 0);
+                    if (t && green_done(t))
+                        out += "*";
+                }
+            }
+        }
+    }
+    out += "]";
+    if (has_cycle)
+        *has_cycle = cyc;
+    return out;
+}
+
 static void green_wake_waiter(VM &vm, GreenWait &w, Value value, uint8_t kind,
                               WaitCompleteKind wk = WaitCompleteKind::NONE) {
     Coroutine *co = w.waiter;
@@ -727,36 +847,14 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                         rt->timers_callbacks.clear();
                         break;
                     }
-                    std::string info;
-                    info.reserve(rt->waits.size() * 40 + 16);
-                    info += "ready=0 waits=";
-                    info += std::to_string(rt->waits.size());
-                    info += " [";
-                    for (size_t k = 0; k < rt->waits.size(); ++k) {
-                        GreenWait &w = rt->waits[k];
-                        if (k)
-                            info += ", ";
-                        info += "f";
-                        info += std::to_string(w.waiter ? w.waiter->fiber_id : 0);
-                        info += "(";
-                        info += std::to_string((int)w.mode);
-                        info += "/t";
-                        info += std::to_string(w.token);
-                        info += ")->";
-                        for (size_t j = 0; j < w.targets.size(); ++j) {
-                            Coroutine *t = w.targets[j];
-                            if (j)
-                                info += ",";
-                            info += "f";
-                            info += std::to_string(t ? t->fiber_id : 0);
-                            if (t && green_done(t))
-                                info += "*";
-                        }
-                    }
-                    info += "]";
+                    std::string cycle;
+                    bool has_cycle = false;
+                    std::string edges = green_wait_graph_text(rt, &cycle, &has_cycle);
+                    std::string info = "ready=0 waits=" + std::to_string(rt->waits.size()) + " " + edges;
                     rt->deadlock_count++;
                     rt->deadlock_info = info;
-                    rt->waits.clear();
+                    while (!rt->waits.empty())
+                        green_drop_wait(vm, rt, 0);
                     rt->running = false;
                     green_trace(vm, rt, nullptr, GT_DEADLOCK, (uint32_t)rt->deadlock_count);
                     pyl_error(vm, EXC_RUNTIME, "deadlock detected: %s", info.c_str());
@@ -1448,6 +1546,57 @@ static Value nf_sched_trace_clear(VM &vm, uint32_t, int, Handle<Dict>) {
     return VAL_NONE;
 }
 
+static Value nf_sched_wait_graph(VM &vm, uint32_t, int, Handle<Dict>) {
+    GreenRt *rt = green_rt(vm);
+    std::string cycle;
+    bool has_cycle = false;
+    std::string graph = green_wait_graph_text(rt, &cycle, &has_cycle);
+    Value vals[3] = {has_cycle ? VAL_TRUE : VAL_FALSE,
+                     cycle.empty() ? VAL_NONE : v_ptrv(pyl_str_c(vm, cycle.c_str())),
+                     graph.empty() ? VAL_NONE : v_ptrv(pyl_str_c(vm, graph.c_str()))};
+    return v_ptrv(pyl_new_tuple(vm, vals, 3));
+}
+
+static Value nf_fiber_frames(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "_fiber_frames(fiber)");
+    Coroutine *co = as_coro_arg(vm, args_base, "_fiber_frames");
+    List *la = pyl_new_list_tmp(vm);
+    Root<List> rla(vm, la);
+    for (Frame *c = frame_stack_base(co->fs)->next; c; c = c->next) {
+        Proto *p = c->proto;
+        if (!p)
+            continue;
+        uint32_t fault = 0;
+        if (c->saved_pc && p->code && c->saved_pc > p->code)
+            fault = (uint32_t)(c->saved_pc - p->code) - 1;
+        uint32_t line = (p->lines && fault < p->ncode) ? p->lines[fault] : p->first_line;
+        Value namev = p->qualname ? v_ptrv(p->qualname) : (p->name ? v_ptrv(p->name) : v_ptrv(pyl_str_c(vm, "<module>")));
+        Root<Value> rname(vm, namev);
+        Value vals[2] = {rname.get(), pyl_int(vm, (int64_t)line)};
+        Value tv = v_ptrv(pyl_new_tuple(vm, vals, 2));
+        Root<Value> rtv(vm, tv);
+        NoGCGuard ng(vm);
+        list_push(vm, rla.raw(ng), rtv.get());
+    }
+    return rla.value();
+}
+
+static Value nf_sched_fiber_info(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "_sched_fiber_info(fiber)");
+    Coroutine *co = as_coro_arg(vm, args_base, "_sched_fiber_info");
+    Value vals[8] = {pyl_int(vm, (int64_t)co->fiber_id),
+                     pyl_int(vm, (int64_t)co->fiber_generation),
+                     pyl_int(vm, (int64_t)co->green_state),
+                     pyl_int(vm, (int64_t)co->green_priority),
+                     pyl_int(vm, (int64_t)co->green_run_count),
+                     pyl_int(vm, (int64_t)co->green_preempt_count),
+                     pyl_int(vm, (int64_t)co->green_ready_since),
+                     pyl_int(vm, (int64_t)co->green_wait_token)};
+    return v_ptrv(pyl_new_tuple(vm, vals, 8));
+}
+
 static Value nf_sched_deadlock_info(VM &vm, uint32_t, int, Handle<Dict>) {
     GreenRt *rt = green_rt(vm);
     Value vals[2] = {pyl_int(vm, (int64_t)rt->deadlock_count),
@@ -1863,6 +2012,9 @@ void rt_register_fiber(VM &vm) {
     stdlib_mod_fn(vm, m, "_sched_trace", nf_sched_trace);
     stdlib_mod_fn(vm, m, "_sched_trace_clear", nf_sched_trace_clear);
     stdlib_mod_fn(vm, m, "_sched_deadlock_info", nf_sched_deadlock_info);
+    stdlib_mod_fn(vm, m, "_sched_wait_graph", nf_sched_wait_graph);
+    stdlib_mod_fn(vm, m, "_fiber_frames", nf_fiber_frames);
+    stdlib_mod_fn(vm, m, "_sched_fiber_info", nf_sched_fiber_info);
     stdlib_mod_fn(vm, m, "_event_handle", nf_event_handle);
     stdlib_mod_fn(vm, m, "_event_wait_token", nf_event_wait_token);
     stdlib_mod_fn(vm, m, "_event_post", nf_event_post);

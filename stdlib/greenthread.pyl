@@ -330,7 +330,19 @@ def clear_trace():
 
 def diagnose_deadlock():
     info = fiber._sched_deadlock_info()
-    return {'count': info[0], 'info': info[1]}
+    g = fiber._sched_wait_graph()
+    return {
+        'count': info[0],
+        'info': info[1],
+        'cycle': g[0],
+        'cycle_path': g[1],
+        'graph': g[2],
+    }
+
+
+def wait_graph():
+    g = fiber._sched_wait_graph()
+    return {'cycle': g[0], 'cycle_path': g[1], 'graph': g[2]}
 
 
 def dump_stacks():
@@ -339,12 +351,22 @@ def dump_stacks():
         if t.alive():
             st = fiber._sched_state(t._ft)
             h = fiber._event_handle(t._ft)
+            fi = fiber._sched_fiber_info(t._ft)
+            wait = fiber._sched_wait_info(t._ft)
+            frames = fiber._fiber_frames(t._ft)
             out.append({
                 'id': t._id,
-                'fiber_id': h[0],
+                'fiber_id': fi[0],
+                'generation': fi[1],
                 'state': st[0],
                 'priority': t._priority,
                 'done': t._done,
+                'run_count': fi[4],
+                'preempt_count': fi[5],
+                'wait_type': wait[0],
+                'wait_token': wait[1],
+                'wait_pending': wait[2],
+                'frames': frames,
             })
     return out
 
@@ -352,8 +374,14 @@ def dump_stacks():
 def format_stacks():
     lines = []
     for row in dump_stacks():
-        lines.append('#%s fiber=%s state=%s priority=%s' %
-                     (row['id'], row['fiber_id'], row['state'], row['priority']))
+        wt = ''
+        if row['wait_type']:
+            wt = ' wait=%s/%s' % (row['wait_type'], row['wait_token'])
+        lines.append('#%s fiber=%s gen=%s state=%s priority=%s runs=%s preempts=%s%s' %
+                     (row['id'], row['fiber_id'], row['generation'], row['state'],
+                      row['priority'], row['run_count'], row['preempt_count'], wt))
+        for name, line in row['frames']:
+            lines.append('    at %s:%s' % (name, line))
     return '\n'.join(lines)
 
 

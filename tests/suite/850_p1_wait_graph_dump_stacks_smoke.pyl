@@ -1,0 +1,82 @@
+import greenthread as gt
+
+# 1) partial wait cycle detection while inspector still running
+holders = []
+
+def a():
+    try:
+        gt.join(holders[1])
+        return "a_done"
+    except RuntimeError:
+        return "a_cancel"
+
+def b():
+    try:
+        gt.join(holders[0])
+        return "b_done"
+    except RuntimeError:
+        return "b_cancel"
+
+ta = gt.spawn(a)
+tb = gt.spawn(b)
+holders.extend([ta, tb])
+
+def inspector():
+    g = gt.wait_graph()
+    graph = g['graph'] or ''
+    cyc = g['cycle']
+    path = g['cycle_path'] or ''
+    ta.cancel('stop')
+    tb.cancel('stop')
+    return (cyc, path.count('f') >= 3, graph.count('->') >= 2)
+
+ti = gt.spawn(inspector)
+gt.run()
+print('cycle', ti.result, ta.result, tb.result)
+
+# 2) dump_stacks/format_stacks include wait state and Python frames
+def sleeper():
+    try:
+        gt.sleep(5.0)
+        return "late"
+    except RuntimeError:
+        return "cancelled"
+
+ts = gt.spawn(sleeper, priority=0)
+
+def dumper():
+    rows = gt.dump_stacks()
+    wt = 0
+    frames_ok = True
+    for r in rows:
+        if r['wait_type'] == 3:
+            wt += 1
+        if len(r['frames']) == 0:
+            frames_ok = False
+    txt = gt.format_stacks()
+    ts.cancel('stop')
+    return (len(rows) >= 2, wt >= 1, frames_ok, isinstance(txt, str) and len(txt) > 0)
+
+td = gt.spawn(dumper, priority=1)
+gt.run()
+print('stacks', td.result, ts.result)
+
+# 3) full deadlock keeps cycle info in last deadlock info
+h2 = []
+
+def x():
+    gt.join(h2[1])
+
+def y():
+    gt.join(h2[0])
+
+tx = gt.spawn(x)
+ty = gt.spawn(y)
+h2.extend([tx, ty])
+try:
+    gt.run()
+    print('deadlock FAIL')
+except RuntimeError as e:
+    info = gt.diagnose_deadlock()
+    print('deadlock', 'deadlock detected' in str(e), 'cycle=' in (info['info'] or ''),
+          info['count'] >= 1)

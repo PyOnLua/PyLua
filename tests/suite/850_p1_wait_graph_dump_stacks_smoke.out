@@ -1,0 +1,3 @@
+cycle (True, True, True) a_cancel b_cancel
+stacks (True, True, True, True) cancelled
+deadlock True True True
