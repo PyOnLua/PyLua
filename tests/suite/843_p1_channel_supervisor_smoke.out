@@ -1,0 +1,5 @@
+chan_buf [1, 2]
+chan_unbuf ['s', 'x', 'sent']
+group [0, 2, 4]
+sup 2 1 True
+stats True

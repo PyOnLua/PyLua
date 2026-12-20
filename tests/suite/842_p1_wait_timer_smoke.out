@@ -1,0 +1,5 @@
+sleep woke
+join_timeout ok cancelled
+any_timeout ok cancelled
+select True 7
+select_timeout 0 cancelled

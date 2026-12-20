@@ -1,6 +1,7 @@
 // vm_coro.cpp — OS 栈保留、Frame/Upvalue 池、协程与 inline resume、顶层入口
 
 #include "vm_internal.h"
+#include "../core/fiber_event.h"
 
 #include <new>
 
@@ -399,6 +400,15 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     co->green_due = 0;
     co->green_quantum = 0;
     co->green_ticks = 0;
+    co->green_priority = 0;
+    co->green_preempted = 0;
+    co->green_expired = 0;
+    co->green_cancelled = 0;
+    co->green_deadline_set = 0;
+    co->green_ticks_used = 0;
+    co->green_budget_left = 0;
+    co->green_budget_on = 0;
+    co->green_deadline_ns = 0;
     co->no_switch_depth = 0;
     co->held_lock_count = 0;
     co->fiber_locals = nullptr;
@@ -494,21 +504,99 @@ static bool mon_py_resume_guarded(VM &vm, Frame *ci) {
     return true;
 }
 
+static uint64_t pyl_green_now_ns() {
+    return TimerService::now_ns();
+}
+
+bool pyl_green_backedge_tick(VM &vm) {
+    Coroutine *co = vm.co;
+    if (!co || !co->green_mode)
+        return false;
+    if (co->green_due)
+        return true;
+    if (co->green_budget_on) {
+        if (co->green_budget_left)
+            co->green_budget_left--;
+        if (co->green_budget_left == 0) {
+            co->green_expired = 2;
+            co->green_due = 1;
+            return true;
+        }
+    }
+    if (co->green_ticks > 1) {
+        co->green_ticks--;
+        co->green_ticks_used++;
+        return false;
+    }
+    co->green_ticks = co->green_quantum ? co->green_quantum : 1000;
+    co->green_ticks_used++;
+    if (co->green_deadline_set && co->green_deadline_ns &&
+        pyl_green_now_ns() >= co->green_deadline_ns)
+        co->green_expired = 1;
+    co->green_due = 1;
+    return true;
+}
+
+void pyl_green_safepoint_tick(VM &vm) {
+    Coroutine *co = vm.co;
+    if (!co || !co->green_mode)
+        return;
+    if (co->green_due)
+        return;
+    if (co->green_budget_on) {
+        if (co->green_budget_left)
+            co->green_budget_left--;
+        if (co->green_budget_left == 0) {
+            co->green_expired = 2;
+            co->green_due = 1;
+            return;
+        }
+    }
+    if (co->green_deadline_set && co->green_deadline_ns &&
+        pyl_green_now_ns() >= co->green_deadline_ns) {
+        co->green_expired = 1;
+        co->green_due = 1;
+        return;
+    }
+    if (co->green_ticks > 1) {
+        co->green_ticks--;
+        co->green_ticks_used++;
+    } else {
+        co->green_ticks = co->green_quantum ? co->green_quantum : 1000;
+        co->green_ticks_used++;
+        co->green_due = 1;
+    }
+}
+
 bool pyl_green_preempt_take(VM &vm, Instruction *pc, Frame *ci) {
     Coroutine *co = vm.co;
     if (!co || !co->green_due)
         return false;
-    co->green_due = 0;
     if (co->no_switch_depth > 0)
-        return false; // NoSwitchGuard 期间延迟抢占到后续安全点
+        return false; // NoSwitchGuard 期间保留 due，退出后下一安全点处理
+    if (co->green_cancelled) {
+        co->green_due = 0;
+        co->green_cancelled = 0;
+        pyl_error(vm, EXC_RUNTIME, "fiber cancelled");
+    }
+    if (co->green_expired) {
+        uint8_t kind = co->green_expired;
+        co->green_expired = 0;
+        co->green_due = 0;
+        if (kind == 1)
+            pyl_error(vm, EXC_TIMEOUT, "fiber deadline exceeded");
+        pyl_error(vm, EXC_TIMEOUT, "fiber instruction budget exceeded");
+    }
+    if (!pc || !ci || !co->prev)
+        return false;
+    co->green_due = 0;
+    co->green_preempted = 1;
     co->pc = pc;
     co->ci = ci;
     co->status = CO_SUSPENDED;
     co->yield_value = VAL_NONE;
     co->err_flag = 0;
     Coroutine *caller = co->prev;
-    if (!caller)
-        return false;
     caller->status = CO_RUNNING;
     vm.co = caller;
     return true;

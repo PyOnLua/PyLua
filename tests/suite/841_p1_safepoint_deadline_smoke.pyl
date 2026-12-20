@@ -1,0 +1,41 @@
+import greenthread as gt
+
+# 1) priority: lower number first; same-priority FIFO stays; minimal no aging
+log = []
+gt.set_switch_interval(1000)
+
+def worker(name, n):
+    for i in range(n):
+        log.append(name)
+
+t_low = gt.spawn(worker, 'L', 3, priority=5)
+t_high = gt.spawn(worker, 'H', 3, priority=0)
+gt.run()
+print('prio', ''.join(log), t_low.done, t_high.done)
+
+# 2) deadline at safepoint raises TimeoutError and can be caught inside fiber
+def spin_catch():
+    i = 0
+    try:
+        while True:
+            i += 1
+    except TimeoutError:
+        return 'caught'
+
+t_d = gt.spawn(spin_catch)
+t_d.set_deadline(0.02)
+gt.run()
+print('deadline', t_d.result, t_d.done)
+
+# 3) instruction budget at safepoint raises TimeoutError (uncaught -> run raises)
+def spin_forever():
+    while True:
+        pass
+
+t_b = gt.spawn(spin_forever)
+t_b.set_budget(20)
+try:
+    gt.run()
+    print('budget', 'FAIL')
+except TimeoutError:
+    print('budget', 'ok')

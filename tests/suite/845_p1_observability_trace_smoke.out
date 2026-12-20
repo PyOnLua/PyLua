@@ -1,0 +1,4 @@
+trace True 11
+metrics True True
+stacks True True
+native_safepoint native_caught

@@ -1158,8 +1158,17 @@ struct FiberCore {
     // 阶段11：GreenThread 协作式安全点抢占（仅 green_mode=1 的 Fiber 生效）
     uint8_t green_mode;
     uint8_t green_due;
+    uint8_t green_priority = 0;       // P1：0 最高；同级 FIFO；不做 Aging
+    uint8_t green_preempted = 0;      // 本次 resume 是否由安全点抢占导致挂起
+    uint8_t green_expired = 0;        // 0=none 1=deadline 2=instruction budget
+    uint8_t green_cancelled = 0;      // 取消请求（等待/安全点检查）
+    uint8_t green_deadline_set = 0;
     uint32_t green_quantum;
     uint32_t green_ticks;
+    uint32_t green_ticks_used = 0;    // 已消耗执行 tick（观测）
+    uint32_t green_budget_left = 0;   // 剩余预算（0 且 green_budget_on=1 则已耗尽）
+    uint8_t green_budget_on = 0;
+    uint64_t green_deadline_ns = 0;   // steady-clock 绝对 deadline（0=不限制）
     uint32_t no_switch_depth; // NoSwitchGuard 嵌套深度（独立于 NoGCGuard）
     uint32_t held_lock_count;
     Dict *fiber_locals; // 每 Fiber 原生键值存储（fiber_local；GC 根）
@@ -1849,6 +1858,11 @@ inline void gc_safepoint(VM &vm) {
 void gc_update_thresholds(VM &vm);
 // native/宿主长循环轮询：每 N 次迭代调用一次；语义等同 gc_safepoint。
 void pyl_gc_poll(VM &vm);
+// P1：GreenThread 原生安全点 tick（pyl_gc_poll / 原生调用预算检查；只置 due，不直接切断 C 栈）
+void pyl_green_safepoint_tick(VM &vm);
+bool pyl_green_backedge_tick(VM &vm);
+// 取消一个正在等待/调度的 GreenThread（VM 主线程；幂等）
+void pyl_green_cancel_fiber(VM &vm, Coroutine *co, const char *reason);
 void gc_full(VM &vm); // 完整 STW 回收（显式 gc.collect 仍可直接调用）
 void gc_minor(VM &vm);
 // ---- GC 配置（软设置：请求值；生效值由运行时安全判定决定） ----

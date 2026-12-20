@@ -1,0 +1,35 @@
+import greenthread as gt
+import fiber
+
+# minimal deterministic / seed / trace hooks (not full replay)
+gt.configure(seed=123, deterministic=True, trace=True)
+gt.clear_trace()
+
+def worker():
+    gt.yield_()
+    return 11
+
+t = gt.spawn(worker, priority=2)
+gt.run()
+tr = gt.trace()
+st = gt.stats()
+print('trace', len(tr) >= 3, t.result)
+print('metrics', st['context_switches'] >= 2, st['yielded'] >= 1)
+print('stacks', isinstance(gt.dump_stacks(), list), isinstance(gt.format_stacks(), str))
+
+# native safepoint path: math.factorial calls pyl_gc_poll in a loop
+import math
+
+def native_loop():
+    try:
+        math.factorial(300)
+        while True:
+            pass
+    except TimeoutError:
+        return 'native_caught'
+
+tn = gt.spawn(native_loop)
+tn.set_deadline(0.001)
+gt.configure(deterministic=True, trace=False)
+gt.run()
+print('native_safepoint', tn.result)

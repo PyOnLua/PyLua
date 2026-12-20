@@ -1,0 +1,22 @@
+import greenthread as gt
+
+holders = []
+
+def a():
+    gt.join(holders[1])
+
+def b():
+    gt.join(holders[0])
+
+ta = gt.spawn(a)
+tb = gt.spawn(b)
+holders.extend([ta, tb])
+
+try:
+    gt.run()
+    print('deadlock', 'FAIL')
+except RuntimeError as e:
+    print('deadlock', 'ok', 'deadlock detected' in str(e))
+
+d = gt.diagnose_deadlock()
+print('diag', d['count'] >= 1, d['info'] is not None)

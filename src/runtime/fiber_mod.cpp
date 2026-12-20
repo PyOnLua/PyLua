@@ -10,6 +10,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include <string>
 
 namespace pyl {
 
@@ -214,23 +215,59 @@ static Value nf_local_clear(VM &vm, uint32_t, int, Handle<Dict>) {
 // ===========================================================================
 namespace {
 
+enum GreenTraceEv : uint8_t {
+    GT_RUN = 1,
+    GT_PREEMPT = 2,
+    GT_YIELD = 3,
+    GT_WAIT = 4,
+    GT_DONE = 5,
+    GT_FAIL = 6,
+    GT_TIMEOUT = 7,
+    GT_SPAWN = 8,
+    GT_CANCEL = 9,
+    GT_DEADLOCK = 10
+};
+
 struct GreenWait {
     Coroutine *waiter = nullptr;
-    uint8_t mode = 0; // 0=join single, 1=wait_any, 2=wait_all, 3=sleep/timer
+    uint8_t mode = 0; // 0=join, 1=wait_any, 2=wait_all, 3=sleep, 4=select
     std::vector<Coroutine *> targets;
     uint64_t token = 0;
     uint64_t deadline_ns = 0;
+    uint64_t timer_id = 0;
     WaitNode node; // 等待注册节点（token/单次完成协议）
+};
+
+struct GreenTraceEntry {
+    uint64_t seq = 0;
+    uint64_t fiber_id = 0;
+    uint8_t event = 0;
+    uint32_t arg = 0;
 };
 
 struct GreenRt {
     std::deque<Coroutine *> ready;
     std::vector<GreenWait> waits;
+    TimerService timers;
     bool running = false;
     uint64_t next_token = 1;
     uint64_t ready_peak = 0;
     uint64_t completed = 0;
     uint64_t failed = 0;
+    // P1 最小可观测性
+    uint64_t yield_count = 0;
+    uint64_t preempt_count = 0;
+    uint64_t wait_count = 0;
+    uint64_t timeout_count = 0;
+    uint64_t context_switches = 0;
+    uint64_t deadlock_count = 0;
+    std::string deadlock_info;
+    // P1 最小 Priority / Deterministic / Trace 支撑（不做完整 Replay/Span）
+    uint64_t rng_state = 1;
+    uint8_t deterministic = 0;
+    uint8_t trace_enabled = 0;
+    uint64_t trace_seq = 0;
+    std::vector<GreenTraceEntry> trace;
 };
 
 static uint64_t green_now_ns() {
@@ -242,6 +279,20 @@ static GreenRt *green_rt(VM &vm) {
     if (!vm.green_rt)
         vm.green_rt = new GreenRt();
     return (GreenRt *)vm.green_rt;
+}
+
+static void green_trace(VM &vm, GreenRt *rt, Coroutine *co, uint8_t ev, uint32_t arg = 0) {
+    if (!rt || !rt->trace_enabled)
+        return;
+    if (rt->trace.size() >= 4096)
+        return; // 有界最小 trace（不做完整 replay）
+    GreenTraceEntry e;
+    e.seq = ++rt->trace_seq;
+    e.fiber_id = co ? co->fiber_id : 0;
+    e.event = ev;
+    e.arg = arg;
+    rt->trace.push_back(e);
+    (void)vm;
 }
 
 static Module *green_context_module(VM &vm) {
@@ -281,8 +332,13 @@ static bool green_done(Coroutine *co) { return co && (co->green_state == 1 || co
 
 static void green_wake_waiter(VM &vm, GreenWait &w, Value value, uint8_t kind) {
     Coroutine *co = w.waiter;
-    w.node.status = WaitStatus::COMPLETED;
-    w.node.result_kind = kind ? WaitCompleteKind::FAILED : WaitCompleteKind::COMPLETED;
+    if (!co)
+        return;
+    if (w.node.status == WaitStatus::PENDING) {
+        w.node.status = WaitStatus::COMPLETED;
+        w.node.result_kind = kind ? WaitCompleteKind::FAILED : WaitCompleteKind::COMPLETED;
+    }
+    co->green_wait_token = 0;
     co->green_wake = value;
     co->green_wake_kind = kind;
     if (v_is_ptr(value))
@@ -290,6 +346,21 @@ static void green_wake_waiter(VM &vm, GreenWait &w, Value value, uint8_t kind) {
     co->green_state = 0;
     GreenRt *rt = green_rt(vm);
     rt->ready.push_back(co);
+    if (rt->ready.size() > rt->ready_peak)
+        rt->ready_peak = rt->ready.size();
+}
+
+static void green_drop_wait(VM &vm, GreenRt *rt, size_t i) {
+    if (!rt || i >= rt->waits.size())
+        return;
+    GreenWait &w = rt->waits[i];
+    if (w.timer_id) {
+        rt->timers.cancel(w.timer_id);
+        w.timer_id = 0;
+    }
+    rt->waits[i] = rt->waits.back();
+    rt->waits.pop_back();
+    (void)vm;
 }
 
 // 在当前 GreenThread 内挂起到调度器（caller），恢复后读取 resume_arg。
@@ -312,7 +383,7 @@ static Value green_suspend_current(VM &vm, Coroutine *cur) {
 
 static Value nf_sched_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
-        pyl_error(vm, EXC_TYPE, "_sched_add(fiber[, ticks])");
+        pyl_error(vm, EXC_TYPE, "_sched_add(fiber[, ticks[, context[, priority]]])");
     Coroutine *co = as_coro_arg(vm, args_base, "_sched_add");
     int64_t ticks = 1000;
     if (nargs >= 2 && v_is_int(vm.co->vs.slots[args_base + 1]))
@@ -331,6 +402,19 @@ static Value nf_sched_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     co->green_wake_kind = 0;
     co->green_result = VAL_NONE;
     co->green_error = VAL_NONE;
+    co->green_preempted = 0;
+    co->green_expired = 0;
+    co->green_cancelled = 0;
+    if (nargs >= 4 && v_is_int(vm.co->vs.slots[args_base + 3])) {
+        int64_t p = v_int(vm.co->vs.slots[args_base + 3]);
+        if (p < 0)
+            p = 0;
+        if (p > 255)
+            p = 255;
+        co->green_priority = (uint8_t)p;
+    } else {
+        co->green_priority = 0;
+    }
     Value ctx = VAL_NONE;
     if (nargs >= 3)
         ctx = vm.co->vs.slots[args_base + 2];
@@ -342,6 +426,7 @@ static Value nf_sched_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     rt->ready.push_back(co);
     if (rt->ready.size() > rt->ready_peak)
         rt->ready_peak = rt->ready.size();
+    green_trace(vm, rt, co, GT_SPAWN, co->green_priority);
     return VAL_NONE;
 }
 
@@ -354,123 +439,239 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
         pyl_error(vm, EXC_RUNTIME, "greenthread.run() must be called from main execution");
     rt->running = true;
     vm.main_co.green_context = green_context_capture(vm);
-    while (true) {
-        pyl_event_dispatch(vm);
-        uint64_t now = green_now_ns();
-        bool woke = false;
-        for (size_t i = 0; i < rt->waits.size();) {
-            GreenWait &w = rt->waits[i];
-            bool can = false;
-            Value wake = VAL_NONE;
-            uint8_t kind = 0;
-            if (w.mode == 3) { // timer
-                if (!w.deadline_ns || now >= w.deadline_ns) {
-                    can = true;
-                }
-            } else if (w.mode == 2) { // wait_all
-                bool all = true;
-                Coroutine *bad = nullptr;
-                for (Coroutine *t : w.targets) {
-                    if (!green_done(t)) {
-                        all = false;
-                        break;
-                    }
-                    if (t->green_state == 2 && !bad)
-                        bad = t;
-                }
-                if (all) {
-                    can = true;
-                    if (bad) {
-                        wake = bad->green_error;
-                        kind = 1;
-                    } else {
+    try {
+        while (true) {
+            pyl_event_dispatch(vm);
+            uint64_t now = green_now_ns();
+            // TimerService 到期处理（sleep / 带超时的 WaitState；不创建每 Timer 线程）
+            std::vector<TimerService::TimerEntry> expired;
+            rt->timers.poll(now, expired);
+            for (auto &te : expired) {
+                for (size_t i = 0; i < rt->waits.size(); ++i) {
+                    GreenWait &w = rt->waits[i];
+                    if (w.timer_id != te.id)
+                        continue;
+                    w.timer_id = 0;
+                    if (w.mode == 3) { // sleep 正常唤醒
+                        green_wake_waiter(vm, w, VAL_NONE, 0);
+                    } else if (w.mode == 4) { // select 超时返回 []（不抛错）
                         List *la = pyl_new_list_tmp(vm);
-                        for (Coroutine *t : w.targets)
-                            list_push(vm, la, t->green_result);
+                        Value lv = v_ptrv(la);
+                        Root<Value> rlv(vm, lv);
+                        rt->timeout_count++;
+                        green_trace(vm, rt, w.waiter, GT_TIMEOUT, 4);
+                        green_wake_waiter(vm, w, rlv.get(), 0);
+                    } else {
+                        Value terr = pyl_make_exc(vm, EXC_TIMEOUT, "wait timed out");
+                        Root<Value> rterr(vm, terr);
+                        rt->timeout_count++;
+                        green_trace(vm, rt, w.waiter, GT_TIMEOUT, w.mode);
+                        green_wake_waiter(vm, w, rterr.get(), 1);
+                    }
+                    green_drop_wait(vm, rt, i);
+                    break;
+                }
+            }
+            // 普通等待完成检查
+            for (size_t i = 0; i < rt->waits.size();) {
+                GreenWait &w = rt->waits[i];
+                bool can = false;
+                Value wake = VAL_NONE;
+                uint8_t kind = 0;
+                if (w.mode == 3) {
+                    ++i;
+                    continue;
+                } else if (w.mode == 2) { // wait_all
+                    bool all = true;
+                    Coroutine *bad = nullptr;
+                    for (Coroutine *t : w.targets) {
+                        if (!green_done(t)) {
+                            all = false;
+                            break;
+                        }
+                        if (t->green_state == 2 && !bad)
+                            bad = t;
+                    }
+                    if (all) {
+                        can = true;
+                        if (bad) {
+                            wake = bad->green_error;
+                            kind = 1;
+                        } else {
+                            List *la = pyl_new_list_tmp(vm);
+                            Root<List> rla(vm, la);
+                            for (Coroutine *t : w.targets) {
+                                Root<Value> rv(vm, t->green_result);
+                                {
+                                    NoGCGuard ng(vm);
+                                    list_push(vm, rla.raw(ng), rv.get());
+                                }
+                            }
+                            wake = v_ptrv(la);
+                        }
+                    }
+                } else if (w.mode == 1) { // wait_any -> return target coroutine
+                    for (Coroutine *t : w.targets) {
+                        if (green_done(t)) {
+                            can = true;
+                            wake = v_ptrv(t);
+                            break;
+                        }
+                    }
+                } else if (w.mode == 4) { // select -> currently done list
+                    bool any = false;
+                    for (Coroutine *t : w.targets) {
+                        if (green_done(t)) {
+                            any = true;
+                            break;
+                        }
+                    }
+                    if (any) {
+                        can = true;
+                        List *la = pyl_new_list_tmp(vm);
+                        Root<List> rla(vm, la);
+                        for (Coroutine *t : w.targets) {
+                            if (green_done(t)) {
+                                Root<Value> rv(vm, v_ptrv(t));
+                                NoGCGuard ng(vm);
+                                list_push(vm, rla.raw(ng), rv.get());
+                            }
+                        }
                         wake = v_ptrv(la);
                     }
-                }
-            } else if (w.mode == 1) { // wait_any -> return target coroutine
-                for (Coroutine *t : w.targets) {
+                } else { // join single
+                    Coroutine *t = w.targets[0];
                     if (green_done(t)) {
                         can = true;
-                        wake = v_ptrv(t);
+                        if (t->green_state == 2) {
+                            wake = t->green_error;
+                            kind = 1;
+                        } else {
+                            wake = t->green_result;
+                        }
+                    }
+                }
+                if (can) {
+                    green_wake_waiter(vm, w, wake, kind);
+                    green_drop_wait(vm, rt, i);
+                    continue;
+                }
+                ++i;
+            }
+            if (rt->ready.empty()) {
+                if (rt->waits.empty())
+                    break;
+                bool has_timer = false;
+                for (auto &w : rt->waits)
+                    if (w.timer_id) {
+                        has_timer = true;
                         break;
                     }
-                }
-            } else { // join single
-                Coroutine *t = w.targets[0];
-                if (green_done(t)) {
-                    can = true;
-                    if (t->green_state == 2) {
-                        wake = t->green_error;
-                        kind = 1;
-                    } else {
-                        wake = t->green_result;
+                if (!has_timer) {
+                    std::string info;
+                    info.reserve(rt->waits.size() * 40 + 16);
+                    info += "ready=0 waits=";
+                    info += std::to_string(rt->waits.size());
+                    info += " [";
+                    for (size_t k = 0; k < rt->waits.size(); ++k) {
+                        GreenWait &w = rt->waits[k];
+                        if (k)
+                            info += ", ";
+                        info += "f";
+                        info += std::to_string(w.waiter ? w.waiter->fiber_id : 0);
+                        info += "(";
+                        info += std::to_string((int)w.mode);
+                        info += "/t";
+                        info += std::to_string(w.token);
+                        info += ")->";
+                        for (size_t j = 0; j < w.targets.size(); ++j) {
+                            Coroutine *t = w.targets[j];
+                            if (j)
+                                info += ",";
+                            info += "f";
+                            info += std::to_string(t ? t->fiber_id : 0);
+                            if (t && green_done(t))
+                                info += "*";
+                        }
                     }
+                    info += "]";
+                    rt->deadlock_count++;
+                    rt->deadlock_info = info;
+                    rt->waits.clear();
+                    rt->running = false;
+                    green_trace(vm, rt, nullptr, GT_DEADLOCK, (uint32_t)rt->deadlock_count);
+                    pyl_error(vm, EXC_RUNTIME, "deadlock detected: %s", info.c_str());
                 }
-            }
-            if (can) {
-                green_wake_waiter(vm, w, wake, kind);
-                rt->waits[i] = rt->waits.back();
-                rt->waits.pop_back();
-                woke = true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
             }
-            ++i;
-        }
-        (void)woke;
-        if (rt->ready.empty()) {
-            if (rt->waits.empty())
-                break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            continue;
-        }
-        Coroutine *co = rt->ready.front();
-        rt->ready.pop_front();
-        if (!co || co->green_state == 3 || co->green_state == 1 || co->green_state == 2)
-            continue;
-        Value arg = co->green_wake;
-        bool is_err = co->green_wake_kind != 0;
-        co->green_wake = VAL_NONE;
-        co->green_wake_kind = 0;
-        if (is_err) {
-            co->pending_exc = arg;
-            gc_barrier(vm, (GCObject *)co, arg);
-            arg = VAL_NONE;
-        }
-        green_context_set_current(vm, co->green_context);
-        bool err = false;
-        Value r = pyl_resume(vm, co, arg, &err);
-        {
-            Value after = green_context_capture(vm);
-            if (v_is_ptr(after)) {
-                co->green_context = after;
-                gc_barrier(vm, (GCObject *)co, after);
+            // Priority：数值越小优先级越高；同级保持 FIFO（最小版本，不做 Aging）
+            size_t bi = 0;
+            for (size_t i = 1; i < rt->ready.size(); ++i) {
+                if (rt->ready[i]->green_priority < rt->ready[bi]->green_priority)
+                    bi = i;
             }
-            green_context_set_current(vm, vm.main_co.green_context);
-        }
-        if (co->status == CO_DEAD) {
-            if (err) {
-                co->green_error = r;
-                co->green_state = 2;
-                if (v_is_ptr(r))
-                    gc_barrier(vm, (GCObject *)co, r);
-                rt->failed++;
+            Coroutine *co = rt->ready[bi];
+            rt->ready.erase(rt->ready.begin() + (long)bi);
+            if (!co || co->green_state == 3 || co->green_state == 1 || co->green_state == 2)
+                continue;
+            Value arg = co->green_wake;
+            bool is_err = co->green_wake_kind != 0;
+            co->green_wake = VAL_NONE;
+            co->green_wake_kind = 0;
+            if (is_err) {
+                co->pending_exc = arg;
+                gc_barrier(vm, (GCObject *)co, arg);
+                arg = VAL_NONE;
+            }
+            green_context_set_current(vm, co->green_context);
+            co->green_preempted = 0;
+            rt->context_switches++;
+            green_trace(vm, rt, co, GT_RUN, co->green_priority);
+            bool err = false;
+            Value r = pyl_resume(vm, co, arg, &err);
+            {
+                Value after = green_context_capture(vm);
+                if (v_is_ptr(after)) {
+                    co->green_context = after;
+                    gc_barrier(vm, (GCObject *)co, after);
+                }
+                green_context_set_current(vm, vm.main_co.green_context);
+            }
+            if (co->status == CO_DEAD) {
+                if (err) {
+                    co->green_error = r;
+                    co->green_state = 2;
+                    if (v_is_ptr(r))
+                        gc_barrier(vm, (GCObject *)co, r);
+                    rt->failed++;
+                    green_trace(vm, rt, co, GT_FAIL, 0);
+                } else {
+                    co->green_result = r;
+                    co->green_state = 1;
+                    if (v_is_ptr(r))
+                        gc_barrier(vm, (GCObject *)co, r);
+                    rt->completed++;
+                    green_trace(vm, rt, co, GT_DONE, 0);
+                }
+            } else if (co->green_state == 3) {
+                green_trace(vm, rt, co, GT_WAIT, 0);
             } else {
-                co->green_result = r;
-                co->green_state = 1;
-                if (v_is_ptr(r))
-                    gc_barrier(vm, (GCObject *)co, r);
-                rt->completed++;
-            }
-        } else {
-            // yield/preempt -> requeue；native wait 已置 green_state=3 则由 waits 驱动
-            if (co->green_state != 3) {
+                if (co->green_preempted) {
+                    co->green_preempted = 0;
+                    rt->preempt_count++;
+                    green_trace(vm, rt, co, GT_PREEMPT, 0);
+                } else {
+                    rt->yield_count++;
+                    green_trace(vm, rt, co, GT_YIELD, 0);
+                }
                 co->green_state = 0;
                 rt->ready.push_back(co);
             }
         }
+    } catch (...) {
+        rt->running = false;
+        throw;
     }
     rt->running = false;
     return VAL_NONE;
@@ -478,14 +679,24 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
 
 static Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 2)
-        pyl_error(vm, EXC_TYPE, "_sched_wait(mode, target)");
+        pyl_error(vm, EXC_TYPE, "_sched_wait(mode, target[, timeout])");
     Coroutine *cur = vm.co;
     if (!cur || cur == &vm.main_co || !cur->green_mode || !cur->prev)
         pyl_error(vm, EXC_RUNTIME, "_sched_wait outside GreenThread");
     int64_t mode = v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 0;
     Value tv = vm.co->vs.slots[args_base + 1];
+    double timeout_s = 0.0;
+    if (nargs >= 3) {
+        Value tvtime = vm.co->vs.slots[args_base + 2];
+        if (v_is_double(tvtime))
+            timeout_s = v_dbl(tvtime);
+        else if (v_is_int(tvtime))
+            timeout_s = (double)v_int(tvtime);
+    }
+    if (timeout_s < 0.0)
+        pyl_error(vm, EXC_VALUE, "_sched_wait: timeout must be >= 0");
     std::vector<Coroutine *> targets;
-    if (mode == 1 || mode == 2) {
+    if (mode == 1 || mode == 2 || mode == 4) {
         if (!(v_is_ptr(tv) && v_ptr(tv)->tt == T_LIST))
             pyl_error(vm, EXC_TYPE, "_sched_wait expects list of GreenThread/Fiber");
         List *la = (List *)v_ptr(tv);
@@ -500,8 +711,13 @@ static Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
             pyl_error(vm, EXC_TYPE, "_sched_wait expects Fiber");
         targets.push_back((Coroutine *)v_ptr(tv));
     }
-    if (targets.empty())
+    if (targets.empty()) {
+        if (mode == 4) {
+            List *la = pyl_new_list_tmp(vm);
+            return v_ptrv(la);
+        }
         return VAL_NONE;
+    }
     // 立即完成快路径
     if (mode == 0) {
         Coroutine *t = targets[0];
@@ -529,8 +745,31 @@ static Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
             if (bad)
                 pyl_throw(vm, bad->green_error);
             List *la = pyl_new_list_tmp(vm);
-            for (Coroutine *t : targets)
-                list_push(vm, la, t->green_result);
+            Root<List> rla(vm, la);
+            for (Coroutine *t : targets) {
+                Root<Value> rv(vm, t->green_result);
+                NoGCGuard ng(vm);
+                list_push(vm, rla.raw(ng), rv.get());
+            }
+            return v_ptrv(la);
+        }
+    } else if (mode == 4) {
+        bool any = false;
+        for (Coroutine *t : targets)
+            if (green_done(t)) {
+                any = true;
+                break;
+            }
+        if (any) {
+            List *la = pyl_new_list_tmp(vm);
+            Root<List> rla(vm, la);
+            for (Coroutine *t : targets) {
+                if (green_done(t)) {
+                    Root<Value> rv(vm, v_ptrv(t));
+                    NoGCGuard ng(vm);
+                    list_push(vm, rla.raw(ng), rv.get());
+                }
+            }
             return v_ptrv(la);
         }
     }
@@ -543,8 +782,16 @@ static Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
     w.node.token = w.token;
     w.node.status = WaitStatus::PENDING;
+    if (timeout_s > 0.0) {
+        uint64_t ns = (uint64_t)(timeout_s * 1e9);
+        if (ns == 0)
+            ns = 1;
+        w.deadline_ns = green_now_ns() + ns;
+        w.timer_id = rt->timers.add(ns);
+    }
     cur->green_wait_token = w.token;
-    rt->waits.push_back(w);
+    rt->wait_count++;
+    rt->waits.push_back(std::move(w));
     cur->green_state = 3;
     Value r = green_suspend_current(vm, cur);
     cur->green_wait_token = 0;
@@ -568,12 +815,17 @@ static Value nf_sched_sleep(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     w.waiter = cur;
     w.mode = 3;
     w.token = rt->next_token++;
-    w.deadline_ns = green_now_ns() + (uint64_t)(secs * 1e9);
+    uint64_t ns = (uint64_t)(secs * 1e9);
+    if (ns == 0)
+        ns = 1;
+    w.deadline_ns = green_now_ns() + ns;
+    w.timer_id = rt->timers.add(ns);
     w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
     w.node.token = w.token;
     w.node.status = WaitStatus::PENDING;
     cur->green_wait_token = w.token;
-    rt->waits.push_back(w);
+    rt->wait_count++;
+    rt->waits.push_back(std::move(w));
     cur->green_state = 3;
     Value r = green_suspend_current(vm, cur);
     cur->green_wait_token = 0;
@@ -598,7 +850,161 @@ static Value nf_sched_stats(VM &vm, uint32_t, int, Handle<Dict>) {
     return v_ptrv(pyl_new_tuple(vm, vals, 4));
 }
 
+static Value nf_sched_metrics(VM &vm, uint32_t, int, Handle<Dict>) {
+    GreenRt *rt = green_rt(vm);
+    Value vals[12] = {
+        pyl_int(vm, (int64_t)rt->ready.size()),          pyl_int(vm, (int64_t)rt->waits.size()),
+        pyl_int(vm, (int64_t)rt->completed),             pyl_int(vm, (int64_t)rt->failed),
+        pyl_int(vm, (int64_t)rt->ready_peak),            pyl_int(vm, (int64_t)rt->preempt_count),
+        pyl_int(vm, (int64_t)rt->yield_count),           pyl_int(vm, (int64_t)rt->context_switches),
+        pyl_int(vm, (int64_t)rt->timeout_count),         pyl_int(vm, (int64_t)rt->timers.size()),
+        pyl_int(vm, (int64_t)rt->trace.size()),          pyl_int(vm, (int64_t)rt->deadlock_count)};
+    return v_ptrv(pyl_new_tuple(vm, vals, 12));
+}
+
+static Value nf_sched_set_priority(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 2)
+        pyl_error(vm, EXC_TYPE, "_sched_set_priority(fiber, priority)");
+    Coroutine *co = as_coro_arg(vm, args_base, "_sched_set_priority");
+    int64_t p = v_is_int(vm.co->vs.slots[args_base + 1]) ? v_int(vm.co->vs.slots[args_base + 1]) : 0;
+    if (p < 0)
+        p = 0;
+    if (p > 255)
+        p = 255;
+    co->green_priority = (uint8_t)p;
+    return pyl_int(vm, p);
+}
+
+static Value nf_sched_set_deadline(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 2)
+        pyl_error(vm, EXC_TYPE, "_sched_set_deadline(fiber, seconds)");
+    Coroutine *co = as_coro_arg(vm, args_base, "_sched_set_deadline");
+    Value tv = vm.co->vs.slots[args_base + 1];
+    double secs = v_is_double(tv) ? v_dbl(tv) : (v_is_int(tv) ? (double)v_int(tv) : 0.0);
+    if (secs <= 0.0) {
+        co->green_deadline_set = 0;
+        co->green_deadline_ns = 0;
+    } else {
+        uint64_t ns = (uint64_t)(secs * 1e9);
+        if (ns == 0)
+            ns = 1;
+        co->green_deadline_ns = green_now_ns() + ns;
+        co->green_deadline_set = 1;
+    }
+    return VAL_NONE;
+}
+
+static Value nf_sched_set_budget(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 2)
+        pyl_error(vm, EXC_TYPE, "_sched_set_budget(fiber, ticks)");
+    Coroutine *co = as_coro_arg(vm, args_base, "_sched_set_budget");
+    int64_t ticks = v_is_int(vm.co->vs.slots[args_base + 1]) ? v_int(vm.co->vs.slots[args_base + 1]) : 0;
+    if (ticks <= 0) {
+        co->green_budget_on = 0;
+        co->green_budget_left = 0;
+    } else {
+        co->green_budget_on = 1;
+        co->green_budget_left = (uint32_t)ticks;
+        co->green_expired = 0;
+    }
+    return VAL_NONE;
+}
+
+static Value nf_sched_cancel(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "_sched_cancel(fiber[, reason])");
+    Coroutine *co = as_coro_arg(vm, args_base, "_sched_cancel");
+    const char *reason = nullptr;
+    if (nargs >= 2) {
+        Value rv = vm.co->vs.slots[args_base + 1];
+        if (v_is_ptr(rv) && v_ptr(rv)->tt == T_STR)
+            reason = ((Str *)v_ptr(rv))->data;
+    }
+    pyl_green_cancel_fiber(vm, co, reason);
+    return VAL_TRUE;
+}
+
+static Value nf_sched_config(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    GreenRt *rt = green_rt(vm);
+    int64_t seed = nargs >= 1 && v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 0;
+    int64_t deterministic =
+        nargs >= 2 && v_is_int(vm.co->vs.slots[args_base + 1]) ? v_int(vm.co->vs.slots[args_base + 1]) : 0;
+    int64_t trace =
+        nargs >= 3 && v_is_int(vm.co->vs.slots[args_base + 2]) ? v_int(vm.co->vs.slots[args_base + 2]) : 0;
+    if (seed >= 0)
+        rt->rng_state = seed ? (uint64_t)seed : 1;
+    rt->deterministic = deterministic ? 1 : 0;
+    rt->trace_enabled = trace ? 1 : 0;
+    return VAL_NONE;
+}
+
+static Value nf_sched_trace(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    GreenRt *rt = green_rt(vm);
+    int64_t limit = nargs >= 1 && v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 0;
+    size_t start = 0;
+    if (limit > 0 && (size_t)limit < rt->trace.size())
+        start = rt->trace.size() - (size_t)limit;
+    List *la = pyl_new_list_tmp(vm);
+    Root<List> rla(vm, la);
+    for (size_t i = start; i < rt->trace.size(); ++i) {
+        const GreenTraceEntry &e = rt->trace[i];
+        Value vals[4] = {pyl_int(vm, (int64_t)e.seq), pyl_int(vm, (int64_t)e.fiber_id),
+                         pyl_int(vm, (int64_t)e.event), pyl_int(vm, (int64_t)e.arg)};
+        Value tv = v_ptrv(pyl_new_tuple(vm, vals, 4));
+        Root<Value> rtv(vm, tv);
+        NoGCGuard ng(vm);
+        list_push(vm, rla.raw(ng), rtv.get());
+    }
+    return v_ptrv(la);
+}
+
+static Value nf_sched_trace_clear(VM &vm, uint32_t, int, Handle<Dict>) {
+    GreenRt *rt = green_rt(vm);
+    rt->trace.clear();
+    rt->trace_seq = 0;
+    return VAL_NONE;
+}
+
+static Value nf_sched_deadlock_info(VM &vm, uint32_t, int, Handle<Dict>) {
+    GreenRt *rt = green_rt(vm);
+    Value vals[2] = {pyl_int(vm, (int64_t)rt->deadlock_count),
+                     rt->deadlock_info.empty() ? VAL_NONE : v_ptrv(pyl_str_c(vm, rt->deadlock_info.c_str()))};
+    return v_ptrv(pyl_new_tuple(vm, vals, 2));
+}
+
 } // namespace
+
+void pyl_green_cancel_fiber(VM &vm, Coroutine *co, const char *reason) {
+    if (!co || co == &vm.main_co || co->status == CO_DEAD)
+        return;
+    if (!co->green_mode) {
+        co->green_cancelled = 1;
+        return;
+    }
+    GreenRt *rt = green_rt(vm);
+    for (size_t i = 0; i < rt->waits.size(); ++i) {
+        GreenWait &w = rt->waits[i];
+        if (w.waiter != co)
+            continue;
+        w.node.status = WaitStatus::CANCELLED;
+        w.node.result_kind = WaitCompleteKind::CANCELLED;
+        co->green_cancelled = 0;
+        std::string msg = "fiber cancelled";
+        if (reason) {
+            msg += ": ";
+            msg += reason;
+        }
+        Value err = pyl_make_exc(vm, EXC_RUNTIME, msg.c_str());
+        Root<Value> rerr(vm, err);
+        green_wake_waiter(vm, w, rerr.get(), 1);
+        green_drop_wait(vm, rt, i);
+        green_trace(vm, rt, co, GT_CANCEL, 0);
+        return;
+    }
+    co->green_cancelled = 1;
+    co->green_due = 1;
+    green_trace(vm, rt, co, GT_CANCEL, 0);
+}
 
 // ===========================================================================
 // 事件运行时：VMEventDispatcher / ExternalEventQueue / FiberMailbox / WaitNode
@@ -661,8 +1067,7 @@ static bool event_wake_waiting(VM &vm, Coroutine *co, FiberEvent &ev) {
         w.node.result_a = ev.payload.a;
         w.node.result_b = ev.payload.b;
         green_wake_waiter(vm, w, wake, kind);
-        rt->waits[i] = rt->waits.back();
-        rt->waits.pop_back();
+        green_drop_wait(vm, rt, i);
         return true;
     }
     return false;
@@ -950,6 +1355,15 @@ void rt_register_fiber(VM &vm) {
     stdlib_mod_fn(vm, m, "_sched_sleep", nf_sched_sleep);
     stdlib_mod_fn(vm, m, "_sched_state", nf_sched_state);
     stdlib_mod_fn(vm, m, "_sched_stats", nf_sched_stats);
+    stdlib_mod_fn(vm, m, "_sched_metrics", nf_sched_metrics);
+    stdlib_mod_fn(vm, m, "_sched_set_priority", nf_sched_set_priority);
+    stdlib_mod_fn(vm, m, "_sched_set_deadline", nf_sched_set_deadline);
+    stdlib_mod_fn(vm, m, "_sched_set_budget", nf_sched_set_budget);
+    stdlib_mod_fn(vm, m, "_sched_cancel", nf_sched_cancel);
+    stdlib_mod_fn(vm, m, "_sched_config", nf_sched_config);
+    stdlib_mod_fn(vm, m, "_sched_trace", nf_sched_trace);
+    stdlib_mod_fn(vm, m, "_sched_trace_clear", nf_sched_trace_clear);
+    stdlib_mod_fn(vm, m, "_sched_deadlock_info", nf_sched_deadlock_info);
     stdlib_mod_fn(vm, m, "_event_handle", nf_event_handle);
     stdlib_mod_fn(vm, m, "_event_wait_token", nf_event_wait_token);
     stdlib_mod_fn(vm, m, "_event_post", nf_event_post);

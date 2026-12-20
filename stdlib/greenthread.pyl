@@ -24,7 +24,20 @@ class CapacityError(RuntimeError):
     pass
 
 
+_DETERMINISTIC = [0]
+_TRACE_ENABLED = [0]
+
+
 def configure(**kwargs):
+    seed = kwargs.pop('seed', None)
+    deterministic = kwargs.pop('deterministic', None)
+    trace = kwargs.pop('trace', None)
+    if seed is not None or deterministic is not None or trace is not None:
+        if deterministic is not None:
+            _DETERMINISTIC[0] = 1 if deterministic else 0
+        if trace is not None:
+            _TRACE_ENABLED[0] = 1 if trace else 0
+        fiber._sched_config(0 if seed is None else int(seed), _DETERMINISTIC[0], _TRACE_ENABLED[0])
     for k in kwargs:
         if k not in _LIMITS:
             raise TypeError('unknown limit: ' + str(k))
@@ -39,15 +52,36 @@ def limits():
 
 
 class GreenThread:
-    def __init__(self, fn, *args):
+    def __init__(self, fn, *args, **kwargs):
         self._ft = fiber.Fiber(fn, *args)
         self._context = contextvars.copy_context()
         self._id = id(self._ft)
         self._done = False
         self._result = None
         self._error = None
+        self._priority = int(kwargs.get('priority', 0))
+        self._cancelled = False
+        self._supervised = False
         _BY_ID[self._id] = self
         _ALL.append(self)
+
+    def set_priority(self, priority):
+        self._priority = int(priority)
+        fiber._sched_set_priority(self._ft, self._priority)
+        return self
+
+    def set_deadline(self, seconds):
+        fiber._sched_set_deadline(self._ft, float(seconds))
+        return self
+
+    def set_budget(self, ticks):
+        fiber._sched_set_budget(self._ft, int(ticks))
+        return self
+
+    def cancel(self, reason=None):
+        self._cancelled = True
+        fiber._sched_cancel(self._ft, '' if reason is None else str(reason))
+        return True
 
     def _sync(self):
         if not self._done:
@@ -97,7 +131,10 @@ class GreenThread:
         return self._error
 
 
-def spawn(fn, *args):
+def spawn(fn, *args, **kwargs):
+    priority = int(kwargs.pop('priority', 0))
+    if kwargs:
+        raise TypeError('spawn() got unexpected keyword argument: ' + str(list(kwargs.keys())[0]))
     mf = _LIMITS['max_fibers']
     if mf > 0:
         alive = 0
@@ -109,8 +146,8 @@ def spawn(fn, *args):
     mr = _LIMITS['max_ready']
     if mr > 0 and fiber._sched_stats()[0] >= mr:
         raise CapacityError('max_ready reached')
-    t = GreenThread(fn, *args)
-    fiber._sched_add(t._ft, _SWITCH_INTERVAL[0], t._context)
+    t = GreenThread(fn, *args, priority=priority)
+    fiber._sched_add(t._ft, _SWITCH_INTERVAL[0], t._context, priority)
     return t
 
 
@@ -135,7 +172,7 @@ def run():
         first_err = None
         for t in _ALL:
             t._sync()
-            if t._error is not None and first_err is None:
+            if t._error is not None and not t._supervised and first_err is None:
                 first_err = t._error
         if first_err is not None:
             raise first_err
@@ -149,26 +186,50 @@ def run_until_complete(fn, *args):
     return t.result
 
 
-def join(t):
-    return fiber._sched_wait(0, t._ft)
+def join(t, timeout=None):
+    return fiber._sched_wait(0, t._ft, 0.0 if timeout is None else float(timeout))
 
 
-def wait_any(*threads):
+def _flatten_threads(threads, kwargs):
+    timeout = kwargs.pop('timeout', None)
+    if kwargs:
+        raise TypeError('unexpected keyword argument: ' + str(list(kwargs.keys())[0]))
     if len(threads) == 1 and isinstance(threads[0], (list, tuple)):
         threads = tuple(threads[0])
+    return tuple(threads), timeout
+
+
+def wait_any(*threads, **kwargs):
+    threads, timeout = _flatten_threads(threads, kwargs)
     if not threads:
         return None
     lst = [t._ft for t in threads]
-    ft = fiber._sched_wait(1, lst)
+    ft = fiber._sched_wait(1, lst, 0.0 if timeout is None else float(timeout))
     return _BY_ID.get(id(ft))
 
 
-def wait_all(*threads):
-    if len(threads) == 1 and isinstance(threads[0], (list, tuple)):
-        threads = tuple(threads[0])
+def wait_all(*threads, **kwargs):
+    threads, timeout = _flatten_threads(threads, kwargs)
     if not threads:
         return []
-    return fiber._sched_wait(2, [t._ft for t in threads])
+    return fiber._sched_wait(2, [t._ft for t in threads], 0.0 if timeout is None else float(timeout))
+
+
+def select(threads, timeout=None):
+    """最小 WaitSet.select：等待任一完成，返回当前已完成 GreenThread 列表；超时返回 []。"""
+    if isinstance(threads, GreenThread):
+        threads = [threads]
+    elif isinstance(threads, tuple):
+        threads = list(threads)
+    if not threads:
+        return []
+    res = fiber._sched_wait(4, [t._ft for t in threads], 0.0 if timeout is None else float(timeout))
+    out = []
+    for ft in res:
+        t = _BY_ID.get(id(ft))
+        if t is not None:
+            out.append(t)
+    return out
 
 
 def sleep(seconds):
@@ -224,6 +285,7 @@ def all():
 
 def stats():
     st = fiber._sched_stats()
+    mt = fiber._sched_metrics()
     return {
         'total': len(_ALL),
         'ready': st[0],
@@ -231,7 +293,52 @@ def stats():
         'completed': st[2],
         'failed': st[3],
         'running': 1 if _RUNNING else 0,
+        'ready_peak': mt[4],
+        'preempted': mt[5],
+        'yielded': mt[6],
+        'context_switches': mt[7],
+        'timeouts': mt[8],
+        'timers': mt[9],
+        'trace_events': mt[10],
+        'deadlocks': mt[11],
     }
+
+
+def trace(limit=0):
+    return fiber._sched_trace(limit)
+
+
+def clear_trace():
+    fiber._sched_trace_clear()
+
+
+def diagnose_deadlock():
+    info = fiber._sched_deadlock_info()
+    return {'count': info[0], 'info': info[1]}
+
+
+def dump_stacks():
+    out = []
+    for t in _ALL:
+        if t.alive():
+            st = fiber._sched_state(t._ft)
+            h = fiber._event_handle(t._ft)
+            out.append({
+                'id': t._id,
+                'fiber_id': h[0],
+                'state': st[0],
+                'priority': t._priority,
+                'done': t._done,
+            })
+    return out
+
+
+def format_stacks():
+    lines = []
+    for row in dump_stacks():
+        lines.append('#%s fiber=%s state=%s priority=%s' %
+                     (row['id'], row['fiber_id'], row['state'], row['priority']))
+    return '\n'.join(lines)
 
 
 def set_switch_interval(n):
@@ -422,13 +529,22 @@ class CancellationToken:
             c.cancel(self._reason)
         return c
 
+    def bind(self, thread):
+        if self._cancelled:
+            thread.cancel(self._reason)
+        self._children.append(thread)
+        return thread
+
     def cancel(self, reason=None):
         if self._cancelled:
             return
         self._cancelled = True
         self._reason = reason
         for c in self._children:
-            c.cancel(reason)
+            if isinstance(c, CancellationToken):
+                c.cancel(reason)
+            elif hasattr(c, 'cancel'):
+                c.cancel(reason)
 
     def is_cancelled(self):
         return self._cancelled
@@ -443,30 +559,192 @@ class CancellationToken:
 
 
 class FiberGroup:
-    def __init__(self):
+    def __init__(self, max_concurrency=None):
         self.children = []
         self.active_count = 0
         self.first_error = None
+        self._max_concurrency = max_concurrency
 
-    def spawn(self, fn, *args):
-        mc = _LIMITS['max_group_concurrency']
+    def spawn(self, fn, *args, **kwargs):
+        mc = self._max_concurrency
+        if mc is None:
+            mc = _LIMITS['max_group_concurrency']
         if mc > 0 and self.active_count >= mc:
             raise CapacityError('max_group_concurrency reached')
         self.active_count += 1
-        t = spawn(fn, *args)
+        t = spawn(fn, *args, **kwargs)
         self.children.append(t)
         return t
 
     def cancel_all(self):
         for t in self.children:
             if t.alive():
-                t._cancelled = True
+                t.cancel('group cancelled')
 
-    def join(self):
+    def cancel(self):
+        self.cancel_all()
+
+    def wait_any(self, timeout=None):
+        if not self.children:
+            return None
+        return wait_any(self.children, timeout=timeout)
+
+    def join(self, timeout=None):
         if self.children:
-            fiber._sched_wait(2, [t._ft for t in self.children])
+            fiber._sched_wait(2, [t._ft for t in self.children], 0.0 if timeout is None else float(timeout))
+        self.first_error = None
         for t in self.children:
             t._sync()
             if t.error is not None and self.first_error is None:
                 self.first_error = t.error
         return self.first_error
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        err = self.join()
+        if err is not None and exc is None:
+            raise err
+        return False
+
+
+TaskGroup = FiberGroup
+
+
+class ChannelClosedError(RuntimeError):
+    pass
+
+
+class Channel:
+    """最小可用 Channel：FIFO/容量/关闭；maxsize=0 为会合式无缓冲。"""
+    def __init__(self, maxsize=0):
+        self.maxsize = int(maxsize)
+        self._buf = []
+        self._sendq = []
+        self._closed = False
+
+    @property
+    def closed(self):
+        return self._closed
+
+    def qsize(self):
+        return len(self._buf)
+
+    def empty(self):
+        return len(self._buf) == 0 and len(self._sendq) == 0
+
+    def full(self):
+        return self.maxsize > 0 and len(self._buf) >= self.maxsize
+
+    def close(self):
+        self._closed = True
+
+    def send(self, item):
+        if self.maxsize == 0:
+            if self._closed:
+                raise ChannelClosedError('channel closed')
+            slot = [item, False]
+            self._sendq.append(slot)
+            while not slot[1]:
+                if self._closed:
+                    if slot in self._sendq:
+                        self._sendq.remove(slot)
+                    raise ChannelClosedError('channel closed')
+                yield_(None)
+            return True
+        while not self._closed and self.maxsize > 0 and len(self._buf) >= self.maxsize:
+            yield_(None)
+        if self._closed:
+            raise ChannelClosedError('channel closed')
+        self._buf.append(item)
+        return True
+
+    def recv(self):
+        while True:
+            if self._buf:
+                return self._buf.pop(0)
+            if self._sendq:
+                slot = self._sendq.pop(0)
+                slot[1] = True
+                return slot[0]
+            if self._closed:
+                raise EOFError('channel closed')
+            yield_(None)
+
+    def send_nowait(self, item):
+        if self._closed:
+            raise ChannelClosedError('channel closed')
+        if self.maxsize == 0:
+            return False
+        if len(self._buf) >= self.maxsize:
+            return False
+        self._buf.append(item)
+        return True
+
+    def recv_nowait(self):
+        if self._buf:
+            return self._buf.pop(0)
+        if self._sendq:
+            slot = self._sendq.pop(0)
+            slot[1] = True
+            return slot[0]
+        if self._closed:
+            raise EOFError('channel closed')
+        return None
+
+    put = send
+    get = recv
+
+
+class Supervisor:
+    """最小 Supervisor：监督子 GreenThread，失败后按 max_restarts 重启（不做复杂策略图）。"""
+    def __init__(self, max_restarts=3):
+        self.max_restarts = int(max_restarts)
+        self.restarts = 0
+        self.children = []
+        self._driver = None
+        self._stopped = False
+
+    def spawn(self, fn, *args, **kwargs):
+        t = spawn(fn, *args, **kwargs)
+        t._supervised = True
+        self.children.append([(fn, args, kwargs), t, False])
+        return t
+
+    def start(self):
+        if self._driver is None:
+            self._driver = spawn(lambda: self._run())
+        return self
+
+    def stop(self):
+        self._stopped = True
+
+    def _run(self):
+        while not self._stopped:
+            pending = False
+            for item in self.children:
+                if item[2]:
+                    continue
+                t = item[1]
+                if not t.done:
+                    pending = True
+                    continue
+                if t.error is not None:
+                    self.restarts += 1
+                    if self.restarts > self.max_restarts:
+                        raise RuntimeError('supervisor restart limit exceeded')
+                    fn, args, kw = item[0]
+                    item[1] = spawn(fn, *args, **kw)
+                    item[1]._supervised = True
+                    pending = True
+                else:
+                    item[2] = True
+            if not pending:
+                return True
+            yield_(None)
+
+    def join(self, timeout=None):
+        if self._driver is not None:
+            return join(self._driver, timeout=timeout)
+        return True

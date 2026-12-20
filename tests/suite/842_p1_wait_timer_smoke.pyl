@@ -1,0 +1,80 @@
+import greenthread as gt
+
+# 1) TimerService drives cooperative sleep
+def sleeper():
+    gt.sleep(0.01)
+    return 'woke'
+
+t = gt.spawn(sleeper)
+gt.run()
+print('sleep', t.result)
+
+# 2) join timeout raises TimeoutError and cancellation wakes waiter
+def waiter():
+    try:
+        gt.sleep(5.0)
+        return 'late'
+    except RuntimeError:
+        return 'cancelled'
+
+tw = gt.spawn(waiter)
+
+def timeout_join():
+    try:
+        gt.join(tw, timeout=0.01)
+        return 'FAIL'
+    except TimeoutError:
+        tw.cancel('stop')
+        return 'ok'
+
+tj = gt.spawn(timeout_join)
+gt.run()
+print('join_timeout', tj.result, tw.result)
+
+# 3) wait_any timeout
+ts = gt.spawn(waiter)
+
+def try_wait_any():
+    try:
+        gt.wait_any(ts, timeout=0.01)
+        return 'FAIL'
+    except TimeoutError:
+        ts.cancel('stop2')
+        return 'ok'
+
+ta = gt.spawn(try_wait_any)
+gt.run()
+print('any_timeout', ta.result, ts.result)
+
+# 4) select returns completed target; timeout returns []
+def quick():
+    gt.sleep(0.01)
+    return 7
+
+q = gt.spawn(quick)
+
+def do_select():
+    r = gt.select([q], 0.5)
+    return len(r) == 1 and r[0] is q
+
+ss = gt.spawn(do_select)
+gt.run()
+print('select', ss.result, q.result)
+
+def long_wait():
+    try:
+        gt.sleep(5.0)
+        return 'late'
+    except RuntimeError:
+        return 'cancelled'
+
+lw = gt.spawn(long_wait)
+
+def do_select_timeout():
+    r = gt.select([lw], 0.01)
+    lw.cancel('stop3')
+    return len(r)
+
+st = gt.spawn(do_select_timeout)
+gt.run()
+print('select_timeout', st.result, lw.result)

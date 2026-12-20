@@ -2519,6 +2519,8 @@ void pyl_gc_set_young_auto(VM &vm, bool on) { vm.gc.young_auto = on ? 1 : 0; }
 void pyl_gc_poll(VM &vm) {
     if (__builtin_expect(pyl_event_has_pending(vm), 0))
         pyl_event_dispatch(vm);
+    // P1：原生长循环安全点也计入 GreenThread tick/预算/deadline（只置 due，不直接切 C 栈）。
+    pyl_green_safepoint_tick(vm);
     gc_assert_allowed(vm, "pyl_gc_poll");
     gc_safepoint(vm);
 }

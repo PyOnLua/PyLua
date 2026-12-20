@@ -1,0 +1,68 @@
+import greenthread as gt
+
+# 1) buffered Channel
+ch = gt.Channel(1)
+
+def producer():
+    ch.send(1)
+    ch.send(2)
+    ch.close()
+
+def consumer():
+    out = []
+    try:
+        while True:
+            out.append(ch.recv())
+    except EOFError:
+        return out
+
+p = gt.spawn(producer)
+c = gt.spawn(consumer)
+gt.run()
+print('chan_buf', c.result)
+
+# 2) unbuffered Channel rendezvous order
+ch0 = gt.Channel(0)
+log = []
+
+def prod0():
+    log.append('s')
+    ch0.send('x')
+    log.append('sent')
+
+def cons0():
+    log.append(ch0.recv())
+
+a = gt.spawn(prod0)
+b = gt.spawn(cons0)
+gt.run()
+print('chan_unbuf', log)
+
+# 3) TaskGroup minimal alias + collect
+g = gt.TaskGroup()
+
+def val(x):
+    return x * 2
+
+ts = [g.spawn(val, i) for i in range(3)]
+gt.run()
+print('group', [t.result for t in ts])
+
+# 4) Supervisor restarts failed child
+calls = [0]
+
+def flaky():
+    calls[0] += 1
+    if calls[0] == 1:
+        raise RuntimeError('boom')
+    return 'fixed'
+
+sup = gt.Supervisor(max_restarts=2)
+ft = sup.spawn(flaky)
+sup.start()
+gt.run()
+print('sup', calls[0], sup.restarts, sup._driver.result)
+
+# 5) stats observability keys present
+st = gt.stats()
+print('stats', all(k in st for k in ('ready', 'completed', 'preempted', 'context_switches', 'timers')))

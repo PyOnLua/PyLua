@@ -5,16 +5,11 @@
 namespace pyl {
 
 static inline bool gc_backedge_due(VM &vm) {
-    // GreenThread 安全点抢占 tick（仅 green_mode 协程生效）：每安全点 tick 计数，
-    // 到期置 green_due 并返回 true，由回边分支调用 pyl_green_preempt_take 切回调度器。
+    // GreenThread 安全点抢占/预算/deadline tick（仅 green_mode 生效）：到期置 green_due，
+    // 由回边/指令边界分支调用 pyl_green_preempt_take；预算与 deadline 在安全点抛 TimeoutError。
     if (__builtin_expect(vm.co && vm.co->green_mode, 0)) {
-        if (vm.co->green_ticks > 1) {
-            vm.co->green_ticks--;
-        } else {
-            vm.co->green_ticks = vm.co->green_quantum ? vm.co->green_quantum : 1000;
-            vm.co->green_due = 1;
+        if (pyl_green_backedge_tick(vm))
             return true;
-        }
     }
     GC &g = vm.gc;
     // Ctrl+C：信号处理器只置位，回边是紧循环里唯一稳定到达的安全点（审计-16 H6）。
@@ -928,6 +923,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
             }
             ext = 0; // 重入循环（首进 / 异常展开后 unwind 回跳）复位 EXTEND 累积
             for (;;) {
+                if (__builtin_expect(vm.co && vm.co->green_mode && vm.co->green_due, 0)) {
+                    if (pyl_green_preempt_take(vm, pc, ci))
+                        return ExecOutcome{VAL_NONE, 1};
+                }
 #if defined(PYL_COMPUTED_GOTO) && !defined(PYL_VM_TRACE)
                 Instruction inst = *pc;
                 ci->saved_pc = pc + 1;
