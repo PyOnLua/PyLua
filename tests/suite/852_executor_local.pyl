@@ -1,0 +1,106 @@
+# executor workers=0：本线程内联 / GreenThread Fiber 协作执行、回调、异常；
+# 以及通用 greenthread.Future 的基本状态/回调/取消/超时语义。
+import greenthread as gt
+import executor
+
+ex = executor.Executor(workers=0)
+
+
+def local_cb(f):
+    print('cb-called', f.result())
+
+
+def double(x):
+    return x * 2
+
+
+f = ex.submit(double, 21)
+print('inline', isinstance(f, gt.Future), f.done(), f.cancelled(), f.result())
+f.add_done_callback(local_cb)
+
+
+def boom():
+    raise ValueError('local-bad')
+
+
+fe = ex.submit(boom)
+print('inline-exc', fe.done(), type(fe.exception()).__name__, str(fe.exception()))
+
+
+def inner_task(n):
+    order.append('s' + str(n))
+    gt.sleep(0.01)
+    order.append('e' + str(n))
+    return n * 10
+
+
+def inner_main():
+    f1 = ex.submit(inner_task, 1)
+    f2 = ex.submit(inner_task, 2)
+    cbs = [0]
+
+    def on_done(ff):
+        cbs[0] = cbs[0] + 1
+
+    f1.add_done_callback(on_done)
+    print('fiber-start', f1.done(), f2.done())
+    v1 = f1.result()
+    v2 = f2.result()
+    print('fiber-result', v1, v2, cbs[0])
+    print('fiber-starts-first', order[0][0], order[1][0])
+    print('fiber-ends', order[2][0], order[3][0])
+
+
+order = []
+gt.run_until_complete(inner_main)
+ex.shutdown()
+
+# 通用 Future 原语
+gf = gt.Future()
+print('gf-init', gf.done(), gf.cancelled())
+cb_log = []
+
+
+def gf_cb(ff):
+    cb_log.append('done')
+
+
+gf.add_done_callback(gf_cb)
+gf.set_result(7)
+print('gf-result', gf.result(), gf.exception(), gf.done(), len(cb_log))
+try:
+    gf.set_result(8)
+except RuntimeError:
+    print('gf-double-result RuntimeError')
+gf2 = gt.Future()
+gf2.set_exception(ValueError('bad'))
+print('gf-exc', type(gf2.exception()).__name__, str(gf2.exception()))
+gf3 = gt.Future()
+print('gf-cancel', gf3.cancel(), gf3.cancelled(), gf3.done(), gf3.cancel())
+try:
+    gf3.result()
+except CancelledError:
+    print('gf-cancel-result CancelledError')
+
+# 等待者在 Fiber 内协作等待 + 超时
+gf4 = gt.Future()
+
+
+def waiter():
+    print('gf-wait-timeout', gf4.wait(0.01))
+
+
+def resolver():
+    gt.sleep(0.02)
+    gf4.set_result(99)
+
+
+def future_wait_main():
+    t1 = gt.spawn(waiter)
+    t2 = gt.spawn(resolver)
+    print('gf-wait-result', gf4.result(1.0))
+    gt.join(t1)
+    gt.join(t2)
+
+
+gt.run_until_complete(future_wait_main)

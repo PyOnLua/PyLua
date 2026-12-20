@@ -470,6 +470,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->green_rt = nullptr;
     vm->event_disp = nullptr;
     vm->blocking_rt = nullptr;
+    vm->fiber_exec_rt = nullptr;
     vm->fiber_limits = FiberLimits{};
     vm->fiber_live_count = 0;
     vm->shutdown_state = VMS_RUNNING;
@@ -746,6 +747,7 @@ void vm_destroy(VM *vm) {
         return;
     vm->shutdown_state = VMS_STOPPING;
     pyl_threads_note_vm_destroy(*vm); // threads：清除指向本 VM 的等待登记（先于 aio 释放）
+    pyl_fiber_executor_destroy(*vm);  // 先停/join 执行器 workers（会 post 事件/唤醒 aio），再销毁底座
     pyl_aio_destroy(*vm);             // aio 底座（per-VM；登记过跨线程唤醒的保留句柄）
     vm->shutdown_state = VMS_CANCELLING;
     free(vm->script_dir);             // import 查找根（spawn 子 VM 继承时 malloc）
@@ -817,6 +819,7 @@ void vm_bootstrap(VM &vm) {
     rt_register_lru(vm);
     rt_register_fiber(vm);
     rt_register_blocking(vm);
+    rt_register_fiber_executor(vm); // _fiber_executor 原生内核（脚本前端 stdlib/executor.pyl）
     rt_run_script_modules(vm);
 }
 

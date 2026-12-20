@@ -1,0 +1,37 @@
+# executor 测试辅助模块（worker 侧只执行模块级可导入函数；无 print）
+import time
+import thread_shared
+
+
+def add(a, b):
+    return a + b
+
+
+def add_kw(a, b=10):
+    return a + b
+
+
+def sleep_add(delay, value):
+    time.sleep(delay)
+    return value
+
+
+def fail(msg):
+    raise ValueError(msg)
+
+
+def make_bytes(n):
+    return b'x' * n
+
+
+def identity(x):
+    return x
+
+
+def shared_add(map_id, key, delta):
+    m = thread_shared.attach(map_id)
+    return m.add_i64(key, delta)
+
+
+def collect_args(*args, **kwargs):
+    return (len(args), kwargs.get('tag', 'none'))

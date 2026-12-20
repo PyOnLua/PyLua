@@ -1,0 +1,9 @@
+future-multi 2 21
+future-timer 77 None
+future-wait-timeout False
+future-result-timeout TimeoutError
+future-exc ValueError future-bad 2 ab
+future-cancel True True True False 3
+future-cancel-exc CancelledError
+future-cancel-result CancelledError
+future-set-after-cancel RuntimeError

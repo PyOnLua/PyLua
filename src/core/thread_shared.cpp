@@ -3,6 +3,7 @@
 // VM 内仅持 T_SHARED 句柄（非移动、无 traverse）；Queue 为 Vyukov bounded MPMC 无锁环。
 
 #include "thread_shared.h"
+#include "thread_shared_internal.h"
 #include "../nat_args.h"
 #include "../pyl.h"
 
@@ -3699,6 +3700,85 @@ void rt_register_thread_shared_methods(VM &vm) {
     reg_method(vm, PK_SHARED, "_sync_counter_add", m_ts_sync_counter_add);
     reg_method(vm, PK_SHARED, "_sync_counter_exchange", m_ts_sync_counter_exchange);
     reg_method(vm, PK_SHARED, "_sync_counter_cas", m_ts_sync_counter_cas);
+}
+
+// ---- 内部 C++ Queue 槽环复用接口（fiber executor 任务队列；不暴露脚本 API）----
+static void ts_internal_fake_obj(SharedObj &s, ThreadSharedRegion *r) {
+    memset(&s, 0, sizeof(s));
+    s.region = r;
+    s.data = (uint8_t *)r + r->data_off;
+    s.kind = SHARED_KIND_QUEUE;
+    s.tc = 'B';
+    s.len = r->cap;
+}
+
+void *pyl_ts_internal_queue_create(VM &vm, uint32_t req_capacity, uint32_t slot_size) {
+    if (req_capacity < 1 || req_capacity > (1u << 20))
+        pyl_error(vm, EXC_VALUE, "executor queue capacity must be in [1, 2^20]");
+    if (slot_size < 8 || slot_size > 0x3FFFFFFFu)
+        pyl_error(vm, EXC_VALUE, "executor queue slot_size must be >= 8 and < 1 GiB");
+    uint32_t cap = 1;
+    while (cap < req_capacity)
+        cap <<= 1;
+    uint64_t stride64 = align_up64((uint64_t)TS_QUEUE_SLOT_HDR + (uint64_t)slot_size, 64);
+    if (stride64 > 0xFFFFFFFFull)
+        pyl_error(vm, EXC_VALUE, "executor queue slot_size too large");
+    uint64_t data_bytes = (uint64_t)TS_QUEUE_CTRL_BYTES + (uint64_t)cap * stride64;
+    ThreadSharedRegion *r = ts_alloc_region(vm, SHARED_KIND_QUEUE, 1, 0, slot_size, cap, (uint32_t)stride64,
+                                            data_bytes, nullptr);
+    r->tc = 'B';
+    ts_register_region(vm, r, false);
+    return r;
+}
+
+void pyl_ts_internal_queue_destroy(void *queue) {
+    if (!queue)
+        return;
+    ThreadSharedRegion *r = (ThreadSharedRegion *)queue;
+    if (r->magic != TS_REGION_MAGIC)
+        return;
+    pyl_thread_shared_region_release(r);
+}
+
+int pyl_ts_internal_queue_push(void *queue, const uint8_t *data, uint32_t len) {
+    if (!queue)
+        return 1;
+    ThreadSharedRegion *r = (ThreadSharedRegion *)queue;
+    if (r->magic != TS_REGION_MAGIC)
+        return 1;
+    if (len > r->slot_size)
+        return 2;
+    SharedObj s;
+    ts_internal_fake_obj(s, r);
+    uint64_t pos = 0;
+    if (ts_q_reserve_try(&s, r, &pos) != 0)
+        return 1;
+    uint8_t *slot = ts_q_slot(&s, r, pos);
+    if (len && data)
+        memcpy(ts_q_slot_data(slot), data, len);
+    if (!ts_q_commit_pos(&s, r, pos, len, false)) {
+        ts_q_commit_pos(&s, r, pos, 0, true);
+        return 1;
+    }
+    return 0;
+}
+
+int pyl_ts_internal_queue_pop(void *queue, std::string &out) {
+    if (!queue)
+        return 1;
+    ThreadSharedRegion *r = (ThreadSharedRegion *)queue;
+    if (r->magic != TS_REGION_MAGIC)
+        return 1;
+    SharedObj s;
+    ts_internal_fake_obj(s, r);
+    uint64_t pos = 0;
+    uint32_t len = 0;
+    if (ts_q_acquire_try(&s, r, &pos, &len) != 0)
+        return 1;
+    uint8_t *slot = ts_q_slot(&s, r, pos);
+    out.assign((const char *)ts_q_slot_data(slot), (size_t)len);
+    ts_q_release_pos(&s, r, pos);
+    return 0;
 }
 
 } // namespace pyl

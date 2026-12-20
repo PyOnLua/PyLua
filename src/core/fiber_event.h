@@ -171,6 +171,8 @@ public:
     void set_capacity(size_t cap);
     // 调度器空闲等待：队列已有事件立即 true；否则最多等待 timeout_ns，被外部 push 唤醒。
     bool wait_for_event(uint64_t timeout_ns);
+    // 无限等待直到有事件入队或队列已有事件（跨线程事件驱动的调度器空转）。
+    bool wait_for_event_indefinite();
 
 private:
     mutable std::mutex mu_;

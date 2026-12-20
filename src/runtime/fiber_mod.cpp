@@ -248,6 +248,8 @@ struct GreenTimer {
 
 struct GreenWaitQueue {
     std::deque<Coroutine *> waiters;
+    bool external = false; // 可被跨线程 FiberEvent 唤醒的等待队列（调度器空闲时不得判死锁）
+    bool active = false;   // 外部等待是否代表在途工作（false=休眠，不阻止 run() 返回）
 };
 
 struct GreenTraceEntry {
@@ -286,6 +288,28 @@ struct GreenRt {
     uint64_t trace_seq = 0;
     std::vector<GreenTraceEntry> trace;
 };
+
+static bool green_has_active_external_wait(GreenRt *rt) {
+    for (auto &w : rt->waits) {
+        if (w.mode != 5)
+            continue;
+        auto it = rt->wait_queues.find(w.queue_id);
+        if (it != rt->wait_queues.end() && it->second.external && it->second.active)
+            return true;
+    }
+    return false;
+}
+
+static bool green_has_non_external_wait(GreenRt *rt) {
+    for (auto &w : rt->waits) {
+        if (w.mode != 5)
+            return true;
+        auto it = rt->wait_queues.find(w.queue_id);
+        if (it == rt->wait_queues.end() || !it->second.external)
+            return true;
+    }
+    return false;
+}
 
 static uint64_t green_now_ns() {
     using namespace std::chrono;
@@ -873,6 +897,18 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                         rt->timers_callbacks.clear();
                         break;
                     }
+                    if (green_has_active_external_wait(rt)) {
+                        // 跨线程事件驱动的等待：有在途工作时无 timer 也保持阻塞到事件入队。
+                        if (vm.event_disp)
+                            ((VMEventDispatcher *)vm.event_disp)->queue.wait_for_event_indefinite();
+                        else
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        continue;
+                    }
+                    if (!green_has_non_external_wait(rt)) {
+                        // 只剩休眠的外部等待（如空闲 executor pump）：不阻止 run() 返回。
+                        break;
+                    }
                     std::string cycle;
                     bool has_cycle = false;
                     std::string edges = green_wait_graph_text(rt, &cycle, &has_cycle);
@@ -1186,10 +1222,20 @@ static Value nf_sched_sleep(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     return r;
 }
 
-static Value nf_wq_new(VM &vm, uint32_t, int, Handle<Dict>) {
+static Value nf_wq_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     GreenRt *rt = green_rt(vm);
     uint64_t id = rt->next_queue_id++;
-    rt->wait_queues[id] = GreenWaitQueue{};
+    bool external = false;
+    if (nargs >= 1) {
+        Value ev = vm.co->vs.slots[args_base];
+        if (v_is_bool(ev))
+            external = (ev == VAL_TRUE);
+        else if (v_is_int(ev))
+            external = v_int(ev) != 0;
+    }
+    GreenWaitQueue q;
+    q.external = external;
+    rt->wait_queues[id] = std::move(q);
     return pyl_int(vm, (int64_t)id);
 }
 
@@ -1270,6 +1316,69 @@ static Value nf_wq_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Value r = green_suspend_current(vm, cur);
     cur->green_wait_token = 0;
     return r;
+}
+
+// 跨线程事件驱动的等待：external WaitQueue 上挂起；若事件先到（落自身 mailbox）则清掉并立即返回，
+// 调用方随后重新排空完成表。避免事件先于等待注册时丢失唤醒。
+static Value nf_wq_wait_event(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "_wq_wait_event(queue)");
+    Coroutine *cur = vm.co;
+    if (!cur || cur == &vm.main_co || !cur->green_mode || !cur->prev)
+        pyl_error(vm, EXC_RUNTIME, "_wq_wait_event outside GreenThread");
+    int64_t qidv = v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 0;
+    if (qidv <= 0)
+        pyl_error(vm, EXC_VALUE, "_wq_wait_event: invalid queue id");
+    uint64_t qid = (uint64_t)qidv;
+    GreenRt *rt = green_rt(vm);
+    auto qit = rt->wait_queues.find(qid);
+    if (qit == rt->wait_queues.end() || !qit->second.external)
+        pyl_error(vm, EXC_VALUE, "_wq_wait_event: not an external queue");
+    if (cur->event_mailbox && !cur->event_mailbox->empty()) {
+        cur->event_mailbox->clear();
+        return VAL_NONE;
+    }
+    GreenWait w;
+    w.waiter = cur;
+    w.mode = 5;
+    w.queue_id = qid;
+    w.token = rt->next_token++;
+    w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
+    w.node.token = w.token;
+    w.node.status = WaitStatus::PENDING;
+    w.state.type = FiberWaitType::WAIT_QUEUE;
+    w.state.token = w.token;
+    w.state.pending_count = 1;
+    w.state.completed_count = 0;
+    w.state.result_kind = WaitCompleteKind::NONE;
+    cur->green_wait_token = w.token;
+    rt->wait_count++;
+    rt->waits.push_back(std::move(w));
+    rt->wait_queues[qid].waiters.push_back(cur);
+    cur->green_state = 3;
+    Value r = green_suspend_current(vm, cur);
+    cur->green_wait_token = 0;
+    return r;
+}
+
+static Value nf_wq_set_active(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 2)
+        pyl_error(vm, EXC_TYPE, "_wq_set_active(queue, active)");
+    int64_t qidv = v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 0;
+    if (qidv <= 0)
+        return VAL_FALSE;
+    Value av = vm.co->vs.slots[args_base + 1];
+    bool active = false;
+    if (v_is_bool(av))
+        active = (av == VAL_TRUE);
+    else if (v_is_int(av))
+        active = v_int(av) != 0;
+    GreenRt *rt = green_rt(vm);
+    auto qit = rt->wait_queues.find((uint64_t)qidv);
+    if (qit == rt->wait_queues.end())
+        return VAL_FALSE;
+    qit->second.active = active;
+    return VAL_TRUE;
 }
 
 static Value nf_wq_wake(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -2030,6 +2139,8 @@ void rt_register_fiber(VM &vm) {
     stdlib_mod_fn(vm, m, "_sched_metrics", nf_sched_metrics);
     stdlib_mod_fn(vm, m, "_wq_new", nf_wq_new);
     stdlib_mod_fn(vm, m, "_wq_wait", nf_wq_wait);
+    stdlib_mod_fn(vm, m, "_wq_wait_event", nf_wq_wait_event);
+    stdlib_mod_fn(vm, m, "_wq_set_active", nf_wq_set_active);
     stdlib_mod_fn(vm, m, "_wq_wake", nf_wq_wake);
     stdlib_mod_fn(vm, m, "_wq_wake_all", nf_wq_wake_all);
     stdlib_mod_fn(vm, m, "_wq_waiting", nf_wq_waiting);

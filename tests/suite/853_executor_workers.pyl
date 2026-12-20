@@ -1,0 +1,116 @@
+# executor worker 模式：常驻 worker 线程/VM、serialize 传参与回传、并发、错误、回调、
+# thread_shared 共享区、大小限制、Fiber 协作等待与关闭语义。
+import greenthread as gt
+import executor
+import executor_worker_mod as jobs
+import thread_shared as ts
+import time
+
+ex = executor.Executor(workers=2, max_pending=8)
+
+f = ex.submit(jobs.add, 2, 3)
+print('worker-basic', isinstance(f, gt.Future), f.done(), f.result(5.0))
+print('worker-kw', ex.submit(jobs.add_kw, 1, b=5).result(5.0))
+
+fe = ex.submit(jobs.fail, 'boom')
+try:
+    fe.result(5.0)
+    print('worker-err none')
+except executor.RemoteTaskError as e:
+    print('worker-err', e.remote_type, e.remote_message, len(e.traceback) > 0, fe.done())
+
+cbs = []
+
+
+def on_done(ff):
+    cbs.append(ff.result(5.0))
+
+
+early = ex.submit(jobs.add, 4, 5)
+early.add_done_callback(on_done)
+print('worker-cb-before', early.result(5.0), cbs[0], len(cbs))
+
+
+def late_cb(ff):
+    cbs.append(ff.result(5.0) + 100)
+
+
+early.add_done_callback(late_cb)
+print('worker-cb-after', len(cbs), cbs[1])
+
+m = ts.shared_map(64, 4096)
+fm = ex.submit(jobs.shared_add, ts.id(m), 'count', 5)
+print('worker-shared', fm.result(5.0), m.load_i64('count'))
+
+big = ex.submit(jobs.make_bytes, 100000)
+bv = big.result(5.0)
+print('worker-big-result', len(bv), bv[0], bv[99999])
+
+try:
+    ex.submit(jobs.identity, b'x' * 70000)
+    print('worker-too-large none')
+except ValueError:
+    print('worker-too-large ValueError')
+
+try:
+    ex.submit(lambda x: x + 1, 1)
+    print('worker-lambda none')
+except ValueError:
+    print('worker-lambda ValueError')
+
+# 4 worker 并发（time.sleep 阻塞 worker 线程；4 任务应显著快于串行）
+ex4 = executor.Executor(workers=4, max_pending=8)
+t0 = time.monotonic()
+fs = []
+for i in range(4):
+    fs.append(ex4.submit(jobs.sleep_add, 0.15, i))
+vals = []
+for ff in fs:
+    vals.append(ff.result(5.0))
+elapsed = time.monotonic() - t0
+print('worker-parallel', vals[0], vals[1], vals[2], vals[3], 1 if elapsed < 0.45 else 0)
+ex4.shutdown(True)
+
+# Fiber 内等待由 pump + WAKE 事件唤醒（源调度器无 timer 时应阻塞在事件队列而非死锁）
+got = []
+
+
+def fiber_waiter(a, b):
+    got.append(a.result(5.0))
+    got.append(b.result(5.0))
+
+
+def fiber_main():
+    f1 = ex.submit(jobs.add, 10, 20)
+    f2 = ex.submit(jobs.sleep_add, 0.05, 7)
+    t = gt.spawn(fiber_waiter, f1, f2)
+    gt.join(t)
+    print('worker-fiber', got[0], got[1])
+
+
+gt.run_until_complete(fiber_main)
+
+# shutdown(wait=True) 等待并收集已完成结果
+ex2 = executor.Executor(workers=2, max_pending=8)
+fs2 = []
+for i in range(4):
+    fs2.append(ex2.submit(jobs.add, i, 1))
+ex2.shutdown(True)
+done_flags = []
+for ff in fs2:
+    done_flags.append(1 if ff.done() else 0)
+vals2 = []
+for ff in fs2:
+    vals2.append(ff.result(1.0))
+print('shutdown-wait', done_flags[0], done_flags[1], done_flags[2], done_flags[3],
+      vals2[0], vals2[1], vals2[2], vals2[3])
+try:
+    ex2.submit(jobs.add, 1, 1)
+    print('shutdown-submit none')
+except RuntimeError:
+    print('shutdown-submit RuntimeError')
+
+with executor.Executor(workers=1) as ex3:
+    print('context', ex3.submit(jobs.add, 8, 9).result(5.0))
+
+ex.shutdown(True)

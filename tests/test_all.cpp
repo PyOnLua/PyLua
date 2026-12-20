@@ -745,6 +745,63 @@ static void test_thread_shared_sync() {
   mark("[tssync] done\n");
 }
 
+// Fiber 任务执行器（executor）：原生 worker 线程池 + 通用 Future/回调 / 关闭。
+static void test_fiber_executor() {
+  mark("[fexec] enter\n");
+  FILE* f = fopen("_fexec_cpp_mod.pyl", "w");
+  if (!f) {
+    CHECK(false);
+    return;
+  }
+  fputs("def add(a, b):\n"
+        "    return a + b\n"
+        "def fail(msg):\n"
+        "    raise ValueError(msg)\n",
+        f);
+  fclose(f);
+  VM* vm = vm_create();
+  const char* src =
+      "import executor\n"
+      "import greenthread as gt\n"
+      "import _fexec_cpp_mod as m\n"
+      "ex = executor.Executor(workers=2, max_pending=8)\n"
+      "f = ex.submit(m.add, 3, 4)\n"
+      "assert isinstance(f, gt.Future)\n"
+      "assert f.result(5.0) == 7\n"
+      "fe = ex.submit(m.fail, 'cpp-boom')\n"
+      "try:\n"
+      "    fe.result(5.0)\n"
+      "    assert False\n"
+      "except executor.RemoteTaskError as e:\n"
+      "    assert e.remote_type == 'ValueError'\n"
+      "    assert e.remote_message == 'cpp-boom'\n"
+      "fs = []\n"
+      "for i in range(4):\n"
+      "    fs.append(ex.submit(m.add, i, i))\n"
+      "vals = []\n"
+      "for x in fs:\n"
+      "    vals.append(x.result(5.0))\n"
+      "assert vals == [0, 2, 4, 6]\n"
+      "got = []\n"
+      "def fiber_wait(a, b):\n"
+      "    got.append(a.result(5.0))\n"
+      "    got.append(b.result(5.0))\n"
+      "def fmain():\n"
+      "    a = ex.submit(m.add, 10, 20)\n"
+      "    b = ex.submit(m.add, 30, 40)\n"
+      "    t = gt.spawn(fiber_wait, a, b)\n"
+      "    gt.join(t)\n"
+      "gt.run_until_complete(fmain)\n"
+      "assert got == [30, 70]\n"
+      "ex.shutdown(True)\n";
+  int rc = pyl_run_source(*vm, src, (uint32_t)strlen(src), "<fexec-test>");
+  CHECK(rc == 0);
+  vm_destroy(vm);
+  pyl_threads_shutdown(true);
+  remove("_fexec_cpp_mod.pyl");
+  mark("[fexec] done\n");
+}
+
 // u32str（2026-11-24 u32str 轮）：C 层锁死跨类型不变式——同文本 u32str 与 str 的 hash
 // 必须相等（dict 键/set 元素互通的根基；参照串由本测自带的独立 UTF-8 编码器产出，
 // 不依赖被测的 pyl_u32str_to_str——它只是把 hash 抄过去，不能自证）；再在 stress+poison
@@ -8291,6 +8348,7 @@ int main(int argc, char** argv) {
   {"thread_shared", test_thread_shared},
   {"shared_map", test_shared_map},
   {"thread_shared_sync", test_thread_shared_sync},
+  {"fiber_executor", test_fiber_executor},
     {"gc_registry", test_gc_registry},
     {"u32str", test_u32str},
     {"embed_roots", test_embed_roots},

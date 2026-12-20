@@ -1,0 +1,14 @@
+worker-basic True False 5
+worker-kw 6
+worker-err ValueError boom True True
+worker-cb-before 9 9 1
+worker-cb-after 2 109
+worker-shared 0 5
+worker-big-result 100000 120 120
+worker-too-large ValueError
+worker-lambda ValueError
+worker-parallel 0 1 2 3 1
+worker-fiber 30 7
+shutdown-wait 1 1 1 1 1 2 3 4
+shutdown-submit RuntimeError
+context 17

@@ -1,0 +1,95 @@
+# greenthread.Future 通用原语：多等待者、超时/异常传播、取消、回调、Timer 完成、取消后迟到写入。
+import greenthread as gt
+
+# 多等待者协作等待
+f = gt.Future()
+res = []
+
+
+def w1():
+    res.append(f.result(2.0))
+
+
+def w2():
+    res.append(f.result(2.0) + 1)
+
+
+def fire():
+    gt.sleep(0.02)
+    f.set_result(10)
+
+
+def main_multi():
+    t1 = gt.spawn(w1)
+    t2 = gt.spawn(w2)
+    t3 = gt.spawn(fire)
+    gt.join(t1)
+    gt.join(t2)
+    gt.join(t3)
+
+
+gt.run_until_complete(main_multi)
+print('future-multi', len(res), res[0] + res[1])
+
+# Timer 完成 Future
+f2 = gt.Future()
+timer = gt.Timer(0.01, lambda: f2.set_result(77))
+timer.start()
+
+
+def main_timer():
+    print('future-timer', f2.result(1.0), f2.exception())
+
+
+gt.run_until_complete(main_timer)
+
+
+def main_timeout():
+    f3 = gt.Future()
+    print('future-wait-timeout', f3.wait(0.01))
+    try:
+        f3.result(0.01)
+    except TimeoutError:
+        print('future-result-timeout TimeoutError')
+
+
+gt.run_until_complete(main_timeout)
+
+# 异常传播与回调派发
+f4 = gt.Future()
+cb = []
+
+
+def cb_first(ff):
+    cb.append('a')
+
+
+def cb_second(ff):
+    cb.append('b')
+
+
+f4.add_done_callback(cb_first)
+f4.add_done_callback(cb_second)
+f4.set_exception(ValueError('future-bad'))
+print('future-exc', type(f4.exception()).__name__, str(f4.exception()), len(cb), cb[0] + cb[1])
+
+# 取消
+f5 = gt.Future()
+
+
+def on_cancel(ff):
+    cb.append('cancel')
+
+
+f5.add_done_callback(on_cancel)
+print('future-cancel', f5.cancel(), f5.cancelled(), f5.done(), f5.cancel(), len(cb))
+print('future-cancel-exc', type(f5.exception()).__name__)
+try:
+    f5.result()
+except CancelledError:
+    print('future-cancel-result CancelledError')
+print('future-set-after-cancel', end=' ')
+try:
+    f5.set_result(1)
+except RuntimeError:
+    print('RuntimeError')

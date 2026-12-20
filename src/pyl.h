@@ -1666,6 +1666,7 @@ struct VM {
     void *green_rt;           // 原生 GreenThread 调度器状态（fiber_mod.cpp；vm_destroy 释放）
     VMEventDispatcher *event_disp; // 事件运行时（ExternalEventQueue/Mailbox/等待节点注册表）
     void *blocking_rt;        // Blocking Native Worker 池/任务表（blocking_mod.cpp）
+    void *fiber_exec_rt;      // Fiber 任务执行器（executor_mod.cpp）
     FiberLimits fiber_limits; // C++ VM 全链路资源限制
     uint32_t fiber_live_count; // 活跃非 main Coroutine 数（max_fibers 计量）
     uint8_t shutdown_state;   // VMShutdownState（生命周期分阶段关闭）
@@ -2493,6 +2494,8 @@ Native *pyl_reg_blocking_native(VM &vm, Handle<Dict> target, const char *name, B
 Value pyl_native_invoke(VM &vm, Native *n, uint32_t args_base, int nargs, Handle<Dict> kw);
 int pyl_blocking_poll(VM &vm, uint64_t task_id, uint64_t *out, int *err);
 void pyl_blocking_destroy(VM &vm);
+void pyl_fiber_executor_destroy(VM &vm); // Fiber 执行器：停止/join workers，释放队列与唤醒引用
+void rt_register_fiber_executor(VM &vm);
 void pyl_blocking_set_queue_limit(VM &vm, uint64_t limit);
 void pyl_gen_close_for_gc(VM &vm, Coroutine *co); // GC 终结：执行 finally（静默吞异常）
 Value pyl_arith(VM &vm, Op op, Value a, Value b);

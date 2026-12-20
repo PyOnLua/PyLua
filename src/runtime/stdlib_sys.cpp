@@ -899,6 +899,7 @@ void rt_register_stdlib(VM &vm) {
                                       "array",
                                       "threads",
                                       "thread_shared",
+                                      "executor",
                                       "ctypes",
                                       "locale",
                                       "setuptools",

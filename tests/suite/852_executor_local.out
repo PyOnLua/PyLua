@@ -1,0 +1,15 @@
+inline True True False 42
+cb-called 42
+inline-exc True ValueError local-bad
+fiber-start False False
+fiber-result 10 20 1
+fiber-starts-first s s
+fiber-ends e e
+gf-init False False
+gf-result 7 None True 1
+gf-double-result RuntimeError
+gf-exc ValueError bad
+gf-cancel True True True False
+gf-cancel-result CancelledError
+gf-wait-timeout False
+gf-wait-result 99

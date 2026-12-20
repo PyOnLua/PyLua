@@ -1,0 +1,83 @@
+# executor 事件/等待边界：调度器无 timer 等外部事件、事件先到不丢唤醒、
+# Future.wait 超时、多等待者、执行器启动前完成的结果。
+import greenthread as gt
+import executor
+import executor_worker_mod as jobs
+import time
+
+ex = executor.Executor(workers=2, max_pending=8)
+
+
+def no_timer_wait(f):
+    return f.result(5.0)
+
+
+def fiber_main_no_timer():
+    f = ex.submit(jobs.sleep_add, 0.06, 11)
+    v = f.result(5.0)
+    print('event-no-timer', v)
+
+
+gt.run_until_complete(fiber_main_no_timer)
+
+# 事件在等待者注册前到达（提交后先 gt.sleep，worker 完成后 pump 已处理）
+got = []
+
+
+def fiber_main_early():
+    f = ex.submit(jobs.add, 20, 22)
+    gt.sleep(0.08)
+    got.append(1 if f.done() else 0)
+    got.append(f.result(0))
+
+
+gt.run_until_complete(fiber_main_early)
+print('event-before-wait', got[0], got[1])
+
+
+# 多等待者 + wait 超时
+res = []
+
+
+def waiter_timeout(f):
+    res.append('wait01' if not f.wait(0.01) else 'early')
+    res.append(f.result(5.0))
+
+
+def waiter_other(f):
+    res.append(f.result(5.0) + 1)
+
+
+def fiber_main_multi():
+    f = ex.submit(jobs.sleep_add, 0.09, 5)
+    t1 = gt.spawn(waiter_timeout, f)
+    t2 = gt.spawn(waiter_other, f)
+    gt.join(t1)
+    gt.join(t2)
+
+
+gt.run_until_complete(fiber_main_multi)
+res_ok = 0
+for x in res:
+    if x == 'wait01' or x == 5 or x == 6:
+        res_ok = res_ok + 1
+print('event-multi', len(res), res_ok)
+
+# 主上下文先提交并等 worker 完成，再进入调度器等待（完成事件/结果早于 pump 等待）
+ex2 = executor.Executor(workers=1, max_pending=4)
+f0 = ex2.submit(jobs.add, 100, 23)
+time.sleep(0.08)
+
+
+def fiber_get(f):
+    return f.result(2.0)
+
+
+print('event-precompleted', gt.run_until_complete(fiber_get, f0))
+
+# 关闭后等待/结果行为
+f3 = ex2.submit(jobs.sleep_add, 0.03, 9)
+ex2.shutdown(True)
+print('event-shutdown-result', f3.done(), f3.result(1.0))
+
+ex.shutdown(True)

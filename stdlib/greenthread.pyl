@@ -30,6 +30,198 @@ _TRACE_ENABLED = [0]
 
 _AGING_INTERVAL = [8]
 
+# ---- Fiber 通用 Future 原语（结果可组合、多等待者、回调、取消、超时；asyncio await 桥接）----
+_FUTURE_SOURCES = {}
+_FUTURE_ASYNC_HOOKS = [0]
+
+
+def _report_future_cb_error(e):
+    try:
+        import sys
+        print('Exception in Future callback:', e, file=sys.stderr)
+    except BaseException:
+        pass
+
+
+def register_future_source(key, drain, waiting=None):
+    """注册异步完成源（供 asyncio 桥接在事件循环 drain/空转判定时调用）。"""
+    _FUTURE_SOURCES[key] = (drain, waiting)
+
+
+def unregister_future_source(key):
+    _FUTURE_SOURCES.pop(key, None)
+
+
+def _future_async_drain():
+    for src in list(_FUTURE_SOURCES.values()):
+        fn = src[0]
+        if fn is not None:
+            try:
+                fn()
+            except BaseException:
+                pass
+
+
+def _future_async_waiting():
+    for src in _FUTURE_SOURCES.values():
+        fn = src[1]
+        if fn is not None:
+            try:
+                if fn():
+                    return True
+            except BaseException:
+                pass
+    return False
+
+
+def _ensure_future_async_hooks():
+    if _FUTURE_ASYNC_HOOKS[0]:
+        return
+    _FUTURE_ASYNC_HOOKS[0] = 1
+    import asyncio
+    asyncio._fiber_future_drain = _future_async_drain
+    asyncio._fiber_future_waiting = _future_async_waiting
+
+
+class Future:
+    """Fiber 层通用 Future：PENDING -> 完成/失败/取消；多等待者经原生 WaitQueue 协作唤醒。"""
+    def __init__(self):
+        self._done = False
+        self._cancelled = False
+        self._result = None
+        self._exc = None
+        self._callbacks = []
+        self._wq = 0
+
+    def _ensure_wq(self):
+        if self._wq == 0:
+            self._wq = fiber._wq_new()
+        return self._wq
+
+    def done(self):
+        return self._done
+
+    def cancelled(self):
+        return self._cancelled
+
+    def _wake_waiters(self):
+        wq = self._wq
+        if wq:
+            try:
+                fiber._wq_wake_all(wq)
+            except BaseException:
+                pass
+
+    def _dispatch_callbacks(self):
+        cbs = self._callbacks
+        self._callbacks = []
+        for cb in cbs:
+            try:
+                cb(self)
+            except BaseException as e:
+                _report_future_cb_error(e)
+
+    def set_result(self, value):
+        if self._done:
+            raise RuntimeError('Future is already done')
+        self._result = value
+        self._done = True
+        self._wake_waiters()
+        self._dispatch_callbacks()
+
+    def set_exception(self, exc):
+        if self._done:
+            raise RuntimeError('Future is already done')
+        self._exc = exc
+        self._done = True
+        self._wake_waiters()
+        self._dispatch_callbacks()
+
+    def cancel(self):
+        if self._done:
+            return False
+        self._cancelled = True
+        self._exc = CancelledError()
+        self._done = True
+        self._wake_waiters()
+        self._dispatch_callbacks()
+        return True
+
+    def add_done_callback(self, cb):
+        if self._done:
+            try:
+                cb(self)
+            except BaseException as e:
+                _report_future_cb_error(e)
+            return
+        self._callbacks.append(cb)
+
+    def _blocking_wait(self, timeout):
+        fn = getattr(self, '_blocking_waiter', None)
+        if fn is None:
+            raise RuntimeError('Future.wait() outside a GreenThread is not supported')
+        return bool(fn(timeout))
+
+    def wait(self, timeout=None):
+        if self._done:
+            return True
+        if timeout is not None and timeout < 0:
+            raise ValueError('timeout must be >= 0')
+        if fiber.current() is None:
+            return self._blocking_wait(timeout)
+        wq = self._ensure_wq()
+        if timeout is None:
+            while not self._done:
+                fiber._wq_wait(wq)
+            return True
+        deadline = time.monotonic() + float(timeout)
+        while not self._done:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            try:
+                fiber._wq_wait(wq, rem)
+            except TimeoutError:
+                return False
+        return True
+
+    def result(self, timeout=None):
+        if timeout is not None and timeout < 0:
+            raise ValueError('timeout must be >= 0')
+        if not self._done:
+            if not self.wait(timeout):
+                raise TimeoutError('Future.result() timed out')
+        if self._exc is not None:
+            raise self._exc
+        return self._result
+
+    def exception(self, timeout=None):
+        if timeout is not None and timeout < 0:
+            raise ValueError('timeout must be >= 0')
+        if not self._done:
+            if not self.wait(timeout):
+                raise TimeoutError('Future.exception() timed out')
+        return self._exc
+
+    def __await__(self):
+        import asyncio
+        _ensure_future_async_hooks()
+        loop = asyncio.get_event_loop()
+        af = loop.create_future()
+
+        def _cb(f):
+            if af.done():
+                return
+            e = f.exception()
+            if e is not None:
+                af.set_exception(e)
+            else:
+                af.set_result(f.result())
+
+        self.add_done_callback(_cb)
+        yield af
+        return af.result()
+
 
 def configure(**kwargs):
     seed = kwargs.pop('seed', None)

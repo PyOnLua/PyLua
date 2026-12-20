@@ -30,6 +30,12 @@ bool ExternalEventQueue::wait_for_event(uint64_t timeout_ns) {
     return !q_.empty();
 }
 
+bool ExternalEventQueue::wait_for_event_indefinite() {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [this]() { return !q_.empty(); });
+    return !q_.empty();
+}
+
 bool ExternalEventQueue::pop(FiberEvent &out) {
     std::lock_guard<std::mutex> lk(mu_);
     if (q_.empty())

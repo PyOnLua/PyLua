@@ -1,0 +1,69 @@
+# executor + asyncio：async def 中直接 await Future、gather、异常、超时、事件循环空闲唤醒。
+import asyncio
+import executor
+import executor_worker_mod as jobs
+import time
+
+ex = executor.Executor(workers=3, max_pending=16)
+
+
+async def wrap_await(f):
+    return await f
+
+
+async def main():
+    v = await ex.submit(jobs.add, 1, 2)
+    print('await-direct', v)
+
+    vals = await asyncio.gather(ex.submit(jobs.add, 3, 4), ex.submit(jobs.add, 5, 6))
+    print('await-gather', vals[0], vals[1])
+
+    try:
+        await ex.submit(jobs.fail, 'async-bad')
+        print('await-err none')
+    except executor.RemoteTaskError as e:
+        print('await-err', e.remote_type, e.remote_message)
+
+    t0 = time.monotonic()
+    r = await asyncio.gather(
+        ex.submit(jobs.sleep_add, 0.12, 1),
+        ex.submit(jobs.sleep_add, 0.12, 2),
+        ex.submit(jobs.sleep_add, 0.12, 3),
+    )
+    elapsed = time.monotonic() - t0
+    print('await-parallel', r[0], r[1], r[2], 1 if elapsed < 0.32 else 0)
+
+    v2 = await ex.submit(jobs.sleep_add, 0.01, 30)
+    await asyncio.sleep(0.01)
+    print('await-mix', v2)
+
+    f = ex.submit(jobs.sleep_add, 0.12, 42)
+    try:
+        await asyncio.wait_for(f, 0.02)
+        print('await-timeout none')
+    except TimeoutError:
+        print('await-timeout TimeoutError')
+    print('await-after-timeout', await f)
+
+    f2 = ex.submit(jobs.sleep_add, 0.08, 77)
+    t = asyncio.ensure_future(wrap_await(f2))
+    await asyncio.sleep(0.01)
+    print('cancel-task', t.cancel())
+    try:
+        await t
+        print('cancel-task none')
+    except CancelledError:
+        print('cancel-task CancelledError')
+    print('cancel-future-still', await f2)
+
+
+asyncio.run(main())
+
+with executor.Executor(workers=2) as ex2:
+    async def main2():
+        a = await ex2.submit(jobs.add, 20, 22)
+        b = await ex2.submit(jobs.make_bytes, 5)
+        return a, len(b)
+
+    res = asyncio.run(main2())
+    print('await-context2', res[0], res[1])

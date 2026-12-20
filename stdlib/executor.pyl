@@ -1,0 +1,374 @@
+# executor — Fiber/worker 任务执行器前端（轻量常驻 worker VM 线程池 + 串行化任务/结果）。
+# 语义与限制见 docs/Fiber任务执行框架设计_2026-12-20.md：
+#   workers=0：本线程执行（GreenThread 内作为本地 Fiber 协作运行，否则内联同步）。
+#   workers>0：N 个常驻 worker OS 线程（各自独立 VM）；任务函数须可导入（__module__/__qualname__），
+#              参数/结果经 serialize 传输；任务队列复用 thread_shared.Queue 槽环。
+# 结果对象统一使用 greenthread.Future（Fiber 层通用 Future）；worker 完成落完成表并投 FiberEvent(WAKE)
+# 唤醒 pump fiber / AioWake 唤醒 asyncio poll；asyncio await 桥接由 greenthread.Future 提供。
+
+import serialize
+import _fiber_executor as _ex
+
+
+class ExecutorBusy(RuntimeError):
+    pass
+
+
+class RemoteTaskError(RuntimeError):
+    def __init__(self, remote_type, remote_message, tb, task_id=0):
+        self.remote_type = str(remote_type)
+        self.remote_message = str(remote_message)
+        self.traceback = '' if tb is None else str(tb)
+        self.task_id = int(task_id)
+        msg = 'remote task failed: ' + self.remote_type + ': ' + self.remote_message
+        RuntimeError.__init__(self, msg)
+
+
+def _cur_fiber():
+    try:
+        import fiber
+        return fiber.current()
+    except BaseException:
+        return None
+
+
+def _cls_table(m):
+    t = {}
+    g = serialize.registry()
+    for k in g:
+        t[k] = g[k]
+    auto = _ex.mod_classes(m)
+    for k in auto:
+        t[k] = auto[k]
+    return t
+
+
+def _resolve_qual(m, qual):
+    cur = m
+    for part in qual.split('.'):
+        if not part:
+            raise AttributeError('empty component in ' + str(qual))
+        cur = getattr(cur, part)
+    return cur
+
+
+def _decode_remote_error(payload, task_id):
+    rtype = 'RemoteError'
+    msg = 'remote task failed'
+    tb = ''
+    try:
+        info = serialize.loads(payload)
+        rtype = info[0]
+        msg = info[1]
+        if len(info) > 2:
+            tb = info[2]
+    except BaseException as e:
+        msg = 'failed to decode remote error: ' + str(e)
+    return RemoteTaskError(rtype, msg, tb, task_id)
+
+
+def _worker_loop(exec_id):
+    while True:
+        job = _ex.next_job(exec_id)
+        if job is None:
+            break
+        task_id = job[0]
+        payload = job[1]
+        try:
+            meta = serialize.loads(payload)
+            modname = meta[0]
+            qual = meta[1]
+            args_ser = meta[2]
+            m = __import__(modname)
+            fn = _resolve_qual(m, qual)
+            args, kwargs = serialize.loads(args_ser, _cls_table(m))
+            res = _ex.call(fn, args, kwargs)
+            out = serialize.dumps(res)
+            _ex.complete(exec_id, task_id, 1, out)
+        except BaseException as e:
+            err = None
+            try:
+                tb = ''
+                try:
+                    import traceback
+                    tb = traceback.format_exc()
+                except BaseException:
+                    tb = ''
+                err = serialize.dumps((type(e).__name__, str(e), tb))
+            except BaseException:
+                try:
+                    err = serialize.dumps(('RemoteError', 'remote task failed', ''))
+                except BaseException:
+                    err = b''
+            _ex.complete(exec_id, task_id, 0, err)
+    return None
+
+
+def _exec_pump_entry(ex):
+    ex._pump_loop()
+
+
+def _exec_local_entry(fut, fn, args, kwargs):
+    try:
+        val = _ex.call(fn, args, kwargs)
+        if not fut.done():
+            fut.set_result(val)
+    except BaseException as e:
+        if not fut.done():
+            try:
+                fut.set_exception(e)
+            except BaseException:
+                pass
+
+
+class Executor:
+    def __init__(self, workers=0, max_pending=256, slot_size=65536):
+        self.workers = int(workers)
+        self.max_pending = int(max_pending)
+        self.slot_size = int(slot_size)
+        if self.workers < 0:
+            raise ValueError('workers must be >= 0')
+        if self.workers > 0:
+            if self.max_pending < 1 or self.max_pending > (1 << 20):
+                raise ValueError('max_pending must be in [1, 2^20]')
+            if self.slot_size < 16 or self.slot_size > (1 << 24):
+                raise ValueError('slot_size must be in [16, 2^24]')
+            self._exec_id = _ex.create(self.workers, self.max_pending, self.slot_size)
+            self._stopping = False
+            self._futures = {}
+            self._early = {}
+            self._pending = 0
+            self._pump_wq = 0
+            self._pump_fiber = None
+            self._pump_started = False
+            self._start_pump()
+        else:
+            self._exec_id = 0
+            self._stopping = False
+            self._futures = {}
+            self._early = {}
+            self._pending = 0
+            self._pump_wq = 0
+            self._pump_fiber = None
+            self._pump_started = False
+
+    def is_remote(self):
+        return self._exec_id != 0
+
+    def _start_pump(self):
+        try:
+            import fiber
+            import greenthread
+            greenthread.register_future_source(self, self._drain_source, self._wait_source)
+            self._pump_wq = fiber._wq_new(True)
+            self._pump_fiber = greenthread.spawn(_exec_pump_entry, self)
+        except BaseException:
+            self._pump_wq = 0
+            self._pump_fiber = None
+
+    def _drain_source(self):
+        self._collect_completed()
+
+    def _wait_source(self):
+        return self._pending > 0
+
+    def _set_pump_active(self, active):
+        if self._pump_wq:
+            try:
+                import fiber
+                if active:
+                    fiber._wq_set_active(self._pump_wq, True)
+                else:
+                    fiber._wq_set_active(self._pump_wq, False)
+            except BaseException:
+                pass
+
+    def _make_future(self, task_id):
+        import greenthread
+        fut = greenthread.Future()
+        fut._executor = self
+        fut._task_id = task_id
+        if self._exec_id != 0:
+            def _blocking(timeout):
+                return self._blocking_fetch(fut, timeout)
+            fut._blocking_waiter = _blocking
+        return fut
+
+    def _blocking_fetch(self, fut, timeout):
+        if fut.done():
+            return True
+        if self._exec_id == 0:
+            return False
+        try:
+            res = _ex.wait_result(self._exec_id, fut._task_id, timeout)
+        except TimeoutError:
+            return False
+        if not fut.done():
+            self._pending -= 1
+            self._futures.pop(fut._task_id, None)
+            self._resolve_future(fut, res[0] == 1, res[1])
+            if self._pending <= 0:
+                self._set_pump_active(False)
+        return True
+
+    def _pump_loop(self):
+        import fiber
+        cur = fiber.current()
+        if cur is None:
+            return
+        hid = fiber._event_handle(cur)
+        _ex.set_pump(self._exec_id, hid[0], hid[1])
+        self._pump_started = True
+        try:
+            while True:
+                self._collect_completed()
+                if self._stopping and self._pending <= 0:
+                    break
+                fiber._wq_wait_event(self._pump_wq)
+        finally:
+            self._pump_started = False
+            try:
+                _ex.set_pump(self._exec_id, 0, 0)
+            except BaseException:
+                pass
+            if self._stopping and self._pending <= 0:
+                self._unregister_source()
+
+    def _unregister_source(self):
+        try:
+            import greenthread
+            greenthread.unregister_future_source(self)
+        except BaseException:
+            pass
+
+    def _resolve_future(self, fut, ok, payload):
+        if fut.done():
+            return
+        if ok:
+            try:
+                val = serialize.loads(payload)
+            except BaseException as e:
+                try:
+                    fut.set_exception(e)
+                except BaseException:
+                    pass
+                return
+            try:
+                fut.set_result(val)
+            except BaseException:
+                pass
+        else:
+            err = _decode_remote_error(payload, fut._task_id)
+            try:
+                fut.set_exception(err)
+            except BaseException:
+                pass
+
+    def _collect_completed(self):
+        while True:
+            item = _ex.take_one(self._exec_id)
+            if item is None:
+                break
+            tid = item[0]
+            ok = item[1] == 1
+            payload = item[2]
+            fut = self._futures.pop(tid, None)
+            if fut is None:
+                if self._stopping:
+                    continue
+                self._early[tid] = (ok, payload)
+                continue
+            self._pending -= 1
+            self._resolve_future(fut, ok, payload)
+            if self._pending <= 0:
+                self._set_pump_active(False)
+            if self._stopping and self._pending <= 0:
+                self._unregister_source()
+                if self._pump_wq:
+                    try:
+                        import fiber
+                        fiber._wq_wake_all(self._pump_wq)
+                    except BaseException:
+                        pass
+
+    def _check_remote_fn(self, fn):
+        if not callable(fn):
+            raise TypeError('executor task target must be callable')
+        mod = getattr(fn, '__module__', None)
+        qual = getattr(fn, '__qualname__', None)
+        if not isinstance(mod, str) or not isinstance(qual, str):
+            raise TypeError('worker task requires an importable module-level function')
+        if mod == '' or qual == '' or '<locals>' in qual or '<lambda>' in qual or '<' in qual:
+            raise ValueError('worker task requires an importable module-level function (no lambda/closure); '
+                             'use workers=0 for local callables')
+        if getattr(fn, '__self__', None) is not None:
+            raise ValueError('worker task cannot be a bound method; submit a module-level function')
+        return mod, qual
+
+    def _submit_local(self, fn, args, kwargs):
+        if not callable(fn):
+            raise TypeError('executor task target must be callable')
+        fut = self._make_future(0)
+        if _cur_fiber() is not None:
+            import greenthread
+            greenthread.spawn(_exec_local_entry, fut, fn, args, kwargs)
+        else:
+            _exec_local_entry(fut, fn, args, kwargs)
+        return fut
+
+    def submit(self, fn, *args, **kwargs):
+        if self._stopping:
+            raise RuntimeError('executor is shut down')
+        if self._exec_id == 0:
+            return self._submit_local(fn, args, kwargs)
+        mod, qual = self._check_remote_fn(fn)
+        args_ser = serialize.dumps((args, kwargs))
+        payload = serialize.dumps((mod, qual, args_ser))
+        if len(payload) > self.slot_size:
+            raise ValueError('executor task payload exceeds slot_size; pass thread_shared region ids for large data')
+        self._set_pump_active(True)
+        try:
+            tid = _ex.submit(self._exec_id, payload)
+        except BaseException:
+            if self._pending <= 0:
+                self._set_pump_active(False)
+            raise
+        if tid == 0:
+            if self._pending <= 0:
+                self._set_pump_active(False)
+            raise ExecutorBusy('executor task queue is full')
+        self._pending += 1
+        fut = self._make_future(tid)
+        self._futures[tid] = fut
+        early = self._early.pop(tid, None)
+        if early is not None:
+            self._pending -= 1
+            self._resolve_future(fut, early[0], early[1])
+            if self._pending <= 0:
+                self._set_pump_active(False)
+        return fut
+
+    def shutdown(self, wait=True):
+        if self._exec_id == 0:
+            self._stopping = True
+            return
+        self._stopping = True
+        _ex.shutdown(self._exec_id, 1 if wait else 0)
+        if wait:
+            self._collect_completed()
+        if self._pending <= 0:
+            self._set_pump_active(False)
+            self._unregister_source()
+        if self._pump_wq:
+            try:
+                import fiber
+                fiber._wq_wake_all(self._pump_wq)
+            except BaseException:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.shutdown(True)
+        return False
