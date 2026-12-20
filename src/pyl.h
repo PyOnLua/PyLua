@@ -2559,6 +2559,9 @@ int pyl_aio_accept(VM &vm, int lfd);                              // → token
 void pyl_aio_close(VM &vm, int fd);
 size_t pyl_aio_pending(VM &vm);
 void pyl_aio_poll_take(VM &vm, int timeout_ms, Handle<List> out); // poll+取事件（tuple 列表）
+// Fiber I/O 桥：poll + 执行就绪回调；cb 返回非 0 消费事件、0 保留（留给 asyncio/插件）。
+typedef int (*PylAioEventFn)(void *ud, int64_t token, int status, const char *data, uint32_t len);
+size_t pyl_aio_poll_events(VM &vm, int timeout_ms, PylAioEventFn cb, void *ud);
 // 跨线程唤醒：warm=登记等待前置（owner 线程，保证唤醒通道就绪）
 void *pyl_aio_warm(VM &vm);
 void *pyl_aio_wake_handle(VM &vm); // 本 VM 的唤醒句柄；未 warm 过返回 nullptr

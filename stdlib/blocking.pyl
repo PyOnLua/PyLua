@@ -1,37 +1,114 @@
-# blocking — NATIVE_BLOCKING Worker 池的 await 适配层
+# blocking — NATIVE_BLOCKING Worker 池的 Fiber Future 适配层
+# Worker 完成经原生完成队列 + FiberEvent(WAKE) 唤醒 pump fiber，并 AioWake 唤醒 asyncio 空闲 poll；
+# 不再使用 1ms 定时轮询 _poll。
 import _blocking
 import fiber
-import asyncio
+import greenthread as gt
+
+_PENDING = {}   # task_id -> Future
+_EARLY = {}     # task_id -> (state, value)：完成先于 Future 登记时暂存
+_PUMP_WQ = 0
+_PUMP_THREAD = None
+_SOURCE_KEY = 'blocking'
 
 
-def _wake(fut):
-    if not fut.done():
-        fut.set_result(None)
+def _resolve(fut, state, value):
+    if fut.done():
+        return
+    if state == 1:
+        fut.set_result(value)
+    else:
+        fut.set_exception(RuntimeError('blocking native failed (code=%d)' % (value,)))
 
 
-def _wait_task(task_id):
-    loop = asyncio.get_event_loop()
+def _set_active(flag):
+    if _PUMP_WQ:
+        try:
+            if flag:
+                fiber._wq_set_active(_PUMP_WQ, True)
+            else:
+                fiber._wq_set_active(_PUMP_WQ, False)
+        except BaseException:
+            pass
+
+
+def _drain():
     while True:
-        st, val = _blocking._poll(task_id)
-        if st == 1:
-            return val
-        if st == 2:
-            raise RuntimeError('blocking native failed (code=%d)' % (val,))
-        fut = loop.create_future()
-        loop.call_later(0.001, _wake, fut)
-        yield fut
+        item = _blocking._take_ready()
+        if item is None:
+            break
+        tid = item[0]
+        state = item[1]
+        value = item[2]
+        fut = _PENDING.pop(tid, None)
+        if fut is None:
+            _EARLY[tid] = (state, value)
+            continue
+        _resolve(fut, state, value)
+    if not _PENDING:
+        _set_active(False)
+
+
+def _waiting():
+    return len(_PENDING) > 0
+
+
+def _pump_entry():
+    cur = fiber.current()
+    if cur is None:
+        return
+    hid = fiber._event_handle(cur)
+    _blocking._set_pump(hid[0], hid[1])
+    try:
+        while True:
+            _drain()
+            fiber._wq_wait_event(_PUMP_WQ)
+    finally:
+        try:
+            _blocking._set_pump(0, 0)
+        except BaseException:
+            pass
+
+
+def _ensure_pump():
+    global _PUMP_WQ, _PUMP_THREAD
+    if _PUMP_THREAD is None:
+        _PUMP_WQ = fiber._wq_new(True)
+        gt.register_future_source(_SOURCE_KEY, _drain, _waiting)
+        _PUMP_THREAD = gt.spawn(_pump_entry)
 
 
 def _wrap(task_id):
-    return _wait_task(task_id)
+    _ensure_pump()
+    fut = gt.Future()
+    _PENDING[task_id] = fut
+    _set_active(True)
+    early = _EARLY.pop(task_id, None)
+    if early is not None:
+        _PENDING.pop(task_id, None)
+        _resolve(fut, early[0], early[1])
+        if not _PENDING:
+            _set_active(False)
+        return fut
+    _drain()
+    if fut.done():
+        _PENDING.pop(task_id, None)
+        if not _PENDING:
+            _set_active(False)
+    return fut
 
 
 class Task:
+    """兼容旧 Task 包装：底层改为通用 Future。"""
     def __init__(self, task_id):
-        self._id = task_id
+        self._id = int(task_id)
+        self._future = _wrap(self._id)
 
     def __await__(self):
-        return _wait_task(self._id)
+        return self._future.__await__()
+
+    def future(self):
+        return self._future
 
     @property
     def id(self):

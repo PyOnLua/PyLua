@@ -5,6 +5,7 @@
 #include "../core/fiber_event.h"
 
 #include <chrono>
+#include <deque>
 #include <thread>
 #include <unordered_map>
 
@@ -28,6 +29,10 @@ struct BlockingState {
     VM *vm = nullptr;
     std::mutex mu;
     std::unordered_map<uint64_t, BlockingEntry> tasks;
+    std::deque<uint64_t> ready; // 已完成 task_id（_take_ready 顺序消费）
+    uint64_t pump_id = 0;
+    uint32_t pump_gen = 0;
+    void *wake = nullptr; // origin VM AioWake 引用（asyncio 空闲 poll 唤醒）
     uint64_t next_id = 1;
     FiberWorkerPool pool{4, 1024};
     bool started = false;
@@ -39,6 +44,11 @@ static BlockingState *blocking_state(VM &vm) {
         st->vm = &vm;
         if (vm.fiber_limits.max_native_queue)
             st->pool.set_max_queue(vm.fiber_limits.max_native_queue);
+        void *w = pyl_aio_warm(vm);
+        if (w) {
+            pyl_aio_wake_ref(w);
+            st->wake = w;
+        }
         vm.blocking_rt = st;
     }
     return (BlockingState *)vm.blocking_rt;
@@ -64,8 +74,9 @@ static void blocking_job_run(void *arg, void **result, int *errp) {
 static void blocking_job_done(uint64_t task_id, bool ok, void *result, int error, void *ud) {
     BlockingState *st = (BlockingState *)ud;
     uint64_t out = (uint64_t)(uintptr_t)result;
-    uint64_t tid = 0;
-    uint32_t tgen = 0;
+    uint64_t pid = 0;
+    uint32_t pgen = 0;
+    void *wake = nullptr;
     {
         std::lock_guard<std::mutex> lk(st->mu);
         auto it = st->tasks.find(task_id);
@@ -74,13 +85,16 @@ static void blocking_job_done(uint64_t task_id, bool ok, void *result, int error
         it->second.state = ok ? 1 : 2;
         it->second.result = out;
         it->second.error = ok ? 0 : (error ? error : 1);
-        tid = it->second.target_id;
-        tgen = it->second.target_gen;
+        st->ready.push_back(task_id);
+        pid = st->pump_id;
+        pgen = st->pump_gen;
+        wake = st->wake;
+        // 无 pump 时仍保留原 target 字段用于旧事件路径（脚本侧不再依赖）
     }
-    if (st->vm && tid)
-        pyl_event_post_raw(*st->vm, tid, tgen, ok ? (uint8_t)FiberEventType::TASK_COMPLETED
-                                                        : (uint8_t)FiberEventType::TASK_FAILED,
-                           out, task_id, 0);
+    if (st->vm && pid)
+        pyl_event_post_raw(*st->vm, pid, pgen, (uint8_t)FiberEventType::WAKE, 0, 0, 0);
+    if (wake)
+        pyl_aio_wake(wake);
 }
 
 Native *pyl_reg_blocking_native(VM &vm, Handle<Dict> target, const char *name, BlockingNativeFn fn,
@@ -200,6 +214,11 @@ void pyl_blocking_destroy(VM &vm) {
     {
         std::lock_guard<std::mutex> lk(st->mu);
         st->tasks.clear();
+        st->ready.clear();
+    }
+    if (st->wake) {
+        pyl_aio_wake_unref(st->wake);
+        st->wake = nullptr;
     }
     delete st;
 }
@@ -238,11 +257,61 @@ static Value bl_poll(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     return v_ptrv(pyl_new_tuple(vm, vals, 2));
 }
 
+static Value bl_take_ready(VM &vm, uint32_t, int, Handle<Dict>) {
+    if (!vm.blocking_rt)
+        return VAL_NONE;
+    BlockingState *st = (BlockingState *)vm.blocking_rt;
+    uint64_t tid = 0;
+    int state = 0;
+    uint64_t out = 0;
+    int err = 0;
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        for (;;) {
+            if (st->ready.empty())
+                return VAL_NONE;
+            tid = st->ready.front();
+            st->ready.pop_front();
+            auto it = st->tasks.find(tid);
+            if (it == st->tasks.end())
+                continue; // 已被 _poll 消费
+            if (it->second.state == 0)
+                continue;
+            state = it->second.state;
+            out = it->second.result;
+            err = it->second.error;
+            st->tasks.erase(it);
+            break;
+        }
+    }
+    Value vals[3];
+    vals[0] = pyl_int(vm, (int64_t)tid);
+    vals[1] = pyl_int(vm, state);
+    vals[2] = state == 1 ? (Value)out : pyl_int(vm, err);
+    return v_ptrv(pyl_new_tuple(vm, vals, 3));
+}
+
+static Value bl_set_pump(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 2)
+        pyl_error(vm, EXC_TYPE, "_blocking._set_pump(fiber_id, generation)");
+    uint64_t fid = v_is_int(vm.co->vs.slots[args_base]) ? (uint64_t)v_int(vm.co->vs.slots[args_base]) : 0;
+    uint64_t gen = v_is_int(vm.co->vs.slots[args_base + 1]) ? (uint64_t)v_int(vm.co->vs.slots[args_base + 1]) : 0;
+    if (vm.blocking_rt) {
+        BlockingState *st = (BlockingState *)vm.blocking_rt;
+        std::lock_guard<std::mutex> lk(st->mu);
+        st->pump_id = fid;
+        st->pump_gen = (uint32_t)gen;
+    }
+    return VAL_NONE;
+}
+
 void rt_register_blocking(VM &vm) {
     Module *m = stdlib_new_module(vm, "_blocking");
     pyl_reg_blocking_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "run_delay", block_delay_fn,
                             NF_BLOCKING);
     stdlib_mod_fn(vm, m, "_poll", bl_poll);
+    stdlib_mod_fn(vm, m, "_take_ready", bl_take_ready);
+    stdlib_mod_fn(vm, m, "_set_pump", bl_set_pump);
 }
 
 } // namespace pyl

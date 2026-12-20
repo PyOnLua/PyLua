@@ -1,0 +1,8 @@
+chan-future send True recv x
+chan-rend-send-pending False
+chan-rend True a True True
+chan-close-recv EOFError
+chan-close-send ChannelClosedError
+waitset 1 b 22 1 a 11 True
+delay None True True
+thread-future 7 tf

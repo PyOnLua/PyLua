@@ -1,0 +1,121 @@
+# 统一等待源：greenthread.WaitSet / wait_any_future / delay / Channel Future / GreenThread.future
+import greenthread as gt
+
+# buffered Channel + Future API
+ch = gt.Channel(1)
+res = []
+
+
+def ch_sender():
+    gt.sleep(0.01)
+    res.append(('send', ch.send('x')))
+
+
+def ch_receiver(f):
+    res.append(('recv', f.result(1.0)))
+
+
+def channel_main():
+    f = ch.recv_future()
+    t1 = gt.spawn(ch_sender)
+    t2 = gt.spawn(ch_receiver, f)
+    gt.join(t1)
+    gt.join(t2)
+
+
+gt.run_until_complete(channel_main)
+print('chan-future', res[0][0], res[0][1], res[1][0], res[1][1])
+
+# rendezvous send_future / recv_future
+ch0 = gt.Channel(0)
+sf = ch0.send_future('a')
+print('chan-rend-send-pending', sf.done())
+rf = ch0.recv_future()
+print('chan-rend', rf.done(), rf.result(), sf.done(), sf.result())
+
+# 关闭/异常返回
+ch2 = gt.Channel(1)
+r2 = ch2.recv_future()
+ch2.close()
+try:
+    r2.result()
+    print('chan-close-recv none')
+except EOFError:
+    print('chan-close-recv EOFError')
+s2 = ch2.send_future(1)
+try:
+    s2.result()
+    print('chan-close-send none')
+except gt.ChannelClosedError:
+    print('chan-close-send ChannelClosedError')
+
+# WaitSet 多源等待与超时
+ws_events = []
+
+
+def ws_main():
+    f1 = gt.Future()
+    f2 = gt.Future()
+    ws = gt.WaitSet()
+    ws.add(f1, 'a')
+    ws.add_future(f2, 'b')
+
+    def resolver():
+        gt.sleep(0.01)
+        f2.set_result(22)
+
+    t = gt.spawn(resolver)
+    got = ws.wait(1.0)
+    ws_events.append((len(got), got[0][0], got[0][1].result()))
+    ws.discard(f2)
+    f1.set_result(11)
+    got2 = ws.wait(0.1)
+    ws_events.append((len(got2), got2[0][0], got2[0][1].result()))
+    gt.join(t)
+    f3 = gt.Future()
+    ws_events.append(gt.wait_any_future(f3, timeout=0.01) is None)
+
+
+gt.run_until_complete(ws_main)
+print('waitset', ws_events[0][0], ws_events[0][1], ws_events[0][2],
+      ws_events[1][0], ws_events[1][1], ws_events[1][2], ws_events[2])
+
+# delay/sleep_future
+delay_res = []
+
+
+def delay_main():
+    t0 = gt._SWITCH_INTERVAL
+    f = gt.delay(0.02)
+    delay_res.append(f.result(1.0))
+    fc = gt.delay(1.0)
+    delay_res.append(fc.cancel())
+    delay_res.append(fc.cancelled())
+
+
+gt.run_until_complete(delay_main)
+print('delay', delay_res[0], delay_res[1], delay_res[2])
+
+# GreenThread.future()
+def thread_ok():
+    return 7
+
+
+def thread_err():
+    raise ValueError('tf')
+
+
+def th_main():
+    t1 = gt.spawn(thread_ok)
+    t2 = gt.spawn(thread_err)
+    t2._supervised = True
+    r1 = t1.future().result(1.0)
+    try:
+        t2.future().result(1.0)
+        r2 = 'none'
+    except ValueError as e:
+        r2 = str(e)
+    print('thread-future', r1, r2)
+
+
+gt.run_until_complete(th_main)

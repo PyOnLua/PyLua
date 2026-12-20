@@ -1561,6 +1561,48 @@ void pyl_aio_poll_take(VM &vm, int timeout_ms, Handle<List> hout) {
     }
 }
 
+size_t pyl_aio_poll_events(VM &vm, int timeout_ms, PylAioEventFn cb, void *ud) {
+    if (!cb)
+        return 0;
+    AioState &st = *aio_get(vm);
+    aio_poll(st, timeout_ms);
+    // 先执行插件就绪回调（aio_watch_cb）；再按消费/保留协议分发事件。
+    while (!st.fires.empty()) {
+        WatchFire f = st.fires.front();
+        st.fires.pop_front();
+        RootScope scope(vm);
+        bool has_own = f.owner_obj != nullptr;
+        RootScope::Slot sown{0};
+        if (has_own)
+            sown = scope.slot(v_ptrv(f.owner_obj));
+        RootScope::Slot stok = scope.slot(pyl_int(vm, f.token));
+        PluginObj *own = nullptr;
+        if (has_own) {
+            Value ov = scope.get(sown);
+            if (v_is_ptr(ov) && v_ptr(ov))
+                own = (PluginObj *)v_ptr(ov);
+        }
+        invoke_ext_cb(vm, f.fn, f.user, scope.get(stok), own);
+    }
+    if (st.events.empty())
+        return 0;
+    std::deque<AioEvent> kept;
+    size_t consumed = 0;
+    while (!st.events.empty()) {
+        AioEvent e = std::move(st.events.front());
+        st.events.pop_front();
+        if (cb(ud, e.token, e.status, e.payload.data(), (uint32_t)e.payload.size()))
+            consumed++;
+        else
+            kept.push_back(std::move(e));
+    }
+    while (!kept.empty()) {
+        st.events.push_front(std::move(kept.back()));
+        kept.pop_back();
+    }
+    return consumed;
+}
+
 // 登记跨线程等待前调用（owner 线程）：确保底座与唤醒通道就绪——此后任意线程的 pyl_aio_wake
 // 必有有效投递目标（消息不丢失的前置）。
 void *pyl_aio_warm(VM &vm) {

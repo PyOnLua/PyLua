@@ -156,6 +156,13 @@ class Future:
             return
         self._callbacks.append(cb)
 
+    def remove_done_callback(self, cb):
+        try:
+            self._callbacks.remove(cb)
+            return True
+        except ValueError:
+            return False
+
     def _blocking_wait(self, timeout):
         fn = getattr(self, '_blocking_waiter', None)
         if fn is None:
@@ -223,6 +230,114 @@ class Future:
         return af.result()
 
 
+# ---- 通用等待集合（WaitSet：统一 Future / 跨线程完成源 / Timer / Channel Future）----
+def _as_wait_future(source):
+    if isinstance(source, Future):
+        return source
+    if hasattr(source, 'future'):
+        f = source.future()
+        if isinstance(f, Future):
+            return f
+    raise TypeError('WaitSet.add() expects Future or object with future()')
+
+
+class WaitSet:
+    """单线程协作式多源等待：add(Future[, tag])；wait 返回 [(tag, Future), ...]，超时返回 []。"""
+    def __init__(self):
+        self._entries = []
+        self._wq = fiber._wq_new()
+
+    def _on_done(self, fut):
+        try:
+            fiber._wq_wake_all(self._wq)
+        except BaseException:
+            pass
+
+    def add(self, source, tag=None):
+        fut = _as_wait_future(source)
+        cb = self._on_done
+        entry = [source, fut, tag, cb]
+        self._entries.append(entry)
+        fut.add_done_callback(cb)
+        return self
+
+    def add_future(self, fut, tag=None):
+        return self.add(fut, tag)
+
+    def discard(self, source):
+        kept = []
+        removed = 0
+        for e in self._entries:
+            if e[0] is source or e[1] is source:
+                if not e[1].done():
+                    e[1].remove_done_callback(e[3])
+                removed = removed + 1
+            else:
+                kept.append(e)
+        self._entries = kept
+        return removed
+
+    def clear(self):
+        for e in self._entries:
+            if not e[1].done():
+                e[1].remove_done_callback(e[3])
+        self._entries = []
+
+    def _collect(self):
+        out = []
+        for e in self._entries:
+            if e[1].done():
+                out.append((e[2], e[1]))
+        return out
+
+    def wait(self, timeout=None):
+        if timeout is not None and timeout < 0:
+            raise ValueError('timeout must be >= 0')
+        done = self._collect()
+        if done:
+            return done
+        if fiber.current() is None:
+            if timeout == 0:
+                return []
+            raise RuntimeError('WaitSet.wait() outside a GreenThread is not supported')
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
+        while True:
+            done = self._collect()
+            if done:
+                return done
+            if deadline is None:
+                fiber._wq_wait(self._wq)
+            else:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return self._collect()
+                try:
+                    fiber._wq_wait(self._wq, rem)
+                except TimeoutError:
+                    return self._collect()
+
+    def wait_one(self, timeout=None):
+        got = self.wait(timeout)
+        if not got:
+            return None
+        return got[0]
+
+
+def wait_any_future(*futures, timeout=None):
+    """等待任一 Future 完成，返回已完成 Future；超时返回 None。"""
+    if len(futures) == 1 and isinstance(futures[0], (list, tuple)):
+        futures = tuple(futures[0])
+    if not futures:
+        return None
+    ws = WaitSet()
+    for f in futures:
+        ws.add(f)
+    got = ws.wait_one(timeout)
+    if got is None:
+        return None
+    return got[1]
+
+
 def configure(**kwargs):
     seed = kwargs.pop('seed', None)
     deterministic = kwargs.pop('deterministic', None)
@@ -258,6 +373,16 @@ def get_aging():
 
 def limits():
     return dict(_LIMITS)
+
+
+def _thread_future_entry(thread, fut):
+    try:
+        v = join(thread)
+        if not fut.done():
+            fut.set_result(v)
+    except BaseException as e:
+        if not fut.done():
+            fut.set_exception(e)
 
 
 class GreenThread:
@@ -338,6 +463,18 @@ class GreenThread:
     def error(self):
         self._sync()
         return self._error
+
+    def future(self):
+        """返回在完成时解析的 Future（可用于 WaitSet/统一等待）。"""
+        f = Future()
+        if self._sync():
+            if self._error is not None:
+                f.set_exception(self._error)
+            else:
+                f.set_result(self._result)
+            return f
+        spawn(_thread_future_entry, self, f)
+        return f
 
 
 def spawn(fn, *args, **kwargs):
@@ -472,6 +609,51 @@ class Timer:
         if self._id:
             fiber._sched_timer_cancel(self._id)
             self._id = 0
+
+
+def delay(seconds):
+    """返回在 delay 秒后完成的 Future（TimerService 驱动；可取消）。"""
+    seconds = float(seconds)
+    if seconds < 0:
+        raise ValueError('delay must be >= 0')
+    fut = Future()
+    if seconds == 0:
+        fut.set_result(None)
+        return fut
+
+    def _done():
+        if not fut.done():
+            fut.set_result(None)
+
+    timer = Timer(seconds, _done)
+
+    def _on_done(ff):
+        try:
+            timer.cancel()
+        except BaseException:
+            pass
+
+    fut.add_done_callback(_on_done)
+    timer.start()
+    return fut
+
+
+sleep_future = delay
+
+
+def wait_fd(fd, mask=1, timeout=None):
+    """Fiber 协作式等待 fd 就绪（mask: 1=可读 2=可写 3=任一）；返回就绪方向位（1/2），超时抛 TimeoutError。"""
+    return fiber._io_wait(int(fd), int(mask), timeout)
+
+
+def wait_readable(fd, timeout=None):
+    wait_fd(fd, 1, timeout)
+    return True
+
+
+def wait_writable(fd, timeout=None):
+    wait_fd(fd, 2, timeout)
+    return True
 
 
 def wait_capacity():
@@ -970,15 +1152,13 @@ class ChannelClosedError(RuntimeError):
 
 
 class Channel:
-    """最小可用 Channel：FIFO/容量/关闭；maxsize=0 为会合式无缓冲；WaitQueue 驱动等待。"""
+    """Fiber Channel：FIFO/容量/关闭；maxsize=0 为会合式无缓冲；同步阻塞 + Future 接口。"""
     def __init__(self, maxsize=0):
         self.maxsize = int(maxsize)
         self._buf = []
-        self._sendq = []
+        self._sendq = []  # [item, Future]
+        self._recvq = []  # Future
         self._closed = False
-        self._wq_data = fiber._wq_new()
-        self._wq_space = fiber._wq_new()
-        self._wq_ack = fiber._wq_new()
 
     @property
     def closed(self):
@@ -987,81 +1167,148 @@ class Channel:
     def qsize(self):
         return len(self._buf)
 
+    def _has_send_waiters(self):
+        for ent in self._sendq:
+            if not ent[1].done():
+                return True
+        return False
+
     def empty(self):
-        return len(self._buf) == 0 and len(self._sendq) == 0
+        return len(self._buf) == 0 and not self._has_send_waiters()
 
     def full(self):
         return self.maxsize > 0 and len(self._buf) >= self.maxsize
 
+    def _done_future(self, value):
+        f = Future()
+        f.set_result(value)
+        return f
+
+    def _failed_future(self, exc):
+        f = Future()
+        f.set_exception(exc)
+        return f
+
+    def _take_recv(self):
+        while self._recvq:
+            f = self._recvq.pop(0)
+            if not f.done():
+                return f
+        return None
+
+    def _take_send(self):
+        while self._sendq:
+            ent = self._sendq.pop(0)
+            if not ent[1].done():
+                return ent[0], ent[1]
+        return None, None
+
+    def _fill_buf(self):
+        if self.maxsize <= 0:
+            return
+        while len(self._buf) < self.maxsize:
+            item, sf = self._take_send()
+            if sf is None:
+                return
+            self._buf.append(item)
+            if not sf.done():
+                try:
+                    sf.set_result(True)
+                except BaseException:
+                    pass
+
     def close(self):
+        if self._closed:
+            return
         self._closed = True
-        fiber._wq_wake_all(self._wq_data)
-        fiber._wq_wake_all(self._wq_space)
-        fiber._wq_wake_all(self._wq_ack)
+        while self._recvq:
+            f = self._recvq.pop(0)
+            if not f.done():
+                try:
+                    f.set_exception(EOFError('channel closed'))
+                except BaseException:
+                    pass
+        while self._sendq:
+            ent = self._sendq.pop(0)
+            f = ent[1]
+            if not f.done():
+                try:
+                    f.set_exception(ChannelClosedError('channel closed'))
+                except BaseException:
+                    pass
+
+    def send_future(self, item):
+        if self._closed:
+            return self._failed_future(ChannelClosedError('channel closed'))
+        rf = self._take_recv()
+        if rf is not None:
+            try:
+                rf.set_result(item)
+            except BaseException:
+                pass
+            return self._done_future(True)
+        if self.maxsize > 0 and len(self._buf) < self.maxsize:
+            self._buf.append(item)
+            return self._done_future(True)
+        f = Future()
+        self._sendq.append([item, f])
+        return f
+
+    def recv_future(self):
+        if self._buf:
+            v = self._buf.pop(0)
+            self._fill_buf()
+            return self._done_future(v)
+        if self.maxsize == 0:
+            item, sf = self._take_send()
+            if sf is not None:
+                try:
+                    sf.set_result(True)
+                except BaseException:
+                    pass
+                return self._done_future(item)
+        if self._closed:
+            return self._failed_future(EOFError('channel closed'))
+        f = Future()
+        self._recvq.append(f)
+        return f
 
     def send(self, item):
-        if self._closed:
-            raise ChannelClosedError('channel closed')
-        if self.maxsize == 0:
-            slot = [item, False]
-            self._sendq.append(slot)
-            try:
-                fiber._wq_wake(self._wq_data, 1)
-                while not slot[1]:
-                    if self._closed:
-                        raise ChannelClosedError('channel closed')
-                    fiber._wq_wait(self._wq_ack)
-            except BaseException:
-                if not slot[1] and slot in self._sendq:
-                    self._sendq.remove(slot)
-                    if not self._closed:
-                        fiber._wq_wake(self._wq_data, 1)
-                raise
-            return True
-        while not self._closed and len(self._buf) >= self.maxsize:
-            fiber._wq_wait(self._wq_space)
-        if self._closed:
-            raise ChannelClosedError('channel closed')
-        self._buf.append(item)
-        fiber._wq_wake(self._wq_data, 1)
-        return True
+        return self.send_future(item).result()
 
     def recv(self):
-        while True:
-            if self._buf:
-                v = self._buf.pop(0)
-                fiber._wq_wake(self._wq_space, 1)
-                return v
-            if self._sendq:
-                slot = self._sendq.pop(0)
-                slot[1] = True
-                fiber._wq_wake(self._wq_ack, 1)
-                return slot[0]
-            if self._closed:
-                raise EOFError('channel closed')
-            fiber._wq_wait(self._wq_data)
+        return self.recv_future().result()
 
     def send_nowait(self, item):
         if self._closed:
             raise ChannelClosedError('channel closed')
         if self.maxsize == 0:
             return False
+        rf = self._take_recv()
+        if rf is not None:
+            try:
+                rf.set_result(item)
+            except BaseException:
+                pass
+            return True
         if len(self._buf) >= self.maxsize:
             return False
         self._buf.append(item)
-        fiber._wq_wake(self._wq_data, 1)
         return True
 
     def recv_nowait(self):
         if self._buf:
             v = self._buf.pop(0)
-            fiber._wq_wake(self._wq_space, 1)
+            self._fill_buf()
             return v
-        if self._sendq:
-            slot = self._sendq.pop(0)
-            slot[1] = True
-            fiber._wq_wake(self._wq_ack, 1)
-            return slot[0]
+        if self.maxsize == 0:
+            item, sf = self._take_send()
+            if sf is not None:
+                try:
+                    sf.set_result(True)
+                except BaseException:
+                    pass
+                return item
         if self._closed:
             raise EOFError('channel closed')
         return None

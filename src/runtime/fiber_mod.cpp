@@ -237,6 +237,9 @@ struct GreenWait {
     uint64_t deadline_ns = 0;
     uint64_t timer_id = 0;
     uint64_t queue_id = 0; // mode=5：原生 WaitQueue id
+    uint64_t io_token = 0; // mode=7：aio 就绪登记 token
+    int io_fd = 0;
+    uint32_t io_mask = 0;
     WaitNode node;       // 等待注册节点（token/单次完成协议）
     FiberWaitState state; // WaitState 可观测协议（type/token/pending/completed/result）
 };
@@ -265,6 +268,7 @@ struct GreenRt {
     std::vector<GreenTimer> timers_callbacks;
     std::unordered_map<uint64_t, GreenWaitQueue> wait_queues;
     uint64_t next_queue_id = 1;
+    uint64_t next_io_token = 0x4000000000000000ull; // Fiber IO 专属高命名空间
     TimerService timers;
     bool running = false;
     uint64_t next_token = 1;
@@ -309,6 +313,36 @@ static bool green_has_non_external_wait(GreenRt *rt) {
             return true;
     }
     return false;
+}
+
+static bool green_has_io_wait(GreenRt *rt) {
+    for (auto &w : rt->waits)
+        if (w.mode == 7)
+            return true;
+    return false;
+}
+
+struct IoPollEvent {
+    uint64_t token = 0;
+    int status = 0;
+};
+
+struct IoPollCtx {
+    std::vector<IoPollEvent> events;
+};
+
+static int green_io_event_cb(void *ud, int64_t token, int status, const char *data, uint32_t len) {
+    (void)data;
+    (void)len;
+    IoPollCtx *ctx = (IoPollCtx *)ud;
+    uint64_t t = (uint64_t)token;
+    if ((t & 0xC000000000000000ull) != 0x4000000000000000ull)
+        return 0; // asyncio/插件事件：保留
+    IoPollEvent e;
+    e.token = t;
+    e.status = status;
+    ctx->events.push_back(e);
+    return 1;
 }
 
 static uint64_t green_now_ns() {
@@ -661,6 +695,10 @@ static void green_drop_wait(VM &vm, GreenRt *rt, size_t i) {
             }
         }
     }
+    if (w.mode == 7 && w.io_token) {
+        pyl_aio_unwatch(vm, nullptr, w.io_fd, w.io_mask, (int64_t)w.io_token);
+        w.io_token = 0;
+    }
     rt->waits[i] = rt->waits.back();
     rt->waits.pop_back();
     (void)vm;
@@ -807,7 +845,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                 bool can = false;
                 Value wake = VAL_NONE;
                 uint8_t kind = 0;
-                if (w.mode == 3 || w.mode == 5) {
+                if (w.mode == 3 || w.mode == 5 || w.mode == 7) {
                     ++i;
                     continue;
                 } else if (w.mode == 2) { // wait_all
@@ -892,6 +930,42 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                     break;
                 uint64_t next_deadline = 0;
                 bool has_timer = rt->timers.next_deadline(next_deadline);
+                if (green_has_io_wait(rt)) {
+                    // Fiber I/O 就绪等待：调度器直接驱动 aio poll（只消费 Fiber 专属 token 事件）
+                    int timeout_ms = -1;
+                    if (has_timer) {
+                        uint64_t now2 = green_now_ns();
+                        uint64_t wait_ns = next_deadline > now2 ? next_deadline - now2 : 0;
+                        if (wait_ns == 0)
+                            continue;
+                        uint64_t ms = (wait_ns + 999999ull) / 1000000ull;
+                        if (ms > 0x7FFFFFFFull)
+                            ms = 0x7FFFFFFFull;
+                        timeout_ms = (int)ms;
+                    }
+                    if (green_has_active_external_wait(rt) && (timeout_ms < 0 || timeout_ms > 10))
+                        timeout_ms = 10; // 同时有跨线程外部等待：分片回看 ExternalEventQueue
+                    IoPollCtx ctx;
+                    pyl_aio_poll_events(vm, timeout_ms, green_io_event_cb, &ctx);
+                    for (auto &ev : ctx.events) {
+                        for (size_t i = 0; i < rt->waits.size(); ++i) {
+                            GreenWait &w = rt->waits[i];
+                            if (w.mode != 7 || w.io_token != ev.token)
+                                continue;
+                            if (ev.status == 3 || ev.status == 4) {
+                                Value v = pyl_int(vm, ev.status == 3 ? 1 : 2);
+                                green_wake_waiter(vm, w, v, 0);
+                            } else {
+                                Value err = pyl_make_exc(vm, EXC_IO, "fiber io wait error");
+                                Root<Value> re(vm, err);
+                                green_wake_waiter(vm, w, re.get(), 1, WaitCompleteKind::FAILED);
+                            }
+                            green_drop_wait(vm, rt, i);
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 if (!has_timer) {
                     if (rt->waits.empty()) {
                         rt->timers_callbacks.clear();
@@ -1213,6 +1287,71 @@ static Value nf_sched_sleep(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     w.state.pending_count = 1;
     w.state.completed_count = 0;
     w.state.result_kind = WaitCompleteKind::NONE;
+    cur->green_wait_token = w.token;
+    rt->wait_count++;
+    rt->waits.push_back(std::move(w));
+    cur->green_state = 3;
+    Value r = green_suspend_current(vm, cur);
+    cur->green_wait_token = 0;
+    return r;
+}
+
+// Fiber I/O 就绪等待：注册 aio ReadyWatch（Fiber 专属 token 命名空间），挂起当前 Fiber；
+// 调度器空闲时 poll aio 并通过 GreenWait mode=7 唤醒；超时走 TimerService。
+static Value nf_io_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "_io_wait(fd[, mask[, timeout]])");
+    Coroutine *cur = vm.co;
+    if (!cur || cur == &vm.main_co || !cur->green_mode || !cur->prev)
+        pyl_error(vm, EXC_RUNTIME, "_io_wait outside GreenThread");
+    int64_t fd = 0;
+    int64_t mask = 1;
+    if (!v_as_int64(vm, vm.co->vs.slots[args_base], &fd) || fd < 0 || fd > 0x7FFFFFFF)
+        pyl_error(vm, EXC_VALUE, "_io_wait: invalid fd");
+    if (nargs >= 2) {
+        if (!v_as_int64(vm, vm.co->vs.slots[args_base + 1], &mask))
+            pyl_error(vm, EXC_TYPE, "_io_wait: mask must be int");
+        if (mask < 1 || mask > 3)
+            pyl_error(vm, EXC_VALUE, "_io_wait: mask must be 1, 2 or 3");
+    }
+    bool has_timeout = false;
+    double timeout_s = 0.0;
+    if (nargs >= 3) {
+        Value tv = vm.co->vs.slots[args_base + 2];
+        if (tv != VAL_NONE) {
+            if (!v_as_double_chk(vm, tv, &timeout_s))
+                pyl_error(vm, EXC_TYPE, "_io_wait: timeout must be a number or None");
+            if (timeout_s < 0.0 || timeout_s != timeout_s)
+                pyl_error(vm, EXC_VALUE, "_io_wait: timeout must be >= 0");
+            has_timeout = true;
+        }
+    }
+    GreenRt *rt = green_rt(vm);
+    uint64_t io_tok = rt->next_io_token++;
+    if (pyl_aio_watch(vm, nullptr, (int)fd, (uint32_t)mask, (int64_t)io_tok, 0) != 0)
+        pyl_error(vm, EXC_IO, "cannot watch fd for fiber I/O");
+    GreenWait w;
+    w.waiter = cur;
+    w.mode = 7;
+    w.io_token = io_tok;
+    w.io_fd = (int)fd;
+    w.io_mask = (uint32_t)mask;
+    w.token = rt->next_token++;
+    w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
+    w.node.token = w.token;
+    w.node.status = WaitStatus::PENDING;
+    w.state.type = FiberWaitType::WAIT_IO;
+    w.state.token = w.token;
+    w.state.pending_count = 1;
+    w.state.completed_count = 0;
+    w.state.result_kind = WaitCompleteKind::NONE;
+    if (has_timeout) {
+        uint64_t ns = timeout_s <= 0.0 ? 1ull : (uint64_t)(timeout_s * 1e9);
+        if (ns == 0)
+            ns = 1;
+        w.deadline_ns = green_now_ns() + ns;
+        w.timer_id = rt->timers.add(ns);
+    }
     cur->green_wait_token = w.token;
     rt->wait_count++;
     rt->waits.push_back(std::move(w));
@@ -2144,6 +2283,7 @@ void rt_register_fiber(VM &vm) {
     stdlib_mod_fn(vm, m, "_wq_wake", nf_wq_wake);
     stdlib_mod_fn(vm, m, "_wq_wake_all", nf_wq_wake_all);
     stdlib_mod_fn(vm, m, "_wq_waiting", nf_wq_waiting);
+    stdlib_mod_fn(vm, m, "_io_wait", nf_io_wait);
     stdlib_mod_fn(vm, m, "_sched_timer_add", nf_sched_timer_add);
     stdlib_mod_fn(vm, m, "_sched_timer_cancel", nf_sched_timer_cancel);
     stdlib_mod_fn(vm, m, "_sched_set_aging", nf_sched_set_aging);

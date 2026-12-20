@@ -1,0 +1,46 @@
+# Fiber I/O 与阻塞 Worker 桥接：Fiber 内外 await/Future/WaitSet、socket 就绪等待、超时。
+import greenthread as gt
+import blocking
+import socket
+import time
+
+# _blocking Worker 完成经 FiberEvent(WAKE) 唤醒 pump fiber，不再轮询
+def blocking_main():
+    f = blocking.run_delay(20, 42)
+    print('blocking-fiber', f.result(1.0))
+    f1 = blocking.run_delay(20, 1)
+    f2 = blocking.run_delay(20, 2)
+    got = gt.wait_any_future(f1, f2, timeout=1.0)
+    print('blocking-any', got is f1 or got is f2)
+    print('blocking-both', f1.result(1.0) + f2.result(1.0))
+
+
+gt.run_until_complete(blocking_main)
+
+a, b = socket.socketpair()
+a.setblocking(False)
+b.setblocking(False)
+
+
+def io_main():
+    try:
+        gt.wait_readable(a.fileno(), 0.02)
+        print('io-timeout none')
+    except TimeoutError:
+        print('io-timeout TimeoutError')
+    print('io-writable', gt.wait_writable(a.fileno(), 1.0))
+    print('io-mask', gt.wait_fd(a.fileno(), 3, 1.0) in (1, 2))
+
+    def sender():
+        gt.sleep(0.02)
+        b.sendall(b'hi')
+
+    t = gt.spawn(sender)
+    print('io-readable', gt.wait_readable(a.fileno(), 1.0))
+    print('io-recv', a.recv(16))
+    gt.join(t)
+
+
+gt.run_until_complete(io_main)
+a.close()
+b.close()

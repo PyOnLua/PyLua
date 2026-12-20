@@ -1,0 +1,8 @@
+blocking-fiber 42
+blocking-any True
+blocking-both 3
+io-timeout TimeoutError
+io-writable True
+io-mask True
+io-readable True
+io-recv b'hi'
