@@ -586,6 +586,7 @@ static void gen_close_guarded(VM &vm, void *ud) {
     bool errored;
     pyl_resume(vm, co, VAL_NONE, &errored);
     if (errored || co->status == CO_SUSPENDED) {
+        pyl_fiber_count_release(vm, co);
         stack_shrink_top(co, 0);
         co->status = CO_DEAD;
         co->yield_value = VAL_NONE;
@@ -599,6 +600,7 @@ void pyl_gen_close_for_gc(VM &vm, Coroutine *co) {
     GenCloseArgs a{co};
     Value inner = VAL_NONE;
     if (pyl_pcall_native(vm, gen_close_guarded, &a, &inner) != 0) {
+        pyl_fiber_count_release(vm, co);
         stack_shrink_top(co, 0);
         co->pending_exc = VAL_NONE;
         co->status = CO_DEAD;
@@ -630,6 +632,7 @@ static Value m_gen_close(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         if (co->status == CO_SUSPENDED)
             pyl_error(vm, EXC_RUNTIME, "generator ignored GeneratorExit");
     } else if (co->status == CO_NEW) {
+        pyl_fiber_count_release(vm, co);
         stack_shrink_top(co, 0);
         co->status = CO_DEAD;
         co->roots_n = 0;

@@ -178,6 +178,8 @@ static void stack_poison_old(VM &vm, Value *old, uint32_t oldsz) {
 void stack_grow_slow(VM &vm, Coroutine *co, uint32_t need) {
     if (need <= co->vs.size)
         return;
+    if (vm.fiber_limits.max_value_stack && need > vm.fiber_limits.max_value_stack)
+        pyl_error(vm, EXC_MEMORY, "fiber value stack limit exceeded (%u)", vm.fiber_limits.max_value_stack);
     if (need > PYL_MAX_STACK)
         pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded (stack overflow)");
     uint32_t nsz = co->vs.size;
@@ -300,6 +302,8 @@ void close_upvals_from(VM &vm, Value *from) {
 
 // ---- 协程 / 生成器 ----
 Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
+    if (vm.fiber_limits.max_fibers && vm.fiber_live_count >= vm.fiber_limits.max_fibers)
+        pyl_error(vm, EXC_RUNTIME, "max_fibers limit exceeded (%u)", vm.fiber_limits.max_fibers);
     Coroutine *co = (Coroutine *)gc_alloc_tmp(vm, T_COROUTINE, sizeof(Coroutine));
     // 半建窗防御：gc_alloc 已清零——下方初栈分配失败即异常抛出，对象已在 GC 链上而 base_ci 链指针/值字段全是垃圾
     memset((char *)co + sizeof(GCObject), 0, sizeof(Coroutine) - sizeof(GCObject));
@@ -354,14 +358,25 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     co->green_wait_token = 0;
     co->pending_event_flags = 0;
     co->event_mailbox = nullptr;
+    co->fiber_counted = 1;
     gc_track_coroutine(vm, (GCObject *)co);
     pyl_event_register(vm, co);
+    vm.fiber_live_count++;
     // 协程出生即老年代；终结资格随 CO_SUSPENDED 动态变化，先入候选表避免全老年代复活扫描。
     if (vm.gc.heap)
         vm.gc.heap->note_old_finalizable((GCObject *)co);
     return co;
 }
+void pyl_fiber_count_release(VM &vm, Coroutine *co) {
+    if (!co || !co->fiber_counted)
+        return;
+    co->fiber_counted = 0;
+    if (vm.fiber_live_count)
+        vm.fiber_live_count--;
+}
+
 void co_finalize_dead(VM &vm, Coroutine *co) {
+    pyl_fiber_count_release(vm, co);
     // 清掉协程内部仍挂着的 C 帧与开放 upvalue，收缩栈顶并清空 GC 根字段。
     Coroutine *saved_co = vm.co;
     vm.co = co; // close_upvals_from 按 vm.co 的栈区间归属
@@ -473,7 +488,8 @@ static FiberContext *fib_ensure_ctx(VM &vm, Coroutine *co) {
     FiberContext *ctx = new (std::nothrow) FiberContext();
     if (!ctx)
         pyl_throw_oom(vm, sizeof(FiberContext));
-    if (!ctx->create(fiber_coroutine_entry, co, 0, 0, true)) {
+    size_t cstack_reserve = vm.fiber_limits.max_c_stack ? (size_t)vm.fiber_limits.max_c_stack : 0;
+    if (!ctx->create(fiber_coroutine_entry, co, cstack_reserve, 0, true)) {
         delete ctx;
         ctx = nullptr;
         pyl_throw_oom(vm, sizeof(FiberContext));

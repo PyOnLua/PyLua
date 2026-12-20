@@ -32,6 +32,10 @@ size_t ExternalEventQueue::size() const {
     std::lock_guard<std::mutex> lk(mu_);
     return q_.size();
 }
+void ExternalEventQueue::set_capacity(size_t cap) {
+    std::lock_guard<std::mutex> lk(mu_);
+    capacity_ = cap;
+}
 uint64_t ExternalEventQueue::dropped() const {
     std::lock_guard<std::mutex> lk(mu_);
     return dropped_;

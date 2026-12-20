@@ -1228,6 +1228,7 @@ static void gc_free_monitor(VM &vm, GCObject *o) {
 // T_FUNCTION/T_TYPE：upvals/mro 数组内联于对象尾部，不单独释放（gc_free_none）
 static void gc_free_coroutine(VM &vm, GCObject *o) {
     Coroutine *co = (Coroutine *)o;
+    pyl_fiber_count_release(vm, co);
     // O(1) 从协程根表摘除（swap-and-pop）。
     uint32_t idx = co->co_roots_idx;
     if (idx < vm.gc.co_roots_n && vm.gc.co_roots[idx] == o) {

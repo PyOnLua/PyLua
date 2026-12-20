@@ -30,6 +30,7 @@ public:
     // 返回 false：未启动/队列满（背压）；fn 参数由调用方管理，Worker 只读并传回 completion。
     bool submit(uint64_t task_id, void (*fn)(void *, void **, int *), void *arg, Completion done, void *ud);
     void shutdown();
+    void set_max_queue(size_t max_queue);
     bool running() const;
 
     size_t pending() const;

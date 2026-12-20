@@ -469,6 +469,8 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->green_rt = nullptr;
     vm->event_disp = nullptr;
     vm->blocking_rt = nullptr;
+    vm->fiber_limits = FiberLimits{};
+    vm->fiber_live_count = 0;
     vm->shutdown_state = VMS_RUNNING;
     if (!pyl_fiber_ctx_init_main(*vm)) {
         fprintf(stderr, "pylua: fatal: failed to initialize main fiber context\n");

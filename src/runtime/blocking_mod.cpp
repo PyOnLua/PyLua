@@ -37,6 +37,8 @@ static BlockingState *blocking_state(VM &vm) {
     if (!vm.blocking_rt) {
         BlockingState *st = new BlockingState();
         st->vm = &vm;
+        if (vm.fiber_limits.max_native_queue)
+            st->pool.set_max_queue(vm.fiber_limits.max_native_queue);
         vm.blocking_rt = st;
     }
     return (BlockingState *)vm.blocking_rt;
@@ -115,6 +117,8 @@ Value pyl_native_invoke(VM &vm, Native *n, uint32_t args_base, int nargs, Handle
         job->args[i] = v;
     }
     BlockingState *st = blocking_state(vm);
+    if (vm.fiber_limits.max_native_queue)
+        st->pool.set_max_queue(vm.fiber_limits.max_native_queue);
     if (!st->started) {
         if (!st->pool.start()) {
             delete job;
@@ -177,6 +181,11 @@ int pyl_blocking_poll(VM &vm, uint64_t task_id, uint64_t *out, int *err) {
         *err = it->second.error;
     st->tasks.erase(it);
     return state;
+}
+
+void pyl_blocking_set_queue_limit(VM &vm, uint64_t limit) {
+    if (vm.blocking_rt)
+        ((BlockingState *)vm.blocking_rt)->pool.set_max_queue((size_t)limit);
 }
 
 void pyl_blocking_destroy(VM &vm) {

@@ -319,6 +319,9 @@ static Value nf_sched_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         ticks = v_int(vm.co->vs.slots[args_base + 1]);
     if (ticks <= 0)
         ticks = 1000;
+    GreenRt *rt = green_rt(vm);
+    if (vm.fiber_limits.max_ready && rt->ready.size() >= vm.fiber_limits.max_ready)
+        pyl_error(vm, EXC_RUNTIME, "max_ready limit exceeded (%u)", vm.fiber_limits.max_ready);
     co->green_mode = 1;
     co->green_due = 0;
     co->green_quantum = (uint32_t)ticks;
@@ -336,7 +339,6 @@ static Value nf_sched_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     co->green_context = ctx;
     if (v_is_ptr(ctx))
         gc_barrier(vm, (GCObject *)co, ctx);
-    GreenRt *rt = green_rt(vm);
     rt->ready.push_back(co);
     if (rt->ready.size() > rt->ready_peak)
         rt->ready_peak = rt->ready.size();
@@ -687,10 +689,11 @@ static void event_deliver_one(VM &vm, VMEventDispatcher &d, FiberEvent &ev) {
         }
     }
     co->pending_event_flags |= (1u << (uint8_t)ev.type);
-    if (!co->event_mailbox) {
+    if (!co->event_mailbox)
         co->event_mailbox = new FiberMailbox();
-        co->event_mailbox->capacity = 256;
-    }
+    co->event_mailbox->capacity = vm.fiber_limits.max_mailbox ? vm.fiber_limits.max_mailbox : 256;
+    if (co->event_mailbox->capacity == 0)
+        co->event_mailbox->capacity = 1;
     if (ev.type == FiberEventType::TASK_COMPLETED || ev.type == FiberEventType::USER_MESSAGE)
         ev.vm_value = pyl_int(vm, (int64_t)ev.payload.a);
     else if (ev.type == FiberEventType::TASK_FAILED)
@@ -704,8 +707,11 @@ static void event_deliver_one(VM &vm, VMEventDispatcher &d, FiberEvent &ev) {
 void pyl_event_register(VM &vm, Coroutine *co) {
     if (!co)
         return;
-    if (!vm.event_disp)
+    if (!vm.event_disp) {
         vm.event_disp = new VMEventDispatcher();
+        if (vm.fiber_limits.max_pending_events)
+            vm.event_disp->queue.set_capacity(vm.fiber_limits.max_pending_events);
+    }
     VMEventDispatcher &d = *vm.event_disp;
     if (co->fiber_id == 0) {
         co->fiber_id = d.next_fiber_id++;
@@ -850,6 +856,53 @@ static Value nf_pending_flags(VM &vm, uint32_t args_base, int nargs, Handle<Dict
     return pyl_int(vm, (int64_t)co->pending_event_flags);
 }
 
+static uint32_t *fiber_limit_field(VM &vm, const char *name) {
+    FiberLimits &l = vm.fiber_limits;
+    if (!strcmp(name, "max_fibers")) return &l.max_fibers;
+    if (!strcmp(name, "max_ready")) return &l.max_ready;
+    if (!strcmp(name, "max_mailbox")) return &l.max_mailbox;
+    if (!strcmp(name, "max_pending_events")) return &l.max_pending_events;
+    if (!strcmp(name, "max_value_stack")) return &l.max_value_stack;
+    if (!strcmp(name, "max_frame_stack")) return &l.max_frame_stack;
+    if (!strcmp(name, "max_c_stack")) return &l.max_c_stack;
+    if (!strcmp(name, "max_group_concurrency")) return &l.max_group_concurrency;
+    if (!strcmp(name, "max_native_queue")) return &l.max_native_queue;
+    return nullptr;
+}
+
+static Value nf_set_limit(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 2)
+        pyl_error(vm, EXC_TYPE, "_set_limit(name, value)");
+    Value kv = vm.co->vs.slots[args_base];
+    if (!(v_is_ptr(kv) && v_ptr(kv)->tt == T_STR))
+        pyl_error(vm, EXC_TYPE, "_set_limit(name, value): name must be str");
+    Str *ks = (Str *)v_ptr(kv);
+    Value vv = vm.co->vs.slots[args_base + 1];
+    if (!v_is_int(vv))
+        pyl_error(vm, EXC_TYPE, "_set_limit(name, value): value must be int");
+    int64_t val = v_int(vv);
+    if (val < 0)
+        pyl_error(vm, EXC_VALUE, "_set_limit: value must be >= 0");
+    uint32_t *f = fiber_limit_field(vm, ks->data);
+    if (!f)
+        pyl_error(vm, EXC_VALUE, "unknown fiber limit: %s", ks->data);
+    *f = (uint32_t)val;
+    if (!strcmp(ks->data, "max_pending_events") && vm.event_disp)
+        vm.event_disp->queue.set_capacity((size_t)val);
+    if (!strcmp(ks->data, "max_native_queue"))
+        pyl_blocking_set_queue_limit(vm, (uint64_t)val);
+    return VAL_NONE;
+}
+
+static Value nf_limits_all(VM &vm, uint32_t, int, Handle<Dict>) {
+    FiberLimits &l = vm.fiber_limits;
+    Value vals[9] = {pyl_int(vm, l.max_fibers), pyl_int(vm, l.max_ready), pyl_int(vm, l.max_mailbox),
+                     pyl_int(vm, l.max_pending_events), pyl_int(vm, l.max_value_stack),
+                     pyl_int(vm, l.max_frame_stack), pyl_int(vm, l.max_c_stack),
+                     pyl_int(vm, l.max_group_concurrency), pyl_int(vm, l.max_native_queue)};
+    return v_ptrv(pyl_new_tuple(vm, vals, 9));
+}
+
 static Value nf_mailbox_pop(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_mailbox_pop(fiber)");
@@ -904,6 +957,8 @@ void rt_register_fiber(VM &vm) {
     stdlib_mod_fn(vm, m, "_event_pending", nf_event_pending);
     stdlib_mod_fn(vm, m, "_pending_flags", nf_pending_flags);
     stdlib_mod_fn(vm, m, "_mailbox_pop", nf_mailbox_pop);
+    stdlib_mod_fn(vm, m, "_set_limit", nf_set_limit);
+    stdlib_mod_fn(vm, m, "_limits_all", nf_limits_all);
     // getattr(fiber, 'yield') 形式（Python 语法不能直接写 fiber.yield）
     pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "yield", nf_yield);
 }

@@ -28,7 +28,9 @@ def configure(**kwargs):
     for k in kwargs:
         if k not in _LIMITS:
             raise TypeError('unknown limit: ' + str(k))
-        _LIMITS[k] = int(kwargs[k])
+        v = int(kwargs[k])
+        fiber._set_limit(k, v)
+        _LIMITS[k] = v
     return dict(_LIMITS)
 
 
@@ -447,6 +449,9 @@ class FiberGroup:
         self.first_error = None
 
     def spawn(self, fn, *args):
+        mc = _LIMITS['max_group_concurrency']
+        if mc > 0 and self.active_count >= mc:
+            raise CapacityError('max_group_concurrency reached')
         self.active_count += 1
         t = spawn(fn, *args)
         self.children.append(t)

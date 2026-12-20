@@ -1084,6 +1084,19 @@ struct Coroutine {
     uint64_t green_wait_token;
     uint32_t pending_event_flags;
     FiberMailbox *event_mailbox;
+    uint8_t fiber_counted; // 纳入 vm.fiber_live_count（max_fibers）；DEAD/回收时释放
+};
+
+struct FiberLimits {
+    uint32_t max_fibers = 10000;
+    uint32_t max_ready = 5000;
+    uint32_t max_mailbox = 0;       // 0 = 默认 256
+    uint32_t max_pending_events = 0; // 0 = 不限制外部队列
+    uint32_t max_value_stack = 0;   // 0 = 不限制（仍受 PYL_MAX_STACK）
+    uint32_t max_frame_stack = 0;   // 0 = 不限制（仍受 PYL_MAX_FRAME_DEPTH）
+    uint32_t max_c_stack = 0;       // 0 = 默认平台栈大小
+    uint32_t max_group_concurrency = 0;
+    uint32_t max_native_queue = 0;  // 0 = Worker 默认队列容量
 };
 
 enum VMShutdownState : uint8_t {
@@ -1515,6 +1528,8 @@ struct VM {
     void *green_rt;           // 原生 GreenThread 调度器状态（fiber_mod.cpp；vm_destroy 释放）
     VMEventDispatcher *event_disp; // 事件运行时（ExternalEventQueue/Mailbox/等待节点注册表）
     void *blocking_rt;        // Blocking Native Worker 池/任务表（blocking_mod.cpp）
+    FiberLimits fiber_limits; // C++ VM 全链路资源限制
+    uint32_t fiber_live_count; // 活跃非 main Coroutine 数（max_fibers 计量）
     uint8_t shutdown_state;   // VMShutdownState（生命周期分阶段关闭）
     uint32_t recursion_limit; // sys.get/setrecursionlimit（API 记录值；安全上限由 PYL_MAX_FRAME_DEPTH/入口守卫把守）
     uint32_t call_depth;      // P0：CallDepthGuard 当前嵌套深度（C++ 调用入口/回调桥）
@@ -2319,6 +2334,7 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> args);
 bool pyl_fiber_ctx_init_main(VM &vm);
 void pyl_fiber_ctx_destroy_main(VM &vm);
 void rt_fiber_green_destroy(VM &vm);
+void pyl_fiber_count_release(VM &vm, Coroutine *co);
 void pyl_event_register(VM &vm, Coroutine *co);
 void pyl_event_unregister(VM &vm, Coroutine *co);
 void pyl_event_destroy(VM &vm);
@@ -2331,6 +2347,7 @@ Native *pyl_reg_blocking_native(VM &vm, Handle<Dict> target, const char *name, B
 Value pyl_native_invoke(VM &vm, Native *n, uint32_t args_base, int nargs, Handle<Dict> kw);
 int pyl_blocking_poll(VM &vm, uint64_t task_id, uint64_t *out, int *err);
 void pyl_blocking_destroy(VM &vm);
+void pyl_blocking_set_queue_limit(VM &vm, uint64_t limit);
 void pyl_gen_close_for_gc(VM &vm, Coroutine *co); // GC 终结：执行 finally（静默吞异常）
 Value pyl_arith(VM &vm, Op op, Value a, Value b);
 Value pyl_arith_inplace(VM &vm, Op op, Value a, Value b);

@@ -54,6 +54,8 @@ inline void chk_def(VM& vm, Value v) {
 
 inline uint32_t co_active_frame_count(const Coroutine* co) { return co->active_frames; }
 inline void check_frame_push_depth(VM& vm, Coroutine* co, const char* site) {
+  if (vm.fiber_limits.max_frame_stack && co->active_frames >= vm.fiber_limits.max_frame_stack)
+    pyl_error(vm, EXC_RECURSION, "fiber frame stack limit exceeded (%s)", site);
   if (co->active_frames >= PYL_MAX_FRAME_DEPTH)
     pyl_error(vm, EXC_RECURSION, "maximum recursion depth exceeded (%s)", site);
 }

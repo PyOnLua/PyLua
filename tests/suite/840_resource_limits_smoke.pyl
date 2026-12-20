@@ -1,0 +1,38 @@
+import fiber
+import greenthread as gt
+
+# max_ready: 1 -> second spawn before run is rejected
+gt.configure(max_ready=1)
+def idle():
+    gt.yield_()
+t1 = gt.spawn(idle)
+try:
+    gt.spawn(idle)
+    print("ready", "FAIL")
+except gt.CapacityError:
+    print("ready", "ok")
+gt.run()
+
+# max_mailbox: 1 -> second event dropped
+gt.configure(max_mailbox=1, max_ready=5000)
+def hold():
+    yield 1
+ft = fiber.Fiber(hold)
+ft.resume()
+h = fiber._event_handle(ft)
+print("p1", fiber._event_post(h[0], h[1], 3, 10))
+print("p2", fiber._event_post(h[0], h[1], 3, 20))
+print("d", fiber._event_dispatch())
+e1 = fiber._mailbox_pop(ft)
+e2 = fiber._mailbox_pop(ft)
+print("mail", e1 is not None, e2)
+
+# max_pending_events: 1 -> second queued event rejected before dispatch
+gt.configure(max_pending_events=1)
+print("q1", fiber._event_post(h[0], h[1], 3, 30))
+print("q2", fiber._event_post(h[0], h[1], 3, 40))
+fiber._event_dispatch()
+
+# clear limits for later tests
+gt.configure(max_fibers=10000, max_ready=5000, max_mailbox=0, max_pending_events=0)
+print("done")

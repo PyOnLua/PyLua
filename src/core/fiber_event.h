@@ -166,6 +166,7 @@ public:
     size_t size() const;
     uint64_t dropped() const;
     void clear();
+    void set_capacity(size_t cap);
 
 private:
     mutable std::mutex mu_;

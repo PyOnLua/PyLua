@@ -88,6 +88,11 @@ void FiberWorkerPool::shutdown() {
     }
 }
 
+void FiberWorkerPool::set_max_queue(size_t max_queue) {
+    std::lock_guard<std::mutex> lk(mu_);
+    max_queue_ = max_queue ? max_queue : 1;
+}
+
 bool FiberWorkerPool::running() const {
     std::lock_guard<std::mutex> lk(mu_);
     return running_;

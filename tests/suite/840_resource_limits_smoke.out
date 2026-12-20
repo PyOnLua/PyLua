@@ -1,0 +1,8 @@
+ready ok
+p1 True
+p2 True
+d 2
+mail True None
+q1 True
+q2 False
+done
