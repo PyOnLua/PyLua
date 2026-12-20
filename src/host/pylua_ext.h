@@ -52,7 +52,7 @@
 extern "C" {
 #endif
 
-// ABI v9 不透明值（64 位）：立即数（None/True/False/int48/double）或 GC 句柄。
+// ABI v10 不透明值（64 位）：立即数（None/True/False/int48/double）或 GC 句柄。
 // 单例常量为固定位模式，可直接 == 比较；对象值不要自行解址，只经 API 使用。
 // 句柄在所属调用帧内稳定（GC 搬迁会更新表项），跨调用保存先 handle_retain_slot。
 // 句柄载荷不许插件自行解析：[47] perm | [46:30] 17-bit 代际 | [29:0] 30-bit 槽号。
@@ -155,7 +155,8 @@ typedef int (*pyl_pcall_native_fn)(pyl_vm *, void *ud);
 // ---- API 表（函数槽 70 个）----
 // v1 28 + v2 3 + v3 1 + v4 2 + v5 7 + v6 17（事件桥 8 + 通用 8 + 就绪回调 1）
 // + v7 gc_poll 1 + v8 10（句柄 7 + byte_len 1 + temp_mark/temp_release 2）+ v9 pending 1。
-// 版本号 9；布局变更后旧 .pil 必须重编。后续版本只能尾加。
+// 当前版本号 10（v10：Fiber 全量迁移基线，不新增函数槽；不保留 v9 兼容，v9 及更早 .pil 须按本头重编）。
+// 布局变更后旧 .pil 必须重编；后续版本只能尾加。
 struct pyl_ApiV1 {
     int abi_version; // 恒 = PYL_ABI_VERSION
 
