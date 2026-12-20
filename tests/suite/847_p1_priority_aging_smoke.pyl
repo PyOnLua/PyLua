@@ -1,0 +1,21 @@
+import greenthread as gt
+
+gt.configure(aging=4)
+progress = []
+
+def hog():
+    for i in range(40):
+        progress.append('h')
+        gt.yield_()
+    return 'hog_done'
+
+def low():
+    progress.append('L')
+    return 'low_done'
+
+t1 = gt.spawn(hog, priority=0)
+t2 = gt.spawn(low, priority=3)
+gt.run()
+idx = progress.index('L')
+print('aging', idx >= 8 and idx <= 16, progress.count('h') == 40, t2.result)
+print('cfg', gt.get_aging(), gt.stats()['aging_interval'])

@@ -1169,6 +1169,9 @@ struct FiberCore {
     uint32_t green_budget_left = 0;   // 剩余预算（0 且 green_budget_on=1 则已耗尽）
     uint8_t green_budget_on = 0;
     uint64_t green_deadline_ns = 0;   // steady-clock 绝对 deadline（0=不限制）
+    uint64_t green_ready_since = 0;      // 进入 ready 队列时的调度 epoch（Aging 用）
+    uint64_t green_run_count = 0;        // 累计被调度次数（观测）
+    uint64_t green_preempt_count = 0;    // 累计被抢占次数（观测）
     uint32_t no_switch_depth; // NoSwitchGuard 嵌套深度（独立于 NoGCGuard）
     uint32_t held_lock_count;
     Dict *fiber_locals; // 每 Fiber 原生键值存储（fiber_local；GC 根）

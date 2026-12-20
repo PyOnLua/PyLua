@@ -265,6 +265,8 @@ struct GreenRt {
     std::string deadlock_info;
     // P1 最小 Priority / Deterministic / Trace 支撑（不做完整 Replay/Span）
     uint64_t rng_state = 1;
+    uint64_t aging_epoch = 0;
+    uint32_t aging_interval = 8; // 每 8 次调度降低 1 级有效优先级（0=关闭 Aging）
     uint8_t deterministic = 0;
     uint8_t trace_enabled = 0;
     uint64_t trace_seq = 0;
@@ -354,6 +356,7 @@ static void green_wake_waiter(VM &vm, GreenWait &w, Value value, uint8_t kind,
         gc_barrier(vm, (GCObject *)co, value);
     co->green_state = 0;
     GreenRt *rt = green_rt(vm);
+    co->green_ready_since = rt->aging_epoch;
     rt->ready.push_back(co);
     if (rt->ready.size() > rt->ready_peak)
         rt->ready_peak = rt->ready.size();
@@ -432,6 +435,9 @@ static Value nf_sched_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     co->green_context = ctx;
     if (v_is_ptr(ctx))
         gc_barrier(vm, (GCObject *)co, ctx);
+    co->green_ready_since = rt->aging_epoch;
+    co->green_run_count = 0;
+    co->green_preempt_count = 0;
     rt->ready.push_back(co);
     if (rt->ready.size() > rt->ready_peak)
         rt->ready_peak = rt->ready.size();
@@ -614,15 +620,29 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
             }
-            // Priority：数值越小优先级越高；默认同级 FIFO；
-            // deterministic+seed 时在最高优先级候选中做可复现伪随机选择（最小 Deterministic 支撑）。
-            uint8_t minp = rt->ready[0]->green_priority;
-            for (size_t i = 1; i < rt->ready.size(); ++i)
-                if (rt->ready[i]->green_priority < minp)
-                    minp = rt->ready[i]->green_priority;
+            // Priority + Aging：数值越小优先级越高；等待期间按调度 epoch 老化，
+            // 老化到同级后以 ready_since 更早者优先，避免持续高优先级 yield 饿死低优先级。
+            uint64_t epoch = rt->aging_epoch++;
+            unsigned min_eff = 0xFFFFFFFFu;
+            uint64_t oldest = UINT64_MAX;
+            auto eff_priority = [&](Coroutine *c) -> unsigned {
+                unsigned p = c->green_priority;
+                if (!rt->aging_interval)
+                    return p;
+                uint64_t waited = epoch >= c->green_ready_since ? epoch - c->green_ready_since : 0;
+                unsigned age = (unsigned)(waited / rt->aging_interval);
+                return age >= p ? 0u : p - age;
+            };
+            for (Coroutine *c : rt->ready) {
+                unsigned ep = eff_priority(c);
+                if (ep < min_eff || (ep == min_eff && c->green_ready_since < oldest)) {
+                    min_eff = ep;
+                    oldest = c->green_ready_since;
+                }
+            }
             size_t cnt = 0;
-            for (size_t i = 0; i < rt->ready.size(); ++i)
-                if (rt->ready[i]->green_priority == minp)
+            for (Coroutine *c : rt->ready)
+                if (eff_priority(c) == min_eff && c->green_ready_since == oldest)
                     cnt++;
             size_t want = 0;
             if (rt->deterministic && cnt > 1) {
@@ -637,7 +657,8 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
             size_t pick = 0;
             size_t seen = 0;
             for (size_t i = 0; i < rt->ready.size(); ++i) {
-                if (rt->ready[i]->green_priority != minp)
+                Coroutine *c = rt->ready[i];
+                if (eff_priority(c) != min_eff || c->green_ready_since != oldest)
                     continue;
                 if (seen == want) {
                     pick = i;
@@ -660,6 +681,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
             }
             green_context_set_current(vm, co->green_context);
             co->green_preempted = 0;
+            co->green_run_count++;
             rt->context_switches++;
             green_trace(vm, rt, co, GT_RUN, co->green_priority);
             bool err = false;
@@ -693,6 +715,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
             } else {
                 if (co->green_preempted) {
                     co->green_preempted = 0;
+                    co->green_preempt_count++;
                     rt->preempt_count++;
                     green_trace(vm, rt, co, GT_PREEMPT, 0);
                 } else {
@@ -700,6 +723,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                     green_trace(vm, rt, co, GT_YIELD, 0);
                 }
                 co->green_state = 0;
+                co->green_ready_since = rt->aging_epoch;
                 rt->ready.push_back(co);
             }
         }
@@ -930,6 +954,17 @@ static Value nf_sched_metrics(VM &vm, uint32_t, int, Handle<Dict>) {
         pyl_int(vm, (int64_t)rt->timeout_count),         pyl_int(vm, (int64_t)rt->timers.size()),
         pyl_int(vm, (int64_t)rt->trace.size()),          pyl_int(vm, (int64_t)rt->deadlock_count)};
     return v_ptrv(pyl_new_tuple(vm, vals, 12));
+}
+
+static Value nf_sched_set_aging(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    GreenRt *rt = green_rt(vm);
+    int64_t iv = nargs >= 1 && v_is_int(vm.co->vs.slots[args_base]) ? v_int(vm.co->vs.slots[args_base]) : 8;
+    if (iv < 0)
+        iv = 0;
+    if (iv > 1000000)
+        iv = 1000000;
+    rt->aging_interval = (uint32_t)iv;
+    return pyl_int(vm, iv);
 }
 
 static Value nf_sched_set_priority(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -1434,6 +1469,7 @@ void rt_register_fiber(VM &vm) {
     stdlib_mod_fn(vm, m, "_sched_wait_info", nf_sched_wait_info);
     stdlib_mod_fn(vm, m, "_sched_stats", nf_sched_stats);
     stdlib_mod_fn(vm, m, "_sched_metrics", nf_sched_metrics);
+    stdlib_mod_fn(vm, m, "_sched_set_aging", nf_sched_set_aging);
     stdlib_mod_fn(vm, m, "_sched_set_priority", nf_sched_set_priority);
     stdlib_mod_fn(vm, m, "_sched_set_deadline", nf_sched_set_deadline);
     stdlib_mod_fn(vm, m, "_sched_set_budget", nf_sched_set_budget);

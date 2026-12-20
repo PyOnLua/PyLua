@@ -28,10 +28,16 @@ _DETERMINISTIC = [0]
 _TRACE_ENABLED = [0]
 
 
+_AGING_INTERVAL = [8]
+
+
 def configure(**kwargs):
     seed = kwargs.pop('seed', None)
     deterministic = kwargs.pop('deterministic', None)
     trace = kwargs.pop('trace', None)
+    aging = kwargs.pop('aging', None)
+    if aging is not None:
+        set_aging(aging)
     if seed is not None or deterministic is not None or trace is not None:
         if deterministic is not None:
             _DETERMINISTIC[0] = 1 if deterministic else 0
@@ -45,6 +51,17 @@ def configure(**kwargs):
         fiber._set_limit(k, v)
         _LIMITS[k] = v
     return dict(_LIMITS)
+
+
+def set_aging(interval):
+    iv = max(0, int(interval))
+    _AGING_INTERVAL[0] = iv
+    fiber._sched_set_aging(iv)
+    return iv
+
+
+def get_aging():
+    return _AGING_INTERVAL[0]
 
 
 def limits():
@@ -306,6 +323,7 @@ def stats():
         'timers': mt[9],
         'trace_events': mt[10],
         'deadlocks': mt[11],
+        'aging_interval': _AGING_INTERVAL[0],
     }
 
 
