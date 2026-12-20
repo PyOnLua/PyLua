@@ -540,6 +540,11 @@ static void gc_trav_coroutine(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
     gc_mark_value(v, &co->pending_exc);
     if (co->fiber_locals)
         gc_mark_obj(v, &co->fiber_locals);
+    if (co->green_mode) {
+        gc_mark_value(v, &co->green_result);
+        gc_mark_value(v, &co->green_error);
+        gc_mark_value(v, &co->green_wake);
+    }
     for (Upvalue *u = co->open_upvals; u; u = u->next_open) {
         Upvalue *up = u;
         gc_mark_obj(v, &up);
@@ -601,6 +606,11 @@ static void gc_rescan_coroutines_minor(VM &vm) {
             gc_mark_obj(vm, &co->gen_args);
         if (co->fiber_locals)
             gc_mark_obj(vm, &co->fiber_locals);
+        if (co->green_mode) {
+            scan_slot(&co->green_result, &young);
+            scan_slot(&co->green_error, &young);
+            scan_slot(&co->green_wake, &young);
+        }
     }
 }
 

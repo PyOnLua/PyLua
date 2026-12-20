@@ -454,6 +454,12 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->main_co.no_switch_depth = 0;
     vm->main_co.held_lock_count = 0;
     vm->main_co.fiber_locals = nullptr;
+    vm->main_co.green_result = VAL_NONE;
+    vm->main_co.green_error = VAL_NONE;
+    vm->main_co.green_wake = VAL_NONE;
+    vm->main_co.green_state = 0;
+    vm->main_co.green_wake_kind = 0;
+    vm->green_rt = nullptr;
     if (!pyl_fiber_ctx_init_main(*vm)) {
         fprintf(stderr, "pylua: fatal: failed to initialize main fiber context\n");
         abort();
@@ -737,6 +743,7 @@ void vm_destroy(VM *vm) {
     // 释放所有 GC 对象（含子结构）；Heap 的 destroy_all 在 gc_free_all 内完成。
     gc_free_all(*vm);
     gc_heap_destroy(*vm);
+    rt_fiber_green_destroy(*vm);
     pyl_fiber_ctx_destroy_main(*vm);
     // 插件私有状态在 GC 全清之后释放：T_PLUGIN 的 free 钩子（ctypes 闭包归还空闲槽等）需要状态仍有效
     pyl_vm_state_destroy(*vm);

@@ -1061,6 +1061,12 @@ struct Coroutine {
     uint32_t no_switch_depth; // NoSwitchGuard 嵌套深度（独立于 NoGCGuard）
     uint32_t held_lock_count;
     Dict *fiber_locals; // 每 Fiber 原生键值存储（fiber_local；GC 根）
+    // GreenThread 原生调度状态（green_mode=1 时由 GC 扫描结果/唤醒字段）
+    Value green_result;
+    Value green_error;
+    Value green_wake;
+    uint8_t green_state;      // 0=running/ready 1=completed 2=failed 3=waiting
+    uint8_t green_wake_kind;  // 0=value 1=error
 };
 
 // ---- 调试体系：监控事件 / 帧对象 ----
@@ -1492,6 +1498,7 @@ struct VM {
     uint64_t throw_count;     // 诊断计数：pyl_throw 调用次数（W2b 回归：API 边界不重复抛）
     uint64_t inl_call_count;  // 诊断计数：CALL 边界内联协程恢复次数（W5a 回归）
     void *ext_states;         // 插件私有状态链（.pil 经 api->vm_state_get/set；vm_destroy 释放）
+    void *green_rt;           // 原生 GreenThread 调度器状态（fiber_mod.cpp；vm_destroy 释放）
     uint32_t recursion_limit; // sys.get/setrecursionlimit（API 记录值；安全上限由 PYL_MAX_FRAME_DEPTH/入口守卫把守）
     uint32_t call_depth;      // P0：CallDepthGuard 当前嵌套深度（C++ 调用入口/回调桥）
     uint32_t reentry_depth;   // P0：ReentryGuard 当前重入嵌套深度
@@ -2295,6 +2302,7 @@ Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored);
 Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> args);
 bool pyl_fiber_ctx_init_main(VM &vm);
 void pyl_fiber_ctx_destroy_main(VM &vm);
+void rt_fiber_green_destroy(VM &vm);
 void pyl_gen_close_for_gc(VM &vm, Coroutine *co); // GC 终结：执行 finally（静默吞异常）
 Value pyl_arith(VM &vm, Op op, Value a, Value b);
 Value pyl_arith_inplace(VM &vm, Op op, Value a, Value b);

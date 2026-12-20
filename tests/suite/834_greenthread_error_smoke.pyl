@@ -1,0 +1,13 @@
+import greenthread as gt
+
+def failer():
+    gt.yield_()
+    raise ValueError("boom")
+
+t = gt.spawn(failer)
+try:
+    gt.run()
+except ValueError as e:
+    print("caught", str(e))
+print("done", t.done, t.error is not None)
+print("stats", gt.stats()["failed"])

@@ -1,8 +1,7 @@
-# greenthread — 单线程协作式 GreenThread（基于栈式 fiber）
+# greenthread — 单线程协作式 GreenThread（C++ 原生调度器 / WaitState / 定时）
 import fiber
 import time
 
-_READY = []
 _RUNNING = False
 _ALL = []
 _BY_ID = {}
@@ -39,7 +38,6 @@ def limits():
 class GreenThread:
     def __init__(self, fn, *args):
         self._ft = fiber.Fiber(fn, *args)
-        fiber._enable_preempt(self._ft, _SWITCH_INTERVAL[0])
         self._id = id(self._ft)
         self._done = False
         self._result = None
@@ -47,30 +45,43 @@ class GreenThread:
         _BY_ID[self._id] = self
         _ALL.append(self)
 
+    def _sync(self):
+        if not self._done:
+            st, val = fiber._sched_state(self._ft)
+            if st == 1:
+                self._done = True
+                self._result = val
+            elif st == 2:
+                self._done = True
+                self._error = val
+        return self._done
+
     def resume(self, value=None):
-        if self._done:
+        if self._sync():
             raise RuntimeError('green thread already finished')
-        try:
-            r = self._ft.resume(value)
-        except BaseException as e:
+        r = self._ft.resume(value)
+        st, val = fiber._sched_state(self._ft)
+        if st == 1:
             self._done = True
-            self._error = e
-            raise
-        if not fiber.alive(self._ft):
+            self._result = val
+        elif st == 2:
             self._done = True
-            self._result = r
+            self._error = val
+            raise val
         return r
 
     def alive(self):
-        return not self._done and fiber.alive(self._ft)
+        if self._sync():
+            return False
+        return fiber.alive(self._ft)
 
     @property
     def done(self):
-        return self._done
+        return self._sync()
 
     @property
     def result(self):
-        if not self._done:
+        if not self._sync():
             raise RuntimeError('green thread not finished')
         if self._error is not None:
             raise self._error
@@ -78,6 +89,7 @@ class GreenThread:
 
     @property
     def error(self):
+        self._sync()
         return self._error
 
 
@@ -91,23 +103,11 @@ def spawn(fn, *args):
         if alive >= mf:
             raise CapacityError('max_fibers reached')
     mr = _LIMITS['max_ready']
-    if mr > 0 and len(_READY) >= mr:
+    if mr > 0 and fiber._sched_stats()[0] >= mr:
         raise CapacityError('max_ready reached')
     t = GreenThread(fn, *args)
-    _READY.append(t)
+    fiber._sched_add(t._ft, _SWITCH_INTERVAL[0])
     return t
-
-
-def wait_capacity():
-    while True:
-        mf = _LIMITS['max_fibers']
-        alive = 0
-        for x in _ALL:
-            if x.alive():
-                alive += 1
-        if mf <= 0 or alive < mf:
-            return True
-        yield_(None)
 
 
 def yield_(value=None):
@@ -127,13 +127,14 @@ def run():
         raise RuntimeError('greenthread scheduler already running')
     _RUNNING = True
     try:
-        while _READY:
-            t = _READY.pop(0)
-            if not t.alive():
-                continue
-            t.resume(None)
-            if t.alive():
-                _READY.append(t)
+        fiber._sched_run()
+        first_err = None
+        for t in _ALL:
+            t._sync()
+            if t._error is not None and first_err is None:
+                first_err = t._error
+        if first_err is not None:
+            raise first_err
     finally:
         _RUNNING = False
 
@@ -145,44 +146,34 @@ def run_until_complete(fn, *args):
 
 
 def join(t):
-    while t.alive():
-        yield_(None)
-    return t.result
+    return fiber._sched_wait(0, t._ft)
 
 
 def wait_any(*threads):
     if len(threads) == 1 and isinstance(threads[0], (list, tuple)):
         threads = tuple(threads[0])
-    while True:
-        for t in threads:
-            if not t.alive():
-                return t
-        yield_(None)
+    if not threads:
+        return None
+    lst = [t._ft for t in threads]
+    ft = fiber._sched_wait(1, lst)
+    return _BY_ID.get(id(ft))
 
 
 def wait_all(*threads):
     if len(threads) == 1 and isinstance(threads[0], (list, tuple)):
         threads = tuple(threads[0])
-    out = []
-    for t in threads:
-        out.append(join(t))
-    return out
-
-
-def all():
-    return list(_ALL)
+    if not threads:
+        return []
+    return fiber._sched_wait(2, [t._ft for t in threads])
 
 
 def sleep(seconds):
-    """协作式等待（基于单调时钟轮询让出，不阻塞 OS Thread）。"""
-    end = time.time() + float(seconds)
-    while time.time() < end:
-        yield_(None)
-    return None
+    """协作式等待（原生 WaitState 定时唤醒，不阻塞 OS Thread / 无脚本轮询）。"""
+    return fiber._sched_sleep(float(seconds))
 
 
 class Timer:
-    """单次/周期协作式定时器；由调度器在 GreenThread 中驱动，不创建 OS 线程。"""
+    """单次/周期协作式定时器；由原生调度器定时唤醒，不创建 OS 线程。"""
     def __init__(self, delay, callback, args=(), interval=0.0):
         self.delay = float(delay)
         self.interval = float(interval)
@@ -211,10 +202,30 @@ class Timer:
                 break
 
 
+def wait_capacity():
+    while True:
+        mf = _LIMITS['max_fibers']
+        alive = 0
+        for x in _ALL:
+            if x.alive():
+                alive += 1
+        if mf <= 0 or alive < mf:
+            return True
+        yield_(None)
+
+
+def all():
+    return list(_ALL)
+
+
 def stats():
+    st = fiber._sched_stats()
     return {
         'total': len(_ALL),
-        'ready': len(_READY),
+        'ready': st[0],
+        'waiting': st[1],
+        'completed': st[2],
+        'failed': st[3],
         'running': 1 if _RUNNING else 0,
     }
 
@@ -227,7 +238,7 @@ def get_switch_interval():
     return _SWITCH_INTERVAL[0]
 
 
-# ---- 协程级同步原语（Fiber-aware；等待使用 yield_ 让出，不阻塞 OS Thread）----
+# ---- 协程级同步原语（等待通过原生调度器让出，不阻塞 OS Thread）----
 class FiberMutex:
     def __init__(self):
         self._locked = False
@@ -379,7 +390,6 @@ class FiberBarrier:
         self._seq = 0
 
     def wait(self):
-        self._seq0 = self._seq
         marker = self._seq
         self._waiting += 1
         if self._waiting >= self._parties:
@@ -446,15 +456,10 @@ class FiberGroup:
                 t._cancelled = True
 
     def join(self):
-        while True:
-            any_alive = False
-            for t in self.children:
-                if t.alive():
-                    any_alive = True
-            if not any_alive:
-                break
-            yield_(None)
+        if self.children:
+            fiber._sched_wait(2, [t._ft for t in self.children])
         for t in self.children:
+            t._sync()
             if t.error is not None and self.first_error is None:
                 self.first_error = t.error
         return self.first_error
