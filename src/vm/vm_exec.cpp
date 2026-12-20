@@ -505,8 +505,8 @@ __attribute__((noinline)) static void vm_op_concat_generic(VM &vm, uint32_t a, u
 
 __attribute__((noinline)) static bool
 vm_handle_exception_landing(VM &vm, CallInfo *entry_ci, Coroutine *entry_co, uint32_t roots_n0, uint32_t addr_root_n0,
-                            uint32_t mon_cb0, uint32_t inl_n0, InlineResume *inl_top0, ResumeFrame *resume_top0,
-                            uint32_t pause_depth0, bool do_land_roots, CallInfo *&ci, Value *&base, Proto *&proto,
+                            uint32_t mon_cb0, uint32_t pause_depth0, bool do_land_roots,
+                            CallInfo *&ci, Value *&base, Proto *&proto,
                             Instruction *&pc) {
     if (do_land_roots) {
         pyl_addr_root_land(vm, addr_root_n0);
@@ -514,8 +514,6 @@ vm_handle_exception_landing(VM &vm, CallInfo *entry_ci, Coroutine *entry_co, uin
             vm.mon->in_cb_mask = mon_cb0;
         if (vm.co == entry_co)
             vm.co->roots_n = roots_n0;
-        else if (vm.inl_top && vm.inl_top->gen == vm.co)
-            vm.co->roots_n = vm.inl_top->gen_roots_n0;
     }
     if (vm.gc.heap)
         vm.gc.heap->errors().clear();
@@ -530,7 +528,6 @@ vm_handle_exception_landing(VM &vm, CallInfo *entry_ci, Coroutine *entry_co, uin
         vm.err_pending = 1;
     }
     if (!handled) {
-        unwind_inline_resumes_to(vm, inl_top0, inl_n0, resume_top0, entry_co, vm.err);
         if (vm.co == entry_co) {
             while (vm.co->ci != entry_ci && vm.co->ci != &vm.co->base_ci) {
                 CallInfo *bad = vm.co->ci;
@@ -728,10 +725,6 @@ __attribute__((noinline, noreturn)) static void vm_throw_init_ret_error(VM &vm, 
 ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
     vm.reentry_seq++;                   // 传不钉契约：自此可能跑脚本（指令尾 gc_check 可重入）
     uint32_t pause_depth0 = vm.pause_n; // 活动 GcPause 守卫本层深度：出口断言/落点恢复
-    // 内联 resume 池的本层水位：异常会跳过内联切回点的 inl_n--，落点按此行恢复
-    uint32_t inl_n0 = vm.inl_n;
-    InlineResume *inl_top0 = vm.inl_top;
-    ResumeFrame *resume_top0 = vm.resume_top;
     Coroutine *entry_co = vm.co;
     uint32_t roots_n0 = entry_co->roots_n;  // 精确根水位：异常抛弃的 RootScope 在此收口
     uint32_t addr_root_n0 = vm.addr_root_n; // Root<Value> 水位：落点摘除被抛弃帧的局部根
@@ -928,8 +921,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
             if (inject_pending) {
                 // 生成器 throw/close 注入：恢复点即异常点（直接回溯，不经非局部跳转）
                 inject_pending = false;
-                if (!vm_handle_exception_landing(vm, entry_ci, entry_co, roots_n0, addr_root_n0, mon_cb0, inl_n0,
-                                                 inl_top0, resume_top0, pause_depth0, false, ci, base, proto, pc)) {
+                if (!vm_handle_exception_landing(vm, entry_ci, entry_co, roots_n0, addr_root_n0, mon_cb0,
+                                                 pause_depth0, false, ci, base, proto, pc)) {
                     return ExecOutcome{vm.err, 0};
                 }
             }
@@ -2356,71 +2349,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                                 VM_BREAK();
                             }
                         } else if (co_->tt == T_NATIVE) {
-                            // 内联 resume：next(gen) / 未绑定 send/throw（OP_SELF 形态）在 CALL
-                            // 边界直接切进生成器循环。
-                            PyResumeKind rk = pyl_resume_native_kind(((Native *)co_)->fn);
-                            if (vm.mon_any == 0 && (rk == PY_RESUME_NEXT || rk == PY_RESUME_SEND ||
-                                                    rk == PY_RESUME_THROW || rk == PY_RESUME_CLOSE)) {
-                                if (rk == PY_RESUME_CLOSE) {
-                                    if (nargs == 1 && v_is_ptr(vm.co->stack[fi + 1]) &&
-                                        v_ptr(vm.co->stack[fi + 1])->tt == T_COROUTINE &&
-                                        inl_try_close_generator(vm, vm.co->stack[fi + 1], pc, (uint8_t)i_a(inst))) {
-                                        pc = vm.co->pc;
-                                        VM_BREAK();
-                                    }
-                                    // GeneratorExit 构造可重入：回落前刷新栈/帧与 callee 并复核类型
-                                    ci = vm.co->ci;
-                                    base = ci->base;
-                                    proto = ci->proto;
-                                    fi = (uint32_t)(base - vm.co->stack) + i_a(inst);
-                                    Value cv = vm.co->stack[fi];
-                                    if (!v_is_ptr(cv) || v_ptr(cv)->tt != T_NATIVE)
-                                        goto call_generic_precall;
-                                    co_ = v_ptr(cv);
-                                } else {
-                                    Coroutine *rg = nullptr;
-                                    Value rarg = VAL_NONE;
-                                    if (rk == PY_RESUME_NEXT) {
-                                        if (nargs == 1 && v_is_ptr(vm.co->stack[fi + 1]) &&
-                                            v_ptr(vm.co->stack[fi + 1])->tt == T_COROUTINE)
-                                            rg = (Coroutine *)v_ptr(vm.co->stack[fi + 1]);
-                                    } else if (rk == PY_RESUME_SEND) {
-                                        if ((nargs == 1 || nargs == 2) && v_is_ptr(vm.co->stack[fi + 1]) &&
-                                            v_ptr(vm.co->stack[fi + 1])->tt == T_COROUTINE) {
-                                            rg = (Coroutine *)v_ptr(vm.co->stack[fi + 1]);
-                                            if (nargs == 2)
-                                                rarg = vm.co->stack[fi + 2];
-                                        }
-                                    } else { // OP_SELF 未绑定 throw：ARG(0)=gen, ARG(1)=异常实例
-                                        if (nargs == 2 && v_is_ptr(vm.co->stack[fi + 1]) &&
-                                            v_ptr(vm.co->stack[fi + 1])->tt == T_COROUTINE &&
-                                            v_is_ptr(vm.co->stack[fi + 2]) &&
-                                            v_ptr(vm.co->stack[fi + 2])->tt == T_INSTANCE) {
-                                            rg = (Coroutine *)v_ptr(vm.co->stack[fi + 1]);
-                                            rarg = vm.co->stack[fi + 2];
-                                        }
-                                    }
-                                    if (rg && rk == PY_RESUME_THROW) {
-                                        if (rg->status == CO_SUSPENDED && rg->gen_func == VAL_NONE) {
-                                            rg->pending_exc = rarg;
-                                            gc_barrier(vm, (GCObject *)rg, rarg);
-                                        } else {
-                                            rg = nullptr; // 未启动/已死/异常参数形式留给 native 完整语义
-                                        }
-                                    }
-                                    if (rg) {
-                                        InlineResume *ir = nullptr;
-                                        const Value begin_arg = rk == PY_RESUME_SEND ? rarg : VAL_NONE;
-                                        if (inl_resume_begin(vm, rg, pc, (uint8_t)i_a(inst), 1, (uint8_t)rk, begin_arg,
-                                                             &ir)) {
-                                            pc = rg->pc;
-                                            VM_BREAK();
-                                        }
-                                        if (rk == PY_RESUME_THROW)
-                                            rg->pending_exc = VAL_NONE;
-                                    }
-                                }
-                            }
                             stack_grow(vm, vm.co, fi + nargs + 2 + 64);
                             if (vm.co->stack_top < fi + nargs + 2)
                                 stack_raise_top(vm.co, fi + nargs + 2, fi + 1 + nargs);
@@ -2454,67 +2382,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                                     gc_safepoint_blocked(vm);
                                     VM_BREAK();
                                 } else if (f2->tt == T_NATIVE) {
-                                    // 内联 resume：bound send/throw（GETFIELD 形态；await/yield-from/显式
-                                    // g.send/g.throw） CALL 边界切入。
-                                    PyResumeKind rk = pyl_resume_native_kind(((Native *)f2)->fn);
-                                    if (vm.mon_any == 0 &&
-                                        (rk == PY_RESUME_SEND || rk == PY_RESUME_THROW || rk == PY_RESUME_CLOSE)) {
-                                        if (rk == PY_RESUME_CLOSE) {
-                                            if (nargs == 0 && v_is_ptr(b->self) && v_ptr(b->self)->tt == T_COROUTINE) {
-                                                if (inl_try_close_generator(vm, b->self, pc, (uint8_t)i_a(inst))) {
-                                                    pc = vm.co->pc;
-                                                    VM_BREAK();
-                                                }
-                                                // GeneratorExit 构造可重入：回落前刷新栈/帧与 callee 并复核类型
-                                                ci = vm.co->ci;
-                                                base = ci->base;
-                                                proto = ci->proto;
-                                                fi = (uint32_t)(base - vm.co->stack) + i_a(inst);
-                                                Value cv = vm.co->stack[fi];
-                                                if (!v_is_ptr(cv) || v_ptr(cv)->tt != T_BOUND)
-                                                    goto call_generic_precall;
-                                                b = (Bound *)v_ptr(cv);
-                                                if (!v_is_ptr(b->func) || v_ptr(b->func)->tt != T_NATIVE)
-                                                    goto call_generic_precall;
-                                                f2 = v_ptr(b->func);
-                                            }
-                                        } else {
-                                            Coroutine *rg = nullptr;
-                                            Value rarg = VAL_NONE;
-                                            if (rk == PY_RESUME_SEND) {
-                                                if (nargs <= 1 && v_is_ptr(b->self) &&
-                                                    v_ptr(b->self)->tt == T_COROUTINE) {
-                                                    rg = (Coroutine *)v_ptr(b->self);
-                                                    rarg = nargs == 1 ? vm.co->stack[fi + 1] : VAL_NONE;
-                                                }
-                                            } else {
-                                                if (nargs == 1 && v_is_ptr(b->self) &&
-                                                    v_ptr(b->self)->tt == T_COROUTINE &&
-                                                    v_is_ptr(vm.co->stack[fi + 1]) &&
-                                                    v_ptr(vm.co->stack[fi + 1])->tt == T_INSTANCE) {
-                                                    rg = (Coroutine *)v_ptr(b->self);
-                                                    rarg = vm.co->stack[fi + 1];
-                                                    if (!(rg->status == CO_SUSPENDED && rg->gen_func == VAL_NONE))
-                                                        rg = nullptr;
-                                                }
-                                            }
-                                            if (rg) {
-                                                if (rk == PY_RESUME_THROW) {
-                                                    rg->pending_exc = rarg;
-                                                    gc_barrier(vm, (GCObject *)rg, rarg);
-                                                }
-                                                InlineResume *ir = nullptr;
-                                                const Value begin_arg = rk == PY_RESUME_SEND ? rarg : VAL_NONE;
-                                                if (inl_resume_begin(vm, rg, pc, (uint8_t)i_a(inst), 1, (uint8_t)rk,
-                                                                     begin_arg, &ir)) {
-                                                    pc = rg->pc;
-                                                    VM_BREAK();
-                                                }
-                                                if (rk == PY_RESUME_THROW)
-                                                    rg->pending_exc = VAL_NONE;
-                                            }
-                                        }
-                                    }
                                     stack_grow(vm, vm.co, fi + nargs + 3 + 64);
                                     if (vm.co->stack_top < fi + nargs + 3)
                                         stack_raise_top(vm.co, fi + nargs + 3, fi + nargs + 2);
@@ -2635,52 +2502,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                         }
                     }
 #endif
-                    if (co->ci == &co->base_ci && vm.inl_top && vm.inl_top->gen == co) {
-                        InlineResume *ir = vm.inl_top;
-                        uint8_t mode0 = ir->mode;
-                        uint8_t op0 = ir->op;
-                        co->status = CO_DEAD;
-                        co->active_frames = 0;
-                        co->err_flag = 0;
-                        co->yield_value = VAL_NONE;
-                        co->pending_exc = VAL_NONE;
-                        co->resume_arg = VAL_NONE;
-                        co->gen_func = VAL_NONE;
-                        co->gen_args = nullptr;
-                        if (mode0 == 1) {
-                            if (op0 == PY_RESUME_NEXT) {
-                                // next(gen) 耗尽：无返回值，返回调用方后在 CALL 点抛 StopIteration。
-                                inl_resume_end(vm, ir, false, VAL_NONE);
-                                ci = vm.co->ci;
-                                base = ci->base;
-                                proto = ci->proto;
-                                pc = ir->caller_pc;
-                                pyl_error(vm, EXC_STOPITER, "%s", "");
-                            }
-                            if (op0 == PY_RESUME_CLOSE) {
-                                // close() 正常完成（含捕获 GeneratorExit 后 return）：恒返回 None。
-                                inl_resume_end(vm, ir, true, VAL_NONE);
-                                ci = vm.co->ci;
-                                base = ci->base;
-                                proto = ci->proto;
-                                pc = ir->caller_pc;
-                                VM_BREAK();
-                            }
-                            // send/await/yield-from/throw：耗尽返回生成器 return 值
-                            inl_resume_end(vm, ir, true, out);
-                            ci = vm.co->ci;
-                            base = ci->base;
-                            proto = ci->proto;
-                            pc = ir->caller_pc;
-                            VM_BREAK();
-                        }
-                        inl_resume_end(vm, ir, false, VAL_NONE);
-                        ci = vm.co->ci;
-                        base = ci->base;
-                        proto = ci->proto;
-                        pc = ir->caller_pc;
-                        VM_BREAK();
-                    }
+
                     if (co->ci == entry_ci || co->ci == &co->base_ci) {
                         pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");
                         return ExecOutcome{out, 0}; // init 帧：返回 self（pyl_call_kw(class) 直调路径）
@@ -3554,17 +3376,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                             }
                         }
                     }
-                    {
-                        Value itv = R(i_a(inst));
-                        if (v_is_ptr(itv) && v_ptr(itv)->tt == T_COROUTINE && vm.mon_any == 0) {
-                            Coroutine *g = (Coroutine *)v_ptr(itv);
-                            InlineResume *ir = nullptr;
-                            if (inl_resume_begin(vm, g, pc, _b, 0, PY_RESUME_NONE, VAL_NONE, &ir)) {
-                                pc = g->pc; // 从挂起点续跑（VM_BREAK 的 SYNC 重取 ci/base/proto 为生成器帧）
-                                VM_BREAK();
-                            }
-                        }
-                    }
                     if (pyl_iternext(vm, R(i_a(inst)), &out, _b)) { // B 轨 dst：命中写 out（shrink 轮实踩位）
                         if (__builtin_expect(vm.mon_active != 0, 0))
                             mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
@@ -3739,13 +3550,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                                     }
                                 }
                             }
-                        } else if (io->tt == T_COROUTINE && vm.mon_any == 0) {
-                            Coroutine *g = (Coroutine *)io;
-                            InlineResume *ir = nullptr;
-                            if (inl_resume_begin(vm, g, pc, _b, 0, PY_RESUME_NONE, VAL_NONE, &ir)) {
-                                pc = g->pc; // 从挂起点续跑（VM_BREAK 的 SYNC 重取 ci/base/proto）
-                                VM_BREAK();
-                            }
                         }
                     }
                     Value out = VAL_NONE;
@@ -3799,27 +3603,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                     co->yield_value = yv;
                     gc_barrier(vm, (GCObject *)co, co->yield_value);
                     co->err_flag = 0;
-                    if (vm.inl_top && vm.inl_top->gen == co && vm.resume_top == &vm.inl_top->rf) {
-                        InlineResume *ir = vm.inl_top;
-                        Value yv = co->yield_value;
-                        co->yield_value = VAL_NONE; // 交棒：值由调用方帧持有（先取后清，见 inl_resume_end）
-                        uint8_t mode0 = ir->mode;
-                        if (mode0 == 1 && ir->op == (uint8_t)PY_RESUME_CLOSE) {
-                            // close() 中生成器捕获 GeneratorExit 后仍 yield：同 m_gen_close 报 RuntimeError。
-                            inl_resume_end(vm, ir, false, VAL_NONE);
-                            ci = vm.co->ci;
-                            base = ci->base;
-                            proto = ci->proto;
-                            pc = ir->caller_pc;
-                            pyl_error(vm, EXC_RUNTIME, "generator ignored GeneratorExit");
-                        }
-                        inl_resume_end(vm, ir, true, yv);
-                        ci = vm.co->ci; // 调用方帧（原 FORITER/FORLOOP 或 CALL 所在 ci）
-                        base = ci->base;
-                        proto = ci->proto;
-                        pc = mode0 ? ir->caller_pc : ir->caller_pc + 1; // CALL 续下一条；FORITER 跳过 JMP
-                        VM_BREAK();
-                    }
                     Coroutine *caller = co->prev;
                     caller->status = CO_RUNNING;
                     vm.co = caller;
@@ -3839,8 +3622,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
 #endif
             } // inner for (;;)
         } catch (const PylThrown &) {
-            if (vm_handle_exception_landing(vm, entry_ci, entry_co, roots_n0, addr_root_n0, mon_cb0, inl_n0, inl_top0,
-                                            resume_top0, pause_depth0, true, ci, base, proto, pc)) {
+            if (vm_handle_exception_landing(vm, entry_ci, entry_co, roots_n0, addr_root_n0, mon_cb0,
+                                            pause_depth0, true, ci, base, proto, pc)) {
                 ext = 0; // 处理器入口：EXTEND 累积作废
                 continue;
             }
@@ -3852,13 +3635,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                 vm.mon->in_cb_mask = mon_cb0;
             if (vm.co == entry_co)
                 vm.co->roots_n = roots_n0;
-            else if (vm.inl_top && vm.inl_top->gen == vm.co)
-                vm.co->roots_n = vm.inl_top->gen_roots_n0;
             if (!vm.err_pending) {
                 vm.err = v_is_ptr(vm.mem_err) ? vm.mem_err : VAL_NONE;
                 vm.err_pending = 1;
             }
-            unwind_inline_resumes_to(vm, inl_top0, inl_n0, resume_top0, entry_co, vm.err);
             if (vm.co == entry_co)
                 entry_co->roots_n = roots_n0;
             pyl_gc_pause_exit_check(vm, pause_depth0, "pylV_execute");

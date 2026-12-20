@@ -1320,16 +1320,7 @@ PyResumeKind pyl_resume_native_kind(NativeFn fn);
 Value pyl_genexit_new(VM &vm);
 bool pyl_exc_is_genexit(VM &vm, Value exc);
 
-struct InlineResume {
-    InlineResume *prev;     // 外层内联（嵌套 for 消费生成器 LIFO）
-    ResumeFrame rf;         // 伪 ResumeFrame：jb 不用，仅 native_depth/co/caller/roots 语义
-    Coroutine *gen;         // 被内联的生成器
-    Instruction *caller_pc; // FORITER：紧随的 JMP exit；CALL：CALL 下一指令
-    uint8_t reg;            // 调用方接收槽（FORITER 循环变量 / CALL 目标寄存器）
-    uint8_t mode;           // 0=FORITER（两出口跳过 JMP）、1=CALL（统一续 caller_pc）
-    uint8_t op;             // CALL 模式：PyResumeKind（SEND/NEXT；决定耗尽语义）
-    uint32_t gen_roots_n0;  // 生成器进入内联时的 roots_n：yield/耗尽时收口
-};
+;
 
 // 禁 GC 守卫：RAII 自身保存进入时的计数并在析构恢复（嵌套按栈序），VM 只保留活动深度计数。
 
@@ -1449,8 +1440,6 @@ struct VM {
     // 协程机制（生成器切换常读）
     ResumeFrame *resume_top;
     uint32_t native_depth; // pyl_call 嵌套深度（跨 native yield 守卫）
-    InlineResume *inl_top;
-    uint32_t inl_n;
     uint32_t cmp_depth; // pyl_eq / pyl_cmp / pyl_hash 容器递归深度护栏
                         // 调用尾闸门据此判定——采样以安全点为节拍，启用期不得跳过
     // ================= 温区（宿主/诊断/调试/生命周期；非指令级热路径）=================
@@ -1496,7 +1485,6 @@ struct VM {
     // ---- per-VM 状态 ----
     uint64_t rng_state;       // random 内核状态（xorshift64*；每 VM 独立）
     uint64_t throw_count;     // 诊断计数：pyl_throw 调用次数（W2b 回归：API 边界不重复抛）
-    uint64_t inl_call_count;  // 诊断计数：CALL 边界内联协程恢复次数（W5a 回归）
     void *ext_states;         // 插件私有状态链（.pil 经 api->vm_state_get/set；vm_destroy 释放）
     void *green_rt;           // 原生 GreenThread 调度器状态（fiber_mod.cpp；vm_destroy 释放）
     uint32_t recursion_limit; // sys.get/setrecursionlimit（API 记录值；安全上限由 PYL_MAX_FRAME_DEPTH/入口守卫把守）
@@ -1539,7 +1527,6 @@ struct VM {
     // ================= 冷区（大数组置于尾部：避免把热字段挤出早期 cache line）=================
     Value compile_roots[256];
     uint32_t compile_roots_n;
-    InlineResume inl_pool[16];
     Str *small_int_strs[8208];
     uint32_t small_int_strs_hi; // 已用槽上界（-16..8191 缓存；GC 根扫描只扫 [0,hi)）
     U32Str *small_cp_strs[128]; // 0..127 单码点 u32str 缓存（迭代/下标免分配；GC 根扫描只扫 [0,hi)）

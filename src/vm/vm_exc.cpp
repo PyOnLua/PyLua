@@ -451,53 +451,7 @@ bool unwind_find(VM &vm, CallInfo *entry_ci, CallInfo **ci_io, Value **base_io, 
         CallInfo *ci = vm.co->ci;
         if (ci == entry_ci)
             return false; // 本层 execute 责任边界
-        if (ci == &vm.co->base_ci && vm.inl_top && vm.inl_top->gen == vm.co) {
-            InlineResume *ir = vm.inl_top;
-            Coroutine *gen = vm.co;
-            Coroutine *caller = gen->prev;
-            // 先完成协程回切与状态复位（不可抛），再做可分配的 PEP 479 转换：转换抛错
-            // （如 OOM）时协程/内联栈已一致，不会留下 CO_RUNNING 的悬滞生成器（审计-16 C4）。
-            gen->status = CO_DEAD;
-            gen->active_frames = 0;
-            stack_shrink_top(gen, 0); // 清理首帧参绑失败遗留的栈槽根
-            gen->roots_n = 0;
-            gen->err_flag = 1;
-            gen->pending_exc = VAL_NONE;
-            gen->resume_arg = VAL_NONE;
-            gen->gen_func = VAL_NONE;
-            gen->gen_args = nullptr;
-            vm.inl_n--;
-            vm.inl_top = ir->prev;
-            vm.resume_top = ir->rf.prev;
-            if (caller) {
-                caller->status = CO_RUNNING;
-                caller->roots_n = ir->rf.roots_n0;
-                vm.co = caller;
-            }
-            vm.err = gen_stopiter_to_runtime(vm, vm.err); // PEP 479：内联路径同 pyl_resume 口径
-            if (ir->op == (uint8_t)PY_RESUME_CLOSE && pyl_exc_is_genexit(vm, vm.err)) {
-                // close() 中 GeneratorExit 正常穿出生成器：同 m_gen_close 吞掉并返回 None。
-                gen->yield_value = VAL_NONE;
-                gen->err_flag = 0;
-                tb_pending_clear(vm);
-                vm.tb.len = 0;
-                vm.err = VAL_NONE;
-                vm_clear_err_pending(vm);
-                vm.mon_throw = 0;
-                if (caller && caller->ci) {
-                    CallInfo *cci = caller->ci;
-                    cci->base[ir->reg] = VAL_NONE;
-                    *ci_io = cci;
-                    *base_io = cci->base;
-                    *proto_io = cci->proto;
-                    *pc_io = ir->caller_pc;
-                    return true;
-                }
-            }
-            gen->yield_value = vm.err;
-            gc_barrier(vm, (GCObject *)gen, gen->yield_value);
-            continue; // 回到循环顶部：ci 取调用方当前帧，继续 unwind
-        }
+
         Proto *p = ci->proto;
         if (p && ci->saved_pc > p->code) {
             uint32_t fault = (uint32_t)(ci->saved_pc - p->code) - 1;

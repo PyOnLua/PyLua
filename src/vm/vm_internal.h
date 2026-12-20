@@ -101,13 +101,7 @@ inline void ci_free(VM& vm, CallInfo* ci) {
 Upvalue* find_open_upval(VM& vm, uint32_t slot_idx);
 void close_upvals_from(VM& vm, Value* from);
 Value find_active_exc(VM& vm);
-void unwind_inline_resumes_to(VM& vm, InlineResume* stop_top, uint32_t stop_n,
-                              ResumeFrame* stop_resume_top, Coroutine* entry_co, Value exc);
 void co_finalize_dead(VM& vm, Coroutine* co);
-bool inl_resume_begin(VM& vm, Coroutine* g, Instruction* caller_pc, uint8_t reg,
-                      uint8_t mode, uint8_t kind, Value arg, InlineResume** out_ir);
-bool inl_try_close_generator(VM& vm, Value selfv, Instruction* pc_at, uint8_t reg);
-void inl_resume_end(VM& vm, InlineResume* ir, bool has_value, Value v);
 bool pyl_green_preempt_take(VM& vm, Instruction* pc, CallInfo* ci);
 
 // ---- vm_exc.cpp ----
