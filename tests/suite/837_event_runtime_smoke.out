@@ -1,0 +1,7 @@
+r 1
+handle True True
+post True
+dispatch 1
+mail 3 42 42
+flags True
+pending False

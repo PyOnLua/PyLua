@@ -461,7 +461,13 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->main_co.green_context = VAL_NONE;
     vm->main_co.green_state = 0;
     vm->main_co.green_wake_kind = 0;
+    vm->main_co.fiber_id = 0;
+    vm->main_co.fiber_generation = 0;
+    vm->main_co.green_wait_token = 0;
+    vm->main_co.pending_event_flags = 0;
+    vm->main_co.event_mailbox = nullptr;
     vm->green_rt = nullptr;
+    vm->event_disp = nullptr;
     vm->shutdown_state = VMS_RUNNING;
     if (!pyl_fiber_ctx_init_main(*vm)) {
         fprintf(stderr, "pylua: fatal: failed to initialize main fiber context\n");
@@ -726,6 +732,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     // 引导期全程冻结 GC：避免把 Type/Module 等非移动对象提前晋升 OLD，而它们的
     // dict/globals 仍是 movable young 对象（OLD→young 边未登记，首次搬迁即悬垂）。
     vm_bootstrap(*vm); // 方法表 + 标准库 + prelude（异常类层级）
+    pyl_event_register(*vm, &vm->main_co);
     vm->gc.freeze--;
     return vm;
 }
@@ -750,6 +757,8 @@ void vm_destroy(VM *vm) {
     gc_free_all(*vm);
     gc_heap_destroy(*vm);
     rt_fiber_green_destroy(*vm);
+    pyl_event_unregister(*vm, &vm->main_co);
+    pyl_event_destroy(*vm);
     pyl_fiber_ctx_destroy_main(*vm);
     vm->shutdown_state = VMS_DESTROYING;
     // 插件私有状态在 GC 全清之后释放：T_PLUGIN 的 free 钩子（ctypes 闭包归还空闲槽等）需要状态仍有效

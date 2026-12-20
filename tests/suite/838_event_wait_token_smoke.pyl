@@ -1,0 +1,30 @@
+import fiber
+import greenthread as gt
+
+res = []
+holder = [None, None]
+
+def blocker():
+    gt.sleep(0.02)
+    return "late"
+
+def waiter():
+    tb = holder[0]
+    r = fiber._sched_wait(0, tb._ft)
+    res.append(r)
+
+def poster():
+    tw = holder[1]
+    h = fiber._event_handle(tw._ft)
+    tok = fiber._event_wait_token(tw._ft)
+    fiber._event_post(h[0], h[1], 3, 111, 0, 123)  # stale token: must be ignored
+    fiber._event_post(h[0], h[1], 3, 99, 0, tok)   # matching token: wake with 99
+
+tb = gt.spawn(blocker)
+tw = gt.spawn(waiter)
+tp = gt.spawn(poster)
+holder[0] = tb
+holder[1] = tw
+gt.run()
+print("res", res)
+print("waiter", tw.done, tw.error)

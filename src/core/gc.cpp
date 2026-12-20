@@ -7,6 +7,7 @@
 //   · 分配、屏障、minor/full/增量步进、统计与配置的转发。
 // ============================================================================
 #include "../pyl.h"
+#include "fiber_event.h"
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -548,6 +549,11 @@ static void gc_trav_coroutine(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
         gc_mark_value(v, &co->green_wake);
         gc_mark_value(v, &co->green_context);
     }
+    if (co->event_mailbox) {
+        for (auto &ev : co->event_mailbox->events)
+            if (ev.vm_value != VAL_NONE)
+                gc_mark_value(v, &ev.vm_value);
+    }
     for (Upvalue *u = co->open_upvals; u; u = u->next_open) {
         Upvalue *up = u;
         gc_mark_obj(v, &up);
@@ -616,6 +622,11 @@ static void gc_rescan_coroutines_minor(VM &vm) {
             scan_slot(&co->green_error, &young);
             scan_slot(&co->green_wake, &young);
             scan_slot(&co->green_context, &young);
+        }
+        if (co->event_mailbox) {
+            for (auto &ev : co->event_mailbox->events)
+                if (ev.vm_value != VAL_NONE)
+                    scan_slot(&ev.vm_value, &young);
         }
     }
 }
@@ -731,6 +742,11 @@ static void gc_mark_roots(VM &vm, bool minor) {
         gc_mark_obj(vm, &vm.main_co.fiber_cleanup);
     if (v_is_ptr(vm.main_co.green_context))
         gc_mark_value(vm, &vm.main_co.green_context);
+    if (vm.main_co.event_mailbox) {
+        for (auto &ev : vm.main_co.event_mailbox->events)
+            if (ev.vm_value != VAL_NONE)
+                gc_mark_value(vm, &ev.vm_value);
+    }
     // main 协程的 CI_INIT_RET 帧 init_self（同 gc_trav_coroutine：脚本覆盖 base[0] 时仍须有根）
     for (CallInfo *c = vm.main_co.base_ci.next; c; c = c->next) {
         if (ci_init_ret(c))
@@ -1233,6 +1249,7 @@ static void gc_free_coroutine(VM &vm, GCObject *o) {
     // 先断开本协程栈上的 open upvalue 指针（存活 Upvalue 已在 gc_before_sweep 闭合；
     // 不可在此遍历已释放/已清扫的死亡 Upvalue，否则会写坏空闲槽或把死对象塞进 remembered_）。
     co->open_upvals = nullptr;
+    pyl_event_unregister(vm, co);
     if (co->fiber_ctx) {
         co->fiber_ctx->destroy();
         delete co->fiber_ctx;
@@ -2503,6 +2520,8 @@ void pyl_gc_set_young_auto(VM &vm, bool on) { vm.gc.young_auto = on ? 1 : 0; }
 
 // 显式 safepoint / pyl_gc_poll 的入口在 pyl.h 内联（gc_due 门控）；此处只保留 native 轮询语义。
 void pyl_gc_poll(VM &vm) {
+    if (__builtin_expect(pyl_event_has_pending(vm), 0))
+        pyl_event_dispatch(vm);
     gc_assert_allowed(vm, "pyl_gc_poll");
     gc_safepoint(vm);
 }

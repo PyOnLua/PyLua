@@ -59,6 +59,8 @@ using mm::vtag;
 struct Type;
 struct Shape;
 struct AddrRootNode;
+struct FiberMailbox;
+struct VMEventDispatcher;
 template <class T> class Handle;
 template <class T> class Root;
 
@@ -1072,6 +1074,11 @@ struct Coroutine {
     List *fiber_cleanup;      // Cleanup Registry：Fiber 结束/关闭时逆序执行的回调列表
     uint8_t green_state;      // 0=running/ready 1=completed 2=failed 3=waiting
     uint8_t green_wake_kind;  // 0=value 1=error
+    uint64_t fiber_id;
+    uint32_t fiber_generation;
+    uint64_t green_wait_token;
+    uint32_t pending_event_flags;
+    FiberMailbox *event_mailbox;
 };
 
 enum VMShutdownState : uint8_t {
@@ -1501,6 +1508,7 @@ struct VM {
     uint64_t throw_count;     // 诊断计数：pyl_throw 调用次数（W2b 回归：API 边界不重复抛）
     void *ext_states;         // 插件私有状态链（.pil 经 api->vm_state_get/set；vm_destroy 释放）
     void *green_rt;           // 原生 GreenThread 调度器状态（fiber_mod.cpp；vm_destroy 释放）
+    VMEventDispatcher *event_disp; // 事件运行时（ExternalEventQueue/Mailbox/等待节点注册表）
     uint8_t shutdown_state;   // VMShutdownState（生命周期分阶段关闭）
     uint32_t recursion_limit; // sys.get/setrecursionlimit（API 记录值；安全上限由 PYL_MAX_FRAME_DEPTH/入口守卫把守）
     uint32_t call_depth;      // P0：CallDepthGuard 当前嵌套深度（C++ 调用入口/回调桥）
@@ -2305,6 +2313,11 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> args);
 bool pyl_fiber_ctx_init_main(VM &vm);
 void pyl_fiber_ctx_destroy_main(VM &vm);
 void rt_fiber_green_destroy(VM &vm);
+void pyl_event_register(VM &vm, Coroutine *co);
+void pyl_event_unregister(VM &vm, Coroutine *co);
+void pyl_event_destroy(VM &vm);
+bool pyl_event_has_pending(VM &vm);
+int pyl_event_dispatch(VM &vm);
 void pyl_gen_close_for_gc(VM &vm, Coroutine *co); // GC 终结：执行 finally（静默吞异常）
 Value pyl_arith(VM &vm, Op op, Value a, Value b);
 Value pyl_arith_inplace(VM &vm, Op op, Value a, Value b);

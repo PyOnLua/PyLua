@@ -349,7 +349,13 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     co->green_context = VAL_NONE;
     co->green_state = 0;
     co->green_wake_kind = 0;
+    co->fiber_id = 0;
+    co->fiber_generation = 0;
+    co->green_wait_token = 0;
+    co->pending_event_flags = 0;
+    co->event_mailbox = nullptr;
     gc_track_coroutine(vm, (GCObject *)co);
+    pyl_event_register(vm, co);
     // 协程出生即老年代；终结资格随 CO_SUSPENDED 动态变化，先入候选表避免全老年代复活扫描。
     if (vm.gc.heap)
         vm.gc.heap->note_old_finalizable((GCObject *)co);

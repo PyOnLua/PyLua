@@ -8,6 +8,8 @@
 #include <mutex>
 #include <vector>
 
+#include "../mm/value.h"
+
 namespace pyl {
 
 enum class FiberEventType : uint8_t {
@@ -52,6 +54,8 @@ struct FiberEvent {
     uint64_t sequence = 0;
     uint64_t wait_token = 0;
     EventPayload payload;
+    // 仅 VM 主线程在投递到 Mailbox 后写入（外部线程必须保持 VAL_NONE）；GC 扫描此槽。
+    mm::Value vm_value = mm::VAL_NONE;
 };
 
 // 简单 FIFO Mailbox（VM 主线程独占；容量上限/背压由调用方检查）。

@@ -2,13 +2,30 @@
 // 复用栈式 Coroutine/FiberContext：Fiber(fn,*args,**kw) 创建、resume/yield_/current/alive。
 
 #include "stdlib_internal.h"
+#include "../core/fiber_event.h"
 
+#include <algorithm>
 #include <chrono>
 #include <deque>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace pyl {
+
+struct VMEventDispatcher {
+    struct Entry {
+        uint32_t generation = 0;
+        Coroutine *co = nullptr;
+    };
+    ExternalEventQueue queue;
+    std::unordered_map<uint64_t, Entry> registry;
+    uint64_t next_fiber_id = 1;
+    uint32_t next_generation = 1;
+    uint64_t sequence = 0;
+    uint64_t config_version = 0;
+    bool dispatching = false;
+};
 
 static Value nf_fiber(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (nargs < 1)
@@ -201,13 +218,16 @@ struct GreenWait {
     Coroutine *waiter = nullptr;
     uint8_t mode = 0; // 0=join single, 1=wait_any, 2=wait_all, 3=sleep/timer
     std::vector<Coroutine *> targets;
+    uint64_t token = 0;
     uint64_t deadline_ns = 0;
+    WaitNode node; // 等待注册节点（token/单次完成协议）
 };
 
 struct GreenRt {
     std::deque<Coroutine *> ready;
     std::vector<GreenWait> waits;
     bool running = false;
+    uint64_t next_token = 1;
     uint64_t ready_peak = 0;
     uint64_t completed = 0;
     uint64_t failed = 0;
@@ -261,6 +281,8 @@ static bool green_done(Coroutine *co) { return co && (co->green_state == 1 || co
 
 static void green_wake_waiter(VM &vm, GreenWait &w, Value value, uint8_t kind) {
     Coroutine *co = w.waiter;
+    w.node.status = WaitStatus::COMPLETED;
+    w.node.result_kind = kind ? WaitCompleteKind::FAILED : WaitCompleteKind::COMPLETED;
     co->green_wake = value;
     co->green_wake_kind = kind;
     if (v_is_ptr(value))
@@ -322,6 +344,7 @@ static Value nf_sched_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 }
 
 static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
+    pyl_event_dispatch(vm);
     GreenRt *rt = green_rt(vm);
     if (rt->running)
         pyl_error(vm, EXC_RUNTIME, "greenthread scheduler already running");
@@ -330,6 +353,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
     rt->running = true;
     vm.main_co.green_context = green_context_capture(vm);
     while (true) {
+        pyl_event_dispatch(vm);
         uint64_t now = green_now_ns();
         bool woke = false;
         for (size_t i = 0; i < rt->waits.size();) {
@@ -513,9 +537,15 @@ static Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     w.waiter = cur;
     w.mode = (uint8_t)mode;
     w.targets = targets;
+    w.token = rt->next_token++;
+    w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
+    w.node.token = w.token;
+    w.node.status = WaitStatus::PENDING;
+    cur->green_wait_token = w.token;
     rt->waits.push_back(w);
     cur->green_state = 3;
     Value r = green_suspend_current(vm, cur);
+    cur->green_wait_token = 0;
     return r;
 }
 
@@ -535,10 +565,17 @@ static Value nf_sched_sleep(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     GreenWait w;
     w.waiter = cur;
     w.mode = 3;
+    w.token = rt->next_token++;
     w.deadline_ns = green_now_ns() + (uint64_t)(secs * 1e9);
+    w.node.fiber = FiberHandle{cur->fiber_id, cur->fiber_generation};
+    w.node.token = w.token;
+    w.node.status = WaitStatus::PENDING;
+    cur->green_wait_token = w.token;
     rt->waits.push_back(w);
     cur->green_state = 3;
-    return green_suspend_current(vm, cur);
+    Value r = green_suspend_current(vm, cur);
+    cur->green_wait_token = 0;
+    return r;
 }
 
 static Value nf_sched_state(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -560,6 +597,262 @@ static Value nf_sched_stats(VM &vm, uint32_t, int, Handle<Dict>) {
 }
 
 } // namespace
+
+// ===========================================================================
+// 事件运行时：VMEventDispatcher / ExternalEventQueue / FiberMailbox / WaitNode
+// ===========================================================================
+static int event_priority(FiberEventType t) {
+    switch (t) {
+    case FiberEventType::CANCEL:
+    case FiberEventType::THROW:
+    case FiberEventType::INTERRUPT:
+        return 0;
+    case FiberEventType::WAKE:
+    case FiberEventType::TASK_COMPLETED:
+    case FiberEventType::TASK_FAILED:
+    case FiberEventType::TIMEOUT:
+        return 1;
+    case FiberEventType::CONFIG_CHANGED:
+        return 2;
+    case FiberEventType::USER_MESSAGE:
+        return 3;
+    }
+    return 4;
+}
+
+static bool event_wake_waiting(VM &vm, Coroutine *co, FiberEvent &ev) {
+    GreenRt *rt = green_rt(vm);
+    for (size_t i = 0; i < rt->waits.size(); ++i) {
+        GreenWait &w = rt->waits[i];
+        if (w.waiter != co)
+            continue;
+        if (ev.wait_token != 0 && w.token != ev.wait_token)
+            return false;
+        uint8_t kind = 0;
+        Value wake = VAL_NONE;
+        switch (ev.type) {
+        case FiberEventType::TASK_COMPLETED:
+            wake = pyl_int(vm, (int64_t)ev.payload.a);
+            break;
+        case FiberEventType::TASK_FAILED:
+            wake = pyl_make_exc(vm, EXC_RUNTIME, "fiber task failed");
+            kind = 1;
+            break;
+        case FiberEventType::CANCEL:
+            wake = pyl_make_exc(vm, EXC_RUNTIME, "fiber cancelled");
+            kind = 1;
+            break;
+        case FiberEventType::THROW:
+            wake = pyl_make_exc(vm, EXC_RUNTIME, "fiber event throw");
+            kind = 1;
+            break;
+        case FiberEventType::TIMEOUT:
+        case FiberEventType::WAKE:
+            wake = VAL_NONE;
+            break;
+        default:
+            wake = pyl_int(vm, (int64_t)ev.payload.a);
+            break;
+        }
+        w.node.status = WaitStatus::COMPLETED;
+        w.node.result_kind = kind ? WaitCompleteKind::FAILED : WaitCompleteKind::COMPLETED;
+        w.node.result_a = ev.payload.a;
+        w.node.result_b = ev.payload.b;
+        green_wake_waiter(vm, w, wake, kind);
+        rt->waits[i] = rt->waits.back();
+        rt->waits.pop_back();
+        return true;
+    }
+    return false;
+}
+
+static void event_deliver_one(VM &vm, VMEventDispatcher &d, FiberEvent &ev) {
+    auto it = d.registry.find(ev.target.id);
+    if (it == d.registry.end() || it->second.generation != ev.target.generation ||
+        !it->second.co || it->second.co->status == CO_DEAD) {
+        ev.payload.clear();
+        return;
+    }
+    Coroutine *co = it->second.co;
+    if (ev.type == FiberEventType::CONFIG_CHANGED)
+        d.config_version = ev.payload.a;
+    if (co->green_state == 3) {
+        if (ev.wait_token != 0 && ev.wait_token != co->green_wait_token) {
+            ev.payload.clear(); // 迟到事件：token 不匹配，忽略
+            return;
+        }
+        if (event_wake_waiting(vm, co, ev)) {
+            ev.payload.clear();
+            return;
+        }
+    }
+    co->pending_event_flags |= (1u << (uint8_t)ev.type);
+    if (!co->event_mailbox) {
+        co->event_mailbox = new FiberMailbox();
+        co->event_mailbox->capacity = 256;
+    }
+    if (ev.type == FiberEventType::TASK_COMPLETED || ev.type == FiberEventType::USER_MESSAGE)
+        ev.vm_value = pyl_int(vm, (int64_t)ev.payload.a);
+    else if (ev.type == FiberEventType::TASK_FAILED)
+        ev.vm_value = pyl_make_exc(vm, EXC_RUNTIME, "fiber task failed");
+    if (v_is_ptr(ev.vm_value))
+        gc_barrier(vm, (GCObject *)co, ev.vm_value);
+    if (!co->event_mailbox->push(ev))
+        ev.payload.clear();
+}
+
+void pyl_event_register(VM &vm, Coroutine *co) {
+    if (!co)
+        return;
+    if (!vm.event_disp)
+        vm.event_disp = new VMEventDispatcher();
+    VMEventDispatcher &d = *vm.event_disp;
+    if (co->fiber_id == 0) {
+        co->fiber_id = d.next_fiber_id++;
+        co->fiber_generation = d.next_generation++;
+    }
+    d.registry[co->fiber_id] = VMEventDispatcher::Entry{co->fiber_generation, co};
+}
+
+void pyl_event_unregister(VM &vm, Coroutine *co) {
+    if (!co)
+        return;
+    if (vm.event_disp) {
+        VMEventDispatcher &d = *vm.event_disp;
+        auto it = d.registry.find(co->fiber_id);
+        if (it != d.registry.end() && it->second.co == co)
+            d.registry.erase(it);
+    }
+    if (co->event_mailbox) {
+        co->event_mailbox->clear();
+        delete co->event_mailbox;
+        co->event_mailbox = nullptr;
+    }
+    co->fiber_id = 0;
+    co->fiber_generation = 0;
+    co->green_wait_token = 0;
+    co->pending_event_flags = 0;
+}
+
+void pyl_event_destroy(VM &vm) {
+    if (vm.event_disp) {
+        delete vm.event_disp;
+        vm.event_disp = nullptr;
+    }
+}
+
+bool pyl_event_has_pending(VM &vm) {
+    return vm.event_disp && ((VMEventDispatcher *)vm.event_disp)->queue.size() != 0;
+}
+
+int pyl_event_dispatch(VM &vm) {
+    if (!vm.event_disp)
+        return 0;
+    VMEventDispatcher &d = *vm.event_disp;
+    if (d.dispatching)
+        return 0;
+    FiberEvent tmp;
+    std::vector<FiberEvent> batch;
+    while (d.queue.pop(tmp)) {
+        tmp.sequence = ++d.sequence;
+        batch.push_back(tmp);
+    }
+    if (batch.empty())
+        return 0;
+    d.dispatching = true;
+    std::stable_sort(batch.begin(), batch.end(), [](const FiberEvent &a, const FiberEvent &b) {
+        return event_priority(a.type) < event_priority(b.type);
+    });
+    int n = 0;
+    try {
+        for (auto &ev : batch) {
+            event_deliver_one(vm, d, ev);
+            n++;
+        }
+    } catch (...) {
+        d.dispatching = false;
+        for (auto &ev : batch)
+            ev.payload.clear();
+        throw;
+    }
+    d.dispatching = false;
+    return n;
+}
+
+static uint64_t arg_u64(VM &vm, uint32_t args_base, int nargs, int idx, uint64_t def = 0) {
+    if (idx >= nargs)
+        return def;
+    Value v = vm.co->vs.slots[args_base + idx];
+    if (v_is_int(v))
+        return (uint64_t)v_int(v);
+    if (v_is_double(v))
+        return (uint64_t)v_dbl(v);
+    return def;
+}
+
+static Value nf_event_handle(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "_event_handle(fiber)");
+    Coroutine *co = as_coro_arg(vm, args_base, "_event_handle");
+    Value vals[2] = {pyl_int(vm, (int64_t)co->fiber_id), pyl_int(vm, (int64_t)co->fiber_generation)};
+    return v_ptrv(pyl_new_tuple(vm, vals, 2));
+}
+
+static Value nf_event_wait_token(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "_event_wait_token(fiber)");
+    Coroutine *co = as_coro_arg(vm, args_base, "_event_wait_token");
+    return pyl_int(vm, (int64_t)co->green_wait_token);
+}
+
+static Value nf_event_post(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 3)
+        pyl_error(vm, EXC_TYPE, "_event_post(id, generation, type[, a[, b[, wait_token]]])");
+    if (!vm.event_disp)
+        vm.event_disp = new VMEventDispatcher();
+    FiberEvent ev;
+    ev.target.id = arg_u64(vm, args_base, nargs, 0);
+    ev.target.generation = (uint32_t)arg_u64(vm, args_base, nargs, 1);
+    ev.type = (FiberEventType)(uint8_t)arg_u64(vm, args_base, nargs, 2);
+    ev.payload.a = arg_u64(vm, args_base, nargs, 3);
+    ev.payload.b = arg_u64(vm, args_base, nargs, 4);
+    ev.wait_token = arg_u64(vm, args_base, nargs, 5);
+    bool ok = ((VMEventDispatcher *)vm.event_disp)->queue.push(ev);
+    return ok ? VAL_TRUE : VAL_FALSE;
+}
+
+static Value nf_event_dispatch(VM &vm, uint32_t, int, Handle<Dict>) {
+    return pyl_int(vm, (int64_t)pyl_event_dispatch(vm));
+}
+
+static Value nf_event_pending(VM &vm, uint32_t, int, Handle<Dict>) {
+    return pyl_event_has_pending(vm) ? VAL_TRUE : VAL_FALSE;
+}
+
+static Value nf_pending_flags(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "_pending_flags(fiber)");
+    Coroutine *co = as_coro_arg(vm, args_base, "_pending_flags");
+    return pyl_int(vm, (int64_t)co->pending_event_flags);
+}
+
+static Value nf_mailbox_pop(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "_mailbox_pop(fiber)");
+    Coroutine *co = as_coro_arg(vm, args_base, "_mailbox_pop");
+    if (!co->event_mailbox || co->event_mailbox->empty())
+        return VAL_NONE;
+    FiberEvent ev;
+    if (!co->event_mailbox->pop(ev))
+        return VAL_NONE;
+    Value vmval = ev.vm_value;
+    Root<Value> rv(vm, vmval);
+    Value vals[6] = {pyl_int(vm, (int64_t)(uint8_t)ev.type), pyl_int(vm, (int64_t)ev.sequence),
+                     pyl_int(vm, (int64_t)ev.wait_token), pyl_int(vm, (int64_t)ev.payload.a),
+                     pyl_int(vm, (int64_t)ev.payload.b), rv.get()};
+    ev.payload.clear();
+    return v_ptrv(pyl_new_tuple(vm, vals, 6));
+}
 
 void rt_fiber_green_destroy(VM &vm) {
     if (vm.green_rt) {
@@ -590,6 +883,13 @@ void rt_register_fiber(VM &vm) {
     stdlib_mod_fn(vm, m, "_sched_sleep", nf_sched_sleep);
     stdlib_mod_fn(vm, m, "_sched_state", nf_sched_state);
     stdlib_mod_fn(vm, m, "_sched_stats", nf_sched_stats);
+    stdlib_mod_fn(vm, m, "_event_handle", nf_event_handle);
+    stdlib_mod_fn(vm, m, "_event_wait_token", nf_event_wait_token);
+    stdlib_mod_fn(vm, m, "_event_post", nf_event_post);
+    stdlib_mod_fn(vm, m, "_event_dispatch", nf_event_dispatch);
+    stdlib_mod_fn(vm, m, "_event_pending", nf_event_pending);
+    stdlib_mod_fn(vm, m, "_pending_flags", nf_pending_flags);
+    stdlib_mod_fn(vm, m, "_mailbox_pop", nf_mailbox_pop);
     // getattr(fiber, 'yield') 形式（Python 语法不能直接写 fiber.yield）
     pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "yield", nf_yield);
 }
