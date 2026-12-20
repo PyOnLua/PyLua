@@ -98,6 +98,34 @@ static Value nf_enable_preempt(VM &vm, uint32_t args_base, int nargs, Handle<Dic
     return VAL_NONE;
 }
 
+static Value nf_defer(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "fiber.defer(callback) requires callback");
+    Coroutine *co = vm.co;
+    if (!co)
+        pyl_error(vm, EXC_RUNTIME, "fiber.defer: no current fiber");
+    Value cb = vm.co->stack[args_base];
+    if (!co->fiber_cleanup) {
+        List *l = pyl_new_list(vm);
+        co->fiber_cleanup = l;
+        gc_barrier(vm, (GCObject *)co, v_ptrv(l));
+    }
+    Root<List> rl(vm, co->fiber_cleanup);
+    Root<Value> rcb(vm, cb);
+    {
+        NoGCGuard ng(vm);
+        list_push(vm, rl.raw(ng), rcb.get());
+    }
+    return VAL_NONE;
+}
+
+static Value nf_vm_state(VM &vm, uint32_t, int, Handle<Dict>) {
+    static const char *names[] = {"Running", "Stopping", "Cancelling", "Draining", "Destroying", "Stopped"};
+    uint8_t st = vm.shutdown_state;
+    const char *n = st <= VMS_STOPPED ? names[st] : "?";
+    return v_ptrv(pyl_str_c(vm, n));
+}
+
 static Dict *ensure_fiber_locals(VM &vm) {
     Coroutine *co = vm.co;
     if (!co)
@@ -550,6 +578,8 @@ void rt_register_fiber(VM &vm) {
     stdlib_mod_fn(vm, m, "local_get", nf_local_get);
     stdlib_mod_fn(vm, m, "local_delete", nf_local_delete);
     stdlib_mod_fn(vm, m, "local_clear", nf_local_clear);
+    stdlib_mod_fn(vm, m, "defer", nf_defer);
+    stdlib_mod_fn(vm, m, "vm_state", nf_vm_state);
     stdlib_mod_fn(vm, m, "_sched_add", nf_sched_add);
     stdlib_mod_fn(vm, m, "_sched_run", nf_sched_run);
     stdlib_mod_fn(vm, m, "_sched_wait", nf_sched_wait);

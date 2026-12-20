@@ -342,6 +342,7 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     co->no_switch_depth = 0;
     co->held_lock_count = 0;
     co->fiber_locals = nullptr;
+    co->fiber_cleanup = nullptr;
     co->green_result = VAL_NONE;
     co->green_error = VAL_NONE;
     co->green_wake = VAL_NONE;
@@ -475,6 +476,28 @@ static FiberContext *fib_ensure_ctx(VM &vm, Coroutine *co) {
     return ctx;
 }
 
+// Cleanup Registry：Fiber 正常结束/异常/关闭时逆序执行 defer 回调（异常静默丢弃）。
+static void fiber_run_cleanup(VM &vm, Coroutine *co) {
+    while (co->fiber_cleanup && co->fiber_cleanup->size) {
+        List *l = co->fiber_cleanup;
+        uint32_t idx = --l->size;
+        Value cb = l->items[idx];
+        l->items[idx] = VAL_NONE;
+        if (!v_is_ptr(cb))
+            continue;
+        Root<Value> rcb(vm, cb);
+        Value out = VAL_NONE;
+        int rc = pyl_call_status(vm, rcb.get(), nullptr, 0, Handle<Dict>(), &out);
+        if (rc)
+            vm_clear_err_pending(vm);
+        if (vm.co != co) {
+            vm.co = co;
+            co->status = CO_RUNNING;
+        }
+    }
+    co->fiber_cleanup = nullptr;
+}
+
 // Fiber 入口：在独立 C 栈上运行生成器/协程的 VM 执行循环。
 // 每次 yield 后 pylV_execute 返回 ExecOutcome{yielded=1}，本循环切回 caller；
 // 下次 resume 再切回本 Fiber，重复调用 pylV_execute 从 co->pc 继续。
@@ -581,6 +604,11 @@ static void fiber_coroutine_entry(void *arg) {
     }
 
     vm.co = co;
+    // 清理回调以正常调用上下文执行：先收口当前异常 pending（错误值已存入 out/err）。
+    vm_clear_err_pending(vm);
+    vm.err = VAL_NONE;
+    vm.mon_throw = 0;
+    fiber_run_cleanup(vm, co);
     co_finalize_dead(vm, co);
     if (err) {
         vm_clear_err_pending(vm);

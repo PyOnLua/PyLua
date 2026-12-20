@@ -1,0 +1,9 @@
+r1 1
+r2 2
+clean ['c2', 'c1']
+g1 1
+caught x
+clean2 ['c2', 'c1', 'err']
+h1 1
+clean3 ['c2', 'c1', 'err', 'gc']
+state Running

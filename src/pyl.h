@@ -1066,8 +1066,18 @@ struct Coroutine {
     Value green_error;
     Value green_wake;
     Value green_context;      // contextvars.Context 绑定（跨 GreenThread 恢复切换）
+    List *fiber_cleanup;      // Cleanup Registry：Fiber 结束/关闭时逆序执行的回调列表
     uint8_t green_state;      // 0=running/ready 1=completed 2=failed 3=waiting
     uint8_t green_wake_kind;  // 0=value 1=error
+};
+
+enum VMShutdownState : uint8_t {
+    VMS_RUNNING = 0,
+    VMS_STOPPING,
+    VMS_CANCELLING,
+    VMS_DRAINING,
+    VMS_DESTROYING,
+    VMS_STOPPED
 };
 
 // ---- 调试体系：监控事件 / 帧对象 ----
@@ -1488,6 +1498,7 @@ struct VM {
     uint64_t throw_count;     // 诊断计数：pyl_throw 调用次数（W2b 回归：API 边界不重复抛）
     void *ext_states;         // 插件私有状态链（.pil 经 api->vm_state_get/set；vm_destroy 释放）
     void *green_rt;           // 原生 GreenThread 调度器状态（fiber_mod.cpp；vm_destroy 释放）
+    uint8_t shutdown_state;   // VMShutdownState（生命周期分阶段关闭）
     uint32_t recursion_limit; // sys.get/setrecursionlimit（API 记录值；安全上限由 PYL_MAX_FRAME_DEPTH/入口守卫把守）
     uint32_t call_depth;      // P0：CallDepthGuard 当前嵌套深度（C++ 调用入口/回调桥）
     uint32_t reentry_depth;   // P0：ReentryGuard 当前重入嵌套深度

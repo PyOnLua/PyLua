@@ -454,6 +454,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->main_co.no_switch_depth = 0;
     vm->main_co.held_lock_count = 0;
     vm->main_co.fiber_locals = nullptr;
+    vm->main_co.fiber_cleanup = nullptr;
     vm->main_co.green_result = VAL_NONE;
     vm->main_co.green_error = VAL_NONE;
     vm->main_co.green_wake = VAL_NONE;
@@ -461,6 +462,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->main_co.green_state = 0;
     vm->main_co.green_wake_kind = 0;
     vm->green_rt = nullptr;
+    vm->shutdown_state = VMS_RUNNING;
     if (!pyl_fiber_ctx_init_main(*vm)) {
         fprintf(stderr, "pylua: fatal: failed to initialize main fiber context\n");
         abort();
@@ -731,8 +733,10 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
 void vm_destroy(VM *vm) {
     if (!vm)
         return;
+    vm->shutdown_state = VMS_STOPPING;
     pyl_threads_note_vm_destroy(*vm); // threads：清除指向本 VM 的等待登记（先于 aio 释放）
     pyl_aio_destroy(*vm);             // aio 底座（per-VM；登记过跨线程唤醒的保留句柄）
+    vm->shutdown_state = VMS_CANCELLING;
     free(vm->script_dir);             // import 查找根（spawn 子 VM 继承时 malloc）
     if (vm->weak_pending) {
         vm->alloc_fn(vm->alloc_ud, vm->weak_pending, 0, 0);
@@ -741,11 +745,13 @@ void vm_destroy(VM *vm) {
     prof_destroy(*vm);
     pyl_zip_destroy(*vm);
     mon_destroy(*vm); // 监控状态：先摘 vm.mon（对象本身随 gc_free_all 回收）
+    vm->shutdown_state = VMS_DRAINING;
     // 释放所有 GC 对象（含子结构）；Heap 的 destroy_all 在 gc_free_all 内完成。
     gc_free_all(*vm);
     gc_heap_destroy(*vm);
     rt_fiber_green_destroy(*vm);
     pyl_fiber_ctx_destroy_main(*vm);
+    vm->shutdown_state = VMS_DESTROYING;
     // 插件私有状态在 GC 全清之后释放：T_PLUGIN 的 free 钩子（ctypes 闭包归还空闲槽等）需要状态仍有效
     pyl_vm_state_destroy(*vm);
     // v5：插件类型缓存节点（Type 本体已随 gc_free_all 回收——节点只 free，不解引用）
@@ -786,6 +792,7 @@ void vm_destroy(VM *vm) {
         vm->alloc_fn(vm->alloc_ud, vm->tb_frames, (size_t)vm->tb_frames_cap * sizeof(TbFrame), 0);
         vm->tb_frames = nullptr;
     }
+    vm->shutdown_state = VMS_STOPPED;
     free(vm);
 }
 

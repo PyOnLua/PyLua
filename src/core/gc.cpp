@@ -540,6 +540,8 @@ static void gc_trav_coroutine(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
     gc_mark_value(v, &co->pending_exc);
     if (co->fiber_locals)
         gc_mark_obj(v, &co->fiber_locals);
+    if (co->fiber_cleanup)
+        gc_mark_obj(v, &co->fiber_cleanup);
     if (co->green_mode) {
         gc_mark_value(v, &co->green_result);
         gc_mark_value(v, &co->green_error);
@@ -607,6 +609,8 @@ static void gc_rescan_coroutines_minor(VM &vm) {
             gc_mark_obj(vm, &co->gen_args);
         if (co->fiber_locals)
             gc_mark_obj(vm, &co->fiber_locals);
+        if (co->fiber_cleanup)
+            gc_mark_obj(vm, &co->fiber_cleanup);
         if (co->green_mode) {
             scan_slot(&co->green_result, &young);
             scan_slot(&co->green_error, &young);
@@ -723,6 +727,8 @@ static void gc_mark_roots(VM &vm, bool minor) {
     }
     if (vm.main_co.fiber_locals)
         gc_mark_obj(vm, &vm.main_co.fiber_locals);
+    if (vm.main_co.fiber_cleanup)
+        gc_mark_obj(vm, &vm.main_co.fiber_cleanup);
     if (v_is_ptr(vm.main_co.green_context))
         gc_mark_value(vm, &vm.main_co.green_context);
     // main 协程的 CI_INIT_RET 帧 init_self（同 gc_trav_coroutine：脚本覆盖 base[0] 时仍须有根）

@@ -1,0 +1,42 @@
+import fiber
+import gc
+
+out = []
+
+def f():
+    fiber.defer(lambda: out.append("c1"))
+    fiber.defer(lambda: out.append("c2"))
+    yield 1
+    return 2
+
+ft = fiber.Fiber(f)
+print("r1", ft.resume())
+print("r2", ft.resume())
+print("clean", out)
+
+def g():
+    fiber.defer(lambda: out.append("err"))
+    yield 1
+    raise ValueError("x")
+
+gg = fiber.Fiber(g)
+print("g1", gg.resume())
+try:
+    gg.resume()
+except ValueError as e:
+    print("caught", str(e))
+print("clean2", out)
+
+def h():
+    fiber.defer(lambda: out.append("gc"))
+    yield 1
+
+def make_h():
+    hh = fiber.Fiber(h)
+    print("h1", hh.resume())
+
+make_h()
+gc.collect()
+gc.collect()
+print("clean3", out)
+print("state", fiber.vm_state())
