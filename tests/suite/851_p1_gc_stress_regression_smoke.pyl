@@ -1,0 +1,53 @@
+import greenthread as gt
+import gc
+
+# Exercise P1 runtime while GC stress safepoints are active.
+gc.stress_on()
+
+def worker(n):
+    total = 0
+    for i in range(n):
+        gt.yield_()
+        total += i
+    return total
+
+t = gt.spawn(worker, 6)
+gt.run()
+print('fiber', t.result == 15)
+
+ch = gt.Channel(1)
+
+def prod():
+    for v in [1, 2, 3]:
+        ch.send(v)
+    ch.close()
+
+def cons():
+    out = []
+    try:
+        while True:
+            out.append(ch.recv())
+    except EOFError:
+        return out
+
+p = gt.spawn(prod)
+c = gt.spawn(cons)
+gt.run()
+print('channel', c.result == [1, 2, 3])
+
+tick = []
+gt.Timer(0.002, lambda: tick.append('t')).start()
+gt.run()
+print('timer', tick == ['t'])
+
+m = gt.FiberMutex()
+m.acquire()
+
+def trylock():
+    return m.acquire(timeout=0.002) is False
+
+tl = gt.spawn(trylock)
+gt.run()
+print('waitq_timeout', tl.result)
+
+gc.stress_off()

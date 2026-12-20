@@ -593,8 +593,25 @@ static void gc_rescan_coroutines_minor(VM &vm) {
         if (!co || co == &vm.main_co)
             continue;
         if (co->status == CO_DEAD) {
+            // 调度器会在 Fiber 死亡后把结果/异常写入 green_result/green_error；dead 协程
+            // 仍可能被脚本 GreenThread 引用（并为 _sched_state 读取），minor 必须同步标记。
             if (v_is_ptr(co->yield_value))
                 gc_mark_value(vm, &co->yield_value);
+            if (co->green_mode) {
+                if (v_is_ptr(co->green_result))
+                    gc_mark_value(vm, &co->green_result);
+                if (v_is_ptr(co->green_error))
+                    gc_mark_value(vm, &co->green_error);
+                if (v_is_ptr(co->green_wake))
+                    gc_mark_value(vm, &co->green_wake);
+                if (v_is_ptr(co->green_context))
+                    gc_mark_value(vm, &co->green_context);
+            }
+            if (co->event_mailbox) {
+                for (auto &ev : co->event_mailbox->events)
+                    if (ev.vm_value != VAL_NONE)
+                        gc_mark_value(vm, &ev.vm_value);
+            }
             continue;
         }
         const bool parked = co->status == CO_SUSPENDED || co->status == CO_NEW;

@@ -422,6 +422,32 @@ static bool green_timer_invoke(VM &vm, uint32_t root_idx, Value *err_out) {
     return true;
 }
 
+static Value green_new_value_tuple(VM &vm, const Value *vals, uint32_t n) {
+    if (n == 0)
+        return v_ptrv(pyl_new_tuple(vm, vals, 0));
+    RootScope scope(vm);
+    std::vector<uint32_t> slots;
+    slots.reserve(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        Value v = vals[i];
+        slots.push_back(scope.slot(v).idx);
+    }
+    Tuple *t = pyl_new_tuple_n(vm, n);
+    Root<Tuple> rt(vm, t);
+    NoGCGuard ng(vm);
+    Tuple *tp = rt.raw(ng);
+    for (uint32_t i = 0; i < n; ++i) {
+        Value v = vm.co->roots[slots[i]];
+        tp->items[i] = v;
+        if (v_is_ptr(v))
+            gc_barrier(vm, (GCObject *)tp, v);
+    }
+    tp->len = n;
+    tp->hash_ok = 0;
+    tp->hash = 0;
+    return v_ptrv(tp);
+}
+
 static void green_timer_erase(VM &vm, GreenRt *rt, uint64_t id) {
     for (size_t i = 0; i < rt->timers_callbacks.size(); ++i) {
         if (rt->timers_callbacks[i].id == id) {
@@ -936,15 +962,10 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
             green_trace(vm, rt, co, GT_RUN, co->green_priority);
             bool err = false;
             Value r = pyl_resume(vm, co, arg, &err);
-            {
-                Value after = green_context_capture(vm);
-                if (v_is_ptr(after)) {
-                    co->green_context = after;
-                    gc_barrier(vm, (GCObject *)co, after);
-                }
-                green_context_set_current(vm, vm.main_co.green_context);
-            }
-            if (co->status == CO_DEAD) {
+            // 先落盘返回值/异常到 co 字段（GC 根），再做可能分配/触发 GC 的 context 捕获，
+            // 避免 GC stress 下 r 仍是未根裸 Value 被搬迁。
+            bool dead = co->status == CO_DEAD;
+            if (dead) {
                 if (err) {
                     co->green_error = r;
                     co->green_state = 2;
@@ -960,21 +981,32 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                     rt->completed++;
                     green_trace(vm, rt, co, GT_DONE, 0);
                 }
-            } else if (co->green_state == 3) {
-                green_trace(vm, rt, co, GT_WAIT, 0);
-            } else {
-                if (co->green_preempted) {
-                    co->green_preempted = 0;
-                    co->green_preempt_count++;
-                    rt->preempt_count++;
-                    green_trace(vm, rt, co, GT_PREEMPT, 0);
-                } else {
-                    rt->yield_count++;
-                    green_trace(vm, rt, co, GT_YIELD, 0);
+            }
+            {
+                Value after = green_context_capture(vm);
+                if (v_is_ptr(after)) {
+                    co->green_context = after;
+                    gc_barrier(vm, (GCObject *)co, after);
                 }
-                co->green_state = 0;
-                co->green_ready_since = rt->aging_epoch;
-                rt->ready.push_back(co);
+                green_context_set_current(vm, vm.main_co.green_context);
+            }
+            if (!dead) {
+                if (co->green_state == 3) {
+                    green_trace(vm, rt, co, GT_WAIT, 0);
+                } else {
+                    if (co->green_preempted) {
+                        co->green_preempted = 0;
+                        co->green_preempt_count++;
+                        rt->preempt_count++;
+                        green_trace(vm, rt, co, GT_PREEMPT, 0);
+                    } else {
+                        rt->yield_count++;
+                        green_trace(vm, rt, co, GT_YIELD, 0);
+                    }
+                    co->green_state = 0;
+                    co->green_ready_since = rt->aging_epoch;
+                    rt->ready.push_back(co);
+                }
             }
         }
     } catch (...) {
@@ -1410,7 +1442,7 @@ static Value nf_sched_state(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
     Value val = co->green_state == 1 ? co->green_result
                                      : (co->green_state == 2 ? co->green_error : VAL_NONE);
     Value vals[2] = {st, val};
-    return v_ptrv(pyl_new_tuple(vm, vals, 2));
+    return green_new_value_tuple(vm, vals, 2);
 }
 
 static Value nf_sched_stats(VM &vm, uint32_t, int, Handle<Dict>) {
@@ -1551,10 +1583,10 @@ static Value nf_sched_wait_graph(VM &vm, uint32_t, int, Handle<Dict>) {
     std::string cycle;
     bool has_cycle = false;
     std::string graph = green_wait_graph_text(rt, &cycle, &has_cycle);
-    Value vals[3] = {has_cycle ? VAL_TRUE : VAL_FALSE,
-                     cycle.empty() ? VAL_NONE : v_ptrv(pyl_str_c(vm, cycle.c_str())),
-                     graph.empty() ? VAL_NONE : v_ptrv(pyl_str_c(vm, graph.c_str()))};
-    return v_ptrv(pyl_new_tuple(vm, vals, 3));
+    Value cstr = cycle.empty() ? VAL_NONE : v_ptrv(pyl_str_c(vm, cycle.c_str()));
+    Value gstr = graph.empty() ? VAL_NONE : v_ptrv(pyl_str_c(vm, graph.c_str()));
+    Value vals[3] = {has_cycle ? VAL_TRUE : VAL_FALSE, cstr, gstr};
+    return green_new_value_tuple(vm, vals, 3);
 }
 
 static Value nf_fiber_frames(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -1574,7 +1606,7 @@ static Value nf_fiber_frames(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
         Value namev = p->qualname ? v_ptrv(p->qualname) : (p->name ? v_ptrv(p->name) : v_ptrv(pyl_str_c(vm, "<module>")));
         Root<Value> rname(vm, namev);
         Value vals[2] = {rname.get(), pyl_int(vm, (int64_t)line)};
-        Value tv = v_ptrv(pyl_new_tuple(vm, vals, 2));
+        Value tv = green_new_value_tuple(vm, vals, 2);
         Root<Value> rtv(vm, tv);
         NoGCGuard ng(vm);
         list_push(vm, rla.raw(ng), rtv.get());
@@ -1601,7 +1633,7 @@ static Value nf_sched_deadlock_info(VM &vm, uint32_t, int, Handle<Dict>) {
     GreenRt *rt = green_rt(vm);
     Value vals[2] = {pyl_int(vm, (int64_t)rt->deadlock_count),
                      rt->deadlock_info.empty() ? VAL_NONE : v_ptrv(pyl_str_c(vm, rt->deadlock_info.c_str()))};
-    return v_ptrv(pyl_new_tuple(vm, vals, 2));
+    return green_new_value_tuple(vm, vals, 2);
 }
 
 } // namespace
@@ -1962,7 +1994,7 @@ static Value nf_mailbox_pop(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
                      pyl_int(vm, (int64_t)ev.wait_token), pyl_int(vm, (int64_t)ev.payload.a),
                      pyl_int(vm, (int64_t)ev.payload.b), rv.get()};
     ev.payload.clear();
-    return v_ptrv(pyl_new_tuple(vm, vals, 6));
+    return green_new_value_tuple(vm, vals, 6);
 }
 
 void rt_fiber_green_destroy(VM &vm) {

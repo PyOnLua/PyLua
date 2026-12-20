@@ -700,6 +700,7 @@ static void fiber_coroutine_entry(void *arg) {
         stack_shrink_top(co, 0);
         out = vm.err;
         err = true;
+        Root<Value> late_root(RootLocalTag{}, vm, out);
         co_finalize_dead(vm, co);
         co->yield_value = out;
         co->err_flag = 1;
@@ -789,6 +790,9 @@ static void fiber_coroutine_entry(void *arg) {
     }
 
     vm.co = co;
+    // out 在 cleanup / PEP479 可能的分配期间必须成根（最终结果/异常已被移出 VM 字段）。
+    // 此处已过 yield 循环，用地址锚根，避免 co_finalize_dead 清 roots_n。
+    Root<Value> out_root(RootLocalTag{}, vm, out);
     // 清理回调以正常调用上下文执行：先收口当前异常 pending（错误值已存入 out/err）。
     vm_clear_err_pending(vm);
     vm.err = VAL_NONE;
