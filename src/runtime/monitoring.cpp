@@ -1010,7 +1010,7 @@ bool mon_c_events_active(VM &vm) {
 
 // native 调用包裹：发 C_RETURN / C_RAISE（仅 profile 的 C 事件活跃时由 precall 调用）
 struct MonNativeCall {
-    NativeFn fn;
+    Native *native;
     uint32_t args_base;
     int nargs;
     Handle<Dict> kw;
@@ -1018,12 +1018,12 @@ struct MonNativeCall {
 };
 static void mon_native_shim(VM &vm, void *ud) {
     MonNativeCall *c = (MonNativeCall *)ud;
-    c->result = c->fn(vm, c->args_base, c->nargs, c->kw);
+    c->result = pyl_native_invoke(vm, c->native, c->args_base, c->nargs, c->kw);
 }
-Value mon_native_call(VM &vm, NativeFn fn, uint32_t args_base, int nargs, Handle<Dict> kw, Value callable, Proto *p,
-                      uint32_t off) {
+Value mon_native_call(VM &vm, Native *native, uint32_t args_base, int nargs, Handle<Dict> kw, Value callable,
+                      Proto *p, uint32_t off) {
     Root<Value> lp_cal(RootLocalTag{}, vm, callable);
-    MonNativeCall c{fn, args_base, nargs, kw, VAL_NONE};
+    MonNativeCall c{native, args_base, nargs, kw, VAL_NONE};
     Value out = VAL_NONE;
     if (pyl_pcall_native(vm, mon_native_shim, &c, &out)) {
         Root<Value> pout(vm, out);

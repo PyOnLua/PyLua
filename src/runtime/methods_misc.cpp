@@ -21,6 +21,9 @@ Native *pyl_reg_native(VM &vm, Handle<Dict> htarget, const char *name, NativeFn 
     n->fn = fn;
     n->user = user;
     n->user_free = nullptr;
+    n->flags = 0;
+    n->mode = NATIVE_SYNC;
+    n->block_fn = nullptr;
     dict_set_str(vm, ::pyl::root_arg(vm, target), n->name, v_ptrv(n));
     return n; // n 已由 target 生根
 }
@@ -600,7 +603,7 @@ static Value method_trampoline(VM &vm, uint32_t args_base, int nargs, Handle<Dic
         pyl_error(vm, EXC_TYPE, "descriptor '%s' of '%s' object is not bound", NM(), payload_owner(vm, kind));
     Root<Value> pi(vm, self);
     vm.co->vs.slots[args_base] = p;
-    return ((Native *)v_ptr(mv))->fn(vm, args_base, nargs, kw);
+    return pyl_native_invoke(vm, (Native *)v_ptr(mv), args_base, nargs, kw);
 }
 
 // slice.indices(length) → (start, stop, step)：钳位规约复用 object.cpp slice_bounds（Unpack+Adjust 等价）；

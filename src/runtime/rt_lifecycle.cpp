@@ -468,6 +468,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->main_co.event_mailbox = nullptr;
     vm->green_rt = nullptr;
     vm->event_disp = nullptr;
+    vm->blocking_rt = nullptr;
     vm->shutdown_state = VMS_RUNNING;
     if (!pyl_fiber_ctx_init_main(*vm)) {
         fprintf(stderr, "pylua: fatal: failed to initialize main fiber context\n");
@@ -753,6 +754,7 @@ void vm_destroy(VM *vm) {
     pyl_zip_destroy(*vm);
     mon_destroy(*vm); // 监控状态：先摘 vm.mon（对象本身随 gc_free_all 回收）
     vm->shutdown_state = VMS_DRAINING;
+    pyl_blocking_destroy(*vm);
     // 释放所有 GC 对象（含子结构）；Heap 的 destroy_all 在 gc_free_all 内完成。
     gc_free_all(*vm);
     gc_heap_destroy(*vm);
@@ -808,6 +810,7 @@ void vm_destroy(VM *vm) {
 void rt_register_import(VM &vm);    // import.cpp
 void rt_run_script_modules(VM &vm); // prelude.cpp：collections/itertools/functools
 void rt_register_fiber(VM &vm);     // fiber_mod.cpp：fiber 模块
+void rt_register_blocking(VM &vm);  // blocking_mod.cpp：_blocking Worker 模块
 
 void vm_bootstrap(VM &vm) {
     rt_register_methods(vm);
@@ -824,6 +827,7 @@ void vm_bootstrap(VM &vm) {
     rt_register_array_core(vm);
     rt_register_lru(vm);
     rt_register_fiber(vm);
+    rt_register_blocking(vm);
     rt_run_script_modules(vm);
 }
 

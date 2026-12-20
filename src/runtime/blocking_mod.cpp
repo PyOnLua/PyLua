@@ -1,0 +1,236 @@
+// blocking_mod.cpp — NATIVE_BLOCKING Worker 池接线、任务表与 await 轮询支持
+
+#include "stdlib_internal.h"
+#include "../core/fiber_worker.h"
+#include "../core/fiber_event.h"
+
+#include <chrono>
+#include <thread>
+#include <unordered_map>
+
+namespace pyl {
+
+struct BlockingJob {
+    BlockingNativeFn fn = nullptr;
+    uint32_t nargs = 0;
+    Value args[8] = {VAL_NONE, VAL_NONE, VAL_NONE, VAL_NONE, VAL_NONE, VAL_NONE, VAL_NONE, VAL_NONE};
+};
+
+struct BlockingEntry {
+    uint8_t state = 0; // 0=pending 1=completed 2=failed
+    uint64_t result = 0;
+    int error = 0;
+    uint64_t target_id = 0;
+    uint32_t target_gen = 0;
+};
+
+struct BlockingState {
+    VM *vm = nullptr;
+    std::mutex mu;
+    std::unordered_map<uint64_t, BlockingEntry> tasks;
+    uint64_t next_id = 1;
+    FiberWorkerPool pool{4, 1024};
+    bool started = false;
+};
+
+static BlockingState *blocking_state(VM &vm) {
+    if (!vm.blocking_rt) {
+        BlockingState *st = new BlockingState();
+        st->vm = &vm;
+        vm.blocking_rt = st;
+    }
+    return (BlockingState *)vm.blocking_rt;
+}
+
+static void blocking_job_run(void *arg, void **result, int *errp) {
+    BlockingJob *job = (BlockingJob *)arg;
+    Value out = VAL_NONE;
+    int err = 0;
+    if (!job || !job->fn)
+        err = 2;
+    else
+        err = job->fn(job->args, job->nargs, &out);
+    // Worker 只允许返回立即数（指针值不得跨线程回到 VM）
+    if (err == 0 && v_is_ptr(out))
+        err = 3;
+    *result = (void *)(uintptr_t)(err == 0 ? out : VAL_NONE);
+    *errp = err;
+    delete job;
+    job = nullptr;
+}
+
+static void blocking_job_done(uint64_t task_id, bool ok, void *result, int error, void *ud) {
+    BlockingState *st = (BlockingState *)ud;
+    uint64_t out = (uint64_t)(uintptr_t)result;
+    uint64_t tid = 0;
+    uint32_t tgen = 0;
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        auto it = st->tasks.find(task_id);
+        if (it == st->tasks.end())
+            return;
+        it->second.state = ok ? 1 : 2;
+        it->second.result = out;
+        it->second.error = ok ? 0 : (error ? error : 1);
+        tid = it->second.target_id;
+        tgen = it->second.target_gen;
+    }
+    if (st->vm && tid)
+        pyl_event_post_raw(*st->vm, tid, tgen, ok ? (uint8_t)FiberEventType::TASK_COMPLETED
+                                                        : (uint8_t)FiberEventType::TASK_FAILED,
+                           out, task_id, 0);
+}
+
+Native *pyl_reg_blocking_native(VM &vm, Handle<Dict> target, const char *name, BlockingNativeFn fn,
+                                uint32_t flags) {
+    Native *n = pyl_reg_native(vm, target, name, nullptr);
+    n->flags = flags | NF_BLOCKING;
+    n->mode = NATIVE_BLOCKING;
+    n->block_fn = fn;
+    return n;
+}
+
+Value pyl_native_invoke(VM &vm, Native *n, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (!n)
+        pyl_error(vm, EXC_TYPE, "native function is null");
+    if (n->mode != NATIVE_BLOCKING)
+        return n->fn(vm, args_base, nargs, kw);
+    if (!n->block_fn)
+        pyl_error(vm, EXC_RUNTIME, "blocking native has no worker function");
+    if (nargs < 0 || nargs > 8)
+        pyl_error(vm, EXC_TYPE, "blocking native supports at most 8 positional arguments");
+    if (kw && v_is_ptr(kw.value()) && ((Dict *)v_ptr(kw.value()))->esize)
+        pyl_error(vm, EXC_TYPE, "blocking native does not accept keyword arguments");
+
+    BlockingJob *job = new BlockingJob();
+    job->fn = n->block_fn;
+    job->nargs = (uint32_t)nargs;
+    for (int i = 0; i < nargs; ++i) {
+        Value v = vm.co->vs.slots[args_base + i];
+        if (v_is_ptr(v)) {
+            delete job;
+            job = nullptr;
+            pyl_error(vm, EXC_TYPE, "blocking native only accepts immediate arguments");
+        }
+        job->args[i] = v;
+    }
+    BlockingState *st = blocking_state(vm);
+    if (!st->started) {
+        if (!st->pool.start()) {
+            delete job;
+            job = nullptr;
+            pyl_error(vm, EXC_RUNTIME, "blocking worker pool failed to start");
+        }
+        st->started = true;
+    }
+    uint64_t task_id = 0;
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        task_id = st->next_id++;
+        BlockingEntry e;
+        e.target_id = vm.co ? vm.co->fiber_id : 0;
+        e.target_gen = vm.co ? vm.co->fiber_generation : 0;
+        st->tasks[task_id] = e;
+    }
+    if (!st->pool.submit(task_id, blocking_job_run, job, blocking_job_done, st)) {
+        delete job;
+        job = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(st->mu);
+            st->tasks.erase(task_id);
+        }
+        pyl_error(vm, EXC_RUNTIME, "blocking native worker queue full");
+    }
+    // 若 script blocking 模块已加载，自动包装成可 await / gather 的协程；否则返回 task id。
+    Value mv;
+    if (dict_get_str(vm, ::pyl::root_arg<Dict>(vm, vm.modules), pyl_str_c(vm, "blocking"), &mv) &&
+        v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE) {
+        Module *m = (Module *)v_ptr(mv);
+        Value wrap;
+        if (dict_get_str(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_wrap"), &wrap) &&
+            v_is_ptr(wrap)) {
+            Root<Value> rwrap(vm, wrap);
+            Value argv[1] = {pyl_int(vm, (int64_t)task_id)};
+            return pyl_call(vm, rwrap.get(), argv, 1);
+        }
+    }
+    return pyl_int(vm, (int64_t)task_id);
+}
+
+int pyl_blocking_poll(VM &vm, uint64_t task_id, uint64_t *out, int *err) {
+    if (!vm.blocking_rt)
+        return 2;
+    BlockingState *st = (BlockingState *)vm.blocking_rt;
+    std::lock_guard<std::mutex> lk(st->mu);
+    auto it = st->tasks.find(task_id);
+    if (it == st->tasks.end()) {
+        if (err)
+            *err = 2;
+        return 2;
+    }
+    if (it->second.state == 0)
+        return 0;
+    int state = it->second.state;
+    if (out)
+        *out = it->second.result;
+    if (err)
+        *err = it->second.error;
+    st->tasks.erase(it);
+    return state;
+}
+
+void pyl_blocking_destroy(VM &vm) {
+    if (!vm.blocking_rt)
+        return;
+    BlockingState *st = (BlockingState *)vm.blocking_rt;
+    vm.blocking_rt = nullptr;
+    st->pool.shutdown();
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        st->tasks.clear();
+    }
+    delete st;
+}
+
+// ---- _blocking 模块（测试/宿主演示用阻塞 Worker 函数）----
+static int block_delay_fn(const Value *args, uint32_t nargs, Value *out) {
+    if (nargs < 1 || !v_is_int(args[0]))
+        return 2;
+    int64_t ms = v_int(args[0]);
+    if (ms < 0)
+        return 3;
+    if (ms > 30000)
+        ms = 30000;
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    *out = nargs >= 2 ? args[1] : VAL_NONE;
+    return 0;
+}
+
+static Value bl_poll(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1)
+        pyl_error(vm, EXC_TYPE, "_blocking._poll(task_id)");
+    Value idv = vm.co->vs.slots[args_base];
+    if (!v_is_int(idv))
+        pyl_error(vm, EXC_TYPE, "_blocking._poll(task_id): int expected");
+    uint64_t out = 0;
+    int err = 0;
+    int st = pyl_blocking_poll(vm, (uint64_t)v_int(idv), &out, &err);
+    Value vals[2];
+    vals[0] = pyl_int(vm, st);
+    if (st == 1)
+        vals[1] = (Value)out;
+    else if (st == 2)
+        vals[1] = pyl_int(vm, err);
+    else
+        vals[1] = VAL_NONE;
+    return v_ptrv(pyl_new_tuple(vm, vals, 2));
+}
+
+void rt_register_blocking(VM &vm) {
+    Module *m = stdlib_new_module(vm, "_blocking");
+    pyl_reg_blocking_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "run_delay", block_delay_fn,
+                            NF_BLOCKING);
+    stdlib_mod_fn(vm, m, "_poll", bl_poll);
+}
+
+} // namespace pyl

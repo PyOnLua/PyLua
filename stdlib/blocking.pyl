@@ -1,0 +1,41 @@
+# blocking — NATIVE_BLOCKING Worker 池的 await 适配层
+import _blocking
+import fiber
+import asyncio
+
+
+def _wake(fut):
+    if not fut.done():
+        fut.set_result(None)
+
+
+def _wait_task(task_id):
+    loop = asyncio.get_event_loop()
+    while True:
+        st, val = _blocking._poll(task_id)
+        if st == 1:
+            return val
+        if st == 2:
+            raise RuntimeError('blocking native failed (code=%d)' % (val,))
+        fut = loop.create_future()
+        loop.call_later(0.001, _wake, fut)
+        yield fut
+
+
+def _wrap(task_id):
+    return _wait_task(task_id)
+
+
+class Task:
+    def __init__(self, task_id):
+        self._id = task_id
+
+    def __await__(self):
+        return _wait_task(self._id)
+
+    @property
+    def id(self):
+        return self._id
+
+
+run_delay = _blocking.run_delay

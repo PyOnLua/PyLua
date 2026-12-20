@@ -1,0 +1,18 @@
+import asyncio
+import blocking
+
+async def main():
+    r = await blocking.run_delay(20, 42)
+    print("one", r)
+    rs = await asyncio.gather(
+        blocking.run_delay(20, 1),
+        blocking.run_delay(20, 2),
+        blocking.run_delay(20, 3),
+    )
+    print("many", rs)
+    try:
+        await blocking.run_delay(-1, 0)
+    except RuntimeError as e:
+        print("err", "blocking native failed" in str(e))
+
+asyncio.run(main())

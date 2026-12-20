@@ -442,6 +442,8 @@ struct Function {
     Dict *slots;
 }; // kw_defaults：仅关键字形参默认值（VAL_NONE=必填）
 using NativeFn = Value (*)(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw); // 索引式栈参数 + 关键字参数
+// Blocking Native：仅在 Worker Thread 执行；只接收/返回立即数 Value（不得触碰 VM/GC 对象）
+using BlockingNativeFn = int (*)(const Value *args, uint32_t nargs, Value *out);
 // user：宿主绑定层桥接载荷；user_free 非空表示 user 归本对象所有（GC 回收时调用，loadlib 的 ExtFn 用）
 struct Native {
     GCObject h;
@@ -450,6 +452,9 @@ struct Native {
     void *user;
     void (*user_free)(void *);
     Value owner;
+    uint32_t flags;       // NativeFlags
+    uint8_t mode;         // NativeMode（SYNC/COOPERATIVE/BLOCKING）
+    BlockingNativeFn block_fn; // NATIVE_BLOCKING 专用 Worker 函数
 };
 struct Bound {
     GCObject h;
@@ -1509,6 +1514,7 @@ struct VM {
     void *ext_states;         // 插件私有状态链（.pil 经 api->vm_state_get/set；vm_destroy 释放）
     void *green_rt;           // 原生 GreenThread 调度器状态（fiber_mod.cpp；vm_destroy 释放）
     VMEventDispatcher *event_disp; // 事件运行时（ExternalEventQueue/Mailbox/等待节点注册表）
+    void *blocking_rt;        // Blocking Native Worker 池/任务表（blocking_mod.cpp）
     uint8_t shutdown_state;   // VMShutdownState（生命周期分阶段关闭）
     uint32_t recursion_limit; // sys.get/setrecursionlimit（API 记录值；安全上限由 PYL_MAX_FRAME_DEPTH/入口守卫把守）
     uint32_t call_depth;      // P0：CallDepthGuard 当前嵌套深度（C++ 调用入口/回调桥）
@@ -2318,6 +2324,13 @@ void pyl_event_unregister(VM &vm, Coroutine *co);
 void pyl_event_destroy(VM &vm);
 bool pyl_event_has_pending(VM &vm);
 int pyl_event_dispatch(VM &vm);
+bool pyl_event_post_raw(VM &vm, uint64_t target_id, uint32_t target_gen, uint8_t type, uint64_t a,
+                        uint64_t b, uint64_t wait_token);
+Native *pyl_reg_blocking_native(VM &vm, Handle<Dict> target, const char *name, BlockingNativeFn fn,
+                                uint32_t flags = 0x08u);
+Value pyl_native_invoke(VM &vm, Native *n, uint32_t args_base, int nargs, Handle<Dict> kw);
+int pyl_blocking_poll(VM &vm, uint64_t task_id, uint64_t *out, int *err);
+void pyl_blocking_destroy(VM &vm);
 void pyl_gen_close_for_gc(VM &vm, Coroutine *co); // GC 终结：执行 finally（静默吞异常）
 Value pyl_arith(VM &vm, Op op, Value a, Value b);
 Value pyl_arith_inplace(VM &vm, Op op, Value a, Value b);
@@ -2437,8 +2450,8 @@ void mon_unwind_frame(VM &vm, CallInfo *ci); // 帧被异常弹出：PY_UNWIND +
 void mon_exception_handled(VM &vm, CallInfo *ci, uint32_t off);
 void mon_stop_iteration(VM &vm, Proto *p, uint32_t off, Value value); // FORITER/FORLOOP 耗尽
 bool mon_c_events_active(VM &vm);                                     // C_RETURN/C_RAISE 活跃（IC 让路）
-Value mon_native_call(VM &vm, NativeFn fn, uint32_t args_base, int nargs, Handle<Dict> kw, Value callable, Proto *p,
-                      uint32_t off);
+Value mon_native_call(VM &vm, Native *native, uint32_t args_base, int nargs, Handle<Dict> kw, Value callable,
+                      Proto *p, uint32_t off);
 void mon_frame_pop(VM &vm, CallInfo *ci);      // 正常弹帧：移出帧缓存并失效
 void mon_frame_pop_dead(VM &vm, CallInfo *ci); // 协程回收路径：失效缓存项但不 rehash 字典
                                                // （GC 清扫回调内禁止可抛错的分配）

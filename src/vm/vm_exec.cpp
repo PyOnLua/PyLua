@@ -615,9 +615,9 @@ __attribute__((noinline)) static int vm_op_tailcall(VM &vm, Instruction inst, In
             uint32_t coff = 0;
             if (proto && proto->code && pc > proto->code)
                 coff = (uint32_t)(pc - proto->code) - 1;
-            nr = mon_native_call(vm, ((Native *)fo)->fn, fi + 1, (int)nargs, kw, fv, proto, coff);
+            nr = mon_native_call(vm, (Native *)fo, fi + 1, (int)nargs, kw, fv, proto, coff);
         } else {
-            nr = ((Native *)fo)->fn(vm, fi + 1, (int)nargs, kw);
+            nr = pyl_native_invoke(vm, (Native *)fo, fi + 1, (int)nargs, kw);
         }
         co->roots_n = roots0;
         co->vs.slots[fi] = nr;
@@ -2353,7 +2353,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                             if (vm.co->vs.top < fi + nargs + 2)
                                 stack_raise_top(vm.co, fi + nargs + 2, fi + 1 + nargs);
                             uint32_t roots0 = vm.co->roots_n;
-                            Value r = ((Native *)co_)->fn(vm, fi + 1, (int)nargs, Handle<Dict>());
+                            Value r = pyl_native_invoke(vm, (Native *)co_, fi + 1, (int)nargs, Handle<Dict>());
                             vm.co->roots_n = roots0;
                             vm.co->vs.slots[fi] = r;
                             if (vm.co->vs.top > vm.co->ci->frame_top)
@@ -2389,7 +2389,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, CallInfo *entry_ci) {
                                     vm.co->vs.slots[fi + 1] = b->self;
                                     vm.co->vs.slots[fi] = b->func;
                                     uint32_t roots0 = vm.co->roots_n;
-                                    Value r = ((Native *)f2)->fn(vm, fi + 1, (int)nargs + 1, Handle<Dict>());
+                                    Value r = pyl_native_invoke(vm, (Native *)f2, fi + 1, (int)nargs + 1,
+                                                                Handle<Dict>());
                                     vm.co->roots_n = roots0;
                                     vm.co->vs.slots[fi] = r;
                                     if (vm.co->vs.top > vm.co->ci->frame_top)
