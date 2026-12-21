@@ -4,6 +4,7 @@
 - **基线**：分支 `fiber`，HEAD `8442870`，工作区 clean。探针用 `build/pylua.exe`（07:58 构建，晚于全部源码最后修改时间 07:56，与 HEAD 一致）。
 - **方式**：只读。未改任何源码/测试/文档；探针写在仓库外 `C:\Temp\audit_fiber_1221\`，共 7 个，均 ≤ 20 行。
 - **结论**：**FATAL 1 项、HIGH 3 项、MEDIUM 7 项**，另有 LOW/PERF/DOC 与 2 条已排除疑点。FATAL 与 3 条 HIGH 均有探针坐实。
+- **后续**：同日按 §7 顺序执行修复，F-01/H-01/H-02/H-03/测试盲区与 M-01…M-05、M-07 均已提交（M-06 的触发前提被 F-01 消除），见 §8。
 
 ---
 
@@ -37,7 +38,7 @@
 
 `src/mm/{roots,conservative,interrupt,allocator,error}.*`、`immix.cpp` 的分配路径、`old_space.cpp` 其余、`src/core/gc.cpp` 1140–1390、`src/vm/vm_exec.cpp` 其余 ~3400 行与全部安全点位置、`vm_call.cpp`/`vm_exc.cpp`/`vm_arith.cpp`、`src/core/{channel,thread_shared,obj_*,strfind,…}`、`src/runtime/*` 其余、`src/compiler`、`tools/` 门禁脚本。
 
-> 注意：`PYLUA_GC_STRESS=1` 走的是 `gc_full`（major），现有全部 GC 压力测试都**测不到"仅 minor 搬迁"**与 Fiber 挂起帧的组合——本次 FATAL 正是这个盲区。
+> 注意：`PYLUA_GC_STRESS=1` 走的是 `gc_full`（major），现有全部 GC 压力测试都**测不到"仅 minor 搬迁"**与 Fiber 挂起帧的组合——本次 FATAL 正是这个盲区。（已在 `4d52e71` 补 `gc.collect_minor()` 与 `PYLUA_GC_STRESS_MINOR=1`，见 §8。）
 
 ---
 
@@ -177,7 +178,57 @@ registry_total=3000 finished_thread_still_alive=True
 2. **H-01**：调度器表纳入 GC 根枚举或在协程释放时摘表 + p05 入 suite。
 3. **H-02 / H-03**：脚本层注册表完成即摘除、`spawn` 计数改用 `fiber_live_count`、WaitQueue 增加销毁入口。
 4. **测试盲区**：增加"仅 minor 搬迁"的压力档（当前 `PYLUA_GC_STRESS` 只触发 `gc_full`），专门覆盖"挂起 Fiber × 年轻代搬迁"。
-5. MEDIUM 批次：M-04（把 `fiber_run_cleanup` 纳入 try）、M-02/M-03（executor 等待与锁内抛错）、M-01、M-07。
+5. MEDIUM 批次：M-05（把 `fiber_run_cleanup` 纳入 try）、M-02/M-03（executor 等待与锁内抛错）、M-01、M-07。（初稿此处把 `fiber_run_cleanup` 误写为 M-04；M-04 是事件派发异常路径的双重清理，执行时一并修复，见 §8。）
+
+---
+
+## 8. 修复状态（2026-12-21，按 §7 顺序执行）
+
+分支 `fiber`，自 `8442870` 起 12 个修复/特性提交（另加本报告的 docs 提交；均未 push），每个缺陷一个提交。本轮未改 `src/pyl.h`。
+
+| 项 | 提交 | 修复内容 | 回归用例（括号内为修复前的阴性对照） |
+|---|---|---|---|
+| F-01 | `6324049` | `fiber_check_not_nested()`（与 `OP_YIELD` 同判据）接入 `fiber.yield_`、`green_suspend_current` 以及所有登记等待/监听的原语（登记之前）；executor 本地任务改为脚本层直接调用 | 862（`fiber-repr NO-RAISE`）；827 同步新口径 |
+| M-05 | `43400d6` | `fiber_run_cleanup` 的 `pyl_call_status` 纳入 try：`PylThrown` 静默丢弃、外来异常按 MemoryError 收口 | `tests: fiber_cleanup_depth_limit`（`fiber entry escaped unknown exception` → abort） |
+| H-01 | `50c6daa` | `gc_mark_roots` 调 `rt_fiber_green_mark_roots()`，把调度器表（ready / waits 的 waiter 与 targets / wait_queues 的 waiters）里的协程显式挂根 | 863（`0xC0000005`） |
+| H-03 | `aca91ea` | `nf_wq_new` 每新建 512 个队列清扫一次无等待者的非 external 队列；`_wq_wait` 对已回收 id 按需重建；新增 `fiber._wq_count()` | 865 |
+| H-02 | `715857b` | 注册表只登记未完成线程；`spawn` O(1) 计数；`wait_any`/`select` 按实参身份映射 | 864（注册表不摘除；旧异常被第二次 `run()` 重抛） |
+| 测试盲区 | `4d52e71` | `gc.collect_minor()`、`gc.stress_minor_on()`、`PYLUA_GC_STRESS_MINOR=1`（`gc.stress == 2`：每个安全点一次 minor，不触发 major） | 866 |
+| M-01 | `9e3e1ad` | `nf_sched_run` 先做上下文切换/计数/trace，再把唤醒值从 `co->green_wake` 取走直传 `pyl_resume` | 无确定性复现（见下） |
+| M-02 | `8b647a3` | `ex_wait_result` 等待循环检查 `core->broken` → `RuntimeError("executor worker failed")` | `tests: executor_broken_wait`（用旧 executor 目标文件重链：永久挂起） |
+| M-03 | `342bd70` | `ex_submit` 锁内只判定/入队，出锁后再 `pyl_error` | 无确定性复现（见下） |
+| M-04 | `d52bc75` | 事件成功入 mailbox 后清空批内副本的 payload 所有权字段（派发循环的异常收尾不再双重 release） | 无法自动化（见下） |
+| M-07 | `1c4f2b5` | `pyl_event_queue_handle(VM&)` + `pyl_event_queue_post(handle, …)`（声明在 `stdlib_internal.h`）；blocking/executor 在 pump 登记时由 VM 线程取得句柄，worker 只经句柄投递 | 数据竞争无确定性复现；pump 路径由 839/852/855 与 `tests: fiber_executor` 行为覆盖 |
+| M-06 | 未单独修 | 触发前提是"Fiber 停在原生帧里时被回收"：该切出形态已被 F-01 拒绝；经调度器登记的挂起协程被 H-01 挂根，不会再被 GC 终结。若将来重新允许原生帧内切出，须重评 | — |
+
+**编号更正**：§4 表中 M-04 = 事件派发异常路径双重清理、M-05 = `fiber_run_cleanup` 在 try 之外。§7 第 5 条初稿把后者误写为 "M-04"，提交 `43400d6` 的说明沿用了该写法（实际修复的是 M-05）。本轮两者均已修复。
+
+**无法自动化的项及原因**：
+
+- M-01：`green_context_set_current` 稳态不分配，只有该调用恰好触发 GC 时才暴露，需故障注入才能确定性复现。行为覆盖：828–864 的全部调度器唤醒路径（含 minor 压力档冒烟）。
+- M-03：需要"`pyl_error` 构造异常实例时触发 GC，且终结器里再次 `submit` 同一执行器"，不改引擎无法确定性构造。行为覆盖：852/855、`tests: fiber_executor`、`tests: executor_broken_wait`。
+- M-04：需要 OOM 恰好落在同一批事件派发中途，且事件 payload 带 `release` 函数——仓内目前没有任何生产者设置 `payload.data/release`（`pyl_event_post_raw`/`_event_post` 都不设），实际不可达。
+- M-07：数据竞争（本机无 TSan）。行为覆盖见上表。
+
+**行为变更（需知悉）**：
+
+1. Fiber / GreenThread 只能在 Fiber 体层级切出。原生函数回调脚本期间（`sorted`/`map` 的 key、`__repr__`、比较回调等）调用 `fiber.yield_()`、`gt.sleep()`、`gt.yield_()`、`Future.wait()` 等一律抛 `RuntimeError("cannot yield across a native call boundary")`，与生成器 `OP_YIELD` 的既有口径一致。827 原先断言的"在 `sorted` 的 key 回调里 `fiber.yield_()`"属于该路径，已改为脚本层等价用例 + 拒绝断言。
+2. `executor.Executor(workers=0)` 在 GreenThread 内提交的本地任务改为脚本层直接调用任务函数（不再经原生 `_ex.call` 跳板）；任务体内的协作等待语义不变。
+3. greenthread：`gt.all()` 只返回未完成线程；`stats()['total']` 仍是累计创建数；失败且未受监督的线程异常只由下一次 `run()` 抛出一次（此前每次 `run()` 都重抛）；`max_fibers` 按"登记在册的未完成线程数"判定（达到上限时先同步一遍，排除已跑完但尚未被观察到的线程）。
+4. 已被空闲回收的 WaitQueue id 在 `_wq_wait` 时按需重建；从未签发的 id 仍抛 `ValueError`。external 队列（pump 用）不参与回收。
+5. 新增 `gc.collect_minor()`、`gc.stress_minor_on()`、`fiber._wq_count()`、环境变量 `PYLUA_GC_STRESS_MINOR`。
+
+**门禁结果**：
+
+| 轮次 | 并行 suite | `build/tests` | `build.sh check` |
+|---|---|---|---|
+| 第 1 轮（F-01、M-05） | 675 / 0 | 40379 / 0 / 26 skipped | PASS |
+| 第 2 轮（H-01、H-03、H-02） | 678 / 0 | 40379 / 0 / 26 | PASS |
+| 第 3 轮（测试盲区、M-01/02/03/04/07） | 679 / 0 | 40382 / 0 / 26 | PASS |
+
+附加：第 3 轮在 `PYLUA_GC_STRESS_MINOR=1` 下用 `--test-suite`（`PYLUA_SUITE_ONLY`）跑 826–866，41 / 0。
+
+**未处理（不在 §7 顺序内）**：L-01…L-07、P-01/P-02、D-01/D-02。
 
 ---
 
