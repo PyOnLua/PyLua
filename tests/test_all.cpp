@@ -8395,6 +8395,39 @@ static void test_fiber_cleanup_depth_limit() {
   mark("[fibdefer] done\n");
 }
 
+// M-02：worker VM 启动失败（core->broken）之后，wait_result(timeout=None) 必须抛错而不是永久挂起。
+// 手法：脚本目录指向只含一个损坏 executor.pyl 的临时目录——worker 线程在自己的 VM 里
+// `import executor` 编译失败 → worker_thread_entry 置 broken 并唤醒等待者。
+static void test_executor_broken_wait() {
+  mark("[fexec-broken] enter\n");
+  VM* vm = vm_create();
+  const char* setup =
+      "import os\n"
+      "if not os.path.exists('_fexec_broken_dir'):\n"
+      "    os.mkdir('_fexec_broken_dir')\n"
+      "f = open('_fexec_broken_dir/executor.pyl', 'w')\n"
+      "f.write('def broken(:\\n')\n"
+      "f.close()\n";
+  CHECK(pyl_run_source(*vm, setup, (uint32_t)strlen(setup), "<fexec-broken-setup>") == 0);
+  pyl_set_script_dir(*vm, "_fexec_broken_dir");
+  const char* src =
+      "import _fiber_executor as _ex\n"
+      "ex = _ex.create(1, 8, 65536)\n"
+      "g_broken = 'NO-RAISE'\n"
+      "try:\n"
+      "    _ex.wait_result(ex, 424242, None)\n"
+      "except RuntimeError as e:\n"
+      "    g_broken = str(e)\n"
+      "_ex.shutdown(ex, 1)\n";
+  int rc = pyl_run_source(*vm, src, (uint32_t)strlen(src), "<fexec-broken>");
+  CHECK(rc == 0);
+  CHECK(val_str_is(main_global(*vm, "g_broken"), "executor worker failed"));
+  vm_destroy(vm);
+  pyl_threads_shutdown(true);
+  std::filesystem::remove_all("_fexec_broken_dir");
+  mark("[fexec-broken] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -8424,6 +8457,7 @@ int main(int argc, char** argv) {
   {"thread_shared_sync", test_thread_shared_sync},
   {"fiber_executor", test_fiber_executor},
   {"fiber_cleanup_depth_limit", test_fiber_cleanup_depth_limit},
+  {"executor_broken_wait", test_executor_broken_wait},
     {"gc_registry", test_gc_registry},
     {"u32str", test_u32str},
     {"embed_roots", test_embed_roots},

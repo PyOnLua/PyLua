@@ -439,6 +439,7 @@ static Value ex_wait_result(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     CompletedEnt ent;
     bool have = false;
     bool not_done = false;
+    bool broken = false;
     {
         std::unique_lock<std::mutex> lk(core->mu);
         auto deadline = std::chrono::steady_clock::now() +
@@ -458,6 +459,11 @@ static Value ex_wait_result(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
                 not_done = true;
                 break;
             }
+            if (core->broken) {
+                // worker VM 启动失败/崩溃后不会再有结果：无超时的等待不得在此永久挂起。
+                broken = true;
+                break;
+            }
             if (has_timeout) {
                 if (timeout_s <= 0.0 || std::chrono::steady_clock::now() >= deadline) {
                     not_done = true;
@@ -470,6 +476,8 @@ static Value ex_wait_result(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
             }
         }
     }
+    if (broken)
+        pyl_error(vm, EXC_RUNTIME, "executor worker failed");
     if (not_done || !have)
         pyl_error(vm, EXC_RUNTIME, "executor result unavailable");
     return ex_make_result_tuple(vm, ent.ok, ent.payload);
