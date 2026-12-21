@@ -6,18 +6,24 @@
 //   * 字符串/字节指针仅在下次 API 调用前有效：本文件先复制到栈缓冲再用。
 //   * API 返回值不自动入根：跨 API 调用持有的列表/值无需额外操作。
 //   * 句柄（fd）以 int64 传递；Windows SOCKET 亦按现有网络层的 int 约定处理。
+//   * 资源纪律（编码规范 §1）：fd 登记表由容器拥有、互斥用 lock_guard；getaddrinfo 结果与
+//     堆缓冲分别由 AddrInfoPtr / MallocPtr 唯一持有；socket 交给脚本前由 SockGuard 守卫回滚。
 //
 // 导出符号：pyl_module__socket（注意模块名 _socket → 双下划线）。
 
-#include "host/pylua_ext.h"
+#include "host/pylua_ext.hpp"
 
 #include <errno.h>
+#include <forward_list>
 #include <limits.h>
 #include <math.h>
+#include <mutex>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+using pylua::MallocPtr;
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -87,68 +93,39 @@ static int sock_einval(void) {
 // ---- fd → family 登记表 ----
 // Windows 上对未 bind 的 socket 调 getsockname 不可靠（可能失败 → 误判 AF_INET），
 // 而 connect/bind 需要正确地址族（IPv6）。open/accept 时登记，close 时删除。
-typedef struct FamEnt {
+// 进程级表：条目由容器拥有（不再手工 malloc/free），互斥由 lock_guard 在所有出口解锁。
+struct FamEnt {
     int64_t fd;
     int family;
-    struct FamEnt *next;
-} FamEnt;
-
-static FamEnt *g_fams = NULL;
-#ifdef _WIN32
-static SRWLOCK g_fam_lock = SRWLOCK_INIT;
-#define FAM_LOCK() AcquireSRWLockExclusive(&g_fam_lock)
-#define FAM_UNLOCK() ReleaseSRWLockExclusive(&g_fam_lock)
-#else
-#include <pthread.h>
-static pthread_mutex_t g_fam_lock = PTHREAD_MUTEX_INITIALIZER;
-#define FAM_LOCK() pthread_mutex_lock(&g_fam_lock)
-#define FAM_UNLOCK() pthread_mutex_unlock(&g_fam_lock)
-#endif
+};
+static std::forward_list<FamEnt> g_fams;
+static std::mutex g_fam_lock;
 
 static void fam_set(int64_t fd, int family) {
-    FamEnt *e;
-    FAM_LOCK();
-    for (e = g_fams; e; e = e->next)
-        if (e->fd == fd) {
-            e->family = family;
-            FAM_UNLOCK();
-            return;
-        }
-    e = (FamEnt *)malloc(sizeof *e);
-    if (e) {
-        e->fd = fd;
-        e->family = family;
-        e->next = g_fams;
-        g_fams = e;
+    try {
+        std::lock_guard<std::mutex> lk(g_fam_lock);
+        for (FamEnt &e : g_fams)
+            if (e.fd == fd) {
+                e.family = family;
+                return;
+            }
+        g_fams.push_front(FamEnt{fd, family});
+    } catch (...) {
+        // 容器 OOM：与原先 malloc 失败同样静默（缺失时 resolve_one 回落 getsockname 探测地址族）
     }
-    FAM_UNLOCK();
 }
 
 static int fam_get(int64_t fd) {
-    FamEnt *e;
-    int f = 0;
-    FAM_LOCK();
-    for (e = g_fams; e; e = e->next)
-        if (e->fd == fd) {
-            f = e->family;
-            break;
-        }
-    FAM_UNLOCK();
-    return f;
+    std::lock_guard<std::mutex> lk(g_fam_lock);
+    for (const FamEnt &e : g_fams)
+        if (e.fd == fd)
+            return e.family;
+    return 0;
 }
 
 static void fam_del(int64_t fd) {
-    FamEnt **pp;
-    FAM_LOCK();
-    for (pp = &g_fams; *pp; pp = &(*pp)->next) {
-        if ((*pp)->fd == fd) {
-            FamEnt *dead = *pp;
-            *pp = dead->next;
-            free(dead);
-            break;
-        }
-    }
-    FAM_UNLOCK();
+    std::lock_guard<std::mutex> lk(g_fam_lock);
+    g_fams.remove_if([fd](const FamEnt &e) { return e.fd == fd; });
 }
 
 static int is_type(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, int t) { return api->type(vm, v) == t; }
@@ -217,18 +194,8 @@ static pyl_value pair2(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, int err) {
     return l;
 }
 
-// fd → pair2（OOM 异常保护）：new_int/pair2 的分配失败会抛异常，调用方刚建立的
-// socket 与 g_fams 登记必须在这里回滚（否则 fd 泄漏 + 家族表项悬挂）。
-typedef struct {
-    const pyl_ApiV1 *api;
-    int64_t fd;
-    pyl_value out;
-} FdPairReq;
-static int fd_pair_cb(pyl_vm *vm, void *ud) {
-    FdPairReq *r = (FdPairReq *)ud;
-    r->out = pair2(r->api, vm, r->api->new_int(vm, r->fd), 0);
-    return 0;
-}
+// fd → pair2。原生 socket 守卫：fd 交付脚本之前（构造返回值的任何出口）由析构摘掉登记并关闭
+// socket，不再泄漏 fd 或留下家族表悬挂项；交付后 disarm()。
 static void sock_close_raw(sock_t s) {
 #ifdef _WIN32
     closesocket(s);
@@ -236,32 +203,20 @@ static void sock_close_raw(sock_t s) {
     close(s);
 #endif
 }
-
-// new_bytes 受保护：gc_alloc 的 OOM 是抛异常，直接调用会让调用方刚 malloc 的 C 缓冲
-// 永久泄漏。失败时先跑 on_fail（释放缓冲）再原样重抛。
-typedef struct {
-    const pyl_ApiV1 *api;
-    const void *p;
-    size_t n;
-    pyl_value out;
-} BytesReq;
-static int bytes_req_cb(pyl_vm *vm, void *ud) {
-    BytesReq *r = (BytesReq *)ud;
-    r->out = r->api->new_bytes(vm, r->p, r->n);
-    return 0;
-}
-static pyl_value new_bytes_protected(const pyl_ApiV1 *api, pyl_vm *vm, const void *p, size_t n, void (*on_fail)(void *),
-                                     void *fail_ud) {
-    BytesReq r = {api, p, n, PYL_NONE};
-    pyl_value e = PYL_NONE;
-    if (api->pcall_native(vm, bytes_req_cb, &r, &e)) {
-        if (on_fail)
-            on_fail(fail_ud);
-        api->raise_value(vm, e);
-        return PYL_UNDEF; // C 帧正常返回；pending 由 ext 边界重抛
+struct SockGuard {
+    sock_t s;
+    bool armed = true;
+    explicit SockGuard(sock_t sock) : s(sock) {}
+    ~SockGuard() {
+        if (armed) {
+            fam_del((int64_t)(intptr_t)s);
+            sock_close_raw(s);
+        }
     }
-    return r.out;
-}
+    SockGuard(const SockGuard &) = delete;
+    SockGuard &operator=(const SockGuard &) = delete;
+    void disarm() { armed = false; }
+};
 
 static pyl_value ok_none(const pyl_ApiV1 *api, pyl_vm *vm) { return pair2(api, vm, PYL_NONE, 0); }
 
@@ -284,10 +239,19 @@ static int sock_type(sock_t s) {
     return t;
 }
 
+// getaddrinfo 结果属主：析构 freeaddrinfo（空指针不操作）。
+struct AddrInfoFree {
+    void operator()(struct addrinfo *p) const noexcept {
+        if (p)
+            freeaddrinfo(p);
+    }
+};
+using AddrInfoPtr = std::unique_ptr<struct addrinfo, AddrInfoFree>;
+
 // 解析 host/port 到 sockaddr；host 为空串 → INADDR_ANY/IN6ADDR_ANY（passive）
-static int resolve_one(sock_t s, const char *host, const char *port, int passive, struct sockaddr_storage *out,
-                       socklen_t *outlen, int *out_err) {
-    struct addrinfo hints, *res = NULL, *p;
+static int resolve_one(sock_t s, const char *host, const char *port, int passive, struct sockaddr_storage &out,
+                       socklen_t &outlen, int &out_err) {
+    struct addrinfo hints;
     int family = fam_get((int64_t)(intptr_t)s);
     if (family != AF_INET && family != AF_INET6)
         family = sock_family(s);
@@ -299,57 +263,47 @@ static int resolve_one(sock_t s, const char *host, const char *port, int passive
     if (!host || !*host) {
         if (!passive) {
 #ifdef _WIN32
-            if (out_err)
-                *out_err = WSAEINVAL;
+            out_err = WSAEINVAL;
 #else
-            if (out_err)
-                *out_err = EINVAL;
+            out_err = EINVAL;
 #endif
             return 0; // connect 不接受空主机
         }
         host = NULL;
     }
-    {
-        int gai_rc = getaddrinfo(host, port, &hints, &res);
-        if (gai_rc != 0 || !res) {
-            if (res)
-                freeaddrinfo(res);
+    struct addrinfo *raw = NULL;
+    int gai_rc = getaddrinfo(host, port, &hints, &raw);
+    AddrInfoPtr res(raw); // 属主：所有出口 freeaddrinfo
+    if (gai_rc != 0 || !res) {
 #ifdef _WIN32
-            if (out_err)
-                *out_err = gai_rc ? gai_rc : WSAEINVAL;
+        out_err = gai_rc ? gai_rc : WSAEINVAL;
 #else
-            if (out_err)
-                *out_err = gai_rc ? gai_rc : EINVAL;
+        out_err = gai_rc ? gai_rc : EINVAL;
 #endif
-            return 0;
-        }
+        return 0;
     }
-    for (p = res; p; p = p->ai_next) {
-        if (p->ai_addr && p->ai_addrlen <= (socklen_t)sizeof *out) {
-            memcpy(out, p->ai_addr, p->ai_addrlen);
-            *outlen = (socklen_t)p->ai_addrlen;
-            freeaddrinfo(res);
+    for (struct addrinfo *p = res.get(); p; p = p->ai_next) { // p：遍历借用
+        if (p->ai_addr && p->ai_addrlen <= (socklen_t)sizeof out) {
+            memcpy(&out, p->ai_addr, p->ai_addrlen);
+            outlen = (socklen_t)p->ai_addrlen;
             return 1;
         }
     }
-    freeaddrinfo(res);
 #ifdef _WIN32
-    if (out_err)
-        *out_err = WSAEINVAL;
+    out_err = WSAEINVAL;
 #else
-    if (out_err)
-        *out_err = EINVAL;
+    out_err = EINVAL;
 #endif
     return 0;
 }
 
-static int format_addr(const struct sockaddr *sa, socklen_t sl, char *host, size_t hcap, int *port) {
+static int format_addr(const struct sockaddr *sa, socklen_t sl, char *host, size_t hcap, int &port) {
     char serv[32];
     int rc = getnameinfo(sa, sl, host, (PYL_GNI_LEN_T)hcap, serv, (PYL_GNI_LEN_T)sizeof serv,
                          NI_NUMERICHOST | NI_NUMERICSERV);
     if (rc != 0)
         return 0;
-    *port = atoi(serv);
+    port = atoi(serv);
     return 1;
 }
 
@@ -386,17 +340,12 @@ static pyl_value f_open(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
         setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
     }
 #endif
-    {
-        FdPairReq r = {api, (int64_t)(intptr_t)s, PYL_NONE};
-        pyl_value e = PYL_NONE;
-        if (api->pcall_native(vm, fd_pair_cb, &r, &e)) {
-            fam_del((int64_t)(intptr_t)s);
-            sock_close_raw(s);
-            api->raise_value(vm, e);
-            return PYL_UNDEF; // C 帧正常返回；pending 由 ext 边界重抛
-        }
-        return r.out;
-    }
+    SockGuard guard(s); // fd 未交付脚本前：任何出口都摘登记并关闭
+    pyl_value out = pair2(api, vm, api->new_int(vm, (int64_t)(intptr_t)s), 0);
+    if (SOCK_PENDING())
+        return PYL_UNDEF; // v9 槽不抛：OOM 只登记 pending；guard 回滚
+    guard.disarm(); // fd 已交付脚本：由脚本层负责 close
+    return out;
 }
 
 static pyl_value f_close(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -444,7 +393,7 @@ static pyl_value f_bind(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
         return PYL_UNDEF;
     }
     int rerr = 0;
-    if (!resolve_one(as_sock(fd), host, port, 1, &ss, &sl, &rerr))
+    if (!resolve_one(as_sock(fd), host, port, 1, ss, sl, rerr))
         return pair2(api, vm, PYL_NONE, rerr);
     if (bind(as_sock(fd), (struct sockaddr *)&ss, sl) != 0)
         return pair2(api, vm, PYL_NONE, last_err());
@@ -493,17 +442,12 @@ static pyl_value f_accept(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
             fam = sock_family(as_sock(fd));
         fam_set((int64_t)(intptr_t)c, fam);
     }
-    {
-        FdPairReq r = {api, (int64_t)(intptr_t)c, PYL_NONE};
-        pyl_value e = PYL_NONE;
-        if (api->pcall_native(vm, fd_pair_cb, &r, &e)) {
-            fam_del((int64_t)(intptr_t)c);
-            sock_close_raw(c);
-            api->raise_value(vm, e);
-            return PYL_UNDEF; // C 帧正常返回；pending 由 ext 边界重抛
-        }
-        return r.out;
-    }
+    SockGuard guard(c); // fd 未交付脚本前：任何出口都摘登记并关闭
+    pyl_value out = pair2(api, vm, api->new_int(vm, (int64_t)(intptr_t)c), 0);
+    if (SOCK_PENDING())
+        return PYL_UNDEF;
+    guard.disarm(); // fd 已交付脚本：由脚本层负责 close
+    return out;
 }
 
 static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -530,7 +474,7 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
         return PYL_UNDEF;
     }
     int rerr = 0;
-    if (!resolve_one(as_sock(fd), host, port, 0, &ss, &sl, &rerr))
+    if (!resolve_one(as_sock(fd), host, port, 0, ss, sl, rerr))
         return pair2(api, vm, PYL_NONE, rerr);
     if (connect(as_sock(fd), (struct sockaddr *)&ss, sl) != 0)
         return pair2(api, vm, PYL_NONE, last_err());
@@ -581,7 +525,6 @@ static pyl_value f_send(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
 static pyl_value f_recv(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     int64_t fd, want;
     char stackbuf[SOCK_RECV_STACK];
-    char *buf;
     int got;
     (void)ab;
     (void)kw;
@@ -600,29 +543,25 @@ static pyl_value f_recv(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
         api->raise(vm, "_socket.recv: bad size");
         return PYL_UNDEF;
     }
-    buf = want <= (int64_t)sizeof(stackbuf) ? stackbuf : (char *)malloc((size_t)want + 1);
-    if (!buf) {
-        api->raise(vm, "_socket.recv: out of memory");
-        return PYL_UNDEF;
+    // 小包走栈缓冲（免堆分配）；大包堆分配，MallocPtr 唯一持有——所有出口自动释放。
+    MallocPtr<char> heapbuf;
+    char *buf = stackbuf;
+    if (want > (int64_t)sizeof(stackbuf)) {
+        heapbuf.reset(static_cast<char *>(malloc((size_t)want + 1)));
+        if (!heapbuf) {
+            api->raise(vm, "_socket.recv: out of memory");
+            return PYL_UNDEF;
+        }
+        buf = heapbuf.get();
     }
     got = (int)recv(as_sock(fd), buf, (size_t)want, 0);
-    if (got < 0) {
-        int e = last_err();
-        if (buf != stackbuf)
-            free(buf);
-        return pair2(api, vm, PYL_NONE, e);
-    }
-    {
-        // 栈缓冲没有 needs-free 的堆块：直接 new_bytes（OOM 异常无泄漏）
-        pyl_value b = buf == stackbuf ? api->new_bytes(vm, buf, (size_t)got)
-                                      : new_bytes_protected(api, vm, buf, (size_t)got, free, buf);
-        if (buf != stackbuf) {
-            if (api->pending(vm))
-                return PYL_UNDEF; // on_fail 已释放 buf
-            free(buf);
-        }
-        return pair2(api, vm, b, 0);
-    }
+    if (got < 0)
+        return pair2(api, vm, PYL_NONE, last_err());
+    // 宿主拷贝；v9 槽不抛（OOM 只登记 pending）
+    pyl_value b = api->new_bytes(vm, buf, (size_t)got);
+    if (SOCK_PENDING())
+        return PYL_UNDEF;
+    return pair2(api, vm, b, 0);
 }
 
 static pyl_value f_sendto(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -666,7 +605,7 @@ static pyl_value f_sendto(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
         return PYL_UNDEF;
     }
     int rerr = 0;
-    if (!resolve_one(as_sock(fd), host, port, 0, &ss, &sl, &rerr))
+    if (!resolve_one(as_sock(fd), host, port, 0, ss, sl, rerr))
         return pair2(api, vm, PYL_NONE, rerr);
 #ifdef _WIN32
     sent = sendto(as_sock(fd), p, n > (size_t)INT_MAX ? INT_MAX : (int)n, 0, (struct sockaddr *)&ss, sl);
@@ -681,7 +620,6 @@ static pyl_value f_sendto(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
 static pyl_value f_recvfrom(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     int64_t fd, want;
     char stackbuf[SOCK_RECV_STACK];
-    char *buf;
     int got;
     struct sockaddr_storage ss;
     socklen_t sl = sizeof ss;
@@ -705,33 +643,30 @@ static pyl_value f_recvfrom(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
         api->raise(vm, "_socket.recvfrom: bad size");
         return PYL_UNDEF;
     }
-    buf = want <= (int64_t)sizeof(stackbuf) ? stackbuf : (char *)malloc((size_t)want + 1);
-    if (!buf) {
-        api->raise(vm, "_socket.recvfrom: out of memory");
-        return PYL_UNDEF;
+    // 小包走栈缓冲；大包堆分配，MallocPtr 唯一持有——所有出口自动释放。
+    MallocPtr<char> heapbuf;
+    char *buf = stackbuf;
+    if (want > (int64_t)sizeof(stackbuf)) {
+        heapbuf.reset(static_cast<char *>(malloc((size_t)want + 1)));
+        if (!heapbuf) {
+            api->raise(vm, "_socket.recvfrom: out of memory");
+            return PYL_UNDEF;
+        }
+        buf = heapbuf.get();
     }
     memset(&ss, 0, sizeof ss);
     got = (int)recvfrom(as_sock(fd), buf, (size_t)want, 0, (struct sockaddr *)&ss, &sl);
-    if (got < 0) {
-        int e = last_err();
-        if (buf != stackbuf)
-            free(buf);
-        return pair2(api, vm, PYL_NONE, e);
-    }
+    if (got < 0)
+        return pair2(api, vm, PYL_NONE, last_err());
     host[0] = '\0'; // getnameinfo 失败时 host 仍未写：先置空，防 strlen 读未初始化栈
     port = 0;
-    (void)format_addr((struct sockaddr *)&ss, sl, host, sizeof host, &port);
-    {
-        pyl_value b = buf == stackbuf ? api->new_bytes(vm, buf, (size_t)got)
-                                      : new_bytes_protected(api, vm, buf, (size_t)got, free, buf);
-        if (buf != stackbuf) {
-            if (api->pending(vm))
-                return PYL_UNDEF; // on_fail 已释放 buf
-            free(buf);
-        }
-        l = api->new_list(vm);
-        api->list_push(vm, l, b);
-    }
+    (void)format_addr((struct sockaddr *)&ss, sl, host, sizeof host, port);
+    // 宿主拷贝；v9 槽不抛（OOM 只登记 pending）
+    pyl_value b = api->new_bytes(vm, buf, (size_t)got);
+    if (SOCK_PENDING())
+        return PYL_UNDEF;
+    l = api->new_list(vm);
+    api->list_push(vm, l, b);
     api->list_push(vm, l, api->new_str(vm, host, strlen(host)));
     api->list_push(vm, l, api->new_int(vm, port));
     api->list_push(vm, l, api->new_int(vm, 0));
@@ -868,7 +803,7 @@ static pyl_value name_of(const pyl_ApiV1 *api, pyl_vm *vm, sock_t s, int peer) {
     memset(&ss, 0, sizeof ss);
     if ((peer ? getpeername(s, (struct sockaddr *)&ss, &sl) : getsockname(s, (struct sockaddr *)&ss, &sl)) != 0)
         return pair2(api, vm, PYL_NONE, last_err());
-    if (!format_addr((struct sockaddr *)&ss, sl, host, sizeof host, &port))
+    if (!format_addr((struct sockaddr *)&ss, sl, host, sizeof host, port))
         return pair2(api, vm, PYL_NONE, last_err());
     l = api->new_list(vm);
     api->list_push(vm, l, api->new_str(vm, host, strlen(host)));
@@ -905,7 +840,8 @@ static pyl_value f_getpeername(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
     return name_of(api, vm, as_sock(fd), 1);
 }
 
-// addrinfo 链表 → 脚本列表：建表期间分配失败会抛异常，链表须在落点释放
+// addrinfo 链表 → 脚本列表：建表期间分配失败会抛异常，链表须在落点释放。
+// r.res 是调用方 AddrInfoPtr 的借用（pcall_native 落点保证不穿透 C++ 异常）。
 typedef struct {
     const pyl_ApiV1 *api;
     struct addrinfo *res;
@@ -914,10 +850,9 @@ typedef struct {
 static int gai_build_cb(pyl_vm *vm, void *ud) {
     GaiReq *r = (GaiReq *)ud;
     const pyl_ApiV1 *api = r->api;
-    struct addrinfo *p;
     pyl_value out = api->new_list(vm);
     uint32_t ni = 0;
-    for (p = r->res; p; p = p->ai_next) {
+    for (struct addrinfo *p = r->res; p; p = p->ai_next) { // p：遍历借用
         if ((ni++ & 255) == 0)
             api->gc_poll(vm); // 句柄本身是根；大 addrinfo 链表周期性回收
         char h[256], svc[32];
@@ -946,7 +881,7 @@ static int gai_build_cb(pyl_vm *vm, void *ud) {
 static pyl_value f_getaddrinfo(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     char host[256], port[32];
     int64_t family, type, proto, flags;
-    struct addrinfo hints, *res = NULL;
+    struct addrinfo hints;
     (void)ab;
     (void)kw;
     (void)user;
@@ -979,25 +914,18 @@ static pyl_value f_getaddrinfo(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
     hints.ai_socktype = (int)type;
     hints.ai_protocol = (int)proto;
     hints.ai_flags = (int)flags;
-    {
-        int rc = getaddrinfo(host[0] ? host : NULL, port[0] ? port : NULL, &hints, &res);
-        if (rc != 0 || !res)
-            return pair2(api, vm, PYL_NONE, rc ? rc : sock_einval());
+    struct addrinfo *raw = NULL;
+    int rc = getaddrinfo(host[0] ? host : NULL, port[0] ? port : NULL, &hints, &raw);
+    if (rc != 0 || !raw)
+        return pair2(api, vm, PYL_NONE, rc ? rc : sock_einval());
+    AddrInfoPtr res(raw); // 属主：所有出口 freeaddrinfo
+    GaiReq r{api, res.get(), PYL_NONE};
+    pyl_value e = PYL_NONE;
+    if (api->pcall_native(vm, gai_build_cb, &r, &e)) {
+        api->raise_value(vm, e);
+        return PYL_UNDEF; // C 帧正常返回；pending 由 ext 边界重抛
     }
-    {
-        GaiReq r;
-        pyl_value e = PYL_NONE;
-        r.api = api;
-        r.res = res;
-        r.out = PYL_NONE;
-        if (api->pcall_native(vm, gai_build_cb, &r, &e)) {
-            freeaddrinfo(res);
-            api->raise_value(vm, e);
-            return PYL_UNDEF; // C 帧正常返回；pending 由 ext 边界重抛
-        }
-        freeaddrinfo(res);
-        return pair2(api, vm, r.out, 0);
-    }
+    return pair2(api, vm, r.out, 0);
 }
 
 static pyl_value f_gethostname(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -1014,7 +942,7 @@ static pyl_value f_gethostname(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
 
 static pyl_value f_gethostbyname(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     char host[256];
-    struct addrinfo hints, *res = NULL;
+    struct addrinfo hints;
     char num[256];
     (void)ab;
     (void)kw;
@@ -1030,25 +958,20 @@ static pyl_value f_gethostbyname(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
-    {
-        int rc = getaddrinfo(host, NULL, &hints, &res);
-        if (rc != 0 || !res)
-            return pair2(api, vm, PYL_NONE, rc ? rc : sock_einval());
-    }
-    {
-        int grc = getnameinfo(res->ai_addr, res->ai_addrlen, num, (PYL_GNI_LEN_T)sizeof num, NULL, 0, NI_NUMERICHOST);
-        if (grc != 0) {
-            freeaddrinfo(res);
-            return pair2(api, vm, PYL_NONE, grc); // 不得丢弃 getnameinfo 的 EAI_* 返回码（M25）
-        }
-    }
-    freeaddrinfo(res);
+    struct addrinfo *raw = NULL;
+    int rc = getaddrinfo(host, NULL, &hints, &raw);
+    if (rc != 0 || !raw)
+        return pair2(api, vm, PYL_NONE, rc ? rc : sock_einval());
+    AddrInfoPtr res(raw); // 属主：所有出口 freeaddrinfo
+    int grc = getnameinfo(res->ai_addr, res->ai_addrlen, num, (PYL_GNI_LEN_T)sizeof num, NULL, 0, NI_NUMERICHOST);
+    if (grc != 0)
+        return pair2(api, vm, PYL_NONE, grc); // 不得丢弃 getnameinfo 的 EAI_* 返回码（M25）
     return pair2(api, vm, api->new_str(vm, num, strlen(num)), 0);
 }
 
 static pyl_value f_gethostbyaddr(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     char addr[256], name[NI_MAXHOST];
-    struct addrinfo hints, *res = NULL;
+    struct addrinfo hints;
     pyl_value l;
     (void)ab;
     (void)kw;
@@ -1064,19 +987,14 @@ static pyl_value f_gethostbyaddr(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_UNSPEC;
     hints.ai_flags = AI_NUMERICHOST;
-    {
-        int rc = getaddrinfo(addr, NULL, &hints, &res);
-        if (rc != 0 || !res)
-            return pair2(api, vm, PYL_NONE, rc ? rc : sock_einval());
-    }
-    {
-        int grc = getnameinfo(res->ai_addr, res->ai_addrlen, name, (PYL_GNI_LEN_T)sizeof name, NULL, 0, NI_NAMEREQD);
-        if (grc != 0) {
-            freeaddrinfo(res);
-            return pair2(api, vm, PYL_NONE, grc); // getnameinfo 自身 EAI_* 返回码，非 last_err()
-        }
-    }
-    freeaddrinfo(res);
+    struct addrinfo *raw = NULL;
+    int rc = getaddrinfo(addr, NULL, &hints, &raw);
+    if (rc != 0 || !raw)
+        return pair2(api, vm, PYL_NONE, rc ? rc : sock_einval());
+    AddrInfoPtr res(raw); // 属主：所有出口 freeaddrinfo
+    int grc = getnameinfo(res->ai_addr, res->ai_addrlen, name, (PYL_GNI_LEN_T)sizeof name, NULL, 0, NI_NAMEREQD);
+    if (grc != 0)
+        return pair2(api, vm, PYL_NONE, grc); // getnameinfo 自身 EAI_* 返回码，非 last_err()
     l = api->new_list(vm);
     api->list_push(vm, l, api->new_str(vm, name, strlen(name)));
     api->list_push(vm, l, api->new_list(vm));
@@ -1182,7 +1100,7 @@ static pyl_value f_inet_ntop(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
 #endif
 
 // 第一遍：校验每个 fd 并填 fd_set（跨平台取值规则见上）。0 = 成功，-1 = 已登记 pending。
-static int sel_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value seq, int64_t n, fd_set *set, int64_t *maxfd) {
+static int sel_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value seq, int64_t n, fd_set &set, int64_t &maxfd) {
     int64_t i;
     for (i = 0; i < n; i++) {
         int ok = 0;
@@ -1201,20 +1119,21 @@ static int sel_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value seq, int64_t n, 
             return -1;
         }
 #endif
-        SEL_SET(fd, set);
-        if (fd > *maxfd)
-            *maxfd = fd;
+        SEL_SET(fd, &set);
+        if (fd > maxfd)
+            maxfd = fd;
     }
     return 0;
 }
 
 // 第二遍（select 之后）：按输入顺序收集就绪 fd（与 CPython 同形：重复项各出一份）
-static void sel_collect(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value seq, int64_t n, fd_set *set, pyl_value out) {
+static void sel_collect(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value seq, int64_t n, const fd_set &set,
+                        pyl_value out) {
     int64_t i;
     for (i = 0; i < n; i++) {
         int ok = 0;
         int64_t fd = api->as_int(vm, api->getitem(vm, seq, api->new_int(vm, i), NULL), &ok);
-        if (ok && SEL_ISSET(fd, set))
+        if (ok && SEL_ISSET(fd, &set))
             api->list_push(vm, out, api->new_int(vm, fd));
     }
 }
@@ -1246,11 +1165,11 @@ static pyl_value f_select(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
     FD_ZERO(&rs);
     FD_ZERO(&ws);
     FD_ZERO(&xs);
-    if (sel_fill(api, vm, rv, nr, &rs, &maxfd) < 0)
+    if (sel_fill(api, vm, rv, nr, rs, maxfd) < 0)
         return PYL_UNDEF;
-    if (sel_fill(api, vm, wv, nw, &ws, &maxfd) < 0)
+    if (sel_fill(api, vm, wv, nw, ws, maxfd) < 0)
         return PYL_UNDEF;
-    if (sel_fill(api, vm, xv, nx, &xs, &maxfd) < 0)
+    if (sel_fill(api, vm, xv, nx, xs, maxfd) < 0)
         return PYL_UNDEF;
     double sec = 0.0;
     if (api->type(vm, tv) != PYL_T_NONE) {
@@ -1299,9 +1218,9 @@ static pyl_value f_select(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
     api->list_push(vm, out, wl);
     xl = api->new_list(vm);
     api->list_push(vm, out, xl);
-    sel_collect(api, vm, rv, nr, &rs, rl);
-    sel_collect(api, vm, wv, nw, &ws, wl);
-    sel_collect(api, vm, xv, nx, &xs, xl);
+    sel_collect(api, vm, rv, nr, rs, rl);
+    sel_collect(api, vm, wv, nw, ws, wl);
+    sel_collect(api, vm, xv, nx, xs, xl);
     api->list_push(vm, out, api->new_int(vm, 0));
     return out;
 }
