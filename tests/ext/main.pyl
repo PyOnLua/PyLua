@@ -84,7 +84,7 @@ t = threads.spawn("worker.ext_probe")
 print("dual-vm:", threads.join(t))
 
 # ---------------- ABI v5（2026-12-04） ----------------
-if testext.abi_version() != 9:
+if testext.abi_version() != 10:
     print("FAIL: abi version", testext.abi_version())
     sys.exit(1)
 
@@ -177,7 +177,7 @@ if testext.v5_iter_count([1, 2, 3]) != 6003 or testext.v5_iter_count(5) != -1:
 if testext.v5_iter_errok([1, 2, 3]):
     print("FAIL: iter_errok on clean iterator")
     sys.exit(1)
-if testcxx.abi_version() != 9 or testcxx.sum_iter([1, 2, 3]) != 6003:
+if testcxx.abi_version() != 10 or testcxx.sum_iter([1, 2, 3]) != 6003:
     print("FAIL: testcxx")
     sys.exit(1)
 if testcxx.buf_reverse("abc") != "cba" or testcxx.first([]) is not None:
