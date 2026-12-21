@@ -9,7 +9,7 @@
 | 机器 | 12th Gen Intel(R) Core(TM) i5-12500，12 逻辑核 |
 | 操作系统 | Windows 10.0.26300 |
 | CPython | 3.15.2（GIL 版=True；JIT 可用=True、启用=False；解释器=`C:\Python\Python315\python.exe`） |
-| PyLua | 0.14.0（VM 18 / ABI 10）；构建档位 release（-O2，mimalloc 默认开）；`build/pylua.exe` |
+| PyLua | 0.14.0（VM 18 / ABI 10）；构建档位 release（-O2，mimalloc 默认开）；`build/pylua.exe`（2026-12-21 15:07 构建，早于 §8.5 #1、#2 两项修复） |
 | 计时 | `time.monotonic`；每用例两侧各起独立进程；进程内校准到约 40 ms 一轮、每轮计 3 次取最小；两侧交错共 2 轮，再取最小 |
 | 用例数 | 747（两侧都有有效结果的 741 个） |
 
@@ -1085,10 +1085,12 @@ build\pylua.exe benchmarks\vs_cpython\bench_suite.py list.append.10k            
 
 ### 8.5 测量过程中确认的 PyOnLua 问题
 
+测量用的是 15:07 的构建。测量之后，#1、#2 已修复并提交，并在 18:34 的新构建上用同一复现脚本复验通过（#1 十项、#2 全部与 CPython 一致）；#3–#7 未改动。这两项修复不在本报告的测量范围内，含默认参数的函数调用性能未重测。
+
 | # | 现象 | 证据 |
 |---|---|---|
-| 1 | **默认参数晚绑定**：`def`/`lambda` 的默认值在调用时才于定义作用域求值（语义缺陷，`def`、`lambda`、模块级、函数内都受影响） | `benchmarks/vs_cpython/repro_default_binding.py`，10 项中 A/B/C/F/G/J 与 CPython 不符（如循环结束后改 `k`，已创建的 lambda 返回新值） |
-| 2 | `json.dumps` 默认分隔符与 CPython 不同（紧凑 `,`/`:` 对 `, `/`: `）；显式传 `separators` 时正常 | `benchmarks/vs_cpython/repro_json_separators.py` |
+| 1 | **默认参数晚绑定**：`def`/`lambda` 的默认值在调用时才于定义作用域求值（语义缺陷，`def`、`lambda`、模块级、函数内都受影响）。**已修复**：`464c137 fix(vm): evaluate parameter defaults once at definition time` | `benchmarks/vs_cpython/repro_default_binding.py`，修复前 10 项中 A/B/C/F/G/J 与 CPython 不符（如循环结束后改 `k`，已创建的 lambda 返回新值） |
+| 2 | `json.dumps` 默认分隔符与 CPython 不同（紧凑 `,`/`:` 对 `, `/`: `）；显式传 `separators` 时正常。**已修复**：`d55bb6a fix(json): default dumps separators match CPython` | `benchmarks/vs_cpython/repro_json_separators.py` |
 | 3 | channel 收发共用一个全局 mutex 和一个全局条件变量，`notify_all` 唤醒所有等待者 | `src/core/channel.cpp:107-108`、`:906-931`；乒乓 152 µs/次 |
 | 4 | `thread_shared` 队列阻塞等待是 yield → sleep 退避（50 → 250 → 1000 µs），Windows 上实际受定时器粒度影响 | `src/core/thread_shared.cpp:447-459`；端到端交接 4–12 ms/突发 |
 | 5 | `io.StringIO` 逐行迭代 O(n²) | `io.stringio_iter`：100 行 1.25 ms，1 千行 110 ms |
