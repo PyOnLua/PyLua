@@ -1,0 +1,57 @@
+# 871_str_step_find_cjk —— 步长切片三路（纯 ASCII 直取 / 侧表查表 / 通用偏移表）与按码点数判短针的 find 分派
+# 2026-12-22：步长切片的结果改为内联 1–4 字节拷贝（此前逐码点 memcpy）；fastsearch 的短针判据从“< 6 字节”
+# 改为“< 6 个码点”，2 个汉字的针（6 字节）在大草垛上走 default_find 的布隆跳步。这里保证结果不变。
+# 规模很小（单用例 10 秒内，GC 压力档也一样）：大草垛上的 find 用闭式断言，不做逐位置对拍。
+def side(s):
+    """非 ASCII 串（>= 64 字节）预先启用码点位置侧表（原地置位，返回同一串）；CPython 无此扩展，原样返回。"""
+    f = getattr(s, "_enable_side_table", None)
+    if f is not None:
+        assert f() is True, len(s.encode("utf-8"))
+    return s
+
+
+def ref(s, a, b, st):
+    return "".join(list(s)[a:b:st])
+
+
+mix = "a中b😀c文d e"                      # 1 / 3 / 4 字节码点混排，16 字节
+asc = "The quick brown fox 0123456789"     # 29 字节纯 ASCII
+bases = [mix, asc, mix * 40, asc * 5, mix[::-1] + mix, ("x" + mix * 3)[::-1]]
+steps = [(None, None, -1), (None, None, 2), (None, None, -2), (9, 2, -3), (3, 11, 4), (-2, -9, -2), (100, 0, -7),
+         (5, 5, 2), (None, None, 37), (2, None, -1), (0, 100, 3), (-1, -6, -1), (7, None, -3)]
+n = 0
+for base in bases:
+    vs = [base]
+    if len(base.encode("utf-8")) >= 64 and max(base) >= "\x80":
+        vs.append(side((base + "x")[:-1]))   # 同一内容、预先启用侧表的另一对象
+    for s in vs:
+        for a, b, st in steps:
+            assert s[a:b:st] == ref(s, a, b, st), (len(s), a, b, st)
+            n += 1
+for s in ("a中b", "x中y文z", "中文", "ab", "a", ""):
+    for a, b, st in steps:
+        assert s[a:b:st] == ref(s, a, b, st), ("small", s, a, b, st)
+        n += 1
+assert asc[::-1][0] == "9" and mix[5:5:2] == "" and asc[3:1:2] == "" and mix[7::-9] == mix[7]
+print("step-ok %d" % n)
+
+# 短针按码点数判：草垛 30000 字节（正好跨过 n >= 30000 的分派线），周期 7 码点，结果闭式可算
+h = "中文测试abc" * 2000
+cases = [("试a", 3, 2000, 13996), ("c中", 6, 1999, 13992), ("中c", -1, 0, -1), ("中文测试abc", 0, 2000, 13993),
+         ("abc中文", 4, 1999, 13990), ("试", 3, 2000, 13996), ("中文测试中文", -1, 0, -1), ("bc", 5, 2000, 13998),
+         ("测", 2, 2000, 13995)]
+for t in (h, side((h + "x")[:-1])):
+    for nd, f, c, r in cases:
+        assert t.find(nd) == f and t.count(nd) == c and t.rfind(nd) == r, (nd, t.find(nd), t.count(nd), t.rfind(nd))
+        assert (nd in t) == (f >= 0), ("in", nd)
+    assert t.find("试a", 10) == 10 and t.count("试a", 10, 100) == 13 and t.rfind("c中", 0, 100) == 97, ("win", len(t))
+    assert t.index("c中", 1000) == 1000 and t.rindex("试a", 0, 100) == 94, ("idx", len(t))
+    for bad in ("中c", "中文测试中文"):
+        for g in (t.index, t.rindex):
+            try:
+                g(bad)
+                raise AssertionError("expected ValueError")
+            except ValueError:
+                pass
+print("find-ok %d" % len(cases))
+print("871 ok")
