@@ -1467,6 +1467,18 @@ struct bslab_release_guard {
     bslab_release_guard &operator=(const bslab_release_guard &) = delete;
 };
 
+// 步长切片的内联小拷贝：UTF-8 一个码点 1–4 字节，逐码点调 memcpy 的调用开销比拷贝本身贵一个数量级
+// （1 万码点的反转曾因此要 50–90 µs）。其它长度（容错解码下非法序列的步长）回落 memcpy。
+static inline void cp_copy(char *dst, const char *src, uint32_t n) {
+    switch (n) {
+        case 1: dst[0] = src[0]; break;
+        case 2: dst[0] = src[0]; dst[1] = src[1]; break;
+        case 3: dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; break;
+        case 4: dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3]; break;
+        default: if (n) memcpy(dst, src, n);
+    }
+}
+
 static Value slice_container(VM &vm, Value obj, Slice *sl) {
     // 切片边界转换会跑 __index__：期间 obj 不得搬迁（items/n 在下面按值使用）
     MoveFreeze mf(vm);
@@ -1536,6 +1548,21 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
             }
             return v_ptrv(pyl_str_new(vm, b0, (uint32_t)(p - b0), false));
         }
+        // 步长切片：按定位方式分三路（纯 ASCII 直取 / 侧表查表 / 通用偏移表），结果都用 cp_copy 内联写
+        if (s->h.marked & GC_ASCII) { // 纯 ASCII：码点下标==字节偏移，逐位置取单字节，免偏移表
+            uint32_t scnt = slice_count(lo, hi, st);
+            if (!scnt)
+                return v_ptrv(pyl_str_new(vm, "", 0, false));
+            Str *out = pyl_str_alloc(vm, scnt);
+            uint32_t w = 0;
+            for (uint32_t k = 0; k < scnt; k++) {
+                int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
+                if (i < 0 || i >= (int64_t)s->len)
+                    break;
+                out->data[w++] = s->data[i];
+            }
+            return v_ptrv(pyl_str_finalize(vm, out, w, true));
+        }
         if (s->h.marked & GC_STR_SIDE) {
             const uint32_t *offs = pyl_str_pos_offsets(vm, s);
             if (offs) {
@@ -1543,40 +1570,40 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
                 if (!scnt)
                     return v_ptrv(pyl_str_new(vm, "", 0, false));
                 size_t total = 0;
-                for (uint32_t k = 0; k < scnt; k++) {
-                    int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
-                    if (i < 0 || i >= (int64_t)cplen)
-                        break;
-                    total += (size_t)(offs[(uint32_t)i + 1] - offs[(uint32_t)i]);
+                if (st == -1 && lo < (int64_t)cplen && (int64_t)scnt <= lo + 1) {
+                    // 反转访问的是连续区间：两端查表即得总长，免逐位置累加
+                    total = offs[(uint32_t)lo + 1] - offs[(uint32_t)(lo + 1 - (int64_t)scnt)];
+                } else {
+                    for (uint32_t k = 0; k < scnt; k++) {
+                        int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
+                        if (i < 0 || i >= (int64_t)cplen)
+                            break;
+                        total += (size_t)(offs[(uint32_t)i + 1] - offs[(uint32_t)i]);
+                    }
                 }
                 if (total > 0x7FFFFFFFu)
                     pyl_error(vm, EXC_MEMORY, "string too large");
-                if (total == 1 && lo >= 0 && lo < (int64_t)cplen) // 单字节结果走统一入口：保持 ASCII 单字符常驻单例
-                    return v_ptrv(pyl_str_new(vm, s->data + offs[(uint32_t)lo], 1, false));
-                Str *out = (Str *)gc_alloc(vm, T_STR, sizeof(Str) + total + 1);
-                out->hash = 0;
-                out->len = (uint32_t)total;
+                Str *out = pyl_str_alloc(vm, (uint32_t)total);
                 uint32_t w = 0;
                 for (uint32_t k = 0; k < scnt; k++) {
                     int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
                     if (i < 0 || i >= (int64_t)cplen)
                         break;
-                    uint32_t b0 = offs[(uint32_t)i], b1 = offs[(uint32_t)i + 1];
-                    if (b1 > b0)
-                        memcpy(out->data + w, s->data + b0, b1 - b0);
-                    w += b1 - b0;
+                    uint32_t b0 = offs[(uint32_t)i];
+                    uint32_t nb = offs[(uint32_t)i + 1] - b0;
+                    cp_copy(out->data + w, s->data + b0, nb);
+                    w += nb;
                 }
-                out->data[w] = 0;
-                if (str_bytes_are_ascii(out->data, w))
-                    out->h.marked |= GC_ASCII;
-                return v_ptrv(out);
+                return v_ptrv(pyl_str_finalize(vm, out, w, str_bytes_are_ascii(out->data, w)));
             }
         }
         uint32_t scnt = slice_count(lo, hi, st);
+        if (!scnt)
+            return v_ptrv(pyl_str_new(vm, "", 0, false));
         uint32_t cnt = cplen ? cplen : 1;
         size_t blk_bytes = (size_t)cnt * (sizeof(const char *) + sizeof(uint32_t));
         char *blk = (char *)pyl_realloc_checked(vm, nullptr, 0, blk_bytes);
-        // 下方 sb.put/finish 可 OOM：偏移表由 RAII 属主确定性释放（经 vm.alloc_fn，兼容自定义分配器）
+        // 下方建结果串可 OOM：偏移表由 RAII 属主确定性释放（经 vm.alloc_fn，兼容自定义分配器）
         bslab_release_guard bguard(vm, blk);
         const char **offs = (const char **)blk;
         uint32_t *advs = (uint32_t *)(blk + (size_t)cnt * sizeof(const char *));
@@ -1588,20 +1615,28 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
             advs[i] = adv;
             p += adv;
         }
-        StrBuf sb;
-        sb.init();
-        SbGuard sbg(vm, sb);
+        size_t total = 0;
         for (uint32_t k = 0; k < scnt; k++) {
             int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
             if (i < 0 || i >= (int64_t)cplen)
                 break;
-            sb.put(vm, offs[i], advs[i]);
+            total += advs[i];
         }
-        Value r = v_ptrv(sb.finish(vm, false));
+        if (total > 0x7FFFFFFFu)
+            pyl_error(vm, EXC_MEMORY, "string too large");
+        Str *out = pyl_str_alloc(vm, (uint32_t)total);
+        uint32_t w = 0;
+        for (uint32_t k = 0; k < scnt; k++) {
+            int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
+            if (i < 0 || i >= (int64_t)cplen)
+                break;
+            cp_copy(out->data + w, offs[i], advs[i]);
+            w += advs[i];
+        }
         vm.alloc_fn(vm.alloc_ud, blk, blk_bytes, 0);
         blk = nullptr;
         bguard.release(); // 已手工释放，析构不再二次释放
-        return r;
+        return v_ptrv(pyl_str_finalize(vm, out, w, str_bytes_are_ascii(out->data, w)));
     }
     Value *items = nullptr; // R12：规范 §8 创建即 nullptr
     uint32_t n;
