@@ -2075,8 +2075,12 @@ static void event_deliver_one(VM &vm, VMEventDispatcher &d, FiberEvent &ev) {
         ev.vm_value = pyl_make_exc(vm, EXC_RUNTIME, "fiber task failed");
     if (v_is_ptr(ev.vm_value))
         gc_barrier(vm, (GCObject *)co, ev.vm_value);
-    if (!co->event_mailbox->push(ev))
+    if (!co->event_mailbox->push(ev)) {
         ev.payload.clear();
+    } else {
+        // 所有权已随副本移交 mailbox：批内副本不得再释放（派发循环的异常收尾会对整批 clear）。
+        ev.payload = EventPayload();
+    }
 }
 
 void pyl_event_register(VM &vm, Coroutine *co) {
