@@ -1,5 +1,5 @@
 // testcxx.cpp — C++ 插件门禁：pylua_ext.hpp 薄封装（IterGuard/RawBufOwner/
-// CxxGuard）与 ABI v5 的 getiter / iternext 槽。
+// CxxGuard/MallocPtr/new_object_protected/share_nothrow）与 ABI v5 的 getiter / iternext 槽。
 // 构建：build.sh / CMakeLists 的 testcxx 目标 → build/testcxx.pil
 // 只包含 host/pylua_ext.h + host/pylua_ext.hpp，与宿主零符号耦合。
 #include "host/pylua_ext.hpp"
@@ -177,6 +177,168 @@ pyl_value f_byte_len_probe(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int na
   return out;
 }
 
+// ---- MallocPtr / realloc_owned：增量扩容拼串（换持成功才写入），数组属主 calloc 清零 ----
+pyl_value f_malloc_probe(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                         pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  int ok = 0;
+  long long n = nargs >= 1 ? api->as_int(vm, api->arg(vm, 0), &ok) : 0;
+  if (!ok || n < 0 || n > 100000) {
+    api->raise(vm, "malloc_probe expects 0..100000");
+    return PYL_UNDEF;
+  }
+  pylua::MallocPtr<char[]> buf;  // 属主：各出口自动 free
+  size_t cap = 0;
+  int grows_ok = 1;
+  for (long long i = 0; i <= n; i++) {  // 多写一个结尾 NUL
+    if ((size_t)i + 1 > cap) {         // 容量不够：realloc_owned 换持（失败保留旧缓冲、返回 false）
+      size_t ncap = cap ? cap * 2 : 8;
+      if (!pylua::realloc_owned(buf, ncap)) {
+        grows_ok = 0;
+        break;
+      }
+      cap = ncap;
+    }
+    buf[i] = i < n ? (char)('0' + (i % 10)) : '\0';
+  }
+  pylua::MallocPtr<int[]> arr((int*)calloc(8, sizeof(int)));  // 数组属主：calloc 清零
+  long long zsum = 0;
+  for (int i = 0; i < 8; i++) zsum += arr[i];
+  pyl_value out = api->new_list(vm);
+  api->list_push(vm, out, api->new_int(vm, grows_ok));
+  api->list_push(vm, out, api->new_str(vm, buf.get(), (size_t)n));
+  api->list_push(vm, out, api->new_int(vm, zsum));
+  return out;
+}
+
+// ---- new_object_protected：建盒并移交 self 的所有权 ----
+struct BoxObj {
+  int v;
+};
+long long g_box_dtor = 0;  // BoxObj 析构次数（属主删除器与 GC free 钩子走同一入口）
+struct BoxDel {
+  void operator()(BoxObj* b) const noexcept {
+    if (!b) return;
+    g_box_dtor++;
+    delete b;
+  }
+};
+using BoxOwner = std::unique_ptr<BoxObj, BoxDel>;
+
+static pyl_value box_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const char* name,
+                             int* err) {
+  if (!strcmp(name, "v")) return api->new_int(vm, self ? ((BoxObj*)self)->v : -1);
+  *err = 1;
+  return PYL_NONE;
+}
+// GC 回收：self 交给属主析构（同一计数入口；self 为空是空操作）
+static void box_free(void* self) { BoxOwner owner(static_cast<BoxObj*>(self)); }
+
+static const pyl_obj_hooks k_box_hooks = {
+    sizeof(pyl_obj_hooks), "testcxx.box", box_getattr, nullptr, box_free,
+    0, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+
+// → [盒, 1 = 属主已移交宿主 / 0 = 仍持有]；失败 → pending
+pyl_value f_box_make(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                     pyl_kw* kw, void* user) {
+  (void)ab; (void)kw; (void)user;
+  int ok = 0;
+  long long v = nargs >= 1 ? api->as_int(vm, api->arg(vm, 0), &ok) : 0;
+  BoxOwner b(new (std::nothrow) BoxObj{(int)v});
+  if (!b) {
+    api->raise_exception(vm, "builtins", "MemoryError", "box_make: out of memory");
+    return PYL_UNDEF;
+  }
+  pyl_value box = PYL_NONE;
+  if (pylua::new_object_protected(api, vm, &k_box_hooks, b, &box))
+    return PYL_UNDEF;  // 失败：b 仍持有 self，随作用域析构
+  pyl_value out = api->new_list(vm);
+  api->list_push(vm, out, box);
+  api->list_push(vm, out, api->new_int(vm, b.get() == nullptr ? 1 : 0));
+  return out;
+}
+
+pyl_value f_box_dtor_count(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                           pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  return api->new_int(vm, g_box_dtor);
+}
+
+// 失败路径（hooks 表为空 → 宿主登记 pending、返回 UNDEF，不抛异常）：封装必须报失败，
+// 且属主仍持有 self（返回后随作用域析构，恰好一次）。本次调用带 pending 不会返回值，
+// 判定结果经 box_bad_hooks_result 读取：1 = 符合，-1 = 不符。
+int g_bad_hooks_state = 0;
+pyl_value f_box_bad_hooks(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                          pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  BoxOwner b(new (std::nothrow) BoxObj{7});
+  pyl_value box = PYL_NONE;
+  int rc = pylua::new_object_protected(api, vm, nullptr, b, &box);
+  g_bad_hooks_state = (rc != 0 && b.get() != nullptr && box == PYL_NONE) ? 1 : -1;
+  return PYL_UNDEF;
+}
+
+pyl_value f_box_bad_hooks_result(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                                 pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  return api->new_int(vm, g_bad_hooks_state);
+}
+
+// ---- share_nothrow：多个插件对象共享一份原生状态（连接/游标形态）----
+// 外层对象各自持 shared_ptr；new_object_protected 移交的仍是外层。状态随最后一个外层对象析构。
+long long g_share_dtor = 0;
+struct SharedObj {
+  int v;
+  ~SharedObj() { g_share_dtor++; }
+};
+struct ShareHolder {
+  std::shared_ptr<SharedObj> st;
+};
+static void share_free(void* self) { delete static_cast<ShareHolder*>(self); }
+static pyl_value share_getattr(const pyl_ApiV1* api, pyl_vm* vm, void* self, const char* name,
+                               int* err) {
+  if (!strcmp(name, "v"))
+    return api->new_int(vm, self ? ((ShareHolder*)self)->st->v : -1);
+  if (!strcmp(name, "uses"))  // 共享同一状态的外层对象数
+    return api->new_int(vm, self ? (long long)((ShareHolder*)self)->st.use_count() : -1);
+  *err = 1;
+  return PYL_NONE;
+}
+static const pyl_obj_hooks k_share_hooks = {
+    sizeof(pyl_obj_hooks), "testcxx.share", share_getattr, nullptr, share_free,
+    0, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+
+// → [盒 A, 盒 B]：两盒共享同一 SharedObj（uses 均为 2）
+pyl_value f_share_make(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                       pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  std::shared_ptr<SharedObj> st = pylua::share_nothrow(new (std::nothrow) SharedObj{5});
+  if (!st) {
+    api->raise_exception(vm, "builtins", "MemoryError", "share_make: out of memory");
+    return PYL_UNDEF;
+  }
+  pyl_value out = api->new_list(vm);
+  for (int i = 0; i < 2; i++) {
+    std::unique_ptr<ShareHolder> h(new (std::nothrow) ShareHolder());
+    if (!h) {
+      api->raise_exception(vm, "builtins", "MemoryError", "share_make: out of memory");
+      return PYL_UNDEF;
+    }
+    h->st = st;
+    pyl_value box = PYL_NONE;
+    if (pylua::new_object_protected(api, vm, &k_share_hooks, h, &box))
+      return PYL_UNDEF;
+    api->list_push(vm, out, box);
+  }
+  return out;
+}
+
+pyl_value f_share_dtor_count(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
+                             pyl_kw* kw, void* user) {
+  (void)ab; (void)nargs; (void)kw; (void)user;
+  return api->new_int(vm, g_share_dtor);
+}
+
 // ---- ABI 版本 ----
 pyl_value f_abi(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs, pyl_kw* kw,
                 void* user) {
@@ -198,5 +360,13 @@ extern "C" pyl_value pyl_module_testcxx(const pyl_ApiV1* api, pyl_vm* vm, uint32
   api->module_set(vm, m, "iter_scan", api->new_function(vm, f_iter_scan, nullptr));
   api->module_set(vm, m, "guard_probe", api->new_function(vm, f_guard_probe, nullptr));
   api->module_set(vm, m, "byte_len_probe", api->new_function(vm, f_byte_len_probe, nullptr));
+  // 属主工具（《编码规范》§1：所有权不得用裸指针表达）
+  api->module_set(vm, m, "malloc_probe", api->new_function(vm, f_malloc_probe, nullptr));
+  api->module_set(vm, m, "box_make", api->new_function(vm, f_box_make, nullptr));
+  api->module_set(vm, m, "box_dtor_count", api->new_function(vm, f_box_dtor_count, nullptr));
+  api->module_set(vm, m, "box_bad_hooks", api->new_function(vm, f_box_bad_hooks, nullptr));
+  api->module_set(vm, m, "box_bad_hooks_result", api->new_function(vm, f_box_bad_hooks_result, nullptr));
+  api->module_set(vm, m, "share_make", api->new_function(vm, f_share_make, nullptr));
+  api->module_set(vm, m, "share_dtor_count", api->new_function(vm, f_share_dtor_count, nullptr));
   return m;
 }

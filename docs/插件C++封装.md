@@ -2,8 +2,10 @@
 
 `pylua_ext.hpp` 是 `.pil` 插件的**可选** C++ 辅助头：只包含公共 C ABI（`pylua_ext.h`），不依赖 `pyl.h`、不链接宿主符号。它把宿主内部常用的几件"迭代/收资源"工具做成对应物，避免插件作者手写迭代样板与临时缓冲释放。
 
+其中**所有权工具**（`MallocPtr` / `new_object_protected` / `share_nothrow`，§3、§4）是落实《编码规范》§1"非必要不得使用裸指针"的配套件：库句柄、缓冲、插件对象的 `self` 一律由属主持有，所有权不再经裸指针流转；裸指针只保留给借用（可空观察、C ABI 回调出参、低层布局）。
+
 - 纯头文件，C++11 起可用。**仓库内建插件**与宿主同源编译：`-std=c++20 -fexceptions -fno-rtti`，异常只允许在 `.pil` 内部展开、入口 `try/catch(...)` 收口；**外部插件**可继续 `-fno-exceptions -fno-rtti`（此时只能走非抛出的 pending/返回值路径）。
-- 全部实现只走公共 ABI：`getiter`/`iternext`/`raise_value`/`temp_mark`/`temp_release`。
+- 全部实现只走公共 ABI：`getiter`/`iternext`/`raise_value`/`temp_mark`/`temp_release`/`pcall_native`/`new_object`。
 - **句柄本身即根**（`pyl_value` 是句柄）：帧内持有值不需要任何保活操作，本头件不提供根守卫；跨调用持久化用 `handle_retain_slot` / `handle_release`（§7）。
 - **不接入宿主的异常清理链**——异常路径的纪律见 §5。
 
@@ -72,6 +74,37 @@ pyl_value s = api->new_str(vm, owner.p, n);   // 宿主复制
 
 对应宿主 `RawBufOwner`（`{ char* p; ~ free(p); }`）。
 
+### 3.1 MallocPtr / realloc_owned — malloc 家族的唯一属主
+
+```cpp
+// 缓冲/字符串沿用 C 库分配器（malloc/calloc/realloc），只把"谁负责 free"换成属主析构
+pylua::MallocPtr<char[]> out((char*)malloc(n + 1));            // 数组形态：带 operator[]
+if (!out) { api->raise_exception(vm, "builtins", "MemoryError", "out of memory"); return PYL_UNDEF; }
+memcpy(out.get(), src, n);          // 所有出口（含提前 return）自动 free，不再逐条路径手写
+
+pylua::MallocPtr<int[]> lens((int*)calloc(cnt, sizeof(int))); // calloc 清零语义不变
+if (!pylua::realloc_owned(out, ncap)) { /* 失败保留旧缓冲 */ } // realloc 换持：T 与 T[] 都适用
+```
+
+- `MallocPtr<T>` = `std::unique_ptr<T, FreeDeleter>`（`get/reset/release/operator[]`），可作结构体成员、可按值返回、可 `std::move` 移交。
+- **只能装 malloc/calloc/realloc 出来的平凡类型**：删除器只调 `std::free`，不跑元素析构，也不是 `new[]` 的配对释放。元素带属主或析构的数组用 `std::unique_ptr<T[]>` + `new (std::nothrow) T[n]()`；带成员属主的单对象用 `std::unique_ptr<T>`。
+- 与 `RawBufOwner` 的分工：后者是与宿主同形的"字段式"属主（`p` 可直接读写、置空即不释放），用于必须与宿主结构体逐字段兼容的场合；其余一律用 `MallocPtr`。
+
+### 3.2 库句柄属主 — 带域删除器的 unique_ptr
+
+第三方库的句柄（连接、结果、语句……）同样不由裸指针持有所有权，删除器调该库的释放函数：
+
+```cpp
+struct PgConnDel { void operator()(lpq_conn* c) const noexcept { g_pg.finish(c); } };
+using PgConnPtr = std::unique_ptr<lpq_conn, PgConnDel>;
+
+struct PgConn { PgConnPtr conn; /* 空 = 已 finish */ };
+// 显式关闭：c->conn.reset();      —— 一次 reset 替代"调关闭函数 + 置空指针"两步，不会二次关闭
+// 借用：g_pg.exec(c->conn.get(), cmd)
+```
+
+参考：`src/ext/redis/redis_internal.h`、`src/ext/mariadb/mariadb_internal.h`、`src/ext/psycopg/psycopg_internal.h`。
+
 ## 4. CxxGuard — placement-new 对象析构守卫
 
 ```cpp
@@ -85,6 +118,29 @@ pylua::CxxGuard<State> guard(st);   // 出作用域调用 st->~State()
 
 对应宿主 `CxxGuard<T>` 的"析构对象"语义。适用于对象放在自有存储（栈数组/静态区/malloc 块）的场景；**不要**把它当作自动变量的第二次析构器（自动变量自身析构 + 守卫析构会重复调用）。
 
+## 4.1 new_object_protected / share_nothrow — 建插件对象并移交 self
+
+```cpp
+std::unique_ptr<MyObj> o(new (std::nothrow) MyObj());   // 属主持有 self；成员句柄/缓冲随成员属主释放
+if (!o) { /* MemoryError; return PYL_UNDEF */ }
+pyl_value box = PYL_NONE;
+if (pylua::new_object_protected(api, vm, &MY_HOOKS, o, &box))
+  return PYL_UNDEF;        // 失败：pending 已登记，o 仍持有 self，随作用域析构（GC 不会再调 hooks->free）
+return box;                // 成功：所有权已移交宿主，GC 回收对象时调 hooks->free(self)
+```
+
+- 建盒（`api->new_object`）内部含类型懒建与分配，可能失败。封装把建盒放进 `pcall_native` 落点，并按**两种失败形态**都返回非 0：落点内抛出的 C++ 异常；宿主自己把 OOM 转成 pending 后返回 `PYL_UNDEF`（落点见到 pending 同样报失败）。因此插件不再需要 `on_fail` 回调，也不再需要为"建盒失败时谁来释放 self"手写清理链——`hooks->free` 只需 `delete static_cast<MyObj*>(self)`。
+- "失败"时宿主保证对象从未交付，不会在 GC 时回调 `hooks->free`；`self` 的释放完全由属主负责。
+- Owner 是任一实现 `get()` / `release()` 的唯一属主（`std::unique_ptr`、`MallocPtr`）。
+- 多个插件对象共享同一份原生状态时（连接与游标），由**外层**对象各持 `std::shared_ptr<State>`，`new_object_protected` 移交的仍是外层：
+
+```cpp
+std::shared_ptr<State> st = pylua::share_nothrow(new (std::nothrow) State());  // 控制块 OOM → 空属主并释放 obj
+if (!st) { /* MemoryError */ }
+```
+
+`share_nothrow` 供"pending + 返回哨兵"错误协议、不捕获 `bad_alloc` 的插件使用；`std::make_shared` 在 OOM 时会抛。
+
 ---
 
 ## 5. 长期纪律（必读）
@@ -94,6 +150,7 @@ pylua::CxxGuard<State> guard(st);   // 出作用域调用 st->~State()
 3. 守卫不是宿主清理链的替代：它们只解决"正常作用域退出"的资源收口。
 4. 插件编译建议 `-fno-exceptions -fno-rtti`（与宿主边界一致）。`-fno-exceptions` 下标准库容器 OOM 的行为是 abort，不是 `MemoryError`；本头件不用容器。
 5. 插件对象 `self` 若要持脚本值，必须提供 `mark_slots`（或旧 `mark`）并在写入后 `api->barrier(v)`；守卫不替代 mark。
+6. **所有权不得用裸指针表达**（《编码规范》§1）：库句柄、缓冲、`self` 由属主持有（§3、§4），所有权移交只经 `reset/release/std::move` 等属主接口；非拥有形参优先用引用（`T&`）或 `const T*`（可空观察）。原来"手工关闭 + 置空指针"的两步必须并成一次 `reset()`，漏掉任何一处都会双重释放。
 
 ---
 
@@ -103,9 +160,11 @@ pylua::CxxGuard<State> guard(st);   // 出作用域调用 st->~State()
 |---|---|---|
 | `pylua::IterGuard` | `IterGuard` | 用 v5 `getiter/iternext` 槽；`ok()` 暴露"不可迭代" |
 | `pylua::RawBufOwner` | `RawBufOwner` | 直接 `std::free`（无需 VM 分配器） |
+| `pylua::MallocPtr` / `realloc_owned` | — | malloc 家族唯一属主；只装平凡类型（删除器不跑元素析构） |
+| `pylua::new_object_protected` | 宿主建盒处的 `pcall_native` 落点 + `on_fail` 清理链 | 失败时属主保留 `self`，不需要清理回调 |
 | `pylua::CxxGuard<T>` | `CxxGuard<T>` | 只在作用域出口调析构；不注册宿主 longjmp 清理链 |
 
-测试：`tests/suite/587_abi_v5_iter_cxx.pyl`、`tests/ext/testcxx.cpp`、`tests/ext/main.pyl` 的 `abi v5 iter gate`。
+测试：`tests/suite/587_abi_v5_iter_cxx.pyl`、`tests/ext/testcxx.cpp`、`tests/ext/main.pyl` 的 `abi v5 iter gate`；`new_object_protected` 的注入失败路径在 `tests/test_all.cpp` 的 `new_object_protected_fail`。
 
 ## 7. v8 句柄生命周期
 

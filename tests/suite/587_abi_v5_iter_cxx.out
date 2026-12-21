@@ -10,4 +10,11 @@ iter scan: 4
 errok: True
 prop: cxx boom
 notiter: sum_iter: object is not iterable
+malloc: [1, '', 0] [1, '01234', 0] [1, '0123456789012345678901234567890123456', 0]
+box: [(0, 1), (1, 1), (2, 1), (3, 1)]
+box dtor delta: 4
+badhooks: 1 new_object: bad hooks table
+badhooks dtor delta: 1
+share: 5 2 2
+share dtor delta: 1
 DONE

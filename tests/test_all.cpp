@@ -8211,6 +8211,40 @@ static void test_new_object_fail_cleanup() {
   mark("[nofail] done\n");
 }
 
+// pylua::new_object_protected 的失败路径（host/pylua_ext.hpp，ext 插件建盒的统一入口）：宿主
+// new_object 失败（类型懒建窗，用测试接缝注入）时对象从未交付，封装须报失败、属主保留 self 并在
+// 作用域出口析构——恰好一次；之后 GC 不得再回调 free（宿主已清 hooks/self）。析构计数经
+// testcxx.pil 的 box_dtor_count 观察（属主删除器与 GC free 钩子走同一入口）。
+static void test_new_object_protected_fail() {
+  mark("[nopfail] enter\n");
+  if (!ck_file_exists("build/testcxx.pil")) {
+    printf("SKIP new_object_protected_fail: build/testcxx.pil missing\n");
+    return;
+  }
+  VM* vm = vm_create();
+  CHECK(vm != nullptr);
+  if (!vm) return;
+  // 接缝只对指定 type_name 的下一次 new_object 生效：本 VM 的首个 box（类型懒建处）。
+  // 断言：抛 MemoryError；属主析构 1 次；gc 后仍为 1（无二次释放）；接缝复位后建盒正常且属主已移交。
+  pyl::pyl_test_new_object_fail_next("testcxx.box");
+  CHECK(run_src_in(*vm,
+                   "c = loadlib('build/testcxx.pil', 'pyl_module_testcxx')()\n"
+                   "try:\n"
+                   "    c.box_make(1)\n"
+                   "    assert False, 'injected new_object failure not raised'\n"
+                   "except MemoryError as e:\n"
+                   "    assert 'injected' in str(e), str(e)\n"
+                   "assert c.box_dtor_count() == 1, c.box_dtor_count()\n"
+                   "import gc\n"
+                   "gc.collect()\n"
+                   "gc.collect()\n"
+                   "assert c.box_dtor_count() == 1, c.box_dtor_count()\n"
+                   "b = c.box_make(2)\n"
+                   "assert b[0].v == 2 and b[1] == 1\n") == 0);
+  vm_destroy(vm);
+  mark("[nopfail] done\n");
+}
+
 // sys.exit/quit/exit：SystemExit 可捕获；未捕获时顶层返回 code 且不打印 traceback
 static void test_sys_exit() {
   mark("[sysexit] enter\n");
@@ -9274,6 +9308,7 @@ int main(int argc, char** argv) {
     {"loadlib_vm_cycle", test_loadlib_vm_cycle},
     {"plugin_type_vm_cycle", test_plugin_type_vm_cycle},
     {"new_object_fail_cleanup", test_new_object_fail_cleanup},
+    {"new_object_protected_fail", test_new_object_protected_fail},
     {"sys_exit", test_sys_exit},
   };
   int ran_tests = 0;

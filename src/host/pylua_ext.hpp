@@ -1,8 +1,8 @@
 // pylua_ext.hpp — PyOnLua 二进制扩展库（.pil）插件的可选 C++ 薄封装
 // ============================================================================
 // 纯头文件：只依赖同目录 pylua_ext.h（公共 C ABI），不链接宿主符号、不依赖 pyl.h。
-// 提供：IterGuard / RawBufOwner / CxxGuard，以及便捷值别名。
-// 全部实现只走公共 ABI（api->temp_mark/temp_release/getiter/iternext/raise_value），
+// 提供：IterGuard / RawBufOwner / CxxGuard / MallocPtr / new_object_protected，以及便捷值别名。
+// 全部实现只走公共 ABI（api->temp_mark/temp_release/getiter/iternext/raise_value/pcall_native），
 // 与宿主版本（src/pyl.h 内部同名工具）语义对齐，但**不接入宿主的清理链**——见文末纪律。
 //
 // 编译（与 C 插件同一套 ABI，仅语言不同）：
@@ -13,6 +13,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <new>
 
 #include "pylua_ext.h"
@@ -137,15 +138,106 @@ template <class T> class CxxGuard {
     T *operator->() const { return obj_; }
     T &operator*() const { return *obj_; }
     // 取消守卫（交出析构责任，返回原指针）
-    T *release() {
-        T *r = obj_;
-        obj_ = nullptr;
-        return r;
+    T* release() {
+      T* r = obj_;
+      obj_ = nullptr;
+      return r;
     }
 
   private:
-    T *obj_;
+    T* obj_;
 };
+
+// ============================================================================
+// MallocPtr — malloc 家族内存的唯一属主（《编码规范》§1：所有权不得用裸指针表达）
+// ============================================================================
+// 插件的缓冲/字符串沿用 C 库分配器（malloc/calloc/realloc/strdup，calloc 清零与 realloc 原地
+// 扩容语义不变），只把“谁负责 free”从手工配对换成属主析构。数组用 MallocPtr<T[]>（带 operator[]）。
+//
+//   MallocPtr<char> copy((char*)malloc(len));
+//   if (!copy) api->raise(vm, "out of memory");
+//   ...所有出口（含提前 return）自动 free，不再逐条路径手写
+//
+// 与 RawBufOwner 的分工：RawBufOwner 是与宿主同形的“字段式”属主（p 可直接读写、置空即不释放）；
+// MallocPtr 是 unique_ptr 语义（get/reset/release），元素类型不限 char，可作结构体成员。
+struct FreeDeleter {
+  void operator()(void* p) const noexcept { std::free(p); }
+};
+template <class T> using MallocPtr = std::unique_ptr<T, FreeDeleter>;
+
+// realloc 属主缓冲：成功即换持并返回 true；失败保留旧缓冲、返回 false（realloc 语义）。
+// 元素指针类型取 owner.get() 的类型，T 与 T[] 两种属主都适用。
+template <class T> bool realloc_owned(MallocPtr<T>& owner, size_t n) {
+  void* p = std::realloc(owner.get(), n);
+  if (!p) return false;
+  (void)owner.release();
+  owner.reset(static_cast<decltype(owner.get())>(p));
+  return true;
+}
+
+// ============================================================================
+// new_object_protected — 受保护建插件对象并移交 self 的所有权
+// ============================================================================
+// 建盒走 gc_alloc / 类型懒建，OOM 会抛异常：整段在 pcall_native 落点内执行，不穿透插件的
+// C 帧（libffi/expat/OpenSSL/DB 回调栈）。宿主契约：失败时对象从未交付给插件，self 的所有权
+// 仍在插件侧——由 owner 继续持有、随作用域退出析构，不再需要 on_fail 清理回调。
+//
+//   MallocPtr<MyObj> o((MyObj*)calloc(1, sizeof(MyObj)));
+//   if (!o) ...;
+//   pyl_value box;
+//   if (pylua::new_object_protected(api, vm, &HOOKS, o, &box)) return PYL_UNDEF; // o 析构回收
+//   return box;                                                                  // 所有权已移交宿主
+//
+// 返回 0 = 成功（*box 为对象句柄，owner.release()，GC 回收对象时宿主调 hooks->free）；
+//     非 0 = 失败（pending 已登记；owner 仍持有 self，随作用域退出析构）。
+// 失败的两种形态都落到非 0 返回：fn 内抛出的 C++ 异常；宿主 x_new_object 自己的落点把 OOM 转成
+// pending 后返回 PYL_UNDEF（不抛）——pyl_pcall_native 落点见到 fn 返回时的 pending 同样报失败。
+// 末尾再核对一次盒值：盒没建出来就不得 release 属主（否则 self 再无人释放）。
+// Owner 为任一“get() / release()”唯一属主（std::unique_ptr、MallocPtr）。多个插件对象共享同一份
+// 原生状态时（如连接与游标），由外层唯一属主持 shared_ptr（见 share_nothrow），移交的仍是外层。
+namespace detail {
+struct NewObjReq {
+  const pyl_ApiV1* api;
+  const pyl_obj_hooks* hooks;
+  void* self;
+  pyl_value box;
+};
+inline int new_obj_cb(pyl_vm* vm, void* ud) {
+  NewObjReq* r = static_cast<NewObjReq*>(ud);
+  r->box = r->api->new_object(vm, r->hooks, r->self);
+  return 0;
+}
+}  // namespace detail
+
+template <class Owner>
+int new_object_protected(const pyl_ApiV1* api, pyl_vm* vm, const pyl_obj_hooks* hooks, Owner& owner,
+                         pyl_value* box) {
+  detail::NewObjReq r{api, hooks, owner.get(), PYL_NONE};
+  pyl_value e = PYL_NONE;
+  if (api->pcall_native(vm, detail::new_obj_cb, &r, &e)) {
+    api->raise_value(vm, e);  // v9：只登记 pending（已有 pending 时不覆盖 OOM 异常）
+    return 1;
+  }
+  if (r.box == PYL_UNDEF) {  // 防御：盒未建出即失败，属主不得 release
+    if (!api->pending(vm)) api->raise(vm, "new_object_protected: new_object failed");
+    return 1;
+  }
+  (void)owner.release();  // 所有权移交宿主
+  *box = r.box;
+  return 0;
+}
+
+// 非抛出地取得 shared_ptr（多个插件对象共享同一原生状态，如连接与游标）：obj 已由
+// new(std::nothrow) 建出并移交本函数；控制块 OOM 时释放 obj 并返回空属主。供“pending +
+// 返回哨兵”错误协议、不捕获 bad_alloc 的插件使用。
+template <class T> std::shared_ptr<T> share_nothrow(T* obj) noexcept {
+  try {
+    return std::shared_ptr<T>(obj);
+  } catch (...) {
+    delete obj;
+    return std::shared_ptr<T>();
+  }
+}
 
 } // namespace pylua
 

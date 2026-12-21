@@ -51,4 +51,36 @@ try:
     c.sum_iter(5)
 except TypeError as e:
     print("notiter:", e)
+
+# MallocPtr / realloc_owned：增量扩容拼串（换持成功才写入）；数组属主 calloc 清零
+print("malloc:", c.malloc_probe(0), c.malloc_probe(5), c.malloc_probe(37))
+
+# new_object_protected：成功即移交属主；对象被 GC 回收时 free 钩子恰好一次
+import gc
+
+k = c.box_dtor_count()
+boxes = [c.box_make(i) for i in range(4)]
+print("box:", [(b[0].v, b[1]) for b in boxes])
+boxes = None
+gc.collect()
+gc.collect()
+print("box dtor delta:", c.box_dtor_count() - k)
+
+# 失败路径（hooks 表为空：宿主登记 pending 后返回 UNDEF、不抛异常）：封装须报失败且属主仍持有，
+# 返回后属主析构恰好一次（若封装把这种失败当成功，会 release 属主：state 为 -1 且不析构）
+k = c.box_dtor_count()
+try:
+    c.box_bad_hooks()
+except ValueError as e:
+    print("badhooks:", c.box_bad_hooks_result(), e)
+print("badhooks dtor delta:", c.box_dtor_count() - k)
+
+# share_nothrow：两个插件对象共享一份原生状态（uses 均为 2），全部回收后状态恰好析构一次
+k = c.share_dtor_count()
+pr = c.share_make()
+print("share:", pr[0].v, pr[0].uses, pr[1].uses)
+pr = None
+gc.collect()
+gc.collect()
+print("share dtor delta:", c.share_dtor_count() - k)
 print("DONE")
