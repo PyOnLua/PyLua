@@ -10,28 +10,30 @@ static uint32_t uc_dec(const char* p, const char* end, uint32_t* adv) {
   return pyl_utf8_decode_tolerant(p, end, adv);
 }
 // mode：0=upper 1=lower 2=title 专属回落 upper（title 词首：title 映射优先，无则 upper）
-static void case_put(VM& vm, StrBuf& sb, uint32_t cp, int mode) {
+// 纯映射（不依赖 VM）：结果写入 out（容量 >= CASE_MAP_MAX），返回字节数；case_put 与 ASCII 表共用。
+constexpr uint32_t CASE_MAP_MAX = 16; // 多字符展开最长 3 个码点 × 4 字节
+static uint32_t case_map(uint32_t cp, int mode, char* out) {
   uint32_t fl;
   if (mode == 0) {
     const char* fs = pyl_uni_upper_full(cp, &fl);
-    if (fs) { sb.put(vm, fs, fl); return; }
+    if (fs) { memcpy(out, fs, fl); return fl; }
   } else if (mode == 1) {
     const char* fs = pyl_uni_lower_full(cp, &fl);
-    if (fs) { sb.put(vm, fs, fl); return; }
+    if (fs) { memcpy(out, fs, fl); return fl; }
   } else {
     const char* fs = pyl_uni_title_full(cp, &fl);
-    if (fs) { sb.put(vm, fs, fl); return; }
+    if (fs) { memcpy(out, fs, fl); return fl; }
     uint32_t t = pyl_uni_title1(cp);
-    if (t != 0xFFFFFFFF) {
-      char b[4]; uint32_t n = pyl_utf8_enc(b, t); sb.put(vm, b, n); return;
-    }
+    if (t != 0xFFFFFFFF) return pyl_utf8_enc(out, t);
     const char* fu = pyl_uni_upper_full(cp, &fl);
-    if (fu) { sb.put(vm, fu, fl); return; }
+    if (fu) { memcpy(out, fu, fl); return fl; }
   }
   uint32_t m = mode == 1 ? pyl_uni_lower1(cp) : pyl_uni_upper1(cp);
-  char b[4];
-  uint32_t n = pyl_utf8_enc(b, m);
-  sb.put(vm, b, n);
+  return pyl_utf8_enc(out, m);
+}
+static void case_put(VM& vm, StrBuf& sb, uint32_t cp, int mode) {
+  char buf[CASE_MAP_MAX];
+  sb.put(vm, buf, case_map(cp, mode, buf));
 }
 // 向后是否还有 cased 字符（final sigma 判定：Unicode 语义=跳过 Case_Ignorable 后首个字符 cased 才算——遇非 ignorable 非 cased（如空格）即停；近似跳组合记号0x300-0x36F 区，更偏门 ignorable 记档不处理）
 static bool has_cased_after(const char* p, const char* e) {
@@ -75,6 +77,68 @@ static Str* str_map_case(VM& vm, Str* s, int mode) {
     p += adv;
   }
   return sb.finish(vm, false);
+}
+
+// ---------------- ASCII 大小写快路径 ----------------
+// 源串全 ASCII（GC_ASCII）时按字节查表、定长直建。通用路径每个码点要做 3 次二分
+// （full/seg/exception 表）再经 StrBuf 逐字符 put，实测 18 ns/字符（CPython 0.22）。
+// 映射表逐字符调用同一套 case_map 生成（不依赖 VM；静态存储期对象在进入 main 前构造，
+// 天然线程安全），与通用路径恒一致（ASCII 无多字符展开、无 title 专属映射、无 final sigma 语境）。
+struct AsciiCaseTables {
+  uint8_t map[3][128]; // case_map 的 mode 0/1/2（title 映射回落 upper）
+  bool cased[128];
+  bool isupper[128];
+  bool islower[128];
+  AsciiCaseTables() {
+    char buf[CASE_MAP_MAX];
+    for (uint32_t c = 0; c < 128; c++) {
+      cased[c] = pyl_uni_case_cased(c);
+      isupper[c] = pyl_uni_case_isupper(c);
+      islower[c] = pyl_uni_case_islower(c);
+      for (int mode = 0; mode < 3; mode++) {
+        int k = case_map(c, mode, buf);
+        map[mode][c] = (k == 1 && (uint8_t)buf[0] < 128) ? (uint8_t)buf[0] : (uint8_t)c; // 产物必须仍是 ASCII
+      }
+    }
+  }
+};
+static const AsciiCaseTables ascii_tabs;
+
+// kind：0=upper 1=lower 2=title 3=capitalize 4=swapcase（与各方法的通用路径逐条对应）
+static Str* str_map_case_ascii(VM& vm, Str* s, int kind) {
+  const uint32_t n = s->len;
+  if (n == 0)
+    return pyl_str_new(vm, "", 0, false);
+  const uint8_t* p = (const uint8_t*)s->data;
+  Str* out = pyl_str_alloc(vm, n);
+  uint8_t* d = (uint8_t*)out->data;
+  if (kind <= 1) {
+    const uint8_t* t = ascii_tabs.map[kind];
+    for (uint32_t i = 0; i < n; i++)
+      d[i] = t[p[i]];
+  } else if (kind == 2) { // title：词首（前一字符非 cased）取 title 映射，词内取 lower，其余原样
+    bool prev_cased = false;
+    for (uint32_t i = 0; i < n; i++) {
+      uint8_t c = p[i];
+      if (!ascii_tabs.cased[c]) {
+        d[i] = c;
+        prev_cased = false;
+      } else {
+        d[i] = prev_cased ? ascii_tabs.map[1][c] : ascii_tabs.map[2][c];
+        prev_cased = true;
+      }
+    }
+  } else if (kind == 3) { // capitalize：首字符 title 映射，其余 lower
+    for (uint32_t i = 0; i < n; i++)
+      d[i] = i ? ascii_tabs.map[1][p[i]] : ascii_tabs.map[2][p[i]];
+  } else { // swapcase：大写→lower，其余 cased→upper，非 cased 原样（ASCII 无 Lt）
+    for (uint32_t i = 0; i < n; i++) {
+      uint8_t c = p[i];
+      d[i] = ascii_tabs.isupper[c] ? ascii_tabs.map[1][c]
+                                   : (ascii_tabs.cased[c] ? ascii_tabs.map[0][c] : c);
+    }
+  }
+  return pyl_str_finalize(vm, out, n, true);
 }
 
 void str_no_kw(VM& vm, Handle<Dict> kw, const char* who) {
@@ -132,6 +196,7 @@ static int64_t str_maxsplit_val(VM& vm, Value v) {
 static Value m_str_upper(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_noargs(vm, args_base, nargs, kw, "upper");
   Str* s = methods_as_str(vm, MSELF, "upper");
+  if (s->h.marked & GC_ASCII) return v_ptrv(str_map_case_ascii(vm, s, 0));
   return v_ptrv(str_map_case(vm, s, 0));
 }
 // isidentifier（A2，互操作规范审计轮）
@@ -158,6 +223,7 @@ static Value m_str_isidentifier(VM& vm, uint32_t args_base, int nargs, Handle<Di
 static Value m_str_lower(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_noargs(vm, args_base, nargs, kw, "lower");
   Str* s = methods_as_str(vm, MSELF, "lower");
+  if (s->h.marked & GC_ASCII) return v_ptrv(str_map_case_ascii(vm, s, 1));
   return v_ptrv(str_map_case(vm, s, 1));
 }
 static Str* strip_impl(VM& vm, uint32_t args_base, int nargs, int mode) {
@@ -881,6 +947,7 @@ static Value m_str_center(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw
 static Value m_str_title(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_noargs(vm, args_base, nargs, kw, "title");
   Str* s = methods_as_str(vm, MSELF, "title");   // 无则 upper
+  if (s->h.marked & GC_ASCII) return v_ptrv(str_map_case_ascii(vm, s, 2));
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);
@@ -910,6 +977,7 @@ static Value m_str_capitalize(VM& vm, uint32_t args_base, int nargs, Handle<Dict
   str_noargs(vm, args_base, nargs, kw, "capitalize");
   Str* s = methods_as_str(vm, MSELF, "capitalize");
   if (s->len == 0) return v_ptrv(pyl_str_new(vm, "", 0, false));
+  if (s->h.marked & GC_ASCII) return v_ptrv(str_map_case_ascii(vm, s, 3));
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);
@@ -933,6 +1001,7 @@ static Value m_str_capitalize(VM& vm, uint32_t args_base, int nargs, Handle<Dict
 static Value m_str_swapcase(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   str_noargs(vm, args_base, nargs, kw, "swapcase");
   Str* s = methods_as_str(vm, MSELF, "swapcase");
+  if (s->h.marked & GC_ASCII) return v_ptrv(str_map_case_ascii(vm, s, 4));
   StrBuf sb;
   sb.init();
   SbGuard sbg(vm, sb);
@@ -970,6 +1039,31 @@ static Value m_str_isXX(VM& vm, uint32_t args_base, int nargs, Dict*, int which)
   }
   Str* s = methods_as_str(vm, MSELF, "isdigit");
   if (s->len == 0) return VAL_FALSE;
+  if (which >= 4 && (s->h.marked & GC_ASCII)) { // isupper/islower/istitle：ASCII 按字节查表，判定同下
+    bool any_cased = false, any_up = false, any_low = false, ok = true, prev_cased = false;
+    const uint8_t* p = (const uint8_t*)s->data;
+    for (uint32_t i = 0; i < s->len && ok; i++) {
+      uint8_t c = p[i];
+      bool up = ascii_tabs.isupper[c];
+      bool low = ascii_tabs.islower[c];
+      bool cased = ascii_tabs.cased[c];
+      if (cased) any_cased = true;
+      if (up) any_up = true;
+      if (low) any_low = true;
+      if (which == 4) ok = !low;
+      else if (which == 5) ok = !up;
+      else if (cased) { // istitle：词首 upper，词内 lower（ASCII 无 Lt）
+        ok = prev_cased ? low : up;
+        prev_cased = true;
+      } else {
+        prev_cased = false;
+      }
+    }
+    if (!any_cased) return VAL_FALSE;
+    if (which == 4 && !any_up) return VAL_FALSE;
+    if (which == 5 && !any_low) return VAL_FALSE;
+    return ok ? VAL_TRUE : VAL_FALSE;
+  }
   if (which >= 4) {   // 4=isupper 5=islower 7=istitle：码点级
     bool any_cased = false, any_up = false, any_low = false, ok = true;
     const char* p = s->data;

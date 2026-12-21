@@ -1,0 +1,95 @@
+# 869_str_ascii_case_translate —— ASCII 大小写 / 判定 / translate 快路径与通用路径一致
+# 2026-12-21：源串全 ASCII 时 upper/lower/title/capitalize/swapcase、isupper/islower/istitle 按字节
+# 查表并定长直建；translate 在表可表达时展开成 128 项字节表。原通用路径每个码点 3 次二分，
+# 18 ns/字符。这里把同一内容追加一个非 ASCII 字符强制走通用路径，再去掉末字符，逐项对拍。
+import sys
+
+SUFFIX = "\u20ac"                            # €：非 ASCII、无大小写、非空白 → 强制通用路径且不改变判定
+lit_a, lit_A, lit_B, lit_q, lit_x = "a", "A", "B", "q", "x"
+
+samples = ["", "a", "A", "z", "Z", "0", " _-", "Hello World", "hello world", "HELLO WORLD",
+           "hELLO wORLD", "mIxEd CaSe 123", "a" * 300, "Ab" * 400, " don't stop-now ", "ab1cd ef",
+           "x_9y", "ALLCAPS 42", "nocaps 42", "MiXeD", "o" * 100000, "ItEm" * 5000]
+
+cnt = 0
+for s in samples:
+    g = s + SUFFIX                         # 含非 ASCII → 通用（码点级）路径
+    assert s.upper() == g.upper()[:-1], ("upper", s[:40])
+    assert s.lower() == g.lower()[:-1], ("lower", s[:40])
+    assert s.title() == g.title()[:-1], ("title", s[:40])
+    assert s.capitalize() == g.capitalize()[:-1], ("capitalize", s[:40])
+    assert s.swapcase() == g.swapcase()[:-1], ("swapcase", s[:40])
+    assert s.isupper() == g.isupper(), ("isupper", s[:40])
+    assert s.islower() == g.islower(), ("islower", s[:40])
+    assert s.istitle() == g.istitle(), ("istitle", s[:40])
+    # 快路径产物本身仍是 ASCII 串：长度、下标、再次映射都按字节计
+    up = s.upper()
+    assert len(up) == len(s) and up.lower() == s.lower()
+    cnt += 1
+assert cnt == len(samples)
+
+# 固定期望（CPython 3.15.2 语义）
+assert "hello world".title() == "Hello World"
+assert " don't stop-now ".title() == " Don'T Stop-Now "
+assert "ab1cd ef".title() == "Ab1Cd Ef"
+assert "x_9y".title() == "X_9Y"
+assert "hELLO wORLD".capitalize() == "Hello world"
+assert " hello world".capitalize() == " hello world"
+assert "Hello".swapcase() == "hELLO"
+assert "".upper() == "" and "".title() == "" and "".capitalize() == "" and "".swapcase() == ""
+assert "abc".isupper() is False and "ABC".isupper() is True and "ABC 42".isupper() is True
+assert "ABC d".isupper() is False                            # 含小写 d
+assert "abc".islower() is True and "abc 42".islower() is True and "abc D".islower() is False
+assert "Hello World".istitle() is True and "Hello world".istitle() is False
+assert "Hello WOrld".istitle() is False and "123".isupper() is False and "".isupper() is False
+assert "aB" * 100000 == "aB" * 100000 and ("aB" * 100000).upper() == "AB" * 100000
+
+# PyOnLua：单字节 ASCII 结果回落常驻单例（str_char_store，身份稳定）。CPython 的 lower() 不走
+# latin-1 缓存，不给这个保证，故只在 PyOnLua 上断言；本文件其余断言可在 CPython 3.15.2 上直接跑。
+if hasattr(sys, "pylua_version_info"):
+    assert "A".lower() == lit_a and "A".lower() is lit_a
+    assert "a".upper() is lit_A and "b".capitalize() is lit_B and "Q".swapcase() is lit_q
+assert type("abc".upper()) is str
+print("case-ok", cnt)
+
+# ---- translate ----
+t1 = str.maketrans("abcde", "xyzuv")
+assert "abcdefg".translate(t1) == "xyzuvfg"
+assert "".translate(t1) == ""
+assert "a".translate(t1) == lit_x
+if hasattr(sys, "pylua_version_info"):
+    assert "a".translate(t1) is lit_x
+assert ("aBcDe" * 20000).translate(t1) == "xBzDv" * 20000   # 大写不在表内：原样
+t2 = str.maketrans("", "", "aeiou")
+assert "hello world".translate(t2) == "hll wrld"
+assert "aeiou".translate(t2) == "" and "xyz".translate(t2) == "xyz"
+t3 = str.maketrans("ab", "AB")
+assert "aabb".translate(t3) == "AABB" and "ba".translate(t3) == "BA"
+# 值为多字符 str / 大码点 / None：通用路径
+t4 = {97: "AA", 98: None, 99: 0x4E2D, 100: "z"}
+assert "abcd".translate(t4) == "AA中z"
+assert "abcd"[:2].translate(t4) == "AA"
+assert "bcd".translate(t4) == "中z"
+# 非 int 键经 == 命中；非 ASCII / 超范围键在 ASCII 源串上不命中
+assert "a".translate({97.0: "X"}) == "X"
+assert "abc".translate({0x4E2D: "X"}) == "abc"
+assert "abc".translate({200: "X", 98: "B"}) == "aBc"
+# 一项不能表达 → 整体回落通用路径
+t5 = dict(t1)
+t5[98] = "BB"                            # 键是码点序号，不是字符
+assert "abcde".translate(t5) == "xBBzuv"
+# 表被修改后不缓存
+t6 = str.maketrans("a", "X")
+assert "aa".translate(t6) == "XX"
+t6[97] = "Y"                             # 键是码点序号
+assert "aa".translate(t6) == "YY"
+# 报错时机同通用路径：只有命中该字符才报
+try:
+    "abc".translate({97: -1})
+    raise AssertionError("expected ValueError")
+except ValueError:
+    pass
+assert "bc".translate({97: -1}) == "bc"
+assert "abc".translate({}) == "abc"
+print("translate-ok")
+print("869 ok")

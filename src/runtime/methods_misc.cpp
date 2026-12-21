@@ -922,6 +922,62 @@ Value m_str_translate(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (!(v_is_ptr(pt.get()) && v_ptr(pt.get())->tt == T_DICT))
         pyl_error(vm, EXC_TYPE, "translate() argument must be a dict");
     Str *s = (Str *)v_ptr(ps.get());
+    // ASCII 快路径：源串全 ASCII 且表中"码点 < 128 的项"全是 单 ASCII 字节 / None（其余键在
+    // ASCII 源串上不会命中）时，展开成 128 项字节表后按字节映射。通用路径每个码点做一次
+    // generic dict 查找，实测 14 ns/字符。任何不能表达的项都整体回落通用路径（含其报错时机）。
+    if (s->h.marked & GC_ASCII) {
+        Dict *td = (Dict *)v_ptr(pt.get());
+        uint8_t tbl[128];
+        memset(tbl, 0xFF, sizeof(tbl)); // 0xFF = 不在表中原样拷贝；0xFE = 删除；其余 = 目标字节
+        bool simple = true;
+        for (uint32_t i = 0; i < td->esize && simple; i++) {
+            Entry &e = td->entries[i];
+            if (e.k == VAL_UNDEF)
+                continue;
+            int64_t k = 0;
+            if (!v_is_int_kind(vm, e.k) || !v_as_int64(vm, e.k, &k)) { // 非 int 键可能经 == 命中：回落
+                simple = false;
+                break;
+            }
+            if (k < 0 || k >= 128)
+                continue;
+            if (v_is_none(e.v)) {
+                tbl[k] = 0xFE;
+            } else if (v_is_int_kind(vm, e.v)) {
+                int64_t v = 0;
+                if (!v_as_int64(vm, e.v, &v) || v < 0 || v >= 128) {
+                    simple = false;
+                    break;
+                }
+                tbl[k] = (uint8_t)v;
+            } else if (v_is_ptr(e.v) && v_ptr(e.v)->tt == T_STR) {
+                Str *r = (Str *)v_ptr(e.v);
+                if (r->len == 1 && (uint8_t)r->data[0] < 128) {
+                    tbl[k] = (uint8_t)r->data[0];
+                } else {
+                    simple = false;
+                    break;
+                }
+            } else {
+                simple = false;
+                break;
+            }
+        }
+        if (simple) {
+            const uint8_t *q = (const uint8_t *)s->data;
+            uint32_t outn = 0;
+            for (uint32_t i = 0; i < s->len; i++)
+                outn += tbl[q[i]] != 0xFE;
+            Str *out = pyl_str_alloc(vm, outn);
+            uint8_t *d = (uint8_t *)out->data;
+            for (uint32_t i = 0; i < s->len; i++) {
+                uint8_t t = tbl[q[i]];
+                if (t != 0xFE)
+                    *d++ = t == 0xFF ? q[i] : t;
+            }
+            return v_ptrv(pyl_str_finalize(vm, out, outn, true));
+        }
+    }
     StrBuf sb;
     sb.init();
     SbGuard sbg(vm, sb);
