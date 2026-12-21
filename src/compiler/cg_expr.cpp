@@ -35,6 +35,10 @@ void Codegen::collect_comp_walrus(Node *n, std::set<Str *> &bound, std::vector<S
     switch (n->kind) {
     case NK_Lambda:
     case NK_Def:
+        // 函数体是嵌套作用域；参数默认值在定义处（推导式体内）求值，其中的海象目标同属包含作用域
+        for (int i = 0; i < (int)n->ival && i < (int)n->kids.size(); i++)
+            collect_comp_walrus(n->kids[i]->b, bound, order, depth + 1);
+        return;
     case NK_Class:
         return;
     case NK_Walrus:
@@ -53,6 +57,13 @@ void Codegen::collect_comp_walrus(Node *n, std::set<Str *> &bound, std::vector<S
     collect_comp_walrus(n->d, bound, order, depth + 1);
     for (Node *k : n->kids)
         collect_comp_walrus(k, bound, order, depth + 1);
+}
+// def/lambda 的参数默认值在定义处（本层作用域）就地求值：其中的海象目标按 PEP 572 绑定到本层——
+// 收集本层绑定集时须下钻各默认值表达式（函数体是嵌套作用域、注解是延迟求值 thunk，都不下钻）。
+void Codegen::collect_dflt_bound(Node *fn, std::set<Str *> &bound, std::set<Str *> &gdecl, std::set<Str *> &nldecl,
+                                 std::vector<Str *> &order) {
+    for (int i = 0; i < (int)fn->ival && i < (int)fn->kids.size(); i++)
+        collect_bound(fn->kids[i]->b, bound, gdecl, nldecl, order);
 }
 void Codegen::collect_bound(Node *n, std::set<Str *> &bound, std::set<Str *> &gdecl, std::set<Str *> &nldecl,
                             std::vector<Str *> &order) {
@@ -140,11 +151,12 @@ void Codegen::collect_bound(Node *n, std::set<Str *> &bound, std::set<Str *> &gd
         collect_bound(n->c, bound, gdecl, nldecl, order);
         return;
     case NK_Def:
-        if (!bound.count(n->str)) {
+        if (n->str && !bound.count(n->str)) {
             bound.insert(n->str);
             order.push_back(n->str);
         }
-        return; // 不进入嵌套作用域
+        collect_dflt_bound(n, bound, gdecl, nldecl, order); // 默认值在本层求值：其中的海象目标绑到本层
+        return;                                             // 函数体/注解是嵌套作用域，不进入
     case NK_Class:
         if (!bound.count(n->str)) {
             bound.insert(n->str);
@@ -238,6 +250,9 @@ void Codegen::collect_bound(Node *n, std::set<Str *> &bound, std::set<Str *> &gd
             switch (e->kind) {
             case NK_Lambda:
             case NK_Def:
+                collect_dflt_bound(e, bound, gdecl, nldecl, order); // 默认值在本层求值：其内的海象目标绑到本层
+                next = nullptr;                                     // 函数体是嵌套作用域：不下钻
+                break;
             case NK_Class:
             case NK_ArgDef:
                 next = nullptr; // 嵌套作用域：不下钻

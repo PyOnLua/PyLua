@@ -5491,7 +5491,7 @@ static void test_audit16_critical() {
 }
 
 // 审核-16 High H1/H6/H7/H8/H9/H10：销毁期链清理、SIGINT 紧循环、回边老年代限、
-// default thunk 重入安全、内联 finally/with 不进内层 except、f-string await 推导式。
+// 默认值定义处求值（回收安全 / 函数值不调用）、内联 finally/with 不进内层 except、f-string await 推导式。
 static void test_audit16_high() {
   mark("[audit16-high] enter\n");
   {
@@ -5550,37 +5550,37 @@ static void test_audit16_high() {
     pyl_gc_set_old_limit(vm, 0);
   }
   {
-    // H8：default thunk 重入修改 defaults；必填位置 kw-only 缺失先报且不执行 thunk。
+    // H8：默认值在 def 处求值一次（2026-12-21 起 CPython 语义，调用期不再跑 thunk）——缺必填参数报
+    // TypeError 且不重算默认值；求值期触发回收不破坏 defaults 表；默认值本身是函数时按值绑定、调用期不被调用。
     pylua::Engine eng;
-    eng.def_native("clear_defaults16", [](VM& vm, uint32_t ab, int nargs, Handle<Dict>) -> Value {
-      if (nargs >= 1) {
-        Value v = vm.co->vs.slots[ab];
-        if (v_is_ptr(v) && v_ptr(v)->tt == T_FUNCTION)
-          reinterpret_cast<Function*>(v_ptr(v))->defaults = nullptr;
-      }
-      return VAL_NONE;
-    });
     CHECK(eng.run_source(
+              "import gc\n"
               "side16 = []\n"
               "def _boom_def16():\n"
               "    side16.append(1)\n"
+              "    for _ in range(50):\n"
+              "        [1, 2, 3]\n"
+              "    gc.collect()\n"
               "    return 9\n"
               "def _req16(a, b=_boom_def16()):\n"
               "    return b\n"
               "def _req_run16():\n"
+              "    n0 = len(side16)\n"
               "    try:\n"
               "        _req16()\n"
               "    except TypeError:\n"
-              "        return len(side16)\n"
+              "        if n0 != 1 or _req16(1) != 9 or len(side16) != 1:\n"
+              "            return -2\n"
+              "        return 0\n"
               "    return -1\n"
-              "def _mut16(a=clear_defaults16(_mut16), b=2):\n"
-              "    return b\n"
+              "def _add16(x):\n"
+              "    return x + 100\n"
+              "def _mut16(a=_add16, b=2):\n"
+              "    return (a(5), b)\n"
               "def _mut_run16():\n"
-              "    try:\n"
-              "        _mut16()\n"
-              "    except TypeError:\n"
-              "        return 'ok'\n"
-              "    return 'bad'\n") == 0);
+              "    if _mut16.__defaults__[0] is not _add16:\n"
+              "        return 'bad-default'\n"
+              "    return 'ok' if _mut16() == (105, 2) else 'bad'\n") == 0);
     CHECK(eng.call<int>("_req_run16") == 0);
     CHECK(eng.call<std::string>("_mut_run16") == "ok");
   }

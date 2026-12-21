@@ -149,9 +149,20 @@ for fn in (f_unbound_container,):
 
 def tail():
     fr = sys._getframe(0)
-    def inner(x=sys._getframe(1)):
+    def inner(x=sys._getframe(0)):  # 默认值在 def 处求值（CPython 同）：x = tail 的活帧
         return x.f_code.co_name  # 取活帧的 code 名（死帧访问 f_code 会按设计报错）
-    return inner()
+    r = inner()  # 不写 return inner()：尾调用复用 tail 的帧，x 即成死帧
+    return r
 
 print('tail_frame', tail())
+
+def tail_dead():
+    def inner(x=sys._getframe(0)):
+        return x.f_code.co_name
+    return inner()  # 尾调用：def 处捕获的 tail_dead 帧被 inner 复用，访问 f_code 按设计报错
+
+try:
+    print('tail_frame_dead', tail_dead())
+except RuntimeError:
+    print('tail_frame_dead ok')
 print('620 ok')

@@ -1,7 +1,7 @@
-default-thunk ok
-with-handler <module> 32
-with-normal <module> 38
-with-return g 29
+default-eval ok
+with-handler <module> 36
+with-normal <module> 42
+with-return g 33
 atanh-1 1.5707963267948966j
 atanh-2 (-0+1.5707963267948966j)
 atanh-3 1.1071487177940904j

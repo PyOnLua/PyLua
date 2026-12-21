@@ -7,8 +7,10 @@ def gk(a, *, k):
     yield a
 def raise_():
     raise ValueError('thud')
-def gd(a, b=raise_()):  # 默认值 thunk：首启 bind_args 期求值抛错（v0.11 调用期求值）
-    yield a
+def mk_gd():  # 默认值在 def 处求值（CPython 同）：求值抛错发生在定义处，生成器首启不再跑默认值
+    def gd(a, b=raise_()):
+        yield a
+    return gd
 it = g2(1)
 try:
     next(it)
@@ -23,9 +25,8 @@ try:
     it2.send(None)
 except TypeError as e:
     print('kwonly:', e)
-it3 = gd(1)
 try:
-    next(it3)
+    mk_gd()
 except ValueError as e:
     print('thunk:', e)
 print('alive')

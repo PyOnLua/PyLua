@@ -537,7 +537,7 @@ def _inject_fields(cls, lay):
                     v -= _w  # 有符号位域按宽度补符号（CPython 同型）
                 return _t._conv_out(v)
 
-            def s(self, v, _o=off, _k=spec, _b=boff, _m=mask, _w2=mask << _b, _t=ftype):
+            def s(self, v, _o=off, _k=spec, _b=boff, _m=mask, _w2=mask << boff, _t=ftype):
                 u = _ctypes.getfield(self._addr, _o, _k)
                 _ctypes.setfield(self._addr, _o, _k,
                                  (u & ~_w2) | ((_t._conv_in(v) & _m) << _b))

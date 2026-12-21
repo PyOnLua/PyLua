@@ -13,14 +13,16 @@ try:
 except TypeError:
     pass
 
-# 3. bind_args evaluates defaults after kw binding (H11)
-side = []
-def _f_dflt(a, b=a + 1, *, c=None):
+# 3. 默认值在 def 处求值一次（CPython 语义；原 H11 的"关键字实参覆盖不多跑默认 thunk"
+#    随 2026-12-21 调用期求值退役，语义锁见 244_dflteval）
+base = 10
+def _f_dflt(a, b=base + 1, *, c=None):
     return (a, b, c)
-assert _f_dflt(a=10) == (10, 11, None)
+assert _f_dflt(a=5) == (5, 11, None) and _f_dflt(a=5, b=1, c=2) == (5, 1, 2)
+side = []
 def _f_side(a=side.append(1)):
     return a
-assert _f_side(a=99) == 99 and side == []
+assert side == [1] and _f_side(a=99) == 99 and _f_side() is None and side == [1]
 
 # 4. array.frombytes self-extend UAF & type error (H12)
 a = array.array("i", range(8))

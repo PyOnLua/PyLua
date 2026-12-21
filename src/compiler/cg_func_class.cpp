@@ -287,8 +287,9 @@ Proto *Codegen::finish_proto(FnState *fs, const char *name_c, int npos, Node *va
     return p;
 }
 
-// 默认值 thunk：默认表达式编译为闭包
-int Codegen::gen_dflt_thunk(FnState *fs, Node *body, const std::vector<Str *> &prefix, bool ann_thunk) {
+// 延迟求值 thunk：表达式编译为无参闭包，留给取值方决定何时调用（PEP 649 注解、PEP 695 类型参数的
+// 上界/默认值与类型别名右值）。def/lambda 的参数默认值不走这里——它们在定义处就地求值一次（见 gen_def）。
+int Codegen::gen_dflt_thunk(FnState *fs, Node *body, bool ann_thunk) {
     FnState child(fs->vm);
     child.prev = fs;
     child.err = &err;
@@ -301,13 +302,9 @@ int Codegen::gen_dflt_thunk(FnState *fs, Node *body, const std::vector<Str *> &p
     std::set<Str *> bound, gdecl, nldecl;
     std::vector<Str *> order;
     collect_bound(body, bound, gdecl, nldecl, order);
-    for (Str *s : prefix)
-        bound.erase(s); // 前缀形参在 thunk 内为局部（先于捕获）
     child.bound = bound;
     child.global_decl = gdecl;
     child.nonlocal_decl = nldecl;
-    for (Str *s : prefix)
-        child.locals.push_back({s, (uint8_t)child.locals.size(), false});
     for (Str *s : order)
         child.locals.push_back({s, (uint8_t)child.locals.size(), false});
     child.nregs = (int)child.locals.size();
@@ -319,9 +316,8 @@ int Codegen::gen_dflt_thunk(FnState *fs, Node *body, const std::vector<Str *> &p
     if (err.msg.size())
         return 0;
     child.emit(mk_iABC(OP_RETURN, r, 0, 0));
-    std::vector<Str *> no_kwonly;
-    Proto *p = finish_proto(&child, "<dflt>", (int)prefix.size(), nullptr, nullptr,
-                            const_cast<std::vector<Str *> &>(prefix), no_kwonly);
+    std::vector<Str *> no_params, no_kwonly;
+    Proto *p = finish_proto(&child, "<dflt>", 0, nullptr, nullptr, no_params, no_kwonly);
     if (!p)
         return 0;
     fs->protos.push_back(p);
@@ -330,39 +326,8 @@ int Codegen::gen_dflt_thunk(FnState *fs, Node *body, const std::vector<Str *> &p
     return dst;
 }
 
-bool Codegen::is_const_default(const Node *n) {
-    switch (n->kind) {
-    case NK_Num:
-    case NK_Str:
-    case NK_Bytes:
-    case NK_None:
-    case NK_True:
-    case NK_False:
-        return true;
-    case NK_UnaryOp:
-        return n->op != KW_NOT && n->a && n->a->kind == NK_Num;
-    case NK_TupleE:
-        for (const Node *k : n->kids)
-            if (!k || k->unpack || !is_const_default(k))
-                return false;
-        return true;
-    default:
-        return false;
-    }
-}
-// 默认值入表：不可变常量就地求值到寄存器，其余编译为 thunk（gen_dflt_thunk）
-int Codegen::gen_dflt_value(FnState *fs, Node *body, const std::vector<Str *> &prefix) {
-    if (is_const_default(body)) {
-        int r = exp(fs, body);
-        if (err.msg.size())
-            return 0;
-        return r;
-    }
-    return gen_dflt_thunk(fs, body, prefix);
-}
-
 // ============ 注解模型 ============
-// 一条注解 = (名, 源码原文, thunk)：thunk 是无参嵌套函数（同默认值 thunk——捕获定义处的作用域），取 __annotations__
+// 一条注解 = (名, 源码原文, thunk)：thunk 是无参嵌套函数（捕获定义处的作用域），取 __annotations__
 // 时才调用求值。
 int Codegen::gen_ann_add(FnState *fs, int t, Str *name, Str *src, Node *expr, const std::string &owner) {
     int f = fs->reg();
@@ -374,8 +339,7 @@ int Codegen::gen_ann_add(FnState *fs, int t, Str *name, Str *src, Node *expr, co
         fs->emit(mk_iABC(OP_MOVE, r_ann, t, 0));
     fs->emit(mk_iABx(OP_LOADK, r_name, fs->kstr(name)));
     fs->emit(mk_iABx(OP_LOADK, r_src, fs->kstr(src)));
-    std::vector<Str *> none;
-    gen_dflt_thunk(fs, expr, none, true); // thunk 占下一个寄存器
+    gen_dflt_thunk(fs, expr, true); // thunk 占下一个寄存器
     if (err.msg.size())
         return -1;
     int r_owner = fs->reg();
@@ -499,7 +463,6 @@ bool Codegen::gen_tp_scope(FnState *fs, Node *e, FnState &w) {
         return false;
     }
     w.nregs = (int)w.locals.size();
-    std::vector<Str *> none;
     for (Node *tp : e->tparams) {
         const char *helper = tp->dstar ? "__param_spec__" : tp->star ? "__type_var_tuple__" : "__type_var__";
         int f = w.reg();
@@ -510,7 +473,7 @@ bool Codegen::gen_tp_scope(FnState *fs, Node *e, FnState &w) {
         // 实参依次占 f+1、f+2…：thunk 由 gen_dflt_thunk 落在"下一个寄存器"，所以有 thunk 时不预占
         if (!tp->star) { // 上界：TypeVar / ParamSpec 恒占一位（没有则 None）
             if (tp->a)
-                gen_dflt_thunk(&w, tp->a, none);
+                gen_dflt_thunk(&w, tp->a);
             else
                 w.emit(mk_iABC(OP_LOADNIL, w.reg(), 0, 0));
             if (err.msg.size())
@@ -518,7 +481,7 @@ bool Codegen::gen_tp_scope(FnState *fs, Node *e, FnState &w) {
             nargs++;
         }
         if (tp->b) { // 默认值：仅显式给出时传（TypeVarTuple 无默认也不能塞 None 占位——哨兵语义）
-            gen_dflt_thunk(&w, tp->b, none);
+            gen_dflt_thunk(&w, tp->b);
             if (err.msg.size())
                 return false;
             nargs++;
@@ -581,15 +544,14 @@ int Codegen::gen_with_tparams(FnState *fs, Node *e, bool bind_name) {
 
 // 类型别名语句 type X[T, …] = 值（PEP 695）：X = __type_alias__('X', 右值 thunk, '限定名', (T, …))。
 int Codegen::gen_type_alias(FnState *fs, Node *n) {
-    std::vector<Str *> none;
-    // 限定名 = 定义处作用域给其内部定义用的前缀（模块层空、类体 "K."、函数 "fn.<locals>.…"）+ 别名名
+    // 限定名 = 定义处作用域给其内部定义用的前缀（模块层空、类体 "K."、函数 "fn.<locals>…"）+ 别名名
     std::string qual = fn_qual_prefix(fs) + n->str->data;
     if (n->tparams.empty()) {
         int f = fs->reg();
         fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("__type_alias__"))));
         int rn = fs->reg();
         fs->emit(mk_iABx(OP_LOADK, rn, fs->kstr(n->str)));
-        gen_dflt_thunk(fs, n->a, none); // 右值 thunk 占下一个寄存器
+        gen_dflt_thunk(fs, n->a); // 右值 thunk 占下一个寄存器
         if (err.msg.size())
             return 0;
         int rq = fs->reg();
@@ -604,7 +566,7 @@ int Codegen::gen_type_alias(FnState *fs, Node *n) {
     w.emit(mk_iABx(OP_GETGLOBAL, f, w.kstr(w.intern_c("__type_alias__"))));
     int rn = w.reg();
     w.emit(mk_iABx(OP_LOADK, rn, w.kstr(n->str)));
-    gen_dflt_thunk(&w, n->a, none); // 右值 thunk 占下一个寄存器
+    gen_dflt_thunk(&w, n->a); // 右值 thunk 占下一个寄存器
     if (err.msg.size())
         return 0;
     int rq = w.reg();
@@ -796,6 +758,9 @@ int Codegen::gen_def(FnState *fs, Node *e, bool bind_name) {
         if (pa->b)
             ndef++;
     }
+    // 默认值在定义处就地求值一次、以值入表（CPython 同；2026-12-21 取代 v0.11 的调用期 thunk 求值）：
+    // 表达式按本层作用域解析名字（函数内=局部/上值/全局，类体=LOAD_NAME 语义），引用本函数形参
+    // （def f(a, b=a)）即 NameError；求值抛错则 def 语句失败、函数名不绑定。
     if (ndef) {
         int dl = fs->reg();
         fs->emit(mk_iABC(OP_NEWLIST, dl, 0, 0));
@@ -806,8 +771,7 @@ int Codegen::gen_def(FnState *fs, Node *e, bool bind_name) {
             if (pa->op == 1)
                 break;
             if (pa->b) {
-                std::vector<Str *> prefix(param_names.begin(), param_names.begin() + i);
-                int r = gen_dflt_value(fs, pa->b, prefix);
+                int r = exp(fs, pa->b);
                 if (err.msg.size())
                     return 0;
                 fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));
@@ -854,7 +818,7 @@ int Codegen::gen_def(FnState *fs, Node *e, bool bind_name) {
         for (Node *pa : kwonlys) {
             if (!pa->b)
                 continue;
-            int r = gen_dflt_value(fs, pa->b, param_names);
+            int r = exp(fs, pa->b);
             if (err.msg.size())
                 return 0;
             fs->emit(mk_iABC(OP_LIST_APPEND, dl, r, 0));

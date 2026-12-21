@@ -7,7 +7,7 @@ def churn():
         str(i) + "x"
     gc.collect()
 
-# 1. bind_args default-arg thunk with >=2 positional args + kw
+# 1. 默认值 + 关键字实参的调用（默认值在 def 处求值；原"bind_args 期默认值 thunk + kw"场景随调用期求值退役）
 def make_def():
     churn()
     return 99

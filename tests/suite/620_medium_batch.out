@@ -50,5 +50,6 @@ mon_call2 3
 mon_local_clear 3 3
 f_locals 1 2
 unbound ok
-tail_frame inner
+tail_frame tail
+tail_frame_dead ok
 620 ok

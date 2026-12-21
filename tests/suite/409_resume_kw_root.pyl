@@ -1,6 +1,7 @@
 import gc
 
-# 1. Generator lazy first frame: default-arg thunk triggers gc.collect() while kw dict is unreferenced elsewhere
+# 1. Generator lazy first frame: 默认值在 def 处求值（CPython 同；期间跑 gc.collect()），
+#    首启 bind_args 时 kw dict 已无其它引用
 def mk_default():
     for _ in range(100):
         [1, 2, 3]
@@ -14,7 +15,8 @@ def gen_kw(a=mk_default(), *, b=0):
 g = gen_kw(**{"b": 77})
 print("gen_kw", next(g))
 
-# 2. Unstarted generator throw() must NOT run default-arg thunk or enter body, and must mark CO_DEAD
+# 2. Unstarted generator throw() must NOT enter body, and must mark CO_DEAD
+#    （默认值已在 def 处求值——ran 记下 'ran'；清空后只观察首启前是否进过函数体）
 ran = []
 def side_default():
     ran.append("ran")
@@ -24,6 +26,8 @@ def gen_unstarted(x=side_default()):
     ran.append("body")
     yield x
 
+assert ran == ["ran"]
+ran.clear()
 g2 = gen_unstarted()
 try:
     g2.throw(ValueError("early"))
@@ -35,12 +39,10 @@ try:
 except StopIteration:
     print("dead", True)
 
-# 3. Default-arg thunk raising inside first frame propagates cleanly and marks CO_DEAD
-def bad_default():
+# 3. 首启即抛错（函数体首句）传播干净并转 DEAD
+def gen_bad():
     raise KeyError("baddef")
-
-def gen_bad(x=bad_default()):
-    yield x
+    yield 1
 
 g3 = gen_bad()
 try:

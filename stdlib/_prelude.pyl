@@ -311,8 +311,7 @@ class _WKRef:
         b = other._r() if other._r is not None else None
         return a is not None and b is not None and a == b
 class _WKD:
-    _R = _WKRef  # 类属性绑定（类体执行期求值）：尾 del _WKRef 后方法经 self._R 取类——
-                 # 默认参绑定不可用（v0.11 语义：默认值调用期求值 thunk，仍走全局名查找）
+    _R = _WKRef  # 类属性绑定（类体执行期求值）：尾 del _WKRef 后方法经 self._R 取类（不用方法默认参）
     def __init__(self):
         self._data = {}
     def _wrap(self, k):  # 存储侧：带死亡回调

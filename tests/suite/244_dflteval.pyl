@@ -1,71 +1,104 @@
-# 244: 参数默认值调用期求值（v0.11 语义变更：不做 CPython 定义期一次求值兼容——
-# 通常语言语义 JS/Ruby 同型；期望手冻，CPython 对照行为见各行注释）
-# 1) 可变默认：每调用新对象（CPython 经典陷阱不复存在；CPython: [1] [1, 2]）
+# 244: 参数默认值定义期求值（CPython 语义；2026-12-21 起取代 v0.11 的"调用期求值"裁定——
+# 默认值表达式在 def/lambda 处按从左到右求值一次、以值入 __defaults__，之后每次缺参调用复用同一对象）
+# 期望值由 CPython 3.15.2 生成。
+# 1) 可变默认：同一对象跨调用共享（CPython 经典陷阱）
 def acc(a, b=[]):
     b.append(a)
     return b
-print(acc(1), acc(2))
-# 2) 默认引用更早形参（CPython: NameError——定义期 n 不可见）
-def dup(n, m=n * 2):
-    return m
-print(dup(3), dup(10))
-# 3) 链式：后默认引用前默认（左到右按序绑定）
-def chain(a, b=a + 1, c=b * 2):
-    return (a, b, c)
-print(chain(1), chain(1, 5), chain(1, 5, 9))
-# 4) 外层变量读当前值（闭包捕获；CPython: 1 1——定义期定格）
+print(acc(1), acc(2), acc(3) is acc(4))
+# 2) 外层变量读定义处的当时值（之后改外层变量不影响）
 x = 1
 def cap(a, b=x):
     return b
 print(cap(0))
 x = 2
-print(cap(0))
-# 5) 显式实参覆盖不受影响；不可变默认等价
-def imm(a, b=10, c='s'):
-    return (a, b, c)
-print(imm(1), imm(1, 2), imm(1, 2, 'x'))
-# 6) 默认含副作用：仅缺失时求值（左到右）
+print(cap(0), x)
+# 3) 循环里定义：每轮 def 都重新求值一次（c=k 定格当时的 k）
+fs = []
+for k in range(3):
+    def f(c=k):
+        return c
+    fs.append(f)
+gs = [lambda c=k: c for k in range(3)]
+k = 99
+print([g() for g in fs], [g() for g in gs], [g() for g in fs], k)
+# 4) 默认含副作用：def 处按从左到右求值一次，与之后是否缺参调用无关
 log = []
 def noisy(tag):
     log.append(tag)
     return tag
 def side(a, b=noisy('B'), c=noisy('C')):
     return (a, b, c)
-print(side(1), log)
-print(side(9, 8), log)
-# 7) kwonly 默认：同样调用期求值；可引用位置形参
-def kw(p, *, q=p * 3, r='k'):
-    return (p, q, r)
-print(kw(2), kw(2, q=1), kw(2, r=5))
-# 8) *args 前的默认（混合位置/收集）
-def mixed(a, b=a + 10, *rest):
-    return (a, b, rest)
-print(mixed(1), mixed(1, 2), mixed(1, 2, 3, 4))
-# 9) 默认调用抛错即调用失败（求值语义）
+print(log, side(1), log, side(9, 8), side(9, 8, 7), log)
+# 5) 默认值在 def 处抛错：定义语句即失败，函数名不绑定
 def boom():
     raise ValueError('in-default')
-def uses(a, b=boom()):
-    return b
 try:
-    uses(1)
+    def uses(a, b=boom()):
+        return b
+    print('unexpected')
 except ValueError as e:
     print('ValueError:', e)
 try:
-    uses(1, 5)
-except ValueError:
+    uses
+except NameError as e:
+    print('NameError:', e)
+# 6) 默认值引用本函数形参：按外层作用域查找 → NameError（CPython 同），旧绑定不受影响
+def dup(n):
+    return n
+try:
+    def dup(n, m=n * 2):
+        return m
     print('unexpected')
-print(uses(1, 5))
-# 10) lambda / 方法 / 嵌套定义同语义
-mk = lambda a, b=[a for a in range(0)] + [7]: (a, b)
+except NameError as e:
+    print('NameError:', e)
+print(dup(3))
+# 7) 仅关键字默认值：同样定义处求值
+w = 5
+def kw(p, *, q=w * 3, r='k'):
+    return (p, q, r)
+w = 50
+print(kw(2), kw(2, q=1), kw(2, r=5))
+# 8) *args 前的默认（混合位置/收集）
+def mixed(a, b=10, *rest):
+    return (a, b, rest)
+print(mixed(1), mixed(1, 2), mixed(1, 2, 3, 4))
+# 9) lambda / 方法 / 嵌套定义：默认值在定义处的帧内求值；类体名对默认值可见（LOAD_NAME 语义）
+base = 5
+mk = lambda a, b=[base] + [7]: (a, b)
 print(mk(1), mk(2))
 class C:
-    def m(self, v, w=v + 100 if False else 42):
+    tag = 'T'
+    def m(self, v, w=self.tag + 'x' if False else 42):
         return w
-print(C().m(1), C().m(1, 2))
+    def n(self, v, w=tag + '!'):
+        return w
+print(C().m(1), C().m(1, 2), C().n(0))
 def outer():
     base = 5
     def inner(a, b=base):
         return a + b
+    base = 6
     return inner
 i1 = outer()
 print(i1(1), i1(1, 2))
+# 10) __defaults__ / __kwdefaults__ 反映定义处求出的值
+def probe(a, b=noisy('P'), *, c=noisy('Q')):
+    return (a, b, c)
+print(probe.__defaults__, probe.__kwdefaults__, log[-2:])
+# 11) 默认值本身是函数：按值绑定，调用期不被调用
+def add1(x):
+    return x + 1
+def apply(v, fn=add1):
+    return fn(v)
+print(apply(1), apply(1, lambda x: x * 10), apply.__defaults__[0] is add1)
+# 12) 定义处的异常可被外层 try 捕获；栈帧只有定义者与抛错者（无额外的求值帧）
+#     （extract_tb 的帧顺序本引擎与 CPython 相反——由内向外；此处按名排序比较）
+import traceback
+def mkbad():
+    def bad(a=boom()):
+        return a
+try:
+    mkbad()
+except ValueError as e:
+    print('frames', sorted(f.name for f in traceback.extract_tb(e.__traceback__)))

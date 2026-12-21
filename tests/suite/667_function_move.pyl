@@ -74,7 +74,7 @@ print([t.v for t in xs])
 # 6) map(绑定方法)：NatIter 持 Bound，回调里回收
 print(list(map(C(5).m, [0, 1])))
 
-# 7) 默认参数 thunk：默认值求值过程中回收（bind_args 的 fn 重取）
+# 7) 默认值求值过程中回收（默认值在 def 处求值；原"bind_args 的 fn 重取"场景随调用期求值退役）
 def g():
     churn()
     return 100

@@ -363,6 +363,9 @@ struct Codegen {
     void collect_comp_walrus(Node *n, std::set<Str *> &bound, std::vector<Str *> &order, int depth = 0);
     void collect_bound(Node *n, std::set<Str *> &bound, std::set<Str *> &gdecl, std::set<Str *> &nldecl,
                        std::vector<Str *> &order);
+    // def/lambda 的参数默认值在定义处（本层）求值：收集本层绑定集时须下钻其内的海象目标（函数体/注解不下钻）
+    void collect_dflt_bound(Node *fn, std::set<Str *> &bound, std::set<Str *> &gdecl, std::set<Str *> &nldecl,
+                            std::vector<Str *> &order);
     static void collect_pat_captures(Node *p, std::set<Str *> &bound, std::vector<Str *> &order);
     int capture_upval(FnState *fs, Str *name);
     Res resolve(FnState *fs, Str *name, bool writing = false);
@@ -386,9 +389,8 @@ struct Codegen {
     static void thread_jumps(std::vector<Instruction> &code);
     Proto *finish_proto(FnState *fs, const char *name_c, int npos, Node *vararg, Node *kwarg,
                         std::vector<Str *> &param_names, std::vector<Str *> &kwonly_names, int nposonly = 0);
-    int gen_dflt_thunk(FnState *fs, Node *body, const std::vector<Str *> &prefix, bool ann_thunk = false);
-    static bool is_const_default(const Node *n);
-    int gen_dflt_value(FnState *fs, Node *body, const std::vector<Str *> &prefix);
+    // 延迟求值 thunk（注解 / PEP 695 类型参数 / 类型别名右值）；def 的参数默认值不用它，见 gen_def
+    int gen_dflt_thunk(FnState *fs, Node *body, bool ann_thunk = false);
     int gen_ann_add(FnState *fs, int t, Str *name, Str *src, Node *expr, const std::string &owner);
     void gen_def_annotate(FnState *fs, Node *e, int nparams_total, int dst);
     void gen_ann_stmt(FnState *fs, Node *n);

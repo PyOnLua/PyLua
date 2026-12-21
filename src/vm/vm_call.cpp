@@ -26,7 +26,7 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
     Proto *p = fn->p;
     const uint32_t fb = func_idx + 1;
     uint32_t params = p->numparams;
-    // 函数对象可搬：默认值 thunk（pyl_call）是 GC 点，此后 fn 必须从被调槽重取
+    // 函数对象可搬：fn 形参只在无 GC 点的取用中经 FN() 从被调槽重取，不跨重入调用缓存
     auto FN = [&]() -> Function * { return (Function *)v_ptr(co->vs.slots[func_idx]); };
 
     if (nargs > params && !p->is_vararg)
@@ -163,7 +163,7 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
             }
         }
     }
-    // 必填位置形参缺失须在默认值 thunk 求值前报 TypeError（否则 thunk 以未绑定形参执行，可能抛 NameError）
+    // 无默认值可补的位置形参缺失报 TypeError（有默认的槽位由下方取用 defaults 填上）
     {
         Function *fnow = FN();
         List *defs0 = fnow ? fnow->defaults : nullptr;
@@ -189,7 +189,7 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
             }
         }
     }
-    // 必填关键字-only 形参缺失也须在 kw 默认值 thunk 求值前报（thunk 不得以未绑定槽执行）。
+    // 无默认值（掩码位未置）的仅关键字形参缺失同样报 TypeError。
     auto kwdef_has_bit = [&](Value mask_val, uint32_t j) -> bool {
         int64_t m = 0;
         if (v_as_int64(vm, mask_val, &m))
@@ -224,48 +224,31 @@ void bind_args(VM &vm, uint32_t func_idx, Function *fn, uint32_t nargs, Handle<D
                       kn == 1 ? "" : "s", names);
         }
     }
-    // 默认值求值放在 kw 绑定之后：关键字实参覆盖的参数不再多跑默认 thunk，且晚绑定默认可引用按关键字传入的前置形参。
-    // 每轮重取函数当前 defaults/kw_defaults 指针与长度：thunk 可重入改函数属性/触发搬迁，
-    // 缓存的 ndef/列表指针下一轮可能空解引用或越界（审计-16 H8）。
-    for (uint32_t i = np; i < params; i++) {
-        if (co->vs.slots[fb + i] != VAL_UNDEF)
-            continue;
+    // 默认值已在 def 处求值一次、以值入表（CPython 同；2026-12-21 取代 v0.11 的调用期 thunk 求值）：
+    // 此处只做取用，循环内无 GC 点、不跑用户代码——函数当前的 defaults/kw_defaults 取一次即可。
+    // 表里的值原样绑定（哪怕本身是函数，也不调用）。
+    {
         Function *fnow = FN();
         List *defs = fnow ? fnow->defaults : nullptr;
-        if (!defs)
-            continue;
-        uint32_t ndef_now = defs->size;
-        if (ndef_now == 0)
-            continue;
-        uint32_t start = ndef_now >= params ? 0 : params - ndef_now;
-        if (i < start)
-            continue;
-        uint32_t di = i - start;
-        if (di >= ndef_now)
-            continue;
-        Value dv = defs->items[di];
-        if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)
-            dv = pyl_call(vm, dv, co->vs.slots + fb, i); // 别名实参：pyl_call_kw delta 校正承接
-        co->vs.slots[fb + i] = dv;                       // B 轨：下标写，thunk 重入免疫
-    }
-    for (uint32_t j = 0; j < nkw; j++) { // 每轮重取 kw_defaults 并防 thunk 改属性后越界
-        Function *fnk = FN();
-        List *kd = fnk ? fnk->kw_defaults : nullptr;
-        if (!kd || kd->size == 0)
-            break;
-        Value mask_val = kd->items[0];
-        if (!kwdef_has_bit(mask_val, j))
-            continue;
-        if (co->vs.slots[fb + firstfree + j] != VAL_UNDEF)
-            continue;
-        uint32_t dpos = 1;
-        for (uint32_t q = 0; q < j; q++)
-            if (kwdef_has_bit(mask_val, q))
+        uint32_t ndef_now = defs ? defs->size : 0;
+        if (ndef_now) {
+            uint32_t start = ndef_now >= params ? 0 : params - ndef_now;
+            for (uint32_t i = np < start ? start : np; i < params; i++)
+                if (co->vs.slots[fb + i] == VAL_UNDEF)
+                    co->vs.slots[fb + i] = defs->items[i - start];
+        }
+        List *kd = fnow ? fnow->kw_defaults : nullptr;
+        if (kd && kd->size) {
+            Value mask_val = kd->items[0];
+            uint32_t dpos = 1;
+            for (uint32_t j = 0; j < nkw; j++) {
+                if (!kwdef_has_bit(mask_val, j))
+                    continue;
+                if (co->vs.slots[fb + firstfree + j] == VAL_UNDEF)
+                    co->vs.slots[fb + firstfree + j] = dpos < kd->size ? kd->items[dpos] : VAL_NONE;
                 dpos++;
-        Value dv = dpos < kd->size ? kd->items[dpos] : VAL_NONE;
-        if (v_is_ptr(dv) && v_ptr(dv)->tt == T_FUNCTION)
-            dv = pyl_call(vm, dv, co->vs.slots + fb, params); // 前缀 = 全部位置形参（已绑定）
-        co->vs.slots[fb + firstfree + j] = dv;                // B 轨：下标写
+            }
+        }
     }
     // 必填实参复查（kw 匹配之后——纯 kw 调用的 x 等在此已填；哨兵 VAL_UNDEF = 必填，VAL_NONE 是合法默认值 None）。
     {

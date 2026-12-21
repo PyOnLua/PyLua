@@ -6,16 +6,20 @@ import decimal
 import traceback
 import complex as _cx
 
-# 1. 默认值 thunk 缺前置必填参数应报 TypeError（不执行 thunk/NameError）
-def f(a, b=a + 1):
+# 1. 缺前置必填参数报 TypeError；默认值在 def 处求值一次、不随调用重跑（CPython 语义）
+hits = []
+def _bump():
+    hits.append(1)
+    return 4
+def f(a, b=_bump()):
     return b
-assert f(3) == 4
+assert f(3) == 4 and f(3) == 4 and hits == [1]
 try:
     f()
     raise AssertionError('missing required accepted')
 except TypeError:
     pass
-print('default-thunk ok')
+print('default-eval ok')
 
 # 2. with 管理器退出异常归因到 with 行（handler / 正常退出 / return 路径）
 def boom():
