@@ -28,104 +28,79 @@
 
 // ---------------------------------------------------------------- 通知队列
 
-static char *dup_cstr(const char *s) {
-    size_t n;
-    char *out;
+// C 串副本（malloc，属主）；s 为 NULL 或 OOM → 空属主
+static pylua::MallocPtr<char> dup_cstr(const char *s) {
     if (!s)
-        return NULL;
-    n = strlen(s);
-    out = (char *)malloc(n + 1);
+        return nullptr;
+    size_t n = strlen(s);
+    pylua::MallocPtr<char> out(static_cast<char *>(malloc(n + 1)));
     if (out)
-        memcpy(out, s, n + 1);
+        memcpy(out.get(), s, n + 1);
     return out;
 }
 
 // PQsetNoticeReceiver 的回调：libpq 调用（PQexec / PQconsumeInput / PQgetResult …）处理输入时
 // 被调。此处不得触碰 VM，res 只在回调期间有效 → 只做拷贝入队
 static void notice_receiver(void *arg, const lpq_result *res) {
-    PgConn *c = (PgConn *)arg;
-    PgNotice *n;
+    PgConn *c = (PgConn *)arg; // 借用：libpq 回调实参（连接拆除后不会再回调）
     int i;
     // 没有处理器时丢弃（同上游）；连接已拆除时 arg 不会被再次回调，此处只是保险
     if (!c || !c->conn)
         return;
     if (c->notice_handler == PYL_NONE || c->notice_handler == PYL_UNDEF)
         return;
-    n = (PgNotice *)calloc(1, sizeof *n);
+    PgNoticeOwner n(new (std::nothrow) PgNotice());
     if (!n)
         return; // OOM：丢这一条（回调里不能抛）
     n->status = g_pg.result_status(res);
     n->message = dup_cstr(g_pg.result_error_message(res));
     for (i = 0; i < PG_NDIAG; i++)
         n->fields[i] = dup_cstr(g_pg.result_error_field(res, PG_DIAG_CODES[i]));
+    PgNotice *raw = n.get(); // 入队后只经裸指针维护尾引用
     if (c->notice_tail)
-        c->notice_tail->next = n;
+        c->notice_tail->next = std::move(n);
     else
-        c->notice_head = n;
-    c->notice_tail = n;
+        c->notice_head = std::move(n);
+    c->notice_tail = raw;
     c->notice_count++;
     while (c->notice_count > PG_NOTICE_MAX) { // 保险丝：处理器来不及消费时丢最旧
-        PgNotice *old = c->notice_head;
-        c->notice_head = old->next;
+        PgNotice *old = c->notice_head.get();
+        c->notice_head = std::move(old->next); // 最旧一条出队即析构
         c->notice_count--;
-        pg_notice_free(old);
     }
     if (!c->notice_head)
-        c->notice_tail = NULL;
+        c->notice_tail = nullptr;
 }
 
-static void drop_notices(PgConn *c) {
-    PgNotice *n = c->notice_head;
-    while (n) {
-        PgNotice *next = n->next;
-        pg_notice_free(n);
-        n = next;
-    }
-    c->notice_head = c->notice_tail = NULL;
-    c->notice_count = 0;
+static void drop_notices(PgConn &c) {
+    while (c.notice_head)
+        c.notice_head = std::move(c.notice_head->next); // 逐条出队、析构
+    c.notice_tail = nullptr;
+    c.notice_count = 0;
 }
 
 // libpq 调用返回后投递队列里的通知。处理器可以先于本次调用的返回值看到通知。
-// 🔴本函数不得异常：调用点往往正持有 PGresult*/PQfreemem 缓冲，通知盒的 OOM
-// 会越过它们造成泄漏。装盒失败按"丢弃本条通知"处理（同处理器异常吞掉）。
-typedef struct {
-    const pyl_ApiV1 *api;
-    pyl_vm *vm;
-    PgNotice *n;
-    pyl_value out;
-} NoticeWrapReq;
-static int notice_wrap_cb(pyl_vm *vm, void *ud) {
-    NoticeWrapReq *r = (NoticeWrapReq *)ud;
-    r->out = pg_notice_wrap(r->api, vm, r->n);
-    return 0;
-}
-static void deliver_notices(const pyl_ApiV1 *api, pyl_vm *vm, PgConn *c) {
-    while (c->notice_head && c->notice_handler != PYL_NONE && c->notice_handler != PYL_UNDEF) {
-        PgNotice *n = c->notice_head; // 脱钩：此后 n 归本次投递所有
+// 装盒失败（OOM）按"丢弃本条通知"处理（同处理器异常吞掉）：本函数不向外抛 C++ 异常
+static void deliver_notices(const pyl_ApiV1 *api, pyl_vm *vm, PgConn &c) {
+    while (c.notice_head && c.notice_handler != PYL_NONE && c.notice_handler != PYL_UNDEF) {
+        PgNoticeOwner n = std::move(c.notice_head); // 脱钩：此后 n 归本次投递所有
+        c.notice_head = std::move(n->next);
+        c.notice_count--;
+        if (!c.notice_head)
+            c.notice_tail = nullptr;
         pyl_value args[1];
         int err = 0;
-        NoticeWrapReq q;
-        pyl_value e = PYL_NONE;
-        c->notice_head = n->next;
-        n->next = NULL;
-        c->notice_count--;
-        if (!c->notice_head)
-            c->notice_tail = NULL;
-        q.api = api;
-        q.vm = vm;
-        q.n = n;
-        q.out = PYL_NONE;
-        if (api->pcall_native(vm, notice_wrap_cb, &q, &e))
-            continue; // OOM：n 已由 pg_notice_wrap 释放
-        args[0] = q.out;
+        args[0] = pg_notice_wrap(api, vm, std::move(n)); // 失败：记录已释放、pending 已登记
+        if (api->pending(vm))
+            continue;
         // pcall 入口把 args 压栈成根——处理器执行期间无需额外 pin
-        api->pcall(vm, c->notice_handler, args, 1, &err); // 处理器异常吞掉（同上游）
+        api->pcall(vm, c.notice_handler, args, 1, &err); // 处理器异常吞掉（同上游）
     }
 }
 
 // ---------------------------------------------------------------- 盒的建立与释放
 
-// GC 回收钩子：只释放 C 资源，不碰 VM。兼容 self == NULL（type_of 的探针）
+// GC 回收钩子：只释放 C 资源，不碰 VM（成员属主析构：PQfinish 断开连接、通知队列整体释放）
 static void conn_free(void *self) {
     PgConn *c = (PgConn *)self;
     if (!c)
@@ -134,33 +109,27 @@ static void conn_free(void *self) {
         c->api->handle_release(c->vm, c->notice_handler);
         c->api->handle_release(c->vm, c->notify_handler);
     }
-    if (c->conn)
-        g_pg.finish(c->conn); // 引用归零即断开
-    c->conn = NULL;
-    drop_notices(c);
-    free(c);
+    delete c;
 }
 
-pyl_value pg_conn_wrap(const pyl_ApiV1 *api, pyl_vm *vm, lpq_conn *conn) {
-    PgConn *c;
+pyl_value pg_conn_wrap(const pyl_ApiV1 *api, pyl_vm *vm, PgConnPtr conn) {
     if (!conn) {
         pg_raise_builtin(api, vm, "MemoryError", "couldn't allocate PGconn");
         return PYL_UNDEF;
     }
-    c = (PgConn *)calloc(1, sizeof *c);
+    std::unique_ptr<PgConn> c(new (std::nothrow) PgConn()); // 脚本值槽位默认即 None（mark 钩子会枚举）
     if (!c) {
-        g_pg.finish(conn);
-        pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+        pg_raise_builtin(api, vm, "MemoryError", "out of memory"); // conn 在此析构：PQfinish
         return PYL_UNDEF;
     }
-    c->conn = conn;
-    // 脚本值槽位须在建盒前置为 None：mark 钩子会枚举它们，calloc 出来的 0 不是合法值
-    c->notice_handler = PYL_NONE;
-    c->notify_handler = PYL_NONE;
     c->api = api;
     c->vm = vm;
-    g_pg.set_notice_receiver(conn, notice_receiver, c);
-    return pg_new_object(api, vm, &PG_CONN_HOOKS, c, conn_free);
+    // 通知接收器的回调实参是盒内 PgConn（堆对象，建盒交接后地址不变）
+    g_pg.set_notice_receiver(conn.get(), notice_receiver, c.get());
+    c->conn = std::move(conn);
+    pyl_value box = PYL_NONE;
+    pylua::new_object_protected(api, vm, &PG_CONN_HOOKS, c, &box);
+    return box;
 }
 
 // GC 遍历期：只枚举 self 持有的脚本值（禁止分配/VM api）
@@ -197,43 +166,31 @@ static PgConn *conn_live(const pyl_ApiV1 *api, pyl_vm *vm, void *self) {
     return c;
 }
 
-// bytes/str 实参 → C 串副本；缺省/None/其它类型 → TypeError
-static char *arg_cstr(const pyl_ApiV1 *api, pyl_vm *vm, int i, const char *argname) {
-    return (char *)pg_bytes_dup(api, vm, pg_arg_or_kw(api, vm, i, argname), argname, NULL);
+// bytes/str 实参 → C 串副本（属主）；缺省/None/其它类型 → TypeError
+static pylua::MallocPtr<unsigned char[]> arg_cstr(const pyl_ApiV1 *api, pyl_vm *vm, int i, const char *argname) {
+    return pg_bytes_dup(api, vm, pg_arg_or_kw(api, vm, i, argname), argname, NULL);
 }
 
 // 只带连接错误消息本身（去掉 "xxx failed:" 前缀的场合）
-static void raise_conn_message(const pyl_ApiV1 *api, pyl_vm *vm, PgConn *c) {
+static void raise_conn_message(const pyl_ApiV1 *api, pyl_vm *vm, PgConn &c) {
     char msg[384];
-    pg_clean_conn_error(g_pg.error_message(c->conn), msg, sizeof msg);
+    pg_clean_conn_error(g_pg.error_message(c.conn.get()), msg, sizeof msg);
     pg_raise_db(api, vm, "OperationalError", "%s", msg);
     return;
 }
 
 // ---------------------------------------------------------------- 查询调用
 
-// 一次调用的实参副本（C 串、参数编组、类型数组）：转换中途抛错时由 query_cleanup 统一回收
-typedef struct {
-    const pyl_ApiV1 *api;
-    int prepared; // fill_params_cb：1 = 实参是预编译名且没有 param_types
-    int rfmt;     // result_format
-    char *s[3];   // C 串副本
+// 一次调用的实参副本（C 串、参数编组、类型数组）：全是属主，转换中途出错随 q 析构回收
+struct QueryCtx {
+    const pyl_ApiV1 *api = nullptr;
+    int prepared = 0; // fill_params_cb：1 = 实参是预编译名且没有 param_types
+    int rfmt = 0;     // result_format
+    pylua::MallocPtr<unsigned char[]> s[3]; // C 串副本
     PgParams p;
-    lpq_oid *types;
-    int ntypes;
-} QueryCtx;
-
-static void query_cleanup(void *ud) {
-    QueryCtx *q = (QueryCtx *)ud;
-    int i;
-    for (i = 0; i < 3; i++) {
-        free(q->s[i]);
-        q->s[i] = NULL;
-    }
-    pg_params_free(&q->p);
-    free(q->types);
-    q->types = NULL;
-}
+    pylua::MallocPtr<lpq_oid[]> types;
+    int ntypes = 0;
+};
 
 // 形参布局（prepared 为 1 时没有 param_types）：
 //   exec_params(command, param_values, param_types=None, param_formats=None, result_format=0)
@@ -250,7 +207,7 @@ static int fill_params_cb(pyl_vm *vm, void *ud) {
         return -1;
     pg_params_fill(api, vm, pg_arg_or_kw(api, vm, 1, "param_values"),
                    prepared ? PYL_NONE : pg_arg_or_kw(api, vm, 2, "param_types"),
-                   pg_arg_or_kw(api, vm, prepared ? 2 : 3, "param_formats"), &q->p);
+                   prepared ? PYL_NONE : pg_arg_or_kw(api, vm, 3, "param_formats"), &q->p);
     if (api->pending(vm))
         return -1;
     return 0;
@@ -266,7 +223,7 @@ static int fill_prepare_cb(pyl_vm *vm, void *ud) {
     q->s[1] = arg_cstr(api, vm, 1, "command");
     if (api->pending(vm))
         return -1;
-    pg_types_fill(api, vm, pg_arg_or_kw(api, vm, 2, "param_types"), &q->types, &q->ntypes);
+    pg_types_fill(api, vm, pg_arg_or_kw(api, vm, 2, "param_types"), q->types, q->ntypes);
     if (api->pending(vm))
         return -1;
     return 0;
@@ -283,7 +240,7 @@ static int fill_encrypt_cb(pyl_vm *vm, void *ud) {
     q->s[1] = arg_cstr(api, vm, 1, "user");
     if (api->pending(vm))
         return -1;
-    q->s[2] = pg_is_absent(algo) ? NULL : (char *)pg_bytes_dup(api, vm, algo, "algorithm", NULL);
+    q->s[2] = pg_is_absent(algo) ? nullptr : pg_bytes_dup(api, vm, algo, "algorithm", NULL);
     return 0;
 }
 
@@ -300,19 +257,19 @@ static int fill_change_pw_cb(pyl_vm *vm, void *ud) {
     return 0;
 }
 
-// 同步调用：返回包好的 PGresult；send 调用：返回 None。失败 → OperationalError
-static lpq_result *call_simple(PgConn *c, const char *cmd, int send, int *ok) {
-    lpq_result *r = NULL;
-    *ok = send ? g_pg.send_query(c->conn, cmd) : 1;
+// 同步调用：返回 libpq 结果（属主，调用方接管）；send 调用只置 ok、返回空。失败 → ok = 0
+static PgResPtr call_simple(PgConn &c, const char *cmd, int send, int &ok) {
+    PgResPtr r;
+    ok = send ? g_pg.send_query(c.conn.get(), cmd) : 1;
     if (!send)
-        r = g_pg.exec(c->conn, cmd);
+        r.reset(g_pg.exec(c.conn.get(), cmd));
     return r;
 }
 
 // 捕获连接错误消息：deliver_notices 会跑脚本，处理器重入可发新命令覆盖连接错误区，
 // 失败路径必须先抓消息再投递通知（2026-12-09 审核 P2）。
-static void capture_conn_error(PgConn *c, char *buf, size_t cap) {
-    const char *em = (c && c->conn) ? g_pg.error_message(c->conn) : NULL;
+static void capture_conn_error(PgConn &c, char *buf, size_t cap) {
+    const char *em = c.conn ? g_pg.error_message(c.conn.get()) : NULL;
     pg_clean_conn_error(em, buf, cap);
 }
 static void raise_conn_error_captured(const pyl_ApiV1 *api, pyl_vm *vm, const char *what, const char *msg) {
@@ -324,7 +281,8 @@ static void raise_conn_error_captured(const pyl_ApiV1 *api, pyl_vm *vm, const ch
     return;
 }
 
-static pyl_value finish_query(const pyl_ApiV1 *api, pyl_vm *vm, PgConn *c, lpq_result *r, int ok, int send,
+// 同步调用：返回包好的 PGresult；send 调用：返回 None。失败 → OperationalError
+static pyl_value finish_query(const pyl_ApiV1 *api, pyl_vm *vm, PgConn &c, PgResPtr r, int ok, int send,
                               const char *what) {
     if (!ok || (!send && !r)) {
         char emsg[384];
@@ -335,98 +293,90 @@ static pyl_value finish_query(const pyl_ApiV1 *api, pyl_vm *vm, PgConn *c, lpq_r
     }
     // 先投递通知（可跑脚本、可 GC），再包 PGresult 盒：盒从创建到返回之间无 GC 点
     deliver_notices(api, vm, c);
-    return send ? PYL_NONE : pg_result_wrap(api, vm, r);
+    return send ? PYL_NONE : pg_result_wrap(api, vm, std::move(r));
 }
 
 // exec_(command) / send_query(command)
-static pyl_value run_simple(const pyl_ApiV1 *api, pyl_vm *vm, PgConn *c, int send) {
-    char *cmd = arg_cstr(api, vm, 0, "command");
+static pyl_value run_simple(const pyl_ApiV1 *api, pyl_vm *vm, PgConn &c, int send) {
+    pylua::MallocPtr<unsigned char[]> cmd = arg_cstr(api, vm, 0, "command");
     if (api->pending(vm))
         return PYL_UNDEF;
-    lpq_result *r;
     int ok = 1;
-    r = call_simple(c, cmd, send, &ok);
-    free(cmd);
-    return finish_query(api, vm, c, r, ok, send, send ? "sending query" : "executing query");
+    PgResPtr r = call_simple(c, (const char *)cmd.get(), send, ok);
+    return finish_query(api, vm, c, std::move(r), ok, send, send ? "sending query" : "executing query");
 }
 
 // exec_params / send_query_params / exec_prepared / send_query_prepared
-static pyl_value run_params(const pyl_ApiV1 *api, pyl_vm *vm, PgConn *c, int prepared, int send) {
+static pyl_value run_params(const pyl_ApiV1 *api, pyl_vm *vm, PgConn &c, int prepared, int send) {
     QueryCtx q;
-    lpq_result *r = NULL;
     int ok = 1;
     const char *what;
-    memset(&q, 0, sizeof q);
     q.api = api;
     q.prepared = prepared;
-    pg_guard(api, vm, fill_params_cb, &q, query_cleanup);
+    pg_guard(api, vm, fill_params_cb, &q);
     if (api->pending(vm))
         return PYL_UNDEF;
     // 参数转换回调可重入 close()：libpq 调用前重验连接仍有效。
-    if (!conn_live(api, vm, c)) {
-        query_cleanup(&q);
+    if (!conn_live(api, vm, &c))
         return PYL_UNDEF;
-    }
+    lpq_conn *conn = c.conn.get();
+    const char *cmd = (const char *)q.s[0].get();
+    PgResPtr r;
     if (send) {
-        ok = prepared ? g_pg.send_query_prepared(c->conn, q.s[0], q.p.n, (const char *const *)q.p.values, q.p.lengths,
-                                                 q.p.formats, q.rfmt)
-                      : g_pg.send_query_params(c->conn, q.s[0], q.p.n, q.p.types, (const char *const *)q.p.values,
-                                               q.p.lengths, q.p.formats, q.rfmt);
+        ok = prepared ? g_pg.send_query_prepared(conn, cmd, q.p.n, (const char *const *)q.p.values.get(),
+                                                 q.p.lengths.get(), q.p.formats.get(), q.rfmt)
+                      : g_pg.send_query_params(conn, cmd, q.p.n, q.p.types.get(), (const char *const *)q.p.values.get(),
+                                               q.p.lengths.get(), q.p.formats.get(), q.rfmt);
         what = prepared ? "sending prepared query" : "sending query and params";
     } else {
-        r = prepared ? g_pg.exec_prepared(c->conn, q.s[0], q.p.n, (const char *const *)q.p.values, q.p.lengths,
-                                          q.p.formats, q.rfmt)
-                     : g_pg.exec_params(c->conn, q.s[0], q.p.n, q.p.types, (const char *const *)q.p.values, q.p.lengths,
-                                        q.p.formats, q.rfmt);
+        r.reset(prepared ? g_pg.exec_prepared(conn, cmd, q.p.n, (const char *const *)q.p.values.get(),
+                                              q.p.lengths.get(), q.p.formats.get(), q.rfmt)
+                         : g_pg.exec_params(conn, cmd, q.p.n, q.p.types.get(), (const char *const *)q.p.values.get(),
+                                            q.p.lengths.get(), q.p.formats.get(), q.rfmt));
         what = prepared ? "executing prepared query" : "executing query";
     }
-    query_cleanup(&q);
-    return finish_query(api, vm, c, r, ok, send, what);
+    return finish_query(api, vm, c, std::move(r), ok, send, what);
 }
 
 // prepare / send_prepare
-static pyl_value run_prepare(const pyl_ApiV1 *api, pyl_vm *vm, PgConn *c, int send) {
+static pyl_value run_prepare(const pyl_ApiV1 *api, pyl_vm *vm, PgConn &c, int send) {
     QueryCtx q;
-    lpq_result *r = NULL;
     int ok = 1;
-    memset(&q, 0, sizeof q);
     q.api = api;
-    pg_guard(api, vm, fill_prepare_cb, &q, query_cleanup);
+    pg_guard(api, vm, fill_prepare_cb, &q);
     if (api->pending(vm))
         return PYL_UNDEF;
     // 参数转换回调（含 gc_poll）可重入 close()/终结器：libpq 调用前重验连接仍有效。
-    if (!conn_live(api, vm, c)) {
-        query_cleanup(&q);
+    if (!conn_live(api, vm, &c))
         return PYL_UNDEF;
-    }
+    lpq_conn *conn = c.conn.get();
+    const char *name = (const char *)q.s[0].get();
+    const char *query = (const char *)q.s[1].get();
+    PgResPtr r;
     if (send)
-        ok = g_pg.send_prepare(c->conn, q.s[0], q.s[1], q.ntypes, q.types);
+        ok = g_pg.send_prepare(conn, name, query, q.ntypes, q.types.get());
     else
-        r = g_pg.prepare(c->conn, q.s[0], q.s[1], q.ntypes, q.types);
-    query_cleanup(&q);
-    return finish_query(api, vm, c, r, ok, send, send ? "sending query and params" : "preparing query");
+        r.reset(g_pg.prepare(conn, name, query, q.ntypes, q.types.get()));
+    return finish_query(api, vm, c, std::move(r), ok, send, send ? "sending query and params" : "preparing query");
 }
 
 // describe/close 的同步与 send 版：实参只有一个名字
 typedef lpq_result *(*named_res_fn)(lpq_conn *, const char *);
 typedef int (*named_int_fn)(lpq_conn *, const char *);
 
-static pyl_value run_named_result(const pyl_ApiV1 *api, pyl_vm *vm, PgConn *c, named_res_fn fn, const char *what) {
-    char *name = arg_cstr(api, vm, 0, "name");
+static pyl_value run_named_result(const pyl_ApiV1 *api, pyl_vm *vm, PgConn &c, named_res_fn fn, const char *what) {
+    pylua::MallocPtr<unsigned char[]> name = arg_cstr(api, vm, 0, "name");
     if (api->pending(vm))
         return PYL_UNDEF;
-    lpq_result *r = fn(c->conn, name);
-    free(name);
-    return finish_query(api, vm, c, r, 1, 0, what);
+    return finish_query(api, vm, c, PgResPtr(fn(c.conn.get(), (const char *)name.get())), 1, 0, what);
 }
 
-static pyl_value run_named_send(const pyl_ApiV1 *api, pyl_vm *vm, PgConn *c, named_int_fn fn, const char *what) {
-    char *name = arg_cstr(api, vm, 0, "name");
+static pyl_value run_named_send(const pyl_ApiV1 *api, pyl_vm *vm, PgConn &c, named_int_fn fn, const char *what) {
+    pylua::MallocPtr<unsigned char[]> name = arg_cstr(api, vm, 0, "name");
     if (api->pending(vm))
         return PYL_UNDEF;
-    int ok = fn(c->conn, name);
-    free(name);
-    return finish_query(api, vm, c, NULL, ok, 1, what);
+    int ok = fn(c.conn.get(), (const char *)name.get());
+    return finish_query(api, vm, c, nullptr, ok, 1, what);
 }
 
 // ---------------------------------------------------------------- 方法：连接与状态
@@ -437,8 +387,8 @@ static pyl_value conn_connect_poll(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab
         return PYL_UNDEF;
     int r;
     PG_UNUSED(ab, nargs, kw);
-    r = g_pg.connect_poll(c->conn);
-    deliver_notices(api, vm, c);
+    r = g_pg.connect_poll(c->conn.get());
+    deliver_notices(api, vm, *c);
     return api->new_int(vm, (int64_t)r);
 }
 
@@ -446,9 +396,8 @@ static pyl_value conn_finish(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
     PgConn *c = (PgConn *)user;
     PG_UNUSED(ab, nargs, kw);
     if (c && c->conn) {
-        g_pg.finish(c->conn);
-        c->conn = NULL;
-        drop_notices(c);
+        c->conn.reset(); // PQfinish：引用归零即断开
+        drop_notices(*c);
         // 回调槽是持久句柄（ABI 根）：显式 finish 后必须释放，否则 处理器↔连接 的
         // 根循环让两者都不可回收（conn_free 永远等不到）。
         if (c->api) {
@@ -464,16 +413,15 @@ static pyl_value conn_finish(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
 // 已 finish → 空列表（同上游 FinishedPGconn.info）
 static pyl_value conn_info(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     PgConn *c = (PgConn *)user;
-    lpq_conninfo_option *opts;
     PG_UNUSED(ab, nargs, kw);
     if (!c || !c->conn)
         return api->new_list(vm);
-    opts = g_pg.conninfo(c->conn);
+    PgConninfoPtr opts(g_pg.conninfo(c->conn.get()));
     if (!opts) {
         pg_raise_builtin(api, vm, "MemoryError", "couldn't allocate connection info");
         return PYL_UNDEF;
     }
-    return pg_conninfo_list(api, vm, opts, NULL);
+    return pg_conninfo_list(api, vm, std::move(opts), nullptr);
 }
 
 static pyl_value conn_reset(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -481,8 +429,8 @@ static pyl_value conn_reset(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
     if (!c)
         return PYL_UNDEF;
     PG_UNUSED(ab, nargs, kw);
-    g_pg.reset(c->conn);
-    deliver_notices(api, vm, c);
+    g_pg.reset(c->conn.get());
+    deliver_notices(api, vm, *c);
     return PYL_NONE;
 }
 
@@ -491,7 +439,7 @@ static pyl_value conn_reset_start(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab,
     if (!c)
         return PYL_UNDEF;
     PG_UNUSED(ab, nargs, kw);
-    if (!g_pg.reset_start(c->conn)) {
+    if (!g_pg.reset_start(c->conn.get())) {
         pg_raise_db(api, vm, "OperationalError", "couldn't reset connection");
         return PYL_UNDEF;
     }
@@ -504,8 +452,8 @@ static pyl_value conn_reset_poll(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
         return PYL_UNDEF;
     int r;
     PG_UNUSED(ab, nargs, kw);
-    r = g_pg.reset_poll(c->conn);
-    deliver_notices(api, vm, c);
+    r = g_pg.reset_poll(c->conn.get());
+    deliver_notices(api, vm, *c);
     return api->new_int(vm, (int64_t)r);
 }
 
@@ -514,13 +462,11 @@ static pyl_value conn_parameter_status(const pyl_ApiV1 *api, pyl_vm *vm, uint32_
     PgConn *c = conn_live(api, vm, user);
     if (!c)
         return PYL_UNDEF;
-    char *name = arg_cstr(api, vm, 0, "name");
+    pylua::MallocPtr<unsigned char[]> name = arg_cstr(api, vm, 0, "name");
     if (api->pending(vm))
         return PYL_UNDEF;
-    const char *v = g_pg.parameter_status(c->conn, name);
-    free(name); // pg_cstr_bytes 会分配（可能异常）：先释放 C 副本
     PG_UNUSED(ab, nargs, kw);
-    return pg_cstr_bytes(api, vm, v);
+    return pg_cstr_bytes(api, vm, g_pg.parameter_status(c->conn.get(), (const char *)name.get()));
 }
 
 // ---------------------------------------------------------------- 方法：查询
@@ -530,7 +476,7 @@ static pyl_value conn_exec_(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
     PgConn *c = conn_live(api, vm, user);
     if (!c)
         return PYL_UNDEF;
-    return run_simple(api, vm, c, 0);
+    return run_simple(api, vm, *c, 0);
 }
 
 static pyl_value conn_send_query(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -538,7 +484,7 @@ static pyl_value conn_send_query(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     PgConn *c = conn_live(api, vm, user);
     if (!c)
         return PYL_UNDEF;
-    return run_simple(api, vm, c, 1);
+    return run_simple(api, vm, *c, 1);
 }
 
 static pyl_value conn_exec_params(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -546,7 +492,7 @@ static pyl_value conn_exec_params(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab,
     PgConn *c = conn_live(api, vm, user);
     if (!c)
         return PYL_UNDEF;
-    return run_params(api, vm, c, 0, 0);
+    return run_params(api, vm, *c, 0, 0);
 }
 
 static pyl_value conn_send_query_params(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw,
@@ -555,7 +501,7 @@ static pyl_value conn_send_query_params(const pyl_ApiV1 *api, pyl_vm *vm, uint32
     PgConn *c = conn_live(api, vm, user);
     if (!c)
         return PYL_UNDEF;
-    return run_params(api, vm, c, 0, 1);
+    return run_params(api, vm, *c, 0, 1);
 }
 
 static pyl_value conn_prepare(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -563,7 +509,7 @@ static pyl_value conn_prepare(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     PgConn *c = conn_live(api, vm, user);
     if (!c)
         return PYL_UNDEF;
-    return run_prepare(api, vm, c, 0);
+    return run_prepare(api, vm, *c, 0);
 }
 
 static pyl_value conn_send_prepare(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -571,7 +517,7 @@ static pyl_value conn_send_prepare(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab
     PgConn *c = conn_live(api, vm, user);
     if (!c)
         return PYL_UNDEF;
-    return run_prepare(api, vm, c, 1);
+    return run_prepare(api, vm, *c, 1);
 }
 
 static pyl_value conn_exec_prepared(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -579,7 +525,7 @@ static pyl_value conn_exec_prepared(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t a
     PgConn *c = conn_live(api, vm, user);
     if (!c)
         return PYL_UNDEF;
-    return run_params(api, vm, c, 1, 0);
+    return run_params(api, vm, *c, 1, 0);
 }
 
 static pyl_value conn_send_query_prepared(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw,
@@ -588,7 +534,7 @@ static pyl_value conn_send_query_prepared(const pyl_ApiV1 *api, pyl_vm *vm, uint
     PgConn *c = conn_live(api, vm, user);
     if (!c)
         return PYL_UNDEF;
-    return run_params(api, vm, c, 1, 1);
+    return run_params(api, vm, *c, 1, 1);
 }
 
 // describe_prepared / describe_portal / close_prepared / close_portal
@@ -599,7 +545,7 @@ static pyl_value conn_send_query_prepared(const pyl_ApiV1 *api, pyl_vm *vm, uint
             return PYL_UNDEF;                                                                                          \
         PG_UNUSED(ab, nargs, kw);                                                                                      \
         PG_REQUIRE(field, ver, what);                                                                                  \
-        return run_named_result(api, vm, c, g_pg.field, what);                                                         \
+        return run_named_result(api, vm, *c, g_pg.field, what);                                                         \
     }
 
 #define CONN_NAMED_SEND(fn_name, ver, field, what)                                                                     \
@@ -609,7 +555,7 @@ static pyl_value conn_send_query_prepared(const pyl_ApiV1 *api, pyl_vm *vm, uint
             return PYL_UNDEF;                                                                                          \
         PG_UNUSED(ab, nargs, kw);                                                                                      \
         PG_REQUIRE(field, ver, what);                                                                                  \
-        return run_named_send(api, vm, c, g_pg.field, what);                                                           \
+        return run_named_send(api, vm, *c, g_pg.field, what);                                                           \
     }
 
 // what 是动作名（"executing query"）：pg_raise_conn_error 补成 "executing query failed: <消息>"
@@ -626,17 +572,16 @@ static pyl_value conn_get_result(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     PgConn *c = conn_live(api, vm, user);
     if (!c)
         return PYL_UNDEF;
-    lpq_result *r;
     PG_UNUSED(ab, nargs, kw);
-    r = g_pg.get_result(c->conn);
+    PgResPtr r(g_pg.get_result(c->conn.get()));
     if (!r) {
-        deliver_notices(api, vm, c);
+        deliver_notices(api, vm, *c);
         return PYL_NONE;
     }
     {
         // 同 finish_query：先投递通知（可 GC），再包盒
-        deliver_notices(api, vm, c);
-        return pg_result_wrap(api, vm, r);
+        deliver_notices(api, vm, *c);
+        return pg_result_wrap(api, vm, std::move(r));
     }
 }
 
@@ -647,10 +592,10 @@ static pyl_value conn_consume_input(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t a
     int ok;
     char emsg[384];
     PG_UNUSED(ab, nargs, kw);
-    ok = g_pg.consume_input(c->conn);
+    ok = g_pg.consume_input(c->conn.get());
     if (ok != 1)
-        capture_conn_error(c, emsg, sizeof emsg);
-    deliver_notices(api, vm, c);
+        capture_conn_error(*c, emsg, sizeof emsg);
+    deliver_notices(api, vm, *c);
     if (ok != 1) {
         raise_conn_error_captured(api, vm, "consuming input", emsg);
         return PYL_UNDEF;
@@ -664,8 +609,8 @@ static pyl_value conn_is_busy(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
         return PYL_UNDEF;
     int r;
     PG_UNUSED(ab, nargs, kw);
-    r = g_pg.is_busy(c->conn); // 内部会消费输入，可能产生通知
-    deliver_notices(api, vm, c);
+    r = g_pg.is_busy(c->conn.get()); // 内部会消费输入，可能产生通知
+    deliver_notices(api, vm, *c);
     return api->new_int(vm, (int64_t)r);
 }
 
@@ -675,9 +620,9 @@ static pyl_value conn_flush(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
         return PYL_UNDEF;
     int rv;
     PG_UNUSED(ab, nargs, kw);
-    rv = g_pg.flush(c->conn);
+    rv = g_pg.flush(c->conn.get());
     if (rv < 0) {
-        pg_raise_conn_error(api, vm, c->conn, "flushing");
+        pg_raise_conn_error(api, vm, c->conn.get(), "flushing");
         return PYL_UNDEF;
     }
     return api->new_int(vm, (int64_t)rv);
@@ -689,7 +634,7 @@ static pyl_value conn_set_single_row_mode(const pyl_ApiV1 *api, pyl_vm *vm, uint
     if (!c)
         return PYL_UNDEF;
     PG_UNUSED(ab, nargs, kw);
-    if (!g_pg.set_single_row_mode(c->conn)) {
+    if (!g_pg.set_single_row_mode(c->conn.get())) {
         pg_raise_db(api, vm, "OperationalError", "setting single row mode failed");
         return PYL_UNDEF;
     }
@@ -706,7 +651,7 @@ static pyl_value conn_set_chunked_rows_mode(const pyl_ApiV1 *api, pyl_vm *vm, ui
         return PYL_UNDEF;
     PG_UNUSED(ab, nargs, kw);
     PG_REQUIRE(set_chunked_rows_mode, 170000, "PQsetChunkedRowsMode");
-    if (!g_pg.set_chunked_rows_mode(c->conn, (int)size)) {
+    if (!g_pg.set_chunked_rows_mode(c->conn.get(), (int)size)) {
         pg_raise_db(api, vm, "OperationalError", "setting chunked rows mode failed");
         return PYL_UNDEF;
     }
@@ -719,80 +664,48 @@ static pyl_value conn_cancel_conn(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab,
     PgConn *c = conn_live(api, vm, user);
     if (!c)
         return PYL_UNDEF;
-    lpq_cancel_conn *cc;
     PG_UNUSED(ab, nargs, kw);
     PG_REQUIRE(cancel_create, 170000, "PQcancelCreate");
-    cc = g_pg.cancel_create(c->conn);
+    PgCancelConnPtr cc(g_pg.cancel_create(c->conn.get()));
     if (!cc) {
         pg_raise_db(api, vm, "OperationalError", "couldn't create cancelConn object");
         return PYL_UNDEF;
     }
-    return pg_cancel_conn_wrap(api, vm, cc);
+    return pg_cancel_conn_wrap(api, vm, std::move(cc));
 }
 
 static pyl_value conn_get_cancel(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     PgConn *c = conn_live(api, vm, user);
     if (!c)
         return PYL_UNDEF;
-    lpq_cancel *cancel;
     PG_UNUSED(ab, nargs, kw);
-    cancel = g_pg.get_cancel(c->conn);
+    PgCancelPtr cancel(g_pg.get_cancel(c->conn.get()));
     if (!cancel) {
         pg_raise_db(api, vm, "OperationalError", "couldn't create cancel object");
         return PYL_UNDEF;
     }
-    return pg_cancel_wrap(api, vm, cancel);
+    return pg_cancel_wrap(api, vm, std::move(cancel));
 }
 
 // ---------------------------------------------------------------- 方法：通知与 COPY
-
-// conn_take_notify 的受保护构造：PGnotify 在成功返回前由 cleanup 释放
-typedef struct {
-    const pyl_ApiV1 *api;
-    pyl_vm *vm;
-    lpq_notify *n;
-    pyl_value out;
-} NotifyReq;
-static void notify_cleanup(void *ud) {
-    NotifyReq *r = (NotifyReq *)ud;
-    if (r->n) {
-        g_pg.freemem(r->n);
-        r->n = NULL;
-    }
-}
-static int notify_build_cb(pyl_vm *vm, void *ud) {
-    NotifyReq *r = (NotifyReq *)ud;
-    pyl_value items[3];
-    items[0] = pg_cstr_bytes(r->api, vm, r->n->relname);
-    items[1] = r->api->new_int(vm, (int64_t)r->n->be_pid);
-    items[2] = pg_cstr_bytes(r->api, vm, r->n->extra);
-    r->out = r->api->new_tuple(vm, items, 3);
-    return 0;
-}
 
 // 取一条 NOTIFY：(relname bytes, be_pid int, extra bytes) 或 None。脚本层包成 PGnotify
 static pyl_value conn_take_notify(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     PgConn *c = conn_live(api, vm, user);
     if (!c)
         return PYL_UNDEF;
-    lpq_notify *n;
     PG_UNUSED(ab, nargs, kw);
-    n = g_pg.notifies(c->conn);
-    deliver_notices(api, vm, c); // 已不抛错
+    PgMemPtr<lpq_notify> n(g_pg.notifies(c->conn.get())); // libpq 分配：PQfreemem 释放
+    deliver_notices(api, vm, *c);
     if (!n)
         return PYL_NONE;
     {
-        // 建值期间 new_bytes 可 OOM 异常：PGnotify 必须由 cleanup 释放
-        NotifyReq r;
-        r.api = api;
-        r.vm = vm;
-        r.n = n;
-        r.out = PYL_NONE;
-        pg_guard(api, vm, notify_build_cb, &r, notify_cleanup);
-        if (api->pending(vm))
-            return PYL_UNDEF;
-        notify_cleanup(&r); // 成功路径同样释放（guard 只在抛错落点清）
-        return r.out;
+        // 建值期间的 new_bytes/new_tuple 非抛出（OOM 只登记 pending）；n 在作用域出口释放
+        pyl_value items[3];
+        items[0] = pg_cstr_bytes(api, vm, n->relname);
+        items[1] = api->new_int(vm, (int64_t)n->be_pid);
+        items[2] = pg_cstr_bytes(api, vm, n->extra);
+        return api->new_tuple(vm, items, 3);
     }
 }
 
@@ -812,15 +725,15 @@ static pyl_value conn_put_copy_data(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t a
         pg_raise_builtin(api, vm, "ValueError", "buffer too large");
         return PYL_UNDEF;
     }
-    rv = g_pg.put_copy_data(c->conn, p ? (const char *)p : empty, (int)n);
+    rv = g_pg.put_copy_data(c->conn.get(), p ? (const char *)p : empty, (int)n);
     if (rv < 0) {
         char emsg[384];
-        capture_conn_error(c, emsg, sizeof emsg);
-        deliver_notices(api, vm, c);
+        capture_conn_error(*c, emsg, sizeof emsg);
+        deliver_notices(api, vm, *c);
         raise_conn_error_captured(api, vm, "sending copy data", emsg);
         return PYL_UNDEF;
     }
-    deliver_notices(api, vm, c);
+    deliver_notices(api, vm, *c);
     return api->new_int(vm, (int64_t)rv);
 }
 
@@ -829,24 +742,23 @@ static pyl_value conn_put_copy_end(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab
     if (!c)
         return PYL_UNDEF;
     pyl_value err_v = pg_arg_or_kw(api, vm, 0, "error");
-    char *err = NULL;
+    pylua::MallocPtr<unsigned char[]> err; // 缺省/None → 空（服务端正常结束）
     int rv;
     PG_UNUSED(ab, nargs, kw);
     if (!pg_is_absent(err_v)) {
-        err = (char *)pg_bytes_dup(api, vm, err_v, "error", NULL);
+        err = pg_bytes_dup(api, vm, err_v, "error", NULL);
         if (api->pending(vm))
             return PYL_UNDEF;
     }
-    rv = g_pg.put_copy_end(c->conn, err);
-    free(err);
+    rv = g_pg.put_copy_end(c->conn.get(), (const char *)err.get());
     if (rv < 0) {
         char emsg[384];
-        capture_conn_error(c, emsg, sizeof emsg);
-        deliver_notices(api, vm, c);
+        capture_conn_error(*c, emsg, sizeof emsg);
+        deliver_notices(api, vm, *c);
         raise_conn_error_captured(api, vm, "sending copy end", emsg);
         return PYL_UNDEF;
     }
-    deliver_notices(api, vm, c);
+    deliver_notices(api, vm, *c);
     return api->new_int(vm, (int64_t)rv);
 }
 
@@ -855,7 +767,7 @@ static pyl_value conn_get_copy_data(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t a
     PgConn *c = conn_live(api, vm, user);
     if (!c)
         return PYL_UNDEF;
-    char *buffer = NULL;
+    char *buffer = NULL; // libpq 出参：nbytes > 0 时归调用方（PQfreemem 释放），调用后立即交给属主
     pyl_value items[2];
     int nbytes;
     int async_;
@@ -863,18 +775,18 @@ static pyl_value conn_get_copy_data(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t a
     async_ = (int)pg_arg_int(api, vm, pg_arg_or_kw(api, vm, 0, "async_"), "async_", 0);
     if (api->pending(vm))
         return PYL_UNDEF;
-    nbytes = g_pg.get_copy_data(c->conn, &buffer, async_);
+    nbytes = g_pg.get_copy_data(c->conn.get(), &buffer, async_);
+    PgMemPtr<char> buf_owner(buffer);
     if (nbytes == -2) {
         char emsg[384];
-        capture_conn_error(c, emsg, sizeof emsg);
-        deliver_notices(api, vm, c);
+        capture_conn_error(*c, emsg, sizeof emsg);
+        deliver_notices(api, vm, *c);
         raise_conn_error_captured(api, vm, "receiving copy data", emsg);
         return PYL_UNDEF;
     }
-    deliver_notices(api, vm, c);
+    deliver_notices(api, vm, *c);
     items[0] = api->new_int(vm, (int64_t)nbytes);
-    items[1] =
-        (nbytes > 0 && buffer) ? pg_take_buffer(api, vm, buffer, buffer, (size_t)nbytes, 1) : api->new_bytes(vm, "", 0);
+    items[1] = (nbytes > 0 && buffer) ? api->new_bytes(vm, buffer, (size_t)nbytes) : api->new_bytes(vm, "", 0);
     return api->new_tuple(vm, items, 2);
 }
 
@@ -888,7 +800,7 @@ static pyl_value conn_enter_pipeline_mode(const pyl_ApiV1 *api, pyl_vm *vm, uint
         return PYL_UNDEF;
     PG_UNUSED(ab, nargs, kw);
     PG_REQUIRE(enter_pipeline_mode, 140000, "PQenterPipelineMode");
-    if (g_pg.enter_pipeline_mode(c->conn) != 1) {
+    if (g_pg.enter_pipeline_mode(c->conn.get()) != 1) {
         pg_raise_db(api, vm, "OperationalError", "failed to enter pipeline mode");
         return PYL_UNDEF;
     }
@@ -902,8 +814,8 @@ static pyl_value conn_exit_pipeline_mode(const pyl_ApiV1 *api, pyl_vm *vm, uint3
         return PYL_UNDEF;
     PG_UNUSED(ab, nargs, kw);
     PG_REQUIRE(exit_pipeline_mode, 140000, "PQexitPipelineMode");
-    if (g_pg.exit_pipeline_mode(c->conn) != 1) {
-        raise_conn_message(api, vm, c);
+    if (g_pg.exit_pipeline_mode(c->conn.get()) != 1) {
+        raise_conn_message(api, vm, *c);
         return PYL_UNDEF;
     }
     return PYL_NONE;
@@ -916,7 +828,7 @@ static pyl_value conn_pipeline_sync(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t a
     int rv;
     PG_UNUSED(ab, nargs, kw);
     PG_REQUIRE(pipeline_sync, 140000, "PQpipelineSync");
-    rv = g_pg.pipeline_sync(c->conn);
+    rv = g_pg.pipeline_sync(c->conn.get());
     if (rv == 0) {
         pg_raise_db(api, vm, "OperationalError", "connection not in pipeline mode");
         return PYL_UNDEF;
@@ -936,15 +848,15 @@ static pyl_value conn_send_flush_request(const pyl_ApiV1 *api, pyl_vm *vm, uint3
     int rv;
     PG_UNUSED(ab, nargs, kw);
     PG_REQUIRE(send_flush_request, 140000, "PQsendFlushRequest");
-    rv = g_pg.send_flush_request(c->conn);
+    rv = g_pg.send_flush_request(c->conn.get());
     if (rv == 0) {
         char emsg[384];
-        capture_conn_error(c, emsg, sizeof emsg);
-        deliver_notices(api, vm, c);
+        capture_conn_error(*c, emsg, sizeof emsg);
+        deliver_notices(api, vm, *c);
         raise_conn_error_captured(api, vm, "flush request", emsg);
         return PYL_UNDEF;
     }
-    deliver_notices(api, vm, c);
+    deliver_notices(api, vm, *c);
     return PYL_NONE;
 }
 
@@ -954,25 +866,24 @@ static pyl_value conn_encrypt_password(const pyl_ApiV1 *api, pyl_vm *vm, uint32_
     if (!c)
         return PYL_UNDEF;
     QueryCtx q;
-    char *out;
     PG_UNUSED(ab, nargs, kw);
     PG_REQUIRE(encrypt_password_conn, 100000, "PQencryptPasswordConn");
-    memset(&q, 0, sizeof q);
     q.api = api;
-    pg_guard(api, vm, fill_encrypt_cb, &q, query_cleanup);
+    pg_guard(api, vm, fill_encrypt_cb, &q);
     if (api->pending(vm))
         return PYL_UNDEF;
-    out = g_pg.encrypt_password_conn(c->conn, q.s[0], q.s[1], q.s[2]);
-    query_cleanup(&q);
+    PgMemPtr<char> out(g_pg.encrypt_password_conn(c->conn.get(), (const char *)q.s[0].get(),
+                                                  (const char *)q.s[1].get(), (const char *)q.s[2].get()));
     if (!out) {
         char emsg[384];
-        capture_conn_error(c, emsg, sizeof emsg);
-        deliver_notices(api, vm, c);
+        capture_conn_error(*c, emsg, sizeof emsg);
+        deliver_notices(api, vm, *c);
         raise_conn_error_captured(api, vm, "password encryption", emsg);
         return PYL_UNDEF;
     }
-    deliver_notices(api, vm, c);
-    return pg_take_buffer(api, vm, out, out, strlen(out), 1);
+    deliver_notices(api, vm, *c);
+    size_t len = strlen(out.get());
+    return pg_take_buffer(api, vm, std::move(out), len);
 }
 
 // 上游不 PQclear 这里得到的 PGresult（泄漏）；本层用完即清
@@ -982,28 +893,23 @@ static pyl_value conn_change_password(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t
     if (!c)
         return PYL_UNDEF;
     QueryCtx q;
-    lpq_result *r;
-    int ok;
     PG_UNUSED(ab, nargs, kw);
     PG_REQUIRE(change_password, 170000, "PQchangePassword");
-    memset(&q, 0, sizeof q);
     q.api = api;
-    pg_guard(api, vm, fill_change_pw_cb, &q, query_cleanup);
+    pg_guard(api, vm, fill_change_pw_cb, &q);
     if (api->pending(vm))
         return PYL_UNDEF;
-    r = g_pg.change_password(c->conn, q.s[0], q.s[1]);
-    query_cleanup(&q);
-    ok = r && g_pg.result_status(r) == LPQ_PGRES_COMMAND_OK;
-    if (r)
-        g_pg.clear(r);
+    PgResPtr r(g_pg.change_password(c->conn.get(), (const char *)q.s[0].get(), (const char *)q.s[1].get()));
+    int ok = r && g_pg.result_status(r.get()) == LPQ_PGRES_COMMAND_OK;
+    r.reset(); // 用完即清
     if (!ok) {
         char emsg[384];
-        capture_conn_error(c, emsg, sizeof emsg);
-        deliver_notices(api, vm, c);
+        capture_conn_error(*c, emsg, sizeof emsg);
+        deliver_notices(api, vm, *c);
         raise_conn_error_captured(api, vm, "change password command", emsg);
         return PYL_UNDEF;
     }
-    deliver_notices(api, vm, c);
+    deliver_notices(api, vm, *c);
     return PYL_NONE;
 }
 
@@ -1015,14 +921,13 @@ static pyl_value conn_make_empty_result(const pyl_ApiV1 *api, pyl_vm *vm, uint32
     int64_t status = pg_req_int(api, vm, 0, "exec_status");
     if (api->pending(vm))
         return PYL_UNDEF;
-    lpq_result *r;
     PG_UNUSED(ab, nargs, kw);
-    r = g_pg.make_empty_result(c->conn, (lpq_exec_status)status);
+    PgResPtr r(g_pg.make_empty_result(c->conn.get(), (lpq_exec_status)status));
     if (!r) {
         pg_raise_builtin(api, vm, "MemoryError", "couldn't allocate empty PGresult");
         return PYL_UNDEF;
     }
-    return pg_result_wrap(api, vm, r);
+    return pg_result_wrap(api, vm, std::move(r));
 }
 
 // ---------------------------------------------------------------- 方法：转义（带连接）
@@ -1033,7 +938,7 @@ static pyl_value conn_make_empty_result(const pyl_ApiV1 *api, pyl_vm *vm, uint32
         if (!c)                                                                                                        \
             return PYL_UNDEF;                                                                                          \
         PG_UNUSED(ab, nargs, kw);                                                                                      \
-        return impl(api, vm, c->conn, pg_arg_or_kw(api, vm, 0, "data"));                                               \
+        return impl(api, vm, c->conn.get(), pg_arg_or_kw(api, vm, 0, "data"));                                         \
     }
 
 CONN_ESCAPE(conn_escape_literal, pg_escape_literal)
@@ -1084,8 +989,8 @@ static int conn_setattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const char
         arg = pg_arg_int(api, vm, v, "nonblocking", 0);
         if (api->pending(vm))
             return -1;
-        if (g_pg.setnonblocking(c->conn, arg ? 1 : 0) < 0) {
-            pg_raise_conn_error(api, vm, c->conn, "setting nonblocking");
+        if (g_pg.setnonblocking(c->conn.get(), arg ? 1 : 0) < 0) {
+            pg_raise_conn_error(api, vm, c->conn.get(), "setting nonblocking");
             return -1;
         }
         return 0;
@@ -1110,7 +1015,7 @@ static pyl_value conn_repr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, int *er
     if (!c || !c->conn) {
         label = "BAD";
     } else {
-        st = (int)g_pg.status(c->conn);
+        st = (int)g_pg.status(c->conn.get());
         if (st >= 0 && st < (int)(sizeof CONN_STATUS_NAMES / sizeof CONN_STATUS_NAMES[0]))
             label = CONN_STATUS_NAMES[st];
         else {
@@ -1126,7 +1031,7 @@ static pyl_value conn_repr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, int *er
 static pyl_value conn_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const char *name, int *err) {
     PgConn *c = (PgConn *)self;
     int live = c && c->conn;
-    lpq_conn *conn = live ? c->conn : NULL;
+    lpq_conn *conn = live ? c->conn.get() : NULL; // 借用：已 finish 时为 NULL（只读事实按 FinishedPGconn 取值）
     size_t nlen = strlen(name); // 长度预过滤：75 项线性 strcmp 先比长度
 #define CONN_METHOD(n, fn)                                                                                             \
     do {                                                                                                               \

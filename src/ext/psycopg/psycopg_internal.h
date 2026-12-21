@@ -14,7 +14,11 @@
 
 #include "host/pylua_ext.h"
 #include "libpq_abi.h"
+#include <memory>
+#include <new>
 #include <string.h>
+
+#include "host/pylua_ext.hpp"
 
 // DB-API 异常类的定义处（stdlib/db/dbapi/__init__.pyl）；抛错一律按 模块.类名 查找
 #define PG_EXC_MODULE "db.dbapi"
@@ -26,6 +30,35 @@ extern LibpqApi g_pg;
 extern int g_pg_ok;        // 1 = 库已加载且全部必需符号就绪
 extern int g_pg_version;   // PQlibVersion()（形如 190001）；未加载为 0
 extern char g_pg_err[512]; // 加载失败原因（含最后尝试的路径与系统错误码）
+
+// ---- libpq 句柄/缓冲的属主（RAII：析构即调对应的 libpq 释放函数）----
+// 所有权只经下列属主流转；非拥有的借用一律是裸指针/引用。数组元素带属主的场合不用 MallocPtr
+// （它只 std::free，不跑元素析构），改用 std::unique_ptr<T[]>
+struct PgConnDel {
+    void operator()(lpq_conn *c) const noexcept { g_pg.finish(c); }
+};
+struct PgResDel {
+    void operator()(lpq_result *r) const noexcept { g_pg.clear(r); }
+};
+struct PgCancelDel {
+    void operator()(lpq_cancel *c) const noexcept { g_pg.free_cancel(c); }
+};
+struct PgCancelConnDel {
+    void operator()(lpq_cancel_conn *c) const noexcept { g_pg.cancel_finish(c); }
+};
+struct PgConninfoDel {
+    void operator()(lpq_conninfo_option *o) const noexcept { g_pg.conninfo_free(o); }
+};
+struct PgFreememDel {
+    void operator()(void *p) const noexcept { g_pg.freemem(p); }
+};
+using PgConnPtr = std::unique_ptr<lpq_conn, PgConnDel>;
+using PgResPtr = std::unique_ptr<lpq_result, PgResDel>;
+using PgCancelPtr = std::unique_ptr<lpq_cancel, PgCancelDel>;
+using PgCancelConnPtr = std::unique_ptr<lpq_cancel_conn, PgCancelConnDel>;
+using PgConninfoPtr = std::unique_ptr<lpq_conninfo_option, PgConninfoDel>;
+// PQfreemem 释放的缓冲（PQescape* 的结果、PQgetCopyData 的缓冲、PGnotify、PQconninfoParse 的错误串）
+template <class T> using PgMemPtr = std::unique_ptr<T, PgFreememDel>;
 
 int pg_api_init(void);
 // 要用库的函数入口：库未就绪 → OperationalError(加载失败原因)
@@ -50,13 +83,10 @@ void pg_need_version(const pyl_ApiV1 *api, pyl_vm *vm, int ver, const char *what
     } while (0)
 
 // ---- 受保护调用（异常时不泄漏资源）----
-// 建 T_PLUGIN 盒：失败先跑 on_fail(self) 再原样重抛
-pyl_value pg_new_object(const pyl_ApiV1 *api, pyl_vm *vm, const pyl_obj_hooks *hooks, void *self,
-                        void (*on_fail)(void *));
-// 在 pcall_native 落点内跑 fn：失败先 cleanup(ud) 再原样重抛（调用点持有堆资源时用）
-void pg_guard(const pyl_ApiV1 *api, pyl_vm *vm, pyl_pcall_native_fn fn, void *ud, void (*cleanup)(void *));
-// C 串副本（malloc）；失败返回 NULL
-char *pg_strdup(const char *s);
+// 在 pcall_native 落点内跑 fn：fn 内的 C++ 异常（OOM、脚本异常）在落点被接住，登记 pending 后返回。
+// 失败出口的资源回收靠调用方持有的属主随作用域析构，不再有 on_fail / cleanup 回调链；
+// 建插件对象统一用 pylua::new_object_protected（host/pylua_ext.hpp）
+void pg_guard(const pyl_ApiV1 *api, pyl_vm *vm, pyl_pcall_native_fn fn, void *ud);
 
 // ---- 实参辅助 ----
 // 位置实参 i（0 起）缺省时取关键字实参 name；都没有 → PYL_UNDEF
@@ -67,13 +97,16 @@ int pg_is_absent(pyl_value v); // PYL_UNDEF 或 None
 const void *pg_buffer_ptr(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, const char *argname, size_t *out_len);
 // 值的类型名（v6 type_name：不分配、不执行用户代码）；只用于报错文案，指针只到下次 api 调用
 const char *pg_type_name(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v);
-// 同上，但拷成 malloc 副本（带结尾 NUL；长度经 out_len 返回，允许内嵌 NUL）
-unsigned char *pg_bytes_dup(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, const char *argname, size_t *out_len);
+// 同上，但拷成 malloc 副本（带结尾 NUL；长度经 out_len 返回，允许内嵌 NUL）；失败 → 空属主（pending 已登记）
+pylua::MallocPtr<unsigned char[]> pg_bytes_dup(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, const char *argname,
+                                               size_t *out_len);
 // 整数实参（bool 亦收）；缺省/None → dflt；其它类型 → TypeError
 int64_t pg_arg_int(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, const char *argname, int64_t dflt);
-// 把缓冲拷成 bytes 再释放（owned 为 NULL = 不释放；libpq_owned 选 PQfreemem 或 free）：
-// new_bytes 的 OOM 异常不会让缓冲泄漏。n 为 0 时指针可为 NULL
-pyl_value pg_take_buffer(const pyl_ApiV1 *api, pyl_vm *vm, void *owned, const void *p, size_t n, int libpq_owned);
+// libpq 分配的缓冲 → bytes：owned 是缓冲属主（PQfreemem 释放），函数返回即释放；new_bytes 非抛出
+// （OOM 只登记 pending），缓冲不会泄漏。n 为 0 时指针可为 NULL
+template <class T> pyl_value pg_take_buffer(const pyl_ApiV1 *api, pyl_vm *vm, PgMemPtr<T> owned, size_t n) {
+    return api->new_bytes(vm, n ? static_cast<const void *>(owned.get()) : "", n);
+}
 // 必填整数实参（位置 i，缺省时取关键字 name）：缺省或非整数 → TypeError
 static inline int64_t pg_req_int(const pyl_ApiV1 *api, pyl_vm *vm, int i, const char *name) {
     pyl_value v = pg_arg_or_kw(api, vm, i, name);
@@ -89,27 +122,27 @@ static inline pyl_value pg_cstr_bytes(const pyl_ApiV1 *api, pyl_vm *vm, const ch
 #define PG_UNUSED(ab, nargs, kw) ((void)(ab), (void)(nargs), (void)(kw))
 
 // ---- 连接参数编组（exec_params / send_query_params / exec_prepared / send_query_prepared 共用）
+// 各成员是属主（默认构造即空）：values[i] 为 NULL = SQL NULL，否则指向 arena 内的副本
 typedef struct PgParams {
-    int n;
-    char **values; // n 个指针（NULL = SQL NULL），指向 arena 内的副本
-    int *lengths;
-    int *formats;
-    lpq_oid *types;
-    void *arena;
+    int n = 0;
+    pylua::MallocPtr<char *[]> values;
+    pylua::MallocPtr<int[]> lengths;
+    pylua::MallocPtr<int[]> formats;
+    pylua::MallocPtr<lpq_oid[]> types;
+    pylua::MallocPtr<char[]> arena;
 } PgParams;
-// 先把 p 清零再填：中途抛错时调用方仍可 pg_params_free 回收已分配部分。
+// 先清空 p（回收上次内容）再填：中途出错时已分配的部分随属主释放。
 // types_v/formats_v 缺省或 None → 全 0（让服务器推断 / 文本格式）；长度与 values 不符 → ValueError
 void pg_params_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value values_v, pyl_value types_v, pyl_value formats_v,
                     PgParams *p);
-void pg_params_free(PgParams *p);
-// 只有类型没有值的场合（prepare / send_prepare）：types → malloc 的 Oid 数组（None 元素 → 0）
-void pg_types_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value types_v, lpq_oid **out, int *out_n);
+// 只有类型没有值的场合（prepare / send_prepare）：types → 清零的 Oid 数组属主（None 元素 → 0）
+void pg_types_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value types_v, pylua::MallocPtr<lpq_oid[]> &out, int &out_n);
 
 // ---- conninfo / 转义（psycopg_core.cpp）----
 // PQconninfoOption 数组 → [(keyword, envvar, compiled, val, label, dispchar, disp_size), ...]
-// （bytes / None）。数组随后 PQconninfoFree。opts 为 NULL 时用 errmsg（PQconninfoParse 的
-// 错误串，归 libpq）抛 OperationalError；errmsg 为 NULL 抛 MemoryError
-pyl_value pg_conninfo_list(const pyl_ApiV1 *api, pyl_vm *vm, lpq_conninfo_option *opts, char *errmsg);
+// （bytes / None）。opts 是数组属主（函数内接管，返回时已 PQconninfoFree）。opts 为空时用
+// errmsg（PQconninfoParse 的错误串，属主）抛 OperationalError；errmsg 为空抛 MemoryError
+pyl_value pg_conninfo_list(const pyl_ApiV1 *api, pyl_vm *vm, PgConninfoPtr opts, PgMemPtr<char> errmsg);
 // 任意缓冲类实参（bytes / bytearray / memoryview / str）。escape_literal / escape_identifier
 // 必须带连接（conn 为 NULL → OperationalError）；escape_string / escape_bytea / unescape_bytea
 // 的 conn 可为 NULL（无连接的转义：PQescapeString / PQescapeBytea）
@@ -127,58 +160,61 @@ extern const char PG_DIAG_CODES[PG_NDIAG];
 #define PG_NOTICE_MAX 64
 
 // 一条 libpq 通知/警告（notice_handler 的实参快照）。PQsetNoticeReceiver 回调里只做拷贝入队；
-// VM 调用在 libpq 调用返回后进行。回调传入的 PGresult 只在回调期间有效，故必须拷贝
-typedef struct PgNotice {
-    char *message;          // PQresultErrorMessage 的副本
-    char *fields[PG_NDIAG]; // NULL = 无此字段
-    int status;
-    struct PgNotice *next;
-} PgNotice;
+// VM 调用在 libpq 调用返回后进行。回调传入的 PGresult 只在回调期间有效，故必须拷贝。
+// message / fields[i] 是副本属主（空 = 无）；next 是队列的侵入式链接：被指节点归前一节点的属主链所有
+struct PgNotice {
+    pylua::MallocPtr<char> message;          // PQresultErrorMessage 的副本
+    pylua::MallocPtr<char> fields[PG_NDIAG]; // 空 = 无此字段
+    int status = 0;
+    std::unique_ptr<PgNotice> next;
+    ~PgNotice(); // 待类型完整后才能定义（next 的删除器要析构 PgNotice）
+};
+using PgNoticeOwner = std::unique_ptr<PgNotice>;
 
-typedef struct PgConn {
-    lpq_conn *conn; // NULL = 已 finish
+struct PgConn {
+    PgConnPtr conn; // 空 = 已 finish
     // 脚本回调（notice_handler / notify_handler）：由 mark 钩子枚举、写入后调 barrier
-    pyl_value notice_handler;
-    pyl_value notify_handler;
-    const pyl_ApiV1 *api; // 持久句柄释放用
-    pyl_vm *vm;
-    PgNotice *notice_head, *notice_tail; // 待投递的通知队列（FIFO）
-    int notice_count;
-} PgConn;
+    pyl_value notice_handler = PYL_NONE;
+    pyl_value notify_handler = PYL_NONE;
+    const pyl_ApiV1 *api = nullptr; // 持久句柄释放用
+    pyl_vm *vm = nullptr;
+    PgNoticeOwner notice_head;       // 待投递的通知队列（FIFO，经 next 链接）
+    PgNotice *notice_tail = nullptr; // 借用：队列末节点（空 = 队列空）
+    int notice_count = 0;
+};
 
 // PGresult 盒有两种形态，二选一：
-//   普通结果：res 非空、notice == NULL。clear() 后 res == NULL（再访问 → ProgrammingError）
-//   通知快照：notice 非空、res == NULL。由连接的通知队列脱钩而来，归本对象所有；上游同样把
+//   普通结果：res 非空、notice 为空。clear() 后 res 为空（再访问 → ProgrammingError）
+//   通知快照：notice 非空、res 为空。由连接的通知队列脱钩而来，归本对象所有；上游同样把
 //             通知以 PGresult 交给 notice_handler，但那份实参回调返回即失效，这份可长期持有
-typedef struct PgRes {
-    lpq_result *res;
-    PgNotice *notice;
-} PgRes;
+struct PgRes {
+    PgResPtr res;
+    PgNoticeOwner notice;
+};
 
-typedef struct PgCancel {
-    lpq_cancel *cancel; // NULL = 已 free
-} PgCancel;
+struct PgCancel {
+    PgCancelPtr cancel; // 空 = 已 free
+};
 
-typedef struct PgCancelConn {
-    lpq_cancel_conn *cc; // NULL = 已 finish
-} PgCancelConn;
+struct PgCancelConn {
+    PgCancelConnPtr cc; // 空 = 已 finish
+};
 
 // ---- psycopg_result.cpp ----
 extern const pyl_obj_hooks PG_RES_HOOKS;
-// 接管 res（NULL → 返回 None）：建普通 PGresult 盒；建盒 OOM 时 PQclear(res)
-pyl_value pg_result_wrap(const pyl_ApiV1 *api, pyl_vm *vm, lpq_result *res);
-// 把一条已脱钩的通知记录包成 PGresult 盒（交给 notice_handler）；建盒 OOM 时释放记录
-pyl_value pg_notice_wrap(const pyl_ApiV1 *api, pyl_vm *vm, PgNotice *n);
-// 释放一条通知记录及其字段（兼容 void*：兼作 on_fail；容忍 NULL）
-void pg_notice_free(void *n);
+// 接管 res（空 → 返回 None）：建普通 PGresult 盒。res 是属主：建盒失败（OOM）时由属主 PQclear
+pyl_value pg_result_wrap(const pyl_ApiV1 *api, pyl_vm *vm, PgResPtr res);
+// 把一条已脱钩的通知记录包成 PGresult 盒（交给 notice_handler）；n 是属主：建盒失败时记录随之释放
+pyl_value pg_notice_wrap(const pyl_ApiV1 *api, pyl_vm *vm, PgNoticeOwner n);
 
 // ---- psycopg_conn.cpp ----
 extern const pyl_obj_hooks PG_CONN_HOOKS;
-// 接管 conn（NULL → MemoryError）：建 PGconn 盒并挂通知接收器；建盒 OOM 时 PQfinish(conn)
-pyl_value pg_conn_wrap(const pyl_ApiV1 *api, pyl_vm *vm, lpq_conn *conn);
+// 接管 conn：建 PGconn 盒并挂通知接收器。conn 是属主（空 → MemoryError）：建盒失败时由属主 PQfinish
+pyl_value pg_conn_wrap(const pyl_ApiV1 *api, pyl_vm *vm, PgConnPtr conn);
 
 // ---- psycopg_cancel.cpp ----
 extern const pyl_obj_hooks PG_CANCEL_HOOKS;
 extern const pyl_obj_hooks PG_CANCEL_CONN_HOOKS;
-pyl_value pg_cancel_wrap(const pyl_ApiV1 *api, pyl_vm *vm, lpq_cancel *cancel);
-pyl_value pg_cancel_conn_wrap(const pyl_ApiV1 *api, pyl_vm *vm, lpq_cancel_conn *cc);
+// 接管取消句柄（属主；空 → MemoryError）：建盒失败时由属主释放
+pyl_value pg_cancel_wrap(const pyl_ApiV1 *api, pyl_vm *vm, PgCancelPtr cancel);
+pyl_value pg_cancel_conn_wrap(const pyl_ApiV1 *api, pyl_vm *vm, PgCancelConnPtr cc);

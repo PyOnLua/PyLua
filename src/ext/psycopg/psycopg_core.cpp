@@ -14,6 +14,7 @@
 
 #include "psycopg_internal.h"
 
+#include <mutex>
 #include <stdarg.h>
 #include <stdint.h> // SIZE_MAX
 #include <stdio.h>
@@ -34,7 +35,7 @@ LibpqApi g_pg;
 int g_pg_ok;
 int g_pg_version;
 char g_pg_err[512];
-static lib_t g_lib;
+static lib_t g_lib; // 进程常驻：不卸载（g_pg 的函数指针指向库内）
 
 const char PG_DIAG_CODES[PG_NDIAG] = {LPQ_PG_DIAG_SEVERITY,           LPQ_PG_DIAG_SEVERITY_NONLOCALIZED,
                                       LPQ_PG_DIAG_SQLSTATE,           LPQ_PG_DIAG_MESSAGE_PRIMARY,
@@ -46,16 +47,7 @@ const char PG_DIAG_CODES[PG_NDIAG] = {LPQ_PG_DIAG_SEVERITY,           LPQ_PG_DIA
                                       LPQ_PG_DIAG_CONSTRAINT_NAME,    LPQ_PG_DIAG_SOURCE_FILE,
                                       LPQ_PG_DIAG_SOURCE_LINE,        LPQ_PG_DIAG_SOURCE_FUNCTION};
 
-#ifdef _WIN32
-static SRWLOCK g_lock = SRWLOCK_INIT;
-#define LK() AcquireSRWLockExclusive(&g_lock)
-#define UL() ReleaseSRWLockExclusive(&g_lock)
-#else
-#include <pthread.h>
-static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-#define LK() pthread_mutex_lock(&g_lock)
-#define UL() pthread_mutex_unlock(&g_lock)
-#endif
+static std::mutex g_lock; // 串行化并发首次加载
 
 // ---------------------------------------------------------------- 加载器
 
@@ -151,13 +143,11 @@ int pg_api_init(void) {
     static int g_pg_failed; // 符号缺失属永久失败：缓存避免并发重试反复加载/覆盖句柄
     const char *missing = NULL;
     size_t i;
-    LK();
+    std::lock_guard<std::mutex> lock(g_lock); // 各出口自动解锁
     if (g_pg_ok) {
-        UL();
         return 1;
     }
     if (g_pg_failed) {
-        UL();
         return 0;
     }
     for (i = 0; i < sizeof names / sizeof names[0]; i++) {
@@ -173,7 +163,6 @@ int pg_api_init(void) {
         const char *de = dlerror();
         snprintf(g_pg_err, sizeof g_pg_err, "libpq library not found%s%s", de ? ": " : "", de ? de : "");
 #endif
-        UL();
         return 0;
     }
     SYM(connectdb, "PQconnectdb");
@@ -294,12 +283,10 @@ int pg_api_init(void) {
     if (missing) {
         snprintf(g_pg_err, sizeof g_pg_err, "libpq symbol missing: %s", missing);
         g_pg_failed = 1;
-        UL();
         return 0;
     }
     g_pg_version = g_pg.lib_version();
     g_pg_ok = 1;
-    UL();
     return 1;
 }
 
@@ -391,54 +378,10 @@ void pg_need_version(const pyl_ApiV1 *api, pyl_vm *vm, int ver, const char *what
 
 // ---------------------------------------------------------------- 受保护调用
 
-char *pg_strdup(const char *s) {
-    size_t n;
-    char *out;
-    if (!s)
-        return NULL;
-    n = strlen(s);
-    out = (char *)malloc(n + 1);
-    if (out)
-        memcpy(out, s, n + 1);
-    return out;
-}
-
-typedef struct {
-    const pyl_ApiV1 *api;
-    const pyl_obj_hooks *hooks;
-    void *self;
-    pyl_value box;
-} NewObjCtx;
-
-static int new_obj_cb(pyl_vm *vm, void *ud) {
-    NewObjCtx *x = (NewObjCtx *)ud;
-    x->box = x->api->new_object(vm, x->hooks, x->self);
-    return 0;
-}
-
-pyl_value pg_new_object(const pyl_ApiV1 *api, pyl_vm *vm, const pyl_obj_hooks *hooks, void *self,
-                        void (*on_fail)(void *)) {
-    NewObjCtx x;
-    pyl_value e = PYL_NONE;
-    x.api = api;
-    x.hooks = hooks;
-    x.self = self;
-    x.box = PYL_NONE;
-    if (api->pcall_native(vm, new_obj_cb, &x, &e)) {
-        if (on_fail)
-            on_fail(self);
-        api->raise_value(vm, e);
-        return PYL_UNDEF;
-    }
-    return x.box;
-}
-
-void pg_guard(const pyl_ApiV1 *api, pyl_vm *vm, pyl_pcall_native_fn fn, void *ud, void (*cleanup)(void *)) {
+void pg_guard(const pyl_ApiV1 *api, pyl_vm *vm, pyl_pcall_native_fn fn, void *ud) {
     pyl_value e = PYL_NONE;
     if (api->pcall_native(vm, fn, ud, &e)) {
-        if (cleanup)
-            cleanup(ud);
-        api->raise_value(vm, e);
+        api->raise_value(vm, e); // v9：只登记 pending（已有 pending 时不覆盖 OOM 异常）
         return;
     }
 }
@@ -505,22 +448,23 @@ int64_t pg_arg_int(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, const char *ar
     return x;
 }
 
-unsigned char *pg_bytes_dup(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, const char *argname, size_t *out_len) {
+pylua::MallocPtr<unsigned char[]> pg_bytes_dup(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, const char *argname,
+                                               size_t *out_len) {
     size_t n = 0;
     const void *p = pg_buffer_ptr(api, vm, v, argname, &n);
     if (api->pending(vm))
-        return NULL;
+        return nullptr;
     if (n && memchr(p, 0, n)) { // libpq C 串契约：内嵌 NUL 会静默截断（L11）
         pg_raise_builtin(api, vm, "ValueError", "embedded null character");
-        return NULL;
+        return nullptr;
     }
-    unsigned char *out = (unsigned char *)malloc(n + 1);
+    pylua::MallocPtr<unsigned char[]> out(static_cast<unsigned char *>(malloc(n + 1)));
     if (!out) {
         pg_raise_builtin(api, vm, "MemoryError", "out of memory");
-        return NULL;
+        return nullptr;
     }
     if (n)
-        memcpy(out, p, n);
+        memcpy(out.get(), p, n);
     out[n] = 0;
     if (out_len)
         *out_len = n;
@@ -580,7 +524,7 @@ void pg_params_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value values_v, pyl_va
                     PgParams *p) {
     int64_t n = 0, i;
     int err = 0, t;
-    memset(p, 0, sizeof *p);
+    *p = PgParams{}; // 先清空（回收上次内容）：中途出错时已分配的部分随属主释放
     // param_values 缺省或 None → 无参数（同上游 if param_values）
     if (!pg_is_absent(values_v)) {
         t = api->type(vm, values_v);
@@ -596,10 +540,10 @@ void pg_params_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value values_v, pyl_va
         }
     }
     p->n = (int)n;
-    p->values = (char **)calloc((size_t)n + 1, sizeof(char *));
-    p->lengths = (int *)calloc((size_t)n + 1, sizeof(int));
-    p->formats = (int *)calloc((size_t)n + 1, sizeof(int));
-    p->types = (lpq_oid *)calloc((size_t)n + 1, sizeof(lpq_oid));
+    p->values.reset((char **)calloc((size_t)n + 1, sizeof(char *)));
+    p->lengths.reset((int *)calloc((size_t)n + 1, sizeof(int)));
+    p->formats.reset((int *)calloc((size_t)n + 1, sizeof(int)));
+    p->types.reset((lpq_oid *)calloc((size_t)n + 1, sizeof(lpq_oid)));
     if (!p->values || !p->lengths || !p->formats || !p->types) {
         pg_raise_builtin(api, vm, "MemoryError", "out of memory");
         return;
@@ -608,7 +552,7 @@ void pg_params_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value values_v, pyl_va
     // 调用即失效，所以拷完立刻取下一个）。values[i] 暂存"偏移+1"，扫完再换成指针。
     {
         size_t cap = 0, used = 0;
-        char *arena = NULL;
+        pylua::MallocPtr<char[]> arena; // 参数副本区：填完整体移交 p->arena，中途出错随作用域释放
         for (i = 0; i < n; i++) {
             pyl_value v;
             const void *src;
@@ -638,7 +582,6 @@ void pg_params_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value values_v, pyl_va
             }
             if (used + need > cap) {
                 size_t ncap = cap ? cap : 256;
-                char *np;
                 while (ncap < used + need) {
                     if (ncap > SIZE_MAX / 2) {
                         ncap = used + need;
@@ -646,26 +589,24 @@ void pg_params_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value values_v, pyl_va
                     }
                     ncap *= 2;
                 }
-                np = (char *)realloc(arena, ncap);
-                if (!np) {
+                if (!pylua::realloc_owned(arena, ncap)) {
                     pg_raise_builtin(api, vm, "MemoryError", "out of memory");
                     return;
                 }
-                arena = np;
                 cap = ncap;
-                p->arena = arena; // 出错路径由 pg_params_free 释放（guard cleanup）
             }
             if (ln)
-                memcpy(arena + used, src, ln);
+                memcpy(arena.get() + used, src, ln);
             arena[used + ln] = 0;
             p->values[i] = (char *)(uintptr_t)(used + 1);
             p->lengths[i] = (int)ln;
             used += need;
         }
-        p->arena = arena;
+        char *base = arena.get();
+        p->arena = std::move(arena);
         for (i = 0; i < n; i++)
             if (p->values[i])
-                p->values[i] = arena + ((uintptr_t)p->values[i] - 1);
+                p->values[i] = base + ((uintptr_t)p->values[i] - 1);
     }
     if (!pg_is_absent(types_v)) {
         int64_t tn;
@@ -714,20 +655,11 @@ void pg_params_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value values_v, pyl_va
     }
 }
 
-void pg_params_free(PgParams *p) {
-    free(p->arena);
-    free(p->values);
-    free(p->lengths);
-    free(p->formats);
-    free(p->types);
-    memset(p, 0, sizeof *p);
-}
-
-void pg_types_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value types_v, lpq_oid **out, int *out_n) {
+void pg_types_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value types_v, pylua::MallocPtr<lpq_oid[]> &out, int &out_n) {
     int64_t n, i;
     int err = 0, t;
-    *out = NULL;
-    *out_n = 0;
+    out.reset();
+    out_n = 0;
     if (pg_is_absent(types_v))
         return;
     t = api->type(vm, types_v);
@@ -743,16 +675,16 @@ void pg_types_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value types_v, lpq_oid 
     }
     if (n == 0)
         return;
-    *out = (lpq_oid *)calloc((size_t)n, sizeof(lpq_oid));
-    if (!*out) {
+    out.reset((lpq_oid *)calloc((size_t)n, sizeof(lpq_oid)));
+    if (!out) {
         pg_raise_builtin(api, vm, "MemoryError", "out of memory");
         return;
     }
-    *out_n = (int)n;
+    out_n = (int)n;
     for (i = 0; i < n; i++) {
         if ((i & 1023) == 0)
-            api->gc_poll(vm); // types_v 在实参区有根；*out 为 malloc 区
-        oid_at(api, vm, types_v, i, "param_types", &(*out)[i]);
+            api->gc_poll(vm); // types_v 在实参区有根；out 为 malloc 区
+        oid_at(api, vm, types_v, i, "param_types", &out[i]);
         if (api->pending(vm))
             return;
     }
@@ -760,61 +692,18 @@ void pg_types_fill(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value types_v, lpq_oid 
 
 // ---------------------------------------------------------------- 缓冲 → bytes
 
-typedef struct {
-    const pyl_ApiV1 *api;
-    const void *p;
-    size_t n;
-    void *owned;     // 待释放的缓冲（NULL = 无）
-    int libpq_owned; // 1 = PQfreemem；0 = free
-    pyl_value out;
-} BufCtx;
-
-static void buf_cleanup(void *ud) {
-    BufCtx *x = (BufCtx *)ud;
-    if (x->owned) {
-        if (x->libpq_owned)
-            g_pg.freemem(x->owned);
-        else
-            free(x->owned);
-        x->owned = NULL;
-    }
-}
-
-static int buf_copy_cb(pyl_vm *vm, void *ud) {
-    BufCtx *x = (BufCtx *)ud;
-    static const char empty[1] = {0};
-    x->out = x->api->new_bytes(vm, x->n ? x->p : (const void *)empty, x->n);
-    return 0;
-}
-
-// 把缓冲拷成 bytes 再释放：new_bytes 的 OOM 异常不会让缓冲泄漏
-pyl_value pg_take_buffer(const pyl_ApiV1 *api, pyl_vm *vm, void *owned, const void *p, size_t n, int libpq_owned) {
-    BufCtx x;
-    x.api = api;
-    x.p = p;
-    x.n = n;
-    x.owned = owned;
-    x.libpq_owned = libpq_owned;
-    x.out = PYL_NONE;
-    pg_guard(api, vm, buf_copy_cb, &x, buf_cleanup);
-    if (api->pending(vm))
-        return PYL_UNDEF;
-    buf_cleanup(&x);
-    return x.out;
-}
-
 // ---------------------------------------------------------------- conninfo
 
 typedef struct {
     const pyl_ApiV1 *api;
-    lpq_conninfo_option *opts;
+    const lpq_conninfo_option *opts; // 借用：属主在调用方
     pyl_value out;
 } ConninfoCtx;
 
 static int conninfo_build_cb(pyl_vm *vm, void *ud) {
     ConninfoCtx *x = (ConninfoCtx *)ud;
     const pyl_ApiV1 *api = x->api;
-    lpq_conninfo_option *o;
+    const lpq_conninfo_option *o;
     x->out = api->new_list(vm);
     for (o = x->opts; o->keyword; o++) {
         pyl_value items[7];
@@ -830,42 +719,28 @@ static int conninfo_build_cb(pyl_vm *vm, void *ud) {
     return 0;
 }
 
-static void conninfo_cleanup(void *ud) {
-    ConninfoCtx *x = (ConninfoCtx *)ud;
-    if (x->opts) {
-        g_pg.conninfo_free(x->opts);
-        x->opts = NULL;
-    }
-}
-
-pyl_value pg_conninfo_list(const pyl_ApiV1 *api, pyl_vm *vm, lpq_conninfo_option *opts, char *errmsg) {
-    ConninfoCtx x;
-    x.api = api;
-    x.opts = opts;
-    x.out = PYL_NONE;
+pyl_value pg_conninfo_list(const pyl_ApiV1 *api, pyl_vm *vm, PgConninfoPtr opts, PgMemPtr<char> errmsg) {
     if (!opts) {
         char msg[320];
         size_t n = 0;
         if (errmsg) {
-            n = strlen(errmsg);
+            n = strlen(errmsg.get());
             if (n >= sizeof msg)
                 n = sizeof msg - 1;
-            memcpy(msg, errmsg, n);
+            memcpy(msg, errmsg.get(), n);
             msg[n] = 0;
-            g_pg.freemem(errmsg);
         }
         if (n) {
             pg_raise_db(api, vm, "OperationalError", "%s", msg);
             return PYL_UNDEF;
-        } else {
-            pg_raise_builtin(api, vm, "MemoryError", "out of memory");
-            return PYL_UNDEF;
         }
+        pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+        return PYL_UNDEF;
     }
-    pg_guard(api, vm, conninfo_build_cb, &x, conninfo_cleanup);
+    ConninfoCtx x{api, opts.get(), PYL_NONE};
+    pg_guard(api, vm, conninfo_build_cb, &x); // opts 在函数出口 PQconninfoFree
     if (api->pending(vm))
         return PYL_UNDEF;
-    conninfo_cleanup(&x);
     return x.out;
 }
 
@@ -876,7 +751,6 @@ pyl_value pg_conninfo_list(const pyl_ApiV1 *api, pyl_vm *vm, lpq_conninfo_option
 static pyl_value escape_with_conn(const pyl_ApiV1 *api, pyl_vm *vm, lpq_conn *conn, pyl_value data,
                                   char *(*fn)(lpq_conn *, const char *, size_t), const char *what) {
     const void *from;
-    char *r;
     size_t n;
     pg_ensure_lib(api, vm);
     if (api->pending(vm))
@@ -889,12 +763,13 @@ static pyl_value escape_with_conn(const pyl_ApiV1 *api, pyl_vm *vm, lpq_conn *co
     from = pg_buffer_ptr(api, vm, data, "data", &n);
     if (api->pending(vm))
         return PYL_UNDEF;
-    r = fn(conn, (const char *)(from ? from : ""), n);
+    PgMemPtr<char> r(fn(conn, (const char *)(from ? from : ""), n)); // libpq 分配：PQfreemem 释放
     if (!r) {
         pg_raise_db(api, vm, "OperationalError", "%s failed", what);
         return PYL_UNDEF;
     }
-    return pg_take_buffer(api, vm, r, r, strlen(r), 1);
+    size_t len = strlen(r.get());
+    return pg_take_buffer(api, vm, std::move(r), len);
 }
 
 pyl_value pg_escape_literal(const pyl_ApiV1 *api, pyl_vm *vm, lpq_conn *conn, pyl_value data) {
@@ -907,7 +782,6 @@ pyl_value pg_escape_identifier(const pyl_ApiV1 *api, pyl_vm *vm, lpq_conn *conn,
 
 pyl_value pg_escape_string(const pyl_ApiV1 *api, pyl_vm *vm, lpq_conn *conn, pyl_value data) {
     const void *from;
-    char *to;
     size_t n, out_n;
     int err = 0;
     pg_ensure_lib(api, vm);
@@ -920,26 +794,24 @@ pyl_value pg_escape_string(const pyl_ApiV1 *api, pyl_vm *vm, lpq_conn *conn, pyl
         pg_raise_builtin(api, vm, "ValueError", "data too large to escape");
         return PYL_UNDEF;
     }
-    to = (char *)malloc(2 * n + 1); // 每个字节最坏转义成两字节
+    pylua::MallocPtr<char> to(static_cast<char *>(malloc(2 * n + 1))); // 每个字节最坏转义成两字节
     if (!to) {
         pg_raise_builtin(api, vm, "MemoryError", "out of memory");
         return PYL_UNDEF;
     }
     if (conn)
-        out_n = g_pg.escape_string_conn(conn, to, (const char *)(from ? from : ""), n, &err);
+        out_n = g_pg.escape_string_conn(conn, to.get(), (const char *)(from ? from : ""), n, &err);
     else
-        out_n = g_pg.escape_string(to, (const char *)(from ? from : ""), n);
+        out_n = g_pg.escape_string(to.get(), (const char *)(from ? from : ""), n);
     if (err) {
-        free(to);
         pg_raise_db(api, vm, "OperationalError", "PQescapeStringConn failed");
         return PYL_UNDEF;
     }
-    return pg_take_buffer(api, vm, to, to, out_n, 0);
+    return api->new_bytes(vm, to.get(), out_n); // new_bytes 非抛出：to 在作用域出口释放
 }
 
 pyl_value pg_escape_bytea(const pyl_ApiV1 *api, pyl_vm *vm, lpq_conn *conn, pyl_value data) {
     const void *from;
-    unsigned char *r;
     size_t n, to_len = 0;
     pg_ensure_lib(api, vm);
     if (api->pending(vm))
@@ -947,34 +819,31 @@ pyl_value pg_escape_bytea(const pyl_ApiV1 *api, pyl_vm *vm, lpq_conn *conn, pyl_
     from = pg_buffer_ptr(api, vm, data, "data", &n);
     if (api->pending(vm))
         return PYL_UNDEF;
-    r = conn ? g_pg.escape_bytea_conn(conn, (const unsigned char *)(from ? from : ""), n, &to_len)
-             : g_pg.escape_bytea((const unsigned char *)(from ? from : ""), n, &to_len);
+    PgMemPtr<unsigned char> r(conn ? g_pg.escape_bytea_conn(conn, (const unsigned char *)(from ? from : ""), n, &to_len)
+                                   : g_pg.escape_bytea((const unsigned char *)(from ? from : ""), n, &to_len));
     if (!r) {
         pg_raise_builtin(api, vm, "MemoryError", "PQescapeBytea failed");
         return PYL_UNDEF;
     }
     // PQescapeBytea* 的 to_length 含结尾 NUL（上游同此取 len - 1）
-    return pg_take_buffer(api, vm, r, r, to_len ? to_len - 1 : 0, 1);
+    return pg_take_buffer(api, vm, std::move(r), to_len ? to_len - 1 : 0);
 }
 
 pyl_value pg_unescape_bytea(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value data) {
-    unsigned char *from;
-    unsigned char *r;
     size_t n, out_len = 0;
     pg_ensure_lib(api, vm);
     if (api->pending(vm))
         return PYL_UNDEF;
     // PQunescapeBytea 只收 C 串（无长度参数）：bytes 不带结尾 NUL，必须拷一份
-    from = pg_bytes_dup(api, vm, data, "data", &n);
+    pylua::MallocPtr<unsigned char[]> from = pg_bytes_dup(api, vm, data, "data", &n);
     if (api->pending(vm))
         return PYL_UNDEF;
-    r = g_pg.unescape_bytea(from, &out_len);
-    free(from);
+    PgMemPtr<unsigned char> r(g_pg.unescape_bytea(from.get(), &out_len));
     if (!r) {
         pg_raise_builtin(api, vm, "MemoryError", "PQunescapeBytea failed");
         return PYL_UNDEF;
     }
-    return pg_take_buffer(api, vm, r, r, out_len, 1);
+    return pg_take_buffer(api, vm, std::move(r), out_len);
 }
 
 // ---------------------------------------------------------------- 模块函数
@@ -1000,51 +869,39 @@ static pyl_value f_load_error(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
 // connect(conninfo) / connect_start(conninfo)：conninfo 为 bytes/str。连接失败不在此抛：
 // 返回 BAD 状态的连接，由上层读 error_message（与上游 pq.PGconn.connect 一致）
 static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    char *ci;
-    lpq_conn *conn;
     PG_UNUSED(ab, nargs, kw);
     (void)user;
     pg_ensure_lib(api, vm);
     if (api->pending(vm))
         return PYL_UNDEF;
-    ci = (char *)pg_bytes_dup(api, vm, pg_arg_or_kw(api, vm, 0, "conninfo"), "conninfo", NULL);
+    pylua::MallocPtr<unsigned char[]> ci = pg_bytes_dup(api, vm, pg_arg_or_kw(api, vm, 0, "conninfo"), "conninfo", NULL);
     if (api->pending(vm))
         return PYL_UNDEF;
-    conn = g_pg.connectdb(ci);
-    free(ci);
-    return pg_conn_wrap(api, vm, conn);
+    return pg_conn_wrap(api, vm, PgConnPtr(g_pg.connectdb((const char *)ci.get())));
 }
 
 static pyl_value f_connect_start(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    char *ci;
-    lpq_conn *conn;
     PG_UNUSED(ab, nargs, kw);
     (void)user;
     pg_ensure_lib(api, vm);
     if (api->pending(vm))
         return PYL_UNDEF;
-    ci = (char *)pg_bytes_dup(api, vm, pg_arg_or_kw(api, vm, 0, "conninfo"), "conninfo", NULL);
+    pylua::MallocPtr<unsigned char[]> ci = pg_bytes_dup(api, vm, pg_arg_or_kw(api, vm, 0, "conninfo"), "conninfo", NULL);
     if (api->pending(vm))
         return PYL_UNDEF;
-    conn = g_pg.connect_start(ci);
-    free(ci);
-    return pg_conn_wrap(api, vm, conn);
+    return pg_conn_wrap(api, vm, PgConnPtr(g_pg.connect_start((const char *)ci.get())));
 }
 
 static pyl_value f_ping(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    char *ci;
-    lpq_ping r;
     PG_UNUSED(ab, nargs, kw);
     (void)user;
     pg_ensure_lib(api, vm);
     if (api->pending(vm))
         return PYL_UNDEF;
-    ci = (char *)pg_bytes_dup(api, vm, pg_arg_or_kw(api, vm, 0, "conninfo"), "conninfo", NULL);
+    pylua::MallocPtr<unsigned char[]> ci = pg_bytes_dup(api, vm, pg_arg_or_kw(api, vm, 0, "conninfo"), "conninfo", NULL);
     if (api->pending(vm))
         return PYL_UNDEF;
-    r = g_pg.ping(ci);
-    free(ci);
-    return api->new_int(vm, (int64_t)r);
+    return api->new_int(vm, (int64_t)g_pg.ping((const char *)ci.get()));
 }
 
 static pyl_value f_conninfo_get_defaults(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw,
@@ -1054,23 +911,21 @@ static pyl_value f_conninfo_get_defaults(const pyl_ApiV1 *api, pyl_vm *vm, uint3
     pg_ensure_lib(api, vm);
     if (api->pending(vm))
         return PYL_UNDEF;
-    return pg_conninfo_list(api, vm, g_pg.conndefaults(), NULL);
+    return pg_conninfo_list(api, vm, PgConninfoPtr(g_pg.conndefaults()), nullptr);
 }
 
 static pyl_value f_conninfo_parse(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    char *ci, *errmsg = NULL;
-    lpq_conninfo_option *opts;
+    char *errmsg = NULL; // libpq 出参（PQfreemem 释放）：调用后立即交给属主
     PG_UNUSED(ab, nargs, kw);
     (void)user;
     pg_ensure_lib(api, vm);
     if (api->pending(vm))
         return PYL_UNDEF;
-    ci = (char *)pg_bytes_dup(api, vm, pg_arg_or_kw(api, vm, 0, "conninfo"), "conninfo", NULL);
+    pylua::MallocPtr<unsigned char[]> ci = pg_bytes_dup(api, vm, pg_arg_or_kw(api, vm, 0, "conninfo"), "conninfo", NULL);
     if (api->pending(vm))
         return PYL_UNDEF;
-    opts = g_pg.conninfo_parse(ci, &errmsg);
-    free(ci);
-    return pg_conninfo_list(api, vm, opts, errmsg);
+    lpq_conninfo_option *opts = g_pg.conninfo_parse((const char *)ci.get(), &errmsg);
+    return pg_conninfo_list(api, vm, PgConninfoPtr(opts), PgMemPtr<char>(errmsg));
 }
 
 // 无连接形态（上游 Escaping(conn=None)）：escape_literal / escape_identifier 抛"未提供连接"，
@@ -1095,16 +950,20 @@ static pyl_value f_unescape_bytea(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab,
 
 extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }
 
-// 导出插件类型：宿主按 hooks 指针懒建并缓存 Type。这里用一个 self == NULL 的探针对象取
-// __class__（探针随即成为垃圾——各 free/mark 钩子须容忍 self == NULL）。脚本层据此在类型上
-// 挂 classmethod（PGconn.connect 等）。
-static pyl_value type_of(const pyl_ApiV1 *api, pyl_vm *vm, const pyl_obj_hooks *hooks) {
+// 导出插件类型：宿主按 hooks 指针懒建并缓存 Type。这里建一个默认状态的同类型探针对象取
+// __class__（探针随即成为垃圾，由 free 钩子回收）。脚本层据此在类型上挂 classmethod
+// （PGconn.connect 等）。
+template <class T> static pyl_value type_of(const pyl_ApiV1 *api, pyl_vm *vm, const pyl_obj_hooks *hooks) {
     int err = 0;
-    pyl_value probe = pg_new_object(api, vm, hooks, NULL, NULL);
-    pyl_value t;
-    if (api->pending(vm) || probe == PYL_UNDEF)
+    std::unique_ptr<T> probe_owner(new (std::nothrow) T());
+    pyl_value probe = PYL_NONE;
+    if (!probe_owner) {
+        pg_raise_builtin(api, vm, "MemoryError", "out of memory");
         return PYL_UNDEF;
-    t = api->getattr(vm, probe, "__class__", &err);
+    }
+    if (pylua::new_object_protected(api, vm, hooks, probe_owner, &probe))
+        return PYL_UNDEF;
+    pyl_value t = api->getattr(vm, probe, "__class__", &err);
     if (api->pending(vm))
         return PYL_UNDEF;
     return err ? PYL_NONE : t;
@@ -1133,9 +992,11 @@ extern "C" pyl_value pyl_module__psycopg(const pyl_ApiV1 *api, pyl_vm *vm, uint3
     {
         const pyl_obj_hooks *hs[4] = {&PG_CONN_HOOKS, &PG_RES_HOOKS, &PG_CANCEL_HOOKS, &PG_CANCEL_CONN_HOOKS};
         const char *names[4] = {"PGconn", "PGresult", "PGcancel", "PGcancelConn"};
+        pyl_value (*const probes[4])(const pyl_ApiV1 *, pyl_vm *, const pyl_obj_hooks *) = {
+            type_of<PgConn>, type_of<PgRes>, type_of<PgCancel>, type_of<PgCancelConn>};
         int i;
         for (i = 0; i < 4; i++) {
-            pyl_value tv = type_of(api, vm, hs[i]);
+            pyl_value tv = probes[i](api, vm, hs[i]);
             if (api->pending(vm) || tv == PYL_UNDEF)
                 return PYL_UNDEF;
             api->module_set(vm, m, names[i], tv);

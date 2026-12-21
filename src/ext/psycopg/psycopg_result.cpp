@@ -25,53 +25,40 @@ static const char *const EXEC_STATUS_NAMES[] = {
 
 // ---------------------------------------------------------------- 通知记录
 
-void pg_notice_free(void *p) {
-    PgNotice *n = (PgNotice *)p;
-    int i;
-    if (!n)
-        return;
-    free(n->message);
-    for (i = 0; i < PG_NDIAG; i++)
-        free(n->fields[i]);
-    free(n);
-}
+// 析构随成员属主释放消息/字段副本，并沿 next 释放后续节点（next 的删除器需要类型完整，故定义在此）
+PgNotice::~PgNotice() = default;
 
 // ---------------------------------------------------------------- 盒的建立与释放
 
-// GC 回收钩子：只释放 C 资源。兼容 self == NULL（type_of 的探针）与两种形态
+// GC 回收钩子：只释放 C 资源（成员属主析构：PQclear 结果、释放通知记录）
 static void res_free(void *self) {
-    PgRes *r = (PgRes *)self;
-    if (!r)
-        return;
-    if (r->res)
-        g_pg.clear(r->res);
-    pg_notice_free(r->notice);
-    free(r);
+    delete static_cast<PgRes *>(self);
 }
 
-pyl_value pg_result_wrap(const pyl_ApiV1 *api, pyl_vm *vm, lpq_result *res) {
-    PgRes *r;
+pyl_value pg_result_wrap(const pyl_ApiV1 *api, pyl_vm *vm, PgResPtr res) {
     if (!res)
         return PYL_NONE;
-    r = (PgRes *)calloc(1, sizeof *r);
+    std::unique_ptr<PgRes> r(new (std::nothrow) PgRes());
     if (!r) {
-        g_pg.clear(res);
-        pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+        pg_raise_builtin(api, vm, "MemoryError", "out of memory"); // res 在此析构：PQclear
         return PYL_UNDEF;
     }
-    r->res = res;
-    return pg_new_object(api, vm, &PG_RES_HOOKS, r, res_free);
+    r->res = std::move(res);
+    pyl_value box = PYL_NONE;
+    pylua::new_object_protected(api, vm, &PG_RES_HOOKS, r, &box);
+    return box;
 }
 
-pyl_value pg_notice_wrap(const pyl_ApiV1 *api, pyl_vm *vm, PgNotice *n) {
-    PgRes *r = (PgRes *)calloc(1, sizeof *r);
+pyl_value pg_notice_wrap(const pyl_ApiV1 *api, pyl_vm *vm, PgNoticeOwner n) {
+    std::unique_ptr<PgRes> r(new (std::nothrow) PgRes());
     if (!r) {
-        pg_notice_free(n);
-        pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+        pg_raise_builtin(api, vm, "MemoryError", "out of memory"); // n 在此析构：记录随之释放
         return PYL_UNDEF;
     }
-    r->notice = n;
-    return pg_new_object(api, vm, &PG_RES_HOOKS, r, res_free);
+    r->notice = std::move(n);
+    pyl_value box = PYL_NONE;
+    pylua::new_object_protected(api, vm, &PG_RES_HOOKS, r, &box);
+    return box;
 }
 
 // ---------------------------------------------------------------- 取值辅助
@@ -87,8 +74,8 @@ static PgRes *res_live(const pyl_ApiV1 *api, pyl_vm *vm, void *self) {
 }
 
 // 通知快照按"0 行 0 列 0 参数"计
-static int res_col_count(const PgRes *r) { return r->res ? g_pg.nfields(r->res) : 0; }
-static int res_row_count(const PgRes *r) { return r->res ? g_pg.ntuples(r->res) : 0; }
+static int res_col_count(const PgRes *r) { return r->res ? g_pg.nfields(r->res.get()) : 0; }
+static int res_row_count(const PgRes *r) { return r->res ? g_pg.ntuples(r->res.get()) : 0; }
 
 // 下标实参：越界 → ValueError
 static int res_arg_index(const pyl_ApiV1 *api, pyl_vm *vm, int i, const char *argname, int count) {
@@ -123,27 +110,15 @@ static int desc_int(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value d, int idx, int 
     return (int)x;
 }
 
-// set_attributes：转换描述项期间要跨 api 调用持有描述项，整段放进受保护调用
-typedef struct {
-    const pyl_ApiV1 *api;
-    pyl_vm *vm;
-    pyl_value descs;
-    int n;
-    lpq_res_att_desc *atts;
-    char **names;
-} SetAttrsCtx;
-
-static void setattrs_cleanup(void *ud) {
-    SetAttrsCtx *x = (SetAttrsCtx *)ud;
-    int i;
-    if (x->names)
-        for (i = 0; i < x->n; i++)
-            free(x->names[i]);
-    free(x->names);
-    free(x->atts);
-    x->names = NULL;
-    x->atts = NULL;
-}
+// set_attributes：转换描述项期间要跨 api 调用持有描述项，整段放进受保护调用。
+// 描述项数组与名字副本都是属主（随 x 析构），只需存活到 PQsetResultAttrs 返回
+struct SetAttrsCtx {
+    const pyl_ApiV1 *api = nullptr;
+    pyl_value descs = PYL_UNDEF;
+    int n = 0;
+    pylua::MallocPtr<lpq_res_att_desc[]> atts;
+    std::unique_ptr<pylua::MallocPtr<unsigned char[]>[]> names;
+};
 
 static int setattrs_fill_cb(pyl_vm *vm, void *ud) {
     SetAttrsCtx *x = (SetAttrsCtx *)ud;
@@ -177,11 +152,11 @@ static int setattrs_fill_cb(pyl_vm *vm, void *ud) {
                 pg_raise_builtin(api, vm, "TypeError", "descriptions[%d] name is missing", i);
                 return -1;
             }
-            x->names[i] = (char *)pg_bytes_dup(api, vm, nv, "name", NULL);
+            x->names[i] = pg_bytes_dup(api, vm, nv, "name", NULL);
             if (api->pending(vm) || !x->names[i])
                 return -1;
         }
-        x->atts[i].name = (char *)x->names[i];
+        x->atts[i].name = (char *)x->names[i].get();
         x->atts[i].tableid = (lpq_oid)desc_int(api, vm, d, i, 1);
         if (api->pending(vm))
             return -1;
@@ -210,14 +185,8 @@ static pyl_value res_clear(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
     PgRes *r = (PgRes *)user;
     PG_UNUSED(ab, nargs, kw);
     if (r) {
-        if (r->res) {
-            g_pg.clear(r->res);
-            r->res = NULL;
-        }
-        if (r->notice) {
-            pg_notice_free(r->notice);
-            r->notice = NULL;
-        }
+        r->res.reset();
+        r->notice.reset();
     }
     return PYL_NONE;
 }
@@ -234,10 +203,10 @@ static pyl_value res_error_field(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     if (r->notice) {
         for (i = 0; i < PG_NDIAG; i++)
             if (PG_DIAG_CODES[i] == code)
-                return pg_cstr_bytes(api, vm, r->notice->fields[i]);
+                return pg_cstr_bytes(api, vm, r->notice->fields[i].get());
         return PYL_NONE;
     }
-    return pg_cstr_bytes(api, vm, g_pg.result_error_field(r->res, code));
+    return pg_cstr_bytes(api, vm, g_pg.result_error_field(r->res.get(), code));
 }
 
 static pyl_value res_get_value(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -253,10 +222,10 @@ static pyl_value res_get_value(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
     if (api->pending(vm))
         return PYL_UNDEF;
     // 同上游：长度非 0 → 取值；否则按 isnull 区分 None 与 b""
-    len = g_pg.getlength(r->res, row, col);
+    len = g_pg.getlength(r->res.get(), row, col);
     if (len)
-        return api->new_bytes(vm, g_pg.getvalue(r->res, row, col), (size_t)len);
-    return g_pg.getisnull(r->res, row, col) ? PYL_NONE : api->new_bytes(vm, "", 0);
+        return api->new_bytes(vm, g_pg.getvalue(r->res.get(), row, col), (size_t)len);
+    return g_pg.getisnull(r->res.get(), row, col) ? PYL_NONE : api->new_bytes(vm, "", 0);
 }
 
 // 一行全部列值 —— 一次跨边界返回 [bytes|None, ...]（脚本层逐格 get_value 的替代）。
@@ -273,11 +242,11 @@ static pyl_value res_get_row(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
     nf = res_col_count(r);
     out = api->new_list(vm);
     for (col = 0; col < nf; col++) {
-        int len = g_pg.getlength(r->res, row, col);
+        int len = g_pg.getlength(r->res.get(), row, col);
         if (len)
-            api->list_push(vm, out, api->new_bytes(vm, g_pg.getvalue(r->res, row, col), (size_t)len));
+            api->list_push(vm, out, api->new_bytes(vm, g_pg.getvalue(r->res.get(), row, col), (size_t)len));
         else
-            api->list_push(vm, out, g_pg.getisnull(r->res, row, col) ? PYL_NONE : api->new_bytes(vm, "", 0));
+            api->list_push(vm, out, g_pg.getisnull(r->res.get(), row, col) ? PYL_NONE : api->new_bytes(vm, "", 0));
     }
     return out;
 }
@@ -324,12 +293,12 @@ static pyl_value res_get_rows(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
         if (api->pending(vm))
             return PYL_UNDEF;
         for (col = 0; col < nf; col++) {
-            int len = g_pg.getlength(r->res, row, col);
+            int len = g_pg.getlength(r->res.get(), row, col);
             pyl_value cell;
             if (len)
-                cell = api->new_bytes(vm, g_pg.getvalue(r->res, row, col), (size_t)len);
+                cell = api->new_bytes(vm, g_pg.getvalue(r->res.get(), row, col), (size_t)len);
             else
-                cell = g_pg.getisnull(r->res, row, col) ? PYL_NONE : api->new_bytes(vm, "", 0);
+                cell = g_pg.getisnull(r->res.get(), row, col) ? PYL_NONE : api->new_bytes(vm, "", 0);
             if (api->pending(vm) || api->list_push(vm, rowv, cell) != 0)
                 return PYL_UNDEF;
         }
@@ -364,31 +333,26 @@ static pyl_value res_set_attributes(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t a
         pg_raise_builtin(api, vm, "TypeError", "descriptions must be a sequence");
         return PYL_UNDEF;
     }
-    memset(&x, 0, sizeof x);
     x.api = api;
-    x.vm = vm;
     x.descs = descs;
     x.n = (int)n;
     if (n > 0) {
-        x.atts = (lpq_res_att_desc *)calloc((size_t)n, sizeof(lpq_res_att_desc));
-        x.names = (char **)calloc((size_t)n, sizeof(char *));
+        x.atts.reset((lpq_res_att_desc *)calloc((size_t)n, sizeof(lpq_res_att_desc)));
+        x.names.reset(new (std::nothrow) pylua::MallocPtr<unsigned char[]>[(size_t)n]());
         if (!x.atts || !x.names) {
-            setattrs_cleanup(&x);
             pg_raise_builtin(api, vm, "MemoryError", "out of memory");
             return PYL_UNDEF;
         }
     }
-    pg_guard(api, vm, setattrs_fill_cb, &x, setattrs_cleanup);
+    pg_guard(api, vm, setattrs_fill_cb, &x);
     if (api->pending(vm))
         return PYL_UNDEF;
     // 填充期 gc_poll 可跑 finalizer：重入 clear() 会把 r->res 置空
     if (!r->res || r->notice) {
-        setattrs_cleanup(&x); // 正常返回路径不会触发 pg_guard 清理
         pg_raise_db(api, vm, "ProgrammingError", PG_CLEARED_MSG);
         return PYL_UNDEF;
     }
-    rc = g_pg.set_result_attrs(r->res, x.n, x.atts);
-    setattrs_cleanup(&x);
+    rc = g_pg.set_result_attrs(r->res.get(), x.n, x.atts.get());
     if (rc == 0) {
         pg_raise_db(api, vm, "OperationalError", "PQsetResultAttrs failed");
         return PYL_UNDEF;
@@ -405,7 +369,7 @@ static pyl_value res_command_tuples(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t a
     char *end;
     long long v;
     PG_UNUSED(ab, nargs, kw);
-    rv = r->res ? g_pg.cmd_tuples(r->res) : NULL;
+    rv = r->res ? g_pg.cmd_tuples(r->res.get()) : NULL;
     if (!rv || !*rv)
         return PYL_NONE;
     v = strtoll(rv, &end, 10);
@@ -424,10 +388,10 @@ static pyl_value res_param_type(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
         return PYL_UNDEF;
     int num;
     PG_UNUSED(ab, nargs, kw);
-    num = res_arg_index(api, vm, 0, "param_number", r->res ? g_pg.nparams(r->res) : 0);
+    num = res_arg_index(api, vm, 0, "param_number", r->res ? g_pg.nparams(r->res.get()) : 0);
     if (api->pending(vm))
         return PYL_UNDEF;
-    return api->new_int(vm, (int64_t)g_pg.paramtype(r->res, num));
+    return api->new_int(vm, (int64_t)g_pg.paramtype(r->res.get(), num));
 }
 
 // ---------------------------------------------------------------- 属性
@@ -441,12 +405,12 @@ static pyl_value res_param_type(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
         return api->new_int(vm, (int64_t)(r->res ? (expr_res) : (expr_notice)));                                       \
     }
 
-RES_INT_PROP(res_status, g_pg.result_status(r->res), r->notice->status)
-RES_INT_PROP(res_ntuples, g_pg.ntuples(r->res), 0)
-RES_INT_PROP(res_nfields, g_pg.nfields(r->res), 0)
-RES_INT_PROP(res_binary_tuples, g_pg.binary_tuples(r->res), 0)
-RES_INT_PROP(res_nparams, g_pg.nparams(r->res), 0)
-RES_INT_PROP(res_oid_value, g_pg.oid_value(r->res), 0)
+RES_INT_PROP(res_status, g_pg.result_status(r->res.get()), r->notice->status)
+RES_INT_PROP(res_ntuples, g_pg.ntuples(r->res.get()), 0)
+RES_INT_PROP(res_nfields, g_pg.nfields(r->res.get()), 0)
+RES_INT_PROP(res_binary_tuples, g_pg.binary_tuples(r->res.get()), 0)
+RES_INT_PROP(res_nparams, g_pg.nparams(r->res.get()), 0)
+RES_INT_PROP(res_oid_value, g_pg.oid_value(r->res.get()), 0)
 
 static pyl_value res_error_message(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     PgRes *r = res_live(api, vm, user);
@@ -454,8 +418,8 @@ static pyl_value res_error_message(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab
         return PYL_UNDEF;
     PG_UNUSED(ab, nargs, kw);
     if (r->notice)
-        return pg_cstr_bytes(api, vm, r->notice->message);
-    return pg_cstr_bytes(api, vm, g_pg.result_error_message(r->res));
+        return pg_cstr_bytes(api, vm, r->notice->message.get());
+    return pg_cstr_bytes(api, vm, g_pg.result_error_message(r->res.get()));
 }
 
 static pyl_value res_command_status(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -463,14 +427,14 @@ static pyl_value res_command_status(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t a
     if (!r)
         return PYL_UNDEF;
     PG_UNUSED(ab, nargs, kw);
-    return r->res ? pg_cstr_bytes(api, vm, g_pg.cmd_status(r->res)) : PYL_NONE;
+    return r->res ? pg_cstr_bytes(api, vm, g_pg.cmd_status(r->res.get())) : PYL_NONE;
 }
 
 // 底层 PGresult 的地址（已 clear → None）；仅供调试/身份比较
 static pyl_value res_pgresult_ptr(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     PgRes *r = (PgRes *)user;
     PG_UNUSED(ab, nargs, kw);
-    return (r && r->res) ? api->new_int_u64(vm, (uint64_t)(uintptr_t)r->res) : PYL_NONE;
+    return (r && r->res.get()) ? api->new_int_u64(vm, (uint64_t)(uintptr_t)r->res.get()) : PYL_NONE;
 }
 
 // ---------------------------------------------------------------- 列 / 行列方法
@@ -505,15 +469,15 @@ static pyl_value res_pgresult_ptr(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab,
         body;                                                                                                          \
     }
 
-RES_COL_METHOD(res_fname, return pg_cstr_bytes(api, vm, g_pg.fname(r->res, col));)
-RES_COL_METHOD(res_ftable, return api->new_int(vm, (int64_t)g_pg.ftable(r->res, col));)
-RES_COL_METHOD(res_ftablecol, return api->new_int(vm, (int64_t)g_pg.ftablecol(r->res, col));)
-RES_COL_METHOD(res_fformat, return api->new_int(vm, (int64_t)g_pg.fformat(r->res, col));)
-RES_COL_METHOD(res_ftype, return api->new_int(vm, (int64_t)g_pg.ftype(r->res, col));)
-RES_COL_METHOD(res_fsize, return api->new_int(vm, (int64_t)g_pg.fsize(r->res, col));)
-RES_COL_METHOD(res_fmod, return api->new_int(vm, (int64_t)g_pg.fmod(r->res, col));)
-RES_ROWCOL_METHOD(res_get_length, return api->new_int(vm, (int64_t)g_pg.getlength(r->res, row, col));)
-RES_ROWCOL_METHOD(res_get_is_null, return api->new_int(vm, (int64_t)g_pg.getisnull(r->res, row, col));)
+RES_COL_METHOD(res_fname, return pg_cstr_bytes(api, vm, g_pg.fname(r->res.get(), col));)
+RES_COL_METHOD(res_ftable, return api->new_int(vm, (int64_t)g_pg.ftable(r->res.get(), col));)
+RES_COL_METHOD(res_ftablecol, return api->new_int(vm, (int64_t)g_pg.ftablecol(r->res.get(), col));)
+RES_COL_METHOD(res_fformat, return api->new_int(vm, (int64_t)g_pg.fformat(r->res.get(), col));)
+RES_COL_METHOD(res_ftype, return api->new_int(vm, (int64_t)g_pg.ftype(r->res.get(), col));)
+RES_COL_METHOD(res_fsize, return api->new_int(vm, (int64_t)g_pg.fsize(r->res.get(), col));)
+RES_COL_METHOD(res_fmod, return api->new_int(vm, (int64_t)g_pg.fmod(r->res.get(), col));)
+RES_ROWCOL_METHOD(res_get_length, return api->new_int(vm, (int64_t)g_pg.getlength(r->res.get(), row, col));)
+RES_ROWCOL_METHOD(res_get_is_null, return api->new_int(vm, (int64_t)g_pg.getisnull(r->res.get(), row, col));)
 
 // ---------------------------------------------------------------- 分发
 
@@ -526,7 +490,7 @@ static pyl_value res_repr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, int *err
     if (!r || (!r->res && !r->notice)) {
         label = "cleared";
     } else {
-        st = r->notice ? r->notice->status : (int)g_pg.result_status(r->res);
+        st = r->notice ? r->notice->status : (int)g_pg.result_status(r->res.get());
         if (st >= 0 && st < (int)(sizeof EXEC_STATUS_NAMES / sizeof EXEC_STATUS_NAMES[0]))
             label = EXEC_STATUS_NAMES[st];
         else {

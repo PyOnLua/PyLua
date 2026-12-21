@@ -17,34 +17,28 @@
 
 // ---------------------------------------------------------------- PGcancel
 
-// GC 回收钩子：兼容 self == NULL（type_of 的探针）
+// GC 回收钩子：只释放 C 资源（成员属主析构：PQfreeCancel）
 static void cancel_free(void *self) {
-    PgCancel *c = (PgCancel *)self;
-    if (!c)
-        return;
-    if (c->cancel)
-        g_pg.free_cancel(c->cancel);
-    free(c);
+    delete static_cast<PgCancel *>(self);
 }
 
-pyl_value pg_cancel_wrap(const pyl_ApiV1 *api, pyl_vm *vm, lpq_cancel *cancel) {
-    PgCancel *c = (PgCancel *)calloc(1, sizeof *c);
+pyl_value pg_cancel_wrap(const pyl_ApiV1 *api, pyl_vm *vm, PgCancelPtr cancel) {
+    std::unique_ptr<PgCancel> c(new (std::nothrow) PgCancel());
     if (!c) {
-        g_pg.free_cancel(cancel);
-        pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+        pg_raise_builtin(api, vm, "MemoryError", "out of memory"); // cancel 在此析构：PQfreeCancel
         return PYL_UNDEF;
     }
-    c->cancel = cancel;
-    return pg_new_object(api, vm, &PG_CANCEL_HOOKS, c, cancel_free);
+    c->cancel = std::move(cancel);
+    pyl_value box = PYL_NONE;
+    pylua::new_object_protected(api, vm, &PG_CANCEL_HOOKS, c, &box);
+    return box;
 }
 
 static pyl_value cancel_free_method(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     PgCancel *c = (PgCancel *)user;
     PG_UNUSED(ab, nargs, kw);
-    if (c && c->cancel) {
-        g_pg.free_cancel(c->cancel);
-        c->cancel = NULL;
-    }
+    if (c)
+        c->cancel.reset(); // PQfreeCancel
     return PYL_NONE;
 }
 
@@ -57,7 +51,7 @@ static pyl_value cancel_cancel(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
         pg_raise_db(api, vm, "OperationalError", "cancel failed: cancel pointer is NULL");
         return PYL_UNDEF;
     }
-    if (!g_pg.cancel(c->cancel, buf, (int)sizeof buf)) {
+    if (!g_pg.cancel(c->cancel.get(), buf, (int)sizeof buf)) {
         pg_raise_db(api, vm, "OperationalError", "cancel failed: %s", buf);
         return PYL_UNDEF;
     }
@@ -91,24 +85,21 @@ const pyl_obj_hooks PG_CANCEL_HOOKS = {sizeof(pyl_obj_hooks),
 
 // ---------------------------------------------------------------- PGcancelConn
 
+// GC 回收钩子：只释放 C 资源（成员属主析构：PQcancelFinish）
 static void cc_free(void *self) {
-    PgCancelConn *c = (PgCancelConn *)self;
-    if (!c)
-        return;
-    if (c->cc)
-        g_pg.cancel_finish(c->cc);
-    free(c);
+    delete static_cast<PgCancelConn *>(self);
 }
 
-pyl_value pg_cancel_conn_wrap(const pyl_ApiV1 *api, pyl_vm *vm, lpq_cancel_conn *cc) {
-    PgCancelConn *c = (PgCancelConn *)calloc(1, sizeof *c);
+pyl_value pg_cancel_conn_wrap(const pyl_ApiV1 *api, pyl_vm *vm, PgCancelConnPtr cc) {
+    std::unique_ptr<PgCancelConn> c(new (std::nothrow) PgCancelConn());
     if (!c) {
-        g_pg.cancel_finish(cc);
-        pg_raise_builtin(api, vm, "MemoryError", "out of memory");
+        pg_raise_builtin(api, vm, "MemoryError", "out of memory"); // cc 在此析构：PQcancelFinish
         return PYL_UNDEF;
     }
-    c->cc = cc;
-    return pg_new_object(api, vm, &PG_CANCEL_CONN_HOOKS, c, cc_free);
+    c->cc = std::move(cc);
+    pyl_value box = PYL_NONE;
+    pylua::new_object_protected(api, vm, &PG_CANCEL_CONN_HOOKS, c, &box);
+    return box;
 }
 
 // 已 finish → OperationalError
@@ -122,8 +113,8 @@ static PgCancelConn *cc_live(const pyl_ApiV1 *api, pyl_vm *vm, void *self) {
 }
 
 // PQcancelErrorMessage 的副本（去掉 libpq 消息的结尾换行）
-static const char *cc_error(PgCancelConn *c, char *buf, size_t cap) {
-    const char *em = g_pg.cancel_error_message(c->cc);
+static const char *cc_error(PgCancelConn &c, char *buf, size_t cap) {
+    const char *em = g_pg.cancel_error_message(c.cc.get());
     size_t n;
     if (!em)
         em = "";
@@ -143,9 +134,9 @@ static pyl_value cc_start_common(const pyl_ApiV1 *api, pyl_vm *vm, void *user, i
     PgCancelConn *c = cc_live(api, vm, user);
     if (!c)
         return PYL_UNDEF;
-    int ok = blocking ? g_pg.cancel_blocking(c->cc) : g_pg.cancel_start(c->cc);
+    int ok = blocking ? g_pg.cancel_blocking(c->cc.get()) : g_pg.cancel_start(c->cc.get());
     if (!ok) {
-        pg_raise_db(api, vm, "OperationalError", "couldn't start cancellation: %s", cc_error(c, msg, sizeof msg));
+        pg_raise_db(api, vm, "OperationalError", "couldn't start cancellation: %s", cc_error(*c, msg, sizeof msg));
         return PYL_UNDEF;
     }
     return PYL_NONE;
@@ -166,7 +157,7 @@ static pyl_value cc_poll(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int narg
     if (!c)
         return PYL_UNDEF;
     PG_UNUSED(ab, nargs, kw);
-    return api->new_int(vm, (int64_t)g_pg.cancel_poll(c->cc));
+    return api->new_int(vm, (int64_t)g_pg.cancel_poll(c->cc.get()));
 }
 
 static pyl_value cc_socket(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -175,7 +166,7 @@ static pyl_value cc_socket(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
         return PYL_UNDEF;
     int rv;
     PG_UNUSED(ab, nargs, kw);
-    rv = g_pg.cancel_socket(c->cc);
+    rv = g_pg.cancel_socket(c->cc.get());
     if (rv == -1) {
         pg_raise_db(api, vm, "OperationalError", "cancel connection not opened");
         return PYL_UNDEF;
@@ -188,17 +179,15 @@ static pyl_value cc_reset(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
     if (!c)
         return PYL_UNDEF;
     PG_UNUSED(ab, nargs, kw);
-    g_pg.cancel_reset(c->cc);
+    g_pg.cancel_reset(c->cc.get());
     return PYL_NONE;
 }
 
 static pyl_value cc_finish(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     PgCancelConn *c = (PgCancelConn *)user;
     PG_UNUSED(ab, nargs, kw);
-    if (c && c->cc) {
-        g_pg.cancel_finish(c->cc);
-        c->cc = NULL;
-    }
+    if (c)
+        c->cc.reset(); // PQcancelFinish
     return PYL_NONE;
 }
 
@@ -217,11 +206,11 @@ static pyl_value cc_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const 
 #undef CC_METHOD
     // 只读事实：已 finish 也照常返回（同上游把 NULL 交给 libpq 的结果）
     if (!strcmp(name, "status"))
-        return api->new_int(vm, (c && c->cc) ? (int64_t)g_pg.cancel_status(c->cc) : (int64_t)LPQ_CONNECTION_BAD);
+        return api->new_int(vm, (c && c->cc) ? (int64_t)g_pg.cancel_status(c->cc.get()) : (int64_t)LPQ_CONNECTION_BAD);
     if (!strcmp(name, "socket"))
         return cc_socket(api, vm, 0, 0, NULL, self);
     if (!strcmp(name, "error_message"))
-        return (c && c->cc) ? pg_cstr_bytes(api, vm, g_pg.cancel_error_message(c->cc)) : api->new_bytes(vm, "", 0);
+        return (c && c->cc) ? pg_cstr_bytes(api, vm, g_pg.cancel_error_message(c->cc.get())) : api->new_bytes(vm, "", 0);
     *err = 1;
     return PYL_NONE;
 }
