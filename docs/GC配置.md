@@ -115,6 +115,11 @@ budget = max(step_debt × stepmul_pct / 100 + 1024, 64 KiB)
 | `old_bytes` | 老年代字节（两次 major 之间含已死未清扫对象，是上界） |
 | `old_limit` / `old_limit_hits` | 软上限与触发次数 |
 | `minor_count` / `major_count` | 内核累计回收次数 |
+| `minor_pause_ns_total` / `_last` / `_max` | minor 暂停耗时累计/最近/峰值（纳秒；不含终结器与后置回调） |
+| `major_step_count` | 增量 major 步进次数 |
+| `major_step_ns_total` / `_last` / `_max` | 单步 major 耗时累计/最近/峰值（纳秒；不含终结器与后置回调） |
+| `major_cycle_ns_total` / `_last` / `_max` | 完整 major 周期跨度累计/最近/峰值（纳秒；`start_major` 到周期完成，含步进之间的 mutator 时间） |
+| `barrier_checks` | 开启 `PYLUA_GC_VERIFY_BARRIERS=1` 时校验过的老年代 holder 累计数（关闭时保持 0） |
 | `remembered` | 唯一记忆集当前条目数（major 收尾清空） |
 | `gray` | 标记灰栈当前长度 |
 | `payload_bytes` / `payload_peak` | 容器载荷记账字节 / 峰值（list items、dict entries+index、bytearray/array、instance slots、shape edges、lru slots） |
@@ -198,4 +203,4 @@ eng.set_gc_major_policy(150, 8, 2 * 1024 * 1024);
 - 区段大小在 Immix 空间创建时固定，之后不再变化；小堆建议 64–256 KiB，大堆再放大以摊薄分配器调用。
 - `PYLUA_IMMIX_CHUNK=0` 或未设置 = 4 MiB；非法/超范围值被夹紧而非报错。
 - 该开关不改变对象布局与 ABI，只影响 Immix 扩块粒度。
-- 调试开关：`PYLUA_GC_STRESS=1`（每个安全点完整回收）、`PYLUA_GC_MOVE_CHECK=1`（APICHECK 陈旧指针检查）、`PYLUA_NO_POOL=1`（关闭 payload 池与年轻代）、`PYLUA_ALLOC_FAIL_HARD/NTH`（分配故障注入，同样关闭年轻代）。
+- 调试开关：`PYLUA_GC_STRESS=1`（每个安全点完整回收）、`PYLUA_GC_VERIFY_BARRIERS=1`（每次 minor 收尾全老扫描校验写屏障：含年轻子对象的老对象必须置 `OBJ_REMEMBERED` 且在记忆集中，违例打印 `FATAL: GC barrier violation` 并 `abort`；仅调试用，开销为 O(老年代)）、`PYLUA_GC_MOVE_CHECK=1`（APICHECK 陈旧指针检查）、`PYLUA_NO_POOL=1`（关闭 payload 池与年轻代）、`PYLUA_ALLOC_FAIL_HARD/NTH`（分配故障注入，同样关闭年轻代）。

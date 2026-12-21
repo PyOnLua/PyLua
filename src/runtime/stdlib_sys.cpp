@@ -102,6 +102,27 @@ static Value sy_getdefaultencoding(VM &vm, uint32_t args_base, int nargs, Handle
     (void)nargs;
     return v_ptrv(pyl_str_c(vm, "utf-8")); // str 恒 UTF-8（语言不变量）
 }
+// IC / quickening 观测计数（调优/回归；键名稳定）
+static Value sy_ic_stats(VM &vm, uint32_t, int, Handle<Dict>) {
+    Dict *d = pyl_new_dict(vm);
+    Root<Dict> rd(vm, d);
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "lookups"), pyl_int(vm, (int64_t)vm.ic_lookups));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "hits"), pyl_int(vm, (int64_t)vm.ic_hits));
+    const uint64_t misses = vm.ic_lookups >= vm.ic_hits ? vm.ic_lookups - vm.ic_hits : 0;
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "misses"), pyl_int(vm, (int64_t)misses));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "fills"), pyl_int(vm, (int64_t)vm.ic_fills));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "alloc_failures"),
+                 pyl_int(vm, (int64_t)vm.ic_alloc_failures));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "epoch_resets"),
+                 pyl_int(vm, (int64_t)vm.ic_epoch_resets));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "quicken_specializations"),
+                 pyl_int(vm, (int64_t)vm.quicken_specializations));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "quicken_deopts"),
+                 pyl_int(vm, (int64_t)vm.quicken_deopts));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "quicken_saturations"),
+                 pyl_int(vm, (int64_t)vm.quicken_saturations));
+    return v_ptrv(d);
+}
 // ---- Phase A：sys 运行时元信息面 ----
 static Value sy_intern(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     NA1();
@@ -467,6 +488,28 @@ static Value gc_stats(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
                  pyl_int(vm, g.minor_frac_pct ? g.minor_frac_pct : 25));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "minor_count"), pyl_int(vm, hs.minor_count));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "major_count"), pyl_int(vm, hs.major_count));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "minor_pause_ns_total"),
+                 pyl_int(vm, (int64_t)hs.minor_pause_ns_total));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "minor_pause_ns_last"),
+                 pyl_int(vm, (int64_t)hs.minor_pause_ns_last));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "minor_pause_ns_max"),
+                 pyl_int(vm, (int64_t)hs.minor_pause_ns_max));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "major_step_count"),
+                 pyl_int(vm, (int64_t)hs.major_step_count));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "major_step_ns_total"),
+                 pyl_int(vm, (int64_t)hs.major_step_ns_total));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "major_step_ns_last"),
+                 pyl_int(vm, (int64_t)hs.major_step_ns_last));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "major_step_ns_max"),
+                 pyl_int(vm, (int64_t)hs.major_step_ns_max));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "major_cycle_ns_total"),
+                 pyl_int(vm, (int64_t)hs.major_cycle_ns_total));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "major_cycle_ns_last"),
+                 pyl_int(vm, (int64_t)hs.major_cycle_ns_last));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "major_cycle_ns_max"),
+                 pyl_int(vm, (int64_t)hs.major_cycle_ns_max));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "barrier_checks"),
+                 pyl_int(vm, (int64_t)hs.barrier_checks));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "moved"), pyl_int(vm, (int64_t)hs.moved_bytes));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "promoted"), pyl_int(vm, (int64_t)hs.promoted_bytes));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "remembered"),
@@ -834,6 +877,7 @@ void rt_register_stdlib(VM &vm) {
     }
     stdlib_mod_fn(vm, sys, "getsizeof", sy_getsizeof);
     stdlib_mod_fn(vm, sys, "getdefaultencoding", sy_getdefaultencoding);
+    stdlib_mod_fn(vm, sys, "_ic_stats", sy_ic_stats);
     stdlib_mod_fn(vm, sys, "_init_venv", sys_init_venv);
     stdlib_mod_fn(vm, sys, "_getframemodulename", sy_getframemodulename); // typing 轮 3d-4（typing._caller 用）
     stdlib_mod_fn(vm, sys, "_getframeinfo", sy_getframeinfo);    // Phase C：warnings/logging 调用点（项目扩展）

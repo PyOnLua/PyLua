@@ -2094,6 +2094,7 @@ void *gc_alloc_old(VM &vm, TypeTag tt, size_t size) {
 static void gc_clear_all_ics(VM &vm) {
     if (!vm.gc.heap)
         return;
+    vm.ic_epoch_resets++;
     vm.gc.heap->for_each_object(
         [](void *, GCObject *o) {
             if (!o || o->tt != T_PROTO)
@@ -2575,6 +2576,8 @@ void gc_heap_create(VM &vm, size_t immix_chunk_bytes) {
     cfg.disable_young = vm.gc.pool_off != 0;
     // 引擎契约：Value 局部必须显式挂根；解包陈旧 Value 会钉住死对象（674 回归）。
     cfg.conservative_unpack_values = false;
+    const char *vb = getenv("PYLUA_GC_VERIFY_BARRIERS");
+    cfg.verify_barriers = vb && vb[0] == '1';
     mm::Allocator alloc;
     alloc.fn = vm.alloc_fn;
     alloc.ud = vm.alloc_ud;

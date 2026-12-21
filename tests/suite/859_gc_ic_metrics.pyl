@@ -1,0 +1,65 @@
+# P0 观测：GC 暂停/吞吐指标与 IC/quickening 指标。
+import gc
+import os
+import sys
+
+st = gc.stats()
+print('gc-keys', all(k in st for k in (
+    'minor_pause_ns_total', 'minor_pause_ns_last', 'minor_pause_ns_max',
+    'major_step_count', 'major_step_ns_total', 'major_step_ns_last', 'major_step_ns_max',
+    'major_cycle_ns_total', 'major_cycle_ns_last', 'major_cycle_ns_max',
+    'barrier_checks')))
+
+base = sys._ic_stats()
+print('ic-keys', all(k in base for k in (
+    'lookups', 'hits', 'misses', 'fills', 'alloc_failures', 'epoch_resets',
+    'quicken_specializations', 'quicken_deopts', 'quicken_saturations')))
+
+
+class Box:
+    def __init__(self, v):
+        self.v = v
+
+    def get(self):
+        return self.v
+
+
+G = 0
+b = Box(5)
+d = {'k': 1}
+s = 0
+for i in range(200):
+    b.v = i
+    G = G + b.get()
+    s = s + i
+    d['k'] = s
+
+after = sys._ic_stats()
+stress = os.getenv('PYLUA_GC_STRESS') == '1'
+print('ic-progress',
+      after['lookups'] > base['lookups'],
+      (after['hits'] > base['hits']) or stress,
+      after['hits'] <= after['lookups'],
+      after['fills'] > base['fills'],
+      after['quicken_specializations'] >= base['quicken_specializations'])
+
+s0 = gc.stats()
+keep = []
+for i in range(5000):
+    keep.append([i, i + 1])
+gc.collect()
+s1 = gc.stats()
+print('gc-progress',
+      s1['minor_count'] > s0['minor_count'],
+      s1['major_count'] > s0['major_count'],
+      s1['major_step_count'] > s0['major_step_count'],
+      s1['minor_pause_ns_max'] >= s1['minor_pause_ns_last'],
+      s1['minor_pause_ns_total'] >= s1['minor_pause_ns_last'],
+      s1['major_step_ns_max'] >= s1['major_step_ns_last'],
+      s1['major_step_ns_total'] >= s1['major_step_ns_last'],
+      s1['major_cycle_ns_max'] >= s1['major_cycle_ns_last'],
+      s1['major_cycle_ns_total'] >= s1['major_cycle_ns_last'])
+print('gc-pause-nonneg',
+      s1['minor_pause_ns_total'] >= 0,
+      s1['major_step_ns_total'] >= 0,
+      s1['major_cycle_ns_total'] >= 0)

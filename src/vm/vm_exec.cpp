@@ -174,6 +174,7 @@ static PYL_MM_NOINLINE void quicken_maybe_specialize(VM &vm, Proto *p, uint32_t 
         ++hit;
     if (hit >= QS_HIT_THRESHOLD) {
         p->code[pcidx] = (Instruction)((inst & ~0x7Fu) | spec_op);
+        vm.quicken_specializations++;
         hit = 0; // 特化后失配回泛型需重新累计
     }
     qs[pcidx] = (uint8_t)((st & (QS_DEOPT_MASK | QS_SAT)) | kbit | hit);
@@ -190,9 +191,13 @@ static PYL_MM_NOINLINE void quicken_deopt(VM &vm, Proto *p, uint32_t pcidx, Inst
     uint8_t de = (st & QS_DEOPT_MASK) >> QS_DEOPT_SHIFT;
     if (de < 7)
         ++de;
+    vm.quicken_deopts++;
     st = (uint8_t)((st & QS_KIND) | (de << QS_DEOPT_SHIFT));
-    if (de >= QS_DEOPT_THRESHOLD)
+    if (de >= QS_DEOPT_THRESHOLD) {
+        if (!(st & QS_SAT))
+            vm.quicken_saturations++;
         st |= QS_SAT;
+    }
     qs[pcidx] = st; // hit 归零
 }
 static inline void quicken_try(VM &vm, Proto *p, uint32_t pcidx, Instruction inst, Op spec_op, uint8_t kind) {
@@ -256,6 +261,7 @@ static ICSlot *ics_alloc(VM &vm, Proto *p) {
 // 命中路径零查表。
 constexpr uintptr_t IC_PTR_BIT = (uintptr_t)1 << 63;
 static inline void ic_fill(VM &vm, ICSlot *ic) {
+    vm.ic_fills++;
     const bool k1_young = (ic->key1 & IC_PTR_BIT) && !mm::hb_is_old((const GCObject *)(ic->key1 & ~IC_PTR_BIT));
     const bool k2_young = ic->key2 != 0 && !mm::hb_is_old((const GCObject *)ic->key2);
     ic->valid = vm.ic_epoch;
@@ -271,7 +277,9 @@ static inline uintptr_t ic_shape_key(const Instance *in) {
     return in->shape ? ic_ptr_key((const GCObject *)in->shape) : ic_ptr_key((const GCObject *)in->type);
 }
 static __attribute__((always_inline)) inline ICSlot *ics_at(VM &vm, Proto *p, uint32_t pcidx) {
+    vm.ic_lookups++;
     if (!p->ic_map && !ics_alloc(vm, p)) {
+        vm.ic_alloc_failures++;
         vm.ic_scratch = ICSlot{};
         return &vm.ic_scratch;
     }
@@ -1051,6 +1059,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         ic->key2 == (uintptr_t)name) {
                         uint32_t ei = ic->aux;
                         if (env->entries && ei < env->esize && env->entries[ei].k == v_ptrv(name)) {
+                            vm.ic_hits++;
                             R(i_a(inst)) = env->entries[ei].v;
                             DISPATCH_NEXT(); // IC 命中：纯寄存器读，无重入
                         }
@@ -1060,6 +1069,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (env && ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 3 &&
                         ic->key1 == ic_ptr_key((GCObject *)env) && ic->key2 == (uintptr_t)name &&
                         ic->ver1 == (ic->aux ? env->version : env->gen) && ic->ver2 == vm.builtins->version) {
+                        vm.ic_hits++;
                         R(i_a(inst)) = ic->val;
                         DISPATCH_NEXT(); // 同上
                     }
@@ -1142,6 +1152,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         ic->ver1 == env->gen) {
                         uint32_t ei = ic->aux;
                         if (ei < env->esize && env->entries[ei].k == v_ptrv(name)) {
+                            vm.ic_hits++;
                             env->entries[ei].v = val;
                             env->version++;
                             gc_barrier_chunk(vm, (GCObject *)env, ei >> 6, val); // 仅标该条目所在脏块
@@ -1215,10 +1226,12 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                         uint32_t sl = (uint32_t)ic->val;
                                         Value sv = (in0->slots && sl < inst_cap(in0)) ? in0->slots[sl] : VAL_UNDEF;
                                         if (sv != VAL_UNDEF) {
+                                            vm.ic_hits++;
                                             R(i_a(inst)) = sv;
                                             DISPATCH_NEXT();
                                         }
                                     } else if (ic->ver2 & 1) {
+                                        vm.ic_hits++;
                                         Bound *b = (Bound *)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));
                                         b->self = obj;
                                         b->func = ic->val;
@@ -1227,6 +1240,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                         vm.co->ci->base[i_a(inst)] = v_ptrv(b);
                                         DISPATCH_NEXT();
                                     } else {
+                                        vm.ic_hits++;
                                         R(i_a(inst)) = ic->val;
                                         DISPATCH_NEXT();
                                     }
@@ -1249,6 +1263,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                         ce->get_fn != VAL_UNDEF) {
                                         bool data12 = (ce->kind & (TF_HAS_SET | TF_HAS_DELETE)) != 0;
                                         if (data12 || inst_attrs_miss_str(vm, obj, name)) {
+                                            vm.ic_hits++;
                                             Value args[3] = {ce->descr, obj, v_ptrv(t12)};
                                             Value r = pyl_call(vm, ce->get_fn, args, 3);
                                             base = vm.co->ci->base;
@@ -1292,6 +1307,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 base = vm.co->ci->base;
                                 obj = R(i_b(inst));
                                 if (miss) {
+                                    vm.ic_hits++;
                                     Bound *b = (Bound *)gc_alloc_tmp(vm, T_BOUND, sizeof(Bound));
                                     b->self = obj;
                                     b->func = ic->val;
@@ -1308,6 +1324,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 if (in->attrs && ei < in->attrs->esize) {
                                     Entry &e = in->attrs->entries[ei];
                                     if (e.k == v_ptrv(name)) {
+                                        vm.ic_hits++;
                                         R(i_a(inst)) = e.v;
                                         DISPATCH_NEXT();
                                     }
@@ -1315,6 +1332,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             } else if (ic->kind == 2 && !gen_attrs && ic->key1 == fp_v && ic->key2 == (uintptr_t)name &&
                                        ic->ver1 == ver_type && ic->ver2 == ver_attrs) {
                                 if (inst_attrs_miss_str(vm, obj, name)) {
+                                    vm.ic_hits++;
                                     base = vm.co->ci->base;
                                     R(i_a(inst)) = ic->val;
                                     DISPATCH_NEXT();
@@ -1737,6 +1755,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     ic->ver1 == ver_type) {
                                     uint32_t sl = (uint32_t)ic->val;
                                     if (!in->attrs && in->slots && sl < inst_cap(in)) {
+                                        vm.ic_hits++;
                                         in->slots[sl] = val;
                                         in->attrs_version++;
                                         gc_barrier_chunk(vm, (GCObject *)in, sl >> 6, val); // 仅标该槽所在脏块
@@ -1754,6 +1773,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     if (in->attrs && ei < in->attrs->esize) {
                                         Entry &e = in->attrs->entries[ei];
                                         if (e.k == v_ptrv(name)) {
+                                            vm.ic_hits++;
                                             e.v = val;
                                             in->attrs->version++;
                                             gc_barrier_chunk(vm, (GCObject *)in->attrs, ei >> 6,
@@ -1772,6 +1792,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                         &t->descr_cache[str_hash_lazy(name) & (TYPE_DESCR_CACHE_SLOTS - 1)];
                                     if (ce->name == name && ce->epoch == vm.type_dict_epoch &&
                                         (ce->kind & TF_HAS_SET) && ce->set_fn != VAL_UNDEF) {
+                                        vm.ic_hits++;
                                         pyl_descr_set_call_fn(vm, ce->descr, ce->set_fn, obj, val);
                                         base = vm.co->ci->base;
                                         continue;
@@ -1813,6 +1834,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             ic->key1 == ic_ptr_key((GCObject *)d) && ic->key2 == (uintptr_t)key && ic->ver1 == d->gen) {
                             uint32_t ei = ic->aux;
                             if (ei < d->esize && d->entries[ei].k == v_ptrv(key)) {
+                                vm.ic_hits++;
                                 R(i_a(inst)) = d->entries[ei].v;
                                 DISPATCH_NEXT(); // 纯寄存器读：无分配/无重入
                             }
@@ -1892,6 +1914,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             ic->key1 == ic_ptr_key((GCObject *)d) && ic->key2 == (uintptr_t)key && ic->ver1 == d->gen) {
                             uint32_t ei = ic->aux;
                             if (ei < d->esize && d->entries[ei].k == v_ptrv(key)) {
+                                vm.ic_hits++;
                                 d->entries[ei].v = vv;
                                 d->version++;
                                 gc_barrier_chunk(vm, (GCObject *)d, ei >> 6, vv);
@@ -1969,11 +1992,13 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                         uint32_t sl = (uint32_t)ic->val;
                                         Value sv = (in0->slots && sl < inst_cap(in0)) ? in0->slots[sl] : VAL_UNDEF;
                                         if (sv != VAL_UNDEF) {
+                                            vm.ic_hits++;
                                             R(i_a(inst)) = sv;
                                             R(i_a(inst) + 1) = VAL_NOSELF;
                                             DISPATCH_NEXT();
                                         }
                                     } else {
+                                        vm.ic_hits++;
                                         R(i_a(inst)) = ic->val;
                                         R(i_a(inst) + 1) = (ic->ver2 & 1) ? obj : VAL_NOSELF;
                                         DISPATCH_NEXT();
@@ -2008,6 +2033,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 base = vm.co->ci->base;
                                 obj = R(i_b(inst));
                                 if (miss) {
+                                    vm.ic_hits++;
                                     R(i_a(inst)) = ic->val;
                                     R(i_a(inst) + 1) = obj;
                                     DISPATCH_NEXT();

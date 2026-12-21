@@ -1,8 +1,10 @@
 #include "gc.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_set>
 
 #include "conservative.h"
 
@@ -13,6 +15,55 @@ namespace {
 [[noreturn]] void gc_metadata_abort(const char *what) {
     std::fprintf(stderr, "[pyl::mm] FATAL: %s\n", what ? what : "GC metadata failure");
     std::abort();
+}
+
+static uint64_t gc_pause_now_ns() noexcept {
+    using namespace std::chrono;
+    return (uint64_t)duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+struct ScopedPauseTimer {
+    uint64_t start_ns;
+    uint64_t *total;
+    uint64_t *last;
+    uint64_t *max;
+    bool stopped;
+    ScopedPauseTimer(uint64_t &t, uint64_t &l, uint64_t &m) noexcept
+        : start_ns(gc_pause_now_ns()), total(&t), last(&l), max(&m), stopped(false) {}
+    void stop() noexcept {
+        if (stopped)
+            return;
+        stopped = true;
+        const uint64_t now = gc_pause_now_ns();
+        const uint64_t d = now >= start_ns ? now - start_ns : 0;
+        *total += d;
+        *last = d;
+        if (d > *max)
+            *max = d;
+    }
+    ~ScopedPauseTimer() noexcept { stop(); }
+    ScopedPauseTimer(const ScopedPauseTimer &) = delete;
+    ScopedPauseTimer &operator=(const ScopedPauseTimer &) = delete;
+};
+
+struct BarrierVerifyCtx {
+    const Heap *heap;
+    bool has_young;
+};
+static void barrier_verify_value(void *ud, Value *slot) noexcept {
+    BarrierVerifyCtx *c = static_cast<BarrierVerifyCtx *>(ud);
+    if (!slot || c->has_young || !v_is_ptr(*slot))
+        return;
+    GCObject *child = v_ptr(*slot);
+    if (child && c->heap->is_young(child))
+        c->has_young = true;
+}
+static void barrier_verify_object(void *ud, GCObject **slot) noexcept {
+    BarrierVerifyCtx *c = static_cast<BarrierVerifyCtx *>(ud);
+    if (!slot || c->has_young || !*slot)
+        return;
+    if (c->heap->is_young(*slot))
+        c->has_young = true;
 }
 
 template <class T> void push_or_abort(std::vector<T> &v, T value) {
@@ -960,6 +1011,49 @@ void Heap::filter_remembered() {
     remembered_.swap(keep);
 }
 
+// 调试校验（PYLUA_GC_VERIFY_BARRIERS=1）：minor 收尾后，所有仍含年轻子对象的
+// 老年代 holder 必须已置 OBJ_REMEMBERED 且在 remembered_ 中；违例直接报错并 abort。
+void Heap::verify_barriers() {
+    std::unordered_set<GCObject *> rem;
+    try {
+        rem.reserve(remembered_.size() * 2 + 16);
+        for (GCObject *o : remembered_)
+            if (o)
+                rem.insert(o);
+    } catch (...) {
+        gc_metadata_abort("OOM building barrier verification set");
+    }
+    bool bad = false;
+    old_.for_each_with_sweep_flag([&](GCObject *holder, bool in_sweep) {
+        if (!holder)
+            return;
+        if (phase_ == Phase::MajorSweep && in_sweep && !is_marked_major(holder))
+            return; // 本轮待扫死者
+        if (holder->marked & OBJ_FORWARDED)
+            return;
+        const TypeDescriptor &td = type_of(holder->tt);
+        if (!td.traverse || (td.flags & (kTypeRetraceAtomic | kTypeWeak)))
+            return;
+        BarrierVerifyCtx ctx{this, false};
+        SlotVisitor visitor{&ctx, &barrier_verify_value, &barrier_verify_object};
+        td.traverse(*this, holder, visitor);
+        ++barrier_checks_;
+        if (!ctx.has_young)
+            return;
+        const bool bit = (holder->marked & OBJ_REMEMBERED) != 0;
+        const bool listed = rem.find(holder) != rem.end();
+        if (!bit || !listed) {
+            std::fprintf(stderr,
+                         "[pyl::mm] FATAL: GC barrier violation: old %s holder=%p young_child=1 "
+                         "REMEMBERED=%d listed=%d\n",
+                         td.name ? td.name : "?", (void *)holder, bit ? 1 : 0, listed ? 1 : 0);
+            bad = true;
+        }
+    });
+    if (bad)
+        std::abort();
+}
+
 void Heap::finalizer_scan_cb(void *ctx, GCObject *obj) {
     auto *heap = static_cast<Heap *>(ctx);
     if (!obj)
@@ -1281,6 +1375,7 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
     if (take_interrupt())
         raise_keyboard_interrupt();
 
+    ScopedPauseTimer minor_timer(minor_pause_ns_total_, minor_pause_ns_last_, minor_pause_ns_max_);
     const bool saved_in_gc = in_gc_;
     std::vector<Value *> saved_weak;
     if (saved_phase != Phase::Idle)
@@ -1416,6 +1511,8 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
 
     ++minor_count_;
     minor_state_done = true; // 本次 minor 状态已复位；此后 drain 可合法重入 GC
+    if (cfg_.verify_barriers)
+        verify_barriers();
     // 注意：不在这里重置 minor_threshold_——它是运行期软配置（set_minor_threshold），
     // 每轮回收后由引擎 gc_update_thresholds 重新计算；内核无条件覆盖会让
     // Heap::safepoint 的判定与引擎策略脱节。
@@ -1423,6 +1520,7 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
     // 6) 终结回调必须在 GC 状态复位之后：回调是用户代码，可分配/触发 GC；
     // 若在 in_gc_/phase 未复位时抛出，GC 会永久卡死（后续回收全部跳过）。
     // 地址键代际必须在回调前推进：清扫/搬迁已完成，回调可能抛错跳过引擎侧后置收尾（审计-16 C3）。
+    minor_timer.stop(); // 暂停口径只计回收本体，不含终结器/后置回调的用户代码
     if (hooks_.on_collection_end)
         hooks_.on_collection_end(hooks_.user, false);
     if (saved_phase == Phase::Idle)
@@ -1449,6 +1547,7 @@ void Heap::start_major(bool no_move) {
     gray_.clear();
     reset_step_debt();
     phase_ = Phase::MajorPropagate;
+    major_cycle_start_ns_ = gc_pause_now_ns();
     try {
         trace_roots();
     } catch (...) {
@@ -1541,6 +1640,8 @@ bool Heap::major_step(size_t budget_bytes) {
         return false;
     assert_gc_allowed("major_step");
 
+    ++major_step_count_;
+    ScopedPauseTimer step_timer(major_step_ns_total_, major_step_ns_last_, major_step_ns_max_);
     bool finished = false;
     try {
         if (phase_ == Phase::MajorPropagate) {
@@ -1570,6 +1671,15 @@ bool Heap::major_step(size_t budget_bytes) {
             phase_ = Phase::Idle;
             in_gc_ = false;
             ++major_count_;
+            if (major_cycle_start_ns_) {
+                const uint64_t now = gc_pause_now_ns();
+                const uint64_t dur = now >= major_cycle_start_ns_ ? now - major_cycle_start_ns_ : 0;
+                major_cycle_ns_total_ += dur;
+                major_cycle_ns_last_ = dur;
+                if (dur > major_cycle_ns_max_)
+                    major_cycle_ns_max_ = dur;
+                major_cycle_start_ns_ = 0;
+            }
             finished = true;
         }
     } catch (...) {
@@ -1577,6 +1687,7 @@ bool Heap::major_step(size_t budget_bytes) {
         gc_metadata_abort("exception escaped Heap::major_step with GC state active");
     }
 
+    step_timer.stop(); // 暂停口径只计回收步进，不含终结器/后置回调的用户代码
     // 终结回调在状态复位之后、try 之外：它是用户代码，允许合法抛 PylThrown。
     // 地址键代际必须在回调前推进（清扫已释放/复用老对象地址；审计-16 C3）。
     if (finished) {
@@ -1630,6 +1741,17 @@ HeapStats Heap::stats() const {
     s.pinned_objects = ys.pinned_objects;
     s.minor_count = minor_count_;
     s.major_count = major_count_;
+    s.minor_pause_ns_total = minor_pause_ns_total_;
+    s.minor_pause_ns_last = minor_pause_ns_last_;
+    s.minor_pause_ns_max = minor_pause_ns_max_;
+    s.major_step_count = major_step_count_;
+    s.major_step_ns_total = major_step_ns_total_;
+    s.major_step_ns_last = major_step_ns_last_;
+    s.major_step_ns_max = major_step_ns_max_;
+    s.major_cycle_ns_total = major_cycle_ns_total_;
+    s.major_cycle_ns_last = major_cycle_ns_last_;
+    s.major_cycle_ns_max = major_cycle_ns_max_;
+    s.barrier_checks = barrier_checks_;
     return s;
 }
 

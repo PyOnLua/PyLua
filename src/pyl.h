@@ -1670,6 +1670,15 @@ struct VM {
     void *fiber_exec_rt;      // Fiber 任务执行器（executor_mod.cpp）
     FiberLimits fiber_limits; // C++ VM 全链路资源限制
     uint32_t fiber_live_count; // 活跃非 main Coroutine 数（max_fibers 计量）
+    // 执行/IC/quickening 观测计数（非原子：单线程 VM；性能敏感路径只做自增）
+    uint64_t ic_lookups;
+    uint64_t ic_hits;
+    uint64_t ic_fills;
+    uint64_t ic_alloc_failures;
+    uint64_t ic_epoch_resets;
+    uint64_t quicken_specializations;
+    uint64_t quicken_deopts;
+    uint64_t quicken_saturations;
     uint8_t shutdown_state;   // VMShutdownState（生命周期分阶段关闭）
     uint32_t recursion_limit; // sys.get/setrecursionlimit（API 记录值；安全上限由 PYL_MAX_FRAME_DEPTH/入口守卫把守）
     uint32_t call_depth;      // P0：CallDepthGuard 当前嵌套深度（C++ 调用入口/回调桥）

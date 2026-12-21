@@ -1,0 +1,28 @@
+# P0 写屏障校验（PYLUA_GC_VERIFY_BARRIERS）：老对象写年轻子对象后 minor 校验通过；
+# 未开启时保持零开销（仅输出 True）。
+import gc
+import os
+
+
+class Node:
+    def __init__(self, v):
+        self.v = v
+
+
+old_list = [Node(i) for i in range(32)]
+old_dict = {'a': Node(1)}
+old_inst = Node(Node(2))
+gc.collect()  # 提升到老年代
+
+for i in range(4000):
+    old_list.append([i, i + 1])
+    old_dict['b' + str(i % 7)] = [i]
+    old_inst.v = [i, i + 1]
+gc.collect()  # 触发 minor，校验 old→young 记忆集
+
+st = gc.stats()
+verify = os.getenv('PYLUA_GC_VERIFY_BARRIERS') == '1'
+ok = True
+if verify:
+    ok = st['barrier_checks'] > 0
+print('barrier-verify', ok, len(old_list) >= 4000)

@@ -73,6 +73,8 @@ struct HeapConfig {
     // 保留字段：新架构恒按"分配清零"契约执行（未初始化指针会直接破坏 GC 遍历），
     // false 当前不生效。
     bool zero_on_alloc = true;
+    // 调试校验（PYLUA_GC_VERIFY_BARRIERS=1）：minor 收尾检查所有老→幼引用 holder 是否在记忆集。
+    bool verify_barriers = false;
 };
 
 struct HeapHooks {
@@ -128,6 +130,18 @@ struct HeapStats {
     uint32_t pinned_objects = 0;
     uint32_t minor_count = 0;
     uint32_t major_count = 0;
+    // 暂停/吞吐观测（steady_clock 纳秒；累计为 VM 生命周期）
+    uint64_t minor_pause_ns_total = 0;
+    uint64_t minor_pause_ns_last = 0;
+    uint64_t minor_pause_ns_max = 0;
+    uint64_t major_step_count = 0;
+    uint64_t major_step_ns_total = 0;
+    uint64_t major_step_ns_last = 0;
+    uint64_t major_step_ns_max = 0;
+    uint64_t major_cycle_ns_total = 0;
+    uint64_t major_cycle_ns_last = 0;
+    uint64_t major_cycle_ns_max = 0;
+    uint64_t barrier_checks = 0; // 校验遍历的老年代对象数（VERIFY_BARRIERS 开启时递增）
 };
 
 // ---------------------------------------------------------------------------
@@ -306,6 +320,7 @@ class Heap {
     void trace_roots();
     void trace_remembered(bool in_major_sweep = false);
     void filter_remembered();
+    void verify_barriers();
     void resurrect_old_finalizers();
     void trace_object(GCObject *obj);
     void propagate(size_t budget_bytes = SIZE_MAX);
@@ -376,6 +391,18 @@ class Heap {
     uint32_t minor_count_ = 0;
     uint32_t major_count_ = 0;
     uint64_t dirty_chunk_scans_ = 0;
+    uint64_t minor_pause_ns_total_ = 0;
+    uint64_t minor_pause_ns_last_ = 0;
+    uint64_t minor_pause_ns_max_ = 0;
+    uint64_t major_step_count_ = 0;
+    uint64_t major_step_ns_total_ = 0;
+    uint64_t major_step_ns_last_ = 0;
+    uint64_t major_step_ns_max_ = 0;
+    uint64_t major_cycle_ns_total_ = 0;
+    uint64_t major_cycle_ns_last_ = 0;
+    uint64_t major_cycle_ns_max_ = 0;
+    uint64_t major_cycle_start_ns_ = 0;
+    uint64_t barrier_checks_ = 0;
     uint32_t no_gc_depth_ = 0;
     uint16_t finalizer_depth_ = 0; // 终结器 drain 嵌套深度（防 __del__ 递归打穿 C 栈）
     uint32_t seen_interrupt_epoch_ = 0;
