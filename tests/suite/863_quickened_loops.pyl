@@ -1,0 +1,35 @@
+# 863_quickened_loops — FORLOOP_II / FORLOOP_LIST / FORLOOP_TUPLE 语义与类型切换去特化。
+import sys
+
+
+def sum_range(n):
+    s = 0
+    for i in range(n):
+        s += i
+    return s
+
+
+def sum_step(n, step):
+    s = 0
+    for i in range(n, 0, step):
+        s += i
+    return s
+
+
+def sum_seq(xs):
+    s = 0
+    for x in xs:
+        s += x
+    return s
+
+
+s0 = sys._ic_stats()
+print('range', sum_range(100), sum_range(0), sum_range(-5),
+      sum_step(10, -2), sum_step(1, 1))
+print('list', sum_seq([1, 2, 3, 4, 5]), sum_seq([]), sum_seq([7]))
+print('tuple', sum_seq((1, 2, 3, 4, 5)), sum_seq(()), sum_seq((9,)))
+print('mix', sum_seq([1, 2, 3, 4, 5, 6]), sum_seq((1, 2, 3, 4, 5, 6)),
+      sum_seq([1, 2, 3, 4, 5, 6]), sum_seq((1, 2, 3, 4, 5, 6)))
+print('short-mix', sum_seq([1, 2]), sum_seq((3, 4)), sum_seq([5, 6]))
+s1 = sys._ic_stats()
+print('quicken', s1['quicken_specializations'] > s0['quicken_specializations'])

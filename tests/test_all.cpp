@@ -4434,6 +4434,446 @@ static void test_heap_stats_incremental() {
   mark("[heapstats] done\n");
 }
 
+// 高优先级 quickening：立即数算术族、除法/取模、比较分支 int/float 特化与去特化。
+static void test_quickening_high_priority() {
+  mark("[quickhp] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  Dict* env = pyl_new_dict(vm);
+  uint32_t p_env = gc_pin(vm, v_ptrv(env));
+  const char* src =
+      "def fsub(x):\n"
+      "    return x - 1\n"
+      "def fmul(x):\n"
+      "    return x * 3\n"
+      "def fisub(x):\n"
+      "    x -= 1\n"
+      "    return x\n"
+      "def fimul(x):\n"
+      "    x *= 3\n"
+      "    return x\n"
+      "def fdiv(x, y):\n"
+      "    return x / y\n"
+      "def fidiv(x, y):\n"
+      "    return x // y\n"
+      "def fmod(x, y):\n"
+      "    return x % y\n"
+      "def clt(x, y):\n"
+      "    if x < y:\n"
+      "        return 1\n"
+      "    return 0\n"
+      "def cle(x, y):\n"
+      "    if x <= y:\n"
+      "        return 1\n"
+      "    return 0\n"
+      "def cgt(x, y):\n"
+      "    if x > y:\n"
+      "        return 1\n"
+      "    return 0\n"
+      "def cge(x, y):\n"
+      "    if x >= y:\n"
+      "        return 1\n"
+      "    return 0\n"
+      "def ceq(x, y):\n"
+      "    if x == y:\n"
+      "        return 1\n"
+      "    return 0\n"
+      "def cne(x, y):\n"
+      "    if x != y:\n"
+      "        return 1\n"
+      "    return 0\n";
+  CHECK(pyl_run_source_env(vm, src, (uint32_t)strlen(src), "<quickhp>",
+                           ::pyl::root_arg<Dict>(vm, env)) == 0);
+  env = (Dict*)v_ptr(vm.co->roots[p_env]);
+  {
+    RootScope scope(vm);
+    auto get_fn = [&](const char* name) -> Value {
+      Value fn = VAL_NONE;
+      CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, name), &fn));
+      return fn;
+    };
+    auto find_op = [](Proto* p, Op a, Op b) -> int {
+      for (uint32_t i = 0; i < p->ncode; i++) {
+        Op op = (Op)i_op(p->code[i]);
+        if (op == a || op == b)
+          return (int)i;
+      }
+      return -1;
+    };
+    auto call1 = [&](Value f, Value a) {
+      Value args[1] = {a};
+      return pyl_call(vm, f, args, 1);
+    };
+    auto call2 = [&](Value f, Value a, Value b) {
+      Value args[2] = {a, b};
+      return pyl_call(vm, f, args, 2);
+    };
+    auto op_at = [](Proto* p, int idx) { return (Op)i_op(p->code[idx]); };
+
+    // ---- 立即数算术四件套：int 特化 → float 失配去特化 ----
+    struct ImmCase {
+      const char* name;
+      Op gen;
+      Op spec;
+      bool mul;
+    };
+    const ImmCase imm_cases[] = {
+        {"fsub", OP_SUBI, OP_SUBI_I, false},
+        {"fmul", OP_MULI, OP_MULI_I, true},
+        {"fisub", OP_ISUBI, OP_ISUBI_I, false},
+        {"fimul", OP_IMULI, OP_IMULI_I, true},
+    };
+    for (const ImmCase& c : imm_cases) {
+      auto sf = scope.slot(get_fn(c.name));
+      Proto* p = ((Function*)v_ptr(scope.get(sf)))->p;
+      const int idx = find_op(p, c.gen, c.spec);
+      CHECK(idx >= 0);
+      for (int k = 0; k < 4; k++) {
+        Value r = call1(scope.get(sf), pyl_int(vm, 5));
+        CHECK(v_is_int(r) && v_int(r) == (c.mul ? 15 : 4));
+      }
+      CHECK(op_at(p, idx) == c.spec);
+      {
+        Value r = call1(scope.get(sf), pyl_float(vm, 1.5));
+        CHECK(v_is_double(r) && v_dbl(r) == (c.mul ? 4.5 : 0.5));
+      }
+      CHECK(op_at(p, idx) == c.gen);
+    }
+
+    // ---- DIV_FF / IDIV_II / MOD_II ----
+    {
+      auto sf = scope.slot(get_fn("fdiv"));
+      Proto* p = ((Function*)v_ptr(scope.get(sf)))->p;
+      const int idx = find_op(p, OP_DIV, OP_DIV_FF);
+      CHECK(idx >= 0);
+      for (int k = 0; k < 4; k++) {
+        Value r = call2(scope.get(sf), pyl_float(vm, 8.0), pyl_float(vm, 2.0));
+        CHECK(v_is_double(r) && v_dbl(r) == 4.0);
+      }
+      CHECK(op_at(p, idx) == OP_DIV_FF);
+      {
+        Value r = call2(scope.get(sf), pyl_int(vm, 8), pyl_int(vm, 2));
+        CHECK(v_is_double(r) && v_dbl(r) == 4.0);
+      }
+      CHECK(op_at(p, idx) == OP_DIV);
+    }
+    {
+      auto sf = scope.slot(get_fn("fidiv"));
+      Proto* p = ((Function*)v_ptr(scope.get(sf)))->p;
+      const int idx = find_op(p, OP_IDIV, OP_IDIV_II);
+      CHECK(idx >= 0);
+      for (int k = 0; k < 4; k++) {
+        Value r = call2(scope.get(sf), pyl_int(vm, 7), pyl_int(vm, 2));
+        CHECK(v_is_int(r) && v_int(r) == 3);
+      }
+      CHECK(op_at(p, idx) == OP_IDIV_II);
+      {
+        Value r = call2(scope.get(sf), pyl_float(vm, 7.5), pyl_float(vm, 2.0));
+        CHECK(v_is_double(r) && v_dbl(r) == 3.0);
+      }
+      CHECK(op_at(p, idx) == OP_IDIV);
+    }
+    {
+      auto sf = scope.slot(get_fn("fmod"));
+      Proto* p = ((Function*)v_ptr(scope.get(sf)))->p;
+      const int idx = find_op(p, OP_MOD, OP_MOD_II);
+      CHECK(idx >= 0);
+      for (int k = 0; k < 4; k++) {
+        Value r = call2(scope.get(sf), pyl_int(vm, 7), pyl_int(vm, 3));
+        CHECK(v_is_int(r) && v_int(r) == 1);
+      }
+      CHECK(op_at(p, idx) == OP_MOD_II);
+      {
+        Value r = call2(scope.get(sf), pyl_float(vm, 7.5), pyl_float(vm, 2.0));
+        CHECK(v_is_double(r) && v_dbl(r) == 1.5);
+      }
+      CHECK(op_at(p, idx) == OP_MOD);
+    }
+
+    // ---- FCMP*：int 特化 → float 去特化/再特化 → str 慢路径去特化 ----
+    struct CmpCase {
+      const char* name;
+      Op gen, ii, ff;
+      int kind;
+    };
+    const CmpCase cmp_cases[] = {
+        {"clt", OP_FCMPLT, OP_FCMPLT_II, OP_FCMPLT_FF, 0},
+        {"cle", OP_FCMPLE, OP_FCMPLE_II, OP_FCMPLE_FF, 1},
+        {"cgt", OP_FCMPGT, OP_FCMPGT_II, OP_FCMPGT_FF, 2},
+        {"cge", OP_FCMPGE, OP_FCMPGE_II, OP_FCMPGE_FF, 3},
+        {"ceq", OP_FCMPEQ, OP_FCMPEQ_II, OP_FCMPEQ_FF, 4},
+        {"cne", OP_FCMPNE, OP_FCMPNE_II, OP_FCMPNE_FF, 5},
+    };
+    auto expect_cmp = [](int kind, int64_t a, int64_t b) -> bool {
+      switch (kind) {
+      case 0:
+        return a < b;
+      case 1:
+        return a <= b;
+      case 2:
+        return a > b;
+      case 3:
+        return a >= b;
+      case 4:
+        return a == b;
+      default:
+        return a != b;
+      }
+    };
+    for (const CmpCase& c : cmp_cases) {
+      auto sf = scope.slot(get_fn(c.name));
+      Proto* p = ((Function*)v_ptr(scope.get(sf)))->p;
+      int idx = find_op(p, c.gen, c.ii);
+      if (idx < 0)
+        idx = find_op(p, c.ff, c.ff);
+      CHECK(idx >= 0);
+      for (int k = 0; k < 4; k++) {
+        Value r = call2(scope.get(sf), pyl_int(vm, 2), pyl_int(vm, 5));
+        CHECK(v_is_int(r) && (v_int(r) == 1) == expect_cmp(c.kind, 2, 5));
+      }
+      CHECK(op_at(p, idx) == c.ii);
+      {
+        Value r = call2(scope.get(sf), pyl_int(vm, 5), pyl_int(vm, 2));
+        CHECK(v_is_int(r) && (v_int(r) == 1) == expect_cmp(c.kind, 5, 2));
+      }
+      {
+        Value r = call2(scope.get(sf), pyl_float(vm, 2.5), pyl_float(vm, 5.5));
+        const bool exp = expect_cmp(c.kind, 2, 5); // 2.5<5.5 与 2<5 同序
+        CHECK(v_is_int(r) && (v_int(r) == 1) == exp);
+      }
+      CHECK(op_at(p, idx) == c.gen);
+      for (int k = 0; k < 4; k++) {
+        Value r = call2(scope.get(sf), pyl_float(vm, 2.5), pyl_float(vm, 5.5));
+        CHECK(v_is_int(r) && (v_int(r) == 1) == expect_cmp(c.kind, 2, 5));
+      }
+      CHECK(op_at(p, idx) == c.ff);
+      {
+        Value r = call2(scope.get(sf), pyl_float(vm, 5.5), pyl_float(vm, 2.5));
+        CHECK(v_is_int(r) && (v_int(r) == 1) == expect_cmp(c.kind, 5, 2));
+      }
+      {
+        // str 两操作数：FF 特化失配 → 去特化 → 泛型慢路径（pyl_cmp/pyl_eq/pyl_ne）
+        Value r = call2(scope.get(sf), v_ptrv(pyl_str_c(vm, "a")), v_ptrv(pyl_str_c(vm, "b")));
+        const bool exp = expect_cmp(c.kind, 0, 1); // "a" < "b"
+        CHECK(v_is_int(r) && (v_int(r) == 1) == exp);
+      }
+      CHECK(op_at(p, idx) == c.gen);
+    }
+  }
+  gc_unpin(vm, p_env);
+  vm_destroy(vmp);
+  mark("[quickhp] done\n");
+}
+
+// 次优先级 quickening：FORLOOP_II/FORLOOP_LIST/FORLOOP_TUPLE/FORITER_LIST/FORITER_TUPLE/LEN_*。
+static void test_quickening_loops_len() {
+  mark("[quickloop] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  Dict* env = pyl_new_dict(vm);
+  uint32_t p_env = gc_pin(vm, v_ptrv(env));
+  const char* src =
+      "def sum_range(n):\n"
+      "    s = 0\n"
+      "    for i in range(n):\n"
+      "        s += i\n"
+      "    return s\n"
+      "def sum_list(xs):\n"
+      "    s = 0\n"
+      "    for x in xs:\n"
+      "        s += x\n"
+      "    return s\n"
+      "def sum_tuple(xs):\n"
+      "    s = 0\n"
+      "    for x in xs:\n"
+      "        s += x\n"
+      "    return s\n"
+      "def sum_iter(xs):\n"
+      "    s = 0\n"
+      "    for x in xs:\n"
+      "        s += x\n"
+      "    return s\n"
+      "def flen(x):\n"
+      "    return -x\n";
+  CHECK(pyl_run_source_env(vm, src, (uint32_t)strlen(src), "<quickloop>",
+                           ::pyl::root_arg<Dict>(vm, env)) == 0);
+  env = (Dict*)v_ptr(vm.co->roots[p_env]);
+  {
+    RootScope scope(vm);
+    auto get_fn = [&](const char* name) -> Value {
+      Value fn = VAL_NONE;
+      CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, name), &fn));
+      return fn;
+    };
+    auto find_op = [](Proto* p, Op a, Op b) -> int {
+      for (uint32_t i = 0; i < p->ncode; i++) {
+        Op op = (Op)i_op(p->code[i]);
+        if (op == a || op == b)
+          return (int)i;
+      }
+      return -1;
+    };
+    auto patch_op = [](Proto* p, Op from, Op to) -> int {
+      for (uint32_t i = 0; i < p->ncode; i++) {
+        if ((Op)i_op(p->code[i]) == from) {
+          p->code[i] = (Instruction)((p->code[i] & ~0x7Fu) | to);
+          return (int)i;
+        }
+      }
+      return -1;
+    };
+    auto call1 = [&](Value f, Value a) {
+      Value args[1] = {a};
+      return pyl_call(vm, f, args, 1);
+    };
+    auto op_at = [](Proto* p, int idx) { return (Op)i_op(p->code[idx]); };
+
+    // ---- FORLOOP_II：range 数值循环 ----
+    {
+      auto sf = scope.slot(get_fn("sum_range"));
+      Proto* p = ((Function*)v_ptr(scope.get(sf)))->p;
+      const int idx = find_op(p, OP_FORLOOP, OP_FORLOOP_II);
+      CHECK(idx >= 0);
+      Value r = call1(scope.get(sf), pyl_int(vm, 20));
+      CHECK(v_is_int(r) && v_int(r) == 190);
+      CHECK(op_at(p, idx) == OP_FORLOOP_II);
+      // 耗尽分支与负数/空 range 在特化路径上也必须正确
+      r = call1(scope.get(sf), pyl_int(vm, 0));
+      CHECK(v_is_int(r) && v_int(r) == 0);
+      r = call1(scope.get(sf), pyl_int(vm, -3));
+      CHECK(v_is_int(r) && v_int(r) == 0);
+      r = call1(scope.get(sf), pyl_int(vm, 5));
+      CHECK(v_is_int(r) && v_int(r) == 10);
+    }
+
+    // ---- FORLOOP_LIST / FORLOOP_TUPLE：list/tuple 迭代切换 ----
+    {
+      Value lstv = v_ptrv(pyl_new_list(vm));
+      auto sl = scope.slot(lstv);
+      List* l = (List*)v_ptr(scope.get(sl));
+      for (int i = 0; i < 6; i++)
+        list_push(vm, l, pyl_int(vm, i + 1));
+      Value tupv = v_ptrv(pyl_new_tuple(vm, l->items, 6));
+      auto stv = scope.slot(tupv);
+      Value tup = scope.get(stv);
+      auto sf = scope.slot(get_fn("sum_list"));
+      Proto* p = ((Function*)v_ptr(scope.get(sf)))->p;
+      const int idx = find_op(p, OP_FORLOOP, OP_FORLOOP_LIST);
+      CHECK(idx >= 0);
+      Value r = call1(scope.get(sf), scope.get(sl));
+      CHECK(v_is_int(r) && v_int(r) == 21);
+      CHECK(op_at(p, idx) == OP_FORLOOP_LIST);
+      r = call1(scope.get(sf), tup); // 类型切换 → 失配后同一轮循环内重新特化为 tuple
+      CHECK(v_is_int(r) && v_int(r) == 21);
+      CHECK(op_at(p, idx) == OP_FORLOOP_TUPLE);
+      r = call1(scope.get(sf), scope.get(sl)); // 切回 list → 重新特化回 list
+      CHECK(v_is_int(r) && v_int(r) == 21);
+      CHECK(op_at(p, idx) == OP_FORLOOP_LIST);
+      // 短 tuple（不足 4 次迭代）：失配后保持泛型 FORLOOP
+      {
+        Value l2 = v_ptrv(pyl_new_list(vm));
+        auto sl2 = scope.slot(l2);
+        List* l2p = (List*)v_ptr(scope.get(sl2));
+        list_push(vm, l2p, pyl_int(vm, 1));
+        list_push(vm, l2p, pyl_int(vm, 2));
+        Value t2 = v_ptrv(pyl_new_tuple(vm, l2p->items, 2));
+        auto st2 = scope.slot(t2);
+        r = call1(scope.get(sf), scope.get(st2));
+        CHECK(v_is_int(r) && v_int(r) == 3);
+        CHECK(op_at(p, idx) == OP_FORLOOP);
+      }
+    }
+    {
+      auto sf = scope.slot(get_fn("sum_tuple"));
+      Proto* p = ((Function*)v_ptr(scope.get(sf)))->p;
+      const int idx = find_op(p, OP_FORLOOP, OP_FORLOOP_TUPLE);
+      CHECK(idx >= 0);
+      Value lstv = v_ptrv(pyl_new_list(vm));
+      auto sl = scope.slot(lstv);
+      List* l = (List*)v_ptr(scope.get(sl));
+      for (int i = 0; i < 6; i++)
+        list_push(vm, l, pyl_int(vm, i + 1));
+      Value tupv = v_ptrv(pyl_new_tuple(vm, l->items, 6));
+      auto stv = scope.slot(tupv);
+      Value r = call1(scope.get(sf), scope.get(stv));
+      CHECK(v_is_int(r) && v_int(r) == 21);
+      CHECK(op_at(p, idx) == OP_FORLOOP_TUPLE);
+      r = call1(scope.get(sf), scope.get(sl));
+      CHECK(v_is_int(r) && v_int(r) == 21);
+      CHECK(op_at(p, idx) == OP_FORLOOP_LIST);
+    }
+
+    // ---- FORITER_LIST / FORITER_TUPLE：手工把 FORLOOP 换成 FORITER 验证 handler 路径 ----
+    {
+      auto sf = scope.slot(get_fn("sum_iter"));
+      Proto* p = ((Function*)v_ptr(scope.get(sf)))->p;
+      const int idx = patch_op(p, OP_FORLOOP, OP_FORITER);
+      CHECK(idx >= 0);
+      Value lstv = v_ptrv(pyl_new_list(vm));
+      auto sl = scope.slot(lstv);
+      List* l = (List*)v_ptr(scope.get(sl));
+      for (int i = 0; i < 6; i++)
+        list_push(vm, l, pyl_int(vm, i + 1));
+      Value tupv = v_ptrv(pyl_new_tuple(vm, l->items, 6));
+      auto stv = scope.slot(tupv);
+      Value r = call1(scope.get(sf), scope.get(sl));
+      CHECK(v_is_int(r) && v_int(r) == 21);
+      CHECK(op_at(p, idx) == OP_FORITER_LIST);
+      r = call1(scope.get(sf), scope.get(stv)); // 切到 tuple：失配后同轮循环内特化 FORITER_TUPLE
+      CHECK(v_is_int(r) && v_int(r) == 21);
+      CHECK(op_at(p, idx) == OP_FORITER_TUPLE);
+      r = call1(scope.get(sf), scope.get(sl)); // 切回 list
+      CHECK(v_is_int(r) && v_int(r) == 21);
+      CHECK(op_at(p, idx) == OP_FORITER_LIST);
+    }
+
+    // ---- LEN_LIST / LEN_TUPLE / LEN_STR：把 NEG 指令改造成 LEN 验证 ----
+    {
+      auto sf = scope.slot(get_fn("flen"));
+      Proto* p = ((Function*)v_ptr(scope.get(sf)))->p;
+      const int idx = patch_op(p, OP_NEG, OP_LEN);
+      CHECK(idx >= 0);
+      Value lstv = v_ptrv(pyl_new_list(vm));
+      auto sl = scope.slot(lstv);
+      List* l = (List*)v_ptr(scope.get(sl));
+      for (int i = 0; i < 5; i++)
+        list_push(vm, l, pyl_int(vm, i));
+      Value r = VAL_NONE;
+      for (int k = 0; k < 4; k++) {
+        r = call1(scope.get(sf), scope.get(sl));
+        CHECK(v_is_int(r) && v_int(r) == 5);
+      }
+      CHECK(op_at(p, idx) == OP_LEN_LIST);
+
+      Value tupv = v_ptrv(pyl_new_tuple(vm, l->items, 3));
+      auto stv = scope.slot(tupv);
+      for (int k = 0; k < 5; k++) { // 第 1 次失配去特化；后续 4 次命中 LEN_TUPLE
+        r = call1(scope.get(sf), scope.get(stv));
+        CHECK(v_is_int(r) && v_int(r) == 3);
+      }
+      CHECK(op_at(p, idx) == OP_LEN_TUPLE);
+
+      Value sv = v_ptrv(pyl_str_c(vm, "hello"));
+      auto ss = scope.slot(sv);
+      for (int k = 0; k < 5; k++) { // ASCII str → LEN_STR
+        r = call1(scope.get(sf), scope.get(ss));
+        CHECK(v_is_int(r) && v_int(r) == 5);
+      }
+      CHECK(op_at(p, idx) == OP_LEN_STR);
+
+      // 非 ASCII str：LEN_STR 失配去特化，pyl_len 回退按码点计数
+      Value nsv = v_ptrv(pyl_str_new(vm, "\xC3\xA9", 2, false));
+      auto sns = scope.slot(nsv);
+      r = call1(scope.get(sf), scope.get(sns));
+      CHECK(v_is_int(r) && v_int(r) == 1);
+      CHECK(op_at(p, idx) == OP_LEN);
+    }
+  }
+  gc_unpin(vm, p_env);
+  vm_destroy(vmp);
+  mark("[quickloop] done\n");
+}
+
 // W2b：pyl_call_status/pyl_iternext_status 不再让 pcall/iternext 内层二次 throw。
 static void test_iternext_no_double_throw() {
   mark("[iterthrow] enter\n");
@@ -8766,6 +9206,8 @@ int main(int argc, char** argv) {
     {"inline_coroutine_resume", test_inline_coroutine_resume},
     {"quickening_saturation", test_quickening_saturation},
     {"quickening_imm_tuple", test_quickening_imm_tuple},
+    {"quickening_high_priority", test_quickening_high_priority},
+    {"quickening_loops_len", test_quickening_loops_len},
     {"heap_stats_incremental", test_heap_stats_incremental},
     {"iternext_no_double_throw", test_iternext_no_double_throw},
     {"conv_vector_inline", test_conv_vector_inline},

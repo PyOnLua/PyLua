@@ -36,6 +36,10 @@ int pyl_inst_reg_hi(Instruction inst) {
     case OP_IMULI:
     case OP_ADDI_I:
     case OP_IADDI_I:
+    case OP_SUBI_I:
+    case OP_MULI_I:
+    case OP_ISUBI_I:
+    case OP_IMULI_I:
         return a + 1;
     case OP_LOADNIL: {
         // 区间清零：B=count（0=旧字节码的单寄存器形态）
@@ -45,6 +49,9 @@ int pyl_inst_reg_hi(Instruction inst) {
     case OP_FORPREP:
         return a + 3;
     case OP_FORLOOP:
+    case OP_FORLOOP_II:
+    case OP_FORLOOP_LIST:
+    case OP_FORLOOP_TUPLE:
         return mx(a + 2, b) + 1;
     case OP_MOVE:
     case OP_GETFIELD:
@@ -54,9 +61,14 @@ int pyl_inst_reg_hi(Instruction inst) {
     case OP_BNOT:
     case OP_NOT:
     case OP_LEN:
+    case OP_LEN_LIST:
+    case OP_LEN_TUPLE:
+    case OP_LEN_STR:
     case OP_ISNONE:
     case OP_GETITER:
     case OP_FORITER:
+    case OP_FORITER_LIST:
+    case OP_FORITER_TUPLE:
     case OP_SETDEF:
     case OP_SETKWDEF:
     case OP_LIST_APPEND:
@@ -319,6 +331,10 @@ void pyl_dump_proto(Proto *p, FILE *f, int indent) {
         case OP_IMULI:
         case OP_ADDI_I:
         case OP_IADDI_I:
+        case OP_SUBI_I:
+        case OP_MULI_I:
+        case OP_ISUBI_I:
+        case OP_IMULI_I:
             fprintf(f, "%4u  L%-4u %-12s A=%-3d sBx=%-6d\n", i, ln, op_name(op), (int)i_a(inst), (int)i_sbx(inst));
             break;
         default:

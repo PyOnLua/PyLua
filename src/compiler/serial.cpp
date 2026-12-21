@@ -207,28 +207,94 @@ static void ser_proto(Writer &w, Proto *p, bool strip) {
         // 保证 .plc 对新旧 VM 都是纯泛型字节码（特化变体不进序列化格式/不牵版本号）。
         Instruction ci = p->code[i];
         Op cop = (Op)i_op(ci);
-        if (cop == OP_ADD_II)
+        switch (cop) {
+        case OP_ADD_II:
+        case OP_ADD_FF:
             ci = (Instruction)((ci & ~0x7Fu) | OP_ADD);
-        else if (cop == OP_SUB_II)
+            break;
+        case OP_SUB_II:
+        case OP_SUB_FF:
             ci = (Instruction)((ci & ~0x7Fu) | OP_SUB);
-        else if (cop == OP_MUL_II)
+            break;
+        case OP_MUL_II:
+        case OP_MUL_FF:
             ci = (Instruction)((ci & ~0x7Fu) | OP_MUL);
-        else if (cop == OP_ADD_FF)
-            ci = (Instruction)((ci & ~0x7Fu) | OP_ADD);
-        else if (cop == OP_SUB_FF)
-            ci = (Instruction)((ci & ~0x7Fu) | OP_SUB);
-        else if (cop == OP_MUL_FF)
-            ci = (Instruction)((ci & ~0x7Fu) | OP_MUL);
-        else if (cop == OP_GETTABLE_LIST_I)
+            break;
+        case OP_GETTABLE_LIST_I:
+        case OP_GETTABLE_TUPLE_I:
             ci = (Instruction)((ci & ~0x7Fu) | OP_GETTABLE);
-        else if (cop == OP_SETTABLE_LIST_I)
+            break;
+        case OP_SETTABLE_LIST_I:
             ci = (Instruction)((ci & ~0x7Fu) | OP_SETTABLE);
-        else if (cop == OP_ADDI_I)
+            break;
+        case OP_ADDI_I:
             ci = (Instruction)((ci & ~0x7Fu) | OP_ADDI);
-        else if (cop == OP_IADDI_I)
+            break;
+        case OP_IADDI_I:
             ci = (Instruction)((ci & ~0x7Fu) | OP_IADDI);
-        else if (cop == OP_GETTABLE_TUPLE_I)
-            ci = (Instruction)((ci & ~0x7Fu) | OP_GETTABLE);
+            break;
+        case OP_SUBI_I:
+            ci = (Instruction)((ci & ~0x7Fu) | OP_SUBI);
+            break;
+        case OP_MULI_I:
+            ci = (Instruction)((ci & ~0x7Fu) | OP_MULI);
+            break;
+        case OP_ISUBI_I:
+            ci = (Instruction)((ci & ~0x7Fu) | OP_ISUBI);
+            break;
+        case OP_IMULI_I:
+            ci = (Instruction)((ci & ~0x7Fu) | OP_IMULI);
+            break;
+        case OP_DIV_FF:
+            ci = (Instruction)((ci & ~0x7Fu) | OP_DIV);
+            break;
+        case OP_IDIV_II:
+            ci = (Instruction)((ci & ~0x7Fu) | OP_IDIV);
+            break;
+        case OP_MOD_II:
+            ci = (Instruction)((ci & ~0x7Fu) | OP_MOD);
+            break;
+        case OP_FCMPLT_II:
+        case OP_FCMPLT_FF:
+            ci = (Instruction)((ci & ~0x7Fu) | OP_FCMPLT);
+            break;
+        case OP_FCMPLE_II:
+        case OP_FCMPLE_FF:
+            ci = (Instruction)((ci & ~0x7Fu) | OP_FCMPLE);
+            break;
+        case OP_FCMPGT_II:
+        case OP_FCMPGT_FF:
+            ci = (Instruction)((ci & ~0x7Fu) | OP_FCMPGT);
+            break;
+        case OP_FCMPGE_II:
+        case OP_FCMPGE_FF:
+            ci = (Instruction)((ci & ~0x7Fu) | OP_FCMPGE);
+            break;
+        case OP_FCMPEQ_II:
+        case OP_FCMPEQ_FF:
+            ci = (Instruction)((ci & ~0x7Fu) | OP_FCMPEQ);
+            break;
+        case OP_FCMPNE_II:
+        case OP_FCMPNE_FF:
+            ci = (Instruction)((ci & ~0x7Fu) | OP_FCMPNE);
+            break;
+        case OP_FORLOOP_II:
+        case OP_FORLOOP_LIST:
+        case OP_FORLOOP_TUPLE:
+            ci = (Instruction)((ci & ~0x7Fu) | OP_FORLOOP);
+            break;
+        case OP_FORITER_LIST:
+        case OP_FORITER_TUPLE:
+            ci = (Instruction)((ci & ~0x7Fu) | OP_FORITER);
+            break;
+        case OP_LEN_LIST:
+        case OP_LEN_TUPLE:
+        case OP_LEN_STR:
+            ci = (Instruction)((ci & ~0x7Fu) | OP_LEN);
+            break;
+        default:
+            break;
+        }
         w.w32(ci);
     }
     for (uint32_t i = 0; i < p->ncode; i++)

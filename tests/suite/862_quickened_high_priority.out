@@ -1,0 +1,9 @@
+imm-int True True True True True
+imm-big True True True True
+div-int True True True
+div-float True True True True
+div-zero 3
+cmp-int True cmp-float True
+cmp-slow 1 1 0 0 0 1
+cmp-err 1
+quicken True

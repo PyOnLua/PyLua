@@ -1,0 +1,6 @@
+range 4950 0 0 30 0
+list 15 0 7
+tuple 15 0 9
+mix 21 21 21 21
+short-mix 3 7 11
+quicken True

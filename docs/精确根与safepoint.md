@@ -61,7 +61,7 @@ struct Coroutine {
 
 ### 3.1 字节码层
 
-- 独立指令 `OP_SAFEPOINT` 已删除（当前 `OP_COUNT` = 87）：
+- 独立指令 `OP_SAFEPOINT` 已删除（当前 `OP_COUNT` = 122）：
 GC 轮询折入解释器各重入/分配 handler 尾部的 `gc_safepoint_blocked`（`CALL`/`CALL_LIST`/`TAILCALL`/`NEWLIST`/`NEWTUPLE`/`NEWDICT`/`NEWSET`/`LIST_APPEND`/`DICT_INSERT`/`SET_INSERT`/`CLOSURE`/`CONCAT`），每实例一次。
 - **回边 poll** 是 `JMP(back)` / `JMPF(back)` / `JMPT(back)` / `FORLOOP` 的指令属性：解释器只在 `gc_due(vm)` 为真时调 `gc_safepoint`——判定用 GC 侧缓存的 `minor_threshold`/`young_trigger`（`Heap::young_used()`、增量周期、stress/OOM、终结队列、老年代软上限等），热路径不重算阈值。
 

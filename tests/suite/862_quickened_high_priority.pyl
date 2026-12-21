@@ -1,0 +1,161 @@
+# 862_quickened_high_priority — 高优先级 quickening 语义回归：
+# 立即数算术族（SUBI_I/MULI_I/ISUBI_I/IMULI_I）、DIV_FF/IDIV_II/MOD_II、
+# FCMP* int/float 特化与去特化/慢路径回落。
+import sys
+
+
+def f_sub(x):
+    return x - 1
+
+
+def f_mul(x):
+    return x * 3
+
+
+def f_isub(x):
+    x -= 1
+    return x
+
+
+def f_imul(x):
+    x *= 3
+    return x
+
+
+def f_div(x, y):
+    return x / y
+
+
+def f_idiv(x, y):
+    return x // y
+
+
+def f_mod(x, y):
+    return x % y
+
+
+def c_lt(x, y):
+    if x < y:
+        return 1
+    return 0
+
+
+def c_le(x, y):
+    if x <= y:
+        return 1
+    return 0
+
+
+def c_gt(x, y):
+    if x > y:
+        return 1
+    return 0
+
+
+def c_ge(x, y):
+    if x >= y:
+        return 1
+    return 0
+
+
+def c_eq(x, y):
+    if x == y:
+        return 1
+    return 0
+
+
+def c_ne(x, y):
+    if x != y:
+        return 1
+    return 0
+
+
+s0 = sys._ic_stats()
+
+# ---- 立即数算术：int 特化 + float/大整数回落 ----
+imm_ok = True
+for i in range(40):
+    if f_sub(i) != i - 1:
+        imm_ok = False
+    if f_mul(i) != i * 3:
+        imm_ok = False
+    if f_isub(i) != i - 1:
+        imm_ok = False
+    if f_imul(i) != i * 3:
+        imm_ok = False
+print('imm-int', imm_ok,
+      f_sub(1.5) == 0.5, f_mul(1.5) == 4.5,
+      f_isub(1.5) == 0.5, f_imul(1.5) == 4.5)
+print('imm-big', f_sub(2 ** 47 + 1) == 2 ** 47,
+      f_isub(2 ** 47 + 1) == 2 ** 47,
+      f_mul(2 ** 45) == 3 * 2 ** 45,
+      f_imul(2 ** 45) == 3 * 2 ** 45)
+
+# ---- 除法/取模：int 特化 + float 特化/回落 + 除零 ----
+div_ok = True
+for i in range(40):
+    if f_idiv(i, 3) != i // 3:
+        div_ok = False
+    if f_mod(i, 3) != i % 3:
+        div_ok = False
+print('div-int', div_ok, f_idiv(-7, 2) == -4, f_mod(-7, 2) == 1)
+print('div-float', f_div(7.5, 2.0) == 3.75, f_idiv(7.5, 2.0) == 3.0,
+      f_mod(7.5, 2.0) == 1.5, f_div(7, 2) == 3.5)
+z = 0
+try:
+    f_idiv(1, 0)
+except ZeroDivisionError:
+    z += 1
+try:
+    f_mod(1, 0)
+except ZeroDivisionError:
+    z += 1
+try:
+    f_div(1.0, 0.0)
+except ZeroDivisionError:
+    z += 1
+print('div-zero', z)
+
+# ---- 比较分支：先 int 稳定循环（II 特化），再 float 稳定循环（FF 特化），再慢路径 ----
+cmp_i_ok = True
+for i in range(30):
+    if c_lt(i, 10) != (1 if i < 10 else 0):
+        cmp_i_ok = False
+    if c_le(i, 10) != (1 if i <= 10 else 0):
+        cmp_i_ok = False
+    if c_gt(i, 10) != (1 if i > 10 else 0):
+        cmp_i_ok = False
+    if c_ge(i, 10) != (1 if i >= 10 else 0):
+        cmp_i_ok = False
+    if c_eq(i, 10) != (1 if i == 10 else 0):
+        cmp_i_ok = False
+    if c_ne(i, 10) != (1 if i != 10 else 0):
+        cmp_i_ok = False
+cmp_f_ok = True
+for i in range(30):
+    x = float(i) + 0.25
+    y = 10.5
+    if c_lt(x, y) != (1 if x < y else 0):
+        cmp_f_ok = False
+    if c_le(x, y) != (1 if x <= y else 0):
+        cmp_f_ok = False
+    if c_gt(x, y) != (1 if x > y else 0):
+        cmp_f_ok = False
+    if c_ge(x, y) != (1 if x >= y else 0):
+        cmp_f_ok = False
+    if c_eq(x, y) != (1 if x == y else 0):
+        cmp_f_ok = False
+    if c_ne(x, y) != (1 if x != y else 0):
+        cmp_f_ok = False
+print('cmp-int', cmp_i_ok, 'cmp-float', cmp_f_ok)
+print('cmp-slow', c_lt('a', 'b'), c_le('a', 'b'), c_gt('a', 'b'),
+      c_ge('a', 'b'), c_eq('a', 'b'), c_ne('a', 'b'))
+err = 0
+try:
+    c_lt(1, 'a')
+except TypeError:
+    err += 1
+print('cmp-err', err)
+
+s1 = sys._ic_stats()
+print('quicken', s1['quicken_specializations'] > s0['quicken_specializations'])
