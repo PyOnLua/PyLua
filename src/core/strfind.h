@@ -439,6 +439,18 @@ STRFIND_KEEP_BRANCH inline int64_t default_rfind(const char *s, int64_t n, const
     return -1;
 }
 
+// 短针按码点数判：CPython 的 m < 6 在它“1 字节/码点”的内部表示下就是“不足 6 个码点”。UTF-8 下 2 个汉字
+// 是 6 字节，按字节判会被送进 two_way——它在多字节文本上失配后每次只前进 1 字节（实测 0.44 ns/字节，
+// default_find 靠布隆跳步 0.089 ns/字节）。只在 6 <= m < 36 时数一遍针里的起始字节（非续字节）。
+inline bool needle_short_by_cps(const char *p, int64_t m) {
+    if (m < 6 || m >= 36)
+        return false;
+    int64_t cps = 0;
+    for (int64_t i = 0; i < m; i++)
+        cps += (((uint8_t)p[i]) & 0xC0) != 0x80;
+    return cps < 6;
+}
+
 // ---- 入口（CPython FASTSEARCH 分派逻辑） ----
 
 inline int64_t fastsearch(const char *s, int64_t n, const char *p, int64_t m, int64_t maxcount, int mode) {
@@ -460,7 +472,7 @@ inline int64_t fastsearch(const char *s, int64_t n, const char *p, int64_t m, in
     }
 
     if (mode != FAST_RSEARCH) {
-        if (n < 2500 || (m < 100 && n < 30000) || m < 6) {
+        if (n < 2500 || (m < 100 && n < 30000) || m < 6 || needle_short_by_cps(p, m)) {
             return default_find(s, n, p, m, maxcount, mode);
         } else if ((m >> 2) * 3 < (n >> 2)) {
             // 33% 阈值（防溢出移位形态同 CPython）：针占比足够小时，two_way 的O(m) 预处理成本必然回收
