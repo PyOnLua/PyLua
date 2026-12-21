@@ -13,18 +13,19 @@
 // 查找失败回落 RuntimeError。值语义保持原样：fetchone 无行 → None，
 // fetchmany 空 → []，"没有数据" 不进异常通道。
 //
-// 生命周期：连接/游标对象共享 Conn 引用计数（游标持 Conn 指针）；连接 free 只
-// close_v2（deferred 关闭，SQLite 负责后续回滚）；游标 free 只 finalize。
-// free 钩子内不触碰任何 VM API。
+// 生命周期：Conn（连接状态 + sqlite3 句柄属主）由 Connection 插件对象与各游标以 shared_ptr
+// 共享所有权；连接 free 只释放共享引用（最后一个引用归零时 close_v2：deferred 关闭，SQLite
+// 负责后续回滚）；游标 free 只 finalize 语句再释放共享引用。free 钩子内不触碰任何 VM API。
 // ============================================================================
 
-#include "host/pylua_ext.h"
+#include "host/pylua_ext.hpp"
 
 #include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <mutex>
 #include <string.h>
 
 #ifdef _WIN32
@@ -36,6 +37,8 @@ typedef HMODULE lib_t;
 #include <dlfcn.h>
 typedef void *lib_t;
 #endif
+
+using pylua::MallocPtr;
 
 // ---------------------------------------------------------------- SQLite 最小函数表
 // 不包含 sqlite3.h：仅按 C ABI 声明用到的符号（与 ssl_core.cpp 同法）。
@@ -146,20 +149,11 @@ typedef struct SqliteApi {
 } SqliteApi;
 
 static SqliteApi g;
-static lib_t g_lib;
+static lib_t g_lib; // 进程常驻：不卸载（g 的函数指针指向库内）
 static int g_ok;
 static char g_err[256];
 
-#ifdef _WIN32
-static SRWLOCK g_lock = SRWLOCK_INIT;
-#define LK() AcquireSRWLockExclusive(&g_lock)
-#define UL() ReleaseSRWLockExclusive(&g_lock)
-#else
-#include <pthread.h>
-static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-#define LK() pthread_mutex_lock(&g_lock)
-#define UL() pthread_mutex_unlock(&g_lock)
-#endif
+static std::mutex g_lock; // 串行化并发首次加载
 
 static void *g_sym(const char *name) {
 #ifdef _WIN32
@@ -241,9 +235,8 @@ static void api_init(void) {
     };
     const char *missing = NULL;
     size_t i;
-    LK();
+    std::lock_guard<std::mutex> lock(g_lock); // 各出口自动解锁
     if (g_ok || g_lib) {
-        UL();
         return;
     }
     for (i = 0; i < sizeof names / sizeof names[0]; i++) {
@@ -253,7 +246,6 @@ static void api_init(void) {
     }
     if (!g_lib) {
         snprintf(g_err, sizeof g_err, "SQLite library not found");
-        UL();
         return;
     }
     SYM(open_v2, "sqlite3_open_v2");
@@ -308,11 +300,9 @@ static void api_init(void) {
         missing = NULL;
     if (missing) {
         snprintf(g_err, sizeof g_err, "SQLite symbol missing: %s", missing);
-        UL();
         return;
     }
     g_ok = 1;
-    UL();
 }
 
 // ---------------------------------------------------------------- 错误映射（设计 §7）
@@ -394,97 +384,145 @@ static const char *errorname_of(int ext) {
 
 // ---------------------------------------------------------------- 对象
 
-typedef struct Conn {
-    sqlite3 *db;
-    int refs;
-    int closed;
-    int close_called;
-    int last_ext;
-    int active; // 进行中的原生操作数：期间不得 close/create_function 破坏连接
-} Conn;
+// sqlite3 连接句柄属主（RAII）：close() 即 close_v2（deferred 关闭：未 finalize 的语句仍
+// 有效，最后一条 finalize 后真正释放）并置空——close_v2 后连接句柄不可再用（防
+// total_changes/lastrowid 等 UAF）。析构时未关闭则补关；重复 close 为空操作。
+class SqliteDb {
+public:
+    SqliteDb() = default;
+    ~SqliteDb() { close(); }
+    SqliteDb(const SqliteDb &) = delete;
+    SqliteDb &operator=(const SqliteDb &) = delete;
+    // 接管 open_v2 的产物（之前若持有句柄先关闭）。
+    void adopt(sqlite3 *h) noexcept {
+        close();
+        h_ = h;
+    }
+    void close() noexcept {
+        if (h_) {
+            if (g.close_v2)
+                g.close_v2(h_);
+            h_ = nullptr;
+        }
+    }
+    sqlite3 *get() const { return h_; }
+    explicit operator bool() const { return h_ != nullptr; }
+    // 交出句柄（不再负责关闭）：移交给另一个属主时使用。
+    sqlite3 *release() noexcept {
+        sqlite3 *h = h_;
+        h_ = nullptr;
+        return h;
+    }
 
-typedef struct Cur {
-    Conn *conn;
-    sqlite3_stmt *st;
-    int closed;
-    int done;
-    int is_dml;
-    int ncols;
-    int busy;        // 本游标原生操作重入计数（execute/fetch/reset/close 互斥）
-    uint64_t st_gen; // st 每次安装/收掉递增：跨脚本回调识别 ABA/替换
-} Cur;
+private:
+    sqlite3 *h_ = nullptr;
+};
+
+// 连接状态：由 Connection 插件对象（ConnObj）与各游标以 shared_ptr 共享所有权；最后一个
+// 引用归零时 ~Conn 补关连接（xDestroy 在 free 钩子阶段释放 UDF 持久句柄所有权）。
+struct Conn {
+    SqliteDb db;    // 连接句柄属主
+    int closed = 0;
+    int last_ext = 0;
+    int active = 0; // 进行中的原生操作数：期间不得 close/create_function 破坏连接
+};
+
+// Connection 插件对象（hooks 的 self）：对 Conn 的一个共享引用。
+struct ConnObj {
+    std::shared_ptr<Conn> conn;
+};
+
+// sqlite3 语句属主（RAII）：reset()/析构即 finalize。
+class SqlStmt {
+public:
+    SqlStmt() = default;
+    ~SqlStmt() { reset(); }
+    SqlStmt(const SqlStmt &) = delete;
+    SqlStmt &operator=(const SqlStmt &) = delete;
+    // 换持：先 finalize 旧语句再接管 st（st 为空 = 只收掉）。
+    void reset(sqlite3_stmt *st = nullptr) noexcept {
+        if (h_)
+            g.finalize(h_);
+        h_ = st;
+    }
+    sqlite3_stmt *get() const { return h_; }
+    explicit operator bool() const { return h_ != nullptr; }
+    // 交出语句（不再负责 finalize）：安装到游标的 SqlStmt 时使用。
+    sqlite3_stmt *release() noexcept {
+        sqlite3_stmt *st = h_;
+        h_ = nullptr;
+        return st;
+    }
+
+private:
+    sqlite3_stmt *h_ = nullptr;
+};
+
+struct Cur {
+    std::shared_ptr<Conn> conn; // 共享连接：声明在 st 之前 → 析构时先 finalize 语句、再释放连接引用
+    SqlStmt st;                 // 当前语句属主
+    int closed = 0;
+    int done = 0;
+    int is_dml = 0;
+    int ncols = 0;
+    int busy = 0;    // 本游标原生操作重入计数（execute/fetch/reset/close 互斥）
+    uint64_t st_gen = 0; // st 每次安装/收掉递增：跨脚本回调识别 ABA/替换
+};
 
 // 操作级忙守卫：只保护“会执行脚本或推进原生状态”的窗口；不是线程锁。
 // 同一游标重入直接拒绝，另一游标/连接上的正常操作仍可继续（连接 close 由 active 拦截）。
 struct CurBusyGuard {
-    Cur *cu;
-    explicit CurBusyGuard(Cur *c) : cu(c) { cu->busy++; }
+    Cur &cu;
+    explicit CurBusyGuard(Cur &c) : cu(c) { cu.busy++; }
     ~CurBusyGuard() {
-        if (cu->busy)
-            cu->busy--;
+        if (cu.busy)
+            cu.busy--;
     }
     CurBusyGuard(const CurBusyGuard &) = delete;
     CurBusyGuard &operator=(const CurBusyGuard &) = delete;
 };
 struct ConnActiveGuard {
-    Conn *c;
-    explicit ConnActiveGuard(Conn *conn) : c(conn) { c->active++; }
+    Conn &c;
+    explicit ConnActiveGuard(Conn &conn) : c(conn) { c.active++; }
     ~ConnActiveGuard() {
-        if (c->active)
-            c->active--;
+        if (c.active)
+            c.active--;
     }
     ConnActiveGuard(const ConnActiveGuard &) = delete;
     ConnActiveGuard &operator=(const ConnActiveGuard &) = delete;
 };
 
-static void cur_set_stmt(Cur *cu, sqlite3_stmt *st) {
-    cu->st = st;
-    cu->st_gen++;
+static void cur_set_stmt(Cur &cu, sqlite3_stmt *st) {
+    cu.st.reset(st);
+    cu.st_gen++;
 }
-static void cur_finalize_stmt(Cur *cu) {
-    if (cu->st)
-        g.finalize(cu->st);
-    cu->st = NULL;
-    cu->st_gen++;
+static void cur_finalize_stmt(Cur &cu) {
+    cu.st.reset();
+    cu.st_gen++;
 }
 // 回调/safepoint 后状态校验：closed、连接、语句身份与代际都必须未变。
-static int cur_state_same(const Cur *cu, sqlite3_stmt *st0, uint64_t gen0) {
-    return !cu->closed && cu->conn && !cu->conn->closed && cu->st == st0 && cu->st_gen == gen0;
+// st0 是入口保存的语句句柄（C 库句柄，只作身份比较、不解引用：重入 finalize 后可能悬垂，
+// 所以必须连同 st_gen 一起比对）。
+static int cur_state_same(const Cur &cu, sqlite3_stmt *st0, uint64_t gen0) {
+    return !cu.closed && cu.conn && !cu.conn->closed && cu.st.get() == st0 && cu.st_gen == gen0;
 }
 
-static void conn_release(Conn *c) {
-    if (!c)
-        return;
-    if (--c->refs == 0) {
-        if (c->db && !c->close_called) {
-            c->close_called = 1;
-            g.close_v2(c->db);
-        }
-        free(c);
-    }
+static void conn_do_close(Conn &c) {
+    c.closed = 1;
+    c.db.close();
 }
 
-static void conn_do_close(Conn *c) {
-    if (!c)
-        return;
-    c->closed = 1;
-    if (c->db && !c->close_called) {
-        c->close_called = 1;
-        g.close_v2(c->db); // deferred：未 finalize 的语句仍有效，最后一条 finalize 后真正释放
-        c->db = NULL;      // close_v2 后连接句柄不可再用（防 total_changes/lastrowid 等 UAF）
-    }
-}
-
+// c 可空：未附着连接（或连接已关）时仅按返回码报错。
 static void raise_sqlite(const pyl_ApiV1 *api, pyl_vm *vm, Conn *c, int rc) {
     const char *msg = NULL;
     int primary = rc & 0xff;
     int ext = rc;
     if (c && c->db) {
-        ext = g.extended_errcode ? g.extended_errcode(c->db) : g.errcode(c->db);
+        ext = g.extended_errcode ? g.extended_errcode(c->db.get()) : g.errcode(c->db.get());
         if (ext)
             primary = ext & 0xff;
         c->last_ext = ext;
-        msg = g.errmsg(c->db);
+        msg = g.errmsg(c->db.get());
     }
     if (!msg)
         msg = g.errstr ? g.errstr(rc) : NULL;
@@ -512,31 +550,27 @@ static void raise_sqlite(const pyl_ApiV1 *api, pyl_vm *vm, Conn *c, int rc) {
 
 // ---------------------------------------------------------------- 参数与值
 
-static int cur_check_open(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu) {
-    if (cu->closed) {
+static int cur_check_open(const pyl_ApiV1 *api, pyl_vm *vm, Cur &cu) {
+    if (cu.closed) {
         raise_prog(api, vm, "Cannot operate on a closed cursor.");
         return 0;
     }
-    if (!cu->conn || cu->conn->closed) {
+    if (!cu.conn || cu.conn->closed) {
         raise_prog(api, vm, "Cannot operate on a closed database.");
         return 0;
     }
     return 1;
 }
 // 只对会推进/替换/收掉语句的操作拒绝重入；description/rowcount 等纯读不走这里。
-static int cur_check_idle(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu, const char *who) {
-    if (cu->busy) {
+static int cur_check_idle(const pyl_ApiV1 *api, pyl_vm *vm, Cur &cu, const char *who) {
+    if (cu.busy) {
         raise_fmt(api, vm, "ProgrammingError", "Recursive use of cursors not allowed (%s).", who);
         return 0;
     }
     return 1;
 }
-static int conn_check_idle(const pyl_ApiV1 *api, pyl_vm *vm, Conn *c, const char *who) {
-    if (!c) {
-        raise_prog(api, vm, "Cannot operate on a closed database.");
-        return 0;
-    }
-    if (c->active) {
+static int conn_check_idle(const pyl_ApiV1 *api, pyl_vm *vm, Conn &c, const char *who) {
+    if (c.active) {
         raise_fmt(api, vm, "ProgrammingError", "Cannot %s while the connection is in use.", who);
         return 0;
     }
@@ -581,27 +615,27 @@ static const char *value_type_name(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v
     }
 }
 
-// 绑定失败收口：raise_* 会抛异常，语句必须先收掉——否则 cu->st 带着部分绑定
+// 绑定失败收口：raise_* 会抛异常，语句必须先收掉——否则 cu.st.get() 带着部分绑定
 // 留在游标上，后续 fetch 会以 NULL 参数真正执行（CPython 绑定失败不留可执行语句）。
-static void bind_abort(Cur *cu) {
-    if (cu->st)
+static void bind_abort(Cur &cu) {
+    if (cu.st)
         cur_finalize_stmt(cu);
-    cu->done = 1;
+    cu.done = 1;
 }
 
 // 绑定值：None/bool/int/float/str/bytes（脚本已把 bytearray/memoryview 归一到 bytes）。
 // 0 = 成功，-1 = 已登记 pending（调用方必须立即 return）。
-static int bind_value(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu, int idx, pyl_value v) {
+static int bind_value(const pyl_ApiV1 *api, pyl_vm *vm, Cur &cu, int idx, pyl_value v) {
     int t = api->type(vm, v);
     int rc = SQL_OK;
     switch (t) {
     case PYL_T_NONE:
-        rc = g.bind_null(cu->st, idx);
+        rc = g.bind_null(cu.st.get(), idx);
         break;
     case PYL_T_BOOL: {
         int ok = 0;
         int64_t x = api->as_int(vm, v, &ok);
-        rc = g.bind_int64(cu->st, idx, ok && x != 0 ? 1 : 0);
+        rc = g.bind_int64(cu.st.get(), idx, ok && x != 0 ? 1 : 0);
         break;
     }
     case PYL_T_INT: {
@@ -612,7 +646,7 @@ static int bind_value(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu, int idx, pyl_va
             raise_builtin(api, vm, "OverflowError", "Python int too large to convert to SQLite INTEGER");
             return -1;
         }
-        rc = g.bind_int64(cu->st, idx, (long long)x);
+        rc = g.bind_int64(cu.st.get(), idx, (long long)x);
         break;
     }
     case PYL_T_FLOAT: {
@@ -623,7 +657,7 @@ static int bind_value(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu, int idx, pyl_va
             raise_cls(api, vm, "DataError", "could not convert parameter to float");
             return -1;
         }
-        rc = g.bind_double(cu->st, idx, d);
+        rc = g.bind_double(cu.st.get(), idx, d);
         break;
     }
     case PYL_T_STR: {
@@ -634,7 +668,7 @@ static int bind_value(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu, int idx, pyl_va
             raise_cls(api, vm, "DataError", "string larger than 2GB");
             return -1;
         }
-        rc = g.bind_text(cu->st, idx, s ? s : "", (int)n, SQL_TRANSIENT);
+        rc = g.bind_text(cu.st.get(), idx, s ? s : "", (int)n, SQL_TRANSIENT);
         break;
     }
     case PYL_T_BYTES: {
@@ -647,7 +681,7 @@ static int bind_value(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu, int idx, pyl_va
         }
         // 空 bytes/bytearray 的 data 指针可为 NULL：SQLite 把 NULL 缓冲当 SQL NULL，
         // 必须给非空指针才绑成零长度 BLOB（CPython 同语义）。
-        rc = g.bind_blob(cu->st, idx, p ? p : "", (int)n, SQL_TRANSIENT);
+        rc = g.bind_blob(cu.st.get(), idx, p ? p : "", (int)n, SQL_TRANSIENT);
         break;
     }
     default:
@@ -658,70 +692,68 @@ static int bind_value(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu, int idx, pyl_va
     }
     if (rc != SQL_OK) {
         bind_abort(cu);
-        raise_sqlite(api, vm, cu->conn, rc);
+        raise_sqlite(api, vm, cu.conn.get(), rc);
         return -1;
     }
     return 0;
 }
 
 // dict 参数：按绑定参数名查找（仅去 : @ $ 前缀；?NNN 保留 ? 前缀，CPython 同）
-static int bind_named(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu, pyl_value params, int nbind) {
+static int bind_named(const pyl_ApiV1 *api, pyl_vm *vm, Cur &cu, pyl_value params, int nbind) {
     int i;
-    sqlite3_stmt *st0 = cu->st; // 全程目标语句：gc_poll/getitem 重入不得换语句
-    uint64_t gen0 = cu->st_gen;
+    sqlite3_stmt *st0 = cu.st.get(); // 全程目标语句：gc_poll/getitem 重入不得换语句
+    uint64_t gen0 = cu.st_gen;
     for (i = 1; i <= nbind; i++) {
         const char *pname;
         const char *key;
         size_t klen;
         uint32_t tmark = api->temp_mark(vm); // 本参的临时句柄（kv/val）绑定后即释放
         char stackbuf[256];
-        char *pnamebuf = stackbuf; // 超长参数名动态分配：pname 指向 stmt 内存，重入 finalize 后悬垂
+        // 超长参数名走堆（MallocPtr 持有：本轮迭代的每个出口都释放，不再逐条手写 free）。
+        // pnamebuf 指向 stmt 内存的副本：重入 finalize 后 pname 悬垂，错误文案与绑定键都用副本。
+        MallocPtr<char> heapbuf;
+        char *pnamebuf = stackbuf; // 指向副本（栈缓冲或本轮堆缓冲）：错误文案用完整参数名
         pyl_value kv, val;
         int err = 0;
         if (!cur_state_same(cu, st0, gen0)) {
             raise_prog(api, vm, "Cannot operate on a closed cursor.");
             return -1;
         }
-        pname = g.bind_parameter_name(cu->st, i);
+        pname = g.bind_parameter_name(cu.st.get(), i);
         if (!pname) {
             bind_abort(cu);
             raise_fmt(api, vm, "ProgrammingError",
                       "Binding %d has no name, but you supplied a dictionary (which has only names).", i);
             return -1;
         }
-        // 错误文案与绑定键都用副本：gc_poll/getitem（可重入 finalize）之后不得再碰 stmt 内存
         {
             size_t plen = strlen(pname);
             if (plen >= sizeof stackbuf) {
-                pnamebuf = (char *)malloc(plen + 1);
-                if (!pnamebuf) {
+                heapbuf.reset(static_cast<char *>(malloc(plen + 1)));
+                if (!heapbuf) {
                     bind_abort(cu);
                     raise_builtin(api, vm, "MemoryError", "out of memory");
                     return -1;
                 }
+                pnamebuf = heapbuf.get();
             }
             memcpy(pnamebuf, pname, plen);
             pnamebuf[plen] = 0;
+            key = pnamebuf;
         }
-        key = pnamebuf;
         if (*key == ':' || *key == '@' || *key == '$')
             key++;
         klen = strlen(key);
         if ((i & 1023) == 0) {
             api->gc_poll(vm); // params 在实参区有根；kv 是句柄（本身即根）
             if (!cur_state_same(cu, st0, gen0)) {
-                if (pnamebuf != stackbuf)
-                    free(pnamebuf);
                 raise_prog(api, vm, "Cannot operate on a closed cursor.");
                 return -1;
             }
         }
         kv = api->new_str(vm, key, klen);
-        if (api->pending(vm)) {
-            if (pnamebuf != stackbuf)
-                free(pnamebuf);
+        if (api->pending(vm))
             return -1;
-        }
         val = api->getitem(vm, params, kv, &err);
         if (err) {
             // 先格式化进栈副本再收语句（finalize 后 pname 失效）
@@ -729,39 +761,28 @@ static int bind_named(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu, pyl_value param
             snprintf(m2, sizeof m2, "You did not supply a value for binding parameter %s.", pnamebuf);
             bind_abort(cu);
             raise_cls(api, vm, "ProgrammingError", m2);
-            if (pnamebuf != stackbuf)
-                free(pnamebuf);
             return -1;
         }
         if (!cur_state_same(cu, st0, gen0)) {
             // 重入 getitem 期间 close()/execute() 已收掉或换掉语句：不能再向旧句柄绑定
-            if (pnamebuf != stackbuf)
-                free(pnamebuf);
             raise_prog(api, vm, "Cannot operate on a closed cursor.");
             return -1;
         }
-        if (bind_value(api, vm, cu, i, val) < 0) {
-            if (pnamebuf != stackbuf)
-                free(pnamebuf);
+        if (bind_value(api, vm, cu, i, val) < 0)
             return -1;
-        }
         if (!cur_state_same(cu, st0, gen0)) {
-            if (pnamebuf != stackbuf)
-                free(pnamebuf);
             raise_prog(api, vm, "Cannot operate on a closed cursor.");
             return -1;
         }
-        if (pnamebuf != stackbuf)
-            free(pnamebuf);
         api->temp_release(vm, tmark);
     }
     return 0;
 }
 
-static int bind_positional(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu, pyl_value params, int nbind) {
+static int bind_positional(const pyl_ApiV1 *api, pyl_vm *vm, Cur &cu, pyl_value params, int nbind) {
     int err = 0;
-    sqlite3_stmt *st0 = cu->st;
-    uint64_t gen0 = cu->st_gen;
+    sqlite3_stmt *st0 = cu.st.get();
+    uint64_t gen0 = cu.st_gen;
     int64_t n = api->len(vm, params, &err);
     int i;
     if (err) {
@@ -814,8 +835,8 @@ static int bind_positional(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu, pyl_value 
 }
 
 // 参数形状分发：dict → 命名；list/tuple → 位置；None/未给 → 仅当语句无参数时合法
-static int bind_all(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu, pyl_value params) {
-    int nbind = g.bind_parameter_count(cu->st);
+static int bind_all(const pyl_ApiV1 *api, pyl_vm *vm, Cur &cu, pyl_value params) {
+    int nbind = g.bind_parameter_count(cu.st.get());
     int t = params == PYL_UNDEF ? PYL_T_NONE : api->type(vm, params);
     if (t == PYL_T_NONE) {
         if (nbind > 0) {
@@ -934,22 +955,21 @@ static int exec_sql(sqlite3 *db, const char *sql, int nbytes) {
     int remain = nbytes;
     int rc = SQL_OK;
     while (remain > 0) {
-        sqlite3_stmt *st = NULL;
+        SqlStmt st; // 本条语句属主：所有出口 finalize
+        sqlite3_stmt *stp = NULL;
         const char *tail = NULL;
-        rc = g.prepare_v2(db, cur, remain, &st, &tail);
-        if (rc != SQL_OK) {
-            if (st)
-                g.finalize(st);
-            return rc;
-        }
+        rc = g.prepare_v2(db, cur, remain, &stp, &tail);
+        st.reset(stp);
+        if (rc != SQL_OK)
+            return rc; // 失败的 prepare 可能留下半成品语句：st 析构时 finalize
         if (st) {
             // 多行语句须消费到 DONE，不能只 step 一次（M20）
             do {
-                rc = g.step(st);
+                rc = g.step(st.get());
             } while (rc == SQL_ROW);
             if (rc == SQL_DONE)
                 rc = SQL_OK;
-            g.finalize(st);
+            st.reset();
             if (rc != SQL_OK)
                 return rc;
         }
@@ -967,24 +987,24 @@ static int exec_sql(sqlite3 *db, const char *sql, int nbytes) {
 
 // ---------------------------------------------------------------- 行值
 
-static pyl_value make_row(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu) {
-    int n = cu->ncols;
+static pyl_value make_row(const pyl_ApiV1 *api, pyl_vm *vm, Cur &cu) {
+    int n = cu.ncols;
     int i;
     pyl_value row = api->new_list(vm);
     // 精确根：new_str/new_bytes 只分配、list_push 只扩容，均不产 safepoint；
     // 列值一建出即入 row，row 无需逐列挂根。
     for (i = 0; i < n; i++) {
         pyl_value v;
-        switch (g.column_type(cu->st, i)) {
+        switch (g.column_type(cu.st.get(), i)) {
         case 1: // SQLITE_INTEGER
-            v = api->new_int(vm, (int64_t)g.column_int64(cu->st, i));
+            v = api->new_int(vm, (int64_t)g.column_int64(cu.st.get(), i));
             break;
         case 2: // SQLITE_FLOAT
-            v = api->new_float(g.column_double(cu->st, i));
+            v = api->new_float(g.column_double(cu.st.get(), i));
             break;
         case 3: { // SQLITE_TEXT：先 text() 再 bytes()（转换后再取字节长）
-            const unsigned char *p = g.column_text(cu->st, i);
-            int nb = g.column_bytes(cu->st, i);
+            const unsigned char *p = g.column_text(cu.st.get(), i);
+            int nb = g.column_bytes(cu.st.get(), i);
             if (!p && nb > 0) {
                 raise_builtin(api, vm, "MemoryError", "out of memory");
                 return PYL_UNDEF;
@@ -993,8 +1013,8 @@ static pyl_value make_row(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu) {
             break;
         }
         case 4: { // SQLITE_BLOB：先 blob() 再 bytes()；空 blob 的 p 可能为 NULL 但 nb==0
-            const void *p = g.column_blob(cu->st, i);
-            int nb = g.column_bytes(cu->st, i);
+            const void *p = g.column_blob(cu.st.get(), i);
+            int nb = g.column_bytes(cu.st.get(), i);
             if (!p && nb > 0) {
                 raise_builtin(api, vm, "MemoryError", "out of memory");
                 return PYL_UNDEF;
@@ -1017,15 +1037,15 @@ static pyl_value make_row(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu) {
 // 取一行：1 = 有行，0 = 耗尽，-1 = step 失败（*err_rc 为 SQLite 返回码）。
 // 失败不在此抛错：由取行调用方统一 raise_sqlite
 // （errmsg 在释放前后一致——中间不调 SQLite）。
-static int step_into_row(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu, pyl_value *out, int *err_rc) {
+static int step_into_row(const pyl_ApiV1 *api, pyl_vm *vm, Cur &cu, pyl_value *out, int *err_rc) {
     int rc;
-    sqlite3_stmt *st0 = cu->st;
-    uint64_t gen0 = cu->st_gen;
-    if (cu->done || !st0) {
+    sqlite3_stmt *st0 = cu.st.get();
+    uint64_t gen0 = cu.st_gen;
+    if (cu.done || !st0) {
         *out = PYL_NONE;
         return 0;
     }
-    rc = g.step(cu->st);
+    rc = g.step(cu.st.get());
     if (!cur_state_same(cu, st0, gen0)) {
         raise_prog(api, vm, "Cannot operate on a closed cursor.");
         return -2;
@@ -1037,7 +1057,7 @@ static int step_into_row(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu, pyl_value *o
         return 1;
     }
     if (rc == SQL_DONE) {
-        cu->done = 1;
+        cu.done = 1;
         *out = PYL_NONE;
         return 0;
     }
@@ -1048,11 +1068,10 @@ static int step_into_row(const pyl_ApiV1 *api, pyl_vm *vm, Cur *cu, pyl_value *o
 // ---------------------------------------------------------------- 游标方法
 
 static pyl_value cur_execute(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Cur *cu = (Cur *)user;
+    Cur &cu = *static_cast<Cur *>(user);
     pyl_value params, begin_mode, dml_only;
     const char *sql = NULL;
     size_t sqllen = 0;
-    sqlite3_stmt *st = NULL;
     const char *tail = NULL;
     int64_t dml = 1;
     int rc;
@@ -1063,7 +1082,7 @@ static pyl_value cur_execute(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
     if (!cur_check_idle(api, vm, cu, "execute"))
         return PYL_UNDEF;
     CurBusyGuard busy(cu);
-    ConnActiveGuard active(cu->conn);
+    ConnActiveGuard active(*cu.conn);
     if (nargs < 1) {
         api->raise(vm, "_sqlite3: execute(sql, params, begin_mode, dml_only)");
         return PYL_UNDEF;
@@ -1091,22 +1110,24 @@ static pyl_value cur_execute(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
     }
 
     // 旧语句 finalize（结果集不再可读；CPython 同）
-    if (cu->st)
+    if (cu.st)
         cur_finalize_stmt(cu);
-    cu->done = 0;
-    cu->is_dml = 0;
-    cu->ncols = 0;
+    cu.done = 0;
+    cu.is_dml = 0;
+    cu.ncols = 0;
 
-    rc = g.prepare_v2(cu->conn->db, sql, (int)sqllen, &st, &tail);
+    // 新语句由 st 持有至安装到游标（cur_set_stmt）；此前的每个出口都 finalize。
+    SqlStmt st;
+    sqlite3_stmt *stp = NULL;
+    rc = g.prepare_v2(cu.conn->db.get(), sql, (int)sqllen, &stp, &tail);
+    st.reset(stp);
     if (rc != SQL_OK) {
-        if (st)
-            g.finalize(st);
-        raise_sqlite(api, vm, cu->conn, rc);
+        st.reset(); // 失败的 prepare 可能留下半成品语句：先收掉再报错
+        raise_sqlite(api, vm, cu.conn.get(), rc);
         return PYL_UNDEF;
     }
     if (tail && tail < sql + sqllen && tail_has_sql(tail, (size_t)(sql + sqllen - tail))) {
-        if (st)
-            g.finalize(st);
+        st.reset();
         raise_prog(api, vm, "You can only execute one statement at a time.");
         return PYL_UNDEF;
     }
@@ -1116,11 +1137,11 @@ static pyl_value cur_execute(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
         items[1] = api->new_int(vm, 0);
         return api->new_tuple(vm, items, 2);
     }
-    cur_set_stmt(cu, st);
-    sqlite3_stmt *st0 = cu->st;
-    uint64_t gen0 = cu->st_gen;
-    cu->is_dml = sql_is_dml(sql, sqllen);
-    cu->ncols = g.column_count(st);
+    cur_set_stmt(cu, st.release());
+    sqlite3_stmt *st0 = cu.st.get();
+    uint64_t gen0 = cu.st_gen;
+    cu.is_dml = sql_is_dml(sql, sqllen);
+    cu.ncols = g.column_count(st0);
 
     if (bind_all(api, vm, cu, params) < 0)
         return PYL_UNDEF;
@@ -1133,12 +1154,12 @@ static pyl_value cur_execute(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
     if (begin_mode != PYL_NONE && api->type(vm, begin_mode) == PYL_T_STR) {
         size_t blen = 0;
         const char *bsql = api->str_data(vm, begin_mode, &blen);
-        if (bsql && blen > 0 && g.get_autocommit(cu->conn->db) && (!dml || cu->is_dml)) {
-            rc = exec_sql(cu->conn->db, bsql, (int)blen);
+        if (bsql && blen > 0 && g.get_autocommit(cu.conn->db.get()) && (!dml || cu.is_dml)) {
+            rc = exec_sql(cu.conn->db.get(), bsql, (int)blen);
             if (rc != SQL_OK) {
                 if (cur_state_same(cu, st0, gen0))
                     cur_finalize_stmt(cu); // 清掉已挂目标语句（M20）
-                raise_sqlite(api, vm, cu->conn, rc);
+                raise_sqlite(api, vm, cu.conn.get(), rc);
                 return PYL_UNDEF;
             }
             if (!cur_state_same(cu, st0, gen0)) {
@@ -1149,11 +1170,11 @@ static pyl_value cur_execute(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
     }
 
     // 无结果列的语句（DDL/DML）：execute 即执行到 DONE（CPython 同）；有列则留待 fetch
-    if (cu->ncols == 0) {
-        rc = g.step(cu->st);
-        cu->done = 1;
+    if (cu.ncols == 0) {
+        rc = g.step(cu.st.get());
+        cu.done = 1;
         if (rc != SQL_DONE && rc != SQL_ROW) {
-            raise_sqlite(api, vm, cu->conn, rc);
+            raise_sqlite(api, vm, cu.conn.get(), rc);
             return PYL_UNDEF;
         }
         if (!cur_state_same(cu, st0, gen0)) {
@@ -1164,18 +1185,17 @@ static pyl_value cur_execute(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
 
     {
         pyl_value items[2];
-        items[0] = api->new_int(vm, cu->is_dml ? 1 : 0);
-        items[1] = api->new_int(vm, cu->ncols);
+        items[0] = api->new_int(vm, cu.is_dml ? 1 : 0);
+        items[1] = api->new_int(vm, cu.ncols);
         return api->new_tuple(vm, items, 2);
     }
 }
 
 static pyl_value cur_executemany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Cur *cu = (Cur *)user;
+    Cur &cu = *static_cast<Cur *>(user);
     pyl_value begin_mode, seq;
     const char *sql = NULL;
     size_t sqllen = 0;
-    sqlite3_stmt *st = NULL;
     const char *tail = NULL;
     int64_t total = 0;
     int64_t i, count;
@@ -1187,7 +1207,7 @@ static pyl_value cur_executemany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     if (!cur_check_idle(api, vm, cu, "executemany"))
         return PYL_UNDEF;
     CurBusyGuard busy(cu);
-    ConnActiveGuard active(cu->conn);
+    ConnActiveGuard active(*cu.conn);
     if (nargs < 2) {
         api->raise(vm, "_sqlite3: executemany(sql, seq, begin_mode)");
         return PYL_UNDEF;
@@ -1218,33 +1238,35 @@ static pyl_value cur_executemany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
         return PYL_UNDEF;
     }
 
-    if (cu->st)
+    if (cu.st)
         cur_finalize_stmt(cu);
-    cu->done = 0;
-    cu->is_dml = 0;
-    cu->ncols = 0;
+    cu.done = 0;
+    cu.is_dml = 0;
+    cu.ncols = 0;
 
-    rc = g.prepare_v2(cu->conn->db, sql, (int)sqllen, &st, &tail);
+    // 新语句由 st 持有至安装到游标（cur_set_stmt）；此前的每个出口都 finalize。
+    SqlStmt st;
+    sqlite3_stmt *stp = NULL;
+    rc = g.prepare_v2(cu.conn->db.get(), sql, (int)sqllen, &stp, &tail);
+    st.reset(stp);
     if (rc != SQL_OK) {
-        if (st)
-            g.finalize(st);
-        raise_sqlite(api, vm, cu->conn, rc);
+        st.reset();
+        raise_sqlite(api, vm, cu.conn.get(), rc);
         return PYL_UNDEF;
     }
     if (tail && tail < sql + sqllen && tail_has_sql(tail, (size_t)(sql + sqllen - tail))) {
-        if (st)
-            g.finalize(st);
+        st.reset();
         raise_prog(api, vm, "You can only execute one statement at a time.");
         return PYL_UNDEF;
     }
     if (!st)
         return api->new_int(vm, 0);
-    cur_set_stmt(cu, st);
-    cu->is_dml = sql_is_dml(sql, sqllen);
-    cu->ncols = g.column_count(st);
-    if (!cu->is_dml) {
+    cur_set_stmt(cu, st.release());
+    cu.is_dml = sql_is_dml(sql, sqllen);
+    cu.ncols = g.column_count(cu.st.get());
+    if (!cu.is_dml) {
         cur_finalize_stmt(cu);
-        cu->ncols = 0;
+        cu.ncols = 0;
         raise_prog(api, vm, "executemany() can only execute DML statements.");
         return PYL_UNDEF;
     }
@@ -1253,18 +1275,18 @@ static pyl_value cur_executemany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     if (begin_mode != PYL_NONE && api->type(vm, begin_mode) == PYL_T_STR) {
         size_t blen = 0;
         const char *bsql = api->str_data(vm, begin_mode, &blen);
-        if (bsql && blen > 0 && g.get_autocommit(cu->conn->db)) {
-            rc = exec_sql(cu->conn->db, bsql, (int)blen);
+        if (bsql && blen > 0 && g.get_autocommit(cu.conn->db.get())) {
+            rc = exec_sql(cu.conn->db.get(), bsql, (int)blen);
             if (rc != SQL_OK) {
                 cur_finalize_stmt(cu); // 清掉已挂目标语句（M20）
-                raise_sqlite(api, vm, cu->conn, rc);
+                raise_sqlite(api, vm, cu.conn.get(), rc);
                 return PYL_UNDEF;
             }
         }
     }
 
-    sqlite3_stmt *st0 = cu->st; // 全程绑定的目标语句（重入 close/execute 后不得再碰）
-    uint64_t gen0 = cu->st_gen;
+    sqlite3_stmt *st0 = cu.st.get(); // 全程绑定的目标语句（重入 close/execute 后不得再碰）
+    uint64_t gen0 = cu.st_gen;
     uint32_t mk = api->temp_mark(vm); // 每轮参数项的临时句柄在水位后，逐轮释放
     for (i = 0; i < count; i++) {
         pyl_value key = api->new_int(vm, i);
@@ -1285,19 +1307,19 @@ static pyl_value cur_executemany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
             raise_prog(api, vm, "Cannot operate on a closed cursor."); // getitem 重入已收语句
             return PYL_UNDEF;
         }
-        rrc = g.reset(cu->st);
+        rrc = g.reset(cu.st.get());
         if (rrc != SQL_OK && rrc != SQL_ROW && rrc != SQL_DONE) {
-            raise_sqlite(api, vm, cu->conn, rrc);
+            raise_sqlite(api, vm, cu.conn.get(), rrc);
             return PYL_UNDEF;
         }
-        g.clear_bindings(cu->st);
+        g.clear_bindings(cu.st.get());
         if (bind_all(api, vm, cu, item) < 0)
             return PYL_UNDEF;
         if (!cur_state_same(cu, st0, gen0)) {
             raise_prog(api, vm, "Cannot operate on a closed cursor."); // 绑定期重入已收语句
             return PYL_UNDEF;
         }
-        rc = g.step(cu->st);
+        rc = g.step(cu.st.get());
         if (!cur_state_same(cu, st0, gen0)) {
             raise_prog(api, vm, "Cannot operate on a closed cursor."); // UDF 重入已收语句
             return PYL_UNDEF;
@@ -1306,31 +1328,31 @@ static pyl_value cur_executemany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
             if (rc == SQL_ROW)
                 rc = SQL_OK; // DML 不应产出行；防御
             else {
-                raise_sqlite(api, vm, cu->conn, rc);
+                raise_sqlite(api, vm, cu.conn.get(), rc);
                 return PYL_UNDEF;
             }
         }
-        if (!cu->conn || !cu->conn->db) {
+        if (!cu.conn || !cu.conn->db) {
             raise_prog(api, vm, "Cannot operate on a closed database.");
             return PYL_UNDEF;
         }
         {
-            int changed = g.changes(cu->conn->db);
+            int changed = g.changes(cu.conn->db.get());
             total += changed > 0 ? changed : 0;
         }
         api->temp_release(vm, mk); // key/item 已用完
     }
-    cu->done = 1;
+    cu.done = 1;
     if (!cur_state_same(cu, st0, gen0)) {
         raise_prog(api, vm, "Cannot operate on a closed cursor.");
         return PYL_UNDEF;
     }
-    g.reset(cu->st);
+    g.reset(cu.st.get());
     return api->new_int(vm, total);
 }
 
 static pyl_value cur_fetchone(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Cur *cu = (Cur *)user;
+    Cur &cu = *static_cast<Cur *>(user);
     pyl_value out = PYL_NONE;
     (void)ab;
     (void)nargs;
@@ -1340,8 +1362,8 @@ static pyl_value cur_fetchone(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     if (!cur_check_idle(api, vm, cu, "fetchone"))
         return PYL_UNDEF;
     CurBusyGuard busy(cu);
-    ConnActiveGuard active(cu->conn);
-    if (!cu->st)
+    ConnActiveGuard active(*cu.conn);
+    if (!cu.st)
         return PYL_NONE;
     {
         int err_rc = 0;
@@ -1349,7 +1371,7 @@ static pyl_value cur_fetchone(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
         if (r < 0) {
             if (r == -2 || api->pending(vm))
                 return PYL_UNDEF;
-            raise_sqlite(api, vm, cu->conn, err_rc);
+            raise_sqlite(api, vm, cu.conn.get(), err_rc);
             return PYL_UNDEF;
         }
     }
@@ -1357,7 +1379,7 @@ static pyl_value cur_fetchone(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
 }
 
 static pyl_value cur_fetchmany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Cur *cu = (Cur *)user;
+    Cur &cu = *static_cast<Cur *>(user);
     int64_t n = 1, i;
     pyl_value rows;
     int ok = 0;
@@ -1368,17 +1390,17 @@ static pyl_value cur_fetchmany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
     if (!cur_check_idle(api, vm, cu, "fetchmany"))
         return PYL_UNDEF;
     CurBusyGuard busy(cu);
-    ConnActiveGuard active(cu->conn);
+    ConnActiveGuard active(*cu.conn);
     if (nargs >= 1)
         n = api->as_int(vm, api->arg(vm, 0), &ok);
     if (!ok || n < 0)
         n = 1;
     rows = api->new_list(vm);
-    if (cu->st) {
+    if (cu.st) {
         // 批量取行：每行结束释放该行 new_* 产生的临时句柄（row 已入 rows，rows 句柄在
         // 水位之前），否则整个 fetchall 的 O(行×列) 句柄/根一直累积到返回。
-        sqlite3_stmt *st0 = cu->st;
-        uint64_t gen0 = cu->st_gen;
+        sqlite3_stmt *st0 = cu.st.get();
+        uint64_t gen0 = cu.st_gen;
         uint32_t mk = api->temp_mark(vm);
         int64_t nrow = 0;
         for (i = 0; i < n; i++) {
@@ -1393,7 +1415,7 @@ static pyl_value cur_fetchmany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
             if (r < 0) {
                 if (r == -2 || api->pending(vm))
                     return PYL_UNDEF;
-                raise_sqlite(api, vm, cu->conn, err_rc);
+                raise_sqlite(api, vm, cu.conn.get(), err_rc);
                 return PYL_UNDEF;
             }
             if (r == 0)
@@ -1414,7 +1436,7 @@ static pyl_value cur_fetchmany(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
 }
 
 static pyl_value cur_fetchall(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Cur *cu = (Cur *)user;
+    Cur &cu = *static_cast<Cur *>(user);
     pyl_value rows;
     (void)ab;
     (void)nargs;
@@ -1424,14 +1446,14 @@ static pyl_value cur_fetchall(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     if (!cur_check_idle(api, vm, cu, "fetchall"))
         return PYL_UNDEF;
     CurBusyGuard busy(cu);
-    ConnActiveGuard active(cu->conn);
+    ConnActiveGuard active(*cu.conn);
     rows = api->new_list(vm);
-    if (cu->st) {
-        sqlite3_stmt *st0 = cu->st;
-        uint64_t gen0 = cu->st_gen;
+    if (cu.st) {
+        sqlite3_stmt *st0 = cu.st.get();
+        uint64_t gen0 = cu.st_gen;
         uint32_t mk = api->temp_mark(vm);
         int64_t nrow = 0;
-        while (cu->st) {
+        while (cu.st) {
             pyl_value row = PYL_NONE;
             int err_rc = 0;
             int r;
@@ -1443,7 +1465,7 @@ static pyl_value cur_fetchall(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
             if (r < 0) {
                 if (r == -2 || api->pending(vm))
                     return PYL_UNDEF;
-                raise_sqlite(api, vm, cu->conn, err_rc);
+                raise_sqlite(api, vm, cu.conn.get(), err_rc);
                 return PYL_UNDEF;
             }
             if (r == 0)
@@ -1464,67 +1486,67 @@ static pyl_value cur_fetchall(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
 }
 
 static pyl_value cur_description(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Cur *cu = (Cur *)user;
+    Cur &cu = *static_cast<Cur *>(user);
     pyl_value names;
     int i;
     (void)ab;
     (void)nargs;
     (void)kw;
     names = api->new_list(vm);
-    if (!cu->st)
+    if (!cu.st)
         return names;
-    for (i = 0; i < cu->ncols; i++) {
-        const char *n = g.column_name(cu->st, i);
+    for (i = 0; i < cu.ncols; i++) {
+        const char *n = g.column_name(cu.st.get(), i);
         api->list_push(vm, names, api->new_str(vm, n ? n : "", n ? strlen(n) : 0));
     }
     return names;
 }
 
 static pyl_value cur_decltypes(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Cur *cu = (Cur *)user;
+    Cur &cu = *static_cast<Cur *>(user);
     pyl_value out = api->new_list(vm);
     (void)ab;
     (void)nargs;
     (void)kw;
-    if (!cu->st)
+    if (!cu.st)
         return out;
-    for (int i = 0; i < cu->ncols; i++) {
-        const char *d = g.column_decltype(cu->st, i);
+    for (int i = 0; i < cu.ncols; i++) {
+        const char *d = g.column_decltype(cu.st.get(), i);
         api->list_push(vm, out, d ? api->new_str(vm, d, strlen(d)) : PYL_NONE);
     }
     return out;
 }
 
 static pyl_value cur_rowcount(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Cur *cu = (Cur *)user;
+    Cur &cu = *static_cast<Cur *>(user);
     (void)ab;
     (void)nargs;
     (void)kw;
-    if (!cu->conn || !cu->conn->db || !cu->st || !cu->is_dml)
+    if (!cu.conn || !cu.conn->db || !cu.st.get() || !cu.is_dml)
         return api->new_int(vm, -1);
-    return api->new_int(vm, g.changes(cu->conn->db));
+    return api->new_int(vm, g.changes(cu.conn->db.get()));
 }
 
 static pyl_value cur_lastrowid(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Cur *cu = (Cur *)user;
+    Cur &cu = *static_cast<Cur *>(user);
     (void)ab;
     (void)nargs;
     (void)kw;
-    if (!cu->conn || !cu->conn->db)
+    if (!cu.conn || !cu.conn->db)
         return api->new_int(vm, 0);
-    return api->new_int(vm, (int64_t)g.last_insert_rowid(cu->conn->db));
+    return api->new_int(vm, (int64_t)g.last_insert_rowid(cu.conn->db.get()));
 }
 
 static pyl_value cur_errorcode(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Cur *cu = (Cur *)user;
+    Cur &cu = *static_cast<Cur *>(user);
     (void)ab;
     (void)nargs;
     (void)kw;
-    return api->new_int(vm, cu->conn ? cu->conn->last_ext : 0);
+    return api->new_int(vm, cu.conn ? cu.conn->last_ext : 0);
 }
 
 static pyl_value cur_reset(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Cur *cu = (Cur *)user;
+    Cur &cu = *static_cast<Cur *>(user);
     (void)ab;
     (void)nargs;
     (void)kw;
@@ -1533,26 +1555,26 @@ static pyl_value cur_reset(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
     if (!cur_check_idle(api, vm, cu, "reset"))
         return PYL_UNDEF;
     CurBusyGuard busy(cu);
-    ConnActiveGuard active(cu->conn);
-    if (cu->st) {
-        g.reset(cu->st);
-        g.clear_bindings(cu->st);
+    ConnActiveGuard active(*cu.conn);
+    if (cu.st) {
+        g.reset(cu.st.get());
+        g.clear_bindings(cu.st.get());
     }
-    cu->done = 0;
+    cu.done = 0;
     return PYL_NONE;
 }
 
 static pyl_value cur_close(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Cur *cu = (Cur *)user;
+    Cur &cu = *static_cast<Cur *>(user);
     (void)ab;
     (void)nargs;
     (void)kw;
-    if (!cu->closed) {
+    if (!cu.closed) {
         if (!cur_check_idle(api, vm, cu, "close"))
             return PYL_UNDEF;
-        if (cu->st)
+        if (cu.st)
             cur_finalize_stmt(cu);
-        cu->closed = 1;
+        cu.closed = 1;
     }
     return PYL_NONE;
 }
@@ -1586,77 +1608,40 @@ static pyl_value cur_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const
     return PYL_NONE;
 }
 
-static void cur_free(void *self) {
-    Cur *cu = (Cur *)self;
-    if (cu->st)
-        g.finalize(cu->st);
-    conn_release(cu->conn);
-    free(cu);
-}
+// GC 回收钩子：~Cur 先 finalize 当前语句、再释放对连接的共享引用（最后一个引用归零时由
+// ~Conn 补关连接）；只释放 C 资源，不触 VM/api。
+static void cur_free(void *self) { delete static_cast<Cur *>(self); }
 
 static const pyl_obj_hooks CUR_HOOKS = {sizeof(pyl_obj_hooks), "sqlite3.Cursor", cur_getattr, NULL, cur_free};
 
-// new_object 受保护：建盒本身走 gc_alloc，OOM 会抛异常；失败先跑 on_fail 再原位重抛
-typedef struct {
-    const pyl_ApiV1 *api;
-    const pyl_obj_hooks *hooks;
-    void *self;
-    pyl_value box;
-} NewObjReq;
-static int new_obj_cb(pyl_vm *vm, void *ud) {
-    NewObjReq *r = (NewObjReq *)ud;
-    r->box = r->api->new_object(vm, r->hooks, r->self);
-    return 0;
-}
-static pyl_value new_object_protected(const pyl_ApiV1 *api, pyl_vm *vm, const pyl_obj_hooks *hooks, void *self,
-                                      void (*on_fail)(void *)) {
-    NewObjReq r = {api, hooks, self, PYL_NONE};
-    pyl_value e = PYL_NONE;
-    if (api->pcall_native(vm, new_obj_cb, &r, &e)) {
-        if (on_fail)
-            on_fail(self);
-        api->raise_value(vm, e);
-        return PYL_UNDEF; // C 帧正常返回；pending 由 ext 边界重抛
-    }
-    return r.box;
-}
-
 // ---------------------------------------------------------------- 连接方法
 
-// 建盒失败：回滚本次 cursor 对连接的引用增量并释放半成品
-static void cur_new_fail(void *self) {
-    Cur *cu = (Cur *)self;
-    if (cu->conn && cu->conn->refs > 0)
-        cu->conn->refs--;
-    free(cu);
-}
-
 static pyl_value conn_cursor(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Conn *c = (Conn *)user;
-    Cur *cu;
+    ConnObj &co = *static_cast<ConnObj *>(user);
     (void)ab;
     (void)nargs;
     (void)kw;
-    if (c->closed) {
+    if (co.conn->closed) {
         raise_prog(api, vm, "Cannot operate on a closed database.");
         return PYL_UNDEF;
     }
-    cu = (Cur *)calloc(1, sizeof *cu);
+    // 游标对象 OOM 走非抛出路径（本模块错误协议：pending + 返回哨兵）。
+    std::unique_ptr<Cur> cu(new (std::nothrow) Cur());
     if (!cu) {
         raise_builtin(api, vm, "MemoryError", "out of memory");
         return PYL_UNDEF;
     }
-    cu->conn = c;
-    c->refs++;
-    return new_object_protected(api, vm, &CUR_HOOKS, cu, cur_new_fail);
+    cu->conn = co.conn; // 取得连接的共享引用：建盒失败时随 cu 析构自动归还
+    pyl_value box;
+    return pylua::new_object_protected(api, vm, &CUR_HOOKS, cu, &box) ? PYL_UNDEF : box;
 }
 
 static pyl_value conn_close(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Conn *c = (Conn *)user;
+    Conn &c = *static_cast<ConnObj *>(user)->conn;
     (void)ab;
     (void)nargs;
     (void)kw;
-    if (c->closed)
+    if (c.closed)
         return PYL_NONE;
     if (!conn_check_idle(api, vm, c, "close the connection"))
         return PYL_UNDEF;
@@ -1665,13 +1650,13 @@ static pyl_value conn_close(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
 }
 
 static pyl_value conn_exec(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Conn *c = (Conn *)user;
+    Conn &c = *static_cast<ConnObj *>(user)->conn;
     const char *sql;
     size_t n = 0;
     int rc;
     (void)ab;
     (void)kw;
-    if (c->closed) {
+    if (c.closed) {
         raise_prog(api, vm, "Cannot operate on a closed database.");
         return PYL_UNDEF;
     }
@@ -1689,59 +1674,59 @@ static pyl_value conn_exec(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
         raise_prog(api, vm, "SQL statement too large");
         return PYL_UNDEF;
     }
-    rc = exec_sql(c->db, sql, (int)n);
-    if (!c->db || c->closed) {
+    rc = exec_sql(c.db.get(), sql, (int)n);
+    if (!c.db || c.closed) {
         raise_prog(api, vm, "Cannot operate on a closed database.");
         return PYL_UNDEF;
     }
     if (rc != SQL_OK) {
-        raise_sqlite(api, vm, c, rc);
+        raise_sqlite(api, vm, &c, rc);
         return PYL_UNDEF;
     }
     return PYL_NONE;
 }
 
 static pyl_value conn_autocommit(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Conn *c = (Conn *)user;
+    Conn &c = *static_cast<ConnObj *>(user)->conn;
     (void)ab;
     (void)nargs;
     (void)kw;
-    if (!c->db || c->closed)
+    if (!c.db || c.closed)
         return api->new_int(vm, 1);
-    return api->new_int(vm, g.get_autocommit(c->db) ? 1 : 0);
+    return api->new_int(vm, g.get_autocommit(c.db.get()) ? 1 : 0);
 }
 
 static pyl_value conn_total_changes(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Conn *c = (Conn *)user;
+    Conn &c = *static_cast<ConnObj *>(user)->conn;
     (void)ab;
     (void)nargs;
     (void)kw;
-    if (!c->db)
+    if (!c.db)
         return api->new_int(vm, 0);
-    return api->new_int(vm, (int64_t)g.total_changes(c->db));
+    return api->new_int(vm, (int64_t)g.total_changes(c.db.get()));
 }
 
 static pyl_value conn_last_rowid(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Conn *c = (Conn *)user;
+    Conn &c = *static_cast<ConnObj *>(user)->conn;
     (void)ab;
     (void)nargs;
     (void)kw;
-    if (!c->db)
+    if (!c.db)
         return api->new_int(vm, 0);
-    return api->new_int(vm, (int64_t)g.last_insert_rowid(c->db));
+    return api->new_int(vm, (int64_t)g.last_insert_rowid(c.db.get()));
 }
 
 static pyl_value conn_errorcode(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Conn *c = (Conn *)user;
+    Conn &c = *static_cast<ConnObj *>(user)->conn;
     (void)ab;
     (void)nargs;
     (void)kw;
-    return api->new_int(vm, c->last_ext);
+    return api->new_int(vm, c.last_ext);
 }
 
 static pyl_value conn_errorname(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    Conn *c = (Conn *)user;
-    const char *name = errorname_of(c->last_ext);
+    Conn &c = *static_cast<ConnObj *>(user)->conn;
+    const char *name = errorname_of(c.last_ext);
     (void)ab;
     (void)nargs;
     (void)kw;
@@ -1751,11 +1736,12 @@ static pyl_value conn_errorname(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
 // ---------------------------------------------------------------- UDF（create_function）
 // 回调把脚本函数持久句柄化（handle_retain）；xDestroy 释放该持久所有权。
 // handle_release 只改句柄表元数据（不分配、不调 GC），按 ABI 例外允许在对象 free 钩子调用。
-typedef struct Udf {
-    pyl_vm *vm;
-    const pyl_ApiV1 *api;
-    pyl_value fn;
-} Udf;
+// Udf 建出后移交 SQLite（create_function_v2 的 pUserData），由 xDestroy=udf_destroy 释放。
+struct Udf {
+    pyl_vm *vm = nullptr;
+    const pyl_ApiV1 *api = nullptr;
+    pyl_value fn = PYL_UNDEF;
+};
 
 static int udf_arg_to_value(const pyl_ApiV1 *api, pyl_vm *vm, sqlite3_value *v, pyl_value *out) {
     switch (g.value_type(v)) {
@@ -1849,7 +1835,8 @@ static void udf_result_from(const pyl_ApiV1 *api, pyl_vm *vm, sqlite3_context *c
 }
 
 static void udf_call(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
-    Udf *u = (Udf *)g.user_data(ctx);
+    // user_data 是 SQLite 交回的 pUserData（可空观察指针）：登记存续期间 SQLite 保活
+    const Udf *u = static_cast<const Udf *>(g.user_data(ctx));
     if (!u || !u->vm || u->fn == PYL_UNDEF) {
         g.result_error(ctx, "user-defined function unavailable", -1);
         return;
@@ -1858,19 +1845,20 @@ static void udf_call(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     pyl_vm *vm = u->vm;
     uint32_t mk = api->temp_mark(vm);
     pyl_value small[16];
+    // 超过 16 个实参走堆（MallocPtr 持有：回调的每个出口都释放）。
+    MallocPtr<pyl_value[]> heap_args;
     pyl_value *args = small;
     if (argc > (int)(sizeof(small) / sizeof(small[0]))) {
-        args = (pyl_value *)malloc(sizeof(pyl_value) * (size_t)argc);
-        if (!args) {
+        heap_args.reset(static_cast<pyl_value *>(malloc(sizeof(pyl_value) * (size_t)argc)));
+        if (!heap_args) {
             api->temp_release(vm, mk);
             g.result_error(ctx, "out of memory", -1);
             return;
         }
+        args = heap_args.get();
     }
     for (int i = 0; i < argc; i++) {
         if (udf_arg_to_value(api, vm, argv[i], &args[i]) < 0 || api->pending(vm)) {
-            if (args != small)
-                free(args);
             api->temp_release(vm, mk);
             g.result_error(ctx, "out of memory", -1);
             return;
@@ -1882,26 +1870,25 @@ static void udf_call(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
         udf_result_from(api, vm, ctx, r);
     else
         g.result_error(ctx, "user-defined function raised exception", -1);
-    if (args != small)
-        free(args);
     api->temp_release(vm, mk);
 }
 
+// SQLite 的 xDestroy（登记被替换 / 连接关闭时调用）：归还脚本函数的持久句柄所有权并释放 Udf。
 static void udf_destroy(void *p) {
-    Udf *u = (Udf *)p;
+    Udf *u = static_cast<Udf *>(p); // 可空：SQLite 契约允许 pUserData 为空
     if (!u)
         return;
     if (u->api && u->fn != PYL_UNDEF)
         u->api->handle_release(u->vm, u->fn);
-    free(u);
+    delete u;
 }
 
 static pyl_value conn_create_function(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw,
                                       void *user) {
-    Conn *c = (Conn *)user;
+    Conn &c = *static_cast<ConnObj *>(user)->conn;
     (void)ab;
     (void)kw;
-    if (!c->db || c->closed) {
+    if (!c.db || c.closed) {
         raise_cls(api, vm, "ProgrammingError", "Cannot operate on a closed database.");
         return PYL_UNDEF;
     }
@@ -1939,17 +1926,17 @@ static pyl_value conn_create_function(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t
         det = api->truth(vm, api->arg(vm, 3), &terr) ? 1 : 0;
         if (terr)
             return PYL_UNDEF;
-        if (!c->db || c->closed) {
+        if (!c.db || c.closed) {
             raise_cls(api, vm, "ProgrammingError", "Cannot operate on a closed database.");
             return PYL_UNDEF;
         }
     }
     if (api->type(vm, fnv) == PYL_T_NONE) {
         // CPython sqlite3：func=None 删除已注册 UDF（SQLite 会调用旧 xDestroy 释放句柄）
-        int rc = g.create_function_v2(c->db, name, (int)na, SQLITE_UTF8 | (det ? SQLITE_DETERMINISTIC : 0), NULL, NULL,
+        int rc = g.create_function_v2(c.db.get(), name, (int)na, SQLITE_UTF8 | (det ? SQLITE_DETERMINISTIC : 0), NULL, NULL,
                                       NULL, NULL, NULL);
         if (rc != SQL_OK) {
-            raise_sqlite(api, vm, c, rc);
+            raise_sqlite(api, vm, &c, rc);
             return PYL_UNDEF;
         }
         return PYL_NONE;
@@ -1963,7 +1950,7 @@ static pyl_value conn_create_function(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t
             return PYL_UNDEF;
         }
     }
-    Udf *u = (Udf *)malloc(sizeof(Udf));
+    std::unique_ptr<Udf> u(new (std::nothrow) Udf()); // 非抛出路径（本模块错误协议）
     if (!u) {
         api->raise_exception(vm, "builtins", "MemoryError", "out of memory");
         return PYL_UNDEF;
@@ -1972,15 +1959,16 @@ static pyl_value conn_create_function(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t
     u->api = api;
     u->fn = api->handle_retain(vm, fnv);
     if (api->pending(vm) || u->fn == PYL_UNDEF) {
-        free(u);
-        return PYL_UNDEF;
+        return PYL_UNDEF; // 句柄未取得：u 随属主析构释放，无需归还
     }
-    int rc = g.create_function_v2(c->db, name, (int)na, SQLITE_UTF8 | (det ? SQLITE_DETERMINISTIC : 0), u, udf_call,
-                                  NULL, NULL, udf_destroy);
+    // 所有权移交 SQLite：成功与失败都由 SQLite 调 xDestroy=udf_destroy 释放 u 及其持有的句柄。
+    Udf *ud = u.release();
+    int rc = g.create_function_v2(c.db.get(), name, (int)na, SQLITE_UTF8 | (det ? SQLITE_DETERMINISTIC : 0), ud,
+                                  udf_call, NULL, NULL, udf_destroy);
     if (rc != SQL_OK) {
         // SQLite 契约：create_function_v2 失败也会调用 xDestroy(pUserData)。此时 u（及其中
         // 已 retain 的脚本句柄）已被 udf_destroy 释放，插件再 release/free 会 UAF/double-free。
-        raise_sqlite(api, vm, c, rc);
+        raise_sqlite(api, vm, &c, rc);
         return PYL_UNDEF;
     }
     return PYL_NONE;
@@ -2009,12 +1997,9 @@ static pyl_value conn_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, cons
     return PYL_NONE;
 }
 
-static void conn_free(void *self) {
-    Conn *c = (Conn *)self;
-    // 仍有活跃 Cursor（refs > 1）时不关闭 sqlite3*：交给 conn_release，最后一个引用归零
-    // 时再关闭（xDestroy 在 free 钩子内释放 UDF 持久句柄所有权）。
-    conn_release(c);
-}
+// GC 回收钩子：释放 Connection 对连接的共享引用——仍有活跃 Cursor 时不关闭 sqlite3*，
+// 最后一个引用归零时由 ~Conn 关闭（xDestroy 在 free 钩子阶段释放 UDF 持久句柄所有权）。
+static void conn_free(void *self) { delete static_cast<ConnObj *>(self); }
 
 static const pyl_obj_hooks CONN_HOOKS = {sizeof(pyl_obj_hooks), "sqlite3.Connection", conn_getattr, NULL, conn_free};
 
@@ -2046,22 +2031,13 @@ static pyl_value f_load_error(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     return api->new_str(vm, e, strlen(e));
 }
 
-// 建盒失败：关闭刚打开的句柄并释放半成品（OOM 落点）
-static void conn_new_fail(void *self) {
-    Conn *c = (Conn *)self;
-    if (c->db && g.close_v2)
-        g.close_v2(c->db);
-    c->db = NULL;
-    free(c);
-}
-
 static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     const char *path;
     size_t plen = 0;
     double timeout = 5.0;
     int64_t uri = 0;
-    sqlite3 *db = NULL;
-    Conn *c;
+    sqlite3 *dbh = NULL;
+    SqliteDb db; // 连接句柄属主：建盒成功时移交 Conn；其余出口（含 open 失败）自动 close_v2
     int rc, ok = 0;
     int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
     (void)ab;
@@ -2093,10 +2069,11 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
         raise_builtin(api, vm, "ValueError", "embedded null character");
         return PYL_UNDEF;
     }
-    rc = g.open_v2(path, &db, flags, NULL);
+    rc = g.open_v2(path, &dbh, flags, NULL);
+    db.adopt(dbh);
     if (rc != SQL_OK) {
         char msgbuf[512];
-        const char *msg = db ? g.errmsg(db) : NULL;
+        const char *msg = db ? g.errmsg(db.get()) : NULL;
         if (!msg)
             msg = g.errstr ? g.errstr(rc) : "unable to open database file";
         // sqlite3_errmsg 指向连接内部内存：close_v2 后即失效，必须先拷出。
@@ -2108,8 +2085,7 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
             msgbuf[n] = 0;
             msg = msgbuf;
         }
-        if (db)
-            g.close_v2(db);
+        db.close();
         raise_cls(api, vm, exc_class_for(rc & 0xff), msg);
         return PYL_UNDEF;
     }
@@ -2120,17 +2096,23 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
             ms = t > 2147483647.0 ? 2147483647 : (int)t;
         }
         if (ms > 0)
-            g.busy_timeout(db, ms);
+            g.busy_timeout(db.get(), ms);
     }
-    c = (Conn *)calloc(1, sizeof *c);
+    // 连接对象 OOM 走非抛出路径（本模块错误协议）：任一步失败，已打开的句柄随属主析构关闭。
+    std::shared_ptr<Conn> c(pylua::share_nothrow(new (std::nothrow) Conn()));
     if (!c) {
-        g.close_v2(db);
         raise_builtin(api, vm, "MemoryError", "out of memory");
         return PYL_UNDEF;
     }
-    c->db = db;
-    c->refs = 1;
-    return new_object_protected(api, vm, &CONN_HOOKS, c, conn_new_fail);
+    c->db.adopt(db.release()); // 句柄移交 Conn
+    std::unique_ptr<ConnObj> co(new (std::nothrow) ConnObj()); // Connection 插件对象 = 对 Conn 的共享引用
+    if (!co) {
+        raise_builtin(api, vm, "MemoryError", "out of memory");
+        return PYL_UNDEF; // c 归零：~Conn 关闭连接
+    }
+    co->conn = std::move(c);
+    pyl_value box;
+    return pylua::new_object_protected(api, vm, &CONN_HOOKS, co, &box) ? PYL_UNDEF : box;
 }
 
 extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }
