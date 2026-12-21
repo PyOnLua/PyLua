@@ -21,6 +21,7 @@ extern "C" {
 
 #include <ctype.h>
 #include <math.h>
+#include <memory>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,82 +51,106 @@ bool ascii_ieq(const std::string &s, const char *lit) {
     return ascii_ieq_n(s.data(), s.size(), lit);
 }
 
-int shard_dict_rehash(dict *ht, unsigned long new_size) {
-    dict n;
-    n.table = (dictEntry **)hi_calloc(new_size, sizeof(dictEntry *));
-    if (!n.table)
+// hiredis 异步上下文的唯一属主（析构调 redisAsyncFree）。
+// 所有权例外：连接失败/断开回调返回后由 hiredis 自行释放上下文，回调内须 release() 交还。
+struct RedisAsyncCtxFree {
+    void operator()(redisAsyncContext *ac) const noexcept { redisAsyncFree(ac); }
+};
+using RedisAsyncCtxPtr = std::unique_ptr<redisAsyncContext, RedisAsyncCtxFree>;
+
+// hiredis 私有分配器的属主（hi_malloc/hi_calloc 必须配 hi_free，sds 配 sdsfree）
+struct HiFree {
+    void operator()(void *p) const noexcept { hi_free(p); }
+};
+template <class T> using HiPtr = std::unique_ptr<T, HiFree>;
+struct SdsFree {
+    void operator()(char *p) const noexcept { sdsfree(p); }
+};
+using SdsPtr = std::unique_ptr<char, SdsFree>;
+
+// 下面两个函数直接操作 hiredis dict 的内部布局（补 hiredis 订阅状态机缺的分片订阅）；
+// 字典既有表项/链表只借用不拥有，新建的表、表项、键由属主持有、成功后再移交字典。
+int shard_dict_rehash(dict &ht, unsigned long new_size) {
+    HiPtr<dictEntry *> table((dictEntry **)hi_calloc(new_size, sizeof(dictEntry *)));
+    if (!table)
         return DICT_ERR;
-    n.type = ht->type;
-    n.privdata = ht->privdata;
+    dict n;
+    n.table = table.get();
+    n.type = ht.type;
+    n.privdata = ht.privdata;
     n.size = new_size;
     n.sizemask = new_size - 1;
-    n.used = ht->used;
-    for (unsigned long i = 0; i < ht->size; i++) {
-        dictEntry *he = ht->table ? ht->table[i] : NULL;
+    n.used = ht.used;
+    for (unsigned long i = 0; i < ht.size; i++) {
+        dictEntry *he = ht.table ? ht.table[i] : NULL; // 链表遍历：借用指针
         while (he) {
             dictEntry *next = he->next;
-            unsigned int h = ht->type->hashFunction(he->key) & (unsigned int)n.sizemask;
+            unsigned int h = ht.type->hashFunction(he->key) & (unsigned int)n.sizemask;
             he->next = n.table[h];
             n.table[h] = he;
             he = next;
         }
     }
-    if (ht->table)
-        hi_free(ht->table);
-    *ht = n;
+    if (ht.table)
+        hi_free(ht.table);
+    ht = n;
+    (void)table.release(); // 新表所有权移交字典
     return DICT_OK;
 }
 
-int shard_dict_replace(dict *ht, sds key, const redisCallback *cb) {
-    if (ht->size == 0) {
+// 登记或替换一个频道回调；返回 false = OOM。键只在新建表项时移交字典（由 keyDestructor
+// 释放），替换已有项时就地释放。
+bool shard_dict_replace(dict &ht, const std::string &name, const redisCallback &cb) {
+    if (ht.size == 0) {
         if (shard_dict_rehash(ht, DICT_HT_INITIAL_SIZE) != DICT_OK)
-            return DICT_ERR;
-    } else if (ht->used >= ht->size) {
-        if (shard_dict_rehash(ht, ht->size * 2) != DICT_OK)
-            return DICT_ERR;
+            return false;
+    } else if (ht.used >= ht.size) {
+        if (shard_dict_rehash(ht, ht.size * 2) != DICT_OK)
+            return false;
     }
-    unsigned int h = ht->type->hashFunction(key) & (unsigned int)ht->sizemask;
-    dictEntry *he = ht->table[h];
-    while (he) {
-        if (ht->type->keyCompare(ht->privdata, key, he->key)) {
-            void *newval = ht->type->valDup ? ht->type->valDup(ht->privdata, cb) : (void *)cb;
+    SdsPtr key(sdsnewlen(name.data(), name.size()));
+    if (!key)
+        return false;
+    unsigned int h = ht.type->hashFunction(key.get()) & (unsigned int)ht.sizemask;
+    for (dictEntry *he = ht.table[h]; he; he = he->next) { // 链表遍历：借用指针
+        if (ht.type->keyCompare(ht.privdata, key.get(), he->key)) {
+            void *newval = ht.type->valDup ? ht.type->valDup(ht.privdata, &cb) : const_cast<void *>((const void *)&cb);
             if (!newval)
-                return DICT_ERR;
+                return false;
             void *oldval = he->val;
             he->val = newval;
-            if (ht->type->valDestructor && oldval)
-                ht->type->valDestructor(ht->privdata, oldval);
-            sdsfree(key);
-            return DICT_OK;
+            if (ht.type->valDestructor && oldval)
+                ht.type->valDestructor(ht.privdata, oldval);
+            return true;
         }
-        he = he->next;
     }
-    dictEntry *ne = (dictEntry *)hi_malloc(sizeof(dictEntry));
+    HiPtr<dictEntry> ne((dictEntry *)hi_malloc(sizeof(dictEntry)));
     if (!ne)
-        return DICT_ERR;
-    ne->key = key;
-    ne->val = ht->type->valDup ? ht->type->valDup(ht->privdata, cb) : (void *)cb;
-    if (!ne->val) {
-        hi_free(ne);
-        return DICT_ERR;
-    }
-    ne->next = ht->table[h];
-    ht->table[h] = ne;
-    ht->used++;
-    return DICT_OK;
+        return false;
+    ne->key = key.get();
+    ne->val = ht.type->valDup ? ht.type->valDup(ht.privdata, &cb) : const_cast<void *>((const void *)&cb);
+    if (!ne->val)
+        return false;
+    ne->next = ht.table[h];
+    ht.table[h] = ne.get();
+    ht.used++;
+    (void)ne.release(); // 表项与键的所有权移交字典
+    (void)key.release();
+    return true;
 }
 
+// ht 可空：hiredis 初始化 OOM 时可能未建出订阅字典
 void shard_dict_delete(dict *ht, const char *name, size_t len) {
     if (!ht || ht->size == 0)
         return;
-    sds key = sdsnewlen(name, len);
+    SdsPtr key(sdsnewlen(name, len));
     if (!key)
         return;
-    unsigned int h = ht->type->hashFunction(key) & (unsigned int)ht->sizemask;
-    dictEntry *he = ht->table[h];
+    unsigned int h = ht->type->hashFunction(key.get()) & (unsigned int)ht->sizemask;
+    dictEntry *he = ht->table[h]; // 链表遍历：借用指针
     dictEntry *prev = NULL;
     while (he) {
-        if (ht->type->keyCompare(ht->privdata, key, he->key)) {
+        if (ht->type->keyCompare(ht->privdata, key.get(), he->key)) {
             if (prev)
                 prev->next = he->next;
             else
@@ -142,38 +167,45 @@ void shard_dict_delete(dict *ht, const char *name, size_t len) {
         prev = he;
         he = he->next;
     }
-    sdsfree(key);
 }
 
 const int64_t ASYNC_TOK_READ = 1;
 const int64_t ASYNC_TOK_WRITE = 2;
 
+// 异步连接对象（redis.AsyncConnection 的插件 self）
 struct AsyncConn {
-    redisAsyncContext *ac;
-    const pyl_ApiV1 *api;
-    pyl_vm *vm;
-    char *host;
-    int port;
-    int fd;
-    int read_armed;
-    int write_armed;
-    uint32_t write_mask; // 实际登记的 mask（Windows 非阻塞 connect 期读+写）
-    int connected;
-    int silent;    // 主动关闭：抑制事件通知
-    int destroying; // GC free 钩子内：禁止任何 VM api（除 handle_release）
-    pyl_value handler;
-    int has_handler;
-    int64_t push_token; // RESP3 PUSH（含分片 smessage/ssubscribe/sunsubscribe）回传 token
+    // hiredis 上下文；hiredis 自行释放的路径上被 release() 置空，其余出口析构时 redisAsyncFree
+    RedisAsyncCtxPtr ac;
+    // 以下两个是可空的观察指针：start() 后有效，close()/析构前置空
+    const pyl_ApiV1 *api = nullptr;
+    pyl_vm *vm = nullptr;
+    std::string host;
+    int port = 0;
+    int fd = -1;
+    int read_armed = 0;
+    int write_armed = 0;
+    uint32_t write_mask = 0; // 实际登记的 mask（Windows 非阻塞 connect 期读+写）
+    int connected = 0;
+    int silent = 0;    // 主动关闭：抑制事件通知
+    int destroying = 0; // GC free 钩子内：禁止任何 VM api（除 handle_release）
+    pyl_value handler = PYL_NONE;
+    int has_handler = 0;
+    int64_t push_token = 0; // RESP3 PUSH（含分片 smessage/ssubscribe/sunsubscribe）回传 token
+
+    ~AsyncConn() {
+        if (ac)
+            ac->data = nullptr; // 对象先于上下文消失：抑制 hiredis 回调触达本对象
+    }
 };
 
 pyl_value watch_read_cb(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user);
 pyl_value watch_write_cb(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user);
 
-void async_notify_msg(AsyncConn *a, int64_t token, int kind, const char *msg) {
-    if (!a || a->destroying || a->silent || !a->has_handler || !a->api || !a->vm)
+void async_notify_msg(AsyncConn &a, int64_t token, int kind, const char *msg) {
+    if (a.destroying || a.silent || !a.has_handler || !a.api || !a.vm)
         return;
-    const pyl_ApiV1 *api = a->api;
-    pyl_vm *vm = a->vm;
+    const pyl_ApiV1 *api = a.api;
+    pyl_vm *vm = a.vm;
     if (api->pending(vm))
         return;
     pyl_value sv = api->new_str(vm, msg ? msg : "", msg ? strlen(msg) : 0);
@@ -186,14 +218,14 @@ void async_notify_msg(AsyncConn *a, int64_t token, int kind, const char *msg) {
     if (api->pending(vm))
         return;
     int err = 0;
-    api->pcall(vm, a->handler, args, 3, &err); // 异常吞掉：dispatcher 自身按 Future 收口
+    api->pcall(vm, a.handler, args, 3, &err); // 异常吞掉：dispatcher 自身按 Future 收口
 }
 
-void async_notify_value(AsyncConn *a, int64_t token, int kind, pyl_value payload) {
-    if (!a || a->destroying || a->silent || !a->has_handler || !a->api || !a->vm)
+void async_notify_value(AsyncConn &a, int64_t token, int kind, pyl_value payload) {
+    if (a.destroying || a.silent || !a.has_handler || !a.api || !a.vm)
         return;
-    const pyl_ApiV1 *api = a->api;
-    pyl_vm *vm = a->vm;
+    const pyl_ApiV1 *api = a.api;
+    pyl_vm *vm = a.vm;
     if (api->pending(vm))
         return;
     pyl_value args[3];
@@ -203,26 +235,25 @@ void async_notify_value(AsyncConn *a, int64_t token, int kind, pyl_value payload
     if (api->pending(vm))
         return;
     int err = 0;
-    api->pcall(vm, a->handler, args, 3, &err);
+    api->pcall(vm, a.handler, args, 3, &err);
 }
 
-static void maybe_cleanup_sunsubscribe(redisAsyncContext *ac, const redisReply *rr) {
-    if (!ac || !rr)
-        return;
-    if ((rr->type == REDIS_REPLY_ARRAY || rr->type == REDIS_REPLY_PUSH) && rr->elements >= 2 && rr->element &&
-        rr->element[0] && rr->element[0]->type == REDIS_REPLY_STRING &&
-        ascii_ieq_n(rr->element[0]->str, rr->element[0]->len, "sunsubscribe") && rr->element[1] &&
-        rr->element[1]->type == REDIS_REPLY_STRING) {
-        shard_dict_delete(ac->sub.channels, rr->element[1]->str, rr->element[1]->len);
+static void maybe_cleanup_sunsubscribe(redisAsyncContext &ac, const redisReply &rr) {
+    if ((rr.type == REDIS_REPLY_ARRAY || rr.type == REDIS_REPLY_PUSH) && rr.elements >= 2 && rr.element &&
+        rr.element[0] && rr.element[0]->type == REDIS_REPLY_STRING &&
+        ascii_ieq_n(rr.element[0]->str, rr.element[0]->len, "sunsubscribe") && rr.element[1] &&
+        rr.element[1]->type == REDIS_REPLY_STRING) {
+        shard_dict_delete(ac.sub.channels, rr.element[1]->str, rr.element[1]->len);
     }
 }
 
+// 以下 async_* / ev_* 均为 hiredis 的 C ABI 回调：入参按其契约传入，ac->data / ev.data 可空
 void async_push_cb(redisAsyncContext *ac, void *reply) {
     AsyncConn *a = (AsyncConn *)ac->data;
     if (!a || a->destroying || a->silent || !reply)
         return;
-    const redisReply *rr = (const redisReply *)reply;
-    maybe_cleanup_sunsubscribe(ac, rr);
+    const redisReply *rr = (const redisReply *)reply; // 借用：回调返回后由 hiredis 释放
+    maybe_cleanup_sunsubscribe(*ac, *rr);
     const pyl_ApiV1 *api = a->api;
     pyl_vm *vm = a->vm;
     if (!api || !vm || !a->has_handler || api->pending(vm))
@@ -231,7 +262,7 @@ void async_push_cb(redisAsyncContext *ac, void *reply) {
         pyl_value val = redis_convert_reply(api, vm, rr, 0);
         if (api->pending(vm))
             return;
-        async_notify_value(a, a->push_token > 0 ? a->push_token : 1, 0, val);
+        async_notify_value(*a, a->push_token > 0 ? a->push_token : 1, 0, val);
     } catch (const ExtFail &) {
     } catch (const std::bad_alloc &) {
     }
@@ -248,10 +279,10 @@ void async_reply_cb(redisAsyncContext *ac, void *reply, void *privdata) {
         if (!es || !*es)
             es = "Server closed the connection";
         snprintf(msg, sizeof msg, "%s", es);
-        async_notify_msg(a, token, 1, msg);
+        async_notify_msg(*a, token, 1, msg);
         return;
     }
-    maybe_cleanup_sunsubscribe(ac, (const redisReply *)reply);
+    maybe_cleanup_sunsubscribe(*ac, *(const redisReply *)reply);
     const pyl_ApiV1 *api = a->api;
     pyl_vm *vm = a->vm;
     if (!api || !vm || api->pending(vm))
@@ -263,7 +294,7 @@ void async_reply_cb(redisAsyncContext *ac, void *reply, void *privdata) {
         pyl_value val = redis_convert_reply(api, vm, (const redisReply *)reply, 0);
         if (api->pending(vm))
             return;
-        async_notify_value(a, token, 0, val);
+        async_notify_value(*a, token, 0, val);
     } catch (const ExtFail &) {
         // 转换失败（pending 已登记）：不要从 aio 回调抛出，丢弃该完成
     } catch (const std::bad_alloc &) {
@@ -281,17 +312,17 @@ void async_on_connect(const redisAsyncContext *cac, int status) {
     if (status == REDIS_OK) {
         a->connected = 1;
         if (!a->destroying && !a->silent)
-            async_notify_value(a, 0, 2, PYL_NONE);
+            async_notify_value(*a, 0, 2, PYL_NONE);
     } else {
         a->connected = 0;
         char msg[256];
         const char *es = ac->errstr ? ac->errstr : ac->c.errstr;
         if (!es || !*es)
             es = "Connection failed";
-        snprintf(msg, sizeof msg, "Error %s connecting to %s:%d.", es, a->host ? a->host : "server", a->port);
+        snprintf(msg, sizeof msg, "Error %s connecting to %s:%d.", es, a->host.c_str(), a->port);
         if (!a->destroying && !a->silent)
-            async_notify_msg(a, 0, 1, msg);
-        a->ac = NULL; // hiredis 在本回调返回后释放上下文
+            async_notify_msg(*a, 0, 1, msg);
+        (void)a->ac.release(); // hiredis 在本回调返回后释放上下文：交还所有权
     }
 }
 
@@ -302,7 +333,7 @@ void async_on_disconnect(const redisAsyncContext *cac, int status) {
     if (!a)
         return;
     a->connected = 0;
-    a->ac = NULL; // hiredis 在本回调返回后释放上下文
+    (void)a->ac.release(); // hiredis 在本回调返回后释放上下文：交还所有权
     if (a->destroying || a->silent)
         return;
     char msg[200];
@@ -310,7 +341,7 @@ void async_on_disconnect(const redisAsyncContext *cac, int status) {
     if (!es || !*es)
         es = "Server closed the connection";
     snprintf(msg, sizeof msg, "%s", es);
-    async_notify_msg(a, 0, 1, msg);
+    async_notify_msg(*a, 0, 1, msg);
 }
 
 void ev_add_read(void *data) {
@@ -385,9 +416,9 @@ pyl_value watch_read_cb(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
     (void)ab;
     (void)nargs;
     (void)kw;
-    AsyncConn *a = (AsyncConn *)user;
+    AsyncConn *a = (AsyncConn *)user; // aio 回调的 user 即对象自身；destroying 期间可能已关闭
     if (a && !a->destroying && a->ac)
-        redisAsyncHandleRead(a->ac);
+        redisAsyncHandleRead(a->ac.get());
     return PYL_NONE;
 }
 
@@ -399,14 +430,12 @@ pyl_value watch_write_cb(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int narg
     (void)kw;
     AsyncConn *a = (AsyncConn *)user;
     if (a && !a->destroying && a->ac)
-        redisAsyncHandleWrite(a->ac);
+        redisAsyncHandleWrite(a->ac.get());
     return PYL_NONE;
 }
 
 void async_free_fn(void *self) {
-    AsyncConn *a = (AsyncConn *)self;
-    if (!a)
-        return;
+    AsyncConn *a = static_cast<AsyncConn *>(self);
     a->destroying = 1;
     a->silent = 1;
     if (a->has_handler && a->api) {
@@ -414,16 +443,13 @@ void async_free_fn(void *self) {
     }
     a->has_handler = 0;
     a->handler = PYL_NONE;
-    a->api = NULL;
-    a->vm = NULL;
+    a->api = nullptr;
+    a->vm = nullptr;
     if (a->ac) {
-        redisAsyncContext *ac = a->ac;
-        a->ac = NULL;
-        ac->data = NULL; // 抑制 free 期间的脚本事件回调
-        redisAsyncFree(ac);
+        a->ac->data = nullptr; // 抑制 free 期间的脚本事件回调
+        a->ac.reset();         // redisAsyncFree；ev.cleanup 在此调用（api 已置空，不再 unwatch）
     }
-    free(a->host);
-    free(a);
+    delete a;
 }
 
 void async_mark_slots(pyl_vm *vm, void *self, pyl_mark_slots_fn cb, void *ud) {
@@ -435,17 +461,17 @@ void async_mark_slots(pyl_vm *vm, void *self, pyl_mark_slots_fn cb, void *ud) {
         cb(ud, &a->handler);
 }
 
-// ---- 对象方法 ----
+// ---- 对象方法（user 即 AsyncConn，宿主 C ABI 边界保证非空） ----
 
 pyl_value f_async_start(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
     (void)ab;
     (void)kw;
-    AsyncConn *a = (AsyncConn *)user;
+    AsyncConn &a = *(AsyncConn *)user;
     if (nargs < 1) {
         api->raise(vm, "_redis: start(handler) expects one callable");
         throw ExtFail{};
     }
-    if (!a->ac)
+    if (!a.ac)
         redis_fail_exc(api, vm, "ConnectionError", "Connection is closed");
     pyl_value nh = api->arg(vm, 0);
     int hr = api->handle_retain_slot(vm, &nh);
@@ -454,23 +480,24 @@ pyl_value f_async_start(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
             api->raise(vm, "_redis: failed to retain async handler");
         throw ExtFail{};
     }
-    if (a->has_handler)
-        api->handle_release(vm, a->handler);
-    a->handler = nh;
-    a->has_handler = 1;
-    a->api = api;
-    a->vm = vm;
-    api->barrier(vm, a->handler);
+    if (a.has_handler)
+        api->handle_release(vm, a.handler);
+    a.handler = nh;
+    a.has_handler = 1;
+    a.api = api;
+    a.vm = vm;
+    api->barrier(vm, a.handler);
 
-    redisAsyncContext *ac = a->ac;
-    ac->ev.data = a;
+    // 借用：末尾 redisAsyncHandleWrite 可能走进连接失败回调，届时 a.ac 被交还 hiredis
+    redisAsyncContext *ac = a.ac.get();
+    ac->ev.data = &a;
     ac->ev.addRead = ev_add_read;
     ac->ev.delRead = ev_del_read;
     ac->ev.addWrite = ev_add_write;
     ac->ev.delWrite = ev_del_write;
     ac->ev.cleanup = ev_cleanup;
     ac->ev.scheduleTimer = NULL;
-    ac->data = a;
+    ac->data = &a;
     if (redisAsyncSetConnectCallback(ac, async_on_connect) != REDIS_OK) {
         api->raise(vm, "_redis: async connect callback already set");
         throw ExtFail{};
@@ -481,7 +508,7 @@ pyl_value f_async_start(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
     }
     // 立即探测一次连接完成状态（同步失败/立即完成路径在此收口；Windows WSAPoll
     // 对失败的非阻塞 connect 可能不报可写就绪，不能只等事件）
-    if (a->ac == ac)
+    if (a.ac.get() == ac)
         redisAsyncHandleWrite(ac);
     return PYL_NONE;
 } catch (const ExtFail &) {
@@ -493,7 +520,7 @@ pyl_value f_async_start(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
 pyl_value f_async_command(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
     (void)ab;
     (void)kw;
-    AsyncConn *a = (AsyncConn *)user;
+    AsyncConn &a = *(AsyncConn *)user;
     if (nargs < 2) {
         api->raise(vm, "_redis: command(argv, token) expects two arguments");
         throw ExtFail{};
@@ -510,11 +537,11 @@ pyl_value f_async_command(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
         api->raise(vm, "_redis: command argv must not be empty");
         throw ExtFail{};
     }
-    if (!a->ac || a->silent)
+    if (!a.ac || a.silent)
         redis_fail_exc(api, vm, "ConnectionError", "Connection is closed");
-    if (!a->has_handler || !a->api)
+    if (!a.has_handler || !a.api)
         redis_fail_exc(api, vm, "ConnectionError", "Async connection is not started");
-    a->push_token = token;
+    a.push_token = token;
     std::vector<const char *> ptrs;
     std::vector<size_t> lens;
     ptrs.reserve(args.size());
@@ -526,7 +553,7 @@ pyl_value f_async_command(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
     bool is_ssub = ascii_ieq(args[0], "ssubscribe");
     bool is_sunsub = ascii_ieq(args[0], "sunsubscribe");
     if (is_ssub || is_sunsub) {
-        redisAsyncContext *ac = a->ac;
+        redisAsyncContext *ac = a.ac.get(); // 借用：生命周期归 a.ac
         redisContext *c = &ac->c;
         if (is_ssub) {
             if (!ac->sub.channels)
@@ -538,13 +565,8 @@ pyl_value f_async_command(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
                 cb.privdata = (void *)(intptr_t)token;
                 cb.pending_subs = 1;
                 cb.unsubscribe_sent = 0;
-                sds key = sdsnewlen(args[i].data(), args[i].size());
-                if (!key)
+                if (!shard_dict_replace(*ac->sub.channels, args[i], cb))
                     redis_fail_exc(api, vm, "ConnectionError", "Out of memory");
-                if (shard_dict_replace(ac->sub.channels, key, &cb) != DICT_OK) {
-                    sdsfree(key);
-                    redis_fail_exc(api, vm, "ConnectionError", "Out of memory");
-                }
             }
             c->flags |= REDIS_SUBSCRIBED;
         }
@@ -560,11 +582,11 @@ pyl_value f_async_command(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
             ac->ev.addWrite(ac->ev.data);
         return PYL_NONE;
     }
-    int r = redisAsyncCommandArgv(a->ac, async_reply_cb, (void *)(intptr_t)token, (int)args.size(), ptrs.data(),
+    int r = redisAsyncCommandArgv(a.ac.get(), async_reply_cb, (void *)(intptr_t)token, (int)args.size(), ptrs.data(),
                                   lens.data());
     if (r != REDIS_OK) {
         char msg[200];
-        const char *es = a->ac->c.errstr;
+        const char *es = a.ac->c.errstr;
         if (!es || !*es)
             es = "Connection closed";
         snprintf(msg, sizeof msg, "%s", es);
@@ -583,27 +605,23 @@ pyl_value f_async_close(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
     (void)nargs;
     (void)kw;
     (void)api;
-    AsyncConn *a = (AsyncConn *)user;
-    if (!a)
-        return PYL_NONE;
-    if (a->has_handler && a->api) {
-        a->api->handle_release(a->vm, a->handler);
-        a->has_handler = 0;
-        a->handler = PYL_NONE;
+    AsyncConn &a = *(AsyncConn *)user;
+    if (a.has_handler && a.api) {
+        a.api->handle_release(a.vm, a.handler);
+        a.has_handler = 0;
+        a.handler = PYL_NONE;
     }
-    if (a->ac) {
-        a->silent = 1;
-        a->connected = 0;
-        redisAsyncContext *ac = a->ac;
-        a->ac = NULL;
-        ac->data = NULL; // 抑制 free 期间的回调通知
-        redisAsyncFree(ac); // ev.cleanup 在此调用（api 仍有效，可 unwatch）
+    if (a.ac) {
+        a.silent = 1;
+        a.connected = 0;
+        a.ac->data = nullptr; // 抑制 free 期间的回调通知
+        a.ac.reset();         // redisAsyncFree；ev.cleanup 在此调用（api 仍有效，可 unwatch）
     }
-    a->connected = 0;
-    a->api = NULL;
-    a->vm = NULL;
-    a->read_armed = 0;
-    a->write_armed = 0;
+    a.connected = 0;
+    a.api = nullptr;
+    a.vm = nullptr;
+    a.read_armed = 0;
+    a.write_armed = 0;
     return PYL_NONE;
 }
 
@@ -611,35 +629,35 @@ pyl_value f_async_is_connected(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
     (void)ab;
     (void)nargs;
     (void)kw;
-    AsyncConn *a = (AsyncConn *)user;
     (void)api;
     (void)vm;
-    return (a && a->connected && a->ac) ? PYL_TRUE : PYL_FALSE;
+    AsyncConn &a = *(AsyncConn *)user;
+    return (a.connected && a.ac) ? PYL_TRUE : PYL_FALSE;
 }
 
 pyl_value f_async_fd(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     (void)ab;
     (void)nargs;
     (void)kw;
-    AsyncConn *a = (AsyncConn *)user;
-    if (!a || !a->ac)
+    AsyncConn &a = *(AsyncConn *)user;
+    if (!a.ac)
         return api->new_int(vm, -1);
-    return api->new_int(vm, (int64_t)a->ac->c.fd);
+    return api->new_int(vm, (int64_t)a.ac->c.fd);
 }
 
 pyl_value f_async_enable_push(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     (void)ab;
     (void)nargs;
     (void)kw;
-    AsyncConn *a = (AsyncConn *)user;
-    if (!a || !a->ac || a->silent)
+    AsyncConn &a = *(AsyncConn *)user;
+    if (!a.ac || a.silent)
         redis_fail_exc(api, vm, "ConnectionError", "Connection is closed");
-    redisAsyncSetPushCallback(a->ac, async_push_cb);
+    redisAsyncSetPushCallback(a.ac.get(), async_push_cb);
     return PYL_NONE;
 }
 
 pyl_value async_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const char *name, int *err) {
-    AsyncConn *a = (AsyncConn *)self;
+    AsyncConn *a = (AsyncConn *)self; // C ABI 边界：作为绑定方法的 user 回传宿主（非空）
     if (strcmp(name, "start") == 0)
         return api->new_function(vm, f_async_start, a);
     if (strcmp(name, "command") == 0)
@@ -653,7 +671,7 @@ pyl_value async_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const char
     if (strcmp(name, "enable_push") == 0)
         return api->new_function(vm, f_async_enable_push, a);
     if (strcmp(name, "host") == 0)
-        return api->new_str(vm, a->host ? a->host : "", strlen(a->host ? a->host : ""));
+        return api->new_str(vm, a->host.c_str(), a->host.size());
     if (strcmp(name, "port") == 0)
         return api->new_int(vm, a->port);
     *err = 1;
@@ -758,7 +776,8 @@ pyl_value redis_f_async_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
     else
         REDIS_OPTIONS_SET_TCP(&opt, host.c_str(), port);
 
-    redisAsyncContext *ac = redisAsyncConnectWithOptions(&opt);
+    // 上下文先由 ac 持有；所有失败出口随作用域退出 redisAsyncFree，成功后移交给 AsyncConn
+    RedisAsyncCtxPtr ac(redisAsyncConnectWithOptions(&opt));
     if (!ac) {
         api->raise(vm, "_redis: out of memory");
         throw ExtFail{};
@@ -768,7 +787,7 @@ pyl_value redis_f_async_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
         const char *src = ac->errstr ? ac->errstr : ac->c.errstr;
         snprintf(errstr, sizeof errstr, "%s", src ? src : "Connection failed");
         int e = ac->err;
-        redisAsyncFree(ac);
+        ac.reset();
         int is_timeout = (e == REDIS_ERR_TIMEOUT) || strstr(errstr, "timeout") != NULL ||
                          strstr(errstr, "timed out") != NULL;
         if (is_timeout)
@@ -778,10 +797,10 @@ pyl_value redis_f_async_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
         redis_fail_exc(api, vm, "ConnectionError", msg);
     }
     if (tls.enabled) {
-        if (redis_tls_attach(&ac->c, tls, host.c_str(), 0, -1) != 0) {
+        if (redis_tls_attach(ac->c, tls, host.c_str(), 0, -1) != 0) {
             char errstr[160];
             snprintf(errstr, sizeof errstr, "%s", ac->c.errstr[0] ? ac->c.errstr : "TLS setup failed");
-            redisAsyncFree(ac);
+            ac.reset();
             char msg[320];
             snprintf(msg, sizeof msg, "Error %s connecting to %s:%d.", errstr, host.c_str(), port);
             redis_fail_exc(api, vm, "ConnectionError", msg);
@@ -790,26 +809,16 @@ pyl_value redis_f_async_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
     if (keepalive)
         redisEnableKeepAlive(&ac->c);
 
-    AsyncConn *a = (AsyncConn *)calloc(1, sizeof(AsyncConn));
-    if (!a) {
-        redisAsyncFree(ac);
-        api->raise(vm, "_redis: out of memory");
-        throw ExtFail{};
-    }
-    a->ac = ac;
-    a->host = strdup(unix_sock.empty() ? host.c_str() : unix_sock.c_str());
-    if (!a->host) {
-        redisAsyncFree(ac);
-        free(a);
-        a = nullptr;
-        api->raise(vm, "_redis: out of memory");
-        throw ExtFail{};
-    }
+    // OOM 走 bad_alloc → 入口 catch（与原 calloc 失败同一报错文本）；a 析构时连带释放上下文
+    std::unique_ptr<AsyncConn> a(new AsyncConn());
+    a->ac = std::move(ac);
+    a->host = unix_sock.empty() ? host : unix_sock;
     a->port = port;
-    a->fd = -1;
-    a->handler = PYL_NONE;
-    ac->data = a;
-    return redis_new_object_protected(api, vm, async_hooks(), a, async_free_fn);
+    a->ac->data = a.get();
+    pyl_value box = PYL_NONE;
+    if (pylua::new_object_protected(api, vm, async_hooks(), a, &box))
+        throw ExtFail{};
+    return box;
 } catch (const ExtFail &) {
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {

@@ -5,6 +5,7 @@
 // ============================================================================
 #include "redis_internal.h"
 
+#include <memory>
 #include <string.h>
 #include <string>
 
@@ -15,25 +16,26 @@ struct StrObj {
 };
 
 // ---- ErrorReply 薄对象 ----
+
 pyl_value f_err_message(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     (void)ab;
     (void)nargs;
     (void)kw;
-    StrObj *o = (StrObj *)user;
-    return api->new_bytes(vm, o->s.data(), o->s.size());
+    StrObj &o = *(StrObj *)user; // C ABI 边界：绑定方法的 user 即对象自身（非空）
+    return api->new_bytes(vm, o.s.data(), o.s.size());
 }
 
 pyl_value h_err_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const char *name, int *err) {
-    StrObj *o = (StrObj *)self;
+    StrObj &o = *(StrObj *)self;
     if (strcmp(name, "message") == 0)
-        return api->new_bytes(vm, o->s.data(), o->s.size());
+        return api->new_bytes(vm, o.s.data(), o.s.size());
     if (strcmp(name, "msglen") == 0)
-        return api->new_int(vm, (int64_t)o->s.size());
+        return api->new_int(vm, (int64_t)o.s.size());
     *err = 1;
     return PYL_NONE;
 }
 
-void str_obj_free(void *self) { delete (StrObj *)self; }
+void str_obj_free(void *self) { delete static_cast<StrObj *>(self); }
 
 const pyl_obj_hooks ERR_HOOKS = {sizeof(pyl_obj_hooks), "redis._ErrorReply", h_err_getattr, NULL, str_obj_free};
 
@@ -42,78 +44,55 @@ pyl_value f_bignum_value(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int narg
     (void)ab;
     (void)nargs;
     (void)kw;
-    StrObj *o = (StrObj *)user;
-    return api->new_bytes(vm, o->s.data(), o->s.size());
+    StrObj &o = *(StrObj *)user; // C ABI 边界：绑定方法的 user 即对象自身（非空）
+    return api->new_bytes(vm, o.s.data(), o.s.size());
 }
 
 pyl_value h_bignum_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const char *name, int *err) {
-    StrObj *o = (StrObj *)self;
+    StrObj &o = *(StrObj *)self;
     if (strcmp(name, "value") == 0)
-        return api->new_bytes(vm, o->s.data(), o->s.size());
+        return api->new_bytes(vm, o.s.data(), o.s.size());
     if (strcmp(name, "value_bytes") == 0)
-        return api->new_bytes(vm, o->s.data(), o->s.size());
+        return api->new_bytes(vm, o.s.data(), o.s.size());
     *err = 1;
     return PYL_NONE;
 }
 
 const pyl_obj_hooks BIGNUM_HOOKS = {sizeof(pyl_obj_hooks), "redis._BigNum", h_bignum_getattr, NULL, str_obj_free};
 
-typedef struct {
-    const pyl_ApiV1 *api;
-    const pyl_obj_hooks *hooks;
-    void *self;
-    pyl_value box;
-} NewObjReq;
-
-int new_obj_cb(pyl_vm *vm, void *ud) {
-    NewObjReq *r = (NewObjReq *)ud;
-    r->box = r->api->new_object(vm, r->hooks, r->self);
-    return 0;
-}
-
 } // namespace
 
 const pyl_obj_hooks *err_hooks() { return &ERR_HOOKS; }
 const pyl_obj_hooks *bignum_hooks() { return &BIGNUM_HOOKS; }
 
-pyl_value redis_new_object_protected(const pyl_ApiV1 *api, pyl_vm *vm, const pyl_obj_hooks *hooks, void *self,
-                                     void (*on_fail)(void *)) {
-    NewObjReq r = {api, hooks, self, PYL_NONE};
-    pyl_value e = PYL_NONE;
-    if (api->pcall_native(vm, new_obj_cb, &r, &e)) {
-        if (on_fail)
-            on_fail(self);
-        api->raise_value(vm, e);
-        throw ExtFail{}; // pending 已登记；入口统一返回 PYL_UNDEF
-    }
-    return r.box;
-}
-
 namespace {
 
-pyl_value make_str_obj(const pyl_ApiV1 *api, pyl_vm *vm, const pyl_obj_hooks *hooks, const char *p, size_t n) {
-    std::string s(p ? p : "", n);
-    StrObj *o = new StrObj();
-    o->s.swap(s);
-    return redis_new_object_protected(api, vm, hooks, o, str_obj_free);
+pyl_value make_str_obj(const pyl_ApiV1 *api, pyl_vm *vm, const pyl_obj_hooks &hooks, const char *p, size_t n) {
+    // o 在建盒成功（所有权移交宿主）前由 unique_ptr 持有；失败抛出时析构回收
+    std::unique_ptr<StrObj> o(new StrObj());
+    o->s.assign(p ? p : "", n);
+    pyl_value box = PYL_NONE;
+    if (pylua::new_object_protected(api, vm, &hooks, o, &box))
+        throw ExtFail{};
+    return box;
 }
 
 } // namespace
 
 pyl_value redis_error_message(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v) {
-    void *p = NULL;
+    void *p = NULL; // 宿主 C ABI 出参：命中钩子时为插件 self
     if (!api->plugin_self(vm, v, err_hooks(), &p) || !p)
         return PYL_NONE;
-    StrObj *o = (StrObj *)p;
-    return api->new_bytes(vm, o->s.data(), o->s.size());
+    StrObj &o = *(StrObj *)p;
+    return api->new_bytes(vm, o.s.data(), o.s.size());
 }
 
 pyl_value redis_bignum_text(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v) {
-    void *p = NULL;
+    void *p = NULL; // 宿主 C ABI 出参：命中钩子时为插件 self
     if (!api->plugin_self(vm, v, bignum_hooks(), &p) || !p)
         return PYL_NONE;
-    StrObj *o = (StrObj *)p;
-    return api->new_str(vm, o->s.data(), o->s.size());
+    StrObj &o = *(StrObj *)p;
+    return api->new_str(vm, o.s.data(), o.s.size());
 }
 
 void redis_collect_argv(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value argv, std::vector<std::string> &out) {
@@ -141,7 +120,7 @@ void redis_collect_argv(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value argv, std::v
             throw ExtFail{};
         }
         size_t n = 0;
-        const void *p = api->bytes_data(vm, item, &n);
+        const void *p = api->bytes_data(vm, item, &n); // 借用缓冲（item 存活期内有效）
         if (!p && n) {
             api->raise(vm, "_redis: argument buffer unavailable");
             throw ExtFail{};
@@ -151,6 +130,7 @@ void redis_collect_argv(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value argv, std::v
     }
 }
 
+// r 可空（hiredis 回复树里缺子项时按 None 处理）；r 指向的回复树归调用方/hiredis 所有，这里只借用
 pyl_value redis_convert_reply(const pyl_ApiV1 *api, pyl_vm *vm, const redisReply *r, int depth) {
     if (!r)
         return PYL_NONE;
@@ -162,7 +142,7 @@ pyl_value redis_convert_reply(const pyl_ApiV1 *api, pyl_vm *vm, const redisReply
     case REDIS_REPLY_STATUS:
         return api->new_bytes(vm, r->str ? r->str : "", r->len);
     case REDIS_REPLY_ERROR:
-        return make_str_obj(api, vm, err_hooks(), r->str, r->len);
+        return make_str_obj(api, vm, *err_hooks(), r->str, r->len);
     case REDIS_REPLY_INTEGER:
         return api->new_int(vm, r->integer);
     case REDIS_REPLY_NIL:
@@ -172,7 +152,7 @@ pyl_value redis_convert_reply(const pyl_ApiV1 *api, pyl_vm *vm, const redisReply
     case REDIS_REPLY_BOOL:
         return r->integer ? PYL_TRUE : PYL_FALSE;
     case REDIS_REPLY_BIGNUM:
-        return make_str_obj(api, vm, bignum_hooks(), r->str, r->len);
+        return make_str_obj(api, vm, *bignum_hooks(), r->str, r->len);
     case REDIS_REPLY_VERB:
         // hiredis 已去掉前 4 字节 "xxx:" 格式前缀（vtype 单独存于 r->vtype）
         return api->new_bytes(vm, r->str ? r->str : "", r->len);

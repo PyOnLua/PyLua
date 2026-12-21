@@ -14,9 +14,6 @@
 #include <string.h>
 #include <string>
 
-pyl_value redis_new_object_protected(const pyl_ApiV1 *api, pyl_vm *vm, const pyl_obj_hooks *hooks, void *self,
-                                     void (*on_fail)(void *));
-
 namespace {
 
 double now_sec() {
@@ -24,24 +21,16 @@ double now_sec() {
     return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
-void conn_free_fn(void *self) {
-    ConnObj *co = (ConnObj *)self;
-    if (co->c) {
-        redisFree(co->c);
-        co->c = NULL;
-    }
-    free(co->host);
-    free(co);
-}
+void conn_free_fn(void *self) { delete static_cast<ConnObj *>(self); }
 
-void raise_timeout(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, const char *op) {
+void raise_timeout(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj &co, const char *op) {
     char msg[256];
-    snprintf(msg, sizeof msg, "Timeout %s %s:%d", op, co->host ? co->host : "server", co->port);
+    snprintf(msg, sizeof msg, "Timeout %s %s:%d", op, co.host.c_str(), co.port);
     api->raise_exception(vm, "redis.exceptions", "TimeoutError", msg);
     throw ExtFail{};
 }
 
-void fail_write_or_read(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, const char *op);
+void fail_write_or_read(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj &co, const char *op);
 
 // 等待 fd 就绪：timeout<0 无限等待。返回 1=就绪 0=超时 -1=错误
 int wait_ready(redisFD fd, bool want_write, double timeout) {
@@ -86,13 +75,19 @@ int wait_ready(redisFD fd, bool want_write, double timeout) {
     }
 }
 
+// hiredis 回复的唯一属主（跳过 ATTR/PUSH 与取到应答两条路径都在作用域末释放）
+struct ReplyFree {
+    void operator()(redisReply *r) const noexcept { freeReplyObject(r); }
+};
+using ReplyPtr = std::unique_ptr<redisReply, ReplyFree>;
+
 } // namespace
 
-void redis_fail_ctx(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, const char *op) {
-    redisContext *c = co ? co->c : NULL;
+void redis_fail_ctx(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj &co, const char *op) {
+    redisContext *c = co.c.get(); // 借用：生命周期归 co.c
     if (!c || c->err == 0) {
         char msg[256];
-        snprintf(msg, sizeof msg, "Error %s %s:%d", op, co && co->host ? co->host : "server", co ? co->port : 0);
+        snprintf(msg, sizeof msg, "Error %s %s:%d", op, co.host.c_str(), co.port);
         redis_fail_exc(api, vm, "ConnectionError", msg);
     }
     int e = c->err;
@@ -103,7 +98,7 @@ void redis_fail_ctx(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, const char *o
                      strstr(errstr, "timed out") != NULL || strstr(errstr, "temporarily unavailable") != NULL;
     if (is_timeout) {
         char msg[256];
-        snprintf(msg, sizeof msg, "Timeout %s %s:%d", op, co->host ? co->host : "server", co->port);
+        snprintf(msg, sizeof msg, "Timeout %s %s:%d", op, co.host.c_str(), co.port);
         redis_fail_exc(api, vm, "TimeoutError", msg);
     }
     if (e == REDIS_ERR_OOM) {
@@ -123,23 +118,23 @@ void redis_fail_ctx(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, const char *o
 
 namespace {
 
-void fail_write_or_read(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, const char *op) {
+void fail_write_or_read(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj &co, const char *op) {
     redis_fail_ctx(api, vm, co, op);
 }
 
 // 把 obuf 写完（timeout<0 使用连接配置；阻塞模式由 socket 超时负责）
-void flush_impl(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, bool has_timeout, double timeout_val) {
-    redisContext *c = co->c;
+void flush_impl(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj &co, bool has_timeout, double timeout_val) {
+    redisContext *c = co.c.get(); // 借用：生命周期归 co.c
     if (!c)
         redis_fail_exc(api, vm, "ConnectionError", "Connection closed");
     if (!c->obuf || sdslen(c->obuf) == 0)
         return;
     double deadline = -1;
-    if (co->mode == 1) {
+    if (co.mode == 1) {
         if (has_timeout) {
             deadline = timeout_val >= 0 ? now_sec() + timeout_val : -1;
-        } else if (co->socket_timeout > 0) {
-            deadline = now_sec() + co->socket_timeout;
+        } else if (co.socket_timeout > 0) {
+            deadline = now_sec() + co.socket_timeout;
         }
     }
     for (;;) {
@@ -148,7 +143,7 @@ void flush_impl(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, bool has_timeout,
             fail_write_or_read(api, vm, co, "writing to");
         if (done)
             return;
-        if (co->mode == 1) {
+        if (co.mode == 1) {
             double rem = deadline < 0 ? -1 : deadline - now_sec();
             if (deadline >= 0 && rem <= 0)
                 raise_timeout(api, vm, co, "writing to");
@@ -163,8 +158,8 @@ void flush_impl(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, bool has_timeout,
     }
 }
 
-void append_impl(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, const std::vector<std::string> &args) {
-    redisContext *c = co->c;
+void append_impl(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj &co, const std::vector<std::string> &args) {
+    redisContext *c = co.c.get(); // 借用：生命周期归 co.c
     if (!c)
         redis_fail_exc(api, vm, "ConnectionError", "Connection closed");
     if (args.empty()) {
@@ -187,44 +182,34 @@ void append_impl(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, const std::vecto
     }
 }
 
-// 从 reader 取一个应答（跳过 ATTR；accept_push=false 时跳过 PUSH）。1=取到（*out 有效）/0=暂无
-int try_drain_reply(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, bool accept_push, pyl_value *out) {
-    redisContext *c = co->c;
+// 从 reader 取一个应答（跳过 ATTR；accept_push=false 时跳过 PUSH）。1=取到（out 有效）/0=暂无
+int try_drain_reply(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj &co, bool accept_push, pyl_value &out) {
+    redisContext *c = co.c.get(); // 借用：生命周期归 co.c
     for (;;) {
-        void *reply = NULL;
+        void *reply = NULL; // hiredis C ABI 出参
         if (redisGetReplyFromReader(c, &reply) == REDIS_ERR)
             fail_write_or_read(api, vm, co, "reading from");
         if (!reply)
             return 0;
-        int rtype = ((redisReply *)reply)->type;
-        if (rtype == REDIS_REPLY_ATTR) {
-            freeReplyObject(reply);
+        ReplyPtr hold((redisReply *)reply);
+        int rtype = hold->type;
+        if (rtype == REDIS_REPLY_ATTR)
             continue;
-        }
-        if (rtype == REDIS_REPLY_PUSH && !accept_push) {
-            freeReplyObject(reply);
+        if (rtype == REDIS_REPLY_PUSH && !accept_push)
             continue;
-        }
-        struct ReplyGuard {
-            void *r;
-            ~ReplyGuard() {
-                if (r)
-                    freeReplyObject(r);
-            }
-        } guard{reply};
-        *out = redis_convert_reply(api, vm, (const redisReply *)reply, 0);
+        out = redis_convert_reply(api, vm, hold.get(), 0);
         return 1;
     }
 }
 
 // 读一个回复（跳过 ATTR；accept_push=false 时跳过 PUSH）；超时返回 PYL_NONE（连接保持可用）
-pyl_value read_impl(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, bool has_timeout, double timeout_val,
+pyl_value read_impl(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj &co, bool has_timeout, double timeout_val,
                     bool accept_push) {
-    redisContext *c = co->c;
+    redisContext *c = co.c.get(); // 借用：生命周期归 co.c
     if (!c)
         redis_fail_exc(api, vm, "ConnectionError", "Connection closed");
     double deadline = -1;
-    bool nonblock = (co->mode == 1);
+    bool nonblock = (co.mode == 1);
     bool use_deadline = false;
     if (nonblock) {
         if (has_timeout) {
@@ -232,8 +217,8 @@ pyl_value read_impl(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, bool has_time
                 deadline = now_sec() + timeout_val;
                 use_deadline = true;
             }
-        } else if (co->socket_timeout > 0) {
-            deadline = now_sec() + co->socket_timeout;
+        } else if (co.socket_timeout > 0) {
+            deadline = now_sec() + co.socket_timeout;
             use_deadline = true;
         }
     } else if (has_timeout) {
@@ -247,7 +232,7 @@ pyl_value read_impl(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, bool has_time
         // 1) 先消费 reader 里已解析的答复（pipeline 批量回复可能已全部在缓冲中，
         //    不得先 recv —— 连接已 EOF 时 recv 会报错而丢掉缓冲里的有效应答）
         pyl_value out = PYL_NONE;
-        if (try_drain_reply(api, vm, co, accept_push, &out))
+        if (try_drain_reply(api, vm, co, accept_push, out))
             return out;
         // 2) 非阻塞写缓冲：待发送命令先写出去
         if (nonblock && c->obuf && sdslen(c->obuf) > 0) {
@@ -260,7 +245,7 @@ pyl_value read_impl(const pyl_ApiV1 *api, pyl_vm *vm, ConnObj *co, bool has_time
         if (nonblock) {
             if (redisBufferRead(c) == REDIS_ERR)
                 fail_write_or_read(api, vm, co, "reading from");
-            if (try_drain_reply(api, vm, co, accept_push, &out))
+            if (try_drain_reply(api, vm, co, accept_push, out))
                 return out;
             double rem = deadline < 0 ? -1 : deadline - now_sec();
             if (use_deadline && rem <= 0)
@@ -300,7 +285,7 @@ bool get_opt_bool(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, bool def) {
     return t != 0;
 }
 
-bool get_opt_timeout(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, double *out) {
+bool get_opt_timeout(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, double &out) {
     if (v == PYL_UNDEF || v == PYL_NONE)
         return false;
     int ok = 0;
@@ -309,25 +294,25 @@ bool get_opt_timeout(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, double *out)
         api->raise(vm, "_redis: timeout must be a number or None");
         throw ExtFail{};
     }
-    *out = d;
+    out = d;
     return true;
 }
 
 } // namespace
 
-// ---- 对象方法 ----
+// ---- 对象方法（user/self 即 ConnObj，宿主 C ABI 边界保证非空） ----
 
 pyl_value f_conn_command(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
     (void)ab;
     (void)kw;
-    ConnObj *co = (ConnObj *)user;
+    ConnObj &co = *(ConnObj *)user;
     if (nargs < 1) {
         api->raise(vm, "_redis: command() missing argv");
         throw ExtFail{};
     }
     std::vector<std::string> args;
     redis_collect_argv(api, vm, api->arg(vm, 0), args);
-    if (!co->c)
+    if (!co.c)
         redis_fail_exc(api, vm, "ConnectionError", "Connection closed");
     append_impl(api, vm, co, args);
     flush_impl(api, vm, co, false, 0);
@@ -341,7 +326,7 @@ pyl_value f_conn_command(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int narg
 pyl_value f_conn_append(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
     (void)ab;
     (void)kw;
-    ConnObj *co = (ConnObj *)user;
+    ConnObj &co = *(ConnObj *)user;
     if (nargs < 1) {
         api->raise(vm, "_redis: append() missing argv");
         throw ExtFail{};
@@ -360,12 +345,12 @@ pyl_value f_conn_flush(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs,
     (void)ab;
     (void)nargs;
     (void)kw;
-    ConnObj *co = (ConnObj *)user;
+    ConnObj &co = *(ConnObj *)user;
     bool has = false;
     double tv = 0;
     if (kw) {
         pyl_value v = api->kwarg(vm, "timeout");
-        has = get_opt_timeout(api, vm, v, &tv);
+        has = get_opt_timeout(api, vm, v, tv);
     }
     flush_impl(api, vm, co, has, tv);
     return PYL_NONE;
@@ -378,13 +363,13 @@ pyl_value f_conn_flush(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs,
 pyl_value f_conn_read_reply(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
     (void)ab;
     (void)nargs;
-    ConnObj *co = (ConnObj *)user;
+    ConnObj &co = *(ConnObj *)user;
     bool has = false;
     double tv = 0;
     bool accept_push = false;
     if (kw) {
         pyl_value v = api->kwarg(vm, "timeout");
-        has = get_opt_timeout(api, vm, v, &tv);
+        has = get_opt_timeout(api, vm, v, tv);
         accept_push = get_opt_bool(api, vm, api->kwarg(vm, "accept_push"), false);
     }
     return read_impl(api, vm, co, has, tv, accept_push);
@@ -395,14 +380,13 @@ pyl_value f_conn_read_reply(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
 }
 
 pyl_value f_conn_close(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
+    (void)api;
+    (void)vm;
     (void)ab;
     (void)nargs;
     (void)kw;
-    ConnObj *co = (ConnObj *)user;
-    if (co->c) {
-        redisFree(co->c);
-        co->c = NULL;
-    }
+    ConnObj &co = *(ConnObj *)user;
+    co.c.reset();
     return PYL_NONE;
 }
 
@@ -410,22 +394,22 @@ pyl_value f_conn_is_connected(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     (void)ab;
     (void)nargs;
     (void)kw;
-    ConnObj *co = (ConnObj *)user;
-    return (co->c && co->c->err == 0 && co->c->fd != REDIS_INVALID_FD) ? PYL_TRUE : PYL_FALSE;
+    ConnObj &co = *(ConnObj *)user;
+    return (co.c && co.c->err == 0 && co.c->fd != REDIS_INVALID_FD) ? PYL_TRUE : PYL_FALSE;
 }
 
 pyl_value f_conn_fd(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     (void)ab;
     (void)nargs;
     (void)kw;
-    ConnObj *co = (ConnObj *)user;
-    if (!co->c)
+    ConnObj &co = *(ConnObj *)user;
+    if (!co.c)
         return api->new_int(vm, -1);
-    return api->new_int(vm, (int64_t)co->c->fd);
+    return api->new_int(vm, (int64_t)co.c->fd);
 }
 
 pyl_value h_conn_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const char *name, int *err) {
-    ConnObj *co = (ConnObj *)self;
+    ConnObj *co = (ConnObj *)self; // C ABI 边界：作为绑定方法的 user 回传宿主（非空）
     if (strcmp(name, "command") == 0)
         return api->new_function(vm, f_conn_command, co);
     if (strcmp(name, "append") == 0)
@@ -443,7 +427,7 @@ pyl_value h_conn_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const cha
     if (strcmp(name, "mode") == 0)
         return api->new_str(vm, co->mode ? "nonblocking" : "blocking", co->mode ? 11 : 8);
     if (strcmp(name, "host") == 0)
-        return api->new_str(vm, co->host ? co->host : "", strlen(co->host ? co->host : ""));
+        return api->new_str(vm, co->host.c_str(), co->host.size());
     if (strcmp(name, "port") == 0)
         return api->new_int(vm, co->port);
     if (strcmp(name, "socket_timeout") == 0) {
@@ -521,8 +505,8 @@ pyl_value redis_f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
     bool keepalive = get_opt_bool(api, vm, kw_or_arg(api, vm, "keepalive", -1), false);
 
     double ct = 0, st = 0;
-    bool has_ct = get_opt_timeout(api, vm, kw_or_arg(api, vm, "connect_timeout", -1), &ct);
-    bool has_st = get_opt_timeout(api, vm, kw_or_arg(api, vm, "socket_timeout", -1), &st);
+    bool has_ct = get_opt_timeout(api, vm, kw_or_arg(api, vm, "connect_timeout", -1), ct);
+    bool has_st = get_opt_timeout(api, vm, kw_or_arg(api, vm, "socket_timeout", -1), st);
     struct timeval ctv, stv;
     if (has_ct && ct > 0) {
         ctv.tv_sec = (long)ct;
@@ -550,21 +534,22 @@ pyl_value redis_f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
     RedisTlsConfig tls;
     redis_tls_parse_opts(api, vm, tls);
 
-    redisContext *c = redisConnectWithOptions(&opt);
+    // 上下文先由 c 持有；连接成功后移交给 ConnObj，之后随对象析构
+    RedisCtxPtr c(redisConnectWithOptions(&opt));
     if (!c) {
         api->raise(vm, "_redis: out of memory");
         throw ExtFail{};
     }
     if (!c->err && tls.enabled) {
         double hs_timeout = (has_ct && ct > 0) ? ct : -1;
-        (void)redis_tls_attach(c, tls, host.c_str(), 1, hs_timeout);
+        (void)redis_tls_attach(*c, tls, host.c_str(), 1, hs_timeout);
     }
     if (c->err) {
         char errstr[128];
         memcpy(errstr, c->errstr, sizeof errstr);
         errstr[sizeof errstr - 1] = '\0';
         int e = c->err;
-        redisFree(c);
+        c.reset();
         int is_timeout = (e == REDIS_ERR_TIMEOUT) || strstr(errstr, "timeout") != NULL ||
                          strstr(errstr, "timed out") != NULL;
         if (is_timeout) {
@@ -575,25 +560,19 @@ pyl_value redis_f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
         redis_fail_exc(api, vm, "ConnectionError", msg);
     }
     if (keepalive)
-        redisEnableKeepAlive(c);
+        redisEnableKeepAlive(c.get());
 
-    ConnObj *co = (ConnObj *)calloc(1, sizeof(ConnObj));
-    if (!co) {
-        redisFree(c);
-        api->raise(vm, "_redis: out of memory");
-        throw ExtFail{};
-    }
-    co->c = c;
+    // OOM 走 bad_alloc → 入口 catch（与原 calloc 失败同一报错文本）；co 析构时连带释放 c
+    std::unique_ptr<ConnObj> co(new ConnObj());
+    co->c = std::move(c);
     co->mode = nonblock;
     co->socket_timeout = (has_st && st > 0) ? st : 0;
     co->port = port;
-    co->host = strdup(unix_sock.empty() ? host.c_str() : unix_sock.c_str());
-    if (!co->host) {
-        conn_free_fn(co);
-        api->raise(vm, "_redis: out of memory");
+    co->host = unix_sock.empty() ? host : unix_sock;
+    pyl_value box = PYL_NONE;
+    if (pylua::new_object_protected(api, vm, conn_hooks(), co, &box))
         throw ExtFail{};
-    }
-    return redis_new_object_protected(api, vm, conn_hooks(), co, conn_free_fn);
+    return box;
 } catch (const ExtFail &) {
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {

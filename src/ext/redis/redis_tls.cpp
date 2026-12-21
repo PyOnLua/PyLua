@@ -19,6 +19,8 @@ extern "C" {
 #include <chrono>
 #include <ctype.h>
 #include <limits.h>
+#include <memory>
+#include <mutex>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -98,16 +100,7 @@ typedef struct TlsApi {
 
 static TlsApi g;
 
-#ifdef _WIN32
-static SRWLOCK g_tls_lock = SRWLOCK_INIT;
-#define TLS_LK() AcquireSRWLockExclusive(&g_tls_lock)
-#define TLS_UL() ReleaseSRWLockExclusive(&g_tls_lock)
-#else
-#include <pthread.h>
-static pthread_mutex_t g_tls_lock = PTHREAD_MUTEX_INITIALIZER;
-#define TLS_LK() pthread_mutex_lock(&g_tls_lock)
-#define TLS_UL() pthread_mutex_unlock(&g_tls_lock)
-#endif
+static std::mutex g_tls_lock; // 只保护一次性的符号表初始化
 
 static void *tls_sym_raw(const char *name) {
 #ifdef _WIN32
@@ -175,6 +168,28 @@ static tls_lib_t tls_load_lib(const char *const *names, int n) {
 #endif
 }
 
+// 动态库句柄守卫：release() 之前离开作用域即卸载（一次性初始化的失败路径用）
+struct TlsLibGuard {
+    tls_lib_t h;
+    explicit TlsLibGuard(tls_lib_t lib) : h(lib) {}
+    ~TlsLibGuard() {
+        if (!h)
+            return;
+#ifdef _WIN32
+        FreeLibrary(h);
+#else
+        dlclose(h);
+#endif
+    }
+    TlsLibGuard(const TlsLibGuard &) = delete;
+    TlsLibGuard &operator=(const TlsLibGuard &) = delete;
+    tls_lib_t release() {
+        tls_lib_t r = h;
+        h = NULL;
+        return r;
+    }
+};
+
 static void tls_api_init(void) {
     static const char *crypto_names[] = {
 #ifdef _WIN32
@@ -197,34 +212,19 @@ static void tls_api_init(void) {
 #endif
     };
     const char *missing = NULL;
-    TLS_LK();
+    std::lock_guard<std::mutex> lock(g_tls_lock);
     if (g.ok || g.lssl) {
-        TLS_UL();
         return;
     }
-    g.lcrypto = tls_load_lib(crypto_names, (int)(sizeof crypto_names / sizeof crypto_names[0]));
-    g.lssl = tls_load_lib(ssl_names, (int)(sizeof ssl_names / sizeof ssl_names[0]));
-    if (!g.lcrypto || !g.lssl) {
+    // 库句柄先由守卫持有：任一加载失败即随作用域退出卸载；符号齐备后移交全局表常驻进程
+    TlsLibGuard crypto(tls_load_lib(crypto_names, (int)(sizeof crypto_names / sizeof crypto_names[0])));
+    TlsLibGuard ssl(tls_load_lib(ssl_names, (int)(sizeof ssl_names / sizeof ssl_names[0])));
+    if (!crypto.h || !ssl.h) {
         snprintf(g.err, sizeof g.err, "OpenSSL 3 not found (libssl/libcrypto)");
-        if (g.lcrypto) {
-#ifdef _WIN32
-            FreeLibrary(g.lcrypto);
-#else
-            dlclose(g.lcrypto);
-#endif
-            g.lcrypto = NULL;
-        }
-        if (g.lssl) {
-#ifdef _WIN32
-            FreeLibrary(g.lssl);
-#else
-            dlclose(g.lssl);
-#endif
-            g.lssl = NULL;
-        }
-        TLS_UL();
         return;
     }
+    g.lcrypto = crypto.release();
+    g.lssl = ssl.release();
     TLS_SYM(OPENSSL_init_ssl, "OPENSSL_init_ssl");
     TLS_SYM(TLS_client_method, "TLS_client_method");
     TLS_SYM(SSL_CTX_new, "SSL_CTX_new");
@@ -261,7 +261,6 @@ static void tls_api_init(void) {
     } else {
         snprintf(g.err, sizeof g.err, "OpenSSL symbol missing: %s", missing);
     }
-    TLS_UL();
 }
 
 static double tls_now_sec() {
@@ -269,12 +268,12 @@ static double tls_now_sec() {
     return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
-static void tls_set_err(redisContext *c, int type, const char *msg) {
-    c->err = type;
+static void tls_set_err(redisContext &c, int type, const char *msg) {
+    c.err = type;
     if (msg)
-        snprintf(c->errstr, sizeof c->errstr, "%s", msg);
+        snprintf(c.errstr, sizeof c.errstr, "%s", msg);
     else
-        c->errstr[0] = '\0';
+        c.errstr[0] = '\0';
 }
 
 static void tls_ssl_error_text(char *out, size_t cap, const char *fallback) {
@@ -288,7 +287,7 @@ static void tls_ssl_error_text(char *out, size_t cap, const char *fallback) {
     }
 }
 
-static void tls_fail_ssl(redisContext *c, const char *prefix) {
+static void tls_fail_ssl(redisContext &c, const char *prefix) {
     char detail[220];
     tls_ssl_error_text(detail, sizeof detail, prefix);
     char msg[320];
@@ -391,51 +390,57 @@ static int tls_wait_fd(redisFD fd, int want_write, double timeout) {
 
 namespace {
 
+// OpenSSL 对象属主：释放函数来自运行期加载的符号表（g.*，可能缺失）
+struct TlsCtxFree {
+    void operator()(SSL_CTX *p) const noexcept {
+        if (g.SSL_CTX_free)
+            g.SSL_CTX_free(p);
+    }
+};
+struct TlsSslFree {
+    void operator()(SSL *p) const noexcept {
+        if (g.SSL_free)
+            g.SSL_free(p);
+    }
+};
+using TlsCtxPtr = std::unique_ptr<SSL_CTX, TlsCtxFree>;
+using TlsSslPtr = std::unique_ptr<SSL, TlsSslFree>;
+
+// 挂在 redisContext::privctx 上的 TLS 状态（hiredis 经 funcs->free_privctx 释放）
 struct TlsConn {
-    SSL_CTX *ctx;
-    SSL *ssl;
-    int handshake_done;
-    int verify_peer;
-    int check_hostname;
+    TlsCtxPtr ctx;
+    TlsSslPtr ssl; // 声明在 ctx 之后：析构时先释放 ssl 再释放 ctx
+    int handshake_done = 0;
+    int verify_peer = 0;
+    int check_hostname = 0;
 };
 
 } // namespace
 
 // ---- hiredis redisContextFuncs ----
+// tls_close/tls_read/tls_write 是 hiredis 的 C ABI 回调：入参 c 契约上非空；
+// privctx 可空（未挂 TLS），只借用、所有权归上下文。
 
-static void tls_free_privctx(void *p) {
-    TlsConn *t = (TlsConn *)p;
-    if (!t)
-        return;
-    if (t->ssl && g.SSL_free) {
-        g.SSL_free(t->ssl);
-        t->ssl = NULL;
-    }
-    if (t->ctx && g.SSL_CTX_free) {
-        g.SSL_CTX_free(t->ctx);
-        t->ctx = NULL;
-    }
-    free(t);
-}
+static void tls_free_privctx(void *p) { delete static_cast<TlsConn *>(p); }
 
 static void tls_close(redisContext *c) {
     TlsConn *t = (TlsConn *)c->privctx;
     if (t && t->ssl && t->handshake_done && g.SSL_shutdown) {
         g.ERR_clear_error();
-        (void)g.SSL_shutdown(t->ssl);
+        (void)g.SSL_shutdown(t->ssl.get());
         g.ERR_clear_error();
     }
     if (c->fd != REDIS_INVALID_FD)
         redisNetClose(c);
 }
 
-// 非阻塞握手推进一步：1=完成 0=仍需等待 -1=失败（c->err 已置）
-static int tls_handshake_step(redisContext *c, TlsConn *t) {
+// 非阻塞握手推进一步：1=完成 0=仍需等待 -1=失败（c.err 已置）
+static int tls_handshake_step(redisContext &c, TlsConn &t) {
     g.ERR_clear_error();
-    int r = g.SSL_do_handshake(t->ssl);
+    int r = g.SSL_do_handshake(t.ssl.get());
     if (r == 1) {
-        if (t->verify_peer && g.SSL_get_verify_result) {
-            long vr = g.SSL_get_verify_result(t->ssl);
+        if (t.verify_peer && g.SSL_get_verify_result) {
+            long vr = g.SSL_get_verify_result(t.ssl.get());
             if (vr != TLS_X509_V_OK) {
                 char msg[160];
                 snprintf(msg, sizeof msg, "SSL certificate verify failed (code %ld)", vr);
@@ -443,10 +448,10 @@ static int tls_handshake_step(redisContext *c, TlsConn *t) {
                 return -1;
             }
         }
-        t->handshake_done = 1;
+        t.handshake_done = 1;
         return 1;
     }
-    int e = g.SSL_get_error(t->ssl, r);
+    int e = g.SSL_get_error(t.ssl.get(), r);
     if (e == TLS_SSL_ERROR_WANT_READ || e == TLS_SSL_ERROR_WANT_WRITE)
         return 0;
     if (e == TLS_SSL_ERROR_ZERO_RETURN) {
@@ -460,11 +465,11 @@ static int tls_handshake_step(redisContext *c, TlsConn *t) {
 static ssize_t tls_read(redisContext *c, char *buf, size_t cap) {
     TlsConn *t = (TlsConn *)c->privctx;
     if (!t || !t->ssl) {
-        tls_set_err(c, REDIS_ERR_IO, "TLS state missing");
+        tls_set_err(*c, REDIS_ERR_IO, "TLS state missing");
         return -1;
     }
     if (!t->handshake_done) {
-        int hr = tls_handshake_step(c, t);
+        int hr = tls_handshake_step(*c, *t);
         if (hr < 0)
             return -1;
         if (hr == 0)
@@ -474,14 +479,14 @@ static ssize_t tls_read(redisContext *c, char *buf, size_t cap) {
     if (want <= 0)
         return 0;
     g.ERR_clear_error();
-    int n = g.SSL_read(t->ssl, buf, want);
+    int n = g.SSL_read(t->ssl.get(), buf, want);
     if (n > 0)
         return (ssize_t)n;
-    int e = g.SSL_get_error(t->ssl, n);
+    int e = g.SSL_get_error(t->ssl.get(), n);
     if (e == TLS_SSL_ERROR_WANT_READ || e == TLS_SSL_ERROR_WANT_WRITE)
         return 0;
     if (e == TLS_SSL_ERROR_ZERO_RETURN) {
-        tls_set_err(c, REDIS_ERR_EOF, "Server closed the connection");
+        tls_set_err(*c, REDIS_ERR_EOF, "Server closed the connection");
         return -1;
     }
     if (e == TLS_SSL_ERROR_SYSCALL) {
@@ -491,32 +496,32 @@ static ssize_t tls_read(redisContext *c, char *buf, size_t cap) {
         if (err == EAGAIN || err == EWOULDBLOCK) {
             if (!(c->flags & REDIS_BLOCK))
                 return 0;
-            tls_set_err(c, REDIS_ERR_TIMEOUT, "recv timeout");
+            tls_set_err(*c, REDIS_ERR_TIMEOUT, "recv timeout");
             return -1;
         }
         if (err == ETIMEDOUT) {
-            tls_set_err(c, REDIS_ERR_TIMEOUT, "recv timeout");
+            tls_set_err(*c, REDIS_ERR_TIMEOUT, "recv timeout");
             return -1;
         }
         if (err == 0 || err == ECONNRESET) {
-            tls_set_err(c, REDIS_ERR_EOF, "Server closed the connection");
+            tls_set_err(*c, REDIS_ERR_EOF, "Server closed the connection");
             return -1;
         }
-        tls_set_err(c, REDIS_ERR_IO, strerror(err));
+        tls_set_err(*c, REDIS_ERR_IO, strerror(err));
         return -1;
     }
-    tls_fail_ssl(c, "SSL_read failed");
+    tls_fail_ssl(*c, "SSL_read failed");
     return -1;
 }
 
 static ssize_t tls_write(redisContext *c) {
     TlsConn *t = (TlsConn *)c->privctx;
     if (!t || !t->ssl) {
-        tls_set_err(c, REDIS_ERR_IO, "TLS state missing");
+        tls_set_err(*c, REDIS_ERR_IO, "TLS state missing");
         return -1;
     }
     if (!t->handshake_done) {
-        int hr = tls_handshake_step(c, t);
+        int hr = tls_handshake_step(*c, *t);
         if (hr < 0)
             return -1;
         if (hr == 0)
@@ -527,14 +532,14 @@ static ssize_t tls_write(redisContext *c) {
         return 0;
     int want = len > (size_t)INT_MAX ? INT_MAX : (int)len;
     g.ERR_clear_error();
-    int n = g.SSL_write(t->ssl, c->obuf, want);
+    int n = g.SSL_write(t->ssl.get(), c->obuf, want);
     if (n > 0)
         return (ssize_t)n;
-    int e = g.SSL_get_error(t->ssl, n);
+    int e = g.SSL_get_error(t->ssl.get(), n);
     if (e == TLS_SSL_ERROR_WANT_READ || e == TLS_SSL_ERROR_WANT_WRITE)
         return 0;
     if (e == TLS_SSL_ERROR_ZERO_RETURN) {
-        tls_set_err(c, REDIS_ERR_EOF, "Server closed the connection");
+        tls_set_err(*c, REDIS_ERR_EOF, "Server closed the connection");
         return -1;
     }
     if (e == TLS_SSL_ERROR_SYSCALL) {
@@ -542,12 +547,12 @@ static ssize_t tls_write(redisContext *c) {
         if (err == EINTR || ((err == EAGAIN || err == EWOULDBLOCK) && !(c->flags & REDIS_BLOCK)))
             return 0;
         if (err != 0)
-            tls_set_err(c, REDIS_ERR_IO, strerror(err));
+            tls_set_err(*c, REDIS_ERR_IO, strerror(err));
         else
-            tls_set_err(c, REDIS_ERR_IO, "SSL_write syscall error");
+            tls_set_err(*c, REDIS_ERR_IO, "SSL_write syscall error");
         return -1;
     }
-    tls_fail_ssl(c, "SSL_write failed");
+    tls_fail_ssl(*c, "SSL_write failed");
     return -1;
 }
 
@@ -672,69 +677,62 @@ void redis_tls_parse_opts(const pyl_ApiV1 *api, pyl_vm *vm, RedisTlsConfig &cfg)
 
 // ---- 连接挂接 ----
 
-static SSL_CTX *tls_make_ctx(redisContext *c, const RedisTlsConfig &cfg) {
+static TlsCtxPtr tls_make_ctx(redisContext &c, const RedisTlsConfig &cfg) {
     g.ERR_clear_error();
-    SSL_CTX *ctx = g.SSL_CTX_new(g.TLS_client_method());
+    TlsCtxPtr ctx(g.SSL_CTX_new(g.TLS_client_method())); // 失败出口统一在作用域末 SSL_CTX_free
     if (!ctx) {
         tls_fail_ssl(c, "SSL_CTX_new failed");
-        return NULL;
+        return nullptr;
     }
-    g.SSL_CTX_set_verify(ctx, cfg.verify_peer ? TLS_SSL_VERIFY_PEER : TLS_SSL_VERIFY_NONE, NULL);
+    g.SSL_CTX_set_verify(ctx.get(), cfg.verify_peer ? TLS_SSL_VERIFY_PEER : TLS_SSL_VERIFY_NONE, NULL);
     if (cfg.verify_peer) {
         if (!cfg.ca_certs.empty() || !cfg.ca_path.empty()) {
-            if (g.SSL_CTX_load_verify_locations(ctx, cfg.ca_certs.empty() ? NULL : cfg.ca_certs.c_str(),
+            if (g.SSL_CTX_load_verify_locations(ctx.get(), cfg.ca_certs.empty() ? NULL : cfg.ca_certs.c_str(),
                                                 cfg.ca_path.empty() ? NULL : cfg.ca_path.c_str()) != 1) {
                 tls_fail_ssl(c, "ssl: failed to load CA certificates");
-                g.SSL_CTX_free(ctx);
-                return NULL;
+                return nullptr;
             }
         } else {
             // 系统默认路径；失败不直接拒绝（与 CPython load_default_certs 宽松口径接近）
             g.ERR_clear_error();
-            (void)g.SSL_CTX_set_default_verify_paths(ctx);
+            (void)g.SSL_CTX_set_default_verify_paths(ctx.get());
             g.ERR_clear_error();
         }
     }
     if (!cfg.certfile.empty()) {
-        if (g.SSL_CTX_use_certificate_chain_file(ctx, cfg.certfile.c_str()) != 1) {
+        if (g.SSL_CTX_use_certificate_chain_file(ctx.get(), cfg.certfile.c_str()) != 1) {
             tls_fail_ssl(c, "ssl: failed to load client certificate");
-            g.SSL_CTX_free(ctx);
-            return NULL;
+            return nullptr;
         }
         const char *key = cfg.keyfile.empty() ? cfg.certfile.c_str() : cfg.keyfile.c_str();
-        if (g.SSL_CTX_use_PrivateKey_file(ctx, key, 1 /* SSL_FILETYPE_PEM */) != 1) {
+        if (g.SSL_CTX_use_PrivateKey_file(ctx.get(), key, 1 /* SSL_FILETYPE_PEM */) != 1) {
             tls_fail_ssl(c, "ssl: failed to load client private key");
-            g.SSL_CTX_free(ctx);
-            return NULL;
+            return nullptr;
         }
-        if (g.SSL_CTX_check_private_key(ctx) != 1) {
+        if (g.SSL_CTX_check_private_key(ctx.get()) != 1) {
             tls_fail_ssl(c, "ssl: client private key does not match certificate");
-            g.SSL_CTX_free(ctx);
-            return NULL;
+            return nullptr;
         }
     } else if (!cfg.keyfile.empty()) {
         tls_set_err(c, REDIS_ERR_IO, "ssl: ssl_keyfile requires ssl_certfile");
-        g.SSL_CTX_free(ctx);
-        return NULL;
+        return nullptr;
     }
     if (!cfg.ciphers.empty()) {
         g.ERR_clear_error();
-        int ok12 = g.SSL_CTX_set_cipher_list && g.SSL_CTX_set_cipher_list(ctx, cfg.ciphers.c_str()) == 1;
-        int ok13 = g.SSL_CTX_set_ciphersuites && g.SSL_CTX_set_ciphersuites(ctx, cfg.ciphers.c_str()) == 1;
+        int ok12 = g.SSL_CTX_set_cipher_list && g.SSL_CTX_set_cipher_list(ctx.get(), cfg.ciphers.c_str()) == 1;
+        int ok13 = g.SSL_CTX_set_ciphersuites && g.SSL_CTX_set_ciphersuites(ctx.get(), cfg.ciphers.c_str()) == 1;
         if (!ok12 && !ok13) {
             tls_fail_ssl(c, "ssl: invalid ssl_ciphers");
-            g.SSL_CTX_free(ctx);
-            return NULL;
+            return nullptr;
         }
         g.ERR_clear_error();
     }
     if (cfg.min_version > 0) {
         g.ERR_clear_error();
         if (!g.SSL_CTX_ctrl ||
-            g.SSL_CTX_ctrl(ctx, TLS_SSL_CTRL_SET_MIN_PROTO_VERSION, (long)cfg.min_version, NULL) != 1) {
+            g.SSL_CTX_ctrl(ctx.get(), TLS_SSL_CTRL_SET_MIN_PROTO_VERSION, (long)cfg.min_version, NULL) != 1) {
             tls_fail_ssl(c, "ssl: failed to set ssl_minimum_version");
-            g.SSL_CTX_free(ctx);
-            return NULL;
+            return nullptr;
         }
     }
     g.ERR_clear_error();
@@ -742,9 +740,9 @@ static SSL_CTX *tls_make_ctx(redisContext *c, const RedisTlsConfig &cfg) {
 }
 
 // 同步连接握手：非阻塞推进 + select 等待，完成后按原 blocking 状态恢复
-static int tls_handshake_sync(redisContext *c, TlsConn *t, double timeout) {
-    int was_blocking = (c->flags & REDIS_BLOCK) != 0;
-    redisFD fd = c->fd;
+static int tls_handshake_sync(redisContext &c, TlsConn &t, double timeout) {
+    int was_blocking = (c.flags & REDIS_BLOCK) != 0;
+    redisFD fd = c.fd;
     double deadline = timeout > 0 ? tls_now_sec() + timeout : -1;
     if (!was_blocking) {
         // 同步非阻塞模式：等 TCP connect 完成（写就绪）并检查 SO_ERROR
@@ -780,10 +778,10 @@ static int tls_handshake_sync(redisContext *c, TlsConn *t, double timeout) {
     int ret = 0;
     for (;;) {
         g.ERR_clear_error();
-        int r = g.SSL_do_handshake(t->ssl);
+        int r = g.SSL_do_handshake(t.ssl.get());
         if (r == 1) {
-            if (t->verify_peer && g.SSL_get_verify_result) {
-                long vr = g.SSL_get_verify_result(t->ssl);
+            if (t.verify_peer && g.SSL_get_verify_result) {
+                long vr = g.SSL_get_verify_result(t.ssl.get());
                 if (vr != TLS_X509_V_OK) {
                     char msg[160];
                     snprintf(msg, sizeof msg, "SSL certificate verify failed (code %ld)", vr);
@@ -792,10 +790,10 @@ static int tls_handshake_sync(redisContext *c, TlsConn *t, double timeout) {
                 }
             }
             if (ret == 0)
-                t->handshake_done = 1;
+                t.handshake_done = 1;
             break;
         }
-        int e = g.SSL_get_error(t->ssl, r);
+        int e = g.SSL_get_error(t.ssl.get(), r);
         if (e == TLS_SSL_ERROR_WANT_READ || e == TLS_SSL_ERROR_WANT_WRITE) {
             double rem = deadline < 0 ? -1 : deadline - tls_now_sec();
             if (deadline >= 0 && rem <= 0) {
@@ -830,7 +828,7 @@ static int tls_handshake_sync(redisContext *c, TlsConn *t, double timeout) {
     return ret;
 }
 
-int redis_tls_attach(redisContext *c, const RedisTlsConfig &cfg, const char *host, int do_handshake,
+int redis_tls_attach(redisContext &c, const RedisTlsConfig &cfg, const char *host, int do_handshake,
                      double timeout) {
     if (!cfg.enabled)
         return 0;
@@ -841,20 +839,26 @@ int redis_tls_attach(redisContext *c, const RedisTlsConfig &cfg, const char *hos
         tls_set_err(c, REDIS_ERR_IO, msg);
         return -1;
     }
-    SSL_CTX *ctx = tls_make_ctx(c, cfg);
-    if (!ctx)
-        return -1;
-    g.ERR_clear_error();
-    SSL *ssl = g.SSL_new(ctx);
-    if (!ssl) {
-        tls_fail_ssl(c, "SSL_new failed");
-        g.SSL_CTX_free(ctx);
+    // TLS 状态先由 t 持有：所有失败出口随作用域退出释放（先 SSL_free 后 SSL_CTX_free）；
+    // 挂到 c.privctx 后移交 hiredis（经 funcs->free_privctx 释放）
+    std::unique_ptr<TlsConn> t(new (std::nothrow) TlsConn());
+    if (!t) {
+        tls_set_err(c, REDIS_ERR_IO, "out of memory");
         return -1;
     }
-    if (g.SSL_set_fd(ssl, (int)c->fd) != 1) {
+    TlsConn &tc = *t; // 借用：移交后握手仍要用
+    tc.ctx = tls_make_ctx(c, cfg);
+    if (!tc.ctx)
+        return -1;
+    g.ERR_clear_error();
+    tc.ssl.reset(g.SSL_new(tc.ctx.get()));
+    if (!tc.ssl) {
+        tls_fail_ssl(c, "SSL_new failed");
+        return -1;
+    }
+    SSL *ssl = tc.ssl.get(); // 借用：供 OpenSSL C 接口使用
+    if (g.SSL_set_fd(ssl, (int)c.fd) != 1) {
         tls_fail_ssl(c, "SSL_set_fd failed");
-        g.SSL_free(ssl);
-        g.SSL_CTX_free(ctx);
         return -1;
     }
     // SSL_do_handshake 不像 SSL_connect 会自动置客户端状态机方向，须显式设置
@@ -867,15 +871,11 @@ int redis_tls_attach(redisContext *c, const RedisTlsConfig &cfg, const char *hos
                 g.SSL_ctrl(ssl, TLS_SSL_CTRL_SET_TLSEXT_HOSTNAME, TLS_TLSEXT_NAMETYPE_host_name,
                            (void *)vhost.c_str()) != 1) {
                 tls_fail_ssl(c, "ssl: cannot set SNI hostname");
-                g.SSL_free(ssl);
-                g.SSL_CTX_free(ctx);
                 return -1;
             }
             if (cfg.verify_peer && cfg.check_hostname) {
                 if (!g.SSL_set1_host || g.SSL_set1_host(ssl, vhost.c_str()) != 1) {
                     tls_fail_ssl(c, "ssl: cannot set hostname for verification");
-                    g.SSL_free(ssl);
-                    g.SSL_CTX_free(ctx);
                     return -1;
                 }
             }
@@ -888,36 +888,24 @@ int redis_tls_attach(redisContext *c, const RedisTlsConfig &cfg, const char *hos
                 ipbuf[hl - 2] = 0;
                 iph = ipbuf;
             }
+            // 返回值归 SSL 所有（借用，不需释放）
             X509_VERIFY_PARAM *param = g.SSL_get0_param ? g.SSL_get0_param(ssl) : NULL;
             if (!param || !g.X509_VERIFY_PARAM_set1_ip_asc ||
                 g.X509_VERIFY_PARAM_set1_ip_asc(param, iph) != 1) {
                 tls_fail_ssl(c, "ssl: cannot set IP address for verification");
-                g.SSL_free(ssl);
-                g.SSL_CTX_free(ctx);
                 return -1;
             }
         }
     } else if (cfg.verify_peer && cfg.check_hostname) {
         tls_set_err(c, REDIS_ERR_IO, "ssl: check_hostname requires a server hostname");
-        g.SSL_free(ssl);
-        g.SSL_CTX_free(ctx);
         return -1;
     }
-    TlsConn *t = (TlsConn *)calloc(1, sizeof(TlsConn));
-    if (!t) {
-        tls_set_err(c, REDIS_ERR_IO, "out of memory");
-        g.SSL_free(ssl);
-        g.SSL_CTX_free(ctx);
-        return -1;
-    }
-    t->ctx = ctx;
-    t->ssl = ssl;
-    t->verify_peer = cfg.verify_peer;
-    t->check_hostname = cfg.check_hostname;
-    c->funcs = &TLS_FUNCS;
-    c->privctx = t;
+    tc.verify_peer = cfg.verify_peer;
+    tc.check_hostname = cfg.check_hostname;
+    c.funcs = &TLS_FUNCS;
+    c.privctx = t.release();
     if (do_handshake) {
-        if (tls_handshake_sync(c, t, timeout) != 0)
+        if (tls_handshake_sync(c, tc, timeout) != 0)
             return -1;
     }
     return 0;
