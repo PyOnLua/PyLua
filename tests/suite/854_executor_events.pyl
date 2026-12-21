@@ -20,13 +20,17 @@ def fiber_main_no_timer():
 
 gt.run_until_complete(fiber_main_no_timer)
 
-# 事件在等待者注册前到达（提交后先 gt.sleep，worker 完成后 pump 已处理）
+# 事件在等待者注册前到达：提交后只轮询、不登记等待，循环等到完成（总预算 0.24s）。
+# 固定 sleep 在 GC 压力档下会早于 worker 完成而误报超时；轮询间的 gt.sleep 让出调度器，
+# 空闲期 pump 才能消费完成事件。
 got = []
 
 
 def fiber_main_early():
     f = ex.submit(jobs.add, 20, 22)
-    gt.sleep(0.08)
+    deadline = time.monotonic() + 0.24
+    while not f.done() and time.monotonic() < deadline:
+        gt.sleep(0.01)
     got.append(1 if f.done() else 0)
     got.append(f.result(0))
 
