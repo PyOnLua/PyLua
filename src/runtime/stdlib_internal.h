@@ -48,6 +48,14 @@ inline int stdlib_ec_errno(const std::error_code &ec) {
     return (int)(c.category() == std::generic_category() ? c.value() : EIO);
 }
 
+// fiber_mod.cpp：调度器事件队列句柄。executor / _blocking 的工作线程在完成回调里经它投递事件——
+// 句柄必须由 VM 线程取得（随 pump 登记一并保存），工作线程只调用 pyl_event_queue_post，不得解引用
+// VM（vm.event_disp 的惰性创建/销毁与工作线程之间没有同步）。队列属于 VMEventDispatcher，
+// vm_destroy 先关闭 executor 与 _blocking 工作池，再 pyl_event_destroy。
+void *pyl_event_queue_handle(VM &vm);
+bool pyl_event_queue_post(void *queue_handle, uint64_t target_id, uint32_t target_gen, uint8_t type, uint64_t a,
+                          uint64_t b, uint64_t wait_token);
+
 #define NA1()                                                                                                          \
     do {                                                                                                               \
         if (nargs < 1)                                                                                                 \

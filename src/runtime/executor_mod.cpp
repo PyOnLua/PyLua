@@ -28,7 +28,6 @@ struct CompletedEnt {
 };
 
 struct ExecutorCore {
-    VM *owner_vm = nullptr;
     uint64_t id = 0;
     uint32_t max_payload = 0;
     uint32_t queue_slot_size = 0;
@@ -47,6 +46,7 @@ struct ExecutorCore {
     uint64_t next_task_id = 1;
     uint64_t pump_id = 0;
     uint32_t pump_gen = 0;
+    void *event_queue = nullptr; // 调度器事件队列句柄（set_pump 时由 VM 线程取得；worker 只经它投递）
     void *aio_wake = nullptr;
     std::deque<CompletedEnt> completed;
 };
@@ -78,21 +78,22 @@ static ExecutorCore *ex_find(uint64_t id) {
 }
 
 static void ex_wake_origin(ExecutorCore &core) {
-    VM *vm = nullptr;
     uint64_t pid = 0;
     uint32_t pgen = 0;
     void *wake = nullptr;
+    void *event_queue = nullptr;
     {
         std::lock_guard<std::mutex> lk(core.mu);
         if (core.stopping || core.destroyed)
             return;
-        vm = core.owner_vm;
         pid = core.pump_id;
         pgen = core.pump_gen;
         wake = core.aio_wake;
+        event_queue = core.event_queue;
     }
-    if (vm && pid)
-        pyl_event_post_raw(*vm, pid, pgen, (uint8_t)FiberEventType::WAKE, 0, 0, 0);
+    // 可能从 worker 线程调用：只经 set_pump 登记时取得的队列句柄投递，不读 VM（vm.event_disp 无同步）。
+    if (event_queue && pid)
+        pyl_event_queue_post(event_queue, pid, pgen, (uint8_t)FiberEventType::WAKE, 0, 0, 0);
     if (wake)
         pyl_aio_wake(wake);
 }
@@ -193,7 +194,6 @@ static Value ex_create(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         pyl_error(vm, EXC_VALUE, "executor slot_size too large");
     uint32_t qslot = (uint32_t)max_payload + 8u; // 8B task_id 头
     ExecutorCore *core = new ExecutorCore();
-    core->owner_vm = &vm;
     core->max_payload = (uint32_t)max_payload;
     core->queue_slot_size = qslot;
     core->script_dir = vm.script_dir ? vm.script_dir : "";
@@ -395,9 +395,12 @@ static Value ex_set_pump(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     ExecutorCore *core = ex_find(exec_id);
     if (!core)
         return VAL_NONE;
+    // 队列句柄只能在 VM 线程取得：先取再进锁（取消登记 fid=0 时清掉句柄）。
+    void *event_queue = fid ? pyl_event_queue_handle(vm) : nullptr;
     std::lock_guard<std::mutex> lk(core->mu);
     core->pump_id = fid;
     core->pump_gen = (uint32_t)gen;
+    core->event_queue = event_queue;
     return VAL_NONE;
 }
 

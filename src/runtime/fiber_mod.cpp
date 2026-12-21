@@ -2178,6 +2178,29 @@ bool pyl_event_post_raw(VM &vm, uint64_t target_id, uint32_t target_gen, uint8_t
     return ((VMEventDispatcher *)vm.event_disp)->queue.push(ev);
 }
 
+void *pyl_event_queue_handle(VM &vm) {
+    if (!vm.event_disp) {
+        vm.event_disp = new VMEventDispatcher();
+        if (vm.fiber_limits.max_pending_events)
+            vm.event_disp->queue.set_capacity(vm.fiber_limits.max_pending_events);
+    }
+    return &((VMEventDispatcher *)vm.event_disp)->queue;
+}
+
+bool pyl_event_queue_post(void *queue_handle, uint64_t target_id, uint32_t target_gen, uint8_t type, uint64_t a,
+                          uint64_t b, uint64_t wait_token) {
+    if (!queue_handle)
+        return false;
+    FiberEvent ev;
+    ev.type = (FiberEventType)type;
+    ev.target.id = target_id;
+    ev.target.generation = target_gen;
+    ev.payload.a = a;
+    ev.payload.b = b;
+    ev.wait_token = wait_token;
+    return ((ExternalEventQueue *)queue_handle)->push(ev);
+}
+
 static uint64_t arg_u64(VM &vm, uint32_t args_base, int nargs, int idx, uint64_t def = 0) {
     if (idx >= nargs)
         return def;

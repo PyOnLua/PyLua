@@ -26,12 +26,12 @@ struct BlockingEntry {
 };
 
 struct BlockingState {
-    VM *vm = nullptr;
     std::mutex mu;
     std::unordered_map<uint64_t, BlockingEntry> tasks;
     std::deque<uint64_t> ready; // 已完成 task_id（_take_ready 顺序消费）
     uint64_t pump_id = 0;
     uint32_t pump_gen = 0;
+    void *event_queue = nullptr; // 调度器事件队列句柄（pump 登记时由 VM 线程取得；worker 只经它投递）
     void *wake = nullptr; // origin VM AioWake 引用（asyncio 空闲 poll 唤醒）
     uint64_t next_id = 1;
     FiberWorkerPool pool{4, 1024};
@@ -41,7 +41,6 @@ struct BlockingState {
 static BlockingState *blocking_state(VM &vm) {
     if (!vm.blocking_rt) {
         BlockingState *st = new BlockingState();
-        st->vm = &vm;
         if (vm.fiber_limits.max_native_queue)
             st->pool.set_max_queue(vm.fiber_limits.max_native_queue);
         void *w = pyl_aio_warm(vm);
@@ -77,6 +76,7 @@ static void blocking_job_done(uint64_t task_id, bool ok, void *result, int error
     uint64_t pid = 0;
     uint32_t pgen = 0;
     void *wake = nullptr;
+    void *event_queue = nullptr;
     {
         std::lock_guard<std::mutex> lk(st->mu);
         auto it = st->tasks.find(task_id);
@@ -89,10 +89,12 @@ static void blocking_job_done(uint64_t task_id, bool ok, void *result, int error
         pid = st->pump_id;
         pgen = st->pump_gen;
         wake = st->wake;
+        event_queue = st->event_queue;
         // 无 pump 时仍保留原 target 字段用于旧事件路径（脚本侧不再依赖）
     }
-    if (st->vm && pid)
-        pyl_event_post_raw(*st->vm, pid, pgen, (uint8_t)FiberEventType::WAKE, 0, 0, 0);
+    // worker 线程：只经 pump 登记时取得的队列句柄投递，不读 VM（vm.event_disp 无同步）。
+    if (event_queue && pid)
+        pyl_event_queue_post(event_queue, pid, pgen, (uint8_t)FiberEventType::WAKE, 0, 0, 0);
     if (wake)
         pyl_aio_wake(wake);
 }
@@ -296,11 +298,14 @@ static Value bl_set_pump(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         pyl_error(vm, EXC_TYPE, "_blocking._set_pump(fiber_id, generation)");
     uint64_t fid = v_is_int(vm.co->vs.slots[args_base]) ? (uint64_t)v_int(vm.co->vs.slots[args_base]) : 0;
     uint64_t gen = v_is_int(vm.co->vs.slots[args_base + 1]) ? (uint64_t)v_int(vm.co->vs.slots[args_base + 1]) : 0;
+    // 队列句柄只能在 VM 线程取得：先取再进锁（取消登记 fid=0 时清掉句柄）。
+    void *event_queue = fid ? pyl_event_queue_handle(vm) : nullptr;
     if (vm.blocking_rt) {
         BlockingState *st = (BlockingState *)vm.blocking_rt;
         std::lock_guard<std::mutex> lk(st->mu);
         st->pump_id = fid;
         st->pump_gen = (uint32_t)gen;
+        st->event_queue = event_queue;
     }
     return VAL_NONE;
 }
