@@ -272,27 +272,40 @@ static Value ex_submit(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     }
     if (n && p)
         memcpy(&frame[8], p, n);
+    // 锁内只做判定并入队：pyl_error 会分配、可触发 GC（终结器里再 submit 同一执行器会对非递归锁
+    // 自锁死），一律出锁后再抛。
+    enum { OK = 0, SHUT_DOWN, BROKEN, TOO_LARGE, QUEUE_FULL } outcome = OK;
     uint64_t tid = 0;
     {
         std::lock_guard<std::mutex> lk(core->mu);
-        if (core->stopping || core->destroyed)
-            pyl_error(vm, EXC_RUNTIME, "executor is shut down");
-        if (core->broken)
-            pyl_error(vm, EXC_RUNTIME, "executor worker failed");
-        tid = core->next_task_id;
-        memcpy(&frame[0], &tid, 8);
-        int rc = pyl_ts_internal_queue_push(core->queue, (const uint8_t *)frame.data(),
-                                            (uint32_t)frame.size());
-        if (rc == 0) {
-            core->next_task_id = tid + 1;
-            core->pending_jobs++;
-            core->job_cv.notify_one();
-        } else if (rc == 2) {
-            pyl_error(vm, EXC_VALUE, "executor task payload exceeds slot_size");
+        if (core->stopping || core->destroyed) {
+            outcome = SHUT_DOWN;
+        } else if (core->broken) {
+            outcome = BROKEN;
         } else {
-            return pyl_int(vm, 0); // 队列满
+            tid = core->next_task_id;
+            memcpy(&frame[0], &tid, 8);
+            int rc = pyl_ts_internal_queue_push(core->queue, (const uint8_t *)frame.data(),
+                                                (uint32_t)frame.size());
+            if (rc == 0) {
+                core->next_task_id = tid + 1;
+                core->pending_jobs++;
+                core->job_cv.notify_one();
+            } else if (rc == 2) {
+                outcome = TOO_LARGE;
+            } else {
+                outcome = QUEUE_FULL; // 队列满
+            }
         }
     }
+    if (outcome == SHUT_DOWN)
+        pyl_error(vm, EXC_RUNTIME, "executor is shut down");
+    if (outcome == BROKEN)
+        pyl_error(vm, EXC_RUNTIME, "executor worker failed");
+    if (outcome == TOO_LARGE)
+        pyl_error(vm, EXC_VALUE, "executor task payload exceeds slot_size");
+    if (outcome == QUEUE_FULL)
+        return pyl_int(vm, 0);
     return pyl_int(vm, (int64_t)tid);
 }
 
