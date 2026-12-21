@@ -46,6 +46,11 @@ def unlink(name):
     return _ts.unlink(name)
 
 
+def stats():
+    """返回进程内共享区内存统计快照（regions/named/allocated_bytes/data_bytes/overhead_bytes/by_kind）。"""
+    return _ts.stats()
+
+
 class Slot:
     """Queue 槽位生命周期封装：view()/commit(n)/abort()/release() + 上下文管理。"""
 

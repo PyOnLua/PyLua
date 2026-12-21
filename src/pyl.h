@@ -160,12 +160,16 @@ enum Op : uint8_t {
     OP_ADD_II,
     OP_SUB_II,
     OP_MUL_II,
-    // 扩展 quickening：浮点算术特化 + list[int] 下标直取（同样运行时自改写、不序列化）
+    // 扩展 quickening：浮点算术特化 + list[int] 下标直取 + 高频整数立即数/元组下标
+    // （同样运行时自改写、不序列化）。
     OP_ADD_FF,
     OP_SUB_FF,
     OP_MUL_FF,
     OP_GETTABLE_LIST_I,
     OP_SETTABLE_LIST_I,
+    OP_ADDI_I,
+    OP_IADDI_I,
+    OP_GETTABLE_TUPLE_I,
     OP_COUNT
 };
 
@@ -364,21 +368,26 @@ struct ProtoLocalVar {
     uint32_t start, end;
 };
 
-// 内联缓存槽（按指令 PC 侧表索引；技术方案 §5.3）FIELD: key1=类型指纹(instance→Type* / 原生→tt<<8)  key2=name*
-// ver1=dict->version GLOBAL: key1=env Dict*  key2=name*  ver1=env->version  ver2=builtins->version SLOT:
-// key1=实例指针(低48位)|entry下标(高16位)  key2=name* ver1=type->dict->version  ver2=attrs->gen——读写共用；命中直访
-// entries[下标]（覆写不 bump gen → 读写交替不失效；新键/删除/rehash → gen 失效重验） 现行 kind：1/2 GETFIELD 方法/值、3
-// GETGLOBAL(builtins 值)、4 GETFIELD 槽、5 GETGLOBAL 槽、 6/7 SELF shape 槽/方法、8 CALL 被调者、9 SETGLOBAL
-// 写槽、10/11 GETTABLE/SETTABLE dict[str] 槽（键均为 uid/稳定键：key1=dict uid、key2=key*、ver1=gen、aux=entry）。
+// 内联缓存槽（按指令 PC 侧表索引；紧凑 40B/槽）。
+// 现行 kind：1/2 GETFIELD 方法/值、3 GETGLOBAL(builtins 值)、4 GETFIELD 槽、5 GETGLOBAL 槽、
+// 6/7 SELF|GETFIELD shape 槽/方法、8 CALL 被调者、9 SETGLOBAL 写槽、
+// 10/11 GETTABLE/SETTABLE dict[str] 槽、12/13 描述符 get/set 直调、
+// 14 大 env 的 GETGLOBAL 值缓存（原 kind3 aux=1；aux 位改为独立 kind）。
+// 紧凑布局：kind6/4/5/9/10/11 用 aux（与 val 共用 union，不持 GC 引用）；
+// ver2 压缩为 32 位（实例 attrs 版本指纹用 ic_attr_ver 混合 attrs_version+attrs->gen）。
 struct ICSlot {
     uintptr_t key1, key2;
-    Value val;
-    uint64_t ver1, ver2;
-    uint8_t kind;
+    union {
+        Value val;    // 1/2/3/7/14：GC 引用或哨兵；6：槽下标（兼容旧读法）
+        uint32_t aux; // 4/5/6/9/10/11：entry/slot 下标（<=0xFFFF）
+    };
+    uint64_t ver1;
+    uint32_t ver2;
+    uint16_t addr; // == vm.ic_addr_epoch 或 0x8000|ic_young_epoch
     uint8_t valid; // == vm.ic_epoch：槽已填充（回绕时清 0）
-    uint16_t addr; // == vm.ic_addr_epoch：地址键代际（对象搬迁/清扫释放后失效；见 gc_bump_move_epoch）
-    uint32_t aux;  // kind4/5 的 entry 下标（uid 键化后不再挤在 key1 高 16 位）
+    uint8_t kind;  // 1..14
 };
+static_assert(sizeof(ICSlot) == 40, "ICSlot 保持 40 字节（每槽省 8B）");
 
 struct Proto {
     // ---- 热字段（解释器每指令/每调用读取）：压缩进前 2 条 64B cache line ----
@@ -1586,6 +1595,8 @@ struct VM {
     uint8_t ic_epoch;        // IC 填充代际（0=空；代际空间耗尽回绕时整体清空）
     uint16_t ic_addr_epoch;  // 老年代地址键代际（1..0x7FFF；major 清扫释放后递增）
     uint16_t ic_young_epoch; // 年轻代地址键代际（1..0x7FFF；minor 搬迁/回收后递增）
+    uint32_t ic_check_old;   // (ic_epoch<<16)|ic_addr_epoch：合并校验用预计算戳
+    uint32_t ic_check_young; // (ic_epoch<<16)|0x8000|ic_young_epoch
     uint32_t type_dict_epoch;
     GC gc;
     // 字符串驻留池
@@ -1742,6 +1753,16 @@ struct VM {
 inline bool ic_addr_ok(const VM &vm, const ICSlot &ic) {
     const uint16_t a = ic.addr;
     return (a & 0x8000u) ? ((a & 0x7FFFu) == vm.ic_young_epoch) : (a == vm.ic_addr_epoch);
+}
+// 预计算校验戳：任何 epoch 变更点调用（rt_lifecycle 初始化 / gc_bump_addr/young_epoch）。
+inline void ic_sync_check_stamps(VM &vm) noexcept {
+    vm.ic_check_old = ((uint32_t)vm.ic_epoch << 16) | (uint32_t)vm.ic_addr_epoch;
+    vm.ic_check_young = ((uint32_t)vm.ic_epoch << 16) | 0x8000u | (uint32_t)vm.ic_young_epoch;
+}
+// 校验合并：valid(代际) 与 addr(地址代际/年轻代标志) 合成一个 24 位戳，命中任一预计算戳即有效。
+inline bool ic_slot_live(const VM &vm, const ICSlot &ic) noexcept {
+    const uint32_t s = ((uint32_t)ic.valid << 16) | (uint32_t)ic.addr;
+    return s == vm.ic_check_old || s == vm.ic_check_young;
 }
 
 // ---- 核心 API（对象构造 / 值语义） ----

@@ -102,7 +102,10 @@ budget = max(step_debt × stepmul_pct / 100 + 1024, 64 KiB)
 | 字段 | 含义 |
 |---|---|
 | `objects_bytes` | 对象字节总量（young + old） |
-| `objects` / `young_objects` | 全堆对象数 / 其中年轻代对象数 |
+| `objects` / `young_objects` | 全堆对象数 / 其中年轻代对象数（Heap 维护增量计数，O(1) 读取） |
+| `alloc_bytes_total` / `reclaim_bytes_total` | 用户对象分配累计字节 / 真死对象回收累计字节（不含 GC 搬迁副本） |
+| `copy_bytes_total` / `promote_bytes_total` | GC 搬迁复制累计字节（含晋升） / 晋升到老年代累计字节 |
+| `heap_uptime_ns` | Heap 创建至今墙钟时间（纳秒，用于吞吐/暂停占比计算） |
 | `young_used` | Immix 当前分配字节（安全点快照；收口后=存活字节） |
 | `young_cap` / `young_requested` | 请求的年轻代预算（`young_target` 优先，否则阈值） |
 | `young_cap_effective` / `young_peak` | 内核实际 Immix 容量 |
@@ -119,6 +122,7 @@ budget = max(step_debt × stepmul_pct / 100 + 1024, 64 KiB)
 | `major_step_count` | 增量 major 步进次数 |
 | `major_step_ns_total` / `_last` / `_max` | 单步 major 耗时累计/最近/峰值（纳秒；不含终结器与后置回调） |
 | `major_cycle_ns_total` / `_last` / `_max` | 完整 major 周期跨度累计/最近/峰值（纳秒；`start_major` 到周期完成，含步进之间的 mutator 时间） |
+| `gc_pause_ns_total` / `gc_pause_pct` | minor + major 单步暂停累计纳秒 / 占 `heap_uptime_ns` 的百分比（派生字段） |
 | `barrier_checks` | 开启 `PYLUA_GC_VERIFY_BARRIERS=1` 时校验过的老年代 holder 累计数（关闭时保持 0） |
 | `remembered` | 唯一记忆集当前条目数（major 收尾清空） |
 | `gray` | 标记灰栈当前长度 |

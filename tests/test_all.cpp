@@ -3453,15 +3453,18 @@ static void test_gc_ic_epoch_sweep() {
   old_key.valid = vm.ic_epoch;
   old_key.addr = vm.ic_addr_epoch;
   CHECK(ic_addr_ok(vm, young_key) && ic_addr_ok(vm, old_key));
+  CHECK(ic_slot_live(vm, young_key) && ic_slot_live(vm, old_key)); // 合并校验戳路径
   const uint16_t ye0 = vm.ic_young_epoch;
   const uint16_t ae0 = vm.ic_addr_epoch;
   gc_minor(vm);  // 复制式 minor：年轻代键失效；老年代键跨 minor 保留
   CHECK(vm.ic_young_epoch != ye0);
   CHECK(vm.ic_addr_epoch == ae0);
   CHECK(!ic_addr_ok(vm, young_key) && ic_addr_ok(vm, old_key));
+  CHECK(!ic_slot_live(vm, young_key) && ic_slot_live(vm, old_key));
   gc_full(vm);   // 完整 major 周期收尾：老年代地址键失效
   CHECK(vm.ic_addr_epoch != ae0);
   CHECK(!ic_addr_ok(vm, old_key));
+  CHECK(!ic_slot_live(vm, old_key));
   // 15 位代际回绕（bit15 保留给年轻代标志）：bump 必须同时前推填充代际（valid），
   // 使旧槽在执行侧与 GC 遍历侧同时失效，避免旧地址键与新对象"同代同址"假命中。
   vm.ic_young_epoch = 0x7FFF;
@@ -4302,6 +4305,133 @@ static void test_quickening_saturation() {
   gc_unpin(vm, p_env);
   vm_destroy(vmp);
   mark("[quicksat] done\n");
+}
+
+// 新增 quickened 特化：ADDI_I / IADDI_I / GETTABLE_TUPLE_I 的触发、正确性与失配去特化。
+static void test_quickening_imm_tuple() {
+  mark("[quickimm] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  Dict* env = pyl_new_dict(vm);
+  uint32_t p_env = gc_pin(vm, v_ptrv(env));
+  const char* src =
+      "T = (10, 20, 30, 40)\n"
+      "def incv(x):\n"
+      "    return x + 1\n"
+      "def iaddv(x):\n"
+      "    x += 2\n"
+      "    return x\n"
+      "def gett(i):\n"
+      "    return T[i]\n";
+  CHECK(pyl_run_source_env(vm, src, (uint32_t)strlen(src), "<quickimm>",
+                           ::pyl::root_arg<Dict>(vm, env)) == 0);
+  env = (Dict*)v_ptr(vm.co->roots[p_env]);
+  Value fi = VAL_NONE, fj = VAL_NONE, fg = VAL_NONE;
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "incv"), &fi));
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "iaddv"), &fj));
+  CHECK(dict_get_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "gett"), &fg));
+  {
+    RootScope scope(vm);
+    auto si = scope.slot(fi), sj = scope.slot(fj), sg = scope.slot(fg);
+    auto find_op = [](Proto* p, Op a, Op b) -> int {
+      for (uint32_t i = 0; i < p->ncode; i++) {
+        Op op = (Op)i_op(p->code[i]);
+        if (op == a || op == b)
+          return (int)i;
+      }
+      return -1;
+    };
+    Proto* pi = ((Function*)v_ptr(scope.get(si)))->p;
+    Proto* pj = ((Function*)v_ptr(scope.get(sj)))->p;
+    Proto* pg = ((Function*)v_ptr(scope.get(sg)))->p;
+    const int ii = find_op(pi, OP_ADDI, OP_ADDI_I);
+    const int ij = find_op(pj, OP_IADDI, OP_IADDI_I);
+    const int ig = find_op(pg, OP_GETTABLE, OP_GETTABLE_TUPLE_I);
+    CHECK(ii >= 0 && ij >= 0 && ig >= 0);
+    auto call1 = [&](Value f, Value a) {
+      Value args[1] = {a};
+      return pyl_call(vm, f, args, 1);
+    };
+    const Value v4 = pyl_int(vm, 4);
+    for (int k = 0; k < 4; k++) {
+      Value r = call1(scope.get(si), v4);
+      CHECK(v_is_int(r) && v_int(r) == 5);
+    }
+    CHECK((Op)i_op(pi->code[ii]) == OP_ADDI_I);
+    {
+      Value r = call1(scope.get(si), pyl_float(vm, 1.5));
+      CHECK(v_is_double(r) && v_dbl(r) == 2.5); // 失配 → 去特化回泛型
+    }
+    CHECK((Op)i_op(pi->code[ii]) == OP_ADDI);
+
+    for (int k = 0; k < 4; k++) {
+      Value r = call1(scope.get(sj), v4);
+      CHECK(v_is_int(r) && v_int(r) == 6);
+    }
+    CHECK((Op)i_op(pj->code[ij]) == OP_IADDI_I);
+    {
+      Value r = call1(scope.get(sj), pyl_float(vm, 1.5));
+      CHECK(v_is_double(r) && v_dbl(r) == 3.5);
+    }
+    CHECK((Op)i_op(pj->code[ij]) == OP_IADDI);
+
+    for (int k = 0; k < 4; k++) {
+      Value r = call1(scope.get(sg), pyl_int(vm, k));
+      CHECK(v_is_int(r) && v_int(r) == 10 * (k + 1));
+    }
+    CHECK((Op)i_op(pg->code[ig]) == OP_GETTABLE_TUPLE_I);
+    {
+      Value r = call1(scope.get(sg), pyl_int(vm, -1)); // 负下标仍走特化路径
+      CHECK(v_is_int(r) && v_int(r) == 40);
+    }
+    {
+      auto sl = scope.slot(v_ptrv(pyl_new_list(vm)));
+      List* lst = (List*)v_ptr(scope.get(sl));
+      list_push(vm, lst, pyl_int(vm, 7));
+      env = (Dict*)v_ptr(vm.co->roots[p_env]);
+      dict_set_str(vm, ::pyl::root_arg(vm, env), pyl_str_c(vm, "T"), v_ptrv(lst));
+      Value r = call1(scope.get(sg), pyl_int(vm, 0)); // T 换成 list → 去特化回 GETTABLE
+      CHECK(v_is_int(r) && v_int(r) == 7);
+      CHECK((Op)i_op(pg->code[ig]) == OP_GETTABLE);
+    }
+  }
+  gc_unpin(vm, p_env);
+  vm_destroy(vmp);
+  mark("[quickimm] done\n");
+}
+
+// Heap::stats 增量计数：objects/blocks/bytes 必须与真实堆一致且跨回收更新。
+static void test_heap_stats_incremental() {
+  mark("[heapstats] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  List* l = pyl_new_list(vm);
+  vm.main_co.vs.slots[0] = v_ptrv(l);
+  stack_raise_top(&vm.main_co, 1, 1);
+  for (int i = 0; i < 600; i++)
+    list_push(vm, l, pyl_int(vm, i));
+  gc_minor(vm);
+  gc_full(vm);
+  {
+    mm::HeapStats hs = vm.gc.heap->stats();
+    uint64_t actual = 0;
+    auto cb = [](void* p, GCObject* o) {
+      if (o)
+        ++*(uint64_t*)p;
+    };
+    vm.gc.heap->for_each_object(cb, &actual);
+    CHECK(hs.objects == actual);
+    CHECK(hs.blocks_total == hs.blocks_free + hs.blocks_recyclable + hs.blocks_full);
+    CHECK(hs.young_objects <= hs.objects);
+    CHECK(hs.alloc_bytes_total > 0);
+    CHECK(hs.heap_uptime_ns > 0);
+  }
+  uint64_t r0 = vm.gc.heap->stats().reclaim_bytes_total;
+  stack_shrink_top(&vm.main_co, 0);
+  gc_full(vm);
+  CHECK(vm.gc.heap->stats().reclaim_bytes_total > r0);
+  vm_destroy(vmp);
+  mark("[heapstats] done\n");
 }
 
 // W2b：pyl_call_status/pyl_iternext_status 不再让 pcall/iternext 内层二次 throw。
@@ -8635,6 +8765,8 @@ int main(int argc, char** argv) {
     {"gc_minor_during_major", test_gc_minor_during_major},
     {"inline_coroutine_resume", test_inline_coroutine_resume},
     {"quickening_saturation", test_quickening_saturation},
+    {"quickening_imm_tuple", test_quickening_imm_tuple},
+    {"heap_stats_incremental", test_heap_stats_incremental},
     {"iternext_no_double_throw", test_iternext_no_double_throw},
     {"conv_vector_inline", test_conv_vector_inline},
     {"gc_sweep_barrier", test_gc_sweep_barrier},

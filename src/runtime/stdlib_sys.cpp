@@ -110,6 +110,8 @@ static Value sy_ic_stats(VM &vm, uint32_t, int, Handle<Dict>) {
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "hits"), pyl_int(vm, (int64_t)vm.ic_hits));
     const uint64_t misses = vm.ic_lookups >= vm.ic_hits ? vm.ic_lookups - vm.ic_hits : 0;
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "misses"), pyl_int(vm, (int64_t)misses));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "hit_rate"),
+                 v_dblv(vm.ic_lookups ? (double)vm.ic_hits / (double)vm.ic_lookups : 0.0));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "fills"), pyl_int(vm, (int64_t)vm.ic_fills));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "alloc_failures"),
                  pyl_int(vm, (int64_t)vm.ic_alloc_failures));
@@ -452,32 +454,18 @@ static Value gc_stats(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     mm::HeapStats hs{};
     if (g.heap)
         hs = g.heap->stats();
-    struct Cnt {
-        VM *vm = nullptr;
-        uint32_t total;
-        uint32_t young;
-    } cnt{&vm, 0, 0};
-    if (g.heap) {
-        auto cb = [](void *p, GCObject *o) {
-            auto *c = static_cast<Cnt *>(p);
-            ++c->total;
-            if (c->vm->gc.heap->is_young(o))
-                ++c->young;
-        };
-        g.heap->for_each_object(cb, &cnt);
-    }
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "objects_bytes"),
                  pyl_int(vm, (int64_t)(hs.young_used + hs.old_bytes)));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "payload_bytes"), pyl_int(vm, (int64_t)g.payload_bytes));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "payload_peak"), pyl_int(vm, (int64_t)g.payload_peak));
-    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "objects"), pyl_int(vm, cnt.total));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "objects"), pyl_int(vm, (int64_t)hs.objects));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_used"), pyl_int(vm, (int64_t)hs.young_used));
     // young_cap：配置预算（requested 优先）；kernel 实际 Immix 容量另见 young_cap_effective。
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_cap"),
                  pyl_int(vm, (int64_t)(g.young_target ? g.young_target : hs.young_capacity)));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_cap_effective"),
                  pyl_int(vm, (int64_t)hs.young_capacity));
-    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_objects"), pyl_int(vm, cnt.young));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_objects"), pyl_int(vm, (int64_t)hs.young_objects));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_requested"),
                  pyl_int(vm, (int64_t)(g.young_target ? g.young_target : g.minor_threshold)));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "young_peak"), pyl_int(vm, (int64_t)hs.young_capacity));
@@ -517,6 +505,21 @@ static Value gc_stats(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
                  pyl_int(vm, (int64_t)hs.major_cycle_ns_max));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "barrier_checks"),
                  pyl_int(vm, (int64_t)hs.barrier_checks));
+    const uint64_t gc_pause_ns = hs.minor_pause_ns_total + hs.major_step_ns_total;
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "gc_pause_ns_total"),
+                 pyl_int(vm, (int64_t)gc_pause_ns));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "gc_pause_pct"),
+                 v_dblv(hs.heap_uptime_ns ? (double)gc_pause_ns * 100.0 / (double)hs.heap_uptime_ns : 0.0));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "heap_uptime_ns"),
+                 pyl_int(vm, (int64_t)hs.heap_uptime_ns));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "alloc_bytes_total"),
+                 pyl_int(vm, (int64_t)hs.alloc_bytes_total));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "reclaim_bytes_total"),
+                 pyl_int(vm, (int64_t)hs.reclaim_bytes_total));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "copy_bytes_total"),
+                 pyl_int(vm, (int64_t)hs.copy_bytes_total));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "promote_bytes_total"),
+                 pyl_int(vm, (int64_t)hs.promote_bytes_total));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "moved"), pyl_int(vm, (int64_t)hs.moved_bytes));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "promoted"), pyl_int(vm, (int64_t)hs.promoted_bytes));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "remembered"),

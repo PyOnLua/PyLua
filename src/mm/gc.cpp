@@ -95,6 +95,7 @@ inline bool is_black(const GCObject *o) noexcept { return o && hb_color(o) == OB
 // ===========================================================================
 Heap::Heap(const Allocator &alloc, const HeapConfig &cfg)
     : alloc_(alloc.valid() ? alloc : default_allocator()), cfg_(cfg) {
+    start_ns_ = gc_pause_now_ns();
     for (auto &d : types_) {
         d = TypeDescriptor{};
         d.flags = kTypeNonMoving;
@@ -372,6 +373,7 @@ GCObject *Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
         flags |= OBJ_FINALIZABLE;
     obj->marked = flags;
     step_debt_ += size; // 增量 major 的分配债
+    alloc_bytes_total_ += obj->size;
     if (old) {
         register_remembered(obj); // 出生即老：先入集，首个 minor 再按子图过滤
         register_old_weak(obj);
@@ -407,6 +409,7 @@ GCObject *Heap::allocate_old(TypeTag tt, size_t size) {
         flags |= OBJ_FINALIZABLE;
     obj->marked = flags;
     step_debt_ += size;
+    alloc_bytes_total_ += obj->size;
     register_remembered(obj);
     register_old_weak(obj);
     if (is_finalizer_candidate(obj))
@@ -433,6 +436,7 @@ GCObject *Heap::try_allocate_old(TypeTag tt, size_t size) noexcept {
         flags |= OBJ_FINALIZABLE;
     obj->marked = flags;
     step_debt_ += size;
+    alloc_bytes_total_ += obj->size;
     register_remembered(obj);
     register_old_weak(obj);
     if (is_finalizer_candidate(obj))
@@ -713,8 +717,10 @@ GCObject *Heap::evacuate(GCObject *obj, ImmixBlock *blk) {
     dst->marked = static_cast<uint16_t>(keep | OBJ_GRAY | epoch_bits(mark_epoch_) |
                                         (promoted ? static_cast<uint16_t>(OBJ_OLD | OBJ_AGE_OLD) : next_age));
 
+    copy_bytes_total_ += obj->size;
     if (promoted) {
         promoted_bytes_ += obj->size;
+        promote_bytes_total_ += obj->size;
         push_or_abort(promoted_this_minor_, dst);
         // 晋升对象可能指向年轻子对象；先入记忆集，下一轮按“是否仍有幼年子对象”过滤。
         register_remembered(dst);
@@ -1741,6 +1747,14 @@ HeapStats Heap::stats() const {
     s.pinned_objects = ys.pinned_objects;
     s.minor_count = minor_count_;
     s.major_count = major_count_;
+    s.objects = ys.objects + old_.object_count();
+    s.young_objects = ys.objects;
+    s.alloc_bytes_total = alloc_bytes_total_;
+    s.reclaim_bytes_total = young_.freed_bytes_total() + old_.freed_bytes_total();
+    s.copy_bytes_total = copy_bytes_total_;
+    s.promote_bytes_total = promote_bytes_total_;
+    const uint64_t now_ns = gc_pause_now_ns();
+    s.heap_uptime_ns = now_ns >= start_ns_ ? now_ns - start_ns_ : 0;
     s.minor_pause_ns_total = minor_pause_ns_total_;
     s.minor_pause_ns_last = minor_pause_ns_last_;
     s.minor_pause_ns_max = minor_pause_ns_max_;

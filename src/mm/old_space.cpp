@@ -442,6 +442,7 @@ GCObject *OldSpace::allocate(TypeTag tt, size_t size, bool zero) {
         obj->tt = static_cast<uint8_t>(tt);
         obj->marked = static_cast<uint16_t>(OBJ_OLD | kAgeOld);
         bytes_ += size;
+        ++object_count_;
         return obj;
     }
 
@@ -458,6 +459,7 @@ GCObject *OldSpace::allocate(TypeTag tt, size_t size, bool zero) {
     obj->tt = static_cast<uint8_t>(tt);
     obj->marked = static_cast<uint16_t>(OBJ_OLD | kAgeOld);
     bytes_ += size;
+    ++object_count_;
     return obj;
 }
 
@@ -549,6 +551,8 @@ void OldSpace::destroy(Heap &heap) {
     sweep_pages_.clear();
     map_clear();
     bytes_ = 0;
+    object_count_ = 0;
+    freed_bytes_ = 0;
     cur_arena_ = 0;
     sweep_page_idx_ = 0;
     sweep_slot_ = 0;
@@ -605,6 +609,9 @@ bool OldSpace::sweep_step(Heap &heap, size_t budget_bytes) {
                     pg->live_bits[0] &= ~uint64_t(1);
                     pg->live_count = 0;
                     bytes_ = (bytes_ >= osz) ? bytes_ - osz : 0;
+                    if (object_count_)
+                        --object_count_;
+                    freed_bytes_ += osz;
                     heap.note_old_object_freed(obj);
                     const TypeDescriptor &td = types[obj->tt < kTypeCount ? obj->tt : 0];
                     if (td.free_payload && ((td.flags & (kTypeHasPayload | kTypeHasInteriorPointers)) ||
@@ -656,6 +663,9 @@ bool OldSpace::sweep_step(Heap &heap, size_t budget_bytes) {
                 pg->live_bits[idx >> 6] &= ~bitmask;
                 pg->live_count--;
                 bytes_ = (bytes_ >= osz) ? bytes_ - osz : 0;
+                if (object_count_)
+                    --object_count_;
+                freed_bytes_ += osz;
                 heap.note_old_object_freed(obj);
                 const TypeDescriptor &td = types[obj->tt < kTypeCount ? obj->tt : 0];
                 if (td.free_payload &&

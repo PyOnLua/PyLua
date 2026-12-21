@@ -270,6 +270,11 @@ void ImmixSpace::destroy() {
     used_bytes_ = 0;
     live_bytes_ = 0;
     pinned_objects_ = 0;
+    blocks_free_ = 0;
+    blocks_recyclable_ = 0;
+    blocks_full_ = 0;
+    object_count_ = 0;
+    freed_bytes_ = 0;
     collecting_ = false;
 }
 
@@ -325,6 +330,32 @@ bool ImmixSpace::block_has_free_line(const ImmixBlock *b) noexcept {
     return false;
 }
 
+void ImmixSpace::update_block_class(ImmixBlock *b, uint32_t old_flags) noexcept {
+    auto cls = [](uint32_t f) noexcept -> int {
+        if (f & kBlockFree)
+            return 0;
+        if (f & kBlockRecyclable)
+            return 1;
+        return 2;
+    };
+    const int o = cls(old_flags);
+    const int n = cls(b->flags);
+    if (o == n)
+        return;
+    if (o == 0)
+        --blocks_free_;
+    else if (o == 1)
+        --blocks_recyclable_;
+    else
+        --blocks_full_;
+    if (n == 0)
+        ++blocks_free_;
+    else if (n == 1)
+        ++blocks_recyclable_;
+    else
+        ++blocks_full_;
+}
+
 bool ImmixSpace::grow() {
     if (block_count_ >= max_blocks_)
         return false;
@@ -340,6 +371,8 @@ bool ImmixSpace::grow() {
     for (uint32_t i = 0; i < n; ++i) {
         auto *b = reinterpret_cast<ImmixBlock *>(base + static_cast<size_t>(i) * kBlockBytes);
         block_init(b, block_count_++);
+        // block_init 置 kBlockFree：新块一律以 free 类入账，后续状态转换由 update_block_class 维护。
+        ++blocks_free_;
         b->all_next = all_head_;
         all_head_ = b;
         if (collecting_) {
@@ -354,13 +387,17 @@ bool ImmixSpace::grow() {
 }
 
 void ImmixSpace::push_free(ImmixBlock *b) noexcept {
+    const uint32_t old = b->flags;
     b->flags = kBlockFree;
+    update_block_class(b, old);
     b->list_next = free_head_;
     free_head_ = b;
 }
 
 void ImmixSpace::push_recyclable(ImmixBlock *b) noexcept {
+    const uint32_t old = b->flags;
     b->flags = kBlockRecyclable;
+    update_block_class(b, old);
     b->list_next = recyclable_head_;
     recyclable_head_ = b;
 }
@@ -371,7 +408,9 @@ ImmixBlock *ImmixSpace::pop_free() noexcept {
         return nullptr;
     free_head_ = b->list_next;
     b->list_next = nullptr;
+    const uint32_t old = b->flags;
     b->flags = kBlockFull;
+    update_block_class(b, old);
     return b;
 }
 
@@ -381,7 +420,9 @@ ImmixBlock *ImmixSpace::pop_recyclable() noexcept {
         return nullptr;
     recyclable_head_ = b->list_next;
     b->list_next = nullptr;
+    const uint32_t old = b->flags;
     b->flags = kBlockFull;
+    update_block_class(b, old);
     return b;
 }
 
@@ -424,7 +465,9 @@ ImmixBlock *ImmixSpace::acquire_evac_block() {
         b->list_next = nullptr;
     }
     block_reset_free(b);
+    const uint32_t old = b->flags;
     b->flags = kBlockEvac;
+    update_block_class(b, old);
     return b;
 }
 
@@ -466,6 +509,7 @@ GCObject *ImmixSpace::allocate_in(ImmixBlock *b, TypeTag tt, size_t size, bool z
     obj->size = static_cast<uint32_t>(size);
     obj->tt = tt;
     obj->marked = kAgeNew;
+    ++object_count_;
 
     // 已知所属块与偏移，直接标 LIVE 行，免去 mark_lines() 的两次 BlockArena 查表。
     const uint32_t first_line = off / static_cast<uint32_t>(kLineBytes);
@@ -544,7 +588,11 @@ GCObject *ImmixSpace::allocate(TypeTag tt, size_t size) {
                             if (find_hole(cand, need_lines, &ostart, &orun)) {
                                 *pp = cand->list_next;
                                 cand->list_next = nullptr;
-                                cand->flags = kBlockFull;
+                                {
+                                    const uint32_t old = cand->flags;
+                                    cand->flags = kBlockFull;
+                                    update_block_class(cand, old);
+                                }
                                 cand->cursor = ostart * static_cast<uint32_t>(kLineBytes);
                                 cand->limit = (ostart + orun) * static_cast<uint32_t>(kLineBytes);
                                 cand->search_line = ostart + orun;
@@ -571,7 +619,11 @@ GCObject *ImmixSpace::allocate(TypeTag tt, size_t size) {
                     overflow_->search_line = ostart + orun;
                     continue;
                 }
-                overflow_->flags = kBlockFull;
+                {
+                    const uint32_t old = overflow_->flags;
+                    overflow_->flags = kBlockFull;
+                    update_block_class(overflow_, old);
+                }
                 overflow_->list_next = nullptr;
                 overflow_ = nullptr;
             }
@@ -579,7 +631,11 @@ GCObject *ImmixSpace::allocate(TypeTag tt, size_t size) {
 
         // 当前 Block 的 Hole 用完：它可能已无任何 FREE Line，不能回 recyclable，
         // 否则 acquire_block 会反复取回同一个满块形成死循环。
-        current_->flags = kBlockFull;
+        {
+            const uint32_t old = current_->flags;
+            current_->flags = kBlockFull;
+            update_block_class(current_, old);
+        }
         current_->list_next = nullptr;
         current_ = nullptr;
     }
@@ -704,12 +760,16 @@ void ImmixSpace::begin_collection() {
 
     for (ImmixBlock *b = all_head_; b; b = b->all_next) {
         if (b->flags & kBlockFree) {
+            const uint32_t old = b->flags;
             b->flags = kBlockFree | kBlockCollect;
+            update_block_class(b, old);
             b->list_next = evac_free_head_;
             evac_free_head_ = b;
             continue;
         }
+        const uint32_t old0 = b->flags;
         b->flags = kBlockCollect;
+        update_block_class(b, old0);
         b->cursor = 0;
         b->limit = 0;
         b->search_line = static_cast<uint32_t>(kFirstUsableLine);
@@ -719,7 +779,9 @@ void ImmixSpace::begin_collection() {
 
         // 完全空白的 Block 本轮可以直接作为搬迁目标，避免每轮都扩新 4 MiB 区段。
         if (block_is_empty(b)) {
+            const uint32_t old = b->flags;
             b->flags = kBlockFree | kBlockCollect;
+            update_block_class(b, old);
             b->list_next = evac_free_head_;
             evac_free_head_ = b;
         } else {
@@ -734,7 +796,6 @@ void ImmixSpace::sweep(Heap &heap) {
 
     for (ImmixBlock *b = all_head_; b; b = b->all_next) {
         if (b->flags & kBlockFree) {
-            b->flags = kBlockFree;
             push_free(b);
             continue;
         }
@@ -753,7 +814,11 @@ void ImmixSpace::sweep(Heap &heap) {
                     live_bytes_ += obj->size;
                 }
             }
-            b->flags &= ~(kBlockEvac | kBlockCollect);
+            {
+                const uint32_t old = b->flags;
+                b->flags &= ~(kBlockEvac | kBlockCollect);
+                update_block_class(b, old);
+            }
             b->cursor = 0;
             b->limit = 0;
             b->search_line = static_cast<uint32_t>(kFirstUsableLine);
@@ -761,7 +826,9 @@ void ImmixSpace::sweep(Heap &heap) {
                 push_recyclable(b);
             } else {
                 // 恰好填满：不能再回 recyclable，否则分配器会反复取到无 Hole 的块。
+                const uint32_t old = b->flags;
                 b->flags = kBlockFull;
+                update_block_class(b, old);
                 b->list_next = nullptr;
             }
             continue;
@@ -781,6 +848,8 @@ void ImmixSpace::sweep(Heap &heap) {
                     block_clear_alloc_bit(b, off);
                     if (used_bytes_ >= obj->size)
                         used_bytes_ -= obj->size;
+                    if (object_count_)
+                        --object_count_;
                     continue;
                 }
 
@@ -794,6 +863,9 @@ void ImmixSpace::sweep(Heap &heap) {
                     block_clear_alloc_bit(b, off);
                     if (used_bytes_ >= obj->size)
                         used_bytes_ -= obj->size;
+                    if (object_count_)
+                        --object_count_;
+                    freed_bytes_ += obj->size;
                     continue;
                 }
 
@@ -824,7 +896,11 @@ void ImmixSpace::sweep(Heap &heap) {
             }
         }
 
-        b->flags &= ~kBlockCollect;
+        {
+            const uint32_t old = b->flags;
+            b->flags &= ~kBlockCollect;
+            update_block_class(b, old);
+        }
         if (!has_live) {
             block_reset_free(b);
             push_free(b);
@@ -835,7 +911,9 @@ void ImmixSpace::sweep(Heap &heap) {
             if (block_has_free_line(b)) {
                 push_recyclable(b);
             } else {
+                const uint32_t old = b->flags;
                 b->flags = kBlockFull;
+                update_block_class(b, old);
                 b->list_next = nullptr;
             }
         }
@@ -850,7 +928,9 @@ void ImmixSpace::finish_collection() {
     evac_free_head_ = nullptr;
     collecting_ = false;
     for (ImmixBlock *b = all_head_; b; b = b->all_next) {
+        const uint32_t old = b->flags;
         b->flags &= ~kBlockCollect;
+        update_block_class(b, old);
     }
 }
 
@@ -917,16 +997,11 @@ ImmixSpace::Stats ImmixSpace::stats() const {
     s.live_bytes = live_bytes_;
     s.capacity_bytes = static_cast<size_t>(block_count_) * kBlockBytes;
     s.blocks_total = block_count_;
+    s.blocks_free = blocks_free_;
+    s.blocks_recyclable = blocks_recyclable_;
+    s.blocks_full = blocks_full_;
     s.pinned_objects = pinned_objects_;
-    for (ImmixBlock *b = all_head_; b; b = b->all_next) {
-        if (b->flags & kBlockFree) {
-            ++s.blocks_free;
-        } else if (b->flags & kBlockRecyclable) {
-            ++s.blocks_recyclable;
-        } else {
-            ++s.blocks_full;
-        }
-    }
+    s.objects = object_count_;
     return s;
 }
 

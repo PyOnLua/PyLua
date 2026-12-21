@@ -1030,6 +1030,66 @@ static Value n_ts_unlink(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     return VAL_NONE;
 }
 
+static Value n_ts_stats(VM &vm, uint32_t, int nargs, Handle<Dict>) {
+    if (nargs != 0)
+        pyl_error(vm, EXC_TYPE, "stats() takes no arguments");
+    struct KindAgg {
+        uint32_t count = 0;
+        uint64_t allocated = 0;
+        uint64_t data = 0;
+    };
+    KindAgg kinds[SHARED_KIND_COUNTER + 1];
+    uint32_t regions = 0, named = 0;
+    uint64_t total_alloc = 0, total_data = 0;
+    {
+        TsRegistry &reg = ts_reg();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        named = (uint32_t)reg.by_name.size();
+        for (const auto &kv : reg.by_id) {
+            ThreadSharedRegion *r = kv.second;
+            if (!r || r->magic != TS_REGION_MAGIC)
+                continue;
+            ++regions;
+            // 与 ts_alloc_region 的请求量一致：region 头（data_off）+ 数据区 + 对齐余量 64B。
+            const uint64_t alloc_bytes = r->data_off + r->data_bytes + 64u;
+            total_alloc += alloc_bytes;
+            total_data += r->data_bytes;
+            if (r->kind <= SHARED_KIND_COUNTER) {
+                KindAgg &ka = kinds[r->kind];
+                ++ka.count;
+                ka.allocated += alloc_bytes;
+                ka.data += r->data_bytes;
+            }
+        }
+    }
+    Dict *d = pyl_new_dict(vm);
+    Root<Dict> rd(vm, d);
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "regions"), pyl_int(vm, (int64_t)regions));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "named"), pyl_int(vm, (int64_t)named));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "allocated_bytes"),
+                 pyl_int(vm, (int64_t)total_alloc));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "data_bytes"), pyl_int(vm, (int64_t)total_data));
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "overhead_bytes"),
+                 pyl_int(vm, (int64_t)(total_alloc - total_data)));
+    Dict *by_kind = pyl_new_dict(vm);
+    Root<Dict> rk(vm, by_kind);
+    for (uint32_t k = 0; k <= SHARED_KIND_COUNTER; ++k) {
+        const KindAgg &ka = kinds[k];
+        if (!ka.count)
+            continue;
+        Dict *e = pyl_new_dict(vm);
+        Root<Dict> re(vm, e);
+        dict_set_str(vm, ::pyl::root_arg(vm, e), pyl_str_c(vm, "count"), pyl_int(vm, (int64_t)ka.count));
+        dict_set_str(vm, ::pyl::root_arg(vm, e), pyl_str_c(vm, "allocated_bytes"),
+                     pyl_int(vm, (int64_t)ka.allocated));
+        dict_set_str(vm, ::pyl::root_arg(vm, e), pyl_str_c(vm, "data_bytes"),
+                     pyl_int(vm, (int64_t)ka.data));
+        dict_set_str(vm, ::pyl::root_arg(vm, by_kind), pyl_str_c(vm, ts_kind_name(k)), v_ptrv(e));
+    }
+    dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "by_kind"), v_ptrv(by_kind));
+    return v_ptrv(d);
+}
+
 // ---------------- Buffer/Array/Queue 方法 ----------------
 static Value m_ts_view(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     const char *who = "view";
@@ -3595,6 +3655,7 @@ void rt_register_thread_shared(VM &vm) {
     pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "attach", n_ts_attach);
     pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "region_id", n_ts_region_id);
     pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "unlink", n_ts_unlink);
+    pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), "stats", n_ts_stats);
 }
 
 void rt_register_thread_shared_methods(VM &vm) {

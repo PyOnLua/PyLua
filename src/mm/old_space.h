@@ -94,6 +94,8 @@ class OldSpace {
     }
 
     [[nodiscard]] size_t bytes() const noexcept { return bytes_; }
+    [[nodiscard]] uint64_t object_count() const noexcept { return object_count_; }
+    [[nodiscard]] uint64_t freed_bytes_total() const noexcept { return freed_bytes_; }
     [[nodiscard]] bool empty() const noexcept { return bytes_ == 0 && !sweeping_; }
 
     using ObjectFn = void (*)(void *ctx, GCObject *obj);
@@ -217,6 +219,8 @@ class OldSpace {
     OldPage *free_page_head_ = nullptr;          // 完全空闲的小页链（可跨 size-class 复用）
     uint32_t cur_arena_ = 0;
     size_t bytes_ = 0;
+    uint64_t object_count_ = 0;
+    uint64_t freed_bytes_ = 0;
     size_t sweep_page_idx_ = 0;
     uint32_t sweep_slot_ = 0;
     bool sweeping_ = false;

@@ -1,0 +1,105 @@
+# 861_observability_opt — GC/IC 观测字段、释放/吞吐增量、thread_shared 内存统计、
+# 以及新增 quickened 特化（ADDI_I / IADDI_I / GETTABLE_TUPLE_I）的语义与统计。
+import gc
+import sys
+import thread_shared as ts
+
+
+class Box:
+    def __init__(self, v):
+        self.v = v
+
+
+def incv(x):
+    return x + 1
+
+
+def iaddv(x):
+    x += 2
+    return x
+
+
+TUP = (10, 20, 30, 40)
+
+
+def gett(i):
+    return TUP[i]
+
+
+# ---- GC/IC/quickening 观测 ----
+gc.collect()
+st0 = gc.stats()
+ic0 = sys._ic_stats()
+print('obs-keys', all(k in st0 for k in (
+    'objects', 'young_objects', 'alloc_bytes_total', 'reclaim_bytes_total',
+    'copy_bytes_total', 'promote_bytes_total', 'gc_pause_ns_total',
+    'gc_pause_pct', 'heap_uptime_ns')))
+print('ic-keys', 'hit_rate' in ic0 and 0.0 <= ic0['hit_rate'] <= 1.0)
+
+keep = []
+for i in range(1200):
+    keep.append(Box(i))
+gc.collect()
+st1 = gc.stats()
+print('objects-inc', st1['objects'] - st0['objects'] >= 1200,
+      st1['young_objects'] <= st1['objects'])
+print('bytes-inc', st1['alloc_bytes_total'] > st0['alloc_bytes_total'],
+      st1['copy_bytes_total'] >= st0['copy_bytes_total'],
+      st1['promote_bytes_total'] >= st0['promote_bytes_total'])
+
+garbage = [Box(i) for i in range(1500)]
+garbage = None
+gc.collect()
+st2 = gc.stats()
+print('reclaim-inc', st2['reclaim_bytes_total'] > st1['reclaim_bytes_total'],
+      st2['heap_uptime_ns'] >= st1['heap_uptime_ns'],
+      st2['gc_pause_ns_total'] >= 0, st2['gc_pause_pct'] >= 0.0)
+
+# ---- quickened 特化语义 ----
+for i in range(24):
+    assert incv(i) == i + 1
+    assert iaddv(i) == i + 2
+    assert gett(i % 4) == TUP[i % 4]
+print('quick-sem', incv(1.5), iaddv(1.5), gett(-1),
+      incv(2 ** 47 - 1) == 2 ** 47, iaddv(2 ** 47 - 2) == 2 ** 47)
+ic1 = sys._ic_stats()
+print('quick-stat', ic1['quicken_specializations'] > ic0['quicken_specializations'],
+      0.0 <= ic1['hit_rate'] <= 1.0)
+tup_err = 'none'
+try:
+    gett('bad')
+except TypeError:
+    tup_err = 'TypeError'
+print('tuple-deopt', tup_err)
+
+# ---- thread_shared 内存统计 ----
+b0 = ts.stats()
+buf = ts.buffer(128, name='obs-buf')
+arr = ts.array('q', 4)
+q = ts.queue(4, 16)
+m = ts.shared_map(8, 256)
+b1 = ts.stats()
+def kc(d, k):
+    return d['by_kind'].get(k, {'count': 0})['count']
+
+print('ts-keys', all(k in b1 for k in (
+    'regions', 'named', 'allocated_bytes', 'data_bytes', 'overhead_bytes', 'by_kind')))
+print('ts-inc', b1['regions'] - b0['regions'] == 4,
+      b1['named'] - b0['named'] == 1,
+      kc(b1, 'Buffer') - kc(b0, 'Buffer') == 1,
+      kc(b1, 'Array') - kc(b0, 'Array') == 1,
+      kc(b1, 'Queue') - kc(b0, 'Queue') == 1,
+      kc(b1, 'SharedMap') - kc(b0, 'SharedMap') == 1)
+print('ts-bytes', b1['allocated_bytes'] - b0['allocated_bytes'] >= 128 + 32 + 256,
+      b1['data_bytes'] - b0['data_bytes'] >= 128 + 32 + 256,
+      b1['overhead_bytes'] == b1['allocated_bytes'] - b1['data_bytes'])
+
+ts.unlink('obs-buf')
+buf = None
+arr = None
+q = None
+m = None
+gc.collect()
+gc.collect()
+b2 = ts.stats()
+print('ts-release', b2['regions'] <= b0['regions'], b2['named'] == b0['named'])

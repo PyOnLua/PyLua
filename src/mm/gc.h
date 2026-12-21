@@ -130,6 +130,14 @@ struct HeapStats {
     uint32_t pinned_objects = 0;
     uint32_t minor_count = 0;
     uint32_t major_count = 0;
+    uint64_t objects = 0;       // 对象总数（young + old）
+    uint64_t young_objects = 0; // 其中年轻代对象数
+    // 吞吐观测（字节，累计为 VM 生命周期）
+    uint64_t alloc_bytes_total = 0;   // 用户对象分配累计（不含 GC 搬迁副本）
+    uint64_t reclaim_bytes_total = 0; // 真死对象回收累计（不含搬迁源对象）
+    uint64_t copy_bytes_total = 0;    // GC 搬迁复制累计（含晋升）
+    uint64_t promote_bytes_total = 0; // 晋升到老年代累计
+    uint64_t heap_uptime_ns = 0;      // Heap 创建至今的墙钟时间（steady_clock）
     // 暂停/吞吐观测（steady_clock 纳秒；累计为 VM 生命周期）
     uint64_t minor_pause_ns_total = 0;
     uint64_t minor_pause_ns_last = 0;
@@ -403,6 +411,10 @@ class Heap {
     uint64_t major_cycle_ns_max_ = 0;
     uint64_t major_cycle_start_ns_ = 0;
     uint64_t barrier_checks_ = 0;
+    uint64_t alloc_bytes_total_ = 0;
+    uint64_t copy_bytes_total_ = 0;
+    uint64_t promote_bytes_total_ = 0;
+    uint64_t start_ns_ = 0;
     uint32_t no_gc_depth_ = 0;
     uint16_t finalizer_depth_ = 0; // 终结器 drain 嵌套深度（防 __del__ 递归打穿 C 栈）
     uint32_t seen_interrupt_epoch_ = 0;

@@ -223,6 +223,12 @@ static void ser_proto(Writer &w, Proto *p, bool strip) {
             ci = (Instruction)((ci & ~0x7Fu) | OP_GETTABLE);
         else if (cop == OP_SETTABLE_LIST_I)
             ci = (Instruction)((ci & ~0x7Fu) | OP_SETTABLE);
+        else if (cop == OP_ADDI_I)
+            ci = (Instruction)((ci & ~0x7Fu) | OP_ADDI);
+        else if (cop == OP_IADDI_I)
+            ci = (Instruction)((ci & ~0x7Fu) | OP_IADDI);
+        else if (cop == OP_GETTABLE_TUPLE_I)
+            ci = (Instruction)((ci & ~0x7Fu) | OP_GETTABLE);
         w.w32(ci);
     }
     for (uint32_t i = 0; i < p->ncode; i++)

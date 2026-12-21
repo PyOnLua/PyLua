@@ -34,6 +34,8 @@ int pyl_inst_reg_hi(Instruction inst) {
     case OP_IADDI:
     case OP_ISUBI:
     case OP_IMULI:
+    case OP_ADDI_I:
+    case OP_IADDI_I:
         return a + 1;
     case OP_LOADNIL: {
         // 区间清零：B=count（0=旧字节码的单寄存器形态）
@@ -315,6 +317,8 @@ void pyl_dump_proto(Proto *p, FILE *f, int indent) {
         case OP_IADDI:
         case OP_ISUBI:
         case OP_IMULI:
+        case OP_ADDI_I:
+        case OP_IADDI_I:
             fprintf(f, "%4u  L%-4u %-12s A=%-3d sBx=%-6d\n", i, ln, op_name(op), (int)i_a(inst), (int)i_sbx(inst));
             break;
         default:

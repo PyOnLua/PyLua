@@ -107,6 +107,7 @@ class ImmixSpace {
         uint32_t blocks_recyclable = 0;
         uint32_t blocks_full = 0;
         uint32_t pinned_objects = 0;
+        uint64_t objects = 0;
     };
 
     ImmixSpace() = default;
@@ -162,6 +163,8 @@ class ImmixSpace {
     [[nodiscard]] size_t used_bytes() const noexcept { return used_bytes_; }
     [[nodiscard]] size_t live_bytes() const noexcept { return live_bytes_; }
     [[nodiscard]] size_t capacity_bytes() const noexcept { return static_cast<size_t>(block_count_) * kBlockBytes; }
+    [[nodiscard]] uint64_t object_count() const noexcept { return object_count_; }
+    [[nodiscard]] uint64_t freed_bytes_total() const noexcept { return freed_bytes_; }
     // 实际生效的区段大小 / 单区段 Block 数（init 归一化后）。
     [[nodiscard]] size_t chunk_bytes() const noexcept { return arena_.chunk_bytes(); }
     [[nodiscard]] uint32_t chunk_blocks() const noexcept { return arena_.chunk_blocks(); }
@@ -187,6 +190,7 @@ class ImmixSpace {
     void push_recyclable(ImmixBlock *b) noexcept;
     [[nodiscard]] ImmixBlock *pop_free() noexcept;
     [[nodiscard]] ImmixBlock *pop_recyclable() noexcept;
+    void update_block_class(ImmixBlock *b, uint32_t old_flags) noexcept;
 
     BlockArena arena_{nullptr};
     ImmixBlock *all_head_ = nullptr;
@@ -201,6 +205,12 @@ class ImmixSpace {
     size_t used_bytes_ = 0;
     size_t live_bytes_ = 0;
     uint32_t pinned_objects_ = 0;
+    // 增量计数：供 ImmixSpace::stats()/Heap::stats() O(1) 读取，不再每次遍历 Block 链。
+    uint32_t blocks_free_ = 0;
+    uint32_t blocks_recyclable_ = 0;
+    uint32_t blocks_full_ = 0;
+    uint64_t object_count_ = 0;
+    uint64_t freed_bytes_ = 0; // 累计真正回收的对象字节（不含转发搬迁副本）
     bool collecting_ = false;
 };
 

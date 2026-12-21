@@ -135,6 +135,9 @@ static const char *opnames[OP_COUNT] = {
     "MUL_FF",
     "GETTABLE_LIST_I",
     "SETTABLE_LIST_I",
+    "ADDI_I",
+    "IADDI_I",
+    "GETTABLE_TUPLE_I",
 };
 const char *op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
@@ -221,6 +224,7 @@ static inline bool ic_opcode(Op op) {
     case OP_SELF:
     case OP_GETTABLE_LIST_I:
     case OP_SETTABLE_LIST_I:
+    case OP_GETTABLE_TUPLE_I:
         return true;
     default:
         return false;
@@ -275,6 +279,13 @@ static inline uintptr_t ic_ptr_key(const GCObject *o) { return (uintptr_t)o | IC
 // 属性的实例）改绑实例类型地址，避免所有此类实例共享 key1==0 而互相串味。
 static inline uintptr_t ic_shape_key(const Instance *in) {
     return in->shape ? ic_ptr_key((const GCObject *)in->shape) : ic_ptr_key((const GCObject *)in->type);
+}
+// 实例 attrs 版本指纹（32 位）：混合 attrs_version 与 attrs->gen（64 位高/低段），
+// 在 40B ICSlot 的 32 位 ver2 中保留对形状/内容变化的敏感性；两分量均单调递增。
+static inline uint32_t ic_attr_ver(const Instance *in) noexcept {
+    const uint32_t g = in->attrs ? (uint32_t)in->attrs->gen : 0u;
+    const uint32_t gh = in->attrs ? (uint32_t)(in->attrs->gen >> 32) : 0u;
+    return in->attrs_version * 0x9E3779B1u + g * 0x85EBCA6Bu + gh;
 }
 static __attribute__((always_inline)) inline ICSlot *ics_at(VM &vm, Proto *p, uint32_t pcidx) {
     vm.ic_lookups++;
@@ -381,7 +392,7 @@ __attribute__((noinline)) static void vm_op_setfield_inst_slow(VM &vm, Value obj
                 ic->key2 = (uintptr_t)NAME();
                 ic->ver1 = type_mro_stamp(vm, in->type);
                 ic->ver2 = 0;
-                ic->val = (Value)(uint32_t)sl;
+                ic->aux = (uint32_t)sl;
                 ic->kind = 6;
                 ic_fill(vm, ic);
             }
@@ -398,8 +409,7 @@ __attribute__((noinline)) static void vm_op_setfield_inst_slow(VM &vm, Value obj
                 ic->aux = (uint32_t)ei;
                 ic->key2 = (uintptr_t)NAME();
                 ic->ver1 = type_mro_stamp(vm, in->type);
-                ic->ver2 = ((uint64_t)in->attrs_version << 32) | (uint64_t)in->attrs->gen;
-                ic->val = VAL_NONE;
+                ic->ver2 = ic_attr_ver(in);
                 ic->kind = 4;
                 ic_fill(vm, ic);
             }
@@ -415,7 +425,6 @@ __attribute__((noinline)) static void vm_op_setfield_inst_slow(VM &vm, Value obj
             ic->key2 = (uintptr_t)NAME();
             ic->ver1 = ((uint64_t)vm.type_dict_epoch << 32) | (uint64_t)(type_mro_stamp(vm, in->type) & 0xFFFFFFFFu);
             ic->ver2 = 0;
-            ic->val = VAL_UNDEF;
             ic->aux = 0;
             ic->kind = 13;
             ic_fill(vm, ic);
@@ -784,7 +793,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
 #endif
 
 #ifdef PYL_COMPUTED_GOTO
-    static_assert(OP_COUNT == 92, "sync disp[] and 128-slot padding");
+    static_assert(OP_COUNT == 95, "sync disp[] and 128-slot padding");
 #define BAD8                                                                                                           \
     &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode
     static void *disp[128] = {
@@ -880,13 +889,13 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         &&L_MUL_FF,
         &&L_GETTABLE_LIST_I,
         &&L_SETTABLE_LIST_I,
+        &&L_ADDI_I,
+        &&L_IADDI_I,
+        &&L_GETTABLE_TUPLE_I,
         BAD8,
         BAD8,
         BAD8,
         BAD8,
-        &&bad_opcode,
-        &&bad_opcode,
-        &&bad_opcode,
         &&bad_opcode,
     };
 #undef BAD8
@@ -1054,7 +1063,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     Dict *env = (Dict *)v_ptr(*fn->upvals[0]->slot);
                     Str *name = kname(vm, proto, i_bx(inst));
                     ICSlot *ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
-                    if (env && ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 5 &&
+                    if (env && ic_slot_live(vm, *ic) && ic->kind == 5 &&
                         ic->ver1 == env->gen && ic->key1 == ic_ptr_key((GCObject *)env) &&
                         ic->key2 == (uintptr_t)name) {
                         uint32_t ei = ic->aux;
@@ -1064,11 +1073,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             DISPATCH_NEXT(); // IC 命中：纯寄存器读，无重入
                         }
                     }
-                    // IC：env+name+双版本 命中直取（kind3 值缓存——builtins 回退 aux=0 用 env->gen，大 env 溢出 aux=1 用
-                    // env->version）
-                    if (env && ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 3 &&
+                    // IC：env+name+双版本 命中直取（kind3=builtins 回退/env gen；kind14=大 env 溢出用 version）
+                    if (env && ic_slot_live(vm, *ic) && (ic->kind == 3 || ic->kind == 14) &&
                         ic->key1 == ic_ptr_key((GCObject *)env) && ic->key2 == (uintptr_t)name &&
-                        ic->ver1 == (ic->aux ? env->version : env->gen) && ic->ver2 == vm.builtins->version) {
+                        ic->ver1 == (ic->kind == 14 ? env->version : env->gen) &&
+                        ic->ver2 == vm.builtins->version) {
                         vm.ic_hits++;
                         R(i_a(inst)) = ic->val;
                         DISPATCH_NEXT(); // 同上
@@ -1098,7 +1107,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             ic->aux = (uint32_t)ei;
                             ic->key2 = (uintptr_t)name;
                             ic->ver1 = env->gen;
-                            ic->val = VAL_NONE; // 从 kind=3 切换时不滞留旧 GC 引用
                             ic->kind = 5;
                             ic_fill(vm, ic);
                         } else {
@@ -1106,9 +1114,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             ic->key2 = (uintptr_t)name;
                             ic->ver1 = env->version;
                             ic->ver2 = vm.builtins->version;
-                            ic->aux = 1;
                             ic->val = out;
-                            ic->kind = 3;
+                            ic->kind = 14;
                             ic_fill(vm, ic);
                             gc_barrier(vm, (GCObject *)proto, out);
                         }
@@ -1125,7 +1132,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             ic->key2 = (uintptr_t)name;
                             ic->ver1 = env->gen;
                             ic->ver2 = vm.builtins->version;
-                            ic->aux = 0;
                             ic->val = out;
                             ic->kind = 3;
                             ic_fill(vm, ic);
@@ -1147,7 +1153,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     // kind9：全局写槽缓存（key1=env 地址，key2=name*，ver1=env->gen，aux=entry 下标）。
                     // 同键更新不改 gen（仅新键/清墓碑触发 rehash 才 ++）：命中直写 entries[ei].v，
                     // version++ 维持 GETGLOBAL kind3（builtins 值缓存）的失效依据。
-                    if (env && ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 9 &&
+                    if (env && ic_slot_live(vm, *ic) && ic->kind == 9 &&
                         ic->key1 == ic_ptr_key((GCObject *)env) && ic->key2 == (uintptr_t)name &&
                         ic->ver1 == env->gen) {
                         uint32_t ei = ic->aux;
@@ -1173,7 +1179,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             ic->key2 = (uintptr_t)name;
                             ic->ver1 = env->gen;
                             ic->aux = (uint32_t)ei;
-                            ic->val = VAL_NONE; // 不持 GC 引用
                             ic->kind = 9;
                             ic_fill(vm, ic);
                         }
@@ -1211,10 +1216,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     uint32_t kx = (ext << 8) | i_c(inst);
                     ext = 0; // EXTEND 高位拼低 8 位；随即清零
                     uintptr_t fp_m = 0, fp_v = 0;
-                    uint64_t ver_type = 0, ver_attrs = 0;
+                    uint64_t ver_type = 0;
+                    uint32_t ver_attrs = 0;
                     Str *name = kname(vm, proto, kx);
                     ICSlot *ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
-                    if (ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic)) {
+                    if (ic_slot_live(vm, *ic)) {
                         switch (ic->kind) {
                         case 6:
                         case 7: {
@@ -1223,7 +1229,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 if (!in0->attrs && ic->key2 == (uintptr_t)name && ic->key1 == ic_shape_key(in0) &&
                                     ic->ver1 == type_mro_stamp(vm, in0->type)) {
                                     if (ic->kind == 6) {
-                                        uint32_t sl = (uint32_t)ic->val;
+                                        uint32_t sl = ic->aux;
                                         Value sv = (in0->slots && sl < inst_cap(in0)) ? in0->slots[sl] : VAL_UNDEF;
                                         if (sv != VAL_UNDEF) {
                                             vm.ic_hits++;
@@ -1286,8 +1292,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     fp_m = ic_ptr_key((const GCObject *)in->type);
                                     fp_v = ic_ptr_key((GCObject *)in);
                                     ver_type = type_mro_stamp(vm, in->type);
-                                    ver_attrs = ((uint64_t)in->attrs_version << 32) |
-                                                (uint64_t)(in->attrs ? in->attrs->gen : 0);
+                                    ver_attrs = ic_attr_ver(in);
                                     gen_attrs = in->attrs && in->attrs->generic;
                                 } else {
                                     uintptr_t sub = (o->tt == T_DICTVIEW) ? ((DictView *)o)->kind
@@ -1361,8 +1366,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             fp_m = ic_ptr_key((const GCObject *)in2->type);
                             fp_v = ic_ptr_key((GCObject *)in2);
                             ver_type = type_mro_stamp(vm, in2->type);
-                            ver_attrs =
-                                ((uint64_t)in2->attrs_version << 32) | (uint64_t)(in2->attrs ? in2->attrs->gen : 0);
+                            ver_attrs = ic_attr_ver(in2);
                         } else {
                             uintptr_t sub = (o2->tt == T_DICTVIEW) ? ((DictView *)o2)->kind
                                             : (o2->tt == T_SET)    ? ((Set *)o2)->frozen
@@ -1424,7 +1428,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 ic->ver1 = ver_type;
                                 ic->ver2 = 0;
                                 if (sl >= 0) {
-                                    ic->val = (Value)(uint32_t)sl;
+                                    ic->aux = (uint32_t)sl;
                                     ic->kind = 6;
                                 } else {
                                     ic->val = raw;
@@ -1453,7 +1457,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 ic->key2 = (uintptr_t)name;
                                 ic->ver1 = ver_type;
                                 ic->ver2 = ver_attrs;
-                                ic->val = VAL_NONE; // kind4 不持 GC 引用
                                 ic->kind = 4;
                                 ic_fill(vm, ic);
 
@@ -1499,7 +1502,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                             ic->key2 = (uintptr_t)name;
                                             ic->ver1 = ((uint64_t)ep0 << 32) | (uint64_t)(ver_type & 0xFFFFFFFFu);
                                             ic->ver2 = 0;
-                                            ic->val = VAL_UNDEF;
                                             ic->aux = 0;
                                             ic->kind = 12;
                                             ic_fill(vm, ic);
@@ -1747,13 +1749,13 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         Instance *in = (Instance *)v_ptr(obj);
                         Type *t = in->type;
                         ICSlot *ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
-                        if (ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic)) {
+                        if (ic_slot_live(vm, *ic)) {
                             uint64_t ver_type = type_mro_stamp(vm, t);
                             switch (ic->kind) {
                             case 6: {
                                 if (ic->key1 == ic_shape_key(in) && ic->key2 == (uintptr_t)name &&
                                     ic->ver1 == ver_type) {
-                                    uint32_t sl = (uint32_t)ic->val;
+                                    uint32_t sl = ic->aux;
                                     if (!in->attrs && in->slots && sl < inst_cap(in)) {
                                         vm.ic_hits++;
                                         in->slots[sl] = val;
@@ -1765,8 +1767,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 break;
                             }
                             case 4: {
-                                uint64_t ver_gen =
-                                    ((uint64_t)in->attrs_version << 32) | (uint64_t)(in->attrs ? in->attrs->gen : 0);
+                                uint32_t ver_gen = ic_attr_ver(in);
                                 if (ic->key1 == ic_ptr_key((GCObject *)in) && ic->key2 == (uintptr_t)name &&
                                     ic->ver1 == ver_type && ic->ver2 == ver_gen && !(in->attrs && in->attrs->generic)) {
                                     uint32_t ei = ic->aux;
@@ -1823,6 +1824,17 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_GETTABLE_LIST_I, 0);
                         DISPATCH_NEXT(); // list+int 快路径：纯寄存器/载荷读
                     }
+                    if (v_is_ptr(ov) && v_ptr(ov)->tt == T_TUPLE && v_is_int(kv)) {
+                        Tuple *t = (Tuple *)v_ptr(ov);
+                        int64_t idx = v_int(kv);
+                        if (idx < 0)
+                            idx += t->len;
+                        if (idx < 0 || idx >= (int64_t)t->len)
+                            pyl_error(vm, EXC_INDEX, "tuple index out of range");
+                        R(i_a(inst)) = t->items[idx];
+                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_GETTABLE_TUPLE_I, 0);
+                        DISPATCH_NEXT(); // tuple+int 快路径
+                    }
                     if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
                         Dict *d = (Dict *)v_ptr(ov);
                         Str *key = (Str *)v_ptr(kv);
@@ -1830,7 +1842,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         // kind10：dict[str] 读槽缓存（key1=dict 地址，key2=key*，ver1=dict->gen，aux=entry）。
                         // 值变更不 bump gen → 命中直读 entries[ei].v 恒为最新；新键/删除/rehash bump gen，
                         // 且命中还要求 entries[ei].k 与当前 key 同一对象——结构变动至多退化为未命中。
-                        if (ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 10 &&
+                        if (ic_slot_live(vm, *ic) && ic->kind == 10 &&
                             ic->key1 == ic_ptr_key((GCObject *)d) && ic->key2 == (uintptr_t)key && ic->ver1 == d->gen) {
                             uint32_t ei = ic->aux;
                             if (ei < d->esize && d->entries[ei].k == v_ptrv(key)) {
@@ -1856,7 +1868,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 ic->key2 = (uintptr_t)key;
                                 ic->ver1 = d->gen;
                                 ic->aux = (uint32_t)ei;
-                                ic->val = VAL_NONE; // 值随 entries 变化，槽不持 GC 引用
                                 ic->kind = 10;
                                 ic_fill(vm, ic);
                             }
@@ -1889,6 +1900,26 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     base = vm.co->ci->base;
                     continue;
                 }
+                VM_CASE(GETTABLE_TUPLE_I) {
+                    uint32_t _a = i_a(inst);
+                    Value ov = base[i_b(inst)], kv = base[i_c(inst)];
+                    if (v_is_ptr(ov) && v_ptr(ov)->tt == T_TUPLE && v_is_int(kv)) {
+                        Tuple *t = (Tuple *)v_ptr(ov);
+                        int64_t idx = v_int(kv);
+                        if (idx < 0)
+                            idx += t->len;
+                        if (idx < 0 || idx >= (int64_t)t->len)
+                            pyl_error(vm, EXC_INDEX, "tuple index out of range");
+                        R(_a) = t->items[idx];
+                        DISPATCH_NEXT();
+                    }
+                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_GETTABLE);
+                    chk_def(vm, R(i_b(inst)));
+                    chk_def(vm, R(i_c(inst)));
+                    pyl_getitem(vm, ov, kv, _a);
+                    base = vm.co->ci->base;
+                    continue;
+                }
                 VM_CASE(SETTABLE) {
                     Value ov = R(i_a(inst)), kv = R(i_b(inst)), vv = R(i_c(inst));
                     chk_def(vm, vv);
@@ -1910,7 +1941,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         ICSlot *ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
                         // kind11：dict[str] 写槽缓存（字段同 kind10）。命中直写 + version++（保持 dict
                         // 内容版本语义）+ 写屏障；结构变动（gen 变/条目身份不符）走 dict_set 慢路径。
-                        if (ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic) && ic->kind == 11 &&
+                        if (ic_slot_live(vm, *ic) && ic->kind == 11 &&
                             ic->key1 == ic_ptr_key((GCObject *)d) && ic->key2 == (uintptr_t)key && ic->ver1 == d->gen) {
                             uint32_t ei = ic->aux;
                             if (ei < d->esize && d->entries[ei].k == v_ptrv(key)) {
@@ -1937,7 +1968,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 ic->key2 = (uintptr_t)key;
                                 ic->ver1 = d->gen;
                                 ic->aux = (uint32_t)ei;
-                                ic->val = VAL_NONE;
                                 ic->kind = 11;
                                 ic_fill(vm, ic);
                             }
@@ -1978,9 +2008,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     ext = 0;
                     Str *name = kname(vm, proto, kx);
                     uintptr_t fp_m = 0;
-                    uint64_t ver_type = 0, ver_attrs = 0;
+                    uint64_t ver_type = 0;
+                    uint32_t ver_attrs = 0;
                     ICSlot *ic = ics_at(vm, proto, (uint32_t)(pc - 1 - proto->code));
-                    if (ic->valid == vm.ic_epoch && ic_addr_ok(vm, *ic)) {
+                    if (ic_slot_live(vm, *ic)) {
                         switch (ic->kind) {
                         case 6:
                         case 7: {
@@ -1989,7 +2020,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 if (!in0->attrs && ic->key2 == (uintptr_t)name && ic->key1 == ic_shape_key(in0) &&
                                     ic->ver1 == type_mro_stamp(vm, in0->type)) {
                                     if (ic->kind == 6) {
-                                        uint32_t sl = (uint32_t)ic->val;
+                                        uint32_t sl = ic->aux;
                                         Value sv = (in0->slots && sl < inst_cap(in0)) ? in0->slots[sl] : VAL_UNDEF;
                                         if (sv != VAL_UNDEF) {
                                             vm.ic_hits++;
@@ -2060,8 +2091,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             Instance *in2 = (Instance *)o2;
                             fp_m = ic_ptr_key((const GCObject *)in2->type);
                             ver_type = type_mro_stamp(vm, in2->type);
-                            ver_attrs =
-                                ((uint64_t)in2->attrs_version << 32) | (uint64_t)(in2->attrs ? in2->attrs->gen : 0);
+                            ver_attrs = ic_attr_ver(in2);
                         } else {
                             uintptr_t sub = (o2->tt == T_DICTVIEW) ? ((DictView *)o2)->kind
                                             : (o2->tt == T_SET)    ? ((Set *)o2)->frozen
@@ -2115,7 +2145,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     ic->ver1 = ver_type;
                                     ic->ver2 = 0;
                                     if (sl >= 0) {
-                                        ic->val = (Value)(uint32_t)sl;
+                                        ic->aux = (uint32_t)sl;
                                         ic->kind = 6;
                                     } else {
                                         ic->val = raw;
@@ -2572,6 +2602,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         int64_t rr = v_int(bv) + imm;
                         if (i_fits48(rr)) {
                             R(_a) = v_int48(rr);
+                            quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_ADDI_I, 0);
                             done = true;
                         }
                     } else if (v_is_double(bv)) {
@@ -2642,6 +2673,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         int64_t rr = v_int(bv) + i_sbx(inst);
                         if (i_fits48(rr)) {
                             R(_a) = v_int48(rr);
+                            quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_IADDI_I, 0);
                             DISPATCH_NEXT();
                         } // 纯寄存器，无重入
                     } else if (v_is_double(bv)) {
@@ -2840,6 +2872,47 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         pyl_arith_inplace(vm, OP_MUL, bv, cv, _a);
                     else
                         pyl_arith(vm, OP_MUL, bv, cv, _a);
+                    VM_BREAK();
+                }
+                // ---- 整数立即数 quickening：int 命中直接算；非 int/越界去特化并走完整回落 ----
+                VM_CASE(ADDI_I) {
+                    uint32_t _a = i_a(inst);
+                    Value bv = base[_a];
+                    const int64_t imm = i_sbx(inst);
+                    if (v_is_int(bv)) {
+                        const int64_t rr = v_int(bv) + imm;
+                        if (i_fits48(rr)) {
+                            R(_a) = v_int48(rr);
+                            DISPATCH_NEXT();
+                        }
+                    }
+                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_ADDI);
+                    if (v_is_double(bv)) {
+                        R(_a) = v_dblv(v_dbl(bv) + (double)imm);
+                        DISPATCH_NEXT();
+                    }
+                    Value iv = v_int48(imm);
+                    pyl_arith(vm, OP_ADD, bv, iv, _a);
+                    VM_BREAK();
+                }
+                VM_CASE(IADDI_I) {
+                    uint32_t _a = i_a(inst);
+                    Value bv = base[_a];
+                    const int64_t imm = i_sbx(inst);
+                    if (v_is_int(bv)) {
+                        const int64_t rr = v_int(bv) + imm;
+                        if (i_fits48(rr)) {
+                            R(_a) = v_int48(rr);
+                            DISPATCH_NEXT();
+                        }
+                    }
+                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_IADDI);
+                    if (v_is_double(bv)) {
+                        R(_a) = v_dblv(v_dbl(bv) + (double)imm);
+                        DISPATCH_NEXT();
+                    }
+                    Value iv = v_int48(imm);
+                    pyl_arith_inplace(vm, OP_ADD, bv, iv, _a);
                     VM_BREAK();
                 }
                 VM_CASE(DIV) {
