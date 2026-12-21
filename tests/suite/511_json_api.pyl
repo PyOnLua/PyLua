@@ -1,6 +1,6 @@
 # 511_json_api（Phase A json 拆分）：dump/load 流式、Encoder/Decoder、
 # object_hook/object_pairs_hook、JSONDecodeError、raw_decode。
-# 输出含默认分隔符的用例改用「往返相等」或 indent=2，避开与 CPython 默认空格的差异。
+# 期望值与 CPython 3.15.2 一致（默认分隔符自 2026-12-21 起同 CPython，见文末）；早期用例仍用「往返相等」或 indent=2。
 import io
 import json
 
@@ -9,6 +9,13 @@ print(json.loads(json.dumps(obj)) == obj)
 print(json.dumps({'a': [1, {'b': 2}]}, indent=2))
 print(json.dumps({'b': 1, 'a': 2}, sort_keys=True, indent=2))
 print(json.loads(json.dumps({'中': 1}, ensure_ascii=False)) == {'中': 1})
+
+# 默认分隔符同 CPython：无 indent 为 (', ', ': ')，有 indent 为 (',', ': ')；显式 separators 优先
+print(json.dumps([1, 2, 3]), json.dumps({'a': 1, 'b': [1, 2]}))
+print(json.dumps({'a': 1, 'b': [1, 2]}, separators=(',', ':')))
+print(json.dumps({'a': 1, 'b': [1, 2]}, separators=(',', ': '), indent=2))
+print(json.dumps({'a,b': 'c:d', 'e': '"f,g"'}, separators=(' | ', ' => ')))
+print(json.JSONEncoder().encode([1, 2.5, None]), json.dumps([1, 2.5, None], cls=json.JSONEncoder))
 
 buf = io.StringIO()
 print(json.dump(obj, buf))

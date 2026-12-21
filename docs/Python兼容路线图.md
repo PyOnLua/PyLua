@@ -60,7 +60,7 @@
 | 5 | 内建数值/字节方法 | **已完成（2026-12-02）**：`int.to_bytes/from_bytes/bit_length`、`bytearray.fromhex` 已补齐（`methods.cpp` + `bigint.cpp` 字节序底座；用例 507） | ~~`struct/hashlib/uuid`~~ |
 | 6 | datetime 完整面 | **已完成（2026-12-03）**：`date`/`time`/`tzinfo`/`IsoCalendarDate` 补齐，`datetime` 继承 `date`；`isoformat/fromisoformat/strftime/strptime/combine/replace/isocalendar/astimezone` 落地（用例 518；`fold` 仅存储、naive `%z/%Z` 为空串、自定义 tzinfo 按 `utcoffset` 处理，记入已知问题） | ~~`logging`、`calendar`、日期代码~~ |
 | 7 | sys 运行时元信息 | **已完成（2026-12-03）**：`implementation/intern/get·setrecursionlimit/getrefcount/flags/dont_write_bytecode/stdlib_module_names/path_importer_cache/hexversion`（用例 510；refcount 与递归上限为接口桩，记入已知问题） | ~~`typing/annotationlib`、导入器风格代码~~ |
-| 8 | json 流式/对象面 | **已完成（2026-12-03）**：`_json` 内核 + `stdlib/json.pyl`（`dump/load/Encoder/Decoder/JSONDecodeError/raw_decode/object_hook`；用例 511；`separators`/`parse_*` 仅收参不生效，记入已知问题） | ~~配置/日志/序列化类库~~ |
+| 8 | json 流式/对象面 | **已完成（2026-12-03）**：`_json` 内核 + `stdlib/json.pyl`（`dump/load/Encoder/Decoder/JSONDecodeError/raw_decode/object_hook`；用例 511；`separators`/`parse_*` 均生效，默认分隔符自 2026-12-21 起同 CPython） | ~~配置/日志/序列化类库~~ |
 | 9 | 哈希/校验底座 | **已完成 hashlib（2026-12-03）**：`_hashlib.pil`（MD5/SHA1/SHA224/SHA256/SHA384/SHA512；`third_party/hashlib` + manifest）+ `stdlib/hashlib.pyl`（`new/md5/sha*/pbkdf2_hmac/file_digest`；用例 519）；`binascii` 仍缺 | ~~`hmac/secrets/uuid`~~、`binascii`/摘要类代码 |
 | 10 | 复制/归约协议 | **已完成（2026-12-03，接口级）**：`copy`（copy/deepcopy/Error/dispatch_table；原子/内建容器/实例/循环 memo/`__copy__`/`__deepcopy__`）+ `copyreg`（dispatch_table/pickle/constructor 桩；用例 515） | ~~`deepcopy`、`dataclasses.replace`~~ |
 | 11 | 内省/导入底座 | `inspect` 仅 `getattr_static/isclass`；无 `importlib/pkgutil` | `unittest` 发现、装饰器/插件库 |

@@ -4,10 +4,10 @@ match-pos 2
 Line(name='seg', a=Point(x=0, y=0), b=Point(x=3, y=4), tags=[])
 {'name': 'seg', 'a': {'x': 0, 'y': 0}, 'b': {'x': 3, 'y': 4}, 'tags': []}
 (1, 2)
-{"a":{"x":0,"y":0},"b":{"x":3,"y":4},"name":"seg","tags":[]}
+{"a": {"x": 0, "y": 0}, "b": {"x": 3, "y": 4}, "name": "seg", "tags": []}
 True 0 4 []
 [] n
-{"x":1,"y":2}
-{"k":1,"pt":{"x":1,"y":2}}
+{"x": 1, "y": 2}
+{"k": 1, "pt": {"x": 1, "y": 2}}
 True
 2 True

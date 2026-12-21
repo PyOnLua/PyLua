@@ -1,5 +1,5 @@
 # 170: json（yyjson 0.13.0 桥；D9 效率优先）
-# 数据行语义与 CPython 对齐（紧凑分隔符/浮点 repr/int 精确/UTF-16 转义）；
+# 数据行语义与 CPython 对齐（默认分隔符 ', '/': '——2026-12-21 起同 CPython、浮点 repr/int 精确/UTF-16 转义）；
 # 错误消息（yyjson 英文口径）为 PyLua 特有行为——期望手冻。
 # 深度：原 64 层静默截断 null 已改 CPython 对齐（完整输出；loads/dumps 均显式栈迭代，
 # 支持深层嵌套，不再有 1024 递归上限）

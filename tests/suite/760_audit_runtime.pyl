@@ -59,11 +59,11 @@ assert p_bad and r_bad and r_dup and m_bad and ma_bad and j_bad and l_bad and l_
 
 # ---- json skipkeys / check_circular ----
 sk = json.dumps({1: 'a', (2, 3): 'b'}, skipkeys=True)
-sk_ok = sk == '{"1":"a"}'
+sk_ok = sk == '{"1": "a"}'
 cyc = []
 cyc.append(cyc)
 cyc_err = _raises(lambda: json.dumps(cyc), ValueError)
-cyc_nocheck = json.dumps({'a': [1, 2]}, check_circular=False) == '{"a":[1,2]}'
+cyc_nocheck = json.dumps({'a': [1, 2]}, check_circular=False) == '{"a": [1, 2]}'
 print('json', sk_ok, cyc_err, cyc_nocheck)
 assert sk_ok and cyc_err and cyc_nocheck
 

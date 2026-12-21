@@ -591,7 +591,7 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
                      VAL_NONE); // default 回调跨 抛错窗保活；槽在 entry_top 之下，落点必重抛时析构跳过即无残留（自愈）
     Root<Value> psep_item(vm, VAL_NONE), psep_key(vm, VAL_NONE);
     yyjson_write_flag wflg = 0;
-    bool has_sep = false;
+    bool has_sep = false, indented = false;
     if (kw) {
         auto KWD = [&]() -> Handle<Dict> { return kw; };
         Value v;
@@ -646,6 +646,7 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             if (!v_as_int64(vm, v, &n) || (n != 2 && n != 4))
                 pyl_error(vm, EXC_VALUE, "indent must be None, 2 or 4 (yyjson flag form)");
             wflg |= n == 2 ? YYJSON_WRITE_PRETTY_TWO_SPACES : YYJSON_WRITE_PRETTY;
+            indented = true;
         }
         if (dict_get_str(vm, ::pyl::root_arg(vm, KWD()), pyl_str_c(vm, "ensure_ascii"), &v)) {
             // CPython 收 bool；此处宽松收 truthy——False/None 即关转义
@@ -685,6 +686,15 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     } else {
         wflg |= YYJSON_WRITE_ESCAPE_UNICODE;
     }
+    // CPython 默认分隔符：无 indent 为 (', ', ': ')，有 indent 为 (',', ': ')。后者正是 yyjson PRETTY 的
+    // 形态（逗号后换行缩进、"key": value），无需改写；前者走下方 separators 后处理（显式传则以其为准）。
+    if (!has_sep && !indented) {
+        Value si = v_ptrv(pyl_str_c(vm, ", "));
+        psep_item.rebind(si); // 先入根再取第二项：pyl_str_c 可分配触发搬迁
+        Value sk = v_ptrv(pyl_str_c(vm, ": "));
+        psep_key.rebind(sk);
+        has_sep = true;
+    }
     yyjson_alc alc = yy_alc_of(vm);
     yyjson_mut_doc *doc = yyjson_mut_doc_new(&alc);
     if (!doc)
@@ -719,40 +729,47 @@ static Value js_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             // json_to_yy 期间可重入搬迁：此时按根槽取最终地址。
             Str *sep_item = (Str *)v_ptr(psep_item.get());
             Str *sep_key = (Str *)v_ptr(psep_key.get());
-            std::string out;
-            out.reserve(len + 16);
-            bool instr = false, esc = false;
-            for (size_t i = 0; i < len; i++) {
-                char c = txt[i];
-                if (instr) {
-                    out.push_back(c);
-                    if (esc)
-                        esc = false;
-                    else if (c == '\\')
-                        esc = true;
-                    else if (c == '"')
-                        instr = false;
-                    continue;
+            // 两趟（先计长、后直写定长缓冲）：默认分隔符即走此路径，不再有 std::string 扩容重拷
+            auto rewrite = [&](char *dst) -> size_t { // dst == nullptr：只计长
+                size_t w = 0;
+                bool instr = false, esc = false;
+                for (size_t i = 0; i < len; i++) {
+                    char c = txt[i];
+                    const char *sep = nullptr;
+                    uint32_t sepn = 0;
+                    if (instr) {
+                        if (esc)
+                            esc = false;
+                        else if (c == '\\')
+                            esc = true;
+                        else if (c == '"')
+                            instr = false;
+                    } else if (c == '"') {
+                        instr = true;
+                    } else if (c == ',') {
+                        sep = sep_item->data, sepn = sep_item->len;
+                    } else if (c == ':') {
+                        sep = sep_key->data, sepn = sep_key->len;
+                        while (i + 1 < len && txt[i + 1] == ' ')
+                            i++;
+                    }
+                    if (sep) {
+                        if (dst)
+                            memcpy(dst + w, sep, sepn);
+                        w += sepn;
+                        continue;
+                    }
+                    if (dst)
+                        dst[w] = c;
+                    w++;
                 }
-                if (c == '"') {
-                    instr = true;
-                    out.push_back(c);
-                    continue;
-                }
-                if (c == ',') {
-                    out.append(sep_item->data, sep_item->len);
-                    continue;
-                }
-                if (c == ':') {
-                    out.append(sep_key->data, sep_key->len);
-                    while (i + 1 < len && txt[i + 1] == ' ')
-                        i++;
-                    continue;
-                }
-                out.push_back(c);
-            }
-            if (out.size() > 0x7FFFFFFFu)
+                return w;
+            };
+            size_t olen = rewrite(nullptr);
+            if (olen > 0x7FFFFFFFu)
                 pyl_error(vm, EXC_MEMORY, "json: output too large");
+            std::string out(olen, '\0');
+            rewrite(&out[0]);
             Str *so = pyl_str_new(vm, out.data(), (uint32_t)out.size(), false);
             dp_txt = nullptr;
             (alc.free)(alc.ctx, txt);

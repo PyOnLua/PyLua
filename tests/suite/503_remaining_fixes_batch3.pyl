@@ -64,8 +64,8 @@ class CallableEnc:
     def __call__(self, obj):
         return ['box', obj.v]
 
-assert json.dumps(Box(7), default=EncoderHelper().encode) == '{"box":7}'
-assert json.dumps(Box(8), default=CallableEnc()) == '["box",8]'
+assert json.dumps(Box(7), default=EncoderHelper().encode) == '{"box": 7}'
+assert json.dumps(Box(8), default=CallableEnc()) == '["box", 8]'
 
 # 4. re.sub callback type check + Match.start/end/span named groups
 try:

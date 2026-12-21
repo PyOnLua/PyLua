@@ -27,7 +27,7 @@ for fn, tag in ((lambda: abs(complex(1.5e308, 1.5e308)), 'abs'),
 # JSON 深度：加载与序列化均不受 1024 递归深度限制
 s = '[' * 5000 + ']' * 5000
 a = json.loads(s)
-print('jsondeep', len(a), len(json.dumps(a)) == len(s))
+print('jsondeep', len(a), len(json.dumps(a, separators=(',', ':'))) == len(s))
 print('jsonshape', json.loads('{"a":[1,{"b":null},true]}'))
 
 # SSL recv_into：buffer 类型/只读/尺寸校验

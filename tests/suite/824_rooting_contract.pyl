@@ -92,7 +92,7 @@ jd = {}
 jd[k1] = J824(2)
 jd[k2] = J824(1)
 res = json.dumps(jd, sort_keys=True)
-assert res == '{"k1":2,"k2":1}', res
+assert res == '{"k1": 2, "k2": 1}', res
 s1 = dyn("", ",")
 s2 = dyn("", ":")
 res2 = json.dumps({dyn("z", ""): J824(1)}, separators=(s1, s2))
