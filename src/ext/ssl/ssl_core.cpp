@@ -3,16 +3,20 @@
 // 设计：
 //   * 不依赖 OpenSSL 头件/导入库：运行期 LoadLibrary/dlopen 后按名解析符号。
 //   * Windows 只支持 OpenSSL 3.x；优先从 .pil 同目录找 libssl-3-x64/arm64.dll。
-//   * 插件对象只持 C 指针；错误以列表返回，由 stdlib/ssl.pyl 转异常。
+//   * 插件对象只持 C 句柄属主（SslCtxPtr / SslPtr：RAII，free 钩子即 delete）；错误以列表返回，
+//     由 stdlib/ssl.pyl 转异常。
 //   * 导出：pyl_module__ssl（模块名 _ssl → 双下划线）。
 
-#include "host/pylua_ext.h"
+#include "host/pylua_ext.hpp"
 
 #include <limits.h>
+#include <mutex>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+using pylua::MallocPtr;
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -120,16 +124,7 @@ typedef struct SslApi {
 } SslApi;
 
 static SslApi g;
-#ifdef _WIN32
-static SRWLOCK g_lock = SRWLOCK_INIT;
-#define LK() AcquireSRWLockExclusive(&g_lock)
-#define UL() ReleaseSRWLockExclusive(&g_lock)
-#else
-#include <pthread.h>
-static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-#define LK() pthread_mutex_lock(&g_lock)
-#define UL() pthread_mutex_unlock(&g_lock)
-#endif
+static std::mutex g_lock; // 串行化并发首次加载
 
 static void *sym_raw(const char *name) {
 #ifdef _WIN32
@@ -199,6 +194,28 @@ static lib_t load_lib(const char *const *names, int n) {
 #endif
 }
 
+// 动态库句柄守卫：析构卸载（空句柄不操作）；release() 交出所有权（进程常驻、不卸载）
+struct LibGuard {
+    lib_t h;
+    explicit LibGuard(lib_t lib) : h(lib) {}
+    ~LibGuard() {
+        if (!h)
+            return;
+#ifdef _WIN32
+        FreeLibrary(h);
+#else
+        dlclose(h);
+#endif
+    }
+    LibGuard(const LibGuard &) = delete;
+    LibGuard &operator=(const LibGuard &) = delete;
+    lib_t release() {
+        lib_t r = h;
+        h = nullptr;
+        return r;
+    }
+};
+
 static void api_init(void) {
     static const char *crypto_names[] = {
 #ifdef _WIN32
@@ -221,35 +238,19 @@ static void api_init(void) {
 #endif
     };
     const char *missing = NULL;
-    LK();
-    if (g.ok || g.lssl) {
-        UL();
+    std::lock_guard<std::mutex> lock(g_lock); // 各出口自动解锁
+    if (g.ok || g.lssl)
         return;
-    }
-    g.lcrypto = load_lib(crypto_names, (int)(sizeof crypto_names / sizeof crypto_names[0]));
-    g.lssl = load_lib(ssl_names, (int)(sizeof ssl_names / sizeof ssl_names[0]));
-    if (!g.lcrypto || !g.lssl) {
+    // 两个句柄先由守卫持有：半成功（只加载到一个库）时随作用域卸载，槽保持为空，
+    // 下次重试不会覆盖泄漏句柄
+    LibGuard crypto(load_lib(crypto_names, (int)(sizeof crypto_names / sizeof crypto_names[0])));
+    LibGuard ssl(load_lib(ssl_names, (int)(sizeof ssl_names / sizeof ssl_names[0])));
+    if (!crypto.h || !ssl.h) {
         snprintf(g.err, sizeof g.err, "OpenSSL 3 not found (libssl/libcrypto)");
-        // 半成功（只加载到一个库）：必须卸载并清槽，否则下次重试会覆盖 g.lcrypto 泄漏句柄
-        if (g.lcrypto) {
-#ifdef _WIN32
-            FreeLibrary(g.lcrypto);
-#else
-            dlclose(g.lcrypto);
-#endif
-            g.lcrypto = NULL;
-        }
-        if (g.lssl) {
-#ifdef _WIN32
-            FreeLibrary(g.lssl);
-#else
-            dlclose(g.lssl);
-#endif
-            g.lssl = NULL;
-        }
-        UL();
         return;
     }
+    g.lcrypto = crypto.release(); // 成功：进程常驻，不卸载
+    g.lssl = ssl.release();
     SYM(OPENSSL_init_ssl, "OPENSSL_init_ssl");
     SYM(TLS_client_method, "TLS_client_method");
     SYM(TLS_server_method, "TLS_server_method");
@@ -314,20 +315,52 @@ static void api_init(void) {
     } else {
         snprintf(g.err, sizeof g.err, "OpenSSL symbol missing: %s", missing);
     }
-    UL();
 }
 
 // ---------------------------------------------------------------- 对象
 
-typedef struct CtxObj {
-    SSL_CTX *ctx;
-    int verify_mode;
-} CtxObj;
-typedef struct SslObj {
-    SSL *ssl;
-    int fd;
-    int server_side;
-} SslObj;
+// OpenSSL 句柄属主（RAII）：释放走动态解析的函数表 g（api_init 之后有效）；析构即释放，
+// 空句柄不操作。借用中的句柄（SSL_get0_param、X509_NAME_oneline 等的返回值）仍以裸指针传递。
+struct SslCtxFree {
+    void operator()(SSL_CTX *p) const noexcept {
+        if (p)
+            g.SSL_CTX_free(p);
+    }
+};
+struct SslFree {
+    void operator()(SSL *p) const noexcept {
+        if (p)
+            g.SSL_free(p);
+    }
+};
+struct X509Free {
+    void operator()(X509 *p) const noexcept {
+        if (p)
+            g.X509_free(p);
+    }
+};
+struct BioFree {
+    void operator()(BIO *p) const noexcept {
+        if (p)
+            g.BIO_free(p);
+    }
+};
+using SslCtxPtr = std::unique_ptr<SSL_CTX, SslCtxFree>;
+using SslPtr = std::unique_ptr<SSL, SslFree>;
+using X509Ptr = std::unique_ptr<X509, X509Free>;
+using BioPtr = std::unique_ptr<BIO, BioFree>;
+
+// 插件对象（hooks 的 self）：各持一个 OpenSSL 句柄属主。对象由 unique_ptr 建出、建盒成功即
+// 移交宿主，free 钩子即 delete（~CtxObj / ~SslObj 释放句柄）。
+struct CtxObj {
+    SslCtxPtr ctx;
+    int verify_mode = 0;
+};
+struct SslObj {
+    SslPtr ssl;
+    int fd = 0;
+    int server_side = 0;
+};
 
 static pyl_value pair(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, int status) {
     pyl_value l = api->new_list(vm);
@@ -344,55 +377,6 @@ static pyl_value pair_msg(const pyl_ApiV1 *api, pyl_vm *vm, int ok) {
     if (g.ERR_clear_error)
         g.ERR_clear_error(); // 不遗留 OpenSSL 错误队列（M22）
     return l;
-}
-
-// 受保护构造：new_bytes/new_object 走 gc_alloc，OOM 会抛异常；失败先释放调用方 C 资源再重抛
-typedef struct {
-    const pyl_ApiV1 *api;
-    const void *p;
-    size_t n;
-    pyl_value out;
-} BytesReq;
-static int bytes_req_cb(pyl_vm *vm, void *ud) {
-    BytesReq *r = (BytesReq *)ud;
-    r->out = r->api->new_bytes(vm, r->p, r->n);
-    return 0;
-}
-static pyl_value new_bytes_protected(const pyl_ApiV1 *api, pyl_vm *vm, const void *p, size_t n, void (*on_fail)(void *),
-                                     void *fail_ud) {
-    BytesReq r = {api, p, n, PYL_NONE};
-    pyl_value e = PYL_NONE;
-    if (api->pcall_native(vm, bytes_req_cb, &r, &e)) {
-        if (on_fail)
-            on_fail(fail_ud);
-        api->raise_value(vm, e);
-        return PYL_UNDEF;
-    }
-    return r.out;
-}
-
-typedef struct {
-    const pyl_ApiV1 *api;
-    const pyl_obj_hooks *hooks;
-    void *self;
-    pyl_value box;
-} NewObjReq;
-static int new_obj_cb(pyl_vm *vm, void *ud) {
-    NewObjReq *r = (NewObjReq *)ud;
-    r->box = r->api->new_object(vm, r->hooks, r->self);
-    return 0;
-}
-static pyl_value new_object_protected(const pyl_ApiV1 *api, pyl_vm *vm, const pyl_obj_hooks *hooks, void *self,
-                                      void (*on_fail)(void *)) {
-    NewObjReq r = {api, hooks, self, PYL_NONE};
-    pyl_value e = PYL_NONE;
-    if (api->pcall_native(vm, new_obj_cb, &r, &e)) {
-        if (on_fail)
-            on_fail(self);
-        api->raise_value(vm, e);
-        return 0;
-    }
-    return r.box;
 }
 
 static pyl_value io_result(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, int status, int err) {
@@ -469,7 +453,6 @@ static int host_is_ip_literal(const char *host) {
 static int win_cert_server_auth_ok(PCCERT_CONTEXT c) {
     DWORD sz = 0;
     DWORD gle = 0;
-    CERT_ENHKEY_USAGE *u;
     BOOL ok;
     int allow = 0;
     SetLastError(0);
@@ -477,11 +460,11 @@ static int win_cert_server_auth_ok(PCCERT_CONTEXT c) {
         return 0;
     if (sz < sizeof(CERT_ENHKEY_USAGE))
         return 0;
-    u = (CERT_ENHKEY_USAGE *)malloc(sz);
+    MallocPtr<CERT_ENHKEY_USAGE> u(static_cast<CERT_ENHKEY_USAGE *>(malloc(sz))); // 属主：所有出口释放
     if (!u)
         return 0;
     SetLastError(0);
-    ok = CertGetEnhancedKeyUsage(c, 0, u, &sz);
+    ok = CertGetEnhancedKeyUsage(c, 0, u.get(), &sz);
     gle = GetLastError();
     if (ok) {
         if (u->cUsageIdentifier == 0) {
@@ -497,35 +480,35 @@ static int win_cert_server_auth_ok(PCCERT_CONTEXT c) {
             }
         }
     }
-    free(u);
-    return allow;
+    return allow; // u 由属主析构释放
 }
 #endif
 
 // ---------------------------------------------------------------- SSL 对象方法
 
 static pyl_value ssl_do_handshake(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    SslObj *so = (SslObj *)user;
+    SslObj &so = *static_cast<SslObj *>(user);
     int rc;
     (void)ab;
     (void)nargs;
     (void)kw;
     g.ERR_clear_error();
-    rc = so->server_side ? g.SSL_accept(so->ssl) : g.SSL_connect(so->ssl);
+    rc = so.server_side ? g.SSL_accept(so.ssl.get()) : g.SSL_connect(so.ssl.get());
     if (rc == 1) {
-        long vr = g.SSL_get_verify_result(so->ssl);
+        long vr = g.SSL_get_verify_result(so.ssl.get());
         return io_result(api, vm, PYL_NONE, 0, (int)vr);
     }
-    return io_result(api, vm, PYL_NONE, g.SSL_get_error(so->ssl, rc), 0);
+    return io_result(api, vm, PYL_NONE, g.SSL_get_error(so.ssl.get(), rc), 0);
 }
 
 static pyl_value ssl_read(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    SslObj *so = (SslObj *)user;
+    SslObj &so = *static_cast<SslObj *>(user);
     int64_t n = 0;
     const int64_t kStack = 4096;
     alignas(16) char stackbuf[4096];
-    char *buf;
-    int heap;
+    // 小包走栈缓冲（免堆分配）；大包堆分配，MallocPtr 唯一持有——所有出口自动释放。
+    MallocPtr<char> heapbuf;
+    char *buf = stackbuf;
     int rc;
     (void)ab;
     (void)kw;
@@ -533,42 +516,30 @@ static pyl_value ssl_read(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
         api->raise(vm, "_ssl: read(n)");
         return PYL_UNDEF;
     }
-    heap = n > kStack; // 小包走栈缓冲：免堆分配与 OOM 落点保护
-    if (heap) {
-        buf = (char *)malloc((size_t)n);
-        if (!buf) {
-            if (!buf)
-                api->raise(vm, "_ssl: out of memory");
+    if (n > kStack) {
+        heapbuf.reset(static_cast<char *>(malloc((size_t)n)));
+        if (!heapbuf) {
+            api->raise(vm, "_ssl: out of memory");
             return PYL_UNDEF;
         }
-    } else {
-        buf = stackbuf;
+        buf = heapbuf.get();
     }
     g.ERR_clear_error();
-    rc = g.SSL_read(so->ssl, buf, (int)n);
+    rc = g.SSL_read(so.ssl.get(), buf, (int)n);
     if (rc > 0) {
-        pyl_value b;
-        if (heap) {
-            b = new_bytes_protected(api, vm, buf, (size_t)rc, free, buf);
-            if (api->pending(vm))
-                return PYL_UNDEF; // on_fail 已释放 buf，勿二次 free
-            free(buf);
-            buf = nullptr;
-        } else {
-            b = api->new_bytes(vm, buf, (size_t)rc); // 栈缓冲：OOM 异常无 C 资源可漏
-        }
+        pyl_value b = api->new_bytes(vm, buf, (size_t)rc); // 宿主拷贝；v9 槽不抛（OOM 只登记 pending）
+        if (api->pending(vm))
+            return PYL_UNDEF;
         return io_result(api, vm, b, 0, 0);
     }
-    if (heap)
-        free(buf);
     {
-        int e = g.SSL_get_error(so->ssl, rc);
+        int e = g.SSL_get_error(so.ssl.get(), rc);
         return io_result(api, vm, PYL_NONE, e, 0);
     }
 }
 
 static pyl_value ssl_write(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    SslObj *so = (SslObj *)user;
+    SslObj &so = *static_cast<SslObj *>(user);
     size_t n = 0;
     const void *p;
     int rc;
@@ -597,42 +568,41 @@ static pyl_value ssl_write(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
     if (n == 0)
         return io_result(api, vm, api->new_int(vm, 0), 0, 0); // 空写不调库
     g.ERR_clear_error();
-    rc = g.SSL_write(so->ssl, p, (int)n);
+    rc = g.SSL_write(so.ssl.get(), p, (int)n);
     if (rc > 0)
         return io_result(api, vm, api->new_int(vm, rc), 0, 0);
-    return io_result(api, vm, PYL_NONE, g.SSL_get_error(so->ssl, rc), 0);
+    return io_result(api, vm, PYL_NONE, g.SSL_get_error(so.ssl.get(), rc), 0);
 }
 
 static pyl_value ssl_shutdown(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    SslObj *so = (SslObj *)user;
+    SslObj &so = *static_cast<SslObj *>(user);
     int rc;
     (void)ab;
     (void)nargs;
     (void)kw;
     g.ERR_clear_error();
-    rc = g.SSL_shutdown(so->ssl);
-    return pair(api, vm, api->new_int(vm, rc), rc < 0 ? g.SSL_get_error(so->ssl, rc) : 0);
+    rc = g.SSL_shutdown(so.ssl.get());
+    return pair(api, vm, api->new_int(vm, rc), rc < 0 ? g.SSL_get_error(so.ssl.get(), rc) : 0);
 }
 
 static pyl_value time_str(const pyl_ApiV1 *api, pyl_vm *vm, const ASN1_TIME *t) {
-    BIO *b;
     char buf[128];
     int n;
     if (!t)
         return PYL_NONE;
-    b = g.BIO_new(g.BIO_s_mem());
+    BioPtr b(g.BIO_new(g.BIO_s_mem())); // 属主：出作用域即 BIO_free
     if (!b)
         return PYL_NONE;
-    g.ASN1_TIME_print(b, t);
-    n = g.BIO_read(b, buf, (int)sizeof buf - 1);
-    g.BIO_free(b);
+    g.ASN1_TIME_print(b.get(), t);
+    n = g.BIO_read(b.get(), buf, (int)sizeof buf - 1);
     if (n <= 0)
         return PYL_NONE;
     buf[n] = 0;
     return api->new_str(vm, buf, (size_t)n);
 }
 
-// 证书 → dict：建 dict/str/int 期间分配失败会抛异常，X509 须在落点释放
+// 证书 → dict：建 dict/str/int 在 pcall_native 落点内执行。x 是调用方 X509Ptr 的借用
+// （落点保证不穿透 C++ 异常，调用方的属主在返回后释放）。
 typedef struct {
     const pyl_ApiV1 *api;
     X509 *x;
@@ -655,25 +625,8 @@ static int cert_dict_cb(pyl_vm *vm, void *ud) {
     return 0;
 }
 
-static void cert_x509_free(void *p) {
-    if (p)
-        g.X509_free((X509 *)p);
-}
-
-typedef struct {
-    unsigned char *der;
-    X509 *x;
-} CertDerFail;
-static void cert_der_fail(void *p) {
-    CertDerFail *f = (CertDerFail *)p;
-    free(f->der);
-    if (f->x)
-        g.X509_free(f->x);
-}
-
 static pyl_value ssl_get_peer_cert(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    SslObj *so = (SslObj *)user;
-    X509 *x;
+    SslObj &so = *static_cast<SslObj *>(user);
     int binary = 0;
     (void)ab;
     (void)kw;
@@ -682,53 +635,39 @@ static pyl_value ssl_get_peer_cert(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab
         binary = (int)api->as_int(vm, api->arg(vm, 0), &ok);
     }
     g.ERR_clear_error();
-    x = g.SSL_get1_peer_certificate(so->ssl);
+    X509Ptr x(g.SSL_get1_peer_certificate(so.ssl.get())); // 属主：所有出口 X509_free
     if (!x)
         return pair(api, vm, PYL_NONE, 0);
     if (binary) {
-        int len = g.i2d_X509(x, NULL);
+        int len = g.i2d_X509(x.get(), NULL);
         if (len > 0) {
-            unsigned char *der = (unsigned char *)malloc((size_t)len);
-            unsigned char *p = der;
+            MallocPtr<unsigned char> der(static_cast<unsigned char *>(malloc((size_t)len)));
             if (der) {
-                CertDerFail f;
-                pyl_value b;
-                int n2 = g.i2d_X509(x, &p);
+                unsigned char *p = der.get();
+                int n2 = g.i2d_X509(x.get(), &p);
                 if (n2 != len) { // 第二次编码失败/长度变化：不得返回未初始化堆内存（M22）
-                    free(der);
-                    g.X509_free(x);
                     return pair(api, vm, PYL_NONE, 1);
                 }
-                f.der = der;
-                f.x = x;
-                b = new_bytes_protected(api, vm, der, (size_t)len, cert_der_fail, &f);
+                pyl_value b = api->new_bytes(vm, der.get(), (size_t)len); // 宿主拷贝
                 if (api->pending(vm))
-                    return PYL_UNDEF; // cert_der_fail 已释放 der + X509
-                free(der);
-                g.X509_free(x);
+                    return PYL_UNDEF;
                 return pair(api, vm, b, 0);
             }
         }
-        g.X509_free(x);
         return pair(api, vm, PYL_NONE, 1);
     } else {
-        CertDictReq r;
+        CertDictReq r{api, x.get(), PYL_NONE};
         pyl_value e = PYL_NONE;
-        r.api = api;
-        r.x = x;
-        r.out = PYL_NONE;
         if (api->pcall_native(vm, cert_dict_cb, &r, &e)) {
-            g.X509_free(x);
             api->raise_value(vm, e);
             return PYL_UNDEF;
         }
-        g.X509_free(x);
         return pair(api, vm, r.out, 0);
     }
 }
 
 static pyl_value ssl_version(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    const char *s = g.SSL_get_version(((SslObj *)user)->ssl);
+    const char *s = g.SSL_get_version(static_cast<SslObj *>(user)->ssl.get());
     (void)ab;
     (void)nargs;
     (void)kw;
@@ -736,7 +675,7 @@ static pyl_value ssl_version(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
 }
 
 static pyl_value ssl_cipher(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    const SSL_CIPHER *c = g.SSL_get_current_cipher(((SslObj *)user)->ssl);
+    const SSL_CIPHER *c = g.SSL_get_current_cipher(static_cast<SslObj *>(user)->ssl.get());
     pyl_value l;
     int bits = 0;
     (void)ab;
@@ -758,7 +697,7 @@ static pyl_value ssl_selected_alpn(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab
     (void)ab;
     (void)nargs;
     (void)kw;
-    g.SSL_get0_alpn_selected(((SslObj *)user)->ssl, &data, &len);
+    g.SSL_get0_alpn_selected(static_cast<SslObj *>(user)->ssl.get(), &data, &len);
     if (!data || len == 0)
         return PYL_NONE;
     return api->new_str(vm, (const char *)data, len);
@@ -768,14 +707,14 @@ static pyl_value ssl_pending(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
     (void)ab;
     (void)nargs;
     (void)kw;
-    return api->new_int(vm, g.SSL_pending(((SslObj *)user)->ssl));
+    return api->new_int(vm, g.SSL_pending(static_cast<SslObj *>(user)->ssl.get()));
 }
 
 static pyl_value ssl_verify_result(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     (void)ab;
     (void)nargs;
     (void)kw;
-    return api->new_int(vm, g.SSL_get_verify_result(((SslObj *)user)->ssl));
+    return api->new_int(vm, g.SSL_get_verify_result(static_cast<SslObj *>(user)->ssl.get()));
 }
 
 static pyl_value s_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const char *name, int *err) {
@@ -803,19 +742,15 @@ static pyl_value s_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const c
     return PYL_NONE;
 }
 
-static void s_free(void *self) {
-    SslObj *so = (SslObj *)self;
-    if (so->ssl)
-        g.SSL_free(so->ssl);
-    free(so);
-}
+// GC 回收钩子：对象由 unique_ptr 建出、建盒成功即移交宿主，这里即属主析构（~SslObj 释放 SSL）。
+static void s_free(void *self) { delete static_cast<SslObj *>(self); }
 
 static const pyl_obj_hooks SSL_HOOKS = {sizeof(pyl_obj_hooks), "ssl.SSLObject", s_getattr, NULL, s_free};
 
 // ---------------------------------------------------------------- CTX 方法
 
 static pyl_value ctx_load_cert(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    CtxObj *co = (CtxObj *)user;
+    CtxObj &co = *static_cast<CtxObj *>(user);
     char cert[1024], key[1024];
     int ok = 0;
     (void)ab;
@@ -834,16 +769,16 @@ static pyl_value ctx_load_cert(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
         }
     }
     g.ERR_clear_error();
-    ok = g.SSL_CTX_use_certificate_chain_file(co->ctx, cert) == 1;
+    ok = g.SSL_CTX_use_certificate_chain_file(co.ctx.get(), cert) == 1;
     if (ok)
-        ok = g.SSL_CTX_use_PrivateKey_file(co->ctx, key[0] ? key : cert, 1) == 1;
+        ok = g.SSL_CTX_use_PrivateKey_file(co.ctx.get(), key[0] ? key : cert, 1) == 1;
     if (ok)
-        ok = g.SSL_CTX_check_private_key(co->ctx) == 1;
+        ok = g.SSL_CTX_check_private_key(co.ctx.get()) == 1;
     return pair_msg(api, vm, ok);
 }
 
 static pyl_value ctx_load_verify(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    CtxObj *co = (CtxObj *)user;
+    CtxObj &co = *static_cast<CtxObj *>(user);
     char cafile[1024], capath[1024];
     int ok = 0;
     (void)ab;
@@ -864,7 +799,7 @@ static pyl_value ctx_load_verify(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
         }
     }
     g.ERR_clear_error();
-    ok = g.SSL_CTX_load_verify_locations(co->ctx, cafile[0] ? cafile : NULL, capath[0] ? capath : NULL) == 1;
+    ok = g.SSL_CTX_load_verify_locations(co.ctx.get(), cafile[0] ? cafile : NULL, capath[0] ? capath : NULL) == 1;
     return pair_msg(api, vm, ok);
 }
 
@@ -876,20 +811,34 @@ static pyl_value ctx_set_default_paths(const pyl_ApiV1 *api, pyl_vm *vm, uint32_
     if (!g.ok)
         return pair_msg(api, vm, 0);
     g.ERR_clear_error();
-    return pair_msg(api, vm, g.SSL_CTX_set_default_verify_paths(((CtxObj *)user)->ctx) == 1);
+    return pair_msg(api, vm, g.SSL_CTX_set_default_verify_paths(static_cast<CtxObj *>(user)->ctx.get()) == 1);
 }
+
+#ifdef _WIN32
+// 系统证书存储句柄守卫：析构 CertCloseStore（空句柄不操作）。
+struct CertStoreGuard {
+    HCERTSTORE h;
+    explicit CertStoreGuard(HCERTSTORE store) : h(store) {}
+    ~CertStoreGuard() {
+        if (h)
+            CertCloseStore(h, 0);
+    }
+    CertStoreGuard(const CertStoreGuard &) = delete;
+    CertStoreGuard &operator=(const CertStoreGuard &) = delete;
+};
+#endif
 
 static pyl_value ctx_load_default_certs(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw,
                                         void *user) {
-    CtxObj *co = (CtxObj *)user;
-    X509_STORE *store;
+    CtxObj &co = *static_cast<CtxObj *>(user);
+    X509_STORE *store; // 借用 ctx 的证书存储（不拥有）
     int added = 0;
     (void)ab;
     (void)nargs;
     (void)kw;
     if (!g.ok)
         return pair_msg(api, vm, 0);
-    store = g.SSL_CTX_get_cert_store(co->ctx);
+    store = g.SSL_CTX_get_cert_store(co.ctx.get());
     if (!store)
         return pair_msg(api, vm, 0);
 #ifdef _WIN32
@@ -897,29 +846,29 @@ static pyl_value ctx_load_default_certs(const pyl_ApiV1 *api, pyl_vm *vm, uint32
         const wchar_t *names[2] = {L"ROOT", L"CA"};
         int k;
         for (k = 0; k < 2; k++) {
-            HCERTSTORE h = CertOpenSystemStoreW(0, names[k]);
+            // h 由守卫关闭；c 的生存期由 CertEnumCertificatesInStore 管理（每次枚举释放上一枚，
+            // 返回 NULL 时释放最后一枚）。
+            CertStoreGuard guard{CertOpenSystemStoreW(0, names[k])};
             PCCERT_CONTEXT c = NULL;
-            if (!h)
+            if (!guard.h)
                 continue;
-            while ((c = CertEnumCertificatesInStore(h, c)) != NULL) {
+            while ((c = CertEnumCertificatesInStore(guard.h, c)) != NULL) {
                 // 过滤已禁用/非 ServerAuth 证书（ROOT/CA 存储可能含禁用 CTL 项或无关用途 EKU）。
                 if (!win_cert_server_auth_ok(c))
                     continue;
                 const unsigned char *p = c->pbCertEncoded;
-                X509 *x = g.d2i_X509(NULL, &p, (long)c->cbCertEncoded);
+                X509Ptr x(g.d2i_X509(NULL, &p, (long)c->cbCertEncoded)); // 属主：本轮迭代末 X509_free
                 if (x) {
-                    if (g.X509_STORE_add_cert(store, x) == 1)
+                    if (g.X509_STORE_add_cert(store, x.get()) == 1)
                         added++;
                     else
                         g.ERR_clear_error();
-                    g.X509_free(x);
                 }
             }
-            CertCloseStore(h, 0);
         }
     }
 #else
-    added = g.SSL_CTX_set_default_verify_paths(co->ctx) == 1;
+    added = g.SSL_CTX_set_default_verify_paths(co.ctx.get()) == 1;
 #endif
     return pair_msg(api, vm, added > 0 ? 1 : 0);
 }
@@ -933,10 +882,10 @@ static pyl_value ctx_set_verify(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
             api->raise(vm, "_ssl: set_verify(mode)");
         return PYL_UNDEF;
     }
-    CtxObj *co = (CtxObj *)user;
-    co->verify_mode = (int)mode;
+    CtxObj &co = *static_cast<CtxObj *>(user);
+    co.verify_mode = (int)mode;
     if (g.ok)
-        g.SSL_CTX_set_verify(co->ctx, (int)mode, NULL);
+        g.SSL_CTX_set_verify(co.ctx.get(), (int)mode, NULL);
     return PYL_NONE;
 }
 
@@ -951,7 +900,7 @@ static pyl_value ctx_set_minmax(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
         return PYL_UNDEF;
     }
     if (g.ok)
-        g.SSL_CTX_ctrl(((CtxObj *)user)->ctx, which, (long)v, NULL);
+        g.SSL_CTX_ctrl(static_cast<CtxObj *>(user)->ctx.get(), which, (long)v, NULL);
     return PYL_NONE;
 }
 static pyl_value ctx_set_min(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -976,10 +925,10 @@ static pyl_value ctx_set_ciphers(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     // TLS 1.3 套件只能经 set_ciphersuites 设置；纯 TLS1.3 套件串时 set_cipher_list 会失败，
     // 旧实现因此把合法配置当失败并遗留错误队列（M22）
     {
-        int ok12 = g.SSL_CTX_set_cipher_list(((CtxObj *)user)->ctx, buf) == 1;
+        int ok12 = g.SSL_CTX_set_cipher_list(static_cast<CtxObj *>(user)->ctx.get(), buf) == 1;
         int ok13 = 0;
         if (g.SSL_CTX_set_ciphersuites)
-            ok13 = g.SSL_CTX_set_ciphersuites(((CtxObj *)user)->ctx, buf) == 1;
+            ok13 = g.SSL_CTX_set_ciphersuites(static_cast<CtxObj *>(user)->ctx.get(), buf) == 1;
         ok = ok12 || ok13;
         g.ERR_clear_error();
     }
@@ -1016,7 +965,7 @@ static pyl_value ctx_set_alpn(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
     g.ERR_clear_error();
     return pair_msg(
         api, vm,
-        g.SSL_CTX_set_alpn_protos(((CtxObj *)user)->ctx, (const unsigned char *)(p ? p : ""), (unsigned)n) == 0);
+        g.SSL_CTX_set_alpn_protos(static_cast<CtxObj *>(user)->ctx.get(), (const unsigned char *)(p ? p : ""), (unsigned)n) == 0);
 }
 
 static pyl_value ctx_check_key(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -1025,16 +974,14 @@ static pyl_value ctx_check_key(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
     (void)kw;
     if (!g.ok)
         return api->new_int(vm, 0);
-    return api->new_int(vm, g.SSL_CTX_check_private_key(((CtxObj *)user)->ctx) == 1);
+    return api->new_int(vm, g.SSL_CTX_check_private_key(static_cast<CtxObj *>(user)->ctx.get()) == 1);
 }
 
 static pyl_value ctx_wrap_socket(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    CtxObj *co = (CtxObj *)user;
+    CtxObj &co = *static_cast<CtxObj *>(user);
     int64_t fd = -1, server_side = 0;
     char host[256];
     int check_host = 0;
-    SSL *ssl;
-    SslObj *so;
     (void)ab;
     (void)kw;
     if (!g.ok) {
@@ -1074,7 +1021,8 @@ static pyl_value ctx_wrap_socket(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
         return PYL_UNDEF;
     }
     g.ERR_clear_error();
-    ssl = g.SSL_new(co->ctx);
+    // SSL 句柄由属主持有：移交 SslObj 之前的每个失败出口都自动 SSL_free。
+    SslPtr ssl(g.SSL_new(co.ctx.get()));
     if (!ssl) {
         pyl_value l = api->new_list(vm);
         api->list_push(vm, l, PYL_NONE);
@@ -1082,20 +1030,17 @@ static pyl_value ctx_wrap_socket(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
         api->list_push(vm, l, api->new_str(vm, "SSL_new failed", 14));
         return l;
     }
-    if (g.SSL_set_fd(ssl, (int)fd) != 1) {
-        g.SSL_free(ssl);
+    if (g.SSL_set_fd(ssl.get(), (int)fd) != 1) {
         api->raise(vm, "_ssl: SSL_set_fd failed");
         return PYL_UNDEF;
     }
     if (!server_side && host[0]) {
         if (!host_is_ip_literal(host)) {
-            if (g.SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, (void *)host) != 1) {
-                g.SSL_free(ssl);
+            if (g.SSL_ctrl(ssl.get(), SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, (void *)host) != 1) {
                 api->raise(vm, "_ssl: cannot set SNI hostname");
                 return PYL_UNDEF;
             }
-            if (check_host && g.SSL_set1_host(ssl, host) != 1) {
-                g.SSL_free(ssl);
+            if (check_host && g.SSL_set1_host(ssl.get(), host) != 1) {
                 api->raise(vm, "_ssl: cannot set hostname for verification");
                 return PYL_UNDEF;
             }
@@ -1109,35 +1054,31 @@ static pyl_value ctx_wrap_socket(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
                 ipbuf[hl - 2] = 0;
                 iph = ipbuf;
             }
-            X509_VERIFY_PARAM *param = g.SSL_get0_param ? g.SSL_get0_param(ssl) : NULL;
+            X509_VERIFY_PARAM *param = g.SSL_get0_param ? g.SSL_get0_param(ssl.get()) : NULL; // 借用 ssl 的参数
             if (!param || !g.X509_VERIFY_PARAM_set1_ip_asc || g.X509_VERIFY_PARAM_set1_ip_asc(param, iph) != 1) {
-                g.SSL_free(ssl);
                 api->raise(vm, "_ssl: cannot set IP address for verification");
                 return PYL_UNDEF;
             }
         }
     }
-    so = (SslObj *)calloc(1, sizeof *so);
+    // 对象 OOM 走非抛出路径（本模块错误协议：pending + 返回哨兵）。
+    std::unique_ptr<SslObj> so(new (std::nothrow) SslObj());
     if (!so) {
-        g.SSL_free(ssl);
         api->raise(vm, "_ssl: out of memory");
         return PYL_UNDEF;
     }
-    so->ssl = ssl;
+    so->ssl = std::move(ssl);
     so->fd = (int)fd;
     so->server_side = server_side ? 1 : 0;
-    {
-        // 先建盒（失败时 new_object_protected 走 s_free，不泄漏 SSL）；盒是句柄（本身是根），
-        // 再建返回列表。
-        pyl_value obj = new_object_protected(api, vm, &SSL_HOOKS, so, s_free);
-        if (api->pending(vm))
-            return PYL_UNDEF; // s_free 已释放 so
-        pyl_value l = api->new_list(vm);
-        api->list_push(vm, l, obj);
-        api->list_push(vm, l, api->new_int(vm, 0));
-        api->list_push(vm, l, api->new_str(vm, "", 0));
-        return l;
-    }
+    // 先建盒（失败时 so 连同 SSL 由属主析构回收，不泄漏）；盒是句柄（本身是根），再建返回列表。
+    pyl_value obj;
+    if (pylua::new_object_protected(api, vm, &SSL_HOOKS, so, &obj))
+        return PYL_UNDEF;
+    pyl_value l = api->new_list(vm);
+    api->list_push(vm, l, obj);
+    api->list_push(vm, l, api->new_int(vm, 0));
+    api->list_push(vm, l, api->new_str(vm, "", 0));
+    return l;
 }
 
 static pyl_value ctx_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const char *name, int *err) {
@@ -1164,25 +1105,19 @@ static pyl_value ctx_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const
     if (!strcmp(name, "wrap_socket"))
         return api->new_function(vm, ctx_wrap_socket, self);
     if (!strcmp(name, "verify_mode"))
-        return api->new_int(vm, ((CtxObj *)self)->verify_mode);
+        return api->new_int(vm, static_cast<CtxObj *>(self)->verify_mode);
     *err = 1;
     return PYL_NONE;
 }
 
-static void ctx_free(void *self) {
-    CtxObj *co = (CtxObj *)self;
-    if (co->ctx)
-        g.SSL_CTX_free(co->ctx);
-    free(co);
-}
+// GC 回收钩子：对象由 unique_ptr 建出、建盒成功即移交宿主，这里即属主析构（~CtxObj 释放 SSL_CTX）。
+static void ctx_free(void *self) { delete static_cast<CtxObj *>(self); }
 
 static const pyl_obj_hooks CTX_HOOKS = {sizeof(pyl_obj_hooks), "ssl.SSLContext", ctx_getattr, NULL, ctx_free};
 
 static pyl_value f_ctx_new(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     int64_t server = 0;
     const SSL_METHOD *m;
-    SSL_CTX *ctx;
-    CtxObj *co;
     (void)ab;
     (void)kw;
     (void)user;
@@ -1194,23 +1129,21 @@ static pyl_value f_ctx_new(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
         return PYL_UNDEF;
     }
     m = server ? g.TLS_server_method() : g.TLS_client_method();
-    ctx = g.SSL_CTX_new(m);
+    SslCtxPtr ctx(g.SSL_CTX_new(m)); // 属主：移交 CtxObj 之前的出口都自动 SSL_CTX_free
     if (!ctx) {
         if (!ctx)
             api->raise(vm, "_ssl: SSL_CTX_new failed");
         return PYL_UNDEF;
     }
-    co = (CtxObj *)calloc(1, sizeof *co);
+    // 对象 OOM 走非抛出路径（本模块错误协议：pending + 返回哨兵）。
+    std::unique_ptr<CtxObj> co(new (std::nothrow) CtxObj());
     if (!co) {
-        g.SSL_CTX_free(ctx);
         api->raise(vm, "_ssl: out of memory");
         return PYL_UNDEF;
     }
-    co->ctx = ctx;
-    pyl_value box = new_object_protected(api, vm, &CTX_HOOKS, co, ctx_free);
-    if (api->pending(vm))
-        return PYL_UNDEF; // ctx_free 已释放 co/ctx
-    return box;
+    co->ctx = std::move(ctx);
+    pyl_value box;
+    return pylua::new_object_protected(api, vm, &CTX_HOOKS, co, &box) ? PYL_UNDEF : box;
 }
 
 static pyl_value f_available(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
@@ -1231,7 +1164,6 @@ static pyl_value f_error(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int narg
 
 static pyl_value f_rand_bytes(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     int64_t n;
-    unsigned char *buf;
     pyl_value l;
     (void)ab;
     (void)kw;
@@ -1245,26 +1177,22 @@ static pyl_value f_rand_bytes(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
             api->raise(vm, "_ssl: OpenSSL not available");
         return PYL_UNDEF;
     }
-    buf = (unsigned char *)malloc(n ? (size_t)n : 1); // malloc(0) 可能返回 NULL：空产出不误报 OOM
+    // malloc(0) 可能返回 NULL：空产出不误报 OOM。buf 由属主持有：所有出口自动释放。
+    MallocPtr<unsigned char> buf(static_cast<unsigned char *>(malloc(n ? (size_t)n : 1)));
     if (!buf) {
-        if (!buf)
-            api->raise(vm, "_ssl: out of memory");
+        api->raise(vm, "_ssl: out of memory");
         return PYL_UNDEF;
     }
-    if (g.RAND_bytes(buf, (int)n) != 1) {
-        free(buf);
+    if (g.RAND_bytes(buf.get(), (int)n) != 1) {
         api->raise(vm, "_ssl: RAND_bytes failed");
         return PYL_UNDEF;
     }
-    {
-        // 先造 bytes（失败落点 free）；成功后再建列表（句柄本身是根），不泄漏也不悬垂
-        pyl_value b = new_bytes_protected(api, vm, buf, (size_t)n, free, buf);
-        if (api->pending(vm))
-            return PYL_UNDEF; // on_fail 已释放 buf
-        free(buf);
-        l = api->new_list(vm);
-        api->list_push(vm, l, b);
-    }
+    // 先造 bytes（宿主拷贝）；成功后再建列表（句柄本身是根），不泄漏也不悬垂
+    pyl_value b = api->new_bytes(vm, buf.get(), (size_t)n);
+    if (api->pending(vm))
+        return PYL_UNDEF;
+    l = api->new_list(vm);
+    api->list_push(vm, l, b);
     api->list_push(vm, l, api->new_int(vm, 1));
     return l;
 }
