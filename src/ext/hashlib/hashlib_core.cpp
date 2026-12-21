@@ -8,7 +8,10 @@
 //       src/ext/hashlib/hashlib_core.cpp（vendored .c 由 gcc 编成对象后链接）
 //       -o build/Lib/_hashlib.pil
 // ============================================================================
-#include "host/pylua_ext.h"
+// 资源纪律（编码规范 §1）：HashObj 由 unique_ptr 持有至建盒成功移交宿主（h_free 即 delete）；
+// 摘要输出缓冲由 MallocPtr 唯一持有、SecureBuf 负责清零——不再手工配对 free。
+// ============================================================================
+#include "host/pylua_ext.hpp"
 // 算法底座按 C 编译（third_party/hashlib/*.c）：其头未带 C++ 链接守卫，这里显式 extern "C"。
 extern "C" {
 #include "hashlib_impl.h"
@@ -16,6 +19,8 @@ extern "C" {
 #include <new>
 #include <stdlib.h>
 #include <string.h>
+
+using pylua::MallocPtr;
 
 // 插件内部失败统一走 C++ 异常：raise/raise_value 仍只登记 pending，模块入口单一
 // catch 返回 PYL_UNDEF，公共 C ABI 的“非抛出”契约不变。
@@ -42,32 +47,6 @@ static const char *const ALG_NAMES[] = {"md5", "sha1", "sha224", "sha256", "sha3
 static const int ALG_DIGEST_SIZE[] = {16, 20, 28, 32, 48, 64};
 static const int ALG_BLOCK_SIZE[] = {64, 64, 64, 64, 128, 128};
 
-// new_object 受保护：建盒本身走 gc_alloc / 类型懒建，OOM 会抛异常；失败先释放
-// 刚建的 HashObj 再重抛（宿主在失败窗口清空 hooks/self，GC 不会再替我们释放）。
-typedef struct {
-    const pyl_ApiV1 *api;
-    const pyl_obj_hooks *hooks;
-    void *self;
-    pyl_value box;
-} NewObjReq;
-static int new_obj_cb(pyl_vm *vm, void *ud) {
-    NewObjReq *r = (NewObjReq *)ud;
-    r->box = r->api->new_object(vm, r->hooks, r->self);
-    return 0;
-}
-static pyl_value new_object_protected(const pyl_ApiV1 *api, pyl_vm *vm, const pyl_obj_hooks *hooks, void *self,
-                                      void (*on_fail)(void *)) {
-    NewObjReq r = {api, hooks, self, PYL_NONE};
-    pyl_value e = PYL_NONE;
-    if (api->pcall_native(vm, new_obj_cb, &r, &e)) {
-        if (on_fail)
-            on_fail(self);
-        api->raise_value(vm, e);
-        throw ExtFail{}; // pending 已登记；入口统一返回 PYL_UNDEF
-    }
-    return r.box;
-}
-
 static int alg_from_name(const char *s) {
     // CPython/OpenSSL 口径：大小写不敏感，并忽略 SHA-256/SHA_256 类分隔符
     char norm[16];
@@ -88,77 +67,77 @@ static int alg_from_name(const char *s) {
     return -1;
 }
 
-static void hash_init(HashObj *h, int alg) {
-    h->alg = alg;
+static void hash_init(HashObj &h, int alg) {
+    h.alg = alg;
     switch (alg) {
     case ALG_MD5:
-        md5_init(&h->u.md5);
+        md5_init(&h.u.md5);
         break;
     case ALG_SHA1:
-        sha1_init(&h->u.sha1);
+        sha1_init(&h.u.sha1);
         break;
     case ALG_SHA224:
-        sha224_init(&h->u.sha256);
+        sha224_init(&h.u.sha256);
         break;
     case ALG_SHA256:
-        sha256_init(&h->u.sha256);
+        sha256_init(&h.u.sha256);
         break;
     case ALG_SHA384:
-        sha384_init(&h->u.sha512);
+        sha384_init(&h.u.sha512);
         break;
     default:
-        sha512_init(&h->u.sha512);
+        sha512_init(&h.u.sha512);
         break;
     }
 }
 
-static void hash_update(HashObj *h, const void *data, size_t len) {
-    switch (h->alg) {
+static void hash_update(HashObj &h, const void *data, size_t len) {
+    switch (h.alg) {
     case ALG_MD5:
-        md5_update(&h->u.md5, data, len);
+        md5_update(&h.u.md5, data, len);
         break;
     case ALG_SHA1:
-        sha1_update(&h->u.sha1, data, len);
+        sha1_update(&h.u.sha1, data, len);
         break;
     case ALG_SHA224:
     case ALG_SHA256:
-        sha256_update(&h->u.sha256, data, len);
+        sha256_update(&h.u.sha256, data, len);
         break;
     case ALG_SHA384:
     case ALG_SHA512:
-        sha512_update(&h->u.sha512, data, len);
+        sha512_update(&h.u.sha512, data, len);
         break;
     }
 }
 
-static size_t hash_final(HashObj *h, unsigned char *out) {
-    switch (h->alg) {
+static size_t hash_final(HashObj &h, unsigned char *out) {
+    switch (h.alg) {
     case ALG_MD5:
-        md5_final(&h->u.md5, out);
+        md5_final(&h.u.md5, out);
         break;
     case ALG_SHA1:
-        sha1_final(&h->u.sha1, out);
+        sha1_final(&h.u.sha1, out);
         break;
     case ALG_SHA224:
-        sha224_final(&h->u.sha256, out);
+        sha224_final(&h.u.sha256, out);
         break;
     case ALG_SHA256:
-        sha256_final(&h->u.sha256, out);
+        sha256_final(&h.u.sha256, out);
         break;
     case ALG_SHA384:
-        sha384_final(&h->u.sha512, out);
+        sha384_final(&h.u.sha512, out);
         break;
     default:
-        sha512_final(&h->u.sha512, out);
+        sha512_final(&h.u.sha512, out);
         break;
     }
-    return (size_t)ALG_DIGEST_SIZE[h->alg];
+    return (size_t)ALG_DIGEST_SIZE[h.alg];
 }
 
 static pyl_value f_update(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) try {
     (void)ab;
     (void)kw;
-    HashObj *h = (HashObj *)user;
+    HashObj &h = *static_cast<HashObj *>(user);
     size_t n = 0;
     const void *p;
     // 参数个数/类型必须显式校验：缺参或 str/int 会被 bytes_data 报成 (NULL,0)，
@@ -186,9 +165,9 @@ static pyl_value f_digest(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nar
     (void)ab;
     (void)nargs;
     (void)kw;
-    HashObj tmp = *(HashObj *)user;
+    HashObj tmp = *static_cast<HashObj *>(user);
     unsigned char out[64];
-    size_t n = hash_final(&tmp, out);
+    size_t n = hash_final(tmp, out);
     return api->new_bytes(vm, out, n);
 }
 
@@ -197,10 +176,10 @@ static pyl_value f_hexdigest(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
     (void)nargs;
     (void)kw;
     static const char *hex = "0123456789abcdef";
-    HashObj tmp = *(HashObj *)user;
+    HashObj tmp = *static_cast<HashObj *>(user);
     unsigned char out[64];
     char text[129];
-    size_t n = hash_final(&tmp, out);
+    size_t n = hash_final(tmp, out);
     size_t i;
     for (i = 0; i < n; i++) {
         text[i * 2] = hex[out[i] >> 4];
@@ -217,13 +196,11 @@ static pyl_value f_copy(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
     (void)ab;
     (void)nargs;
     (void)kw;
-    HashObj *src = (HashObj *)user;
-    HashObj *dst = (HashObj *)malloc(sizeof(HashObj));
-    if (!dst) {
-        EXT_FAIL(api, vm, "_hashlib: out of memory");
-    }
-    *dst = *src;
-    return new_object_protected(api, vm, hooks_for(dst->alg), dst, h_free);
+    std::unique_ptr<HashObj> dst(new HashObj(*static_cast<HashObj *>(user))); // OOM 抛 bad_alloc
+    pyl_value box;
+    if (pylua::new_object_protected(api, vm, hooks_for(dst->alg), dst, &box))
+        throw ExtFail{}; // pending 已登记；dst 由属主析构回收
+    return box;
 } catch (const ExtFail &) {
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
@@ -231,7 +208,7 @@ static pyl_value f_copy(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs
 }
 
 static pyl_value h_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const char *name, int *err) {
-    HashObj *h = (HashObj *)self;
+    HashObj &h = *static_cast<HashObj *>(self);
     if (strcmp(name, "update") == 0)
         return api->new_function(vm, f_update, self);
     if (strcmp(name, "digest") == 0)
@@ -241,16 +218,17 @@ static pyl_value h_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const c
     if (strcmp(name, "copy") == 0)
         return api->new_function(vm, f_copy, self);
     if (strcmp(name, "name") == 0)
-        return api->new_str(vm, ALG_NAMES[h->alg], strlen(ALG_NAMES[h->alg]));
+        return api->new_str(vm, ALG_NAMES[h.alg], strlen(ALG_NAMES[h.alg]));
     if (strcmp(name, "digest_size") == 0)
-        return api->new_int(vm, ALG_DIGEST_SIZE[h->alg]);
+        return api->new_int(vm, ALG_DIGEST_SIZE[h.alg]);
     if (strcmp(name, "block_size") == 0)
-        return api->new_int(vm, ALG_BLOCK_SIZE[h->alg]);
+        return api->new_int(vm, ALG_BLOCK_SIZE[h.alg]);
     *err = 1;
     return PYL_NONE;
 }
 
-static void h_free(void *self) { free(self); }
+// GC 回收钩子：对象由 unique_ptr 建出、建盒成功即移交宿主，这里即属主析构。
+static void h_free(void *self) { delete static_cast<HashObj *>(self); }
 
 /* setattr = NULL：只读类型（宿主写即 AttributeError） */
 static const pyl_obj_hooks HOOKS[6] = {{sizeof(pyl_obj_hooks), "md5", h_getattr, NULL, h_free},
@@ -271,7 +249,7 @@ static pyl_value f_new(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs,
     const char *s = api->str_data(vm, api->arg(vm, 0), &n);
     char name[16];
     int alg;
-    HashObj *h;
+    std::unique_ptr<HashObj> h;
     if (!s || n >= sizeof(name) || (n > 0 && memchr(s, '\0', n) != NULL)) {
         EXT_FAIL(api, vm, "_hashlib: unsupported hash type");
     }
@@ -281,12 +259,12 @@ static pyl_value f_new(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs,
     if (alg < 0) {
         EXT_FAIL(api, vm, "_hashlib: unsupported hash type '%s'", name);
     }
-    h = (HashObj *)malloc(sizeof(HashObj));
-    if (!h) {
-        EXT_FAIL(api, vm, "_hashlib: out of memory");
-    }
-    hash_init(h, alg);
-    return new_object_protected(api, vm, hooks_for(alg), h, h_free);
+    h.reset(new HashObj()); // OOM 抛 bad_alloc：入口 catch 转 out of memory
+    hash_init(*h, alg);
+    pyl_value box;
+    if (pylua::new_object_protected(api, vm, hooks_for(alg), h, &box))
+        throw ExtFail{}; // pending 已登记；h 由属主析构回收
+    return box;
 } catch (const ExtFail &) {
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
@@ -342,7 +320,8 @@ static pyl_value f_pbkdf2_hmac(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
     const unsigned char *salt = (const unsigned char *)saltp;
     unsigned char kbuf[128], ipad[128], opad[128];
     unsigned char idig[64], udig[64], tdig[64], counter[4];
-    // 敏感中间量（密钥/派生密钥/IPAD/OPAD）作用域结束或异常展开时清零（M22）
+    // 敏感中间量（密钥/派生密钥/IPAD/OPAD）作用域结束或异常展开时清零（M22）。
+    // 守卫只负责清零、不拥有缓冲：栈数组由栈管理，堆缓冲另由 MallocPtr 唯一持有。
     struct WipeBuf {
         void *p;
         size_t n;
@@ -358,9 +337,9 @@ static pyl_value f_pbkdf2_hmac(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
     HashObj inner_base, outer_base;
     if (klen > (size_t)blk) {
         HashObj kh;
-        hash_init(&kh, alg);
-        hash_update(&kh, key, klen);
-        hash_final(&kh, kbuf);
+        hash_init(kh, alg);
+        hash_update(kh, key, klen);
+        hash_final(kh, kbuf);
         if (hlen < blk)
             memset(kbuf + hlen, 0, (size_t)(blk - hlen));
     } else {
@@ -376,63 +355,55 @@ static pyl_value f_pbkdf2_hmac(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
             opad[i] = (unsigned char)(kbuf[i] ^ 0x5c);
         }
     }
-    hash_init(&inner_base, alg);
-    hash_update(&inner_base, ipad, (size_t)blk);
-    hash_init(&outer_base, alg);
-    hash_update(&outer_base, opad, (size_t)blk);
+    hash_init(inner_base, alg);
+    hash_update(inner_base, ipad, (size_t)blk);
+    hash_init(outer_base, alg);
+    hash_update(outer_base, opad, (size_t)blk);
 
     if ((uint64_t)dklen > (uint64_t)SIZE_MAX) {
         EXT_FAIL(api, vm, "_hashlib.pbkdf2_hmac: dklen too large");
     }
     size_t need = (size_t)dklen;
-    unsigned char *outbuf = (unsigned char *)malloc(need);
+    MallocPtr<unsigned char> outbuf((unsigned char *)malloc(need));
     if (!outbuf)
         EXT_FAIL(api, vm, "_hashlib: out of memory");
-    WipeBuf w_out{outbuf, need};
+    unsigned char *ob = outbuf.get();
+    WipeBuf w_out{ob, need}; // 晚于 outbuf 构造：先清零、再由属主释放（所有出口，含异常展开）
     size_t produced = 0;
     uint64_t block_index = 1;
     while (produced < need) {
         HashObj ih = inner_base;
         HashObj oh = outer_base;
         if (slen)
-            hash_update(&ih, salt, slen);
+            hash_update(ih, salt, slen);
         counter[0] = (unsigned char)(block_index >> 24);
         counter[1] = (unsigned char)(block_index >> 16);
         counter[2] = (unsigned char)(block_index >> 8);
         counter[3] = (unsigned char)(block_index);
-        hash_update(&ih, counter, 4);
-        hash_final(&ih, idig);
-        hash_update(&oh, idig, (size_t)hlen);
-        hash_final(&oh, udig);
+        hash_update(ih, counter, 4);
+        hash_final(ih, idig);
+        hash_update(oh, idig, (size_t)hlen);
+        hash_final(oh, udig);
         memcpy(tdig, udig, (size_t)hlen);
         for (int64_t j = 1; j < iterations; j++) {
             int k;
             ih = inner_base;
-            hash_update(&ih, udig, (size_t)hlen);
-            hash_final(&ih, idig);
+            hash_update(ih, udig, (size_t)hlen);
+            hash_final(ih, idig);
             oh = outer_base;
-            hash_update(&oh, idig, (size_t)hlen);
-            hash_final(&oh, udig);
+            hash_update(oh, idig, (size_t)hlen);
+            hash_final(oh, udig);
             for (k = 0; k < hlen; k++)
                 tdig[k] ^= udig[k];
         }
         size_t take = need - produced;
         if (take > (size_t)hlen)
             take = (size_t)hlen;
-        memcpy(outbuf + produced, tdig, take);
+        memcpy(ob + produced, tdig, take);
         produced += take;
         block_index++;
     }
-    pyl_value res = api->new_bytes(vm, outbuf, need);
-    {
-        volatile unsigned char *vp = (volatile unsigned char *)outbuf;
-        for (size_t k = 0; k < need; k++)
-            vp[k] = 0;
-    }
-    w_out.p = outbuf = NULL;
-    w_out.n = 0;
-    free(outbuf);
-    return res;
+    return api->new_bytes(vm, ob, need); // 宿主拷贝；w_out 清零、outbuf 释放
 } catch (const ExtFail &) {
     return PYL_UNDEF;
 } catch (const std::bad_alloc &) {
