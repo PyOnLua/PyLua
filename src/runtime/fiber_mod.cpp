@@ -2276,6 +2276,30 @@ void rt_fiber_green_destroy(VM &vm) {
     }
 }
 
+// 调度器表（ready / waits / wait_queues）以裸 Coroutine* 持有可恢复的协程，却不在任何 GC 边上：
+// 只被调度器引用的 Fiber（低层 fiber._sched_add / 等待中的目标）会被回收，表内留下悬垂指针，
+// gc_mark_roots 经此钩子把表内协程显式挂根。已死亡的协程在表内是暂态的（下一轮调度/等待完成
+// 即被移除），一并挂根以保证表内指针恒可解引用。
+void rt_fiber_green_mark_roots(VM &vm) {
+    GreenRt *rt = (GreenRt *)vm.green_rt;
+    if (!rt || !vm.gc.heap)
+        return;
+    auto mark = [&vm](Coroutine *co) {
+        if (co)
+            vm.gc.heap->mark_object((GCObject *)co);
+    };
+    for (Coroutine *co : rt->ready)
+        mark(co);
+    for (auto &w : rt->waits) {
+        mark(w.waiter);
+        for (Coroutine *co : w.targets)
+            mark(co);
+    }
+    for (auto &kv : rt->wait_queues)
+        for (Coroutine *co : kv.second.waiters)
+            mark(co);
+}
+
 void rt_register_fiber(VM &vm) {
     Module *m = stdlib_new_module(vm, "fiber");
     stdlib_mod_fn(vm, m, "Fiber", nf_fiber);

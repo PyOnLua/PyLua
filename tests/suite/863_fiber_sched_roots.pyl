@@ -1,0 +1,54 @@
+# 863：仅被调度器持有的 Fiber 不得被 GC 回收（H-01）。
+# 修复前：GreenRt 的 ready/waits/wait_queues 以裸 Coroutine* 持有可恢复协程，却不是任何 GC 边——
+# 脚本侧放手后 gc.collect() 即回收，调度器表内留下悬垂指针（任务静默丢失 / UAF）。
+import fiber
+import gc
+import greenthread as gt
+
+hits = []
+
+
+def task_yield(v):
+    gt.yield_()
+    hits.append(v)
+    return v
+
+
+def task_sleep(v):
+    fiber._sched_sleep(0.001)
+    hits.append(v)
+    return v
+
+
+# 低层 API：登记后立刻丢掉脚本侧的 Fiber 句柄，再做两次全量回收。
+for i in range(20):
+    co = fiber.Fiber(task_yield if (i & 1) == 0 else task_sleep, i)
+    fiber._sched_add(co, 50)
+    co = None
+    gc.collect()
+    gc.collect()
+fiber._sched_run()
+print("sched-run", len(hits), sorted(hits) == list(range(20)))
+
+
+# 等待中的线程 + 制造年轻代搬迁/全量回收的扰动线程：等待表/等待队列里的协程同样保持存活。
+def sleeper(tag):
+    gt.sleep(0.005)
+    return tag
+
+
+def churn():
+    for i in range(6):
+        pad = [[i, i + 1, i + 2] for i in range(20000)]
+        del pad
+        gc.collect()
+        gt.yield_()
+
+
+base = gt.stats()["completed"]
+c = gt.spawn(churn)
+for i in range(10):
+    gt.spawn(sleeper, i)
+gt.run()
+st = gt.stats()
+print("waiting", c.done, c.error, st["completed"] - base, st["failed"], st["total"])

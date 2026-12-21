@@ -20,6 +20,7 @@
 
 namespace pyl {
 
+void rt_fiber_green_mark_roots(VM &vm); // fiber_mod.cpp：GreenThread 调度器表（裸协程指针）挂根
 void re_free_prog(void *prog); // regex.cpp：释放编译产物（gc_free_regex 回收钩子）
 
 // 注册表分派失败：法证版退役，保留最小 abort（Phase 5 再补最小校验）。
@@ -795,6 +796,8 @@ static void gc_mark_roots(VM &vm, bool minor) {
         for (Coroutine *p = vm.co->prev; p && p != &vm.main_co; p = p->prev)
             mark_obj_gray(vm, (GCObject *)p);
     }
+    // GreenThread 调度器表（ready/waits/wait_queues）里的协程同样不是任何 GC 边：显式挂根。
+    rt_fiber_green_mark_roots(vm);
     gc_mark_obj(vm, &vm.builtins);
     for (uint32_t i = 0; i < vm.compile_roots_n; i++) // 编译期常量挂根（NK_Bytes 窗口）
         gc_mark_value(vm, &vm.compile_roots[i]);
