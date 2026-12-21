@@ -2281,8 +2281,14 @@ void gc_check(VM &vm) {
     }
     mm::Heap &h = *g.heap;
 
-    if (g.oom_pending || g.stress) {
+    if (g.oom_pending || g.stress == 1) {
         gc_full(vm);
+        return;
+    }
+    if (g.stress == 2 && !h.major_active()) {
+        // PYLUA_GC_STRESS_MINOR：仅 minor 压力档——每个安全点做一次年轻代回收（搬迁），不触发
+        // major。PYLUA_GC_STRESS=1 走的是 gc_full（major），测不到"挂起 Fiber × 年轻代搬迁"的组合。
+        gc_minor(vm);
         return;
     }
 

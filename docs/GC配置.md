@@ -203,4 +203,4 @@ eng.set_gc_major_policy(150, 8, 2 * 1024 * 1024);
 - 区段大小在 Immix 空间创建时固定，之后不再变化；小堆建议 64–256 KiB，大堆再放大以摊薄分配器调用。
 - `PYLUA_IMMIX_CHUNK=0` 或未设置 = 4 MiB；非法/超范围值被夹紧而非报错。
 - 该开关不改变对象布局与 ABI，只影响 Immix 扩块粒度。
-- 调试开关：`PYLUA_GC_STRESS=1`（每个安全点完整回收）、`PYLUA_GC_VERIFY_BARRIERS=1`（每次 minor 收尾全老扫描校验写屏障：含年轻子对象的老对象必须置 `OBJ_REMEMBERED` 且在记忆集中，违例打印 `FATAL: GC barrier violation` 并 `abort`；仅调试用，开销为 O(老年代)）、`PYLUA_GC_MOVE_CHECK=1`（APICHECK 陈旧指针检查）、`PYLUA_NO_POOL=1`（关闭 payload 池与年轻代）、`PYLUA_ALLOC_FAIL_HARD/NTH`（分配故障注入，同样关闭年轻代）。
+- 调试开关：`PYLUA_GC_STRESS=1`（每个安全点完整回收，走 major）、`PYLUA_GC_STRESS_MINOR=1`（每个安全点仅做一次年轻代回收/搬迁，不触发 major；用于覆盖"挂起 Fiber/协程 × 年轻代搬迁"的组合，两者同时设置时前者优先）、`PYLUA_GC_VERIFY_BARRIERS=1`（每次 minor 收尾全老扫描校验写屏障：含年轻子对象的老对象必须置 `OBJ_REMEMBERED` 且在记忆集中，违例打印 `FATAL: GC barrier violation` 并 `abort`；仅调试用，开销为 O(老年代)）、`PYLUA_GC_MOVE_CHECK=1`（APICHECK 陈旧指针检查）、`PYLUA_NO_POOL=1`（关闭 payload 池与年轻代）、`PYLUA_ALLOC_FAIL_HARD/NTH`（分配故障注入，同样关闭年轻代）。

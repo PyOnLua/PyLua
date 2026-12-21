@@ -412,6 +412,11 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     }
     const char *stress = getenv("PYLUA_GC_STRESS");
     vm->gc.stress = (stress && stress[0] == '1') ? 1 : 0;
+    // PYLUA_GC_STRESS_MINOR=1：仅 minor 压力档（stress=2，每个安全点一次年轻代回收/搬迁，不触发
+    // major）；与 PYLUA_GC_STRESS=1 同时设置时后者优先。
+    const char *stress_minor = getenv("PYLUA_GC_STRESS_MINOR");
+    if (!vm->gc.stress && stress_minor && stress_minor[0] == '1')
+        vm->gc.stress = 2;
     const char *move_check = getenv("PYLUA_GC_MOVE_CHECK");
     const char *force_move = getenv("PYLUA_GC_FORCE_MOVE");
     vm->gc.move_check = ((move_check && move_check[0] == '1') || (force_move && force_move[0] == '1')) ? 1 : 0;

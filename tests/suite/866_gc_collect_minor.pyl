@@ -1,0 +1,59 @@
+# 866：gc.collect_minor()——仅年轻代回收（搬迁），不做 major。
+# 此前 PYLUA_GC_STRESS=1 走 gc_full（major），测不到"挂起 Fiber × 年轻代搬迁"的组合。
+import gc
+import fiber
+import greenthread as gt
+
+# 精确计数要求期间没有自动回收（压力档下每个安全点都会做 minor）：先关压力档；
+# 后面的 Fiber 部分显式调用 collect_minor，不依赖压力模式。
+gc.stress_off()
+pad = [[i, i + 1] for i in range(30000)]
+del pad
+s0 = gc.stats()
+gc.collect_minor()
+s1 = gc.stats()
+print("minor-only", s1["minor_count"] == s0["minor_count"] + 1, s1["major_count"] == s0["major_count"])
+
+
+def body():
+    a = [i for i in range(100)]
+    b = {"k": [1, 2, 3]}
+    s = "x" + str(5)
+    fiber.yield_(len(a))
+    return (a[57], b["k"][2], s, len(a))
+
+
+f = fiber.Fiber(body)
+print("fiber-yield", f.resume())
+# 挂起期间反复做年轻代回收：恢复后挂起前捕获的幼年对象必须完好。
+for i in range(6):
+    pad = [[[i, i + 1, i + 2] for i in range(15000)] for i in range(3)]
+    del pad
+    gc.collect_minor()
+print("fiber-resume", f.resume())
+
+
+def waiter(fut, tag):
+    keep = [tag] * 64
+    fut.wait(5.0)
+    gt.yield_()
+    return (keep[0], len(keep))
+
+
+def churn(fut):
+    for i in range(4):
+        pad = [[i, i + 1, i + 2] for i in range(20000)]
+        del pad
+        gc.collect_minor()
+        gt.yield_()
+    fut.set_result(None)
+    return 4
+
+
+fut = gt.Future()
+ws = []
+for i in range(8):
+    ws.append(gt.spawn(waiter, fut, "w%d" % i))
+c = gt.spawn(churn, fut)
+gt.run()
+print("green-wait", [t.result for t in ws] == [("w%d" % i, 64) for i in range(8)], c.result)

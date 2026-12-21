@@ -404,6 +404,13 @@ static Value gc_collect(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     gc_full(vm);
     return VAL_NONE;
 }
+// 仅年轻代回收（搬迁），不做 major：gc_full 走 major，覆盖不到"挂起 Fiber × 年轻代搬迁"的组合。
+static Value gc_collect_minor(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)args_base;
+    (void)nargs;
+    gc_minor(vm);
+    return VAL_NONE;
+}
 static const char *gc_resize_status_str(uint8_t s) {
     switch (s) {
     case GCRS_IDLE:
@@ -589,6 +596,13 @@ static Value gc_stress_off(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     (void)args_base;
     (void)nargs;
     vm.gc.stress = 0;
+    return VAL_NONE;
+}
+// 仅 minor 压力档（stress=2）：每个安全点一次年轻代回收，不触发 major。
+static Value gc_stress_minor_on(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)args_base;
+    (void)nargs;
+    vm.gc.stress = 2;
     return VAL_NONE;
 }
 // 关键区禁 GC：CPython gc.disable/enable/isenabled 同名同口径——禁用期不自动回收，显式 gc.collect 仍执行
@@ -1109,8 +1123,10 @@ void rt_register_stdlib(VM &vm) {
 
     Module *gcm = stdlib_new_module(vm, "gc");
     stdlib_mod_fn(vm, gcm, "collect", gc_collect);
+    stdlib_mod_fn(vm, gcm, "collect_minor", gc_collect_minor);
     stdlib_mod_fn(vm, gcm, "stats", gc_stats);
     stdlib_mod_fn(vm, gcm, "stress_on", gc_stress_on);
+    stdlib_mod_fn(vm, gcm, "stress_minor_on", gc_stress_minor_on);
     stdlib_mod_fn(vm, gcm, "stress_off", gc_stress_off);
     stdlib_mod_fn(vm, gcm, "set_threshold", gc_set_threshold);
     stdlib_mod_fn(vm, gcm, "get_threshold", gc_get_threshold);
