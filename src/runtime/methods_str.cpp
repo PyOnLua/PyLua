@@ -1133,6 +1133,7 @@ static int64_t str_find_impl(VM& vm, Str* s, Str* sub, int64_t st, int64_t en, u
                                   (int64_t)sub->len, INT64_MAX,
                                   rev ? strfind::FAST_RSEARCH : strfind::FAST_SEARCH);
   if (r < 0) return -1;
+  if (s->h.marked & GC_ASCII) return st + r; // 纯 ASCII：码点下标==字节偏移，免窗口前缀重扫（命中越靠后越贵）
   if (s->h.marked & GC_STR_SIDE) {
     if (const uint32_t* offs = pyl_str_pos_offsets(vm, s)) {
       uint32_t cplen = pyl_str_cplen_vm(vm, s);

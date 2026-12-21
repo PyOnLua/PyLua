@@ -8,6 +8,16 @@
 namespace pyl {
 namespace strfind {
 
+// GCC 会把跳转循环里的条件赋值改写成 cmov（RTL if-conversion），而 cmov 的新下标必须等
+// "取字节 → 变量移位 → 与"这条链算完，循环被串行化：262 KB 未命中搜索实测 102 µs，保留分支 24 µs
+// （CPython 的 MSVC 构建即后者）。带跳转的扫描循环按函数关闭该转换；__builtin_expect 与
+// -fno-tree-loop-if-convert 均无效（2026-12-21 实验）。
+#if defined(__GNUC__) && !defined(__clang__)
+#define STRFIND_KEEP_BRANCH __attribute__((optimize("no-if-conversion")))
+#else
+#define STRFIND_KEEP_BRANCH
+#endif
+
 // 模式常量（CPython FAST_* 同值）
 inline constexpr int FAST_COUNT = 0;
 inline constexpr int FAST_SEARCH = 1;
@@ -165,7 +175,7 @@ inline void preprocess(const char *needle, int64_t len_needle, prework *p) {
 }
 
 // two_way（CPython _two_way）：主匹配机。
-inline int64_t two_way(const char *haystack, int64_t len_haystack, prework *p) {
+STRFIND_KEEP_BRANCH inline int64_t two_way(const char *haystack, int64_t len_haystack, prework *p) {
     const int64_t len_needle = p->len_needle;
     const int64_t cut = p->cut;
     int64_t period = p->period;
@@ -289,7 +299,7 @@ inline int64_t two_way_count(const char *haystack, int64_t len_haystack, const c
 
 // ---- BMH/布隆主循环（CPython default_find / adaptive_find / default_rfind） ----
 
-inline int64_t default_find(const char *s, int64_t n, const char *p, int64_t m, int64_t maxcount, int mode) {
+STRFIND_KEEP_BRANCH inline int64_t default_find(const char *s, int64_t n, const char *p, int64_t m, int64_t maxcount, int mode) {
     const int64_t w = n - m;
     int64_t mlast = m - 1, count = 0;
     int64_t gap = mlast;
@@ -336,7 +346,7 @@ inline int64_t default_find(const char *s, int64_t n, const char *p, int64_t m, 
     return mode == FAST_COUNT ? count : -1;
 }
 
-inline int64_t adaptive_find(const char *s, int64_t n, const char *p, int64_t m, int64_t maxcount, int mode) {
+STRFIND_KEEP_BRANCH inline int64_t adaptive_find(const char *s, int64_t n, const char *p, int64_t m, int64_t maxcount, int mode) {
     const int64_t w = n - m;
     int64_t mlast = m - 1, count = 0;
     int64_t gap = mlast;
@@ -392,7 +402,7 @@ inline int64_t adaptive_find(const char *s, int64_t n, const char *p, int64_t m,
     return mode == FAST_COUNT ? count : -1;
 }
 
-inline int64_t default_rfind(const char *s, int64_t n, const char *p, int64_t m, int64_t maxcount, int mode) {
+STRFIND_KEEP_BRANCH inline int64_t default_rfind(const char *s, int64_t n, const char *p, int64_t m, int64_t maxcount, int mode) {
     (void)maxcount;
     (void)mode;
     // 反向压缩 Boyer-Moore delta1 表：以首字符对齐（针首=窗口首），布隆查前一字符

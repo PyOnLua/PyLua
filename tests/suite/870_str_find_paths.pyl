@@ -1,0 +1,180 @@
+# 870_str_find_paths —— find / rfind / count / in 跨 fastsearch 各分派分支与参考实现一致
+# 2026-12-21：strfind 的扫描循环按函数关闭 GCC 的 if-conversion（cmov 把循环串行化，慢 4.3 倍）；
+# 这里保证行为不变：各分支（default / two_way / adaptive / rfind、单字节、空针、窗口参数）都对拍朴素参考。
+# 规模约束（项目要求）：单个用例 10 秒内跑完，GC 压力档（每次回边回收）也一样。参考实现对拍只用很小的串；
+# 要跨分派阈值（n >= 2500 且 m >= 100 才离开 default）的大串用闭式断言，不做逐位置扫描。
+def clamp_len(v, n):
+    if v < 0:
+        v += n
+    return max(0, min(n, v))
+
+
+def adj(a, b, n):
+    # CPython：起点在负数修正后若仍越过串尾，直接判未命中（'abc'.find('', 5) == -1），不钳位到末尾
+    if a < 0:
+        a += n
+    if b < 0:
+        b += n
+    return a, b
+
+
+def window(hl, a, b):
+    n = len(hl)
+    a, b = adj(a, n if b is None else b, n)
+    if a > n:
+        return 1, 0  # 空窗口（a > b）
+    a, b = clamp_len(a, n), clamp_len(b, n)
+    return a, b
+
+
+def hit(hl, nl, i):
+    m = len(nl)
+    return hl[i] == nl[0] and hl[i + m - 1] == nl[-1] and hl[i:i + m] == nl
+
+
+def ref_find(hl, nl, a=0, b=None):
+    a, b = window(hl, a, b)
+    if b < a:
+        return -1
+    if not nl:
+        return a
+    m = len(nl)
+    i = a
+    while i + m <= b:
+        if hit(hl, nl, i):
+            return i
+        i += 1
+    return -1
+
+
+def ref_rfind(hl, nl, a=0, b=None):
+    a, b = window(hl, a, b)
+    if b < a:
+        return -1
+    if not nl:
+        return b
+    i = b - len(nl)
+    while i >= a:
+        if hit(hl, nl, i):
+            return i
+        i -= 1
+    return -1
+
+
+def ref_count(hl, nl, a=0, b=None):
+    a, b = window(hl, a, b)
+    if b < a:
+        return 0
+    if not nl:
+        return b - a + 1
+    m, cnt, i = len(nl), 0, a
+    while i + m <= b:
+        if hit(hl, nl, i):
+            cnt += 1
+            i += m
+        else:
+            i += 1
+    return cnt
+
+
+def call3(h, nd, a, b):
+    # PyOnLua 的 find/rfind/count 不接受 end=None（既有行为），省略实参调用
+    if b is None:
+        return (h.find(nd, a), h.rfind(nd, a), h.count(nd, a))
+    return (h.find(nd, a, b), h.rfind(nd, a, b), h.count(nd, a, b))
+
+
+def check(h, needles, windows):
+    hl = list(h)
+    for nd in needles:
+        nl = list(nd)
+        exp = (ref_find(hl, nl), ref_rfind(hl, nl), ref_count(hl, nl))
+        got = (h.find(nd), h.rfind(nd), h.count(nd))
+        assert got == exp, ("plain", len(h), len(nd), got, exp)
+        assert (nd in h) == (exp[0] != -1), ("in", len(h), len(nd))
+        for a, b in windows:
+            e = (ref_find(hl, nl, a, b), ref_rfind(hl, nl, a, b), ref_count(hl, nl, a, b))
+            g = call3(h, nd, a, b)
+            assert g == e, ("win", len(h), len(nd), a, b, g, e)
+        if exp[0] >= 0:
+            assert h.index(nd) == exp[0] and h.rindex(nd) == exp[1], ("index", len(nd))
+        else:
+            for f in (h.index, h.rindex):
+                try:
+                    f(nd)
+                    raise AssertionError("expected ValueError")
+                except ValueError:
+                    pass
+
+
+def with_side(s):
+    """非 ASCII 串（>= 64 字节）先启用码点位置侧表（原地置位，返回同一串）；CPython 无此扩展，原样返回。"""
+    f = getattr(s, "_enable_side_table", None)
+    if f is not None:
+        assert f() is True, len(s.encode("utf-8"))
+    return s
+
+
+sent = "The quick brown fox jumps over the lazy dog. "
+
+
+def prand(n):
+    """伪随机小写字母串：长针在它上面首字符即失配，参考实现保持线性。"""
+    return "".join(chr(97 + (i * 37 + i * i * 11) % 26) for i in range(n))
+
+
+# default_find / default_rfind（n < 2500）
+check(sent * 2, ["", "a", "z", "zzzz", "lazy", "dog. The", "xy", sent + "T"], [(5, 100), (40, 41), (-10, None)])
+rnd = prand(100)
+check(rnd, ["", "a", "ab", "zzz", "aaaa", "abab", "aaaaa" * 4, rnd[10:110]], [(7, None)])
+# 周期 / 自重叠针
+check("a" * 50, ["", "a", "aa", "aaa", "aaaaa" * 4, "b"], [(0, None), (1, None), (10, 20)])
+check("ab" * 30, ["", "a", "b", "ab", "ba", "aba", "ab" * 5], [(0, None), (3, 31)])
+
+# 非 ASCII 串：字节级搜索、结果按码点计。同一内容分别在不带 / 预先启用侧表的对象上对拍
+# （侧表下限 64 字节："中文测试abc" 是 15 字节，乘 5 才够）
+hu = "中文测试abc" * 5
+hu_needles = ["", "中", "a", "测", "测试", "试a", "abc中", "中文测试abc", "abcabc", "\U0001F600"]
+hu_wins = [(0, None), (5, 6), (-7, None), (10, 25)]
+check(hu, hu_needles, hu_wins)
+check(with_side((hu + "x")[:-1]), hu_needles, hu_wins)
+hmix = ("xé中y" * 6) + ("ab" * 20) + ("é中" * 6)
+check(hmix, ["", "x", "é", "中", "ab", "yy"], [(0, None), (1, 9)])
+check(with_side((hmix + "x")[:-1]), ["xé中", "中y", "abab", "é中x", "ab" * 10], [(0, None), (1, 9)])
+
+# 分派阈值之外的大串：闭式断言（不走参考实现）。fastsearch：n >= 2500 且 m >= 100 时 m*3 < n → two_way，
+# 否则 adaptive（部分命中累计超限会中途切 two_way）；rfind 恒走 default_rfind
+h2 = "ab" * 2500          # 偶数下标是 a
+n2 = "ab" * 50            # 100 字符：two_way
+assert (h2.find(n2), h2.rfind(n2), h2.count(n2)) == (0, 4900, 50)
+assert (h2.find(n2, 1), h2.rfind(n2, 0, 4950), h2.count(n2, 7, 2000)) == (2, 4850, 19)
+n2m = "ab" * 50 + "ba"    # two_way 未命中
+assert (h2.find(n2m), h2.rfind(n2m), h2.count(n2m)) == (-1, -1, 0)
+na = "ab" * 900           # 1800 字符：adaptive
+assert (h2.find(na), h2.rfind(na), h2.count(na)) == (0, 3200, 2)
+assert (h2.find(na, 1), h2.rfind(na, 0, 3000), h2.count(na, 1, 4000)) == (2, 1200, 2)
+nam = "ab" * 900 + "bb"   # 每个偶数位都比到第 1800 字符才失配：adaptive 部分命中超限 → 中途切 two_way
+assert (h2.find(nam), h2.rfind(nam), h2.count(nam)) == (-1, -1, 0)
+# 非周期针：two_way 的非周期分支
+cat = sent * 3 + "cat"                 # 138 字符
+h3 = "z" * 1500 + cat + "q" * 1500
+assert (h3.find(cat), h3.rfind(cat), h3.count(cat)) == (1500, 1500, 1)
+c10 = sent[10:] + sent * 2 + "cat"     # 128 字符：从 1510 起
+assert (h3.find(c10), h3.rfind(c10), h3.count(c10)) == (1510, 1510, 1)
+for miss in (sent * 3 + "dog", sent * 3 + "catx", "q" + sent * 3):   # 138 / 139 / 138
+    assert (h3.find(miss), h3.rfind(miss), h3.count(miss)) == (-1, -1, 0), len(miss)
+
+# 命中在串尾：字节偏移→码点下标（纯 ASCII 串下标==字节偏移；非 ASCII 串无侧表逐码点计数、有侧表查表）
+tails = (("ab" * 500 + "zzzz", 1000, "zzzz", False), ("ab" * 500 + "zzzzzz", 1000, "zzzzzz", False),
+         ("ab" * 500 + "zzzzzzz", 1000, "zzzzzzz", False), ("é中" * 300 + "zzzz", 600, "zzzz", True),
+         ("xé中y" * 200 + "zzzz", 800, "zzzz", True))
+for tail, cp, nd, uni in tails:
+    for s in ((tail, with_side((tail + "x")[:-1])) if uni else (tail,)):
+        nb = len(nd)
+        assert s.find(nd) == cp and s.rfind(nd) == cp and s.count(nd) == 1, ("tail", nb, len(s))
+        assert s.find(nd, 7) == cp and s.index(nd, cp - 10) == cp and s.rfind(nd, 7) == cp, ("tail st", nb)
+        assert s.rindex(nd, 7) == cp and s.count(nd, 7) == 1, ("tail st2", nb)
+        assert s.find(nd, 7, cp + nb - 1) == -1 and s.rfind(nd, 0, cp + nb - 1) == -1, ("tail end", nb)
+        assert s.count(nd, 0, cp + nb - 1) == 0 and s.find(nd, cp + 1) == -1, ("tail end2", nb)
+        assert s[s.find(nd):] == nd and s[cp:cp + nb] == nd, ("tail slice", nb)
+print("870 ok")
