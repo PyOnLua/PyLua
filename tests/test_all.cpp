@@ -481,7 +481,16 @@ static void test_thread_shared() {
       "    b.write(pos, payload)\n"
       "    return len(payload)\n"
       "def read_buf(bid, pos, n):\n"
-      "    return thread_shared.attach(bid).read(pos, n)\n",
+      "    return thread_shared.attach(bid).read(pos, n)\n"
+      "def queue_wait_sig(qid, bid):\n"
+      "    q = thread_shared.attach(qid)\n"
+      "    b = thread_shared.attach(bid)\n"
+      "    b.store_i64(0, 1)\n"
+      "    try:\n"
+      "        q.recv(30.0)\n"
+      "        return 0\n"
+      "    except RuntimeError:\n"
+      "        return 1\n",
       f);
   fclose(f);
   VM* vm = vm_create();
@@ -551,6 +560,11 @@ static void test_thread_shared() {
       "assert threads.join(t) == 6 and bytes(sb.view(4, 6)) == b'worker'\n"
       "t2 = threads.spawn('_tssh_mod.read_buf', args=(ts.id(sb), 4, 6))\n"
       "assert threads.join(t2) == b'worker'\n"
+      "qsig = ts.buffer(8)\n"
+      "qw = ts.queue(1, 8)\n"
+      "threads.spawn('_tssh_mod.queue_wait_sig', args=(ts.id(qw), ts.id(qsig)))\n"
+      "while qsig.load_i64(0) == 0:\n"
+      "    pass\n"
       "print('tssh-ok')\n";
   int rc = pyl_run_source(*vm, src, (uint32_t)strlen(src), "<tssh-test>");
   CHECK(rc == 0);

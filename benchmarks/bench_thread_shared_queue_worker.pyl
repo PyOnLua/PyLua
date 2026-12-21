@@ -1,0 +1,18 @@
+# bench_thread_shared_queue_worker — Queue 1P1C 交接基准子线程函数
+import thread_shared
+
+
+def producer(qid, n, slot_size):
+    q = thread_shared.attach(qid)
+    payload = b'x' * slot_size
+    for i in range(n):
+        q.put(payload)
+    return n
+
+
+def consumer(qid, n):
+    q = thread_shared.attach(qid)
+    total = 0
+    for i in range(n):
+        total += len(q.recv())
+    return total

@@ -1,0 +1,96 @@
+# thread_shared.Queue 等待/唤醒回归：commit 唤醒消费者、release 唤醒生产者、
+# tombstone 跳过归还槽位并唤醒、多等待者、timeout=0
+import time
+import threads
+import thread_shared as ts
+
+# 1. 空队列阻塞 recv 被 commit 唤醒
+q = ts.queue(4, 8)
+s1 = ts.buffer(8)
+c1 = threads.spawn('thread_shared_worker.recv_one_sig', args=(ts.id(q), ts.id(s1)))
+while s1.load_i64(0) == 0:
+    pass
+time.sleep(0.05)
+q.put(b'wake')
+print('wake-commit', threads.join(c1))
+
+# 2. 满队列阻塞 put 被 release 唤醒（cap=1，先持有槽位）
+q1 = ts.queue(1, 8)
+q1.put(b'a')
+mv1, tok1 = q1.acquire()
+s2 = ts.buffer(8)
+p2 = threads.spawn('thread_shared_worker.put_one_sig', args=(ts.id(q1), 66, ts.id(s2)))
+while s2.load_i64(0) == 0:
+    pass
+time.sleep(0.05)
+q1.release(tok1)
+print('wake-release', threads.join(p2), q1.recv())
+
+# 3. tombstone 占满 cap=1：消费者跳过 tombstone 归还槽位唤醒阻塞生产者，
+#    生产者 commit 再唤醒等待中的消费者
+q2 = ts.queue(1, 8)
+mv2, tok2 = q2.reserve()
+q2.abort(tok2)
+s3 = ts.buffer(8)
+p3 = threads.spawn('thread_shared_worker.put_one_sig', args=(ts.id(q2), 67, ts.id(s3)))
+while s3.load_i64(0) == 0:
+    pass
+time.sleep(0.05)
+print('wake-tombstone', q2.recv(timeout=5.0), threads.join(p3))
+
+# 4. 多消费者等待空队列：commit 唤醒全部，每条恰好被一个消费者取得
+q3 = ts.queue(4, 8)
+cs = []
+sigs = []
+for i in range(4):
+    sb = ts.buffer(8)
+    sigs.append(sb)
+    cs.append(threads.spawn('thread_shared_worker.recv_one_sig', args=(ts.id(q3), ts.id(sb))))
+for sb in sigs:
+    while sb.load_i64(0) == 0:
+        pass
+time.sleep(0.05)
+for i in range(4):
+    q3.put(bytes((65 + i,)))
+vals = []
+for t in cs:
+    vals.append(threads.join(t))
+vals.sort()
+joined = b''
+for v in vals:
+    joined = joined + v
+print('multi-consumer', joined)
+
+# 5. 多生产者等待满队列（cap=1）：release 逐条唤醒，不丢消息
+q4 = ts.queue(1, 8)
+ps = []
+sigs = []
+for i in range(4):
+    sb = ts.buffer(8)
+    sigs.append(sb)
+    ps.append(threads.spawn('thread_shared_worker.put_one_sig', args=(ts.id(q4), i + 1, ts.id(sb))))
+for sb in sigs:
+    while sb.load_i64(0) == 0:
+        pass
+time.sleep(0.05)
+total = 0
+for i in range(4):
+    total = total + q4.recv(timeout=5.0)[0]
+for t in ps:
+    threads.join(t)
+print('multi-producer', total)
+
+# 6. timeout=0 仍为立即尝试后抛 TimeoutError（空取/满放）
+q5 = ts.queue(1, 8)
+try:
+    q5.recv(timeout=0)
+    print('recv-timeout0: none')
+except TimeoutError:
+    print('recv-timeout0 TimeoutError')
+q5.put(b'x')
+try:
+    q5.put(b'y', timeout=0)
+    print('put-timeout0: none')
+except TimeoutError:
+    print('put-timeout0 TimeoutError')
+print('queue-wake-done')

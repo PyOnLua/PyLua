@@ -18,6 +18,21 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0602)
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+#endif
 
 namespace pyl {
 
@@ -49,6 +64,83 @@ static std::atomic<bool> g_shutdown{false};
 static std::atomic<uint64_t> g_next_owner_token{1};
 
 static inline uint64_t align_up64(uint64_t v, uint64_t a) { return (v + (a - 1)) & ~(a - 1); }
+
+// ---------------- Queue 事件等待后端（同进程；代际字变化/显式唤醒） ----------------
+// 注意：Windows 的 WaitOnAddress 仅保证同进程内有效；本模块也只做同进程多 VM 线程共享。
+static inline void ts_cpu_pause() {
+#if defined(_WIN32)
+    YieldProcessor();
+#elif defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
+
+#ifdef _WIN32
+typedef BOOL(WINAPI *TsWaitOnAddressFn)(volatile VOID *, PVOID, SIZE_T, DWORD);
+typedef VOID(WINAPI *TsWakeByAddressAllFn)(PVOID);
+struct TsWinSyncApi {
+    TsWaitOnAddressFn wait_on_address = nullptr;
+    TsWakeByAddressAllFn wake_all = nullptr;
+};
+static const TsWinSyncApi &ts_win_sync_api() {
+    static const TsWinSyncApi api = [] {
+        TsWinSyncApi a;
+        // MinGW 的 WaitOnAddress 在 api-ms-win-core-synch-l1-2-0 / kernelbase，无默认导入库；
+        // 运行期解析（Win8+），旧系统缺失时退化为分片 sleep 轮询。
+        HMODULE h = GetModuleHandleW(L"kernelbase.dll");
+        if (!h)
+            h = LoadLibraryW(L"api-ms-win-core-synch-l1-2-0.dll");
+        if (h) {
+            a.wait_on_address = (TsWaitOnAddressFn)(void *)GetProcAddress(h, "WaitOnAddress");
+            a.wake_all = (TsWakeByAddressAllFn)(void *)GetProcAddress(h, "WakeByAddressAll");
+        }
+        return a;
+    }();
+    return api;
+}
+#endif
+
+// 等待 *addr 偏离 expected（或超时/被显式唤醒）；返回后调用方必须重新检查队列状态。
+// timeout_ms 总是有限值（等待循环按 <=25ms 分片，用于响应 shutdown/GC poll）。
+static int ts_os_wait_u32(uint32_t *addr, uint32_t expected, uint32_t timeout_ms) {
+#if defined(_WIN32)
+    const TsWinSyncApi &api = ts_win_sync_api();
+    if (api.wait_on_address) {
+        if (api.wait_on_address((volatile VOID *)addr, &expected, sizeof(expected), timeout_ms))
+            return 0;
+        return -1;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+    return -1;
+#elif defined(__linux__)
+    struct timespec ts;
+    ts.tv_sec = (time_t)(timeout_ms / 1000u);
+    ts.tv_nsec = (long)(timeout_ms % 1000u) * 1000000L;
+    long rc = syscall(SYS_futex, (int *)addr, FUTEX_WAIT_PRIVATE, (int)expected, &ts, nullptr, 0);
+    return rc == 0 ? 0 : -1;
+#else
+    std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+    (void)addr;
+    (void)expected;
+    return -1;
+#endif
+}
+
+static void ts_os_wake_u32_all(uint32_t *addr) {
+#if defined(_WIN32)
+    const TsWinSyncApi &api = ts_win_sync_api();
+    if (api.wake_all)
+        api.wake_all((PVOID)addr);
+#elif defined(__linux__)
+    syscall(SYS_futex, (int *)addr, FUTEX_WAKE_PRIVATE, 0x7fffffff, nullptr, nullptr, 0);
+#else
+    (void)addr;
+#endif
+}
 
 // ---------------- region 分配 / 注册 / 释放 ----------------
 static void ts_free_region(ThreadSharedRegion *r) {
@@ -317,6 +409,31 @@ static inline uint8_t *ts_q_slot(SharedObj *s, ThreadSharedRegion *r, uint64_t p
     return s->data + TS_QUEUE_CTRL_BYTES + idx * r->stride;
 }
 static inline uint8_t *ts_q_slot_data(uint8_t *slot) { return slot + TS_QUEUE_SLOT_HDR; }
+static inline uint32_t *ts_q_push_seq_ptr(SharedObj *s) { return (uint32_t *)(s->data + TS_QUEUE_PUSH_SEQ_OFF); }
+static inline uint32_t *ts_q_pop_seq_ptr(SharedObj *s) { return (uint32_t *)(s->data + TS_QUEUE_POP_SEQ_OFF); }
+static inline uint32_t *ts_q_waiters_c_ptr(SharedObj *s) { return (uint32_t *)(s->data + TS_QUEUE_WAITERS_C_OFF); }
+static inline uint32_t *ts_q_waiters_p_ptr(SharedObj *s) { return (uint32_t *)(s->data + TS_QUEUE_WAITERS_P_OFF); }
+
+// 发布槽（含 abort tombstone）后唤醒等待“非空”的消费者。
+// seq_cst 保证与等待者的“登记 waiter → 取代际快照 → 重检队列”形成总序，避免漏唤醒。
+static void ts_q_notify_consumers(SharedObj *s) {
+    uint32_t *seqp = ts_q_push_seq_ptr(s);
+    std::atomic_ref<uint32_t> seq(*seqp);
+    seq.fetch_add(1, std::memory_order_seq_cst);
+    std::atomic_ref<uint32_t> waiters(*ts_q_waiters_c_ptr(s));
+    if (waiters.load(std::memory_order_seq_cst) != 0)
+        ts_os_wake_u32_all(seqp);
+}
+
+// 槽归还（release 或消费者跳过 tombstone）后唤醒等待空位的生产者。
+static void ts_q_notify_producers(SharedObj *s) {
+    uint32_t *seqp = ts_q_pop_seq_ptr(s);
+    std::atomic_ref<uint32_t> seq(*seqp);
+    seq.fetch_add(1, std::memory_order_seq_cst);
+    std::atomic_ref<uint32_t> waiters(*ts_q_waiters_p_ptr(s));
+    if (waiters.load(std::memory_order_seq_cst) != 0)
+        ts_os_wake_u32_all(seqp);
+}
 
 // 0=reserved（pos 已推进 enq）；1=full
 static int ts_q_reserve_try(SharedObj *s, ThreadSharedRegion *r, uint64_t *out_pos) {
@@ -355,7 +472,8 @@ static int ts_q_acquire_try(SharedObj *s, ThreadSharedRegion *r, uint64_t *out_p
                 if (fl & TS_SLOT_FLAG_ABORTED) {
                     std::atomic_ref<uint64_t> seq_ab(*reinterpret_cast<uint64_t *>(slot));
                     uint64_t exp = ts_seq_ready(pos);
-                    seq_ab.compare_exchange_strong(exp, ts_seq_free(pos + r->cap), std::memory_order_acq_rel);
+                    if (seq_ab.compare_exchange_strong(exp, ts_seq_free(pos + r->cap), std::memory_order_acq_rel))
+                        ts_q_notify_producers(s); // 跳过 tombstone 也归还了一个槽位
                     pos = pos + 1;
                     continue;
                 }
@@ -390,6 +508,7 @@ static bool ts_q_commit_pos(SharedObj *s, ThreadSharedRegion *r, uint64_t pos, u
     *reinterpret_cast<uint32_t *>(slot + 8) = aborted ? 0u : len;
     *reinterpret_cast<uint32_t *>(slot + 12) = aborted ? TS_SLOT_FLAG_ABORTED : 0u;
     seq.store(ts_seq_ready(pos), std::memory_order_release);
+    ts_q_notify_consumers(s); // 含 abort tombstone：消费者需醒来跳过并归还槽位
     return true;
 }
 
@@ -402,8 +521,11 @@ static bool ts_q_release_pos(SharedObj *s, ThreadSharedRegion *r, uint64_t pos) 
         return false; // 尚未被 acquire 认领
     // CAS READY -> FREE：重复/并发 release 同 token 只有一个能释放，避免第二次把已复用槽的新 seq 覆盖。
     uint64_t exp = ts_seq_ready(pos);
-    return seq.compare_exchange_strong(exp, ts_seq_free(pos + r->cap), std::memory_order_acq_rel,
-                                       std::memory_order_acquire);
+    bool ok = seq.compare_exchange_strong(exp, ts_seq_free(pos + r->cap), std::memory_order_acq_rel,
+                                          std::memory_order_acquire);
+    if (ok)
+        ts_q_notify_producers(s);
+    return ok;
 }
 
 struct TsSlotGuard {
@@ -444,19 +566,63 @@ static TsTimeout ts_parse_timeout(VM &vm, Value v) {
     return TsTimeout{false, std::chrono::steady_clock::now() + std::chrono::microseconds(us)};
 }
 
-static void ts_wait_step(VM &vm, const TsTimeout &to, uint64_t &spins) {
-    if (g_shutdown.load(std::memory_order_acquire))
-        pyl_error(vm, EXC_RUNTIME, "thread_shared is shutting down");
-    if (!to.infinite && std::chrono::steady_clock::now() >= to.deadline)
-        pyl_error(vm, EXC_TIMEOUT, "thread_shared queue timeout");
-    spins++;
-    if (spins < 64) {
-        std::this_thread::yield();
-    } else {
-        if ((spins & 255) == 0)
+// Queue 阻塞等待：首次尝试 + 极短 pause 自旋 + 事件代际字 OS 等待。
+// try_once 返回 true 表示队列操作成功；失败时为纯探测，不产生副作用。
+// 等待者登记/取代际快照/重检与发布侧 notify 均为 seq_cst 原子操作，保证不漏唤醒；
+// OS 等待按 <=25ms 分片返回，用于检查 shutdown/deadline 并周期性 pyl_gc_poll。
+template <class TryFn>
+static void ts_q_wait(VM &vm, const TsTimeout &to, uint32_t *seqp, uint32_t *waitersp, TryFn try_once) {
+    constexpr unsigned kSpinLimit = 64;
+    constexpr uint32_t kSliceMs = 25;
+    unsigned spins = 0;
+    auto last_poll = std::chrono::steady_clock::now();
+    for (;;) {
+        if (try_once())
+            return;
+        if (g_shutdown.load(std::memory_order_acquire))
+            pyl_error(vm, EXC_RUNTIME, "thread_shared is shutting down");
+        auto now = std::chrono::steady_clock::now();
+        if (!to.infinite && now >= to.deadline)
+            pyl_error(vm, EXC_TIMEOUT, "thread_shared queue timeout");
+        if (spins < kSpinLimit) {
+            ts_cpu_pause();
+            spins++;
+            continue;
+        }
+        // 先登记 waiter 再取代际快照；发布侧更新槽后递增代际并读取 waiter 数，二者不会同时不可见。
+        std::atomic_ref<uint32_t> seq(*seqp);
+        std::atomic_ref<uint32_t> waiters(*waitersp);
+        waiters.fetch_add(1, std::memory_order_seq_cst);
+        uint32_t expected = seq.load(std::memory_order_seq_cst);
+        if (try_once()) {
+            waiters.fetch_sub(1, std::memory_order_release);
+            return;
+        }
+        if (g_shutdown.load(std::memory_order_acquire)) {
+            waiters.fetch_sub(1, std::memory_order_release);
+            pyl_error(vm, EXC_RUNTIME, "thread_shared is shutting down");
+        }
+        now = std::chrono::steady_clock::now();
+        if (!to.infinite && now >= to.deadline) {
+            waiters.fetch_sub(1, std::memory_order_release);
+            pyl_error(vm, EXC_TIMEOUT, "thread_shared queue timeout");
+        }
+        uint32_t slice_ms = kSliceMs;
+        if (!to.infinite) {
+            auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(to.deadline - now).count();
+            if (rem_ms <= 0)
+                slice_ms = 1;
+            else if (rem_ms < (long long)slice_ms)
+                slice_ms = (uint32_t)rem_ms;
+        }
+        ts_os_wait_u32(seqp, expected, slice_ms);
+        waiters.fetch_sub(1, std::memory_order_release);
+        auto after = std::chrono::steady_clock::now();
+        if (after - last_poll >= std::chrono::milliseconds(kSliceMs)) {
+            last_poll = after;
+            // 无锁、无派生指针状态：可安全响应 GC/Ctrl+C（waiters 已归还）。
             pyl_gc_poll(vm);
-        uint64_t us = spins > 4096 ? 1000 : (spins > 1024 ? 250 : 50);
-        std::this_thread::sleep_for(std::chrono::microseconds(us));
+        }
     }
 }
 
@@ -1641,12 +1807,9 @@ static Value m_ts_reserve(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw
     SharedObj *s = ts_self_obj(vm, who, SHARED_KIND_QUEUE);
     ThreadSharedRegion *r = ts_region_of(s);
     TsTimeout to = ts_parse_timeout(vm, tv);
-    uint64_t spins = 0, pos = 0;
-    for (;;) {
-        if (ts_q_reserve_try(s, r, &pos) == 0)
-            break;
-        ts_wait_step(vm, to, spins);
-    }
+    uint64_t pos = 0;
+    ts_q_wait(vm, to, ts_q_pop_seq_ptr(s), ts_q_waiters_p_ptr(s),
+              [&] { return ts_q_reserve_try(s, r, &pos) == 0; });
     TsSlotGuard g(s, r, pos, 1);
     uint64_t idx = pos & (uint64_t)(r->cap - 1);
     uint64_t byte_off = (uint64_t)TS_QUEUE_CTRL_BYTES + idx * (uint64_t)r->stride + (uint64_t)TS_QUEUE_SLOT_HDR;
@@ -1665,13 +1828,10 @@ static Value m_ts_acquire(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw
     SharedObj *s = ts_self_obj(vm, who, SHARED_KIND_QUEUE);
     ThreadSharedRegion *r = ts_region_of(s);
     TsTimeout to = ts_parse_timeout(vm, tv);
-    uint64_t spins = 0, pos = 0;
+    uint64_t pos = 0;
     uint32_t len = 0;
-    for (;;) {
-        if (ts_q_acquire_try(s, r, &pos, &len) == 0)
-            break;
-        ts_wait_step(vm, to, spins);
-    }
+    ts_q_wait(vm, to, ts_q_push_seq_ptr(s), ts_q_waiters_c_ptr(s),
+              [&] { return ts_q_acquire_try(s, r, &pos, &len) == 0; });
     TsSlotGuard g(s, r, pos, 2);
     uint64_t idx = pos & (uint64_t)(r->cap - 1);
     uint64_t byte_off = (uint64_t)TS_QUEUE_CTRL_BYTES + idx * (uint64_t)r->stride + (uint64_t)TS_QUEUE_SLOT_HDR;
@@ -1740,12 +1900,9 @@ static Value m_ts_put(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     Value tv = nargs >= 3 ? ARG(2) : VAL_UNDEF;
     ts_apply_one_kw(vm, &tv, kw, "timeout", who);
     TsTimeout to = ts_parse_timeout(vm, tv);
-    uint64_t spins = 0, pos = 0;
-    for (;;) {
-        if (ts_q_reserve_try(s, r, &pos) == 0)
-            break;
-        ts_wait_step(vm, to, spins);
-    }
+    uint64_t pos = 0;
+    ts_q_wait(vm, to, ts_q_pop_seq_ptr(s), ts_q_waiters_p_ptr(s),
+              [&] { return ts_q_reserve_try(s, r, &pos) == 0; });
     TsSlotGuard g(s, r, pos, 1);
     // 等待期间可能有 pyl_gc_poll：源对象重取（MARG(1) 在栈上已随搬迁更新）
     const uint8_t *src = nullptr;
@@ -1771,13 +1928,10 @@ static Value m_ts_recv(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     SharedObj *s = ts_self_obj(vm, who, SHARED_KIND_QUEUE);
     ThreadSharedRegion *r = ts_region_of(s);
     TsTimeout to = ts_parse_timeout(vm, tv);
-    uint64_t spins = 0, pos = 0;
+    uint64_t pos = 0;
     uint32_t len = 0;
-    for (;;) {
-        if (ts_q_acquire_try(s, r, &pos, &len) == 0)
-            break;
-        ts_wait_step(vm, to, spins);
-    }
+    ts_q_wait(vm, to, ts_q_push_seq_ptr(s), ts_q_waiters_c_ptr(s),
+              [&] { return ts_q_acquire_try(s, r, &pos, &len) == 0; });
     TsSlotGuard g(s, r, pos, 2);
     uint8_t *slot = ts_q_slot(s, r, pos);
     Value out = v_ptrv(pyl_new_bytes(vm, ts_q_slot_data(slot), len));

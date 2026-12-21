@@ -1,0 +1,35 @@
+# bench_thread_shared_queue.pyl — thread_shared.Queue 有界 MPMC 1P1C 端到端交接基准
+# 场景：capacity=64、slot=1024B、1000 条消息（生产者 put / 消费者 recv）。
+# 用法：./build/pylua benchmarks/bench_thread_shared_queue.pyl
+import time
+import threads
+import thread_shared as ts
+
+CAP = 64
+SLOT = 1024
+N = 1000
+ROUNDS = 5
+
+
+def run_once():
+    q = ts.queue(CAP, SLOT)
+    t0 = time.monotonic()
+    c = threads.spawn('bench_thread_shared_queue_worker.consumer', args=(ts.id(q), N))
+    p = threads.spawn('bench_thread_shared_queue_worker.producer', args=(ts.id(q), N, SLOT))
+    threads.join(p)
+    total = threads.join(c)
+    dt = time.monotonic() - t0
+    if total != N * SLOT:
+        raise ValueError('bad total: %d' % total)
+    return dt
+
+
+runs = []
+best = 1e9
+for i in range(ROUNDS):
+    dt = run_once()
+    runs.append(dt)
+    if dt < best:
+        best = dt
+print('queue_1p1c_cap%d_slot%d_n%d_ms=%.3f' % (CAP, SLOT, N, best * 1000.0))
+print('runs_ms=' + ','.join('%.3f' % (x * 1000.0) for x in runs))

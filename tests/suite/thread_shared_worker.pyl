@@ -25,6 +25,43 @@ def consumer(qid, n):
         cnt = cnt + 1
     return cnt * 1000000 + total
 
+
+def put_one(qid, tag):
+    q = thread_shared.attach(qid)
+    q.put(bytes((tag,)))
+    return tag
+
+
+def put_one_sig(qid, tag, bid):
+    q = thread_shared.attach(qid)
+    b = thread_shared.attach(bid)
+    b.store_i64(0, 1)
+    q.put(bytes((tag,)))
+    return tag
+
+
+def recv_one(qid):
+    q = thread_shared.attach(qid)
+    return q.recv(10.0)
+
+
+def recv_one_sig(qid, bid):
+    q = thread_shared.attach(qid)
+    b = thread_shared.attach(bid)
+    b.store_i64(0, 1)
+    return q.recv(10.0)
+
+
+def queue_wait_sig(qid, bid):
+    q = thread_shared.attach(qid)
+    b = thread_shared.attach(bid)
+    b.store_i64(0, 1)
+    try:
+        q.recv(30.0)
+        return 0
+    except RuntimeError:
+        return 1
+
 def write_buf(bid, pos, payload):
     b = thread_shared.attach(bid)
     b.write(pos, payload)

@@ -29,10 +29,17 @@ struct ThreadSharedRegion {
 
 constexpr uint64_t TS_REGION_MAGIC = 0x3153485453595055ull; // "UPYSTHS1" (LE)
 
-// Queue 控制块：enq 与 deq 各占独立 cache line（64B）
+// Queue 控制块：enq/deq/等待代际字各占独立 cache line（64B）
 constexpr uint32_t TS_QUEUE_ENQ_OFF = 0;
 constexpr uint32_t TS_QUEUE_DEQ_OFF = 64;
-constexpr uint32_t TS_QUEUE_CTRL_BYTES = 128;
+// 等待/唤醒代际字（uint32_t，4B 对齐，单调递增，供 WaitOnAddress/futex 监听）：
+// push_seq = 消费侧等待（commit/abort 发布槽）；pop_seq = 生产侧等待（释放/跳过 tombstone 归还槽）。
+constexpr uint32_t TS_QUEUE_PUSH_SEQ_OFF = 128;
+constexpr uint32_t TS_QUEUE_POP_SEQ_OFF = 192;
+// 等待者计数（与对应代际字同 cache line；无等待者时跳过 OS 唤醒系统调用）
+constexpr uint32_t TS_QUEUE_WAITERS_C_OFF = 132; // 等待“非空”的消费者数
+constexpr uint32_t TS_QUEUE_WAITERS_P_OFF = 196; // 等待“有空位”的生产者数
+constexpr uint32_t TS_QUEUE_CTRL_BYTES = 256;
 // 槽头：seq(8) + len(4) + flags(4) + data(...)
 constexpr uint32_t TS_QUEUE_SLOT_HDR = 16;
 constexpr uint32_t TS_SLOT_FLAG_ABORTED = 1;
