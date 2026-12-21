@@ -8,59 +8,75 @@
 //   * 回调里脚本抛异常：pcall 返回 err（不抛异常），置 failed + XML_StopParser，
 //     Parse 返回后由脚本侧按 code=-2 报错。
 //
+// 资源纪律（编码规范 §1）：XML_Parser / base 缓冲 / 输入副本 / 内容模型分别由 XmlParserPtr、
+// MallocPtr、ContentModelOwner 唯一持有，析构即释放；ParserObj 由 unique_ptr 持有至建盒成功
+// 移交宿主（h_free 即 delete）。C 库回调的 void *ud、C 串与借用的解析器句柄保持裸指针形态。
+//
 // 导出：pyl_module_pyexpat（模块名 pyexpat）。
 
 #include "expat.h"
-#include "host/pylua_ext.h"
+#include "host/pylua_ext.hpp"
 
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+using pylua::MallocPtr;
+
+// expat 解析器句柄属主：析构 XML_ParserFree（空句柄不操作；置毒路径用 reset() 即释放+置空）。
+struct XmlParserFree {
+    void operator()(XML_ParserStruct *p) const noexcept {
+        if (p)
+            XML_ParserFree(p);
+    }
+};
+using XmlParserPtr = std::unique_ptr<XML_ParserStruct, XmlParserFree>;
+
 typedef struct ParseCtx {
-    const pyl_ApiV1 *api;
-    pyl_vm *vm;
-    pyl_value handlers;
-    XML_Parser parser;
-    int ordered;
-    int specified;
-    int failed;
+    const pyl_ApiV1 *api = nullptr; // ABI 面：当前调用的 api 表（借用）
+    pyl_vm *vm = nullptr;           // ABI 面
+    pyl_value handlers = PYL_NONE;
+    XML_Parser parser = nullptr; // 借用所属 ParserObj 的句柄（回调期有效）
+    int ordered = 0;
+    int specified = 0;
+    int failed = 0;
 } ParseCtx;
 
 // 解析上下文嵌在插件对象上（堆上）而非 f_parse 的栈帧：XML_Parse 在 pcall_native
 // 落点内执行，userData 若指向已返回的栈帧，异常收口或下次使用解析器即 UAF。
 typedef struct ParserObj {
-    XML_Parser p;
-    char *base;
+    XmlParserPtr p;       // 解析器属主
+    MallocPtr<char> base; // set_base 的 C 串副本属主（expat 内部指向它）
     ParseCtx ctx;
-    int poisoned; // 回调内异常越出 XML_Parse 后置位：解析器内部状态不可信，不可再用
-    int in_parse; // 1 = 正在 XML_Parse 内（回调里递归 Parse 会破坏 userData/解析器状态）
+    int poisoned = 0; // 回调内异常越出 XML_Parse 后置位：解析器内部状态不可信，不可再用
+    int in_parse = 0; // 1 = 正在 XML_Parse 内（回调里递归 Parse 会破坏 userData/解析器状态）
 } ParserObj;
 
-static ParseCtx *ctx_of(void *ud) { return (ParseCtx *)ud; }
+// expat 的 userData 回调实参 → 解析上下文（XML_SetUserData 只会写入 ParserObj::ctx 的地址）。
+static ParseCtx &ctx_of(void *ud) { return *static_cast<ParseCtx *>(ud); }
 
-static int get_handler(ParseCtx *c, const char *name, pyl_value *out) {
+static int get_handler(ParseCtx &c, const char *name, pyl_value *out) {
     int err = 0;
-    const pyl_ApiV1 *api = c->api;
-    pyl_vm *vm = c->vm;
+    const pyl_ApiV1 *api = c.api;
+    pyl_vm *vm = c.vm;
     // H-22：回调参数构造或查找期间的 OOM/pending 必须停机，不能被后续 getitem/pcall 吞掉。
-    if (c->failed || api->pending(vm)) {
-        c->failed = 1;
-        XML_StopParser(c->parser, XML_FALSE);
+    if (c.failed || api->pending(vm)) {
+        c.failed = 1;
+        XML_StopParser(c.parser, XML_FALSE);
         return 0;
     }
     // dict 查找（str 键）无用户代码 / 无 GC 安全点：key 与结果都不需挂根
     pyl_value key = api->new_str(vm, name, strlen(name));
     if (api->pending(vm)) {
-        c->failed = 1;
-        XML_StopParser(c->parser, XML_FALSE);
+        c.failed = 1;
+        XML_StopParser(c.parser, XML_FALSE);
         return 0;
     }
-    pyl_value v = api->getitem(vm, c->handlers, key, &err);
+    pyl_value v = api->getitem(vm, c.handlers, key, &err);
     if (api->pending(vm)) {
-        c->failed = 1;
-        XML_StopParser(c->parser, XML_FALSE);
+        c.failed = 1;
+        XML_StopParser(c.parser, XML_FALSE);
         return 0;
     }
     if (err)
@@ -71,45 +87,45 @@ static int get_handler(ParseCtx *c, const char *name, pyl_value *out) {
     return 1;
 }
 
-static int has_handler(ParseCtx *c, const char *name) {
+static int has_handler(ParseCtx &c, const char *name) {
     pyl_value v;
     return get_handler(c, name, &v);
 }
 
 // 回调帧水位：入口记临时句柄水位、出口释放——整次 f_parse 里每事件创建的
 // name/attrs 值不再累积成根（原实现 O(事件数) 句柄直到 Parse 返回才回收）。
-// CB_BEGIN 同时把 c->failed / pending 的短路前置到任何分配之前：ABI v9 槽不抛
+// CB_BEGIN 同时把 c.failed / pending 的短路前置到任何分配之前：ABI v9 槽不抛
 // （OOM 只登记 pending + 返回哨兵），因此在回调体内发现 pending 也必须停机，
 // 否则会把 PYL_UNDEF 当实参继续分发给脚本。
 #define CB_BEGIN(c)                                                                                                    \
-    uint32_t _cb_mk = (c)->api->temp_mark((c)->vm);                                                                    \
-    if ((c)->failed || (c)->api->pending((c)->vm)) {                                                                   \
-        (c)->failed = 1;                                                                                               \
-        XML_StopParser((c)->parser, XML_FALSE);                                                                        \
-        (c)->api->temp_release((c)->vm, _cb_mk);                                                                       \
-        return;                                                                                                        \
+    uint32_t _cb_mk = (c).api->temp_mark((c).vm);                                                                     \
+    if ((c).failed || (c).api->pending((c).vm)) {                                                                     \
+        (c).failed = 1;                                                                                               \
+        XML_StopParser((c).parser, XML_FALSE);                                                                        \
+        (c).api->temp_release((c).vm, _cb_mk);                                                                        \
+        return;                                                                                                       \
     }
 #define CB_END(c)                                                                                                      \
     do {                                                                                                               \
-        if ((c)->api->pending((c)->vm)) {                                                                              \
-            (c)->failed = 1;                                                                                           \
-            XML_StopParser((c)->parser, XML_FALSE);                                                                    \
+        if ((c).api->pending((c).vm)) {                                                                                \
+            (c).failed = 1;                                                                                            \
+            XML_StopParser((c).parser, XML_FALSE);                                                                    \
         }                                                                                                              \
-        (c)->api->temp_release((c)->vm, _cb_mk);                                                                       \
+        (c).api->temp_release((c).vm, _cb_mk);                                                                        \
     } while (0)
 
-static int call_handler(ParseCtx *c, const char *name, const pyl_value *args, int n) {
+static int call_handler(ParseCtx &c, const char *name, const pyl_value *args, int n) {
     pyl_value fn;
     int err = 0;
-    if (c->failed)
+    if (c.failed)
         return 0;
-    const pyl_ApiV1 *api = c->api;
-    pyl_vm *vm = c->vm;
+    const pyl_ApiV1 *api = c.api;
+    pyl_vm *vm = c.vm;
     // pcall 入口把 fn/实参压栈成根，无需逐个挂根
     int found = get_handler(c, name, &fn);
     if (api->pending(vm)) {
-        c->failed = 1;
-        XML_StopParser(c->parser, XML_FALSE);
+        c.failed = 1;
+        XML_StopParser(c.parser, XML_FALSE);
         return 0;
     }
     if (found)
@@ -117,27 +133,27 @@ static int call_handler(ParseCtx *c, const char *name, const pyl_value *args, in
     if (!found)
         return 0;
     if (err || api->pending(vm)) {
-        c->failed = 1;
-        XML_StopParser(c->parser, XML_FALSE);
+        c.failed = 1;
+        XML_StopParser(c.parser, XML_FALSE);
         return 0;
     }
     return 1;
 }
 
-static pyl_value str_or_none(ParseCtx *c, const XML_Char *s) {
+static pyl_value str_or_none(ParseCtx &c, const XML_Char *s) {
     if (!s)
         return PYL_NONE;
-    return c->api->new_str(c->vm, s, strlen(s));
+    return c.api->new_str(c.vm, s, strlen(s));
 }
 
-static pyl_value content_value(ParseCtx *c, const XML_Content *m, int depth) {
-    const pyl_ApiV1 *api = c->api;
-    pyl_vm *vm = c->vm;
+static pyl_value content_value(ParseCtx &c, const XML_Content *m, int depth) {
+    const pyl_ApiV1 *api = c.api;
+    pyl_vm *vm = c.vm;
     // DTD 内容模型可被深层嵌套的 <!ELEMENT (…(a)…)> 打爆 C 栈；expat 自身已改迭代，
     // 回调层不能重新引入递归。超限即停解析，由 f_parse 按失败返回。
     if (depth > 256) {
-        c->failed = 1;
-        XML_StopParser(c->parser, XML_FALSE);
+        c.failed = 1;
+        XML_StopParser(c.parser, XML_FALSE);
         return PYL_NONE;
     }
     pyl_value l = api->new_list(vm);
@@ -156,17 +172,17 @@ static pyl_value content_value(ParseCtx *c, const XML_Content *m, int depth) {
 // ---------------------------------------------------------------- 回调
 
 static void XMLCALL cb_start(void *ud, const XML_Char *name, const XML_Char **atts) {
-    ParseCtx *c = ctx_of(ud);
-    const pyl_ApiV1 *api = c->api;
-    pyl_vm *vm = c->vm;
+    ParseCtx &c = ctx_of(ud);
+    const pyl_ApiV1 *api = c.api;
+    pyl_vm *vm = c.vm;
     pyl_value namev, attrs, args[2];
     int i, n = 0;
     CB_BEGIN(c);
     namev = api->new_str(vm, name, strlen(name));
     if (atts) {
-        if (c->specified) {
+        if (c.specified) {
             // expat 按槽位计数（偶数值 = 属性个数×2）；仅报告文档中显式出现的属性
-            n = XML_GetSpecifiedAttributeCount(c->parser);
+            n = XML_GetSpecifiedAttributeCount(c.parser);
             if (n < 0)
                 n = 0;
         } else {
@@ -175,7 +191,7 @@ static void XMLCALL cb_start(void *ud, const XML_Char *name, const XML_Char **at
             n *= 2;
         }
     }
-    if (c->ordered) {
+    if (c.ordered) {
         attrs = api->new_list(vm);
         for (i = 0; i < n; i += 2) {
             api->list_push(vm, attrs, api->new_str(vm, atts[i], strlen(atts[i])));
@@ -194,25 +210,25 @@ static void XMLCALL cb_start(void *ud, const XML_Char *name, const XML_Char **at
 }
 
 static void XMLCALL cb_end(void *ud, const XML_Char *name) {
-    ParseCtx *c = ctx_of(ud);
+    ParseCtx &c = ctx_of(ud);
     pyl_value a;
     CB_BEGIN(c);
-    a = c->api->new_str(c->vm, name, strlen(name));
+    a = c.api->new_str(c.vm, name, strlen(name));
     call_handler(c, "EndElement", &a, 1);
     CB_END(c);
 }
 
 static void XMLCALL cb_chardata(void *ud, const XML_Char *s, int len) {
-    ParseCtx *c = ctx_of(ud);
+    ParseCtx &c = ctx_of(ud);
     pyl_value a;
     CB_BEGIN(c);
-    a = c->api->new_str(c->vm, s, (size_t)(len < 0 ? 0 : len));
+    a = c.api->new_str(c.vm, s, (size_t)(len < 0 ? 0 : len));
     call_handler(c, "CharacterData", &a, 1);
     CB_END(c);
 }
 
 static void XMLCALL cb_pi(void *ud, const XML_Char *target, const XML_Char *data) {
-    ParseCtx *c = ctx_of(ud);
+    ParseCtx &c = ctx_of(ud);
     pyl_value a[2];
     CB_BEGIN(c);
     a[0] = str_or_none(c, target);
@@ -222,7 +238,7 @@ static void XMLCALL cb_pi(void *ud, const XML_Char *target, const XML_Char *data
 }
 
 static void XMLCALL cb_comment(void *ud, const XML_Char *data) {
-    ParseCtx *c = ctx_of(ud);
+    ParseCtx &c = ctx_of(ud);
     pyl_value a;
     CB_BEGIN(c);
     a = str_or_none(c, data);
@@ -231,20 +247,20 @@ static void XMLCALL cb_comment(void *ud, const XML_Char *data) {
 }
 
 static void XMLCALL cb_start_cdata(void *ud) {
-    ParseCtx *c = ctx_of(ud);
+    ParseCtx &c = ctx_of(ud);
     CB_BEGIN(c);
     call_handler(c, "StartCdataSection", NULL, 0);
     CB_END(c);
 }
 static void XMLCALL cb_end_cdata(void *ud) {
-    ParseCtx *c = ctx_of(ud);
+    ParseCtx &c = ctx_of(ud);
     CB_BEGIN(c);
     call_handler(c, "EndCdataSection", NULL, 0);
     CB_END(c);
 }
 
 static void XMLCALL cb_start_ns(void *ud, const XML_Char *prefix, const XML_Char *uri) {
-    ParseCtx *c = ctx_of(ud);
+    ParseCtx &c = ctx_of(ud);
     pyl_value a[2];
     CB_BEGIN(c);
     a[0] = str_or_none(c, prefix);
@@ -253,7 +269,7 @@ static void XMLCALL cb_start_ns(void *ud, const XML_Char *prefix, const XML_Char
     CB_END(c);
 }
 static void XMLCALL cb_end_ns(void *ud, const XML_Char *prefix) {
-    ParseCtx *c = ctx_of(ud);
+    ParseCtx &c = ctx_of(ud);
     pyl_value a;
     CB_BEGIN(c);
     a = str_or_none(c, prefix);
@@ -263,18 +279,18 @@ static void XMLCALL cb_end_ns(void *ud, const XML_Char *prefix) {
 
 static void XMLCALL cb_doctype_start(void *ud, const XML_Char *name, const XML_Char *sysid, const XML_Char *pubid,
                                      int has_internal) {
-    ParseCtx *c = ctx_of(ud);
+    ParseCtx &c = ctx_of(ud);
     pyl_value a[4];
     CB_BEGIN(c);
     a[0] = str_or_none(c, name);
     a[1] = str_or_none(c, sysid);
     a[2] = str_or_none(c, pubid);
-    a[3] = c->api->new_int(c->vm, has_internal ? 1 : 0);
+    a[3] = c.api->new_int(c.vm, has_internal ? 1 : 0);
     call_handler(c, "StartDoctypeDecl", a, 4);
     CB_END(c);
 }
 static void XMLCALL cb_doctype_end(void *ud) {
-    ParseCtx *c = ctx_of(ud);
+    ParseCtx &c = ctx_of(ud);
     CB_BEGIN(c);
     call_handler(c, "EndDoctypeDecl", NULL, 0);
     CB_END(c);
@@ -283,12 +299,12 @@ static void XMLCALL cb_doctype_end(void *ud) {
 static void XMLCALL cb_entity_decl(void *ud, const XML_Char *name, int is_param, const XML_Char *value, int value_len,
                                    const XML_Char *base, const XML_Char *sysid, const XML_Char *pubid,
                                    const XML_Char *notation) {
-    ParseCtx *c = ctx_of(ud);
+    ParseCtx &c = ctx_of(ud);
     pyl_value a[7];
     CB_BEGIN(c);
     a[0] = str_or_none(c, name);
-    a[1] = c->api->new_int(c->vm, is_param ? 1 : 0);
-    a[2] = value ? c->api->new_str(c->vm, value, (size_t)(value_len < 0 ? 0 : value_len)) : PYL_NONE;
+    a[1] = c.api->new_int(c.vm, is_param ? 1 : 0);
+    a[2] = value ? c.api->new_str(c.vm, value, (size_t)(value_len < 0 ? 0 : value_len)) : PYL_NONE;
     a[3] = str_or_none(c, base);
     a[4] = str_or_none(c, sysid);
     a[5] = str_or_none(c, pubid);
@@ -299,7 +315,7 @@ static void XMLCALL cb_entity_decl(void *ud, const XML_Char *name, int is_param,
 
 static void XMLCALL cb_notation_decl(void *ud, const XML_Char *name, const XML_Char *base, const XML_Char *sysid,
                                      const XML_Char *pubid) {
-    ParseCtx *c = ctx_of(ud);
+    ParseCtx &c = ctx_of(ud);
     pyl_value a[4];
     CB_BEGIN(c);
     a[0] = str_or_none(c, name);
@@ -311,84 +327,89 @@ static void XMLCALL cb_notation_decl(void *ud, const XML_Char *name, const XML_C
 }
 
 static void XMLCALL cb_xml_decl(void *ud, const XML_Char *version, const XML_Char *encoding, int standalone) {
-    ParseCtx *c = ctx_of(ud);
+    ParseCtx &c = ctx_of(ud);
     pyl_value a[3];
     CB_BEGIN(c);
     a[0] = str_or_none(c, version);
     a[1] = str_or_none(c, encoding);
-    a[2] = c->api->new_int(c->vm, standalone);
+    a[2] = c.api->new_int(c.vm, standalone);
     call_handler(c, "XmlDecl", a, 3);
     CB_END(c);
 }
 
 // ElementDecl：model 归回调所有（expat 契约：必须 XML_FreeContentModel）——无条件泄漏
 // 会随 DTD 元素声明数线性增长。内容模型构造含多次分配；ABI v9 槽不抛（pending+哨兵），
-// 仍经 pcall_native 兜住任何 C++ 异常后再释放 model，释放不会被跳过。
+// 经 pcall_native 兜住任何 C++ 异常；ContentModelOwner 在回调出口（含异常展开）释放 model。
 typedef struct {
-    ParseCtx *c;
+    ParseCtx &c;
     const XML_Char *name;
     XML_Content *model;
 } ElemDeclReq;
 static int elem_decl_cb(pyl_vm *vm, void *ud) {
-    ElemDeclReq *r = (ElemDeclReq *)ud;
+    ElemDeclReq &r = *static_cast<ElemDeclReq *>(ud);
     pyl_value a[2];
     (void)vm;
-    a[0] = str_or_none(r->c, r->name);
-    a[1] = content_value(r->c, r->model, 0);
-    call_handler(r->c, "ElementDecl", a, 2);
+    a[0] = str_or_none(r.c, r.name);
+    a[1] = content_value(r.c, r.model, 0);
+    call_handler(r.c, "ElementDecl", a, 2);
     return 0;
 }
+struct ContentModelOwner {
+    XML_Parser parser;
+    XML_Content *model;
+    ContentModelOwner(XML_Parser parser_, XML_Content *model_) : parser(parser_), model(model_) {}
+    ~ContentModelOwner() { XML_FreeContentModel(parser, model); }
+    ContentModelOwner(const ContentModelOwner &) = delete;
+    ContentModelOwner &operator=(const ContentModelOwner &) = delete;
+};
 static void XMLCALL cb_element_decl(void *ud, const XML_Char *name, XML_Content *model) {
-    ParseCtx *c = ctx_of(ud);
-    ElemDeclReq r;
+    ParseCtx &c = ctx_of(ud);
+    ContentModelOwner model_owner{c.parser, model};
+    ElemDeclReq r{c, name, model};
     pyl_value e = PYL_NONE;
-    uint32_t mk = c->api->temp_mark(c->vm);
-    r.c = c;
-    r.name = name;
-    r.model = model;
-    if (!c->failed && !c->api->pending(c->vm) && c->api->pcall_native(c->vm, elem_decl_cb, &r, &e)) {
-        c->failed = 1;
-        XML_StopParser(c->parser, XML_FALSE);
+    uint32_t mk = c.api->temp_mark(c.vm);
+    if (!c.failed && !c.api->pending(c.vm) && c.api->pcall_native(c.vm, elem_decl_cb, &r, &e)) {
+        c.failed = 1;
+        XML_StopParser(c.parser, XML_FALSE);
         if (e != PYL_NONE && e != PYL_UNDEF)
-            c->api->raise_value(c->vm, e);
+            c.api->raise_value(c.vm, e);
     }
-    XML_FreeContentModel(c->parser, model);
-    if (c->api->pending(c->vm)) {
-        c->failed = 1;
-        XML_StopParser(c->parser, XML_FALSE);
+    if (c.api->pending(c.vm)) {
+        c.failed = 1;
+        XML_StopParser(c.parser, XML_FALSE);
     }
-    c->api->temp_release(c->vm, mk);
+    c.api->temp_release(c.vm, mk);
 }
 
 static void XMLCALL cb_attlist_decl(void *ud, const XML_Char *elname, const XML_Char *attname, const XML_Char *type,
                                     const XML_Char *dflt, int isrequired) {
-    ParseCtx *c = ctx_of(ud);
+    ParseCtx &c = ctx_of(ud);
     pyl_value a[5];
     CB_BEGIN(c);
     a[0] = str_or_none(c, elname);
     a[1] = str_or_none(c, attname);
     a[2] = str_or_none(c, type);
     a[3] = str_or_none(c, dflt);
-    a[4] = c->api->new_int(c->vm, isrequired ? 1 : 0);
+    a[4] = c.api->new_int(c.vm, isrequired ? 1 : 0);
     call_handler(c, "AttlistDecl", a, 5);
     CB_END(c);
 }
 
 static void XMLCALL cb_skipped_entity(void *ud, const XML_Char *name, int is_param) {
-    ParseCtx *c = ctx_of(ud);
+    ParseCtx &c = ctx_of(ud);
     pyl_value a[2];
     CB_BEGIN(c);
     a[0] = str_or_none(c, name);
-    a[1] = c->api->new_int(c->vm, is_param ? 1 : 0);
+    a[1] = c.api->new_int(c.vm, is_param ? 1 : 0);
     call_handler(c, "SkippedEntity", a, 2);
     CB_END(c);
 }
 
 static void XMLCALL cb_default(void *ud, const XML_Char *s, int len) {
-    ParseCtx *c = ctx_of(ud);
+    ParseCtx &c = ctx_of(ud);
     pyl_value a;
     CB_BEGIN(c);
-    a = c->api->new_str(c->vm, s, (size_t)(len < 0 ? 0 : len));
+    a = c.api->new_str(c.vm, s, (size_t)(len < 0 ? 0 : len));
     if (!call_handler(c, "DefaultHandlerExpand", &a, 1))
         call_handler(c, "DefaultHandler", &a, 1);
     CB_END(c);
@@ -396,15 +417,17 @@ static void XMLCALL cb_default(void *ud, const XML_Char *s, int len) {
 
 static int XMLCALL cb_external_ref(XML_Parser parser, const XML_Char *context, const XML_Char *base,
                                    const XML_Char *sysid, const XML_Char *pubid) {
-    ParseCtx *c = (ParseCtx *)XML_GetUserData(parser);
+    // userData 由 XML_SetUserData 写入，解析器未在 f_parse 内时为 NULL（可空观察指针）
+    ParseCtx *cp = static_cast<ParseCtx *>(XML_GetUserData(parser));
     pyl_value a[4], fn;
     int err = 0;
     uint32_t mk;
     int rc = XML_STATUS_OK;
-    if (!c)
+    if (!cp)
         return XML_STATUS_ERROR;
-    mk = c->api->temp_mark(c->vm);
-    if (c->failed || c->api->pending(c->vm))
+    ParseCtx &c = *cp;
+    mk = c.api->temp_mark(c.vm);
+    if (c.failed || c.api->pending(c.vm))
         rc = XML_STATUS_ERROR;
     else if (!get_handler(c, "ExternalEntityRef", &fn))
         rc = XML_STATUS_OK;
@@ -414,29 +437,29 @@ static int XMLCALL cb_external_ref(XML_Parser parser, const XML_Char *context, c
         a[2] = str_or_none(c, sysid);
         a[3] = str_or_none(c, pubid);
         {
-            pyl_value rv = c->api->pcall(c->vm, fn, a, 4, &err);
+            pyl_value rv = c.api->pcall(c.vm, fn, a, 4, &err);
             if (err) {
-                c->failed = 1;
+                c.failed = 1;
                 rc = XML_STATUS_ERROR;
             } else {
                 int terr = 0;
-                int tr = c->api->truth(c->vm, rv, &terr);
+                int tr = c.api->truth(c.vm, rv, &terr);
                 if (terr) {
-                    c->failed = 1;
+                    c.failed = 1;
                     rc = XML_STATUS_ERROR;
                 } else if (!tr) {
                     // CPython pyexpat：ExternalEntityRefHandler 返回假值即中止解析
-                    c->failed = 1;
+                    c.failed = 1;
                     rc = XML_STATUS_ERROR;
                 }
             }
         }
     }
-    if (c->api->pending(c->vm)) {
-        c->failed = 1;
+    if (c.api->pending(c.vm)) {
+        c.failed = 1;
         rc = XML_STATUS_ERROR;
     }
-    c->api->temp_release(c->vm, mk);
+    c.api->temp_release(c.vm, mk);
     return rc;
 }
 
@@ -454,17 +477,19 @@ static pyl_value err_result(const pyl_ApiV1 *api, pyl_vm *vm, int code, int line
     return l;
 }
 
-// 解析器可用性：回调内异常越出 XML_Parse 后解析器内部状态不可信（见 f_parse 落点）
-static XML_Parser parser_live(const pyl_ApiV1 *api, pyl_vm *vm, ParserObj *po) {
-    if (po->poisoned || !po->p) {
+// 解析器可用性：回调内异常越出 XML_Parse 后解析器内部状态不可信（见 f_parse 落点）。
+// 返回借用的解析器句柄（C 库句柄）；置毒/已释放时登记 pending 并返回空。
+static XML_Parser parser_live(const pyl_ApiV1 *api, pyl_vm *vm, ParserObj &po) {
+    if (po.poisoned || !po.p) {
         api->raise(vm, "pyexpat: parser is no longer usable after an aborted parse");
-        return 0;
+        return nullptr;
     }
-    return po->p;
+    return po.p.get();
 }
 
 // XML_Parse 的受保护执行体：回调内的异常（OOM）在本层 pcall_native 落点收口，
 // 不再越过 libexpat 的 C 栈帧；落点里清理 userData/输入副本并把解析器置毒。
+// （pcall_native 的 ud：字段均为借用——解析器句柄与输入副本在 f_parse 帧内由属主保活。）
 typedef struct {
     XML_Parser parser;
     const char *data;
@@ -473,7 +498,7 @@ typedef struct {
     int rc;
 } ParseWork;
 static int parse_work_cb(pyl_vm *vm, void *ud) {
-    ParseWork *w = (ParseWork *)ud;
+    ParseWork *w = static_cast<ParseWork *>(ud);
     (void)vm;
     w->rc = XML_Parse(w->parser, w->data, w->len, w->isfinal);
     return 0;
@@ -482,8 +507,8 @@ static int parse_work_cb(pyl_vm *vm, void *ud) {
 // 按本次 parse 的 handlers 字典注册事件：没有 handler 的事件不注册（expat 既不构造
 // 参数也不回调）；ElementDecl/AttlistDecl/EntityDecl 一类注册本身还会让 expat 做额外
 // 工作（内容模型构建、声明上报），按需注册一并省掉。
-static void apply_handlers(XML_Parser p, ParseCtx *c) {
-    uint32_t mk = c->api->temp_mark(c->vm);
+static void apply_handlers(XML_Parser p, ParseCtx &c) {
+    uint32_t mk = c.api->temp_mark(c.vm);
     XML_SetStartElementHandler(p, has_handler(c, "StartElement") ? cb_start : NULL);
     XML_SetEndElementHandler(p, has_handler(c, "EndElement") ? cb_end : NULL);
     XML_SetCharacterDataHandler(p, has_handler(c, "CharacterData") ? cb_chardata : NULL);
@@ -504,14 +529,13 @@ static void apply_handlers(XML_Parser p, ParseCtx *c) {
     XML_SetDefaultHandlerExpand(
         p, (has_handler(c, "DefaultHandlerExpand") || has_handler(c, "DefaultHandler")) ? cb_default : NULL);
     XML_SetExternalEntityRefHandler(p, has_handler(c, "ExternalEntityRef") ? cb_external_ref : NULL);
-    c->api->temp_release(c->vm, mk);
+    c.api->temp_release(c.vm, mk);
 }
 
 static pyl_value f_parse(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    ParserObj *po = (ParserObj *)user;
-    ParseCtx *c;
+    ParserObj &po = *static_cast<ParserObj *>(user);
     const char *data = NULL;
-    char *copy = NULL;
+    MallocPtr<char> copy; // 输入副本属主：所有出口（含提前 return）自动释放
     size_t len = 0;
     int t;
     int isfinal, ordered, specified;
@@ -526,7 +550,7 @@ static pyl_value f_parse(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int narg
     parser_live(api, vm, po);
     if (api->pending(vm))
         return PYL_UNDEF;
-    if (po->in_parse) {
+    if (po.in_parse) {
         api->raise_exception(vm, NULL, "ValueError", "cannot parse recursively");
         return PYL_UNDEF;
     }
@@ -576,92 +600,89 @@ static pyl_value f_parse(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int narg
     // PYL_T_BYTES 同时覆盖 bytes 与可变 bytearray：回调里脚本可清空/扩容后者，而 XML_Parse
     // 仍按原指针读。统一拷贝一份（len==0 不分配），解析期间缓冲不被脚本改动。
     if (len) {
-        copy = (char *)malloc(len);
+        copy.reset(static_cast<char *>(malloc(len)));
         if (!copy) {
             if (!copy)
                 api->raise(vm, "pyexpat: out of memory");
             return PYL_UNDEF;
         }
-        memcpy(copy, data, len);
-        data = copy;
+        memcpy(copy.get(), data, len);
+        data = copy.get();
     } else if (!data) {
         data = "";
     }
-    c = &po->ctx;
-    c->api = api;
-    c->vm = vm;
-    c->handlers = api->arg(vm, 2);
-    c->parser = po->p;
-    c->ordered = ordered;
-    c->specified = specified;
-    c->failed = 0;
+    ParseCtx &c = po.ctx;
+    c.api = api;
+    c.vm = vm;
+    c.handlers = api->arg(vm, 2);
+    c.parser = po.p.get();
+    c.ordered = ordered;
+    c.specified = specified;
+    c.failed = 0;
     // 先注册本次事件集合（可分配/OOM），再置 in_parse/UserData：注册期异常不得把
     // 解析器留在"递归解析中"状态或留下指向已返回栈帧的 userData。
-    apply_handlers(po->p, c);
+    apply_handlers(po.p.get(), c);
     if (api->pending(vm)) { // 注册期 OOM：不得继续解析（M23）
-        free(copy);
         return PYL_UNDEF;
     }
-    po->in_parse = 1;
-    XML_SetUserData(po->p, c);
+    po.in_parse = 1;
+    XML_SetUserData(po.p.get(), &c);
     {
         ParseWork w;
         pyl_value e = PYL_NONE;
         int aborted;
-        w.parser = po->p;
+        w.parser = po.p.get();
         w.data = data;
         w.len = (int)len;
         w.isfinal = isfinal;
         w.rc = 0;
         aborted = api->pcall_native(vm, parse_work_cb, &w, &e);
-        XML_SetUserData(po->p, NULL); // 落点与正常路径都必须摘掉悬空引用
-        po->in_parse = 0;
-        c->handlers = PYL_NONE; // 不在插件对象里留脚本值（hooks 无 mark 钩子）
-        free(copy);
+        XML_SetUserData(po.p.get(), NULL); // 落点与正常路径都必须摘掉悬空引用
+        po.in_parse = 0;
+        c.handlers = PYL_NONE; // 不在插件对象里留脚本值（hooks 无 mark 钩子）
         // ABI v9 槽不抛：回调体内 OOM 只登记 pending。解析器状态已不可信：先置毒并释放
         // （H-21：此前 pending 分支直接返回，poisoned 保持 0 且解析器泄漏）。
         if (api->pending(vm)) {
-            XML_ParserFree(po->p);
-            po->p = NULL;
-            po->poisoned = 1;
+            po.p.reset(); // 释放解析器并置空（XmlParserPtr 属主析构）
+            po.poisoned = 1;
             return PYL_UNDEF;
         }
         if (aborted) {
             // pcall_native 落点收到异常（非 ABI v9 槽的 C++ 异常等）：解析器状态不可信，
             // 废弃（handler 深度未复位时 XML_ParserFree 自身 no-op，仅泄漏）并置毒；
             // 再原样重抛该异常。
-            XML_ParserFree(po->p);
-            po->p = NULL;
-            po->poisoned = 1;
+            po.p.reset();
+            po.poisoned = 1;
             api->raise_value(vm, e);
             return PYL_UNDEF;
         }
         rc = w.rc;
     }
-    if (c->failed) {
-        return err_result(api, vm, -2, (int)XML_GetCurrentLineNumber64(po->p), (int)XML_GetCurrentColumnNumber64(po->p),
-                          XML_GetCurrentByteIndex64(po->p), "script callback raised an exception");
+    if (c.failed) {
+        return err_result(api, vm, -2, (int)XML_GetCurrentLineNumber64(po.p.get()),
+                          (int)XML_GetCurrentColumnNumber64(po.p.get()), XML_GetCurrentByteIndex64(po.p.get()),
+                          "script callback raised an exception");
     }
     if (rc == XML_STATUS_ERROR) {
-        enum XML_Error e = XML_GetErrorCode(po->p);
-        return err_result(api, vm, (int)e, (int)XML_GetCurrentLineNumber64(po->p),
-                          (int)XML_GetCurrentColumnNumber64(po->p), XML_GetCurrentByteIndex64(po->p),
+        enum XML_Error e = XML_GetErrorCode(po.p.get());
+        return err_result(api, vm, (int)e, (int)XML_GetCurrentLineNumber64(po.p.get()),
+                          (int)XML_GetCurrentColumnNumber64(po.p.get()), XML_GetCurrentByteIndex64(po.p.get()),
                           XML_ErrorString(e));
     }
     {
         pyl_value l = api->new_list(vm);
         api->list_push(vm, l, api->new_int(vm, 1));
         api->list_push(vm, l, api->new_int(vm, 0));
-        api->list_push(vm, l, api->new_int(vm, (int64_t)XML_GetCurrentLineNumber64(po->p)));
-        api->list_push(vm, l, api->new_int(vm, (int64_t)XML_GetCurrentColumnNumber64(po->p)));
-        api->list_push(vm, l, api->new_int(vm, XML_GetCurrentByteIndex64(po->p)));
+        api->list_push(vm, l, api->new_int(vm, (int64_t)XML_GetCurrentLineNumber64(po.p.get())));
+        api->list_push(vm, l, api->new_int(vm, (int64_t)XML_GetCurrentColumnNumber64(po.p.get())));
+        api->list_push(vm, l, api->new_int(vm, XML_GetCurrentByteIndex64(po.p.get())));
         api->list_push(vm, l, api->new_str(vm, "", 0));
         return l;
     }
 }
 
 static pyl_value f_set_base(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    ParserObj *po = (ParserObj *)user;
+    ParserObj &po = *static_cast<ParserObj *>(user);
     size_t n = 0;
     const char *s;
     (void)ab;
@@ -681,25 +702,23 @@ static pyl_value f_set_base(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
         return PYL_UNDEF;
     }
     // 先分配新缓冲，成功后再替换：malloc 失败时 expat 内部的 base 不得指向已释放内存。
-    char *nb = (char *)malloc(n + 1);
+    MallocPtr<char> nb(static_cast<char *>(malloc(n + 1)));
     if (!nb) {
         api->raise(vm, "pyexpat: out of memory");
         return PYL_UNDEF;
     }
-    memcpy(nb, s, n);
-    nb[n] = '\0';
-    if (XML_SetBase(po->p, nb) != XML_STATUS_OK) {
-        free(nb);
-        api->raise(vm, "pyexpat: set_base failed");
+    memcpy(nb.get(), s, n);
+    nb.get()[n] = '\0';
+    if (XML_SetBase(po.p.get(), nb.get()) != XML_STATUS_OK) {
+        api->raise(vm, "pyexpat: set_base failed"); // nb 随作用域释放
         return PYL_UNDEF;
     }
-    free(po->base);
-    po->base = nb;
+    po.base = std::move(nb); // 换持：旧 base 由 MallocPtr 析构释放
     return PYL_NONE;
 }
 
 static pyl_value f_get_base(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    ParserObj *po = (ParserObj *)user;
+    ParserObj &po = *static_cast<ParserObj *>(user);
     const XML_Char *b;
     (void)ab;
     (void)nargs;
@@ -707,12 +726,12 @@ static pyl_value f_get_base(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
     parser_live(api, vm, po);
     if (api->pending(vm))
         return PYL_UNDEF;
-    b = XML_GetBase(po->p);
+    b = XML_GetBase(po.p.get());
     return b ? api->new_str(vm, b, strlen(b)) : PYL_NONE;
 }
 
 static pyl_value f_set_param(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
-    ParserObj *po = (ParserObj *)user;
+    ParserObj &po = *static_cast<ParserObj *>(user);
     int ok = 0, v;
     (void)ab;
     (void)kw;
@@ -730,7 +749,7 @@ static pyl_value f_set_param(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
             api->raise(vm, "pyexpat: set_param_entity_parsing expects int");
         return PYL_UNDEF;
     }
-    XML_SetParamEntityParsing(po->p, (enum XML_ParamEntityParsing)v);
+    XML_SetParamEntityParsing(po.p.get(), (enum XML_ParamEntityParsing)v);
     return api->new_int(vm, 1);
 }
 
@@ -738,7 +757,7 @@ static pyl_value f_set_param(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
 // "uri<sep>local<sep>prefix"，expatbuilder._parse_ns_name 已能解析三元组。
 static pyl_value f_set_return_ns_triplet(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw,
                                          void *user) {
-    ParserObj *po = (ParserObj *)user;
+    ParserObj &po = *static_cast<ParserObj *>(user);
     int ok = 0, on = 0;
     (void)ab;
     (void)kw;
@@ -747,7 +766,7 @@ static pyl_value f_set_return_ns_triplet(const pyl_ApiV1 *api, pyl_vm *vm, uint3
         return PYL_UNDEF; // 失败须返回 PYL_UNDEF 而非 0（L11）
     if (nargs >= 1)
         on = (int)api->as_int(vm, api->arg(vm, 0), &ok);
-    XML_SetReturnNSTriplet(po->p, on ? 1 : 0);
+    XML_SetReturnNSTriplet(po.p.get(), on ? 1 : 0);
     return api->new_int(vm, 1);
 }
 
@@ -755,7 +774,7 @@ static pyl_value f_cur_line(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
     (void)ab;
     (void)nargs;
     (void)kw;
-    XML_Parser p = parser_live(api, vm, (ParserObj *)user);
+    XML_Parser p = parser_live(api, vm, *static_cast<ParserObj *>(user));
     if (api->pending(vm))
         return PYL_UNDEF;
     if (!p)
@@ -766,7 +785,7 @@ static pyl_value f_cur_col(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
     (void)ab;
     (void)nargs;
     (void)kw;
-    XML_Parser p = parser_live(api, vm, (ParserObj *)user);
+    XML_Parser p = parser_live(api, vm, *static_cast<ParserObj *>(user));
     if (api->pending(vm))
         return PYL_UNDEF;
     if (!p)
@@ -777,7 +796,7 @@ static pyl_value f_cur_byte(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
     (void)ab;
     (void)nargs;
     (void)kw;
-    XML_Parser p = parser_live(api, vm, (ParserObj *)user);
+    XML_Parser p = parser_live(api, vm, *static_cast<ParserObj *>(user));
     if (api->pending(vm))
         return PYL_UNDEF;
     if (!p)
@@ -806,19 +825,15 @@ static pyl_value h_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, const c
     return PYL_NONE;
 }
 
-static void h_free(void *self) {
-    ParserObj *po = (ParserObj *)self;
-    if (po->p)
-        XML_ParserFree(po->p);
-    free(po->base);
-    free(po);
-}
+// GC 回收钩子：对象由 unique_ptr 建出、建盒成功即移交宿主，这里即属主析构
+// （~ParserObj 释放解析器与 base 副本；只释放 C 资源，不触 VM/api）。
+static void h_free(void *self) { delete static_cast<ParserObj *>(self); }
 
 // 搬迁 GC：回调期间 handlers 必须始终是当前地址（解析器回调可触发 GC）。
 static void h_mark_slots(pyl_vm *vm, void *self, pyl_mark_slots_fn cb, void *ud) {
-    ParserObj *po = (ParserObj *)self;
+    ParserObj *po = static_cast<ParserObj *>(self);
     (void)vm;
-    if (!po)
+    if (!po) // 防御：self 为空（建盒失败窗口）时无可枚举槽
         return;
     cb(ud, &po->ctx.handlers);
 }
@@ -842,38 +857,11 @@ static const pyl_obj_hooks HOOKS = {
     h_mark_slots,
 };
 
-// new_object 受保护：建盒本身走 gc_alloc，OOM 会抛异常；失败先释放刚建的解析器/对象再重抛
-typedef struct {
-    const pyl_ApiV1 *api;
-    const pyl_obj_hooks *hooks;
-    void *self;
-    pyl_value box;
-} NewObjReq;
-static int new_obj_cb(pyl_vm *vm, void *ud) {
-    NewObjReq *r = (NewObjReq *)ud;
-    r->box = r->api->new_object(vm, r->hooks, r->self);
-    return 0;
-}
-static pyl_value new_object_protected(const pyl_ApiV1 *api, pyl_vm *vm, const pyl_obj_hooks *hooks, void *self,
-                                      void (*on_fail)(void *)) {
-    NewObjReq r = {api, hooks, self, PYL_NONE};
-    pyl_value e = PYL_NONE;
-    if (api->pcall_native(vm, new_obj_cb, &r, &e)) {
-        if (on_fail)
-            on_fail(self);
-        api->raise_value(vm, e);
-        return PYL_UNDEF;
-    }
-    return r.box;
-}
-
 static pyl_value f_new_parser(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int nargs, pyl_kw *kw, void *user) {
     char enc[64];
     char sep[4];
     const char *encp = NULL;
     const char *sepp = NULL;
-    ParserObj *po;
-    XML_Parser p;
     (void)ab;
     (void)user;
     if (nargs >= 1) {
@@ -910,25 +898,25 @@ static pyl_value f_new_parser(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int
             return PYL_UNDEF;
         }
     }
-    p = sepp ? XML_ParserCreateNS(encp, (XML_Char)sepp[0]) : XML_ParserCreate(encp);
+    // 解析器句柄由 XmlParserPtr 持有：后续任何失败出口都自动 XML_ParserFree。
+    XmlParserPtr p(sepp ? XML_ParserCreateNS(encp, (XML_Char)sepp[0]) : XML_ParserCreate(encp));
     if (!p) {
         if (!p)
             api->raise(vm, "pyexpat: cannot create parser");
         return PYL_UNDEF;
     }
     // 事件 handler 不在此注册：f_parse 每次按 handlers 字典 apply_handlers（按需注册）。
-    XML_SetParamEntityParsing(p, XML_PARAM_ENTITY_PARSING_NEVER);
-    po = (ParserObj *)calloc(1, sizeof *po);
+    XML_SetParamEntityParsing(p.get(), XML_PARAM_ENTITY_PARSING_NEVER);
+    // 对象 OOM 走非抛出路径（本模块的错误协议是 pending + 返回哨兵）。
+    std::unique_ptr<ParserObj> po(new (std::nothrow) ParserObj());
     if (!po) {
-        XML_ParserFree(p);
         api->raise(vm, "pyexpat: out of memory");
         return PYL_UNDEF;
     }
-    po->p = p;
-    po->ctx.handlers = PYL_NONE; // calloc 的 0 不是合法 Value：建盒前先定型
-    po->poisoned = 0;
+    po->p = std::move(p);
     (void)kw;
-    return new_object_protected(api, vm, &HOOKS, po, h_free);
+    pyl_value box;
+    return pylua::new_object_protected(api, vm, &HOOKS, po, &box) ? PYL_UNDEF : box;
 }
 
 extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }
