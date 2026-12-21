@@ -1076,6 +1076,13 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
             rt->ready.erase(rt->ready.begin() + (long)pick);
             if (!co || co->green_state == 3 || co->green_state == 1 || co->green_state == 2)
                 continue;
+            // 先做可能分配/触发 GC 的上下文切换与计数，再取走唤醒值：唤醒值取走前位于
+            // co->green_wake（GC 根），取走后只以裸 Value 传给 pyl_resume（其入口立即落到 resume_arg）。
+            green_context_set_current(vm, co->green_context);
+            co->green_preempted = 0;
+            co->green_run_count++;
+            rt->context_switches++;
+            green_trace(vm, rt, co, GT_RUN, co->green_priority);
             Value arg = co->green_wake;
             bool is_err = co->green_wake_kind != 0;
             co->green_wake = VAL_NONE;
@@ -1085,11 +1092,6 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                 gc_barrier(vm, (GCObject *)co, arg);
                 arg = VAL_NONE;
             }
-            green_context_set_current(vm, co->green_context);
-            co->green_preempted = 0;
-            co->green_run_count++;
-            rt->context_switches++;
-            green_trace(vm, rt, co, GT_RUN, co->green_priority);
             bool err = false;
             Value r = pyl_resume(vm, co, arg, &err);
             // 先落盘返回值/异常到 co 字段（GC 根），再做可能分配/触发 GC 的 context 捕获，
