@@ -13,11 +13,15 @@ bool pyl_c_stack_over_budget(const VM &vm) {
     uintptr_t low = 0, high = 0;
     // 阶段3：当前运行在独立 Fiber C 栈时，使用该 FiberContext 的栈界判断；
     // 不能拿线程栈锚点与 Fiber 栈地址相减（会误判 C 栈耗尽）。
-    if (vm.co && vm.co->fiber_ctx) {
-        uintptr_t flo = vm.co->fiber_ctx->stack_low();
-        uintptr_t fhi = vm.co->fiber_ctx->stack_high();
+    // stackless generator 自身无 fiber_ctx：沿 prev 链找所在 Fiber（main_co/Fiber/GreenThread）。
+    for (Coroutine *c = vm.co; c; c = c->prev) {
+        if (!c->fiber_ctx)
+            continue;
+        uintptr_t flo = c->fiber_ctx->stack_low();
+        uintptr_t fhi = c->fiber_ctx->stack_high();
         if (flo && fhi && cur >= flo && cur < fhi)
             return (cur - flo) < PYL_C_STACK_MARGIN;
+        break;
     }
 #ifdef _WIN32
     static thread_local uintptr_t t_lo = 0, t_hi = 0;
@@ -394,6 +398,7 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     co->pending_exc = VAL_NONE;
     co->err_flag = 0;
     co->asyncgen = 0;
+    co->stackless = 0; // 默认 Fiber/GreenThread 栈式；普通生成器调用点显式置 1
     co->may_young = 1; // 新建：字段/栈可能持有幼年引用，先按"需要扫描"处理
     co->fiber_ctx = nullptr; // 阶段3：Fiber C 栈上下文在首次 resume lazy 创建
     co->green_mode = 0;
@@ -687,9 +692,9 @@ static void fiber_run_cleanup(VM &vm, Coroutine *co) {
 // Fiber 入口：在独立 C 栈上运行生成器/协程的 VM 执行循环。
 // 每次 yield 后 pylV_execute 返回 ExecOutcome{yielded=1}，本循环切回 caller；
 // 下次 resume 再切回本 Fiber，重复调用 pylV_execute 从 co->pc 继续。
-static void fiber_coroutine_entry(void *arg) {
-    Coroutine *co = (Coroutine *)arg;
-    VM &vm = *g_fiber_vm;
+// stackless=true：普通生成器/async 协程无 FiberContext，每次 resume 直接在本层执行一个
+// 执行片，yield 时把状态留在 Coroutine 后返回调用方 C 栈（不再 switch_to）。
+static void coroutine_entry_body(VM &vm, Coroutine *co, bool stackless) {
     const uint32_t co_roots_n0 = co->roots_n;
     bool err = false;
     Value out = VAL_NONE;
@@ -715,6 +720,7 @@ static void fiber_coroutine_entry(void *arg) {
         return;
     }
 
+    bool first_exec = (co->gen_func != VAL_NONE);
     try {
         if (co->gen_func != VAL_NONE) { // 惰性首帧
             List *la = co->gen_args;
@@ -740,7 +746,6 @@ static void fiber_coroutine_entry(void *arg) {
             co->yield_value = VAL_NONE;
             co->pc = co->ci->proto->code;
         }
-        bool first_exec = true;
         for (;;) {
             if (!first_exec && __builtin_expect(vm.mon_any != 0, 0) && co->ci && co->ci->proto &&
                 ci_started(co->ci)) {
@@ -761,6 +766,8 @@ static void fiber_coroutine_entry(void *arg) {
             pyl_addr_root_land(vm, addr0);
             if (ex.yielded) {
                 co->roots_n = co_roots_n0;
+                if (stackless)
+                    return; // 状态已留在 Coroutine（pc/ci/status/yield_value），调用方栈继续
                 Coroutine *caller = co->prev;
                 FiberContext *cc = fib_ensure_ctx(vm, caller);
                 co->fiber_ctx->switch_to(*cc);
@@ -821,6 +828,11 @@ static void fiber_coroutine_entry(void *arg) {
     // return 后 FiberContext trampoline 标记 finished 并切回 resume_ctx(caller)。
 }
 
+static void fiber_coroutine_entry(void *arg) {
+    Coroutine *co = (Coroutine *)arg;
+    coroutine_entry_body(*g_fiber_vm, co, false);
+}
+
 Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored) {
     // 「传不钉」契约：到下方 `co->resume_arg = arg` 之前不得有任何重入。
 #ifdef PYLUA_APICHECK
@@ -839,11 +851,16 @@ Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored) {
     co->may_young = 1;
 
     Coroutine *caller = vm.co;
-    FiberContext *caller_ctx = fib_ensure_ctx(vm, caller);
-    FiberContext *co_ctx = fib_ensure_ctx(vm, co);
-    if (!caller_ctx || !co_ctx) {
-        *errored = true;
-        return pyl_make_exc(vm, EXC_RUNTIME, "fiber context unavailable");
+    const bool stackless = co->stackless != 0;
+    FiberContext *caller_ctx = nullptr;
+    FiberContext *co_ctx = nullptr;
+    if (!stackless) {
+        caller_ctx = fib_ensure_ctx(vm, caller);
+        co_ctx = fib_ensure_ctx(vm, co);
+        if (!caller_ctx || !co_ctx) {
+            *errored = true;
+            return pyl_make_exc(vm, EXC_RUNTIME, "fiber context unavailable");
+        }
     }
 
     ResumeFrame rf;
@@ -879,8 +896,12 @@ Value pyl_resume(VM &vm, Coroutine *co, Value arg, bool *errored) {
         co->pending_exc = VAL_NONE;
     }
 
-    g_fiber_vm = &vm;
-    caller_ctx->switch_to(*co_ctx);
+    if (stackless) {
+        coroutine_entry_body(vm, co, true);
+    } else {
+        g_fiber_vm = &vm;
+        caller_ctx->switch_to(*co_ctx);
+    }
 
     // 已切回 caller（yield 或死亡）；恢复 caller 的 VM/根水位。
     vm.co = caller;

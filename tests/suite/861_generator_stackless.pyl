@@ -1,0 +1,109 @@
+# 普通生成器/async 协程无栈快速路径：状态机语义、throw/close/yield from、与 Fiber 互操作。
+import asyncio
+import fiber
+import greenthread as gt
+
+
+def g1():
+    x = yield 1
+    y = yield x + 1
+    return y + 10
+
+
+g = g1()
+print('stackless', fiber._stackless(g))
+
+
+def dummy():
+    return 1
+
+
+ff = fiber.Fiber(dummy)
+print('fiber-stackful', fiber._stackless(ff))
+print('g1', g.send(None), g.send(5), g.send(7))
+
+log = []
+
+
+def g2():
+    try:
+        try:
+            yield 'a'
+        except ValueError:
+            yield 'b'
+    finally:
+        log.append('fin')
+
+
+g2o = g2()
+print('g2', g2o.send(None), g2o.throw(ValueError('x')), g2o.send(None) if False else 'closed')
+g2o.close()
+print('g2-finally', log)
+
+log2 = []
+
+
+def gclose():
+    try:
+        yield 1
+    finally:
+        log2.append('cleanup')
+        raise GeneratorExit()
+
+
+gc1 = gclose()
+print('gclose', gc1.send(None), gc1.close(), log2)
+
+
+def inner():
+    v = yield 'i1'
+    return v + 1
+
+
+def outer():
+    r = yield from inner()
+    yield r
+
+
+o = outer()
+print('yield-from', o.send(None), o.send(9), o.send(None))
+
+
+def gpep():
+    raise StopIteration('boom')
+    yield 1
+
+
+gp = gpep()
+try:
+    gp.send(None)
+    print('pep479 none')
+except RuntimeError:
+    print('pep479 RuntimeError')
+
+
+def giter(n):
+    for i in range(n):
+        yield i
+
+
+def fiber_target():
+    return sum(giter(5))
+
+
+print('in-fiber', gt.run_until_complete(fiber_target))
+
+
+async def agen():
+    yield 1
+    yield 2
+
+
+async def amain():
+    out = []
+    async for x in agen():
+        out.append(x)
+    return out
+
+
+print('asyncgen', asyncio.run(amain()))

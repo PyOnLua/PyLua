@@ -73,6 +73,7 @@ bool fiber_runtime_create(FiberCore *f, FiberKind kind, void (*entry)(FiberCore 
     f->err_flag = 0;
     f->may_young = 0;
     f->asyncgen = (kind == FK_ASYNCGEN) ? 1 : 0;
+    f->stackless = 0;
     f->closing = 0;
     f->ex = FiberExecState{};
     f->sched = FiberScheduling{};

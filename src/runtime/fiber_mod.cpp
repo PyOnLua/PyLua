@@ -82,6 +82,14 @@ static Value nf_yield(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     return co->resume_arg;
 }
 
+static Value nf_stackless(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    if (nargs < 1 || !(v_is_ptr(vm.co->vs.slots[args_base]) &&
+                       v_ptr(vm.co->vs.slots[args_base])->tt == T_COROUTINE))
+        pyl_error(vm, EXC_TYPE, "_stackless() expected Coroutine");
+    Coroutine *co = (Coroutine *)v_ptr(vm.co->vs.slots[args_base]);
+    return co->stackless ? VAL_TRUE : VAL_FALSE;
+}
+
 static Value nf_current(VM &vm, uint32_t, int, Handle<Dict>) {
     if (!vm.co || vm.co == &vm.main_co)
         return VAL_NONE;
@@ -2261,6 +2269,7 @@ void rt_register_fiber(VM &vm) {
     stdlib_mod_fn(vm, m, "suspend", nf_yield);
     stdlib_mod_fn(vm, m, "current", nf_current);
     stdlib_mod_fn(vm, m, "alive", nf_alive);
+    stdlib_mod_fn(vm, m, "_stackless", nf_stackless);
     stdlib_mod_fn(vm, m, "_enable_preempt", nf_enable_preempt);
     stdlib_mod_fn(vm, m, "local_set", nf_local_set);
     stdlib_mod_fn(vm, m, "local_get", nf_local_get);

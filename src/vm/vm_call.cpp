@@ -912,6 +912,7 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
                 list_push(vm, la, co->vs.slots[func_idx + 1 + i]);
             Coroutine *g = pyl_new_coroutine_tmp(vm, f, ::pyl::root_arg<List>(vm, la));
             g->asyncgen = (fn->p->flags & PF_ASYNCGEN) ? 1 : 0;
+            g->stackless = 1; // 普通生成器/async 协程：无 FiberContext 快速路径
             if (kw) {
                 // 首帧 bind_args 消费——曾整体丢掉致 await a2(1, y=2) 的 y 落默认参
                 stack_grow(vm, g, la->size + 3);

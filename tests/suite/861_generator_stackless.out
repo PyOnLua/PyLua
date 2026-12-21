@@ -1,0 +1,10 @@
+stackless True
+fiber-stackful False
+g1 1 6 17
+g2 a b closed
+g2-finally ['fin']
+gclose 1 None ['cleanup']
+yield-from i1 10 None
+pep479 RuntimeError
+in-fiber 10
+asyncgen [1, 2]

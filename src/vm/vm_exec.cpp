@@ -690,6 +690,7 @@ __attribute__((noinline)) static int vm_op_tailcall(VM &vm, Instruction inst, In
                 list_push(vm, la, co->vs.slots[fi + 1 + i]);
             Coroutine *g = pyl_new_coroutine_tmp(vm, fv, ::pyl::root_arg<List>(vm, la));
             g->asyncgen = (((Function *)fo)->p->flags & PF_ASYNCGEN) ? 1 : 0;
+            g->stackless = 1; // 普通生成器/async 协程：无 FiberContext 快速路径
             if (kw) {
                 stack_grow(vm, g, la->size + 3);
                 for (uint32_t i = 0; i <= la->size; i++)

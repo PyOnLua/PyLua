@@ -1171,6 +1171,7 @@ struct FiberCore {
     // resume 置 1，minor 栈扫描后按扫描结果清零；gen_*/roots 等小字段每轮照扫，不作判据。
     uint8_t may_young;
     uint8_t asyncgen;      // 1 = async generator（PF_ASYNCGEN）：协程对象提供 __aiter__/__anext__/asend/athrow/aclose
+    uint8_t stackless;     // 1 = 普通生成器/async 协程：无 FiberContext C 栈开关，pyl_resume 直接在调用方栈驱动
     uint32_t co_roots_idx; // 在 vm.gc.co_roots 中的下标（O(1) 摘除；UINT32_MAX = 未登记）
     Upvalue *open_upvals;  // 本协程栈上的开放 upvalue 降序链（per-Coroutine）
     FiberContext *fiber_ctx = nullptr; // 平台 C 栈上下文（阶段3接入；lazy 创建）
