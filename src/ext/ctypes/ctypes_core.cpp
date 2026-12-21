@@ -8,10 +8,16 @@
 // K_I64=7 K_U64=8 K_F32=9 K_F64=10 K_PTR=11 K_CP=12（c_char_p）底座：libffi 3.4.8
 // vendored（third_party/libffi；构建接线见 build.sh）。🔴 两条实证纪律：小返回类型 rvalue 一律 8
 // 字节暂存后窄化；dlmalloc 不独立编译。
+// 裸指针口径（《编码规范》§1）：所有权一律 RAII——CtBuf/CtType/CtClo 的缓冲与 libffi 资源、per-VM 状态
+// （CtState）、实参演组的堆拷贝都由属主持有；数据面按契约走整数地址（addr/kind/offset），由地址还原的
+// unsigned char*/void* 是二进制接口的借用指针（不拥有、不释放），属本插件的必要裸指针。
 #include "host/pylua_ext.h"
+#include "host/pylua_ext.hpp"
 
 #include <ffi.h>
 
+#include <memory>
+#include <new>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,7 +54,7 @@ enum {
 
 // wchar 转码器前置声明（定义见文件尾 wchar 族段；编组点散布全文件）
 static int64_t ct_utf8_to_wchar(const char *s, size_t n, wchar_t *out, size_t cap);
-static char *ct_wchar_to_utf8(const wchar_t *w, int64_t len, size_t *out_n);
+static bool ct_wchar_to_utf8(const wchar_t *w, int64_t len, pylua::MallocPtr<char> &out, size_t &out_n);
 static int64_t ct_wstrlen(const wchar_t *w, int64_t cap);
 #define CT_TYPE_ADDR_MIN 0x10000 // spec ≥ 此值 = CtType 地址（用户态地址恒 ≥64KB）
 
@@ -87,32 +93,38 @@ static ffi_type *ct_prim_ffi(int kind) {
 }
 
 // ---------------- T_PLUGIN 盒（keepalive 锚；数据面走整数地址） ----
-typedef struct {
-    unsigned char *data;
-    uint32_t size;
-} CtBuf;
+struct CtBuf {
+    pylua::MallocPtr<unsigned char[]> data; // 缓冲属主（析构 free）
+    uint32_t size = 0;
+};
 
-static void ct_buf_free(void *self) {
-    CtBuf *b = (CtBuf *)self;
-    free(b->data);
-    free(b);
-}
+static void ct_buf_free(void *self) { delete static_cast<CtBuf *>(self); }
 
 static const pyl_obj_hooks g_buf_hooks = {
     sizeof(g_buf_hooks), "ctypes.buffer", NULL, NULL, ct_buf_free, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
 };
 
-// 类型盒：ffi_type + 自有 elements 数组（struct/union 复合类型）。
-typedef struct {
-    ffi_type ft;         // type=FFI_TYPE_STRUCT
-    ffi_type **elements; // 自有 malloc（末元素 NULL）
-} CtType;
-
-static void ct_type_free(void *self) {
-    CtType *t = (CtType *)self;
-    free(t->elements);
-    free(t);
+// 缓冲盒建盒并组成 [box, addr]：b 由调用方的 unique_ptr 持有，建盒成功即移交宿主（GC 盒）；
+// 失败已登记 pending、b 随调用方作用域释放。box → new_list → list_push 之间只有分配、无 GC
+// 安全点：建出即入结果列表（零间隙交付）。
+static pyl_value ct_buf_box_result(const pyl_ApiV1 *api, pyl_vm *vm, std::unique_ptr<CtBuf> &b) {
+    unsigned char *data = b->data.get(); // 建盒成功后 b 即被移交，地址先取出
+    pyl_value box = PYL_NONE;
+    if (pylua::new_object_protected(api, vm, &g_buf_hooks, b, &box))
+        return PYL_UNDEF;
+    pyl_value out = api->new_list(vm);
+    api->list_push(vm, out, box);
+    api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)data));
+    return out;
 }
+
+// 类型盒：ffi_type + 自有 elements 数组（struct/union 复合类型）。
+struct CtType {
+    ffi_type ft{};                           // type=FFI_TYPE_STRUCT（零初始化）
+    pylua::MallocPtr<ffi_type *[]> elements; // 自有（末元素 NULL；析构 free）
+};
+
+static void ct_type_free(void *self) { delete static_cast<CtType *>(self); }
 
 static const pyl_obj_hooks g_type_hooks = {
     sizeof(g_type_hooks),
@@ -158,27 +170,43 @@ typedef struct CtCifEnt {
     ffi_cif cif;
 } CtCifEnt;
 
-typedef struct {
-    const struct pyl_ApiV1 *api; // 析构期释放 clo_roots 持久句柄
-    pyl_vm *vm;
-    pyl_value clo_roots;
-    uint32_t *clo_free;
-    uint32_t clo_free_n;
-    uint32_t clo_free_cap;
-    uint32_t clo_free_dirty; // [dirty,n) 是"根表条目尚未清"的空闲槽（每槽只清一次）
-    void *dead_clos;         // 盒已回收但仍在 ffi_call 窗内的闭包（回调可能再被 C 调用）
-    int c_call_depth;        // f_call_function 的 ffi_call 嵌套深度
-    void *libs[CT_MAX_LIBS]; // 本 VM 的目标库句柄表（按句柄去重；库永不 dlclose）
-    int nlibs;
-    CtCifEnt *cif_cache; // 懒分配（calloc），ct_state_free 释放
-} CtState;
+struct CtClo;   // 定义见 CFUNCTYPE 段
+struct CtState; // 定义见下
+static void ct_clo_drain_dead(CtState *st); // ffi_call 窗出口 / VM 析构时回收延迟闭包
+
+// per-VM 状态：所有权归 VM（vm_state_set 登记，析构回调 ct_state_free → ~CtState）。
+struct CtState {
+    const struct pyl_ApiV1 *api = nullptr; // 析构期释放 clo_roots 持久句柄
+    pyl_vm *vm = nullptr;
+    pyl_value clo_roots = PYL_NONE;
+    pylua::MallocPtr<uint32_t[]> clo_free;      // 闭包根空闲槽栈（realloc 增长；析构 free）
+    uint32_t clo_free_n = 0;
+    uint32_t clo_free_cap = 0;
+    uint32_t clo_free_dirty = 0; // [dirty,n) 是"根表条目尚未清"的空闲槽（每槽只清一次）
+    struct CtClo *dead_clos = nullptr; // 盒已回收但仍在 ffi_call 窗内的闭包单链（借用：各闭包自管释放时机）
+    int c_call_depth = 0;               // f_call_function 的 ffi_call 嵌套深度
+    void *libs[CT_MAX_LIBS] = {};       // 本 VM 的目标库句柄表（按句柄去重；库永不 dlclose）
+    int nlibs = 0;
+    pylua::MallocPtr<CtCifEnt> cif_cache; // 懒分配（calloc），析构释放；条目数组固定不搬
+
+    // 状态析构在 VM 的 GC 对象全清之后（free 钩子仍可用本状态）。
+    // ffi_call 窗内延迟释放的闭包：VM 析构时 c_call_depth 必为 0，先排空再释放状态，
+    // 否则这些 CtClo + ffi_closure 永久泄漏（它们已不在 GC 盒里，没人再调 free 钩子）。
+    // clo_roots 由 handle_retain_slot 升级为持久句柄（refs=1）：本模块只在 VM 生命周期内
+    // 持有它，析构时必须配对 release。状态回调先于 abi_handles_destroy 执行，表仍有效。
+    ~CtState() {
+        ct_clo_drain_dead(this);
+        if (api && vm && clo_roots != PYL_NONE && clo_roots != 0)
+            api->handle_release(vm, clo_roots);
+    }
+};
 
 static CtCifEnt *ct_cif_cache(CtState *st) {
     if (!st)
         return NULL;
     if (!st->cif_cache)
-        st->cif_cache = (CtCifEnt *)calloc(CT_CIF_CACHE_N, sizeof(CtCifEnt));
-    return st->cif_cache;
+        st->cif_cache.reset((CtCifEnt *)calloc(CT_CIF_CACHE_N, sizeof(CtCifEnt)));
+    return st->cif_cache.get();
 }
 static uint64_t ct_cif_hash(const int64_t *ks, uint32_t n, int64_t rspec, int32_t nfixed) {
     uint64_t h = 1469598103934665603ull;
@@ -192,24 +220,11 @@ static uint64_t ct_cif_hash(const int64_t *ks, uint32_t n, int64_t rspec, int32_
 
 static const char ct_state_key = 0; // 状态槽 key（地址身份）
 
+// 可空观察指针（宿主 C ABI vm_state_get 的出值；各调用点自行判空）
 static CtState *ct_state(const pyl_ApiV1 *api, pyl_vm *vm) { return (CtState *)api->vm_state_get(vm, &ct_state_key); }
-static void ct_clo_drain_dead(CtState *st); // 定义在 CtClo 段（ffi_call 窗出口回收延迟闭包）
 
-static void ct_state_free(void *p) {
-    CtState *st = (CtState *)p;
-    if (!st)
-        return;
-    // ffi_call 窗内延迟释放的闭包：VM 析构时 c_call_depth 必为 0，先排空再释放状态，
-    // 否则这些 CtClo + ffi_closure 永久泄漏（它们已不在 GC 盒里，没人再调 free 钩子）。
-    ct_clo_drain_dead(st);
-    // clo_roots 由 handle_retain_slot 升级为持久句柄（refs=1）：本模块只在 VM 生命周期内
-    // 持有它，析构时必须配对 release。状态回调先于 abi_handles_destroy 执行，表仍有效。
-    if (st->api && st->vm && st->clo_roots != PYL_NONE && st->clo_roots != 0)
-        st->api->handle_release(st->vm, st->clo_roots);
-    free(st->cif_cache);
-    free(st->clo_free);
-    free(st);
-}
+// VM 状态析构回调（C ABI）：资源回收在 ~CtState
+static void ct_state_free(void *p) { delete static_cast<CtState *>(p); }
 
 static void *ct_lib_open(const char *path, char *err, size_t errcap) {
     // 句柄去重交 OS loader（同路径 LoadLibrary/dlopen 返同句柄 + 引用计数）
@@ -255,6 +270,21 @@ static void ct_lib_close(void *h) {
 #endif
 }
 
+// 入库守卫：load_library 取到的库引用在入本 VM 库表之前由守卫持有，提前返回即还掉
+//（OS loader 按路径复用句柄并计数；入库后库常驻、VM 存活期不卸载）
+struct CtLibGuard {
+    void *h;
+    explicit CtLibGuard(void *lib) : h(lib) {}
+    ~CtLibGuard() { ct_lib_close(h); }
+    CtLibGuard(const CtLibGuard &) = delete;
+    CtLibGuard &operator=(const CtLibGuard &) = delete;
+    void *release() {
+        void *r = h;
+        h = NULL;
+        return r;
+    }
+};
+
 static void *ct_lib_sym(CtState *st, int handle, const char *name) {
     if (!st || handle < 0 || handle >= st->nlibs)
         return NULL;
@@ -274,10 +304,8 @@ static void ct_clo_free_push(CtState *st, uint32_t slot) {
         return;
     if (st->clo_free_n == st->clo_free_cap) {
         uint32_t ncap = st->clo_free_cap ? st->clo_free_cap * 2 : 16;
-        uint32_t *p = (uint32_t *)realloc(st->clo_free, (size_t)ncap * sizeof(uint32_t));
-        if (!p)
+        if (!pylua::realloc_owned(st->clo_free, (size_t)ncap * sizeof(uint32_t)))
             return; // 分配失败仅损失槽位复用，不影响正确性
-        st->clo_free = p;
         st->clo_free_cap = ncap;
     }
     st->clo_free[st->clo_free_n++] = slot;
@@ -290,66 +318,6 @@ static int ct_clo_free_pop(CtState *st, uint32_t *out_slot) {
     if (st->clo_free_dirty > st->clo_free_n)
         st->clo_free_dirty = st->clo_free_n;
     return 1;
-}
-
-// make_struct 的半成品释放（t 还没交给盒子时用；offs 可空）
-static void ct_free_type(CtType *t, size_t *offs) {
-    if (t)
-        free(t->elements);
-    free(offs);
-    free(t);
-}
-
-// new_object 的受保护包装：建盒本身走 gc_alloc，OOM 会抛异常。若直接调用，调用方手里
-// 刚 malloc 的 CtBuf/CtType/CtClo 会永久泄漏。失败时先跑 on_fail（就是各 hooks 的 free）
-// 再原样重抛，成功则所有权移交 GC 盒。
-typedef struct {
-    const pyl_ApiV1 *api;
-    const pyl_obj_hooks *h;
-    void *self;
-    pyl_value box;
-} CtNewObjCtx;
-static int ct_new_obj_cb(pyl_vm *vm, void *ud) {
-    CtNewObjCtx *x = (CtNewObjCtx *)ud;
-    x->box = x->api->new_object(vm, x->h, x->self);
-    return 0;
-}
-static pyl_value ct_new_obj_protected(const pyl_ApiV1 *api, pyl_vm *vm, const pyl_obj_hooks *h, void *self,
-                                      void (*on_fail)(void *), void *fail_ud) {
-    CtNewObjCtx x = {api, h, self, PYL_NONE};
-    pyl_value e = PYL_NONE;
-    if (api->pcall_native(vm, ct_new_obj_cb, &x, &e)) {
-        if (on_fail)
-            on_fail(fail_ud);
-        api->raise_value(vm, e);
-        return PYL_UNDEF; // C 帧正常返回；pending 由 ext 边界重抛
-    }
-    return x.box;
-}
-
-// new_str 受保护：转码缓冲跨 new_str 的 OOM 异常时先释放再重抛
-typedef struct {
-    const pyl_ApiV1 *api;
-    const char *p;
-    size_t n;
-    pyl_value out;
-} CtStrReq;
-static int ct_str_cb(pyl_vm *vm, void *ud) {
-    CtStrReq *r = (CtStrReq *)ud;
-    r->out = r->api->new_str(vm, r->p, r->n);
-    return 0;
-}
-static pyl_value ct_new_str_protected(const pyl_ApiV1 *api, pyl_vm *vm, const char *p, size_t n,
-                                      void (*on_fail)(void *), void *fail_ud) {
-    CtStrReq r = {api, p, n, PYL_NONE};
-    pyl_value e = PYL_NONE;
-    if (api->pcall_native(vm, ct_str_cb, &r, &e)) {
-        if (on_fail)
-            on_fail(fail_ud);
-        api->raise_value(vm, e);
-        return PYL_UNDEF; // C 帧正常返回；pending 由 ext 边界重抛
-    }
-    return r.out;
 }
 
 // ArgumentError 抛出（脚本层在模块上回挂 ArgumentError 类后生效；缺失回落 RuntimeError）
@@ -376,6 +344,18 @@ static void ct_raise_arg(const pyl_ApiV1 *api, pyl_vm *vm, const char *fmt, ...)
         }
     }
     api->raise(vm, "ctypes argument error: %s", msg); // 回落 RuntimeError
+}
+
+// wchar 缓冲 → UTF-8 str 值：转码缓冲由属主持有（作用域末释放）；new_str 非抛出
+//（OOM 只登记 pending 并返回哨兵），无需再包 pcall
+static pyl_value ct_wstr_value(const pyl_ApiV1 *api, pyl_vm *vm, const wchar_t *w, int64_t len, const char *who) {
+    size_t un = 0;
+    pylua::MallocPtr<char> u;
+    if (!ct_wchar_to_utf8(w, len, u, un)) {
+        api->raise(vm, "%s: out of memory", who);
+        return PYL_UNDEF;
+    }
+    return api->new_str(vm, u.get(), un);
 }
 
 // ---------------- 小工具 ----
@@ -525,27 +505,24 @@ static pyl_value f_load_library(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
     memcpy(pbuf, path, n);
     pbuf[n] = 0;
     char err[192] = {0};
-    void *h = ct_lib_open(pbuf, err, sizeof err);
-    if (!h) {
+    CtLibGuard h(ct_lib_open(pbuf, err, sizeof err));
+    if (!h.h) {
         char msg[320];
         snprintf(msg, sizeof msg, "could not load library '%s': %s", pbuf, err);
         api->raise(vm, "%s", msg);
         return PYL_UNDEF;
     }
-    // 本 VM 库表按句柄去重：OS loader 对同路径返同句柄，这里要把多取的那次引用还掉
+    // 本 VM 库表按句柄去重：OS loader 对同路径返同句柄，重复项由守卫在出口还掉多取的引用
     for (int i = 0; i < st->nlibs; i++) {
-        if (st->libs[i] == h) {
-            ct_lib_close(h);
+        if (st->libs[i] == h.h)
             return api->new_int(vm, i);
-        }
     }
     if (st->nlibs >= CT_MAX_LIBS) {
-        ct_lib_close(h);
         api->raise(vm, "load_library: too many libraries");
         return PYL_UNDEF;
     }
     int idx = st->nlibs;
-    st->libs[st->nlibs++] = h;
+    st->libs[st->nlibs++] = h.release(); // 移交状态表
     return api->new_int(vm, idx);
 }
 
@@ -594,47 +571,47 @@ static pyl_value f_make_buffer(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
         api->raise(vm, "make_buffer: bad size");
         return PYL_UNDEF;
     }
-    CtBuf *b = (CtBuf *)malloc(sizeof(CtBuf));
-    if (!b) {
-        api->raise(vm, "make_buffer: out of memory");
-        return PYL_UNDEF;
-    }
-    b->data = (unsigned char *)calloc(1, (size_t)sz + 8); // +8 尾垫（小返回 8B 写越界防护）
-    if (!b->data) {
-        free(b);
+    // b 由 unique_ptr 持有直到建盒成功（所有权移交 GC 盒）；任一失败出口自动释放
+    std::unique_ptr<CtBuf> b(new (std::nothrow) CtBuf());
+    if (b)
+        b->data.reset((unsigned char *)calloc(1, (size_t)sz + 8)); // +8 尾垫（小返回 8B 写越界防护）
+    if (!b || !b->data) {
         api->raise(vm, "make_buffer: out of memory");
         return PYL_UNDEF;
     }
     b->size = (uint32_t)sz;
-    pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
-    if (api->pending(vm))
-        return PYL_UNDEF; // on_fail 已释放 b
-    // box → new_list → list_push 之间只有分配、无 GC 安全点：建出即入结果列表
-    pyl_value out = api->new_list(vm); // 零间隙交付（规则 a）
-    api->list_push(vm, out, box);
-    api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)b->data));
-    return out;
+    return ct_buf_box_result(api, vm, b); // 零间隙交付（规则 a）
 }
 
-// make_struct 的受保护构造段：布局计算/offsets 列表/建盒全程可 OOM 长跳——
-// 放在 pcall_native 里，失败由外层统一释放 t/offs（盒子已接管则交给 ct_type_free 钩子）。
+// make_struct 的受保护构造段：布局计算/offsets 列表/建盒全程可 OOM 长跳——放在 pcall_native 里。
+// CtType（含 elements）与 offs 的属主就在回调栈内：任一失败出口自动释放；建盒成功后 t 移交
+// GC 盒（之后由 ct_type_free 钩子释放）。
 typedef struct {
     const pyl_ApiV1 *api;
     pyl_vm *vm;
-    CtType *t;
-    size_t *offs;
     int64_t n;
     int64_t want_size;
     int64_t want_align;
     pyl_value kinds;
     pyl_value offsets;
-    int owns_t; // 1 = t 已交给盒子（含建盒失败时 on_fail 已释放）
     pyl_value out;
 } MakeStructCtx;
 
 static int make_struct_build(pyl_vm *vm, void *ud) {
     MakeStructCtx *c = (MakeStructCtx *)ud;
     const pyl_ApiV1 *api = c->api;
+    std::unique_ptr<CtType> t(new (std::nothrow) CtType());
+    if (t)
+        t->elements.reset((ffi_type **)calloc((size_t)c->n + 1, sizeof(ffi_type *)));
+    pylua::MallocPtr<size_t[]> offs((size_t *)calloc((size_t)c->n + 1, sizeof(size_t)));
+    if (!t || !offs || !t->elements) {
+        api->raise(vm, "make_struct: out of memory");
+        return -1;
+    }
+    t->ft.size = 0;
+    t->ft.alignment = 0;
+    t->ft.type = FFI_TYPE_STRUCT;
+    t->ft.elements = t->elements.get();
     int err = 0;
     for (int64_t i = 0; i < c->n; i++) {
         pyl_value kv = api->getitem(vm, c->kinds, api->new_int(vm, i), &err);
@@ -653,18 +630,18 @@ static int make_struct_build(pyl_vm *vm, void *ud) {
             api->raise(vm, "make_struct: bad kind %lld", (long long)k);
             return -1;
         }
-        c->t->elements[i] = ft;
+        t->elements[i] = ft;
     }
-    c->t->elements[c->n] = NULL;
+    t->elements[c->n] = NULL;
 
-    ffi_status st = ffi_get_struct_offsets(FFI_DEFAULT_ABI, &c->t->ft, c->offs);
+    ffi_status st = ffi_get_struct_offsets(FFI_DEFAULT_ABI, &t->ft, offs.get());
     if (st != FFI_OK) {
         api->raise(vm, "make_struct: libffi layout failed (%d)", (int)st);
         return -1;
     }
-    if ((int64_t)c->t->ft.size != c->want_size || (int64_t)c->t->ft.alignment != c->want_align) {
-        api->raise(vm, "make_struct: layout mismatch with C ABI (size %zu vs %lld, align %u vs %lld)", c->t->ft.size,
-                   (long long)c->want_size, c->t->ft.alignment, (long long)c->want_align);
+    if ((int64_t)t->ft.size != c->want_size || (int64_t)t->ft.alignment != c->want_align) {
+        api->raise(vm, "make_struct: layout mismatch with C ABI (size %zu vs %lld, align %u vs %lld)", t->ft.size,
+                   (long long)c->want_size, t->ft.alignment, (long long)c->want_align);
         return -1;
     }
 
@@ -679,26 +656,23 @@ static int make_struct_build(pyl_vm *vm, void *ud) {
         }
         int ook = 0;
         int64_t want = api->as_int(vm, ov, &ook);
-        if (!ook || (int64_t)c->offs[i] != want) {
-            ct_raise_arg(api, vm, "make_struct: field %lld offset %zu != expected %lld", (long long)i, c->offs[i],
+        if (!ook || (int64_t)offs[i] != want) {
+            ct_raise_arg(api, vm, "make_struct: field %lld offset %zu != expected %lld", (long long)i, offs[i],
                          (long long)want);
             return -1;
         }
-        api->list_push(vm, ol, api->new_int(vm, (int64_t)c->offs[i]));
+        api->list_push(vm, ol, api->new_int(vm, (int64_t)offs[i]));
     }
-    free(c->offs);
-    c->offs = NULL;
-    // 建盒失败时 ct_new_obj_protected 会先跑 ct_type_free(t)；先置 owns_t 避免外层二次释放。
-    c->owns_t = 1;
-    pyl_value box = ct_new_obj_protected(api, vm, &g_type_hooks, c->t, ct_type_free, c->t);
-    if (api->pending(vm))
-        return -1; // on_fail 已释放 c->t，勿再解引用
+    CtType *tp = t.get(); // 借用：建盒成功后对象归 GC 盒，地址仍要回传
+    pyl_value box = PYL_NONE;
+    if (pylua::new_object_protected(api, vm, &g_type_hooks, t, &box))
+        return -1;
     // box → new_list → list_push 之间只有分配、无 GC 安全点：建出即入结果列表
     pyl_value out = api->new_list(vm);
     api->list_push(vm, out, box);
-    api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)c->t));
-    api->list_push(vm, out, api->new_int(vm, (int64_t)c->t->ft.size));
-    api->list_push(vm, out, api->new_int(vm, (int64_t)c->t->ft.alignment));
+    api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)tp));
+    api->list_push(vm, out, api->new_int(vm, (int64_t)tp->ft.size));
+    api->list_push(vm, out, api->new_int(vm, (int64_t)tp->ft.alignment));
     api->list_push(vm, out, ol); // ol 经 out 持根
     c->out = out;
     return 0;
@@ -732,30 +706,9 @@ static pyl_value f_make_struct(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, in
         return PYL_UNDEF;
     }
 
-    CtType *t = (CtType *)calloc(1, sizeof(CtType));
-    if (!t) {
-        api->raise(vm, "make_struct: out of memory");
-        return PYL_UNDEF;
-    }
-    t->elements = (ffi_type **)calloc((size_t)n + 1, sizeof(ffi_type *));
-    size_t *offs = (size_t *)calloc((size_t)n + 1, sizeof(size_t));
-    if (!t->elements || !offs) {
-        free(t->elements);
-        free(offs);
-        free(t);
-        api->raise(vm, "make_struct: out of memory");
-        return PYL_UNDEF;
-    }
-    t->ft.size = 0;
-    t->ft.alignment = 0;
-    t->ft.type = FFI_TYPE_STRUCT;
-    t->ft.elements = t->elements;
-
-    MakeStructCtx ctx = {api, vm, t, offs, n, want_size, want_align, api->arg(vm, 0), api->arg(vm, 1), 0, PYL_NONE};
+    MakeStructCtx ctx = {api, vm, n, want_size, want_align, api->arg(vm, 0), api->arg(vm, 1), PYL_NONE};
     pyl_value exc = PYL_NONE;
     if (api->pcall_native(vm, make_struct_build, &ctx, &exc)) {
-        if (!ctx.owns_t)
-            ct_free_type(ctx.t, ctx.offs);
         api->raise_value(vm, exc);
         return PYL_UNDEF; // C 帧正常返回；pending 由 ext 边界重抛
     }
@@ -821,19 +774,7 @@ static pyl_value f_getfield(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int n
         const wchar_t *w = *(const wchar_t *const *)p;
         if (!w)
             return PYL_NONE;
-        size_t un = 0;
-        char *u = ct_wchar_to_utf8(w, ct_wstrlen(w, 1 << 20), &un);
-        if (!u) {
-            api->raise(vm, "getfield: out of memory");
-            return PYL_UNDEF;
-        }
-        {
-            pyl_value out = ct_new_str_protected(api, vm, u, un, free, u);
-            if (api->pending(vm))
-                return PYL_UNDEF; // on_fail 已释放 u
-            free(u);
-            return out;
-        }
+        return ct_wstr_value(api, vm, w, ct_wstrlen(w, 1 << 20), "getfield");
     }
     default:
         api->raise(vm, "getfield: bad kind %lld", (long long)kind);
@@ -1231,29 +1172,18 @@ static pyl_value f_call_function(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     int64_t ks[64];
     pyl_value argvs[64];
     alignas(16) unsigned char scratch[64][16];  // 每参编组暂存（16B 足容纳最大标量）
-    unsigned char *cp_copies[64];               // char_p 实参的 C 拷贝（调用后释放）
+    pylua::MallocPtr<unsigned char> cp_copies[64]; // char_p/wchar_p 实参的堆拷贝：属主数组，任一出口自动释放
     alignas(16) unsigned char cp_short[64][32]; // ≤31B 的 NUL 拷贝走栈，免 malloc/free
     int ncp = 0;
-// 非抛出 raise（v9）：清理本次调用的 C 资源后正常返回，pending 由 ext 边界重抛。
+// 非抛出 raise（v9）：登记 pending 后正常返回，由 ext 边界重抛；实参堆拷贝由 cp_copies 属主释放。
 #define CT_CALL_FAIL(...)                                                                                              \
     do {                                                                                                               \
-        for (int j = 0; j < ncp; j++)                                                                                  \
-            free(cp_copies[j]);                                                                                        \
         api->raise(vm, __VA_ARGS__);                                                                                   \
         return PYL_UNDEF;                                                                                              \
     } while (0)
 #define CT_CALL_ARG_FAIL(...)                                                                                          \
     do {                                                                                                               \
-        for (int j = 0; j < ncp; j++)                                                                                  \
-            free(cp_copies[j]);                                                                                        \
         ct_raise_arg(api, vm, __VA_ARGS__);                                                                            \
-        return PYL_UNDEF;                                                                                              \
-    } while (0)
-// 助手函数已登记 pending（如 ct_store_int 失败）：只清理资源并返回。
-#define CT_CALL_ABORT()                                                                                                \
-    do {                                                                                                               \
-        for (int j = 0; j < ncp; j++)                                                                                  \
-            free(cp_copies[j]);                                                                                        \
         return PYL_UNDEF;                                                                                              \
     } while (0)
 
@@ -1305,7 +1235,7 @@ static pyl_value f_call_function(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
             } else if (k == K_F32 || k == K_F64) {
                 double d = ct_arg_float(api, vm, a, "call_function");
                 if (api->pending(vm))
-                    CT_CALL_ABORT(); // ct_arg_float 已登记 pending
+                    return PYL_UNDEF; // ct_arg_float 已登记 pending
                 if (k == K_F32) {
                     *(float *)scratch[i] = (float)d;
                     av[i] = scratch[i];
@@ -1329,7 +1259,7 @@ static pyl_value f_call_function(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
                         CT_CALL_FAIL("call_function: out of memory");
                     ct_utf8_to_wchar(sp, sn, w, (size_t)need + 1);
                     w[need] = 0;
-                    cp_copies[ncp++] = (unsigned char *)w; // 与 char_p 同释放通道
+                    cp_copies[ncp++].reset((unsigned char *)w); // 与 char_p 同释放通道
                     *(uintptr_t *)scratch[i] = (uintptr_t)w;
                     av[i] = scratch[i];
                 } else {
@@ -1364,7 +1294,7 @@ static pyl_value f_call_function(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
                             c = (unsigned char *)malloc(bn + 1);
                             if (!c)
                                 CT_CALL_FAIL("call_function: out of memory");
-                            cp_copies[ncp++] = c;
+                            cp_copies[ncp++].reset(c);
                         }
                         if (bn)
                             memcpy(c, bp, bn);
@@ -1383,7 +1313,7 @@ static pyl_value f_call_function(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
             } else {
                 // 整数/指针族
                 if (ct_store_int(api, vm, a, (int)k, scratch[i], "call_function") < 0)
-                    CT_CALL_ABORT(); // ct_store_int 已登记 pending：清理本次调用的 C 资源后返回
+                    return PYL_UNDEF; // ct_store_int 已登记 pending：清理本次调用的 C 资源后返回
                 av[i] = scratch[i];
             }
         }
@@ -1449,35 +1379,22 @@ static pyl_value f_call_function(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     }
 
     // rvalue：🔴 小返回类型 8 字节暂存纪律；struct 返回 = max(size,8) 缓冲盒
-    pyl_value out = PYL_NONE;
     if (rspec >= CT_TYPE_ADDR_MIN) {
         CtType *t = (CtType *)(uintptr_t)rspec;
         size_t rs = t->ft.size < 8 ? 8 : t->ft.size;
-        CtBuf *b = (CtBuf *)malloc(sizeof(CtBuf));
-        if (!b)
+        // 返回值缓冲盒：建盒成功前由 unique_ptr 持有
+        std::unique_ptr<CtBuf> b(new (std::nothrow) CtBuf());
+        if (b)
+            b->data.reset((unsigned char *)calloc(1, rs + 8));
+        if (!b || !b->data)
             CT_CALL_FAIL("call_function: out of memory");
-        b->data = (unsigned char *)calloc(1, rs + 8);
-        if (!b->data) {
-            free(b);
-            b = nullptr;
-            CT_CALL_FAIL("call_function: out of memory");
-        }
         b->size = (uint32_t)t->ft.size;
         if (stt)
             stt->c_call_depth++;
-        ffi_call(cifp, (void (*)(void))(uintptr_t)faddr, b->data, av);
+        ffi_call(cifp, (void (*)(void))(uintptr_t)faddr, b->data.get(), av);
         if (stt && --stt->c_call_depth == 0)
             ct_clo_drain_dead(stt);
-        for (int j = 0; j < ncp; j++)
-            free(cp_copies[j]);
-        pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
-        if (api->pending(vm))
-            return PYL_UNDEF; // on_fail 已释放 b
-        // box → new_list → list_push 之间只有分配、无 GC 安全点
-        out = api->new_list(vm);
-        api->list_push(vm, out, box);
-        api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)b->data));
-        return out;
+        return ct_buf_box_result(api, vm, b); // 实参堆拷贝随 cp_copies 属主释放
     }
 
     alignas(16) unsigned char rscratch[16]; // 8B 纪律（+余量）
@@ -1487,8 +1404,6 @@ static pyl_value f_call_function(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     ffi_call(cifp, (void (*)(void))(uintptr_t)faddr, rscratch, av);
     if (stt && --stt->c_call_depth == 0)
         ct_clo_drain_dead(stt);
-    for (int j = 0; j < ncp; j++)
-        free(cp_copies[j]);
 
     switch (rspec) {
     case K_VOID:
@@ -1508,17 +1423,7 @@ static pyl_value f_call_function(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
         const wchar_t *w = *(const wchar_t *const *)rscratch;
         if (!w)
             return PYL_NONE;
-        size_t un = 0;
-        char *u = ct_wchar_to_utf8(w, ct_wstrlen(w, 1 << 20), &un);
-        if (!u) {
-            api->raise(vm, "call_function: out of memory");
-            return PYL_UNDEF;
-        }
-        pyl_value out = ct_new_str_protected(api, vm, u, un, free, u);
-        if (api->pending(vm))
-            return PYL_UNDEF; // on_fail 已释放 u
-        free(u);
-        return out;
+        return ct_wstr_value(api, vm, w, ct_wstrlen(w, 1 << 20), "call_function");
     }
     case K_WCHAR:
         return api->new_int(vm, (int64_t)(sizeof(wchar_t) == 2 ? *(uint16_t *)rscratch : *(uint32_t *)rscratch));
@@ -1569,29 +1474,19 @@ static pyl_value f_make_bytes_box(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab,
     }
     if (!p)
         p = "";
-    CtBuf *b = (CtBuf *)malloc(sizeof(CtBuf));
-    if (!b) {
-        api->raise(vm, "make_bytes_box: out of memory");
-        return PYL_UNDEF;
-    }
-    b->data = (unsigned char *)malloc(n + 1);
-    if (!b->data) {
-        free(b);
+    // b 由 unique_ptr 持有直到建盒成功（所有权移交 GC 盒）；任一失败出口自动释放
+    std::unique_ptr<CtBuf> b(new (std::nothrow) CtBuf());
+    if (b)
+        b->data.reset((unsigned char *)malloc(n + 1));
+    if (!b || !b->data) {
         api->raise(vm, "make_bytes_box: out of memory");
         return PYL_UNDEF;
     }
     if (n)
-        memcpy(b->data, p, n);
+        memcpy(b->data.get(), p, n);
     b->data[n] = 0;
     b->size = (uint32_t)n;
-    pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
-    if (api->pending(vm))
-        return PYL_UNDEF; // on_fail 已释放 b
-    // box → new_list → list_push 之间只有分配、无 GC 安全点
-    pyl_value out = api->new_list(vm);
-    api->list_push(vm, out, box);
-    api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)b->data));
-    return out;
+    return ct_buf_box_result(api, vm, b);
 }
 
 // read_cstr(addr:int, max:int=1MB) → bytes（string_at 通道；无 NUL 截到 max）
@@ -1624,9 +1519,15 @@ static pyl_value f_read_cstr(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
 
 // ---------------- CFUNCTYPE 回调 ----
 // 按 VM 归属的闭包根表（存放在 CtModEnt.clo_roots 上，经 _ctypes._clo_roots 保活）。
+// ffi_closure_alloc 的闭包内存属主（析构 ffi_closure_free；libffi 的 C 分配器，不能用 delete）
+struct CtFfiClosureFree {
+    void operator()(ffi_closure *c) const noexcept { ffi_closure_free(c); }
+};
+using CtFfiClosurePtr = std::unique_ptr<ffi_closure, CtFfiClosureFree>;
+
 typedef struct CtClo {
     ffi_cif cif;
-    ffi_closure *clo;
+    CtFfiClosurePtr clo; // 闭包内存 + 可执行代码页的属主（dispose 时释放）
     void *code;
     const pyl_ApiV1 *api; // 蹦床期的 api 表（进程级 const——零宿主符号耦合的替代）
     pyl_vm *vm;
@@ -1645,29 +1546,24 @@ typedef struct CtClo {
     int64_t rspec;
     int64_t aspecs[64];
     ffi_type *at_owns[65]; // cif.arg_types 的宿主：cif 存活期长于建栈帧（悬垂实证）
+
+    // 只做 C 侧回收（禁止任何 VM/api 调用——GC free 钩子与回调出口共用）：归还闭包根空闲槽；
+    // clo 随成员属主释放
+    ~CtClo() {
+        if (root_slot >= 0)
+            ct_clo_free_push(st, (uint32_t)root_slot);
+    }
 } CtClo;
 
-// C 侧资源释放（禁止任何 VM/api 调用——GC free 钩子与回调出口共用）。
-static void ct_clo_dispose(CtClo *c) {
-    if (!c)
-        return;
-    if (c->clo) {
-        ffi_closure_free(c->clo);
-        c->clo = NULL;
-    }
-    if (c->root_slot >= 0) {
-        ct_clo_free_push(c->st, (uint32_t)c->root_slot);
-        c->root_slot = -1;
-    }
-    free(c);
-}
+// C 侧资源释放（禁止任何 VM/api 调用——GC free 钩子与回调出口共用）：~CtClo 归还根槽并释放闭包
+static void ct_clo_dispose(CtClo *c) { delete c; }
 
 static void ct_clo_maybe_dispose(CtClo *c) {
     if (!c || !c->dead || c->active || c->deferred)
         return;
     // ffi_call 窗内：C 代码仍持有代码指针，可能再次回调——延迟到 f_call_function 返回。
     if (c->st && c->st->c_call_depth > 0) {
-        c->next_dead = (CtClo *)c->st->dead_clos;
+        c->next_dead = c->st->dead_clos;
         c->st->dead_clos = c;
         c->deferred = 1;
         return;
@@ -1677,12 +1573,12 @@ static void ct_clo_maybe_dispose(CtClo *c) {
 
 static void ct_clo_drain_dead(CtState *st) {
     while (st && st->dead_clos) {
-        CtClo *c = (CtClo *)st->dead_clos;
+        CtClo *c = st->dead_clos;
         st->dead_clos = c->next_dead;
         c->next_dead = NULL;
         c->deferred = 0;
         if (c->active) { // 理论上外层层已归零；防御性回挂
-            c->next_dead = (CtClo *)st->dead_clos;
+            c->next_dead = st->dead_clos;
             st->dead_clos = c;
             c->deferred = 1;
             break;
@@ -1817,32 +1713,33 @@ static void ct_clo_run(CtClo *c, pyl_value callable, pyl_value wrapper, void *re
             // struct 实参（按值）：ffi 给的是值指针 → 拷贝成 [box, addr]
             CtType *t = (CtType *)(uintptr_t)k;
             size_t sz = t->ft.size;
-            CtBuf *b = (CtBuf *)malloc(sizeof(CtBuf));
+            // b 在建盒成功前由 unique_ptr 持有（任一失败出口自动释放）
+            std::unique_ptr<CtBuf> b(new (std::nothrow) CtBuf());
+            unsigned char *data = nullptr;
             if (b) {
-                b->data = (unsigned char *)malloc(sz + 8);
-                if (b->data) {
-                    memcpy(b->data, p, sz);
-                    memset(b->data + sz, 0, 8);
-                    b->size = (uint32_t)sz;
-                    pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
-                    // box → pair → raw 之间只有分配、无 GC 安全点；失败时 on_fail 已释放 b
-                    if (api->pending(vm)) {
-                        v = PYL_UNDEF;
-                    } else {
-                        pyl_value pair = api->new_list(vm);
-                        if (api->pending(vm) || pair == PYL_UNDEF)
-                            return;
-                        if (api->list_push(vm, pair, box) != 0 || api->pending(vm))
-                            return;
-                        pyl_value addr = api->new_int_u64(vm, (uint64_t)(uintptr_t)b->data);
-                        if (api->pending(vm) || addr == PYL_UNDEF)
-                            return;
-                        if (api->list_push(vm, pair, addr) != 0 || api->pending(vm))
-                            return;
-                        v = pair;
-                    }
+                b->data.reset((unsigned char *)malloc(sz + 8));
+                data = b->data.get();
+            }
+            if (data) {
+                memcpy(data, p, sz);
+                memset(data + sz, 0, 8);
+                b->size = (uint32_t)sz;
+                pyl_value box = PYL_NONE;
+                if (pylua::new_object_protected(api, vm, &g_buf_hooks, b, &box)) {
+                    v = PYL_UNDEF;
                 } else {
-                    free(b);
+                    // box → pair → raw 之间只有分配、无 GC 安全点
+                    pyl_value pair = api->new_list(vm);
+                    if (api->pending(vm) || pair == PYL_UNDEF)
+                        return;
+                    if (api->list_push(vm, pair, box) != 0 || api->pending(vm))
+                        return;
+                    pyl_value addr = api->new_int_u64(vm, (uint64_t)(uintptr_t)data);
+                    if (api->pending(vm) || addr == PYL_UNDEF)
+                        return;
+                    if (api->list_push(vm, pair, addr) != 0 || api->pending(vm))
+                        return;
+                    v = pair;
                 }
             }
         } else if (k == K_F64) {
@@ -1856,11 +1753,9 @@ static void ct_clo_run(CtClo *c, pyl_value callable, pyl_value wrapper, void *re
             const wchar_t *w = *(const wchar_t *const *)p;
             if (w) {
                 size_t un = 0;
-                char *u = ct_wchar_to_utf8(w, ct_wstrlen(w, 1 << 20), &un);
-                if (u) {
-                    v = ct_new_str_protected(api, vm, u, un, free, u);
-                    if (!api->pending(vm))
-                        free(u); // 失败时 on_fail 已释放 u
+                pylua::MallocPtr<char> u;
+                if (ct_wchar_to_utf8(w, ct_wstrlen(w, 1 << 20), u, un)) {
+                    v = api->new_str(vm, u.get(), un); // 非抛出：失败返回哨兵且 pending 已登记
                 } else {
                     v = PYL_NONE;
                 }
@@ -2157,7 +2052,8 @@ static pyl_value f_make_closure(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
         return PYL_UNDEF;
     }
 
-    CtClo *c = (CtClo *)calloc(1, sizeof(CtClo));
+    // c 在建盒成功前由 unique_ptr 持有（任一失败出口自动释放）；之后所有权归 GC 盒
+    std::unique_ptr<CtClo> c(new (std::nothrow) CtClo());
     if (!c) {
         api->raise(vm, "make_closure: out of memory");
         return PYL_UNDEF;
@@ -2165,7 +2061,6 @@ static pyl_value f_make_closure(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
     c->api = api;
     c->vm = vm;
     c->st = st;
-    c->root_slot = -1;
     c->rspec = rspec;
     c->nfixed_specs = (int32_t)n;
     memcpy(c->at_owns, at, ((size_t)n + 1) * sizeof(ffi_type *));
@@ -2176,42 +2071,37 @@ static pyl_value f_make_closure(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, i
     c->owner_tid = pthread_self();
 #endif
     if (ffi_prep_cif(&c->cif, FFI_DEFAULT_ABI, n, rt, c->at_owns) != FFI_OK) {
-        free(c);
         api->raise(vm, "make_closure: ffi_prep_cif failed");
         return PYL_UNDEF;
     }
 
     void *code = NULL;
-    c->clo = (ffi_closure *)ffi_closure_alloc(sizeof(ffi_closure), &code);
+    c->clo.reset((ffi_closure *)ffi_closure_alloc(sizeof(ffi_closure), &code));
     if (!c->clo || !code) {
-        if (c->clo)
-            ffi_closure_free(c->clo);
-        free(c);
         api->raise(vm, "make_closure: ffi_closure_alloc failed");
         return PYL_UNDEF;
     }
     c->code = code;
-    if (ffi_prep_closure_loc(c->clo, &c->cif, ct_clo_bind, c, code) != FFI_OK) {
-        ffi_closure_free(c->clo);
-        free(c);
+    if (ffi_prep_closure_loc(c->clo.get(), &c->cif, ct_clo_bind, c.get(), code) != FFI_OK) {
         api->raise(vm, "make_closure: ffi_prep_closure_loc failed");
         return PYL_UNDEF;
     }
     {
         CloRootReq r;
         pyl_value e = PYL_NONE;
-        r.c = c;
+        r.c = c.get();
         r.callable = callable;
         r.wrapper = wrapper;
         if (api->pcall_native(vm, clo_root_cb, &r, &e)) {
-            ct_clo_free(c);
+            // 根登记失败：交给既有回收状态机（ffi_call 窗内按 dead 链延迟释放），不再由本作用域持有
+            ct_clo_free(c.release());
             api->raise_value(vm, e);
             return PYL_UNDEF; // C 帧正常返回；pending 由 ext 边界重抛
         }
     }
-    pyl_value box = ct_new_obj_protected(api, vm, &g_clo_hooks, c, ct_clo_free, c);
-    if (api->pending(vm))
-        return PYL_UNDEF; // on_fail 已释放 c
+    pyl_value box = PYL_NONE;
+    if (pylua::new_object_protected(api, vm, &g_clo_hooks, c, &box))
+        return PYL_UNDEF; // 失败：c 随属主释放（闭包内存 + 根槽归还）
     // box → new_list → list_push 之间只有分配、无 GC 安全点
     pyl_value out = api->new_list(vm);
     api->list_push(vm, out, box);
@@ -2290,12 +2180,13 @@ static int64_t ct_utf8_to_wchar(const char *s, size_t n, wchar_t *out, size_t ca
     return cnt;
 }
 
-// wchar 缓冲 → UTF-8 Str（语言侧字符串恒 UTF-8）。
-static char *ct_wchar_to_utf8(const wchar_t *w, int64_t len, size_t *out_n) {
+// wchar 缓冲 → UTF-8（语言侧字符串恒 UTF-8）。out 接管 malloc 缓冲（调用方按属主释放）；
+// false = OOM。
+static bool ct_wchar_to_utf8(const wchar_t *w, int64_t len, pylua::MallocPtr<char> &out, size_t &out_n) {
     size_t cap = (size_t)(len * 4 + 1);
     char *buf = (char *)malloc(cap);
     if (!buf)
-        return NULL;
+        return false;
     size_t o = 0;
     for (int64_t i = 0; i < len; i++) {
         uint32_t cp = (uint32_t)w[i];
@@ -2325,9 +2216,9 @@ static char *ct_wchar_to_utf8(const wchar_t *w, int64_t len, size_t *out_n) {
         }
     }
     buf[o] = 0;
-    if (out_n)
-        *out_n = o;
-    return buf;
+    out_n = o;
+    out.reset(buf);
+    return true;
 }
 
 // wchar 串长（NUL 终止扫描，cap 上限防护）
@@ -2366,30 +2257,22 @@ static pyl_value f_make_wstr_box(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, 
     if (need < 0) {
         api->raise(vm, "make_wstr_box: invalid UTF-8");
         return PYL_UNDEF;
-    }
-    wchar_t *w = (wchar_t *)malloc(((size_t)need + 1) * sizeof(wchar_t));
+    }    // 缓冲先由 w 持有，再移交缓冲盒 b；建盒成功前两者都在本作用域的属主手里
+    pylua::MallocPtr<wchar_t[]> w((wchar_t *)malloc(((size_t)need + 1) * sizeof(wchar_t)));
     if (!w) {
         api->raise(vm, "make_wstr_box: out of memory");
         return PYL_UNDEF;
     }
-    ct_utf8_to_wchar(s, n, w, (size_t)need + 1);
+    ct_utf8_to_wchar(s, n, w.get(), (size_t)need + 1);
     w[need] = 0;
-    CtBuf *b = (CtBuf *)malloc(sizeof(CtBuf));
+    std::unique_ptr<CtBuf> b(new (std::nothrow) CtBuf());
     if (!b) {
-        free(w);
         api->raise(vm, "make_wstr_box: out of memory");
         return PYL_UNDEF;
     }
-    b->data = (unsigned char *)w;
+    b->data.reset((unsigned char *)w.release()); // 所有权移交 b
     b->size = (uint32_t)(((size_t)need + 1) * sizeof(wchar_t));
-    pyl_value box = ct_new_obj_protected(api, vm, &g_buf_hooks, b, ct_buf_free, b);
-    if (api->pending(vm))
-        return PYL_UNDEF; // on_fail 已释放 b
-    // box → new_list → list_push 之间只有分配、无 GC 安全点
-    pyl_value out = api->new_list(vm);
-    api->list_push(vm, out, box);
-    api->list_push(vm, out, api->new_int_u64(vm, (uint64_t)(uintptr_t)w));
-    return out;
+    return ct_buf_box_result(api, vm, b);
 }
 
 // read_wstr(addr[, max_units]) → str（wstring_at 通道）
@@ -2415,21 +2298,8 @@ static pyl_value f_read_wstr(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int 
         api->raise(vm, "read_wstr: null address");
         return PYL_UNDEF;
     }
-    const wchar_t *w = (const wchar_t *)(uintptr_t)addr;
-    int64_t len = ct_wstrlen(w, mx);
-    size_t un = 0;
-    char *u = ct_wchar_to_utf8(w, len, &un);
-    if (!u) {
-        api->raise(vm, "read_wstr: out of memory");
-        return PYL_UNDEF;
-    }
-    {
-        pyl_value out = ct_new_str_protected(api, vm, u, un, free, u);
-        if (api->pending(vm))
-            return PYL_UNDEF; // on_fail 已释放 u
-        free(u);
-        return out;
-    }
+    const wchar_t *w = (const wchar_t *)(uintptr_t)addr; // 借用：调用方给出的地址
+    return ct_wstr_value(api, vm, w, ct_wstrlen(w, mx), "read_wstr");
 }
 
 // ---------------- 模块入口 ----
@@ -2449,19 +2319,19 @@ extern "C" pyl_value pyl_module__ctypes(const pyl_ApiV1 *api, pyl_vm *vm, uint32
     } else {
         clo_roots = api->new_list(vm);
         if (!st) {
-            st = (CtState *)calloc(1, sizeof(CtState));
-            if (!st) {
+            // st_owner 持有状态直到登记成功（失败出口自动析构）；登记后归 VM（经 ct_state_free）
+            std::unique_ptr<CtState> st_owner(new (std::nothrow) CtState());
+            if (!st_owner) {
                 api->raise(vm, "_ctypes: out of memory");
                 return PYL_UNDEF;
             }
-            st->api = api;
-            st->vm = vm;
-            if (api->vm_state_set(vm, &ct_state_key, st, ct_state_free) != 0) {
-                free(st);
+            st_owner->api = api;
+            st_owner->vm = vm;
+            if (api->vm_state_set(vm, &ct_state_key, st_owner.get(), ct_state_free) != 0) {
                 api->raise(vm, "_ctypes: cannot register VM state");
                 return PYL_UNDEF;
             }
-            st->clo_roots = PYL_NONE; // 未初始化变量不得被当成句柄
+            st = st_owner.release(); // clo_roots 初值即 PYL_NONE（成员初始化），不会被当成句柄
         }
         st->clo_roots = clo_roots;
         api->handle_retain_slot(vm, &st->clo_roots);
