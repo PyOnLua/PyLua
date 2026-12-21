@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include "../mm/value.h"
@@ -33,19 +35,36 @@ struct FiberHandle {
     bool operator!=(const FiberHandle &o) const { return !(*this == o); }
 };
 
+// 附加数据释放器：持创建时给定的释放函数（空 = 不拥有数据）。须定义在命名空间作用域——GCC 对
+// “嵌套在属主类里的删除器类型”求值 is_default_constructible 得到 false，unique_ptr 的默认构造会被
+// 判为不可用；也不可直接用函数指针做删除器（libstdc++ 不提供其默认构造）。
+struct EventDataDeleter {
+    void (*fn)(void *) = nullptr;
+    void operator()(void *p) const noexcept {
+        if (fn)
+            fn(p);
+    }
+};
+
 // 外部事件 payload 只放纯 C++ 数据/句柄；不得携带 VM Value/GCObject*。
-// 所有权：data 由提交方/接收方按约定管理；VM 主线程消费后负责释放或转换。
+// 附加数据（data）的所有权由 RAII 唯一持有：EventPayload 只移动不拷贝，析构经创建时给定的
+// 释放函数回收；入队 / 入 mailbox 即移交所有权，原持有者不得再触碰。VM 主线程消费后负责释放或转换。
 struct EventPayload {
     uint64_t a = 0; // task_id / config_version / message_id / error_code
     uint64_t b = 0; // wait_token / flags
-    void *data = nullptr;
-    void (*release)(void *data) = nullptr;
-    void clear() {
-        if (release && data)
-            release(data);
+    using Owner = std::unique_ptr<void, EventDataDeleter>;
+    Owner data;
+
+    EventPayload() = default;
+    EventPayload(const EventPayload &) = delete;
+    EventPayload &operator=(const EventPayload &) = delete;
+    EventPayload(EventPayload &&) noexcept = default;
+    EventPayload &operator=(EventPayload &&) noexcept = default;
+    // 移交一份附加数据的唯一所有权（release 为空 = 不拥有）。
+    void attach(void *p, void (*release)(void *)) noexcept { data = Owner(p, EventDataDeleter{release}); }
+    void clear() noexcept {
         a = b = 0;
-        data = nullptr;
-        release = nullptr;
+        data.reset();
     }
 };
 
@@ -59,7 +78,7 @@ struct FiberEvent {
     mm::Value vm_value = mm::VAL_NONE;
 };
 
-// 简单 FIFO Mailbox（VM 主线程独占；容量上限/背压由调用方检查）。
+// 简单 FIFO Mailbox（VM 主线程独占；容量上限/背压由调用方检查）。事件只移动：push 即移交所有权。
 struct FiberMailbox {
     std::deque<FiberEvent> events;
     uint32_t capacity = 0; // 0 = 无界（仅调试/早期）
@@ -68,10 +87,9 @@ struct FiberMailbox {
     bool push(FiberEvent ev) {
         if (capacity && events.size() >= capacity) {
             dropped++;
-            ev.payload.clear();
-            return false;
+            return false; // 形参析构时释放 payload
         }
-        events.push_back(ev);
+        events.push_back(std::move(ev));
         return true;
     }
     bool empty() const { return events.empty(); }
@@ -79,15 +97,11 @@ struct FiberMailbox {
     bool pop(FiberEvent &out) {
         if (events.empty())
             return false;
-        out = events.front();
+        out = std::move(events.front());
         events.pop_front();
         return true;
     }
-    void clear() {
-        for (auto &e : events)
-            e.payload.clear();
-        events.clear();
-    }
+    void clear() { events.clear(); } // 元素析构释放各自 payload
 };
 
 enum class WaitStatus : uint8_t { PENDING = 0, COMPLETED, CANCELLED };

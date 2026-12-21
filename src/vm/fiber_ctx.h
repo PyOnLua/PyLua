@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 namespace pyl {
 
@@ -42,7 +43,9 @@ class FiberContext {
 public:
     using Entry = void (*)(void *);
 
-    FiberContext() = default;
+    // 构造/析构均在 fiber_ctx.cpp 外联定义（pimpl 惯用法）：类内 defaulted 的构造需为成员析构
+    // 生成 EH 清理，会在 pimpl 不完整的 TU 里实例化 ~unique_ptr<FiberContextImpl>。
+    FiberContext();
     ~FiberContext();
     FiberContext(const FiberContext &) = delete;
     FiberContext &operator=(const FiberContext &) = delete;
@@ -71,7 +74,8 @@ public:
     size_t stack_size() const;
 
 private:
-    FiberContextImpl *impl_ = nullptr;
+    // pimpl 属主（RAII）：~FiberContext() 确定性释放；平台句柄/栈映射在释放 pimpl 前由 destroy() 回收。
+    std::unique_ptr<FiberContextImpl> impl_;
     friend struct FiberContextImpl;
 };
 

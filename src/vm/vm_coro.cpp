@@ -3,6 +3,7 @@
 #include "vm_internal.h"
 #include "../core/fiber_event.h"
 
+#include <memory>
 #include <new>
 
 namespace pyl {
@@ -622,22 +623,22 @@ static thread_local VM *g_fiber_vm = nullptr;
 bool pyl_fiber_ctx_init_main(VM &vm) {
     if (vm.main_co.fiber_ctx)
         return true;
-    FiberContext *ctx = new (std::nothrow) FiberContext();
+    // FiberContext 属主先由 unique_ptr 持有：init 失败确定性回收，成功后移交 main_co.fiber_ctx
+    // （GC 堆对象布局内的裸指针字段，由 pyl_fiber_ctx_destroy_main / gc_free_coroutine 释放）。
+    std::unique_ptr<FiberContext> ctx(new (std::nothrow) FiberContext());
     if (!ctx)
         return false;
-    if (!ctx->init_as_main()) {
-        delete ctx;
+    if (!ctx->init_as_main())
         return false;
-    }
-    vm.main_co.fiber_ctx = ctx;
+    vm.main_co.fiber_ctx = ctx.release();
     return true;
 }
 
 void pyl_fiber_ctx_destroy_main(VM &vm) {
     if (!vm.main_co.fiber_ctx)
         return;
-    vm.main_co.fiber_ctx->destroy();
-    delete vm.main_co.fiber_ctx;
+    // 接管所有权并先置空字段：~FiberContext（经 destroy()）完成平台回收与 pimpl 释放。
+    std::unique_ptr<FiberContext> ctx(vm.main_co.fiber_ctx);
     vm.main_co.fiber_ctx = nullptr;
 }
 
@@ -654,17 +655,15 @@ static FiberContext *fib_ensure_ctx(VM &vm, Coroutine *co) {
             pyl_throw_oom(vm, sizeof(FiberContext));
         return co->fiber_ctx;
     }
-    FiberContext *ctx = new (std::nothrow) FiberContext();
+    std::unique_ptr<FiberContext> ctx(new (std::nothrow) FiberContext());
     if (!ctx)
         pyl_throw_oom(vm, sizeof(FiberContext));
     size_t cstack_reserve = vm.fiber_limits.max_c_stack ? (size_t)vm.fiber_limits.max_c_stack : 0;
-    if (!ctx->create(fiber_coroutine_entry, co, cstack_reserve, 0, true)) {
-        delete ctx;
-        ctx = nullptr;
-        pyl_throw_oom(vm, sizeof(FiberContext));
-    }
-    co->fiber_ctx = ctx;
-    return ctx;
+    // fiber_coroutine_entry 的 void* 实参是协程的非拥有观察指针（协程非移动；存活期覆盖 Fiber）。
+    if (!ctx->create(fiber_coroutine_entry, co, cstack_reserve, 0, true))
+        pyl_throw_oom(vm, sizeof(FiberContext)); // ctx 由 unique_ptr 回收
+    co->fiber_ctx = ctx.release();
+    return co->fiber_ctx;
 }
 
 // Cleanup Registry：Fiber 正常结束/异常/关闭时逆序执行 defer 回调（异常静默丢弃）。

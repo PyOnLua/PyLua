@@ -31,7 +31,14 @@ struct ExecutorCore {
     uint64_t id = 0;
     uint32_t max_payload = 0;
     uint32_t queue_slot_size = 0;
-    void *queue = nullptr;
+    // 任务队列属主（thread_shared 队列的 C 句柄，自定义删除器 RAII）；worker 侧经注册表借用。
+    struct QueueDeleter {
+        void operator()(void *q) const noexcept {
+            if (q)
+                pyl_ts_internal_queue_destroy(q);
+        }
+    };
+    std::unique_ptr<void, QueueDeleter> queue;
     std::string script_dir;
     std::vector<std::thread> workers;
     std::mutex mu;
@@ -46,16 +53,30 @@ struct ExecutorCore {
     uint64_t next_task_id = 1;
     uint64_t pump_id = 0;
     uint32_t pump_gen = 0;
-    void *event_queue = nullptr; // 调度器事件队列句柄（set_pump 时由 VM 线程取得；worker 只经它投递）
-    void *aio_wake = nullptr;
+    // 调度器事件队列的非拥有观察句柄（set_pump 时由 VM 线程取得；worker 只经它投递）。
+    // 队列属于 VMEventDispatcher：vm_destroy 先 pyl_fiber_executor_destroy 再 pyl_event_destroy。
+    ExternalEventQueue *event_queue = nullptr;
+    // origin VM AioWake 引用（pyl_aio_warm + pyl_aio_wake_ref 取得；RAII 释放引用）。
+    struct WakeReleaser {
+        void operator()(void *w) const noexcept {
+            if (w)
+                pyl_aio_wake_unref(w);
+        }
+    };
+    std::unique_ptr<void, WakeReleaser> aio_wake;
     std::deque<CompletedEnt> completed;
+
+    ExecutorCore() = default;
+    ExecutorCore(const ExecutorCore &) = delete;
+    ExecutorCore &operator=(const ExecutorCore &) = delete;
+    ~ExecutorCore(); // 定义在 ex_stop_and_join 之后：属主销毁执行器的唯一收口
 };
 
 namespace {
 
 struct ExRegistry {
     std::mutex mu;
-    std::unordered_map<uint64_t, ExecutorCore *> cores;
+    std::unordered_map<uint64_t, ExecutorCore *> cores; // 非拥有：属主是源 VM 的 FiberExecRuntime::cores
     uint64_t next_id = 1;
 };
 
@@ -66,8 +87,8 @@ static ExRegistry &ex_reg() {
 }
 
 struct FiberExecRuntime {
-    VM *vm = nullptr;
-    std::unordered_map<uint64_t, ExecutorCore *> cores;
+    VM *vm = nullptr; // 非拥有：回指源 VM
+    std::unordered_map<uint64_t, std::unique_ptr<ExecutorCore>> cores; // 属主
 };
 
 static ExecutorCore *ex_find(uint64_t id) {
@@ -81,32 +102,39 @@ static void ex_wake_origin(ExecutorCore &core) {
     uint64_t pid = 0;
     uint32_t pgen = 0;
     void *wake = nullptr;
-    void *event_queue = nullptr;
+    ExternalEventQueue *event_queue = nullptr;
     {
         std::lock_guard<std::mutex> lk(core.mu);
         if (core.stopping || core.destroyed)
             return;
         pid = core.pump_id;
         pgen = core.pump_gen;
-        wake = core.aio_wake;
+        wake = core.aio_wake.get();
         event_queue = core.event_queue;
     }
     // 可能从 worker 线程调用：只经 set_pump 登记时取得的队列句柄投递，不读 VM（vm.event_disp 无同步）。
     if (event_queue && pid)
-        pyl_event_queue_post(event_queue, pid, pgen, (uint8_t)FiberEventType::WAKE, 0, 0, 0);
+        pyl_event_queue_post(*event_queue, pid, pgen, (uint8_t)FiberEventType::WAKE, 0, 0, 0);
     if (wake)
         pyl_aio_wake(wake);
 }
 
 struct WorkerStart {
-    ExecutorCore *core = nullptr;
+    ExecutorCore *core = nullptr; // 非拥有：源 VM 销毁执行器前必先 join 本 worker
     uint64_t exec_id = 0;
     std::string script_dir;
 };
 
-static void worker_thread_entry(WorkerStart *ws) {
+// worker VM 属主（vm_create/vm_destroy 是 C API 的一对出入口）。
+struct WorkerVmDeleter {
+    void operator()(VM *v) const noexcept { vm_destroy(v); }
+};
+
+// ws 由 unique_ptr 持有：线程构造失败时随 thread 内部副本析构释放，启动成功后在本函数出口释放。
+// worker VM 同样 RAII：保持“先销毁 worker VM、再通知源 VM 失败”的原有顺序。
+static void worker_thread_entry(std::unique_ptr<WorkerStart> ws) {
     ExecutorCore *core = ws->core;
-    VM *vm = vm_create();
+    std::unique_ptr<VM, WorkerVmDeleter> vm(vm_create());
     int rc = 2;
     if (vm) {
         if (!ws->script_dir.empty())
@@ -115,7 +143,7 @@ static void worker_thread_entry(WorkerStart *ws) {
         snprintf(src, sizeof(src), "import executor\nexecutor._worker_loop(%llu)\n",
                  (unsigned long long)ws->exec_id);
         rc = pyl_run_source(*vm, src, (uint32_t)strlen(src), "<executor-worker>");
-        vm_destroy(vm);
+        vm.reset();
     }
     if (rc != 0) {
         bool notify = false;
@@ -130,7 +158,6 @@ static void worker_thread_entry(WorkerStart *ws) {
         if (notify)
             ex_wake_origin(*core);
     }
-    delete ws;
 }
 
 static void ex_stop_and_join(ExecutorCore &core, bool join) {
@@ -193,16 +220,16 @@ static Value ex_create(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (max_payload > 0xFFFFFFFFll - 8)
         pyl_error(vm, EXC_VALUE, "executor slot_size too large");
     uint32_t qslot = (uint32_t)max_payload + 8u; // 8B task_id 头
-    ExecutorCore *core = new ExecutorCore();
+    // core 由 unique_ptr 持有到移交源 VM 的 FiberExecRuntime::cores 为止：任一失败出口（含 worker
+    // 线程构造失败）都经 ~ExecutorCore 完成 join 与释放。
+    std::unique_ptr<ExecutorCore> core(new ExecutorCore());
     core->max_payload = (uint32_t)max_payload;
     core->queue_slot_size = qslot;
     core->script_dir = vm.script_dir ? vm.script_dir : "";
-    core->queue = pyl_ts_internal_queue_create(vm, (uint32_t)max_pending, qslot);
-    void *wake = pyl_aio_warm(vm);
-    if (wake) {
-        pyl_aio_wake_ref(wake);
-        core->aio_wake = wake;
-    }
+    core->queue.reset(pyl_ts_internal_queue_create(vm, (uint32_t)max_pending, qslot));
+    core->aio_wake.reset(pyl_aio_warm(vm));
+    if (core->aio_wake)
+        pyl_aio_wake_ref(core->aio_wake.get());
     ExRegistry &reg = ex_reg();
     uint64_t exec_id = 0;
     {
@@ -211,16 +238,16 @@ static Value ex_create(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         if (exec_id == 0)
             exec_id = reg.next_id++;
         core->id = exec_id;
-        reg.cores[exec_id] = core;
+        reg.cores[exec_id] = core.get();
     }
     bool failed = false;
     try {
         for (int64_t i = 0; i < workers; ++i) {
-            WorkerStart *ws = new WorkerStart();
-            ws->core = core;
+            std::unique_ptr<WorkerStart> ws(new WorkerStart());
+            ws->core = core.get();
             ws->exec_id = exec_id;
             ws->script_dir = core->script_dir;
-            core->workers.emplace_back(worker_thread_entry, ws);
+            core->workers.emplace_back(worker_thread_entry, std::move(ws));
         }
     } catch (...) {
         failed = true;
@@ -231,12 +258,7 @@ static Value ex_create(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
             std::lock_guard<std::mutex> lk(reg.mu);
             reg.cores.erase(exec_id);
         }
-        if (core->aio_wake)
-            pyl_aio_wake_unref(core->aio_wake);
-        if (core->queue)
-            pyl_ts_internal_queue_destroy(core->queue);
-        delete core;
-        core = nullptr;
+        core.reset(); // ~ExecutorCore：join 幂等；随后释放 AioWake 引用与任务队列
         pyl_throw_oom(vm, 1024);
     }
     FiberExecRuntime *rt = (FiberExecRuntime *)vm.fiber_exec_rt;
@@ -245,7 +267,7 @@ static Value ex_create(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         rt->vm = &vm;
         vm.fiber_exec_rt = rt;
     }
-    rt->cores[exec_id] = core;
+    rt->cores[exec_id] = std::move(core);
     return pyl_int(vm, (int64_t)exec_id);
 }
 
@@ -285,7 +307,7 @@ static Value ex_submit(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
         } else {
             tid = core->next_task_id;
             memcpy(&frame[0], &tid, 8);
-            int rc = pyl_ts_internal_queue_push(core->queue, (const uint8_t *)frame.data(),
+            int rc = pyl_ts_internal_queue_push(core->queue.get(), (const uint8_t *)frame.data(),
                                                 (uint32_t)frame.size());
             if (rc == 0) {
                 core->next_task_id = tid + 1;
@@ -330,7 +352,7 @@ static Value ex_next_job(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
                 continue;
             }
             std::string job;
-            int rc = pyl_ts_internal_queue_pop(core->queue, job);
+            int rc = pyl_ts_internal_queue_pop(core->queue.get(), job);
             if (rc != 0) {
                 // 理论上 pending_jobs 与队列一致；异常时让出以免忙等
                 if (core->stopping && core->pending_jobs == 0)
@@ -396,7 +418,7 @@ static Value ex_set_pump(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     if (!core)
         return VAL_NONE;
     // 队列句柄只能在 VM 线程取得：先取再进锁（取消登记 fid=0 时清掉句柄）。
-    void *event_queue = fid ? pyl_event_queue_handle(vm) : nullptr;
+    ExternalEventQueue *event_queue = fid ? pyl_event_queue_handle(vm) : nullptr;
     std::lock_guard<std::mutex> lk(core->mu);
     core->pump_id = fid;
     core->pump_gen = (uint32_t)gen;
@@ -562,28 +584,28 @@ static Value ex_mod_classes(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {    i
 
 } // namespace
 
+// 属主（源 VM）销毁执行器的唯一收口：先停并 join 全部 worker（它们经注册表/WorkerStart 持有本对象的
+// 非拥有指针），随后成员按 RAII 释放 AioWake 引用与任务队列。调用方须先把执行器从 ExRegistry 摘除。
+ExecutorCore::~ExecutorCore() { ex_stop_and_join(*this, true); }
+
 // ---------------- 生命周期导出（pyl.h 声明） ----------------
 void pyl_fiber_executor_destroy(VM &vm) {
-    FiberExecRuntime *rt = (FiberExecRuntime *)vm.fiber_exec_rt;
+    // 先摘 VM 状态槽，再由局部 unique_ptr 释放运行时状态。
+    std::unique_ptr<FiberExecRuntime> rt((FiberExecRuntime *)vm.fiber_exec_rt);
     if (!rt)
         return;
     vm.fiber_exec_rt = nullptr;
     ExRegistry &reg = ex_reg();
     for (auto &kv : rt->cores) {
-        ExecutorCore *core = kv.second;
-        ex_stop_and_join(*core, true);
+        ExecutorCore *core = kv.second.get();
+        ex_stop_and_join(*core, true); // 先停/join 执行器 workers（会 post 事件/唤醒 aio），再销毁底座
         {
             std::lock_guard<std::mutex> lk(reg.mu);
             reg.cores.erase(kv.first);
         }
-        if (core->aio_wake)
-            pyl_aio_wake_unref(core->aio_wake);
-        if (core->queue)
-            pyl_ts_internal_queue_destroy(core->queue);
-        delete core;
     }
+    // ~ExecutorCore：join 幂等；随后释放 AioWake 引用与任务队列。
     rt->cores.clear();
-    delete rt;
 }
 
 void rt_register_fiber_executor(VM &vm) {

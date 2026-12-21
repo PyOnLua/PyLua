@@ -34,6 +34,8 @@
 
 namespace pyl {
 
+class ExternalEventQueue; // fiber_event.h：调度器事件队列（下方句柄声明用）
+
 inline Module *stdlib_new_module(VM &vm, const char *name) { return (Module *)v_ptr(native_register_module(vm, name)); }
 inline void stdlib_mod_fn(VM &vm, Module *m, const char *name, NativeFn fn) {
     pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, m->globals), name, fn);
@@ -52,9 +54,11 @@ inline int stdlib_ec_errno(const std::error_code &ec) {
 // 句柄必须由 VM 线程取得（随 pump 登记一并保存），工作线程只调用 pyl_event_queue_post，不得解引用
 // VM（vm.event_disp 的惰性创建/销毁与工作线程之间没有同步）。队列属于 VMEventDispatcher，
 // vm_destroy 先关闭 executor 与 _blocking 工作池，再 pyl_event_destroy。
-void *pyl_event_queue_handle(VM &vm);
-bool pyl_event_queue_post(void *queue_handle, uint64_t target_id, uint32_t target_gen, uint8_t type, uint64_t a,
-                          uint64_t b, uint64_t wait_token);
+// 句柄是队列的非拥有观察指针（ExternalEventQueue 不可拷贝，故不按引用传递生命周期）；调用方保存时
+// 用 ExternalEventQueue * 记录，post 时以引用传入。
+ExternalEventQueue *pyl_event_queue_handle(VM &vm);
+bool pyl_event_queue_post(ExternalEventQueue &queue, uint64_t target_id, uint32_t target_gen, uint8_t type,
+                          uint64_t a, uint64_t b, uint64_t wait_token);
 
 #define NA1()                                                                                                          \
     do {                                                                                                               \

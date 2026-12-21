@@ -119,11 +119,34 @@ struct FiberContextImpl {
     void *handle = nullptr;
 #else
     ucontext_t uc;
+    // 栈映射属主（RAII）：mmap（最低页 guard）或 malloc 回退；析构按来源释放。
     void *stack_mem = nullptr;
     size_t stack_map_size = 0;
     bool stack_mmap = false;
 #endif
     void finish_and_switch();
+
+    FiberContextImpl() = default;
+    ~FiberContextImpl() {
+#ifndef _WIN32
+        release_stack();
+#endif
+    }
+    FiberContextImpl(const FiberContextImpl &) = delete;
+    FiberContextImpl &operator=(const FiberContextImpl &) = delete;
+#ifndef _WIN32
+    void release_stack() noexcept {
+        if (!stack_mem)
+            return;
+        if (stack_mmap)
+            munmap(stack_mem, stack_map_size);
+        else
+            std::free(stack_mem);
+        stack_mem = nullptr;
+        stack_map_size = 0;
+        stack_mmap = false;
+    }
+#endif
 };
 
 static thread_local FiberContextImpl *tls_running = nullptr;
@@ -132,27 +155,26 @@ static inline size_t align_up(size_t v, size_t a) {
     return (v + a - 1) / a * a;
 }
 
-static void raw_switch_to(FiberContextImpl *from, FiberContextImpl *to) {
-    if (!to || !to->valid)
+static void raw_switch_to(FiberContextImpl &from, FiberContextImpl &to) {
+    if (!to.valid)
         std::abort();
 #if PYL_FIBER_ASAN
-    __sanitizer_start_switch_fiber(&from->asan_fake_stack, (const void *)to->stack_low,
-                                   to->stack_high > to->stack_low ? to->stack_high - to->stack_low
-                                                                  : 0);
+    __sanitizer_start_switch_fiber(&from.asan_fake_stack, (const void *)to.stack_low,
+                                   to.stack_high > to.stack_low ? to.stack_high - to.stack_low : 0);
 #endif
-    tls_running = to;
+    tls_running = &to;
 #ifdef _WIN32
-    if (!to->handle)
+    if (!to.handle)
         std::abort();
-    SwitchToFiber(to->handle);
+    SwitchToFiber(to.handle);
 #else
-    swapcontext(&from->uc, &to->uc);
+    swapcontext(&from.uc, &to.uc);
 #endif
-    tls_running = from;
+    tls_running = &from;
 #if PYL_FIBER_ASAN
     const void *old_bottom = nullptr;
     size_t old_size = 0;
-    __sanitizer_finish_switch_fiber(from->asan_fake_stack, &old_bottom, &old_size);
+    __sanitizer_finish_switch_fiber(from.asan_fake_stack, &old_bottom, &old_size);
     (void)old_bottom;
     (void)old_size;
 #endif
@@ -163,23 +185,22 @@ static void raw_switch_to(FiberContextImpl *from, FiberContextImpl *to) {
 #define FIBER_FLAG_FLOAT_SWITCH 0x01
 #endif
 
-static void capture_stack_bounds(FiberContextImpl *impl) {
-    if (!impl)
-        return;
+static void capture_stack_bounds(FiberContextImpl &impl) {
     ULONG_PTR lo = 0, hi = 0;
     GetCurrentThreadStackLimits(&lo, &hi);
     if (lo && hi && hi > lo) {
-        impl->stack_low = (uintptr_t)lo;
-        impl->stack_high = (uintptr_t)hi;
+        impl.stack_low = (uintptr_t)lo;
+        impl.stack_high = (uintptr_t)hi;
     }
 }
 
 static void WINAPI win_fiber_entry(void *param) {
+    // Win32 Fiber 入口为 C 回调（void*）：此处一次性取回 pimpl 的非拥有观察指针。
     FiberContextImpl *impl = (FiberContextImpl *)param;
     if (!impl || !impl->self || !impl->entry)
         std::abort();
     impl->thread_state.restore_current();
-    capture_stack_bounds(impl);
+    capture_stack_bounds(*impl);
     try {
         impl->entry(impl->arg);
     } catch (const std::exception &e) {
@@ -196,17 +217,15 @@ static void WINAPI win_fiber_entry(void *param) {
 #else
 static FiberContextImpl *g_posix_start = nullptr;
 
-static void capture_stack_bounds(FiberContextImpl *impl) {
-    if (!impl)
-        return;
+static void capture_stack_bounds(FiberContextImpl &impl) {
 #if defined(__linux__)
     pthread_attr_t attr;
     if (pthread_getattr_np(pthread_self(), &attr) == 0) {
         void *base = nullptr;
         size_t sz = 0;
         if (pthread_attr_getstack(&attr, &base, &sz) == 0 && base && sz) {
-            impl->stack_low = (uintptr_t)base;
-            impl->stack_high = (uintptr_t)base + sz;
+            impl.stack_low = (uintptr_t)base;
+            impl.stack_high = (uintptr_t)base + sz;
         }
         pthread_attr_destroy(&attr);
     }
@@ -214,8 +233,8 @@ static void capture_stack_bounds(FiberContextImpl *impl) {
     void *hi = pthread_get_stackaddr_np(pthread_self());
     size_t sz = pthread_get_stacksize_np(pthread_self());
     if (hi && sz) {
-        impl->stack_high = (uintptr_t)hi;
-        impl->stack_low = impl->stack_high - sz;
+        impl.stack_high = (uintptr_t)hi;
+        impl.stack_low = impl.stack_high - sz;
     }
 #endif
 }
@@ -246,18 +265,20 @@ void FiberContextImpl::finish_and_switch() {
     FiberContext *rc = waiter;
     if (!rc || !rc->impl_ || !rc->impl_->valid)
         std::abort();
-    raw_switch_to(this, rc->impl_);
+    raw_switch_to(*this, *rc->impl_);
 }
 
 // ---------------------------------------------------------------------------
 // FiberContext
 // ---------------------------------------------------------------------------
+FiberContext::FiberContext() = default;
 FiberContext::~FiberContext() { destroy(); }
 
 bool FiberContext::init_as_main() {
     if (impl_ && impl_->valid)
         return true;
-    FiberContextImpl *impl = new (std::nothrow) FiberContextImpl();
+    // pimpl 先由 unique_ptr 持有：任一失败出口确定性回收，全部成功后才移交 impl_。
+    std::unique_ptr<FiberContextImpl> impl(new (std::nothrow) FiberContextImpl());
     if (!impl)
         return false;
     impl->is_main = true;
@@ -270,23 +291,19 @@ bool FiberContext::init_as_main() {
         impl->converted_main = false;
     } else {
         void *h = ConvertThreadToFiberEx(nullptr, FIBER_FLAG_FLOAT_SWITCH);
-        if (!h) {
-            delete impl;
+        if (!h)
             return false;
-        }
         impl->handle = h;
         impl->converted_main = true;
     }
-    capture_stack_bounds(impl);
+    capture_stack_bounds(*impl);
 #else
-    if (getcontext(&impl->uc) != 0) {
-        delete impl;
+    if (getcontext(&impl->uc) != 0)
         return false;
-    }
-    capture_stack_bounds(impl);
+    capture_stack_bounds(*impl);
 #endif
-    impl_ = impl;
-    tls_running = impl;
+    impl_ = std::move(impl);
+    tls_running = impl_.get();
     return true;
 }
 
@@ -314,7 +331,7 @@ bool FiberContext::create(Entry fn, void *arg, size_t stack_reserve, size_t stac
     if (stack_commit > stack_reserve)
         stack_commit = stack_reserve;
 #endif
-    FiberContextImpl *impl = new (std::nothrow) FiberContextImpl();
+    std::unique_ptr<FiberContextImpl> impl(new (std::nothrow) FiberContextImpl());
     if (!impl)
         return false;
     impl->self = this;
@@ -325,11 +342,10 @@ bool FiberContext::create(Entry fn, void *arg, size_t stack_reserve, size_t stac
     impl->thread_state = FiberThreadState::capture();
 #ifdef _WIN32
     DWORD flags = float_switch ? FIBER_FLAG_FLOAT_SWITCH : 0;
-    void *h = CreateFiberEx(stack_commit, stack_reserve, flags, win_fiber_entry, impl);
-    if (!h) {
-        delete impl;
+    // CreateFiberEx 的参数是 C 回调入口的 void*：传 pimpl 地址；下方移交 impl_ 后该地址保持有效。
+    void *h = CreateFiberEx(stack_commit, stack_reserve, flags, win_fiber_entry, impl.get());
+    if (!h)
         return false;
-    }
     impl->handle = h;
     impl->valid = true;
 #else
@@ -341,10 +357,8 @@ bool FiberContext::create(Entry fn, void *arg, size_t stack_reserve, size_t stac
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (mem == MAP_FAILED) {
         void *heap = std::malloc(map_size);
-        if (!heap) {
-            delete impl;
+        if (!heap)
             return false;
-        }
         std::memset(heap, 0, map_size);
         impl->stack_mem = heap;
         impl->stack_map_size = map_size;
@@ -361,65 +375,59 @@ bool FiberContext::create(Entry fn, void *arg, size_t stack_reserve, size_t stac
         impl->stack_high = (uintptr_t)mem + map_size;
     }
     impl->stack_reserve = stack_reserve;
-    if (getcontext(&impl->uc) != 0) {
-        if (impl->stack_mmap && impl->stack_mem)
-            munmap(impl->stack_mem, impl->stack_map_size);
-        else if (impl->stack_mem)
-            std::free(impl->stack_mem);
-        delete impl;
-        return false;
-    }
+    if (getcontext(&impl->uc) != 0)
+        return false; // 栈映射由 ~FiberContextImpl 释放
     impl->uc.uc_stack.ss_sp = (void *)impl->stack_low;
     impl->uc.uc_stack.ss_size = (size_t)(impl->stack_high - impl->stack_low);
     impl->uc.uc_link = nullptr;
     makecontext(&impl->uc, posix_fiber_entry, 0);
     impl->valid = true;
 #endif
-    impl_ = impl;
+    impl_ = std::move(impl);
     return true;
 }
 
 void FiberContext::switch_to(FiberContext &target) {
     if (!impl_ || !impl_->valid || !target.impl_ || !target.impl_->valid)
         return;
-    FiberContextImpl *dst = target.impl_;
-    if (dst->finished)
+    FiberContextImpl &dst = *target.impl_;
+    if (dst.finished)
         return;
-    if (tls_running != impl_)
+    if (tls_running != impl_.get())
         return; // 只能从当前运行上下文切出
     impl_->thread_state.capture_current();
-    if (!dst->started) {
-        dst->started = true;
+    if (!dst.started) {
+        dst.started = true;
 #ifndef _WIN32
-        g_posix_start = dst;
+        g_posix_start = &dst;
 #endif
     }
     // 仅当目标没有活动等待者时登记本次调用方（首次启动或 yield 后再次 resume）；
     // 若目标正在被其原始调用方等待（嵌套切换，如 A yield 回 P），不能覆盖 P 的 waiter。
-    if (!dst->waiter)
-        dst->waiter = this;
-    raw_switch_to(impl_, dst);
+    if (!dst.waiter)
+        dst.waiter = this;
+    raw_switch_to(*impl_, dst);
     // 其他上下文切回本上下文（目标 yield 或结束）：本次等待已消费，清除目标 waiter。
-    if (dst->waiter == this)
-        dst->waiter = nullptr;
+    if (dst.waiter == this)
+        dst.waiter = nullptr;
     // 恢复本上下文 OS Thread 状态并刷新栈界。
     impl_->thread_state.restore_current();
-    capture_stack_bounds(impl_);
+    capture_stack_bounds(*impl_);
 }
 
 void FiberContext::destroy() {
     if (!impl_)
         return;
-    if (tls_running == impl_) {
-        // 禁止销毁当前运行上下文；保守处理为直接返回（调用方应切出后再销毁）。
+    if (tls_running == impl_.get()) {
+        // 禁止销毁当前运行上下文；保守处理为直接返回（调用方应切出后再销毁）。此处显式放弃 pimpl
+        // 属主以保持原有语义：引擎内唯一命中点是 vm_destroy 释放主上下文（审核 L-01，待单独处理）。
+        (void)impl_.release();
         return;
     }
-    FiberContextImpl *impl = impl_;
-    impl_ = nullptr;
-    if (!impl->valid) {
-        delete impl;
+    // 先把属主转移到局部：下方任何出口都不再留裸指针，pimpl 由 ~unique_ptr 释放。
+    std::unique_ptr<FiberContextImpl> impl = std::move(impl_);
+    if (!impl->valid)
         return;
-    }
     impl->valid = false;
 #ifdef _WIN32
     if (impl->handle) {
@@ -431,17 +439,8 @@ void FiberContext::destroy() {
         }
         impl->handle = nullptr;
     }
-#else
-    if (!impl->is_main && impl->stack_mem) {
-        if (impl->stack_mmap)
-            munmap(impl->stack_mem, impl->stack_map_size);
-        else
-            std::free(impl->stack_mem);
-        impl->stack_mem = nullptr;
-        impl->stack_map_size = 0;
-    }
 #endif
-    delete impl;
+    // POSIX：非 main 上下文的栈映射在 ~FiberContextImpl 中释放（main 无映射，幂等）。
 }
 
 bool FiberContext::valid() const { return impl_ && impl_->valid; }

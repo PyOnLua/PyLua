@@ -3,6 +3,7 @@
 
 #include "pyl.h"
 #include "core/strfind.h"     // str 搜索原语（2026-11-28 fastsearch 移植对拍）
+#include "core/fiber_event.h" // FiberEvent/EventPayload 属主 RAII 单测（裸指针整改轮）
 #include "host/pylua_api.h"   // 嵌入 API（Engine hold 根表单测，v0.13）
 #ifdef PYL_USE_MIMALLOC
 #include <mimalloc.h>         // 可选分配器后端（build.sh MIMALLOC=1）
@@ -14,6 +15,7 @@
 #include <clocale>
 #include <new>
 #include <string>
+#include <type_traits>
 #ifdef _WIN32
 #include <io.h>              // _write（崩溃安全标记直写 fd）
 #else
@@ -8428,6 +8430,98 @@ static void test_executor_broken_wait() {
   mark("[fexec-broken] done\n");
 }
 
+// 裸指针整改轮（EventPayload 属主 RAII）：附加数据经 attach 移交后，在每条出口恰好释放一次——
+// 移动移交后源不再持有、mailbox/外部队列容量满时由 push 形参析构释放、clear() 释放且幂等。
+static void fevp_release(void* p) {
+  (*(int*)p)++;
+}
+
+static void test_fiber_event_payload_owner() {
+  mark("[fevp] enter\n");
+  // 类型约束：事件/等待节点只移动（拷贝会二次释放附加数据）；默认构造可用（嵌套删除器类型陷阱）
+  static_assert(!std::is_copy_constructible<EventPayload>::value && std::is_move_constructible<EventPayload>::value,
+                "EventPayload 只移动");
+  static_assert(std::is_default_constructible<FiberEvent>::value && std::is_default_constructible<WaitNode>::value,
+                "FiberEvent/WaitNode 可默认构造");
+  static_assert(!std::is_copy_constructible<FiberEvent>::value && std::is_move_assignable<FiberEvent>::value,
+                "FiberEvent 只移动");
+  static_assert(!std::is_copy_constructible<WaitNode>::value, "WaitNode 只移动");
+  int hits = 0;
+  // 移动移交：源不再持有，目标析构时释放一次
+  {
+    FiberEvent a;
+    a.payload.attach(&hits, fevp_release);
+    a.payload.a = 11;
+    FiberEvent b = std::move(a);
+    CHECK(a.payload.data.get() == nullptr && b.payload.data.get() == &hits);
+    CHECK(b.payload.a == 11 && hits == 0);
+  }
+  CHECK(hits == 1);
+  // clear()：立即释放且幂等
+  {
+    FiberEvent e;
+    e.payload.attach(&hits, fevp_release);
+    e.payload.clear();
+    CHECK(hits == 2 && e.payload.data.get() == nullptr && e.payload.a == 0);
+    e.payload.clear();
+    CHECK(hits == 2);
+  }
+  CHECK(hits == 2);
+  // attach 时 release 为空：不拥有、析构不释放
+  {
+    FiberEvent e;
+    e.payload.attach(&hits, nullptr);
+    CHECK(e.payload.data.get() == &hits);
+  }
+  CHECK(hits == 2);
+  // mailbox：入队即移交；容量满时 push 的形参析构释放；clear() 释放
+  {
+    FiberMailbox mb;
+    mb.capacity = 1;
+    FiberEvent e1;
+    e1.payload.attach(&hits, fevp_release);
+    CHECK(mb.push(std::move(e1)));
+    CHECK(hits == 2);
+    FiberEvent e2;
+    e2.payload.attach(&hits, fevp_release);
+    CHECK(!mb.push(std::move(e2)));
+    CHECK(hits == 3 && mb.dropped == 1);
+    FiberEvent out;
+    CHECK(mb.pop(out));
+    CHECK(out.payload.data.get() == &hits && mb.empty());
+    {
+      FiberEvent e3;
+      e3.payload.attach(&hits, fevp_release);
+      CHECK(mb.push(std::move(e3)));
+      mb.clear();
+      CHECK(hits == 4);
+    }
+    CHECK(hits == 4 && out.payload.data.get() == &hits);  // out 仍持有（弹出即移交）
+  }
+  CHECK(hits == 5);  // out 析构
+  // 外部队列：同一协议
+  {
+    ExternalEventQueue q(1);
+    FiberEvent e1;
+    e1.payload.attach(&hits, fevp_release);
+    CHECK(q.push(std::move(e1)));
+    CHECK(hits == 5);
+    FiberEvent e2;
+    e2.payload.attach(&hits, fevp_release);
+    CHECK(!q.push(std::move(e2)));
+    CHECK(hits == 6 && q.dropped() == 1);
+    FiberEvent got;
+    CHECK(q.pop(got));
+    CHECK(got.payload.data.get() == &hits);
+    CHECK(!q.pop(got));
+    CHECK(hits == 6);
+    q.clear();
+    CHECK(hits == 6);
+  }
+  CHECK(hits == 7);  // got 析构
+  mark("[fevp] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -8458,6 +8552,7 @@ int main(int argc, char** argv) {
   {"fiber_executor", test_fiber_executor},
   {"fiber_cleanup_depth_limit", test_fiber_cleanup_depth_limit},
   {"executor_broken_wait", test_executor_broken_wait},
+  {"fiber_event_payload_owner", test_fiber_event_payload_owner},
     {"gc_registry", test_gc_registry},
     {"u32str", test_u32str},
     {"embed_roots", test_embed_roots},

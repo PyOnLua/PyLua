@@ -27,7 +27,9 @@ public:
     FiberWorkerPool &operator=(const FiberWorkerPool &) = delete;
 
     bool start();
-    // 返回 false：未启动/队列满（背压）；fn 参数由调用方管理，Worker 只读并传回 completion。
+    // 返回 false：未启动/队列满（背压）。arg 是回调入口 fn 的不透明参数（C 风格 void* 入口）：池只
+    // 透传、不解引用、不管理其生命周期——所有权约定由提交方与 fn 自定（如 blocking_mod 的 BlockingJob：
+    // 提交成功即移交，fn 入口一次性接管并由 RAII 释放）。
     bool submit(uint64_t task_id, void (*fn)(void *, void **, int *), void *arg, Completion done, void *ud);
     void shutdown();
     void set_max_queue(size_t max_queue);

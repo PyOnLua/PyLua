@@ -10,6 +10,7 @@
 #include <thread>
 #include <unordered_map>
 #include <functional>
+#include <utility>
 #include <vector>
 #include <string>
 
@@ -718,7 +719,8 @@ static void green_drop_wait(VM &vm, GreenRt *rt, size_t i) {
         pyl_aio_unwatch(vm, nullptr, w.io_fd, w.io_mask, (int64_t)w.io_token);
         w.io_token = 0;
     }
-    rt->waits[i] = rt->waits.back();
+    if (i + 1 != rt->waits.size())
+        rt->waits[i] = std::move(rt->waits.back()); // GreenWait 只移动：WaitNode::result 唯一持有附加数据
     rt->waits.pop_back();
     (void)vm;
 }
@@ -994,7 +996,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                     if (green_has_active_external_wait(rt)) {
                         // 跨线程事件驱动的等待：有在途工作时无 timer 也保持阻塞到事件入队。
                         if (vm.event_disp)
-                            ((VMEventDispatcher *)vm.event_disp)->queue.wait_for_event_indefinite();
+                            vm.event_disp->queue.wait_for_event_indefinite();
                         else
                             std::this_thread::sleep_for(std::chrono::milliseconds(1));
                         continue;
@@ -1020,7 +1022,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                 if (wait_ns == 0)
                     continue;
                 if (vm.event_disp) {
-                    ((VMEventDispatcher *)vm.event_disp)->queue.wait_for_event(wait_ns);
+                    vm.event_disp->queue.wait_for_event(wait_ns);
                 } else {
                     std::this_thread::sleep_for(std::chrono::nanoseconds(wait_ns));
                 }
@@ -2075,12 +2077,8 @@ static void event_deliver_one(VM &vm, VMEventDispatcher &d, FiberEvent &ev) {
         ev.vm_value = pyl_make_exc(vm, EXC_RUNTIME, "fiber task failed");
     if (v_is_ptr(ev.vm_value))
         gc_barrier(vm, (GCObject *)co, ev.vm_value);
-    if (!co->event_mailbox->push(ev)) {
-        ev.payload.clear();
-    } else {
-        // 所有权已随副本移交 mailbox：批内副本不得再释放（派发循环的异常收尾会对整批 clear）。
-        ev.payload = EventPayload();
-    }
+    // 所有权随移动移交 mailbox（容量满时由 push 的形参析构释放）；此后不得再触碰 ev。
+    (void)co->event_mailbox->push(std::move(ev));
 }
 
 void pyl_event_register(VM &vm, Coroutine *co) {
@@ -2109,8 +2107,8 @@ void pyl_event_unregister(VM &vm, Coroutine *co) {
             d.registry.erase(it);
     }
     if (co->event_mailbox) {
-        co->event_mailbox->clear();
-        delete co->event_mailbox;
+        // 接管所有权并先置空字段：~FiberMailbox 随容器析构清空事件（各 payload 由属主释放）。
+        std::unique_ptr<FiberMailbox> mb(co->event_mailbox);
         co->event_mailbox = nullptr;
     }
     co->fiber_id = 0;
@@ -2127,7 +2125,7 @@ void pyl_event_destroy(VM &vm) {
 }
 
 bool pyl_event_has_pending(VM &vm) {
-    return vm.event_disp && ((VMEventDispatcher *)vm.event_disp)->queue.size() != 0;
+    return vm.event_disp && vm.event_disp->queue.size() != 0;
 }
 
 int pyl_event_dispatch(VM &vm) {
@@ -2140,7 +2138,7 @@ int pyl_event_dispatch(VM &vm) {
     std::vector<FiberEvent> batch;
     while (d.queue.pop(tmp)) {
         tmp.sequence = ++d.sequence;
-        batch.push_back(tmp);
+        batch.push_back(std::move(tmp)); // 所有权移交 batch
     }
     if (batch.empty())
         return 0;
@@ -2155,9 +2153,8 @@ int pyl_event_dispatch(VM &vm) {
             n++;
         }
     } catch (...) {
+        // 未投递事件的 payload 随 batch 析构释放；已入 mailbox 的在移交时已清空属主字段。
         d.dispatching = false;
-        for (auto &ev : batch)
-            ev.payload.clear();
         throw;
     }
     d.dispatching = false;
@@ -2175,22 +2172,20 @@ bool pyl_event_post_raw(VM &vm, uint64_t target_id, uint32_t target_gen, uint8_t
     ev.payload.a = a;
     ev.payload.b = b;
     ev.wait_token = wait_token;
-    return ((VMEventDispatcher *)vm.event_disp)->queue.push(ev);
+    return vm.event_disp->queue.push(std::move(ev));
 }
 
-void *pyl_event_queue_handle(VM &vm) {
+ExternalEventQueue *pyl_event_queue_handle(VM &vm) {
     if (!vm.event_disp) {
         vm.event_disp = new VMEventDispatcher();
         if (vm.fiber_limits.max_pending_events)
             vm.event_disp->queue.set_capacity(vm.fiber_limits.max_pending_events);
     }
-    return &((VMEventDispatcher *)vm.event_disp)->queue;
+    return &vm.event_disp->queue;
 }
 
-bool pyl_event_queue_post(void *queue_handle, uint64_t target_id, uint32_t target_gen, uint8_t type, uint64_t a,
-                          uint64_t b, uint64_t wait_token) {
-    if (!queue_handle)
-        return false;
+bool pyl_event_queue_post(ExternalEventQueue &queue, uint64_t target_id, uint32_t target_gen, uint8_t type,
+                          uint64_t a, uint64_t b, uint64_t wait_token) {
     FiberEvent ev;
     ev.type = (FiberEventType)type;
     ev.target.id = target_id;
@@ -2198,7 +2193,7 @@ bool pyl_event_queue_post(void *queue_handle, uint64_t target_id, uint32_t targe
     ev.payload.a = a;
     ev.payload.b = b;
     ev.wait_token = wait_token;
-    return ((ExternalEventQueue *)queue_handle)->push(ev);
+    return queue.push(std::move(ev));
 }
 
 static uint64_t arg_u64(VM &vm, uint32_t args_base, int nargs, int idx, uint64_t def = 0) {
@@ -2239,7 +2234,7 @@ static Value nf_event_post(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     ev.payload.a = arg_u64(vm, args_base, nargs, 3);
     ev.payload.b = arg_u64(vm, args_base, nargs, 4);
     ev.wait_token = arg_u64(vm, args_base, nargs, 5);
-    bool ok = ((VMEventDispatcher *)vm.event_disp)->queue.push(ev);
+    bool ok = vm.event_disp->queue.push(std::move(ev));
     return ok ? VAL_TRUE : VAL_FALSE;
 }
 

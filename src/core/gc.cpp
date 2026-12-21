@@ -1288,8 +1288,8 @@ static void gc_free_coroutine(VM &vm, GCObject *o) {
     co->open_upvals = nullptr;
     pyl_event_unregister(vm, co);
     if (co->fiber_ctx) {
-        co->fiber_ctx->destroy();
-        delete co->fiber_ctx;
+        // 接管所有权并先置空字段：~FiberContext（经 destroy()）完成平台句柄回收与 pimpl 释放。
+        std::unique_ptr<FiberContext> ctx(co->fiber_ctx);
         co->fiber_ctx = nullptr;
     }
     if (co->vs.os_reserved)

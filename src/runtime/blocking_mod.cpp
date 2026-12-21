@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <deque>
+#include <memory>
 #include <thread>
 #include <unordered_map>
 
@@ -31,7 +32,9 @@ struct BlockingState {
     std::deque<uint64_t> ready; // 已完成 task_id（_take_ready 顺序消费）
     uint64_t pump_id = 0;
     uint32_t pump_gen = 0;
-    void *event_queue = nullptr; // 调度器事件队列句柄（pump 登记时由 VM 线程取得；worker 只经它投递）
+    // 调度器事件队列的非拥有观察句柄（pump 登记时由 VM 线程取得；worker 只经它投递）。
+    // 队列属于 VMEventDispatcher：vm_destroy 先 pyl_blocking_destroy 再 pyl_event_destroy，句柄恒先于队列失效。
+    ExternalEventQueue *event_queue = nullptr;
     void *wake = nullptr; // origin VM AioWake 引用（asyncio 空闲 poll 唤醒）
     uint64_t next_id = 1;
     FiberWorkerPool pool{4, 1024};
@@ -40,7 +43,8 @@ struct BlockingState {
 
 static BlockingState *blocking_state(VM &vm) {
     if (!vm.blocking_rt) {
-        BlockingState *st = new BlockingState();
+        // 局部 unique_ptr 持有到写入 VM 状态槽为止：warm/ref 期间抛错不泄漏状态对象。
+        std::unique_ptr<BlockingState> st(new BlockingState());
         if (vm.fiber_limits.max_native_queue)
             st->pool.set_max_queue(vm.fiber_limits.max_native_queue);
         void *w = pyl_aio_warm(vm);
@@ -48,13 +52,15 @@ static BlockingState *blocking_state(VM &vm) {
             pyl_aio_wake_ref(w);
             st->wake = w;
         }
-        vm.blocking_rt = st;
+        vm.blocking_rt = st.release();
     }
     return (BlockingState *)vm.blocking_rt;
 }
 
+// arg 是提交方经 FiberWorkerPool 透传的回调参数（void* 入口）：此处一次性取回 BlockingJob 所有权，
+// 由局部 unique_ptr 在所有出口释放。
 static void blocking_job_run(void *arg, void **result, int *errp) {
-    BlockingJob *job = (BlockingJob *)arg;
+    std::unique_ptr<BlockingJob> job((BlockingJob *)arg);
     Value out = VAL_NONE;
     int err = 0;
     if (!job || !job->fn)
@@ -66,8 +72,6 @@ static void blocking_job_run(void *arg, void **result, int *errp) {
         err = 3;
     *result = (void *)(uintptr_t)(err == 0 ? out : VAL_NONE);
     *errp = err;
-    delete job;
-    job = nullptr;
 }
 
 static void blocking_job_done(uint64_t task_id, bool ok, void *result, int error, void *ud) {
@@ -76,7 +80,7 @@ static void blocking_job_done(uint64_t task_id, bool ok, void *result, int error
     uint64_t pid = 0;
     uint32_t pgen = 0;
     void *wake = nullptr;
-    void *event_queue = nullptr;
+    ExternalEventQueue *event_queue = nullptr;
     {
         std::lock_guard<std::mutex> lk(st->mu);
         auto it = st->tasks.find(task_id);
@@ -94,7 +98,7 @@ static void blocking_job_done(uint64_t task_id, bool ok, void *result, int error
     }
     // worker 线程：只经 pump 登记时取得的队列句柄投递，不读 VM（vm.event_disp 无同步）。
     if (event_queue && pid)
-        pyl_event_queue_post(event_queue, pid, pgen, (uint8_t)FiberEventType::WAKE, 0, 0, 0);
+        pyl_event_queue_post(*event_queue, pid, pgen, (uint8_t)FiberEventType::WAKE, 0, 0, 0);
     if (wake)
         pyl_aio_wake(wake);
 }
@@ -123,27 +127,22 @@ Value pyl_native_invoke(VM &vm, Native *n, uint32_t args_base, int nargs, Handle
     if (kw && v_is_ptr(kw.value()) && ((Dict *)v_ptr(kw.value()))->esize)
         pyl_error(vm, EXC_TYPE, "blocking native does not accept keyword arguments");
 
-    BlockingJob *job = new BlockingJob();
+    // job 由 unique_ptr 持有到提交成功为止；提交成功即移交 worker（blocking_job_run 释放）。
+    std::unique_ptr<BlockingJob> job(new BlockingJob());
     job->fn = n->block_fn;
     job->nargs = (uint32_t)nargs;
     for (int i = 0; i < nargs; ++i) {
         Value v = vm.co->vs.slots[args_base + i];
-        if (v_is_ptr(v)) {
-            delete job;
-            job = nullptr;
+        if (v_is_ptr(v))
             pyl_error(vm, EXC_TYPE, "blocking native only accepts immediate arguments");
-        }
         job->args[i] = v;
     }
     BlockingState *st = blocking_state(vm);
     if (vm.fiber_limits.max_native_queue)
         st->pool.set_max_queue(vm.fiber_limits.max_native_queue);
     if (!st->started) {
-        if (!st->pool.start()) {
-            delete job;
-            job = nullptr;
+        if (!st->pool.start())
             pyl_error(vm, EXC_RUNTIME, "blocking worker pool failed to start");
-        }
         st->started = true;
     }
     uint64_t task_id = 0;
@@ -155,15 +154,14 @@ Value pyl_native_invoke(VM &vm, Native *n, uint32_t args_base, int nargs, Handle
         e.target_gen = vm.co ? vm.co->fiber_generation : 0;
         st->tasks[task_id] = e;
     }
-    if (!st->pool.submit(task_id, blocking_job_run, job, blocking_job_done, st)) {
-        delete job;
-        job = nullptr;
+    if (!st->pool.submit(task_id, blocking_job_run, job.get(), blocking_job_done, st)) {
         {
             std::lock_guard<std::mutex> lk(st->mu);
             st->tasks.erase(task_id);
         }
         pyl_error(vm, EXC_RUNTIME, "blocking native worker queue full");
     }
+    (void)job.release();
     // 若 script blocking 模块已加载，自动包装成可 await / gather 的协程；否则返回 task id。
     Value mv;
     if (dict_get_str(vm, ::pyl::root_arg<Dict>(vm, vm.modules), pyl_str_c(vm, "blocking"), &mv) &&
@@ -210,7 +208,8 @@ void pyl_blocking_set_queue_limit(VM &vm, uint64_t limit) {
 void pyl_blocking_destroy(VM &vm) {
     if (!vm.blocking_rt)
         return;
-    BlockingState *st = (BlockingState *)vm.blocking_rt;
+    // 先摘 VM 状态槽，再由局部 unique_ptr 释放：清理期间抛错也不留悬垂槽、不泄漏。
+    std::unique_ptr<BlockingState> st((BlockingState *)vm.blocking_rt);
     vm.blocking_rt = nullptr;
     st->pool.shutdown();
     {
@@ -222,7 +221,6 @@ void pyl_blocking_destroy(VM &vm) {
         pyl_aio_wake_unref(st->wake);
         st->wake = nullptr;
     }
-    delete st;
 }
 
 // ---- _blocking 模块（测试/宿主演示用阻塞 Worker 函数）----
@@ -299,7 +297,7 @@ static Value bl_set_pump(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     uint64_t fid = v_is_int(vm.co->vs.slots[args_base]) ? (uint64_t)v_int(vm.co->vs.slots[args_base]) : 0;
     uint64_t gen = v_is_int(vm.co->vs.slots[args_base + 1]) ? (uint64_t)v_int(vm.co->vs.slots[args_base + 1]) : 0;
     // 队列句柄只能在 VM 线程取得：先取再进锁（取消登记 fid=0 时清掉句柄）。
-    void *event_queue = fid ? pyl_event_queue_handle(vm) : nullptr;
+    ExternalEventQueue *event_queue = fid ? pyl_event_queue_handle(vm) : nullptr;
     if (vm.blocking_rt) {
         BlockingState *st = (BlockingState *)vm.blocking_rt;
         std::lock_guard<std::mutex> lk(st->mu);
