@@ -59,6 +59,14 @@ def bind2(make, a, b):
     return lambda n, k: make(n, k, a, b)
 
 
+# 串材料构造器：PyLua 的 u32str（UTF-32 码点串，内建类型）；CPython 没有这个类型，用原生 str 作对照。
+# 只供 u32str 组用例（bench_cases_u32str）把文本预先转成“材料”，转换本身不计入时间。
+try:
+    u32str = u32str
+except NameError:
+    u32str = str
+
+
 # ---------------- 确定性数据（两侧输入逐位一致，不依赖 random / hash） ----------------
 
 def rints(n, mod=1000000, seed=12345):
