@@ -414,37 +414,80 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
   if (nargs != 2) pyl_error(vm, EXC_TYPE, "join() takes exactly one argument (%d given)", nargs - 1);
   str_no_kw(vm, kw, "join");
   Root<Str> ps(vm, methods_as_str(vm, MSELF, "join"));
-  IterGuard ig(vm, MARG(1));  // L3：迭代器+元素双根
+  Value seq = MARG(1);
   Root<List> parts(vm, pyl_new_list(vm));
   uint64_t total = 0;
-  bool first = true;
-  Value out;
-  while (true) {
-    if (!ig.next(&out)) break;
-    bool is_str = v_is_ptr(out) &&
-                  (v_ptr(out)->tt == T_STR ||
-                   (v_ptr(out)->tt == T_INSTANCE &&
-                    ((Instance*)v_ptr(out))->type->payload_kind == PK_STR));
-    if (!is_str)
-      pyl_error(vm, EXC_TYPE, "sequence item %u: expected str instance, %s found",
-                parts->size, pyl_type_name(vm, out));
-    Str* piece = pyl_strvalue(vm, out);
-    list_push(vm, parts, v_ptrv(piece));
-    if (!first && ps->len) total += ps->len;
-    first = false;
-    total += piece->len;
+  bool all_ascii = (ps->h.marked & GC_ASCII) != 0;
+  // 快路径：list/tuple 且元素全是 str——一遍累加总长后定长直建（免物化 list 与 StrBuf 临时块）
+  bool fast = false;
+  if (v_is_ptr(seq) && (v_ptr(seq)->tt == T_LIST || v_ptr(seq)->tt == T_TUPLE)) {
+    GCObject* so = v_ptr(seq);
+    Value* items = so->tt == T_LIST ? ((List*)so)->items : ((Tuple*)so)->items;
+    uint32_t count = so->tt == T_LIST ? ((List*)so)->size : ((Tuple*)so)->len;
+    fast = true;
+    for (uint32_t i = 0; i < count; i++) {
+      if (!(v_is_ptr(items[i]) && v_ptr(items[i])->tt == T_STR)) {
+        fast = false;
+        break;
+      }
+      Str* piece = (Str*)v_ptr(items[i]);
+      if (i && ps->len) total += ps->len;
+      total += piece->len;
+      all_ascii = all_ascii && (piece->h.marked & GC_ASCII) != 0;
+    }
+  }
+  if (!fast) {
+    // 通用路径：任意可迭代 / str 子类实例。先物化片段（迭代器可重入，双根保护），再定长直建
+    IterGuard ig(vm, MARG(1));  // L3：迭代器+元素双根
+    Value out;
+    bool first = true;
+    total = 0;
+    while (true) {
+      if (!ig.next(&out)) break;
+      bool is_str = v_is_ptr(out) &&
+                    (v_ptr(out)->tt == T_STR ||
+                     (v_ptr(out)->tt == T_INSTANCE &&
+                      ((Instance*)v_ptr(out))->type->payload_kind == PK_STR));
+      if (!is_str)
+        pyl_error(vm, EXC_TYPE, "sequence item %u: expected str instance, %s found",
+                  parts->size, pyl_type_name(vm, out));
+      Str* piece = pyl_strvalue(vm, out);
+      list_push(vm, parts, v_ptrv(piece));
+      if (!first && ps->len) total += ps->len;
+      first = false;
+      total += piece->len;
+    }
   }
   if (total > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "join result too large");
-  StrBuf sb;
-  sb.init();
-  SbGuard sbg(vm, sb);
-  sb.need(vm, (uint32_t)total);  // 单次预置——后续 put 均为纯拷贝
-  for (uint32_t i = 0; i < parts->size; i++) {
-    Str* piece = (Str*)v_ptr(parts->items[i]);
-    if (i && ps->len) sb.put(vm, ps->data, ps->len);
-    sb.put(vm, piece->data, piece->len);
+  Str* res = pyl_str_alloc(vm, (uint32_t)total);
+  char* d = res->data;
+  if (fast) {
+    // 分配不产 safepoint；仍按栈槽重取容器，与"可重入后重取"同一纪律。此后纯拷贝，无重入点
+    GCObject* so = v_ptr(MARG(1));
+    Value* items = so->tt == T_LIST ? ((List*)so)->items : ((Tuple*)so)->items;
+    uint32_t count = so->tt == T_LIST ? ((List*)so)->size : ((Tuple*)so)->len;
+    for (uint32_t i = 0; i < count; i++) {
+      Str* piece = (Str*)v_ptr(items[i]);
+      if (i && ps->len) {
+        memcpy(d, ps->data, ps->len);
+        d += ps->len;
+      }
+      memcpy(d, piece->data, piece->len);
+      d += piece->len;
+    }
+  } else {
+    for (uint32_t i = 0; i < parts->size; i++) {
+      Str* piece = (Str*)v_ptr(parts->items[i]);
+      if (i && ps->len) {
+        memcpy(d, ps->data, ps->len);
+        d += ps->len;
+      }
+      memcpy(d, piece->data, piece->len);
+      d += piece->len;
+    }
   }
-  return v_ptrv(sb.finish(vm, false));
+  bool ascii = all_ascii || str_bytes_are_ascii(res->data, (uint32_t)total);
+  return v_ptrv(pyl_str_finalize(vm, res, (uint32_t)total, ascii));
 }
 static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs > 2)

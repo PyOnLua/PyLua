@@ -588,13 +588,18 @@ static Value seq_repeat(VM &vm, Value a, int64_t n) {
     }
     case T_STR: {
         Str *s = (Str *)o;
-        StrBuf sb;
-        sb.init();
-        SbGuard sbg(vm, sb);          // P1-2：OOM/非 PylThrown 异常出口都摘链并释放
-        sb.need(vm, (uint32_t)total); // 最终长度已知：一次预置，免逐次 put 扩容
-        for (int64_t i = 0; i < n; i++)
-            sb.put(vm, s->data, s->len);
-        return v_ptrv(sb.finish(vm, false));
+        // 定长直建 + 自前缀倍增拷贝（同上方 bytes 分支）；原经 StrBuf 逐次 put，每段一次调用
+        Str *out = pyl_str_alloc(vm, (uint32_t)total);
+        if (len) {
+            memcpy(out->data, s->data, (size_t)len);
+            uint64_t sz = len;
+            while (sz < total) {
+                uint64_t chunk = total - sz < sz ? total - sz : sz;
+                memcpy(out->data + sz, out->data, (size_t)chunk);
+                sz += chunk;
+            }
+        }
+        return v_ptrv(pyl_str_finalize(vm, out, (uint32_t)total, (s->h.marked & GC_ASCII) != 0));
     }
     case T_U32STR: // 总量界检在 repeat 内
         return v_ptrv(pyl_u32str_repeat(vm, (U32Str *)o, n));
@@ -803,19 +808,16 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
             if (total64 > 0x7FFFFFFFu)
                 pyl_error(vm, EXC_MEMORY, "string too large");
             uint32_t total = (uint32_t)total64;
-            if (total <= 96) { // 小拼接：栈缓冲免分配（热点路径）
-                char buf[96];
-                memcpy(buf, x->data, x->len);
-                memcpy(buf + x->len, y->data, y->len);
-                return v_ptrv(pyl_str_raw(vm, buf, total));
-            }
-            StrBuf sb;
-            sb.init();
-            SbGuard sbg(vm, sb); // P1-2：OOM/非 PylThrown 异常出口兜底
-            sb.need(vm, total);  // 最终长度已知：一次预置，免 put 增量扩容/拷贝
-            sb.put(vm, x->data, x->len);
-            sb.put(vm, y->data, y->len);
-            return v_ptrv(sb.finish(vm, false));
+            // 定长直建：总长已知，直接分配结果串并拷入两段（免 StrBuf 临时块/栈缓冲与二次拷贝）。
+            // gc_alloc 失败即抛、内部不跑 GC，分配后 x/y 仍有效。
+            Str *out = pyl_str_alloc(vm, total);
+            if (x->len)
+                memcpy(out->data, x->data, x->len);
+            if (y->len)
+                memcpy(out->data + x->len, y->data, y->len);
+            bool ascii = ((x->h.marked & GC_ASCII) && (y->h.marked & GC_ASCII)) ||
+                         str_bytes_are_ascii(out->data, total);
+            return v_ptrv(pyl_str_finalize(vm, out, total, ascii));
         }
         case T_U32STR:
             return v_ptrv(pyl_u32str_concat(vm, (U32Str *)v_ptr(a), (U32Str *)v_ptr(b)));

@@ -2004,6 +2004,10 @@ void gc_registry_init();
 
 Str *pyl_str_new(VM &vm, const char *p, uint32_t n, bool intern = false);
 Str *pyl_str_raw(VM &vm, const char *p, uint32_t n); // 运行期临时串：不驻留
+// 定长直建（两段式）：alloc 按最终字节数分配未填内容的 Str；调用方紧接着写满 data[0..n) 再调
+// finalize 收尾（返回值才是结果：单字节 ASCII 回落常驻单例）。两步之间不得有分配/重入点。
+Str *pyl_str_alloc(VM &vm, uint32_t n);
+Str *pyl_str_finalize(VM &vm, Str *s, uint32_t n, bool ascii);
 void strtab_remove(VM &vm, Str *s);                  // GC sweep 时摘除驻留串
 inline Str *pyl_str_c(VM &vm, const char *s) { return pyl_str_new(vm, s, (uint32_t)strlen(s), true); }
 const char *pyl_rid_name(Rid rid); // Rid→字面名（string.cpp 名表；B1 驻留缓存用）

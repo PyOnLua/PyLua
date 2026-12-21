@@ -133,8 +133,11 @@ static inline void str_char_store(VM &vm, Str *s) {
 Str *pyl_str_new(VM &vm, const char *p, uint32_t n, bool intern) {
     if (Str *c = str_char_cached(vm, p, n))
         return c;
-    uint32_t hash = str_hash(p, n);
     bool do_intern = intern || (vm.str_intern_all ? n <= 40 : str_ident_like(p, n));
+    // 哈希按需：只有驻留路径（建串即查池）需要现成的哈希；其余串留给 str_hash_lazy 在首次
+    // 取用时现算并缓存（CPython 同口径）。FNV-1a 逐字节约 0.88 ns/B，此前切片/split 结果
+    // 为此付出 84% 的建串成本。所有读哈希处都走 str_hash_lazy，直接读 ->hash 的只有驻留池。
+    uint32_t hash = do_intern ? str_hash(p, n) : 0;
     if (do_intern) {
         if (Str *s = strtab_find(vm, hash, p, n)) {
             // 增量清扫窗口：驻留串可能已在待扫链上（本轮死候选）。不复活就会被稍后的
@@ -165,14 +168,40 @@ Str *pyl_str_new(VM &vm, const char *p, uint32_t n, bool intern) {
         return s;
     }
     Str *s = (Str *)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
-    s->hash = hash;
-    s->h.marked |= GC_HASH_OK;
+    s->hash = hash; // 0 = 尚未计算；不置 GC_HASH_OK，首次 str_hash_lazy 时补算
     if (str_bytes_are_ascii(p, n))
         s->h.marked |= GC_ASCII;
     s->len = n;
     if (n)
         memcpy(s->data, p, n);
     s->data[n] = 0;
+    str_char_store(vm, s);
+    return s;
+}
+
+// 定长直建（两段式）：先按最终字节数分配未填内容的 Str，调用方紧接着写入 data[0..n) 再调
+// pyl_str_finalize 收尾。两步之间不得有分配/重入点——分配即无根对象，半建窗内 len=0 视为空串。
+// 用于总长已知的拼接/repeat/join/大小写映射：免 StrBuf 临时块与二次拷贝，也不做建串哈希。
+Str *pyl_str_alloc(VM &vm, uint32_t n) {
+    Str *s = (Str *)gc_alloc(vm, T_STR, sizeof(Str) + (size_t)n + 1);
+    s->hash = 0;
+    s->len = 0;
+    s->data[0] = 0;
+    return s;
+}
+
+Str *pyl_str_finalize(VM &vm, Str *s, uint32_t n, bool ascii) {
+    // 单字节 ASCII 结果回落常驻单例（与 pyl_str_new/pyl_str_raw 同口径，身份稳定）：已有则丢弃
+    // 刚建的对象并返回单例，故调用方必须使用本函数的返回值。
+    if (n == 1) {
+        unsigned char c = (unsigned char)s->data[0];
+        if (c < 128 && vm.small_char_strs[c])
+            return vm.small_char_strs[c];
+    }
+    s->len = n;
+    s->data[n] = 0;
+    if (ascii)
+        s->h.marked |= GC_ASCII;
     str_char_store(vm, s);
     return s;
 }

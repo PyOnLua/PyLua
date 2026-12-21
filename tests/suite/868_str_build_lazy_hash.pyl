@@ -1,0 +1,108 @@
+# 868_str_build_lazy_hash —— 建串直建（repeat / 拼接 / join）与非驻留串懒哈希
+# 2026-12-21：repeat 改为倍增 memcpy、拼接与 join 改为按总长直接建结果串（原经 StrBuf 临时块）；
+# pyl_str_new 对非驻留串不再建串即哈希，首次取用时经 str_hash_lazy 现算。
+import gc
+
+lit_a = "a"
+lit_x = "x"
+
+# ---- repeat：倍增拷贝；长度 / 内容 / 边界 / 单字节单例 ----
+assert "ab" * 0 == "" and "ab" * -3 == "" and "" * 5 == ""
+assert "ab" * 1 == "ab" and 3 * "ab" == "ababab"
+assert "a" * 1 == lit_a and "a" * 1 is lit_a
+big = "x" * 100000
+assert len(big) == 100000 and big[0] == "x" and big[-1] == "x" and big[99999] == "x"
+assert big.count("x") == 100000
+u = "中" * 30000                      # 非 ASCII：每字 3 字节
+assert len(u) == 30000 and u[0] == "中" and u[-1] == "中"
+u2 = u * 2
+assert len(u2) == 60000 and u2[:30000] == u and u2[30000:] == u
+assert len(u.encode("utf-8")) == 90000
+mix = "a中" * 25000                   # 2/3 字节交替：倍增拷贝不得错位
+assert mix == "a中" * 25000 and len(mix) == 50000 and mix[1::2] == "中" * 25000
+assert ("ab" * 3).upper() == "ABABAB"
+
+# ---- 拼接：直建；空操作数、单字节单例、跨界、非 ASCII ----
+assert "" + "" == "" and "a" + "" == "a" and "" + "a" == "a"
+assert ("a" + "") is lit_a and ("" + "a") is lit_a     # 单字节 ASCII 结果回落常驻单例
+a = "abc" * 20000                     # 60000
+b = "xyz" * 30000                     # 90000
+c = a + b
+assert len(c) == 150000 and c[:60000] == a and c[60000:] == b
+assert c[59999] == "c" and c[60000] == "x"
+m = "中文" * 10000 + "abc" * 10000
+assert len(m) == 50000 and m[:20000] == "中文" * 10000 and m[20000:] == "abc" * 10000
+m2 = "abc" * 10000 + "中文" * 10000
+assert len(m2) == 50000 and m2[30000:] == "中文" * 10000
+s = ""
+for i in range(5000):
+    s += "x"
+assert s == "x" * 5000 and len(s) == 5000
+
+# ---- join：list/tuple 快路径与通用路径结果一致 ----
+words = ["alpha", "bravo", "charlie", "delta"]
+joined = "alpha,bravo,charlie,delta"
+assert ",".join(words) == joined and ",".join(tuple(words)) == joined
+assert ",".join(w for w in words) == joined
+assert "-".join(iter(words)) == joined.replace(",", "-")
+assert "".join(words) == "alphabravocharliedelta"
+assert ",".join(()) == "" and ",".join([]) == "" and "".join([]) == ""
+assert ",".join(("a", "b")) == "a,b"
+assert ",".join(("only",)) == "only" and ",".join(["x"]) == lit_x and ",".join(["x"]) is lit_x
+
+
+class S(str):
+    pass
+
+
+assert ",".join([S("a"), "b", S("c")]) == "a,b,c"    # str 子类实例走通用路径
+assert "-".join(["中", "文", "x"]) == "中-文-x" and len("-".join(["中", "文", "x"])) == 5
+big_parts = ["word%05d" % i for i in range(20000)]
+bj = ",".join(big_parts)
+assert len(bj) == 20000 * 9 + 19999
+assert bj.startswith("word00000,word00001,") and bj.endswith(",word19999")
+assert bj.split(",") == big_parts
+assert ",".join(tuple(big_parts)) == bj
+for bad in ([1], ["a", None], [b"x"], 123, None):
+    try:
+        ",".join(bad)
+        raise AssertionError("expected TypeError")
+    except TypeError:
+        pass
+try:
+    ",".join(["a", 5])
+    raise AssertionError("expected TypeError")
+except TypeError as e:
+    assert "sequence item 1" in str(e), str(e)
+
+# ---- 存活结果跨回收保持 ----
+keep = ["ab" * 70000, "中" * 20000, a + b, bj, mix]
+for _ in range(3):
+    gc.collect()
+assert keep[0] == "ab" * 70000 and len(keep[1]) == 20000 and keep[1][5] == "中"
+assert len(keep[2]) == 150000 and keep[2][60000] == "x" and keep[3] == bj
+assert keep[4] == "a中" * 25000
+
+# ---- 非驻留串懒哈希：首次取用现算，与等值串的哈希/字典/集合语义不变 ----
+base = "Hello, World! " * 1000                 # 含空格标点：非标识符形 → 非驻留
+sl = base[7:9000]                               # 切片结果
+assert sl == base[7:9000] and len(sl) == 8993
+assert hash(sl) == hash(base[7:9000])
+d = {sl: 5}
+assert d[base[7:9000]] == 5
+assert sl in {base[7:9000]}
+nums = {str(i): i for i in range(5000)}        # 纯数字串：非驻留
+assert nums["4999"] == 4999 and len(nums) == 5000
+parts = "12,34,567,8".split(",")
+assert parts == ["12", "34", "567", "8"]
+assert {p: i for i, p in enumerate(parts)}["567"] == 2
+assert hash(parts[2]) == hash("567") and parts[2] == "567"
+tbl = {("k%d" % i): i for i in range(2000)}    # 标识符形：驻留路径
+assert tbl["k1999"] == 1999 and tbl[("k%d" % 1999)] == 1999
+try:
+    _u32 = u32str
+except NameError:
+    _u32 = None
+if _u32 is not None:
+    assert hash(_u32(sl)) == hash(sl)
+print("868 ok")
