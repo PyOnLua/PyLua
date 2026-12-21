@@ -8,6 +8,11 @@
 #include "host/pylua_ext.h"
 #include "mariadb_abi.h"
 
+#include <memory>
+#include <new>
+
+#include "host/pylua_ext.hpp"
+
 // DB-API 异常类的定义处（stdlib/db/dbapi/__init__.pyl）；抛错一律按 模块.类名 查找
 #define MADB_EXC_MODULE "db.dbapi"
 
@@ -15,6 +20,22 @@
 extern MariadbApi g_ma;
 extern int g_ma_ok;        // 1 = 库已加载且全部必需符号就绪
 extern char g_ma_err[256]; // 加载失败原因
+
+// Connector/C 句柄属主（《编码规范》§1：所有权不用裸指针表达）：释放走动态符号表 g_ma，
+// 属主只会在库加载成功之后建立。🔴 reset() 即关闭句柄——库对关闭顺序有约束的路径（先释放待决
+// 结果、连接关闭前先关语句）一律走各自的 stmt_close_lib / madb_res_release / madb_conn_close。
+struct MadbMysqlDel {
+    void operator()(madb_mysql *p) const noexcept { g_ma.close(p); }
+};
+struct MadbResDel {
+    void operator()(madb_res *p) const noexcept { g_ma.free_result(p); }
+};
+struct MadbStmtDel {
+    void operator()(madb_stmt *p) const noexcept { g_ma.stmt_close(p); }
+};
+using MadbMysqlPtr = std::unique_ptr<madb_mysql, MadbMysqlDel>;
+using MadbResPtr = std::unique_ptr<madb_res, MadbResDel>;
+using MadbStmtPtr = std::unique_ptr<madb_stmt, MadbStmtDel>;
 
 int madb_api_init(void);
 const char *madb_lib_dir(void); // Windows：DLL 所在目录（plugin_dir 默认值用）；否则 NULL
@@ -34,28 +55,36 @@ void madb_raise_errno(const pyl_ApiV1 *api, pyl_vm *vm, unsigned int e, const ch
 // stmt 与 mysql 二选一：取各自最近的 errno/error/sqlstate 抛出
 void madb_raise_err(const pyl_ApiV1 *api, pyl_vm *vm, const madb_mysql *mysql, const madb_stmt *stmt);
 
-// ---- 受保护 new_object（OOM 不泄漏 self；失败先跑 on_fail 再重抛）----
-pyl_value madb_new_object(const pyl_ApiV1 *api, pyl_vm *vm, const pyl_obj_hooks *hooks, void *self,
-                          void (*on_fail)(void *));
-// 在 pcall_native 落点内跑 fn：失败先 cleanup 再原样重抛（调用点持有堆资源时用）
-void madb_guard(const pyl_ApiV1 *api, pyl_vm *vm, pyl_pcall_native_fn fn, void *ud, void (*cleanup)(void *));
+// 在 pcall_native 落点内跑 fn：fn 内任何异常（OOM、脚本异常）都回到这里，登记 pending 后返回。
+// 建插件对象统一用 pylua::new_object_protected；失败出口的资源回收靠调用方的属主，不再有
+// on_fail / cleanup 回调链。
+void madb_guard(const pyl_ApiV1 *api, pyl_vm *vm, pyl_pcall_native_fn fn, void *ud);
 
 // ---- 实参辅助 ----
-// 取 str 实参的副本（malloc）。str_data 指针仅到下次 api 调用有效，凡跨 api 调用
-// 使用都要先拷贝。实参不是 str → 抛 TypeError。*len_out（可空）收原始长度（含嵌入 NUL）。
-char *madb_arg_strdup_len(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, const char *argname, size_t *len_out);
-char *madb_arg_strdup(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, const char *argname);
+// 取 str 实参的副本（属主持有）。str_data 指针仅到下次 api 调用有效，凡跨 api 调用
+// 使用都要先拷贝。实参不是 str → 抛 TypeError（返回空属主）。*len_out（可空）收原始长度（含嵌入 NUL）。
+pylua::MallocPtr<char[]> madb_arg_strdup_len(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, const char *argname,
+                                             size_t *len_out);
+pylua::MallocPtr<char[]> madb_arg_strdup(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, const char *argname);
 
 // ---------------------------------------------------------------- 对象
 typedef struct MadbConn {
-    madb_mysql *db;
+    MadbMysqlPtr db;        // 连接句柄（属主；close 后为空）
     int refs;
     int closed;
     int in_fetch;          // 行构造中（脚本构造器 Decimal/日期可重入）：禁止释放行缓冲/关闭连接
     int active;            // 进行中的原生操作数：期间禁止 close/reset/reconnect 等破坏性命令
-    struct MadbRes *res;   // 存活的结果对象链（侵入式双向，便于 O(1) 摘除）
-    struct MadbStmt *stmt; // 存活的语句对象链
+    struct MadbRes *res;   // 存活的结果对象链（侵入式双向，便于 O(1) 摘除）；借用，不拥有
+    struct MadbStmt *stmt; // 存活的语句对象链；借用，不拥有
 } MadbConn;
+
+void madb_conn_unref(MadbConn *c);
+
+// 连接对象的唯一属主：引用归零即关闭并释放（GC free 钩子 conn_free 走同一入口）
+struct MadbConnDel {
+    void operator()(MadbConn *c) const noexcept { madb_conn_unref(c); }
+};
+using MadbConnOwner = std::unique_ptr<MadbConn, MadbConnDel>;
 
 // 字段元数据的自有副本：mysql_fetch_fields / mariadb_stmt_fetch_fields 指向库内部
 // 内存，free_result / 再次 execute 后失效，所以取到即拷。
@@ -66,60 +95,77 @@ typedef struct MadbField {
     int type;
 } MadbField;
 
+void madb_fields_free(MadbField *f); // 前置声明：字段块属主的删除器要用
+
+// 字段块属主：madb_fields_copy 一次分配的紧凑块（数组 + 字符串区），释放只 free 整块
+struct MadbFieldsDel {
+    void operator()(MadbField *p) const noexcept { madb_fields_free(p); }
+};
+using MadbFieldsPtr = std::unique_ptr<MadbField[], MadbFieldsDel>;
+
 // 文本协议结果（mysql_store_result / mysql_use_result）
 typedef struct MadbRes {
-    MadbConn *conn;
-    madb_res *res; // NULL = 当前没有待取的行（非结果集语句、已读完或已失效）
-    MadbField *fields;
+    MadbConn *conn; // 借用：引用计数在 conn->refs（析构时归还）
+    MadbResPtr res; // 空 = 当前没有待取的行（非结果集语句、已读完或已失效）
+    MadbFieldsPtr fields;
     unsigned int nfields;
     // 语句执行后的状态快照（连接上的值只到下一条语句前有效）
     madb_u64 affected, insert_id;
     unsigned int warnings, server_status;
-    char *info;
+    pylua::MallocPtr<char[]> info;
     int unbuffered, eof;
     uint64_t gen; // 结果集身份代际：fetch 循环跨 gc_poll 校验，防重入换结果/清空混读
-    struct MadbRes *next, *prev;
+    struct MadbRes *next, *prev; // 连接的结果对象链；借用
+    int linked;                  // 已挂进连接链表（析构时需摘链）
+
+    // 整体回退：释放底层结果 → 摘链 → 归还连接引用（缓冲随成员属主释放）。定义在 mariadb_result.cpp
+    ~MadbRes();
 } MadbRes;
 
 // 二进制协议预编译语句
 typedef struct MadbStmt {
-    MadbConn *conn;
-    madb_stmt *stmt; // NULL = 已关闭或已失效
-    int dead;        // 连接 close/reconnect/reset 之后：不再可用
-    uint64_t gen;    // 语句身份代际：fetch 循环跨 gc_poll 校验，防重入换语句/结果混读
-    int busy;        // execute/fetch 原生窗口重入计数（close/next_result/再 execute 拒绝）
+    MadbConn *conn;   // 借用：引用计数在 conn->refs（析构时归还）
+    MadbStmtPtr stmt; // 空 = 已关闭或已失效；关闭必须走 stmt_close_lib（先释放待决结果，只关一次）
+    int dead;         // 连接 close/reconnect/reset 之后：不再可用
+    uint64_t gen;     // 语句身份代际：fetch 循环跨 gc_poll 校验，防重入换语句/结果混读
+    int busy;         // execute/fetch 原生窗口重入计数（close/next_result/再 execute 拒绝）
     int executed, has_result, stored, eof, cursor;
-    MadbField *fields;
+    MadbFieldsPtr fields;
     unsigned int nfields;
     // 结果哑绑定：只记 null/长度；取值逐列走 stmt_fetch_column（按真实长度给缓冲）。
     // 每次 execute / next_result 后列数可能变，按 nfields 重建、nbind 记容量
-    madb_bind *rbind;
-    unsigned long *rlen;
-    madb_bool *rnull;
+    pylua::MallocPtr<madb_bind[]> rbind;
+    pylua::MallocPtr<unsigned long[]> rlen;
+    pylua::MallocPtr<madb_bool[]> rnull;
     unsigned int nbind;
     // 参数绑定（库在 bind_param 时拷贝 MYSQL_BIND 数组，缓冲须活到 execute 之后）。
     // 字符串/二进制参数的缓冲按需增长，pcap 记各自容量。
     // 🔴不得用 union：int/float/time 与 char* 复用同一 8 字节会把指针写成标量位型，
     // 释放/realloc 时对任意地址操作（任意 free/写）。字符串缓冲与标量槽必须分开。
     unsigned int nparams;
-    madb_bind *pbind;
+    pylua::MallocPtr<madb_bind[]> pbind;
     struct MadbPVal {
         int64_t i;
         double d;
         madb_time t;
-        char *s;
-    } *pval;
-    unsigned long *pcap;
-    madb_bool *pnull;
-    void *cbuf; // 取值复用缓冲
+        pylua::MallocPtr<char[]> s; // 字符串/二进制参数缓冲（按需增长，容量见 pcap）
+    };
+    std::unique_ptr<MadbPVal[]> pval; // new[] 建：元素带属主，释放时须跑元素析构（不能用 MallocPtr）
+    pylua::MallocPtr<unsigned long[]> pcap;
+    pylua::MallocPtr<unsigned char> cbuf; // 取值复用缓冲
     unsigned long ccap;
     madb_u64 affected, insert_id;
     unsigned int warnings, server_status;
-    struct MadbStmt *next, *prev;
+    struct MadbStmt *next, *prev; // 连接的语句对象链；借用
+    int linked;                   // 已挂进连接链表（析构时需摘链）
+
+    // 整体回退：关底层语句 → 摘链 → 归还连接引用（缓冲随成员属主释放）。定义在 mariadb_stmt.cpp
+    ~MadbStmt();
 } MadbStmt;
 
 // ---- 连接生命周期（mariadb_core.cpp）----
-MadbConn *madb_conn_new(madb_mysql *db);
+// db 的所有权随参数移交；建对象失败时句柄随形参析构关闭
+MadbConnOwner madb_conn_new(MadbMysqlPtr db);
 void madb_conn_ref(MadbConn *c);
 void madb_conn_unref(MadbConn *c);
 // 连接已关（或曾被显式 close）→ 抛 ProgrammingError
@@ -186,21 +232,21 @@ extern const pyl_obj_hooks MADB_CONN_HOOKS;
 // 原生操作窗口守卫：只防同一对象的重入，不是线程锁；脚本可重入期间由调用方
 // 在每个重入点后重新校验 stmt/dead/db，不得继续使用旧句柄。
 struct MadbActiveGuard {
-    MadbConn *c;
-    explicit MadbActiveGuard(MadbConn *conn) : c(conn) { c->active++; }
+    MadbConn &c;
+    explicit MadbActiveGuard(MadbConn &conn) : c(conn) { c.active++; }
     ~MadbActiveGuard() {
-        if (c->active)
-            c->active--;
+        if (c.active)
+            c.active--;
     }
     MadbActiveGuard(const MadbActiveGuard &) = delete;
     MadbActiveGuard &operator=(const MadbActiveGuard &) = delete;
 };
 struct MadbStmtBusyGuard {
-    MadbStmt *s;
-    explicit MadbStmtBusyGuard(MadbStmt *st) : s(st) { s->busy++; }
+    MadbStmt &s;
+    explicit MadbStmtBusyGuard(MadbStmt &st) : s(st) { s.busy++; }
     ~MadbStmtBusyGuard() {
-        if (s->busy)
-            s->busy--;
+        if (s.busy)
+            s.busy--;
     }
     MadbStmtBusyGuard(const MadbStmtBusyGuard &) = delete;
     MadbStmtBusyGuard &operator=(const MadbStmtBusyGuard &) = delete;

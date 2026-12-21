@@ -24,6 +24,9 @@
 #include "mariadb_internal.h"
 
 #include <limits.h>
+#include <memory>
+#include <mutex>
+#include <new>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -41,21 +44,12 @@ typedef void *lib_t;
 #endif
 
 MariadbApi g_ma;
-static lib_t g_lib;
+static lib_t g_lib; // 库句柄：进程常驻，有意不卸载（符号表 g_ma 全程引用其代码）
 int g_ma_ok;
 char g_ma_err[256];
 static char g_libdir[1024];
 
-#ifdef _WIN32
-static SRWLOCK g_lock = SRWLOCK_INIT;
-#define LK() AcquireSRWLockExclusive(&g_lock)
-#define UL() ReleaseSRWLockExclusive(&g_lock)
-#else
-#include <pthread.h>
-static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-#define LK() pthread_mutex_lock(&g_lock)
-#define UL() pthread_mutex_unlock(&g_lock)
-#endif
+static std::mutex g_lock; // 只保护一次性的库加载与符号解析
 
 static void *g_sym(const char *name) {
 #ifdef _WIN32
@@ -139,12 +133,9 @@ int madb_api_init(void) {
     };
     const char *missing = NULL;
     size_t i;
-    LK();
-    if (g_ma_ok || g_lib) {
-        int ok = g_ma_ok;
-        UL();
-        return ok;
-    }
+    std::lock_guard<std::mutex> lock(g_lock);
+    if (g_ma_ok || g_lib)
+        return g_ma_ok;
     for (i = 0; i < sizeof names / sizeof names[0]; i++) {
         g_lib = load_one(names[i]);
         if (g_lib)
@@ -152,7 +143,6 @@ int madb_api_init(void) {
     }
     if (!g_lib) {
         snprintf(g_ma_err, sizeof g_ma_err, "MariaDB Connector/C library (libmariadb) not found");
-        UL();
         return 0;
     }
     SYM(init, "mysql_init");
@@ -230,7 +220,6 @@ int madb_api_init(void) {
     SYMOPT(field_attr, "mariadb_field_attr");
     if (missing) {
         snprintf(g_ma_err, sizeof g_ma_err, "MariaDB Connector/C symbol missing: %s", missing);
-        UL();
         return 0;
     }
 #ifdef _WIN32
@@ -254,7 +243,6 @@ int madb_api_init(void) {
     }
 #endif
     g_ma_ok = 1;
-    UL();
     return 1;
 }
 
@@ -281,7 +269,7 @@ static MadbState *madb_state(const pyl_ApiV1 *api, pyl_vm *vm) {
     return (MadbState *)api->vm_state_get(vm, &madb_state_key);
 }
 
-static void madb_state_free(void *p) { free(p); }
+static void madb_state_free(void *p) { delete static_cast<MadbState *>(p); }
 
 static int madb_cls_index(const char *attr) {
     if (!strcmp(attr, "_t_date"))
@@ -467,79 +455,45 @@ void madb_check_conn(const pyl_ApiV1 *api, pyl_vm *vm, MadbConn *c) {
     }
 }
 
-// ---------------------------------------------------------------- 受保护 new_object
+// ---------------------------------------------------------------- 受保护调用
 
-// 同 ctypes ct_new_obj_protected：建盒本身走 gc_alloc，OOM 会抛异常；若直接调用，
-// 调用方手里刚 malloc 的句柄会永久泄漏。失败时先跑 on_fail 再原样重抛。
-typedef struct {
-    const pyl_ApiV1 *api;
-    const pyl_obj_hooks *hooks;
-    void *self;
-    pyl_value box;
-} NewObjCtx;
-
-static int new_obj_cb(pyl_vm *vm, void *ud) {
-    NewObjCtx *x = (NewObjCtx *)ud;
-    x->box = x->api->new_object(vm, x->hooks, x->self);
-    return 0;
-}
-
-pyl_value madb_new_object(const pyl_ApiV1 *api, pyl_vm *vm, const pyl_obj_hooks *hooks, void *self,
-                          void (*on_fail)(void *)) {
-    NewObjCtx x = {api, hooks, self, PYL_NONE};
+void madb_guard(const pyl_ApiV1 *api, pyl_vm *vm, pyl_pcall_native_fn fn, void *ud) {
     pyl_value e = PYL_NONE;
-    if (api->pcall_native(vm, new_obj_cb, &x, &e)) {
-        if (on_fail)
-            on_fail(self);
+    if (api->pcall_native(vm, fn, ud, &e))
         api->raise_value(vm, e);
-        return PYL_UNDEF;
-    }
-    return x.box;
-}
-
-// 在 pcall_native 的落点内跑 fn：fn 内任何异常（OOM、脚本异常）都回到这里，
-// 先 cleanup 再原样重抛。用于"手里攥着堆资源、被调函数会抛错"的调用点（结果存 ud）。
-void madb_guard(const pyl_ApiV1 *api, pyl_vm *vm, pyl_pcall_native_fn fn, void *ud, void (*cleanup)(void *)) {
-    pyl_value e = PYL_NONE;
-    if (api->pcall_native(vm, fn, ud, &e)) {
-        if (cleanup)
-            cleanup(ud);
-        api->raise_value(vm, e);
-        return;
-    }
 }
 
 // str_data 指针仅到下次 api 调用有效：取副本（*len_out 收原始长度）
-char *madb_arg_strdup_len(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, const char *argname, size_t *len_out) {
+pylua::MallocPtr<char[]> madb_arg_strdup_len(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, const char *argname,
+                                             size_t *len_out) {
     size_t n = 0;
     const char *s;
-    char *out;
     if (v == PYL_UNDEF || api->type(vm, v) != PYL_T_STR) {
         madb_raise_builtin(api, vm, "TypeError", "%s must be str", argname);
-        return NULL;
+        return nullptr;
     }
     s = api->str_data(vm, v, &n);
-    out = (char *)malloc(n + 1);
+    pylua::MallocPtr<char[]> out((char *)malloc(n + 1));
     if (!out) {
         madb_raise_builtin(api, vm, "MemoryError", "out of memory");
-        return NULL;
+        return nullptr;
     }
-    memcpy(out, s ? s : "", n);
+    memcpy(out.get(), s ? s : "", n);
     out[n] = 0;
     if (len_out)
         *len_out = n;
     return out;
 }
-char *madb_arg_strdup(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, const char *argname) {
+pylua::MallocPtr<char[]> madb_arg_strdup(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, const char *argname) {
     return madb_arg_strdup_len(api, vm, v, argname, NULL);
 }
 
 // ---------------------------------------------------------------- 连接生命周期
 
-MadbConn *madb_conn_new(madb_mysql *db) {
-    MadbConn *c = (MadbConn *)calloc(1, sizeof *c);
+MadbConnOwner madb_conn_new(MadbMysqlPtr db) {
+    MadbConnOwner c(new (std::nothrow) MadbConn());
     if (c) {
-        c->db = db;
+        c->db = std::move(db);
         c->refs = 1;
     }
     return c;
@@ -591,27 +545,23 @@ void madb_res_release(MadbRes *r) {
     if (!r->res)
         return;
     if (r->unbuffered && !r->eof) {
-        while (g_ma.fetch_row(r->res)) {
+        while (g_ma.fetch_row(r->res.get())) {
         }
         r->eof = 1;
     }
-    g_ma.free_result(r->res);
-    r->res = NULL;
+    r->res.reset(); // 属主析构 = mysql_free_result
     r->gen++;
 }
 
 // 丢弃一条查询的后续结果集（多语句/存储过程），让连接回到可发命令状态。
 // 后续语句出错时 next_result 返回 1：此时服务端已停止执行余下语句，直接跳出。
 void madb_conn_drain_more(MadbConn *c) {
-    while (g_ma.more_results(c->db)) {
-        madb_res *res;
-        if (g_ma.next_result(c->db) != 0)
+    while (g_ma.more_results(c->db.get())) {
+        if (g_ma.next_result(c->db.get()) != 0)
             break; // -1 无更多 / 1 出错
-        if (g_ma.field_count(c->db) == 0)
+        if (g_ma.field_count(c->db.get()) == 0)
             continue;
-        res = g_ma.use_result(c->db); // 不缓冲：让库跳读剩余行包
-        if (res)
-            g_ma.free_result(res);
+        MadbResPtr res(g_ma.use_result(c->db.get())); // 不缓冲：让库跳读剩余行包；出作用域即释放
     }
 }
 
@@ -628,7 +578,7 @@ void madb_conn_close(MadbConn *c) {
         madb_res_release(r);
     for (s = c->stmt; s; s = s->next) {
         if (s->stmt && s->has_result && !s->eof) {
-            g_ma.stmt_free_result(s->stmt);
+            g_ma.stmt_free_result(s->stmt.get());
             s->has_result = 0;
         }
     }
@@ -636,15 +586,11 @@ void madb_conn_close(MadbConn *c) {
         if (!s->stmt)
             continue;
         if (s->has_result)
-            g_ma.stmt_free_result(s->stmt);
-        g_ma.stmt_close(s->stmt);
-        s->stmt = NULL;
+            g_ma.stmt_free_result(s->stmt.get());
+        s->stmt.reset(); // 属主析构 = mysql_stmt_close（只此一次）
         madb_stmt_invalidate(s);
     }
-    if (c->db) {
-        g_ma.close(c->db);
-        c->db = NULL;
-    }
+    c->db.reset(); // 属主析构 = mysql_close（全部语句句柄已先关闭）
 }
 
 void madb_conn_unref(MadbConn *c) {
@@ -652,7 +598,7 @@ void madb_conn_unref(MadbConn *c) {
         return;
     if (--c->refs == 0) {
         madb_conn_close(c);
-        free(c);
+        delete c;
     }
 }
 
@@ -684,19 +630,19 @@ void madb_conn_clear_pending(MadbConn *c) {
                     int rc;
                     // 哑绑定下超长列会报 DATA_TRUNCATED——行本身已消费，必须继续读，
                     // 否则残留行包让连接协议失步（后续命令一律 CR_COMMANDS_OUT_OF_SYNC）。
-                    while ((rc = g_ma.stmt_fetch(s->stmt)) == 0 || rc == MADB_STMT_DATA_TRUNCATED) {
+                    while ((rc = g_ma.stmt_fetch(s->stmt.get())) == 0 || rc == MADB_STMT_DATA_TRUNCATED) {
                     }
                     s->eof = 1;
                 }
-                if (!g_ma.stmt_more_results(s->stmt))
+                if (!g_ma.stmt_more_results(s->stmt.get()))
                     break;
-                if (g_ma.stmt_next_result(s->stmt) != 0)
+                if (g_ma.stmt_next_result(s->stmt.get()) != 0)
                     break;
                 s->stored = 0;
-                s->eof = !(g_ma.stmt_field_count(s->stmt) > 0);
+                s->eof = !(g_ma.stmt_field_count(s->stmt.get()) > 0);
             }
         }
-        g_ma.stmt_free_result(s->stmt);
+        g_ma.stmt_free_result(s->stmt.get());
         s->has_result = 0;
         s->stored = 0;
         s->eof = 1;
@@ -820,39 +766,31 @@ static pyl_value list_at(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value list, int64
     return err ? PYL_UNDEF : v;
 }
 
-static char *strdup_arg(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, int *ok) {
+static pylua::MallocPtr<char[]> strdup_arg(const pyl_ApiV1 *api, pyl_vm *vm, pyl_value v, int *ok) {
     size_t n = 0;
     const char *s;
-    char *out;
     *ok = 0;
     if (api->type(vm, v) != PYL_T_STR)
-        return NULL;
+        return nullptr;
     s = api->str_data(vm, v, &n);
-    out = (char *)malloc(n + 1);
+    pylua::MallocPtr<char[]> out((char *)malloc(n + 1));
     if (!out)
-        return NULL;
-    memcpy(out, s ? s : "", n);
+        return nullptr;
+    memcpy(out.get(), s ? s : "", n);
     out[n] = 0;
     *ok = 1;
     return out;
 }
 
-static void free_all(char **arr, int n) {
-    int i;
-    for (i = 0; i < n; i++) {
-        free(arr[i]);
-        arr[i] = NULL;
-    }
-}
-
-// 连接阶段失败：抓取错误 → 关句柄 → 抛（错误是 C++ 异常，必须先释放 MYSQL）
-static void connect_fail(const pyl_ApiV1 *api, pyl_vm *vm, madb_mysql *mysql) {
-    unsigned int e = g_ma.errcode(mysql);
-    const char *em = g_ma.error(mysql), *ss = g_ma.sqlstate(mysql);
+// 连接阶段失败：抓取错误 → 关句柄 → 抛（登记异常会跑脚本异常类构造器，句柄必须先释放）
+static void connect_fail(const pyl_ApiV1 *api, pyl_vm *vm, MadbMysqlPtr &mysql) {
+    madb_mysql *h = mysql.get(); // 借用：只用于读取错误区
+    unsigned int e = g_ma.errcode(h);
+    const char *em = g_ma.error(h), *ss = g_ma.sqlstate(h);
     char msg[512], sbuf[16];
     snprintf(msg, sizeof msg, "%s", (em && *em) ? em : "unknown error");
     snprintf(sbuf, sizeof sbuf, "%s", (ss && *ss) ? ss : "HY000");
-    g_ma.close(mysql);
+    mysql.reset();
     madb_raise_errno(api, vm, e, sbuf, msg);
     return;
 }
@@ -863,15 +801,15 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
     int err = 0, have_auto = 0, autocommit = 0, charset_given = 0, plugdir_given = 0;
     unsigned int port = 0;
     unsigned long flag = MADB_CLIENT_MULTI_RESULTS; // CALL 的多结果集需要 MULTI_RESULTS
-    madb_mysql *mysql;
-    MadbConn *c;
-    char *carg[5] = {NULL, NULL, NULL, NULL, NULL};
-    char *sopts[32]; // 选项串副本：保持到连接完成（库是否拷贝各选项不一）
+    // 连接句柄 / 实参副本 / 选项串副本都是属主：任一失败出口自动释放；连接成功后句柄移交 MadbConn
+    MadbMysqlPtr mysql;
+    MadbConnOwner c;
+    pylua::MallocPtr<char[]> carg[5];
+    pylua::MallocPtr<char[]> sopts[32]; // 选项串副本：保持到连接完成（库是否拷贝各选项不一）
     int nsopts = 0;
     char nbuf[48], ebuf[128];
     MADB_UNUSED(ab, nargs, kw);
     (void)user;
-    memset(sopts, 0, sizeof sopts);
     if (!g_ma_ok) {
         madb_raise_db(api, vm, "InterfaceError", "%s", g_ma_err);
         return PYL_UNDEF;
@@ -886,7 +824,7 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
         madb_raise_builtin(api, vm, "TypeError", "connect(opts) expects a list of [name, value]");
         return PYL_UNDEF;
     }
-    mysql = g_ma.init(NULL);
+    mysql.reset(g_ma.init(NULL));
     if (!mysql) {
         madb_raise_builtin(api, vm, "MemoryError", "out of memory");
         return PYL_UNDEF;
@@ -925,8 +863,7 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
         case CO_ARG:
             if (t == PYL_T_NONE)
                 break;
-            free(carg[o->idx]);
-            carg[o->idx] = strdup_arg(api, vm, val, &ok);
+            carg[o->idx] = strdup_arg(api, vm, val, &ok); // 换持：旧副本随属主释放
             if (!ok)
                 snprintf(ebuf, sizeof ebuf, "connect(): '%s' must be a string", nbuf);
             break;
@@ -954,12 +891,8 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
             }
             err = 0;
             tr = api->truth(vm, val, &err);
-            if (err) {
-                free_all(carg, 5);
-                free_all(sopts, (int)(sizeof sopts / sizeof sopts[0]));
-                g_ma.close(mysql);
+            if (err)
                 return PYL_UNDEF;
-            }
             autocommit = tr ? 1 : 0;
             have_auto = 1;
             break;
@@ -978,7 +911,7 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
                     break;
                 }
                 unsigned int u = (unsigned int)v;
-                g_ma.optionsv(mysql, o->opt, &u);
+                g_ma.optionsv(mysql.get(), o->opt, &u);
             } else if (o->kind == CO_SIZE) {
                 // 库按 unsigned long* 读该选项（Win64 上 32 位）：不得传 size_t*（64 位）
                 if (v < 0 || (uint64_t)v > (uint64_t)~(unsigned long)0) {
@@ -986,36 +919,34 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
                     break;
                 }
                 unsigned long ul = (unsigned long)v;
-                g_ma.optionsv(mysql, o->opt, &ul);
+                g_ma.optionsv(mysql.get(), o->opt, &ul);
             } else {
                 madb_bool b = v ? 1 : 0;
-                g_ma.optionsv(mysql, o->opt, &b);
+                g_ma.optionsv(mysql.get(), o->opt, &b);
             }
             break;
         }
         case CO_STR: {
-            char *s;
             if (t == PYL_T_NONE)
                 break;
-            s = strdup_arg(api, vm, val, &ok);
+            pylua::MallocPtr<char[]> s = strdup_arg(api, vm, val, &ok);
             if (!ok) {
                 snprintf(ebuf, sizeof ebuf, "connect(): '%s' must be a string", nbuf);
                 break;
             }
             if (nsopts >= (int)(sizeof sopts / sizeof sopts[0])) {
-                // 超限必须在这里收口：s 释放后不能再交给 optionsv（库会拷贝→读已释放内存）
-                free(s);
-                s = nullptr;
+                // 超限必须在这里收口：s 不入库，随作用域释放（不得把已释放内存交给 optionsv）
                 snprintf(ebuf, sizeof ebuf, "connect(): too many string options (max %d)",
                          (int)(sizeof sopts / sizeof sopts[0]));
                 break;
             }
-            sopts[nsopts++] = s;
+            const char *sp = s.get(); // 库是否拷贝选项串不一：副本在 sopts 里活到连接完成
+            sopts[nsopts++] = std::move(s);
             if (!strcmp(nbuf, "charset"))
                 charset_given = 1;
             else if (!strcmp(nbuf, "plugin_dir"))
                 plugdir_given = 1;
-            g_ma.optionsv(mysql, o->opt, s);
+            g_ma.optionsv(mysql.get(), o->opt, sp);
             break;
         }
         case CO_COMPRESS: {
@@ -1026,47 +957,40 @@ static pyl_value f_connect(const pyl_ApiV1 *api, pyl_vm *vm, uint32_t ab, int na
             }
             err = 0;
             tr = api->truth(vm, val, &err);
-            if (err) {
-                free_all(carg, 5);
-                free_all(sopts, (int)(sizeof sopts / sizeof sopts[0]));
-                g_ma.close(mysql);
+            if (err)
                 return PYL_UNDEF;
-            }
             if (tr)
-                g_ma.optionsv(mysql, MADB_OPT_COMPRESS, NULL);
+                g_ma.optionsv(mysql.get(), MADB_OPT_COMPRESS, NULL);
             break;
         }
         }
     }
     if (ebuf[0]) {
-        free_all(carg, 5);
-        free_all(sopts, (int)(sizeof sopts / sizeof sopts[0]));
-        g_ma.close(mysql);
+        mysql.reset();
         madb_raise_db(api, vm, "ProgrammingError", "%s", ebuf);
         return PYL_UNDEF;
     }
     // 默认：utf8mb4 + <DLL 目录>\plugin（存在时）。多语句不默认开启（安全面：注入放大，
     // 且与 CPython mysqlclient 默认一致）——需要时由 client_flag OR CLIENT_MULTI_STATEMENTS。
     if (!charset_given)
-        g_ma.optionsv(mysql, MADB_SET_CHARSET_NAME, "utf8mb4");
+        g_ma.optionsv(mysql.get(), MADB_SET_CHARSET_NAME, "utf8mb4");
     if (!plugdir_given && madb_lib_dir())
-        g_ma.optionsv(mysql, MADB_PLUGIN_DIR, madb_lib_dir());
-    if (!g_ma.real_connect(mysql, carg[0], carg[1], carg[2], carg[3], port, carg[4], flag) ||
-        (have_auto && g_ma.autocommit(mysql, (madb_bool)(autocommit ? 1 : 0)))) {
-        free_all(carg, 5);
-        free_all(sopts, (int)(sizeof sopts / sizeof sopts[0]));
+        g_ma.optionsv(mysql.get(), MADB_PLUGIN_DIR, madb_lib_dir());
+    if (!g_ma.real_connect(mysql.get(), carg[0].get(), carg[1].get(), carg[2].get(), carg[3].get(), port, carg[4].get(),
+                           flag) ||
+        (have_auto && g_ma.autocommit(mysql.get(), (madb_bool)(autocommit ? 1 : 0)))) {
         connect_fail(api, vm, mysql);
         return PYL_UNDEF;
     }
-    free_all(carg, 5);
-    free_all(sopts, (int)(sizeof sopts / sizeof sopts[0]));
-    c = madb_conn_new(mysql);
+    c = madb_conn_new(std::move(mysql)); // 连接成功：句柄所有权移交连接对象
     if (!c) {
-        g_ma.close(mysql);
         madb_raise_builtin(api, vm, "MemoryError", "out of memory");
         return PYL_UNDEF;
     }
-    return madb_new_object(api, vm, &MADB_CONN_HOOKS, c, MADB_CONN_HOOKS.free);
+    pyl_value box = PYL_NONE;
+    if (pylua::new_object_protected(api, vm, &MADB_CONN_HOOKS, c, &box))
+        return PYL_UNDEF; // 失败：c 析构 = 引用归零 → 关闭连接并释放
+    return box;
 }
 
 extern "C" int pyl_abi_version(void) { return PYL_ABI_VERSION; }
@@ -1083,16 +1007,17 @@ extern "C" pyl_value pyl_module__mariadb(const pyl_ApiV1 *api, pyl_vm *vm, uint3
     // per-VM 状态：首次导入创建并登记析构；重复导入复用同一状态（同 ctypes）
     st = madb_state(api, vm);
     if (!st) {
-        st = (MadbState *)calloc(1, sizeof *st);
-        if (!st) {
+        // st_owner 持有状态直到登记成功（失败出口自动析构）；登记后归 VM（析构回调 madb_state_free）
+        std::unique_ptr<MadbState> st_owner(new (std::nothrow) MadbState());
+        if (!st_owner) {
             api->raise(vm, "_mariadb: out of memory");
             return PYL_UNDEF;
         }
-        if (api->vm_state_set(vm, &madb_state_key, st, madb_state_free) != 0) {
-            free(st);
+        if (api->vm_state_set(vm, &madb_state_key, st_owner.get(), madb_state_free) != 0) {
             api->raise(vm, "_mariadb: cannot register VM state");
             return PYL_UNDEF;
         }
+        st = st_owner.release();
     }
     st->inited = 1;
     // 重复 import：旧类型缓存是持久句柄，必须先 release 再整体失效（否则每次重导漏 4 个根）。

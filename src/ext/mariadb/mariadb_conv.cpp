@@ -416,7 +416,7 @@ unsigned int madb_mbmaxlen(MadbConn *c) {
     madb_charset_info cs;
     memset(&cs, 0, sizeof cs);
     if (c && c->db)
-        g_ma.get_character_set_info(c->db, &cs);
+        g_ma.get_character_set_info(c->db.get(), &cs);
     return cs.mbmaxlen ? cs.mbmaxlen : 4;
 }
 
@@ -451,18 +451,18 @@ pyl_value madb_description(const pyl_ApiV1 *api, pyl_vm *vm, const MadbField *fi
     // 每列先组 11 元组（desc_col 内无重入），最后组成外层元组；列数 ≤ 64 用栈区。
     pyl_value cols_stack[64];
     pyl_value *cols = cols_stack;
-    int heap = 0;
+    pylua::MallocPtr<pyl_value[]> cols_heap; // 列数 > 64 时的堆区（属主）
     DescReq d;
     pyl_value e = PYL_NONE;
     if (!n || !fields)
         return PYL_NONE;
     if (n > 64) {
-        cols = (pyl_value *)malloc((size_t)n * sizeof(pyl_value));
-        if (!cols) { // OOM 不得静默返回 None（L11）
+        cols_heap.reset((pyl_value *)malloc((size_t)n * sizeof(pyl_value)));
+        if (!cols_heap) { // OOM 不得静默返回 None（L11）
             madb_raise_builtin(api, vm, "MemoryError", "out of memory");
             return PYL_UNDEF;
         }
-        heap = 1;
+        cols = cols_heap.get();
     }
     d.api = api;
     d.fields = fields;
@@ -471,13 +471,9 @@ pyl_value madb_description(const pyl_ApiV1 *api, pyl_vm *vm, const MadbField *fi
     d.cols = cols;
     d.out = PYL_NONE;
     if (api->pcall_native(vm, desc_build_cb, &d, &e)) {
-        if (heap)
-            free(cols);
         api->raise_value(vm, e);
         return PYL_UNDEF;
     }
-    if (heap)
-        free(cols);
     return d.out;
 }
 
@@ -561,14 +557,14 @@ static pyl_value col_tuple(const pyl_ApiV1 *api, pyl_vm *vm, const MadbField *fi
                            int is_str) {
     pyl_value v_stack[64];
     pyl_value *v = v_stack;
-    int heap = 0;
+    pylua::MallocPtr<pyl_value[]> v_heap; // 列数 > 64 时的堆区（属主）
     ColReq r;
     pyl_value e = PYL_NONE;
     if (n > 64) {
-        v = (pyl_value *)malloc((size_t)n * sizeof(pyl_value));
-        if (!v)
+        v_heap.reset((pyl_value *)malloc((size_t)n * sizeof(pyl_value)));
+        if (!v_heap)
             return PYL_NONE;
-        heap = 1;
+        v = v_heap.get();
     }
     r.api = api;
     r.fields = fields;
@@ -578,13 +574,9 @@ static pyl_value col_tuple(const pyl_ApiV1 *api, pyl_vm *vm, const MadbField *fi
     r.v = v;
     r.out = PYL_NONE;
     if (api->pcall_native(vm, col_build_cb, &r, &e)) {
-        if (heap)
-            free(v);
         api->raise_value(vm, e);
         return PYL_UNDEF;
     }
-    if (heap)
-        free(v);
     return r.out;
 }
 
@@ -663,16 +655,16 @@ pyl_value madb_build_row(const pyl_ApiV1 *api, pyl_vm *vm, const MadbField *fiel
                          void *ud, int rowtype, pyl_value named_cls, pyl_value *perr) {
     pyl_value v_stack[64];
     pyl_value *v = v_stack;
-    int heap = 0;
+    pylua::MallocPtr<pyl_value[]> v_heap; // 列数 > 64 时的堆区（属主）
     RowReq r;
     pyl_value e = PYL_NONE;
     if (n > 64) {
-        v = (pyl_value *)malloc((size_t)n * sizeof(pyl_value));
-        if (!v) {
+        v_heap.reset((pyl_value *)malloc((size_t)n * sizeof(pyl_value)));
+        if (!v_heap) {
             madb_raise_builtin(api, vm, "MemoryError", "out of memory");
             return 0;
         }
-        heap = 1;
+        v = v_heap.get();
     }
     r.api = api;
     r.fields = fields;
@@ -685,8 +677,6 @@ pyl_value madb_build_row(const pyl_ApiV1 *api, pyl_vm *vm, const MadbField *fiel
     r.v = v;
     r.out = PYL_NONE;
     if (api->pcall_native(vm, row_build_cb, &r, &e)) {
-        if (heap)
-            free(v);
         // 列构造器（Decimal/日期类 pcall）抛错：不在这里异常——调用方还持有"取行中"
         // 守卫与连接状态，必须让其先清守卫再抛（*perr 收异常对象）。
         if (perr) {
@@ -696,7 +686,5 @@ pyl_value madb_build_row(const pyl_ApiV1 *api, pyl_vm *vm, const MadbField *fiel
         api->raise_value(vm, e);
         return 0;
     }
-    if (heap)
-        free(v);
     return r.out;
 }
