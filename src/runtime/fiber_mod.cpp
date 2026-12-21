@@ -49,6 +49,15 @@ static Value nf_fiber(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     return v_ptrv(g);
 }
 
+// 切出前置守卫（与 vm_exec.cpp 的 OP_YIELD 同口径）：原生函数经 pyl_call_status 回调脚本期间
+// （native_depth 高于本恢复边界）不得切出当前 Fiber。挂起的原生帧仍持有地址锚根与按地址键控的
+// 全局状态，而 pyl_resume 返回时会按水位摘除地址锚根——恢复者一侧一旦发生搬迁即悬垂。
+// 必须在登记等待（rt->waits / WaitQueue / aio watch）之前调用：守卫抛错不得留下半登记状态。
+static void fiber_check_not_nested(VM &vm) {
+    if (vm.resume_top && vm.native_depth > vm.resume_top->native_depth)
+        pyl_error(vm, EXC_RUNTIME, "cannot yield across a native call boundary");
+}
+
 static Value nf_resume(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1 || !(v_is_ptr(vm.co->vs.slots[args_base]) &&
                        v_ptr(vm.co->vs.slots[args_base])->tt == T_COROUTINE))
@@ -68,6 +77,7 @@ static Value nf_yield(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         pyl_error(vm, EXC_RUNTIME, "yield_ outside fiber");
     if (co->no_switch_depth > 0)
         pyl_error(vm, EXC_RUNTIME, "cannot switch during NoSwitchGuard");
+    fiber_check_not_nested(vm);
     Value val = nargs >= 1 ? vm.co->vs.slots[args_base] : VAL_NONE;
     Coroutine *caller = co->prev;
     co->yield_value = val;
@@ -716,6 +726,7 @@ static void green_drop_wait(VM &vm, GreenRt *rt, size_t i) {
 static Value green_suspend_current(VM &vm, Coroutine *cur) {
     if (!cur || cur == &vm.main_co || !cur->prev || !cur->fiber_ctx || !cur->prev->fiber_ctx)
         pyl_error(vm, EXC_RUNTIME, "greenthread wait outside scheduler");
+    fiber_check_not_nested(vm); // 双保险：各等待原语登记前已检查；此处不得再留下半登记状态
     Coroutine *caller = cur->prev;
     cur->status = CO_SUSPENDED;
     cur->yield_value = VAL_NONE;
@@ -1231,6 +1242,7 @@ static Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
             return v_ptrv(la);
         }
     }
+    fiber_check_not_nested(vm); // 登记等待之前
     GreenRt *rt = green_rt(vm);
     GreenWait w;
     w.waiter = cur;
@@ -1277,6 +1289,7 @@ static Value nf_sched_sleep(VM &vm, uint32_t args_base, int nargs, Handle<Dict>)
         pyl_error(vm, EXC_TYPE, "_sched_sleep(seconds): invalid duration");
     if (secs <= 0.0)
         return VAL_NONE;
+    fiber_check_not_nested(vm); // 登记等待之前（零时长快路径不受限）
     GreenRt *rt = green_rt(vm);
     GreenWait w;
     w.waiter = cur;
@@ -1334,6 +1347,7 @@ static Value nf_io_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
             has_timeout = true;
         }
     }
+    fiber_check_not_nested(vm); // 登记 aio watch 之前
     GreenRt *rt = green_rt(vm);
     uint64_t io_tok = rt->next_io_token++;
     if (pyl_aio_watch(vm, nullptr, (int)fd, (uint32_t)mask, (int64_t)io_tok, 0) != 0)
@@ -1435,6 +1449,7 @@ static Value nf_wq_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     GreenRt *rt = green_rt(vm);
     if (rt->wait_queues.find(qid) == rt->wait_queues.end())
         pyl_error(vm, EXC_VALUE, "_wq_wait: unknown queue id");
+    fiber_check_not_nested(vm); // 登记等待之前
     GreenWait w;
     w.waiter = cur;
     w.mode = 5;
@@ -1485,6 +1500,7 @@ static Value nf_wq_wait_event(VM &vm, uint32_t args_base, int nargs, Handle<Dict
         cur->event_mailbox->clear();
         return VAL_NONE;
     }
+    fiber_check_not_nested(vm); // 登记等待之前
     GreenWait w;
     w.waiter = cur;
     w.mode = 5;

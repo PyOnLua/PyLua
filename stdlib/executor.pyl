@@ -109,8 +109,10 @@ def _exec_pump_entry(ex):
 
 
 def _exec_local_entry(fut, fn, args, kwargs):
+    # 直接在脚本层调用任务函数：本地任务作为 GreenThread 运行时，任务体内的协作等待（gt.sleep /
+    # Future.wait 等）必须位于 Fiber 体层级；经原生 _ex.call 回调会把切出点落进原生调用边界而被拒绝。
     try:
-        val = _ex.call(fn, args, kwargs)
+        val = fn(*args, **kwargs)
         if not fut.done():
             fut.set_result(val)
     except BaseException as e:

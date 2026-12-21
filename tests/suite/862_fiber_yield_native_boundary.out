@@ -1,0 +1,7 @@
+fiber-repr cannot yield across a native call boundary
+fiber-dead True [1, 2]
+green-key ([1, 2, 3], ['cannot yield across a native call boundary', 'cannot yield across a native call boundary'])
+body-yield 1 42
+nested-resume leaf/7
+green-body ok
+sane [B, B] [0, 2, 4] True

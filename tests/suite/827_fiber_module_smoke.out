@@ -7,3 +7,5 @@ s1 3
 s2 1
 s3 2
 s4 [1, 2, 3]
+s5 cannot yield across a native call boundary
+s6 False [1, 2, 3]

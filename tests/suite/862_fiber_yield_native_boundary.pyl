@@ -1,0 +1,103 @@
+# 862：Fiber/GreenThread 不得从原生回调内部切出（与 OP_YIELD 同口径守卫）。
+# 修复前：挂起原生帧的地址锚根被 pyl_resume 按水位摘除，恢复者一侧发生年轻代搬迁后，
+# 原生帧即通过陈旧指针继续执行（读到被重新分配的无关对象 / Fiber 状态损坏 / repr 串味）。
+import fiber
+import greenthread as gt
+import gc
+
+
+class A:
+    def __repr__(self):
+        fiber.yield_("y")            # list repr 的元素回调里切出：必须被拒绝
+        return "A()"
+
+
+def body():
+    return repr([A()])
+
+
+f = fiber.Fiber(body)
+try:
+    f.resume()
+    print("fiber-repr", "NO-RAISE")
+except RuntimeError as e:
+    print("fiber-repr", str(e))
+print("fiber-dead", fiber.alive(f) is False, repr([1, 2]))
+
+
+def key_fast(v):
+    gt.sleep(0)                     # 零时长快路径不切换：仍然允许
+    return v
+
+
+def key_yield(v):
+    gt.yield_()                     # sorted 的 key 回调里切出：必须被拒绝
+    return v
+
+
+def key_sleep(v):
+    gt.sleep(0.01)                  # 定时等待同理
+    return v
+
+
+def worker():
+    out = sorted([3, 1, 2], key=key_fast)
+    res = []
+    for k in (key_yield, key_sleep):
+        try:
+            sorted([3, 1, 2], key=k)
+            res.append("NO-RAISE")
+        except RuntimeError as e:
+            res.append(str(e))
+    return (out, res)
+
+
+w = gt.spawn(worker)
+gt.run()
+print("green-key", w.result)
+
+
+# 阳性对照：体顶层切出、以及在体顶层恢复子 Fiber 都不受影响。
+def body2():
+    x = fiber.yield_(1)
+    return x + 1
+
+
+g = fiber.Fiber(body2)
+print("body-yield", g.resume(), g.resume(41))
+
+
+def leaf():
+    v = fiber.yield_("leaf")
+    return v
+
+
+def trunk():
+    g2 = fiber.Fiber(leaf)
+    return g2.resume() + "/" + str(g2.resume(7))
+
+
+t = fiber.Fiber(trunk)
+print("nested-resume", t.resume())
+
+
+def green_body():
+    gt.sleep(0.001)
+    gt.yield_()
+    return "ok"
+
+
+gb = gt.spawn(green_body)
+gt.run()
+print("green-body", gb.result)
+
+# 被拒绝的切出不得留下任何残留：搬迁压力后 repr/生成器一切如常。
+class B:
+    def __repr__(self):
+        return "B"
+
+
+pad = [[i, i + 1, i + 2, i + 3] for i in range(40000)]
+del pad
+gc.collect()
+print("sane", repr([B(), B()]), [x * 2 for x in range(3)], gt.stats()["total"] == 2)

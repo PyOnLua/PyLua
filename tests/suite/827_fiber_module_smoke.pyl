@@ -16,11 +16,44 @@ def key(x):
     v = fiber.yield_(x)
     return v
 
+# 脚本层排序：key 由脚本代码调用、不经过原生帧，Fiber 体层级切出仍然合法。
+def mysort(xs, key):
+    ys = list(xs)
+    ks = []
+    for y in ys:
+        ks.append(key(y))
+    i = 1
+    n = len(ys)
+    while i < n:
+        j = i
+        while j > 0 and ks[j - 1] > ks[j]:
+            t = ys[j - 1]
+            ys[j - 1] = ys[j]
+            ys[j] = t
+            t = ks[j - 1]
+            ks[j - 1] = ks[j]
+            ks[j] = t
+            j = j - 1
+        i = i + 1
+    return ys
+
 def g():
-    return sorted([3, 1, 2], key=key)
+    return mysort([3, 1, 2], key=key)
 
 ft2 = fiber.Fiber(g)
 print("s1", ft2.resume())
 print("s2", ft2.resume(30))
 print("s3", ft2.resume(10))
 print("s4", ft2.resume(20))
+
+# 原生 sorted 的 key 回调属于原生→脚本边界：不得从中切出（与生成器 OP_YIELD 同口径）。
+def h():
+    return sorted([3, 1, 2], key=key)
+
+ft3 = fiber.Fiber(h)
+try:
+    ft3.resume()
+    print("s5", "NO-RAISE")
+except RuntimeError as e:
+    print("s5", str(e))
+print("s6", fiber.alive(ft3), sorted([3, 1, 2]))
