@@ -34,6 +34,8 @@ static inline bool gc_backedge_due(VM &vm) {
     const size_t old_real = h.old_bytes();
     if (g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes)
         return true;
+    if (gc_baseline_due(g, yu + old_real))
+        return true;
     if (g.major_min_minors && g.minor_since_major >= g.major_min_minors && (yu + old_real) >= g.major_min_bytes)
         return true;
     if (g.major_trigger_bytes && (yu + old_real + g.payload_bytes) >= g.major_trigger_bytes)

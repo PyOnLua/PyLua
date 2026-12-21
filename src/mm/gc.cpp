@@ -373,6 +373,8 @@ GCObject *Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
         flags |= OBJ_FINALIZABLE;
     obj->marked = flags;
     step_debt_ += size; // 增量 major 的分配债
+    if (old && phase_ == Phase::MajorSweep)
+        sweep_window_alloc_ += obj->size; // 清扫窗内出生的老对象豁免本轮：计入浮动垃圾
     alloc_bytes_total_ += obj->size;
     if (old) {
         register_remembered(obj); // 出生即老：先入集，首个 minor 再按子图过滤
@@ -409,6 +411,8 @@ GCObject *Heap::allocate_old(TypeTag tt, size_t size) {
         flags |= OBJ_FINALIZABLE;
     obj->marked = flags;
     step_debt_ += size;
+    if (phase_ == Phase::MajorSweep)
+        sweep_window_alloc_ += obj->size;
     alloc_bytes_total_ += obj->size;
     register_remembered(obj);
     register_old_weak(obj);
@@ -436,6 +440,8 @@ GCObject *Heap::try_allocate_old(TypeTag tt, size_t size) noexcept {
         flags |= OBJ_FINALIZABLE;
     obj->marked = flags;
     step_debt_ += size;
+    if (phase_ == Phase::MajorSweep)
+        sweep_window_alloc_ += obj->size;
     alloc_bytes_total_ += obj->size;
     register_remembered(obj);
     register_old_weak(obj);
@@ -1639,6 +1645,7 @@ void Heap::atomic_finish() {
     // 原子收尾完成后进入可续扫：当前 pages_ 快照到 sweep_pages_，新分配使用新页豁免。
     old_.begin_sweep();
     phase_ = Phase::MajorSweep;
+    sweep_window_alloc_ = 0; // 豁免本轮的分配从这里开始计（标记窗内的分配仍参与本轮清扫）
 }
 
 bool Heap::major_step(size_t budget_bytes) {

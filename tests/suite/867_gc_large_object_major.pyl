@@ -1,0 +1,19 @@
+# 867_gc_large_object_major —— 只分配大对象（直接进老年代）也必须触发 major
+# 回归（2026-12-21）：major 增长基线只在首次 minor 收尾时建档；只丢弃大对象的循环年轻代几乎
+# 不增长、永远等不到 minor，老年代垃圾无界增长（313 MB 的 32 KB 串零回收，进程驻留 365 MB）。
+# 套件进程里前面的用例多半已经建档，所以用子进程（全新 VM）验证；子脚本见 gc_large_object_child.pyl。
+import os, subprocess, sys
+
+child = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gc_large_object_child.pyl")
+r = subprocess.run([sys.executable, child], capture_output=True)
+out = r.stdout.decode() if isinstance(r.stdout, bytes) else r.stdout
+err = r.stderr.decode() if isinstance(r.stderr, bytes) else r.stderr
+assert r.returncode == 0, (r.returncode, err[:400])
+majors, minors, old_bytes, keep_len, keep_tail = out.split()
+assert int(majors) >= 1, "no major after 60 MB of large-object garbage"
+# major 启动入口自带一次 full-minor，故 minor 只应随 major 出现；若出现 young 驱动的 minor，
+# 旧逻辑也会经"首次 minor 建档"触发 major，本用例就不再覆盖被修的路径。
+assert int(minors) <= int(majors), (majors, minors)
+assert int(old_bytes) < 16 * 1024 * 1024, old_bytes
+assert int(keep_len) == 20001 and keep_tail == "k"
+print("867 ok")

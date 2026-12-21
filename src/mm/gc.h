@@ -220,6 +220,9 @@ class Heap {
     void note_allocation(size_t n) noexcept { step_debt_ += n; }
     [[nodiscard]] size_t step_debt() const noexcept { return step_debt_; }
     void reset_step_debt() noexcept { step_debt_ = 0; }
+    // 清扫窗（MajorSweep）内新分配、豁免本轮清扫的老对象字节数（进入清扫时清零）。引擎用它把
+    // 这部分浮动垃圾从 major 结束时的"存活基线"里扣掉。
+    [[nodiscard]] size_t sweep_window_alloc() const noexcept { return sweep_window_alloc_; }
     [[nodiscard]] bool take_old_sweep_relinked() noexcept { return old_.take_sweep_relinked(); }
 
     // ---- 写屏障 ----
@@ -393,6 +396,7 @@ class Heap {
 
     size_t minor_threshold_ = 256u * 1024u;
     size_t step_debt_ = 0;
+    size_t sweep_window_alloc_ = 0;
     size_t traced_slot_bytes_ = 0;
     size_t moved_bytes_ = 0;
     size_t promoted_bytes_ = 0;

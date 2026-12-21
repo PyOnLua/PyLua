@@ -1459,6 +1459,7 @@ struct GC {
     uint32_t stepmul_pct;       // 增量 major 步进预算倍率
     uint32_t minor_frac_pct;    // minor 触发线 = total_bytes * pct%（下限 256KiB）
     uint32_t minor_since_major; // 上次 major 之后的 minor 次数
+    uint8_t major_catch_up;     // 本轮 major 由"总量超过存活 2 倍/软上限"触发：清扫按 >=300% 分配债追赶
     uint32_t co_scanned;        // 协程栈扫描次数（诊断）
     uint32_t co_skipped;        // 挂起且无幼年引用的协程跳扫次数（诊断）
     // young 配置面（mm::Heap 固定 Immix 容量，运行时只能限制增长上限；
@@ -1890,6 +1891,12 @@ inline void gc_payload_sub(VM &vm, size_t n) {
 }
 // 内部回收检查：只允许 gc_safepoint / pyl_gc_poll 调用（tools/safepoint_check.py 执法）。
 void gc_check(VM &vm);
+// major 增长基线尚未建档（首次回收前）且总量已达 major_min_bytes：需要进 gc_check 建档。
+// 此前只有首次 minor 收尾才建档，只分配大对象（直接进老年代）、几乎不分配小对象的程序
+// 永远等不到 minor，增长判据与"累计 N 次 minor"判据恒不成立，老年代垃圾无界增长。
+inline bool gc_baseline_due(const GC &g, size_t total_real) {
+    return g.live_bytes_last_major == 0 && g.live_payload_last_major == 0 && total_real >= g.major_min_bytes;
+}
 // safepoint 到期快判（内联热路径）：阈值/触发条件由 GC 侧（gc_update_thresholds）维护。
 // 只有"确实可能需要回收"时才跨 TU 调用 gc_check；冻结/关键区直接跳过（恢复后下个 safepoint 补）。
 inline bool gc_due(VM &vm) {
@@ -1921,6 +1928,8 @@ inline bool gc_due(VM &vm) {
     if (g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes)
         return true;
     if (h.can_drain_finalizers() || (vm.weak_pending_n && vm.gc.weak_drain_depth < 32))
+        return true;
+    if (gc_baseline_due(g, yu + old_real))
         return true;
     if (g.major_min_minors && g.minor_since_major >= g.major_min_minors && (yu + old_real) >= g.major_min_bytes)
         return true;

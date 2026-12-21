@@ -2192,9 +2192,16 @@ static void gc_note_major_end(VM &vm) {
     GC &g = vm.gc;
     g.minor_since_major = 0;
     g.heap->reset_step_debt();
+    g.major_catch_up = 0;
     // 基线必须含年轻代存活量（与 minor 收尾同口径）：只记老年代会让"major 刚结束"就被
     // 增长判据误判成 2× 超限，进而在每个安全点反复触发全量回收。
-    g.live_bytes_last_major = gc_real_total(g);
+    // 老年代部分取存活量而非总量：清扫窗内新分配的老对象豁免本轮清扫，是下一轮才回收的浮动
+    // 垃圾。计入基线则触发线 = 2 ×（存活 + 浮动）逐轮抬高——大对象分配为主的程序里每扫掉 G
+    // 字节期间又新分配约 2G 豁免对象，浮动逐轮翻倍（实测丢弃 60 MB 后仍占 17 MB、960 MB 后
+    // 139 MB）。其中仍存活的会被低估，只会让下一轮更早触发，方向安全。
+    mm::Heap &h = *g.heap;
+    const size_t floating = h.old_bytes() < h.sweep_window_alloc() ? h.old_bytes() : h.sweep_window_alloc();
+    g.live_bytes_last_major = h.young_used() + (h.old_bytes() - floating);
     g.live_payload_last_major = g.payload_bytes;
     gc_update_major_trigger(g);
     gc_update_thresholds(vm);
@@ -2265,6 +2272,11 @@ static size_t gc_major_budget(const GC &g) {
     if (real_debt == 0)
         return 64u * 1024u; // 无分配轮询保底步长
     uint32_t sm = g.stepmul_pct ? g.stepmul_pct : 150;
+    // 垃圾主导（增长/软上限触发）的一轮至少按 300% 推进。只有 1.5 倍分配债时净清扫速度是
+    // 分配速度的一半：扫掉 G 字节期间又新分配约 2G 的清扫窗豁免对象，浮动垃圾每轮翻倍。
+    // 倍率 p 下浮动约 G/(p-1)，p > 2 才收敛。非垃圾主导的轮次维持配置的 stepmul。
+    if (g.major_catch_up && sm < 300)
+        sm = 300;
     size_t b = real_debt / 100u * sm + 1024u;
     if (b < 16u * 1024u)
         b = 16u * 1024u;
@@ -2327,6 +2339,14 @@ void gc_check(VM &vm) {
     }
     // major 判据（旧口径）：软上限命中，或 (总字节+载荷) 相对上次 major 存活量增长超过 growth%。
     const bool over_limit = g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes;
+    // 增长基线建档（与 gc_minor 首次收尾建档同口径）：此前只有首次 minor 才建档，只分配大对象
+    // （直接进老年代）、几乎不分配小对象的程序永远等不到 minor——grows 恒假、minor_since_major
+    // 恒 0，老年代垃圾无界增长（实测丢弃 313 MB 的 32 KB 串：0 次回收，进程驻留 365 MB）。
+    if (gc_baseline_due(g, total_real)) {
+        g.live_bytes_last_major = total_real;
+        g.live_payload_last_major = g.payload_bytes;
+        gc_update_major_trigger(g);
+    }
     const uint32_t gp = g.major_growth_pct ? g.major_growth_pct : 200;
     const size_t base_live = g.live_bytes_last_major + g.live_payload_last_major;
     // 基线未建立（首次回收前）不做增长判定：否则任何分配都会命中 2×0。
@@ -2344,6 +2364,7 @@ void gc_check(VM &vm) {
         // Phase 2：启动增量 major（入口先做一轮 STW full-minor 收口 young），随后按
         // 分配债预算在安全点分步推进；major 期间新分配仍走 allocate_impl 默认路径。
         const bool no_move = (g.move_freeze != 0);
+        g.major_catch_up = (grows || over_limit) ? 1 : 0;
         h.start_major(no_move); // 内部 full-minor 的地址代际推进由 on_collection_end 钩子负责
         if (h.major_active()) {
             const bool more = h.major_step(gc_major_budget(g));

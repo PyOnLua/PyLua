@@ -365,6 +365,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->gc.major_min_bytes = 1024 * 1024;
     vm->gc.old_limit_bytes = 0;
     vm->gc.old_limit_armed = 1;
+    vm->gc.major_catch_up = 0;
     vm->gc.shape_off = getenv("PYLUA_NO_SHAPE") ? 1 : 0;
     vm->str_intern_all = getenv("PYLUA_STR_INTERN_ALL") ? 1 : 0;
     {
