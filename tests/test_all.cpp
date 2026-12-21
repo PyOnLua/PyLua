@@ -831,13 +831,14 @@ static void test_u32str() {
     Str* s = pyl_str_new(*vm, utf8, n, false);
     U32Str* u = pyl_new_u32str(*vm, cps, 5);
     CHECK(u->len == 5);                        // len = 码点数
-    CHECK(u->hash == s->hash);                 // 同文本 hash 相等
+    // 非驻留 str 自 2026-12-21 起建串不算哈希（首次取用时现算），比较须经 str_hash_lazy
+    CHECK(u->hash == str_hash_lazy(s));        // 同文本 hash 相等
     CHECK(memcmp(u->data, cps, 5 * 4) == 0);
     U32Str* u2 = pyl_u32str_from_str(*vm, s);  // str → u32str
-    CHECK(u2->len == 5 && u2->hash == s->hash && u32str_cmp(u, u2) == 0);
+    CHECK(u2->len == 5 && u2->hash == str_hash_lazy(s) && u32str_cmp(u, u2) == 0);
     Str* back = pyl_u32str_to_str(*vm, u);     // u32str → str（NUL 终止 + hash 同值）
     CHECK(back->len == n && memcmp(back->data, utf8, n) == 0 && back->data[n] == 0 &&
-          back->hash == s->hash);
+          back->hash == str_hash_lazy(s));
     CHECK(u32str_eq_str(*vm, u, s) && u32str_cmp_str(u, s) == 0);
     U32Str* ux = pyl_u32str_concat(*vm, u, pyl_new_u32str(*vm, cps, 1));
     CHECK(ux->len == 6 && u32str_cmp(ux, u) > 0 && u32str_cmp_str(ux, s) > 0);
@@ -2156,7 +2157,8 @@ static void test_gc_pause() {
               "    else:\n"
               "        gp_win(deep, n - 1)\n"
               "    return 0\n"
-              "def g(a=gp_raise(boom)):\n"  // 默认值在首次恢复时求值
+              "def g():\n"  // 异常在生成器首帧（首次恢复）里抛出，经 next() 上抛；默认值自 464c137 起在定义时求值
+              "    gp_raise(boom)\n"
               "    yield 1\n"
               "class It:\n"
               "    def __iter__(self):\n"
@@ -2201,7 +2203,7 @@ static void test_gc_pause() {
               "        next(it)\n"
               "    except ValueError:\n"
               "        pass\n"
-              "    m |= (gc.isenabled() and gp_state() == 0) << 9\n"  // 生成器首帧的默认值求值
+              "    m |= (gc.isenabled() and gp_state() == 0) << 9\n"  // 生成器首帧里的异常上抛
               "    return m\n") == 0);
     Value m = eng.call<Value>("run");
     int64_t mask = -1;
@@ -2870,6 +2872,81 @@ static void test_gc_minor_midprop() {
   CHECK(pyl_run_source(*vm, src, (uint32_t)strlen(src), "<gmin>") == 0);
   vm_destroy(vm);
   mark("[gmin] done\n");
+}
+
+// 只分配大对象（直接进老年代）、几乎不分配小对象时也必须触发 major（2026-12-21）。
+// bug：major 增长基线只在首次 minor 收尾时建档，而年轻代几乎不增长就永远没有 minor——
+// grows 恒假、minor_since_major 恒 0、软上限默认关，老年代垃圾无界增长（313 MB 的 32 KB 串
+// 零回收，进程驻留 365 MB）。修法：基线未建档且总量达 major_min_bytes 时在 gc_check 建档。
+static void test_gc_large_only_major() {
+  mark("[gc-large-only] enter\n");
+  VM* vm = vm_create();
+  const mm::HeapStats h0 = vm->gc.heap->stats();
+  const char* src =
+      "base = 'x' * 20000\n"     // > large_obj_max(8192)：直接进老年代
+      "for i in range(1500):\n"  // 约 30 MB 大对象垃圾；期间几乎不分配小对象
+      "    t = base + 'y'\n"
+      "assert len(t) == 20001\n";
+  CHECK(pyl_run_source(*vm, src, (uint32_t)strlen(src), "<gc-large-only>") == 0);
+  const mm::HeapStats h1 = vm->gc.heap->stats();
+  CHECK(h1.major_count > h0.major_count); // 不经 minor 也触发了 major
+  CHECK(h1.old_bytes < 8u * 1024 * 1024); // 垃圾没有无界堆积（修复前约 30 MB 且零回收）
+  CHECK(h1.reclaim_bytes_total > h0.reclaim_bytes_total);
+  vm_destroy(vm);
+  mark("[gc-large-only] done\n");
+}
+
+// 非驻留串建串不再预算哈希（2026-12-21）：GC_HASH_OK 不置位，首次 str_hash_lazy 现算并缓存，
+// 值与 str_hash 一致；标识符形（自动驻留）与 intern=true 的串仍在建串时算好（驻留池按哈希寻位）。
+static void test_str_new_lazy_hash() {
+  mark("[str-lazy-hash] enter\n");
+  VM* vm = vm_create();
+  // 含空格、非标识符形，且长度 > 40：即便开了 PYLUA_STR_INTERN_ALL 也不会驻留
+  static const char text[] = "lazy hash sample, not an identifier, long enough to stay uninterned";
+  const uint32_t n = (uint32_t)(sizeof(text) - 1);
+  Str* s = pyl_str_new(*vm, text, n, false);
+  CHECK(!(s->h.marked & GC_INTERNED));
+  CHECK(!(s->h.marked & GC_HASH_OK));
+  CHECK(s->hash == 0);
+  const uint32_t h = str_hash(text, n);
+  CHECK(str_hash_lazy(s) == h);
+  CHECK((s->h.marked & GC_HASH_OK) && s->hash == h);
+  CHECK(str_hash_lazy(s) == h);
+  Str* id = pyl_str_new(*vm, "ident_like_99", 13, false); // 标识符形 → 自动驻留
+  CHECK(id->h.marked & GC_INTERNED);
+  CHECK((id->h.marked & GC_HASH_OK) && id->hash == str_hash("ident_like_99", 13));
+  Str* lit = pyl_str_new(*vm, "abc def", 7, true); // 显式驻留
+  CHECK((lit->h.marked & GC_HASH_OK) && (lit->h.marked & GC_INTERNED));
+  CHECK(lit->hash == str_hash("abc def", 7));
+  vm_destroy(vm);
+  mark("[str-lazy-hash] done\n");
+}
+
+// 定长直建（pyl_str_alloc/pyl_str_finalize）：半建窗内是合法空串；收尾后内容、ASCII 标志、懒哈希
+// 与 pyl_str_raw 同口径；单字节 ASCII 结果回落常驻单例。
+static void test_str_alloc_finalize() {
+  mark("[str-alloc] enter\n");
+  VM* vm = vm_create();
+  Str* s = pyl_str_alloc(*vm, 5);
+  CHECK(s->len == 0 && s->data[0] == 0 && s->hash == 0);
+  memcpy(s->data, "hello", 5);
+  Str* r = pyl_str_finalize(*vm, s, 5, true);
+  CHECK(r == s && r->len == 5 && r->data[5] == 0 && memcmp(r->data, "hello", 5) == 0);
+  CHECK((r->h.marked & GC_ASCII) && !(r->h.marked & GC_HASH_OK) && r->hash == 0);
+  CHECK(!(r->h.marked & GC_INTERNED));
+  CHECK(str_hash_lazy(r) == str_hash("hello", 5));
+  static const char zh[] = "\xe4\xb8\xad\xe6\x96\x87"; // "中文"
+  Str* u = pyl_str_alloc(*vm, 6);
+  memcpy(u->data, zh, 6);
+  CHECK(pyl_str_finalize(*vm, u, 6, false) == u); // ascii=false 不置标志
+  CHECK(!(u->h.marked & GC_ASCII) && pyl_str_cplen_vm(*vm, u) == 2);
+  Str* one = pyl_str_alloc(*vm, 1);
+  one->data[0] = 'a';
+  CHECK(pyl_str_finalize(*vm, one, 1, true) == pyl_str_c(*vm, "a")); // 常驻单例
+  Str* e = pyl_str_finalize(*vm, pyl_str_alloc(*vm, 0), 0, true);
+  CHECK(e->len == 0 && e->data[0] == 0);
+  vm_destroy(vm);
+  mark("[str-alloc] done\n");
 }
 
 // semispace/Immix 搬迁核验：NEW→to-space→晋升 OLD→不再搬；根槽地址随搬迁更新，值不变。
@@ -9194,6 +9271,9 @@ int main(int argc, char** argv) {
     {"major_flip_floating", test_major_flip_floating},
     {"gc_full_midprop", test_gc_full_midprop},
     {"gc_minor_midprop", test_gc_minor_midprop},
+    {"gc_large_only_major", test_gc_large_only_major},
+    {"str_new_lazy_hash", test_str_new_lazy_hash},
+    {"str_alloc_finalize", test_str_alloc_finalize},
     {"half_built_proto", test_half_built_proto},
     {"function_attrs", test_function_attrs},
     {"plc_meta_roundtrip", test_plc_meta_roundtrip},
