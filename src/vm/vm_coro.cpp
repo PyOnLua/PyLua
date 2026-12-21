@@ -678,7 +678,19 @@ static void fiber_run_cleanup(VM &vm, Coroutine *co) {
             continue;
         Root<Value> rcb(vm, cb);
         Value out = VAL_NONE;
-        int rc = pyl_call_status(vm, rcb.get(), nullptr, 0, Handle<Dict>(), &out);
+        int rc = 0;
+        // pyl_call_status 的 CallDepthGuard/ReentryGuard 位于其自身 try 之前，越界时直接抛
+        // PylThrown；而本函数运行在 coroutine_entry_body 的 try 之外，异常逃出 Fiber 入口会触发
+        // trampoline 的 abort()。清理回调失败一律静默丢弃（与下方 rc != 0 同口径）。
+        try {
+            rc = pyl_call_status(vm, rcb.get(), nullptr, 0, Handle<Dict>(), &out);
+        } catch (const PylThrown &) {
+            rc = 1;
+        } catch (...) {
+            vm.err = v_is_ptr(vm.mem_err) ? vm.mem_err : VAL_NONE; // 外来异常按 MemoryError 收口
+            vm.err_pending = 1;
+            rc = 1;
+        }
         if (rc)
             vm_clear_err_pending(vm);
         if (vm.co != co) {

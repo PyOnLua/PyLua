@@ -8321,6 +8321,80 @@ assert g.__annotations__ == {'x': 'list[int]', 'return': 'str'}
   mark("[audit18ann] done\n");
 }
 
+// Fiber/GC 审核 M-04：fiber.defer 清理回调经 pyl_call_status 执行，其 CallDepthGuard 位于自身 try
+// 之前、越界时直接抛 PylThrown；而 fiber_run_cleanup 运行在 coroutine_entry_body 的 try 之外——
+// 修复前异常逃出 Fiber 入口，触发 trampoline 的 abort()（整个测试进程终止）。
+// 用 pyl_pcall_native 嵌套把 call_depth 精确顶到 PYL_MAX_CALL_DEPTH-1，再直接 pyl_resume 一个带
+// defer 回调的 Fiber：恢复入口守卫放行（511 < 512），Fiber 内 call_depth == 512，其清理段的
+// pyl_call_status 恰好越界。
+struct FiberCleanupDepthCtx {
+  VM* vm;
+  Value co;
+  int depth;
+  uint32_t depth_at_resume = 0;  // 自校验：pyl_resume 入口处的 call_depth
+  bool resumed = false;
+  bool errored = false;
+  Value r = VAL_NONE;
+};
+static void fiber_cleanup_depth_step(VM& vm, void* ud) {
+  FiberCleanupDepthCtx* c = (FiberCleanupDepthCtx*)ud;
+  if (c->depth <= 0) {
+    c->resumed = true;
+    c->depth_at_resume = vm.call_depth;
+    c->r = pyl_resume(vm, (Coroutine*)v_ptr(c->co), VAL_NONE, &c->errored);
+    return;
+  }
+  c->depth--;
+  Value inner = VAL_NONE;
+  (void)pyl_pcall_native(vm, fiber_cleanup_depth_step, ud, &inner);
+}
+static void test_fiber_cleanup_depth_limit() {
+  mark("[fibdefer] enter\n");
+  VM* vm = vm_create();
+  const char* src =
+      "import fiber\n"
+      "ran = []\n"
+      "def cb():\n"
+      "    ran.append('cb')\n"
+      "def body():\n"
+      "    fiber.defer(cb)\n"
+      "    return 42\n"
+      "g_co = fiber.Fiber(body)\n"
+      "ran2 = []\n"
+      "def cb2():\n"
+      "    ran2.append('cb2')\n"
+      "def body2():\n"
+      "    fiber.defer(cb2)\n"
+      "    return 7\n"
+      "g_co2 = fiber.Fiber(body2)\n";
+  CHECK(pyl_run_source(*vm, src, (uint32_t)strlen(src), "<fibdefer>") == 0);
+  FiberCleanupDepthCtx c;
+  c.vm = vm;
+  c.co = main_global(*vm, "g_co");
+  // 第 k 层 pyl_pcall_native 的回调运行时 call_depth == k：取 510 使第 511 层直接 pyl_resume
+  // （入口守卫放行 511 < 512，Fiber 内 call_depth == 512，清理段的 pyl_call_status 恰好越界）。
+  c.depth = (int)PYL_MAX_CALL_DEPTH - 2;
+  CHECK(v_is_ptr(c.co) && v_ptr(c.co)->tt == T_COROUTINE);
+  CHECK(vm->call_depth == 0);
+  Value out = VAL_NONE;
+  int rc = pyl_pcall_native(*vm, fiber_cleanup_depth_step, &c, &out);
+  CHECK(rc == 0);  // 清理段的越界异常就地丢弃：不逃出 Fiber、不污染本层
+  CHECK(c.resumed && c.depth_at_resume == PYL_MAX_CALL_DEPTH - 1);
+  CHECK(!c.errored);
+  CHECK(v_is_int(c.r) && v_int(c.r) == 42);
+  CHECK(vm->call_depth == 0 && vm->reentry_depth == 0);  // 深度计数无漂移
+  Value ran = main_global(*vm, "ran");
+  CHECK(v_is_ptr(ran) && v_ptr(ran)->tt == T_LIST && ((List*)v_ptr(ran))->size == 0);
+  // 阳性对照：常规深度下同一 Fiber 形态的清理回调正常执行
+  bool errored = true;
+  Value r2 = pyl_resume(*vm, (Coroutine*)v_ptr(main_global(*vm, "g_co2")), VAL_NONE, &errored);
+  CHECK(!errored && v_is_int(r2) && v_int(r2) == 7);
+  Value ran2 = main_global(*vm, "ran2");
+  CHECK(v_is_ptr(ran2) && v_ptr(ran2)->tt == T_LIST && ((List*)v_ptr(ran2))->size == 1);
+  vm_destroy(vm);
+  mark("[fibdefer] done\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);  // 2026-11-25：重定向到文件时 fprintf(stderr) 有缓冲，崩溃前的用例名会丢
@@ -8349,6 +8423,7 @@ int main(int argc, char** argv) {
   {"shared_map", test_shared_map},
   {"thread_shared_sync", test_thread_shared_sync},
   {"fiber_executor", test_fiber_executor},
+  {"fiber_cleanup_depth_limit", test_fiber_cleanup_depth_limit},
     {"gc_registry", test_gc_registry},
     {"u32str", test_u32str},
     {"embed_roots", test_embed_roots},
