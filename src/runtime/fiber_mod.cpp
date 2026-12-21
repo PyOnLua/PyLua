@@ -286,6 +286,7 @@ struct GreenRt {
     std::vector<GreenTimer> timers_callbacks;
     std::unordered_map<uint64_t, GreenWaitQueue> wait_queues;
     uint64_t next_queue_id = 1;
+    uint32_t wq_since_sweep = 0; // 自上次空闲清扫以来新建的 WaitQueue 数（每 512 个清扫一次）
     uint64_t next_io_token = 0x4000000000000000ull; // Fiber IO 专属高命名空间
     TimerService timers;
     bool running = false;
@@ -1383,8 +1384,24 @@ static Value nf_io_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     return r;
 }
 
+// WaitQueue 没有独立于等待者的状态（唤醒不累积：无等待者时的 wake 即丢失），因此无等待者的
+// 非 external 队列可以安全擦除；_wq_wait 遇到已回收的 id 会按需重建。external 队列带有
+// active 语义（在途工作，供调度器判死锁），生命周期长且数量少，不参与回收。
+static void green_wq_sweep_idle(GreenRt *rt) {
+    for (auto it = rt->wait_queues.begin(); it != rt->wait_queues.end();) {
+        if (!it->second.external && it->second.waiters.empty())
+            it = rt->wait_queues.erase(it);
+        else
+            ++it;
+    }
+}
+
 static Value nf_wq_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     GreenRt *rt = green_rt(vm);
+    if (++rt->wq_since_sweep >= 512) {
+        rt->wq_since_sweep = 0;
+        green_wq_sweep_idle(rt);
+    }
     uint64_t id = rt->next_queue_id++;
     bool external = false;
     if (nargs >= 1) {
@@ -1446,10 +1463,13 @@ static Value nf_wq_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     }
     if (timeout_s < 0.0)
         pyl_error(vm, EXC_VALUE, "_wq_wait: timeout must be >= 0");
-    GreenRt *rt = green_rt(vm);
-    if (rt->wait_queues.find(qid) == rt->wait_queues.end())
-        pyl_error(vm, EXC_VALUE, "_wq_wait: unknown queue id");
     fiber_check_not_nested(vm); // 登记等待之前
+    GreenRt *rt = green_rt(vm);
+    if (rt->wait_queues.find(qid) == rt->wait_queues.end()) {
+        if (qid >= rt->next_queue_id)
+            pyl_error(vm, EXC_VALUE, "_wq_wait: unknown queue id");
+        rt->wait_queues[qid] = GreenWaitQueue(); // 空闲回收过的队列：按需重建（非 external）
+    }
     GreenWait w;
     w.waiter = cur;
     w.mode = 5;
@@ -1584,6 +1604,11 @@ static Value nf_wq_waiting(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     GreenRt *rt = green_rt(vm);
     auto qit = rt->wait_queues.find((uint64_t)qidv);
     return pyl_int(vm, qit == rt->wait_queues.end() ? 0 : (int64_t)qit->second.waiters.size());
+}
+
+static Value nf_wq_count(VM &vm, uint32_t, int, Handle<Dict>) {
+    GreenRt *rt = green_rt(vm);
+    return pyl_int(vm, (int64_t)rt->wait_queues.size());
 }
 
 static Value nf_sched_timer_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -2332,6 +2357,7 @@ void rt_register_fiber(VM &vm) {
     stdlib_mod_fn(vm, m, "_wq_wake", nf_wq_wake);
     stdlib_mod_fn(vm, m, "_wq_wake_all", nf_wq_wake_all);
     stdlib_mod_fn(vm, m, "_wq_waiting", nf_wq_waiting);
+    stdlib_mod_fn(vm, m, "_wq_count", nf_wq_count);
     stdlib_mod_fn(vm, m, "_io_wait", nf_io_wait);
     stdlib_mod_fn(vm, m, "_sched_timer_add", nf_sched_timer_add);
     stdlib_mod_fn(vm, m, "_sched_timer_cancel", nf_sched_timer_cancel);

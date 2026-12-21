@@ -1,0 +1,59 @@
+# 865：空闲 WaitQueue 回收（H-03）——原生等待队列表不再随 Future/Channel/锁对象的创建无限增长。
+# 修复前：fiber._wq_new() 只增不删；每个同步原语/被等待过的 Future 永久占一个表项。
+import fiber
+import greenthread as gt
+
+base = fiber._wq_count()
+ids = [fiber._wq_new() for i in range(3000)]
+print("wq-peak-bounded", fiber._wq_count() < base + 600)
+
+# 正在等待的队列不回收；唤醒语义不变。
+def waiter(q):
+    return fiber._wq_wait(q)
+
+
+def waker(q):
+    gt.sleep(0.01)
+    fiber._wq_wake(q, 1, "woke")
+    for i in range(600):              # 之后再建一批队列，触发空闲清扫
+        fiber._wq_new()
+    return fiber._wq_waiting(q)
+
+
+held = fiber._wq_new()
+t = gt.spawn(waiter, held)
+w = gt.spawn(waker, held)
+gt.run()
+print("wq-live", t.result, w.result)
+
+# 已回收的队列：再次等待时按需重建，唤醒照常；从未签发的 id 仍然是错误。
+gone = ids[0]
+
+
+def w2():
+    return fiber._wq_wait(gone)
+
+
+k = gt.spawn(w2)
+
+
+def k2():
+    gt.sleep(0.01)
+    fiber._wq_wake(gone, 1, 7)
+
+
+kk = gt.spawn(k2)
+gt.run()
+print("wq-recreated", k.result, fiber._wq_waiting(gone))
+
+
+def bad():
+    fiber._wq_wait(10 ** 9)
+
+
+b = gt.spawn(bad)
+try:
+    gt.run()
+    print("wq-unknown", "NO-RAISE")
+except ValueError as e:
+    print("wq-unknown", str(e))
