@@ -2436,7 +2436,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             }
                         }
                     }
-                call_generic_precall:;
                     int pre_rc = precall(vm, fi, nargs, Handle<Dict>());
                     if (pre_rc == PRE_PY_FRAME) {
                         ci = vm.co->ci;
@@ -3355,9 +3354,11 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                         mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
                                                          (uint32_t)(pc + 1 - proto->code), false);
                                         pc += 1;
-                                        if (__builtin_expect(gc_backedge_due(vm), 0))
+                                        if (__builtin_expect(gc_backedge_due(vm), 0)) {
                                             gc_safepoint_blocked(vm);
-                                            if (pyl_green_preempt_take(vm, pc, ci)) return ExecOutcome{VAL_NONE, 1};
+                                            if (pyl_green_preempt_take(vm, pc, ci))
+                                                return ExecOutcome{VAL_NONE, 1};
+                                        }
                                         VM_BREAK();
                                     }
                                     pc += 1;
