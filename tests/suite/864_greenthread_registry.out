@@ -1,0 +1,12 @@
+reg-live 2 2
+reg-done 0 2 1 2
+err boom-864
+err-reg 0 True True
+err-once 0
+collected True
+pruned True True
+wait-any True
+select True True True
+current True
+join-done True
+after 1

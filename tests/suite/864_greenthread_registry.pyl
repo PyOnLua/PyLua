@@ -1,0 +1,75 @@
+# 864：greenthread 线程注册表随线程完成摘除（H-02）。
+# 修复前：_ALL 列表 / _BY_ID 字典只增不减——每个 GreenThread 连同其 Fiber（含原生栈）被永久钉住；
+# spawn 的 max_fibers 判定为 O(历史线程数)；失败线程的异常被之后每一次 run() 重复抛出。
+import gc
+import weakref
+import greenthread as gt
+
+
+def ok(v):
+    gt.yield_()
+    return v
+
+
+def boom():
+    raise ValueError("boom-864")
+
+
+t1 = gt.spawn(ok, 1)
+t2 = gt.spawn(ok, 2)
+print("reg-live", len(gt.all()), gt.stats()["total"])
+gt.run()
+print("reg-done", len(gt.all()), gt.stats()["total"], t1.result, t2.result)
+
+# 失败线程：run() 抛出一次；注册表同样摘除；之后的 run() 不再重抛旧错误。
+t3 = gt.spawn(boom)
+try:
+    gt.run()
+    print("err", "NO-RAISE")
+except ValueError as e:
+    print("err", str(e))
+print("err-reg", len(gt.all()), t3.done, t3.error is not None)
+gt.run()
+print("err-once", len(gt.all()))
+
+# 已完成线程不再被注册表钉住：调用方放手后 GreenThread 实例可回收。
+def make():
+    t = gt.spawn(ok, 3)
+    return weakref.ref(t)
+
+
+refs = [make() for i in range(20)]
+gt.run()
+del t1, t2, t3
+gc.collect()
+gc.collect()
+print("collected", [r() for r in refs].count(None) == len(refs))
+
+# 已摘除的线程仍可被 wait_any/select 按身份映射回 GreenThread；current() 不受影响。
+def fast():
+    return 1
+
+
+def slow():
+    gt.sleep(0.01)
+    return 3
+
+
+t_fast = gt.spawn(fast)
+t_slow = gt.spawn(slow)
+
+
+def waiter():
+    gt.sleep(0.02)                    # 此时 fast/slow 都已完成
+    print("pruned", t_fast.alive() is False, t_fast not in gt.all())
+    r = gt.wait_any(t_fast, t_slow)
+    print("wait-any", r is t_fast)
+    s = gt.select([t_slow, t_fast])
+    print("select", s == [t_slow, t_fast], s[0] is t_slow, s[1] is t_fast)
+    print("current", gt.current() is w)
+    print("join-done", gt.join(t_fast) == 1)
+
+
+w = gt.spawn(waiter)
+gt.run()
+print("after", gt.stats()["failed"])

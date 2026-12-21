@@ -4,8 +4,13 @@ import contextvars
 import time
 
 _RUNNING = False
-_ALL = []
-_BY_ID = {}
+# 线程注册表：只登记尚未完成的线程，完成后即摘除——GreenThread 及其 Fiber（含原生栈）的生命期
+# 交还给调用方，不再被模块级表永久钉住。
+_ALL = {}          # seq -> GreenThread
+_BY_ID = {}        # id(fiber) -> GreenThread（与 _ALL 同生命周期）
+_CREATED = [0]     # 累计创建数（stats()['total']）
+_NEXT_SEQ = [0]
+_FIRST_ERROR = [None]  # 首个未受监督的线程异常：由下一次 run() 抛出一次后清空
 _SWITCH_INTERVAL = [1000]
 _LIMITS = {
     'max_fibers': 10000,
@@ -396,8 +401,11 @@ class GreenThread:
         self._priority = int(kwargs.get('priority', 0))
         self._cancelled = False
         self._supervised = False
+        self._seq = _NEXT_SEQ[0]
+        _NEXT_SEQ[0] += 1
+        _CREATED[0] += 1
         _BY_ID[self._id] = self
-        _ALL.append(self)
+        _ALL[self._seq] = self
 
     def set_priority(self, priority):
         self._priority = int(priority)
@@ -417,15 +425,21 @@ class GreenThread:
         fiber._sched_cancel(self._ft, '' if reason is None else str(reason))
         return True
 
+    def _finish(self, st, val, reported):
+        if st == 1:
+            self._done = True
+            self._result = val
+        elif st == 2:
+            self._done = True
+            self._error = val
+        if self._done:
+            _forget(self, reported)
+        return self._done
+
     def _sync(self):
         if not self._done:
             st, val = fiber._sched_state(self._ft)
-            if st == 1:
-                self._done = True
-                self._result = val
-            elif st == 2:
-                self._done = True
-                self._error = val
+            self._finish(st, val, False)
         return self._done
 
     def resume(self, value=None):
@@ -433,12 +447,8 @@ class GreenThread:
             raise RuntimeError('green thread already finished')
         r = self._ft.resume(value)
         st, val = fiber._sched_state(self._ft)
-        if st == 1:
-            self._done = True
-            self._result = val
-        elif st == 2:
-            self._done = True
-            self._error = val
+        self._finish(st, val, st == 2)
+        if st == 2:
             raise val
         return r
 
@@ -477,23 +487,40 @@ class GreenThread:
         return f
 
 
+def _forget(t, reported):
+    """线程完成：从注册表摘除。未受监督且尚未向调用方抛出的异常记为待报告，由下一次 run() 抛出。"""
+    _ALL.pop(t._seq, None)
+    if _BY_ID.get(t._id) is t:
+        del _BY_ID[t._id]
+    if t._error is not None and not t._supervised and not reported and _FIRST_ERROR[0] is None:
+        _FIRST_ERROR[0] = t._error
+
+
+def _prune_done():
+    """同步并摘除已跑完但尚未被观察到的线程（快照遍历；_sync 触发摘除）。"""
+    for t in list(_ALL.values()):
+        t._sync()
+
+
 def spawn(fn, *args, **kwargs):
     priority = int(kwargs.pop('priority', 0))
     if kwargs:
         raise TypeError('spawn() got unexpected keyword argument: ' + str(list(kwargs.keys())[0]))
     mf = _LIMITS['max_fibers']
     if mf > 0:
-        alive = 0
-        for x in _ALL:
-            if x.alive():
-                alive += 1
-        if alive >= mf:
+        if len(_ALL) >= mf:
+            _prune_done()
+        if len(_ALL) >= mf:
             raise CapacityError('max_fibers reached')
     mr = _LIMITS['max_ready']
     if mr > 0 and fiber._sched_stats()[0] >= mr:
         raise CapacityError('max_ready reached')
     t = GreenThread(fn, *args, priority=priority)
-    fiber._sched_add(t._ft, _SWITCH_INTERVAL[0], t._context, priority)
+    try:
+        fiber._sched_add(t._ft, _SWITCH_INTERVAL[0], t._context, priority)
+    except BaseException:
+        _forget(t, True)
+        raise
     return t
 
 
@@ -515,15 +542,13 @@ def run():
     _RUNNING = True
     try:
         fiber._sched_run()
-        first_err = None
-        for t in _ALL:
-            t._sync()
-            if t._error is not None and not t._supervised and first_err is None:
-                first_err = t._error
-        if first_err is not None:
-            raise first_err
+        _prune_done()
     finally:
         _RUNNING = False
+    first_err = _FIRST_ERROR[0]
+    if first_err is not None:
+        _FIRST_ERROR[0] = None
+        raise first_err
 
 
 def run_until_complete(fn, *args):
@@ -545,13 +570,21 @@ def _flatten_threads(threads, kwargs):
     return tuple(threads), timeout
 
 
+def _thread_of(ft, threads):
+    """_sched_wait 返回的目标 Fiber -> GreenThread：先按实参身份映射（目标可能已完成并从注册表摘除）。"""
+    for t in threads:
+        if t._ft is ft:
+            return t
+    return _BY_ID.get(id(ft))
+
+
 def wait_any(*threads, **kwargs):
     threads, timeout = _flatten_threads(threads, kwargs)
     if not threads:
         return None
     lst = [t._ft for t in threads]
     ft = fiber._sched_wait(1, lst, 0.0 if timeout is None else float(timeout))
-    return _BY_ID.get(id(ft))
+    return _thread_of(ft, threads)
 
 
 def wait_all(*threads, **kwargs):
@@ -577,7 +610,7 @@ def select(threads, timeout=None):
     res = fiber._sched_wait(4, [t._ft for t in threads], 0.0 if timeout is None else float(timeout))
     out = []
     for ft in res:
-        t = _BY_ID.get(id(ft))
+        t = _thread_of(ft, threads)
         if t is not None:
             out.append(t)
     return out
@@ -659,24 +692,22 @@ def wait_writable(fd, timeout=None):
 def wait_capacity():
     while True:
         mf = _LIMITS['max_fibers']
-        alive = 0
-        for x in _ALL:
-            if x.alive():
-                alive += 1
-        if mf <= 0 or alive < mf:
+        _prune_done()
+        if mf <= 0 or len(_ALL) < mf:
             return True
         yield_(None)
 
 
 def all():
-    return list(_ALL)
+    """当前登记在册（尚未完成）的线程。"""
+    return list(_ALL.values())
 
 
 def stats():
     st = fiber._sched_stats()
     mt = fiber._sched_metrics()
     return {
-        'total': len(_ALL),
+        'total': _CREATED[0],
         'ready': st[0],
         'waiting': st[1],
         'completed': st[2],
@@ -721,7 +752,7 @@ def wait_graph():
 
 def dump_stacks():
     out = []
-    for t in _ALL:
+    for t in list(_ALL.values()):
         if t.alive():
             st = fiber._sched_state(t._ft)
             h = fiber._event_handle(t._ft)
