@@ -542,10 +542,14 @@ static Value ex_call(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     std::vector<Value> items;
     if (av != VAL_NONE) {
         if (v_is_ptr(av) && v_ptr(av)->tt == T_LIST) {
-            List *l = (List *)v_ptr(av);
+            Root<List> rl(vm, (List *)v_ptr(av));
+            NoGCGuard ng(vm); // 只读拷贝窗口：不产生 GC 点
+            List *l = rl.raw(ng);
             items.assign(l->items, l->items + l->size);
         } else if (v_is_ptr(av) && v_ptr(av)->tt == T_TUPLE) {
-            Tuple *t = (Tuple *)v_ptr(av);
+            Root<Tuple> rtup(vm, (Tuple *)v_ptr(av));
+            NoGCGuard ng(vm);
+            Tuple *t = rtup.raw(ng);
             items.assign(t->items, t->items + t->len);
         } else {
             pyl_error(vm, EXC_TYPE, "executor call args must be a list or tuple");
@@ -560,20 +564,25 @@ static Value ex_call(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
     return pyl_call_kw(vm, rf.get(), items.empty() ? nullptr : items.data(), (uint32_t)items.size(), rkw.handle());
 }
 
-static Value ex_mod_classes(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {    if (nargs < 1)
+static Value ex_mod_classes(VM &vm, uint32_t ab, int nargs, Handle<Dict>) {
+    if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "mod_classes(module)");
     Value mv = vm.co->vs.slots[ab];
     if (!(v_is_ptr(mv) && v_ptr(mv)->tt == T_MODULE))
         pyl_error(vm, EXC_TYPE, "mod_classes expects module");
-    Module *m = (Module *)v_ptr(mv);
-    Root<Module> pm(vm, m);
+    Root<Module> pm(vm, (Module *)v_ptr(mv));
     Root<Dict> out(vm, pyl_new_dict(vm));
     for (uint32_t i = 0;; i++) {
-        Dict *g = pm->globals;
-        if (!g || i >= g->esize)
-            break;
-        const Value ek = g->entries[i].k;
-        const Value ev = g->entries[i].v;
+        Value ek, ev;
+        {
+            // 单轮只读取槽（不产生 GC 点）；dict_set 可重入，故每轮经根槽重取 globals 现地址。
+            NoGCGuard ng(vm);
+            Dict *g = pm->globals;
+            if (!g || i >= g->esize)
+                break;
+            ek = g->entries[i].k;
+            ev = g->entries[i].v;
+        }
         if (ek == VAL_UNDEF || ev == VAL_UNDEF)
             continue;
         if (v_is_ptr(ev) && v_ptr(ev)->tt == T_TYPE)

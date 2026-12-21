@@ -36,16 +36,22 @@ static Value nf_fiber(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     Value fv = vm.co->vs.slots[args_base];
     if (!(v_is_ptr(fv) && v_ptr(fv)->tt == T_FUNCTION))
         pyl_error(vm, EXC_TYPE, "Fiber target must be a Python function");
-    Function *fn = (Function *)v_ptr(fv);
-    List *la = pyl_new_list_tmp(vm);
+    // Function 可搬：目标标志位在取指针的同一 GC 自由窗口内读完，此后不再保存裸 Function*。
+    bool is_asyncgen = (((Function *)v_ptr(fv))->p->flags & PF_ASYNCGEN) != 0;
+    RootScope scope(vm);
+    RootScope::Slot fslot = scope.slot(fv);
+    Root<List> rla(vm, pyl_new_list_tmp(vm));
     for (int i = 1; i < nargs; ++i)
-        list_push(vm, la, vm.co->vs.slots[args_base + i]);
-    Coroutine *g = pyl_new_coroutine_tmp(vm, fv, ::pyl::root_arg<List>(vm, la));
-    g->asyncgen = (fn->p->flags & PF_ASYNCGEN) ? 1 : 0;
+        list_push(vm, rla, vm.co->vs.slots[args_base + i]);
+    Coroutine *g = pyl_new_coroutine_tmp(vm, scope.get(fslot), rla.handle());
+    g->asyncgen = is_asyncgen ? 1 : 0;
     if (kw) {
-        stack_ensure(vm, g, la->size + 3);
-        g->vs.slots[1 + la->size] = kw.value();
-        stack_raise_top(g, 2 + la->size, 2 + la->size);
+        NoGCGuard ng(vm); // 扩栈/写槽不产生 GC 点：窗口内从根槽重取参数列表现地址
+        List *la = rla.raw(ng);
+        uint32_t n = la->size;
+        stack_ensure(vm, g, n + 3);
+        g->vs.slots[1 + n] = kw.value();
+        stack_raise_top(g, 2 + n, 2 + n);
     }
     return v_ptrv(g);
 }
@@ -425,69 +431,76 @@ static Module *green_fiber_module(VM &vm) {
     return (Module *)v_ptr(mv);
 }
 
-static List *green_timer_roots(VM &vm, bool create) {
+// _timer_roots 列表的根槽真相（VAL_NONE = 无 fiber 模块 / 未建且不创建）。List 可搬：不外泄裸指针，
+// 调用方拿到后立即入根，再用 raw(NoGCGuard) 取现地址。
+static Value green_timer_roots(VM &vm, bool create) {
     Module *m = green_fiber_module(vm);
     if (!m)
-        return nullptr;
+        return VAL_NONE;
+    Root<Dict> rg(vm, m->globals);
     Value rv = VAL_NONE;
-    if (!dict_get_str(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_timer_roots"), &rv) ||
+    if (!dict_get_str(vm, rg.handle(), pyl_str_c(vm, "_timer_roots"), &rv) ||
         !(v_is_ptr(rv) && v_ptr(rv)->tt == T_LIST)) {
         if (!create)
-            return nullptr;
-        List *l = pyl_new_list(vm);
-        Value lv = v_ptrv(l);
-        Root<Value> rl(vm, lv);
-        dict_set_str(vm, ::pyl::root_arg<Dict>(vm, m->globals), pyl_str_c(vm, "_timer_roots"), rl.get());
-        return (List *)v_ptr(rl.get());
+            return VAL_NONE;
+        Root<List> rl(vm, pyl_new_list(vm));
+        dict_set_str(vm, rg.handle(), pyl_str_c(vm, "_timer_roots"), v_ptrv(rl));
+        return v_ptrv(rl);
     }
-    return (List *)v_ptr(rv);
+    return rv;
 }
 
 static void green_timer_clear_root(VM &vm, uint32_t idx) {
-    List *roots = green_timer_roots(vm, false);
-    if (!roots)
+    Value rv = green_timer_roots(vm, false);
+    if (!(v_is_ptr(rv) && v_ptr(rv)->tt == T_LIST))
         return;
-    Root<List> rr(vm, roots);
-    List *rl = (List *)v_ptr(rr.value());
+    Root<List> rr(vm, (List *)v_ptr(rv));
+    NoGCGuard ng(vm); // 清槽不产生 GC 点：窗口内从根槽重取列表地址
+    List *rl = rr.raw(ng);
     if (rl && idx < rl->size)
         rl->items[idx] = VAL_NONE;
 }
 
 static bool green_timer_invoke(VM &vm, uint32_t root_idx, Value *err_out) {
-    List *roots = green_timer_roots(vm, false);
-    if (!roots)
+    Value rv = green_timer_roots(vm, false);
+    if (!(v_is_ptr(rv) && v_ptr(rv)->tt == T_LIST))
         return true;
-    Root<List> rroots(vm, roots);
-    List *rp = (List *)v_ptr(rroots.value());
-    if (!rp || root_idx >= rp->size)
+    Root<List> rroots(vm, (List *)v_ptr(rv));
+    Root<Value> rev(vm, VAL_NONE);
+    {
+        NoGCGuard ng(vm); // 只读取槽：不产生 GC 点
+        List *rp = rroots.raw(ng);
+        if (!rp || root_idx >= rp->size)
+            return true;
+        rev.set(rp->items[root_idx]);
+    }
+    if (!(v_is_ptr(rev.get()) && v_ptr(rev.get())->tt == T_LIST))
         return true;
-    Value ev = rp->items[root_idx];
-    if (!(v_is_ptr(ev) && v_ptr(ev)->tt == T_LIST))
-        return true;
-    Root<Value> rev(vm, ev);
-    List *entry = (List *)v_ptr(rev.get());
-    Root<List> rentry(vm, entry);
-    List *ep = (List *)v_ptr(rentry.value());
-    if (!ep || ep->size < 2)
-        return true;
-    Value cb = ep->items[0];
-    Root<Value> rcb(vm, cb);
-    Value av = ep->items[1];
+    Root<List> rentry(vm, (List *)v_ptr(rev.get()));
+    Root<Value> rcb(vm, VAL_NONE);
+    Value av = VAL_NONE;
+    {
+        NoGCGuard ng(vm); // 只读取槽：不产生 GC 点
+        List *ep = rentry.raw(ng);
+        if (!ep || ep->size < 2)
+            return true;
+        rcb.set(ep->items[0]);
+        av = ep->items[1];
+    }
     if (!(v_is_ptr(av) && v_ptr(av)->tt == T_LIST))
         return true;
     Root<List> rargs(vm, (List *)v_ptr(av));
     RootScope scope(vm);
     uint32_t cb_idx = scope.slot(rcb.get()).idx;
-    List *al0 = (List *)v_ptr(rargs.value());
-    uint32_t n = al0 ? al0->size : 0;
     std::vector<uint32_t> arg_idx;
-    arg_idx.reserve(n);
-    for (uint32_t i = 0; i < n; ++i) {
-        List *al = (List *)v_ptr(rargs.value());
-        if (!al || i >= al->size)
-            break;
-        Value a = al->items[i];
-        arg_idx.push_back(scope.slot(a).idx);
+    {
+        // 槽登记（gc_pin 仅扩 roots 数组，OOM 即抛）与 vector 扩容均不产生 GC 点：一个窗口内登记完参数。
+        NoGCGuard ng(vm);
+        List *al = rargs.raw(ng);
+        uint32_t n = al ? al->size : 0;
+        arg_idx.reserve(n);
+        for (uint32_t i = 0; i < n; ++i)
+            arg_idx.push_back(scope.slot(al->items[i]).idx);
     }
     uint32_t nargs = (uint32_t)arg_idx.size();
     Value *argp = nargs ? &vm.co->roots[arg_idx[0]] : nullptr;
@@ -748,6 +761,9 @@ static Value nf_sched_add(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (nargs < 1)
         pyl_error(vm, EXC_TYPE, "_sched_add(fiber[, ticks[, context[, priority]]])");
     Coroutine *co = as_coro_arg(vm, args_base, "_sched_add");
+    // co 非移动；入 ready 表前跨 green_context_capture（可重入分配）显式挂根。
+    RootScope scope(vm);
+    co = scope.keep_nonmoving(co);
     int64_t ticks = 1000;
     if (nargs >= 2 && v_is_int(vm.co->vs.slots[args_base + 1]))
         ticks = v_int(vm.co->vs.slots[args_base + 1]);
@@ -822,12 +838,10 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                     if (w.mode == 3) { // sleep 正常唤醒
                         green_wake_waiter(vm, w, VAL_NONE, 0);
                     } else if (w.mode == 4) { // select 超时返回 []（不抛错）
-                        List *la = pyl_new_list_tmp(vm);
-                        Value lv = v_ptrv(la);
-                        Root<Value> rlv(vm, lv);
+                        Root<List> rla(vm, pyl_new_list_tmp(vm));
                         rt->timeout_count++;
                         green_trace(vm, rt, w.waiter, GT_TIMEOUT, 4);
-                        green_wake_waiter(vm, w, rlv.get(), 0);
+                        green_wake_waiter(vm, w, v_ptrv(rla), 0);
                     } else {
                         Value terr = pyl_make_exc(vm, EXC_TIMEOUT, "wait timed out");
                         Root<Value> rterr(vm, terr);
@@ -887,8 +901,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                             wake = bad->green_error;
                             kind = 1;
                         } else {
-                            List *la = pyl_new_list_tmp(vm);
-                            Root<List> rla(vm, la);
+                            Root<List> rla(vm, pyl_new_list_tmp(vm));
                             for (Coroutine *t : w.targets) {
                                 Root<Value> rv(vm, t->green_result);
                                 {
@@ -896,7 +909,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                                     list_push(vm, rla.raw(ng), rv.get());
                                 }
                             }
-                            wake = v_ptrv(la);
+                            wake = v_ptrv(rla);
                         }
                     }
                 } else if (w.mode == 1) { // wait_any -> return target coroutine
@@ -917,8 +930,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                     }
                     if (any) {
                         can = true;
-                        List *la = pyl_new_list_tmp(vm);
-                        Root<List> rla(vm, la);
+                        Root<List> rla(vm, pyl_new_list_tmp(vm));
                         for (Coroutine *t : w.targets) {
                             if (green_done(t)) {
                                 Root<Value> rv(vm, v_ptrv(t));
@@ -926,7 +938,7 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
                                 list_push(vm, rla.raw(ng), rv.get());
                             }
                         }
-                        wake = v_ptrv(la);
+                        wake = v_ptrv(rla);
                     }
                 } else { // join single
                     Coroutine *t = w.targets[0];
@@ -1078,6 +1090,10 @@ static Value nf_sched_run(VM &vm, uint32_t, int, Handle<Dict>) {
             rt->ready.erase(rt->ready.begin() + (long)pick);
             if (!co || co->green_state == 3 || co->green_state == 1 || co->green_state == 2)
                 continue;
+            // co 已离开 ready 表（H-01 挂根钩子不再覆盖）：本次迭代内显式挂根，覆盖 resume 前后
+            // 到重新入表之间的全部窗口。co 非移动，keep_nonmoving 返回原指针。
+            RootScope picked(vm);
+            co = picked.keep_nonmoving(co);
             // 先做可能分配/触发 GC 的上下文切换与计数，再取走唤醒值：唤醒值取走前位于
             // co->green_wake（GC 根），取走后只以裸 Value 传给 pyl_resume（其入口立即落到 resume_arg）。
             green_context_set_current(vm, co->green_context);
@@ -1173,7 +1189,9 @@ static Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     if (mode == 1 || mode == 2 || mode == 4) {
         if (!(v_is_ptr(tv) && v_ptr(tv)->tt == T_LIST))
             pyl_error(vm, EXC_TYPE, "_sched_wait expects list of GreenThread/Fiber");
-        List *la = (List *)v_ptr(tv);
+        Root<List> rla(vm, (List *)v_ptr(tv));
+        NoGCGuard ng(vm); // 只读校验窗口：不产生 GC 点
+        List *la = rla.raw(ng);
         for (uint32_t i = 0; i < la->size; ++i) {
             Value x = la->items[i];
             if (!(v_is_ptr(x) && v_ptr(x)->tt == T_COROUTINE))
@@ -1187,8 +1205,8 @@ static Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
     }
     if (targets.empty()) {
         if (mode == 4) {
-            List *la = pyl_new_list_tmp(vm);
-            return v_ptrv(la);
+            Root<List> rla(vm, pyl_new_list_tmp(vm));
+            return v_ptrv(rla);
         }
         return VAL_NONE;
     }
@@ -1218,14 +1236,13 @@ static Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
         if (all) {
             if (bad)
                 pyl_throw(vm, bad->green_error);
-            List *la = pyl_new_list_tmp(vm);
-            Root<List> rla(vm, la);
+            Root<List> rla(vm, pyl_new_list_tmp(vm));
             for (Coroutine *t : targets) {
                 Root<Value> rv(vm, t->green_result);
                 NoGCGuard ng(vm);
                 list_push(vm, rla.raw(ng), rv.get());
             }
-            return v_ptrv(la);
+            return v_ptrv(rla);
         }
     } else if (mode == 4) {
         bool any = false;
@@ -1235,8 +1252,7 @@ static Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
                 break;
             }
         if (any) {
-            List *la = pyl_new_list_tmp(vm);
-            Root<List> rla(vm, la);
+            Root<List> rla(vm, pyl_new_list_tmp(vm));
             for (Coroutine *t : targets) {
                 if (green_done(t)) {
                     Root<Value> rv(vm, v_ptrv(t));
@@ -1244,7 +1260,7 @@ static Value nf_sched_wait(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) 
                     list_push(vm, rla.raw(ng), rv.get());
                 }
             }
-            return v_ptrv(la);
+            return v_ptrv(rla);
         }
     }
     fiber_check_not_nested(vm); // 登记等待之前
@@ -1635,24 +1651,24 @@ static Value nf_sched_timer_add(VM &vm, uint32_t args_base, int nargs, Handle<Di
     Value av = nargs >= 4 ? vm.co->vs.slots[args_base + 3] : VAL_NONE;
     Root<Value> rcb(vm, cb);
     Root<Value> rav(vm, av);
-    List *args = pyl_new_list(vm);
-    Root<List> rargs(vm, args);
+    Root<List> rargs(vm, pyl_new_list(vm));
     if (v_is_ptr(av) && v_ptr(av)->tt == T_LIST) {
-        List *src = (List *)v_ptr(av);
+        Root<List> rsrc(vm, (List *)v_ptr(av));
+        // 拷参窗口：源表只读，gc_pin / list_push 扩容均不产生 GC 点。
+        NoGCGuard ng(vm);
+        List *src = rsrc.raw(ng);
         uint32_t n = src->size;
         for (uint32_t i = 0; i < n; ++i) {
-            Value x = src->items[i];
-            Root<Value> rx(vm, x);
-            NoGCGuard ng(vm);
+            Root<Value> rx(vm, src->items[i]);
             list_push(vm, rargs.raw(ng), rx.get());
         }
     } else if (v_is_ptr(av) && v_ptr(av)->tt == T_TUPLE) {
-        Tuple *src = (Tuple *)v_ptr(av);
+        Root<Tuple> rsrc(vm, (Tuple *)v_ptr(av));
+        NoGCGuard ng(vm);
+        Tuple *src = rsrc.raw(ng);
         uint32_t n = src->len;
         for (uint32_t i = 0; i < n; ++i) {
-            Value x = src->items[i];
-            Root<Value> rx(vm, x);
-            NoGCGuard ng(vm);
+            Root<Value> rx(vm, src->items[i]);
             list_push(vm, rargs.raw(ng), rx.get());
         }
     } else if (av != VAL_NONE) {
@@ -1660,30 +1676,28 @@ static Value nf_sched_timer_add(VM &vm, uint32_t args_base, int nargs, Handle<Di
         NoGCGuard ng(vm);
         list_push(vm, rargs.raw(ng), rx.get());
     }
-    List *entry = pyl_new_list(vm);
-    Root<List> rentry(vm, entry);
+    Root<List> rentry(vm, pyl_new_list(vm));
     {
         NoGCGuard ng(vm);
         list_push(vm, rentry.raw(ng), rcb.get());
         list_push(vm, rentry.raw(ng), rargs.value());
     }
-    List *roots = green_timer_roots(vm, true);
-    if (!roots)
+    Value roots = green_timer_roots(vm, true);
+    if (!(v_is_ptr(roots) && v_ptr(roots)->tt == T_LIST))
         pyl_error(vm, EXC_RUNTIME, "_sched_timer_add: fiber module root list unavailable");
-    Root<List> rroots(vm, roots);
-    List *rl = (List *)v_ptr(rroots.value());
-    if (!rl)
-        pyl_error(vm, EXC_RUNTIME, "_sched_timer_add: root list unavailable");
-    uint32_t root_idx = rl->size;
-    {
-        NoGCGuard ng(vm);
-        list_push(vm, rroots.raw(ng), rentry.value());
-    }
+    Root<List> rroots(vm, (List *)v_ptr(roots));
     GreenRt *rt = green_rt(vm);
     uint64_t delay_ns = (uint64_t)(delay * 1e9);
     if (delay_ns == 0)
         delay_ns = 1;
     uint64_t interval_ns = (uint64_t)(interval * 1e9);
+    uint32_t root_idx;
+    {
+        // 读长度与入表在同一 GC 自由窗口内：root_idx 必须是入表前的槽位。
+        NoGCGuard ng(vm);
+        root_idx = rroots.raw(ng)->size;
+        list_push(vm, rroots.raw(ng), rentry.value());
+    }
     uint64_t id = rt->timers.add(delay_ns, interval_ns);
     GreenTimer gt;
     gt.id = id;
@@ -2273,20 +2287,21 @@ static Value nf_set_limit(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     Value kv = vm.co->vs.slots[args_base];
     if (!(v_is_ptr(kv) && v_ptr(kv)->tt == T_STR))
         pyl_error(vm, EXC_TYPE, "_set_limit(name, value): name must be str");
-    Str *ks = (Str *)v_ptr(kv);
+    // Str 可搬：在取指针的同一 GC 自由窗口内取出名字；此后只有整型比较与限值写入（不产生 GC 点）。
+    const char *name = ((Str *)v_ptr(kv))->data;
     Value vv = vm.co->vs.slots[args_base + 1];
     if (!v_is_int(vv))
         pyl_error(vm, EXC_TYPE, "_set_limit(name, value): value must be int");
     int64_t val = v_int(vv);
     if (val < 0)
         pyl_error(vm, EXC_VALUE, "_set_limit: value must be >= 0");
-    uint32_t *f = fiber_limit_field(vm, ks->data);
+    uint32_t *f = fiber_limit_field(vm, name);
     if (!f)
-        pyl_error(vm, EXC_VALUE, "unknown fiber limit: %s", ks->data);
+        pyl_error(vm, EXC_VALUE, "unknown fiber limit: %s", name);
     *f = (uint32_t)val;
-    if (!strcmp(ks->data, "max_pending_events") && vm.event_disp)
+    if (!strcmp(name, "max_pending_events") && vm.event_disp)
         vm.event_disp->queue.set_capacity((size_t)val);
-    if (!strcmp(ks->data, "max_native_queue"))
+    if (!strcmp(name, "max_native_queue"))
         pyl_blocking_set_queue_limit(vm, (uint64_t)val);
     return VAL_NONE;
 }

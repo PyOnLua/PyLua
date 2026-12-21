@@ -669,10 +669,15 @@ static FiberContext *fib_ensure_ctx(VM &vm, Coroutine *co) {
 // Cleanup Registry：Fiber 正常结束/异常/关闭时逆序执行 defer 回调（异常静默丢弃）。
 static void fiber_run_cleanup(VM &vm, Coroutine *co) {
     while (co->fiber_cleanup && co->fiber_cleanup->size) {
-        List *l = co->fiber_cleanup;
-        uint32_t idx = --l->size;
-        Value cb = l->items[idx];
-        l->items[idx] = VAL_NONE;
+        Value cb;
+        {
+            // 弹出回调的窗口内不产生 GC 点；回调可重入（List 可搬），故每轮经 co->fiber_cleanup 重读。
+            NoGCGuard ng(vm);
+            List *l = co->fiber_cleanup;
+            uint32_t idx = --l->size;
+            cb = l->items[idx];
+            l->items[idx] = VAL_NONE;
+        }
         if (!v_is_ptr(cb))
             continue;
         Root<Value> rcb(vm, cb);

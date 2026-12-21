@@ -124,8 +124,12 @@ Value pyl_native_invoke(VM &vm, Native *n, uint32_t args_base, int nargs, Handle
         pyl_error(vm, EXC_RUNTIME, "blocking native has no worker function");
     if (nargs < 0 || nargs > 8)
         pyl_error(vm, EXC_TYPE, "blocking native supports at most 8 positional arguments");
-    if (kw && v_is_ptr(kw.value()) && ((Dict *)v_ptr(kw.value()))->esize)
-        pyl_error(vm, EXC_TYPE, "blocking native does not accept keyword arguments");
+    if (kw) {
+        NoGCGuard ng(vm); // 只读一次成员：不产生 GC 点
+        Dict *kd = kw.raw(ng);
+        if (kd && kd->esize)
+            pyl_error(vm, EXC_TYPE, "blocking native does not accept keyword arguments");
+    }
 
     // job 由 unique_ptr 持有到提交成功为止；提交成功即移交 worker（blocking_job_run 释放）。
     std::unique_ptr<BlockingJob> job(new BlockingJob());
