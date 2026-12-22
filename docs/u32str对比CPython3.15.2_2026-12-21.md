@@ -1,6 +1,8 @@
 # PyOnLua `u32str` 对 CPython 3.15.2 `str` 性能对比（2026-12-21）
 
 > §1–§5 由 `benchmarks/vs_cpython/report_u32str.py` 从结果 JSON 生成；文末“解读”一节为人工撰写。
+>
+> **注（2026-12-22）**：`u32str` 类型已从 PyOnLua 删除，本文是删除前的历史对比记录（当时环境为 ABI 10）。`u32str.*` 用例不再注册，同负载的 `str.*` / `sidestr.*` 用例仍在 `bench_cases_u32str.py`。
 
 ## 1. 环境
 

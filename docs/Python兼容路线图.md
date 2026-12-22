@@ -249,7 +249,7 @@ XA 两阶段提交；2.0 的异步接口为可等待门面）+ 外置原生低�
   1. `./build.sh release`（分别在有/无 mimalloc 环境）；
   2. `build/tests.exe` 全量；
   3. `build/pylua.exe --test-suite tests/suite`；
-  4. `./build.sh check`（trav_check R1–R24、指针卫生、R16/R17 对照）；
+  4. `./build.sh check`（trav_check R1–R25、指针卫生、R14–R25 对照）；
   5. `examples/*.cpp` 宿主嵌入示例保持编译；
   6. 端到端 `.py` 兼容冒烟脚本（`struct/shutil/hashlib/tempfile/glob/json/unittest` 常用 API）。
 - **插件 ABI**：扩展 `pyl_obj_hooks` 必须保证旧版 `.pil` 在 `struct_size` 判据下仍可加载。

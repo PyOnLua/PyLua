@@ -1,6 +1,7 @@
 # serialize v4 二进制协议设计（2026-12-11）
 
 > 状态：已实施（2026-12-15，`src/core/serialize.cpp` 为二进制 v4：`dumps()` 返回 bytes、`loads()` 只收 bytes/bytearray、首字节 0x04；回归用例 743/744；旧 v2/v3 文本载荷不再兼容）。
+> 2026-12-22 补注：`u32str` 类型已删除，v4 的 `0x08`（原 `U32Str`）编号保留不复用、解码按未知标记报错；下文涉及 `U32Str` 的设计描述均为历史。
 > 关联文档：`docs/序列化优化.md`（性能瓶颈与优化建议）、`docs/标准库说明.md`（用户可见模块说明）。
 
 ## 1. 背景与决策
@@ -59,7 +60,7 @@
 | `0x05` | Float | 8 字节 IEEE-754 little-endian（NaN/-0.0 比特保真） |
 | `0x06` | Str | ULEB128 byte_len + 原始字节（UTF-8/原样，长度按字节） |
 | `0x07` | Decimal | ULEB128 len + ASCII 十进制文本（`dec_to_str` 产物；mpd 精度稳定） |
-| `0x08` | U32Str | ULEB128 cp_count + cp_count × ULEB128 码点（不经过 UTF-8） |
+| `0x08` | （保留） | 原 `U32Str`（ULEB128 cp_count + cp_count × ULEB128 码点）；该类型已于 2026-12-22 删除，编号保留不复用，解码按未知标记报错 |
 | `0x09` | Bytes | ULEB128 len + 原始字节 |
 | `0x0A` | ByteArray | ULEB128 len + 原始字节 |
 | `0x0B` | Array | `u8` typecode + ULEB128 element_count + element_count × **规范固定宽度** little-endian 元素（见 §2.7） |
