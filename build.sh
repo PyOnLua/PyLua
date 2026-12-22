@@ -43,7 +43,7 @@ fi
 # 重编译——手册式构建（改解释器、跑 suite）只编 C++ 内核。PIL=all 全量强制；PIL=a,b
 # 只强制点名目标（未点名且缺失的仍会生成）；未知名字 fail-fast 防拼写错误静默跳过。
 PIL="${PIL:-}"
-PIL_KNOWN="_socket _ctypes _complex _hashlib _ssl _sqlite3 _mariadb _psycopg pyexpat _aes_gcm_siv _redis testext testcxx badlayout"
+PIL_KNOWN="_base64 _socket _ctypes _complex _hashlib _ssl _sqlite3 _mariadb _psycopg pyexpat _aes_gcm_siv _redis testext testcxx badlayout"
 if [ -n "$PIL" ] && [ "$PIL" != "all" ] && [ "$PIL" != "1" ]; then
   pil_old_ifs="$IFS"; IFS=','
   for pil_name in $PIL; do
@@ -327,6 +327,13 @@ fi
 # 与 _ctypes.pil 同型：产物落 build/Lib/（<exe>/Lib 槽发现），embed 单文件形态不含。
 if pil_want build/Lib/_complex.pil; then
   "$CXX" $PIL_CXXFLAGS -shared src/ext/complex/complex_core.cpp -lm -o build/Lib/_complex.pil
+fi
+
+# ---- base64 原生核插件 _base64.pil（2026-12-22 内核瘦身轮）----
+# 从内置 runtime/base64_mod.cpp 迁出；语言层 stdlib/base64.pyl 前端零改动（import _base64）。
+# 输出定长缓冲直写（先算准字节数再按下标写），不再经 std::string 逐字符累积。
+if pil_want build/Lib/_base64.pil; then
+  "$CXX" $PIL_CXXFLAGS -shared src/ext/base64/base64_core.cpp -o build/Lib/_base64.pil
 fi
 
 # ---- hashlib 原生核插件 _hashlib.pil（2026-12-03 hashlib 迁移轮）----
@@ -645,4 +652,4 @@ fi
 if pil_want build/badlayout.pil; then
   "$CC_" $OPT -shared -fPIC -Isrc tests/ext/badlayout.c -o build/badlayout.pil
 fi
-echo "== OK: pylua/pyluac/tests/testext.pil + build/testcxx.pil + build/badlayout.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + Lib/_sqlite3.pil + Lib/_mariadb.pil + Lib/_psycopg.pil + Lib/_redis.pil + libpylua.a + $DYLIB + embed-kit =="
+echo "== OK: pylua/pyluac/tests/testext.pil + build/testcxx.pil + build/badlayout.pil + Lib/_base64.pil + Lib/_ctypes.pil + Lib/_complex.pil + Lib/_hashlib.pil + Lib/_aes_gcm_siv.pil + Lib/_socket.pil + Lib/_ssl.pil + Lib/pyexpat.pil + Lib/_sqlite3.pil + Lib/_mariadb.pil + Lib/_psycopg.pil + Lib/_redis.pil + libpylua.a + $DYLIB + embed-kit =="

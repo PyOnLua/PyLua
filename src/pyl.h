@@ -2748,7 +2748,6 @@ void pyl_zip_destroy(VM &vm);                                           // vm_de
 void rt_register_zip(VM &vm);          // zipfile 底座 natives（__zip_* / __zipw_*；core/zip.cpp）
 void rt_register_zlib(VM &vm);         // zlib 模块（runtime/zlib_mod.cpp）
 void rt_register_decimal_core(VM &vm); // _decimal 模块（decimal 核心原语；runtime/decimal_mod.cpp）
-void rt_register_base64_core(VM &vm);
 void rt_register_csv(VM &vm); // _csv 模块（csv 解析/写出内核；runtime/csv_mod.cpp；前端 stdlib/csv.pyl）
 // _csv 对象面（csv_mod.cpp；core/vm 经此委托，状态机不外泄）
 Value csv_dialect_construct(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
