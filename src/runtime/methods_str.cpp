@@ -767,6 +767,13 @@ static void find_window(Str* s, VM& vm, uint32_t args_base, int nargs, const cha
   if (s->h.marked & GC_STR_SIDE) offs = pyl_str_pos_offsets(vm, s);
   int64_t cplen = (int64_t)pyl_str_cplen_vm(vm, s);
   find_window_args(vm, args_base, nargs, cplen, who, st, en);
+  if (s->h.marked & GC_ASCII) {  // 纯 ASCII：码点下标==字节偏移，免 sf_cp_to_byte 从 0 重扫（否则 find(sub, 递增 start) 退化为 O(n²)）
+    int64_t stc = *st > cplen ? cplen : *st;
+    int64_t enc = *en > cplen ? cplen : *en;
+    *bs = (uint32_t)stc;
+    *be = (*en >= *st) ? (uint32_t)enc : *bs;
+    return;
+  }
   if (offs) {
     int64_t stc = *st > cplen ? cplen : *st;
     int64_t enc = *en > cplen ? cplen : *en;

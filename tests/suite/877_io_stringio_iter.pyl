@@ -1,0 +1,117 @@
+# 877_io_stringio_iter —— io.StringIO 按行迭代/readline/readlines 线性化回归
+# 2026-12-23：str.find(sub, start[, end]) 的窗口换算原对纯 ASCII 串也走 sf_cp_to_byte(0, start)
+# 逐码点重扫；StringIO.readline 每行带 start 调 find，迭代 5 万行退化为 O(n^2)（约 13 秒）。
+# find_window 增加 ASCII 直取快路径（码点下标 == 字节偏移，O(1)）后为毫秒级；本用例同时锁定
+# find/rfind/index/rindex/count/startswith/endswith 在 ASCII 窗口参数（负值、越界、start>end、空针）上的语义。
+import io
+import os
+import time
+
+# ---- 1. ASCII 窗口参数边界（start/end 各种组合） ----
+s = 'abcabcabc'
+f_cases = [
+    ('abc', 0, None, 0), ('abc', 1, None, 3), ('abc', 4, None, 6), ('abc', 7, None, -1),
+    ('abc', 9, None, -1), ('abc', 20, None, -1), ('abc', -3, None, 6), ('abc', -20, None, 0),
+    ('abc', 0, 3, 0), ('abc', 0, 2, -1), ('abc', 1, 4, -1), ('abc', 3, 3, -1),
+    ('abc', 5, 2, -1), ('abc', 5, 100, 6), ('abc', 5, 6, -1), ('abc', -100, -1, 0),
+    ('x', 0, 9, -1), ('bca', 1, None, 1), ('bca', -6, None, 4), ('bca', 2, None, 4),
+    ('', 0, None, 0), ('', 3, 5, 3), ('', 5, 3, -1), ('', 20, None, -1), ('', -20, None, 0),
+]
+for nd, a, b, exp in f_cases:
+    got = s.find(nd, a) if b is None else s.find(nd, a, b)
+    assert got == exp, ('find', nd, a, b, got, exp)
+
+r_cases = [
+    ('abc', 0, None, 6), ('abc', 1, None, 6), ('abc', 4, None, 6), ('abc', 7, None, -1),
+    ('abc', 9, None, -1), ('abc', 20, None, -1), ('abc', -3, None, 6), ('abc', -20, None, 6),
+    ('abc', 0, 3, 0), ('abc', 0, 2, -1), ('abc', 1, 4, -1), ('abc', 3, 3, -1),
+    ('abc', 5, 2, -1), ('abc', 5, 100, 6), ('abc', 5, 6, -1), ('abc', -100, -1, 3),
+    ('x', 0, 9, -1), ('bca', 1, None, 4), ('bca', -6, None, 4), ('bca', 2, None, 4),
+    ('', 0, None, 9), ('', 3, 5, 5), ('', 5, 3, -1), ('', 20, None, -1), ('', -20, None, 9),
+]
+for nd, a, b, exp in r_cases:
+    got = s.rfind(nd, a) if b is None else s.rfind(nd, a, b)
+    assert got == exp, ('rfind', nd, a, b, got, exp)
+
+c_cases = [('abc', 0, None, 3), ('abc', 1, None, 2), ('abc', -3, None, 1), ('abc', 3, None, 2),
+           ('abc', 20, None, 0), ('abc', 5, 2, 0), ('abc', 0, 3, 1), ('abc', 2, 8, 1),
+           ('', 0, None, 10), ('', 3, 5, 3), ('', 5, 3, 0)]
+for nd, a, b, exp in c_cases:
+    got = s.count(nd, a) if b is None else s.count(nd, a, b)
+    assert got == exp, ('count', nd, a, b, got, exp)
+
+assert (s.index('abc', 1), s.rindex('abc', 1)) == (3, 6)
+assert (s.index('abc', 4), s.rindex('abc', 0, 3)) == (6, 0)
+
+p_cases = [
+    ('abc', 0, None, True), ('abc', 1, None, False), ('abc', -3, None, True),
+    ('abc', 20, None, False), ('', 9, None, True), ('', 20, None, False),
+    ('abc', 0, 2, False), ('abc', 0, 3, True), ('abc', 6, 9, True),
+]
+for nd, a, b, exp in p_cases:
+    got = s.startswith(nd, a) if b is None else s.startswith(nd, a, b)
+    assert got == exp, ('startswith', nd, a, b, got, exp)
+e_cases = [
+    ('abc', 0, None, True), ('abc', 6, None, True), ('abc', 7, None, False),
+    ('abc', 20, None, False), ('', 9, None, True), ('', 20, None, False),
+    ('abc', 0, 3, True), ('abc', 0, 2, False), ('abc', 3, 6, True),
+]
+for nd, a, b, exp in e_cases:
+    got = s.endswith(nd, a) if b is None else s.endswith(nd, a, b)
+    assert got == exp, ('endswith', nd, a, b, got, exp)
+
+# ---- 2. StringIO：ASCII 按行迭代 / readline / readlines 语义（小规模，GC 压力档也在 10 秒内） ----
+N = 1500
+text = 'line\n' * N
+sio = io.StringIO(text)
+cnt = 0
+last = None
+for line in sio:
+    assert line == 'line\n'
+    last = line
+    cnt += 1
+assert cnt == N and last == 'line\n' and sio.tell() == len(text)
+assert sio.readline() == ''
+
+sio2 = io.StringIO(text)
+lines = sio2.readlines()
+assert len(lines) == N and lines[0] == 'line\n' and lines[-1] == 'line\n'
+assert sio2.tell() == len(text)
+
+sio3 = io.StringIO(text)
+rl = sio3.readline
+c3 = 0
+while True:
+    line = rl()
+    if not line:
+        break
+    c3 += 1
+assert c3 == N and sio3.tell() == len(text)
+
+# ---- 3. 线性化计时回归：2 万行迭代（修复前约 2.1 秒、逐行 find 从 0 重扫；修复后毫秒级） ----
+# GC 压力档每回边触发回收，2 万行脚本循环本身需 >10 秒，故仅在非压力档跑计时分支。
+if not os.getenv('PYLUA_GC_STRESS'):
+    big = 'line\n' * 20000
+    t0 = time.time()
+    c = 0
+    for line in io.StringIO(big):
+        c += 1
+    dt = time.time() - t0
+    assert c == 20000
+    assert dt < 1.0, ('StringIO iter quadratic?', dt)
+    t0 = time.time()
+    assert len(io.StringIO(big).readlines()) == 20000
+    dt2 = time.time() - t0
+    assert dt2 < 1.0, ('StringIO readlines quadratic?', dt2)
+
+# ---- 4. 迭代/readline 与 seek、size 参数交互 ----
+sio4 = io.StringIO('alpha\nbeta\ngamma')
+assert list(sio4) == ['alpha\n', 'beta\n', 'gamma']
+sio4.seek(3)
+assert list(sio4) == ['ha\n', 'beta\n', 'gamma']
+sio5 = io.StringIO('ab\ncd\n')
+assert sio5.readline(2) == 'ab' and sio5.tell() == 2
+assert sio5.readline() == '\n' and sio5.readline(1) == 'c'
+assert sio5.readline() == 'd\n' and sio5.readline() == ''
+
+print('877 ok')
