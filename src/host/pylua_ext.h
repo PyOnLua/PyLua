@@ -31,10 +31,13 @@
 // v11（GCObject 8 字节头 + Str 码点长度槽）：GCObject 由 16 B 缩到 8 B（删除 next，
 //   tt/flags/marked/size 偏移 0/1/2/4），Str 等载荷整体前移 8 字节；凡内联对象布局的
 //   插件必须重编，旧 v10 插件加载期拒绝。
-#define PYL_ABI_VERSION 11
+// v12（payload 池并入 OldSpace）：VM::gc 删除 GcPoolClass pool[32]（裸 payload 块改走
+//   mm::OldSpace 的原始块页），VM 内部布局变化；凡内联 pyl.h 读 VM 字段的插件必须重编，
+//   旧 v11 插件加载期拒绝。GC 对象布局与函数槽表不变。
+#define PYL_ABI_VERSION 12
 // 兼容下限：v10 是 Fiber 迁移后的全新 ABI 基线，v1–v9 的 .pil 必须按本头重编，不得加载。
 // loadlib/import 的版本探测统一按 [MIN, VERSION] 闭区间放行。
-#define PYL_ABI_MIN_VERSION 11
+#define PYL_ABI_MIN_VERSION 12
 
 // 就绪位（aio_watch / aio_watch_cb 的 mask）
 #define PYL_AIO_READ 1u

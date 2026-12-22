@@ -1421,35 +1421,13 @@ inline bool str_bytes_are_ascii(const char *p, uint32_t n) {
 }
 inline bool gc_is_old(GCObject *o) { return (o->marked & GC_OLD) != 0; }
 
-// ---- 非移动 size-class 分配池（架构优化 §二.3）----
-// size<=GC_POOL_MAX 的 GCObject/裸 payload 块从 64KB slab 里分配；**每 slab 自带空闲链与
-// bump 游标**，块释放后 slab 一旦变空（nlive==0）立即整页归还 alloc_fn（每类留 1 个备用），
-// major 收尾 gc_pool_sweep 清掉全部空 slab——峰值后内存可回落到实际用量附近，而不是等
-// "整类空闲"才归还。释放时按"地址二分"定位块所属 slab（每 class 维护按 mem 升序的指针数组，
-// 附最近命中缓存）。对象永不搬移 —— Frame/Upvalue/栈槽里的裸指针恒有效（与 moving GC 的分界）。
-// 大对象仍直接走 alloc_fn；slab 本身也只经 alloc_fn 申请/释放。
-constexpr uint32_t GC_POOL_MAX = 512;
-constexpr uint32_t GC_POOL_ALIGN = 16;
-constexpr uint32_t GC_POOL_CLASSES = GC_POOL_MAX / GC_POOL_ALIGN; // 32（16..512，步长 16）
-constexpr uint32_t GC_POOL_SLAB_BYTES = 64 * 1024;
-struct GcPoolSlab {
-    GcPoolSlab *next; // 同 class 全部 slab 链（destroy/统计）
-    void *mem;        // slab 内存（alloc_fn 托管）
-    void *free_head;  // 本 slab 空闲块链（块首 8B 复用；块 >= 16B）
-    uint8_t *bump;    // 本 slab 尚未发放的区间
-    uint32_t bytes;   // slab 字节数
-    uint32_t cap;     // 槽数 = bytes / 该 class 块大小
-    uint32_t nlive;   // 在用块数（0=空，cap=满）
-};
-struct GcPoolClass {
-    GcPoolSlab *slabs;   // 全部 slab（destroy/统计）
-    GcPoolSlab *current; // 快速分配游标（可能已满；满时线性找其它有空槽的 slab）
-    GcPoolSlab **sorted; // 按 mem 升序：释放时二分定位块所属 slab
-    uint32_t sorted_n, sorted_cap;
-    GcPoolSlab *last_hit; // 释放局部性缓存（链序≈分配序）
-    uint32_t empty_n;     // nlive==0 的 slab 数（保留至多 1 个备用，其余立即归还）
-    uint32_t outstanding; // 在用块数
-};
+// ---- payload 原始块池（架构优化 §二.3）----
+// size<=GC_POOL_MAX 的裸 payload 块（list/dict 条目数组、bytearray 数据、实例槽……）走
+// mm::OldSpace 的原始块页：与老年代对象共用尺寸分箱（16 B 步长）、arena 与页表，不另设分配器。
+// 页内的块地址恒稳（Frame/Upvalue/栈槽里的裸指针恒有效）；页空即进 OldSpace 的通用空页链，
+// major 收尾随 arena 回收——峰值后内存回落到实际用量附近。块是否在池内按地址查页表判定。
+// 更大的块直接走 alloc_fn。
+inline constexpr uint32_t GC_POOL_MAX = mm::OldSpace::kRawMaxBytes; // 512
 enum GCPhase : uint8_t { GCS_PAUSE = 0, GCS_PROPAGATE, GCS_ATOMIC, GCS_SWEEP };
 
 // GC 配置：请求值 / 生效值。运行时安全判定优先，生效值可以落后于请求值。
@@ -1519,7 +1497,6 @@ struct GC {
     uint32_t co_roots_n;
     uint32_t co_roots_cap;
     Str *del_str;                      // "__del__" 预解析缓存（根扫描挂根）
-    GcPoolClass pool[GC_POOL_CLASSES]; // payload size-class 池（calloc 零初始化=空池）
 };
 
 // ---- VM ----
@@ -2004,8 +1981,7 @@ void gc_apicheck_note_caller(const void *p); // 诊断：记录 API 入口的调
 #endif
 void gc_free_payload(VM &vm, GCObject *o); // 释放子结构
 void gc_free_all(VM &vm);                  // 全清（vm_destroy；内联第三循环已并入）
-void gc_pool_destroy(VM &vm);              // vm_destroy：归还全部 size-class slab（先 gc_free_all）
-// payload 裸块分配（P1-5）：size<=GC_POOL_MAX 走 size-class 池，否则回退 alloc_fn；
+// payload 裸块分配（P1-5）：size<=GC_POOL_MAX 走 OldSpace 原始块页，否则回退 alloc_fn；
 // checked 版失败置 oom_pending 并抛 MemoryError。grow 在池内用"新块+拷贝+归还旧块"，
 // 非池块保持 realloc 语义（自定义分配器/大块的观察面与计数不变）。
 void *gc_block_alloc(VM &vm, size_t size);
@@ -2013,7 +1989,11 @@ void gc_block_free(VM &vm, void *p, size_t size);
 void *gc_block_grow(VM &vm, void *p, size_t oldsz, size_t newsz);
 void *gc_block_alloc_checked(VM &vm, size_t size);
 void *gc_block_grow_checked(VM &vm, void *p, size_t oldsz, size_t newsz);
-void gc_pool_sweep(VM &vm); // major 收尾：归还全部空 slab（nlive==0）
+// 请求 size 的裸块实际占用的槽位字节数（池内按尺寸类取整；池外即请求值）。
+inline uint32_t gc_block_usable_size(const VM &vm, size_t size) {
+    uint32_t u = mm::Heap::block_usable_bytes(size);
+    return (u && !vm.gc.pool_off) ? u : (uint32_t)size;
+}
 // weakref：弱槽清除与回调 drain——弱槽由 Heap process_weak_slots 统一清空，
 // 回调队列由 gc.cpp gc_drain_weak_callbacks 在安全点/收尾排出。
 void gc_drain_weak_callbacks(VM &vm); // gc_check/gc_full 入口：cb(referent)（freeze 守卫）

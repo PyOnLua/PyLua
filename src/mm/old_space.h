@@ -4,6 +4,8 @@
 //   1. 晋升的年轻代幸存者；
 //   2. 大对象（> kLargeObjectThreshold）；
 //   3. 注册为 kTypeNonMoving / kTypeLargeOnly 的原生句柄类。
+// 另外承接引擎的 payload 原始块（alloc_block/free_block）：非 GC 对象，与对象共用
+// 尺寸分箱页，但不参与标记清扫、遍历与保守扫描。
 //
 // 页式布局：
 //   · 小/中对象（<= kOldMaxClassBytes）按尺寸分箱（kOldNumClasses 个 class），
@@ -14,6 +16,8 @@
 //     object_start_for 不再需要 O(n log n) 区间表。
 //   · 增量清扫：begin_sweep 快照当前页集合，清扫窗口内新分配使用新页天然豁免；
 //     sweep_step 按槽位位图与预算推进，finish_sweep 复位快照并回收死大对象页。
+//   · 原始块页（is_raw）：页内只放裸块，空闲链指针占块首 4 B（没有对象头可让）；
+//     每类一条独立空闲页链，页一空即进 free_page_head_ 供任意类复用。
 //
 // 老年代对象地址恒稳：
 //   · 外部 C 结构（FILE*、regex 编译产物、mpd_t、协程栈）不被 GC 改写；
@@ -78,6 +82,36 @@ class OldSpace {
     // 失败返回 nullptr（调用方负责置 MemoryError）。
     [[nodiscard]] GCObject *allocate(TypeTag tt, size_t size, bool zero = true);
 
+    // ---- 原始块（引擎 payload；非 GC 对象）----
+    // 与对象共用尺寸分箱页/arena，页标记 is_raw：不参与清扫、遍历与保守扫描
+    // （object_start_for 对其返回空），生命周期只由 alloc_block/free_block 决定。
+    // size 超过 kRawMaxBytes（或 direct_alloc_ 模式）时不接管：返回 nullptr，调用方走 alloc。
+    static constexpr uint32_t kRawMaxBytes = 512;
+    // 不足 16 B 按 16 B 计；失败返回 nullptr。
+    [[nodiscard]] void *alloc_block(size_t size) noexcept;
+    // p 若是 alloc_block 交出且尚未释放的原始块：归还并返回 true（size 须与分配时一致，
+    // APICHECK 下不一致即中止）；p 不在任何原始块页（alloc_fn 块）时不动、返回 false。
+    [[nodiscard]] bool free_block(void *p, size_t size) noexcept;
+    // 地址是否落在某个原始块页内（引擎 grow/free 据此区分池块与 alloc_fn 块）。
+    [[nodiscard]] bool owns_block(const void *p) const noexcept;
+    // 请求 size 的块实际占用的槽位字节数（按类取整）；超出接管范围返回 0。
+    [[nodiscard]] static uint32_t usable_bytes(size_t size) noexcept;
+    [[nodiscard]] uint64_t raw_count() const noexcept { return raw_count_; }
+    [[nodiscard]] size_t raw_bytes() const noexcept { return raw_bytes_; }
+    // 仍挂着原始块的原始块页数（空页已转入通用空页链，不计）。
+    [[nodiscard]] uint32_t raw_page_count() const noexcept;
+    // 仍在用的 arena 数（空 arena 在 major 收尾归还，至少留 1 个）。
+    [[nodiscard]] size_t arena_count() const noexcept {
+        size_t n = 0;
+        for (const OldArena &a : arenas_)
+            if (a.raw)
+                ++n;
+        return n;
+    }
+#ifdef PYLUA_APICHECK
+    void check_raw() const noexcept; // 原始块页不变量对拍（违反即中止）
+#endif
+
     // 标记-清扫（STW 一步到位；内部由 begin/sweep_step/finish 组合）。
     void sweep(Heap &heap);
 
@@ -99,12 +133,14 @@ class OldSpace {
     [[nodiscard]] bool empty() const noexcept { return bytes_ == 0 && !sweeping_; }
 
     using ObjectFn = void (*)(void *ctx, GCObject *obj);
-    // 遍历全部老对象（存活已分配槽位；不保证顺序）。
+    // 遍历全部老对象（存活已分配槽位；不保证顺序）。原始块页不在其中。
     void for_each_object(ObjectFn fn, void *ctx) const;
     template <typename Fn> void for_each(Fn &&fn) const {
         for (OldPage *pg : pages_) {
-            if (!pg || pg->class_id == kOldLargeClass) {
-                if (pg && (pg->live_bits[0] & 1u))
+            if (!pg || pg->is_raw)
+                continue;
+            if (pg->class_id == kOldLargeClass) {
+                if (pg->live_bits[0] & 1u)
                     fn(reinterpret_cast<GCObject *>(pg->base));
                 continue;
             }
@@ -124,7 +160,7 @@ class OldSpace {
         const OldPage *cur_pg =
             (sweeping_ && sweep_page_idx_ < sweep_pages_.size()) ? sweep_pages_[sweep_page_idx_] : nullptr;
         for (OldPage *pg : pages_) {
-            if (!pg)
+            if (!pg || pg->is_raw)
                 continue;
             const bool in_sweep = (pg->in_sweep != 0);
             if (pg->class_id == kOldLargeClass) {
@@ -149,7 +185,7 @@ class OldSpace {
 
     // 按需构建页表索引（关闭保守栈扫描时默认惰性关闭，首次保守扫描时补建）。
     [[nodiscard]] bool prepare_conservative_index() noexcept;
-    // 地址归属判定（支持对象内部指针）。未命中返回 false。
+    // 地址归属判定（支持对象内部指针）。未命中返回 false；原始块页恒为 false。
     [[nodiscard]] bool contains(const void *p) const noexcept;
     // 找到 p 所在对象（内部指针回溯到对象头）；未命中返回 nullptr。
     [[nodiscard]] GCObject *object_start_for(const void *p) const noexcept;
@@ -163,12 +199,14 @@ class OldSpace {
         uint32_t obj_size;     // 槽位尺寸（class 尺寸或大对象对齐尺寸）
         uint32_t obj_count;    // 槽数（小页 capacity/obj_size；大页 1）
         uint32_t alloc_cursor; // 小页尚未发放的槽位上界
-        uint32_t free_head;    // 空闲槽链头（UINT32_MAX=空；链指针存槽内偏移 sizeof(GCObject) 的 4B，不碰对象头）
+        uint32_t free_head;    // 空闲槽链头（UINT32_MAX=空）；链指针位置见 old_space.cpp
         uint32_t live_count;
         uint16_t class_id; // 0..kOldNumClasses-1 或 kOldLargeClass
         uint8_t in_sweep;
         uint8_t in_free_list;
         uint8_t pending_free; // 大对象页清扫判死，待 finish_sweep 释放
+        uint8_t is_raw;       // 原始块页：不参与清扫/遍历/保守扫描
+        uint8_t mapped;       // 已入页表（原始块页恒入；对象页随 track_page_map_）
         uint32_t arena_idx;   // 小页所属 Arena 下标
         uint32_t arena_page;  // 小页在 Arena 内的页号
         uint64_t live_bits[kOldBitWords];
@@ -202,10 +240,14 @@ class OldSpace {
     void map_erase_page(uintptr_t key, OldPage *page) noexcept;
     void map_clear() noexcept;
 
-    [[nodiscard]] OldPage *alloc_small_page(uint32_t cid);
+    [[nodiscard]] OldPage *alloc_small_page(uint32_t cid, bool is_raw);
     [[nodiscard]] OldPage *alloc_large_page(size_t size);
     void link_free_list(OldPage *pg);
     void unlink_free_list(OldPage *pg);
+    void link_raw_list(OldPage *pg);
+    void unlink_raw_list(OldPage *pg);
+    static void push_page(OldPage **head, OldPage *pg) noexcept;
+    static void remove_page(OldPage **head, OldPage *pg) noexcept;
     void erase_page_map(OldPage *pg) noexcept;
 
     Allocator *alloc_ = nullptr;
@@ -216,17 +258,20 @@ class OldSpace {
     size_t page_map_used_ = 0;
     size_t page_map_tomb_ = 0;
     OldPage *class_free_head_[kOldNumClasses]{}; // 每 class 有空闲槽的页链头
+    OldPage *raw_free_head_[kOldNumClasses]{};   // 每 class 有空槽的原始块页链头
     OldPage *free_page_head_ = nullptr;          // 完全空闲的小页链（可跨 size-class 复用）
     uint32_t cur_arena_ = 0;
     size_t bytes_ = 0;
     uint64_t object_count_ = 0;
     uint64_t freed_bytes_ = 0;
+    uint64_t raw_count_ = 0; // 在外原始块数（不计入 object_count_）
+    size_t raw_bytes_ = 0;   // 在外原始块占用字节数（按槽位尺寸计；不计入 bytes_）
     size_t sweep_page_idx_ = 0;
     uint32_t sweep_slot_ = 0;
     bool sweeping_ = false;
     bool sweep_relinked_ = false;
     // 自定义分配器/故障注入/池关闭：每个老对象直接走 alloc_fn（不走页/arena 批量预留），
-    // 保证契约"每次对象分配都经 alloc_fn"与 OOM 注入语义。
+    // 保证契约"每次对象分配都经 alloc_fn"与 OOM 注入语义。原始块同理不接管。
     bool direct_alloc_ = false;
     bool track_page_map_ = true;
 };

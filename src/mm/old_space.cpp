@@ -1,6 +1,7 @@
 #include "old_space.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -162,13 +163,15 @@ void OldSpace::map_clear() noexcept {
 }
 
 void OldSpace::erase_page_map(OldPage *pg) noexcept {
-    if (!pg || !track_page_map_ || page_map_.empty())
+    // 按页上的 mapped 标志擦除：原始块页不受 track_page_map_ 约束（建页必入表，页空即擦）。
+    if (!pg || !pg->mapped || page_map_.empty())
         return;
     for (uintptr_t k = pg->first_bucket; k <= pg->last_bucket; ++k) {
         map_erase_page(k, pg);
         if (k == ~uintptr_t(0))
             break;
     }
+    pg->mapped = 0;
 }
 
 bool OldSpace::prepare_conservative_index() noexcept {
@@ -179,9 +182,22 @@ bool OldSpace::prepare_conservative_index() noexcept {
             continue;
         for (uintptr_t k = pg->first_bucket; k <= pg->last_bucket; ++k) {
             if (!map_insert(k, pg)) {
+                // 补建失败：清表后至少把原始块页补回去（free_block 靠页表定位），其余页留待下次补建。
                 map_clear();
+                for (OldPage *rp : pages_) {
+                    if (!rp || rp->pending_free)
+                        continue;
+                    if (!rp->is_raw) {
+                        rp->mapped = 0;
+                        continue;
+                    }
+                    if (!map_insert(rp->first_bucket, rp))
+                        break;
+                    rp->mapped = 1;
+                }
                 return false;
             }
+            pg->mapped = 1;
             if (k == ~uintptr_t(0))
                 break;
         }
@@ -191,21 +207,16 @@ bool OldSpace::prepare_conservative_index() noexcept {
 }
 
 // ===========================================================================
-// 空闲链
+// 空闲链（对象页与原始块页各有一套每 class 页链；页内 in_free_list 标志对两者含义相同）
 // ===========================================================================
-void OldSpace::link_free_list(OldPage *pg) {
-    if (!pg || pg->class_id >= kOldNumClasses || pg->in_free_list)
-        return;
-    const uint32_t cid = pg->class_id;
-    pg->next_free = class_free_head_[cid];
-    class_free_head_[cid] = pg;
+void OldSpace::push_page(OldPage **head, OldPage *pg) noexcept {
+    pg->next_free = *head;
+    *head = pg;
     pg->in_free_list = 1;
 }
 
-void OldSpace::unlink_free_list(OldPage *pg) {
-    if (!pg || !pg->in_free_list || pg->class_id >= kOldNumClasses)
-        return;
-    OldPage **pp = &class_free_head_[pg->class_id];
+void OldSpace::remove_page(OldPage **head, OldPage *pg) noexcept {
+    OldPage **pp = head;
     while (*pp) {
         if (*pp == pg) {
             *pp = pg->next_free;
@@ -217,15 +228,49 @@ void OldSpace::unlink_free_list(OldPage *pg) {
     pg->in_free_list = 0;
 }
 
+void OldSpace::link_free_list(OldPage *pg) {
+    if (!pg || pg->class_id >= kOldNumClasses || pg->in_free_list)
+        return;
+    push_page(&class_free_head_[pg->class_id], pg);
+}
+
+void OldSpace::unlink_free_list(OldPage *pg) {
+    if (!pg || !pg->in_free_list || pg->class_id >= kOldNumClasses)
+        return;
+    remove_page(&class_free_head_[pg->class_id], pg);
+}
+
+void OldSpace::link_raw_list(OldPage *pg) {
+    if (!pg || pg->class_id >= kOldNumClasses || pg->in_free_list)
+        return;
+    push_page(&raw_free_head_[pg->class_id], pg);
+}
+
+void OldSpace::unlink_raw_list(OldPage *pg) {
+    if (!pg || !pg->in_free_list || pg->class_id >= kOldNumClasses)
+        return;
+    remove_page(&raw_free_head_[pg->class_id], pg);
+}
+
 // ===========================================================================
 // 页分配
 // ===========================================================================
-OldSpace::OldPage *OldSpace::alloc_small_page(uint32_t cid) {
+OldSpace::OldPage *OldSpace::alloc_small_page(uint32_t cid, bool is_raw) {
     if (!alloc_ || !alloc_->valid())
         return nullptr;
+    // 原始块页建页必入页表（free_block 靠它定位）；对象页随 track_page_map_。
+    const bool need_map = track_page_map_ || is_raw;
     if (free_page_head_) {
         OldPage *pg = free_page_head_;
         free_page_head_ = pg->next_free;
+        if (need_map && !map_insert(pg->first_bucket, pg)) {
+            // 页表扩容失败：页原样放回空页链
+            pg->next_free = free_page_head_;
+            free_page_head_ = pg;
+            return nullptr;
+        }
+        if (need_map)
+            pg->mapped = 1;
         pg->next_free = nullptr;
         pg->obj_size = kClassSizes[cid];
         pg->obj_count = pg->capacity / pg->obj_size;
@@ -236,6 +281,7 @@ OldSpace::OldPage *OldSpace::alloc_small_page(uint32_t cid) {
         pg->in_sweep = 0;
         pg->in_free_list = 0;
         pg->pending_free = 0;
+        pg->is_raw = is_raw ? 1 : 0;
         return pg;
     }
     // 找到仍有未切出页或已回收的空 Arena 槽
@@ -319,12 +365,14 @@ OldSpace::OldPage *OldSpace::alloc_small_page(uint32_t cid) {
     pg->first_bucket = b + 1;
     pg->last_bucket = b + 1; // 页 16 KiB 对齐，恰占一个桶
 
-    if (track_page_map_ && !map_insert(pg->first_bucket, pg)) {
+    pg->is_raw = is_raw ? 1 : 0;
+    if (need_map && !map_insert(pg->first_bucket, pg)) {
         alloc_->free(pg, sizeof(OldPage));
         pg = nullptr;
         ar.pages_used--;
         return nullptr;
     }
+    pg->mapped = need_map ? 1 : 0;
     try {
         pages_.push_back(pg);
     } catch (...) {
@@ -429,7 +477,7 @@ GCObject *OldSpace::allocate(TypeTag tt, size_t size, bool zero) {
             return nullptr;
         OldPage *pg = class_free_head_[cid];
         if (!pg) {
-            pg = alloc_small_page(cid);
+            pg = alloc_small_page(cid, false);
             if (!pg)
                 return nullptr;
             link_free_list(pg);
@@ -472,6 +520,154 @@ GCObject *OldSpace::allocate(TypeTag tt, size_t size, bool zero) {
     return obj;
 }
 
+// ===========================================================================
+// 原始块（引擎 payload；非 GC 对象）
+// ---------------------------------------------------------------------------
+// 页内槽位与对象页同构（live 位图 + 游标 + 空闲链），区别只在：
+//   · 空闲链指针放块首 4 B——裸块没有对象头可让（对象页的链指针在偏移 8，为的是保住头字段）；
+//   · 不参与清扫/遍历/保守扫描：块归还是显式的（free_block），页空即转入通用空页链；
+//   · 不计入 bytes_/object_count_（那是 GC 对象的账，决定回收触发），单列 raw_bytes_/raw_count_。
+// ===========================================================================
+uint32_t OldSpace::usable_bytes(size_t size) noexcept {
+    if (size == 0 || size > kRawMaxBytes)
+        return 0;
+    if (size < kObjectAlign)
+        size = kObjectAlign;
+    // class_for_size 要求入参已按 kObjectAlign 对齐（与 allocate 一致）
+    return kClassSizes[class_for_size(align_up(size, kObjectAlign))];
+}
+
+inline uint32_t *old_raw_link(unsigned char *blk) noexcept {
+    return reinterpret_cast<uint32_t *>(blk);
+}
+
+void *OldSpace::alloc_block(size_t size) noexcept {
+    if (!alloc_ || !alloc_->valid() || direct_alloc_)
+        return nullptr;
+    if (size < kObjectAlign)
+        size = kObjectAlign;
+    if (size > kRawMaxBytes)
+        return nullptr;
+    size = align_up(size, kObjectAlign); // class_for_size 只接受对齐后的尺寸
+    const uint32_t cid = class_for_size(size);
+    OldPage *pg = raw_free_head_[cid];
+    if (!pg) {
+        pg = alloc_small_page(cid, true);
+        if (!pg)
+            return nullptr;
+        link_raw_list(pg);
+    }
+    unsigned char *base = pg->base;
+    uint32_t idx;
+    if (pg->free_head != kFreeNone) {
+        idx = pg->free_head;
+        pg->free_head = *old_raw_link(base + static_cast<size_t>(idx) * pg->obj_size);
+    } else {
+        idx = pg->alloc_cursor++;
+    }
+    pg->live_bits[idx >> 6] |= (uint64_t(1) << (idx & 63));
+    pg->live_count++;
+    if (pg->free_head == kFreeNone && pg->alloc_cursor >= pg->obj_count && pg->in_free_list)
+        unlink_raw_list(pg);
+    raw_bytes_ += pg->obj_size;
+    ++raw_count_;
+    return base + static_cast<size_t>(idx) * pg->obj_size;
+}
+
+bool OldSpace::free_block(void *p, size_t size) noexcept {
+    if (!p)
+        return false;
+    OldPage *pg = map_find_for_addr(p);
+    if (!pg || !pg->is_raw)
+        return false; // 不是原始块（alloc_fn 块）：交给调用方按 alloc_fn 语义释放
+    unsigned char *base = pg->base;
+    const size_t off = static_cast<size_t>(static_cast<uint8_t *>(p) - base);
+    const uint32_t idx = static_cast<uint32_t>(off / pg->obj_size);
+    const uint64_t bitmask = uint64_t(1) << (idx & 63);
+#ifdef PYLUA_APICHECK
+    const size_t csize = align_up(size < kObjectAlign ? kObjectAlign : size, kObjectAlign);
+    if (size > kRawMaxBytes || pg->class_id != class_for_size(csize) || off != static_cast<size_t>(idx) * pg->obj_size ||
+        !(pg->live_bits[idx >> 6] & bitmask)) {
+        fprintf(stderr, "[pyl::mm] raw block free: 尺寸不符/重复释放/非块首地址 p=%p size=%zu\n", p, size);
+        std::abort();
+    }
+#else
+    (void)size;
+#endif
+    pg->live_bits[idx >> 6] &= ~bitmask;
+    pg->live_count--;
+    if (raw_count_)
+        --raw_count_;
+    raw_bytes_ = raw_bytes_ >= pg->obj_size ? raw_bytes_ - pg->obj_size : 0;
+    *old_raw_link(static_cast<unsigned char *>(p)) = pg->free_head;
+    pg->free_head = idx;
+    if (pg->live_count == 0) {
+        // 页空：离开原始块页链，游标/链头复位后进通用空页链（可被任意 class、对象页或原始块页复用）
+        unlink_raw_list(pg);
+        pg->alloc_cursor = 0;
+        pg->free_head = static_cast<uint32_t>(kFreeNone);
+        pg->next_free = free_page_head_;
+        free_page_head_ = pg;
+        erase_page_map(pg);
+    }
+    return true;
+}
+
+bool OldSpace::owns_block(const void *p) const noexcept {
+    if (!p)
+        return false;
+    const OldPage *pg = map_find_for_addr(p);
+    return pg && pg->is_raw;
+}
+
+uint32_t OldSpace::raw_page_count() const noexcept {
+    uint32_t n = 0;
+    for (const OldPage *pg : pages_)
+        if (pg && pg->is_raw && (pg->live_count != 0 || pg->in_free_list))
+            n++;
+    return n;
+}
+
+#ifdef PYLUA_APICHECK
+// 每个仍挂块的原始块页：live_count == 位图计数；汇总 == raw_count_；
+// 每类原始块页链上的页：is_raw、class 一致、尚有空槽。
+void OldSpace::check_raw() const noexcept {
+    uint64_t count = 0;
+    for (const OldPage *pg : pages_) {
+        if (!pg || !pg->is_raw || pg->live_count == 0)
+            continue;
+        uint32_t live = 0;
+        for (uint32_t wi = 0; wi < kOldBitWords; ++wi) {
+            uint64_t w = pg->live_bits[wi];
+            while (w) {
+                live++;
+                w &= w - 1u;
+            }
+        }
+        if (pg->class_id >= kOldNumClasses || !pg->mapped || live != pg->live_count) {
+            fprintf(stderr, "[pyl::mm] raw page %p class=%u mapped=%u nlive=%u bits=%u\n", (const void *)pg,
+                    (unsigned)pg->class_id, (unsigned)pg->mapped, (unsigned)pg->live_count, (unsigned)live);
+            std::abort();
+        }
+        count += live;
+    }
+    if (count != raw_count_) {
+        fprintf(stderr, "[pyl::mm] raw block 计数漂移: pages=%llu raw_count=%llu\n", (unsigned long long)count,
+                (unsigned long long)raw_count_);
+        std::abort();
+    }
+    for (uint32_t cid = 0; cid < kOldNumClasses; ++cid) {
+        for (const OldPage *pg = raw_free_head_[cid]; pg; pg = pg->next_free) {
+            if (!pg->is_raw || pg->class_id != cid || !pg->in_free_list || pg->live_count >= pg->obj_count) {
+                fprintf(stderr, "[pyl::mm] raw page list %u 失序：page=%p class=%u nlive=%u/%u\n", (unsigned)cid,
+                        (const void *)pg, (unsigned)pg->class_id, (unsigned)pg->live_count, (unsigned)pg->obj_count);
+                std::abort();
+            }
+        }
+    }
+}
+#endif
+
 GCObject *OldSpace::object_start_for(const void *p) const noexcept {
 #if defined(PYLUA_APICHECK)
     if (!track_page_map_ && !pages_.empty())
@@ -480,7 +676,7 @@ GCObject *OldSpace::object_start_for(const void *p) const noexcept {
     if (!p || page_map_.empty())
         return nullptr;
     OldPage *pg = map_find_for_addr(p);
-    if (!pg)
+    if (!pg || pg->is_raw)
         return nullptr;
     const uint8_t *cp = static_cast<const uint8_t *>(p);
     if (cp < pg->base || cp >= pg->base + pg->capacity)
@@ -511,7 +707,7 @@ void OldSpace::for_each_object(ObjectFn fn, void *ctx) const {
 void OldSpace::destroy(Heap &heap) {
     const TypeDescriptor *types = heap.type_table();
     for (OldPage *pg : pages_) {
-        if (!pg)
+        if (!pg || pg->is_raw) // 原始块页里没有 GC 对象；块由属主的 free_payload 归还
             continue;
         if (pg->class_id == kOldLargeClass) {
             if (pg->live_bits[0] & 1u) {
@@ -552,8 +748,10 @@ void OldSpace::destroy(Heap &heap) {
         if (a.raw)
             alloc_->free(a.raw, kOldArenaBytes + kOldPageBytes);
     }
-    for (uint32_t i = 0; i < kOldNumClasses; ++i)
+    for (uint32_t i = 0; i < kOldNumClasses; ++i) {
         class_free_head_[i] = nullptr;
+        raw_free_head_[i] = nullptr;
+    }
     free_page_head_ = nullptr;
     arenas_.clear();
     pages_.clear();
@@ -562,6 +760,8 @@ void OldSpace::destroy(Heap &heap) {
     bytes_ = 0;
     object_count_ = 0;
     freed_bytes_ = 0;
+    raw_count_ = 0;
+    raw_bytes_ = 0;
     cur_arena_ = 0;
     sweep_page_idx_ = 0;
     sweep_slot_ = 0;
@@ -577,8 +777,9 @@ void OldSpace::begin_sweep() {
     for (uint32_t i = 0; i < kOldNumClasses; ++i)
         class_free_head_[i] = nullptr;
     // 保留原本已完全空闲的页在 free_page_head_，清扫窗口内可立即复用（避免被迫开新页/新 Arena）。
+    // 原始块页必须最先跳过：下面的 in_free_list/next_free 改写会拆掉原始块页链，sweep 也会把裸块当对象读头。
     for (OldPage *pg : pages_) {
-        if (!pg)
+        if (!pg || pg->is_raw)
             continue;
         if (pg->class_id != kOldLargeClass && pg->live_count == 0 && !pg->in_free_list) {
             pg->in_sweep = 0;

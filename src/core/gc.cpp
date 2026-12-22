@@ -878,209 +878,36 @@ static void gc_mark_roots(VM &vm, bool minor) {
 #endif
 }
 
-// ===== payload size-class 池 =====
-// size-class slab 池（非移动）：每 slab 自带空闲链 + bump 游标；块释放使 slab 变空（nlive==0）
-// 即整页归还（每类留 1 个备用），major 收尾清掉全部空 slab。释放按地址二分定位所属 slab。
-static inline uint32_t gc_pool_class_of(size_t size) {
-    uint32_t n = (uint32_t)((size + GC_POOL_ALIGN - 1) / GC_POOL_ALIGN);
-    return n ? n - 1 : 0; // size==0 防御（正常对象恒 >= sizeof(GCObject)）
+// ===== payload 原始块 =====
+// size<=GC_POOL_MAX 的裸块走 OldSpace 的原始块页（与老年代对象共用尺寸分箱页、arena 与页表，
+// 见 src/mm/old_space.h）；更大的块、pool_off、以及 Heap 不接管的模式（禁年轻代/自定义分配器/
+// 故障注入：逐次经 alloc_fn）直接走 alloc_fn。池内增长用"新块+拷贝+归还旧块"，非池块保持
+// realloc 语义（自定义分配器/大块的观察面与计数不变）。块是否在池内一律按地址查页表判定，
+// 不靠尺寸推断——pool_off 在分配与释放之间切换也不会把池块交给 alloc_fn。
+static inline bool gc_pool_fits(VM &vm, size_t size) {
+    return size && size <= GC_POOL_MAX && !vm.gc.pool_off && vm.gc.heap;
 }
-// 首个 base >= mem 的下标（sorted 按 mem 升序）
-static uint32_t gc_pool_sorted_pos(const GcPoolClass &pc, const void *mem) {
-    uint32_t lo = 0, hi = pc.sorted_n;
-    while (lo < hi) {
-        uint32_t mid = (lo + hi) / 2;
-        if ((uintptr_t)pc.sorted[mid]->mem < (uintptr_t)mem)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    return lo;
-}
-static bool gc_pool_sorted_add(VM &vm, GcPoolClass &pc, GcPoolSlab *s) {
-    if (pc.sorted_n == pc.sorted_cap) {
-        if (pc.sorted_cap >= 0x40000000u)
-            return false;
-        uint32_t ncap = pc.sorted_cap ? pc.sorted_cap * 2 : 8;
-        void *q = vm.alloc_fn(vm.alloc_ud, pc.sorted, (size_t)pc.sorted_cap * sizeof(GcPoolSlab *),
-                              (size_t)ncap * sizeof(GcPoolSlab *));
-        if (!q)
-            return false;
-        pc.sorted = (GcPoolSlab **)q;
-        pc.sorted_cap = ncap;
-    }
-    uint32_t at = gc_pool_sorted_pos(pc, s->mem);
-    if (at < pc.sorted_n)
-        memmove(&pc.sorted[at + 1], &pc.sorted[at], (size_t)(pc.sorted_n - at) * sizeof(GcPoolSlab *));
-    pc.sorted[at] = s;
-    pc.sorted_n++;
-    return true;
-}
-static void gc_pool_sorted_del(GcPoolClass &pc, GcPoolSlab *s) {
-    uint32_t at = gc_pool_sorted_pos(pc, s->mem);
-    if (at >= pc.sorted_n || pc.sorted[at] != s)
-        return;
-    if (at + 1 < pc.sorted_n)
-        memmove(&pc.sorted[at], &pc.sorted[at + 1], (size_t)(pc.sorted_n - at - 1) * sizeof(GcPoolSlab *));
-    pc.sorted_n--;
-    if (pc.last_hit == s)
-        pc.last_hit = nullptr;
-}
-// 块 → slab（p ∈ [mem, mem+bytes)）：先查最近命中（释放链序≈分配序），再二分。
-static GcPoolSlab *gc_pool_find(GcPoolClass &pc, const void *p) {
-    uintptr_t a = (uintptr_t)p;
-    GcPoolSlab *hit = pc.last_hit;
-    if (hit && a >= (uintptr_t)hit->mem && a < (uintptr_t)hit->mem + hit->bytes)
-        return hit;
-    uint32_t lo = 0, hi = pc.sorted_n;
-    while (lo < hi) {
-        uint32_t mid = (lo + hi) / 2;
-        GcPoolSlab *s = pc.sorted[mid];
-        if (a < (uintptr_t)s->mem) {
-            hi = mid;
-            continue;
-        }
-        if (a >= (uintptr_t)s->mem + s->bytes) {
-            lo = mid + 1;
-            continue;
-        }
-        pc.last_hit = s;
-        return s;
-    }
-    return nullptr;
-}
-// 归还整页 slab（调用方已保证 nlive==0）：摘链/摘索引/清游标，再释放内存与头
-static void gc_pool_slab_release(VM &vm, GcPoolClass &pc, GcPoolSlab *s) {
-    GcPoolSlab **pp = &pc.slabs;
-    while (*pp && *pp != s)
-        pp = &(*pp)->next;
-    if (*pp)
-        *pp = s->next;
-    gc_pool_sorted_del(pc, s);
-    if (pc.current == s)
-        pc.current = nullptr;
-    if (pc.last_hit == s)
-        pc.last_hit = nullptr;
-    vm.alloc_fn(vm.alloc_ud, s->mem, s->bytes, 0);
-    vm.alloc_fn(vm.alloc_ud, s, sizeof(GcPoolSlab), 0);
-}
-// 新建 slab：全部槽初始空闲（bump 区），empty_n++；失败时原样回滚
-static GcPoolSlab *gc_pool_new_slab(VM &vm, GcPoolClass &pc, size_t need) {
-    uint32_t cap = (uint32_t)(GC_POOL_SLAB_BYTES / need);
-    if (!cap)
-        return nullptr;
-    GcPoolSlab *s = (GcPoolSlab *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sizeof(GcPoolSlab));
-    if (!s)
-        return nullptr;
-    uint8_t *mem = (uint8_t *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, GC_POOL_SLAB_BYTES);
-    if (!mem) {
-        vm.alloc_fn(vm.alloc_ud, s, sizeof(GcPoolSlab), 0);
-        return nullptr;
-    }
-    s->next = pc.slabs;
-    s->mem = mem;
-    s->free_head = nullptr;
-    s->bump = mem;
-    s->bytes = GC_POOL_SLAB_BYTES;
-    s->cap = cap;
-    s->nlive = 0;
-    if (!gc_pool_sorted_add(vm, pc, s)) {
-        vm.alloc_fn(vm.alloc_ud, mem, GC_POOL_SLAB_BYTES, 0);
-        mem = nullptr;
-        vm.alloc_fn(vm.alloc_ud, s, sizeof(GcPoolSlab), 0);
-        return nullptr;
-    }
-    pc.slabs = s;
-    pc.empty_n++;
-    return s;
-}
-static void *gc_pool_alloc(VM &vm, size_t size) {
-    uint32_t cls = gc_pool_class_of(size);
-    GcPoolClass &pc = vm.gc.pool[cls];
-    size_t need = (size_t)(cls + 1) * GC_POOL_ALIGN;
-    GcPoolSlab *s = pc.current;
-    if (s && s->nlive >= s->cap)
-        s = nullptr;
-    if (!s) {
-        // 游标满/未建：先复用其它有空槽的 slab（线性扫描，仅在换 slab 时发生）
-        for (uint32_t i = 0; i < pc.sorted_n; i++) {
-            GcPoolSlab *t = pc.sorted[i];
-            if (t->nlive < t->cap) {
-                s = t;
-                break;
-            }
-        }
-        if (!s) {
-            s = gc_pool_new_slab(vm, pc, need);
-            if (!s)
-                return nullptr;
-        }
-        pc.current = s;
-    }
-    void *p = nullptr;
-    if (s->free_head) {
-        p = s->free_head;
-        s->free_head = *(void **)p;
-    } else {
-        p = s->bump;
-        s->bump += need;
-    }
-    if (s->nlive == 0)
-        pc.empty_n--;
-    s->nlive++;
-    pc.outstanding++;
-    return p;
-}
-// 释放回池（调用方已跑 gc_free_payload）。块首 8 字节复用为空闲链 next（块 >= 16 字节）。
-// size 显式传入：对象头与 payload 裸块共用同一套 size-class。
-static void gc_pool_free_block(VM &vm, void *p, size_t size) {
-    GcPoolClass &pc = vm.gc.pool[gc_pool_class_of(size)];
-    GcPoolSlab *s = gc_pool_find(pc, p);
-    if (!s) {
-#ifdef PYLUA_APICHECK
-        fprintf(stderr, "[apicheck] gc_pool_free: 块不属于任何 slab p=%p size=%zu\n", p, size);
-        abort();
-#else
-        return; // 违反契约：宁可泄漏也不破坏池（正常路径不可达）
-#endif
-    }
-    *(void **)p = s->free_head;
-    s->free_head = p;
-    s->nlive--;
-    if (pc.outstanding)
-        pc.outstanding--;
-    if (s->nlive == 0) {
-        pc.empty_n++;
-        if (pc.empty_n > 1) { // 已有一个空 slab 备用：本页立即归还（纯内存收益点）
-            pc.empty_n--;
-            gc_pool_slab_release(vm, pc, s);
-        }
-    }
-}
-// ---- payload 裸块分配（P1-5） ----
-static inline bool gc_pool_fits(VM &vm, size_t size) { return size && size <= GC_POOL_MAX && !vm.gc.pool_off; }
 void *gc_block_alloc(VM &vm, size_t size) {
-    if (gc_pool_fits(vm, size))
-        return gc_pool_alloc(vm, size);
+    if (gc_pool_fits(vm, size)) {
+        void *p = vm.gc.heap->try_alloc_block(size);
+        if (p)
+            return p; // 页或页表元数据分配失败：回落 alloc_fn
+    }
     return vm.alloc_fn(vm.alloc_ud, nullptr, 0, size);
 }
 void gc_block_free(VM &vm, void *p, size_t size) {
     if (!p)
         return;
-    if (gc_pool_fits(vm, size)) {
-        gc_pool_free_block(vm, p, size);
+    if (vm.gc.heap && vm.gc.heap->free_block(p, size))
         return;
-    }
     vm.alloc_fn(vm.alloc_ud, p, size, 0);
 }
-// 池内增长用"新块+拷贝+归还旧块"（池无 realloc）；非池块保持 realloc 语义
-// （自定义分配器/故障注入的调用计数与观察面不变）。
 void *gc_block_grow(VM &vm, void *p, size_t oldsz, size_t newsz) {
     if (!p)
         return gc_block_alloc(vm, newsz);
     if (newsz <= oldsz)
         return p;
-    if (!gc_pool_fits(vm, oldsz))
+    if (!(vm.gc.heap && vm.gc.heap->owns_block(p)))
         return vm.alloc_fn(vm.alloc_ud, p, oldsz, newsz);
     void *q = gc_block_alloc(vm, newsz);
     if (!q)
@@ -1104,98 +931,6 @@ void *gc_block_grow_checked(VM &vm, void *p, size_t oldsz, size_t newsz) {
         pyl_throw_oom(vm, newsz);
     }
     return q;
-}
-#ifdef PYLUA_APICHECK
-// 池不变式对拍：每类 nlive 汇总 == outstanding；sorted 与全量链一致且严格升序
-static void gc_pool_check(VM &vm) {
-    for (uint32_t ci = 0; ci < GC_POOL_CLASSES; ci++) {
-        GcPoolClass &pc = vm.gc.pool[ci];
-        uint64_t sum = 0;
-        uint32_t n = 0;
-        for (GcPoolSlab *s = pc.slabs; s; s = s->next) {
-            if (s->nlive > s->cap) {
-                fprintf(stderr, "[apicheck] pool class %u slab %p nlive=%u > cap=%u\n", (unsigned)ci, (void *)s,
-                        (unsigned)s->nlive, (unsigned)s->cap);
-                abort();
-            }
-            sum += s->nlive;
-            n++;
-        }
-        if (sum != pc.outstanding || n != pc.sorted_n) {
-            fprintf(stderr,
-                    "[apicheck] pool class %u 计数漂移: nlive_sum=%llu outstanding=%u "
-                    "slabs=%u sorted=%u\n",
-                    (unsigned)ci, (unsigned long long)sum, (unsigned)pc.outstanding, (unsigned)n,
-                    (unsigned)pc.sorted_n);
-            abort();
-        }
-        for (uint32_t i = 1; i < pc.sorted_n; i++) {
-            if ((uintptr_t)pc.sorted[i - 1]->mem >= (uintptr_t)pc.sorted[i]->mem) {
-                fprintf(stderr, "[apicheck] pool class %u sorted 失序/重复\n", (unsigned)ci);
-                abort();
-            }
-        }
-    }
-}
-#endif
-void gc_pool_destroy(VM &vm) {
-    for (uint32_t ci = 0; ci < GC_POOL_CLASSES; ci++) {
-        GcPoolClass &pc = vm.gc.pool[ci];
-        GcPoolSlab *s = pc.slabs;
-        while (s) {
-            GcPoolSlab *n = s->next;
-            vm.alloc_fn(vm.alloc_ud, s->mem, s->bytes, 0);
-            vm.alloc_fn(vm.alloc_ud, s, sizeof(GcPoolSlab), 0);
-            s = n;
-        }
-        if (pc.sorted)
-            vm.alloc_fn(vm.alloc_ud, pc.sorted, (size_t)pc.sorted_cap * sizeof(GcPoolSlab *), 0);
-        pc.slabs = nullptr;
-        pc.current = nullptr;
-        pc.sorted = nullptr;
-        pc.sorted_n = pc.sorted_cap = 0;
-        pc.last_hit = nullptr;
-        pc.empty_n = 0;
-        pc.outstanding = 0;
-    }
-}
-// major 收尾：归还每个类的全部空 slab（含每类保留的那 1 个备用）——峰值后内存回落。
-void gc_pool_sweep(VM &vm) {
-    if (vm.gc.pool_off)
-        return;
-    for (uint32_t ci = 0; ci < GC_POOL_CLASSES; ci++) {
-        GcPoolClass &pc = vm.gc.pool[ci];
-        if (!pc.slabs)
-            continue;
-        GcPoolSlab **pp = &pc.slabs;
-        while (*pp) {
-            GcPoolSlab *s = *pp;
-            if (s->nlive == 0) {
-                *pp = s->next;
-                gc_pool_sorted_del(pc, s);
-                if (pc.current == s)
-                    pc.current = nullptr;
-                if (pc.last_hit == s)
-                    pc.last_hit = nullptr;
-                vm.alloc_fn(vm.alloc_ud, s->mem, s->bytes, 0);
-                vm.alloc_fn(vm.alloc_ud, s, sizeof(GcPoolSlab), 0);
-            } else {
-                pp = &s->next;
-            }
-        }
-        pc.empty_n = 0;
-        if (!pc.slabs) {
-            if (pc.sorted)
-                vm.alloc_fn(vm.alloc_ud, pc.sorted, (size_t)pc.sorted_cap * sizeof(GcPoolSlab *), 0);
-            pc.sorted = nullptr;
-            pc.sorted_n = pc.sorted_cap = 0;
-            pc.current = nullptr;
-            pc.last_hit = nullptr;
-        }
-    }
-#ifdef PYLUA_APICHECK
-    gc_pool_check(vm);
-#endif
 }
 
 // ===== free_payload 小函数 + 弱回调队列 =====
@@ -2008,7 +1743,10 @@ static void gc_on_collection_end(void *user, bool major) {
         gc_bump_young_epoch(vm); // 含老年代 key2 的 young-keyed IC 同样须随 major 清扫失效
         vm.gc.oom_pending = 0;
         gc_note_major_end(vm); // 先于 drain_finalizers 收口本周期：避免 __del__ 抛错或重入污染新周期
-        gc_pool_sweep(vm);
+#ifdef PYLUA_APICHECK
+        if (vm.gc.heap)
+            vm.gc.heap->check_raw_blocks(); // payload 原始块页不变量（计数/位图/页链）
+#endif
         gc_shrink_suspended_stacks(vm);
     } else {
         gc_bump_young_epoch(vm); // 年轻代回收/搬迁 → 仅年轻代键槽失效（老年代键留存）
@@ -2423,7 +2161,7 @@ void gc_free_all(VM &vm) {
     }
     gc_uid_clear(vm);
     pyl_str_pos_clear(vm);
-    gc_pool_destroy(vm);
+    // payload 原始块页随 Heap 销毁（mm::OldSpace::destroy），无独立池可清。
 }
 
 bool gc_immix_owns(VM &vm, const void *p) { return vm.gc.heap && vm.gc.heap->is_young(p); }

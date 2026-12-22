@@ -526,15 +526,13 @@ static Value gc_stats(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "remembered"),
                  pyl_int(vm, (int64_t)(g.heap ? g.heap->remembered_count() : 0)));
     {
-        uint32_t pool_out = 0, pool_slabs = 0;
-        for (uint32_t ci = 0; ci < GC_POOL_CLASSES; ci++) {
-            const GcPoolClass &pc = g.pool[ci];
-            pool_out += pc.outstanding;
-            for (GcPoolSlab *s = pc.slabs; s; s = s->next)
-                pool_slabs++;
-        }
-        dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "pool_outstanding"), pyl_int(vm, pool_out));
-        dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "pool_slabs"), pyl_int(vm, pool_slabs));
+        // payload 原始块走 OldSpace 的原始块页；两个键沿用旧名（pool_outstanding=在外块数，
+        // pool_slabs=仍挂着块的原始块页数）
+        const mm::Heap &h = *g.heap;
+        dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "pool_outstanding"),
+                     pyl_int(vm, (int64_t)h.old_raw_count()));
+        dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "pool_slabs"),
+                     pyl_int(vm, (int64_t)h.old_raw_pages()));
     }
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "co_scanned"), pyl_int(vm, g.co_scanned));
     dict_set_str(vm, ::pyl::root_arg(vm, d), pyl_str_c(vm, "co_skipped"), pyl_int(vm, g.co_skipped));

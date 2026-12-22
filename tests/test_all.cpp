@@ -3317,48 +3317,87 @@ static void test_dict_fast_path() {
   mark("[dict-fast] done\n");
 }
 
-// P1-5：payload 裸块池 + 整类空闲 slab 归还 + pool_off 回退
+// P1-5：payload 原始块（OldSpace 原始块页）：按地址判归属、空页复用、major 后 arena 回收、pool_off 回退
 static void test_pool_payload() {
   mark("[pool] enter\n");
   VM* vm = vm_create();
   VM& m = *vm;
-  // 裸块分配/归还：class(64B)=3
-  uint32_t o0 = m.gc.pool[3].outstanding;
+  mm::Heap& h = *m.gc.heap;
+  // 裸块分配/归还：块在池内按地址查页表判定；可用大小按尺寸类取整（64→64，65→80），池外即请求值
+  uint64_t o0 = h.old_raw_count();
+  const uint32_t pages_base = h.old_raw_pages();
   void* p = gc_block_alloc(m, 64);
   CHECK(p != nullptr);
-  CHECK(m.gc.pool[3].outstanding == o0 + 1);
+  CHECK(h.owns_block(p));
+  CHECK(h.old_raw_count() == o0 + 1);
+  CHECK(gc_block_usable_size(m, 64) == 64);
+  CHECK(gc_block_usable_size(m, 65) == 80);
+  CHECK(gc_block_usable_size(m, 513) == 513);
   gc_block_free(m, p, 64);
-  CHECK(m.gc.pool[3].outstanding == o0);
-  // 峰谷：大量分配建立 slab，全释放后 gc_pool_sweep 整类归还
-  enum { N = 4096 };
+  CHECK(h.old_raw_count() == o0);
+  CHECK(h.old_raw_pages() == pages_base);
+  // owns_block 只看地址是否落在原始块页内，不表示块仍存活（页里可能还有别的块）
+  // 峰谷：大量分配占满多个 arena；全释放后页转入通用空页链、原始块页数回到基线（内存等
+  // major 收尾才回落；arena 回收由 mm_smoke 的 OldSpace 用例单独验证——这里 major 会把
+  // 存活的年轻对象晋升进刚空出的页，arena 数不宜断言）
+  enum { N = 16384 };
   static void* blk[N];
+  const size_t arenas_base = h.old_arena_count();
+  bool all = true;
   for (int i = 0; i < N; i++) {
     blk[i] = gc_block_alloc(m, 64);
-    CHECK(blk[i] != nullptr);
+    all = all && blk[i] != nullptr;
   }
-  CHECK(m.gc.pool[3].slabs != nullptr);
+  CHECK(all);
+  CHECK(h.old_raw_count() == o0 + N);
+  CHECK(h.old_raw_pages() > pages_base);
+  CHECK(h.old_arena_count() > arenas_base);
   for (int i = 0; i < N; i++) gc_block_free(m, blk[i], 64);
-  CHECK(m.gc.pool[3].outstanding == o0);
-  gc_pool_sweep(m);
-  if (o0 == 0) CHECK(m.gc.pool[3].slabs == nullptr);
-  // 容器 payload 走池：dict_reserve(8) 的 entries=128B → class7
+  CHECK(h.old_raw_count() == o0);
+  CHECK(h.old_raw_pages() == pages_base);
+  gc_full(m);
+  CHECK(h.old_raw_count() == o0);
+  // 容器 payload 走池：dict_reserve(8) 的 entries=128B 与 index=64B 各一块
   Dict* d = pyl_new_dict(m);
   m.main_co.vs.slots[0] = v_ptrv(d);
   stack_raise_top(&m.main_co, 1, 1);
-  uint32_t e0 = m.gc.pool[7].outstanding;
+  uint64_t e0 = h.old_raw_count();
   dict_reserve(m, ::pyl::root_arg(m, d), 8);
-  CHECK(m.gc.pool[7].outstanding > e0);
+  CHECK(h.old_raw_count() > e0);
   dict_clear(m, ::pyl::root_arg(m, d));
-  CHECK(m.gc.pool[7].outstanding == e0);
-  // pool_off：回退 alloc_fn，不改变池计数
+  CHECK(h.old_raw_count() == e0);
+  // pool_off：回退 alloc_fn，块不在池内，池计数不变
   m.gc.pool_off = 1;
-  uint32_t a0 = m.gc.pool[3].outstanding;
+  uint64_t a0 = h.old_raw_count();
   void* q = gc_block_alloc(m, 64);
   CHECK(q != nullptr);
-  CHECK(m.gc.pool[3].outstanding == a0);
+  CHECK(!h.owns_block(q));
+  CHECK(h.old_raw_count() == a0);
   gc_block_free(m, q, 64);
-  CHECK(m.gc.pool[3].outstanding == a0);
+  CHECK(h.old_raw_count() == a0);
+  // 分配时在池内、释放前关池：释放按地址判定，仍归还池而不是交给 alloc_fn
   m.gc.pool_off = 0;
+  void* r = gc_block_alloc(m, 64);
+  CHECK(r != nullptr && h.owns_block(r));
+  m.gc.pool_off = 1;
+  gc_block_free(m, r, 64);
+  CHECK(h.old_raw_count() == a0);
+  m.gc.pool_off = 0;
+  // 增长：池块 → 新块+拷贝+归还旧块；池外大块保持 realloc 语义（内容保持）
+  unsigned char* big = (unsigned char*)gc_block_alloc(m, 600);
+  CHECK(big != nullptr && !h.owns_block(big));
+  memset(big, 0xAB, 600);
+  unsigned char* big2 = (unsigned char*)gc_block_grow(m, big, 600, 2000);
+  CHECK(big2 != nullptr && big2[0] == 0xAB && big2[599] == 0xAB);
+  gc_block_free(m, big2, 2000);
+  unsigned char* sm = (unsigned char*)gc_block_alloc(m, 40);
+  CHECK(sm != nullptr && h.owns_block(sm));
+  memset(sm, 0xCD, 40);
+  unsigned char* sm2 = (unsigned char*)gc_block_grow(m, sm, 40, gc_block_usable_size(m, 41));
+  CHECK(sm2 != nullptr && h.owns_block(sm2) && sm2[39] == 0xCD);
+  CHECK(h.old_raw_count() == a0 + 1);
+  gc_block_free(m, sm2, gc_block_usable_size(m, 41));
+  CHECK(h.old_raw_count() == a0);
   stack_shrink_top(&m.main_co, 0);
   vm_destroy(vm);
   mark("[pool] done\n");

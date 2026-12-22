@@ -180,6 +180,21 @@ class Heap {
     [[nodiscard]] GCObject *try_allocate(TypeTag tt, size_t size) noexcept;
     [[nodiscard]] GCObject *try_allocate_old(TypeTag tt, size_t size) noexcept;
 
+    // ---- 原始块（引擎 payload；非 GC 对象）----
+    // 走 OldSpace 的原始块页；不触发 GC、不清零。超出接管范围（> OldSpace::kRawMaxBytes）或
+    // direct_alloc_ 模式返回 nullptr，调用方回落 alloc。
+    [[nodiscard]] void *try_alloc_block(size_t size) noexcept { return old_.alloc_block(size); }
+    // 归还原始块；p 不是原始块（alloc_fn 块）时返回 false，调用方自行释放。
+    [[nodiscard]] bool free_block(void *p, size_t size) noexcept { return old_.free_block(p, size); }
+    [[nodiscard]] bool owns_block(const void *p) const noexcept { return old_.owns_block(p); }
+    // 请求 size 的块实际占用的槽位字节数（超出接管范围返回 0）。
+    [[nodiscard]] static uint32_t block_usable_bytes(size_t size) noexcept {
+        return OldSpace::usable_bytes(size);
+    }
+#ifdef PYLUA_APICHECK
+    void check_raw_blocks() const noexcept { old_.check_raw(); } // major 收尾对拍原始块页不变量
+#endif
+
     // ---- 根 ----
     [[nodiscard]] RootStack &roots() noexcept { return roots_; }
     [[nodiscard]] const RootStack &roots() const noexcept { return roots_; }
@@ -275,6 +290,10 @@ class Heap {
     void set_max_blocks(uint32_t n) noexcept { young_.set_max_blocks(n); }
     [[nodiscard]] size_t young_used() const noexcept { return young_.used_bytes(); }
     [[nodiscard]] size_t old_bytes() const noexcept { return old_.bytes(); }
+    // payload 原始块：在外块数 / 仍挂着块的原始块页数（不计入 old_bytes）
+    [[nodiscard]] uint64_t old_raw_count() const noexcept { return old_.raw_count(); }
+    [[nodiscard]] uint32_t old_raw_pages() const noexcept { return old_.raw_page_count(); }
+    [[nodiscard]] size_t old_arena_count() const noexcept { return old_.arena_count(); }
     [[nodiscard]] size_t remembered_count() const noexcept { return remembered_.size(); }
     [[nodiscard]] size_t gray_count() const noexcept { return gray_.size(); }
     [[nodiscard]] bool has_pending_finalizers() const noexcept { return !final_queue_.empty(); }

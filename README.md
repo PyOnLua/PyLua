@@ -65,7 +65,7 @@ print(name |> (lambda s: s.upper()), describe(Circle(2)))
 - **并发与任务**：`asyncio` 无栈 `async`/`await`（内置 IOCP/epoll/kqueue/select 与 `aio_watch` 桥）；`threads` 每线程独立 VM + `Channel`；`thread_shared` 进程内零拷贝共享区（Buffer/Array/无锁 MPMC Queue/SharedMap + 线程级同步原语）；`greenthread` Fiber 调度器 + 通用 `greenthread.Future`/`WaitSet`/`delay`/Channel Future 与 Fiber I/O 就绪等待；`executor` 常驻 worker 线程池/本线程 Fiber 任务执行器；`blocking` 原生阻塞任务经 FiberEvent/AioWake 唤醒 Future（零轮询）。
 - **对象与语法**：C3 多继承、`metaclass`、魔术方法、`@property`/`@classmethod`/`@staticmethod`、PEP 649 惰性注解、PEP 695 类型参数与类型别名、f-string、`match`/`case`、空安全（`?.`/`??.`/`??`）与管道（`|>`）语法扩展。
 - **标准库**：三层架构——原生模块/内核（`math` `sys` `gc` `serialize` `weakref` `zlib` `array`、`_json`/`_re`/`_os`/`_time` 等）、`stdlib/` 懒载脚本模块（顶层模块 + `_prelude.pyl` + `email/html/http/urllib/xml/db/debugger/redis` 包；`asyncio`、`threads`、`thread_shared`、`executor`、`greenthread` 等）、外置 `.pil` 扩展（`_ctypes`/`_socket`/`_ssl`/`_complex`/`_hashlib`/`_aes_gcm_siv`/`pyexpat`/`_sqlite3`/`_mariadb`/`_psycopg`/`_redis`，按需运行期加载）。
-- **宿主嵌入与扩展**：`src/host/pylua_api.h` 提供 C++20 `pylua::Engine`（`def`/`def_class`/`try_call`/`call_async`/`hold`），`./build.sh` 自动产出 `build/embed-kit/`；二进制扩展插件走纯 C99 `pyl_ApiV1` **ABI v11**（`src/host/pylua_ext.h`，70 个函数槽；`PYL_ABI_MIN_VERSION == PYL_ABI_VERSION == 11`，v10 及更早 `.pil` 不兼容、必须按 v11 头重编——v11 起 `GCObject` 对象头为 8 字节、非 ASCII 串尾部带码点长度槽）；`pyl_value` 为“立即数或句柄”，句柄即 GC 根（引用计数 + 17-bit 代际，跨调用保存用 `handle_retain_slot`/`handle_release`）。
+- **宿主嵌入与扩展**：`src/host/pylua_api.h` 提供 C++20 `pylua::Engine`（`def`/`def_class`/`try_call`/`call_async`/`hold`），`./build.sh` 自动产出 `build/embed-kit/`；二进制扩展插件走纯 C99 `pyl_ApiV1` **ABI v12**（`src/host/pylua_ext.h`，70 个函数槽；`PYL_ABI_MIN_VERSION == PYL_ABI_VERSION == 12`，v11 及更早 `.pil` 不兼容、必须按 v12 头重编——v12 起 payload 块池并入 `mm::OldSpace`（VM 内部布局变化），v11 起 `GCObject` 对象头为 8 字节、非 ASCII 串尾部带码点长度槽）；`pyl_value` 为“立即数或句柄”，句柄即 GC 根（引用计数 + 17-bit 代际，跨调用保存用 `handle_retain_slot`/`handle_release`）。
 
 ## 仓库目录
 
@@ -73,7 +73,7 @@ print(name |> (lambda s: s.upper()), describe(Circle(2)))
 |---|---|
 | `src/pyl.h` | 统一内部头（NaN-Box Value、87 条指令、堆对象、GC façade、Fiber/VM API） |
 | `src/mm/` | 内存管理内核：`Heap` 唯一收集器（Immix 年轻代 + 非移动老年代 + 三色 + 增量 major）、`SlotVisitor`、分配器 |
-| `src/core/` | GC 引擎 façade（类型注册表/根枚举/uid 侧表/payload 池）、对象核心、字符串、`bigint`、decimal、编解码、序列化、异步 I/O、Fiber 事件/线程共享区、`.plz`/`.pil` 加载 |
+| `src/core/` | GC 引擎 façade（类型注册表/根枚举/uid 侧表/payload 块入口）、对象核心、字符串、`bigint`、decimal、编解码、序列化、异步 I/O、Fiber 事件/线程共享区、`.plz`/`.pil` 加载 |
 | `src/vm/` | 调度循环（computed-goto / switch）、调用栈、Fiber/协程上下文、异常表 |
 | `src/compiler/` | Lexer / Parser / CodeGen / `.plc` 序列化（v18/v19） |
 | `src/runtime/` | 内置函数、类型方法表、bootstrap 装载、原生标准库模块（`fiber`/`_thread_shared`/`_fiber_executor` 等）、`import` |

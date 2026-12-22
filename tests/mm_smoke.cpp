@@ -520,6 +520,75 @@ int main() {
     std::printf("old size bound ok\n");
   }
 
+  // 15b) OldSpace 原始块页：与对象页共用分箱/arena/页表；不进 GC 账、不被遍历与保守扫描命中；
+  //      页空后可转作对象页（不开新 arena）。
+  {
+    Allocator alloc = default_allocator();
+    OldSpace os;
+    os.init(&alloc);
+    enum { N = 600 };
+    static void* blk[N];
+    for (int i = 0; i < N; i++) {
+      blk[i] = os.alloc_block(64);
+      assert(blk[i] != nullptr);
+    }
+    assert(os.raw_count() == N && os.raw_bytes() == N * 64);
+    assert(os.object_count() == 0 && os.bytes() == 0);  // 原始块不进 GC 账
+    // 可用大小按尺寸类取整；零与超限不接管
+    assert(OldSpace::usable_bytes(64) == 64 && OldSpace::usable_bytes(65) == 80);
+    assert(OldSpace::usable_bytes(0) == 0 && OldSpace::usable_bytes(513) == 0);
+    assert(os.alloc_block(513) == nullptr);
+    assert(os.raw_count() == N);
+    // 地址查得到页，但不是对象：遍历与保守扫描都不命中
+    assert(os.owns_block(blk[0]) && !os.object_start_for(blk[0]) && !os.contains(blk[0]));
+    int seen = 0;
+    os.for_each([&](GCObject*) { seen++; });
+    assert(seen == 0);
+    // 对象与原始块共用同一页表
+    GCObject* obj = os.allocate(1, 64);
+    assert(obj != nullptr && hb_is_old(obj));
+    assert(os.object_start_for(obj) == obj);
+    assert(os.object_count() == 1);
+    // 交错释放（跨页）：计数与归属正确；非原始块（对象头地址）不得被当成块释放
+    for (int i = 0; i < N; i += 2) assert(os.free_block(blk[i], 64));
+    assert(os.raw_count() == N / 2);
+    for (int i = 1; i < N; i += 2) assert(os.free_block(blk[i], 64));
+    assert(os.raw_count() == 0 && os.raw_page_count() == 0);
+    assert(!os.free_block(blk[0], 64));  // 已整页空出：不再是原始块
+    assert(!os.free_block(obj, 64));     // 对象页上的地址：交给调用方，不动
+    assert(os.object_count() == 1);
+    // 释放出的页可转作对象页（复用空页，不开新 arena）
+    const size_t arenas = os.arena_count();
+    for (int i = 0; i < 2000; i++) assert(os.allocate(1, 48) != nullptr);
+    assert(os.object_count() == 2001);
+    assert(os.arena_count() == arenas);
+    // 再放一块原始块：与对象页同 arena 共存
+    void* keep = os.alloc_block(64);
+    assert(keep != nullptr && os.raw_count() == 1 && os.raw_page_count() == 1);
+    assert(os.free_block(keep, 64) && os.raw_count() == 0 && os.raw_page_count() == 0);
+    HeapConfig cfg;
+    cfg.conservative_stack = false;
+    Heap heap(default_allocator(), cfg);
+    // 峰谷：跨 arena 的原始块全释放后页只是空出来；清扫收尾回收整 arena 空闲者（至少留 1 个）
+    enum { M = 16384 };
+    static void* many[M];
+    bool all = true;
+    for (int i = 0; i < M; i++) {
+      many[i] = os.alloc_block(64);
+      all = all && many[i] != nullptr;
+    }
+    assert(all && os.raw_count() == M && os.arena_count() > 1);
+    for (int i = 0; i < M; i++) assert(os.free_block(many[i], 64));
+    assert(os.raw_page_count() == 0 && os.arena_count() > 1);
+    os.begin_sweep();
+    while (os.sweep_step(heap, size_t(-1))) {
+    }
+    os.finish_sweep();
+    assert(os.arena_count() == 1);
+    os.destroy(heap);
+    std::printf("old raw blocks ok\n");
+  }
+
   // 16) ext_guard 是 noexcept：make_exception 自身 OOM 抛异常时不得 terminate。
   {
     HeapConfig cfg;
