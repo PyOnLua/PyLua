@@ -620,6 +620,15 @@ bool OldSpace::owns_block(const void *p) const noexcept {
     return pg && pg->is_raw;
 }
 
+bool OldSpace::free_block_any(void *p) noexcept {
+    if (!p)
+        return false;
+    OldPage *pg = map_find_for_addr(p);
+    if (!pg || !pg->is_raw)
+        return false;
+    return free_block(p, pg->obj_size); // obj_size 即类的槽位字节数，class_for_size(obj_size) 回到同类
+}
+
 uint32_t OldSpace::raw_page_count() const noexcept {
     uint32_t n = 0;
     for (const OldPage *pg : pages_)

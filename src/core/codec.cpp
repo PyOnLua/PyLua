@@ -493,12 +493,12 @@ static bool cp_no_default_char(uint32_t cp) {
            (cp >= 57002 && cp <= 57011);
 }
 
-// [src, src + n) 整段编码 → malloc 缓冲。返回 0 成功 / -1 转换失败 / -2 内存不足
-static int win_encode_run(uint32_t cp, const wchar_t *src, int n, char **out, int *out_len) {
+// [src, src + n) 整段编码 → 块分配器缓冲。返回 0 成功 / -1 转换失败 / -2 内存不足
+static int win_encode_run(VM &vm, uint32_t cp, const wchar_t *src, int n, char **out, int *out_len) {
     *out = nullptr;
     *out_len = 0;
     if (n <= 0) {
-        *out = (char *)malloc(1);
+        *out = (char *)gc_block_alloc(vm, 1);
         if (!*out)
             return -2;
         (*out)[0] = 0;
@@ -507,12 +507,12 @@ static int win_encode_run(uint32_t cp, const wchar_t *src, int n, char **out, in
     int need = WideCharToMultiByte((UINT)cp, 0, src, n, nullptr, 0, nullptr, nullptr);
     if (need <= 0)
         return -1;
-    char *buf = (char *)malloc((size_t)need + 1);
+    char *buf = (char *)gc_block_alloc(vm, (size_t)need + 1);
     if (!buf)
         return -2;
     int got = WideCharToMultiByte((UINT)cp, 0, src, n, buf, need, nullptr, nullptr);
     if (got != need) {
-        free(buf);
+        gc_block_free(vm, buf, 0);
         return -1;
     }
     buf[got] = 0;
@@ -523,29 +523,29 @@ static int win_encode_run(uint32_t cp, const wchar_t *src, int n, char **out, in
 
 // 回译比对：[b, b + n) 解回 UTF-16 后与 [src, src + wn) 逐单元相同 ⇔ 无替换地可映射。解码不带
 // MB_ERR_INVALID_CHARS——ISO-2022 族不支持该标志（连合法序列都解不回）
-static bool win_roundtrip_eq(uint32_t cp, const char *b, int n, const wchar_t *src, int wn) {
+static bool win_roundtrip_eq(VM &vm, uint32_t cp, const char *b, int n, const wchar_t *src, int wn) {
     int bn = MultiByteToWideChar((UINT)cp, 0, b, n, nullptr, 0);
     if (bn != wn)
         return false;
     wchar_t stackbuf[64];
     wchar_t *back = bn <= (int)(sizeof(stackbuf) / sizeof(stackbuf[0]))
                         ? stackbuf
-                        : (wchar_t *)malloc(sizeof(wchar_t) * (size_t)bn);
+                        : (wchar_t *)gc_block_alloc(vm, sizeof(wchar_t) * (size_t)bn);
     if (!back)
         return false; // 内存不足按"不可映射"处理（调用方转逐码点定位，最坏多报一次错）
     int got = MultiByteToWideChar((UINT)cp, 0, b, n, back, bn);
     bool same = got == wn && memcmp(back, src, sizeof(wchar_t) * (size_t)wn) == 0;
     if (back != stackbuf)
-        free(back);
+        gc_block_free(vm, back, 0);
     return same;
 }
 
-// [b, b + n) 整段解码 → malloc 的 UTF-16 缓冲。返回 0 成功 / -1 解码失败 / -2 内存不足
-static int win_decode_run(uint32_t cp, const char *b, int n, wchar_t **out, int *out_n) {
+// [b, b + n) 整段解码 → 块分配器的 UTF-16 缓冲。返回 0 成功 / -1 解码失败 / -2 内存不足
+static int win_decode_run(VM &vm, uint32_t cp, const char *b, int n, wchar_t **out, int *out_n) {
     *out = nullptr;
     *out_n = 0;
     if (n <= 0) {
-        *out = (wchar_t *)malloc(sizeof(wchar_t));
+        *out = (wchar_t *)gc_block_alloc(vm, sizeof(wchar_t));
         if (!*out)
             return -2;
         return 0;
@@ -553,12 +553,12 @@ static int win_decode_run(uint32_t cp, const char *b, int n, wchar_t **out, int 
     int need = MultiByteToWideChar((UINT)cp, 0, b, n, nullptr, 0);
     if (need < 0)
         return -1; // need == 0 = 只含状态切换、不产出字符（合法的空输出）
-    wchar_t *buf = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)(need ? need : 1));
+    wchar_t *buf = (wchar_t *)gc_block_alloc(vm, sizeof(wchar_t) * (size_t)(need ? need : 1));
     if (!buf)
         return -2;
     int got = need ? MultiByteToWideChar((UINT)cp, 0, b, n, buf, need) : 0;
     if (got != need) {
-        free(buf);
+        gc_block_free(vm, buf, 0);
         return -1;
     }
     *out = buf;
@@ -573,7 +573,7 @@ static const char kIsoClose[3] = {0x1b, '(', 'B'}; // G0 ← ASCII
 // 片段 [c, c + cn) 解码后回译。有效 ⇔ ① 回译 == 片段；②（日文族）回译 == 片段 + 闭合转义（段未闭合——Windows
 // 解得对，只是回译会补上闭合）；③（韩 / 中族，片段带前缀时）回译 == 去掉前缀的正文（前缀只是字符集指示、正文是
 // ASCII）。且文本不含控制字符。返回 1 / 0 / -2（内存不足）
-static int win_stateful_try(uint32_t cp, bool jp, const char *c, uint32_t cn, uint32_t prefix_n, wchar_t **out,
+static int win_stateful_try(VM &vm, uint32_t cp, bool jp, const char *c, uint32_t cn, uint32_t prefix_n, wchar_t **out,
                             int *out_n) {
     *out = nullptr;
     *out_n = 0;
@@ -581,17 +581,17 @@ static int win_stateful_try(uint32_t cp, bool jp, const char *c, uint32_t cn, ui
         return 0;
     if (cn > (uint32_t)INT_MAX - 3u)
         return -2; // (int)cn + 3 不得有符号溢出
-    char *buf = (char *)malloc((size_t)cn + 4);
+    char *buf = (char *)gc_block_alloc(vm, (size_t)cn + 4);
     if (!buf)
         return -2;
     memcpy(buf, c, cn);
     memcpy(buf + cn, kIsoClose, 3);
     wchar_t *w = nullptr;
     int wn = 0;
-    int rc = win_decode_run(cp, buf, (int)cn + 3, &w, &wn);
+    int rc = win_decode_run(vm, cp, buf, (int)cn + 3, &w, &wn);
     if (rc != 0) {
-        free(buf);
-        free(w);
+        gc_block_free(vm, buf, 0);
+        gc_block_free(vm, w, 0);
         return rc == -2 ? -2 : 0;
     }
     bool clean = true; // 空输出合法：纯状态切换的片段（流首的字符集指示）本就不产出字符
@@ -602,7 +602,7 @@ static int win_stateful_try(uint32_t cp, bool jp, const char *c, uint32_t cn, ui
     }
     char *back = nullptr;
     int back_n = 0;
-    int erc = clean ? win_encode_run(cp, w, wn, &back, &back_n) : -1;
+    int erc = clean ? win_encode_run(vm, cp, w, wn, &back, &back_n) : -1;
     int res = erc == -2 ? -2 : 0;
     if (erc == 0) {
         if (back_n == (int)cn && memcmp(back, c, cn) == 0)
@@ -615,10 +615,10 @@ static int win_stateful_try(uint32_t cp, bool jp, const char *c, uint32_t cn, ui
         else if (wn == 0 && back_n == 0)
             res = 1; // 只含状态切换（坏字节会被换成默认字符，走不到这里）
     }
-    free(buf);
-    free(back);
+    gc_block_free(vm, buf, 0);
+    gc_block_free(vm, back, 0);
     if (res != 1) {
-        free(w);
+        gc_block_free(vm, w, 0);
         w = nullptr; // R12：规范 §8 释放后置空
         return res;
     }
@@ -628,8 +628,12 @@ static int win_stateful_try(uint32_t cp, bool jp, const char *c, uint32_t cn, ui
 }
 
 struct RawPtrOwner {
+    VM *vm;
     void *p;
-    ~RawPtrOwner() { free(p); }
+    ~RawPtrOwner() {
+        if (p)
+            gc_block_free(*vm, p, 0);
+    }
 };
 
 static Bytes *win_encode(VM &vm, Str *s, uint32_t cp, Str *encName, ErrMode em) {
@@ -637,15 +641,15 @@ static Bytes *win_encode(VM &vm, Str *s, uint32_t cp, Str *encName, ErrMode em) 
     if (s->len > (uint32_t)INT_MAX)
         pyl_error(vm, EXC_OVERFLOW, "string too large for code page conversion");
     size_t cap = s->len ? s->len : 1;
-    wchar_t *w = (wchar_t *)malloc(sizeof(wchar_t) * cap);
-    uint32_t *u8s = (uint32_t *)malloc(sizeof(uint32_t) * cap); // 各单元所属码点的起始字节（异常 position 用）
+    wchar_t *w = (wchar_t *)gc_block_alloc(vm, sizeof(wchar_t) * cap);
+    uint32_t *u8s = (uint32_t *)gc_block_alloc(vm, sizeof(uint32_t) * cap); // 各单元所属码点的起始字节（异常 position 用）
     if (!w || !u8s) {
-        free(w);
-        free(u8s);
+        gc_block_free(vm, w, 0);
+        gc_block_free(vm, u8s, 0);
         pyl_error(vm, EXC_MEMORY, "out of memory (win path transcode)");
     }
-    RawPtrOwner ow{w};
-    RawPtrOwner ou8{u8s};
+    RawPtrOwner ow{&vm, w};
+    RawPtrOwner ou8{&vm, u8s};
     int wn = 0;
     for (uint32_t p = 0; p < s->len;) {
         uint32_t adv = 0;
@@ -672,9 +676,9 @@ static Bytes *win_encode(VM &vm, Str *s, uint32_t cp, Str *encName, ErrMode em) 
     auto mappable_at = [&](int i) { // 码点 i 在该代码页下能否无替换地编码（编码后回译一致）。
         char *one = nullptr;        // 探测缓冲很小，内存不足时按"不可映射"处理，段转换处再报内存不足
         int one_n = 0;
-        bool ok = win_encode_run(cp, w + i, unit_len(i), &one, &one_n) == 0 &&
-                  win_roundtrip_eq(cp, one, one_n, w + i, unit_len(i));
-        free(one);
+        bool ok = win_encode_run(vm, cp, w + i, unit_len(i), &one, &one_n) == 0 &&
+                  win_roundtrip_eq(vm, cp, one, one_n, w + i, unit_len(i));
+        gc_block_free(vm, one, 0);
         return ok;
     };
     auto put_cp_ref = [&](int i) { // 不可映射码点 → "&#NNN;"（代理对先合并）
@@ -687,9 +691,9 @@ static Bytes *win_encode(VM &vm, Str *s, uint32_t cp, Str *encName, ErrMode em) 
     char *whole = nullptr; // 整段转换的结果
     wchar_t *w2 = nullptr; // ignore：紧凑后的可映射码点
     char *run = nullptr;   // 段转换的结果
-    RawPtrOwner owhole{nullptr};
-    RawPtrOwner ow2{nullptr};
-    RawPtrOwner orun{nullptr};
+    RawPtrOwner owhole{&vm, nullptr};
+    RawPtrOwner ow2{&vm, nullptr};
+    RawPtrOwner orun{&vm, nullptr};
     auto fail_enc = [&](int i) { // 严格模式的异常（位置 = 该码点的起始字节；先取出再释放）
         uint32_t at = u8s[i];
         owhole.p = nullptr;
@@ -697,11 +701,11 @@ static Bytes *win_encode(VM &vm, Str *s, uint32_t cp, Str *encName, ErrMode em) 
         orun.p = nullptr;
         ow.p = nullptr;
         ou8.p = nullptr;
-        free(whole);
-        free(w2);
-        free(run);
-        free(w);
-        free(u8s);
+        gc_block_free(vm, whole, 0);
+        gc_block_free(vm, w2, 0);
+        gc_block_free(vm, run, 0);
+        gc_block_free(vm, w, 0);
+        gc_block_free(vm, u8s, 0);
         sb.free_buf(vm);
         codec_err(vm, EXC_UNICODE_ENC, encName, "encode character", at);
     };
@@ -711,21 +715,21 @@ static Bytes *win_encode(VM &vm, Str *s, uint32_t cp, Str *encName, ErrMode em) 
         orun.p = nullptr;
         ow.p = nullptr;
         ou8.p = nullptr;
-        free(whole);
-        free(w2);
-        free(run);
-        free(w);
-        free(u8s);
+        gc_block_free(vm, whole, 0);
+        gc_block_free(vm, w2, 0);
+        gc_block_free(vm, run, 0);
+        gc_block_free(vm, w, 0);
+        gc_block_free(vm, u8s, 0);
         sb.free_buf(vm);
         pyl_error(vm, EXC_MEMORY, "out of memory (win path transcode)");
     };
     if (cp_no_default_char(cp)) {
         int whole_n = 0;
-        int rc = win_encode_run(cp, w, wn, &whole, &whole_n);
+        int rc = win_encode_run(vm, cp, w, wn, &whole, &whole_n);
         owhole.p = whole;
         if (rc == -2)
             fail_oom();
-        if (rc == 0 && win_roundtrip_eq(cp, whole, whole_n, w, wn)) {
+        if (rc == 0 && win_roundtrip_eq(vm, cp, whole, whole_n, w, wn)) {
             sb.put(vm, whole, (uint32_t)whole_n); // 最常见：整串都可映射——输出即一次整段转换的结果
         } else {
             // 整段回译不一致：含不可映射的字符，逐码点判定
@@ -745,7 +749,7 @@ static Bytes *win_encode(VM &vm, Str *s, uint32_t cp, Str *encName, ErrMode em) 
                 for (int i = 0; i < wn; i += unit_len(i))
                     if (mappable_at(i))
                         n2 += unit_len(i);
-                w2 = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)(n2 ? n2 : 1));
+                w2 = (wchar_t *)gc_block_alloc(vm, sizeof(wchar_t) * (size_t)(n2 ? n2 : 1));
                 ow2.p = w2;
                 if (!w2)
                     fail_oom();
@@ -757,17 +761,17 @@ static Bytes *win_encode(VM &vm, Str *s, uint32_t cp, Str *encName, ErrMode em) 
                     }
                 }
                 int run_n = 0;
-                int rrc = win_encode_run(cp, w2, k, &run, &run_n);
+                int rrc = win_encode_run(vm, cp, w2, k, &run, &run_n);
                 orun.p = run;
                 if (rrc == -2)
                     fail_oom();
                 if (run)
                     sb.put(vm, run, (uint32_t)run_n);
                 orun.p = nullptr;
-                free(run);
+                gc_block_free(vm, run, 0);
                 run = nullptr; // R12：规范 §8 释放后置空
                 ow2.p = nullptr;
-                free(w2);
+                gc_block_free(vm, w2, 0);
                 w2 = nullptr; // R12：规范 §8 释放后置空
             } else {
                 // replace：'?' 两侧各自成段；可映射的连续段整段转换（保住转义序列的紧凑形态）
@@ -785,21 +789,21 @@ static Bytes *win_encode(VM &vm, Str *s, uint32_t cp, Str *encName, ErrMode em) 
                     while (j < wn && mappable_at(j))
                         j += unit_len(j);
                     int run_n = 0;
-                    int rrc = win_encode_run(cp, w + i, j - i, &run, &run_n);
+                    int rrc = win_encode_run(vm, cp, w + i, j - i, &run, &run_n);
                     orun.p = run;
                     if (rrc == -2)
                         fail_oom();
                     if (run)
                         sb.put(vm, run, (uint32_t)run_n);
                     orun.p = nullptr;
-                    free(run);
+                    gc_block_free(vm, run, 0);
                     run = nullptr; // R12：规范 §8 释放后置空
                     i = j;
                 }
             }
         }
         owhole.p = nullptr;
-        free(whole);
+        gc_block_free(vm, whole, 0);
         whole = nullptr; // R12：规范 §8 释放后置空
     } else {
         // 其余代码页：lpUsedDefaultChar 可用，逐码点转换即可判定可映射
@@ -831,10 +835,10 @@ static Bytes *win_encode(VM &vm, Str *s, uint32_t cp, Str *encName, ErrMode em) 
         }
     }
     ow.p = nullptr;
-    free(w);
+    gc_block_free(vm, w, 0);
     w = nullptr; // R12：规范 §8 释放后置空
     ou8.p = nullptr;
-    free(u8s);
+    gc_block_free(vm, u8s, 0);
     u8s = nullptr; // R12：规范 §8 释放后置空
     Bytes *r = pyl_new_bytes(vm, sb.p, sb.len);
     sb.free_buf(vm);
@@ -874,23 +878,23 @@ static Str *win_stateful_decode(VM &vm, const uint8_t *p, uint32_t n, uint32_t c
         size_t cn = (size_t)carry_n + len;
         if (cn > 0xFFFFFFFFu)
             oom(); // uint32 加法回绕会 malloc 偏小后 memcpy 溢出（审计-11 M9）
-        char *piece = (char *)malloc(cn + 4);
+        char *piece = (char *)gc_block_alloc(vm, cn + 4);
         if (!piece)
             oom();
         memcpy(piece, carry, carry_n);
         memcpy(piece + carry_n, p + from, len);
         wchar_t *w = nullptr;
         int wn = 0;
-        int rc = win_stateful_try(cp, jp, piece, (uint32_t)cn, carry_n, &w, &wn);
-        free(piece);
+        int rc = win_stateful_try(vm, cp, jp, piece, (uint32_t)cn, carry_n, &w, &wn);
+        gc_block_free(vm, piece, 0);
         piece = nullptr; // R12：规范 §8 释放后置空
         if (rc == -2) {
-            free(w);
+            gc_block_free(vm, w, 0);
             w = nullptr; // R12：规范 §8 释放后置空
             oom();
         }
         if (rc == 1 && emit) {
-            RawPtrOwner ow{w};
+            RawPtrOwner ow{&vm, w};
             for (int k = 0; k < wn; k++) {
                 uint32_t cpv = (uint32_t)w[k];
                 if (w[k] >= 0xD800 && w[k] <= 0xDBFF && k + 1 < wn && w[k + 1] >= 0xDC00 && w[k + 1] <= 0xDFFF) {
@@ -901,7 +905,7 @@ static Str *win_stateful_decode(VM &vm, const uint8_t *p, uint32_t n, uint32_t c
             }
             ow.p = nullptr;
         }
-        free(w);
+        gc_block_free(vm, w, 0);
         return rc;
     };
     // 扫一段已确认有效的字节，更新续解状态。转义序列 3 或 4 字节（ESC 后接 "$" 与 " * +" 之一为 4）

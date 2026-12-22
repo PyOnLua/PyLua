@@ -898,7 +898,7 @@ void *gc_block_alloc(VM &vm, size_t size) {
 void gc_block_free(VM &vm, void *p, size_t size) {
     if (!p)
         return;
-    if (vm.gc.heap && vm.gc.heap->free_block(p, size))
+    if (vm.gc.heap && (size ? vm.gc.heap->free_block(p, size) : vm.gc.heap->free_block_any(p)))
         return;
     vm.alloc_fn(vm.alloc_ud, p, size, 0);
 }
@@ -980,16 +980,13 @@ static void gc_free_proto(VM &vm, GCObject *o) {
         gc_pf_free(vm, p->localvars, o);
     }
     gc_pf_free(vm, p->cols, o);
-    gc_pf_free(vm, p->ics, o);
-    gc_pf_free(vm, p->ic_map, o);
-    gc_pf_free(vm, p->quick_state, o);
-    if (p->mon_data) {
-        ProtoMon *pm = (ProtoMon *)p->mon_data;
-        if (pm->dis)
-            vm.alloc_fn(vm.alloc_ud, pm->dis, 0, 0); // DISABLE 位图（懒分配的独立块）
-        vm.alloc_fn(vm.alloc_ud, p->mon_data, 0, 0);
-        p->mon_data = nullptr;
-    }
+    if (p->ics)
+        gc_block_free(vm, p->ics, (size_t)p->ic_n * sizeof(ICSlot));
+    if (p->ic_map)
+        gc_block_free(vm, p->ic_map, (size_t)p->ncode * sizeof(uint16_t));
+    if (p->quick_state)
+        gc_block_free(vm, p->quick_state, (size_t)p->quick_cap);
+    mon_proto_free(vm, p);
 }
 // 监控状态回收：清 vm.mon（vm_destroy 路径；子缓存 Dict 由通用回收负责）
 static void gc_free_monitor(VM &vm, GCObject *o) {
@@ -1030,8 +1027,9 @@ static void gc_free_coroutine(VM &vm, GCObject *o) {
     if (co->vs.os_reserved)
         stack_release(vm, co->vs.slots, co->vs.size, 1);
     else
-        gc_pf_free(vm, co->vs.slots, o);
-    gc_pf_free(vm, co->roots, o);
+        gc_block_free(vm, co->vs.slots, (size_t)co->vs.size * sizeof(Value));
+    if (co->roots)
+        gc_block_free(vm, co->roots, (size_t)co->roots_cap * sizeof(Value));
     frame_stack_free_pages(vm, co->fs);
 }
 static void gc_free_instance(VM &vm, GCObject *o) {
@@ -2155,6 +2153,9 @@ void gc_free_all(VM &vm) {
     // 监控状态若先于 old 协程释放（destroy_all 先 young 后 old），gc_free_coroutine 的
     // mon_frame_pop_dead 会解引用已释放 frame_cache；先摘掉 vm.mon（帧/缓存随堆销毁）。
     vm.mon = nullptr;
+    // 字符串码点侧表的 offs 表项由 destroy_all 的 gc_note_dead 逐串归还（原始块页此时还在）；
+    // 先于 destroy_all 清表：表本体（≥2 KiB）走 alloc_fn，destroy_all 之后再清会落入已销毁的堆。
+    pyl_str_pos_clear(vm);
     // 先断开所有 MemView 的 owner：销毁顺序不保证 owner 晚于视图，free_payload 解引用
     // 已释放 owner 会 UAF（旧 gc_free_all 的 pass0 同型）。
     if (vm.gc.heap) {
@@ -2166,7 +2167,6 @@ void gc_free_all(VM &vm) {
         vm.gc.heap->destroy_all();
     }
     gc_uid_clear(vm);
-    pyl_str_pos_clear(vm);
     // payload 原始块页随 Heap 销毁（mm::OldSpace::destroy），无独立池可清。
 }
 
@@ -2245,7 +2245,7 @@ bool pyl_gc_set_young(VM &vm, size_t bytes) {
     if (bytes == 0) {
         // 0 = 交回内核默认（Immix 初始 8 Block）。
         if (g.heap)
-            g.heap->set_max_blocks(4096);
+            g.heap->set_max_blocks(16384);
     } else {
         // Immix 容量不能在线回收已分配 Block：这里只能限制后续增长上限；
         // 统计以 requested（young_target）作为生效预算暴露。
@@ -2253,8 +2253,8 @@ bool pyl_gc_set_young(VM &vm, size_t bytes) {
             uint32_t blocks = (uint32_t)(bytes / 32768u);
             if (blocks == 0)
                 blocks = 1;
-            if (blocks > 4096u)
-                blocks = 4096u;
+            if (blocks > 16384u)
+                blocks = 16384u;
             g.heap->set_max_blocks(blocks);
         }
     }

@@ -1403,14 +1403,15 @@ static uint32_t slice_count(int64_t lo, int64_t hi, int64_t st) {
     return (uint32_t)(((uint64_t)(lo - hi) - 1) / ast + 1);
 }
 
-// slice_container 的 UTF-8 偏移表属主：栈上 RAII 析构确定性释放（经 vm.alloc_fn，兼容自定义分配器）
+// slice_container 的 UTF-8 偏移表属主：栈上 RAII 析构确定性释放（块分配器，兼容自定义分配器）
 struct bslab_release_guard {
     VM &vm;
     char *p;
-    bslab_release_guard(VM &v, char *q) : vm(v), p(q) {}
+    size_t bytes;
+    bslab_release_guard(VM &v, char *q, size_t b) : vm(v), p(q), bytes(b) {}
     ~bslab_release_guard() {
         if (p)
-            vm.alloc_fn(vm.alloc_ud, p, 0, 0);
+            gc_block_free(vm, p, bytes);
     }
     void release() { p = nullptr; }
     bslab_release_guard(const bslab_release_guard &) = delete;
@@ -1561,9 +1562,9 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
             return v_ptrv(pyl_str_new(vm, "", 0, false));
         uint32_t cnt = cplen ? cplen : 1;
         size_t blk_bytes = (size_t)cnt * (sizeof(const char *) + sizeof(uint32_t));
-        char *blk = (char *)pyl_realloc_checked(vm, nullptr, 0, blk_bytes);
-        // 下方建结果串可 OOM：偏移表由 RAII 属主确定性释放（经 vm.alloc_fn，兼容自定义分配器）
-        bslab_release_guard bguard(vm, blk);
+        char *blk = (char *)gc_block_alloc_checked(vm, blk_bytes);
+        // 下方建结果串可 OOM：偏移表由 RAII 属主确定性释放（块分配器，兼容自定义分配器）
+        bslab_release_guard bguard(vm, blk, blk_bytes);
         const char **offs = (const char **)blk;
         uint32_t *advs = (uint32_t *)(blk + (size_t)cnt * sizeof(const char *));
         const char *p = s->data, *e = s->data + s->len;
@@ -1593,7 +1594,7 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
             w += advs[i];
             ncp++;
         }
-        vm.alloc_fn(vm.alloc_ud, blk, blk_bytes, 0);
+        gc_block_free(vm, blk, blk_bytes);
         blk = nullptr;
         bguard.release(); // 已手工释放，析构不再二次释放
         // 顺手填值：结果的码点数 = 实际拷入的码点个数
@@ -1696,7 +1697,7 @@ static void list_del_slice(VM &vm, List *l, Slice *sl) {
         return;
     }
     // 步长删除：标记后压缩
-    bool *drop = (bool *)pyl_realloc_checked(vm, nullptr, 0, n ? n : 1);
+    bool *drop = (bool *)gc_block_alloc_checked(vm, n ? n : 1);
     memset(drop, 0, n ? n : 1);
     uint32_t scnt = slice_count(lo, hi, st);
     for (uint32_t k = 0; k < scnt; k++) {
@@ -1711,7 +1712,7 @@ static void list_del_slice(VM &vm, List *l, Slice *sl) {
     }
     l->size = w;
     gc_barrier_holder(vm, (GCObject *)l); // 步长删除压缩移位：全块标脏
-    vm.alloc_fn(vm.alloc_ud, drop, n ? n : 1, 0);
+    gc_block_free(vm, drop, n ? n : 1);
 }
 
 // ---------------- bytearray 切片赋值/删除 ----
@@ -1803,7 +1804,7 @@ static void bytearray_del_slice(VM &vm, Value selfv, Slice *sl) {
     }
     if (hit0)
         bytearray_check_resize(vm, B());
-    bool *drop = (bool *)pyl_realloc_checked(vm, nullptr, 0, n ? n : 1);
+    bool *drop = (bool *)gc_block_alloc_checked(vm, n ? n : 1);
     memset(drop, 0, n ? n : 1);
     uint32_t scnt = slice_count(lo, hi, st);
     for (uint32_t k = 0; k < scnt; k++) {
@@ -1816,7 +1817,7 @@ static void bytearray_del_slice(VM &vm, Value selfv, Slice *sl) {
         if (!drop[i])
             B()->data[w++] = B()->data[i];
     B()->size = w;
-    vm.alloc_fn(vm.alloc_ud, drop, n ? n : 1, 0);
+    gc_block_free(vm, drop, n ? n : 1);
 }
 
 // ---------------- 下标协议 ----

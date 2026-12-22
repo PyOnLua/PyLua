@@ -765,8 +765,24 @@ void vm_destroy(VM *vm) {
     mon_destroy(*vm); // 监控状态：先摘 vm.mon（对象本身随 gc_free_all 回收）
     vm->shutdown_state = VMS_DRAINING;
     pyl_blocking_destroy(*vm);
-    // traceback 缓冲先于堆销毁释放：小块落在 OldSpace 的原始块页里，堆没了就不能再按地址归还
+    // 块分配器（OldSpace 原始块页）上的 VM 自有缓冲先于堆销毁释放：小块落在原始块页里，
+    // 堆销毁（gc_free_all 内的 destroy_all）之后就不能再按地址归还。free_buf/gc_block_free 幂等。
     vm->tb.free_buf(*vm);
+    if (vm->tb_frames) {
+        gc_block_free(*vm, vm->tb_frames, (size_t)vm->tb_frames_cap * sizeof(TbFrame));
+        vm->tb_frames = nullptr;
+        vm->tb_frames_n = vm->tb_frames_cap = 0;
+    }
+    if (vm->main_co.roots) {
+        gc_block_free(*vm, vm->main_co.roots, (size_t)vm->main_co.roots_cap * sizeof(Value));
+        vm->main_co.roots = nullptr;
+        vm->main_co.roots_n = vm->main_co.roots_cap = 0;
+    }
+    if (vm->diag_cache_buf) {
+        gc_block_free(*vm, vm->diag_cache_buf, 0);
+        vm->diag_cache_buf = nullptr;
+        vm->diag_cache_len = 0;
+    }
     // 释放所有 GC 对象（含子结构）；Heap 的 destroy_all 在 gc_free_all 内完成。
     gc_free_all(*vm);
     gc_heap_destroy(*vm);
@@ -781,9 +797,6 @@ void vm_destroy(VM *vm) {
     pyl_plugin_types_destroy(*vm);
     abi_handles_destroy(*vm); // 插件 free 钩子已跑完；此处只归还句柄表内存
     stack_release(*vm, vm->main_co.vs.slots, vm->main_co.vs.size, vm->main_co.vs.os_reserved);
-    if (vm->main_co.roots)
-        vm->alloc_fn(vm->alloc_ud, vm->main_co.roots, vm->main_co.roots_cap * sizeof(Value), 0);
-    vm->main_co.roots = nullptr;
     vm->alloc_fn(vm->alloc_ud, vm->strtab, 0, 0);
     vm->strtab = nullptr;
     vm->alloc_fn(vm->alloc_ud, vm->gc.co_roots, 0, 0);
@@ -794,13 +807,8 @@ void vm_destroy(VM *vm) {
         vm->gc.memviews_n = 0;
         vm->gc.memviews_cap = 0;
     }
-    free(vm->diag_cache_buf); // 诊断回显缓存（malloc 缓冲）
     frame_stack_free_pages(*vm, vm->main_co.fs);
     vm->tb.free_buf(*vm); // 兜底：堆销毁之后若又被写入，这块只能来自 alloc_fn
-    if (vm->tb_frames) {
-        vm->alloc_fn(vm->alloc_ud, vm->tb_frames, (size_t)vm->tb_frames_cap * sizeof(TbFrame), 0);
-        vm->tb_frames = nullptr;
-    }
     vm->shutdown_state = VMS_STOPPED;
     free(vm);
 }

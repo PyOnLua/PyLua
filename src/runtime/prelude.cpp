@@ -87,14 +87,15 @@ static Proto *probe_stdlib_file(VM &vm, const char *stem, const char *chunk, con
     std::vector<std::string> roots;
     stdlib_roots(vm, roots);
     RawBufOwner bo;
+    bo.vm = &vm;
     const char *exts[2] = {".pyl", ".plc"};
     for (const char *ext : exts) { // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
         std::string ent = std::string(stem) + ext;
         for (auto &r : roots) { // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
             bool z = stdlib_is_plz(r);
             uint32_t len = 0;
-            char *buf =
-                z ? pyl_zip_read_entry(vm, r.c_str(), ent.c_str(), &len) : pyl_read_file((r + "/" + ent).c_str(), &len);
+            char *buf = z ? pyl_zip_read_entry(vm, r.c_str(), ent.c_str(), &len)
+                          : pyl_read_file(&vm, (r + "/" + ent).c_str(), &len);
             if (!buf)
                 continue;
             bo.p = buf;
@@ -102,7 +103,7 @@ static Proto *probe_stdlib_file(VM &vm, const char *stem, const char *chunk, con
             if (ext[2] == 'y') { // .pyl 源码
                 p = pyl_compile(vm, buf, len, chunk, modname);
                 if (!p) {
-                    free(buf);
+                    gc_block_free(vm, buf, 0);
                     bo.p = nullptr;
                     fprintf(stderr, "pylua: FATAL std module '%s' compilation failed (%s)\n", stem, ent.c_str());
                     abort();
@@ -114,7 +115,7 @@ static Proto *probe_stdlib_file(VM &vm, const char *stem, const char *chunk, con
                     gc_barrier(vm, (GCObject *)p, v_ptrv(p->module_name)); // 清扫期 Proto 为 OLD、名字可为幼年
                 }
             }
-            free(buf);
+            gc_block_free(vm, buf, 0);
             buf = nullptr;
             bo.p = nullptr;
             if (p) {

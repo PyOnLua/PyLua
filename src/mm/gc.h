@@ -58,7 +58,7 @@ enum class ExceptionKind : uint8_t {
 
 struct HeapConfig {
     uint32_t initial_blocks = 8;
-    uint32_t max_blocks = 4096;
+    uint32_t max_blocks = 16384;
     // BlockArena 区段大小（0 = kBlockArenaChunkBytesDefault；内部归一化到 32 KiB 整数倍）。
     size_t chunk_bytes = 0;
     size_t large_object_threshold = kLargeObjectThreshold;
@@ -208,6 +208,8 @@ class Heap {
     [[nodiscard]] void *try_alloc_block(size_t size) noexcept { return old_.alloc_block(size); }
     // 归还原始块；p 不是原始块（alloc_fn 块）时返回 false，调用方自行释放。
     [[nodiscard]] bool free_block(void *p, size_t size) noexcept { return old_.free_block(p, size); }
+    // 尺寸未知时按页槽位大小归还；非原始块返回 false。
+    [[nodiscard]] bool free_block_any(void *p) noexcept { return old_.free_block_any(p); }
     [[nodiscard]] bool owns_block(const void *p) const noexcept { return old_.owns_block(p); }
     // 请求 size 的块实际占用的槽位字节数（超出接管范围返回 0）。
     [[nodiscard]] static uint32_t block_usable_bytes(size_t size) noexcept {

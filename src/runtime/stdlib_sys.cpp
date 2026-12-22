@@ -188,7 +188,7 @@ static Value loc_getpreferredencoding(VM &vm, uint32_t args_base, int nargs, Han
 static bool init_venv_impl(VM &vm, const char *root) {
     std::string cfg_path = std::string(root) + "/pyvenv.cfg";
     uint32_t len = 0;
-    char *txt = pyl_read_file(cfg_path.c_str(), &len);
+    char *txt = pyl_read_file(&vm, cfg_path.c_str(), &len);
     if (!txt)
         return false; // 非 venv 目录——静默（启动探测的常态路径）
     std::string home;
@@ -218,7 +218,7 @@ static bool init_venv_impl(VM &vm, const char *root) {
             pos = nl + 1;
         }
     }
-    free(txt);
+    gc_block_free(vm, txt, 0);
     txt = nullptr; // R12：规范 §8 释放后置空
     namespace fs = std::filesystem;
     const char *TAILS[2] = {"Lib/site-packages", "lib/site-packages"};

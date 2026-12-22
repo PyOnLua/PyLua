@@ -631,7 +631,7 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
         if (v_is_ptr(a0) && v_ptr(a0)->tt == T_STR) {
             Str *s = (Str *)v_ptr(a0);
             double d;
-            if (str_to_double(s->data, s->len, &d))
+            if (str_to_double(vm, s->data, s->len, &d))
                 return v_dblv(d);
             pyl_error(vm, EXC_VALUE, "could not convert string to float: '%s'", s->data);
         }

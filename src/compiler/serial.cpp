@@ -1050,7 +1050,7 @@ Proto *pyl_deserialize(VM &vm, const char *path) {
         fclose(f);
         return nullptr;
     }
-    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    uint8_t *buf = (uint8_t *)gc_block_alloc(vm, (size_t)sz);
     if (!buf) {
         fclose(f);
         return nullptr;
@@ -1058,7 +1058,7 @@ Proto *pyl_deserialize(VM &vm, const char *path) {
     size_t rd = fread(buf, 1, (size_t)sz, f);
     fclose(f);
     if (rd != (size_t)sz) {
-        free(buf);
+        gc_block_free(vm, buf, (size_t)sz);
         return nullptr;
     }
     Coroutine *volatile entry_co = vm.co;
@@ -1069,17 +1069,17 @@ Proto *pyl_deserialize(VM &vm, const char *path) {
     uint32_t volatile addr_root_n0 = vm.addr_root_n;
     try {
         Proto *p = pyl_deserialize_buf(vm, buf, (size_t)sz, path);
-        free(buf);
+        gc_block_free(vm, buf, (size_t)sz);
         buf = nullptr; // R12：规范 §8 释放后置空
         return p;
     } catch (const PylThrown &) {
         pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0);
-        free(buf);
+        gc_block_free(vm, buf, (size_t)sz);
         buf = nullptr;
         throw;
     } catch (...) {
         pyl_land_recover(vm, entry_co, entry_ci, entry_top, entry_roots_n, pause_d0, addr_root_n0);
-        free(buf);
+        gc_block_free(vm, buf, (size_t)sz);
         buf = nullptr;
         throw;
     }

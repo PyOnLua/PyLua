@@ -13,18 +13,19 @@ namespace pyl {
 #include "yyjson.h" // third_party/yyjson（两文件直接检入；build.sh -Ithird_party/yyjson）
 #pragma pop_macro("free")
 
-// VM 统一分配器 ↔ yyjson 自定义分配器（json 内存进 VM 记账；宿主自定义分配器同样生效）
+// VM 统一块分配器 ↔ yyjson 自定义分配器（小块进 OldSpace 原始块页；宿主自定义分配器同样生效）。
+// yyjson 的 free 回调不带尺寸：gc_block_free 传 0 由页记录的槽位大小归还池块，非池块交 alloc_fn。
 static void *yy_alc_malloc(void *ctx, size_t size) {
     VM *vm = (VM *)ctx;
-    return vm->alloc_fn(vm->alloc_ud, nullptr, 0, size);
+    return gc_block_alloc(*vm, size);
 }
 static void yy_alc_free(void *ctx, void *ptr) {
     VM *vm = (VM *)ctx;
-    vm->alloc_fn(vm->alloc_ud, ptr, 0, 0);
+    gc_block_free(*vm, ptr, 0);
 }
 static void *yy_alc_realloc(void *ctx, void *ptr, size_t old, size_t size) {
     VM *vm = (VM *)ctx;
-    return vm->alloc_fn(vm->alloc_ud, ptr, old, size);
+    return gc_block_grow(*vm, ptr, old, size);
 }
 static yyjson_alc yy_alc_of(VM &vm) {
     yyjson_alc alc;
@@ -62,7 +63,7 @@ static Value json_from_yy(VM &vm, yyjson_val *node) {
             if (ok)
                 return bi_canonical(vm, b);
             double d; // 超界浮点（如 1e999）→ double（inf；CPython 同型）
-            if (str_to_double(r, (uint32_t)rl, &d))
+            if (str_to_double(vm, r, (uint32_t)rl, &d))
                 return v_dblv(d);
             pyl_error(vm, EXC_VALUE, "json: invalid number");
         }

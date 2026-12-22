@@ -209,7 +209,7 @@ static void z_gzip_decompress(VM &vm, const uint8_t *src, size_t n, std::string 
 static void z_raw_deflate_f(VM &vm, const uint8_t *d, uint32_t dn, mz_uint flags, std::string &out) {
     size_t cap = (size_t)dn + dn / 16 + 4096;
     for (int attempt = 0; attempt < 8; attempt++) {
-        uint8_t *buf = (uint8_t *)malloc(cap);
+        uint8_t *buf = (uint8_t *)gc_block_alloc(vm, cap);
         if (!buf)
             pyl_error(vm, EXC_VALUE, "zlib: out of memory");
         size_t got = tdefl_compress_mem_to_mem(buf, cap, d, dn, (int)flags);
@@ -217,14 +217,14 @@ static void z_raw_deflate_f(VM &vm, const uint8_t *d, uint32_t dn, mz_uint flags
             try {
                 out.assign((const char *)buf, got);
             } catch (...) {
-                free(buf); // std::bad_alloc 路径不得泄漏压缩缓冲（M19）
+                gc_block_free(vm, buf, cap); // std::bad_alloc 路径不得泄漏压缩缓冲（M19）
                 buf = nullptr;
                 throw;
             }
-            free(buf);
+            gc_block_free(vm, buf, cap);
             return;
         }
-        free(buf);
+        gc_block_free(vm, buf, cap);
         buf = nullptr;
         cap *= 2;
     }
@@ -253,19 +253,27 @@ static Value zn_compress(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
     std::string out;
     if (wbits == 15) {
         mz_ulong cap = mz_compressBound(dn);
-        uint8_t *buf = (uint8_t *)malloc(cap ? (size_t)cap : 1);
+        const size_t bcap = cap ? (size_t)cap : 1;
+        uint8_t *buf = (uint8_t *)gc_block_alloc(vm, bcap);
         if (!buf)
             pyl_error(vm, EXC_VALUE, "zlib: out of memory");
-        RawBufOwner rb; // pyl_new_bytes 可 OOM 长跳：缓冲须有属主
-        rb.p = (char *)buf;
+        struct BlkOwner { // pyl_new_bytes 可 OOM 长跳：缓冲须有属主（块分配器）
+            VM *vm = nullptr;
+            uint8_t *p = nullptr;
+            size_t cap = 0;
+            ~BlkOwner() {
+                if (p)
+                    gc_block_free(*vm, p, cap);
+            }
+        } rb{&vm, buf, bcap};
         mz_ulong ol = cap;
         int rc = mz_compress2(buf, &ol, d, dn, lvl);
         if (rc != MZ_OK)
-            zthrow(vm, "compress failed (rc=%d)", rc); // rb 负责 free
+            zthrow(vm, "compress failed (rc=%d)", rc); // rb 负责归还
         if ((uint32_t)ol != ol)
             zthrow(vm, "compressed output too large"); // mz_ulong 宽度随平台
         Value v = v_ptrv(pyl_new_bytes(vm, buf, (uint32_t)ol));
-        free(buf);
+        gc_block_free(vm, buf, bcap);
         buf = nullptr;
         rb.p = nullptr;
         return v;

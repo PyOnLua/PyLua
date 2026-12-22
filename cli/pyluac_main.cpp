@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
   }
   fclose(pf);
   uint32_t rd = 0;
-  char* buf = pyl_read_file(file, &rd);
+  char* buf = pyl_read_file(nullptr, file, &rd); // 尚无 VM：malloc 口径，调用方 free
   if (!buf) {
     fprintf(stderr, "pyluac: cannot read %s\n", file);
     return 2;

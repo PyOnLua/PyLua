@@ -272,8 +272,8 @@ void tb_pending_push(VM &vm, Proto *p, uint32_t fault, bool handler) {
         uint32_t nc = vm.tb_frames_cap ? vm.tb_frames_cap * 2u : 32u;
         if (nc > 4096u)
             return;
-        TbFrame *nf = (TbFrame *)vm.alloc_fn(vm.alloc_ud, vm.tb_frames, (size_t)vm.tb_frames_cap * sizeof(TbFrame),
-                                             (size_t)nc * sizeof(TbFrame));
+        TbFrame *nf = (TbFrame *)gc_block_grow(vm, vm.tb_frames, (size_t)vm.tb_frames_cap * sizeof(TbFrame),
+                                               (size_t)nc * sizeof(TbFrame));
         if (!nf)
             return; // 展开期不抛：仅截断回溯
         vm.tb_frames = nf;
@@ -318,11 +318,11 @@ void tb_format_frames(VM &vm, const TbFrame *frames, uint32_t n, StrBuf &out) {
             tb_echoed = true;
             if (!vm.diag_cache_buf || !vm.diag_cache_path || !str_eq(vm.diag_cache_path, p->source)) {
                 if (vm.diag_cache_buf) {
-                    free(vm.diag_cache_buf);
+                    gc_block_free(vm, vm.diag_cache_buf, 0);
                     vm.diag_cache_buf = nullptr;
                 }
                 vm.diag_cache_len = 0;
-                vm.diag_cache_buf = pyl_read_file(p->source->data, &vm.diag_cache_len);
+                vm.diag_cache_buf = pyl_read_file(&vm, p->source->data, &vm.diag_cache_len);
                 vm.diag_cache_path = p->source;
             }
             char lbuf[220];
@@ -374,7 +374,7 @@ bool tb_attach_frames(VM &vm, const TbFrame *frames, uint32_t n) {
     // 重抛：既有未物化惰性帧与新的展开帧拼接（旧在前、新在后），不覆盖丢帧。
     const uint32_t old_n = (ex->tb_lazy && ex->tb_frames) ? ex->tb_n : 0;
     const uint32_t total = old_n + n;
-    TbFrame *arr = (TbFrame *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (size_t)total * sizeof(TbFrame));
+    TbFrame *arr = (TbFrame *)gc_block_alloc(vm, (size_t)total * sizeof(TbFrame));
     if (!arr)
         return false;
     if (old_n)
@@ -390,7 +390,7 @@ bool tb_attach_frames(VM &vm, const TbFrame *frames, uint32_t n) {
         }
     }
     if (ex->tb_frames) {
-        vm.alloc_fn(vm.alloc_ud, ex->tb_frames, (size_t)ex->tb_n * sizeof(TbFrame), 0);
+        gc_block_free(vm, ex->tb_frames, (size_t)ex->tb_n * sizeof(TbFrame));
     }
     ex->tb_frames = arr;
     ex->tb_n = total;

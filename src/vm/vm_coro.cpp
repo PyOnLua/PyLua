@@ -127,7 +127,7 @@ Value *stack_reserve(VM &vm, uint32_t want, uint32_t *size_out, uint8_t *os_out)
     if (p != MAP_FAILED)
         munmap(p, resv);
 #endif
-    Value *q = (Value *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (size_t)sz * sizeof(Value));
+    Value *q = (Value *)gc_block_alloc(vm, (size_t)sz * sizeof(Value));
     if (!q)
         return nullptr;
     for (uint32_t i = 0; i < sz; i++)
@@ -150,7 +150,7 @@ void stack_release(VM &vm, Value *p, uint32_t size, uint8_t os) {
         return;
     }
 #endif
-    vm.alloc_fn(vm.alloc_ud, p, (size_t)size * sizeof(Value), 0);
+    gc_block_free(vm, p, (size_t)size * sizeof(Value));
 }
 
 // 栈块搬迁公共平移段（grow/shrink 共用，Lua correctstack 同型 + 🔴1 修复）
@@ -202,13 +202,13 @@ void stack_grow_slow(VM &vm, Coroutine *co, uint32_t need) {
         co->vs.size = nsz;
         return; // 清水位 dead_wm 不变：[dead_wm, 旧 stacksize) 本就 VAL_NONE
     }
-    Value *ns = (Value *)pyl_realloc_checked(vm, nullptr, 0, nsz * sizeof(Value));
+    Value *ns = (Value *)gc_block_alloc_checked(vm, (size_t)nsz * sizeof(Value));
 #ifdef PYL_VM_TRACE
     fprintf(stderr, "[stk] GROW co=%p %u->%u top=%u\n", (void *)co, co->vs.size, nsz, co->vs.top);
 #endif
     stack_translate(vm, co, ns, nsz);
     stack_poison_old(vm, co->vs.slots, co->vs.size);
-    vm.alloc_fn(vm.alloc_ud, co->vs.slots, co->vs.size * sizeof(Value), 0);
+    gc_block_free(vm, co->vs.slots, (size_t)co->vs.size * sizeof(Value));
     co->vs.slots = ns;
     co->vs.size = nsz;
 }
@@ -237,7 +237,7 @@ void stack_shrink_memory(VM &vm, Coroutine *co) {
             co->vs.dead_wm = nsz;
         return;
     }
-    Value *ns = (Value *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, nsz * sizeof(Value));
+    Value *ns = (Value *)gc_block_alloc(vm, (size_t)nsz * sizeof(Value));
     if (!ns)
         return; // 缩容失败无碍（原栈继续用）
 #ifdef PYL_VM_TRACE
@@ -245,7 +245,7 @@ void stack_shrink_memory(VM &vm, Coroutine *co) {
 #endif
     stack_translate(vm, co, ns, nsz);
     stack_poison_old(vm, co->vs.slots, co->vs.size);
-    vm.alloc_fn(vm.alloc_ud, co->vs.slots, co->vs.size * sizeof(Value), 0);
+    gc_block_free(vm, co->vs.slots, (size_t)co->vs.size * sizeof(Value));
     co->vs.slots = ns;
     co->vs.size = nsz;
     if (co->vs.dead_wm > nsz)
@@ -371,7 +371,7 @@ Coroutine *pyl_new_coroutine_tmp(VM &vm, Value func, Handle<List> hargs) {
     memset((char *)co + sizeof(GCObject), 0, sizeof(Coroutine) - sizeof(GCObject));
     co->vs.size = 64;
     co->vs.os_reserved = 0;
-    co->vs.slots = (Value *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, 64 * sizeof(Value));
+    co->vs.slots = (Value *)gc_block_alloc(vm, 64 * sizeof(Value));
     if (!co->vs.slots)
         pyl_throw_oom(vm, 64 * sizeof(Value));
     for (uint32_t i = 0; i < 64; i++)

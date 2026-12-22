@@ -304,7 +304,7 @@ static void csv_save_field(VM &vm, CsvReader *r) {
     Value fv = VAL_NONE;
     if (r->numeric_field) {
         double d = 0;
-        if (!str_to_double((const char *)r->field, r->field_blen, &d))
+        if (!str_to_double(vm, (const char *)r->field, r->field_blen, &d))
             pyl_error(vm, EXC_VALUE, "could not convert string to float: '%.*s'", (int)r->field_blen,
                       (const char *)r->field);
         fv = v_dblv(d);

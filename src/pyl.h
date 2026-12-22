@@ -1986,7 +1986,7 @@ void gc_free_all(VM &vm);                  // 全清（vm_destroy；内联第三
 // checked 版失败置 oom_pending 并抛 MemoryError。grow 在池内用"新块+拷贝+归还旧块"，
 // 非池块保持 realloc 语义（自定义分配器/大块的观察面与计数不变）。
 void *gc_block_alloc(VM &vm, size_t size);
-void gc_block_free(VM &vm, void *p, size_t size);
+void gc_block_free(VM &vm, void *p, size_t size); // size==0：尺寸未知，按页记录的槽位大小归还池块
 void *gc_block_grow(VM &vm, void *p, size_t oldsz, size_t newsz);
 void *gc_block_alloc_checked(VM &vm, size_t size);
 void *gc_block_grow_checked(VM &vm, void *p, size_t oldsz, size_t newsz);
@@ -2586,7 +2586,7 @@ Module *pyl_import_module(VM &vm, Str *name);
 Str *pyl_resolve_import(VM &vm, Str *name);
 void pyl_set_script_dir(VM &vm, const char *dir); // import 查找序中的脚本目录（sys.path[0]；per-VM）
 void pyl_add_path(VM &vm, const char *dir);
-char *pyl_read_file(const char *path, uint32_t *out_len); // 整文件读入（malloc；诊断回显共用）
+char *pyl_read_file(VM *vm, const char *path, uint32_t *out_len); // 整文件读入（vm 非空：块分配器，调用方 gc_block_free(vm,p,0)；vm 空：malloc，调用方 free；诊断回显共用）
 // 路径绝对化（模块 __file__ 用；CPython 3.9+ 同语义）：相对路径按当前目录展开，再做词法规范化
 // （os.path.normpath 同型：丢弃 "." 段、".." 抵消、连续分隔符合一；分隔符种类不互换）。
 // 已是绝对路径同样规范化；字节直通（不经编码转换）。返回 malloc 缓冲（调用方 free）；path 为空返回 nullptr
@@ -2684,6 +2684,7 @@ Value sy_breakpointhook(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 void rt_register_monitoring(VM &vm);                                     // sys.monitoring / sys._getframe 等
 MonitorState *mon_state(VM &vm);                                         // 懒建 vm.mon
 void mon_destroy(VM &vm);                                                // vm_destroy：丢弃监控状态
+void mon_proto_free(VM &vm, Proto *p);                                   // gc_free_proto：释放 ProtoMon/dis 位图（块分配器）
 bool mon_instruction_head(VM &vm, Proto *p, Frame *ci, uint32_t off); // LINE/INSTRUCTION
 void mon_py_start(VM &vm, Frame *ci, bool resume);                    // PY_START/PY_RESUME
 bool mon_call_event(VM &vm, Proto *p, uint32_t off, Value callable, Value arg0);
@@ -2766,7 +2767,7 @@ Str *int_to_str(VM &vm, int64_t i);
 Str *dbl_repr(VM &vm, double d);
 uint32_t dbl_repr_to(char *buf, double d);                  // 最少 64 字节缓冲；写入最短往返 repr，返回长度（不分配）
 bool str_to_int64(const char *s, uint32_t n, int64_t *out); // 十进制整数
-bool str_to_double(const char *s, uint32_t n, double *out);
+bool str_to_double(VM &vm, const char *s, uint32_t n, double *out); // 长输入的去下划线缓冲走块分配器
 // locale 无关的 strtod：宿主 setlocale 后 '.' 可能不再是小数点（如德/法 locale），
 // 直接用 strtod 会把 "1.5" 静默解析成 1。要求整串被消费（词法字面量/PLC/float() 同口径）。
 bool str_to_double_l10n(const char *s, double *out);
@@ -2784,11 +2785,18 @@ void stack_shrink_memory(VM &vm, Coroutine *co);
 // 预留虚拟地址栈（item 6）：os_out=1 时栈永不搬移（grow=commit）；失败返回 nullptr 由调用方回退 alloc_fn。
 Value *stack_reserve(VM &vm, uint32_t want, uint32_t *size_out, uint8_t *os_out);
 void stack_release(VM &vm, Value *p, uint32_t size, uint8_t os);
-// 裸 malloc/calloc 缓冲属主（pyl_read_file / pyl_zip_read_entry / pyl_zip_extract 等的返回值）：
-// 依赖标准 C++ RAII（~RawBufOwner()）在异常展开/作用域退出时确定性释放；正常出口必须先 free 再置空 p。
+// 裸缓冲属主（pyl_read_file / pyl_zip_read_entry / pyl_zip_extract 等的返回值）：
+// 依赖标准 C++ RAII（~RawBufOwner()）在异常展开/作用域退出时确定性释放；正常出口必须先释放再置空 p。
+// vm 非空：缓冲来自块分配器（gc_block_free(vm, p, 0)）；vm 空：malloc 缓冲（free(p)）。
 struct RawBufOwner {
     char *p = nullptr;
-    ~RawBufOwner() { free(p); }
+    VM *vm = nullptr;
+    ~RawBufOwner() {
+        if (vm)
+            gc_block_free(*vm, p, 0);
+        else
+            free(p);
+    }
 };
 void *pyl_realloc_checked(VM &vm, void *p, size_t oldsz, size_t newsz);
 // 栈顶收缩：[new_top, old_top) 槽清 VAL_NONE。栈收缩=槽死亡契约：不清则帧间残留死值在后续深调用把 top
@@ -2839,8 +2847,8 @@ inline uint32_t gc_pin(VM &vm, Value v) {
         if (co->roots_cap >= 0x40000000u)
             pyl_throw_oom(vm, (size_t)co->roots_cap * sizeof(Value));
         uint32_t nc = co->roots_cap ? co->roots_cap * 2 : 64;
-        co->roots = (Value *)pyl_realloc_checked(vm, co->roots, (size_t)co->roots_cap * sizeof(Value),
-                                                 (size_t)nc * sizeof(Value));
+        co->roots = (Value *)gc_block_grow_checked(vm, co->roots, (size_t)co->roots_cap * sizeof(Value),
+                                                   (size_t)nc * sizeof(Value));
         co->roots_cap = nc;
     }
     uint32_t slot = co->roots_n++;

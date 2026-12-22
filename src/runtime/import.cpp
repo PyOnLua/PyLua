@@ -76,8 +76,9 @@ void pyl_add_path(VM &vm, const char *dir) {
     list_push(vm, path, v_ptrv(ds));
 }
 
-// 读整个文件（malloc；调用方负责 free）——import 加载与诊断回显共用（pyl.h 导出）
-char *pyl_read_file(const char *path, uint32_t *out_len) {
+// 读整个文件（vm 非空：块分配器，调用方 gc_block_free(vm, p, 0)；vm 空：malloc，调用方 free）
+// ——import 加载与诊断回显共用（pyl.h 导出）
+char *pyl_read_file(VM *vm, const char *path, uint32_t *out_len) {
     FILE *f = fs_fopen(path, "rb"); // A10：UTF-8（Python 域）优先，非法则回落 ACP（argv 域）
     if (!f)
         return nullptr;
@@ -88,7 +89,7 @@ char *pyl_read_file(const char *path, uint32_t *out_len) {
         fclose(f);
         return nullptr;
     }
-    char *buf = (char *)malloc((size_t)sz + 1);
+    char *buf = vm ? (char *)gc_block_alloc(*vm, (size_t)sz + 1) : (char *)malloc((size_t)sz + 1);
     if (!buf) {
         fclose(f);
         return nullptr;
@@ -101,7 +102,7 @@ char *pyl_read_file(const char *path, uint32_t *out_len) {
     return buf;
 }
 
-static char *read_file(const char *path, uint32_t *out_len) { return pyl_read_file(path, out_len); }
+static char *read_file(VM *vm, const char *path, uint32_t *out_len) { return pyl_read_file(vm, path, out_len); }
 
 // 已是绝对路径：POSIX 根 '/'；Windows 另收根相对（'\' 开头）与盘符（"X:"）
 static bool path_is_absolute(const char *p) {
@@ -706,11 +707,12 @@ Module *pyl_import_module(VM &vm, Str *name) {
             for (auto &r : roots) { // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
                 from_archive = is_plz_root(r);
                 src = from_archive ? pyl_zip_read_entry(vm, r.c_str(), ent.c_str(), &len)
-                                   : read_file((r + "/" + ent).c_str(), &len);
+                                   : read_file(&vm, (r + "/" + ent).c_str(), &len);
                 if (src) {
                     found = r + "/" + ent;
                     is_pkg = (form == 0);
                     srco.p = src;
+                    srco.vm = &vm;
                     break;
                 }
             }
@@ -732,16 +734,17 @@ Module *pyl_import_module(VM &vm, Str *name) {
             auto ty = fs::last_write_time(fs_path_of(found), e2);    // 源码 mtime
             if (!e1 && !e2 && tp >= ty) {                            // 陈旧判据：plc < 源码（用户口径）
                 uint32_t blen = 0;
-                char *bc = read_file(plc_path.c_str(), &blen);
+                char *bc = read_file(&vm, plc_path.c_str(), &blen);
                 RawBufOwner bco;
                 if (bc) {
                     bco.p = bc;
+                    bco.vm = &vm;
                     // 版本不是当前 v18/v19 的缓存（旧二进制所留）→ 视同陈旧，重编译覆写
                     const uint32_t pver = pyl_plc_version((const uint8_t *)bc, blen);
                     Proto *q = (pver == PYL_PLC_VER_PLAIN || pver == PYL_PLC_VER_CRYPT)
                                    ? pyl_deserialize_buf(vm, (const uint8_t *)bc, blen, plc_path.c_str())
                                    : nullptr;
-                    free(bc);
+                    gc_block_free(vm, bc, 0);
                     bco.p = nullptr;
                     if (q && !plc_cache_from(q, found))
                         q = nullptr; // 来源不一致（同茎 .pyl/.py 共用 .plc——非本源码所出）→ 视同陈旧
@@ -757,12 +760,12 @@ Module *pyl_import_module(VM &vm, Str *name) {
         if (!p) {
             p = pyl_compile(vm, src, len, found.c_str(), mn.c_str());
             if (!p) {
-                free(src);
+                gc_block_free(vm, src, 0);
                 src = nullptr;
                 srco.p = nullptr;
                 pyl_error(vm, EXC_IMPORT, "compilation failed for module '%s'", NAME()->data);
             }
-            free(src); // 源码已消费：先释放再落 .plc（序列化 OOM 异常不再泄漏）
+            gc_block_free(vm, src, 0); // 源码已消费：先释放再落 .plc（序列化 OOM 异常不再泄漏）
             src = nullptr;
             srco.p = nullptr;
             // 尝试写邻位 .plc（目录可写性只判一次：失败即 memo，进程内不再尝试）
@@ -776,7 +779,7 @@ Module *pyl_import_module(VM &vm, Str *name) {
                 }
             }
         } else {
-            free(src);
+            gc_block_free(vm, src, 0);
             src = nullptr;
             srco.p = nullptr;
         }
@@ -796,13 +799,14 @@ Module *pyl_import_module(VM &vm, Str *name) {
                 std::string cand = r + "/" + ent;
                 uint32_t blen = 0;
                 char *bc = is_plz_root(r) ? pyl_zip_read_entry(vm, r.c_str(), ent.c_str(), &blen)
-                                          : read_file(cand.c_str(), &blen);
+                                          : read_file(&vm, cand.c_str(), &blen);
                 if (!bc)
                     continue;
                 RawBufOwner bco2;
                 bco2.p = bc;
+                bco2.vm = &vm;
                 Proto *p = pyl_deserialize_buf(vm, (const uint8_t *)bc, blen, cand.c_str());
-                free(bc);
+                gc_block_free(vm, bc, 0);
                 bc = nullptr; // R12：规范 §8 释放后置空
                 bco2.p = nullptr;
                 if (!p)

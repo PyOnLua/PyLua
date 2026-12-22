@@ -2748,7 +2748,7 @@ static void test_plc_stdlib_roundtrip() {
     std::string stem = it->path().stem().string();
     std::string srcpath = it->path().string();
     uint32_t len = 0;
-    char* src = pyl_read_file(srcpath.c_str(), &len);
+    char* src = pyl_read_file(nullptr, srcpath.c_str(), &len);
     if (!src) { bad++; continue; }
     Proto* p = pyl_compile(*vm, src, len, srcpath.c_str(), stem.c_str());
     free(src);
@@ -3329,6 +3329,7 @@ static void test_pool_payload() {
   VM& m = *vm;
   mm::Heap& h = *m.gc.heap;
   // 裸块分配/归还：块在池内按地址查页表判定；可用大小按尺寸类取整（64→64，65→80），池外即请求值
+  gc_full(m); // 引导期编译的脚本 Proto 侧表（quick_state/ic_map/ics）等小块也在池内：先回收死对象再取基线
   uint64_t o0 = h.old_raw_count();
   const uint32_t pages_base = h.old_raw_pages();
   void* p = gc_block_alloc(m, 64);
@@ -3609,6 +3610,95 @@ static void test_strbuf_blocks() {
         vm_destroy(vm);
     }
     mark("[sb-blocks] done\n");
+}
+
+// 块分配器接入点（2026-12-22）：str 码点侧表 offs、quickening/IC 侧表、异常回溯帧、协程初栈与根数组
+// 都从 OldSpace 原始块页取（≤512 B）；用 old_raw_count / owns_block 核对，vm_destroy 顺带验证归还尺寸。
+static void test_block_alloc_sites() {
+    mark("[blksites] enter\n");
+    { // 根数组（首次 gc_pin 64 槽 = 512 B）与 str 侧表 offs（22×"中" = 66 B → 23×4=92 B → 96 B 类）
+        VM* vm = vm_create();
+        VM& m = *vm;
+        mm::Heap& h = *m.gc.heap;
+        gc_full(m); // 引导期死对象的侧表小块先回收，取稳定基线
+        const uint64_t base = h.old_raw_count();
+        Dict* env = pyl_new_dict(m);
+        uint32_t pe = gc_pin(m, v_ptrv(env));
+        CHECK(h.owns_block(m.co->roots)); // 主协程根数组（引导期已分配，64 槽 = 512 B）在池内
+        static const char zh[] = "\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD"
+                                 "\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD"
+                                 "\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD"
+                                 "\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD";
+        Str* s = pyl_str_new(m, zh, 66, false);
+        uint32_t ps = gc_pin(m, v_ptrv(s));
+        CHECK(pyl_str_pos_enable(m, s));
+        CHECK(h.old_raw_count() == base + 1); // offs 落池；表本体 64×32 B 走 alloc_fn
+        pyl_str_pos_erase(m, s);
+        CHECK(h.old_raw_count() == base); // offs 归还
+        gc_unpin(m, ps);
+        gc_unpin(m, pe);
+        vm_destroy(vm);
+    }
+    { // quickening quick_state / ic_map / ics（每 proto 小块）与异常回溯帧（vm.tb_frames 32×16 B）
+        VM* vm = vm_create();
+        VM& m = *vm;
+        mm::Heap& h = *m.gc.heap;
+        Dict* env = pyl_new_dict(m);
+        uint32_t pe = gc_pin(m, v_ptrv(env));
+        const char* src =
+            "class C:\n"
+            "    pass\n"
+            "c = C()\n"
+            "c.x = 1\n"
+            "def f(n):\n"
+            "    s = 0\n"
+            "    for i in range(n):\n"
+            "        s += i + c.x\n"
+            "    return s\n"
+            "r = 0\n"
+            "for k in range(8):\n"
+            "    r = f(4)\n"
+            "def boom():\n"
+            "    raise ValueError('x')\n"
+            "try:\n"
+            "    boom()\n"
+            "except ValueError:\n"
+            "    pass\n";
+        CHECK(pyl_run_source_env(m, src, (uint32_t)strlen(src), "<blksites>", ::pyl::root_arg<Dict>(m, env)) == 0);
+        env = (Dict*)v_ptr(m.co->roots[pe]);
+        Value fv = VAL_NONE;
+        CHECK(dict_get_str(m, ::pyl::root_arg(m, env), pyl_str_c(m, "f"), &fv));
+        Proto* fp = ((Function*)v_ptr(fv))->p;
+        CHECK(fp->quick_state && h.owns_block(fp->quick_state)); // ncode 字节落池
+        CHECK(fp->ic_map && h.owns_block(fp->ic_map));           // ncode×2 字节落池
+        CHECK(fp->ics && h.owns_block(fp->ics));                 // ICSlot 数组落池
+        CHECK(m.tb_frames && h.owns_block(m.tb_frames));         // 首块 32×16 = 512 B 落池
+        gc_unpin(m, pe);
+        vm_destroy(vm); // 归还路径（gc_free_proto / rt_lifecycle 先于堆销毁释放）在 APICHECK 下校验尺寸
+    }
+    { // 生成器协程初栈（64 Value = 512 B）
+        VM* vm = vm_create();
+        VM& m = *vm;
+        mm::Heap& h = *m.gc.heap;
+        Dict* env = pyl_new_dict(m);
+        uint32_t pe = gc_pin(m, v_ptrv(env));
+        const char* src =
+            "def g():\n"
+            "    yield 1\n"
+            "    yield 2\n"
+            "it = g()\n";
+        CHECK(pyl_run_source_env(m, src, (uint32_t)strlen(src), "<blksites>", ::pyl::root_arg<Dict>(m, env)) == 0);
+        env = (Dict*)v_ptr(m.co->roots[pe]);
+        Value itv = VAL_NONE;
+        CHECK(dict_get_str(m, ::pyl::root_arg(m, env), pyl_str_c(m, "it"), &itv));
+        CHECK(v_is_ptr(itv) && v_ptr(itv)->tt == T_COROUTINE);
+        Coroutine* co = (Coroutine*)v_ptr(itv);
+        // 只创建未 resume：初栈 64 Value = 512 B 落池（resume 后可能按需扩容到 1024 B 走 alloc_fn）
+        CHECK(co->vs.size == 64 && co->vs.slots && h.owns_block(co->vs.slots));
+        gc_unpin(m, pe);
+        vm_destroy(vm);
+    }
+    mark("[blksites] done\n");
 }
 
 // P1-2：搬迁不再 bump type_dict_epoch；attr cache 与 mro/hook 缓存跨 minor 保持有效
@@ -7836,28 +7926,30 @@ static void test_spawn_oom_cleanup() {
 #endif
 
 // ---- str_to_double 边界（bugfix-02 核验报告"二"⑦）：内嵌 NUL 一律拒绝（旧实现 strtod 在 NUL 处
-// 截断，'1.5\x00x' 得 1.5；CPython ValueError）；≥ 256 字符的长输入走 malloc 缓冲
+// 截断，'1.5\x00x' 得 1.5；CPython ValueError）；≥ 256 字符的长输入走块分配器缓冲
 static void test_str_to_double_nul() {
   mark("[sdnul] enter\n");
+  VM* vm = vm_create();
   double d = 0;
-  CHECK(!str_to_double("1.5\x00x", 6, &d));
-  CHECK(!str_to_double("1.5\x00", 5, &d));
-  CHECK(!str_to_double("\x00" "1.5", 5, &d));
-  CHECK(!str_to_double("1\x00" "5", 3, &d));
-  CHECK(!str_to_double("\x00", 1, &d));
-  CHECK(str_to_double(" 1.5 ", 5, &d) && d == 1.5);
-  CHECK(!str_to_double("0x1p4", 5, &d));
-  std::string s = "0." + std::string(300, '0') + "1";  // n ≥ 256：malloc 缓冲路径
-  CHECK(str_to_double(s.c_str(), (uint32_t)s.size(), &d) && d > 0 && d < 1e-300);
+  CHECK(!str_to_double(*vm, "1.5\x00x", 6, &d));
+  CHECK(!str_to_double(*vm, "1.5\x00", 5, &d));
+  CHECK(!str_to_double(*vm, "\x00" "1.5", 5, &d));
+  CHECK(!str_to_double(*vm, "1\x00" "5", 3, &d));
+  CHECK(!str_to_double(*vm, "\x00", 1, &d));
+  CHECK(str_to_double(*vm, " 1.5 ", 5, &d) && d == 1.5);
+  CHECK(!str_to_double(*vm, "0x1p4", 5, &d));
+  std::string s = "0." + std::string(300, '0') + "1";  // n ≥ 256：块分配器缓冲路径
+  CHECK(str_to_double(*vm, s.c_str(), (uint32_t)s.size(), &d) && d > 0 && d < 1e-300);
   s.clear();
   s.reserve(402);
-  for (int i = 0; i < 200; i++) s += "0_";  // "0_0_…0_"：数字间夹下划线，长输入走 malloc 路径
+  for (int i = 0; i < 200; i++) s += "0_";  // "0_0_…0_"：数字间夹下划线，长输入走块分配器路径
   s += '0';
-  CHECK(str_to_double(s.c_str(), (uint32_t)s.size(), &d) && d == 0.0);
+  CHECK(str_to_double(*vm, s.c_str(), (uint32_t)s.size(), &d) && d == 0.0);
   s = std::string(300, ' ') + std::string("nan\x00", 4);  // 显式带 NUL（+ const char* 会在 NUL 处截断）
-  CHECK(!str_to_double(s.c_str(), (uint32_t)s.size(), &d));
+  CHECK(!str_to_double(*vm, s.c_str(), (uint32_t)s.size(), &d));
   s = "1" + std::string(300, '_') + "5";  // 连续下划线：CPython 同样拒绝（float('1__5') → ValueError）
-  CHECK(!str_to_double(s.c_str(), (uint32_t)s.size(), &d));
+  CHECK(!str_to_double(*vm, s.c_str(), (uint32_t)s.size(), &d));
+  vm_destroy(vm);
   mark("[sdnul] done\n");
 }
 
@@ -8369,7 +8461,7 @@ static void test_plc_fuzz() {
   const char* path = "build/tmp/plcfuzz.plc";
   CHECK(pyl_serialize(*vm, p, path, true, false));
   uint32_t len = 0;
-  char* base = pyl_read_file(path, &len);
+  char* base = pyl_read_file(nullptr, path, &len);
   remove(path);
   CHECK(base != nullptr && len > 20);
   if (!base || len <= 20) { if (base) free(base); vm_destroy(vm); return; }
@@ -9167,6 +9259,7 @@ int main(int argc, char** argv) {
     {"pool_payload", test_pool_payload},
     {"inline_cap", test_inline_cap},
     {"strbuf_blocks", test_strbuf_blocks},
+    {"block_alloc_sites", test_block_alloc_sites},
     {"epoch_attr_cache", test_epoch_attr_cache},
     {"ic_epoch_split", test_ic_epoch_split},
     {"quickening_ff_list", test_quickening_ff_list},

@@ -156,7 +156,7 @@ static PYL_MM_NOINLINE void quicken_maybe_specialize(VM &vm, Proto *p, uint32_t 
         return;
     uint8_t *qs = p->quick_state;
     if (!qs) {
-        qs = (uint8_t *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (size_t)p->ncode);
+        qs = (uint8_t *)gc_block_alloc(vm, (size_t)p->ncode);
         if (!qs)
             return; // 元数据 OOM：保持泛型，下次再试
         memset(qs, 0, (size_t)p->ncode);
@@ -228,7 +228,7 @@ static inline bool ic_opcode(Op op) {
 }
 // 侧表懒分配：pc→紧凑槽号映射（uint16 足够：单 Proto 的 IC 指令数远小于 65535）+ 紧凑槽数组。
 static ICSlot *ics_alloc(VM &vm, Proto *p) {
-    uint16_t *map = (uint16_t *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (size_t)p->ncode * sizeof(uint16_t));
+    uint16_t *map = (uint16_t *)gc_block_alloc(vm, (size_t)p->ncode * sizeof(uint16_t));
     if (!map)
         return nullptr;
     uint32_t n = 0;
@@ -242,9 +242,9 @@ static ICSlot *ics_alloc(VM &vm, Proto *p) {
     }
     ICSlot *t = nullptr;
     if (n) {
-        t = (ICSlot *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (size_t)n * sizeof(ICSlot));
+        t = (ICSlot *)gc_block_alloc(vm, (size_t)n * sizeof(ICSlot));
         if (!t) {
-            vm.alloc_fn(vm.alloc_ud, map, 0, 0);
+            gc_block_free(vm, map, (size_t)p->ncode * sizeof(uint16_t));
             return nullptr;
         }
         memset(t, 0, (size_t)n * sizeof(ICSlot));

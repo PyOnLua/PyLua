@@ -128,7 +128,7 @@ static bool parse_cli_long(const char* s, long* out) {
 
 // 整文件读入唯一实身 = pyl_read_file（import.cpp；判空口径 2026-11-26 高危 37 同款）
 static char* read_file(const char* path, uint32_t* out_len) {
-  return pyl_read_file(path, out_len);
+  return pyl_read_file(nullptr, path, out_len); // CLI 无 VM 上下文：malloc 口径，调用方 free
 }
 
 // 行尾归一（去 \r）：tmpfile 为二进制模式，与文本期望比对前统一

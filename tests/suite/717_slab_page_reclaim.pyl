@@ -15,13 +15,18 @@ def mk(n):
     return [list(range(8)) for _ in range(n)]   # 8 项 > 内联 4 槽 -> items 落 payload 池
 
 
-# 预热
+# 预热：脚本自身函数与推导式的 quickening/IC 侧表（2026-12-22 起也在原始块池内）随 Proto
+# 存活到程序结束，先让它们就位，峰谷差值才只反映容器 payload
+keep = mk(50)
+_ = slabs()
+_ = outstanding()
+_ = slabs()
+_ = outstanding()
 gc.collect()
 base_slabs = slabs()
 base_out = outstanding()
 
 # ---- 1. 峰值后仍有存活对象：空 slab 必须归还 ----
-keep = mk(50)
 peak = mk(20000)          # 20000*8*8B ≈ 1.25MB payload
 peak_slabs = slabs()
 peak_out = outstanding()

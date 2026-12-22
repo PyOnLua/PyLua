@@ -275,7 +275,7 @@ static void fix_locale_decimal(char *b, size_t n) {
             b[i] = '.';
 }
 
-bool str_to_double(const char *s, uint32_t n, double *out) {
+bool str_to_double(VM &vm, const char *s, uint32_t n, double *out) {
     auto is_ws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; };
     while (n > 0 && is_ws(*s)) {
         s++;
@@ -299,8 +299,8 @@ bool str_to_double(const char *s, uint32_t n, double *out) {
                 buf[j++] = s[i];
         buf[j] = 0;
     } else {
-        // 长输入：malloc 缓冲（不走 std::string——-fno-exceptions 构建下其分配失败是 abort 而非可恢复路径）
-        heap = (char *)malloc((size_t)n + 1);
+        // 长输入：块分配器缓冲（不走 std::string——-fno-exceptions 构建下其分配失败是 abort 而非可恢复路径）
+        heap = (char *)gc_block_alloc(vm, (size_t)n + 1);
         if (!heap)
             return false;
         buf = heap;
@@ -342,7 +342,7 @@ bool str_to_double(const char *s, uint32_t n, double *out) {
         return true;
     };
     bool ok = parse();
-    free(heap);
+    gc_block_free(vm, heap, (size_t)n + 1);
     heap = nullptr; // R12：释放后置空
     return ok;
 }

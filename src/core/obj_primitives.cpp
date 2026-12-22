@@ -108,7 +108,7 @@ slow:
 // ---------------- str 码点位置侧表（_enable_side_table 显式 opt-in） ----------------
 // 开放寻址表（键 = Str*；空 = nullptr，墓碑 = (Str*)1），模式同 gc uid 侧表。
 // 非 GC 根：条目在 Str 死亡时由 gc_note_dead -> pyl_str_pos_erase 删除；
-// 表与 offs 都经 vm.alloc_fn 分配；offs 计入 vm.gc.payload_bytes。
+// 表与 offs 都经块分配器（gc_block_*；offs 小串 4–16 B 落 OldSpace 原始块页）；offs 计入 vm.gc.payload_bytes。
 static constexpr uintptr_t STR_POS_TOMB = 1;
 static inline uint64_t str_pos_hash(const Str *s) {
     uint64_t h = (uint64_t)((uintptr_t)s >> 4) * 0x9E3779B97F4A7C15ull;
@@ -143,7 +143,7 @@ static StrPosEnt *str_pos_slot(VM &vm, Str *s, bool *found) {
     return tomb;
 }
 __attribute__((noinline)) static bool str_pos_rehash_to(VM &vm, uint32_t ncap) {
-    StrPosEnt *ne = (StrPosEnt *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, (size_t)ncap * sizeof(StrPosEnt));
+    StrPosEnt *ne = (StrPosEnt *)gc_block_alloc(vm, (size_t)ncap * sizeof(StrPosEnt));
     if (!ne)
         return false;
     memset(ne, 0, (size_t)ncap * sizeof(StrPosEnt));
@@ -158,7 +158,7 @@ __attribute__((noinline)) static bool str_pos_rehash_to(VM &vm, uint32_t ncap) {
         ne[j] = old;
     }
     if (vm.str_pos) {
-        vm.alloc_fn(vm.alloc_ud, vm.str_pos, (size_t)vm.str_pos_cap * sizeof(StrPosEnt), 0);
+        gc_block_free(vm, vm.str_pos, (size_t)vm.str_pos_cap * sizeof(StrPosEnt));
     }
     vm.str_pos = ne;
     vm.str_pos_cap = ncap;
@@ -187,7 +187,7 @@ static bool str_pos_insert(VM &vm, Str *s, uint64_t uid, uint32_t cplen, uint32_
     bool found = false;
     StrPosEnt *e = str_pos_slot(vm, s, &found);
     if (!e) {
-        vm.alloc_fn(vm.alloc_ud, offs, str_pos_offs_bytes(cplen), 0);
+        gc_block_free(vm, offs, str_pos_offs_bytes(cplen));
         return false;
     }
     if (found) {
@@ -199,7 +199,7 @@ static bool str_pos_insert(VM &vm, Str *s, uint64_t uid, uint32_t cplen, uint32_
                 vm.str_pos_bytes -= oldb;
             else
                 vm.str_pos_bytes = 0;
-            vm.alloc_fn(vm.alloc_ud, e->offs, oldb, 0);
+            gc_block_free(vm, e->offs, oldb);
         }
         e->uid = uid;
         e->cplen = cplen;
@@ -240,7 +240,7 @@ bool pyl_str_pos_enable(VM &vm, Str *s) {
         vm.gc.oom_pending = 1;
         pyl_throw_oom(vm, sizeof(StrPosEnt));
     }
-    uint32_t *offs = (uint32_t *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, bytes);
+    uint32_t *offs = (uint32_t *)gc_block_alloc(vm, bytes);
     if (!offs) {
         vm.gc.oom_pending = 1;
         pyl_throw_oom(vm, bytes);
@@ -281,7 +281,7 @@ void pyl_str_pos_erase(VM &vm, Str *s) {
             vm.str_pos_bytes -= bytes;
         else
             vm.str_pos_bytes = 0;
-        vm.alloc_fn(vm.alloc_ud, e->offs, bytes, 0);
+        gc_block_free(vm, e->offs, bytes);
         e->offs = nullptr;
     }
     e->s = (Str *)STR_POS_TOMB;
@@ -301,11 +301,11 @@ void pyl_str_pos_clear(VM &vm) {
             if (e.offs) {
                 const size_t bytes = str_pos_offs_bytes(e.cplen);
                 gc_payload_sub(vm, bytes);
-                vm.alloc_fn(vm.alloc_ud, e.offs, bytes, 0);
+                gc_block_free(vm, e.offs, bytes);
                 e.offs = nullptr;
             }
         }
-        vm.alloc_fn(vm.alloc_ud, vm.str_pos, (size_t)vm.str_pos_cap * sizeof(StrPosEnt), 0);
+        gc_block_free(vm, vm.str_pos, (size_t)vm.str_pos_cap * sizeof(StrPosEnt));
     }
     vm.str_pos = nullptr;
     vm.str_pos_cap = 0;

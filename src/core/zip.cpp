@@ -105,12 +105,15 @@ static mz_zip_archive *get_reader(VM &vm, const char *path, bool *corrupt) {
 
 // 流式解压缓冲：不按中央目录声明的 usize 预分配，按实际解出字节增长，
 // 总量仍受 ZIP_ENTRY_MAX 限制（防"声明 256MB、实际 1KB"的分配放大）。
+// 缓冲走块分配器（≤512 B 进 OldSpace 原始块页，更大回落 alloc_fn）；属主是提取用的 VM。
 struct ZipDynBuf {
+    VM *vm;
     char *p = nullptr;
     size_t len = 0;
     size_t cap = 0;
+    explicit ZipDynBuf(VM &v) : vm(&v) {}
     ~ZipDynBuf() {
-        free(p);
+        gc_block_free(*vm, p, 0);
         p = nullptr; // R12：规范 §8 释放后置空
     }
 };
@@ -129,7 +132,7 @@ static size_t zip_dyn_write(void *op, mz_uint64, const void *buf, size_t n) {
                 break;
             }
         }
-        char *np = (char *)realloc(b->p, nc);
+        char *np = (char *)gc_block_grow(*b->vm, b->p, b->cap, nc);
         if (!np)
             return 0;
         b->p = np;
@@ -163,20 +166,20 @@ static void *extract_entry(VM &vm, mz_zip_archive *arc, const char *zip_path, co
                   (unsigned long long)st.m_uncomp_size, (unsigned long long)ZIP_ENTRY_MAX);
     if (st.m_comp_size == 0 && st.m_uncomp_size > 0)
         pyl_error(vm, ek, "zip: entry '%s' in '%s' has no compressed data", entry, zip_path);
-    ZipDynBuf db;
+    ZipDynBuf db(vm);
     if (!mz_zip_reader_extract_to_callback(arc, (mz_uint)idx, zip_dyn_write, &db, 0))
         pyl_error(vm, ek, "zip: extract failed for '%s' in '%s' (%s)", entry, zip_path,
                   mz_zip_get_error_string(mz_zip_get_last_error(arc)));
     *out_len = (uint32_t)db.len;
     char *out = db.p;
     if (!out) { // 空条目：调用方以非 null 判定命中、按 len=0 使用
-        out = (char *)malloc(1);
+        out = (char *)gc_block_alloc(vm, 1);
         if (!out) {
             vm.gc.oom_pending = 1;
             pyl_throw_oom(vm, 1);
         }
     }
-    db.p = nullptr; // 所有权移交调用方（free 契约同 pyl_read_file）
+    db.p = nullptr; // 所有权移交调用方（块分配器契约同 pyl_read_file(vm != null)）
     return out;
 }
 
@@ -284,7 +287,7 @@ static Value read_entry_at(VM &vm, mz_zip_archive *arc, const char *zip_path, in
     // gc_alloc 不清零——否则会把未初始化堆内存当内容交给脚本。
     if (st.m_comp_size == 0 && st.m_uncomp_size > 0)
         pyl_error(vm, EXC_VALUE, "zip: entry '%s' in '%s' has no compressed data", st.m_filename, zip_path);
-    ZipDynBuf db;
+    ZipDynBuf db(vm);
     if (!mz_zip_reader_extract_to_callback(arc, (mz_uint)idx, zip_dyn_write, &db, 0))
         pyl_error(vm, EXC_VALUE, "zip: extract failed for '%s' in '%s' (%s)", st.m_filename, zip_path,
                   mz_zip_get_error_string(mz_zip_get_last_error(arc)));
@@ -439,7 +442,7 @@ static void z_reg_native(VM &vm, const char *name, NativeFn fn) {
 
 // ---------------- import 通道（EXC_IMPORT 语义；import.cpp 消费） ----
 
-// 读条目为 malloc 缓冲（调用方 free；同 pyl_read_file 契约）。
+// 读条目为块分配器缓冲（调用方 gc_block_free(vm, p, 0)；同 pyl_read_file(vm != null) 契约）。
 char *pyl_zip_read_entry(VM &vm, const char *zip_path, const char *entry, uint32_t *out_len) {
     bool corrupt = false;
     mz_zip_archive *arc = get_reader(vm, zip_path, &corrupt);
@@ -555,7 +558,7 @@ char *pyl_zip_extract(VM &vm, const char *zip_path, const char *entry) {
         pyl_error(vm, EXC_IMPORT, "zip: entry '%s' missing in '%s'", entry, zip_path);
 
     if (!zip_entry_name_ok(entry)) {
-        free(data); // 错误路径先释放（对齐 357/361 形态）
+        gc_block_free(vm, data, 0); // 错误路径先释放（对齐 357/361 形态）
         pyl_error(vm, EXC_IMPORT, "zip: invalid entry name '%s'", entry);
     }
 
@@ -607,13 +610,13 @@ char *pyl_zip_extract(VM &vm, const char *zip_path, const char *entry) {
     if (base_is_default) {
         fs::create_directories(fs_path_of(base), ec);
         if (ec) {
-            free(data);
+            gc_block_free(vm, data, 0);
             data = nullptr;
             std::string ds = fs_path_u8(fs_path_of(base));
             pyl_error(vm, EXC_IMPORT, "zip: cannot create cache dir '%s'", ds.c_str());
         }
         if (!cache_dir_owned(fs_path_of(base))) {
-            free(data);
+            gc_block_free(vm, data, 0);
             data = nullptr;
             std::string ds = fs_path_u8(fs_path_of(base));
             pyl_error(vm, EXC_IMPORT, "zip: unsafe cache dir '%s'", ds.c_str());
@@ -621,7 +624,7 @@ char *pyl_zip_extract(VM &vm, const char *zip_path, const char *entry) {
         std::error_code pec0;
         fs::permissions(fs_path_of(base), fs::perms::owner_all, pec0);
         if (pec0 || !cache_dir_safe(fs_path_of(base))) { // chmod 后重新 lstat 校验
-            free(data);
+            gc_block_free(vm, data, 0);
             data = nullptr;
             std::string ds = fs_path_u8(fs_path_of(base));
             pyl_error(vm, EXC_IMPORT, "zip: cannot protect cache dir '%s'", ds.c_str());
@@ -636,7 +639,7 @@ char *pyl_zip_extract(VM &vm, const char *zip_path, const char *entry) {
     } else {
         fs::create_directories(dir, ec);
         if (ec) {
-            free(data);
+            gc_block_free(vm, data, 0);
             std::string ds = fs_path_u8(dir);
             pyl_error(vm, EXC_IMPORT, "zip: cannot create cache dir '%s'", ds.c_str());
         }
@@ -644,14 +647,14 @@ char *pyl_zip_extract(VM &vm, const char *zip_path, const char *entry) {
         // 多用户主机：目录名可预测，他人预建或符号链接目录不往里写（写进去的文件事后可被换掉）
         {
             if (!cache_dir_owned(dir)) {
-                free(data);
+                gc_block_free(vm, data, 0);
                 std::string ds = fs_path_u8(dir);
                 pyl_error(vm, EXC_IMPORT, "zip: unsafe cache dir '%s'", ds.c_str());
             }
             std::error_code pec;
             fs::permissions(dir, fs::perms::owner_all, pec);
             if (pec || !cache_dir_safe(dir)) { // chmod 后重新 lstat 复核 0700
-                free(data);
+                gc_block_free(vm, data, 0);
                 std::string ds = fs_path_u8(dir);
                 pyl_error(vm, EXC_IMPORT, "zip: cannot protect cache dir '%s'", ds.c_str());
             }
@@ -665,7 +668,7 @@ char *pyl_zip_extract(VM &vm, const char *zip_path, const char *entry) {
             std::string tp = fs_path_u8(tmpf);
             FILE *f = fs_fopen_path(tmpf, "wb");
             if (!f) {
-                free(data);
+                gc_block_free(vm, data, 0);
                 pyl_error(vm, EXC_IMPORT, "zip: cannot write '%s'", tp.c_str());
             }
             size_t wr = fwrite(data, 1, len, f);
@@ -674,7 +677,7 @@ char *pyl_zip_extract(VM &vm, const char *zip_path, const char *entry) {
             if (wr != (size_t)len || c_rc != 0) {
                 std::error_code rec;
                 fs::remove(tmpf, rec);
-                free(data);
+                gc_block_free(vm, data, 0);
                 data = nullptr;
                 pyl_error(vm, EXC_IMPORT, "zip: short write '%s'", tp.c_str());
             }
@@ -685,14 +688,14 @@ char *pyl_zip_extract(VM &vm, const char *zip_path, const char *entry) {
             std::error_code rec;
             fs::remove(tmpf, rec);
             if (!zip_cached_file_ok(dest, data, len)) {
-                free(data);
+                gc_block_free(vm, data, 0);
                 data = nullptr;
                 std::string ds = fs_path_u8(dest);
                 pyl_error(vm, EXC_IMPORT, "zip: cannot place '%s'", ds.c_str());
             }
         }
     }
-    free(data);
+    gc_block_free(vm, data, 0);
     data = nullptr; // R12：规范 §8 释放后置空
     std::string out = fs_path_u8(dest);
     return strdup(out.c_str());

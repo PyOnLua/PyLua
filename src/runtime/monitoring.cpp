@@ -119,7 +119,7 @@ static ProtoMon *pm_of(VM &vm, Proto *p, bool create) {
         return (ProtoMon *)p->mon_data;
     if (!create)
         return nullptr;
-    ProtoMon *pm = (ProtoMon *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sizeof(ProtoMon));
+    ProtoMon *pm = (ProtoMon *)gc_block_alloc(vm, sizeof(ProtoMon));
     if (!pm)
         return nullptr;
     memset(pm, 0, sizeof(ProtoMon));
@@ -127,8 +127,18 @@ static ProtoMon *pm_of(VM &vm, Proto *p, bool create) {
     p->mon_data = pm;
     return pm;
 }
+// Proto 死亡/销毁：归还 ProtoMon 与 DISABLE 位图（块分配器）
 static inline uint32_t pm_bytes(uint32_t ncode) {
     return (uint32_t)MON_TOOL_COUNT * MON_EV_COUNT * ((ncode + 7u) / 8u);
+}
+void mon_proto_free(VM &vm, Proto *p) {
+    if (!p || !p->mon_data)
+        return;
+    ProtoMon *pm = (ProtoMon *)p->mon_data;
+    if (pm->dis)
+        gc_block_free(vm, pm->dis, pm_bytes(pm->ncode));
+    gc_block_free(vm, pm, sizeof(ProtoMon));
+    p->mon_data = nullptr;
 }
 static bool pm_disabled(VM &vm, ProtoMon *pm, int tool, int ev, uint32_t off) {
     if (pm->dis_code[tool] & mon_bit((MonEvent)ev))
@@ -151,7 +161,7 @@ static void pm_disable(VM &vm, ProtoMon *pm, int tool, int ev, uint32_t off) {
         return;
     if (!pm->dis) {
         uint32_t n = pm_bytes(pm->ncode);
-        pm->dis = (uint8_t *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, n);
+        pm->dis = (uint8_t *)gc_block_alloc(vm, n);
         if (!pm->dis)
             return;
         memset(pm->dis, 0, n);

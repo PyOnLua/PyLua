@@ -92,6 +92,8 @@ class OldSpace {
     // p 若是 alloc_block 交出且尚未释放的原始块：归还并返回 true（size 须与分配时一致，
     // APICHECK 下不一致即中止）；p 不在任何原始块页（alloc_fn 块）时不动、返回 false。
     [[nodiscard]] bool free_block(void *p, size_t size) noexcept;
+    // 同上，但调用方不知道块尺寸：按页记录的槽位大小归还（yyjson free 回调等无尺寸 API）。
+    [[nodiscard]] bool free_block_any(void *p) noexcept;
     // 地址是否落在某个原始块页内（引擎 grow/free 据此区分池块与 alloc_fn 块）。
     [[nodiscard]] bool owns_block(const void *p) const noexcept;
     // 请求 size 的块实际占用的槽位字节数（按类取整）；超出接管范围返回 0。
