@@ -633,17 +633,60 @@ static Value rd_seed(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 static Value rd_choice(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     (void)nargs;
     NA1();
-    // range 快路径：不物化（元素数可到 2^64）；直接按下标取元素
-    if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_RANGE) {
-        Range *r = (Range *)v_ptr(ARG(0));
-        __int128 span = r->step > 0 ? (__int128)r->stop - r->start : (__int128)r->start - r->stop;
-        if (span <= 0)
-            pyl_error(vm, EXC_INDEX, "choice from empty sequence");
-        unsigned __int128 d = r->step > 0 ? (unsigned __int128)r->step : (unsigned __int128)(-(__int128)r->step);
-        unsigned __int128 cnt = ((unsigned __int128)span + d - 1) / d;
-        unsigned __int128 k = (unsigned __int128)rng_next(vm) % cnt;
-        __int128 val = (__int128)r->start + (__int128)r->step * (__int128)k; // 必落在 [start, stop) 的 i64 域
-        return pyl_int(vm, (int64_t)val);
+    // 常见序列 O(1) 直取：list/tuple/str/bytes/bytearray 不再完整迭代物化。
+    // 单次 rng_next 取模，与旧物化路径的随机数消耗和命中结果一致。
+    if (v_is_ptr(ARG(0))) {
+        GCObject *o = v_ptr(ARG(0));
+        switch (o->tt) {
+        case T_RANGE: {
+            Range *r = (Range *)o;
+            __int128 span = r->step > 0 ? (__int128)r->stop - r->start : (__int128)r->start - r->stop;
+            if (span <= 0)
+                pyl_error(vm, EXC_INDEX, "choice from empty sequence");
+            unsigned __int128 d = r->step > 0 ? (unsigned __int128)r->step : (unsigned __int128)(-(__int128)r->step);
+            unsigned __int128 cnt = ((unsigned __int128)span + d - 1) / d;
+            unsigned __int128 k = (unsigned __int128)rng_next(vm) % cnt;
+            __int128 val = (__int128)r->start + (__int128)r->step * (__int128)k; // 必落在 [start, stop) 的 i64 域
+            return pyl_int(vm, (int64_t)val);
+        }
+        case T_LIST: {
+            List *l = (List *)o;
+            if (l->size == 0)
+                pyl_error(vm, EXC_INDEX, "choice from empty sequence");
+            return l->items[rng_next(vm) % (uint64_t)l->size];
+        }
+        case T_TUPLE: {
+            Tuple *t = (Tuple *)o;
+            if (t->len == 0)
+                pyl_error(vm, EXC_INDEX, "choice from empty sequence");
+            return t->items[rng_next(vm) % (uint64_t)t->len];
+        }
+        case T_STR: {
+            Str *s = (Str *)o;
+            uint32_t cplen = pyl_str_cplen_vm(vm, s);
+            if (cplen == 0)
+                pyl_error(vm, EXC_INDEX, "choice from empty sequence");
+            uint32_t k = (uint32_t)(rng_next(vm) % (uint64_t)cplen);
+            uint32_t bo = pyl_str_cp_to_byte_vm(vm, s, k);
+            const char *p = s->data + bo;
+            uint32_t adv = 1;
+            pyl_utf8_decode_tolerant(p, s->data + s->len, &adv);
+            char buf[4];
+            if (adv > 4)
+                adv = 4; // 容错解码最多 4 字节；此处仅作防御
+            memcpy(buf, p, adv);
+            return v_ptrv(pyl_str_new(vm, buf, adv, false));
+        }
+        case T_BYTES:
+        case T_BYTEARRAY: {
+            uint32_t n = v_bl_len(ARG(0));
+            if (n == 0)
+                pyl_error(vm, EXC_INDEX, "choice from empty sequence");
+            return pyl_int(vm, (int64_t)v_bl_data(ARG(0))[rng_next(vm) % (uint64_t)n]);
+        }
+        default:
+            break;
+        }
     }
     Root<List> l(vm, pyl_new_list(vm)); // L3：物化挂根（同 rd_sample——OOM 构造窗）
     IterGuard ig(vm, ARG(0));

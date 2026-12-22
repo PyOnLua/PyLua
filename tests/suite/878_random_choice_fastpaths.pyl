@@ -1,0 +1,130 @@
+# 878_random_choice_fastpaths —— random.choice 常见序列 O(1) 直取回归
+# 2026-12-23：原生 _random.choice 原对 range 之外的序列都完整迭代并物化成新 list 再取模，
+# list/tuple/str/bytes 上单次调用 O(n)（10 万元素 list 2000 次约 1.2 秒）。现加常见序列
+# 直取快路径（仍只消耗一次 rng_next 并取模，固定 seed 序列不变）；本用例锁定结果、空序列
+# 异常与线性化计时。
+import os
+import time
+import random
+
+try:
+    import _random as _nrand
+    native_choice = hasattr(_nrand, 'choice')
+except ImportError:
+    native_choice = False
+
+MASK64 = (1 << 64) - 1
+
+
+def rng_draws(seed, n):
+    """本引擎 xorshift64* 的原始 draw 值参考（seed 直接作初态）。"""
+    st = seed
+    out = []
+    for _ in range(n):
+        st = (st ^ (st >> 12)) & MASK64
+        st = (st ^ ((st << 25) & MASK64)) & MASK64
+        st = (st ^ (st >> 27)) & MASK64
+        out.append((st * 0x2545F4914F6CDD1D) & MASK64)
+    return out
+
+
+# ---- 1. 固定 seed：结果与参考 draw % len 一致（含非 ASCII str / bytes / bytearray） ----
+if native_choice:
+    draws = rng_draws(12345, 25)
+    random.seed(12345)
+    xs = [10, 20, 30, 40, 50]
+    for d in draws:
+        assert random.choice(xs) == xs[d % 5]
+
+    draws = rng_draws(777, 25)
+    random.seed(777)
+    tp = ('a', 'b', 'c', 'd', 'e')
+    for d in draws:
+        assert random.choice(tp) == tp[d % 5]
+
+    draws = rng_draws(999, 25)
+    random.seed(999)
+    s = '中文a😀b'
+    chars = list(s)
+    assert len(chars) == 5
+    for d in draws:
+        c = random.choice(s)
+        assert c == chars[d % 5] and len(c) == 1
+
+    draws = rng_draws(2024, 25)
+    b = b'\x00\x7f\xff'
+    ba = bytearray(b'\x00\x7f\xff')
+    random.seed(2024)
+    for d in draws:
+        bx = random.choice(b)
+        assert bx == b[d % 3] and isinstance(bx, int) and bx in (0, 127, 255)
+    random.seed(2024)
+    for d in draws:
+        ax = random.choice(ba)
+        assert ax == ba[d % 3] and isinstance(ax, int) and ax in (0, 127, 255)
+
+    draws = rng_draws(31337, 25)
+    random.seed(31337)
+    rg = range(10, 100, 7)
+    allowed = (10, 17, 24, 31, 38, 45, 52, 59, 66, 73, 80, 87, 94)
+    for d in draws:
+        assert random.choice(rg) == allowed[d % 13]
+
+    # 非序列可迭代（set / 生成器）仍走物化回落
+    assert random.choice({42}) == 42
+    assert random.choice(x for x in [7]) == 7
+
+# ---- 2. 空序列异常（便携断言） ----
+for seq in ([], (), '', b'', bytearray(), range(0), range(5, 5)):
+    try:
+        random.choice(seq)
+        raise AssertionError('choice accepted empty sequence')
+    except IndexError:
+        pass
+
+# ---- 3. 元素正确性（便携） ----
+random.seed(1)
+xs = list(range(100))
+for _ in range(500):
+    v = random.choice(xs)
+    assert isinstance(v, int) and 0 <= v < 100
+for _ in range(500):
+    v = random.choice('abc')
+    assert v in 'abc' and len(v) == 1
+for _ in range(500):
+    v = random.choice(b'xyz')
+    assert v in (120, 121, 122) and isinstance(v, int)
+
+# ---- 4. 线性化计时回归：10 万元素上 3000 次 choice（修复前约 1.8 秒，修复后毫秒级） ----
+# GC 压力档每次回边触发回收，脚本循环本身放慢，故只在非压力档跑计时分支。
+if not os.getenv('PYLUA_GC_STRESS'):
+    big = list(range(100000))
+    t0 = time.time()
+    acc = 0
+    for _ in range(3000):
+        acc += random.choice(big)
+    dt = time.time() - t0
+    assert dt < 1.0, ('list choice quadratic?', dt)
+
+    bigt = tuple(big)
+    t0 = time.time()
+    for _ in range(3000):
+        random.choice(bigt)
+    dt = time.time() - t0
+    assert dt < 1.0, ('tuple choice quadratic?', dt)
+
+    bigs = 'abcdefghij' * 10000
+    t0 = time.time()
+    for _ in range(3000):
+        random.choice(bigs)
+    dt = time.time() - t0
+    assert dt < 1.0, ('str choice quadratic?', dt)
+
+    bigb = b'0123456789' * 25000
+    t0 = time.time()
+    for _ in range(3000):
+        random.choice(bigb)
+    dt = time.time() - t0
+    assert dt < 1.0, ('bytes choice quadratic?', dt)
+
+print('878 ok')
