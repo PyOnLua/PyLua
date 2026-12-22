@@ -279,6 +279,12 @@ Str *pyl_str_fmt(VM &vm, const char *fmt, ...) {
 }
 
 // ---------------- StrBuf ----
+// 缓冲走 payload 块分配器（gc_block_*）：≤512 B 的块落在 OldSpace 的原始块页里，按尺寸类取整
+// （16…256 步长 16，其后 320/384/448/512）——申请的就是整块，cap 记整块大小，类内的零头归缓冲
+// 自己用；更大的块、pool_off、自定义分配器回落 alloc_fn（realloc 语义不变）。增长策略：首块取
+// 容得下当前需求且不小于 64 B 的尺寸类（下限 64 让 1–64 B 的短串一次分配完；下限取 16 实测
+// 17–64 B 的串多一次 16→32→64 的增长，repr/格式化慢 8–30%），之后按 max(2 倍旧容量, 需求)
+// 再取整到尺寸类。
 __attribute__((noinline)) static void sb_grow(VM &vm, StrBuf *sb, uint32_t n) {
     uint64_t want = (uint64_t)sb->len + n;
     if (want > 0x7FFFFFFFull) {
@@ -288,18 +294,23 @@ __attribute__((noinline)) static void sb_grow(VM &vm, StrBuf *sb, uint32_t n) {
         } // 不抛错扩容（vm.tb）：置失败位，旧块完好
         pyl_error(vm, EXC_OVERFLOW, "string too large");
     }
-    uint32_t nc = sb->cap ? sb->cap : 64;
-    while (nc < want)
-        nc *= 2;
+    uint32_t nc = sb->cap ? sb->cap * 2 : (uint32_t)want; // cap < want ≤ 2^31-1：翻倍不回绕
+    if (nc < 64)
+        nc = 64; // 首块下限（尺寸类 64）
+    if (nc < want)
+        nc = (uint32_t)want;
+    const uint32_t usable = gc_block_usable_size(vm, nc);
+    if (usable)
+        nc = usable;
     if (sb->nofail) {
-        char *q = (char *)vm.alloc_fn(vm.alloc_ud, sb->p, sb->cap, nc);
+        char *q = (char *)gc_block_grow(vm, sb->p, sb->cap, nc);
         if (!q) {
             sb->failed = 1;
             return;
         }
         sb->p = q;
     } else {
-        sb->p = (char *)pyl_realloc_checked(vm, sb->p, sb->cap, nc);
+        sb->p = (char *)gc_block_grow_checked(vm, sb->p, sb->cap, nc);
     }
     sb->cap = nc;
 }
@@ -344,8 +355,7 @@ Str *StrBuf::finish(VM &vm, bool intern) {
     return s;
 }
 void StrBuf::free_buf(VM &vm) {
-    if (p)
-        vm.alloc_fn(vm.alloc_ud, p, cap, 0);
+    gc_block_free(vm, p, cap); // 池内块按地址归还给原始块页，其余交 alloc_fn
     p = nullptr;
     len = cap = 0;
 }

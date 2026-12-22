@@ -1486,6 +1486,9 @@ struct GC {
 
 // ---- VM ----
 // 字符串构建器（先于 VM 声明；VM 持有 traceback 缓冲）P1-2
+// 缓冲走 payload 块分配器（gc_block_*）：小块按 OldSpace 的尺寸类整块申请（首块取容得下需求且
+// ≥64 B 的类、之后按 max(2 倍, 需求) 取整到类），cap 即块大小；>512 B 回落 alloc_fn。
+// 不要绕过 need/free_buf 直接管理 p。
 struct StrBuf {
     char *p;
     uint32_t len, cap;

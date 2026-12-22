@@ -765,6 +765,8 @@ void vm_destroy(VM *vm) {
     mon_destroy(*vm); // 监控状态：先摘 vm.mon（对象本身随 gc_free_all 回收）
     vm->shutdown_state = VMS_DRAINING;
     pyl_blocking_destroy(*vm);
+    // traceback 缓冲先于堆销毁释放：小块落在 OldSpace 的原始块页里，堆没了就不能再按地址归还
+    vm->tb.free_buf(*vm);
     // 释放所有 GC 对象（含子结构）；Heap 的 destroy_all 在 gc_free_all 内完成。
     gc_free_all(*vm);
     gc_heap_destroy(*vm);
@@ -794,7 +796,7 @@ void vm_destroy(VM *vm) {
     }
     free(vm->diag_cache_buf); // 诊断回显缓存（malloc 缓冲）
     frame_stack_free_pages(*vm, vm->main_co.fs);
-    vm->tb.free_buf(*vm);
+    vm->tb.free_buf(*vm); // 兜底：堆销毁之后若又被写入，这块只能来自 alloc_fn
     if (vm->tb_frames) {
         vm->alloc_fn(vm->alloc_ud, vm->tb_frames, (size_t)vm->tb_frames_cap * sizeof(TbFrame), 0);
         vm->tb_frames = nullptr;

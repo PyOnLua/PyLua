@@ -3479,6 +3479,138 @@ static void test_inline_cap() {
     mark("[inline-cap] done\n");
 }
 
+// StrBuf 缓冲走 payload 块分配器：≤512 B 的块落在 OldSpace 原始块页、按尺寸类取整；首块取容得下
+// 当前需求且不小于 64 B 的尺寸类，之后 max(2 倍旧容量, 需求) 再取整到类；超过上限回落 alloc_fn；
+// 释放按地址归还；pool_off 回退；vm.tb（nofail）同路，且在 vm_destroy 里先于堆销毁释放。
+static void test_strbuf_blocks() {
+    mark("[sb-blocks] enter\n");
+    {
+        VM* vm = vm_create();
+        VM& m = *vm;
+        mm::Heap& h = *m.gc.heap;
+        CHECK(m.gc.heap && !m.gc.pool_off);
+        const uint64_t base = h.old_raw_count();
+        {
+            StrBuf sb;
+            sb.init();
+            SbGuard g(m, sb);
+            sb.put(m, "abc", 3);
+            CHECK(sb.cap == 64 && h.owns_block(sb.p)); // 首块：容得下需求且 ≥64 B 的尺寸类
+            char* p64 = sb.p;
+            sb.put(m, "defg", 4);
+            CHECK(sb.p == p64 && sb.cap == 64 && sb.len == 7);
+            sb.put(m, "hijklmnopqrst", 12); // 19 ≤ 64：不增长
+            CHECK(sb.p == p64 && sb.cap == 64 && sb.len == 19);
+            CHECK(memcmp(sb.p, "abcdefghijklmnopqrst", 19) == 0);
+            CHECK(h.old_raw_count() == base + 1); // 缓冲只占一块
+            static char mid[60];
+            memset(mid, 'm', sizeof(mid));
+            sb.put(m, mid, 60); // 79 > 64 → 2 倍 = 128（恰是尺寸类）
+            CHECK(sb.cap == 128 && sb.p != p64 && h.owns_block(sb.p) && sb.len == 79);
+            CHECK(h.old_raw_count() == base + 1); // 旧块已归还
+            static char big[200];
+            memset(big, 'A', sizeof(big));
+            sb.put(m, big, 200); // 279 > 2×128 → 需求所在的类 320
+            CHECK(sb.cap == 320 && h.owns_block(sb.p) && sb.len == 279);
+            CHECK(h.old_raw_count() == base + 1);
+            bool ok = memcmp(sb.p, "abcdefghijklmnopqrst", 19) == 0 && memcmp(sb.p + 19, mid, 60) == 0;
+            for (int i = 79; i < 279; i++) ok = ok && sb.p[i] == 'A';
+            CHECK(ok);
+        }
+        CHECK(h.old_raw_count() == base); // SbGuard 析构归还
+        {
+            StrBuf sb;
+            sb.init();
+            SbGuard g(m, sb);
+            sb.need(m, 100);
+            CHECK(sb.cap == 112 && h.owns_block(sb.p)); // 类 ≥ 100
+            memset(sb.p, 'x', 112); // 类内零头归缓冲用
+            sb.len = 112;
+            sb.putc1(m, 'y');
+            CHECK(sb.cap == 224 && h.owns_block(sb.p)); // 2 倍 = 224
+            CHECK(sb.len == 113 && sb.p[111] == 'x' && sb.p[112] == 'y');
+        }
+        { // 逐段追加跨 64/128；finish 建串后缓冲归还
+            StrBuf sb;
+            sb.init();
+            SbGuard g(m, sb);
+            for (int i = 0; i < 60; i++) sb.put(m, "ab", 2);
+            CHECK(sb.cap == 128 && h.owns_block(sb.p));
+            Str* s = sb.finish(m); // 此后到断言结束无分配
+            CHECK(s->len == 120 && s->data[119] == 'b' && sb.p == nullptr);
+            CHECK(h.old_raw_count() == base);
+        }
+        { // 池内起点翻倍越过上限：448 → 896 回落 alloc_fn，内容随迁、旧块归还
+            StrBuf sb;
+            sb.init();
+            SbGuard g(m, sb);
+            sb.need(m, 400);
+            CHECK(sb.cap == 448 && h.owns_block(sb.p));
+            for (uint32_t i = 0; i < 448; i++) sb.p[i] = (char)(i * 7 + 3);
+            sb.len = 448;
+            sb.putc1(m, 'Z');
+            CHECK(sb.cap == 896 && !h.owns_block(sb.p) && sb.len == 449);
+            bool ok = sb.p[448] == 'Z';
+            for (uint32_t i = 0; i < 448; i++) ok = ok && sb.p[i] == (char)(i * 7 + 3);
+            CHECK(ok);
+            CHECK(h.old_raw_count() == base);
+        }
+        {
+            StrBuf sb;
+            sb.init();
+            SbGuard g(m, sb);
+            sb.need(m, 600);
+            CHECK(sb.cap == 600 && !h.owns_block(sb.p)); // 超过上限：alloc_fn 原样
+        }
+        m.gc.pool_off = 1;
+        {
+            StrBuf sb;
+            sb.init();
+            SbGuard g(m, sb);
+            sb.put(m, "abc", 3);
+            CHECK(sb.cap == 64 && !h.owns_block(sb.p)); // 池关闭：下限仍 64、不取整到类、走 alloc_fn
+            sb.put(m, "defg", 4);
+            CHECK(sb.cap == 64 && !h.owns_block(sb.p) && sb.len == 7);
+        }
+        m.gc.pool_off = 0;
+        {
+            StrBuf sb;
+            sb.init();
+            SbGuard g(m, sb);
+            sb.put(m, "abc", 3);
+            CHECK(sb.cap == 64 && h.owns_block(sb.p));
+            m.gc.pool_off = 1; // 池内块增长时池已关：按地址识别，旧块归还池、新块走 alloc_fn
+            static char fill61[61];
+            memset(fill61, 'q', sizeof(fill61));
+            sb.put(m, fill61, 61); // 恰好填满 64，不增长、仍是池内块
+            CHECK(sb.cap == 64 && sb.len == 64 && h.owns_block(sb.p));
+            sb.put(m, "xy", 2); // 66 > 64 → 2 倍 = 128
+            CHECK(!h.owns_block(sb.p) && sb.cap == 128 && sb.len == 66);
+            bool ok = memcmp(sb.p, "abc", 3) == 0;
+            for (int i = 3; i < 64; i++) ok = ok && sb.p[i] == 'q';
+            ok = ok && sb.p[64] == 'x' && sb.p[65] == 'y';
+            CHECK(ok);
+            m.gc.pool_off = 0;
+            CHECK(h.old_raw_count() == base);
+        }
+        m.tb.nofail = 1; // traceback 缓冲：不抛错扩容同路
+        m.tb.put(m, "xyz", 3);
+        CHECK(m.tb.cap == 64 && m.tb.len == 3 && h.owns_block(m.tb.p));
+        m.tb.free_buf(m);
+        CHECK(m.tb.p == nullptr && h.old_raw_count() == base);
+        m.tb.nofail = 0;
+        vm_destroy(vm);
+    }
+    { // vm.tb 留着池内缓冲时销毁 VM：缓冲必须先于堆释放（回归：曾在 gc_heap_destroy 之后才释放）
+        VM* vm = vm_create();
+        vm->tb.nofail = 1;
+        vm->tb.put(*vm, "traceback", 9);
+        CHECK(vm->tb.cap == 64 && vm->gc.heap && vm->gc.heap->owns_block(vm->tb.p));
+        vm_destroy(vm);
+    }
+    mark("[sb-blocks] done\n");
+}
+
 // P1-2：搬迁不再 bump type_dict_epoch；attr cache 与 mro/hook 缓存跨 minor 保持有效
 static void test_epoch_attr_cache() {
   mark("[epoch-cache] enter\n");
@@ -9034,6 +9166,7 @@ int main(int argc, char** argv) {
     {"dict_fast_path", test_dict_fast_path},
     {"pool_payload", test_pool_payload},
     {"inline_cap", test_inline_cap},
+    {"strbuf_blocks", test_strbuf_blocks},
     {"epoch_attr_cache", test_epoch_attr_cache},
     {"ic_epoch_split", test_ic_epoch_split},
     {"quickening_ff_list", test_quickening_ff_list},
