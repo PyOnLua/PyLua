@@ -285,6 +285,8 @@ static void ser_proto(Writer &w, Proto *p, bool strip) {
             break;
         case OP_FORITER_LIST:
         case OP_FORITER_TUPLE:
+        case OP_FORITER_BYTES:
+        case OP_FORITER_BYTEARRAY:
             ci = (Instruction)((ci & ~0x7Fu) | OP_FORITER);
             break;
         case OP_LEN_LIST:
@@ -821,8 +823,9 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
     // VM 运行时只校验 LOADK/CLOSURE/属性名；upvalue 与跳转目标缺失校验会让畸形 .plc 越界。
     for (uint32_t i = 0; i < ncode; i++) {
         Instruction inst = code_at(i);
-        if (i_op(inst) >= OP_ADD_II)
-            return nullptr; // 禁止 .plc 注入运行时 quickened 特化指令
+        Op iop = (Op)i_op(inst);
+        if (iop >= OP_ADD_II && iop != OP_SLICE_GET)
+            return nullptr; // 禁止 .plc 注入运行时 quickened 特化指令（OP_SLICE_GET 是编译器发射的正常指令）
         // 寄存器域：任何指令触及的最高寄存器必须落在帧内（畸形 .plc 的 A/B/C 可指向帧外，
         // VM 不做逐指令寄存器校验——越界写会污染相邻帧）。
         if (pyl_inst_reg_hi(inst) > (int)maxstack)

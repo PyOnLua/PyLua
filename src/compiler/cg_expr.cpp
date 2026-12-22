@@ -1427,24 +1427,27 @@ int Codegen::gen_slice_sub(FnState *fs, Node *e) {
     if (err.msg.size())
         return 0;
     Node *s = e->b;
-    int f = fs->reg();
-    fs->emit(mk_iABx(OP_GETGLOBAL, f, fs->kstr(fs->intern_c("slice"))));
-    int base = f + 1;
+    int dst = fs->reg(); // 连续 4 槽：dst=结果、dst+1..dst+3=start/stop/step
+    if (err.msg.size())
+        return 0;
+    if (dst + 3 >= 250) {
+        err = {fs->cur_line, "too many registers"};
+        return 0;
+    }
     for (int i = 0; i < 3; i++) {
         Node *part = i == 0 ? s->a : i == 1 ? s->b : s->c;
         if (part) {
-            exp_to(fs, part, base + i);
+            exp_to(fs, part, dst + 1 + i);
             if (err.msg.size())
                 return 0;
         } else {
-            fs->emit(mk_iABC(OP_LOADNIL, base + i, 0, 0));
-            fs->nregs = base + i + 1;
+            fs->emit(mk_iABC(OP_LOADNIL, dst + 1 + i, 0, 0));
+            fs->nregs = dst + 2 + i;
         }
     }
-    fs->emit(mk_iABC(OP_CALL, f, 4, 0));
-    fs->emit(mk_iABC(OP_GETTABLE, obj, obj, f));
-    fs->nregs = obj + 1;
-    return obj;
+    fs->emit(mk_iABC(OP_SLICE_GET, dst, obj, 0));
+    fs->nregs = dst + 1;
+    return dst;
 }
 
 // 目标语境的 slice 构造（l[1:3] = x / del l[1:3]）：返回 slice 对象寄存器

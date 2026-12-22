@@ -415,6 +415,40 @@ static Value bytes_ctor(VM &vm, bool mut, uint32_t args_base, Value a0, int narg
         b->hash = 0;
         return v_ptrv(b);
     }
+    if (v_is_ptr(a0) && (v_ptr(a0)->tt == T_LIST || v_ptr(a0)->tt == T_TUPLE)) {
+        // list/tuple 直写快路径：元素转换全走 v_as_int64（无用户代码），免 T_ITER + 逐字节 push + 末尾拷贝
+        GCObject *seq = v_ptr(a0);
+        uint32_t n = seq->tt == T_LIST ? ((List *)seq)->size : ((Tuple *)seq)->len;
+        if (n <= 0x3FFFFFFFu) {
+            auto at = [&](uint32_t i) -> Value {
+                GCObject *o = v_ptr(a0);
+                return o->tt == T_LIST ? ((List *)o)->items[i] : ((Tuple *)o)->items[i];
+            };
+            if (mut) {
+                ByteArray *b = pyl_new_bytearray(vm, nullptr, 0);
+                if (n)
+                    bytearray_reserve(vm, b, n);
+                for (uint32_t i = 0; i < n; i++) {
+                    int64_t bv;
+                    if (!v_as_int64(vm, at(i), &bv) || bv < 0 || bv > 255)
+                        pyl_error(vm, EXC_VALUE, "bytes must be in range(0, 256)");
+                    b->data[i] = (uint8_t)bv;
+                }
+                b->size = n;
+                return v_ptrv(b);
+            }
+            Bytes *out = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + n);
+            out->hash = 0;
+            for (uint32_t i = 0; i < n; i++) {
+                int64_t bv;
+                if (!v_as_int64(vm, at(i), &bv) || bv < 0 || bv > 255)
+                    pyl_error(vm, EXC_VALUE, "bytes must be in range(0, 256)");
+                out->data[i] = (char)bv;
+            }
+            out->len = n;
+            return v_ptrv(out);
+        }
+    }
     // 迭代组装：先入 bytearray（跨迭代挂根），immutable 收尾一次转 Bytes
     Root<Value> pb(vm, v_ptrv(pyl_new_bytearray(vm, nullptr, 0))); // 跨迭代（iternext 可重入）保活
     {

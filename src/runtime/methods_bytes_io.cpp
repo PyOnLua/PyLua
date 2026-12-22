@@ -797,18 +797,22 @@ static Value m_bl_decode(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw)
         pyl_codec_decode(vm, v_bl_data(self), v_bl_len(self), (Str *)v_ptr(penc.get()), (Str *)v_ptr(perrs.get())));
 }
 static Value m_bl_hex(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
+    (void)args_base;
     (void)nargs;
     Value self = MSELF;
+    uint32_t n = v_bl_len(self);
+    if (n > 0x7FFFFFFFu / 2)
+        pyl_error(vm, EXC_OVERFLOW, "hex string too large");
     const char *H = PYL_HEX_LC;
-    StrBuf sb;
-    sb.init();
-    SbGuard sbg(vm, sb);
-    for (uint32_t i = 0; i < v_bl_len(self); i++) {
-        uint8_t d = v_bl_data(self)[i];
-        sb.putc1(vm, H[d >> 4]);
-        sb.putc1(vm, H[d & 15]);
+    const uint8_t *d = v_bl_data(self);
+    Str *out = pyl_str_alloc(vm, n * 2, false); // 十六进制字符全 ASCII
+    char *w = out->data;
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t b = d[i];
+        w[2 * i] = H[b >> 4];
+        w[2 * i + 1] = H[b & 15];
     }
-    return v_ptrv(sb.finish(vm, false));
+    return v_ptrv(pyl_str_finalize(vm, out, n * 2, true));
 }
 // ---- bytes/bytearray find 族：全字节单位，CPython 同义 ----
 // 取针：bytes-like → 指针
@@ -919,25 +923,49 @@ static Value m_bl_upper(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     (void)args_base;
     (void)nargs;
     Value self = MSELF;
-    ByteArray *b = pyl_new_bytearray(vm, v_bl_data(self), v_bl_len(self));
-    for (uint32_t i = 0; i < b->size; i++)
-        if (b->data[i] >= 'a' && b->data[i] <= 'z')
-            b->data[i] = (uint8_t)(b->data[i] - 32);
-    if (v_ptr(self)->tt == T_BYTEARRAY)
+    const uint8_t *d = v_bl_data(self);
+    uint32_t n = v_bl_len(self);
+    if (v_ptr(self)->tt == T_BYTEARRAY) {
+        ByteArray *b = pyl_new_bytearray(vm, d, n);
+        uint8_t *p = b->data;
+        for (uint32_t i = 0; i < n; i++)
+            if (p[i] >= 'a' && p[i] <= 'z')
+                p[i] = (uint8_t)(p[i] - 32);
         return v_ptrv(b);
-    return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+    }
+    Bytes *out = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + n);
+    out->len = n;
+    out->hash = 0;
+    uint8_t *p = (uint8_t *)out->data;
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t c = d[i];
+        p[i] = (c >= 'a' && c <= 'z') ? (uint8_t)(c - 32) : c;
+    }
+    return v_ptrv(out);
 }
 static Value m_bl_lower(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     (void)args_base;
     (void)nargs;
     Value self = MSELF;
-    ByteArray *b = pyl_new_bytearray(vm, v_bl_data(self), v_bl_len(self));
-    for (uint32_t i = 0; i < b->size; i++)
-        if (b->data[i] >= 'A' && b->data[i] <= 'Z')
-            b->data[i] = (uint8_t)(b->data[i] + 32);
-    if (v_ptr(self)->tt == T_BYTEARRAY)
+    const uint8_t *d = v_bl_data(self);
+    uint32_t n = v_bl_len(self);
+    if (v_ptr(self)->tt == T_BYTEARRAY) {
+        ByteArray *b = pyl_new_bytearray(vm, d, n);
+        uint8_t *p = b->data;
+        for (uint32_t i = 0; i < n; i++)
+            if (p[i] >= 'A' && p[i] <= 'Z')
+                p[i] = (uint8_t)(p[i] + 32);
         return v_ptrv(b);
-    return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+    }
+    Bytes *out = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + n);
+    out->len = n;
+    out->hash = 0;
+    uint8_t *p = (uint8_t *)out->data;
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t c = d[i];
+        p[i] = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
+    }
+    return v_ptrv(out);
 }
 static Value m_bl_replace(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     MNEED(2, "replace");
@@ -951,62 +979,210 @@ static Value m_bl_replace(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     int64_t count = -1;
     if (MNARG(3) && !v_as_int64(vm, MARG(3), &count))
         pyl_error(vm, EXC_TYPE, "replace count must be int");
-    const uint8_t *sd = v_bl_data(self); // self 栈根 + 非搬移 GC：跨分配稳定（同 str.replace）
+    bool self_is_ba = v_ptr(self)->tt == T_BYTEARRAY;
+    const uint8_t *sd = v_bl_data(self); // self 栈根；下面无用户代码（_replace 参数已取完）
     uint32_t sl = v_bl_len(self);
-    ByteArray *b = pyl_new_bytearray(vm, nullptr, 0);
-    uint32_t i = 0;
-    int64_t done = 0;
-    if (olen == 0) {
-        // 空旧串（CPython 语义）：每字节前插入 to、末尾再补一次
-        while (true) {
-            if (count < 0 || done < count) {
-                for (uint32_t k = 0; k < nlen; k++)
-                    bytearray_push(vm, b, nd[k]);
-                done++;
-            }
-            if (i >= sl)
-                break;
-            bytearray_push(vm, b, sd[i]);
-            i++;
+    Bytes *outb = nullptr;
+    ByteArray *ba = nullptr;
+    auto alloc_out = [&](uint32_t total) -> uint8_t * {
+        if (self_is_ba) {
+            ba = pyl_new_bytearray(vm, nullptr, 0);
+            if (total)
+                bytearray_reserve(vm, ba, total);
+            ba->size = total;
+            return ba->data;
         }
-        if (v_ptr(self)->tt == T_BYTEARRAY)
-            return v_ptrv(b);
-        return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
-    }
-    auto put = [&](const uint8_t *p, uint32_t n) { // 段拷入累积缓冲（64 位需求量防回绕 + reserve 后取针）
-        uint64_t need = (uint64_t)b->size + n;
-        if (need > 0x7FFFFFFFull)
-            pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
-        bytearray_reserve(vm, b, (uint32_t)need);
-        if (n)
-            memcpy(b->data + b->size, p, n);
-        b->size += n;
+        outb = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)total);
+        outb->len = total;
+        outb->hash = 0;
+        return (uint8_t *)outb->data;
     };
-    while (i < sl) {
-        int64_t hit = -1;
-        if (count < 0 || done < count)
-            hit = strfind::fastsearch((const char *)sd + i, (int64_t)sl - (int64_t)i, (const char *)od, (int64_t)olen,
-                                      INT64_MAX, strfind::FAST_SEARCH);
-        if (hit < 0) { // 无更多命中（或已达 count 上限）：余段整体拷入
-            put(sd + i, sl - i);
-            break;
+    auto ret = [&]() -> Value { return self_is_ba ? v_ptrv(ba) : v_ptrv(outb); };
+    if (olen == 0) {
+        // 空旧串（CPython 语义）：每字节前插入 to、末尾再补一次（受 count 限制）
+        uint64_t ins = count < 0 ? (uint64_t)sl + 1
+                                 : (count == 0 ? 0
+                                               : ((uint64_t)count < (uint64_t)sl + 1 ? (uint64_t)count
+                                                                                     : (uint64_t)sl + 1));
+        uint64_t total = (uint64_t)sl + ins * (uint64_t)nlen;
+        if (total > 0x7FFFFFFFull)
+            pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
+        uint8_t *dst = alloc_out((uint32_t)total);
+        uint32_t w = 0;
+        for (uint32_t k = 0; k < sl; k++) {
+            if (ins) {
+                if (nlen)
+                    memcpy(dst + w, nd, nlen);
+                w += nlen;
+                ins--;
+            }
+            dst[w++] = sd[k];
         }
-        put(sd + i, (uint32_t)hit);
-        put(nd, nlen);
-        i += (uint32_t)hit + olen;
-        done++;
+        while (ins) {
+            if (nlen)
+                memcpy(dst + w, nd, nlen);
+            w += nlen;
+            ins--;
+        }
+        return ret();
     }
-    if (v_ptr(self)->tt == T_BYTEARRAY)
-        return v_ptrv(b);
-    return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+    if (olen == nlen) { // 等长：拷贝一次后在副本上原位替换（命中扫描只跑一遍）
+        uint8_t *dst = alloc_out(sl);
+        if (sl)
+            memcpy(dst, sd, sl);
+        if (count != 0 && sl >= olen) {
+            uint32_t pos = 0;
+            int64_t done = 0;
+            while (pos <= sl) {
+                int64_t hit = strfind::fastsearch((const char *)dst + pos, (int64_t)sl - (int64_t)pos,
+                                                  (const char *)od, (int64_t)olen, INT64_MAX, strfind::FAST_SEARCH);
+                if (hit < 0)
+                    break;
+                uint32_t h = (uint32_t)hit;
+                memcpy(dst + pos + h, nd, nlen);
+                pos += h + olen;
+                done++;
+                if (count > 0 && done >= count)
+                    break;
+            }
+        }
+        return ret();
+    }
+    // 长度变化：先扫一遍计命中数并求总长（受 count 限制），再一次分配后第二遍填段
+    uint64_t total = sl;
+    uint32_t hits = 0;
+    if (count != 0) {
+        uint32_t pos = 0;
+        int64_t done = 0;
+        while (pos <= sl) {
+            int64_t hit = strfind::fastsearch((const char *)sd + pos, (int64_t)sl - (int64_t)pos, (const char *)od,
+                                              (int64_t)olen, INT64_MAX, strfind::FAST_SEARCH);
+            if (hit < 0)
+                break;
+            if (nlen >= olen) {
+                total += (uint64_t)(nlen - olen);
+                if (total > 0x7FFFFFFFull)
+                    pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
+            } else {
+                total -= (uint64_t)(olen - nlen);
+            }
+            hits++;
+            done++;
+            pos += (uint32_t)hit + olen;
+            if (count > 0 && done >= count)
+                break;
+        }
+    }
+    uint8_t *dst = alloc_out((uint32_t)total);
+    uint32_t w = 0, pos = 0;
+    if (hits) {
+        for (uint32_t j = 0; j < hits; j++) {
+            int64_t hit = strfind::fastsearch((const char *)sd + pos, (int64_t)sl - (int64_t)pos, (const char *)od,
+                                              (int64_t)olen, INT64_MAX, strfind::FAST_SEARCH);
+            if (hit < 0)
+                break;
+            uint32_t h = (uint32_t)hit;
+            if (h) {
+                memcpy(dst + w, sd + pos, h);
+                w += h;
+            }
+            if (nlen) {
+                memcpy(dst + w, nd, nlen);
+                w += nlen;
+            }
+            pos += h + olen;
+        }
+    }
+    if (pos < sl) {
+        memcpy(dst + w, sd + pos, sl - pos);
+        w += sl - pos;
+    }
+    (void)w;
+    return ret();
 }
 static Value m_bl_join(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     MNEED(1, "join");
     (void)nargs;
     Value self = MSELF;
     bool self_is_ba = v_ptr(self)->tt == T_BYTEARRAY; // 类型不变；先取，循环后不再解引用裸 self
+    Value seq = MARG(1);
+    if (v_is_ptr(seq) && (v_ptr(seq)->tt == T_LIST || v_ptr(seq)->tt == T_TUPLE)) {
+        // list/tuple 直接快路径：校验 + 求总长 + 一次分配结果，免 parts 列表拷贝与 bytearray→bytes 二次拷贝
+        auto seq_len = [&]() -> uint32_t {
+            GCObject *o = v_ptr(seq);
+            return o->tt == T_LIST ? ((List *)o)->size : ((Tuple *)o)->len;
+        };
+        auto seq_at = [&](uint32_t i) -> Value {
+            GCObject *o = v_ptr(seq);
+            return o->tt == T_LIST ? ((List *)o)->items[i] : ((Tuple *)o)->items[i];
+        };
+        uint32_t seqlen = seq_len();
+        if (seqlen == 0) {
+            if (self_is_ba)
+                return v_ptrv(pyl_new_bytearray(vm, nullptr, 0));
+            return v_ptrv(pyl_new_bytes(vm, nullptr, 0));
+        }
+        if (!self_is_ba && seqlen == 1) {
+            Value it = seq_at(0);
+            if (v_is_ptr(it) && v_ptr(it)->tt == T_BYTES)
+                return it; // CPython：单元素且为精确 bytes 时返回原对象
+        }
+        uint32_t sep_len = v_bl_len(self);
+        const uint8_t *sep_data = sep_len ? v_bl_data(self) : nullptr;
+        uint64_t total = 0;
+        for (uint32_t j = 0; j < seqlen; j++) {
+            Value it = seq_at(j);
+            if (!v_is_byteslike(it))
+                pyl_error(vm, EXC_TYPE, "sequence item %u: expected a bytes-like object, %s found", j,
+                          pyl_type_name(vm, it));
+            if (j && sep_len) {
+                total += sep_len;
+                if (total > 0x7FFFFFFFull)
+                    pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
+            }
+            total += v_bl_len(it);
+            if (total > 0x7FFFFFFFull)
+                pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
+        }
+        uint32_t total32 = (uint32_t)total;
+        if (self_is_ba) {
+            ByteArray *b = pyl_new_bytearray(vm, nullptr, 0);
+            if (total32)
+                bytearray_reserve(vm, b, total32);
+            uint32_t w = 0;
+            for (uint32_t j = 0; j < seqlen; j++) {
+                if (j && sep_len) {
+                    memcpy(b->data + w, sep_data, sep_len);
+                    w += sep_len;
+                }
+                Value it = seq_at(j);
+                uint32_t n = v_bl_len(it);
+                if (n)
+                    memcpy(b->data + w, v_bl_data(it), n);
+                w += n;
+            }
+            b->size = w;
+            return v_ptrv(b);
+        }
+        Bytes *out = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + total32);
+        out->len = total32;
+        out->hash = 0;
+        uint32_t w = 0;
+        for (uint32_t j = 0; j < seqlen; j++) {
+            if (j && sep_len) {
+                memcpy(out->data + w, sep_data, sep_len);
+                w += sep_len;
+            }
+            Value it = seq_at(j);
+            uint32_t n = v_bl_len(it);
+            if (n)
+                memcpy(out->data + w, v_bl_data(it), n);
+            w += n;
+        }
+        return v_ptrv(out);
+    }
     Root<Bytes> sep(vm, pyl_new_bytes(vm, v_bl_data(self), v_bl_len(self)));
-    IterGuard ig(vm, MARG(1)); // 迭代器+元素双根（生成器源跨 resume）
+    IterGuard ig(vm, seq); // 迭代器+元素双根（生成器源跨 resume）
     Root<List> parts(vm, pyl_new_list(vm));
     uint32_t idx = 0;
     Value out;
@@ -1019,31 +1195,59 @@ static Value m_bl_join(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         list_push(vm, parts, out); // bytes-like 元素入根表（旧版靠 ig 持当前元素）
         idx++;
     }
+    if (!self_is_ba && parts->size == 1) {
+        Value it = parts->items[0];
+        if (v_is_ptr(it) && v_ptr(it)->tt == T_BYTES)
+            return it; // 同 list/tuple 快路径：单元素精确 bytes 返回原对象
+    }
+    uint32_t sep_len = sep->len;
     uint64_t total = 0;
     for (uint32_t i = 0; i < parts->size; i++) {
-        if (i && sep->len)
-            total += sep->len;
+        if (i && sep_len) {
+            total += sep_len;
+            if (total > 0x7FFFFFFFull)
+                pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
+        }
         total += v_bl_len(parts->items[i]);
+        if (total > 0x7FFFFFFFull)
+            pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
     }
-    if (total > 0x7FFFFFFFull)
-        pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
-    ByteArray *b = pyl_new_bytearray(vm, nullptr, 0);
-    bytearray_reserve(vm, b, (uint32_t)total); // 单次预置——拷贝相零再分配（owner 裸针同 bl_replace 范式）
+    uint32_t total32 = (uint32_t)total;
+    if (self_is_ba) {
+        ByteArray *b = pyl_new_bytearray(vm, nullptr, 0);
+        if (total32)
+            bytearray_reserve(vm, b, total32);
+        uint32_t w = 0;
+        for (uint32_t i = 0; i < parts->size; i++) {
+            if (i && sep_len) {
+                memcpy(b->data + w, sep->data, sep_len);
+                w += sep_len;
+            }
+            Value pv = parts->items[i];
+            uint32_t n = v_bl_len(pv);
+            if (n)
+                memcpy(b->data + w, v_bl_data(pv), n);
+            w += n;
+        }
+        b->size = w;
+        return v_ptrv(b);
+    }
+    Bytes *outb = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + total32);
+    outb->len = total32;
+    outb->hash = 0;
     uint32_t w = 0;
     for (uint32_t i = 0; i < parts->size; i++) {
-        Value pv = parts->items[i];
-        if (i && sep->len) {
-            memcpy(b->data + w, sep->data, sep->len);
-            w += sep->len;
+        if (i && sep_len) {
+            memcpy(outb->data + w, sep->data, sep_len);
+            w += sep_len;
         }
+        Value pv = parts->items[i];
         uint32_t n = v_bl_len(pv);
-        memcpy(b->data + w, v_bl_data(pv), n);
+        if (n)
+            memcpy(outb->data + w, v_bl_data(pv), n);
         w += n;
     }
-    b->size = w;
-    if (self_is_ba)
-        return v_ptrv(b);
-    return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+    return v_ptrv(outb);
 }
 // 前缀/后缀判定（byte 单位窗；元素须 bytes 族——int/memoryview 不收，异于 find 族）
 static bool bl_prefix_match(Value self, Value pfx, bool front, int64_t st, int64_t en) {
@@ -1130,6 +1334,10 @@ static Value m_bl_split(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     List *out = pyl_new_list(vm);        // 必须在参数求值之后分配：否则 fresh 列表跨重入无根
     const uint8_t *sd = v_bl_data(self); // 参数求值之后取：__index__ 可能 extend/缩容使缓冲搬迁
     uint32_t sl = v_bl_len(self);
+    const bool self_is_ba = v_ptr(self)->tt == T_BYTEARRAY;
+    auto mkpart = [&](const uint8_t *p, uint32_t n) -> Value {
+        return self_is_ba ? v_ptrv(pyl_new_bytearray(vm, p, n)) : v_ptrv(pyl_new_bytes(vm, p, n));
+    };
     bool by_sep = MNARG(1) && MARG(1) != VAL_NONE;
     if (!by_sep) { // 空白切（ASCII 空白集）
         auto isws = [](uint8_t c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0b || c == 0x0c; };
@@ -1143,12 +1351,12 @@ static Value m_bl_split(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
             uint32_t st = i;
             if (maxsplit >= 0 && cuts >= maxsplit) { // 上限：余段保留尾部空白
                 if (st < sl)
-                    list_push(vm, out, bl_ret(vm, self, sd + st, sl - st));
+                    list_push(vm, out, mkpart(sd + st, sl - st));
                 return v_ptrv(out);
             }
             while (i < sl && !isws(sd[i]))
                 i++;
-            list_push(vm, out, bl_ret(vm, self, sd + st, i - st));
+            list_push(vm, out, mkpart(sd + st, i - st));
             cuts++;
         }
         return v_ptrv(out);
@@ -1162,20 +1370,38 @@ static Value m_bl_split(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     const uint8_t *spd = v_bl_data(sep);
     uint32_t i = 0;
     int64_t cuts = 0;
+    if (spl == 1) { // 单字节分隔符：直接 find_char（长余量走 memchr），免每段一次 fastsearch 分派
+        char ch = (char)spd[0];
+        while (true) {
+            if (maxsplit >= 0 && cuts >= maxsplit) {
+                list_push(vm, out, mkpart(sd + i, sl - i));
+                return v_ptrv(out);
+            }
+            int64_t hit = strfind::find_char((const char *)sd + i, (int64_t)sl - (int64_t)i, ch);
+            if (hit < 0) { // 无更多定界：余段入列
+                list_push(vm, out, mkpart(sd + i, sl - i));
+                return v_ptrv(out);
+            }
+            uint32_t pos = i + (uint32_t)hit;
+            list_push(vm, out, mkpart(sd + i, pos - i));
+            i = pos + 1;
+            cuts++;
+        }
+    }
     while (true) {
         if (maxsplit >= 0 && cuts >= maxsplit) {
-            list_push(vm, out, bl_ret(vm, self, sd + i, sl - i));
+            list_push(vm, out, mkpart(sd + i, sl - i));
             return v_ptrv(out);
         }
         uint32_t st = i;
         int64_t hit = strfind::fastsearch((const char *)sd + i, (int64_t)sl - (int64_t)i, (const char *)spd,
                                           (int64_t)spl, INT64_MAX, strfind::FAST_SEARCH);
         if (hit < 0) { // 无更多定界：余段入列
-            list_push(vm, out, bl_ret(vm, self, sd + st, sl - st));
+            list_push(vm, out, mkpart(sd + i, sl - i));
             return v_ptrv(out);
         }
         i += (uint32_t)hit;
-        list_push(vm, out, bl_ret(vm, self, sd + st, i - st));
+        list_push(vm, out, mkpart(sd + st, i - st));
         i += spl;
         cuts++;
     }
@@ -1186,8 +1412,9 @@ static Value m_bl_split(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 static inline bool hex_isspace(uint8_t c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
 }
-static void parse_hex_into(VM &vm, const uint8_t *p, uint32_t n, ByteArray *b) {
-    uint32_t i = 0;
+// 预分配缓冲直写：out 容量须 >= n/2（奇数/空白输入的产出不会超过 n/2），返回实际字节数。
+static uint32_t parse_hex_into(VM &vm, const uint8_t *p, uint32_t n, uint8_t *out) {
+    uint32_t i = 0, w = 0;
     while (i < n) {
         while (i < n && hex_isspace(p[i]))
             i++;
@@ -1203,8 +1430,9 @@ static void parse_hex_into(VM &vm, const uint8_t *p, uint32_t n, ByteArray *b) {
         if (bot < 0)
             pyl_error(vm, EXC_VALUE, "non-hexadecimal number found in fromhex() arg at position %u", i);
         i++;
-        bytearray_push(vm, b, (uint8_t)((top << 4) | bot));
+        out[w++] = (uint8_t)((top << 4) | bot);
     }
+    return w;
 }
 // fromhex 实参取串：str 或 buffer（bytes/bytearray/memoryview；3.15 起接受 bytes-like）
 static void fromhex_arg(VM &vm, Value v, const uint8_t **p, uint32_t *n, Value *keep) {
@@ -1240,9 +1468,15 @@ static Value m_bytes_fromhex(VM &vm, uint32_t args_base, int nargs, Handle<Dict>
     Value keep = VAL_NONE;
     fromhex_arg(vm, ARG(0), &p, &n, &keep);
     // nogc: keep（memview 扁平化产物）与 b 未根，但到使用/返回之间无 safepoint
-    ByteArray *b = pyl_new_bytearray(vm, nullptr, 0);
-    parse_hex_into(vm, p, n, b);
-    return v_ptrv(pyl_new_bytes(vm, b->data, b->size));
+    uint32_t maxout = n / 2, w = 0;
+    Bytes *b = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + maxout);
+    b->hash = 0;
+    if (n) {
+        uint8_t tmp = 0; // maxout==0（n==1）时不会写出完整字节，仅借用指针走校验/报错
+        w = parse_hex_into(vm, p, n, maxout ? (uint8_t *)b->data : &tmp);
+    }
+    b->len = w;
+    return v_ptrv(b);
 }
 // bytearray.fromhex('6162') → bytearray(b'ab')（Phase A 内建字节原语）
 static Value m_bytearray_fromhex(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -1253,8 +1487,15 @@ static Value m_bytearray_fromhex(VM &vm, uint32_t args_base, int nargs, Handle<D
     Value keep = VAL_NONE;
     fromhex_arg(vm, ARG(0), &p, &n, &keep);
     // nogc: keep（memview 扁平化产物）与 b 未根，但到使用/返回之间无 safepoint
+    uint32_t maxout = n / 2;
     ByteArray *b = pyl_new_bytearray(vm, nullptr, 0);
-    parse_hex_into(vm, p, n, b);
+    if (maxout) {
+        bytearray_reserve(vm, b, maxout);
+        b->size = parse_hex_into(vm, p, n, b->data);
+    } else if (n) {
+        uint8_t tmp = 0;
+        (void)parse_hex_into(vm, p, n, &tmp); // 同 bytes：n==1 只校验/报错
+    }
     return v_ptrv(b);
 }
 

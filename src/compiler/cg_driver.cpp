@@ -69,6 +69,8 @@ int pyl_inst_reg_hi(Instruction inst) {
     case OP_FORITER:
     case OP_FORITER_LIST:
     case OP_FORITER_TUPLE:
+    case OP_FORITER_BYTES:
+    case OP_FORITER_BYTEARRAY:
     case OP_SETDEF:
     case OP_SETKWDEF:
     case OP_LIST_APPEND:
@@ -78,6 +80,8 @@ int pyl_inst_reg_hi(Instruction inst) {
         return mx(a, b) + 1;
     case OP_SELF:
         return mx(a + 1, b) + 1;
+    case OP_SLICE_GET:
+        return mx(a + 3, b) + 1;
     case OP_RAISE:
         return (i_k(inst) ? mx(a, b) : a) + 1;
     case OP_NEWLIST:

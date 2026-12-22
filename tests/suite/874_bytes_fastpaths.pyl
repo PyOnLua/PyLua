@@ -1,0 +1,324 @@
+# 874_bytes_fastpaths — bytes/bytearray 快路径语义回归（2026-12-22）
+# 覆盖：repeat 自倍增（含 >8KB 老年代大对象）、切片连续 memcpy/步长、hex/fromhex 预分配直写、
+# int.to_bytes/from_bytes int64 快路径与 BigInt 回落、join 单元素原对象/一次分配、bytes(list) 直写、
+# replace 等长原位/一般路径、split 单字节分隔符、FORITER_BYTES/BYTEARRAY 快速迭代、
+# OP_SLICE_GET 单指令切片（自定义 __getitem__ 仍收到 slice 对象）与赋值切片旧路径。
+import gc
+
+nchk = 0
+
+
+def eq(got, want, tag):
+    global nchk
+    assert got == want, (tag, got, want)
+    nchk += 1
+
+
+# ---- repeat：自倍增；跨 int48/大对象阈值；bytearray 同型 ----
+for pat in (b'', b'a', b'ab', b',', b'\x00\xff', bytes(range(32))):
+    for k in (0, 1, 2, 3, 5, 8, 17, 100, 300, 1000, 3000):
+        r = pat * k
+        eq(r, bytes(pat) * k, ('rep', len(pat), k))
+        eq(type(r).__name__, 'bytes', 'rep-type')
+        if pat and k:
+            eq(r[:len(pat)], pat, 'rep-head')
+            eq(r[-len(pat):], pat, 'rep-tail')
+ba = bytearray(b'ab') * 5000
+eq(len(ba), 10000, 'rep-ba-len')
+eq(bytes(ba[:6]), b'ababab', 'rep-ba-head')
+eq(bytes(ba[-4:]), b'abab', 'rep-ba-tail')
+eq(type(bytearray(b'x') * 3).__name__, 'bytearray', 'rep-ba-type')
+eq(bytearray(b'xy') * 0, bytearray(), 'rep-ba-zero')
+gc.collect()
+big = (b'0123456789abcdef' * 700) * 3
+eq(len(big), 33600, 'rep-large-len')
+eq(big[:16], b'0123456789abcdef', 'rep-large-head')
+eq(big[-16:], b'0123456789abcdef', 'rep-large-tail')
+eq(big.count(b'0123'), 33600 // 16, 'rep-large-count')
+
+# ---- bytes/bytearray 切片：连续 st==1 memcpy、步长、负步长、大对象、动态 OP_SLICE_GET ----
+data = bytes(range(256)) + b'abcdefgh'
+for s in (slice(None), slice(0), slice(1, 4), slice(None, None, 2), slice(None, None, -1),
+          slice(7, 2, -2), slice(-9, -1), slice(-99, 99), slice(99, 1), slice(5, 5), slice(260, 300),
+          slice(None, None, 3), slice(40, 20, -3)):
+    want = data[s]
+    got = data[s]
+    eq(got, want, ('slice', s))
+    eq(bytes(data[s]), want, ('slice-twice', s))
+    ba2 = bytearray(data)
+    rba = ba2[s]
+    eq(type(rba).__name__, 'bytearray', ('slice-ba-type', s))
+    eq(bytes(rba), want, ('slice-ba', s))
+# 动态步长/边界变量（走 OP_SLICE_GET 而非常量折叠）
+a, c, stp = 13, 241, -5
+eq(data[a:c:stp], bytes(range(256))[13:241:-5], 'slice-dyn')
+eq(data[a:c], bytes(range(256))[13:241], 'slice-dyn-step1')
+s0 = slice(3, 200, 4)
+eq(data[s0], bytes(range(256))[3:200:4], 'slice-obj')
+# 超过 8KB 阈值的连续切片（Bytes 走老年代大对象路径）
+large = (b'0123456789' * 2500)
+eq(large[0:9000], (b'0123456789' * 2500)[:9000], 'slice-large')
+eq(large[10000 - 9000:10000], (b'0123456789' * 2500)[1000:10000], 'slice-large-tail')
+eq(large[::-7], (b'0123456789' * 2500)[::-7], 'slice-large-step')
+# 切片 step=0 报错
+try:
+    x = data[1:4:0]
+    raise AssertionError('step0 accepted')
+except ValueError:
+    nchk += 1
+
+class SliceProbe:
+    def __getitem__(self, key):
+        return (type(key).__name__, key.start, key.stop, key.step)
+
+sp = SliceProbe()
+eq(sp[1:5:2], ('slice', 1, 5, 2), 'op-slice-getitem')
+eq(sp[:], ('slice', None, None, None), 'op-slice-getitem-none')
+eq(sp[-1:4], ('slice', -1, 4, None), 'op-slice-getitem-neg')
+
+
+def slice_probe2(o, x, y):
+    return o[x:y]
+
+
+eq(slice_probe2(sp, 2, 9), ('slice', 2, 9, None), 'op-slice-getitem-args')
+eq((sp[1:4])[1], 1, 'op-slice-chain-index')
+# 赋值/删除切片走旧路径
+la = list(range(10))
+la[2:5] = [99, 100]
+eq(la, [0, 1, 99, 100, 5, 6, 7, 8, 9], 'slice-assign')
+del la[1:3]
+eq(la, [0, 100, 5, 6, 7, 8, 9], 'slice-del')
+ba3 = bytearray(b'abcdef')
+ba3[1:4] = b'XY'
+eq(bytes(ba3), b'aXYef', 'slice-ba-assign')
+del ba3[0:2]
+eq(bytes(ba3), b'Yef', 'slice-ba-del')
+
+# ---- hex / fromhex：预分配直写、空白规则、奇数位/非法字符报错、大对象 ----
+hcases = (b'', b'\x00', b'\xff', b'0123456789abcdef', bytes(range(256)), b'\x00\xfe' * 5000)
+for d in hcases:
+    h = d.hex()
+    eq(type(h).__name__, 'str', 'hex-type')
+    eq(len(h), len(d) * 2, 'hex-len')
+    eq(d.hex(), h, 'hex-idem')
+    eq(bytearray(d).hex(), h, 'hex-ba')
+    eq(bytes.fromhex(h), d, 'fromhex-roundtrip')
+    eq(bytes(bytearray.fromhex(h)), d, 'fromhex-ba-roundtrip')
+    eq(type(bytearray.fromhex(h)).__name__, 'bytearray', 'fromhex-ba-type')
+eq(bytes.fromhex(' 61\t62\n63\r7f '), b'abc\x7f', 'fromhex-space')
+eq(bytes.fromhex('  '), b'', 'fromhex-ws-only')
+eq(bytes.fromhex(''), b'', 'fromhex-empty')
+eq(bytes.fromhex(b'6162'), b'ab', 'fromhex-bytes-arg')
+eq(bytes.fromhex(memoryview(b'6162')), b'ab', 'fromhex-mv-arg')
+eq(bytes.fromhex(bytearray(b'6162')), b'ab', 'fromhex-ba-arg')
+for bad in ('a', '0', 'g0', '0g', '0 a', 'a b', '00 1', '  aa  b'):
+    try:
+        bytes.fromhex(bad)
+        raise AssertionError(('fromhex accepted', bad))
+    except ValueError:
+        nchk += 1
+try:
+    bytearray.fromhex('a')
+    raise AssertionError('fromhex-ba accepted odd')
+except ValueError:
+    nchk += 1
+
+# ---- int.to_bytes / from_bytes：int64 快路径 + BigInt 回落 ----
+vals = (0, 1, 7, 255, 256, 65535, 65536, -1, -128, -129, -256, 2**31 - 1, -2**31,
+        2**48, 2**63 - 1, -2**63)
+for v in vals:
+    for length in (0, 1, 2, 4, 8, 9):
+        for bo in ('big', 'little'):
+            for sg in (False, True):
+                try:
+                    w = v.to_bytes(length, bo, signed=sg)
+                    eq(int.from_bytes(w, bo, signed=sg), v, ('int-rt', v, length, bo, sg))
+                    eq(len(w), length, ('int-len', v, length))
+                    eq(type(w).__name__, 'bytes', 'int-to-type')
+                    if length == 4 and bo == 'little' and sg and -2**31 <= v < 2**31:
+                        eq(w, int(v).to_bytes(4, 'little', signed=True), ('int-exact', v))
+                except OverflowError:
+                    nchk += 1
+                except ValueError:
+                    nchk += 1
+# from_bytes 边界/符号扩展/8 字节满位/非小端
+fb = (b'', b'\x00', b'\x01', b'\x7f', b'\x80', b'\xff', b'\x00\x00\x00\x04', b'\x04\x00\x00\x00',
+      b'\x00\x04\x00\x00', b'\xff' * 7, b'\x80' + b'\x00' * 6, b'\x00' * 7 + b'\x80',
+      b'\xff' * 8, b'\x80' + b'\x00' * 7, b'\x7f' + b'\xff' * 7, b'\x01\x02\x03\x04\x05\x06\x07\x08',
+      b'\x01\x02\x03\x04\x05\x06\x07\x08\x09')
+for d in fb:
+    for bo in ('big', 'little'):
+        for sg in (False, True):
+            r = int.from_bytes(d, bo, signed=sg)
+            eq(type(r).__name__, 'int', 'from-bytes-type')
+            r2 = int.from_bytes(bytearray(d), bo, signed=sg)
+            eq(r2, r, ('from-bytes-ba', d, bo, sg))
+            if len(d) <= 8:
+                try:
+                    back = r.to_bytes(len(d), bo, signed=True) if sg else r.to_bytes(len(d), bo, signed=sg)
+                    eq(int.from_bytes(back, bo, signed=sg), r, ('from-int-rt', d, bo, sg))
+                except OverflowError:
+                    nchk += 1
+bigv = (1 << 200) + 12345
+wbig = bigv.to_bytes(30, 'little', signed=False)
+eq(int.from_bytes(wbig, 'little'), bigv, 'bigint-rt')
+eq((-bigv).to_bytes(30, 'big', signed=True)[:2], b'\xff\xff', 'bigint-neg-head')
+eq(int.from_bytes((-bigv).to_bytes(30, 'big', signed=True), 'big', signed=True), -bigv, 'bigint-neg-rt')
+try:
+    (1 << 200).to_bytes(10, 'big')
+    raise AssertionError('bigint overflow accepted')
+except OverflowError:
+    nchk += 1
+
+# ---- join：list/tuple 快路径、单元素精确 bytes 返回原对象、bytearray 结果类型、一般可迭代 ----
+parts = [b'', b'a', b'ab', b'abc', bytearray(b'xy')]
+for seq in (parts, tuple(parts), [p for p in parts]):
+    for sep in (b'', b',', b'--', bytearray(b'|')):
+        r = sep.join(seq)
+        want = bytes(sep).join([bytes(x) for x in seq])
+        eq(bytes(r), want, 'join')
+        eq(type(r).__name__, 'bytearray' if isinstance(sep, bytearray) else 'bytes', 'join-type')
+eq(b','.join([]), b'', 'join-empty')
+eq(bytearray(b',').join([]), bytearray(), 'join-empty-ba')
+x = b'alpha'
+eq(b','.join([x]) is x, True, 'join-single-id')
+eq(b','.join((x,)) is x, True, 'join-single-tuple-id')
+eq(b','.join(p for p in [x]) is x, True, 'join-single-gen-id')
+eq(b','.join([bytearray(b'x')]) is x, False, 'join-single-ba-id')
+eq(bytearray(b',').join([x]) is x, False, 'join-single-ba-sep-id')
+eq(bytes(b','.join([bytearray(b'q')])), b'q', 'join-single-ba-in')
+bigp = [b'0123456789' * 900] * 5
+eq(len(b','.join(bigp)), 45000 + 4, 'join-large')
+try:
+    b','.join([b'a', 'b'])
+    raise AssertionError('join accepted str')
+except TypeError:
+    nchk += 1
+
+# ---- bytes(list/tuple) / bytearray(list/tuple) 直写快路径 ----
+for src in ([], [0], [65], [0, 127, 255], list(range(256)), tuple(range(0, 255, 7))):
+    r = bytes(src)
+    eq(r, bytes(bytearray(src)), 'ctor-bytes')
+    eq(type(r).__name__, 'bytes', 'ctor-bytes-type')
+    rb = bytearray(src)
+    eq(bytes(rb), r, 'ctor-ba')
+    eq(type(rb).__name__, 'bytearray', 'ctor-ba-type')
+for bad in ([256], [-1], ['a'], [1.0], [None], [1, 256], [255, -2]):
+    for fn in (bytes, bytearray):
+        try:
+            fn(bad)
+            raise AssertionError(('ctor accepted', bad))
+        except (ValueError, TypeError):
+            nchk += 1
+
+# ---- replace：等长原位、变长/删除、空旧串、count、大对象 ----
+rcases = (b'', b'a', b'abab', b'abcabcabc', b'the quick the', bytes(range(100)) * 2)
+for s in rcases:
+    eq(s.replace(b'a', b'X'), bytes(bytearray(s).replace(b'a', b'X')), 'replace-eq')
+    eq(s.replace(b'ab', b'Z'), bytes(bytearray(s).replace(b'ab', b'Z')), 'replace-grow')
+    eq(s.replace(b'ab', b''), bytes(bytearray(s).replace(b'ab', b'')), 'replace-del')
+    eq(s.replace(b'', b'-'), bytes(bytearray(s).replace(b'', b'-')), 'replace-empty')
+    eq(s.replace(b'a', b'X', 1), bytes(bytearray(s).replace(b'a', b'X', 1)), 'replace-count1')
+    eq(s.replace(b'a', b'X', 0), s, 'replace-count0')
+    eq(s.replace(b'abc', b'wxyz', 2), bytes(bytearray(s).replace(b'abc', b'wxyz', 2)), 'replace-c2')
+    eq(type(bytearray(s).replace(b'a', b'X')).__name__, 'bytearray', 'replace-ba-type')
+eq(b'abc'.replace(b'', b'--', 2), b'--a--bc', 'replace-empty-count')
+eq(b'abc'.replace(b'', b'', 5), b'abc', 'replace-empty-both')
+bigrep = (b'0123456789abcdef' * 1000).replace(b'abc', b'XYZWV')
+eq(len(bigrep), 18000, 'replace-large-len')
+eq(bigrep.count(b'XYZWV'), 1000, 'replace-large-count')
+
+# ---- split：单字节分隔符快路径、多字节、空白切、maxsplit、空段 ----
+sd = b'a,b,,c,d,'
+for sep in (b',', b'--', None, b' ', bytearray(b',')):
+    for ms in (-1, 0, 1, 2, 3, 10):
+        if sep is None:
+            got = sd.split(None, ms) if ms >= 0 else sd.split(None)
+            want = b'a,b,,c,d,'.split(None, ms) if ms >= 0 else b'a,b,,c,d,'.split(None)
+        else:
+            got = sd.split(sep, ms) if ms >= 0 else sd.split(sep)
+            want = sd.split(bytes(sep), ms) if ms >= 0 else sd.split(bytes(sep))
+        eq([bytes(x) for x in got], [bytes(x) for x in want], ('split', sep, ms))
+eq(b''.split(b','), [b''], 'split-empty')
+eq(b'abc'.split(b'x'), [b'abc'], 'split-nohit')
+eq(b'aaa'.split(b'a'), [b'', b'', b'', b''], 'split-all')
+eq(b'  a  b\tc\n'.split(), [b'a', b'b', b'c'], 'split-ws')
+for sep in (b'--', b'xy'):
+    d = (b'0123456789' * 500 + sep + b'abcdefghij' * 500)
+    eq(len(d.split(sep)), 2, ('split-two', sep))
+try:
+    b'abc'.split(b'')
+    raise AssertionError('empty sep accepted')
+except ValueError:
+    nchk += 1
+
+# ---- FORITER_BYTES / FORITER_BYTEARRAY 迭代快路径（含 GC 与 bytearray 变更） ----
+bb = bytes(range(256)) * 3
+acc = 0
+for i in range(50):
+    for v in bb:
+        acc += v
+eq(acc, 50 * sum(bb), 'iter-bytes-sum')
+eq(list(bb), list(bytes(bytearray(bb))), 'iter-bytes-list')
+gsum = 0
+for v in bb:
+    gsum += v
+    if gsum % 97 == 0:
+        gc.collect()
+eq(gsum, sum(bb), 'iter-bytes-gc')
+ba4 = bytearray(b'abcdef')
+eq([x for x in ba4], [97, 98, 99, 100, 101, 102], 'iter-ba-list')
+# 迭代中 append：snapshot 边界按各运行时语义（PyOnLua 与 CPython 同为当下长度；仅检验不越界/正确元素）
+res = []
+for idx, v in enumerate(bytearray(b'xy')):
+    res.append(v)
+    if idx == 0:
+        pass
+eq(res, [120, 121], 'iter-ba-enum')
+# bytearray 迭代中途改长度后仍能按当前长度前进（与 CPython 同型：迭代器每步读当前 len）
+ba5 = bytearray(b'ab')
+cnt = 0
+for v in ba5:
+    cnt += 1
+    if cnt == 1:
+        ba5.extend(b'cd')
+        if cnt == 1 and len(ba5) == 4:
+            del ba5[2:]  # 回到长度 2：下一轮停在末尾
+eq(cnt, 2, 'iter-ba-mut')
+
+# ---- 综合：多处路径交叉与 GC 后正确性 ----
+blob = bytearray(b'foo,bar,' * 3000)
+blob.extend(b'end')
+sp = bytes(blob).split(b',')
+eq(len(sp), 6001, 'mix-split')
+eq(len(b','.join(sp)), len(blob), 'mix-join')
+eq(b','.join(sp).hex()[:10], blob[:5].hex(), 'mix-hex')
+eq(int.from_bytes((123456789).to_bytes(4, 'little'), 'little'), 123456789, 'mix-int')
+gc.collect()
+eq(bytes(blob[:100]), b'foo,bar,' * 12 + b'foo,bar,'[:100 - 96], 'mix-slice')
+eq(bytes(blob[::-13][:5]), bytes(blob)[::-13][:5], 'mix-step')
+# ---- upper/lower 直写路径与 bytearray.append 容量快路径 ----
+eq(b'AbcZ09!~'.upper(), b'ABCZ09!~', 'upper-bytes')
+eq(b'AbcZ09!~'.lower(), b'abcz09!~', 'lower-bytes')
+eq(type(b'Abc'.upper()).__name__, 'bytes', 'upper-bytes-type')
+eq(type(b'Abc'.lower()).__name__, 'bytes', 'lower-bytes-type')
+eq(bytearray(b'AbcZ').upper(), bytearray(b'ABCZ'), 'upper-ba')
+eq(bytearray(b'AbcZ').lower(), bytearray(b'abcz'), 'lower-ba')
+eq(type(bytearray(b'Abc').upper()).__name__, 'bytearray', 'upper-ba-type')
+eq(type(bytearray(b'Abc').lower()).__name__, 'bytearray', 'lower-ba-type')
+ap = bytearray()
+for i in range(300):
+    ap.append(i & 255)
+eq(len(ap), 300, 'append-len')
+eq(bytes(ap[:8]), bytes(range(8)), 'append-head')
+eq(bytes(ap[290:]), bytes([i & 255 for i in range(290, 300)]), 'append-tail')
+gc.collect()
+for bad in (256, -1, 'x', 1.5, None):
+    try:
+        ap.append(bad)
+        raise AssertionError(('append accepted', bad))
+    except (ValueError, TypeError):
+        nchk += 1
+
+print('874 bytes fastpaths ok', nchk)

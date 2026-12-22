@@ -24,7 +24,7 @@ CLOSURE, CALL, RETURN = 21, 22, 24
 RAISE = 56
 
 
-VER_PLAIN, VER_CRYPT = 18, 19   # .plc 版本（只接受当前版本：明文 v18 / 加密 v19；其它一律拒收）
+VER_PLAIN, VER_CRYPT = 20, 21   # .plc 版本（只接受当前版本：明文 v20 / 加密 v21；其它一律拒收）
 
 
 def u32(v):

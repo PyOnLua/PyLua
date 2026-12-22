@@ -199,6 +199,9 @@ enum Op : uint8_t {
     OP_LEN_LIST,
     OP_LEN_TUPLE,
     OP_LEN_STR,
+    OP_FORITER_BYTES,
+    OP_FORITER_BYTEARRAY,
+    OP_SLICE_GET, // 编译器发射：obj[a:b:c] 一步切片（A=结果及 A+1..A+3 起止步、B=obj）
     OP_COUNT
 };
 
@@ -2618,8 +2621,8 @@ int pyl_code_reg_bound(const Instruction *code, uint32_t n);
 
 // .plc 序列化（compiler/serial.cpp）
 #define PYL_PLC_VER_PLAIN                                                                                              \
-    18 // v18：追加局部变量调试信息（varnames/localvars 两段）；只接受当前版本（明文 v18 / 加密 v19），其它版本拒收
-#define PYL_PLC_VER_CRYPT 19 // 同步 bump（避免旧版 VM 读取新指令/新段）
+    20 // v20：追加编译器指令 OP_SLICE_GET（obj[a:b:c] 单指令切片）；v18 起尾部含局部变量调试段；只接受当前版本（明文 v20 / 加密 v21）
+#define PYL_PLC_VER_CRYPT 21 // 同步 bump（避免旧版 VM 读取新指令/新段）
 bool pyl_serialize(VM &vm, Proto *p, const char *path, bool plain = false, bool strip = false);
 Proto *pyl_deserialize(VM &vm, const char *path);
 Proto *pyl_deserialize_buf(VM &vm, const uint8_t *data, size_t sz, const char *origin);

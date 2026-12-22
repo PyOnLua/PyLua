@@ -111,10 +111,81 @@ static Value m_int_bit_length(VM &vm, uint32_t args_base, int nargs, Handle<Dict
     }
     return pyl_int(vm, bits);
 }
+// int64 直写（to_bytes 快路径；调用方已校验 length 非负且已上限）
+static Bytes *int64_to_bytes_impl(VM &vm, int64_t iv, int64_t length, bool signed_, bool little) {
+    bool neg = iv < 0;
+    if (!signed_ && neg)
+        pyl_error(vm, EXC_OVERFLOW, "can't convert negative int to unsigned");
+    uint64_t mag = neg ? (uint64_t)(-(iv + 1)) + 1 : (uint64_t)iv;
+    uint32_t need = 0;
+    for (uint64_t m = mag; m; m >>= 8)
+        need++;
+    if ((uint64_t)need > (uint64_t)length)
+        pyl_error(vm, EXC_OVERFLOW, "int too big to convert");
+    Bytes *out = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)length);
+    out->len = (uint32_t)length;
+    out->hash = 0;
+    uint8_t *p = (uint8_t *)out->data;
+    if (length)
+        memset(p, 0, (size_t)length);
+    for (int64_t i = length; i-- > 0 && mag;) {
+        p[i] = (uint8_t)(mag & 0xFF);
+        mag >>= 8;
+    }
+    if (signed_ && length > 0) {
+        if (!neg) {
+            if (p[0] & 0x80)
+                pyl_error(vm, EXC_OVERFLOW, "int too big to convert"); // 正值占满符号位
+        } else {
+            bool exactly_min = p[0] == 0x80;
+            for (int64_t i = 1; exactly_min && i < length; i++)
+                if (p[i] != 0)
+                    exactly_min = false;
+            if ((p[0] & 0x80) && !exactly_min)
+                pyl_error(vm, EXC_OVERFLOW, "int too big to convert");
+            for (int64_t i = 0; i < length; i++)
+                p[i] = (uint8_t)~p[i];
+            int carry = 1;
+            for (int64_t i = length; i-- > 0 && carry;) {
+                int s = p[i] + carry;
+                p[i] = (uint8_t)s;
+                carry = s >> 8;
+            }
+        }
+    }
+    if (little) { // 大端结果整体反转
+        for (int64_t i = 0, j = length - 1; i < j; i++, j--) {
+            uint8_t t = p[i];
+            p[i] = p[j];
+            p[j] = t;
+        }
+    }
+    return out;
+}
 // int.to_bytes(length=1, byteorder='big', *, signed=False)
 static Value m_int_to_bytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
     if (nargs > 3)
         pyl_error(vm, EXC_TYPE, "to_bytes() takes at most 3 arguments (%d given)", nargs - 1);
+    if (nargs == 3 && !kw) { // 常见形态（length, byteorder）零根槽开销快路径
+        Value selfv = MSELF, lv = ARG(1), bov = ARG(2);
+        if (!v_is_bigint(selfv) && v_is_int_kind(vm, selfv) && v_is_int_kind(vm, lv) && v_is_ptr(bov) &&
+            v_ptr(bov)->tt == T_STR) {
+            Str *bos = (Str *)v_ptr(bov);
+            int bo = -1;
+            if (bos->len == 6 && memcmp(bos->data, "little", 6) == 0)
+                bo = 1;
+            else if (bos->len == 3 && memcmp(bos->data, "big", 3) == 0)
+                bo = 0;
+            int64_t length, iv;
+            if (bo >= 0 && v_as_int64(vm, lv, &length) && v_as_int64(vm, selfv, &iv)) {
+                if (length < 0)
+                    pyl_error(vm, EXC_VALUE, "length cannot be negative");
+                if (length > 0x7FFFFFF0ll)
+                    pyl_error(vm, EXC_OVERFLOW, "int too big to convert");
+                return v_ptrv(int64_to_bytes_impl(vm, iv, length, false, bo == 1));
+            }
+        }
+    }
     Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     Value lengthv = VAL_UNDEF, byteorderv = VAL_UNDEF, signedv = VAL_UNDEF, kv;
@@ -153,6 +224,13 @@ static Value m_int_to_bytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict> 
     if (!v_is_int_kind(vm, self) && !v_is_bigint(self))
         pyl_error(vm, EXC_TYPE, "descriptor 'to_bytes' requires a 'int' object but received a '%s'",
                   pyl_type_name(vm, self));
+    if (!v_is_bigint(self) && v_is_int_kind(vm, self)) { // int64 快路径：不建 BigInt / std::vector
+        int64_t iv = 0;
+        if (!v_as_int64(vm, self, &iv))
+            pyl_error(vm, EXC_TYPE, "descriptor 'to_bytes' requires a 'int' object but received a '%s'",
+                      pyl_type_name(vm, self));
+        return v_ptrv(int64_to_bytes_impl(vm, iv, length, signed_, little));
+    }
     BigInt *b = bi_of_value(vm, self);
     if (!signed_ && b->neg)
         pyl_error(vm, EXC_OVERFLOW, "can't convert negative int to unsigned");
@@ -202,6 +280,34 @@ static Value m_int_from_bytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict
         pyl_error(vm, EXC_TYPE, "from_bytes() missing required argument 'bytes' (pos 1)");
     if (nargs > 3)
         pyl_error(vm, EXC_TYPE, "from_bytes() takes at most 2 arguments (%d given)", nargs - 1);
+    if (nargs == 3 && !kw) { // 常见形态（bytes, byteorder）零根槽开销快路径；长/带符号走通用
+        Value cls = ARG(0), dv = ARG(1), bov = ARG(2);
+        if (v_is_byteslike(dv) && v_is_ptr(bov) && v_ptr(bov)->tt == T_STR && v_is_ptr(cls) &&
+            v_ptr(cls)->tt == T_TYPE && cls == v_ptrv(vm.prim_types[PK_INT])) {
+            Str *bos = (Str *)v_ptr(bov);
+            int bo = -1;
+            if (bos->len == 6 && memcmp(bos->data, "little", 6) == 0)
+                bo = 1;
+            else if (bos->len == 3 && memcmp(bos->data, "big", 3) == 0)
+                bo = 0;
+            if (bo >= 0) {
+                uint32_t n = v_bl_len(dv);
+                const uint8_t *p = v_bl_data(dv);
+                bool little = bo == 1;
+                if (n < 8 || (n == 8 && (p[little ? 7 : 0] & 0x80) == 0)) {
+                    uint64_t acc = 0;
+                    if (little) {
+                        for (uint32_t i = n; i-- > 0;)
+                            acc = (acc << 8) | p[i];
+                    } else {
+                        for (uint32_t i = 0; i < n; i++)
+                            acc = (acc << 8) | p[i];
+                    }
+                    return pyl_int(vm, (int64_t)acc);
+                }
+            }
+        }
+    }
     Root<Value> pkw(vm, kw.value());
     auto KW = [&]() -> Handle<Dict> { return kw; };
     Value datav = ARG(1), byteorderv = VAL_UNDEF, signedv = VAL_UNDEF, kv;
@@ -237,33 +343,58 @@ static Value m_int_from_bytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict
         pyl_error(vm, EXC_TYPE, "cannot convert '%s' object to bytes", pyl_type_name(vm, datav));
     }
     Root<Value> pg(vm, pinv);
-    bool neg = false;
-    std::vector<uint8_t> comp;
-    if (signed_ && n > 0 && (p[little ? n - 1 : 0] & 0x80)) { // 最高位为 1：二补码负数
-        neg = true;
-        comp.assign(p, p + n);
-        for (uint32_t i = 0; i < n; i++)
-            comp[i] = (uint8_t)~comp[i];
-        int carry = 1;
-        if (little) { // 小端：LSB 在下标 0
-            for (uint32_t i = 0; i < n && carry; i++) {
-                int s = comp[i] + carry;
-                comp[i] = (uint8_t)s;
-                carry = s >> 8;
-            }
+    Value r;
+    bool fast_done = false;
+    if (n < 8 || (n == 8 && (signed_ || (p[little ? 7 : 0] & 0x80) == 0))) {
+        // <=8 字节快路径：直接累加进 uint64 再 canon（免建 BigInt）
+        uint64_t acc = 0;
+        if (little) {
+            for (uint32_t i = n; i-- > 0;)
+                acc = (acc << 8) | p[i];
         } else {
-            for (uint32_t i = n; i-- > 0 && carry;) {
-                int s = comp[i] + carry;
-                comp[i] = (uint8_t)s;
-                carry = s >> 8;
-            }
+            for (uint32_t i = 0; i < n; i++)
+                acc = (acc << 8) | p[i];
         }
-        p = comp.data();
+        int64_t val;
+        if (n == 8) {
+            val = (int64_t)acc; // 8 字节完整二补码/无符号 <= INT64_MAX
+        } else if (signed_ && n > 0 && (p[little ? n - 1 : 0] & 0x80)) {
+            val = (int64_t)(acc | (~0ull << (n * 8))); // 符号扩展
+        } else {
+            val = (int64_t)acc;
+        }
+        r = pyl_int(vm, val);
+        fast_done = true;
     }
-    BigInt *b = bi_from_mag_bytes(vm, p, n, little);
-    if (neg && b->len)
-        b->neg = 1;
-    Value r = bi_canonical(vm, b);
+    if (!fast_done) {
+        bool neg = false;
+        std::vector<uint8_t> comp;
+        if (signed_ && n > 0 && (p[little ? n - 1 : 0] & 0x80)) { // 最高位为 1：二补码负数
+            neg = true;
+            comp.assign(p, p + n);
+            for (uint32_t i = 0; i < n; i++)
+                comp[i] = (uint8_t)~comp[i];
+            int carry = 1;
+            if (little) { // 小端：LSB 在下标 0
+                for (uint32_t i = 0; i < n && carry; i++) {
+                    int s = comp[i] + carry;
+                    comp[i] = (uint8_t)s;
+                    carry = s >> 8;
+                }
+            } else {
+                for (uint32_t i = n; i-- > 0 && carry;) {
+                    int s = comp[i] + carry;
+                    comp[i] = (uint8_t)s;
+                    carry = s >> 8;
+                }
+            }
+            p = comp.data();
+        }
+        BigInt *b = bi_from_mag_bytes(vm, p, n, little);
+        if (neg && b->len)
+            b->neg = 1;
+        r = bi_canonical(vm, b);
+    }
     // CPython：type != int 时返回 type(result)（bool.from_bytes(b'\x05') → True；
     // 脚本 int 子类同理走构造器）。
     Value cls = ARG(0);
@@ -275,11 +406,24 @@ static Value m_int_from_bytes(VM &vm, uint32_t args_base, int nargs, Handle<Dict
 }
 Value m_ba_append(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     MNEED(1, "append");
-    (void)nargs;               // 绑定方法：self=ARG(0)、值=ARG(1)（按索引取参，同 zfill 约定）
+    (void)nargs; // 绑定方法：self=ARG(0)、值=ARG(1)（按索引取参，同 zfill 约定）
+    Value av = ARG(1);
+    if (v_is_int(av)) { // int48 常见路径：免 Root 构造与 reserve 调用；容量/导出检查语义同 bytearray_push
+        int64_t v = v_int(av);
+        if (v < 0 || v > 255)
+            pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
+        ByteArray *b = (ByteArray *)v_ptr(MSELF);
+        if (b->size < b->cap && !b->exports) {
+            b->data[b->size++] = (uint8_t)v;
+            return VAL_NONE;
+        }
+        bytearray_push(vm, b, (uint8_t)v);
+        return VAL_NONE;
+    }
     Root<Value> pb(vm, MSELF); // bytearray 可搬：__index__/v_as_int64 可跑用户代码
     int64_t v;
-    if (!v_as_int64(vm, ARG(1), &v))
-        pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, ARG(1)));
+    if (!v_as_int64(vm, av, &v))
+        pyl_error(vm, EXC_TYPE, "'%s' object cannot be interpreted as an integer", pyl_type_name(vm, av));
     if (v < 0 || v > 255)
         pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
     bytearray_push(vm, (ByteArray *)v_ptr(pb.get()), (uint8_t)v);

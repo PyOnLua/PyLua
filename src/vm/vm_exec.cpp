@@ -167,6 +167,9 @@ static const char *opnames[OP_COUNT] = {
     "LEN_LIST",
     "LEN_TUPLE",
     "LEN_STR",
+    "FORITER_BYTES",
+    "FORITER_BYTEARRAY",
+    "SLICE_GET",
 };
 const char *op_name(Op op) { return op < OP_COUNT ? opnames[op] : "?"; }
 
@@ -808,43 +811,57 @@ static int vm_foriter_step_generic(VM &vm, Proto *proto, Instruction inst, Instr
                 }
             } else if (v_is_ptr(it->src)) {
                 GCObject *src = v_ptr(it->src);
+                Value ev;
+                bool have = false;
+                Op qop = OP_COUNT;
                 if (src->tt == T_LIST || src->tt == T_TUPLE) {
-                    Value ev;
-                    int64_t n = 0, pos = it->pos;
-                    bool have = false;
+                    int64_t pos = it->pos;
                     if (src->tt == T_LIST) {
                         List *l = (List *)src;
-                        n = (int64_t)l->size;
-                        if (pos < n) {
+                        if (pos < (int64_t)l->size) {
                             ev = l->items[pos];
                             have = true;
                         }
+                        qop = OP_FORITER_LIST;
                     } else {
                         Tuple *t = (Tuple *)src;
-                        n = (int64_t)t->len;
-                        if (pos < n) {
+                        if (pos < (int64_t)t->len) {
                             ev = t->items[pos];
                             have = true;
                         }
+                        qop = OP_FORITER_TUPLE;
                     }
-                    if (have) {
-                        it->pos = pos + 1;
-                        base[_b] = ev;
-                        if (allow_quicken)
-                            quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst,
-                                        src->tt == T_LIST ? OP_FORITER_LIST : OP_FORITER_TUPLE, 0);
-                        if (__builtin_expect(vm.mon_active != 0, 0)) {
-                            mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
-                                             (uint32_t)(pc + 1 - proto->code), false);
-                        }
-                        pc += 1;
-                        if (__builtin_expect(gc_backedge_due(vm), 0)) {
-                            gc_safepoint_blocked(vm);
-                            if (pyl_green_preempt_take(vm, pc, ci))
-                                return 1;
-                        }
-                        return 0;
+                } else if (src->tt == T_BYTES) { // 逐字节产 int48，免 pyl_iternext 分派
+                    Bytes *b = (Bytes *)src;
+                    if (it->pos < (int64_t)b->len) {
+                        ev = v_int48((uint8_t)b->data[it->pos]);
+                        have = true;
                     }
+                    qop = OP_FORITER_BYTES;
+                } else if (src->tt == T_BYTEARRAY) { // 可变：每步按当前 size/data（初值取现值）
+                    ByteArray *ba = (ByteArray *)src;
+                    if (it->pos < (int64_t)ba->size && ba->data) {
+                        ev = v_int48(ba->data[it->pos]);
+                        have = true;
+                    }
+                    qop = OP_FORITER_BYTEARRAY;
+                }
+                if (have) {
+                    it->pos += 1;
+                    base[_b] = ev;
+                    if (allow_quicken)
+                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, qop, 0);
+                    if (__builtin_expect(vm.mon_active != 0, 0)) {
+                        mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
+                                         (uint32_t)(pc + 1 - proto->code), false);
+                    }
+                    pc += 1;
+                    if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                        gc_safepoint_blocked(vm);
+                        if (pyl_green_preempt_take(vm, pc, ci))
+                            return 1;
+                    }
+                    return 0;
                 }
             }
         }
@@ -1050,7 +1067,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
 #endif
 
 #ifdef PYL_COMPUTED_GOTO
-    static_assert(OP_COUNT == 122, "sync disp[] and 128-slot padding");
+    static_assert(OP_COUNT == 125, "sync disp[] and 128-slot padding");
 #define BAD8                                                                                                           \
     &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode
     static void *disp[128] = {
@@ -1176,9 +1193,9 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         &&L_LEN_LIST,
         &&L_LEN_TUPLE,
         &&L_LEN_STR,
-        &&bad_opcode,
-        &&bad_opcode,
-        &&bad_opcode,
+        &&L_FORITER_BYTES,
+        &&L_FORITER_BYTEARRAY,
+        &&L_SLICE_GET,
         &&bad_opcode,
         &&bad_opcode,
         &&bad_opcode,
@@ -4399,6 +4416,103 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     if (vm_foriter_step_generic(vm, proto, inst, pc, base, false) != 0)
                         return ExecOutcome{VAL_NONE, 1};
                     VM_BREAK();
+                }
+                VM_CASE(FORITER_BYTES) {
+                    if (vm.prof)
+                        prof_sample(vm);
+                    uint32_t _b = i_b(inst);
+                    Value itv = base[i_a(inst)];
+                    if (v_is_ptr(itv) && v_ptr(itv)->tt == T_ITER) {
+                        Iter *it = (Iter *)v_ptr(itv);
+                        if (v_is_ptr(it->src) && v_ptr(it->src)->tt == T_BYTES) {
+                            Bytes *b = (Bytes *)v_ptr(it->src);
+                            int64_t pos = it->pos;
+                            if (pos < (int64_t)b->len) {
+                                uint8_t ch = (uint8_t)b->data[pos];
+                                it->pos = pos + 1;
+                                base[_b] = v_int48(ch);
+                                bool reentered = false;
+                                if (__builtin_expect(vm.mon_active != 0, 0)) {
+                                    mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
+                                                     (uint32_t)(pc + 1 - proto->code), false);
+                                    reentered = true;
+                                }
+                                pc += 1;
+                                if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                                    gc_safepoint_blocked(vm);
+                                    if (pyl_green_preempt_take(vm, pc, ci))
+                                        return ExecOutcome{VAL_NONE, 1};
+                                    reentered = true;
+                                }
+                                if (reentered) {
+                                    VM_BREAK();
+                                }
+                                DISPATCH_NEXT();
+                            }
+                            if (__builtin_expect(vm.mon_active != 0, 0))
+                                mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);
+                            VM_BREAK();
+                        }
+                    }
+                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORITER);
+                    if (vm_foriter_step_generic(vm, proto, inst, pc, base, false) != 0)
+                        return ExecOutcome{VAL_NONE, 1};
+                    VM_BREAK();
+                }
+                VM_CASE(FORITER_BYTEARRAY) {
+                    if (vm.prof)
+                        prof_sample(vm);
+                    uint32_t _b = i_b(inst);
+                    Value itv = base[i_a(inst)];
+                    if (v_is_ptr(itv) && v_ptr(itv)->tt == T_ITER) {
+                        Iter *it = (Iter *)v_ptr(itv);
+                        if (v_is_ptr(it->src) && v_ptr(it->src)->tt == T_BYTEARRAY) {
+                            ByteArray *ba = (ByteArray *)v_ptr(it->src);
+                            int64_t pos = it->pos;
+                            if (pos < (int64_t)ba->size && ba->data) {
+                                uint8_t ch = ba->data[pos];
+                                it->pos = pos + 1;
+                                base[_b] = v_int48(ch);
+                                bool reentered = false;
+                                if (__builtin_expect(vm.mon_active != 0, 0)) {
+                                    mon_branch_event(vm, proto, (uint32_t)(pc - 1 - proto->code),
+                                                     (uint32_t)(pc + 1 - proto->code), false);
+                                    reentered = true;
+                                }
+                                pc += 1;
+                                if (__builtin_expect(gc_backedge_due(vm), 0)) {
+                                    gc_safepoint_blocked(vm);
+                                    if (pyl_green_preempt_take(vm, pc, ci))
+                                        return ExecOutcome{VAL_NONE, 1};
+                                    reentered = true;
+                                }
+                                if (reentered) {
+                                    VM_BREAK();
+                                }
+                                DISPATCH_NEXT();
+                            }
+                            if (__builtin_expect(vm.mon_active != 0, 0))
+                                mon_stop_iteration(vm, proto, (uint32_t)(pc - 1 - proto->code), VAL_NONE);
+                            VM_BREAK();
+                        }
+                    }
+                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FORITER);
+                    if (vm_foriter_step_generic(vm, proto, inst, pc, base, false) != 0)
+                        return ExecOutcome{VAL_NONE, 1};
+                    VM_BREAK();
+                }
+                VM_CASE(SLICE_GET) { // dst=A；slice 三量在 A+1..A+3（缺省=VAL_NONE），obj=B
+                    uint32_t _a = i_a(inst);
+                    Value ov = base[i_b(inst)];
+                    chk_def(vm, ov);
+                    chk_def(vm, base[_a + 1]);
+                    chk_def(vm, base[_a + 2]);
+                    chk_def(vm, base[_a + 3]);
+                    Slice *sl = pyl_new_slice(vm, base[_a + 1], base[_a + 2], base[_a + 3]);
+                    base[_a] = v_ptrv(sl); // 切片对象在 pyl_getitem 期间由目标槽挂根
+                    pyl_getitem(vm, base[i_b(inst)], base[_a], _a); // B 轨 dst
+                    base = vm.co->ci->base;                     // 用户 __getitem__ 可搬栈
+                    continue;
                 }
 
                 VM_CASE(RAISE) { vm_op_raise(vm, inst); }

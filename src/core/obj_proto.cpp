@@ -1440,22 +1440,30 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
         const uint8_t *src = v_bl_data(obj);
         if (v_ptr(obj)->tt == T_BYTES) {
             Bytes *out = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + cnt);
-            uint32_t w = 0;
-            for (uint32_t k = 0; k < cnt; k++) {
-                int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
-                if (i >= 0 && i < (int64_t)n)
-                    out->data[w++] = (char)src[i];
-            }
-            out->len = w;
+            out->len = cnt;
             out->hash = 0;
+            if (cnt) {
+                if (st == 1) {
+                    memcpy(out->data, src + lo, cnt); // 连续切片单次拷贝
+                } else {
+                    int64_t i = lo; // slice_bounds 已钳位：k < cnt 的下标必在 [0, n)
+                    for (uint32_t k = 0; k < cnt; k++, i += st)
+                        out->data[k] = (char)src[i];
+                }
+            }
             return v_ptrv(out);
         }
         ByteArray *out = pyl_new_bytearray(vm, nullptr, 0);
-        bytearray_reserve(vm, out, cnt ? cnt : 1);
-        for (uint32_t k = 0; k < cnt; k++) {
-            int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
-            if (i >= 0 && i < (int64_t)n)
-                out->data[out->size++] = src[i];
+        if (cnt) {
+            bytearray_reserve(vm, out, cnt);
+            if (st == 1) {
+                memcpy(out->data, src + lo, cnt);
+            } else {
+                int64_t i = lo;
+                for (uint32_t k = 0; k < cnt; k++, i += st)
+                    out->data[k] = src[i];
+            }
+            out->size = cnt;
         }
         return v_ptrv(out);
     }

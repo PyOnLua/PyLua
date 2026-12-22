@@ -567,18 +567,30 @@ static Value seq_repeat(VM &vm, Value a, int64_t n) {
     switch (o->tt) {
     case T_BYTES: {
         Bytes *out = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + (size_t)total);
-        for (uint64_t off = 0; off < (uint64_t)n; off++)
-            memcpy(out->data + off * len, v_bl_data(a), (size_t)len);
         out->len = (uint32_t)total;
         out->hash = 0;
+        if (len) { // 自前缀倍增：与 T_STR 分支同法，避免按次数调用 memcpy
+            memcpy(out->data, v_bl_data(a), (size_t)len);
+            uint64_t sz = len;
+            while (sz < total) {
+                uint64_t chunk = total - sz < sz ? total - sz : sz;
+                memcpy(out->data + sz, out->data, (size_t)chunk);
+                sz += chunk;
+            }
+        }
         return v_ptrv(out);
     }
     case T_BYTEARRAY: {
         ByteArray *out = pyl_new_bytearray(vm, nullptr, 0);
-        if (n) {
+        if (total) {
             bytearray_reserve(vm, out, (uint32_t)total);
-            for (uint64_t off = 0; off < (uint64_t)n; off++)
-                memcpy(out->data + off * len, v_bl_data(a), (size_t)len);
+            memcpy(out->data, v_bl_data(a), (size_t)len);
+            uint64_t sz = len;
+            while (sz < total) {
+                uint64_t chunk = total - sz < sz ? total - sz : sz;
+                memcpy(out->data + sz, out->data, (size_t)chunk);
+                sz += chunk;
+            }
             out->size = (uint32_t)total;
         }
         return v_ptrv(out);
