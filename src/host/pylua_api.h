@@ -341,13 +341,9 @@ template <typename T> struct Conv<std::vector<T>> {
     static Value to(VM &vm, const std::vector<T> &v) {
         if (v.size() > 0x3FFFFFFFu) // cap/size 为 uint32：静默截断会把元素丢出活区
             pyl_error(vm, EXC_OVERFLOW, "vector too large for list");
-        Root<List> l(vm, pyl_new_list(vm)); // 容器跨填装保活
-        if (!v.empty()) {
-            // 免倍增 realloc 的对数轮次与累计 ~2n 槽搬运——数值元素（Conv 无分配）时循环退化为纯直写。
-            // 🔴 必须走 list_reserve：pyl_new_list 的 items 初始指向对象内联缓冲，直接 realloc 是
-            // 对对象内部指针调 realloc（堆破坏），且绕过 gc_block_alloc/gc_payload_add/gc_payload_add。
-            list_reserve(vm, l, (uint32_t)v.size());
-        }
+        // 按元素数构造（pyl_new_list_n）：小容器整个内联在对象里；大容器默认对象 + 外置块。
+        // 不能对 pyl_new_list 的 items 直接 realloc——那是对象内部指针（堆破坏）。
+        Root<List> l(vm, v.empty() ? pyl_new_list(vm) : pyl_new_list_n(vm, (uint32_t)v.size())); // 容器跨填装保活
         for (const T &e : v) {
             // 先求值元素转换（可触发搬迁 GC），再从 Rooted 根槽重取当前 List*：
             // 延后求值避免 `l` 与 `Conv<T>::to` 的未指定实参求值顺序导致写旧地址（H12）。

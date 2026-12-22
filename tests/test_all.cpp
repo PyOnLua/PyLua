@@ -1566,16 +1566,18 @@ static void test_dict_memo_str() {
 
 // threads worker 硬 OOM：子 VM 内任一阶段 OOM → 结果文本 "out of memory"、进程不崩
 //（原实现：pyl_pcall 之前的分配与 pyl_strvalue 无落点，抛错即崩）。FAIL_HARD 的 N 取
-// 引导段之后的三处：引导后早期 / threads 模块装载期 / 用户函数内
+// 引导段之后的三处（boot+5 / +800 / +20000）。boot 用计数分配器量出（逐对象过 alloc_fn），
+// 远大于子 VM 默认分配器的口径，三个 N 实际都落在用户函数里。年轻代对象从 chunk 里切、不
+// 经过计数器，所以 boom 每次迭代分配一块超过池上限的外置块（pool 开关两种状态下都必经
+// alloc_fn）；内联小对象（如 [i] * 8）推不到注入点。
 static void test_threads_oom() {
   mark("[thoom] enter\n");
   FILE* f = fopen("_thtest_oom.pyl", "w");
   if (!f) { CHECK(false); return; }
   fputs("def boom(n):\n"
-        "    a = []\n"
         "    for i in range(200000):\n"
-        "        a.append([i] * 8)\n"
-        "    return len(a)\n", f);
+        "        b = bytearray(8192)\n"
+        "    return n\n", f);
   fclose(f);
   long boot = 0;
   {  // 量出 vm_create 全程的分配次数（fn_alloc 计数；子 VM 用同一口径的默认分配器）
@@ -2978,7 +2980,9 @@ static void test_str_cp_slot_paths() {
   uint32_t pe = gc_pin(*vm, v_ptrv(env));
   auto run = [&](const char* s) {
     env = (Dict*)v_ptr(vm->co->roots[pe]);
-    return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<cp-slot-test>", ::pyl::root_arg<Dict>(*vm, env));
+    int rc = pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<cp-slot-test>", ::pyl::root_arg<Dict>(*vm, env));
+    env = (Dict*)v_ptr(vm->co->roots[pe]);  // 压力档：脚本内的安全点会搬走 env，旧地址已是转发条目
+    return rc;
   };
   CHECK(run("z = chr(0x4e2d) * 10\n"
             "def f(x, y):\n"
@@ -3002,7 +3006,8 @@ static void test_str_cp_slot_paths() {
   auto slot_of = [&](const char* name, uint32_t want, bool ascii) {
     Str* k = pyl_str_c(*vm, name);
     Value v;
-    CHECK(dict_get_str(*vm, ::pyl::root_arg<Dict>(*vm, env), k, &v));
+    // 每次从根槽取 env：不依赖 lambda 捕获的裸指针在上一次 run 之后仍然有效
+    CHECK(dict_get_str(*vm, ::pyl::root_arg<Dict>(*vm, (Dict*)v_ptr(vm->co->roots[pe])), k, &v));
     Str* s = (Str*)v_ptr(v);
     CHECK(((s->h.marked & GC_ASCII) != 0) == ascii);
     if (ascii) {
@@ -3030,7 +3035,7 @@ static void test_str_cp_slot_paths() {
   { // decode 产物不顺手填值（解码器不计数）：槽为 0，首次 len() 算好写回
     Str* k = pyl_str_c(*vm, "d");
     Value v;
-    CHECK(dict_get_str(*vm, ::pyl::root_arg<Dict>(*vm, env), k, &v));
+    CHECK(dict_get_str(*vm, ::pyl::root_arg<Dict>(*vm, (Dict*)v_ptr(vm->co->roots[pe])), k, &v));
     Str* s = (Str*)v_ptr(v);
     CHECK(!(s->h.marked & GC_ASCII) && pyl_str_has_cp_slot(s) && pyl_str_cp_slot_get(s) == 0);
     CHECK(pyl_str_cplen_vm(*vm, s) == 2 && pyl_str_cp_slot_get(s) == 2);
@@ -3401,6 +3406,77 @@ static void test_pool_payload() {
   stack_shrink_top(&m.main_co, 0);
   vm_destroy(vm);
   mark("[pool] done\n");
+}
+
+// 内联容量由对象实际分配大小推出（h.size 按 16 字节对齐）：默认 List/Instance 各 5 个 Value、
+// ByteArray 36 字节；已知元素数的构造把数据整个放进对象（单次分配），溢出才外置；搬迁后尾区完整。
+static void test_inline_cap() {
+    mark("[inline-cap] enter\n");
+    VM* vm = vm_create();
+    VM& m = *vm;
+    auto keep = [&](uint32_t slot, void *o) {
+        m.main_co.vs.slots[slot] = v_ptrv(o);
+        stack_raise_top(&m.main_co, slot + 1, slot + 1);
+    };
+    // 默认列表：56 B 的结构体落在 64 B 的分配里 → 5 个内联槽，无外置块
+    List* l = pyl_new_list(m);
+    keep(0, l);
+    CHECK(l->h.size == 64 && l->cap == 5 && l->items == l->inline_items);
+    for (int i = 0; i < 5; i++) list_push(m, l, pyl_int(m, i));
+    CHECK(l->size == 5 && l->items == l->inline_items);
+    bool ok = true;
+    for (int i = 0; i < 5; i++) ok = ok && v_int(l->items[i]) == i;
+    CHECK(ok);
+    list_push(m, l, pyl_int(m, 5)); // 第 6 个：外置，尾区内容拷过去
+    CHECK(l->items != l->inline_items && l->cap >= 10 && l->size == 6);
+    ok = true;
+    for (int i = 0; i < 6; i++) ok = ok && v_int(l->items[i]) == i;
+    CHECK(ok);
+    // 按元素数构造：7 个元素全内联（单次分配），对象大小 = 尾区偏移 + 7 槽再按 16 对齐
+    List* k = pyl_new_list_n(m, 7);
+    keep(1, k);
+    CHECK(k->items == k->inline_items && k->cap >= 7 && k->size == 0);
+    CHECK(k->h.size == (uint32_t)((offsetof(List, inline_items) + 7 * sizeof(Value) + 15) & ~(size_t)15));
+    for (int i = 0; i < 7; i++) list_push(m, k, pyl_int(m, 10 + i));
+    CHECK(k->size == 7 && k->items == k->inline_items);
+    // 搬迁后：内联尾区随对象走，自相对指针已修正
+    gc_minor(m);
+    CHECK(k->items == k->inline_items);
+    ok = true;
+    for (int i = 0; i < 7; i++) ok = ok && v_int(k->items[i]) == 10 + i;
+    CHECK(ok);
+    // 超过内联上限：默认对象 + 外置块，容量 ≥ n
+    List* big = pyl_new_list_n(m, 500);
+    keep(2, big);
+    CHECK(big->items != big->inline_items && big->cap >= 500 && big->h.size == 64);
+    // 外置块的零头给容量：reserve(33) 请求 264 B，落在 320 B 的尺寸类 → 容量 40
+    List* r = pyl_new_list(m);
+    keep(3, r);
+    list_reserve(m, r, 33);
+    CHECK(r->cap == 40 && r->items != r->inline_items);
+    // Instance：默认分配 88 B → 96 B → 5 个内联槽（对象不挂根，仅查分配大小推出的容量）
+    Instance* in = (Instance*)gc_alloc(m, T_INSTANCE, sizeof(Instance));
+    CHECK(in->h.size == 96 && inst_inline_cap(in) == 5);
+    // ByteArray：默认 36 字节内联；按长度构造 100 字节全内联，搬迁后内容完整
+    ByteArray* b = pyl_new_bytearray(m, nullptr, 0);
+    keep(4, b);
+    bytearray_reserve(m, b, 36);
+    CHECK(b->data == b->inline_data && b->cap == 36 && b->h.size == 64);
+    static unsigned char buf[100];
+    memset(buf, 0x5A, sizeof(buf));
+    ByteArray* b2 = pyl_new_bytearray(m, buf, 100);
+    keep(5, b2);
+    CHECK(b2->data == b2->inline_data && b2->cap >= 100 && b2->size == 100);
+    gc_minor(m);
+    CHECK(b2->data == b2->inline_data && b2->data[99] == 0x5A);
+    // 超过内联上限：默认对象 + 外置块
+    static unsigned char big_buf[2000];
+    ByteArray* b3 = pyl_new_bytearray(m, big_buf, 2000);
+    keep(6, b3);
+    CHECK(b3->data != b3->inline_data && b3->cap >= 2000 && b3->size == 2000);
+    stack_shrink_top(&m.main_co, 0);
+    vm_destroy(vm);
+    mark("[inline-cap] done\n");
 }
 
 // P1-2：搬迁不再 bump type_dict_epoch；attr cache 与 mro/hook 缓存跨 minor 保持有效
@@ -4962,7 +5038,6 @@ static void test_quickening_loops_len() {
         list_push(vm, l, pyl_int(vm, i + 1));
       Value tupv = v_ptrv(pyl_new_tuple(vm, l->items, 6));
       auto stv = scope.slot(tupv);
-      Value tup = scope.get(stv);
       auto sf = scope.slot(get_fn("sum_list"));
       Proto* p = ((Function*)v_ptr(scope.get(sf)))->p;
       const int idx = find_op(p, OP_FORLOOP, OP_FORLOOP_LIST);
@@ -4970,7 +5045,7 @@ static void test_quickening_loops_len() {
       Value r = call1(scope.get(sf), scope.get(sl));
       CHECK(v_is_int(r) && v_int(r) == 21);
       CHECK(op_at(p, idx) == OP_FORLOOP_LIST);
-      r = call1(scope.get(sf), tup); // 类型切换 → 失配后同一轮循环内重新特化为 tuple
+      r = call1(scope.get(sf), scope.get(stv)); // 类型切换 → 失配后同一轮循环内重新特化为 tuple（每次从根槽取：压力档下调用会搬走对象）
       CHECK(v_is_int(r) && v_int(r) == 21);
       CHECK(op_at(p, idx) == OP_FORLOOP_TUPLE);
       r = call1(scope.get(sf), scope.get(sl)); // 切回 list → 重新特化回 list
@@ -9432,6 +9507,7 @@ int main(int argc, char** argv) {
     {"payload_accounting", test_payload_accounting},
     {"dict_fast_path", test_dict_fast_path},
     {"pool_payload", test_pool_payload},
+    {"inline_cap", test_inline_cap},
     {"epoch_attr_cache", test_epoch_attr_cache},
     {"ic_epoch_split", test_ic_epoch_split},
     {"quickening_ff_list", test_quickening_ff_list},

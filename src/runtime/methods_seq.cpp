@@ -456,8 +456,7 @@ static Value m_list_clear(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
 static Value m_list_copy(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     (void)nargs;
     List *l = methods_as_list(vm, MSELF, "copy");
-    List *out = pyl_new_list(vm);
-    list_reserve(vm, out, l->size);
+    List *out = pyl_new_list_n(vm, l->size); // 副本按长度内联
     if (l->size)
         memcpy(out->items, l->items, (size_t)l->size * sizeof(Value));
     out->size = l->size;

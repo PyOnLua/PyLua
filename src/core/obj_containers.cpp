@@ -6,16 +6,29 @@ namespace pyl {
 
 // ---------------- 容器构造 ----
 static inline bool list_items_inline(const List *l) { return l->items == (const Value *)l->inline_items; }
+// 内联容量由对象实际分配大小推出（list_inline_cap）；用不到的槽不初始化，写入前不会被读
+static inline List *list_init(List *l) {
+    l->items = l->inline_items;
+    l->size = 0;
+    l->cap = list_inline_cap(l);
+    return l;
+}
 // 扩容统一入口：内联缓冲不能 realloc——新块 + 拷贝；否则常规 realloc。
 void list_grow(VM &vm, List *l, uint32_t nc) {
     if (nc <= l->cap)
         return;
+    // 池内块（≤ GC_POOL_MAX）反正占满整个尺寸类：零头给容量，省掉下一次小扩容
+    if ((size_t)nc * sizeof(Value) <= GC_POOL_MAX) {
+        const uint32_t u = gc_block_usable_size(vm, (size_t)nc * sizeof(Value)) / (uint32_t)sizeof(Value);
+        if (u > nc)
+            nc = u;
+    }
     size_t old_b = list_items_inline(l) ? 0 : (size_t)l->cap * sizeof(Value);
     Value *nb = nullptr;
     if (list_items_inline(l)) {
         nb = (Value *)gc_block_alloc_checked(vm, (size_t)nc * sizeof(Value));
         if (l->size)
-            memcpy(nb, l->inline_items, (size_t)l->size * sizeof(Value));
+            memcpy(nb, l->items, (size_t)l->size * sizeof(Value));
     } else {
         nb = (Value *)gc_block_grow_checked(vm, l->items, (size_t)l->cap * sizeof(Value), (size_t)nc * sizeof(Value));
     }
@@ -23,12 +36,19 @@ void list_grow(VM &vm, List *l, uint32_t nc) {
     l->cap = nc;
     gc_payload_add(vm, (size_t)nc * sizeof(Value) - old_b);
 }
-List *pyl_new_list_tmp(VM &vm) {
-    List *l = (List *)gc_alloc_tmp(vm, T_LIST, sizeof(List));
-    l->items = l->inline_items;
-    l->size = 0;
-    l->cap = 4;
-    return l;
+List *pyl_new_list_tmp(VM &vm) { return list_init((List *)gc_alloc_tmp(vm, T_LIST, sizeof(List))); }
+// 已知元素数：总大小 ≤ kListInlineMax 时整个列表放进对象（单次分配，容量 ≥ n）；超过则
+// 默认对象 + 外置块。与 pyl_new_list 一样返回未根对象，调用方立即写回扫描区/Root。
+List *pyl_new_list_n(VM &vm, uint32_t n) {
+    if (n <= kListInlineMin)
+        return pyl_new_list_tmp(vm);
+    const size_t want = offsetof(List, inline_items) + (size_t)n * sizeof(Value);
+    if (want > kListInlineMax) {
+        List *l = pyl_new_list_tmp(vm);
+        list_grow(vm, l, n);
+        return l;
+    }
+    return list_init((List *)gc_alloc_tmp(vm, T_LIST, want));
 }
 List *pyl_new_list(VM &vm) {
     // 精确根：返回未根对象；调用方写入扫描区/RootScope 后才能跨 safepoint。
@@ -89,18 +109,19 @@ void inst_free_ext(VM &vm, Instance *in) {
     in->ext = nullptr;
     in->slot_cap &= ~INST_EXT_BIT;
 }
-// shape 槽扩容：首次从 inline_slots 开始（cap=4），超过 4 才外置；内联段不计 payload/不走池。
+// shape 槽扩容：首次用内联槽（槽数由对象实际分配大小推出，默认 5；见 inst_inline_cap），
+// 超过才外置；内联段不计 payload/不走池。
 void inst_slots_reserve(VM &vm, Instance *in, uint32_t need) {
     uint32_t cap = inst_cap(in);
     if (in->slots && need <= cap)
         return;
     if (!in->slots) { // 首次：用内联槽（未写槽必须是 VAL_UNDEF，否则物化/读取会看到垃圾）
-        for (uint32_t i = 0; i < 4; i++)
-            in->inline_slots[i] = VAL_UNDEF;
         in->slots = in->inline_slots;
-        inst_set_cap(in, 4);
-        cap = 4;
-        if (need <= 4)
+        cap = inst_inline_cap(in);
+        for (uint32_t i = 0; i < cap; i++)
+            in->slots[i] = VAL_UNDEF;
+        inst_set_cap(in, cap);
+        if (need <= cap)
             return;
     }
     bool was_inline = inst_slots_inline(in);
@@ -111,7 +132,7 @@ void inst_slots_reserve(VM &vm, Instance *in, uint32_t need) {
     if (was_inline) {
         ns = (Value *)gc_block_alloc_checked(vm, (size_t)ncap * sizeof(Value));
         for (uint32_t i = 0; i < cap; i++)
-            ns[i] = in->inline_slots[i];
+            ns[i] = in->slots[i];
     } else {
         ns = (Value *)gc_block_grow_checked(vm, in->slots, (size_t)cap * sizeof(Value), (size_t)ncap * sizeof(Value));
     }

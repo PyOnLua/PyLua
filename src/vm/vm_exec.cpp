@@ -2720,13 +2720,13 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                 }
 
                 VM_CASE(NEWLIST) {
-                    List *l = pyl_new_list_tmp(vm);
+                    // 按元素数构造：小列表字面量整个内联在对象里（单次分配）
                     uint32_t n = i_b(inst);
+                    List *l = n ? pyl_new_list_n(vm, n) : pyl_new_list_tmp(vm);
                     if (n) {
                         // 源寄存器可能在构造期未赋值（crafted .plc / 半压帧残留）：不得把 VAL_UNDEF 收进容器
                         for (uint32_t i = 0; i < n; i++)
                             chk_def(vm, vm.co->ci->base[i_a(inst) + 1 + i]);
-                        list_reserve(vm, l, n);
                         memcpy(l->items, vm.co->ci->base + i_a(inst) + 1, n * sizeof(Value));
                         l->size = n;
                         // 列表可能以 OLD 出生（GCS_SWEEP/禁搬窗）：批量拷贝后补 OLD→幼年屏障

@@ -362,8 +362,8 @@ static uint32_t split_reserve_hint(int64_t maxsplit) {
 }
 static void rsplit_by_sep(VM& vm, List* out, Str* s, Str* sep, int64_t maxsplit) {
   // 从右切：逆序收集，达上限后头部余段入列，最后整体反转
-  List* rev = pyl_new_list(vm);
-  if (uint32_t hint = split_reserve_hint(maxsplit)) list_reserve(vm, rev, hint);
+  uint32_t hint = split_reserve_hint(maxsplit);
+  List* rev = hint ? pyl_new_list_n(vm, hint) : pyl_new_list(vm); // 上限已知（≤64）：按上限内联
   int64_t end = (int64_t)s->len;
   int64_t cuts = 0;
   while (true) {
@@ -391,8 +391,8 @@ static void rsplit_ws(VM& vm, List* out, Str* s, int64_t maxsplit) {
   auto isws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
                                   c == '\v' || c == '\f'; };
   // 从右取 token（逆序收集，最后反转）；达到上限后余段 = s[0..en) 整体
-  List* toks = pyl_new_list(vm);
-  if (uint32_t hint = split_reserve_hint(maxsplit)) list_reserve(vm, toks, hint);
+  uint32_t hint = split_reserve_hint(maxsplit);
+  List* toks = hint ? pyl_new_list_n(vm, hint) : pyl_new_list(vm); // 上限已知（≤64）：按上限内联
   int64_t i = (int64_t)s->len;
   int64_t cuts = 0;
   while (i > 0) {

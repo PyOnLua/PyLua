@@ -501,19 +501,25 @@ void bytearray_reserve(VM &vm, ByteArray *b, uint32_t need) {
         return;
     if (need > 0x7FFFFFFFu)
         pyl_error(vm, EXC_OVERFLOW, "bytearray too large");
-    if (!b->data && need <= BYTEARRAY_INLINE_CAP) {
+    if (!b->data && need <= bytearray_inline_cap(b)) { // 内联容量由对象实际分配大小推出
         b->data = b->inline_data;
-        b->cap = BYTEARRAY_INLINE_CAP;
+        b->cap = bytearray_inline_cap(b);
         return;
     }
     const bool was_inline = b->data && b->data == b->inline_data;
     uint32_t nc = b->cap ? b->cap : 8;
     while (nc < need)
         nc *= 2;
+    // 池内块（≤ GC_POOL_MAX）反正占满整个尺寸类：零头给容量
+    if (nc <= GC_POOL_MAX) {
+        const uint32_t u = gc_block_usable_size(vm, nc);
+        if (u > nc)
+            nc = u;
+    }
     if (was_inline) {
         uint8_t *nb = (uint8_t *)gc_block_alloc_checked(vm, nc);
         if (b->size)
-            memcpy(nb, b->inline_data, b->size);
+            memcpy(nb, b->data, b->size);
         b->data = nb;
         b->cap = nc;
         gc_payload_add(vm, nc); // 内联字节不计 payload，外置后计全量
@@ -537,7 +543,11 @@ void bytearray_push(VM &vm, ByteArray *b, uint8_t c) {
 }
 
 ByteArray *pyl_new_bytearray(VM &vm, const void *p, uint32_t n) {
-    ByteArray *b = (ByteArray *)gc_alloc(vm, T_BYTEARRAY, sizeof(ByteArray));
+    // 按长度构造：总大小 ≤ kByteArrayInlineMax 时数据整个放进对象（容量由分配大小推出，≥ n），
+    // 否则默认对象（内联 36 字节）+ 外置块
+    const size_t tail = offsetof(ByteArray, inline_data) + (size_t)n;
+    const size_t want = sizeof(ByteArray) > tail ? sizeof(ByteArray) : tail;
+    ByteArray *b = (ByteArray *)gc_alloc(vm, T_BYTEARRAY, want <= kByteArrayInlineMax ? want : sizeof(ByteArray));
     b->data = nullptr;
     b->size = b->cap = 0;
     b->exports = 0; // 导出计数（本次轮 memoryview；gc_alloc 不清零）——唯一创建点

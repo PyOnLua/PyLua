@@ -361,8 +361,17 @@ struct List {
     Value *items;
     uint32_t size;
     uint32_t cap;
-    Value inline_items[4];
-}; // 小列表内联存储（cap<=4 时 items 指向这里）
+    Value inline_items[4]; // 声明的最小尾区；实际尾区延伸到对象分配末尾（见 list_inline_cap）
+}; // 小列表内联存储（items 指向这里）
+// 内联尾区容量由对象实际分配大小推出：h.size 是分配器按 16 字节对齐后的字节数（默认构造的
+// List 56 B → 64 B），尾区从 inline_items 起、到 h.size 止，能放几个 Value 就是几个（默认 5）。
+// 已知元素数的构造走 pyl_new_list_n：总大小不超过 kListInlineMax 的列表整个放在对象里
+// （单次分配，容量 ≥ n），超过则默认对象 + 外置块。访问尾区一律经 items 指针，不按下标写死 4。
+inline constexpr uint32_t kListInlineMin = 4;    // 声明的最小尾区（sizeof(List) 口径）
+inline constexpr uint32_t kListInlineMax = 1024; // 内联时对象总大小上限
+inline uint32_t list_inline_cap(const List *l) {
+    return (uint32_t)((l->h.size - offsetof(List, inline_items)) / sizeof(Value));
+}
 struct Entry {
     Value k;
     Value v;
@@ -672,12 +681,16 @@ struct Instance {
     uint32_t attrs_version;
     uint32_t slot_cap;     // 低31位容量；bit31=INST_EXT_BIT
     InstanceExt *ext;      // 重实例字段（payload/host/host_type），无则 nullptr
-    Value *slots;          // cap<=4 时指向 inline_slots（复制时自相对重定位）
-    Value inline_slots[4]; // 小实例内联槽：<=4 属性免外置分配
+    Value *slots;          // 指向 inline_slots 时为内联（复制时自相对重定位）；容量见 inst_inline_cap
+    Value inline_slots[4]; // 声明的最小内联尾区；实际尾区延伸到对象分配末尾
 };
 inline uint32_t inst_cap(const Instance *in) { return in->slot_cap & ~INST_EXT_BIT; }
 inline void inst_set_cap(Instance *in, uint32_t cap) {
     in->slot_cap = (in->slot_cap & INST_EXT_BIT) | (cap & ~INST_EXT_BIT);
+}
+// 内联槽数由对象实际分配大小推出（默认构造的 Instance 88 B → 96 B → 5 槽）
+inline uint32_t inst_inline_cap(const Instance *in) {
+    return (uint32_t)((in->h.size - offsetof(Instance, inline_slots)) / sizeof(Value));
 }
 inline bool inst_has_ext(const Instance *in) { return (in->slot_cap & INST_EXT_BIT) != 0; }
 inline InstanceExt *inst_ext(const Instance *in) { return inst_has_ext(in) ? in->ext : nullptr; }
@@ -764,6 +777,12 @@ struct ByteArray {
     uint32_t exports;
     uint8_t inline_data[BYTEARRAY_INLINE_CAP];
 }; // 初始小缓冲内联随对象分配
+// 内联容量同样由对象实际分配大小推出（默认构造 64 B → 36 字节）；按长度构造（pyl_new_bytearray）
+// 在总大小 ≤ kByteArrayInlineMax 时把数据整个放进对象。
+inline constexpr uint32_t kByteArrayInlineMax = 1024;
+inline uint32_t bytearray_inline_cap(const ByteArray *b) {
+    return b->h.size - (uint32_t)offsetof(ByteArray, inline_data);
+}
 // array.array：tc 为型码索引（'b'..'d' 十二型，'u' 弃用不实现——见 array_mod.cpp 表）
 struct Array {
     GCObject h;
@@ -2148,6 +2167,9 @@ Value dec_round_builtin(VM &vm, Value d, int64_t nd, bool has_nd);
 
 // 容器构造：全部返回【未根】对象；调用方必须立即写回栈槽/容器，或显式 Root<...> 后再跨 safepoint。
 List *pyl_new_list(VM &vm);
+// 已知元素数：总大小 ≤ kListInlineMax 时整个列表内联在对象里（容量由分配大小推出，≥ n），
+// 否则默认对象 + 外置块。同样返回未根对象。
+List *pyl_new_list_n(VM &vm, uint32_t n);
 List *pyl_new_list_tmp(VM &vm);
 void list_push(VM &vm, List *l, Value v);
 void list_reserve(VM &vm, List *l, uint32_t need); // 一次性预留容量（已知元素数的批量填充）

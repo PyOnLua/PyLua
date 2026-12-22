@@ -89,9 +89,12 @@ static Value sy_getsizeof(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         sz = (int64_t)sizeof(Bytes) + (int64_t)((Bytes *)o)->len;
     else
         sz = o->size;
-    if (o->tt == T_LIST)
-        sz += (int64_t)((List *)o)->cap * (int64_t)sizeof(Value);
-    else if (o->tt == T_DICT) {
+    if (o->tt == T_LIST) {
+        // 内联尾区已含在 h.size 里；只有外置的 items 另算
+        List *l = (List *)o;
+        if (l->items != l->inline_items)
+            sz += (int64_t)l->cap * (int64_t)sizeof(Value);
+    } else if (o->tt == T_DICT) {
         Dict *d = (Dict *)o;
         sz += (int64_t)d->esize * (int64_t)sizeof(Entry) + (int64_t)d->ecap * 4;
     }

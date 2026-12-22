@@ -48,10 +48,10 @@ MemView *pyl_new_memview(VM &vm, Value owner) {
         ByteArray *b = (ByteArray *)o;
         if (b->data == b->inline_data) {
             // 内联缓冲随 ByteArray 搬迁，导出前先外置到稳定堆块（视图 data 指针必须地址恒定）
-            uint32_t nc = b->cap ? b->cap : BYTEARRAY_INLINE_CAP;
+            uint32_t nc = b->cap ? b->cap : bytearray_inline_cap(b);
             uint8_t *nb = (uint8_t *)gc_block_alloc_checked(vm, nc);
             if (b->size)
-                memcpy(nb, b->inline_data, b->size);
+                memcpy(nb, b->data, b->size);
             b->data = nb;
             b->cap = nc;
             gc_payload_add(vm, nc);

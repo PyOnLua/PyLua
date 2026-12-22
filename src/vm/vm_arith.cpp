@@ -603,9 +603,8 @@ static Value seq_repeat(VM &vm, Value a, int64_t n) {
     }
     case T_LIST: {
         List *l = (List *)o;
-        List *tmp = pyl_new_list(vm);
+        List *tmp = total ? pyl_new_list_n(vm, (uint32_t)total) : pyl_new_list(vm);
         if (total) {
-            list_reserve(vm, tmp, (uint32_t)total);
             memcpy(tmp->items, l->items, (size_t)len * sizeof(Value));
             tmp->size = (uint32_t)len;
             while (tmp->size < total) { // 自前缀倍增：只读已写好的 [0, size)，写到 [size, …)
@@ -818,9 +817,8 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
             uint64_t tot = (uint64_t)x->size + (uint64_t)y->size;
             if (tot > 0x7FFFFFFFu)
                 pyl_error(vm, EXC_OVERFLOW, "list concat overflow");
-            List *out = pyl_new_list(vm);
+            List *out = tot ? pyl_new_list_n(vm, (uint32_t)tot) : pyl_new_list(vm);
             if (tot) {
-                list_reserve(vm, out, (uint32_t)tot);
                 if (x->size)
                     memcpy(out->items, x->items, (size_t)x->size * sizeof(Value));
                 if (y->size)

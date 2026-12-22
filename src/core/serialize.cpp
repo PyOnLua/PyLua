@@ -1024,13 +1024,12 @@ struct SerDec {
         }
         case ST_LIST: {
             uint32_t cnt = count_le_rem();
-            List *l = pyl_new_list(vm);
-            [[maybe_unused]] Root<Value> p(vm, v_ptrv(l)); // L3 守卫化：子元素递归期间保活
             // 预分配按剩余字节上限收紧（每槽 8B，最小元素编码 1B；恶意声明仅放大至输入量级）
             uint64_t afford = (uint64_t)(n - i) / 8 + 16;
             uint32_t pre = cnt > afford ? (uint32_t)afford : cnt;
             charge_alloc((uint64_t)pre * sizeof(Value));
-            list_reserve(vm, l, pre);
+            List *l = pyl_new_list_n(vm, pre); // 按元素数内联（小列表单次分配）
+            [[maybe_unused]] Root<Value> p(vm, v_ptrv(l)); // L3 守卫化：子元素递归期间保活
             refs.push_back(v_ptrv(l));
             for (uint32_t k = 0; k < cnt; k++) { // nogc: 入口已 gc.freeze，窗内不发生回收
                 Value x = dec(classes);

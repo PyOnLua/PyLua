@@ -1,0 +1,64 @@
+# 873 — 内联容量由对象实际分配大小推出：列表字面量/副本按元素数内联，溢出外置后内容正确；
+#       实例 5 个属性以内不外置槽；bytearray 按长度内联，memoryview 导出与扩充后内容正确
+import sys, gc
+
+# 字面量 0..129 个元素：取值、追加（越过内联容量后外置）、切片、重复、副本
+for n in range(0, 130):
+    ref = list(range(n))
+    got = eval('[' + ','.join(str(i) for i in range(n)) + ']')
+    assert got == ref, n
+    got.append(n)
+    assert got == list(range(n + 1)), n
+    assert got[1:] == list(range(1, n + 1)), n
+    assert (got * 2) == (ref + [n]) * 2, n
+    cp = got.copy()
+    assert cp == got and cp is not got and cp.pop() == n and cp == ref, n
+
+# 大列表：超过内联上限走“默认对象 + 外置块”（列表重复按元素数构造）
+big = [0] * 3000
+for i in range(3000):
+    big[i] = i
+assert big == list(range(3000))
+big.extend(range(3000, 3100))
+assert len(big) == 3100 and big[-1] == 3099 and big[:3000] == list(range(3000))
+
+# GC 搬迁后内联尾区内容完整
+keep = [eval('[' + ','.join(str(i) for i in range(k)) + ']') for k in range(0, 60)]
+gc.collect()
+assert all(keep[k] == list(range(k)) for k in range(60))
+
+# 实例：5 个属性以内用内联槽，第 6 个起外置；读写与 GC 后一致
+class P:
+    pass
+
+objs = []
+for i in range(200):
+    p = P()
+    p.a, p.b, p.c, p.d, p.e = i, i + 1, i + 2, i + 3, i + 4
+    if i % 2:
+        p.f = i + 5
+    objs.append(p)
+gc.collect()
+for i in range(200):
+    p = objs[i]
+    assert (p.a, p.b, p.c, p.d, p.e) == (i, i + 1, i + 2, i + 3, i + 4), i
+    assert getattr(p, 'f', None) == (i + 5 if i % 2 else None), i
+
+# bytearray：按长度内联；memoryview 导出内联数据；扩充后内容正确
+ba = bytearray(b'x' * 100)
+assert len(ba) == 100 and ba[99] == 120
+mv = memoryview(ba)
+assert bytes(mv) == b'x' * 100
+mv.release()
+ba.extend(b'yz')
+assert bytes(ba) == b'x' * 100 + b'yz'
+ba2 = bytearray()
+for i in range(80):
+    ba2.append(i)
+assert bytes(ba2) == bytes(range(80))
+gc.collect()
+assert bytes(ba2) == bytes(range(80)) and bytes(ba) == b'x' * 100 + b'yz'
+
+# getsizeof：内联尾区算在对象大小里、外置块另算——空列表不大于单元素列表不大于大列表
+assert sys.getsizeof([]) <= sys.getsizeof([1]) <= sys.getsizeof(list(range(50)))
+print('873 ok')

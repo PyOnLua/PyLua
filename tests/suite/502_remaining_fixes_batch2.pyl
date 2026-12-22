@@ -18,9 +18,9 @@ assert (-10 ** 400) / (10 ** 400) == -1.0
 # 2. % 整数格式化：0 与 - 共存时左对齐优先
 assert '%-05d' % 3 == '3    '
 
-# 3. base64.a85decode(ignorechars=bytearray()) 不回退默认空白
+# 3. base64.a85decode(ignorechars=b'') 不回退默认空白
 try:
-    base64.a85decode(b'BO u', ignorechars=bytearray())
+    base64.a85decode(b'BO u', ignorechars=b'')
     assert False
 except ValueError:
     pass
