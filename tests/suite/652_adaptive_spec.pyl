@@ -1,6 +1,6 @@
-# 652_adaptive_spec — 自适应字节码特化（OP_ADD_II/SUB_II/MUL_II）正确性与去特化
-# 覆盖：int48 快路径特化、float/str/bigint 去特化、Int64 越界回落、
-#       k 位（+= 原位语义）、__iadd__、同 PC 类型抖动（特化/去特化来回切换）。
+# 652_adaptive_spec — 算术泛型快路径（ADD/SUB/MUL 的 int48/double 内联路径）正确性与类型回落
+# 覆盖：int48 快路径、float/str/bigint 慢路径回落、Int64 越界回落、
+#       k 位（+= 原位语义）、__iadd__、同 PC 类型抖动。
 
 def add(a, b):
     return a + b

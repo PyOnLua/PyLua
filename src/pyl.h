@@ -155,50 +155,13 @@ enum Op : uint8_t {
     OP_FORPREP,
     OP_FORLOOP,
     // 自适应特化变体（运行时 quickening 产物，编译器不发射、.plc 不序列化；编码与泛型同型）。
-    // 解释器在泛型 ADD/SUB/MUL 的 int48 快路径命中时就地改写操作码；类型/界失效即改回
-    // 泛型并转慢路径（纯自改写，无侧表、无版本/调试兼容负担）。见 docs/虚拟机架构优化分析 §二.1。
-    OP_ADD_II,
-    OP_SUB_II,
-    OP_MUL_II,
-    // 扩展 quickening：浮点算术特化 + list[int] 下标直取 + 高频整数立即数/元组下标
-    // （同样运行时自改写、不序列化）。
-    OP_ADD_FF,
-    OP_SUB_FF,
-    OP_MUL_FF,
-    OP_GETTABLE_LIST_I,
-    OP_SETTABLE_LIST_I,
-    OP_ADDI_I,
-    OP_IADDI_I,
-    OP_GETTABLE_TUPLE_I,
-    // 高优先级 quickening：立即数算术族、除法/取模、比较分支 int/float 特化
-    OP_SUBI_I,
-    OP_MULI_I,
-    OP_ISUBI_I,
-    OP_IMULI_I,
-    OP_DIV_FF,
-    OP_IDIV_II,
-    OP_MOD_II,
-    OP_FCMPLT_II,
-    OP_FCMPLT_FF,
-    OP_FCMPLE_II,
-    OP_FCMPLE_FF,
-    OP_FCMPGT_II,
-    OP_FCMPGT_FF,
-    OP_FCMPGE_II,
-    OP_FCMPGE_FF,
-    OP_FCMPEQ_II,
-    OP_FCMPEQ_FF,
-    OP_FCMPNE_II,
-    OP_FCMPNE_FF,
-    // 次优先级 quickening：循环（数值/列表/元组）与 LEN 容器特化
+    // 仅保留循环类特化（真正内联 out-of-line 的 FORITER/FORLOOP 步进）；算术/比较/下标/LEN 的
+    // 泛型 handler 已内联同样的快路径，不再另设特化操作码。见 docs/字节码规范.md §4.3。
     OP_FORLOOP_II,
     OP_FORLOOP_LIST,
     OP_FORLOOP_TUPLE,
     OP_FORITER_LIST,
     OP_FORITER_TUPLE,
-    OP_LEN_LIST,
-    OP_LEN_TUPLE,
-    OP_LEN_STR,
     OP_FORITER_BYTES,
     OP_FORITER_BYTEARRAY,
     OP_SLICE_GET, // 编译器发射：obj[a:b:c] 一步切片（A=结果及 A+1..A+3 起止步、B=obj）

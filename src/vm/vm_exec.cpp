@@ -129,44 +129,11 @@ static const char *opnames[OP_COUNT] = {
     "IMULI",
     "FORPREP",
     "FORLOOP",
-    "ADD_II",
-    "SUB_II",
-    "MUL_II",
-    "ADD_FF",
-    "SUB_FF",
-    "MUL_FF",
-    "GETTABLE_LIST_I",
-    "SETTABLE_LIST_I",
-    "ADDI_I",
-    "IADDI_I",
-    "GETTABLE_TUPLE_I",
-    "SUBI_I",
-    "MULI_I",
-    "ISUBI_I",
-    "IMULI_I",
-    "DIV_FF",
-    "IDIV_II",
-    "MOD_II",
-    "FCMPLT_II",
-    "FCMPLT_FF",
-    "FCMPLE_II",
-    "FCMPLE_FF",
-    "FCMPGT_II",
-    "FCMPGT_FF",
-    "FCMPGE_II",
-    "FCMPGE_FF",
-    "FCMPEQ_II",
-    "FCMPEQ_FF",
-    "FCMPNE_II",
-    "FCMPNE_FF",
     "FORLOOP_II",
     "FORLOOP_LIST",
     "FORLOOP_TUPLE",
     "FORITER_LIST",
     "FORITER_TUPLE",
-    "LEN_LIST",
-    "LEN_TUPLE",
-    "LEN_STR",
     "FORITER_BYTES",
     "FORITER_BYTEARRAY",
     "SLICE_GET",
@@ -254,9 +221,6 @@ static inline bool ic_opcode(Op op) {
     case OP_GETTABLE:
     case OP_SETTABLE:
     case OP_SELF:
-    case OP_GETTABLE_LIST_I:
-    case OP_SETTABLE_LIST_I:
-    case OP_GETTABLE_TUPLE_I:
         return true;
     default:
         return false;
@@ -1067,7 +1031,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
 #endif
 
 #ifdef PYL_COMPUTED_GOTO
-    static_assert(OP_COUNT == 125, "sync disp[] and 128-slot padding");
+    static_assert(OP_COUNT == 92, "sync disp[] and 128-slot padding");
 #define BAD8                                                                                                           \
     &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode
     static void *disp[128] = {
@@ -1155,50 +1119,16 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
         &&L_IMULI,
         &&L_FORPREP,
         &&L_FORLOOP,
-        &&L_ADD_II,
-        &&L_SUB_II,
-        &&L_MUL_II,
-        &&L_ADD_FF,
-        &&L_SUB_FF,
-        &&L_MUL_FF,
-        &&L_GETTABLE_LIST_I,
-        &&L_SETTABLE_LIST_I,
-        &&L_ADDI_I,
-        &&L_IADDI_I,
-        &&L_GETTABLE_TUPLE_I,
-        &&L_SUBI_I,
-        &&L_MULI_I,
-        &&L_ISUBI_I,
-        &&L_IMULI_I,
-        &&L_DIV_FF,
-        &&L_IDIV_II,
-        &&L_MOD_II,
-        &&L_FCMPLT_II,
-        &&L_FCMPLT_FF,
-        &&L_FCMPLE_II,
-        &&L_FCMPLE_FF,
-        &&L_FCMPGT_II,
-        &&L_FCMPGT_FF,
-        &&L_FCMPGE_II,
-        &&L_FCMPGE_FF,
-        &&L_FCMPEQ_II,
-        &&L_FCMPEQ_FF,
-        &&L_FCMPNE_II,
-        &&L_FCMPNE_FF,
         &&L_FORLOOP_II,
         &&L_FORLOOP_LIST,
         &&L_FORLOOP_TUPLE,
         &&L_FORITER_LIST,
         &&L_FORITER_TUPLE,
-        &&L_LEN_LIST,
-        &&L_LEN_TUPLE,
-        &&L_LEN_STR,
         &&L_FORITER_BYTES,
         &&L_FORITER_BYTEARRAY,
         &&L_SLICE_GET,
-        &&bad_opcode,
-        &&bad_opcode,
-        &&bad_opcode,
+        BAD8, BAD8, BAD8, BAD8,
+        &&bad_opcode, &&bad_opcode, &&bad_opcode, &&bad_opcode,
     };
 #undef BAD8
 #ifndef PYL_VM_TRACE
@@ -1848,10 +1778,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     bool t, reentered = false;
                     if (v_is_int(av) && v_is_int(bv2)) {
                         t = v_int(av) < v_int(bv2);
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPLT_II, 0);
                     } else if (v_is_double(av) && v_is_double(bv2)) {
                         t = v_dbl(av) < v_dbl(bv2);
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPLT_FF, 1);
                     } else {
                         chk_def(vm, av);
                         chk_def(vm, bv2);                   // 慢路径不得把未初始化寄存器当值比较
@@ -1880,10 +1808,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     bool t, reentered = false;
                     if (v_is_int(av) && v_is_int(bv2)) {
                         t = v_int(av) <= v_int(bv2);
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPLE_II, 0);
                     } else if (v_is_double(av) && v_is_double(bv2)) {
                         t = v_dbl(av) <= v_dbl(bv2);
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPLE_FF, 1);
                     } else {
                         chk_def(vm, av);
                         chk_def(vm, bv2);
@@ -1912,10 +1838,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     bool t, reentered = false;
                     if (v_is_int(av) && v_is_int(bv2)) {
                         t = v_int(av) > v_int(bv2);
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPGT_II, 0);
                     } else if (v_is_double(av) && v_is_double(bv2)) {
                         t = v_dbl(av) > v_dbl(bv2);
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPGT_FF, 1);
                     } else {
                         chk_def(vm, av);
                         chk_def(vm, bv2);
@@ -1944,10 +1868,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     bool t, reentered = false;
                     if (v_is_int(av) && v_is_int(bv2)) {
                         t = v_int(av) >= v_int(bv2);
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPGE_II, 0);
                     } else if (v_is_double(av) && v_is_double(bv2)) {
                         t = v_dbl(av) >= v_dbl(bv2);
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPGE_FF, 1);
                     } else {
                         chk_def(vm, av);
                         chk_def(vm, bv2);
@@ -1976,10 +1898,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     bool t, reentered = false;
                     if (v_is_int(av) && v_is_int(bv2)) {
                         t = v_int(av) == v_int(bv2);
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPEQ_II, 0);
                     } else if (v_is_double(av) && v_is_double(bv2)) {
                         t = v_dbl(av) == v_dbl(bv2);
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPEQ_FF, 1);
                     } else {
                         chk_def(vm, av);
                         chk_def(vm, bv2);
@@ -2008,10 +1928,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     bool t, reentered = false;
                     if (v_is_int(av) && v_is_int(bv2)) {
                         t = v_int(av) != v_int(bv2);
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPNE_II, 0);
                     } else if (v_is_double(av) && v_is_double(bv2)) {
                         t = v_dbl(av) != v_dbl(bv2);
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPNE_FF, 1);
                     } else {
                         chk_def(vm, av);
                         chk_def(vm, bv2);
@@ -2034,247 +1952,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         VM_BREAK();
                     }
                     DISPATCH_NEXT();
-                }
-                // ---- quickened 比较分支：int/float 特化，失配去特化回泛型并走完整回落 ----
-                VM_CASE(FCMPLT_II) {
-                    Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
-                    bool t, reentered = false;
-                    if (v_is_int(av) && v_is_int(bv2)) {
-                        t = v_int(av) < v_int(bv2);
-                    } else {
-                        quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPLT);
-                        if (v_is_double(av) && v_is_double(bv2)) {
-                            t = v_dbl(av) < v_dbl(bv2);
-                        } else {
-                            chk_def(vm, av);
-                            chk_def(vm, bv2);
-                            pyl_cmp(vm, av, bv2, i_c(inst), 0);
-                            base = vm.co->ci->base;
-                            t = base[i_c(inst)] == VAL_TRUE;
-                            reentered = true;
-                        }
-                    }
-                    FCMP_FINISH_TAIL(t, reentered);
-                }
-                VM_CASE(FCMPLT_FF) {
-                    Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
-                    bool t, reentered = false;
-                    if (v_is_double(av) && v_is_double(bv2)) {
-                        t = v_dbl(av) < v_dbl(bv2);
-                    } else {
-                        quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPLT);
-                        if (v_is_int(av) && v_is_int(bv2)) {
-                            t = v_int(av) < v_int(bv2);
-                        } else {
-                            chk_def(vm, av);
-                            chk_def(vm, bv2);
-                            pyl_cmp(vm, av, bv2, i_c(inst), 0);
-                            base = vm.co->ci->base;
-                            t = base[i_c(inst)] == VAL_TRUE;
-                            reentered = true;
-                        }
-                    }
-                    FCMP_FINISH_TAIL(t, reentered);
-                }
-                VM_CASE(FCMPLE_II) {
-                    Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
-                    bool t, reentered = false;
-                    if (v_is_int(av) && v_is_int(bv2)) {
-                        t = v_int(av) <= v_int(bv2);
-                    } else {
-                        quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPLE);
-                        if (v_is_double(av) && v_is_double(bv2)) {
-                            t = v_dbl(av) <= v_dbl(bv2);
-                        } else {
-                            chk_def(vm, av);
-                            chk_def(vm, bv2);
-                            pyl_cmp(vm, av, bv2, i_c(inst), 1);
-                            base = vm.co->ci->base;
-                            t = base[i_c(inst)] == VAL_TRUE;
-                            reentered = true;
-                        }
-                    }
-                    FCMP_FINISH_TAIL(t, reentered);
-                }
-                VM_CASE(FCMPLE_FF) {
-                    Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
-                    bool t, reentered = false;
-                    if (v_is_double(av) && v_is_double(bv2)) {
-                        t = v_dbl(av) <= v_dbl(bv2);
-                    } else {
-                        quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPLE);
-                        if (v_is_int(av) && v_is_int(bv2)) {
-                            t = v_int(av) <= v_int(bv2);
-                        } else {
-                            chk_def(vm, av);
-                            chk_def(vm, bv2);
-                            pyl_cmp(vm, av, bv2, i_c(inst), 1);
-                            base = vm.co->ci->base;
-                            t = base[i_c(inst)] == VAL_TRUE;
-                            reentered = true;
-                        }
-                    }
-                    FCMP_FINISH_TAIL(t, reentered);
-                }
-                VM_CASE(FCMPGT_II) {
-                    Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
-                    bool t, reentered = false;
-                    if (v_is_int(av) && v_is_int(bv2)) {
-                        t = v_int(av) > v_int(bv2);
-                    } else {
-                        quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPGT);
-                        if (v_is_double(av) && v_is_double(bv2)) {
-                            t = v_dbl(av) > v_dbl(bv2);
-                        } else {
-                            chk_def(vm, av);
-                            chk_def(vm, bv2);
-                            pyl_cmp(vm, av, bv2, i_c(inst), 2);
-                            base = vm.co->ci->base;
-                            t = base[i_c(inst)] == VAL_TRUE;
-                            reentered = true;
-                        }
-                    }
-                    FCMP_FINISH_TAIL(t, reentered);
-                }
-                VM_CASE(FCMPGT_FF) {
-                    Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
-                    bool t, reentered = false;
-                    if (v_is_double(av) && v_is_double(bv2)) {
-                        t = v_dbl(av) > v_dbl(bv2);
-                    } else {
-                        quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPGT);
-                        if (v_is_int(av) && v_is_int(bv2)) {
-                            t = v_int(av) > v_int(bv2);
-                        } else {
-                            chk_def(vm, av);
-                            chk_def(vm, bv2);
-                            pyl_cmp(vm, av, bv2, i_c(inst), 2);
-                            base = vm.co->ci->base;
-                            t = base[i_c(inst)] == VAL_TRUE;
-                            reentered = true;
-                        }
-                    }
-                    FCMP_FINISH_TAIL(t, reentered);
-                }
-                VM_CASE(FCMPGE_II) {
-                    Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
-                    bool t, reentered = false;
-                    if (v_is_int(av) && v_is_int(bv2)) {
-                        t = v_int(av) >= v_int(bv2);
-                    } else {
-                        quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPGE);
-                        if (v_is_double(av) && v_is_double(bv2)) {
-                            t = v_dbl(av) >= v_dbl(bv2);
-                        } else {
-                            chk_def(vm, av);
-                            chk_def(vm, bv2);
-                            pyl_cmp(vm, av, bv2, i_c(inst), 3);
-                            base = vm.co->ci->base;
-                            t = base[i_c(inst)] == VAL_TRUE;
-                            reentered = true;
-                        }
-                    }
-                    FCMP_FINISH_TAIL(t, reentered);
-                }
-                VM_CASE(FCMPGE_FF) {
-                    Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
-                    bool t, reentered = false;
-                    if (v_is_double(av) && v_is_double(bv2)) {
-                        t = v_dbl(av) >= v_dbl(bv2);
-                    } else {
-                        quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPGE);
-                        if (v_is_int(av) && v_is_int(bv2)) {
-                            t = v_int(av) >= v_int(bv2);
-                        } else {
-                            chk_def(vm, av);
-                            chk_def(vm, bv2);
-                            pyl_cmp(vm, av, bv2, i_c(inst), 3);
-                            base = vm.co->ci->base;
-                            t = base[i_c(inst)] == VAL_TRUE;
-                            reentered = true;
-                        }
-                    }
-                    FCMP_FINISH_TAIL(t, reentered);
-                }
-                VM_CASE(FCMPEQ_II) {
-                    Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
-                    bool t, reentered = false;
-                    if (v_is_int(av) && v_is_int(bv2)) {
-                        t = v_int(av) == v_int(bv2);
-                    } else {
-                        quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPEQ);
-                        if (v_is_double(av) && v_is_double(bv2)) {
-                            t = v_dbl(av) == v_dbl(bv2);
-                        } else {
-                            chk_def(vm, av);
-                            chk_def(vm, bv2);
-                            pyl_eq(vm, av, bv2, i_c(inst));
-                            base = vm.co->ci->base;
-                            t = base[i_c(inst)] == VAL_TRUE;
-                            reentered = true;
-                        }
-                    }
-                    FCMP_FINISH_TAIL(t, reentered);
-                }
-                VM_CASE(FCMPEQ_FF) {
-                    Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
-                    bool t, reentered = false;
-                    if (v_is_double(av) && v_is_double(bv2)) {
-                        t = v_dbl(av) == v_dbl(bv2);
-                    } else {
-                        quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPEQ);
-                        if (v_is_int(av) && v_is_int(bv2)) {
-                            t = v_int(av) == v_int(bv2);
-                        } else {
-                            chk_def(vm, av);
-                            chk_def(vm, bv2);
-                            pyl_eq(vm, av, bv2, i_c(inst));
-                            base = vm.co->ci->base;
-                            t = base[i_c(inst)] == VAL_TRUE;
-                            reentered = true;
-                        }
-                    }
-                    FCMP_FINISH_TAIL(t, reentered);
-                }
-                VM_CASE(FCMPNE_II) {
-                    Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
-                    bool t, reentered = false;
-                    if (v_is_int(av) && v_is_int(bv2)) {
-                        t = v_int(av) != v_int(bv2);
-                    } else {
-                        quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPNE);
-                        if (v_is_double(av) && v_is_double(bv2)) {
-                            t = v_dbl(av) != v_dbl(bv2);
-                        } else {
-                            chk_def(vm, av);
-                            chk_def(vm, bv2);
-                            pyl_ne(vm, av, bv2, i_c(inst));
-                            base = vm.co->ci->base;
-                            t = base[i_c(inst)] == VAL_TRUE;
-                            reentered = true;
-                        }
-                    }
-                    FCMP_FINISH_TAIL(t, reentered);
-                }
-                VM_CASE(FCMPNE_FF) {
-                    Value av = base[i_a(inst)], bv2 = base[i_b(inst)];
-                    bool t, reentered = false;
-                    if (v_is_double(av) && v_is_double(bv2)) {
-                        t = v_dbl(av) != v_dbl(bv2);
-                    } else {
-                        quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_FCMPNE);
-                        if (v_is_int(av) && v_is_int(bv2)) {
-                            t = v_int(av) != v_int(bv2);
-                        } else {
-                            chk_def(vm, av);
-                            chk_def(vm, bv2);
-                            pyl_ne(vm, av, bv2, i_c(inst));
-                            base = vm.co->ci->base;
-                            t = base[i_c(inst)] == VAL_TRUE;
-                            reentered = true;
-                        }
-                    }
-                    FCMP_FINISH_TAIL(t, reentered);
                 }
                 VM_CASE(TOSTR) {
                     Value v = R(i_b(inst));
@@ -2392,7 +2069,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         if (idx < 0 || idx >= (int64_t)l->size)
                             pyl_error(vm, EXC_INDEX, "list index out of range");
                         R(i_a(inst)) = l->items[idx];
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_GETTABLE_LIST_I, 0);
                         DISPATCH_NEXT(); // list+int 快路径：纯寄存器/载荷读
                     }
                     if (v_is_ptr(ov) && v_ptr(ov)->tt == T_TUPLE && v_is_int(kv)) {
@@ -2403,7 +2079,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         if (idx < 0 || idx >= (int64_t)t->len)
                             pyl_error(vm, EXC_INDEX, "tuple index out of range");
                         R(i_a(inst)) = t->items[idx];
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_GETTABLE_TUPLE_I, 0);
                         DISPATCH_NEXT(); // tuple+int 快路径
                     }
                     if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
@@ -2451,46 +2126,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     base = vm.co->ci->base;             // 用户 __getitem__ 可搬栈
                     continue;
                 }
-                VM_CASE(GETTABLE_LIST_I) {
-                    uint32_t _a = i_a(inst);
-                    Value ov = base[i_b(inst)], kv = base[i_c(inst)];
-                    if (v_is_ptr(ov) && v_ptr(ov)->tt == T_LIST && v_is_int(kv)) {
-                        List *l = (List *)v_ptr(ov);
-                        int64_t idx = v_int(kv);
-                        if (idx < 0)
-                            idx += l->size;
-                        if (idx < 0 || idx >= (int64_t)l->size)
-                            pyl_error(vm, EXC_INDEX, "list index out of range");
-                        R(_a) = l->items[idx];
-                        DISPATCH_NEXT();
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_GETTABLE);
-                    chk_def(vm, R(i_b(inst)));
-                    chk_def(vm, R(i_c(inst)));
-                    pyl_getitem(vm, ov, kv, _a);
-                    base = vm.co->ci->base;
-                    continue;
-                }
-                VM_CASE(GETTABLE_TUPLE_I) {
-                    uint32_t _a = i_a(inst);
-                    Value ov = base[i_b(inst)], kv = base[i_c(inst)];
-                    if (v_is_ptr(ov) && v_ptr(ov)->tt == T_TUPLE && v_is_int(kv)) {
-                        Tuple *t = (Tuple *)v_ptr(ov);
-                        int64_t idx = v_int(kv);
-                        if (idx < 0)
-                            idx += t->len;
-                        if (idx < 0 || idx >= (int64_t)t->len)
-                            pyl_error(vm, EXC_INDEX, "tuple index out of range");
-                        R(_a) = t->items[idx];
-                        DISPATCH_NEXT();
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_GETTABLE);
-                    chk_def(vm, R(i_b(inst)));
-                    chk_def(vm, R(i_c(inst)));
-                    pyl_getitem(vm, ov, kv, _a);
-                    base = vm.co->ci->base;
-                    continue;
-                }
                 VM_CASE(SETTABLE) {
                     Value ov = R(i_a(inst)), kv = R(i_b(inst)), vv = R(i_c(inst));
                     chk_def(vm, vv);
@@ -2503,7 +2138,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             pyl_error(vm, EXC_INDEX, "list assignment index out of range");
                         l->items[idx] = vv;
                         gc_barrier_chunk(vm, (GCObject *)l, (uint32_t)(idx >> 6), vv);
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_SETTABLE_LIST_I, 0);
                         DISPATCH_NEXT(); // list+int 快路径：纯寄存器/载荷写
                     }
                     if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DICT && v_is_ptr(kv) && v_ptr(kv)->tt == T_STR) {
@@ -2549,27 +2183,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     chk_def(vm, R(i_b(inst)));
                     pyl_setitem(vm, ov, kv, vv);
                     base = vm.co->ci->base; // 用户 __setitem__ 可搬栈
-                    continue;
-                }
-                VM_CASE(SETTABLE_LIST_I) {
-                    Value ov = R(i_a(inst)), kv = R(i_b(inst)), vv = R(i_c(inst));
-                    chk_def(vm, vv);
-                    if (v_is_ptr(ov) && v_ptr(ov)->tt == T_LIST && v_is_int(kv)) {
-                        List *l = (List *)v_ptr(ov);
-                        int64_t idx = v_int(kv);
-                        if (idx < 0)
-                            idx += l->size;
-                        if (idx < 0 || idx >= (int64_t)l->size)
-                            pyl_error(vm, EXC_INDEX, "list assignment index out of range");
-                        l->items[idx] = vv;
-                        gc_barrier_chunk(vm, (GCObject *)l, (uint32_t)(idx >> 6), vv);
-                        DISPATCH_NEXT();
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_SETTABLE);
-                    chk_def(vm, ov);
-                    chk_def(vm, kv);
-                    pyl_setitem(vm, ov, kv, vv);
-                    base = vm.co->ci->base;
                     continue;
                 }
                 VM_CASE(SELF) {
@@ -3173,7 +2786,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         int64_t rr = v_int(bv) + imm;
                         if (i_fits48(rr)) {
                             R(_a) = v_int48(rr);
-                            quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_ADDI_I, 0);
                             done = true;
                         }
                     } else if (v_is_double(bv)) {
@@ -3197,7 +2809,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         int64_t rr = v_int(bv) - imm;
                         if (i_fits48(rr)) {
                             R(_a) = v_int48(rr);
-                            quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_SUBI_I, 0);
                             done = true;
                         }
                     } else if (v_is_double(bv)) {
@@ -3222,7 +2833,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         int64_t rr = v_int(bv) * imm;
                         if (i_fits48(rr)) {
                             R(_a) = v_int48(rr);
-                            quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_MULI_I, 0);
                             done = true;
                         }
                     } else if (v_is_double(bv)) {
@@ -3246,7 +2856,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         int64_t rr = v_int(bv) + i_sbx(inst);
                         if (i_fits48(rr)) {
                             R(_a) = v_int48(rr);
-                            quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_IADDI_I, 0);
                             DISPATCH_NEXT();
                         } // 纯寄存器，无重入
                     } else if (v_is_double(bv)) {
@@ -3265,7 +2874,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         int64_t rr = v_int(bv) - i_sbx(inst);
                         if (i_fits48(rr)) {
                             R(_a) = v_int48(rr);
-                            quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_ISUBI_I, 0);
                             DISPATCH_NEXT();
                         } // 纯寄存器，无重入
                     } else if (v_is_double(bv)) {
@@ -3284,7 +2892,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         int64_t rr = v_int(bv) * i_sbx(inst);
                         if (i_fits48(rr)) {
                             R(_a) = v_int48(rr);
-                            quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_IMULI_I, 0);
                             DISPATCH_NEXT();
                         } // 纯寄存器，无重入
                     } else if (v_is_double(bv)) {
@@ -3300,12 +2907,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     Value bv = base[i_b(inst)], cv = base[i_c(inst)];
                     if (v_is_int(bv) && v_is_int(cv) && i_fits48(v_int(bv) + v_int(cv))) {
                         R(_a) = v_int48(v_int(bv) + v_int(cv));
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_ADD_II, 0);
                         DISPATCH_NEXT();
                     }
                     if (v_is_double(bv) && v_is_double(cv)) {
                         R(_a) = v_dblv(v_dbl(bv) + v_dbl(cv));
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_ADD_FF, 1);
                         DISPATCH_NEXT();
                     }
                     if (i_k(inst))
@@ -3319,12 +2924,10 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     Value bv = base[i_b(inst)], cv = base[i_c(inst)];
                     if (v_is_int(bv) && v_is_int(cv) && i_fits48(v_int(bv) - v_int(cv))) {
                         R(_a) = v_int48(v_int(bv) - v_int(cv));
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_SUB_II, 0);
                         DISPATCH_NEXT();
                     }
                     if (v_is_double(bv) && v_is_double(cv)) {
                         R(_a) = v_dblv(v_dbl(bv) - v_dbl(cv));
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_SUB_FF, 1);
                         DISPATCH_NEXT();
                     }
                     if (i_k(inst))
@@ -3340,290 +2943,16 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         __int128 r = (__int128)v_int(bv) * v_int(cv); // 两 int48 积可达 ~2^94：128 位判界，界外回落
                         if (r >= -(__int128)(1ll << 47) && r < (__int128)(1ll << 47)) {
                             R(_a) = v_int48((int64_t)r);
-                            quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_MUL_II, 0);
                             DISPATCH_NEXT();
                         }
                     } else if (v_is_double(bv) && v_is_double(cv)) {
                         R(_a) = v_dblv(v_dbl(bv) * v_dbl(cv));
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_MUL_FF, 1);
                         DISPATCH_NEXT();
                     }
                     if (i_k(inst))
                         pyl_arith_inplace(vm, OP_MUL, bv, cv, _a);
                     else
                         pyl_arith(vm, OP_MUL, bv, cv, _a);
-                    VM_BREAK();
-                }
-                // ---- 自适应特化变体：int48 直算，失配/越界原位去特化回泛型（k 位随指令保留）----
-                VM_CASE(ADD_II) {
-                    uint32_t _a = i_a(inst);
-                    Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-                    if (v_is_int(bv) && v_is_int(cv)) {
-                        int64_t r = v_int(bv) + v_int(cv); // 两 int48 之和恒在 i64 域
-                        if (i_fits48(r)) {
-                            R(_a) = v_int48(r);
-                            DISPATCH_NEXT();
-                        } // 纯寄存器：无需重载 ci/base/proto
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_ADD);
-                    if (i_k(inst))
-                        pyl_arith_inplace(vm, OP_ADD, bv, cv, _a);
-                    else
-                        pyl_arith(vm, OP_ADD, bv, cv, _a);
-                    VM_BREAK();
-                }
-                VM_CASE(SUB_II) {
-                    uint32_t _a = i_a(inst);
-                    Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-                    if (v_is_int(bv) && v_is_int(cv)) {
-                        int64_t r = v_int(bv) - v_int(cv);
-                        if (i_fits48(r)) {
-                            R(_a) = v_int48(r);
-                            DISPATCH_NEXT();
-                        } // 纯寄存器：无需重载 ci/base/proto
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_SUB);
-                    if (i_k(inst))
-                        pyl_arith_inplace(vm, OP_SUB, bv, cv, _a);
-                    else
-                        pyl_arith(vm, OP_SUB, bv, cv, _a);
-                    VM_BREAK();
-                }
-                VM_CASE(MUL_II) {
-                    uint32_t _a = i_a(inst);
-                    Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-                    if (v_is_int(bv) && v_is_int(cv)) {
-                        __int128 r = (__int128)v_int(bv) * v_int(cv);
-                        if (r >= -(__int128)(1ll << 47) && r < (__int128)(1ll << 47)) {
-                            R(_a) = v_int48((int64_t)r);
-                            DISPATCH_NEXT(); // 纯寄存器
-                        }
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_MUL);
-                    if (i_k(inst))
-                        pyl_arith_inplace(vm, OP_MUL, bv, cv, _a);
-                    else
-                        pyl_arith(vm, OP_MUL, bv, cv, _a);
-                    VM_BREAK();
-                }
-                // ---- 浮点特化变体：直接 double 运算，失配原位去特化回泛型 ----
-                VM_CASE(ADD_FF) {
-                    uint32_t _a = i_a(inst);
-                    Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-                    if (v_is_double(bv) && v_is_double(cv)) {
-                        R(_a) = v_dblv(v_dbl(bv) + v_dbl(cv));
-                        DISPATCH_NEXT();
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_ADD);
-                    if (i_k(inst))
-                        pyl_arith_inplace(vm, OP_ADD, bv, cv, _a);
-                    else
-                        pyl_arith(vm, OP_ADD, bv, cv, _a);
-                    VM_BREAK();
-                }
-                VM_CASE(SUB_FF) {
-                    uint32_t _a = i_a(inst);
-                    Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-                    if (v_is_double(bv) && v_is_double(cv)) {
-                        R(_a) = v_dblv(v_dbl(bv) - v_dbl(cv));
-                        DISPATCH_NEXT();
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_SUB);
-                    if (i_k(inst))
-                        pyl_arith_inplace(vm, OP_SUB, bv, cv, _a);
-                    else
-                        pyl_arith(vm, OP_SUB, bv, cv, _a);
-                    VM_BREAK();
-                }
-                VM_CASE(MUL_FF) {
-                    uint32_t _a = i_a(inst);
-                    Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-                    if (v_is_double(bv) && v_is_double(cv)) {
-                        R(_a) = v_dblv(v_dbl(bv) * v_dbl(cv));
-                        DISPATCH_NEXT();
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_MUL);
-                    if (i_k(inst))
-                        pyl_arith_inplace(vm, OP_MUL, bv, cv, _a);
-                    else
-                        pyl_arith(vm, OP_MUL, bv, cv, _a);
-                    VM_BREAK();
-                }
-                // ---- 整数立即数 quickening：int 命中直接算；非 int/越界去特化并走完整回落 ----
-                VM_CASE(ADDI_I) {
-                    uint32_t _a = i_a(inst);
-                    Value bv = base[_a];
-                    const int64_t imm = i_sbx(inst);
-                    if (v_is_int(bv)) {
-                        const int64_t rr = v_int(bv) + imm;
-                        if (i_fits48(rr)) {
-                            R(_a) = v_int48(rr);
-                            DISPATCH_NEXT();
-                        }
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_ADDI);
-                    if (v_is_double(bv)) {
-                        R(_a) = v_dblv(v_dbl(bv) + (double)imm);
-                        DISPATCH_NEXT();
-                    }
-                    Value iv = v_int48(imm);
-                    pyl_arith(vm, OP_ADD, bv, iv, _a);
-                    VM_BREAK();
-                }
-                VM_CASE(IADDI_I) {
-                    uint32_t _a = i_a(inst);
-                    Value bv = base[_a];
-                    const int64_t imm = i_sbx(inst);
-                    if (v_is_int(bv)) {
-                        const int64_t rr = v_int(bv) + imm;
-                        if (i_fits48(rr)) {
-                            R(_a) = v_int48(rr);
-                            DISPATCH_NEXT();
-                        }
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_IADDI);
-                    if (v_is_double(bv)) {
-                        R(_a) = v_dblv(v_dbl(bv) + (double)imm);
-                        DISPATCH_NEXT();
-                    }
-                    Value iv = v_int48(imm);
-                    pyl_arith_inplace(vm, OP_ADD, bv, iv, _a);
-                    VM_BREAK();
-                }
-                VM_CASE(SUBI_I) {
-                    uint32_t _a = i_a(inst);
-                    Value bv = base[_a];
-                    const int64_t imm = i_sbx(inst);
-                    if (v_is_int(bv)) {
-                        const int64_t rr = v_int(bv) - imm;
-                        if (i_fits48(rr)) {
-                            R(_a) = v_int48(rr);
-                            DISPATCH_NEXT();
-                        }
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_SUBI);
-                    if (v_is_double(bv)) {
-                        R(_a) = v_dblv(v_dbl(bv) - (double)imm);
-                        DISPATCH_NEXT();
-                    }
-                    Value iv = v_int48(imm);
-                    pyl_arith(vm, OP_SUB, bv, iv, _a);
-                    VM_BREAK();
-                }
-                VM_CASE(MULI_I) {
-                    uint32_t _a = i_a(inst);
-                    Value bv = base[_a];
-                    const int64_t imm = i_sbx(inst);
-                    if (v_is_int(bv)) {
-                        const int64_t rr = v_int(bv) * imm;
-                        if (i_fits48(rr)) {
-                            R(_a) = v_int48(rr);
-                            DISPATCH_NEXT();
-                        }
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_MULI);
-                    if (v_is_double(bv)) {
-                        R(_a) = v_dblv(v_dbl(bv) * (double)imm);
-                        DISPATCH_NEXT();
-                    }
-                    Value iv = v_int48(imm);
-                    pyl_arith(vm, OP_MUL, bv, iv, _a);
-                    VM_BREAK();
-                }
-                VM_CASE(ISUBI_I) {
-                    uint32_t _a = i_a(inst);
-                    Value bv = base[_a];
-                    const int64_t imm = i_sbx(inst);
-                    if (v_is_int(bv)) {
-                        const int64_t rr = v_int(bv) - imm;
-                        if (i_fits48(rr)) {
-                            R(_a) = v_int48(rr);
-                            DISPATCH_NEXT();
-                        }
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_ISUBI);
-                    if (v_is_double(bv)) {
-                        R(_a) = v_dblv(v_dbl(bv) - (double)imm);
-                        DISPATCH_NEXT();
-                    }
-                    Value iv = v_int48(imm);
-                    pyl_arith_inplace(vm, OP_SUB, bv, iv, _a);
-                    VM_BREAK();
-                }
-                VM_CASE(IMULI_I) {
-                    uint32_t _a = i_a(inst);
-                    Value bv = base[_a];
-                    const int64_t imm = i_sbx(inst);
-                    if (v_is_int(bv)) {
-                        const int64_t rr = v_int(bv) * imm;
-                        if (i_fits48(rr)) {
-                            R(_a) = v_int48(rr);
-                            DISPATCH_NEXT();
-                        }
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_IMULI);
-                    if (v_is_double(bv)) {
-                        R(_a) = v_dblv(v_dbl(bv) * (double)imm);
-                        DISPATCH_NEXT();
-                    }
-                    Value iv = v_int48(imm);
-                    pyl_arith_inplace(vm, OP_MUL, bv, iv, _a);
-                    VM_BREAK();
-                }
-                VM_CASE(DIV_FF) {
-                    uint32_t _a = i_a(inst);
-                    Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-                    if (v_is_double(bv) && v_is_double(cv) && v_dbl(cv) != 0.0) {
-                        R(_a) = v_dblv(v_dbl(bv) / v_dbl(cv));
-                        DISPATCH_NEXT();
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_DIV);
-                    if (v_is_int(bv) && v_is_int(cv) && v_int(cv) != 0) {
-                        R(_a) = v_dblv((double)v_int(bv) / (double)v_int(cv));
-                        DISPATCH_NEXT();
-                    }
-                    if (i_k(inst))
-                        pyl_arith_inplace(vm, OP_DIV, bv, cv, _a);
-                    else
-                        pyl_arith(vm, OP_DIV, bv, cv, _a);
-                    VM_BREAK();
-                }
-                VM_CASE(IDIV_II) {
-                    uint32_t _a = i_a(inst);
-                    Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-                    if (v_is_int(bv) && v_is_int(cv) && v_int(cv) != 0) {
-                        const int64_t x = v_int(bv), y = v_int(cv);
-                        int64_t q = x / y, r = x % y;
-                        if (r != 0 && ((r < 0) != (y < 0)))
-                            q--;
-                        if (i_fits48(q)) {
-                            R(_a) = v_int48(q);
-                            DISPATCH_NEXT();
-                        }
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_IDIV);
-                    if (i_k(inst))
-                        pyl_arith_inplace(vm, OP_IDIV, bv, cv, _a);
-                    else
-                        pyl_arith(vm, OP_IDIV, bv, cv, _a);
-                    VM_BREAK();
-                }
-                VM_CASE(MOD_II) {
-                    uint32_t _a = i_a(inst);
-                    Value bv = base[i_b(inst)], cv = base[i_c(inst)];
-                    if (v_is_int(bv) && v_is_int(cv) && v_int(cv) != 0) {
-                        const int64_t x = v_int(bv), y = v_int(cv);
-                        int64_t r = x % y;
-                        if (r != 0 && ((r < 0) != (y < 0)))
-                            r += y;
-                        R(_a) = v_int48(r);
-                        DISPATCH_NEXT();
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_MOD);
-                    if (i_k(inst))
-                        pyl_arith_inplace(vm, OP_MOD, bv, cv, _a);
-                    else
-                        pyl_arith(vm, OP_MOD, bv, cv, _a);
                     VM_BREAK();
                 }
                 VM_CASE(DIV) {
@@ -3631,7 +2960,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     Value bv = base[i_b(inst)], cv = base[i_c(inst)];
                     if (v_is_double(bv) && v_is_double(cv) && v_dbl(cv) != 0.0) {
                         R(_a) = v_dblv(v_dbl(bv) / v_dbl(cv));
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_DIV_FF, 1);
                         DISPATCH_NEXT();
                     }
                     if (v_is_int(bv) && v_is_int(cv) && v_int(cv) != 0) {
@@ -3654,7 +2982,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             q--;
                         if (i_fits48(q)) {
                             R(_a) = v_int48(q);
-                            quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_IDIV_II, 0);
                             DISPATCH_NEXT();
                         }
                     }
@@ -3673,7 +3000,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         if (r != 0 && ((r < 0) != (y < 0)))
                             r += y;
                         R(_a) = v_int48(r);
-                        quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_MOD_II, 0);
                         DISPATCH_NEXT();
                     }
                     if (i_k(inst))
@@ -3827,11 +3153,9 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         switch (o->tt) {
                         case T_LIST:
                             n = (int64_t)((List *)o)->size;
-                            quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_LEN_LIST, 0);
                             break;
                         case T_TUPLE:
                             n = (int64_t)((Tuple *)o)->len;
-                            quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_LEN_TUPLE, 0);
                             break;
                         case T_DICT:
                             n = (int64_t)((Dict *)o)->elive;
@@ -3848,7 +3172,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         case T_STR:
                             if (o->marked & GC_ASCII) {
                                 n = (int64_t)((Str *)o)->len;
-                                quicken_try(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_LEN_STR, 0);
                             }
                             break;
                         default:
@@ -3862,44 +3185,6 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     pyl_len(vm, v, i_a(inst));
                 }
                 VM_BREAK(); // B 轨 dst（重载内物化 int）
-
-                // ---- quickened LEN：常见容器长度直取；失配去特化回泛型 LEN ----
-                VM_CASE(LEN_LIST) {
-                    uint32_t _a = i_a(inst);
-                    Value v = base[i_b(inst)];
-                    if (v_is_ptr(v) && v_ptr(v)->tt == T_LIST) {
-                        R(_a) = v_int48((int64_t)((List *)v_ptr(v))->size);
-                        DISPATCH_NEXT();
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_LEN);
-                    pyl_len(vm, v, _a);
-                    VM_BREAK();
-                }
-                VM_CASE(LEN_TUPLE) {
-                    uint32_t _a = i_a(inst);
-                    Value v = base[i_b(inst)];
-                    if (v_is_ptr(v) && v_ptr(v)->tt == T_TUPLE) {
-                        R(_a) = v_int48((int64_t)((Tuple *)v_ptr(v))->len);
-                        DISPATCH_NEXT();
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_LEN);
-                    pyl_len(vm, v, _a);
-                    VM_BREAK();
-                }
-                VM_CASE(LEN_STR) {
-                    uint32_t _a = i_a(inst);
-                    Value v = base[i_b(inst)];
-                    if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
-                        Str *s = (Str *)v_ptr(v);
-                        if (s->h.marked & GC_ASCII) {
-                            R(_a) = v_int48((int64_t)s->len);
-                            DISPATCH_NEXT();
-                        }
-                    }
-                    quicken_deopt(vm, proto, (uint32_t)(pc - 1 - proto->code), inst, OP_LEN);
-                    pyl_len(vm, v, _a);
-                    VM_BREAK();
-                }
 
                 VM_CASE(CONCAT) {
                     // k=1：codegen 展平的左结合 + 链（a+b+c）。k=0 保留 f-string 的 str() 拼接语义。

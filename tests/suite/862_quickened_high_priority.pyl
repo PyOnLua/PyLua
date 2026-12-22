@@ -1,6 +1,5 @@
-# 862_quickened_high_priority — 高优先级 quickening 语义回归：
-# 立即数算术族（SUBI_I/MULI_I/ISUBI_I/IMULI_I）、DIV_FF/IDIV_II/MOD_II、
-# FCMP* int/float 特化与去特化/慢路径回落。
+# 862_quickened_high_priority — 高优先级算术/比较语义回归（已移除对应特化操作码，泛型内联快路径）：
+# 立即数算术族（SUBI/MULI/ISUBI/IMULI）、DIV/IDIV/MOD、FCMP* 的 int/float 快路径与慢路径回落。
 import sys
 
 

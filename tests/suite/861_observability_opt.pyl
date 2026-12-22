@@ -1,5 +1,5 @@
 # 861_observability_opt — GC/IC 观测字段、释放/吞吐增量、thread_shared 内存统计、
-# 以及新增 quickened 特化（ADDI_I / IADDI_I / GETTABLE_TUPLE_I）的语义与统计。
+# 以及 quickened 循环特化（FORLOOP_II / FORITER_LIST）的语义与统计。
 import gc
 import sys
 import thread_shared as ts
@@ -24,6 +24,13 @@ TUP = (10, 20, 30, 40)
 
 def gett(i):
     return TUP[i]
+
+
+def warm_loop(xs):
+    s = 0
+    for v in xs:
+        s += v
+    return s
 
 
 # ---- GC/IC/quickening 观测 ----
@@ -62,6 +69,8 @@ for i in range(24):
     assert gett(i % 4) == TUP[i % 4]
 print('quick-sem', incv(1.5), iaddv(1.5), gett(-1),
       incv(2 ** 47 - 1) == 2 ** 47, iaddv(2 ** 47 - 2) == 2 ** 47)
+for i in range(24):
+    assert warm_loop([1, 2, 3]) == 6
 ic1 = sys._ic_stats()
 print('quick-stat', ic1['quicken_specializations'] > ic0['quicken_specializations'],
       0.0 <= ic1['hit_rate'] <= 1.0)

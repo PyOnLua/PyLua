@@ -208,76 +208,6 @@ static void ser_proto(Writer &w, Proto *p, bool strip) {
         Instruction ci = p->code[i];
         Op cop = (Op)i_op(ci);
         switch (cop) {
-        case OP_ADD_II:
-        case OP_ADD_FF:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_ADD);
-            break;
-        case OP_SUB_II:
-        case OP_SUB_FF:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_SUB);
-            break;
-        case OP_MUL_II:
-        case OP_MUL_FF:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_MUL);
-            break;
-        case OP_GETTABLE_LIST_I:
-        case OP_GETTABLE_TUPLE_I:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_GETTABLE);
-            break;
-        case OP_SETTABLE_LIST_I:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_SETTABLE);
-            break;
-        case OP_ADDI_I:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_ADDI);
-            break;
-        case OP_IADDI_I:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_IADDI);
-            break;
-        case OP_SUBI_I:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_SUBI);
-            break;
-        case OP_MULI_I:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_MULI);
-            break;
-        case OP_ISUBI_I:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_ISUBI);
-            break;
-        case OP_IMULI_I:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_IMULI);
-            break;
-        case OP_DIV_FF:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_DIV);
-            break;
-        case OP_IDIV_II:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_IDIV);
-            break;
-        case OP_MOD_II:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_MOD);
-            break;
-        case OP_FCMPLT_II:
-        case OP_FCMPLT_FF:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_FCMPLT);
-            break;
-        case OP_FCMPLE_II:
-        case OP_FCMPLE_FF:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_FCMPLE);
-            break;
-        case OP_FCMPGT_II:
-        case OP_FCMPGT_FF:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_FCMPGT);
-            break;
-        case OP_FCMPGE_II:
-        case OP_FCMPGE_FF:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_FCMPGE);
-            break;
-        case OP_FCMPEQ_II:
-        case OP_FCMPEQ_FF:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_FCMPEQ);
-            break;
-        case OP_FCMPNE_II:
-        case OP_FCMPNE_FF:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_FCMPNE);
-            break;
         case OP_FORLOOP_II:
         case OP_FORLOOP_LIST:
         case OP_FORLOOP_TUPLE:
@@ -288,11 +218,6 @@ static void ser_proto(Writer &w, Proto *p, bool strip) {
         case OP_FORITER_BYTES:
         case OP_FORITER_BYTEARRAY:
             ci = (Instruction)((ci & ~0x7Fu) | OP_FORITER);
-            break;
-        case OP_LEN_LIST:
-        case OP_LEN_TUPLE:
-        case OP_LEN_STR:
-            ci = (Instruction)((ci & ~0x7Fu) | OP_LEN);
             break;
         default:
             break;
@@ -824,7 +749,7 @@ static Proto *deser_proto(VM &vm, Reader &r, int depth) {
     for (uint32_t i = 0; i < ncode; i++) {
         Instruction inst = code_at(i);
         Op iop = (Op)i_op(inst);
-        if (iop >= OP_ADD_II && iop != OP_SLICE_GET)
+        if (iop >= OP_FORLOOP_II && iop != OP_SLICE_GET)
             return nullptr; // 禁止 .plc 注入运行时 quickened 特化指令（OP_SLICE_GET 是编译器发射的正常指令）
         // 寄存器域：任何指令触及的最高寄存器必须落在帧内（畸形 .plc 的 A/B/C 可指向帧外，
         // VM 不做逐指令寄存器校验——越界写会污染相邻帧）。
