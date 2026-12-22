@@ -1,0 +1,69 @@
+# _conninfo_attempts — 把连接参数拆成多次尝试（上游 _conninfo_attempts.py）
+import socket
+import logging
+from random import shuffle
+
+from . import errors as e
+from ._conninfo_utils import get_param, get_param_def, is_ip_address, split_attempts
+
+logger = logging.getLogger("psycopg")
+
+
+def conninfo_attempts(params):
+    """Split a set of connection params on the single attempts to perform."""
+    last_exc = None
+    attempts = []
+    prefer_standby = get_param(params, "target_session_attrs") == "prefer-standby"
+    if prefer_standby:
+        params = {k: v for k, v in params.items() if k != "target_session_attrs"}
+
+    for attempt in split_attempts(params):
+        try:
+            attempts.extend(_resolve_hostnames(attempt))
+        except OSError as ex:
+            last_exc = e.OperationalError(
+                f"failed to resolve host {attempt.get('host')!r}: {ex}"
+            )
+            logger.debug("%s", last_exc)
+
+    if not attempts:
+        raise last_exc
+
+    if get_param(params, "load_balance_hosts") == "random":
+        shuffle(attempts)
+
+    # Order matters: first try all the load-balanced hosts in standby mode,
+    # then allow primary
+    if prefer_standby:
+        attempts = [
+            dict(a, target_session_attrs="standby") for a in attempts
+        ] + attempts
+
+    return attempts
+
+
+def _resolve_hostnames(params):
+    """Perform DNS lookup of the host and return a list of connection attempts."""
+    host = get_param(params, "host")
+    if not host or host.startswith("/") or host[1:2] == ":":
+        # Local path, or no host to resolve
+        return [params]
+
+    if get_param(params, "hostaddr"):
+        # Already resolved
+        return [params]
+
+    if is_ip_address(host):
+        # If the host is already an ip address don't try to resolve it
+        return [dict(params, hostaddr=host)]
+
+    port = get_param(params, "port")
+    if not port:
+        port_def = get_param_def("port")
+        port = (port_def.compiled if port_def else None) or "5432"
+
+    ans = socket.getaddrinfo(
+        host, port, proto=socket.IPPROTO_TCP, type=socket.SOCK_STREAM
+    )
+
+    return [dict(params, hostaddr=item[4][0]) for item in ans]

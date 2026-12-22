@@ -1,0 +1,120 @@
+# _column — Cursor.description 里的列描述对象（上游 _column.py）
+
+
+class Column:
+    def __init__(self, cursor, index):
+        res = cursor.pgresult
+        if res is None:
+            raise ValueError("the cursor has no result")
+        fname = res.fname(index)
+        if fname:
+            self._name = fname.decode(cursor._encoding)
+        else:
+            # COPY_OUT results have columns but no name
+            self._name = f"column_{index + 1}"
+        self._ftype = res.ftype(index)
+        self._type = cursor.adapters.types.get(self._ftype)
+        self._fmod = res.fmod(index)
+        self._fsize = res.fsize(index)
+
+    def __repr__(self):
+        return f"<Column {self.name!r}, type: {self.type_display} (oid: {self.type_code})>"
+
+    def __len__(self):
+        return 7
+
+    # 上游 Column 继承 collections.abc.Sequence（__iter__/__contains__/index/count
+    # 由 Sequence mixin 提供）；本仓不依赖 ABC mixin，显式补齐。
+    def __iter__(self):
+        for i in range(7):
+            yield self._attr(i)
+
+    def __reversed__(self):
+        for i in range(6, -1, -1):
+            yield self._attr(i)
+
+    def __contains__(self, value):
+        for i in range(7):
+            if self._attr(i) == value:
+                return True
+        return False
+
+    def index(self, value, start=0, stop=7):
+        for i in range(*slice(start, stop).indices(7)):
+            if self._attr(i) == value:
+                return i
+        raise ValueError(f"{value!r} is not in Column")
+
+    def count(self, value):
+        n = 0
+        for i in range(7):
+            if self._attr(i) == value:
+                n += 1
+        return n
+
+    @property
+    def type_display(self):
+        """A pretty representation of the column type."""
+        if not self._type:
+            return str(self.type_code)
+        return self._type.get_type_display(oid=self.type_code, fmod=self._fmod)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return tuple(self._attr(i) for i in range(*index.indices(7)))
+        if index < 0:
+            index += 7
+        if index < 0 or index >= 7:
+            raise IndexError("column tuple index out of range")
+        return self._attr(index)
+
+    def _attr(self, i):
+        if i == 0:
+            return self.name
+        if i == 1:
+            return self.type_code
+        if i == 2:
+            return self.display_size
+        if i == 3:
+            return self.internal_size
+        if i == 4:
+            return self.precision
+        if i == 5:
+            return self.scale
+        return self.null_ok
+
+    @property
+    def name(self):
+        """The name of the column."""
+        return self._name
+
+    @property
+    def type_code(self):
+        """The numeric OID of the column."""
+        return self._ftype
+
+    @property
+    def display_size(self):
+        """The field size, for string types such as varchar(n)."""
+        return self._type.get_display_size(self._fmod) if self._type else None
+
+    @property
+    def internal_size(self):
+        """The internal field size for fixed-size types, None otherwise."""
+        fsize = self._fsize
+        return fsize if fsize >= 0 else None
+
+    @property
+    def precision(self):
+        """The number of digits for fixed precision types."""
+        return self._type.get_precision(self._fmod) if self._type else None
+
+    @property
+    def scale(self):
+        """The number of digits after the decimal point if available."""
+        return self._type.get_scale(self._fmod) if self._type else None
+
+    @property
+    def null_ok(self):
+        """Always None"""
+        return None

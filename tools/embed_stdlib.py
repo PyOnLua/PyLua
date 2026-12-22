@@ -77,6 +77,9 @@ LAZY = [  # 懒加载（首次 import 时；decimal/base64/csv=_decimal/_base64/
     # MariaDB 驱动轮（2026-12-04）：mariadb 为 db.drivers.mariadb 的顶层兼容 shim
     # （实现在 stdlib/db/ 下，由 PACKAGES 自动收录；原生 _mariadb.pil 外置）
     "mariadb",
+    # psycopg 驱动轮（阶段 3）：psycopg 为 db.drivers.psycopg 的顶层兼容 shim
+    # （实现在 stdlib/db/ 下，由 PACKAGES 自动收录；原生 _psycopg.pil 外置）
+    "psycopg",
     # 2026-12-09 stdlib 审核修复：html.parser 依赖的 CPython 顶层模块
     "_markupbase",
 ]

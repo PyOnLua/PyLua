@@ -1,0 +1,126 @@
+# _connection_info — 连接信息对象（上游 _connection_info.py）
+from . import errors as e
+from . import pq
+from ._tz import get_tzinfo
+from .conninfo import make_conninfo
+
+
+class ConnectionInfo:
+    """Allow access to information about the connection."""
+
+    def __init__(self, pgconn):
+        self.pgconn = pgconn
+
+    @property
+    def vendor(self):
+        return "PostgreSQL"
+
+    @property
+    def host(self):
+        return self._get_pgconn_attr("host")
+
+    @property
+    def hostaddr(self):
+        return self._get_pgconn_attr("hostaddr")
+
+    @property
+    def port(self):
+        if port := self._get_pgconn_attr("port"):
+            return int(port)
+        elif port := pq.misc.get_compiled_port():
+            return int(port)
+        raise e.InternalError("couldn't find the connection port")
+
+    @property
+    def dbname(self):
+        return self._get_pgconn_attr("db")
+
+    @property
+    def user(self):
+        return self._get_pgconn_attr("user")
+
+    @property
+    def password(self):
+        return self._get_pgconn_attr("password")
+
+    @property
+    def options(self):
+        return self._get_pgconn_attr("options")
+
+    def get_parameters(self):
+        """Return the connection parameters values (excluding defaults and password)."""
+        pyenc = self.encoding
+
+        # Get the known defaults to avoid reporting them
+        defaults = {
+            i.keyword: i.compiled
+            for i in pq.Conninfo.get_defaults()
+            if i.compiled is not None
+        }
+        # Not returned by the libq. Bug? Bet we're using SSH.
+        defaults.setdefault(b"channel_binding", b"prefer")
+        try:
+            from pathlib import Path
+
+            defaults[b"passfile"] = str(Path.home() / ".pgpass").encode()
+        except Exception:
+            pass
+
+        return {
+            i.keyword.decode(pyenc): i.val.decode(pyenc)
+            for i in self.pgconn.info
+            if i.val is not None
+            and i.keyword != b"password"
+            and i.val != defaults.get(i.keyword)
+        }
+
+    @property
+    def dsn(self):
+        return make_conninfo(**self.get_parameters())
+
+    @property
+    def status(self):
+        return pq.ConnStatus(self.pgconn.status)
+
+    @property
+    def transaction_status(self):
+        return pq.TransactionStatus(self.pgconn.transaction_status)
+
+    @property
+    def pipeline_status(self):
+        return pq.PipelineStatus(self.pgconn.pipeline_status)
+
+    def parameter_status(self, param_name):
+        res = self.pgconn.parameter_status(param_name.encode(self.encoding))
+        return res.decode(self.encoding) if res is not None else None
+
+    @property
+    def server_version(self):
+        return self.pgconn.server_version
+
+    @property
+    def full_protocol_version(self):
+        try:
+            return self.pgconn.full_protocol_version
+        except e.NotSupportedError:
+            return self.pgconn.protocol_version * 10000
+
+    @property
+    def backend_pid(self):
+        return self.pgconn.backend_pid
+
+    @property
+    def error_message(self):
+        return self._get_pgconn_attr("error_message")
+
+    @property
+    def timezone(self):
+        return get_tzinfo(self.pgconn)
+
+    @property
+    def encoding(self):
+        return self.pgconn._encoding
+
+    def _get_pgconn_attr(self, name):
+        value = getattr(self.pgconn, name)
+        return value.decode(self.encoding)

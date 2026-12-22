@@ -1,0 +1,513 @@
+# 603_psycopg_offline —— psycopg 驱动脚本层（db.drivers.psycopg）的离线用例
+# ----------------------------------------------------------------------------------
+# 不依赖 libpq 与数据库服务器：只测导入/别名身份、公开面清单、pq 枚举与纯函数、
+# errors 层次与诊断、sql 组合、rows/Column、适配器 dump/load（含二进制数值/日期/
+# 数组往返）、查询占位符转换、Xid/typemod/编码/conninfo 纯函数、PrepareManager，
+# 以及用假 PGconn 覆盖的 Connection/Cursor/Transaction 接口。
+# 输出只含与运行环境无关的事实：不含地址、版本号、OID 之外的库/服务器信息。
+import uuid as uuid_mod
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+
+import psycopg
+import psycopg.sql
+import psycopg.types
+from psycopg.types.json import Jsonb
+from psycopg import sql, errors, rows, pq, adapt
+from psycopg import Connection, Cursor, ConnectionInfo, Notify, Capabilities
+from psycopg import capabilities, IsolationLevel, Transaction, Rollback
+from psycopg import BINARY, DATETIME, NUMBER, ROWID, STRING, Binary
+from psycopg import Date, DateFromTicks, Time, TimeFromTicks, Timestamp, TimestampFromTicks
+from psycopg._enums import PyFormat, Wait, Ready
+from psycopg._transformer import Transformer
+from psycopg._encodings import py2pgenc, pg2pyenc, _as_python_identifier
+from psycopg._queries import PostgresQuery, _query2pg_nocache
+from psycopg._tpc import Xid
+from psycopg._typemod import (
+    NumericTypeModifier, CharTypeModifier, BitTypeModifier, TimeTypeModifier,
+    IntervalTypeModifier,
+)
+from psycopg._wrappers import Int2, Int4, Int8, IntNumeric, Oid, Float4, Float8
+from psycopg._preparing import PrepareManager, Prepare
+from psycopg import conninfo
+import db.drivers.psycopg as impl
+import db.dbapi as dbapi
+
+
+def etype(fn, *args):
+    try:
+        fn(*args)
+    except Exception as ex:
+        return type(ex).__name__
+    return "no-error"
+
+
+def ewhat(fn, *args):
+    try:
+        fn(*args)
+    except Exception as ex:
+        return type(ex).__name__ + ": " + str(ex)
+    return "no-error"
+
+
+# ---- 导入与别名身份 -------------------------------------------------------------
+print("module", psycopg.__version__, psycopg.apilevel, psycopg.threadsafety, psycopg.paramstyle)
+print("identity", psycopg.sql is impl.sql, psycopg.sql is sql, psycopg.pq is pq,
+      psycopg.types.json.Jsonb is Jsonb, psycopg.types is impl.types,
+      psycopg.Connection is impl.Connection, psycopg.errors is impl.errors,
+      psycopg.rows is impl.rows, psycopg.adapt is impl.adapt,
+      psycopg.adapters is impl.adapters)
+from psycopg.pq import Format as PQFormat
+from psycopg.types.json import Jsonb as Jsonb2
+print("dotted", PQFormat is pq.Format, Jsonb2 is Jsonb)
+print("export", len(psycopg.__all__), sorted(psycopg.__all__) == sorted(set(psycopg.__all__)),
+      [n for n in psycopg.__all__ if not hasattr(psycopg, n)],
+      [n for n in ("connect", "sql", "errors", "rows", "types", "postgres", "dbapi20",
+                   "conninfo", "adapters", "pq") if not hasattr(psycopg, n)])
+
+# ---- pq 枚举 / 命名元组 / 纯函数 -----------------------------------------------
+print("pq-enums", int(pq.ConnStatus.OK), int(pq.ConnStatus.BAD), int(pq.ExecStatus.COMMAND_OK),
+      int(pq.ExecStatus.TUPLES_OK), int(pq.ExecStatus.SINGLE_TUPLE),
+      int(pq.ExecStatus.TUPLES_CHUNK), int(pq.TransactionStatus.IDLE),
+      int(pq.TransactionStatus.INTRANS), int(pq.TransactionStatus.UNKNOWN),
+      int(pq.Format.TEXT), int(pq.Format.BINARY), int(pq.Ping.NO_RESPONSE),
+      int(pq.PipelineStatus.ON), int(pq.DiagnosticField.SQLSTATE),
+      int(pq.DiagnosticField.SEVERITY),
+      int(pq.Trace.SUPPRESS_TIMESTAMPS | pq.Trace.REGRESS_MODE))
+print("pq-enum-names", pq.ConnStatus.BAD.name, pq.Format.BINARY.name, pq.PipelineStatus.ABORTED.name,
+      pq.ExecStatus(2).name, pq.TransactionStatus(3).name, pq.Ping(2).name)
+print("pq-namedtuple", pq.PGnotify._fields, pq.ConninfoOption._fields, pq.PGresAttDesc._fields)
+print("pq-misc", pq.misc.strip_severity("ERROR:  something"), pq.misc.strip_severity("FEHLER:  kaputt"),
+      pq.misc.strip_severity("plain"), pq.misc.strip_severity("错误:  坏了"),
+      pq.misc._clean_error_message(b"", "utf-8"),
+      pq.misc._clean_error_message(b"ERROR:  boom\n", "utf-8"))
+print("pq-pure", pq.__impl__, pq.version_pretty(140002), pq.version_pretty(90610),
+      pq.version_pretty(190000), pq.misc.find_libpq_full_path(),
+      [n for n in pq.__all__ if not hasattr(pq, n)])
+
+# ---- psycopg 自有枚举 -----------------------------------------------------------
+print("core-enums", [(e.name, e.value) for e in PyFormat], [int(e) for e in IsolationLevel],
+      [int(e) for e in Wait], [int(e) for e in Ready],
+      PyFormat.from_pq(pq.Format.TEXT).name, PyFormat.from_pq(pq.Format.BINARY).name,
+      int(PyFormat.as_pq(PyFormat.TEXT)), int(PyFormat.as_pq(PyFormat.BINARY)))
+
+# ---- errors --------------------------------------------------------------------
+print("err-hierarchy", errors.lookup("23505").__name__, errors.lookup("UNIQUE_VIOLATION").__name__,
+      errors.lookup("23505") is errors.UniqueViolation,
+      errors.get_base_exception("23505").__name__, errors.get_base_exception("99999").__name__,
+      issubclass(errors.UniqueViolation, errors.IntegrityError),
+      issubclass(errors.UniqueViolation, errors.DatabaseError),
+      issubclass(errors.UniqueViolation, psycopg.Error),
+      issubclass(errors.UniqueViolation, dbapi.IntegrityError),
+      issubclass(errors.OperationalError, dbapi.OperationalError),
+      issubclass(errors.Warning, dbapi.Warning))
+print("err-lookup-bad", etype(lambda: errors.lookup("00000")), etype(lambda: errors.lookup("nope")))
+e = errors.Error("boom", info={67: b"23505", 83: b"ERROR", 77: b"dup key"})
+print("err-diag", e.sqlstate, e.diag.sqlstate, e.diag.severity, e.diag.message_primary,
+      e.diag.message_detail, e.pgresult, e.pgconn)
+e2 = errors.UniqueViolation("dup")
+print("err-cls", e2.sqlstate, isinstance(e2, psycopg.IntegrityError),
+      isinstance(e2, dbapi.IntegrityError), str(e2))
+pg0 = errors.FinishedPGconn()
+print("finished-pg", pg0.status, pg0.transaction_status, pg0.pipeline_status, pg0.error_message,
+      pg0._encoding, pg0.protocol_version, pg0.server_version, pg0.backend_pid,
+      pg0.finish() is None, pg0.get_error_message(), etype(pg0.exec_, b"x"),
+      etype(pg0.notifies))
+
+
+class FakePgForFinish:
+    info = []
+    db = b"d"
+    user = b"u"
+    password = b"p"
+    host = b"h"
+    hostaddr = b""
+    port = b"5432"
+    tty = b""
+    options = b""
+    status = 0
+    transaction_status = 0
+    pipeline_status = 0
+    error_message = b""
+    _encoding = "utf-8"
+    protocol_version = 3
+    full_protocol_version = 30000
+    server_version = 160000
+    backend_pid = 42
+    needs_password = False
+    used_password = False
+    used_gssapi = False
+    ssl_in_use = False
+    nonblocking = 0
+    notice_handler = None
+    notify_handler = None
+
+    def __init__(self):
+        self.finished = False
+
+    def finish(self):
+        self.finished = True
+
+
+fp = FakePgForFinish()
+fg = errors.finish_pgconn(fp)
+print("finish-pgconn", fp.finished, fg.status, fg.db, fg.user, fg.host, fg.port, fg.backend_pid,
+      fg.server_version, fg.protocol_version, fg.full_protocol_version, fg.info, fg.nonblocking)
+
+# ---- sql 组合 ------------------------------------------------------------------
+print("sql", sql.SQL("select {} from {}").format(sql.Identifier("t"), sql.Literal(1)).as_string(),
+      sql.SQL("select {a}").format(a=sql.Identifier("x")).as_string(),
+      sql.Identifier("a b").as_string(), sql.Identifier("a\"b").as_string(),
+      sql.Literal("a'b").as_string(), sql.Literal(b"a'b").as_string(),
+      sql.NULL.as_string(), sql.DEFAULT.as_string(),
+      (sql.SQL("a") + sql.SQL("b")).as_string(),
+      (sql.Identifier("x") * 3).as_string(),
+      sql.SQL(",").join([sql.Identifier("a"), sql.Identifier("b")]).as_string(),
+      sql.SQL("{}").format(sql.SQL("1")).as_bytes(),
+      sql.Placeholder("name").as_string(), sql.quote(1), sql.quote("x'y"),
+      repr(sql.SQL("x")), sql.SQL("a") == sql.SQL("a"), sql.SQL("a") != sql.SQL("b"))
+print("sql-err", [
+    ewhat(lambda: sql.SQL("{:d}").format(1)),
+    ewhat(lambda: sql.SQL("{!r}").format(1)),
+    ewhat(lambda: sql.SQL("{0} {}").format(1, 2)),
+    ewhat(lambda: sql.SQL("{} {0}").format(1)),
+    sql.SQL(",").join([1, 2]).as_string(),
+])
+
+# ---- 行工厂与 Column（假 PGresult / 假游标） ------------------------------------
+class FakeRes:
+    def __init__(self, names, types, rws, fmt=0, status=pq.ExecStatus.TUPLES_OK, cmdstat=None):
+        self._names = names
+        self._types = types
+        self._rows = rws
+        self._fmt = fmt
+        self.nfields = len(names)
+        self.ntuples = len(rws)
+        self.status = status
+        self.command_status = cmdstat
+
+    def fname(self, i):
+        return self._names[i]
+
+    def ftype(self, i):
+        return self._types[i]
+
+    def fformat(self, i):
+        return self._fmt
+
+    def fmod(self, i):
+        return -1
+
+    def fsize(self, i):
+        return -1
+
+    def get_row(self, r):
+        return self._rows[r]
+
+    def get_rows(self, r0, n):
+        return self._rows[r0:r0 + n]
+
+
+class FakeCur:
+    def __init__(self, res):
+        self.pgresult = res
+        self._encoding = "utf-8"
+        self.adapters = psycopg.adapters
+
+
+fres = FakeRes([b"a", b"b", b"c"], [23, 25, 1700], [[b"1", b"x", b"1.5"], [b"2", None, b"2.5"]])
+fcur = FakeCur(fres)
+
+
+class RowModel:
+    def __init__(self, a, b, c):
+        self.a = a
+        self.b = b
+        self.c = c
+
+    def show(self):
+        return (self.a, self.b, self.c)
+
+
+print("rows", rows.tuple_row(fcur)((1, "x")), rows.dict_row(fcur)((1, "x", 3)),
+      rows.namedtuple_row(fcur)((1, "x", 3)),
+      rows.class_row(RowModel)(fcur)((1, "x", 3)).show(),
+      rows.kwargs_row(lambda **kw: sorted(kw.items()))(fcur)((1, "x", 3)),
+      rows.args_row(lambda a, b, c: a + b + c)(fcur)((1, 2, 3)),
+      rows.scalar_row(fcur)((1, "x", 3)))
+empty_cur = FakeCur(FakeRes([b"a"], [23], [[b"1"]], status=pq.ExecStatus.EMPTY_QUERY))
+print("rows-noresult", rows.dict_row(FakeCur(None)) is rows.no_result,
+      rows.scalar_row(empty_cur) is rows.no_result,
+      ewhat(rows.no_result, (1,)))
+print("column", len(psycopg.Column(fcur, 0)), tuple(psycopg.Column(fcur, 0)),
+      psycopg.Column(fcur, 0).name, psycopg.Column(fcur, 0).type_code,
+      psycopg.Column(fcur, 0).type_display, psycopg.Column(fcur, 0).internal_size,
+      repr(psycopg.Column(fcur, 2)), list(psycopg.Column(fcur, 0)[1:4]),
+      "a" in psycopg.Column(fcur, 0), psycopg.Column(fcur, 0).index("a"),
+      psycopg.Column(fcur, 0).count(None), list(reversed(psycopg.Column(fcur, 0)))[0],
+      etype(lambda: psycopg.Column(fcur, 9)))
+
+# ---- 适配器：文本/二进制 dump 与 load -------------------------------------------
+gy = uuid_mod.UUID("12345678-1234-5678-1234-567812345678")
+tz1 = timezone(timedelta(hours=1))
+tx = Transformer(None)
+doc = [1, "hi", 1.5, True, None, b"ab", Decimal("12.34"), date(2020, 1, 2),
+       datetime(2020, 1, 2, 3, 4, 5), time(1, 2, 3, 4), time(1, 2, 3, 4, tz1),
+       timedelta(days=1, seconds=2, microseconds=3), Jsonb({"a": 1}), Jsonb([1, 2]),
+       gy, [1, 2, None]]
+print("tx-dump-text", tx.dump_sequence(doc, [PyFormat.TEXT] * len(doc)))
+print("tx-types-text", tuple(int(o) for o in tx.types), list(tx.formats))
+
+t2 = Transformer(None)
+raw = [b"1", b"hi", b"1.5", b"t", None, b"ab", b"12.34", b"2020-01-02",
+       b"2020-01-02 03:04:05", b"01:02:03.000004", b"01:02:03.000004+01:00",
+       b"1 day 00:00:02.000003", b'{"a": 1}', b"[1, 2]",
+       b"12345678-1234-5678-1234-567812345678", b"{1,2,NULL}"]
+out = []
+for i in range(len(raw)):
+    if raw[i] is None or i == 11:  # 无连接时 IntervalStyle 未知，文本 interval 走单独用例
+        out.append(None)
+    else:
+        out.append(t2.get_loader(int(tx.types[i]), pq.Format.TEXT).load(raw[i]))
+print("tx-load-text", out)
+
+
+def s_interval_text():
+    try:
+        t2.get_loader(1186, pq.Format.TEXT).load(raw[11])
+        return "no-error"
+    except Exception as ex:
+        return type(ex).__name__
+
+
+print("tx-interval-text", s_interval_text())
+
+vals = [1, 40000, 2**40, 2**70, -1, 1.5, True, b"ab", Decimal("12.34"), Decimal("NaN"),
+        Decimal("Infinity"), Decimal("-Infinity"), date(2020, 1, 2),
+        datetime(2020, 1, 2, 3, 4, 5), datetime(2020, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+        time(1, 2, 3, 4), time(1, 2, 3, 4, tz1), timedelta(days=1, seconds=2, microseconds=3),
+        Jsonb({"a": 1}), gy, "hi", [1, 2, None], [[1, 2], [3, None]]]
+tbin = Transformer(None)
+raws = tbin.dump_sequence(vals, [PyFormat.BINARY] * len(vals))
+boids = [int(o) for o in tbin.types]
+t3 = Transformer(None)
+bout = []
+for i in range(len(vals)):
+    if raws[i] is None:
+        bout.append(None)
+    else:
+        bout.append(t3.get_loader(boids[i], pq.Format.BINARY).load(raws[i]))
+print("tx-bin-oids", boids)
+print("tx-bin-out", [(type(x).__name__, repr(x)) for x in bout])
+
+
+def s_load_row():
+    t = Transformer(None)
+    resb = FakeRes([b"a", b"b"], [21, 25],
+                   [[b"\x00\x07", b"xy"], [b"\x00\x08", None]], fmt=1)
+    t.set_pgresult(resb)
+    return (t.load_row(0, tuple), t.load_rows(0, 2, tuple),
+            t.load_sequence([b"\x00\x09", b"zz"]))
+
+
+print("tx-load-row", s_load_row())
+tw = Transformer(None)
+wrapvals = [Int2(5), Int4(100000), Int8(2**40), IntNumeric(2**70), Oid(7), Float4(1.5), Float8(1.5)]
+print("wrap-dump", tw.dump_sequence(wrapvals, [PyFormat.TEXT] * len(wrapvals)),
+      tuple(int(o) for o in tw.types))
+print("as-literal", [Transformer(None).as_literal(v) for v in
+                     (1, "a'b", True, Decimal("1.5"), datetime(2020, 1, 2, 3, 4, 5), None,
+                      [1, 2], b"ab")])
+
+
+class FakeCtx:
+    def __init__(self, ad):
+        self._adapters = ad
+
+    @property
+    def adapters(self):
+        return self._adapters
+
+    @property
+    def connection(self):
+        return None
+
+
+def s_json_set():
+    from psycopg.types.json import set_json_dumps, set_json_loads
+    ad = adapt.AdaptersMap(psycopg.adapters)
+    ctx = FakeCtx(ad)
+    set_json_dumps(lambda o: '{"x": 1}', ctx)
+    t = Transformer(ctx)
+    d = t.dump_sequence([Jsonb({})], [PyFormat.TEXT])
+    set_json_loads(lambda b: {"y": b.decode()}, ctx)
+    ld = t.get_loader(3802, pq.Format.TEXT).load(b'{"a": 1}')
+    # 全局适配器不应被上下文级 set_funcs 改动
+    g = Transformer(None).dump_sequence([Jsonb({})], [PyFormat.TEXT])
+    return d, ld, g
+
+
+print("json-set", s_json_set())
+
+# ---- _queries：占位符转换与参数校验 --------------------------------------------
+q = PostgresQuery(Transformer(None))
+q.convert("select %s, %s", (1, "x"))
+print("query-pos", q.query, q.params, q.types, q.formats)
+q.convert("select %(x)s, %(y)s, %(x)s", {"x": 1, "y": "a"})
+print("query-named", q.query, q.params, q.types, q.formats)
+q.convert("select %s, %s", (1, 2))
+print("query-reuse", q.query, q.params)
+print("query-err", [
+    ewhat(lambda: q.convert("select %s", (1, 2))),
+    ewhat(lambda: q.convert("select %(x)s", (1,))),
+    ewhat(lambda: q.convert("select %s", {"x": 1})),
+    ewhat(lambda: q.convert("select %(x)s", [1])),
+    ewhat(lambda: q.convert("select %(x)s, %(y)s", {"x": 1})),
+    ewhat(lambda: q.convert("select %s", "ab")),
+    ewhat(lambda: q.convert("select %s", b"x")),
+])
+
+
+def _qparts(res):
+    query, fmts, order, parts = res
+    return (query, [f.name for f in fmts], order,
+            [(p.pre, p.item, p.format.name) for p in parts])
+
+
+print("query2pg", _qparts(_query2pg_nocache(b"select %s, %s", "utf-8")))
+print("query2pg-named", _qparts(_query2pg_nocache(b"select %(x)s, %(y)s, %(x)s", "utf-8")))
+print("query2pg-fmt", _qparts(_query2pg_nocache(b"select %t, %b, %s", "utf-8")))
+
+# ---- Xid / typemod / 编码 / conninfo 纯函数 / PrepareManager --------------------
+x = Xid(42, "gtrid", "bqual")
+xs = str(x)
+xy = Xid.from_string(xs)
+print("xid", repr(x), xs, len(x), x[0], x[1], x[2], xy == x, hash(xy) == hash(x),
+      str(Xid(None, "bad", None)), repr(Xid.from_parts(1, "g", "b")))
+
+tm = ((10 << 16) | 2) + 4
+print("typemod", NumericTypeModifier(1700).get_modifier(tm),
+      NumericTypeModifier(1700).get_precision(tm), NumericTypeModifier(1700).get_scale(tm),
+      NumericTypeModifier(1700).get_scale(-1), CharTypeModifier(1042).get_display_size(14),
+      CharTypeModifier(1042).get_modifier(-1), BitTypeModifier(1560).get_display_size(8),
+      TimeTypeModifier(1083).get_precision(3), TimeTypeModifier(1083).get_modifier(-1),
+      IntervalTypeModifier(1186).get_precision(0xFFFF))
+
+print("enc", pg2pyenc(b"UTF8"), pg2pyenc(b"LATIN1"), pg2pyenc(b"ISO_8859_1"),
+      py2pgenc("utf-8"), py2pgenc("latin-1"), py2pgenc("iso8859-1"), py2pgenc("cp1252"),
+      pg2pyenc(b"WIN1252"), _as_python_identifier("2x"), _as_python_identifier("_a"),
+      _as_python_identifier("a-b"), etype(pg2pyenc, b"NOPE"))
+
+print("conninfo", conninfo._param_escape(""), conninfo._param_escape("a b"),
+      conninfo._param_escape("a'b"), conninfo._param_escape("a\\b"),
+      conninfo.timeout_from_conninfo({"connect_timeout": "5"}),
+      conninfo.timeout_from_conninfo({"connect_timeout": "0"}),
+      conninfo.timeout_from_conninfo({"connect_timeout": "1"}),
+      conninfo.timeout_from_conninfo({"connect_timeout": "2.9"}),
+      ewhat(conninfo.timeout_from_conninfo, {"connect_timeout": "abc"}))
+
+
+class FakeQuery:
+    def __init__(self, query):
+        self.query = query
+        self.types = ()
+
+
+m = PrepareManager()
+fq = FakeQuery(b"select 1")
+p0 = m.get(fq)
+p1 = m.maybe_add_to_cache(fq, Prepare.NO, b"")
+p2 = m.get(fq)
+p3 = m.maybe_add_to_cache(fq, Prepare.SHOULD, b"_pg3_0")
+p4 = m.get(fq)
+p5 = m.validate(m.key(fq), Prepare.SHOULD, b"_pg3_0",
+                [FakeRes([], [], [], status=pq.ExecStatus.COMMAND_OK, cmdstat=b"DROP TABLE x")])
+print("prepare", p0[0].name, p0[1], p1 == m.key(fq), p2[0].name, p3, p4[0].name, p4[1],
+      m.get(fq)[0].name, len(m._counts), len(m._names), list(m._to_flush), m.clear())
+
+# ---- 假连接：Connection / Cursor / Transaction / ConnectionInfo 接口 -----------
+class FakePgconn:
+    def __init__(self):
+        self.status = 0
+        self.transaction_status = 0
+        self.pipeline_status = 0
+        self.error_message = b""
+        self.notice_handler = None
+        self.notify_handler = None
+        self.socket = 3
+        self.used_gssapi = False
+        self._encoding = "utf-8"
+        self.host = b"localhost"
+        self.hostaddr = b""
+        self.port = b"5432"
+        self.user = b"u"
+        self.db = b"d"
+        self.password = b"p"
+        self.options = b""
+        self.protocol_version = 3
+        self.full_protocol_version = 30000
+        self.server_version = 160000
+        self.backend_pid = 42
+
+    def parameter_status(self, name):
+        if name == b"client_encoding":
+            return b"UTF8"
+        return None
+
+
+pgc = FakePgconn()
+conn = Connection(pgc)
+cur = Cursor(conn)
+CONN_NAMES = """connect cursor execute commit rollback close transaction notifies cancel
+cancel_safe add_notice_handler remove_notice_handler add_notify_handler remove_notify_handler
+wait tpc_begin tpc_prepare tpc_commit tpc_rollback tpc_recover prepare_threshold prepared_max
+autocommit isolation_level read_only deferrable info adapters closed broken fileno xid pipeline
+Warning Error InterfaceError DatabaseError DataError OperationalError IntegrityError
+InternalError ProgrammingError NotSupportedError""".split()
+CUR_NAMES = """execute executemany stream results set_result fetchone fetchmany fetchall scroll
+close nextset statusmessage row_factory rowcount rownumber description connection adapters
+copy __iter__ __next__ __enter__ __exit__""".split()
+print("conn-iface", [n for n in CONN_NAMES if not hasattr(Connection, n)],
+      [n for n in CUR_NAMES if not hasattr(Cursor, n)],
+      conn.closed, conn.broken, conn.autocommit, conn.isolation_level, conn.read_only,
+      conn.deferrable, conn.prepare_threshold, conn.prepared_max, conn.fileno(),
+      type(conn.adapters).__name__, conn.adapters is conn.adapters,
+      conn.adapters is psycopg.adapters)
+print("cur-iface", cur.row_factory is rows.tuple_row, cur.description, cur.rowcount,
+      cur.rownumber, cur.arraysize, cur.statusmessage, cur.nextset(), cur.closed,
+      iter(cur) is cur, cur.__enter__() is cur, cur.close(), cur.closed, cur.pgresult)
+ci = ConnectionInfo(pgc)
+print("conn-info", ci.vendor, ci.host, ci.hostaddr, ci.port, ci.dbname, ci.user, ci.password,
+      ci.options, ci.parameter_status("client_encoding"), ci.server_version, ci.backend_pid,
+      ci.status.name, ci.transaction_status.name, ci.pipeline_status.name, ci.encoding,
+      ci.error_message)
+txo = Transaction(conn)
+rb = Rollback(txo)
+print("transaction", str(txo).startswith("<db.drivers.psycopg.transaction.Transaction"),
+      [(s.name, s.value) for s in txo.Status], isinstance(rb, Exception), rb.transaction is txo,
+      repr(rb).startswith("Rollback(<db.drivers.psycopg.transaction.Transaction"),
+      Notify._fields)
+
+# ---- DBAPI 类型对象与构造函数 ---------------------------------------------------
+print("dbapi-types", str(Binary(b"ab")), repr(Binary(b"x" * 50)), BINARY == 17, BINARY != 25,
+      NUMBER == 23, STRING == 25, DATETIME == 1114, ROWID == 26, repr(NUMBER))
+print("dbapi-typevals", DATETIME.values, NUMBER.values, STRING.values, BINARY.values, ROWID.values)
+print("dbapi-ctors", Date(2024, 2, 29), Time(1, 2, 3), Timestamp(2024, 1, 2, 3, 4, 5),
+      DateFromTicks(0), TimeFromTicks(0), TimestampFromTicks(0), DateFromTicks(86400))
+
+# ---- 能力检查与阶段 3 占位 ------------------------------------------------------
+print("caps", isinstance(capabilities, Capabilities),
+      capabilities.has_pipeline() == (pq.version() >= 140000),
+      capabilities.has_full_protocol_version() == (pq.version() >= 180000),
+      True if pq.version() >= 140000
+      else etype(lambda: capabilities.has_pipeline(check=True)) == "NotSupportedError")
+def _stub(fn):
+    try:
+        fn()
+    except Exception as ex:
+        return type(ex).__name__
+    return "no-error"
+print("stubs", psycopg.Pipeline.is_supported(), _stub(lambda: psycopg.Pipeline(conn)),
+      _stub(lambda: psycopg.ServerCursor(conn, "n")),
+      _stub(lambda: psycopg.Copy(cur)))
+print("done")

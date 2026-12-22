@@ -1,0 +1,38 @@
+# _acompat — 同步侧兼容件：本仓 VM 单线程协作，Lock 为空实现（保留 with 形状）
+from . import errors as e
+
+
+class Lock:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return False
+
+    def acquire(self, *args, **kwargs):
+        return True
+
+    def release(self):
+        pass
+
+
+def spawn(f, args=(), name=None):
+    """Run f(*args) in a daemon thread (used by cancel_safe)."""
+    try:
+        from threading import Thread
+    except Exception:
+        raise e.NotSupportedError("threading is not available")
+    t = Thread(target=f, args=args, name=name)
+    try:
+        t.daemon = True
+    except Exception:
+        pass
+    t.start()
+    return t
+
+
+def gather(*tasks, timeout=None):
+    for t in tasks:
+        if not t.is_alive():
+            continue
+        t.join(timeout)

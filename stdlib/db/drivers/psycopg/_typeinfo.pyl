@@ -1,0 +1,186 @@
+# _typeinfo — PostgreSQL 类型信息与注册表（上游 _typeinfo.py）
+from . import errors as e
+from . import sql
+from ._typemod import TypeModifier
+from ._encodings import conn_encoding
+
+
+class TypeInfo:
+    """Hold information about a PostgreSQL base type."""
+
+    def __init__(self, name, oid, array_oid, *, regtype="", delimiter=",", typemod=TypeModifier):
+        self.name = name
+        self.oid = oid
+        self.array_oid = array_oid
+        self.regtype = regtype or name
+        self.delimiter = delimiter
+        self.typemod = typemod(oid)
+
+    def __repr__(self):
+        return (f"<{self.__class__.__qualname__}:"
+                f" {self.name} (oid: {self.oid}, array oid: {self.array_oid})>")
+
+    @classmethod
+    def fetch(cls, conn, name):
+        """Query a system catalog to read information about a type."""
+        if isinstance(name, sql.Composable):
+            name = name.as_string(conn)
+        return cls._fetch(conn, name)
+
+    @classmethod
+    def _fetch(cls, conn, name):
+        from .rows import dict_row
+        from .cursor import Cursor
+
+        try:
+            with conn.transaction(), Cursor(conn, row_factory=dict_row) as cur:
+                if conn_encoding(conn) == "ascii":
+                    cur.execute("set local client_encoding to utf8")
+                cur.execute(cls._get_info_query(conn), {"name": name})
+                recs = cur.fetchall()
+        except e.UndefinedObject:
+            return None
+        return cls._from_records(name, recs)
+
+    @classmethod
+    def _from_records(cls, name, recs):
+        if len(recs) == 1:
+            return cls(**recs[0])
+        if not recs:
+            return None
+        raise e.ProgrammingError(f"found {len(recs)} different types named {name}")
+
+    def register(self, context=None):
+        """Register the type information, globally or in the specified context."""
+        if context:
+            types = context.adapters.types
+        else:
+            from . import postgres
+
+            types = postgres.types
+        types.add(self)
+        if self.array_oid:
+            from .types.array import register_array
+
+            register_array(self, context)
+
+    @classmethod
+    def _get_info_query(cls, conn):
+        return sql.SQL("""\
+SELECT
+    typname AS name, oid, typarray AS array_oid,
+    oid::regtype::text AS regtype, typdelim AS delimiter
+FROM pg_type t
+WHERE t.oid = {regtype}
+ORDER BY t.oid
+""").format(regtype=cls._to_regtype(conn))
+
+    @classmethod
+    def _has_to_regtype_function(cls, conn):
+        # to_regtype() introduced in PostgreSQL 9.4 and CockroachDB 22.2
+        info = conn.info
+        if info.vendor == "PostgreSQL":
+            return info.server_version >= 90400
+        elif info.vendor == "CockroachDB":
+            return info.server_version >= 220200
+        return False
+
+    @classmethod
+    def _to_regtype(cls, conn):
+        if cls._has_to_regtype_function(conn):
+            return sql.SQL("to_regtype(%(name)s)")
+        return sql.SQL("%(name)s::regtype")
+
+    def _added(self, registry):
+        pass
+
+    def get_type_display(self, oid=None, fmod=None):
+        parts = [self.name]
+        mod = self.typemod.get_modifier(fmod) if fmod is not None else None
+        if mod:
+            parts.append("(" + ",".join(map(str, mod)) + ")")
+        if oid == self.array_oid:
+            parts.append("[]")
+        return "".join(parts)
+
+    def get_display_size(self, fmod):
+        return self.typemod.get_display_size(fmod)
+
+    def get_precision(self, fmod):
+        return self.typemod.get_precision(fmod)
+
+    def get_scale(self, fmod):
+        return self.typemod.get_scale(fmod)
+
+
+class TypesRegistry:
+    """Container for the information about types in a database."""
+
+    def __init__(self, template=None):
+        # Make a shallow copy; it will become a proper copy if edited.
+        if template:
+            self._registry = template._registry
+            self._own_state = False
+            template._own_state = False
+        else:
+            self.clear()
+
+    def clear(self):
+        self._registry = {}
+        self._own_state = True
+
+    def add(self, info):
+        self._ensure_own_state()
+        if info.oid:
+            self._registry[info.oid] = info
+        if info.array_oid:
+            self._registry[info.array_oid] = info
+        self._registry[info.name] = info
+        if info.regtype and info.regtype not in self._registry:
+            self._registry[info.regtype] = info
+        info._added(self)
+
+    def __iter__(self):
+        seen = set()
+        for t in self._registry.values():
+            if id(t) not in seen:
+                seen.add(id(t))
+                yield t
+
+    def __getitem__(self, key):
+        """Return info about a type, specified by name or oid."""
+        if isinstance(key, str):
+            if key.endswith("[]"):
+                key = key[:-2]
+        elif not isinstance(key, (int, tuple)):
+            raise TypeError(f"the key must be an oid or a name, got {type(key)}")
+        try:
+            return self._registry[key]
+        except KeyError:
+            raise KeyError(f"couldn't find the type {key!r} in the types registry")
+
+    def get(self, key):
+        """Like __getitem__, but return None if not found."""
+        try:
+            return self[key]
+        except KeyError:
+            return None
+
+    def get_oid(self, name):
+        """Return the oid of a PostgreSQL type by name (array oid if ends with [])."""
+        t = self[name]
+        if name.endswith("[]"):
+            return t.array_oid
+        return t.oid
+
+    def get_by_subtype(self, cls, subtype):
+        try:
+            info = self[subtype]
+        except KeyError:
+            return None
+        return self.get((cls, info.oid))
+
+    def _ensure_own_state(self):
+        if not self._own_state:
+            self._registry = self._registry.copy()
+            self._own_state = True

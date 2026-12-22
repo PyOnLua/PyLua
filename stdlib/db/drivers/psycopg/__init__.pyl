@@ -1,0 +1,97 @@
+# db.drivers.psycopg — psycopg 3 接口兼容的 PostgreSQL 驱动（阶段 3：同步核心）
+# ============================================================================
+# 分层：原生 _psycopg.pil（libpq）→ pq → 适配器/查询/生成器 → Connection/Cursor。
+# 顶层兼容 shim 在 stdlib/psycopg.pyl；设计见 docs/psycopg驱动设计.md。
+# 异步入口（Async*）在阶段 4 加入，进阶（pipeline/server cursor/COPY）在阶段 5 加入。
+# ============================================================================
+import logging
+
+from . import pq  # import early to stabilize side effects
+from . import conninfo, dbapi20, errors, postgres, rows, sql, types
+from .types import array as _array
+from ._tpc import Xid
+from .copy import AsyncCopy, Copy
+from ._enums import IsolationLevel
+from .cursor import Cursor
+from .errors import DatabaseError, DataError, Error, IntegrityError, InterfaceError
+from .errors import InternalError, NotSupportedError, OperationalError
+from .errors import ProgrammingError, Warning
+from ._column import Column
+from .dbapi20 import BINARY, DATETIME, NUMBER, ROWID, STRING, Binary, Date
+from .dbapi20 import DateFromTicks, Time, TimeFromTicks, Timestamp, TimestampFromTicks
+from .version import __version__ as __version__
+from ._pipeline import Pipeline
+from .connection import Connection
+from .transaction import Rollback, Transaction
+from ._capabilities import Capabilities, capabilities
+from ._server_cursor import ServerCursor
+from ._connection_base import BaseConnection, Notify
+from ._connection_info import ConnectionInfo
+
+# Set the logger to a quiet default, can be enabled if needed
+logger = logging.getLogger("psycopg")
+if logger.level == logging.NOTSET:
+    logger.setLevel(logging.WARNING)
+
+# DBAPI compliance
+connect = Connection.connect
+apilevel = "2.0"
+threadsafety = 2
+paramstyle = "pyformat"
+
+# register default adapters for PostgreSQL
+adapters = postgres.adapters  # exposed by the package
+postgres.register_default_types(adapters.types)
+postgres.register_default_adapters(adapters)
+
+# After the default ones, because these can deal with the bytea oid better
+dbapi20.register_dbapi20_adapters(adapters)
+
+# Must come after all the types have been registered
+_array.register_all_arrays(adapters)
+
+__all__ = [
+    "BaseConnection",
+    "Capabilities",
+    "capabilities",
+    "Column",
+    "Connection",
+    "ConnectionInfo",
+    "Copy",
+    "Cursor",
+    "IsolationLevel",
+    "Notify",
+    "Pipeline",
+    "Rollback",
+    "ServerCursor",
+    "Transaction",
+    "Xid",
+    # DBAPI exports
+    "connect",
+    "apilevel",
+    "threadsafety",
+    "paramstyle",
+    "Warning",
+    "Error",
+    "InterfaceError",
+    "DatabaseError",
+    "DataError",
+    "OperationalError",
+    "IntegrityError",
+    "InternalError",
+    "ProgrammingError",
+    "NotSupportedError",
+    # DBAPI type constructors and singletons
+    "Binary",
+    "Date",
+    "DateFromTicks",
+    "Time",
+    "TimeFromTicks",
+    "Timestamp",
+    "TimestampFromTicks",
+    "BINARY",
+    "DATETIME",
+    "NUMBER",
+    "ROWID",
+    "STRING",
+]

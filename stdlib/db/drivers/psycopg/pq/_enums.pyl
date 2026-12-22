@@ -1,0 +1,114 @@
+# pq._enums — libpq 枚举（与上游 psycopg.pq._enums 同值同名）
+# ----------------------------------------------------------------------------
+# 枚举成员与 int 相等可比（IntEnum），可直接与原生层返回的 int 比较；
+# 不要拿枚举成员当字典键去索引 int 键（本仓 IntEnum 的 hash 与 int 不同）。
+import enum
+
+__all__ = [
+    "ConnStatus", "PollingStatus", "ExecStatus", "TransactionStatus", "Ping",
+    "PipelineStatus", "DiagnosticField", "Format", "Trace",
+]
+
+
+class ConnStatus(enum.IntEnum):
+    """Current status of the connection."""
+    OK = 0
+    BAD = 1
+    STARTED = 2
+    MADE = 3
+    AWAITING_RESPONSE = 4
+    AUTH_OK = 5
+    SETENV = 6
+    SSL_STARTUP = 7
+    NEEDED = 8
+    CHECK_WRITABLE = 9
+    CONSUME = 10
+    GSS_STARTUP = 11
+    CHECK_TARGET = 12
+    CHECK_STANDBY = 13
+    ALLOCATED = 14
+    AUTHENTICATING = 15
+
+
+class PollingStatus(enum.IntEnum):
+    """The status of the socket during a connection."""
+    FAILED = 0
+    READING = 1
+    WRITING = 2
+    OK = 3
+    ACTIVE = 4
+
+
+class ExecStatus(enum.IntEnum):
+    """The status of a command."""
+    EMPTY_QUERY = 0
+    COMMAND_OK = 1
+    TUPLES_OK = 2
+    COPY_OUT = 3
+    COPY_IN = 4
+    BAD_RESPONSE = 5
+    NONFATAL_ERROR = 6
+    FATAL_ERROR = 7
+    COPY_BOTH = 8
+    SINGLE_TUPLE = 9
+    PIPELINE_SYNC = 10
+    PIPELINE_ABORTED = 11
+    TUPLES_CHUNK = 12
+
+
+class TransactionStatus(enum.IntEnum):
+    """The transaction status of a connection."""
+    IDLE = 0
+    ACTIVE = 1
+    INTRANS = 2
+    INERROR = 3
+    UNKNOWN = 4
+
+
+class Ping(enum.IntEnum):
+    """Response from a ping attempt."""
+    OK = 0
+    REJECT = 1
+    NO_RESPONSE = 2
+    NO_ATTEMPT = 3
+
+
+class PipelineStatus(enum.IntEnum):
+    """Pipeline mode status of the libpq connection."""
+    OFF = 0
+    ON = 1
+    ABORTED = 2
+
+
+class DiagnosticField(enum.IntEnum):
+    """Fields in an error report."""
+    SEVERITY = 83                 # ord("S")
+    SEVERITY_NONLOCALIZED = 86    # ord("V")
+    SQLSTATE = 67                 # ord("C")
+    MESSAGE_PRIMARY = 77          # ord("M")
+    MESSAGE_DETAIL = 68           # ord("D")
+    MESSAGE_HINT = 72             # ord("H")
+    STATEMENT_POSITION = 80       # ord("P")
+    INTERNAL_POSITION = 112       # ord("p")
+    INTERNAL_QUERY = 113          # ord("q")
+    CONTEXT = 87                  # ord("W")
+    SCHEMA_NAME = 115             # ord("s")
+    TABLE_NAME = 116              # ord("t")
+    COLUMN_NAME = 99              # ord("c")
+    DATATYPE_NAME = 100           # ord("d")
+    CONSTRAINT_NAME = 110         # ord("n")
+    SOURCE_FILE = 70              # ord("F")
+    SOURCE_LINE = 76              # ord("L")
+    SOURCE_FUNCTION = 82          # ord("R")
+
+
+class Format(enum.IntEnum):
+    """Format of a query argument or return value (libpq-managed)."""
+    TEXT = 0
+    BINARY = 1
+
+
+class Trace(enum.IntFlag):
+    """Enum to control tracing of the client/server communication."""
+    SUPPRESS_TIMESTAMPS = 1
+    REGRESS_MODE = 2

@@ -1,0 +1,22 @@
+# _tz — 时区工具（上游依赖 zoneinfo；本仓无 zoneinfo，统一按 UTC）
+import logging
+from datetime import timezone
+
+logger = logging.getLogger("psycopg")
+
+_timezones = {
+    None: timezone.utc,
+    b"UTC": timezone.utc,
+}
+
+
+def get_tzinfo(pgconn):
+    """Return the timezone info of the connection; without zoneinfo this is UTC."""
+    tzname = pgconn.parameter_status(b"TimeZone") if pgconn else None
+    try:
+        return _timezones[tzname]
+    except KeyError:
+        sname = tzname.decode() if tzname else "UTC"
+        logger.warning("unknown PostgreSQL timezone: %r; will use UTC", sname)
+        _timezones[tzname] = timezone.utc
+        return timezone.utc

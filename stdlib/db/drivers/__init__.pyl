@@ -2,7 +2,8 @@
 # ============================================================================
 # 驱动按需导入：`from db.drivers import sqlite3`（或 `import db.drivers.sqlite3`）。
 # 每个驱动负责自己的 paramstyle、占位符绑定与事务语义；sqlite3 复用 db.dbapi 公共层，
-# mariadb 对齐 MariaDB Connector/Python 的接口（只复用 db.dbapi 的异常身份）。
+# mariadb 对齐 MariaDB Connector/Python 的接口（只复用 db.dbapi 的异常身份），
+# psycopg 对齐 psycopg 3 接口（原生 _psycopg.pil + 脚本层）。
 # 本 __init__ 不 eager import 任何驱动——避免未部署 _sqlite3.pil / _mariadb.pil 时
 # import db 失败。
 # ============================================================================

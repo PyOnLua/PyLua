@@ -1,0 +1,103 @@
+# pq.misc — 上游 psycopg.pq.misc 的移植（命名元组、错误文本清洗、连接摘要）
+# ----------------------------------------------------------------------------
+import re
+from collections import namedtuple
+
+from ._enums import ConnStatus, PipelineStatus, TransactionStatus
+
+__all__ = [
+    "PGnotify", "ConninfoOption", "PGresAttDesc", "error_message", "version_pretty",
+    "strip_severity", "connection_summary", "find_libpq_full_path",
+]
+
+PGnotify = namedtuple("PGnotify", ["relname", "be_pid", "extra"])
+ConninfoOption = namedtuple(
+    "ConninfoOption", ["keyword", "envvar", "compiled", "val", "label", "dispchar", "dispsize"])
+PGresAttDesc = namedtuple(
+    "PGresAttDesc", ["name", "tableid", "columnid", "format", "typid", "typlen", "atttypmod"])
+
+
+def find_libpq_full_path():
+    """上游用来定位 libpq 库文件；本仓由原生 _psycopg.pil 自己加载，这里恒返回 None。"""
+    return None
+
+
+def error_message(obj, encoding=""):
+    """按对象自己的默认编码（或显式传入的 encoding）返回清洗后的错误文案。"""
+    return obj.get_error_message(encoding) if encoding else obj.get_error_message()
+
+
+# 已知的严重级别前缀（消息以「SERVER 本地化词 + 冒号 + 空白」开头时剥掉）
+PREFIXES = re.compile(
+    r"^(?:DEBUG|INFO|NOTICE|WARNING|ERROR|LOG|FATAL|PANIC"
+    r"|HINWEIS|WARNUNG|FEHLER|PANIK"
+    r"|ATTENTION|ERREUR"
+    r"|PERINGATAN"
+    r"|NOTIFICA|ATTENZIONE|ERRORE|FATALE|PANICO"
+    r"|INFORMACJA|UWAGA|OSTRZEŻENIE|BŁĄD|DZIENNIK|KATASTROFALNY|PANIKA"
+    r"|DEPURAÇÃO|NOTA|AVISO|ERRO|PÂNICO"
+    r"|ОТЛАДКА|ИНФОРМАЦИЯ|ЗАМЕЧАНИЕ|ПРЕДУПРЕЖДЕНИЕ|ОШИБКА|СООБЩЕНИЕ|ВАЖНО|ПАНИКА"
+    r"|NOTIS|VARNING|FEL|LOGG|FATALT"
+    r"|调试|信息|注意|警告|错误|日志|致命错误|比致命错误还过分的错误"
+    r"):\s+"
+)
+
+
+def strip_severity(msg):
+    """Strip severity and whitespaces from error message."""
+    m = PREFIXES.match(msg)
+    if m:
+        msg = msg[m.span()[1]:]
+    return msg.strip()
+
+
+def _clean_error_message(msg, encoding):
+    smsg = msg.decode(encoding, "replace")
+    if smsg:
+        return strip_severity(smsg)
+    return "no error details available"
+
+
+def connection_summary(pgconn):
+    """Return summary information on a connection (used by __repr__)."""
+    parts = []
+    if pgconn.status == ConnStatus.OK:
+        status = TransactionStatus(pgconn.transaction_status).name
+        if pgconn.pipeline_status:
+            status += f", pipeline={PipelineStatus(pgconn.pipeline_status).name}"
+        if not pgconn.host.startswith(b"/"):
+            parts.append(("host", pgconn.host.decode()))
+        port = pgconn.port.decode() or get_compiled_port()
+        if port != "5432":
+            parts.append(("port", port))
+        if pgconn.user != pgconn.db:
+            parts.append(("user", pgconn.user.decode()))
+        parts.append(("database", pgconn.db.decode()))
+    else:
+        try:
+            status = ConnStatus(pgconn.status).name
+        except ValueError:
+            status = f"status={pgconn.status} (unknown)"
+    sparts = ""
+    if parts:
+        sparts = " (" + " ".join("%s=%s" % part for part in parts) + ")"
+    return f"[{status}]{sparts}"
+
+
+def version_pretty(version):
+    """Return a pretty representation of a PostgreSQL version.
+
+    For instance: 140002 -> 14.2, 90610 -> 9.6.10
+    """
+    version, patch = divmod(version, 100)
+    major, minor = divmod(version, 100)
+    if major >= 10 and minor == 0:
+        return f"{major}.{patch}"
+    return f"{major}.{minor}.{patch}"
+
+
+def get_compiled_port():
+    """Return the default port compiled with the libpq."""
+    from .._conninfo_utils import get_param_def
+    info = get_param_def("port")
+    return info.compiled if info and info.compiled else ""

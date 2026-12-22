@@ -1,0 +1,15 @@
+# _tstrings — t-string 模板支持（本仓无 Template / 3.14 t-string；保留导入面，使用即报不支持）
+from . import errors as e
+
+
+class TemplateProcessor:
+    def __init__(self, *args, **kwargs):
+        raise e.NotSupportedError("template strings are not supported")
+
+
+def as_string(t, context=None):
+    raise e.NotSupportedError("template strings are not supported")
+
+
+def as_bytes(t, context=None):
+    raise e.NotSupportedError("template strings are not supported")

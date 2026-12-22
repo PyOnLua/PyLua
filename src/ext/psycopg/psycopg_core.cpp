@@ -315,13 +315,28 @@ void pg_raise_builtin(const pyl_ApiV1 *api, pyl_vm *vm, const char *cls, const c
     return;
 }
 
+// 按类名抛 db 异常：驱动脚本层已加载 → 优先抛 psycopg.errors 里的同类（它同时是
+// db.dbapi 同类的子类，两种 except 都能接）；未加载（裸用 _psycopg）→ 回落 db.dbapi
+static void raise_named(const pyl_ApiV1 *api, pyl_vm *vm, const char *cls, const char *msg) {
+    int err = 0;
+    pyl_value exc = api->new_exception(vm, PG_ERR_MODULE, cls, msg, &err);
+    if (api->pending(vm))
+        return;
+    if (!err) {
+        api->raise_value(vm, exc);
+        return;
+    }
+    api->raise_exception(vm, PG_EXC_MODULE, cls, msg);
+    return;
+}
+
 void pg_raise_db(const pyl_ApiV1 *api, pyl_vm *vm, const char *cls, const char *fmt, ...) {
     char buf[512];
     va_list ap;
     va_start(ap, fmt);
     format_into(buf, sizeof buf, fmt, ap);
     va_end(ap);
-    api->raise_exception(vm, PG_EXC_MODULE, cls, buf);
+    raise_named(api, vm, cls, buf);
     return;
 }
 
@@ -372,7 +387,7 @@ void pg_raise_conn_error(const pyl_ApiV1 *api, pyl_vm *vm, lpq_conn *conn, const
 void pg_need_version(const pyl_ApiV1 *api, pyl_vm *vm, int ver, const char *what) {
     char buf[160];
     snprintf(buf, sizeof buf, "%s requires libpq >= %d", what, ver / 10000);
-    api->raise_exception(vm, PG_EXC_MODULE, "NotSupportedError", buf);
+    raise_named(api, vm, "NotSupportedError", buf);
     return;
 }
 

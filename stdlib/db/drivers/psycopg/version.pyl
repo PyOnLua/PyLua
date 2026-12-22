@@ -1,0 +1,2 @@
+# version — 本驱动对齐的 psycopg 上游版本
+__version__ = "3.3.9"

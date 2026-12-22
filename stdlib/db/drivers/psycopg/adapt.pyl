@@ -1,0 +1,88 @@
+# adapt — 适配系统入口（上游 adapt.py）：Dumper / Loader 基类、Recursive 变体；
+# 并重导出 PyFormat / Transformer / AdaptersMap。
+from . import pq
+from ._enums import PyFormat as PyFormat
+from ._transformer import Transformer as Transformer
+from ._adapters_map import AdaptersMap as AdaptersMap
+
+Buffer = bytes
+ORD_BS = ord("\\")
+
+
+class Dumper:
+    """Convert Python object of the type cls to PostgreSQL representation."""
+
+    oid = 0
+    format = pq.Format.TEXT
+
+    def __init__(self, cls, context=None):
+        self.cls = cls
+        self.connection = context.connection if context else None
+
+    def __repr__(self):
+        return (
+            f"<{type(self).__module__}.{type(self).__qualname__}"
+            f" (oid={self.oid}) at 0x{id(self):x}>"
+        )
+
+    def dump(self, obj):
+        raise NotImplementedError
+
+    def quote(self, obj):
+        """By default return the dump() value quoted and sanitised."""
+        value = self.dump(obj)
+        if value is None:
+            return b"NULL"
+
+        if self.connection:
+            esc = pq.Escaping(self.connection.pgconn)
+            return esc.escape_literal(value)
+
+        # No connection: quote escaping only.
+        esc = pq.Escaping()
+        out = esc.escape_string(value)
+
+        if ORD_BS not in out:
+            return b"'" + out + b"'"
+
+        rv = b" E'" + out + b"'"
+        if esc.escape_string(b"\\") == b"\\":
+            rv = rv.replace(b"\\", b"\\\\")
+        return rv
+
+    def get_key(self, obj, format):
+        return self.cls
+
+    def upgrade(self, obj, format):
+        return self
+
+
+class Loader:
+    """Convert PostgreSQL values with type OID oid to Python objects."""
+
+    format = pq.Format.TEXT
+
+    def __init__(self, oid, context=None):
+        self.oid = oid
+        self.connection = context.connection if context else None
+
+    def load(self, data):
+        raise NotImplementedError
+
+
+class RecursiveDumper(Dumper):
+    """Dumper with a transformer to help dumping recursive types."""
+
+    def __init__(self, cls, context=None):
+        super().__init__(cls, context)
+        # Don't use from_context(): if the context is a transformer, it will
+        # cache this adapter, creating a reference loop.
+        self._tx = Transformer(context)
+
+
+class RecursiveLoader(Loader):
+    """Loader with a transformer to help loading recursive types."""
+
+    def __init__(self, oid, context=None):
+        super().__init__(oid, context)
+        self._tx = Transformer(context)

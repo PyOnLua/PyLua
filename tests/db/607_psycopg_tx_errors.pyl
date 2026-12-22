@@ -1,0 +1,163 @@
+# 607_psycopg_tx_errors — 联机：事务（提交/回滚/嵌套保存点/Rollback/autocommit/
+# 属性设置）、错误类与诊断（sqlstate/diag/pgresult）、NOTICE 与 NOTIFY、
+# 预编译语句（prepare_threshold）。需要 PYLUA_TEST_POSTGRES；只建 TEMP 表。
+import psycopg
+from psycopg import pq, errors, sql
+import db.dbapi as dbapi
+from psycopg_compliance import URI, connect, need_uri, etype, section
+
+T = "pylua_psycopg_607"
+
+section("autocommit and explicit transactions")
+conn = connect()
+cur = conn.cursor()
+cur.execute("create temp table " + T + " (id int primary key, v text)")
+conn.commit()
+cur.execute("insert into " + T + " values (1, 'a')")
+print("before-rollback", conn.info.transaction_status == pq.TransactionStatus.INTRANS)
+conn.rollback()
+print("after-rollback", conn.info.transaction_status == pq.TransactionStatus.IDLE,
+      conn.execute("select count(*) from " + T).fetchone()[0] == 0)
+conn.execute("insert into " + T + " values (2, 'b')")
+conn.commit()
+print("after-commit", conn.execute("select count(*) from " + T).fetchone()[0] == 1)
+conn.rollback()
+
+connx = connect()
+connx.autocommit = True
+connx.execute("create temp table " + T + "x (a int)").close()
+connx.execute("insert into " + T + "x values (1)").close()
+print("autocommit", connx.autocommit,
+      connx.info.transaction_status == pq.TransactionStatus.IDLE,
+      connx.execute("select count(*) from " + T + "x").fetchone()[0] == 1)
+connx.autocommit = False
+print("autocommit-off", connx.autocommit,
+      connx.execute("select count(*) from " + T + "x").fetchone()[0] == 1)
+connx.rollback()
+connx.close()
+
+section("transaction blocks and savepoints")
+with conn.transaction():
+    conn.execute("insert into " + T + " values (3, 'c')")
+print("tx-commit", conn.info.transaction_status == pq.TransactionStatus.IDLE,
+      conn.execute("select count(*) from " + T).fetchone()[0] == 2)
+try:
+    with conn.transaction():
+        conn.execute("insert into " + T + " values (4, 'd')")
+        raise ValueError("boom")
+except ValueError:
+    pass
+print("tx-rollback", conn.info.transaction_status == pq.TransactionStatus.IDLE,
+      conn.execute("select count(*) from " + T).fetchone()[0] == 2)
+with conn.transaction():
+    conn.execute("insert into " + T + " values (5, 'e')")
+    try:
+        with conn.transaction():
+            conn.execute("insert into " + T + " values (6, 'f')")
+            raise RuntimeError("inner")
+    except RuntimeError:
+        pass
+print("savepoint", conn.execute("select count(*) from " + T).fetchone()[0] == 3,
+      conn.execute("select count(*) from " + T + " where id = 5").fetchone()[0] == 1)
+try:
+    with conn.transaction() as tx:
+        conn.execute("insert into " + T + " values (7, 'g')")
+        raise psycopg.Rollback(tx)
+except Exception as ex:
+    print("explicit-rollback", type(ex).__name__)
+else:
+    print("explicit-rollback", "suppressed")
+print("after-explicit-rollback", conn.execute("select count(*) from " + T).fetchone()[0] == 3)
+
+section("connection attributes")
+connc = connect()
+connc.rollback()
+connc.isolation_level = psycopg.IsolationLevel.SERIALIZABLE
+print("iso1", connc.isolation_level == psycopg.IsolationLevel.SERIALIZABLE)
+connc.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+connc.read_only = True
+connc.deferrable = True
+print("attrs", connc.isolation_level == psycopg.IsolationLevel.READ_COMMITTED,
+      connc.read_only, connc.deferrable)
+connc.read_only = False
+connc.deferrable = False
+print("attrs2", connc.read_only, connc.deferrable)
+connc.close()
+
+section("errors and diagnostics")
+cur = conn.cursor()
+try:
+    cur.execute("select 1 / 0")
+except Exception as ex:
+    print("divzero", type(ex).__name__, ex.sqlstate == "22012", ex.diag.sqlstate == "22012",
+          ex.diag.severity == "ERROR", ex.diag.message_primary.startswith("division by zero"),
+          ex.pgresult is not None, isinstance(ex, psycopg.DataError),
+          isinstance(ex, dbapi.DataError), ex.pgresult.ntuples == 0)
+print("inerror", conn.info.transaction_status == pq.TransactionStatus.INERROR)
+conn.rollback()
+print("recovered", conn.info.transaction_status == pq.TransactionStatus.IDLE)
+try:
+    cur.execute("select * from")
+except Exception as ex:
+    print("syntax", type(ex).__name__, ex.sqlstate == "42601",
+          isinstance(ex, psycopg.ProgrammingError), ex.pgresult is not None)
+conn.rollback()
+try:
+    cur.execute("insert into " + T + " values (2, 'dup')")
+except Exception as ex:
+    print("unique", type(ex).__name__, ex.sqlstate == "23505",
+          ex.diag.table_name == T, ex.diag.constraint_name == T + "_pkey",
+          ex.diag.message_primary.startswith("duplicate key"),
+          isinstance(ex, psycopg.IntegrityError), isinstance(ex, dbapi.IntegrityError))
+conn.rollback()
+try:
+    conn.execute("select %s::int4", ("not-an-int",))
+except Exception as ex:
+    print("datatype", type(ex).__name__, ex.sqlstate == "22P02",
+          isinstance(ex, psycopg.DataError))
+conn.rollback()
+
+section("notice handler")
+notices = []
+
+
+def on_notice(diag):
+    notices.append((diag.severity, diag.message_primary))
+
+
+conn.add_notice_handler(on_notice)
+conn.execute("do $$ begin raise notice 'hello notice'; end $$")
+print("notice", len(notices) == 1, notices[0][0] == "NOTICE",
+      notices[0][1] == "hello notice")
+conn.remove_notice_handler(on_notice)
+conn.execute("do $$ begin raise notice 'ignored'; end $$")
+print("notice-removed", len(notices) == 1)
+conn.commit()
+
+section("notify")
+need_uri()
+listener = psycopg.connect(URI, autocommit=True)
+listener.execute("listen " + T).close()
+conn.autocommit = True
+conn.execute("notify " + T + ", 'payload-1'").close()
+got = []
+for n in listener.notifies(timeout=5, stop_after=1):
+    got.append((n.channel, n.payload, n.pid > 0))
+print("notify", got)
+listener.execute("unlisten " + T).close()
+listener.close()
+conn.autocommit = False
+
+section("prepared statements")
+connp = connect(prepare_threshold=1)
+curp = connp.cursor()
+for _ in range(2):
+    curp.execute("select %s::int4 as x", (5,))
+    curp.fetchone()
+curp.execute("select count(*) from pg_prepared_statements where statement like %s",
+             ("select $1::int4%",))
+print("prepared", curp.fetchone()[0] == 1, curp.rowcount == 1)
+connp.rollback()
+conn.close()
+connp.close()
+print("done")

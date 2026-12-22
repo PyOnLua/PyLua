@@ -1,0 +1,48 @@
+# types.uuid — UUID 适配（上游 types/uuid.py）
+from .. import _oids
+from ..pq import Format
+from ..adapt import Dumper, Loader
+
+# Importing the uuid module is deferred until needed.
+UUID = None
+
+
+class UUIDDumper(Dumper):
+    oid = _oids.UUID_OID
+
+    def dump(self, obj):
+        # 本仓 bytes 不支持 % 格式化；与上游 b"%032x" % obj.int 等价
+        return format(obj.int, "032x").encode("ascii")
+
+
+class UUIDBinaryDumper(UUIDDumper):
+    format = Format.BINARY
+
+    def dump(self, obj):
+        return obj.int.to_bytes(16, "big")
+
+
+class UUIDLoader(Loader):
+    def __init__(self, oid, context=None):
+        super().__init__(oid, context)
+        global UUID
+        if UUID is None:
+            from uuid import UUID
+
+    def load(self, data):
+        return UUID(bytes(data).decode("utf-8"))
+
+
+class UUIDBinaryLoader(UUIDLoader):
+    format = Format.BINARY
+
+    def load(self, data):
+        return UUID(bytes=(bytes(data) if isinstance(data, memoryview) else data))
+
+
+def register_default_adapters(context):
+    adapters = context.adapters
+    adapters.register_dumper("uuid.UUID", UUIDDumper)
+    adapters.register_dumper("uuid.UUID", UUIDBinaryDumper)
+    adapters.register_loader("uuid", UUIDLoader)
+    adapters.register_loader("uuid", UUIDBinaryLoader)

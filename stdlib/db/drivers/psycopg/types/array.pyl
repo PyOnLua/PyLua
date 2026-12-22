@@ -1,0 +1,505 @@
+# types.array — 数组类型适配（上游 types/array.py）
+# 本仓差异：bytes 无 % 格式化（正则改用拼接）；行内 (?xi) 不支持（改 re.compile 传 flags）；
+# 无 math.prod/无 C 扩展 ArrayLoader（getattr(None,...) 走回退）。
+import re
+import struct
+from functools import cache
+
+from .. import errors as e
+from .. import postgres, pq
+from ..abc import NoneType
+from ..adapt import PyFormat, RecursiveDumper, RecursiveLoader
+from .._oids import INVALID_OID, TEXT_ARRAY_OID, TEXT_OID
+from .._struct import pack_len, unpack_len
+from .._cmodule import _psycopg
+from .._typeinfo import TypeInfo
+
+_struct_head = struct.Struct("!III")  # ndims, hasnull, elem oid
+_pack_head = _struct_head.pack
+_unpack_head = _struct_head.unpack_from
+_struct_dim = struct.Struct("!II")  # dim, lower bound
+_pack_dim = _struct_dim.pack
+_unpack_dim = _struct_dim.unpack_from
+
+PY_TEXT = PyFormat.TEXT
+PQ_BINARY = pq.Format.BINARY
+
+ARRAY_NULL = b"\xff\xff\xff\xff"
+
+_RX = re.VERBOSE | re.IGNORECASE
+
+
+def _escape_array_element(ad):
+    # 等价于上游 self._re_esc.sub(rb"\\\1", ad)：先转义反斜杠，再转义双引号
+    return ad.replace(b"\\", b"\\\\").replace(b'"', b'\\"')
+
+
+class BaseListDumper(RecursiveDumper):
+    element_oid = INVALID_OID
+
+    def __init__(self, cls, context=None):
+        if cls is NoneType:
+            cls = list
+
+        super().__init__(cls, context)
+        self.sub_dumper = None
+        if self.element_oid and context:
+            sdclass = context.adapters.get_dumper_by_oid(self.element_oid, self.format)
+            self.sub_dumper = sdclass(NoneType, context)
+
+    def _find_list_element(self, L, format):
+        """
+        Find the first non-null element of an eventually nested list
+        """
+        # Flattening the list in Python is slow: only do it if it is nested.
+        types = set(map(type, L))
+        if any(issubclass(t, list) for t in types):
+            items = list(self._flatiter(L, set()))
+            types = set(map(type, items))
+        elif NoneType in types:
+            items = [item for item in L if item is not None]
+            types.discard(NoneType)
+        else:
+            items = L
+
+        if not types:
+            return None
+
+        if len(types) == 1:
+            t, v = types.pop(), items[-1]
+        else:
+            # More than one type in the list. It might be still good, as long
+            # as they dump with the same oid (e.g. IPv4Network, IPv6Network).
+            values = {type(item): item for item in items}
+            dumpers = [self._tx.get_dumper(item, format) for item in values.values()]
+            if len({d.oid for d in dumpers}) == 1:
+                t, v = values.popitem()
+            else:
+                raise e.DataError(
+                    "cannot dump lists of mixed types;"
+                    f" got: {', '.join(sorted(t.__name__ for t in types))}"
+                )
+
+        # Checking for precise type. If the type is a subclass (e.g. Int4)
+        # we assume the user knows what type they are passing.
+        if t is not int:
+            return v
+
+        # If we got an int, let's see what is the biggest one in order to
+        # choose the smallest OID and allow Postgres to do the right cast.
+        imax = max(items)
+        imin = min(items)
+        if imin >= 0:
+            return imax
+        else:
+            return max(imax, -imin - 1)
+
+    def _flatiter(self, L, seen):
+        if id(L) in seen:
+            raise e.DataError("cannot dump a recursive list")
+
+        seen.add(id(L))
+
+        for item in L:
+            if isinstance(item, list):
+                yield from self._flatiter(item, seen)
+            elif item is not None:
+                yield item
+
+        return None
+
+    def _get_base_type_info(self, base_oid):
+        """
+        Return info about the base type.
+
+        Return text info as fallback.
+        """
+        if base_oid:
+            info = self._tx.adapters.types.get(base_oid)
+            if info:
+                return info
+
+        return self._tx.adapters.types["text"]
+
+
+class ListDumper(BaseListDumper):
+    delimiter = b","
+
+    def get_key(self, obj, format):
+        if self.oid:
+            return self.cls
+
+        item = self._find_list_element(obj, format)
+        if item is None:
+            return self.cls
+
+        sd = self._tx.get_dumper(item, format)
+        return (self.cls, sd.get_key(item, format))
+
+    def upgrade(self, obj, format):
+        # If we have an oid we don't need to upgrade
+        if self.oid:
+            return self
+
+        item = self._find_list_element(obj, format)
+        if item is None:
+            # Empty lists can only be dumped as text if the type is unknown.
+            return self
+
+        sd = self._tx.get_dumper(item, PyFormat.from_pq(self.format))
+        dumper = type(self)(self.cls, self._tx)
+        dumper.sub_dumper = sd
+
+        # We consider an array of unknowns as unknown, so we can dump empty
+        # lists or lists containing only None elements.
+        if sd.oid != INVALID_OID:
+            info = self._get_base_type_info(sd.oid)
+            dumper.oid = info.array_oid or TEXT_ARRAY_OID
+            dumper.delimiter = info.delimiter.encode()
+        else:
+            dumper.oid = INVALID_OID
+
+        return dumper
+
+    # Double quotes and backslashes embedded in element values will be
+    # backslash-escaped.
+
+    def dump(self, obj):
+        tokens = []
+        needs_quotes = _get_needs_quotes_regexp(self.delimiter).search
+        self._dump_list(obj, tokens, needs_quotes)
+        return b"".join(tokens)
+
+    def _dump_list(self, obj, tokens, needs_quotes):
+        """
+        Append the tokens of the text representation of a list to *tokens*.
+        """
+        if not obj:
+            tokens.append(b"{}")
+            return
+
+        if self.sub_dumper:
+            dump = self.sub_dumper.dump
+        else:
+            dump = self._dump_item
+        delimiter = self.delimiter
+        tokens.append(b"{")
+        for item in obj:
+            if item is None:
+                tokens.append(b"NULL")
+            elif isinstance(item, list):
+                self._dump_list(item, tokens, needs_quotes)
+            else:
+                ad = dump(item)
+                if ad is None:
+                    tokens.append(b"NULL")
+                else:
+                    if not isinstance(ad, bytes):
+                        ad = bytes(ad)
+                    if needs_quotes(ad):
+                        ad = b'"' + _escape_array_element(ad) + b'"'
+                    tokens.append(ad)
+
+            tokens.append(delimiter)
+
+        tokens[-1] = b"}"
+
+    def _dump_item(self, item):
+        return self._tx.get_dumper(item, PY_TEXT).dump(item)
+
+
+@cache
+def _get_needs_quotes_regexp(delimiter):
+    """Return a regexp to recognise when a value needs quotes
+
+    from https://www.postgresql.org/docs/current/arrays.html#ARRAYS-IO
+    """
+    pat = (
+        rb"""^$              # the empty string
+        | ["{}"""
+        + delimiter
+        + rb"""\\\s]         # or a char to escape
+        | ^null$          # or the word NULL
+        | \xe1\x9a\x80    # or UTF-8 Unicode spaces stripped by CockroachDB
+        | \xe2\x80[\x80-\x8a\xa8\xa9\xaf]
+        | \xe2\x81\x9f
+        | \xe3\x80\x80
+        """
+    )
+    return re.compile(pat, _RX)
+
+
+class ListBinaryDumper(BaseListDumper):
+    format = pq.Format.BINARY
+
+    def get_key(self, obj, format):
+        if self.oid:
+            return self.cls
+
+        item = self._find_list_element(obj, format)
+        if item is None:
+            return (self.cls,)
+
+        sd = self._tx.get_dumper(item, format)
+        return (self.cls, sd.get_key(item, format))
+
+    def upgrade(self, obj, format):
+        # If we have an oid we don't need to upgrade
+        if self.oid:
+            return self
+
+        item = self._find_list_element(obj, format)
+        if item is None:
+            return ListDumper(self.cls, self._tx)
+
+        sd = self._tx.get_dumper(item, format.from_pq(self.format))
+        dumper = type(self)(self.cls, self._tx)
+        dumper.sub_dumper = sd
+        info = self._get_base_type_info(sd.oid)
+        dumper.oid = info.array_oid or TEXT_ARRAY_OID
+
+        return dumper
+
+    def dump(self, obj):
+        # Postgres won't take unknown for element oid: fall back on text
+        sub_oid = (self.sub_dumper and self.sub_dumper.oid) or TEXT_OID
+
+        if not obj:
+            return _pack_head(0, 0, sub_oid)
+
+        data = [b"", b""]  # placeholders to avoid a resize
+        dims = []
+        self._calc_dims(obj, dims)
+        hasnull = self._dump_list(obj, 0, dims, data)
+
+        data[0] = _pack_head(len(dims), hasnull, sub_oid)
+        data[1] = b"".join(_pack_dim(dim, 1) for dim in dims)
+        return b"".join(data)
+
+    def _calc_dims(self, L, dims):
+        if isinstance(L, self.cls):
+            if not L:
+                raise e.DataError("lists cannot contain empty lists")
+            dims.append(len(L))
+            self._calc_dims(L[0], dims)
+
+    def _dump_list(self, L, dim, dims, data):
+        """
+        Append the dumped items of a list to *data*.
+
+        Return 1 if any item is null, else 0.
+        """
+        if len(L) != dims[dim]:
+            raise e.DataError("nested lists have inconsistent lengths")
+
+        hasnull = 0
+        if dim == len(dims) - 1:
+            for item in L:
+                if item is not None:
+                    # If we get here, the sub_dumper must have been set
+                    item = self.sub_dumper.dump(item)
+                if item is not None:
+                    if not isinstance(item, bytes):
+                        item = bytes(item)
+                    data.append(pack_len(len(item)))
+                    data.append(item)
+                else:
+                    hasnull = 1
+                    data.append(ARRAY_NULL)
+        else:
+            for item in L:
+                if not isinstance(item, self.cls):
+                    raise e.DataError("nested lists have inconsistent depths")
+                hasnull |= self._dump_list(item, dim + 1, dims, data)
+
+        return hasnull
+
+
+class ArrayLoader(RecursiveLoader):
+    delimiter = b","
+    base_oid = INVALID_OID
+
+    def __init__(self, oid, context=None):
+        super().__init__(oid, context)
+        # Create the element loader now: the connection might be closed
+        # by the time data is loaded (#1428).
+        self._loader = self._tx.get_loader(self.base_oid, self.format)
+
+    def load(self, data):
+        return _load_text(data, self._loader, self.delimiter)
+
+
+class ArrayBinaryLoader(RecursiveLoader):
+    format = pq.Format.BINARY
+
+    def __init__(self, oid, context=None):
+        super().__init__(oid, context)
+        # The element oid is in the data, but if the array type is known,
+        # create the element loader now, while the connection is still open.
+        info = self._tx.adapters.types.get(oid)
+        if info and info.array_oid == oid:
+            self._tx.get_loader(info.oid, self.format)
+
+    def load(self, data):
+        return _load_binary(data, self._tx)
+
+
+def register_array(info, context=None):
+    if not info.array_oid:
+        raise ValueError(f"the type info {info} doesn't describe an array")
+
+    adapters = context.adapters if context else postgres.adapters
+
+    loader = _make_loader(info.name, info.oid, info.delimiter)
+    adapters.register_loader(info.array_oid, loader)
+
+    # No need to make a new loader because the binary datum has all the info.
+    loader = getattr(_psycopg, "ArrayBinaryLoader", ArrayBinaryLoader)
+    adapters.register_loader(info.array_oid, loader)
+
+    dumper = _make_dumper(info.name, info.oid, info.array_oid, info.delimiter)
+    adapters.register_dumper(None, dumper)
+
+    dumper = _make_binary_dumper(info.name, info.oid, info.array_oid)
+    adapters.register_dumper(None, dumper)
+
+
+# Cache all dynamically-generated types to avoid leaks in case the types
+# cannot be GC'd.
+
+
+@cache
+def _make_loader(name, oid, delimiter):
+    base = getattr(_psycopg, "ArrayLoader", ArrayLoader)
+    attribs = {"base_oid": oid, "delimiter": delimiter.encode()}
+    return type(f"{name.title()}{base.__name__}", (base,), attribs)
+
+
+@cache
+def _make_dumper(name, oid, array_oid, delimiter):
+    attribs = {"oid": array_oid, "element_oid": oid, "delimiter": delimiter.encode()}
+    return type(f"{name.title()}ListDumper", (ListDumper,), attribs)
+
+
+@cache
+def _make_binary_dumper(name, oid, array_oid):
+    attribs = {"oid": array_oid, "element_oid": oid}
+    return type(f"{name.title()}ListBinaryDumper", (ListBinaryDumper,), attribs)
+
+
+def register_default_adapters(context):
+    # The text dumper is more flexible as it can handle lists of mixed type,
+    # so register it later.
+    context.adapters.register_dumper(list, ListBinaryDumper)
+    context.adapters.register_dumper(list, ListDumper)
+
+
+def register_all_arrays(context):
+    """
+    Associate the array oid of all the types in Loader.globals.
+
+    This function is designed to be called once at import time, after having
+    registered all the base loaders.
+    """
+    for t in context.adapters.types:
+        if t.array_oid:
+            t.register(context)
+
+
+_re_unescape = re.compile(rb"\\(.)")
+
+
+def _load_text(data, loader, delimiter=b","):
+    rv = None
+    stack = []
+    a = []
+    rv = a
+    load = loader.load
+
+    # Remove the dimensions information prefix (``[...]=``)
+    if data and data[0] == 91:  # b"["
+        if isinstance(data, memoryview):
+            data = bytes(data)
+
+        idx = data.find(b"=")
+        if idx == -1:
+            raise e.DataError("malformed array: no '=' after dimension information")
+        data = data[idx + 1:]
+
+    re_parse = _get_array_parse_regexp(delimiter)
+    for m in re_parse.finditer(data):
+        t = m.group(1)
+        if t == b"{":
+            if stack:
+                stack[-1].append(a)
+            stack.append(a)
+            a = []
+
+        elif t == b"}":
+            if not stack:
+                raise e.DataError("malformed array: unexpected '}'")
+            rv = stack.pop()
+
+        else:
+            if not stack:
+                if len(t) > 10:
+                    wat = t[:10].decode("utf8", "replace") + "..."
+                else:
+                    wat = ""
+                raise e.DataError(f"malformed array: unexpected '{wat}'")
+            if t == b"NULL":
+                v = None
+            else:
+                if t.startswith(b'"'):
+                    t = _re_unescape.sub(rb"\1", t[1:-1])
+                v = load(t)
+
+            stack[-1].append(v)
+
+    return rv
+
+
+@cache
+def _get_array_parse_regexp(delimiter):
+    """
+    Return a regexp to tokenize an array representation into item and brackets
+    """
+    pat = (
+        rb"""(     [{}]                        # open or closed bracket
+            | " (?: [^"\\] | \\. )* "     # or a quoted string
+            | [^"{}"""
+        + delimiter
+        + rb"""\\]+                 # or an unquoted non-empty string
+        ) ,?
+        """
+    )
+    return re.compile(pat, _RX)
+
+
+def _load_binary(data, tx):
+    ndims, hasnull, oid = _unpack_head(data)
+    load = tx.get_loader(oid, PQ_BINARY).load
+
+    if not ndims:
+        return []
+
+    p = 12 + 8 * ndims
+    dims = [_unpack_dim(data, i)[0] for i in range(12, p, 8)]
+    nelems = 1
+    for d in dims:
+        nelems *= d
+
+    out = [None] * nelems
+    for i in range(nelems):
+        size = unpack_len(data, p)[0]
+        p += 4
+        if size == -1:
+            continue
+        out[i] = load(data[p:p + size])
+        p += size
+
+    # for ndims > 1 we have to aggregate the array into sub-arrays
+    for dim in dims[-1:0:-1]:
+        out = [out[i:i + dim] for i in range(0, len(out), dim)]
+
+    return out

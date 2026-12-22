@@ -1,0 +1,429 @@
+# connection — 同步连接对象（上游 connection.py）
+import logging
+import warnings
+from time import monotonic
+from contextlib import contextmanager
+
+from . import errors as e
+from . import pq, waiting
+from ._tpc import Xid
+from .rows import args_row, tuple_row
+from .adapt import AdaptersMap
+from ._enums import IsolationLevel
+from .cursor import Cursor
+from ._acompat import Lock
+from .conninfo import conninfo_attempts, conninfo_to_dict, make_conninfo
+from .conninfo import timeout_from_conninfo
+from ._pipeline import Pipeline
+from .generators import notifies
+from .transaction import Transaction
+from ._capabilities import capabilities
+from ._server_cursor import ServerCursor
+from ._conninfo_utils import gssapi_requested
+from ._connection_base import BaseConnection, Notify
+
+_WAIT_INTERVAL = 0.1
+
+TEXT = pq.Format.TEXT
+BINARY = pq.Format.BINARY
+
+IDLE = pq.TransactionStatus.IDLE
+ACTIVE = pq.TransactionStatus.ACTIVE
+INTRANS = pq.TransactionStatus.INTRANS
+
+_INTERRUPTED = (KeyboardInterrupt, SystemExit)
+
+logger = logging.getLogger("psycopg")
+
+
+class Connection(BaseConnection):
+    """Wrapper for a connection to the database."""
+
+    def __init__(self, pgconn, row_factory=tuple_row):
+        super().__init__(pgconn)
+        self.row_factory = row_factory
+        self.lock = Lock()
+        self.cursor_factory = Cursor
+        self.server_cursor_factory = ServerCursor
+
+    @classmethod
+    def connect(
+        cls,
+        conninfo="",
+        *,
+        autocommit=False,
+        prepare_threshold=5,
+        context=None,
+        row_factory=None,
+        cursor_factory=None,
+        **kwargs,
+    ):
+        """Connect to a database server and return a new Connection instance."""
+        params = cls._get_connection_params(conninfo, **kwargs)
+        timeout = timeout_from_conninfo(params)
+        rv = None
+        attempts = conninfo_attempts(params)
+        conn_errors = []
+        for attempt in attempts:
+            tdescr = (attempt.get("host"), attempt.get("port"), attempt.get("hostaddr"))
+            descr = "host: %r, port: %r, hostaddr: %r" % tdescr
+            logger.debug("connection attempt: %s", descr)
+            try:
+                conninfo = make_conninfo("", **attempt)
+                gen = cls._connect_gen(conninfo)
+                rv = waiting.wait_conn(gen, interval=_WAIT_INTERVAL, timeout=timeout)
+            except e._WaitTimeout:
+                tex = e.ConnectionTimeout("connection timeout expired")
+                logger.debug("connection failed: %s: %s", descr, str(tex))
+                conn_errors.append((tex, descr))
+            except e.Error as ex:
+                logger.debug("connection failed: %s: %s", descr, str(ex))
+                conn_errors.append((ex, descr))
+            except e._NO_TRACEBACK as ex:
+                raise ex
+            else:
+                logger.debug("connection succeeded: %s", descr)
+                break
+
+        if not rv:
+            last_ex = conn_errors[-1][0]
+            if len(conn_errors) == 1:
+                raise last_ex
+
+            # Create a new exception with the same type as the last one,
+            # containing all attempt errors.
+            lines = [str(last_ex)]
+            lines.append("Multiple connection attempts failed. All failures were:")
+            for error, descr in conn_errors:
+                lines.append(f"- {descr}: {error}")
+            new_ex = type(last_ex)("\n".join(lines), pgconn=last_ex.pgconn)
+            raise new_ex
+
+        if (
+            capabilities.has_used_gssapi()
+            and rv.pgconn.used_gssapi
+            and (not gssapi_requested(params))
+        ):
+            warnings.warn(
+                "the connection was obtained using the GSSAPI relying on the"
+                " 'gssencmode=prefer' libpq default. The value for this default might"
+                " be 'disable' instead, in certain psycopg[binary] implementations."
+                " If you wish to interact with the GSSAPI reliably please set the"
+                " 'gssencmode' parameter in the connection string or the"
+                " 'PGGSSENCMODE' environment variable to 'prefer' or 'require'",
+                RuntimeWarning,
+            )
+
+        rv._autocommit = bool(autocommit)
+        if row_factory:
+            rv.row_factory = row_factory
+        if cursor_factory:
+            rv.cursor_factory = cursor_factory
+        if context:
+            rv._adapters = AdaptersMap(context.adapters)
+        rv.prepare_threshold = prepare_threshold
+        return rv
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self.closed:
+            return
+
+        if exc_type:
+            # try to rollback, but if there are problems (connection in a bad
+            # state) just warn without clobbering the exception bubbling up.
+            try:
+                self.rollback()
+            except Exception as exc2:
+                logger.warning("error ignored in rollback on %s: %s", self, exc2)
+        else:
+            self.commit()
+
+        # Close the connection only if it doesn't belong to a pool.
+        if not getattr(self, "_pool", None):
+            self.close()
+
+    @classmethod
+    def _get_connection_params(cls, conninfo, **kwargs):
+        """Manipulate connection parameters before connecting."""
+        return conninfo_to_dict(conninfo, **kwargs)
+
+    def close(self):
+        """Close the database connection."""
+        if self.closed:
+            return
+
+        pool = getattr(self, "_pool", None)
+        if pool and getattr(pool, "close_returns", False):
+            pool.putconn(self)
+            return
+
+        self._closed = True
+        self.pgconn.finish()
+
+    def cursor(
+        self,
+        name="",
+        *,
+        binary=False,
+        row_factory=None,
+        scrollable=None,
+        withhold=False,
+    ):
+        """Return a new Cursor to send commands and queries to the connection."""
+        self._check_connection_ok()
+
+        if not row_factory:
+            row_factory = self.row_factory
+
+        if name:
+            cur = self.server_cursor_factory(
+                self,
+                name=name,
+                row_factory=row_factory,
+                scrollable=scrollable,
+                withhold=withhold,
+            )
+        else:
+            cur = self.cursor_factory(self, row_factory=row_factory)
+
+        if binary:
+            cur.format = BINARY
+        return cur
+
+    def execute(self, query, params=None, *, prepare=None, binary=False):
+        """Execute a query and return a cursor to read its results."""
+        try:
+            cur = self.cursor()
+            if binary:
+                cur.format = BINARY
+            return cur.execute(query, params, prepare=prepare)
+        except e._NO_TRACEBACK as ex:
+            raise ex
+
+    def commit(self):
+        """Commit any pending transaction to the database."""
+        with self.lock:
+            self.wait(self._commit_gen())
+
+    def rollback(self):
+        """Roll back to the start of any pending transaction."""
+        with self.lock:
+            self.wait(self._rollback_gen())
+
+    def cancel_safe(self, *, timeout=30.0):
+        """Cancel the current operation on the connection (non-blocking)."""
+        if not self._should_cancel():
+            return
+
+        if capabilities.has_cancel_safe():
+            try:
+                waiting.wait_conn(
+                    self._cancel_gen(), interval=_WAIT_INTERVAL, timeout=timeout or None
+                )
+            except e._WaitTimeout:
+                raise e.CancellationTimeout("cancellation timeout expired") from None
+        else:
+            self.cancel()
+
+    def _try_cancel(self, *, timeout=5.0):
+        try:
+            self.cancel_safe(timeout=timeout)
+        except Exception as ex:
+            logger.warning("query cancellation failed: %s", ex)
+
+    @contextmanager
+    def transaction(self, savepoint_name=None, force_rollback=False):
+        """Start a context block with a new transaction or nested transaction."""
+        tx = Transaction(self, savepoint_name, force_rollback)
+        if self._pipeline:
+            with self.pipeline(), tx, self.pipeline():
+                yield tx
+        else:
+            with tx:
+                yield tx
+
+    def notifies(self, *, timeout=None, stop_after=None):
+        """Yield Notify objects as soon as they are received from the database."""
+        deadline = monotonic() + timeout if timeout is not None else None
+        nreceived = 0
+
+        if self._notify_handlers:
+            warnings.warn(
+                "using 'notifies()' together with notifies handlers on the same"
+                " connection is not reliable. Please use only one of these methods",
+                RuntimeWarning,
+            )
+
+        with self.lock:
+            enc = self.pgconn._encoding
+
+            # Remove the backlog deque for the duration of this critical section
+            # to avoid reporting notifies twice.
+            self._notifies_backlog, d = (None, self._notifies_backlog)
+
+            try:
+                while True:
+                    # if notifies were received when the generator was off,
+                    # return them in a first batch.
+                    if d:
+                        while d:
+                            yield d.popleft()
+                            nreceived += 1
+                    else:
+                        if deadline is not None:
+                            remaining = max(0.0, deadline - monotonic())
+                        else:
+                            remaining = None
+                        try:
+                            pgns = self.wait(notifies(self.pgconn), timeout=remaining)
+                        except e._WaitTimeout:
+                            break
+                        except e._NO_TRACEBACK as ex:
+                            raise ex
+                        # Emit the notifications received.
+                        for pgn in pgns:
+                            yield Notify(
+                                pgn.relname.decode(enc),
+                                pgn.extra.decode(enc),
+                                pgn.be_pid,
+                            )
+                            nreceived += 1
+
+                    # Stop if we have received enough notifications.
+                    if stop_after is not None and nreceived >= stop_after:
+                        break
+
+                    # Check the deadline after the loop to ensure that timeout=0
+                    # polls at least once.
+                    if deadline is not None and monotonic() > deadline:
+                        break
+            finally:
+                self._notifies_backlog = d
+
+    @contextmanager
+    def pipeline(self):
+        """Context manager to switch the connection into pipeline mode."""
+        with self.lock:
+            self._check_connection_ok()
+
+            if (pipeline := self._pipeline) is None:
+                pipeline = self._pipeline = Pipeline(self)
+
+        try:
+            with pipeline:
+                yield pipeline
+        finally:
+            if pipeline.level == 0:
+                with self.lock:
+                    self._pipeline = None
+
+    @contextmanager
+    def _pipeline_nolock(self):
+        """like pipeline() but don't acquire a lock."""
+        pipeline = self._pipeline = Pipeline(self)
+        try:
+            with pipeline:
+                yield pipeline
+        finally:
+            self._pipeline = None
+
+    def wait(self, gen, interval=_WAIT_INTERVAL, timeout=None):
+        """Consume a generator operating on the connection; raise _WaitTimeout on timeout."""
+        try:
+            return waiting.wait(
+                gen, self.pgconn.socket, interval=interval, timeout=timeout
+            )
+        except _INTERRUPTED:
+            if self.pgconn.transaction_status == ACTIVE:
+                # On Ctrl-C, try to cancel the query in the server, otherwise
+                # the connection will remain stuck in ACTIVE state.
+                try:
+                    self._try_cancel(timeout=5.0)
+                    waiting.wait(
+                        gen, self.pgconn.socket, interval=interval, timeout=5.0
+                    )
+                except e.QueryCanceled:
+                    pass  # as expected
+                except e._WaitTimeout:
+                    logger.warning(
+                        "query not terminated after cancellation: closing connection"
+                    )
+                    self.pgconn.finish()
+                except BaseException as ex:
+                    logger.warning(
+                        "query cancellation interrupted (%s): closing connection",
+                        type(ex).__name__,
+                    )
+                    self.pgconn.finish()
+                    if not isinstance(ex, Exception):
+                        raise
+            raise
+
+    def _set_autocommit(self, value):
+        self.set_autocommit(value)
+
+    def set_autocommit(self, value):
+        """Method version of the autocommit setter."""
+        with self.lock:
+            self.wait(self._set_autocommit_gen(value))
+
+    def _set_isolation_level(self, value):
+        self.set_isolation_level(value)
+
+    def set_isolation_level(self, value):
+        """Method version of the isolation_level setter."""
+        with self.lock:
+            self.wait(self._set_isolation_level_gen(value))
+
+    def _set_read_only(self, value):
+        self.set_read_only(value)
+
+    def set_read_only(self, value):
+        """Method version of the read_only setter."""
+        with self.lock:
+            self.wait(self._set_read_only_gen(value))
+
+    def _set_deferrable(self, value):
+        self.set_deferrable(value)
+
+    def set_deferrable(self, value):
+        """Method version of the deferrable setter."""
+        with self.lock:
+            self.wait(self._set_deferrable_gen(value))
+
+    def tpc_begin(self, xid):
+        """Begin a TPC transaction with the given transaction ID xid."""
+        with self.lock:
+            self.wait(self._tpc_begin_gen(xid))
+
+    def tpc_prepare(self):
+        """Perform the first phase of a transaction started with tpc_begin()."""
+        try:
+            with self.lock:
+                self.wait(self._tpc_prepare_gen())
+        except e.ObjectNotInPrerequisiteState as ex:
+            raise e.NotSupportedError(str(ex)) from None
+
+    def tpc_commit(self, xid=None):
+        """Commit a prepared two-phase transaction."""
+        with self.lock:
+            self.wait(self._tpc_finish_gen("COMMIT", xid))
+
+    def tpc_rollback(self, xid=None):
+        """Roll back a prepared two-phase transaction."""
+        with self.lock:
+            self.wait(self._tpc_finish_gen("ROLLBACK", xid))
+
+    def tpc_recover(self):
+        self._check_tpc()
+        status = self.info.transaction_status
+        with self.cursor(row_factory=args_row(Xid._from_record)) as cur:
+            cur.execute(Xid._get_recover_query())
+            res = cur.fetchall()
+
+        if status == IDLE and self.info.transaction_status == INTRANS:
+            self.rollback()
+        return res

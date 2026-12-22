@@ -1,0 +1,7 @@
+# _compat — 上游 _compat 的对应物（类型标注兼容名；本仓运行期不需要 typing）
+Self = None
+LiteralString = None
+Template = None
+Interpolation = None
+TypeVar = None
+__all__ = ["Interpolation", "LiteralString", "Self", "Template", "TypeVar"]

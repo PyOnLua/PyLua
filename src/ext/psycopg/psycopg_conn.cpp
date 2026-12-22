@@ -1047,6 +1047,7 @@ static pyl_value conn_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, cons
     CONN_METHOD("connect_poll", conn_connect_poll);
     CONN_METHOD("finish", conn_finish);
     CONN_METHOD("info", conn_info);
+    CONN_METHOD("info_raw", conn_info); // 脚本层把 info 包成属性（上游 pq.PGconn.info 是属性）
     CONN_METHOD("reset", conn_reset);
     CONN_METHOD("reset_start", conn_reset_start);
     CONN_METHOD("reset_poll", conn_reset_poll);
@@ -1080,6 +1081,7 @@ static pyl_value conn_getattr(const pyl_ApiV1 *api, pyl_vm *vm, void *self, cons
     CONN_METHOD("put_copy_data", conn_put_copy_data);
     CONN_METHOD("put_copy_end", conn_put_copy_end);
     CONN_METHOD("get_copy_data", conn_get_copy_data); // 脚本层覆盖为 memoryview
+    CONN_METHOD("get_copy_data_raw", conn_get_copy_data); // 脚本层覆盖后经此名调原生实现
     CONN_METHOD("trace", conn_not_supported);
     CONN_METHOD("set_trace_flags", conn_not_supported);
     CONN_METHOD("untrace", conn_not_supported);

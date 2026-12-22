@@ -1,0 +1,11 @@
+# _pipeline — 管道模式（Phase 5 实现；阶段 3 提供占位：不支持）
+from . import errors as e
+
+
+class Pipeline:
+    @staticmethod
+    def is_supported():
+        return False
+
+    def __init__(self, *args, **kwargs):
+        raise e.NotSupportedError("pipeline mode is not supported yet")

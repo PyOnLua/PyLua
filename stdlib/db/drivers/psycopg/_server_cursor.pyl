@@ -1,0 +1,7 @@
+# _server_cursor — 服务端游标（Phase 5 实现；阶段 3 提供占位：不支持）
+from . import errors as e
+
+
+class ServerCursor:
+    def __init__(self, *args, **kwargs):
+        raise e.NotSupportedError("server-side cursors are not supported yet")

@@ -1,0 +1,111 @@
+# 606_psycopg_types — 联机：参数/结果适配（text 与 binary）、数值/十进制、日期时间、
+# 字节/文本/JSON/UUID/网络类型、数组（含空数组/NULL 元素）、包装类型、列类型修饰与
+# TypeInfo.fetch。需要 PYLUA_TEST_POSTGRES。输出为自录基线。
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+from uuid import UUID
+
+import psycopg
+from psycopg import pq, rows
+from psycopg.types import TypeInfo
+from psycopg.types.json import Json, Jsonb
+from psycopg._wrappers import Int2, Int8, IntNumeric
+from psycopg_compliance import connect, etype, section
+
+conn = connect()
+
+section("text params and results")
+cur = conn.cursor()
+u = UUID("12345678-1234-5678-1234-567812345678")
+cur.execute(
+    "select %s::int2, %s::int4, %s::int8, %s::numeric, %s::float4, %s::float8,"
+    " %s::bool, %s::text, %s::bytea, %s::uuid, %s::json, %s::jsonb,"
+    " %s::date, %s::time, %s::timestamp, %s::timestamptz, %s::interval",
+    (7, 40000, 2**40, Decimal("12345.6789"), 1.5, 2.5, True, "héllo wörld",
+     b"\x00\x01\xff", u, Json({"a": 1}), Jsonb({"b": [1, 2]}),
+     date(2020, 1, 2), time(1, 2, 3, 4000), datetime(2020, 1, 2, 3, 4, 5, 6000),
+     datetime(2020, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+     timedelta(days=1, seconds=2, microseconds=3)),
+)
+row = cur.fetchone()
+print(len(row), row[0] == 7, row[1] == 40000, row[2] == 2**40, row[3] == Decimal("12345.6789"),
+      row[4] == 1.5, row[5] == 2.5, row[6] is True, row[7] == "héllo wörld",
+      row[8] == b"\x00\x01\xff", row[9] == u, row[10] == {"a": 1}, row[11] == {"b": [1, 2]},
+      row[12] == date(2020, 1, 2), row[13] == time(1, 2, 3, 4000),
+      row[14] == datetime(2020, 1, 2, 3, 4, 5, 6000),
+      row[15] == datetime(2020, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+      row[16] == timedelta(days=1, seconds=2, microseconds=3))
+print(type(row[3]).__name__, type(row[9]).__name__, type(row[10]).__name__,
+      type(row[11]).__name__, type(row[16]).__name__)
+
+cur.execute("select %s::numeric, %s::numeric, %s::numeric",
+            (Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")))
+row = cur.fetchone()
+print(row[0].is_nan(), row[1] == Decimal("Infinity"), row[2] == Decimal("-Infinity"))
+cur.execute("select %s::int2, %s::int8, %s::numeric", (Int2(3), Int8(2**40), IntNumeric(2**70)))
+row = cur.fetchone()
+print(row[0] == 3, row[1] == 2**40, row[2] == 2**70, type(row[2]).__name__)
+cur.execute("select %s::int4 as x", None)
+print(cur.fetchone())
+
+section("arrays")
+for arr, cast in (
+    ([1, 2, 3], "int4[]"),
+    ([1, None, 3], "int4[]"),
+    ([], "int4[]"),
+    ([None], "int4[]"),
+    ([["a", "b"], ["c", "d"]], "text[][]"),
+    (["a,b", 'q"z', "NULL", "x\\y", ""], "text[]"),
+):
+    cur.execute("select %s::" + cast, (arr,))
+    got = cur.fetchone()[0]
+    print(cast, got == arr, len(got))
+
+section("network types")
+try:
+    from ipaddress import IPv4Address, IPv4Interface, IPv4Network, ip_address
+except ImportError:
+    print("ipaddress-missing")
+else:
+    ip = IPv4Address("192.168.1.5")
+    net = IPv4Network("10.0.0.0/8")
+    iface = IPv4Interface("192.168.1.5/24")
+    cur.execute("select %s::inet, %s::cidr, %s::inet", (ip, net, iface))
+    r = cur.fetchone()
+    print(r[0] == ip, r[1] == net, r[2] == iface, str(r[0]))
+
+section("binary params and results")
+bvals = (7, 40000, 2**40, 2**70, 1.5, True, "bin héllo", b"\x00\xfe\xff",
+         Decimal("123.45"), u, Jsonb({"k": 1}), date(2020, 1, 2),
+         datetime(2020, 1, 2, 3, 4, 5), datetime(2020, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+         time(1, 2, 3, 4), timedelta(days=1, seconds=2, microseconds=3),
+         [1, 2, None], [["a", "b"], ["c", "d"]])
+bcast = ("int2", "int4", "int8", "numeric", "float8", "bool", "text", "bytea",
+         "numeric", "uuid", "jsonb", "date", "timestamp", "timestamptz",
+         "time", "interval", "int4[]", "text[][]")
+with conn.cursor(binary=True) as bcur:
+    # %b：强制二进制参数 dump；binary=True 同时要求二进制结果
+    q = "select " + ", ".join("%b::" + c for c in bcast)
+    bcur.execute(q, bvals)
+    row = bcur.fetchone()
+expected = (7, 40000, 2**40, Decimal("1180591620717411303424"), 1.5, True, "bin héllo",
+            b"\x00\xfe\xff", Decimal("123.45"), u, {"k": 1}, date(2020, 1, 2),
+            datetime(2020, 1, 2, 3, 4, 5),
+            datetime(2020, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+            time(1, 2, 3, 4), timedelta(days=1, seconds=2, microseconds=3),
+            [1, 2, None], [["a", "b"], ["c", "d"]])
+print([row[i] == expected[i] for i in range(len(expected))])
+print(type(row[3]).__name__, type(row[9]).__name__, row[8] == Decimal("123.45"))
+
+section("column metadata and TypeInfo")
+cur.execute("create temp table pylua_psycopg_606 (a numeric(10,2), b varchar(5), c int4[])")
+cur.execute("select a, b, c from pylua_psycopg_606")
+cols = cur.description
+print([c.type_display for c in cols], [c.precision for c in cols], [c.scale for c in cols],
+      [c.display_size for c in cols], [c.internal_size for c in cols])
+conn.commit()
+ti = TypeInfo.fetch(conn, "int4")
+print(ti.name, ti.oid == 23, ti.array_oid == 1007, ti.regtype, ti.delimiter)
+print(TypeInfo.fetch(conn, "no_such_type_pylua_606") is None)
+conn.close()
+print("done")

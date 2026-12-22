@@ -4,9 +4,11 @@
 #   db.dbapi         PEP 249 公共层（异常/类型/ConnectionBase/CursorBase）
 #   db.drivers.<n>   驱动前端：db.drivers.sqlite3（依赖外置 _sqlite3.pil）、
 #                    db.drivers.mariadb（MariaDB Connector/Python 接口兼容，
-#                    依赖外置 _mariadb.pil；只复用 db.dbapi 的异常身份）
+#                    依赖外置 _mariadb.pil；只复用 db.dbapi 的异常身份）、
+#                    db.drivers.psycopg（psycopg 3 接口兼容，依赖外置 _psycopg.pil，
+#                    异常类同时继承 db.dbapi 与 psycopg.errors）
 #
-# 兼容导入：顶层 dbapi / sqlite3 / mariadb 为转发 shim，业务代码可继续
-# `import sqlite3` / `import mariadb`。
+# 兼容导入：顶层 dbapi / sqlite3 / mariadb / psycopg 为转发 shim，业务代码可继续
+# `import sqlite3` / `import mariadb` / `import psycopg`。
 # 本包 __init__ 不 eager import 子模块（避免 db.drivers 反向依赖时的环）。
 # ============================================================================

@@ -1,0 +1,30 @@
+# abc — 上游 psycopg.abc 的对应物（协议/类型别名的运行期占位）
+# ----------------------------------------------------------------------------
+# 上游用 typing.Protocol 描述 AdaptContext / Dumper / Loader / Transformer 等协议；
+# 运行期不做 isinstance 检查（Dumper/Loader 的真实基类在 adapt.pyl）。这里保留
+# NoneType 与同名占位类，供 `from psycopg.abc import ...` 导入。
+NoneType = type(None)
+
+
+class AdaptContext:
+    pass
+
+
+class Dumper:
+    pass
+
+
+class Loader:
+    pass
+
+
+class Transformer:
+    pass
+
+
+class WaitFunc:
+    pass
+
+
+class ReadyFunc:
+    pass

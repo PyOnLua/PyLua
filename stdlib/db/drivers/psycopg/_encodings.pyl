@@ -1,0 +1,128 @@
+# _encodings — PostgreSQL 与 Python 编码名映射（上游 _encodings.py）
+import re
+import codecs
+import string
+from functools import cache
+
+from .errors import NotSupportedError
+
+_py_codecs = (
+    (("BIG5", "WIN950", "Windows950"), "big5"),
+    (("EUC_CN",), "gb2312"),
+    (("EUC_JIS_2004",), "euc_jis_2004"),
+    (("EUC_JP",), "euc_jp"),
+    (("EUC_KR",), "euc_kr"),
+    (("GB18030",), "gb18030"),
+    (("GBK", "WIN936", "Windows936"), "gbk"),
+    (("ISO_8859_5",), "iso8859-5"),
+    (("ISO_8859_6",), "iso8859-6"),
+    (("ISO_8859_7",), "iso8859-7"),
+    (("ISO_8859_8",), "iso8859-8"),
+    (("JOHAB",), "johab"),
+    (("KOI8R", "KOI8"), "koi8-r"),
+    (("KOI8U",), "koi8-u"),
+    (("LATIN1", "ISO88591"), "iso8859-1"),
+    (("LATIN10", "ISO885916"), "iso8859-16"),
+    (("LATIN2", "ISO88592"), "iso8859-2"),
+    (("LATIN3", "ISO88593"), "iso8859-3"),
+    (("LATIN4", "ISO88594"), "iso8859-4"),
+    (("LATIN5", "ISO88599"), "iso8859-9"),
+    (("LATIN6", "ISO885910"), "iso8859-10"),
+    (("LATIN7", "ISO885913"), "iso8859-13"),
+    (("LATIN8", "ISO885914"), "iso8859-14"),
+    (("LATIN9", "ISO885915"), "iso8859-15"),
+    (("SHIFT_JIS_2004",), "shift_jis_2004"),
+    (("SJIS", "Mskanji", "ShiftJIS", "WIN932", "Windows932"), "shift_jis"),
+    (("SQL_ASCII",), "ascii"),
+    (("UHC", "WIN949", "Windows949"), "cp949"),
+    (("UTF8", "Unicode"), "utf-8"),
+    (("WIN1250",), "cp1250"),
+    (("WIN1251", "WIN"), "cp1251"),
+    (("WIN1252",), "cp1252"),
+    (("WIN1253",), "cp1253"),
+    (("WIN1254",), "cp1254"),
+    (("WIN1255",), "cp1255"),
+    (("WIN1256",), "cp1256"),
+    (("WIN1257",), "cp1257"),
+    (("WIN1258", "ABC", "TCVN", "TCVN5712", "VSCII"), "cp1258"),
+    (("WIN866", "ALT"), "cp866"),
+    (("WIN874",), "cp874"),
+)
+
+py_codecs = {}
+pg_codecs = {}
+_py2pg = {}
+for _aliases, _codec in _py_codecs:
+    pg_codecs[_codec] = _aliases[0].encode()
+    _key = _codec.replace("_", "").replace("-", "").upper()
+    _py2pg[_key] = _aliases[0].encode()
+    for _a in _aliases:
+        py_codecs[_a.upper().encode()] = _codec
+        if "_" in _a:
+            # 兼容去掉下划线的写法
+            py_codecs[_a.replace("_", "").encode()] = _codec
+        _py2pg[_a.replace("_", "").replace("-", "").upper()] = _aliases[0].encode()
+del _aliases, _codec, _a, _key
+
+
+def conn_encoding(conn):
+    """Return the Python encoding name of a psycopg connection (default utf-8)."""
+    return conn.pgconn._encoding if conn else "utf-8"
+
+
+def conninfo_encoding(conninfo):
+    """Return the Python encoding name passed in a conninfo string (default utf-8)."""
+    from .conninfo import conninfo_to_dict
+
+    params = conninfo_to_dict(conninfo)
+    pgenc = params.get("client_encoding")
+    if pgenc:
+        try:
+            return pg2pyenc(str(pgenc).encode())
+        except NotSupportedError:
+            pass
+    return "utf-8"
+
+
+@cache
+def py2pgenc(name):
+    """Convert a Python encoding name to PostgreSQL encoding name."""
+    # 本仓 codecs.lookup().name 可能保留别名（如 latin-1），不完全规范化：
+    # 先按规范化名查，再按去分隔符大写名查（_py2pg 覆盖别名与 codec 名）。
+    cname = codecs.lookup(name).name
+    try:
+        return pg_codecs[cname]
+    except KeyError:
+        key = cname.replace("_", "").replace("-", "").upper()
+        try:
+            return _py2pg[key]
+        except KeyError:
+            raise KeyError(cname) from None
+
+
+@cache
+def pg2pyenc(name):
+    """Convert a PostgreSQL encoding name to Python encoding name."""
+    try:
+        return py_codecs[name.replace(b"-", b"").replace(b"_", b"").upper()]
+    except KeyError:
+        sname = name.decode("utf8", "replace")
+        raise NotSupportedError(f"codec not available in Python: {sname!r}")
+
+
+def _as_python_identifier(s, prefix="f"):
+    """Reduce a string to a valid Python identifier."""
+    if not s.isidentifier():
+        if s[0] in "1234567890":
+            s = prefix + s
+        if not s.isidentifier():
+            s = _re_clean.sub("_", s)
+    # namedtuple fields cannot start with underscore.
+    if s[0] == "_":
+        s = prefix + s
+    return s
+
+
+_re_clean = re.compile(
+    f"[^{string.ascii_lowercase}{string.ascii_uppercase}{string.digits}_]"
+)

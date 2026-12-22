@@ -1,0 +1,35 @@
+# _struct — 二进制打包/解包原语（上游 _struct.py；struct.Struct 已在本仓可用）
+import struct
+
+from . import errors as e
+
+pack_int2 = struct.Struct("!h").pack
+pack_uint2 = struct.Struct("!H").pack
+pack_int4 = struct.Struct("!i").pack
+pack_uint4 = struct.Struct("!I").pack
+pack_int8 = struct.Struct("!q").pack
+pack_float4 = struct.Struct("!f").pack
+pack_float8 = struct.Struct("!d").pack
+
+unpack_int2 = struct.Struct("!h").unpack
+unpack_uint2 = struct.Struct("!H").unpack
+unpack_int4 = struct.Struct("!i").unpack
+unpack_uint4 = struct.Struct("!I").unpack
+unpack_int8 = struct.Struct("!q").unpack
+unpack_float4 = struct.Struct("!f").unpack
+unpack_float8 = struct.Struct("!d").unpack
+
+_struct_len = struct.Struct("!i")
+pack_len = _struct_len.pack
+unpack_len = _struct_len.unpack_from
+
+
+def pack_float4_bug_304(x):
+    raise e.InterfaceError(
+        "cannot dump Float4: Python affected by bug #304. "
+        "See https://github.com/psycopg/psycopg/issues/304"
+    )
+
+
+if struct.Struct("!f").pack(1.0) != bytes.fromhex("3f800000"):
+    pack_float4 = pack_float4_bug_304

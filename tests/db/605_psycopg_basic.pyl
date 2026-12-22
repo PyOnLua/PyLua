@@ -1,0 +1,124 @@
+# 605_psycopg_basic — 联机：连接与属性、游标与简单查询、fetch*/迭代、description、
+# rowcount、executemany、行工厂、sql 组合、上下文管理器与关闭后报错。
+# 需要 PYLUA_TEST_POSTGRES；只建 TEMP 表。输出为自录基线。
+import psycopg
+from psycopg import pq, errors, rows, sql
+from psycopg_compliance import connect, etype, section
+
+section("connect and attributes")
+conn = connect()
+print(type(conn).__name__, isinstance(conn, psycopg.Connection), conn.closed, conn.broken,
+      conn.autocommit, conn.isolation_level, conn.read_only, conn.deferrable)
+print(conn.pgconn.status == pq.ConnStatus.OK,
+      conn.pgconn.transaction_status == pq.TransactionStatus.IDLE,
+      conn.pgconn.pipeline_status == pq.PipelineStatus.OFF)
+print(conn.info.vendor, conn.info.port > 0, isinstance(conn.info.user, str), bool(conn.info.user),
+      isinstance(conn.info.dbname, str), bool(conn.info.dbname), isinstance(conn.info.host, str),
+      isinstance(conn.info.server_version, int), conn.info.status == pq.ConnStatus.OK,
+      conn.info.transaction_status == pq.TransactionStatus.IDLE,
+      conn.info.encoding == "utf-8")
+print(conn.fileno() >= 0, type(conn.adapters).__name__,
+      conn.adapters.types["int4"].oid == 23, conn.adapters.types["int4"].array_oid == 1007,
+      conn.prepare_threshold, conn.prepared_max)
+
+section("cursor and simple queries")
+cur = conn.cursor()
+cur.execute("select %s::int4 as a, %s::text as b", (42, "hi"))
+print(cur.fetchone(), cur.rowcount, cur.rownumber, len(cur.description))
+d = cur.description
+print([c.name for c in d], d[0].type_code == 23, d[1].type_code == 25,
+      [c.type_display for c in d], [c.internal_size for c in d])
+print(cur.fetchone(), cur.fetchall())
+print(cur.execute("select %s::int4 as a", (7,)) is cur, cur.fetchone())
+
+cur.execute("select g from generate_series(1, 5) as g")
+print(cur.rowcount, cur.fetchone(), cur.fetchmany(2), cur.fetchall(), cur.fetchone(),
+      cur.rownumber)
+cur.execute("select g from generate_series(1, 3) as g")
+print(iter(cur) is cur, list(cur), cur.rownumber)
+cur.execute(b"select 11 as x")
+print(cur.fetchone())
+cur.execute(sql.SQL("select {} as x").format(42))
+print(cur.fetchone())
+cur.execute("select %s::int4 as x", None)
+print(cur.fetchone())
+
+section("CRUD and executemany")
+cur.execute("create temp table pylua_psycopg_605 (id int primary key, name text not null)")
+cur.execute("insert into pylua_psycopg_605 values (%s, %s)", (1, "a"))
+print(cur.rowcount, cur.statusmessage.startswith("INSERT 0 1"))
+cur.executemany("insert into pylua_psycopg_605 values (%s, %s)",
+                [(2, "b"), (3, "c"), (4, "d")])
+print(cur.rowcount, cur.statusmessage.startswith("INSERT 0 3"))
+cur.execute("select id, name from pylua_psycopg_605 order by id")
+print(cur.fetchall(), cur.rowcount)
+cur.execute("update pylua_psycopg_605 set name = %s where id = %s", ("bb", 2))
+print(cur.rowcount)
+cur.execute("delete from pylua_psycopg_605 where id > %s", (2,))
+print(cur.rowcount)
+cur.execute("select id, name from pylua_psycopg_605 order by id")
+print(cur.fetchall())
+cur.executemany("insert into pylua_psycopg_605 values (%s, %s)", [])
+print("empty-executemany", cur.rowcount)
+conn.commit()
+print(conn.info.transaction_status == pq.TransactionStatus.IDLE)
+
+section("row factories")
+cur = conn.cursor(row_factory=rows.dict_row)
+cur.execute("select 1 as a, 'x' as b")
+print(cur.fetchone())
+cur.row_factory = rows.tuple_row
+cur.execute("select 1 as a")
+print(cur.fetchone())
+cur = conn.cursor(row_factory=rows.namedtuple_row)
+cur.execute("select 1 as a, 'x' as b")
+r = cur.fetchone()
+print(type(r).__name__, tuple(r), r.a, r.b)
+cur = conn.cursor(row_factory=rows.scalar_row)
+cur.execute("select 7")
+print(cur.fetchone())
+cur = conn.cursor(row_factory=rows.args_row(lambda a, b: a + b))
+cur.execute("select 2, 3")
+print(cur.fetchone())
+cur = conn.cursor(row_factory=rows.kwargs_row(lambda **kw: sorted(kw.items())))
+cur.execute("select 1 as z, 2 as y")
+print(cur.fetchone())
+
+
+class Pt:
+    def __init__(self, a, b):
+        self.a = a
+        self.b = b
+
+
+cur = conn.cursor(row_factory=rows.class_row(Pt))
+cur.execute("select 5 as a, 'q' as b")
+p = cur.fetchone()
+print((p.a, p.b))
+print(conn.execute("select %s::int4 as v", (9,)).fetchone(), conn.info.transaction_status == pq.TransactionStatus.INTRANS)
+conn.rollback()
+
+section("transaction blocks and context managers")
+with conn.transaction():
+    cur = conn.cursor()
+    cur.execute("select count(*) from pylua_psycopg_605")
+    print("inside-tx", conn.info.transaction_status == pq.TransactionStatus.INTRANS,
+          cur.fetchone()[0] == 2)
+print("after-tx", conn.info.transaction_status == pq.TransactionStatus.IDLE)
+with conn.cursor() as c2:
+    c2.execute("select 3")
+    print("with-cursor", c2.fetchone(), c2.closed)
+conn2 = connect()
+with conn2:
+    c3 = conn2.cursor()
+    c3.execute("select 1")
+    c3.fetchone()
+print("with-conn", conn2.closed, conn2.pgconn.status == pq.ConnStatus.BAD)
+conn2.close()
+print("closed", conn2.closed, etype(lambda: conn2.cursor()),
+      etype(lambda: conn2.execute("select 1")), etype(lambda: conn2.commit()),
+      etype(lambda: conn2.rollback()))
+
+conn.close()
+print("closed2", conn.closed, etype(lambda: conn.cursor()))
+print("done")

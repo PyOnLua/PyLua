@@ -1,0 +1,81 @@
+# _capabilities — libpq 能力检查（上游 _capabilities.py）
+from . import pq
+from .errors import NotSupportedError
+
+
+class Capabilities:
+    """An object to check if a feature is supported by the libpq available on the client."""
+
+    def __init__(self):
+        self._cache = {}
+
+    def has_full_protocol_version(self, check=False):
+        return self._has_feature("pq.PGconn.full_protocol_version()", 180000, check=check)
+
+    def has_encrypt_password(self, check=False):
+        return self._has_feature("pq.PGconn.encrypt_password()", 100000, check=check)
+
+    def has_hostaddr(self, check=False):
+        return self._has_feature("Connection.info.hostaddr", 120000, check=check)
+
+    def has_pipeline(self, check=False):
+        return self._has_feature("Connection.pipeline()", 140000, check=check)
+
+    def has_set_trace_flags(self, check=False):
+        return self._has_feature("PGconn.set_trace_flags()", 140000, check=check)
+
+    def has_used_gssapi(self, check=False):
+        return self._has_feature("PGconn.used_gssapi", 160000, check=check)
+
+    def has_cancel_safe(self, check=False):
+        return self._has_feature("Connection.cancel_safe()", 170000, check=check)
+
+    def has_stream_chunked(self, check=False):
+        return self._has_feature(
+            "Cursor.stream() with 'size' parameter greater than 1", 170000, check=check
+        )
+
+    def has_send_close_prepared(self, check=False):
+        return self._has_feature("PGconn.send_close_prepared()", 170000, check=check)
+
+    def _has_feature(self, feature, want_version, check):
+        try:
+            msg = self._cache[feature]
+        except KeyError:
+            msg = self._get_unsupported_message(feature, want_version)
+            self._cache[feature] = msg
+        if not msg:
+            return True
+        if check:
+            raise NotSupportedError(msg)
+        return False
+
+    def _get_unsupported_message(self, feature, want_version):
+        if pq.version() < want_version:
+            return (
+                f"the feature '{feature}' is not available:"
+                f" the client libpq version (imported from {self._libpq_source()})"
+                f" is {pq.version_pretty(pq.version())}; the feature"
+                f" requires libpq version {pq.version_pretty(want_version)}"
+                " or newer"
+            )
+        elif pq.__build_version__ < want_version:
+            return (
+                f"the feature '{feature}' is not available:"
+                f" you are using a psycopg[{pq.__impl__}] libpq wrapper built"
+                f" with libpq version {pq.version_pretty(pq.__build_version__)};"
+                " the feature requires libpq version"
+                f" {pq.version_pretty(want_version)} or newer"
+            )
+        return ""
+
+    def _libpq_source(self):
+        if pq.__impl__ == "binary":
+            from . import _cmodule
+            version = _cmodule.__version__ or "unknown"
+            return f"the psycopg[binary] package version {version}"
+        return "system libraries"
+
+
+# The object that will be exposed by the module.
+capabilities = Capabilities()

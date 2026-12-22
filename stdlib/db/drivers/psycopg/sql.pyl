@@ -1,0 +1,242 @@
+# sql — SQL 组合工具（上游 sql.py）：SQL / Identifier / Literal / Placeholder /
+# Composed / Composable、quote / as_string / as_bytes 与 NULL / DEFAULT。
+import codecs
+import string
+
+from .pq import Escaping
+from ._enums import PyFormat
+from ._encodings import conn_encoding
+from ._transformer import Transformer
+
+
+def quote(obj, context=None):
+    """Adapt a Python object to a quoted SQL string."""
+    return Literal(obj).as_string(context)
+
+
+class Composable:
+    """Base class for objects usable to compose an SQL string."""
+
+    def __init__(self, obj):
+        self._obj = obj
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}({self._obj!r})"
+
+    def as_bytes(self, context=None):
+        raise NotImplementedError
+
+    def as_string(self, context=None):
+        enc = conn_encoding(context.connection if context else None)
+        b = self.as_bytes(context)
+        if isinstance(b, bytes):
+            return b.decode(enc)
+        # buffer object
+        return codecs.lookup(enc).decode(b)[0]
+
+    def __add__(self, other):
+        if isinstance(other, Composed):
+            return Composed([self]) + other
+        if isinstance(other, Composable):
+            return Composed([self]) + Composed([other])
+        return NotImplemented
+
+    def __mul__(self, n):
+        return Composed([self] * n)
+
+    def __eq__(self, other):
+        return type(self) is type(other) and self._obj == other._obj
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+
+class Composed(Composable):
+    """A Composable object made of a sequence of Composable."""
+
+    def __init__(self, seq):
+        seq = [obj if isinstance(obj, Composable) else Literal(obj) for obj in seq]
+        super().__init__(seq)
+
+    def as_bytes(self, context=None):
+        return b"".join(obj.as_bytes(context) for obj in self._obj)
+
+    def __iter__(self):
+        return iter(self._obj)
+
+    def __add__(self, other):
+        if isinstance(other, Composed):
+            return Composed(self._obj + other._obj)
+        if isinstance(other, Composable):
+            return Composed(self._obj + [other])
+        return NotImplemented
+
+    def join(self, joiner):
+        """Return a new Composed interposing the joiner with the Composed items."""
+        if isinstance(joiner, str):
+            joiner = SQL(joiner)
+        elif not isinstance(joiner, SQL):
+            raise TypeError(
+                "Composed.join() argument must be strings or SQL,"
+                f" got {joiner!r} instead"
+            )
+        return joiner.join(self._obj)
+
+
+class SQL(Composable):
+    """A Composable representing a snippet of SQL statement."""
+
+    _formatter = string.Formatter()
+
+    def __init__(self, obj):
+        super().__init__(obj)
+        if not isinstance(obj, str):
+            raise TypeError(f"SQL values must be strings, got {obj!r} instead")
+
+    def as_string(self, context=None):
+        return self._obj
+
+    def as_bytes(self, context=None):
+        conn = context.connection if context else None
+        enc = conn_encoding(conn)
+        return self._obj.encode(enc)
+
+    def format(self, *args, **kwargs):
+        """Merge Composable objects into a template."""
+        rv = []
+        autonum = 0
+        for pre, name, spec, conv in self._formatter.parse(self._obj):
+            if spec:
+                raise ValueError("no format specification supported by SQL")
+            if conv:
+                raise ValueError("no format conversion supported by SQL")
+            if pre:
+                rv.append(SQL(pre))
+            if name is None:
+                continue
+            if name.isdigit():
+                if autonum:
+                    raise ValueError(
+                        "cannot switch from automatic field numbering to manual"
+                    )
+                rv.append(args[int(name)])
+                autonum = None
+            elif not name:
+                if autonum is None:
+                    raise ValueError(
+                        "cannot switch from manual field numbering to automatic"
+                    )
+                rv.append(args[autonum])
+                autonum += 1
+            else:
+                rv.append(kwargs[name])
+        return Composed(rv)
+
+    def join(self, seq):
+        """Join a sequence of Composable using this object's string as separator."""
+        it = iter(seq)
+        try:
+            first = next(it)
+        except StopIteration:
+            return Composed([])
+        cs = [first]
+        for i in it:
+            cs.append(self)
+            cs.append(i)
+        return Composed(cs)
+
+
+class Identifier(Composable):
+    """A Composable representing an SQL identifier or dot-separated sequence."""
+
+    def __init__(self, *strings):
+        # init super() now to make the __repr__ not explode in case of error
+        super().__init__(strings)
+        if not strings:
+            raise TypeError("Identifier cannot be empty")
+        for s in strings:
+            if not isinstance(s, str):
+                raise TypeError(
+                    f"SQL identifier parts must be strings, got {s!r} instead"
+                )
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}({', '.join(map(repr, self._obj))})"
+
+    def as_bytes(self, context=None):
+        conn = context.connection if context else None
+        if conn:
+            esc = Escaping(conn.pgconn)
+            enc = conn_encoding(conn)
+            escs = [esc.escape_identifier(s.encode(enc)) for s in self._obj]
+        else:
+            escs = [self._escape_identifier(s.encode()) for s in self._obj]
+        return b".".join(escs)
+
+    def _escape_identifier(self, s):
+        """Approximation of PQescapeIdentifier taking no connection."""
+        return b'"' + s.replace(b'"', b'""') + b'"'
+
+
+class Literal(Composable):
+    """A Composable representing an SQL value to include in a query."""
+
+    def as_bytes(self, context=None):
+        tx = Transformer.from_context(context)
+        return tx.as_literal(self._obj)
+
+
+class Placeholder(Composable):
+    """A Composable representing a placeholder for query parameters."""
+
+    def __init__(self, name="", format=PyFormat.AUTO):
+        super().__init__(name)
+        if not isinstance(name, str):
+            raise TypeError(f"expected string as name, got {name!r}")
+        if ")" in name:
+            raise ValueError(f"invalid name: {name!r}")
+        if type(format) is str:
+            format = PyFormat(format)
+        if not isinstance(format, PyFormat):
+            raise TypeError(
+                f"expected PyFormat as format, got {type(format).__name__!r}"
+            )
+        self._format = format
+
+    def __repr__(self):
+        parts = []
+        if self._obj:
+            parts.append(repr(self._obj))
+        if self._format is not PyFormat.AUTO:
+            parts.append(f"format={self._format.name}")
+        return f"{self.__class__.__name__}({', '.join(parts)})"
+
+    def as_string(self, context=None):
+        code = self._format.value
+        if self._obj:
+            return f"%({self._obj}){code}"
+        return f"%{code}"
+
+    def as_bytes(self, context=None):
+        conn = context.connection if context else None
+        enc = conn_encoding(conn)
+        return self.as_string(context).encode(enc)
+
+
+# Literals
+NULL = SQL("NULL")
+DEFAULT = SQL("DEFAULT")
+
+
+def as_string(obj, context=None):
+    """Convert an object to a string according to SQL rules."""
+    if isinstance(obj, Composable):
+        return obj.as_string(context=context)
+    return Literal(obj).as_string(context=context)
+
+
+def as_bytes(obj, context=None):
+    """Convert an object to a bytes string according to SQL rules."""
+    if isinstance(obj, Composable):
+        return obj.as_bytes(context=context)
+    return Literal(obj).as_bytes(context=context)

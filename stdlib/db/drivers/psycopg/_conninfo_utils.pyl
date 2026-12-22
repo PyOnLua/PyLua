@@ -1,0 +1,107 @@
+# _conninfo_utils — conninfo 参数工具（上游 _conninfo_utils.py）
+import os
+from functools import lru_cache
+from ipaddress import ip_address
+
+from . import errors as e
+from . import pq
+
+
+def split_attempts(params):
+    """Split connection parameters with a sequence of hosts into separate attempts."""
+
+    def split_val(key):
+        val = get_param(params, key)
+        return val.split(",") if val else []
+
+    hosts = split_val("host")
+    hostaddrs = split_val("hostaddr")
+    ports = split_val("port")
+
+    if hosts and hostaddrs and len(hosts) != len(hostaddrs):
+        raise e.OperationalError(
+            f"could not match {len(hosts)} host names"
+            f" with {len(hostaddrs)} hostaddr values"
+        )
+
+    nhosts = max(len(hosts), len(hostaddrs))
+
+    if 1 < len(ports) != nhosts:
+        raise e.OperationalError(
+            f"could not match {len(ports)} port numbers to {len(hosts)} hosts"
+        )
+
+    # A single attempt to make. Don't mangle the conninfo string.
+    if nhosts <= 1:
+        return [dict(params)]
+
+    if len(ports) == 1:
+        ports *= nhosts
+
+    # Now all lists are either empty or have the same length
+    rv = []
+    for i in range(nhosts):
+        attempt = dict(params)
+        if hosts:
+            attempt["host"] = hosts[i]
+        if hostaddrs:
+            attempt["hostaddr"] = hostaddrs[i]
+        if ports:
+            attempt["port"] = ports[i]
+        rv.append(attempt)
+
+    return rv
+
+
+def get_param(params, name):
+    """Return a value from a connection string (also PG* env var fallback)."""
+    if name in params:
+        return str(params[name])
+    paramdef = get_param_def(name)
+    if not paramdef:
+        return None
+    env = os.environ.get(paramdef.envvar)
+    if env is not None:
+        return env
+    return None
+
+
+class ParamDef:
+    """Information about defaults and env vars for connection params."""
+
+    def __init__(self, keyword, envvar, compiled):
+        self.keyword = keyword
+        self.envvar = envvar
+        self.compiled = compiled
+
+
+# 本仓默认参数在调用期求值，不能用默认参数当缓存；用模块级字典
+_param_defs_cache = {}
+
+
+def get_param_def(keyword):
+    """Return the ParamDef of a connection string parameter."""
+    if not _param_defs_cache:
+        for d in pq.Conninfo.get_defaults():
+            cd = ParamDef(
+                keyword=d.keyword.decode(),
+                envvar=d.envvar.decode() if d.envvar else "",
+                compiled=d.compiled.decode() if d.compiled is not None else None,
+            )
+            _param_defs_cache[cd.keyword] = cd
+    return _param_defs_cache.get(keyword)
+
+
+@lru_cache()
+def is_ip_address(s):
+    """Return True if the string represents a valid ip address."""
+    try:
+        ip_address(s)
+    except ValueError:
+        return False
+    return True
+
+
+def gssapi_requested(params):
+    """Return True if gssencmode was specified explicitly."""
+    return bool(get_param(params, "gssencmode"))

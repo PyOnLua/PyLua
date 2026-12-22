@@ -22,6 +22,9 @@
 
 // DB-API 异常类的定义处（stdlib/db/dbapi/__init__.pyl）；抛错一律按 模块.类名 查找
 #define PG_EXC_MODULE "db.dbapi"
+// 驱动脚本层的异常模块：已加载时原生优先抛这里的同名类（它是 db.dbapi 同类的子类，
+// 两种 except 都能接）；未加载（裸用 _psycopg）时回落 PG_EXC_MODULE
+#define PG_ERR_MODULE "db.drivers.psycopg.errors"
 // 插件类型的 type_name 前缀：最后一个 '.' 之后为类名（故 __module__ = db.drivers.psycopg.pq）
 #define PG_TYPE_PREFIX "db.drivers.psycopg.pq."
 

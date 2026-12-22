@@ -1,0 +1,30 @@
+# pq.abc — 上游 psycopg.pq.abc 的对应物（接口说明）
+# ----------------------------------------------------------------------------
+# 上游用 typing.Protocol 描述 pq 实现面（PGconn/PGresult/PGcancel/PGcancelConn/
+# Conninfo/Escaping）；这些类只做静态类型标注，运行期不做 isinstance 检查。本仓
+# 把接口约定写成可导入的占位类，便于 `from psycopg.pq import abc` 和文档对照。
+__all__ = ["PGconn", "PGresult", "PGcancel", "PGcancelConn", "Conninfo", "Escaping"]
+
+
+class PGconn:
+    """libpq 连接（实现见 pq.__init__ 包装的 _psycopg.PGconn）。"""
+
+
+class PGresult:
+    """libpq 结果（实现见 _psycopg.PGresult）。"""
+
+
+class PGcancel:
+    """阻塞取消令牌（实现见 _psycopg.PGcancel）。"""
+
+
+class PGcancelConn:
+    """非阻塞取消连接（实现见 _psycopg.PGcancelConn）。"""
+
+
+class Conninfo:
+    """conninfo 解析/默认值工具（实现见 pq.Conninfo）。"""
+
+
+class Escaping:
+    """转义工具（实现见 pq.Escaping）。"""

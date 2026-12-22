@@ -1,0 +1,95 @@
+# _wrappers — 强制按特定 PostgreSQL 类型转储的数值包装（上游 _wrappers.py）
+# 上游用 __slots__ 与 super().__new__；本仓：内建子类须显式 int.__new__/float.__new__，
+# 不用 __slots__。__str__ 返回类构造式（与上游一致：Int2(3)）。
+_MODULE = "psycopg.types.numeric"
+
+
+class Int2(int):
+    """Force dumping a Python int as a PostgreSQL smallint/int2."""
+
+    def __new__(cls, arg):
+        return int.__new__(cls, arg)
+
+    def __str__(self):
+        return int.__repr__(self)
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}({int.__repr__(self)})"
+
+
+class Int4(int):
+    """Force dumping a Python int as a PostgreSQL integer/int4."""
+
+    def __new__(cls, arg):
+        return int.__new__(cls, arg)
+
+    def __str__(self):
+        return int.__repr__(self)
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}({int.__repr__(self)})"
+
+
+class Int8(int):
+    """Force dumping a Python int as a PostgreSQL bigint/int8."""
+
+    def __new__(cls, arg):
+        return int.__new__(cls, arg)
+
+    def __str__(self):
+        return int.__repr__(self)
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}({int.__repr__(self)})"
+
+
+class IntNumeric(int):
+    """Force dumping a Python int as a PostgreSQL numeric/decimal."""
+
+    def __new__(cls, arg):
+        return int.__new__(cls, arg)
+
+    def __str__(self):
+        return int.__repr__(self)
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}({int.__repr__(self)})"
+
+
+class Float4(float):
+    """Force dumping a Python float as a PostgreSQL float4/real."""
+
+    def __new__(cls, arg):
+        return float.__new__(cls, arg)
+
+    def __str__(self):
+        return float.__repr__(self)
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}({float.__repr__(self)})"
+
+
+class Float8(float):
+    """Force dumping a Python float as a PostgreSQL float8/double precision."""
+
+    def __new__(cls, arg):
+        return float.__new__(cls, arg)
+
+    def __str__(self):
+        return float.__repr__(self)
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}({float.__repr__(self)})"
+
+
+class Oid(int):
+    """Force dumping a Python int as a PostgreSQL oid."""
+
+    def __new__(cls, arg):
+        return int.__new__(cls, arg)
+
+    def __str__(self):
+        return int.__repr__(self)
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}({int.__repr__(self)})"

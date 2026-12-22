@@ -1,0 +1,145 @@
+# rows — 行工厂（上游 rows.py：tuple_row/dict_row/namedtuple_row/class_row/args_row/
+# kwargs_row/scalar_row）
+import functools
+from collections import namedtuple
+
+from . import errors as e
+from . import pq
+from ._encodings import _as_python_identifier
+
+COMMAND_OK = pq.ExecStatus.COMMAND_OK
+TUPLES_OK = pq.ExecStatus.TUPLES_OK
+SINGLE_TUPLE = pq.ExecStatus.SINGLE_TUPLE
+TUPLES_CHUNK = pq.ExecStatus.TUPLES_CHUNK
+
+# 类型别名占位（上游为 TypeAlias）
+TupleRow = tuple
+DictRow = dict
+
+
+def tuple_row(cursor):
+    """Row factory to represent rows as simple tuples (the default)."""
+    return tuple
+
+
+def dict_row(cursor):
+    """Row factory to represent rows as dictionaries keyed by column name."""
+    names = _get_names(cursor)
+    if names is not None:
+
+        def dict_row_(values):
+            return dict(zip(names, values))
+
+        return dict_row_
+    return no_result
+
+
+def namedtuple_row(cursor):
+    """Row factory to represent rows as namedtuples."""
+    res = cursor.pgresult
+    if res is not None:
+        nfields = _get_nfields(res)
+        if nfields is not None:
+            names = [res.fname(i) for i in range(nfields)]
+            nt = _make_nt(cursor._encoding, *names)
+            return nt._make
+    return no_result
+
+
+@functools.lru_cache(512)
+def _make_nt(enc, *names):
+    snames = [_as_python_identifier(n.decode(enc)) for n in names]
+    try:
+        return namedtuple("Row", snames)
+    except ValueError as ex:
+        raise e.DataError(f"can't create a namedtuple row: {ex}") from None
+
+
+def class_row(cls):
+    """Generate a row factory to represent rows as instances of cls."""
+
+    def class_row_(cursor):
+        names = _get_names(cursor)
+        if names is not None:
+
+            def class_row__(values):
+                return cls(**dict(zip(names, values)))
+
+            return class_row__
+        return no_result
+
+    return class_row_
+
+
+def args_row(func):
+    """Generate a row factory calling func with positional parameters for every row."""
+
+    def args_row_(cur):
+        def args_row__(values):
+            return func(*values)
+
+        return args_row__
+
+    return args_row_
+
+
+def kwargs_row(func):
+    """Generate a row factory calling func with keyword parameters for every row."""
+
+    def kwargs_row_(cursor):
+        names = _get_names(cursor)
+        if names is not None:
+
+            def kwargs_row__(values):
+                return func(**dict(zip(names, values)))
+
+            return kwargs_row__
+        return no_result
+
+    return kwargs_row_
+
+
+def scalar_row(cursor):
+    """Generate a row factory returning the first column as a scalar value."""
+    res = cursor.pgresult
+    if res is not None:
+        nfields = _get_nfields(res)
+        if nfields is not None:
+            if nfields < 1:
+                raise e.ProgrammingError("at least one column expected")
+
+            def scalar_row_(values):
+                return values[0]
+
+            return scalar_row_
+    return no_result
+
+
+def no_result(values):
+    """A RowMaker that always fails (factory called with no result)."""
+    raise e.InterfaceError("the cursor doesn't have a result")
+
+
+def _get_names(cursor):
+    res = cursor.pgresult
+    if res is not None:
+        nfields = _get_nfields(res)
+        if nfields is not None:
+            enc = cursor._encoding
+            return [res.fname(i).decode(enc) for i in range(nfields)]
+    return None
+
+
+def _get_nfields(res):
+    """Return the number of columns in a result, if it returns tuples else None."""
+    nfields = res.nfields
+    st = res.status
+    if (
+        st == TUPLES_OK
+        or st == SINGLE_TUPLE
+        or st == TUPLES_CHUNK
+        # "describe" in named cursors
+        or (st == COMMAND_OK and nfields)
+    ):
+        return nfields
+    return None

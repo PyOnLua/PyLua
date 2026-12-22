@@ -1,0 +1,298 @@
+# generators — 与 libpq 的协议生成器（上游 generators.py 的纯脚本实现）
+# ----------------------------------------------------------------------------
+# 这些生成器把 libpq 调用与等待 socket 就绪交错起来：要阻塞时 yield 出 Wait
+# （连接阶段 yield (fileno, Wait) 二元组——fileno 可能变），等待方处理后用
+# gen.send(ready) 送回 Ready 掩码；send 0/None 表示超时未就绪，继续等。
+import logging
+from collections import deque
+
+from . import errors as e
+from . import pq
+from .waiting import Ready, Wait
+from ._encodings import conninfo_encoding
+
+OK = pq.ConnStatus.OK
+BAD = pq.ConnStatus.BAD
+
+POLL_OK = pq.PollingStatus.OK
+POLL_READING = pq.PollingStatus.READING
+POLL_WRITING = pq.PollingStatus.WRITING
+POLL_FAILED = pq.PollingStatus.FAILED
+
+COMMAND_OK = pq.ExecStatus.COMMAND_OK
+COPY_OUT = pq.ExecStatus.COPY_OUT
+COPY_IN = pq.ExecStatus.COPY_IN
+COPY_BOTH = pq.ExecStatus.COPY_BOTH
+FATAL_ERROR = pq.ExecStatus.FATAL_ERROR
+PIPELINE_SYNC = pq.ExecStatus.PIPELINE_SYNC
+
+WAIT_R = Wait.R
+WAIT_W = Wait.W
+WAIT_RW = Wait.RW
+READY_R = Ready.R
+READY_W = Ready.W
+READY_RW = Ready.RW
+
+logger = logging.getLogger("psycopg")
+
+
+def _connect(conninfo):
+    """Generator to create a database connection without blocking."""
+    conn = pq.PGconn.connect_start(conninfo.encode())
+    logger.debug("connection started: %s", conn)
+    while True:
+        if conn.status == BAD:
+            encoding = conninfo_encoding(conninfo)
+            raise e.OperationalError(
+                f"connection is bad: {conn.get_error_message(encoding)}", pgconn=conn
+            )
+
+        status = conn.connect_poll()
+        logger.debug("connection polled: %s", conn)
+
+        if status == POLL_READING or status == POLL_WRITING:
+            wait = WAIT_R if status == POLL_READING else WAIT_W
+            while not (yield conn.socket, wait):
+                pass
+
+        elif status == POLL_OK:
+            break
+        elif status == POLL_FAILED:
+            encoding = conninfo_encoding(conninfo)
+            raise e.OperationalError(
+                f"connection failed: {conn.get_error_message(encoding)}",
+                pgconn=e.finish_pgconn(conn),
+            )
+        else:
+            raise e.InternalError(
+                f"unexpected poll status: {status}", pgconn=e.finish_pgconn(conn)
+            )
+
+    conn.nonblocking = 1
+    return conn
+
+
+def _cancel(cancel_conn):
+    while True:
+        status = cancel_conn.poll()
+        if status == POLL_OK:
+            break
+        elif status == POLL_READING or status == POLL_WRITING:
+            wait = WAIT_R if status == POLL_READING else WAIT_W
+            while not (yield cancel_conn.socket, wait):
+                pass
+        elif status == POLL_FAILED:
+            raise e.OperationalError(
+                f"cancellation failed: {cancel_conn.get_error_message()}"
+            )
+        else:
+            raise e.InternalError(f"unexpected poll status: {status}")
+
+
+def _execute(pgconn):
+    """Generator sending a query and returning results without blocking."""
+    yield from _send(pgconn)
+    rv = yield from _fetch_many(pgconn)
+    return rv
+
+
+def _send(pgconn):
+    """Generator to send a query to the server without blocking."""
+    while pgconn.flush() != 0:
+        while not (ready := (yield WAIT_RW)):
+            continue
+
+        if ready & READY_R:
+            # This call may read notifies: they will be saved in the PGconn
+            # buffer and passed to Python later, in `fetch()`.
+            pgconn.consume_input()
+
+
+def _fetch_many(pgconn):
+    """Generator retrieving results from the database without blocking."""
+    results = []
+    while True:
+        try:
+            result = yield from _fetch(pgconn)
+        except e.DatabaseError:
+            # What might have happened here is that a previous error
+            # disconnected the connection (e.g. idle in transaction timeout).
+            if any(res.status == FATAL_ERROR for res in results):
+                break
+            raise
+
+        if not result:
+            break
+
+        results.append(result)
+        status = result.status
+        if status == COPY_IN or status == COPY_OUT or status == COPY_BOTH:
+            # After entering copy mode libpq creates a phony result for every
+            # request so let's break the endless loop.
+            break
+
+        if status == PIPELINE_SYNC:
+            # PIPELINE_SYNC is not followed by a NULL.
+            break
+
+    return results
+
+
+def _fetch(pgconn):
+    """Generator retrieving a single result from the database without blocking."""
+    if pgconn.is_busy():
+        while not (yield WAIT_R):
+            continue
+
+        while True:
+            pgconn.consume_input()
+            if not pgconn.is_busy():
+                break
+            while not (yield WAIT_R):
+                continue
+
+    _consume_notifies(pgconn)
+
+    return pgconn.get_result()
+
+
+def _pipeline_communicate(pgconn, commands):
+    """Generator to send queries from a connection in pipeline mode while
+    also receiving results. Return a list of results, including single
+    PIPELINE_SYNC elements.
+    """
+    results = []
+    while True:
+        while not (ready := (yield WAIT_RW)):
+            continue
+
+        if ready & READY_R:
+            pgconn.consume_input()
+            _consume_notifies(pgconn)
+
+            res = []
+            while not pgconn.is_busy():
+                r = pgconn.get_result()
+                if r is None:
+                    if not res:
+                        break
+                    results.append(res)
+                    res = []
+                else:
+                    status = r.status
+                    if status == PIPELINE_SYNC:
+                        results.append([r])
+                    elif status == COPY_IN or status == COPY_OUT or status == COPY_BOTH:
+                        raise e.NotSupportedError("COPY cannot be used in pipeline mode")
+                    else:
+                        res.append(r)
+
+        if ready & READY_W:
+            pgconn.flush()
+            if not commands:
+                break
+            commands.popleft()()
+
+    return results
+
+
+def _consume_notifies(pgconn):
+    # Consume notifies
+    while True:
+        n = pgconn.notifies()
+        if not n:
+            break
+        if pgconn.notify_handler:
+            pgconn.notify_handler(n)
+
+
+def notifies(pgconn):
+    """Generator waiting for data from the server and returning the notifications."""
+    while not (yield WAIT_R):
+        continue
+    pgconn.consume_input()
+
+    ns = []
+    while True:
+        n = pgconn.notifies()
+        if not n:
+            break
+        ns.append(n)
+        if pgconn.notify_handler:
+            pgconn.notify_handler(n)
+
+    return ns
+
+
+def copy_from(pgconn):
+    while True:
+        nbytes, data = pgconn.get_copy_data(1)
+        if nbytes != 0:
+            break
+
+        # would block
+        while not (yield WAIT_R):
+            continue
+        pgconn.consume_input()
+
+    if nbytes > 0:
+        # some data
+        return data
+
+    # Retrieve the final result of copy
+    results = yield from _fetch_many(pgconn)
+    if len(results) > 1:
+        raise e.ProgrammingError("you cannot mix COPY with other operations")
+
+    result = results[0]
+    if result.status != COMMAND_OK:
+        raise e.error_from_result(result, encoding=pgconn._encoding)
+
+    return result
+
+
+def copy_to(pgconn, buffer, flush=True):
+    # Retry enqueuing data until successful.
+    while pgconn.put_copy_data(buffer) == 0:
+        while not (yield WAIT_W):
+            continue
+
+    if flush:
+        # Repeat until the message is flushed to the server
+        while True:
+            while not (yield WAIT_W):
+                continue
+            if pgconn.flush() == 0:
+                break
+
+
+def copy_end(pgconn, error):
+    # Retry enqueuing end copy message until successful
+    while pgconn.put_copy_end(error) == 0:
+        while not (yield WAIT_W):
+            continue
+
+    # Repeat until the message is flushed to the server
+    while True:
+        while not (yield WAIT_W):
+            continue
+        if pgconn.flush() == 0:
+            break
+
+    # Retrieve the final result of copy
+    results = yield from _fetch_many(pgconn)
+    result = results[0]
+    if result.status != COMMAND_OK:
+        raise e.error_from_result(result, encoding=pgconn._encoding)
+
+    return result
+
+
+# 无 C 加速版（本仓只有纯脚本实现）
+connect = _connect
+cancel = _cancel
+execute = _execute
+send = _send
+fetch_many = _fetch_many
+fetch = _fetch
+pipeline_communicate = _pipeline_communicate

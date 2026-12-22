@@ -1,0 +1,67 @@
+# _enums — psycopg 自有枚举（非 libpq 枚举）：Wait/Ready/PyFormat/IsolationLevel
+# ----------------------------------------------------------------------------
+# 注意：本仓 enum.IntEnum 成员与 int 相等可比、可作字典键，但其 hash 与 int 不同；
+# PyFormat 用 Enum（值 "s"/"t"/"b"，上游是 str+Enum；本仓 Enum 不支持 str mixin），
+# 需要字符串时取 .value。PyFormat(x) 反查对字符串可用。
+import enum
+from selectors import EVENT_READ, EVENT_WRITE
+
+from . import pq
+
+
+class Wait(enum.IntEnum):
+    R = EVENT_READ
+    W = EVENT_WRITE
+    RW = EVENT_READ | EVENT_WRITE
+
+
+class Ready(enum.IntEnum):
+    NONE = 0
+    R = EVENT_READ
+    W = EVENT_WRITE
+    RW = EVENT_READ | EVENT_WRITE
+
+
+class PyFormat(enum.Enum):
+    """Enum representing the format wanted for a query argument."""
+    AUTO = "s"
+    TEXT = "t"
+    BINARY = "b"
+
+    # 本仓 enum 把 classmethod 当成枚举成员；用 staticmethod（无需 cls）
+    @staticmethod
+    def from_pq(fmt):
+        return _pg2py[fmt]
+
+    @staticmethod
+    def as_pq(fmt):
+        return _py2pg[fmt]
+
+
+class IsolationLevel(enum.IntEnum):
+    """Enum representing the isolation level for a transaction."""
+    READ_UNCOMMITTED = 1
+    READ_COMMITTED = 2
+    REPEATABLE_READ = 3
+    SERIALIZABLE = 4
+
+
+# 字符串枚举值 → PyFormat（解析 "%s/%t/%b" 占位符用）
+_PY_FORMATS = {
+    "s": PyFormat.AUTO,
+    "t": PyFormat.TEXT,
+    "b": PyFormat.BINARY,
+}
+
+_py2pg = {
+    PyFormat.TEXT: pq.Format.TEXT,
+    PyFormat.BINARY: pq.Format.BINARY,
+}
+
+# from_pq 的入参可能是 pq.Format 成员，也可能是原生返回的 int：两边都放
+_pg2py = {
+    pq.Format.TEXT: PyFormat.TEXT,
+    pq.Format.BINARY: PyFormat.BINARY,
+    0: PyFormat.TEXT,
+    1: PyFormat.BINARY,
+}

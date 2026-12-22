@@ -1,0 +1,540 @@
+# _connection_base — 连接公共基类（上游 _connection_base.py；同步侧）
+# ----------------------------------------------------------------------------
+# 与上游的差异：去掉 typing/Generic；traceback 修饰用普通 raise（本仓异常无
+# with_traceback）；pipeline 在阶段 3 为占位（_pipeline=None，用则 NotSupportedError）。
+import sys
+import logging
+from collections import namedtuple, deque
+from functools import partial
+from weakref import ref
+
+from . import errors as e
+from . import generators, postgres, pq
+from .sql import SQL, Composable
+from ._tpc import Xid
+from .adapt import AdaptersMap
+from ._enums import IsolationLevel
+from .pq.misc import connection_summary
+from ._preparing import PrepareManager
+from ._capabilities import capabilities
+from ._connection_info import ConnectionInfo
+
+TEXT = pq.Format.TEXT
+BINARY = pq.Format.BINARY
+
+OK = pq.ConnStatus.OK
+BAD = pq.ConnStatus.BAD
+
+COMMAND_OK = pq.ExecStatus.COMMAND_OK
+TUPLES_OK = pq.ExecStatus.TUPLES_OK
+FATAL_ERROR = pq.ExecStatus.FATAL_ERROR
+
+IDLE = pq.TransactionStatus.IDLE
+INTRANS = pq.TransactionStatus.INTRANS
+
+_HAS_SEND_CLOSE = capabilities.has_send_close_prepared()
+
+logger = logging.getLogger("psycopg")
+
+Notify = namedtuple("Notify", ["channel", "payload", "pid"])
+
+
+def _notice_handler(wself, res):
+    self = wself()
+    if not (self and self._notice_handlers):
+        return
+    diag = e.Diagnostic(res, self.pgconn._encoding)
+    for cb in self._notice_handlers:
+        try:
+            cb(diag)
+        except Exception as ex:
+            logger.warning("error processing notice callback '%s': %s", cb, ex)
+
+
+def _notify_handler(wself, pgn):
+    self = wself()
+    if not self:
+        return
+    enc = self.pgconn._encoding
+    n = Notify(pgn.relname.decode(enc), pgn.extra.decode(enc), pgn.be_pid)
+    if self._notify_handlers:
+        for cb in self._notify_handlers:
+            cb(n)
+    else:
+        # `_notifies_backlog` is None if the `notifies()` generator is running
+        d = self._notifies_backlog
+        if d is not None:
+            d.append(n)
+
+
+def _object_repr(obj):
+    cls = obj.__class__
+    return f"<{cls.__module__}.{cls.__name__} object at 0x{id(obj):x}>"
+
+
+class BaseConnection:
+    """Base class for different types of connections."""
+
+    # DBAPI2 exposed exceptions
+    Warning = e.Warning
+    Error = e.Error
+    InterfaceError = e.InterfaceError
+    DatabaseError = e.DatabaseError
+    DataError = e.DataError
+    OperationalError = e.OperationalError
+    IntegrityError = e.IntegrityError
+    InternalError = e.InternalError
+    ProgrammingError = e.ProgrammingError
+    NotSupportedError = e.NotSupportedError
+
+    def __init__(self, pgconn):
+        self.pgconn = pgconn
+        self._autocommit = False
+
+        # None, but set to a copy of the global adapters map as soon as requested.
+        self._adapters = None
+
+        self._notice_handlers = []
+        self._notify_handlers = []
+
+        # Number of transaction blocks currently entered
+        self._num_transactions = 0
+
+        self._closed = False  # closed by an explicit close()
+        self._prepared = PrepareManager()
+        self._tpc = None  # (xid, prepared)
+
+        # Gather notifies when the notifies() generator is not running.
+        self._notifies_backlog = deque()
+
+        wself = ref(self)
+        pgconn.notice_handler = partial(_notice_handler, wself)
+        pgconn.notify_handler = partial(_notify_handler, wself)
+
+        self._pipeline = None
+
+        self._isolation_level = None
+        self._read_only = None
+        self._deferrable = None
+        self._begin_statement = b""
+
+    def __del__(self):
+        try:
+            if not hasattr(self, "pgconn"):
+                return
+            if self.closed:
+                return
+            if hasattr(self, "_pool"):
+                return
+            import warnings
+            rw = getattr(warnings, "ResourceWarning", None) or RuntimeWarning
+            warnings.warn(
+                f"{_object_repr(self)} was deleted while still open."
+                " Please use 'with' or '.close()' to close the connection properly",
+                rw,
+            )
+        except Exception:
+            pass
+
+    def __repr__(self):
+        cls = f"{self.__class__.__module__}.{self.__class__.__name__}"
+        info = connection_summary(self.pgconn)
+        return f"<{cls} {info} at 0x{id(self):x}>"
+
+    @property
+    def closed(self):
+        """True if the connection is closed."""
+        return self.pgconn.status == BAD
+
+    @property
+    def broken(self):
+        """True if the connection was interrupted (closed but not via close())."""
+        return self.pgconn.status == BAD and not self._closed
+
+    @property
+    def autocommit(self):
+        return self._autocommit
+
+    @autocommit.setter
+    def autocommit(self, value):
+        self._set_autocommit(value)
+
+    def _set_autocommit(self, value):
+        raise NotImplementedError
+
+    def _set_autocommit_gen(self, value):
+        yield from self._check_intrans_gen("autocommit")
+        self._autocommit = bool(value)
+
+    @property
+    def isolation_level(self):
+        return self._isolation_level
+
+    @isolation_level.setter
+    def isolation_level(self, value):
+        self._set_isolation_level(value)
+
+    def _set_isolation_level(self, value):
+        raise NotImplementedError
+
+    def _set_isolation_level_gen(self, value):
+        yield from self._check_intrans_gen("isolation_level")
+        self._isolation_level = IsolationLevel(value) if value is not None else None
+        self._begin_statement = b""
+
+    @property
+    def read_only(self):
+        return self._read_only
+
+    @read_only.setter
+    def read_only(self, value):
+        self._set_read_only(value)
+
+    def _set_read_only(self, value):
+        raise NotImplementedError
+
+    def _set_read_only_gen(self, value):
+        yield from self._check_intrans_gen("read_only")
+        self._read_only = bool(value) if value is not None else None
+        self._begin_statement = b""
+
+    @property
+    def deferrable(self):
+        return self._deferrable
+
+    @deferrable.setter
+    def deferrable(self, value):
+        self._set_deferrable(value)
+
+    def _set_deferrable(self, value):
+        raise NotImplementedError
+
+    def _set_deferrable_gen(self, value):
+        yield from self._check_intrans_gen("deferrable")
+        self._deferrable = bool(value) if value is not None else None
+        self._begin_statement = b""
+
+    def _check_intrans_gen(self, attribute):
+        # Raise an exception if we are in a transaction
+        status = self.pgconn.transaction_status
+        if status == IDLE and self._pipeline:
+            yield from self._pipeline._sync_gen()
+            status = self.pgconn.transaction_status
+        if status != IDLE:
+            if self._num_transactions:
+                raise e.ProgrammingError(
+                    f"can't change {attribute!r} now: "
+                    "connection.transaction() context in progress"
+                )
+            raise e.ProgrammingError(
+                f"can't change {attribute!r} now: "
+                "connection in transaction status "
+                f"{pq.TransactionStatus(status).name}"
+            )
+        return
+        yield  # keep the generator protocol shape
+
+    @property
+    def info(self):
+        """A ConnectionInfo attribute to inspect connection properties."""
+        return ConnectionInfo(self.pgconn)
+
+    @property
+    def adapters(self):
+        if not self._adapters:
+            self._adapters = AdaptersMap(postgres.adapters)
+        return self._adapters
+
+    @property
+    def connection(self):
+        return self
+
+    def fileno(self):
+        """Return the file descriptor of the connection."""
+        return self.pgconn.socket
+
+    def cancel(self):
+        """Cancel the current operation on the connection."""
+        if self._should_cancel():
+            c = self.pgconn.get_cancel()
+            c.cancel()
+
+    def _should_cancel(self):
+        """Check whether the current command should actually be cancelled."""
+        if self.closed:
+            return False
+        if self._tpc and self._tpc[1]:
+            raise e.ProgrammingError(
+                "cancel() cannot be used with a prepared two-phase transaction"
+            )
+        return True
+
+    def _cancel_gen(self):
+        cancel_conn = self.pgconn.cancel_conn()
+        cancel_conn.start()
+        yield from generators.cancel(cancel_conn)
+
+    def add_notice_handler(self, callback):
+        self._notice_handlers.append(callback)
+
+    def remove_notice_handler(self, callback):
+        self._notice_handlers.remove(callback)
+
+    def add_notify_handler(self, callback):
+        self._notify_handlers.append(callback)
+
+    def remove_notify_handler(self, callback):
+        self._notify_handlers.remove(callback)
+
+    @property
+    def prepare_threshold(self):
+        return self._prepared.prepare_threshold
+
+    @prepare_threshold.setter
+    def prepare_threshold(self, value):
+        self._prepared.prepare_threshold = value
+
+    @property
+    def prepared_max(self):
+        rv = self._prepared.prepared_max
+        return rv if rv != sys.maxsize else None
+
+    @prepared_max.setter
+    def prepared_max(self, value):
+        if value is None:
+            value = sys.maxsize
+        self._prepared.prepared_max = value
+
+    # ---- Generators for high-level operations ----
+
+    @classmethod
+    def _connect_gen(cls, conninfo=""):
+        """Generator to connect to the database and create a new instance."""
+        pgconn = yield from generators.connect(conninfo)
+        conn = cls(pgconn)
+        return conn
+
+    def _exec_command(self, command, result_format=TEXT):
+        """Generator to send a command and receive the result from the backend."""
+        self._check_connection_ok()
+
+        if isinstance(command, str):
+            command = command.encode(self.pgconn._encoding)
+        elif isinstance(command, Composable):
+            command = command.as_bytes(self)
+
+        rfmt = int(result_format)
+
+        if self._pipeline:
+            cmd = partial(
+                self.pgconn.send_query_params,
+                command,
+                None,
+                result_format=rfmt,
+            )
+            self._pipeline.command_queue.append(cmd)
+            self._pipeline.result_queue.append(None)
+            return None
+
+        if rfmt == int(TEXT):
+            self.pgconn.send_query(command)
+        else:
+            self.pgconn.send_query_params(command, None, result_format=rfmt)
+
+        results = yield from generators.execute(self.pgconn)
+        if len(results) != 1:
+            raise e.InternalError(
+                f"received {len(results)} results from command {command.decode()!r}"
+            )
+
+        result = results[0]
+        if result.status != COMMAND_OK and result.status != TUPLES_OK:
+            if result.status == FATAL_ERROR:
+                raise e.error_from_result(result, encoding=self.pgconn._encoding)
+            raise e.InterfaceError(
+                f"unexpected result {pq.ExecStatus(result.status).name}"
+                f" from command {command.decode()!r}"
+            )
+        return result
+
+    def _deallocate(self, name):
+        """Deallocate one, or all, prepared statement in the session."""
+        if name is None or not _HAS_SEND_CLOSE:
+            stmt = b"DEALLOCATE " + name if name is not None else b"DEALLOCATE ALL"
+            yield from self._exec_command(stmt)
+            return
+
+        self._check_connection_ok()
+
+        if self._pipeline:
+            cmd = partial(self.pgconn.send_close_prepared, name)
+            self._pipeline.command_queue.append(cmd)
+            self._pipeline.result_queue.append(None)
+            return
+
+        self.pgconn.send_close_prepared(name)
+
+        results = yield from generators.execute(self.pgconn)
+        if not results:
+            raise e.InternalError("no result from deallocate command")
+
+        result = results[-1]
+        if result.status != COMMAND_OK:
+            if result.status == FATAL_ERROR:
+                raise e.error_from_result(result, encoding=self.pgconn._encoding)
+            raise e.InterfaceError(
+                f"unexpected result {pq.ExecStatus(result.status).name}"
+                " from sending closing prepared statement message"
+            )
+
+    def _check_connection_ok(self):
+        if self.pgconn.status == OK:
+            return
+        if self.pgconn.status == BAD:
+            raise e.OperationalError("the connection is closed")
+        raise e.InterfaceError(
+            "cannot execute operations: the connection is"
+            f" in status {self.pgconn.status}"
+        )
+
+    def _start_query(self):
+        """Generator to start a transaction if necessary."""
+        if self._autocommit:
+            return
+        if self.pgconn.transaction_status != IDLE:
+            return
+        yield from self._exec_command(self._get_tx_start_command())
+        if self._pipeline:
+            yield from self._pipeline._sync_gen()
+
+    def _get_tx_start_command(self):
+        if self._begin_statement:
+            return self._begin_statement
+
+        parts = [b"BEGIN"]
+
+        if self.isolation_level is not None:
+            val = IsolationLevel(self.isolation_level)
+            parts.append(b"ISOLATION LEVEL")
+            parts.append(val.name.replace("_", " ").encode())
+
+        if self.read_only is not None:
+            parts.append(b"READ ONLY" if self.read_only else b"READ WRITE")
+
+        if self.deferrable is not None:
+            parts.append(b"DEFERRABLE" if self.deferrable else b"NOT DEFERRABLE")
+
+        self._begin_statement = b" ".join(parts)
+        return self._begin_statement
+
+    def _commit_gen(self):
+        """Generator implementing Connection.commit()."""
+        if self._num_transactions:
+            raise e.ProgrammingError(
+                "Explicit commit() forbidden within a Transaction "
+                "context. (Transaction will be automatically committed "
+                "on successful exit from context.)"
+            )
+        if self._tpc:
+            raise e.ProgrammingError(
+                "commit() cannot be used during a two-phase transaction"
+            )
+        if self.pgconn.transaction_status == IDLE:
+            return
+        yield from self._exec_command(b"COMMIT")
+        if self._pipeline:
+            yield from self._pipeline._sync_gen()
+
+    def _rollback_gen(self):
+        """Generator implementing Connection.rollback()."""
+        if self._num_transactions:
+            raise e.ProgrammingError(
+                "Explicit rollback() forbidden within a Transaction "
+                "context. (Either raise Rollback() or allow "
+                "an exception to propagate out of the context.)"
+            )
+        if self._tpc:
+            raise e.ProgrammingError(
+                "rollback() cannot be used during a two-phase transaction"
+            )
+
+        # Get out of a "pipeline aborted" state
+        if self._pipeline:
+            yield from self._pipeline._sync_gen()
+
+        if self.pgconn.transaction_status == IDLE:
+            return
+
+        yield from self._exec_command(b"ROLLBACK")
+        self._prepared.clear()
+        yield from self._prepared.maintain_gen(self)
+        if self._pipeline:
+            yield from self._pipeline._sync_gen()
+
+    def xid(self, format_id, gtrid, bqual):
+        """Returns an Xid to pass to the tpc_*() methods of this connection."""
+        self._check_tpc()
+        return Xid.from_parts(format_id, gtrid, bqual)
+
+    def _tpc_begin_gen(self, xid):
+        self._check_tpc()
+        if not isinstance(xid, Xid):
+            xid = Xid.from_string(xid)
+        if self.pgconn.transaction_status != IDLE:
+            raise e.ProgrammingError(
+                "can't start two-phase transaction: connection in status"
+                f" {pq.TransactionStatus(self.pgconn.transaction_status).name}"
+            )
+        if self._autocommit:
+            raise e.ProgrammingError(
+                "can't use two-phase transactions in autocommit mode"
+            )
+        self._tpc = (xid, False)
+        yield from self._exec_command(self._get_tx_start_command())
+
+    def _tpc_prepare_gen(self):
+        if not self._tpc:
+            raise e.ProgrammingError(
+                "'tpc_prepare()' must be called inside a two-phase transaction"
+            )
+        if self._tpc[1]:
+            raise e.ProgrammingError(
+                "'tpc_prepare()' cannot be used during a prepared two-phase transaction"
+            )
+        xid = self._tpc[0]
+        self._tpc = (xid, True)
+        yield from self._exec_command(SQL("PREPARE TRANSACTION {}").format(str(xid)))
+        if self._pipeline:
+            yield from self._pipeline._sync_gen()
+
+    def _tpc_finish_gen(self, action, xid):
+        fname = f"tpc_{action.lower()}()"
+        if xid is None:
+            if not self._tpc:
+                raise e.ProgrammingError(
+                    f"{fname} without xid must be"
+                    " called inside a two-phase transaction"
+                )
+            xid = self._tpc[0]
+        else:
+            if self._tpc:
+                raise e.ProgrammingError(
+                    f"{fname} with xid must be called"
+                    " outside a two-phase transaction"
+                )
+            if not isinstance(xid, Xid):
+                xid = Xid.from_string(xid)
+
+        if self._tpc and not self._tpc[1]:
+            meth = getattr(self, f"_{action.lower()}_gen")
+            self._tpc = None
+            yield from meth()
+        else:
+            yield from self._exec_command(
+                SQL("{} PREPARED {}").format(SQL(action), str(xid))
+            )
+            self._tpc = None
+
+    def _check_tpc(self):
+        """Raise NotSupportedError if TPC is not supported."""
+        pass

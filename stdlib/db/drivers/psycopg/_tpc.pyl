@@ -1,0 +1,97 @@
+# _tpc — 两阶段提交事务标识 Xid（上游 _tpc.py）
+import re
+from base64 import b64decode, b64encode
+
+_re_xid = re.compile(r"^(\d+)_([^_]*)_([^_]*)$")
+
+
+class Xid:
+    """A two-phase commit transaction identifier (unpackable as 3-tuple)."""
+
+    def __init__(self, format_id, gtrid, bqual, prepared=None, owner=None, database=None):
+        self.format_id = format_id
+        self.gtrid = gtrid
+        self.bqual = bqual
+        self.prepared = prepared
+        self.owner = owner
+        self.database = database
+
+    def __repr__(self):
+        return (
+            f"Xid(format_id={self.format_id!r}, gtrid={self.gtrid!r}, bqual={self.bqual!r}, "
+            f"prepared={self.prepared!r}, owner={self.owner!r}, database={self.database!r})"
+        )
+
+    def __eq__(self, other):
+        if type(self) is not type(other):
+            return NotImplemented
+        return (self.format_id, self.gtrid, self.bqual, self.prepared, self.owner,
+                self.database) == (other.format_id, other.gtrid, other.bqual, other.prepared,
+                                   other.owner, other.database)
+
+    def __ne__(self, other):
+        r = self.__eq__(other)
+        if r is NotImplemented:
+            return r
+        return not r
+
+    def __hash__(self):
+        return hash((self.format_id, self.gtrid, self.bqual))
+
+    @classmethod
+    def from_string(cls, s):
+        """Try to parse an XA triple from the string; return an unparsed Xid on failure."""
+        try:
+            return cls._parse_string(s)
+        except Exception:
+            return Xid(None, s, None)
+
+    def __str__(self):
+        return self._as_tid()
+
+    def __len__(self):
+        return 3
+
+    def __getitem__(self, index):
+        return (self.format_id, self.gtrid, self.bqual)[index]
+
+    @classmethod
+    def _parse_string(cls, s):
+        m = _re_xid.match(s)
+        if not m:
+            raise ValueError("bad Xid format")
+        format_id = int(m.group(1))
+        gtrid = b64decode(m.group(2)).decode()
+        bqual = b64decode(m.group(3)).decode()
+        return cls.from_parts(format_id, gtrid, bqual)
+
+    @classmethod
+    def from_parts(cls, format_id, gtrid, bqual):
+        if format_id is not None:
+            if bqual is None:
+                raise TypeError("if format_id is specified, bqual must be too")
+            if not 0 <= format_id < 0x80000000:
+                raise ValueError("format_id must be a non-negative 32-bit integer")
+            if len(bqual) > 64:
+                raise ValueError("bqual must be not longer than 64 chars")
+            if len(gtrid) > 64:
+                raise ValueError("gtrid must be not longer than 64 chars")
+        elif bqual is None:
+            raise TypeError("if format_id is None, bqual must be None too")
+        return Xid(format_id, gtrid, bqual)
+
+    def _as_tid(self):
+        if self.format_id is None or self.bqual is None:
+            return self.gtrid
+        egtrid = b64encode(self.gtrid.encode()).decode()
+        ebqual = b64encode(self.bqual.encode()).decode()
+        return f"{self.format_id}_{egtrid}_{ebqual}"
+
+    @classmethod
+    def _get_recover_query(cls):
+        return "SELECT gid, prepared, owner, database FROM pg_prepared_xacts"
+
+    @classmethod
+    def _from_record(cls, gid, prepared, owner, database):
+        xid = Xid.from_string(gid)
+        return Xid(xid.format_id, xid.gtrid, xid.bqual, prepared, owner, database)

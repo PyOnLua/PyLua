@@ -1,0 +1,3 @@
+# _cmodule — 上游在有 C 加速版时从这里取 _psycopg；本仓 pq 实现即原生 _psycopg.pil + 脚本包装
+_psycopg = None
+__version__ = None

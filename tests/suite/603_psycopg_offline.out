@@ -1,0 +1,53 @@
+module 3.3.9 2.0 2 pyformat
+identity True True True True True True True True True True
+dotted True True
+export 41 True [] []
+pq-enums 0 1 1 2 9 12 0 2 4 0 1 2 1 67 83 3
+pq-enum-names BAD BINARY ABORTED TUPLES_OK INERROR NO_RESPONSE
+pq-namedtuple ('relname', 'be_pid', 'extra') ('keyword', 'envvar', 'compiled', 'val', 'label', 'dispchar', 'dispsize') ('name', 'tableid', 'columnid', 'format', 'typid', 'typlen', 'atttypmod')
+pq-misc something kaputt plain 坏了 no error details available boom
+pq-pure pil 14.2 9.6.10 19.0 None []
+core-enums [('AUTO', 's'), ('TEXT', 't'), ('BINARY', 'b')] [1, 2, 3, 4] [1, 2, 3] [0, 1, 2, 3] TEXT BINARY 0 1
+err-hierarchy UniqueViolation UniqueViolation True IntegrityError DatabaseError True True True True True True
+err-lookup-bad KeyError KeyError
+err-diag 23505 23505 ERROR dup key None None None
+err-cls 23505 True True dup
+finished-pg 1 4 0 b'' utf-8 0 0 0 True the connection is closed OperationalError OperationalError
+finish-pgconn True 0 b'd' b'u' b'h' b'5432' 42 160000 3 30000 [] 0
+sql select "t" from 1 select "x" "a b" "a""b" 'a''b'  E'a''b'::bytea NULL DEFAULT ab "x""x""x" "a","b" b'1' %(name)s 1 'x''y' SQL('x') True True
+sql-err ['ValueError: no format specification supported by SQL', 'ValueError: no format conversion supported by SQL', 'ValueError: cannot switch from manual field numbering to automatic', 'ValueError: cannot switch from automatic field numbering to manual', '1,2']
+rows (1, 'x') {'a': 1, 'b': 'x', 'c': 3} Row(a=1, b='x', c=3) (1, 'x', 3) [('a', 1), ('b', 'x'), ('c', 3)] 6 1
+rows-noresult True True InterfaceError: the cursor doesn't have a result
+column 7 ('a', 23, None, None, None, None, None) a 23 int4 None <Column 'c', type: numeric (oid: 1700)> [23, None, None] True 0 5 None IndexError
+tx-dump-text [b'1', b'hi', b'1.5', b't', None, b'ab', b'12.34', b'2020-01-02', b'2020-01-02 03:04:05', b'01:02:03.000004', b'01:02:03.000004+01:00', b'1 day 0:00:02.000003', b'{"a": 1}', b'[1, 2]', b'12345678123456781234567812345678', b'{1,2,NULL}']
+tx-types-text (21, 0, 701, 16, 0, 17, 1700, 1082, 1114, 1083, 1266, 1186, 3802, 3802, 2950, 1005) [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+tx-load-text [1, 'hi', 1.5, True, None, b'ab', Decimal('12.34'), datetime.date(2020, 1, 2), datetime.datetime(2020, 1, 2, 3, 4, 5), datetime.time(1, 2, 3, 4), datetime.time(1, 2, 3, 4, tzinfo=datetime.timezone(datetime.timedelta(seconds=3600))), None, {'a': 1}, [1, 2], UUID('12345678-1234-5678-1234-567812345678'), [1, 2, None]]
+tx-interval-text NotImplementedError
+tx-bin-oids [21, 23, 20, 1700, 21, 701, 16, 17, 1700, 1700, 1700, 1700, 1082, 1114, 1184, 1083, 1266, 1186, 3802, 2950, 25, 1005, 1005]
+tx-bin-out [('int', '1'), ('int', '40000'), ('int', '1099511627776'), ('Decimal', "Decimal('1180591620717411303424')"), ('int', '-1'), ('float', '1.5'), ('bool', 'True'), ('bytes', "b'ab'"), ('Decimal', "Decimal('12.34')"), ('Decimal', "Decimal('NaN')"), ('Decimal', "Decimal('Infinity')"), ('Decimal', "Decimal('-Infinity')"), ('date', 'datetime.date(2020, 1, 2)'), ('datetime', 'datetime.datetime(2020, 1, 2, 3, 4, 5)'), ('datetime', 'datetime.datetime(2020, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)'), ('time', 'datetime.time(1, 2, 3, 4)'), ('time', 'datetime.time(1, 2, 3, 4, tzinfo=datetime.timezone(datetime.timedelta(seconds=3600)))'), ('timedelta', 'datetime.timedelta(days=1, seconds=2, microseconds=3)'), ('dict', "{'a': 1}"), ('UUID', "UUID('12345678-1234-5678-1234-567812345678')"), ('str', "'hi'"), ('list', '[1, 2, None]'), ('list', '[[1, 2], [3, None]]')]
+tx-load-row ((7, 'xy'), [(7, 'xy'), (8, None)], (9, 'zz'))
+wrap-dump [b'5', b'100000', b'1099511627776', b'1180591620717411303424', b'7', b'1.5', b'1.5'] (21, 23, 20, 1700, 26, 700, 701)
+as-literal [b'1', b"'a''b'", b'true', b'1.5', b"'2020-01-02 03:04:05'::timestamp", b'NULL', b"'{1,2}'::int2[]", b" E'ab'::bytea"]
+json-set ([b'{"x": 1}'], {'y': '{"a": 1}'}, [b'{}'])
+query-pos b'select $1, $2' [b'\x00\x01', b'x'] (21, 0) [1, 0]
+query-named b'select $1, $2, $1' [b'\x00\x01', b'a'] (21, 0) [1, 0]
+query-reuse b'select $1, $2' [b'\x00\x01', b'\x00\x02']
+query-err ['ProgrammingError: the query has 1 placeholders but 2 parameters were passed', 'TypeError: named placeholders require a mapping of parameters', 'TypeError: positional placeholders (%s) require a sequence of parameters', 'TypeError: named placeholders require a mapping of parameters', 'ProgrammingError: query parameter missing: y', 'TypeError: query parameters should be a sequence or a mapping, got str', 'TypeError: query parameters should be a sequence or a mapping, got bytes']
+query2pg (b'select $1, $2', ['AUTO', 'AUTO'], None, [(b'select ', 0, 'AUTO'), (b', ', 1, 'AUTO'), (b'', 0, 'AUTO')])
+query2pg-named (b'select $1, $2, $1', ['AUTO', 'AUTO'], ['x', 'y'], [(b'select ', 'x', 'AUTO'), (b', ', 'y', 'AUTO'), (b', ', 'x', 'AUTO'), (b'', 0, 'AUTO')])
+query2pg-fmt (b'select $1, $2, $3', ['TEXT', 'BINARY', 'AUTO'], None, [(b'select ', 0, 'TEXT'), (b', ', 1, 'BINARY'), (b', ', 2, 'AUTO'), (b'', 0, 'AUTO')])
+xid Xid(format_id=42, gtrid='gtrid', bqual='bqual', prepared=None, owner=None, database=None) 42_Z3RyaWQ=_YnF1YWw= 3 42 gtrid bqual True True bad Xid(format_id=1, gtrid='g', bqual='b', prepared=None, owner=None, database=None)
+typemod (10, 2) 10 2 None 10 None 8 3 None None
+enc utf-8 iso8859-1 iso8859-1 b'UTF8' b'LATIN1' b'LATIN1' b'WIN1252' cp1252 f2x f_a a_b NotSupportedError
+conninfo '' 'a b' a\'b a\\b 5 130 2 2 ProgrammingError: bad value for connect_timeout: 'abc'
+prepare NO b'' True NO None YES b'_pg3_0' NO 0 0 [None] False
+conn-iface [] [] False False False None None None 5 100 3 AdaptersMap True False
+cur-iface True None -1 None 1 None None False True True None True None
+conn-info PostgreSQL localhost  5432 d u p  UTF8 160000 42 OK IDLE OFF utf-8 
+transaction True [('NOT_STARTED', 'not_started'), ('ACTIVE', 'active'), ('COMMITTED', 'committed'), ('FAILED', 'failed'), ('ROLLED_BACK_EXPLICITLY', 'rolled_back_explicitly'), ('ROLLED_BACK_WITH_ERROR', 'rolled_back_with_error')] True True True ('channel', 'payload', 'pid')
+dbapi-types Binary(b'ab') Binary(b'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx ... (53 byteschars)) True True True True True True psycopg.NUMBER
+dbapi-typevals (1114, 1184, 1082, 1083, 1266, 1186) (21, 23, 20, 700, 701, 1700) (25, 1043, 1042) (17,) (26,)
+dbapi-ctors 2024-02-29 01:02:03 2024-01-02 03:04:05 1970-01-01 00:00:00 1970-01-01 00:00:00+00:00 1970-01-02
+caps True True True True
+stubs False NotSupportedError NotSupportedError NotSupportedError
+done

@@ -1,0 +1,5 @@
+# psycopg.types — 类型适配包入口（上游 types/__init__.py）
+from .. import _typeinfo
+
+TypeInfo = _typeinfo.TypeInfo
+TypesRegistry = _typeinfo.TypesRegistry

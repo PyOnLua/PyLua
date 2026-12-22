@@ -1,0 +1,174 @@
+# psycopg.pq — 本仓实现：原生 _psycopg.pil（libpq 句柄 + 原语）上的脚本包装
+# ----------------------------------------------------------------------------
+# 上游按 c / binary / python 三种实现选择；本仓只有一个实现，标识为 "pil"。
+# 与上游 pq 面一致：文本一律 bytes；枚举见 pq._enums；结构化数据用 pq.misc 的命名元组。
+import _psycopg
+
+from . import abc
+from ._enums import (
+    ConnStatus, DiagnosticField, ExecStatus, Format, Ping,
+    PipelineStatus, PollingStatus, Trace, TransactionStatus,
+)
+from .misc import (
+    ConninfoOption, PGnotify, PGresAttDesc, error_message, version_pretty,
+    connection_summary, _clean_error_message,
+)
+
+__impl__ = "pil"
+__build_version__ = _psycopg.libversion()
+version = _psycopg.libversion
+
+PGconn = _psycopg.PGconn
+PGresult = _psycopg.PGresult
+PGcancel = _psycopg.PGcancel
+PGcancelConn = _psycopg.PGcancelConn
+
+
+def _check_bytes(conninfo):
+    if not isinstance(conninfo, bytes):
+        raise TypeError(f"bytes expected, got {type(conninfo)} instead")
+
+
+# ---- PGconn：脚本层补上的方法（原生没有的，或需要包成上游返回类型的） ----
+def _conn_connect(cls, conninfo):
+    _check_bytes(conninfo)
+    return _psycopg.connect(conninfo)
+
+
+def _conn_connect_start(cls, conninfo):
+    _check_bytes(conninfo)
+    return _psycopg.connect_start(conninfo)
+
+
+def _conn_ping(cls, conninfo):
+    _check_bytes(conninfo)
+    return _psycopg.ping(conninfo)
+
+
+def _conn_notifies(self):
+    ev = self.take_notify()
+    if ev is None:
+        return None
+    return PGnotify(ev[0], ev[1], ev[2])
+
+
+def _conn_get_copy_data(self, async_):
+    n, data = self.get_copy_data_raw(async_)
+    return n, memoryview(data)
+
+
+def _conn_get_error_message(self, encoding=""):
+    return _clean_error_message(self.error_message, encoding or self._encoding)
+
+
+def _conn_info(self):
+    # 上游 pq.PGconn.info 是属性（list[ConninfoOption]）；原生实现叫 info_raw()
+    return self.info_raw()
+
+
+def _conn_encoding(self):
+    if self.status == ConnStatus.OK:
+        pgenc = self.parameter_status(b"client_encoding") or b"UTF8"
+        from .._encodings import pg2pyenc
+        return pg2pyenc(pgenc)
+    return "utf-8"
+
+
+PGconn.connect = classmethod(_conn_connect)
+PGconn.connect_start = classmethod(_conn_connect_start)
+PGconn.ping = classmethod(_conn_ping)
+PGconn.notifies = _conn_notifies
+PGconn.get_copy_data = _conn_get_copy_data
+PGconn.get_error_message = _conn_get_error_message
+PGconn.info = property(_conn_info)
+PGconn._encoding = property(_conn_encoding)
+
+
+# ---- PGresult / PGcancelConn：错误文案解码 ----
+def _res_get_error_message(self, encoding="utf-8"):
+    return _clean_error_message(self.error_message, encoding)
+
+
+def _cc_get_error_message(self, encoding="utf-8"):
+    return _clean_error_message(self.error_message, encoding)
+
+
+PGresult.get_error_message = _res_get_error_message
+PGcancelConn.get_error_message = _cc_get_error_message
+
+
+# ---- Conninfo / Escaping ----
+class Conninfo:
+    """Utility object to manipulate connection strings."""
+
+    @classmethod
+    def get_defaults(cls):
+        return cls._options_from_array(_psycopg.conninfo_get_defaults())
+
+    @classmethod
+    def parse(cls, conninfo):
+        _check_bytes(conninfo)
+        return cls._options_from_array(_psycopg.conninfo_parse(conninfo))
+
+    @classmethod
+    def _options_from_array(cls, opts):
+        return [ConninfoOption(*o) for o in opts]
+
+
+class Escaping:
+    """Utility object to escape strings for SQL interpolation."""
+
+    def __init__(self, conn=None):
+        self.conn = conn
+
+    def _need_conn(self, what):
+        if not self.conn:
+            from .. import errors
+            raise errors.OperationalError(f"{what} failed: no connection provided")
+        return self.conn
+
+    def escape_literal(self, data):
+        return self._need_conn("escape_literal").escape_literal(data)
+
+    def escape_identifier(self, data):
+        return self._need_conn("escape_identifier").escape_identifier(data)
+
+    def escape_string(self, data):
+        if self.conn:
+            return self.conn.escape_string(data)
+        return _psycopg.escape_string(data)
+
+    def escape_bytea(self, data):
+        if self.conn:
+            return self.conn.escape_bytea(data)
+        return _psycopg.escape_bytea(data)
+
+    def unescape_bytea(self, data):
+        if self.conn:
+            return self.conn.unescape_bytea(data)
+        return _psycopg.unescape_bytea(data)
+
+
+__all__ = (
+    "ConnStatus",
+    "PipelineStatus",
+    "PollingStatus",
+    "TransactionStatus",
+    "ExecStatus",
+    "Ping",
+    "DiagnosticField",
+    "Format",
+    "Trace",
+    "PGconn",
+    "PGresult",
+    "PGcancel",
+    "PGcancelConn",
+    "PGnotify",
+    "Conninfo",
+    "Escaping",
+    "PGresAttDesc",
+    "error_message",
+    "ConninfoOption",
+    "version",
+    "version_pretty",
+)
