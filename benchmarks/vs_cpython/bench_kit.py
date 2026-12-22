@@ -61,9 +61,12 @@ def bind2(make, a, b):
 
 # 串材料构造器：原供 u32str 组用例（bench_cases_u32str）。PyOnLua 的 u32str 类型已于 2026-12-22 删除，
 # CPython 本就没有这个类型——两边都没有时为 None，u32str.* 用例不再注册（utf8.* / sidestr.* 照常）。
-import builtins
-
-u32str = getattr(builtins, 'u32str', None)
+# PyOnLua 未提供 builtins 模块（import builtins 会 ImportError），按缺失处理即可。
+try:
+    import builtins
+    u32str = getattr(builtins, 'u32str', None)
+except ImportError:
+    u32str = None
 
 
 # ---------------- 确定性数据（两侧输入逐位一致，不依赖 random / hash） ----------------
