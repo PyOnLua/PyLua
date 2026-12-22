@@ -897,7 +897,7 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
                 coff = (uint32_t)(vm.co->ci->saved_pc - cp->code) - 1;
             r = mon_native_call(vm, (Native *)o, func_idx + 1, (int)nargs, kw, f, cp, coff);
         } else {
-            r = pyl_native_invoke(vm, (Native *)o, func_idx + 1, (int)nargs, kw);
+            r = pyl_native_fast_invoke(vm, (Native *)o, func_idx + 1, (int)nargs, kw);
         }
         co->vs.slots[func_idx] = r;
         co->roots_n = roots0;

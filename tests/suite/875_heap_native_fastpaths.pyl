@@ -1,0 +1,99 @@
+# 875_heap_native_fastpaths — P2：Heap 小对象内联分配 / list_push 内联快路径 / 原生调用快通道
+# 覆盖：跨 8KB 阈值的大小对象分配与 GC 搬迁后内容、split 每段小对象、list 扩容 inline→slow、
+# 原生方法直调/绑定原生方法/类方法/关键字实参，结果正确且 GC 后存活。
+import gc
+
+nchk = 0
+
+
+def eq(got, want, tag):
+    global nchk
+    assert got == want, (tag, got, want)
+    nchk += 1
+
+
+# ---- 1) 小对象内联分配（bytes 阈值两侧：<8KB / 恰好 8KB / >8KB）+ 跨 GC ----
+for size in (0, 1, 7, 8, 31, 100, 1000, 4095, 4096, 8170, 8176, 8180, 8192, 8193, 9000, 20000):
+    d = bytes((i * 37 + 11) & 255 for i in range(size))
+    eq(len(d), size, ('alloc-len', size))
+    eq(d[:5], bytes((i * 37 + 11) & 255 for i in range(min(size, 5))), ('alloc-head', size))
+    if size:
+        eq(d[-1], ((size - 1) * 37 + 11) & 255, ('alloc-tail', size))
+    eq(bytes(bytearray(d)), d, ('alloc-ba-rt', size))
+    gc.collect()
+    eq(len(d), size, ('alloc-gc-len', size))
+    if size:
+        eq(d[0], 11, ('alloc-gc-head', size))
+
+# ---- 2) split 每段小对象：inline pyl_new_bytes + 内联 list_push，跨 GC 一致 ----
+for words in (1, 10, 1000, 5000):
+    parts = [('w%04d' % (i % 10000)).encode('utf-8') for i in range(words)]
+    blob = b','.join(parts)
+    got = blob.split(b',')
+    eq(len(got), words, ('split-count', words))
+    eq(got == parts, True, ('split-eq', words))
+    gc.collect()
+    eq(b','.join(got), blob, ('split-rt', words))
+    eq(got[0] if words else b'', parts[0] if words else b'', ('split-head', words))
+    eq(got[-1] if words else b'', parts[-1] if words else b'', ('split-tail', words))
+
+# ---- 3) list_push 内联快路径 → 扩容慢路径：多轮 append 与 GC 搬迁 ----
+for extra in (0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 31, 32, 64, 300):
+    l = list(range(extra))
+    for i in range(200):
+        l.append(extra + i)
+    eq(len(l), extra + 200, ('list-len', extra))
+    eq(l[:min(extra + 200, 5)], list(range(min(extra + 200, 5))), ('list-head', extra))
+    eq(l[-3:], list(range(extra + 197, extra + 200)), ('list-tail', extra))
+    gc.collect()
+    eq(l == list(range(extra + 200)), True, ('list-gc', extra))
+# 小内联容量（4 元素以内）与溢出后混合
+ll = []
+for i in range(500):
+    ll.append(b'x' * (i % 17))
+    if i % 50 == 0:
+        gc.collect()
+eq(len(ll), 500, 'list-mixed-len')
+eq(len(b''.join(ll)), sum(i % 17 for i in range(500)), 'list-mixed-sum')
+
+# ---- 4) 原生调用快通道：方法直调 / 绑定原生 / 类方法 / 关键字 ----
+eq(b'abc'.hex(), '616263', 'native-hex')
+hf = b'abc'.hex
+for _ in range(50):
+    eq(hf(), '616263', 'native-bound-hex')
+eq(bytes.fromhex('616263'), b'abc', 'native-fromhex')
+ba = bytearray()
+ap = ba.append
+for i in range(1000):
+    ap(i & 255)
+eq(len(ba), 1000, 'native-bound-append-len')
+eq(bytes(ba[:8]), bytes(range(8)), 'native-bound-append-head')
+eq(bytes(ba[-3:]), bytes([997 & 255, 998 & 255, 999 & 255]), 'native-bound-append-tail')
+gc.collect()
+eq(len(ba), 1000, 'native-bound-append-gc')
+ext = ba.extend
+ext(b'xyz')
+eq(bytes(ba[-3:]), b'xyz', 'native-bound-extend')
+eq((123456).to_bytes(4, 'little'), b'@\xe2\x01\x00', 'native-to-bytes')
+eq((123456).to_bytes(length=4, byteorder='little', signed=True), b'@\xe2\x01\x00', 'native-to-bytes-kw')
+eq(int.from_bytes(b'@\xe2\x01\x00', 'little'), 123456, 'native-from-bytes')
+eq(int.from_bytes(b'\xff\xff\xff\xff', 'big', signed=True), -1, 'native-from-bytes-signed')
+rep = b'ab'.replace
+eq(rep(b'a', b'XY'), b'XYb', 'native-bound-replace')
+eq(b'  a b '.split(b' '), [b'', b'', b'a', b'b', b''], 'native-split')
+
+# ---- 5) 原生调用 + GC 重入：方法内分配/收集后返回值仍正确 ----
+for i in range(200):
+    a = b'x' * (i % 50 + 1)
+    eq(len(a.hex()), len(a) * 2, ('native-gc-hex', i))
+    eq(len(a.split(b'x')), len(a) + 1, ('native-gc-split', i))
+    if i % 20 == 0:
+        gc.collect()
+# 关键字/native 默认路径与快路径交叉
+eq(b'a-b-c'.replace(b'-', b'+', 1), b'a+b-c', 'native-pos-count')
+eq(b'xyz'.find(b'y'), 1, 'native-find')
+eq(b'xyz'.rfind(b'y'), 1, 'native-rfind')
+eq(b'xyz'.startswith(b'xy'), True, 'native-startswith')
+eq(b'xyz'.endswith(b'yz'), True, 'native-endswith')
+
+print('875 heap native fastpaths ok', nchk)

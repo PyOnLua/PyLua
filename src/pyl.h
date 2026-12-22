@@ -1790,7 +1790,20 @@ void vm_destroy(VM *vm);
 // NotImplemented 判定：dunder 返回值是否为 NotImplemented 单例（prelude 未跑恒假）
 inline bool v_is_notimpl(VM &vm, Value v) { return v_is_ptr(vm.not_impl) && v == vm.not_impl; }
 void vm_bootstrap(VM &vm);                           // 方法表 + 标准库 + prelude（runtime.cpp）
-void *gc_alloc(VM &vm, TypeTag tt, size_t size);     // 未根分配：产物必须写入栈槽/RootScope
+void *gc_alloc_slow(VM &vm, TypeTag tt, size_t size); // 冷路径：memoryview 登记
+[[noreturn]] void gc_alloc_oom_slow(VM &vm, size_t size); // 冷路径：分配失败置 OOM 并抛 MemoryError
+// 未根分配：产物必须写入栈槽/RootScope。常见路径内联展开 Heap::try_allocate（其内再内联 Immix 快路径）。
+inline void *gc_alloc(VM &vm, TypeTag tt, size_t size) {
+    if (!vm.gc.heap)
+        return nullptr;
+    if (PYL_MM_LIKELY(tt != T_MEMVIEW)) {
+        GCObject *o = vm.gc.heap->try_allocate((mm::TypeTag)tt, size);
+        if (PYL_MM_LIKELY(o != nullptr))
+            return o;
+        gc_alloc_oom_slow(vm, size);
+    }
+    return gc_alloc_slow(vm, tt, size);
+}
 void *gc_alloc_tmp(VM &vm, TypeTag tt, size_t size); // 同 gc_alloc；_tmp 仅表达“立即写回”意图
 void *gc_alloc_old(VM &vm, TypeTag tt, size_t size); // 非移动老年代出生（长期裸指针缓存对象）
 // Heap 生命周期（vm_create/vm_destroy 调用）。
@@ -2137,7 +2150,16 @@ List *pyl_new_list(VM &vm);
 // 否则默认对象 + 外置块。同样返回未根对象。
 List *pyl_new_list_n(VM &vm, uint32_t n);
 List *pyl_new_list_tmp(VM &vm);
-void list_push(VM &vm, List *l, Value v);
+void list_push_slow(VM &vm, List *l, Value v);
+// 热路径：容量未满时直接写入并走内联屏障；扩容/溢出/报错回落冷路径。
+inline void list_push(VM &vm, List *l, Value v) {
+    if (PYL_MM_LIKELY(l->size < l->cap)) {
+        l->items[l->size++] = v;
+        gc_barrier_chunk(vm, (GCObject *)l, (l->size - 1u) >> 6, v);
+        return;
+    }
+    list_push_slow(vm, l, v);
+}
 void list_reserve(VM &vm, List *l, uint32_t need); // 一次性预留容量（已知元素数的批量填充）
 void list_extend_bulk(VM &vm, List *l, Value src); // 原位批量追加（src=T_LIST|T_TUPLE，带写屏障）
 Tuple *pyl_new_tuple(VM &vm, const Value *items, uint32_t n);
@@ -2196,7 +2218,15 @@ bool pyl_uni_id_start(uint32_t cp);    // XID_Start（非 ASCII；str.isidentifi
 bool pyl_uni_id_continue(uint32_t cp); // XID_Continue（非 ASCII；后续字符）
 
 // ---------------- bytes / bytearray ----
-Bytes *pyl_new_bytes(VM &vm, const void *p, uint32_t n);
+// 高频构造点内联：调用方直接展开 gc_alloc（其内再内联 Heap 小对象快路径）
+inline Bytes *pyl_new_bytes(VM &vm, const void *p, uint32_t n) {
+    Bytes *b = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + n);
+    b->hash = 0;
+    b->len = n;
+    if (n)
+        memcpy(b->data, p, n);
+    return b;
+}
 Bytes *pyl_bytes_concat(VM &vm, const void *a, uint32_t an, const void *b, uint32_t bn);
 // ---------------- 多编码转换 ----
 // errors: "strict"(默认)/"ignore"/"replace"

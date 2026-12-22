@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "allocator.h"
 #include "mm_config.h"
@@ -123,6 +124,33 @@ class ImmixSpace {
 
     // 小型可搬对象分配。size 含 16 B 对象头；不触发 GC。
     [[nodiscard]] GCObject *allocate(TypeTag tt, size_t size);
+
+    // 分配热路径内联快路径：当前 Hole 直接 bump（语义同 allocate() 的 allocate_in 快路径，含分配清零）。
+    // size 须已按 kObjectAlign 对齐且 >= sizeof(GCObject)；当前块无空间时返回 nullptr，由调用方走慢路径。
+    [[nodiscard]] inline GCObject *allocate_fast(TypeTag tt, size_t size) noexcept {
+        ImmixBlock *b = current_;
+        if (!PYL_MM_LIKELY(b != nullptr))
+            return nullptr;
+        const uint32_t off = b->cursor;
+        const size_t end = static_cast<size_t>(off) + size;
+        if (PYL_MM_UNLIKELY(end > b->limit) || PYL_MM_UNLIKELY(size > kMaxSmallObjectBytes))
+            return nullptr;
+        auto *obj = reinterpret_cast<GCObject *>(reinterpret_cast<uint8_t *>(b) + off);
+        b->cursor = static_cast<uint32_t>(end);
+        const uint32_t idx = off / static_cast<uint32_t>(kObjectAlign);
+        b->alloc_bits[idx >> 6] |= (1ull << (idx & 63u));
+        std::memset(obj, 0, size);
+        obj->size = static_cast<uint32_t>(size);
+        obj->tt = tt;
+        obj->marked = kAgeNew;
+        ++object_count_;
+        const uint32_t first_line = off / static_cast<uint32_t>(kLineBytes);
+        const uint32_t last_line = (off + static_cast<uint32_t>(size) - 1u) / static_cast<uint32_t>(kLineBytes);
+        for (uint32_t l = first_line; l <= last_line; ++l)
+            b->line_mark[l] = kLineLive;
+        used_bytes_ += size;
+        return obj;
+    }
 
     // GC 搬迁目标分配（只从 free Block bump，不复用 collect 集合）。
     [[nodiscard]] GCObject *allocate_evac(TypeTag tt, size_t size, bool zero = true);

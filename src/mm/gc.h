@@ -177,7 +177,29 @@ class Heap {
     [[nodiscard]] GCObject *allocate(TypeTag tt, size_t size);
     [[nodiscard]] GCObject *allocate_old(TypeTag tt, size_t size);
     // 不抛版本：失败返回 nullptr（引擎 gc_alloc 的 null-返回 OOM 契约）。
-    [[nodiscard]] GCObject *try_allocate(TypeTag tt, size_t size) noexcept;
+    // 常见小对象热路径在头文件内联（跳过跨 TU 调用与重复检查）；慢路径回落 allocate_impl。
+    [[nodiscard]] inline GCObject *try_allocate(TypeTag tt, size_t size) noexcept {
+        if (PYL_MM_LIKELY(size >= sizeof(GCObject) && size <= cfg_.large_object_threshold &&
+                         size <= kMaxSmallObjectBytes && !cfg_.disable_young)) {
+            const TypeDescriptor &td = types_[tt < kTypeCount ? tt : 0];
+            if (PYL_MM_LIKELY((td.flags & (kTypeNonMoving | kTypeLargeOnly)) == 0)) {
+                const size_t as = (size + (kObjectAlign - 1u)) & ~(kObjectAlign - 1u);
+                if (PYL_MM_LIKELY(as <= cfg_.large_object_threshold && as <= kMaxSmallObjectBytes)) {
+                    GCObject *o = young_.allocate_fast(tt, as);
+                    if (PYL_MM_LIKELY(o != nullptr)) {
+                        uint16_t flags = static_cast<uint16_t>(current_white_ | OBJ_AGE_NEW);
+                        if (td.flags & kTypeFinalizable)
+                            flags |= OBJ_FINALIZABLE;
+                        o->marked = flags;
+                        step_debt_ += as; // 增量 major 的分配债
+                        alloc_bytes_total_ += o->size;
+                        return o;
+                    }
+                }
+            }
+        }
+        return allocate_impl(tt, size);
+    }
     [[nodiscard]] GCObject *try_allocate_old(TypeTag tt, size_t size) noexcept;
 
     // ---- 原始块（引擎 payload；非 GC 对象）----

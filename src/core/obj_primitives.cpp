@@ -472,15 +472,6 @@ void pyl_str_pos_check(VM &vm) {
 }
 
 // ---------------- bytes / bytearray ----
-Bytes *pyl_new_bytes(VM &vm, const void *p, uint32_t n) {
-    Bytes *b = (Bytes *)gc_alloc(vm, T_BYTES, sizeof(Bytes) + n);
-    b->hash = 0;
-    b->len = n;
-    if (n)
-        memcpy(b->data, p, n);
-    return b;
-}
-
 Bytes *pyl_bytes_concat(VM &vm, const void *a, uint32_t an, const void *b, uint32_t bn) {
     uint64_t n64 = (uint64_t)an + bn;
     if (n64 > 0x3FFFFFFFull)

@@ -142,7 +142,7 @@ void inst_slots_reserve(VM &vm, Instance *in, uint32_t need) {
     inst_set_cap(in, ncap);
     gc_payload_add(vm, (size_t)(was_inline ? ncap : (ncap - cap)) * sizeof(Value));
 }
-void list_push(VM &vm, List *l, Value v) {
+void list_push_slow(VM &vm, List *l, Value v) {
     if (l->size == l->cap) {
         if (l->cap >= 0x40000000u)
             pyl_error(vm, EXC_OVERFLOW, "list capacity overflow");

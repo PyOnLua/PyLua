@@ -42,6 +42,18 @@ inline bool vm_is_special_inst_attr(const Str* n) {
 
 inline void gc_safepoint_blocked(VM& vm) { gc_safepoint(vm); }
 
+// 热路径内联：C 事件监控活跃判定（原跨 TU 调用 mon_c_events_active）
+inline bool mon_c_events_active_fast(VM& vm) {
+    return vm.mon && vm.mon->active && vm.mon->profile_c_active;
+}
+// 热路径内联：sync native 直调 n->fn（省去跨 TU 的 pyl_native_invoke 包装调用）；
+// blocking 模式或 GreenThread 模式（需先 tick 安全点）仍走原 pyl_native_invoke。
+inline Value pyl_native_fast_invoke(VM& vm, Native* n, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (__builtin_expect(n->mode != NATIVE_BLOCKING && !(vm.co && vm.co->green_mode), 1))
+        return n->fn(vm, args_base, nargs, kw);
+    return pyl_native_invoke(vm, n, args_base, nargs, kw);
+}
+
 inline void vm_clear_err_pending(VM& vm) {
   vm.err_pending = 0;
   if (vm.gc.heap) vm.gc.heap->errors().clear();

@@ -421,8 +421,6 @@ GCObject *Heap::allocate_old(TypeTag tt, size_t size) {
     return obj;
 }
 
-GCObject *Heap::try_allocate(TypeTag tt, size_t size) noexcept { return allocate_impl(tt, size); }
-
 GCObject *Heap::try_allocate_old(TypeTag tt, size_t size) noexcept {
     if (size < sizeof(GCObject))
         size = sizeof(GCObject);

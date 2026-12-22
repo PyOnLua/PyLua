@@ -625,7 +625,7 @@ __attribute__((noinline)) static int vm_op_tailcall(VM &vm, Instruction inst, In
                 coff = (uint32_t)(pc - proto->code) - 1;
             nr = mon_native_call(vm, (Native *)fo, fi + 1, (int)nargs, kw, fv, proto, coff);
         } else {
-            nr = pyl_native_invoke(vm, (Native *)fo, fi + 1, (int)nargs, kw);
+            nr = pyl_native_fast_invoke(vm, (Native *)fo, fi + 1, (int)nargs, kw);
         }
         co->roots_n = roots0;
         co->vs.slots[fi] = nr;
@@ -2540,7 +2540,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     }
                     Value callee = vm.co->vs.slots[fi];
                     chk_def(vm, callee);
-                    if (v_is_ptr(callee) && !mon_c_events_active(vm)) {
+                    if (v_is_ptr(callee) && !mon_c_events_active_fast(vm)) {
                         GCObject *co_ = v_ptr(callee);
                         if (co_->tt == T_FUNCTION) {
                             Function *fn = (Function *)co_;
@@ -2594,7 +2594,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                             if (vm.co->vs.top < fi + nargs + 2)
                                 stack_raise_top(vm.co, fi + nargs + 2, fi + 1 + nargs);
                             uint32_t roots0 = vm.co->roots_n;
-                            Value r = pyl_native_invoke(vm, (Native *)co_, fi + 1, (int)nargs, Handle<Dict>());
+                            Value r = pyl_native_fast_invoke(vm, (Native *)co_, fi + 1, (int)nargs, Handle<Dict>());
                             vm.co->roots_n = roots0;
                             vm.co->vs.slots[fi] = r;
                             if (vm.co->vs.top > vm.co->ci->frame_top)
@@ -2630,12 +2630,16 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     stack_grow(vm, vm.co, fi + nargs + 3 + 64);
                                     if (vm.co->vs.top < fi + nargs + 3)
                                         stack_raise_top(vm.co, fi + nargs + 3, fi + nargs + 2);
-                                    memmove(vm.co->vs.slots + fi + 2, vm.co->vs.slots + fi + 1, nargs * sizeof(Value));
+                                    if (nargs == 1) // 常见单实参绑定调用：免 memmove 调用
+                                        vm.co->vs.slots[fi + 2] = vm.co->vs.slots[fi + 1];
+                                    else if (nargs)
+                                        memmove(vm.co->vs.slots + fi + 2, vm.co->vs.slots + fi + 1,
+                                                nargs * sizeof(Value));
                                     vm.co->vs.slots[fi + 1] = b->self;
                                     vm.co->vs.slots[fi] = b->func;
                                     uint32_t roots0 = vm.co->roots_n;
-                                    Value r = pyl_native_invoke(vm, (Native *)f2, fi + 1, (int)nargs + 1,
-                                                                Handle<Dict>());
+                                    Value r = pyl_native_fast_invoke(vm, (Native *)f2, fi + 1, (int)nargs + 1,
+                                                                     Handle<Dict>());
                                     vm.co->roots_n = roots0;
                                     vm.co->vs.slots[fi] = r;
                                     if (vm.co->vs.top > vm.co->ci->frame_top)

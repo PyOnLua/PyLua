@@ -1788,7 +1788,13 @@ static void gc_install_hooks(VM &vm) {
 // ===========================================================================
 // 分配 facade
 // ===========================================================================
-void *gc_alloc(VM &vm, TypeTag tt, size_t size) {
+[[noreturn]] void gc_alloc_oom_slow(VM &vm, size_t size) {
+    vm.gc.oom_pending = 1;
+    vm.gc.oom_size = size;
+    pyl_throw_oom(vm, size);
+}
+
+void *gc_alloc_slow(VM &vm, TypeTag tt, size_t size) {
     if (!vm.gc.heap)
         return nullptr;
     if (tt == T_MEMVIEW && vm.gc.memviews_n == vm.gc.memviews_cap) {
