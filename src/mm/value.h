@@ -80,17 +80,23 @@ inline constexpr Value VAL_NOSELF = (box::TAG_SINGLE << 48) | 5; // 绑定方法
 }
 
 // ===========================================================================
-// GCObject：16 B 固定头（布局由引擎 pyl.h 的 marked 位定义权威解释）
+// GCObject：8 B 固定头（布局由引擎 pyl.h 的 marked 位定义权威解释）
+// ---------------------------------------------------------------------------
+// 对象整体按 kObjectAlign(16) 对齐，负载从偏移 8 起（保持 8 字节对齐）。
+// 没有对象链指针：Heap 用 Immix 分配位图 / 老年代页槽枚举对象。
+// 指针类型 tag（v11）：tt == kTagForward 的 8 字节不是对象头而是“转发条目”——tt 之后的 56 位
+// （偏移 1..7，小端逐字节）是 Next 指针。年轻代搬迁后的旧副本就是这样一条条目；读任何头字段
+// 之前必须先判 tt（mm/object.h 的 hb_is_forwarded / hb_get_forward）。
 // ===========================================================================
 struct GCObject {
-    GCObject *next; // 对象链 / GC 转发地址
-    uint32_t size;  // 对象总字节数（含 16 B 头）
-    uint8_t tt;     // 类型 id（TypeTag）
+    uint8_t tt;     // 类型 id（TypeTag）；kTagForward = 指针类型（其余 56 位是 Next 指针）
     // 独立对象标志位（8 位，按位分配）。与 marked 的分色/分代位分开，供引擎/内核
     // 按需登记；未登记位必须保持 0。分配器 memset 清零，搬迁/复制随对象头整体复制。
     uint8_t flags;
     uint16_t marked; // 三色/年龄/驻留/转发/epoch 位（单一权威布局，见下）
+    uint32_t size;   // 对象总字节数（含 8 B 头）
 };
+inline constexpr uint8_t kTagForward = 0xFFu; // 指针类型 tag：落在 [0, kTypeCount) 之外，误入类型表即暴露
 inline constexpr uint8_t OBJ_FLAG_HAS_UID = 0x01u;
 // 老年代终结候选表 old_finalizable_ 登记位（仅存活老对象；死亡摘表时清除）。
 inline constexpr uint8_t OBJ_FLAG_OLD_FINALIZABLE = 0x02u;
@@ -98,9 +104,11 @@ inline constexpr uint8_t OBJ_FLAG_OLD_FINALIZABLE = 0x02u;
 inline constexpr uint8_t OBJ_FLAG_FIXED = 0x04u;
 // 大容器已在 Heap::dirty_chunks_ 中建表（避免小对象老→幼写每次查表 erase）。
 inline constexpr uint8_t OBJ_FLAG_DIRTY_TRACKED = 0x08u;
-static_assert(sizeof(GCObject) == 16, "GCObject 头必须保持 16 B");
-static_assert(offsetof(GCObject, flags) == 13, "GCObject::flags 必须占用原填充字节");
-static_assert(offsetof(GCObject, marked) == 14, "GCObject::marked 偏移不得改变");
+static_assert(sizeof(GCObject) == 8, "GCObject 头必须保持 8 B");
+static_assert(offsetof(GCObject, tt) == 0, "GCObject::tt 偏移不得改变");
+static_assert(offsetof(GCObject, flags) == 1, "GCObject::flags 偏移不得改变");
+static_assert(offsetof(GCObject, marked) == 2, "GCObject::marked 偏移不得改变");
+static_assert(offsetof(GCObject, size) == 4, "GCObject::size 偏移不得改变");
 
 // ===========================================================================
 // marked 16 位布局（引擎与 src/mm 单一权威来源）
@@ -115,7 +123,7 @@ static_assert(offsetof(GCObject, marked) == 14, "GCObject::marked 偏移不得�
 //   8     REMEMBERED   在分代记忆集里（老→幼边）
 //   9     HASH_OK      哈希已计算
 //   10    ASCII        str 全 ASCII
-//   11    FORWARDED    年轻代已复制；next 指向新地址
+//   11    （保留，v11 起不复用）转发改由指针类型 tag 表示：tt == kTagForward、其后 56 位是 Next 指针
 //   12    STR_SIDE     该 Str 已启用码点位置侧表（持久位，GC 复位时保留）
 //   13    PINNED       本轮被保守扫描/回退路径钉住，不得搬迁
 //   14-15 EPOCH       增量 major 标记代际（1..3；0=未标记/新对象）
@@ -147,7 +155,7 @@ enum : uint16_t {
     OBJ_REMEMBERED = 1u << 8,
     OBJ_HASH_OK = 1u << 9,
     OBJ_ASCII = 1u << 10,
-    OBJ_FORWARDED = 1u << 11,
+    OBJ_FORWARDED = 1u << 11, // v11 起保留不复用：转发由 tt == kTagForward（指针类型）表示，此位恒 0
     OBJ_STR_SIDE = 1u << 12,
     OBJ_PINNED = 1u << 13,
 

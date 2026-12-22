@@ -25,10 +25,11 @@ def sidestr(s):
 
 
 def _both(base, make, sizes, ref=False, inner=None, side=False):
-    """u32str.<base>：PyLua 用 u32str 作串材料，CPython 用原生 str。
+    """u32str.<base>：仅当运行时还有 u32str 类型时注册（PyOnLua 已于 2026-12-22 删除）。
     ref=True 时再注册 utf8.<base>：同一负载两侧都用普通 str。
     side=True 时再注册 sidestr.<base>：同一负载，PyLua 侧 str 预先启用码点位置侧表。"""
-    S('u32str.' + base, GROUP, bind1(make, u32str), sizes, inner)
+    if u32str is not None:
+        S('u32str.' + base, GROUP, bind1(make, u32str), sizes, inner)
     if ref:
         S('utf8.' + base, GROUP, bind1(make, str), sizes, inner)
     if side:

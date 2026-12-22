@@ -110,7 +110,7 @@ static Str* str_map_case_ascii(VM& vm, Str* s, int kind) {
   if (n == 0)
     return pyl_str_new(vm, "", 0, false);
   const uint8_t* p = (const uint8_t*)s->data;
-  Str* out = pyl_str_alloc(vm, n);
+  Str* out = pyl_str_alloc(vm, n, false); // ASCII 源 + ASCII 映射：结果必是 ASCII，无码点长度槽
   uint8_t* d = (uint8_t*)out->data;
   if (kind <= 1) {
     const uint8_t* t = ascii_tabs.map[kind];
@@ -522,10 +522,27 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
       if (!first && ps->len) total += ps->len;
       first = false;
       total += piece->len;
+      all_ascii = all_ascii && (piece->h.marked & GC_ASCII) != 0;
     }
   }
   if (total > 0x7FFFFFFFull) pyl_error(vm, EXC_OVERFLOW, "join result too large");
-  Str* res = pyl_str_alloc(vm, (uint32_t)total);
+  // 顺手填值：结果的码点数 = 各段码点数之和 + 分隔符码点数 × 段数-1（非 ASCII 时各段的槽顺带算好）
+  uint64_t cps = 0;
+  if (!all_ascii) {
+    uint32_t count, sep_times;
+    if (fast) {
+      GCObject* so = v_ptr(MARG(1));
+      count = so->tt == T_LIST ? ((List*)so)->size : ((Tuple*)so)->len;
+      Value* items = so->tt == T_LIST ? ((List*)so)->items : ((Tuple*)so)->items;
+      for (uint32_t i = 0; i < count; i++) cps += pyl_str_cplen_vm(vm, (Str*)v_ptr(items[i]));
+    } else {
+      count = parts->size;
+      for (uint32_t i = 0; i < parts->size; i++) cps += pyl_str_cplen_vm(vm, (Str*)v_ptr(parts->items[i]));
+    }
+    sep_times = count ? count - 1 : 0;
+    cps += (uint64_t)pyl_str_cplen_vm(vm, (Str*)v_ptr(ps.value())) * sep_times;
+  }
+  Str* res = pyl_str_alloc(vm, (uint32_t)total, !all_ascii);
   char* d = res->data;
   if (fast) {
     // 分配不产 safepoint；仍按栈槽重取容器，与"可重入后重取"同一纪律。此后纯拷贝，无重入点
@@ -553,7 +570,7 @@ static Value m_str_join(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) 
     }
   }
   bool ascii = all_ascii || str_bytes_are_ascii(res->data, (uint32_t)total);
-  return v_ptrv(pyl_str_finalize(vm, res, (uint32_t)total, ascii));
+  return v_ptrv(pyl_str_finalize(vm, res, (uint32_t)total, ascii, (uint32_t)cps));
 }
 static Value m_str_splitlines(VM& vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
   if (nargs > 2)
@@ -722,7 +739,7 @@ static Value m_str_insert_boundaries(VM& vm, uint32_t args_base, int nargs, Hand
     pyl_error(vm, EXC_TYPE, "insert_boundaries: count must be int");
   return str_insert_boundaries(vm, s, to, count);
 }
-// find 族 start/end 取参 + 切片钳位（n=主单位长度：str 码点 / bytes 字节 / u32str 码点）
+// find 族 start/end 取参 + 切片钳位（n=主单位长度：str 码点 / bytes 字节）
 void find_window_args(VM& vm, uint32_t args_base, int nargs, int64_t n,
                       const char* who, int64_t* st, int64_t* en) {
   if (nargs > 4)

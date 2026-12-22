@@ -482,8 +482,8 @@ Str *format_value(VM &vm, Value v, Str *spec) {
             if (align == '=' || !align)
                 align = '<';
         }
-        // 's' 只收文本值（str/u32str）——list/实例等照 CPython 报 Unknown format code
-        if (type == 's' && !(v_is_ptr(v) && (v_ptr(v)->tt == T_STR || v_ptr(v)->tt == T_U32STR)))
+        // 's' 只收文本值（str）——list/实例等照 CPython 报 Unknown format code
+        if (type == 's' && !(v_is_ptr(v) && v_ptr(v)->tt == T_STR))
             pyl_error(vm, EXC_VALUE, "Unknown format code 's' for object of type '%s'", pyl_type_name(vm, v));
     } else {
         if (type == 's')
@@ -511,8 +511,7 @@ Str *format_value(VM &vm, Value v, Str *spec) {
                 nn = (int)sizeof nb - 1;
             fix_locale_decimal(nb, (size_t)nn); // L12：无类型码浮点同样按 '.' 输出
             body = pyl_str_new(vm, nb, (uint32_t)nn, false);
-        } else if (prec >= 0 && !is_int && !is_big && v_is_ptr(v) &&
-                   (v_ptr(v)->tt == T_STR || v_ptr(v)->tt == T_U32STR)) {
+        } else if (prec >= 0 && !is_int && !is_big && v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
             Str *s = pyl_strvalue(vm, v);
             uint32_t cpn = pyl_str_cplen_vm(vm, s);
             body = (uint32_t)prec < cpn ? pyl_str_new(vm, s->data, str_prec_cut(vm, s, (uint32_t)prec), false) : s;

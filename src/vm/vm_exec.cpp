@@ -3888,37 +3888,47 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                     // k=1：codegen 展平的左结合 + 链（a+b+c）。k=0 保留 f-string 的 str() 拼接语义。
                     if (i_k(inst)) {
                         uint32_t b0 = i_b(inst), c0 = i_c(inst);
-                        bool all_str = true, all_int = true;
+                        bool all_str = true, all_int = true, all_ascii = true;
                         uint64_t total = 0;
                         for (uint32_t r = b0; r <= c0; r++) {
                             Value v = vm.co->ci->base[r];
                             chk_def(vm, v);
-                            if (v_is_ptr(v) && v_ptr(v)->tt == T_STR)
-                                total += ((Str *)v_ptr(v))->len;
-                            else
+                            if (v_is_ptr(v) && v_ptr(v)->tt == T_STR) {
+                                Str *s = (Str *)v_ptr(v);
+                                total += s->len;
+                                all_ascii = all_ascii && (s->h.marked & GC_ASCII) != 0;
+                            } else {
                                 all_str = false;
+                            }
                             if (!v_is_int(v))
                                 all_int = false;
                         }
                         if (all_str) { // 一次分配结果串，省掉每个中间串
                             if (total > 0x7FFFFFFFu)
                                 pyl_error(vm, EXC_MEMORY, "string too large");
-                            Str *out = (Str *)gc_alloc(vm, T_STR, sizeof(Str) + (size_t)total + 1);
+                            // ASCII 与否必须在分配前定：非 ASCII 结果的尾部要多分配码点长度槽。
+                            // 顺手填值：拼接的码点数 = 各段码点数之和（各段的槽顺带算好）。
+                            uint64_t cps = 0;
+                            if (!all_ascii) {
+                                for (uint32_t r = b0; r <= c0; r++)
+                                    cps += pyl_str_cplen_vm(vm, (Str *)v_ptr(vm.co->ci->base[r]));
+                            }
+                            Str *out = (Str *)gc_alloc(vm, T_STR,
+                                                       pyl_str_alloc_size((uint32_t)total, !all_ascii));
                             out->hash = 0;
                             out->len = (uint32_t)total;
-                            bool ascii = true;
                             uint32_t off = 0;
                             for (uint32_t r = b0; r <= c0; r++) {
                                 Str *s = (Str *)v_ptr(vm.co->ci->base[r]);
-                                if (!(s->h.marked & GC_ASCII))
-                                    ascii = false;
                                 if (s->len)
                                     memcpy(out->data + off, s->data, s->len);
                                 off += s->len;
                             }
                             out->data[(uint32_t)total] = 0;
-                            if (ascii)
+                            if (all_ascii)
                                 out->h.marked |= GC_ASCII;
+                            else
+                                pyl_str_cp_hint(out, (uint32_t)cps);
                             vm.co->ci->base[i_a(inst)] = v_ptrv(out);
                             gc_safepoint_blocked(vm);
                             VM_BREAK();

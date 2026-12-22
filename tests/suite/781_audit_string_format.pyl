@@ -1,4 +1,4 @@
-# 781 — 审核-15 剩余 LOW：u32str 行界/空白切分/非法序列 hash，str.format 属性/下标，
+# 781 — 审核-15 剩余 LOW：str 行界/空白切分/非法序列长度，str.format 属性/下标，
 # %(name) 映射格式，repr 代理/Cf/补充私用区转义，str 方法多参/未知 kw 校验
 def etype(fn):
     try:
@@ -7,19 +7,18 @@ def etype(fn):
     except Exception as e:
         return type(e).__name__
 
-# u32str：全行界 + keepends + 空白切分保留余段尾空白
-u = u32str('a\vb\fc\x1cd\x1de\x1ef\x85g\u2028h\u2029i')
-assert [str(x) for x in u.splitlines()] == ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']
-assert [str(x) for x in u32str('a\u2028b\r\nc').splitlines(True)] == ['a\u2028', 'b\r\n', 'c']
-assert [str(x) for x in u32str(' a b  c  ').split(None, 1)] == ['a', 'b  c  ']
-assert [str(x) for x in u32str(' a b  c  ').rsplit(None, 1)] == [' a b', 'c']
-print('u32-lines', len(u.splitlines()))
+# str：全行界 + keepends + 空白切分保留余段尾空白
+u = 'a\vb\fc\x1cd\x1de\x1ef\x85g\u2028h\u2029i'
+assert u.splitlines() == ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']
+assert 'a\u2028b\r\nc'.splitlines(True) == ['a\u2028', 'b\r\n', 'c']
+assert ' a b  c  '.split(None, 1) == ['a', 'b  c  ']
+assert ' a b  c  '.rsplit(None, 1) == [' a b', 'c']
+print('str-lines', len(u.splitlines()))
 
-# u32str 非法 3 字节（WTF-8 代理）转码后 canonical hash 与 U+FFFD 对象一致
-uv = u32str(chr(0xd800))
-fv = u32str(chr(0xfffd))
-assert uv == fv and hash(uv) == hash(fv) and uv in {fv} and fv in {uv}
-print('u32-hash', uv == fv, hash(uv) == hash(fv))
+# str 非法 3 字节（WTF-8 代理）：容错解码按 1 个 U+FFFD 计；与 U+FFFD 串字节不同、不相等
+sv = chr(0xd800)
+assert len(sv) == 1 and len(sv * 3) == 3 and sv != chr(0xfffd)
+print('str-hash', len(sv), sv == chr(0xfffd))
 
 # str.format：属性/下标链与错误
 class X:

@@ -140,16 +140,6 @@ for pat in ("中文", "中文🙂abc", "c", ""):
         assert base.endswith(pat, a, b) == ref.endswith(pat, a, b), ("ew", pat, a, b)
 print("findwin-ok")
 
-# u32str 转换/比较/集合键互通（pyl_str_cplen_vm / u32str_eq_str）
-u = u32str(base)
-assert len(u) == n
-assert str(u) == ref
-assert u == ref and ref == u
-assert hash(u) == hash(ref)
-assert u in {u32str(ref)}
-assert len(u32str("中" * 100)) == 100
-print("u32str-ok")
-
 # 正则 pos/endpos 窗口（re_bounds_units 的码点→字节换算）
 import re
 for pat in ("中", "🙂", "abc"):

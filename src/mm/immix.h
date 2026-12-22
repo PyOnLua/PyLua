@@ -144,6 +144,14 @@ class ImmixSpace {
     // 统计：本轮被保守扫描钉住的对象数。
     void note_pinned() noexcept { ++pinned_objects_; }
 
+    // 搬迁时把旧副本从账上扣除：旧副本的头随即改写成转发条目（不再保留 size），sweep 无从扣账。
+    // 每个被转发的对象恰好调用一次（evacuate / resurrect_finalizer）。
+    void note_forwarded(size_t size) noexcept {
+        used_bytes_ = used_bytes_ >= size ? used_bytes_ - size : 0;
+        if (object_count_)
+            --object_count_;
+    }
+
     // 保守扫描用：验证 p 是否是合法对象（支持内部指针）。
     [[nodiscard]] GCObject *object_start_for(const void *p) const noexcept;
 

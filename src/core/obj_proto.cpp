@@ -152,7 +152,7 @@ uint64_t pyl_hash(VM &vm, Value v) {
         return (uint32_t)(h ^ (h >> 32));
     }
     default:
-        return hash_plain(vm, v); // str/int64/bigint/range/bytes/u32str + identity 族
+        return hash_plain(vm, v); // str/int64/bigint/range/bytes + identity 族
     }
 }
 
@@ -269,7 +269,7 @@ static inline bool exact_str_bytes_leaf(Value v) noexcept {
     if (!v_is_ptr(v))
         return false;
     uint8_t tt = v_ptr(v)->tt;
-    return tt == T_STR || tt == T_BYTES || tt == T_U32STR;
+    return tt == T_STR || tt == T_BYTES;
 }
 
 static inline bool exact_leaf(Value v) noexcept { return exact_scalar_leaf(v) || exact_str_bytes_leaf(v); }
@@ -338,7 +338,7 @@ static bool exact_numeric_eq(VM &vm, Value a, Value b) {
 
 static bool exact_eq_fast(VM &vm, Value a, Value b, bool *out) {
     NoGCGuard ng(vm);
-    // 第一阶段：精确标量 / str / bytes 局部快路径（含 u32str 文本等价、跨数值域比较）。
+    // 第一阶段：精确标量 / str / bytes 局部快路径（含跨数值域比较）。
     if (exact_leaf(a) && exact_leaf(b)) {
         if (exact_scalar_leaf(a) && exact_scalar_leaf(b)) {
             *out = exact_numeric_eq(vm, a, b);
@@ -354,20 +354,7 @@ static bool exact_eq_fast(VM &vm, Value a, Value b, bool *out) {
                 *out = bytes_content_eq(a, b);
                 return true;
             }
-            if (ta == T_U32STR && tb == T_U32STR) {
-                U32Str *x = (U32Str *)v_ptr(a), *y = (U32Str *)v_ptr(b);
-                *out = x->len == y->len && (x->len == 0 || memcmp(x->data, y->data, (size_t)x->len * 4) == 0);
-                return true;
-            }
-            if (ta == T_U32STR && tb == T_STR) {
-                *out = u32str_eq_str(vm, (U32Str *)v_ptr(a), (Str *)v_ptr(b));
-                return true;
-            }
-            if (ta == T_STR && tb == T_U32STR) {
-                *out = u32str_eq_str(vm, (U32Str *)v_ptr(b), (Str *)v_ptr(a));
-                return true;
-            }
-            *out = false; // str/bytes/u32str 跨族
+            *out = false; // str/bytes 跨族
             return true;
         }
         *out = false; // 精确标量与精确字符串/字节串恒不等
@@ -450,7 +437,6 @@ static bool exact_hash_fast(VM &vm, Value v, uint64_t *out) {
     switch (o->tt) {
     case T_STR:
     case T_BYTES:
-    case T_U32STR:
     case T_RANGE:
         *out = hash_plain(vm, v);
         return true;
@@ -495,9 +481,6 @@ static bool exact_truthy_fast(VM &vm, Value v, bool *out) {
         return true;
     case T_BYTES:
         *out = ((Bytes *)o)->len != 0;
-        return true;
-    case T_U32STR:
-        *out = ((U32Str *)o)->len != 0;
         return true;
     // 第二阶段：精确内置容器不变量（标签已排除子类/实例；只读长度字段）
     case T_LIST:
@@ -544,9 +527,6 @@ static bool exact_len_fast(VM &vm, Value v, uint64_t *out) {
         return true;
     case T_BYTES:
         *out = ((Bytes *)o)->len;
-        return true;
-    case T_U32STR:
-        *out = ((U32Str *)o)->len;
         return true;
     // 第二阶段：精确内置容器不变量
     case T_LIST:
@@ -640,15 +620,6 @@ static bool exact_getitem_fast(VM &vm, Value obj, Value key, Value *out) {
     case T_STR:
         *out = str_getitem_index(vm, (Str *)o, idx);
         return true;
-    case T_U32STR: {
-        U32Str *u = (U32Str *)o;
-        if (idx < 0)
-            idx += u->len;
-        if (idx < 0 || idx >= (int64_t)u->len)
-            pyl_error(vm, EXC_INDEX, "string index out of range");
-        *out = v_ptrv(pyl_u32str_char(vm, u->data[idx]));
-        return true;
-    }
     case T_BYTES:
     case T_BYTEARRAY: {
         uint32_t n = v_bl_len(obj);
@@ -826,12 +797,6 @@ bool pyl_eq(VM &vm, Value a, Value b) {
         // bytes/bytearray 跨类型按内容相等（CPython：b'a' == bytearray(b'a') 为 True）
         if (v_is_byteslike(a) && v_is_byteslike(b))
             return bytes_content_eq(a, b);
-        // u32str ↔ str 文本等价：同文本即相等（零分配，hash 同值）
-        if (v_is_u32str(a) || v_is_u32str(b)) {
-            Value u = v_is_u32str(a) ? a : b, s = v_is_u32str(a) ? b : a;
-            if (v_is_ptr(s) && v_ptr(s)->tt == T_STR)
-                return u32str_eq_str(vm, (U32Str *)v_ptr(u), (Str *)v_ptr(s));
-        }
         // dict keys/items 视图与 set/frozenset 跨类型相等（集合语义）
         if (oa->tt == T_DICTVIEW && ((DictView *)oa)->kind != 1 && v_is_ptr(b) && v_ptr(b)->tt == T_SET) {
             Set *sa = pyl_dictview_as_set(vm, ::pyl::root_arg(vm, (DictView *)oa));
@@ -865,10 +830,6 @@ bool pyl_eq(VM &vm, Value a, Value b) {
     switch (oa->tt) {
     case T_STR:
         return str_eq((Str *)oa, (Str *)ob);
-    case T_U32STR: {
-        U32Str *x = (U32Str *)oa, *y = (U32Str *)ob;
-        return x->len == y->len && (x->len == 0 || memcmp(x->data, y->data, (size_t)x->len * 4) == 0);
-    }
     case T_BYTES:
     case T_BYTEARRAY:
         return bytes_content_eq(a, b); // 跨型已在上文 556 行处理，cmp 侧本就覆盖
@@ -1089,7 +1050,7 @@ bool pyl_set_subset(VM &vm, Value a, Value b) {
 // 实例富比较链：__lt__ → __gt__ → 反射(__lt__/__gt__) → __le__ → __ge__（__eq__ 收尾判等）→ 无钩子TypeError（CPython
 // "'<' not supported between instances of 'A' and 'B'"——原先无钩子恒返回 0（视同全等），enum 成员/dataclass(eq only)
 // 的排序被静默放行成"相等"）。钩子返回假期间可能清空外层容器并触发 GC，后续钩子仍解引用 a/b ——
-// 入口钉住两者。handled=false = 双方都不是实例（调用方继续走容器/u32str/尾路径）
+// 入口钉住两者。handled=false = 双方都不是实例（调用方继续走容器/尾路径）
 static int instance_cmp_chain(VM &vm, Value a, Value b, uint8_t cmpop, bool *handled) {
     *handled = (v_is_ptr(a) && v_ptr(a)->tt == T_INSTANCE) || (v_is_ptr(b) && v_ptr(b)->tt == T_INSTANCE);
     if (!*handled)
@@ -1304,8 +1265,6 @@ int pyl_cmp(VM &vm, Value a, Value b, uint8_t cmpop) {
                 return c < 0 ? -1 : 1;
             return sa->len < sb->len ? -1 : sa->len > sb->len ? 1 : 0;
         }
-        case T_U32STR:
-            return u32str_cmp((U32Str *)v_ptr(a), (U32Str *)v_ptr(b));
         case T_LIST:
         case T_TUPLE: {
             CmpDepthGuard dg = cmp_depth_enter(vm);
@@ -1357,15 +1316,6 @@ int pyl_cmp(VM &vm, Value a, Value b, uint8_t cmpop) {
         int c = instance_cmp_chain(vm, a, b, cmpop, &handled);
         if (handled)
             return c;
-    }
-    // u32str ↔ str 跨类型码点序。置于此处：合法比较路径零成本——只在即将报 TypeError 时判一次
-    if (v_is_ptr(a) && v_is_ptr(b) && (v_is_u32str(a) || v_is_u32str(b))) {
-        bool ua = v_is_u32str(a);
-        Value s = ua ? b : a;
-        if (v_ptr(s)->tt == T_STR) {
-            int c = u32str_cmp_str((U32Str *)v_ptr(ua ? a : b), (Str *)v_ptr(s));
-            return ua ? c : -c;
-        }
     }
     pyl_error(vm, EXC_TYPE, "'<' not supported between instances of '%s' and '%s'", pyl_type_name(vm, a),
               pyl_type_name(vm, b));
@@ -1509,12 +1459,6 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
         }
         return v_ptrv(out);
     }
-    if (v_is_ptr(obj) && v_ptr(obj)->tt == T_U32STR) {
-        U32Str *u = (U32Str *)v_ptr(obj);
-        int64_t lo, hi, st;
-        slice_bounds(vm, (int64_t)u->len, ::pyl::root_arg(vm, sl), &lo, &hi, &st);
-        return v_ptrv(pyl_u32str_slice(vm, u, lo, hi, st));
-    }
     if (v_is_ptr(obj) && v_ptr(obj)->tt == T_STR) {
         Str *s = (Str *)v_ptr(obj);
         uint32_t cplen = pyl_str_cplen_vm(vm, s);
@@ -1524,13 +1468,18 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
             // 连续正向切片：只分配结果（旧版对整串解码并分配 12*len 的偏移表——长串单次切片即巨量内存）
             if (hi <= lo)
                 return v_ptrv(pyl_str_new(vm, "", 0, false)); // b[5:2]：lo>hi 时 hi-lo 为负，直接空串
+            // 顺手填值：连续切片的码点数 = hi-lo（slice_bounds 已把 lo/hi 钳到 [0, cplen]）
+            auto sub = [&](const char *q, uint32_t nb) -> Value {
+                Str *r = pyl_str_new(vm, q, nb, false);
+                pyl_str_cp_hint(r, (uint32_t)(hi - lo));
+                return v_ptrv(r);
+            };
             if (s->h.marked & GC_STR_SIDE) {
                 if (const uint32_t *offs = pyl_str_pos_offsets(vm, s))
-                    return v_ptrv(
-                        pyl_str_new(vm, s->data + offs[(uint32_t)lo], offs[(uint32_t)hi] - offs[(uint32_t)lo], false));
+                    return sub(s->data + offs[(uint32_t)lo], offs[(uint32_t)hi] - offs[(uint32_t)lo]);
             }
             if (cplen == s->len) // 纯 ASCII：字节 == 码点，直达
-                return v_ptrv(pyl_str_new(vm, s->data + (size_t)lo, (uint32_t)(hi - lo), false));
+                return sub(s->data + (size_t)lo, (uint32_t)(hi - lo));
             const char *p = s->data, *e = s->data + s->len;
             uint32_t cp = 0;
             while (cp < (uint32_t)lo && p < e) {
@@ -1546,14 +1495,14 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
                 p += adv;
                 cp++;
             }
-            return v_ptrv(pyl_str_new(vm, b0, (uint32_t)(p - b0), false));
+            return sub(b0, (uint32_t)(p - b0));
         }
         // 步长切片：按定位方式分三路（纯 ASCII 直取 / 侧表查表 / 通用偏移表），结果都用 cp_copy 内联写
         if (s->h.marked & GC_ASCII) { // 纯 ASCII：码点下标==字节偏移，逐位置取单字节，免偏移表
             uint32_t scnt = slice_count(lo, hi, st);
             if (!scnt)
                 return v_ptrv(pyl_str_new(vm, "", 0, false));
-            Str *out = pyl_str_alloc(vm, scnt);
+            Str *out = pyl_str_alloc(vm, scnt, false); // 源是 ASCII：结果必是 ASCII，无码点长度槽
             uint32_t w = 0;
             for (uint32_t k = 0; k < scnt; k++) {
                 int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
@@ -1583,8 +1532,8 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
                 }
                 if (total > 0x7FFFFFFFu)
                     pyl_error(vm, EXC_MEMORY, "string too large");
-                Str *out = pyl_str_alloc(vm, (uint32_t)total);
-                uint32_t w = 0;
+                Str *out = pyl_str_alloc(vm, (uint32_t)total, true);
+                uint32_t w = 0, ncp = 0;
                 for (uint32_t k = 0; k < scnt; k++) {
                     int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
                     if (i < 0 || i >= (int64_t)cplen)
@@ -1593,8 +1542,10 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
                     uint32_t nb = offs[(uint32_t)i + 1] - b0;
                     cp_copy(out->data + w, s->data + b0, nb);
                     w += nb;
+                    ncp++;
                 }
-                return v_ptrv(pyl_str_finalize(vm, out, w, str_bytes_are_ascii(out->data, w)));
+                // 顺手填值：结果的码点数 = 实际拷入的码点个数
+                return v_ptrv(pyl_str_finalize(vm, out, w, str_bytes_are_ascii(out->data, w), ncp));
             }
         }
         uint32_t scnt = slice_count(lo, hi, st);
@@ -1624,19 +1575,21 @@ static Value slice_container(VM &vm, Value obj, Slice *sl) {
         }
         if (total > 0x7FFFFFFFu)
             pyl_error(vm, EXC_MEMORY, "string too large");
-        Str *out = pyl_str_alloc(vm, (uint32_t)total);
-        uint32_t w = 0;
+        Str *out = pyl_str_alloc(vm, (uint32_t)total, true);
+        uint32_t w = 0, ncp = 0;
         for (uint32_t k = 0; k < scnt; k++) {
             int64_t i = lo + (int64_t)((__int128)k * (__int128)st);
             if (i < 0 || i >= (int64_t)cplen)
                 break;
             cp_copy(out->data + w, offs[i], advs[i]);
             w += advs[i];
+            ncp++;
         }
         vm.alloc_fn(vm.alloc_ud, blk, blk_bytes, 0);
         blk = nullptr;
         bguard.release(); // 已手工释放，析构不再二次释放
-        return v_ptrv(pyl_str_finalize(vm, out, w, str_bytes_are_ascii(out->data, w)));
+        // 顺手填值：结果的码点数 = 实际拷入的码点个数
+        return v_ptrv(pyl_str_finalize(vm, out, w, str_bytes_are_ascii(out->data, w), ncp));
     }
     Value *items = nullptr; // R12：规范 §8 创建即 nullptr
     uint32_t n;
@@ -1920,19 +1873,6 @@ Value pyl_getitem(VM &vm, Value obj, Value key) {
         case T_STR: {
             if (v_as_int64(vm, key, &idx))
                 return str_getitem_index(vm, (Str *)v_ptr(obj), idx);
-            if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE)
-                return slice_container(vm, obj, (Slice *)v_ptr(key));
-            pyl_error(vm, EXC_TYPE, "string indices must be integers, not %s", pyl_type_name(vm, key));
-        }
-        case T_U32STR: {
-            U32Str *u = (U32Str *)o;
-            if (v_as_int64(vm, key, &idx)) {
-                if (idx < 0)
-                    idx += u->len;
-                if (idx < 0 || idx >= (int64_t)u->len)
-                    pyl_error(vm, EXC_INDEX, "string index out of range");
-                return v_ptrv(pyl_u32str_char(vm, u->data[idx])); // 0..127 走缓存（同迭代路径）
-            }
             if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE)
                 return slice_container(vm, obj, (Slice *)v_ptr(key));
             pyl_error(vm, EXC_TYPE, "string indices must be integers, not %s", pyl_type_name(vm, key));
@@ -2879,8 +2819,6 @@ bool pyl_contains(VM &vm, Value item, Value container) {
             return false;
         }
         case T_STR: {
-            if (v_is_u32str(item))
-                return u32str_in_str((Str *)o, (U32Str *)v_ptr(item));
             if (!(v_is_ptr(item) && v_ptr(item)->tt == T_STR))
                 pyl_error(vm, EXC_TYPE, "'in <string>' requires string as left operand, not %s",
                           pyl_type_name(vm, item));
@@ -2891,15 +2829,6 @@ bool pyl_contains(VM &vm, Value item, Value container) {
                 return false;
             return strfind::fastsearch(hay->data, (int64_t)hay->len, ne->data, (int64_t)ne->len, INT64_MAX,
                                        strfind::FAST_SEARCH) >= 0;
-        }
-        case T_U32STR: {
-            U32Str *hay = (U32Str *)o;
-            if (v_is_ptr(item) && v_ptr(item)->tt == T_STR)
-                return u32str_contains_strneedle(vm, hay, (Str *)v_ptr(item));
-            if (v_is_u32str(item))
-                return u32str_contains(hay, ((U32Str *)v_ptr(item))->data, ((U32Str *)v_ptr(item))->len);
-            pyl_error(vm, EXC_TYPE, "'in <u32str>' requires str or u32str as left operand, not %s",
-                      pyl_type_name(vm, item));
         }
         case T_BYTES:
         case T_BYTEARRAY: { // bytes 族：int=字节值成员 / bytes 族=子序列
@@ -3024,8 +2953,7 @@ Value pyl_getiter(VM &vm, Value v) {
         case T_STR:
         case T_RANGE:
         case T_BYTES:
-        case T_BYTEARRAY:
-        case T_U32STR: { // bytes 族迭代产 int（0..255，CPython 语义）
+        case T_BYTEARRAY: { // bytes 族迭代产 int（0..255，CPython 语义）
             Iter *it = (Iter *)gc_alloc(vm, T_ITER, sizeof(Iter));
             it->src = v;
             it->pos = 0;
@@ -3172,14 +3100,6 @@ static bool iter_builtin_next(VM &vm, Iter *it, Value *out) {
         utf8_decode(p, e, &adv);
         *out = v_ptrv(pyl_str_new(vm, p, adv, false));
         it->pos += adv;
-        return true;
-    }
-    case T_U32STR: {
-        U32Str *u = (U32Str *)o;
-        if (it->pos >= (int64_t)u->len)
-            return false;
-        *out = v_ptrv(pyl_u32str_char(vm, u->data[it->pos])); // 0..127 走缓存
-        it->pos += 1;
         return true;
     }
     case T_BYTES:

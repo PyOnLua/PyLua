@@ -137,7 +137,7 @@ enum : uint8_t {
     ST_FLOAT = 0x05,
     ST_STR = 0x06,
     ST_DECIMAL = 0x07,
-    ST_U32STR = 0x08,
+    // 0x08：原 u32str（类型已删除）；编号保留不复用，解码按未知标记报错
     ST_BYTES = 0x09,
     ST_BYTEARRAY = 0x0A,
     ST_ARRAY = 0x0B,
@@ -417,14 +417,6 @@ struct SerEnc {
             Str *ds = dec_to_str(vm, (Decimal *)o); // 当前 ctx capitals——读回重建同值
             put_len(ds->len);
             put_raw(ds->data, ds->len);
-            break;
-        }
-        case T_U32STR: {
-            U32Str *u = (U32Str *)o;
-            sb.putc1(vm, (char)ST_U32STR);
-            put_len(u->len);
-            for (uint32_t i = 0; i < u->len; i++)
-                put_uleb(u->data[i]);
             break;
         }
         case T_BYTES: {
@@ -708,7 +700,7 @@ struct SerDec {
             fail("length overflows input");
         return ln;
     }
-    uint32_t count_le_rem() { // List/Tuple/Set/U32Str/BigInt：每个元素至少 1 字节
+    uint32_t count_le_rem() { // List/Tuple/Set/BigInt：每个元素至少 1 字节
         uint32_t c = uleb32();
         if (c > n - i)
             fail("count overflows input");
@@ -929,22 +921,6 @@ struct SerDec {
             Str *ds = pyl_str_new(vm, p, ln, false);
             Root<Value> dp(vm, v_ptrv(ds)); // 构造窗保活
             r = dec_construct(vm, v_ptrv(ds), nullptr);
-            break;
-        }
-        case ST_U32STR: {
-            uint32_t cnt = count_le_rem();
-            if (cnt > 0x0FFFFFFFu)
-                fail("u32str too large");
-            charge_alloc((uint64_t)cnt * 4);
-            U32Str *u = pyl_u32str_alloc(vm, cnt);
-            for (uint32_t k = 0; k < cnt; k++) {
-                uint64_t cp = uleb64();
-                if (cp > 0x10FFFFull || (cp >= 0xD800ull && cp <= 0xDFFFull))
-                    fail("bad codepoint");
-                u->data[k] = (uint32_t)cp;
-            }
-            pyl_u32str_finalize(u, cnt);
-            r = v_ptrv(u);
             break;
         }
         case ST_BYTES: {

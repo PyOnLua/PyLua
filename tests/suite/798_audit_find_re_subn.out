@@ -1,5 +1,4 @@
 re subn ok
 str side find ok
-u32str kmp ok
 serialize dict/set ok
 798 done

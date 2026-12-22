@@ -228,7 +228,8 @@ bool pyl_str_pos_enable(VM &vm, Str *s) {
     if (str_bytes_are_ascii(s->data, s->len))
         return false;
 
-    const uint32_t cplen = str_cplen_slow(s);
+    // 码点数取自尾部槽（顺带把槽算好）；条目里的 cplen 保留，APICHECK 校验两者一致
+    const uint32_t cplen = pyl_str_cplen_vm(vm, s);
     const size_t bytes = str_pos_offs_bytes(cplen);
     if (bytes / sizeof(uint32_t) != (size_t)cplen + 1) {
         vm.gc.oom_pending = 1;
@@ -322,17 +323,21 @@ const uint32_t *pyl_str_pos_offsets(VM &vm, Str *s) {
 }
 
 uint32_t pyl_str_cplen_vm(VM &vm, Str *s) {
-    if (!(s->h.marked & GC_STR_SIDE))
-        return str_cplen_slow(s);
-    bool found = false;
-    StrPosEnt *e = str_pos_slot(vm, s, &found);
-    if (found && e)
-        return e->cplen;
-#ifdef PYLUA_APICHECK
-    fprintf(stderr, "[apicheck] str_pos: GC_STR_SIDE set but entry missing for %p\n", (void *)s);
-    abort();
-#endif
-    return str_cplen_slow(s); // release 防御性回退
+    (void)vm;
+    if (s->h.marked & GC_ASCII)
+        return s->len;
+    // 非 ASCII 串：尾部码点长度槽（pyl.h）。槽值 0 = 尚未计算 → 慢路径算好写回。
+    // str_cplen_slow 是纯循环（不分配、不过安全点），计算与写槽之间 s 不会失效，也无需写屏障（I6）；
+    // 槽在对象内、h.size 覆盖范围内，随 GC 搬迁。
+    if (pyl_str_has_cp_slot(s)) {
+        const uint32_t v = pyl_str_cp_slot_get(s);
+        if (v)
+            return v;
+        const uint32_t n = str_cplen_slow(s);
+        pyl_str_cp_slot_set(s, n);
+        return n;
+    }
+    return str_cplen_slow(s); // 防御回退：分配点漏了槽（has_cp_slot 的注释）
 }
 
 uint32_t pyl_str_cp_to_byte_vm(VM &vm, Str *s, uint32_t cps) {
@@ -347,6 +352,31 @@ uint32_t pyl_str_cp_to_byte_vm(VM &vm, Str *s, uint32_t cps) {
 
 void pyl_str_pos_check(VM &vm) {
 #ifdef PYLUA_APICHECK
+    // 码点长度槽不变量（对全部 T_STR，与侧表是否启用无关）：
+    //   I4 非 ASCII 串必带槽——h.size 是对齐后的分配大小，短串的对齐填充可能掩盖漏分配；
+    //      两段式建串另有 STR_DBG_NO_CP_SLOT 在 pyl_str_finalize 精确拦截；
+    //   I5 槽值为 0（尚未计算）或等于实际码点数（容错解码口径）。
+    if (vm.gc.heap) {
+        vm.gc.heap->for_each_object(
+            [](void *, GCObject *o) {
+                if (o->tt != T_STR)
+                    return;
+                Str *s = (Str *)o;
+                if (s->h.marked & GC_ASCII)
+                    return;
+                if ((size_t)s->h.size < pyl_str_alloc_size(s->len, true)) {
+                    fprintf(stderr, "[apicheck] str_pos check failed: non-ASCII Str without cp slot (%p)\n", (void *)s);
+                    abort();
+                }
+                const uint32_t v = pyl_str_cp_slot_get(s);
+                if (v && v != str_cplen_slow(s)) {
+                    fprintf(stderr, "[apicheck] str_pos check failed: cp slot %u != actual cplen (%p)\n", v,
+                            (void *)s);
+                    abort();
+                }
+            },
+            nullptr);
+    }
     auto fail = [](const char *what, const void *p) {
         fprintf(stderr, "[apicheck] str_pos check failed: %s (%p)\n", what, p);
         abort();

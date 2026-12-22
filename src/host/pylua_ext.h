@@ -28,10 +28,13 @@
 // 布局不再做 struct_size 逐字段探测；旧 .pil 必须按本头重编。
 // v10（Fiber 全量迁移轮）：不保留 v9 兼容；内核 NativeFlags/NativeMode/NoSwitchGuard 能力语义
 //   进入新 ABI 周期；所有 .pil 必须按本头重建（旧 v9 插件加载期明确拒绝）。
-#define PYL_ABI_VERSION 10
+// v11（GCObject 8 字节头 + Str 码点长度槽）：GCObject 由 16 B 缩到 8 B（删除 next，
+//   tt/flags/marked/size 偏移 0/1/2/4），Str 等载荷整体前移 8 字节；凡内联对象布局的
+//   插件必须重编，旧 v10 插件加载期拒绝。
+#define PYL_ABI_VERSION 11
 // 兼容下限：v10 是 Fiber 迁移后的全新 ABI 基线，v1–v9 的 .pil 必须按本头重编，不得加载。
 // loadlib/import 的版本探测统一按 [MIN, VERSION] 闭区间放行。
-#define PYL_ABI_MIN_VERSION 10
+#define PYL_ABI_MIN_VERSION 11
 
 // 就绪位（aio_watch / aio_watch_cb 的 mask）
 #define PYL_AIO_READ 1u
@@ -326,7 +329,7 @@ struct pyl_ApiV1 {
     size_t (*bytes_copy)(pyl_vm *, pyl_value, void *dst, size_t cap);
 
     // ---- v8 同版本表尾追加：文本 UTF-8 字节数（版本号保持 8，与 v5 迭代协议同例） ----
-    // str = 字节数（O(1)）；u32str = 现算（O(码点数)）；非文本 *err=1 且返回 -1（同 len 口径）。
+    // str = 字节数（O(1)）；非文本 *err=1 且返回 -1（同 len 口径）。
     // ⚠ 旧 host 的表没有该槽：使用它的插件须与本 host 同源构建（版本号无法区分此追加）。
     int64_t (*byte_len)(pyl_vm *, pyl_value, int *err);
 

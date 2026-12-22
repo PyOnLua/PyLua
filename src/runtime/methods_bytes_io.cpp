@@ -1329,8 +1329,6 @@ void methods_reg_bytes_io(VM &vm) {
     reg_method(vm, PK_FILE, "seekable", m_file_seekable);
     reg_method(vm, PK_FILE, "isatty", m_file_isatty);
     reg_method(vm, PK_FILE, "truncate", m_file_truncate);
-
-    // u32str 方法表
 }
 
 } // namespace pyl

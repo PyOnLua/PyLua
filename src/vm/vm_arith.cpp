@@ -550,9 +550,6 @@ static Value seq_repeat(VM &vm, Value a, int64_t n) {
     case T_STR:
         len = ((Str *)o)->len;
         break;
-    case T_U32STR:
-        len = ((U32Str *)o)->len;
-        break;
     case T_LIST:
         len = ((List *)o)->size;
         break;
@@ -588,8 +585,11 @@ static Value seq_repeat(VM &vm, Value a, int64_t n) {
     }
     case T_STR: {
         Str *s = (Str *)o;
+        const bool ascii = (s->h.marked & GC_ASCII) != 0;
+        // 顺手填值：repeat 的码点数 = 源码点数 × 次数（非 ASCII 源的槽顺带算好；纯计算，无分配）
+        const uint64_t cps = ascii ? 0 : (uint64_t)pyl_str_cplen_vm(vm, s) * (uint64_t)n;
         // 定长直建 + 自前缀倍增拷贝（同上方 bytes 分支）；原经 StrBuf 逐次 put，每段一次调用
-        Str *out = pyl_str_alloc(vm, (uint32_t)total);
+        Str *out = pyl_str_alloc(vm, (uint32_t)total, !ascii);
         if (len) {
             memcpy(out->data, s->data, (size_t)len);
             uint64_t sz = len;
@@ -599,10 +599,8 @@ static Value seq_repeat(VM &vm, Value a, int64_t n) {
                 sz += chunk;
             }
         }
-        return v_ptrv(pyl_str_finalize(vm, out, (uint32_t)total, (s->h.marked & GC_ASCII) != 0));
+        return v_ptrv(pyl_str_finalize(vm, out, (uint32_t)total, ascii, (uint32_t)cps));
     }
-    case T_U32STR: // 总量界检在 repeat 内
-        return v_ptrv(pyl_u32str_repeat(vm, (U32Str *)o, n));
     case T_LIST: {
         List *l = (List *)o;
         List *tmp = pyl_new_list(vm);
@@ -735,14 +733,6 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
     // "fmt % args"：printf 风格格式化（Python % 运算符）
     if (op == OP_MOD && v_is_ptr(a) && v_ptr(a)->tt == T_STR)
         return v_ptrv(str_percent_format(vm, (Str *)v_ptr(a), b));
-    // u32str % args：与 str 同规则格式化，产物提升回 u32str。
-    if (op == OP_MOD && v_is_u32str(a)) {
-        Root<Value> pu(vm, a);
-        Root<Str> fmt(vm, pyl_u32str_to_str(vm, (U32Str *)v_ptr(a)));
-        Str *r = str_percent_format(vm, (Str *)v_ptr(fmt.value()), b);
-        U32Str *out = pyl_u32str_from_str(vm, r);
-        return v_ptrv(out);
-    }
     // mappingproxy 参与并集（CPython：mappingproxy 有 __or__/__ror__）：按底层字典。
     if (op == OP_BOR &&
         ((v_is_ptr(a) && v_ptr(a)->tt == T_MAPPINGPROXY) || (v_is_ptr(b) && v_ptr(b)->tt == T_MAPPINGPROXY))) {
@@ -808,19 +798,21 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
             if (total64 > 0x7FFFFFFFu)
                 pyl_error(vm, EXC_MEMORY, "string too large");
             uint32_t total = (uint32_t)total64;
+            // ASCII 与否必须在分配前定（非 ASCII 结果的尾部要多分配码点长度槽）：
+            // 两操作数都带 GC_ASCII 则结果必是 ASCII；否则按可能非 ASCII 分配，拷完再按字节复核。
+            bool ascii = (x->h.marked & GC_ASCII) && (y->h.marked & GC_ASCII);
+            // 顺手填值：拼接的码点数 = 两段码点数之和（纯计算，无分配）
+            const uint64_t cps = ascii ? 0 : (uint64_t)pyl_str_cplen_vm(vm, x) + pyl_str_cplen_vm(vm, y);
             // 定长直建：总长已知，直接分配结果串并拷入两段（免 StrBuf 临时块/栈缓冲与二次拷贝）。
             // gc_alloc 失败即抛、内部不跑 GC，分配后 x/y 仍有效。
-            Str *out = pyl_str_alloc(vm, total);
+            Str *out = pyl_str_alloc(vm, total, !ascii);
             if (x->len)
                 memcpy(out->data, x->data, x->len);
             if (y->len)
                 memcpy(out->data + x->len, y->data, y->len);
-            bool ascii = ((x->h.marked & GC_ASCII) && (y->h.marked & GC_ASCII)) ||
-                         str_bytes_are_ascii(out->data, total);
-            return v_ptrv(pyl_str_finalize(vm, out, total, ascii));
+            ascii = ascii || str_bytes_are_ascii(out->data, total);
+            return v_ptrv(pyl_str_finalize(vm, out, total, ascii, (uint32_t)cps));
         }
-        case T_U32STR:
-            return v_ptrv(pyl_u32str_concat(vm, (U32Str *)v_ptr(a), (U32Str *)v_ptr(b)));
         case T_LIST: {
             List *x = (List *)v_ptr(a), *y = (List *)v_ptr(b);
             uint64_t tot = (uint64_t)x->size + (uint64_t)y->size;
@@ -878,11 +870,6 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
         out->size = an + bn;
         return v_ptrv(out);
     }
-    // 文本拼接提升：str + u32str / u32str + str → u32str（任一侧为 u32str 即提升；仅不同 tag 的操作数走到这里——同 tag
-    // 快路径零成本）
-    if (op == OP_ADD && ((v_is_u32str(a) && v_is_ptr(b) && v_ptr(b)->tt == T_STR) ||
-                         (v_is_u32str(b) && v_is_ptr(a) && v_ptr(a)->tt == T_STR)))
-        return v_ptrv(pyl_u32str_concat_mix(vm, a, b));
     // set 运算：| & - ^（结果 frozen 随左操作数，与 Python 类型规则一致）
     if (v_is_ptr(a) && v_is_ptr(b) && v_ptr(a)->tt == T_SET && v_ptr(b)->tt == T_SET &&
         (op == OP_BOR || op == OP_BAND || op == OP_SUB || op == OP_BXOR)) {
@@ -1076,8 +1063,8 @@ Value pyl_arith(VM &vm, Op op, Value a, Value b) {
         return dec_arith(vm, op, a, b);
 
     if ((v_is_double(a) || v_is_double(b)) &&
-        !((v_is_ptr(a) && (v_ptr(a)->tt == T_INSTANCE || v_ptr(a)->tt == T_DECIMAL || v_ptr(a)->tt == T_U32STR)) ||
-          (v_is_ptr(b) && (v_ptr(b)->tt == T_INSTANCE || v_ptr(b)->tt == T_DECIMAL || v_ptr(b)->tt == T_U32STR)))) {
+        !((v_is_ptr(a) && (v_ptr(a)->tt == T_INSTANCE || v_ptr(a)->tt == T_DECIMAL)) ||
+          (v_is_ptr(b) && (v_ptr(b)->tt == T_INSTANCE || v_ptr(b)->tt == T_DECIMAL)))) {
         double x, y;
         if (v_as_double_chk(vm, a, &x) && v_as_double_chk(vm, b, &y))
             switch (op) {

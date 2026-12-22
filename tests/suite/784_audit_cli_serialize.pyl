@@ -1,4 +1,4 @@
-# 784 — 审核-15 剩余 LOW：pyluac help/version/未知选项、serialize ST_U32STR 拒绝代理区
+# 784 — 审核-15 剩余 LOW：pyluac help/version/未知选项、serialize 已删除 tag 0x08 拒绝
 import os
 import subprocess
 import sys
@@ -38,9 +38,9 @@ rc5, out5, err5 = run([])
 assert rc5 == 2 and 'usage: pyluac' in err5
 print('pyluac', rc, rc2, rc3, rc4, rc5)
 
-# U32Str 序列化 payload：count=1, codepoint=0xD800 (uleb 0x80 0xB0 0x03) 应被拒绝
+# 已删除的 u32str tag（0x08，编号保留不复用）：任何 payload 都按未知 tag 拒绝
 bad = b'\x04\x08\x01\x80\xb0\x03'
 assert etype(lambda: serialize.loads(bad)) != 'ok'
-assert str(serialize.loads(b'\x04\x08\x01A')) == 'A'
+assert etype(lambda: serialize.loads(b'\x04\x08\x01A')) == etype(lambda: serialize.loads(bad))
 print('ser-u32sur', etype(lambda: serialize.loads(bad)))
 print('784 done')

@@ -8,6 +8,5 @@ method-ok
 align-ok
 format-ok
 findwin-ok
-u32str-ok
 regex-ok
 742 ok

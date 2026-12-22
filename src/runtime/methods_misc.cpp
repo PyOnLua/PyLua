@@ -744,28 +744,6 @@ static void rt_register_payload_types(VM &vm) {
         SLOT(PK_FLOAT, FW_ARITH, OP_POW, "__pow__"), SLOT(PK_FLOAT, FW_RARITH, OP_POW, "__rpow__")};
     for (const SlotDesc &sd : SLOTS)
         pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, vm.prim_types[sd.kind]->dict), sd.name, slot_forward, (void *)&sd);
-    // u32str 与 str 的 dunder 面保持一致（u32str 不可继承，只为 dir() 集合相等；
-    // 槽位本身经 payload_self 也支持裸 u32str）
-    static const SlotDesc U32_SLOTS[] = {SLOT(PK_U32STR, FW_NEW_VALUE, 0, "__new__"),
-                                         SLOT(PK_U32STR, FW_INIT_NOOP, 0, "__init__"),
-                                         SLOT(PK_U32STR, FW_LEN, 0, "__len__"),
-                                         SLOT(PK_U32STR, FW_GETITEM, 0, "__getitem__"),
-                                         SLOT(PK_U32STR, FW_ITER, 0, "__iter__"),
-                                         SLOT(PK_U32STR, FW_CONTAINS, 0, "__contains__"),
-                                         SLOT(PK_U32STR, FW_REPR, 0, "__repr__"),
-                                         SLOT(PK_U32STR, FW_STR, 0, "__str__"),
-                                         SLOT(PK_U32STR, FW_EQ, 0, "__eq__"),
-                                         SLOT(PK_U32STR, FW_LT, 0, "__lt__"),
-                                         SLOT(PK_U32STR, FW_LE, 0, "__le__"),
-                                         SLOT(PK_U32STR, FW_GT, 0, "__gt__"),
-                                         SLOT(PK_U32STR, FW_GE, 0, "__ge__"),
-                                         SLOT(PK_U32STR, FW_ARITH, OP_ADD, "__add__"),
-                                         SLOT(PK_U32STR, FW_RARITH, OP_ADD, "__radd__"),
-                                         SLOT(PK_U32STR, FW_ARITH, OP_MUL, "__mul__"),
-                                         SLOT(PK_U32STR, FW_RARITH, OP_MUL, "__rmul__")};
-    for (const SlotDesc &sd : U32_SLOTS)
-        pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, vm.prim_types[PK_U32STR]->dict), sd.name, slot_forward,
-                       (void *)&sd);
 #undef SLOT
     // dict / list / set 不可哈希（CPython：类型上的 __hash__ 是 None）
     static const PrimKind NO_HASH[] = {PK_DICT, PK_LIST, PK_SET};
@@ -968,7 +946,7 @@ Value m_str_translate(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw) {
             uint32_t outn = 0;
             for (uint32_t i = 0; i < s->len; i++)
                 outn += tbl[q[i]] != 0xFE;
-            Str *out = pyl_str_alloc(vm, outn);
+            Str *out = pyl_str_alloc(vm, outn, false); // 源与映射都是单 ASCII 字节：结果必是 ASCII
             uint8_t *d = (uint8_t *)out->data;
             for (uint32_t i = 0; i < s->len; i++) {
                 uint8_t t = tbl[q[i]];
@@ -1057,7 +1035,6 @@ void rt_register_methods(VM &vm) {
         dict_set_str(vm, ::pyl::root_arg(vm, vm.prim_types[PK_INT]->dict), n->name, v_ptrv(w));
         dict_set_str(vm, ::pyl::root_arg(vm, vm.prim_types[PK_BOOL]->dict), n->name, v_ptrv(w));
     }
-    rt_register_u32str_methods(vm);
     // thread_shared Block 方法表（thread_shared.cpp）
     rt_register_thread_shared_methods(vm);
     // 内建继承（含标量 str/bytes/bytearray/int/float）：须在所有方法表登记完之后

@@ -1,7 +1,6 @@
 mv-ro TypeError
 bytesmv b'ace' b'ace'
 bytesmv-rev b'fedcba'
-u32xlate-ok xbc
 pct S|R
 sqlite-cursor (7,)
 frame-back <module>

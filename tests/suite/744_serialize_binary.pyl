@@ -1,6 +1,6 @@
 # 744 — serialize v4 线格式精确字节 + 非法输入矩阵。
 # 覆盖：版本、标量 tag、ZigZag/ULEB128、BigInt 肢、str/bytes/bytearray/array、
-# list/tuple/dict/set/frozenset/range、memo 回引、实例限定名、Decimal/U32Str。
+# list/tuple/dict/set/frozenset/range、memo 回引、实例限定名、Decimal。
 import serialize
 from array import array
 from decimal import Decimal
@@ -34,7 +34,6 @@ chk('str-cn', '中', '040603e4b8ad')
 chk('bytes', b'\x00\xff', '04090200ff')
 chk('bytearray', bytearray(b'xy'), '040a027879')
 chk('decimal', Decimal('1.5e10'), '040707312e35452b3130')
-chk('u32str', u32str('a中'), '04080261ad9c01')
 
 # 容器 / 范围
 chk('range', range(1, 5, 2), '040c020a04')
@@ -75,6 +74,7 @@ bad = [
     b'',                                            # 空
     b'\x03',                                        # 版本
     b'\x04\x14',                                    # 未知 tag
+    b'\x04\x08\x01\x61',                            # 已删除的 u32str tag（0x08 编号保留不复用）
     b'\x04\x03\x80',                                # 截断 varint
     b'\x04\x03\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02',  # varint 第 10 字节
     b'\x04\x06\x05ab',                              # Str 长度越界

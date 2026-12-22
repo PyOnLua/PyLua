@@ -17,6 +17,17 @@ constexpr uint32_t kClassSizes[kOldNumClasses] = {
 static_assert(kClassSizes[kOldNumClasses - 1] == kOldMaxClassBytes,
               "class table endpoint must match kOldMaxClassBytes");
 static_assert(kOldPageBytes % kOldMaxClassBytes == 0, "page must hold max class");
+static_assert(kClassSizes[0] >= sizeof(GCObject) + sizeof(uint32_t), "最小槽位须容得下空闲链指针");
+
+// 小页空闲链的链指针存放处：槽内偏移 sizeof(GCObject) 的 4B（负载首字；最小槽位 16B 恒容得下）。
+// 不能放槽首 4B：自 v11（8 字节头）起那里是 tt/flags/marked——槽位一旦回收，残留引用读到的头
+// 就是链下标的字节（OLD 位被清、tt 变垃圾），minor 会把已释放槽当年轻对象压灰并按垃圾 tt 遍历
+// （2026-12-22 缩头后 400_numovf_th 偶发崩在 gc_trav_coroutine 即此）。头保持完整时残留读取与
+// 缩头前（链指针占 next 低半截、头字段不动）同形：minor 判 OLD 直接返回。同理，对已释放槽的
+// marked 位写（filter_remembered 清 REMEMBERED 等）也不会再破坏链指针。
+inline uint32_t *old_free_link(unsigned char *slot) noexcept {
+    return reinterpret_cast<uint32_t *>(slot + sizeof(GCObject));
+}
 } // namespace
 
 uint32_t OldSpace::class_bytes(uint32_t cid) noexcept { return cid < kOldNumClasses ? kClassSizes[cid] : 0; }
@@ -426,7 +437,7 @@ GCObject *OldSpace::allocate(TypeTag tt, size_t size, bool zero) {
         uint32_t idx;
         if (pg->free_head != kFreeNone) {
             idx = pg->free_head;
-            pg->free_head = *reinterpret_cast<uint32_t *>(pg->base + static_cast<size_t>(idx) * pg->obj_size);
+            pg->free_head = *old_free_link(pg->base + static_cast<size_t>(idx) * pg->obj_size);
         } else {
             idx = pg->alloc_cursor++;
         }
@@ -437,7 +448,6 @@ GCObject *OldSpace::allocate(TypeTag tt, size_t size, bool zero) {
         GCObject *obj = reinterpret_cast<GCObject *>(pg->base + static_cast<size_t>(idx) * pg->obj_size);
         if (zero)
             std::memset(obj, 0, size);
-        obj->next = nullptr;
         obj->size = static_cast<uint32_t>(size);
         obj->tt = static_cast<uint8_t>(tt);
         obj->marked = static_cast<uint16_t>(OBJ_OLD | kAgeOld);
@@ -454,7 +464,6 @@ GCObject *OldSpace::allocate(TypeTag tt, size_t size, bool zero) {
     GCObject *obj = reinterpret_cast<GCObject *>(pg->base);
     if (zero)
         std::memset(obj, 0, size);
-    obj->next = nullptr;
     obj->size = static_cast<uint32_t>(size);
     obj->tt = static_cast<uint8_t>(tt);
     obj->marked = static_cast<uint16_t>(OBJ_OLD | kAgeOld);
@@ -622,7 +631,7 @@ bool OldSpace::sweep_step(Heap &heap, size_t budget_bytes) {
                 } else {
                     obj->marked = static_cast<uint16_t>(
                         (obj->marked & static_cast<uint16_t>(
-                                           ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_EPOCH_MASK | OBJ_OLD))) |
+                                           ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_EPOCH_MASK | OBJ_OLD))) |
                         heap.current_white() | OBJ_OLD | OBJ_AGE_OLD);
                 }
             }
@@ -672,13 +681,13 @@ bool OldSpace::sweep_step(Heap &heap, size_t budget_bytes) {
                     ((td.flags & (kTypeHasPayload | kTypeHasInteriorPointers)) || (obj->flags & OBJ_FLAG_HAS_UID))) {
                     td.free_payload(heap, obj);
                 }
-                // 槽位归还本页空闲链（链指针存槽首 4B；必须在 free_payload 之后写）
-                *reinterpret_cast<uint32_t *>(pg->base + static_cast<size_t>(idx) * pg->obj_size) = pg->free_head;
+                // 槽位归还本页空闲链（链指针存槽内偏移 sizeof(GCObject) 的 4B；必须在 free_payload 之后写）
+                *old_free_link(pg->base + static_cast<size_t>(idx) * pg->obj_size) = pg->free_head;
                 pg->free_head = idx;
             } else {
                 obj->marked = static_cast<uint16_t>(
                     (obj->marked &
-                     static_cast<uint16_t>(~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_EPOCH_MASK | OBJ_OLD))) |
+                     static_cast<uint16_t>(~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_EPOCH_MASK | OBJ_OLD))) |
                     heap.current_white() | OBJ_OLD | OBJ_AGE_OLD);
             }
             sweep_slot_ = idx + 1;

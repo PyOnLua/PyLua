@@ -529,7 +529,6 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->prim_types[PK_PLUGIN] = new_prim_type(*vm, "plugin", PK_PLUGIN);
     vm->prim_types[PK_DECIMAL] = new_prim_type(*vm, "Decimal", PK_DECIMAL);
     vm->prim_types[PK_DECCTX] = new_prim_type(*vm, "Context", PK_DECCTX);
-    vm->prim_types[PK_U32STR] = new_prim_type(*vm, "u32str", PK_U32STR);
     vm->prim_types[PK_CSVDIALECT] = new_prim_type(*vm, "Dialect", PK_CSVDIALECT);
     vm->prim_types[PK_CSVREADER] = new_prim_type(*vm, "reader", PK_CSVREADER);
     vm->prim_types[PK_CSVWRITER] = new_prim_type(*vm, "writer", PK_CSVWRITER);
@@ -635,7 +634,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
                 {PK_SET, 4216066},         {PK_FILE, 22272},         {PK_REGEX, 21376},       {PK_REMATCH, 21376},
                 {PK_DICTVIEW, 20866},      {PK_BYTES, 138417410},    {PK_BYTEARRAY, 4199682}, {PK_CHANNEL, 20738},
                 {PK_THREAD, 20738},        {PK_PLUGIN, 20738},       {PK_DECIMAL, 22272},     {PK_DECCTX, 22272},
-                {PK_U32STR, 20770},        {PK_CSVDIALECT, 22044},   {PK_CSVREADER, 22400},   {PK_CSVWRITER, 22400},
+                {PK_CSVDIALECT, 22044},   {PK_CSVREADER, 22400},   {PK_CSVWRITER, 22400},
                 {PK_MAPPINGPROXY, 20802},  {PK_DICTVALUES, 20866},   {PK_DICTITEMS, 20866},   {PK_PROPERTY, 21762},
                 {PK_CLASSMETHOD, 21762},   {PK_STATICMETHOD, 21762}, {PK_SLICE, 20738},       {PK_SUPER, 21762},
                 {PK_WEAKREF, 23810},       {PK_METHOD, 22914},       {PK_MEMVIEW, 20770},     {PK_ARRAY, 22304},
@@ -725,7 +724,6 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
             {PK_SET, "set"},
             {PK_BYTES, "bytes"},
             {PK_BYTEARRAY, "bytearray"},
-            {PK_U32STR, "u32str"},
             {PK_MEMVIEW, "memoryview"}, // 本次轮
             {PK_SLICE, "slice"},        // 一等类型化轮：类型对象暴露（构造走 prim_type_call）
             {PK_PROPERTY, "property"},

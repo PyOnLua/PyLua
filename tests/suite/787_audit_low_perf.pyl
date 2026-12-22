@@ -3,7 +3,7 @@
 import time
 import serialize
 
-# 1. str / u32str strip(chars) 字符集查找不再 O(|s|·|chars|)，大小两路都正确
+# 1. str strip(chars) 字符集查找不再 O(|s|·|chars|)，大小两路都正确
 assert 'xxabcxx'.strip('x') == 'abc'
 assert 'xyabyx'.lstrip('xy') == 'abyx'
 assert 'xyabyx'.rstrip('xy') == 'xyab'
@@ -11,15 +11,6 @@ big = 'a' * 50000 + 'b' + 'a' * 10
 t0 = time.time()
 r = big.strip('a' * 50000)
 assert r == 'b' and (time.time() - t0) < 3.0
-assert u32str('xxabcxx').strip('x') == u32str('abc')
-assert u32str('a' * 300 + 'b').strip('a' * 300) == u32str('b')
-for fn in (lambda: u32str('abc').strip('a', 'b'),
-           lambda: u32str('abc').strip(chars='a')):
-    try:
-        fn()
-        raise AssertionError('u32str.strip validation missing')
-    except TypeError:
-        pass
 print('strip ok')
 
 # 2. __set_name__ 与 CPython _PyObject_LookupSpecial 同型：

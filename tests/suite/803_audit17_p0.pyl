@@ -1,6 +1,6 @@
 # 803 — 审核-17 P0（内存安全 / UAF / 崩溃）回归：
 #   memoryview(mv) 走 mv_derive 保留只读/链语义；bytes(mv) 跨步展平；
-#   u32str.translate 拒绝非 u32str self；sqlite 连接释放但游标仍存活；
+#   sqlite 连接释放但游标仍存活；
 #   sys._getframe().f_back；异常链 __str__ 内再抛并捕获。
 import ctypes
 import gc
@@ -29,8 +29,7 @@ print("bytesmv", bytes(v), bytes(bytearray(v)))
 v2 = memoryview(ba)[::-1]
 print("bytesmv-rev", bytes(v2))
 
-# u32str.translate / str % 格式化（__str__ 内 GC）
-print("u32xlate-ok", str(u32str("abc").translate({97: 120})))
+# str % 格式化（__str__ 内 GC）
 class S:
     def __str__(self):
         gc.collect()

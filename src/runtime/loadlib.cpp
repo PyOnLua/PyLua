@@ -1400,7 +1400,7 @@ static int64_t x_len(pyl_vm *v, pyl_value val, int *err) {
     int64_t n = -1;
     return v_as_int64(vm, out, &n) ? n : -1;
 }
-// v8 同版本表尾追加：文本 UTF-8 字节数（str O(1)；u32str 现算）；其它类型 *err=1、返回 -1（同 len 的错误口径）
+// v8 同版本表尾追加：文本 UTF-8 字节数（str O(1)）；其它类型 *err=1、返回 -1（同 len 的错误口径）
 static int64_t x_byte_len(pyl_vm *v, pyl_value val, int *err) {
     VM &vm = as_vm(v);
     if (err)
@@ -1414,8 +1414,6 @@ static int64_t x_byte_len(pyl_vm *v, pyl_value val, int *err) {
     if (v_is_ptr(x)) {
         if (v_ptr(x)->tt == T_STR)
             return (int64_t)((Str *)v_ptr(x))->len;
-        if (v_ptr(x)->tt == T_U32STR)
-            return (int64_t)u32str_utf8_byte_len((U32Str *)v_ptr(x));
     }
     if (err)
         *err = 1;

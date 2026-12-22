@@ -27,8 +27,6 @@ assert 'abc'.translate('abc'.maketrans({'a': 'Q'})) == 'Qbc'
 assert etype(lambda: str.maketrans('ab', 'x')) == 'ValueError'
 assert etype(lambda: 'abc'.translate(None)) == 'TypeError'
 assert etype(lambda: 'abc'.translate(str.maketrans({'a': object()}))) == 'TypeError'
-assert str(u32str('abc').translate(str.maketrans('ab', 'xy', 'c'))) == 'xy'
-assert str(u32str('a-b').translate(u32str.maketrans({'a': 'ZZ', '-': None}))) == 'ZZb'
 print('translate', 'abc'.translate(t1), 'a-b'.translate(t2))
 
 # GC 生命周期回归：多次分配/回收后引用与缓存仍一致

@@ -225,6 +225,30 @@ expect("无 nargs 校验直接读 ARG(0)（须报）",
 expect("豁免标记 // nonargs:（不得报）",
        r23("  // nonargs: internal\n  return ARG(0);"), ([], 1))
 expect("真实源码零命中（不得报）", tc.check_native_nargs(), [])
+
+# ---------------- R25：T_STR 分配门禁（2026-12-22 GCObject 8 字节头 + Str 尾部码点长度槽） ----------------
+# 非 ASCII 串在分配时就要多带 4 字节槽（无存在标志位）：T_STR 只能在 string.cpp / CONCAT 链分配，
+# 且大小一律经 pyl_str_alloc_size。别处分配或手写 sizeof(Str) + 都会让 len() 读到相邻对象的字节。
+print("R25 T_STR 分配门禁")
+_str_cpp = str(tc.ROOT / "src" / "core" / "string.cpp")
+_other_cpp = str(tc.ROOT / "src" / "core" / "obj_proto.cpp")
+STR_GOOD = ("Str* f(VM& vm) {\n"
+            "  Str* s = (Str*)gc_alloc(vm, T_STR, pyl_str_alloc_size(3, true));\n"
+            "  Str* t = (Str*)gc_alloc_old(vm, T_STR,\n"
+            "                              pyl_str_alloc_size(3, false));\n"
+            "  return s;\n}\n")
+expect("string.cpp 里经 pyl_str_alloc_size 的两处分配（不得报）",
+       tc.check_str_alloc_gate([(_str_cpp, STR_GOOD)]), [])
+expect("单行分配缺 pyl_str_alloc_size（须报 1 条；跨行那处仍认得，不报）",
+       len(tc.check_str_alloc_gate([(_str_cpp, STR_GOOD.replace("pyl_str_alloc_size(3, true)", "x"))])), 1)
+expect("允许文件里手写 sizeof(Str) +（须报）",
+       len(tc.check_str_alloc_gate([(_str_cpp, STR_GOOD.replace("pyl_str_alloc_size(3, true)",
+                                                                "sizeof(Str) + 3 + 1"))])), 1)
+expect("string.cpp / vm_exec.cpp 之外分配 T_STR（须报，每处一条）",
+       len(tc.check_str_alloc_gate([(_other_cpp, STR_GOOD)])), 2)
+expect("注释里的分配不算（不得报）",
+       tc.check_str_alloc_gate([(_other_cpp, "// gc_alloc(vm, T_STR, sizeof(Str) + n + 1)\n")]), [])
+expect("真实源码零命中（不得报）", tc.check_str_alloc_gate(tc.load_src_files()), [])
 print()
 print("FAIL" if fails else "PASS", f"（{fails} 项不符）")
 sys.exit(1 if fails else 0)

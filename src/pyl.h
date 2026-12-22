@@ -264,7 +264,6 @@ enum TypeTag : uint8_t {
     T_DECIMAL,
     T_DECCTX, // decimal Context：mpd 上下文参数（标量直存）+ flags/traps 集合视图 + capitals + with 语句 saved 槽（trav
               // 标记三个脚本引用）
-    T_U32STR,
     T_CSVDIALECT,
     T_CSVREADER,
     T_CSVWRITER,
@@ -284,9 +283,13 @@ enum TypeTag : uint8_t {
     T_COUNT
 };
 static_assert(sizeof(TypeTag) == 1, "TypeTag 必须是单字节（与 GCObject::tt 一致）");
+// 指针类型 tag（v11，定义与读写辅助函数在 src/mm/object.h）：tt == T_FORWARD 的 8 字节不是对象头，
+// 而是转发条目——tt 之后的 56 位是 Next 指针（年轻代搬迁后的旧副本指向新副本）。
+// 它不属于 [0, T_COUNT)，不进类型表；读对象头之前必须先排除它（GC 入口已全部按此顺序排好）。
+constexpr TypeTag T_FORWARD = static_cast<TypeTag>(mm::T_FORWARD);
 
-// 16B 对象头定义在 src/mm/value.h（GCObject：next/size/tt/marked，单一来源）。
-// 稳定身份号 uid 已惰性化（见 gc_obj_uid 侧表），不再内联——id()/默认 hash/LRU/
+// 8B 对象头定义在 src/mm/value.h（GCObject：tt/flags/marked/size，单一来源；对象 16 字节对齐，
+// 负载从偏移 8 起）。稳定身份号 uid 已惰性化（见 gc_obj_uid 侧表），不再内联——id()/默认 hash/LRU/
 // 插件身份键在首次使用时分配，IC 键改用对象地址+搬迁代际。tt 是 TypeTag。
 
 struct Str {
@@ -295,6 +298,40 @@ struct Str {
     uint32_t len;
     char data[];
 };
+// Str 码点长度槽：非 ASCII 串在 NUL 之后带 4 字节 uint32（data[len+1..len+4]，地址可能未对齐，
+// 一律经 memcpy 读写），值 0 = 尚未计算；首次取码点数时算好写回（I6：计算与写槽之间不得有
+// 分配/安全点）。ASCII 串不带槽（码点数 == len）。
+// 是否带槽在分配时就定死（pyl_str_alloc_size 的 may_non_ascii），不设存在标志位：
+//   · 非 ASCII 串必须分配槽；拿不准就分配（结果若是 ASCII，槽空着不用，至多多占 4 字节）。
+//   · T_STR 的分配只允许出现在 src/core/string.cpp 与 CONCAT 链快路径（vm_exec.cpp），
+//     大小一律经 pyl_str_alloc_size 计算。
+inline constexpr uint32_t kStrCpSlotBytes = 4;
+inline size_t pyl_str_alloc_size(uint32_t n, bool may_non_ascii) {
+    return sizeof(Str) + (size_t)n + 1 + (may_non_ascii ? kStrCpSlotBytes : 0);
+}
+// 槽读写的范围保证：非 ASCII 且对象实际大小容得下槽（h.size 是对齐后的分配大小）。后半项只是
+// 防御——即使某分配点漏了槽，也只会读到本对象内的对齐填充并退回慢路径，不会越界读到相邻对象。
+inline bool pyl_str_has_cp_slot(const Str *s) {
+    return !(s->h.marked & mm::OBJ_ASCII) && (size_t)s->h.size >= pyl_str_alloc_size(s->len, true);
+}
+inline uint32_t pyl_str_cp_slot_get(const Str *s) {
+    uint32_t v;
+    memcpy(&v, s->data + s->len + 1, sizeof(v));
+    return v;
+}
+inline void pyl_str_cp_slot_set(Str *s, uint32_t v) {
+    memcpy(s->data + s->len + 1, &v, sizeof(v));
+}
+// 建串后顺手填码点数（调用方已知结果码点数时省掉首次 len() 的全串解码）；ASCII 串/无槽则忽略。
+inline void pyl_str_cp_hint(Str *s, uint32_t cplen) {
+    if (cplen && pyl_str_has_cp_slot(s))
+        pyl_str_cp_slot_set(s, cplen);
+}
+#ifdef PYLUA_APICHECK
+// 仅 APICHECK：两段式建串按 may_non_ascii=false（无槽）分配的调试标记，finalize 时结果若非 ASCII
+// 即违约中止（占 flags 空闲高位，只在两步之间的无根半建对象上出现，release 构建不存在）。
+inline constexpr uint8_t STR_DBG_NO_CP_SLOT = 0x80u;
+#endif
 // str 码点位置侧表条目（_enable_side_table 显式启用；per-VM 开放寻址表，非 GC 根）
 struct StrPosEnt {
     Str *s;         // 键：建表时 pin_forever 固定地址（可搬 Str 不再默认稳定）
@@ -913,13 +950,6 @@ struct DecCtx {
     uint8_t clamp;
     uint8_t capitals;
 };
-// u32str：UTF-32 码点存储的不可变字符串——data[i] 即第 i 个码点（len = 码点数；len/索引 O(1)、切片 O(结果)）。
-struct U32Str {
-    GCObject h;
-    uint32_t hash;
-    uint32_t len;
-    uint32_t data[];
-};
 // ---- _csv 三对象 ----
 // Dialect：八参数标量化直存
 struct CsvDialect {
@@ -981,7 +1011,6 @@ enum PrimKind : uint8_t {
     PK_PLUGIN,
     PK_DECIMAL,
     PK_DECCTX,
-    PK_U32STR,
     PK_CSVDIALECT,
     PK_CSVREADER,
     PK_CSVWRITER,
@@ -1371,7 +1400,6 @@ constexpr uint16_t GC_FINALIZED = mm::OBJ_FINALIZED;
 constexpr uint16_t GC_REMEMBERED = mm::OBJ_REMEMBERED;
 constexpr uint16_t GC_HASH_OK = mm::OBJ_HASH_OK;
 constexpr uint16_t GC_ASCII = mm::OBJ_ASCII;
-constexpr uint16_t GC_FORWARDED = mm::OBJ_FORWARDED;
 constexpr uint16_t GC_STR_SIDE = mm::OBJ_STR_SIDE;
 constexpr uint16_t GC_PINNED = mm::OBJ_PINNED;
 constexpr uint16_t GC_EPOCH_SHIFT = mm::OBJ_EPOCH_SHIFT;
@@ -1763,10 +1791,8 @@ struct VM {
     uint32_t compile_roots_n;
     Str *small_int_strs[8208];
     uint32_t small_int_strs_hi; // 已用槽上界（-16..8191 缓存；GC 根扫描只扫 [0,hi)）
-    U32Str *small_cp_strs[128]; // 0..127 单码点 u32str 缓存（迭代/下标免分配；GC 根扫描只扫 [0,hi)）
-    uint32_t small_cp_strs_hi;
     // ASCII 单字符常驻单例（0..127）：迭代/下标/字面量共用同一对象，身份永久稳定（GC 根，永不回收）。
-    // 与 small_cp_strs 同型；pyl_str_new 与 pyl_str_raw 两个创建入口都查此表，避免非规范副本。
+    // 与 small_int_strs 同型；pyl_str_new 与 pyl_str_raw 两个创建入口都查此表，避免非规范副本。
     Str *small_char_strs[128];
     uint32_t small_char_strs_hi;
     // str 码点位置侧表（_enable_side_table 显式启用；表本身与 offs 均经 alloc_fn）。
@@ -2006,8 +2032,12 @@ Str *pyl_str_new(VM &vm, const char *p, uint32_t n, bool intern = false);
 Str *pyl_str_raw(VM &vm, const char *p, uint32_t n); // 运行期临时串：不驻留
 // 定长直建（两段式）：alloc 按最终字节数分配未填内容的 Str；调用方紧接着写满 data[0..n) 再调
 // finalize 收尾（返回值才是结果：单字节 ASCII 回落常驻单例）。两步之间不得有分配/重入点。
-Str *pyl_str_alloc(VM &vm, uint32_t n);
-Str *pyl_str_finalize(VM &vm, Str *s, uint32_t n, bool ascii);
+// may_non_ascii：结果是否可能含非 ASCII 字节（= 要不要尾部码点长度槽）。只有在输入能证明结果
+// 是 ASCII 时才传 false（全部操作数带 GC_ASCII，或映射表本身只产 ASCII）；拿不准传 true。
+Str *pyl_str_alloc(VM &vm, uint32_t n, bool may_non_ascii);
+// cplen_hint：调用方已知结果的码点数（拼接/repeat/join/步长切片）时传入，直接写进槽；
+// 0 = 未知，首次 len() 再算。ascii 为 false 时分配时 may_non_ascii 必须为 true。
+Str *pyl_str_finalize(VM &vm, Str *s, uint32_t n, bool ascii, uint32_t cplen_hint = 0);
 void strtab_remove(VM &vm, Str *s);                  // GC sweep 时摘除驻留串
 inline Str *pyl_str_c(VM &vm, const char *s) { return pyl_str_new(vm, s, (uint32_t)strlen(s), true); }
 const char *pyl_rid_name(Rid rid); // Rid→字面名（string.cpp 名表；B1 驻留缓存用）
@@ -2028,49 +2058,21 @@ bool pyl_str_pos_enable(VM &vm, Str *s);                      // 幂等；失败
 void pyl_str_pos_erase(VM &vm, Str *s);                       // 死亡删除；不分配、不抛错
 void pyl_str_pos_clear(VM &vm);                               // vm_destroy 整体清空
 const uint32_t *pyl_str_pos_offsets(VM &vm, Str *s);          // 未启用/未找到返回 nullptr
-uint32_t pyl_str_cplen_vm(VM &vm, Str *s);                    // 热路径码点计数（启用走侧表，否则慢路径）
+uint32_t pyl_str_cplen_vm(VM &vm, Str *s);                    // 热路径码点计数：ASCII=len，否则尾部码点槽（0 则慢路径算好写回）
 uint32_t pyl_str_cp_to_byte_vm(VM &vm, Str *s, uint32_t cps); // 码点→字节偏移：启用侧表 O(1)，否则回退
 void pyl_str_pos_check(VM &vm);                               // APICHECK 不变式校验（release 空操作）
-// ---------------- u32str ----
-// UTF-32 码点串：与 str 文本等价（同文本 == / hash 一致），str(u)·u32str(s) 互转
-inline bool v_is_u32str(Value v) { return v_is_ptr(v) && v_ptr(v)->tt == T_U32STR; }
-U32Str *pyl_new_u32str(VM &vm, const uint32_t *cps, uint32_t n); // 码点数组 → u32str（n=0 时 cps 可空）
-// 两段式构造（方法体"先定长分配后填充"用；两步之间不得有分配/重入点——分配即无根对象，len/hash
-// 先清零：半建窗内任何读取见空串）。
-U32Str *pyl_u32str_alloc(VM &vm, uint64_t n);            // 分配（data 未填）
-void pyl_u32str_finalize(U32Str *u, uint32_t n);         // 收尾：len=n + hash（UTF-8 字节 FNV）
-U32Str *pyl_u32str_from_str(VM &vm, Str *s);             // str → u32str（容错解码，同 len(s)/s[i] 口径）
-Str *pyl_u32str_to_str(VM &vm, U32Str *u);               // u32str → str（新建非驻留 Str；hash 同值）
-U32Str *pyl_u32str_char(VM &vm, uint32_t cp);            // 单码点 u32str（0..127 走 VM 缓存）
-uint32_t u32str_utf8_byte_len(U32Str *u);                // UTF-8 字节数（现算，不缓存）
-bool pyl_codec_is_utf8(const Str *enc);                  // codec：编码名归一后是否 UTF-8
-U32Str *pyl_u32str_concat(VM &vm, U32Str *a, U32Str *b); // u + u
-U32Str *pyl_u32str_concat_mix(VM &vm, Value a, Value b); // u + s / s + u（提升）
-U32Str *pyl_u32str_repeat(VM &vm, U32Str *u, int64_t n); // u * n（n ≤ 0 → 空）
-U32Str *pyl_u32str_slice(VM &vm, U32Str *u, int64_t lo, int64_t hi, int64_t st); // u[lo:hi:st]（已钳位边界）
-bool u32str_eq_str(VM &vm, U32Str *u, Str *s);                                   // 文本等价（零分配：str 侧流式解码）
-int u32str_cmp(U32Str *a, U32Str *b);                                            // 码点序：-1/0/1
-int u32str_cmp_str(U32Str *u, Str *s);                                           // 码点序：-1/0/1
-bool u32str_contains(U32Str *hay, const uint32_t *ne, uint32_t nn);              // 子串（针 = 码点数组）
-bool u32str_contains_strneedle(VM &vm, U32Str *hay, Str *ne);                    // "s" in u
-bool u32str_in_str(Str *hay, U32Str *ne);                                        // u in "s"（零分配）
-// str → 码点数组解码（容错，同 from_str 口径；cap 为槽位数，返回写入个数，不越界）
-uint32_t u32_decode_str(Str *s, uint32_t *out, uint32_t cap);
-constexpr uint32_t U32_STACK_CPS = 64; // 文本实参归一的栈缓冲容量（码点）：超长 str 实参落临时对象
-Value u32str_ctor(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw); // u32str(...) 构造承接
-void rt_register_u32str_methods(VM &vm);                                   // 方法表（runtime/u32str_methods.cpp）
 void reg_method(VM &vm, PrimKind k, const char *name, NativeFn fn);        // 方法表登记（methods.cpp）
 // 建.Native 并登记进任意 Dict（builtins/模块 globals/类字典…）
 Native *pyl_reg_native(VM &vm, Handle<Dict> target, const char *name, NativeFn fn, void *user = nullptr);
 // 抛模块级异常类实例：类从 vm.modules[mod].globals[cls] 取，调用 cls(msg) 后 pyl_throw
 [[noreturn]] void pyl_throw_module_exc(VM &vm, const char *mod, const char *cls, const char *fallback_fmt,
                                        const char *msg, const char *exc_msg = nullptr);
-// str.format 核心（methods.cpp；u32str.format 经 to_str 复用同一语法）
+// str.format 核心（methods.cpp）
 Str *str_format_impl(VM &vm, Str *fmt, uint32_t args_base, int nargs, Handle<Dict> kw);
 // find 族 start/end 取参 + 切片钳位（n = 主单位长度）
 void find_window_args(VM &vm, uint32_t args_base, int nargs, int64_t n, const char *who, int64_t *st, int64_t *en);
 int64_t arg_maxsplit(VM &vm, uint32_t args_base, int nargs, int which);
-// encode/decode 公共取参：encoding/errors 位置 + kw 双通道（methods.cpp；str/u32str/bytes 共用）
+// encode/decode 公共取参：encoding/errors 位置 + kw 双通道（methods.cpp；str/bytes 共用）
 void codec_args(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw, Str *self_name, Value *enc, Value *errs);
 inline uint32_t str_hash(const char *p, uint32_t n) {
     uint64_t h = 1469598103934665603ull;

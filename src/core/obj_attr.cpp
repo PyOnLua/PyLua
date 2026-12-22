@@ -108,8 +108,6 @@ static PrimKind prim_kind(VM &vm, Value v) {
         return PK_DECIMAL;
     case T_DECCTX:
         return PK_DECCTX;
-    case T_U32STR:
-        return PK_U32STR;
     case T_CSVDIALECT:
         return PK_CSVDIALECT;
     case T_CSVREADER:
@@ -206,8 +204,6 @@ const char *pyl_type_name(VM &vm, Value v) {
         return "bytes";
     case T_BYTEARRAY:
         return "bytearray";
-    case T_U32STR:
-        return "u32str";
     case T_CSVDIALECT:
         return "Dialect";
     case T_CSVREADER:
@@ -1705,17 +1701,6 @@ bool pyl_trygetitem(VM &vm, Value obj, Value key, Value *out) {
         }
         return false;
     }
-    case T_U32STR: {
-        U32Str *u = (U32Str *)o;
-        if (!v_as_int64(vm, key, &idx))
-            return false;
-        if (idx < 0)
-            idx += u->len;
-        if (idx < 0 || idx >= (int64_t)u->len)
-            return false;
-        *out = v_ptrv(pyl_u32str_char(vm, u->data[idx])); // 0..127 走缓存
-        return true;
-    }
     case T_BYTES:
     case T_BYTEARRAY: { // 字节索引（全吞：非整/越界 → false）
         uint32_t n = v_bl_len(obj);
@@ -2783,23 +2768,6 @@ static const struct NativeDocEntry {
                        "窗 [start:end)（码点单位）内判断前缀；prefix 可为 str 或 str 元组（任一命中）。"},
     {"str.endswith", "S.endswith(suffix[, start[, end]]) -> bool\n"
                      "窗 [start:end)（码点单位）内判断后缀；suffix 可为 str 或 str 元组（任一命中）。"},
-    {"u32str.find", "U.find(sub[, start[, end]]) -> int\n"
-                    "返回 sub 首次出现的码点下标——u32str 恒码点单位（与 len(U)/U[i]/U[a:b] 同单位）。\n"
-                    "sub 可为 str 或 u32str；start/end 为码点单位、切片钳位语义（负值 +len(U)）。\n"
-                    "未找到返回 -1；查抛版本见 index()。"},
-    {"u32str.rfind", "U.rfind(sub[, start[, end]]) -> int\n"
-                     "返回 sub 最后出现的码点下标；start/end 同 find 的钳位语义。未找到返回 -1。"},
-    {"u32str.index", "U.index(sub[, start[, end]]) -> int\n"
-                     "同 find 但未找到抛 ValueError（码点下标）。"},
-    {"u32str.rindex", "U.rindex(sub[, start[, end]]) -> int\n"
-                      "同 rfind 但未找到抛 ValueError（码点下标）。"},
-    {"u32str.count", "U.count(sub[, start[, end]]) -> int\n"
-                     "窗 [start:end)（码点单位钳位）内 sub 的非重叠出现次数；空 sub 返回窗内\n"
-                     "码点数+1（CPython 同）。"},
-    {"u32str.startswith", "U.startswith(prefix[, start[, end]]) -> bool\n"
-                          "窗 [start:end)（码点单位）内判断前缀；prefix 可为 str、u32str 或其元组（任一命中）。"},
-    {"u32str.endswith", "U.endswith(suffix[, start[, end]]) -> bool\n"
-                        "窗 [start:end)（码点单位）内判断后缀；suffix 可为 str、u32str 或其元组（任一命中）。"},
     {"bytes.find", "B.find(sub[, start[, end]]) -> int\n"
                    "返回 sub 首次出现的字节偏移（bytes 恒字节单位，与 len(B)/B[i] 同口径；\n"
                    "v0.13 补齐）。sub 可为 bytes-like 或 0..255 整数（单字节）。未找到返回 -1。"},

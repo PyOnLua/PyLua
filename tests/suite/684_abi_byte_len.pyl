@@ -1,6 +1,6 @@
-# ABI v8 同版本表尾追加槽 byte_len：str=字节数（O(1)）、u32str=现算、非文本 err
+# ABI v8 同版本表尾追加槽 byte_len：str=字节数（O(1)）、非文本 err
 c = loadlib("build/testcxx.pil", "pyl_module_testcxx")()
 print("abi", c.abi_version())
-print("bl", c.byte_len_probe("abc", u32str("\u4e2d\u6587")))
+print("bl", c.byte_len_probe("abc", "\u4e2d\u6587"))
 print("bl2", c.byte_len_probe("\u4e2d\u6587", 5))
 print("bl3", c.byte_len_probe("", None))

@@ -1,5 +1,5 @@
-u32-lines 9
-u32-hash True True
+str-lines 9
+str-hash 1 False
 format-attr 5-3
 percent-map    hi|0007
 repr '\ud800' '\u061c'

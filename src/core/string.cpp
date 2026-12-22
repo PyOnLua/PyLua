@@ -1,4 +1,6 @@
 // string.cpp — 字符串驻留池（技术方案 §4.3.3）与 StrBuf。
+// T_STR 的分配只允许出现在本文件（pyl_str_new / pyl_str_raw / pyl_str_alloc）与 vm_exec.cpp 的
+// CONCAT 链快路径：大小一律经 pyl_str_alloc_size 计算，非 ASCII 串的尾部码点长度槽由这里保证。
 
 #include "../pyl.h"
 
@@ -112,7 +114,7 @@ static bool str_ident_like(const char *p, uint32_t n) {
 }
 
 // 单字节 ASCII 常驻单例（0..127）：迭代/下标/字面量共用同一对象，身份永久稳定（GC 根，不回收）。
-// 只收 0..127（0x80+ 不是合法 UTF-8 单字节起始）；与 u32str 的 small_cp_strs 同型。
+// 只收 0..127（0x80+ 不是合法 UTF-8 单字节起始）；与 VM 的 small_char_strs 同型。
 static inline Str *str_char_cached(VM &vm, const char *p, uint32_t n) {
     if (n != 1)
         return nullptr;
@@ -148,11 +150,13 @@ Str *pyl_str_new(VM &vm, const char *p, uint32_t n, bool intern) {
         }
         if (vm.strtab_cap == 0 || (uint64_t)vm.strtab_used * 4 >= (uint64_t)vm.strtab_cap * 3)
             strtab_grow(vm);
+        // ASCII 判定必须在分配之前：非 ASCII 串的尾部要多分配码点长度槽（pyl_str_alloc_size）。
+        const bool ascii = str_bytes_are_ascii(p, n);
         // 驻留串地址键 strtab/侧表/C 借用：固定老年代（稳定地址；不参与 young 搬迁）。
-        Str *s = (Str *)gc_alloc_old(vm, T_STR, sizeof(Str) + n + 1);
+        Str *s = (Str *)gc_alloc_old(vm, T_STR, pyl_str_alloc_size(n, !ascii));
         s->hash = hash;
         s->h.marked |= GC_HASH_OK; // 建时已算哈希：免首次 pyl_hash 重算
-        if (str_bytes_are_ascii(p, n))
+        if (ascii)
             s->h.marked |= GC_ASCII;
         s->len = n;
         if (n)
@@ -167,9 +171,10 @@ Str *pyl_str_new(VM &vm, const char *p, uint32_t n, bool intern) {
         str_char_store(vm, s);
         return s;
     }
-    Str *s = (Str *)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
+    const bool ascii = str_bytes_are_ascii(p, n);
+    Str *s = (Str *)gc_alloc(vm, T_STR, pyl_str_alloc_size(n, !ascii));
     s->hash = hash; // 0 = 尚未计算；不置 GC_HASH_OK，首次 str_hash_lazy 时补算
-    if (str_bytes_are_ascii(p, n))
+    if (ascii)
         s->h.marked |= GC_ASCII;
     s->len = n;
     if (n)
@@ -182,15 +187,19 @@ Str *pyl_str_new(VM &vm, const char *p, uint32_t n, bool intern) {
 // 定长直建（两段式）：先按最终字节数分配未填内容的 Str，调用方紧接着写入 data[0..n) 再调
 // pyl_str_finalize 收尾。两步之间不得有分配/重入点——分配即无根对象，半建窗内 len=0 视为空串。
 // 用于总长已知的拼接/repeat/join/大小写映射：免 StrBuf 临时块与二次拷贝，也不做建串哈希。
-Str *pyl_str_alloc(VM &vm, uint32_t n) {
-    Str *s = (Str *)gc_alloc(vm, T_STR, sizeof(Str) + (size_t)n + 1);
+Str *pyl_str_alloc(VM &vm, uint32_t n, bool may_non_ascii) {
+    Str *s = (Str *)gc_alloc(vm, T_STR, pyl_str_alloc_size(n, may_non_ascii));
     s->hash = 0;
     s->len = 0;
     s->data[0] = 0;
+#ifdef PYLUA_APICHECK
+    if (!may_non_ascii)
+        s->h.flags |= STR_DBG_NO_CP_SLOT;
+#endif
     return s;
 }
 
-Str *pyl_str_finalize(VM &vm, Str *s, uint32_t n, bool ascii) {
+Str *pyl_str_finalize(VM &vm, Str *s, uint32_t n, bool ascii, uint32_t cplen_hint) {
     // 单字节 ASCII 结果回落常驻单例（与 pyl_str_new/pyl_str_raw 同口径，身份稳定）：已有则丢弃
     // 刚建的对象并返回单例，故调用方必须使用本函数的返回值。
     if (n == 1) {
@@ -198,10 +207,22 @@ Str *pyl_str_finalize(VM &vm, Str *s, uint32_t n, bool ascii) {
         if (c < 128 && vm.small_char_strs[c])
             return vm.small_char_strs[c];
     }
+#ifdef PYLUA_APICHECK
+    if (!ascii && (s->h.flags & STR_DBG_NO_CP_SLOT)) {
+        fprintf(stderr,
+                "[apicheck] pyl_str_finalize: non-ASCII result (%u bytes) built from a no-slot allocation\n", n);
+        abort();
+    }
+    s->h.flags = static_cast<uint8_t>(s->h.flags & ~STR_DBG_NO_CP_SLOT);
+#endif
     s->len = n;
     s->data[n] = 0;
-    if (ascii)
+    if (ascii) {
         s->h.marked |= GC_ASCII;
+    } else {
+        // 调用方已知码点数：直接写槽（非 ASCII 结果的分配必带槽；槽在对象内随 GC 搬迁）
+        pyl_str_cp_hint(s, cplen_hint);
+    }
     str_char_store(vm, s);
     return s;
 }
@@ -231,10 +252,11 @@ uint32_t pyl_str_cp_to_byte(Str *s, uint32_t cps) {
 Str *pyl_str_raw(VM &vm, const char *p, uint32_t n) {
     if (Str *c = str_char_cached(vm, p, n))
         return c;
-    Str *s = (Str *)gc_alloc(vm, T_STR, sizeof(Str) + n + 1);
+    const bool ascii = str_bytes_are_ascii(p, n); // 先判 ASCII 再分配（非 ASCII 带尾部码点长度槽）
+    Str *s = (Str *)gc_alloc(vm, T_STR, pyl_str_alloc_size(n, !ascii));
     s->hash = 0;
     s->len = n;
-    if (str_bytes_are_ascii(p, n))
+    if (ascii)
         s->h.marked |= GC_ASCII;
     if (n)
         memcpy(s->data, p, n);

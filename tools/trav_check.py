@@ -86,7 +86,6 @@ TAG_STRUCT = {
     "T_SUPER": "Super", "T_WEAKREF": "WeakRef", "T_PLUGIN": "PluginObj",
     "T_CHANNEL": "Channel", "T_THREAD": "ThreadH",
     "T_DECIMAL": "Decimal", "T_DECCTX": "DecCtx",
-    "T_U32STR": "U32Str",
     "T_ARRAY": "Array",  # 2026-11-28 批次3b：数据面 raw 字节（uint8_t* 非托管）——trav_none 同 ByteArray,
     "T_LRU": "LruCache",  # 2026-11-28 批次5B-B8：fn/map/槽位 key·val（gc_trav_lru）
     "T_SHARED": "SharedObj",  # thread_shared 轮：region 数据在 GC 堆外，句柄无 GC 子引用（trav_none）
@@ -208,7 +207,7 @@ FUNC_WHITELIST = {
 # 自动保活——R5 只查不入表的产物：pyl_new_*_tmp 与 gc_alloc_tmp（含 `(T*)gc_alloc_tmp(`
 # 强转形态）。它们只该用在"产物立即写回、其间没有 GC 点"的位置
 FRESH_CTOR = re.compile(r"^(?!\s*//).*?(\w+)\s*=\s*(?:\(\s*[A-Za-z_]\w*\s*\*\s*\)\s*)?"
-                        r"(pyl_new_(?:list|dict|set|bytearray|u32str)_tmp|gc_alloc_tmp)\s*\(")
+                        r"(pyl_new_(?:list|dict|set|bytearray)_tmp|gc_alloc_tmp)\s*\(")
 # R6 迭代器（2026-11-25 退役）：pyl_getiter 建出的迭代器入保活表、用户 __iter__ 的返回值经
 # pyl_call 收养——自动保活，无需再查（原 GETITER_ASSIGN）
 GUARD_CTOR_LINE = re.compile(r"\b(?:Root<|RootScope|IterGuard)\b")
@@ -967,6 +966,44 @@ def check_native_nargs():
     return fails
 
 
+# R25（2026-12-22 GCObject 8 字节头 + Str 码点长度槽）：T_STR 的分配只允许出现在 src/core/string.cpp
+# （pyl_str_new / pyl_str_raw / pyl_str_alloc）与 src/vm/vm_exec.cpp 的 CONCAT 链快路径，且大小一律经
+# pyl_str_alloc_size 计算——非 ASCII 串尾部多 4 字节码点长度槽，是否带槽在分配时就定死（无存在标志位）。
+# 别处出现 gc_alloc*(.., T_STR, ..)，或分配表达式里手写 sizeof(Str) +，即报。
+STR_ALLOC_ALLOW = {"src/core/string.cpp", "src/vm/vm_exec.cpp"}
+
+
+def check_str_alloc_gate(src_files):
+    out = []
+    for path, text in src_files:
+        try:
+            rel = Path(path).resolve().relative_to(ROOT.resolve()).as_posix()
+        except ValueError:
+            rel = Path(path).as_posix()
+        code = strip_comments(text)
+        for m in re.finditer(r"\bgc_alloc(?:_tmp|_old)?\s*\([^;]*?\bT_STR\b", code):
+            line = code.count("\n", 0, m.start()) + 1
+            stmt_end = code.find(";", m.end())
+            stmt = code[m.start():stmt_end if stmt_end >= 0 else len(code)]
+            if rel not in STR_ALLOC_ALLOW:
+                out.append(f"[R25 T_STR 分配门禁] {rel}:{line}: T_STR 只能在 core/string.cpp / "
+                           f"vm_exec.cpp CONCAT 链分配（非 ASCII 串的码点长度槽）")
+            elif not re.search(r"\bpyl_str_alloc_size\s*\(", stmt):
+                out.append(f"[R25 T_STR 分配门禁] {rel}:{line}: T_STR 分配大小须经 pyl_str_alloc_size")
+    return out
+
+
+def load_src_files():
+    """防再发检查的源码面：src/{core,runtime,vm,host} 的 .cpp/.h + src/pyl.h（顺序稳定）。"""
+    src_files = []
+    for sub in ("core", "runtime", "vm", "host"):
+        d = ROOT / "src" / sub
+        for p in sorted(d.glob("*.cpp")) + sorted(d.glob("*.h")):
+            src_files.append((str(p), p.read_text(encoding="utf-8")))
+    src_files.append((str(PYL_H), PYL_H.read_text(encoding="utf-8")))
+    return src_files
+
+
 def main():
     h_text = strip_comments(PYL_H.read_text(encoding="utf-8"))
     gc_text = GC_CPP.read_text(encoding="utf-8")
@@ -1014,12 +1051,7 @@ def main():
         print(f"  {n}")
 
     # ---- 防再发检查（R5-R8）----
-    src_files = []
-    for sub in ("core", "runtime", "vm", "host"):
-        d = ROOT / "src" / sub
-        for p in sorted(d.glob("*.cpp")) + sorted(d.glob("*.h")):
-            src_files.append((str(p), p.read_text(encoding="utf-8")))
-    src_files.append((str(PYL_H), PYL_H.read_text(encoding="utf-8")))
+    src_files = load_src_files()
 
     print("\n---- 防再发检查（R5 _tmp 构造窗/R7 StrBuf/R8 OP 裸 base 写"
           "/R9 _tmp 元组实参窗/R10 unpin 后使用/R11 半建窗）----")
@@ -1037,6 +1069,8 @@ def main():
     # R22 本地 setjmp 统一走 pyl_land_recover / R23 native 下标读参须做 nargs 校验（2026-11-26 第二轮审计）
     r22 = check_local_setjmp_recover()
     r23 = check_native_nargs()
+    # R25 T_STR 分配门禁（2026-12-22 Str 码点长度槽）：分配点集中在 string.cpp + CONCAT 链
+    r25 = check_str_alloc_gate(src_files)
     # R13（notneedpin 标记一致性）已退役（2026-11-27，用户裁定）：`// notneedpin` 标记连同
     # 分类器的标记校验、动态审计一并移除；规则编号不前移，R14 起保持原号
     try:
@@ -1062,7 +1096,7 @@ def main():
           f"R13 已退役；R14 命中 {len(r14)}{'' if R14_ENABLED else '（未启用）'}；R15 命中 {len(r15)}；"
           f"R16 命中 {len(r16)}；R17 命中 {len(r17)}；R18 命中 {len(r18)}；R19 已退役；"
           f"R20 已退役；R21 命中 {len(r21)}；R22 命中 {len(r22)}；R23 命中 {len(r23)}；"
-          f"R24 命中 {len(r24)}")
+          f"R24 命中 {len(r24)}；R25 命中 {len(r25)}")
     fails.extend(r5r6)
     fails.extend(r7)
     fails.extend(r8)
@@ -1079,6 +1113,7 @@ def main():
     fails.extend(r22)
     fails.extend(r23)
     fails.extend(r24)
+    fails.extend(r25)
 
     if fails:
         print("\n==== 未覆盖（需处置：补保护 / 豁免写理由）====")

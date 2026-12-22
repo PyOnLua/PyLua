@@ -163,7 +163,7 @@ class OldSpace {
         uint32_t obj_size;     // 槽位尺寸（class 尺寸或大对象对齐尺寸）
         uint32_t obj_count;    // 槽数（小页 capacity/obj_size；大页 1）
         uint32_t alloc_cursor; // 小页尚未发放的槽位上界
-        uint32_t free_head;    // 空闲槽链头（UINT32_MAX=空；链指针存槽内前 4B）
+        uint32_t free_head;    // 空闲槽链头（UINT32_MAX=空；链指针存槽内偏移 sizeof(GCObject) 的 4B，不碰对象头）
         uint32_t live_count;
         uint16_t class_id; // 0..kOldNumClasses-1 或 kOldLargeClass
         uint8_t in_sweep;

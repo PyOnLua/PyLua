@@ -119,7 +119,7 @@ static void m01_finalize(void* user, Value v) {
   M01FinState* st = static_cast<M01FinState*>(user);
   st->calls++;
   GCObject* o = v_is_ptr(v) ? v_ptr(v) : nullptr;
-  if (o && (o->marked & OBJ_FORWARDED)) st->saw_forwarded = true;
+  if (o && hb_is_forwarded(o)) st->saw_forwarded = true;
   if (st->calls == 1 && o && st->heap->is_young(o)) st->saw_young = true;
   if (st->calls == 1) {
     st->alloc->fail = false;
@@ -355,8 +355,10 @@ int main() {
     assert(a && b && c);
     assert(sp.object_start_for(a) == a);
     assert(sp.object_start_for(reinterpret_cast<char*>(a) + 7) == a);
-    // b 的对象头位与 b+16 在同一 64-bit word 内且位于指针之前（旧实现取 >= bit 会漏）。
-    assert(sp.object_start_for(reinterpret_cast<char*>(b) + 16) == b);
+    // b 的对象头位与 b+8（负载首字；8 字节头轮起 Box = 16B）在同一 64-bit word 内且位于指针之前
+    //（旧实现取 >= bit 会漏）。
+    assert(sp.object_start_for(reinterpret_cast<char*>(b) + 8) == b);
+    assert(sizeof(Box) == 16 && sp.object_start_for(reinterpret_cast<char*>(b) + 16) == c); // 下一对象起点不回溯
     // c+1056 已跨到下一个 alloc_bits word，须向前回扫上一 word 的最高位。
     assert(sp.object_start_for(reinterpret_cast<char*>(c) + 1056) == c);
     assert(sp.object_start_for(reinterpret_cast<char*>(c) + 1999) == c);

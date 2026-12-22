@@ -79,12 +79,13 @@ static Value sy_getsizeof(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     if (!v_is_ptr(v))
         return pyl_int(vm, 8);
     GCObject *o = v_ptr(v);
-    // 字符串族按逻辑长度报大小：分配尺寸会按 8 字节对齐，短串（''/'abc'）会得到同一数字，
-    // 违背 getsizeof 的单调语义。
+    // 字符串族按逻辑长度报大小：分配尺寸会按 16 字节对齐，短串（''/'abc'）会得到同一数字，
+    // 违背 getsizeof 的单调语义。非 ASCII 串多算尾部的码点长度槽（4 字节）。
     int64_t sz;
-    if (o->tt == T_STR)
-        sz = (int64_t)sizeof(Str) + (int64_t)((Str *)o)->len + 1;
-    else if (o->tt == T_BYTES)
+    if (o->tt == T_STR) {
+        Str *st = (Str *)o;
+        sz = (int64_t)sizeof(Str) + (int64_t)st->len + 1 + ((st->h.marked & GC_ASCII) ? 0 : kStrCpSlotBytes);
+    } else if (o->tt == T_BYTES)
         sz = (int64_t)sizeof(Bytes) + (int64_t)((Bytes *)o)->len;
     else
         sz = o->size;

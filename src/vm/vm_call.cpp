@@ -657,8 +657,6 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
     }
     case PK_DECCTX:
         return dec_ctx_construct(vm, args_base, nargs, kw);
-    case PK_U32STR:
-        return u32str_ctor(vm, args_base, nargs, kw);
     case PK_CSVDIALECT:
         return csv_dialect_construct(vm, args_base, nargs, kw);
     case PK_CSVREADER:

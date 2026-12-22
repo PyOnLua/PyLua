@@ -301,6 +301,14 @@ class Heap {
         return young_.object_start_for(p) == p;
     }
 
+#ifdef PYLUA_APICHECK
+    // 转发不变量（旧副本的头是指针类型条目：tt == T_FORWARD，其后 56 位是 Next 指针）：
+    //   post=false：搬迁之后、年轻代清扫之前——转发条目的 Next 必须是合法对象地址、不指向自己、
+    //               目标自身不再是转发条目；
+    //   post=true ：清扫之后——旧副本已回收，任何仍被枚举到的对象都不得还是转发条目。
+    void verify_forwarding(bool post);
+#endif
+
     // APICHECK：NoGCGuard 计数。
     void enter_no_gc() noexcept {
 #ifdef PYLUA_APICHECK
@@ -356,6 +364,9 @@ class Heap {
     static void finalizer_scan_cb(void *ctx, GCObject *obj);
     static void pin_all_cb(void *ctx, GCObject *obj);
     static void destroy_young_cb(void *ctx, GCObject *obj);
+#ifdef PYLUA_APICHECK
+    static void verify_forward_cb(void *ctx, GCObject *obj);
+#endif
 
     Allocator alloc_;
     HeapConfig cfg_;
@@ -390,6 +401,9 @@ class Heap {
     bool no_move_ = false;
     bool destroyed_ = false;
     bool remembered_overflow_ = false;
+#ifdef PYLUA_APICHECK
+    bool fw_post_ = false; // verify_forwarding：当前是清扫后复查
+#endif
 
     uint8_t current_white_ = 0; // 0/1；本轮死色（白位翻转）
     uint8_t mark_epoch_ = 0;    // 1..3；增量 major 标记代际

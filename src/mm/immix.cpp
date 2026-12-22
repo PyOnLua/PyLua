@@ -505,7 +505,6 @@ GCObject *ImmixSpace::allocate_in(ImmixBlock *b, TypeTag tt, size_t size, bool z
     // 新架构契约：默认分配清零；搬迁路径（zero=false）由调用方紧接 memcpy 覆写。
     if (zero)
         std::memset(obj, 0, size);
-    obj->next = nullptr;
     obj->size = static_cast<uint32_t>(size);
     obj->tt = tt;
     obj->marked = kAgeNew;
@@ -809,7 +808,7 @@ void ImmixSpace::sweep(Heap &heap) {
                     const uint32_t off = ((word << 6) + bit) * static_cast<uint32_t>(kObjectAlign);
                     auto *obj = reinterpret_cast<GCObject *>(reinterpret_cast<uint8_t *>(b) + off);
                     obj->marked &= static_cast<uint16_t>(
-                        ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_REMEMBERED | OBJ_EPOCH_MASK));
+                        ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_REMEMBERED | OBJ_EPOCH_MASK));
                     obj->marked |= heap.current_white();
                     live_bytes_ += obj->size;
                 }
@@ -843,13 +842,10 @@ void ImmixSpace::sweep(Heap &heap) {
                 const uint32_t off = ((word << 6) + bit) * static_cast<uint32_t>(kObjectAlign);
                 auto *obj = reinterpret_cast<GCObject *>(reinterpret_cast<uint8_t *>(b) + off);
 
-                if (obj->marked & HB_FORWARDED) {
-                    // 已复制到别处：本块内是死内存，payload 所有权已转移。
+                if (obj->tt == T_FORWARD) {
+                    // 已复制到别处（头是指针类型转发条目）：本块内是死内存，payload 所有权已转移。
+                    // 它的 size 已在 evacuate/resurrect 时经 note_forwarded 扣账，这里只清分配位。
                     block_clear_alloc_bit(b, off);
-                    if (used_bytes_ >= obj->size)
-                        used_bytes_ -= obj->size;
-                    if (object_count_)
-                        --object_count_;
                     continue;
                 }
 
@@ -884,7 +880,7 @@ void ImmixSpace::sweep(Heap &heap) {
                         b->line_mark[l] = kLineLive;
                 }
                 obj->marked &= static_cast<uint16_t>(
-                    ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_REMEMBERED | OBJ_EPOCH_MASK));
+                    ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_REMEMBERED | OBJ_EPOCH_MASK));
                 obj->marked |= heap.current_white();
                 // 每存活一轮年龄 +1 级（封顶 3）：Heap::evacuate 按 promote_after_minors 读取。
                 {
@@ -946,7 +942,7 @@ void ImmixSpace::clear_marks(uint8_t white) noexcept {
                 const uint32_t off = ((word << 6) + bit) * static_cast<uint32_t>(kObjectAlign);
                 auto *obj = reinterpret_cast<GCObject *>(reinterpret_cast<uint8_t *>(b) + off);
                 obj->marked &= static_cast<uint16_t>(
-                    ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_REMEMBERED | OBJ_EPOCH_MASK));
+                    ~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_REMEMBERED | OBJ_EPOCH_MASK));
                 obj->marked |= white;
             }
         }

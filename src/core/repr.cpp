@@ -177,13 +177,11 @@ static Str *bytes_escape(VM &vm, const uint8_t *p, uint32_t n) {
     return sb.finish(vm, false);
 }
 
-// dunder 返回值收口：__repr__/__str__ 必须返回 str（CPython 同；u32str 为内部文本形态，转 str）。
+// dunder 返回值收口：__repr__/__str__ 必须返回 str（CPython 同）。
 // 旧版直接 pyl_strvalue(r) 会：非 str 实例 → 再次进 __repr__ → C 栈无限递归 SIGSEGV。
 static Str *dunder_text(VM &vm, Value r, const char *which) {
     if (v_is_ptr(r) && v_ptr(r)->tt == T_STR)
         return (Str *)v_ptr(r);
-    if (v_is_ptr(r) && v_ptr(r)->tt == T_U32STR)
-        return pyl_u32str_to_str(vm, (U32Str *)v_ptr(r));
     pyl_error(vm, EXC_TYPE, "%s returned non-string (type %s)", which, pyl_type_name(vm, r));
 }
 
@@ -244,10 +242,6 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
         return dec_to_repr(vm, (Decimal *)o);
     case T_STR:
         return str_escape(vm, (Str *)o);
-    case T_U32STR: {
-        Str *s = pyl_u32str_to_str(vm, (U32Str *)o);
-        return str_escape(vm, s);
-    }
     case T_BYTES:
         return bytes_escape(vm, (const uint8_t *)((Bytes *)o)->data, ((Bytes *)o)->len);
     case T_BYTEARRAY: { // bytearray(b'..') 包裹形态（CPython 一致）
@@ -713,9 +707,6 @@ Str *pyl_strvalue(VM &vm, Value v) {
     PYL_APICHECK_VALUE(vm, v, "pyl_strvalue");
     if (v_is_ptr(v) && v_ptr(v)->tt == T_STR)
         return (Str *)v_ptr(v);
-    if (v_is_ptr(v) && v_ptr(v)->tt == T_U32STR) {
-        return pyl_u32str_to_str(vm, (U32Str *)v_ptr(v));
-    }
     if (v_is_ptr(v) && v_ptr(v)->tt == T_DECIMAL)
         return dec_to_str(vm, (Decimal *)v_ptr(v));
     if (v_is_ptr(v) && v_ptr(v)->tt == T_INSTANCE) {

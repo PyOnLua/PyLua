@@ -50,13 +50,12 @@ def run_f():
 
 print("F", run_f())
 
-# ---------- G. u32str 互转后的 ASCII 位 ----------
+# ---------- G. 派生串的 ASCII 位（切片/拼接/join 产物） ----------
 def run_g():
-    u = u32str("ascii")
-    v = str(u)
-    w = u32str("汉字")
-    x = str(w)
-    return (v, v[2], len(w), x, x[1], u32str("中")[0])
+    v = ("a" + "ascii")[1:]
+    w = "汉字"
+    x = "".join([w[0], w[1]])
+    return (v, v[2], len(w), x, x[1], "中"[0])
 
 print("G", run_g())
 

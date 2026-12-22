@@ -828,8 +828,6 @@ static void gc_mark_roots(VM &vm, bool minor) {
     gc_mark_obj(vm, &vm.diag_cache_path);               // 诊断回显路径缓存（借自 Proto.source；str_eq 读悬垂即 UAF）
     for (uint32_t i = 0; i < vm.small_int_strs_hi; i++) // 整数缓存已用上界（避免每轮固定扫 8208 槽）
         gc_mark_obj(vm, &vm.small_int_strs[i]);
-    for (uint32_t i = 0; i < vm.small_cp_strs_hi; i++) // 单码点 u32str 缓存（0..127，懒填上界）
-        gc_mark_obj(vm, &vm.small_cp_strs[i]);
     for (uint32_t i = 0; i < vm.small_char_strs_hi; i++) // ASCII 单字符常驻单例（0..127，不回收）
         gc_mark_obj(vm, &vm.small_char_strs[i]);
     for (int i = 0; i < RID_COUNT; i++)
@@ -1388,10 +1386,10 @@ static void gc_free_memview(VM &vm, GCObject *o) {
     if (m->released || !v_is_ptr(m->owner))
         return;
     GCObject *own = v_ptr(m->owner);
-    // 死亡视图不再被遍历，其 owner 槽没经搬迁写回：按转发指针取幸存副本，
+    // 死亡视图不再被遍历，其 owner 槽没经搬迁写回：按转发条目（指针类型 tag）取幸存副本，
     // 否则 counted 的 exports 会落到 from-space（回收后计数永不归零）。
-    if (own && (own->marked & mm::OBJ_FORWARDED))
-        own = static_cast<GCObject *>(own->next);
+    if (own && mm::hb_is_forwarded(own))
+        own = mm::hb_get_forward(own);
     if (!own)
         return;
     if (own->tt == T_BYTEARRAY)
@@ -1441,8 +1439,8 @@ static void gc_before_sweep(void *user, bool major) {
         MemView *m = (MemView *)o;
         if (!m->released && v_is_ptr(m->owner)) {
             GCObject *own = v_ptr(m->owner);
-            if (own && (own->marked & mm::OBJ_FORWARDED))
-                own = static_cast<GCObject *>(own->next);
+            if (own && mm::hb_is_forwarded(own))
+                own = mm::hb_get_forward(own);
             if (own) {
                 if (own->tt == T_BYTEARRAY)
                     ((ByteArray *)own)->exports--;
@@ -1650,7 +1648,6 @@ static bool gc_type_movable(TypeTag tt) {
     case T_WRAPPER:
     case T_STR:
     case T_BYTES:
-    case T_U32STR:
         return true;
     default:
         return false;
@@ -1774,7 +1771,6 @@ static void gc_register_builtins_static() {
     gc_register_type(T_PLUGIN, "plugin", gc_trav_plugin, gc_free_plugin);
     gc_register_type(T_DECIMAL, "decimal", gc_trav_none, gc_free_decimal);
     gc_register_type(T_DECCTX, "decctx", gc_trav_decctx, gc_free_none);
-    gc_register_type(T_U32STR, "u32str", gc_trav_none, gc_free_none);
     gc_register_type(T_CSVDIALECT, "csvdialect", gc_trav_csvdialect, gc_free_none);
     gc_register_type(T_CSVREADER, "csvreader", gc_trav_csvreader, gc_free_csvreader);
     gc_register_type(T_CSVWRITER, "csvwriter", gc_trav_csvwriter, gc_free_none);
@@ -2483,7 +2479,8 @@ void gc_apicheck_value(VM &vm, Value v, const char *where, const void *slot) {
         std::fprintf(stderr, "[apicheck] %s: null pointer Value\n", where);
         std::abort();
     }
-    if ((reinterpret_cast<uintptr_t>(o) & (alignof(GCObject) - 1)) != 0) {
+    // 对象整体按 kObjectAlign(16) 对齐（alignof(GCObject) 自 v11 起只有 4，不能再用它判）。
+    if ((reinterpret_cast<uintptr_t>(o) & (mm::kObjectAlign - 1)) != 0) {
         std::fprintf(stderr, "[apicheck] %s: misaligned pointer Value %p\n", where, (void *)o);
         std::abort();
     }

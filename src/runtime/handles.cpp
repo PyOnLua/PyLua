@@ -207,7 +207,7 @@ uint64_t abi_handle_identity(VM &vm, pyl_value h) {
     if (v_is_ptr(v)) {
         // 契约：字符串/字节为内容哈希族（同内容同身份），其余为稳定身份号。
         const uint8_t tt = v_ptr(v)->tt;
-        if (tt == T_STR || tt == T_BYTES || tt == T_U32STR)
+        if (tt == T_STR || tt == T_BYTES)
             return pyl_hash(vm, v);
         return gc_obj_uid(vm, v_ptr(v));
     }

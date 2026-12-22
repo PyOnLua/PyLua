@@ -823,7 +823,7 @@ static Value js_loads(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
         else if (n >= 2 && p[0] == 0xFE && p[1] == 0xFF)
             enc = "utf-16";
         s = pyl_codec_decode(vm, p + skip, n - skip, pyl_str_c(vm, enc), nullptr);
-    } else if (v_is_ptr(ARG(0)) && (v_ptr(ARG(0))->tt == T_STR || v_ptr(ARG(0))->tt == T_U32STR)) {
+    } else if (v_is_ptr(ARG(0)) && v_ptr(ARG(0))->tt == T_STR) {
         s = pyl_strvalue(vm, ARG(0));
     } else {
         pyl_error(vm, EXC_TYPE, "the JSON object must be str, bytes or bytearray, not %s", pyl_type_name(vm, ARG(0)));

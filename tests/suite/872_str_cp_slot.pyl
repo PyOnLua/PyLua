@@ -1,0 +1,101 @@
+# 872_str_cp_slot —— Str 尾部码点长度槽（GCObject 8 字节头轮，2026-12-22）
+# 非 ASCII 串在 NUL 后带 uint32 码点长度槽：len() 首次算好写回、之后 O(1)；槽在对象内随 GC 搬迁；
+# 拼接 / repeat / join / 切片建完即填。这里按 CPython 语义对拍：建串路径的结果先过 GC 再取 len()，
+# 再与逐码点参考解比较。除第 3 段（sys.getsizeof 口径）外 CPython 可直接运行。
+import gc
+import sys
+
+ZH = "中文测试"             # 3 字节码点
+MIX = "a中b😀c文d e"        # 1 / 3 / 4 字节混排
+EMOJI = "😀🙃"              # 4 字节码点
+
+
+def build(s):
+    out = {}
+    out["cat"] = s + s
+    out["chain"] = "a" + s + "b" + s
+    out["rep"] = s * 3
+    out["join"] = s.join(["x", "y", "z"])
+    out["joingen"] = "-".join(x for x in s.split("a"))
+    out["cont"] = s[1:-1]
+    out["step"] = s[::2]
+    out["rev"] = s[::-1]
+    out["upper"] = s.upper()
+    out["decode"] = s.encode("utf-8").decode("utf-8")
+    out["fmt"] = "%s|%s" % (s, s)
+    return out
+
+
+# ---- 1) 建串路径：结果建完先过一遍 GC（槽随对象搬迁/晋升），再取 len() / 逐码点 ----
+bases = [ZH, MIX, EMOJI, ZH * 7, MIX * 13, (ZH + "x" + EMOJI) * 5]
+n = 0
+for base in bases:
+    r = build(base)
+    gc.collect()
+    ref = list(base)
+    exp = {
+        "cat": ref + ref,
+        "chain": ["a"] + ref + ["b"] + ref,
+        "rep": ref * 3,
+        "join": ["x"] + ref + ["y"] + ref + ["z"],
+        "joingen": list("-".join(base.split("a"))),
+        "cont": ref[1:-1],
+        "step": ref[::2],
+        "rev": ref[::-1],
+        "upper": list(base.upper()),
+        "decode": ref,
+        "fmt": ref + ["|"] + ref,
+    }
+    for name in sorted(r):
+        val, want = r[name], exp[name]
+        assert len(val) == len(want), (base, name, len(val), len(want))
+        assert list(val) == want, (base, name)
+        assert val == "".join(want), (base, name)
+        assert len(val) == len(want)            # 再次取值（走槽）
+        if want:
+            assert val[0] == want[0] and val[-1] == want[-1]
+            assert val[1:-1] == "".join(want[1:-1])
+        n += 1
+print("build-ok %d" % n)
+
+# ---- 2) len() 幂等 + 槽随搬迁：同一串在多轮 GC 前后取值一致 ----
+s = ZH * 1000
+a = len(s)
+gc.collect()
+assert len(s) == a == 4000
+big = [(ZH * (i + 1))[::3] for i in range(200)]
+gc.collect()
+gc.collect()
+for i, t in enumerate(big):
+    src = ZH * (i + 1)
+    assert len(t) == len(list(src)[::3]) and t == src[::3], (i, len(t))
+# 容错解码口径：每个非法字节一个 U+FFFD，len() 与逐码点一致
+bad = b"a\xff\xfeb".decode("utf-8", "replace")
+assert len(bad) == 4 and list(bad) == ["a", "\ufffd", "\ufffd", "b"] and bad[1:-1] == "\ufffd\ufffd"
+print("gc-ok")
+
+# ---- 3) sys.getsizeof：非 ASCII 串比同字节数的 ASCII 串多 4 字节（尾部码点长度槽；PyOnLua 口径）----
+na = ZH * 10
+asc = "a" * len(na.encode("utf-8"))
+d = sys.getsizeof(na) - sys.getsizeof(asc)
+assert d == 4, d
+print("sizeof-ok")
+
+# ---- 4) 侧表：启用前后 len() / 下标 / 切片一致（码点数取自槽，条目 cplen 与槽一致）----
+def side(s):
+    f = getattr(s, "_enable_side_table", None)
+    if f is not None:
+        assert f() is True, len(s.encode("utf-8"))
+    return s
+
+
+w = MIX * 20
+assert len(w) == len(list(MIX * 20))
+w2 = side((w + "x")[:-1])        # 另一对象：先启用侧表，再首次取 len()
+assert len(w2) == len(w) and w2[5] == w[5] and w2[3:40] == w[3:40] and w2[::-2] == w[::-2]
+w3 = side((MIX * 21 + "y")[:-1])  # 先 len() 后启用侧表
+assert len(w3) == len(list(MIX * 21))
+side(w3)
+assert len(w3) == len(w3) and w3[7] == list(MIX * 21)[7] and w3[::5] == "".join(list(MIX * 21)[::5])
+print("side-ok")
+print("872 ok")

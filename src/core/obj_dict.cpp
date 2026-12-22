@@ -128,8 +128,6 @@ uint64_t hash_plain(VM &vm, Value v) {
         return bytes_hash_lazy((Bytes *)o);
     case T_MEMVIEW:
         return ((MemView *)o)->hash;
-    case T_U32STR:
-        return ((U32Str *)o)->hash; // 同文本 str 同值（键/元素互通）
     default:
         return mix64(gc_obj_uid(vm, o)); // 函数/原生/模块等：惰性稳定身份号（跨搬迁不变）
     }
@@ -913,7 +911,7 @@ bool dict_del(VM &vm, Handle<Dict> hd, Value k) {
 }
 
 // ---- 字符串键专用变体 ----
-// 探测核：哈希取 k->hash（= pyl_hash(T_STR)；u32str 同文本同哈希）
+// 探测核：哈希取 k->hash（= pyl_hash(T_STR)）
 static int32_t dict_probe_str(VM &vm, Dict *d, Str *k, uint32_t *slot) {
     if (d->elive == 0)
         return -1;
@@ -924,8 +922,7 @@ static int32_t dict_probe_str(VM &vm, Dict *d, Str *k, uint32_t *slot) {
             Value ek = d->entries[ei].k;
             if (v_is_ptr(ek)) {
                 GCObject *o = v_ptr(ek);
-                if ((o->tt == T_STR && str_eq((Str *)o, k)) ||
-                    (o->tt == T_U32STR && u32str_eq_str(vm, (U32Str *)o, k))) {
+                if (o->tt == T_STR && str_eq((Str *)o, k)) {
                     *slot = j;
                     return (int32_t)ei;
                 }
@@ -960,7 +957,7 @@ bool dict_get_str_internal(VM &vm, Handle<Dict> hd, Str *k, Value *out) {
     return true;
 }
 // 无临时 Str 的字符串键查找：按 <a><sep><b> 字节流直接 FNV 探测（sep 插入由 has_sep 控制）。
-// 只匹配 T_STR 键（类注册表/显式 classes 表键均为 Str；U32Str 键不在该调用域）。
+// 只匹配 T_STR 键（类注册表/显式 classes 表键均为 Str）。
 static bool dict_probe_str_parts(Dict *d, const char *a, uint32_t an, bool has_sep, char sep, const char *b,
                                  uint32_t bn, Value *out) {
     if (!d || d->elive == 0 || !d->index)

@@ -818,79 +818,6 @@ static void test_fiber_executor() {
   mark("[fexec] done\n");
 }
 
-// u32str（2026-11-24 u32str 轮）：C 层锁死跨类型不变式——同文本 u32str 与 str 的 hash
-// 必须相等（dict 键/set 元素互通的根基；参照串由本测自带的独立 UTF-8 编码器产出，
-// 不依赖被测的 pyl_u32str_to_str——它只是把 hash 抄过去，不能自证）；再在 stress+poison
-// 下跑方法级脚本（split/partition/join/replace 的构造窗）
-static void test_u32str() {
-  {
-    VM* vm = vm_create();
-    vm->gc.freeze++;
-    const uint32_t cps[5] = {'a', 0x4E2D, 0x1F600, 'b', 'c'};
-    char utf8[16];
-    uint32_t n = 0;
-    for (uint32_t cp : cps) {  // 独立 UTF-8 编码器（参照串：a中😀bc = 10 字节 5 码点）
-      if (cp < 0x80) utf8[n++] = (char)cp;
-      else if (cp < 0x800) {
-        utf8[n++] = (char)(0xC0 | (cp >> 6)); utf8[n++] = (char)(0x80 | (cp & 0x3F));
-      } else if (cp < 0x10000) {
-        utf8[n++] = (char)(0xE0 | (cp >> 12)); utf8[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        utf8[n++] = (char)(0x80 | (cp & 0x3F));
-      } else {
-        utf8[n++] = (char)(0xF0 | (cp >> 18)); utf8[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
-        utf8[n++] = (char)(0x80 | ((cp >> 6) & 0x3F)); utf8[n++] = (char)(0x80 | (cp & 0x3F));
-      }
-    }
-    CHECK(n == 10);
-    Str* s = pyl_str_new(*vm, utf8, n, false);
-    U32Str* u = pyl_new_u32str(*vm, cps, 5);
-    CHECK(u->len == 5);                        // len = 码点数
-    // 非驻留 str 自 2026-12-21 起建串不算哈希（首次取用时现算），比较须经 str_hash_lazy
-    CHECK(u->hash == str_hash_lazy(s));        // 同文本 hash 相等
-    CHECK(memcmp(u->data, cps, 5 * 4) == 0);
-    U32Str* u2 = pyl_u32str_from_str(*vm, s);  // str → u32str
-    CHECK(u2->len == 5 && u2->hash == str_hash_lazy(s) && u32str_cmp(u, u2) == 0);
-    Str* back = pyl_u32str_to_str(*vm, u);     // u32str → str（NUL 终止 + hash 同值）
-    CHECK(back->len == n && memcmp(back->data, utf8, n) == 0 && back->data[n] == 0 &&
-          back->hash == str_hash_lazy(s));
-    CHECK(u32str_eq_str(*vm, u, s) && u32str_cmp_str(u, s) == 0);
-    U32Str* ux = pyl_u32str_concat(*vm, u, pyl_new_u32str(*vm, cps, 1));
-    CHECK(ux->len == 6 && u32str_cmp(ux, u) > 0 && u32str_cmp_str(ux, s) > 0);
-    CHECK(pyl_u32str_repeat(*vm, u, 3)->len == 15 && pyl_u32str_repeat(*vm, u, 0)->len == 0);
-    U32Str* sl = pyl_u32str_slice(*vm, u, 4, 1, -1);  // u[4:1:-1] = c b 😀
-    CHECK(sl->len == 3 && sl->data[0] == 'c' && sl->data[1] == 'b' && sl->data[2] == 0x1F600);
-    const uint32_t ca[2] = {'c', 'a'};       // 逆序：不在串内（c 是末字符）
-    CHECK(u32str_contains(u, cps + 1, 2) && !u32str_contains(u, ca, 2));  // "中😀" in u
-    U32Str* mid = pyl_u32str_slice(*vm, u, 1, 3, 1);   // u[1:3] = 中😀
-    CHECK(mid->len == 2 && u32str_in_str(s, mid) && u32str_contains_strneedle(*vm, u, s));
-    // 值语义：经 Value 层咽喉点（dict 键互通所走的同一条路）
-    Value uv = v_ptrv(u);
-    CHECK(v_is_u32str(uv) && pyl_prim_kind(*vm, uv) == PK_U32STR);
-    CHECK(pyl_hash(*vm, uv) == pyl_hash(*vm, v_ptrv(s)));
-    CHECK(pyl_eq(*vm, uv, v_ptrv(s)) && pyl_eq(*vm, v_ptrv(s), uv));
-    CHECK(pyl_len(*vm, uv) == 5 && pyl_truthy(*vm, uv) && !pyl_truthy(*vm, v_ptrv(pyl_new_u32str(*vm, nullptr, 0))));
-    vm->gc.freeze--;
-    vm_destroy(vm);
-  }
-  {
-    VM* vm = vm_create();
-    vm->gc.stress = 1;   // 构造窗显影位：stress + poison（单跑 stress 会骗绿）
-    const char* src =
-        "u = u32str('a\\u4e2d\\U0001F600bc') * 40\n"
-        "acc = 0\n"
-        "for i in range(60):\n"
-        "    acc += len(u.split('a')) + len(u.partition('\\u4e2d')[2]) + len(u.rsplit('c', 3))\n"
-        "    acc += len(u.replace('bc', 'x')) + ord(str(u[i])) + len(u[i:i + 7] + 'q')\n"
-        "    acc += len(u32str('-').join([u[:5], 'k', u[-3:]]))\n"
-        "assert acc > 0\n"
-        "assert u == 'a\\u4e2d\\U0001F600bc' * 40\n"
-        "print('u32str-ok')\n";
-    int rc = pyl_run_source(*vm, src, (uint32_t)strlen(src), "<u32test>");
-    CHECK(rc == 0);
-    vm_destroy(vm);
-  }
-}
-
 // 白盒诊断（定义在 src/core/gc.cpp；不进 pyl.h）：未注册 tag 数（0=完整；buf 可 null）。
 namespace pyl {
 int gc_registry_missing(char* buf, int cap);
@@ -1527,8 +1454,7 @@ static void test_gc_coroots_oom() {
 //  ② 备注键（实例/元组）入表 → generic==1；经 _str 变体插入触发多次扩容、删除触发
 //     压缩——rehash 走备注、不调 __hash__（带计数的 __hash__ 计数不变），之后通用查找
 //     仍全部命中。若 rehash 重算哈希，计数会随每次扩容跳 40
-//  ③ _str 查找命中 u32str 条目（文本等价、同哈希），反向亦然
-//  ④ 有意的语义收窄：_str 查找不调实例键的 __eq__（native 字符串键表里的实例键不再
+//  ③ 有意的语义收窄：_str 查找不调实例键的 __eq__（native 字符串键表里的实例键不再
 //     可能被字符串键命中；脚本层 d["x"] 仍走通用函数）
 static void test_dict_memo_str() {
   mark("[dms] enter\n");
@@ -1612,20 +1538,7 @@ static void test_dict_memo_str() {
             "for i in range(50):\n"
             "    ok = ok and t[(i, i + 1)] == i\n"
             "assert ok\n") == 0);
-  // ③ u32str 键
-  Dict* u = pyl_new_dict(*vm);
-  uint32_t p_u = gc_pin(*vm, v_ptrv(u));
-  Str* abc = pyl_str_c(*vm, "abc");
-  Value uv = v_ptrv(pyl_u32str_from_str(*vm, abc));
-  uint32_t p_uv = gc_pin(*vm, uv);
-  dict_set(*vm, ::pyl::root_arg(*vm, u), uv, v_int48(5));
-  CHECK(dict_get_str(*vm, ::pyl::root_arg(*vm, u), abc, &out) && v_int(out) == 5);  // str 键命中 u32str 条目
-  dict_set_str(*vm, ::pyl::root_arg(*vm, u), abc, v_int48(6));                      // 同一逻辑键：覆写
-  CHECK(u->elive == 1);
-  CHECK(dict_get(*vm, ::pyl::root_arg(*vm, u), uv, &out) && v_int(out) == 6);       // u32str 键命中 str 条目
-  CHECK(dict_find_index_str(*vm, ::pyl::root_arg(*vm, u), abc) == 0);
-  CHECK(dict_del_str(*vm, ::pyl::root_arg(*vm, u), abc) && u->elive == 0);
-  // ④ 有意的语义收窄：_str 查找不调实例键的 __eq__（是否恰好同桶取决于哈希位，这里
+  // ③ 有意的语义收窄：_str 查找不调实例键的 __eq__（是否恰好同桶取决于哈希位，这里
   //    只钉变体自己的性质——不命中、且一次 __eq__ 都没调；不断言通用路径的行为）
   CHECK(run("eqcalls = [0]\n"
             "class E:\n"
@@ -1645,7 +1558,7 @@ static void test_dict_memo_str() {
   dict_set_str(*vm, ::pyl::root_arg(*vm, e), x, v_int48(2));  // _str 写入不匹配实例键 → 新增条目
   CHECK(e->elive == 2 && dict_get_str(*vm, ::pyl::root_arg(*vm, e), x, &out) && v_int(out) == 2);
   CHECK(v_int(eqcalls->items[0]) == 0);
-  uint32_t pins[] = {p_eq, p_e, p_uv, p_u, p_t, p_calls, p_keys, p_d, p_plain, p_env};
+  uint32_t pins[] = {p_eq, p_e, p_t, p_calls, p_keys, p_d, p_plain, p_env};
   for (uint32_t p : pins) gc_unpin(*vm, p);
   vm_destroy(vm);
   mark("[dms] done\n");
@@ -2937,30 +2850,203 @@ static void test_str_new_lazy_hash() {
 }
 
 // 定长直建（pyl_str_alloc/pyl_str_finalize）：半建窗内是合法空串；收尾后内容、ASCII 标志、懒哈希
-// 与 pyl_str_raw 同口径；单字节 ASCII 结果回落常驻单例。
+// 与 pyl_str_raw 同口径；单字节 ASCII 结果回落常驻单例。may_non_ascii 决定是否带尾部码点长度槽。
 static void test_str_alloc_finalize() {
   mark("[str-alloc] enter\n");
   VM* vm = vm_create();
-  Str* s = pyl_str_alloc(*vm, 5);
+  Str* s = pyl_str_alloc(*vm, 5, false);
   CHECK(s->len == 0 && s->data[0] == 0 && s->hash == 0);
   memcpy(s->data, "hello", 5);
   Str* r = pyl_str_finalize(*vm, s, 5, true);
   CHECK(r == s && r->len == 5 && r->data[5] == 0 && memcmp(r->data, "hello", 5) == 0);
   CHECK((r->h.marked & GC_ASCII) && !(r->h.marked & GC_HASH_OK) && r->hash == 0);
   CHECK(!(r->h.marked & GC_INTERNED));
+  CHECK(!pyl_str_has_cp_slot(r));  // ASCII：无槽
   CHECK(str_hash_lazy(r) == str_hash("hello", 5));
   static const char zh[] = "\xe4\xb8\xad\xe6\x96\x87"; // "中文"
-  Str* u = pyl_str_alloc(*vm, 6);
+  Str* u = pyl_str_alloc(*vm, 6, true);
   memcpy(u->data, zh, 6);
   CHECK(pyl_str_finalize(*vm, u, 6, false) == u); // ascii=false 不置标志
-  CHECK(!(u->h.marked & GC_ASCII) && pyl_str_cplen_vm(*vm, u) == 2);
-  Str* one = pyl_str_alloc(*vm, 1);
+  CHECK(!(u->h.marked & GC_ASCII) && pyl_str_has_cp_slot(u));
+  CHECK(pyl_str_cp_slot_get(u) == 0);  // 槽清零 = 尚未计算
+  CHECK(pyl_str_cplen_vm(*vm, u) == 2 && pyl_str_cp_slot_get(u) == 2);  // 首次慢路径算好写回
+  CHECK(pyl_str_cplen_vm(*vm, u) == 2);                                   // 再次取值走槽
+  // may_non_ascii=true 而结果实际是 ASCII：槽空着不用，GC_ASCII 照置
+  Str* a = pyl_str_alloc(*vm, 3, true);
+  memcpy(a->data, "abc", 3);
+  CHECK(pyl_str_finalize(*vm, a, 3, true) == a);
+  CHECK((a->h.marked & GC_ASCII) && !pyl_str_has_cp_slot(a) && pyl_str_cplen_vm(*vm, a) == 3);
+  Str* one = pyl_str_alloc(*vm, 1, false);
   one->data[0] = 'a';
   CHECK(pyl_str_finalize(*vm, one, 1, true) == pyl_str_c(*vm, "a")); // 常驻单例
-  Str* e = pyl_str_finalize(*vm, pyl_str_alloc(*vm, 0), 0, true);
+  Str* e = pyl_str_finalize(*vm, pyl_str_alloc(*vm, 0, false), 0, true);
   CHECK(e->len == 0 && e->data[0] == 0);
   vm_destroy(vm);
   mark("[str-alloc] done\n");
+}
+
+// GCObject 8 字节头（2026-12-22）：布局断言 + 指针类型转发条目（tt = T_FORWARD，其后 56 位是 Next
+// 指针，旧副本的头字段随之失效）+ 最小对象（Int64：8B 头 + 8B 负载 = 16B）搬迁后值不变。
+static void test_gcobj_header_layout() {
+  mark("[gcobj-header] enter\n");
+  CHECK(sizeof(GCObject) == 8 && sizeof(Str) == 16 && sizeof(Bytes) == 16 && sizeof(Int64) == 16);
+  CHECK(offsetof(GCObject, tt) == 0 && offsetof(GCObject, flags) == 1 && offsetof(GCObject, marked) == 2 &&
+        offsetof(GCObject, size) == 4);
+  CHECK(offsetof(Str, hash) == 8 && offsetof(Str, len) == 12 && offsetof(Str, data) == 16);
+  // 转发条目：整个头字 = T_FORWARD | (Next << 8)，读写可逆、可覆盖；tag 不在类型表区间内
+  alignas(16) unsigned char buf[32] = {};
+  auto* o = reinterpret_cast<GCObject*>(buf);
+  GCObject dummy;
+  GCObject dummy2;
+  mm::hb_set_forward(o, &dummy);
+  CHECK(mm::hb_is_forwarded(o) && o->tt == T_FORWARD);
+  CHECK(mm::hb_get_forward(o) == &dummy);
+  mm::hb_set_forward(o, &dummy2);
+  CHECK(mm::hb_get_forward(o) == &dummy2 && mm::hb_get_forward(o) != &dummy);
+  CHECK(!mm::hb_is_forwarded(&dummy) && T_FORWARD >= T_COUNT);
+  VM* vm = vm_create();
+  vm->main_co.vs.slots[0] = pyl_int(*vm, (int64_t)1 << 50);  // 超出 int48：堆上 Int64
+  stack_raise_top(&vm->main_co, 1, 1);
+  Int64* io = (Int64*)v_ptr(vm->main_co.vs.slots[0]);
+  CHECK(io->h.tt == T_INT64 && io->h.size == 16 && io->v == ((int64_t)1 << 50));
+  gc_minor(*vm);
+  gc_minor(*vm);
+  gc_full(*vm);
+  io = (Int64*)v_ptr(vm->main_co.vs.slots[0]);
+  CHECK(io->h.tt == T_INT64 && io->h.size == 16 && io->v == ((int64_t)1 << 50));
+  stack_shrink_top(&vm->main_co, 0);
+  vm_destroy(vm);
+  mark("[gcobj-header] done\n");
+}
+
+// Str 尾部码点长度槽：非 ASCII 串在 NUL 后带 uint32 槽，len() 首次慢路径算好写回、之后 O(1)；
+// 槽在对象内随搬迁走；非法 UTF-8 按容错口径；侧表启用前后一致（码点数取自槽，条目 cplen 与槽一致）。
+static void test_str_cp_slot() {
+  mark("[str-cp-slot] enter\n");
+  VM* vmp = vm_create();
+  VM& vm = *vmp;
+  auto make_utf8 = [&](int n_cp) {
+    std::string out;
+    for (int i = 0; i < n_cp; i++) out += "\xE4\xB8\xAD";  // 中：3B/码点
+    return pyl_str_new(vm, out.data(), (uint32_t)out.size(), false);
+  };
+  // 1) 裸字节建串：槽清零，首次 len() 慢路径算好写回，再次 O(1)
+  Str* s = make_utf8(30);
+  CHECK(!(s->h.marked & GC_ASCII) && pyl_str_has_cp_slot(s));
+  CHECK(s->h.size >= pyl_str_alloc_size(s->len, true) && s->data[s->len] == 0);
+  CHECK(pyl_str_cp_slot_get(s) == 0);
+  CHECK(pyl_str_cplen_vm(vm, s) == 30 && pyl_str_cp_slot_get(s) == 30);
+  CHECK(pyl_str_cplen_vm(vm, s) == 30);
+  // 驻留路径（gc_alloc_old）同口径
+  static const char zh[] = "\xe4\xb8\xad\xe6\x96\x87\xe4\xb8\xad\xe6\x96\x87";
+  Str* in = pyl_str_new(vm, zh, 12, true);
+  CHECK(pyl_str_has_cp_slot(in) && pyl_str_cplen_vm(vm, in) == 4 && pyl_str_cp_slot_get(in) == 4);
+  Str* a = pyl_str_new(vm, "abc", 3, false);
+  CHECK((a->h.marked & GC_ASCII) && !pyl_str_has_cp_slot(a) && pyl_str_cplen_vm(vm, a) == 3);
+  // 2) 挂根搬迁：头字段/内容/槽值都随对象走
+  vm.main_co.vs.slots[0] = v_ptrv(s);
+  stack_raise_top(&vm.main_co, 1, 1);
+  gc_minor(vm);
+  gc_minor(vm);
+  s = (Str*)v_ptr(vm.main_co.vs.slots[0]);
+  CHECK(s->h.tt == T_STR && !(s->h.marked & GC_ASCII) && s->len == 90 && s->data[90] == 0);
+  CHECK(pyl_str_cp_slot_get(s) == 30 && memcmp(s->data, "\xE4\xB8\xAD", 3) == 0);
+  stack_shrink_top(&vm.main_co, 0);
+  // 3) 非法 UTF-8（容错口径：每个非法字节一个 U+FFFD）：首次与再次一致
+  static const char bad[] = "a\xFF\xFEb";
+  Str* b = pyl_str_raw(vm, bad, 4);
+  uint32_t c1 = pyl_str_cplen_vm(vm, b);
+  CHECK(c1 == 4 && pyl_str_cplen_vm(vm, b) == c1 && pyl_str_cp_slot_get(b) == c1);
+  // 4) 侧表：启用时码点数取自槽（条目 cplen 与槽一致），启用前后 len() 一致
+  Str* big = make_utf8(100);
+  CHECK(pyl_str_cplen_vm(vm, big) == 100);
+  CHECK(pyl_str_pos_enable(vm, big));
+  CHECK(pyl_str_cp_slot_get(big) == 100 && pyl_str_cplen_vm(vm, big) == 100);
+  Str* big2 = make_utf8(100);
+  CHECK(pyl_str_pos_enable(vm, big2));  // 槽尚未计算时启用
+  CHECK(pyl_str_cp_slot_get(big2) == 100 && pyl_str_cplen_vm(vm, big2) == 100);
+  vm_destroy(vmp);
+  mark("[str-cp-slot] done\n");
+}
+
+// 码点槽的建串路径：拼接（CONCAT 链 / pyl_arith）、repeat、join、连续与步长切片（含侧表）建完
+// 槽即最终码点数（顺手填值，未经 len() 触发）；结果实际是 ASCII 时不带槽；getsizeof 多算 4。
+static void test_str_cp_slot_paths() {
+  mark("[str-cp-slot-paths] enter\n");
+  VM* vm = vm_create();
+  Dict* env = pyl_new_dict(*vm);
+  uint32_t pe = gc_pin(*vm, v_ptrv(env));
+  auto run = [&](const char* s) {
+    env = (Dict*)v_ptr(vm->co->roots[pe]);
+    return pyl_run_source_env(*vm, s, (uint32_t)strlen(s), "<cp-slot-test>", ::pyl::root_arg<Dict>(*vm, env));
+  };
+  CHECK(run("z = chr(0x4e2d) * 10\n"
+            "def f(x, y):\n"
+            "    return x + y\n"
+            "c1 = z + z\n"  // CONCAT 链（2 段）
+            "c2 = 'a' + z + 'b'\n"  // CONCAT 链（3 段）
+            "c3 = z * 3\n"
+            "c4 = z.join(['x', 'y'])\n"
+            "c5 = z[1:8]\n"
+            "c6 = z[::2]\n"
+            "c7 = z[::-1]\n"
+            "c8 = z[8:2:-2]\n"
+            "c9 = f(z, z)\n"  // OP_ADD → pyl_arith 的两段式拼接
+            "c10 = 'x' + 'y' + 'z'\n"  // 纯 ASCII 链
+            "c11 = (chr(0x4e2d) + 'abc')[1:]\n"  // 非 ASCII 源切出 ASCII 结果
+            "w = chr(0x4e2d) * 40\n"
+            "assert w._enable_side_table() is True\n"
+            "c12 = w[::3]\n"
+            "c13 = w[2:20]\n"
+            "d = b'\\xe4\\xb8\\xad\\xe6\\x96\\x87'.decode()\n") == 0);
+  auto slot_of = [&](const char* name, uint32_t want, bool ascii) {
+    Str* k = pyl_str_c(*vm, name);
+    Value v;
+    CHECK(dict_get_str(*vm, ::pyl::root_arg<Dict>(*vm, env), k, &v));
+    Str* s = (Str*)v_ptr(v);
+    CHECK(((s->h.marked & GC_ASCII) != 0) == ascii);
+    if (ascii) {
+      CHECK(!pyl_str_has_cp_slot(s) && pyl_str_cplen_vm(*vm, s) == want);
+      return;
+    }
+    CHECK(pyl_str_has_cp_slot(s));
+    CHECK(pyl_str_cp_slot_get(s) == want);  // 顺手填值：未经 len() 槽已是最终值
+    CHECK(pyl_str_cplen_vm(*vm, s) == want);
+  };
+  slot_of("z", 10, false);
+  slot_of("c1", 20, false);
+  slot_of("c2", 12, false);
+  slot_of("c3", 30, false);
+  slot_of("c4", 12, false);
+  slot_of("c5", 7, false);
+  slot_of("c6", 5, false);
+  slot_of("c7", 10, false);
+  slot_of("c8", 3, false);
+  slot_of("c9", 20, false);
+  slot_of("c10", 3, true);
+  slot_of("c11", 3, true);
+  slot_of("c12", 14, false);
+  slot_of("c13", 18, false);
+  { // decode 产物不顺手填值（解码器不计数）：槽为 0，首次 len() 算好写回
+    Str* k = pyl_str_c(*vm, "d");
+    Value v;
+    CHECK(dict_get_str(*vm, ::pyl::root_arg<Dict>(*vm, env), k, &v));
+    Str* s = (Str*)v_ptr(v);
+    CHECK(!(s->h.marked & GC_ASCII) && pyl_str_has_cp_slot(s) && pyl_str_cp_slot_get(s) == 0);
+    CHECK(pyl_str_cplen_vm(*vm, s) == 2 && pyl_str_cp_slot_get(s) == 2);
+  }
+  // 脚本侧语义 + getsizeof（非 ASCII 串多算尾部 4 字节槽）
+  CHECK(run("import sys\n"
+            "assert len(z) == 10 and len(c1) == 20 and len(c2) == 12 and len(c3) == 30\n"
+            "assert len(c4) == 12 and len(c5) == 7 and len(c6) == 5 and len(c7) == 10 and len(c8) == 3\n"
+            "assert list(c7) == [chr(0x4e2d)] * 10 and list(c8) == [chr(0x4e2d)] * 3\n"
+            "assert c11 == 'abc' and len(d) == 2 and len(c12) == 14 and len(c13) == 18\n"
+            "ascii30 = 'a' * len(z.encode('utf-8'))\n"
+            "assert sys.getsizeof(z) - sys.getsizeof(ascii30) == 4\n"
+            "assert sys.getsizeof(c11) == sys.getsizeof('abc')\n") == 0);
+  gc_unpin(*vm, pe);
+  vm_destroy(vm);
+  mark("[str-cp-slot-paths] done\n");
 }
 
 // semispace/Immix 搬迁核验：NEW→to-space→晋升 OLD→不再搬；根槽地址随搬迁更新，值不变。
@@ -4003,7 +4089,7 @@ static void test_dirty_chunk_dict() {
   mark("[dirtydict] done\n");
 }
 
-// W6b：短命 str/bytes/u32str 进年轻代并可搬迁；驻留/侧表/memoryview 借用固定地址。
+// W6b：短命 str/bytes 进年轻代并可搬迁；驻留/侧表/memoryview 借用固定地址。
 static void test_young_strings() {
   mark("[ystr] enter\n");
   VM* vmp = vm_create();
@@ -4043,15 +4129,6 @@ static void test_young_strings() {
     gc_minor(vm);
     CHECK(v_ptr(scope.get(bslot)) == (GCObject*)by);  // memoryview 导出固定地址
     CHECK(memcmp(mv->data, btxt, blen) == 0);
-
-    U32Str* u = pyl_u32str_from_str(vm, moved);
-    CHECK(u && vm.gc.heap->is_young((GCObject*)u));
-    auto us = scope.slot(v_ptrv(u));
-    gc_minor(vm);
-    Value uv2 = scope.get(us);
-    CHECK(v_is_ptr(uv2) && v_ptr(uv2)->tt == T_U32STR);
-    U32Str* u2 = (U32Str*)v_ptr(uv2);
-    CHECK(u2->len == moved->len);  // ASCII 串码点数=字节数
   }
   vm_destroy(vmp);
   mark("[ystr] done\n");
@@ -6361,8 +6438,6 @@ static void test_audit16_p2() {
               "assert m is not None and m.span() == (2, 2)\n"
               "assert re.search('(?<=a|bc)', 'xbc').start() == 3\n"
               "assert re.search('(?<=ab|中)', '中').start() == 1\n"
-              "assert str(u32str('ab').translate({97: u32str('XY')})) == 'XYb'\n"
-              "assert str(u32str('abc').translate({(1, 2): 'q', 97: u32str('Z')})) == 'Zbc'\n"
               "import thread_shared as ts\n"
               "aq = ts.array('Q', 2)\n"
               "aq.store(0, 10)\n"
@@ -6995,11 +7070,12 @@ static void test_str_slice_bounds() {
 
 static void test_str_side_table() {
   mark("[str-side-table] enter\n");
-  CHECK(sizeof(GCObject) == 16);
-  CHECK(offsetof(GCObject, tt) == 12);
-  CHECK(offsetof(GCObject, flags) == 13);
-  CHECK(offsetof(GCObject, marked) == 14);
-  CHECK(sizeof(Str) == 24);
+  CHECK(sizeof(GCObject) == 8);
+  CHECK(offsetof(GCObject, tt) == 0);
+  CHECK(offsetof(GCObject, flags) == 1);
+  CHECK(offsetof(GCObject, marked) == 2);
+  CHECK(offsetof(GCObject, size) == 4);
+  CHECK(sizeof(Str) == 16);
   VM* vmp = vm_create();
   VM& vm = *vmp;
   auto make_utf8 = [&](int n_cp) {
@@ -9249,7 +9325,6 @@ int main(int argc, char** argv) {
   {"executor_broken_wait", test_executor_broken_wait},
   {"fiber_event_payload_owner", test_fiber_event_payload_owner},
     {"gc_registry", test_gc_registry},
-    {"u32str", test_u32str},
     {"embed_roots", test_embed_roots},
     {"host_native_owner_init", test_host_native_owner_init},
     {"classbinder_dict_gc", test_classbinder_dict_gc},
@@ -9288,6 +9363,9 @@ int main(int argc, char** argv) {
     {"gc_large_only_major", test_gc_large_only_major},
     {"str_new_lazy_hash", test_str_new_lazy_hash},
     {"str_alloc_finalize", test_str_alloc_finalize},
+    {"gcobj_header_layout", test_gcobj_header_layout},
+    {"str_cp_slot", test_str_cp_slot},
+    {"str_cp_slot_paths", test_str_cp_slot_paths},
     {"half_built_proto", test_half_built_proto},
     {"function_attrs", test_function_attrs},
     {"plc_meta_roundtrip", test_plc_meta_roundtrip},

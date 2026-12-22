@@ -13,7 +13,7 @@
         （2026-12-17 Phase 2 契约门禁扩围：此前仅 vm.cpp/object.cpp/loadlib.cpp）
   - 变量集合 = 函数形参/函数体内声明的可移动 GC 指针类型（与 gc_type_movable 同步：
         BigInt/Dict/Tuple/List/Set/Instance/Range/Slice/Iter/NatIter/Super/DictView/
-        MappingProxy/ByteArray/Array/Function/Bound/Wrapper/Str/Bytes/U32Str）；
+        MappingProxy/ByteArray/Array/Function/Bound/Wrapper/Str/Bytes）；
   - 若变量在可重入调用后（同一块/同一分支内）被 `v->`、`v[i]` 或 `v_ptr(v)` 解引用，
     且期间没有重新赋值、Root<Value>/RootScope::Slot 或地址锚根/gc_pin 刷新 → 报；
   - Rule 2 派生数据指针：从 `->data/->items/->entries/->slots/...` 取出的
@@ -42,7 +42,7 @@ SCAN_FILES = (
 # 可移动 GC 指针类型（全量：与 gc.cpp gc_type_movable 同步；非移动 Type/Proto/Module/
 # Coroutine/Upvalue/Native 等不在此）。
 MOV = (r"(?:BigInt|Dict|Tuple|List|Set|Instance|Range|Slice|Iter|NatIter|Super|DictView|"
-       r"MappingProxy|ByteArray|Array|Function|Bound|Wrapper|Str|Bytes|U32Str)")
+       r"MappingProxy|ByteArray|Array|Function|Bound|Wrapper|Str|Bytes)")
 DECL_RE = re.compile(rf"\b{MOV}\s*\*\s*&?\s*([A-Za-z_]\w*)")
 # dict_find_index_str 在 !generic 时是纯 memcmp 快路径，调用点均先判 generic，
 # 不列入可重入触发集合（generic 分支走 dict_get/set/del 会另行命中）。

@@ -7,6 +7,10 @@ keep = base + "k"             # 存活的大对象：回收后内容须完好
 s0 = gc.stats()
 for i in range(3000):         # 约 60 MB 大对象垃圾，期间几乎不分配小对象
     t = base + "y"
+# 采样前收口可能还在飞的增量 major：major 启动入口自带的 full-minor 已计入 minor_count，而
+# major_count 只在整轮完成时 +1——采样点落在 major 中途时会出现 minors == majors + 1 的假象
+# （2026-12-22 对象头缩到 8 字节后触发线挪动，循环结束时恰好停在 major 中途）。
+gc.collect()
 s1 = gc.stats()
 print(s1["major_count"] - s0["major_count"], s1["minor_count"] - s0["minor_count"],
       s1["old_bytes"], len(keep), keep[20000])

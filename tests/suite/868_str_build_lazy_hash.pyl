@@ -99,10 +99,4 @@ assert {p: i for i, p in enumerate(parts)}["567"] == 2
 assert hash(parts[2]) == hash("567") and parts[2] == "567"
 tbl = {("k%d" % i): i for i in range(2000)}    # 标识符形：驻留路径
 assert tbl["k1999"] == 1999 and tbl[("k%d" % 1999)] == 1999
-try:
-    _u32 = u32str
-except NameError:
-    _u32 = None
-if _u32 is not None:
-    assert hash(_u32(sl)) == hash(sl)
 print("868 ok")

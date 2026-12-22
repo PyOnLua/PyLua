@@ -541,6 +541,9 @@ void Heap::revive_in_sweep(GCObject *obj) noexcept {
 void Heap::mark_object(GCObject *obj) {
     if (!obj)
         return;
+    // 防御：转发条目不是对象——沿 Next 指针改标存活副本（它在搬迁时已入灰，这里通常直接命中返回）。
+    if (hb_is_forwarded(obj))
+        obj = hb_get_forward(obj);
     // 只有标记期（minor mark / 增量 major propagate+atomic）才能置灰入队列。
     // Idle 无收集上下文；MajorSweep 已过标记期，此时置灰的对象不会被传播，跨轮留下
     // 旧灰节点（审计-16 C1）。
@@ -571,6 +574,12 @@ void Heap::mark_value(Value *slot) {
     if (!obj)
         return;
 
+    // 先判转发：转发条目（tt == T_FORWARD）的 flags/marked/size 已被 Next 指针覆盖，不能再读。
+    if (hb_is_forwarded(obj)) {
+        *slot = v_ptrv(hb_get_forward(obj));
+        return;
+    }
+
     // 老年代：minor 不标记；major 正常标记（先判 OBJ_OLD 避免高频 young_.owns 查表）。
     if (hb_is_old(obj)) {
         if (phase_ == Phase::MinorMark)
@@ -580,10 +589,6 @@ void Heap::mark_value(Value *slot) {
     }
 
     if (ImmixBlock *blk = young_.block_of(obj)) {
-        if (obj->marked & OBJ_FORWARDED) {
-            *slot = v_ptrv(obj->next);
-            return;
-        }
         if (phase_ == Phase::MinorMark && !no_move_ && !(obj->marked & OBJ_PINNED) && !(obj->flags & OBJ_FLAG_FIXED)) {
             GCObject *moved = evacuate(obj, blk);
             *slot = v_ptrv(moved);
@@ -601,6 +606,13 @@ void Heap::mark_object_slot(GCObject **slot) {
         return;
     GCObject *obj = *slot;
 
+    // 先判转发（同 mark_value）：转发条目的其余头字段不可读。
+    if (hb_is_forwarded(obj)) {
+        *slot = hb_get_forward(obj);
+        return;
+    }
+
+    // 老年代：minor 不标记；major 正常标记（先判 OBJ_OLD 避免高频 young_.owns 查表）。
     if (hb_is_old(obj)) {
         if (phase_ == Phase::MinorMark)
             return;
@@ -609,10 +621,6 @@ void Heap::mark_object_slot(GCObject **slot) {
     }
 
     if (ImmixBlock *blk = young_.block_of(obj)) {
-        if (obj->marked & OBJ_FORWARDED) {
-            *slot = static_cast<GCObject *>(obj->next);
-            return;
-        }
         if (phase_ == Phase::MinorMark && !no_move_ && !(obj->marked & OBJ_PINNED) && !(obj->flags & OBJ_FLAG_FIXED)) {
             GCObject *moved = evacuate(obj, blk);
             *slot = moved;
@@ -647,6 +655,15 @@ bool Heap::try_pin_conservative(uintptr_t word) noexcept {
         GCObject *obj = young_.object_start_for(p);
         if (!obj)
             return false;
+        if (hb_is_forwarded(obj)) {
+            // 加固（不依赖"保守扫描先于搬迁"的顺序）：命中的是已转发的旧副本时，钉住并标记
+            // 存活副本，不把旧副本所在的行标成 LIVE。已晋升到老年代的副本不搬、无需 pin。
+            obj = hb_get_forward(obj);
+            if (hb_is_old(obj)) {
+                mark_object(obj);
+                return true;
+            }
+        }
 
         if ((phase_ == Phase::MinorMark || phase_ == Phase::Idle) && !(obj->marked & OBJ_PINNED)) {
             obj->marked |= OBJ_PINNED;
@@ -670,12 +687,13 @@ bool Heap::try_pin_conservative(uintptr_t word) noexcept {
 GCObject *Heap::evacuate(GCObject *obj, ImmixBlock *blk) {
     if (!obj)
         return nullptr;
+    // 必须最先判：转发条目的 marked/flags 已是地址字节，下面的 PINNED/FIXED 判定对它无意义。
+    if (hb_is_forwarded(obj))
+        return hb_get_forward(obj);
     if ((obj->marked & OBJ_PINNED) || (obj->flags & OBJ_FLAG_FIXED)) {
         young_.mark_lines(obj);
         return obj;
     }
-    if (obj->marked & OBJ_FORWARDED)
-        return static_cast<GCObject *>(obj->next);
 
     // 防御：已经在搬迁目标块里的对象（本轮已完成复制）绝不能再复制一次。
     if (!blk)
@@ -711,10 +729,9 @@ GCObject *Heap::evacuate(GCObject *obj, ImmixBlock *blk) {
 
     const bool promoted = hb_is_old(dst);
     std::memcpy(dst, obj, obj->size);
-    dst->next = nullptr; // 老年代页式分配：next 不作链指针（清掉源对象可能残留的值）
 
     const uint16_t keep =
-        static_cast<uint16_t>(obj->marked & ~(OBJ_COLOR_MASK | OBJ_AGE_MASK | OBJ_OLD | OBJ_FORWARDED | OBJ_REMEMBERED |
+        static_cast<uint16_t>(obj->marked & ~(OBJ_COLOR_MASK | OBJ_AGE_MASK | OBJ_OLD | OBJ_REMEMBERED |
                                               OBJ_PINNED | OBJ_EPOCH_MASK));
     uint32_t next_level = age_level + 1u;
     if (next_level > 3u)
@@ -743,15 +760,18 @@ GCObject *Heap::evacuate(GCObject *obj, ImmixBlock *blk) {
     if (hooks_.on_object_moved)
         hooks_.on_object_moved(hooks_.user, obj, dst);
 
-    obj->marked |= OBJ_FORWARDED;
-    obj->next = dst;
+    // 顺序约束：转发条目会覆盖旧副本的整个头（含 size），必须在上面两个还要读旧副本的钩子之后写；
+    // 写之前先把旧副本从年轻代账上扣除（条目不再保留 size，sweep 无从扣账）。
+    young_.note_forwarded(obj->size);
+    hb_set_forward(obj, dst);
 
     push_or_abort(gray_, dst);
     return dst;
 }
 
 GCObject *Heap::resurrect_finalizer(GCObject *obj) {
-    if (!obj || (obj->marked & (OBJ_FORWARDED | OBJ_FINALIZED)))
+    // 先判转发：已复制的旧副本不能再当对象读（其头已是转发条目）。
+    if (!obj || hb_is_forwarded(obj) || (obj->marked & OBJ_FINALIZED))
         return obj;
 
     const TypeDescriptor &td = type_of(obj->tt);
@@ -768,10 +788,9 @@ GCObject *Heap::resurrect_finalizer(GCObject *obj) {
     }
 
     std::memcpy(dst, obj, obj->size);
-    dst->next = nullptr;
     dst->flags &= static_cast<uint8_t>(~OBJ_FLAG_OLD_FINALIZABLE); // 已复活副本不再入候选表
     const uint16_t keep =
-        static_cast<uint16_t>(obj->marked & ~(OBJ_COLOR_MASK | OBJ_AGE_MASK | OBJ_OLD | OBJ_FORWARDED | OBJ_REMEMBERED |
+        static_cast<uint16_t>(obj->marked & ~(OBJ_COLOR_MASK | OBJ_AGE_MASK | OBJ_OLD | OBJ_REMEMBERED |
                                               OBJ_PINNED | OBJ_EPOCH_MASK));
     dst->marked = static_cast<uint16_t>(keep | OBJ_GRAY | epoch_bits(mark_epoch_) | OBJ_OLD | OBJ_AGE_OLD |
                                         OBJ_FINALIZABLE | OBJ_FINALIZED);
@@ -780,8 +799,9 @@ GCObject *Heap::resurrect_finalizer(GCObject *obj) {
     if (hooks_.on_object_moved)
         hooks_.on_object_moved(hooks_.user, obj, dst);
 
-    obj->marked |= OBJ_FORWARDED;
-    obj->next = dst;
+    // 顺序约束同 evacuate：转发条目覆盖旧副本整个头，必须在上面两个钩子之后写；先扣账。
+    young_.note_forwarded(obj->size);
+    hb_set_forward(obj, dst);
 
     if (td.traverse) {
         register_remembered(dst); // 复活副本先入集，首个 minor 再按子图过滤
@@ -843,6 +863,8 @@ void Heap::trace_roots() {
 void Heap::trace_object(GCObject *obj) {
     if (!obj)
         return;
+    if (hb_is_forwarded(obj)) // 防御：转发条目不是对象（新副本入灰时已单独压栈）
+        return;
     const TypeDescriptor &td = type_of(obj->tt);
     if (!td.traverse)
         return;
@@ -857,7 +879,7 @@ void Heap::propagate(size_t budget_bytes) {
             break;
         GCObject *obj = gray_.back();
         gray_.pop_back();
-        if (obj->marked & OBJ_FORWARDED)
+        if (hb_is_forwarded(obj))
             continue;
         obj->marked = static_cast<uint16_t>((obj->marked & ~OBJ_COLOR_MASK) | OBJ_BLACK);
         traced_slot_bytes_ = 0;
@@ -1014,7 +1036,9 @@ void Heap::filter_remembered() {
     for (GCObject *holder : remembered_) {
         if (!holder)
             continue;
-        if (is_marked_major(holder) && !(holder->marked & OBJ_FORWARDED)) {
+        if (hb_is_forwarded(holder))
+            continue; // 防御：转发条目不可读写（remembered_ 只含老对象，正常走不到）
+        if (is_marked_major(holder)) {
             push_or_abort(keep, holder);
         } else {
             holder->marked &= static_cast<uint16_t>(~OBJ_REMEMBERED);
@@ -1039,10 +1063,10 @@ void Heap::verify_barriers() {
     old_.for_each_with_sweep_flag([&](GCObject *holder, bool in_sweep) {
         if (!holder)
             return;
+        if (hb_is_forwarded(holder))
+            return;
         if (phase_ == Phase::MajorSweep && in_sweep && !is_marked_major(holder))
             return; // 本轮待扫死者
-        if (holder->marked & OBJ_FORWARDED)
-            return;
         const TypeDescriptor &td = type_of(holder->tt);
         if (!td.traverse || (td.flags & (kTypeRetraceAtomic | kTypeWeak)))
             return;
@@ -1070,7 +1094,7 @@ void Heap::finalizer_scan_cb(void *ctx, GCObject *obj) {
     auto *heap = static_cast<Heap *>(ctx);
     if (!obj)
         return;
-    if (obj->marked & (OBJ_FORWARDED | OBJ_FINALIZED))
+    if (hb_is_forwarded(obj) || (obj->marked & OBJ_FINALIZED))
         return;
     if (is_black(obj))
         return; // minor 存活
@@ -1105,6 +1129,29 @@ void Heap::destroy_young_cb(void *ctx, GCObject *obj) {
     if (td.free_payload)
         td.free_payload(*heap, obj);
 }
+
+#if defined(PYLUA_APICHECK)
+void Heap::verify_forward_cb(void *ctx, GCObject *obj) {
+    auto *heap = static_cast<Heap *>(ctx);
+    if (!hb_is_forwarded(obj))
+        return;
+    GCObject *dst = hb_get_forward(obj);
+    // 转发目标必须是活对象且自己不再是转发条目；清扫之后任何被枚举到的对象都不得还是转发条目。
+    if (heap->fw_post_ || !dst || dst == obj || hb_is_forwarded(dst) || !heap->is_valid_object_pointer(dst)) {
+        std::fprintf(stderr, "[pyl::mm] FATAL: forwarding invariant broken: obj=%p dst=%p post=%d\n", (void *)obj,
+                     (void *)dst, (int)heap->fw_post_);
+        std::abort();
+    }
+}
+
+void Heap::verify_forwarding(bool post) {
+    fw_post_ = post;
+    if (post)
+        for_each_object(&Heap::verify_forward_cb, this);
+    else
+        young_.for_each_collect_object(&Heap::verify_forward_cb, this);
+}
+#endif
 
 void Heap::resurrect_old_finalizers() {
     // 只扫老年代终结候选表（登记/晋升/动态补扫入表），不再遍历全部老对象。
@@ -1144,8 +1191,8 @@ void Heap::process_weak_slots() {
         if (!obj)
             continue;
 
-        if (obj->marked & OBJ_FORWARDED) {
-            *slot = v_ptrv(obj->next);
+        if (hb_is_forwarded(obj)) {
+            *slot = v_ptrv(hb_get_forward(obj));
             continue;
         }
 
@@ -1485,6 +1532,10 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
         process_weak_slots();
         propagate();
     }
+#if defined(PYLUA_APICHECK)
+    // 旧副本还在线（已是转发条目）时验证其 Next 指针；sweep 之后它们即被回收。
+    verify_forwarding(false);
+#endif
     if (hooks_.before_sweep)
         hooks_.before_sweep(hooks_.user, false);
     young_.sweep(*this);
@@ -1492,7 +1543,7 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
     // 5) 晋升到老年代的对象：清掉本轮颜色/运行时位，回白并置 OLD。
     // 保留 OBJ_REMEMBERED：它们刚入记忆集，下一轮 minor 再按“是否有幼年子对象”过滤。
     for (GCObject *obj : promoted_this_minor_) {
-        obj->marked &= static_cast<uint16_t>(~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_FORWARDED | OBJ_EPOCH_MASK));
+        obj->marked &= static_cast<uint16_t>(~(OBJ_COLOR_MASK | OBJ_PINNED | OBJ_EPOCH_MASK));
         obj->marked |= static_cast<uint16_t>(current_white_ | OBJ_OLD | OBJ_AGE_OLD);
     }
 
@@ -1532,6 +1583,9 @@ bool Heap::collect_minor(bool promote_all, bool no_move) {
     // 6) 终结回调必须在 GC 状态复位之后：回调是用户代码，可分配/触发 GC；
     // 若在 in_gc_/phase 未复位时抛出，GC 会永久卡死（后续回收全部跳过）。
     // 地址键代际必须在回调前推进：清扫/搬迁已完成，回调可能抛错跳过引擎侧后置收尾（审计-16 C3）。
+#if defined(PYLUA_APICHECK)
+    verify_forwarding(true);
+#endif
     minor_timer.stop(); // 暂停口径只计回收本体，不含终结器/后置回调的用户代码
     if (hooks_.on_collection_end)
         hooks_.on_collection_end(hooks_.user, false);
@@ -1704,6 +1758,9 @@ bool Heap::major_step(size_t budget_bytes) {
     // 终结回调在状态复位之后、try 之外：它是用户代码，允许合法抛 PylThrown。
     // 地址键代际必须在回调前推进（清扫已释放/复用老对象地址；审计-16 C3）。
     if (finished) {
+#if defined(PYLUA_APICHECK)
+        verify_forwarding(true);
+#endif
         if (hooks_.on_collection_end)
             hooks_.on_collection_end(hooks_.user, true);
         drain_finalizers();

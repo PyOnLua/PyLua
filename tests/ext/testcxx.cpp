@@ -158,7 +158,7 @@ pyl_value f_guard_probe(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs
   return api->new_int(vm, g_probe_dtor);
 }
 
-// ---- v8 同版本追加槽：byte_len 探针（str=字节数、u32str=现算、非文本 err） ----
+// ---- v8 同版本追加槽：byte_len 探针（str=字节数、非文本 err） ----
 pyl_value f_byte_len_probe(const pyl_ApiV1* api, pyl_vm* vm, uint32_t ab, int nargs,
                            pyl_kw* kw, void* user) {
   (void)ab; (void)kw; (void)user;
