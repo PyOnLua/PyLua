@@ -104,7 +104,7 @@ Heap::Heap(const Allocator &alloc, const HeapConfig &cfg)
 
     roots_.init(&alloc_, 64);
     young_.init(&alloc_, cfg_.initial_blocks ? cfg_.initial_blocks : (cfg_.disable_young ? 1u : 8u),
-                cfg_.max_blocks ? cfg_.max_blocks : 4096u, cfg_.chunk_bytes);
+                cfg_.max_blocks ? cfg_.max_blocks : 16384u, cfg_.chunk_bytes);
     old_.init(&alloc_, cfg_.disable_young, cfg_.conservative_stack);
 
     gray_.reserve(1024);
