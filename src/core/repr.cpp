@@ -586,12 +586,6 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
         return pyl_str_fmt(vm, "<Channel id=%d>", ((Channel *)o)->cid);
     case T_THREAD:
         return pyl_str_fmt(vm, "<Thread id=%d>", ((ThreadH *)o)->tid);
-    case T_CSVDIALECT:
-        return pyl_str_new(vm, "<_csv.Dialect object>", 21, false);
-    case T_CSVREADER:
-        return pyl_str_fmt(vm, "<_csv.reader object at %p>", (void *)o);
-    case T_CSVWRITER:
-        return pyl_str_fmt(vm, "<_csv.writer object at %p>", (void *)o);
     case T_PLUGIN: {
         PluginObj *po = (PluginObj *)o;
         const pyl_obj_hooks *hk = po->hooks;

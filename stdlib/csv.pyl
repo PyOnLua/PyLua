@@ -1,12 +1,13 @@
 # csv —— CSV 文件读写/嗅探（CPython 3.12 对齐）
-# 双层构成（2026-11-24 csv 轮，base64/decimal 同型分层）：本文件 = 公共 API 形状
-#（Dialect 脚本类/excel·excel_tab·unix_dialect/DictReader/DictWriter/Sniffer/注册表
-# 再导出）；解析/写出状态机在内置原生模块 _csv（T_CSVREADER/T_CSVWRITER/
-# T_CSVDIALECT 三对象）。import csv 触发本文件 → import _csv 缓存命中。
+# 双层构成（2026-11-24 csv 轮；2026-12-23 _csv 内核外置为 .pil 插件）：
+# 本文件 = 公共 API 形状（Dialect 脚本类/excel·excel_tab·unix_dialect/DictReader/
+# DictWriter/Sniffer/注册表再导出）；解析/写出状态机在外置原生模块 _csv.pil
+#（src/ext/csv/csv_core.cpp；Dialect/reader/writer 三个插件对象）。
+# import csv 触发本文件 → 加载 build/Lib/_csv.pil。
 #
 # 语义对齐要点（对拍 CPython 3.12）：
 # - reader 九态机/两遍 writer join/dialect 校验/注册表/field_size_limit 全在 _csv
-#   native（错误文案逐条对齐）；
+#   .pil 插件（错误文案逐条对齐）；
 # - 本层偏差改写：max(key=) 未实现 → 模块内 _maxby；dict.keys() - list → 先
 #   set(...)；complex 无内建 → float（CPython 3.10 同款兜底）；self.__class__ →
 #   type(self)；无 types 模块 → 去 __class_getitem__；正则占有量词（*+）本仓 re

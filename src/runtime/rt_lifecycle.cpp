@@ -141,8 +141,10 @@ Type *pyl_plugin_type(VM &vm, const pyl_obj_hooks *hooks) {
     gc_barrier(vm, (GCObject *)t, v_ptrv(t->dict)); // GCS_SWEEP 期 T_TYPE 以 OLD 出生：漏屏障则 OLD→幼年边不入记忆集
     t->prim_kind = (uint8_t)PK_PLUGIN;
     t->payload_kind = 0xFF;
-    // 与 PK_PLUGIN 表位对齐，另置 BASETYPE/HEAPTYPE：允许 class Sub(PluginType) 与类属性写入
-    t->tp_flags = 20738u | TFC_BASETYPE | TFC_HEAPTYPE;
+    // 与 PK_PLUGIN 表位对齐，另置 BASETYPE/HEAPTYPE：允许 class Sub(PluginType) 与类属性写入。
+    // 位值与 CPython 扩展类型一致（22400 = HAVE_GC|READY|BASETYPE|HEAPTYPE|IMMUTABLETYPE|
+    // DISALLOW_INSTANTIATION）；静态内置位(1<<1)不适用于动态堆类型。
+    t->tp_flags = (20738u & ~2u) | (1u << 7) | TFC_BASETYPE | TFC_HEAPTYPE;
     t->vm_flags = 0;
     t->mro_stamp = 0;
     t->mro_epoch = 0;
@@ -529,9 +531,6 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->prim_types[PK_PLUGIN] = new_prim_type(*vm, "plugin", PK_PLUGIN);
     vm->prim_types[PK_DECIMAL] = new_prim_type(*vm, "Decimal", PK_DECIMAL);
     vm->prim_types[PK_DECCTX] = new_prim_type(*vm, "Context", PK_DECCTX);
-    vm->prim_types[PK_CSVDIALECT] = new_prim_type(*vm, "Dialect", PK_CSVDIALECT);
-    vm->prim_types[PK_CSVREADER] = new_prim_type(*vm, "reader", PK_CSVREADER);
-    vm->prim_types[PK_CSVWRITER] = new_prim_type(*vm, "writer", PK_CSVWRITER);
     vm->prim_types[PK_MAPPINGPROXY] =
         new_prim_type(*vm, "mappingproxy", PK_MAPPINGPROXY); // 类 __dict__ 只读视图（typing 轮 3d-2）
     vm->prim_types[PK_REGEX] = new_prim_type(*vm, "Pattern", PK_REGEX);
@@ -562,8 +561,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
         PrimKind k;
         const char *mod = nullptr;
     } OWNED[] = {{PK_REGEX, "re"},       {PK_REMATCH, "re"},      {PK_DECIMAL, "decimal"},
-                 {PK_DECCTX, "decimal"}, {PK_WEAKREF, "weakref"}, {PK_CSVDIALECT, "_csv"},
-                 {PK_CSVREADER, "_csv"}, {PK_CSVWRITER, "_csv"},  {PK_SHARED, "thread_shared"}};
+                 {PK_DECCTX, "decimal"}, {PK_WEAKREF, "weakref"}, {PK_SHARED, "thread_shared"}};
     for (const auto &e : OWNED)
         dict_set_str(*vm, ::pyl::root_arg(*vm, vm->prim_types[e.k]->dict), pyl_str_c(*vm, "__module__"),
                      v_ptrv(pyl_str_c(*vm, e.mod)));
@@ -634,7 +632,6 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
                 {PK_SET, 4216066},         {PK_FILE, 22272},         {PK_REGEX, 21376},       {PK_REMATCH, 21376},
                 {PK_DICTVIEW, 20866},      {PK_BYTES, 138417410},    {PK_BYTEARRAY, 4199682}, {PK_CHANNEL, 20738},
                 {PK_THREAD, 20738},        {PK_PLUGIN, 20738},       {PK_DECIMAL, 22272},     {PK_DECCTX, 22272},
-                {PK_CSVDIALECT, 22044},   {PK_CSVREADER, 22400},   {PK_CSVWRITER, 22400},
                 {PK_MAPPINGPROXY, 20802},  {PK_DICTVALUES, 20866},   {PK_DICTITEMS, 20866},   {PK_PROPERTY, 21762},
                 {PK_CLASSMETHOD, 21762},   {PK_STATICMETHOD, 21762}, {PK_SLICE, 20738},       {PK_SUPER, 21762},
                 {PK_WEAKREF, 23810},       {PK_METHOD, 22914},       {PK_MEMVIEW, 20770},     {PK_ARRAY, 22304},
@@ -828,8 +825,8 @@ void vm_bootstrap(VM &vm) {
     rt_register_zlib(vm);
     rt_register_decimal_core(vm);
     // _base64 内核已外置为 .pil 插件（src/ext/base64；build.sh 产出到 build/Lib）
+    // _csv 内核已外置为 .pil 插件（src/ext/csv；build.sh 产出到 build/Lib）
     rt_register_cachestore_core(vm); // _cachestore 模块（缓存注解 store 内核；cache.pyl 前端懒载）
-    rt_register_csv(vm);
     rt_register_array_core(vm);
     rt_register_lru(vm);
     rt_register_fiber(vm);

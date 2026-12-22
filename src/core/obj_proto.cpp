@@ -2999,8 +2999,6 @@ Value pyl_getiter(VM &vm, Value v) {
         case T_FILE: // 文件即自身迭代器（耗尽语义同 Python）
         case T_COROUTINE:
             return v; // 生成器即迭代器
-        case T_CSVREADER:
-            return v;
         case T_MEMVIEW: { // 视图迭代（本次轮）：released/0 维/ND/不支持格式 → iter 时报
             MemView *m = (MemView *)v_ptr(v);
             mv_check_live(vm, m);
@@ -3026,9 +3024,9 @@ Value pyl_getiter(VM &vm, Value v) {
                 Value r = pyl_call(vm, f, &v, 1);
                 if (v_is_ptr(r)) {
                     uint8_t rt = v_ptr(r)->tt;
-                    // 与 T_TYPE 分支统一迭代器判定（M19）：natiter/file/csvreader/memview 均合法；
+                    // 与 T_TYPE 分支统一迭代器判定（M19）：natiter/file/memview 均合法；
                     // T_INSTANCE/T_MEMVIEW 的 __next__ 校验交给 pyl_iternext。
-                    if (rt == T_ITER || rt == T_NATITER || rt == T_COROUTINE || rt == T_FILE || rt == T_CSVREADER ||
+                    if (rt == T_ITER || rt == T_NATITER || rt == T_COROUTINE || rt == T_FILE ||
                         rt == T_INSTANCE || rt == T_MEMVIEW)
                         return r;
                 }
@@ -3062,7 +3060,7 @@ Value pyl_getiter(VM &vm, Value v) {
                     bool ok = false;
                     if (v_is_ptr(r)) {
                         uint8_t rt = v_ptr(r)->tt;
-                        if (rt == T_ITER || rt == T_NATITER || rt == T_COROUTINE || rt == T_FILE || rt == T_CSVREADER ||
+                        if (rt == T_ITER || rt == T_NATITER || rt == T_COROUTINE || rt == T_FILE ||
                             rt == T_INSTANCE || rt == T_MEMVIEW)
                             ok = true;
                     }
@@ -3224,12 +3222,6 @@ static IterNextStatus iternext_status(VM &vm, Value iter, Value *out, Value *exc
             return IterNextStatus::Exhausted; // 正常 return → 耗尽
         *out = r;
         return IterNextStatus::Got;
-    }
-    if (o->tt == T_CSVREADER) {
-        // reader 跨 csv_reader_next 内部的多次重入（输入迭代器 __next__
-        // 等）保活——不是"只传不留"（被调方在重入之间持续使用它），根保留
-        Root<Value> pi(vm, iter);
-        return csv_reader_next(vm, iter, out) ? IterNextStatus::Got : IterNextStatus::Exhausted;
     }
     if (o->tt == T_PLUGIN) { // v5：next 钩子——1=产出，0=耗尽；错误经 raise_exception 抛出
         PluginObj *po = (PluginObj *)o;

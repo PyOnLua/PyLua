@@ -294,6 +294,15 @@ set_target_properties(_complex PROPERTIES PREFIX "" SUFFIX ".pil"
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
 add_dependencies(_complex stdlib_lib)
 
+# ---- csv 原生核插件（2026-12-23 内核瘦身轮）：_csv.pil（stdlib/csv.pyl 底座）----
+add_library(_csv MODULE src/ext/csv/csv_core.cpp)
+pyl_ext_cxx(_csv)
+target_include_directories(_csv PRIVATE src)
+set_target_properties(_csv PROPERTIES PREFIX "" SUFFIX ".pil"
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Lib)
+add_dependencies(_csv stdlib_lib)
+
 # ---- SSL 原生核插件（2026-12-03）：_ssl.pil（运行期动态加载 OpenSSL 3.x）----
 add_library(_ssl MODULE src/ext/ssl/ssl_core.cpp)
 pyl_ext_cxx(_ssl)

@@ -723,23 +723,6 @@ static void gc_trav_super(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
     gc_mark_value(v, &sp->obj);
     gc_mark_value(v, &sp->bind); // 元类方法里 = 被实例化的类
 }
-// _csv：三对象脚本引用。
-static void gc_trav_csvdialect(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
-    CsvDialect *d = (CsvDialect *)o;
-    gc_mark_obj(v, &d->lineterminator);
-}
-static void gc_trav_csvreader(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
-    CsvReader *r = (CsvReader *)o;
-    gc_mark_value(v, &r->input_iter);
-    gc_mark_value(v, &r->dialect);
-    gc_mark_value(v, &r->fields);
-}
-static void gc_trav_csvwriter(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
-    CsvWriter *w = (CsvWriter *)o;
-    gc_mark_value(v, &w->write);
-    gc_mark_value(v, &w->dialect);
-}
-
 // 遍历由 mm::Heap 统一经 TypeDescriptor::traverse → gc_traverse_adapter 分派
 // （旧 engine-side traverse_obj 已随 Phase 2 协议转换删除）。
 
@@ -1193,7 +1176,6 @@ static void gc_free_shared(VM &, GCObject *o) {
         s->region = nullptr;
     }
 }
-static void gc_free_csvreader(VM &vm, GCObject *o) { gc_pf_free(vm, ((CsvReader *)o)->field, o); }
 static void gc_free_channel(VM &, GCObject *o) { pyl_channel_unref(((Channel *)o)->cid); }
 static void gc_free_thread(VM &, GCObject *o) { pyl_thread_unref(((ThreadH *)o)->tid); }
 
@@ -1504,9 +1486,6 @@ static void gc_register_builtins_static() {
     gc_register_type(T_PLUGIN, "plugin", gc_trav_plugin, gc_free_plugin);
     gc_register_type(T_DECIMAL, "decimal", gc_trav_none, gc_free_decimal);
     gc_register_type(T_DECCTX, "decctx", gc_trav_decctx, gc_free_none);
-    gc_register_type(T_CSVDIALECT, "csvdialect", gc_trav_csvdialect, gc_free_none);
-    gc_register_type(T_CSVREADER, "csvreader", gc_trav_csvreader, gc_free_csvreader);
-    gc_register_type(T_CSVWRITER, "csvwriter", gc_trav_csvwriter, gc_free_none);
     gc_register_type(T_MAPPINGPROXY, "mappingproxy", gc_trav_mappingproxy, gc_free_none);
     gc_register_type(T_MEMVIEW, "memview", gc_trav_memview, gc_free_memview);
     gc_register_type(T_FRAME, "frame", gc_trav_frame, gc_free_none);

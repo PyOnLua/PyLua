@@ -691,11 +691,6 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
     }
     case PK_DECCTX:
         return dec_ctx_construct(vm, args_base, nargs, kw);
-    case PK_CSVDIALECT:
-        return csv_dialect_construct(vm, args_base, nargs, kw);
-    case PK_CSVREADER:
-    case PK_CSVWRITER:
-        pyl_error(vm, EXC_TYPE, "cannot create '%s' instances", t->name ? t->name->data : "csv type");
     case PK_PLUGIN: // v5：插件类型只可由插件 new_object 产出；脚本侧直接实例化报错
         pyl_error(vm, EXC_TYPE, "cannot create '%s' instances", t->name ? t->name->data : "plugin");
     case PK_LIST: {

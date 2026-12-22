@@ -108,12 +108,6 @@ static PrimKind prim_kind(VM &vm, Value v) {
         return PK_DECIMAL;
     case T_DECCTX:
         return PK_DECCTX;
-    case T_CSVDIALECT:
-        return PK_CSVDIALECT;
-    case T_CSVREADER:
-        return PK_CSVREADER;
-    case T_CSVWRITER:
-        return PK_CSVWRITER;
     default:
         return PK_NONE;
     }
@@ -204,12 +198,6 @@ const char *pyl_type_name(VM &vm, Value v) {
         return "bytes";
     case T_BYTEARRAY:
         return "bytearray";
-    case T_CSVDIALECT:
-        return "Dialect";
-    case T_CSVREADER:
-        return "reader";
-    case T_CSVWRITER:
-        return "writer";
     case T_CHANNEL:
         return "threads.Channel";
     case T_THREAD:
@@ -2700,24 +2688,6 @@ static Value pyl_getattr_impl(VM &vm, Value obj, Str *name, bool use_getattr, bo
             return obj;
         if (str_eq(name, pyl_str_c(vm, "imag")))
             return pyl_int(vm, 0);
-    }
-    // _csv 三对象数据属性：Dialect 八参只读（csv_mod 拦截）+ reader.dialect/line_num + writer.dialect（未命中落方法表
-    // writerow/writerows）
-    if (v_is_ptr(obj) && v_ptr(obj)->tt == T_CSVDIALECT) {
-        Value av;
-        if (csv_dialect_getattr(vm, (CsvDialect *)v_ptr(obj), name, &av))
-            return av;
-    }
-    if (v_is_ptr(obj) && v_ptr(obj)->tt == T_CSVREADER) {
-        CsvReader *r = (CsvReader *)v_ptr(obj);
-        if (str_eq(name, pyl_str_c(vm, "dialect")))
-            return r->dialect;
-        if (str_eq(name, pyl_str_c(vm, "line_num")))
-            return pyl_int(vm, (int64_t)r->line_num);
-    }
-    if (v_is_ptr(obj) && v_ptr(obj)->tt == T_CSVWRITER) {
-        if (str_eq(name, pyl_str_c(vm, "dialect")))
-            return ((CsvWriter *)v_ptr(obj))->dialect;
     }
     // 调试帧对象属性（f_back/f_code/f_globals/f_locals/f_lineno/…）
     if (v_is_ptr(obj) && v_ptr(obj)->tt == T_FRAME) {

@@ -230,10 +230,6 @@ enum TypeTag : uint8_t {
     T_DECIMAL,
     T_DECCTX, // decimal Context：mpd 上下文参数（标量直存）+ flags/traps 集合视图 + capitals + with 语句 saved 槽（trav
               // 标记三个脚本引用）
-    T_CSVDIALECT,
-    T_CSVREADER,
-    T_CSVWRITER,
-    // Dialect（参数标量化直存）/reader（解析状态机，自身即迭代器）/writer（writerow 拼行调 write）
     T_MAPPINGPROXY, // 类的 __dict__ / vars(cls) 的只读视图（typing 轮 3d-2，尾部追加）
                     // 包一个 Dict*，读操作全部转发、写操作报 TypeError——CPython mappingproxy 同型
     T_MEMVIEW, // 内存视图 memoryview（尾部追加）：零拷贝共享 bytes/bytearray 数据面；owner 以 Value 持有（trav
@@ -935,37 +931,6 @@ struct DecCtx {
     uint8_t clamp;
     uint8_t capitals;
 };
-// ---- _csv 三对象 ----
-// Dialect：八参数标量化直存
-struct CsvDialect {
-    GCObject h;
-    uint32_t delimiter, quotechar, escapechar;
-    Str *lineterminator;
-    uint8_t doublequote, skipinitialspace, strict;
-    int32_t quoting;
-};
-// reader：input_iter（pyl_getiter 一次产物）/dialect/fields（当前行字段 list，逐行重建）为脚本引用（trav 挂根）
-struct CsvReader {
-    GCObject h;
-    Value input_iter;
-    Value dialect;
-    Value fields;
-    uint8_t *field;
-    uint32_t field_cap;
-    uint32_t field_len;
-    uint32_t field_blen;
-    uint8_t state;
-    uint8_t numeric_field;
-    uint32_t line_num;
-    uint32_t iter_seq;
-};
-// writer：write（构造期取到的 fileobj.write 绑定方法）/dialect 脚本引用
-struct CsvWriter {
-    GCObject h;
-    Value write;
-    Value dialect;
-};
-
 // 基础类型种类（type(x) / 方法表 / isinstance）
 enum PrimKind : uint8_t {
     PK_NONE = 0,
@@ -996,9 +961,6 @@ enum PrimKind : uint8_t {
     PK_PLUGIN,
     PK_DECIMAL,
     PK_DECCTX,
-    PK_CSVDIALECT,
-    PK_CSVREADER,
-    PK_CSVWRITER,
     PK_MAPPINGPROXY, // 类 __dict__ 只读视图（typing 轮 3d-2，尾部追加；方法表 methods.cpp）
     // 字典视图的三个类型 dict_keys / dict_values / dict_items（keys 沿用 PK_DICTVIEW；typing 轮 3d-3）
     PK_DICTVALUES,
@@ -2750,11 +2712,6 @@ void pyl_zip_destroy(VM &vm);                                           // vm_de
 void rt_register_zip(VM &vm);          // zipfile 底座 natives（__zip_* / __zipw_*；core/zip.cpp）
 void rt_register_zlib(VM &vm);         // zlib 模块（runtime/zlib_mod.cpp）
 void rt_register_decimal_core(VM &vm); // _decimal 模块（decimal 核心原语；runtime/decimal_mod.cpp）
-void rt_register_csv(VM &vm); // _csv 模块（csv 解析/写出内核；runtime/csv_mod.cpp；前端 stdlib/csv.pyl）
-// _csv 对象面（csv_mod.cpp；core/vm 经此委托，状态机不外泄）
-Value csv_dialect_construct(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
-bool csv_dialect_getattr(VM &vm, CsvDialect *d, Str *name, Value *out);
-bool csv_reader_next(VM &vm, Value reader, Value *out); // false=耗尽；错误经 pyl_error/csv_throw 上抛
 void rt_run_prelude(VM &vm);
 void pyl_load_stdlib(VM &vm);
 // 懒载内嵌回退：embed 构建下LAZY 名单模块无磁盘文件也可 import；非 embed 构建恒 nullptr
@@ -3000,9 +2957,6 @@ struct RootScope {
     PYL_KEEP_NONMOVING(ReMatch)
     PYL_KEEP_NONMOVING(Decimal)
     PYL_KEEP_NONMOVING(DecCtx)
-    PYL_KEEP_NONMOVING(CsvDialect)
-    PYL_KEEP_NONMOVING(CsvReader)
-    PYL_KEEP_NONMOVING(CsvWriter)
     PYL_KEEP_NONMOVING(Channel)
     PYL_KEEP_NONMOVING(ThreadH)
     PYL_KEEP_NONMOVING(WeakRef)
