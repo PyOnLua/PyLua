@@ -1,0 +1,54 @@
+# 886_threads_lazy_import — threads 模块懒导入回归
+# ① 仅 import threads 时不加载 asyncio/collections（降低线程子 VM bootstrap 成本）；
+# ② threads 基础 API 在懒导入下仍可用；
+# ③ asyncio 与 threads 的两种导入顺序都能接上 _threads_drain/_threads_waiting 钩子。
+import os
+import subprocess
+import sys
+
+BASE = 'build/_886_lazy'
+if not os.path.isdir(BASE):
+    os.mkdir(BASE)
+
+EXE = sys.executable
+
+def run(path):
+    r = subprocess.run(EXE + ' ' + path, capture_output=True)
+    out = r.stdout
+    if isinstance(out, bytes):
+        out = out.decode('utf-8', 'replace')
+    out = out.replace('\r\n', '\n').replace('\r', '\n')
+    return r.returncode, out.strip()
+
+def w(path, s):
+    f = open(path, 'w')
+    f.write(s)
+    f.close()
+
+p1 = os.path.join(BASE, 'probe1.pyl')
+w(p1, "import sys\n"
+      "import threads\n"
+      "print('lazy:', 'asyncio' not in sys.modules, 'collections' not in sys.modules)\n"
+      "ch = threads.channel()\n"
+      "threads.send(ch, 5)\n"
+      "print('chan:', threads.recv(ch))\n"
+      "print('api:', hasattr(threads, 'spawn'), hasattr(threads, 'arecv'), hasattr(threads, 'ajoin'))\n")
+
+p2 = os.path.join(BASE, 'probe2.pyl')
+w(p2, "import sys\n"
+      "import threads\n"
+      "import asyncio\n"
+      "print('hooks-then-aio:', asyncio._threads_drain is not None,\n"
+      "      asyncio._threads_waiting is not None)\n")
+
+p3 = os.path.join(BASE, 'probe3.pyl')
+w(p3, "import sys\n"
+      "import asyncio\n"
+      "import threads\n"
+      "print('hooks-aio-then:', asyncio._threads_drain is not None,\n"
+      "      asyncio._threads_waiting is not None)\n")
+
+print('p1:', *run(p1))
+print('p2:', *run(p2))
+print('p3:', *run(p3))
+print('886 ok')

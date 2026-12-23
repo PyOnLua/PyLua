@@ -1,7 +1,29 @@
 
-import serialize
-import asyncio
-import collections
+# 延迟导入：serialize / asyncio / collections 只在对应 API 首次使用时加载，
+# 降低线程子 VM bootstrap（每次 spawn 都要先装载本模块）的固定开销。
+_serialize_mod = None
+_deque_cls = None
+
+def _get_serialize():
+    global _serialize_mod
+    if _serialize_mod is None:
+        import serialize
+        _serialize_mod = serialize
+    return _serialize_mod
+
+def _get_deque():
+    global _deque_cls
+    if _deque_cls is None:
+        import collections
+        _deque_cls = collections.deque
+    return _deque_cls()
+
+def _attach_asyncio():
+    import asyncio
+    if getattr(asyncio, '_threads_drain', None) is None:
+        asyncio._threads_drain = _drain
+        asyncio._threads_waiting = _waiting
+    return asyncio
 
 class Closed(Exception):
     """channel 已关闭且已排空（recv 侧 EOF）。"""
@@ -10,6 +32,7 @@ class Closed(Exception):
 # loads 缺省自动查表；threads 无独立注册入口）。worker 模块级类另经
 # __th_mod_classes 自动收集（__th_main 合成：全局表 ∪ 模块类，同名以子侧为准）。
 def _cls_table(m):
+    serialize = _get_serialize()
     t = {}
     g = serialize.registry()          # 全局表基底（只读）
     for k in g:
@@ -63,7 +86,7 @@ def spawn(ref, args=(), channels=(), daemon=False):
         raise ValueError("spawn expects 'module.func' reference")
     if not isinstance(args, tuple):
         args = tuple(args)
-    return __th_spawn(ref[:i], ref[i + 1:], serialize.dumps(args),
+    return __th_spawn(ref[:i], ref[i + 1:], _get_serialize().dumps(args),
                       list(channels), daemon)
 
 def join(t, timeout=None):
@@ -154,12 +177,10 @@ def _drain():
 def _waiting():
     return len(_WATCH) > 0
 
-asyncio._threads_drain = _drain
-asyncio._threads_waiting = _waiting
-
 def arecv(ch):
     """await 接收：channel 有消息或关闭（threads.Closed）时恢复（返回 Future）。
     就绪即关闭/失败同样返回已置异常的 Future——同步 raise 会在 gather() 建任务前炸穿调用方。"""
+    asyncio = _attach_asyncio()
     # FIFO：已有等待者时不得走快路径抢消息，否则后来的 arecv 会截走先注册者的消息
     fut = asyncio.get_event_loop().create_future()
     st = 2
@@ -171,7 +192,7 @@ def arecv(ch):
             fut.set_exception(e)
             return fut
     if st == 2:
-        _WATCH.setdefault(ch, collections.deque()).append((fut, 'c'))
+        _WATCH.setdefault(ch, _get_deque()).append((fut, 'c'))
     elif st == 1:
         fut.set_exception(Closed('channel closed'))
     else:
@@ -180,6 +201,7 @@ def arecv(ch):
 
 def ajoin(t):
     """await 等待线程结束并返回其结果（返回 Future；失败以 RuntimeError 传播）。"""
+    asyncio = _attach_asyncio()
     fut = asyncio.get_event_loop().create_future()
     try:
         st, r = __th_watch_ser(t)
@@ -187,7 +209,7 @@ def ajoin(t):
         fut.set_exception(e)
         return fut
     if st == 2:
-        _WATCH.setdefault(t, collections.deque()).append((fut, 't'))
+        _WATCH.setdefault(t, _get_deque()).append((fut, 't'))
     elif not r[0]:
         fut.set_exception(RuntimeError('thread failed: ' + r[1]))
     else:
@@ -195,7 +217,19 @@ def ajoin(t):
     return fut
 
 def __th_main(mod, qual, args_ser, cids):
+    serialize = _get_serialize()
     m = __import__(mod)
     argv = __th_wrap_list(cids)
     argv.extend(list(serialize.loads(args_ser, _cls_table(m))))
     return serialize.dumps(__th_call(getattr(m, qual), argv))
+
+# 若 asyncio 已在本 VM 加载，立刻接上事件循环收割钩子（threads 先于 asyncio 导入时
+# 由 arecv/ajoin 首次调用 _attach_asyncio 补挂）。
+try:
+    import sys as _sys
+    _aio = _sys.modules.get('asyncio')
+    if _aio is not None:
+        _aio._threads_drain = _drain
+        _aio._threads_waiting = _waiting
+except Exception:
+    pass

@@ -428,6 +428,16 @@ _running_loop = None
 # 线程·channel 等待（空转判定——有等待时走 poll 由跨线程唤醒提前返回）
 _threads_drain = None
 _threads_waiting = None
+# threads 若已先加载（threads.pyl 懒导入 asyncio），立刻接上其收割钩子；
+# 先 asyncio 后 threads 的路径由 threads 模块尾部赋值 / arecv·ajoin 的 _attach_asyncio 补挂。
+try:
+    import sys as _sys
+    _tm = _sys.modules.get('threads')
+    if _tm is not None:
+        _threads_drain = _tm._drain
+        _threads_waiting = _tm._waiting
+except Exception:
+    pass
 # Fiber 通用 Future（greenthread.Future）注入：收割完成源 / 是否有挂起源
 _fiber_future_drain = None
 _fiber_future_waiting = None

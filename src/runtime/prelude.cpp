@@ -82,46 +82,83 @@ static void stdlib_roots(VM &vm, std::vector<std::string> &roots) {
     }
 }
 
-// 文件探测：各 root 下 <stem>.pyl → 编译；命中时 *file = 命中路径（模块 __file__ 用）
+// 文件探测：各 root 下优先新鲜 <stem>.plc（mtime >= .pyl 或仅有 .plc）→ 反序列化，
+// 否则/失败回落 <stem>.pyl 编译（坏/陈旧 .plc 自愈）；命中时 *file = 命中路径（模块 __file__ 用）
 static Proto *probe_stdlib_file(VM &vm, const char *stem, const char *chunk, const char *modname, std::string *file) {
     std::vector<std::string> roots;
     stdlib_roots(vm, roots);
     RawBufOwner bo;
     bo.vm = &vm;
-    const char *exts[2] = {".pyl", ".plc"};
-    for (const char *ext : exts) { // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
-        std::string ent = std::string(stem) + ext;
-        for (auto &r : roots) { // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
-            bool z = stdlib_is_plz(r);
-            uint32_t len = 0;
-            char *buf = z ? pyl_zip_read_entry(vm, r.c_str(), ent.c_str(), &len)
-                          : pyl_read_file(&vm, (r + "/" + ent).c_str(), &len);
-            if (!buf)
-                continue;
-            bo.p = buf;
-            Proto *p = nullptr;
-            if (ext[2] == 'y') { // .pyl 源码
-                p = pyl_compile(vm, buf, len, chunk, modname);
-                if (!p) {
-                    gc_block_free(vm, buf, 0);
-                    bo.p = nullptr;
-                    fprintf(stderr, "pylua: FATAL std module '%s' compilation failed (%s)\n", stem, ent.c_str());
-                    abort();
+    auto load_buf = [&](char *buf, uint32_t len, bool is_pyl, const std::string &ent,
+                        const std::string &r) -> Proto * {
+        bo.p = buf;
+        Proto *p = nullptr;
+        if (is_pyl) { // .pyl 源码
+            p = pyl_compile(vm, buf, len, chunk, modname);
+            if (!p) {
+                gc_block_free(vm, buf, 0);
+                bo.p = nullptr;
+                fprintf(stderr, "pylua: FATAL std module '%s' compilation failed (%s)\n", stem, ent.c_str());
+                abort();
+            }
+        } else { // .plc 字节码：module_name 重锚（pyluac 恒盖 "__main__"）
+            p = pyl_deserialize_buf(vm, (const uint8_t *)buf, len, ent.c_str());
+            if (p) {
+                p->module_name = pyl_str_c(vm, modname);
+                gc_barrier(vm, (GCObject *)p, v_ptrv(p->module_name)); // 清扫期 Proto 为 OLD、名字可为幼年
+            }
+        }
+        gc_block_free(vm, buf, 0);
+        buf = nullptr;
+        bo.p = nullptr;
+        if (p && file)
+            *file = r + "/" + ent;
+        return p;
+    };
+    std::string pyl_ent = std::string(stem) + ".pyl";
+    std::string plc_ent = std::string(stem) + ".plc";
+    for (auto &r : roots) { // nogc: zip 查找 / 读取不跑用户代码（分类器保守判重入）
+        bool z = stdlib_is_plz(r);
+        if (!z) {
+            std::error_code ec;
+            bool have_pyl = fs::is_regular_file(fs_path_of(r + "/" + pyl_ent), ec);
+            ec.clear();
+            bool have_plc = fs::is_regular_file(fs_path_of(r + "/" + plc_ent), ec);
+            if (have_plc) {
+                bool fresh = true;
+                if (have_pyl) {
+                    std::error_code ec1, ec2;
+                    auto tp = fs::last_write_time(fs_path_of(r + "/" + plc_ent), ec1);
+                    auto ty = fs::last_write_time(fs_path_of(r + "/" + pyl_ent), ec2);
+                    fresh = !ec1 && !ec2 && tp >= ty;
                 }
-            } else { // .plc 字节码：module_name 重锚（pyluac 恒盖 "__main__"）
-                p = pyl_deserialize_buf(vm, (const uint8_t *)buf, len, ent.c_str());
-                if (p) {
-                    p->module_name = pyl_str_c(vm, modname);
-                    gc_barrier(vm, (GCObject *)p, v_ptrv(p->module_name)); // 清扫期 Proto 为 OLD、名字可为幼年
+                if (fresh) {
+                    uint32_t len = 0;
+                    char *buf = pyl_read_file(&vm, (r + "/" + plc_ent).c_str(), &len);
+                    if (buf) {
+                        Proto *p = load_buf(buf, len, false, plc_ent, r);
+                        if (p)
+                            return p;
+                    }
                 }
             }
-            gc_block_free(vm, buf, 0);
-            buf = nullptr;
-            bo.p = nullptr;
-            if (p) {
-                if (file)
-                    *file = r + "/" + ent;
-                return p;
+            if (have_pyl) {
+                uint32_t len = 0;
+                char *buf = pyl_read_file(&vm, (r + "/" + pyl_ent).c_str(), &len);
+                if (buf)
+                    return load_buf(buf, len, true, pyl_ent, r);
+            }
+        } else {
+            // zip：无 mtime 可比，先试 .plc 再 .pyl（与内嵌 .plc 优先口径一致）
+            for (int k = 0; k < 2; k++) {
+                const std::string &ent = k == 0 ? plc_ent : pyl_ent;
+                uint32_t len = 0;
+                char *buf = pyl_zip_read_entry(vm, r.c_str(), ent.c_str(), &len);
+                if (!buf)
+                    continue;
+                Proto *p = load_buf(buf, len, k == 1, ent, r);
+                if (p)
+                    return p;
             }
         }
     }

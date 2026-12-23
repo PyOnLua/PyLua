@@ -1,0 +1,6 @@
+p1: 0 lazy: True True
+chan: 5
+api: True True True
+p2: 0 hooks-then-aio: True True
+p3: 0 hooks-aio-then: True True
+886 ok
