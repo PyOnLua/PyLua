@@ -18,28 +18,27 @@ static PYL_MM_NOINLINE bool gc_backedge_due_slow(VM &vm) {
     if (__builtin_expect(g.freeze || g.user_pause || !g.heap, 0))
         return false;
     mm::Heap &h = *g.heap;
-    if (__builtin_expect(h.major_active(), 0))
+    bool due = false;
+    if (h.major_active() || g.oom_pending || g.stress) {
+        due = true;
+    } else {
+        const size_t yu = h.young_used();
+        const size_t old_real = h.old_bytes();
+        if (yu > g.minor_threshold || (g.young_trigger && yu >= g.young_trigger) ||
+            (g.payload_trigger && g.payload_bytes > g.payload_trigger) ||
+            h.can_drain_finalizers() || (vm.weak_pending_n && g.weak_drain_depth < 32) ||
+            (g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes) ||
+            gc_baseline_due(g, yu + old_real) ||
+            (g.major_min_minors && g.minor_since_major >= g.major_min_minors && (yu + old_real) >= g.major_min_bytes) ||
+            (g.major_trigger_bytes && (yu + old_real + g.payload_bytes) >= g.major_trigger_bytes))
+            due = true;
+    }
+    if (due) {
+        g.eval_breaker = 1;
         return true;
-    if (__builtin_expect(g.oom_pending || g.stress, 0))
-        return true;
-    const size_t yu = h.young_used();
-    if (yu > g.minor_threshold)
-        return true;
-    if (g.young_trigger && yu >= g.young_trigger)
-        return true;
-    if (g.payload_trigger && g.payload_bytes > g.payload_trigger)
-        return true;
-    if (h.can_drain_finalizers() || (vm.weak_pending_n && g.weak_drain_depth < 32))
-        return true;
-    const size_t old_real = h.old_bytes();
-    if (g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes)
-        return true;
-    if (gc_baseline_due(g, yu + old_real))
-        return true;
-    if (g.major_min_minors && g.minor_since_major >= g.major_min_minors && (yu + old_real) >= g.major_min_bytes)
-        return true;
-    if (g.major_trigger_bytes && (yu + old_real + g.payload_bytes) >= g.major_trigger_bytes)
-        return true;
+    }
+    // 确认无到期条件：重算单字水位并清事件位（下次年轻代增长/事件置位前可走快路径）。
+    gc_backedge_clear(vm);
     return false;
 }
 
@@ -52,18 +51,11 @@ static inline bool gc_backedge_due(VM &vm) {
     if (__builtin_expect(g.freeze || g.user_pause || !g.heap, 0))
         return false;
     mm::Heap &h = *g.heap;
-    const size_t yu = h.young_used();
-    const size_t old_real = h.old_bytes();
-    if (__builtin_expect(!h.major_active() && !g.oom_pending && !g.stress && yu < g.young_fast_limit &&
-                             !h.can_drain_finalizers() && !vm.weak_pending_n && !g.old_limit_bytes &&
-                             (g.payload_bytes <= g.payload_trigger || !g.payload_trigger) &&
-                             (g.major_trigger_bytes ? (yu + old_real + g.payload_bytes < g.major_trigger_bytes)
-                                                    : (yu + old_real < 4u * 1024u * 1024u)) &&
-                             !(g.major_min_minors && g.minor_since_major >= g.major_min_minors),
-                         1)) {
-        return false;
-    }
-    return gc_backedge_due_slow(vm);
+    if (__builtin_expect(h.young_used() >= g.backedge_young_limit, 0))
+        return gc_backedge_due_slow(vm);
+    if (__builtin_expect(g.eval_breaker != 0, 0))
+        return gc_backedge_due_slow(vm);
+    return false;
 }
 
 // ---- 指令名（反汇编用） ----
@@ -632,7 +624,8 @@ static bool vm_try_land_same_frame(VM &vm, Coroutine *entry_co, uint32_t roots_n
         vm.co->roots_n = roots_n0;
     if (vm.gc.heap)
         vm.gc.heap->errors().clear();
-    close_upvals_from(vm, base + depth);
+    if (__builtin_expect(vm.co->open_upvals != nullptr, 0))
+        close_upvals_from(vm, base + depth);
     stack_shrink_top(vm.co, ci->frame_top);
     for (uint32_t i = depth; i < p->maxstack; i++)
         base[i] = VAL_UNDEF;
@@ -3112,7 +3105,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                 if (!vm.mon_any && nargs == p->numparams && !p->is_vararg && !p->has_kwargs &&
                                     p->nkwonly == 0 && co->active_frames < PYL_MAX_FRAME_DEPTH &&
                                     fi + 1 + p->maxstack <= co->vs.size) {
-                                    Frame *nci = frame_stack_push(vm, co->fs);
+                                    Frame *nci = frame_stack_push_fast(vm, co->fs);
                                     nci->func = co->vs.slots + fi;
                                     nci->base = co->vs.slots + fi + 1;
                                     nci->func_slot = fi;
@@ -3185,7 +3178,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     if (!vm.mon_any && total == p2->numparams && !p2->is_vararg && !p2->has_kwargs &&
                                         p2->nkwonly == 0 && co2->active_frames < PYL_MAX_FRAME_DEPTH &&
                                         fi + 1 + p2->maxstack <= co2->vs.size) {
-                                        Frame *nci = frame_stack_push(vm, co2->fs);
+                                        Frame *nci = frame_stack_push_fast(vm, co2->fs);
                                         nci->func = co2->vs.slots + fi;
                                         nci->base = co2->vs.slots + fi + 1;
                                         nci->func_slot = fi;
@@ -3276,7 +3269,7 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                                 co2->vs.slots[fi + 1 + i] = t->items[i];
                                         }
                                         co2->vs.slots[fi] = pt->fn;
-                                        Frame *nci = frame_stack_push(vm, co2->fs);
+                                        Frame *nci = frame_stack_push_fast(vm, co2->fs);
                                         nci->func = co2->vs.slots + fi;
                                         nci->base = co2->vs.slots + fi + 1;
                                         nci->func_slot = fi;
@@ -3478,7 +3471,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         if (vm.mon_frames)
                             mon_frame_pop(vm, ci);
                     }
-                    close_upvals_from(vm, base);
+                    if (__builtin_expect(vm.co->open_upvals != nullptr, 0))
+                        close_upvals_from(vm, base);
                     Frame *done = ci;
                     // T_TYPE 原地 __init__ 帧：整体调用结果必须是 self（而非 __init__ 返回值），且 CPython
                     // 语义要求 __init__ 返回 None——非 None 必须先抛 TypeError，不能静默丢弃。

@@ -2876,22 +2876,44 @@ static Value m_ts_sync_spin_acquire(VM &vm, uint32_t args_base, int nargs, Handl
     std::atomic_ref<uint32_t> st(c->state);
     uint64_t spins = 0;
     for (;;) {
-        uint32_t exp = 0;
-        if (st.compare_exchange_weak(exp, 1, std::memory_order_acq_rel, std::memory_order_acquire))
-            return VAL_TRUE;
+        uint32_t s = st.load(std::memory_order_acquire);
+        if (s == 0) {
+            uint32_t exp = 0;
+            if (st.compare_exchange_weak(exp, 1, std::memory_order_acq_rel, std::memory_order_acquire))
+                return VAL_TRUE;
+            continue;
+        }
         if (!blocking)
             return VAL_FALSE;
         if (g_shutdown.load(std::memory_order_acquire))
             pyl_error(vm, EXC_RUNTIME, "thread_shared is shutting down");
         if (!to.infinite && std::chrono::steady_clock::now() >= to.deadline)
             return VAL_FALSE;
+        // 竞争标记：1=仅持有，2=有等待者（release 见 2 才唤醒，避免无竞争 release 系统调用）
+        if (s == 1) {
+            uint32_t exp = 1;
+            (void)st.compare_exchange_weak(exp, 2, std::memory_order_acq_rel, std::memory_order_acquire);
+        }
         spins++;
         if (spins < 64) {
+            ts_cpu_pause();
+            continue;
+        }
+        if ((spins & 255) == 0)
+            pyl_gc_poll(vm);
+        uint32_t cur = st.load(std::memory_order_acquire);
+        if (cur == 2) {
+            uint32_t ms = 5;
+            if (!to.infinite) {
+                auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(to.deadline - std::chrono::steady_clock::now());
+                if (rem.count() <= 0)
+                    return VAL_FALSE;
+                if (rem.count() < (int64_t)ms)
+                    ms = (uint32_t)rem.count() ? (uint32_t)rem.count() : 1u;
+            }
+            ts_os_wait_u32(&c->state, 2, ms);
+        } else if (cur == 1) {
             std::this_thread::yield();
-        } else {
-            if ((spins & 255) == 0)
-                pyl_gc_poll(vm);
-            std::this_thread::sleep_for(std::chrono::microseconds(spins > 4096 ? 250 : 25));
         }
     }
 }
@@ -2902,9 +2924,11 @@ static Value m_ts_sync_spin_release(VM &vm, uint32_t args_base, int nargs, Handl
     ThreadSharedRegion *r = ts_region_of(s);
     TsSpinLockCtrl *c = ts_ctrl_of<TsSpinLockCtrl>(r);
     std::atomic_ref<uint32_t> st(c->state);
-    uint32_t exp = 1;
-    if (!st.compare_exchange_strong(exp, 0, std::memory_order_release, std::memory_order_acquire))
+    uint32_t old = st.exchange(0, std::memory_order_acq_rel);
+    if (old == 0)
         pyl_error(vm, EXC_RUNTIME, "release unlocked SpinLock");
+    if (old == 2)
+        ts_os_wake_u32_all(&c->state);
     return VAL_NONE;
 }
 

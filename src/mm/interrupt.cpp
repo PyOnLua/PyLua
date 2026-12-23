@@ -14,7 +14,6 @@ namespace pyl::mm {
 namespace {
 
 std::atomic<bool> g_interrupted{false};
-std::atomic<uint32_t> g_interrupt_epoch{0};
 
 static_assert(std::atomic<bool>::is_always_lock_free, "interrupted 标志必须无锁，才能安全用于信号处理器");
 static_assert(std::atomic<uint32_t>::is_always_lock_free, "interrupt epoch 必须无锁，才能安全用于信号处理器");

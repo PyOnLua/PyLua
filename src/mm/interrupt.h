@@ -15,9 +15,14 @@
 // ============================================================================
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 namespace pyl::mm {
+
+// 中断代际的唯一存储：定义在头文件内联变量，供 Heap::peek_interrupt 内联读取
+// （解释器回边/safepoint 快路径每轮都查；跨 TU 函数调用是纯开销）。
+inline std::atomic<uint32_t> g_interrupt_epoch{0};
 
 class InterruptSource {
   public:

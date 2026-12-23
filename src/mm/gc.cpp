@@ -381,6 +381,8 @@ GCObject *Heap::allocate_impl(TypeTag tt, size_t size) noexcept {
         register_old_weak(obj);
         if (is_finalizer_candidate(obj))
             register_old_finalizable(obj);
+        if (eval_breaker_hint_)
+            *eval_breaker_hint_ = 1;
     }
     return obj;
 }
@@ -418,6 +420,8 @@ GCObject *Heap::allocate_old(TypeTag tt, size_t size) {
     register_old_weak(obj);
     if (is_finalizer_candidate(obj))
         register_old_finalizable(obj);
+    if (eval_breaker_hint_)
+        *eval_breaker_hint_ = 1;
     return obj;
 }
 
@@ -445,6 +449,8 @@ GCObject *Heap::try_allocate_old(TypeTag tt, size_t size) noexcept {
     register_old_weak(obj);
     if (is_finalizer_candidate(obj))
         register_old_finalizable(obj);
+    if (eval_breaker_hint_)
+        *eval_breaker_hint_ = 1;
     return obj;
 }
 
@@ -1374,8 +1380,7 @@ void Heap::write_barrier_holder(GCObject *holder) {
 // ===========================================================================
 // 收集
 // ===========================================================================
-bool Heap::peek_interrupt() const noexcept { return InterruptSource::epoch() != seen_interrupt_epoch_; }
-
+// peek_interrupt() 定义在 gc.h（回边/safepoint 热路径内联）。
 bool Heap::take_interrupt() noexcept {
     const uint32_t ep = InterruptSource::epoch();
     if (ep != seen_interrupt_epoch_) {

@@ -99,8 +99,32 @@ inline void stack_grow(VM& vm, Coroutine* co, uint32_t need) {
 void stack_release(VM& vm, Value* p, uint32_t size, uint8_t os);
 void stack_ensure(VM& vm, Coroutine* co, uint32_t need);
 void stack_shrink_memory(VM& vm, Coroutine* co);
-inline Frame* ci_alloc(VM& vm) { return frame_stack_push(vm, vm.co->fs); }
-inline void ci_free(VM& vm, Frame* ci) { frame_stack_pop(vm, vm.co->fs, ci); }
+// 帧栈热路径内联（页未满/非末页回收时不跨 TU 调用）；慢路径回落 vm_coro.cpp。
+inline Frame* frame_stack_push_fast(VM& vm, FrameStack& fs) {
+  if (__builtin_expect(fs.top && fs.top->used < FRAME_PAGE_CAP, 1)) {
+    Frame* f = &fs.top->frames[fs.top->used++];
+    f->flags = 0;
+    fs.cur = f;
+    fs.top_count++;
+    return f;
+  }
+  return frame_stack_push(vm, fs);
+}
+inline void frame_stack_pop_fast(VM& vm, FrameStack& fs, Frame* f) {
+  if (__builtin_expect(f && f != &fs.base && fs.top, 1)) {
+    Frame* topf = &fs.top->frames[fs.top->used - 1];
+    if (__builtin_expect(topf == f && (fs.top->used > 1 || !fs.top->prev), 1)) {
+      fs.top->used--;
+      if (fs.top_count)
+        fs.top_count--;
+      fs.cur = fs.top->used ? &fs.top->frames[fs.top->used - 1] : &fs.base;
+      return;
+    }
+  }
+  frame_stack_pop(vm, fs, f);
+}
+inline Frame* ci_alloc(VM& vm) { return frame_stack_push_fast(vm, vm.co->fs); }
+inline void ci_free(VM& vm, Frame* ci) { frame_stack_pop_fast(vm, vm.co->fs, ci); }
 Upvalue* find_open_upval(VM& vm, uint32_t slot_idx);
 void close_upvals_from(VM& vm, Value* from);
 Value find_active_exc(VM& vm);

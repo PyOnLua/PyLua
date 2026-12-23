@@ -595,6 +595,7 @@ static Value gc_stress_on(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     (void)args_base;
     (void)nargs;
     vm.gc.stress = 1;
+    vm.gc.eval_breaker = 1;
     return VAL_NONE;
 }
 static Value gc_stress_off(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
@@ -608,6 +609,7 @@ static Value gc_stress_minor_on(VM &vm, uint32_t args_base, int nargs, Handle<Di
     (void)args_base;
     (void)nargs;
     vm.gc.stress = 2;
+    vm.gc.eval_breaker = 1;
     return VAL_NONE;
 }
 // 关键区禁 GC：CPython gc.disable/enable/isenabled 同名同口径——禁用期不自动回收，显式 gc.collect 仍执行

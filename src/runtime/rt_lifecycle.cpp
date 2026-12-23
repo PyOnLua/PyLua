@@ -347,6 +347,8 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->reentry_depth = 0;
     vm->last_exc = VAL_NONE; // VM 由 calloc 清零，VAL_NONE 须显式
     vm->gc.freeze = 0;
+    vm->gc.backedge_young_limit = (size_t)-1;
+    vm->gc.eval_breaker = 0;
     vm->gc.pool_off = alloc_fn_param != nullptr ? 1 : 0;
     if (getenv("PYLUA_NO_POOL"))
         vm->gc.pool_off = 1;
@@ -441,6 +443,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     gc_update_thresholds(*vm);
 #ifdef PYL_GC_STRESS_DEFAULT
     vm->gc.stress = 1;
+    vm->gc.eval_breaker = 1;
 #endif
     vm->main_co.vs.size = 4096;
     vm->main_co.vs.slots = stack_reserve(*vm, 4096, &vm->main_co.vs.size, &vm->main_co.vs.os_reserved);

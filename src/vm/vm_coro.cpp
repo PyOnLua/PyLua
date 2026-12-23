@@ -254,9 +254,12 @@ void stack_shrink_memory(VM &vm, Coroutine *co) {
 
 // ---- FrameStack：base 内联 + 稳定分页（替换旧 CallInfo free-list）----
 Frame *frame_stack_push(VM &vm, FrameStack &fs) {
+    // 调用方（push_pyframe_impl 与解释器内联压帧）负责初始化全部字段；
+    // 这里只清 flags（默认非 init-return / 非 started）。Frame 约 100 B，
+    // 每次压帧整帧清零（*f = Frame{}）在调用密集负载上是显著固定开销。
     if (fs.top && fs.top->used < FRAME_PAGE_CAP) {
         Frame *f = &fs.top->frames[fs.top->used++];
-        *f = Frame{};
+        f->flags = 0;
         fs.cur = f;
         fs.top_count++;
         return f;
@@ -271,7 +274,7 @@ Frame *frame_stack_push(VM &vm, FrameStack &fs) {
     }
     p->prev = fs.top;
     p->used = 1;
-    p->frames[0] = Frame{};
+    p->frames[0].flags = 0;
     fs.top = p;
     fs.cur = &p->frames[0];
     fs.top_count++;

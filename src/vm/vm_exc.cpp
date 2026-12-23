@@ -122,6 +122,7 @@ void pyl_set_pending_error(VM &vm, Value exc) {
 
 // 预置 MemoryError 单例直抛：零分配——硬 OOM 下不再因异常对象建不出来而 abort，脚本可 except。
 [[noreturn]] void pyl_throw_oom(VM &vm, size_t size) {
+    vm.gc.eval_breaker = 1;
     if (!v_is_ptr(vm.mem_err)) {
         if (vm.gc.oom) {
             fprintf(stderr, "pylua: out of memory (%llu bytes) — aborting\n", (unsigned long long)size);
@@ -145,12 +146,31 @@ Value pyl_make_exc(VM &vm, ExcKind kind, const char *msg) {
     in->type = t;
     in->attrs_version = 0;
     in->attrs = nullptr;
-    in->attrs = pyl_new_dict(vm);
-    // 异常实例可能以 OLD 出生（GCS_SWEEP/禁搬窗）：attrs 为 young 字典时必须入记忆集
-    gc_barrier(vm, (GCObject *)in, v_ptrv(in->attrs));
     Value m = v_ptrv(pyl_str_new(vm, msg, (uint32_t)strlen(msg), false));
     Value at = v_ptrv(pyl_new_tuple(vm, &m, 1));
-    dict_set_str(vm, ::pyl::root_arg(vm, in->attrs), pyl_str_c(vm, "args"), at);
+    // 常见路径：与普通实例一致的 shape 快速模式（单属性 args 直接落内联槽 0），
+    // 免去每次异常构造一个 ~176B 的 attrs Dict + 哈希索引分配；超限/失败回落字典模式。
+    Shape *base = shape_root_for(vm, t);
+    uint32_t sl = 0;
+    Shape *sh = shape_child(vm, base, pyl_str_c(vm, "args"), &sl);
+    if (sh && sl < inst_inline_cap(in)) {
+        in->shape = sh;
+        in->slots = in->inline_slots;
+        const uint32_t cap = inst_inline_cap(in);
+        for (uint32_t i = 0; i < cap; i++)
+            in->slots[i] = VAL_UNDEF;
+        inst_set_cap(in, cap);
+        in->attrs_version = 1; // 等价于空实例写入一个属性后的版本
+        in->slots[sl] = at;
+        gc_barrier(vm, (GCObject *)in, v_ptrv(sh));
+        gc_barrier_chunk(vm, (GCObject *)in, sl >> 6, at);
+    } else {
+        in->shape = nullptr;
+        in->attrs = pyl_new_dict(vm);
+        // 异常实例可能以 OLD 出生（GCS_SWEEP/禁搬窗）：attrs 为 young 字典时必须入记忆集
+        gc_barrier(vm, (GCObject *)in, v_ptrv(in->attrs));
+        dict_set_str(vm, ::pyl::root_arg(vm, in->attrs), pyl_str_c(vm, "args"), at);
+    }
     vm.gc.oom = 0; // P1-1：异常构造成功——恢复正常 OOM 处理（失败分支见 gc_alloc）
     return v_ptrv(in);
 }
@@ -356,11 +376,11 @@ bool tb_attach_frames(VM &vm, const TbFrame *frames, uint32_t n) {
     Instance *in = nullptr;
     try {
         Value ev = scope.get(es);
-        pyl_inst_materialize(vm, ev);
-        ev = scope.get(es);
         in = (Instance *)v_ptr(ev);
         if (!in)
             return false;
+        // 不物化 shape 异常：tb 帧存 InstanceExt，前缀查询兼容 shape 槽/字典两态；
+        // 真正读取 __traceback__ 时才由 pyl_materialize_lazy_traceback 物化。
         inst_ensure_ext(vm, in);
         ev = scope.get(es);
         in = (Instance *)v_ptr(ev);
@@ -388,10 +408,22 @@ bool tb_attach_frames(VM &vm, const TbFrame *frames, uint32_t n) {
         memcpy(arr, old_frames, (size_t)old_n * sizeof(TbFrame));
     memcpy(arr + old_n, frames, (size_t)n * sizeof(TbFrame));
     // 重抛：已物化的 __traceback__ 文本保存在 prefix，物化时前置拼接。
-    if (!old_n && ex->tb_prefix == VAL_NONE && in->attrs) {
-        Value tv;
-        if (dict_get_str_internal(vm, ::pyl::root_arg(vm, in->attrs), pyl_rstr(vm, RID_TRACEBACK), &tv) &&
-            v_is_ptr(tv) && v_ptr(tv)->tt == T_STR) {
+    if (!old_n && ex->tb_prefix == VAL_NONE) {
+        Value tv = VAL_NONE;
+        bool got = false;
+        if (in->attrs) {
+            got = dict_get_str_internal(vm, ::pyl::root_arg(vm, in->attrs), pyl_rstr(vm, RID_TRACEBACK), &tv);
+        } else if (in->shape && in->slots) {
+            int32_t sl = shape_find_slot(in->shape, pyl_rstr(vm, RID_TRACEBACK));
+            if (sl >= 0 && (uint32_t)sl < inst_cap(in)) {
+                Value sv = in->slots[sl];
+                if (sv != VAL_UNDEF) {
+                    tv = sv;
+                    got = true;
+                }
+            }
+        }
+        if (got && v_is_ptr(tv) && v_ptr(tv)->tt == T_STR) {
             ex->tb_prefix = tv;
             gc_barrier(vm, (GCObject *)in, tv);
         }
@@ -464,7 +496,8 @@ bool unwind_find(VM &vm, Frame *entry_ci, Frame **ci_io, Value **base_io, Proto 
             for (int t = (int)p->ntry - 1; t >= 0; t--) {
                 TryBlock *tb = &p->tryb[t];
                 if (fault >= tb->start && fault < tb->end) {
-                    close_upvals_from(vm, ci->base + tb->depth);
+                    if (__builtin_expect(vm.co->open_upvals != nullptr, 0))
+                        close_upvals_from(vm, ci->base + tb->depth);
                     stack_shrink_top(vm.co, ci->frame_top);
                     Value *base = ci->base;
                     for (uint32_t i = tb->depth; i < p->maxstack; i++)
@@ -496,7 +529,8 @@ bool unwind_find(VM &vm, Frame *entry_ci, Frame **ci_io, Value **base_io, Proto 
             }
         }
         mon_unwind_frame(vm, ci); // 调试：PY_UNWIND + 帧缓存失效（须在归还 Frame 之前）
-        close_upvals_from(vm, ci->base);
+        if (__builtin_expect(vm.co->open_upvals != nullptr, 0))
+            close_upvals_from(vm, ci->base);
         vm.co->ci = ci->prev;
         if (vm.co->active_frames)
             vm.co->active_frames--;

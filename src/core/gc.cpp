@@ -941,6 +941,7 @@ void *gc_block_alloc_checked(VM &vm, size_t size) {
     void *p = gc_block_alloc(vm, size);
     if (!p) {
         vm.gc.oom_pending = 1;
+        vm.gc.eval_breaker = 1;
         pyl_throw_oom(vm, size);
     }
     return p;
@@ -949,6 +950,7 @@ void *gc_block_grow_checked(VM &vm, void *p, size_t oldsz, size_t newsz) {
     void *q = gc_block_grow(vm, p, oldsz, newsz);
     if (!q) {
         vm.gc.oom_pending = 1;
+        vm.gc.eval_breaker = 1;
         pyl_throw_oom(vm, newsz);
     }
     return q;
@@ -1265,6 +1267,7 @@ static bool weak_pending_push(VM &vm, Value cb, Value ref) {
     vm.weak_pending[vm.weak_pending_n * 2] = cb;
     vm.weak_pending[vm.weak_pending_n * 2 + 1] = ref;
     vm.weak_pending_n++;
+    vm.gc.eval_breaker = 1;
     return true;
 }
 
@@ -1801,6 +1804,7 @@ static void gc_install_hooks(VM &vm) {
     h.on_collection_end = &gc_on_collection_end;
     h.retrace_atomic = &gc_retrace_atomic;
     vm.gc.heap->set_hooks(h);
+    vm.gc.heap->set_eval_breaker_hint(&vm.gc.eval_breaker);
 }
 
 // ===========================================================================
@@ -1808,6 +1812,7 @@ static void gc_install_hooks(VM &vm) {
 // ===========================================================================
 [[noreturn]] void gc_alloc_oom_slow(VM &vm, size_t size) {
     vm.gc.oom_pending = 1;
+    vm.gc.eval_breaker = 1;
     vm.gc.oom_size = size;
     pyl_throw_oom(vm, size);
 }
@@ -1820,6 +1825,7 @@ void *gc_alloc_slow(VM &vm, TypeTag tt, size_t size) {
         GCObject **np = (GCObject **)gc_arr_grow(vm, vm.gc.memviews, vm.gc.memviews_cap, &nc, sizeof(GCObject *), 16);
         if (!np) {
             vm.gc.oom_pending = 1;
+            vm.gc.eval_breaker = 1;
             vm.gc.oom_size = size;
             pyl_throw_oom(vm, size);
         }
@@ -1829,9 +1835,11 @@ void *gc_alloc_slow(VM &vm, TypeTag tt, size_t size) {
     GCObject *o = vm.gc.heap->try_allocate((mm::TypeTag)tt, size);
     if (!o) {
         vm.gc.oom_pending = 1;
+        vm.gc.eval_breaker = 1;
         vm.gc.oom_size = size;
         pyl_throw_oom(vm, size); // 旧契约：失败直抛预置 MemoryError（调用点不查 null）
     }
+    vm.gc.eval_breaker = 1; // 大对象/慢路径分配可能改变 old/总字节条件
     if (tt == T_MEMVIEW)
         vm.gc.memviews[vm.gc.memviews_n++] = o;
     return o;
@@ -1845,9 +1853,11 @@ void *gc_alloc_old(VM &vm, TypeTag tt, size_t size) {
     GCObject *o = vm.gc.heap->try_allocate_old((mm::TypeTag)tt, size);
     if (!o) {
         vm.gc.oom_pending = 1;
+        vm.gc.eval_breaker = 1;
         vm.gc.oom_size = size;
         pyl_throw_oom(vm, size);
     }
+    vm.gc.eval_breaker = 1; // 老年代字节变化可能触发 old_limit/major 条件
     return o;
 }
 
@@ -1895,6 +1905,112 @@ static void gc_bump_young_epoch(VM &vm) {
         }
     }
     ic_sync_check_stamps(vm);
+}
+
+// ---- 单字回边检查（eval_breaker + backedge_young_limit）----
+// 快路径只做：green_mode / 中断 / freeze/user_pause / yu >= limit / eval_breaker。
+// 慢路径与事件置位点共同维护两个字段；状态变更（payload/old/GC/配置）置 eval_breaker，
+// 年轻代增长由水位比较覆盖（yu 单调增长，GC 后重算）。
+static inline size_t gc_sat_add(size_t a, size_t b) { return a > SIZE_MAX - b ? SIZE_MAX : a + b; }
+static bool gc_backedge_state(VM &vm, size_t *limit_out) {
+    GC &g = vm.gc;
+    if (!g.heap) {
+        *limit_out = SIZE_MAX;
+        return false;
+    }
+    mm::Heap &h = *g.heap;
+    const size_t yu = h.young_used();
+    const size_t old_real = h.old_bytes();
+    const size_t pay = g.payload_bytes;
+    size_t lim = SIZE_MAX;
+    auto take = [&](size_t x) {
+        if (x < lim)
+            lim = x;
+    };
+    if (g.young_trigger && g.young_trigger <= g.minor_threshold)
+        take(g.young_trigger);
+    else if (g.minor_threshold < SIZE_MAX)
+        take(g.minor_threshold + 1u);
+    auto lim_for = [](size_t thr, size_t off) -> size_t { return thr > off ? thr - off : 0u; };
+    if (g.major_trigger_bytes) {
+        take(lim_for(g.major_trigger_bytes, gc_sat_add(old_real, pay)));
+    } else {
+        // 首次 major 基线建档前：与旧快路径口径一致，总活跃量到 4 MiB 才进慢检查
+        const size_t base_thr = g.major_min_bytes > (4u << 20) ? g.major_min_bytes : (4u << 20);
+        take(lim_for(base_thr, old_real));
+    }
+    if (g.major_min_minors && g.minor_since_major >= g.major_min_minors)
+        take(lim_for(g.major_min_bytes, old_real));
+    *limit_out = lim;
+    if (h.major_active() || g.oom_pending || g.stress)
+        return true;
+    if (g.payload_trigger && pay > g.payload_trigger)
+        return true;
+    if (h.can_drain_finalizers() || (vm.weak_pending_n && g.weak_drain_depth < 32))
+        return true;
+    if (g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes)
+        return true;
+    return yu >= lim;
+}
+void gc_refresh_breaker(VM &vm) {
+    size_t lim = SIZE_MAX;
+    const bool due = gc_backedge_state(vm, &lim);
+    vm.gc.backedge_young_limit = lim;
+    vm.gc.eval_breaker = due ? 1u : 0u;
+}
+void gc_backedge_clear(VM &vm) {
+    size_t lim = SIZE_MAX;
+    (void)gc_backedge_state(vm, &lim);
+    vm.gc.backedge_young_limit = lim;
+    vm.gc.eval_breaker = 0;
+}
+// safepoint 慢路径：完整到期判定（原 gc_due 内联体；快路径只做单字/水位门控）。
+bool gc_due_slow(VM &vm) {
+    GC &g = vm.gc;
+    if (g.heap ? g.heap->peek_interrupt() : mm::InterruptSource::peek())
+        return true;
+    if (g.freeze || g.user_pause || !g.heap)
+        return false;
+    mm::Heap &h = *g.heap;
+    if (g.stress || g.oom_pending) {
+        g.eval_breaker = 1;
+        return true;
+    }
+    if (h.major_active()) {
+        // major 活跃期需持续回慢路径推进 tick/预算：保持 eval_breaker 置位。
+        g.eval_breaker = 1;
+        if (h.step_debt() >= 65536u || (++g.major_poll_tick & 63u) == 0)
+            return true;
+        const size_t yu_m = h.young_used();
+        if (yu_m > g.minor_threshold || (g.young_trigger && yu_m >= g.young_trigger))
+            return true;
+        return false;
+    }
+    const size_t yu = h.young_used();
+    bool due = yu > g.minor_threshold || (g.young_trigger && yu >= g.young_trigger);
+    if (!due && g.payload_trigger && g.payload_bytes > g.payload_trigger)
+        due = true;
+    const size_t old_real = h.old_bytes();
+    if (!due && g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes)
+        due = true;
+    if (!due && (h.can_drain_finalizers() || (vm.weak_pending_n && g.weak_drain_depth < 32)))
+        due = true;
+    if (!due && gc_baseline_due(g, yu + old_real))
+        due = true;
+    if (!due && g.major_min_minors && g.minor_since_major >= g.major_min_minors && (yu + old_real) >= g.major_min_bytes)
+        due = true;
+    if (!due && g.major_trigger_bytes) {
+        const size_t cur = yu + old_real + g.payload_bytes;
+        if (cur >= g.major_trigger_bytes)
+            due = true;
+    }
+    if (due) {
+        g.eval_breaker = 1;
+        return true;
+    }
+    // 确认无到期条件：重算单字水位并清事件位，回到快路径。
+    gc_backedge_clear(vm);
+    return false;
 }
 
 static inline size_t gc_real_young(const GC &g) { return g.heap ? g.heap->young_used() : 0; }
@@ -1947,6 +2063,7 @@ void gc_update_thresholds(VM &vm) {
     }
     // old_limit 只由用户/env 设置（0=不启用该触发线）；armed 由 gc_check 的命中/回落逻辑维护。
     gc_update_major_trigger(g);
+    gc_refresh_breaker(vm);
 }
 
 static void gc_note_major_end(VM &vm) {
@@ -1968,8 +2085,17 @@ static void gc_note_major_end(VM &vm) {
     gc_update_thresholds(vm);
 }
 
+struct GcBreakerGuard {
+    VM &vm;
+    explicit GcBreakerGuard(VM &v) : vm(v) {}
+    ~GcBreakerGuard() { gc_refresh_breaker(vm); }
+    GcBreakerGuard(const GcBreakerGuard &) = delete;
+    GcBreakerGuard &operator=(const GcBreakerGuard &) = delete;
+};
+
 void gc_minor(VM &vm) {
     gc_assert_allowed(vm, "gc_minor");
+    GcBreakerGuard breaker_guard(vm);
     GC &g = vm.gc;
     if (!g.heap || g.freeze || g.user_pause)
         return;
@@ -1999,6 +2125,7 @@ void gc_minor(VM &vm) {
 
 void gc_full(VM &vm) {
     gc_assert_allowed(vm, "gc_full");
+    GcBreakerGuard breaker_guard(vm);
     GC &g = vm.gc;
     // 显式 gc.collect() 不受 gc.disable 影响（CPython 口径）；只认编译期/临界段冻结。
     if (!g.heap || g.freeze)
@@ -2046,6 +2173,7 @@ static size_t gc_major_budget(const GC &g) {
 
 void gc_check(VM &vm) {
     gc_assert_allowed(vm, "gc_check");
+    GcBreakerGuard breaker_guard(vm);
     GC &g = vm.gc;
     if (g.heap && g.heap->take_interrupt()) {
         g.heap->raise_keyboard_interrupt(); // 置 pending + 抛 PylThrown（即使 freeze/user_pause 也响应）
@@ -2310,6 +2438,7 @@ void pyl_gc_set_stepmul_pct(VM &vm, uint32_t pct) { vm.gc.stepmul_pct = pct ? pc
 void pyl_gc_set_old_limit(VM &vm, size_t bytes) {
     vm.gc.old_limit_bytes = bytes;
     vm.gc.old_limit_armed = 1;
+    vm.gc.eval_breaker = 1;
 }
 
 void pyl_gc_set_major_policy(VM &vm, uint32_t growth_pct, uint32_t min_minors, size_t min_bytes) {
@@ -2317,6 +2446,7 @@ void pyl_gc_set_major_policy(VM &vm, uint32_t growth_pct, uint32_t min_minors, s
     vm.gc.major_min_minors = min_minors;
     vm.gc.major_min_bytes = min_bytes;
     gc_update_major_trigger(vm.gc);
+    gc_refresh_breaker(vm);
 }
 
 void pyl_gc_get_major_policy(const VM &vm, uint32_t *growth_pct, uint32_t *min_minors, size_t *min_bytes) {
@@ -2345,6 +2475,7 @@ void *pyl_realloc_checked(VM &vm, void *p, size_t oldsz, size_t newsz) {
     void *q = vm.alloc_fn(vm.alloc_ud, p, oldsz, newsz);
     if (!q) {
         vm.gc.oom_pending = 1; // 下一个安全点补一次全量回收
+        vm.gc.eval_breaker = 1;
         pyl_throw_oom(vm, newsz);
     }
     return q;

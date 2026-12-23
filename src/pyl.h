@@ -1452,6 +1452,8 @@ struct GC {
     size_t minor_threshold; // minor 触发线（Heap young_used 比较）
     size_t young_trigger;   // Immix 填充触发线
     size_t young_fast_limit; // 回边快路径上界 = min(minor_threshold, young_trigger)
+    size_t backedge_young_limit; // 单字回边检查：yu >= 此值才可能到期（SIZE_MAX=无界）
+    uint8_t eval_breaker; // 事件置位：其余到期条件（old/payload/major/finalizer/...）可能成立
     size_t young_target;    // 配置目标预算
     size_t live_bytes_last_major;
     size_t old_limit_bytes; // 0=自动（max(8MiB, 2*live_old)）
@@ -1898,6 +1900,7 @@ inline void gc_barrier_holder(VM &vm, GCObject *holder) {
 inline void gc_payload_add(VM &vm, size_t n) {
     GC &g = vm.gc;
     g.payload_bytes += n;
+    g.eval_breaker = 1; // payload 变化可能触发回边到期条件（慢路径会重新评估并清除）
     if (g.payload_bytes > g.payload_peak)
         g.payload_peak = g.payload_bytes;
     if (g.heap)
@@ -1909,54 +1912,29 @@ inline void gc_payload_sub(VM &vm, size_t n) {
 }
 // 内部回收检查：只允许 gc_safepoint / pyl_gc_poll 调用（tools/safepoint_check.py 执法）。
 void gc_check(VM &vm);
+// 回边单字检查维护：重算水位与 eval_breaker（事件置位后由慢路径/GC 收尾收口）。
+void gc_refresh_breaker(VM &vm);
+void gc_backedge_clear(VM &vm);
 // major 增长基线尚未建档（首次回收前）且总量已达 major_min_bytes：需要进 gc_check 建档。
 // 此前只有首次 minor 收尾才建档，只分配大对象（直接进老年代）、几乎不分配小对象的程序
 // 永远等不到 minor，增长判据与"累计 N 次 minor"判据恒不成立，老年代垃圾无界增长。
 inline bool gc_baseline_due(const GC &g, size_t total_real) {
     return g.live_bytes_last_major == 0 && g.live_payload_last_major == 0 && total_real >= g.major_min_bytes;
 }
-// safepoint 到期快判（内联热路径）：阈值/触发条件由 GC 侧（gc_update_thresholds）维护。
-// 只有"确实可能需要回收"时才跨 TU 调用 gc_check；冻结/关键区直接跳过（恢复后下个 safepoint 补）。
+// safepoint 到期快判（内联热路径）：与回边共享单字 eval_breaker + 年轻代水位。
+// 只有"确实可能需要回收"时才跨 TU 调用 gc_due_slow/gc_check；冻结/关键区直接跳过。
+bool gc_due_slow(VM &vm);
 inline bool gc_due(VM &vm) {
     GC &g = vm.gc;
     // Ctrl+C 必须能打断紧循环/GC 冻结区：中断标志优先于 freeze/user_pause 门控。
-    if (g.heap ? g.heap->peek_interrupt() : mm::InterruptSource::peek())
+    if (__builtin_expect(g.heap ? g.heap->peek_interrupt() : mm::InterruptSource::peek(), 0))
         return true;
-    if (g.freeze || g.user_pause || !g.heap)
+    if (__builtin_expect(g.freeze || g.user_pause || !g.heap, 0))
         return false;
-    mm::Heap &h = *g.heap;
-    if (g.stress || g.oom_pending)
-        return true;
-    if (h.major_active()) {
-        if (h.step_debt() >= 65536u || (++g.major_poll_tick & 63u) == 0)
-            return true;
-        const size_t yu_m = h.young_used();
-        if (yu_m > g.minor_threshold || (g.young_trigger && yu_m >= g.young_trigger))
-            return true;
-        return false;
-    }
-    const size_t yu = h.young_used();
-    if (yu > g.minor_threshold)
-        return true;
-    if (g.young_trigger && yu >= g.young_trigger)
-        return true;
-    if (g.payload_bytes > g.payload_trigger)
-        return true;
-    const size_t old_real = h.old_bytes();
-    if (g.old_limit_bytes && g.old_limit_armed && old_real >= g.old_limit_bytes)
-        return true;
-    if (h.can_drain_finalizers() || (vm.weak_pending_n && vm.gc.weak_drain_depth < 32))
-        return true;
-    if (gc_baseline_due(g, yu + old_real))
-        return true;
-    if (g.major_min_minors && g.minor_since_major >= g.major_min_minors && (yu + old_real) >= g.major_min_bytes)
-        return true;
-    // major 增长快判：与 gc_check() 共享预计算阈值 major_trigger_bytes（只读，不在此处改写状态）。
-    if (g.major_trigger_bytes) {
-        const size_t cur = yu + old_real + g.payload_bytes;
-        if (cur >= g.major_trigger_bytes)
-            return true;
-    }
+    if (__builtin_expect(g.eval_breaker != 0, 0))
+        return gc_due_slow(vm);
+    if (__builtin_expect(g.heap->young_used() >= g.backedge_young_limit, 0))
+        return gc_due_slow(vm);
     return false;
 }
 // 显式 safepoint：解释器重入/分配 handler 尾部（gc_safepoint_blocked）、回边 poll、

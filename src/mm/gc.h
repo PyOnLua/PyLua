@@ -304,6 +304,8 @@ class Heap {
     // ---- hooks / 配置 / 统计 ----
     void set_hooks(const HeapHooks &hooks) noexcept { hooks_ = hooks; }
     [[nodiscard]] const HeapHooks &hooks() const noexcept { return hooks_; }
+    // 引擎回边/safepoint 单字门控：老年代/大对象分配后置位（年轻代增长由水位比较覆盖）。
+    void set_eval_breaker_hint(uint8_t *p) noexcept { eval_breaker_hint_ = p; }
     [[nodiscard]] const HeapConfig &config() const noexcept { return cfg_; }
     [[nodiscard]] const Allocator &allocator() const noexcept { return alloc_; }
     [[nodiscard]] HeapStats stats() const;
@@ -367,7 +369,10 @@ class Heap {
     void assert_gc_allowed(const char *site) const;
 
     // per-Heap 中断代际检查/消费（避免多 VM 互相抢占 Ctrl+C）。
-    [[nodiscard]] bool peek_interrupt() const noexcept;
+    // 快查内联：解释器回边/safepoint 每轮都查，跨 TU 调用是纯开销。
+    [[nodiscard]] inline bool peek_interrupt() const noexcept {
+        return g_interrupt_epoch.load(std::memory_order_acquire) != seen_interrupt_epoch_;
+    }
     [[nodiscard]] bool take_interrupt() noexcept;
 
   private:
@@ -436,6 +441,7 @@ class Heap {
 
     ErrorState errors_;
     HeapHooks hooks_;
+    uint8_t *eval_breaker_hint_ = nullptr;
 
     Phase phase_ = Phase::Idle;
     bool in_gc_ = false;
