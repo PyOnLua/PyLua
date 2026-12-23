@@ -894,6 +894,12 @@ static Value prim_type_call(VM &vm, Type *t, uint32_t args_base, int nargs, Hand
         return mv_ctor(vm, args_base, nargs, kw);
     case PK_ARRAY:
         return arr_type_construct(vm, args_base, nargs, kw);
+    case PK_PARTIAL:
+        return pyl_partial_new(vm, args_base, nargs, kw);
+    case PK_DEQUE:
+        return pyl_deque_new(vm, args_base, nargs, kw);
+    case PK_DEFAULTDICT:
+        return pyl_dd_construct(vm, args_base, nargs, kw);
     case PK_SLICE: { // slice([start,] stop[, step])：类对象暴露后的构造承接（原 reg_native("slice")，
                      // range/type 同病理同修）。槽位原样存（3.12+ 不收窄：None=缺省，其余任意值——
                      // 使用期才在 slice_bounds 解包；step 0 亦使用期报）
@@ -995,6 +1001,67 @@ int precall(VM &vm, uint32_t func_idx, uint32_t nargs, Handle<Dict> kw, uint32_t
         co->vs.slots[func_idx] = r;
         co->roots_n = roots0;
         return PRE_NATIVE_DONE;
+    }
+    case T_PARTIAL: {
+        Partial *pt = (Partial *)o;
+        Value fn = pt->fn;
+        Value args = pt->args;
+        Value bkw = pt->kw;
+        uint32_t nbound =
+            (v_is_ptr(args) && v_ptr(args)->tt == T_TUPLE) ? ((Tuple *)v_ptr(args))->len : 0;
+        bool has_call_kw = kw && kw->elive;
+        bool has_bound_kw = v_is_ptr(bkw) && v_ptr(bkw)->tt == T_DICT && ((Dict *)v_ptr(bkw))->elive;
+        Root<Value> pfn(vm, fn);
+        Root<Value> pargs(vm, args);
+        Root<Value> pbkw(vm, bkw);
+        Handle<Dict> outkw = kw;
+        Root<Dict> merged(vm, VAL_NONE);
+        if (has_bound_kw || has_call_kw) {
+            merged.set(v_ptrv(pyl_new_dict(vm)));
+            if (has_bound_kw) {
+                for (uint32_t i = 0;; i++) {
+                    Dict *kd = (Dict *)v_ptr(pbkw.get());
+                    if (!kd->entries || i >= kd->esize)
+                        break;
+                    if (kd->entries[i].k == VAL_UNDEF)
+                        continue;
+                    Value k = kd->entries[i].k, v = kd->entries[i].v;
+                    Root<Value> pk(vm, k), pv(vm, v);
+                    dict_set(vm, ::pyl::root_arg(vm, merged), pk.get(), pv.get());
+                }
+            }
+            if (has_call_kw) {
+                for (uint32_t i = 0; i < kw->esize; i++) {
+                    Value k, v;
+                    {
+                        NoGCGuard ng(vm);
+                        Dict *kwc = kw.raw(ng);
+                        k = kwc->entries[i].k;
+                        v = kwc->entries[i].v;
+                    }
+                    if (k == VAL_UNDEF)
+                        continue;
+                    Root<Value> pk(vm, k), pv(vm, v);
+                    dict_set(vm, ::pyl::root_arg(vm, merged), pk.get(), pv.get());
+                }
+            }
+            outkw = merged.handle();
+        }
+        stack_grow(vm, co, func_idx + 1 + nbound + nargs + 64);
+        stack_raise_top(co, func_idx + nbound + nargs + 2, func_idx + 1 + nbound + nargs);
+        if (nbound) {
+            memmove(co->vs.slots + func_idx + 1 + nbound, co->vs.slots + func_idx + 1, nargs * sizeof(Value));
+            Tuple *t = (Tuple *)v_ptr(pargs.get());
+            for (uint32_t i = 0; i < nbound; i++)
+                co->vs.slots[func_idx + 1 + i] = t->items[i];
+        }
+        co->vs.slots[func_idx] = pfn.get();
+        uint32_t total = nargs + nbound;
+        Value target = co->vs.slots[func_idx];
+        if (v_is_ptr(target) && v_ptr(target)->tt == T_FUNCTION &&
+            !(((Function *)v_ptr(target))->p->flags & PF_GENERATOR))
+            return push_pyframe(vm, func_idx, (Function *)v_ptr(target), total, outkw);
+        return precall(vm, func_idx, total, outkw, hops + 1);
     }
     case T_BOUND: {
         Bound *b = (Bound *)o;

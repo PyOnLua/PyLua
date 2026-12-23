@@ -565,9 +565,10 @@ static Value payload_new(VM &vm, const SlotDesc *sd, uint32_t args_base, int nar
         }
         payload = v_ptrv(pyl_new_tuple(vm, items->items, items->size));
     } else {
-        GCObject *c = sd->kind == PK_DICT   ? (GCObject *)pyl_new_dict(vm)
-                      : sd->kind == PK_LIST ? (GCObject *)pyl_new_list(vm)
-                                            : (GCObject *)pyl_new_set(vm, false);
+        GCObject *c = sd->kind == PK_DICT        ? (GCObject *)pyl_new_dict(vm)
+                      : sd->kind == PK_LIST      ? (GCObject *)pyl_new_list(vm)
+                      : sd->kind == PK_DEFAULTDICT ? (GCObject *)pyl_new_defaultdict(vm)
+                                                   : (GCObject *)pyl_new_set(vm, false);
         payload = v_ptrv(c);
     }
     if (cls == bt)
@@ -583,6 +584,12 @@ static Value payload_new(VM &vm, const SlotDesc *sd, uint32_t args_base, int nar
 
 // __init__(self, *args, **kw)
 static Value payload_init_fill(VM &vm, const SlotDesc *sd, uint32_t args_base, int nargs, Handle<Dict> kw) {
+    if (sd->kind == PK_DEFAULTDICT) {
+        Value p = payload_self(vm, ARG(0), PK_DEFAULTDICT, "__init__");
+        Root<Value> pp(vm, p);
+        pyl_defaultdict_init_args(vm, pp.get(), args_base + 1, nargs - 1, kw);
+        return VAL_NONE;
+    }
     Value p = payload_self(vm, ARG(0), sd->kind, "__init__");
     if (nargs == 1 && !kw)
         return VAL_NONE;
@@ -644,6 +651,10 @@ static Value slot_forward(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw
         return payload_init_fill(vm, sd, args_base, nargs, kw);
     if (sd->fw == FW_INIT_NOOP)
         return VAL_NONE;
+    if (sd->kind == PK_DEFAULTDICT && sd->fw == FW_GETITEM) {
+        need(2);
+        return pyl_defaultdict_getitem(vm, self, ARG(1));
+    }
     Value p;
     // frozenset 本身的只读方法（__len__/__contains__/…）：self 即载荷（frozen set 不可变、且不可继承）
     if (sd->kind == PK_SET && v_is_ptr(self) && v_ptr(self)->tt == T_SET && ((Set *)v_ptr(self))->frozen)
@@ -806,6 +817,12 @@ static void rt_register_payload_types(VM &vm) {
         SLOT(PK_DICT, FW_REPR, 0, "__repr__"), SLOT(PK_DICT, FW_EQ, 0, "__eq__"),
         SLOT(PK_DICT, FW_ARITH, OP_BOR, "__or__"), SLOT(PK_DICT, FW_RARITH, OP_BOR, "__ror__"),
 
+        SLOT(PK_DEFAULTDICT, FW_NEW_EMPTY, 0, "__new__"), SLOT(PK_DEFAULTDICT, FW_INIT_FILL, 0, "__init__"),
+        SLOT(PK_DEFAULTDICT, FW_LEN, 0, "__len__"), SLOT(PK_DEFAULTDICT, FW_CONTAINS, 0, "__contains__"),
+        SLOT(PK_DEFAULTDICT, FW_ITER, 0, "__iter__"), SLOT(PK_DEFAULTDICT, FW_GETITEM, 0, "__getitem__"),
+        SLOT(PK_DEFAULTDICT, FW_SETITEM, 0, "__setitem__"), SLOT(PK_DEFAULTDICT, FW_DELITEM, 0, "__delitem__"),
+        SLOT(PK_DEFAULTDICT, FW_REPR, 0, "__repr__"), SLOT(PK_DEFAULTDICT, FW_EQ, 0, "__eq__"),
+
         SLOT(PK_LIST, FW_NEW_EMPTY, 0, "__new__"), SLOT(PK_LIST, FW_INIT_FILL, 0, "__init__"),
         SLOT(PK_LIST, FW_LEN, 0, "__len__"), SLOT(PK_LIST, FW_CONTAINS, 0, "__contains__"),
         SLOT(PK_LIST, FW_ITER, 0, "__iter__"), SLOT(PK_LIST, FW_GETITEM, 0, "__getitem__"),
@@ -907,7 +924,7 @@ static void rt_register_payload_types(VM &vm) {
         pyl_reg_native(vm, ::pyl::root_arg<Dict>(vm, vm.frozenset_type->dict), sd.name, slot_forward, (void *)&sd);
     // 方法表里的每个方法一个蹦床
     static const PrimKind KINDS[] = {PK_DICT,  PK_LIST,      PK_TUPLE, PK_SET,  PK_STR,
-                                     PK_BYTES, PK_BYTEARRAY, PK_INT,   PK_FLOAT};
+                                     PK_BYTES, PK_BYTEARRAY, PK_INT,   PK_FLOAT, PK_DEFAULTDICT};
     for (PrimKind k : KINDS) {
         Dict *mt = vm.method_tables[k];
         for (uint32_t i = 0; i < mt->esize; i++) {
@@ -1153,11 +1170,16 @@ void reg_static_native(VM &vm, Type *t, const char *name, NativeFn fn) {
     dict_set_str(vm, ::pyl::root_arg(vm, t->dict), n->name, v_ptrv(w));
 }
 
+void rt_register_collections_native(VM &vm);
+void rt_register_functools_native(VM &vm);
+
 void rt_register_methods(VM &vm) {
     methods_reg_str(vm);
     methods_reg_seq(vm);
     methods_reg_map_set(vm);
     methods_reg_bytes_io(vm);
+    rt_register_collections_native(vm);
+    rt_register_functools_native(vm);
     reg_method(vm, PK_INT, "bit_length", m_int_bit_length);
     reg_method(vm, PK_INT, "to_bytes", m_int_to_bytes);
     reg_method(vm, PK_BOOL, "bit_length", m_int_bit_length);

@@ -609,6 +609,14 @@ Module *pyl_import_module(VM &vm, Str *name) {
         v_ptr(cached)->tt == T_MODULE)
         return (Module *)v_ptr(cached);
 
+    // 惰性原生模块：首次 import 才构造（bootstrap 不再预建全部原生模块）
+    if (rt_lazy_register_native_module(vm, NAME())) {
+        Value c2;
+        if (dict_get_str(vm, ::pyl::root_arg(vm, vm.modules), NAME(), &c2) && v_is_ptr(c2) &&
+            v_ptr(c2)->tt == T_MODULE)
+            return (Module *)v_ptr(c2);
+    }
+
     // 点分名的"父属性即子模块"检查下移到"父包先行"之后
 
     // 内建脚本模块：threads——bootstrap 不加载（控制默认编译足迹，规避存量 codegen 跨编译单元寄存器基址泄漏），首次

@@ -2610,6 +2610,30 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         }
                         continue;
                     }
+                    if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DEQUE && v_is_int(kv)) {
+                        Deque *dq = (Deque *)v_ptr(ov);
+                        int64_t idx = v_int(kv);
+                        if (idx < 0)
+                            idx += (int64_t)dq->size;
+                        if (idx >= 0 && idx < (int64_t)dq->size) {
+                            R(i_a(inst)) = dq->items[(dq->head + (uint32_t)idx) & (dq->cap - 1)];
+                            DISPATCH_NEXT();
+                        }
+                    }
+                    if (v_is_ptr(ov) && v_ptr(ov)->tt == T_DEFAULTDICT &&
+                        (v_is_int(kv) || (v_is_ptr(kv) && v_ptr(kv)->tt == T_STR))) {
+                        DefaultDict *dd = (DefaultDict *)v_ptr(ov);
+                        if (dd->d && !dd->d->generic) {
+                            Value out;
+                            if (dict_get(vm, ::pyl::root_arg(vm, dd->d), kv, &out)) {
+                                base = vm.co->ci->base;
+                                ov = base[i_b(inst)];
+                                kv = base[i_c(inst)];
+                                R(i_a(inst)) = out;
+                                DISPATCH_NEXT();
+                            }
+                        }
+                    }
                     chk_def(vm, R(i_b(inst)));
                     chk_def(vm, R(i_c(inst)));
                     pyl_getitem(vm, ov, kv, i_a(inst)); // B 轨 dst
@@ -3106,8 +3130,46 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                                     memmove(vm.co->vs.slots + fi + 2, vm.co->vs.slots + fi + 1, nargs * sizeof(Value));
                                     vm.co->vs.slots[fi + 1] = b->self;
                                     vm.co->vs.slots[fi] = b->func;
-                                    if (push_pyframe(vm, fi, (Function *)f2, nargs + 1, Handle<Dict>()) ==
-                                        PRE_PY_FRAME) {
+                                    Function *fn2 = (Function *)f2;
+                                    Proto *p2 = fn2->p;
+                                    Coroutine *co2 = vm.co;
+                                    uint32_t total = nargs + 1;
+                                    if (!vm.mon_any && total == p2->numparams && !p2->is_vararg && !p2->has_kwargs &&
+                                        p2->nkwonly == 0 && co2->active_frames < PYL_MAX_FRAME_DEPTH &&
+                                        fi + 1 + p2->maxstack <= co2->vs.size) {
+                                        Frame *nci = frame_stack_push(vm, co2->fs);
+                                        nci->func = co2->vs.slots + fi;
+                                        nci->base = co2->vs.slots + fi + 1;
+                                        nci->func_slot = fi;
+                                        nci->base_slot = fi + 1;
+                                        nci->proto = p2;
+                                        nci->saved_pc = p2->code;
+                                        nci->next = nullptr;
+                                        nci->prev = co2->ci;
+                                        co2->ci->next = nci;
+                                        co2->ci = nci;
+                                        co2->active_frames++;
+                                        nci->frame_top = fi + 1 + p2->maxstack;
+                                        nci->entry_top = co2->vs.top;
+                                        {
+                                            uint64_t dbg0 = 0;
+                                            memcpy(&nci->last_line, &dbg0, sizeof dbg0);
+                                        }
+                                        nci->init_self = VAL_NONE;
+                                        for (uint32_t i = fi + 1 + total; i < nci->frame_top; i++)
+                                            co2->vs.slots[i] = VAL_UNDEF;
+                                        if (nci->frame_top > co2->vs.top) {
+                                            co2->vs.top = nci->frame_top;
+                                            if (nci->frame_top > co2->vs.dead_wm)
+                                                co2->vs.dead_wm = nci->frame_top;
+                                        }
+                                        ci = nci;
+                                        base = nci->base;
+                                        proto = p2;
+                                        pc = p2->code;
+                                        DISPATCH_NEXT();
+                                    }
+                                    if (push_pyframe(vm, fi, fn2, total, Handle<Dict>()) == PRE_PY_FRAME) {
                                         ci = vm.co->ci;
                                         base = ci->base;
                                         proto = ci->proto;

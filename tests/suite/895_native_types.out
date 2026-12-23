@@ -1,0 +1,42 @@
+dq0 0 [] deque([])
+dq1 [0, 1, 2] 0 2 3 True deque([0, 1, 2])
+dq2 2 0 [1]
+dq3 [6, 5, 1, 3, 4]
+dq4 [3, 4, 6, 5, 1]
+dq5 [4, 6, 5, 1, 3]
+dq6 [9, 6, 5, 1, 3] 1 0
+dq7 [6, 5, 1, 3]
+dq8 [3, 1, 5, 6]
+dq9 [3, 7, 1, 5, 6]
+dqcopy [3, 7, 1, 5, 6] [3, 7, 1, 5, 6, 99]
+dqlit [1, 2, 3] [2, 3] 2
+dqmax [2, 3, 4] 3
+dqmax2 [0, 2, 3]
+dqmax3 [2, 3, 9]
+dqerr IndexError pop from an empty deque
+dqerr2 IndexError pop from an empty deque
+dqerr3 ValueError maxlen must be non-negative
+dqerr4 IndexError deque already at its maximum size
+dqeq True False False
+dqhash TypeError
+dqiter [3, 1, 2]
+dd [('a', [1, 2]), ('b', [])] True 2 True False defaultdict(<class 'list'>, {'a': [1, 2], 'b': []})
+dd2 5 0 7 [('x', 5), ('y', 0)]
+ddupdate [1] [2] [('a', [1]), ('b', [2])]
+ddpopitem c [3] ['a', 'b'] [2] [[1]]
+ddeq True True True
+dderr KeyError 'x'
+ddhash TypeError
+ddsub MISS:k [] True False
+ddsub2 [('q', [5])] True True
+ddbool False True
+dditer ['a', 'b']
+p1 (1, 2, 3, 0) (1, 2, 4, 0) (1, 2, 3, 5)
+p2 (1, 9, 2, 0) (1, 9, 2, 7) (1, 9, 8, 0)
+pattrs True (1, 2) {} {'c': 2}
+prepr True True True
+pcallable True True
+p3 (1, 2, 3, 4)
+p4 (1, 2, 3, 4)
+p5 8 16
+895 ok

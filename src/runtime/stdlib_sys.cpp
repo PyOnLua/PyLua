@@ -783,8 +783,6 @@ Value n_reduce(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw); // runti
 Value n_count_elements(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 
 void rt_register_stdlib(VM &vm) {
-    stdlib_reg_math_random(vm);
-    stdlib_reg_time(vm);
     Module *sys = stdlib_new_module(vm, "sys");
     stdlib_mod_fn(vm, sys, "exit", sy_exit);
     {
@@ -1098,8 +1096,6 @@ void rt_register_stdlib(VM &vm) {
             init_venv_impl(vm, exe_dir.c_str()); // 无 cfg 时 impl 内部静默返回
     }
 
-    stdlib_reg_os(vm);
-    stdlib_reg_json(vm);
     {
         Module *sm = stdlib_new_module(vm, "serialize");
         stdlib_mod_fn(vm, sm, "dumps", pyl_ser_dumps);
@@ -1115,15 +1111,21 @@ void rt_register_stdlib(VM &vm) {
     }
 
     {
-        // functools.pyl 前端 `from _functools import reduce`。
+        // functools.pyl 前端 `from _functools import reduce, partial`。
         Module *ft = stdlib_new_module(vm, "_functools");
         stdlib_mod_fn(vm, ft, "reduce", n_reduce);
+        dict_set_str(vm, ::pyl::root_arg(vm, ft->globals), pyl_str_c(vm, "partial"),
+                     v_ptrv(vm.prim_types[PK_PARTIAL]));
     }
 
     {
         // （_collectionsmodule.c 的 C 快路径，collections.Counter.update 消费）
         Module *colm = stdlib_new_module(vm, "_collections");
         stdlib_mod_fn(vm, colm, "_count_elements", n_count_elements);
+        dict_set_str(vm, ::pyl::root_arg(vm, colm->globals), pyl_str_c(vm, "deque"),
+                     v_ptrv(vm.prim_types[PK_DEQUE]));
+        dict_set_str(vm, ::pyl::root_arg(vm, colm->globals), pyl_str_c(vm, "defaultdict"),
+                     v_ptrv(vm.prim_types[PK_DEFAULTDICT]));
     }
 
     Module *gcm = stdlib_new_module(vm, "gc");
@@ -1165,8 +1167,8 @@ void rt_register_stdlib(VM &vm) {
     }
 
     rt_register_zip(vm);
-    rt_register_monitoring(vm);    // 调试体系：sys.monitoring / sys._getframe / settrace 桥
-    rt_register_thread_shared(vm); // _thread_shared 原生核（脚本前端 stdlib/thread_shared.pyl）
+    rt_register_monitoring(vm); // 调试体系：sys.monitoring / sys._getframe / settrace 桥
+    // _thread_shared 原生核经 import 惰性注册（rt_lazy_register_native_module）
 }
 
 } // namespace pyl

@@ -258,6 +258,9 @@ enum TypeTag : uint8_t {
     T_MONITOR, // sys.monitoring 状态（调试体系轮，尾部追加；懒建于 vm.mon）
     T_SHAPE,   // 对象布局 shape/hidden class（item 2，尾部追加）：不可变、可共享、GC 对象
     T_SHARED,  // 线程共享区句柄（thread_shared 轮，尾部追加）：只持 region 引用，数据在 GC 堆外；非移动、无 traverse
+    T_PARTIAL,     // functools.partial 原生可调用对象（尾部追加；functools_native.cpp）
+    T_DEQUE,       // collections.deque 原生环形缓冲（尾部追加；collections_native.cpp）
+    T_DEFAULTDICT, // collections.defaultdict 原生字典（尾部追加；collections_native.cpp）
     T_COUNT
 };
 static_assert(sizeof(TypeTag) == 1, "TypeTag 必须是单字节（与 GCObject::tt 一致）");
@@ -792,6 +795,28 @@ struct LruCache {
     uint32_t cap, count;
     int32_t head, tail, free_head;
 };
+// functools.partial 原生可调用对象：fn + 已绑定位置参数元组 + 关键字字典（VAL_NONE=无）
+struct Partial {
+    GCObject h;
+    Value fn;
+    Value args;
+    Value kw;
+};
+// collections.deque 原生环形缓冲：items 为 gc_block 分配的 2 的幂容量槽数组；maxlen<0 表示 None
+struct Deque {
+    GCObject h;
+    Value *items;
+    uint32_t cap;
+    uint32_t head;
+    uint32_t size;
+    int64_t maxlen;
+};
+// collections.defaultdict 原生字典：底层 dict + default_factory（VAL_NONE 表示 None）
+struct DefaultDict {
+    GCObject h;
+    Dict *d;
+    Value default_factory;
+};
 // 文件对象（open）：fp 归属本对象
 struct File {
     GCObject h;
@@ -1004,6 +1029,9 @@ enum PrimKind : uint8_t {
     PK_LRU,
     PK_FRAME,  // 帧对象（调试体系轮，尾部追加）
     PK_SHARED, // thread_shared.Block（thread_shared 轮，尾部追加；方法表 thread_shared.cpp）
+    PK_PARTIAL,     // functools.partial 原生类型（尾部追加）
+    PK_DEQUE,       // collections.deque 原生类型（尾部追加）
+    PK_DEFAULTDICT, // collections.defaultdict 原生类型（尾部追加）
     PK_MAX
 };
 
@@ -2575,6 +2603,7 @@ Value pyl_unary(VM &vm, Op op, Value a, uint32_t dst);
 int pyl_run_function(VM &vm, Value f); // 0 ok / 1 未捕获（已打印 traceback）
 
 Module *pyl_import_module(VM &vm, Str *name);
+bool rt_lazy_register_native_module(VM &vm, Str *name); // 惰性原生模块注册（import.cpp 未命中缓存时调用）
 Str *pyl_resolve_import(VM &vm, Str *name);
 void pyl_set_script_dir(VM &vm, const char *dir); // import 查找序中的脚本目录（sys.path[0]；per-VM）
 void pyl_add_path(VM &vm, const char *dir);
@@ -2705,6 +2734,22 @@ Value pyl_ser_dumps(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 Value pyl_ser_loads(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 Value pyl_ser_register(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
 Value pyl_ser_registry(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+
+// collections / functools 原生类型（collections_native.cpp / functools_native.cpp）
+DefaultDict *pyl_new_defaultdict(VM &vm);
+Value pyl_dd_construct(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+void pyl_defaultdict_init_args(VM &vm, Value self, uint32_t args_base, int nargs, Handle<Dict> kw);
+void pyl_defaultdict_set_factory(VM &vm, Value self, Value factory);
+Value pyl_defaultdict_getitem(VM &vm, Value self, Value key);
+Value pyl_defaultdict_missing(VM &vm, Value self, Value key);
+Str *pyl_defaultdict_repr(VM &vm, Value v);
+Value pyl_deque_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+Value pyl_deque_getitem(VM &vm, Value self, Value key);
+void pyl_deque_setitem(VM &vm, Value self, Value key, Value val);
+void pyl_deque_delitem(VM &vm, Value self, Value key);
+Str *pyl_deque_repr(VM &vm, Value v);
+Value pyl_partial_new(VM &vm, uint32_t args_base, int nargs, Handle<Dict> kw);
+Str *pyl_partial_repr(VM &vm, Value v);
 // 内部字节入口（不进脚本 API）：编码缓冲所有权交调用方（malloc/free）；loads 直接解析外部字节。
 bool pyl_ser_dumps_buf(VM &vm, Value v, char **p, uint32_t *n);
 Value pyl_ser_loads_buf(VM &vm, const char *p, uint32_t n, Handle<Dict> classes);

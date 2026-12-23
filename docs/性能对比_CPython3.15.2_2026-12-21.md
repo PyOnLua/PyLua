@@ -1107,3 +1107,114 @@ build\pylua.exe benchmarks\vs_cpython\bench_suite.py list.append.10k            
 - 按要求迭代次数降到了 1/10：固定循环上限 10 万次，数据规模上限 10 万元素 / 字符，未覆盖百万级数据；线程用例每线程 10 万次迭代。
 - 线程用例受 Windows 调度与定时器粒度影响，波动明显大于其他组。
 - CPython 为 GIL 版且 JIT 关闭；PyLua 为 release（`-O2`）。CPython 的 JIT（默认关闭）与自由线程构建未测。
+
+---
+
+## 9. 2026-12-23 优化后复测（P0/P1 完成）
+
+测量时间：2026-12-23；构建：release（`-O2`，mimalloc 默认开），P0/P1 优化全部提交后的 `d6dc84a8`。
+复测命令：`python -B benchmarks/vs_cpython/run_compare.py --rounds 1 --reps 2 --target 0.03 --no-report`（1 轮、每用例进程内 2 次取小、单轮目标 30 ms）；原始日志 `build/_compare_after.log`。共 800 个用例，794 个可比，6 个不可比均为 `thread.queue_ref.*`（PyOnLua 无传引用语义，预期跳过），无校验和不一致。
+
+### 9.1 总览对比（与 2026-12-21 报告同口径，排除已删除的 `u32str` 53 项）
+
+| 指标 | 2026-12-21 | 2026-12-23 复测 |
+|---|---:|---:|
+| 可比较用例 | 741 | 741 |
+| 几何平均耗时比（PyOnLua / CPython） | 2.76× | **1.83×** |
+| 中位耗时比 | 2.15× | **1.85×** |
+| PyLua 更快（<1×） | 106 | **135** |
+| 很慢（≥10×） | 97 | **25** |
+
+含 `u32str` 全量 794 个可比用例：几何平均 1.95×，中位约 1.88×。
+
+### 9.2 按分组汇总变化（旧报告 → 复测）
+
+| 分组 | 用例数 | 旧几何平均 | 新几何平均 |
+|---|---:|---:|---:|
+| 数值 | 23 | 1.52× | 1.48× |
+| 字符串 | 76 | 4.00× | **2.00×** |
+| 正则 | 12 | 1.18× | 1.18× |
+| bytes | 46 | 2.73× | **1.64×** |
+| list | 99 | 1.88× | **1.72×** |
+| tuple | 12 | 2.52× | **1.74×** |
+| dict | 70 | 2.47× | **1.78×** |
+| set | 36 | 2.02× | 1.96× |
+| 迭代器与生成器 | 61 | 5.20× | **2.44×** |
+| 函数调用 | 19 | 2.30× | **2.02×** |
+| 类与对象 | 37 | 3.09× | **2.43×** |
+| 变量访问 | 4 | 1.43× | **1.31×** |
+| 控制流与异常 | 21 | 4.72× | **2.22×** |
+| collections | 12 | 5.13× | **4.33×** |
+| heapq/bisect | 14 | 9.41× | **2.23×** |
+| array/struct | 15 | 2.95× | **1.93×** |
+| datetime | 6 | 24.3× | **6.31×** |
+| decimal | 4 | 4.40× | 3.24× |
+| hashlib | 6 | 4.62× | 4.59× |
+| base64 | 4 | 4.24× | 2.69× |
+| zlib | 6 | 4.01× | 3.34× |
+| random | 5 | 0.93× | 0.22× |
+| statistics | 4 | 0.37× | 0.26× |
+| csv/copy/io | 17 | 6.41× | **2.59×** |
+| JSON | 37 | 0.81× | 0.70× |
+| 序列化 | 37 | 0.76× | 0.77× |
+| 文件IO | 14 | 3.09× | **1.22×** |
+| 多线程 | 43 | 8.81× | **4.10×** |
+
+### 9.3 代表用例变化
+
+| 用例 | 旧报告 | 2026-12-23 复测 |
+|---|---:|---:|
+| `itertools.permutations.8` | 77.1× | **2.09×** |
+| `itertools.combinations.20` | 41.9× | **2.30×** |
+| `itertools.chain.100k` | 29.3× | **3.36×** |
+| `itertools.islice_count.100k` | 14.9× | **3.08×** |
+| `itertools.product.30` | 20.6× | **2.79×** |
+| `heapq.heapify.10k` | 14.5× | **1.87×** |
+| `heapq.push_pop.10k` | 20.2× | **2.05×** |
+| `bisect.bisect_left.1k` | 5.68× | **1.90×** |
+| `struct.pack.100k` | 81.5× | **4.06×** |
+| `struct.unpack.100k` | 154× | **3.79×** |
+| `file.readlines.10k` | 13.6× | **0.76×（快于 CPython）** |
+| `file.iter_lines.10k` | 11.4× | **0.85×（快于 CPython）** |
+| `file.read_bin.10k` | 10.6× | **0.56×（快于 CPython）** |
+| `io.stringio_iter.1k` | 705× | **2.79×** |
+| `copy.copy_list.100k` | 2.43× | **0.26×（快于 CPython）** |
+| `datetime.isoformat.100k` | 11.2× | **1.38×** |
+| `datetime.fromisoformat.10k` | 95.1× | **12.31×** |
+| `datetime.add_timedelta.100k` | 144× | **19.83×** |
+| `datetime.diff.100k` | 87.4× | **22.22×** |
+| `fraction.add.1k` | 16.9× | **4.08×** |
+| `class.namedtuple_get.100k` | 12.7× | **1.17×** |
+| `class.namedtuple_create.10k` | 9.08× | **2.38×** |
+| `class.dataclass_create.10k` | 6.83× | **2.56×** |
+| `deque.push_popleft.100k` | 13.4× | **8.25×** |
+| `call.partial.100k` | 9.13× | **6.12×** |
+| `thread.pingpong.100` | 10.0× | **3.30×** |
+| `thread.spawn_join_seq.1` | 160× | **64.7×** |
+
+### 9.4 本次复测后剩余的重点慢项
+
+- `utf8.cjk_index10k` / `cjk_index_neg` / `cjk_rfind` / `cjk_slice`：200× 量级（字符串码点下标/搜索类，未包含在本轮 P0/P1 优化范围）。
+- `thread.sharedq_*`：共享队列纯入队/出队、`thread.spawn_join*`（每线程新建 VM bootstrap 约 5–6 ms，仍约 65–70×）、`thread.result_copy.bytes64k` 约 48×。
+- `datetime.add_timedelta` / `diff` 约 20×、`fromisoformat` 约 12×（脚本对象构造仍有开销）。
+- `deque.push_popleft` 约 8×、`call.partial` 约 6×、`defaultdict.group` 约 5×、`struct.pack/unpack` 约 4×、`fraction.add` 约 4×。
+
+### 9.5 附：P2 `list.sort` / `crc32` 单项复测（提交 `91fca8b0` 后）
+
+全量 800 例复测完成后，又提交了 P2 的 `list.sort` 同质快路径与 slice-by-8 `crc32`（`91fca8b0`）。单项复测（同机、同轮次口径）：
+
+| 用例 | 优化前（旧报告） | P2 后复测 |
+|---|---:|---:|
+| `list.sort_int.10k` | 2.46× | **1.05×** |
+| `list.sort_float.10k` | 2.06× | **0.83×（快于 CPython）** |
+| `list.sort_str.1k` | 2.10× | **1.11×** |
+| `list.sort_presorted.10k` | 6.87× | **2.36×** |
+| `list.sort_revsorted.10k` | 5.74× | **1.76×** |
+| `list.sort_key_lambda.1k` | 2.24× | **0.92×（快于 CPython）** |
+| `list.sort_key_tuple.1k` | 2.71× | **1.22×** |
+| `list.sort_key_itemgetter.1k` | 4.69× | **2.53×** |
+| `list.sort_inplace.10k` | 2.62× | **0.68×（快于 CPython）** |
+| `zlib.crc32.1k` | 12–29×（旧报告区间） | **1.14×** |
+| `zlib.crc32.100k` | 12–29×（旧报告区间） | **1.23×** |
+
+验证：`894_p2_sort_crc32.pyl` 与 CPython 逐行对拍一致；release 构建通过。

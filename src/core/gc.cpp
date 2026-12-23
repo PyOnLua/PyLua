@@ -697,6 +697,36 @@ static void gc_free_natiter(VM &, GCObject *o) {
         it->state = nullptr;
     }
 }
+static void gc_trav_partial(mm::Heap &, GCObject *o, mm::SlotVisitor &v) {
+    Partial *p = (Partial *)o;
+    gc_mark_value(v, &p->fn);
+    gc_mark_value(v, &p->args);
+    gc_mark_value(v, &p->kw);
+}
+static void gc_trav_deque(mm::Heap &, GCObject *o, mm::SlotVisitor &v) {
+    Deque *d = (Deque *)o;
+    if (!d->items || !d->cap)
+        return;
+    uint32_t mask = d->cap - 1;
+    for (uint32_t i = 0; i < d->size; i++)
+        gc_mark_value(v, &d->items[(d->head + i) & mask]);
+}
+static void gc_free_deque(VM &vm, GCObject *o) {
+    Deque *d = (Deque *)o;
+    if (d->items) {
+        gc_payload_sub(vm, (size_t)d->cap * sizeof(Value));
+        gc_block_free(vm, d->items, (size_t)d->cap * sizeof(Value));
+        d->items = nullptr;
+    }
+    d->cap = 0;
+    d->size = 0;
+    d->head = 0;
+}
+static void gc_trav_defaultdict(mm::Heap &, GCObject *o, mm::SlotVisitor &v) {
+    DefaultDict *d = (DefaultDict *)o;
+    gc_mark_obj(v, &d->d);
+    gc_mark_value(v, &d->default_factory);
+}
 static void gc_trav_set(mm::Heap &heap, GCObject *o, mm::SlotVisitor &v) {
     // 判空化：pyl_new_set 先清 items 再建内层 dict——半建 Set（items==nullptr、内层 dict
     // 未建）被回收扫到时这里会遇到空指针
@@ -1500,6 +1530,9 @@ static void gc_register_builtins_static() {
     gc_register_type(T_MONITOR, "monitoring", gc_trav_monitor, gc_free_monitor);
     gc_register_type(T_SHAPE, "shape", gc_trav_shape, gc_free_shape);
     gc_register_type(T_SHARED, "shared", gc_trav_none, gc_free_shared);
+    gc_register_type(T_PARTIAL, "partial", gc_trav_partial, gc_free_none);
+    gc_register_type(T_DEQUE, "deque", gc_trav_deque, gc_free_deque);
+    gc_register_type(T_DEFAULTDICT, "defaultdict", gc_trav_defaultdict, gc_free_none);
 }
 
 static void gc_ensure_registry() {

@@ -1,44 +1,9 @@
 # functools —— 函数工具（CPython functools.py 同形前端）
 # 双层构成：原生内核 _functools（reduce——性能与 GC 语义精确）；本文件 = partial/lru_cache/
 # wraps/singledispatch 等脚本层，并转出 reduce。懒载（2026-11-26）：首次 import 才装载。
-from _functools import reduce, lru_cache as _lru_native
+from _functools import reduce, lru_cache as _lru_native, partial
 
 
-class partial:
-    def __init__(self, fn, *a, **kw):
-        self._fn = fn
-        self._a = a
-        self._kw = kw
-    @property
-    def func(self):
-        return self._fn
-    @property
-    def args(self):
-        return self._a
-    @property
-    def keywords(self):
-        return self._kw
-    def __call__(self, *a2, **kw2):
-        fn = self._fn
-        a = self._a
-        kw = self._kw
-        if not kw2:
-            if not kw:
-                return fn(*(a + a2))
-            return fn(*(a + a2), **kw)
-        if not kw:
-            return fn(*(a + a2), **kw2)
-        merged = dict(kw)
-        merged.update(kw2)
-        return fn(*(a + a2), **merged)
-    def __repr__(self):
-        parts = ['functools.partial(%r' % (self._fn,)]
-        for a in self._a:
-            parts.append(', %r' % (a,))
-        for k in self._kw:
-            parts.append(', %s=%r' % (k, self._kw[k]))
-        parts.append(')')
-        return ''.join(parts)
 # lru_cache 原生内核（2026-11-28 批次5B-B8）：_functools.lru_cache 构造 T_LRU 包装——
 # 真 LRU（命中 O(1) 重排到尾 + 有界淘汰摘头，用户裁定 2026-11-29 对齐 CPython）；
 # cache_info/cache_clear/__wrapped__ 由内核提供。原脚本 _LruWrapper 是 FIFO（命中不重排）

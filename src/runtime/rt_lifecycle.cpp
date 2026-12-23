@@ -556,12 +556,16 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
     vm->prim_types[PK_LRU] = new_prim_type(*vm, "_lru_cache_wrapper", PK_LRU);
     vm->prim_types[PK_FRAME] = new_prim_type(*vm, "frame", PK_FRAME);   // 调试帧对象
     vm->prim_types[PK_SHARED] = new_prim_type(*vm, "Block", PK_SHARED); // thread_shared 句柄
+    vm->prim_types[PK_PARTIAL] = new_prim_type(*vm, "partial", PK_PARTIAL);
+    vm->prim_types[PK_DEQUE] = new_prim_type(*vm, "deque", PK_DEQUE);
+    vm->prim_types[PK_DEFAULTDICT] = new_prim_type(*vm, "defaultdict", PK_DEFAULTDICT);
     // 带所属模块的内建类型（CPython：repr 是 <class 're.Pattern'>、__module__ 是 're'）
     static const struct {
         PrimKind k;
         const char *mod = nullptr;
     } OWNED[] = {{PK_REGEX, "re"},       {PK_REMATCH, "re"},      {PK_DECIMAL, "decimal"},
-                 {PK_DECCTX, "decimal"}, {PK_WEAKREF, "weakref"}, {PK_SHARED, "thread_shared"}};
+                 {PK_DECCTX, "decimal"}, {PK_WEAKREF, "weakref"}, {PK_SHARED, "thread_shared"},
+                 {PK_PARTIAL, "functools"}, {PK_DEQUE, "collections"}, {PK_DEFAULTDICT, "collections"}};
     for (const auto &e : OWNED)
         dict_set_str(*vm, ::pyl::root_arg(*vm, vm->prim_types[e.k]->dict), pyl_str_c(*vm, "__module__"),
                      v_ptrv(pyl_str_c(*vm, e.mod)));
@@ -636,7 +640,7 @@ VM *vm_create(void *(*alloc_fn_param)(void *, void *, size_t, size_t), void *all
                 {PK_CLASSMETHOD, 21762},   {PK_STATICMETHOD, 21762}, {PK_SLICE, 20738},       {PK_SUPER, 21762},
                 {PK_WEAKREF, 23810},       {PK_METHOD, 22914},       {PK_MEMVIEW, 20770},     {PK_ARRAY, 22304},
                 {PK_SHARED, 20770},        {PK_MAP, 546050},         {PK_FILTER, 546050},     {PK_ZIP, 546050},
-                {PK_CALLABLEITER, 545154},
+                {PK_CALLABLEITER, 545154}, {PK_PARTIAL, 20738},      {PK_DEQUE, 20738},       {PK_DEFAULTDICT, 21762},
             };
             for (const auto &e : TF_VALUE) {
                 Type *t = vm->prim_types[e.k];
@@ -817,27 +821,57 @@ void rt_register_blocking(VM &vm);     // blocking_mod.cpp：_blocking Worker �
 void rt_register_perf_kernels(VM &vm); // perf_kernels.cpp：_bisect/_heapq/_struct 原生内核
 void rt_register_itertools_kernels(VM &vm); // itertools_mod.cpp：_itertools 原生内核
 void rt_register_datetime_kernel(VM &vm);   // datetime_core.cpp：_datetime 原生热路径
+void stdlib_reg_os(VM &vm);
+void stdlib_reg_json(VM &vm);
+void stdlib_reg_time(VM &vm);
+void stdlib_reg_math_random(VM &vm);
+
+static bool lazy_name_eq(Str *name, const char *s) {
+    size_t n = strlen(s);
+    return name && name->len == n && memcmp(name->data, s, n) == 0;
+}
+
+// 惰性原生模块注册：bootstrap 只建核心模块（sys/os 前端等按需经 import 触发），
+// 子线程 VM（每次 spawn 新建）与主 VM 启动都免去未用原生模块的构造开销。
+bool rt_lazy_register_native_module(VM &vm, Str *name) {
+    struct Ent {
+        const char *mod;
+        void (*fn)(VM &);
+    };
+    static const Ent TABLE[] = {
+        {"_bisect", rt_register_perf_kernels},        {"_heapq", rt_register_perf_kernels},
+        {"_struct", rt_register_perf_kernels},        {"_itertools", rt_register_itertools_kernels},
+        {"_datetime", rt_register_datetime_kernel},   {"_re", rt_register_re},
+        {"zlib", rt_register_zlib},                   {"_decimal", rt_register_decimal_core},
+        {"_cachestore", rt_register_cachestore_core}, {"array", rt_register_array_core},
+        {"fiber", rt_register_fiber},                 {"_blocking", rt_register_blocking},
+        {"_fiber_executor", rt_register_fiber_executor},
+        {"_thread_shared", rt_register_thread_shared},
+        {"_os", stdlib_reg_os},                       {"_json", stdlib_reg_json},
+        {"_time", stdlib_reg_time},                   {"math", stdlib_reg_math_random},
+        {"_random", stdlib_reg_math_random},
+    };
+    for (const Ent &e : TABLE)
+        if (lazy_name_eq(name, e.mod)) {
+            // 各原生注册函数按 bootstrap 冻结窗编写（构造窗内不得 GC/搬迁）：惰性注册同样在冻结下执行
+            struct FreezeGuard {
+                VM &vm;
+                explicit FreezeGuard(VM &v) : vm(v) { vm.gc.freeze++; }
+                ~FreezeGuard() { vm.gc.freeze--; }
+            } fg(vm);
+            e.fn(vm);
+            return true;
+        }
+    return false;
+}
 
 void vm_bootstrap(VM &vm) {
     rt_register_methods(vm);
     rt_register_stdlib(vm);
-    rt_register_perf_kernels(vm);
-    rt_register_itertools_kernels(vm);
-    rt_register_datetime_kernel(vm);
     rt_register_import(vm);
     rt_register_loadlib(vm);
     rt_run_prelude(vm); // 异常类层级（re.error 的基类在此建立）
-    rt_register_re(vm); // re 模块
-    rt_register_zlib(vm);
-    rt_register_decimal_core(vm);
-    // _base64 内核已外置为 .pil 插件（src/ext/base64；build.sh 产出到 build/Lib）
-    // _csv 内核已外置为 .pil 插件（src/ext/csv；build.sh 产出到 build/Lib）
-    rt_register_cachestore_core(vm); // _cachestore 模块（缓存注解 store 内核；cache.pyl 前端懒载）
-    rt_register_array_core(vm);
     rt_register_lru(vm);
-    rt_register_fiber(vm);
-    rt_register_blocking(vm);
-    rt_register_fiber_executor(vm); // _fiber_executor 原生内核（脚本前端 stdlib/executor.pyl）
     rt_run_script_modules(vm);
 }
 

@@ -34,6 +34,12 @@ static PrimKind prim_kind(VM &vm, Value v) {
         return PK_SHARED;
     case T_LRU:
         return PK_LRU;
+    case T_PARTIAL:
+        return PK_PARTIAL;
+    case T_DEQUE:
+        return PK_DEQUE;
+    case T_DEFAULTDICT:
+        return PK_DEFAULTDICT;
     case T_FRAME:
         return PK_FRAME;
     case T_INT64:
@@ -146,6 +152,12 @@ const char *pyl_type_name(VM &vm, Value v) {
         return "range";
     case T_ARRAY:
         return "array";
+    case T_PARTIAL:
+        return "partial";
+    case T_DEQUE:
+        return "deque";
+    case T_DEFAULTDICT:
+        return "defaultdict";
     case T_INT64:
         return "int";
     case T_BIGINT:
@@ -1216,6 +1228,17 @@ bool pyl_trygetattr(VM &vm, Value obj, Str *name, Value *out) {
                 in = IN();
                 name = NAME();
             }
+            if (in->type->payload_kind == PK_DEFAULTDICT && str_eq(name, pyl_str_c(vm, "default_factory"))) {
+                in = IN();
+                Value pl = inst_payload(in);
+                if (v_is_ptr(pl) && v_ptr(pl)->tt == T_DEFAULTDICT) {
+                    Value f = ((DefaultDict *)v_ptr(pl))->default_factory;
+                    *out = (f == VAL_UNDEF ? VAL_NONE : f);
+                    return true;
+                }
+                *out = VAL_NONE;
+                return true;
+            }
             Value av;
             Value cv = type_find_attr(vm, in->type, name);
             in = IN(); // 防御：类字典遍历期间的分配/搬迁
@@ -1618,6 +1641,38 @@ bool pyl_trygetattr(VM &vm, Value obj, Str *name, Value *out) {
                 return true;
             }
         }
+        if (o->tt == T_DEQUE) {
+            if (str_eq(name, pyl_str_c(vm, "maxlen"))) {
+                Deque *dq = (Deque *)o;
+                *out = dq->maxlen < 0 ? VAL_NONE : pyl_int(vm, dq->maxlen);
+                return true;
+            }
+        }
+        if (o->tt == T_DEFAULTDICT) {
+            if (str_eq(name, pyl_str_c(vm, "default_factory"))) {
+                DefaultDict *dd = (DefaultDict *)o;
+                *out = dd->default_factory == VAL_UNDEF ? VAL_NONE : dd->default_factory;
+                return true;
+            }
+        }
+        if (o->tt == T_PARTIAL) {
+            Partial *pt = (Partial *)o;
+            if (str_eq(name, pyl_str_c(vm, "func"))) {
+                *out = pt->fn;
+                return true;
+            }
+            if (str_eq(name, pyl_str_c(vm, "args"))) {
+                *out = pt->args;
+                return true;
+            }
+            if (str_eq(name, pyl_str_c(vm, "keywords"))) {
+                if (v_is_ptr(pt->kw) && v_ptr(pt->kw)->tt == T_DICT)
+                    *out = pt->kw;
+                else
+                    *out = v_ptrv(pyl_new_dict(vm));
+                return true;
+            }
+        }
         if (o->tt == T_ARRAY) {
             Array *a = (Array *)o;
             if (str_eq(name, pyl_str_c(vm, "typecode"))) {
@@ -1677,6 +1732,21 @@ bool pyl_trygetitem(VM &vm, Value obj, Value key, Value *out) {
     switch (o->tt) {
     case T_DICT:
         return dict_get(vm, ::pyl::root_arg(vm, (Dict *)o), key, out);
+    case T_DEFAULTDICT:
+        return dict_get(vm, ::pyl::root_arg(vm, ((DefaultDict *)o)->d), key, out);
+    case T_DEQUE: {
+        Root<Value> po(vm, obj);
+        Deque *dq = (Deque *)v_ptr(po.get());
+        if (!v_as_int64(vm, key, &idx))
+            return false;
+        dq = (Deque *)v_ptr(po.get());
+        if (idx < 0)
+            idx += (int64_t)dq->size;
+        if (idx < 0 || idx >= (int64_t)dq->size)
+            return false;
+        *out = dq->items[(dq->head + (uint32_t)idx) & (dq->cap - 1)];
+        return true;
+    }
     case T_MAPPINGPROXY: // 只读视图：转发底层字典
         return dict_get(vm, ::pyl::root_arg(vm, ((MappingProxy *)o)->d), key, out);
     case T_LIST: {
@@ -2340,6 +2410,16 @@ static Value pyl_getattr_impl(VM &vm, Value obj, Str *name, bool use_getattr, bo
                 in = IN();
                 name = NAME();
             }
+            // defaultdict 子类：default_factory 原生载荷直读（先于实例字典）
+            if (in->type->payload_kind == PK_DEFAULTDICT && str_eq(name, pyl_str_c(vm, "default_factory"))) {
+                in = IN();
+                Value pl = inst_payload(in);
+                if (v_is_ptr(pl) && v_ptr(pl)->tt == T_DEFAULTDICT) {
+                    Value f = ((DefaultDict *)v_ptr(pl))->default_factory;
+                    return f == VAL_UNDEF ? VAL_NONE : f;
+                }
+                return VAL_NONE;
+            }
             Value out;
             Value cv = type_find_attr(vm, in->type, name);
             in = IN();
@@ -2522,6 +2602,30 @@ static Value pyl_getattr_impl(VM &vm, Value obj, Str *name, bool use_getattr, bo
         if (o->tt == T_LRU) {
             if (str_eq(name, pyl_str_c(vm, "__wrapped__")))
                 return ((LruCache *)o)->fn;
+        }
+        if (o->tt == T_DEQUE) {
+            if (str_eq(name, pyl_str_c(vm, "maxlen"))) {
+                Deque *dq = (Deque *)o;
+                return dq->maxlen < 0 ? VAL_NONE : pyl_int(vm, dq->maxlen);
+            }
+        }
+        if (o->tt == T_DEFAULTDICT) {
+            if (str_eq(name, pyl_str_c(vm, "default_factory"))) {
+                DefaultDict *dd = (DefaultDict *)o;
+                return dd->default_factory == VAL_UNDEF ? VAL_NONE : dd->default_factory;
+            }
+        }
+        if (o->tt == T_PARTIAL) {
+            if (str_eq(name, pyl_str_c(vm, "func")))
+                return ((Partial *)o)->fn;
+            if (str_eq(name, pyl_str_c(vm, "args")))
+                return ((Partial *)o)->args;
+            if (str_eq(name, pyl_str_c(vm, "keywords"))) {
+                Partial *pt = (Partial *)o;
+                if (v_is_ptr(pt->kw) && v_ptr(pt->kw)->tt == T_DICT)
+                    return pt->kw;
+                return v_ptrv(pyl_new_dict(vm));
+            }
         }
         if (o->tt == T_ARRAY) {
             Array *a = (Array *)o;
@@ -3040,8 +3144,22 @@ void pyl_setattr(VM &vm, Value obj, Str *name, Value v) {
                     return;
                 }
             }
+            if (in->type->payload_kind == PK_DEFAULTDICT && str_eq(name, pyl_str_c(vm, "default_factory"))) {
+                pyl_defaultdict_set_factory(vm, obj, v);
+                return;
+            }
             pyl_inst_setattr_generic(vm, obj, NAME(), v);
             return;
+        }
+        if (o->tt == T_DEFAULTDICT) {
+            if (str_eq(name, pyl_str_c(vm, "default_factory"))) {
+                pyl_defaultdict_set_factory(vm, obj, v);
+                return;
+            }
+        }
+        if (o->tt == T_DEQUE) {
+            if (str_eq(name, pyl_str_c(vm, "maxlen")))
+                pyl_error(vm, EXC_ATTRIBUTE, "attribute 'maxlen' of 'deque' objects is not writable");
         }
         if (o->tt == T_FUNCTION) { // 函数属性：槽位属性进 slots，其余进 attrs（= __dict__）
             // generic attrs 的 dict_set_str 会跑用户 __hash__/__eq__：函数可能被搬迁。

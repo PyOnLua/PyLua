@@ -119,6 +119,10 @@ uint64_t pyl_hash(VM &vm, Value v) {
         pyl_error(vm, EXC_TYPE, "unhashable type: 'list'");
     case T_DICT:
         pyl_error(vm, EXC_TYPE, "unhashable type: 'dict'");
+    case T_DEQUE:
+        pyl_error(vm, EXC_TYPE, "unhashable type: 'deque'");
+    case T_DEFAULTDICT:
+        pyl_error(vm, EXC_TYPE, "unhashable type: 'defaultdict'");
     case T_DICTVIEW: {
         DictView *dv = (DictView *)o;
         const char *n = dv->kind == 0 ? "dict_keys" : (dv->kind == 1 ? "dict_values" : "dict_items");
@@ -510,6 +514,12 @@ static bool exact_truthy_fast(VM &vm, Value v, bool *out) {
     case T_ARRAY:
         *out = ((Array *)o)->size != 0;
         return true;
+    case T_DEQUE:
+        *out = ((Deque *)o)->size != 0;
+        return true;
+    case T_DEFAULTDICT:
+        *out = ((DefaultDict *)o)->d && ((DefaultDict *)o)->d->elive != 0;
+        return true;
     default:
         return false;
     }
@@ -555,6 +565,12 @@ static bool exact_len_fast(VM &vm, Value v, uint64_t *out) {
         return true;
     case T_ARRAY:
         *out = ((Array *)o)->size;
+        return true;
+    case T_DEQUE:
+        *out = ((Deque *)o)->size;
+        return true;
+    case T_DEFAULTDICT:
+        *out = ((DefaultDict *)o)->d ? ((DefaultDict *)o)->d->elive : 0;
         return true;
     default:
         return false;
@@ -641,6 +657,15 @@ static bool exact_getitem_fast(VM &vm, Value obj, Value key, Value *out) {
         *out = pyl_int(vm, (int64_t)((__int128)r->start + pos * (__int128)r->step));
         return true;
     }
+    case T_DEQUE: {
+        Deque *dq = (Deque *)o;
+        if (idx < 0)
+            idx += (int64_t)dq->size;
+        if (idx < 0 || idx >= (int64_t)dq->size)
+            pyl_error(vm, EXC_INDEX, "deque index out of range");
+        *out = dq->items[(dq->head + (uint32_t)idx) & (dq->cap - 1)];
+        return true;
+    }
     default:
         return false;
     }
@@ -677,6 +702,17 @@ static bool exact_setitem_fast(VM &vm, Value obj, Value key, Value v) {
         if (val < 0 || val > 255)
             pyl_error(vm, EXC_VALUE, "byte must be in range(0, 256)");
         b->data[idx] = (uint8_t)val;
+        return true;
+    }
+    case T_DEQUE: {
+        Deque *dq = (Deque *)o;
+        if (idx < 0)
+            idx += (int64_t)dq->size;
+        if (idx < 0 || idx >= (int64_t)dq->size)
+            pyl_error(vm, EXC_INDEX, "deque index out of range");
+        uint32_t pos = (dq->head + (uint32_t)idx) & (dq->cap - 1);
+        dq->items[pos] = v;
+        gc_barrier(vm, (GCObject *)dq, v);
         return true;
     }
     default:
@@ -808,6 +844,14 @@ bool pyl_eq(VM &vm, Value a, Value b) {
             b = v_ptrv(sb);
             return pyl_eq(vm, a, b);
         }
+        // defaultdict ↔ dict 跨类型按底层字典内容比较
+        if ((oa->tt == T_DEFAULTDICT && ob->tt == T_DICT) || (oa->tt == T_DICT && ob->tt == T_DEFAULTDICT)) {
+            Root<Value> pa(vm, a), pb(vm, b);
+            GCObject *xa = v_ptr(pa.get()), *xb = v_ptr(pb.get());
+            Value da = xa->tt == T_DEFAULTDICT ? v_ptrv(((DefaultDict *)xa)->d) : pa.get();
+            Value db = xb->tt == T_DEFAULTDICT ? v_ptrv(((DefaultDict *)xb)->d) : pb.get();
+            return pyl_eq(vm, da, db);
+        }
         // memoryview ↔ bytes 族 / 视图 ↔ 视图（跨标签时另一侧必为 bytes 族）
         if (oa->tt == T_MEMVIEW || ob->tt == T_MEMVIEW) {
             if (oa->tt == T_MEMVIEW && ob->tt == T_MEMVIEW) {
@@ -934,6 +978,37 @@ bool pyl_eq(VM &vm, Value a, Value b) {
                 return false;
         }
         return ((Dict *)v_ptr(pa.get()))->elive == ((Dict *)v_ptr(pb.get()))->elive;
+    }
+    case T_DEQUE: {
+        Deque *da = (Deque *)oa, *db = (Deque *)ob;
+        if (da->size != db->size)
+            return false;
+        CmpDepthGuard dg = cmp_depth_enter(vm);
+        Root<Value> pa(vm, a), pb(vm, b);
+        Root<Value> pea(vm, VAL_NONE), peb(vm, VAL_NONE);
+        for (uint32_t i = 0;; i++) {
+            da = (Deque *)v_ptr(pa.get());
+            db = (Deque *)v_ptr(pb.get());
+            if (i >= da->size || i >= db->size)
+                break;
+            Value ea = da->items[(da->head + i) & (da->cap - 1)];
+            Value eb = db->items[(db->head + i) & (db->cap - 1)];
+            pea.rebind(ea);
+            peb.rebind(eb);
+            if (!pyl_eq(vm, pea.get(), peb.get()))
+                return false;
+        }
+        da = (Deque *)v_ptr(pa.get());
+        db = (Deque *)v_ptr(pb.get());
+        return da->size == db->size;
+    }
+    case T_DEFAULTDICT: {
+        Root<Value> pa(vm, a), pb(vm, b);
+        DefaultDict *da = (DefaultDict *)v_ptr(pa.get());
+        DefaultDict *db = (DefaultDict *)v_ptr(pb.get());
+        if (!da->d || !db->d)
+            return da->d == db->d;
+        return pyl_eq(vm, v_ptrv(da->d), v_ptrv(db->d));
     }
     case T_INSTANCE: {
         Root<Value> pa(RootLocalTag{}, vm, a), pb(RootLocalTag{}, vm, b); // 搬迁后 a/b 自动更新，反射调用不再用旧局部
@@ -1879,6 +1954,10 @@ Value pyl_getitem(VM &vm, Value obj, Value key) {
             Str *r = pyl_repr(vm, key);
             pyl_error(vm, EXC_KEY, "%s", r->data);
         }
+        case T_DEFAULTDICT:
+            return pyl_defaultdict_getitem(vm, obj, key);
+        case T_DEQUE:
+            return pyl_deque_getitem(vm, obj, key);
         case T_STR: {
             if (v_as_int64(vm, key, &idx))
                 return str_getitem_index(vm, (Str *)v_ptr(obj), idx);
@@ -2320,6 +2399,15 @@ void pyl_setitem(VM &vm, Value obj, Value key, Value v) {
             dict_set(vm, ::pyl::root_arg(vm, (Dict *)o), key, v);
             return;
         }
+        if (o->tt == T_DEFAULTDICT) {
+            DefaultDict *dd = (DefaultDict *)o;
+            dict_set(vm, ::pyl::root_arg(vm, dd->d), key, v);
+            return;
+        }
+        if (o->tt == T_DEQUE) {
+            pyl_deque_setitem(vm, obj, key, v);
+            return;
+        }
         if (o->tt == T_BYTEARRAY) {
             Root<Value> po(vm, obj);
             if (v_is_ptr(key) && v_ptr(key)->tt == T_SLICE) {
@@ -2571,6 +2659,18 @@ void pyl_delitem(VM &vm, Value obj, Value key) {
             Str *r = pyl_repr(vm, key);
             pyl_error(vm, EXC_KEY, "%s", r->data);
         }
+        if (o->tt == T_DEFAULTDICT) {
+            Root<Value> lpk(RootLocalTag{}, vm, key);
+            DefaultDict *dd = (DefaultDict *)o;
+            if (dict_del(vm, ::pyl::root_arg(vm, dd->d), key))
+                return;
+            Str *r = pyl_repr(vm, key);
+            pyl_error(vm, EXC_KEY, "%s", r->data);
+        }
+        if (o->tt == T_DEQUE) {
+            pyl_deque_delitem(vm, obj, key);
+            return;
+        }
         if (o->tt == T_INSTANCE) {
             Instance *in = (Instance *)o;
             Value f = type_find_attr(vm, in->type, pyl_rstr(vm, RID_DELITEM));
@@ -2760,6 +2860,24 @@ bool pyl_contains(VM &vm, Value item, Value container) {
         case T_DICT: {
             Value out;
             return dict_get(vm, ::pyl::root_arg(vm, (Dict *)o), item, &out);
+        }
+        case T_DEFAULTDICT: {
+            DefaultDict *dd = (DefaultDict *)o;
+            Value out;
+            return dict_get(vm, ::pyl::root_arg(vm, dd->d), item, &out);
+        }
+        case T_DEQUE: {
+            Root<Value> pc(vm, container), pe(vm, VAL_NONE);
+            for (uint32_t i = 0;; i++) {
+                Deque *dq = (Deque *)v_ptr(pc.get());
+                if (i >= dq->size)
+                    break;
+                Value e = dq->items[(dq->head + i) & (dq->cap - 1)];
+                pe.rebind(e);
+                if (pyl_eq(vm, e, item))
+                    return true;
+            }
+            return false;
         }
         case T_SET:
             return set_has(vm, ::pyl::root_arg(vm, (Set *)o), item);
@@ -2978,6 +3096,23 @@ Value pyl_getiter(VM &vm, Value v) {
             gc_barrier(vm, (GCObject *)it, it->src);
             return v_ptrv(it);
         }
+        case T_DEQUE: {
+            Iter *it = (Iter *)gc_alloc(vm, T_ITER, sizeof(Iter));
+            it->src = v;
+            it->pos = 0;
+            it->gen = 0;
+            gc_barrier(vm, (GCObject *)it, it->src);
+            return v_ptrv(it);
+        }
+        case T_DEFAULTDICT: {
+            DefaultDict *dd = (DefaultDict *)o;
+            Iter *it = (Iter *)gc_alloc(vm, T_ITER, sizeof(Iter));
+            it->src = v_ptrv(dd->d);
+            it->pos = 0;
+            it->gen = dd->d->gen;
+            gc_barrier(vm, (GCObject *)it, it->src);
+            return v_ptrv(it);
+        }
         case T_SET: { // 直接迭代内部键表：与 dict 迭代失效语义一致（增删即失效）
             Set *s = (Set *)o;
             Iter *it = (Iter *)gc_alloc(vm, T_ITER, sizeof(Iter));
@@ -3176,6 +3311,14 @@ static bool iter_builtin_next(VM &vm, Iter *it, Value *out) {
             return false;
         *out = arr_get_elem(vm, a, (uint32_t)it->pos);
         it->pos += 1;
+        return true;
+    }
+    case T_DEQUE: {
+        Deque *dq = (Deque *)o;
+        if (!dq->items || it->pos >= (int64_t)dq->size)
+            return false;
+        *out = dq->items[(dq->head + (uint32_t)it->pos) & (dq->cap - 1)];
+        it->pos++;
         return true;
     }
     default:

@@ -125,6 +125,7 @@ uint8_t type_payload_base(VM &vm, Type *t) {
     case PK_DICT:
     case PK_LIST:
     case PK_TUPLE:
+    case PK_DEFAULTDICT:
         return t->prim_kind;
     case PK_SET:
         return t == vm.frozenset_type ? 0xFF : PK_SET;
@@ -767,6 +768,7 @@ static Value n_callable(VM &vm, uint32_t args_base, int nargs, Handle<Dict>) {
     case T_TYPE:
     case T_WRAPPER:
     case T_LRU:
+    case T_PARTIAL:
         // property 对象不可调用（precall 同判）；classmethod 对象不可自调（CPython 同——须经属性
         // 访问绑定）；staticmethod 可调（3.10+）
         if (v_ptr(v)->tt == T_WRAPPER && ((Wrapper *)v_ptr(v))->kind != W_STATICMETHOD)

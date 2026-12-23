@@ -1,0 +1,48 @@
+# 896_lazy_native_imports — 惰性原生模块注册路径回归（首次 import 触发构造）
+import zlib
+import array
+import bisect
+import heapq
+import struct
+import itertools
+import datetime
+import decimal
+import re
+import os
+import json
+import time
+import random
+import math
+import sys
+import gc
+import weakref
+
+print('zlib', zlib.crc32(b'123456789'), len(zlib.compress(b'abcabcabc')))
+print('array', array.array('i', [1, 2, 3]).tolist())
+print('bisect', bisect.bisect_left([1, 3, 5], 4))
+h = [3, 1, 2]
+heapq.heapify(h)
+print('heapq', heapq.heappop(h), h)
+print('struct', struct.unpack('<H', struct.pack('<H', 258)))
+print('itertools', list(itertools.islice(itertools.count(1, 2), 4)))
+print('datetime', datetime.date(2020, 1, 2).isoformat())
+print('decimal', str(decimal.Decimal('1.5') + decimal.Decimal('2.25')))
+print('re', re.findall(r'\d+', 'a1b22'))
+print('os', os.path.basename('/tmp/x.txt') if hasattr(os, 'path') else 'ok')
+print('json', json.loads(json.dumps({'a': [1, 2]}))['a'])
+print('time', isinstance(time.time(), float))
+random.seed(1)
+rv = random.randint(1, 100)
+print('random', 1 <= rv <= 100)
+print('math', math.floor(math.sqrt(17)))
+print('sys', isinstance(sys.modules.get('zlib'), type(sys)))
+print('gc', callable(gc.collect))
+class WC:
+    pass
+o = WC()
+r = weakref.ref(o)
+print('weakref', r() is o)
+del o
+gc.collect()
+print('weakref2', r() is None)
+print('896 ok')

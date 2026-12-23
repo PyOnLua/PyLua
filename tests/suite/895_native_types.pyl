@@ -1,0 +1,122 @@
+# 895_native_types — 原生 deque / defaultdict / functools.partial 回归
+from collections import deque, defaultdict
+import functools
+
+# ---- deque ----
+d = deque()
+print('dq0', len(d), list(d), repr(d))
+d.append(1)
+d.append(2)
+d.appendleft(0)
+print('dq1', list(d), d[0], d[-1], len(d), 2 in d, repr(d))
+print('dq2', d.pop(), d.popleft(), list(d))
+d.extend([3, 4])
+d.extendleft([5, 6])
+print('dq3', list(d))
+d.rotate(2)
+print('dq4', list(d))
+d.rotate(-1)
+print('dq5', list(d))
+d[0] = 9
+print('dq6', list(d), d.count(9), d.index(9))
+d.remove(9)
+print('dq7', list(d))
+d.reverse()
+print('dq8', list(d))
+d.insert(1, 7)
+print('dq9', list(d))
+c = d.copy()
+c.append(99)
+print('dqcopy', list(d), list(c))
+print('dqlit', list(deque([1, 2, 3])), list(deque([1, 2, 3], 2)), deque([1, 2, 3], maxlen=2).maxlen)
+dm = deque([1, 2, 3, 4], maxlen=3)
+print('dqmax', list(dm), dm.maxlen)
+dm.appendleft(0)
+print('dqmax2', list(dm))
+dm.append(9)
+print('dqmax3', list(dm))
+try:
+    deque().popleft()
+except IndexError as e:
+    print('dqerr', type(e).__name__, str(e))
+try:
+    deque().pop()
+except IndexError as e:
+    print('dqerr2', type(e).__name__, str(e))
+try:
+    deque(maxlen=-1)
+except ValueError as e:
+    print('dqerr3', type(e).__name__, str(e))
+try:
+    deque([1, 2], maxlen=2).insert(0, 3)
+except IndexError as e:
+    print('dqerr4', type(e).__name__, str(e))
+print('dqeq', deque([1, 2]) == deque([1, 2]), deque([1, 2]) == deque([2, 1]), deque([1]) == [1])
+try:
+    hash(d)
+except TypeError as e:
+    print('dqhash', type(e).__name__)
+print('dqiter', list(x for x in deque([3, 1, 2])))
+
+# ---- defaultdict ----
+dd = defaultdict(list)
+dd['a'].append(1)
+dd['a'].append(2)
+dd['b']
+print('dd', list(dd.items()), dd.default_factory is list, len(dd), 'a' in dd, 'c' in dd, repr(dd))
+dd2 = defaultdict(int, {'x': 5})
+print('dd2', dd2['x'], dd2['y'], dd2.get('z', 7), sorted(dd2.items()))
+dd3 = defaultdict(list, {'a': [1]})
+print('ddupdate', dd3.setdefault('a', [9]), dd3.setdefault('b', [2]), sorted(dd3.items()))
+dd3.update({'c': [3]})
+k, v = dd3.popitem()
+print('ddpopitem', k, v, sorted(dd3.keys()), dd3.pop('b'), sorted(dd3.values()))
+print('ddeq', defaultdict(int, {'a': 1}) == {'a': 1}, {'a': 1} == defaultdict(int, {'a': 1}),
+      defaultdict(int) == defaultdict(list))
+try:
+    defaultdict()['x']
+except KeyError as e:
+    print('dderr', type(e).__name__, str(e))
+try:
+    hash(dd)
+except TypeError as e:
+    print('ddhash', type(e).__name__)
+
+
+class DD(defaultdict):
+    def __missing__(self, k):
+        return 'MISS:' + k
+
+
+class DD2(defaultdict):
+    pass
+
+
+print('ddsub', DD(lambda: 'FACT')['k'], DD2(list)['x'], isinstance(DD2(list), defaultdict), isinstance(DD2(list), DD))
+dd4 = DD2(list)
+dd4['q'].append(5)
+print('ddsub2', list(dd4.items()), dd4.default_factory is list, isinstance(repr(dd4), str))
+print('ddbool', bool(defaultdict(int)), bool(defaultdict(int, {'a': 1})))
+print('dditer', sorted(defaultdict(int, {'a': 1, 'b': 2})))
+
+
+# ---- functools.partial ----
+def f(a, b, c=0, d=0):
+    return (a, b, c, d)
+
+
+p1 = functools.partial(f, 1, 2)
+p2 = functools.partial(f, 1, c=2)
+print('p1', p1(3), p1(c=4), p1(3, d=5))
+print('p2', p2(9), p2(9, d=7), p2(9, c=8))
+print('pattrs', p1.func is f, p1.args, p1.keywords, p2.keywords)
+print('prepr', repr(p1).startswith('functools.partial('), repr(p2).startswith('functools.partial('),
+      repr(p2).endswith('c=2)'))
+print('pcallable', callable(p1), isinstance(p1, functools.partial))
+p3 = functools.partial(f)
+print('p3', p3(1, 2, 3, 4))
+p4 = functools.partial(f, 1, 2, c=3, d=4)
+print('p4', p4())
+p5 = functools.partial(pow, 2)
+print('p5', p5(3), p5(4))
+print('895 ok')

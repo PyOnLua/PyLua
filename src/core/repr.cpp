@@ -445,6 +445,12 @@ static Str *repr_impl(VM &vm, Value v, int depth) {
     }
     case T_ARRAY:
         return arr_repr(vm, ::pyl::root_arg<Array>(vm, (Array *)o));
+    case T_PARTIAL:
+        return pyl_partial_repr(vm, v);
+    case T_DEQUE:
+        return pyl_deque_repr(vm, v);
+    case T_DEFAULTDICT:
+        return pyl_defaultdict_repr(vm, v);
     case T_FUNCTION: {
         Function *f = (Function *)o;
         return pyl_str_fmt(vm, "<function %s at %p>", f->p->name ? f->p->name->data : "<lambda>", (void *)o);

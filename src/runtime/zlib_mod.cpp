@@ -423,11 +423,15 @@ void rt_register_zlib(VM &vm) {
         Value cc;
         if (dict_get_str(vm, ::pyl::root_arg(vm, vm.builtins), pyl_str_c(vm, "__create_class__"), &cc) &&
             vm.exc_types[EXC_EXCEPTION]) {
+            // 惰性注册期 GC 已开启：实参须挂根（bootstrap 冻结窗内无此风险）
+            Root<Value> pname(vm, v_ptrv(pyl_str_c(vm, "error")));
             Value bases[1] = {v_ptrv(vm.exc_types[EXC_EXCEPTION])};
-            Value args[3] = {v_ptrv(pyl_str_c(vm, "error")), v_ptrv(pyl_new_tuple(vm, bases, 1)),
-                             v_ptrv(pyl_new_dict(vm))};
+            Root<Value> pbases(vm, v_ptrv(pyl_new_tuple(vm, bases, 1)));
+            Root<Value> pdict(vm, v_ptrv(pyl_new_dict(vm)));
+            Value args[3] = {pname.get(), pbases.get(), pdict.get()};
             Value cls = pyl_call(vm, cc, args, 3); // 实参在 pyl_call 入口复制入栈即成根
-            dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "error"), cls);
+            Root<Value> pcls(vm, cls);
+            dict_set_str(vm, ::pyl::root_arg(vm, m->globals), pyl_str_c(vm, "error"), pcls.get());
         }
     }
 
