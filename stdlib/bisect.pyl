@@ -1,57 +1,9 @@
-# bisect（2026-11-22 借鉴轮 B）：有序表二分（CPython 同型 API）
-# 2026-11-26：补 key=（3.10+，仅关键字）。CPython 3.12 实测的两条规则：
+# bisect — 原生内核 _bisect 前端（CPython 同型 API；key= 仅关键字）
+# 原生实现保留 CPython 3.12 实测规则：
 #   · bisect_*：key 只作用于 a 的元素，不作用于 x——bisect_left([10, 20], 15, key=str) 报
 #     str < int 的 TypeError；bisect_left(recs, 15, key=r[1]) 不调 key(15)
 #   · insort_*：先对 x 求 key 再定位——bisect_*(a, key(x), key=key)，元组记录才插得对位
-# 无 key 走原循环
-
-def bisect_right(a, x, lo=0, hi=None, *, key=None):
-    if lo < 0:
-        raise ValueError('lo must be non-negative')
-    if hi is None:
-        hi = len(a)
-    if key is None:
-        while lo < hi:
-            mid = (lo + hi) // 2
-            if x < a[mid]:
-                hi = mid
-            else:
-                lo = mid + 1
-        return lo
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if x < key(a[mid]):
-            hi = mid
-        else:
-            lo = mid + 1
-    return lo
-
-def bisect_left(a, x, lo=0, hi=None, *, key=None):
-    if lo < 0:
-        raise ValueError('lo must be non-negative')
-    if hi is None:
-        hi = len(a)
-    if key is None:
-        while lo < hi:
-            mid = (lo + hi) // 2
-            if a[mid] < x:
-                lo = mid + 1
-            else:
-                hi = mid
-        return lo
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if key(a[mid]) < x:
-            lo = mid + 1
-        else:
-            hi = mid
-    return lo
-
-def insort_right(a, x, lo=0, hi=None, *, key=None):
-    a.insert(bisect_right(a, key(x) if key is not None else x, lo, hi, key=key), x)
-
-def insort_left(a, x, lo=0, hi=None, *, key=None):
-    a.insert(bisect_left(a, key(x) if key is not None else x, lo, hi, key=key), x)
+from _bisect import bisect_left, bisect_right, insort_left, insort_right
 
 bisect = bisect_right
 insort = insort_right

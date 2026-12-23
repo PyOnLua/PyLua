@@ -1,14 +1,11 @@
-# struct — 二进制打包/解包（CPython 3.15 struct 接口级移植，纯脚本）
+# struct — 原生内核 _struct 前端（CPython 3.15 struct 接口级移植）
 # ============================================================================
-# 依据 docs/Python兼容路线图.md Phase B：float 走 array('f'/'d').tobytes()，
-# 不引入新浮点原语；半精度 'e' 手写 IEEE 转换。
-# 覆盖：x c b B ? h H i I l L q Q n N e f d s p P、重复计数、@ = < > !、
-# native 对齐（无尾部补齐）、pack/unpack/calcsize/Struct/pack_into/unpack_from/
-# iter_unpack。偏差（已知问题）：只收 bytes/bytearray（不接任意 buffer）；
+# 原生内核负责格式解析与 pack/unpack（x c b B ? h H i I l L q Q n N e f d s p P、
+# 重复计数、@ = < > !、native 对齐）；本文件保留 error/Struct/pack_into/
+# iter_unpack 等接口包装。偏差（已知问题）：只收 bytes/bytearray（不接任意 buffer）；
 # native 尺寸按 64 位平台（win32: l=4；其余 LP64: l=8），n/N/P 仅 native。
 # ============================================================================
-import sys
-from array import array
+import _struct
 
 __all__ = ['calcsize', 'pack', 'pack_into', 'unpack', 'unpack_from',
            'iter_unpack', 'Struct', 'error']
@@ -18,337 +15,56 @@ class error(Exception):
     pass
 
 
-_LE = array('H', [1]).tobytes()[0] == 1
-_WIN = sys.platform == 'win32'
-
-# 标准尺寸（'=' / '<' / '>' / '!'）
-_STD = {'b': 1, 'B': 1, 'c': 1, '?': 1, 'h': 2, 'H': 2, 'i': 4, 'I': 4,
-        'l': 4, 'L': 4, 'q': 8, 'Q': 8, 'e': 2, 'f': 4, 'd': 8}
-# native 尺寸（64 位；n/N/P 仅 native）
-_NATIVE = dict(_STD)
-_NATIVE['l'] = 4 if _WIN else 8
-_NATIVE['L'] = _NATIVE['l']
-_NATIVE['n'] = 8
-_NATIVE['N'] = 8
-_NATIVE['P'] = 8
-_NATIVE['s'] = 1
-_NATIVE['p'] = 1
-_NATIVE['x'] = 1
-
-_SIGNED = {'b': 1, 'h': 1, 'i': 1, 'l': 1, 'q': 1, 'n': 1}
-_UNSIGNED = {'B': 0, 'H': 0, 'I': 0, 'L': 0, 'Q': 0, 'N': 0, 'P': 0}
+def calcsize(format):
+    try:
+        return _struct.calcsize(format)
+    except ValueError as e:
+        raise error(str(e))
 
 
-def _host_order(order):
-    if order == '@' or order == '=':
-        return _LE
-    return order == '<'
+def pack(format, *values):
+    try:
+        return _struct.pack(format, *values)
+    except ValueError as e:
+        raise error(str(e))
 
 
-def _align(off, size):
-    rem = off % size
-    if rem:
-        off = off + (size - rem)
-    return off
+def unpack(format, buffer):
+    try:
+        return _struct.unpack(format, buffer)
+    except ValueError as e:
+        raise error(str(e))
 
 
-def _parse(fmt):
-    if not isinstance(fmt, str):
-        raise TypeError('struct format must be a string')
-    if len(fmt) == 0:
-        return '@', []
-    mode = fmt[0]
-    i = 0
-    if mode in '@=<>!':
-        i = 1
-    else:
-        mode = '@'
-    native = mode == '@'
-    table = _NATIVE if native else _STD
-    items = []
-    off = 0
-    n = len(fmt)
-    while i < n:
-        ch = fmt[i]
-        if ch == ' ' or ch == '\t':
-            i = i + 1
-            continue
-        count = 0
-        seen = False
-        while i < n and fmt[i] >= '0' and fmt[i] <= '9':
-            count = count * 10 + int(fmt[i])
-            i = i + 1
-            seen = True
-        if i >= n:
-            raise error('bad struct format')
-        code = fmt[i]
-        i = i + 1
-        if code in 'nNP' and not native:
-            raise error('bad char in struct format')
-        if code not in table and code not in 'sxp':
-            raise error('bad char in struct format')
-        if code in 'sxp':
-            width = count if seen else 1
-            if native and code != 's' and code != 'p' and code != 'x':
-                off = _align(off, 1)
-            else:
-                off = _align(off, 1) if native else off
-            items.append((code, width, width, off))
-            off = off + width
-        else:
-            unit = table[code]
-            rep = count if seen else 1
-            for k in range(rep):
-                if native:
-                    off = _align(off, unit)
-                items.append((code, 1, unit, off))
-                off = off + unit
-    return mode, items
-
-
-def _half_from_bits(bits):
-    sign = -1.0 if (bits & 0x8000) else 1.0
-    exp = (bits >> 10) & 0x1f
-    mant = bits & 0x3ff
-    if exp == 0:
-        if mant == 0:
-            return sign * 0.0
-        return sign * (mant / 16777216.0)
-    if exp == 31:
-        if mant == 0:
-            return sign * float('inf')
-        return float('nan')
-    return sign * (1.0 + mant / 1024.0) * (2.0 ** (exp - 15))
-
-
-def _bits_from_half(x):
-    if x != x:
-        return 0x7e00
-    neg = repr(float(x)).startswith('-')
-    sign = 0x8000 if neg else 0
-    ax = -x if neg else x
-    if ax == float('inf'):
-        return sign | 0x7c00
-    arr = array('d', [ax])
-    bits = int.from_bytes(arr.tobytes(), 'little' if _LE else 'big')
-    exp = (bits >> 52) & 0x7ff
-    mant = bits & 0xfffffffffffff
-    if exp == 0x7ff:
-        return sign | (0x7c00 if mant == 0 else 0x7e00)
-    e = exp - 1023
-    if e > 15:
-        raise OverflowError('float too large to pack with e format')
-    if e >= -14:
-        m = mant >> 42
-        rem = mant & ((1 << 42) - 1)
-        half = 1 << 41
-        if rem > half or (rem == half and (m & 1)):
-            m = m + 1
-        if m == 1024:
-            m = 0
-            e = e + 1
-        if e > 15:
-            raise OverflowError('float too large to pack with e format')
-        return sign | ((e + 15) << 10) | m
-    shift = -14 - e
-    total = 42 + shift
-    full = (1 << 52) | mant
-    if total >= 63:
-        m = 0
-    else:
-        m = full >> total
-        rem = full & ((1 << total) - 1)
-        half = 1 << (total - 1)
-        if rem > half or (rem == half and (m & 1)):
-            m = m + 1
-    if m >= 1024:
-        m = 0
-        return sign | (1 << 10)
-    return sign | m
-
-
-class _Codec:
-    def __init__(self, fmt):
-        self.format = fmt
-        self.mode, self.items = _parse(fmt)
-        self._big = not _host_order(self.mode)
-        total = 0
-        vals = 0
-        for code, rep, size, off in self.items:
-            end = off + size
-            if end > total:
-                total = end
-            if code != 'x':
-                vals = vals + 1
-        self.size = total
-        self._nvalues = vals
-
-    # ---------- pack ----------
-    def _enc_int(self, v, code, size):
-        if not isinstance(v, int):
-            raise error('required argument is not an integer')
-        signed = code in _SIGNED
-        if signed:
-            lo = -(1 << (size * 8 - 1))
-            hi = (1 << (size * 8 - 1)) - 1
-        else:
-            lo = 0
-            hi = (1 << (size * 8)) - 1
-        if v < lo or v > hi:
-            raise error('argument out of range')
-        return int(v).to_bytes(size, 'big' if self._big else 'little',
-                               signed=signed)
-
-    def _enc_float(self, v, code):
-        f = float(v)
-        size = 4 if code == 'f' else 8
-        if code == 'e':
-            b = _bits_from_half(f).to_bytes(2, 'big' if self._big else 'little')
-            return b
-        arr = array(code, [f])
-        b = arr.tobytes()
-        if size != len(b):
-            raise error('float size mismatch')
-        if (code == 'f' and f == f
-                and f != float('inf') and f != float('-inf')
-                and (arr[0] == float('inf') or arr[0] == float('-inf'))):
-            raise OverflowError('float too large to pack with f format')
-        if self._big == _LE:
-            b = b[::-1]
-        return b
-
-    def pack(self, values):
-        if len(values) != self._nvalues:
-            raise error('pack expected %d items for packing (got %d)' %
-                        (self._nvalues, len(values)))
-        out = bytearray()
-        vi = 0
-        for code, rep, size, off in self.items:
-            while len(out) < off:
-                out.append(0)
-            if code == 'x':
-                for k in range(size):
-                    out.append(0)
-                continue
-            if code == 's' or code == 'p':
-                v = values[vi]
-                vi = vi + 1
-                if not isinstance(v, (bytes, bytearray)):
-                    raise error('argument for \'%s\' must be a bytes-like object' % (code,))
-                raw = bytes(v)
-                if code == 's':
-                    if len(raw) > size:
-                        raw = raw[:size]
-                    else:
-                        raw = raw + b'\x00' * (size - len(raw))
-                    out = out + raw
-                else:
-                    if size == 0:
-                        continue  # 0p 不输出长度字节（CPython b''）
-                    limit = size - 1
-                    if limit < 0:
-                        limit = 0
-                    if len(raw) > limit:
-                        raw = raw[:limit]
-                    out.append(len(raw))
-                    out = out + raw + b'\x00' * (limit - len(raw))
-                continue
-            for k in range(rep):
-                v = values[vi]
-                vi = vi + 1
-                if code == 'c':
-                    if not isinstance(v, (bytes, bytearray)) or len(v) != 1:
-                        raise error('char format requires a bytes object of length 1')
-                    out = out + bytes(v)
-                elif code == '?':
-                    out.append(1 if v else 0)
-                elif code == 'e' or code == 'f' or code == 'd':
-                    out = out + self._enc_float(v, code)
-                else:
-                    out = out + self._enc_int(v, code, size)
-        return bytes(out)
-
-    # ---------- unpack ----------
-    def _dec_int(self, raw, code):
-        signed = code in _SIGNED
-        return int.from_bytes(raw, 'big' if self._big else 'little',
-                              signed=signed)
-
-    def _dec_float(self, raw, code):
-        if code == 'e':
-            bits = int.from_bytes(raw, 'big' if self._big else 'little')
-            return _half_from_bits(bits)
-        b = bytes(raw)
-        if self._big == _LE:
-            b = b[::-1]
-        arr = array(code)
-        arr.frombytes(b)
-        return arr[0]
-
-    def unpack(self, buf, offset, exact=False):
-        if not isinstance(buf, (bytes, bytearray)):
-            raise TypeError('a bytes-like object is required')
-        if exact:
-            if len(buf) != self.size:
-                raise error('unpack requires a buffer of %d bytes' % (self.size,))
-        elif offset + self.size > len(buf):
-            raise error('unpack requires a buffer of %d bytes' % (self.size,))
-        out = []
-        pos = offset
-        for code, rep, size, off in self.items:
-            pos = offset + off
-            if code == 'x':
-                continue
-            if code == 's':
-                out.append(bytes(buf[pos:pos + size]))
-            elif code == 'p':
-                if size == 0:
-                    out.append(b'')
-                    continue
-                ln = buf[pos]
-                if ln > size - 1:
-                    ln = size - 1
-                out.append(bytes(buf[pos + 1:pos + 1 + ln]))
-            else:
-                for k in range(rep):
-                    raw = bytes(buf[pos:pos + size])
-                    pos = pos + size
-                    if code == 'c':
-                        out.append(raw)
-                    elif code == '?':
-                        out.append(raw[0] != 0)
-                    elif code == 'e' or code == 'f' or code == 'd':
-                        out.append(self._dec_float(raw, code))
-                    else:
-                        out.append(self._dec_int(raw, code))
-        return tuple(out)
+def unpack_from(format, buffer, offset=0):
+    try:
+        return _struct.unpack_from(format, buffer, offset)
+    except ValueError as e:
+        raise error(str(e))
 
 
 class Struct:
     def __init__(self, format):
-        self._c = _Codec(format)
         self.format = format
-        self.size = self._c.size
+        self.size = calcsize(format)
 
     def pack(self, *values):
-        return self._c.pack(values)
+        return pack(self.format, *values)
 
     def unpack(self, buffer):
-        return self._c.unpack(buffer, 0, True)
+        return unpack(self.format, buffer)
 
     def pack_into(self, buffer, offset, *values):
         if not isinstance(buffer, bytearray):
             raise TypeError('pack_into requires a writable buffer')
-        data = self._c.pack(values)
+        data = pack(self.format, *values)
         if offset < 0 or offset + len(data) > len(buffer):
             raise error('pack_into requires a buffer of at least %d bytes' %
                         (offset + len(data),))
         buffer[offset:offset + len(data)] = data
 
     def unpack_from(self, buffer, offset=0):
-        if offset < 0:
-            raise error('offset must be non-negative')
-        return self._c.unpack(buffer, offset)
+        return unpack_from(self.format, buffer, offset)
 
     def iter_unpack(self, buffer):
         if not isinstance(buffer, (bytes, bytearray)):
@@ -362,28 +78,15 @@ class Struct:
     def _iter_unpack(self, buffer):
         pos = 0
         while pos < len(buffer):
-            yield self._c.unpack(buffer, pos)
+            try:
+                yield _struct.unpack_from(self.format, buffer, pos)
+            except ValueError as e:
+                raise error(str(e))
             pos = pos + self.size
-
-
-def calcsize(format):
-    return _Codec(format).size
-
-
-def pack(format, *values):
-    return _Codec(format).pack(values)
 
 
 def pack_into(format, buffer, offset, *values):
     Struct(format).pack_into(buffer, offset, *values)
-
-
-def unpack(format, buffer):
-    return Struct(format).unpack(buffer)
-
-
-def unpack_from(format, buffer, offset=0):
-    return Struct(format).unpack_from(buffer, offset)
 
 
 def iter_unpack(format, buffer):
