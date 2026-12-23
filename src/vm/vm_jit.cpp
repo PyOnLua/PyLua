@@ -12,6 +12,8 @@
 //   - 监控/剖析/green 模式/APICHECK（默认）不进入 JIT；PYLUA_JIT=0/1 可覆盖开关。
 
 #include "vm_internal.h"
+#include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -52,13 +54,22 @@ struct JitCtx {
     uint8_t *breaker; // &vm->gc.eval_breaker
 };
 
+struct JitSlab {
+    uint8_t *base = nullptr;
+    size_t cap = 0;
+    size_t used = 0;
+    std::atomic<uint32_t> live{0};
+    std::atomic<bool> retired{false};
+};
+
 struct ProtoJit {
-    uint32_t entry_pc;
-    uint32_t end_pc;      // 区域右端（exclusive）
-    uint32_t backedge_pc; // 完整循环的回边 JMP 下标；前缀模式为 0xFFFFFFFF
-    bool full_loop;
-    uint8_t *code;
-    size_t code_size;
+    uint32_t entry_pc = 0;
+    uint32_t end_pc = 0;      // 区域右端（exclusive）
+    uint32_t backedge_pc = 0; // 完整循环的回边 JMP 下标；前缀模式为 0xFFFFFFFF
+    bool full_loop = false;
+    uint8_t *code = nullptr;
+    size_t code_size = 0;
+    JitSlab *slab = nullptr;
 };
 
 struct RelPatch {
@@ -103,17 +114,75 @@ struct X64 {
         u8((uint8_t)(0xB8 + (dst & 7)));
         u32(imm);
     }
+    void mov_ri64_opt(int dst, uint64_t imm) {
+        if (imm == 0) {
+            rex(0, dst >> 3, 0, dst >> 3);
+            u8(0x31);
+            modrm(3, dst, dst);
+        } else if (imm <= 0xFFFFFFFFull) {
+            mov_ri32(dst, (uint32_t)imm);
+        } else if ((int64_t)imm >= INT32_MIN && (int64_t)imm <= INT32_MAX) {
+            mov_ri32_sext(dst, (int32_t)(int64_t)imm);
+        } else {
+            mov_ri64(dst, imm);
+        }
+    }
+    void emit_mem_disp(int reg, int base, int32_t disp) {
+        bool need_sib = (base & 7) == 4;
+        if (disp == 0 && (base & 7) != 5) {
+            modrm(0, reg, base);
+            if (need_sib)
+                u8(0x24);
+        } else if (disp >= -128 && disp <= 127) {
+            modrm(1, reg, base);
+            if (need_sib)
+                u8(0x24);
+            u8((uint8_t)(int8_t)disp);
+        } else {
+            modrm(2, reg, base);
+            if (need_sib)
+                u8(0x24);
+            u32((uint32_t)disp);
+        }
+    }
     void load64(int dst, int base, int32_t disp) {
         rex(1, dst >> 3, 0, base >> 3);
         u8(0x8B);
-        modrm(2, dst, base);
-        u32((uint32_t)disp);
+        emit_mem_disp(dst, base, disp);
     }
     void store64(int base, int32_t disp, int src) {
         rex(1, src >> 3, 0, base >> 3);
         u8(0x89);
-        modrm(2, src, base);
-        u32((uint32_t)disp);
+        emit_mem_disp(src, base, disp);
+    }
+    void lea_ri(int dst, int base, int32_t disp) {
+        rex(1, dst >> 3, 0, base >> 3);
+        u8(0x8D);
+        emit_mem_disp(dst, base, disp);
+    }
+    void lea_rr(int dst, int base, int idx) {
+        if ((base & 7) == 5 && (idx & 7) != 5) {
+            int tmp = base;
+            base = idx;
+            idx = tmp;
+        }
+        int mod = ((base & 7) == 5) ? 1 : 0;
+        rex(1, dst >> 3, idx >> 3, base >> 3);
+        u8(0x8D);
+        modrm(mod, dst, 4);
+        u8((uint8_t)(((idx & 7) << 3) | (base & 7)));
+        if (mod == 1)
+            u8(0);
+    }
+    void neg_r(int reg) {
+        rex(1, 0, 0, reg >> 3);
+        u8(0xF7);
+        modrm(3, 3, reg);
+    }
+    void not_r(int reg) {
+        rex(1, 0, 0, reg >> 3);
+        u8(0xF7);
+        modrm(3, 2, reg);
     }
     // [rsp + disp]（SIB 0x24）
     void load64_rsp(int dst, int32_t disp) {
@@ -147,16 +216,28 @@ struct X64 {
     }
     void cmp_ri32(int reg, int32_t imm) {
         rex(1, 0, 0, reg >> 3);
-        u8(0x81);
-        modrm(3, 7, reg);
-        u32((uint32_t)imm);
+        if (imm >= -128 && imm <= 127) {
+            u8(0x83);
+            modrm(3, 7, reg);
+            u8((uint8_t)(int8_t)imm);
+        } else {
+            u8(0x81);
+            modrm(3, 7, reg);
+            u32((uint32_t)imm);
+        }
     }
-    // 0x81 扩展组：0=add, 1=or, 4=and, 5=sub, 6=xor
+    // 0x81/0x83 扩展组：0=add, 1=or, 4=and, 5=sub, 6=xor
     void alu_ri32(int ext, int reg, int32_t imm) {
         rex(1, 0, 0, reg >> 3);
-        u8(0x81);
-        modrm(3, ext, reg);
-        u32((uint32_t)imm);
+        if (imm >= -128 && imm <= 127) {
+            u8(0x83);
+            modrm(3, ext, reg);
+            u8((uint8_t)(int8_t)imm);
+        } else {
+            u8(0x81);
+            modrm(3, ext, reg);
+            u32((uint32_t)imm);
+        }
     }
     void mov_ri32_sext(int reg, int32_t imm) {
         rex(1, 0, 0, reg >> 3);
@@ -368,6 +449,118 @@ void free_exec(uint8_t *p, size_t sz) {
 #endif
 }
 
+bool set_exec_rw(uint8_t *p, size_t sz) {
+    if (!p)
+        return false;
+#ifdef _WIN32
+    DWORD old = 0;
+    return VirtualProtect(p, sz, PAGE_READWRITE, &old) != 0;
+#else
+    return mprotect(p, sz, PROT_READ | PROT_WRITE) == 0;
+#endif
+}
+
+void free_slab(JitSlab *s) {
+    if (!s)
+        return;
+    if (s->base) {
+        free_exec(s->base, s->cap);
+        s->base = nullptr;
+    }
+    delete s;
+}
+
+struct TlJitSlab {
+    JitSlab *cur = nullptr;
+    ~TlJitSlab() {
+        if (cur) {
+            cur->retired.store(true, std::memory_order_release);
+            if (cur->live.load(std::memory_order_acquire) == 0) {
+                free_slab(cur);
+            }
+            cur = nullptr;
+        }
+    }
+};
+
+thread_local TlJitSlab tl_jit_slab;
+
+uint8_t *arena_publish(const uint8_t *src, size_t sz, JitSlab **out_slab) {
+    constexpr size_t kSlabSize = 64 * 1024;
+    size_t aligned = (sz + 15) & ~size_t(15);
+    if (aligned > kSlabSize / 2) {
+        size_t cap = (aligned + 4095) & ~size_t(4095);
+        uint8_t *mem = alloc_exec_rw(cap);
+        if (!mem)
+            return nullptr;
+        memcpy(mem, src, sz);
+        if (!finalize_exec_rx(mem, cap)) {
+            free_exec(mem, cap);
+            mem = nullptr;
+            return nullptr;
+        }
+        JitSlab *s = new (std::nothrow) JitSlab();
+        if (!s) {
+            free_exec(mem, cap);
+            mem = nullptr;
+            return nullptr;
+        }
+        s->base = mem;
+        s->cap = cap;
+        s->used = aligned;
+        s->live.store(1, std::memory_order_relaxed);
+        s->retired.store(true, std::memory_order_relaxed);
+        *out_slab = s;
+        return mem;
+    }
+    JitSlab *s = tl_jit_slab.cur;
+    if (s && s->live.load(std::memory_order_acquire) == 0 && s->used > 0) {
+        s->used = 0;
+    }
+    if (!s || s->used + aligned > s->cap) {
+        if (s) {
+            s->retired.store(true, std::memory_order_release);
+            if (s->live.load(std::memory_order_acquire) == 0) {
+                free_slab(s);
+            }
+            tl_jit_slab.cur = nullptr;
+            s = nullptr;
+        }
+        uint8_t *mem = alloc_exec_rw(kSlabSize);
+        if (!mem)
+            return nullptr;
+        s = new (std::nothrow) JitSlab();
+        if (!s) {
+            free_exec(mem, kSlabSize);
+            mem = nullptr;
+            return nullptr;
+        }
+        s->base = mem;
+        s->cap = kSlabSize;
+        s->used = 0;
+        tl_jit_slab.cur = s;
+    } else {
+        if (!set_exec_rw(s->base, s->cap))
+            return nullptr;
+    }
+    uint8_t *dst = s->base + s->used;
+    memcpy(dst, src, sz);
+    if (!finalize_exec_rx(s->base, s->cap))
+        return nullptr;
+    s->used += aligned;
+    s->live.fetch_add(1, std::memory_order_relaxed);
+    *out_slab = s;
+    return dst;
+}
+
+void arena_release(JitSlab *s) {
+    if (!s)
+        return;
+    if (s->live.fetch_sub(1, std::memory_order_acq_rel) == 1 && s->retired.load(std::memory_order_acquire)) {
+        free_slab(s);
+    }
+}
+
 static inline bool k_int(Proto *p, uint32_t idx, int64_t *out) {
     if (idx >= p->nk)
         return false;
@@ -567,6 +760,11 @@ struct JitCompiler {
         case OP_ADD:
         case OP_SUB:
         case OP_MUL:
+        case OP_IDIV:
+        case OP_MOD:
+        case OP_NEG:
+        case OP_BNOT:
+        case OP_NOT:
         case OP_BAND:
         case OP_BOR:
         case OP_BXOR:
@@ -618,6 +816,19 @@ struct JitCompiler {
             }
             break;
         }
+        case OP_IDIVK:
+        case OP_MODK: {
+            uint32_t kx = (uint32_t)i_c(inst) | ((uint32_t)i_k(inst) << 8);
+            int64_t kv = 0;
+            if (!k_int(p, kx, &kv) || kv == 0)
+                return false;
+            break;
+        }
+        case OP_CONCAT: {
+            if (!i_k(inst) || i_b(inst) > i_c(inst))
+                return false;
+            break;
+        }
         case OP_FORLOOP_II:
             if (pc != H)
                 return false;
@@ -652,14 +863,13 @@ struct JitCompiler {
     }
 
     void emit_poll() {
-        // eval_breaker != 0 → 返回 H 让解释器处理 safepoint/事件
-        a.cmp_m8_imm(R14, 0, 0);
-        emit_return_if(CC_NE, H);
-        // 每 64 次迭代调用一次只读判定
+        // 每 64 次迭代查一次 eval_breaker 与只读判定
         a.dec_r(R15);
         int l_ok = a.new_label();
         a.jcc_label(CC_NE, l_ok);
         a.mov_ri32(R15, 64);
+        a.cmp_m8_imm(R14, 0, 0);
+        emit_return_if(CC_NE, H);
         a.mov_ri64(RAX, (uint64_t)(uintptr_t)&pyl_jit_backedge_due);
 #ifndef _WIN32
         a.store64_rsp(32, RSI);
@@ -704,6 +914,72 @@ struct JitCompiler {
             emit_fits48(RAX, pc);
             emit_store_int((int)dst, RAX);
             break;
+        case OP_IDIV:
+        case OP_MOD: {
+            a.test_rr(RCX, RCX);
+            emit_return_if(CC_E, pc);
+            a.cqo();
+            a.idiv_r(RCX);
+            int l_skip = a.new_label();
+            a.test_rr(RDX, RDX);
+            a.jcc_label(CC_E, l_skip);
+            a.mov_rr(R10, RDX);
+            a.alu_rr(0x31, R10, RCX);
+            a.jcc_label(CC_NS, l_skip);
+            if (op == OP_IDIV)
+                a.dec_r(RAX);
+            else
+                a.alu_rr(0x01, RDX, RCX);
+            a.bind_label(l_skip);
+            if (op == OP_IDIV) {
+                emit_fits48(RAX, pc);
+                emit_store_int((int)dst, RAX);
+            } else {
+                emit_store_int((int)dst, RDX);
+            }
+            break;
+        }
+        case OP_IDIVK:
+        case OP_MODK: {
+            if (cval > 0 && (cval & (cval - 1)) == 0) {
+                if (op == OP_IDIVK) {
+                    int shift = std::countr_zero((uint64_t)cval);
+                    if (shift > 0)
+                        a.sar_ri8(RAX, (uint8_t)shift);
+                    emit_store_int((int)dst, RAX);
+                } else {
+                    int64_t mask = cval - 1;
+                    if (mask <= INT32_MAX)
+                        a.alu_ri32(4, RAX, (int32_t)mask);
+                    else {
+                        a.mov_ri64_opt(RCX, (uint64_t)mask);
+                        a.alu_rr(0x21, RAX, RCX);
+                    }
+                    emit_store_int((int)dst, RAX);
+                }
+                break;
+            }
+            a.cqo();
+            a.idiv_r(RCX);
+            int l_skip = a.new_label();
+            a.test_rr(RDX, RDX);
+            if (cval > 0)
+                a.jcc_label(CC_NS, l_skip);
+            else
+                a.jcc_label(CC_LE, l_skip);
+            if (op == OP_IDIVK)
+                a.dec_r(RAX);
+            else
+                a.alu_rr(0x01, RDX, RCX);
+            a.bind_label(l_skip);
+            if (op == OP_IDIVK) {
+                emit_fits48(RAX, pc);
+                emit_store_int((int)dst, RAX);
+            } else {
+                emit_store_int((int)dst, RDX);
+            }
+            break;
+        }
         case OP_BAND:
         case OP_BANDK:
             a.alu_rr(0x21, RAX, RCX);
@@ -786,11 +1062,11 @@ struct JitCompiler {
         uint32_t A = i_a(inst), Bv = i_b(inst), C = i_c(inst);
         switch (op) {
         case OP_LOADI:
-            a.mov_ri64(RAX, (uint64_t)v_int48((int64_t)i_sbx(inst)));
+            a.mov_ri64_opt(RAX, (uint64_t)v_int48((int64_t)i_sbx(inst)));
             a.store64(RSI, (int32_t)(A * 8), RAX);
             break;
         case OP_LOADK:
-            a.mov_ri64(RAX, (uint64_t)p->k[i_bx(inst)]);
+            a.mov_ri64_opt(RAX, (uint64_t)p->k[i_bx(inst)]);
             a.store64(RSI, (int32_t)(A * 8), RAX);
             break;
         case OP_LOADTRUE:
@@ -838,6 +1114,8 @@ struct JitCompiler {
         case OP_ADD:
         case OP_SUB:
         case OP_MUL:
+        case OP_IDIV:
+        case OP_MOD:
         case OP_BAND:
         case OP_BOR:
         case OP_BXOR:
@@ -851,9 +1129,46 @@ struct JitCompiler {
         case OP_ISGE:
             emit_binop(op, pc, A, Bv, C, false, 0);
             break;
+        case OP_NEG: {
+            emit_load_int(RAX, (int)Bv, pc);
+            if (!i_k(inst)) {
+                a.neg_r(RAX);
+                emit_fits48(RAX, pc);
+            }
+            emit_store_int((int)A, RAX);
+            break;
+        }
+        case OP_BNOT: {
+            emit_load_int(RAX, (int)Bv, pc);
+            a.not_r(RAX);
+            emit_store_int((int)A, RAX);
+            break;
+        }
+        case OP_NOT: {
+            emit_truthy_al((int)Bv, pc);
+            a.test_al_al();
+            emit_store_cmp_bool((int)A, CC_E);
+            break;
+        }
+        case OP_CONCAT: {
+            if (!i_k(inst) || Bv > C) {
+                emit_return_pc(pc);
+                break;
+            }
+            emit_load_int(RAX, (int)Bv, pc);
+            for (uint32_t r = Bv + 1; r <= C; r++) {
+                emit_load_int(RCX, (int)r, pc);
+                a.alu_rr(0x01, RAX, RCX);
+            }
+            emit_fits48(RAX, pc);
+            emit_store_int((int)A, RAX);
+            break;
+        }
         case OP_ADDK:
         case OP_SUBK:
         case OP_MULK:
+        case OP_IDIVK:
+        case OP_MODK:
         case OP_BANDK:
         case OP_BORK:
         case OP_BXORK:
@@ -886,9 +1201,7 @@ struct JitCompiler {
                      : (op == OP_FCMPGE) ? CC_GE
                      : (op == OP_FCMPEQ) ? CC_E
                                           : CC_NE;
-            a.setcc_al(cc);
-            a.test_al_al();
-            emit_jcc_pc(CC_NE, pc + 2); // 真：跳过后继 JMPF/JMPT
+            emit_jcc_pc(cc, pc + 2); // 真：跳过后继 JMPF/JMPT
             emit_store_bool((int)C, false);
             break;
         }
@@ -952,6 +1265,8 @@ struct JitCompiler {
         case OP_ADD:
         case OP_SUB:
         case OP_MUL:
+        case OP_IDIV:
+        case OP_MOD:
         case OP_BAND:
         case OP_BOR:
         case OP_BXOR:
@@ -1141,6 +1456,27 @@ struct JitCompiler {
         case OP_LOADK:
             c_write(A, valid);
             return true;
+        case OP_NEG:
+        case OP_BNOT:
+            if (need_check) {
+                int i = cidx(Bv);
+                if (i < 0 || !(valid & (1ull << i)))
+                    return false;
+            }
+            c_read(Bv, valid, need);
+            c_write(A, valid);
+            return true;
+        case OP_NOT: {
+            if (cidx(A) >= 0)
+                return false;
+            int i = cidx(Bv);
+            if (i >= 0) {
+                if (need_check && !(valid & (1ull << i)))
+                    return false;
+                c_read(Bv, valid, need);
+            }
+            return true;
+        }
         case OP_MOVE: {
             if (cidx(A) < 0 || cidx(Bv) < 0)
                 return false;
@@ -1232,6 +1568,11 @@ struct JitCompiler {
             case OP_ADD:
             case OP_SUB:
             case OP_MUL:
+            case OP_IDIV:
+            case OP_MOD:
+            case OP_NEG:
+            case OP_BNOT:
+            case OP_NOT:
             case OP_BAND:
             case OP_BOR:
             case OP_BXOR:
@@ -1322,6 +1663,11 @@ struct JitCompiler {
             } else if (op == OP_ADDI || op == OP_SUBI || op == OP_MULI || op == OP_IADDI || op == OP_ISUBI ||
                        op == OP_IMULI) {
                 add_set(A);
+            } else if (op == OP_NEG || op == OP_BNOT) {
+                add_set(A);
+                add_set(Bv);
+            } else if (op == OP_NOT) {
+                non_int_dst[A] = true;
             } else if (op == OP_LOADTRUE || op == OP_LOADFALSE) {
                 non_int_dst[A] = true;
             } else if (op == OP_MOVE) {
@@ -1390,6 +1736,26 @@ struct JitCompiler {
         }
         if (entry_valid & ~cur)
             return nullptr;
+        // 检查 FORLOOP_II 状态寄存器是否在循环体内被修改（未修改则可外提 fits48）
+        bool forloop_invariant = head_for;
+        if (head_for) {
+            int fA = i_a(hi);
+            for (uint32_t pc = H + 2; pc < B; pc++) {
+                Instruction inst = p->code[pc];
+                Op op = (Op)i_op(inst);
+                int wA = i_a(inst);
+                if (op == OP_LOADNIL) {
+                    int cnt = i_b(inst) ? i_b(inst) : 1;
+                    for (int r = wA; r < wA + cnt; r++) {
+                        if (r >= fA && r <= fA + 2)
+                            forloop_invariant = false;
+                    }
+                } else if (op != OP_JMP && op != OP_JMPF && op != OP_JMPT && !c_fcmp(op)) {
+                    if (wA >= fA && wA <= fA + 2)
+                        forloop_invariant = false;
+                }
+            }
+        }
         // ---- 代码生成 ----
         cached_mode = true;
         pc_label.resize((size_t)(end_pc - H + 1));
@@ -1425,6 +1791,18 @@ struct JitCompiler {
             a.jcc_label(CC_NE, entry_fail);
             a.shl_ri8(m, 16);
             a.sar_ri8(m, 16);
+        }
+        if (head_for && forloop_invariant) {
+            int fA = i_a(hi);
+            int mS = cmreg(fA + 1), mP = cmreg(fA + 2);
+            a.test_rr(mP, mP);
+            a.jcc_label(CC_E, entry_fail);
+            a.lea_rr(RAX, mS, mP);
+            a.mov_rr(R10, RAX);
+            a.sar_ri8(R10, 47);
+            a.inc_r(R10);
+            a.cmp_ri32(R10, 1);
+            a.jcc_label(CC_A, entry_fail);
         }
         // header label + 轮询（每 64 次迭代查一次 eval_breaker / 只读判定）
         a.bind_label(pc_label[0]);
@@ -1472,9 +1850,9 @@ struct JitCompiler {
                 a.alu_rr(0x39, mA, mS);
                 a.jcc_label(CC_LE, l_exit);
                 a.bind_label(l_run);
-                a.mov_rr(RAX, mA);
-                a.alu_rr(0x01, RAX, mP);
-                emit_fits48(RAX, H);
+                a.lea_rr(RAX, mA, mP);
+                if (!(header && forloop_invariant))
+                    emit_fits48(RAX, H);
                 a.mov_rr(mB, mA);
                 a.mov_rr(mA, RAX);
                 if (!header) {
@@ -1492,14 +1870,12 @@ struct JitCompiler {
                          : (op == OP_FCMPGE) ? CC_GE
                          : (op == OP_FCMPEQ) ? CC_E
                                               : CC_NE;
-                a.setcc_al(cc);
-                a.test_al_al();
                 if (header) {
                     // 真：落入 body；假：写 V_FALSE 后退出
                     int l_false = add_bail_stub(exit_target, vb[0], C, 2);
-                    a.jcc_label(CC_E, l_false);
+                    a.jcc_label(cc ^ 1, l_false);
                 } else {
-                    emit_jcc_pc(CC_NE, pc + 2);
+                    emit_jcc_pc(cc, pc + 2);
                     c_store_single(C, 2); // V_FALSE
                 }
                 return;
@@ -1513,13 +1889,71 @@ struct JitCompiler {
                     (void)k_int(p, kx, &kv);
                 }
                 int mC = isk ? -1 : cmreg(C);
+                // 无溢出且 mA == mB 的位运算/常量右移可就地执行
+                if (mA == mB) {
+                    if (op == OP_BAND || op == OP_BANDK) {
+                        if (isk) {
+                            if (kv >= INT32_MIN && kv <= INT32_MAX)
+                                a.alu_ri32(4, mA, (int32_t)kv);
+                            else {
+                                a.mov_ri64_opt(RCX, (uint64_t)kv);
+                                a.alu_rr(0x21, mA, RCX);
+                            }
+                        } else {
+                            a.alu_rr(0x21, mA, mC);
+                        }
+                        return;
+                    }
+                    if (op == OP_BOR || op == OP_BORK) {
+                        if (isk) {
+                            if (kv >= INT32_MIN && kv <= INT32_MAX)
+                                a.alu_ri32(1, mA, (int32_t)kv);
+                            else {
+                                a.mov_ri64_opt(RCX, (uint64_t)kv);
+                                a.alu_rr(0x09, mA, RCX);
+                            }
+                        } else {
+                            a.alu_rr(0x09, mA, mC);
+                        }
+                        return;
+                    }
+                    if (op == OP_BXOR || op == OP_BXORK) {
+                        if (isk) {
+                            if (kv >= INT32_MIN && kv <= INT32_MAX)
+                                a.alu_ri32(6, mA, (int32_t)kv);
+                            else {
+                                a.mov_ri64_opt(RCX, (uint64_t)kv);
+                                a.alu_rr(0x31, mA, RCX);
+                            }
+                        } else {
+                            a.alu_rr(0x31, mA, mC);
+                        }
+                        return;
+                    }
+                    if (op == OP_SHRK) {
+                        a.sar_ri8(mA, (uint8_t)kv);
+                        return;
+                    }
+                }
+                if (op == OP_ADD && !isk) {
+                    a.lea_rr(RAX, mB, mC);
+                    emit_fits48(RAX, pc);
+                    a.mov_rr(mA, RAX);
+                    return;
+                }
+                if (op == OP_ADDK && isk && kv >= INT32_MIN && kv <= INT32_MAX) {
+                    a.lea_ri(RAX, mB, (int32_t)kv);
+                    emit_fits48(RAX, pc);
+                    a.mov_rr(mA, RAX);
+                    return;
+                }
                 a.mov_rr(RAX, mB);
                 if (op == OP_ADD || op == OP_ADDK) {
                     if (isk) {
                         if (kv >= INT32_MIN && kv <= INT32_MAX)
                             a.alu_ri32(0, RAX, (int32_t)kv);
                         else {
-                            a.mov_ri64(RCX, (uint64_t)kv);
+                            a.mov_ri64_opt(RCX, (uint64_t)kv);
                             a.alu_rr(0x01, RAX, RCX);
                         }
                     } else {
@@ -1531,7 +1965,7 @@ struct JitCompiler {
                         if (kv >= INT32_MIN && kv <= INT32_MAX)
                             a.alu_ri32(5, RAX, (int32_t)kv);
                         else {
-                            a.mov_ri64(RCX, (uint64_t)kv);
+                            a.mov_ri64_opt(RCX, (uint64_t)kv);
                             a.alu_rr(0x29, RAX, RCX);
                         }
                     } else {
@@ -1543,7 +1977,7 @@ struct JitCompiler {
                         if (kv >= INT32_MIN && kv <= INT32_MAX) {
                             a.imul_ri32(RAX, RAX, (int32_t)kv);
                         } else {
-                            a.mov_ri64(RCX, (uint64_t)kv);
+                            a.mov_ri64_opt(RCX, (uint64_t)kv);
                             a.imul_rr(RAX, RCX);
                         }
                     } else {
@@ -1556,7 +1990,7 @@ struct JitCompiler {
                         if (kv >= INT32_MIN && kv <= INT32_MAX)
                             a.alu_ri32(4, RAX, (int32_t)kv);
                         else {
-                            a.mov_ri64(RCX, (uint64_t)kv);
+                            a.mov_ri64_opt(RCX, (uint64_t)kv);
                             a.alu_rr(0x21, RAX, RCX);
                         }
                     } else {
@@ -1567,7 +2001,7 @@ struct JitCompiler {
                         if (kv >= INT32_MIN && kv <= INT32_MAX)
                             a.alu_ri32(1, RAX, (int32_t)kv);
                         else {
-                            a.mov_ri64(RCX, (uint64_t)kv);
+                            a.mov_ri64_opt(RCX, (uint64_t)kv);
                             a.alu_rr(0x09, RAX, RCX);
                         }
                     } else {
@@ -1578,7 +2012,7 @@ struct JitCompiler {
                         if (kv >= INT32_MIN && kv <= INT32_MAX)
                             a.alu_ri32(6, RAX, (int32_t)kv);
                         else {
-                            a.mov_ri64(RCX, (uint64_t)kv);
+                            a.mov_ri64_opt(RCX, (uint64_t)kv);
                             a.alu_rr(0x31, RAX, RCX);
                         }
                     } else {
@@ -1617,28 +2051,64 @@ struct JitCompiler {
                         a.mov_rr(RCX, mC);
                         a.sar_cl(RAX);
                     }
-                } else if (op == OP_IDIVK || op == OP_MODK) {
-                    if (kv >= INT32_MIN && kv <= INT32_MAX)
-                        a.mov_ri32_sext(RCX, (int32_t)kv);
-                    else
-                        a.mov_ri64(RCX, (uint64_t)kv);
+                } else if (op == OP_IDIV || op == OP_MOD) {
+                    a.test_rr(mC, mC);
+                    emit_return_if(CC_E, pc);
                     a.cqo();
-                    a.idiv_r(RCX);
+                    a.idiv_r(mC);
                     int l_skip = a.new_label();
                     a.test_rr(RDX, RDX);
-                    if (kv > 0)
-                        a.jcc_label(CC_NS, l_skip);
-                    else
-                        a.jcc_label(CC_LE, l_skip);
-                    if (op == OP_IDIVK)
+                    a.jcc_label(CC_E, l_skip);
+                    a.mov_rr(R10, RDX);
+                    a.alu_rr(0x31, R10, mC);
+                    a.jcc_label(CC_NS, l_skip);
+                    if (op == OP_IDIV)
                         a.dec_r(RAX);
                     else
-                        a.alu_rr(0x01, RDX, RCX);
+                        a.alu_rr(0x01, RDX, mC);
                     a.bind_label(l_skip);
-                    if (op == OP_IDIVK)
+                    if (op == OP_IDIV)
                         emit_fits48(RAX, pc);
                     else
                         a.mov_rr(RAX, RDX);
+                } else if (op == OP_IDIVK || op == OP_MODK) {
+                    if (kv > 0 && (kv & (kv - 1)) == 0) {
+                        if (op == OP_IDIVK) {
+                            int shift = std::countr_zero((uint64_t)kv);
+                            if (shift > 0)
+                                a.sar_ri8(RAX, (uint8_t)shift);
+                        } else {
+                            int64_t mask = kv - 1;
+                            if (mask <= INT32_MAX)
+                                a.alu_ri32(4, RAX, (int32_t)mask);
+                            else {
+                                a.mov_ri64_opt(RCX, (uint64_t)mask);
+                                a.alu_rr(0x21, RAX, RCX);
+                            }
+                        }
+                    } else {
+                        if (kv >= INT32_MIN && kv <= INT32_MAX)
+                            a.mov_ri32_sext(RCX, (int32_t)kv);
+                        else
+                            a.mov_ri64(RCX, (uint64_t)kv);
+                        a.cqo();
+                        a.idiv_r(RCX);
+                        int l_skip = a.new_label();
+                        a.test_rr(RDX, RDX);
+                        if (kv > 0)
+                            a.jcc_label(CC_NS, l_skip);
+                        else
+                            a.jcc_label(CC_LE, l_skip);
+                        if (op == OP_IDIVK)
+                            a.dec_r(RAX);
+                        else
+                            a.alu_rr(0x01, RDX, RCX);
+                        a.bind_label(l_skip);
+                        if (op == OP_IDIVK)
+                            emit_fits48(RAX, pc);
+                        else
+                            a.mov_rr(RAX, RDX);
+                    }
                 }
                 a.mov_rr(mA, RAX);
                 return;
@@ -1674,9 +2144,9 @@ struct JitCompiler {
             case OP_LOADI: {
                 int m = cmreg(A);
                 if (m >= 0)
-                    a.mov_ri64(m, (uint64_t)(int64_t)i_sbx(inst));
+                    a.mov_ri64_opt(m, (uint64_t)(int64_t)i_sbx(inst));
                 else {
-                    a.mov_ri64(R9, (uint64_t)v_int48((int64_t)i_sbx(inst)));
+                    a.mov_ri64_opt(R9, (uint64_t)v_int48((int64_t)i_sbx(inst)));
                     a.store64(RSI, A * 8, R9);
                 }
                 break;
@@ -1686,11 +2156,42 @@ struct JitCompiler {
                 int64_t kv = 0;
                 (void)k_int(p, i_bx(inst), &kv);
                 if (m >= 0)
-                    a.mov_ri64(m, (uint64_t)kv);
+                    a.mov_ri64_opt(m, (uint64_t)kv);
                 else {
-                    a.mov_ri64(R9, (uint64_t)p->k[i_bx(inst)]);
+                    a.mov_ri64_opt(R9, (uint64_t)p->k[i_bx(inst)]);
                     a.store64(RSI, A * 8, R9);
                 }
+                break;
+            }
+            case OP_NEG: {
+                int mA = cmreg(A), mB = cmreg(Bv);
+                if (i_k(inst)) {
+                    if (mA != mB)
+                        a.mov_rr(mA, mB);
+                } else {
+                    a.mov_rr(RAX, mB);
+                    a.neg_r(RAX);
+                    emit_fits48(RAX, pc);
+                    a.mov_rr(mA, RAX);
+                }
+                break;
+            }
+            case OP_BNOT: {
+                int mA = cmreg(A), mB = cmreg(Bv);
+                if (mA != mB)
+                    a.mov_rr(mA, mB);
+                a.not_r(mA);
+                break;
+            }
+            case OP_NOT: {
+                int mB = cmreg(Bv);
+                if (mB >= 0) {
+                    a.test_rr(mB, mB);
+                } else {
+                    emit_truthy_al(Bv, pc);
+                    a.test_al_al();
+                }
+                c_store_cmp_bool(A, CC_E);
                 break;
             }
             case OP_CONCAT: {
@@ -1746,13 +2247,13 @@ struct JitCompiler {
             case OP_ISUBI:
             case OP_IMULI: {
                 int mA = cmreg(A);
-                a.mov_rr(RAX, mA);
                 int32_t imm = (int32_t)i_sbx(inst);
                 if (op == OP_ADDI || op == OP_IADDI)
-                    a.alu_ri32(0, RAX, imm);
+                    a.lea_ri(RAX, mA, imm);
                 else if (op == OP_SUBI || op == OP_ISUBI)
-                    a.alu_ri32(5, RAX, imm);
+                    a.lea_ri(RAX, mA, -imm);
                 else {
+                    a.mov_rr(RAX, mA);
                     a.imul_ri32(RAX, RAX, imm);
                     emit_return_if(CC_O, pc);
                 }
@@ -1830,28 +2331,24 @@ struct JitCompiler {
         if (!a.resolve())
             return nullptr;
         size_t sz = a.c.size();
-        uint8_t *mem = alloc_exec_rw(sz);
+        JitSlab *slab = nullptr;
+        uint8_t *mem = arena_publish(a.c.data(), sz, &slab);
         if (!mem)
             return nullptr;
-        memcpy(mem, a.c.data(), sz);
-        if (!finalize_exec_rx(mem, sz)) {
-            free_exec(mem, sz);
-            mem = nullptr;
-            return nullptr;
-        }
         ProtoJit *pj = (ProtoJit *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sizeof(ProtoJit));
         if (!pj) {
-            free_exec(mem, sz);
-            mem = nullptr;
+            arena_release(slab);
+            slab = nullptr;
             return nullptr;
         }
-        memset(pj, 0, sizeof(ProtoJit));
+        *pj = ProtoJit{};
         pj->entry_pc = H;
         pj->end_pc = end_pc;
         pj->backedge_pc = B;
         pj->full_loop = true;
         pj->code = mem;
         pj->code_size = sz;
+        pj->slab = slab;
         if (jit_debug())
             fprintf(stderr, "[jit] cached OK entry=%u end=%u bytes=%zu cache_n=%d proto=%s\n", H, end_pc, sz, cache_n,
                     p->name ? p->name->data : "?");
@@ -1935,28 +2432,24 @@ struct JitCompiler {
         if (!a.resolve())
             return nullptr;
         size_t sz = a.c.size();
-        uint8_t *mem = alloc_exec_rw(sz);
+        JitSlab *slab = nullptr;
+        uint8_t *mem = arena_publish(a.c.data(), sz, &slab);
         if (!mem)
             return nullptr;
-        memcpy(mem, a.c.data(), sz);
-        if (!finalize_exec_rx(mem, sz)) {
-            free_exec(mem, sz);
-            mem = nullptr;
-            return nullptr;
-        }
         ProtoJit *pj = (ProtoJit *)vm.alloc_fn(vm.alloc_ud, nullptr, 0, sizeof(ProtoJit));
         if (!pj) {
-            free_exec(mem, sz);
-            mem = nullptr;
+            arena_release(slab);
+            slab = nullptr;
             return nullptr;
         }
-        memset(pj, 0, sizeof(ProtoJit));
+        *pj = ProtoJit{};
         pj->entry_pc = H;
         pj->end_pc = end_pc;
         pj->backedge_pc = full ? B : 0xFFFFFFFFu;
         pj->full_loop = full;
         pj->code = mem;
         pj->code_size = sz;
+        pj->slab = slab;
         return pj;
     }
 };
@@ -2043,10 +2536,13 @@ void pyl_jit_free_proto(VM &vm, Proto *p) {
     if (!p || !p->jit_data)
         return;
     ProtoJit *pj = (ProtoJit *)p->jit_data;
-    if (pj->code) {
+    if (pj->slab) {
+        arena_release(pj->slab);
+        pj->slab = nullptr;
+    } else if (pj->code) {
         free_exec(pj->code, pj->code_size);
-        pj->code = nullptr;
     }
+    pj->code = nullptr;
     vm.alloc_fn(vm.alloc_ud, pj, 0, 0);
     pj = nullptr;
     p->jit_data = nullptr;
