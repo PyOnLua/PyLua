@@ -175,6 +175,46 @@ struct X64 {
         if (mod == 1)
             u8(0);
     }
+    void load32(int dst, int base, int32_t disp) {
+        rex(0, dst >> 3, 0, base >> 3);
+        u8(0x8B);
+        emit_mem_disp(dst, base, disp);
+    }
+    void store32(int base, int32_t disp, int src) {
+        rex(0, src >> 3, 0, base >> 3);
+        u8(0x89);
+        emit_mem_disp(src, base, disp);
+    }
+    void load8z(int dst, int base, int32_t disp) {
+        rex(0, dst >> 3, 0, base >> 3);
+        u8(0x0F);
+        u8(0xB6);
+        emit_mem_disp(dst, base, disp);
+    }
+    void load16z(int dst, int base, int32_t disp) {
+        rex(0, dst >> 3, 0, base >> 3);
+        u8(0x0F);
+        u8(0xB7);
+        emit_mem_disp(dst, base, disp);
+    }
+    void load64_idx(int dst, int base, int idx) {
+        int mod = ((base & 7) == 5) ? 1 : 0;
+        rex(1, dst >> 3, idx >> 3, base >> 3);
+        u8(0x8B);
+        modrm(mod, dst, 4);
+        u8((uint8_t)((3 << 6) | ((idx & 7) << 3) | (base & 7)));
+        if (mod == 1)
+            u8(0);
+    }
+    void store64_idx(int base, int idx, int src) {
+        int mod = ((base & 7) == 5) ? 1 : 0;
+        rex(1, src >> 3, idx >> 3, base >> 3);
+        u8(0x89);
+        modrm(mod, src, 4);
+        u8((uint8_t)((3 << 6) | ((idx & 7) << 3) | (base & 7)));
+        if (mod == 1)
+            u8(0);
+    }
     void neg_r(int reg) {
         rex(1, 0, 0, reg >> 3);
         u8(0xF7);
@@ -952,9 +992,25 @@ struct JitCompiler {
             break;
         }
         case OP_FORLOOP_II:
+        case OP_FORLOOP_LIST:
+        case OP_FORLOOP_TUPLE:
+        case OP_FORITER_LIST:
+        case OP_FORITER_TUPLE:
             if (pc + 2 > B + 1)
                 return false;
             break;
+        case OP_GETTABLE:
+        case OP_SETTABLE:
+        case OP_LEN:
+            break;
+        case OP_GETFIELD:
+        case OP_SETFIELD: {
+            if (pc > H && (Op)i_op(p->code[pc - 1]) == OP_EXTEND)
+                return false;
+            if (!p->ic_map || !p->ics || p->ic_map[pc] == 0xFFFFu)
+                return false;
+            break;
+        }
         default:
             return false;
         }
@@ -1603,6 +1659,233 @@ struct JitCompiler {
             // 耗尽：落入 pc+1（后继 JMP exit）
             break;
         }
+        case OP_FORLOOP_LIST:
+        case OP_FORLOOP_TUPLE:
+        case OP_FORITER_LIST:
+        case OP_FORITER_TUPLE: {
+            bool is_list = (op == OP_FORLOOP_LIST || op == OP_FORITER_LIST);
+            a.load64(RAX, RSI, (int32_t)(A * 8));
+            a.mov_rr(R10, RAX);
+            a.shr_ri8(R10, 48);
+            a.cmp_ri32(R10, 0x7FFC);
+            emit_return_if(CC_NE, pc);
+            a.alu_rr(0x21, RAX, RBP); // RAX = Iter*
+            a.load8z(R10, RAX, (int32_t)offsetof(GCObject, tt));
+            a.cmp_ri32(R10, T_ITER);
+            emit_return_if(CC_NE, pc);
+            a.load64(RCX, RAX, (int32_t)offsetof(Iter, src));
+            a.mov_rr(R10, RCX);
+            a.shr_ri8(R10, 48);
+            a.cmp_ri32(R10, 0x7FFC);
+            emit_return_if(CC_NE, pc);
+            a.alu_rr(0x21, RCX, RBP); // RCX = List* or Tuple*
+            a.load8z(R10, RCX, (int32_t)offsetof(GCObject, tt));
+            a.cmp_ri32(R10, is_list ? T_LIST : T_TUPLE);
+            emit_return_if(CC_NE, pc);
+            a.load64(RDX, RAX, (int32_t)offsetof(Iter, pos));
+            a.load32(R8, RCX, is_list ? (int32_t)offsetof(List, size) : (int32_t)offsetof(Tuple, len));
+            int l_exhaust = a.new_label();
+            a.alu_rr(0x39, RDX, R8); // unsigned pos >= len (catches negative too)
+            a.jcc_label(CC_AE, l_exhaust);
+            if (is_list)
+                a.load64(R8, RCX, (int32_t)offsetof(List, items));
+            else
+                a.lea_ri(R8, RCX, (int32_t)offsetof(Tuple, items));
+            a.load64_idx(R9, R8, RDX);
+            a.inc_r(RDX);
+            a.store64(RAX, (int32_t)offsetof(Iter, pos), RDX);
+            a.store64(RSI, (int32_t)(Bv * 8), R9);
+            emit_jmp_pc(pc + 2);
+            a.bind_label(l_exhaust);
+            break;
+        }
+        case OP_GETTABLE: {
+            a.load64(RAX, RSI, (int32_t)(Bv * 8));
+            a.mov_rr(R10, RAX);
+            a.shr_ri8(R10, 48);
+            a.cmp_ri32(R10, 0x7FFC);
+            emit_return_if(CC_NE, pc);
+            a.alu_rr(0x21, RAX, RBP);
+            emit_load_int(RCX, (int)C, pc);
+            a.load8z(R10, RAX, (int32_t)offsetof(GCObject, tt));
+            int l_tup = a.new_label(), l_chk = a.new_label();
+            a.cmp_ri32(R10, T_LIST);
+            a.jcc_label(CC_NE, l_tup);
+            a.load32(R8, RAX, (int32_t)offsetof(List, size));
+            a.load64(R9, RAX, (int32_t)offsetof(List, items));
+            a.jmp_label(l_chk);
+            a.bind_label(l_tup);
+            a.cmp_ri32(R10, T_TUPLE);
+            emit_return_if(CC_NE, pc);
+            a.load32(R8, RAX, (int32_t)offsetof(Tuple, len));
+            a.lea_ri(R9, RAX, (int32_t)offsetof(Tuple, items));
+            a.bind_label(l_chk);
+            int l_nonneg = a.new_label();
+            a.test_rr(RCX, RCX);
+            a.jcc_label(CC_NS, l_nonneg);
+            a.alu_rr(0x01, RCX, R8);
+            a.bind_label(l_nonneg);
+            a.alu_rr(0x39, RCX, R8);
+            emit_return_if(CC_AE, pc);
+            a.load64_idx(RAX, R9, RCX);
+            a.store64(RSI, (int32_t)(A * 8), RAX);
+            break;
+        }
+        case OP_SETTABLE: {
+            a.load64(RAX, RSI, (int32_t)(A * 8));
+            a.mov_rr(R10, RAX);
+            a.shr_ri8(R10, 48);
+            a.cmp_ri32(R10, 0x7FFC);
+            emit_return_if(CC_NE, pc);
+            a.alu_rr(0x21, RAX, RBP);
+            a.load8z(R10, RAX, (int32_t)offsetof(GCObject, tt));
+            a.cmp_ri32(R10, T_LIST);
+            emit_return_if(CC_NE, pc);
+            emit_load_int(RCX, (int)Bv, pc);
+            a.load64(RDX, RSI, (int32_t)(C * 8));
+            a.mov_ri64(R10, V_UNDEF);
+            a.alu_rr(0x39, RDX, R10);
+            emit_return_if(CC_E, pc);
+            a.mov_rr(R10, RDX);
+            a.shr_ri8(R10, 48);
+            a.cmp_ri32(R10, 0x7FFC);
+            emit_return_if(CC_E, pc); // 仅非指针写入免写屏障
+            a.load32(R8, RAX, (int32_t)offsetof(List, size));
+            int l_nonneg = a.new_label();
+            a.test_rr(RCX, RCX);
+            a.jcc_label(CC_NS, l_nonneg);
+            a.alu_rr(0x01, RCX, R8);
+            a.bind_label(l_nonneg);
+            a.alu_rr(0x39, RCX, R8);
+            emit_return_if(CC_AE, pc);
+            a.load64(R9, RAX, (int32_t)offsetof(List, items));
+            a.store64_idx(R9, RCX, RDX);
+            break;
+        }
+        case OP_GETFIELD:
+        case OP_SETFIELD: {
+            uint16_t slot_idx = p->ic_map[pc];
+            a.mov_ri64(R8, (uint64_t)(uintptr_t)&p->ics[slot_idx]);
+            // ic_slot_live(*vm, *ic)
+            a.load16z(RAX, R8, (int32_t)offsetof(ICSlot, addr));
+            a.load8z(R10, R8, (int32_t)offsetof(ICSlot, valid));
+            a.shl_ri8(R10, 16);
+            a.alu_rr(0x09, RAX, R10);
+            int l_ic_ok = a.new_label();
+            a.load32(R10, RBX, (int32_t)offsetof(VM, ic_check_old));
+            a.alu_rr(0x39, RAX, R10);
+            a.jcc_label(CC_E, l_ic_ok);
+            a.load32(R10, RBX, (int32_t)offsetof(VM, ic_check_young));
+            a.alu_rr(0x39, RAX, R10);
+            emit_return_if(CC_NE, pc);
+            a.bind_label(l_ic_ok);
+            a.load8z(R10, R8, (int32_t)offsetof(ICSlot, kind));
+            a.cmp_ri32(R10, 6);
+            emit_return_if(CC_NE, pc);
+            a.load64(RCX, RSI, (int32_t)(Bv * 8));
+            a.mov_rr(R10, RCX);
+            a.shr_ri8(R10, 48);
+            a.cmp_ri32(R10, 0x7FFC);
+            emit_return_if(CC_NE, pc);
+            a.alu_rr(0x21, RCX, RBP); // RCX = Instance*
+            a.load8z(R10, RCX, (int32_t)offsetof(GCObject, tt));
+            a.cmp_ri32(R10, T_INSTANCE);
+            emit_return_if(CC_NE, pc);
+            a.load64(R10, RCX, (int32_t)offsetof(Instance, attrs));
+            a.test_rr(R10, R10);
+            emit_return_if(CC_NE, pc);
+            a.load64(RAX, RCX, (int32_t)offsetof(Instance, shape));
+            a.test_rr(RAX, RAX);
+            emit_return_if(CC_E, pc);
+            a.mov_ri64(R10, (uint64_t)((uintptr_t)1 << 63));
+            a.alu_rr(0x09, RAX, R10);
+            a.load64(R10, R8, (int32_t)offsetof(ICSlot, key1));
+            a.alu_rr(0x39, RAX, R10);
+            emit_return_if(CC_NE, pc);
+            a.load64(R9, RCX, (int32_t)offsetof(Instance, type));
+            a.load32(RAX, R9, (int32_t)offsetof(Type, mro_epoch));
+            a.load32(R10, RBX, (int32_t)offsetof(VM, type_dict_epoch));
+            a.alu_rr(0x39, RAX, R10);
+            emit_return_if(CC_NE, pc);
+            a.load32(RAX, R9, (int32_t)offsetof(Type, mro_stamp));
+            a.load32(R10, R8, (int32_t)offsetof(ICSlot, ver1));
+            a.alu_rr(0x39, RAX, R10);
+            emit_return_if(CC_NE, pc);
+            a.load32(RAX, R8, (int32_t)offsetof(ICSlot, aux)); // sl
+            a.load32(R10, RCX, (int32_t)offsetof(Instance, slot_cap));
+            a.alu_ri32(4, R10, 0x7FFFFFFF);
+            a.alu_rr(0x39, RAX, R10);
+            emit_return_if(CC_AE, pc);
+            a.load64(R9, RCX, (int32_t)offsetof(Instance, slots));
+            a.test_rr(R9, R9);
+            emit_return_if(CC_E, pc);
+            if (op == OP_GETFIELD) {
+                a.load64_idx(RAX, R9, RAX);
+                a.mov_ri64(R10, V_UNDEF);
+                a.alu_rr(0x39, RAX, R10);
+                emit_return_if(CC_E, pc);
+                a.store64(RSI, (int32_t)(A * 8), RAX);
+            } else {
+                a.load64(RDX, RSI, (int32_t)(A * 8));
+                a.mov_ri64(R10, V_UNDEF);
+                a.alu_rr(0x39, RDX, R10);
+                emit_return_if(CC_E, pc);
+                a.mov_rr(R10, RDX);
+                a.shr_ri8(R10, 48);
+                a.cmp_ri32(R10, 0x7FFC);
+                emit_return_if(CC_E, pc); // 非指针写入免写屏障
+                a.store64_idx(R9, RAX, RDX);
+                a.load32(RAX, RCX, (int32_t)offsetof(Instance, attrs_version));
+                a.inc_r(RAX);
+                a.store32(RCX, (int32_t)offsetof(Instance, attrs_version), RAX);
+            }
+            break;
+        }
+        case OP_LEN: {
+            a.load64(RAX, RSI, (int32_t)(Bv * 8));
+            a.mov_rr(R10, RAX);
+            a.shr_ri8(R10, 48);
+            a.cmp_ri32(R10, 0x7FFC);
+            emit_return_if(CC_NE, pc);
+            a.alu_rr(0x21, RAX, RBP);
+            a.load8z(R10, RAX, (int32_t)offsetof(GCObject, tt));
+            int l_tup = a.new_label(), l_dict = a.new_label(), l_bytes = a.new_label(), l_ba = a.new_label(),
+                l_str = a.new_label(), l_store = a.new_label();
+            a.cmp_ri32(R10, T_LIST);
+            a.jcc_label(CC_NE, l_tup);
+            a.load32(RAX, RAX, (int32_t)offsetof(List, size));
+            a.jmp_label(l_store);
+            a.bind_label(l_tup);
+            a.cmp_ri32(R10, T_TUPLE);
+            a.jcc_label(CC_NE, l_dict);
+            a.load32(RAX, RAX, (int32_t)offsetof(Tuple, len));
+            a.jmp_label(l_store);
+            a.bind_label(l_dict);
+            a.cmp_ri32(R10, T_DICT);
+            a.jcc_label(CC_NE, l_bytes);
+            a.load32(RAX, RAX, (int32_t)offsetof(Dict, elive));
+            a.jmp_label(l_store);
+            a.bind_label(l_bytes);
+            a.cmp_ri32(R10, T_BYTES);
+            a.jcc_label(CC_NE, l_ba);
+            a.load32(RAX, RAX, (int32_t)offsetof(Bytes, len));
+            a.jmp_label(l_store);
+            a.bind_label(l_ba);
+            a.cmp_ri32(R10, T_BYTEARRAY);
+            a.jcc_label(CC_NE, l_str);
+            a.load32(RAX, RAX, (int32_t)offsetof(ByteArray, size));
+            a.jmp_label(l_store);
+            a.bind_label(l_str);
+            a.cmp_ri32(R10, T_STR);
+            emit_return_if(CC_NE, pc);
+            a.load16z(R10, RAX, (int32_t)offsetof(GCObject, marked));
+            a.alu_ri32(4, R10, (int32_t)GC_ASCII);
+            emit_return_if(CC_E, pc);
+            a.load32(RAX, RAX, (int32_t)offsetof(Str, len));
+            a.bind_label(l_store);
+            emit_store_int((int)A, RAX);
+            break;
+        }
         default:
             emit_return_pc(pc);
             break;
@@ -1884,13 +2167,15 @@ struct JitCompiler {
         Instruction hi = p->code[H];
         Op hop = (Op)i_op(hi);
         bool head_for = hop == OP_FORLOOP_II;
+        bool head_seq = (hop == OP_FORLOOP_LIST || hop == OP_FORLOOP_TUPLE || hop == OP_FORITER_LIST ||
+                         hop == OP_FORITER_TUPLE);
         bool head_fcmp = c_fcmp(hop);
-        if (!head_for && !head_fcmp)
+        if (!head_for && !head_seq && !head_fcmp)
             return nullptr;
         Instruction h1 = p->code[H + 1];
         Op h1op = (Op)i_op(h1);
         uint32_t exit_target = 0;
-        if (head_for) {
+        if (head_for || head_seq) {
             if (h1op != OP_JMP)
                 return nullptr;
             int64_t t = (int64_t)H + 1 + 1 + i_sj(h1);
@@ -2193,6 +2478,13 @@ struct JitCompiler {
                 vb[1] = vb[0];
                 vb[2] = run_m;
                 reach[2] = 1;
+            } else if (head_seq) {
+                int fB = i_b(hi);
+                int idxB = cidx(fB);
+                uint64_t run_m = (idxB >= 0) ? (vb[0] | (1ull << idxB)) : vb[0];
+                vb[1] = vb[0];
+                vb[2] = run_m;
+                reach[2] = 1;
             } else {
                 int fA = i_a(hi), fB = i_b(hi);
                 for (int r : {fA, fB}) {
@@ -2435,6 +2727,70 @@ struct JitCompiler {
                 if (!header) {
                     emit_jmp_pc(pc + 2);
                     a.bind_label(l_exit);
+                }
+                return;
+            }
+            if (op == OP_FORLOOP_LIST || op == OP_FORLOOP_TUPLE || op == OP_FORITER_LIST || op == OP_FORITER_TUPLE) {
+                bool is_list = (op == OP_FORLOOP_LIST || op == OP_FORITER_LIST);
+                int l_bail = add_bail_stub(pc, vb[0]);
+                int l_exit = add_bail_stub(exit_target, vb[0]);
+                a.load64(RAX, RSI, A * 8);
+                a.mov_rr(R10, RAX);
+                a.shr_ri8(R10, 48);
+                a.cmp_ri32(R10, 0x7FFC);
+                a.jcc_label(CC_NE, l_bail);
+                a.mov_ri64(R10, 0x0000FFFFFFFFFFFFull);
+                a.alu_rr(0x21, RAX, R10);
+                a.load8z(R10, RAX, (int32_t)offsetof(GCObject, tt));
+                a.cmp_ri32(R10, T_ITER);
+                a.jcc_label(CC_NE, l_bail);
+                a.load64(RCX, RAX, (int32_t)offsetof(Iter, src));
+                a.mov_rr(R10, RCX);
+                a.shr_ri8(R10, 48);
+                a.cmp_ri32(R10, 0x7FFC);
+                a.jcc_label(CC_NE, l_bail);
+                a.mov_ri64(R10, 0x0000FFFFFFFFFFFFull);
+                a.alu_rr(0x21, RCX, R10);
+                a.load8z(R10, RCX, (int32_t)offsetof(GCObject, tt));
+                a.cmp_ri32(R10, is_list ? T_LIST : T_TUPLE);
+                a.jcc_label(CC_NE, l_bail);
+                a.load64(RDX, RAX, (int32_t)offsetof(Iter, pos));
+                a.load32(R9, RCX, is_list ? (int32_t)offsetof(List, size) : (int32_t)offsetof(Tuple, len));
+                a.alu_rr(0x39, RDX, R9);
+                a.jcc_label(CC_AE, l_exit);
+                if (is_list)
+                    a.load64(R9, RCX, (int32_t)offsetof(List, items));
+                else
+                    a.lea_ri(R9, RCX, (int32_t)offsetof(Tuple, items));
+                a.load64_idx(R9, R9, RDX);
+                int mB = cmreg(Bv);
+                if (mB >= 0) {
+                    a.mov_rr(R10, R9);
+                    a.shr_ri8(R10, 48);
+                    if (c_is_dbl(Bv)) {
+                        int l_dbl_ok = a.new_label();
+                        a.cmp_ri32(R10, 0x7FF9);
+                        a.jcc_label(CC_B, l_dbl_ok);
+                        a.cmp_ri32(R10, 0x8000);
+                        a.jcc_label(CC_AE, l_dbl_ok);
+                        a.jmp_label(l_bail);
+                        a.bind_label(l_dbl_ok);
+                        a.inc_r(RDX);
+                        a.store64(RAX, (int32_t)offsetof(Iter, pos), RDX);
+                        a.movq_xmm_r64(mB, R9);
+                    } else {
+                        a.cmp_ri32(R10, 0x7FFD);
+                        a.jcc_label(CC_NE, l_bail);
+                        a.inc_r(RDX);
+                        a.store64(RAX, (int32_t)offsetof(Iter, pos), RDX);
+                        a.shl_ri8(R9, 16);
+                        a.sar_ri8(R9, 16);
+                        a.mov_rr(mB, R9);
+                    }
+                } else {
+                    a.inc_r(RDX);
+                    a.store64(RAX, (int32_t)offsetof(Iter, pos), RDX);
+                    a.store64(RSI, Bv * 8, R9);
                 }
                 return;
             }
