@@ -5015,8 +5015,8 @@ ExecOutcome pylV_execute(VM &vm, Instruction *pc0, Frame *entry_ci) {
                         // 轻量模板 JIT：回边处按热度编译/进入循环区域；监控/剖析/green 模式保持解释执行。
                         uint32_t tgt = (uint32_t)(pc - proto->code);
                         uint32_t jmp_idx = (uint32_t)((int64_t)tgt - (int64_t)off - 1);
-                        if (__builtin_expect(vm.mon_any == 0 && vm.mon_active == 0 && vm.prof == 0 &&
-                                                 !(vm.co && vm.co->green_mode) && vm.err_pending == 0,
+                        if (__builtin_expect(!(proto->jit_hot & 0x80000000u) && vm.mon_any == 0 && vm.mon_active == 0 &&
+                                                 vm.prof == 0 && !(vm.co && vm.co->green_mode) && vm.err_pending == 0,
                                              1)) {
                             uint32_t next_pc = 0;
                             if (pyl_jit_try_run(vm, ci, proto, tgt, jmp_idx, &next_pc)) {
